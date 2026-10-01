@@ -110,6 +110,9 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
   String _bootNote = '正在定位游戏资源…';
   String _migrateNote = '';
   double _migrateProgress = 0;
+  // 画面填充档（0 信箱 / 1 铺满 / 2 拉伸）—— 引擎侧是唯一事实源，
+  // 这里只是按钮显示用镜像；重启后回到引擎默认 0。
+  int _fillMode = 0;
 
   @override
   void initState() {
@@ -585,6 +588,21 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
                 FilledButton.tonal(
                   onPressed: () => unawaited(_engine.sendBack()),
                   child: const Text('发送返回键'),
+                ),
+                // [patch 0022] 画面填充：信箱（默认，留黑边）→ 铺满（等比放大裁
+                // 顶部，保住贴底的文本框）→ 拉伸（诊断用不保比）。
+                // 仅 IOSurface 零拷贝通路生效；CPU 回读路点了无变化。
+                FilledButton.tonal(
+                  onPressed: () async {
+                    final next = (_fillMode + 1) % 3;
+                    await _engine.setFillMode(next);
+                    if (mounted) setState(() => _fillMode = next);
+                  },
+                  child: Text(const [
+                    '填充：信箱',
+                    '填充：铺满',
+                    '填充：拉伸',
+                  ][_fillMode]),
                 ),
                 FilledButton.tonal(
                   onPressed: () {

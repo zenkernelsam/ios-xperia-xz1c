@@ -149,6 +149,17 @@ class FakeEngineBridge implements EngineBridgeLike {
   @override
   Future<bool> engineGetFrameRenderedFlag() async => frameRendered;
 
+  int fillMode = 0;
+
+  @override
+  Future<int> engineSetFillMode(int mode) async {
+    fillMode = mode;
+    return 0;
+  }
+
+  @override
+  Future<int?> engineGetFillMode() async => fillMode;
+
   @override
   Future<EngineFrameInfo?> engineGetFrameDesc() async => frameDesc;
 

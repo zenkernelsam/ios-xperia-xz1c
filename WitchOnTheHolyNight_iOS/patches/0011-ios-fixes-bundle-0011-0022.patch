@@ -1,7 +1,7 @@
 From: WitchOnTheHolyNight iOS port
-Subject: [PATCH] iOS fixes bundle (patchsets 0011-0021)
+Subject: [PATCH] iOS fixes bundle (patchsets 0011-0022)
 
-合集补丁：覆盖 0011-0021 全部引擎侧改动（生成方式：在已应用
+合集补丁：覆盖 0011-0022 全部引擎侧改动（生成方式：在已应用
 0001-0005/0008-0009/0010 的基线树上取与当前工作区的差集，保证
 按序号应用后干净落上）。
 
@@ -10,14 +10,57 @@ Subject: [PATCH] iOS fixes bundle (patchsets 0011-0021)
   iOS 也走 IOSurface 零拷贝渲染（ANGLE Metal 的 IOSurfaceSurfaceMtl
   在 iOS 上同样编译，缺的只是这道门）。iOS 无 umbrella header，
   用 <IOSurface/IOSurfaceRef.h>。
-- engine_api.cpp: iosurface 模式下 engine_get_frame_desc 恒报
-  表面尺寸（免疫 GL_VIEWPORT 末尾层抖动 → Dart 侧不再反复换档）；
-  attach 成功即写 frame.width/height/stride/ready；patchset→0021。
-- TVPTimer.cpp: ProgressAllTimer 的 past 告警阈值 8→96
-  （CPU 回读稳态 past≈32，8 阈值每 tick 打 warn 反而加剧拖慢）。
+- engine_api.cpp: iosurface 模式 engine_get_frame_desc 报表面尺寸。
+- engine_controller.dart（在 app 仓，不在本补丁）: 过渡尺寸 pending
+  不上屏 + 90tick 兜底。
+- TVPTimer.cpp: past 告警阈值 8→96。
 
+0022 新增：
+- krkr_egl_context.cpp: AttachIOSurface 补 MakeCurrent——
+  EGL current 是线程私有的，attach 跑在 Dart 线程而上下文是
+  启动 worker 建的，不 current 则全部 GL 调用落空
+  （真机实证 FBO status=0x0 → 零拷贝 attach 失败降级）。
+- engine_api.h/cpp + ffi 链：新增 engine_set_fill_mode/get_fill_mode
+  （0=信箱 1=铺满裁顶 2=拉伸），仅零拷贝通路生效。
+- ui_stubs.cpp: iWindowLayer::SetFullScreenMode 落地为 cover 铺满
+  + UpdateDrawBuffer cover/stretch 视口（负偏移让 GPU 裁剪）。
+- TVPWindow.h: SetFullScreenMode/GetFullScreenMode 改 virtual
+  （原来非虚内联空桩，游戏侧全屏按钮永远打不到实现）。
+- TVPScreen.cpp: 报真实表面尺寸（游戏「适应显示器」的依据）。
+- WindowImpl.cpp: TVPEnumerateAllDisplayModes 单表面平台返回
+  当前表面模式（否则游戏全屏候选为空）。
+- FlutterEngineBridgePlugin.swift: deinit 不再对已死 registrar
+  unregisterTexture（真机 SIGSEGV：deinit+_Block_release+Flutter 层）。
+- engine_api.cpp: patchset=0022。
+
+diff --git a/bridge/engine_api/include/engine_api.h b/bridge/engine_api/include/engine_api.h
+index 5ea1abf..6f2a710 100644
+--- a/bridge/engine_api/include/engine_api.h
++++ b/bridge/engine_api/include/engine_api.h
+@@ -329,6 +329,21 @@ ENGINE_API_EXPORT engine_result_t engine_get_renderer_info(
+ ENGINE_API_EXPORT engine_result_t engine_get_memory_stats(
+     engine_handle_t handle, engine_memory_stats_t* out_stats);
+ 
++/*
++ * Sets/queries the display fill mode for the final blit (IOSurface path only).
++ *   0 = contain (letterbox, keep aspect, black bars)
++ *   1 = cover   (scale to fill the surface; the overflowing edge is clipped
++ *                by the rasterizer — vertical overflow is cropped from the top
++ *                so VN bottom-aligned text stays visible)
++ *   2 = stretch (fill without preserving aspect — diagnostic)
++ * Effective from the next engine_tick. Defaults to 0.
++ * Requires a valid handle; safe to call from any thread.
++ */
++ENGINE_API_EXPORT engine_result_t engine_set_fill_mode(engine_handle_t handle,
++                                                        int32_t mode);
++ENGINE_API_EXPORT engine_result_t engine_get_fill_mode(engine_handle_t handle,
++                                                        int32_t* out_mode);
++
+ /*
+  * Returns last error message as UTF-8 null-terminated string.
+  * The returned pointer remains valid until next API call on the same handle.
 diff --git a/bridge/engine_api/src/engine_api.cpp b/bridge/engine_api/src/engine_api.cpp
-index fc96613..f07e4e5 100644
+index fc96613..c9abd30 100644
 --- a/bridge/engine_api/src/engine_api.cpp
 +++ b/bridge/engine_api/src/engine_api.cpp
 @@ -28,14 +28,20 @@ void krkr_GetSurfaceDimensions(uint32_t*, uint32_t*);
@@ -189,15 +232,15 @@ index fc96613..f07e4e5 100644
 +        attach_file_sink(tjs2_logger);
 +        attach_file_sink(plugin_logger);
 +        spdlog::flush_on(spdlog::level::trace);
-+        spdlog::info("[won-build] patchset=0021 runtime-log-file={}", wonLogPath);
++        spdlog::info("[won-build] patchset=0022 runtime-log-file={}", wonLogPath);
 +      } catch (const std::exception& e) {
-+        spdlog::warn("[won-build] patchset=0021 运行期日志文件 sink 创建失败：{}",
++        spdlog::warn("[won-build] patchset=0022 运行期日志文件 sink 创建失败：{}",
 +                     e.what());
 +      }
 +    } else {
 +      // [won 0020] HOME 缺失时文件 sink 整个不建——必须留痕，否则下次
 +      // 「日志文件不存在」会怀疑错方向。
-+      spdlog::warn("[won-build] patchset=0021 HOME 环境变量缺失，"
++      spdlog::warn("[won-build] patchset=0022 HOME 环境变量缺失，"
 +                   "engine-runtime.log 文件 sink 不可用");
 +    }
      g_startup_log_sink = std::make_shared<StartupLogSink>();
@@ -418,8 +461,185 @@ index fc96613..f07e4e5 100644
  #endif
  }
  
+@@ -2143,6 +2372,44 @@ const char* engine_get_last_error(engine_handle_t handle) {
+   return impl->last_error.c_str();
+ }
+ 
++// [WitchOnTheHolyNight patch 0022] 画面填充模式 —— 实现在 ui_stubs.cpp
++// （FlutterWindowLayer::UpdateDrawBuffer 每帧读取；游戏内 SetFullScreenMode
++// 与运行面板按钮共用这一个全局）。
++extern int WonGetFillMode();
++extern void WonSetFillMode(int mode);
++
++engine_result_t engine_set_fill_mode(engine_handle_t handle, int32_t mode) {
++  std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
++  engine_handle_s* impl = nullptr;
++  auto result = ValidateHandleLocked(handle, &impl);
++  if (result != ENGINE_RESULT_OK) {
++    return result;
++  }
++  WonSetFillMode(mode);
++  spdlog::info("engine_set_fill_mode: mode={}", mode);
++  impl->last_error.clear();
++  SetThreadError(nullptr);
++  return ENGINE_RESULT_OK;
++}
++
++engine_result_t engine_get_fill_mode(engine_handle_t handle,
++                                      int32_t* out_mode) {
++  if (out_mode == nullptr) {
++    return SetThreadErrorAndReturn(ENGINE_RESULT_INVALID_ARGUMENT,
++                                   "out_mode is null");
++  }
++  std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
++  engine_handle_s* impl = nullptr;
++  auto result = ValidateHandleLocked(handle, &impl);
++  if (result != ENGINE_RESULT_OK) {
++    return result;
++  }
++  *out_mode = WonGetFillMode();
++  impl->last_error.clear();
++  SetThreadError(nullptr);
++  return ENGINE_RESULT_OK;
++}
++
+ }  // extern "C"
+ 
+ #else
+@@ -2832,6 +3099,37 @@ const char* engine_get_last_error(engine_handle_t handle) {
+   return impl->last_error.c_str();
+ }
+ 
++engine_result_t engine_set_fill_mode(engine_handle_t handle, int32_t mode) {
++  (void)mode;
++  std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
++  engine_handle_s* impl = nullptr;
++  auto result = ValidateHandleLocked(handle, &impl);
++  if (result != ENGINE_RESULT_OK) {
++    return result;
++  }
++  impl->last_error.clear();
++  SetThreadError(nullptr);
++  return ENGINE_RESULT_OK;
++}
++
++engine_result_t engine_get_fill_mode(engine_handle_t handle,
++                                      int32_t* out_mode) {
++  if (out_mode == nullptr) {
++    return SetThreadErrorAndReturn(ENGINE_RESULT_INVALID_ARGUMENT,
++                                   "out_mode is null");
++  }
++  std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
++  engine_handle_s* impl = nullptr;
++  auto result = ValidateHandleLocked(handle, &impl);
++  if (result != ENGINE_RESULT_OK) {
++    return result;
++  }
++  *out_mode = 0;
++  impl->last_error.clear();
++  SetThreadError(nullptr);
++  return ENGINE_RESULT_OK;
++}
++
+ }  // extern "C"
+ 
+ #endif
+diff --git a/bridge/flutter_engine_bridge/ios/Classes/FlutterEngineBridgePlugin.swift b/bridge/flutter_engine_bridge/ios/Classes/FlutterEngineBridgePlugin.swift
+index e363eee..d3d79eb 100644
+--- a/bridge/flutter_engine_bridge/ios/Classes/FlutterEngineBridgePlugin.swift
++++ b/bridge/flutter_engine_bridge/ios/Classes/FlutterEngineBridgePlugin.swift
+@@ -182,12 +182,13 @@ public class FlutterEngineBridgePlugin: NSObject, FlutterPlugin {
+   }
+ 
+   deinit {
+-    for (textureId, _) in textures {
+-      registrar.textures().unregisterTexture(textureId)
+-    }
+-    for (textureId, _) in ioSurfaceTextures {
+-      registrar.textures().unregisterTexture(textureId)
+-    }
++    // [patch 0022] 真机 SIGSEGV 现场：插件 dealloc 时 registrar 已随
++    // Flutter 引擎销毁（LiveContainer/exitgame 拆卸期），unregisterTexture
++    // 会调进已释放对象（崩溃栈落在本插件 deinit + _Block_release +
++    // Flutter 层）。进程拆卸期注册表随引擎一起回收，这里不碰 registrar；
++    // 正常 dispose 走 disposeTexture/disposeIOSurfaceTexture 显式注销。
++    textures.removeAll()
++    ioSurfaceTextures.removeAll()
+   }
+ 
+   public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+diff --git a/bridge/flutter_engine_bridge/lib/flutter_engine_bridge.dart b/bridge/flutter_engine_bridge/lib/flutter_engine_bridge.dart
+index 7a247d9..c3bc30b 100644
+--- a/bridge/flutter_engine_bridge/lib/flutter_engine_bridge.dart
++++ b/bridge/flutter_engine_bridge/lib/flutter_engine_bridge.dart
+@@ -255,6 +255,23 @@ class FlutterEngineBridge {
+     return ffi.getFrameRenderedFlag();
+   }
+ 
++  /// 画面填充模式（patch 0022）：0=contain / 1=cover 铺满 / 2=stretch。
++  /// 仅 IOSurface 零拷贝通路生效；CPU 回读路安全地忽略。
++  Future<int> engineSetFillMode(int mode) async {
++    return _withFfiCall(
++      apiName: 'engine_set_fill_mode',
++      call: (ffi) => ffi.setFillMode(mode),
++    );
++  }
++
++  Future<int?> engineGetFillMode() async {
++    final ffi = _ffiBridge;
++    if (ffi == null) {
++      return null;
++    }
++    return ffi.getFillMode();
++  }
++
+   Future<int?> createTexture({required int width, required int height}) async {
+     try {
+       return await _platform.createTexture(width: width, height: height);
+diff --git a/bridge/flutter_engine_bridge/lib/src/ffi/engine_bindings.dart b/bridge/flutter_engine_bridge/lib/src/ffi/engine_bindings.dart
+index 3579123..12f65ca 100644
+--- a/bridge/flutter_engine_bridge/lib/src/ffi/engine_bindings.dart
++++ b/bridge/flutter_engine_bridge/lib/src/ffi/engine_bindings.dart
+@@ -314,6 +314,13 @@ typedef _EngineGetMemoryStatsDart =
+ typedef _EngineGetLastErrorNative = Pointer<Utf8> Function(Pointer<Void>);
+ typedef _EngineGetLastErrorDart = Pointer<Utf8> Function(Pointer<Void>);
+ 
++typedef _EngineSetFillModeNative = Int32 Function(Pointer<Void>, Int32);
++typedef _EngineSetFillModeDart = int Function(Pointer<Void>, int);
++typedef _EngineGetFillModeNative =
++    Int32 Function(Pointer<Void>, Pointer<Int32>);
++typedef _EngineGetFillModeDart =
++    int Function(Pointer<Void>, Pointer<Int32>);
++
+ class EngineBindings {
+   EngineBindings(DynamicLibrary library)
+     : engineGetRuntimeApiVersion = library
+@@ -405,6 +412,14 @@ class EngineBindings {
+       engineGetLastError = library
+           .lookupFunction<_EngineGetLastErrorNative, _EngineGetLastErrorDart>(
+             'engine_get_last_error',
++          ),
++      engineSetFillMode = library
++          .lookupFunction<_EngineSetFillModeNative, _EngineSetFillModeDart>(
++            'engine_set_fill_mode',
++          ),
++      engineGetFillMode = library
++          .lookupFunction<_EngineGetFillModeNative, _EngineGetFillModeDart>(
++            'engine_get_fill_mode',
+           );
+ 
+   final int Function(Pointer<Uint32>) engineGetRuntimeApiVersion;
+@@ -436,6 +451,8 @@ class EngineBindings {
+   final int Function(Pointer<Void>, Pointer<EngineMemoryStats>)
+   engineGetMemoryStats;
+   final Pointer<Utf8> Function(Pointer<Void>) engineGetLastError;
++  final int Function(Pointer<Void>, int) engineSetFillMode;
++  final int Function(Pointer<Void>, Pointer<Int32>) engineGetFillMode;
+ 
+   static String _lastLoadError = '';
+   static String get lastLoadError => _lastLoadError;
 diff --git a/bridge/flutter_engine_bridge/lib/src/ffi/engine_ffi.dart b/bridge/flutter_engine_bridge/lib/src/ffi/engine_ffi.dart
-index c97a35b..3118a47 100644
+index c97a35b..24994a9 100644
 --- a/bridge/flutter_engine_bridge/lib/src/ffi/engine_ffi.dart
 +++ b/bridge/flutter_engine_bridge/lib/src/ffi/engine_ffi.dart
 @@ -5,6 +5,24 @@ import 'package:ffi/ffi.dart';
@@ -447,7 +667,30 @@ index c97a35b..3118a47 100644
  class EngineFrameInfo {
    const EngineFrameInfo({
      required this.width,
-@@ -325,20 +343,16 @@ class EngineFfiBridge {
+@@ -294,6 +312,22 @@ class EngineFfiBridge {
+     return _bindings.engineSetSurfaceSize(_handle, width, height);
+   }
+ 
++  // 画面填充模式（patch 0022）：0=contain 黑边 / 1=cover 铺满裁切 / 2=stretch。
++  // 仅 IOSurface 零拷贝通路生效，CPU 回读路保持信箱。
++  int setFillMode(int mode) {
++    return _bindings.engineSetFillMode(_handle, mode);
++  }
++
++  int? getFillMode() {
++    final out = calloc<Int32>();
++    try {
++      final result = _bindings.engineGetFillMode(_handle, out);
++      return result == kEngineResultOk ? out.value : null;
++    } finally {
++      calloc.free(out);
++    }
++  }
++
+   EngineFrameInfo? getFrameDesc() {
+     final desc = calloc<EngineFrameDesc>();
+     try {
+@@ -325,20 +359,16 @@ class EngineFfiBridge {
        return Uint8List(0);
      }
  
@@ -477,7 +720,7 @@ index c97a35b..3118a47 100644
    }
  
    EngineFrameData? readFrameRgbaWithDesc({int maxRetries = 1}) {
-@@ -353,27 +367,23 @@ class EngineFfiBridge {
+@@ -353,27 +383,23 @@ class EngineFfiBridge {
          return EngineFrameData(info: frameDesc, pixels: Uint8List(0));
        }
  
@@ -728,10 +971,99 @@ index 60e8519..d147f53 100644
      __block NSString *inputText = nil;
      dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 diff --git a/cpp/core/environ/stubs/ui_stubs.cpp b/cpp/core/environ/stubs/ui_stubs.cpp
-index 4341de5..8d174ba 100644
+index 4341de5..559f6e3 100644
 --- a/cpp/core/environ/stubs/ui_stubs.cpp
 +++ b/cpp/core/environ/stubs/ui_stubs.cpp
-@@ -679,6 +679,31 @@ const std::vector<std::string> &TVPGetApplicationHomeDirectory() {
+@@ -12,6 +12,7 @@
+  */
+ 
+ #include <spdlog/spdlog.h>
++#include <atomic>
+ #include <string>
+ #include <vector>
+ #include <filesystem>
+@@ -42,6 +43,24 @@ void TVPSetPostDrawHook(void (*hook)()) { g_postDrawHook = hook; }
+ // Provides a logical window backed by the ANGLE EGL Pbuffer surface.
+ // Rendering output goes through glReadPixels in the engine_api layer.
+ // ---------------------------------------------------------------------------
++// [WitchOnTheHolyNight patch 0022] 画面填充模式（全程原子，Dart 线程设 / tick 线程读）
++//   0 = contain（信箱留黑边，现状行为）
++//   1 = cover（铺满：等比放大到撑满表面，溢出方向被 GPU 裁剪；垂直裁顶部——
++//       VN 文本框贴底，裁底会把对白裁没）
++//   2 = stretch（直接拉伸撑满，不保宽高比——诊断档）
++// 两个入口共用：FFI engine_set_fill_mode（运行面板按钮）与游戏内的
++// SetFullScreenMode（iWindowLayer 全屏模式 → 映射为 cover）。
++static std::atomic<int> g_won_fill_mode{0};
++
++// extern "C"：engine_api.cpp 的 extern "C" 块里按 C 链接引用这两个符号。
++extern "C" int WonGetFillMode() {
++    return g_won_fill_mode.load(std::memory_order_relaxed);
++}
++extern "C" void WonSetFillMode(int mode) {
++    mode = mode < 0 ? 0 : (mode > 2 ? 2 : mode);
++    g_won_fill_mode.store(mode, std::memory_order_relaxed);
++}
++
+ class FlutterWindowLayer : public iWindowLayer {
+ public:
+     explicit FlutterWindowLayer(tTJSNI_Window *owner)
+@@ -131,6 +150,15 @@ public:
+ 
+     void BringToFront() override {}
+ 
++    // [0022] 游戏侧「全屏模式」→ 映射为 cover 铺满（手机单表面平台的合理语义：
++    // 没有第二个显示器可切，全屏 = 画面撑满这块唯一的表面）。
++    void SetFullScreenMode(bool b) override {
++        fullscreen_ = b;
++        WonSetFillMode(b ? 1 : 0);
++        spdlog::info("FlutterWindowLayer: SetFullScreenMode({})", b);
++    }
++    bool GetFullScreenMode() override { return fullscreen_; }
++
+     void ShowWindowAsModal() override {
+         spdlog::warn("FlutterWindowLayer::ShowWindowAsModal: stub");
+     }
+@@ -273,7 +301,30 @@ public:
+         GLsizei vpX = 0, vpY = 0;
+         GLsizei vpW = static_cast<GLsizei>(fbW);
+         GLsizei vpH = static_cast<GLsizei>(fbH);
+-        if (texAspect > fbAspect) {
++        // [0022] 填充模式只在零拷贝通路生效：CPU 回读按 last_vp_* 抠帧，
++        // 负偏移/超界 viewport 会读错区域，信箱路保持原样最安全。
++        const int fillMode =
++            egl.HasIOSurface() ? (fullscreen_ ? 1 : WonGetFillMode()) : 0;
++        if (fillMode == 1 && texAspect > 0.f && fbAspect > 0.f) {
++            // cover 铺满：viewport 故意比 framebuffer 大/偏移为负，
++            // 超出部分由 GPU 光栅裁掉 —— 等价于对纹理做 cover 裁切，
++            // 不用动 shader。垂直方向**底对齐裁顶**（VN 文本框贴底）。
++            if (texAspect < fbAspect) {
++                vpW = static_cast<GLsizei>(fbW);
++                vpH = static_cast<GLsizei>(static_cast<float>(fbW) / texAspect);
++                vpX = 0;
++                vpY = static_cast<GLsizei>(fbH - vpH);  // 负值 → 裁顶部
++            } else {
++                vpH = static_cast<GLsizei>(fbH);
++                vpW = static_cast<GLsizei>(static_cast<float>(fbH) * texAspect);
++                vpY = 0;
++                vpX = static_cast<GLsizei>((fbW - vpW) / 2);
++            }
++        } else if (fillMode == 2) {
++            // stretch：不保宽高比撑满（诊断档）
++            vpX = 0;
++            vpY = 0;
++        } else if (texAspect > fbAspect) {
+             vpW = static_cast<GLsizei>(fbW);
+             vpH = static_cast<GLsizei>(static_cast<float>(fbW) / texAspect);
+             vpY = static_cast<GLsizei>((fbH - vpH) / 2);
+@@ -540,6 +591,7 @@ private:
+     tjs_int height_;
+     bool active_;
+     bool closing_;
++    bool fullscreen_ = false;
+ 
+     // Cached mouse position in surface coordinates.
+     // Updated by EngineLoop on pointer events, read by GetCursorPos().
+@@ -679,6 +731,31 @@ const std::vector<std::string> &TVPGetApplicationHomeDirectory() {
              while (!dir.empty() && dir.back() == '/')
                  dir.pop_back();
              s_appHomeDirs.push_back(dir);
@@ -763,6 +1095,31 @@ index 4341de5..8d174ba 100644
          } else {
              s_appHomeDirs.push_back(std::filesystem::current_path().string());
          }
+diff --git a/cpp/core/environ/win32/TVPWindow.h b/cpp/core/environ/win32/TVPWindow.h
+index cbaa1ee..1c2e05b 100644
+--- a/cpp/core/environ/win32/TVPWindow.h
++++ b/cpp/core/environ/win32/TVPWindow.h
+@@ -400,7 +400,10 @@ public:
+     void SetPosition(tjs_int, tjs_int) {}
+     void SetBorderStyle(tTVPBorderStyle) {}
+     void SetStayOnTop(bool) {}
+-    void SetFullScreenMode(bool) {}
++    // [WitchOnTheHolyNight patch 0022] 原来是**非虚**内联空桩：
++    // Form 是 iWindowLayer*，静态派发永远打不到 FlutterWindowLayer 的实现，
++    // 游戏侧「全屏模式」点了等于没点（真机实测按钮无效）。改 virtual。
++    virtual void SetFullScreenMode(bool) {}
+     tjs_int GetLeft() { return 0; }
+     tjs_int GetTop() { return 0; }
+     tjs_int GetMinWidth() { return 0; }
+@@ -410,7 +413,7 @@ public:
+     tjs_int GetInnerWidth() { return GetWidth(); }
+     tjs_int GetInnerHeight() { return GetHeight(); }
+     bool GetStayOnTop() { return false; }
+-    bool GetFullScreenMode() { return false; }
++    virtual bool GetFullScreenMode() { return false; }
+     [[nodiscard]] tTVPBorderStyle GetBorderStyle() const { return bsNone; }
+     void SetTrapKey(bool b) {}
+     [[nodiscard]] bool GetTrapKey() const { return false; }
 diff --git a/cpp/core/utils/win32/TVPTimer.cpp b/cpp/core/utils/win32/TVPTimer.cpp
 index 24c632e..704d8d5 100644
 --- a/cpp/core/utils/win32/TVPTimer.cpp
@@ -873,8 +1230,72 @@ index 495b076..28bed5b 100644
      /*
      FT_Render_Glyph でレンダリングしないと以下の各値は取得できない
      tjs_int t = baseline - FTFace->glyph->bitmap_top;
+diff --git a/cpp/core/visual/impl/TVPScreen.cpp b/cpp/core/visual/impl/TVPScreen.cpp
+index e0196dc..d8878e7 100644
+--- a/cpp/core/visual/impl/TVPScreen.cpp
++++ b/cpp/core/visual/impl/TVPScreen.cpp
+@@ -4,16 +4,27 @@
+ #include "Application.h"
+ #include "krkr_egl_context.h"
+ 
+-int tTVPScreen::GetWidth() { return 2048; }
++int tTVPScreen::GetWidth() {
++    // [WitchOnTheHolyNight patch 0022] 报真实表面尺寸：游戏设置里
++    // 「适应显示器比例/最大尺寸」拿这个算候选分辨率。之前恒报 2048，
++    // 与真机 2556x1179 对不上 →「全屏模式」语义错乱、按钮无效。
++    auto& egl = krkr::GetEngineEGLContext();
++    if (egl.IsValid()) {
++        uint32_t w =
++            egl.HasIOSurface() ? egl.GetIOSurfaceWidth() : egl.GetWidth();
++        if (w > 0) {
++            return static_cast<int>(w);
++        }
++    }
++    return 2048;
++}
+ int tTVPScreen::GetHeight() {
+-    // Use EGL surface dimensions if available, otherwise fallback to width
+     auto& egl = krkr::GetEngineEGLContext();
+     if (egl.IsValid()) {
+-        uint32_t w = egl.GetWidth();
+-        uint32_t h = egl.GetHeight();
+-        if (w > 0 && h > 0) {
+-            int baseW = GetWidth();
+-            return baseW * static_cast<int>(h) / static_cast<int>(w);
++        uint32_t h =
++            egl.HasIOSurface() ? egl.GetIOSurfaceHeight() : egl.GetHeight();
++        if (h > 0) {
++            return static_cast<int>(h);
+         }
+     }
+     return GetWidth();
+diff --git a/cpp/core/visual/impl/WindowImpl.cpp b/cpp/core/visual/impl/WindowImpl.cpp
+index 71acfe0..15ce512 100644
+--- a/cpp/core/visual/impl/WindowImpl.cpp
++++ b/cpp/core/visual/impl/WindowImpl.cpp
+@@ -533,6 +533,20 @@ void TVPEnumerateAllDisplayModes(std::vector<tTVPScreenMode> & modes)
+ {
+ 	modes.clear();
+ 
++#if !defined(_WIN32)
++	// [WitchOnTheHolyNight patch 0022] 单表面平台：唯一的「显示模式」就是
++	// 当前表面本身。桌面版枚举显示器模式供全屏切换；这里没有可切目标。
++	// 若返回空列表，游戏配置界面的「全屏模式」候选为空、按钮可能被禁用。
++	{
++		tTVPScreenMode sm;
++		sm.Width = tTVPScreen::GetWidth();
++		sm.Height = tTVPScreen::GetHeight();
++		sm.BitsPerPixel = 32;
++		modes.push_back(sm);
++	}
++	return;
++#endif
++
+ 	if(!TVPUseChangeDisplaySettings)
+ 	{
+ 		// if DisplaySettings APIs is not preferred
 diff --git a/cpp/core/visual/ogl/krkr_egl_context.cpp b/cpp/core/visual/ogl/krkr_egl_context.cpp
-index b3f8d4c..8924632 100644
+index b3f8d4c..cb57c6f 100644
 --- a/cpp/core/visual/ogl/krkr_egl_context.cpp
 +++ b/cpp/core/visual/ogl/krkr_egl_context.cpp
 @@ -12,13 +12,20 @@
@@ -899,7 +1320,7 @@ index b3f8d4c..8924632 100644
  #endif // __APPLE__
  
  #if defined(__ANDROID__)
-@@ -311,12 +318,17 @@ void EGLContextManager::DestroySurface() {
+@@ -311,16 +318,34 @@ void EGLContextManager::DestroySurface() {
  }
  
  // ---------------------------------------------------------------------------
@@ -919,7 +1340,24 @@ index b3f8d4c..8924632 100644
      if (context_ == EGL_NO_CONTEXT) {
          spdlog::error("AttachIOSurface: EGL context not initialized");
          return false;
-@@ -342,8 +354,11 @@ bool EGLContextManager::AttachIOSurface(uint32_t iosurface_id,
+     }
++    // [WitchOnTheHolyNight patch 0022] 必须先 MakeCurrent：
++    // 本函数在 Dart 调用线程上跑，而 EGL 上下文是 open_game_async 的
++    // 启动 worker 线程创建并 current 的——EGL current 是**线程私有**的。
++    // 不先 MakeCurrent，下面的 glGenTextures/glBindTexture/eglBindTexImage/
++    // glFramebufferTexture2D/glCheckFramebufferStatus 全部打到空上下文：
++    // iOS 真机日志实证 glCheckFramebufferStatus 返回 0x0（根本不是合法的
++    // FBO status）→ attach 失败 → 降级回 CPU 回读（每 tick ~8MB×3 拷贝
++    // 打满主线程 → 看门狗杀进程）。
++    if (!MakeCurrent()) {
++        spdlog::error("AttachIOSurface: MakeCurrent failed: 0x{:x}",
++                      eglGetError());
++        return false;
++    }
+     if (iosurface_id == 0 || width == 0 || height == 0) {
+         spdlog::error("AttachIOSurface: invalid parameters (id={}, {}x{})",
+                       iosurface_id, width, height);
+@@ -342,8 +367,11 @@ bool EGLContextManager::AttachIOSurface(uint32_t iosurface_id,
      eglGetConfigAttrib(display_, config_, EGL_BIND_TO_TEXTURE_TARGET_ANGLE,
                         &textureTarget);
      if (textureTarget == 0) {
@@ -933,7 +1371,7 @@ index b3f8d4c..8924632 100644
      }
      spdlog::info("AttachIOSurface: EGL_BIND_TO_TEXTURE_TARGET_ANGLE = 0x{:x}",
                   textureTarget);
-@@ -446,7 +461,7 @@ bool EGLContextManager::AttachIOSurface(uint32_t iosurface_id,
+@@ -446,7 +474,7 @@ bool EGLContextManager::AttachIOSurface(uint32_t iosurface_id,
      (void)height;
      spdlog::error("AttachIOSurface: not supported on this platform");
      return false;

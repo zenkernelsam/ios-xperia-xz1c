@@ -358,3 +358,48 @@ CPU 回读慢路径上一次拖慢 → past 增大 → 补跑更多 → 更拖�
 符号齐备；flutter analyze 0 issue / test 46/46；合集补丁重新生成
 （顺带修正：旧 bundle 混入了 0005 等编号补丁的 hunk，可能造成双重应用）。
 **iOS 真机验证未做——装包后看 `帧通路=IOSURFACE 零拷贝` 日志行确认通路。**
+
+## patchset=0022（2026-10-02 凌晨）—— 零拷贝真机打通 + 全屏铺满 + exitgame 干净退出
+
+**0021 包真机三报**（新 WitchOnTheHolyNight-debug.log + engine-runtime.log +
+IMG_6858/6859）：「可以流畅加载游戏了」，但：
+- 日志 `帧通路=CPU 回读` + `AttachIOSurface: FBO incomplete: 0x0` —— 零拷贝
+  在真机 attach 失败，0021 只是摘了编译门还不够。
+- 默认窗口模式两侧大黑边，游戏内「全屏模式」按钮点了没反应。
+- 点 exitgame → `TVPTerminated` → tick 恒返 -2 空转 → `FlutterWindowLayer::
+  Close` → 插件 deinit 期 SIGSEGV（栈：本插件 + _Block_release + Flutter）。
+
+**逐项定因与修法**：
+
+1. **FBO status=0x0 的根因**：`AttachIOSurface` 在 Dart 调用线程执行，而
+   EGL 上下文由 `engine_open_game_async` 的启动 worker 创建并 current ——
+   EGL current 是**线程私有**状态。Dart 线程上 `glGenTextures`/
+   `eglBindTexImage`/`glCheckFramebufferStatus` 全部打到空上下文 →
+   status 返回 0x0（非法值而非 0x8CD5 等合法不完整码）。
+   **修法**：Attach 开头 `MakeCurrent()`（已有现成方法，会自动选
+   WindowSurface/Pbuffer）。真机若仍失败，日志会给出真实的 FBO status。
+2. **全屏按钮无效**：`iWindowLayer::SetFullScreenMode`/`GetFullScreenMode`
+   在 `TVPWindow.h` 是**非虚**内联空桩——`Form`（iWindowLayer*）静态派发
+   永远打不到 `FlutterWindowLayer`。改 virtual + 派生类实现：
+   手机单表面平台的「全屏」语义 = cover 铺满（无第二显示器可切）。
+   配套：`tTVPScreen::GetWidth/Height` 改报真实表面尺寸（原来恒 2048x1152
+   → 游戏「适应显示器」选项算错）；`TVPEnumerateAllDisplayModes` 非 Win32
+   分支返回当前表面为唯一模式（否则游戏全屏候选列表为空）。
+   `UpdateDrawBuffer` cover 实现 = viewport 负偏移/超界让 GPU 光栅裁
+   （不动 shader）；垂直**底对齐裁顶**（VN 文本框贴底，裁底会裁没对白）。
+   另有 FFI `engine_set_fill_mode` + 运行面板「填充」循环按钮直达同一
+   全局 `g_won_fill_mode` —— 即使游戏内按钮因 KAG 侧禁用点不动，用户
+   也能从面板铺满。
+3. **exitgame 冻住**：`TVPTerminated` 后 tick 恒返 -2 "runtime has been
+   terminated"，原实现只每 120 tick 刷 warn 继续跑 → 画面冻住、BGM 残留。
+   **修法**：Dart tick 检测到 `terminated` → `_terminateAndExit()` =
+   `stop()`（幂等销毁+镜像日志）+ `exit(0)`（LiveContainer 即回启动器）。
+4. **deinit SIGSEGV**：进程拆卸期插件 dealloc → `registrar.textures()
+   .unregisterTexture` 调进已释放对象。**修法**：deinit 只清字典不碰
+   registrar（注册表随 Flutter 引擎一并回收；正常路径走显式 dispose）。
+
+**验证**：macOS/iOS release 编译链接过；`patchset=0022`、`engine_set_fill_mode`、
+`SetFullScreenMode({}`、`MakeCurrent failed` 均实证在 libengine_project.a；
+flutter analyze 0 / test 46/46 / test_scripts 79/79 / smoke 5/5；
+合集补丁重生成并在干净 worktree 验证逐字节一致（0011-0022）。
+**真机待验证**：`帧通路=IOSURFACE 零拷贝`、全屏按钮、exitgame 干净退出。

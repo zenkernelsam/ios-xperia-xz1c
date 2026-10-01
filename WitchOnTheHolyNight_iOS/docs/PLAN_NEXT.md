@@ -1,42 +1,33 @@
-# 下一步正式待办（重启后从这里开工）
+## 当前状态（2026-10-02 凌晨，patchset=0022 已编译验证、待出包上真机）
 
-> 作者：Qoder（AI 协作）；需求方：ciscohe
-> 本文件是下一轮开工的唯一入口。背景：`docs/HANDOVER_FONT_INPUT.md`、
-> `docs/DECISION_LOG.md`（逐条结论与证据）。
-> 验收标准：**iOS 为准**（macOS 只做"能否启动/能否编译"的冒烟）。
+- **0021 包真机三报**（新日志+截图）：「好了许多，可以流畅加载游戏」——
+  但帧通路仍是 CPU 回读（AttachIOSurface FBO status=0x0 失败），
+  流畅是 0021 的 Dart 侧改动（pending 不上屏）+ 加载优化的功劳。
+- **0022 已修**（针对三报的三点）：
+  ① `AttachIOSurface` 补 `MakeCurrent()`——EGL current 是线程私有的，
+    attach 跑在 Dart 线程而上下文是启动 worker 建的 → GL 调用全落空 →
+    FBO status=0x0。这是 0021 包仍走 CPU 回读的根因。
+  ② 游戏内「全屏模式」按钮无效 → `iWindowLayer::SetFullScreenMode`
+    原是非虚内联空桩（Form 静态派发打不到），改 virtual +
+    `FlutterWindowLayer` 实现 → cover 铺满；`tTVPScreen` 报真实表面
+    尺寸（原来恒 2048）；`TVPEnumerateAllDisplayModes` 单表面平台
+    返回当前模式（否则全屏候选为空）；运行面板新增「填充」循环按钮
+    （信箱/铺满/拉伸，FFI `engine_set_fill_mode` 直达同一全局）。
+  ③ 点 exitgame 冻住只剩 BGM → tick 检测 `terminated` → 干净 stop
+    + `exit(0)`（LiveContainer 里即退回启动器）；插件 deinit 不再对
+    已死 registrar `unregisterTexture`（真机 SIGSEGV 现场）。
+  详见 DECISION_LOG §0022。
 
----
-
-## 当前状态（2026-10-01 夜，patchset=0021 已编译验证、待出包上真机）
-
-- **0020 包真机二报定因**（新日志 20:53 会话）：无 [won-hang]（非锁死）；
-  `past≈32` 稳态 = CPU 回读把主线程打满（~8MB×3/tick）→ 看门狗杀进程。
-  「点对话画面突然放大弹回」= pending 期过渡尺寸帧照常上屏的副作用。
-- **0021 已修**：① 摘掉 `AttachIOSurface` 的 macOS-only 门 → iOS 零拷贝
-  通路打通（ANGLE iOS 库符号/框架链接均已实证）；② iosurface 模式 desc
-  恒报表面尺寸；③ Dart 过渡尺寸 pending 期不上屏 + 交替复位 + 90tick
-  兜底；④ past 告警阈值 8→96。详见 DECISION_LOG §0021。
-
-### 0020 定因存档
+### 0020/0021 定因存档
 
 - 上一轮：能进游戏、中文正常、点击精准、二指呼菜单 ✓
-- **本轮真机日志（WitchOnTheHolyNight-debug.log，19:26/19:27 两局）定因**：
-  两局死亡模式一致 —— 反复「采纳同一出帧尺寸 + 重建纹理」（17 连击 1024x576），
-  最后一行停在「采纳 2048x1024（系统菜单分辨率）」后 Dart 全静默 ~26s → 进程被杀。
-- **根因 Bug A（已修）**：`engine_controller.dart` 出帧尺寸稳定检测误用
-  `_surfaceWidth/_surfaceHeight`（锁定的**输入空间** 2096x1179）当基准，
-  凡是出帧≠输入空间的场景每 8 帧重新「采纳」并重建纹理 → 内存/GPU 颠簸 +
-  「采纳 2048x1024」那次 `engine_set_surface_size` 把输入空间也改了，
-  引发连锁卡顿直至 `engine_tick` 同步 FFI 阻塞 → iOS 看门狗 ~20s 杀进程。
-  **修法**：新增 `_adoptedFrameWidth/Height` 做采纳基准；输入空间只在
-  「首组稳定尺寸≠请求值」时同步一次；纹理全程单 id（见下）。
-- **连带根因（已修）**：`ProgressAllTimer` 追帧无上限 → 加 40-cap
-  （对齐 `TimerImpl.cpp:132` 的 `n>40` 丢弃语义，`TVPTimer.cpp:127`）。
-  `[won-hang]` 看门狗线程落地（0019 计划里一直没写监控线程）。
-- 其余已修见 DECISION_LOG §0020。产物自检：`patchset=0020`/`won-hang` 均在
-  macOS dylib 内；`flutter analyze` 0 issue；smoke_case_sensitive 5/5；
-  test_scripts 79/79。
-- **未验证**：真机尚未跑 0020 包 ⇒ 不能宣布卡死已修。
+- **0020 真机日志（19:26/19:27 两局）**：反复「采纳同一出帧尺寸+重建纹理」
+  → Bug A（采纳基准误用输入空间）已修。
+- **0021 真机日志（20:53 会话）**：无 [won-hang]（非锁死）；`past≈32` 稳态
+  = CPU 回读打满主线程 → 看门狗杀；变形闪回=过渡尺寸帧照常上屏。均已修，
+  但 IOSurface attach 在真机失败（FBO 0x0）——0022 已补 MakeCurrent。
+- 其余已修见 DECISION_LOG §0020/§0021。
+- **未验证**：真机尚未跑 0022 包 ⇒ 零拷贝/全屏/exitgame 退出待确认。
 
 **开工第一件事**：`git log --oneline -3` → `./tools/preflight.sh`。
 

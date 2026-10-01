@@ -438,8 +438,19 @@ class EngineController extends ChangeNotifier {
       if (session != _session) return;
       _tickCount++;
       _consecutiveTickFailures = 0;
-      if (tickResult != 0 && _tickCount % 120 == 0) {
-        DLog.w('engine', 'engine_tick 返回=$tickResult${_lastErrorSuffix()}');
+      if (tickResult != 0) {
+        final lastErr = _bridge.engineGetLastError();
+        // [patch 0022] 游戏内点 exitgame → TVPTerminated → tick 恒返 -2。
+        // 原实现只会继续空转 + 每 120 tick 刷一条 warn，游戏死在
+        // 「画面冻住、BGM 还在响」的状态直到用户强杀。识别到终止就
+        // 干净收尾并退出进程（LiveContainer 里即回到启动器）。
+        if (lastErr.contains('terminated')) {
+          unawaited(_terminateAndExit());
+          return;
+        }
+        if (_tickCount % 120 == 0) {
+          DLog.w('engine', 'engine_tick 返回=$tickResult（引擎自述：$lastErr）');
+        }
       }
       await _presentFrame(session);
       if (session != _session) return;
@@ -828,7 +839,36 @@ class EngineController extends ChangeNotifier {
     _startTickLoop(60);
   }
 
+  /// 画面填充模式（patch 0022）：0=contain / 1=cover 铺满 / 2=stretch。
+  /// 仅 IOSurface 零拷贝通路生效；CPU 回读路引擎侧安全忽略。
+  Future<int> setFillMode(int mode) async {
+    final result = await _bridge.engineSetFillMode(mode);
+    DLog.i('engine', '画面填充模式=$mode result=$result');
+    return result;
+  }
+
+  Future<int?> getFillMode() => _bridge.engineGetFillMode();
+
   // ---- 收尾 --------------------------------------------------------------
+
+  bool _terminating = false;
+
+  /// 引擎主动终止（游戏内 exitgame → TVPTerminated）：干净 stop 后退出进程。
+  /// LiveContainer 里进程退出即回到启动器 —— 这正是用户预期的「退出游戏」。
+  Future<void> _terminateAndExit() async {
+    if (_terminating) return;
+    _terminating = true;
+    DLog.i('engine', '引擎请求终止（exitgame）—— 停止引擎并退出进程');
+    _setStatus('已退出');
+    try {
+      await stop();
+    } catch (err) {
+      DLog.w('engine', '终止收尾异常（仍退出进程）', err);
+    }
+    // 给日志 flush 一点时间（DLog 文件写入是异步的）
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    exit(0);
+  }
 
   Future<void> stop() async {
     DLog.i('engine', '停止引擎');
