@@ -49,27 +49,36 @@ pub(crate) fn udp_echo_origin() -> std::net::SocketAddr {
     addr
 }
 
+/// Serialized: a dozen concurrent sing-box instances plus their QUIC
+/// handshakes stampede loopback and flake the run, so each cell holds
+/// this lock from spawn to teardown.
+static CELL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The peer child — kills on drop so a panicking cell never leaves the
-/// process (and the inherited pipe handles it keeps open) running.
-pub(crate) struct NodeProc(pub std::process::Child);
+/// process (and the inherited pipe handles it keeps open) running, then
+/// releases the cell lock.
+pub(crate) struct NodeProc {
+    ch: std::process::Child,
+    _cell: std::sync::MutexGuard<'static, ()>,
+}
 
 impl std::ops::Deref for NodeProc {
     type Target = std::process::Child;
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.ch
     }
 }
 
 impl std::ops::DerefMut for NodeProc {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        &mut self.ch
     }
 }
 
 impl Drop for NodeProc {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.ch.kill();
+        let _ = self.ch.wait();
     }
 }
 
@@ -78,6 +87,7 @@ impl Drop for NodeProc {
 /// started` log line (works for UDP inbounds a TCP probe cannot see).
 /// Panics — never skips — when the exe is absent or refuses to listen.
 pub(crate) fn sing_box_node(inbound_json: &str) -> (u16, NodeProc) {
+    let cell = CELL.lock().unwrap_or_else(|e| e.into_inner());
     let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..\\.tools\\peers\\sing-box-1.14.1-windows-amd64\\sing-box.exe");
     assert!(exe.exists(), "sing-box.exe missing under .tools/peers");
@@ -135,7 +145,13 @@ pub(crate) fn sing_box_node(inbound_json: &str) -> (u16, NodeProc) {
         match rx.recv_timeout(std::time::Duration::from_millis(200)) {
             Ok(line) => {
                 if line.contains("server started") || line.contains("listening") {
-                    return (port, NodeProc(child));
+                    return (
+                        port,
+                        NodeProc {
+                            ch: child,
+                            _cell: cell,
+                        },
+                    );
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}

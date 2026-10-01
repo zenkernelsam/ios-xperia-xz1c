@@ -3034,4 +3034,26 @@ mod tests {
         assert_echo(&mut *conn, b"SHADOWCORE-ORIGIN-OK", "shadowsocks/sing-box");
         let _ = node_proc.kill();
     }
+
+    /// Native ss-udp against the same inbound — `[salt][addr][payload]`
+    /// AEAD datagrams on the node's own UDP socket, not UoT.
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn ss_carries_a_native_datagram_through_a_sing_box_node() {
+        use crate::backend::interop_test::{assert_udp_echo, sing_box_node, udp_echo_origin};
+        let origin = udp_echo_origin();
+        let (port, mut node_proc) = sing_box_node(
+            r#"{"type":"shadowsocks","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"method":"aes-256-gcm","password":"shadowcore-ss"}"#,
+        );
+        let mut s = node("127.0.0.1", port);
+        s.password = "shadowcore-ss".into();
+        s.method = "aes-256-gcm".into();
+        s.uot = 0;
+        let backend = new(&s).expect("backend");
+        let mut chan = backend
+            .dial_udp(&origin.ip().to_string(), origin.port(), 1, false)
+            .expect("dial_udp");
+        assert_udp_echo(&mut *chan, b"SHADOWCORE-ORIGIN-OK", "ss-udp/sing-box");
+        let _ = node_proc.kill();
+    }
 }

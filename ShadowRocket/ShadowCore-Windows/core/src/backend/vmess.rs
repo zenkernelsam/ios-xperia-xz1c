@@ -2977,6 +2977,31 @@ mod tests {
         let _ = node_proc.kill();
     }
 
+    /// VLESS over the same grpc transport — the plaintext head and raw
+    /// member bytes inside `/{svc}/Tun` POST DATA payloads.
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn vless_grpc_exchanges_with_a_sing_box_node() {
+        let origin = echo_origin();
+        let (port, mut node_proc) = sing_box_node(
+            r#"{"type":"vless","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","uuid":"de305d54-75b4-431b-adb2-eb6b9e546014"}],"transport":{"type":"grpc","service_name":"svc"},"tls":{"enabled":true,"certificate_path":"__CERT__","key_path":"__KEY__"}}"#,
+        );
+        let mut srv = node("VLESS");
+        srv.port = port;
+        srv.method = "none".into();
+        srv.obfs = "grpc".into();
+        srv.path = "svc".into();
+        srv.tls = true;
+        srv.sni = "pkcs12-test".into();
+        srv.allow_insecure = true;
+        let backend = new(&srv).expect("backend");
+        let mut conn = backend
+            .dial(&origin.to_string())
+            .expect("dial through the sing-box vless+grpc node");
+        assert_echo(&mut *conn, MARKER, "vless+grpc/sing-box");
+        let _ = node_proc.kill();
+    }
+
     /// The `xtls == 2` splice path end-to-end: an Xray `vless+tls` inbound
     /// with `flow=xtls-rprx-vision` frames our writes and de-frames its own.
     #[test]

@@ -1218,4 +1218,28 @@ mod tests {
         assert_echo(&mut *conn, b"SHADOWCORE-ORIGIN-OK", "trojan+tls/sing-box");
         let _ = node_proc.kill();
     }
+
+    /// Trojan UDP-associate over the same TLS session — the `[0x03][addr]`
+    /// head plus `[addr][len:2][CRLF][payload]` datagram framing checked
+    /// by sing-box's own inbound.
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn trojan_carries_a_datagram_through_a_sing_box_node() {
+        use crate::backend::interop_test::{assert_udp_echo, sing_box_node, udp_echo_origin};
+        let origin = udp_echo_origin();
+        let (port, mut node_proc) = sing_box_node(
+            r#"{"type":"trojan","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","password":"shadowcore-trojan"}],"tls":{"enabled":true,"certificate_path":"__CERT__","key_path":"__KEY__"}}"#,
+        );
+        let mut s = node("127.0.0.1", port);
+        s.tls = true;
+        s.sni = "pkcs12-test".into();
+        s.allow_insecure = true;
+        let backend = new(&s).expect("backend");
+        assert!(backend.udp_capable(), "the backend advertises UDP");
+        let mut chan = backend
+            .dial_udp(&origin.ip().to_string(), origin.port(), 1, false)
+            .expect("dial_udp");
+        assert_udp_echo(&mut *chan, b"SHADOWCORE-ORIGIN-OK", "trojan-udp/sing-box");
+        let _ = node_proc.kill();
+    }
 }
