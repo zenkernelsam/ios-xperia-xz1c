@@ -59,7 +59,6 @@ impl SshBackend {
         // a mux socket kind, so the chain gate passes it straight through.
         let sock = crate::chain_proxy::connect_server(&self.srv)
             .map_err(|e| io::Error::new(e.kind(), format!("connect error ({e})")))?;
-        sock.set_nodelay(true).ok();
         // `plugin=shadow-tls` — the mimic handshake wraps the node socket
         // before the SSH banner exchange (`supportsPluginForward`).
         let io = self

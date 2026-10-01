@@ -1719,7 +1719,6 @@ fn open_over(
         Io::Udp(u)
     } else {
         let t = crate::chain_proxy::connect_server(srv)?;
-        t.set_nodelay(true).ok();
         Io::Tcp(srv.shadow_tls_over(t)?)
     };
     let mut inner = Inner {

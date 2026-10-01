@@ -277,7 +277,6 @@ impl Http {
             self.exempt,
             self.tfo,
         )?;
-        stream.set_nodelay(true).ok();
         self.connect_over(Some(stream))
     }
 

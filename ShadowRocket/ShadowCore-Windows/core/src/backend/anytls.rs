@@ -655,7 +655,6 @@ impl AnyTls {
             Some(t) => t,
             None => {
                 let tcp = crate::chain_proxy::connect_server(&self.srv)?;
-                tcp.set_nodelay(true).ok();
                 let sni = if self.srv.sni.is_empty() {
                     self.srv.host.clone()
                 } else {

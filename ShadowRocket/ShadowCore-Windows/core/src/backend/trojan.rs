@@ -179,7 +179,6 @@ impl Trojan {
             Some(t) => t,
             None => {
                 let stream = crate::chain_proxy::connect_server(&self.srv)?;
-                stream.set_nodelay(true).ok();
                 self.srv.shadow_tls_over(stream)?
             }
         };

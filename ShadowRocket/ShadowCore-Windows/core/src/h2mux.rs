@@ -847,7 +847,6 @@ impl H2MuxSession {
             .next()
             .ok_or(io::ErrorKind::NotFound)?;
         let tcp = TcpStream::connect(addr)?;
-        tcp.set_nodelay(true).ok();
         // Two TLS regimes: the *promoted* socket (`suppress_alpn`) was a
         // plain backend socket whose `maybeStartTLS` consulted the
         // backend's `backendTlsSettings` gate on the pre-switch server —

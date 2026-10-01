@@ -913,7 +913,6 @@ impl super::Backend for WsPluginBackend {
     fn dial(&self, _target: &str) -> io::Result<Box<dyn Stream>> {
         let tcp =
             crate::chain_proxy::connect_gated(self.dial.host(), self.dial.port(), self.exempt)?;
-        tcp.set_nodelay(true).ok();
         self.ws_leg(Box::new(crate::io_util::TcpStreamBox(tcp)))
     }
 

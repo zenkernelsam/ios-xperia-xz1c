@@ -539,7 +539,6 @@ impl Socks {
             self.exempt,
             self.tfo,
         )?;
-        stream.set_nodelay(true).ok();
         // `plugin=shadow-tls` wraps the socket under the TLS stage.
         let io: Box<dyn Stream> = match &self.stls {
             Some(cfg) => Box::new(crate::shadowtls::connect(stream, cfg)?),

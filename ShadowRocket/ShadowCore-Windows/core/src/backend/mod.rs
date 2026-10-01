@@ -3124,7 +3124,6 @@ impl Backend for TlsBackend {
             self.exempt,
             self.tfo,
         )?;
-        tcp.set_nodelay(true).ok();
         let io: Box<dyn Stream> = match &self.stls {
             Some(cfg) => Box::new(crate::shadowtls::connect(tcp, cfg)?),
             None => Box::new(crate::io_util::TcpStreamBox(tcp)),

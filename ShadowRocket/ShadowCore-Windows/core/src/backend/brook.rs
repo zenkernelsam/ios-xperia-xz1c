@@ -195,7 +195,6 @@ impl Brook {
             "" => {
                 if let Some(cfg) = stls {
                     let tcp = crate::chain_proxy::connect_server(&self.srv)?;
-                    tcp.set_nodelay(true).ok();
                     let io = crate::shadowtls::connect(tcp, &cfg)?;
                     return Ok(Carrier::Tls(RecordStream::over(
                         Box::new(io),
@@ -209,7 +208,6 @@ impl Brook {
             }
             "ws" | "websocket" => {
                 let tcp = crate::chain_proxy::connect_server(&self.srv)?;
-                tcp.set_nodelay(true).ok();
                 if let Some(cfg) = stls {
                     let mut io = crate::shadowtls::connect(tcp, &cfg)?;
                     let tail = Brook::obfs_handshake(&mut io, &self.srv, false)?;
@@ -230,7 +228,6 @@ impl Brook {
             // `wss`: flags 2|4 — backend TLS under the same request wrap.
             _ => {
                 let tcp = crate::chain_proxy::connect_server(&self.srv)?;
-                tcp.set_nodelay(true).ok();
                 let sni = if self.srv.sni.is_empty() {
                     self.srv.host.clone()
                 } else {

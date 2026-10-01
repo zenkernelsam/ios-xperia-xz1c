@@ -813,7 +813,6 @@ impl Session {
             .next()
             .ok_or_else(|| invalid(format!("{}:{} resolves to nothing", srv.host, srv.port)))?;
         let tcp = TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(5))?;
-        tcp.set_nodelay(true).ok();
         let mut io = srv.shadow_tls_over(tcp)?;
         // `usingTLS` → `startTLS` runs before any session bytes; the chain
         // socket's `isSecure` is what the WS Host rule reads.

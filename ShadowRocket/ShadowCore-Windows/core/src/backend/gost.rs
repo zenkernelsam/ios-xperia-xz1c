@@ -297,7 +297,6 @@ impl Gost {
             Some(t) => t,
             None => {
                 let tcp = crate::chain_proxy::connect_server(&self.srv)?;
-                tcp.set_nodelay(true).ok();
                 self.srv.shadow_tls_over(tcp)?
             }
         };
@@ -390,7 +389,6 @@ impl Gost {
             }));
         }
         let tcp = crate::chain_proxy::connect_server(&self.srv)?;
-        tcp.set_nodelay(true).ok();
         let mut io = self.srv.shadow_tls_over(tcp)?;
         io.write_all(&handshake(&self.srv, &addr, true))?;
         // Datagram channels are poll-driven: WouldBlock on recv is how the

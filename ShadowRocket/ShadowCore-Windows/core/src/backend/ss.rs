@@ -237,7 +237,6 @@ impl SsStream {
         // once the header is on its way, so a slow node does not stall the poll
         // loop during the handshake.
         let tcp = crate::chain_proxy::connect_server(srv)?;
-        tcp.set_nodelay(true).ok();
         SsStream::with_tcp(tcp, params)
     }
 
@@ -705,7 +704,6 @@ impl Shadowsocks {
             return Ok(Box::new(sess.open()?));
         }
         let tcp = crate::chain_proxy::connect_server(srv)?;
-        tcp.set_nodelay(true).ok();
         // `plugin=shadow-tls` wraps the socket under the obfs disguise.
         self.open_obfs_over(srv.shadow_tls_over(tcp)?, false)
     }
@@ -759,7 +757,6 @@ impl Backend for Shadowsocks {
                 // `plugin=shadow-tls` — the mimic handshake wraps the node
                 // socket before the record layer speaks (`supportsPluginForward`).
                 let tcp = crate::chain_proxy::connect_server(&self.srv)?;
-                tcp.set_nodelay(true).ok();
                 let io = crate::shadowtls::connect(tcp, &cfg)?;
                 let mut stream = RecordStream::over(Box::new(io), self.params())?;
                 stream.write_all(&header)?;
@@ -896,7 +893,6 @@ impl Backend for Shadowsocks {
                 // `plugin=shadow-tls` — UoT rides the same wrapped socket
                 // as the TCP path.
                 let tcp = crate::chain_proxy::connect_server(&self.srv)?;
-                tcp.set_nodelay(true).ok();
                 let io = crate::shadowtls::connect(tcp, &cfg)?;
                 let mut st = RecordStream::over(Box::new(io), self.params())?;
                 st.write_all(&head)?;

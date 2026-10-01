@@ -18,7 +18,6 @@ impl Backend for Direct {
         // `connectToAddress:`'s `type != 2` gate — a direct target always
         // chains when the chain proxy is armed.
         let stream = crate::chain_proxy::connect_target(target)?;
-        stream.set_nodelay(true).ok();
         stream.set_read_timeout(Some(Duration::from_secs(300))).ok();
         Ok(Box::new(TcpStreamBox(stream)))
     }

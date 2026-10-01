@@ -57,7 +57,6 @@ fn open_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
         return mkcp_socket(srv);
     }
     let tcp = crate::chain_proxy::connect_server(srv)?;
-    tcp.set_nodelay(true).ok();
     // `plugin=shadow-tls` — the mimic handshake wraps the node socket before
     // the backend's own stage (`supportsPluginForward`).
     let io = srv.shadow_tls_over(tcp)?;

@@ -3492,7 +3492,6 @@ impl LuaBackend {
             Some(t) => t,
             None => {
                 let tcp = crate::chain_proxy::connect_server(&self.srv)?;
-                tcp.set_nodelay(true).ok();
                 self.srv.shadow_tls_over(tcp)?
             }
         };

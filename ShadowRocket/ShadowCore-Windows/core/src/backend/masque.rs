@@ -1163,7 +1163,6 @@ impl H2Dev {
         // plain TCP socket) applies; no chain-proxy gate is known for the
         // masque h2 path, so the dial is exempt.
         let tcp = crate::chain_proxy::connect_gated(cfg.dial.host(), cfg.dial.port(), true)?;
-        tcp.set_nodelay(true).ok();
         let config = rustls_config(cfg, b"h2")?;
         let tls = tls::connect_config(tcp, &cfg.sni, config)?;
         // `masque_tls_init`'s ALPN check: absent tolerated, wrong rejected.

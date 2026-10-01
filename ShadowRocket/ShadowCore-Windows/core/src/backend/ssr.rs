@@ -127,7 +127,6 @@ impl Backend for Ssr {
             return self.dial_inner(Box::new(stream), target);
         }
         let tcp = crate::chain_proxy::connect_server(&self.srv)?;
-        tcp.set_nodelay(true).ok();
         self.dial_inner(self.srv.shadow_tls_over(tcp)?, target)
     }
 

@@ -1592,7 +1592,6 @@ fn handle(
     entry: Option<Arc<ShareStream>>,
 ) -> std::io::Result<()> {
     let _done = MarkDone(entry.clone());
-    c.set_nodelay(true).ok();
     // `readLocalDataWithTag:maxLength:` — the handshake tags (-1/-3/-10/-19)
     // read with a 5s timeout; every other stage (tag -4/-9/-16, relay reads)
     // and every write use -1 = no timeout at all.

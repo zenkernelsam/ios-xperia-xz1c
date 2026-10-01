@@ -2147,7 +2147,6 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     impl Peer {
         fn accept(l: &TcpListener) -> Peer {
             let (tcp, _) = l.accept().unwrap();
-            tcp.set_nodelay(true).ok();
             let mut cfg = rustls::ServerConfig::builder()
                 .with_no_client_auth()
                 .with_single_cert(

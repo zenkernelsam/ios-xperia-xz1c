@@ -672,7 +672,6 @@ impl OcDevice {
         // applies and the dial races the v4-primary/v6+300ms families.
         let tcp = crate::chain_proxy::connect_gated(&host, port, false)
             .map_err(|e| bad(format!("connect error: {e}")))?;
-        tcp.set_nodelay(true).ok();
         tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
 

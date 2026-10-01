@@ -156,7 +156,6 @@ impl Http2 {
     /// `tlsSettingsForTcpSocket:` → `backendTlsSettings`.
     fn transport(&self) -> io::Result<Box<dyn Stream>> {
         let tcp = crate::chain_proxy::connect_server(&self.srv)?;
-        tcp.set_nodelay(true).ok();
         self.transport_over(self.srv.shadow_tls_over(tcp)?, false)
     }
 

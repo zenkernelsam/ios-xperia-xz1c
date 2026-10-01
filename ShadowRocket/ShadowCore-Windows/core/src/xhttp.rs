@@ -1825,7 +1825,6 @@ pub(crate) fn dial(
         .next()
         .ok_or(io::ErrorKind::NotFound)?;
     let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
-    tcp.set_nodelay(true).ok();
     if !srv.tls {
         return Ok(Box::new(TcpStreamBox(tcp)));
     }
@@ -2840,7 +2839,6 @@ mod tests {
 
         let handle = std::thread::spawn(move || {
             let (mut conn, _) = listener.accept().unwrap();
-            conn.set_nodelay(true).ok();
             let head = read_head(&mut conn);
             assert!(String::from_utf8_lossy(&head).starts_with("POST "));
             conn.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")

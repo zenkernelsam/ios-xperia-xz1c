@@ -157,7 +157,6 @@ impl SudokuBackend {
             self.cfg.dial.port(),
             self.chain_exempt,
         )?;
-        tcp.set_nodelay(true).ok();
         match &self.stls {
             Some(cfg) if cfg.version == 2 || cfg.version == 3 => {
                 Ok(Box::new(crate::shadowtls::connect(tcp, cfg)?))

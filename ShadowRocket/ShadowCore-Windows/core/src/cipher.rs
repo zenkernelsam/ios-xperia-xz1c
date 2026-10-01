@@ -2725,7 +2725,6 @@ mod tests {
         let master = ss::evp_bytes_to_key(b"shadowcore-interop", 32);
 
         let mut tcp = std::net::TcpStream::connect(&addr).expect("connect to the Go server");
-        tcp.set_nodelay(true).ok();
 
         // Client direction: its own salt, then the address header and payload
         // in the first record, which is how SS carries the request line.
