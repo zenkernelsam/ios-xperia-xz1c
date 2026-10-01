@@ -31,6 +31,24 @@ pub(crate) fn echo_origin() -> std::net::SocketAddr {
     addr
 }
 
+/// A loopback datagram-echo origin for the node's UDP leg.
+pub(crate) fn udp_echo_origin() -> std::net::SocketAddr {
+    let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = s.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut b = [0u8; 8192];
+        loop {
+            match s.recv_from(&mut b) {
+                Ok((n, peer)) => {
+                    let _ = s.send_to(&b[..n], peer);
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    addr
+}
+
 /// sing-box on loopback with `inbound_json` as its only inbound (`__PORT__`
 /// substituted) and a direct outbound. Readiness is the child's `server
 /// started` log line (works for UDP inbounds a TCP probe cannot see).
@@ -144,4 +162,35 @@ pub(crate) fn assert_echo(conn: &mut dyn crate::io_util::Stream, marker: &[u8], 
         "{what}: the echo never arrived; {} bytes came back",
         got.len()
     );
+}
+
+/// One datagram round-trip on a `dial_udp` channel with a stall
+/// deadline — QUIC DATAGRAMs drop by design, so a couple of resends are
+/// part of the shape.
+pub(crate) fn assert_udp_echo(chan: &mut dyn crate::backend::Datagrams, marker: &[u8], what: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut resend_at = std::time::Instant::now();
+    let mut buf = [0u8; 8192];
+    chan.send(marker).expect("send");
+    loop {
+        match chan.recv(&mut buf) {
+            Ok(n) => {
+                if &buf[..n] == marker {
+                    return;
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{what}: the datagram echo never came back"
+                );
+                if std::time::Instant::now() >= resend_at {
+                    let _ = chan.send(marker);
+                    resend_at = std::time::Instant::now() + std::time::Duration::from_millis(500);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => panic!("{what}: recv through the node: {e:?}"),
+        }
+    }
 }

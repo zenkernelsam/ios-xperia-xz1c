@@ -1973,4 +1973,32 @@ mod tests {
         assert_echo(&mut *conn, b"SHADOWCORE-ORIGIN-OK", "hysteria1/sing-box");
         let _ = node_proc.kill();
     }
+
+    /// Hysteria2 UDP leg against sing-box — the QUIC-DATAGRAM session
+    /// round-trips a datagram through code we did not write.
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn hysteria2_carries_a_datagram_through_a_sing_box_node() {
+        use crate::backend::interop_test::{assert_udp_echo, sing_box_node, udp_echo_origin};
+        let origin = udp_echo_origin();
+        let (port, mut node_proc) = sing_box_node(
+            r#"{"type":"hysteria2","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","password":"shadowcore-hy2"}],"tls":{"enabled":true,"certificate_path":"__CERT__","key_path":"__KEY__"}}"#,
+        );
+        let mut s = srv("Hysteria2");
+        s.port = port;
+        s.password = "shadowcore-hy2".into();
+        s.sni = "pkcs12-test".into();
+        s.allow_insecure = true;
+        let backend = new(&s).expect("backend");
+        assert!(backend.udp_capable(), "the backend advertises UDP");
+        let mut chan = backend
+            .dial_udp(&origin.ip().to_string(), origin.port(), 1, false)
+            .expect("dial_udp");
+        assert_udp_echo(
+            &mut *chan,
+            b"SHADOWCORE-ORIGIN-OK",
+            "hysteria2-udp/sing-box",
+        );
+        let _ = node_proc.kill();
+    }
 }

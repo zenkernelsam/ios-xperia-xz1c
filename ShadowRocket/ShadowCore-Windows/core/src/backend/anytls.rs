@@ -1214,4 +1214,33 @@ mod tests {
         assert_echo(&mut *conn, b"SHADOWCORE-ORIGIN-OK", "anytls/sing-box");
         let _ = node_proc.kill();
     }
+
+    /// The UoT-v2 datagram channel against sing-box's anytls inbound —
+    /// the `[01][addr][len][p]` framing survives both directions through
+    /// code we did not write.
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn anytls_carries_a_datagram_through_a_sing_box_node() {
+        use crate::backend::interop_test::{assert_udp_echo, sing_box_node, udp_echo_origin};
+        let origin = udp_echo_origin();
+        let (port, mut node_proc) = sing_box_node(
+            r#"{"type":"anytls","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","password":"shadowcore-anytls"}],"tls":{"enabled":true,"certificate_path":"__CERT__","key_path":"__KEY__"}}"#,
+        );
+        let s = crate::backend::Server {
+            kind: "AnyTLS".into(),
+            host: "127.0.0.1".into(),
+            port,
+            password: "shadowcore-anytls".into(),
+            sni: "pkcs12-test".into(),
+            allow_insecure: true,
+            ..Default::default()
+        };
+        let backend = new(&s).expect("backend");
+        assert!(backend.udp_capable(), "the backend advertises UDP");
+        let mut chan = backend
+            .dial_udp(&origin.ip().to_string(), origin.port(), 1, false)
+            .expect("dial_udp");
+        assert_udp_echo(&mut *chan, b"SHADOWCORE-ORIGIN-OK", "anytls-udp/sing-box");
+        let _ = node_proc.kill();
+    }
 }
