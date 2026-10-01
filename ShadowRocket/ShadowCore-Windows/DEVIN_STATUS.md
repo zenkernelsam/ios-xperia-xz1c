@@ -2499,3 +2499,15 @@ Response-side header/body/mock execution lives only in
 DLWScriptStream/DLWHTTP2ScriptHandler — still parked with MITM.
 Test: `a_body_rewrite_buffers_and_rewrites_the_request`.
 `cargo test inbound::` 50/50, `rules::` 85/85.
+
+## A126 — `readLocalDataWithTag:maxLength:` timeout/budget semantics
+
+The tag→timeout bitmap decoded: tags -10/-3/-1 (and special-cased -19)
+— i.e. the sniff + SOCKS5 + HTTP-open handshake reads — run with a **5s**
+timeout; tags -4 (generic local read), -9 (post-TLS), -16 (MITM) and all
+relay-phase reads use -1 = none. All `writeDataWithTimeout:` calls pass
+-1 = no write timeout. `readRemoteData` uses a 2048B read chunk (4096
+when `features & 2`, the MITM-size buffer) and `backendNextReadLength`
+when the backend declares a frame size. Ours was 30s read+write during
+handshake — now 5s read-only, writes untimed, relay unchanged.
+`cargo test inbound::` 50/50.

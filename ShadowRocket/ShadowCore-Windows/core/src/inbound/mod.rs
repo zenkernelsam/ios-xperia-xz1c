@@ -24,10 +24,11 @@ pub enum Mode {
     Mixed,
 }
 
-/// Bound on the client while it is still handshaking: a connection that opens
-/// and then says nothing must not hold its thread forever. The bound lifts
-/// once the request is parsed and the relay takes over.
-const HANDSHAKE_WAIT: Duration = Duration::from_secs(30);
+/// `readLocalDataWithTag:maxLength:`'s handshake read bound — the tag
+/// bitmap 0x281 gives -10/-3/-1 (and special-cased -19) a 5s read timeout
+/// while every later stage and all writes run with -1 = none. The bound
+/// lifts once the request is parsed and the relay takes over.
+const HANDSHAKE_WAIT: Duration = Duration::from_secs(5);
 
 /// A parsed inbound request: the target the client asked for, plus which
 /// protocol's reply shape to use once the dial answers.
@@ -782,8 +783,10 @@ fn handle(
 ) -> std::io::Result<()> {
     let _done = MarkDone(entry.clone());
     c.set_nodelay(true).ok();
+    // `readLocalDataWithTag:maxLength:` — the handshake tags (-1/-3/-10/-19)
+    // read with a 5s timeout; every other stage (tag -4/-9/-16, relay reads)
+    // and every write use -1 = no timeout at all.
     c.set_read_timeout(Some(HANDSHAKE_WAIT)).ok();
-    c.set_write_timeout(Some(HANDSHAKE_WAIT)).ok();
     /// `parseOpenData:` — a TLS record head (`16 03 01`) on the share
     /// listener is answered with this fixed 7-byte blob, then the stream
     /// keeps sniffing the next chunk.
