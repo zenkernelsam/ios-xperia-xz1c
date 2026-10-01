@@ -3060,3 +3060,30 @@ Cipher asymmetry (up > dn ~2x at c16) is the shared shape of the whole
 field — the Go peer's per-record seal is the common path.
 
 proc deltas: socks5 cpu 7.8s ws 17.1MiB; ss cells cpu 11.0s ws 12.6MiB.
+
+## A133 — pipeline backendCloseSocket now kills the socket (aae684de)
+
+`drop(remote)` released only one handle while the response pump's dup'd
+read half kept the backend socket alive — a leaked thread and a half-open
+upstream per re-dial or pipeline exit. RemoteGuard drop-kills on every
+exit; Rebind / authority-miss / fresh-dial arms kill the old remote
+explicitly before respawning the pump. The pump's epoch gate already
+suppresses the stale EOF's client FIN; a killed superseded pump wakes
+with a read error and exits silently. inbound suite 80/80 green.
+
+Reverted experiment: writing poll_pipe reads straight through `pending`
+saves one memcpy per chunk (~2% CPU on the fallback path) but shifts the
+dead-prefix reclaim boundary and buys nothing on the primary path —
+kept the Vec detour.
+
+## A134 — kill() forwarding audit closed (d0fc3f51); full suite green
+
+Every relay-eligible stream (shareable + dup-able) now forwards kill to
+the real socket — ResponseStrip/HttpWrap/TlsObfs/SeedStream, HttpObfs,
+GfwStream, GostStream, Snell13, EncVlessStream, VlessStream, SsStream
+(hard shutdown(Both) on its owned TcpStream), RecordStream, SsrStream.
+Session streams (h2/kcp/hysteria/tuic/snell-v45/vless-session…) stay on
+the default kill=shutdown_write: their protocol-level EOF IS the flow-end
+signal and wakes the sibling member read. Poll-only wrappers
+(shareable=false: fragment/tls/xhttp*/xtls/mux…) have no sibling pump to
+wake. Full debug suite: 1571/1571 pass, no flakes.
