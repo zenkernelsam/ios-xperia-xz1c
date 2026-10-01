@@ -875,7 +875,9 @@ fn supports_tls13(body: &[u8]) -> bool {
         if off + el > end {
             break;
         }
-        if et == 43 && el >= 2 && u16::from_be_bytes([body[off], body[off + 1]]) == 0x0304 {
+        // The binary accepts only `len == 2 && value == 0x0304` — a
+        // longer supported_versions extension is not a TLS 1.3 signal.
+        if et == 43 && el == 2 && u16::from_be_bytes([body[off], body[off + 1]]) == 0x0304 {
             return true;
         }
         off += el;
