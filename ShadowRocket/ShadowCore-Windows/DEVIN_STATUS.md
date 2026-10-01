@@ -2692,3 +2692,57 @@ A127 follow-up 8 — response-side `flags & 0x10` upgrade latch
   raw). `cargo test inbound::` 65/65 (exit 0); full `cargo test` 1526
   pass, one chain_proxy timing flake (passes solo, exit 0); rustfmt
   clean.
+
+A127 follow-up 10 — read-side verification sweep, no divergence; four
+  deferred surfaces identified. Binary-verified against the decompiled
+  corpus (`analysis/.ida-mcp/raw`) — all matched the current tree:
+
+  - `redirect:` (0x10019224c) — GET(1)/HEAD(2) → `302 Found`, else `307
+    Temporary Redirect`; wire blob `HTTP/1.1 %s\r\nContent-Type: text/
+    html\r\nLocation: %@\r\nContent-Length: 1\r\nProxy-Connection: close
+    \r\nConnection: close\r\n\r\n ` byte-identical to
+    `reject::redirect_response` (incl. the 1-byte " " body).
+  - `rejectProxyShareAuthentication` — 407 blob byte-identical incl.
+    `realm="WWW-Authenticate"`. `proxyShareAuthorizationIsValid:` —
+    leading-whitespace strip + case-insensitive `Basic` + literal
+    token compare (options=2, no b64 decode) == `ShareAuth::http_valid`.
+    `reloadSettings` — http token = base64("user:pass"); socks5 token =
+    `[ulen]user[plen]pass` (no version byte); leg >255 → nil token →
+    fail-closed == `ShareAuth::new`.
+  - `socket:didAcceptNewSocket:` — 0x200 stream cap → disconnect +
+    `scheduleStreamEviction` (local listener only); `config & 0x18`
+    share gate rejects non-loopback peers; `proxyShareAuthentication`
+    arms feature 0x100 ONLY for non-loopback (loopback exempt +
+    `config |= 6`). Matches accept_gate/evict_stream/ShareAuth arming.
+  - `connectToProxyHost:onPort:result:` — nil backend →
+    `backendWithServer:` → `flags|=0x2000` (backend-mode marker;
+    `sendDataToRemoteWithData:` then routes payload through
+    `backendWriteData:` — our Backend::connect-wrapped Conn) +
+    `alwaysIPAddress` DNS detour; backend-create failure →
+    `lookupHost:port:` direct + `usage.direct`. Live backend →
+    `flags|=0x200` + `sendPendingData`; `0x200` is read on the -6 arm to
+    resume the local read after a silent backend chunk.
+  - `sendPendingData`/`sendUnavailableMessage`/`sendContinueMessage`
+    canned bytes identical; `processAndSendData` drains pendingData via
+    script-hook-or-remote-write.
+  - `combineRequestData:parsedLength:` (TUN) — consumed==len merges into
+    pendingData and returns the drain; partial consume appends the head
+    span into pendingData and re-buffers the tail — our `pf.pending`.
+  - `parseHTTPProxyRequestWithData:` (TUN head-1) — hostless → 503;
+    CONNECT → 0x80000 + mitm-check → non-mitm `parseHTTPConnectRequest`
+    rule consult; other methods → proto HTTP + appendPendingData +
+    `asyncMatchRuleWithBlock:`. Same consult arms as our tunnel.
+  - `parseLocalRequestWithData:` / `parseDirectResponse:` — the
+    `/api/*` router: type==2 streams get `parseDirectRequest:`, 3xx
+    responses rewritten to `/api/direct?url=<b64>`; type==1 +
+    features&8 → `readDebugFile`; type==3 → script HTTP API;
+    else `rejectNotAllowedPath`. Deferred: the in-proxy app API is a
+    UI-data surface, not proxy behavior — no Windows equivalent yet.
+  - Deferred surfaces logged for scope review: `/api/*` app-API
+    (above), `http-request-jq`/`http-response-jq` actions (parser
+    returns None — needs a jq engine), mitm tags -9/-15/-16/-17 +
+    `lookupCertsWithHost:` (no MITM in scope), Tailscale routing
+    (`isTailscale`/`connectToTailscaleHost*`), type==3 per-stream
+    script mode (`requestHeaders`/`scriptStreamWriteRemote*` — the
+    `DLWLuaBackend` protocol engine is implemented; per-flow script
+    hooks on proxy streams are not).
