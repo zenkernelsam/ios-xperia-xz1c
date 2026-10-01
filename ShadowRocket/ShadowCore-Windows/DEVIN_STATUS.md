@@ -2816,3 +2816,27 @@ A127 follow-up 13 — resolved-ip consult order competition
   an_earlier_order_ip_hit_wins_the_remotely_asked_question (CIDR@0
   beats UA-PROXY@2 — direct carrier dials); focused 2/2 (exit 0);
   inbound:: 80/80 (exit 0).
+
+A127 follow-up 14 — R011 W3 harness findings CLOSED (verified):
+  `core/scripts/w3-admin-verify.ps1` already carried the R011 revision
+  (landed via the `bfd55926` checkpoint) - verified the semantics
+  match both findings:
+  * R011-F01: fail-closed preflight queries the two test names before
+    the DLL copy/legs/windows-env; any pre-existing ShadowCore or
+    ShadowCore7 adapter (any enumerator) prints BLOCKED with
+    Name+PnPId and throws. The pre-run snapshot records only after
+    preflight, so cleanup also refuses if the snapshot was never
+    taken. Four harness fixtures (ShadowCore wintun / ShadowCore7 /
+    same-name ROOT\NET / both) each assert exit!=0 + BLOCKED + a
+    zeroed mutation journal - selftest exit 0.
+  * R011-F02: `-DryRun` branches to a pure plan before any
+    Copy-Item/env mutation/windows-env dot-source/pnputil/device
+    query; fault injection ('precondition'|'hash'|'child') throws
+    inside the try before every mutation site; finally prints
+    `mutation journal: copy=0 remove=0 env=0 pnp=0 leg=0
+    devicequery=0` which the harness asserts on every fixture and
+    the clean dry run.
+  Evidence: `w3-admin-verify.ps1 -HarnessSelfTest` -> PASS (exit 0,
+  stall-tree killed at 3s); `w3-admin-verify.ps1 -DryRun` -> PASS
+  [DRY RUN] with all-zero journal and no beside-exe DLL copy
+  (the R011-F02 evidence line is gone).
