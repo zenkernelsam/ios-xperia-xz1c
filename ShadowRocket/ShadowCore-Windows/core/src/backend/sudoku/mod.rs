@@ -236,7 +236,7 @@ impl SudokuBackend {
                 sock.write_all(&open)?;
             }
         }
-        sock.set_read_timeout(Some(Duration::from_secs(300))).ok();
+        // steady-state reads carry -1 — no timeout
         Ok(())
     }
 }
