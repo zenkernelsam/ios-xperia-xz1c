@@ -943,6 +943,32 @@ fn spawn_pump(
     ))
 }
 
+/// `backendCloseSocket` on every exit: a live remote's `dup`'d pump handle
+/// outlives the `Box`, so the guard kills the socket on drop — waking the
+/// pump's blocked read — matching the binary's close of the backend.
+struct RemoteGuard(Option<Box<dyn Stream>>);
+
+impl std::ops::Deref for RemoteGuard {
+    type Target = Option<Box<dyn Stream>>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for RemoteGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for RemoteGuard {
+    fn drop(&mut self) {
+        if let Some(r) = self.0.take() {
+            let _ = r.kill();
+        }
+    }
+}
+
 /// `parsePipelineRequestWithData:` — a forwarded connection keeps the
 /// HTTP parser on the client stream. Each completed pipelined head takes
 /// the cached-`lastResult` path first: an identical url (`regex.url` for
@@ -969,7 +995,7 @@ fn pipeline_forward(
             "client stream cannot be duplicated",
         ));
     };
-    let mut remote = remote;
+    let mut remote = RemoteGuard(remote);
     // The pump-generation counter — bumped before every `backendCloseSocket`
     // so a superseded pump's remote EOF cannot FIN the client mid-pipeline.
     let epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
@@ -1223,7 +1249,9 @@ fn pipeline_forward(
             // keep serving, the head itself going nowhere.
             if remote.is_some() {
                 epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                drop(remote.take());
+                if let Some(old) = remote.take() {
+                    let _ = old.kill();
+                }
             }
             void.extend_from_slice(&head);
             continue;
@@ -1270,7 +1298,9 @@ fn pipeline_forward(
         // backend closed even when the answer rejects or mocks locally.
         if matches!(again, Again::Rebind) {
             epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            drop(remote.take());
+            if let Some(old) = remote.take() {
+                let _ = old.kill();
+            }
         }
         let mut dial_override: Option<String> = None;
         let mut was_direct = false;
@@ -1439,11 +1469,13 @@ fn pipeline_forward(
                     return Ok(());
                 }
             };
-            // `backendCloseSocket` — disown the old pump before the socket
-            // drops so its EOF does not close the client.
+            // `backendCloseSocket` — kill the old socket so its dup'd pump
+            // read wakes and the epoch bump disowns the superseded pump.
             epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            drop(remote);
-            remote = Some(next);
+            if let Some(old) = remote.take() {
+                let _ = old.kill();
+            }
+            *remote = Some(next);
             current = authority;
             _pump = spawn_pump(
                 remote.as_ref().and_then(|r| r.dup().ok()),
