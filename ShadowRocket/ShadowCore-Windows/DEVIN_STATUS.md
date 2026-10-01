@@ -3248,3 +3248,49 @@ line-matched against our parser:
   `rx_v2` transcript feeding in `emit_frame` matches.
 
 Interop + live decompile now agree on every v3 semantic.
+
+## A139 — Snell live-IDA verification: handshake, UDP, QUIC-proxy channel all byte-exact
+
+Post-reboot re-verification + a full Snell wire-format audit against
+the live PacketTunnel IDB (ida-pro-mcp):
+
+- `-[DLWSnellBackend handshakeBuffer:]` @ 0x1000e9a58 → TCP head
+  `[01][cmd][00][hlen][host][port:2be]`, datagram head `[01][06][00]` —
+  `snell::handshake`/`handshake_udp` identical, including the 1..=255
+  host-length error arm.
+- `connectCommand` @ 0x1000e9a18 → `usesSessionCrypto ? 5 :
+  (version==2 ? 5 : 1)` — `Snell::connect_command` identical.
+- `usesSessionCrypto` @ 0x1000e9778 → `!isMux && !isDatagram &&
+  server.supportsMux && version<=6 && (0x74 >> version) & 1` —
+  bitmask decodes to versions {2,4,5,6}; our `uses_session_crypto`
+  matches (supports_mux && v∈{2,4,5,6}).
+- `usesQUICProxy` @ 0x1000e97fc → `!isMux && isDatagram &&
+  quicMatched && server.udp==2 && version==5 && (obfs empty | "none")`
+  — `dial_udp`'s gate identical. First wire datagram carries
+  `unk_10055F528 = 01 01 00` + hlen + host + port:2be sealed by
+  `sub_100157FEC` (fresh v5 ctx per call), then `flags|0x80` latches
+  and the rest ride raw — `SnellQuicUdp` is byte-for-byte (`01 01 00`
+  bind head, `client_unpadded().seal_once`, `bound` latch, raw recv).
+- `appendUDPAddressToBuffer:` @ 0x1000e9d54 → `[00 04]v4 |
+  [00 06]v6 | [len]host` + port:2 (constants at 0x10055F51D verified:
+  `00 00 00 04 00 00 06 00 00 00 00 01`) — `snell::udp_addr` identical.
+- `backendWriteData:` @ 0x1000e9ee4 → QUIC-proxy arm (flag 0x80 latch),
+  legacy arm (`\x01+addr+payload` datagram / raw stream fill →
+  versioned encryptor: v6 sub_1001590C0, v<4 sub_100110228, else
+  sub_100157D10), flag4-once httpRequestWrap, flag8 TLS wrap; session
+  crypto arm = passthrough. Matches `backend/snell.rs` dispatch.
+
+## A140 — interop matrix 28/28 green; post-reboot harness re-verified
+
+- `cargo test -- --ignored sing_box xray_node our_socks5 our_http`:
+  **28 passed / 0 failed** (4.30s) — ss(+udp), shadowtls v2+v3,
+  trojan(+udp), vmess {tcp,ws,h2,grpc,udp} + xray tcp, vless
+  {tcp,ws,grpc,udp}, anytls(+udp), hysteria1/2(+udp), tuic,
+  chain socks5+http-connect, inbound socks5+http (sing-box-as-client).
+- Post-reboot: `w3-admin-verify.ps1 -HarnessSelfTest` exit 0
+  (watchdog/guards/fixtures/fault-injection);
+  `w3-admin-verify.ps1 -DryRun` exit 0 — pure-plan, mutation journal
+  all zeros (`copy=0 remove=0 env=0 pnp=0 leg=0 devicequery=0`),
+  fail-closed adapter preflight fires first. R011-F01/F02 re-verified.
+- W3-001 remains: all permission-free work done; real-adapter leg
+  awaits reviewer approval then one user UAC run.
