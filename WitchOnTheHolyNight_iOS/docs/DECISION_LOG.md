@@ -269,3 +269,211 @@ macOS 上能等价验证。
 - 原生侧未捕获异常（NSException）**追加到同一文件** —— 闪退也要留线索；
 - 明确**不使用依赖进程身份的 API**（SchoolBox 实测：在 LiveContainer 里按宿主身份
   创建 background URLSession 会抛 ObjC 异常并杀掉宿主）。
+
+---
+
+## 决策 15（patchset=0020）· 真机卡死定因与修复包
+
+**取证**：`work/phone/WitchOnTheHolyNight-debug.log` 两局（19:26:10→39、
+19:27:05→25）死亡模式一致——反复「出帧尺寸稳定为 1024x576（连续 8 帧）→
+采纳并重建纹理」连击（一局 17 次），最后一行停在「采纳 2048x1024」，
+之后 Dart 静默 ~26s → 进程重启（iOS 看门狗杀）。
+
+**根因 A（帧尺寸基准错位，Dart 侧）**：`engine_controller.dart` 拿
+`_surfaceWidth/_surfaceHeight`（锁定**输入空间** 2096x1179）当「已采纳出帧
+尺寸」基准。凡出帧≠输入空间的界面（系统菜单 2048x1024 等），每 8 帧
+重新采纳→重建纹理→跳帧，部分路径还触发 `engine_set_surface_size` 改输入
+空间，构成正反馈。修复：独立 `_adoptedFrameWidth/Height` 做采纳基准；
+输入空间只在首组稳定尺寸≠请求值时同步一次；**纹理全程单 id**
+（原生 `EngineHostTexture.updateFrame` 自己 resize CVPixelBuffer）。
+
+**根因 B（追帧无上限，引擎侧）**：`TVPTimer::ProgressAllTimer()` 按墙钟
+逐槽补跑 onTimer 且无上限（`tTVPTimerThread::Execute` 有 `n>40` 丢弃）。
+CPU 回读慢路径上一次拖慢 → past 增大 → 补跑更多 → 更拖慢的正反馈，
+`engine_tick` 同步 FFI 永不返回 = 主线程冻死 → iOS 杀进程。已加 40-cap
+快进丢弃（`TVPTimer.cpp:127`）。
+
+**修复包清单（0020）**：
+- 引擎：`[won-hang]` 看门狗线程（create 起/destroy 停，只读原子量+主线程
+  CPU 增量，不碰 impl->mutex）；`WonApiScope` 相位标记推广到
+  tick/send_input/get_frame_desc/set_surface_size/read_frame_rgba；
+  删 `engine_tick` 里「读帧失败→伪造全 0 帧」兜底；patchset 哨兵升到
+  0020 并在 HOME 缺失时告警。
+- Dart：Bug A；手势重写（`_PointerTrack` 按 pointer 存 button/位置/
+  downSent；单指 down 延迟 100ms 判定窗；双指=右键仅抬起后一次；
+  三指=Ctrl；cancel 补 up）；`resume()` 复位 `_tickInFlight`；
+  tick 每 120 帧 drain 引擎日志；`DLog.block` 按行前缀分流级别；
+  启动/stop 时把 `$HOME/Documents/engine-runtime.log` 镜像到 App
+  Documents 的 `engine-runtime.prev.log`（native sink 会截断）。
+- FFI(dart)：`readFrameRgba*` 复用常驻原生缓冲（原每帧 ~8MB
+  calloc/free → 60fps ≈480MB/s 分配颠簸）。
+- 工程化：M4 补丁沉淀完成——`patches/0011-ios-fixes-bundle-0011-0020.patch`
+  合集 + `patches/vcpkg/`（0006/0007）归位，修了 fetch_engine.sh 对
+  vcpkg 补丁会 die 的隐患（子目录隔离）。
+
+**验证（本机）**：`build_engine.sh macos release` ✓（产物含
+`patchset=0020`/`won-hang` 字符串）；`flutter analyze` 0 issue；
+`smoke_case_sensitive.sh` 5/5；`test_scripts.sh` 79/79。
+**iOS 真机验证未做——不能宣布卡死已修**，验证清单见 PLAN_NEXT P0 节。
+
+**遗留嫌疑**：`Application->Run()` 在 `impl->mutex` 内执行；若 0020 包
+仍卡死，`[won-hang]` 的 API 名 + CPU 增量会区分「锁等待」与「忙等」，
+据此决定是否把 Run() 挪出锁。
+
+---
+
+### 0021（2026-10-01 夜）：真机二报 —— iOS 零拷贝通路打通 + 变形闪回修复
+
+**新日志取证（20:53 会话，0020 包）**：
+- **无 [won-hang]**：引擎没有卡在某个 API >3s —— 不是锁死。
+- **卡死定因**：`past≈32` 稳态贯穿全程 = 每个 engine_tick 耗时 ~32ms。
+  CPU 回读每 tick 要搬 ~8MB×3（glReadPixels 同步停顿 + FFI 拷贝 +
+  MethodChannel 拷贝 + vImage BGRA 转换），60fps 目标下主线程被完全打满
+  （实测只有 ~31fps 余量），触摸/系统事件挤不进主线程 → iOS 看门狗
+  ~20s 杀进程 = 「画面冻住→闪退」。
+- **变形闪回定因**：`engine_get_frame_desc` 报的「出帧尺寸」实际是当帧
+  末尾的 `GL_VIEWPORT`——引擎内部渲染时切到过渡层（1120x672/2048x1024/
+  24x24）会让 desc 跟着变。单指点对话时引擎短暂出 1120x672 ~265ms
+  （日志 20:53:31 实测），旧代码 pending 期（<8帧）**照常上屏并把
+  _frameWidth 同步过去** → 显示框随过渡尺寸抖 = 用户看到的「突然放大」。
+
+**修复（patchset=0021）**：
+1. `krkr_egl_context.cpp`：摘掉 `AttachIOSurface` 的 `TARGET_OS_OSX` 门 ——
+   iOS ANGLE Metal 库已编译 `IOSurfaceSurfaceMtl`/`eglCreatePbufferFrom-
+   ClientBuffer`/`eglBindTexImage`（nm 实证），podspec 已链 IOSurface。
+   iOS SDK 无 umbrella header → 用 `<IOSurface/IOSurfaceRef.h>`。
+   若真机 attach 仍失败会照旧降级 CPU 回读（Dart 侧 331-367 有完整降级链）。
+2. `engine_api.cpp`：iosurface 模式下 `engine_get_frame_desc` 恒报
+   IOSurface 尺寸（不再读 viewport）→ desc 恒定 → Dart 永不换档；
+   attach 即写 `frame.width/height/stride/ready`。
+3. `engine_controller.dart`：过渡尺寸 pending 期**不上屏**（保留上一帧
+   ~130ms 定格，凑满 8 帧一次切到位）；`desc==adopted` 时复位 pending
+   （防交替分批凑满 8 帧误采纳）；新增 `_unstableSizeTicks>=90` 病态
+   兜底强制采纳（防永久冻结）。
+4. `TVPTimer.cpp`：`past` 告警阈值 8→96（稳态 32 不再每 tick 刷 warn，
+   日志 I/O 本身曾是拖慢因素之一）。
+
+**验证**：iOS release 编译链接通过；`patchset=0021` 字符串在合并库内；
+`AttachIOSurface`/`IOSurfaceLookup`/`eglCreatePbufferFromClientBuffer`
+符号齐备；flutter analyze 0 issue / test 46/46；合集补丁重新生成
+（顺带修正：旧 bundle 混入了 0005 等编号补丁的 hunk，可能造成双重应用）。
+**iOS 真机验证未做——装包后看 `帧通路=IOSURFACE 零拷贝` 日志行确认通路。**
+
+## patchset=0022（2026-10-02 凌晨）—— 零拷贝真机打通 + 全屏铺满 + exitgame 干净退出
+
+**0021 包真机三报**（新 WitchOnTheHolyNight-debug.log + engine-runtime.log +
+IMG_6858/6859）：「可以流畅加载游戏了」，但：
+- 日志 `帧通路=CPU 回读` + `AttachIOSurface: FBO incomplete: 0x0` —— 零拷贝
+  在真机 attach 失败，0021 只是摘了编译门还不够。
+- 默认窗口模式两侧大黑边，游戏内「全屏模式」按钮点了没反应。
+- 点 exitgame → `TVPTerminated` → tick 恒返 -2 空转 → `FlutterWindowLayer::
+  Close` → 插件 deinit 期 SIGSEGV（栈：本插件 + _Block_release + Flutter）。
+
+**逐项定因与修法**：
+
+1. **FBO status=0x0 的根因**：`AttachIOSurface` 在 Dart 调用线程执行，而
+   EGL 上下文由 `engine_open_game_async` 的启动 worker 创建并 current ——
+   EGL current 是**线程私有**状态。Dart 线程上 `glGenTextures`/
+   `eglBindTexImage`/`glCheckFramebufferStatus` 全部打到空上下文 →
+   status 返回 0x0（非法值而非 0x8CD5 等合法不完整码）。
+   **修法**：Attach 开头 `MakeCurrent()`（已有现成方法，会自动选
+   WindowSurface/Pbuffer）。真机若仍失败，日志会给出真实的 FBO status。
+2. **全屏按钮无效**：`iWindowLayer::SetFullScreenMode`/`GetFullScreenMode`
+   在 `TVPWindow.h` 是**非虚**内联空桩——`Form`（iWindowLayer*）静态派发
+   永远打不到 `FlutterWindowLayer`。改 virtual + 派生类实现：
+   手机单表面平台的「全屏」语义 = cover 铺满（无第二显示器可切）。
+   配套：`tTVPScreen::GetWidth/Height` 改报真实表面尺寸（原来恒 2048x1152
+   → 游戏「适应显示器」选项算错）；`TVPEnumerateAllDisplayModes` 非 Win32
+   分支返回当前表面为唯一模式（否则游戏全屏候选列表为空）。
+   `UpdateDrawBuffer` cover 实现 = viewport 负偏移/超界让 GPU 光栅裁
+   （不动 shader）；垂直**底对齐裁顶**（VN 文本框贴底，裁底会裁没对白）。
+   另有 FFI `engine_set_fill_mode` + 运行面板「填充」循环按钮直达同一
+   全局 `g_won_fill_mode` —— 即使游戏内按钮因 KAG 侧禁用点不动，用户
+   也能从面板铺满。
+3. **exitgame 冻住**：`TVPTerminated` 后 tick 恒返 -2 "runtime has been
+   terminated"，原实现只每 120 tick 刷 warn 继续跑 → 画面冻住、BGM 残留。
+   **修法**：Dart tick 检测到 `terminated` → `_terminateAndExit()` =
+   `stop()`（幂等销毁+镜像日志）+ `exit(0)`（LiveContainer 即回启动器）。
+4. **deinit SIGSEGV**：进程拆卸期插件 dealloc → `registrar.textures()
+   .unregisterTexture` 调进已释放对象。**修法**：deinit 只清字典不碰
+   registrar（注册表随 Flutter 引擎一并回收；正常路径走显式 dispose）。
+
+**验证**：macOS/iOS release 编译链接过；`patchset=0022`、`engine_set_fill_mode`、
+`SetFullScreenMode({}`、`MakeCurrent failed` 均实证在 libengine_project.a；
+flutter analyze 0 / test 46/46 / test_scripts 79/79 / smoke 5/5；
+合集补丁重生成并在干净 worktree 验证逐字节一致（0011-0022）。
+**真机待验证**：`帧通路=IOSURFACE 零拷贝`、全屏按钮、exitgame 干净退出。
+
+## 决策 16（patchset=0023）· 零拷贝首转场冻结：取证 + 疏解
+
+**0022 真机证据**（22:25 会话，两份日志同源）：
+- `AttachIOSurface: success (id=403, 2556x1179, fbo=2, tex=36)`、
+  `帧通路=IOSURFACE 零拷贝` —— 0022 的 MakeCurrent 修复实证有效。
+- 加载/前两场景流畅；日志在 `@trans rule=crossfade time=2000 nowait=1`
+  （22:25:38.983）处戛然而止，双日志同时静默，**无 [won-hang]**。
+- 含义：没有任何单一 FFI API 卡 >3s（watchdog 未触发），BGM 活着
+  （独立音频线程）→ 冻结点在 Dart isolate 侧而非引擎内。
+- 唯一与 Dart↔平台同步相关的每帧 await 是 `notifyFrameAvailable`
+  （MethodChannel → 平台线程 → textureFrameAvailable）。平台线程若被
+  合成器/GPU 拖住（首个重负载 crossfade 恰好是触发点），回执永不返回
+  → `_tickInFlight` 永久为真 → tick 循环整体假死。完全吻合现场。
+
+**改动**：
+1. `engine_controller.dart` iosurface 路：`notifyFrameAvailable` 改
+   **fire-and-forget**（unawaited + .then 回执计时 + `_pendingNotifies`
+   积压计数，>60/每300 告警）。发出即走，Dart 循环不再依赖平台线程
+   回执。帧看门狗移到回执里重武装——回执断了 5s 内留「无新帧」。
+2. `engine_api.cpp`：`[won-hb]` 心跳——watchdog 线程每 5s 写
+   `alive tick=N (+Δ) api=X`（`g_won_tick_count` 在 tick 末尾 ++）。
+   下次冻结后三类死因一行区分：tick 不涨 api=engine_tick=引擎内；
+   tick 涨+debug 停=Dart 死；tick 涨+积压涨=平台线程死。
+3. `WonApiScope` 补挂 `engine_pause/resume/destroy`（拆卸期可观测）。
+4. iosurface/pbuffer 路 `glFlush→glFinish`（engine_api.cpp 与
+   ui_stubs.cpp 两处）：写完先等 GPU 完成再交 Flutter 读同一
+   IOSurface，消除 ANGLE Metal 队列与 Flutter raster 队列间无隐式
+   同步的读写竞争。**风险自知**：若 glFinish 自身在 Metal 侧互等，
+   新日志会显示 [won-hang] api=engine_tick + CPU 增量≈0 → 届时退回
+   glFlush 并改 IOSurface 双缓冲轮换。
+
+**验证**：macOS/iOS release 编译链接过；analyze 0 / test 46/46。
+**真机待验证**：见 PLAN_NEXT P0 清单的三类死因判读表。
+
+## 决策 17（patchset=0024）· 全 UI 冻结：tick 挪工作线程 + 超时锁；迁移漏拷同级 xp3
+
+**0023 真机证据**（23:0x 会话）：
+- 流畅度大幅改善，跑到 tick=8400+；`notifyFrameAvailable 耗时 326ms`
+  说明平台线程仍会被偶发拖住（fire-and-forget 已让循环不依赖回执）。
+- 但厚重场景仍整屏冻结、连 Flutter 自带按钮都点不动 —— Dart isolate
+  本身被堵死。根因：engine_tick 仍在 Dart 线程跑并持有 impl->mutex，
+  引擎内部（glFinish/Metal 提交/TJS 追帧）一旦长阻塞，Dart 每帧的
+  FFI 调用随之冻结，UI 线程同 isolate 一并饿死。
+- 迁移事故实证：旧 migrator 只递归拷 game/ 内文件（49 个松散文件），
+  而 xp3 归档在包内是 game/ 的**同级**（Runner.app 根）→ Documents
+  端一个归档都没有 → `Cannot find storage startup.tjs`；且把
+  `game/模拟器/Kirikiroid2_1.3.9.apk` 一并拷走。
+
+**改动**：
+1. engine_tick 拆两段：Dart 侧变 60ms 有界派发器；真实 tick 在专用
+   原生工作线程跑（EngineTickWorkerMain + EngineTickLocked）。
+2. impl->mutex 全量改超时 try-lock：engine_get_frame_desc /
+   read_frame_rgba / get_frame_rendered_flag / set_fill_mode /
+   set_surface_size / destroy / get_last_error —— 引擎卡住时这些
+   调用返回 BUSY/降级值而不是跟着死。flag 读超时返回 0 不刷屏。
+3. WonEglScope：MakeCurrent/ReleaseCurrent RAII —— tick 工作线程、
+   attach、surface resize 各自取用上下文、用完即还，杜绝跨线程
+   上下文归属串扰；AttachIOSurface 末尾显式 ReleaseCurrent。
+4. engine_destroy 先停工作线程（500ms join、卡死 detach 交给进程
+   退出清理）再清资源。
+5. GameMigrator：枚举 game/ 同级 .xp3 → 拷到 Documents 根（与引擎
+   AutoMountXP3 的父目录扫描布局一致）；松散文件仍进 game/；
+   排除 模拟器//*.apk//*.exe//.DS_Store/Thumbs.db/desktop.ini 并记日志。
+6. GameRootResolver：候选目录自身或父目录须存在 ≥1 个非零 xp3 才算
+   命中（残缺迁移目录不再伪装完整）；测试 fixture 补 dummy xp3。
+7. build_ipa.sh / build_app.sh：rsync 排除同上垃圾清单；
+   全量包打包前断言至少一个 xp3。
+
+**验证**：analyze 0 / test 47/47（新增同级 xp3 + 垃圾排除回归用例）/
+脚本全过 / smoke 5/5；macOS+iOS release 编译链接过；合集补丁
+0011-0024 重生成并在干净 worktree 逐字节核对。
+**真机待验证**：厚重场景 Flutter UI 全程可点；[won-hb] 若在引擎卡时
+继续报 api=engine_tick(worker) 即证明隔离成功；迁移→装 lite→启动链路。

@@ -44,6 +44,8 @@ abstract class EngineBridgeLike {
   Future<int> engineSendInput(EngineInputEventData event);
 
   Future<bool> engineGetFrameRenderedFlag();
+  Future<int> engineSetFillMode(int mode);
+  Future<int?> engineGetFillMode();
   Future<EngineFrameInfo?> engineGetFrameDesc();
   Future<Uint8List?> engineReadFrameRgba();
   Future<EngineMemoryStatsData?> engineGetMemoryStats();
@@ -137,6 +139,12 @@ class PluginEngineBridgeAdapter implements EngineBridgeLike {
 
   @override
   Future<bool> engineGetFrameRenderedFlag() => _bridge.engineGetFrameRenderedFlag();
+
+  @override
+  Future<int> engineSetFillMode(int mode) => _bridge.engineSetFillMode(mode);
+
+  @override
+  Future<int?> engineGetFillMode() => _bridge.engineGetFillMode();
 
   @override
   Future<EngineFrameInfo?> engineGetFrameDesc() => _bridge.engineGetFrameDesc();

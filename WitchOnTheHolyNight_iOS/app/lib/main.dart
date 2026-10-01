@@ -25,6 +25,12 @@ import 'debug_log.dart';
 import 'engine_controller.dart';
 import 'game_root.dart';
 
+/// 构建戳：由 tools/build_app.sh 经 `DART_DEFINES`（base64）注入，
+/// 形如 `<git短哈希>-<yymmddHHMM>`。裸 `flutter build` / 不走脚本的
+/// 构建得到 'dev'，不影响功能。
+const String _kWonBuildStamp =
+    String.fromEnvironment('WON_BUILD_STAMP', defaultValue: 'dev');
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
@@ -86,16 +92,27 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
 
   GameRoot? _root;
   bool _panelOpen = false;
-  // 多指手势支持：记录当前按下的指针，用于识别“双指轻点 = 右键”。
+  // 多指手势支持：按 pointer 记录各自状态（按钮按各自按下时刻记，
+  // 不再共享 _currentButton —— 之前指 2 落地会覆盖指 1 的按钮位，
+  // 抬起时就把错误的按钮号发给了引擎）。
   // 引擎的 tTVPMouseButton：mbLeft=0 / mbRight=1 / mbMiddle=2。
-  final Set<int> _activePointers = <int>{};
-  bool _twoFingerTap = false;
+  final Map<int, _PointerTrack> _pointers = <int, _PointerTrack>{};
+  bool _twoFingerGesture = false;
   bool _ctrlHeld = false;
-  int _currentButton = 0;
+  // 单指左键 down 的“延迟判定窗”：手指落地不立刻发左键，等
+  // _kTapDecideWindow 内看有没有第二指 —— 实测教训（真机日志）：
+  // 指 1 先落地就把左键 down 发给引擎，指 2 落地再补右键 →
+  // 系统菜单/设置界面里**两次真左键先落在手指底下的按钮上**
+  // （存档槽/开关被误点），随后右键菜单才到 —— “想开菜单却先点了别的”。
+  static const Duration _kTapDecideWindow = Duration(milliseconds: 100);
+  Timer? _pendingLeftDownTimer;
   bool _booting = true;
   String _bootNote = '正在定位游戏资源…';
   String _migrateNote = '';
   double _migrateProgress = 0;
+  // 画面填充档（0 信箱 / 1 铺满 / 2 拉伸）—— 引擎侧是唯一事实源，
+  // 这里只是按钮显示用镜像；重启后回到引擎默认 0。
+  int _fillMode = 0;
 
   @override
   void initState() {
@@ -144,6 +161,9 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
       media.size.height * media.devicePixelRatio,
     );
     DLog.i('shell', '启动流程开始（Documents=${widget.documentsPath}）');
+    // 构建戳（P1-2）：build_app.sh 用 DART_DEFINES 注入「<git短哈希>-<时间>」。
+    // 日志第一屏就能确认跑的是哪批代码 —— 「是不是新包」不再靠猜。
+    DLog.i('shell', 'BUILD=$_kWonBuildStamp');
     // 先记「引擎库到底在不在」这个**一阶信号**。
     // 实测教训：资源缺失时我们会提前返回，导致整份日志里从来没有 FFI 状态 ——
     // 真机上就无法区分「只是没放资源」与「引擎静态库没链进来」。
@@ -306,56 +326,105 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
           // 手势方案（手游化，对齐 Kirikiroid2）：
           //   单指轻点 = 左键（推进剧情）
           //   双指轻点 = 右键（KiriKiri 右键 = 系统菜单：存档/读档/设置）
+          //   三指按住 = Ctrl 快进（全部松开即停）
           onPointerDown: (event) {
-            _activePointers.add(event.pointer);
-            // ★ 必须区分“双指”与“三指”（实测教训）：
-            //   原来写成 `length >= 2` 就把**三指也当成双指** → 三指抬起时补发的是
-            //   右键（= 呼出系统菜单），所以“三指按住快进”从来没生效，只是弹菜单。
-            //   现在：2 指 = 双指轻点（右键）；≥3 指 = 三指手势（Ctrl 快进）。
-            if (_activePointers.length == 2) {
-              _twoFingerTap = true;
-            } else if (_activePointers.length >= 3) {
-              _twoFingerTap = false; // 三指优先，不当作双指右键
-            }
             // 触控板/鼠标的真右键：Flutter 用 buttons 位标记（不是多指），
             // 若不看它就会被当成左键 —— 这正是“右键没反应”的原因。
             // 0x02 = kSecondaryMouseButton（用数值以免引入额外 import）。
-            _currentButton = (event.buttons & 0x02) != 0 ? 1 : 0;
-            // 三指按住 = Ctrl（快进）。按下时发一次 KeyDown，全部松下再发 KeyUp。
-            if (_activePointers.length >= 3 && !_ctrlHeld) {
-              _ctrlHeld = true;
-              unawaited(_engine.sendCtrl(true));
+            final button = (event.buttons & 0x02) != 0 ? 1 : 0;
+            _pointers[event.pointer] =
+                _PointerTrack(event.localPosition, button);
+            final count = _pointers.length;
+            if (count == 1) {
+              // 单指：不立即发左键 down，挂一个判定窗 —— 窗口内第二指落地就
+              // 改判为双指手势（右键）。代价：单指点击延迟 ≤100ms（VN 可接受）。
+              _pendingLeftDownTimer?.cancel();
+              _pendingLeftDownTimer = Timer(_kTapDecideWindow, () {
+                final track = _pointers[event.pointer];
+                // 期间若已抬起/变双指，则不发 down（双指的右键在 up 时统一发）。
+                if (track == null || track.downSent || _pointers.length != 1) {
+                  return;
+                }
+                track.downSent = true;
+                unawaited(_engine.pointerDown(track.pos, size,
+                    button: track.button));
+              });
+            } else if (count == 2) {
+              // 第二指落地 → 双指手势：掐掉尚在等待的左键 down。
+              // 若指 1 的 down 已发出（落地间隔 > 判定窗），本次不再叠右键 ——
+              // “慢两指”按单指点击算，防止既点又弹菜单。
+              _pendingLeftDownTimer?.cancel();
+              _twoFingerGesture =
+                  !_pointers.values.any((track) => track.downSent);
+            } else {
+              // ≥3 指：三指手势（Ctrl 快进）。取消判定窗、不当作双指右键
+              // （实测教训：三指抬起若补发右键，快进就永远只是“弹菜单”）。
+              _pendingLeftDownTimer?.cancel();
+              _twoFingerGesture = false;
+              if (!_ctrlHeld) {
+                _ctrlHeld = true;
+                unawaited(_engine.sendCtrl(true));
+              }
             }
-            unawaited(_engine.pointerDown(event.localPosition, size,
-                button: _currentButton));
           },
-          onPointerMove: (event) =>
-              unawaited(_engine.pointerMove(event.localPosition, size)),
-          onPointerUp: (event) {
-            final twoFinger = _twoFingerTap;
-            _activePointers.remove(event.pointer);
-            if (_activePointers.isEmpty) _twoFingerTap = false;
-            // 三指：全部手都松开才松 Ctrl（原来写成 length<3 就松，
-            // 导致三指中抬走一指就停止快进，与注释「全部松下」不符）。
-            if (_activePointers.isEmpty && _ctrlHeld) {
-              _ctrlHeld = false;
-              unawaited(_engine.sendCtrl(false));
+          onPointerMove: (event) {
+            final track = _pointers[event.pointer];
+            if (track != null) {
+              track.pos = event.localPosition;
             }
-            unawaited(_engine.pointerUp(event.localPosition, size,
-                button: _currentButton));
-            // 双指轻点：等全部手抬起后再补发右键，避免单指被误判
-            if (twoFinger && _activePointers.isEmpty && _currentButton == 0) {
-              unawaited(_engine.sendRightClick(event.localPosition, size));
+            // 悬停（鼠标未按下、无 track）与已发 down 的指针照常转发；
+            // 多指手势成员与判定窗内的 move 不转发（防把悬停/拖动喂给引擎）。
+            if (track == null || track.downSent) {
+              unawaited(_engine.pointerMove(event.localPosition, size));
+            }
+          },
+          onPointerUp: (event) {
+            final track = _pointers.remove(event.pointer);
+            _pendingLeftDownTimer?.cancel();
+            if (track != null && track.downSent) {
+              // ★ 只有真发过 down 的指针才补 up（按钮用该指针按下时记下的值）。
+              unawaited(_engine.pointerUp(event.localPosition, size,
+                  button: track.button));
+            } else if (track != null &&
+                _pointers.isEmpty &&
+                !_twoFingerGesture) {
+              // 判定窗内就抬起的快速单指轻点：down 还没发出去，这里把
+              // down+up 压缩成一次完整点击补发 —— 否则 <100ms 的快点击
+              // 会被整个吞掉（事件入引擎队列处理，压缩发送仍是完整点击）。
+              unawaited(_engine.pointerDown(track.pos, size,
+                  button: track.button));
+              unawaited(_engine.pointerUp(event.localPosition, size,
+                  button: track.button));
+            }
+            if (_pointers.isEmpty) {
+              // 三指：全部手都松开才松 Ctrl（原来写成 <3 就松，抬走一指就停快进）。
+              if (_ctrlHeld) {
+                _ctrlHeld = false;
+                unawaited(_engine.sendCtrl(false));
+              }
+              // 双指轻点：等全部手抬起后再发右键（按下时没发任何键）。
+              if (_twoFingerGesture) {
+                _twoFingerGesture = false;
+                unawaited(
+                    _engine.sendRightClick(event.localPosition, size));
+              }
             }
           },
           onPointerCancel: (event) {
-            _activePointers.remove(event.pointer);
-            if (_activePointers.isEmpty) _twoFingerTap = false;
-            // 三指：全部手都松开才松 Ctrl（原来写成 length<3 就松，
-            // 导致三指中抬走一指就停止快进，与注释「全部松下」不符）。
-            if (_activePointers.isEmpty && _ctrlHeld) {
-              _ctrlHeld = false;
-              unawaited(_engine.sendCtrl(false));
+            final track = _pointers.remove(event.pointer);
+            _pendingLeftDownTimer?.cancel();
+            // ★ 原来 cancel 不补 up → 引擎里左键永远处于按下态，
+            //   之后所有点击都表现异常（审查 P2，实测可复现的隐患）。
+            if (track != null && track.downSent) {
+              unawaited(_engine.pointerUp(track.pos, size,
+                  button: track.button));
+            }
+            if (_pointers.isEmpty) {
+              if (_ctrlHeld) {
+                _ctrlHeld = false;
+                unawaited(_engine.sendCtrl(false));
+              }
+              _twoFingerGesture = false;
             }
           },
           child: FittedBox(
@@ -520,6 +589,21 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
                   onPressed: () => unawaited(_engine.sendBack()),
                   child: const Text('发送返回键'),
                 ),
+                // [patch 0022] 画面填充：信箱（默认，留黑边）→ 铺满（等比放大裁
+                // 顶部，保住贴底的文本框）→ 拉伸（诊断用不保比）。
+                // 仅 IOSurface 零拷贝通路生效；CPU 回读路点了无变化。
+                FilledButton.tonal(
+                  onPressed: () async {
+                    final next = (_fillMode + 1) % 3;
+                    await _engine.setFillMode(next);
+                    if (mounted) setState(() => _fillMode = next);
+                  },
+                  child: Text(const [
+                    '填充：信箱',
+                    '填充：铺满',
+                    '填充：拉伸',
+                  ][_fillMode]),
+                ),
                 FilledButton.tonal(
                   onPressed: () {
                     DLog.setMinLevel(
@@ -667,4 +751,22 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
       ),
     );
   }
+}
+
+/// 单个触点/指针的追踪状态（多指手势判定用）。
+///
+/// 为什么需要它：原实现只有「当前共享按钮 + 指针集合」，指 2 落地会覆盖
+/// 指 1 的按钮位、cancel 不补 up（左键永远按下）、双指还会先发 1~2 次真左键 ——
+/// 三者在真机上都复现过。现在每个指针带自己的按钮与 downSent 标记。
+class _PointerTrack {
+  _PointerTrack(this.pos, this.button);
+
+  /// 最近一次已知位置（down 时位置；move 时更新）。
+  Offset pos;
+
+  /// 按下时刻解析出的按钮（mbLeft=0 / mbRight=1）。
+  final int button;
+
+  /// 左键 down 是否真的已经发给引擎（判定窗内还没发的不算）。
+  bool downSent = false;
 }

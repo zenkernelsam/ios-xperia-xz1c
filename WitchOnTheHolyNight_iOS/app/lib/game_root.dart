@@ -161,6 +161,14 @@ class GameRootResolver {
               !File('$parentPath$separator$name').existsSync())
             name,
       ];
+      // ★ [0024] 一个归档都没有的目录**永远起不来**（startup.tjs 在 xp3 里），
+      // 不能算命中——否则「迁移到一半」的残缺目录会盖过包内完整资源，
+      // 直接落失败页（0024 真机实证：迁移漏拷同级 xp3 后 0023 包变砖）。
+      if (bytes == 0) {
+        missingReport.add('$candidate（有工程文件但零归档，视为不完整）');
+        DLog.w('root', '跳过不完整候选目录：$candidate（无任何 .xp3）');
+        continue;
+      }
       if (absent.isNotEmpty) {
         DLog.w('root', '资源目录 $candidate 及其同级都缺少预期归档：${absent.join(', ')}');
       }
@@ -340,21 +348,50 @@ class GameMigrator {
     DLog.i('migrate', '开始迁移资源：$from → $target');
     try {
       Directory(target).createSync(recursive: true);
-      final files = <File>[];
-      await for (final entity in Directory(from).list(recursive: true, followLinks: false)) {
-        if (entity is File) files.add(entity);
+      // (相对路径或文件名, 源绝对路径, 目标绝对路径)
+      final jobs = <(String, File, File)>[];
+
+      // ★ [0024] 关键修复：包内布局是「game/ 工程目录 + 同级散放 *.xp3」
+      // （引擎 AutoMountXP3 只扫工程目录的**父目录**）。旧版只列 from/
+      // 下的文件 → 49 个小文件拷完了、同级 8 个 xp3（~1GB）一个没动，
+      // 迁移后缺归档 → 启动报 Cannot find storage startup.tjs。
+      // 现在 xp3 走父目录 → documentsPath/ 同级落位。
+      final fromParent = Directory(from).parent.path;
+      await for (final entity in Directory(fromParent)
+          .list(recursive: false, followLinks: false)) {
+        if (entity is File &&
+            entity.path.toLowerCase().endsWith('.xp3')) {
+          final name = entity.path.substring(fromParent.length + 1);
+          jobs.add((name, File(entity.path),
+              File('$documentsPath$separator$name')));
+        }
       }
-      files.sort((a, b) => a.path.compareTo(b.path));
-      DLog.i('migrate', '待处理文件 ${files.length} 个');
+
+      // 工程目录松散文件 → documentsPath/game/，排除对 iOS 无用的垃圾
+      // （模拟器/ 里的安卓 apk 等；打包侧已同步排除，双保险）。
+      final junkRe = RegExp(
+          r'(^|[\\/])模拟器([\\/]|$)|(^|[\\/])(\.DS_Store|Thumbs\.db|desktop\.ini)$|\.(apk|exe)$',
+          caseSensitive: false);
+      await for (final entity in Directory(from).list(recursive: true, followLinks: false)) {
+        if (entity is! File) continue;
+        final relative = entity.path.substring(from.length + 1);
+        if (junkRe.hasMatch(relative) || junkRe.hasMatch(entity.path)) {
+          DLog.i('migrate', '跳过垃圾文件：$relative');
+          continue;
+        }
+        jobs.add((relative, File(entity.path),
+            File('$target$separator$relative')));
+      }
+
+      DLog.i('migrate', '待处理文件 ${jobs.length} 个');
 
       var copied = 0;
       var skipped = 0;
       var doneBytes = 0;
-      final totalBytes = files.fold<int>(0, (sum, f) => sum + f.lengthSync());
+      final totalBytes =
+          jobs.fold<int>(0, (sum, j) => sum + j.$2.lengthSync());
 
-      for (final file in files) {
-        final relative = file.path.substring(from.length + 1);
-        final destination = File('$target$separator$relative');
+      for (final (relative, file, destination) in jobs) {
         final sourceSize = file.lengthSync();
         if (destination.existsSync() && destination.lengthSync() == sourceSize) {
           skipped++;
@@ -369,9 +406,7 @@ class GameMigrator {
 
       // 先落位后校验：体积逐个对齐才算成功
       var mismatched = 0;
-      for (final file in files) {
-        final relative = file.path.substring(from.length + 1);
-        final destination = File('$target$separator$relative');
+      for (final (relative, file, destination) in jobs) {
         if (!destination.existsSync() || destination.lengthSync() != file.lengthSync()) {
           mismatched++;
           DLog.e('migrate', '校验不符：$relative');

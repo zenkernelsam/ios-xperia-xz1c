@@ -24,6 +24,7 @@
 // 「要不要给 iOS 补 IOSurface 通路」的依据。
 
 import 'dart:async';
+import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -80,13 +81,21 @@ class EngineController extends ChangeNotifier {
   int? _textureId;
   int _surfaceWidth = 1280;
   int _surfaceHeight = 720;
+  /// 本会话的 Documents 目录（start 时记录）：stop() 里镜像引擎日志用。
+  String? _documentsPath;
   // 尺寸稳定性判定：新尺寸需连续出现若干帧才采纳，避免「逐帧振荡」导致
   // 纹理反复重建 + 坐标基准翻转（真机日志实测：2096x1179 ⇄ 2048x1024 来回跳）。
   int _pendingWidth = 0;
   int _pendingHeight = 0;
   int _pendingSizeFrames = 0;
+  /// 连续「出帧尺寸 ≠ 已采纳尺寸」的 tick 数：超过 _unstableAdoptTicks 仍不
+  /// 稳定就强制采纳当前尺寸，防止引擎病态交替出尺寸时画面永久冻结。
+  int _unstableSizeTicks = 0;
   /// 上一次**真正上屏**的帧序号：用于跳过“引擎没出新帧”的空转（省下 8MB/帧）。
   int _lastRenderedSerial = -1;
+  // [0023] fire-and-forget 上屏：已发出未回执的 textureFrameAvailable 数。
+  // 若平台线程被合成器/GPU 拖死，这里会持续上涨并在日志里留痕。
+  int _pendingNotifies = 0;
   /// 是否已经把“输入坐标空间”同步给引擎。
   ///
   /// ★ 只能做一次（真机实测教训）：游戏自己会改分辨率，若每帧都“跟随出帧尺寸
@@ -97,6 +106,13 @@ class EngineController extends ChangeNotifier {
   /// 出帧/纹理尺寸（只影响显示），与“输入空间”分离（见 _tick 内注释）。
   int _frameWidth = 0;
   int _frameHeight = 0;
+  /// 已采纳的出帧尺寸（“当前正常档”）：新尺寸需连续 8 帧才换档。
+  /// 与 _frameWidth（= 最近实际上屏帧的几何，过渡帧可能还未稳定）不同 ——
+  /// 显示框跟随实际上屏内容，而采纳判定用这个**粘滞值**，防止逐帧振荡反复采纳。
+  /// 1.0.50 修正前这里错用了 _surfaceWidth（锁定的输入空间）做基准，导致
+  /// “出帧 ≠ 输入空间”的场景每 8 帧误判换档、无限重建纹理（真机日志实证）。
+  int _adoptedFrameWidth = 0;
+  int _adoptedFrameHeight = 0;
   FramePath _framePath = FramePath.unknown;
   Timer? _tickTimer;
   bool _tickInFlight = false;
@@ -197,6 +213,14 @@ class EngineController extends ChangeNotifier {
     }
 
     try {
+      // ★ 引擎运行期日志（$HOME/Documents/engine-runtime.log）写在
+      //   LiveContainer 根 Documents，不在这个嵌套 Documents 里，用户找不到；
+      //   且文件 sink 每次启动 truncate —— 上一会话（= 上次卡死/闪退现场）的
+      //   内容会在本次启动被清掉。所以在 engine_create **之前**把它镜像到
+      //   本目录，随 debug 日志一起被取回。
+      _documentsPath = documentsPath;
+      _mirrorEngineRuntimeLog(documentsPath);
+
       final apiVersion = await _bridge.engineRuntimeApiVersion();
       _backend = await _bridge.getBackendDescription();
       _rendererInfo = _bridge.engineGetRendererInfo();
@@ -215,6 +239,15 @@ class EngineController extends ChangeNotifier {
       // 2) 设定逻辑分辨率（引擎按这个尺寸合成画面；输入坐标也用它换算）
       _surfaceWidth = viewSize.width.round().clamp(1, 8192);
       _surfaceHeight = viewSize.height.round().clamp(1, 8192);
+      // 采纳基准同步初始化：这样“首次稳定 ≠ 初始请求尺寸”才会触发
+      // 一次性输入空间同步（沿用既有语义），而启动期的同尺寸帧不会误采纳。
+      _adoptedFrameWidth = _surfaceWidth;
+      _adoptedFrameHeight = _surfaceHeight;
+      _pendingWidth = 0;
+      _pendingHeight = 0;
+      _pendingSizeFrames = 0;
+      _frameWidth = 0;
+      _frameHeight = 0;
       final sizeResult = await _bridge.engineSetSurfaceSize(
         width: _surfaceWidth,
         height: _surfaceHeight,
@@ -376,7 +409,15 @@ class EngineController extends ChangeNotifier {
   void _startFrameWatchdog({bool forceReport = false}) {
     _frameWatchdog?.cancel();
     _frameWatchdog = Timer(frameWatchdogTimeout, () {
-      if (_firstFrameLogged && !forceReport) return;
+      // [patch 0023] 首帧之后 watchdog 也要报：运行中「帧停摆」就是冻结判据。
+      // 区分法：本日志若持续静默 + runtime 日志 [won-hb] 的 tick 还在涨
+      // ⇒ Dart isolate 死了（平台线程 MethodChannel 卡死所致）；
+      // tick 也停 ⇒ 引擎侧停 → 再看 [won-hang]。
+      if (_firstFrameLogged && !forceReport) {
+        DLog.e('engine', '运行中 ${frameWatchdogTimeout.inSeconds}s 无新帧上屏 '
+            '（tick=$_tickCount 通路=${_framePath.name}）—— 画面冻结判据触发');
+        return;
+      }
       DLog.e('engine', '自看门狗武装起 ${frameWatchdogTimeout.inSeconds} 秒内没有新帧 '
           '（tick=$_tickCount 通路=${_framePath.name}）—— '
           '若是刚启动/正在加载资源，这属于正常；若长时间如此则是黑屏/没在渲染，'
@@ -408,12 +449,27 @@ class EngineController extends ChangeNotifier {
       if (session != _session) return;
       _tickCount++;
       _consecutiveTickFailures = 0;
-      if (tickResult != 0 && _tickCount % 120 == 0) {
-        DLog.w('engine', 'engine_tick 返回=$tickResult${_lastErrorSuffix()}');
+      if (tickResult != 0) {
+        final lastErr = _bridge.engineGetLastError();
+        // [patch 0022] 游戏内点 exitgame → TVPTerminated → tick 恒返 -2。
+        // 原实现只会继续空转 + 每 120 tick 刷一条 warn，游戏死在
+        // 「画面冻住、BGM 还在响」的状态直到用户强杀。识别到终止就
+        // 干净收尾并退出进程（LiveContainer 里即回到启动器）。
+        if (lastErr.contains('terminated')) {
+          unawaited(_terminateAndExit());
+          return;
+        }
+        if (_tickCount % 120 == 0) {
+          DLog.w('engine', 'engine_tick 返回=$tickResult（引擎自述：$lastErr）');
+        }
       }
       await _presentFrame(session);
       if (session != _session) return;
       if (_tickCount % 600 == 0) await _logPeriodicStats();
+      // 每 ~2s 把引擎侧运行日志（环形队列里攒的 [won-trace]/[won-modal] 等）
+      // 搬进本日志 —— 卡死时主线程跑不到这，但它保住非卡死期的引擎侧证据，
+      // 不再让「运行期引擎日志」只在内存里蒸发。
+      if (_tickCount % 120 == 0) await _drainEngineLogs('runtime');
     } catch (err, stack) {
       if (session != _session) return;
       _consecutiveTickFailures++;
@@ -435,11 +491,42 @@ class EngineController extends ChangeNotifier {
   Future<void> _presentFrame(int session) async {
     switch (_framePath) {
       case FramePath.iosurface:
+        // [patch 0023] 上屏链两个 await 都计时：notifyFrameAvailable 走
+        // MethodChannel → 平台线程 → textureFrameAvailable；平台线程若被
+        // 合成器拖死，这里会永远不返回 → _tickInFlight 卡死 = 真机实证过的
+        // 「画面冻结+BGM还在响」模式。>300ms 即留痕。
+        var t0 = DateTime.now();
         final hasNewFrame = await _bridge.engineGetFrameRenderedFlag();
         if (session != _session) return;
         if (hasNewFrame && _textureId != null) {
-          await _bridge.notifyFrameAvailable(textureId: _textureId!);
-          _noteFirstFrame('notifyFrameAvailable');
+          // [0023] fire-and-forget：textureFrameAvailable 语义上只是
+          // 「给纹理打了个脏标记」，回执只是送达确认。旧代码每帧 await 它，
+          // 平台线程一旦被合成器/GPU 拖死，_tickInFlight 永久为真 → 整个
+          // tick 循环假死（真机实证的「画面冻结+BGM还在响」）。改为发出即走，
+          // 回执只用于测耗时/积压告警；积压 >60 说明送达链已堵。
+          t0 = DateTime.now();
+          _pendingNotifies++;
+          if (_pendingNotifies == 60 || _pendingNotifies % 300 == 0) {
+            DLog.w('engine', 'notifyFrameAvailable 积压=$_pendingNotifies '
+                '（tick=$_tickCount）—— 平台线程不回执，上屏链已堵');
+          }
+          unawaited(_bridge
+              .notifyFrameAvailable(textureId: _textureId!)
+              .then((_) {
+            _pendingNotifies--;
+            final ms = DateTime.now().difference(t0).inMilliseconds;
+            if (ms > 300) {
+              DLog.w('engine', 'notifyFrameAvailable 耗时 ${ms}ms '
+                  '（tick=$_tickCount）—— 平台线程被拖住');
+            }
+            // 回执到达才算这一帧真的交出去了：在这里重武装看门狗，
+            // 连回执都不来时 5s 内 debug 日志会留下「无新帧」。
+            _noteFirstFrame('notifyFrameAvailable');
+            _startFrameWatchdog();
+          }).catchError((Object e) {
+            _pendingNotifies--;
+            DLog.w('engine', 'notifyFrameAvailable 回执异常: $e');
+          }));
         }
       case FramePath.cpuReadback:
         final desc = await _bridge.engineGetFrameDesc();
@@ -462,11 +549,23 @@ class EngineController extends ChangeNotifier {
           //
           // ★ 关键（真机日志实测）：引擎会在两种尺寸间**逐帧振荡**
           //   （2096x1179 ⇄ 2048x1024，见日志“已采纳并重建纹理”刷屏），
-          //   若每帧都采纳，就会：① 每帧重建纹理（浪费）② 坐标基准每帧翻转
-          //   → 点击落到隔壁按钮（点 graphic 命中 config）。
+          //   若每帧都采纳，坐标基准就会每帧翻转 → 点击落到隔壁按钮。
           //   所以要求新尺寸**连续出现 _sizeStableNeeded 帧**才采纳。
+          //
+          // ★★ 1.0.50 修正（真机日志实证）：稳定判定的基准必须是**已采纳的
+          //   出帧尺寸**（_adoptedFrameWidth/Height），绝不是 _surfaceWidth/
+          //   _surfaceHeight（锁定的输入空间）。旧写法拿输入空间当基准：锁定后
+          //   （2096x1179）凡是出帧 ≠ 输入空间的场景（本作常态 1024x576、
+          //   2048x1024…）会每 8 帧误判“尺寸变了”→ 重建纹理 + 丢一帧，
+          //   ~128ms 一次无限循环 —— 真机日志同一尺寸“采纳并重建纹理”17 连击 /
+          //   10 连击，是周期卡帧 + 花屏窗口 + CVPixelBuffer 内存颠簸的直接来源。
           const sizeStableNeeded = 8;
-          if (desc.width != _surfaceWidth || desc.height != _surfaceHeight) {
+          // 病态兜底：引擎若长期在不同尺寸间交替（各自都凑不满 8 连帧），
+          // 不上屏会让画面永久冻结；超时就强制采纳当前尺寸。
+          const unstableAdoptTicks = 90;
+          if (desc.width != _adoptedFrameWidth ||
+              desc.height != _adoptedFrameHeight) {
+            _unstableSizeTicks++;
             if (_pendingWidth == desc.width && _pendingHeight == desc.height) {
               _pendingSizeFrames++;
             } else {
@@ -474,36 +573,39 @@ class EngineController extends ChangeNotifier {
               _pendingHeight = desc.height;
               _pendingSizeFrames = 1;
             }
-            if (_pendingSizeFrames >= sizeStableNeeded) {
+            // ★ 1.0.52 修正（真机日志实证）：过渡期 pending 帧绝不上屏。
+            //   旧写法在攒满 8 帧之前会照常把过渡尺寸帧传上去并把 _frameWidth
+            //   同步过去——单指点对话时引擎短暂出 1120x672 又弹回 2096x1179
+            //   （日志 20:53:31 实测 ~265ms），显示框跟着变 → 用户看到的就是
+            //   「画面突然放大变形一下再弹回」。改为：pending 期间保持上一帧
+            //   显示（短暂定格 ~130ms），尺寸凑满 8 帧才一次切换到位。
+            if (_pendingSizeFrames < sizeStableNeeded &&
+                _unstableSizeTicks < unstableAdoptTicks) {
+              return;
+            }
+            if (_unstableSizeTicks >= unstableAdoptTicks &&
+                _pendingSizeFrames < sizeStableNeeded) {
+              DLog.w('engine', '出帧尺寸长期不稳定（$_unstableSizeTicks tick），'
+                  '强制采纳 ${desc.width}x${desc.height} 以避免画面冻结');
+            }
+            {
               DLog.i('engine', '引擎出帧尺寸稳定为 ${desc.width}x${desc.height} '
-                  '（连续 $_pendingSizeFrames 帧）—— 采纳并重建纹理');
-              // ★ 注意：这里**不能**再把 _surfaceWidth/_surfaceHeight 写成 desc 尺寸。
-              //   审查用行号指纹确认 1.0.44 跑的就是本文件，而这两行残留导致：
-              //   _surfaceWidth 一直跟着帧尺寸变 → 两段换算的 scaleX≈1（退化成一段）
-              //   → 送进引擎的坐标错位（引擎认为输入空间是启动时那个尺寸）。
-              //   输入空间只能在一处（下面的 !_inputSpaceSynced 分支）写。
+                  '（连续 $_pendingSizeFrames 帧）—— 采纳新出帧尺寸');
               _pendingSizeFrames = 0;
-              // ★ 关键修正（源码注释为据）：engine_controller 上方写着
-              //   “设定逻辑分辨率（引擎按这个尺寸合成画面；**输入坐标也用它**）”——
-              //   即引擎的**输入坐标系**就是我们请求的这个尺寸。
-              //   之前只把本地基准改成出帧尺寸、却不告知引擎，于是两边不一致 →
-              //   点击整体偏移（点 title 命中 skip）。这里把它**回设给引擎**，
-              //   使“输入空间”与“映射基准”始终一致。
+              _unstableSizeTicks = 0;
               final int frameW = desc.width;
               final int frameH = desc.height;
               // ★ 关键分离（审查 H1 + 真机日志实证）：
               //   · **输入空间**（engine_set_surface_size）只对齐一次，永不跟随出帧；
               //   · **映射基准**（_surfaceWidth/Height）跟随输入空间，不跟随出帧；
-              //   · **纹理尺寸**单独跟随出帧（只影响显示）。
-              // 之前的写法是“出帧变了就回设引擎”，而本作会在多个尺寸档之间切换
-              // （2096x1179 ⇄ 1024x576 ⇄ 1120x672 ⇄ 1024x1024），每档差异都 >5%，
-              // 于是每次都回设 → 引擎重画 → 出帧又变 → 无限 ping-pong、
-              // 每轮还重建纹理 → 花屏 + 卡死（真机复现）。
+              //   · **显示框尺寸**（_frameWidth/Height）跟随出帧（只影响显示）。
+              //   不再回设引擎尺寸 —— 本作会在多个尺寸档之间切换
+              //   （2096x1179 ⇄ 1024x576 ⇄ 1120x672 ⇄ 1024x1024），回设会形成
+              //   正反馈（回设→引擎重画→出帧再变→又回设 → 尺寸漂移 + 卡死）。
               if (!_inputSpaceSynced) {
                 // ★ 只在这里写 _surfaceWidth/Height（输入空间基准）。
                 //   审查指出：把它写成“输入空间锁定”后，下面若是又用 desc 覆盖它，
-                //   两段换算的比例恒为 1（退化成一段）、点击会随出帧尺寸漂移，
-                //   而且日志里那句“输入空间保持…”打印的就是刚被覆盖的值（形同虚设）。
+                //   两段换算的比例恒为 1（退化成一段）、点击会随出帧尺寸漂移。
                 _surfaceWidth = frameW;
                 _surfaceHeight = frameH;
                 try {
@@ -518,44 +620,29 @@ class EngineController extends ChangeNotifier {
                   DLog.w('engine', '同步输入坐标空间失败（$err）—— 点击可能偏移');
                 }
               } else {
-                DLog.i('engine', '出帧尺寸 ${frameW}x$frameH（仅更新纹理，'
+                DLog.i('engine', '出帧尺寸 ${frameW}x$frameH（仅更新显示框，'
                     '输入空间保持 ${_surfaceWidth}x$_surfaceHeight 不变）');
               }
+              _adoptedFrameWidth = frameW;
+              _adoptedFrameHeight = frameH;
               _frameWidth = frameW;
               _frameHeight = frameH;
-              // 平台纹理尺寸在创建时固定，尺寸变了必须重建，
-              // 否则把新尺寸像素塞进旧纹理 → 画面挤压/错位。
-              // 注意：纹理用**出帧尺寸**（_frameWidth/Height），与输入空间无关。
-              if (_framePath == FramePath.cpuReadback && _textureId != null) {
-                final int oldId = _textureId!;
-                final newId = await _bridge.createTexture(
-                  width: _frameWidth,
-                  height: _frameHeight,
-                );
-                if (newId != null) {
-                  _textureId = newId;
-                  try {
-                    // ★ 必须用 disposeTexture：这里的纹理来自 createTexture（CPU 回读通路），
-                    //   而 disposeIOSurfaceTexture 只清 IOSurface 表、不动 textures 表，
-                    //   用它回收 CPU 纹理等于没回收——每次尺寸采纳永久泄漏一个纹理 +
-                    //   CVPixelBuffer（2096x1179 时约 9.9MB）。审查已用日志内存曲线
-                    //   （336→364→429→461MB、图形缓存 19.6→60MB）应证了这个泄漏。
-                    await _bridge.disposeTexture(textureId: oldId);
-                  } catch (err) {
-                    DLog.w('engine', '旧纹理回收失败（$err）—— 仅影响内存占用');
-                  }
-                } else {
-                  DLog.w('engine', '重建纹理失败，仍用旧尺寸纹理 —— 画面可能错位');
-                }
-              }
+              // ★ 纹理**不再重建**（P1-3）：原生 EngineHostTexture.updateFrame
+              //   在 width/height 变化时会自己重建 CVPixelBuffer（iOS 侧已核实），
+              //   Dart 侧 createTexture/disposeTexture 轮换纯属多余 —— 反而制造
+              //   “旧纹理 id 仍被光栅线程引用就被 dispose”的花屏窗口与内存颠簸。
               notifyListeners();
               // ★ 采纳新尺寸后**跳过当帧**：切场景/改分辨率时，引擎刚换过表面，
-              //   这一帧往往是“旧内容 + 新几何”或被清空过的缓冲（见审查 B2：
-              //   engine_set_surface_size 内部会 rgba.clear() 并把 ready 置 false），
-              //   上屏就会出现一闪而过的花屏。丢一帧肉眼无感，但能消掉那次闪现。
+              //   这一帧往往是“旧内容 + 新几何”或被清空过的缓冲，上屏就会一闪
+              //   而过的花屏。丢一帧肉眼无感，但能消掉那次闪现。
               DLog.i('engine', '跳过尺寸切换当帧（避免花屏闪过）');
               return;
             }
+          } else {
+            // 回到已采纳尺寸：清掉 pending，免得“B 出现几帧→回 A→B 再来”
+            // 这种交替把同一过渡尺寸分批凑满 8 帧造成误采纳。
+            _pendingSizeFrames = 0;
+            _unstableSizeTicks = 0;
           }
         }
         // 引擎没有出新帧时，不要做 8MB 的读回 + 上传。
@@ -595,7 +682,8 @@ class EngineController extends ChangeNotifier {
           notifyListeners();
         }
         _noteFirstFrame('updateTextureRgba');
-        _lastRenderedSerial = desc.frameSerial ?? _lastRenderedSerial;
+        _startFrameWatchdog();   // [0023] 同 iosurface 路：上屏即重武装
+        _lastRenderedSerial = desc.frameSerial;
         // 导出帧：首帧 + 之后每隔 ~5 秒各一张。
         // 为什么要间隔：实测只导前 3 帧会得到 3 张**全白** —— 启动后 2 秒内
         // 游戏还在白屏初始化，看不出任何东西。用 tick 号命名，便于对照时间线。
@@ -631,6 +719,33 @@ class EngineController extends ChangeNotifier {
         '通路=${_framePath.name} 内存=${stats?.selfUsedMb ?? "?"}MB '
         '图形缓存=${stats?.graphicCacheBytes ?? 0}B '
         'XP3段缓存=${stats?.xp3SegmentCacheBytes ?? 0}B');
+  }
+
+  /// 引擎侧运行期日志（spdlog 文件 sink，flush_on=trace）写在
+  /// `$HOME/Documents/engine-runtime.log` —— 那是 LiveContainer 的**根**
+  /// Documents，不在本 App 的嵌套 Documents 里，用户直接去 Files 里看不到。
+  /// 且文件 sink 每次启动 truncate：上一会话（上次卡死/闪退现场）的内容会在
+  /// 本次 engine_create 时被清掉。所以 start() 里先把它镜像到本目录
+  /// （engine-runtime.prev.log），stop() 再镜像一次拿本会话全量。
+  /// 日志行里会打印实时原件路径，用户也能直接去 LiveContainer 根 Documents 拿。
+  void _mirrorEngineRuntimeLog(String documentsPath) {
+    try {
+      final home = Platform.environment['HOME'];
+      if (home == null || home.isEmpty) {
+        return; // 拿不到 HOME 就跳过 —— 引擎侧同样会因为没 HOME 而没写文件
+      }
+      final src = File('$home${Platform.pathSeparator}Documents'
+          '${Platform.pathSeparator}engine-runtime.log');
+      if (!src.existsSync()) return;
+      final dst =
+          '$documentsPath${Platform.pathSeparator}engine-runtime.prev.log';
+      src.copySync(dst);
+      DLog.i('engine', '已镜像引擎运行日志 → engine-runtime.prev.log '
+          '（实时原件在 ${src.path}，卡死取证看这个）');
+    } catch (err) {
+      // 只是取证通道 —— 失败绝不能影响启动
+      DLog.w('engine', '镜像 engine-runtime.log 失败：$err');
+    }
   }
 
   /// 把引擎自己的启动日志逐行并进我们的日志（这是排查最有力的一手材料）。
@@ -759,11 +874,44 @@ class EngineController extends ChangeNotifier {
 
   Future<void> resume() async {
     DLog.i('engine', 'resume');
+    // ★ 恢复时先清 tick 门闩：挂起/恢复边界若在途 tick 被打断，
+    //   _tickInFlight 可能残留为真 → 之后每个 tick 都直接 return，
+    //   画面永久定格且**没有任何日志**（真机复现过，极难归因）。
+    _tickInFlight = false;
     await _bridge.engineResume();
     _startTickLoop(60);
   }
 
+  /// 画面填充模式（patch 0022）：0=contain / 1=cover 铺满 / 2=stretch。
+  /// 仅 IOSurface 零拷贝通路生效；CPU 回读路引擎侧安全忽略。
+  Future<int> setFillMode(int mode) async {
+    final result = await _bridge.engineSetFillMode(mode);
+    DLog.i('engine', '画面填充模式=$mode result=$result');
+    return result;
+  }
+
+  Future<int?> getFillMode() => _bridge.engineGetFillMode();
+
   // ---- 收尾 --------------------------------------------------------------
+
+  bool _terminating = false;
+
+  /// 引擎主动终止（游戏内 exitgame → TVPTerminated）：干净 stop 后退出进程。
+  /// LiveContainer 里进程退出即回到启动器 —— 这正是用户预期的「退出游戏」。
+  Future<void> _terminateAndExit() async {
+    if (_terminating) return;
+    _terminating = true;
+    DLog.i('engine', '引擎请求终止（exitgame）—— 停止引擎并退出进程');
+    _setStatus('已退出');
+    try {
+      await stop();
+    } catch (err) {
+      DLog.w('engine', '终止收尾异常（仍退出进程）', err);
+    }
+    // 给日志 flush 一点时间（DLog 文件写入是异步的）
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    exit(0);
+  }
 
   Future<void> stop() async {
     DLog.i('engine', '停止引擎');
@@ -777,6 +925,10 @@ class EngineController extends ChangeNotifier {
       DLog.i('engine', '本次运行小结：时长 ${seconds}s tick=$_tickCount '
           '通路=${_framePath.name} 首帧=${_firstFrameLogged ? "已出现" : "未出现"}');
     }
+    // 收尾镜像本会话的引擎运行日志（正常退出时 prev.log = 本会话全量；
+    // 卡死/闪退时这里跑不到，下次启动的镜像会保留卡死会话的尾巴）。
+    final docsDir = _documentsPath;
+    if (docsDir != null) _mirrorEngineRuntimeLog(docsDir);
     if (_textureId != null) {
       if (_framePath == FramePath.iosurface) {
         await _bridge.disposeIOSurfaceTexture(textureId: _textureId!);

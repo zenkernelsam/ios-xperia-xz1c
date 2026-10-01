@@ -90,7 +90,9 @@ if [ "$PLATFORM" = "macos" ]; then
     #   把 xp3 放在 game/ 里面的话一个都不会挂载，表现为启动报
     #   “Cannot find storage startup.tjs”（因为 startup.tjs 就在 data.xp3 里）。
     mkdir -p "$APP_BUNDLE/Contents/Resources/game"
-    rsync -a --exclude '*.xp3' "$GAME_SRC"/ "$APP_BUNDLE/Contents/Resources/game/"
+    rsync -a --exclude '*.xp3' \
+      --exclude '模拟器/' --exclude '*.apk' --exclude '*.exe' \
+      --exclude '.DS_Store' --exclude 'Thumbs.db' --exclude 'desktop.ini' "$GAME_SRC"/ "$APP_BUNDLE/Contents/Resources/game/"
     XP3_COUNT=0
     for _f in "$GAME_SRC"/*.xp3; do
       [ -f "$_f" ] || continue
@@ -130,11 +132,20 @@ else
 
   xc_config="Release"
   [ "$BUILD_TYPE" = "debug" ] && xc_config="Debug"
+  # 构建戳（P1-2）：让日志第一行就能认出包里的代码批次 —— 排查
+  # 「跑的是不是新包」不再靠猜。机制：DART_DEFINES 会作为环境变量
+  # 传到 Flutter 的 Run Script 阶段（flutter assemble 读它），格式是
+  # base64(key=value) 逗号拼接；Dart 侧用 String.fromEnvironment 读。
+  WON_BUILD_STAMP="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo nogit)-$(date +%y%m%d%H%M)"
+  DART_DEFINES_B64="$(printf 'WON_BUILD_STAMP=%s' "$WON_BUILD_STAMP" | base64)"
+  log "构建戳 WON_BUILD_STAMP=$WON_BUILD_STAMP"
+
   log "xcodebuild（CODE_SIGNING_ALLOWED=NO，产出未签名 Runner.app）"
   # 注意：xcodebuild 可能返回非 0，但产物其实已经生成 —— 实测踩到过
   # （例如它对未签名包仍报 code-signing 相关警告/错误码）。
   # 所以这里**以产物为准**：只要 Runner.app 存在就继续，只把返回码记进日志。
   ( cd "$APP_DIR/ios" && xcodebuild \
+      DART_DEFINES="$DART_DEFINES_B64" \
       -workspace Runner.xcworkspace -scheme Runner \
       -configuration "$xc_config" -sdk iphoneos \
       -derivedDataPath build/ios_dd \
@@ -154,7 +165,9 @@ else
     #   Runner.app/*.xp3       ← 归档放包根（工程目录的同级）
     rm -rf "$APP_BUNDLE/game"
     mkdir -p "$APP_BUNDLE/game"
-    rsync -a --exclude '*.xp3' "$GAME_SRC"/ "$APP_BUNDLE/game/"
+    rsync -a --exclude '*.xp3' \
+      --exclude '模拟器/' --exclude '*.apk' --exclude '*.exe' \
+      --exclude '.DS_Store' --exclude 'Thumbs.db' --exclude 'desktop.ini' "$GAME_SRC"/ "$APP_BUNDLE/game/"
     XP3_COUNT=0
     for _f in "$GAME_SRC"/*.xp3; do
       [ -f "$_f" ] || continue

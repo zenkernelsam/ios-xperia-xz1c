@@ -116,8 +116,22 @@ if [ "$DO_PUBLISH" = "yes" ]; then
       done
 
       if [ "$cp_ok" = "yes" ]; then
+        # 钉住回退版本：dist/.keep 里每行一个版本号（如 1.0.48），
+        # 对应 `*_<版本>.ipa` 在任何清理里都不删。曾把用户要留的包
+        # 当「旧包」清掉 —— 回退源一没，真机上连对照组都没有。
+        KEEP_FILE="$ROOT/dist/.keep"
+        is_pinned() { # 参数：basename；命中钉住版本返回 0
+          local base="$1" v
+          [ -f "$KEEP_FILE" ] || return 1
+          while IFS= read -r v; do
+            v="${v%%#*}"; v="$(printf '%s' "$v" | tr -d '[:space:]')"
+            [ -n "$v" ] || continue
+            case "$base" in *"_$v.ipa") return 0 ;; esac
+          done < "$KEEP_FILE"
+          return 1
+        }
         # 清理：只动 IPA 子目录，按**版本号**保留最新两份（H3），
-        # 并且显式排除本轮刚发布的文件（防呆）。
+        # 并且显式排除本轮刚发布的文件与钉住版本（防呆）。
         for pat in "WitchOnTheHolyNight_*.ipa" "WitchOnTheHolyNight-lite_*.ipa"; do
           ls -1 "$IPA_DIR"/$pat 2>/dev/null \
             | awk -F_ '{v=$NF; sub(/\.ipa$/,"",v); printf "%s\t%s\n", v, $0}' \
@@ -127,6 +141,9 @@ if [ "$DO_PUBLISH" = "yes" ]; then
                 case " $(basename "${full:-/nonexistent}") $(basename "${lite:-/nonexistent}") " in
                   *" $ob "*) continue ;;
                 esac
+                if is_pinned "$ob"; then
+                  printf '  · 钉住保留 %s\n' "$ob"; continue
+                fi
                 rm -f "$old" && printf '  · 清理旧包 %s\n' "$ob"
               done
         done
@@ -136,7 +153,11 @@ if [ "$DO_PUBLISH" = "yes" ]; then
             | awk -F_ '{v=$NF; sub(/\.ipa$/,"",v); printf "%s\t%s\n", v, $0}' \
             | sort -k1,1 -rV | tail -n +3 | cut -f2- \
             | while IFS= read -r old; do
-                rm -f "$old" && printf '  · 清理本机 dist 旧包 %s\n' "$(basename "$old")"
+                ob="$(basename "$old")"
+                if is_pinned "$ob"; then
+                  printf '  · 钉住保留本机 %s\n' "$ob"; continue
+                fi
+                rm -f "$old" && printf '  · 清理本机 dist 旧包 %s\n' "$ob"
               done
         done
       fi

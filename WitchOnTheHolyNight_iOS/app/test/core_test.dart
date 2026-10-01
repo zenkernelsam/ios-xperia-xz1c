@@ -62,10 +62,12 @@ void main() {
       final documents = '${sandbox.path}/docs';
       // 包内只有一半：必须被判定为「不完整」而不是直接用
       writeFile('$bundle/game/data.xp3');
-      // Documents 里是完整的一份
+      // Documents 里是完整的一份（[0024] 起候选目录必须至少有一个 xp3，
+      // 否则引擎挂载零归档必然起不来——残缺目录不能算命中）
       for (final name in GameRootResolver.requiredFiles) {
         writeFile('$documents/game/$name');
       }
+      writeFile('$documents/data.xp3', 128);
 
       final root = await GameRootResolver.resolve(
         bundlePath: bundle,
@@ -84,6 +86,7 @@ void main() {
       for (final name in GameRootResolver.requiredFiles) {
         writeFile('$documents/$original/$name');
       }
+      writeFile('$documents/$original/data.xp3', 128); // [0024] 零归档不算命中
 
       final root = await GameRootResolver.resolve(
         bundlePath: bundle,
@@ -117,6 +120,7 @@ void main() {
       for (final name in GameRootResolver.requiredFiles) {
         writeFile('$bundle/Contents/Resources/game/$name');
       }
+      writeFile('$bundle/Contents/Resources/data.xp3', 128); // [0024] 零归档不算命中
 
       final root = await GameRootResolver.resolve(
         bundlePath: bundle,
@@ -468,6 +472,30 @@ void main() {
 
       expect(await GameMigrator.migrate(from: source, documentsPath: documents), isTrue);
       expect(target.lengthSync(), 4096);
+    });
+
+    // [0024] 真机事故回归：包内布局是 game/ + 同级散放 xp3；旧版只拷 game/
+    // 内的 49 个小文件，漏掉全部同级归档 → 迁移后启动必报 startup.tjs 缺失。
+    test('同级 xp3 迁到 Documents 根 + 垃圾文件不跟过去', () async {
+      write('xp3filter.tjs', 16);
+      write('patch.tjs', 32);
+      write('模拟器/Kirikiroid2_1.3.9.apk', 100); // 垃圾：不该被迁走
+      // 归档在包内是 game/ 的**同级**（Runner.app 根）
+      File('${sandbox.path}/bundle/bg.xp3')
+          .writeAsBytesSync(List<int>.filled(4096, 0x43));
+      File('${sandbox.path}/bundle/启动游戏.xp3')
+          .writeAsBytesSync(List<int>.filled(512, 0x44));
+
+      expect(await GameMigrator.migrate(from: source, documentsPath: documents), isTrue);
+
+      // xp3 落在 documentsPath 根（= 目标 game/ 的同级），跟引擎挂载布局一致
+      expect(File('$documents/bg.xp3').lengthSync(), 4096);
+      expect(File('$documents/启动游戏.xp3').lengthSync(), 512);
+      // 松散文件在 game/ 里
+      expect(File('$documents/game/xp3filter.tjs').existsSync(), isTrue);
+      // 垃圾没跟过去
+      expect(File('$documents/game/模拟器/Kirikiroid2_1.3.9.apk').existsSync(),
+          isFalse);
     });
   });
 }
