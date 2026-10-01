@@ -55,7 +55,7 @@ index 5ea1abf..6f2a710 100644
   * Returns last error message as UTF-8 null-terminated string.
   * The returned pointer remains valid until next API call on the same handle.
 diff --git a/bridge/engine_api/src/engine_api.cpp b/bridge/engine_api/src/engine_api.cpp
-index fc96613..b07c5dc 100644
+index fc96613..e321642 100644
 --- a/bridge/engine_api/src/engine_api.cpp
 +++ b/bridge/engine_api/src/engine_api.cpp
 @@ -11,6 +11,7 @@
@@ -114,7 +114,7 @@ index fc96613..b07c5dc 100644
  };
  
  namespace {
-@@ -145,6 +172,208 @@ bool g_runtime_startup_active = false;
+@@ -145,6 +172,211 @@ bool g_runtime_startup_active = false;
  engine_handle_t g_runtime_startup_owner = nullptr;
  std::once_flag g_loggers_init_once;
  std::shared_ptr<spdlog::sinks::sink> g_startup_log_sink;
@@ -293,7 +293,9 @@ index fc96613..b07c5dc 100644
 +// [0024] 停 tick 工作线程：置 stop 唤醒；空闲 → 直接退出并 join；
 +// 卡在 tick 体内（引擎内部死锁）→ detach 放它走（进程随后 exit 收尾）。
 +// 绝不能在卡死态 join——那等于把 destroy 也拖下水。
-+void StopTickWorker(engine_handle_s* impl) {
++// 返回 true = 线程已 join、impl 可安全 delete；false = 被 detach，
++// 线程仍持有 impl 指针，此时 delete impl 就是 UAF（调用方必须兜底）。
++bool StopTickWorker(engine_handle_s* impl) {
 +  auto& w = impl->tick_worker;
 +  {
 +    std::lock_guard<std::mutex> lk(w.mtx);
@@ -301,7 +303,7 @@ index fc96613..b07c5dc 100644
 +    w.cv_req.notify_all();
 +  }
 +  if (!w.thread.joinable()) {
-+    return;
++    return true;
 +  }
 +  const auto deadline =
 +      std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
@@ -313,17 +315,18 @@ index fc96613..b07c5dc 100644
 +        spdlog::warn("[won-hang] destroy 时 tick 工作线程仍忙，detach"
 +                     "（引擎内部阻塞——进程退出会兜底收尾）");
 +        w.thread.detach();
-+        return;
++        return false;
 +      }
 +    }
 +    std::this_thread::sleep_for(std::chrono::milliseconds(5));
 +  }
 +  w.thread.join();
++  return true;
 +}
  constexpr size_t kMaxStartupLogs = 4000;
  
  void PushRuntimeSpdlogToStartupQueue(const spdlog::details::log_msg& msg);
-@@ -209,6 +438,47 @@ void EnsureRuntimeLoggersInitialized() {
+@@ -209,6 +441,47 @@ void EnsureRuntimeLoggersInitialized() {
      auto core_logger = EnsureNamedLogger("core");
      auto tjs2_logger = EnsureNamedLogger("tjs2");
      auto plugin_logger = EnsureNamedLogger("plugin");
@@ -371,7 +374,7 @@ index fc96613..b07c5dc 100644
      g_startup_log_sink = std::make_shared<StartupLogSink>();
      auto attach_sink = [](const std::shared_ptr<spdlog::logger>& logger) {
        if (logger == nullptr || g_startup_log_sink == nullptr) {
-@@ -299,7 +569,13 @@ void PushRuntimeSpdlogToStartupQueue(const spdlog::details::log_msg& msg) {
+@@ -299,7 +572,13 @@ void PushRuntimeSpdlogToStartupQueue(const spdlog::details::log_msg& msg) {
    engine_handle_s* target = nullptr;
    {
      std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
@@ -386,7 +389,7 @@ index fc96613..b07c5dc 100644
        return;
      }
      if (!IsHandleLiveLocked(g_runtime_startup_owner)) {
-@@ -550,6 +826,33 @@ engine_result_t OpenGameCore(engine_handle_t handle,
+@@ -550,6 +829,33 @@ engine_result_t OpenGameCore(engine_handle_t handle,
                     normalized_game_root_path.c_str());
  #endif
      spdlog::default_logger()->flush();
@@ -420,7 +423,7 @@ index fc96613..b07c5dc 100644
      Application->StartApplication(ttstr(normalized_game_root_path.c_str()));
      spdlog::info("engine_open_game: StartApplication returned successfully");
  #if defined(__ANDROID__)
-@@ -661,6 +964,11 @@ void RunOpenGameAsync(engine_handle_t handle,
+@@ -661,6 +967,11 @@ void RunOpenGameAsync(engine_handle_t handle,
  
  }  // namespace
  
@@ -432,7 +435,7 @@ index fc96613..b07c5dc 100644
  extern "C" {
  
  engine_result_t engine_get_runtime_api_version(uint32_t* out_api_version) {
-@@ -707,6 +1015,8 @@ engine_result_t engine_create(const engine_create_desc_t* desc,
+@@ -707,6 +1018,8 @@ engine_result_t engine_create(const engine_create_desc_t* desc,
    impl->owner_thread = std::this_thread::get_id();
    impl->runtime_owner = false;
  
@@ -441,7 +444,7 @@ index fc96613..b07c5dc 100644
    auto handle = reinterpret_cast<engine_handle_t>(impl);
    {
      std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
-@@ -719,6 +1029,7 @@ engine_result_t engine_create(const engine_create_desc_t* desc,
+@@ -719,6 +1032,7 @@ engine_result_t engine_create(const engine_create_desc_t* desc,
  }
  
  engine_result_t engine_destroy(engine_handle_t handle) {
@@ -449,7 +452,15 @@ index fc96613..b07c5dc 100644
    if (handle == nullptr) {
      SetThreadError(nullptr);
      return ENGINE_RESULT_OK;
-@@ -735,11 +1046,22 @@ engine_result_t engine_destroy(engine_handle_t handle) {
+@@ -726,6 +1040,7 @@ engine_result_t engine_destroy(engine_handle_t handle) {
+ 
+   engine_handle_s* impl = nullptr;
+   bool owned_runtime = false;
++  bool tick_worker_joined = true;
+   std::thread startup_worker;
+ 
+   {
+@@ -735,11 +1050,24 @@ engine_result_t engine_destroy(engine_handle_t handle) {
        return result;
      }
  
@@ -457,7 +468,8 @@ index fc96613..b07c5dc 100644
 +    WonBoundedLock guard(impl->mutex, kImplLockBudgetMs); // [0024] 超时锁
 +    if (!guard.owned()) {
 +      // 锁拿不到说明 tick 工作线程卡死——仍把工作线程停掉（detach），
-+      // 让 Dart 走完 destroy→exit(0) 流程；句柄清理留给进程退出兜底。
++      // 让 Dart 走完 destroy→exit(0) 流程；句柄留在注册表里故意泄漏，
++      // 否则 detached worker 手里的 impl 指针就是 UAF。
 +      StopTickWorker(impl);
 +      return SetThreadErrorAndReturn(ENGINE_RESULT_INVALID_STATE,
 +                                     "engine busy: tick worker holds lock");
@@ -468,21 +480,30 @@ index fc96613..b07c5dc 100644
        return result;
      }
 +    // 先停 tick 工作线程，再做引擎清理（线程可能还在持锁跑 tick 体，
-+    // busy 态下 StopTickWorker 会等到它本轮结束或超时 detach）。
-+    StopTickWorker(impl);
++    // busy 态下 StopTickWorker 会等到它本轮结束或超时 detach——
++    // detach 时 impl 必须活着，末尾靠 tick_worker_joined 决定是否 delete）。
++    tick_worker_joined = StopTickWorker(impl);
  
      owned_runtime = (g_runtime_active && g_runtime_owner == handle);
      if (owned_runtime) {
-@@ -778,6 +1100,8 @@ engine_result_t engine_destroy(engine_handle_t handle) {
+@@ -778,7 +1106,15 @@ engine_result_t engine_destroy(engine_handle_t handle) {
      TVPTerminateCode = 0;
    }
  
+-  delete impl;
 +  WonStopWatchdog(); // [won 0020] 只读原子量的线程，join ≤250ms
 +
-   delete impl;
++  if (tick_worker_joined) {
++    delete impl;
++  } else {
++    // detached tick worker 仍持有 impl——故意泄漏这个 handle（几 KB，
++    // 进程随即 exit），换「不 UAF」。
++    spdlog::warn("[won-hang] tick worker detached, impl intentionally leaked");
++  }
    SetThreadError(nullptr);
    return ENGINE_RESULT_OK;
-@@ -999,7 +1323,11 @@ engine_result_t engine_drain_startup_logs(engine_handle_t handle,
+ }
+@@ -999,7 +1335,11 @@ engine_result_t engine_drain_startup_logs(engine_handle_t handle,
    if (result != ENGINE_RESULT_OK) {
      return result;
    }
@@ -495,7 +516,7 @@ index fc96613..b07c5dc 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1031,8 +1359,14 @@ engine_result_t engine_drain_startup_logs(engine_handle_t handle,
+@@ -1031,8 +1371,14 @@ engine_result_t engine_drain_startup_logs(engine_handle_t handle,
    return ENGINE_RESULT_OK;
  }
  
@@ -510,7 +531,7 @@ index fc96613..b07c5dc 100644
  
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
-@@ -1041,17 +1375,76 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
+@@ -1041,17 +1387,76 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
      return result;
    }
  
@@ -593,7 +614,7 @@ index fc96613..b07c5dc 100644
      return SetHandleErrorAndReturnLocked(
          impl,
          ENGINE_RESULT_INVALID_STATE,
-@@ -1203,16 +1596,15 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
+@@ -1203,16 +1608,15 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
      }
    }
  
@@ -619,7 +640,7 @@ index fc96613..b07c5dc 100644
    }
  
    // Drive one full frame (scene update + render + swap). In host mode
-@@ -1222,8 +1614,27 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
+@@ -1222,8 +1626,27 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
    // TVPDrawSceneOnce() only restores GL state and calls SwapBuffer,
    // which is insufficient.
    if (::Application) {
@@ -641,13 +662,13 @@ index fc96613..b07c5dc 100644
 +      spdlog::warn("[won-trace] tick#{} Run() 耗时 {}ms（异常偏长，追帧正反馈嫌疑）",
 +                   impl->frame.serial, wonMs);
 +    }
-+  }
    }
++  }
 +  api_scope.rename("engine_tick:drawscene"); // [0024] present/清扫分相
    ::TVPDrawSceneOnce(0);
  
    // Process deferred texture deletions. iTVPTexture2D::Release() uses
-@@ -1269,22 +1680,26 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
+@@ -1269,22 +1692,26 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
        impl->frame.stride_bytes = layout.stride_bytes;
        impl->frame.ready = true;
        impl->frame.serial += 1;
@@ -682,7 +703,7 @@ index fc96613..b07c5dc 100644
    ClearHandleErrorLocked(impl);
    SetThreadError(nullptr);
  #if defined(__ANDROID__)
-@@ -1302,6 +1717,7 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
+@@ -1302,6 +1729,7 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
  }
  
  engine_result_t engine_pause(engine_handle_t handle) {
@@ -690,7 +711,7 @@ index fc96613..b07c5dc 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
-@@ -1309,7 +1725,11 @@ engine_result_t engine_pause(engine_handle_t handle) {
+@@ -1309,7 +1737,11 @@ engine_result_t engine_pause(engine_handle_t handle) {
      return result;
    }
  
@@ -703,7 +724,7 @@ index fc96613..b07c5dc 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1343,6 +1763,7 @@ engine_result_t engine_pause(engine_handle_t handle) {
+@@ -1343,6 +1775,7 @@ engine_result_t engine_pause(engine_handle_t handle) {
  }
  
  engine_result_t engine_resume(engine_handle_t handle) {
@@ -711,7 +732,7 @@ index fc96613..b07c5dc 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
-@@ -1350,7 +1771,11 @@ engine_result_t engine_resume(engine_handle_t handle) {
+@@ -1350,7 +1783,11 @@ engine_result_t engine_resume(engine_handle_t handle) {
      return result;
    }
  
@@ -724,7 +745,7 @@ index fc96613..b07c5dc 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1399,7 +1824,11 @@ engine_result_t engine_set_option(engine_handle_t handle,
+@@ -1399,7 +1836,11 @@ engine_result_t engine_set_option(engine_handle_t handle,
      return result;
    }
  
@@ -737,7 +758,7 @@ index fc96613..b07c5dc 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1489,6 +1918,7 @@ engine_result_t engine_set_surface_size(engine_handle_t handle,
+@@ -1489,6 +1930,7 @@ engine_result_t engine_set_surface_size(engine_handle_t handle,
                                     "width and height must be > 0");
    }
  
@@ -745,7 +766,7 @@ index fc96613..b07c5dc 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
-@@ -1496,7 +1926,11 @@ engine_result_t engine_set_surface_size(engine_handle_t handle,
+@@ -1496,7 +1938,11 @@ engine_result_t engine_set_surface_size(engine_handle_t handle,
      return result;
    }
  
@@ -758,7 +779,7 @@ index fc96613..b07c5dc 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1518,6 +1952,10 @@ engine_result_t engine_set_surface_size(engine_handle_t handle,
+@@ -1518,6 +1964,10 @@ engine_result_t engine_set_surface_size(engine_handle_t handle,
    // Propagate the new surface size to the EGL context and viewport.
    if (g_runtime_active && g_runtime_owner == handle) {
      auto& egl = krkr::GetEngineEGLContext();
@@ -769,7 +790,7 @@ index fc96613..b07c5dc 100644
      if (egl.IsValid()) {
        if (egl.HasNativeWindow()) {
          // Android WindowSurface mode: setDefaultBufferSize() already
-@@ -1565,6 +2003,7 @@ engine_result_t engine_get_frame_desc(engine_handle_t handle,
+@@ -1565,6 +2015,7 @@ engine_result_t engine_get_frame_desc(engine_handle_t handle,
          "engine_frame_desc_t.struct_size is too small");
    }
  
@@ -777,7 +798,7 @@ index fc96613..b07c5dc 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
-@@ -1572,7 +2011,11 @@ engine_result_t engine_get_frame_desc(engine_handle_t handle,
+@@ -1572,7 +2023,11 @@ engine_result_t engine_get_frame_desc(engine_handle_t handle,
      return result;
    }
  
@@ -790,7 +811,7 @@ index fc96613..b07c5dc 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1584,8 +2027,17 @@ engine_result_t engine_get_frame_desc(engine_handle_t handle,
+@@ -1584,8 +2039,17 @@ engine_result_t engine_get_frame_desc(engine_handle_t handle,
    }
  
    FrameReadbackLayout layout;
@@ -810,7 +831,7 @@ index fc96613..b07c5dc 100644
      layout.width = impl->frame.width;
      layout.height = impl->frame.height;
      layout.stride_bytes = impl->frame.stride_bytes;
-@@ -1614,6 +2066,7 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
+@@ -1614,6 +2078,7 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
                                     "out_pixels is null");
    }
  
@@ -818,7 +839,7 @@ index fc96613..b07c5dc 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
-@@ -1621,7 +2074,11 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
+@@ -1621,7 +2086,11 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
      return result;
    }
  
@@ -831,7 +852,7 @@ index fc96613..b07c5dc 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1642,15 +2099,19 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
+@@ -1642,15 +2111,19 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
      layout.height = impl->frame.height;
      layout.stride_bytes = impl->frame.stride_bytes;
    } else {
@@ -860,7 +881,7 @@ index fc96613..b07c5dc 100644
    }
  
    const size_t required_size =
-@@ -1762,6 +2223,7 @@ engine_result_t engine_send_input(engine_handle_t handle,
+@@ -1762,6 +2235,7 @@ engine_result_t engine_send_input(engine_handle_t handle,
          "engine_input_event_t.struct_size is too small");
    }
  
@@ -868,7 +889,7 @@ index fc96613..b07c5dc 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
-@@ -1769,7 +2231,11 @@ engine_result_t engine_send_input(engine_handle_t handle,
+@@ -1769,7 +2243,11 @@ engine_result_t engine_send_input(engine_handle_t handle,
      return result;
    }
  
@@ -881,7 +902,7 @@ index fc96613..b07c5dc 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1836,7 +2302,11 @@ engine_result_t engine_set_render_target_iosurface(engine_handle_t handle,
+@@ -1836,7 +2314,11 @@ engine_result_t engine_set_render_target_iosurface(engine_handle_t handle,
      return result;
    }
  
@@ -894,7 +915,7 @@ index fc96613..b07c5dc 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1877,6 +2347,13 @@ engine_result_t engine_set_render_target_iosurface(engine_handle_t handle,
+@@ -1877,6 +2359,13 @@ engine_result_t engine_set_render_target_iosurface(engine_handle_t handle,
            "failed to attach IOSurface as render target");
      }
      impl->render.iosurface_attached = true;
@@ -908,7 +929,7 @@ index fc96613..b07c5dc 100644
      spdlog::info("engine_set_render_target_iosurface: attached id={} {}x{}",
                   iosurface_id, width, height);
  
-@@ -1903,7 +2380,7 @@ engine_result_t engine_set_render_target_iosurface(engine_handle_t handle,
+@@ -1903,7 +2392,7 @@ engine_result_t engine_set_render_target_iosurface(engine_handle_t handle,
    return SetHandleErrorAndReturnLocked(
        impl,
        ENGINE_RESULT_NOT_SUPPORTED,
@@ -917,7 +938,7 @@ index fc96613..b07c5dc 100644
  #endif
  }
  
-@@ -2000,7 +2477,13 @@ engine_result_t engine_get_frame_rendered_flag(engine_handle_t handle,
+@@ -2000,7 +2489,13 @@ engine_result_t engine_get_frame_rendered_flag(engine_handle_t handle,
      return result;
    }
  
@@ -932,7 +953,7 @@ index fc96613..b07c5dc 100644
    *out_flag = impl->frame.rendered_this_tick ? 1 : 0;
    impl->frame.rendered_this_tick = false;
  
-@@ -2087,7 +2570,11 @@ engine_result_t engine_get_memory_stats(engine_handle_t handle,
+@@ -2087,7 +2582,11 @@ engine_result_t engine_get_memory_stats(engine_handle_t handle,
      return result;
    }
  
@@ -945,7 +966,7 @@ index fc96613..b07c5dc 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -2139,10 +2626,52 @@ const char* engine_get_last_error(engine_handle_t handle) {
+@@ -2139,10 +2638,59 @@ const char* engine_get_last_error(engine_handle_t handle) {
      return g_thread_error.c_str();
    }
    auto* impl = reinterpret_cast<engine_handle_s*>(handle);
@@ -971,9 +992,17 @@ index fc96613..b07c5dc 100644
 +  if (result != ENGINE_RESULT_OK) {
 +    return result;
 +  }
++  // [0024] 先应用再碰 impl：fill mode 是全局状态，tick 工作线程卡死时
++  // 用户仍应能从面板切填充。last_error 清理放到超时锁里做，拿不到就
++  // 跳过——绝不能对工作线程的 last_error 写做无锁竞争。
 +  WonSetFillMode(mode);
 +  spdlog::info("engine_set_fill_mode: mode={}", mode);
-+  impl->last_error.clear();
++  {
++    WonBoundedLock guard(impl->mutex, kImplLockBudgetMs);
++    if (guard.owned()) {
++      impl->last_error.clear();
++    }
++  }
 +  SetThreadError(nullptr);
 +  return ENGINE_RESULT_OK;
 +}
@@ -991,7 +1020,6 @@ index fc96613..b07c5dc 100644
 +    return result;
 +  }
 +  *out_mode = WonGetFillMode();
-+  impl->last_error.clear();
 +  SetThreadError(nullptr);
 +  return ENGINE_RESULT_OK;
 +}
@@ -999,7 +1027,7 @@ index fc96613..b07c5dc 100644
  }  // extern "C"
  
  #else
-@@ -2227,7 +2756,6 @@ engine_result_t engine_get_runtime_api_version(uint32_t* out_api_version) {
+@@ -2227,7 +2775,6 @@ engine_result_t engine_get_runtime_api_version(uint32_t* out_api_version) {
    SetThreadError(nullptr);
    return ENGINE_RESULT_OK;
  }
@@ -1007,7 +1035,7 @@ index fc96613..b07c5dc 100644
  engine_result_t engine_create(const engine_create_desc_t* desc,
                                engine_handle_t* out_handle) {
    if (desc == nullptr || out_handle == nullptr) {
-@@ -2832,6 +3360,37 @@ const char* engine_get_last_error(engine_handle_t handle) {
+@@ -2832,6 +3379,37 @@ const char* engine_get_last_error(engine_handle_t handle) {
    return impl->last_error.c_str();
  }
  
@@ -1265,7 +1293,7 @@ index c97a35b..24994a9 100644
      return null;
    }
 diff --git a/cpp/core/base/impl/StorageImpl.cpp b/cpp/core/base/impl/StorageImpl.cpp
-index fd6d0ec..8626505 100644
+index c0a61d1..8626505 100644
 --- a/cpp/core/base/impl/StorageImpl.cpp
 +++ b/cpp/core/base/impl/StorageImpl.cpp
 @@ -326,7 +326,10 @@ static int _utf8_strcasecmp_nfc(const char *a, const char *b) {
@@ -1313,8 +1341,72 @@ index fd6d0ec..8626505 100644
                  ptr += prefixPath[i].length();
                  while(*ptr && *ptr == TJS_W('/'))
                      ++ptr;
-@@ -486,6 +497,9 @@ void tTVPFileMedia::GetLocallyAccessibleName(ttstr &name) {
+@@ -484,80 +495,16 @@ void tTVPFileMedia::GetLocallyAccessibleName(ttstr &name) {
+     name = newname;
+ }
  
+-//---------------------------------------------------------------------------
+-// [WitchOnTheHolyNight patch 0010] 大小写敏感文件系统的本地路径纠正
+-//
+-// 定位过程（用探针实测）：iOS 文件系统**区分大小写**，而 storage 名会被规范化为小写，
+-// 本地路径由 tTVPFileMedia::GetLocalName 产出 —— 归档打开 21 次全部经过它，
+-// 而 tTVPFileMedia::Open 只走 1 次、TVPGetLocalName 一次都不走，所以纠正必须放这里。
+-// 不修的话：兄弟 xp3 打不开 → AutoMountXP3 报 “Failed to open sibling archive”
+-//           → 启动报 Cannot find storage startup.tjs（真机实测）。
+-// macOS 默认大小写**不**敏感，所以这个 bug 在本机永远看不出来。
+-//
+-// 做法：**只在路径确实访问不了时**从根开始逐级用 readdir 做不区分大小写的匹配，
+-// 把真实大小写拼回来。能访问时（macOS 全部情况、iOS 的小写路径）零行为变化。
+-//---------------------------------------------------------------------------
+-#if defined(__APPLE__) || defined(__linux__)
+-static ttstr WonCaseCorrectLocalPathImpl(const ttstr &in) {
+-    std::string p = in.AsStdString();
+-    // ★ 实测踩到的坑：storage 名会带前导 “./”（探针看到的是
+-    //   in=./private/tmp/... ，而不是 /private/tmp/... ），直接判 p[0] != '/' 会
+-    //   在所有 iOS 路径上直接返回 —— 必须先把这一层去掉。
+-    if(p.size() > 1 && p[0] == '.' && p[1] == '/')
+-        p = p.substr(1); // "./private/..." → "/private/..."
+-    if(p.empty() || p[0] != '/')
+-        return in;
+-    if(access(p.c_str(), F_OK) == 0)
+-        return in; // 已能访问 —— 正常情况走这里，零开销
+-
+-    std::string out;
+-    size_t i = 1;
+-    while(i <= p.size()) {
+-        size_t j = p.find('/', i);
+-        if(j == std::string::npos)
+-            j = p.size();
+-        std::string comp = p.substr(i, j - i);
+-        if(comp.empty()) {
+-            i = j + 1;
+-            continue;
+-        }
+-        std::string cur = out + "/" + comp;
+-        if(access(cur.c_str(), F_OK) != 0) {
+-            DIR *d = opendir(out.empty() ? "/" : out.c_str());
+-            if(d) {
+-                struct dirent *e;
+-                while((e = readdir(d)) != nullptr) {
+-                    if(strcasecmp(e->d_name, comp.c_str()) == 0) {
+-                        cur = out + "/" + e->d_name;
+-                        break;
+-                    }
+-                }
+-                closedir(d);
+-            }
+-        }
+-        out = cur;
+-        i = j + 1;
+-    }
+-    if(!out.empty() && access(out.c_str(), F_OK) == 0) {
+-        spdlog::info("StorageImpl: [won] 大小写纠正 {} -> {}", p, out);
+-        return ttstr(out.c_str());
+-    }
+-    return in; // 纠正不动就保持原样，不强行失败
+-}
+-#endif
+-
  //---------------------------------------------------------------------------
  void tTVPFileMedia::GetLocalName(ttstr &name) {
 +    // 注（审查结论）：这里不需要做大小写纠正 ——
@@ -1323,170 +1415,39 @@ index fd6d0ec..8626505 100644
      ttstr tmp = name;
      GetLocallyAccessibleName(tmp);
      if(tmp.IsEmpty())
-@@ -1499,11 +1513,55 @@ void TVPAutoMountSiblingXP3Archives() {
- 
-     ttstr projBaseName = TVPExtractStorageName(projDir);
- 
-+    // --- [WitchOnTheHolyNight patch 0010 · 扫描层] --------------------------------
-+    // iOS/大小写敏感卷上，storage 名已被规范化为小写，用 parentStoragePath 去 opendir
-+    // 必然失败（真机日志：opendir failed for: .../documents/applications/...）
-+    // → 一个归档都找不到（探针实据：TVPOpenArchive 一次都不会被调到）
-+    //   → 启动报 Cannot find storage startup.tjs。
-+    // macOS 默认大小写**不**敏感，所以本机看不出来。
-+    //
-+    // 注意：这里只把**扫描/拼路径的基准**换成真实大小写，归档“打开”由
-+    // tTVPFileMedia::GetLocalName 里的大小写纠正层负责（两层必须同时存在，
-+    // 只上这一层会把 macOS 也弄坏 —— 已踩过）。
-+    // ---------------------------------------------------------------------------------
-+    extern ttstr TVPNativeProjectDir;
-+    bool wonHasNativeParent = false;
-+    try {
-+        if(!TVPNativeProjectDir.IsEmpty()) {
-+            ttstr nativeProjDir = TVPNativeProjectDir;
-+            tjs_int nlen = nativeProjDir.GetLen();
-+            while(nlen > 0 && (nativeProjDir[nlen - 1] == TJS_W('/') ||
-+                               nativeProjDir[nlen - 1] == TJS_W('\\')))
-+                nlen--;
-+            if(nlen > 0) {
-+                nativeProjDir = nativeProjDir.SubString(0, nlen);
-+                ttstr nativeParentPath = TVPExtractStoragePath(nativeProjDir);
-+                if(!nativeParentPath.IsEmpty() &&
-+                   nativeParentPath.AsStdString() != parentStoragePath.AsStdString()) {
-+                    DIR *wonProbe = opendir(nativeParentPath.AsStdString().c_str());
-+                    if(wonProbe) {
-+                        closedir(wonProbe);
-+                        spdlog::info("AutoMountXP3: [won] 大小写敏感文件系统：改用原始父目录 {}",
-+                                     nativeParentPath.AsStdString());
-+                        parentStoragePath = nativeParentPath;
-+                        wonHasNativeParent = true;
-+                    }
-+                }
-+            }
-+        }
-+    } catch(...) {
-+        spdlog::warn("AutoMountXP3: [won] 原始路径替换失败，继续用原值");
-+    }
-+
-     spdlog::info("AutoMountXP3: TVPProjectDir={}", TVPProjectDir.AsStdString());
-     spdlog::info("AutoMountXP3: parentStoragePath={}", parentStoragePath.AsStdString());
-     spdlog::info("AutoMountXP3: projBaseName={}", projBaseName.AsStdString());
- 
-     ttstr nativeParent = parentStoragePath;
-+    // 注意：[won] 若已换成真实大小的本地路径，就**不能**再过 TVPGetLocalName ——
-+    // 那个 API 只接受规范化（小写）的 storage 名，遇真实大小写会抛 “Not supported
-+    // media type”并直接 return，归档就全挂不上（已踩过）。
-+    if(!wonHasNativeParent) {
-     try {
-         TVPGetLocalName(nativeParent);
-     } catch(eTJSError &e) {
-@@ -1513,6 +1571,7 @@ void TVPAutoMountSiblingXP3Archives() {
-         spdlog::error("AutoMountXP3: TVPGetLocalName threw unknown exception");
-         return;
-     }
-+    }
- 
-     std::string parentPath = nativeParent.AsStdString();
-     spdlog::info("AutoMountXP3: nativeParent={}", parentPath);
-diff --git a/cpp/core/base/impl/SysInitImpl.cpp b/cpp/core/base/impl/SysInitImpl.cpp
-index 7bde22b..e27fbcb 100644
---- a/cpp/core/base/impl/SysInitImpl.cpp
-+++ b/cpp/core/base/impl/SysInitImpl.cpp
-@@ -10,6 +10,9 @@
- //---------------------------------------------------------------------------
- #include "tjsCommHead.h"
- 
-+// --- [WitchOnTheHolyNight patch 0005] 需要的声明 -------------------------------
-+extern const std::string &TVPGetInternalPreferencePath();
-+
- #include "FilePathUtil.h"
- // #include <delayimp.h>
- // #include <mmsystem.h>
-@@ -574,6 +577,19 @@ static void TVPInitProgramArgumentsAndDataPath(bool stop_after_datapath_got) {
-                 delete option;
- 
-         // set data path
-+        // --- [WitchOnTheHolyNight patch 0005] 托管模式：改用容器内**可写**目录 ------
-+        // 实测崩溃（SIGABRT，崩溃栈在 docs/OVERNIGHT_REPORT.md）：System.dataPath
-+        // 落在 App 包内（只读），游戏脚本写存档/配置时：
-+        //   tTVPLocalFileStream::~tTVPLocalFileStream — std::terminate — abort
-+        // 因为流的析构在打开/写入失败时会抛异常，而只读目录下必然失败。
-+        // 托管模式（TVPHostSuppressProcessExit=true，由 engine_api 设置）下把数据目录
-+        // 改指到容器内可写位置——复用引擎 Apple 端已有的
-+        // TVPGetInternalPreferencePath()（$HOME/Library/Application Support/krkr2/，会自建）。
-+        if(TVPHostSuppressProcessExit) {
-+            TVPNativeDataPath = ttstr(TVPGetInternalPreferencePath().c_str());
-+            if(TVPNativeDataPath.GetLastChar() != TJS_W('/'))
-+                TVPNativeDataPath += TJS_W('/');
-+        }
-         TVPDataPath = TVPNormalizeStorageName(TVPNativeDataPath);
-         TVPAddImportantLog(TVPFormatMessage(TVPInfoDataPath, TVPDataPath));
- 
-diff --git a/cpp/core/base/impl/SystemImpl.cpp b/cpp/core/base/impl/SystemImpl.cpp
-index 256c70e..13de18d 100644
---- a/cpp/core/base/impl/SystemImpl.cpp
-+++ b/cpp/core/base/impl/SystemImpl.cpp
-@@ -10,6 +10,12 @@
- //---------------------------------------------------------------------------
- #include "tjsCommHead.h"
- 
-+// --- [WitchOnTheHolyNight patch 0005] 需要的两个声明 ---------------------------
-+// 引擎没有为它们提供可用的头文件声明（TVPGetInternalPreferencePath 定义在
-+// environ/stubs/ui_stubs.cpp），这里就地声明。重复声明是合法的。
-+extern const std::string &TVPGetInternalPreferencePath();
-+extern bool TVPHostSuppressProcessExit;
-+
- // #include <shellapi.h>
- // #include <shlobj.h>
- 
-@@ -352,6 +358,15 @@ static ttstr TVPGetSpecialFolderPath(int csidl)
- // TVPGetPersonalPath
- //---------------------------------------------------------------------------
- ttstr TVPGetPersonalPath() {
-+    // [WitchOnTheHolyNight patch 0005] 托管模式：指向容器内可写目录。
-+    // 下面 #if 0 的那段是原 Windows 实现（取“我的文档”）；被禁用后函数退化为
-+    // TVPGetAppPath()（App 包内，只读）→ 写存档必失败，而流对象的析构会抛异常
-+    // 导致 std::terminate/SIGABRT（实测）。
-+    if(TVPHostSuppressProcessExit) {
-+        ttstr base(TVPGetInternalPreferencePath().c_str());
-+        if(base.GetLastChar() != TJS_W('/')) base += TJS_W('/');
-+        return base;
-+    }
- #if 0
-     // Retrieve personal directory;
-     // This usually refers "My Documents".
-@@ -377,6 +392,12 @@ ttstr TVPGetPersonalPath() {
- // TVPGetAppDataPath
- //---------------------------------------------------------------------------
- ttstr TVPGetAppDataPath() {
-+    // [WitchOnTheHolyNight patch 0005] 同 TVPGetPersonalPath：托管模式下必须可写。
-+    if(TVPHostSuppressProcessExit) {
-+        ttstr base(TVPGetInternalPreferencePath().c_str());
-+        if(base.GetLastChar() != TJS_W('/')) base += TJS_W('/');
-+        return base;
-+    }
- #if 0
-     // Retrieve application data directory;
-     // If this is not exist, returns application exe path.
-diff --git a/cpp/core/environ/Application.cpp b/cpp/core/environ/Application.cpp
-index c911908..68c1d2a 100644
---- a/cpp/core/environ/Application.cpp
-+++ b/cpp/core/environ/Application.cpp
-@@ -506,6 +506,15 @@ void tTVPApplication::BringToFront() {
+         TVPThrowExceptionMessage(TVPCannotGetLocalName, name);
+     name = tmp;
+-#if defined(__APPLE__) || defined(__linux__)
+-    // [won patch 0010] 见上方注释：这里是从 storage 名变成**本地路径**的真正收口，
+-    // 归档/字体/存档等所有本地文件访问一起受益（探针实测 21/21 都经过这里）。
+-    name = WonCaseCorrectLocalPathImpl(name);
+-#endif
  }
- #endif
- void tTVPApplication::ShowException(const ttstr &e) {
-+    // [WitchOnTheHolyNight patch 0003] 先把异常文本写进日志。
-+    // 原因：托管模式下弹框那条路会与宿主主线程死锁（实测 sample 栈可见），
-+    // 于是异常内容既不在对话框里（没显示出来）、也不在日志里（本来就不打印）——
-+    // 而它才是“启动为什么失败”的唯一答案。
-+    {
-+        tTJSNarrowStringHolder wonMsg(e.c_str());
-+        spdlog::error("[won-exception] 启动/运行异常：{}",
-+                      wonMsg.operator const char *());
-+    }
-     TVPShowSimpleMessageBox(e, TVPGetErrorDialogTitle());
-     TVPSystemUninit();
-     TVPExitApplication(0);
+ //---------------------------------------------------------------------------
+ 
+@@ -723,22 +670,16 @@ static tTVPArchive *(*ArchiveCreators[])(
+ // TVPOpenArchive
+ //---------------------------------------------------------------------------
+ tTVPArchive *TVPOpenArchive(const ttstr &name, bool normalizeFileName) {
+-    // [won probe] 归档打开入口探针：看 name 是什么、流是否建得起来、哪个 creator 成功。
+-    // （用于定位 iOS 大小写敏感卷上 “Failed to open sibling archive” 卡在哪一步）
+     tTJSBinaryStream *st = TVPCreateStream(name);
+-    spdlog::info("[won-probe] TVPOpenArchive name={} stream={}", name.AsStdString(),
+-                 st ? "ok" : "NULL");
+     if(!st)
+         return nullptr;
+     for(auto creator : ArchiveCreators) {
+         tTVPArchive *archive = creator(name, st, normalizeFileName);
+-        spdlog::info("[won-probe] TVPOpenArchive creator result={}", archive ? "hit" : "miss");
+         if(archive)
+             return archive;
+         st->SetPosition(0);
+     }
+     delete st;
+-    spdlog::warn("[won-probe] TVPOpenArchive 所有 creator 都未接受该流");
+     return nullptr;
+ }
+ 
 diff --git a/cpp/core/environ/apple/ios/platform.mm b/cpp/core/environ/apple/ios/platform.mm
 index 60e8519..d147f53 100644
 --- a/cpp/core/environ/apple/ios/platform.mm
@@ -1538,42 +1499,6 @@ index 60e8519..d147f53 100644
      __block int selectedIndex = -1;
      __block NSString *inputText = nil;
      dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-diff --git a/cpp/core/environ/apple/macos/platform.mm b/cpp/core/environ/apple/macos/platform.mm
-index b2718fa..150469c 100644
---- a/cpp/core/environ/apple/macos/platform.mm
-+++ b/cpp/core/environ/apple/macos/platform.mm
-@@ -360,6 +360,31 @@ tjs_int TVPGetSystemFreeMemory() {
- 
- int TVPShowSimpleMessageBox(const ttstr &text, const ttstr &caption,
-                             const std::vector<ttstr> &vecButtons) {
-+    // ---------------------------------------------------------------------
-+    // [WitchOnTheHolyNight patch 0003] 托管模式下不打模态框
-+    //
-+    // 实测病因（sample 抓到的阻塞栈）：
-+    //   StartApplication → ShowException → TVPShowSimpleMessageBox
-+    //     → dispatch_sync(main_queue) → __DISPATCH_WAIT_FOR_QUEUE__ → __ulock_wait
-+    // 即：引擎在 **worker 线程**里启动失败要弹框，而弹框要同步等主队列；
-+    // 宿主（Flutter）占着主线程 → 两边互等，启动永久卡死（CPU 0%，日志不再增长）。
-+    //
-+    // 危害：不仅卡死，而且**异常文本也随之丢掉** —— 对话框没显示出来，
-+    // 日志里也没有，真正的病因（启动异常）就彻底看不见了。
-+    //
-+    // 所以托管模式（TVPHostSuppressProcessExit=true，由 engine_api 设置）下：
-+    // 只记日志、直接返回默认按钮，绝不阻塞。引擎自带的独立 App 不受影响
-+    // （那里主跑自己的 NSApplication 循环，弹框是正常行为）。
-+    // ---------------------------------------------------------------------
-+    if (TVPHostSuppressProcessExit) {
-+        tTJSNarrowStringHolder wonText(text.c_str());
-+        tTJSNarrowStringHolder wonCaption(caption.c_str());
-+        spdlog::error("[won-modal] (hosted, 已改为只记录不弹框) {}",
-+                      wonCaption.operator const char *());
-+        spdlog::error("[won-modal] {}", wonText.operator const char *());
-+        return 0;
-+    }
-+
-     // 确保在主线程执行UI操作
-     if (![NSThread isMainThread]) {
-         __block int result = -1;
 diff --git a/cpp/core/environ/stubs/ui_stubs.cpp b/cpp/core/environ/stubs/ui_stubs.cpp
 index 4341de5..f92fb07 100644
 --- a/cpp/core/environ/stubs/ui_stubs.cpp
@@ -1788,7 +1713,7 @@ index 24c632e..704d8d5 100644
          _timer_v1[_timer_idx._idx_v1].FireNext();
          ++_timer_idx._idx;
 diff --git a/cpp/core/visual/FontImpl.cpp b/cpp/core/visual/FontImpl.cpp
-index b5a1e85..eef9245 100644
+index b3a09b0..eef9245 100644
 --- a/cpp/core/visual/FontImpl.cpp
 +++ b/cpp/core/visual/FontImpl.cpp
 @@ -200,6 +200,31 @@ void TVPInitFontNames() {
@@ -1823,52 +1748,6 @@ index b5a1e85..eef9245 100644
          if(TVPEnumFontsProc(TVPGetAppPath() + "default.ttf"))
              break;
          if(TVPEnumFontsProc(TVPGetAppPath() + "default.ttc"))
-@@ -379,6 +404,45 @@ void TVPInitFontNames() {
-         }
-     }
- 
-+    // ---------------------------------------------------------------------
-+    // [WitchOnTheHolyNight patch 0001] 字体链路的可观测性
-+    //
-+    // 位置刻意放在最后：前面 app/fonts/*.ttf 那段也可能再注册字体，
-+    // 放在这里报的才是**最终状态**，与下面 TVPDefaultFontName.IsEmpty() 的判断同一时刻。
-+    //
-+    // 背景（本工程实测）：本作中文不靠 .tft 出字 —— 那 30 个 .tft 是原版日文字形集
-+    // （30 个文件字形数完全一致 = 2870，中文样本里的 为/这/孩 全部缺失），而是靠宿主机
-+    // 提供的 CJK TrueType：我们把 <game>/Kirikiroid2Preference.xml 的 default_font
-+    // 指向 font/DroidSansFallback.ttf。但引擎走 storage 路径枚举字体时**一条日志都不打**
-+    // （只有 POSIX 直读那条分支才打 "loaded system font:"），于是「枚举到了哪个字体、
-+    // 默认字体名解析成了什么」无从判断，真机上就只能看方框猜。
-+    //
-+    // 判读方式（两个坑已写在这里，避免明早误判）：
-+    //   1) **只看 `default font name =`**：是 Droid Sans Fallback 才说明我们的配置生效；
-+    //      若是 Hiragino/PingFang 系，才是真的没生效。
-+    //   2) count 用 TVPFontNames.GetCount()（真实计数）。**不要**改成
-+    //      TVPGetAllFontList() 的 size() —— 它的循环以 GetLast() 作哨兵，会漏掉最后一个
-+    //      元素，而默认字体恰好就是被漏掉的那个，成功时它会打印 0（误导性极强）。
-+    //   3) 若整段 [won-font] 都不在日志里：先别怀疑字体配置 —— 引擎的 spdlog 只在启动
-+    //      窗口内（g_runtime_startup_active）才进可读队列，窗口外的输出会被丢弃。
-+    //      此时看「首帧」是否出现，再另行确认。
-+    //
-+    // 该补丁纯诊断：不改任何行为，只把已有状态打出来。
-+    // ---------------------------------------------------------------------
-+    {
-+        spdlog::info("[won-font] enumerated font count = {}",
-+                     static_cast<int>(TVPFontNames.GetCount()));
-+        std::vector<ttstr> wonAllFonts;
-+        TVPGetAllFontList(wonAllFonts);
-+        for(size_t wonI = 0; wonI < wonAllFonts.size() && wonI < 8; ++wonI) {
-+            spdlog::info("[won-font] enumerated[{}] = {}",
-+                         static_cast<int>(wonI),
-+                         wonAllFonts[wonI].AsStdString());
-+        }
-+        spdlog::info("[won-font] default font name = {}",
-+                     TVPDefaultFontName.AsStdString());
-+    }
-+
-     if(TVPDefaultFontName.IsEmpty()) {
-         TVPShowSimpleMessageBox(
-             ("Could not found any font.\nPlease ensure that at "
 diff --git a/cpp/core/visual/FreeType.cpp b/cpp/core/visual/FreeType.cpp
 index 495b076..28bed5b 100644
 --- a/cpp/core/visual/FreeType.cpp
@@ -2062,775 +1941,3 @@ index b3f8d4c..093dcfe 100644
  }
  
  void EGLContextManager::DetachIOSurface() {
-diff --git a/cpp/plugins/CMakeLists.txt b/cpp/plugins/CMakeLists.txt
-index b6183e0..74fec0d 100644
---- a/cpp/plugins/CMakeLists.txt
-+++ b/cpp/plugins/CMakeLists.txt
-@@ -28,7 +28,8 @@ target_sources(${PROJECT_NAME} PUBLIC
-     layerExRaster.cpp
-     layerExAreaAverage.cpp
-     layerExLongExposure.cpp
--    krkrlive2d.cpp
-+    # krkrlive2d.cpp 刻意不在此处列出：它依赖专有 Live2D Cubism SDK，
-+    # 只有 SDK 完整时才在下面条件性加入（见 [WitchOnTheHolyNight patch 0002]）。
-     krkrgles.cpp
-     drawDeviceD2DCompat.cpp
-     wfBasicEffectCompat.cpp
-@@ -72,6 +73,27 @@ file(GLOB_RECURSE CUBISM_FW_SOURCES
- # Exclude non-OpenGL renderers (already removed from tree, but safety net)
- list(FILTER CUBISM_FW_SOURCES EXCLUDE REGEX ".*/D3D9/.*|.*/D3D11/.*|.*/Vulkan/.*|.*/Metal/.*|.*/Cocos2d/.*")
- 
-+# --- [WitchOnTheHolyNight patch 0002] -------------------------------------------------
-+# Live2D Cubism 是**专有 SDK**：仓库里只带了一个头文件
-+# （cubism/Core/include/Live2DCubismCore.h），Framework 源码与 Core 静态库
-+# 都需要自行放入。缺 SDK 时原 CMakeLists 会直接
-+#   add_library(CubismFramework STATIC <空列表>)
-+# 于是在 **generate 阶段**报 “No SOURCES given to target: CubismFramework”，
-+# 整个工程配置失败 —— 实测就卡在这里。
-+#
-+# 本作（魔法使之夜）**不使用 Live2D**，所以缺 SDK 时应优雅跳过，
-+# 而不是让构建硬失败。
-+# ---------------------------------------------------------------------------------
-+if(CUBISM_FW_SOURCES AND EXISTS ${CUBISM_CORE_DIR}/include/Live2DCubismCore.h)
-+    set(WON_CUBISM_AVAILABLE ON)
-+    message(STATUS "[won] Live2D Cubism SDK 完整 —— 启用 CubismFramework 与 krkrlive2d 插件")
-+else()
-+    set(WON_CUBISM_AVAILABLE OFF)
-+    message(STATUS "[won] Live2D Cubism SDK 不完整（缺 Framework 源码或 Core 库）"
-+                   " —— 跳过 CubismFramework 与 krkrlive2d 插件（本作不使用 Live2D）")
-+endif()
-+
-+if(WON_CUBISM_AVAILABLE)
- add_library(CubismFramework STATIC ${CUBISM_FW_SOURCES})
- target_include_directories(CubismFramework PUBLIC
-     ${CUBISM_FW_DIR}
-@@ -115,12 +137,23 @@ endif()
- 
- target_link_libraries(CubismFramework PUBLIC ${CUBISM_CORE_LIB})
- 
-+# SDK 可用时用真实现；不可用时用空实现补上被引用的两个符号
-+# （TVPRegisterKrkrLive2DPluginAnchor / g_live2dRenderTarget）。
-+# 实测：只跳过 krkrlive2d.cpp 会在链接 engine_api 时报
-+#   Undefined symbols: "_TVPRegisterKrkrLive2DPluginAnchor", "_g_live2dRenderTarget"
-+    target_sources(${PROJECT_NAME} PUBLIC krkrlive2d.cpp)
-+else()
-+    target_sources(${PROJECT_NAME} PUBLIC krkrlive2d_stub.cpp)
-+endif()   # WON_CUBISM_AVAILABLE
-+
-+if(WON_CUBISM_AVAILABLE)
- target_include_directories(${PROJECT_NAME} PUBLIC
-     ${CUBISM_FW_DIR}
-     ${CUBISM_CORE_DIR}/include
- )
- target_compile_definitions(${PROJECT_NAME} PUBLIC CSM_TARGET_ANGLE_ES2)
- target_link_libraries(${PROJECT_NAME} PUBLIC CubismFramework)
-+endif()   # WON_CUBISM_AVAILABLE
- 
- target_include_directories(${PROJECT_NAME} PUBLIC ${KRKR2PLUGIN_PATH} ${KRKR2PLUGIN_PATH}/simplebinder})
- target_link_libraries(${PROJECT_NAME} PUBLIC krkr2core)
-diff --git a/cpp/plugins/fstat/main.cpp b/cpp/plugins/fstat/main.cpp
-index c3882d3..a614400 100644
---- a/cpp/plugins/fstat/main.cpp
-+++ b/cpp/plugins/fstat/main.cpp
-@@ -659,7 +659,24 @@ public:
-         }
-         dir = TVPNormalizeStorageName(dir);
-         TVPGetLocalName(dir);
--        const bool r = fs::create_directories(dir.AsNarrowStdString());
-+        // --- [WitchOnTheHolyNight patch 0004] 建不出目录不该是致命的 ---------
-+        // 实测：本作 storages.tjs 会尝试创建 System.dataPath + "patches/"，而托管运行
-+        // （App 包内只读 / 沙箱受限）下 fs::create_directories 直接抛
-+        //   filesystem error: in create_directories: Operation not permitted
-+        // 异常冒到 KAG 启动流程 → 整个游戏启动中止（日志里只能看到
-+        //   @line(82) storages.tjs / runtime requested termination during startup）。
-+        // 而该目录（放 *.xp3 补丁）是**可选**的：脚本自己就写着
-+        //   if(!Storages.isExistentDirectory(patchdir)) Storages.createDirectory(patchdir);
-+        // 所以这里把异常转成“失败返回值 + 日志”，行为与原本的 !r 分支一致。
-+        bool r = false;
-+        try {
-+            r = fs::create_directories(dir.AsNarrowStdString());
-+        } catch(const std::exception &e) {
-+            TVPAddLog(ttstr(TJS_W("[won-fs] createDirectory 失败（已忽略）：")) + dir +
-+                      TJS_W(" —— ") + ttstr(e.what()));
-+        } catch(...) {
-+            TVPAddLog(ttstr(TJS_W("[won-fs] createDirectory 未知异常（已忽略）：")) + dir);
-+        }
-         if(!r) {
-             TVPAddLog(ttstr(TJS_W("createDirectory : ")) + dir +
-                       TJS_W(" failed."));
-@@ -678,7 +695,16 @@ public:
-                 "'/' must be specified at the end of given directory name."));
-         }
-         TVPGetLocalName(dir);
--        const bool r = fs::create_directories(dir.AsNarrowStdString());
-+        // 同 createDirectory：[WitchOnTheHolyNight patch 0004] 不因建目录失败而中止
-+        bool r = false;
-+        try {
-+            r = fs::create_directories(dir.AsNarrowStdString());
-+        } catch(const std::exception &e) {
-+            TVPAddLog(ttstr(TJS_W("[won-fs] createDirectoryNoNormalize 失败（已忽略）：")) + dir +
-+                      TJS_W(" —— ") + ttstr(e.what()));
-+        } catch(...) {
-+            TVPAddLog(ttstr(TJS_W("[won-fs] createDirectoryNoNormalize 未知异常（已忽略）：")) + dir);
-+        }
-         if(!r) {
-             TVPAddLog(ttstr(TJS_W("createDirectory : ")) + dir +
-                       TJS_W(" failed."));
-diff --git a/cpp/plugins/krkrlive2d_stub.cpp b/cpp/plugins/krkrlive2d_stub.cpp
-new file mode 100644
-index 0000000..d6a8115
---- /dev/null
-+++ b/cpp/plugins/krkrlive2d_stub.cpp
-@@ -0,0 +1,50 @@
-+// =============================================================================
-+// [WitchOnTheHolyNight patch 0002] Live2D 缺失时的空实现
-+// -----------------------------------------------------------------------------
-+// 为什么需要这个文件
-+// ----------------
-+// Live2D Cubism 是**专有 SDK**：仓库里只带了一个头文件
-+// （cpp/plugins/cubism/Core/include/Live2DCubismCore.h），Framework 源码与
-+// Core 静态库都要自行放入。本作（魔法使之夜）**不使用 Live2D**，所以
-+// cpp/plugins/CMakeLists.txt 会在 SDK 不完整时跳过 krkrlive2d.cpp 与
-+// CubismFramework（否则 CMake 在 generate 阶段就报
-+// "No SOURCES given to target: CubismFramework"）。
-+//
-+// 但跳过之后还有两个符号被别的文件引用，不补会让**链接**失败：
-+//   · bridge/engine_api/src/engine_api.cpp
-+//       extern "C" void TVPRegisterKrkrLive2DPluginAnchor();
-+//     它在 EnsureInternalPluginAnchorsLinked() / OpenGameCore() 里被调用，
-+//     用途是「把插件注册函数锚定住，防止静态库被链接器丢弃」。
-+//   · cpp/plugins/krkrgles.cpp
-+//       extern Live2DRenderTarget g_live2dRenderTarget;
-+//     它在 copyLayer 里被读取（g_live2dRenderTarget.fbo 非零时才拷贝 FBO）。
-+//
-+// 实测报错（第一次链接时的原文）：
-+//   Undefined symbols for architecture arm64:
-+//     "_TVPRegisterKrkrLive2DPluginAnchor", referenced from _engine_create ...
-+//     "_g_live2dRenderTarget", referenced from GLESModule::copyLayerCb ...
-+//
-+// 本文件只在 SDK 缺失时参与编译（见 CMakeLists 的 else 分支），提供：
-+//   · 注册函数：什么都不做 —— 本作不加载 live2d 插件（等价于 Plugins.link 失败，
-+//     而引擎对插件加载失败本来就是容忍的）；
-+//   · 渲染目标：恒为零值 —— krkrgles 的判据是 .fbo 非零才拷贝，
-+//     零值正好等价于「没有 live2d 图层」，行为与不打 Live2D 补丁时一致。
-+//
-+// 作者：Qoder（AI 协作），需求方：ciscohe
-+// =============================================================================
-+
-+// 与 krkrlive2d.cpp / krkrgles.cpp 里的定义保持**相同布局**：
-+// 两边用的都是 32 位类型（GLuint / GLsizei），这里直接用 32 位整数以避开
-+// GL 头文件与 ANGLE/EAGL 的包含顺序问题。
-+struct Live2DRenderTarget {
-+    unsigned int fbo = 0;
-+    int width = 0;
-+    int height = 0;
-+};
-+
-+Live2DRenderTarget g_live2dRenderTarget;
-+
-+extern "C" void TVPRegisterKrkrLive2DPluginAnchor() {
-+    // 无 Live2D：不注册任何东西。保留一个空函数体（而不是删掉调用点），
-+    // 这样 engine_api.cpp 保持原样，补丁面最小。
-+}
-diff --git a/vcpkg/ports/gettext-libintl/0003-Fix-win-unicode-paths.patch b/vcpkg/ports/gettext-libintl/0003-Fix-win-unicode-paths.patch
-new file mode 100644
-index 0000000..e15e087
---- /dev/null
-+++ b/vcpkg/ports/gettext-libintl/0003-Fix-win-unicode-paths.patch
-@@ -0,0 +1,62 @@
-+diff --git a/gettext-runtime/intl/loadmsgcat.c b/gettext-runtime/intl/loadmsgcat.c
-+index d5a5fe1..5c47f48 100644
-+--- a/gettext-runtime/intl/loadmsgcat.c
-++++ b/gettext-runtime/intl/loadmsgcat.c
-+@@ -390,9 +390,56 @@ char *alloca ();
-+ # define munmap(addr, len)	__munmap (addr, len)
-+ #elif defined _WIN32 && !defined __CYGWIN__
-+ /* On native Windows, don't require linking with '-loldnames'.  */
-+-# define open _open
-++# define open(name, flags)	_open_utf8_windows_wrapper(name, flags)
-+ # define read _read
-+ # define close _close
-++
-++/* Provide wrapper of "open" for Windows that supports UTF-8 filenames. */
-++# ifndef WIN32_LEAN_AND_MEAN
-++#  define WIN32_LEAN_AND_MEAN
-++# endif
-++# ifndef WIN32_EXTRA_LEAN
-++#  define WIN32_EXTRA_LEAN
-++# endif
-++# ifndef NOMINMAX
-++#  define NOMINMAX
-++# endif
-++# include <windows.h>	// For: MultiByteToWideChar
-++# include <io.h>
-++# include <wchar.h>
-++
-++int _open_utf8_windows_wrapper(
-++   const char *filename,
-++   int flags
-++)
-++{
-++	int wstr_len = -1;
-++	wchar_t* pUtf16FileName = NULL;
-++	int fh = -1;
-++
-++	// on Windows, convert the filename from UTF-8 to UTF-16
-++	wstr_len = MultiByteToWideChar(CP_UTF8, 0, filename, -1, NULL, 0);
-++	if (wstr_len <= 0)
-++	{
-++		// MultiByteToWideChar failed
-++		errno = ENOENT;
-++		return -1;
-++	}
-++	pUtf16FileName = malloc(wstr_len * sizeof(wchar_t));
-++	if (MultiByteToWideChar(CP_UTF8, 0, filename, -1, pUtf16FileName, wstr_len) == 0)
-++	{
-++		// MultiByteToWideChar failed
-++		free(pUtf16FileName);
-++		errno = ENOENT;
-++		return -1;
-++	}
-++
-++	// and call _wopen
-++	fh = _wopen(pUtf16FileName, flags);
-++
-++	free(pUtf16FileName);
-++	return fh;
-++}
-+ #endif
-+ 
-+ /* For those losing systems which don't have `alloca' we have to add
-diff --git a/vcpkg/ports/gettext-libintl/bashify.cmake b/vcpkg/ports/gettext-libintl/bashify.cmake
-new file mode 100644
-index 0000000..8b3d87e
---- /dev/null
-+++ b/vcpkg/ports/gettext-libintl/bashify.cmake
-@@ -0,0 +1,16 @@
-+# By using bash builtin expansion, we can avoid
-+# expensively spawing three sub-processes (bash, echo, sed).
-+foreach(dir IN LISTS SOURCE_DIRS)
-+    file(READ "${dir}/configure" script)
-+    string(REGEX REPLACE
-+        "(\n[a-zA-Z0-9_]*)='`[\$]ECHO \"[\$]([^\"]*)\" \\| [\$]SED \"[\$]delay_single_quote_subst\"`'"
-+        [[\1='${\2//\\'/\\'\\\\\\'\\'}']]
-+        script "${script}"
-+    )
-+    string(REPLACE
-+        [[    case \`eval \\\\\$ECHO \\\\""\\\\\$\$var"\\\\"\` in]]
-+        [[    case "\${!var}" in]]
-+        script "${script}"
-+    )
-+    file(WRITE "${dir}/configure" "${script}")
-+endforeach()
-diff --git a/vcpkg/ports/gettext-libintl/detect/CMakeLists.txt b/vcpkg/ports/gettext-libintl/detect/CMakeLists.txt
-new file mode 100644
-index 0000000..b1a87fd
---- /dev/null
-+++ b/vcpkg/ports/gettext-libintl/detect/CMakeLists.txt
-@@ -0,0 +1,16 @@
-+cmake_minimum_required(VERSION 3.20)
-+project(find-libintl C)
-+
-+set(OUTFILE "${CMAKE_CURRENT_BINARY_DIR}/detected_intl.cmake" CACHE FILEPATH "Where to store results")
-+
-+find_package(Intl)
-+find_file(LIBINTL_H NAMES libintl.h PATHS ${Intl_INCLUDE_DIRS})
-+
-+string(CONFIGURE [[
-+set(VCPKG_DETECTED_Intl_FOUND "@Intl_FOUND@")
-+set(VCPKG_DETECTED_Intl_IS_BUILT_IN "@Intl_IS_BUILT_IN@")
-+set(VCPKG_DETECTED_Intl_INCLUDE_DIRS "@Intl_INCLUDE_DIRS@")
-+set(VCPKG_DETECTED_LIBINTL_H "@LIBINTL_H@")
-+]] detected_intl @ONLY ESCAPE_QUOTES)
-+
-+file(WRITE "${OUTFILE}" "${detected_intl}")
-diff --git a/vcpkg/ports/gettext-libintl/portfile.cmake b/vcpkg/ports/gettext-libintl/portfile.cmake
-new file mode 100644
-index 0000000..76787c4
---- /dev/null
-+++ b/vcpkg/ports/gettext-libintl/portfile.cmake
-@@ -0,0 +1,150 @@
-+if(VCPKG_TARGET_IS_LINUX AND NOT X_VCPKG_FORCE_VCPKG_GETTEXT_LIBINTL)
-+    set(detection_results "${CURRENT_BUILDTREES_DIR}/detected-intl-${TARGET_TRIPLET}.cmake.log")
-+    file(REMOVE "${detection_results}")
-+    block(SCOPE_FOR VARIABLES)
-+        set(VCPKG_BUILD_TYPE release)
-+        vcpkg_cmake_configure(SOURCE_PATH "${CURRENT_PORT_DIR}/detect" OPTIONS "-DOUTFILE=${detection_results}")
-+    endblock()
-+    include("${detection_results}")
-+    message(STATUS "libintl header: ${VCPKG_DETECTED_LIBINTL_H}")
-+    if(NOT VCPKG_DETECTED_LIBINTL_H)
-+        message(FATAL_ERROR
-+            "When targeting Linux, `libintl.h` is expected to come from a system package. "
-+            "Please use the following commands or the equivalent to install development files.\n"
-+            "On Debian and Ubuntu derivatives: \"sudo apt-get install libc-dev\"\n"
-+            "On Alpine: \"apk add gettext-dev\"\n"
-+        )
-+    endif()
-+
-+    set(VCPKG_POLICY_EMPTY_PACKAGE enabled)
-+    file(COPY "${CMAKE_CURRENT_LIST_DIR}/usage" DESTINATION "${CURRENT_PACKAGES_DIR}/share/${PORT}")
-+    return()
-+endif()
-+
-+set(VCPKG_POLICY_ALLOW_RESTRICTED_HEADERS enabled)
-+
-+vcpkg_download_distfile(ARCHIVE
-+    URLS "https://ftp.gnu.org/pub/gnu/gettext/gettext-${VERSION}.tar.gz"
-+         "https://www.mirrorservice.org/sites/ftp.gnu.org/gnu/gettext/gettext-${VERSION}.tar.gz"
-+    FILENAME "gettext-${VERSION}.tar.gz"
-+    SHA512 d8b22d7fba10052a2045f477f0a5b684d932513bdb3b295c22fbd9dfc2a9d8fccd9aefd90692136c62897149aa2f7d1145ce6618aa1f0be787cb88eba5bc09be
-+)
-+
-+vcpkg_extract_source_archive(SOURCE_PATH
-+    ARCHIVE "${ARCHIVE}"
-+    PATCHES
-+        uwp.patch
-+        0003-Fix-win-unicode-paths.patch
-+)
-+
-+if(VCPKG_HOST_IS_WINDOWS)
-+    message(STATUS "Modifying 'configure' to use fast bash variable expansion")
-+    set(ENV{CONFIG_SHELL} "/usr/bin/bash")
-+    vcpkg_execute_required_process(
-+        COMMAND "${CMAKE_COMMAND}"
-+            "-DSOURCE_DIRS=gettext-runtime"
-+            -P "${CMAKE_CURRENT_LIST_DIR}/bashify.cmake"
-+        WORKING_DIRECTORY "${SOURCE_PATH}"
-+        LOGNAME "bashify-${TARGET_TRIPLET}"
-+    )
-+endif()
-+
-+set(OPTIONS
-+    --no-recursion
-+    --enable-relocatable #symbol duplication with glib-init.c?
-+    --with-included-gettext
-+    --without-libintl-prefix
-+    --disable-dependency-tracking
-+    ac_cv_path_GMSGFMT=false
-+    ac_cv_path_MSGFMT=false
-+    ac_cv_path_MSGMERGE=false
-+    ac_cv_path_XGETTEXT=false
-+    ac_cv_prog_INTLBISON=false
-+)
-+if(VCPKG_TARGET_IS_WINDOWS)
-+    list(APPEND OPTIONS
-+        # Avoid unnecessary tests.
-+        am_cv_func_iconv_works=yes
-+        # This is required. For some reason these do not get correctly identified for release builds.
-+        ac_cv_func_wcslen=yes
-+        ac_cv_func_memmove=yes
-+        # May trigger debugger window in debug builds, even in unattended builds.
-+        # Cf. https://github.com/microsoft/vcpkg/issues/35974
-+        gl_cv_func_printf_directive_n=no
-+    )
-+    if(NOT VCPKG_TARGET_IS_MINGW)
-+        list(APPEND OPTIONS
-+            # Don't take from port getopt-win32
-+            ac_cv_header_getopt_h=no
-+            # Don't take from port pthreads
-+            ac_cv_header_pthread_h=no
-+            # Detected 'no' everywhere except x64-windows-static
-+            ac_cv_func_snprintf=no
-+            # Detected x64 values for gnulib, overriding guesses for cross builds
-+            gl_cv_func_mbrtowc_empty_input=no
-+            # Detected x64 values for gettext, overriding guesses for x86 & x64-uwp
-+            gt_cv_int_divbyzero_sigfpe=no
-+        )
-+    endif()
-+endif()
-+
-+file(REMOVE "${CURRENT_BUILDTREES_DIR}/config.cache-${TARGET_TRIPLET}-rel.log")
-+file(REMOVE "${CURRENT_BUILDTREES_DIR}/config.cache-${TARGET_TRIPLET}-dbg.log")
-+# --- [WitchOnTheHolyNight patch 0009] -----------------------------------------
-+# iOS 交叉编译时，gnulib 的若干 locale 检查会**编译并运行**目标平台可执行文件
-+# （实测卡在 "checking for a traditional japanese locale..."）。iOS 二进制在 macOS 上
-+# 不是“运行失败”，是**卡在内核态（状态 U，kill -9 都无效）** → configure 永挂、CPU 0%。
-+# 这类检查不看 cross_compiling，但都支持用 cache 变量直接给答案，生成形式统一为
-+#     if test ${gt_cv_locale_xxx+y}
-+# 所以用正则把所有这类 guard 换成“先赋值 none（等义于“无此 locale”）、再跳过”。
-+# 必须改**自带 configure**（不重跑 autoconf），并且必须做成**引擎的 overlay 端口**
-+# （versioning 模式下 vcpkg 不读工作区端口，详见补丁 0008）。
-+# ------------------------------------------------------------------------------
-+# ★ 注意：gettext 有**多个** configure（顶层 + gettext-runtime/intl/configure 等），
-+# 卡住的是子目录那份 —— 所以必须**递归**修所有 configure，而不是只修顶层。
-+file(GLOB_RECURSE _won_cfgs "${SOURCE_PATH}/*configure")
-+foreach(_won_cfg ${_won_cfgs})
-+    if(_won_cfg MATCHES "configure\\..*$")
-+        continue()
-+    endif()
-+    file(READ "${_won_cfg}" _won_text)
-+    string(REGEX REPLACE
-+        "if test \\$\\{([A-Za-z0-9_]*[Ll]ocale[A-Za-z0-9_]*)\\+y\\}"
-+        "\\1=none\nif :"
-+        _won_text "${_won_text}")
-+    file(WRITE "${_won_cfg}" "${_won_text}")
-+endforeach()
-+
-+vcpkg_make_configure(
-+    SOURCE_PATH "${SOURCE_PATH}/gettext-runtime/intl"
-+    OPTIONS
-+        ${OPTIONS}
-+    OPTIONS_RELEASE
-+        "--cache-file=${CURRENT_BUILDTREES_DIR}/config.cache-${TARGET_TRIPLET}-rel.log"
-+    OPTIONS_DEBUG
-+        "--cache-file=${CURRENT_BUILDTREES_DIR}/config.cache-${TARGET_TRIPLET}-dbg.log"
-+    )
-+
-+# This helps with Windows build times, but should work everywhere in vcpkg.
-+# - Avoid an extra command to move a temporary file, we are building out of source.
-+# - Avoid a subshell just to add comments, the build dir is temporary.
-+# - Avoid cygpath -w when other tools handle this for us.
-+file(GLOB_RECURSE makefiles "${CURRENT_BUILDTREES_DIR}/${TARGET_TRIPLET}*/Makefile")
-+foreach(file IN LISTS makefiles)
-+    file(READ "${file}" rules)
-+    string(REGEX REPLACE "(\n\ttest -d [^ ]* [|][|] [\$][(]MKDIR_P[)][^\n;]*)(\n\t)" "\\1 || exit 1 ; \\\\\\2" rules "${rules}")
-+    string(REGEX REPLACE "(\n\t){ echo '/[*] [^*]* [*]/'; \\\\\n\t  cat ([^;\n]*); \\\\\n\t[}] > [\$]@-t\n\tmv -f [\$]@-t ([\$]@\n)" "\\1cp \\2 \\3" rules "${rules}")
-+    string(REGEX REPLACE " > [\$]@-t\n\t[\$][(]AM_V_at[)]mv [\$]@-t ([\$]@\n)" "> \\1" rules "${rules}")
-+    string(REGEX REPLACE "([\$}[(]COMPILE[)] -c -o [\$]@) `[\$][(]CYGPATH_W[)] '[\$]<'`" "\\1 \$<" rules "${rules}")
-+    string(REPLACE "  ../config.h" "  config.h" rules "${rules}")
-+    file(WRITE "${file}" "${rules}")
-+endforeach()
-+
-+vcpkg_make_install()
-+vcpkg_copy_pdbs()
-+
-+file(REMOVE_RECURSE "${CURRENT_PACKAGES_DIR}/debug/share")
-+
-+file(COPY "${CMAKE_CURRENT_LIST_DIR}/vcpkg-cmake-wrapper.cmake" DESTINATION "${CURRENT_PACKAGES_DIR}/share/intl")
-+file(COPY "${CMAKE_CURRENT_LIST_DIR}/usage" DESTINATION "${CURRENT_PACKAGES_DIR}/share/${PORT}")
-+vcpkg_install_copyright(FILE_LIST "${SOURCE_PATH}/gettext-runtime/intl/COPYING.LIB")
-diff --git a/vcpkg/ports/gettext-libintl/usage b/vcpkg/ports/gettext-libintl/usage
-new file mode 100644
-index 0000000..35472de
---- /dev/null
-+++ b/vcpkg/ports/gettext-libintl/usage
-@@ -0,0 +1,4 @@
-+gettext-libintl is compatible with built-in CMake targets:
-+
-+    find_package(Intl REQUIRED)
-+    target_link_libraries(main PRIVATE Intl::Intl) # since CMake 3.20
-diff --git a/vcpkg/ports/gettext-libintl/uwp.patch b/vcpkg/ports/gettext-libintl/uwp.patch
-new file mode 100644
-index 0000000..c16a0f5
---- /dev/null
-+++ b/vcpkg/ports/gettext-libintl/uwp.patch
-@@ -0,0 +1,39 @@
-+diff --git a/gettext-runtime/intl/langprefs.c b/gettext-runtime/intl/langprefs.c
-+index f774ba2..f488b7f 100644
-+--- a/gettext-runtime/intl/langprefs.c
-++++ b/gettext-runtime/intl/langprefs.c
-+@@ -38,6 +38,11 @@ extern void _nl_locale_name_canonicalize (char *name);
-+ 
-+ #if defined _WIN32
-+ # define WIN32_NATIVE
-++# if defined(WINAPI_FAMILY_PARTITION)
-++#  if WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_APP)
-++#   undef WIN32_NATIVE
-++#  endif
-++# endif
-+ #endif
-+ 
-+ #ifdef WIN32_NATIVE
-+diff --git a/gettext-runtime/intl/gnulib-lib/localcharset.c b/gettext-runtime/intl/gnulib-lib/localcharset.c
-+index ec75427..9e063e4 100644
-+--- a/gettext-runtime/intl/gnulib-lib/localcharset.c
-++++ b/gettext-runtime/intl/gnulib-lib/localcharset.c
-+@@ -34,6 +34,9 @@
-+ #if defined _WIN32 && !defined __CYGWIN__
-+ # define WINDOWS_NATIVE
-+ # include <locale.h>
-++# if !defined(WINAPI_FAMILY_PARTITION)
-++#  define WINAPI_FAMILY_PARTITION(x) (0)
-++# endif
-+ #endif
-+ 
-+ #if defined __EMX__
-+@@ -912,6 +915,8 @@ locale_charset (void)
-+     /* The canonical name cannot be determined.  */
-+     codeset = "";
-+ 
-++# elif WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_APP)
-++    codeset = "";
-+ # elif defined WINDOWS_NATIVE
-+ 
-+   char buf[2 + 10 + 1];
-diff --git a/vcpkg/ports/gettext-libintl/vcpkg-cmake-wrapper.cmake b/vcpkg/ports/gettext-libintl/vcpkg-cmake-wrapper.cmake
-new file mode 100644
-index 0000000..10708b6
---- /dev/null
-+++ b/vcpkg/ports/gettext-libintl/vcpkg-cmake-wrapper.cmake
-@@ -0,0 +1,23 @@
-+_find_package(${ARGS})
-+
-+if(Intl_FOUND AND Intl_LIBRARIES)
-+    include(SelectLibraryConfigurations)
-+    find_library(Intl_LIBRARY_DEBUG NAMES intl libintl intl-8 NAMES_PER_DIR PATH_SUFFIXES lib PATHS "${_VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/debug" NO_DEFAULT_PATH)
-+    find_library(Intl_LIBRARY_RELEASE NAMES intl libintl intl-8 NAMES_PER_DIR PATH_SUFFIXES lib PATHS "${_VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}" NO_DEFAULT_PATH)
-+    unset(Intl_LIBRARIES)
-+    unset(Intl_LIBRARIES CACHE)
-+    select_library_configurations(Intl)
-+    find_package(Iconv) # Since CMake 3.11
-+    if(Iconv_FOUND AND NOT Iconv_IS_BUILT_IN)
-+        list(APPEND Intl_LIBRARIES ${Iconv_LIBRARIES})
-+        if(TARGET Intl::Intl) # Since CMake 3.20
-+            set_property(TARGET Intl::Intl APPEND PROPERTY INTERFACE_LINK_LIBRARIES $<LINK_ONLY:Iconv::Iconv>)
-+        endif()
-+    endif()
-+    if(APPLE)
-+        list(APPEND Intl_LIBRARIES "-framework CoreFoundation")
-+        if(TARGET Intl::Intl) # Since CMake 3.20
-+            set_property(TARGET Intl::Intl APPEND PROPERTY INTERFACE_LINK_LIBRARIES "$<LINK_ONLY:-framework CoreFoundation>")
-+        endif()
-+    endif()
-+endif()
-diff --git a/vcpkg/ports/gettext-libintl/vcpkg.json b/vcpkg/ports/gettext-libintl/vcpkg.json
-new file mode 100644
-index 0000000..5c5c419
---- /dev/null
-+++ b/vcpkg/ports/gettext-libintl/vcpkg.json
-@@ -0,0 +1,19 @@
-+{
-+  "name": "gettext-libintl",
-+  "version": "0.22.5",
-+  "port-version": 3,
-+  "description": "The libintl C library from GNU gettext-runtime.",
-+  "homepage": "https://www.gnu.org/software/gettext/",
-+  "license": "LGPL-2.1-or-later",
-+  "supports": "!xbox",
-+  "dependencies": [
-+    {
-+      "name": "libiconv",
-+      "platform": "!linux"
-+    },
-+    {
-+      "name": "vcpkg-make",
-+      "host": true
-+    }
-+  ]
-+}
-diff --git a/vcpkg/ports/libiconv/0002-Config-for-MSVC.patch b/vcpkg/ports/libiconv/0002-Config-for-MSVC.patch
-new file mode 100644
-index 0000000..0b40e36
---- /dev/null
-+++ b/vcpkg/ports/libiconv/0002-Config-for-MSVC.patch
-@@ -0,0 +1,14 @@
-+diff --git a/srclib/fcntl.c b/srclib/fcntl.c
-+index f9753c4..02fc8be 100644
-+--- a/srclib/fcntl.c
-++++ b/srclib/fcntl.c
-+@@ -37,6 +37,9 @@
-+ /* Get declarations of the native Windows API functions.  */
-+ # define WIN32_LEAN_AND_MEAN
-+ # include <windows.h>
-++#if defined(WINAPI_FAMILY) && (WINAPI_FAMILY == WINAPI_FAMILY_APP)
-++#define HANDLE_FLAG_INHERIT 0
-++#endif
-+ 
-+ /* Get _get_osfhandle.  */
-+ # if GNULIB_MSVC_NOTHROW
-diff --git a/vcpkg/ports/libiconv/0003-Add-export.patch b/vcpkg/ports/libiconv/0003-Add-export.patch
-new file mode 100644
-index 0000000..c8d131d
---- /dev/null
-+++ b/vcpkg/ports/libiconv/0003-Add-export.patch
-@@ -0,0 +1,12 @@
-+diff -uNr libiconv-1.16/libcharset/include/libcharset.h.in libiconv-1.16-work/libcharset/include/libcharset.h.in
-+--- libiconv-1.16/libcharset/include/libcharset.h.in	2018-09-17 19:07:42.000000000 +0300
-++++ libiconv-1.16-work/libcharset/include/libcharset.h.in	2019-12-04 17:15:50.000000000 +0300
-+@@ -33,7 +33,7 @@
-+    by the corresponding pathname with the current prefix instead.  Both
-+    prefixes should be directory names without trailing slash (i.e. use ""
-+    instead of "/").  */
-+-extern void libcharset_set_relocation_prefix (const char *orig_prefix,
-++extern void LIBCHARSET_DLL_EXPORTED libcharset_set_relocation_prefix (const char *orig_prefix,
-+                                               const char *curr_prefix);
-+ 
-+ 
-diff --git a/vcpkg/ports/libiconv/0004-ModuleFileName.patch b/vcpkg/ports/libiconv/0004-ModuleFileName.patch
-new file mode 100644
-index 0000000..7079406
---- /dev/null
-+++ b/vcpkg/ports/libiconv/0004-ModuleFileName.patch
-@@ -0,0 +1,13 @@
-+diff --git a/srclib/relocatable.c b/srclib/relocatable.c
-+index 365c085..4e08fdc 100644
-+--- a/srclib/relocatable.c
-++++ b/srclib/relocatable.c
-+@@ -338,7 +338,7 @@ DllMain (HINSTANCE module_handle, DWORD event, LPVOID reserved)
-+       /* The DLL is being loaded into an application's address range.  */
-+       static char location[MAX_PATH];
-+ 
-+-      if (!GetModuleFileName (module_handle, location, sizeof (location)))
-++      if (!GetModuleFileNameA (module_handle, location, sizeof (location)))
-+         /* Shouldn't happen.  */
-+         return FALSE;
-+ 
-diff --git a/vcpkg/ports/libiconv/portfile.cmake b/vcpkg/ports/libiconv/portfile.cmake
-new file mode 100644
-index 0000000..6174973
---- /dev/null
-+++ b/vcpkg/ports/libiconv/portfile.cmake
-@@ -0,0 +1,101 @@
-+if(NOT DEFINED X_VCPKG_BUILD_GNU_LIBICONV)
-+    set(X_VCPKG_BUILD_GNU_LIBICONV 0)
-+    if(VCPKG_TARGET_IS_WINDOWS OR VCPKG_TARGET_IS_IOS OR VCPKG_TARGET_IS_FREEBSD OR VCPKG_TARGET_IS_OPENBSD)
-+        set(X_VCPKG_BUILD_GNU_LIBICONV 1)
-+    elseif(VCPKG_TARGET_IS_ANDROID)
-+        vcpkg_cmake_get_vars(cmake_vars_file)
-+        include("${cmake_vars_file}")
-+        if(VCPKG_DETECTED_CMAKE_SYSTEM_VERSION VERSION_LESS "28")
-+            set(X_VCPKG_BUILD_GNU_LIBICONV 1)
-+        endif()
-+    endif()
-+endif()
-+
-+if(NOT X_VCPKG_BUILD_GNU_LIBICONV)
-+    message(STATUS "Not building GNU libiconv.")
-+    set(VCPKG_POLICY_EMPTY_PACKAGE enabled)
-+    file(MAKE_DIRECTORY "${CURRENT_PACKAGES_DIR}/share/iconv")
-+    file(COPY "${CMAKE_CURRENT_LIST_DIR}/vcpkg-cmake-wrapper.cmake" DESTINATION "${CURRENT_PACKAGES_DIR}/share/iconv")
-+    return()
-+endif()
-+
-+vcpkg_download_distfile(ARCHIVE
-+    URLS "https://ftp.gnu.org/gnu/libiconv/libiconv-${VERSION}.tar.gz"
-+         "https://www.mirrorservice.org/sites/ftp.gnu.org/gnu/libiconv/libiconv-${VERSION}.tar.gz"
-+    FILENAME "libiconv-${VERSION}.tar.gz"
-+    SHA512 a55eb3b7b785a78ab8918db8af541c9e11deb5ff4f89d54483287711ed797d87848ce0eafffa7ce26d9a7adb4b5a9891cb484f94bd4f51d3ce97a6a47b4c719a
-+)
-+vcpkg_extract_source_archive(SOURCE_PATH
-+    ARCHIVE "${ARCHIVE}"
-+    SOURCE_BASE "v${VERSION}"
-+    PATCHES
-+        0002-Config-for-MSVC.patch
-+        0003-Add-export.patch
-+        0004-ModuleFileName.patch
-+)
-+
-+vcpkg_list(SET OPTIONS)
-+if (NOT VCPKG_TARGET_IS_ANDROID)
-+    vcpkg_list(APPEND OPTIONS --enable-relocatable)
-+endif()
-+
-+# --- [WitchOnTheHolyNight patch 0007] -----------------------------------------
-+# iOS 交叉编译时，libiconv 的 configure 会在 "checking for an english Unicode locale..."
-+# 一步**编译并运行**一个目标平台可执行文件。而 iOS 二进制在 macOS 上不是“运行失败”，
-+# 而是**卡在内核态（进程状态 U，kill -9 都无效）** → configure 永挂、CPU 0%，
-+# 还会在 buildtrees 里积下一堆卡死的 conftest。
-+#
-+# 生成的 configure 里，该检查的开关就是 shell 变量 gt_cv_locale_en_utf8：
-+#     if test ${gt_cv_locale_en_utf8+y}; then printf "(cached) "; else ...运行测试... fi
-+# 只要该变量在 configure 进程里存在就直接跳过。
-+#
-+# 实测坑（四轮，每轮都有不同的“为什么没生效”）：
-+#   1) 放进 configure 的 OPTIONS —— 传不到 configure；
-+#   2) set(ENV{...}) —— vcpkg 会清洗环境变量；
-+#   3) 改 configure.ac —— 该构建不重跑 autoconf（用的就是自带的 configure）；
-+#   4) 改 _ref/vcpkg/ports/libiconv/ —— ★ versioning 模式下 vcpkg **不读工作区端口**，
-+#      它从 git 快照物化端口（buildtrees/versioning_/versions/libiconv/<hash>/）；
-+#      而且工作区那份还是 1.19（比 baseline 新），根本不是同一个端口。
-+# 所以最终做成**引擎的 overlay 端口**（与仓库里 7zip/angle/ffmpeg/glib/... 同一机制），
-+# 内容取自 vcpkg-configuration.json 里的 baseline 提交（版本 1.18#1）。
-+#
-+# 补法：直接改自带的 configure（不重生成，所以安全）：
-+# 把那个 guard 换成“先赋值、再无条件跳过”——既跳过运行，又给出可用答案。
-+# ------------------------------------------------------------------------------
-+vcpkg_replace_string("${SOURCE_PATH}/configure"
-+    "if test \${gt_cv_locale_en_utf8+y}"
-+    "gt_cv_locale_en_utf8=en_US.UTF-8\nif :"
-+    IGNORE_UNCHANGED
-+)
-+
-+vcpkg_configure_make(
-+    SOURCE_PATH "${SOURCE_PATH}"
-+    DETERMINE_BUILD_TRIPLET
-+    USE_WRAPPERS
-+    OPTIONS
-+        --enable-extra-encodings
-+        --without-libiconv-prefix
-+        --without-libintl-prefix
-+        ${OPTIONS}
-+)
-+vcpkg_install_make()
-+
-+vcpkg_copy_pdbs()
-+vcpkg_copy_tool_dependencies("${CURRENT_PACKAGES_DIR}/tools/${PORT}/bin")
-+vcpkg_copy_tool_dependencies("${CURRENT_PACKAGES_DIR}/tools/${PORT}/debug/bin")
-+
-+file(COPY "${CMAKE_CURRENT_LIST_DIR}/vcpkg-cmake-wrapper.cmake" DESTINATION "${CURRENT_PACKAGES_DIR}/share/iconv")
-+
-+set(VCPKG_POLICY_ALLOW_RESTRICTED_HEADERS enabled)
-+file(REMOVE_RECURSE "${CURRENT_PACKAGES_DIR}/debug/share")
-+file(REMOVE_RECURSE "${CURRENT_PACKAGES_DIR}/share/${PORT}") # share contains unneeded doc files
-+
-+# Please keep, the default usage is broken
-+file(INSTALL "${CMAKE_CURRENT_LIST_DIR}/usage" DESTINATION "${CURRENT_PACKAGES_DIR}/share/${PORT}")
-+
-+# Handle copyright
-+vcpkg_install_copyright(FILE_LIST "${SOURCE_PATH}/COPYING.LIB" "${SOURCE_PATH}/COPYING" COMMENT "
-+The libiconv and libcharset libraries and their header files are under LGPL,
-+see COPYING.LIB below.
-+
-+The iconv program and the documentation are under GPL, see COPYING below.")
-diff --git a/vcpkg/ports/libiconv/usage b/vcpkg/ports/libiconv/usage
-new file mode 100644
-index 0000000..778f345
---- /dev/null
-+++ b/vcpkg/ports/libiconv/usage
-@@ -0,0 +1,4 @@
-+libiconv provides CMake targets:
-+
-+  find_package(Iconv REQUIRED)
-+  target_link_libraries(main PRIVATE Iconv::Iconv)
-diff --git a/vcpkg/ports/libiconv/vcpkg-cmake-wrapper.cmake b/vcpkg/ports/libiconv/vcpkg-cmake-wrapper.cmake
-new file mode 100644
-index 0000000..8e25449
---- /dev/null
-+++ b/vcpkg/ports/libiconv/vcpkg-cmake-wrapper.cmake
-@@ -0,0 +1,21 @@
-+include(SelectLibraryConfigurations)
-+
-+_find_package(${ARGS})
-+if(Iconv_FOUND AND NOT Iconv_IS_BUILT_IN)
-+    find_path(CHARSET_INCLUDE_DIR NAMES "libcharset.h" HINTS "${_VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/include")
-+    find_library(CHARSET_LIBRARY_DEBUG NAMES charsetd libcharsetd charset libcharset NAMES_PER_DIR PATH_SUFFIXES lib HINTS "${_VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/debug")
-+    find_library(CHARSET_LIBRARY_RELEASE NAMES charset libcharset NAMES_PER_DIR PATH_SUFFIXES lib HINTS "${_VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}")
-+    select_library_configurations(CHARSET)
-+    if(NOT TARGET Iconv::Charset)
-+        add_library(Iconv::Charset INTERFACE IMPORTED)
-+        set_target_properties(Iconv::Charset PROPERTIES
-+          INTERFACE_LINK_LIBRARIES "\$<\$<NOT:\$<CONFIG:DEBUG>>:${CHARSET_LIBRARY_RELEASE}>;\$<\$<CONFIG:DEBUG>:${CHARSET_LIBRARY_DEBUG}>"
-+          INTERFACE_INCLUDE_DIRECTORIES "${CHARSET_INCLUDE_DIRS}")
-+    endif()
-+    if(CHARSET_LIBRARIES)
-+        list(APPEND Iconv_LIBRARIES ${CHARSET_LIBRARIES})
-+        if(TARGET Iconv::Iconv)
-+            set_property(TARGET Iconv::Iconv APPEND PROPERTY INTERFACE_LINK_LIBRARIES Iconv::Charset)
-+        endif()
-+    endif()
-+endif()
-diff --git a/vcpkg/ports/libiconv/vcpkg.json b/vcpkg/ports/libiconv/vcpkg.json
-new file mode 100644
-index 0000000..cde7979
---- /dev/null
-+++ b/vcpkg/ports/libiconv/vcpkg.json
-@@ -0,0 +1,18 @@
-+{
-+  "name": "libiconv",
-+  "version": "1.18",
-+  "port-version": 1,
-+  "description": [
-+    "iconv() text conversion.",
-+    "This port installs GNU libiconv if the system C runtime doesn't provide a suitable iconv() implementation."
-+  ],
-+  "homepage": "https://www.gnu.org/software/libiconv/",
-+  "license": null,
-+  "dependencies": [
-+    {
-+      "name": "vcpkg-cmake-get-vars",
-+      "host": true,
-+      "platform": "android"
-+    }
-+  ]
-+}
