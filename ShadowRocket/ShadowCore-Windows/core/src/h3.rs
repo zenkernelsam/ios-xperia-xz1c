@@ -82,16 +82,19 @@ pub fn frame(typ: u64, payload: &[u8]) -> Vec<u8> {
 
 /// The client's own SETTINGS body. nghttp3 defaults plus the session's
 /// overrides: `qpack_max_dtable_capacity=4096` and `qpack_blocked_streams=100`
-/// (`v26`/`v27` in `setupHTTP3`), and H3_DATAGRAM since the session advertises
-/// QUIC datagram support.
+/// (`v26`/`v27` in `setupHTTP3`). The binary never advertises H3_DATAGRAM
+/// (0x33) anywhere — hysteria/http3/xhttp3/doq all send only these two —
+/// and a peer that gates RFC 9297 demuxing on it (sing-box) would race its
+/// H3 datagram reader against ours and kill the conn (ErrCodeDatagramError
+/// 0x33 — observed on sing-box 1.14.1). Masque still prefixes its datagrams
+/// with the quarter stream id exactly like the binary's
+/// `masque_quic_send_datagram`.
 pub fn settings_payload() -> Vec<u8> {
     let mut out = Vec::new();
     put_varint(&mut out, SETTINGS_QPACK_MAX_TABLE_CAPACITY);
     put_varint(&mut out, 4096);
     put_varint(&mut out, SETTINGS_QPACK_BLOCKED_STREAMS);
     put_varint(&mut out, 100);
-    put_varint(&mut out, SETTINGS_H3_DATAGRAM);
-    put_varint(&mut out, 1);
     out
 }
 
