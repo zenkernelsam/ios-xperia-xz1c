@@ -2163,8 +2163,15 @@ fn decide(req: &Request, consult: &Arc<Consult>) -> (Pick, Option<Rewrite>, bool
             Some(ip) => {
                 resolved_ip = Some(ip.to_string());
                 let mut r = rules.routing_rule_of_ip_resolved_port(&ip.to_string(), true, port);
-                r.mark_resolved();
-                d = r;
+                // `lookupRuleResult:ip:host:port:` — the paused domain
+                // consult keeps the answer when the ip question comes back
+                // final or strictly later-order; only an earlier rule wins.
+                if r.is_final() || d.order() < r.order() {
+                    d.mark_resolved();
+                } else {
+                    r.mark_resolved();
+                    d = r;
+                }
             }
             None => d.mark_resolved(),
         }
@@ -2644,8 +2651,15 @@ fn udp_associate(
                                     true,
                                     port,
                                 );
-                                r.mark_resolved();
-                                d = r;
+                                // `lookupRuleResult:ip:host:port:` — the
+                                // paused consult wins when the ip answer is
+                                // final or strictly later-order.
+                                if r.is_final() || d.order() < r.order() {
+                                    d.mark_resolved();
+                                } else {
+                                    r.mark_resolved();
+                                    d = r;
+                                }
                             }
                             None => d.mark_resolved(),
                         }
@@ -6094,6 +6108,90 @@ mod tests {
             "the re-asked answer says proxy"
         );
         assert!(direct_seen.lock().unwrap().is_empty());
+        drop(c);
+        h.join().unwrap().unwrap();
+        dns_h.join().unwrap();
+    }
+
+    /// `lookupRuleResult:ip:host:port:` — the paused consult keeps its
+    /// answer when the resolved-ip question lands a strictly LATER-order
+    /// rule: here the UA rule (order 1) beat the domain hit (order 2) and
+    /// the CIDR the name resolves to sits at order 3 — the ip answer loses
+    /// and the proxy carrier dials.
+    #[test]
+    fn a_later_order_ip_hit_loses_to_the_paused_consult() {
+        let (dns_at, dns_h) = dns_stub([93, 184, 216, 7]);
+        let proxy_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let direct_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let consult = consult(
+            "IP-CIDR,192.0.2.9/32,REJECT\n\
+             USER-AGENT,*bot*,PROXY\n\
+             DOMAIN,keep.test,DIRECT\n\
+             IP-CIDR,93.184.216.7/32,DIRECT\n\
+             FINAL,DIRECT",
+            Some(dns_at),
+            Some(Arc::new(Targets(Arc::clone(&direct_seen)))),
+        );
+        let (mut c, s) = pair();
+        let backend = Targets(Arc::clone(&proxy_seen));
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(backend), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(
+            b"GET http://keep.test/ HTTP/1.1\r\nHost: keep.test\r\nUser-Agent: evilbot\r\n\r\n",
+        )
+        .unwrap();
+        let rep = read_until_count(&mut c, b"503", 1);
+        assert!(
+            String::from_utf8_lossy(&rep).contains("503"),
+            "the refused proxy dial still answers: {}",
+            String::from_utf8_lossy(&rep)
+        );
+        assert_eq!(
+            proxy_seen.lock().unwrap().as_slice(),
+            &["keep.test:80".to_string()],
+            "the paused UA answer survives the later-order CIDR hit"
+        );
+        assert!(direct_seen.lock().unwrap().is_empty());
+        drop(c);
+        h.join().unwrap().unwrap();
+        dns_h.join().unwrap();
+    }
+
+    /// The mirror image: the ip answer wins when it is earlier-order —
+    /// the same consult flags for resolve but the CIDR the name lands on
+    /// outranks the UA rule.
+    #[test]
+    fn an_earlier_order_ip_hit_wins_the_remotely_asked_question() {
+        let (dns_at, dns_h) = dns_stub([93, 184, 216, 7]);
+        let proxy_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let direct_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let consult = consult(
+            "IP-CIDR,93.184.216.7/32,DIRECT\n\
+             IP-CIDR,192.0.2.9/32,REJECT\n\
+             USER-AGENT,*bot*,PROXY\n\
+             DOMAIN,keep.test,REJECT\n\
+             FINAL,PROXY",
+            Some(dns_at),
+            Some(Arc::new(Targets(Arc::clone(&direct_seen)))),
+        );
+        let (mut c, s) = pair();
+        let backend = Targets(Arc::clone(&proxy_seen));
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(backend), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(
+            b"GET http://keep.test/ HTTP/1.1\r\nHost: keep.test\r\nUser-Agent: evilbot\r\n\r\n",
+        )
+        .unwrap();
+        let rep = read_until_count(&mut c, b"503", 1);
+        let _ = rep;
+        assert_eq!(
+            direct_seen.lock().unwrap().as_slice(),
+            &["keep.test:80".to_string()],
+            "the earlier CIDR beats the paused UA answer"
+        );
+        assert!(proxy_seen.lock().unwrap().is_empty());
         drop(c);
         h.join().unwrap().unwrap();
         dns_h.join().unwrap();

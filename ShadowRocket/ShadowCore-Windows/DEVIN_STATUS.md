@@ -2799,3 +2799,20 @@ A127 follow-up 12 — response-side HTTP rewrites (`http-response*`):
   inbound:: 78/78 (exit 0); httpmsg:: 17/17 (exit 0); full
   `cargo test` 1569 passed 0 failed 157 ignored in 54.83s (exit 0);
   cargo fmt --check clean (exit 0).
+
+A127 follow-up 13 — resolved-ip consult order competition
+  (`core/src/inbound/mod.rs`): `lookupRuleResult:ip:host:port:` keeps
+  the PAUSED domain answer when the resolved-ip question comes back
+  final or strictly later-order — only an earlier-order ip hit wins.
+  The old code replaced unconditionally, so a name the UA tier flagged
+  for resolve could flip to a later CIDR's policy. Fixed at both
+  call sites (HTTP/TCP consult `decide` + SOCKS5 `udp_associate`);
+  `mark_resolved` applies to whichever side survives and the carrier
+  re-binds after selection. Socks5 note: the second site is reachable
+  only via FINAL (unmatched domain) today — symmetric fix kept for the
+  same binary code path. Regressions:
+  a_later_order_ip_hit_loses_to_the_paused_consult (CIDR@3 loses to
+  UA-PROXY@1 — proxy carrier dials) +
+  an_earlier_order_ip_hit_wins_the_remotely_asked_question (CIDR@0
+  beats UA-PROXY@2 — direct carrier dials); focused 2/2 (exit 0);
+  inbound:: 80/80 (exit 0).
