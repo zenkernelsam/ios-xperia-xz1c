@@ -200,6 +200,15 @@ impl Conn {
         }
     }
 
+    /// Drain whatever the read queue already holds (no socket read) —
+    /// the buffered tail of a line that overflowed `read_line_bounded`'s
+    /// cap.
+    pub fn take_buffered(&mut self) -> Vec<u8> {
+        let out = self.buf[self.off..].to_vec();
+        self.off = self.buf.len();
+        out
+    }
+
     /// Read exactly `n` bytes without consuming more.
     pub fn read_n(&mut self, n: usize) -> io::Result<Vec<u8>> {
         while self.avail() < n {

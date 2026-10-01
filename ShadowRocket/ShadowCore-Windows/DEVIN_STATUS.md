@@ -2577,3 +2577,17 @@ test's res-1 truncation). New tests: same-url reuse without re-consult,
 authority-change forced redial into the same rewritten target,
 unparseable-chunk pending precede. `cargo test inbound::` 59/59
 (exit 0); rustfmt 1.9.0 check clean.
+
+A127 follow-up 4 — unparseable mid-pipeline bytes are `pendingData`,
+not a close: the `-4`/`-11` arms feed every block to llhttp and either
+dispatch (`flags & 4`) or buffer (`appendPendingData`, read -11) — a
+byte run with no `\n` in 64KiB (an upgraded protocol's frames)
+previously errored `read_line_bounded` and closed the socket. It now
+drains into `pending` and rides ahead of the next forwarded head,
+matching `appendPendingData` accumulation. `Conn::take_buffered` exposes
+the queue drain without a socket read. `socket:didReadData:`'s `-4` arm
+also confirms the pipeline re-parse gate (`flags 0x40 & 0x8 & 0x1800`:
+response-observed + data-written + HTTP-flavoured) and
+`updateRequestInfo` clears 0x40/0x1000000 while seeding lastXxx.
+Test: `a_pipelined_binary_blob_over_the_line_cap_still_precedes_the_
+next_head`. `cargo test inbound::` 60/60 (exit 0); rustfmt clean.

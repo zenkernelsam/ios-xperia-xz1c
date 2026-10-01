@@ -876,6 +876,17 @@ fn pipeline_forward(
                         break;
                     }
                 }
+                // A byte run with no `\n` in 64KiB can never complete a
+                // head — llhttp's unconsumed tail lands in `pendingData`
+                // and the stream keeps reading, it is not a close.
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    if !head.is_empty() {
+                        pending.extend_from_slice(&head);
+                    }
+                    let drained = conn.take_buffered();
+                    pending.extend_from_slice(&drained);
+                    continue 'heads;
+                }
                 Err(_) => return Ok(()),
             }
         }
@@ -4776,6 +4787,50 @@ mod tests {
         assert!(
             second.starts_with("GARBAGE-NOT-A-REQUEST\r\nGET http://o.test/b HTTP/1.1\r\n"),
             "the buffered chunk rode ahead of the head: {second}"
+        );
+        drop(c);
+        h.join().unwrap().unwrap();
+    }
+
+    /// Post-request binary payload (an upgraded protocol's frames) has no
+    /// `\n` and exceeds any line cap — llhttp leaves it unconsumed into
+    /// `pendingData` and the connection keeps reading; the blob rides
+    /// ahead of the next head instead of killing the socket.
+    #[test]
+    fn a_pipelined_binary_blob_over_the_line_cap_still_precedes_the_next_head() {
+        let (origin, got) = canned_origin(2);
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let direct: Arc<dyn Backend> = Arc::new(RecordDial(origin, Arc::clone(&targets)));
+        let consult = consult("FINAL,DIRECT", None, Some(direct));
+        let (mut c, s) = pair();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
+        });
+        c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"res-", 1);
+        assert!(String::from_utf8_lossy(&rep).contains("res-0"));
+        let blob = vec![b'A'; 80 * 1024];
+        c.write_all(&blob).unwrap();
+        c.write_all(b"GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\n\r\n")
+            .unwrap();
+        let rep = read_until_count(&mut c, b"res-", 1);
+        assert!(
+            String::from_utf8_lossy(&rep).contains("res-1"),
+            "the head after the binary blob was still served: {}",
+            String::from_utf8_lossy(&rep)
+        );
+        let _first = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        let second = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            second.starts_with(&"A".repeat(16)),
+            "pendingData led: {}",
+            &second[..64]
+        );
+        assert!(
+            second.len() > blob.len(),
+            "the head followed the blob: {}",
+            second.len()
         );
         drop(c);
         h.join().unwrap().unwrap();
