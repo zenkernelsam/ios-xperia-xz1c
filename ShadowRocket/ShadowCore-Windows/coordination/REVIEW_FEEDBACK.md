@@ -1,3 +1,28 @@
+review_id: R028
+task_id: A18-A23
+decision: APPROVED_WITH_LIMITS
+reviewed_branch: main
+reviewed_head: 6faba73779ad68210b570a23f06893415e147ffe
+candidate_head: 6faba73779ad68210b570a23f06893415e147ffe
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during review
+
+## R028 — A18–A23 AnyTLS, SSR, GFW.Press, Gost, HTTP/2 and TrustTunnel approved with limits
+
+The reviewed protocol cluster is accepted for the documented wire contracts and available independent peer evidence. Unsupported peer legs and unimplemented adjacent features remain explicit limits.
+
+### Evidence
+
+- PacketTunnel IDA anchors were verified across the cluster: AnyTLS padding/session functions (`DLWAnyTLSPadding`/`DLWAnyTLSSession`, including `writeFrame:tag:` and `parseFrameWithBuffer:`), SSR handshake (`DLWSSRBackend backendHandshake` `0x100162730`) and relay (`DLWSSRRelay initWithServer:` `0x1001c9c44`), GFW.Press handshake/write (`0x1001abc7c`, `0x1001ac038`), Gost handshake/parser (`0x10007ed28`, `0x10007f128`), and HTTP/2 backend (`DLWHTTP2Backend backendHandshake` `0x1001da1c4`).
+- Rust implementations mirror the recorded frame and handshake contracts: AnyTLS settings/password/SYN/PSH/FIN/heartbeat and UoT v2; SSR method/obfs/proto/auth-chain families and UDP relay; AES-192-CFB GFW.Press framing and CONNECT rewrite; Gost TLV/length framing; HTTP/2 CONNECT with exact SETTINGS/window/HPACK/header order and UoT v1/v2; TrustTunnel's `_udp2` authority, UA and 37-byte datagram header.
+- Independent evidence in the delivery record includes AnyTLS two-leg sing-box interop, SSR 19-leg Python matrix, GFW.Press/Gost Go peers, HTTP/2 three-leg Go `x/net/http2` interop, and TrustTunnel frame/peer legs. The current `backend::http2` run completed **9 passed, 0 failed, 3 ignored; exit 0**; the ignored legs are the external HTTP/2/TrustTunnel peer tests already documented as unavailable to the ordinary filter.
+
+### Limits
+
+- TrustTunnel is a private dialect; its Go peer proves the decoded frame contract, not compatibility with a public third-party implementation.
+- AnyTLS/SSR/GFW.Press/Gost external legs remain represented by the recorded independent-peer runs; the current host does not rerun every peer matrix in this bounded pass.
+- Protocol-specific throughput, allocation, lock, CPU/RSS and release-size parity remain W4 work. This review does not approve the broader A24–A31 QUIC protocol family.
 review_id: R027
 task_id: A75b-A82
 decision: APPROVED_WITH_LIMITS
@@ -1026,6 +1051,7 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
 - R001：目录隔离后的起点复核，继承 R000 findings。
 - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+
 
 
 

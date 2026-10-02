@@ -1,62 +1,61 @@
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 173d2c41b94ecb70bd5f8bdf6028c89db289994d..b462f337d9eebfbb7c68b7c061887c647b4fff6d 100644
+index b462f337d9eebfbb7c68b7c061887c647b4fff6d..c6b0f71915058f3ec73efa9f9d4c82b31762d936 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -1,3 +1,29 @@
-+review_id: R027
-+task_id: A75b-A82
+@@ -1,3 +1,28 @@
++review_id: R028
++task_id: A18-A23
 +decision: APPROVED_WITH_LIMITS
 +reviewed_branch: main
-+reviewed_head: 8e0c261a4fc211a91dfbfb74e04745e5a58b856d
-+candidate_head: 8e0c261a4fc211a91dfbfb74e04745e5a58b856d
++reviewed_head: 6faba73779ad68210b570a23f06893415e147ffe
++candidate_head: 6faba73779ad68210b570a23f06893415e147ffe
 +reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +reviewed_state: current main; source stable during review
 +
-+## R027 — A75b–A82 mapped-v6, pretend-TCP, reset/echo, UDP teardown, IPv6 UDP, route and SideStore arms approved with limits
++## R028 — A18–A23 AnyTLS, SSR, GFW.Press, Gost, HTTP/2 and TrustTunnel approved with limits
 +
-+The reviewed Windows TUN and packet-demux cluster is functionally accepted for the exercised contracts. It does not close the Tailscale data-plane finding or establish performance parity.
++The reviewed protocol cluster is accepted for the documented wire contracts and available independent peer evidence. Unsupported peer legs and unimplemented adjacent features remain explicit limits.
 +
 +### Evidence
 +
-+- PacketTunnel IDA `-[DLWLwipRouteManager inputPacket:]` (`0x10002a938`) and `-[DLWUdpTunnel handlePacket:]` (`0x1001b70e8`) were verified, together with the `acceptTcp:`/packet-demux corpus evidence used by the delivery. The route manager rewrites known shadow routes and emits its own RST shape for misses; the UDP tunnel handles v6 datagrams, mapped tails, STUN answers and flow teardown.
-+- `core/src/tunnel.rs`, `tcp_reject.rs`, `udp.rs`, `udp_packet.rs`, `udp_entry.rs`, `icmp.rs` and the SideStore gates implement the corresponding mapped-v6 accept/close behavior, arbitrary-port SYN hold-and-bind, black-hole and unrouted RST ordering, UDP timeout/remote-close answers, IPv6 UDP parsing/checksum/demux, and 10.7.0.1 compatibility echo.
-+- Delivery evidence includes the A75b mapped-v6 e2e legs, A76 four arbitrary-port connection legs, A77 reset/echo tests, A78 timeout/remote-close ICMP legs, A80 12 new IPv6 UDP legs, A81 route-RST vectors, and A82 SideStore tests. The current bounded tunnel run completed **171 passed, 0 failed, 11 ignored; exit 0**; package records report the corresponding udp/tcp_reject/icmp family counts and clean formatting.
++- PacketTunnel IDA anchors were verified across the cluster: AnyTLS padding/session functions (`DLWAnyTLSPadding`/`DLWAnyTLSSession`, including `writeFrame:tag:` and `parseFrameWithBuffer:`), SSR handshake (`DLWSSRBackend backendHandshake` `0x100162730`) and relay (`DLWSSRRelay initWithServer:` `0x1001c9c44`), GFW.Press handshake/write (`0x1001abc7c`, `0x1001ac038`), Gost handshake/parser (`0x10007ed28`, `0x10007f128`), and HTTP/2 backend (`DLWHTTP2Backend backendHandshake` `0x1001da1c4`).
++- Rust implementations mirror the recorded frame and handshake contracts: AnyTLS settings/password/SYN/PSH/FIN/heartbeat and UoT v2; SSR method/obfs/proto/auth-chain families and UDP relay; AES-192-CFB GFW.Press framing and CONNECT rewrite; Gost TLV/length framing; HTTP/2 CONNECT with exact SETTINGS/window/HPACK/header order and UoT v1/v2; TrustTunnel's `_udp2` authority, UA and 37-byte datagram header.
++- Independent evidence in the delivery record includes AnyTLS two-leg sing-box interop, SSR 19-leg Python matrix, GFW.Press/Gost Go peers, HTTP/2 three-leg Go `x/net/http2` interop, and TrustTunnel frame/peer legs. The current `backend::http2` run completed **9 passed, 0 failed, 3 ignored; exit 0**; the ignored legs are the external HTTP/2/TrustTunnel peer tests already documented as unavailable to the ordinary filter.
 +
 +### Limits
 +
-+- The Windows route map cannot populate through the current provider API path, so A81 accepts the unrouted RST contract only; route-hit forwarding remains unexercised.
-+- A75's listener-port limitation is documented in the delivery: the smoltcp harness uses a bound listener while PacketTunnel's pretend-TCP arm accepts any destination port. The arbitrary-port behavior itself is covered by A76.
-+- A83 Tailscale remains only a demux claim and retains R013-F01; this review intentionally does not mark it approved.
-+- External peer legs, benchmarks, lock/copy/allocation cost, and W4 measurements remain separate.
- review_id: R026
- task_id: A71b-A75
++- TrustTunnel is a private dialect; its Go peer proves the decoded frame contract, not compatibility with a public third-party implementation.
++- AnyTLS/SSR/GFW.Press/Gost external legs remain represented by the recorded independent-peer runs; the current host does not rerun every peer matrix in this bounded pass.
++- Protocol-specific throughput, allocation, lock, CPU/RSS and release-size parity remain W4 work. This review does not approve the broader A24–A31 QUIC protocol family.
+ review_id: R027
+ task_id: A75b-A82
  decision: APPROVED_WITH_LIMITS
-@@ -1015,3 +1041,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
+@@ -1042,3 +1067,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
  
  
  
 +
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index fb084446b5250df15677bcae42315e7aa225debb..83f6c3c8426f616bb2b17ae8702bd735803b6dde 100644
+index 83f6c3c8426f616bb2b17ae8702bd735803b6dde..c833fd1d31fa9e8c1e1c091e58767b8295aa8b9a 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -126,12 +126,12 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
- |    A74 — HTTP pipeline re-consult (`processPipelineLocalData:`) | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
- |    A75 — proxy-intercept address (fake-IP base+3): HTTP proxy emulation on TUN | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
- |    A75b — mapped-v6 accept arm + graceful invalid-pool close — committed c55565b9 | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
--|    A76 — pretend_tcp clone: SYN hold-and-bind for any port — committed d419d360 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A77 — dispatch-layer TCP reset + echo-back arms — committed e1420b83 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A78 — UDP flow close answers: `rejectPacket:type:1` on timeout and remote end — working tree | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A80 — IPv6 UDP demux + handlePacket: clone (commit 848735da) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A81 — LwipRouteManager unrouted arm (commit f26a75e8) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A82 — SideStore compatibility bounce (commit 2dcdff58) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-+|    A76 — pretend_tcp clone: SYN hold-and-bind for any port — committed d419d360 | **APPROVED R027 (limits)** | coordination/DEVIN_STATUS.md |
-+|    A77 — dispatch-layer TCP reset + echo-back arms — committed e1420b83 | **APPROVED R027 (limits)** | coordination/DEVIN_STATUS.md |
-+|    A78 — UDP flow close answers: `rejectPacket:type:1` on timeout and remote end — working tree | **APPROVED R027 (limits)** | coordination/DEVIN_STATUS.md |
-+|    A80 — IPv6 UDP demux + handlePacket: clone (commit 848735da) | **APPROVED R027 (limits)** | coordination/DEVIN_STATUS.md |
-+|    A81 — LwipRouteManager unrouted arm (commit f26a75e8) | **APPROVED R027 (limits)** | coordination/DEVIN_STATUS.md |
-+|    A82 — SideStore compatibility bounce (commit 2dcdff58) | **APPROVED R027 (limits)** | coordination/DEVIN_STATUS.md |
- |    A83 — Tailscale data plane / demux claim (commit 9dd21899) | **FINDING R013-F01 (P1): data plane absent; demux only** | coordination/REVIEW_FEEDBACK.md#R013
- |    A84 — UDPSocketRelayEnabled arm + maxClients unset semantics (commit 9186a453) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
- |    A85 — `packetWithHeader:` reply-path header inheritance + STUN packet patch (commit d7b9019d) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
+@@ -44,12 +44,12 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
+ |    P1 可移植性审计与实证（Linux/macOS/Android/HarmonyOS 迁移面） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+ |    A33 自主包 — Lua（DLWLuaBackend 全克隆：vendored Lua 5.3 VM + http/crypto/network/backend 四 vendored 模块 + settings 全局 + wa_lua_on_* 回调契约 + SUPPORT/RESULT 状态机） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+ |    A32 自主包 — Sudoku（DLWSudokuBackend 全克隆：KIP 控制层 + record AEAD + 数独混淆 + HTTP mask，官方 SUDOKU-ASCII/sudoku Go peer 十配置矩阵实证） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A18 自主包 — AnyTLS（DLWAnyTLSBackend 全克隆：mux 帧 + padding scheme + UoT v2，sing-box 双腿实证） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A19 自主包 — ShadowsocksR（DLWSSRBackend + DLWSSRRelay 全克隆：48 方法表 / obfs×5 / proto 全家族 / auth_chain a–f，Python 独立实现对拍 19 腿全绿） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A20 自主包 — GFW.Press（DLWGFWPressBackend 全克隆：AES-192-CFB 帧式隧道 + CONNECT 握手 + http:// 首写改写，Go 独立 peer 实证） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A21 自主包 — Relay/Gost（DLWGostBackend 全克隆：TLV 握手 + 4 字节响应 + `[len][payload]` 数据报帧，Go 独立 peer 双腿实证） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A23 自主包 — TrustTunnel（DLWTrustTunnelBackend：HTTP2 子类 isTrustTunnel=1，`_udp2` authority + `TrustTunnel/1.0` UA + `[len:4BE][hdr][payload]` 数据报方言，Go peer 在线实证） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A22 自主包 — HTTP2/HTTP3（DLWHTTP2Backend 全克隆：真 HTTP/2 CONNECT 隧道 + UoT 数据报，x/net/http2 独立栈三腿实证） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
++|    A18 自主包 — AnyTLS（DLWAnyTLSBackend 全克隆：mux 帧 + padding scheme + UoT v2，sing-box 双腿实证） | **APPROVED R028 (limits)** | coordination/DEVIN_STATUS.md |
++|    A19 自主包 — ShadowsocksR（DLWSSRBackend + DLWSSRRelay 全克隆：48 方法表 / obfs×5 / proto 全家族 / auth_chain a–f，Python 独立实现对拍 19 腿全绿） | **APPROVED R028 (limits)** | coordination/DEVIN_STATUS.md |
++|    A20 自主包 — GFW.Press（DLWGFWPressBackend 全克隆：AES-192-CFB 帧式隧道 + CONNECT 握手 + http:// 首写改写，Go 独立 peer 实证） | **APPROVED R028 (limits)** | coordination/DEVIN_STATUS.md |
++|    A21 自主包 — Relay/Gost（DLWGostBackend 全克隆：TLV 握手 + 4 字节响应 + `[len][payload]` 数据报帧，Go 独立 peer 双腿实证） | **APPROVED R028 (limits)** | coordination/DEVIN_STATUS.md |
++|    A23 自主包 — TrustTunnel（DLWTrustTunnelBackend：HTTP2 子类 isTrustTunnel=1，`_udp2` authority + `TrustTunnel/1.0` UA + `[len:4BE][hdr][payload]` 数据报方言，Go peer 在线实证） | **APPROVED R028 (limits)** | coordination/DEVIN_STATUS.md |
++|    A22 自主包 — HTTP2/HTTP3（DLWHTTP2Backend 全克隆：真 HTTP/2 CONNECT 隧道 + UoT 数据报，x/net/http2 独立栈三腿实证） | **APPROVED R028 (limits)** | coordination/DEVIN_STATUS.md |
+ |    A24 自主包 — TUIC/Juicity（DLWTUICBackend+DLWTUICSession 全克隆：QUIC 会话 + TLS-exporter 认证 + v4/v5/v0 命令层，sing-box 1.14.1 独立栈三腿实证） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+ |    A25 自主包 — Hysteria + Hysteria2（DLWHysteriaBackend/DLWHysteria2Backend 全克隆：HTTP/3+QPACK 认证 + v1 二进制握手 + UDP 分片重组 + salamander/xplus/wechat-video 混淆，sing-box 1.14.1 六腿实证） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+ |    A26 自主包 — WireGuard（DLWWireguardSocket/DLWWireGuardBackend 克隆：boringtun 同源引擎 + smoltcp 用户态栈 + reserved 字节戳 + xt_wgobfs 混淆，wireguard-go/gVisor 三腿实证 / **AmneziaWG**：jc/i1–i5 垃圾 + s1–s4 前缀 + h1–h4 别名（mac1 重算）+ ChaCha20 头部保护 + 随机尾，amneziawg-go/gVisor 独立栈三腿实证） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
