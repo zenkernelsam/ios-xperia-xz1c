@@ -52,24 +52,30 @@ pub struct Frame<'a> {
     pub consumed: usize,
 }
 
-/// `wa_sudoku_mux_read_frame`: returns `Some` on a complete frame, `None`
-/// when fewer than 9 bytes remain or the payload is truncated.
-pub fn read_frame(buf: &[u8]) -> Option<Frame<'_>> {
+/// `wa_sudoku_mux_read_frame`: `Ok(Some)` on a complete frame, `Ok(None)`
+/// when fewer than 9 bytes remain or the payload is truncated, and `Err`
+/// the moment the header is undecodable — a `ftype` outside 1..=4 or a
+/// length over `MAX_FRAME_PAYLOAD` is the binary's `-1` arm, which
+/// `parseMuxBytes` turns into `closeWithReason:@"invalid sudoku mux
+/// frame"` without waiting for the announced payload.
+pub fn read_frame(buf: &[u8]) -> Result<Option<Frame<'_>>, ()> {
     if buf.len() < 9 {
-        return None;
+        return Ok(None);
     }
     let ftype = buf[0];
-    let sid = u32::from_be_bytes(buf[1..5].try_into().unwrap());
     let len = u32::from_be_bytes(buf[5..9].try_into().unwrap()) as usize;
-    if buf.len() < 9 + len {
-        return None;
+    if !(FTYPE_OPEN..=FTYPE_RESET).contains(&ftype) || len > MAX_FRAME_PAYLOAD {
+        return Err(());
     }
-    Some(Frame {
+    if buf.len() < 9 + len {
+        return Ok(None);
+    }
+    Ok(Some(Frame {
         ftype,
-        sid,
+        sid: u32::from_be_bytes(buf[1..5].try_into().unwrap()),
         payload: &buf[9..9 + len],
         consumed: 9 + len,
-    })
+    }))
 }
 
 /// `wa_sudoku_write_uot_datagram`: `BE16(addr_len)|BE16(plen)|addr|payload`.
@@ -86,22 +92,55 @@ pub fn write_uot(addr: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// `wa_sudoku_read_uot_datagram`: one datagram, or `None` when truncated.
-/// `consumed` lets the caller parse a stream of concatenated datagrams.
-pub fn read_uot(buf: &[u8]) -> Option<(&[u8], &[u8], usize)> {
+/// `wa_sudoku_read_address` — the inner address of a UoT datagram uses the
+/// STANDARD SOCKS alphabet (v4=1, dom=3, v6=4), not the mapped one. Tri-
+/// state: `Ok(Some(n))` consumed n bytes, `Ok(None)` needs more input, and
+/// `Err` rejects an unknown atyp or a zero domain length outright.
+fn read_address(buf: &[u8]) -> Result<Option<usize>, ()> {
+    let (&atyp, rest) = buf.split_first().ok_or(())?;
+    let need = match atyp {
+        1 => 1 + 4 + 2,
+        4 => 1 + 16 + 2,
+        3 => {
+            let dlen = *rest.first().ok_or(())? as usize;
+            if dlen == 0 {
+                return Err(());
+            }
+            2 + dlen + 2
+        }
+        _ => return Err(()),
+    };
+    if buf.len() < need {
+        return Ok(None);
+    }
+    Ok(Some(need))
+}
+
+/// `wa_sudoku_read_uot_datagram`: `Ok(Some)` = one datagram (addr ptr,
+/// payload ptr, total consumed); `Ok(None)` = truncated; `Err` = the `-1`
+/// arm — `alen == 0`, or the inner address is not a complete std-alphabet
+/// address consuming exactly `alen`. `parseUoTBytes` turns `Err` into a
+/// session kill (`return 0` → `closeWithReason:`), it does not resync.
+pub fn read_uot(buf: &[u8]) -> Result<Option<(&[u8], &[u8], usize)>, ()> {
     if buf.len() < 4 {
-        return None;
+        return Ok(None);
     }
     let alen = u16::from_be_bytes(buf[0..2].try_into().unwrap()) as usize;
     let plen = u16::from_be_bytes(buf[2..4].try_into().unwrap()) as usize;
-    if buf.len() < 4 + alen + plen {
-        return None;
+    if alen == 0 {
+        return Err(());
     }
-    Some((
+    if buf.len() < 4 + alen + plen {
+        return Ok(None);
+    }
+    if read_address(&buf[4..4 + alen])? != Some(alen) {
+        return Err(());
+    }
+    Ok(Some((
         &buf[4..4 + alen],
         &buf[4 + alen..4 + alen + plen],
         4 + alen + plen,
-    ))
+    )))
 }
 
 #[cfg(test)]
@@ -115,7 +154,7 @@ mod tests {
             wire,
             [2u8, 0x11, 0x22, 0x33, 0x44, 0, 0, 0, 3, b'a', b'b', b'c']
         );
-        let f = read_frame(&wire).unwrap();
+        let f = read_frame(&wire).unwrap().unwrap();
         assert_eq!(f.ftype, 2);
         assert_eq!(f.sid, 0x11223344);
         assert_eq!(f.payload, b"abc");
@@ -128,8 +167,31 @@ mod tests {
         assert!(write_frame(2, 1, &vec![0u8; MAX_FRAME_PAYLOAD + 1]).is_none());
         assert!(write_frame(0, 1, b"").is_none());
         assert!(write_frame(5, 1, b"").is_none());
-        assert!(read_frame(&[0; 8]).is_none());
-        assert!(read_frame(&write_frame(3, 9, b"xx").unwrap()[..10]).is_none());
+        assert!(read_frame(&[0; 8]).unwrap().is_none());
+        assert!(read_frame(&write_frame(3, 9, b"xx").unwrap()[..10])
+            .unwrap()
+            .is_none());
+    }
+
+    /// `parseMuxBytes` fails the session on `read_frame`'s -1 arm — a bad
+    /// `ftype` or a length over 0x40000 kills at the 9-byte header without
+    /// waiting for the announced payload.
+    #[test]
+    fn read_frame_rejects_bad_headers_immediately() {
+        // Bad type byte errors on the header alone.
+        let mut bad_type = write_frame(FTYPE_DATA, 1, b"x").unwrap();
+        bad_type[0] = 0;
+        assert!(read_frame(&bad_type[..9]).is_err());
+        bad_type[0] = 5;
+        assert!(read_frame(&bad_type).is_err());
+        // A declared length over the ceiling errors without the payload.
+        let mut over = write_frame(FTYPE_DATA, 1, b"x").unwrap();
+        over[5..9].copy_from_slice(&(MAX_FRAME_PAYLOAD as u32 + 1).to_be_bytes());
+        assert!(read_frame(&over[..9]).is_err());
+        // Boundary: the ceiling itself still parses (payload waits).
+        let mut at_max = write_frame(FTYPE_DATA, 1, b"x").unwrap();
+        at_max[5..9].copy_from_slice(&(MAX_FRAME_PAYLOAD as u32).to_be_bytes());
+        assert!(read_frame(&at_max[..9]).unwrap().is_none());
     }
 
     #[test]
@@ -138,8 +200,8 @@ mod tests {
         assert_eq!(empty.len(), 9);
         let big = vec![7u8; DATA_CHUNK + 5];
         let wire = write_data(7, &big).unwrap();
-        let f1 = read_frame(&wire).unwrap();
-        let f2 = read_frame(&wire[f1.consumed..]).unwrap();
+        let f1 = read_frame(&wire).unwrap().unwrap();
+        let f2 = read_frame(&wire[f1.consumed..]).unwrap().unwrap();
         assert_eq!(f1.payload.len(), DATA_CHUNK);
         assert_eq!(f2.payload.len(), 5);
     }
@@ -148,7 +210,7 @@ mod tests {
     fn uot_roundtrip() {
         let wire = write_uot(b"\x03\x04host\x00\x50", b"ping").unwrap();
         assert_eq!(&wire[..4], &[0, 8, 0, 4]);
-        let (a, p, n) = read_uot(&wire).unwrap();
+        let (a, p, n) = read_uot(&wire).unwrap().unwrap();
         assert_eq!(
             (a, p, n),
             (
@@ -157,7 +219,35 @@ mod tests {
                 wire.len()
             )
         );
-        assert!(read_uot(&wire[..5]).is_none());
+        assert!(read_uot(&wire[..5]).unwrap().is_none());
         assert!(write_uot(&vec![0u8; 0x10000], b"").is_none());
+    }
+
+    /// `wa_sudoku_read_uot_datagram`'s -1 arm: `alen == 0`, a non-std atyp,
+    /// a zero-length domain, or an address that does not exactly fill its
+    /// `alen` span all reject the datagram — `parseUoTBytes` fails the
+    /// session rather than resyncing.
+    #[test]
+    fn uot_datagram_rejects_malformed_addresses() {
+        // Layout: [BE16 alen][BE16 plen][addr][payload].
+        // alen == 0.
+        assert!(read_uot(&[0, 0, 0, 4, b'p', b'i', b'n', b'g']).is_err());
+        // Mapped-atyp (0/1/2) addresses are not the UoT wire alphabet.
+        let mapped = [&[0u8, 7, 0, 4][..], &[0u8, 8, 8, 8, 8, 0, 53][..], b"ping"].concat();
+        assert!(read_uot(&mapped).is_err());
+        // Zero domain length.
+        let dom0 = [&[0u8, 4, 0, 4][..], &[3u8, 0, 0, 53][..], b"ping"].concat();
+        assert!(read_uot(&dom0).is_err());
+        // Address that under-fills alen (7-byte v4 + one stray byte).
+        let stray = [
+            &[0u8, 8, 0, 4][..],
+            &[1u8, 8, 8, 8, 8, 0, 53, 0xAA][..],
+            b"ping",
+        ]
+        .concat();
+        assert!(read_uot(&stray).is_err());
+        // Truncated datagram still waits.
+        let short = [&[0u8, 7, 0, 4][..], &[1u8, 8, 8][..]].concat();
+        assert!(read_uot(&short).unwrap().is_none());
     }
 }

@@ -3623,3 +3623,35 @@ A129 follow-up — UoT v2 request address alphabet fix + pool test semantics:
   47 passed, 0 failed, 12 ignored (exit 0). Earlier same-session run
   caught the stale pins; xhttp3::live_packet_up_get_and_post flake
   passed on isolated rerun.
+
+A130 follow-up — Sudoku mux/UoT read-side tri-state (session-kill arms):
+- `wa_sudoku_mux_read_frame` is tri-state: 0 = short input, 1 = frame,
+  -1 = bad ftype (outside 1..=4) or len > 0x40000 — the -1 hits at the
+  9-byte header, never waits for the announced payload; `parseMuxBytes`
+  turns it into closeWithReason:@"invalid sudoku mux frame". Our
+  read_frame waited indefinitely for a >0x40000 payload and delivered
+  unknown ftypes to the dispatch loop instead of dying at the header.
+  Now Result<Option<Frame>,()>: Err = the -1 arm, mux_dispatch maps it
+  to dead + Err.
+- `wa_sudoku_read_uot_datagram` likewise: alen == 0 → -1, and the inner
+  address must be a complete `wa_sudoku_read_address` std-SOCKS
+  (atyp 1/3/4, nonzero dom len) consuming exactly alen, else -1 →
+  parseUoTBytes returns false → session kill. Our read_uot parsed any
+  addr span; now validates via an inline read_address clone and the UoT
+  consumer dies on Err. Write side verified: `encodedTargetAddress` uses
+  `sub_1000C1C14` (std alphabet) — our encode_addr_parts matches.
+- `wa_sudoku_mux_write_frame`/`write_data` verified byte-for-byte:
+  type|sid:4BE|len:4BE (top len byte zeroed since len <= 0x40000),
+  1..=4 type gate, empty payload emits one frame, 0x20000 chunking,
+  atomic rollback on mid-split failure.
+- `resetUnexpectedStream:` = reset("unexpected open") + close pair —
+  our open arm already sends both.
+- `parseMethodAndRecordOptions` + `initWithServer:` verified: method
+  lowercased at init, valid set {chacha20-poly1305, aes-128-gcm, none},
+  padding normalized to [0,100] with min<=max, packedDownlink =
+  enable-pure-downlink boolValue == 0 (absent → 0). config.rs matched.
+- `wa_sudoku_record_init`: send epoch/seq are arc4random with
+  (v+1)<2 rejection (no 0/MAX) — random_not_edge_u32/u64 match;
+  `set_method` enum {0 chacha, 1 none, 2 aes128} matches Method.
+- sudoku tests 73/73 green incl. read_frame_rejects_bad_headers_immediately
+  + uot_datagram_rejects_malformed_addresses (exit 0).

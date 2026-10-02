@@ -400,7 +400,17 @@ impl Inner {
         let sid = *sid;
         self.parse_buf.extend_from_slice(plain);
         let mut at = 0usize;
-        while let Some(f) = mux::read_frame(&self.parse_buf[at..]) {
+        loop {
+            let f = match mux::read_frame(&self.parse_buf[at..]) {
+                Ok(Some(f)) => f,
+                Ok(None) => break,
+                Err(()) => {
+                    // `read_frame`'s -1 arm → `closeWithReason:` at the
+                    // header, payload never waited on.
+                    self.dead = Some("invalid sudoku mux frame".into());
+                    return Err(invalid("invalid sudoku mux frame"));
+                }
+            };
             at += f.consumed;
             match f.ftype {
                 mux::FTYPE_OPEN => {
@@ -442,12 +452,7 @@ impl Inner {
                         self.dead = Some("sudoku: stream reset".into());
                     }
                 }
-                _ => {
-                    // `parseMuxBytes` → `closeWithReason:@"invalid sudoku
-                    // mux frame"`.
-                    self.dead = Some("invalid sudoku mux frame".into());
-                    return Err(invalid("invalid sudoku mux frame"));
-                }
+                _ => unreachable!("read_frame only emits types 1..=4"),
             }
         }
         self.parse_buf.drain(..at);
@@ -477,12 +482,23 @@ impl Inner {
             Kind::Uot { packets, .. } => {
                 // `wa_sudoku_read_uot_datagram` reads from the persistent
                 // stream — a datagram may span records (the Go peer writes
-                // header/addr/payload as three writes).
+                // header/addr/payload as three writes). The -1 arm (alen==0,
+                // non-std atyp, address not filling `alen`) is a session
+                // kill via `parseUoTBytes` → `closeWithReason:`.
                 self.parse_buf.extend_from_slice(&plain);
                 let mut at = 0usize;
-                while let Some((_a, p, used)) = mux::read_uot(&self.parse_buf[at..]) {
-                    packets.push_back(p.to_vec());
-                    at += used;
+                loop {
+                    match mux::read_uot(&self.parse_buf[at..]) {
+                        Ok(Some((_a, p, used))) => {
+                            packets.push_back(p.to_vec());
+                            at += used;
+                        }
+                        Ok(None) => break,
+                        Err(()) => {
+                            self.dead = Some("invalid sudoku uot datagram".into());
+                            return Err(invalid("invalid sudoku uot datagram"));
+                        }
+                    }
                 }
                 self.parse_buf.drain(..at);
             }

@@ -816,15 +816,15 @@ mod tests {
             .send_mux_frame(mux::FTYPE_OPEN, 1, b"\x03\x04host\x00\x50")
             .unwrap();
         let plain = s.feed(&wire);
-        let f = mux::read_frame(&plain).unwrap();
+        let f = mux::read_frame(&plain).unwrap().unwrap();
         assert_eq!((f.ftype, f.sid), (1, 1));
         let wire2 = c.send_mux_data(1, &vec![7u8; 200_000]).unwrap();
         let plain2 = s.feed(&wire2);
         // DATA chunks at 128KiB: two frames expected.
-        let f1 = mux::read_frame(&plain2).unwrap();
+        let f1 = mux::read_frame(&plain2).unwrap().unwrap();
         assert_eq!(f1.ftype, 2);
         assert_eq!(f1.payload.len(), 131072);
-        let f2 = mux::read_frame(&plain2[f1.consumed..]).unwrap();
+        let f2 = mux::read_frame(&plain2[f1.consumed..]).unwrap().unwrap();
         assert_eq!(f2.payload.len(), 200_000 - 131072);
     }
 
