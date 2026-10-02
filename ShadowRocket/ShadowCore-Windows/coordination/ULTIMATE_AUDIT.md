@@ -115,17 +115,17 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
 |    A69 — `DLWGroupTester` — probe engine + live group selection | **APPROVED R025 (limits)** | coordination/DEVIN_STATUS.md |
 |    A70 — `serverWithName:` bound-server dispatch — per-flow backend pick | **APPROVED R025 (limits)** | coordination/DEVIN_STATUS.md |
 |    A70b — group-as-default chase (4695b91a) | **APPROVED R025 (limits)** | coordination/DEVIN_STATUS.md |
-|    A71b — mux-over-mKCP interop fix + Xray verification (e9906348) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A71c — mKCP partial-write semantics + perf loopback green (694364d3) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A72 — kcptun dialect (DLWKcpSession) — committed f6e871a3 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A73a — TCP deferred-consult sniff layer, pure slice (commit 3b371e04) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A73b — deferred-consult pending flows (commit 9623b0ca) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A73c — rejectWithResult: typed responses + 0x4000 swallow (commit f21c13b3) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A73c-tail — `redirect:` canned 302/307 (commit 217e4645) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A73d — `rewriteRequestWithUrl:` + `replaceRequestWithHost:path:hop:` (commit 09d93777) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A74 — HTTP pipeline re-consult (`processPipelineLocalData:`) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A75 — proxy-intercept address (fake-IP base+3): HTTP proxy emulation on TUN | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A75b — mapped-v6 accept arm + graceful invalid-pool close — committed c55565b9 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+|    A71b — mux-over-mKCP interop fix + Xray verification (e9906348) | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
+|    A71c — mKCP partial-write semantics + perf loopback green (694364d3) | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
+|    A72 — kcptun dialect (DLWKcpSession) — committed f6e871a3 | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
+|    A73a — TCP deferred-consult sniff layer, pure slice (commit 3b371e04) | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
+|    A73b — deferred-consult pending flows (commit 9623b0ca) | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
+|    A73c — rejectWithResult: typed responses + 0x4000 swallow (commit f21c13b3) | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
+|    A73c-tail — `redirect:` canned 302/307 (commit 217e4645) | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
+|    A73d — `rewriteRequestWithUrl:` + `replaceRequestWithHost:path:hop:` (commit 09d93777) | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
+|    A74 — HTTP pipeline re-consult (`processPipelineLocalData:`) | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
+|    A75 — proxy-intercept address (fake-IP base+3): HTTP proxy emulation on TUN | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
+|    A75b — mapped-v6 accept arm + graceful invalid-pool close — committed c55565b9 | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
 |    A76 — pretend_tcp clone: SYN hold-and-bind for any port — committed d419d360 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    A77 — dispatch-layer TCP reset + echo-back arms — committed e1420b83 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    A78 — UDP flow close answers: `rejectPacket:type:1` on timeout and remote end — working tree | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |

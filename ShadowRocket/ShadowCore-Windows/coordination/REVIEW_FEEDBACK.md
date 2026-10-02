@@ -1,3 +1,28 @@
+review_id: R026
+task_id: A71b-A75
+decision: APPROVED_WITH_LIMITS
+reviewed_branch: main
+reviewed_head: 816c7ae5e004a8e7853bfd190949f21312c14181
+candidate_head: 816c7ae5e004a8e7853bfd190949f21312c14181
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during review
+
+## R026 — A71b–A75 mKCP/KCP, TCP sniff/reject/pipeline and proxy-intercept behavior approved with limits
+
+The reviewed transport and inbound packet-path cluster is functionally accepted for the exercised contracts. External peer coverage and performance remain separate.
+
+### Evidence
+
+- PacketTunnel IDA anchors were verified: `DLWKcpSession setupKcp` (`0x10016baa4`), mKCP write path `sub_10044D908` (`0x10044d908`), TCP pipeline `-[DLWTcpStream processPipelineLocalData:]` (`0x1001810b8`), typed rejection `-[DLWTcpStream rejectWithResult:]` (`0x1001800a0`), and the chain-related TCP flow family. These show partial-write commit semantics, KCP setup/FEC parameters, one-consult-per-response pipeline gating, typed response vs swallow behavior, and the proxy-intercept branch.
+- `core/src/backend/kcptun`, `mux_cool`, `tcp_sniff.rs`, `reject.rs`, and `tunnel.rs` implement the corresponding state machines. The mKCP pump no longer treats `WouldBlock` as death, partial writes return only the committed prefix, pipeline requests reuse or re-dial by endpoint, reject/redirect responses preserve the binary wire shapes, and fake-IP base+3 enters the HTTP proxy emulation path.
+- The recorded independent interop evidence includes 8/8 Xray mKCP mask legs and 10/10 Go kcptun variants. The current targeted run completed the tunnel family at **171 passed, 0 failed, 11 ignored; exit 0**; the delivery records contain the KCP, tcp-sniff, reject, pipeline and intercept-specific counts and e2e legs.
+
+### Limits
+
+- Ignored Go peer, benchmark and external network legs are not treated as accepted evidence in this review.
+- A71 performance loopback is a correctness/regression signal only; W4 still has to measure end-to-end throughput, CPU seconds/GiB, RSS, locks, copies, allocation rate and release size.
+- Subscription/advanced proxy surfaces and any feature explicitly marked parked in `DEVIN_STATUS.md` remain outside this acceptance.
 review_id: R025
 task_id: A68-A70b
 decision: APPROVED_WITH_LIMITS
@@ -975,6 +1000,7 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
 - R001：目录隔离后的起点复核，继承 R000 findings。
 - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+
 
 
 
