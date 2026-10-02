@@ -5,11 +5,11 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
 
 ## Current audit checkpoint (2026-10-02)
 
-- Current `main`: `239acb355c4f7402698c41638b27621d88b43dc5` after the R035 checkpoint and subsequent synchronization; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
-- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS).
+- Current `main`: `e2090b3c09a23c0754297435e81af87d25866273` after the R036 A55 inventory checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
+- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01).
 - A83 Tailscale remains **FINDING R013-F01 (P1)**; the implementation evidence is a demux/recognition path, not a real Tailscale control/data plane.
 - W4-001 remains **PENDING**. `core/artifacts/W4-001` is absent, and no candidate with the required fixed Windows matrix, raw JSON/CSV, RSS/CPU/handles/connections, hotspot evidence, or size/dependency report has been delivered. Existing A44/A43e/SSR/resolver loopback numbers are component measurements and do not satisfy W4.
-- Inventory gap: **A55 has no distinct package row or formal disposition** in the current status/ledger; A89 is now recorded by R035. A55 must be resolved explicitly before the ultimate audit can be closed.
+- Inventory gap: **A55 has no distinct package row or formal disposition** in the current status/ledger; A89 is now recorded by R035. A55 remains open under R036-F01 until its package identity and evidence are recovered or an explicit unsupported disposition is recorded.
 - The worker status still says `iteration: W3-001` and `feedback_seen: R011`, even though the auditor has reached R034. Devin must refresh the coordination state before the next candidate is accepted.
 
 The project is **not complete** against the PacketTunnel equivalence target: functional coverage is broad and many bounded packages are accepted with limits, but portability evidence is contradictory, A83 is unresolved, A55 needs disposition, and W4 performance/footprint evidence is missing.
@@ -41,7 +41,7 @@ This pre-audit does not create a release decision and does not replace a fingerp
 
 | Package | Status | Required disposition |
 | --- | --- | --- |
-| A55 | **UNRESOLVED / no distinct current row** | Identify whether it is merged into A49/A50 or was skipped; add PacketTunnel evidence and a formal review entry. |
+| A55 | **CHANGES_REQUESTED R036 (R036-F01)** | Identify the package, document an explicit merge, or record it as unsupported/omitted with evidence. |
 | A89 | **APPROVED_WITH_LIMITS R035** | `TcpMaxReadLength.v2` cap and IDA contract verified; performance remains W4. |
 ## Protocol/package inventory
 

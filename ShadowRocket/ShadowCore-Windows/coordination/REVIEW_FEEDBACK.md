@@ -8,6 +8,30 @@ reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090c
 candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 reviewed_state: source stable before and after review; candidate_matches=true
 
+## R036 — A55 inventory reconciliation
+
+review_id: R036
+task_id: A55-inventory
+decision: CHANGES_REQUESTED
+reviewed_branch: main
+reviewed_head: e2090b3c09a23c0754297435e81af87d25866273
+candidate_head: e2090b3c09a23c0754297435e81af87d25866273
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during this bounded audit
+
+### R036-F01 · P1 · A55 has no accountable implementation or disposition
+
+**Trigger:** claim that every numbered autonomous package through A94 has been audited, while the A55 number remains absent from the Windows source inventory, status ledger, review headings, and reachable Git history.
+
+**Evidence:** `rg -n -i "A55|a55"` over `coordination`, `core/src`, and `core/scripts` found no package implementation or evidence heading; `git log --all --grep="A55"` found no A55 commit. The only current A55 references are the prior R035 warning and this reconciliation. No `A55` source symbol or dedicated artifact exists. This is an inventory conclusion, not a claim that the numbered feature is unimplemented: the package may have been merged into another package or omitted from the handover.
+
+**Impact:** the audit cannot make a complete package-by-package equivalence claim because one numbered package has no owner, scope, PacketTunnel evidence, implementation locations, or acceptance result. A55 must remain unresolved until its identity is recovered or explicitly scoped out.
+
+**Required next step:** Devin must add one stable disposition: (a) identify the package covered by A55, its implementation commit/files, PacketTunnel symbols/evidence, and focused tests, followed by a new candidate; (b) document that A55 was intentionally merged into named packages and provide the combined evidence; or (c) document that A55 is unsupported/omitted and record the resulting feature limitation. Do not renumber later packages or mark A55 approved by absence.
+
+**Unverified:** the handover may contain an external A55 description not present in the repository. Until that source is supplied or recovered, R036-F01 remains open.
+
 ## R035 — A89 TcpMaxReadLength.v2 and explicit A55 disposition
 
 ### A89 evidence
