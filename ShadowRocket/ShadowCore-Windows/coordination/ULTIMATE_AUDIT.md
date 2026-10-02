@@ -132,7 +132,7 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
 |    A80 — IPv6 UDP demux + handlePacket: clone (commit 848735da) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    A81 — LwipRouteManager unrouted arm (commit f26a75e8) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    A82 — SideStore compatibility bounce (commit 2dcdff58) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A83 — Tailscale demux claim (commit 9dd21899) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+|    A83 — Tailscale data plane / demux claim (commit 9dd21899) | **FINDING R013-F01 (P1): data plane absent; demux only** | coordination/REVIEW_FEEDBACK.md#R013
 |    A84 — UDPSocketRelayEnabled arm + maxClients unset semantics (commit 9186a453) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    A85 — `packetWithHeader:` reply-path header inheritance + STUN packet patch (commit d7b9019d) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    A86 — `DLWUdpSocket` death semantics + `pendingPackets` (commit 8314dab5) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
@@ -149,3 +149,4 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
 - A18–A94 and later inbound/DNS/rules/TLS additions have implementation notes and peer tests, but no package-level Codex acceptance yet.
 - Performance claims must be measured with a fixed Windows harness and separated from the Mac `ShadowCore-Legacy`/ptcall numbers.
 - The final report is not complete until every inventory row is either accepted with evidence or marked with a stable finding and next action.
+

@@ -1,3 +1,29 @@
+review_id: R013
+task_id: A83
+decision: CHANGES_REQUESTED
+reviewed_branch: main
+reviewed_head: 8ef775768e4469c150544df946ccb1298cbb4a6e
+candidate_head: 8ef775768e4469c150544df946ccb1298cbb4a6e
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during this bounded audit
+
+## R013 — A83 Tailscale data plane is absent
+
+### R013-F01 · P1 · A83 · claimed Tailscale support consumes or refuses traffic without a backend
+
+**Trigger:** enable `tailscale_enabled` or select a Tailscale rule/server, then send TCP/UDP traffic to a tailnet destination (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, or configured subnet route).
+
+**Evidence:** `core/src/udp_entry.rs:528-534` returns `tailscale is not implemented`; `core/src/udp_entry.rs:1041-1045` claims matching packets and consumes them; `core/src/tunnel.rs:976-981` returns `Refusal::Reason("the policy answers TAILSCALE")`; `core/src/inbound/mod.rs:2378-2382` returns `Pick::Drop`. There is no `DLWTailscaleSocket` implementation in `core/src`. The PacketTunnel IDB contains a real `DLWTailscaleSocket` class with 277 named functions, including `initWithServer:` at `0x10012c32c`, UDP4/UDP6 setup, control-plane HTTP/2, netmap parsing, subnet-route snapshots, WireGuard tick scheduling, and route readiness gates.
+
+**Impact:** tailnet destinations are blackholed or rejected. This is a functional feature gap and prevents PacketTunnel behavioral equivalence for Tailscale, including MagicDNS/control-plane and exit-node/subnet routing. It also makes the current `A83 — Tailscale demux claim` label misleading: demux recognition is present, but the data plane is not.
+
+**Verification:** `cargo test --bin shadowcore tcp_reject::tests::tailscale -- --test-threads=1` exited 0 but matched 0 tests; the existing positive tests only cover address classification. Static source inspection and IDA evidence above establish the missing runtime path. No business-source changes were made by Codex.
+
+**Required next step:** keep A83 open and implement or explicitly scope out the Tailscale data plane. At minimum, add a platform contract for control URL/auth key, persistent node keys, control-plane register/map exchange, netmap/subnet route snapshots, UDP4/UDP6 transport, WireGuard packet path, readiness/exit-node selection, and deterministic failure semantics. Add focused tests that prove a configured Tailscale destination is forwarded through the Tailscale socket when ready and is handled according to the binary's no-route behavior when unavailable. Do not mark A83 approved based on address claiming or silent drop tests.
+
+**Unverified:** exact Windows integration strategy and whether the user wants Tailscale support in the first release. Until that decision is explicit, this remains an audit blocker for “PacketTunnel feature parity” but need not be confused with the W3 Wintun approval.
+
 # 审核反馈
 
 review_id: R012
@@ -592,4 +618,5 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
 - R001：目录隔离后的起点复核，继承 R000 findings。
 - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+
 
