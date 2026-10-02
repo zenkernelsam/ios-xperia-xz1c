@@ -3729,3 +3729,38 @@ A132 post-check — full suite after the KCP/FEC batch:
   connect/lookup/stateIndex dance; `DLWTcpStream` tcpClientError/
   tcpClientDidClose (pcb callback teardown → close); smux v1 LE wire +
   ver>=3/cmd>=5 close + FIN-payload-is-data.
+
+A133 — scheduler/queue/UoT sweep (no divergence found):
+- `DLWTcpMatchScheduler` leeway table decoded: delay >=2s→100ms,
+  0.5-2s→50ms, 0.1-0.5s→10ms, <0.1s→5ms (GCD timer-leeway power hint
+  only — our 10ms reap cadence is semantically tighter; no wire or
+  lifecycle effect).
+- `-[DLWTcpTunnel removeAnyStreams]` (0x1000baaa4 → sub_1000BAB18):
+  quota-eviction body = disconnect every stream idle>10s AND the
+  min-lastActive stream. Selector `removeAnyStreams` has ZERO code
+  xrefs in the binary — dead code, unreachable. Our TUN path needing
+  no stream-quota eviction is therefore correct, not a gap.
+- `acceptTcp:error:` (0x1000ba530): not-running or non-v4/v6 pcb →
+  tcp_close, tcp_abort on failure; v4-mapped v6 pcb checks the
+  dummy-dns subnet `(mask&ip)==prefix` → `domainOfAddress:` lookup,
+  nil domain → "invalid dummy ip" close; v4 pcb ip==dummyBase+16 →
+  flags|0x400 arm; all accepted pcbs get `var13|=0x40`.
+- `DLWUoTPacketParser::parseWithBytes` (0x100111158) re-verified:
+  state3 atyp {0→6B,1→18B,2→dlen+2} skip-then-`[u16len][payload]`;
+  atyp∉{0,1,2} consumed one byte at a time (resync scan — mirrored in
+  SsUoT.feed state-3 `_` arm); TrustTunnel mode first=7 → BE32 len
+  must be <0x10000 && >=0x24 else parser false (state 6 dead).
+- `combineRequestData:parsedLength:` (0x100181f10): whole-parse →
+  pending+data merge; partial → pending+head emitted, tail re-buffered
+  as pendingData — already mirrored (tcp_sniff.rs pending/Pass arms).
+- `dequeueStream` (0x10017dad8): flags&0x300000 guard → |=0x200080,
+  remote.delegate=nil, remainWrite cleared, detachAndClosePCB, async
+  close on stream queue — our teardown ordering equivalent.
+- `acknowledgeTcpBytes:`/`flushTcpRecved`: drains ackLength via
+  tcp_recved in 0xFFFF chunks + tcp_output — lwIP-internal (deferred
+  ACK batching); smoltcp manages its own window — not replicable 1:1,
+  noted.
+- OpenConnect DTLS remains the only documented feature gap: binary
+  runs BoringSSL `SSL_do_handshake` resumption over UDP with the
+  `X-DTLS-Master-Secret` PSK; ours rides CSTP only (server-accepted).
+  rustls is TLS-only — DTLS would need a separate stack; deferred.
