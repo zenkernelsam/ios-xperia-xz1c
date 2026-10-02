@@ -1,3 +1,32 @@
+review_id: R017
+task_id: A47
+decision: APPROVED
+reviewed_branch: main
+reviewed_head: 5772a084b39c8cabfe353bb2cd287c40c2b1d49e
+candidate_head: 5772a084b39c8cabfe353bb2cd287c40c2b1d49e
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during review
+
+## R017 — A47 DNS query/result/scheduler resolver machine approved
+
+A47 is approved as an independent resolver-state package. This does not close R013-F01 or imply whole-project completion.
+
+### Evidence
+
+- PacketTunnel IDA functions verified: `DLWDNSQueryScheduler initWithQueue:` (`0x1000a2958`), `scanQueries` (`0x1000a2e40`), `addQuery:` (`0x1000a302c`), `DLWDNSQuery initWithDelegate:host:` (`0x1000a3410`), `doQueryTimeout` (`0x1000a3bc8`), `fireTimeoutAtTime:` (`0x1000a4304`), `transferQuery:` (`0x1000a44d8`), and `processWithIp:type:state:` (`0x1000a46d0`).
+- `core/src/dns_tunnel.rs` implements the query lifecycle, callback draining, cache/context lookup, typed A/AAAA/HTTPS handling, timeout and retry scheduler, UDP truncation fallback, mDNS/system pools, direct/assigned/alter/fallback/proxy dispatch, fake-IP integration, IPv6 probe gating, and DoQ/DoH3 dispatch.
+- Risk-matched command:
+
+  `powershell -NoProfile -ExecutionPolicy Bypass -Command ". .\\core\\scripts\\windows-env.ps1; Set-Location .\\core; cargo test --bin shadowcore dns_tunnel:: -- --test-threads=1"`
+
+  Result: **135 passed, 0 failed, 7 ignored; exit 0**. Passing tests cover cache and stale windows, query cancellation/timeouts, retry ticks, pool ordering, mDNS/syslib, resolver option bits, fake-IP and typed answers, probe rekeying, UDP-to-TCP fallback, proxy dispatch, DoQ/DoH3 upgrades, malformed DNS behavior, and resolver-level QUIC paths. Ignored tests are explicit external Go peer or benchmark legs.
+- Full single-threaded binary tests on the same fingerprint remain **1606 passed, 0 failed, 189 ignored; exit 0**.
+
+### Limits
+
+This approves the resolver state machine and dispatch package. It does not approve throughput/connection reuse parity (the performance leg remains pending), every public DNS peer, DNSCrypt/DoQ implementation itself (reviewed separately), or Tailscale.
+
 review_id: R016
 task_id: A46
 decision: APPROVED
@@ -709,6 +738,7 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
 - R001：目录隔离后的起点复核，继承 R000 findings。
 - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+
 
 
 

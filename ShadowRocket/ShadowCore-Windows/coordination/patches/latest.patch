@@ -1,59 +1,61 @@
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 7797a0dd4fc0ba730fed5565966e8cb209cd54af..123d6d4360134cdae7756d677a65b0a34c6b4a70 100644
+index 123d6d4360134cdae7756d677a65b0a34c6b4a70..49d34e81e6aaaa025d6a7b418c99d7434d09affd 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 @@ -1,3 +1,32 @@
-+review_id: R016
-+task_id: A46
++review_id: R017
++task_id: A47
 +decision: APPROVED
 +reviewed_branch: main
-+reviewed_head: a76ec07793fec7cdc148775282b7cf1031339bc6
-+candidate_head: a76ec07793fec7cdc148775282b7cf1031339bc6
++reviewed_head: 5772a084b39c8cabfe353bb2cd287c40c2b1d49e
++candidate_head: 5772a084b39c8cabfe353bb2cd287c40c2b1d49e
 +reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +reviewed_state: current main; source stable during review
 +
-+## R016 — A46 DNSCrypt stamp, certificate and query socket approved
++## R017 — A47 DNS query/result/scheduler resolver machine approved
 +
-+A46 is approved as an independent DNSCrypt package. This does not close R013-F01 or imply whole-project completion.
++A47 is approved as an independent resolver-state package. This does not close R013-F01 or imply whole-project completion.
 +
 +### Evidence
 +
-+- PacketTunnel IDA functions verified: `-[DLWDNSServer isDNSCrypt]` (`0x100077be0`), `+[DLWDNSCryptStamp stampWithString:error:]` (`0x100078eb4`), `-[DLWDNSCryptSession parseCertificate:candidate:]` (`0x10007996c`), `updateCertificateFromDNSResponse:error:` (`0x100079b08`), `encryptQuery:tcp:clientNonce:error:` (`0x100079e10`), `decryptResponse:clientNonce:error:` (`0x10007a160`), and `noteTruncatedUDPResponse` (`0x10007a384`).
-+- `core/src/dnscrypt.rs` implements stamp parsing, provider key handling, certificate candidate selection/rollback, certificate refresh, UDP and TCP query encryption, response decryption, padding, and truncated-UDP retry.
++- PacketTunnel IDA functions verified: `DLWDNSQueryScheduler initWithQueue:` (`0x1000a2958`), `scanQueries` (`0x1000a2e40`), `addQuery:` (`0x1000a302c`), `DLWDNSQuery initWithDelegate:host:` (`0x1000a3410`), `doQueryTimeout` (`0x1000a3bc8`), `fireTimeoutAtTime:` (`0x1000a4304`), `transferQuery:` (`0x1000a44d8`), and `processWithIp:type:state:` (`0x1000a46d0`).
++- `core/src/dns_tunnel.rs` implements the query lifecycle, callback draining, cache/context lookup, typed A/AAAA/HTTPS handling, timeout and retry scheduler, UDP truncation fallback, mDNS/system pools, direct/assigned/alter/fallback/proxy dispatch, fake-IP integration, IPv6 probe gating, and DoQ/DoH3 dispatch.
 +- Risk-matched command:
 +
-+  `powershell -NoProfile -ExecutionPolicy Bypass -Command ". .\\core\\scripts\\windows-env.ps1; Set-Location .\\core; cargo test --bin shadowcore dnscrypt:: -- --test-threads=1"`
++  `powershell -NoProfile -ExecutionPolicy Bypass -Command ". .\\core\\scripts\\windows-env.ps1; Set-Location .\\core; cargo test --bin shadowcore dns_tunnel:: -- --test-threads=1"`
 +
-+  Result: **12 passed, 0 failed, 1 ignored; exit 0**. Passing tests cover stamp rejection/roundtrip, certificate installation and rollback, certificate expiration refresh, UDP and TCP live query paths, truncated UDP retry, UDP certificate timeout fallback, padding, and encryption gates. The ignored test is an explicit benchmark.
-+- Full single-threaded binary test run on the same fingerprint: **1606 passed, 0 failed, 189 ignored; exit 0**.
++  Result: **135 passed, 0 failed, 7 ignored; exit 0**. Passing tests cover cache and stale windows, query cancellation/timeouts, retry ticks, pool ordering, mDNS/syslib, resolver option bits, fake-IP and typed answers, probe rekeying, UDP-to-TCP fallback, proxy dispatch, DoQ/DoH3 upgrades, malformed DNS behavior, and resolver-level QUIC paths. Ignored tests are explicit external Go peer or benchmark legs.
++- Full single-threaded binary tests on the same fingerprint remain **1606 passed, 0 failed, 189 ignored; exit 0**.
 +
 +### Limits
 +
-+This approves the DNSCrypt package only. It does not approve external public-provider compatibility for every stamp property, performance parity, or the remaining protocol and routing packages.
++This approves the resolver state machine and dispatch package. It does not approve throughput/connection reuse parity (the performance leg remains pending), every public DNS peer, DNSCrypt/DoQ implementation itself (reviewed separately), or Tailscale.
 +
- review_id: R015
- task_id: A45
+ review_id: R016
+ task_id: A46
  decision: APPROVED
-@@ -684,3 +713,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
+@@ -714,3 +743,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
  
  
  
 +
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index 2da8264f67b85c40215d7fd9bbf25adb14b8527c..740e26d374e229e3870e253d4cf3ceb5f29898de 100644
+index 740e26d374e229e3870e253d4cf3ceb5f29898de..aa6b8d45d74e8b0dc6179a14262252420ac8c699 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -83,7 +83,7 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
- |    W1 验证证据（2026-09-22） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+@@ -84,8 +84,8 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
  |    W1 改动摘要（均含回归测试） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
  |    A45 自主包 — `DLWDoqSocket`（DoQ + DoH3） | **APPROVED R015** | coordination/REVIEW_FEEDBACK.md#R015
--|    A46 — `DLWDNSCryptSocket` clone (DNSCrypt) — WORKING checkpoint | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-+|    A46 自主包 — `DLWDNSCryptSocket`（DNSCrypt） | **APPROVED R016** | coordination/REVIEW_FEEDBACK.md#R016
- |    A47 — DLWDNSQuery/DLWDNSResult/DLWDNSContext resolver machine (decoded) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
- |    A47 tail — perf leg + portability (this turn) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+ |    A46 自主包 — `DLWDNSCryptSocket`（DNSCrypt） | **APPROVED R016** | coordination/REVIEW_FEEDBACK.md#R016
+-|    A47 — DLWDNSQuery/DLWDNSResult/DLWDNSContext resolver machine (decoded) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A47 tail — perf leg + portability (this turn) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
++|    A47 — DLWDNSQuery/DLWDNSResult/DLWDNSContext resolver machine | **APPROVED R017** | coordination/REVIEW_FEEDBACK.md#R017
++|    A47 tail — perf leg + portability | CLAIMED / performance evidence pending W4
  |    A48 — `DLWDNSIPv6Probe` + `updateIPv6Preference` (IPv6 probe machine) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-@@ -152,3 +152,4 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
+ |    A49 — dnsSockets pool (committed) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+ |    A49 perf leg | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+@@ -153,3 +153,4 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
  
  
  
