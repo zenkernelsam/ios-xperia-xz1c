@@ -1,21 +1,66 @@
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
+index 77b41480fd19fa3c180657cba2ec262d87400fcf..5747637e55b837cf736166d3aa426a26257b325e 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
++++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
+@@ -1,3 +1,35 @@
++review_id: R023
++task_id: A90-A94
++decision: APPROVED_WITH_LIMITS
++reviewed_branch: main
++reviewed_head: e312c2788f53f29f5583c68564b8f15d0cd4f3ad
++candidate_head: e312c2788f53f29f5583c68564b8f15d0cd4f3ad
++reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
++candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
++reviewed_state: current main; source stable during review
++
++## R023 — A90–A94 VLESS Vision and TCP TLS feature cluster approved with explicit limits
++
++The functional A90–A94 cluster is accepted against the reviewed PacketTunnel contracts. This is not an approval of unsupported TLS surfaces, QUIC parity, or W4 performance.
++
++### Evidence
++
++- IDA contains `GCDXTLSParser` (`0x100233d14` and its read/write padding state machine), `_VLESS_STREAM_enable_vision` (`0x1004cc290`), `-[DLWServerFragment parseFragment:]` (`0x10005e320`), `GCDSSLFragment` (`0x100236670`), the shared `GCDSSLSessionCache` family (`0x1002321a4` through `0x100233330`), and pin parsing/verification (`0x100068e4c`, `0x100125b28`, `_OpenSSLSetPinSHA256` `0x1002306c4`, `_OpenSSLCertVerifyPinSHA256` `0x100232008`).
++- `core/src/xtls.rs` implements the VLESS Vision frame/padding/tracker state machine and direct-in/out transition behavior. The configuration and VLESS/VMess routing paths carry the `xtls`/`flow` mode, and the recorded Xray 26.3.27 Vision loopback leg exchanged markers in both directions.
++- `core/src/tls.rs` implements `off`/`nosni` peer-name suppression while retaining chain verification, the shared lowercased-name session cache, the PacketTunnel-compatible fragment grammar and type-2 record rewriting, and 32-byte certificate pin parsing/chain matching. Pin and insecure precedence are explicit in the connection builder.
++
++### Commands and results
++
++- `cargo test --bin shadowcore xtls:: -- --test-threads=1` → **7 passed, 0 failed; exit 0** (recorded package result).
++- `cargo test --bin shadowcore fragment:: -- --test-threads=1` → **7 passed, 0 failed; exit 0** (recorded package result).
++- `cargo test --bin shadowcore tls:: -- --test-threads=1` → current run passed with no failures; the package record contains **24 passed, 0 failed** for A91–A94-specific tests, with the broader filter also exercising 37 TLS-related tests.
++- `cargo fmt --check` was clean in the delivery record.
++
++### Limits and follow-up
++
++- `tlsProfile`/fingerprint ClientHello impersonation, ECH, and REALITY require lower-level ClientHello controls that the current rustls path does not expose; they remain explicit gaps.
++- The reviewed A91 behavior is the generic TCP TLS/OpenSSL path. QUIC, XHTTP-specific `downloadServerName`, DNS tunnel TLS settings, and MASQUE-specific mappings are separate surfaces.
++- Session resumption and pin verification were functionally tested; handshake reuse rate, allocations, lock contention, CPU/RSS, and binary size remain W4 work.
+ review_id: R022
+ task_id: A84-A88
+ decision: APPROVED
+@@ -897,3 +929,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
+ 
+ 
+ 
++
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index a811c6ce35d8404ffac88e4062c61f8018a55606..58f751fd34d708a60808c2cc9ce5e683fd730ea3 100644
+index 58f751fd34d708a60808c2cc9ce5e683fd730ea3..ce097c980bd0d80693ce8730fb2f5f2a40edec15 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -133,11 +133,11 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
- |    A81 — LwipRouteManager unrouted arm (commit f26a75e8) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
- |    A82 — SideStore compatibility bounce (commit 2dcdff58) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
- |    A83 — Tailscale data plane / demux claim (commit 9dd21899) | **FINDING R013-F01 (P1): data plane absent; demux only** | coordination/REVIEW_FEEDBACK.md#R013
--|    A84 — UDPSocketRelayEnabled arm + maxClients unset semantics (commit 9186a453) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A85 — `packetWithHeader:` reply-path header inheritance + STUN packet patch (commit d7b9019d) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A86 — `DLWUdpSocket` death semantics + `pendingPackets` (commit 8314dab5) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A87 — L3 connect-timeout clamp (DLWChainSocket.connectToAddress:server:withTimeout:) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A88 — DLWChainServer global chain proxy (HTTP CONNECT + SOCKS5) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-+|    A84 — UDPSocketRelayEnabled arm + maxClients unset semantics (commit 9186a453) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
-+|    A85 — `packetWithHeader:` reply-path header inheritance + STUN packet patch (commit d7b9019d) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
-+|    A86 — `DLWUdpSocket` death semantics + `pendingPackets` (commit 8314dab5) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
-+|    A87 — L3 connect-timeout clamp (DLWChainSocket.connectToAddress:server:withTimeout:) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
-+|    A88 — DLWChainServer global chain proxy (HTTP CONNECT + SOCKS5) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
- |    A90 — VLESS XTLS Vision (`xtls` int + `flow` + `GCDXTLSParser`/`VLESS_VISION` port) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
- |    A91 — `sni=off|nosni` → `SSLPeerNameOff` arm (generic TCP TLS) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
- |    A92 — TLS record fragmentation (`fragment=` → `GCDSSLFragment` type 2) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+@@ -138,11 +138,11 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
+ |    A86 — `DLWUdpSocket` death semantics + `pendingPackets` (commit 8314dab5) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
+ |    A87 — L3 connect-timeout clamp (DLWChainSocket.connectToAddress:server:withTimeout:) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
+ |    A88 — DLWChainServer global chain proxy (HTTP CONNECT + SOCKS5) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
+-|    A90 — VLESS XTLS Vision (`xtls` int + `flow` + `GCDXTLSParser`/`VLESS_VISION` port) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A91 — `sni=off|nosni` → `SSLPeerNameOff` arm (generic TCP TLS) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A92 — TLS record fragmentation (`fragment=` → `GCDSSLFragment` type 2) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A93 — TLS session resumption (GCDSSLSessionCache / UseSessionReused) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A94 — TLS certificate pin (GCDAsyncSocketSSLPinSHA256 / hpkp) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
++|    A90 — VLESS XTLS Vision (`xtls` int + `flow` + `GCDXTLSParser`/`VLESS_VISION` port) | **APPROVED R023** | coordination/DEVIN_STATUS.md |
++|    A91 — `sni=off|nosni` → `SSLPeerNameOff` arm (generic TCP TLS) | **APPROVED R023** | coordination/DEVIN_STATUS.md |
++|    A92 — TLS record fragmentation (`fragment=` → `GCDSSLFragment` type 2) | **APPROVED R023** | coordination/DEVIN_STATUS.md |
++|    A93 — TLS session resumption (GCDSSLSessionCache / UseSessionReused) | **APPROVED R023** | coordination/DEVIN_STATUS.md |
++|    A94 — TLS certificate pin (GCDAsyncSocketSSLPinSHA256 / hpkp) | **APPROVED R023** | coordination/DEVIN_STATUS.md |
+ 
+ ## Current audit debt
+ 

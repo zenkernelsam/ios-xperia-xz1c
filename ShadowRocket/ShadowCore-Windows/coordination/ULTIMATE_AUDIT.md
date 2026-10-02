@@ -138,11 +138,11 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
 |    A86 — `DLWUdpSocket` death semantics + `pendingPackets` (commit 8314dab5) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
 |    A87 — L3 connect-timeout clamp (DLWChainSocket.connectToAddress:server:withTimeout:) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
 |    A88 — DLWChainServer global chain proxy (HTTP CONNECT + SOCKS5) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
-|    A90 — VLESS XTLS Vision (`xtls` int + `flow` + `GCDXTLSParser`/`VLESS_VISION` port) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A91 — `sni=off|nosni` → `SSLPeerNameOff` arm (generic TCP TLS) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A92 — TLS record fragmentation (`fragment=` → `GCDSSLFragment` type 2) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A93 — TLS session resumption (GCDSSLSessionCache / UseSessionReused) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A94 — TLS certificate pin (GCDAsyncSocketSSLPinSHA256 / hpkp) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+|    A90 — VLESS XTLS Vision (`xtls` int + `flow` + `GCDXTLSParser`/`VLESS_VISION` port) | **APPROVED R023** | coordination/DEVIN_STATUS.md |
+|    A91 — `sni=off|nosni` → `SSLPeerNameOff` arm (generic TCP TLS) | **APPROVED R023** | coordination/DEVIN_STATUS.md |
+|    A92 — TLS record fragmentation (`fragment=` → `GCDSSLFragment` type 2) | **APPROVED R023** | coordination/DEVIN_STATUS.md |
+|    A93 — TLS session resumption (GCDSSLSessionCache / UseSessionReused) | **APPROVED R023** | coordination/DEVIN_STATUS.md |
+|    A94 — TLS certificate pin (GCDAsyncSocketSSLPinSHA256 / hpkp) | **APPROVED R023** | coordination/DEVIN_STATUS.md |
 
 ## Current audit debt
 

@@ -1,3 +1,35 @@
+review_id: R023
+task_id: A90-A94
+decision: APPROVED_WITH_LIMITS
+reviewed_branch: main
+reviewed_head: e312c2788f53f29f5583c68564b8f15d0cd4f3ad
+candidate_head: e312c2788f53f29f5583c68564b8f15d0cd4f3ad
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during review
+
+## R023 — A90–A94 VLESS Vision and TCP TLS feature cluster approved with explicit limits
+
+The functional A90–A94 cluster is accepted against the reviewed PacketTunnel contracts. This is not an approval of unsupported TLS surfaces, QUIC parity, or W4 performance.
+
+### Evidence
+
+- IDA contains `GCDXTLSParser` (`0x100233d14` and its read/write padding state machine), `_VLESS_STREAM_enable_vision` (`0x1004cc290`), `-[DLWServerFragment parseFragment:]` (`0x10005e320`), `GCDSSLFragment` (`0x100236670`), the shared `GCDSSLSessionCache` family (`0x1002321a4` through `0x100233330`), and pin parsing/verification (`0x100068e4c`, `0x100125b28`, `_OpenSSLSetPinSHA256` `0x1002306c4`, `_OpenSSLCertVerifyPinSHA256` `0x100232008`).
+- `core/src/xtls.rs` implements the VLESS Vision frame/padding/tracker state machine and direct-in/out transition behavior. The configuration and VLESS/VMess routing paths carry the `xtls`/`flow` mode, and the recorded Xray 26.3.27 Vision loopback leg exchanged markers in both directions.
+- `core/src/tls.rs` implements `off`/`nosni` peer-name suppression while retaining chain verification, the shared lowercased-name session cache, the PacketTunnel-compatible fragment grammar and type-2 record rewriting, and 32-byte certificate pin parsing/chain matching. Pin and insecure precedence are explicit in the connection builder.
+
+### Commands and results
+
+- `cargo test --bin shadowcore xtls:: -- --test-threads=1` → **7 passed, 0 failed; exit 0** (recorded package result).
+- `cargo test --bin shadowcore fragment:: -- --test-threads=1` → **7 passed, 0 failed; exit 0** (recorded package result).
+- `cargo test --bin shadowcore tls:: -- --test-threads=1` → current run passed with no failures; the package record contains **24 passed, 0 failed** for A91–A94-specific tests, with the broader filter also exercising 37 TLS-related tests.
+- `cargo fmt --check` was clean in the delivery record.
+
+### Limits and follow-up
+
+- `tlsProfile`/fingerprint ClientHello impersonation, ECH, and REALITY require lower-level ClientHello controls that the current rustls path does not expose; they remain explicit gaps.
+- The reviewed A91 behavior is the generic TCP TLS/OpenSSL path. QUIC, XHTTP-specific `downloadServerName`, DNS tunnel TLS settings, and MASQUE-specific mappings are separate surfaces.
+- Session resumption and pin verification were functionally tested; handshake reuse rate, allocations, lock contention, CPU/RSS, and binary size remain W4 work.
 review_id: R022
 task_id: A84-A88
 decision: APPROVED
@@ -886,6 +918,7 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
 - R001：目录隔离后的起点复核，继承 R000 findings。
 - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+
 
 
 
