@@ -53,75 +53,112 @@ const DEFAULT_SCHEME: &str = "stop=8\n0=30-30\n1=100-400\n2=400-500,c,500-1000,c
 /// clone reports the build the reference binary shipped with.
 const CLIENT_BUILD: &str = "2512";
 
-/// `parseRawScheme:` — `stop=N` plus `index=lo-hi,c,...` lines. `c`
-/// entries parse as `-1` (the carry sentinel `0xFFFFFFFF`).
+/// `parseRawScheme:` — lines split on `\n`, each kept only when it has
+/// exactly two `=` components; the dictionary holds the raw strings with
+/// last write winning, so padded or non-canonical keys never satisfy the
+/// `"%u"` lookup. `updateSchemeWithString:` then requires a `stop` key.
+/// `c` entries parse as `-1` (the carry sentinel `0xFFFFFFFF`).
 struct Padding {
-    /// `stop` — packets past this count skip the record shaping.
-    stop: u64,
-    /// Packet index -> the entries rolled for its records.
-    sizes: std::collections::BTreeMap<u64, Vec<(i64, i64)>>,
+    /// `stop` — `-[NSString intValue]` reinterpreted into the u32 `_stop`
+    /// ivar: packets past this count skip the record shaping.
+    stop: u32,
+    /// The scheme dictionary verbatim — lookup keys are `format!("{idx}")`.
+    scheme: Vec<(String, String)>,
     /// `rawScheme` — the exact text the settings md5 hashes.
     raw: String,
 }
 
+/// `-[NSString longLongValue]`/`intValue`: leading ASCII whitespace, one
+/// optional sign, digits; anything else is 0 and a trailing '-' splits
+/// early. Saturates at i64.
+fn long_long(s: &str) -> i64 {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+        i += 1;
+    }
+    let neg = if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        let n = b[i] == b'-';
+        i += 1;
+        n
+    } else {
+        false
+    };
+    let mut v: i64 = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        v = v.saturating_mul(10).saturating_add((b[i] - b'0') as i64);
+        i += 1;
+    }
+    if neg {
+        -v
+    } else {
+        v
+    }
+}
+
 impl Padding {
     fn parse(raw: &str) -> Option<Padding> {
-        let mut stop = None;
-        let mut sizes = std::collections::BTreeMap::new();
+        let mut scheme: Vec<(String, String)> = Vec::new();
         for line in raw.split('\n') {
-            let line = line.trim();
-            if line.is_empty() {
+            let parts: Vec<&str> = line.split('=').collect();
+            if parts.len() != 2 {
                 continue;
             }
-            let (k, v) = line.split_once('=')?;
-            if k == "stop" {
-                stop = v.trim().parse::<u64>().ok();
-            } else if let Ok(idx) = k.trim().parse::<u64>() {
-                let mut entries = Vec::new();
-                for part in v.split(',') {
-                    let part = part.trim();
-                    if part == "c" {
-                        entries.push((-1, -1));
-                        continue;
-                    }
-                    let (lo, hi) = part.split_once('-')?;
-                    entries.push((lo.trim().parse().ok()?, hi.trim().parse().ok()?));
-                }
-                sizes.insert(idx, entries);
-            }
+            // NSMutableDictionary semantics: a repeat key overwrites.
+            scheme.retain(|(k, _)| k != parts[0]);
+            scheme.push((parts[0].to_string(), parts[1].to_string()));
         }
+        let stop = scheme
+            .iter()
+            .find(|(k, _)| k == "stop")
+            .map(|(_, v)| long_long(v) as i32 as u32)?;
         Some(Padding {
-            stop: stop?,
-            sizes,
+            stop,
+            scheme,
             raw: raw.to_string(),
         })
     }
 
-    /// `generateRecordPayloadSizesForPacket:` — each `lo-hi` rolls
-    /// `lo..hi` inclusive (`arc4random_uniform(hi-lo)+lo`, `lo` when the
-    /// range inverts); `c` yields the `-1` sentinel.
+    /// `generateRecordPayloadSizesForPacket:` — the value at key `"%u"` is
+    /// split on `,`; a token split on `-` must yield exactly two parts
+    /// (`longLongValue` each) or equal `c` verbatim, else it is skipped —
+    /// never fatal. `min(A,B) < 1` drops the entry; `hi <= lo` answers
+    /// `min`, else `arc4random_uniform(hi-lo) + lo` — `[lo, hi)`.
     fn roll(&self, packet: u64) -> Vec<i64> {
-        let Some(entries) = self.sizes.get(&packet) else {
+        let Some((_, spec)) = self.scheme.iter().find(|(k, _)| k == &packet.to_string()) else {
             return Vec::new();
         };
-        entries
-            .iter()
-            .filter_map(|&(lo, hi)| {
-                if lo < 0 {
+        spec.split(',')
+            .filter_map(|part| {
+                let fields: Vec<&str> = part.split('-').collect();
+                let (lo, hi) = if fields.len() == 2 {
+                    (long_long(fields[0]), long_long(fields[1]))
+                } else if part == "c" {
                     return Some(-1);
-                }
+                } else {
+                    return None;
+                };
                 let min = lo.min(hi);
                 if min < 1 {
                     // Entries whose smaller bound is below 1 are skipped
                     // in the original (`v20 >= 1` gate).
                     return None;
                 }
-                // `hi <= lo` answers `min`; otherwise
-                // `arc4random_uniform(hi - lo) + lo` — `lo..hi-1`.
                 Some(if hi <= lo {
                     min
                 } else {
-                    lo + (getrandom::u32().unwrap_or(0) as i64) % (hi - lo)
+                    // `arc4random_uniform` is rejection-sampled — redraw on
+                    // `v >= u64::MAX/n*n` so the roll stays unbiased.
+                    let span = (hi - lo) as u64;
+                    let cap = u64::MAX / span * span;
+                    loop {
+                        let mut b = [0u8; 8];
+                        getrandom::fill(&mut b).expect("getrandom");
+                        let v = u64::from_le_bytes(b);
+                        if v < cap {
+                            break lo + (v % span) as i64;
+                        }
+                    }
                 })
             })
             .collect()
@@ -204,7 +241,7 @@ impl Session {
     /// fill shortfalls) — then drain what the socket takes.
     fn write_frame(&mut self, frame: &[u8]) -> io::Result<()> {
         self.packet += 1;
-        let roll = if self.packet < self.padding.stop {
+        let roll = if self.packet < self.padding.stop as u64 {
             self.padding.roll(self.packet)
         } else {
             Vec::new()
@@ -877,6 +914,44 @@ mod tests {
         assert!(p.roll(9).is_empty());
         // A scheme without `stop=` is refused wholesale.
         assert!(Padding::parse("0=1-1\n1=2-2").is_none());
+    }
+
+    /// `parseRawScheme:` keeps only lines with exactly two `=` parts and
+    /// stores the keys verbatim — a padded or non-canonical key never
+    /// satisfies the `"%u"` lookup, and `stop ` is not `stop`.
+    #[test]
+    fn the_scheme_dictionary_is_verbatim() {
+        // " stop=8" stores " stop" — the stop lookup misses, scheme dies.
+        assert!(Padding::parse(" stop=8\n0=30-30").is_none());
+        // "0 =30-30" stores "0 " — packet 0 is never shaped.
+        let p = Padding::parse("stop=8\n0 =30-30\n1=40-40").unwrap();
+        assert!(p.roll(0).is_empty());
+        assert_eq!(p.roll(1), vec![40]);
+        // "007" never matches %u=7; a duplicated key keeps the last value.
+        let p = Padding::parse("stop=8\n007=30-30\n1=40-40\n1=50-50").unwrap();
+        assert!(p.roll(7).is_empty());
+        assert_eq!(p.roll(1), vec![50]);
+        // "a=b=c" lines are not two parts — ignored, not fatal.
+        let p = Padding::parse("stop=8\njunk=a=b\n0=30-30").unwrap();
+        assert_eq!(p.roll(0), vec![30]);
+    }
+
+    /// `generateRecordPayloadSizesForPacket:` — a token that is not
+    /// exactly two `-` parts and is not verbatim "c" is skipped, not
+    /// fatal; `stop=0` still parses and simply never shapes.
+    #[test]
+    fn malformed_tokens_skip_and_stop_zero_is_valid() {
+        let p = Padding::parse("stop=8\n0=30-30,bad,7-8-9, c").unwrap();
+        let r = p.roll(0);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0], 30);
+        let p = Padding::parse("stop=0\n0=30-30").unwrap();
+        assert_eq!(p.stop, 0);
+        // `intValue` leniency: "8junk" is 8; "junk" is 0.
+        let p = Padding::parse("stop=8junk\n0=30-30").unwrap();
+        assert_eq!(p.stop, 8);
+        let p = Padding::parse("stop=junk\n0=30-30").unwrap();
+        assert_eq!(p.stop, 0);
     }
 
     /// `updateSchemeWithString:` publishes
