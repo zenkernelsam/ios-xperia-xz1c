@@ -8,6 +8,28 @@ reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090c
 candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 reviewed_state: source stable before and after review; candidate_matches=true
 
+## R043 — bounded performance-path fidelity review
+
+review_id: R043
+task_id: performance-path-fidelity
+decision: APPROVED_WITH_LIMITS
+reviewed_branch: main
+reviewed_head: 070616bed5211712c55aac3b0d5cc4837c13d5a5
+candidate_head: 070616bed5211712c55aac3b0d5cc4837c13d5a5
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during this bounded static/IDA review
+
+### Evidence
+
+- Windows `core/src/inbound/mod.rs` response pump has an explicit unarmed fast path that calls `client.write_all(&buf[..n])` directly. It does not first create a `Vec` or copy the received slice; rewrite-enabled arms remain separate and may materialize transformed message data.
+- PacketTunnel `-[DLWProxyStream socket:didReadData:withTag:]` at `0x100196140` was decompiled. Its `-11`/`-16`/pipeline arms dispatch based on flags and tags, parse or append pending data only when required, and route ordinary data through the local processing path. This supports the Windows separation between direct write-through and rewrite/pipeline handling.
+- PacketTunnel string/xref search finds `nodelay` and `acknodelay` configuration fields but no `TCP_NODELAY` setter symbol or string. The Windows late commit `92de6eee` removes production TCP_NODELAY calls, matching the observable binary surface.
+
+### Decision and limits
+
+The bounded source-shape and behavior claims are accepted. This does **not** approve the user’s requested performance equivalence: no CPU/RSS/throughput/latency result was produced here, and the static counts in `audit_hotpath_counts.json` still show many other allocation/lock/flush sites. W4 must measure direct, SOCKS5, SS, TLS/QUIC and concurrency cells with raw samples before any “少内存/少锁/少复制/小钢炮” claim.
+
 ## R042 — post-R011 source commits exceed the numbered package ledger
 
 review_id: R042

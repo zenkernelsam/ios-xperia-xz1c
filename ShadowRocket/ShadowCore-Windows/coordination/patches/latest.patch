@@ -1,63 +1,59 @@
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 66c1be21618d5f2f5f33efa6bf90dd43754a8073..95c32d2e9154b48f723a64fddb8c42fe605ea0ae 100644
+index 95c32d2e9154b48f723a64fddb8c42fe605ea0ae..4a88d4a95c5a6fc96f0d8822111a64e8f6beadd1 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 @@ -8,6 +8,28 @@ reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090c
  candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
  reviewed_state: source stable before and after review; candidate_matches=true
  
-+## R042 — post-R011 source commits exceed the numbered package ledger
++## R043 — bounded performance-path fidelity review
 +
-+review_id: R042
-+task_id: post-R011-commit-inventory
-+decision: CHANGES_REQUESTED
++review_id: R043
++task_id: performance-path-fidelity
++decision: APPROVED_WITH_LIMITS
 +reviewed_branch: main
-+reviewed_head: cfa737bbf5c71db30f657247ca765c3b5485bc0a
-+candidate_head: cfa737bbf5c71db30f657247ca765c3b5485bc0a
++reviewed_head: 070616bed5211712c55aac3b0d5cc4837c13d5a5
++candidate_head: 070616bed5211712c55aac3b0d5cc4837c13d5a5
 +reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
-+reviewed_state: current main; source stable during this bounded inventory review
++reviewed_state: current main; source stable during this bounded static/IDA review
 +
-+### R042-F01 · P1 · substantial late source work is not mapped to package/review scope
++### Evidence
 +
-+**Evidence:** `core/artifacts/late_commit_inventory.txt` records **156 non-merge commits** from 2026-09-30 through 2026-10-02. The list includes source changes for SS2022/+114/+117, ECH and ALPN, socket lifecycle and connect deadlines, policy feedback, HTTP/inbound rewrite and zero-copy relay paths, AnyTLS/VLESS-ENC, QUIC/UDP interop, KCP/Sudoku/UoT, and W3/W4 harness work. The formal package table and review headings do not provide a one-to-one disposition for this late commit set; several entries have only status notes or are outside any A-number heading.
++- Windows `core/src/inbound/mod.rs` response pump has an explicit unarmed fast path that calls `client.write_all(&buf[..n])` directly. It does not first create a `Vec` or copy the received slice; rewrite-enabled arms remain separate and may materialize transformed message data.
++- PacketTunnel `-[DLWProxyStream socket:didReadData:withTag:]` at `0x100196140` was decompiled. Its `-11`/`-16`/pipeline arms dispatch based on flags and tags, parse or append pending data only when required, and route ordinary data through the local processing path. This supports the Windows separation between direct write-through and rewrite/pipeline handling.
++- PacketTunnel string/xref search finds `nodelay` and `acknodelay` configuration fields but no `TCP_NODELAY` setter symbol or string. The Windows late commit `92de6eee` removes production TCP_NODELAY calls, matching the observable binary surface.
 +
-+**Impact:** passing reviews for earlier packages cannot be assumed to cover later source changes. The requested “all later SWE-2 work audited” claim remains unproven even where the code has tests or IDA notes. The late commits also contain the performance-critical paths that matter to the user (copy avoidance, socket scheduling, lock/flush behavior), so a functional package table alone is insufficient.
++### Decision and limits
 +
-+**Required next step:** create a commit-to-scope map for every late commit: package ID or explicit cross-cutting scope, source files, PacketTunnel/IDA evidence, tests, performance relevance, and review ID. Group commits only when the grouping has a stated invariant and shared evidence. Keep W4 performance claims separate from functional approvals.
++The bounded source-shape and behavior claims are accepted. This does **not** approve the user’s requested performance equivalence: no CPU/RSS/throughput/latency result was produced here, and the static counts in `audit_hotpath_counts.json` still show many other allocation/lock/flush sites. W4 must measure direct, SOCKS5, SS, TLS/QUIC and concurrency cells with raw samples before any “少内存/少锁/少复制/小钢炮” claim.
 +
-+**Artifact:** `core/artifacts/late_commit_inventory.txt` is the reproducible starting list generated from `git log --all --no-merges --since 2026-09-30 --until 2026-10-02`.
-+
- ## R041 — A131–A140 late fidelity and interop evidence
+ ## R042 — post-R011 source commits exceed the numbered package ledger
  
- review_id: R041
+ review_id: R042
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index f3d949e9c22755c3bb2f51f6b59e305af449bf18..d691d33b03807868319c685550940597065ff4d1 100644
+index d691d33b03807868319c685550940597065ff4d1..f163e068c52db3a6c5cb2faa92c063640ee79e66 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 @@ -5,8 +5,8 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
  
  ## Current audit checkpoint (2026-10-02)
  
--- Current `main`: `8f6a356becdcba32292bc78daddf20b63650f06d` after the R041 A131–A140 checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
--- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01), and **R038** (later package inventory, CHANGES_REQUESTED: R038-F01), and **R039** (A127/A139, APPROVED_WITH_LIMITS), and **R040** (A95/A96 approved with limits; A97/A107–A109 inventory finding), and **R041** (A131–A140 bounded evidence; A131/A134/A137/A138 disposition finding).
-+- Current `main`: `cfa737bbf5c71db30f657247ca765c3b5485bc0a` after the R042 late-commit inventory checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
-+- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01), and **R038** (later package inventory, CHANGES_REQUESTED: R038-F01), and **R039** (A127/A139, APPROVED_WITH_LIMITS), and **R040** (A95/A96 approved with limits; A97/A107–A109 inventory finding), and **R041** (A131–A140 bounded evidence; A131/A134/A137/A138 disposition finding), and **R042** (late commit inventory, CHANGES_REQUESTED: R042-F01).
+-- Current `main`: `cfa737bbf5c71db30f657247ca765c3b5485bc0a` after the R042 late-commit inventory checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
+-- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01), and **R038** (later package inventory, CHANGES_REQUESTED: R038-F01), and **R039** (A127/A139, APPROVED_WITH_LIMITS), and **R040** (A95/A96 approved with limits; A97/A107–A109 inventory finding), and **R041** (A131–A140 bounded evidence; A131/A134/A137/A138 disposition finding), and **R042** (late commit inventory, CHANGES_REQUESTED: R042-F01).
++- Current `main`: `070616bed5211712c55aac3b0d5cc4837c13d5a5` after the R043 performance-path checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
++- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01), and **R038** (later package inventory, CHANGES_REQUESTED: R038-F01), and **R039** (A127/A139, APPROVED_WITH_LIMITS), and **R040** (A95/A96 approved with limits; A97/A107–A109 inventory finding), and **R041** (A131–A140 bounded evidence; A131/A134/A137/A138 disposition finding), and **R042** (late commit inventory, CHANGES_REQUESTED: R042-F01), and **R043** (bounded performance-path fidelity, APPROVED_WITH_LIMITS).
  - A83 Tailscale remains **FINDING R013-F01 (P1)**; the implementation evidence is a demux/recognition path, not a real Tailscale control/data plane.
  - W4-001 remains **CHANGES_REQUESTED (R037-F01)**. A partial `core/artifacts/w4-b0/b0-run.log` exists, but no candidate has delivered the required fixed Windows matrix, seven-run raw JSON/CSV, RSS/CPU/handles/connections, hotspot evidence, or size/dependency report. Existing A44/A43e/SSR/resolver loopback numbers are component measurements and do not satisfy W4.
  - Inventory gaps: A55 remains open under R036-F01, and the formal table stops at A94 even though A127 and A139 implementation evidence is present. R038-F01 keeps A95–A139 open until every later number has an explicit disposition and dedicated review scope.
-@@ -21,9 +21,13 @@ The first hot-path evidence requiring W4 measurement is: `core/src/cipher.rs` co
+@@ -21,6 +21,10 @@ The first hot-path evidence requiring W4 measurement is: `core/src/cipher.rs` co
  
  This pre-audit does not create a release decision and does not replace a fingerprinted W4 candidate.
  
-+### R042 late-commit note
++### R043 performance note
 +
-+`core/artifacts/late_commit_inventory.txt` contains 156 non-merge commits from September 30 through October 2, 2026. They include source and harness changes beyond the current numbered package rows; a commit-to-scope map is required before the ultimate audit can claim complete post-R011 coverage.
++The response-pump direct write-through path and removal of TCP_NODELAY have bounded PacketTunnel/IDA support, but they do not replace W4 measurements. Static source counts and the W4 matrix remain open.
 +
- ### R038 package boundary note
+ ### R042 late-commit note
  
--The formal inventory currently ends at A94. `DEVIN_STATUS.md` contains A127 follow-up work and `core/artifacts/fidelity/A139_lowsocket.md` exists. R039 now reviews those bounded surfaces; A97 and A107–A109 still lack independent package decisions; A95/A96 now have R040 bounded approvals. A98–A106 and A110–A126 still require a disposition table and dedicated reviews. R041 additionally keeps A131/A134/A138 package identity open and links A137 to R012.
-+The formal inventory currently ends at A94. `DEVIN_STATUS.md` contains A127 follow-up work and `core/artifacts/fidelity/A139_lowsocket.md` exists. R039 now reviews those bounded surfaces; A97 and A107–A109 still lack independent package decisions; A95/A96 now have R040 bounded approvals. A98–A106 and A110–A126 still require a disposition table and dedicated reviews. R041 additionally keeps A131/A134/A138 package identity open and links A137 to R012. R042 keeps the 156-commit late-source set open until every commit has a package or cross-cutting review scope.
- 
- ### R037 artifact note
- 
+ `core/artifacts/late_commit_inventory.txt` contains 156 non-merge commits from September 30 through October 2, 2026. They include source and harness changes beyond the current numbered package rows; a commit-to-scope map is required before the ultimate audit can claim complete post-R011 coverage.

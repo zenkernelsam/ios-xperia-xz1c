@@ -5,8 +5,8 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
 
 ## Current audit checkpoint (2026-10-02)
 
-- Current `main`: `cfa737bbf5c71db30f657247ca765c3b5485bc0a` after the R042 late-commit inventory checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
-- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01), and **R038** (later package inventory, CHANGES_REQUESTED: R038-F01), and **R039** (A127/A139, APPROVED_WITH_LIMITS), and **R040** (A95/A96 approved with limits; A97/A107–A109 inventory finding), and **R041** (A131–A140 bounded evidence; A131/A134/A137/A138 disposition finding), and **R042** (late commit inventory, CHANGES_REQUESTED: R042-F01).
+- Current `main`: `070616bed5211712c55aac3b0d5cc4837c13d5a5` after the R043 performance-path checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
+- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01), and **R038** (later package inventory, CHANGES_REQUESTED: R038-F01), and **R039** (A127/A139, APPROVED_WITH_LIMITS), and **R040** (A95/A96 approved with limits; A97/A107–A109 inventory finding), and **R041** (A131–A140 bounded evidence; A131/A134/A137/A138 disposition finding), and **R042** (late commit inventory, CHANGES_REQUESTED: R042-F01), and **R043** (bounded performance-path fidelity, APPROVED_WITH_LIMITS).
 - A83 Tailscale remains **FINDING R013-F01 (P1)**; the implementation evidence is a demux/recognition path, not a real Tailscale control/data plane.
 - W4-001 remains **CHANGES_REQUESTED (R037-F01)**. A partial `core/artifacts/w4-b0/b0-run.log` exists, but no candidate has delivered the required fixed Windows matrix, seven-run raw JSON/CSV, RSS/CPU/handles/connections, hotspot evidence, or size/dependency report. Existing A44/A43e/SSR/resolver loopback numbers are component measurements and do not satisfy W4.
 - Inventory gaps: A55 remains open under R036-F01, and the formal table stops at A94 even though A127 and A139 implementation evidence is present. R038-F01 keeps A95–A139 open until every later number has an explicit disposition and dedicated review scope.
@@ -20,6 +20,10 @@ The current source was scanned at the exact fingerprint above without changing b
 The first hot-path evidence requiring W4 measurement is: `core/src/cipher.rs` constructs owned buffers for AEAD seal/open paths; `core/src/tcp_sniff.rs` protects its wildcard-rule LRU with a `Mutex` and clones parsed HTTP fields during resolution; `core/src/udp_entry.rs` holds a mutex around fake-IP pool and shared statistics operations. PacketTunnel IDA confirms a bounded TCP read-cap contract at `-[DLWTcpTunnel maxReadLength]` (`0x1000BB054`) and a scheduler/stream model at `acceptTcp:error:` (`0x1000BA530`), but the available binary evidence does not establish equivalent allocation or lock costs for the Rust paths. W4 must measure these paths before any performance-equivalence claim.
 
 This pre-audit does not create a release decision and does not replace a fingerprinted W4 candidate.
+
+### R043 performance note
+
+The response-pump direct write-through path and removal of TCP_NODELAY have bounded PacketTunnel/IDA support, but they do not replace W4 measurements. Static source counts and the W4 matrix remain open.
 
 ### R042 late-commit note
 
