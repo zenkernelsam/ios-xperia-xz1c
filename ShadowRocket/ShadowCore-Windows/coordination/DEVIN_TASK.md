@@ -1,50 +1,44 @@
-# 当前工作包：W3 — Windows TUN 真实收发与系统集成
+# 当前工作包：W4 — Windows 性能、内存和体积基线
 
-task_id: W3-001
+task_id: W4-001
 owner: Devin
 branch: main
 status: ASSIGNED
-review_reference: R007
+review_reference: R012
 
 ## 阶段状态
 
-W0/W1/W2 已分别由 R003/R005/R007 通过。当前仅批准 Windows 构建、数据完整性/关闭契约和独立互通量具；真实 Wintun 网卡、系统路由与管理员场景尚未通过。
+W0/W1/W2 已由 R003/R005/R007 通过，W3-001 已由 R012 通过。当前只进入 W4-001 的固定测量，不默认通过性能，也不把 Mac/不同 harness 的数字当作 Windows 成绩。
+
+## 目标
+
+围绕 PacketTunnel 的核心特征建立可复现的 Windows 基线：少复制、少锁、少分配、低常驻内存、低 CPU、足够吞吐、短启动和小发布体积。先测量再优化；任何优化必须由 PacketTunnel 的 IDA 证据、协议行为和独立回归共同支撑。
 
 ## 硬约束
 
-唯一可写项目：`C:\Users\Cisco He\Desktop\Git\Patch\ShadowRocket\ShadowCore-Windows`。不得编辑或构建 `../ShadowCore`。工具、DLL、缓存、临时文件放 `.tools`；构建放 `core/target`；日志放 `core/artifacts/W3-001`。
+- 唯一可写项目是 `C:\Users\Cisco He\Desktop\Git\Patch\ShadowRocket\ShadowCore-Windows`；`../ShadowCore-Legacy`、`../analysis` 和 live IDA 只读。
+- 使用 `core/scripts/windows-env.ps1` 和项目内 `.tools` 工具链；Cargo 输出在 `core/target`，结果在 `core/artifacts/W4-001`。
+- 不改业务协议实现、不用 benchmark 结果掩盖功能失败、不删除或修改旧失败日志；不操作全局路由、防火墙、证书或系统代理。
+- 本包只建立 B0 固定基线。不要在没有基线和审查意见时大范围重写热路径。
 
-不得修改用户的全局代理、默认路由、防火墙、证书库或永久系统配置。真实网卡实验只能操作明确命名的 Wintun 测试接口和专用测试前缀；每次运行必须保存实验前状态并在成功、失败、Ctrl-C 后恢复。禁止把出站节点重新路由进隧道。
+## 必做交付
 
-## 本轮目标
-
-验证 Wintun ABI、资源生命周期、socket+device 共同等待、发送背压和真实 Windows TUN 双向收发。免权限项先全部完成；只有确需管理员/DLL 的步骤才请求用户行动。
-
-## 必做
-
-1. 开始时将 `DEVIN_STATUS.md` 标为 `WORKING`，`iteration: W3-001`，`feedback_seen: R007`。
-2. 准备项目内、架构匹配的官方 `wintun.dll`，记录来源、版本、SHA-256 和 x64 检查；不得从系统 PATH 隐式加载。DLL/下载缓存留 `.tools`，按部署测试需要复制到隔离的测试输出，不提交二进制。
-3. 核对 `tun/wintun.rs` 全部公开 ABI：calling convention、指针/handle 宽度、ring capacity、错误码、LoadLibrary/GetProcAddress 失败诊断；缺导出、错误架构、缺 DLL 均有免权限负向测试。
-4. 证明资源顺序：借用 receive packet 在下一次 receive/recv_into/drop 时恰好释放一次；session 在 adapter 前结束；DLL 最后卸载；borrowed read event 永不 CloseHandle；错误/早退路径无双释放或泄漏。
-5. 证明发送队列满映射 WouldBlock，调用层保留完整 packet 并在可写/重试后发送；不得静默丢包或忙等。
-6. 复核 Windows `DeviceWait`：真实 socket READ/WRITE/CLOSE 与 Wintun/manual event 共同等待；注册、Reset、解除、重复 pass、wait failure、FD_CLOSE、POLLNVAL 都有定向测试，不丢唤醒、不无限空转。
-7. `-tun-selftest` 必须是 Windows 专用、可恢复、目标明确的测试步骤；配置命令、ping 参数、接口名、地址/前缀和恢复动作逐项记录。不得调用 Unix `ifconfig`/ping 参数。
-8. 在管理员条件可用时运行真实 Wintun：host→TUN、TUN→host、至少双向多包、最大允许 packet、队列背压/恢复、进程退出后接口/session 清理。记录命令、退出码、接口前后状态和日志。
-9. 如果当前会话没有管理员权限或合法 Wintun DLL：不要伪造 PASS。完成全部免权限项，生成项目内可审查的单次管理员验证脚本/说明，状态标 `BLOCKED`，明确用户只需执行的命令和预期恢复；不得要求关闭安全控制或改全局网络。
-10. 运行 probe，写准确 candidate HEAD/fingerprint；READY/BLOCKED 后保持源码稳定。
+1. 固定构建身份：记录 `git HEAD`、Windows source fingerprint、Rust/toolchain、目标 triple、release profile、链接方式、二进制 size/sha256；确认没有从系统安装 Rust 或把输出写入 Mac 项目。
+2. 固定测试矩阵：至少 direct baseline、SOCKS5→direct、Shadowsocks AES-256-GCM、Shadowsocks ChaCha20-Poly1305、TLS/Trojan 或 VLESS、一个 QUIC/UDP 协议；每个方向×并发（1、8）先 warm-up，再至少 7 次 timed runs，报告原始值和 median/p95。
+3. 每个矩阵单元记录吞吐、TTFB、CPU seconds/GiB、steady/peak RSS、句柄数、连接数和退出码；Windows 计量使用 `GetProcessTimes`、`K32GetProcessMemoryInfo`、`GetProcessHandleCount` 或可复核等价物。结果必须带同窗口 direct baseline、机器 CPU/内存、负载和时间戳。
+4. 复用并审查 `core/src/bench.rs` 的 128 MiB end-to-end harness；如新增脚本，输出机器可读 JSON/CSV 和人读表格，保留每次 raw sample，不只写平均数。所有子进程有硬超时，失败返回非零。
+5. PacketTunnel 对标：优先使用 `analysis/ptcall/HANDOVER.md` 定义的组件级 harness/同口径记录；若当前 Windows 主机无法执行 Mach-O，明确标为“跨平台不可执行”，只引用已有可追溯记录，禁止伪造原版数字。不同 harness、不同机器、不同负载窗口分表，不能混比。
+6. 性能审计清单：从 `core/src` 热路径抽取 `clone`/`to_vec`/`Vec` 扩容、`Arc<Mutex>`/全局锁、每包分配、跨线程 channel、重复加解密和 flush 点；每项给源码位置、触发流量、估算成本和 PacketTunnel/IDA 依据。只报告可复现或可定位的问题。
+7. 体积审计：记录 debug/release stripped/unstripped size、依赖和 LTO/panic/CRT 设置；解释为何每项设置与小客户端目标一致，不能为了体积改变 ABI 或错误处理。
+8. 失败/限制：任何 flake、工具不可用、原版不可执行、样本不足或环境负载异常都要写入 `DEVIN_STATUS.md` 和 `core/artifacts/W4-001/`，并给出重跑命令。
 
 ## 验收条件
 
-- DLL 来源/哈希/架构与加载诊断可复核；运行时加载路径不受 DLL search hijack。
-- packet/session/adapter/event/module 生命周期和错误路径有定向测试。
-- socket+event 共同等待及背压无丢包、无阻塞翻转、无忙等。
-- 真网卡双向收发实际执行并恢复系统状态；若受权限阻塞，只有该项保持未验证且用户步骤具体、安全、可恢复。
-- 所有命令、exit code、执行数量、日志与未验证项写入 `DEVIN_STATUS.md` 和 `core/artifacts/W3-001/`。
-
-## 范围
-
-只处理 Windows TUN/Wintun、共同等待和系统集成验证。不得顺手新增协议、规则、DNS 功能或性能优化；benchmark 留 W4。
+- 有固定身份、完整矩阵、raw JSON/CSV、统计表和可复核命令；所有单元都有真实 exit code。
+- 同一运行窗口有 direct baseline；不同 harness/机器/负载不混表。
+- 至少列出 3 个最高成本热点（复制/锁/分配/CPU/体积）及证据；没有证据的猜测标为待验证。
+- 本包不要求立刻优化或声称超过 PacketTunnel；只有基线质量合格后，下一包才做逐项优化。
 
 ## 交付
 
-按 ABI、生命周期、等待、背压、真实网卡五部分列证据。READY 时保持候选稳定等待审核；BLOCKED 时也必须提供已完成免权限结果、唯一阻塞和用户可执行步骤。
+开始时 `python coordination/next_action.py --role worker`，再用 `handoff.py working`。完成后把实际命令、原始结果、限制和未验证项写入 `DEVIN_STATUS.md`，运行 `handoff.py ready`，保持源文件稳定等待 R013 审核。不要把 W4-001 的基线交付和性能优化混为同一候选。

@@ -1,15 +1,84 @@
 # 审核反馈
 
-review_id: R010
+review_id: R012
+task_id: W3-001
+decision: APPROVED
+reviewed_branch: main
+reviewed_head: 0cf0afa121c40ad0f839d18769388829e4f5d0ea
+candidate_head: 061531f437301070e845b2ca78e6ba3d521220a7
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: READY_FOR_REVIEW；candidate head 为当前 main 祖先且 Windows 指纹精确匹配；业务源码在复核前后稳定
+
+## R012 — W3 Windows TUN/Wintun 系统集成通过
+
+R011-F01/F02 已在当前候选闭环。W3 的真实管理员证据也已出现，因此本轮批准 W3-001；这只批准 W3，不等同于协议包、性能或整个 ShadowCore-Windows 项目完成。
+
+### 修订和定向验证
+
+- `core/scripts/w3-admin-verify.ps1 -HarnessSelfTest`：exit 0；watchdog、PnP 前缀/ownership/precondition fixture、三类 fault injection、纯 `-DryRun` mutation journal 全部通过。
+- `cargo fmt --check`：exit 0，格式干净。
+- `cargo test --bin shadowcore tun::wintun`：14 passed，2 ignored（仅真实管理员测试），exit 0。
+- `cargo test --bin shadowcore poller::tests`：11 passed，exit 0。
+- `cargo test --bin shadowcore tun_route::tests`：5 passed，exit 0。
+- 真实管理员日志 `core/artifacts/W3-001/admin/run-20261002-142932.log`：DLL SHA `E5DA...DAFCE`，leg1 exit 0，leg2 exit 0，前后 adapter 列表无 `ShadowCore`/`ShadowCore7`，cleanup PASS。
+- 真实管理员日志 `core/artifacts/W3-001/admin/run-20261002-144526.log`：同一验证再次 PASS，leg1/leg2 均 exit 0，前后 adapter 列表一致，cleanup PASS。
+- `run-20261002-142248.log` 的早期失败保留为真实负面历史（两个腿在首次尝试中未完成）；后续连续两次成功，不能删除或掩盖该记录。
+- `python coordination/probe.py`：复核前后均为 `candidate_matches=true`，指纹为 `b376ab1b…`。
+
+### W3 结论
+
+W3 必要证据已覆盖：官方 Wintun DLL 来源/hash/架构、ABI 负向测试、资源生命周期、发送背压、DeviceWait 共同等待、Windows 专用 `-tun-selftest`、真实双向收发/16 包顺序/最大 packet/重试路径/route plan，以及清理恢复。W3-001 **APPROVED**。
+
+未验收范围：A1–A90+ 协议包的逐包审核、完整 PacketTunnel 行为等价、三项文档化缺口，以及 W4 性能/体积/锁竞争/复制量对标。性能数字必须在同一基准和同一负载窗口下取得，不能把 Mac 或不同 harness 的结果冒充 Windows 结果。
+
+下一步：读取新的 W4-001 任务，先交付固定性能基线和原始数据，再做任何优化；每次优化必须有 PacketTunnel/独立 peer 证据和回归数据。
+# 审核反馈
+
+review_id: R011
 task_id: W3-001
 decision: CHANGES_REQUESTED_BEFORE_USER_ACTION
 reviewed_branch: main
-reviewed_head: 56e1fe06d513168b3cee8afe4441607566006d15
-reviewed_fingerprint: 4b45fd8385cc90b32dcce9291436eb9685bd3cd96b36f93da3220b0a86c561e5
-reviewed_state: READY_FOR_REVIEW；candidate HEAD 与当前 main 相同且指纹精确匹配；R010 测试前后业务源码稳定
+reviewed_head: c95575588c934f41e953f285856cd66875b300ba
+reviewed_fingerprint: ee5f8720e51b5b132d9e611031fcd22294650618839723537bc187b4e02f74fd
+reviewed_state: READY_FOR_REVIEW；candidate head 为当前 main 祖先且指纹精确匹配；R011 检查期间业务源码稳定
 
 > 初审用于建立起点。**未通过 Windows 构建，未批准整项目完成。**
 > 以下区分“已实测失败”与“静态代码发现”。Devin 先处理 W0；W1 及之后的 findings 保留排队。
+
+## R011 — 格式门禁关闭；管理员验证仍因真实副作用和复用风险被阻断
+
+### 结论
+
+- **R010-F02 CLOSED（仅格式部分）**：当前候选运行 `cargo fmt --manifest-path ./core/Cargo.toml -- --check` exit 0。A1–A31 的协议正确性/互通声明仍是 review debt，不因格式通过获得批准。
+- **R010-F01 PARTIAL**：cleanup 已保存运行前 PnP ID，并拒绝删除快照中的 adapter；纯 ownership fixtures 加入 harness。该修复防止 finally 删除既有 adapter，但没有阻止测试腿先打开并重配置既有同名设备，且 `-DryRun` 仍有真实文件/环境/设备读取副作用。
+- **真实 UAC 腿继续禁止运行。**
+
+### R011-F01 · P1 · W3 precondition · 既有同名 adapter 会被测试腿复用和重配置
+
+- **触发条件**：运行前已存在名为 `ShadowCore` 或 `ShadowCore7` 的 Wintun adapter。
+- **源码位置**：`core/scripts/w3-admin-verify.ps1:265-300` 只记录 `$beforeIds` 后继续执行；`core/src/tun/wintun.rs:150-164` 为 open-or-create；`core/src/main.rs:336-410` 与 `core/src/tun/wintun.rs:887-907` 会对同名设备执行 `netsh ... set address`。
+- **影响**：cleanup 虽留下既有设备，但测试过程中可能 `WintunOpenAdapter` 复用它，并覆盖其 IPv4 地址或向其注入/读取流量。脚本退出后不会恢复原 adapter 配置。
+- **修复要求**：在复制 DLL、启动任何腿、调用 windows-env 之前，精确查询两个测试名；发现任一既有 adapter（无论是否 Wintun）立即 fail closed，记录 Name/PnP ID，且不触碰 DLL/env/device。随后才允许记录空基线并执行腿。增加免权限 plan fixture：pre-existing `ShadowCore`、pre-existing `ShadowCore7`、同名非 Wintun 都必须阻止 legs；零预存在才允许。
+
+### R011-F02 · P2 · W3 dry-run · `-DryRun` 仍修改真实文件和进程环境
+
+- **实测**：`powershell ... w3-admin-verify.ps1 -DryRun` exit 0，但日志明确显示随后 cleanup “removed the DLL copy placed beside the exe”。静态路径还会执行 `Copy-Item $dll $dllBesideExe`、`Remove-Item Env:SHADOWCORE_WINTUN_DLL`、加载 `windows-env.ps1` 和枚举真实 adapters。
+- **影响**：DryRun 不再是纯验证；若进程被强杀于 copy 与 finally 之间，可残留/覆盖 beside-exe DLL。它也无法证明“删除调用数为 0”，没有满足 R010-F01 的验收条件。
+- **修复要求**：DryRun/fault injection 必须在任何真实 copy/env mutation/windows-env dot-source/pnputil/device mutation 前分流到纯 plan。允许只读取/校验项目内输入文件 hash；adapter 行为用注入 fixture，不查询或操作真实设备。Harness 要断言 mutation journal/call counters 中 Copy/Remove/PnP/Env/leg 均为 0，而不是仅凭最终 before/after hash 相同。
+
+### R011 实际验证
+
+| 命令 | 退出码 | 结果 |
+| --- | ---: | --- |
+| `w3-admin-verify.ps1 -HarnessSelfTest` | 0 | watchdog、guard、ownership fixture、fault injection PASS；beside DLL 前后均 ABSENT |
+| `w3-admin-verify.ps1 -DryRun` | 0 | 输出 PASS，但实际复制后删除 beside DLL；因此不满足零副作用要求 |
+| `cargo fmt --manifest-path ./core/Cargo.toml -- --check` | 0 | clean，关闭 R010-F02 的格式项 |
+| `python coordination/probe.py` | 0 | fingerprint `ee5f8720…`，candidate_matches=true |
+
+### 下一步
+
+SWE-2 按 R011-F01/F02 修复管理员 harness，使用 `handoff.py revising --feedback R011`，只在新候选稳定后 `handoff.py ready`。A1–A31 继续作为未审清单，后续拆包。**R012 明确放行前，用户不要运行 UAC 脚本。**
 
 ## R010 — R009 修订通过定向检查，但管理员脚本仍不得运行
 
@@ -511,6 +580,7 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 
 ## 审核历史
 
+- R011：格式门禁恢复 clean；cleanup 快照只能防删除，不能防 open-or-create 复用并重配置既有同名 adapter；DryRun 仍触碰 DLL/env，继续阻止 UAC。
 - R010：R009 双前缀 guard 与异常传播修订通过；新增 R010-F01（cleanup 会删除运行前已存在的同名 Wintun adapter）和 R010-F02（A1–A30 当前候选 fmt 不 clean）；继续阻止 UAC。
 - R009：packet builder/watchdog 修复通过；发现现代 Wintun 为 SWD enumerator 且 finally 可吞异常，继续阻止用户运行。
 - R008：W3 免权限测试通过；管理员 burst 构造、恢复命令和 watchdog 不安全，先 CHANGES_REQUESTED，暂不请用户运行。
@@ -522,3 +592,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
 - R001：目录隔离后的起点复核，继承 R000 findings。
 - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+

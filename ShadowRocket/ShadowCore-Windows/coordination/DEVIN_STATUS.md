@@ -2,8 +2,8 @@
 
 status: READY_FOR_REVIEW
 iteration: W3-001
-candidate_head: ce799b2e9c1e5428ace051f7891f76be61932903
-candidate_fingerprint: 24755018cf605319b0686def74a0a5e9c40e469ddc0576e707e538fc03708c6c
+candidate_head: 061531f437301070e845b2ca78e6ba3d521220a7
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 feedback_seen: R011
 updated_at: 2026-10-02
 
