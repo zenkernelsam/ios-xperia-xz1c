@@ -42,3 +42,16 @@ W0/W1/W2 已由 R003/R005/R007 通过，W3-001 已由 R012 通过。当前只进
 ## 交付
 
 开始时 `python coordination/next_action.py --role worker`，再用 `handoff.py working`。完成后把实际命令、原始结果、限制和未验证项写入 `DEVIN_STATUS.md`，运行 `handoff.py ready`，保持源文件稳定等待 R013 审核。不要把 W4-001 的基线交付和性能优化混为同一候选。
+
+## Codex audit handoff after R035 (2026-10-02)
+
+Before submitting the W4-001 candidate, refresh `DEVIN_STATUS.md` so its `iteration`, `feedback_seen`, candidate HEAD/fingerprint, and delivery state reflect the current review ledger (R035). Keep W4 source stable while delivering evidence. The next delivery must include:
+
+- `core/artifacts/W4-001/` raw JSON/CSV, summary table, build identity, and every command's exit code;
+- the fixed Windows matrix and direct baseline described above, with RSS/CPU/handles/connections and median/p95;
+- a source-level hotspot inventory for copies, locks, allocations, channels, encryption and flushes;
+- an explicit statement that PacketTunnel Mach-O numbers are cross-platform non-executable unless a same-harness trace exists;
+- a separate disposition for the unresolved A55 inventory number;
+- reconciled portability evidence after R034-F01, with one reproducible command/log per target or an explicit unverified mark.
+
+Do not claim W4 or PacketTunnel performance equivalence from the existing component loopback numbers.
