@@ -371,9 +371,13 @@ struct ShareTable {
 
 /// The eviction pass `sub_1000B12E4` runs: at `count >= 0x200` walk the
 /// table and disconnect the best victim — a closed/finished stream first
-/// (priority 0), then a never-connected one (1), then a relay whose last
-/// activity is over 10 s old (2); a live relay under 10 s is skipped.
-/// Ties go to the older `lastActive`. One victim per pass.
+/// (`flags & 0x80`, priority 0), then a never-connected one (1 — this arm
+/// also covers `isResponseCompleted` flows, i.e. the script early-response
+/// writes `writeLocalWithEarlyData:` marks; ordinary relays never raise
+/// flag 0x8 since `writeLocalWithData:` does not), then a relay whose
+/// last activity is over 10 s old (2); a live relay under 10 s is skipped,
+/// as are `0x200000` dequeued and `0x1` disconnecting streams. Ties go to
+/// the older `lastActive`. One victim per pass.
 fn evict_stream(table: &ShareTable) -> Option<Arc<ShareStream>> {
     let now_ms = table.epoch.elapsed().as_millis() as u64;
     let victim = {
