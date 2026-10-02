@@ -34,7 +34,7 @@ The project is **not complete** against the PacketTunnel equivalence target: fun
 | Package | Status | Required disposition |
 | --- | --- | --- |
 | A55 | **UNRESOLVED / no distinct current row** | Identify whether it is merged into A49/A50 or was skipped; add PacketTunnel evidence and a formal review entry. |
-| A89 | **UNRESOLVED / absent from current inventory** | Confirm whether the package was intentionally skipped or omitted; add evidence or a stable finding. |
+| A89 | **APPROVED_WITH_LIMITS R035** | `TcpMaxReadLength.v2` cap and IDA contract verified; performance remains W4. |
 ## Protocol/package inventory
 
 | Package/status heading | Codex status | Evidence source |
@@ -165,6 +165,7 @@ The project is **not complete** against the PacketTunnel equivalence target: fun
 - A18–A94 and later inbound/DNS/rules/TLS additions have implementation notes and peer tests, but no package-level Codex acceptance yet.
 - Performance claims must be measured with a fixed Windows harness and separated from the Mac `ShadowCore-Legacy`/ptcall numbers.
 - R034-F01 keeps the portability row open until target-specific wrapper/sysroot logs are reconciled; A55/A89 inventory identity also requires explicit disposition.
+
 
 
 

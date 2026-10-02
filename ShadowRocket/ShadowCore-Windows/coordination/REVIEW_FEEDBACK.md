@@ -1,3 +1,33 @@
+review_id: R035
+task_id: A89-and-inventory
+decision: APPROVED_WITH_LIMITS
+reviewed_branch: main
+reviewed_head: 708868ed74ec8a13361066cc5cedc4f988c33dc4
+candidate_head: 061531f437301070e845b2ca78e6ba3d521220a7
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: source stable before and after review; candidate_matches=true
+
+## R035 — A89 TcpMaxReadLength.v2 and explicit A55 disposition
+
+### A89 evidence
+
+- Commit `1be208ce8df000c8e0b248e6a22fa00bcaca6c2b` adds `TunConfig.tcp_max_read_length`, `Tunnel::set_max_read_length`, and the far-side read cap `min(cap, CHUNK)` with zero as the unbounded default.
+- PacketTunnel IDA `-[DLWTcpTunnel maxReadLength]` at `0x1000bb054` returns the stored `_maxReadLength`, and `-[DLWTcpStream initWithTCP:host:maxReadLength:flags:]` at `0x10017d358` passes the max-read value into the TCP stream before wiring the receive callbacks. This matches the claimed propagation contract.
+- `cargo test --bin shadowcore a_set_max_read_length_delivers_in_smaller_reads -- --test-threads=1` — exit 0; **1 passed, 0 failed**.
+
+### Limits
+
+- This proves the cap and data integrity in the local tunnel harness. It does not prove cross-backend throughput, allocation reduction, or PacketTunnel performance parity; those remain W4.
+- The app-group persistence/host integration surrounding the binary's `TcpMaxReadLength.v2` key is represented by the project config key and is not exercised against the original host application.
+
+### A55 disposition
+
+No A55 heading, commit, source symbol, or evidence is present in the current Windows status, ledger, or reachable history. A55 is therefore **UNRESOLVED / inventory gap**, not silently approved. Devin must identify whether the number was skipped, merged into another package, or lost from the handover, and add a bounded evidence entry.
+
+### Verdict
+
+A89 is **APPROVED_WITH_LIMITS** for the verified read-cap contract. A55 remains open and blocks a claim that every numbered package has been accounted for.
 review_id: R034
 task_id: P1-portability
 decision: CHANGES_REQUESTED
@@ -1245,6 +1275,7 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
 - R001：目录隔离后的起点复核，继承 R000 findings。
 - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+
 
 
 

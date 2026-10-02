@@ -1,40 +1,63 @@
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
+index 8a57c21dcf7999b859ce5506fb930acf29603fab..f8bfb6804034c3f5288376d844066fa06597bc81 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
++++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
+@@ -1,3 +1,33 @@
++review_id: R035
++task_id: A89-and-inventory
++decision: APPROVED_WITH_LIMITS
++reviewed_branch: main
++reviewed_head: 708868ed74ec8a13361066cc5cedc4f988c33dc4
++candidate_head: 061531f437301070e845b2ca78e6ba3d521220a7
++reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
++candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
++reviewed_state: source stable before and after review; candidate_matches=true
++
++## R035 — A89 TcpMaxReadLength.v2 and explicit A55 disposition
++
++### A89 evidence
++
++- Commit `1be208ce8df000c8e0b248e6a22fa00bcaca6c2b` adds `TunConfig.tcp_max_read_length`, `Tunnel::set_max_read_length`, and the far-side read cap `min(cap, CHUNK)` with zero as the unbounded default.
++- PacketTunnel IDA `-[DLWTcpTunnel maxReadLength]` at `0x1000bb054` returns the stored `_maxReadLength`, and `-[DLWTcpStream initWithTCP:host:maxReadLength:flags:]` at `0x10017d358` passes the max-read value into the TCP stream before wiring the receive callbacks. This matches the claimed propagation contract.
++- `cargo test --bin shadowcore a_set_max_read_length_delivers_in_smaller_reads -- --test-threads=1` — exit 0; **1 passed, 0 failed**.
++
++### Limits
++
++- This proves the cap and data integrity in the local tunnel harness. It does not prove cross-backend throughput, allocation reduction, or PacketTunnel performance parity; those remain W4.
++- The app-group persistence/host integration surrounding the binary's `TcpMaxReadLength.v2` key is represented by the project config key and is not exercised against the original host application.
++
++### A55 disposition
++
++No A55 heading, commit, source symbol, or evidence is present in the current Windows status, ledger, or reachable history. A55 is therefore **UNRESOLVED / inventory gap**, not silently approved. Devin must identify whether the number was skipped, merged into another package, or lost from the handover, and add a bounded evidence entry.
++
++### Verdict
++
++A89 is **APPROVED_WITH_LIMITS** for the verified read-cap contract. A55 remains open and blocks a claim that every numbered package has been accounted for.
+ review_id: R034
+ task_id: P1-portability
+ decision: CHANGES_REQUESTED
+@@ -1266,5 +1296,6 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
+ 
+ 
+ 
++
+ 
+ 
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index 0002fbcdd2dacd9e027f8f3068c2c5f75cd6a475..cd463ba1ee2c52c6e2aa551e32e5ac03cc71196c 100644
+index cd463ba1ee2c52c6e2aa551e32e5ac03cc71196c..2ddecbf0fb7b6f201536e7328e70642b52122e80 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -3,6 +3,16 @@
- Updated: 2026-10-02
- Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read-only evidence.
- 
-+## Current audit checkpoint (2026-10-02)
-+
-+- Current `main`: `c974ac864dcc0149ae24c300561967498c621626` after the R034 checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
-+- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01).
-+- A83 Tailscale remains **FINDING R013-F01 (P1)**; the implementation evidence is a demux/recognition path, not a real Tailscale control/data plane.
-+- W4-001 remains **PENDING**. `core/artifacts/W4-001` is absent, and no candidate with the required fixed Windows matrix, raw JSON/CSV, RSS/CPU/handles/connections, hotspot evidence, or size/dependency report has been delivered. Existing A44/A43e/SSR/resolver loopback numbers are component measurements and do not satisfy W4.
-+- Inventory gaps: **A55 and A89 have no distinct package row or formal disposition** in the current status/ledger; they must be resolved explicitly before the ultimate audit can be closed.
-+- The worker status still says `iteration: W3-001` and `feedback_seen: R011`, even though the auditor has reached R034. Devin must refresh the coordination state before the next candidate is accepted.
-+
-+The project is **not complete** against the PacketTunnel equivalence target: functional coverage is broad and many bounded packages are accepted with limits, but portability evidence is contradictory, A83 is unresolved, A55/A89 need disposition, and W4 performance/footprint evidence is missing.
- ## Evidence policy
- 
- - `APPROVED`: formal Codex review with fingerprint, commands, and bounded acceptance criteria.
-@@ -19,6 +29,12 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
- | W3 Wintun/system integration | R012 | two consecutive elevated PASS logs plus no-admin tests | APPROVED |
- | W4 performance/footprint | — | task W4-001 assigned; no candidate delivered | PENDING |
- 
-+### Explicit inventory gaps
-+
-+| Package | Status | Required disposition |
-+| --- | --- | --- |
-+| A55 | **UNRESOLVED / no distinct current row** | Identify whether it is merged into A49/A50 or was skipped; add PacketTunnel evidence and a formal review entry. |
-+| A89 | **UNRESOLVED / absent from current inventory** | Confirm whether the package was intentionally skipped or omitted; add evidence or a stable finding. |
+@@ -34,7 +34,7 @@ The project is **not complete** against the PacketTunnel equivalence target: fun
+ | Package | Status | Required disposition |
+ | --- | --- | --- |
+ | A55 | **UNRESOLVED / no distinct current row** | Identify whether it is merged into A49/A50 or was skipped; add PacketTunnel evidence and a formal review entry. |
+-| A89 | **UNRESOLVED / absent from current inventory** | Confirm whether the package was intentionally skipped or omitted; add evidence or a stable finding. |
++| A89 | **APPROVED_WITH_LIMITS R035** | `TcpMaxReadLength.v2` cap and IDA contract verified; performance remains W4. |
  ## Protocol/package inventory
  
  | Package/status heading | Codex status | Evidence source |
-@@ -163,3 +179,5 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
+@@ -181,3 +181,4 @@ The project is **not complete** against the PacketTunnel equivalence target: fun
  
  
  
-+
 +
