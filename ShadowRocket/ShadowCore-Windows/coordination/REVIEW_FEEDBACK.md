@@ -1,3 +1,36 @@
+review_id: R032
+task_id: A67
+decision: APPROVED_WITH_LIMITS
+reviewed_branch: main
+reviewed_head: 1e18a6e6e0d6654152ba93de7680179b6884c461
+candidate_head: 061531f437301070e845b2ca78e6ba3d521220a7
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: source stable before and after review; candidate_matches=true
+
+## R032 — A67 ICMP auto-reply, local-host proxy lookup, and parseGeneral closeout
+
+### Evidence reviewed
+
+- PacketTunnel IDA `-[DLWRuleManager parseGeneral]` at `0x10008be34` was inspected as the source of the General configuration defaults and gates.
+- PacketTunnel raw decompile `-_DLWRuleManager_resolvePtrWithDomain__.1000920dc.c` confirms that `use-local-host-item-for-proxy` only returns a value when enabled, accepts original host-record type `1` via `queryValue` and type `0` via `ptr`, and returns nil for all other types. The Windows implementation in `rules.rs` has the same gate and type selection.
+- PacketTunnel IDA/raw decompilation for `-[DLWIcmpTunnel mangleIcmpPacket:]` at `0x100047580` confirms in-place address reversal, IPv4 type mapping `8→0`, `15→16`, `13→14`, checksum recomputation, and protocol-2 packet emission. The corresponding IPv6 mangle path and the documented unreachable/fake-IP paths were also checked against `core/src/icmp.rs`.
+
+### Risk-matched commands and results
+
+- `cargo test --bin shadowcore icmp:: -- --test-threads=1` — exit 0; **15 passed, 0 failed**.
+- `cargo test --bin shadowcore udp_entry::tests:: -- --test-threads=1` — exit 0; **38 passed, 0 failed**.
+- `cargo test --bin shadowcore rules:: -- --test-threads=1` — exit 0; **86 passed, 0 failed**.
+
+### Limits and follow-up
+
+- `icmp-auto-reply=false` real raw-socket relay remains an administrator/platform action and is not exercised by these unit and packet-dispatch tests.
+- This review does not certify all platform route keys, `compatibility-mode`, `ipv6-vif`, group health-check, or tun-route behavior that the binary exposes through `parseGeneral`; those remain separately parked or platform-specific.
+- No performance conclusion follows from these functional tests.
+
+### Verdict
+
+A67 is **APPROVED_WITH_LIMITS** for the reviewed default reply, mangle, fake-IP refusal, local-host lookup, and parser behavior. The explicitly listed raw-socket/platform paths remain open follow-up work.
 review_id: R031
 task_id: A34-A43e
 decision: APPROVED_WITH_LIMITS
@@ -1144,6 +1177,7 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
 - R001：目录隔离后的起点复核，继承 R000 findings。
 - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+
 
 
 

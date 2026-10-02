@@ -1,99 +1,64 @@
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index bc60a95de0599a7d9cd2ead412a29f821e6ad252..7d1b1184483e92fd9f6e433807934ad8d2ed21af 100644
+index 7d1b1184483e92fd9f6e433807934ad8d2ed21af..79b782fc1cbace0d3811917b098985c24070d6b9 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -1,3 +1,44 @@
-+review_id: R031
-+task_id: A34-A43e
+@@ -1,3 +1,36 @@
++review_id: R032
++task_id: A67
 +decision: APPROVED_WITH_LIMITS
 +reviewed_branch: main
-+reviewed_head: 4a418ee3ba6a43ac2f3399c1245a096ead8efbe6
++reviewed_head: 1e18a6e6e0d6654152ba93de7680179b6884c461
 +candidate_head: 061531f437301070e845b2ca78e6ba3d521220a7
 +reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +reviewed_state: source stable before and after review; candidate_matches=true
 +
-+## R031 — A34–A43e VMess/Snell/mux/XHTTP cluster accepted with explicit limits
-+
-+This review covers the currently delivered A34, A35, A36, A37, A38, A39, A39b, A40, A41, A42, A43, A43b, A43c, A43d and A43e implementation claims. The source fingerprint did not change during the review.
++## R032 — A67 ICMP auto-reply, local-host proxy lookup, and parseGeneral closeout
 +
 +### Evidence reviewed
 +
-+- PacketTunnel IDA `sub_1001D1FBC` confirms case-insensitive VMess security selection: `auto` and unknown values map to 20, `chacha20-poly1305` to 37, `none` to 0 and `zero` to 2. This matches the A34 implementation and its method-table tests.
-+- PacketTunnel IDA `-[DLWSnellBackend usesQUICProxy]` at `0x1000E97FC` confirms the required `!isMux`, datagram, QUIC match, `udp == 2`, version 5 and empty/none obfs gates claimed by A35. The production write path at `0x1000E9EE4` was also inspected for the bind-versus-follow-up packet split.
-+- PacketTunnel IDA `-[DLWV2raySession parseMuxBuffer:length:]` at `0x100141D10` confirms a persistent byte parser with state-dependent frame dispatch and partial input handling, consistent with the A37/A38 mux implementation contract.
-+- The status evidence records the corresponding XHTTP h1/h2/h3 session and error-path evidence, including the five backpressure/short-write fixes found by the A43e loopback instrument. Those fixes were reviewed as functional transport corrections, not as proof of final project performance parity.
++- PacketTunnel IDA `-[DLWRuleManager parseGeneral]` at `0x10008be34` was inspected as the source of the General configuration defaults and gates.
++- PacketTunnel raw decompile `-_DLWRuleManager_resolvePtrWithDomain__.1000920dc.c` confirms that `use-local-host-item-for-proxy` only returns a value when enabled, accepts original host-record type `1` via `queryValue` and type `0` via `ptr`, and returns nil for all other types. The Windows implementation in `rules.rs` has the same gate and type selection.
++- PacketTunnel IDA/raw decompilation for `-[DLWIcmpTunnel mangleIcmpPacket:]` at `0x100047580` confirms in-place address reversal, IPv4 type mapping `8→0`, `15→16`, `13→14`, checksum recomputation, and protocol-2 packet emission. The corresponding IPv6 mangle path and the documented unreachable/fake-IP paths were also checked against `core/src/icmp.rs`.
 +
 +### Risk-matched commands and results
 +
-+- `cargo test --bin shadowcore vmess:: -- --test-threads=1` — exit 0; **48 passed, 0 failed, 33 ignored**.
-+- `cargo test --bin shadowcore snell:: -- --test-threads=1` — exit 0; **38 passed, 0 failed, 31 ignored**.
-+- `cargo test --bin shadowcore mux_cool:: -- --test-threads=1` — exit 0; **14 passed, 0 failed, 0 ignored**.
-+- `cargo test --bin shadowcore xhttp:: -- --test-threads=1` — exit 0; **39 passed, 0 failed, 1 ignored**.
-+- `cargo fmt --check` — exit 0.
++- `cargo test --bin shadowcore icmp:: -- --test-threads=1` — exit 0; **15 passed, 0 failed**.
++- `cargo test --bin shadowcore udp_entry::tests:: -- --test-threads=1` — exit 0; **38 passed, 0 failed**.
++- `cargo test --bin shadowcore rules:: -- --test-threads=1` — exit 0; **86 passed, 0 failed**.
 +
 +### Limits and follow-up
 +
-+- The ignored VMess/Snell tests require external peers or `scripts/interop.sh`; their ignored status is not counted as acceptance evidence in this review.
-+- A43e's h1/h2/h3 throughput numbers are debug-build loopback measurements and do not satisfy W4-001. They do not establish PacketTunnel parity for throughput, CPU seconds/GiB, RSS, handles, connections, binary size, lock contention, copy count or allocation rate.
-+- The XHTTP performance test remains ignored in the normal package run; its recorded loopback result is retained as a functional/backpressure regression artifact only.
-+- QUIC, h2/grpc and XHTTP peer coverage is still environment-dependent. No claim is made that every external peer leg passed.
-+- A41 naming/error alignment is accepted only for the reviewed paths and recorded strings; unexercised failure ladders remain part of the W4/targeted follow-up debt.
-+- This review does not close A67, A83/Tailscale P1, P1 portability follow-up, or W4-001.
++- `icmp-auto-reply=false` real raw-socket relay remains an administrator/platform action and is not exercised by these unit and packet-dispatch tests.
++- This review does not certify all platform route keys, `compatibility-mode`, `ipv6-vif`, group health-check, or tun-route behavior that the binary exposes through `parseGeneral`; those remain separately parked or platform-specific.
++- No performance conclusion follows from these functional tests.
 +
 +### Verdict
 +
-+A34–A43e are **APPROVED_WITH_LIMITS** for the bounded functional and PacketTunnel-contract evidence above. No new blocking finding is raised against the stable candidate. Devin must keep the source stable and deliver W4-001 with raw, reproducible Windows measurements before any performance-equivalence claim is made.
- review_id: R030
- task_id: A32-A33
++A67 is **APPROVED_WITH_LIMITS** for the reviewed default reply, mangle, fake-IP refusal, local-host lookup, and parser behavior. The explicitly listed raw-socket/platform paths remain open follow-up work.
+ review_id: R031
+ task_id: A34-A43e
  decision: APPROVED_WITH_LIMITS
-@@ -1122,3 +1163,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
+@@ -1163,4 +1196,5 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
  
  
  
 +
+ 
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index 76657511a8bbc19b072bdd992397c793570e427b..ae1f9db805a6ed02c80b744e440681150bdc5f73 100644
+index ae1f9db805a6ed02c80b744e440681150bdc5f73..1aa8158ff7110a183a696d491daed2b6b319c8c5 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -26,21 +26,21 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
- |    A67 自主包 — `icmp-auto-reply` 默认回包 + `use-local-host-item-for-proxy` + parseGeneral 全审计收尾 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+@@ -23,7 +23,7 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
+ 
+ | Package/status heading | Codex status | Evidence source |
+ | --- | --- | --- |
+-|    A67 自主包 — `icmp-auto-reply` 默认回包 + `use-local-host-item-for-proxy` + parseGeneral 全审计收尾 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
++|    A67 自主包 — `icmp-auto-reply` 默认回包 + `use-local-host-item-for-proxy` + parseGeneral 全审计收尾 | **APPROVED_WITH_LIMITS R032** | coordination/DEVIN_STATUS.md |
  |    A44 自主包 — `DLWHTTP3Session` 全克隆（HTTP/3 QUIC CONNECT + TrustTunnel3） | **APPROVED R014** | coordination/REVIEW_FEEDBACK.md#R014
  |    A37+ 自主包 — 命名错误串全量复审（跨后端 `closeWithReason`/`failWithReason` 词汇表 vs 语料逐站点核对） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A43e 自主包 — XHTTP 三方言性能测量腿 + 量具暴露的四项真传输缺陷修复 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A43d 自主包 — XHTTP 命名错误串全量对齐（`closeWithReason` 词汇表逐站点克隆 + `<%@>`=server.uuid 插值 + sendmsg/cert/read_pkt 错误阶梯） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A43c 自主包 — XHTTP h3 方言（`DLWXHTTP3Socket` 全克隆 + 四条真 QUIC/H3 loopback 互通腿） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A43b 自主包 — XHTTP h2 方言（`DLWXHTTP2Socket` 全克隆 + 三模式真 TLS+h2 loopback 实证） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A43 自主包 — XHTTP h1 方言（`DLWXHTTPSession` + `DLWXHTTP1Socket` 全克隆 + VMess/VLESS `obfs=xhttp` 路由接通） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A42 自主包 — VMess/VLESS `obfs=h2|grpc`（`DLWHTTP2Session` 多流会话引擎克隆 + Go 独立 peer 五腿实证） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A41 自主包 — 命名错误串全量对齐（`closeWithReason`/`failWithReason` 词汇表逐后端克隆） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A40 自主包 — VMess `obfs=quic`（isSingleQuic socket type 4：QUIC 传输 + 强制 none 安全 + SHAKE 掩码关闭，quic-go 独立 peer 腿绿） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A39 自主包 — Snell `DLWSnellSession` 全克隆 + 记录帧会话 peer（独立互通六腿全绿） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A39b 收尾 — Snell 会话生命周期边界回归（`tcpSocketDidDisconnect` 语义定案） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A38 自主包 — mux 路由谓词全克隆 + mux.cool 保真修订（`setServer:`/`sessionClass`/`supportsMux` 逐位移植） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A37 自主包 — 通用 mux 层之 VMess/VLESS mux.cool 方言克隆（`supportsMux`→`DLWMuxSocket`→`DLWV2raySession`） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A36 自主包 — Snell `obfs=quic` 真 QUIC 传输克隆（`isSingleQuic`→`DLWQuicSocket` 单流通道） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A35 自主包 — Snell `usesQUICProxy` UDP 通道克隆（udp=2 QUIC 代理：首包密封绑定 + 后续裸 UDP 直通） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A34 自主包 — VMess 安全矩阵全克隆（aes-128-gcm / chacha20-poly1305 / none / zero + SHAKE128 长度掩码 + 尾随随机垫） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-+|    A43e 自主包 — XHTTP 三方言性能测量腿 + 量具暴露的四项真传输缺陷修复 | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
-+|    A43d 自主包 — XHTTP 命名错误串全量对齐（`closeWithReason` 词汇表逐站点克隆 + `<%@>`=server.uuid 插值 + sendmsg/cert/read_pkt 错误阶梯） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
-+|    A43c 自主包 — XHTTP h3 方言（`DLWXHTTP3Socket` 全克隆 + 四条真 QUIC/H3 loopback 互通腿） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
-+|    A43b 自主包 — XHTTP h2 方言（`DLWXHTTP2Socket` 全克隆 + 三模式真 TLS+h2 loopback 实证） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
-+|    A43 自主包 — XHTTP h1 方言（`DLWXHTTPSession` + `DLWXHTTP1Socket` 全克隆 + VMess/VLESS `obfs=xhttp` 路由接通） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
-+|    A42 自主包 — VMess/VLESS `obfs=h2|grpc`（`DLWHTTP2Session` 多流会话引擎克隆 + Go 独立 peer 五腿实证） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
-+|    A41 自主包 — 命名错误串全量对齐（`closeWithReason`/`failWithReason` 词汇表逐后端克隆） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
-+|    A40 自主包 — VMess `obfs=quic`（isSingleQuic socket type 4：QUIC 传输 + 强制 none 安全 + SHAKE 掩码关闭，quic-go 独立 peer 腿绿） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
-+|    A39 自主包 — Snell `DLWSnellSession` 全克隆 + 记录帧会话 peer（独立互通六腿全绿） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
-+|    A39b 收尾 — Snell 会话生命周期边界回归（`tcpSocketDidDisconnect` 语义定案） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
-+|    A38 自主包 — mux 路由谓词全克隆 + mux.cool 保真修订（`setServer:`/`sessionClass`/`supportsMux` 逐位移植） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
-+|    A37 自主包 — 通用 mux 层之 VMess/VLESS mux.cool 方言克隆（`supportsMux`→`DLWMuxSocket`→`DLWV2raySession`） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
-+|    A36 自主包 — Snell `obfs=quic` 真 QUIC 传输克隆（`isSingleQuic`→`DLWQuicSocket` 单流通道） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
-+|    A35 自主包 — Snell `usesQUICProxy` UDP 通道克隆（udp=2 QUIC 代理：首包密封绑定 + 后续裸 UDP 直通） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
-+|    A34 自主包 — VMess 安全矩阵全克隆（aes-128-gcm / chacha20-poly1305 / none / zero + SHAKE128 长度掩码 + 尾随随机垫） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
- |    P1 可移植性审计与实证（Linux/macOS/Android/HarmonyOS 迁移面） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
- |    A33 自主包 — Lua（DLWLuaBackend 全克隆：vendored Lua 5.3 VM + http/crypto/network/backend 四 vendored 模块 + settings 全局 + wa_lua_on_* 回调契约 + SUPPORT/RESULT 状态机） | **APPROVED R030 (limits)** | coordination/DEVIN_STATUS.md |
- |    A32 自主包 — Sudoku（DLWSudokuBackend 全克隆：KIP 控制层 + record AEAD + 数独混淆 + HTTP mask，官方 SUDOKU-ASCII/sudoku Go peer 十配置矩阵实证） | **APPROVED R030 (limits)** | coordination/DEVIN_STATUS.md |
-@@ -159,3 +159,4 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
+ |    A43e 自主包 — XHTTP 三方言性能测量腿 + 量具暴露的四项真传输缺陷修复 | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
+@@ -160,3 +160,4 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
  
  
  
