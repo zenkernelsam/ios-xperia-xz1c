@@ -1,59 +1,78 @@
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_TASK.md b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_TASK.md
+index 1ea5ff6e631201bd31e608e678f310c12e5678fa..69fbc5acbfd1f82a06df08f7dba257eea2689ccf 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_TASK.md
++++ b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_TASK.md
+@@ -55,3 +55,14 @@ Before submitting the W4-001 candidate, refresh `DEVIN_STATUS.md` so its `iterat
+ - reconciled portability evidence after R034-F01, with one reproducible command/log per target or an explicit unverified mark.
+ 
+ Do not claim W4 or PacketTunnel performance equivalence from the existing component loopback numbers.
++
++## Codex audit handoff after R044 (2026-10-03)
++
++R044 is `CHANGES_REQUESTED`. Before treating the post-R011 work as fully audited, the next delivery must close both stable findings:
++
++- Build an explicit disposition table for **every A98–A126 number**. Each row must say implemented, merged under another package, unsupported, or unused; name the implementation commit/files, PacketTunnel/IDA anchor, focused test/artifact and exit code, performance relevance, and accepting review ID. Do not use aggregate ranges as a substitute for rows.
++- Build a complete map for the 156 commits in `core/artifacts/late_commit_inventory.txt` (2026-09-30 through 2026-10-02). Every commit must appear individually or in a group with a stated invariant, changed files, package/cross-cutting scope, PacketTunnel evidence, focused verification, hot-path relevance, and review ID. Include the performance-sensitive groups named in R044-F02.
++- Refresh `DEVIN_STATUS.md` with the actual candidate HEAD/fingerprint and delivery state. Do not claim cargo/rustfmt results unless the project-local toolchain command and exit code are recorded.
++- Keep W4 benchmark acceptance separate: existing B0 loopback numbers do not establish PacketTunnel parity. Preserve raw samples and mark unavailable cross-platform original measurements as unverified.
++
++Codex will review the corrected ledger first, then perform bounded evidence reviews of the performance-critical commit groups. No stage-wide completion claim is valid while R044-F01/F02 or the earlier open findings remain unresolved.
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 95c32d2e9154b48f723a64fddb8c42fe605ea0ae..4a88d4a95c5a6fc96f0d8822111a64e8f6beadd1 100644
+index 4a88d4a95c5a6fc96f0d8822111a64e8f6beadd1..628beea6c5979938d2747d9901e5b540acf85099 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -8,6 +8,28 @@ reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090c
- candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
- reviewed_state: source stable before and after review; candidate_matches=true
- 
-+## R043 — bounded performance-path fidelity review
+@@ -1,3 +1,41 @@
++## R044 — A98–A126 与后续提交的覆盖账本仍不完整
 +
-+review_id: R043
-+task_id: performance-path-fidelity
-+decision: APPROVED_WITH_LIMITS
++review_id: R044
++task_id: post-R043-package-and-commit-ledger
++decision: CHANGES_REQUESTED
 +reviewed_branch: main
-+reviewed_head: 070616bed5211712c55aac3b0d5cc4837c13d5a5
-+candidate_head: 070616bed5211712c55aac3b0d5cc4837c13d5a5
++reviewed_head: 6db0cce6bc5dda8d9f47b331202cd86beafc0168
++candidate_head: 061531f437301070e845b2ca78e6ba3d521220a7
 +reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
-+reviewed_state: current main; source stable during this bounded static/IDA review
++reviewed_state: main source stable before and after bounded inventory review; candidate fingerprint matches but candidate HEAD/status is stale after R011
 +
 +### Evidence
 +
-+- Windows `core/src/inbound/mod.rs` response pump has an explicit unarmed fast path that calls `client.write_all(&buf[..n])` directly. It does not first create a `Vec` or copy the received slice; rewrite-enabled arms remain separate and may materialize transformed message data.
-+- PacketTunnel `-[DLWProxyStream socket:didReadData:withTag:]` at `0x100196140` was decompiled. Its `-11`/`-16`/pipeline arms dispatch based on flags and tags, parse or append pending data only when required, and route ordinary data through the local processing path. This supports the Windows separation between direct write-through and rewrite/pipeline handling.
-+- PacketTunnel string/xref search finds `nodelay` and `acknodelay` configuration fields but no `TCP_NODELAY` setter symbol or string. The Windows late commit `92de6eee` removes production TCP_NODELAY calls, matching the observable binary surface.
++- `core/artifacts/a98_a126_inventory.txt` records only explicit numbered subjects for A107, A108 and A109 (plus A127); A98–A106 and A110–A126 have no status reference or dedicated implementation record. Ledger mentions are not package identity or acceptance evidence.
++- `coordination/REVIEW_FEEDBACK.md` and `coordination/ULTIMATE_AUDIT.md` have no dedicated, per-number disposition for A98–A126. A number appearing in a finding or aggregate range cannot establish implementation, merge, unsupported, or intentionally-unused status.
++- `core/artifacts/late_commit_inventory.txt` contains 156 non-merge commits dated 2026-09-30 through 2026-10-02. The set includes performance-sensitive changes (`ef6688c3` response-pump fast path, `92de6eee` socket-option parity, `2ca2c49d` remote-read semantics, `c1f912af` relay/W4 harness, `d0fc3f51` whole-flow kill, `aae684de` backend-close wakeup) and protocol/interop changes. Their presence in Git does not map them to an accepted review scope.
++- `python coordination/probe.py` exit 0 confirms `main` at the reviewed head and source fingerprint above. `cargo fmt --manifest-path .\\core\\Cargo.toml -- --check` could not execute because `cargo` is not on this host PATH; formatting remains unverified in this turn.
 +
-+### Decision and limits
++### R044-F01 · P1 · package identity and disposition gap
 +
-+The bounded source-shape and behavior claims are accepted. This does **not** approve the user’s requested performance equivalence: no CPU/RSS/throughput/latency result was produced here, and the static counts in `audit_hotpath_counts.json` still show many other allocation/lock/flush sites. W4 must measure direct, SOCKS5, SS, TLS/QUIC and concurrency cells with raw samples before any “少内存/少锁/少复制/小钢炮” claim.
++**Trigger:** any claim that the post-R043 project has complete package coverage while A98–A126 remain without an accountable row.
 +
- ## R042 — post-R011 source commits exceed the numbered package ledger
- 
- review_id: R042
++**Impact:** the audit cannot distinguish implemented code, intentionally unsupported PacketTunnel surfaces, unused numbering, and code covered by a different cross-cutting review. Earlier approvals cannot be inherited by later source changes.
++
++**Required correction:** add a machine-readable or tabular row for every A98–A126 number with: package identity (or explicit unused/unsupported disposition), implementation commit(s) and files, PacketTunnel/IDA anchors, focused tests/artifacts and exit codes, performance relevance, and the review ID that accepts or rejects it. If several numbers are aliases or one cross-cutting change, state the invariant and list every number explicitly.
++
++### R044-F02 · P1 · late source commits are not mapped to review scope
++
++**Trigger:** any release or “complete clone” claim that relies on the 2026-09-30–2026-10-02 source history without a commit-to-scope map.
++
++**Impact:** the user’s required properties (few copies, few locks, low memory, high throughput and small footprint) are affected by changes that have no bounded review identity. Functional tests alone do not prove performance equivalence.
++
++**Required correction:** map all 156 late commits, individually or in explicitly justified groups, to a package/cross-cutting scope and review ID. Include changed files, PacketTunnel evidence, focused verification, and whether the commit changes a hot path. Keep W4 benchmark acceptance separate from functional package acceptance; do not claim PacketTunnel performance parity without same-harness raw samples.
++
++### Next steps
++
++Devin must refresh `DEVIN_STATUS.md` and deliver the ledger/artifacts with a new candidate fingerprint. Codex will then review the corrected inventory and separately audit the performance-critical commit groups. R013-F01 (Tailscale), R034-F01 (portability), R036-F01 (A55), R037-F01 (W4), R038-F01, R040-F01, R041-F01, and R042-F01 remain open until their stated evidence is closed.
+ review_id: R035
+ task_id: A89-and-inventory
+ decision: APPROVED_WITH_LIMITS
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index d691d33b03807868319c685550940597065ff4d1..f163e068c52db3a6c5cb2faa92c063640ee79e66 100644
+index f163e068c52db3a6c5cb2faa92c063640ee79e66..7189f16ebd2c936c602a1dbc9f356139db932532 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -5,8 +5,8 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
- 
- ## Current audit checkpoint (2026-10-02)
- 
--- Current `main`: `cfa737bbf5c71db30f657247ca765c3b5485bc0a` after the R042 late-commit inventory checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
--- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01), and **R038** (later package inventory, CHANGES_REQUESTED: R038-F01), and **R039** (A127/A139, APPROVED_WITH_LIMITS), and **R040** (A95/A96 approved with limits; A97/A107–A109 inventory finding), and **R041** (A131–A140 bounded evidence; A131/A134/A137/A138 disposition finding), and **R042** (late commit inventory, CHANGES_REQUESTED: R042-F01).
-+- Current `main`: `070616bed5211712c55aac3b0d5cc4837c13d5a5` after the R043 performance-path checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
-+- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01), and **R038** (later package inventory, CHANGES_REQUESTED: R038-F01), and **R039** (A127/A139, APPROVED_WITH_LIMITS), and **R040** (A95/A96 approved with limits; A97/A107–A109 inventory finding), and **R041** (A131–A140 bounded evidence; A131/A134/A137/A138 disposition finding), and **R042** (late commit inventory, CHANGES_REQUESTED: R042-F01), and **R043** (bounded performance-path fidelity, APPROVED_WITH_LIMITS).
- - A83 Tailscale remains **FINDING R013-F01 (P1)**; the implementation evidence is a demux/recognition path, not a real Tailscale control/data plane.
- - W4-001 remains **CHANGES_REQUESTED (R037-F01)**. A partial `core/artifacts/w4-b0/b0-run.log` exists, but no candidate has delivered the required fixed Windows matrix, seven-run raw JSON/CSV, RSS/CPU/handles/connections, hotspot evidence, or size/dependency report. Existing A44/A43e/SSR/resolver loopback numbers are component measurements and do not satisfy W4.
- - Inventory gaps: A55 remains open under R036-F01, and the formal table stops at A94 even though A127 and A139 implementation evidence is present. R038-F01 keeps A95–A139 open until every later number has an explicit disposition and dedicated review scope.
-@@ -21,6 +21,10 @@ The first hot-path evidence requiring W4 measurement is: `core/src/cipher.rs` co
- 
- This pre-audit does not create a release decision and does not replace a fingerprinted W4 candidate.
- 
-+### R043 performance note
+@@ -1,4 +1,7 @@
+-# ShadowCore-Windows Ultimate Audit Ledger
 +
-+The response-pump direct write-through path and removal of TCP_NODELAY have bounded PacketTunnel/IDA support, but they do not replace W4 measurements. Static source counts and the W4 matrix remain open.
++## R044 current audit state (2026-10-03)
 +
- ### R042 late-commit note
++R044 is **CHANGES_REQUESTED** at `main` `6db0cce6bc5dda8d9f47b331202cd86beafc0168` with source fingerprint `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`. The stable source is reviewable, but the worker's candidate metadata still points at the older R011-era delivery (`061531f...`, `feedback_seen: R011`). `core/artifacts/a98_a126_inventory.txt` shows no accountable package identity for A98–A106 or A110–A126, and only status-only entries for A107–A109. `core/artifacts/late_commit_inventory.txt` contains 156 non-merge commits from 2026-09-30 through 2026-10-02 without a complete commit-to-scope/review map. These are P1 audit blockers. The local `cargo` command was unavailable during this turn, so formatting is unverified here.# ShadowCore-Windows Ultimate Audit Ledger
  
- `core/artifacts/late_commit_inventory.txt` contains 156 non-merge commits from September 30 through October 2, 2026. They include source and harness changes beyond the current numbered package rows; a commit-to-scope map is required before the ultimate audit can claim complete post-R011 coverage.
+ Updated: 2026-10-02
+ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read-only evidence.

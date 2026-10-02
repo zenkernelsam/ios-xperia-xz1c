@@ -1,4 +1,7 @@
-# ShadowCore-Windows Ultimate Audit Ledger
+
+## R044 current audit state (2026-10-03)
+
+R044 is **CHANGES_REQUESTED** at `main` `6db0cce6bc5dda8d9f47b331202cd86beafc0168` with source fingerprint `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`. The stable source is reviewable, but the worker's candidate metadata still points at the older R011-era delivery (`061531f...`, `feedback_seen: R011`). `core/artifacts/a98_a126_inventory.txt` shows no accountable package identity for A98–A106 or A110–A126, and only status-only entries for A107–A109. `core/artifacts/late_commit_inventory.txt` contains 156 non-merge commits from 2026-09-30 through 2026-10-02 without a complete commit-to-scope/review map. These are P1 audit blockers. The local `cargo` command was unavailable during this turn, so formatting is unverified here.# ShadowCore-Windows Ultimate Audit Ledger
 
 Updated: 2026-10-02
 Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read-only evidence.

@@ -55,3 +55,14 @@ Before submitting the W4-001 candidate, refresh `DEVIN_STATUS.md` so its `iterat
 - reconciled portability evidence after R034-F01, with one reproducible command/log per target or an explicit unverified mark.
 
 Do not claim W4 or PacketTunnel performance equivalence from the existing component loopback numbers.
+
+## Codex audit handoff after R044 (2026-10-03)
+
+R044 is `CHANGES_REQUESTED`. Before treating the post-R011 work as fully audited, the next delivery must close both stable findings:
+
+- Build an explicit disposition table for **every A98–A126 number**. Each row must say implemented, merged under another package, unsupported, or unused; name the implementation commit/files, PacketTunnel/IDA anchor, focused test/artifact and exit code, performance relevance, and accepting review ID. Do not use aggregate ranges as a substitute for rows.
+- Build a complete map for the 156 commits in `core/artifacts/late_commit_inventory.txt` (2026-09-30 through 2026-10-02). Every commit must appear individually or in a group with a stated invariant, changed files, package/cross-cutting scope, PacketTunnel evidence, focused verification, hot-path relevance, and review ID. Include the performance-sensitive groups named in R044-F02.
+- Refresh `DEVIN_STATUS.md` with the actual candidate HEAD/fingerprint and delivery state. Do not claim cargo/rustfmt results unless the project-local toolchain command and exit code are recorded.
+- Keep W4 benchmark acceptance separate: existing B0 loopback numbers do not establish PacketTunnel parity. Preserve raw samples and mark unavailable cross-platform original measurements as unverified.
+
+Codex will review the corrected ledger first, then perform bounded evidence reviews of the performance-critical commit groups. No stage-wide completion claim is valid while R044-F01/F02 or the earlier open findings remain unresolved.

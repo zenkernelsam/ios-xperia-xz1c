@@ -1,3 +1,41 @@
+## R044 — A98–A126 与后续提交的覆盖账本仍不完整
+
+review_id: R044
+task_id: post-R043-package-and-commit-ledger
+decision: CHANGES_REQUESTED
+reviewed_branch: main
+reviewed_head: 6db0cce6bc5dda8d9f47b331202cd86beafc0168
+candidate_head: 061531f437301070e845b2ca78e6ba3d521220a7
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: main source stable before and after bounded inventory review; candidate fingerprint matches but candidate HEAD/status is stale after R011
+
+### Evidence
+
+- `core/artifacts/a98_a126_inventory.txt` records only explicit numbered subjects for A107, A108 and A109 (plus A127); A98–A106 and A110–A126 have no status reference or dedicated implementation record. Ledger mentions are not package identity or acceptance evidence.
+- `coordination/REVIEW_FEEDBACK.md` and `coordination/ULTIMATE_AUDIT.md` have no dedicated, per-number disposition for A98–A126. A number appearing in a finding or aggregate range cannot establish implementation, merge, unsupported, or intentionally-unused status.
+- `core/artifacts/late_commit_inventory.txt` contains 156 non-merge commits dated 2026-09-30 through 2026-10-02. The set includes performance-sensitive changes (`ef6688c3` response-pump fast path, `92de6eee` socket-option parity, `2ca2c49d` remote-read semantics, `c1f912af` relay/W4 harness, `d0fc3f51` whole-flow kill, `aae684de` backend-close wakeup) and protocol/interop changes. Their presence in Git does not map them to an accepted review scope.
+- `python coordination/probe.py` exit 0 confirms `main` at the reviewed head and source fingerprint above. `cargo fmt --manifest-path .\\core\\Cargo.toml -- --check` could not execute because `cargo` is not on this host PATH; formatting remains unverified in this turn.
+
+### R044-F01 · P1 · package identity and disposition gap
+
+**Trigger:** any claim that the post-R043 project has complete package coverage while A98–A126 remain without an accountable row.
+
+**Impact:** the audit cannot distinguish implemented code, intentionally unsupported PacketTunnel surfaces, unused numbering, and code covered by a different cross-cutting review. Earlier approvals cannot be inherited by later source changes.
+
+**Required correction:** add a machine-readable or tabular row for every A98–A126 number with: package identity (or explicit unused/unsupported disposition), implementation commit(s) and files, PacketTunnel/IDA anchors, focused tests/artifacts and exit codes, performance relevance, and the review ID that accepts or rejects it. If several numbers are aliases or one cross-cutting change, state the invariant and list every number explicitly.
+
+### R044-F02 · P1 · late source commits are not mapped to review scope
+
+**Trigger:** any release or “complete clone” claim that relies on the 2026-09-30–2026-10-02 source history without a commit-to-scope map.
+
+**Impact:** the user’s required properties (few copies, few locks, low memory, high throughput and small footprint) are affected by changes that have no bounded review identity. Functional tests alone do not prove performance equivalence.
+
+**Required correction:** map all 156 late commits, individually or in explicitly justified groups, to a package/cross-cutting scope and review ID. Include changed files, PacketTunnel evidence, focused verification, and whether the commit changes a hot path. Keep W4 benchmark acceptance separate from functional package acceptance; do not claim PacketTunnel performance parity without same-harness raw samples.
+
+### Next steps
+
+Devin must refresh `DEVIN_STATUS.md` and deliver the ledger/artifacts with a new candidate fingerprint. Codex will then review the corrected inventory and separately audit the performance-critical commit groups. R013-F01 (Tailscale), R034-F01 (portability), R036-F01 (A55), R037-F01 (W4), R038-F01, R040-F01, R041-F01, and R042-F01 remain open until their stated evidence is closed.
 review_id: R035
 task_id: A89-and-inventory
 decision: APPROVED_WITH_LIMITS
