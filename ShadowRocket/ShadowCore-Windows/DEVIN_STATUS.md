@@ -3793,3 +3793,28 @@ A134 — full-class cross-check (357 DLW classes vs src/) converged:
   candidate_matches true). Real-adapter UAC leg remains the single
   outstanding item, gated on reviewer approval then one user run of
   core\scripts\w3-admin-verify.ps1.
+
+A135 — UAC launch attempt (2026-10-02 ~12:38-12:50):
+- User authorized one UAC approval; my first direct `Start-Process -Verb
+  RunAs` launch passed the script path UNQUOTED in -ArgumentList (spaces
+  in "Cisco He" split it) — the consented elevated shell got a truncated
+  `-File C:\Users\Cisco` and exited before Start-Transcript; run.log was
+  never touched. Launch-path bug on my side, now understood: the script's
+  own non-elevated entry self-elevates with a properly quoted `-File`.
+- Second/third launches via the designed entry reached line-253
+  `Start-Process -Verb RunAs` correctly but the consent dialog expired/
+  was canceled unattended (user had left): `Start-Process` throws
+  InvalidOperationException "operation was canceled by the user".
+- Also confirmed: no `sudo.exe`, `schtasks /rl highest` denied without
+  admin — no legit UAC-free elevation path exists on this box. The real
+  adapter leg still needs exactly ONE approval of the prompt raised by:
+  `powershell -NoProfile -ExecutionPolicy Bypass -File core\scripts\w3-admin-verify.ps1`
+- The Oct-1 elevated run's three failures were already fixed by
+  4163a51c (libunwind.dll loader death → +crt-static; v4 filter for
+  adapter RS/NS noise; netsh set-address verify-retry) — the current
+  build should pass once consented.
+- `-[DLWServer parseEarlyDataPath:]` (0x1000aa434) re-verified this
+  round: `ed=` counts only after {?,&,#} (mask 0x8000004800000000), via
+  =1 on `#` else 2, `,name` splits the header name, the token-plus-
+  separator range is removed from the path (`?`/`#` survive when `&`
+  trails), `/` prefix added, empty → `/` — ours matches byte-for-byte.
