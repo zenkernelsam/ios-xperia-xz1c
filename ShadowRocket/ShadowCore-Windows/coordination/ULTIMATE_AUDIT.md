@@ -5,10 +5,10 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
 
 ## Current audit checkpoint (2026-10-02)
 
-- Current `main`: `e2090b3c09a23c0754297435e81af87d25866273` after the R036 A55 inventory checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
-- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01).
+- Current `main`: `7a60f3bdbb8e525e72d0fddd049b0f1a8bd5014b` after the R037 W4 artifact checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
+- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01).
 - A83 Tailscale remains **FINDING R013-F01 (P1)**; the implementation evidence is a demux/recognition path, not a real Tailscale control/data plane.
-- W4-001 remains **PENDING**. `core/artifacts/W4-001` is absent, and no candidate with the required fixed Windows matrix, raw JSON/CSV, RSS/CPU/handles/connections, hotspot evidence, or size/dependency report has been delivered. Existing A44/A43e/SSR/resolver loopback numbers are component measurements and do not satisfy W4.
+- W4-001 remains **CHANGES_REQUESTED (R037-F01)**. A partial `core/artifacts/w4-b0/b0-run.log` exists, but no candidate has delivered the required fixed Windows matrix, seven-run raw JSON/CSV, RSS/CPU/handles/connections, hotspot evidence, or size/dependency report. Existing A44/A43e/SSR/resolver loopback numbers are component measurements and do not satisfy W4.
 - Inventory gap: **A55 has no distinct package row or formal disposition** in the current status/ledger; A89 is now recorded by R035. A55 remains open under R036-F01 until its package identity and evidence are recovered or an explicit unsupported disposition is recorded.
 - The worker status still says `iteration: W3-001` and `feedback_seen: R011`, even though the auditor has reached R034. Devin must refresh the coordination state before the next candidate is accepted.
 
@@ -20,6 +20,10 @@ The current source was scanned at the exact fingerprint above without changing b
 The first hot-path evidence requiring W4 measurement is: `core/src/cipher.rs` constructs owned buffers for AEAD seal/open paths; `core/src/tcp_sniff.rs` protects its wildcard-rule LRU with a `Mutex` and clones parsed HTTP fields during resolution; `core/src/udp_entry.rs` holds a mutex around fake-IP pool and shared statistics operations. PacketTunnel IDA confirms a bounded TCP read-cap contract at `-[DLWTcpTunnel maxReadLength]` (`0x1000BB054`) and a scheduler/stream model at `acceptTcp:error:` (`0x1000BA530`), but the available binary evidence does not establish equivalent allocation or lock costs for the Rust paths. W4 must measure these paths before any performance-equivalence claim.
 
 This pre-audit does not create a release decision and does not replace a fingerprinted W4 candidate.
+
+### R037 artifact note
+
+`core/artifacts/w4-b0/b0-run.log` is retained as partial component evidence. It uses warmup plus three timed runs and one aggregate process sample; it does not close W4 or establish PacketTunnel performance equivalence.
 
 ## Evidence policy
 
@@ -35,7 +39,7 @@ This pre-audit does not create a release decision and does not replace a fingerp
 | W1 data integrity/close contract | R005 | targeted regressions and gate | APPROVED |
 | W2 independent interop | R007 | 39 named legs, 2 MiB, timeout self-test | APPROVED |
 | W3 Wintun/system integration | R012 | two consecutive elevated PASS logs plus no-admin tests | APPROVED |
-| W4 performance/footprint | — | task W4-001 assigned; no candidate delivered | PENDING |
+| W4 performance/footprint | R037 | partial B0 loopback log only; required fixed matrix and raw evidence missing | CHANGES_REQUESTED |
 
 ### Explicit inventory gaps
 

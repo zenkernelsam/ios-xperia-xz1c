@@ -8,6 +8,30 @@ reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090c
 candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 reviewed_state: source stable before and after review; candidate_matches=true
 
+## R037 — W4-001 B0 performance evidence is incomplete
+
+review_id: R037
+task_id: W4-001
+decision: CHANGES_REQUESTED
+reviewed_branch: main
+reviewed_head: 7a60f3bdbb8e525e72d0fddd049b0f1a8bd5014b
+candidate_head: 7a60f3bdbb8e525e72d0fddd049b0f1a8bd5014b
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during this bounded artifact audit
+
+### R037-F01 · P1 · B0 is not the required fixed W4 baseline
+
+**Trigger:** treating `core/artifacts/w4-b0/b0-run.log` as completion of W4-001 or as evidence of PacketTunnel performance equivalence.
+
+**Evidence:** the only W4 artifact currently present is `b0-run.log` (17,552 bytes, timestamped 2026-10-01). `core/src/bench.rs` documents and implements each B0 cell as one warm-up plus three timed runs; the log contains competitor/SS loopback cells such as `sing-box-aes-256-gcm`, `xray-aes-256-gcm`, and `ss-chacha20`, but no complete direct-baseline table. The log ends with one aggregate `proc cpu_ms=11000 ws_kib=12608 peak_ws_kib=26024 handles=354`, without per-cell steady/peak RSS, connection counts, process exit codes, or machine metadata. No raw JSON/CSV exists under `core/artifacts/w4-b0`.
+
+**Impact:** the artifact is useful component evidence, but it cannot support the required W4 decision: fixed build identity, direct/SOCKS5/SS/TLS-or-VLESS/QUIC-UDP matrix, concurrency 1 and 8, warmup plus at least 7 timed runs, throughput/TTFB/CPU seconds per GiB, RSS/handles/connections/exit codes, median/p95, or same-harness PacketTunnel comparison. Existing values must not be promoted to “same performance” or “small steel cannon” proof.
+
+**Required next step:** deliver W4-001 as a separate stable candidate. Preserve this B0 log, add a fixed build identity and machine metadata, direct baseline, all required protocol/concurrency cells, at least seven timed samples per cell, raw JSON/CSV plus summary, per-process CPU/RSS/handles/connections/exit codes, and a source-level hotspot inventory. If PacketTunnel cannot run on Windows, mark that comparison cross-platform unavailable and keep the tables separate.
+
+**Unverified:** the worker may have additional logs outside the repository; only committed/reachable artifacts count for this audit.
+
 ## R036 — A55 inventory reconciliation
 
 review_id: R036
