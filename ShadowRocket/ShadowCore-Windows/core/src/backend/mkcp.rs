@@ -1043,11 +1043,14 @@ impl Conn {
 
     /// `findFirstUnacknowledged` — empty window → next, else the head's sn.
     fn find_first_unack(&mut self) {
+        let old = self.sw.first_unack;
         self.sw.first_unack = match self.sw.win.q.front() {
             Some(s) => s.sn,
             None => self.sw.next,
         };
-        self.sw.first_unack_updated = true;
+        // The binary marks updated iff `new != (old != 0)` — i.e. it compares
+        // the new una against a *boolean* of the old one, not the old value.
+        self.sw.first_unack_updated = self.sw.first_unack != (old != 0) as u32;
     }
 
     /// `processAck:` — accept only `firstUnack <= sn < next` (wrap-safe);
@@ -1137,13 +1140,13 @@ impl Conn {
             .or_insert_with(|| seg.data.clone());
     }
 
-    /// `clear:` on the ack list — drop entries `sn < una` (wrap-safe via the
-    /// signed delta the binary uses everywhere).
+    /// `clear:` on the ack list — compacts out entries with `num < una` using
+    /// a *plain unsigned* compare (the binary does no wrap adjustment here).
     fn ack_clear(&mut self, una: u32) {
         let a = &mut self.rw.acks;
         let mut i = 0;
         while i < a.nums.len() {
-            if (una.wrapping_sub(a.nums[i]) as i32) > 0 {
+            if a.nums[i] < una {
                 a.nums.remove(i);
                 a.tss.remove(i);
                 a.next_flush.remove(i);
@@ -1171,7 +1174,7 @@ impl Conn {
         {
             let a = &mut self.rw.acks;
             for i in 0..a.nums.len() {
-                if a.next_flush[i] <= now {
+                if now.wrapping_sub(a.next_flush[i]) <= 0x7ffffffe {
                     seg.nums.push(a.nums[i]);
                     // `putTimestamp` — accept only forward-moving ts.
                     if a.tss[i].wrapping_sub(seg.ts) <= 0x7ffffffe {
@@ -1197,7 +1200,13 @@ impl Conn {
                 a.dirty = false;
             }
         }
-        for a in out {
+        for mut a in out {
+            // `ReceivingWorker write:` stamps at emit time:
+            // receivingNext = nextNumber, receivingWindow = windowSize + next,
+            // option = (state == 1).
+            a.recv_next = self.rw.next;
+            a.recv_win = self.rw.win_size.wrapping_add(self.rw.next);
+            a.opt = (self.state == 1) as u8;
             self.write_segment(&Seg::Ack(a))?;
         }
         Ok(())
@@ -1246,13 +1255,18 @@ impl Conn {
                     }
                 }
             }
-            if lost > 0 && self.sw.win.total_inflight > 0 {
+            // The binary's gate is *emitted*, not lost: a clean flush still
+            // fires onPacketLoss(0), and under congestion loss<=5 grows the
+            // control window by a quarter — that is how the window opens up
+            // on a healthy link.
+            if emitted > 0 && self.sw.win.total_inflight > 0 {
                 self.on_packet_loss(100 * lost / self.sw.win.total_inflight);
             }
-            // The binary resets `firstUnacknowledgedUpdated` here, *then*
-            // reads it — the ping-on-advance arm is unreachable. Replicated.
             self.sw.first_unack_updated = false;
         }
+        // The binary reads the flag *after* the reset inside the non-empty
+        // arm — so ping(3) only fires when the window was empty and a stale
+        // flag survived from input processing. Replicated.
         if self.sw.first_unack_updated {
             self.sw.first_unack_updated = false;
             self.ping(3)?;
@@ -1737,6 +1751,21 @@ mod tests {
         assert!(a.sw.win.q.is_empty(), "una should clear the sent segment");
         assert_eq!(a.sw.first_unack, 1);
         assert_eq!(b.rw.next, 1);
+    }
+
+    /// `ReceivingWorker write:` stamps `receivingNext`/`receivingWindow` on
+    /// every emitted ack — the peer adopts `winSize + next` as remote_next.
+    /// A zero stamp would wedge the peer's send window at its initial 32.
+    #[test]
+    fn ack_emitted_fields_are_stamped() {
+        let (mut a, mut b) = pair();
+        a.write_data(b"hi", 0).unwrap();
+        b.pump().unwrap();
+        assert_eq!(b.rw.next, 1);
+        b.recv_flush(b.elapsed()).unwrap();
+        a.pump().unwrap();
+        assert_eq!(a.sw.remote_next, b.rw.win_size + 1);
+        assert!(a.sw.win.q.is_empty(), "recv_next=1 clears sn=0 too");
     }
 
     /// A duplicated/reordered wire still delivers once, in order — the recv
