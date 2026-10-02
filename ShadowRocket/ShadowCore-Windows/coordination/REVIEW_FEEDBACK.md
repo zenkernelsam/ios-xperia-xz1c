@@ -1,3 +1,28 @@
+review_id: R029
+task_id: A24-A31
+decision: APPROVED_WITH_LIMITS
+reviewed_branch: main
+reviewed_head: d76c1fe588e2e91ee7a01634813424a161604213
+candidate_head: d76c1fe588e2e91ee7a01634813424a161604213
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cc9bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during review
+
+## R029 — A24–A31 QUIC/IP protocol cluster approved with explicit peer and performance limits
+
+The functional implementations and recorded independent-peer evidence for TUIC/Juicity, Hysteria/Hysteria2, WireGuard/AmneziaWG, Mieru, SSH, OpenConnect and MASQUE are accepted within the documented scope. This review does not convert ignored peer tests or benchmark claims into universal interoperability or PacketTunnel performance proof.
+
+### Evidence
+
+- The delivery records contain PacketTunnel IDA contracts for TUIC session/version/auth/UDP routing, Hysteria HTTP/3 and datagram framing, WireGuard/AmneziaWG obfuscation and packet paths, Mieru cipher/ARQ/traffic pattern, SSH session and BadVPN UDP gateway, OpenConnect XML/CSTP stack, and MASQUE H3/H2 capsule/datagram state machines.
+- Independent evidence recorded by the worker includes sing-box TUIC/Hysteria legs, wireguard-go/gVisor and amneziawg-go legs, mita Mieru legs, Go SSH/BadVPN legs, ocserv OpenConnect legs, and quic-go/http2 MASQUE legs. The MASQUE unit filter currently reports **20 passed, 0 failed, 9 ignored; exit 0**; ignored cases are the live peer/performance legs named in the test output.
+- The implementation uses the project-local QUIC/smoltcp paths and preserves the documented version selection, authentication, stream/datagram framing, capsule routing, certificate pin and fallback behavior. No source fingerprint changed during the review.
+
+### Limits
+
+- Public interoperability is unavailable for some variants (for example TUIC v4/Juicity v0 and private TrustTunnel-like dialects); vector tests and recorded peer legs are narrower than the full protocol universe.
+- MASQUE live H2/H3 peer, DNS and performance tests remain ignored in this host run and must stay listed as unverified until executed with the declared peers.
+- The Windows implementation has not yet been measured against PacketTunnel for throughput, CPU seconds/GiB, RSS, allocation rate, lock contention or stripped binary size. Those remain W4 acceptance items.
 review_id: R028
 task_id: A18-A23
 decision: APPROVED_WITH_LIMITS
@@ -1051,6 +1076,7 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
 - R001：目录隔离后的起点复核，继承 R000 findings。
 - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+
 
 
 
