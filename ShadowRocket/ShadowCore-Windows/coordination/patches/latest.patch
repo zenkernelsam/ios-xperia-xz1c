@@ -1,18 +1,18 @@
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-index f4fb98d1fafa65a914d89a00ba3ff957cb79aec9..4bafb8bea1e0544ee894900503ac28330b6bcf2b 100644
+index 4bafb8bea1e0544ee894900503ac28330b6bcf2b..6c60dba49521d9e6b7ef92980ae047b1f900ed90 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-@@ -72,7 +72,7 @@ The source list is `core/artifacts/late_commit_inventory.txt` (156 non-merge com
- Priority groups:
+@@ -73,7 +73,7 @@ Priority groups:
  
  - [~] `ef6688c3` response-pump fast path: static source + IDA evidence captured in `core/artifacts/ef6688c3_response_pump_audit.md`; focused toolchain tests, measurements and formal review ID still pending.
--- [ ] `92de6eee` TCP_NODELAY removal: source diff, IDA socket-option evidence, latency/throughput limitation, review ID.
-+- [~] `92de6eee` TCP_NODELAY removal: source + IDA evidence captured in `core/artifacts/92de6eee_sockopt_audit.md`; focused tests, measurements and formal review ID still pending.
- - [ ] `2ca2c49d` remote read `-1`: deadline/EOF semantics, IDA evidence, focused tests, review ID.
+ - [~] `92de6eee` TCP_NODELAY removal: source + IDA evidence captured in `core/artifacts/92de6eee_sockopt_audit.md`; focused tests, measurements and formal review ID still pending.
+-- [ ] `2ca2c49d` remote read `-1`: deadline/EOF semantics, IDA evidence, focused tests, review ID.
++- [~] `2ca2c49d` remote read `-1`: source + IDA `readRemoteData`/backpressure evidence captured in `core/artifacts/2ca2c49d_remote_read_audit.md`; focused tests and formal review ID still pending.
  - [ ] `c1f912af` relay/B0 harness: benchmark methodology and artifact quality, separate from functional approval.
  - [ ] `d0fc3f51` whole-flow kill: teardown ownership, race/deadlock tests, IDA evidence, review ID.
-@@ -100,3 +100,4 @@ next action:
- Last updated: R044 inventory expansion, 2026-10-02. Current reviewed HEAD: `32a30547a653f4596542b7de1772191c79a53686`. Current source fingerprint: `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
+ - [ ] `aae684de` backend-close wakeup: duplicated pump/socket lifecycle, focused tests, IDA evidence, review ID.
+@@ -101,3 +101,4 @@ Last updated: R044 inventory expansion, 2026-10-02. Current reviewed HEAD: `32a3
+ 
  
  
 +
