@@ -3576,3 +3576,29 @@ A128 follow-up — DLWTrojanBackend sweep (368e7683 + c90db992):
   arm waits on httpResponseParse (flag 0x80). Datagram write = wa_addr
   + len(2) + CRLF + payload; non-mux only — already matched.
 - trojan tests 20/20 green incl. new pins (exit 0).
+
+A128 follow-up — DLWUdpTunnel lifecycle + TUIC/Juicity quirk (5118a30c):
+- `nextIdleTimerDelay` = min over sockets of `activeTimeout -
+  (now-lastActive)`, clamped >=0; a socket with lastActive<=0 forces
+  0 (fire now). `startIdleTimerIfNeeded` arms a one-shot dispatch timer
+  only while sockets exist; `handleIdleTimer` = stop -> closeIdleSockets
+  -> restart. Our timerless reap on the 10ms poll tick is the same
+  semantics minus the binary's 1s dispatch leeway — strictly tighter.
+- `closeSocketForKey:timeout:`: timeout=1 + stored udpPacketHeader ->
+  rejectPacket type 1 (ICMP time-exceeded quoting the opening datagram);
+  everything else is silent. reap (timeout) answers, client-ICMP and
+  over-cap evictions stay silent — matched point for point.
+- `relaySocketDidClose:` answers the same time-exceeded on remote
+  close — udp_entry does this on both direct-relay errors and proxy
+  channel errors already.
+- `relaySocket:didReceiveData:` rebuilds the reply from the stored
+  udpPacketHeader — our reply_with_header path.
+- `parseJuicityDatagram` verified byte-for-byte; its state-2
+  pending-underflow loses bytes and desyncs — documented as a binary
+  bug we deliberately do not reproduce.
+- `backendXUDPPacketWithBuffer:data:` + `sub_1001D28B4` verified: meta
+  = [0000][status][01][02][port:2][vless-atyp][addr][gid:8 first only]
+  and the VLESS atyp map (v4=1, dom=2, v6=3) — VlessXudp matches.
+- `DLWV2rayFrame marshal` + `parseMuxBuffer` verified: status set is
+  exactly {1,2,3,4} (the `(v7-5)>0xFB` continue arm), metaLen cap
+  0x201, New-frame meta = network + [port][vless-atyp][addr].
