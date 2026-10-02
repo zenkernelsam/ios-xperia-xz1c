@@ -621,11 +621,18 @@ impl super::Datagrams for TtUdp {
             }
             // `parseUdp:bytes:length:` — accumulate, then while a full
             // `[len:4BE][body]` frame sits in the buffer, strip the
-            // 36-byte header and queue the payload.
+            // 36-byte header and queue the payload. The binary's parser
+            // bails (`v4=0`, dead state 6) when the length's top two bytes
+            // are set or the frame is shorter than its 36-byte header —
+            // either way the channel is dead, so we error rather than
+            // stall on bytes that can never complete.
             self.buf.extend_from_slice(&tmp[..n]);
-            while self.buf.len() >= 0x28 {
+            while self.buf.len() >= 4 {
                 let len = u32::from_be_bytes(self.buf[..4].try_into().unwrap()) as usize;
-                if self.buf.len() < len + 4 || len < 36 {
+                if len < 36 || len >= 0x10000 {
+                    return Err(invalid("trusttunnel reply length out of range"));
+                }
+                if self.buf.len() < len + 4 {
                     break;
                 }
                 self.packets.push_back(self.buf[40..len + 4].to_vec());
