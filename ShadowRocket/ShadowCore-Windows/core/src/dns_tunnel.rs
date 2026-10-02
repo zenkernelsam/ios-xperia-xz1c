@@ -3013,31 +3013,8 @@ fn udp_dial(server: SocketAddr, timeout: Duration) -> io::Result<UdpSocket> {
     // WSAECONNRESET on the next recv — a transient that reads as a fatal
     // "recv error". lwIP UDP has no such state, and the binary's socket is
     // one too; opt out so unreachable replies stay a timeout, not a kill.
-    #[cfg(windows)]
-    disable_udp_connreset(&sock);
+    crate::poller::udp_no_connreset(&sock);
     Ok(sock)
-}
-
-/// `SIO_UDP_CONNRESET` — stop ICMP port-unreachable from poisoning recv.
-#[cfg(windows)]
-fn disable_udp_connreset(sock: &UdpSocket) {
-    use std::os::windows::io::AsRawSocket;
-    use windows_sys::Win32::Networking::WinSock::{WSAIoctl, SIO_UDP_CONNRESET};
-    let off: u32 = 0;
-    let mut bytes: u32 = 0;
-    unsafe {
-        WSAIoctl(
-            sock.as_raw_socket() as _,
-            SIO_UDP_CONNRESET,
-            &off as *const u32 as *const _,
-            4,
-            std::ptr::null_mut(),
-            0,
-            &mut bytes,
-            std::ptr::null_mut(),
-            None,
-        );
-    }
 }
 
 /// One datagram out, the matching one back — `send error => %@:%hu, %s` /

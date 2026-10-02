@@ -740,6 +740,7 @@ impl DirectUdp {
             "[::]:0"
         })?;
         udp.connect(addr)?;
+        crate::poller::udp_no_connreset(&udp);
         udp.set_nonblocking(true)?;
         Ok(DirectUdp(udp))
     }

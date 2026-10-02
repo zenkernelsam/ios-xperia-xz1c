@@ -2178,6 +2178,7 @@ impl RelayUdp {
             ))
         })?;
         udp.connect(addr)?;
+        crate::poller::udp_no_connreset(&udp);
         udp.set_nonblocking(true)?;
         Ok(RelayUdp {
             udp,

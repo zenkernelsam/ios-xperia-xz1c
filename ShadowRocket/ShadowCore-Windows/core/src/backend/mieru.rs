@@ -1716,6 +1716,7 @@ fn open_over(
         let addr = crate::dns_tunnel::resolve_udp_dial(&srv.dial_host(), srv.final_port())
             .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "mieru: resolve empty"))?;
         u.connect(addr)?;
+        crate::poller::udp_no_connreset(&u);
         Io::Udp(u)
     } else {
         let t = crate::chain_proxy::connect_server(srv)?;

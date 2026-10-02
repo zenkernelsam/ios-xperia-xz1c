@@ -1052,6 +1052,7 @@ impl SnellQuicUdp {
         };
         let udp = UdpSocket::bind(bind)?;
         udp.connect(addr)?;
+        crate::poller::udp_no_connreset(&udp);
         udp.set_nonblocking(true)?;
         let mut head = Vec::with_capacity(6 + hb.len());
         head.extend_from_slice(&[0x01, 0x01, 0x00]);

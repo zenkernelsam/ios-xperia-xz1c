@@ -82,6 +82,7 @@ pub(crate) fn connect(addr: std::net::SocketAddr, cfg: Cfg) -> io::Result<Sessio
     };
     let udp = UdpSocket::bind(bind)?;
     udp.connect(addr)?;
+    crate::poller::udp_no_connreset(&udp);
     udp.set_nonblocking(true)?;
     if let Some(sb) = cfg.sockbuf.filter(|v| *v > 0) {
         // setsockopt SO_RCVBUF/SNDBUF — the binary applies `sockbuf` to both.

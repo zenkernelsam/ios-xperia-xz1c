@@ -49,6 +49,34 @@ pub fn socket(s: &impl std::os::windows::io::AsRawSocket) -> Socket {
     s.as_raw_socket() as Socket
 }
 
+/// Windows turns an ICMP port-unreachable against an earlier send into a
+/// WSAECONNRESET on the next recv of a connected UDP socket — a transient
+/// read as a fatal "recv error" by every caller. `SIO_UDP_CONNRESET` opts
+/// out; an unreachable peer stays a timeout, matching the reference stack's
+/// semantics where no such socket state exists.
+#[cfg(windows)]
+pub fn udp_no_connreset(sock: &std::net::UdpSocket) {
+    use windows_sys::Win32::Networking::WinSock::{WSAIoctl, SIO_UDP_CONNRESET};
+    let off: u32 = 0;
+    let mut bytes: u32 = 0;
+    unsafe {
+        WSAIoctl(
+            socket(sock),
+            SIO_UDP_CONNRESET,
+            &off as *const u32 as *const _,
+            4,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes,
+            std::ptr::null_mut(),
+            None,
+        );
+    }
+}
+
+#[cfg(unix)]
+pub fn udp_no_connreset(_sock: &std::net::UdpSocket) {}
+
 /// Wait without allocating. EINTR retries against the original deadline.
 pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> io::Result<usize> {
     if fds.is_empty() {

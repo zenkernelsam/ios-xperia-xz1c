@@ -1002,6 +1002,7 @@ impl WgDevice {
         };
         let sock = UdpSocket::bind(bind)?;
         sock.connect(endpoint)?;
+        crate::poller::udp_no_connreset(&sock);
         sock.set_nonblocking(true)?;
 
         let tunn = Tunn::new(

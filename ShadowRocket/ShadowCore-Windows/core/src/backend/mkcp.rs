@@ -1520,6 +1520,7 @@ pub(crate) fn connect(addr: std::net::SocketAddr, cfg: Cfg) -> io::Result<Mkcp> 
     };
     let udp = UdpSocket::bind(bind)?;
     udp.connect(addr)?;
+    crate::poller::udp_no_connreset(&udp);
     udp.set_nonblocking(true)?;
 
     let crypt = Crypt::new(cfg.seed.as_deref());

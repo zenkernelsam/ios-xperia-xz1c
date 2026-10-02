@@ -789,6 +789,7 @@ impl Socket {
             };
             let sock = UdpSocket::bind(bind).map_err(Error::from)?;
             sock.connect(self.server).map_err(Error::from)?;
+            crate::poller::udp_no_connreset(&sock);
             self.udp = Some(sock);
         }
         Ok(self.udp.as_ref().expect("udp"))
