@@ -1633,8 +1633,9 @@ fn handle(
     c.set_read_timeout(Some(HANDSHAKE_WAIT)).ok();
     /// `parseOpenData:` — a TLS record head (`16 03 01`) on the share
     /// listener is answered with this fixed 7-byte blob, then the stream
-    /// keeps sniffing the next chunk.
-    const TLS_ALERT_POKE: &[u8; 7] = b"\x15\x03\x01\x00\x00\x00\x2b";
+    /// keeps sniffing the next chunk. The binary stores `0x10315` then
+    /// `0x2B020200` over offset 3 — a fatal alert-43 record, length 2.
+    const TLS_ALERT_POKE: &[u8; 7] = b"\x15\x03\x01\x00\x02\x02\x2b";
     let (mut conn, hs) = match mode {
         // `parseOpenData:` re-runs per delivered chunk: 0x05 picks SOCKS5,
         // a TLS ClientHello head earns the alert poke, anything else HTTP.
@@ -3576,7 +3577,7 @@ mod tests {
         c.write_all(b"\x16\x03\x01\x00\x2a\x01hello").unwrap();
         let mut poke = [0u8; 7];
         c.read_exact(&mut poke).unwrap();
-        assert_eq!(&poke, b"\x15\x03\x01\x00\x00\x00\x2b");
+        assert_eq!(&poke, b"\x15\x03\x01\x00\x02\x02\x2b");
         // The next chunk re-enters the same dispatch — SOCKS5 proceeds.
         socks5_connect(&mut c, "example.com", 80);
         let mut rep = [0u8; 10];
