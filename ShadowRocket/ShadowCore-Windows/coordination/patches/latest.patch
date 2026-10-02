@@ -1,69 +1,40 @@
-diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 8a393117a4117a5b7ac0cb508b45ac110ede476a..8a57c21dcf7999b859ce5506fb930acf29603fab 100644
---- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-+++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -1,3 +1,34 @@
-+review_id: R034
-+task_id: P1-portability
-+decision: CHANGES_REQUESTED
-+reviewed_branch: main
-+reviewed_head: e87bda87e3990f8d173cd5e0053e0226b3d799fb
-+candidate_head: 061531f437301070e845b2ca78e6ba3d521220a7
-+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
-+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
-+reviewed_state: source stable before and after review; candidate_matches=true
-+
-+## R034 — portability claim is not reproducible from the current Windows audit environment
-+
-+### R034-F01 (P1): contradictory and non-reproducible non-Windows build evidence
-+
-+**Trigger:** `DEVIN_STATUS.md` contains both a claim that Android/OHOS and multiple cross targets completed successfully and a later statement that Android is blocked on the NDK/sysroot while OHOS has not passed a real sysroot build. A fresh run from `core` with the project Windows environment and installed targets produced:
-+
-+- `cargo check --target x86_64-unknown-linux-gnu` — exit 1; `ring` could not find `x86_64-linux-gnu-gcc`.
-+- `cargo check --target aarch64-unknown-linux-musl` — exit 1; `ring` could not find `aarch64-linux-musl-gcc`.
-+- `cargo check --target aarch64-apple-darwin` — exit 1; `ring` failed on missing `TargetConditionals.h`.
-+- `cargo check --target aarch64-linux-android` — exit 1; the invoked clang lacked the Android sysroot and could not find `assert.h`.
-+- `cargo check --target aarch64-unknown-linux-ohos` — exit 1; the invoked compiler lacked an OHOS sysroot and could not find `assert.h`.
-+
-+These commands were executed after sourcing `core/scripts/windows-env.ps1`; no Mac tree or analysis files were modified.
-+
-+**Impact:** portability is not proven, and the contradictory status can cause downstream agents to treat unverified platforms as complete. This does not show a Windows functional defect; it blocks the portability acceptance row and any claim of a verified five-platform build matrix.
-+
-+**Required fix:** Devin must reconcile the status into one evidence table per target, include exact wrapper/toolchain/sysroot commands and raw logs from the environment where each target actually succeeds, and mark any target that cannot be reproduced as unverified. Keep the row open until the logs and exit codes are reproducible. Do not change business code merely to make the Windows host cross-check pass.
-+
-+### Verdict
-+
-+Portability remains **CHANGES_REQUESTED**. Windows functionality and protocol package approvals are unaffected, but the P1 portability row cannot be marked approved.
- review_id: R033
- task_id: A1-A17
- decision: APPROVED_WITH_LIMITS
-@@ -1234,5 +1265,6 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
- 
- 
- 
-+
- 
- 
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index 312ed55f36645f3dc47c729e039881840f1c8410..0002fbcdd2dacd9e027f8f3068c2c5f75cd6a475 100644
+index 0002fbcdd2dacd9e027f8f3068c2c5f75cd6a475..cd463ba1ee2c52c6e2aa551e32e5ac03cc71196c 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -41,7 +41,7 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
- |    A36 自主包 — Snell `obfs=quic` 真 QUIC 传输克隆（`isSingleQuic`→`DLWQuicSocket` 单流通道） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
- |    A35 自主包 — Snell `usesQUICProxy` UDP 通道克隆（udp=2 QUIC 代理：首包密封绑定 + 后续裸 UDP 直通） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
- |    A34 自主包 — VMess 安全矩阵全克隆（aes-128-gcm / chacha20-poly1305 / none / zero + SHAKE128 长度掩码 + 尾随随机垫） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
--|    P1 可移植性审计与实证（Linux/macOS/Android/HarmonyOS 迁移面） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-+|    P1 可移植性审计与实证（Linux/macOS/Android/HarmonyOS 迁移面） | **CHANGES_REQUESTED R034-F01** | coordination/DEVIN_STATUS.md |
- |    A33 自主包 — Lua（DLWLuaBackend 全克隆：vendored Lua 5.3 VM + http/crypto/network/backend 四 vendored 模块 + settings 全局 + wa_lua_on_* 回调契约 + SUPPORT/RESULT 状态机） | **APPROVED R030 (limits)** | coordination/DEVIN_STATUS.md |
- |    A32 自主包 — Sudoku（DLWSudokuBackend 全克隆：KIP 控制层 + record AEAD + 数独混淆 + HTTP mask，官方 SUDOKU-ASCII/sudoku Go peer 十配置矩阵实证） | **APPROVED R030 (limits)** | coordination/DEVIN_STATUS.md |
- |    A18 自主包 — AnyTLS（DLWAnyTLSBackend 全克隆：mux 帧 + padding scheme + UoT v2，sing-box 双腿实证） | **APPROVED R028 (limits)** | coordination/DEVIN_STATUS.md |
-@@ -148,7 +148,8 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
+@@ -3,6 +3,16 @@
+ Updated: 2026-10-02
+ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read-only evidence.
  
- - A18–A94 and later inbound/DNS/rules/TLS additions have implementation notes and peer tests, but no package-level Codex acceptance yet.
- - Performance claims must be measured with a fixed Windows harness and separated from the Mac `ShadowCore-Legacy`/ptcall numbers.
--- The final report is not complete until every inventory row is either accepted with evidence or marked with a stable finding and next action.
-+- R034-F01 keeps the portability row open until target-specific wrapper/sysroot logs are reconciled; A55/A89 inventory identity also requires explicit disposition.
++## Current audit checkpoint (2026-10-02)
 +
++- Current `main`: `c974ac864dcc0149ae24c300561967498c621626` after the R034 checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
++- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01).
++- A83 Tailscale remains **FINDING R013-F01 (P1)**; the implementation evidence is a demux/recognition path, not a real Tailscale control/data plane.
++- W4-001 remains **PENDING**. `core/artifacts/W4-001` is absent, and no candidate with the required fixed Windows matrix, raw JSON/CSV, RSS/CPU/handles/connections, hotspot evidence, or size/dependency report has been delivered. Existing A44/A43e/SSR/resolver loopback numbers are component measurements and do not satisfy W4.
++- Inventory gaps: **A55 and A89 have no distinct package row or formal disposition** in the current status/ledger; they must be resolved explicitly before the ultimate audit can be closed.
++- The worker status still says `iteration: W3-001` and `feedback_seen: R011`, even though the auditor has reached R034. Devin must refresh the coordination state before the next candidate is accepted.
++
++The project is **not complete** against the PacketTunnel equivalence target: functional coverage is broad and many bounded packages are accepted with limits, but portability evidence is contradictory, A83 is unresolved, A55/A89 need disposition, and W4 performance/footprint evidence is missing.
+ ## Evidence policy
+ 
+ - `APPROVED`: formal Codex review with fingerprint, commands, and bounded acceptance criteria.
+@@ -19,6 +29,12 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
+ | W3 Wintun/system integration | R012 | two consecutive elevated PASS logs plus no-admin tests | APPROVED |
+ | W4 performance/footprint | — | task W4-001 assigned; no candidate delivered | PENDING |
+ 
++### Explicit inventory gaps
++
++| Package | Status | Required disposition |
++| --- | --- | --- |
++| A55 | **UNRESOLVED / no distinct current row** | Identify whether it is merged into A49/A50 or was skipped; add PacketTunnel evidence and a formal review entry. |
++| A89 | **UNRESOLVED / absent from current inventory** | Confirm whether the package was intentionally skipped or omitted; add evidence or a stable finding. |
+ ## Protocol/package inventory
+ 
+ | Package/status heading | Codex status | Evidence source |
+@@ -163,3 +179,5 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
  
  
  
++
++
