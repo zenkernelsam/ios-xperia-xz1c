@@ -291,6 +291,7 @@ impl Trojan {
 /// The ceiling on a framed datagram's declared length field — `len` is two
 /// bytes, and a head that cannot decode inside the first 263 bytes (ATYP 3's
 /// maximum: 1 + 1 + 255 + 2, then len + CRLF) is malformed, not short.
+#[cfg(test)]
 const MAX_UDP_HEAD: usize = 1 + 1 + 255 + 2 + 2 + 2;
 
 /// A UDP associate channel: datagrams framed on the request stream as
@@ -330,18 +331,15 @@ impl TrojanUdp {
     }
 
     /// One complete packet off the wire buffer, or `None` while the head,
-    /// length, or payload has not fully arrived. A payload longer than `buf`
-    /// is truncated to it — the datagram-size convention the other backends
-    /// follow.
+    /// length, or payload has not fully arrived. `sub_10013E09C` never
+    /// rejects a malformed frame — an undecodable ATYP, a bad CRLF and a
+    /// short payload all answer -1 and the bytes stay buffered, so the
+    /// channel stalls until the flow's idle timeout ends it rather than
+    /// tearing down early. A payload longer than `buf` is truncated to
+    /// it — the datagram-size convention the other backends follow.
     fn take_packet(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
         let avail = &self.wire[self.wire_off..];
         let Some((_host, _port, _atyp, head)) = decode_addr(avail) else {
-            if avail.len() > MAX_UDP_HEAD {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "trojan udp packet head is undecodable",
-                ));
-            }
             return Ok(None);
         };
         if avail.len() < head + 4 {
@@ -349,10 +347,7 @@ impl TrojanUdp {
         }
         let len = u16::from_be_bytes([avail[head], avail[head + 1]]) as usize;
         if &avail[head + 2..head + 4] != b"\r\n" {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "trojan udp packet is missing its CRLF",
-            ));
+            return Ok(None);
         }
         if avail.len() < head + 4 + len {
             return Ok(None);
@@ -859,19 +854,21 @@ mod tests {
         assert_eq!(&buf, b"1234");
     }
 
-    /// A head that cannot decode inside its maximum size is malformed, not
-    /// still arriving; a frame whose CRLF is wrong is refused the same way.
+    /// `sub_10013E09C` never rejects a malformed frame — an undecodable
+    /// head and a bad CRLF both answer -1, so the bytes stay buffered and
+    /// recv reports backpressure, not an error. Nothing is consumed, so
+    /// the poisoned stream simply waits for more.
     #[test]
-    fn malformed_packets_are_invalid_data_not_backpressure() {
+    fn malformed_packets_are_backpressure_not_errors() {
         let bad_crlf: &[u8] = &[1, 1, 2, 3, 4, 0, 53, 0, 2, b'X', b'X', b'o', b'k'];
         let (mut chan, _st) = udp_channel(&[bad_crlf]);
         let mut buf = [0u8; 16];
-        let e = chan.recv(&mut buf).expect_err("bad CRLF");
-        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        let e = chan.recv(&mut buf).expect_err("bad CRLF waits");
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
 
         let (mut chan, _st) = udp_channel(&[&[0xff; MAX_UDP_HEAD + 1]]);
-        let e = chan.recv(&mut buf).expect_err("undecodable head");
-        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        let e = chan.recv(&mut buf).expect_err("undecodable head waits");
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
     }
 
     /// The associate channel closing is the end of the flow, not a retryable
