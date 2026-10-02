@@ -1,3 +1,31 @@
+review_id: R018
+task_id: A48
+decision: APPROVED
+reviewed_branch: main
+reviewed_head: aa0324c87492839d8b76a96b26104c5858bf0f44
+candidate_head: aa0324c87492839d8b76a96b26104c5858bf0f44
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during review
+
+## R018 — A48 IPv6 capability probe and preference update approved
+
+A48 is approved as an independent resolver capability package. This does not close R013-F01 or imply whole-project completion.
+
+### Evidence
+
+- PacketTunnel IDA functions verified: `DLWDNSIPv6Probe initWithQueue:queryDelegate:` (`0x10018b7a8`), `probeWithSystemServers:dnsSockets:completion:` (`0x10018b8b4`), `handleDNSResult:preferIPv6:key:generation:` (`0x10018c124`), `connectToIPv6Address:` (`0x10018c3e0`), `finishProbeWithKey:generation:enabled:` (`0x10018c580`), and `DLWDNSTunnel updateIPv6Preference` (`0x1000dc354`).
+- The Windows resolver implements AAAA-only probe queries, interface tuple cache keys, in-flight deduplication, generation guards, IPv6 address connectivity check, 30-second cache expiry, and the binary's `supportsIPv4`/`isIPv6Enabled`/`preferIPv6` decision tree.
+- Risk-matched resolver command:
+
+  `powershell -NoProfile -ExecutionPolicy Bypass -Command ". .\\core\\scripts\\windows-env.ps1; Set-Location .\\core; cargo test --bin shadowcore dns_tunnel:: -- --test-threads=1"`
+
+  Result: **135 passed, 0 failed, 7 ignored; exit 0**. Passing cases include probe cache lifetime, probe key interface tuple, generation invalidation, IPv6 preference gates, v6-only fallback, AAAA typed results, and probe-before-AAAA behavior.
+
+### Limits
+
+This approves the IPv6 probe and preference package only. Cross-interface live Windows behavior, IPv6 network failure timing, and W4 performance/portability evidence remain separate work.
+
 review_id: R017
 task_id: A47
 decision: APPROVED
@@ -738,6 +766,7 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
 - R001：目录隔离后的起点复核，继承 R000 findings。
 - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+
 
 
 
