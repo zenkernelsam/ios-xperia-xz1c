@@ -3712,3 +3712,20 @@ A132 — KCP/FEC fidelity sweep (kcptun/fec.rs, session.rs, mod.rs):
 - 5 new fec regression pins (reconstruct, complete-group consume, late
   shard no-double-emit, 30s sweep gate, invalid/paws-accept) — kcptun
   group 17/17 + fec 5/5 green (exit 0). Commits cd3cdfd9 + f499c0a9.
+
+A132 post-check — full suite after the KCP/FEC batch:
+- `cargo test` full: 1602 passed / 2 failed / 189 ignored (53s, exit 101).
+  The two failures are parallel-run timing flakes, both rerun green solo:
+  `dns_tunnel::an_a_answer_finishes_the_query_before_aaaa_goes_out`
+  (seen!=1 — the concurrent AAAA dispatch raced ahead under load; the
+  assertion is inherently racy since the binary itself dispatches both
+  families concurrently) and `dns_direct_system_names_system_and_the_
+  rule_bit_gates_it` (150ms stub timeout vs parallel CPU contention).
+  Neither touches this batch's files (kcptun/fec, session, mod, doq).
+- doq.rs: documented the -224+keepAlive maybeUpgrade → flags&~0x180|0x100
+  arm; our pool-level evict+redial is the equivalent (commit a4d5604d).
+- Also verified vs binary: `kcpConsume` 16B UPD frame
+  [ver][4][8][sid][numRead][0x200000] — send path matches; `DLWDoqSocket`
+  connect/lookup/stateIndex dance; `DLWTcpStream` tcpClientError/
+  tcpClientDidClose (pcb callback teardown → close); smux v1 LE wire +
+  ver>=3/cmd>=5 close + FIN-payload-is-data.
