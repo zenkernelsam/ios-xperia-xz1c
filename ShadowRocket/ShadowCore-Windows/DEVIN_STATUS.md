@@ -3464,3 +3464,77 @@ close, post-input doFlush state machine (0x7530/0x1F41/0xFA1/0x3A99/
 mtu - (enc?16:6) - obfs - 18.
 
 cargo test mkcp: 22 passed / 0 failed / 3 ignored, exit 0.
+
+A128 follow-up — `group_test` scheduling fidelity (committed 648b7ca4):
+`_doNextTesting` keeps `currentParallelCount` streams in flight and
+refills on every `testStreamDidDisconnect:`; each `DLWTestStream` runs
+its own `startTimer` deadline (group `timeout`), an overrun disconnects
+and refills identically. Replaced the chunked batch barrier (whole-batch
+deadline gate) with the rolling window: spawn→slot tracking→result-or-
+expiry→immediate refill. group_test 5/5 green.
+
+A128 follow-up — `mkcp::pump` rebuilt to `doReadSegments` (9df3f211):
+the persistent scratch carries an unparsed tail inside one drain pass
+(`increaseLengthBy:` +2048, `setLength:n` clips the visible region —
+the clip drops up to v8 bytes off the fresh datagram, kept verbatim;
+across passes `v8` resets and the tail is overwritten). `open:` failure
+exits without `resumeSource` → `recv_dead` (deaf socket). The read
+source only fires on socket events; POLLIN wake on an empty queue is
+`closeWithError "mkcp receive eof"`. `bytesAvailable` is the
+`dispatch_source_get_data` kernel-queue estimate, not consumer credit —
+the `read_buf` conflation removed. Pins: open_failure_deafens,
+pollin_eof. mkcp 24/24 green (exit 0).
+
+A128 follow-up — DLWProxyStream inbound sweep (2327f5c3 + 4ce4dd76):
+- `parseOpenData:` TLS-alert probe replies the binary's exact fixed
+  bytes `15 03 01 00 02 02 2B` on `16 03 01` with >=6 bytes.
+- `proxyShareAuthorizationIsValid:` whitespace class is
+  NSCharacterSet.whitespaceCharacterSet (space + tab only), not the
+  ASCII set — `http_valid` tightened.
+- `socks5ResponseConnectWithStatus:tag:` fills BND.ADDR/BND.PORT from
+  the accepted socket's localAddress for refusals too; the 0x07/0x08
+  replies in inbound/socks5.rs now call `socks5_reply` (localAddress)
+  instead of writing a zero BND. Pin: socks5_refusal_bnd_is_the_listener_address.
+
+A128 follow-up — DLWMuxSessionGroup pick/idle semantics (2944cfbc):
+- `sessionWithServer:`'s block evicts shouldRemove, idle-expired
+  (`shouldCleanupAfterIdleTimeout:`) and stale-server entries; in
+  non-pool mode `isFull` entries are dropped too. `mux_pick` now
+  applies exactly `usable && !idle_expired(t) && !is_full` — the
+  invented keep-one-idle quirk is gone.
+- `setIdleOptionWithString:` parses `keepalive` "check,timeout,min"
+  and runs only for AnyTLS/Snell (isPoolMode). All other mux kinds
+  keep `idleSessionTimeout = 0`, so the group idle check never fires;
+  their empties are killed by the per-session `idleTimer` instead:
+  `resumeIdleTimer` arms `_idleTimeout` (init constant 10s — ivar
+  +0x38 confirmed by `STR Q0,[X23,#0x30]` of {maxReuse=-1,idleT=10}).
+  `mux_idle_timeout` returns 10s for non-pool kinds now.
+- `shouldCleanupAfterIdleTimeout:`: t==0 or idleSince<=0 -> never;
+  idleRefreshTimes<3 -> idleSince<now-t; else always (a session can
+  only be refreshed 3 times; `markSessionIdle` bumps it,
+  `markSessionActive` resets it).
+- Fresh sessions start `idleSince = 0` — never idle-eligible until the
+  first `removeStreamId:` empties them. mux_cool/h2mux/gostmux/xhttp/
+  cloak initializers corrected to `idle_since: None`.
+- The expiry block calls `muxSessionDidDisconnect:` with
+  GCDAsyncSocketErrorDomain code 8, "mux session idle timeout".
+- `setIdleTimeout:` has no caller — 10s is the only value. AnyTLS and
+  Snell set `skipIdleTimer=1` (their group timer owns eviction).
+- mux tests 108/108 green incl. new pins mux_pick_evicts_dead_idle_and_full,
+  mux_idle_timeout_is_kind_gated (exit 0).
+
+A128 follow-up — DLWTcpStream receive-ack path (92b7c73e):
+- `ackTcpRecved:` = pending>0 ? max(n,0) + (flags&0x20000000 ? 0 :
+  deferredAckLength) : ackLength; `acknowledgeTcpBytes:` clamps to
+  ackLength, decrements both counters, and splits tcp_recved into
+  <=0xFFFF calls.
+- `tcpClientDidReceiveData:` = `ackLength += len` then
+  `ackTcpRecved(len)` unconditionally — the binary has NO receive
+  threshold; our invented 32KB `DEFAULT_ACK_THRESHOLD` + 2ms
+  `ACK_DELAY` escape held `recv_slice` back (shrinking the advertised
+  window vs the binary). Removed; `should_read` is `queued > 0`,
+  `held_since`/`ACK_DELAY`/`set_ack_threshold` deleted, F5 upload test
+  reworked to the single prompt-read policy.
+- flag 0x20000000 = `suspendLocalRead`'s script-pipeline suspend bit,
+  not a defer-ack knob — the name collision is documented.
+- stream+tunnel+dns tests 198/0/11 ignored (exit 0).
