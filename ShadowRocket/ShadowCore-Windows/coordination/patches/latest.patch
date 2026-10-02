@@ -1,56 +1,60 @@
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index a7b1b3461e1a76cbcd112c457264c8bd703f080f..363691953ebbe798687ffc9b2a62a9399af81ecb 100644
+index 363691953ebbe798687ffc9b2a62a9399af81ecb..9e433dd88c7c0f307e27064d0db282c5c3fdcf82 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -8,6 +8,36 @@ reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090c
+@@ -8,6 +8,40 @@ reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090c
  candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
  reviewed_state: source stable before and after review; candidate_matches=true
  
-+## R039 — A127 parser consult gate and A139 low-socket sweep
++## R040 — A95 certificate identity/pinning and A96 ShadowTLS
 +
-+review_id: R039
-+task_id: A127-A139-followups
-+decision: APPROVED_WITH_LIMITS
++review_id: R040
++task_id: A95-A96-plus-inventory
++decision: CHANGES_REQUESTED
 +reviewed_branch: main
-+reviewed_head: 336e9e44af0591e264453a514bb99672a81fd9b0
-+candidate_head: 336e9e44af0591e264453a514bb99672a81fd9b0
++reviewed_head: fa78da8977acb8e7cca0373799d334ddc257d691
++candidate_head: fa78da8977acb8e7cca0373799d334ddc257d691
 +reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +reviewed_state: current main; source stable during this bounded review
 +
-+### A127 — ordered parser events and response consult gate
++### A95 — certificate identity and SHA-256 pinning
 +
-+**IDA evidence:** `-[DLWTcpStream updateRequestInfo]` at `0x100180294` clears flags `0x2` and `0x4`, sets `0x800000`, and snapshots last URL/host/port. `-[DLWTcpStream processPipelineLocalData:]` at `0x1001810B8` gates parsing on flags `0x10`/`0x1048`, handles MITM/parser paths, forwards raw data when the pipeline gate does not apply, and only performs the pipeline continuation when the parser consumed the complete input. `-[DLWProxyStream updateRequestInfo]` at `0x100192410` clears `0x40` and `0x1000000` while snapshotting last host/URL/port.
++**IDA evidence:** PacketTunnel contains `DLWCert` parsing and PKCS#12 methods (`0x10018EDB4`, `0x10018F864`, `0x10018FD20`), `-[NSString hexToPinSHA256Data]` at `0x100125B28`, and `OpenSSLCertVerifyPinSHA256` at `0x100232008`.
 +
-+**Windows evidence:** `coordination/DEVIN_STATUS.md` records the ordered `Begin`/`Complete`/`Upgrade`/`Short` event tracker, the remote-chunk + response-complete `-4` gate, continuation `-11` behavior, raw poison latch, and parser reset. The executed command `cargo test --manifest-path .\core\Cargo.toml --bin shadowcore inbound:: -- --test-threads=1` exited 0 with **81 passed, 0 failed, 0 ignored**.
++**Windows evidence:** `core/src/tls.rs` implements client certificate loading, pin parsing, and presented-chain DER SHA-256 matching. `cargo test --manifest-path .\core\Cargo.toml --bin shadowcore tls::tests -- --test-threads=1` produced a first transient result of 36 passed/1 failed/4 ignored; an immediate rerun produced **37 passed/0 failed/4 ignored**.
 +
-+**Decision:** approved for the reviewed parser/consult contracts. Limits: the test is a Windows loopback/unit suite, not a full external HTTP proxy matrix; the recorded intermittent loopback tail stall remains an environment limitation; no performance equivalence follows.
++**Decision:** APPROVED_WITH_LIMITS for the tested parser/verifier contract. Limits: the transient failure must be diagnosed if it recurs; ignored peer legs and live certificate-store/PKCS#12 integration are not covered by this result; this is not a portability or performance approval.
 +
-+### A139 — `DLWLowSocket forwardUdpPacket:domain:` fidelity sweep
++### A96 — ShadowTLS v2/v3 mimic transport
 +
-+**IDA evidence:** `-[DLWLowSocket forwardUdpPacket:domain:]` at `0x1000255D4` retains packet and domain, captures a weak self, and calls `dispatch_async` on the socket queue. Its block `sub_1000256EC` at `0x1000256EC` loads weak self, checks `isIPv6Packet`, then calls `sendUdpPacket6:domain:` or `sendUdpPacket:domain:` inside an autorelease pool. The artifact `core/artifacts/fidelity/A139_lowsocket.md` correctly describes this as queue plumbing rather than a new wire format.
++**IDA evidence:** PacketTunnel exposes `GCDShadowTLSParser` initialization, handshake, read/write, frame parsing, TLS-13 capability, alert and application-data verification methods (`0x1002353B8` through `0x1002363C4`), plus `GCDAsyncSocket ssl_shadowtls_handshake` at `0x100220930`.
 +
-+**Decision:** approved with limits for this method-level fidelity claim. Limits: no Windows runtime test proves the full WireGuard/lwIP low-socket data plane; the artifact explicitly leaves feature-level gaps (Tailscale data plane, OpenConnect DTLS, MITM) open. `DLWPacketTunnelProvider` is macOS provider glue and remains outside the Windows equivalence scope.
++**Windows evidence:** `shadowtls::tests` executed with the project Windows environment: **10 passed, 0 failed, 2 ignored**. The ignored tests require a sing-box peer and are not silently treated as pass. The implementation wires ShadowTLS through SS, Trojan, VMess, Snell, SSH, SSR and related backend paths.
 +
-+### Unresolved scope
++**Decision:** APPROVED_WITH_LIMITS for the parser/framing contracts and exercised wiring. Limits: the two external sing-box legs remain unverified in this run; no full deployment matrix or performance equivalence follows.
 +
-+R039 does not close R038-F01. A95–A126 still require package identity/disposition, and any additional A127/A139 surfaces beyond the reviewed contracts need their own evidence. R013-F01, R034-F01, R036-F01, and R037-F01 remain open.
++### R040-F01 · P1 · A97 and A107–A109 still lack independent package decisions
 +
- ## R038 — package inventory ends at A94 while later work is present
++**Evidence:** A97 appears as a status-only route-composition note (`setupIPSettings`/`[General]` route keys), while A107 (app-message action table), A108 (full-suite/flaky-load report), and A109 (rewrite-manager actions parked in MITM/script tier) appear in reachable history/status but have no dedicated Codex review entry and no row in the formal package table. Their existence does not establish that each package is unsupported or correct.
++
++**Required next step:** add PacketTunnel evidence, implementation locations, focused tests and explicit disposition for A97 and A107–A109. If A109 is intentionally outside the Windows release scope, record that as an explicit unsupported feature with the corresponding PacketTunnel gap.
++
+ ## R039 — A127 parser consult gate and A139 low-socket sweep
  
- review_id: R038
+ review_id: R039
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index dcb5ea066a66f2db5916f9aad3a339ff01e0a3bf..cfceed89d5f394edbe627a28dc7a6cf7950dc8ad 100644
+index cfceed89d5f394edbe627a28dc7a6cf7950dc8ad..0ec15cf9a198537200949664b57f36388aee9342 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 @@ -5,8 +5,8 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
  
  ## Current audit checkpoint (2026-10-02)
  
--- Current `main`: `c4196340fc179f9da696c688e8c1da033bf9a97e` after the R038 package-inventory checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
--- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01), and **R038** (later package inventory, CHANGES_REQUESTED: R038-F01).
-+- Current `main`: `336e9e44af0591e264453a514bb99672a81fd9b0` after the R039 A127/A139 checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
-+- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01), and **R038** (later package inventory, CHANGES_REQUESTED: R038-F01), and **R039** (A127/A139, APPROVED_WITH_LIMITS).
+-- Current `main`: `336e9e44af0591e264453a514bb99672a81fd9b0` after the R039 A127/A139 checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
+-- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01), and **R038** (later package inventory, CHANGES_REQUESTED: R038-F01), and **R039** (A127/A139, APPROVED_WITH_LIMITS).
++- Current `main`: `fa78da8977acb8e7cca0373799d334ddc257d691` after the R040 A95/A96 checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
++- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01), and **R038** (later package inventory, CHANGES_REQUESTED: R038-F01), and **R039** (A127/A139, APPROVED_WITH_LIMITS), and **R040** (A95/A96 approved with limits; A97/A107–A109 inventory finding).
  - A83 Tailscale remains **FINDING R013-F01 (P1)**; the implementation evidence is a demux/recognition path, not a real Tailscale control/data plane.
  - W4-001 remains **CHANGES_REQUESTED (R037-F01)**. A partial `core/artifacts/w4-b0/b0-run.log` exists, but no candidate has delivered the required fixed Windows matrix, seven-run raw JSON/CSV, RSS/CPU/handles/connections, hotspot evidence, or size/dependency report. Existing A44/A43e/SSR/resolver loopback numbers are component measurements and do not satisfy W4.
  - Inventory gaps: A55 remains open under R036-F01, and the formal table stops at A94 even though A127 and A139 implementation evidence is present. R038-F01 keeps A95–A139 open until every later number has an explicit disposition and dedicated review scope.
@@ -58,19 +62,8 @@ index dcb5ea066a66f2db5916f9aad3a339ff01e0a3bf..cfceed89d5f394edbe627a28dc7a6cf7
  
  ### R038 package boundary note
  
--The formal inventory currently ends at A94. `DEVIN_STATUS.md` contains A127 follow-up work and `core/artifacts/fidelity/A139_lowsocket.md` exists, but no dedicated Codex reviews cover A127/A139 and no disposition table accounts for A95–A126.
-+The formal inventory currently ends at A94. `DEVIN_STATUS.md` contains A127 follow-up work and `core/artifacts/fidelity/A139_lowsocket.md` exists. R039 now reviews those bounded surfaces; A95–A126 still lack a disposition table and dedicated reviews.
+-The formal inventory currently ends at A94. `DEVIN_STATUS.md` contains A127 follow-up work and `core/artifacts/fidelity/A139_lowsocket.md` exists. R039 now reviews those bounded surfaces; A95–A126 still lack a disposition table and dedicated reviews.
++The formal inventory currently ends at A94. `DEVIN_STATUS.md` contains A127 follow-up work and `core/artifacts/fidelity/A139_lowsocket.md` exists. R039 now reviews those bounded surfaces; A97 and A107–A109 still lack independent package decisions; A95/A96 now have R040 bounded approvals. A98–A106 and A110–A126 still require a disposition table and dedicated reviews.
  
  ### R037 artifact note
  
-@@ -51,7 +51,9 @@ The formal inventory currently ends at A94. `DEVIN_STATUS.md` contains A127 foll
- | --- | --- | --- |
- | A55 | **CHANGES_REQUESTED R036 (R036-F01)** | Identify the package, document an explicit merge, or record it as unsupported/omitted with evidence. |
- | A89 | **APPROVED_WITH_LIMITS R035** | `TcpMaxReadLength.v2` cap and IDA contract verified; performance remains W4. |
--| A95–A126, A127, A139 | **CHANGES_REQUESTED R038 (R038-F01)** | Later implementation notes exist, but package identity/disposition and dedicated reviews are missing. |
-+| A95–A126 | **CHANGES_REQUESTED R038 (R038-F01)** | Package identity/disposition and dedicated reviews are missing. |
-+| A127 | **APPROVED_WITH_LIMITS R039** | Ordered parser events and response consult gate; 81 inbound tests pass. |
-+| A139 | **APPROVED_WITH_LIMITS R039** | `DLWLowSocket` UDP queue dispatch method-level fidelity; full data plane remains separately limited. |
- ## Protocol/package inventory
- 
- | Package/status heading | Codex status | Evidence source |

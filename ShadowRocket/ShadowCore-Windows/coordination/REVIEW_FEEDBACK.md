@@ -8,6 +8,40 @@ reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090c
 candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 reviewed_state: source stable before and after review; candidate_matches=true
 
+## R040 — A95 certificate identity/pinning and A96 ShadowTLS
+
+review_id: R040
+task_id: A95-A96-plus-inventory
+decision: CHANGES_REQUESTED
+reviewed_branch: main
+reviewed_head: fa78da8977acb8e7cca0373799d334ddc257d691
+candidate_head: fa78da8977acb8e7cca0373799d334ddc257d691
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during this bounded review
+
+### A95 — certificate identity and SHA-256 pinning
+
+**IDA evidence:** PacketTunnel contains `DLWCert` parsing and PKCS#12 methods (`0x10018EDB4`, `0x10018F864`, `0x10018FD20`), `-[NSString hexToPinSHA256Data]` at `0x100125B28`, and `OpenSSLCertVerifyPinSHA256` at `0x100232008`.
+
+**Windows evidence:** `core/src/tls.rs` implements client certificate loading, pin parsing, and presented-chain DER SHA-256 matching. `cargo test --manifest-path .\core\Cargo.toml --bin shadowcore tls::tests -- --test-threads=1` produced a first transient result of 36 passed/1 failed/4 ignored; an immediate rerun produced **37 passed/0 failed/4 ignored**.
+
+**Decision:** APPROVED_WITH_LIMITS for the tested parser/verifier contract. Limits: the transient failure must be diagnosed if it recurs; ignored peer legs and live certificate-store/PKCS#12 integration are not covered by this result; this is not a portability or performance approval.
+
+### A96 — ShadowTLS v2/v3 mimic transport
+
+**IDA evidence:** PacketTunnel exposes `GCDShadowTLSParser` initialization, handshake, read/write, frame parsing, TLS-13 capability, alert and application-data verification methods (`0x1002353B8` through `0x1002363C4`), plus `GCDAsyncSocket ssl_shadowtls_handshake` at `0x100220930`.
+
+**Windows evidence:** `shadowtls::tests` executed with the project Windows environment: **10 passed, 0 failed, 2 ignored**. The ignored tests require a sing-box peer and are not silently treated as pass. The implementation wires ShadowTLS through SS, Trojan, VMess, Snell, SSH, SSR and related backend paths.
+
+**Decision:** APPROVED_WITH_LIMITS for the parser/framing contracts and exercised wiring. Limits: the two external sing-box legs remain unverified in this run; no full deployment matrix or performance equivalence follows.
+
+### R040-F01 · P1 · A97 and A107–A109 still lack independent package decisions
+
+**Evidence:** A97 appears as a status-only route-composition note (`setupIPSettings`/`[General]` route keys), while A107 (app-message action table), A108 (full-suite/flaky-load report), and A109 (rewrite-manager actions parked in MITM/script tier) appear in reachable history/status but have no dedicated Codex review entry and no row in the formal package table. Their existence does not establish that each package is unsupported or correct.
+
+**Required next step:** add PacketTunnel evidence, implementation locations, focused tests and explicit disposition for A97 and A107–A109. If A109 is intentionally outside the Windows release scope, record that as an explicit unsupported feature with the corresponding PacketTunnel gap.
+
 ## R039 — A127 parser consult gate and A139 low-socket sweep
 
 review_id: R039
