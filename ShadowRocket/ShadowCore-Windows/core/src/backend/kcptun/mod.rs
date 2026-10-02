@@ -156,7 +156,18 @@ impl Cfg {
         if let Some(v) = get_i("acknodelay") {
             c.acknodelay = Some(v != 0);
         }
-        // `configWithDictionary:`'s final clamps: keepalive ≥5, smuxver ∈{1,2}.
+        // `configWithDictionary:`'s final pass: empty strings reset to the
+        // defaults (mode→fast, crypt→aes, key→"it's a secrect"), keepalive
+        // clamps to ≥5, smuxver only survives as 2.
+        if c.mode.is_empty() {
+            c.mode = "fast".into();
+        }
+        if c.crypt.is_empty() {
+            c.crypt = "aes".into();
+        }
+        if c.key.is_empty() {
+            c.key = "it's a secrect".into();
+        }
         if c.keepalive < 5 {
             c.keepalive = 5;
         }
@@ -355,6 +366,16 @@ mod tests {
         assert_eq!(c.smuxver, 2);
         assert_eq!(c.keepalive, 5); // binary clamps keepalive ≥ 5
         assert!(!c.nocomp);
+    }
+
+    #[test]
+    fn cfg_empty_strings_reset_to_defaults() {
+        // `configWithDictionary:` resets zero-length mode/crypt/key.
+        let m = serde_json::json!({"mode": "", "crypt": "", "key": ""});
+        let c = Cfg::from_plugin_params(m.as_object().unwrap());
+        assert_eq!(c.mode, "fast");
+        assert_eq!(c.crypt, "aes");
+        assert_eq!(c.key, "it's a secrect");
     }
 
     #[test]
