@@ -5,7 +5,7 @@ reviewed_branch: main
 reviewed_head: d76c1fe588e2e91ee7a01634813424a161604213
 candidate_head: d76c1fe588e2e91ee7a01634813424a161604213
 reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
-candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cc9bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 reviewed_state: current main; source stable during review
 
 ## R029 — A24–A31 QUIC/IP protocol cluster approved with explicit peer and performance limits
