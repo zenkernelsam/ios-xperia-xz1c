@@ -5,8 +5,8 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
 
 ## Current audit checkpoint (2026-10-02)
 
-- Current `main`: `8f6a356becdcba32292bc78daddf20b63650f06d` after the R041 A131–A140 checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
-- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01), and **R038** (later package inventory, CHANGES_REQUESTED: R038-F01), and **R039** (A127/A139, APPROVED_WITH_LIMITS), and **R040** (A95/A96 approved with limits; A97/A107–A109 inventory finding), and **R041** (A131–A140 bounded evidence; A131/A134/A137/A138 disposition finding).
+- Current `main`: `cfa737bbf5c71db30f657247ca765c3b5485bc0a` after the R042 late-commit inventory checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
+- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01), and **R038** (later package inventory, CHANGES_REQUESTED: R038-F01), and **R039** (A127/A139, APPROVED_WITH_LIMITS), and **R040** (A95/A96 approved with limits; A97/A107–A109 inventory finding), and **R041** (A131–A140 bounded evidence; A131/A134/A137/A138 disposition finding), and **R042** (late commit inventory, CHANGES_REQUESTED: R042-F01).
 - A83 Tailscale remains **FINDING R013-F01 (P1)**; the implementation evidence is a demux/recognition path, not a real Tailscale control/data plane.
 - W4-001 remains **CHANGES_REQUESTED (R037-F01)**. A partial `core/artifacts/w4-b0/b0-run.log` exists, but no candidate has delivered the required fixed Windows matrix, seven-run raw JSON/CSV, RSS/CPU/handles/connections, hotspot evidence, or size/dependency report. Existing A44/A43e/SSR/resolver loopback numbers are component measurements and do not satisfy W4.
 - Inventory gaps: A55 remains open under R036-F01, and the formal table stops at A94 even though A127 and A139 implementation evidence is present. R038-F01 keeps A95–A139 open until every later number has an explicit disposition and dedicated review scope.
@@ -21,9 +21,13 @@ The first hot-path evidence requiring W4 measurement is: `core/src/cipher.rs` co
 
 This pre-audit does not create a release decision and does not replace a fingerprinted W4 candidate.
 
+### R042 late-commit note
+
+`core/artifacts/late_commit_inventory.txt` contains 156 non-merge commits from September 30 through October 2, 2026. They include source and harness changes beyond the current numbered package rows; a commit-to-scope map is required before the ultimate audit can claim complete post-R011 coverage.
+
 ### R038 package boundary note
 
-The formal inventory currently ends at A94. `DEVIN_STATUS.md` contains A127 follow-up work and `core/artifacts/fidelity/A139_lowsocket.md` exists. R039 now reviews those bounded surfaces; A97 and A107–A109 still lack independent package decisions; A95/A96 now have R040 bounded approvals. A98–A106 and A110–A126 still require a disposition table and dedicated reviews. R041 additionally keeps A131/A134/A138 package identity open and links A137 to R012.
+The formal inventory currently ends at A94. `DEVIN_STATUS.md` contains A127 follow-up work and `core/artifacts/fidelity/A139_lowsocket.md` exists. R039 now reviews those bounded surfaces; A97 and A107–A109 still lack independent package decisions; A95/A96 now have R040 bounded approvals. A98–A106 and A110–A126 still require a disposition table and dedicated reviews. R041 additionally keeps A131/A134/A138 package identity open and links A137 to R012. R042 keeps the 156-commit late-source set open until every commit has a package or cross-cutting review scope.
 
 ### R037 artifact note
 

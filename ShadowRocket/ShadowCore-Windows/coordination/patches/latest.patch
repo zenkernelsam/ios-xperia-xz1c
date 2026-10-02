@@ -1,77 +1,63 @@
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 9e433dd88c7c0f307e27064d0db282c5c3fdcf82..66c1be21618d5f2f5f33efa6bf90dd43754a8073 100644
+index 66c1be21618d5f2f5f33efa6bf90dd43754a8073..95c32d2e9154b48f723a64fddb8c42fe605ea0ae 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -8,6 +8,34 @@ reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090c
+@@ -8,6 +8,28 @@ reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090c
  candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
  reviewed_state: source stable before and after review; candidate_matches=true
  
-+## R041 — A131–A140 late fidelity and interop evidence
++## R042 — post-R011 source commits exceed the numbered package ledger
 +
-+review_id: R041
-+task_id: A131-A140
++review_id: R042
++task_id: post-R011-commit-inventory
 +decision: CHANGES_REQUESTED
 +reviewed_branch: main
-+reviewed_head: 8f6a356becdcba32292bc78daddf20b63650f06d
-+candidate_head: 8f6a356becdcba32292bc78daddf20b63650f06d
++reviewed_head: cfa737bbf5c71db30f657247ca765c3b5485bc0a
++candidate_head: cfa737bbf5c71db30f657247ca765c3b5485bc0a
 +reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
-+reviewed_state: current main; source stable during this bounded ledger review
++reviewed_state: current main; source stable during this bounded inventory review
 +
-+### Bounded conclusions
++### R042-F01 · P1 · substantial late source work is not mapped to package/review scope
 +
-+- **A132 — APPROVED_WITH_LIMITS:** Devin's recorded evidence identifies PacketTunnel KCP anchors `+[DLWKcpConfig configWithDictionary:]` (`0x1003F3878`), `-[DLWKcpSession kcpInput:length:]` (`0x10016F40C`), `kcpUpdate` (`0x10016F0B0`), and the FEC group semantics. The status records 5 FEC regressions and `kcptun` 17/17 green after fixing group consumption, 30-second sweep gating, asymmetric paws behavior, direct/recovered length handling, and empty-default parsing. This is accepted as a bounded KCP/FEC fidelity review; no general performance approval follows.
-+- **A133 — APPROVED_WITH_LIMITS:** scheduler leeway and UoT/stream teardown behavior are documented as non-wire/lifecycle contracts, with the status recording no divergence. The dead `removeAnyStreams` selector must not be treated as a required Windows feature.
-+- **A135/A136 — APPROVED_WITH_LIMITS:** status records 17/17 sing-box TCP/UDP cells, then identifies the H3 DATAGRAM setting as the real hy2 UDP failure and records the fix plus 10/10 serial and 8/8 parallel clean rounds. This is independent interop evidence for the exercised cells, not PacketTunnel performance proof.
-+- **A139 — already covered by R039:** Snell live-IDA method-level review and A139 low-socket review are not silently duplicated here.
-+- **A140 — APPROVED_WITH_LIMITS:** status records a 28/28 ignored-test interop matrix and rechecks the W3 harness. The matrix is useful evidence but contains no per-cell raw artifact in the current audit package and overlaps W3/R012 for the admin portion.
++**Evidence:** `core/artifacts/late_commit_inventory.txt` records **156 non-merge commits** from 2026-09-30 through 2026-10-02. The list includes source changes for SS2022/+114/+117, ECH and ALPN, socket lifecycle and connect deadlines, policy feedback, HTTP/inbound rewrite and zero-copy relay paths, AnyTLS/VLESS-ENC, QUIC/UDP interop, KCP/Sudoku/UoT, and W3/W4 harness work. The formal package table and review headings do not provide a one-to-one disposition for this late commit set; several entries have only status notes or are outside any A-number heading.
 +
-+### R041-F01 · P1 · A131/A134/A137/A138 and package boundary are not independently dispositioned
++**Impact:** passing reviews for earlier packages cannot be assumed to cover later source changes. The requested “all later SWE-2 work audited” claim remains unproven even where the code has tests or IDA notes. The late commits also contain the performance-critical paths that matter to the user (copy avoidance, socket scheduling, lock/flush behavior), so a functional package table alone is insufficient.
 +
-+**Evidence:** reachable history contains an A131 Sudoku lifecycle/B0 record, A134 full-class cross-check, A137 second-admin-run status, and later A139/A140 notes, but the formal package table and review feedback do not give A131, A134, A137, or A138 separate package decisions. A137's administrator material is already within the R012 W3 decision and should be linked rather than counted as a new protocol approval. A131/A134/A138 need explicit identity, source locations, PacketTunnel anchors, tests, and either a dedicated review or an explicit “process/status only” disposition.
++**Required next step:** create a commit-to-scope map for every late commit: package ID or explicit cross-cutting scope, source files, PacketTunnel/IDA evidence, tests, performance relevance, and review ID. Group commits only when the grouping has a stated invariant and shared evidence. Keep W4 performance claims separate from functional approvals.
 +
-+**Required next step:** add a stable A131–A140 disposition table that separates protocol behavior from harness/status work, links A137 to R012, identifies whether A138 exists, and stores the raw 28-cell matrix if A140 is intended as an acceptance artifact. Do not extend the bounded A132/A133/A135/A136 conclusions to unlisted package numbers.
++**Artifact:** `core/artifacts/late_commit_inventory.txt` is the reproducible starting list generated from `git log --all --no-merges --since 2026-09-30 --until 2026-10-02`.
 +
-+**Limits:** the A132/A133/A135/A136/A140 conclusions above rely partly on committed `DEVIN_STATUS.md` transcripts; they are not a substitute for rerunning every historical command under the current toolchain.
-+
- ## R040 — A95 certificate identity/pinning and A96 ShadowTLS
+ ## R041 — A131–A140 late fidelity and interop evidence
  
- review_id: R040
+ review_id: R041
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index 0ec15cf9a198537200949664b57f36388aee9342..f3d949e9c22755c3bb2f51f6b59e305af449bf18 100644
+index f3d949e9c22755c3bb2f51f6b59e305af449bf18..d691d33b03807868319c685550940597065ff4d1 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 @@ -5,8 +5,8 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
  
  ## Current audit checkpoint (2026-10-02)
  
--- Current `main`: `fa78da8977acb8e7cca0373799d334ddc257d691` after the R040 A95/A96 checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
--- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01), and **R038** (later package inventory, CHANGES_REQUESTED: R038-F01), and **R039** (A127/A139, APPROVED_WITH_LIMITS), and **R040** (A95/A96 approved with limits; A97/A107–A109 inventory finding).
-+- Current `main`: `8f6a356becdcba32292bc78daddf20b63650f06d` after the R041 A131–A140 checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
-+- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01), and **R038** (later package inventory, CHANGES_REQUESTED: R038-F01), and **R039** (A127/A139, APPROVED_WITH_LIMITS), and **R040** (A95/A96 approved with limits; A97/A107–A109 inventory finding), and **R041** (A131–A140 bounded evidence; A131/A134/A137/A138 disposition finding).
+-- Current `main`: `8f6a356becdcba32292bc78daddf20b63650f06d` after the R041 A131–A140 checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
+-- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01), and **R038** (later package inventory, CHANGES_REQUESTED: R038-F01), and **R039** (A127/A139, APPROVED_WITH_LIMITS), and **R040** (A95/A96 approved with limits; A97/A107–A109 inventory finding), and **R041** (A131–A140 bounded evidence; A131/A134/A137/A138 disposition finding).
++- Current `main`: `cfa737bbf5c71db30f657247ca765c3b5485bc0a` after the R042 late-commit inventory checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
++- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01), and **R038** (later package inventory, CHANGES_REQUESTED: R038-F01), and **R039** (A127/A139, APPROVED_WITH_LIMITS), and **R040** (A95/A96 approved with limits; A97/A107–A109 inventory finding), and **R041** (A131–A140 bounded evidence; A131/A134/A137/A138 disposition finding), and **R042** (late commit inventory, CHANGES_REQUESTED: R042-F01).
  - A83 Tailscale remains **FINDING R013-F01 (P1)**; the implementation evidence is a demux/recognition path, not a real Tailscale control/data plane.
  - W4-001 remains **CHANGES_REQUESTED (R037-F01)**. A partial `core/artifacts/w4-b0/b0-run.log` exists, but no candidate has delivered the required fixed Windows matrix, seven-run raw JSON/CSV, RSS/CPU/handles/connections, hotspot evidence, or size/dependency report. Existing A44/A43e/SSR/resolver loopback numbers are component measurements and do not satisfy W4.
  - Inventory gaps: A55 remains open under R036-F01, and the formal table stops at A94 even though A127 and A139 implementation evidence is present. R038-F01 keeps A95–A139 open until every later number has an explicit disposition and dedicated review scope.
-@@ -23,7 +23,7 @@ This pre-audit does not create a release decision and does not replace a fingerp
+@@ -21,9 +21,13 @@ The first hot-path evidence requiring W4 measurement is: `core/src/cipher.rs` co
  
+ This pre-audit does not create a release decision and does not replace a fingerprinted W4 candidate.
+ 
++### R042 late-commit note
++
++`core/artifacts/late_commit_inventory.txt` contains 156 non-merge commits from September 30 through October 2, 2026. They include source and harness changes beyond the current numbered package rows; a commit-to-scope map is required before the ultimate audit can claim complete post-R011 coverage.
++
  ### R038 package boundary note
  
--The formal inventory currently ends at A94. `DEVIN_STATUS.md` contains A127 follow-up work and `core/artifacts/fidelity/A139_lowsocket.md` exists. R039 now reviews those bounded surfaces; A97 and A107–A109 still lack independent package decisions; A95/A96 now have R040 bounded approvals. A98–A106 and A110–A126 still require a disposition table and dedicated reviews.
-+The formal inventory currently ends at A94. `DEVIN_STATUS.md` contains A127 follow-up work and `core/artifacts/fidelity/A139_lowsocket.md` exists. R039 now reviews those bounded surfaces; A97 and A107–A109 still lack independent package decisions; A95/A96 now have R040 bounded approvals. A98–A106 and A110–A126 still require a disposition table and dedicated reviews. R041 additionally keeps A131/A134/A138 package identity open and links A137 to R012.
+-The formal inventory currently ends at A94. `DEVIN_STATUS.md` contains A127 follow-up work and `core/artifacts/fidelity/A139_lowsocket.md` exists. R039 now reviews those bounded surfaces; A97 and A107–A109 still lack independent package decisions; A95/A96 now have R040 bounded approvals. A98–A106 and A110–A126 still require a disposition table and dedicated reviews. R041 additionally keeps A131/A134/A138 package identity open and links A137 to R012.
++The formal inventory currently ends at A94. `DEVIN_STATUS.md` contains A127 follow-up work and `core/artifacts/fidelity/A139_lowsocket.md` exists. R039 now reviews those bounded surfaces; A97 and A107–A109 still lack independent package decisions; A95/A96 now have R040 bounded approvals. A98–A106 and A110–A126 still require a disposition table and dedicated reviews. R041 additionally keeps A131/A134/A138 package identity open and links A137 to R012. R042 keeps the 156-commit late-source set open until every commit has a package or cross-cutting review scope.
  
  ### R037 artifact note
  
-@@ -52,6 +52,13 @@ The formal inventory currently ends at A94. `DEVIN_STATUS.md` contains A127 foll
- | A55 | **CHANGES_REQUESTED R036 (R036-F01)** | Identify the package, document an explicit merge, or record it as unsupported/omitted with evidence. |
- | A89 | **APPROVED_WITH_LIMITS R035** | `TcpMaxReadLength.v2` cap and IDA contract verified; performance remains W4. |
- | A95–A126 | **CHANGES_REQUESTED R038 (R038-F01)** | Package identity/disposition and dedicated reviews are missing. |
-+| A131 | **APPROVED_WITH_LIMITS R041** | KCP/FEC/scheduler/interop evidence bounded; package boundaries still require disposition. |
-+| A132 | **APPROVED_WITH_LIMITS R041** | KCP/FEC fidelity sweep; no performance approval. |
-+| A133 | **APPROVED_WITH_LIMITS R041** | scheduler/UoT lifecycle sweep; dead selector is not a feature. |
-+| A135–A136 | **APPROVED_WITH_LIMITS R041** | sing-box matrix and H3 DATAGRAM fix evidence. |
-+| A137 | **LINK TO R012 / disposition required** | W3 admin rerun, not a new protocol package. |
-+| A138 | **CHANGES_REQUESTED R041 (R041-F01)** | No independent package identity/disposition found. |
-+| A140 | **APPROVED_WITH_LIMITS R041** | 28/28 interop transcript; raw matrix artifact still required. |
- | A127 | **APPROVED_WITH_LIMITS R039** | Ordered parser events and response consult gate; 81 inbound tests pass. |
- | A139 | **APPROVED_WITH_LIMITS R039** | `DLWLowSocket` UDP queue dispatch method-level fidelity; full data plane remains separately limited. |
- ## Protocol/package inventory

@@ -8,6 +8,28 @@ reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090c
 candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 reviewed_state: source stable before and after review; candidate_matches=true
 
+## R042 — post-R011 source commits exceed the numbered package ledger
+
+review_id: R042
+task_id: post-R011-commit-inventory
+decision: CHANGES_REQUESTED
+reviewed_branch: main
+reviewed_head: cfa737bbf5c71db30f657247ca765c3b5485bc0a
+candidate_head: cfa737bbf5c71db30f657247ca765c3b5485bc0a
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during this bounded inventory review
+
+### R042-F01 · P1 · substantial late source work is not mapped to package/review scope
+
+**Evidence:** `core/artifacts/late_commit_inventory.txt` records **156 non-merge commits** from 2026-09-30 through 2026-10-02. The list includes source changes for SS2022/+114/+117, ECH and ALPN, socket lifecycle and connect deadlines, policy feedback, HTTP/inbound rewrite and zero-copy relay paths, AnyTLS/VLESS-ENC, QUIC/UDP interop, KCP/Sudoku/UoT, and W3/W4 harness work. The formal package table and review headings do not provide a one-to-one disposition for this late commit set; several entries have only status notes or are outside any A-number heading.
+
+**Impact:** passing reviews for earlier packages cannot be assumed to cover later source changes. The requested “all later SWE-2 work audited” claim remains unproven even where the code has tests or IDA notes. The late commits also contain the performance-critical paths that matter to the user (copy avoidance, socket scheduling, lock/flush behavior), so a functional package table alone is insufficient.
+
+**Required next step:** create a commit-to-scope map for every late commit: package ID or explicit cross-cutting scope, source files, PacketTunnel/IDA evidence, tests, performance relevance, and review ID. Group commits only when the grouping has a stated invariant and shared evidence. Keep W4 performance claims separate from functional approvals.
+
+**Artifact:** `core/artifacts/late_commit_inventory.txt` is the reproducible starting list generated from `git log --all --no-merges --since 2026-09-30 --until 2026-10-02`.
+
 ## R041 — A131–A140 late fidelity and interop evidence
 
 review_id: R041
