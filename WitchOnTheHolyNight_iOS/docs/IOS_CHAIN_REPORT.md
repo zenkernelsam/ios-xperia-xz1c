@@ -1,18 +1,18 @@
 # iOS 段无人值守结果
 
-- 运行时间：2026-10-01 23:45:58
+- 运行时间：2026-10-02 00:16:03
 - 静态库：已就绪
 - 链条结果：完成
 - IPA：两个 IPA 都已产出
 
 ## 产物
 
-- `WitchOnTheHolyNight_1.0.54.ipa`（1.1G）
-- `WitchOnTheHolyNight_1.0.56.ipa`（1.1G）
 - `WitchOnTheHolyNight_1.0.58.ipa`（1.1G）
-- `WitchOnTheHolyNight-lite_1.0.55.ipa`（ 63M）
-- `WitchOnTheHolyNight-lite_1.0.57.ipa`（ 63M）
+- `WitchOnTheHolyNight_1.0.60.ipa`（1.1G）
+- `WitchOnTheHolyNight_1.0.62.ipa`（1.1G）
 - `WitchOnTheHolyNight-lite_1.0.59.ipa`（ 63M）
+- `WitchOnTheHolyNight-lite_1.0.61.ipa`（ 63M）
+- `WitchOnTheHolyNight-lite_1.0.63.ipa`（ 63M）
 
 ## 关键日志
 
@@ -41,7 +41,7 @@
   [32m✓[0m Documents 对文件 App 可见（lite 包资源放置的前提）（UIFileSharingEnabled=true）
   [32m✓[0m 支持原地打开 Documents 文件（LSSupportsOpeningDocumentsInPlace=true）
   [32m✓[0m 禁用 iPad 多任务缩放（避免画面被改成非 16:9）（UIRequiresFullScreen=true）
-  [32m✓[0m 版本号合法：1.0.59
+  [32m✓[0m 版本号合法：1.0.63
   [32m✓[0m 仅横屏方向
 
 [1m资源[0m
@@ -49,7 +49,7 @@
 
 [1m结果：13 通过，0 失败，0 警告[0m
 可以导入 LiveContainer ✓
-[23:45:58] 自查通过：WitchOnTheHolyNight-lite_1.0.59.ipa
+[00:16:03] 自查通过：WitchOnTheHolyNight-lite_1.0.63.ipa
 
 ===== 阶段 D：写报告 + git 备份 =====
 

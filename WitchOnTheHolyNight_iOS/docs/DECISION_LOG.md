@@ -477,3 +477,33 @@ flutter analyze 0 / test 46/46 / test_scripts 79/79 / smoke 5/5；
 0011-0024 重生成并在干净 worktree 逐字节核对。
 **真机待验证**：厚重场景 Flutter UI 全程可点；[won-hb] 若在引擎卡时
 继续报 api=engine_tick(worker) 即证明隔离成功；迁移→装 lite→启动链路。
+
+## 决策 18（patchset=0025）· 极度卡顿：glFinish 排空 GPU + 派发等回执堵 Dart
+
+**0024 真机证据**（00:03 会话，两份日志同源）：
+- 隔离生效（设置钮可调出、UI 不再陪葬），但**全界面极度卡顿**：
+  `[won-hb] alive tick=75 (+2)` —— 工作线程每 5s 只完成 2 个 tick
+  （每 tick ~2.5s）；Dart 侧 47s 只数到 tick=600（~13Hz）。
+- `api=engine_tick:Run`、`追帧超限 past=65` 稳态 ⇒ Run() 本体 ~65ms，
+  **剩下 ~2.4s 耗在 tick 末尾的 glFinish**——ANGLE/Metal 上它把整条
+  命令队列排空到秒级，且 GPU 长占让 Flutter raster 一同挨饿。
+- 第二病灶：0024 派发器的 `cv_done.wait_for(60ms)` 在**同步 FFI** 里
+  等回执——引擎慢时每帧堵满预算，Dart isolate 只有 ~20% 时间片 →
+  设置钮/滑动/界面元素全卡。这就是「整个 flutter 都卡顿」的机制。
+
+**改动**：
+1. `glFinish → glFlush`（engine_api tick 末 + ui_stubs 呈现路两处）：
+   回到 0022 真机验证无撕裂的形态；单缓冲读写重叠若再现，正解是
+   IOSurface 双缓冲轮换，不是 CPU 等 GPU 排空。
+2. `engine_tick` 派发改**纯 fire-and-forget**：删 cv_done 等待，
+   返回**上一帧**的 last_result——TERMINATED 晚 ~16ms 传达
+   （exitgame 链路经 impl->last_error 句柄级错误仍可达，无损）。
+   Dart isolate 从此不再被 FFI 内部等待堵死。
+3. `ProgressAllTimer 追帧超限` 日志限流（120 次/条）：慢设备上
+   past≈65 是稳态，每 tick 一条 warn 的文件 I/O 本身加剧拖慢。
+
+**验证**：macOS/iOS release 编译链接过；合集补丁 0011-0025 重生成
+（改用临时 commit 差集法，杜绝编号补丁内容重复混入）并在干净
+worktree 逐字节核对。
+**真机待验证**：帧率恢复 0022 水平、UI 全程流畅、exitgame 仍干净退出；
+若仍慢看 `[won-hb]` 新相位 `engine_tick:present`/`Run` 耗时分布。
