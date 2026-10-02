@@ -25,7 +25,7 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
 | --- | --- | --- |
 |    A67 自主包 — `icmp-auto-reply` 默认回包 + `use-local-host-item-for-proxy` + parseGeneral 全审计收尾 | **APPROVED_WITH_LIMITS R032** | coordination/DEVIN_STATUS.md |
 |    A44 自主包 — `DLWHTTP3Session` 全克隆（HTTP/3 QUIC CONNECT + TrustTunnel3） | **APPROVED R014** | coordination/REVIEW_FEEDBACK.md#R014
-|    A37+ 自主包 — 命名错误串全量复审（跨后端 `closeWithReason`/`failWithReason` 词汇表 vs 语料逐站点核对） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+|    A37+ 自主包 — 命名错误串全量复审（跨后端 `closeWithReason`/`failWithReason` 词汇表 vs 语料逐站点核对） | **APPROVED_WITH_LIMITS R033** | coordination/DEVIN_STATUS.md |
 |    A43e 自主包 — XHTTP 三方言性能测量腿 + 量具暴露的四项真传输缺陷修复 | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
 |    A43d 自主包 — XHTTP 命名错误串全量对齐（`closeWithReason` 词汇表逐站点克隆 + `<%@>`=server.uuid 插值 + sendmsg/cert/read_pkt 错误阶梯） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
 |    A43c 自主包 — XHTTP h3 方言（`DLWXHTTP3Socket` 全克隆 + 四条真 QUIC/H3 loopback 互通腿） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
@@ -58,27 +58,27 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
 |    A29 自主包 — SSH（ssh_session 全克隆：SSH-2.0 banner `ssh_session_1.0` + 完整 KEX/密码套件 + password/PEM/OpenSSH 双认证 + direct-tcpip 信道 + BadVPN-udpgw 双方言 + hpkp 钉扎，golang.org/x/crypto/ssh 独立栈六腿实证） | **APPROVED R029 (limits)** | coordination/DEVIN_STATUS.md |
 |    A30 自主包 — OpenConnect/AnyConnect（DLWOpenConnectBackend/DLWOpenConnectSocket/DLWOpenConnectXMLParser 全克隆：TLS → aggregate-auth XML → CONNECT → CSTP 帧 + smoltcp IP 栈，ocserv 1.1.3 真服务端六腿实证） | **APPROVED R029 (limits)** | coordination/DEVIN_STATUS.md |
 |    A31 自主包 — MASQUE（DLWMasqueBackend 全克隆：Cloudflare 式 cf-connect-ip —— H3 extended CONNECT + QUIC DATAGRAM 承载 IP 包 + ROUTE_ADVERTISEMENT capsule + H2 fallback，quic-go http3 / Go http2 独立栈九腿实证） | **APPROVED R029 (limits)** | coordination/DEVIN_STATUS.md |
-|    A17 自主包 — Shadowsocks UDP-over-TCP（UoT v1/v2，替换原生 UDP，sing-box 双腿实证） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A16 自主包 — Snell v1–v5 `obfs=http`/`tls` + selfTLS 传输层接通（11 腿实证） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A15 自主包 — Shadowsocks obfs 全矩阵接通（http/h1/cdn/httpupgrade/tls/websocket/wss/ssl 八腿实证） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A14 自主包 — VMess·VLESS `obfs=http`（flag 0x10）接通（vs Xray 两腿全过，修复死锁） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A13 自主包 — VMess·VLESS `websocket`/`httpupgrade`/`?ed=` 接通（vs Xray 五腿全过） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A12 自主包 — `DLWWSBackend` 真 WebSocket 帧层（RFC 6455 客户端）+ Trojan `websocket`/`httpupgrade` 接通 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A11 自主包 — 共用 HTTP 请求 obfs 层（`httpRequstWrap`/`httpResponseParse` 克隆）+ Brook ws/websocket/wss 接通 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A10 自主包 — Brook（`DLWBrookBackend` 克隆：mode-8 SS chunk + HKDF-brook + 时间戳奇偶头） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A9 自主包 — Snell session 流（cmd 5，`usesSessionCrypto` 全克隆；修正 v2 语义） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A8 自主包 — Socks5/SSocks5 + HTTP/HTTPS 出站代理（`DLWSocksBackend`/`DLWHTTPBackend` 克隆） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A7 自主包 — Snell v6 `v6Mode` 0（shaped，`sub_1001585CC` mode-0 全克隆） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A6 续自主包 — Snell v6 `v6Mode` 1/2（`sub_1001585CC` 克隆） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A6 自主包 — Snell v1–v5（DLWSnellBackend 克隆） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A5 自主包 — DoH（DLWDohSocket 克隆：HTTP/1.1 + HTTP/2） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A4 自主包 — VLESS UDP（UoT 帧式） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A3 自主包 — Trojan UDP（`cmd 0x03` UDP ASSOCIATE） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A2 自主包 — VMess UDP（`CMD_UDP` 数据报通道） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A1 自主包 — `gw:80` 控制信道（DLWTunnelControlDispatcher 克隆） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    W3-001 交付（Windows TUN/Wintun — 免权限项全部完成，真网卡腿待用户一次管理员运行） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    W2-001 交付（独立互通量具固定 + 量具可信验证） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    W1-001 交付（R003-F01 + W1 findings 定向复核） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+|    A17 自主包 — Shadowsocks UDP-over-TCP（UoT v1/v2，替换原生 UDP，sing-box 双腿实证） | **APPROVED_WITH_LIMITS R033** | coordination/DEVIN_STATUS.md |
+|    A16 自主包 — Snell v1–v5 `obfs=http`/`tls` + selfTLS 传输层接通（11 腿实证） | **APPROVED_WITH_LIMITS R033** | coordination/DEVIN_STATUS.md |
+|    A15 自主包 — Shadowsocks obfs 全矩阵接通（http/h1/cdn/httpupgrade/tls/websocket/wss/ssl 八腿实证） | **APPROVED_WITH_LIMITS R033** | coordination/DEVIN_STATUS.md |
+|    A14 自主包 — VMess·VLESS `obfs=http`（flag 0x10）接通（vs Xray 两腿全过，修复死锁） | **APPROVED_WITH_LIMITS R033** | coordination/DEVIN_STATUS.md |
+|    A13 自主包 — VMess·VLESS `websocket`/`httpupgrade`/`?ed=` 接通（vs Xray 五腿全过） | **APPROVED_WITH_LIMITS R033** | coordination/DEVIN_STATUS.md |
+|    A12 自主包 — `DLWWSBackend` 真 WebSocket 帧层（RFC 6455 客户端）+ Trojan `websocket`/`httpupgrade` 接通 | **APPROVED_WITH_LIMITS R033** | coordination/DEVIN_STATUS.md |
+|    A11 自主包 — 共用 HTTP 请求 obfs 层（`httpRequstWrap`/`httpResponseParse` 克隆）+ Brook ws/websocket/wss 接通 | **APPROVED_WITH_LIMITS R033** | coordination/DEVIN_STATUS.md |
+|    A10 自主包 — Brook（`DLWBrookBackend` 克隆：mode-8 SS chunk + HKDF-brook + 时间戳奇偶头） | **APPROVED_WITH_LIMITS R033** | coordination/DEVIN_STATUS.md |
+|    A9 自主包 — Snell session 流（cmd 5，`usesSessionCrypto` 全克隆；修正 v2 语义） | **APPROVED_WITH_LIMITS R033** | coordination/DEVIN_STATUS.md |
+|    A8 自主包 — Socks5/SSocks5 + HTTP/HTTPS 出站代理（`DLWSocksBackend`/`DLWHTTPBackend` 克隆） | **APPROVED_WITH_LIMITS R033** | coordination/DEVIN_STATUS.md |
+|    A7 自主包 — Snell v6 `v6Mode` 0（shaped，`sub_1001585CC` mode-0 全克隆） | **APPROVED_WITH_LIMITS R033** | coordination/DEVIN_STATUS.md |
+|    A6 续自主包 — Snell v6 `v6Mode` 1/2（`sub_1001585CC` 克隆） | **APPROVED_WITH_LIMITS R033** | coordination/DEVIN_STATUS.md |
+|    A6 自主包 — Snell v1–v5（DLWSnellBackend 克隆） | **APPROVED_WITH_LIMITS R033** | coordination/DEVIN_STATUS.md |
+|    A5 自主包 — DoH（DLWDohSocket 克隆：HTTP/1.1 + HTTP/2） | **APPROVED_WITH_LIMITS R033** | coordination/DEVIN_STATUS.md |
+|    A4 自主包 — VLESS UDP（UoT 帧式） | **APPROVED_WITH_LIMITS R033** | coordination/DEVIN_STATUS.md |
+|    A3 自主包 — Trojan UDP（`cmd 0x03` UDP ASSOCIATE） | **APPROVED_WITH_LIMITS R033** | coordination/DEVIN_STATUS.md |
+|    A2 自主包 — VMess UDP（`CMD_UDP` 数据报通道） | **APPROVED_WITH_LIMITS R033** | coordination/DEVIN_STATUS.md |
+|    A1 自主包 — `gw:80` 控制信道（DLWTunnelControlDispatcher 克隆） | **APPROVED_WITH_LIMITS R033** | coordination/DEVIN_STATUS.md |
+|    W3-001 交付（Windows TUN/Wintun — 免权限项全部完成，真网卡腿待用户一次管理员运行） | **APPROVED R012** | coordination/DEVIN_STATUS.md |
+|    W2-001 交付（独立互通量具固定 + 量具可信验证） | **APPROVED R007** | coordination/DEVIN_STATUS.md |
+|    W1-001 交付（R003-F01 + W1 findings 定向复核） | **APPROVED R005** | coordination/DEVIN_STATUS.md |
 |    W1 findings 定向回归对照（均有定向用例，非仅依赖全量计数） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    W1 验证证据（2026-09-22） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    W1 改动摘要（均含回归测试） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
@@ -149,6 +149,7 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
 - A18–A94 and later inbound/DNS/rules/TLS additions have implementation notes and peer tests, but no package-level Codex acceptance yet.
 - Performance claims must be measured with a fixed Windows harness and separated from the Mac `ShadowCore-Legacy`/ptcall numbers.
 - The final report is not complete until every inventory row is either accepted with evidence or marked with a stable finding and next action.
+
 
 
 

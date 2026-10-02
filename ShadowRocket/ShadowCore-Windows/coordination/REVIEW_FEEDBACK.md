@@ -1,3 +1,40 @@
+review_id: R033
+task_id: A1-A17
+decision: APPROVED_WITH_LIMITS
+reviewed_branch: main
+reviewed_head: 17c8352df1dc9be0649740facc69aea32f3ccbd5
+candidate_head: 061531f437301070e845b2ca78e6ba3d521220a7
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: source stable before and after review; candidate_matches=true
+
+## R033 — A1–A17 foundational control, proxy, obfs, VMess/VLESS, Snell, DoH and UoT cluster
+
+This closes a bounded functional audit of the early autonomous packages using the PacketTunnel evidence recorded in `DEVIN_STATUS.md`, the existing W0–W3 review records, the current source, and targeted Windows tests. It does not convert ignored peer legs into accepted evidence.
+
+### Risk-matched commands and results
+
+- `cargo test --bin shadowcore control:: -- --test-threads=1` — exit 0; **12 passed, 0 failed**.
+- `cargo test --bin shadowcore ws:: -- --test-threads=1` — exit 0; **9 passed, 0 failed**.
+- `cargo test --bin shadowcore obfs:: -- --test-threads=1` — exit 0; **24 passed, 0 failed**.
+- `cargo test --bin shadowcore doh:: -- --test-threads=1` — exit 0; **4 passed, 0 failed**.
+- `cargo test --bin shadowcore vmess:: -- --test-threads=1` — exit 0; **48 passed, 0 failed, 33 ignored**.
+- `cargo test --bin shadowcore snell:: -- --test-threads=1` — exit 0; **38 passed, 0 failed, 31 ignored**.
+- `cargo test --bin shadowcore mux_cool:: -- --test-threads=1` — exit 0; **14 passed, 0 failed**.
+- `cargo fmt --check` — exit 0.
+
+The current source also contains the A1 control dispatcher, A2/A3/A4 datagram routes, A5 DoH, A6/A6-continued/A7/A9 Snell families, A8 SOCKS/HTTP proxy, A10 Brook, A11 common HTTP obfs, A12 WebSocket, A13/A14 VMess/VLESS obfs and A15/A17 SS transport paths described in the status evidence. The earlier R003/R005/R007/R012 stage reviews remain the authoritative stage evidence for build, integrity, interop and Wintun.
+
+### Evidence limits
+
+- Many external Xray, sing-box, Go and Python peer legs are `#[ignore]` or environment-gated. They remain claims requiring the recorded peer command; this review accepts the local contracts and available independent evidence without treating skipped legs as green.
+- The real raw-socket or privileged paths, including the control-port platform integration and W3 administrator leg, are covered by their separate stage findings and are not reopened here.
+- No A1–A17 package is a performance approval. Copy count, lock contention, CPU/RSS, allocations and binary footprint remain W4 work.
+- No new source finding was raised against the stable candidate; A83/Tailscale and the unverified portability/performance rows remain open.
+
+### Verdict
+
+A1–A17 are **APPROVED_WITH_LIMITS** for the bounded functional and PacketTunnel-contract evidence available at this fingerprint. Peer-complete parity and performance parity remain unproven wherever tests are ignored or W4 data is absent.
 review_id: R032
 task_id: A67
 decision: APPROVED_WITH_LIMITS
@@ -1177,6 +1214,7 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
 - R001：目录隔离后的起点复核，继承 R000 findings。
 - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+
 
 
 
