@@ -1,202 +1,28 @@
-diff --git a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-index c0c7e1d65eec0132413bc99fdacf13bf6e84ca45..f44c092471251a4e6d54e6b6da41a8eee42701d7 100644
---- a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-+++ b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-@@ -2,8 +2,8 @@
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/next_action.py b/ShadowRocket/ShadowCore-Windows/coordination/next_action.py
+index 6e3a1c9c91397bd73a9d6fad65fcc87398320c7d..b65cd6b345241b26404edd472f8289f1b742b4da 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/next_action.py
++++ b/ShadowRocket/ShadowCore-Windows/coordination/next_action.py
+@@ -15,7 +15,11 @@ TASK = ROOT / "coordination/DEVIN_TASK.md"
  
- status: READY_FOR_REVIEW
- iteration: W3-001
--candidate_head: ce799b2e9c1e5428ace051f7891f76be61932903
--candidate_fingerprint: 24755018cf605319b0686def74a0a5e9c40e469ddc0576e707e538fc03708c6c
-+candidate_head: 061531f437301070e845b2ca78e6ba3d521220a7
-+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
- feedback_seen: R011
- updated_at: 2026-10-02
+ def fields(path):
+     text = path.read_text(encoding="utf-8")
+-    values = {k: v.strip() for k, v in re.findall(r"(?m)^([a-z_]+):[ \t]*(.*)$", text)}
++    values = {}
++    for key, value in re.findall(r"(?m)^([a-z_]+):[ \\t]*(.*)$", text):
++        # REVIEW_FEEDBACK.md is append-only with the newest entry first.
++        # Keep the first occurrence so old history cannot mask the current review.
++        values.setdefault(key, value.strip())
+     return values, text
  
-diff --git a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_TASK.md b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_TASK.md
-index 6bccaa9646170124e22c0afee802c6b9586daabe..58594b356ec06cee32658747520a6192cd2cec0c 100644
---- a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_TASK.md
-+++ b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_TASK.md
-@@ -1,50 +1,44 @@
--# 当前工作包：W3 — Windows TUN 真实收发与系统集成
-+# 当前工作包：W4 — Windows 性能、内存和体积基线
  
--task_id: W3-001
-+task_id: W4-001
- owner: Devin
- branch: main
- status: ASSIGNED
--review_reference: R007
-+review_reference: R012
- 
- ## 阶段状态
- 
--W0/W1/W2 已分别由 R003/R005/R007 通过。当前仅批准 Windows 构建、数据完整性/关闭契约和独立互通量具；真实 Wintun 网卡、系统路由与管理员场景尚未通过。
-+W0/W1/W2 已由 R003/R005/R007 通过，W3-001 已由 R012 通过。当前只进入 W4-001 的固定测量，不默认通过性能，也不把 Mac/不同 harness 的数字当作 Windows 成绩。
- 
--## 硬约束
--
--唯一可写项目：`C:\Users\Cisco He\Desktop\Git\Patch\ShadowRocket\ShadowCore-Windows`。不得编辑或构建 `../ShadowCore`。工具、DLL、缓存、临时文件放 `.tools`；构建放 `core/target`；日志放 `core/artifacts/W3-001`。
-+## 目标
- 
--不得修改用户的全局代理、默认路由、防火墙、证书库或永久系统配置。真实网卡实验只能操作明确命名的 Wintun 测试接口和专用测试前缀；每次运行必须保存实验前状态并在成功、失败、Ctrl-C 后恢复。禁止把出站节点重新路由进隧道。
-+围绕 PacketTunnel 的核心特征建立可复现的 Windows 基线：少复制、少锁、少分配、低常驻内存、低 CPU、足够吞吐、短启动和小发布体积。先测量再优化；任何优化必须由 PacketTunnel 的 IDA 证据、协议行为和独立回归共同支撑。
- 
--## 本轮目标
-+## 硬约束
- 
--验证 Wintun ABI、资源生命周期、socket+device 共同等待、发送背压和真实 Windows TUN 双向收发。免权限项先全部完成；只有确需管理员/DLL 的步骤才请求用户行动。
-+- 唯一可写项目是 `C:\Users\Cisco He\Desktop\Git\Patch\ShadowRocket\ShadowCore-Windows`；`../ShadowCore-Legacy`、`../analysis` 和 live IDA 只读。
-+- 使用 `core/scripts/windows-env.ps1` 和项目内 `.tools` 工具链；Cargo 输出在 `core/target`，结果在 `core/artifacts/W4-001`。
-+- 不改业务协议实现、不用 benchmark 结果掩盖功能失败、不删除或修改旧失败日志；不操作全局路由、防火墙、证书或系统代理。
-+- 本包只建立 B0 固定基线。不要在没有基线和审查意见时大范围重写热路径。
- 
--## 必做
-+## 必做交付
- 
--1. 开始时将 `DEVIN_STATUS.md` 标为 `WORKING`，`iteration: W3-001`，`feedback_seen: R007`。
--2. 准备项目内、架构匹配的官方 `wintun.dll`，记录来源、版本、SHA-256 和 x64 检查；不得从系统 PATH 隐式加载。DLL/下载缓存留 `.tools`，按部署测试需要复制到隔离的测试输出，不提交二进制。
--3. 核对 `tun/wintun.rs` 全部公开 ABI：calling convention、指针/handle 宽度、ring capacity、错误码、LoadLibrary/GetProcAddress 失败诊断；缺导出、错误架构、缺 DLL 均有免权限负向测试。
--4. 证明资源顺序：借用 receive packet 在下一次 receive/recv_into/drop 时恰好释放一次；session 在 adapter 前结束；DLL 最后卸载；borrowed read event 永不 CloseHandle；错误/早退路径无双释放或泄漏。
--5. 证明发送队列满映射 WouldBlock，调用层保留完整 packet 并在可写/重试后发送；不得静默丢包或忙等。
--6. 复核 Windows `DeviceWait`：真实 socket READ/WRITE/CLOSE 与 Wintun/manual event 共同等待；注册、Reset、解除、重复 pass、wait failure、FD_CLOSE、POLLNVAL 都有定向测试，不丢唤醒、不无限空转。
--7. `-tun-selftest` 必须是 Windows 专用、可恢复、目标明确的测试步骤；配置命令、ping 参数、接口名、地址/前缀和恢复动作逐项记录。不得调用 Unix `ifconfig`/ping 参数。
--8. 在管理员条件可用时运行真实 Wintun：host→TUN、TUN→host、至少双向多包、最大允许 packet、队列背压/恢复、进程退出后接口/session 清理。记录命令、退出码、接口前后状态和日志。
--9. 如果当前会话没有管理员权限或合法 Wintun DLL：不要伪造 PASS。完成全部免权限项，生成项目内可审查的单次管理员验证脚本/说明，状态标 `BLOCKED`，明确用户只需执行的命令和预期恢复；不得要求关闭安全控制或改全局网络。
--10. 运行 probe，写准确 candidate HEAD/fingerprint；READY/BLOCKED 后保持源码稳定。
-+1. 固定构建身份：记录 `git HEAD`、Windows source fingerprint、Rust/toolchain、目标 triple、release profile、链接方式、二进制 size/sha256；确认没有从系统安装 Rust 或把输出写入 Mac 项目。
-+2. 固定测试矩阵：至少 direct baseline、SOCKS5→direct、Shadowsocks AES-256-GCM、Shadowsocks ChaCha20-Poly1305、TLS/Trojan 或 VLESS、一个 QUIC/UDP 协议；每个方向×并发（1、8）先 warm-up，再至少 7 次 timed runs，报告原始值和 median/p95。
-+3. 每个矩阵单元记录吞吐、TTFB、CPU seconds/GiB、steady/peak RSS、句柄数、连接数和退出码；Windows 计量使用 `GetProcessTimes`、`K32GetProcessMemoryInfo`、`GetProcessHandleCount` 或可复核等价物。结果必须带同窗口 direct baseline、机器 CPU/内存、负载和时间戳。
-+4. 复用并审查 `core/src/bench.rs` 的 128 MiB end-to-end harness；如新增脚本，输出机器可读 JSON/CSV 和人读表格，保留每次 raw sample，不只写平均数。所有子进程有硬超时，失败返回非零。
-+5. PacketTunnel 对标：优先使用 `analysis/ptcall/HANDOVER.md` 定义的组件级 harness/同口径记录；若当前 Windows 主机无法执行 Mach-O，明确标为“跨平台不可执行”，只引用已有可追溯记录，禁止伪造原版数字。不同 harness、不同机器、不同负载窗口分表，不能混比。
-+6. 性能审计清单：从 `core/src` 热路径抽取 `clone`/`to_vec`/`Vec` 扩容、`Arc<Mutex>`/全局锁、每包分配、跨线程 channel、重复加解密和 flush 点；每项给源码位置、触发流量、估算成本和 PacketTunnel/IDA 依据。只报告可复现或可定位的问题。
-+7. 体积审计：记录 debug/release stripped/unstripped size、依赖和 LTO/panic/CRT 设置；解释为何每项设置与小客户端目标一致，不能为了体积改变 ABI 或错误处理。
-+8. 失败/限制：任何 flake、工具不可用、原版不可执行、样本不足或环境负载异常都要写入 `DEVIN_STATUS.md` 和 `core/artifacts/W4-001/`，并给出重跑命令。
- 
- ## 验收条件
- 
--- DLL 来源/哈希/架构与加载诊断可复核；运行时加载路径不受 DLL search hijack。
--- packet/session/adapter/event/module 生命周期和错误路径有定向测试。
--- socket+event 共同等待及背压无丢包、无阻塞翻转、无忙等。
--- 真网卡双向收发实际执行并恢复系统状态；若受权限阻塞，只有该项保持未验证且用户步骤具体、安全、可恢复。
--- 所有命令、exit code、执行数量、日志与未验证项写入 `DEVIN_STATUS.md` 和 `core/artifacts/W3-001/`。
--
--## 范围
--
--只处理 Windows TUN/Wintun、共同等待和系统集成验证。不得顺手新增协议、规则、DNS 功能或性能优化；benchmark 留 W4。
-+- 有固定身份、完整矩阵、raw JSON/CSV、统计表和可复核命令；所有单元都有真实 exit code。
-+- 同一运行窗口有 direct baseline；不同 harness/机器/负载不混表。
-+- 至少列出 3 个最高成本热点（复制/锁/分配/CPU/体积）及证据；没有证据的猜测标为待验证。
-+- 本包不要求立刻优化或声称超过 PacketTunnel；只有基线质量合格后，下一包才做逐项优化。
- 
- ## 交付
- 
--按 ABI、生命周期、等待、背压、真实网卡五部分列证据。READY 时保持候选稳定等待审核；BLOCKED 时也必须提供已完成免权限结果、唯一阻塞和用户可执行步骤。
-+开始时 `python coordination/next_action.py --role worker`，再用 `handoff.py working`。完成后把实际命令、原始结果、限制和未验证项写入 `DEVIN_STATUS.md`，运行 `handoff.py ready`，保持源文件稳定等待 R013 审核。不要把 W4-001 的基线交付和性能优化混为同一候选。
-diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 88c92dba7f8d75f2a2b62e5139a3eeb4c5f3d4e7..ea5a21d4e33ac75ec61151832bf0313b16a43e6c 100644
---- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-+++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -1,16 +1,85 @@
- # 审核反馈
- 
--review_id: R010
-+review_id: R012
-+task_id: W3-001
-+decision: APPROVED
-+reviewed_branch: main
-+reviewed_head: 0cf0afa121c40ad0f839d18769388829e4f5d0ea
-+candidate_head: 061531f437301070e845b2ca78e6ba3d521220a7
-+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
-+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
-+reviewed_state: READY_FOR_REVIEW；candidate head 为当前 main 祖先且 Windows 指纹精确匹配；业务源码在复核前后稳定
-+
-+## R012 — W3 Windows TUN/Wintun 系统集成通过
-+
-+R011-F01/F02 已在当前候选闭环。W3 的真实管理员证据也已出现，因此本轮批准 W3-001；这只批准 W3，不等同于协议包、性能或整个 ShadowCore-Windows 项目完成。
-+
-+### 修订和定向验证
-+
-+- `core/scripts/w3-admin-verify.ps1 -HarnessSelfTest`：exit 0；watchdog、PnP 前缀/ownership/precondition fixture、三类 fault injection、纯 `-DryRun` mutation journal 全部通过。
-+- `cargo fmt --check`：exit 0，格式干净。
-+- `cargo test --bin shadowcore tun::wintun`：14 passed，2 ignored（仅真实管理员测试），exit 0。
-+- `cargo test --bin shadowcore poller::tests`：11 passed，exit 0。
-+- `cargo test --bin shadowcore tun_route::tests`：5 passed，exit 0。
-+- 真实管理员日志 `core/artifacts/W3-001/admin/run-20261002-142932.log`：DLL SHA `E5DA...DAFCE`，leg1 exit 0，leg2 exit 0，前后 adapter 列表无 `ShadowCore`/`ShadowCore7`，cleanup PASS。
-+- 真实管理员日志 `core/artifacts/W3-001/admin/run-20261002-144526.log`：同一验证再次 PASS，leg1/leg2 均 exit 0，前后 adapter 列表一致，cleanup PASS。
-+- `run-20261002-142248.log` 的早期失败保留为真实负面历史（两个腿在首次尝试中未完成）；后续连续两次成功，不能删除或掩盖该记录。
-+- `python coordination/probe.py`：复核前后均为 `candidate_matches=true`，指纹为 `b376ab1b…`。
-+
-+### W3 结论
-+
-+W3 必要证据已覆盖：官方 Wintun DLL 来源/hash/架构、ABI 负向测试、资源生命周期、发送背压、DeviceWait 共同等待、Windows 专用 `-tun-selftest`、真实双向收发/16 包顺序/最大 packet/重试路径/route plan，以及清理恢复。W3-001 **APPROVED**。
-+
-+未验收范围：A1–A90+ 协议包的逐包审核、完整 PacketTunnel 行为等价、三项文档化缺口，以及 W4 性能/体积/锁竞争/复制量对标。性能数字必须在同一基准和同一负载窗口下取得，不能把 Mac 或不同 harness 的结果冒充 Windows 结果。
-+
-+下一步：读取新的 W4-001 任务，先交付固定性能基线和原始数据，再做任何优化；每次优化必须有 PacketTunnel/独立 peer 证据和回归数据。
-+# 审核反馈
-+
-+review_id: R011
- task_id: W3-001
- decision: CHANGES_REQUESTED_BEFORE_USER_ACTION
- reviewed_branch: main
--reviewed_head: 56e1fe06d513168b3cee8afe4441607566006d15
--reviewed_fingerprint: 4b45fd8385cc90b32dcce9291436eb9685bd3cd96b36f93da3220b0a86c561e5
--reviewed_state: READY_FOR_REVIEW；candidate HEAD 与当前 main 相同且指纹精确匹配；R010 测试前后业务源码稳定
-+reviewed_head: c95575588c934f41e953f285856cd66875b300ba
-+reviewed_fingerprint: ee5f8720e51b5b132d9e611031fcd22294650618839723537bc187b4e02f74fd
-+reviewed_state: READY_FOR_REVIEW；candidate head 为当前 main 祖先且指纹精确匹配；R011 检查期间业务源码稳定
- 
- > 初审用于建立起点。**未通过 Windows 构建，未批准整项目完成。**
- > 以下区分“已实测失败”与“静态代码发现”。Devin 先处理 W0；W1 及之后的 findings 保留排队。
- 
-+## R011 — 格式门禁关闭；管理员验证仍因真实副作用和复用风险被阻断
-+
-+### 结论
-+
-+- **R010-F02 CLOSED（仅格式部分）**：当前候选运行 `cargo fmt --manifest-path ./core/Cargo.toml -- --check` exit 0。A1–A31 的协议正确性/互通声明仍是 review debt，不因格式通过获得批准。
-+- **R010-F01 PARTIAL**：cleanup 已保存运行前 PnP ID，并拒绝删除快照中的 adapter；纯 ownership fixtures 加入 harness。该修复防止 finally 删除既有 adapter，但没有阻止测试腿先打开并重配置既有同名设备，且 `-DryRun` 仍有真实文件/环境/设备读取副作用。
-+- **真实 UAC 腿继续禁止运行。**
-+
-+### R011-F01 · P1 · W3 precondition · 既有同名 adapter 会被测试腿复用和重配置
-+
-+- **触发条件**：运行前已存在名为 `ShadowCore` 或 `ShadowCore7` 的 Wintun adapter。
-+- **源码位置**：`core/scripts/w3-admin-verify.ps1:265-300` 只记录 `$beforeIds` 后继续执行；`core/src/tun/wintun.rs:150-164` 为 open-or-create；`core/src/main.rs:336-410` 与 `core/src/tun/wintun.rs:887-907` 会对同名设备执行 `netsh ... set address`。
-+- **影响**：cleanup 虽留下既有设备，但测试过程中可能 `WintunOpenAdapter` 复用它，并覆盖其 IPv4 地址或向其注入/读取流量。脚本退出后不会恢复原 adapter 配置。
-+- **修复要求**：在复制 DLL、启动任何腿、调用 windows-env 之前，精确查询两个测试名；发现任一既有 adapter（无论是否 Wintun）立即 fail closed，记录 Name/PnP ID，且不触碰 DLL/env/device。随后才允许记录空基线并执行腿。增加免权限 plan fixture：pre-existing `ShadowCore`、pre-existing `ShadowCore7`、同名非 Wintun 都必须阻止 legs；零预存在才允许。
-+
-+### R011-F02 · P2 · W3 dry-run · `-DryRun` 仍修改真实文件和进程环境
-+
-+- **实测**：`powershell ... w3-admin-verify.ps1 -DryRun` exit 0，但日志明确显示随后 cleanup “removed the DLL copy placed beside the exe”。静态路径还会执行 `Copy-Item $dll $dllBesideExe`、`Remove-Item Env:SHADOWCORE_WINTUN_DLL`、加载 `windows-env.ps1` 和枚举真实 adapters。
-+- **影响**：DryRun 不再是纯验证；若进程被强杀于 copy 与 finally 之间，可残留/覆盖 beside-exe DLL。它也无法证明“删除调用数为 0”，没有满足 R010-F01 的验收条件。
-+- **修复要求**：DryRun/fault injection 必须在任何真实 copy/env mutation/windows-env dot-source/pnputil/device mutation 前分流到纯 plan。允许只读取/校验项目内输入文件 hash；adapter 行为用注入 fixture，不查询或操作真实设备。Harness 要断言 mutation journal/call counters 中 Copy/Remove/PnP/Env/leg 均为 0，而不是仅凭最终 before/after hash 相同。
-+
-+### R011 实际验证
-+
-+| 命令 | 退出码 | 结果 |
-+| --- | ---: | --- |
-+| `w3-admin-verify.ps1 -HarnessSelfTest` | 0 | watchdog、guard、ownership fixture、fault injection PASS；beside DLL 前后均 ABSENT |
-+| `w3-admin-verify.ps1 -DryRun` | 0 | 输出 PASS，但实际复制后删除 beside DLL；因此不满足零副作用要求 |
-+| `cargo fmt --manifest-path ./core/Cargo.toml -- --check` | 0 | clean，关闭 R010-F02 的格式项 |
-+| `python coordination/probe.py` | 0 | fingerprint `ee5f8720…`，candidate_matches=true |
-+
-+### 下一步
-+
-+SWE-2 按 R011-F01/F02 修复管理员 harness，使用 `handoff.py revising --feedback R011`，只在新候选稳定后 `handoff.py ready`。A1–A31 继续作为未审清单，后续拆包。**R012 明确放行前，用户不要运行 UAC 脚本。**
-+
- ## R010 — R009 修订通过定向检查，但管理员脚本仍不得运行
- 
- ### 结论
-@@ -511,6 +580,7 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
- 
- ## 审核历史
- 
-+- R011：格式门禁恢复 clean；cleanup 快照只能防删除，不能防 open-or-create 复用并重配置既有同名 adapter；DryRun 仍触碰 DLL/env，继续阻止 UAC。
- - R010：R009 双前缀 guard 与异常传播修订通过；新增 R010-F01（cleanup 会删除运行前已存在的同名 Wintun adapter）和 R010-F02（A1–A30 当前候选 fmt 不 clean）；继续阻止 UAC。
- - R009：packet builder/watchdog 修复通过；发现现代 Wintun 为 SWD enumerator 且 finally 可吞异常，继续阻止用户运行。
- - R008：W3 免权限测试通过；管理员 burst 构造、恢复命令和 watchdog 不安全，先 CHANGES_REQUESTED，暂不请用户运行。
-@@ -522,3 +592,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
- - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
- - R001：目录隔离后的起点复核，继承 R000 findings。
- - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
-+
+@@ -43,6 +47,10 @@ def main():
+             action = "FIX_REVIEW"
+             command = f"python coordination/handoff.py revising --feedback {review_id}"
+             reason = f"new {review_id} {decision}; fix {', '.join(findings) or 'recorded findings'}"
++        elif new_feedback and decision.startswith("APPROVED"):
++            action = "CONTINUE_TASK"
++            command = "python coordination/handoff.py working"
++            reason = f"stage approved by {review_id}; start the next task package"
+         elif status.get("status") == "READY_FOR_REVIEW" and probe.get("candidate_matches"):
+             action = "HOLD_FOR_REVIEW"
+             command = "Hold source stable and end this turn; do not poll in a shell."

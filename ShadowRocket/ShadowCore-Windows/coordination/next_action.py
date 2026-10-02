@@ -15,7 +15,11 @@ TASK = ROOT / "coordination/DEVIN_TASK.md"
 
 def fields(path):
     text = path.read_text(encoding="utf-8")
-    values = {k: v.strip() for k, v in re.findall(r"(?m)^([a-z_]+):[ \t]*(.*)$", text)}
+    values = {}
+    for key, value in re.findall(r"(?m)^([a-z_]+):[ \\t]*(.*)$", text):
+        # REVIEW_FEEDBACK.md is append-only with the newest entry first.
+        # Keep the first occurrence so old history cannot mask the current review.
+        values.setdefault(key, value.strip())
     return values, text
 
 
@@ -43,6 +47,10 @@ def main():
             action = "FIX_REVIEW"
             command = f"python coordination/handoff.py revising --feedback {review_id}"
             reason = f"new {review_id} {decision}; fix {', '.join(findings) or 'recorded findings'}"
+        elif new_feedback and decision.startswith("APPROVED"):
+            action = "CONTINUE_TASK"
+            command = "python coordination/handoff.py working"
+            reason = f"stage approved by {review_id}; start the next task package"
         elif status.get("status") == "READY_FOR_REVIEW" and probe.get("candidate_matches"):
             action = "HOLD_FOR_REVIEW"
             command = "Hold source stable and end this turn; do not poll in a shell."
