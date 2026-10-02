@@ -1,17 +1,17 @@
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-index 6c60dba49521d9e6b7ef92980ae047b1f900ed90..84cbef7e651a2b3e73395fc7bc01375cc7834881 100644
+index 84cbef7e651a2b3e73395fc7bc01375cc7834881..2dd42e869b5fc82272b4889366104d44dd20d099 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-@@ -74,7 +74,7 @@ Priority groups:
- - [~] `ef6688c3` response-pump fast path: static source + IDA evidence captured in `core/artifacts/ef6688c3_response_pump_audit.md`; focused toolchain tests, measurements and formal review ID still pending.
+@@ -75,7 +75,7 @@ Priority groups:
  - [~] `92de6eee` TCP_NODELAY removal: source + IDA evidence captured in `core/artifacts/92de6eee_sockopt_audit.md`; focused tests, measurements and formal review ID still pending.
  - [~] `2ca2c49d` remote read `-1`: source + IDA `readRemoteData`/backpressure evidence captured in `core/artifacts/2ca2c49d_remote_read_audit.md`; focused tests and formal review ID still pending.
--- [ ] `c1f912af` relay/B0 harness: benchmark methodology and artifact quality, separate from functional approval.
-+- [~] `c1f912af` relay/B0 harness: `core/artifacts/c1f912af_b0_audit.md` confirms warmup+3 only, no direct baseline/raw JSON/CSV/full matrix/per-cell resources; W4 evidence remains open under R037-F01.
- - [ ] `d0fc3f51` whole-flow kill: teardown ownership, race/deadlock tests, IDA evidence, review ID.
+ - [~] `c1f912af` relay/B0 harness: `core/artifacts/c1f912af_b0_audit.md` confirms warmup+3 only, no direct baseline/raw JSON/CSV/full matrix/per-cell resources; W4 evidence remains open under R037-F01.
+-- [ ] `d0fc3f51` whole-flow kill: teardown ownership, race/deadlock tests, IDA evidence, review ID.
++- [~] `d0fc3f51` whole-flow kill: IDA/source evidence captured in `core/artifacts/d0fc3f51_whole_flow_kill_audit.md`; `QuicStream`/`VisionStream` kill forwarding is a potential P1 pending focused tests and formal review.
  - [ ] `aae684de` backend-close wakeup: duplicated pump/socket lifecycle, focused tests, IDA evidence, review ID.
  - [ ] Map all remaining commits from `late_commit_inventory.txt` to package or cross-cutting scope.
-@@ -102,3 +102,4 @@ Last updated: R044 inventory expansion, 2026-10-02. Current reviewed HEAD: `32a3
+ 
+@@ -103,3 +103,4 @@ Last updated: R044 inventory expansion, 2026-10-02. Current reviewed HEAD: `32a3
  
  
  
