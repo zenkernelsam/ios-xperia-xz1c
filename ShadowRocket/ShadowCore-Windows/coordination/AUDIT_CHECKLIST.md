@@ -72,7 +72,7 @@ The source list is `core/artifacts/late_commit_inventory.txt` (156 non-merge com
 Priority groups:
 
 - [~] `ef6688c3` response-pump fast path: static source + IDA evidence captured in `core/artifacts/ef6688c3_response_pump_audit.md`; focused toolchain tests, measurements and formal review ID still pending.
-- [ ] `92de6eee` TCP_NODELAY removal: source diff, IDA socket-option evidence, latency/throughput limitation, review ID.
+- [~] `92de6eee` TCP_NODELAY removal: source + IDA evidence captured in `core/artifacts/92de6eee_sockopt_audit.md`; focused tests, measurements and formal review ID still pending.
 - [ ] `2ca2c49d` remote read `-1`: deadline/EOF semantics, IDA evidence, focused tests, review ID.
 - [ ] `c1f912af` relay/B0 harness: benchmark methodology and artifact quality, separate from functional approval.
 - [ ] `d0fc3f51` whole-flow kill: teardown ownership, race/deadlock tests, IDA evidence, review ID.
@@ -98,5 +98,6 @@ next action:
 ```
 
 Last updated: R044 inventory expansion, 2026-10-02. Current reviewed HEAD: `32a30547a653f4596542b7de1772191c79a53686`. Current source fingerprint: `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
+
 
 
