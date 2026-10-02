@@ -1,3 +1,36 @@
+review_id: R022
+task_id: A84-A88
+decision: APPROVED
+reviewed_branch: main
+reviewed_head: 25e1eac25bb2eb2892d6803db23238e805ff266e
+candidate_head: 25e1eac25bb2eb2892d6803db23238e805ff266e
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during review
+
+## R022 — A84–A88 UDP relay, reply packet, timeout and chain proxy semantics approved
+
+This review accepts the A84–A88 functional cluster. It does not accept W4 throughput, allocation, lock, RSS, CPU, or binary-size parity.
+
+### Evidence
+
+- PacketTunnel IDA was checked at `+[DLWUdpSocket packetWithHeader:data:]` (`0x1000214ac`): it rejects an empty/short header and lengths above `0xFFFE`, copies the stored IP/UDP header, swaps endpoints, clears TOS/traffic class, preserves request identity/flags/TTL or IPv6 flow-label/hop-limit, rewrites lengths, and recomputes checksums. `core/src/udp_packet.rs::reply_with_header` has matching v4/v6 behavior and rejects the same boundary shapes.
+- The UDP socket family was checked at `DLWUdpSocket` initialization, `sendPendingPackets`, `closeWithReason:`, and `pendingPackets` accessors (`0x10001ebbc`, `0x1000203bc`, `0x10001f73c`, `0x100020f78`). `core/src/udp_entry.rs` covers enabled relay provisioning, unset `maxClients` semantics, silent cap eviction, dead-channel teardown, timeout/remote close answers, and pending flow removal.
+- `-[DLWChainServer reload]` (`0x1001c2adc`) was checked: enablement requires a non-empty address and non-zero port; `SOCKS5` selects the SOCKS5 handshake and other types select HTTP CONNECT; username and password arm authentication together. `core/src/chain_proxy.rs::install` and handshake builders implement these gates, including the binary's HTTP first-read acceptance and SOCKS5 bound-address drain behavior.
+- The chain socket gate keeps mux/L3/QUIC socket kinds out of the global chain path. The plain path applies the configured upstream, deadline clamp and IPv4/IPv6 race. This matches the implementation comments and targeted tests.
+
+### Commands and results
+
+- `cargo test --bin shadowcore udp_entry:: -- --test-threads=1` → **38 passed, 0 failed; exit 0**.
+- `cargo test --bin shadowcore udp_packet:: -- --test-threads=1` → **14 passed, 0 failed; exit 0**.
+- `cargo test --bin shadowcore chain_proxy:: -- --test-threads=1` → **13 passed, 0 failed; exit 0**.
+- `cargo test --bin shadowcore tls:: -- --test-threads=1` → **22 passed, 0 failed; exit 0** (the TLS pin/session behavior exercised here is retained as functional evidence; W4 cost remains unmeasured).
+
+### Limits
+
+- No live upstream SOCKS5/HTTP proxy or external UDP relay was required for this bounded acceptance; those remain interop follow-up evidence.
+- The current `DEVIN_STATUS.md` still advertises stale `W3-001/READY_FOR_REVIEW` metadata even though the source has accepted later audit packages. That coordination-state debt does not change this source review, but Devin must refresh the status before W4 delivery.
+- PacketTunnel performance characteristics—zero-copy behavior, lock contention, allocations, CPU/RSS, startup and stripped size—remain **PENDING W4-001**.
 review_id: R021
 task_id: A54
 decision: APPROVED
@@ -853,6 +886,7 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
 - R001：目录隔离后的起点复核，继承 R000 findings。
 - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+
 
 
 

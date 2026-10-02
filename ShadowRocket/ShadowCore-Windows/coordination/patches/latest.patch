@@ -1,58 +1,54 @@
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 7e4cf4fd269e09704e67b0c25ada74423cd0ffee..1279e5cece6f21d3c2b1afd2c83d3c3887bb55ac 100644
+index 1279e5cece6f21d3c2b1afd2c83d3c3887bb55ac..77b41480fd19fa3c180657cba2ec262d87400fcf 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -1,3 +1,31 @@
-+review_id: R021
-+task_id: A54
+@@ -1,3 +1,36 @@
++review_id: R022
++task_id: A84-A88
 +decision: APPROVED
 +reviewed_branch: main
-+reviewed_head: f9e48ae61370bf5a7a014cb25f9f121caa03b38e
-+candidate_head: f9e48ae61370bf5a7a014cb25f9f121caa03b38e
++reviewed_head: 25e1eac25bb2eb2892d6803db23238e805ff266e
++candidate_head: 25e1eac25bb2eb2892d6803db23238e805ff266e
 +reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +reviewed_state: current main; source stable during review
 +
-+## R021 — A54 fake-IP persistent map and reserved-address semantics approved
++## R022 — A84–A88 UDP relay, reply packet, timeout and chain proxy semantics approved
 +
-+A54 is approved as an independent fake-IP mapping package.
++This review accepts the A84–A88 functional cluster. It does not accept W4 throughput, allocation, lock, RSS, CPU, or binary-size parity.
 +
 +### Evidence
 +
-+- PacketTunnel fake-IP behavior was cross-checked against the IDA-derived contract: default `198.18.0.0/15`, derived reserved offsets, persistent bidirectional `_dummyMap`, wrap eviction, and the pseudo-address form used by the dispatcher. The related binary packet builders `fakeStunPacket:fakeIp:` (`0x1001b8c64`) and `fakeStunPacket6:fakeIp:` (`0x1001b8e68`) were also located.
-+- `core/src/fakeip.rs` implements masked range parsing, reserved offsets, cursor allocation, name→address and address→name maps, wrap eviction, fake-IP membership tests, and the recorded IPv6 pseudo prefix.
-+- Risk-matched command:
++- PacketTunnel IDA was checked at `+[DLWUdpSocket packetWithHeader:data:]` (`0x1000214ac`): it rejects an empty/short header and lengths above `0xFFFE`, copies the stored IP/UDP header, swaps endpoints, clears TOS/traffic class, preserves request identity/flags/TTL or IPv6 flow-label/hop-limit, rewrites lengths, and recomputes checksums. `core/src/udp_packet.rs::reply_with_header` has matching v4/v6 behavior and rejects the same boundary shapes.
++- The UDP socket family was checked at `DLWUdpSocket` initialization, `sendPendingPackets`, `closeWithReason:`, and `pendingPackets` accessors (`0x10001ebbc`, `0x1000203bc`, `0x10001f73c`, `0x100020f78`). `core/src/udp_entry.rs` covers enabled relay provisioning, unset `maxClients` semantics, silent cap eviction, dead-channel teardown, timeout/remote close answers, and pending flow removal.
++- `-[DLWChainServer reload]` (`0x1001c2adc`) was checked: enablement requires a non-empty address and non-zero port; `SOCKS5` selects the SOCKS5 handshake and other types select HTTP CONNECT; username and password arm authentication together. `core/src/chain_proxy.rs::install` and handshake builders implement these gates, including the binary's HTTP first-read acceptance and SOCKS5 bound-address drain behavior.
++- The chain socket gate keeps mux/L3/QUIC socket kinds out of the global chain path. The plain path applies the configured upstream, deadline clamp and IPv4/IPv6 race. This matches the implementation comments and targeted tests.
 +
-+  `powershell -NoProfile -ExecutionPolicy Bypass -Command ". .\\core\\scripts\\windows-env.ps1; Set-Location .\\core; cargo test --bin shadowcore fakeip:: -- --test-threads=1"`
++### Commands and results
 +
-+  Result: **10 passed, 0 failed; exit 0**. Tests cover range masking/rejection, reserved addresses, same-name idempotence, reverse lookup, full-pool wrap and stale-name eviction, IPv4 membership, and IPv6 pseudo-address behavior.
++- `cargo test --bin shadowcore udp_entry:: -- --test-threads=1` → **38 passed, 0 failed; exit 0**.
++- `cargo test --bin shadowcore udp_packet:: -- --test-threads=1` → **14 passed, 0 failed; exit 0**.
++- `cargo test --bin shadowcore chain_proxy:: -- --test-threads=1` → **13 passed, 0 failed; exit 0**.
++- `cargo test --bin shadowcore tls:: -- --test-threads=1` → **22 passed, 0 failed; exit 0** (the TLS pin/session behavior exercised here is retained as functional evidence; W4 cost remains unmeasured).
 +
 +### Limits
 +
-+This approves fake-IP map semantics only. Packet-path integration, TUN routing, high-concurrency lock/allocator behavior, and W4 performance evidence remain separate.
-+
- review_id: R020
- task_id: A50-A53
++- No live upstream SOCKS5/HTTP proxy or external UDP relay was required for this bounded acceptance; those remain interop follow-up evidence.
++- The current `DEVIN_STATUS.md` still advertises stale `W3-001/READY_FOR_REVIEW` metadata even though the source has accepted later audit packages. That coordination-state debt does not change this source review, but Devin must refresh the status before W4 delivery.
++- PacketTunnel performance characteristics—zero-copy behavior, lock contention, allocations, CPU/RSS, startup and stripped size—remain **PENDING W4-001**.
+ review_id: R021
+ task_id: A54
  decision: APPROVED
-@@ -834,3 +862,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
+@@ -863,3 +896,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
  
  
  
 +
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index 2dd5b7d5ebbaee01cfb2f050d2265568778290eb..4d434f8b32a7d3988f748bb0638d290ed6a4a00f 100644
+index 4d434f8b32a7d3988f748bb0638d290ed6a4a00f..a811c6ce35d8404ffac88e4062c61f8018a55606 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -93,7 +93,7 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
- |    A51 — queryWithHost dispatch | **APPROVED R020** | coordination/REVIEW_FEEDBACK.md#R020
- |    A52 — resolve options/cache dispatch | **APPROVED R020** | coordination/REVIEW_FEEDBACK.md#R020
- |    A53 — isProxyOverHost / hasNewProxy policy | **APPROVED R020** | coordination/REVIEW_FEEDBACK.md#R020
--|    A54 - fake-IP `_dummyMap`: persistent bidirectional map + wrap-evict + ttl-1 wire answer | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-+|    A54 — fake-IP `_dummyMap`: persistent bidirectional map + wrap-evict + ttl-1 wire answer | **APPROVED R021** | coordination/REVIEW_FEEDBACK.md#R021
- |    A56 — clone `sub_1000DE874` (the packet-path dispatcher) + `[Host]`/`always-real-ip`/rule-aware writer — DONE | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
- |    A57 — clone `dnsSocket:didConnectToServer:` (the `allowDNSProbe` connect probe) — DONE | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
- |    A58 — clone `DLWInterfaceManager` network-path state → `IfaceState` + probe rekey — DONE | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-@@ -157,3 +157,4 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
+@@ -158,3 +158,4 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
  
  
  
