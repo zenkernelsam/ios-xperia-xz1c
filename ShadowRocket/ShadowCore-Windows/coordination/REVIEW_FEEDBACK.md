@@ -8,6 +8,30 @@ reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090c
 candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 reviewed_state: source stable before and after review; candidate_matches=true
 
+## R038 — package inventory ends at A94 while later work is present
+
+review_id: R038
+task_id: package-inventory
+decision: CHANGES_REQUESTED
+reviewed_branch: main
+reviewed_head: c4196340fc179f9da696c688e8c1da033bf9a97e
+candidate_head: c4196340fc179f9da696c688e8c1da033bf9a97e
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during this bounded inventory audit
+
+### R038-F01 · P1 · later A-package work is outside the formal audit ledger
+
+**Trigger:** claim that all post-R011/post-SWE-2 work has been audited while the formal package table stops at A94.
+
+**Evidence:** a current package-number scan found A1–A94 in `coordination/ULTIMATE_AUDIT.md`, but `coordination/DEVIN_STATUS.md` contains a later `A127 follow-up 9` implementation note (ordered parser events and the `-4` consult gate), and `core/artifacts/fidelity/A139_lowsocket.md` contains an A139 low-socket sweep. `coordination/REVIEW_FEEDBACK.md` has no dedicated review entry for A127 or A139. The same scan found no formal package headings or accountable rows for A95–A126. These are current repository facts; they do not prove that every number in the gap represents a feature, but they do prove that the inventory boundary is not documented.
+
+**Impact:** the ultimate audit cannot claim complete coverage after A94. Later implementation notes may contain meaningful PacketTunnel surfaces, and an undocumented A95–A126 gap makes it impossible to distinguish reviewed packages, merged packages, intentionally skipped packages, and unreviewed work. A127/A139 functionality must not inherit approval from the A1–A94 reviews.
+
+**Required next step:** create a stable package disposition table for A95–A139. For every number, record package identity, implementation files/commit, PacketTunnel/IDA evidence, tests, and a dedicated review ID; or explicitly record merged/unsupported/number-unused with evidence. Review A127 and A139 separately against the binary before claiming approval. Preserve the existing A1–A94 decisions and do not silently extend their scope.
+
+**Unverified:** the worker may have an external handover document defining numbers not committed to this repository. Until that mapping is imported or recovered, R038-F01 remains open.
+
 ## R037 — W4-001 B0 performance evidence is incomplete
 
 review_id: R037

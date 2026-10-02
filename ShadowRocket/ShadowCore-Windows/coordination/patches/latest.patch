@@ -1,73 +1,73 @@
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index a0a5706970179585fd5e75e412f148cac86abcaa..1f9e27b87e3834115faa9c87ed32271fd269e1b5 100644
+index 1f9e27b87e3834115faa9c87ed32271fd269e1b5..a7b1b3461e1a76cbcd112c457264c8bd703f080f 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 @@ -8,6 +8,30 @@ reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090c
  candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
  reviewed_state: source stable before and after review; candidate_matches=true
  
-+## R037 — W4-001 B0 performance evidence is incomplete
++## R038 — package inventory ends at A94 while later work is present
 +
-+review_id: R037
-+task_id: W4-001
++review_id: R038
++task_id: package-inventory
 +decision: CHANGES_REQUESTED
 +reviewed_branch: main
-+reviewed_head: 7a60f3bdbb8e525e72d0fddd049b0f1a8bd5014b
-+candidate_head: 7a60f3bdbb8e525e72d0fddd049b0f1a8bd5014b
++reviewed_head: c4196340fc179f9da696c688e8c1da033bf9a97e
++candidate_head: c4196340fc179f9da696c688e8c1da033bf9a97e
 +reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
-+reviewed_state: current main; source stable during this bounded artifact audit
++reviewed_state: current main; source stable during this bounded inventory audit
 +
-+### R037-F01 · P1 · B0 is not the required fixed W4 baseline
++### R038-F01 · P1 · later A-package work is outside the formal audit ledger
 +
-+**Trigger:** treating `core/artifacts/w4-b0/b0-run.log` as completion of W4-001 or as evidence of PacketTunnel performance equivalence.
++**Trigger:** claim that all post-R011/post-SWE-2 work has been audited while the formal package table stops at A94.
 +
-+**Evidence:** the only W4 artifact currently present is `b0-run.log` (17,552 bytes, timestamped 2026-10-01). `core/src/bench.rs` documents and implements each B0 cell as one warm-up plus three timed runs; the log contains competitor/SS loopback cells such as `sing-box-aes-256-gcm`, `xray-aes-256-gcm`, and `ss-chacha20`, but no complete direct-baseline table. The log ends with one aggregate `proc cpu_ms=11000 ws_kib=12608 peak_ws_kib=26024 handles=354`, without per-cell steady/peak RSS, connection counts, process exit codes, or machine metadata. No raw JSON/CSV exists under `core/artifacts/w4-b0`.
++**Evidence:** a current package-number scan found A1–A94 in `coordination/ULTIMATE_AUDIT.md`, but `coordination/DEVIN_STATUS.md` contains a later `A127 follow-up 9` implementation note (ordered parser events and the `-4` consult gate), and `core/artifacts/fidelity/A139_lowsocket.md` contains an A139 low-socket sweep. `coordination/REVIEW_FEEDBACK.md` has no dedicated review entry for A127 or A139. The same scan found no formal package headings or accountable rows for A95–A126. These are current repository facts; they do not prove that every number in the gap represents a feature, but they do prove that the inventory boundary is not documented.
 +
-+**Impact:** the artifact is useful component evidence, but it cannot support the required W4 decision: fixed build identity, direct/SOCKS5/SS/TLS-or-VLESS/QUIC-UDP matrix, concurrency 1 and 8, warmup plus at least 7 timed runs, throughput/TTFB/CPU seconds per GiB, RSS/handles/connections/exit codes, median/p95, or same-harness PacketTunnel comparison. Existing values must not be promoted to “same performance” or “small steel cannon” proof.
++**Impact:** the ultimate audit cannot claim complete coverage after A94. Later implementation notes may contain meaningful PacketTunnel surfaces, and an undocumented A95–A126 gap makes it impossible to distinguish reviewed packages, merged packages, intentionally skipped packages, and unreviewed work. A127/A139 functionality must not inherit approval from the A1–A94 reviews.
 +
-+**Required next step:** deliver W4-001 as a separate stable candidate. Preserve this B0 log, add a fixed build identity and machine metadata, direct baseline, all required protocol/concurrency cells, at least seven timed samples per cell, raw JSON/CSV plus summary, per-process CPU/RSS/handles/connections/exit codes, and a source-level hotspot inventory. If PacketTunnel cannot run on Windows, mark that comparison cross-platform unavailable and keep the tables separate.
++**Required next step:** create a stable package disposition table for A95–A139. For every number, record package identity, implementation files/commit, PacketTunnel/IDA evidence, tests, and a dedicated review ID; or explicitly record merged/unsupported/number-unused with evidence. Review A127 and A139 separately against the binary before claiming approval. Preserve the existing A1–A94 decisions and do not silently extend their scope.
 +
-+**Unverified:** the worker may have additional logs outside the repository; only committed/reachable artifacts count for this audit.
++**Unverified:** the worker may have an external handover document defining numbers not committed to this repository. Until that mapping is imported or recovered, R038-F01 remains open.
 +
- ## R036 — A55 inventory reconciliation
+ ## R037 — W4-001 B0 performance evidence is incomplete
  
- review_id: R036
+ review_id: R037
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index ed139428783a3b8eff753d2d6a32d55c8b0127f9..68bc642a37f1a3ab5fd0e81e49293007b896108b 100644
+index 68bc642a37f1a3ab5fd0e81e49293007b896108b..dcb5ea066a66f2db5916f9aad3a339ff01e0a3bf 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -5,10 +5,10 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
+@@ -5,11 +5,11 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
  
  ## Current audit checkpoint (2026-10-02)
  
--- Current `main`: `e2090b3c09a23c0754297435e81af87d25866273` after the R036 A55 inventory checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
--- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01).
-+- Current `main`: `7a60f3bdbb8e525e72d0fddd049b0f1a8bd5014b` after the R037 W4 artifact checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
-+- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01).
+-- Current `main`: `7a60f3bdbb8e525e72d0fddd049b0f1a8bd5014b` after the R037 W4 artifact checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
+-- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01).
++- Current `main`: `c4196340fc179f9da696c688e8c1da033bf9a97e` after the R038 package-inventory checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
++- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01), and **R038** (later package inventory, CHANGES_REQUESTED: R038-F01).
  - A83 Tailscale remains **FINDING R013-F01 (P1)**; the implementation evidence is a demux/recognition path, not a real Tailscale control/data plane.
--- W4-001 remains **PENDING**. `core/artifacts/W4-001` is absent, and no candidate with the required fixed Windows matrix, raw JSON/CSV, RSS/CPU/handles/connections, hotspot evidence, or size/dependency report has been delivered. Existing A44/A43e/SSR/resolver loopback numbers are component measurements and do not satisfy W4.
-+- W4-001 remains **CHANGES_REQUESTED (R037-F01)**. A partial `core/artifacts/w4-b0/b0-run.log` exists, but no candidate has delivered the required fixed Windows matrix, seven-run raw JSON/CSV, RSS/CPU/handles/connections, hotspot evidence, or size/dependency report. Existing A44/A43e/SSR/resolver loopback numbers are component measurements and do not satisfy W4.
- - Inventory gap: **A55 has no distinct package row or formal disposition** in the current status/ledger; A89 is now recorded by R035. A55 remains open under R036-F01 until its package identity and evidence are recovered or an explicit unsupported disposition is recorded.
+ - W4-001 remains **CHANGES_REQUESTED (R037-F01)**. A partial `core/artifacts/w4-b0/b0-run.log` exists, but no candidate has delivered the required fixed Windows matrix, seven-run raw JSON/CSV, RSS/CPU/handles/connections, hotspot evidence, or size/dependency report. Existing A44/A43e/SSR/resolver loopback numbers are component measurements and do not satisfy W4.
+-- Inventory gap: **A55 has no distinct package row or formal disposition** in the current status/ledger; A89 is now recorded by R035. A55 remains open under R036-F01 until its package identity and evidence are recovered or an explicit unsupported disposition is recorded.
++- Inventory gaps: A55 remains open under R036-F01, and the formal table stops at A94 even though A127 and A139 implementation evidence is present. R038-F01 keeps A95–A139 open until every later number has an explicit disposition and dedicated review scope.
  - The worker status still says `iteration: W3-001` and `feedback_seen: R011`, even though the auditor has reached R034. Devin must refresh the coordination state before the next candidate is accepted.
  
+ The project is **not complete** against the PacketTunnel equivalence target: functional coverage is broad and many bounded packages are accepted with limits, but portability evidence is contradictory, A83 is unresolved, A55 needs disposition, and W4 performance/footprint evidence is missing.
 @@ -21,6 +21,10 @@ The first hot-path evidence requiring W4 measurement is: `core/src/cipher.rs` co
  
  This pre-audit does not create a release decision and does not replace a fingerprinted W4 candidate.
  
-+### R037 artifact note
++### R038 package boundary note
 +
-+`core/artifacts/w4-b0/b0-run.log` is retained as partial component evidence. It uses warmup plus three timed runs and one aggregate process sample; it does not close W4 or establish PacketTunnel performance equivalence.
++The formal inventory currently ends at A94. `DEVIN_STATUS.md` contains A127 follow-up work and `core/artifacts/fidelity/A139_lowsocket.md` exists, but no dedicated Codex reviews cover A127/A139 and no disposition table accounts for A95–A126.
 +
- ## Evidence policy
+ ### R037 artifact note
  
- - `APPROVED`: formal Codex review with fingerprint, commands, and bounded acceptance criteria.
-@@ -35,7 +39,7 @@ This pre-audit does not create a release decision and does not replace a fingerp
- | W1 data integrity/close contract | R005 | targeted regressions and gate | APPROVED |
- | W2 independent interop | R007 | 39 named legs, 2 MiB, timeout self-test | APPROVED |
- | W3 Wintun/system integration | R012 | two consecutive elevated PASS logs plus no-admin tests | APPROVED |
--| W4 performance/footprint | — | task W4-001 assigned; no candidate delivered | PENDING |
-+| W4 performance/footprint | R037 | partial B0 loopback log only; required fixed matrix and raw evidence missing | CHANGES_REQUESTED |
+ `core/artifacts/w4-b0/b0-run.log` is retained as partial component evidence. It uses warmup plus three timed runs and one aggregate process sample; it does not close W4 or establish PacketTunnel performance equivalence.
+@@ -47,6 +51,7 @@ This pre-audit does not create a release decision and does not replace a fingerp
+ | --- | --- | --- |
+ | A55 | **CHANGES_REQUESTED R036 (R036-F01)** | Identify the package, document an explicit merge, or record it as unsupported/omitted with evidence. |
+ | A89 | **APPROVED_WITH_LIMITS R035** | `TcpMaxReadLength.v2` cap and IDA contract verified; performance remains W4. |
++| A95–A126, A127, A139 | **CHANGES_REQUESTED R038 (R038-F01)** | Later implementation notes exist, but package identity/disposition and dedicated reviews are missing. |
+ ## Protocol/package inventory
  
- ### Explicit inventory gaps
- 
+ | Package/status heading | Codex status | Evidence source |
