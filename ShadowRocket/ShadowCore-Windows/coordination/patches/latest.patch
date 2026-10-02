@@ -1,21 +1,27 @@
-diff --git a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_TASK.md b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_TASK.md
-index 58594b356ec06cee32658747520a6192cd2cec0c..1ea5ff6e631201bd31e608e678f310c12e5678fa 100644
---- a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_TASK.md
-+++ b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_TASK.md
-@@ -42,3 +42,16 @@ W0/W1/W2 已由 R003/R005/R007 通过，W3-001 已由 R012 通过。当前只进
- ## 交付
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
+index 2ddecbf0fb7b6f201536e7328e70642b52122e80..eaa58a16cbb9e73977bb913b47663bcc8eac0e75 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
++++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
+@@ -5,14 +5,14 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
  
- 开始时 `python coordination/next_action.py --role worker`，再用 `handoff.py working`。完成后把实际命令、原始结果、限制和未验证项写入 `DEVIN_STATUS.md`，运行 `handoff.py ready`，保持源文件稳定等待 R013 审核。不要把 W4-001 的基线交付和性能优化混为同一候选。
+ ## Current audit checkpoint (2026-10-02)
+ 
+-- Current `main`: `c974ac864dcc0149ae24c300561967498c621626` after the R034 checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
++- Current `main`: `554766f1609e13349f3e38827d485c3fdd2b3a4c` after the R035 checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
+ - Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01).
+ - A83 Tailscale remains **FINDING R013-F01 (P1)**; the implementation evidence is a demux/recognition path, not a real Tailscale control/data plane.
+ - W4-001 remains **PENDING**. `core/artifacts/W4-001` is absent, and no candidate with the required fixed Windows matrix, raw JSON/CSV, RSS/CPU/handles/connections, hotspot evidence, or size/dependency report has been delivered. Existing A44/A43e/SSR/resolver loopback numbers are component measurements and do not satisfy W4.
+-- Inventory gaps: **A55 and A89 have no distinct package row or formal disposition** in the current status/ledger; they must be resolved explicitly before the ultimate audit can be closed.
++- Inventory gap: **A55 has no distinct package row or formal disposition** in the current status/ledger; A89 is now recorded by R035. A55 must be resolved explicitly before the ultimate audit can be closed.
+ - The worker status still says `iteration: W3-001` and `feedback_seen: R011`, even though the auditor has reached R034. Devin must refresh the coordination state before the next candidate is accepted.
+ 
+-The project is **not complete** against the PacketTunnel equivalence target: functional coverage is broad and many bounded packages are accepted with limits, but portability evidence is contradictory, A83 is unresolved, A55/A89 need disposition, and W4 performance/footprint evidence is missing.
++The project is **not complete** against the PacketTunnel equivalence target: functional coverage is broad and many bounded packages are accepted with limits, but portability evidence is contradictory, A83 is unresolved, A55 needs disposition, and W4 performance/footprint evidence is missing.
+ ## Evidence policy
+ 
+ - `APPROVED`: formal Codex review with fingerprint, commands, and bounded acceptance criteria.
+@@ -182,3 +182,4 @@ The project is **not complete** against the PacketTunnel equivalence target: fun
+ 
+ 
+ 
 +
-+## Codex audit handoff after R035 (2026-10-02)
-+
-+Before submitting the W4-001 candidate, refresh `DEVIN_STATUS.md` so its `iteration`, `feedback_seen`, candidate HEAD/fingerprint, and delivery state reflect the current review ledger (R035). Keep W4 source stable while delivering evidence. The next delivery must include:
-+
-+- `core/artifacts/W4-001/` raw JSON/CSV, summary table, build identity, and every command's exit code;
-+- the fixed Windows matrix and direct baseline described above, with RSS/CPU/handles/connections and median/p95;
-+- a source-level hotspot inventory for copies, locks, allocations, channels, encryption and flushes;
-+- an explicit statement that PacketTunnel Mach-O numbers are cross-platform non-executable unless a same-harness trace exists;
-+- a separate disposition for the unresolved A55 inventory number;
-+- reconciled portability evidence after R034-F01, with one reproducible command/log per target or an explicit unverified mark.
-+
-+Do not claim W4 or PacketTunnel performance equivalence from the existing component loopback numbers.

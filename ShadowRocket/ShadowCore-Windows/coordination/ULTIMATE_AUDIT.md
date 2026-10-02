@@ -5,14 +5,14 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
 
 ## Current audit checkpoint (2026-10-02)
 
-- Current `main`: `c974ac864dcc0149ae24c300561967498c621626` after the R034 checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
+- Current `main`: `554766f1609e13349f3e38827d485c3fdd2b3a4c` after the R035 checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
 - Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01).
 - A83 Tailscale remains **FINDING R013-F01 (P1)**; the implementation evidence is a demux/recognition path, not a real Tailscale control/data plane.
 - W4-001 remains **PENDING**. `core/artifacts/W4-001` is absent, and no candidate with the required fixed Windows matrix, raw JSON/CSV, RSS/CPU/handles/connections, hotspot evidence, or size/dependency report has been delivered. Existing A44/A43e/SSR/resolver loopback numbers are component measurements and do not satisfy W4.
-- Inventory gaps: **A55 and A89 have no distinct package row or formal disposition** in the current status/ledger; they must be resolved explicitly before the ultimate audit can be closed.
+- Inventory gap: **A55 has no distinct package row or formal disposition** in the current status/ledger; A89 is now recorded by R035. A55 must be resolved explicitly before the ultimate audit can be closed.
 - The worker status still says `iteration: W3-001` and `feedback_seen: R011`, even though the auditor has reached R034. Devin must refresh the coordination state before the next candidate is accepted.
 
-The project is **not complete** against the PacketTunnel equivalence target: functional coverage is broad and many bounded packages are accepted with limits, but portability evidence is contradictory, A83 is unresolved, A55/A89 need disposition, and W4 performance/footprint evidence is missing.
+The project is **not complete** against the PacketTunnel equivalence target: functional coverage is broad and many bounded packages are accepted with limits, but portability evidence is contradictory, A83 is unresolved, A55 needs disposition, and W4 performance/footprint evidence is missing.
 ## Evidence policy
 
 - `APPROVED`: formal Codex review with fingerprint, commands, and bounded acceptance criteria.
@@ -165,6 +165,7 @@ The project is **not complete** against the PacketTunnel equivalence target: fun
 - A18–A94 and later inbound/DNS/rules/TLS additions have implementation notes and peer tests, but no package-level Codex acceptance yet.
 - Performance claims must be measured with a fixed Windows harness and separated from the Mac `ShadowCore-Legacy`/ptcall numbers.
 - R034-F01 keeps the portability row open until target-specific wrapper/sysroot logs are reconciled; A55/A89 inventory identity also requires explicit disposition.
+
 
 
 
