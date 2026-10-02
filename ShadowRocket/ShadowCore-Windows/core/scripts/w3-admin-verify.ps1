@@ -125,25 +125,62 @@ function Invoke-Watched {
         [string]$WorkDir = $root,
         [string]$LogFile
     )
-    $p = Start-Process -FilePath $File -ArgumentList $CmdArgs -WorkingDirectory $WorkDir `
-        -PassThru -NoNewWindow -RedirectStandardOutput $LogFile `
-        -RedirectStandardError "$LogFile.err"
-    # Bounded WaitForExit(milliseconds) - the HasExited property gets wedged
-    # false on PS5.1 when stdio is redirected, and the parameterless
-    # WaitForExit() can block forever waiting for a grandchild-held pipe to
-    # hit EOF. Both bugs reported legs as "exit=" (null ExitCode) or hung the
-    # script after the child had already finished.
+    # Spawn via ProcessStartInfo, not Start-Process: the object returned by
+    # -PassThru holds no OS handle when stdio is redirected, so its ExitCode
+    # reads $null forever on PS5.1 (reproduced: `cmd /c exit 7` -> null).
+    # A .NET Process owns the handle and yields the real code after
+    # WaitForExit. Output is pumped line-wise through ObjectEvent handlers so
+    # the child's stderr volume (cargo warnings) cannot fill the pipe buffer
+    # and deadlock the leg.
+    $psi = [Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $File
+    $psi.Arguments = (($CmdArgs | ForEach-Object {
+        if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+    }) -join ' ')
+    $psi.WorkingDirectory = $WorkDir
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $outW = [IO.StreamWriter]::new($LogFile, $false)
+    $errW = [IO.StreamWriter]::new("$LogFile.err", $false)
+    $onLine = {
+        if ($null -ne $EventArgs.Data) {
+            $Event.MessageData.WriteLine($EventArgs.Data)
+            $Event.MessageData.Flush()
+        }
+    }
+    $p = [Diagnostics.Process]::Start($psi)
+    $subOut = Register-ObjectEvent -InputObject $p -EventName OutputDataReceived `
+        -MessageData $outW -Action $onLine
+    $subErr = Register-ObjectEvent -InputObject $p -EventName ErrorDataReceived `
+        -MessageData $errW -Action $onLine
+    $p.BeginOutputReadLine()
+    $p.BeginErrorReadLine()
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    $timedOut = $false
     while (-not $p.WaitForExit(200)) {
         if ((Get-Date) -ge $deadline) {
             & taskkill.exe /PID $p.Id /T /F *> $null
-            $p.WaitForExit(3000) | Out-Null
-            Write-Host "[$Name] TIMEOUT after ${TimeoutSec}s - process tree killed"
-            return [pscustomobject]@{ Exit = -1; Timeout = $true; Pid = $p.Id }
+            $timedOut = $true
+            break
         }
     }
+    # Parameterless WaitForExit also drains the async line pump; without it the
+    # tail of the child's output could be lost.
+    $p.WaitForExit()
     $code = $null
     try { $code = $p.ExitCode } catch { $code = $null }
+    foreach ($s in @($subOut, $subErr)) {
+        Unregister-Event -SubscriptionId $s.Id -ErrorAction SilentlyContinue
+        Remove-Job -Job $s -Force -ErrorAction SilentlyContinue
+    }
+    $outW.Close()
+    $errW.Close()
+    if ($timedOut) {
+        Write-Host "[$Name] TIMEOUT after ${TimeoutSec}s - process tree killed"
+        return [pscustomobject]@{ Exit = -1; Timeout = $true; Pid = $p.Id }
+    }
     Write-Host "[$Name] exit $code"
     [pscustomobject]@{ Exit = $code; Timeout = $false; Pid = $p.Id }
 }
