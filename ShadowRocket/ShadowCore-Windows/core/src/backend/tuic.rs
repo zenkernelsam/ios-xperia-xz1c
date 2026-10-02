@@ -305,6 +305,11 @@ impl PacketCodec {
                     self.jstate = 2;
                 }
                 2 => {
+                    // The binary's `v10 < pending` arm zeroes `pending` and
+                    // returns, so a record split inside the address field
+                    // loses its tail and desyncs the next parse — a bug,
+                    // not a contract. The correct partial-skip carry is
+                    // kept: `message` stashing exists only for state 5.
                     let take = self.jpending.min(d.len());
                     d = &d[take..];
                     self.jpending -= take;

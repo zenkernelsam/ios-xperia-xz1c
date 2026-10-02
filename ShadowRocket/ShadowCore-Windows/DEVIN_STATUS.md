@@ -3538,3 +3538,41 @@ A128 follow-up — DLWTcpStream receive-ack path (92b7c73e):
 - flag 0x20000000 = `suspendLocalRead`'s script-pipeline suspend bit,
   not a defer-ack knob — the name collision is documented.
 - stream+tunnel+dns tests 198/0/11 ignored (exit 0).
+
+A128 follow-up — UDP idle/evict + DLWProxyStream close (94527463 + 3e376ab6):
+- `handleIdleTimer` closes at `now - lastActive >= timeout` — the
+  equality boundary drops the flow. udp_entry proxy flows now use the
+  strict `<` retention (relay.reap/sessions.reap already `>=`). Pin:
+  the_boundary_idle_flow_is_dropped. 38/38 green (exit 0).
+- `closeAnySockets` (live IDA): sort by lastActive ascending, first 15
+  close unconditionally, the rest close when idle > 3s, all silent
+  (timeout 0). `evict_over_cap` already matched point-for-point.
+- `isUdpRejectWithQUIC:` policy table verified per-arm: 2 rejects all
+  QUIC, 3 never, direct never, VPN only policy 1, else isReject.
+  rules.rs matched.
+- `shouldCloseAfterRemoteSocketClosed`: pendingLocalWrite>0 -> set flag
+  0x1 and wait for the write drain; 0 -> close now. Our Relay's
+  `h.eof && leftover()==0` gate forwards FIN only after queued bytes
+  drain — equivalent.
+
+A128 follow-up — DLWTrojanBackend sweep (368e7683 + c90db992):
+- `generateAuthData` head = `hex(SHA224(pw)) \r\n cmd wa_address \r\n`;
+  cmd is 0x03 datagram, 0xF0 when flag 8, else 0x01. Flag 8 is set by
+  backendConnectWithHost when `server.xtls != 0 && !isDatagram &&
+  (flags & 0x26) == 0` (ws 2 / ss 4 / httpupgrade 0x20 each suppress
+  it; h2/grpc set no flag so keep 0xF0). Read/write/close paths never
+  test flag 8 — the head byte is the entire xtls delta. connect_cmd()
+  mirrors it; mux heads (generateMuxData [cmd][wa_address]) have no
+  xtls arm. Pins: an_xtls_node_sends_command_f0 (matrix),
+  the_xtls_head_goes_on_the_wire.
+- `sub_10013E09C` datagram parser: every shortfall — len<8, unknown
+  ATYP, incomplete head, short payload, CRLF != 0A0D — answers -1 and
+  backendReadNextDatagram returns nil: malformed frames stall the
+  channel instead of erroring. take_packet now returns Ok(None) on
+  undecodable head and bad CRLF; MAX_UDP_HEAD moved cfg(test). Pin
+  flipped: malformed_packets_are_backpressure_not_errors.
+- `backendHandshake` verified: ws arm waits for headerReceived before
+  auth data (eager WsStream::over is equivalent ordering), httpupgrade
+  arm waits on httpResponseParse (flag 0x80). Datagram write = wa_addr
+  + len(2) + CRLF + payload; non-mux only — already matched.
+- trojan tests 20/20 green incl. new pins (exit 0).
