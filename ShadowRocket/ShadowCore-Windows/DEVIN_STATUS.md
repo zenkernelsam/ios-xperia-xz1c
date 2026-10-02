@@ -3655,3 +3655,24 @@ A130 follow-up — Sudoku mux/UoT read-side tri-state (session-kill arms):
   `set_method` enum {0 chacha, 1 none, 2 aes128} matches Method.
 - sudoku tests 73/73 green incl. read_frame_rejects_bad_headers_immediately
   + uot_datagram_rejects_malformed_addresses (exit 0).
+
+A131 follow-up — Sudoku session lifecycle: steady-state reads + mux keepalive:
+- `tcpSocket:didReadData:`/`continueRead` run with no read deadline; our
+  `set_read_timeout(15s)` persisted past the handshake and killed idle
+  sudoku streams at 15 s — now cleared at handshake end (it stays a
+  handshake gate; binary steady-state reads are infinite).
+- `DLWSudokuSession` keepalive: `setHandshaked:` arms a 15 s adaptive
+  timer; every `writeMuxPlaintext` re-arms it; firing writes an EMPTY
+  `data@sid0` mux frame through the encrypted path (`sub_100115EA4`),
+  and an encode failure is closeWithReason:@"encode sudoku mux
+  keepalive failed". Added `last_write` stamping in flush() +
+  spawn_mux_keepalive (Weak-held thread, dies on drop/dead/fin) on the
+  mux dial arm only — plain TCP/UoT sessions have no keepalive.
+- `writePayload:streamId:number:isDatagram:` verified: closed → silent;
+  empty non-datagram → silent; isDatagram → closeWithReason:"datagram
+  entered sudoku mux session"; unopened sid → payload must be a complete
+  std-alphabet address (becomes the OPEN frame, sid added to
+  openedStreamIds), else "encode sudoku mux target failed". Our single-
+  sid session issues OPEN at dial — the implicit-open arm is a
+  multi-stream provision we documented.
+- sudoku tests 73/73 green (exit 0).

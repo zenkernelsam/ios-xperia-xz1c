@@ -236,9 +236,50 @@ impl SudokuBackend {
                 sock.write_all(&open)?;
             }
         }
-        // steady-state reads carry -1 — no timeout
+        // Steady-state reads carry -1 — the timeout armed above is a
+        // handshake gate only; `continueRead` never bounds a read.
+        sock.set_read_timeout(None).ok();
         Ok(())
     }
+}
+
+/// `DLWSudokuSession`'s keepalive: `startKeepaliveTimer` arms a 15 s
+/// adaptive timer once `handshaked` flips, and `writeMuxPlaintext`
+/// re-arms it on every write — so the empty `data@sid0` frame
+/// (`sub_100115EA4`) only fires after a 15 s write silence. The thread
+/// dies with the session (the `Weak` upgrade fails) or when the session
+/// goes dead/fin — `performInvalidate`'s `stop` equivalent.
+fn spawn_mux_keepalive(inner: &Arc<Mutex<Inner>>) {
+    let weak = Arc::downgrade(inner);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(15));
+        let Some(arc) = weak.upgrade() else { break };
+        let mut i = match arc.lock() {
+            Ok(g) => g,
+            Err(_) => break,
+        };
+        if i.dead.is_some() || i.peer_fin {
+            break;
+        }
+        if i.last_write.elapsed() < Duration::from_secs(15) {
+            continue;
+        }
+        match i.client.send_mux_frame(mux::FTYPE_DATA, 0, &[]) {
+            Ok(wire) if !wire.is_empty() => {
+                i.tx.extend(wire.iter().copied());
+                if let Err(e) = i.flush() {
+                    i.dead = Some(format!("sudoku: keepalive write: {e}"));
+                    break;
+                }
+            }
+            // Encode failure is `closeWithReason:@"encode sudoku mux
+            // keepalive failed"`, not a skipped tick.
+            _ => {
+                i.dead = Some("encode sudoku mux keepalive failed".into());
+                break;
+            }
+        }
+    });
 }
 
 impl Backend for SudokuBackend {
@@ -265,9 +306,11 @@ impl Backend for SudokuBackend {
                 &[],
                 Some((1, &addr)),
             )?;
-            Ok(Box::new(SudokuStream {
-                inner: Arc::new(Mutex::new(Inner::mux(sock, client, 1))),
-            }))
+            let inner = Arc::new(Mutex::new(Inner::mux(sock, client, 1)));
+            // `setHandshaked:` → `startKeepaliveTimer` — armed only after
+            // the session handshake completes.
+            spawn_mux_keepalive(&inner);
+            Ok(Box::new(SudokuStream { inner }))
         } else {
             self.handshake(&mut *sock, &mut client, kip::KIP_OPEN_TCP, &addr, None)?;
             Ok(Box::new(SudokuStream {
@@ -331,6 +374,9 @@ struct Inner {
     parse_buf: Vec<u8>,
     dead: Option<String>,
     peer_fin: bool,
+    /// `writeMuxPlaintext`'s `startAfterAdaptive:` reset — every wire write
+    /// postpones the 15 s keepalive.
+    last_write: Instant,
 }
 
 impl Inner {
@@ -344,6 +390,7 @@ impl Inner {
             parse_buf: Vec::new(),
             dead: None,
             peer_fin: false,
+            last_write: Instant::now(),
         }
     }
     fn mux(sock: Box<dyn Stream>, client: Client, sid: u32) -> Inner {
@@ -359,6 +406,7 @@ impl Inner {
             parse_buf: Vec::new(),
             dead: None,
             peer_fin: false,
+            last_write: Instant::now(),
         }
     }
     fn uot(sock: Box<dyn Stream>, client: Client, addr: Vec<u8>) -> Inner {
@@ -374,6 +422,7 @@ impl Inner {
             parse_buf: Vec::new(),
             dead: None,
             peer_fin: false,
+            last_write: Instant::now(),
         }
     }
 
@@ -387,6 +436,9 @@ impl Inner {
                 ));
             }
             self.tx.drain(..n);
+            // `writeMuxPlaintext` re-arms the adaptive keepalive on every
+            // wire write — this is that timestamp.
+            self.last_write = Instant::now();
         }
         Ok(())
     }
