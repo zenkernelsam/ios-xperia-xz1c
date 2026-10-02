@@ -3881,3 +3881,8 @@ transcript core/artifacts/W3-001/admin/run-20261002-142932.log):
 - W3-001 external acceptance evidence complete: ABI, loader, lifecycle,
   real bidirectional traffic, native route/address install+removal, safe
   cleanup — all verified on real hardware under real elevation.
+
+A140 — REPRODUCED GREEN (2026-10-02 14:45): second consecutive elevated
+run on identical candidate also reports W3-ADMIN: PASS
+(run-20261002-144526.log): leg1 exit 0, leg2 exit 0, cleanup verified,
+zero ShadowCore adapters remain. The pass is repeatable, not a flake.
