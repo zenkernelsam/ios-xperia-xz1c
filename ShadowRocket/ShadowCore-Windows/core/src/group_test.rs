@@ -115,11 +115,33 @@ fn probe(
     Some(result)
 }
 
+/// `DLWTestStream` launch — one detached probe thread reporting its slot
+/// index on the shared channel (`testStreamDidDisconnect:`).
+fn spawn_probe(
+    i: usize,
+    unique: &[(crate::backend::Server, Vec<String>)],
+    cfg: &Config,
+    rules: &Arc<Rules>,
+    url: &str,
+    tx: &std::sync::mpsc::Sender<(usize, Option<TestResult>)>,
+) {
+    let tx = tx.clone();
+    let server = unique[i].0.clone();
+    let url = url.to_string();
+    let cfg = cfg.clone();
+    let rules = Arc::clone(rules);
+    std::thread::spawn(move || {
+        let _ = tx.send((i, probe(&cfg, &rules, &server, &url)));
+    });
+}
+
 /// One tester round: `_startTestStream` (resolve items → servers, the
-/// currentKey-first ordering) → the `parallelCount` batches →
+/// currentKey-first ordering) → `_doNextTesting`'s rolling window →
 /// `finish_testing`. Runs on the engine thread; each probe gets the
-/// group's `timeout` as a deadline, overruns are abandoned the way the
-/// binary's timer disconnects the stream.
+/// group's `timeout` as its own `startTimer` deadline, and every
+/// completion or expiry frees a slot that refills immediately — the
+/// binary's `testStreamDidDisconnect:` → `_doNextTesting` chain, not a
+/// batch barrier.
 fn run_round(rules: &Arc<Rules>, cfg: &Config, group_name: &str) {
     let Some(group) = rules.policy_groups.get(group_name).cloned() else {
         return;
@@ -208,38 +230,49 @@ fn run_round(rules: &Arc<Rules>, cfg: &Config, group_name: &str) {
         let _ = item;
     }
 
-    for batch in unique.chunks(parallel_count(unique.len()).max(1)) {
-        let (tx, rx) = channel::<(usize, Option<TestResult>)>();
-        let mut handles = Vec::new();
-        for (i, (server, _)) in batch.iter().enumerate() {
-            let tx = tx.clone();
-            let server = server.clone();
-            let url = url.clone();
-            let cfg = cfg.clone();
-            let rules = Arc::clone(rules);
-            handles.push(std::thread::spawn(move || {
-                let _ = tx.send((i, probe(&cfg, &rules, &server, &url)));
-            }));
-        }
-        drop(tx);
-        let deadline = Instant::now() + timeout;
-        let mut done = vec![false; batch.len()];
-        while done.iter().any(|d| !d) && Instant::now() < deadline {
-            match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok((i, result)) => {
-                    done[i] = true;
-                    if let Some(result) = result {
-                        results.push((batch[i].1.clone(), result));
-                    }
+    // `_doNextTesting`: fill `currentParallelCount` (cached once from
+    // `servers.count + streams.count`) streams, refill on every
+    // disconnect. `startTimer` gives each stream its own `timeout`
+    // deadline — an overrun disconnects and refills the same way.
+    let parallel = parallel_count(unique.len()).max(1);
+    let (tx, rx) = channel::<(usize, Option<TestResult>)>();
+    let mut spawned_at: Vec<Option<Instant>> = vec![None; unique.len()];
+    let mut next = 0usize;
+    let mut active = 0usize;
+    while active < parallel && next < unique.len() {
+        spawn_probe(next, &unique, cfg, rules, &url, &tx);
+        spawned_at[next] = Some(Instant::now());
+        next += 1;
+        active += 1;
+    }
+    while active > 0 {
+        match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok((i, result)) => {
+                spawned_at[i] = None;
+                active -= 1;
+                if let Some(result) = result {
+                    results.push((unique[i].1.clone(), result));
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        // The per-stream timer fired: past-deadline probes disconnect
+        // and their slots refill. Detached threads keep their dial/read
+        // and end on the OS-level timeout; a late send is discarded.
+        let now = Instant::now();
+        for at in spawned_at.iter_mut() {
+            if at.is_some_and(|t| now.duration_since(t) >= timeout) {
+                *at = None;
+                active -= 1;
             }
         }
-        // Probes past the deadline are abandoned — the binary's dispatch
-        // timer disconnects the stream; the detached thread's dial/read
-        // still ends on the OS-level timeout.
-        drop(handles);
+        while active < parallel && next < unique.len() {
+            spawn_probe(next, &unique, cfg, rules, &url, &tx);
+            spawned_at[next] = Some(Instant::now());
+            next += 1;
+            active += 1;
+        }
     }
 
     // `_handleTestStreamDisconnect:` — a success lands under the item names
