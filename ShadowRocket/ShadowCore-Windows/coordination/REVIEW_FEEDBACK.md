@@ -1,3 +1,29 @@
+review_id: R024
+task_id: A56-A66
+decision: APPROVED_WITH_LIMITS
+reviewed_branch: main
+reviewed_head: cb847f91a0cad168d49f7855321beff82a6de7d6
+candidate_head: cb847f91a0cad168d49f7855321beff82a6de7d6
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during review
+
+## R024 — A56–A66 DNS packet dispatch, resolver retry, local resolution, ECS and DoH upgrade approved with limits
+
+This review accepts the functional DNS cluster A56–A66. It does not approve external-provider coverage for the ignored Go legs, resolver throughput parity, or the W4 performance/footprint stage.
+
+### Evidence
+
+- PacketTunnel IDA anchors were verified: packet dispatcher `sub_1000DE874` (`0x1000de874`), system resolver discovery `-[DLWInterfaceManager systemDNSServers]` (`0x10003840c`), query scheduler `-[DLWDNSQueryScheduler scanQueries]` (`0x1000a2e40`), local resolver `-[DLWDNSTunnel resolveLocal:type:callbackQueue:block:]` (`0x1000e0270`), DoH upgrade `-[DLWDohSocket upgrade]` (`0x1001a7a5c`), and ECS writer `-[DLWEDNSClientSubnet dataByApplyingToDNSMessage:type:]` (`0x1001bf5b8`).
+- The implementation covers the binary's packet dispatch gates and special answers, `[Host]`/`always-real-ip`/rule-aware output, connect-probe and interface-generation rekeying, option-bit/cache-key resolution, retry ticks and no-retry fallback, `.local`/syslib family selection, low-power stale cache windows, reserved-answer handling, h3→h2 upgrade/fallback rules, and EDNS client-subnet insertion/replacement on the socket write funnel.
+- `cargo test --bin shadowcore dns_tunnel:: -- --test-threads=1` → **135 passed, 0 failed, 7 ignored; exit 0**. The passing set includes packet dispatch, fake/reserved answers, cache stale/reprieve, interface/probe generation, retry ticks, mDNS/system/proxy routing, DoH h3 upgrade and fallback, ECS wire capture, malformed DNS, and local resolver behavior.
+- The delivery records also contain the A56–A66 targeted legs, full-suite runs, and `cargo fmt` checks. The ignored tests are explicitly external Go DNS/DoT/DoH peer legs or benchmarks and are not treated as accepted interoperability evidence here.
+
+### Limits
+
+- External public-provider compatibility for every DNS transport remains unverified because the corresponding Go peer tests are ignored in this environment.
+- The recorded resolver throughput leg is evidence only for a component benchmark; it does not establish PacketTunnel parity, CPU/RSS/lock/copy efficiency, or end-to-end throughput. Those remain W4.
+- The DNS-through-proxy and Tailscale-related paths retain the limits already recorded by R013/R020; this review does not close the Tailscale P1 finding.
 review_id: R023
 task_id: A90-A94
 decision: APPROVED_WITH_LIMITS
@@ -918,6 +944,7 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
 - R001：目录隔离后的起点复核，继承 R000 findings。
 - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+
 
 
 

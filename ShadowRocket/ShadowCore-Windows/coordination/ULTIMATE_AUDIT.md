@@ -94,19 +94,19 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
 |    A52 — resolve options/cache dispatch | **APPROVED R020** | coordination/REVIEW_FEEDBACK.md#R020
 |    A53 — isProxyOverHost / hasNewProxy policy | **APPROVED R020** | coordination/REVIEW_FEEDBACK.md#R020
 |    A54 — fake-IP `_dummyMap`: persistent bidirectional map + wrap-evict + ttl-1 wire answer | **APPROVED R021** | coordination/REVIEW_FEEDBACK.md#R021
-|    A56 — clone `sub_1000DE874` (the packet-path dispatcher) + `[Host]`/`always-real-ip`/rule-aware writer — DONE | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A57 — clone `dnsSocket:didConnectToServer:` (the `allowDNSProbe` connect probe) — DONE | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A58 — clone `DLWInterfaceManager` network-path state → `IfaceState` + probe rekey — DONE | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A59 — clone `resolve:options:` — `[Host]` consult, option bits `0x02`/`0x08`, cache reprieve — DONE (`0f72b917`) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A60 — clone `DLWDNSQueryScheduler` retry engine — 1.5s ticks, UDP resend, no-retry fallback — DONE | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A61 — clone `resolveLocal:`/`syslibResolve:` — `.local` append, family-gated head, preferIPv6 nil-collapse — DONE (`f7b680c6`) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+|    A56 — clone `sub_1000DE874` (the packet-path dispatcher) + `[Host]`/`always-real-ip`/rule-aware writer — DONE | **APPROVED R024** | coordination/DEVIN_STATUS.md |
+|    A57 — clone `dnsSocket:didConnectToServer:` (the `allowDNSProbe` connect probe) — DONE | **APPROVED R024** | coordination/DEVIN_STATUS.md |
+|    A58 — clone `DLWInterfaceManager` network-path state → `IfaceState` + probe rekey — DONE | **APPROVED R024** | coordination/DEVIN_STATUS.md |
+|    A59 — clone `resolve:options:` — `[Host]` consult, option bits `0x02`/`0x08`, cache reprieve — DONE (`0f72b917`) | **APPROVED R024** | coordination/DEVIN_STATUS.md |
+|    A60 — clone `DLWDNSQueryScheduler` retry engine — 1.5s ticks, UDP resend, no-retry fallback — DONE | **APPROVED R024** | coordination/DEVIN_STATUS.md |
+|    A61 — clone `resolveLocal:`/`syslibResolve:` — `.local` append, family-gated head, preferIPv6 nil-collapse — DONE (`f7b680c6`) | **APPROVED R024** | coordination/DEVIN_STATUS.md |
 |    W3-001 免权限验证清单（本轮复核） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    Perf leg — resolver throughput (evidence-chain tail) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A66 — `DLWDohSocket` version negotiation + `alt-svc` h3 upgrade machine | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A65 — `DLWEDNSClientSubnet` — EDNS client-subnet on every socket write | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A64 — h3→h2 transport fallback (`h3-fallback`) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A63/A63b — reserved-answer two-side split + packet-timeout cache serve | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A62 — 2025-* — low-power DNS stale cache | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+|    A66 — `DLWDohSocket` version negotiation + `alt-svc` h3 upgrade machine | **APPROVED R024** | coordination/DEVIN_STATUS.md |
+|    A65 — `DLWEDNSClientSubnet` — EDNS client-subnet on every socket write | **APPROVED R024** | coordination/DEVIN_STATUS.md |
+|    A64 — h3→h2 transport fallback (`h3-fallback`) | **APPROVED R024** | coordination/DEVIN_STATUS.md |
+|    A63/A63b — reserved-answer two-side split + packet-timeout cache serve | **APPROVED R024** | coordination/DEVIN_STATUS.md |
+|    A62 — 2025-* — low-power DNS stale cache | **APPROVED R024** | coordination/DEVIN_STATUS.md |
 |    A68 — 2025-* — [Proxy Group]/[Proxy] conf parse + named-chain registry | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    A68b — DLWChainBackend transport (`dial_over` rides the forward hop) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    A68c — TLS-wrap arm corrections (`tlsPeer`/preTLS/`supportsPluginMux`) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
