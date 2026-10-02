@@ -1,3 +1,30 @@
+review_id: R030
+task_id: A32-A33
+decision: APPROVED_WITH_LIMITS
+reviewed_branch: main
+reviewed_head: f49102f1b92766ded604d4443709f2e352e845a6
+candidate_head: f49102f1b92766ded604d4443709f2e352e845a6
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during review
+
+## R030 — A32 Sudoku and A33 Lua backend contracts approved with limits
+
+The functional Sudoku and Lua backend packages are accepted against the decoded PacketTunnel contracts and their recorded independent peer evidence. External peer legs that remain ignored are not silently promoted to passed.
+
+### Evidence
+
+- IDA anchors were verified for Lua VM initialization (`sub_1000AF358`, `0x1000af358`) and the backend/module registration table (`sub_100151084`, `0x100151084`). The delivery also records the full Sudoku `wa_` client/record/obfs/http-mask family and the official SUDOKU-ASCII/sudoku cross-check.
+- `backend/sudoku` covers KIP hello/intent gating, X25519/PSK rekey, record AEAD/replay/epoch checks, exact Go RNG/table generation, normal and packed obfs, HTTP mask and WebSocket framing, native mux and UoT. `backend/lua` covers the per-server Lua 5.3 VM, settings/module globals, callback result/state transitions, direct read/write latches, network byte order, crypto/digest/HMAC/cipher/PKI APIs and error conventions.
+- `cargo test --bin shadowcore backend::sudoku:: -- --test-threads=1` → **73 passed, 0 failed, 7 ignored; exit 0**.
+- `cargo test --bin shadowcore backend::lua:: -- --test-threads=1` → **28 passed, 0 failed; exit 0**.
+- Delivery evidence records the official Sudoku Go peer matrix, Lua callback and VM tests, and clean formatting/build checks.
+
+### Limits
+
+- Sudoku official-peer and performance tests are explicitly ignored in the current ordinary run; they remain evidence only when the recorded peer run is available, and must be rerun after material transport changes.
+- Lua script behavior is validated through the vendored engine and fixtures; arbitrary third-party scripts, native extension compatibility and long-running VM memory behavior remain unverified.
+- Neither package is a W4 approval: allocation, locking, CPU/RSS, throughput and release-size parity remain pending.
 review_id: R029
 task_id: A24-A31
 decision: APPROVED_WITH_LIMITS
@@ -1076,6 +1103,7 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
 - R001：目录隔离后的起点复核，继承 R000 findings。
 - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+
 
 
 

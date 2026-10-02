@@ -1,13 +1,55 @@
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 5deccd40a99cbe3139c0e8700736dc01cb589ef1..6444dacc57ede172ec4bd65ae4d3ef9612e8cb92 100644
+index 6444dacc57ede172ec4bd65ae4d3ef9612e8cb92..bc60a95de0599a7d9cd2ead412a29f821e6ad252 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -5,7 +5,7 @@ reviewed_branch: main
- reviewed_head: d76c1fe588e2e91ee7a01634813424a161604213
- candidate_head: d76c1fe588e2e91ee7a01634813424a161604213
- reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
--candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cc9bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+@@ -1,3 +1,30 @@
++review_id: R030
++task_id: A32-A33
++decision: APPROVED_WITH_LIMITS
++reviewed_branch: main
++reviewed_head: f49102f1b92766ded604d4443709f2e352e845a6
++candidate_head: f49102f1b92766ded604d4443709f2e352e845a6
++reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
- reviewed_state: current main; source stable during review
++reviewed_state: current main; source stable during review
++
++## R030 — A32 Sudoku and A33 Lua backend contracts approved with limits
++
++The functional Sudoku and Lua backend packages are accepted against the decoded PacketTunnel contracts and their recorded independent peer evidence. External peer legs that remain ignored are not silently promoted to passed.
++
++### Evidence
++
++- IDA anchors were verified for Lua VM initialization (`sub_1000AF358`, `0x1000af358`) and the backend/module registration table (`sub_100151084`, `0x100151084`). The delivery also records the full Sudoku `wa_` client/record/obfs/http-mask family and the official SUDOKU-ASCII/sudoku cross-check.
++- `backend/sudoku` covers KIP hello/intent gating, X25519/PSK rekey, record AEAD/replay/epoch checks, exact Go RNG/table generation, normal and packed obfs, HTTP mask and WebSocket framing, native mux and UoT. `backend/lua` covers the per-server Lua 5.3 VM, settings/module globals, callback result/state transitions, direct read/write latches, network byte order, crypto/digest/HMAC/cipher/PKI APIs and error conventions.
++- `cargo test --bin shadowcore backend::sudoku:: -- --test-threads=1` → **73 passed, 0 failed, 7 ignored; exit 0**.
++- `cargo test --bin shadowcore backend::lua:: -- --test-threads=1` → **28 passed, 0 failed; exit 0**.
++- Delivery evidence records the official Sudoku Go peer matrix, Lua callback and VM tests, and clean formatting/build checks.
++
++### Limits
++
++- Sudoku official-peer and performance tests are explicitly ignored in the current ordinary run; they remain evidence only when the recorded peer run is available, and must be rerun after material transport changes.
++- Lua script behavior is validated through the vendored engine and fixtures; arbitrary third-party scripts, native extension compatibility and long-running VM memory behavior remain unverified.
++- Neither package is a W4 approval: allocation, locking, CPU/RSS, throughput and release-size parity remain pending.
+ review_id: R029
+ task_id: A24-A31
+ decision: APPROVED_WITH_LIMITS
+@@ -1094,3 +1121,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
  
- ## R029 — A24–A31 QUIC/IP protocol cluster approved with explicit peer and performance limits
+ 
+ 
++
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
+index 1fdc22690d9836f68897eef2f744bada6c5a68f3..76657511a8bbc19b072bdd992397c793570e427b 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
++++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
+@@ -42,8 +42,8 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
+ |    A35 自主包 — Snell `usesQUICProxy` UDP 通道克隆（udp=2 QUIC 代理：首包密封绑定 + 后续裸 UDP 直通） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+ |    A34 自主包 — VMess 安全矩阵全克隆（aes-128-gcm / chacha20-poly1305 / none / zero + SHAKE128 长度掩码 + 尾随随机垫） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+ |    P1 可移植性审计与实证（Linux/macOS/Android/HarmonyOS 迁移面） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A33 自主包 — Lua（DLWLuaBackend 全克隆：vendored Lua 5.3 VM + http/crypto/network/backend 四 vendored 模块 + settings 全局 + wa_lua_on_* 回调契约 + SUPPORT/RESULT 状态机） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A32 自主包 — Sudoku（DLWSudokuBackend 全克隆：KIP 控制层 + record AEAD + 数独混淆 + HTTP mask，官方 SUDOKU-ASCII/sudoku Go peer 十配置矩阵实证） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
++|    A33 自主包 — Lua（DLWLuaBackend 全克隆：vendored Lua 5.3 VM + http/crypto/network/backend 四 vendored 模块 + settings 全局 + wa_lua_on_* 回调契约 + SUPPORT/RESULT 状态机） | **APPROVED R030 (limits)** | coordination/DEVIN_STATUS.md |
++|    A32 自主包 — Sudoku（DLWSudokuBackend 全克隆：KIP 控制层 + record AEAD + 数独混淆 + HTTP mask，官方 SUDOKU-ASCII/sudoku Go peer 十配置矩阵实证） | **APPROVED R030 (limits)** | coordination/DEVIN_STATUS.md |
+ |    A18 自主包 — AnyTLS（DLWAnyTLSBackend 全克隆：mux 帧 + padding scheme + UoT v2，sing-box 双腿实证） | **APPROVED R028 (limits)** | coordination/DEVIN_STATUS.md |
+ |    A19 自主包 — ShadowsocksR（DLWSSRBackend + DLWSSRRelay 全克隆：48 方法表 / obfs×5 / proto 全家族 / auth_chain a–f，Python 独立实现对拍 19 腿全绿） | **APPROVED R028 (limits)** | coordination/DEVIN_STATUS.md |
+ |    A20 自主包 — GFW.Press（DLWGFWPressBackend 全克隆：AES-192-CFB 帧式隧道 + CONNECT 握手 + http:// 首写改写，Go 独立 peer 实证） | **APPROVED R028 (limits)** | coordination/DEVIN_STATUS.md |
