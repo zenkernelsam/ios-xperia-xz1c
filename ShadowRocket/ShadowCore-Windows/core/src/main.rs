@@ -35,6 +35,7 @@ mod h2mux;
 mod h3;
 mod httpmsg;
 mod icmp;
+mod ifaddr;
 mod inbound;
 mod io_util;
 mod jq;
@@ -537,45 +538,39 @@ fn configure_tun_routes(ifname: &str, rules: Option<&rules::Rules>, pool: &udp_e
     );
     // `initWithAddresses:subnetMasks:` — pool base + 1 under /24.
     let ipv4 = plan.ipv4_address.to_string();
-    if !set_addr_verified(ifname, &ipv4, "255.255.255.0") {
+    if !set_addr_verified(ifname, &ipv4, 24) {
         eprintln!("tun: interface address assign failed (needs elevation)");
         return;
     }
     if let Some((addr, len)) = plan.ipv6 {
-        run(
-            "netsh",
-            &[
-                "interface",
-                "ipv6",
-                "add",
-                "address",
-                ifname,
-                &format!("address={addr}/{len}"),
-            ],
-        );
+        if let Err(e) = ifaddr::add_v6_addr(ifname, addr, len) {
+            eprintln!("tun: ipv6 address assign failed: {e}");
+        }
     }
-    for cmd in tun_route::apply_commands(&plan, ifname, physical_gateway()) {
-        let args: Vec<&str> = cmd.iter().map(String::as_str).collect();
-        if !run(&args[0], &args[1..]) {
-            eprintln!("tun: route install failed: {}", cmd.join(" "));
+    // Excluded prefixes ride the physical gateway so they beat the tunnel's
+    // synthetic default; everything else is an on-link route on the adapter.
+    // The gateway must be resolved before the default route lands, same as
+    // the netsh version.
+    let gateway = ifaddr::default_v4_gateway();
+    for r in &plan.v4_included {
+        if let Err(e) = ifaddr::add_route(ifname, std::net::IpAddr::V4(r.addr), r.prefix, None) {
+            eprintln!("tun: route install failed: {}/{}: {e}", r.addr, r.prefix);
+        }
+    }
+    for r in &plan.v4_excluded {
+        if let Err(e) = ifaddr::add_route(ifname, std::net::IpAddr::V4(r.addr), r.prefix, gateway) {
+            eprintln!("tun: route install failed: {}/{}: {e}", r.addr, r.prefix);
+        }
+    }
+    for r in plan.v6_included.iter().chain(plan.v6_excluded.iter()) {
+        if let Err(e) = ifaddr::add_route(ifname, std::net::IpAddr::V6(r.addr), r.prefix, None) {
+            eprintln!("tun: route install failed: {}/{}: {e}", r.addr, r.prefix);
         }
     }
 }
 
-/// The pre-tunnel default gateway — `Get-NetRoute` is the documented way to
-/// ask, and a failure just means excluded routes can't reach a next hop.
-#[cfg(windows)]
-fn physical_gateway() -> Option<std::net::Ipv4Addr> {
-    let out = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            "(Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1).NextHop",
-        ])
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
-}
+/// The pre-tunnel default gateway lives in `ifaddr::default_v4_gateway` —
+/// a kernel route-table lookup, no subprocess.
 
 /// Run as a TUN proxy: packets arrive on the device, smoltcp terminates TCP,
 /// and each flow is relayed through the configured backend.
@@ -702,11 +697,11 @@ fn tun_selftest() {
 }
 
 /// Give the interface its test addresses. Wintun adapters have no address of
-/// their own, so `netsh` assigns the /30; on Unix the ifconfig call both
-/// numbers the link and brings it up.
+/// their own, so the /30 lands through `ifaddr`; on Unix the ifconfig call
+/// both numbers the link and brings it up.
 #[cfg(windows)]
 fn selftest_configure(ifname: &str, local: &str, _peer: &str) {
-    if !set_addr_verified(ifname, local, "255.255.255.252") {
+    if !set_addr_verified(ifname, local, 30) {
         eprintln!("hint: configure it manually, then rerun:");
         eprintln!("  netsh interface ipv4 set address name=\"{ifname}\" source=static address={local} mask=255.255.255.252 gateway=none");
         std::process::exit(1);
@@ -806,37 +801,26 @@ fn run(prog: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-/// `netsh interface ipv4 set address` can report success while a just-created
-/// adapter is still finalizing in the network stack, and the address then
-/// silently never lands. Verify the assignment actually stuck — bounded
-/// retries, not a blind fire-and-forget.
+/// Assign a static /N to a fresh Wintun adapter and confirm it reads back.
+/// The `netsh` subprocess it replaced could fail with zero diagnosable output
+/// (and `set address` even exits 0 on some errors), so this is a direct
+/// iphlpapi call - the reported `io::Error` carries the real Win32 code.
 #[cfg(windows)]
-fn set_addr_verified(ifname: &str, addr: &str, mask: &str) -> bool {
-    for _ in 0..10 {
-        run(
-            "netsh",
-            &[
-                "interface",
-                "ipv4",
-                "set",
-                "address",
-                &format!("name={ifname}"),
-                "source=static",
-                &format!("address={addr}"),
-                &format!("mask={mask}"),
-            ],
-        );
-        let ok = std::process::Command::new("netsh")
-            .args(["interface", "ipv4", "show", "addresses", ifname])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains(addr))
-            .unwrap_or(false);
-        if ok {
-            return true;
+fn set_addr_verified(ifname: &str, addr: &str, prefix_len: u8) -> bool {
+    let parsed = match addr.parse::<std::net::Ipv4Addr>() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("tun: bad interface address {addr}: {e}");
+            return false;
         }
-        std::thread::sleep(std::time::Duration::from_millis(250));
+    };
+    match ifaddr::set_v4_addr(ifname, parsed, prefix_len) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("tun: set {ifname} {addr}/{prefix_len}: {e}");
+            false
+        }
     }
-    false
 }
 
 /// Install the DNS hijack when the config carries an upstream, and say which way it went.

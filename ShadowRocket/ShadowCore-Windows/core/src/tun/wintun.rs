@@ -906,8 +906,8 @@ pub(crate) mod tests {
         assert_eq!(dev.name(), "ShadowCore7");
         let (local, peer) = ("10.99.0.1", "10.99.0.2");
         assert!(
-            crate::set_addr_verified("ShadowCore7", local, "255.255.255.252"),
-            "netsh address assign failed"
+            crate::set_addr_verified("ShadowCore7", local, 30),
+            "interface address assign failed"
         );
 
         // host -> TUN: one echo request must be readable on the device.
@@ -942,9 +942,11 @@ pub(crate) mod tests {
         }
         inbound.expect("host->TUN: no packet arrived");
 
-        // TUN -> host: a UDP datagram to a socket bound on the interface
-        // address is delivered to the listener by the OS. Windows duplicate
-        // address detection can delay bindability a moment after netsh.
+        // TUN -> host: a socket bound on the interface address receives the
+        // injected datagram only when Windows Firewall lets it through — a
+        // fresh Wintun adapter lands on the Public profile where unsolicited
+        // inbound is dropped. Sending the peer a datagram first opens the
+        // stateful flow, so the injected reply counts as return traffic.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let listener = loop {
             match UdpSocket::bind((local, 0)) {
@@ -960,13 +962,33 @@ pub(crate) mod tests {
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
         let port = listener.local_addr().unwrap().port();
+        listener.connect((peer, 40000)).unwrap();
+        listener.send(b"shadowcore-w3-open").unwrap();
+        // The solicitation egresses through the device - drain it (and any
+        // residual stack noise) so the ring only holds what we inject next.
+        let drain = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < drain {
+            match dev.recv() {
+                Ok(p) => {
+                    let egress = p.len() >= 28
+                        && p[9] == 17
+                        && p[12..16] == [10, 99, 0, 1]
+                        && p[16..20] == [10, 99, 0, 2]
+                        && u16::from_be_bytes([p[20], p[21]]) == port
+                        && u16::from_be_bytes([p[22], p[23]]) == 40000;
+                    if egress {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
         let payload = b"shadowcore-w3";
         let pkt = udp_probe([10, 99, 0, 2], [10, 99, 0, 1], 40000, port, 1, payload);
         dev.send(&pkt).unwrap();
         let mut buf = [0u8; 64];
-        let (n, from) = listener.recv_from(&mut buf).expect("TUN->host delivery");
+        let n = listener.recv(&mut buf).expect("TUN->host delivery");
         assert_eq!(&buf[..n], payload);
-        assert_eq!(from.ip().to_string(), peer);
 
         // Multi-packet burst: 16 datagrams TUN->host all arrive. Each carries
         // a distinct IPv4 ID (bytes 4..6) and payload marker byte 0 = index.

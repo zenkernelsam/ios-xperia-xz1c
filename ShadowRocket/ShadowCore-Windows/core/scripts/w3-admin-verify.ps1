@@ -48,6 +48,26 @@ function Test-Admin {
         IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+# The elevated run owns a visible console; an accidental click puts it into
+# select/mark mode ("选择" in the title) and every console write then blocks
+# forever - that is what wedged the first real run mid-leg. Turn QuickEdit
+# off so a stray click cannot freeze the verification.
+function Disable-QuickEdit {
+    if (-not ([System.Management.Automation.PSTypeName]'W3.Console').Type) {
+        Add-Type -Namespace W3 -Name Console -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern System.IntPtr GetStdHandle(int nStdHandle);
+[DllImport("kernel32.dll")] public static extern bool GetConsoleMode(System.IntPtr h, out uint mode);
+[DllImport("kernel32.dll")] public static extern bool SetConsoleMode(System.IntPtr h, uint mode);
+'@
+    }
+    $h = [W3.Console]::GetStdHandle(-10) # STD_INPUT_HANDLE
+    $mode = 0
+    if ([W3.Console]::GetConsoleMode($h, [ref]$mode)) {
+        # clear ENABLE_QUICK_EDIT_MODE (0x40) and set ENABLE_EXTENDED_FLAGS (0x80)
+        [W3.Console]::SetConsoleMode($h, ($mode -band -bnot 0x40) -bor 0x80) | Out-Null
+    }
+}
+
 # Pure guard: is this PnPDeviceID a Wintun adapter on any supported Windows?
 # Official api/adapter.h: WINTUN_ENUMERATOR = IsWindows7 ? "ROOT\Wintun"
 # : "SWD\Wintun". Exact enumerator prefix, case-insensitive; nothing else.
@@ -108,18 +128,24 @@ function Invoke-Watched {
     $p = Start-Process -FilePath $File -ArgumentList $CmdArgs -WorkingDirectory $WorkDir `
         -PassThru -NoNewWindow -RedirectStandardOutput $LogFile `
         -RedirectStandardError "$LogFile.err"
+    # Bounded WaitForExit(milliseconds) - the HasExited property gets wedged
+    # false on PS5.1 when stdio is redirected, and the parameterless
+    # WaitForExit() can block forever waiting for a grandchild-held pipe to
+    # hit EOF. Both bugs reported legs as "exit=" (null ExitCode) or hung the
+    # script after the child had already finished.
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
-    while (-not $p.HasExited) {
+    while (-not $p.WaitForExit(200)) {
         if ((Get-Date) -ge $deadline) {
             & taskkill.exe /PID $p.Id /T /F *> $null
-            $p.WaitForExit()
+            $p.WaitForExit(3000) | Out-Null
             Write-Host "[$Name] TIMEOUT after ${TimeoutSec}s - process tree killed"
             return [pscustomobject]@{ Exit = -1; Timeout = $true; Pid = $p.Id }
         }
-        Start-Sleep -Milliseconds 200
     }
-    Write-Host "[$Name] exit $($p.ExitCode)"
-    [pscustomobject]@{ Exit = $p.ExitCode; Timeout = $false; Pid = $p.Id }
+    $code = $null
+    try { $code = $p.ExitCode } catch { $code = $null }
+    Write-Host "[$Name] exit $code"
+    [pscustomobject]@{ Exit = $code; Timeout = $false; Pid = $p.Id }
 }
 
 # ---------------------------------------------------------------------------
@@ -252,22 +278,26 @@ if (-not (Test-Admin) -and -not $DryRun) {
     $arg = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Elevated"
     $p = Start-Process powershell -Verb RunAs -ArgumentList $arg -PassThru -WindowStyle Normal
     # The elevated child gets its own outer bound too: 20 minutes of silence
-    # is treated as a hang and the tree is killed.
+    # is treated as a hang and the tree is killed. Bounded WaitForExit, same
+    # reason as Invoke-Watched: HasExited wedges under PS5.1.
     $deadline = (Get-Date).AddMinutes(20)
-    while (-not $p.HasExited) {
+    while (-not $p.WaitForExit(2000)) {
         if ((Get-Date) -gt $deadline) {
             & taskkill.exe /PID $p.Id /T /F *> $null
             Write-Host 'elevated run exceeded 20 minutes - process tree killed'
             exit 4
         }
-        Start-Sleep -Seconds 2
     }
-    Write-Host "elevated run exited $($p.ExitCode); transcript: $(Join-Path $out 'run.log')"
+    Write-Host "elevated run exited $($p.ExitCode); transcripts under $(Join-Path $out 'run-*.log')"
     exit $p.ExitCode
 }
 
 # ---------------- elevated body (also runs under -DryRun, legs stubbed) ------
-$transcript = if ($DryRun) { "dryrun$(if ($InjectFault) { "-$InjectFault" }).log" } else { 'run.log' }
+# Per-run transcript name: a wedged earlier run can still hold run.log open,
+# and keeping each attempt's log preserves the evidence trail.
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$transcript = if ($DryRun) { "dryrun$(if ($InjectFault) { "-$InjectFault" }).log" } else { "run-$stamp.log" }
+if ($Elevated) { Disable-QuickEdit }
 Start-Transcript -Path (Join-Path $out $transcript) -Force | Out-Null
 
 $envBackup = $env:SHADOWCORE_WINTUN_DLL
