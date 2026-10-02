@@ -43,8 +43,6 @@ pub mod flags {
     pub const READING: u32 = 0x8000000;
     /// Too much unacknowledged data queued: stop accepting more.
     pub const PENDING_FULL: u32 = 0x10000000;
-    /// Do not coalesce ACKs on this stream.
-    pub const NO_DEFER_ACK: u32 = 0x20000000;
 }
 
 /// lwIP's `tcp_recved` takes a `u16_t`, so a larger span must be split.
@@ -55,10 +53,12 @@ pub const MAX_ACK_CHUNK: u32 = 0xFFFF;
 const MAX_TAG_LEN: usize = u32::MAX as usize;
 const GEN_OVERFLOW: u32 = 0x8000_0000;
 
-/// Default coalescing threshold: bytes to take from the client before spending
-/// an ACK on them. Well under the socket's receive buffer so the sender cannot
-/// stall on a shrinking window.
-pub const DEFAULT_ACK_THRESHOLD: usize = 32 * 1024;
+/// `-[DLWTcpStream tcpClientDidReceiveData:]` adds the delivery to
+/// `ackLength` and calls `ackTcpRecved:` unconditionally — PacketTunnel
+/// acknowledges every inbound span promptly; the only deferral is the
+/// `deferredAckLength` pile while a request script suspends local reads
+/// (`suspendLocalRead` → flag 0x20000000). There is no receive-threshold
+/// gate in the binary, so reads happen whenever bytes are queued.
 
 /// Push-back limit for the remote-bound direction before backpressure is
 /// raised.
@@ -99,7 +99,6 @@ pub struct Stream {
     remain: Option<(Buf, usize)>,
     /// Bytes read from the client and not yet acknowledged.
     deferred_ack: u32,
-    ack_threshold: usize,
     /// Acknowledgements spent, counted in `tcp_recved`-sized calls.
     acks_sent: usize,
     /// Reads taken from the client socket.
@@ -121,19 +120,8 @@ impl Stream {
             pending_len: 0,
             remain: None,
             deferred_ack: 0,
-            ack_threshold: DEFAULT_ACK_THRESHOLD,
             acks_sent: 0,
             reads: 0,
-        }
-    }
-
-    /// Bypass ACK coalescing (used as the control in the F5 measurement).
-    pub fn set_ack_threshold(&mut self, bytes: usize) {
-        self.ack_threshold = bytes;
-        if bytes == 0 {
-            self.flags |= flags::NO_DEFER_ACK;
-        } else {
-            self.flags &= !flags::NO_DEFER_ACK;
         }
     }
 
@@ -386,42 +374,37 @@ impl Stream {
 
     /// Whether a queued span is worth reading yet.
     ///
-    /// This is the coalescing decision on its own: reading is what makes the
-    /// stack acknowledge, so holding the read back is what lets several sender
-    /// segments share one ack. `force` is the tail of a transfer, where there
-    /// is no more company coming.
-    pub fn should_read(&self, queued: usize, force: bool) -> bool {
-        queued > 0 && (force || self.is(flags::NO_DEFER_ACK) || queued >= self.ack_threshold)
+    /// `-[DLWTcpStream tcpClientDidReceiveData:]` adds the delivery to
+    /// `ackLength` and calls `ackTcpRecved:` unconditionally — the binary
+    /// acknowledges every inbound span promptly; the only deferral is the
+    /// `deferredAckLength` pile while a request script suspends reads
+    /// (`suspendLocalRead` → flag 0x20000000). There is no receive
+    /// threshold in the binary, so any queued byte is worth a read.
+    pub fn should_read(&self, queued: usize, _force: bool) -> bool {
+        queued > 0
     }
 
-    /// Take data out of the client socket, acknowledging it only once enough
-    /// has accumulated.
-    ///
-    /// Reading from the socket is what makes smoltcp send an acknowledgement,
-    /// so holding the read back is what coalesces the ACKs: several sender
-    /// segments end up covered by one ack. Returning `Ok(None)` means "hold".
+    /// Take data out of the client socket. Reading from the socket is what
+    /// makes smoltcp open the window — the binary's `tcp_recved` rides the
+    /// same event, so queued bytes are taken as soon as they arrive.
     pub fn drain_client(
         &mut self,
         sock: &mut tcp::Socket<'_>,
         dst: &mut [u8],
     ) -> std::io::Result<Option<usize>> {
-        if !self.should_read(sock.recv_queue(), false) {
+        if sock.recv_queue() == 0 {
             return Ok(None);
         }
         Ok(Some(self.read_once(sock, dst)?))
     }
 
-    /// Read regardless of the threshold. Used for the tail of a transfer, so
-    /// the last span is not held back waiting for company that never comes.
+    /// The same read; the binary has no hold-off arm, so "now" is a synonym.
     pub fn drain_client_now(
         &mut self,
         sock: &mut tcp::Socket<'_>,
         dst: &mut [u8],
     ) -> std::io::Result<Option<usize>> {
-        if !self.should_read(sock.recv_queue(), true) {
-            return Ok(None);
-        }
-        Ok(Some(self.read_once(sock, dst)?))
+        self.drain_client(sock, dst)
     }
 
     fn read_once(&mut self, sock: &mut tcp::Socket<'_>, dst: &mut [u8]) -> std::io::Result<usize> {
@@ -832,26 +815,15 @@ mod tests {
         assert_eq!(ack_chunks(200_000), vec![0xFFFF, 0xFFFF, 0xFFFF, 3_395]);
     }
 
-    /// The coalescing decision itself: a small span waits for company, and an
-    /// explicit flush or a forced read never waits.
+    /// `tcpClientDidReceiveData:` acks every inbound span on arrival —
+    /// the only hold is "nothing queued"; there is no threshold arm.
     #[test]
-    fn reads_are_held_back_until_the_threshold() {
-        let mut s = Stream::new();
-        s.set_ack_threshold(32 * 1024);
-
+    fn reads_follow_queued_bytes_immediately() {
+        let s = Stream::new();
         assert!(!s.should_read(0, false), "nothing queued");
-        assert!(!s.should_read(1024, false), "one segment waits");
-        assert!(
-            !s.should_read(32 * 1024 - 1, false),
-            "just under the threshold"
-        );
-        assert!(s.should_read(32 * 1024, false), "threshold reached");
-        assert!(s.should_read(1, true), "the tail is never held back");
-
-        // Eager mode never holds anything back.
-        s.set_ack_threshold(0);
-        assert!(s.is(flags::NO_DEFER_ACK));
-        assert!(s.should_read(1, false));
+        assert!(s.should_read(1, false), "a single queued byte reads");
+        assert!(s.should_read(1, true), "force is identical");
+        assert!(s.should_read(32 * 1024, false));
     }
 
     /// The acknowledged span is accounted in `u16` calls, and settling it
@@ -1068,8 +1040,7 @@ mod tests {
         reads: usize,
     }
 
-    /// Upload `payload` to a server whose `Stream` coalesces ACKs at
-    /// `threshold` (0 = acknowledge every read, the control).
+    /// Upload `payload` to a server drained through `Stream`.
     ///
     /// Data segments are counted on the client's device and ACKs on the
     /// server's, because that is the direction each one travels.
@@ -1077,7 +1048,7 @@ mod tests {
     /// `immediate_ack` turns off the stack's own 10 ms delayed-ACK timer, which
     /// gives the per-segment upper bound to measure against. Without it the
     /// stack coalesces on its own and both policies look the same.
-    fn upload(payload: &[u8], threshold: usize, immediate_ack: bool) -> Upload {
+    fn upload(payload: &[u8], immediate_ack: bool) -> Upload {
         let (client_dev, server_dev) = loopback::pair();
         let c_data = StdArc::new(AtomicUsize::new(0));
         let c_ack = StdArc::new(AtomicUsize::new(0));
@@ -1118,7 +1089,6 @@ mod tests {
         );
 
         let mut stream = Stream::new();
-        stream.set_ack_threshold(threshold);
         let mut buf = vec![0u8; 32 * 1024];
         let mut received: Vec<u8> = Vec::with_capacity(payload.len());
         let mut sent = 0usize;
@@ -1135,13 +1105,11 @@ mod tests {
                     sent += n;
                 }
             }
-            // Once the sender is done, stop holding the tail back.
-            let got = if sent >= payload.len() {
-                stream.drain_client_now(server.tcp(srv_h), &mut buf)
-            } else {
-                stream.drain_client(server.tcp(srv_h), &mut buf)
-            }
-            .unwrap_or(None);
+            // `tcpClientDidReceiveData:` — every queued byte is taken as
+            // soon as it arrives; there is no tail-hold arm to bypass.
+            let got = stream
+                .drain_client(server.tcp(srv_h), &mut buf)
+                .unwrap_or(None);
             if let Some(n) = got {
                 received.extend_from_slice(&buf[..n]);
             }
@@ -1163,27 +1131,25 @@ mod tests {
     /// Honest scope: the ACK count is shaped by smoltcp's own delayed-ACK
     /// behaviour and by how often the stack is polled, and smoltcp does not
     /// let the application batch acknowledgements - whose events it acks are
-    /// not ours to choose. So this run cannot separate the two read policies
-    /// on the wire, and it does not claim to. What it does establish is the
-    /// acceptance bar: a 256 KiB single stream arrives byte-exact with
-    /// acknowledgements far below one per data segment. The coalescing
-    /// decision and the `u16` chunk accounting are covered directly by the
-    /// unit tests above, and become wire-visible once F5's own FSM replaces
-    /// smoltcp.
+    /// not ours to choose. What this establishes is the acceptance bar: a
+    /// 256 KiB single stream arrives byte-exact with acknowledgements far
+    /// below one per data segment. The `u16` chunk accounting is covered by
+    /// the unit tests above, and becomes wire-visible once F5's own FSM
+    /// replaces smoltcp.
     #[test]
     fn deferred_ack_coalesces_without_corrupting_the_stream() {
         let payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
 
-        let control = upload(&payload, 0, true);
-        let deferred = upload(&payload, 32 * 1024, false);
+        let control = upload(&payload, true);
+        let run = upload(&payload, false);
         eprintln!(
-            "F5 measurement: per-segment {} ACKs / {} reads / {} segments, deferred {} ACKs / {} reads / {} segments",
+            "F5 measurement: per-segment {} ACKs / {} reads / {} segments, run {} ACKs / {} reads / {} segments",
             control.ack_only,
             control.reads,
             control.data_segments,
-            deferred.ack_only,
-            deferred.reads,
-            deferred.data_segments
+            run.ack_only,
+            run.reads,
+            run.data_segments
         );
 
         // Correctness first: both runs delivered the identical byte stream.
@@ -1191,17 +1157,14 @@ mod tests {
             control.received, payload,
             "control run corrupted the payload"
         );
-        assert_eq!(
-            deferred.received, payload,
-            "deferred run corrupted the payload"
-        );
+        assert_eq!(run.received, payload, "run corrupted the payload");
 
         // The acceptance bar: acknowledgements far below one per data segment.
         assert!(
-            deferred.ack_only * 4 < deferred.data_segments,
+            run.ack_only * 4 < run.data_segments,
             "{} ACKs for {} data segments is not coalescing",
-            deferred.ack_only,
-            deferred.data_segments
+            run.ack_only,
+            run.data_segments
         );
     }
 }

@@ -48,15 +48,6 @@ const CHUNK: usize = 16 * 1024;
 /// without bound.
 const MAX_REFUSALS: usize = 16;
 
-/// How long a span may wait for more before it is read anyway.
-///
-/// The stream's threshold coalesces acknowledgements during a burst, but on its
-/// own it would hold a small request back forever waiting for company that is
-/// never coming. The author's engine pairs the threshold with a timer for
-/// exactly this reason (its `cancelTimer`/coalescing timer flushes the deferred
-/// ACK), so the tunnel carries the timer half.
-const ACK_DELAY: Duration = Duration::from_millis(2);
-
 /// One relayed flow: a terminated client connection on one side, the backend
 /// stream on the other.
 struct Flow {
@@ -86,9 +77,6 @@ struct Flow {
     /// Bytes destined for the client that its socket would not take yet.
     to_client: Vec<u8>,
     to_client_off: usize,
-    /// When the oldest unread byte arrived, so the timer half of delayed ACK
-    /// knows when a span has waited long enough.
-    held_since: Option<Instant>,
     remote_eof: bool,
     client_eof: bool,
     /// The far side's end marker left us. Kept separate from `client_eof`
@@ -1733,20 +1721,10 @@ impl<D: TunDevice> Tunnel<D> {
             // The sniff's `held` span has the same precedence: newer bytes
             // must not be read until it is empty.
             if !f.rx_holds && !f.done && f.held.is_empty() {
-                // Track how long a span has been waiting, and read it anyway
-                // once the delay is up: coalescing must not become starvation.
-                let queued = sock.recv_queue();
-                if queued == 0 {
-                    f.held_since = None;
-                } else if f.held_since.is_none() {
-                    f.held_since = Some(Instant::now());
-                }
-                let waited = f.held_since.map_or(false, |t| t.elapsed() >= ACK_DELAY);
-                let read = if waited {
-                    f.fsm.drain_client_now(sock, f.rx.window())
-                } else {
-                    f.fsm.drain_client(sock, f.rx.window())
-                };
+                // `tcpClientDidReceiveData:` — every queued byte is taken
+                // and acked as soon as it arrives; there is no threshold
+                // or delay timer in the binary's receive path.
+                let read = f.fsm.drain_client(sock, f.rx.window());
                 match read {
                     Ok(Some(n)) => {
                         f.rx.set_len(n);
@@ -2061,7 +2039,6 @@ impl<D: TunDevice> Tunnel<D> {
                         held: pf.pending,
                         to_client: Vec::new(),
                         to_client_off: 0,
-                        held_since: None,
                         remote_eof: false,
                         client_eof: pf.client_eof,
                         fin_sent: false,
@@ -2193,7 +2170,6 @@ impl<D: TunDevice> Tunnel<D> {
                         held: Vec::new(),
                         to_client: b"HTTP/1.1 200 Connection established\r\n\r\n".to_vec(),
                         to_client_off: 0,
-                        held_since: None,
                         remote_eof: false,
                         client_eof: pf.client_eof,
                         fin_sent: false,
