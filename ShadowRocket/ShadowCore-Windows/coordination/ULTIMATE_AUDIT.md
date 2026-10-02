@@ -83,7 +83,7 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
 |    W1 验证证据（2026-09-22） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    W1 改动摘要（均含回归测试） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    A45 自主包 — `DLWDoqSocket`（DoQ + DoH3） | **APPROVED R015** | coordination/REVIEW_FEEDBACK.md#R015
-|    A46 — `DLWDNSCryptSocket` clone (DNSCrypt) — WORKING checkpoint | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+|    A46 自主包 — `DLWDNSCryptSocket`（DNSCrypt） | **APPROVED R016** | coordination/REVIEW_FEEDBACK.md#R016
 |    A47 — DLWDNSQuery/DLWDNSResult/DLWDNSContext resolver machine (decoded) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    A47 tail — perf leg + portability (this turn) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    A48 — `DLWDNSIPv6Probe` + `updateIPv6Preference` (IPv6 probe machine) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
@@ -149,6 +149,7 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
 - A18–A94 and later inbound/DNS/rules/TLS additions have implementation notes and peer tests, but no package-level Codex acceptance yet.
 - Performance claims must be measured with a fixed Windows harness and separated from the Mac `ShadowCore-Legacy`/ptcall numbers.
 - The final report is not complete until every inventory row is either accepted with evidence or marked with a stable finding and next action.
+
 
 
 

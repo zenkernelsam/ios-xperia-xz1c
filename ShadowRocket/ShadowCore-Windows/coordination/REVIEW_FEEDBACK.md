@@ -1,3 +1,32 @@
+review_id: R016
+task_id: A46
+decision: APPROVED
+reviewed_branch: main
+reviewed_head: a76ec07793fec7cdc148775282b7cf1031339bc6
+candidate_head: a76ec07793fec7cdc148775282b7cf1031339bc6
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during review
+
+## R016 — A46 DNSCrypt stamp, certificate and query socket approved
+
+A46 is approved as an independent DNSCrypt package. This does not close R013-F01 or imply whole-project completion.
+
+### Evidence
+
+- PacketTunnel IDA functions verified: `-[DLWDNSServer isDNSCrypt]` (`0x100077be0`), `+[DLWDNSCryptStamp stampWithString:error:]` (`0x100078eb4`), `-[DLWDNSCryptSession parseCertificate:candidate:]` (`0x10007996c`), `updateCertificateFromDNSResponse:error:` (`0x100079b08`), `encryptQuery:tcp:clientNonce:error:` (`0x100079e10`), `decryptResponse:clientNonce:error:` (`0x10007a160`), and `noteTruncatedUDPResponse` (`0x10007a384`).
+- `core/src/dnscrypt.rs` implements stamp parsing, provider key handling, certificate candidate selection/rollback, certificate refresh, UDP and TCP query encryption, response decryption, padding, and truncated-UDP retry.
+- Risk-matched command:
+
+  `powershell -NoProfile -ExecutionPolicy Bypass -Command ". .\\core\\scripts\\windows-env.ps1; Set-Location .\\core; cargo test --bin shadowcore dnscrypt:: -- --test-threads=1"`
+
+  Result: **12 passed, 0 failed, 1 ignored; exit 0**. Passing tests cover stamp rejection/roundtrip, certificate installation and rollback, certificate expiration refresh, UDP and TCP live query paths, truncated UDP retry, UDP certificate timeout fallback, padding, and encryption gates. The ignored test is an explicit benchmark.
+- Full single-threaded binary test run on the same fingerprint: **1606 passed, 0 failed, 189 ignored; exit 0**.
+
+### Limits
+
+This approves the DNSCrypt package only. It does not approve external public-provider compatibility for every stamp property, performance parity, or the remaining protocol and routing packages.
+
 review_id: R015
 task_id: A45
 decision: APPROVED
@@ -680,6 +709,7 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
 - R001：目录隔离后的起点复核，继承 R000 findings。
 - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+
 
 
 
