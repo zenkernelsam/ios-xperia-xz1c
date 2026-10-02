@@ -718,9 +718,11 @@ impl AnyTls {
         let mut pw = Vec::with_capacity(64);
         pw.extend_from_slice(&Sha256::digest(self.srv.password.as_bytes()));
         let padding = Padding::parse(DEFAULT_SCHEME).expect("compiled-in scheme parses");
-        let pad = padding.roll(0).first().copied().unwrap_or(0).max(0) as usize;
-        pw.extend_from_slice(&(pad as u16).to_be_bytes());
-        pw.resize(pw.len() + pad, 0);
+        // `_WORD` on the intValue: the roll truncates to u16 for both the
+        // length field and the zero count — a -1 sentinel becomes 65535.
+        let pad = padding.roll(0).first().copied().unwrap_or(0) as i32 as u16;
+        pw.extend_from_slice(&pad.to_be_bytes());
+        pw.resize(pw.len() + pad as usize, 0);
         tls.write_all(&pw)?;
         tls.flush()?;
         Ok(tls)
