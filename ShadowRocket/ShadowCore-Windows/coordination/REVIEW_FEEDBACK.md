@@ -1,3 +1,29 @@
+review_id: R027
+task_id: A75b-A82
+decision: APPROVED_WITH_LIMITS
+reviewed_branch: main
+reviewed_head: 8e0c261a4fc211a91dfbfb74e04745e5a58b856d
+candidate_head: 8e0c261a4fc211a91dfbfb74e04745e5a58b856d
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during review
+
+## R027 — A75b–A82 mapped-v6, pretend-TCP, reset/echo, UDP teardown, IPv6 UDP, route and SideStore arms approved with limits
+
+The reviewed Windows TUN and packet-demux cluster is functionally accepted for the exercised contracts. It does not close the Tailscale data-plane finding or establish performance parity.
+
+### Evidence
+
+- PacketTunnel IDA `-[DLWLwipRouteManager inputPacket:]` (`0x10002a938`) and `-[DLWUdpTunnel handlePacket:]` (`0x1001b70e8`) were verified, together with the `acceptTcp:`/packet-demux corpus evidence used by the delivery. The route manager rewrites known shadow routes and emits its own RST shape for misses; the UDP tunnel handles v6 datagrams, mapped tails, STUN answers and flow teardown.
+- `core/src/tunnel.rs`, `tcp_reject.rs`, `udp.rs`, `udp_packet.rs`, `udp_entry.rs`, `icmp.rs` and the SideStore gates implement the corresponding mapped-v6 accept/close behavior, arbitrary-port SYN hold-and-bind, black-hole and unrouted RST ordering, UDP timeout/remote-close answers, IPv6 UDP parsing/checksum/demux, and 10.7.0.1 compatibility echo.
+- Delivery evidence includes the A75b mapped-v6 e2e legs, A76 four arbitrary-port connection legs, A77 reset/echo tests, A78 timeout/remote-close ICMP legs, A80 12 new IPv6 UDP legs, A81 route-RST vectors, and A82 SideStore tests. The current bounded tunnel run completed **171 passed, 0 failed, 11 ignored; exit 0**; package records report the corresponding udp/tcp_reject/icmp family counts and clean formatting.
+
+### Limits
+
+- The Windows route map cannot populate through the current provider API path, so A81 accepts the unrouted RST contract only; route-hit forwarding remains unexercised.
+- A75's listener-port limitation is documented in the delivery: the smoltcp harness uses a bound listener while PacketTunnel's pretend-TCP arm accepts any destination port. The arbitrary-port behavior itself is covered by A76.
+- A83 Tailscale remains only a demux claim and retains R013-F01; this review intentionally does not mark it approved.
+- External peer legs, benchmarks, lock/copy/allocation cost, and W4 measurements remain separate.
 review_id: R026
 task_id: A71b-A75
 decision: APPROVED_WITH_LIMITS
@@ -1000,6 +1026,7 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
 - R001：目录隔离后的起点复核，继承 R000 findings。
 - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+
 
 
 

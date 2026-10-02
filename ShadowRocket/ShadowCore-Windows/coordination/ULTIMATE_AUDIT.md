@@ -126,12 +126,12 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
 |    A74 — HTTP pipeline re-consult (`processPipelineLocalData:`) | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
 |    A75 — proxy-intercept address (fake-IP base+3): HTTP proxy emulation on TUN | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
 |    A75b — mapped-v6 accept arm + graceful invalid-pool close — committed c55565b9 | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
-|    A76 — pretend_tcp clone: SYN hold-and-bind for any port — committed d419d360 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A77 — dispatch-layer TCP reset + echo-back arms — committed e1420b83 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A78 — UDP flow close answers: `rejectPacket:type:1` on timeout and remote end — working tree | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A80 — IPv6 UDP demux + handlePacket: clone (commit 848735da) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A81 — LwipRouteManager unrouted arm (commit f26a75e8) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A82 — SideStore compatibility bounce (commit 2dcdff58) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+|    A76 — pretend_tcp clone: SYN hold-and-bind for any port — committed d419d360 | **APPROVED R027 (limits)** | coordination/DEVIN_STATUS.md |
+|    A77 — dispatch-layer TCP reset + echo-back arms — committed e1420b83 | **APPROVED R027 (limits)** | coordination/DEVIN_STATUS.md |
+|    A78 — UDP flow close answers: `rejectPacket:type:1` on timeout and remote end — working tree | **APPROVED R027 (limits)** | coordination/DEVIN_STATUS.md |
+|    A80 — IPv6 UDP demux + handlePacket: clone (commit 848735da) | **APPROVED R027 (limits)** | coordination/DEVIN_STATUS.md |
+|    A81 — LwipRouteManager unrouted arm (commit f26a75e8) | **APPROVED R027 (limits)** | coordination/DEVIN_STATUS.md |
+|    A82 — SideStore compatibility bounce (commit 2dcdff58) | **APPROVED R027 (limits)** | coordination/DEVIN_STATUS.md |
 |    A83 — Tailscale data plane / demux claim (commit 9dd21899) | **FINDING R013-F01 (P1): data plane absent; demux only** | coordination/REVIEW_FEEDBACK.md#R013
 |    A84 — UDPSocketRelayEnabled arm + maxClients unset semantics (commit 9186a453) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
 |    A85 — `packetWithHeader:` reply-path header inheritance + STUN packet patch (commit d7b9019d) | **APPROVED R022** | coordination/DEVIN_STATUS.md |

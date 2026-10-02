@@ -1,71 +1,62 @@
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index caf17e14c084930e90da7988f270ba25b69fc4a5..173d2c41b94ecb70bd5f8bdf6028c89db289994d 100644
+index 173d2c41b94ecb70bd5f8bdf6028c89db289994d..b462f337d9eebfbb7c68b7c061887c647b4fff6d 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -1,3 +1,28 @@
-+review_id: R026
-+task_id: A71b-A75
+@@ -1,3 +1,29 @@
++review_id: R027
++task_id: A75b-A82
 +decision: APPROVED_WITH_LIMITS
 +reviewed_branch: main
-+reviewed_head: 816c7ae5e004a8e7853bfd190949f21312c14181
-+candidate_head: 816c7ae5e004a8e7853bfd190949f21312c14181
++reviewed_head: 8e0c261a4fc211a91dfbfb74e04745e5a58b856d
++candidate_head: 8e0c261a4fc211a91dfbfb74e04745e5a58b856d
 +reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +reviewed_state: current main; source stable during review
 +
-+## R026 — A71b–A75 mKCP/KCP, TCP sniff/reject/pipeline and proxy-intercept behavior approved with limits
++## R027 — A75b–A82 mapped-v6, pretend-TCP, reset/echo, UDP teardown, IPv6 UDP, route and SideStore arms approved with limits
 +
-+The reviewed transport and inbound packet-path cluster is functionally accepted for the exercised contracts. External peer coverage and performance remain separate.
++The reviewed Windows TUN and packet-demux cluster is functionally accepted for the exercised contracts. It does not close the Tailscale data-plane finding or establish performance parity.
 +
 +### Evidence
 +
-+- PacketTunnel IDA anchors were verified: `DLWKcpSession setupKcp` (`0x10016baa4`), mKCP write path `sub_10044D908` (`0x10044d908`), TCP pipeline `-[DLWTcpStream processPipelineLocalData:]` (`0x1001810b8`), typed rejection `-[DLWTcpStream rejectWithResult:]` (`0x1001800a0`), and the chain-related TCP flow family. These show partial-write commit semantics, KCP setup/FEC parameters, one-consult-per-response pipeline gating, typed response vs swallow behavior, and the proxy-intercept branch.
-+- `core/src/backend/kcptun`, `mux_cool`, `tcp_sniff.rs`, `reject.rs`, and `tunnel.rs` implement the corresponding state machines. The mKCP pump no longer treats `WouldBlock` as death, partial writes return only the committed prefix, pipeline requests reuse or re-dial by endpoint, reject/redirect responses preserve the binary wire shapes, and fake-IP base+3 enters the HTTP proxy emulation path.
-+- The recorded independent interop evidence includes 8/8 Xray mKCP mask legs and 10/10 Go kcptun variants. The current targeted run completed the tunnel family at **171 passed, 0 failed, 11 ignored; exit 0**; the delivery records contain the KCP, tcp-sniff, reject, pipeline and intercept-specific counts and e2e legs.
++- PacketTunnel IDA `-[DLWLwipRouteManager inputPacket:]` (`0x10002a938`) and `-[DLWUdpTunnel handlePacket:]` (`0x1001b70e8`) were verified, together with the `acceptTcp:`/packet-demux corpus evidence used by the delivery. The route manager rewrites known shadow routes and emits its own RST shape for misses; the UDP tunnel handles v6 datagrams, mapped tails, STUN answers and flow teardown.
++- `core/src/tunnel.rs`, `tcp_reject.rs`, `udp.rs`, `udp_packet.rs`, `udp_entry.rs`, `icmp.rs` and the SideStore gates implement the corresponding mapped-v6 accept/close behavior, arbitrary-port SYN hold-and-bind, black-hole and unrouted RST ordering, UDP timeout/remote-close answers, IPv6 UDP parsing/checksum/demux, and 10.7.0.1 compatibility echo.
++- Delivery evidence includes the A75b mapped-v6 e2e legs, A76 four arbitrary-port connection legs, A77 reset/echo tests, A78 timeout/remote-close ICMP legs, A80 12 new IPv6 UDP legs, A81 route-RST vectors, and A82 SideStore tests. The current bounded tunnel run completed **171 passed, 0 failed, 11 ignored; exit 0**; package records report the corresponding udp/tcp_reject/icmp family counts and clean formatting.
 +
 +### Limits
 +
-+- Ignored Go peer, benchmark and external network legs are not treated as accepted evidence in this review.
-+- A71 performance loopback is a correctness/regression signal only; W4 still has to measure end-to-end throughput, CPU seconds/GiB, RSS, locks, copies, allocation rate and release size.
-+- Subscription/advanced proxy surfaces and any feature explicitly marked parked in `DEVIN_STATUS.md` remain outside this acceptance.
- review_id: R025
- task_id: A68-A70b
++- The Windows route map cannot populate through the current provider API path, so A81 accepts the unrouted RST contract only; route-hit forwarding remains unexercised.
++- A75's listener-port limitation is documented in the delivery: the smoltcp harness uses a bound listener while PacketTunnel's pretend-TCP arm accepts any destination port. The arbitrary-port behavior itself is covered by A76.
++- A83 Tailscale remains only a demux claim and retains R013-F01; this review intentionally does not mark it approved.
++- External peer legs, benchmarks, lock/copy/allocation cost, and W4 measurements remain separate.
+ review_id: R026
+ task_id: A71b-A75
  decision: APPROVED_WITH_LIMITS
-@@ -989,3 +1014,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
+@@ -1015,3 +1041,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
  
  
  
 +
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index 8fa4d9d903daf66b508084db7841a3b5adaef185..fb084446b5250df15677bcae42315e7aa225debb 100644
+index fb084446b5250df15677bcae42315e7aa225debb..83f6c3c8426f616bb2b17ae8702bd735803b6dde 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -115,17 +115,17 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
- |    A69 — `DLWGroupTester` — probe engine + live group selection | **APPROVED R025 (limits)** | coordination/DEVIN_STATUS.md |
- |    A70 — `serverWithName:` bound-server dispatch — per-flow backend pick | **APPROVED R025 (limits)** | coordination/DEVIN_STATUS.md |
- |    A70b — group-as-default chase (4695b91a) | **APPROVED R025 (limits)** | coordination/DEVIN_STATUS.md |
--|    A71b — mux-over-mKCP interop fix + Xray verification (e9906348) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A71c — mKCP partial-write semantics + perf loopback green (694364d3) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A72 — kcptun dialect (DLWKcpSession) — committed f6e871a3 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A73a — TCP deferred-consult sniff layer, pure slice (commit 3b371e04) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A73b — deferred-consult pending flows (commit 9623b0ca) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A73c — rejectWithResult: typed responses + 0x4000 swallow (commit f21c13b3) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A73c-tail — `redirect:` canned 302/307 (commit 217e4645) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A73d — `rewriteRequestWithUrl:` + `replaceRequestWithHost:path:hop:` (commit 09d93777) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A74 — HTTP pipeline re-consult (`processPipelineLocalData:`) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A75 — proxy-intercept address (fake-IP base+3): HTTP proxy emulation on TUN | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A75b — mapped-v6 accept arm + graceful invalid-pool close — committed c55565b9 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-+|    A71b — mux-over-mKCP interop fix + Xray verification (e9906348) | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
-+|    A71c — mKCP partial-write semantics + perf loopback green (694364d3) | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
-+|    A72 — kcptun dialect (DLWKcpSession) — committed f6e871a3 | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
-+|    A73a — TCP deferred-consult sniff layer, pure slice (commit 3b371e04) | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
-+|    A73b — deferred-consult pending flows (commit 9623b0ca) | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
-+|    A73c — rejectWithResult: typed responses + 0x4000 swallow (commit f21c13b3) | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
-+|    A73c-tail — `redirect:` canned 302/307 (commit 217e4645) | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
-+|    A73d — `rewriteRequestWithUrl:` + `replaceRequestWithHost:path:hop:` (commit 09d93777) | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
-+|    A74 — HTTP pipeline re-consult (`processPipelineLocalData:`) | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
-+|    A75 — proxy-intercept address (fake-IP base+3): HTTP proxy emulation on TUN | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
-+|    A75b — mapped-v6 accept arm + graceful invalid-pool close — committed c55565b9 | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
- |    A76 — pretend_tcp clone: SYN hold-and-bind for any port — committed d419d360 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
- |    A77 — dispatch-layer TCP reset + echo-back arms — committed e1420b83 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
- |    A78 — UDP flow close answers: `rejectPacket:type:1` on timeout and remote end — working tree | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+@@ -126,12 +126,12 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
+ |    A74 — HTTP pipeline re-consult (`processPipelineLocalData:`) | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
+ |    A75 — proxy-intercept address (fake-IP base+3): HTTP proxy emulation on TUN | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
+ |    A75b — mapped-v6 accept arm + graceful invalid-pool close — committed c55565b9 | **APPROVED R026 (limits)** | coordination/DEVIN_STATUS.md |
+-|    A76 — pretend_tcp clone: SYN hold-and-bind for any port — committed d419d360 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A77 — dispatch-layer TCP reset + echo-back arms — committed e1420b83 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A78 — UDP flow close answers: `rejectPacket:type:1` on timeout and remote end — working tree | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A80 — IPv6 UDP demux + handlePacket: clone (commit 848735da) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A81 — LwipRouteManager unrouted arm (commit f26a75e8) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A82 — SideStore compatibility bounce (commit 2dcdff58) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
++|    A76 — pretend_tcp clone: SYN hold-and-bind for any port — committed d419d360 | **APPROVED R027 (limits)** | coordination/DEVIN_STATUS.md |
++|    A77 — dispatch-layer TCP reset + echo-back arms — committed e1420b83 | **APPROVED R027 (limits)** | coordination/DEVIN_STATUS.md |
++|    A78 — UDP flow close answers: `rejectPacket:type:1` on timeout and remote end — working tree | **APPROVED R027 (limits)** | coordination/DEVIN_STATUS.md |
++|    A80 — IPv6 UDP demux + handlePacket: clone (commit 848735da) | **APPROVED R027 (limits)** | coordination/DEVIN_STATUS.md |
++|    A81 — LwipRouteManager unrouted arm (commit f26a75e8) | **APPROVED R027 (limits)** | coordination/DEVIN_STATUS.md |
++|    A82 — SideStore compatibility bounce (commit 2dcdff58) | **APPROVED R027 (limits)** | coordination/DEVIN_STATUS.md |
+ |    A83 — Tailscale data plane / demux claim (commit 9dd21899) | **FINDING R013-F01 (P1): data plane absent; demux only** | coordination/REVIEW_FEEDBACK.md#R013
+ |    A84 — UDPSocketRelayEnabled arm + maxClients unset semantics (commit 9186a453) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
+ |    A85 — `packetWithHeader:` reply-path header inheritance + STUN packet patch (commit d7b9019d) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
