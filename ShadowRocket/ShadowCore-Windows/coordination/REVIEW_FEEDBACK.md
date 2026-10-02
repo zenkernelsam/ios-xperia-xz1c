@@ -1,3 +1,34 @@
+review_id: R034
+task_id: P1-portability
+decision: CHANGES_REQUESTED
+reviewed_branch: main
+reviewed_head: e87bda87e3990f8d173cd5e0053e0226b3d799fb
+candidate_head: 061531f437301070e845b2ca78e6ba3d521220a7
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: source stable before and after review; candidate_matches=true
+
+## R034 — portability claim is not reproducible from the current Windows audit environment
+
+### R034-F01 (P1): contradictory and non-reproducible non-Windows build evidence
+
+**Trigger:** `DEVIN_STATUS.md` contains both a claim that Android/OHOS and multiple cross targets completed successfully and a later statement that Android is blocked on the NDK/sysroot while OHOS has not passed a real sysroot build. A fresh run from `core` with the project Windows environment and installed targets produced:
+
+- `cargo check --target x86_64-unknown-linux-gnu` — exit 1; `ring` could not find `x86_64-linux-gnu-gcc`.
+- `cargo check --target aarch64-unknown-linux-musl` — exit 1; `ring` could not find `aarch64-linux-musl-gcc`.
+- `cargo check --target aarch64-apple-darwin` — exit 1; `ring` failed on missing `TargetConditionals.h`.
+- `cargo check --target aarch64-linux-android` — exit 1; the invoked clang lacked the Android sysroot and could not find `assert.h`.
+- `cargo check --target aarch64-unknown-linux-ohos` — exit 1; the invoked compiler lacked an OHOS sysroot and could not find `assert.h`.
+
+These commands were executed after sourcing `core/scripts/windows-env.ps1`; no Mac tree or analysis files were modified.
+
+**Impact:** portability is not proven, and the contradictory status can cause downstream agents to treat unverified platforms as complete. This does not show a Windows functional defect; it blocks the portability acceptance row and any claim of a verified five-platform build matrix.
+
+**Required fix:** Devin must reconcile the status into one evidence table per target, include exact wrapper/toolchain/sysroot commands and raw logs from the environment where each target actually succeeds, and mark any target that cannot be reproduced as unverified. Keep the row open until the logs and exit codes are reproducible. Do not change business code merely to make the Windows host cross-check pass.
+
+### Verdict
+
+Portability remains **CHANGES_REQUESTED**. Windows functionality and protocol package approvals are unaffected, but the P1 portability row cannot be marked approved.
 review_id: R033
 task_id: A1-A17
 decision: APPROVED_WITH_LIMITS
@@ -1214,6 +1245,7 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
 - R001：目录隔离后的起点复核，继承 R000 findings。
 - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+
 
 
 
