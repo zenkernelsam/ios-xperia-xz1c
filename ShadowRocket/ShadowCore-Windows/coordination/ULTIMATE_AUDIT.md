@@ -133,11 +133,11 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
 |    A81 — LwipRouteManager unrouted arm (commit f26a75e8) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    A82 — SideStore compatibility bounce (commit 2dcdff58) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    A83 — Tailscale data plane / demux claim (commit 9dd21899) | **FINDING R013-F01 (P1): data plane absent; demux only** | coordination/REVIEW_FEEDBACK.md#R013
-|    A84 — UDPSocketRelayEnabled arm + maxClients unset semantics (commit 9186a453) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A85 — `packetWithHeader:` reply-path header inheritance + STUN packet patch (commit d7b9019d) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A86 — `DLWUdpSocket` death semantics + `pendingPackets` (commit 8314dab5) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A87 — L3 connect-timeout clamp (DLWChainSocket.connectToAddress:server:withTimeout:) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A88 — DLWChainServer global chain proxy (HTTP CONNECT + SOCKS5) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+|    A84 — UDPSocketRelayEnabled arm + maxClients unset semantics (commit 9186a453) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
+|    A85 — `packetWithHeader:` reply-path header inheritance + STUN packet patch (commit d7b9019d) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
+|    A86 — `DLWUdpSocket` death semantics + `pendingPackets` (commit 8314dab5) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
+|    A87 — L3 connect-timeout clamp (DLWChainSocket.connectToAddress:server:withTimeout:) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
+|    A88 — DLWChainServer global chain proxy (HTTP CONNECT + SOCKS5) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
 |    A90 — VLESS XTLS Vision (`xtls` int + `flow` + `GCDXTLSParser`/`VLESS_VISION` port) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    A91 — `sni=off|nosni` → `SSLPeerNameOff` arm (generic TCP TLS) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    A92 — TLS record fragmentation (`fragment=` → `GCDSSLFragment` type 2) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |

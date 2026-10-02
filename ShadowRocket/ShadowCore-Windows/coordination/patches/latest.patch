@@ -1,55 +1,21 @@
-diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 1279e5cece6f21d3c2b1afd2c83d3c3887bb55ac..77b41480fd19fa3c180657cba2ec262d87400fcf 100644
---- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-+++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -1,3 +1,36 @@
-+review_id: R022
-+task_id: A84-A88
-+decision: APPROVED
-+reviewed_branch: main
-+reviewed_head: 25e1eac25bb2eb2892d6803db23238e805ff266e
-+candidate_head: 25e1eac25bb2eb2892d6803db23238e805ff266e
-+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
-+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
-+reviewed_state: current main; source stable during review
-+
-+## R022 — A84–A88 UDP relay, reply packet, timeout and chain proxy semantics approved
-+
-+This review accepts the A84–A88 functional cluster. It does not accept W4 throughput, allocation, lock, RSS, CPU, or binary-size parity.
-+
-+### Evidence
-+
-+- PacketTunnel IDA was checked at `+[DLWUdpSocket packetWithHeader:data:]` (`0x1000214ac`): it rejects an empty/short header and lengths above `0xFFFE`, copies the stored IP/UDP header, swaps endpoints, clears TOS/traffic class, preserves request identity/flags/TTL or IPv6 flow-label/hop-limit, rewrites lengths, and recomputes checksums. `core/src/udp_packet.rs::reply_with_header` has matching v4/v6 behavior and rejects the same boundary shapes.
-+- The UDP socket family was checked at `DLWUdpSocket` initialization, `sendPendingPackets`, `closeWithReason:`, and `pendingPackets` accessors (`0x10001ebbc`, `0x1000203bc`, `0x10001f73c`, `0x100020f78`). `core/src/udp_entry.rs` covers enabled relay provisioning, unset `maxClients` semantics, silent cap eviction, dead-channel teardown, timeout/remote close answers, and pending flow removal.
-+- `-[DLWChainServer reload]` (`0x1001c2adc`) was checked: enablement requires a non-empty address and non-zero port; `SOCKS5` selects the SOCKS5 handshake and other types select HTTP CONNECT; username and password arm authentication together. `core/src/chain_proxy.rs::install` and handshake builders implement these gates, including the binary's HTTP first-read acceptance and SOCKS5 bound-address drain behavior.
-+- The chain socket gate keeps mux/L3/QUIC socket kinds out of the global chain path. The plain path applies the configured upstream, deadline clamp and IPv4/IPv6 race. This matches the implementation comments and targeted tests.
-+
-+### Commands and results
-+
-+- `cargo test --bin shadowcore udp_entry:: -- --test-threads=1` → **38 passed, 0 failed; exit 0**.
-+- `cargo test --bin shadowcore udp_packet:: -- --test-threads=1` → **14 passed, 0 failed; exit 0**.
-+- `cargo test --bin shadowcore chain_proxy:: -- --test-threads=1` → **13 passed, 0 failed; exit 0**.
-+- `cargo test --bin shadowcore tls:: -- --test-threads=1` → **22 passed, 0 failed; exit 0** (the TLS pin/session behavior exercised here is retained as functional evidence; W4 cost remains unmeasured).
-+
-+### Limits
-+
-+- No live upstream SOCKS5/HTTP proxy or external UDP relay was required for this bounded acceptance; those remain interop follow-up evidence.
-+- The current `DEVIN_STATUS.md` still advertises stale `W3-001/READY_FOR_REVIEW` metadata even though the source has accepted later audit packages. That coordination-state debt does not change this source review, but Devin must refresh the status before W4 delivery.
-+- PacketTunnel performance characteristics—zero-copy behavior, lock contention, allocations, CPU/RSS, startup and stripped size—remain **PENDING W4-001**.
- review_id: R021
- task_id: A54
- decision: APPROVED
-@@ -863,3 +896,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
- 
- 
- 
-+
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index 4d434f8b32a7d3988f748bb0638d290ed6a4a00f..a811c6ce35d8404ffac88e4062c61f8018a55606 100644
+index a811c6ce35d8404ffac88e4062c61f8018a55606..58f751fd34d708a60808c2cc9ce5e683fd730ea3 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -158,3 +158,4 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
- 
- 
- 
-+
+@@ -133,11 +133,11 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
+ |    A81 — LwipRouteManager unrouted arm (commit f26a75e8) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+ |    A82 — SideStore compatibility bounce (commit 2dcdff58) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+ |    A83 — Tailscale data plane / demux claim (commit 9dd21899) | **FINDING R013-F01 (P1): data plane absent; demux only** | coordination/REVIEW_FEEDBACK.md#R013
+-|    A84 — UDPSocketRelayEnabled arm + maxClients unset semantics (commit 9186a453) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A85 — `packetWithHeader:` reply-path header inheritance + STUN packet patch (commit d7b9019d) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A86 — `DLWUdpSocket` death semantics + `pendingPackets` (commit 8314dab5) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A87 — L3 connect-timeout clamp (DLWChainSocket.connectToAddress:server:withTimeout:) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A88 — DLWChainServer global chain proxy (HTTP CONNECT + SOCKS5) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
++|    A84 — UDPSocketRelayEnabled arm + maxClients unset semantics (commit 9186a453) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
++|    A85 — `packetWithHeader:` reply-path header inheritance + STUN packet patch (commit d7b9019d) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
++|    A86 — `DLWUdpSocket` death semantics + `pendingPackets` (commit 8314dab5) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
++|    A87 — L3 connect-timeout clamp (DLWChainSocket.connectToAddress:server:withTimeout:) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
++|    A88 — DLWChainServer global chain proxy (HTTP CONNECT + SOCKS5) | **APPROVED R022** | coordination/DEVIN_STATUS.md |
+ |    A90 — VLESS XTLS Vision (`xtls` int + `flow` + `GCDXTLSParser`/`VLESS_VISION` port) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+ |    A91 — `sni=off|nosni` → `SSLPeerNameOff` arm (generic TCP TLS) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+ |    A92 — TLS record fragmentation (`fragment=` → `GCDSSLFragment` type 2) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
