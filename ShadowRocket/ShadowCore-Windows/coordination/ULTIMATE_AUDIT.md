@@ -1,4 +1,16 @@
 
+## Performance evidence backlog (updated 2026-10-02)
+
+The following late commits now have bounded source/IDA evidence notes, but none is a formal acceptance review because Devin's candidate metadata is still the R011-era delivery:
+
+- `ef6688c3`: [response-pump fast path](../core/artifacts/ef6688c3_response_pump_audit.md) — raw write path and `RespArmCell` lock hint; no zero-copy or resource measurement.
+- `92de6eee`: [socket-option parity](../core/artifacts/92de6eee_sockopt_audit.md) — production TCP_NODELAY removals match the discovered binary surface; no latency/throughput result.
+- `2ca2c49d`: [remote read -1](../core/artifacts/2ca2c49d_remote_read_audit.md) — IDA `readRemoteData` uses `-1.0`, with 0x10000 backpressure and dynamic read length still requiring Windows verification.
+- `c1f912af`: [W4 B0 audit](../core/artifacts/c1f912af_b0_audit.md) — existing log is warmup+3, lacks direct baseline/raw JSON/CSV/full matrix/per-cell resource data.
+- `d0fc3f51`: [whole-flow kill](../core/artifacts/d0fc3f51_whole_flow_kill_audit.md) — potential missing `kill` forwarding for `QuicStream` and `VisionStream`.
+- `aae684de`: [backend-close wakeup](../core/artifacts/aae684de_backend_close_wakeup_audit.md) — epoch/kill sequence is structurally plausible; wrapper-specific abort and failure tests remain open.
+
+These notes improve traceability but do not close R037-F01, R042-F01, R044-F01/F02, or the performance-parity requirement.
 ## R044 current audit state (2026-10-03)
 
 R044 is **CHANGES_REQUESTED** at `main` `6db0cce6bc5dda8d9f47b331202cd86beafc0168` with source fingerprint `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`. The stable source is reviewable, but the worker's candidate metadata still points at the older R011-era delivery (`061531f...`, `feedback_seen: R011`). `core/artifacts/a98_a126_inventory.txt` shows no accountable package identity for A98–A106 or A110–A126, and only status-only entries for A107–A109. `core/artifacts/late_commit_inventory.txt` contains 156 non-merge commits from 2026-09-30 through 2026-10-02 without a complete commit-to-scope/review map. These are P1 audit blockers. The local `cargo` command was unavailable during this turn, so formatting is unverified here.# ShadowCore-Windows Ultimate Audit Ledger
