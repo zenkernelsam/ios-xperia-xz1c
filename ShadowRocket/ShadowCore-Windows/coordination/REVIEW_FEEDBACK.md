@@ -1,3 +1,34 @@
+review_id: R025
+task_id: A68-A70b
+decision: APPROVED_WITH_LIMITS
+reviewed_branch: main
+reviewed_head: b59bc55301b83ad8e44f8fcb8a77d81edd69beb2
+candidate_head: b59bc55301b83ad8e44f8fcb8a77d81edd69beb2
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during review
+
+## R025 — A68–A70b chain policy, DNS-over-proxy and group selection approved with limits
+
+The reviewed policy/chain cluster is functionally accepted where the implementation and tests are present. Parked transport combinations remain explicitly outside this acceptance.
+
+### Evidence
+
+- PacketTunnel IDA anchors were verified: `-[DLWChainBackend backendConnectWithHost:onPort:isConnect:]` (`0x10010e39c`), `-[DLWPolicyGroup initWithName:value:]` (`0x1000596c8`), `-[DLWRuleManager parsePolicyGroups]` (`0x10008ba9c`), `-[DLWGroupTester policyWithHost:]` (`0x1001659a4`), and `-[DLWDotSocket connectWithServer:]` (`0x1001779e4`).
+- `core/src/chain_proxy.rs`, backend `Chain`, and the registry implement the bounded forward-hop chain, depth cap, TLS-wrap/pre-TLS arm selection, DNS-over-proxy framed DoT path, and policy-gated chain selection. The implementation preserves the binary's proxy-group key/value normalization and `serverWithName:` lookup behavior.
+- `core/src/rules.rs`, `group_test.rs`, and `main.rs` implement initial policy selection, fallback/url-test/load-balance/random host-aware selection, sticky host selection, tolerance and UUID/title short-circuits, and group-as-default dispatch. The live group round and named-node relay leg were recorded green.
+
+### Commands and results
+
+- `cargo test --bin shadowcore group_test:: -- --test-threads=1` → **5 passed, 0 failed; exit 0**.
+- Delivery evidence records the A68 chain legs, A68d DNS-over-proxy legs, and the full group-selection suite; the clean runs report **1093 passed, 0 failed, 146 ignored** for the completed A70b candidate. The prior parallel-load flakes are separately documented and pass in isolation.
+- `cargo fmt --check` was clean in the delivery record.
+
+### Limits
+
+- SSH/Sudoku/Mieru `dial_over`, mux-over-forward pool plumbing, and chain UDP remain parked in the worker record and are not accepted by this review.
+- Subscription `DLWGroup` parsing and the UI-specific group object model remain separate from the accepted policy-group registry and live selection engine.
+- Health-check transport breadth, external peer interop, and all performance/lock/copy/RSS/CPU/size claims remain W4 or package-specific follow-up.
 review_id: R024
 task_id: A56-A66
 decision: APPROVED_WITH_LIMITS
@@ -944,6 +975,7 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
 - R001：目录隔离后的起点复核，继承 R000 findings。
 - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+
 
 
 

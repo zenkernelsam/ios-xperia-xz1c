@@ -107,14 +107,14 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
 |    A64 — h3→h2 transport fallback (`h3-fallback`) | **APPROVED R024** | coordination/DEVIN_STATUS.md |
 |    A63/A63b — reserved-answer two-side split + packet-timeout cache serve | **APPROVED R024** | coordination/DEVIN_STATUS.md |
 |    A62 — 2025-* — low-power DNS stale cache | **APPROVED R024** | coordination/DEVIN_STATUS.md |
-|    A68 — 2025-* — [Proxy Group]/[Proxy] conf parse + named-chain registry | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A68b — DLWChainBackend transport (`dial_over` rides the forward hop) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A68c — TLS-wrap arm corrections (`tlsPeer`/preTLS/`supportsPluginMux`) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A68d — `DLWDobSocket` DNS-over-proxy (chain + preTLS + DoT frame) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A68d-r/A69 — hasNewProxy gate + uppercase group items + group accessors | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A69 — `DLWGroupTester` — probe engine + live group selection | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A70 — `serverWithName:` bound-server dispatch — per-flow backend pick | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A70b — group-as-default chase (4695b91a) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+|    A68 — 2025-* — [Proxy Group]/[Proxy] conf parse + named-chain registry | **APPROVED R025 (limits)** | coordination/DEVIN_STATUS.md |
+|    A68b — DLWChainBackend transport (`dial_over` rides the forward hop) | **APPROVED R025 (limits)** | coordination/DEVIN_STATUS.md |
+|    A68c — TLS-wrap arm corrections (`tlsPeer`/preTLS/`supportsPluginMux`) | **APPROVED R025 (limits)** | coordination/DEVIN_STATUS.md |
+|    A68d — `DLWDobSocket` DNS-over-proxy (chain + preTLS + DoT frame) | **APPROVED R025 (limits)** | coordination/DEVIN_STATUS.md |
+|    A68d-r/A69 — hasNewProxy gate + uppercase group items + group accessors | **APPROVED R025 (limits)** | coordination/DEVIN_STATUS.md |
+|    A69 — `DLWGroupTester` — probe engine + live group selection | **APPROVED R025 (limits)** | coordination/DEVIN_STATUS.md |
+|    A70 — `serverWithName:` bound-server dispatch — per-flow backend pick | **APPROVED R025 (limits)** | coordination/DEVIN_STATUS.md |
+|    A70b — group-as-default chase (4695b91a) | **APPROVED R025 (limits)** | coordination/DEVIN_STATUS.md |
 |    A71b — mux-over-mKCP interop fix + Xray verification (e9906348) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    A71c — mKCP partial-write semantics + perf loopback green (694364d3) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    A72 — kcptun dialect (DLWKcpSession) — committed f6e871a3 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |

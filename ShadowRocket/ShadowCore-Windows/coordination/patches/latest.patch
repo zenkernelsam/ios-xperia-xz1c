@@ -1,74 +1,71 @@
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 5747637e55b837cf736166d3aa426a26257b325e..76987c764bb6ee2a0c4f5e4eff8fb11e5cc382dd 100644
+index 76987c764bb6ee2a0c4f5e4eff8fb11e5cc382dd..caf17e14c084930e90da7988f270ba25b69fc4a5 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -1,3 +1,29 @@
-+review_id: R024
-+task_id: A56-A66
+@@ -1,3 +1,34 @@
++review_id: R025
++task_id: A68-A70b
 +decision: APPROVED_WITH_LIMITS
 +reviewed_branch: main
-+reviewed_head: cb847f91a0cad168d49f7855321beff82a6de7d6
-+candidate_head: cb847f91a0cad168d49f7855321beff82a6de7d6
++reviewed_head: b59bc55301b83ad8e44f8fcb8a77d81edd69beb2
++candidate_head: b59bc55301b83ad8e44f8fcb8a77d81edd69beb2
 +reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +reviewed_state: current main; source stable during review
 +
-+## R024 — A56–A66 DNS packet dispatch, resolver retry, local resolution, ECS and DoH upgrade approved with limits
++## R025 — A68–A70b chain policy, DNS-over-proxy and group selection approved with limits
 +
-+This review accepts the functional DNS cluster A56–A66. It does not approve external-provider coverage for the ignored Go legs, resolver throughput parity, or the W4 performance/footprint stage.
++The reviewed policy/chain cluster is functionally accepted where the implementation and tests are present. Parked transport combinations remain explicitly outside this acceptance.
 +
 +### Evidence
 +
-+- PacketTunnel IDA anchors were verified: packet dispatcher `sub_1000DE874` (`0x1000de874`), system resolver discovery `-[DLWInterfaceManager systemDNSServers]` (`0x10003840c`), query scheduler `-[DLWDNSQueryScheduler scanQueries]` (`0x1000a2e40`), local resolver `-[DLWDNSTunnel resolveLocal:type:callbackQueue:block:]` (`0x1000e0270`), DoH upgrade `-[DLWDohSocket upgrade]` (`0x1001a7a5c`), and ECS writer `-[DLWEDNSClientSubnet dataByApplyingToDNSMessage:type:]` (`0x1001bf5b8`).
-+- The implementation covers the binary's packet dispatch gates and special answers, `[Host]`/`always-real-ip`/rule-aware output, connect-probe and interface-generation rekeying, option-bit/cache-key resolution, retry ticks and no-retry fallback, `.local`/syslib family selection, low-power stale cache windows, reserved-answer handling, h3→h2 upgrade/fallback rules, and EDNS client-subnet insertion/replacement on the socket write funnel.
-+- `cargo test --bin shadowcore dns_tunnel:: -- --test-threads=1` → **135 passed, 0 failed, 7 ignored; exit 0**. The passing set includes packet dispatch, fake/reserved answers, cache stale/reprieve, interface/probe generation, retry ticks, mDNS/system/proxy routing, DoH h3 upgrade and fallback, ECS wire capture, malformed DNS, and local resolver behavior.
-+- The delivery records also contain the A56–A66 targeted legs, full-suite runs, and `cargo fmt` checks. The ignored tests are explicitly external Go DNS/DoT/DoH peer legs or benchmarks and are not treated as accepted interoperability evidence here.
++- PacketTunnel IDA anchors were verified: `-[DLWChainBackend backendConnectWithHost:onPort:isConnect:]` (`0x10010e39c`), `-[DLWPolicyGroup initWithName:value:]` (`0x1000596c8`), `-[DLWRuleManager parsePolicyGroups]` (`0x10008ba9c`), `-[DLWGroupTester policyWithHost:]` (`0x1001659a4`), and `-[DLWDotSocket connectWithServer:]` (`0x1001779e4`).
++- `core/src/chain_proxy.rs`, backend `Chain`, and the registry implement the bounded forward-hop chain, depth cap, TLS-wrap/pre-TLS arm selection, DNS-over-proxy framed DoT path, and policy-gated chain selection. The implementation preserves the binary's proxy-group key/value normalization and `serverWithName:` lookup behavior.
++- `core/src/rules.rs`, `group_test.rs`, and `main.rs` implement initial policy selection, fallback/url-test/load-balance/random host-aware selection, sticky host selection, tolerance and UUID/title short-circuits, and group-as-default dispatch. The live group round and named-node relay leg were recorded green.
++
++### Commands and results
++
++- `cargo test --bin shadowcore group_test:: -- --test-threads=1` → **5 passed, 0 failed; exit 0**.
++- Delivery evidence records the A68 chain legs, A68d DNS-over-proxy legs, and the full group-selection suite; the clean runs report **1093 passed, 0 failed, 146 ignored** for the completed A70b candidate. The prior parallel-load flakes are separately documented and pass in isolation.
++- `cargo fmt --check` was clean in the delivery record.
 +
 +### Limits
 +
-+- External public-provider compatibility for every DNS transport remains unverified because the corresponding Go peer tests are ignored in this environment.
-+- The recorded resolver throughput leg is evidence only for a component benchmark; it does not establish PacketTunnel parity, CPU/RSS/lock/copy efficiency, or end-to-end throughput. Those remain W4.
-+- The DNS-through-proxy and Tailscale-related paths retain the limits already recorded by R013/R020; this review does not close the Tailscale P1 finding.
- review_id: R023
- task_id: A90-A94
++- SSH/Sudoku/Mieru `dial_over`, mux-over-forward pool plumbing, and chain UDP remain parked in the worker record and are not accepted by this review.
++- Subscription `DLWGroup` parsing and the UI-specific group object model remain separate from the accepted policy-group registry and live selection engine.
++- Health-check transport breadth, external peer interop, and all performance/lock/copy/RSS/CPU/size claims remain W4 or package-specific follow-up.
+ review_id: R024
+ task_id: A56-A66
  decision: APPROVED_WITH_LIMITS
-@@ -930,3 +956,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
+@@ -957,3 +988,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
  
  
  
 +
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index ce097c980bd0d80693ce8730fb2f5f2a40edec15..c985ea56180bdcbb536a4a76e47e6598132c5948 100644
+index c985ea56180bdcbb536a4a76e47e6598132c5948..8fa4d9d903daf66b508084db7841a3b5adaef185 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -94,19 +94,19 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
- |    A52 — resolve options/cache dispatch | **APPROVED R020** | coordination/REVIEW_FEEDBACK.md#R020
- |    A53 — isProxyOverHost / hasNewProxy policy | **APPROVED R020** | coordination/REVIEW_FEEDBACK.md#R020
- |    A54 — fake-IP `_dummyMap`: persistent bidirectional map + wrap-evict + ttl-1 wire answer | **APPROVED R021** | coordination/REVIEW_FEEDBACK.md#R021
--|    A56 — clone `sub_1000DE874` (the packet-path dispatcher) + `[Host]`/`always-real-ip`/rule-aware writer — DONE | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A57 — clone `dnsSocket:didConnectToServer:` (the `allowDNSProbe` connect probe) — DONE | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A58 — clone `DLWInterfaceManager` network-path state → `IfaceState` + probe rekey — DONE | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A59 — clone `resolve:options:` — `[Host]` consult, option bits `0x02`/`0x08`, cache reprieve — DONE (`0f72b917`) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A60 — clone `DLWDNSQueryScheduler` retry engine — 1.5s ticks, UDP resend, no-retry fallback — DONE | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A61 — clone `resolveLocal:`/`syslibResolve:` — `.local` append, family-gated head, preferIPv6 nil-collapse — DONE (`f7b680c6`) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-+|    A56 — clone `sub_1000DE874` (the packet-path dispatcher) + `[Host]`/`always-real-ip`/rule-aware writer — DONE | **APPROVED R024** | coordination/DEVIN_STATUS.md |
-+|    A57 — clone `dnsSocket:didConnectToServer:` (the `allowDNSProbe` connect probe) — DONE | **APPROVED R024** | coordination/DEVIN_STATUS.md |
-+|    A58 — clone `DLWInterfaceManager` network-path state → `IfaceState` + probe rekey — DONE | **APPROVED R024** | coordination/DEVIN_STATUS.md |
-+|    A59 — clone `resolve:options:` — `[Host]` consult, option bits `0x02`/`0x08`, cache reprieve — DONE (`0f72b917`) | **APPROVED R024** | coordination/DEVIN_STATUS.md |
-+|    A60 — clone `DLWDNSQueryScheduler` retry engine — 1.5s ticks, UDP resend, no-retry fallback — DONE | **APPROVED R024** | coordination/DEVIN_STATUS.md |
-+|    A61 — clone `resolveLocal:`/`syslibResolve:` — `.local` append, family-gated head, preferIPv6 nil-collapse — DONE (`f7b680c6`) | **APPROVED R024** | coordination/DEVIN_STATUS.md |
- |    W3-001 免权限验证清单（本轮复核） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
- |    Perf leg — resolver throughput (evidence-chain tail) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A66 — `DLWDohSocket` version negotiation + `alt-svc` h3 upgrade machine | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A65 — `DLWEDNSClientSubnet` — EDNS client-subnet on every socket write | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A64 — h3→h2 transport fallback (`h3-fallback`) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A63/A63b — reserved-answer two-side split + packet-timeout cache serve | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A62 — 2025-* — low-power DNS stale cache | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-+|    A66 — `DLWDohSocket` version negotiation + `alt-svc` h3 upgrade machine | **APPROVED R024** | coordination/DEVIN_STATUS.md |
-+|    A65 — `DLWEDNSClientSubnet` — EDNS client-subnet on every socket write | **APPROVED R024** | coordination/DEVIN_STATUS.md |
-+|    A64 — h3→h2 transport fallback (`h3-fallback`) | **APPROVED R024** | coordination/DEVIN_STATUS.md |
-+|    A63/A63b — reserved-answer two-side split + packet-timeout cache serve | **APPROVED R024** | coordination/DEVIN_STATUS.md |
-+|    A62 — 2025-* — low-power DNS stale cache | **APPROVED R024** | coordination/DEVIN_STATUS.md |
- |    A68 — 2025-* — [Proxy Group]/[Proxy] conf parse + named-chain registry | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
- |    A68b — DLWChainBackend transport (`dial_over` rides the forward hop) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
- |    A68c — TLS-wrap arm corrections (`tlsPeer`/preTLS/`supportsPluginMux`) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+@@ -107,14 +107,14 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
+ |    A64 — h3→h2 transport fallback (`h3-fallback`) | **APPROVED R024** | coordination/DEVIN_STATUS.md |
+ |    A63/A63b — reserved-answer two-side split + packet-timeout cache serve | **APPROVED R024** | coordination/DEVIN_STATUS.md |
+ |    A62 — 2025-* — low-power DNS stale cache | **APPROVED R024** | coordination/DEVIN_STATUS.md |
+-|    A68 — 2025-* — [Proxy Group]/[Proxy] conf parse + named-chain registry | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A68b — DLWChainBackend transport (`dial_over` rides the forward hop) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A68c — TLS-wrap arm corrections (`tlsPeer`/preTLS/`supportsPluginMux`) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A68d — `DLWDobSocket` DNS-over-proxy (chain + preTLS + DoT frame) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A68d-r/A69 — hasNewProxy gate + uppercase group items + group accessors | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A69 — `DLWGroupTester` — probe engine + live group selection | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A70 — `serverWithName:` bound-server dispatch — per-flow backend pick | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A70b — group-as-default chase (4695b91a) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
++|    A68 — 2025-* — [Proxy Group]/[Proxy] conf parse + named-chain registry | **APPROVED R025 (limits)** | coordination/DEVIN_STATUS.md |
++|    A68b — DLWChainBackend transport (`dial_over` rides the forward hop) | **APPROVED R025 (limits)** | coordination/DEVIN_STATUS.md |
++|    A68c — TLS-wrap arm corrections (`tlsPeer`/preTLS/`supportsPluginMux`) | **APPROVED R025 (limits)** | coordination/DEVIN_STATUS.md |
++|    A68d — `DLWDobSocket` DNS-over-proxy (chain + preTLS + DoT frame) | **APPROVED R025 (limits)** | coordination/DEVIN_STATUS.md |
++|    A68d-r/A69 — hasNewProxy gate + uppercase group items + group accessors | **APPROVED R025 (limits)** | coordination/DEVIN_STATUS.md |
++|    A69 — `DLWGroupTester` — probe engine + live group selection | **APPROVED R025 (limits)** | coordination/DEVIN_STATUS.md |
++|    A70 — `serverWithName:` bound-server dispatch — per-flow backend pick | **APPROVED R025 (limits)** | coordination/DEVIN_STATUS.md |
++|    A70b — group-as-default chase (4695b91a) | **APPROVED R025 (limits)** | coordination/DEVIN_STATUS.md |
+ |    A71b — mux-over-mKCP interop fix + Xray verification (e9906348) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+ |    A71c — mKCP partial-write semantics + perf loopback green (694364d3) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+ |    A72 — kcptun dialect (DLWKcpSession) — committed f6e871a3 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
