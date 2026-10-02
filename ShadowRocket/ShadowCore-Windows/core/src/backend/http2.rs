@@ -23,6 +23,7 @@
 use super::{Backend, Server};
 use crate::h2;
 use crate::io_util::Stream;
+use crate::socks::encode_addr_parts;
 use crate::tls;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -276,8 +277,15 @@ impl Backend for Http2 {
         Ok(Box::new(H2Udp {
             s: Arc::new(Mutex::new(session)),
             v2,
-            addr: uot_addr(host, port)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+            // `forwardBuffer:` serializes the request address with
+            // `sub_1000C1C14` (std atyp) for v2 and `sub_1000C1CF4`
+            // (mapped 0/1/2) for v1.
+            addr: if v2 {
+                encode_addr_parts(host, port)
+            } else {
+                uot_addr(host, port)
+            }
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
             request_sent: false,
             state: if v2 { 0 } else { 3 },
             chunk_len: 0,
@@ -321,8 +329,12 @@ impl Backend for Http2 {
         Ok(Box::new(H2Udp {
             s: Arc::new(Mutex::new(session)),
             v2,
-            addr: uot_addr(host, port)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+            addr: if v2 {
+                encode_addr_parts(host, port)
+            } else {
+                uot_addr(host, port)
+            }
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
             request_sent: false,
             state: if v2 { 0 } else { 3 },
             chunk_len: 0,
@@ -943,7 +955,9 @@ mod tests {
             conn.read_exact(&mut p).unwrap();
             assert_eq!(h[3], h2::DATA);
             assert_eq!(p[0], 0x01, "v2 request tag");
-            // addr: 0|ipv4(4)|port(2) then len:2 then payload
+            // addr: 1|ipv4(4)|port(2) — v2 uses `sub_1000C1C14` std atyp,
+            // not the mapped 0/1/2 alphabet v1 frames carry.
+            assert_eq!(p[1], 1, "v2 addr atyp is the std alphabet");
             let plen = u16::from_be_bytes([p[8], p[9]]) as usize;
             let payload = &p[10..10 + plen];
             let mut echo = Vec::new();

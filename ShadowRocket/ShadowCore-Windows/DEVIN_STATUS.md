@@ -3602,3 +3602,24 @@ A128 follow-up — DLWUdpTunnel lifecycle + TUIC/Juicity quirk (5118a30c):
 - `DLWV2rayFrame marshal` + `parseMuxBuffer` verified: status set is
   exactly {1,2,3,4} (the `(v7-5)>0xFB` continue arm), metaLen cap
   0x201, New-frame meta = network + [port][vless-atyp][addr].
+
+A129 follow-up — UoT v2 request address alphabet fix + pool test semantics:
+- `DLWUoTBackend forwardBuffer:payload:` dispatches on `isUoTV2`: v2's
+  FIRST request frame serializes the target with `sub_1000C1C14` — the
+  standard SOCKS alphabet (v4=1, dom=3, v6=4) — while v1 frames prepend
+  `sub_1000C1CF4` output — the mapped alphabet (v4=0, dom=2, v6=1) — on
+  EVERY datagram. http2.rs and http3.rs fed both paths the mapped
+  `uot_addr` encoder; fixed to select `encode_addr_parts` when v2
+  (dial_udp + chained dial_udp_over in http2; http3's dial_udp covers
+  both via the default delegate). ss.rs `uot_parts` already split.
+- Test-side stub decoders and the xhttp session_pool_lifecycle pin were
+  written to the old mapped-alphabet/fresh-idle semantics; updated to
+  the binary contract (fresh `idleSince=0` is not idle-expired).
+- Pins: uot_address_alphabets_split_by_version (3 families x 2
+  alphabets), http3 v2 wire [01][std-atyp][addr][len][p] + bare
+  subsequent frames, http3 v1 wire repeats the mapped addr every
+  datagram, http2 v2 atyp byte asserted.
+- cargo test -- backend::http2 backend::http3 backend::ss::tests:
+  47 passed, 0 failed, 12 ignored (exit 0). Earlier same-session run
+  caught the stale pins; xhttp3::live_packet_up_get_and_post flake
+  passed on isolated rerun.

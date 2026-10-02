@@ -1913,6 +1913,40 @@ mod tests {
         assert!(new(&s).is_ok());
     }
 
+    /// `forwardBuffer:payload:` picks two different address encoders: UoT v2
+    /// requests go through `sub_1000C1C14` (std SOCKS atyp 1/3/4) while v1
+    /// frames carry `sub_1000C1CF4` (mapped atyp 0/1/2). Pin both alphabets
+    /// across every address family.
+    #[test]
+    fn uot_address_alphabets_split_by_version() {
+        use crate::socks::encode_addr_parts;
+
+        // v2 → std atyp: v4=1, dom=3, v6=4.
+        assert_eq!(
+            encode_addr_parts("8.8.4.4", 53).unwrap(),
+            [1u8, 8, 8, 4, 4, 0, 53]
+        );
+        assert_eq!(
+            encode_addr_parts("dns.test", 443).unwrap(),
+            [&[3u8, 8][..], b"dns.test", &[1u8, 187]].concat()
+        );
+        let a = encode_addr_parts("2001:db8::1", 853).unwrap();
+        assert_eq!(a.len(), 1 + 16 + 2);
+        assert_eq!(a[0], 4);
+        assert_eq!(u16::from_be_bytes([a[17], a[18]]), 853);
+
+        // v1 → mapped atyp: v4=0, dom=2, v6=1.
+        assert_eq!(uot_addr("8.8.4.4", 53).unwrap(), [0u8, 8, 8, 4, 4, 0, 53]);
+        assert_eq!(
+            uot_addr("dns.test", 443).unwrap(),
+            [&[2u8, 8][..], b"dns.test", &[1u8, 187]].concat()
+        );
+        let a = uot_addr("2001:db8::1", 853).unwrap();
+        assert_eq!(a.len(), 1 + 16 + 2);
+        assert_eq!(a[0], 1);
+        assert_eq!(u16::from_be_bytes([a[17], a[18]]), 853);
+    }
+
     /// `handshakeBuffer:`'s padding arm: `len16 ‖ arc4random_uniform(0x384)`
     /// lands right behind the address; the flag off leaves it untouched.
     #[test]

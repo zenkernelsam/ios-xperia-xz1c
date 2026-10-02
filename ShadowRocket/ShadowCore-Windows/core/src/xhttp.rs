@@ -2804,7 +2804,9 @@ mod tests {
         assert!(sess.usable());
         assert!(!sess.is_full());
         assert_eq!(sess.stream_count(), 0);
-        assert!(sess.idle_expired(Duration::from_millis(0)));
+        // `idleSince=0` in the binary — a session that never went idle is
+        // not idle-expired even at timeout 0.
+        assert!(!sess.idle_expired(Duration::from_millis(0)));
         sess.kill("test teardown");
         assert!(!sess.usable());
     }

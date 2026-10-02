@@ -119,6 +119,7 @@ use super::{Backend, Datagrams, Server};
 use crate::h3;
 use crate::io_util::Stream;
 use crate::quic::Quic;
+use crate::socks::encode_addr_parts;
 use quinn_proto::StreamId;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
@@ -405,8 +406,15 @@ impl Backend for Http3 {
         Ok(Box::new(H3Udp {
             s: member,
             v2,
-            addr: uot_addr(host, port)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+            // `forwardBuffer:` serializes the request address with
+            // `sub_1000C1C14` (std atyp) for v2 and `sub_1000C1CF4`
+            // (mapped 0/1/2) for v1.
+            addr: if v2 {
+                encode_addr_parts(host, port)
+            } else {
+                uot_addr(host, port)
+            }
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
             request_sent: false,
             state: if v2 { 0 } else { 3 },
             chunk_len: 0,
@@ -2691,11 +2699,13 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                                 if !r.uot2_seen {
                                     r.uot2_seen = true;
                                     assert_eq!(d[0], 0x01, "uot2 first datagram");
-                                    // `uot_addr` layout incl. the atyp byte.
+                                    // `sub_1000C1C14` std atyp: 1=v4, 3=dom,
+                                    // 4=v6 — v2 requests are NOT the mapped
+                                    // 0/1/2 alphabet the v1 frames use.
                                     let alen = match d[1] {
-                                        0 => 7,
-                                        1 => 19,
-                                        2 => 4 + d[2] as usize,
+                                        1 => 7,
+                                        4 => 19,
+                                        3 => 4 + d[2] as usize,
                                         t => panic!("uot2 atyp {t}"),
                                     };
                                     d[1 + alen..].to_vec()
@@ -2993,19 +3003,33 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         }
         assert!(got_auth, "UoT CONNECT not observed");
         u.send(b"dnsquery").unwrap();
-        // Wire shape: [0][8.8.8.8][port:2BE][len:2BE][payload].
+        u.send(b"second!!").unwrap();
+        // Wire shape: [0][8.8.8.8][port:2BE][len:2BE][payload] — v1 prepends
+        // the mapped `sub_1000C1CF4` address on EVERY datagram.
         let deadline = Instant::now() + Duration::from_secs(8);
-        let mut wire = None;
-        while Instant::now() < deadline && wire.is_none() {
+        let mut wires = Vec::new();
+        while Instant::now() < deadline && wires.len() < 2 {
             if let SrvMsg::Data(_, d) = wait_msg(&rx, Duration::from_secs(4)) {
-                wire = Some(d);
+                wires.push(d);
             }
         }
         let want = [&[0u8, 8, 8, 8, 8, 0, 53, 0, 8][..], b"dnsquery"].concat();
-        assert_eq!(wire.as_deref(), Some(&want[..]), "uot wire datagram");
+        assert_eq!(
+            wires.first().map(|w| &w[..]),
+            Some(&want[..]),
+            "uot wire datagram"
+        );
+        let want2 = [&[0u8, 8, 8, 8, 8, 0, 53, 0, 8][..], b"second!!"].concat();
+        assert_eq!(
+            wires.get(1).map(|w| &w[..]),
+            Some(&want2[..]),
+            "v1 repeats the addr every datagram"
+        );
         let mut buf = [0u8; 64];
         let n = u.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"dnsquery");
+        let n = u.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"second!!");
     }
 
     /// `DLWTrustTunnel3Session` `_udp2` leg — CONNECT authority `_udp2`,
@@ -3081,8 +3105,9 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 wires.push(d);
             }
         }
-        // First: [0x01][0][8.8.4.4][port:2BE][len:2BE][payload].
-        let w0 = [&[0x01u8, 0, 8, 8, 4, 4, 0, 53, 0, 5][..], b"first"].concat();
+        // First: [0x01][1 = std v4 atyp][8.8.4.4][port:2BE][len:2BE][payload]
+        // (`sub_1000C1C14`, not the mapped 0/1/2 alphabet v1 frames use).
+        let w0 = [&[0x01u8, 1, 8, 8, 4, 4, 0, 53, 0, 5][..], b"first"].concat();
         assert_eq!(wires[0], w0, "uot2 request datagram");
         // Second: bare [len:2BE][payload].
         let w1 = [&[0u8, 6][..], b"second"].concat();
