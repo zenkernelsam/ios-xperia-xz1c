@@ -76,7 +76,7 @@ Priority groups:
 - [~] `2ca2c49d` remote read `-1`: source + IDA `readRemoteData`/backpressure evidence captured in `core/artifacts/2ca2c49d_remote_read_audit.md`; focused tests and formal review ID still pending.
 - [~] `c1f912af` relay/B0 harness: `core/artifacts/c1f912af_b0_audit.md` confirms warmup+3 only, no direct baseline/raw JSON/CSV/full matrix/per-cell resources; W4 evidence remains open under R037-F01.
 - [~] `d0fc3f51` whole-flow kill: IDA/source evidence captured in `core/artifacts/d0fc3f51_whole_flow_kill_audit.md`; `QuicStream`/`VisionStream` kill forwarding is a potential P1 pending focused tests and formal review.
-- [ ] `aae684de` backend-close wakeup: duplicated pump/socket lifecycle, focused tests, IDA evidence, review ID.
+- [~] `aae684de` backend-close wakeup: source + IDA ownership/close evidence captured in `core/artifacts/aae684de_backend_close_wakeup_audit.md`; wrapper kill coverage, failure tests and formal review ID still pending.
 - [ ] Map all remaining commits from `late_commit_inventory.txt` to package or cross-cutting scope.
 
 ## Per-review record template
@@ -98,6 +98,7 @@ next action:
 ```
 
 Last updated: R044 inventory expansion, 2026-10-02. Current reviewed HEAD: `32a30547a653f4596542b7de1772191c79a53686`. Current source fingerprint: `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
+
 
 
 
