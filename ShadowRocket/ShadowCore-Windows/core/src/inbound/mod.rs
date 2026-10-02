@@ -262,7 +262,9 @@ impl ShareAuth {
         let (Some(token), Some(b)) = (&self.http_token, value) else {
             return false;
         };
-        let ws = |x: u8| x.is_ascii_whitespace();
+        // `whitespaceCharacterSet` is exactly space and tab — not the wider
+        // ASCII set (`\n`, `\r`, `\x0C`) `is_ascii_whitespace` covers.
+        let ws = |x: u8| x == b' ' || x == b'\t';
         let i = b.iter().position(|&x| !ws(x)).unwrap_or(b.len());
         if b.len() - i < 6 || !b[i..i + 5].eq_ignore_ascii_case(b"basic") || !ws(b[i + 5]) {
             return false;
