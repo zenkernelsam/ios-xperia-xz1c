@@ -24,7 +24,7 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
 | Package/status heading | Codex status | Evidence source |
 | --- | --- | --- |
 |    A67 自主包 — `icmp-auto-reply` 默认回包 + `use-local-host-item-for-proxy` + parseGeneral 全审计收尾 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A44 自主包 — `DLWHTTP3Session` 全克隆（`type=="HTTP3"` 的 QUIC+nghttp3 CONNECT 会话 + `DLWTrustTunnel3Session` h3-ALPN 分支 + 注册表路由纠正） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+|    A44 自主包 — `DLWHTTP3Session` 全克隆（HTTP/3 QUIC CONNECT + TrustTunnel3） | **APPROVED R014** | coordination/REVIEW_FEEDBACK.md#R014
 |    A37+ 自主包 — 命名错误串全量复审（跨后端 `closeWithReason`/`failWithReason` 词汇表 vs 语料逐站点核对） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    A43e 自主包 — XHTTP 三方言性能测量腿 + 量具暴露的四项真传输缺陷修复 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    A43d 自主包 — XHTTP 命名错误串全量对齐（`closeWithReason` 词汇表逐站点克隆 + `<%@>`=server.uuid 插值 + sendmsg/cert/read_pkt 错误阶梯） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
@@ -149,4 +149,5 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
 - A18–A94 and later inbound/DNS/rules/TLS additions have implementation notes and peer tests, but no package-level Codex acceptance yet.
 - Performance claims must be measured with a fixed Windows harness and separated from the Mac `ShadowCore-Legacy`/ptcall numbers.
 - The final report is not complete until every inventory row is either accepted with evidence or marked with a stable finding and next action.
+
 

@@ -1,3 +1,35 @@
+review_id: R014
+task_id: A44
+decision: APPROVED
+reviewed_branch: main
+reviewed_head: 8ddb32bd8db9613c741e56617b33ea4374f0cda5
+candidate_head: 8ddb32bd8db9613c741e56617b33ea4374f0cda5
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during review
+
+## R014 — A44 HTTP3/TrustTunnel3 session routing and QUIC CONNECT path approved
+
+A44 is approved as an independent package. This approval does not close R013-F01 or imply whole-project completion.
+
+### Evidence
+
+- PacketTunnel IDA `-[DLWServer sessionClass]` at `0x1000bb1e8` explicitly maps `type == "HTTP3"` to `DLWHTTP3Session`, and maps TrustTunnel with ALPN `h3` to `DLWTrustTunnel3Session`. The same function's class dispatch was checked directly against the Windows registry routing.
+- PacketTunnel `-[DLWHTTP3Session setupHTTP3]` exists at `0x100056190`; the implementation's HTTP/3 control/QPACK stream setup, CONNECT headers, stream lifecycle, padding, gRPC receive path, and UoT/TrustTunnel3 datagram paths are present in `core/src/backend/http3.rs`.
+- Implementation commit under review: `dd47e4a2` (`clone DLWHTTP3Session — CONNECT over QUIC/HTTP3 + TT3 routing`), with subsequent live-leg fixes in `7017c725`, `0402b341`, `79e48760`, and `ee3cb9ca`.
+- Risk-matched command, executed from the project-local Windows toolchain:
+
+  `powershell -NoProfile -ExecutionPolicy Bypass -Command ". .\\core\\scripts\\windows-env.ps1; Set-Location .\\core; cargo test --bin shadowcore backend::http3:: -- --test-threads=1"`
+
+  Result: **20 passed, 0 failed, 1 ignored; exit 0**. The passing set includes registry routing, live QUIC/H3 settings, CONNECT echo, gRPC, padding, multiplexing, TrustTunnel3, UoT v1 and UoT v2 datagrams. The sole ignored test is the explicit benchmark.
+- The complete single-threaded binary test run on the same fingerprint also completed **1606 passed, 0 failed, 189 ignored; exit 0**. Ignored tests remain independent-peer or benchmark evidence and are not counted as this package's approval.
+
+### Scope and limits
+
+This approves the A44 HTTP3/TrustTunnel3 package only. It does not approve Tailscale, the remaining A18–A43/A45–A94 packages, ignored external-peer legs, W4 performance/size baselines, or overall PacketTunnel equivalence.
+
+Unverified: production Windows network behavior under loss/MTU pressure and benchmark parity against PacketTunnel; these belong to the later transport/performance audit.
+
 review_id: R013
 task_id: A83
 decision: CHANGES_REQUESTED
@@ -618,5 +650,6 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
 - R001：目录隔离后的起点复核，继承 R000 findings。
 - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+
 
 

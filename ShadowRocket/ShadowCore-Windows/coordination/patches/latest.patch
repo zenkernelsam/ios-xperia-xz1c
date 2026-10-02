@@ -1,57 +1,63 @@
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index ea5a21d4e33ac75ec61151832bf0313b16a43e6c..2584f05b29f427c34bb9b6f545a0dab5700a2748 100644
+index 2584f05b29f427c34bb9b6f545a0dab5700a2748..8e348714f4c41ce0c2a7aff38748edf47d79dd7b 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -1,3 +1,29 @@
-+review_id: R013
-+task_id: A83
-+decision: CHANGES_REQUESTED
+@@ -1,3 +1,35 @@
++review_id: R014
++task_id: A44
++decision: APPROVED
 +reviewed_branch: main
-+reviewed_head: 8ef775768e4469c150544df946ccb1298cbb4a6e
-+candidate_head: 8ef775768e4469c150544df946ccb1298cbb4a6e
++reviewed_head: 8ddb32bd8db9613c741e56617b33ea4374f0cda5
++candidate_head: 8ddb32bd8db9613c741e56617b33ea4374f0cda5
 +reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
-+reviewed_state: current main; source stable during this bounded audit
++reviewed_state: current main; source stable during review
 +
-+## R013 — A83 Tailscale data plane is absent
++## R014 — A44 HTTP3/TrustTunnel3 session routing and QUIC CONNECT path approved
 +
-+### R013-F01 · P1 · A83 · claimed Tailscale support consumes or refuses traffic without a backend
++A44 is approved as an independent package. This approval does not close R013-F01 or imply whole-project completion.
 +
-+**Trigger:** enable `tailscale_enabled` or select a Tailscale rule/server, then send TCP/UDP traffic to a tailnet destination (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, or configured subnet route).
++### Evidence
 +
-+**Evidence:** `core/src/udp_entry.rs:528-534` returns `tailscale is not implemented`; `core/src/udp_entry.rs:1041-1045` claims matching packets and consumes them; `core/src/tunnel.rs:976-981` returns `Refusal::Reason("the policy answers TAILSCALE")`; `core/src/inbound/mod.rs:2378-2382` returns `Pick::Drop`. There is no `DLWTailscaleSocket` implementation in `core/src`. The PacketTunnel IDB contains a real `DLWTailscaleSocket` class with 277 named functions, including `initWithServer:` at `0x10012c32c`, UDP4/UDP6 setup, control-plane HTTP/2, netmap parsing, subnet-route snapshots, WireGuard tick scheduling, and route readiness gates.
++- PacketTunnel IDA `-[DLWServer sessionClass]` at `0x1000bb1e8` explicitly maps `type == "HTTP3"` to `DLWHTTP3Session`, and maps TrustTunnel with ALPN `h3` to `DLWTrustTunnel3Session`. The same function's class dispatch was checked directly against the Windows registry routing.
++- PacketTunnel `-[DLWHTTP3Session setupHTTP3]` exists at `0x100056190`; the implementation's HTTP/3 control/QPACK stream setup, CONNECT headers, stream lifecycle, padding, gRPC receive path, and UoT/TrustTunnel3 datagram paths are present in `core/src/backend/http3.rs`.
++- Implementation commit under review: `dd47e4a2` (`clone DLWHTTP3Session — CONNECT over QUIC/HTTP3 + TT3 routing`), with subsequent live-leg fixes in `7017c725`, `0402b341`, `79e48760`, and `ee3cb9ca`.
++- Risk-matched command, executed from the project-local Windows toolchain:
 +
-+**Impact:** tailnet destinations are blackholed or rejected. This is a functional feature gap and prevents PacketTunnel behavioral equivalence for Tailscale, including MagicDNS/control-plane and exit-node/subnet routing. It also makes the current `A83 — Tailscale demux claim` label misleading: demux recognition is present, but the data plane is not.
++  `powershell -NoProfile -ExecutionPolicy Bypass -Command ". .\\core\\scripts\\windows-env.ps1; Set-Location .\\core; cargo test --bin shadowcore backend::http3:: -- --test-threads=1"`
 +
-+**Verification:** `cargo test --bin shadowcore tcp_reject::tests::tailscale -- --test-threads=1` exited 0 but matched 0 tests; the existing positive tests only cover address classification. Static source inspection and IDA evidence above establish the missing runtime path. No business-source changes were made by Codex.
++  Result: **20 passed, 0 failed, 1 ignored; exit 0**. The passing set includes registry routing, live QUIC/H3 settings, CONNECT echo, gRPC, padding, multiplexing, TrustTunnel3, UoT v1 and UoT v2 datagrams. The sole ignored test is the explicit benchmark.
++- The complete single-threaded binary test run on the same fingerprint also completed **1606 passed, 0 failed, 189 ignored; exit 0**. Ignored tests remain independent-peer or benchmark evidence and are not counted as this package's approval.
 +
-+**Required next step:** keep A83 open and implement or explicitly scope out the Tailscale data plane. At minimum, add a platform contract for control URL/auth key, persistent node keys, control-plane register/map exchange, netmap/subnet route snapshots, UDP4/UDP6 transport, WireGuard packet path, readiness/exit-node selection, and deterministic failure semantics. Add focused tests that prove a configured Tailscale destination is forwarded through the Tailscale socket when ready and is handled according to the binary's no-route behavior when unavailable. Do not mark A83 approved based on address claiming or silent drop tests.
++### Scope and limits
 +
-+**Unverified:** exact Windows integration strategy and whether the user wants Tailscale support in the first release. Until that decision is explicit, this remains an audit blocker for “PacketTunnel feature parity” but need not be confused with the W3 Wintun approval.
++This approves the A44 HTTP3/TrustTunnel3 package only. It does not approve Tailscale, the remaining A18–A43/A45–A94 packages, ignored external-peer legs, W4 performance/size baselines, or overall PacketTunnel equivalence.
 +
- # 审核反馈
- 
- review_id: R012
-@@ -593,3 +619,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
- - R001：目录隔离后的起点复核，继承 R000 findings。
++Unverified: production Windows network behavior under loss/MTU pressure and benchmark parity against PacketTunnel; these belong to the later transport/performance audit.
++
+ review_id: R013
+ task_id: A83
+ decision: CHANGES_REQUESTED
+@@ -620,3 +652,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
  - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+ 
  
 +
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index 07229dcc40435fb42f978e62aa9a17c98cafb2b5..47db53b6afcfe640819b7622b0cb557114b90fe0 100644
+index 47db53b6afcfe640819b7622b0cb557114b90fe0..79e1f11b9cce4014597382d4811e15fee7eb66e9 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -132,7 +132,7 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
- |    A80 — IPv6 UDP demux + handlePacket: clone (commit 848735da) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
- |    A81 — LwipRouteManager unrouted arm (commit f26a75e8) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
- |    A82 — SideStore compatibility bounce (commit 2dcdff58) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A83 — Tailscale demux claim (commit 9dd21899) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-+|    A83 — Tailscale data plane / demux claim (commit 9dd21899) | **FINDING R013-F01 (P1): data plane absent; demux only** | coordination/REVIEW_FEEDBACK.md#R013
- |    A84 — UDPSocketRelayEnabled arm + maxClients unset semantics (commit 9186a453) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
- |    A85 — `packetWithHeader:` reply-path header inheritance + STUN packet patch (commit d7b9019d) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
- |    A86 — `DLWUdpSocket` death semantics + `pendingPackets` (commit 8314dab5) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-@@ -149,3 +149,4 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
- - A18–A94 and later inbound/DNS/rules/TLS additions have implementation notes and peer tests, but no package-level Codex acceptance yet.
+@@ -24,7 +24,7 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
+ | Package/status heading | Codex status | Evidence source |
+ | --- | --- | --- |
+ |    A67 自主包 — `icmp-auto-reply` 默认回包 + `use-local-host-item-for-proxy` + parseGeneral 全审计收尾 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A44 自主包 — `DLWHTTP3Session` 全克隆（`type=="HTTP3"` 的 QUIC+nghttp3 CONNECT 会话 + `DLWTrustTunnel3Session` h3-ALPN 分支 + 注册表路由纠正） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
++|    A44 自主包 — `DLWHTTP3Session` 全克隆（HTTP/3 QUIC CONNECT + TrustTunnel3） | **APPROVED R014** | coordination/REVIEW_FEEDBACK.md#R014
+ |    A37+ 自主包 — 命名错误串全量复审（跨后端 `closeWithReason`/`failWithReason` 词汇表 vs 语料逐站点核对） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+ |    A43e 自主包 — XHTTP 三方言性能测量腿 + 量具暴露的四项真传输缺陷修复 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+ |    A43d 自主包 — XHTTP 命名错误串全量对齐（`closeWithReason` 词汇表逐站点克隆 + `<%@>`=server.uuid 插值 + sendmsg/cert/read_pkt 错误阶梯） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+@@ -150,3 +150,4 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
  - Performance claims must be measured with a fixed Windows harness and separated from the Mac `ShadowCore-Legacy`/ptcall numbers.
  - The final report is not complete until every inventory row is either accepted with evidence or marked with a stable finding and next action.
+ 
 +
