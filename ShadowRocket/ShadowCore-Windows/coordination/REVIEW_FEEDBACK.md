@@ -1,3 +1,33 @@
+review_id: R015
+task_id: A45
+decision: APPROVED
+reviewed_branch: main
+reviewed_head: 399c0bd38bcd68c7369a0f76be7b22b9fe3bb0a2
+candidate_head: 399c0bd38bcd68c7369a0f76be7b22b9fe3bb0a2
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during review
+
+## R015 — A45 DoQ and DoH3 resolver socket approved
+
+A45 is approved as an independent DNS transport package. This approval does not close R013-F01 or imply whole-project completion.
+
+### Evidence
+
+- PacketTunnel IDA contains `DLWDoqSocket` at `0x1001ca804` (`initWithDelegate:queue:`), `0x1001cacf4` (`setupQuic`), `0x1001cbaf4` (`setupHTTP3`), `0x1001cc688` (`maybeUpgrade`), and the receive/close/reconnect state machine. The implementation was compared against these entry points and the recorded ALPN/upgrade contracts.
+- The Windows implementation in `core/src/doq.rs` covers raw DoQ, draft ALPN negotiation, RFC 9250 two-byte framing, DoH3 control/QPACK streams, GET and POST request forms, response ID restoration, blocked-header retry after encoder progress, close/error propagation, and resolver-level dispatch.
+- Implementation history: `04799642` (socket clone), followed by resolver and QPACK/upgrade legs in `56c935db`, `cced1c12`, `ebcab415`, `82530e32`, and later fixes recorded in `DEVIN_STATUS.md`.
+- Risk-matched command:
+
+  `powershell -NoProfile -ExecutionPolicy Bypass -Command ". .\\core\\scripts\\windows-env.ps1; Set-Location .\\core; cargo test --bin shadowcore doq:: -- --test-threads=1"`
+
+  Result: **14 passed, 0 failed, 1 ignored; exit 0**. Passing tests cover RFC 9250, draft DoQ, DoH3 GET, DoH3 POST, QPACK blocked retry, malformed/non-200 response handling, close-as-dead semantics, framing and ID restoration. The ignored test is an explicit performance benchmark.
+- Full single-threaded binary tests on the same fingerprint also completed **1606 passed, 0 failed, 189 ignored; exit 0**.
+
+### Limits
+
+This approves the DoQ/DoH3 socket and resolver package only. It does not approve Tailscale, W4 performance parity, DNS connection-pool throughput parity, or the remaining A18–A94 packages. Independent public-peer tests for every deployment variant remain separate evidence and are not silently promoted from ignored to passed.
+
 review_id: R014
 task_id: A44
 decision: APPROVED
@@ -650,6 +680,7 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
 - R001：目录隔离后的起点复核，继承 R000 findings。
 - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+
 
 
 

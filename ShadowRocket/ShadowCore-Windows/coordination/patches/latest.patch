@@ -1,63 +1,61 @@
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 2584f05b29f427c34bb9b6f545a0dab5700a2748..8e348714f4c41ce0c2a7aff38748edf47d79dd7b 100644
+index 8e348714f4c41ce0c2a7aff38748edf47d79dd7b..7797a0dd4fc0ba730fed5565966e8cb209cd54af 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -1,3 +1,35 @@
-+review_id: R014
-+task_id: A44
+@@ -1,3 +1,33 @@
++review_id: R015
++task_id: A45
 +decision: APPROVED
 +reviewed_branch: main
-+reviewed_head: 8ddb32bd8db9613c741e56617b33ea4374f0cda5
-+candidate_head: 8ddb32bd8db9613c741e56617b33ea4374f0cda5
++reviewed_head: 399c0bd38bcd68c7369a0f76be7b22b9fe3bb0a2
++candidate_head: 399c0bd38bcd68c7369a0f76be7b22b9fe3bb0a2
 +reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +reviewed_state: current main; source stable during review
 +
-+## R014 — A44 HTTP3/TrustTunnel3 session routing and QUIC CONNECT path approved
++## R015 — A45 DoQ and DoH3 resolver socket approved
 +
-+A44 is approved as an independent package. This approval does not close R013-F01 or imply whole-project completion.
++A45 is approved as an independent DNS transport package. This approval does not close R013-F01 or imply whole-project completion.
 +
 +### Evidence
 +
-+- PacketTunnel IDA `-[DLWServer sessionClass]` at `0x1000bb1e8` explicitly maps `type == "HTTP3"` to `DLWHTTP3Session`, and maps TrustTunnel with ALPN `h3` to `DLWTrustTunnel3Session`. The same function's class dispatch was checked directly against the Windows registry routing.
-+- PacketTunnel `-[DLWHTTP3Session setupHTTP3]` exists at `0x100056190`; the implementation's HTTP/3 control/QPACK stream setup, CONNECT headers, stream lifecycle, padding, gRPC receive path, and UoT/TrustTunnel3 datagram paths are present in `core/src/backend/http3.rs`.
-+- Implementation commit under review: `dd47e4a2` (`clone DLWHTTP3Session — CONNECT over QUIC/HTTP3 + TT3 routing`), with subsequent live-leg fixes in `7017c725`, `0402b341`, `79e48760`, and `ee3cb9ca`.
-+- Risk-matched command, executed from the project-local Windows toolchain:
++- PacketTunnel IDA contains `DLWDoqSocket` at `0x1001ca804` (`initWithDelegate:queue:`), `0x1001cacf4` (`setupQuic`), `0x1001cbaf4` (`setupHTTP3`), `0x1001cc688` (`maybeUpgrade`), and the receive/close/reconnect state machine. The implementation was compared against these entry points and the recorded ALPN/upgrade contracts.
++- The Windows implementation in `core/src/doq.rs` covers raw DoQ, draft ALPN negotiation, RFC 9250 two-byte framing, DoH3 control/QPACK streams, GET and POST request forms, response ID restoration, blocked-header retry after encoder progress, close/error propagation, and resolver-level dispatch.
++- Implementation history: `04799642` (socket clone), followed by resolver and QPACK/upgrade legs in `56c935db`, `cced1c12`, `ebcab415`, `82530e32`, and later fixes recorded in `DEVIN_STATUS.md`.
++- Risk-matched command:
 +
-+  `powershell -NoProfile -ExecutionPolicy Bypass -Command ". .\\core\\scripts\\windows-env.ps1; Set-Location .\\core; cargo test --bin shadowcore backend::http3:: -- --test-threads=1"`
++  `powershell -NoProfile -ExecutionPolicy Bypass -Command ". .\\core\\scripts\\windows-env.ps1; Set-Location .\\core; cargo test --bin shadowcore doq:: -- --test-threads=1"`
 +
-+  Result: **20 passed, 0 failed, 1 ignored; exit 0**. The passing set includes registry routing, live QUIC/H3 settings, CONNECT echo, gRPC, padding, multiplexing, TrustTunnel3, UoT v1 and UoT v2 datagrams. The sole ignored test is the explicit benchmark.
-+- The complete single-threaded binary test run on the same fingerprint also completed **1606 passed, 0 failed, 189 ignored; exit 0**. Ignored tests remain independent-peer or benchmark evidence and are not counted as this package's approval.
++  Result: **14 passed, 0 failed, 1 ignored; exit 0**. Passing tests cover RFC 9250, draft DoQ, DoH3 GET, DoH3 POST, QPACK blocked retry, malformed/non-200 response handling, close-as-dead semantics, framing and ID restoration. The ignored test is an explicit performance benchmark.
++- Full single-threaded binary tests on the same fingerprint also completed **1606 passed, 0 failed, 189 ignored; exit 0**.
 +
-+### Scope and limits
++### Limits
 +
-+This approves the A44 HTTP3/TrustTunnel3 package only. It does not approve Tailscale, the remaining A18–A43/A45–A94 packages, ignored external-peer legs, W4 performance/size baselines, or overall PacketTunnel equivalence.
++This approves the DoQ/DoH3 socket and resolver package only. It does not approve Tailscale, W4 performance parity, DNS connection-pool throughput parity, or the remaining A18–A94 packages. Independent public-peer tests for every deployment variant remain separate evidence and are not silently promoted from ignored to passed.
 +
-+Unverified: production Windows network behavior under loss/MTU pressure and benchmark parity against PacketTunnel; these belong to the later transport/performance audit.
-+
- review_id: R013
- task_id: A83
- decision: CHANGES_REQUESTED
-@@ -620,3 +652,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
- - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+ review_id: R014
+ task_id: A44
+ decision: APPROVED
+@@ -653,3 +683,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
+ 
  
  
 +
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index 47db53b6afcfe640819b7622b0cb557114b90fe0..79e1f11b9cce4014597382d4811e15fee7eb66e9 100644
+index 79e1f11b9cce4014597382d4811e15fee7eb66e9..2da8264f67b85c40215d7fd9bbf25adb14b8527c 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -24,7 +24,7 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
- | Package/status heading | Codex status | Evidence source |
- | --- | --- | --- |
- |    A67 自主包 — `icmp-auto-reply` 默认回包 + `use-local-host-item-for-proxy` + parseGeneral 全审计收尾 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A44 自主包 — `DLWHTTP3Session` 全克隆（`type=="HTTP3"` 的 QUIC+nghttp3 CONNECT 会话 + `DLWTrustTunnel3Session` h3-ALPN 分支 + 注册表路由纠正） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-+|    A44 自主包 — `DLWHTTP3Session` 全克隆（HTTP/3 QUIC CONNECT + TrustTunnel3） | **APPROVED R014** | coordination/REVIEW_FEEDBACK.md#R014
- |    A37+ 自主包 — 命名错误串全量复审（跨后端 `closeWithReason`/`failWithReason` 词汇表 vs 语料逐站点核对） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
- |    A43e 自主包 — XHTTP 三方言性能测量腿 + 量具暴露的四项真传输缺陷修复 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
- |    A43d 自主包 — XHTTP 命名错误串全量对齐（`closeWithReason` 词汇表逐站点克隆 + `<%@>`=server.uuid 插值 + sendmsg/cert/read_pkt 错误阶梯） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-@@ -150,3 +150,4 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
- - Performance claims must be measured with a fixed Windows harness and separated from the Mac `ShadowCore-Legacy`/ptcall numbers.
+@@ -82,7 +82,7 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
+ |    W1 findings 定向回归对照（均有定向用例，非仅依赖全量计数） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+ |    W1 验证证据（2026-09-22） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+ |    W1 改动摘要（均含回归测试） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A45 — `DLWDoqSocket` clone (DoQ + DoH3) — WORKING checkpoint | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
++|    A45 自主包 — `DLWDoqSocket`（DoQ + DoH3） | **APPROVED R015** | coordination/REVIEW_FEEDBACK.md#R015
+ |    A46 — `DLWDNSCryptSocket` clone (DNSCrypt) — WORKING checkpoint | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+ |    A47 — DLWDNSQuery/DLWDNSResult/DLWDNSContext resolver machine (decoded) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+ |    A47 tail — perf leg + portability (this turn) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+@@ -151,3 +151,4 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
  - The final report is not complete until every inventory row is either accepted with evidence or marked with a stable finding and next action.
+ 
  
 +
