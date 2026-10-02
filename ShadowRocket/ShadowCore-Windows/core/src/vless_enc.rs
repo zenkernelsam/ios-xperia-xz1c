@@ -39,24 +39,54 @@ fn b64url_decode(s: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// A parsed `A-B-C` padding triplet: `chance%` then `min..=max`.
+/// A parsed `A-B-C` padding triplet: `chance%` then `min..=max`. The binary
+/// stores `int` fields — `atoi` output — so a negative is representable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PadRule {
-    pub chance: u32,
-    pub min: u32,
-    pub max: u32,
+    pub chance: i32,
+    pub min: i32,
+    pub max: i32,
+}
+
+/// C `atoi`: leading ASCII whitespace, one optional sign, then digits —
+/// non-numeric input is 0 and trailing junk is ignored. Overlong digits
+/// saturate at i64 the way `strtol` clamps, then truncate to `int`.
+fn atoi(s: &str) -> i32 {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+        i += 1;
+    }
+    let neg = if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        let n = b[i] == b'-';
+        i += 1;
+        n
+    } else {
+        false
+    };
+    let mut v: i64 = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        v = v.saturating_mul(10).saturating_add((b[i] - b'0') as i64);
+        i += 1;
+    }
+    (if neg { -v } else { v }) as i32
 }
 
 /// `vless_enc_parse_padding`: dot-separated `A-B-C` triplets. Segments at even
 /// indexes are size rules, odd indexes are gap-delay rules; segment 0 must
-/// satisfy `A >= 100, B >= 35, C >= 35`. Each list caps at 8 entries.
+/// satisfy `A >= 100, B >= 35, C >= 35`. Each list caps at 8 entries, and the
+/// accumulated `max(B, C)` of the stored size rules must not exceed 65553 —
+/// the binary's `v6` budget check at function exit.
 fn parse_padding(spec: &str, ctx: &mut EncCtx) -> Result<(), String> {
     ctx.size_rules.clear();
     ctx.gap_rules.clear();
+    let mut size_budget: i32 = 0;
     for (i, seg) in spec.split('.').enumerate() {
         if seg.len() > 0x3f {
             return Err("padding segment over 63 chars".into());
         }
+        // `strchr` twice: the third field keeps any extra dashes (`a-b-c-d`
+        // parses c as atoi("c-d")), which `splitn(3)` reproduces.
         let mut it = seg.splitn(3, '-');
         let (a, b, c) = (
             it.next().unwrap_or(""),
@@ -67,20 +97,26 @@ fn parse_padding(spec: &str, ctx: &mut EncCtx) -> Result<(), String> {
             return Err("padding segment needs A-B-C".into());
         }
         let rule = PadRule {
-            chance: a.parse::<u32>().map_err(|_| "padding field NaN")?,
-            min: b.parse::<u32>().map_err(|_| "padding field NaN")?,
-            max: c.parse::<u32>().map_err(|_| "padding field NaN")?,
+            chance: atoi(a),
+            min: atoi(b),
+            max: atoi(c),
         };
         if i == 0 && (rule.chance < 100 || rule.min < 35 || rule.max < 35) {
             return Err("first padding segment needs 100-35-35 minimum".into());
         }
         if i % 2 == 0 {
             if ctx.size_rules.len() < 8 {
+                // `v6 += max(B, C)` — accumulated only for rules actually
+                // stored, signed like the binary's int accumulator.
+                size_budget = size_budget.wrapping_add(rule.min.max(rule.max));
                 ctx.size_rules.push(rule);
             }
         } else if ctx.gap_rules.len() < 8 {
             ctx.gap_rules.push(rule);
         }
+    }
+    if size_budget > 65553 {
+        return Err("padding size rules exceed the 65553 budget".into());
     }
     Ok(())
 }
@@ -429,6 +465,66 @@ mod tests {
     }
 
     #[test]
+    fn padding_fields_parse_with_atoi_semantics() {
+        // `atoi` — leading whitespace, a sign, trailing junk all pass; a
+        // non-numeric field is 0, not an error.
+        let spec = format!(
+            "mlkem768x25519plus.native.1rtt.{}.100-35-35x.50junk- 60-+70.gap-seg-ment",
+            "A".repeat(43)
+        );
+        let ctx = EncCtx::parse(&spec).unwrap().unwrap();
+        // i=0 "100-35-35x" -> size (100,35,35); i=2 "gap-seg-ment" -> all
+        // three fields non-numeric -> size (0,0,0).
+        assert_eq!(
+            ctx.size_rules,
+            vec![
+                PadRule {
+                    chance: 100,
+                    min: 35,
+                    max: 35
+                },
+                PadRule {
+                    chance: 0,
+                    min: 0,
+                    max: 0
+                },
+            ]
+        );
+        // i=1 "50junk- 60-+70" -> atoi keeps the digits: gap (50,60,70).
+        assert_eq!(
+            ctx.gap_rules,
+            vec![PadRule {
+                chance: 50,
+                min: 60,
+                max: 70
+            }]
+        );
+    }
+
+    #[test]
+    fn padding_size_budget_is_65553() {
+        // Σ max(B, C) over the stored size rules must stay <= 65553 —
+        // `v6` in `vless_enc_parse_padding`. Two 40000-max rules overflow it.
+        let over = format!(
+            "mlkem768x25519plus.native.1rtt.{}.100-35-40000.50-1-1.100-35-40000",
+            "A".repeat(43)
+        );
+        assert!(EncCtx::parse(&over).is_err());
+        // 40000 + 25500 = 65500 fits.
+        let fits = format!(
+            "mlkem768x25519plus.native.1rtt.{}.100-35-40000.50-1-1.100-35-25500",
+            "A".repeat(43)
+        );
+        assert!(EncCtx::parse(&fits).is_ok());
+        // Gap rules don't count toward the budget.
+        let gaps_do_not_count = format!(
+            "mlkem768x25519plus.native.1rtt.{}.100-35-40000.100-99999-99999",
+            "A".repeat(43)
+        );
+        assert!(EncCtx::parse(&gaps_do_not_count).is_ok());
+    }
+
+    #[test]
     fn header_codec_is_tls_disguise() {
         let h = encode_header(1234);
         assert_eq!(h, [0x17, 0x03, 0x03, 0x04, 0xd2]);
@@ -460,19 +556,22 @@ mod tests {
 
 /// `vless_enc_rand_between(lo, hi)`: rejection-sampled uniform in `[lo, hi]`
 /// (the binary sorts the args first and redraws on `v >= u64::MAX/n*n`).
-pub fn rand_between(lo: u64, hi: u64) -> u64 {
+/// Signed like the binary's `__int64` — a negative bound is reachable
+/// through `atoi`-parsed pad rules.
+pub fn rand_between(lo: i64, hi: i64) -> i64 {
     let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
     if lo == hi {
         return lo;
     }
-    let span = hi - lo + 1;
+    // `v3 - v2 + 1` is u64 arithmetic in the binary — wrap, don't overflow.
+    let span = hi.wrapping_sub(lo).wrapping_add(1) as u64;
     let cap = u64::MAX / span * span;
     let mut buf = [0u8; 8];
     loop {
         getrandom::fill(&mut buf).expect("getrandom");
         let v = u64::from_le_bytes(buf);
         if v < cap {
-            return lo + v % span;
+            return lo + (v % span) as i64;
         }
     }
 }
@@ -490,20 +589,24 @@ pub fn create_padding(ctx: &EncCtx) -> (Vec<u64>, Vec<u64>) {
             .iter()
             .take(8)
             .map(|r| {
-                if r.chance as u64 <= rand_between(0, 100) {
+                // Signed `int <= (int)rand` in the binary: a negative
+                // chance always rolls 0. The result lands in a `_DWORD`
+                // slot — reinterpret the int the way the store does.
+                let v = if r.chance <= rand_between(0, 100) as i32 {
                     0
                 } else {
-                    rand_between(r.min as u64, r.max as u64)
-                }
+                    rand_between(r.min as i64, r.max as i64)
+                };
+                v as i32 as u32 as u64
             })
             .collect()
     };
     if ctx.size_rules.is_empty() {
-        let sizes = vec![rand_between(111, 1111), rand_between(0, 3333)];
+        let sizes = vec![rand_between(111, 1111) as u64, rand_between(0, 3333) as u64];
         let gap = if rand_between(0, 100) > 74 {
             0
         } else {
-            rand_between(0, 111)
+            rand_between(0, 111) as u64
         };
         (sizes, vec![gap])
     } else {
