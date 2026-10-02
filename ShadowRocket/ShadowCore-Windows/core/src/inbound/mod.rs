@@ -192,7 +192,7 @@ impl Request {
 /// reached us on), atyp 1/10 bytes for a v4 sockaddr, 4/22 for v6. A nil
 /// localAddress writes nothing in the original, so an error yields an
 /// empty reply.
-fn socks5_reply(c: &mut Conn, status: u8) -> Vec<u8> {
+pub(super) fn socks5_reply(c: &mut Conn, status: u8) -> Vec<u8> {
     let mut rep = Vec::with_capacity(22);
     match c.local_addr() {
         Ok(std::net::SocketAddr::V4(a)) => {
@@ -3741,6 +3741,38 @@ mod tests {
         let mut p = [0u8; 8];
         c.read_exact(&mut p).unwrap();
         assert_eq!(&p, b"split-ok");
+        drop(c);
+        let _ = h.join();
+    }
+
+    /// `socks5ResponseConnectWithStatus:tag:` fills BND.ADDR/BND.PORT from
+    /// the accepted socket's localAddress — even a refusal carries where the
+    /// client connected, not `0.0.0.0:0`.
+    #[test]
+    fn socks5_refusal_bnd_is_the_listener_address() {
+        let echo = echo_server();
+        let (mut c, s) = pair();
+        let want = s.local_addr().unwrap();
+        let h = thread::spawn(move || {
+            handle(s, Arc::new(DialTo(echo)), Mode::Socks5, None, None, None)
+        });
+        c.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut r = [0u8; 2];
+        c.read_exact(&mut r).unwrap();
+        assert_eq!(r, [0x05, 0x00]);
+        // cmd=2 (BIND) — unsupported, refused 0x07.
+        c.write_all(&[0x05, 0x02, 0x00, 0x01, 127, 0, 0, 1, 0, 80])
+            .unwrap();
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).unwrap();
+        assert_eq!(rep[1], 0x07);
+        assert_eq!(rep[3], 0x01, "v4 BND");
+        assert_eq!(&rep[4..8], &[127, 0, 0, 1]);
+        assert_eq!(
+            u16::from_be_bytes([rep[8], rep[9]]),
+            want.port(),
+            "BND.PORT is the port the client connected to"
+        );
         drop(c);
         let _ = h.join();
     }

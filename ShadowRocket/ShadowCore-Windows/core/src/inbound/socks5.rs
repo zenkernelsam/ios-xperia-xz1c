@@ -4,7 +4,7 @@
 //! address refusals) but deliberately not the success reply: that is the
 //! dial's answer, sent by `handle` once the node has actually connected.
 
-use super::{Request, ShareAuth};
+use super::{socks5_reply, Request, ShareAuth};
 use crate::io_util::Conn;
 use std::io::Write;
 
@@ -38,14 +38,18 @@ pub fn handshake(c: &mut Conn, auth: Option<&ShareAuth>) -> Result<Request, Stri
     // `(cmd & 0xfd) == 1` - and refuses anything else with 0x07.
     if req[0] != 0x05 || (req[1] != 0x01 && req[1] != 0x03) {
         // 0x07 = command not supported; the refusal is a protocol answer, so
-        // the client can tell a wrong request from a dead proxy.
-        let _ = c.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+        // the client can tell a wrong request from a dead proxy. The reply
+        // still carries the socket's localAddress as BND, like the original's
+        // `socks5ResponseConnectWithStatus:`.
+        let rep = socks5_reply(c, 7);
+        let _ = c.write_all(&rep);
         return Err(format!("unsupported cmd {}", req[1]));
     }
     let host = read_host(c, req[3])?;
     if host.is_empty() {
         // A zero-length domain is a malformed address, refused with 0x08.
-        let _ = c.write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+        let rep = socks5_reply(c, 8);
+        let _ = c.write_all(&rep);
         return Err("empty domain".into());
     }
     let pb = c.read_n(2).map_err(|e| e.to_string())?;
@@ -107,8 +111,9 @@ fn read_host(c: &mut Conn, atyp: u8) -> Result<String, String> {
             Ok(String::from_utf8_lossy(&b).to_string())
         }
         other => {
-            // 0x08 = address type not supported.
-            let _ = c.write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+            // 0x08 = address type not supported; BND is the localAddress too.
+            let rep = socks5_reply(c, 8);
+            let _ = c.write_all(&rep);
             Err(format!("bad atyp {other}"))
         }
     }
