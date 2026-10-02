@@ -1,67 +1,58 @@
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 336c47d376e9568b00a6a8332cefa4ad25807ba1..7e4cf4fd269e09704e67b0c25ada74423cd0ffee 100644
+index 7e4cf4fd269e09704e67b0c25ada74423cd0ffee..1279e5cece6f21d3c2b1afd2c83d3c3887bb55ac 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -1,3 +1,34 @@
-+review_id: R020
-+task_id: A50-A53
+@@ -1,3 +1,31 @@
++review_id: R021
++task_id: A54
 +decision: APPROVED
 +reviewed_branch: main
-+reviewed_head: 328b14e1d0a7450ab4df2d6663a8f7d469f96e09
-+candidate_head: 328b14e1d0a7450ab4df2d6663a8f7d469f96e09
++reviewed_head: f9e48ae61370bf5a7a014cb25f9f121caa03b38e
++candidate_head: f9e48ae61370bf5a7a014cb25f9f121caa03b38e
 +reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +reviewed_state: current main; source stable during review
 +
-+## R020 — A50–A53 DNS upstream selection and proxy policy approved
++## R021 — A54 fake-IP persistent map and reserved-address semantics approved
 +
-+The A50–A53 functional cluster is approved: system DNS collection/merge, queryWithHost dispatch, option/pool selection, and proxy-over-host predicates. Performance and every platform-specific DNS source remain outside this approval.
++A54 is approved as an independent fake-IP mapping package.
 +
 +### Evidence
 +
-+- PacketTunnel IDA entry points verified:
-+  - `-[DLWInterfaceManager systemDNSServers]` (`0x10003840c`) and `mergeDNSServers:systemDNSServers:type:` (`0x100038594`), plus `mergeDNSServers` (`0x100038b54`);
-+  - `-[DLWDNSTunnel queryWithHost:server:options:callbackQueue:block:]` (`0x1000e29c8`) and `queryWithHost:servers:cacheKey:options:callbackQueue:block:` (`0x1000e2af0`);
-+  - `-[DLWDNSServer hasNewProxy]` (`0x100078a10`) and `isProxyOverHost:` (`0x100078bc8`).
-+- `core/src/dns_server.rs` and `core/src/dns_tunnel.rs` implement server list parsing, deduplicating merge, named/direct/system/assigned/alter/fallback/proxy pool dispatch, cache key/options gates, mDNS/syslib handling, proxy-host recursion avoidance, and fallback redispatch.
++- PacketTunnel fake-IP behavior was cross-checked against the IDA-derived contract: default `198.18.0.0/15`, derived reserved offsets, persistent bidirectional `_dummyMap`, wrap eviction, and the pseudo-address form used by the dispatcher. The related binary packet builders `fakeStunPacket:fakeIp:` (`0x1001b8c64`) and `fakeStunPacket6:fakeIp:` (`0x1001b8e68`) were also located.
++- `core/src/fakeip.rs` implements masked range parsing, reserved offsets, cursor allocation, name→address and address→name maps, wrap eviction, fake-IP membership tests, and the recorded IPv6 pseudo prefix.
 +- Risk-matched command:
 +
-+  `powershell -NoProfile -ExecutionPolicy Bypass -Command ". .\\core\\scripts\\windows-env.ps1; Set-Location .\\core; cargo test --bin shadowcore dns_tunnel:: -- --test-threads=1"`
++  `powershell -NoProfile -ExecutionPolicy Bypass -Command ". .\\core\\scripts\\windows-env.ps1; Set-Location .\\core; cargo test --bin shadowcore fakeip:: -- --test-threads=1"`
 +
-+  Result: **135 passed, 0 failed, 7 ignored; exit 0**. Relevant passing cases include system and direct pool dispatch, named server dispatch, server list ordering, merge de-duplication, proxy-bound DNS, proxy-host non-recursion, direct-policy bypass, fallback dispatch, option bit gates, mDNS/syslib, and malformed/empty upstream handling.
++  Result: **10 passed, 0 failed; exit 0**. Tests cover range masking/rejection, reserved addresses, same-name idempotence, reverse lookup, full-pool wrap and stale-name eviction, IPv4 membership, and IPv6 pseudo-address behavior.
 +
 +### Limits
 +
-+This approves A50–A53 functional dispatch and policy semantics. DNS throughput, resolver reuse, Windows interface diversity, and PacketTunnel performance parity remain W4 work; A54+ fake-IP and packet-path packages remain unreviewed.
++This approves fake-IP map semantics only. Packet-path integration, TUN routing, high-concurrency lock/allocator behavior, and W4 performance evidence remain separate.
 +
- review_id: R019
- task_id: A49
+ review_id: R020
+ task_id: A50-A53
  decision: APPROVED
-@@ -802,3 +833,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
+@@ -834,3 +862,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
  
  
  
 +
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index e357c309d2ac6114f0a90f64770cb48bea7acce6..2dd5b7d5ebbaee01cfb2f050d2265568778290eb 100644
+index 2dd5b7d5ebbaee01cfb2f050d2265568778290eb..4d434f8b32a7d3988f748bb0638d290ed6a4a00f 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -89,10 +89,10 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
- |    A48 — `DLWDNSIPv6Probe` + `updateIPv6Preference` | **APPROVED R018** | coordination/REVIEW_FEEDBACK.md#R018
- |    A49 — dnsSockets pool | **APPROVED R019 (functional lifecycle)** | coordination/REVIEW_FEEDBACK.md#R019
- |    A49 perf leg | CLAIMED / W4 performance evidence pending
--|    A50 — systemDNSServers + mergeDNSServers (committed) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A51 — queryWithHost dispatch: named servers, mDNS, proxy arm, fallback re-dispatch (committed) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A52 — resolve: options bit-map + cacheKey + resolve_auto tail (committed) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A53 — clone isProxyOverHost / hasNewProxy / isDirect + the type-0 assignServers skip | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-+|    A50 — systemDNSServers + mergeDNSServers | **APPROVED R020** | coordination/REVIEW_FEEDBACK.md#R020
-+|    A51 — queryWithHost dispatch | **APPROVED R020** | coordination/REVIEW_FEEDBACK.md#R020
-+|    A52 — resolve options/cache dispatch | **APPROVED R020** | coordination/REVIEW_FEEDBACK.md#R020
-+|    A53 — isProxyOverHost / hasNewProxy policy | **APPROVED R020** | coordination/REVIEW_FEEDBACK.md#R020
- |    A54 - fake-IP `_dummyMap`: persistent bidirectional map + wrap-evict + ttl-1 wire answer | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+@@ -93,7 +93,7 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
+ |    A51 — queryWithHost dispatch | **APPROVED R020** | coordination/REVIEW_FEEDBACK.md#R020
+ |    A52 — resolve options/cache dispatch | **APPROVED R020** | coordination/REVIEW_FEEDBACK.md#R020
+ |    A53 — isProxyOverHost / hasNewProxy policy | **APPROVED R020** | coordination/REVIEW_FEEDBACK.md#R020
+-|    A54 - fake-IP `_dummyMap`: persistent bidirectional map + wrap-evict + ttl-1 wire answer | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
++|    A54 — fake-IP `_dummyMap`: persistent bidirectional map + wrap-evict + ttl-1 wire answer | **APPROVED R021** | coordination/REVIEW_FEEDBACK.md#R021
  |    A56 — clone `sub_1000DE874` (the packet-path dispatcher) + `[Host]`/`always-real-ip`/rule-aware writer — DONE | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
  |    A57 — clone `dnsSocket:didConnectToServer:` (the `allowDNSProbe` connect probe) — DONE | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-@@ -156,3 +156,4 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
+ |    A58 — clone `DLWInterfaceManager` network-path state → `IfaceState` + probe rekey — DONE | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+@@ -157,3 +157,4 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
  
  
  

@@ -1,3 +1,31 @@
+review_id: R021
+task_id: A54
+decision: APPROVED
+reviewed_branch: main
+reviewed_head: f9e48ae61370bf5a7a014cb25f9f121caa03b38e
+candidate_head: f9e48ae61370bf5a7a014cb25f9f121caa03b38e
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during review
+
+## R021 — A54 fake-IP persistent map and reserved-address semantics approved
+
+A54 is approved as an independent fake-IP mapping package.
+
+### Evidence
+
+- PacketTunnel fake-IP behavior was cross-checked against the IDA-derived contract: default `198.18.0.0/15`, derived reserved offsets, persistent bidirectional `_dummyMap`, wrap eviction, and the pseudo-address form used by the dispatcher. The related binary packet builders `fakeStunPacket:fakeIp:` (`0x1001b8c64`) and `fakeStunPacket6:fakeIp:` (`0x1001b8e68`) were also located.
+- `core/src/fakeip.rs` implements masked range parsing, reserved offsets, cursor allocation, name→address and address→name maps, wrap eviction, fake-IP membership tests, and the recorded IPv6 pseudo prefix.
+- Risk-matched command:
+
+  `powershell -NoProfile -ExecutionPolicy Bypass -Command ". .\\core\\scripts\\windows-env.ps1; Set-Location .\\core; cargo test --bin shadowcore fakeip:: -- --test-threads=1"`
+
+  Result: **10 passed, 0 failed; exit 0**. Tests cover range masking/rejection, reserved addresses, same-name idempotence, reverse lookup, full-pool wrap and stale-name eviction, IPv4 membership, and IPv6 pseudo-address behavior.
+
+### Limits
+
+This approves fake-IP map semantics only. Packet-path integration, TUN routing, high-concurrency lock/allocator behavior, and W4 performance evidence remain separate.
+
 review_id: R020
 task_id: A50-A53
 decision: APPROVED
@@ -825,6 +853,7 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
 - R001：目录隔离后的起点复核，继承 R000 findings。
 - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+
 
 
 
