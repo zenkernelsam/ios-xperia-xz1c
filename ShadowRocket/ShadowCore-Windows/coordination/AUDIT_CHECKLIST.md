@@ -67,7 +67,7 @@ The formal ledger covers A1–A94 with reviews R014–R035 (with later bounded c
 
 ## Late-commit audit queue
 
-The source list is `core/artifacts/late_commit_inventory.txt` (156 non-merge commits, 2026-09-30 through 2026-10-02). Every commit must receive a row in a future mapping artifact, even if grouped under a stated invariant.
+The source list is `core/artifacts/late_commit_inventory.txt` (156 non-merge commits, 2026-09-30 through 2026-10-02). The working row-by-row artifact is `core/artifacts/late_commit_scope_map.md`; its rows remain UNREVIEWED until evidence and a review ID are added.
 
 Priority groups:
 
@@ -97,4 +97,5 @@ open findings:
 next action:
 ```
 
-Last updated: R044, 2026-10-03. Current reviewed HEAD: `32a30547a653f4596542b7de1772191c79a53686`. Current source fingerprint: `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
+Last updated: R044 inventory expansion, 2026-10-02. Current reviewed HEAD: `32a30547a653f4596542b7de1772191c79a53686`. Current source fingerprint: `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
+
