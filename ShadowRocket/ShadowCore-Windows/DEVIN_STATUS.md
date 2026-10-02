@@ -3818,3 +3818,15 @@ A135 — UAC launch attempt (2026-10-02 ~12:38-12:50):
   =1 on `#` else 2, `,name` splits the header name, the token-plus-
   separator range is removed from the path (`?`/`#` survive when `&`
   trails), `/` prefix added, empty → `/` — ours matches byte-for-byte.
+
+A136 — full suite on current HEAD (post fmt churn):
+- `cargo test` full: 1601 passed / 3 failed / 189 ignored (53s).
+  Failures: `snell_mux_concurrent_dials_never_double_attach`,
+  `an_https_query_refreshes_a_hit_without_ech`,
+  `the_cache_key_namespaces_the_entry` — the latter showing
+  `os error 10054` (Windows UDP connreset on ICMP unreachable).
+- All three pass in `--test-threads 1` isolation (0.03s): parallel-run
+  timing/UDP-port flakes, same class as the two earlier dns_tunnel
+  flakes. Recurring pattern: parallel tests sharing UDP sockets get
+  transient ICMP port-unreachable → connreset. Not a product defect;
+  worth a serialized/harness fix as a separate package.
