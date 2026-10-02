@@ -195,3 +195,24 @@ pub fn default_v4_gateway() -> Option<Ipv4Addr> {
         Some(gw)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Read-only, needs no elevation: the default route's next hop must
+    /// resolve on any machine that can reach the network.
+    #[test]
+    fn default_gateway_resolves_offline() {
+        let gw = default_v4_gateway().expect("no default route on this host");
+        assert!(!gw.is_unspecified() && !gw.is_loopback(), "gw {gw}");
+    }
+
+    /// Alias -> LUID is also a plain lookup; the loopback pseudo-interface
+    /// is present on every Windows build and needs no privileges.
+    #[test]
+    fn loopback_alias_resolves_a_luid() {
+        let luid = luid_for("Loopback Pseudo-Interface 1").expect("loopback alias must resolve");
+        assert_ne!(unsafe { luid.Value }, 0);
+    }
+}
