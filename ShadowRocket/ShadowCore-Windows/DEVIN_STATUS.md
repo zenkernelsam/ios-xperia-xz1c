@@ -3830,3 +3830,33 @@ A136 — full suite on current HEAD (post fmt churn):
   flakes. Recurring pattern: parallel tests sharing UDP sockets get
   transient ICMP port-unreachable → connreset. Not a product defect;
   worth a serialized/harness fix as a separate package.
+
+A137 — SECOND REAL ADMIN RUN (2026-10-02 13:32, UAC approved by user):
+- Elevated body executed for real (PID 15184, transcript artifacts/W3-001/admin/run.log).
+- leg1 `-tun-selftest`: adapter created, selftest INTERNAL PASS
+  ("ShadowCore = 10.9.0.1 -> 10.9.0.2, generating traffic" then
+  "PASS - read 76 bytes (ipv6, proto 128)") — harness still scored FAIL
+  because Invoke-Watched read a null ExitCode (PS5.1 HasExited/redirect
+  wedge; later the elevated process itself hung in select-mode console).
+- leg2 cargo test: `a_real_wintun_adapter_installs_the_route_plan` PASSED
+  (addresses + route plan landed natively and cleaned up);
+  `a_real_wintun_adapter_round_trips_traffic` failed at wintun.rs:967 —
+  TUN->host UDP delivery timed out (WSAETIMEDOUT 10060). Host->TUN
+  direction DID pass (ICMP echo read from device).
+- Root causes fixed in 8a7b982c:
+  1. `netsh` under elevation produced ZERO diagnosable output (and exits
+     0 on some failures) → src/ifaddr.rs now does address/route/gateway
+     via iphlpapi (CreateUnicastIpAddressEntry + GetUnicastIpAddressEntry
+     verify, CreateIpForwardEntry2, GetBestRoute2) — real Win32 codes.
+  2. `Invoke-Watched` HasExited-polling + parameterless WaitForExit wedged
+     (null ExitCode, then permanent hang) → bounded WaitForExit(ms).
+  3. Wedged elevated run held run.log → per-run transcript names
+     run-<timestamp>.log.
+  4. Elevated console entered select/mark mode (title "选择 管理员…")
+     freezing all console writes → Disable-QuickEdit on -Elevated.
+  5. TUN→host now opens the solicited WFP flow (connect + send) before
+     the injected reply — Public-profile adapters drop unsolicited inbound.
+- Pending: one more elevated run on the new harness (UAC was cancelled on
+  the 3 subsequent relaunch attempts — the stale elevated window was
+  still on screen; user should close it first). Equivalent admin-shell
+  command documented for the user; `git` HEAD = 8a7b982c.
