@@ -1,58 +1,60 @@
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 49d34e81e6aaaa025d6a7b418c99d7434d09affd..6900cac43fbbd77695674776a67f74fa9f19f0aa 100644
+index 6900cac43fbbd77695674776a67f74fa9f19f0aa..336c47d376e9568b00a6a8332cefa4ad25807ba1 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 @@ -1,3 +1,31 @@
-+review_id: R018
-+task_id: A48
++review_id: R019
++task_id: A49
 +decision: APPROVED
 +reviewed_branch: main
-+reviewed_head: aa0324c87492839d8b76a96b26104c5858bf0f44
-+candidate_head: aa0324c87492839d8b76a96b26104c5858bf0f44
++reviewed_head: 80bb5471d3e57cb2eb91882c7645f05803a614f4
++candidate_head: 80bb5471d3e57cb2eb91882c7645f05803a614f4
 +reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +reviewed_state: current main; source stable during review
 +
-+## R018 — A48 IPv6 capability probe and preference update approved
++## R019 — A49 DNS socket pool lifecycle and retry semantics approved
 +
-+A48 is approved as an independent resolver capability package. This does not close R013-F01 or imply whole-project completion.
++A49 is approved for functional pool lifecycle semantics. Throughput and connection-reuse performance remain W4 evidence and are not approved here.
 +
 +### Evidence
 +
-+- PacketTunnel IDA functions verified: `DLWDNSIPv6Probe initWithQueue:queryDelegate:` (`0x10018b7a8`), `probeWithSystemServers:dnsSockets:completion:` (`0x10018b8b4`), `handleDNSResult:preferIPv6:key:generation:` (`0x10018c124`), `connectToIPv6Address:` (`0x10018c3e0`), `finishProbeWithKey:generation:enabled:` (`0x10018c580`), and `DLWDNSTunnel updateIPv6Preference` (`0x1000dc354`).
-+- The Windows resolver implements AAAA-only probe queries, interface tuple cache keys, in-flight deduplication, generation guards, IPv6 address connectivity check, 30-second cache expiry, and the binary's `supportsIPv4`/`isIPv6Enabled`/`preferIPv6` decision tree.
-+- Risk-matched resolver command:
++- PacketTunnel IDA contains the full DNS socket lifecycle family, including `DLWDNSCryptSocket initWithDelegate:queue:` (`0x10007a918`), `connectWithServer:` (`0x10007a9c8`), queue/prune methods (`0x10007b834`, `0x10007b96c`, `0x10007bb28`, `0x10007bc94`, `0x10007bef4`), pending query dispatch (`0x10007c0c4`, `0x10007c2f4`), certificate refresh (`0x10007d47c`, `0x10007d748`), and close/upgrade callbacks (`0x10007df00`, `0x10007e514`, `0x10007e610`, `0x10007e7f4`).
++- `core/src/dns_tunnel.rs` models pooled per-upstream sockets, stale/dead replacement, pending query queues, DoH/DoQ upgrade state, UDP truncation fallback, timeout pruning, and resolver retry behavior.
++- Risk-matched command:
 +
 +  `powershell -NoProfile -ExecutionPolicy Bypass -Command ". .\\core\\scripts\\windows-env.ps1; Set-Location .\\core; cargo test --bin shadowcore dns_tunnel:: -- --test-threads=1"`
 +
-+  Result: **135 passed, 0 failed, 7 ignored; exit 0**. Passing cases include probe cache lifetime, probe key interface tuple, generation invalidation, IPv6 preference gates, v6-only fallback, AAAA typed results, and probe-before-AAAA behavior.
++  Result: **135 passed, 0 failed, 7 ignored; exit 0**. Relevant passing cases include pooled TCP reuse, dead pooled socket replacement, timeout pruning, queued query handling, retry ticks, UDP fallback stream retention, failed connect cleanup, and DoH3 upgrade/fallback state. The ignored tests are explicit external peer and benchmark legs.
 +
 +### Limits
 +
-+This approves the IPv6 probe and preference package only. Cross-interface live Windows behavior, IPv6 network failure timing, and W4 performance/portability evidence remain separate work.
++This approves functional pool state transitions only. It does not approve the claimed resolver throughput numbers, CPU/RSS behavior, or connection reuse efficiency versus PacketTunnel; those remain W4-001 deliverables.
 +
- review_id: R017
- task_id: A47
+ review_id: R018
+ task_id: A48
  decision: APPROVED
-@@ -744,3 +772,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
+@@ -773,3 +801,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
  
  
  
 +
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index aa6b8d45d74e8b0dc6179a14262252420ac8c699..d15a7849378a99a0cbe9a25077829ad49e7e4a68 100644
+index d15a7849378a99a0cbe9a25077829ad49e7e4a68..e357c309d2ac6114f0a90f64770cb48bea7acce6 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -86,7 +86,7 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
- |    A46 自主包 — `DLWDNSCryptSocket`（DNSCrypt） | **APPROVED R016** | coordination/REVIEW_FEEDBACK.md#R016
+@@ -87,8 +87,8 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
  |    A47 — DLWDNSQuery/DLWDNSResult/DLWDNSContext resolver machine | **APPROVED R017** | coordination/REVIEW_FEEDBACK.md#R017
  |    A47 tail — perf leg + portability | CLAIMED / performance evidence pending W4
--|    A48 — `DLWDNSIPv6Probe` + `updateIPv6Preference` (IPv6 probe machine) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-+|    A48 — `DLWDNSIPv6Probe` + `updateIPv6Preference` | **APPROVED R018** | coordination/REVIEW_FEEDBACK.md#R018
- |    A49 — dnsSockets pool (committed) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
- |    A49 perf leg | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+ |    A48 — `DLWDNSIPv6Probe` + `updateIPv6Preference` | **APPROVED R018** | coordination/REVIEW_FEEDBACK.md#R018
+-|    A49 — dnsSockets pool (committed) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A49 perf leg | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
++|    A49 — dnsSockets pool | **APPROVED R019 (functional lifecycle)** | coordination/REVIEW_FEEDBACK.md#R019
++|    A49 perf leg | CLAIMED / W4 performance evidence pending
  |    A50 — systemDNSServers + mergeDNSServers (committed) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-@@ -154,3 +154,4 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
+ |    A51 — queryWithHost dispatch: named servers, mDNS, proxy arm, fallback re-dispatch (committed) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+ |    A52 — resolve: options bit-map + cacheKey + resolve_auto tail (committed) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+@@ -155,3 +155,4 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
  
  
  

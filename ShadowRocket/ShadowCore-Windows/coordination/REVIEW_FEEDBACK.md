@@ -1,3 +1,31 @@
+review_id: R019
+task_id: A49
+decision: APPROVED
+reviewed_branch: main
+reviewed_head: 80bb5471d3e57cb2eb91882c7645f05803a614f4
+candidate_head: 80bb5471d3e57cb2eb91882c7645f05803a614f4
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during review
+
+## R019 — A49 DNS socket pool lifecycle and retry semantics approved
+
+A49 is approved for functional pool lifecycle semantics. Throughput and connection-reuse performance remain W4 evidence and are not approved here.
+
+### Evidence
+
+- PacketTunnel IDA contains the full DNS socket lifecycle family, including `DLWDNSCryptSocket initWithDelegate:queue:` (`0x10007a918`), `connectWithServer:` (`0x10007a9c8`), queue/prune methods (`0x10007b834`, `0x10007b96c`, `0x10007bb28`, `0x10007bc94`, `0x10007bef4`), pending query dispatch (`0x10007c0c4`, `0x10007c2f4`), certificate refresh (`0x10007d47c`, `0x10007d748`), and close/upgrade callbacks (`0x10007df00`, `0x10007e514`, `0x10007e610`, `0x10007e7f4`).
+- `core/src/dns_tunnel.rs` models pooled per-upstream sockets, stale/dead replacement, pending query queues, DoH/DoQ upgrade state, UDP truncation fallback, timeout pruning, and resolver retry behavior.
+- Risk-matched command:
+
+  `powershell -NoProfile -ExecutionPolicy Bypass -Command ". .\\core\\scripts\\windows-env.ps1; Set-Location .\\core; cargo test --bin shadowcore dns_tunnel:: -- --test-threads=1"`
+
+  Result: **135 passed, 0 failed, 7 ignored; exit 0**. Relevant passing cases include pooled TCP reuse, dead pooled socket replacement, timeout pruning, queued query handling, retry ticks, UDP fallback stream retention, failed connect cleanup, and DoH3 upgrade/fallback state. The ignored tests are explicit external peer and benchmark legs.
+
+### Limits
+
+This approves functional pool state transitions only. It does not approve the claimed resolver throughput numbers, CPU/RSS behavior, or connection reuse efficiency versus PacketTunnel; those remain W4-001 deliverables.
+
 review_id: R018
 task_id: A48
 decision: APPROVED
@@ -766,6 +794,7 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
 - R001：目录隔离后的起点复核，继承 R000 findings。
 - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+
 
 
 

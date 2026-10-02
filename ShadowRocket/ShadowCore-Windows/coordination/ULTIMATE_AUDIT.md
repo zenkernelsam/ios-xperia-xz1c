@@ -87,8 +87,8 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
 |    A47 — DLWDNSQuery/DLWDNSResult/DLWDNSContext resolver machine | **APPROVED R017** | coordination/REVIEW_FEEDBACK.md#R017
 |    A47 tail — perf leg + portability | CLAIMED / performance evidence pending W4
 |    A48 — `DLWDNSIPv6Probe` + `updateIPv6Preference` | **APPROVED R018** | coordination/REVIEW_FEEDBACK.md#R018
-|    A49 — dnsSockets pool (committed) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A49 perf leg | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+|    A49 — dnsSockets pool | **APPROVED R019 (functional lifecycle)** | coordination/REVIEW_FEEDBACK.md#R019
+|    A49 perf leg | CLAIMED / W4 performance evidence pending
 |    A50 — systemDNSServers + mergeDNSServers (committed) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    A51 — queryWithHost dispatch: named servers, mDNS, proxy arm, fallback re-dispatch (committed) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    A52 — resolve: options bit-map + cacheKey + resolve_auto tail (committed) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
@@ -149,6 +149,7 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
 - A18–A94 and later inbound/DNS/rules/TLS additions have implementation notes and peer tests, but no package-level Codex acceptance yet.
 - Performance claims must be measured with a fixed Windows harness and separated from the Mac `ShadowCore-Legacy`/ptcall numbers.
 - The final report is not complete until every inventory row is either accepted with evidence or marked with a stable finding and next action.
+
 
 
 
