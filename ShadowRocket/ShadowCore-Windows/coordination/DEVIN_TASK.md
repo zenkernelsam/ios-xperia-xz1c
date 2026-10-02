@@ -66,3 +66,7 @@ R044 is `CHANGES_REQUESTED`. Before treating the post-R011 work as fully audited
 - Keep W4 benchmark acceptance separate: existing B0 loopback numbers do not establish PacketTunnel parity. Preserve raw samples and mark unavailable cross-platform original measurements as unverified.
 
 Codex will review the corrected ledger first, then perform bounded evidence reviews of the performance-critical commit groups. No stage-wide completion claim is valid while R044-F01/F02 or the earlier open findings remain unresolved.
+
+## Audit checklist contract (Codex)
+
+Codex maintains `coordination/AUDIT_CHECKLIST.md` as the de-duplication ledger. Every new review must read it first and update its matching rows, review ID, fingerprint, evidence and open findings. Devin should use the checklist to provide missing package dispositions and commit mappings; a green test without a checklist row is not an acceptance decision.

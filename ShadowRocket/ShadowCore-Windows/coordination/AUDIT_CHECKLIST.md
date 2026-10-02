@@ -1,0 +1,100 @@
+# ShadowCore-Windows audit checklist
+
+This is the auditor's de-duplication ledger. Read it before every review and update it in the same review commit as `REVIEW_FEEDBACK.md` and `ULTIMATE_AUDIT.md`. A row is not complete merely because code exists or a test is green: it needs a review ID, candidate fingerprint, evidence location, and an explicit limit/disposition.
+
+## Review identity
+
+- [ ] Confirm repository is `main`; no branch/worktree/reset/force-push.
+- [ ] Confirm only `ShadowCore-Windows` is writable. `ShadowCore-Legacy`, `analysis`, and PacketTunnel IDA are read-only.
+- [ ] Run `python coordination/git_sync.py pull`.
+- [ ] Run `python coordination/probe.py`; record HEAD and source fingerprint before review.
+- [ ] Run `python coordination/next_action.py --role reviewer`; do not deep-review a non-candidate or a stale candidate without documenting why.
+- [ ] Re-run `probe.py` after evidence collection. If the source fingerprint changed, mark the review `INCONCLUSIVE`.
+- [ ] Write a new review entry with stable finding IDs, commands and exit codes.
+- [ ] Run `python coordination/probe.py --record Rxxx --expect-fingerprint <fp>`.
+- [ ] Run `python coordination/git_sync.py publish`.
+
+## Stage gates
+
+| Scope | Current disposition | Review | Evidence/next action |
+|---|---|---|---|
+| W0 build/toolchain | approved | R003 | Re-open only if toolchain/build identity changes |
+| W1 data integrity/close | approved | R005 | Re-open only for changed close/ownership paths |
+| W2 independent interop | approved | R007 | Re-open only for changed harness or protocol paths |
+| W3 Wintun/system integration | approved | R012 | Two real admin passes; no performance approval |
+| W4 performance baseline | open | R037-F01 | Need raw JSON/CSV, 7+ timed runs, direct baseline, CPU/RSS/handles/connections, and same-harness limits |
+| W5 release/portability | open | R034-F01 | Reconcile targets/toolchain and record reproducible commands |
+
+## Package coverage
+
+The formal ledger covers A1–A94 with reviews R014–R035 (with later bounded corrections R039–R041). Do not infer coverage from a range: use the matching row in `ULTIMATE_AUDIT.md` and `REVIEW_FEEDBACK.md`.
+
+| Package set | Current disposition | Review | Recheck trigger |
+|---|---|---|---|
+| A1–A17 | approved with limits | R033 | changed source or missing per-package evidence |
+| A18–A32 | approved with limits | R029 | changed source or missing per-package evidence |
+| A33–A43e | approved with limits | R031 | changed source or missing per-package evidence |
+| A44–A54 | approved with limits | R014–R020 | changed resolver/QUIC/TLS source |
+| A55 | open inventory finding | R036-F01 | explicit merge/unsupported/omitted disposition required |
+| A56–A66 | approved with limits | R021–R024 | changed source or missing evidence |
+| A67 | approved with limits | R032 | changed source or missing evidence |
+| A68–A82 | approved with limits | R025–R027 | changed source or missing evidence |
+| A83 | P1 open: demux only; no Tailscale control/data plane | R013-F01 | real control/data-plane evidence required |
+| A84–A94 | approved with limits | R022–R035 | changed source or missing evidence |
+| A95–A96 | approved with limits | R040 | changed TLS/certificate source |
+| A97 | open disposition | R040-F01 | independent package evidence or explicit unsupported/merged status |
+| A98–A106 | **unmapped** | R044-F01 | per-number identity, files, commits, IDA, tests, disposition |
+| A107–A109 | status-only; no independent approval | R040-F01/R044-F01 | bounded review or explicit unsupported/merged status |
+| A110–A126 | **unmapped** | R044-F01 | per-number identity, files, commits, IDA, tests, disposition |
+| A127 | approved with limits | R039 | only reviewed parser/consult-gate surface |
+| A128–A130 | **unmapped unless a row is added** | R038-F01 | explicit identity/disposition |
+| A131–A140 | bounded, mixed | R041 | close A131/A134/A138 identity; link A137 to R012; preserve A140 raw artifact gap |
+
+## Cross-cutting audit debt
+
+| Item | State | Owner/evidence | Required proof |
+|---|---|---|---|
+| A55 inventory | open | R036-F01 | merge/unsupported/omitted disposition |
+| Portability | open | R034-F01 | target-by-target reproducible commands/logs |
+| W4 B0 benchmark | open | R037-F01 | raw samples and direct baseline; no PacketTunnel parity claim from loopback |
+| Later package inventory | open | R038-F01/R044-F01 | A95–A140 identity/disposition table |
+| A131/A134/A138 boundaries | open | R041-F01 | package identity and review scope |
+| Late commits | open | R042-F01/R044-F02 | all 156 commits mapped to scope/review |
+| Performance fidelity | limited only | R043 | static/IDA shape accepted; CPU/RSS/throughput/latency still unproved |
+| PacketTunnel performance parity | **unproven** | W4 | same-harness raw comparison or explicit unavailable limitation |
+| Small footprint | **unproven** | W4 | release size, stripped/unstripped, LTO/panic/CRT evidence |
+| Tailscale real data plane | **unimplemented/unsupported** | R013-F01 | control plane, map, UDP4/UDP6, MagicDNS/exit-node evidence |
+
+## Late-commit audit queue
+
+The source list is `core/artifacts/late_commit_inventory.txt` (156 non-merge commits, 2026-09-30 through 2026-10-02). Every commit must receive a row in a future mapping artifact, even if grouped under a stated invariant.
+
+Priority groups:
+
+- [ ] `ef6688c3` response-pump fast path: source diff, IDA `DLWProxyStream`, copy/allocation evidence, focused tests, review ID.
+- [ ] `92de6eee` TCP_NODELAY removal: source diff, IDA socket-option evidence, latency/throughput limitation, review ID.
+- [ ] `2ca2c49d` remote read `-1`: deadline/EOF semantics, IDA evidence, focused tests, review ID.
+- [ ] `c1f912af` relay/B0 harness: benchmark methodology and artifact quality, separate from functional approval.
+- [ ] `d0fc3f51` whole-flow kill: teardown ownership, race/deadlock tests, IDA evidence, review ID.
+- [ ] `aae684de` backend-close wakeup: duplicated pump/socket lifecycle, focused tests, IDA evidence, review ID.
+- [ ] Map all remaining commits from `late_commit_inventory.txt` to package or cross-cutting scope.
+
+## Per-review record template
+
+```text
+review_id:
+task_id:
+reviewed_head:
+candidate_head:
+source_fingerprint:
+decision:
+checklist items completed:
+items intentionally deferred:
+commands and exit codes:
+PacketTunnel/IDA anchors:
+artifacts:
+open findings:
+next action:
+```
+
+Last updated: R044, 2026-10-03. Current reviewed HEAD: `32a30547a653f4596542b7de1772191c79a53686`. Current source fingerprint: `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
