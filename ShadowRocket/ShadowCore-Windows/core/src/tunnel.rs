@@ -642,11 +642,12 @@ impl<D: TunDevice> Tunnel<D> {
     /// with what the client was told.
     ///
     /// Two pool addresses are decided before the lookup. TCP to the black hole is
-    /// `rejectTCPPacket4:` at the demux - refused outright. TCP to the gateway is the
-    /// control channel, the stream the original marks with flag 0x400: that protocol is
-    /// not implemented, so it is refused rather than dialled as if it were a host. The
-    /// DNS address is a UDP-only hijack - TCP to it is just another unnamed pool member
-    /// and dies in the same lookup.
+    /// `rejectTCPPacket4:` at the demux - refused outright. TCP to the gateway
+    /// address is `acceptTcp:`'s `0x400` compare on plain v4 only: it becomes
+    /// the proxy-intercept stream (`is_intercept` wins before this lookup), so
+    /// this arm only sees a v4-mapped v6 tail - refused, as is the pool member
+    /// with no name behind it. The DNS address is a UDP-only hijack - TCP to it
+    /// is just another unnamed pool member and dies in the same lookup.
     /// The outbound decision for a destination: the target to dial and which
     /// backend carries it.
     ///
@@ -659,11 +660,12 @@ impl<D: TunDevice> Tunnel<D> {
     /// with what the client was told.
     ///
     /// Two pool addresses are decided before the lookup. TCP to the black hole is
-    /// `rejectTCPPacket4:` at the demux - refused outright. TCP to the gateway is the
-    /// control channel, the stream the original marks with flag 0x400: that protocol is
-    /// not implemented, so it is refused rather than dialled as if it were a host. The
-    /// DNS address is a UDP-only hijack - TCP to it is just another unnamed pool member
-    /// and dies in the same lookup.
+    /// `rejectTCPPacket4:` at the demux - refused outright. TCP to the gateway
+    /// address is `acceptTcp:`'s `0x400` compare on plain v4 only: it becomes
+    /// the proxy-intercept stream (`is_intercept` wins before this lookup), so
+    /// this arm only sees a v4-mapped v6 tail - refused, as is the pool member
+    /// with no name behind it. The DNS address is a UDP-only hijack - TCP to it
+    /// is just another unnamed pool member and dies in the same lookup.
     ///
     /// What survives the pool check is then matched the way
     /// `routingRuleOfDomain:ip:port:` matches it: the recovered name is the
@@ -680,7 +682,11 @@ impl<D: TunDevice> Tunnel<D> {
             Some(entry) => {
                 let pool = entry.pool();
                 match pool.derived(dst) {
-                    Some(Derived::Gateway) => Err("the control channel is not implemented yet"),
+                    // Plain-v4 base+3 is intercepted before this lookup;
+                    // reaching here means a v4-mapped v6 tail — the binary
+                    // skips its intercept check there and the member dies
+                    // in `domainOfAddress` like any other nameless slot.
+                    Some(Derived::Gateway) => Err("the gateway address is not a host"),
                     Some(Derived::BlackHole) => Err("the destination is the black-hole address"),
                     _ => {
                         if !pool.contains(dst) {

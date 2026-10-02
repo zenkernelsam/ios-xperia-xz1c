@@ -986,7 +986,9 @@ impl Entry {
         let closed = self.relay.reap(now);
         let mut packets = closed;
         for (k, f) in std::mem::take(&mut self.proxy_flows) {
-            if now - f.last_active <= self.flow_timeout {
+            // `closeIdleSockets` closes at `now - lastActive >= timeout` —
+            // the boundary idle flow is dropped, not kept.
+            if now - f.last_active < self.flow_timeout {
                 self.proxy_flows.insert(k, f);
             } else {
                 packets.push(f.packet);
@@ -2163,6 +2165,38 @@ mod tests {
         assert_eq!(replies.len(), 1);
         assert_eq!((replies[0][20], replies[0][21]), (11, 0));
         assert_eq!(&replies[0][28..48], &packet[..20]);
+    }
+
+    /// `closeIdleSockets` drops at `now - lastActive >= activeTimeout` — a
+    /// flow idle for exactly the timeout is already dead, not one tick short
+    /// of it.
+    #[test]
+    fn the_boundary_idle_flow_is_dropped() {
+        let mut e = entry();
+        let dst: Ipv4Addr = "203.0.113.11".parse().expect("an address");
+        let packet = from_client(dst, 443, b"edge");
+        let dest = Destination {
+            host: "edge.example".into(),
+            port: 443,
+            sport: 40000,
+            is_domain: true,
+            dst_ip: dst.into(),
+        };
+        e.proxy_flows.insert(
+            dest.key(),
+            ProxyFlow {
+                chan: Box::new(RecordedChan {
+                    payloads: Arc::new(Mutex::new(Vec::new())),
+                }),
+                last_active: 7,
+                packet,
+                quic_matched: false,
+            },
+        );
+
+        assert!(!e.reap_at(7 + FLOW_TIMEOUT - 1), "one tick short keeps");
+        assert!(e.reap_at(7 + FLOW_TIMEOUT), "at the timeout it closes");
+        assert!(e.proxy_flows.is_empty());
     }
 
     /// `relaySocketDidClose:` — a backend channel that ends mid-flow is closed
