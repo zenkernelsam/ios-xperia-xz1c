@@ -8,6 +8,36 @@ reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090c
 candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 reviewed_state: source stable before and after review; candidate_matches=true
 
+## R039 — A127 parser consult gate and A139 low-socket sweep
+
+review_id: R039
+task_id: A127-A139-followups
+decision: APPROVED_WITH_LIMITS
+reviewed_branch: main
+reviewed_head: 336e9e44af0591e264453a514bb99672a81fd9b0
+candidate_head: 336e9e44af0591e264453a514bb99672a81fd9b0
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during this bounded review
+
+### A127 — ordered parser events and response consult gate
+
+**IDA evidence:** `-[DLWTcpStream updateRequestInfo]` at `0x100180294` clears flags `0x2` and `0x4`, sets `0x800000`, and snapshots last URL/host/port. `-[DLWTcpStream processPipelineLocalData:]` at `0x1001810B8` gates parsing on flags `0x10`/`0x1048`, handles MITM/parser paths, forwards raw data when the pipeline gate does not apply, and only performs the pipeline continuation when the parser consumed the complete input. `-[DLWProxyStream updateRequestInfo]` at `0x100192410` clears `0x40` and `0x1000000` while snapshotting last host/URL/port.
+
+**Windows evidence:** `coordination/DEVIN_STATUS.md` records the ordered `Begin`/`Complete`/`Upgrade`/`Short` event tracker, the remote-chunk + response-complete `-4` gate, continuation `-11` behavior, raw poison latch, and parser reset. The executed command `cargo test --manifest-path .\core\Cargo.toml --bin shadowcore inbound:: -- --test-threads=1` exited 0 with **81 passed, 0 failed, 0 ignored**.
+
+**Decision:** approved for the reviewed parser/consult contracts. Limits: the test is a Windows loopback/unit suite, not a full external HTTP proxy matrix; the recorded intermittent loopback tail stall remains an environment limitation; no performance equivalence follows.
+
+### A139 — `DLWLowSocket forwardUdpPacket:domain:` fidelity sweep
+
+**IDA evidence:** `-[DLWLowSocket forwardUdpPacket:domain:]` at `0x1000255D4` retains packet and domain, captures a weak self, and calls `dispatch_async` on the socket queue. Its block `sub_1000256EC` at `0x1000256EC` loads weak self, checks `isIPv6Packet`, then calls `sendUdpPacket6:domain:` or `sendUdpPacket:domain:` inside an autorelease pool. The artifact `core/artifacts/fidelity/A139_lowsocket.md` correctly describes this as queue plumbing rather than a new wire format.
+
+**Decision:** approved with limits for this method-level fidelity claim. Limits: no Windows runtime test proves the full WireGuard/lwIP low-socket data plane; the artifact explicitly leaves feature-level gaps (Tailscale data plane, OpenConnect DTLS, MITM) open. `DLWPacketTunnelProvider` is macOS provider glue and remains outside the Windows equivalence scope.
+
+### Unresolved scope
+
+R039 does not close R038-F01. A95–A126 still require package identity/disposition, and any additional A127/A139 surfaces beyond the reviewed contracts need their own evidence. R013-F01, R034-F01, R036-F01, and R037-F01 remain open.
+
 ## R038 — package inventory ends at A94 while later work is present
 
 review_id: R038

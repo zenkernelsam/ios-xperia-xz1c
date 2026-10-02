@@ -1,73 +1,76 @@
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 1f9e27b87e3834115faa9c87ed32271fd269e1b5..a7b1b3461e1a76cbcd112c457264c8bd703f080f 100644
+index a7b1b3461e1a76cbcd112c457264c8bd703f080f..363691953ebbe798687ffc9b2a62a9399af81ecb 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -8,6 +8,30 @@ reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090c
+@@ -8,6 +8,36 @@ reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090c
  candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
  reviewed_state: source stable before and after review; candidate_matches=true
  
-+## R038 — package inventory ends at A94 while later work is present
++## R039 — A127 parser consult gate and A139 low-socket sweep
 +
-+review_id: R038
-+task_id: package-inventory
-+decision: CHANGES_REQUESTED
++review_id: R039
++task_id: A127-A139-followups
++decision: APPROVED_WITH_LIMITS
 +reviewed_branch: main
-+reviewed_head: c4196340fc179f9da696c688e8c1da033bf9a97e
-+candidate_head: c4196340fc179f9da696c688e8c1da033bf9a97e
++reviewed_head: 336e9e44af0591e264453a514bb99672a81fd9b0
++candidate_head: 336e9e44af0591e264453a514bb99672a81fd9b0
 +reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
-+reviewed_state: current main; source stable during this bounded inventory audit
++reviewed_state: current main; source stable during this bounded review
 +
-+### R038-F01 · P1 · later A-package work is outside the formal audit ledger
++### A127 — ordered parser events and response consult gate
 +
-+**Trigger:** claim that all post-R011/post-SWE-2 work has been audited while the formal package table stops at A94.
++**IDA evidence:** `-[DLWTcpStream updateRequestInfo]` at `0x100180294` clears flags `0x2` and `0x4`, sets `0x800000`, and snapshots last URL/host/port. `-[DLWTcpStream processPipelineLocalData:]` at `0x1001810B8` gates parsing on flags `0x10`/`0x1048`, handles MITM/parser paths, forwards raw data when the pipeline gate does not apply, and only performs the pipeline continuation when the parser consumed the complete input. `-[DLWProxyStream updateRequestInfo]` at `0x100192410` clears `0x40` and `0x1000000` while snapshotting last host/URL/port.
 +
-+**Evidence:** a current package-number scan found A1–A94 in `coordination/ULTIMATE_AUDIT.md`, but `coordination/DEVIN_STATUS.md` contains a later `A127 follow-up 9` implementation note (ordered parser events and the `-4` consult gate), and `core/artifacts/fidelity/A139_lowsocket.md` contains an A139 low-socket sweep. `coordination/REVIEW_FEEDBACK.md` has no dedicated review entry for A127 or A139. The same scan found no formal package headings or accountable rows for A95–A126. These are current repository facts; they do not prove that every number in the gap represents a feature, but they do prove that the inventory boundary is not documented.
++**Windows evidence:** `coordination/DEVIN_STATUS.md` records the ordered `Begin`/`Complete`/`Upgrade`/`Short` event tracker, the remote-chunk + response-complete `-4` gate, continuation `-11` behavior, raw poison latch, and parser reset. The executed command `cargo test --manifest-path .\core\Cargo.toml --bin shadowcore inbound:: -- --test-threads=1` exited 0 with **81 passed, 0 failed, 0 ignored**.
 +
-+**Impact:** the ultimate audit cannot claim complete coverage after A94. Later implementation notes may contain meaningful PacketTunnel surfaces, and an undocumented A95–A126 gap makes it impossible to distinguish reviewed packages, merged packages, intentionally skipped packages, and unreviewed work. A127/A139 functionality must not inherit approval from the A1–A94 reviews.
++**Decision:** approved for the reviewed parser/consult contracts. Limits: the test is a Windows loopback/unit suite, not a full external HTTP proxy matrix; the recorded intermittent loopback tail stall remains an environment limitation; no performance equivalence follows.
 +
-+**Required next step:** create a stable package disposition table for A95–A139. For every number, record package identity, implementation files/commit, PacketTunnel/IDA evidence, tests, and a dedicated review ID; or explicitly record merged/unsupported/number-unused with evidence. Review A127 and A139 separately against the binary before claiming approval. Preserve the existing A1–A94 decisions and do not silently extend their scope.
++### A139 — `DLWLowSocket forwardUdpPacket:domain:` fidelity sweep
 +
-+**Unverified:** the worker may have an external handover document defining numbers not committed to this repository. Until that mapping is imported or recovered, R038-F01 remains open.
++**IDA evidence:** `-[DLWLowSocket forwardUdpPacket:domain:]` at `0x1000255D4` retains packet and domain, captures a weak self, and calls `dispatch_async` on the socket queue. Its block `sub_1000256EC` at `0x1000256EC` loads weak self, checks `isIPv6Packet`, then calls `sendUdpPacket6:domain:` or `sendUdpPacket:domain:` inside an autorelease pool. The artifact `core/artifacts/fidelity/A139_lowsocket.md` correctly describes this as queue plumbing rather than a new wire format.
 +
- ## R037 — W4-001 B0 performance evidence is incomplete
++**Decision:** approved with limits for this method-level fidelity claim. Limits: no Windows runtime test proves the full WireGuard/lwIP low-socket data plane; the artifact explicitly leaves feature-level gaps (Tailscale data plane, OpenConnect DTLS, MITM) open. `DLWPacketTunnelProvider` is macOS provider glue and remains outside the Windows equivalence scope.
++
++### Unresolved scope
++
++R039 does not close R038-F01. A95–A126 still require package identity/disposition, and any additional A127/A139 surfaces beyond the reviewed contracts need their own evidence. R013-F01, R034-F01, R036-F01, and R037-F01 remain open.
++
+ ## R038 — package inventory ends at A94 while later work is present
  
- review_id: R037
+ review_id: R038
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index 68bc642a37f1a3ab5fd0e81e49293007b896108b..dcb5ea066a66f2db5916f9aad3a339ff01e0a3bf 100644
+index dcb5ea066a66f2db5916f9aad3a339ff01e0a3bf..cfceed89d5f394edbe627a28dc7a6cf7950dc8ad 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -5,11 +5,11 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
+@@ -5,8 +5,8 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
  
  ## Current audit checkpoint (2026-10-02)
  
--- Current `main`: `7a60f3bdbb8e525e72d0fddd049b0f1a8bd5014b` after the R037 W4 artifact checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
--- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01).
-+- Current `main`: `c4196340fc179f9da696c688e8c1da033bf9a97e` after the R038 package-inventory checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
-+- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01), and **R038** (later package inventory, CHANGES_REQUESTED: R038-F01).
+-- Current `main`: `c4196340fc179f9da696c688e8c1da033bf9a97e` after the R038 package-inventory checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
+-- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01), and **R038** (later package inventory, CHANGES_REQUESTED: R038-F01).
++- Current `main`: `336e9e44af0591e264453a514bb99672a81fd9b0` after the R039 A127/A139 checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
++- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS), and **R036** (A55 inventory, CHANGES_REQUESTED: R036-F01), and **R037** (W4 B0 evidence, CHANGES_REQUESTED: R037-F01), and **R038** (later package inventory, CHANGES_REQUESTED: R038-F01), and **R039** (A127/A139, APPROVED_WITH_LIMITS).
  - A83 Tailscale remains **FINDING R013-F01 (P1)**; the implementation evidence is a demux/recognition path, not a real Tailscale control/data plane.
  - W4-001 remains **CHANGES_REQUESTED (R037-F01)**. A partial `core/artifacts/w4-b0/b0-run.log` exists, but no candidate has delivered the required fixed Windows matrix, seven-run raw JSON/CSV, RSS/CPU/handles/connections, hotspot evidence, or size/dependency report. Existing A44/A43e/SSR/resolver loopback numbers are component measurements and do not satisfy W4.
--- Inventory gap: **A55 has no distinct package row or formal disposition** in the current status/ledger; A89 is now recorded by R035. A55 remains open under R036-F01 until its package identity and evidence are recovered or an explicit unsupported disposition is recorded.
-+- Inventory gaps: A55 remains open under R036-F01, and the formal table stops at A94 even though A127 and A139 implementation evidence is present. R038-F01 keeps A95–A139 open until every later number has an explicit disposition and dedicated review scope.
- - The worker status still says `iteration: W3-001` and `feedback_seen: R011`, even though the auditor has reached R034. Devin must refresh the coordination state before the next candidate is accepted.
+ - Inventory gaps: A55 remains open under R036-F01, and the formal table stops at A94 even though A127 and A139 implementation evidence is present. R038-F01 keeps A95–A139 open until every later number has an explicit disposition and dedicated review scope.
+@@ -23,7 +23,7 @@ This pre-audit does not create a release decision and does not replace a fingerp
  
- The project is **not complete** against the PacketTunnel equivalence target: functional coverage is broad and many bounded packages are accepted with limits, but portability evidence is contradictory, A83 is unresolved, A55 needs disposition, and W4 performance/footprint evidence is missing.
-@@ -21,6 +21,10 @@ The first hot-path evidence requiring W4 measurement is: `core/src/cipher.rs` co
+ ### R038 package boundary note
  
- This pre-audit does not create a release decision and does not replace a fingerprinted W4 candidate.
+-The formal inventory currently ends at A94. `DEVIN_STATUS.md` contains A127 follow-up work and `core/artifacts/fidelity/A139_lowsocket.md` exists, but no dedicated Codex reviews cover A127/A139 and no disposition table accounts for A95–A126.
++The formal inventory currently ends at A94. `DEVIN_STATUS.md` contains A127 follow-up work and `core/artifacts/fidelity/A139_lowsocket.md` exists. R039 now reviews those bounded surfaces; A95–A126 still lack a disposition table and dedicated reviews.
  
-+### R038 package boundary note
-+
-+The formal inventory currently ends at A94. `DEVIN_STATUS.md` contains A127 follow-up work and `core/artifacts/fidelity/A139_lowsocket.md` exists, but no dedicated Codex reviews cover A127/A139 and no disposition table accounts for A95–A126.
-+
  ### R037 artifact note
  
- `core/artifacts/w4-b0/b0-run.log` is retained as partial component evidence. It uses warmup plus three timed runs and one aggregate process sample; it does not close W4 or establish PacketTunnel performance equivalence.
-@@ -47,6 +51,7 @@ This pre-audit does not create a release decision and does not replace a fingerp
+@@ -51,7 +51,9 @@ The formal inventory currently ends at A94. `DEVIN_STATUS.md` contains A127 foll
  | --- | --- | --- |
  | A55 | **CHANGES_REQUESTED R036 (R036-F01)** | Identify the package, document an explicit merge, or record it as unsupported/omitted with evidence. |
  | A89 | **APPROVED_WITH_LIMITS R035** | `TcpMaxReadLength.v2` cap and IDA contract verified; performance remains W4. |
-+| A95–A126, A127, A139 | **CHANGES_REQUESTED R038 (R038-F01)** | Later implementation notes exist, but package identity/disposition and dedicated reviews are missing. |
+-| A95–A126, A127, A139 | **CHANGES_REQUESTED R038 (R038-F01)** | Later implementation notes exist, but package identity/disposition and dedicated reviews are missing. |
++| A95–A126 | **CHANGES_REQUESTED R038 (R038-F01)** | Package identity/disposition and dedicated reviews are missing. |
++| A127 | **APPROVED_WITH_LIMITS R039** | Ordered parser events and response consult gate; 81 inbound tests pass. |
++| A139 | **APPROVED_WITH_LIMITS R039** | `DLWLowSocket` UDP queue dispatch method-level fidelity; full data plane remains separately limited. |
  ## Protocol/package inventory
  
  | Package/status heading | Codex status | Evidence source |
