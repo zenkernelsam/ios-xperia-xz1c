@@ -3860,3 +3860,24 @@ A137 — SECOND REAL ADMIN RUN (2026-10-02 13:32, UAC approved by user):
   the 3 subsequent relaunch attempts — the stale elevated window was
   still on screen; user should close it first). Equivalent admin-shell
   command documented for the user; `git` HEAD = 8a7b982c.
+
+A138 — THIRD REAL ADMIN RUN: **W3-ADMIN: PASS** (2026-10-02 14:29, UAC approved,
+transcript core/artifacts/W3-001/admin/run-20261002-142932.log):
+- leg1 `[tun-selftest] exit 0` — adapter created, "PASS - read 60 bytes
+  (ipv4, proto 1)": real packet read through the real ring.
+- leg2 `[wintun-roundtrip] exit 0` — `2 passed`:
+  a_real_wintun_adapter_round_trips_traffic (host->TUN ICMP read AND
+  TUN->host UDP delivered to the host socket via the solicited WFP flow)
+  + a_real_wintun_adapter_installs_the_route_plan (iphlpapi
+  CreateUnicastIpAddressEntry/CreateIpForwardEntry2 landing + removal).
+- cleanup verified: zero ShadowCore adapters remain (netsh confirms).
+- Harness fix that made the pass RECORDED: Invoke-Watched now spawns via
+  System.Diagnostics.Process (df25cd95) — Start-Process -PassThru with
+  redirected stdio returns a handleless object whose ExitCode is $null
+  forever on PS5.1; both 14:22 legs had passed but scored FAIL on it.
+- UDP connreset helper propagated to every production connected UDP
+  socket (926f5687); TUN->host timeout now logs the adapter firewall
+  profile before panicking (e4f8742c).
+- W3-001 external acceptance evidence complete: ABI, loader, lifecycle,
+  real bidirectional traffic, native route/address install+removal, safe
+  cleanup — all verified on real hardware under real elevation.
