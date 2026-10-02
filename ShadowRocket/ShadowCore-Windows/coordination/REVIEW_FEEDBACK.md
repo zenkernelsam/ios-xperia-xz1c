@@ -8,6 +8,34 @@ reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090c
 candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 reviewed_state: source stable before and after review; candidate_matches=true
 
+## R041 — A131–A140 late fidelity and interop evidence
+
+review_id: R041
+task_id: A131-A140
+decision: CHANGES_REQUESTED
+reviewed_branch: main
+reviewed_head: 8f6a356becdcba32292bc78daddf20b63650f06d
+candidate_head: 8f6a356becdcba32292bc78daddf20b63650f06d
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during this bounded ledger review
+
+### Bounded conclusions
+
+- **A132 — APPROVED_WITH_LIMITS:** Devin's recorded evidence identifies PacketTunnel KCP anchors `+[DLWKcpConfig configWithDictionary:]` (`0x1003F3878`), `-[DLWKcpSession kcpInput:length:]` (`0x10016F40C`), `kcpUpdate` (`0x10016F0B0`), and the FEC group semantics. The status records 5 FEC regressions and `kcptun` 17/17 green after fixing group consumption, 30-second sweep gating, asymmetric paws behavior, direct/recovered length handling, and empty-default parsing. This is accepted as a bounded KCP/FEC fidelity review; no general performance approval follows.
+- **A133 — APPROVED_WITH_LIMITS:** scheduler leeway and UoT/stream teardown behavior are documented as non-wire/lifecycle contracts, with the status recording no divergence. The dead `removeAnyStreams` selector must not be treated as a required Windows feature.
+- **A135/A136 — APPROVED_WITH_LIMITS:** status records 17/17 sing-box TCP/UDP cells, then identifies the H3 DATAGRAM setting as the real hy2 UDP failure and records the fix plus 10/10 serial and 8/8 parallel clean rounds. This is independent interop evidence for the exercised cells, not PacketTunnel performance proof.
+- **A139 — already covered by R039:** Snell live-IDA method-level review and A139 low-socket review are not silently duplicated here.
+- **A140 — APPROVED_WITH_LIMITS:** status records a 28/28 ignored-test interop matrix and rechecks the W3 harness. The matrix is useful evidence but contains no per-cell raw artifact in the current audit package and overlaps W3/R012 for the admin portion.
+
+### R041-F01 · P1 · A131/A134/A137/A138 and package boundary are not independently dispositioned
+
+**Evidence:** reachable history contains an A131 Sudoku lifecycle/B0 record, A134 full-class cross-check, A137 second-admin-run status, and later A139/A140 notes, but the formal package table and review feedback do not give A131, A134, A137, or A138 separate package decisions. A137's administrator material is already within the R012 W3 decision and should be linked rather than counted as a new protocol approval. A131/A134/A138 need explicit identity, source locations, PacketTunnel anchors, tests, and either a dedicated review or an explicit “process/status only” disposition.
+
+**Required next step:** add a stable A131–A140 disposition table that separates protocol behavior from harness/status work, links A137 to R012, identifies whether A138 exists, and stores the raw 28-cell matrix if A140 is intended as an acceptance artifact. Do not extend the bounded A132/A133/A135/A136 conclusions to unlisted package numbers.
+
+**Limits:** the A132/A133/A135/A136/A140 conclusions above rely partly on committed `DEVIN_STATUS.md` transcripts; they are not a substitute for rerunning every historical command under the current toolchain.
+
 ## R040 — A95 certificate identity/pinning and A96 ShadowTLS
 
 review_id: R040
