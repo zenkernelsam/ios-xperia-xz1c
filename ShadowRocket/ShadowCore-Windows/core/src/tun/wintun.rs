@@ -987,7 +987,25 @@ pub(crate) mod tests {
         let pkt = udp_probe([10, 99, 0, 2], [10, 99, 0, 1], 40000, port, 1, payload);
         dev.send(&pkt).unwrap();
         let mut buf = [0u8; 64];
-        let n = listener.recv(&mut buf).expect("TUN->host delivery");
+        let n =
+            match listener.recv(&mut buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    // Diagnostics over speculation: which profile the adapter is
+                    // on decides whether the flow exemption even applies.
+                    if let Ok(o) = Command::new("powershell")
+                    .args([
+                        "-NoProfile",
+                        "-Command",
+                        "(Get-NetConnectionProfile -InterfaceAlias ShadowCore7).NetworkCategory",
+                    ])
+                    .output()
+                {
+                    eprintln!("adapter profile: {}", String::from_utf8_lossy(&o.stdout).trim());
+                }
+                    panic!("TUN->host delivery: {e}");
+                }
+            };
         assert_eq!(&buf[..n], payload);
 
         // Multi-packet burst: 16 datagrams TUN->host all arrive. Each carries
