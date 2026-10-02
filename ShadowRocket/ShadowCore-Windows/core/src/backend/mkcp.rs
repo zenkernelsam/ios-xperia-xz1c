@@ -856,11 +856,18 @@ struct Conn {
     rw: RecvWorker,
     mss: usize,
     /// Reassembled in-order stream bytes the consumer has not read yet —
-    /// the `didReadData` push lands here. `rx_credit` is `bytesAvailable`
-    /// ported: the read buffer in bytes, and the recv pump stalls when it
-    /// is empty (the binary's `suspendSource`).
+    /// the `didReadData` push lands here; the delegate drains at its own
+    /// pace, there is no buffer bound.
     rx: VecDeque<u8>,
-    rx_credit: usize,
+    /// `buffer`'s persisted length — a carried tail grows it by 2048
+    /// (`increaseLengthBy:`), a clean drain resets it to 2048
+    /// (`setLength:`), so the first recv of a pass advertises that much
+    /// space while `v8` (the carry offset) is local and resets to zero.
+    scratch_cap: usize,
+    /// `suspended` — set when `open:` fails mid-drain: `doReadSegments`
+    /// leaves without `resumeSource`, and nothing else resumes, so the
+    /// receive side is deaf from then on.
+    recv_dead: bool,
     dead: Option<String>,
 }
 
@@ -1389,65 +1396,105 @@ impl Conn {
         Ok(())
     }
 
-    /// `doReadSegments` — drain the socket; each datagram is de-obfs'd,
-    /// `open`ed, split into segments, conv-filtered and dispatched. The
-    /// `bytesAvailable` credit gates how much lands in `rx`.
-    fn pump(&mut self) -> io::Result<()> {
-        let mut buf = [0u8; 4096];
+    /// `doReadSegments` — one drain pass over the socket.
+    ///
+    /// The persistent scratch `buffer` keeps its *length* across passes
+    /// (`scratch_cap`): an unparsable tail grows it by 2048
+    /// (`increaseLengthBy:`) and a fully-consumed pass resets it to 2048.
+    /// Each recv offers `buffer.length - v8` bytes of space and writes at
+    /// offset `v8`; `setLength: n` then exposes only the first `n` bytes —
+    /// when a tail is carried, that clips up to `v8` bytes off the fresh
+    /// datagram's tail (or hides it entirely when `n <= v8`) — a quirk
+    /// kept verbatim. The visible buffer re-runs the obfs strip and
+    /// `open:` — under a real crypt the carried plaintext is re-decoded
+    /// into noise, again matching the binary, whose carry path mangling
+    /// is kept rather than repaired.
+    ///
+    /// The drain ends on `recv <= 0` (EAGAIN → the source resumes), on
+    /// `open:` failure (no `resumeSource` runs — `recv_dead` stays set
+    /// forever), or on the `bytesAvailable` estimate running out; the
+    /// estimate is modeled by real reads, so we drain to EAGAIN.
+    /// `from_event` marks a poll-driven pass: an immediately-empty queue
+    /// is the `bytesAvailable == 0` arm — `closeWithError: "mkcp receive
+    /// eof"`.
+    fn pump(&mut self, from_event: bool) -> io::Result<()> {
+        if self.recv_dead {
+            return Ok(());
+        }
+        if self.scratch_cap <= 0x7FF {
+            self.scratch_cap = 2048;
+        }
+        let mut carry = Vec::new(); // `v8` = carry.len()
+        let mut first = true;
         loop {
-            let n = match self.udp.recv(&mut buf) {
+            let space = self.scratch_cap - carry.len();
+            let mut raw = vec![0u8; space];
+            let n = match self.udp.recv(&mut raw) {
                 Ok(n) => n,
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if first && from_event {
+                        self.close_error("mkcp receive eof");
+                    }
+                    break;
+                }
                 Err(e) => {
                     self.close_error(&format!("mkcp recv data: {e}"));
                     break;
                 }
             };
-            // `recv <= 0` ends the binary's drain loop — a zero-length
-            // datagram still decrements nothing and stops the walk.
+            first = false;
+            // `recv <= 0` ends the drain — a zero-length datagram stops
+            // the walk the same way.
             if n == 0 {
                 break;
             }
-            // `bytesAvailable` — the credit decrements per arrived datagram
-            // and clamps at 0, which suspends the drain loop (queued
-            // datagrams wait for a consumer-read refill). The datagram is
-            // always processed — `doReadSegments` recv's first, then the
-            // `bytesAvailable == 0` check stops the loop *after* handling it.
-            let exhausted = self.rx_credit <= n;
-            self.rx_credit = self.rx_credit.saturating_sub(n);
-            let mut dgram = buf[..n].to_vec();
-            // `unserialize:` — strip the obfs prefix.
-            let mut body = None;
+            // `setLength: n` — the visible region is the carried head
+            // plus the fresh bytes, clipped to `n`: for `n <= v8` the
+            // whole datagram is invisible, for `n > v8` its last `v8`
+            // bytes are clipped.
+            let mut vis = Vec::with_capacity(n);
+            let keep = carry.len().min(n);
+            vis.extend_from_slice(&carry[..keep]);
+            vis.extend_from_slice(&raw[..n - keep]);
+            self.scratch_cap = n;
+            // `unserialize:` — strip the obfs prefix off the front of the
+            // *visible* buffer (of a carried head under obfs — verbatim).
             if let Some(o) = &self.obfs {
                 let sz = o.size();
-                if dgram.len() > sz {
-                    dgram.drain(..sz);
-                    body = self.crypt.open(&dgram);
-                }
-            } else {
-                body = self.crypt.open(&dgram);
-            }
-            if let Some(body) = body {
-                // Concat walk — `byteSize` steps until the buffer drains.
-                let mut segs = Vec::new();
-                let mut rest = body.as_slice();
-                while !rest.is_empty() {
-                    match parse_seg(rest) {
-                        Some((conv, seg, sz)) => {
-                            if conv == self.conv {
-                                segs.push(seg);
-                            }
-                            rest = &rest[sz..];
-                        }
-                        None => break,
-                    }
-                }
-                if !segs.is_empty() {
-                    self.input_segments(segs)?;
+                if vis.len() > sz {
+                    vis.drain(..sz);
                 }
             }
-            if exhausted {
+            let Some(body) = self.crypt.open(&vis) else {
+                // `open:` failure exits without `resumeSource` — the
+                // source stays suspended, no further passes read.
+                self.recv_dead = true;
                 break;
+            };
+            // Concat walk — `byteSize` steps until the buffer drains; a
+            // `segmentWithData:` nil carries the remaining tail.
+            let mut segs = Vec::new();
+            let mut rest = body.as_slice();
+            while !rest.is_empty() {
+                match parse_seg(rest) {
+                    Some((conv, seg, sz)) => {
+                        if conv == self.conv {
+                            segs.push(seg);
+                        }
+                        rest = &rest[sz..];
+                    }
+                    None => break,
+                }
+            }
+            carry.clear();
+            carry.extend_from_slice(rest);
+            self.scratch_cap = if carry.is_empty() {
+                2048
+            } else {
+                carry.len() + 2048
+            };
+            if !segs.is_empty() {
+                self.input_segments(segs)?;
             }
         }
         Ok(())
@@ -1516,18 +1563,20 @@ pub(crate) fn connect(addr: std::net::SocketAddr, cfg: Cfg) -> io::Result<Mkcp> 
         },
         mss,
         rx: VecDeque::new(),
-        rx_credit: cfg.read_buf as usize,
+        scratch_cap: 0,
+        recv_dead: false,
         dead: None,
         cfg,
         crypt,
         obfs,
     }));
 
-    // `setupDataTimer` + the read source in one loop: the binary's source
-    // refires per queued datagram (credit-exhaustion only throttles the
-    // drain, `resumeSource` re-arms it), so the tick parks on the socket
-    // with the tti as its timeout — inbound wakes immediately, the cadence
-    // still drives `doFlush`.
+    // `setupDataTimer` + the read source in one loop: the binary's read
+    // source is a GCD dispatch source — it fires when the socket queue is
+    // nonempty (`bytesAvailable = dispatch_source_get_data`, a 0 estimate
+    // is the eof arm), while the tti timer source only runs `doFlush:`.
+    // The tick parks on the socket with the tti as its timeout: an event
+    // wake runs `doReadSegments`, the timeout runs `doFlush`.
     let tti = {
         let c = inner.lock().expect("mkcp conn");
         c.cfg.tti
@@ -1551,7 +1600,9 @@ pub(crate) fn connect(addr: std::net::SocketAddr, cfg: Cfg) -> io::Result<Mkcp> 
                 if c.state == 6 {
                     break;
                 }
-                let _ = c.pump();
+                if fds[0].revents != 0 {
+                    let _ = c.pump(true);
+                }
                 if now >= next {
                     next = now + tti_d;
                     let _ = c.do_flush();
@@ -1580,7 +1631,7 @@ pub(crate) struct MkcpStream {
 impl Read for MkcpStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut c = self.inner.lock().expect("mkcp conn");
-        c.pump()?;
+        c.pump(false)?;
         if let Some(e) = &c.dead {
             let e = e.clone();
             if c.rx.is_empty() {
@@ -1599,8 +1650,6 @@ impl Read for MkcpStream {
         for b in buf.iter_mut().take(n) {
             *b = c.rx.pop_front().unwrap();
         }
-        // Consumer drain refills the `bytesAvailable` credit.
-        c.rx_credit = (c.rx_credit + n).min(c.cfg.read_buf as usize);
         Ok(n)
     }
 }
@@ -1717,7 +1766,8 @@ mod tests {
             },
             mss: cfg.mtu as usize - 6 - 18,
             rx: VecDeque::new(),
-            rx_credit: cfg.read_buf as usize,
+            scratch_cap: 0,
+            recv_dead: false,
             dead: None,
             crypt: Crypt::Plain,
             obfs: None,
@@ -1743,11 +1793,11 @@ mod tests {
     fn loopback_reliable_stream() {
         let (mut a, mut b) = pair();
         a.write_data(b"hello kcp", 0).unwrap();
-        b.pump().unwrap();
+        b.pump(false).unwrap();
         assert_eq!(b.rx.iter().copied().collect::<Vec<u8>>(), b"hello kcp");
         // B acks on its flush tick; A's window must empty.
         b.recv_flush(b.elapsed()).unwrap();
-        a.pump().unwrap();
+        a.pump(false).unwrap();
         assert!(a.sw.win.q.is_empty(), "una should clear the sent segment");
         assert_eq!(a.sw.first_unack, 1);
         assert_eq!(b.rw.next, 1);
@@ -1760,10 +1810,10 @@ mod tests {
     fn ack_emitted_fields_are_stamped() {
         let (mut a, mut b) = pair();
         a.write_data(b"hi", 0).unwrap();
-        b.pump().unwrap();
+        b.pump(false).unwrap();
         assert_eq!(b.rw.next, 1);
         b.recv_flush(b.elapsed()).unwrap();
-        a.pump().unwrap();
+        a.pump(false).unwrap();
         assert_eq!(a.sw.remote_next, b.rw.win_size + 1);
         assert!(a.sw.win.q.is_empty(), "recv_next=1 clears sn=0 too");
     }
@@ -1777,8 +1827,8 @@ mod tests {
         a.write_data(b"123", 0).unwrap();
         // B receives twice (duplicate datagram path is exercised by pumping
         // the same socket data once — the second pump is a no-op).
-        b.pump().unwrap();
-        b.pump().unwrap();
+        b.pump(false).unwrap();
+        b.pump(false).unwrap();
         assert_eq!(b.rx.iter().copied().collect::<Vec<u8>>(), b"xyz123");
         assert_eq!(b.rw.next, 2);
     }
@@ -1796,7 +1846,7 @@ mod tests {
             opt: 0,
         }))
         .unwrap();
-        b.pump().unwrap();
+        b.pump(false).unwrap();
         assert!(b.dead.is_some());
     }
 
@@ -1811,7 +1861,7 @@ mod tests {
         b.since = Instant::now() - Duration::from_secs(4);
         a.rt.rto = 250;
         a.ping(3).unwrap();
-        b.pump().unwrap();
+        b.pump(false).unwrap();
         assert_eq!(b.rt.rto, 250);
     }
 
@@ -1937,7 +1987,7 @@ mod tests {
         a.write_data(b"1", 0).unwrap();
         a.write_data(b"2", 0).unwrap();
         a.write_data(b"3", 0).unwrap();
-        b.pump().unwrap();
+        b.pump(false).unwrap();
         assert_eq!(b.rw.acks.nums.len(), 3);
         // Flush with all due (entry next_flush starts at now+tti; age B).
         b.since = Instant::now() - Duration::from_secs(60);
@@ -1945,7 +1995,7 @@ mod tests {
         b.recv_flush(now).unwrap();
         assert_eq!(b.rw.acks.nums.len(), 3, "non-due entries pad, none drop");
         // A processed the acks → its window is empty.
-        a.pump().unwrap();
+        a.pump(false).unwrap();
         assert!(a.sw.win.q.is_empty());
         // Full send window refuses writes once `len > win_size`.
         a.sw.win_size = 2;
@@ -2036,11 +2086,8 @@ mod tests {
                     );
                 }
                 // The raw peer has no consumer `read` draining `rx` on a
-                // schedule — hold the recv credit open like a consumer that
-                // drains continuously (matches the binary's refire-per-
-                // datagram semantics under credit exhaustion).
-                c.rx_credit = c.cfg.read_buf as usize;
-                let _ = c.pump();
+                // schedule — pull the datagrams in directly.
+                let _ = c.pump(false);
                 if c.rx.is_empty() {
                     spins += 1;
                     std::thread::sleep(Duration::from_millis(2));
@@ -2049,9 +2096,6 @@ mod tests {
                 }
                 let chunk: Vec<u8> = c.rx.iter().copied().collect();
                 c.rx.clear();
-                // The drain refills `bytesAvailable` like `MkcpStream::read`
-                // — without it `pump` suspends at zero credit.
-                c.rx_credit = (c.rx_credit + chunk.len()).min(c.cfg.read_buf as usize);
                 echoed += chunk.len();
                 // A full send window refuses mid-chunk — `write_data`
                 // returns the committed prefix, so only the tail retries
@@ -2061,7 +2105,7 @@ mod tests {
                     match c.write_data(&chunk[sent..], 0) {
                         Ok(n) => sent += n,
                         Err(_) => {
-                            let _ = c.pump();
+                            let _ = c.pump(false);
                             let _ = c.do_flush();
                             std::thread::sleep(Duration::from_millis(1));
                         }
@@ -2167,9 +2211,37 @@ mod tests {
     fn garbage_input_ignored() {
         let (a, mut b) = pair();
         a.udp.send(b"\xff\xfe\xfd not mkcp").unwrap();
-        b.pump().unwrap();
+        b.pump(false).unwrap();
         assert!(b.dead.is_none());
         assert!(b.rx.is_empty());
+    }
+
+    /// `open:` failure exits `doReadSegments` without `resumeSource` —
+    /// the source stays suspended, so a valid datagram arriving after
+    /// the garbage is never read.
+    #[test]
+    fn open_failure_deafens_the_socket() {
+        let (mut a, mut b) = pair();
+        a.udp.send(b"\xff\xfe\xfd not mkcp").unwrap();
+        b.pump(false).unwrap();
+        assert!(b.recv_dead);
+        a.write_data(b"still unheard", 0).unwrap();
+        b.pump(false).unwrap();
+        b.pump(true).unwrap();
+        assert!(b.rx.is_empty());
+        assert!(b.dead.is_none());
+    }
+
+    /// A source event with `bytesAvailable == 0` is
+    /// `closeWithError: "mkcp receive eof"` — a poll-driven pass on an
+    /// empty queue closes; a consumer-driven one just drains.
+    #[test]
+    fn pollin_on_empty_queue_is_eof() {
+        let (_a, mut b) = pair();
+        b.pump(false).unwrap();
+        assert!(b.dead.is_none());
+        b.pump(true).unwrap();
+        assert_eq!(b.dead.as_deref(), Some("mkcp receive eof"));
     }
 
     fn dseg(sn: u32, ts: u32, una: u32, data: &[u8]) -> Vec<u8> {
