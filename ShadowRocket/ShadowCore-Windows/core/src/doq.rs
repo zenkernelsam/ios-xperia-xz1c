@@ -20,6 +20,12 @@
 //!     `handshakes++`; `0x40` arms `setupHTTP3` (control + QPACK enc/dec
 //!     unidirectional streams, SETTINGS `qpack_max_dtable=4096`,
 //!     `qpack_blocked=100`).
+//!   - `didReadWithCode:` -224 (NGTCP2_ERR_DRAINING) under keepAlive runs
+//!     `maybeUpgrade` — cleanup + connected + flag 0x100 so pending queries
+//!     retry in place instead of failing; the next `lookup:` clears 0x100
+//!     and rebuilds QUIC. Our synchronous socket instead marks `dead`, and
+//!     `dns_tunnel` evicts and redials once — the same retry-with-fresh-
+//!     connection outcome at pool level.
 //!   - `maybeDequeueWrite`/`doWriteData`: one `DLWDoqWritePacket` at a
 //!     time. `prefix = (flags & 0x60) == 0x20`; the packet's `readv:` emits
 //!     `[len:2BE][0x0000][dns[2..]]` — the wire DNS id is zeroed and the
