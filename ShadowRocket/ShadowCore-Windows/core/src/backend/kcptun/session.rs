@@ -377,18 +377,19 @@ impl Inner {
         if self.fec_dec.is_some() {
             // a FEC packet: feed the decoder; recovered bodies = `[len‖kcp]`.
             let recovered = self.fec_dec.as_mut().unwrap().input(body, now64);
-            // data-type packets also carry their own kcp payload.
+            // data-type packets also carry their own kcp payload. The binary
+            // feeds the whole body remainder (`bodyLen-2` bytes from `body+2`)
+            // to `kcpInput` without consulting the len field.
             if body.len() >= FEC_HEADER_SIZE_PLUS2 {
                 let flag = u16::from_le_bytes(body[4..6].try_into().unwrap());
                 if flag == super::fec::FEC_TYPE_DATA {
-                    let l = u16::from_le_bytes(body[6..8].try_into().unwrap()) as usize;
-                    if l >= 2 && body.len() >= FEC_HEADER_SIZE_PLUS2 + l - 2 {
-                        let _ = self.kcp.input(&body[8..6 + l]);
-                    }
+                    let _ = self.kcp.input(&body[FEC_HEADER_SIZE_PLUS2..]);
                 }
             }
+            // recovered bodies: the binary gates on `bodyLen >= 3`,
+            // `lenField >= 2`, `bodyLen >= lenField`, then feeds `len-2`.
             for b in recovered {
-                if b.len() >= 2 {
+                if b.len() >= 3 {
                     let l = u16::from_le_bytes(b[0..2].try_into().unwrap()) as usize;
                     if l >= 2 && b.len() >= l {
                         let _ = self.kcp.input(&b[2..l]);
