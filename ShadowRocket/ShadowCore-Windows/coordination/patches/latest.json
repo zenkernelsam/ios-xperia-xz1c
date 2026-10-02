@@ -1,8 +1,8 @@
 {
-  "created_at": "20261002T174221.799175Z",
-  "base_commit": "f4512e974b0d625b32e3023fed2b90476d690383",
-  "windows_digest": "7c5b8942268172fcc6ada9ffa5c61d875f8437c28de917715f31147daa2090ea",
-  "patch_sha256": "d4058ec92b525548e025111e4c85cc11b63d867795e21ea480259f1cff3019e9",
+  "created_at": "20261002T174444.348300Z",
+  "base_commit": "73e59602d0f3f417e1900a54a7e26cae62140849",
+  "windows_digest": "c4b12bc3d677eb04ac83b5097595e57523e0191d05f35f517bbe87f666ad4f26",
+  "patch_sha256": "75ee756a34d53275b6984bacd2d74ea96acb360997c7044ed1995cf7d762cf4b",
   "file_hashes": {
     "ShadowRocket/ShadowCore-Windows/.gitignore": "c6acfcc41b423354cdc191889a3eada6e624a88972b6f5e9439a940cd4656402",
     "ShadowRocket/ShadowCore-Windows/AGENTS.md": "c1379673458c0e6de7ff8734a4774debe4f6d669931101484e8758ad46783df1",
@@ -15,7 +15,7 @@
     "ShadowRocket/ShadowCore-Windows/START_DEVIN.md": "2a0291f6bae29283f29e708804a53992fd78b784c571bdcb19239b4595875b07",
     "ShadowRocket/ShadowCore-Windows/SUPER_HANDOVER.md": "fadff54af8d22d85ddaf022c6d20921861a787133053e248bc134b58c433593e",
     "ShadowRocket/ShadowCore-Windows/cmd/shadowcore/main.go": "e72a842e7511733455722e670ef8b3dfc84afd42bccd2f39c7c68d8e9fd61f44",
-    "ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md": "0747a2be450909a2fbb021e3fbec0153f73bd1481fa1bb298d894e984e9db7bf",
+    "ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md": "5c2e7ad5ea40c98648c0a28012afef8757d099bf3dc7243e632a04fab1fee76e",
     "ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md": "d6a3c9712f4579c2880af4a1acb62db1aed4f4e0b665dc342f859041a26822e8",
     "ShadowRocket/ShadowCore-Windows/coordination/DEVIN_TASK.md": "e1a670dac7e5440dccdcd31d6a168cf9f028f9258c59e774889e8abf6f3a065f",
     "ShadowRocket/ShadowCore-Windows/coordination/MIGRATION_NOTES.md": "b4ee85caeb48f4fc598604079771ae5d9774a504c2ed399ff128a3eac6f4b75e",

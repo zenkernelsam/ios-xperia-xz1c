@@ -1,18 +1,14 @@
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-index 2dd42e869b5fc82272b4889366104d44dd20d099..160f8df602cd88454de02201f40e8c8d0dd22334 100644
+index 160f8df602cd88454de02201f40e8c8d0dd22334..d3045e86b6a3143cdfa2991ea63b92502d251296 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-@@ -76,7 +76,7 @@ Priority groups:
- - [~] `2ca2c49d` remote read `-1`: source + IDA `readRemoteData`/backpressure evidence captured in `core/artifacts/2ca2c49d_remote_read_audit.md`; focused tests and formal review ID still pending.
- - [~] `c1f912af` relay/B0 harness: `core/artifacts/c1f912af_b0_audit.md` confirms warmup+3 only, no direct baseline/raw JSON/CSV/full matrix/per-cell resources; W4 evidence remains open under R037-F01.
- - [~] `d0fc3f51` whole-flow kill: IDA/source evidence captured in `core/artifacts/d0fc3f51_whole_flow_kill_audit.md`; `QuicStream`/`VisionStream` kill forwarding is a potential P1 pending focused tests and formal review.
--- [ ] `aae684de` backend-close wakeup: duplicated pump/socket lifecycle, focused tests, IDA evidence, review ID.
-+- [~] `aae684de` backend-close wakeup: source + IDA ownership/close evidence captured in `core/artifacts/aae684de_backend_close_wakeup_audit.md`; wrapper kill coverage, failure tests and formal review ID still pending.
- - [ ] Map all remaining commits from `late_commit_inventory.txt` to package or cross-cutting scope.
+@@ -97,7 +97,8 @@ open findings:
+ next action:
+ ```
  
- ## Per-review record template
-@@ -104,3 +104,4 @@ Last updated: R044 inventory expansion, 2026-10-02. Current reviewed HEAD: `32a3
- 
- 
- 
+-Last updated: R044 inventory expansion, 2026-10-02. Current reviewed HEAD: `32a30547a653f4596542b7de1772191c79a53686`. Current source fingerprint: `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
++Last updated: R044 inventory expansion, 2026-10-02. Current reviewed HEAD: `73e59602d0f3f417e1900a54a7e26cae62140849`. Current source fingerprint: `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
 +
+ 
+ 
+ 
