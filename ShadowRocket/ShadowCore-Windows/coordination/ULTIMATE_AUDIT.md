@@ -26,21 +26,21 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
 |    A67 自主包 — `icmp-auto-reply` 默认回包 + `use-local-host-item-for-proxy` + parseGeneral 全审计收尾 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    A44 自主包 — `DLWHTTP3Session` 全克隆（HTTP/3 QUIC CONNECT + TrustTunnel3） | **APPROVED R014** | coordination/REVIEW_FEEDBACK.md#R014
 |    A37+ 自主包 — 命名错误串全量复审（跨后端 `closeWithReason`/`failWithReason` 词汇表 vs 语料逐站点核对） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A43e 自主包 — XHTTP 三方言性能测量腿 + 量具暴露的四项真传输缺陷修复 | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A43d 自主包 — XHTTP 命名错误串全量对齐（`closeWithReason` 词汇表逐站点克隆 + `<%@>`=server.uuid 插值 + sendmsg/cert/read_pkt 错误阶梯） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A43c 自主包 — XHTTP h3 方言（`DLWXHTTP3Socket` 全克隆 + 四条真 QUIC/H3 loopback 互通腿） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A43b 自主包 — XHTTP h2 方言（`DLWXHTTP2Socket` 全克隆 + 三模式真 TLS+h2 loopback 实证） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A43 自主包 — XHTTP h1 方言（`DLWXHTTPSession` + `DLWXHTTP1Socket` 全克隆 + VMess/VLESS `obfs=xhttp` 路由接通） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A42 自主包 — VMess/VLESS `obfs=h2|grpc`（`DLWHTTP2Session` 多流会话引擎克隆 + Go 独立 peer 五腿实证） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A41 自主包 — 命名错误串全量对齐（`closeWithReason`/`failWithReason` 词汇表逐后端克隆） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A40 自主包 — VMess `obfs=quic`（isSingleQuic socket type 4：QUIC 传输 + 强制 none 安全 + SHAKE 掩码关闭，quic-go 独立 peer 腿绿） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A39 自主包 — Snell `DLWSnellSession` 全克隆 + 记录帧会话 peer（独立互通六腿全绿） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A39b 收尾 — Snell 会话生命周期边界回归（`tcpSocketDidDisconnect` 语义定案） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A38 自主包 — mux 路由谓词全克隆 + mux.cool 保真修订（`setServer:`/`sessionClass`/`supportsMux` 逐位移植） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A37 自主包 — 通用 mux 层之 VMess/VLESS mux.cool 方言克隆（`supportsMux`→`DLWMuxSocket`→`DLWV2raySession`） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A36 自主包 — Snell `obfs=quic` 真 QUIC 传输克隆（`isSingleQuic`→`DLWQuicSocket` 单流通道） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A35 自主包 — Snell `usesQUICProxy` UDP 通道克隆（udp=2 QUIC 代理：首包密封绑定 + 后续裸 UDP 直通） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-|    A34 自主包 — VMess 安全矩阵全克隆（aes-128-gcm / chacha20-poly1305 / none / zero + SHAKE128 长度掩码 + 尾随随机垫） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+|    A43e 自主包 — XHTTP 三方言性能测量腿 + 量具暴露的四项真传输缺陷修复 | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
+|    A43d 自主包 — XHTTP 命名错误串全量对齐（`closeWithReason` 词汇表逐站点克隆 + `<%@>`=server.uuid 插值 + sendmsg/cert/read_pkt 错误阶梯） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
+|    A43c 自主包 — XHTTP h3 方言（`DLWXHTTP3Socket` 全克隆 + 四条真 QUIC/H3 loopback 互通腿） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
+|    A43b 自主包 — XHTTP h2 方言（`DLWXHTTP2Socket` 全克隆 + 三模式真 TLS+h2 loopback 实证） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
+|    A43 自主包 — XHTTP h1 方言（`DLWXHTTPSession` + `DLWXHTTP1Socket` 全克隆 + VMess/VLESS `obfs=xhttp` 路由接通） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
+|    A42 自主包 — VMess/VLESS `obfs=h2|grpc`（`DLWHTTP2Session` 多流会话引擎克隆 + Go 独立 peer 五腿实证） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
+|    A41 自主包 — 命名错误串全量对齐（`closeWithReason`/`failWithReason` 词汇表逐后端克隆） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
+|    A40 自主包 — VMess `obfs=quic`（isSingleQuic socket type 4：QUIC 传输 + 强制 none 安全 + SHAKE 掩码关闭，quic-go 独立 peer 腿绿） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
+|    A39 自主包 — Snell `DLWSnellSession` 全克隆 + 记录帧会话 peer（独立互通六腿全绿） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
+|    A39b 收尾 — Snell 会话生命周期边界回归（`tcpSocketDidDisconnect` 语义定案） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
+|    A38 自主包 — mux 路由谓词全克隆 + mux.cool 保真修订（`setServer:`/`sessionClass`/`supportsMux` 逐位移植） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
+|    A37 自主包 — 通用 mux 层之 VMess/VLESS mux.cool 方言克隆（`supportsMux`→`DLWMuxSocket`→`DLWV2raySession`） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
+|    A36 自主包 — Snell `obfs=quic` 真 QUIC 传输克隆（`isSingleQuic`→`DLWQuicSocket` 单流通道） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
+|    A35 自主包 — Snell `usesQUICProxy` UDP 通道克隆（udp=2 QUIC 代理：首包密封绑定 + 后续裸 UDP 直通） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
+|    A34 自主包 — VMess 安全矩阵全克隆（aes-128-gcm / chacha20-poly1305 / none / zero + SHAKE128 长度掩码 + 尾随随机垫） | **APPROVED_WITH_LIMITS R031** | coordination/DEVIN_STATUS.md |
 |    P1 可移植性审计与实证（Linux/macOS/Android/HarmonyOS 迁移面） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
 |    A33 自主包 — Lua（DLWLuaBackend 全克隆：vendored Lua 5.3 VM + http/crypto/network/backend 四 vendored 模块 + settings 全局 + wa_lua_on_* 回调契约 + SUPPORT/RESULT 状态机） | **APPROVED R030 (limits)** | coordination/DEVIN_STATUS.md |
 |    A32 自主包 — Sudoku（DLWSudokuBackend 全克隆：KIP 控制层 + record AEAD + 数独混淆 + HTTP mask，官方 SUDOKU-ASCII/sudoku Go peer 十配置矩阵实证） | **APPROVED R030 (limits)** | coordination/DEVIN_STATUS.md |
@@ -149,6 +149,7 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
 - A18–A94 and later inbound/DNS/rules/TLS additions have implementation notes and peer tests, but no package-level Codex acceptance yet.
 - Performance claims must be measured with a fixed Windows harness and separated from the Mac `ShadowCore-Legacy`/ptcall numbers.
 - The final report is not complete until every inventory row is either accepted with evidence or marked with a stable finding and next action.
+
 
 
 

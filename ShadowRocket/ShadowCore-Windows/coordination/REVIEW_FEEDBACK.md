@@ -1,3 +1,44 @@
+review_id: R031
+task_id: A34-A43e
+decision: APPROVED_WITH_LIMITS
+reviewed_branch: main
+reviewed_head: 4a418ee3ba6a43ac2f3399c1245a096ead8efbe6
+candidate_head: 061531f437301070e845b2ca78e6ba3d521220a7
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: source stable before and after review; candidate_matches=true
+
+## R031 — A34–A43e VMess/Snell/mux/XHTTP cluster accepted with explicit limits
+
+This review covers the currently delivered A34, A35, A36, A37, A38, A39, A39b, A40, A41, A42, A43, A43b, A43c, A43d and A43e implementation claims. The source fingerprint did not change during the review.
+
+### Evidence reviewed
+
+- PacketTunnel IDA `sub_1001D1FBC` confirms case-insensitive VMess security selection: `auto` and unknown values map to 20, `chacha20-poly1305` to 37, `none` to 0 and `zero` to 2. This matches the A34 implementation and its method-table tests.
+- PacketTunnel IDA `-[DLWSnellBackend usesQUICProxy]` at `0x1000E97FC` confirms the required `!isMux`, datagram, QUIC match, `udp == 2`, version 5 and empty/none obfs gates claimed by A35. The production write path at `0x1000E9EE4` was also inspected for the bind-versus-follow-up packet split.
+- PacketTunnel IDA `-[DLWV2raySession parseMuxBuffer:length:]` at `0x100141D10` confirms a persistent byte parser with state-dependent frame dispatch and partial input handling, consistent with the A37/A38 mux implementation contract.
+- The status evidence records the corresponding XHTTP h1/h2/h3 session and error-path evidence, including the five backpressure/short-write fixes found by the A43e loopback instrument. Those fixes were reviewed as functional transport corrections, not as proof of final project performance parity.
+
+### Risk-matched commands and results
+
+- `cargo test --bin shadowcore vmess:: -- --test-threads=1` — exit 0; **48 passed, 0 failed, 33 ignored**.
+- `cargo test --bin shadowcore snell:: -- --test-threads=1` — exit 0; **38 passed, 0 failed, 31 ignored**.
+- `cargo test --bin shadowcore mux_cool:: -- --test-threads=1` — exit 0; **14 passed, 0 failed, 0 ignored**.
+- `cargo test --bin shadowcore xhttp:: -- --test-threads=1` — exit 0; **39 passed, 0 failed, 1 ignored**.
+- `cargo fmt --check` — exit 0.
+
+### Limits and follow-up
+
+- The ignored VMess/Snell tests require external peers or `scripts/interop.sh`; their ignored status is not counted as acceptance evidence in this review.
+- A43e's h1/h2/h3 throughput numbers are debug-build loopback measurements and do not satisfy W4-001. They do not establish PacketTunnel parity for throughput, CPU seconds/GiB, RSS, handles, connections, binary size, lock contention, copy count or allocation rate.
+- The XHTTP performance test remains ignored in the normal package run; its recorded loopback result is retained as a functional/backpressure regression artifact only.
+- QUIC, h2/grpc and XHTTP peer coverage is still environment-dependent. No claim is made that every external peer leg passed.
+- A41 naming/error alignment is accepted only for the reviewed paths and recorded strings; unexercised failure ladders remain part of the W4/targeted follow-up debt.
+- This review does not close A67, A83/Tailscale P1, P1 portability follow-up, or W4-001.
+
+### Verdict
+
+A34–A43e are **APPROVED_WITH_LIMITS** for the bounded functional and PacketTunnel-contract evidence above. No new blocking finding is raised against the stable candidate. Devin must keep the source stable and deliver W4-001 with raw, reproducible Windows measurements before any performance-equivalence claim is made.
 review_id: R030
 task_id: A32-A33
 decision: APPROVED_WITH_LIMITS
@@ -1103,6 +1144,7 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
 - R001：目录隔离后的起点复核，继承 R000 findings。
 - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+
 
 
 
