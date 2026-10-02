@@ -3676,3 +3676,39 @@ A131 follow-up — Sudoku session lifecycle: steady-state reads + mux keepalive:
   sid session issues OPEN at dial — the implicit-open arm is a
   multi-stream provision we documented.
 - sudoku tests 73/73 green (exit 0).
+
+A132 — KCP/FEC fidelity sweep (kcptun/fec.rs, session.rs, mod.rs):
+- `FEC::Input` (0x1003f4b74): erase decoded group from rx after EVERY
+  decode attempt (present>=dataShards — complete group or reconstruct) —
+  a late real shard for a consumed group re-inserts, can never double-
+  emit a reconstruction. Ours kept entries to 30s expiry → late shard
+  re-ran decode and could re-emit. Now rx.retain(group range) post-attempt.
+- Expiry sweep gate: `(now-lastCheck)>>4 <= 0x752` skips → sweeps only
+  when >=30000ms elapsed; entry age threshold `>= 0x7531` (~30s). Ours
+  swept every 5s — now >= 30000ms gate.
+- `MarkData`/`MarkFEC` asymmetry (vs upstream kcp-go): MarkData `next+1`
+  unconditionally (no paws wrap); only MarkFEC wraps `next` to 0 at
+  `next+1 >= paws`. `FEC::Input` has NO `seqid >= paws` drop. Fixed
+  encode() data arm to wrapping_add, parity arm to paws-wrap, removed
+  the decoder paws drop + decoder paws field.
+- Receive path (`update`,0x10016e8c8): non-AEAD = crc32 over
+  `pkt[nonce+4..]` vs u32 at `pkt[nonce..]`; FEC data shards deliver
+  `body+2` for `bodyLen-2` (len field IGNORED on the direct path); then
+  FEC::Input; recovered bodies gated `bodyLen>=3 && lenField>=2 &&
+  bodyLen>=lenField` → kcpInput(body+2, len-2). Ours validated the len
+  field on the direct path and allowed bodyLen>=2 on recovered — fixed.
+- `configWithDictionary` tail pass: EMPTY mode/crypt/key reset to
+  fast/aes/"it's a secrect" — ours accepted "" (mode "" → wrong `normal`
+  arm, key "" → empty key). Now reset post-parse.
+- Verified matching: mode map (fast 0/30, fast2 1/20, fast3 1/10, normal
+  0/40, custom raw w/ interval||50 resend||2), mtu>0→setmtu, wnd>=1 pair,
+  keepalive<1→10000 else *1000, autoexpire>=1→maxNoops (ms<=ka→0 else
+  ms/ka), smuxver!=2→1, keepalive<=4→5, rxlimit=3*total, paws=
+  (u32MAX/total-1)*total, `kcpUpdate` lastActive+5000 timeout + noop +
+  maxNoops order, doWriteData chunk 0x8000/32752 + once-per-call v10,
+  smux LE frame ver<3 cmd<5, UPD two-u32 payload, FIN+payload=data.
+- `sockbuf`/`acknodelay`: config exists, no consumers in binary — noted.
+- `hopSocket`/`hopTimer`: dead code for KCP (never scheduled).
+- 5 new fec regression pins (reconstruct, complete-group consume, late
+  shard no-double-emit, 30s sweep gate, invalid/paws-accept) — kcptun
+  group 17/17 + fec 5/5 green (exit 0). Commits cd3cdfd9 + f499c0a9.
