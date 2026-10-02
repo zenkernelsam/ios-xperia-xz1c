@@ -1,3 +1,34 @@
+review_id: R020
+task_id: A50-A53
+decision: APPROVED
+reviewed_branch: main
+reviewed_head: 328b14e1d0a7450ab4df2d6663a8f7d469f96e09
+candidate_head: 328b14e1d0a7450ab4df2d6663a8f7d469f96e09
+reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
+reviewed_state: current main; source stable during review
+
+## R020 — A50–A53 DNS upstream selection and proxy policy approved
+
+The A50–A53 functional cluster is approved: system DNS collection/merge, queryWithHost dispatch, option/pool selection, and proxy-over-host predicates. Performance and every platform-specific DNS source remain outside this approval.
+
+### Evidence
+
+- PacketTunnel IDA entry points verified:
+  - `-[DLWInterfaceManager systemDNSServers]` (`0x10003840c`) and `mergeDNSServers:systemDNSServers:type:` (`0x100038594`), plus `mergeDNSServers` (`0x100038b54`);
+  - `-[DLWDNSTunnel queryWithHost:server:options:callbackQueue:block:]` (`0x1000e29c8`) and `queryWithHost:servers:cacheKey:options:callbackQueue:block:` (`0x1000e2af0`);
+  - `-[DLWDNSServer hasNewProxy]` (`0x100078a10`) and `isProxyOverHost:` (`0x100078bc8`).
+- `core/src/dns_server.rs` and `core/src/dns_tunnel.rs` implement server list parsing, deduplicating merge, named/direct/system/assigned/alter/fallback/proxy pool dispatch, cache key/options gates, mDNS/syslib handling, proxy-host recursion avoidance, and fallback redispatch.
+- Risk-matched command:
+
+  `powershell -NoProfile -ExecutionPolicy Bypass -Command ". .\\core\\scripts\\windows-env.ps1; Set-Location .\\core; cargo test --bin shadowcore dns_tunnel:: -- --test-threads=1"`
+
+  Result: **135 passed, 0 failed, 7 ignored; exit 0**. Relevant passing cases include system and direct pool dispatch, named server dispatch, server list ordering, merge de-duplication, proxy-bound DNS, proxy-host non-recursion, direct-policy bypass, fallback dispatch, option bit gates, mDNS/syslib, and malformed/empty upstream handling.
+
+### Limits
+
+This approves A50–A53 functional dispatch and policy semantics. DNS throughput, resolver reuse, Windows interface diversity, and PacketTunnel performance parity remain W4 work; A54+ fake-IP and packet-path packages remain unreviewed.
+
 review_id: R019
 task_id: A49
 decision: APPROVED
@@ -794,6 +825,7 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 - R002：候选身份稳定；304 个单测和 release/loopback 通过；发现 Git Bash release 动态依赖导致独立启动失败、QUIC 畸形输入 panic、VMess shutdown 致命错误被吞；CHANGES_REQUESTED。
 - R001：目录隔离后的起点复核，继承 R000 findings。
 - R000：初审；构建失败已实测；其余为可定位的静态发现；Windows 整体尚未验收。
+
 
 
 

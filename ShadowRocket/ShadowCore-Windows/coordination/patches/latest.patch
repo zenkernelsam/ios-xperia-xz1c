@@ -1,60 +1,67 @@
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 6900cac43fbbd77695674776a67f74fa9f19f0aa..336c47d376e9568b00a6a8332cefa4ad25807ba1 100644
+index 336c47d376e9568b00a6a8332cefa4ad25807ba1..7e4cf4fd269e09704e67b0c25ada74423cd0ffee 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -1,3 +1,31 @@
-+review_id: R019
-+task_id: A49
+@@ -1,3 +1,34 @@
++review_id: R020
++task_id: A50-A53
 +decision: APPROVED
 +reviewed_branch: main
-+reviewed_head: 80bb5471d3e57cb2eb91882c7645f05803a614f4
-+candidate_head: 80bb5471d3e57cb2eb91882c7645f05803a614f4
++reviewed_head: 328b14e1d0a7450ab4df2d6663a8f7d469f96e09
++candidate_head: 328b14e1d0a7450ab4df2d6663a8f7d469f96e09
 +reviewed_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
 +reviewed_state: current main; source stable during review
 +
-+## R019 — A49 DNS socket pool lifecycle and retry semantics approved
++## R020 — A50–A53 DNS upstream selection and proxy policy approved
 +
-+A49 is approved for functional pool lifecycle semantics. Throughput and connection-reuse performance remain W4 evidence and are not approved here.
++The A50–A53 functional cluster is approved: system DNS collection/merge, queryWithHost dispatch, option/pool selection, and proxy-over-host predicates. Performance and every platform-specific DNS source remain outside this approval.
 +
 +### Evidence
 +
-+- PacketTunnel IDA contains the full DNS socket lifecycle family, including `DLWDNSCryptSocket initWithDelegate:queue:` (`0x10007a918`), `connectWithServer:` (`0x10007a9c8`), queue/prune methods (`0x10007b834`, `0x10007b96c`, `0x10007bb28`, `0x10007bc94`, `0x10007bef4`), pending query dispatch (`0x10007c0c4`, `0x10007c2f4`), certificate refresh (`0x10007d47c`, `0x10007d748`), and close/upgrade callbacks (`0x10007df00`, `0x10007e514`, `0x10007e610`, `0x10007e7f4`).
-+- `core/src/dns_tunnel.rs` models pooled per-upstream sockets, stale/dead replacement, pending query queues, DoH/DoQ upgrade state, UDP truncation fallback, timeout pruning, and resolver retry behavior.
++- PacketTunnel IDA entry points verified:
++  - `-[DLWInterfaceManager systemDNSServers]` (`0x10003840c`) and `mergeDNSServers:systemDNSServers:type:` (`0x100038594`), plus `mergeDNSServers` (`0x100038b54`);
++  - `-[DLWDNSTunnel queryWithHost:server:options:callbackQueue:block:]` (`0x1000e29c8`) and `queryWithHost:servers:cacheKey:options:callbackQueue:block:` (`0x1000e2af0`);
++  - `-[DLWDNSServer hasNewProxy]` (`0x100078a10`) and `isProxyOverHost:` (`0x100078bc8`).
++- `core/src/dns_server.rs` and `core/src/dns_tunnel.rs` implement server list parsing, deduplicating merge, named/direct/system/assigned/alter/fallback/proxy pool dispatch, cache key/options gates, mDNS/syslib handling, proxy-host recursion avoidance, and fallback redispatch.
 +- Risk-matched command:
 +
 +  `powershell -NoProfile -ExecutionPolicy Bypass -Command ". .\\core\\scripts\\windows-env.ps1; Set-Location .\\core; cargo test --bin shadowcore dns_tunnel:: -- --test-threads=1"`
 +
-+  Result: **135 passed, 0 failed, 7 ignored; exit 0**. Relevant passing cases include pooled TCP reuse, dead pooled socket replacement, timeout pruning, queued query handling, retry ticks, UDP fallback stream retention, failed connect cleanup, and DoH3 upgrade/fallback state. The ignored tests are explicit external peer and benchmark legs.
++  Result: **135 passed, 0 failed, 7 ignored; exit 0**. Relevant passing cases include system and direct pool dispatch, named server dispatch, server list ordering, merge de-duplication, proxy-bound DNS, proxy-host non-recursion, direct-policy bypass, fallback dispatch, option bit gates, mDNS/syslib, and malformed/empty upstream handling.
 +
 +### Limits
 +
-+This approves functional pool state transitions only. It does not approve the claimed resolver throughput numbers, CPU/RSS behavior, or connection reuse efficiency versus PacketTunnel; those remain W4-001 deliverables.
++This approves A50–A53 functional dispatch and policy semantics. DNS throughput, resolver reuse, Windows interface diversity, and PacketTunnel performance parity remain W4 work; A54+ fake-IP and packet-path packages remain unreviewed.
 +
- review_id: R018
- task_id: A48
+ review_id: R019
+ task_id: A49
  decision: APPROVED
-@@ -773,3 +801,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
+@@ -802,3 +833,4 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免
  
  
  
 +
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index d15a7849378a99a0cbe9a25077829ad49e7e4a68..e357c309d2ac6114f0a90f64770cb48bea7acce6 100644
+index e357c309d2ac6114f0a90f64770cb48bea7acce6..2dd5b7d5ebbaee01cfb2f050d2265568778290eb 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -87,8 +87,8 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
- |    A47 — DLWDNSQuery/DLWDNSResult/DLWDNSContext resolver machine | **APPROVED R017** | coordination/REVIEW_FEEDBACK.md#R017
- |    A47 tail — perf leg + portability | CLAIMED / performance evidence pending W4
+@@ -89,10 +89,10 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
  |    A48 — `DLWDNSIPv6Probe` + `updateIPv6Preference` | **APPROVED R018** | coordination/REVIEW_FEEDBACK.md#R018
--|    A49 — dnsSockets pool (committed) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    A49 perf leg | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-+|    A49 — dnsSockets pool | **APPROVED R019 (functional lifecycle)** | coordination/REVIEW_FEEDBACK.md#R019
-+|    A49 perf leg | CLAIMED / W4 performance evidence pending
- |    A50 — systemDNSServers + mergeDNSServers (committed) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
- |    A51 — queryWithHost dispatch: named servers, mDNS, proxy arm, fallback re-dispatch (committed) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
- |    A52 — resolve: options bit-map + cacheKey + resolve_auto tail (committed) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-@@ -155,3 +155,4 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
+ |    A49 — dnsSockets pool | **APPROVED R019 (functional lifecycle)** | coordination/REVIEW_FEEDBACK.md#R019
+ |    A49 perf leg | CLAIMED / W4 performance evidence pending
+-|    A50 — systemDNSServers + mergeDNSServers (committed) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A51 — queryWithHost dispatch: named servers, mDNS, proxy arm, fallback re-dispatch (committed) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A52 — resolve: options bit-map + cacheKey + resolve_auto tail (committed) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+-|    A53 — clone isProxyOverHost / hasNewProxy / isDirect + the type-0 assignServers skip | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
++|    A50 — systemDNSServers + mergeDNSServers | **APPROVED R020** | coordination/REVIEW_FEEDBACK.md#R020
++|    A51 — queryWithHost dispatch | **APPROVED R020** | coordination/REVIEW_FEEDBACK.md#R020
++|    A52 — resolve options/cache dispatch | **APPROVED R020** | coordination/REVIEW_FEEDBACK.md#R020
++|    A53 — isProxyOverHost / hasNewProxy policy | **APPROVED R020** | coordination/REVIEW_FEEDBACK.md#R020
+ |    A54 - fake-IP `_dummyMap`: persistent bidirectional map + wrap-evict + ttl-1 wire answer | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+ |    A56 — clone `sub_1000DE874` (the packet-path dispatcher) + `[Host]`/`always-real-ip`/rule-aware writer — DONE | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+ |    A57 — clone `dnsSocket:didConnectToServer:` (the `allowDNSProbe` connect probe) — DONE | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
+@@ -156,3 +156,4 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
  
  
  
