@@ -3764,3 +3764,32 @@ A133 — scheduler/queue/UoT sweep (no divergence found):
   runs BoringSSL `SSL_do_handshake` resumption over UDP with the
   `X-DTLS-Master-Secret` PSK; ours rides CSTP only (server-accepted).
   rustls is TLS-only — DTLS would need a separate stack; deferred.
+
+A134 — full-class cross-check (357 DLW classes vs src/) converged:
+- Enumerated all DLW classes from the corpus and checked each for an
+  implementation-side counterpart. Remaining unmentioned classes are:
+  (a) internal sub-objects already inlined into their module
+      (WritePacket/Segment/PendingQuery/etc.), (b) macOS/iOS app glue
+      with no CLI analog (SceneManager, WebKitRuntime, WidgetManager,
+      MessageChannel, LoggingManager/Reader, StatisticsReader,
+      PermissionsStored, URLSession), (c) platform resolvers/metrics
+      (NetworkPath usage monitor, res_9 DNS enumeration), and (d) the
+      three documented feature gaps below.
+- Confirmed complete faces: KCP crypt set (all 15 names: none/xor/aes
+  family incl. gcm/salsa20/twofish/3des/blowfish/cast5/xtea/tea),
+  mKCP obfs dialects (dns/dtls/srtp/utp/wechat-video/wireguard),
+  DNSCrypt stamp/session/socket, group speedtest (parallel-count tiers
+  5/16/24 + HEAD probe semantics), UoT parser resync quirk, UDPGW
+  parser, MITM arm (deliberately never taken — no decrypt machinery,
+  documented).
+- Documented feature gaps remaining (all already recorded, all
+  outside the W3-001 scope which forbids new protocol work):
+  OpenConnect DTLS fast-path (BoringSSL SSL_do_handshake resumption
+  over UDP; our CSTP-only channel is server-accepted), Tailscale data
+  plane (DLWTailscaleSocket — refused at route, documented), MITM
+  decrypt (matchType-1 arm, parked with the JS-script package), the
+  ReloadProxyBackend control action (A107, future control socket).
+- Candidate READY_FOR_REVIEW @ ce799b2e / 2475…5018 (probe:
+  candidate_matches true). Real-adapter UAC leg remains the single
+  outstanding item, gated on reviewer approval then one user run of
+  core\scripts\w3-admin-verify.ps1.
