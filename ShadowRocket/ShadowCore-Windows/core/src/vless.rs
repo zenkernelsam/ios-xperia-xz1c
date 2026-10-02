@@ -10,8 +10,8 @@
 //! one, and the author's `VLESS_STREAM_set_borrowed_ssl` is that expectation made
 //! concrete. So its transform is the identity and the whole protocol is a head on
 //! the way out and a head on the way in, which is why this module is small. The
-//! optional `VLESS_STREAM_set_enc_ctx` binding (VLESS Encryption, §6.2) is a
-//! separate layer and is not implemented yet.
+//! optional `VLESS_STREAM_set_enc_ctx` binding (VLESS Encryption, §6.2) lives in
+//! `vless_stream.rs`/`vless_enc.rs` — the ticket handshake and record layer.
 
 use crate::vmess::addr_and_port;
 

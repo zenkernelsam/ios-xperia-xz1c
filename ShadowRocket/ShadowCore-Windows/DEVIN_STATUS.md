@@ -3375,3 +3375,92 @@ the live PacketTunnel IDB (ida-pro-mcp):
   `[00][len:2][000][addr][payload][FF]` datagram frame, OC CSTP flow all
   match; OC DTLS data channel remains a documented gap (needs a DTLS
   stack — deferred as a dependency decision).
+
+## A142 - VMess legacy alterId path implemented (was a hard reject)
+
+- -[DLWServer parseSettings] (0x100069270) settles the gate: alterId
+  isEqualToString:"0" -> AEAD; non-empty -> intValue (0 read ->
+  -1); empty/missing -> -1. sub_1001D1FBC clamps the counter to
+  [0,64], +114 armed only for the literal zero. safeSetValue:forKey:
+  writes no default, so an absent alterId -> nil -> -1 -> legacy with the
+  uuid itself as the picked id.
+- sub_1001D1F00/sub_1001D1E20 id table: slot0 userid =
+  MD5(uuid || "c48619fe-8f02-49e0-b9e9-edf763e17e21") (the same
+  cmd_key AEAD derives), slot1 = iv scratch, slot2 = uuid, slots 3+
+  chain MD5(prev || "16167dc8-16b6-4e6d-b8bb-65dd68113a81") with a
+  "533eff8a-4113-4b10-b5ce-0f5d76b98cd2" re-feed on collision.
+- Request wire: ts = now + uniform(61) - 30;
+  authid = HMAC-MD5(picked_id, be64 ts) (sub_100271474 = OpenSSL
+  HMAC under MD5 EVP, nid 4 / 16B / 64B block confirmed by get_bytes);
+  head iv = MD5(le64 ts x4); authid || AES-128-CFB(userid, iv, head)
+  �� plaintext layout identical to the AEAD arm. sub_1000C1908 proven
+  a prepend, fixing authid-first order.
+- sub_1001D19E0 seeds the response pair at connect: AEAD -> SHA-256,
+  legacy -> MD5 of the request body key/iv. sub_1001D2810 opens the
+  response head with a fresh CFB ctx on that pair (cipher!=8 arm; cipher
+  8 is unreachable �� the method table offers only auto/chacha/none/zero),
+  checks the auth echo, consumes M option bytes in place. Body machine is
+  shared with AEAD per-cipher; +232 bit0 is the body-armed flag, not
+  a legacy mark.
+- Implementation: LegacyIds table + alter_id_value (NSString
+  intValue semantics incl. sign prefix, digit run, saturation), unbiased
+  uniform_under jitter, cfb128 (cfb-mode BufEn/Decryptor over
+  aes::Aes128), hmac_md5 (hmac KeyInit). request_header /
+  request_header_mux take Option<&LegacyIds>; Keys now holds
+  the seeded resp pair; VmessStream::new takes a legacy flag that
+  switches the read side to the bare-CFB response head via
+  open_response_head_legacy. All 14 call sites (tcp/udp/mux/h2/xhttp/
+  kcp/cloak/gost/direct/over/plugin) forward the table and the flag.
+- Tests (+9): RFC 2202 HMAC-MD5 vector, NIST CFB128-AES128 vector, id
+  chain re-derivation, intValue table, jitter-window decode of a sealed
+  legacy head (fnv tail picks exactly one ts in now+-30; auth id verified
+  against HMAC of a chain id; resp pair verified MD5-derived, not SHA),
+  uuid-auth for an empty chain, mux head without target section, and the
+  bare-CFB response head. cargo test vmess: 47 passed / 0 failed /
+  33 ignored, exit 0. cargo fmt --all -- --check clean. Commit
+  07ce1120.
+
+## mkcp fidelity sweep (DLWMkcp* family — `obfs=mkcp` v2ray dialect)
+
+Full IDA pass over every class: segment parse/serialize, plain+AES-GCM
+crypt, all obfs serializers, Cfg initWithJSON clamps, Rtt estimator,
+AckList scheduling, SendingWindow emit loop + fast-ack + onPacketLoss,
+push/read paths, inputSegments dispatch, doReadSegments drain, both
+doFlush bodies, closeWithError transitions, isTerminating, mss/overhead.
+
+Divergences found and fixed (commits 0badb2f2 + 69a677aa):
+
+- ObfsDNS rr block: u64 16777217 stored LE = qdcount 1 (ours emitted
+  ancount=1); serializeBytes stamps the walking `number` as txid per
+  packet — ours kept a fixed txid.
+- initWithJSON downlink: CBZ at 0x10044B968 is unconditional — nonzero
+  downlinkCapacity collapses to 20; plus intValue/boolValue now accept
+  the JSON string forms.
+- RoundTripInfo update: first sample seeds srtt=rtt/var=rtt>>1 without
+  the minRtt floor; extra arm is var when minRtt >= 4*var (was inverted);
+  high-bit sample ignored; wrap-safe math where C wraps.
+- tti doFlush gate: sendWindow-nonempty || ackList.hasNumbers — a
+  dirty-but-empty list never emits a bare ack frame.
+- ReceivingWorker write: acks now stamp receivingNext=nextNumber and
+  receivingWindow=winSize+next at emit — ours shipped zeros, which
+  pinned the peer's remoteNext at 32 and disabled una advance.
+- AckList clear: uses a plain unsigned `num < una` drop; the wrap-safe
+  signed version diverged past 2^31.
+- SendingWindow flush: onPacketLoss gate is emitted!=0 && total!=0 —
+  a clean emit batch calls onPacketLoss(0) which is the +25% control
+  window growth arm under congestion.
+- findFirstUnacknowledged: updated flag iff new != (old != 0) — a
+  boolean compare against the old value, replicated verbatim; the
+  ping(3) arm reads the flag only when the window was already empty.
+- AckList flush due check uses the signed-wrap delta.
+
+Verified identical: data/ack/cmd wire layout, plain FNV byte-chain +
+GCM nonce/tag framing, command dispatch (0 ack / 1 data / 2 term /
+3+ window+rto), processAck window bounds (sn-firstUnack signed, sn-next
+<0x7FFFFFFF), handleFastAck rto/3 shrink, push window gate, readToData
+contiguous drain, recv drain + conv filter + EAGAIN resume + recv-error
+close, post-input doFlush state machine (0x7530/0x1F41/0xFA1/0x3A99/
+0xBB8), closeWithError {0->1,4->5,2->3}, isTerminating {3,5,6}, mss =
+mtu - (enc?16:6) - obfs - 18.
+
+cargo test mkcp: 22 passed / 0 failed / 3 ignored, exit 0.
