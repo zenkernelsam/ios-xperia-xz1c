@@ -1,51 +1,28 @@
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index eaa58a16cbb9e73977bb913b47663bcc8eac0e75..616c9921af7931a9c500f770608ffac0a4a9e22c 100644
+index 616c9921af7931a9c500f770608ffac0a4a9e22c..5aeebdd3bf9ff2da429b5bc4ab5a08dae4f6de0d 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -6,7 +6,7 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
+@@ -5,7 +5,7 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
+ 
  ## Current audit checkpoint (2026-10-02)
  
- - Current `main`: `554766f1609e13349f3e38827d485c3fdd2b3a4c` after the R035 checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
--- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01).
-+- Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS).
+-- Current `main`: `554766f1609e13349f3e38827d485c3fdd2b3a4c` after the R035 checkpoint; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
++- Current `main`: `239acb355c4f7402698c41638b27621d88b43dc5` after the R035 checkpoint and subsequent synchronization; Windows source fingerprint remains `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
+ - Formal reviews added after the old R011 handoff: **R031** (A34–A43e, APPROVED_WITH_LIMITS), **R032** (A67, APPROVED_WITH_LIMITS), **R033** (A1–A17, APPROVED_WITH_LIMITS), and **R034** (P1 portability, CHANGES_REQUESTED: R034-F01), and **R035** (A89, APPROVED_WITH_LIMITS).
  - A83 Tailscale remains **FINDING R013-F01 (P1)**; the implementation evidence is a demux/recognition path, not a real Tailscale control/data plane.
  - W4-001 remains **PENDING**. `core/artifacts/W4-001` is absent, and no candidate with the required fixed Windows matrix, raw JSON/CSV, RSS/CPU/handles/connections, hotspot evidence, or size/dependency report has been delivered. Existing A44/A43e/SSR/resolver loopback numbers are component measurements and do not satisfy W4.
- - Inventory gap: **A55 has no distinct package row or formal disposition** in the current status/ledger; A89 is now recorded by R035. A55 must be resolved explicitly before the ultimate audit can be closed.
-@@ -95,16 +95,16 @@ The project is **not complete** against the PacketTunnel equivalence target: fun
- |    W3-001 交付（Windows TUN/Wintun — 免权限项全部完成，真网卡腿待用户一次管理员运行） | **APPROVED R012** | coordination/DEVIN_STATUS.md |
- |    W2-001 交付（独立互通量具固定 + 量具可信验证） | **APPROVED R007** | coordination/DEVIN_STATUS.md |
- |    W1-001 交付（R003-F01 + W1 findings 定向复核） | **APPROVED R005** | coordination/DEVIN_STATUS.md |
--|    W1 findings 定向回归对照（均有定向用例，非仅依赖全量计数） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    W1 验证证据（2026-09-22） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    W1 改动摘要（均含回归测试） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-+|    W1 findings 定向回归对照（均有定向用例，非仅依赖全量计数） | **APPROVED R005** | coordination/DEVIN_STATUS.md |
-+|    W1 验证证据（2026-09-22） | **APPROVED R005** | coordination/DEVIN_STATUS.md |
-+|    W1 改动摘要（均含回归测试） | **APPROVED R005** | coordination/DEVIN_STATUS.md |
- |    A45 自主包 — `DLWDoqSocket`（DoQ + DoH3） | **APPROVED R015** | coordination/REVIEW_FEEDBACK.md#R015
- |    A46 自主包 — `DLWDNSCryptSocket`（DNSCrypt） | **APPROVED R016** | coordination/REVIEW_FEEDBACK.md#R016
- |    A47 — DLWDNSQuery/DLWDNSResult/DLWDNSContext resolver machine | **APPROVED R017** | coordination/REVIEW_FEEDBACK.md#R017
--|    A47 tail — perf leg + portability | CLAIMED / performance evidence pending W4
-+|    A47 tail — perf leg + portability | **APPROVED_WITH_LIMITS R017** / W4 performance evidence pending
- |    A48 — `DLWDNSIPv6Probe` + `updateIPv6Preference` | **APPROVED R018** | coordination/REVIEW_FEEDBACK.md#R018
- |    A49 — dnsSockets pool | **APPROVED R019 (functional lifecycle)** | coordination/REVIEW_FEEDBACK.md#R019
--|    A49 perf leg | CLAIMED / W4 performance evidence pending
-+|    A49 perf leg | **APPROVED_WITH_LIMITS R019** / W4 performance evidence pending
- |    A50 — systemDNSServers + mergeDNSServers | **APPROVED R020** | coordination/REVIEW_FEEDBACK.md#R020
- |    A51 — queryWithHost dispatch | **APPROVED R020** | coordination/REVIEW_FEEDBACK.md#R020
- |    A52 — resolve options/cache dispatch | **APPROVED R020** | coordination/REVIEW_FEEDBACK.md#R020
-@@ -116,8 +116,8 @@ The project is **not complete** against the PacketTunnel equivalence target: fun
- |    A59 — clone `resolve:options:` — `[Host]` consult, option bits `0x02`/`0x08`, cache reprieve — DONE (`0f72b917`) | **APPROVED R024** | coordination/DEVIN_STATUS.md |
- |    A60 — clone `DLWDNSQueryScheduler` retry engine — 1.5s ticks, UDP resend, no-retry fallback — DONE | **APPROVED R024** | coordination/DEVIN_STATUS.md |
- |    A61 — clone `resolveLocal:`/`syslibResolve:` — `.local` append, family-gated head, preferIPv6 nil-collapse — DONE (`f7b680c6`) | **APPROVED R024** | coordination/DEVIN_STATUS.md |
--|    W3-001 免权限验证清单（本轮复核） | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
--|    Perf leg — resolver throughput (evidence-chain tail) | CLAIMED / audit pending | coordination/DEVIN_STATUS.md |
-+|    W3-001 免权限验证清单（本轮复核） | **APPROVED R012** | coordination/DEVIN_STATUS.md |
-+|    Perf leg — resolver throughput (evidence-chain tail) | **APPROVED_WITH_LIMITS R017–R021** | coordination/DEVIN_STATUS.md |
- |    A66 — `DLWDohSocket` version negotiation + `alt-svc` h3 upgrade machine | **APPROVED R024** | coordination/DEVIN_STATUS.md |
- |    A65 — `DLWEDNSClientSubnet` — EDNS client-subnet on every socket write | **APPROVED R024** | coordination/DEVIN_STATUS.md |
- |    A64 — h3→h2 transport fallback (`h3-fallback`) | **APPROVED R024** | coordination/DEVIN_STATUS.md |
-@@ -183,3 +183,4 @@ The project is **not complete** against the PacketTunnel equivalence target: fun
+@@ -13,6 +13,14 @@ Scope: `ShadowCore-Windows` only; `ShadowCore-Legacy` and `analysis` remain read
+ - The worker status still says `iteration: W3-001` and `feedback_seen: R011`, even though the auditor has reached R034. Devin must refresh the coordination state before the next candidate is accepted.
  
- 
- 
+ The project is **not complete** against the PacketTunnel equivalence target: functional coverage is broad and many bounded packages are accepted with limits, but portability evidence is contradictory, A83 is unresolved, A55 needs disposition, and W4 performance/footprint evidence is missing.
++## Static performance pre-audit (2026-10-02)
 +
++The current source was scanned at the exact fingerprint above without changing business code. The machine-readable counts are in `core/artifacts/audit_hotpath_counts.json`; contextual matches are in `core/artifacts/audit_hotpath_scan.txt`. The scan reports 1,232 `clone(` calls, 652 `to_vec(` calls, 304 `Vec::with_capacity` calls, 108 `Arc<Mutex` declarations, 1,067 `.lock(` calls, 185 `.flush(` calls, and 67 `mpsc::` references under `core/src`. These are inventory signals, not proof of per-packet cost or non-equivalence.
++
++The first hot-path evidence requiring W4 measurement is: `core/src/cipher.rs` constructs owned buffers for AEAD seal/open paths; `core/src/tcp_sniff.rs` protects its wildcard-rule LRU with a `Mutex` and clones parsed HTTP fields during resolution; `core/src/udp_entry.rs` holds a mutex around fake-IP pool and shared statistics operations. PacketTunnel IDA confirms a bounded TCP read-cap contract at `-[DLWTcpTunnel maxReadLength]` (`0x1000BB054`) and a scheduler/stream model at `acceptTcp:error:` (`0x1000BA530`), but the available binary evidence does not establish equivalent allocation or lock costs for the Rust paths. W4 must measure these paths before any performance-equivalence claim.
++
++This pre-audit does not create a release decision and does not replace a fingerprinted W4 candidate.
++
+ ## Evidence policy
+ 
+ - `APPROVED`: formal Codex review with fingerprint, commands, and bounded acceptance criteria.
