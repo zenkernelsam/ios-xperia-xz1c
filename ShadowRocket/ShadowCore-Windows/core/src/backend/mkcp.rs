@@ -461,10 +461,12 @@ pub(crate) enum Obfs {
     Srtp {
         num: u16,
     },
-    /// `rr` — the static question; the binary caches it and never rewrites
-    /// the transaction id per packet.
+    /// `rr` — the cached question bytes; `serializeBytes:` overwrites
+    /// `rr[0..2]` with the current `number` on every packet and then
+    /// increments it, so the on-wire transaction id walks upward.
     Dns {
         rr: Vec<u8>,
+        num: u16,
     },
 }
 
@@ -488,22 +490,26 @@ impl Obfs {
             },
             "dns" => {
                 // `rr` — `[id BE][01 00 00 01 00 00 00 00 00 00][labels]`
-                // `[00][00 01][00 01]`, id = the init `number`, cached once.
+                // `[00][00 01][00 01]` — that u64 is the literal `16777217`
+                // stored little-endian, so the count fields read
+                // `flags=0100 qd=0001 an=0000 ns=0000`, and `v29` adds the
+                // zero arcount. The id slot is rewritten per serialize.
                 let domain = match domain {
                     Some(d) if !d.is_empty() => d,
                     _ => "www.baidu.com",
                 };
                 let mut rr = Vec::new();
-                // `[id u16 BE][16777217 u64 LE][0 u16]` — that u64 is the
-                // literal field bytes `01 00 00 00 00 01 00 00`.
-                rr.extend_from_slice(&(rand_u32() as u16).to_be_bytes());
-                rr.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0, 0, 0, 0]);
+                rr.extend_from_slice(&[0, 0]); // id — stamped per packet
+                rr.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
                 for label in domain.split('.') {
                     rr.push(label.len() as u8);
                     rr.extend_from_slice(label.as_bytes());
                 }
                 rr.extend_from_slice(&[0, 0, 1, 0, 1]);
-                Obfs::Dns { rr }
+                Obfs::Dns {
+                    rr,
+                    num: rand_u32() as u16,
+                }
             }
             _ => return None,
         })
@@ -513,7 +519,7 @@ impl Obfs {
         match self {
             Obfs::Wechat { .. } | Obfs::Dtls { .. } => 13,
             Obfs::Wireguard | Obfs::Utp { .. } | Obfs::Srtp { .. } => 4,
-            Obfs::Dns { rr } => rr.len(),
+            Obfs::Dns { rr, .. } => rr.len(),
         }
     }
 
@@ -556,7 +562,14 @@ impl Obfs {
                 b.extend_from_slice(&num.to_be_bytes());
                 b
             }
-            Obfs::Dns { rr } => rr.clone(),
+            Obfs::Dns { rr, num } => {
+                // `serializeBytes:` writes the current `number` BE over
+                // `rr[0..2]`, then `setNumber: number + 1`.
+                let mut out = rr.clone();
+                out[..2].copy_from_slice(&num.to_be_bytes());
+                *num = num.wrapping_add(1);
+                out
+            }
         }
     }
 }
@@ -619,36 +632,52 @@ impl Default for Cfg {
 impl Cfg {
     /// `initWithJSON:` — the `options` dict of `obfsParam`; a non-dict/absent
     /// options blob yields defaults (the binary gets nil → plain `init`).
+    /// `intValue`/`boolValue` accept NSNumber and NSString alike, so a
+    /// JSON string parses the way the Foundation read would.
     pub(crate) fn from_options(opts: Option<&serde_json::Value>) -> Cfg {
         let mut c = Cfg::default();
         let Some(o) = opts else { return c };
         let get = |k: &str| o.get(k);
-        if let Some(v) = get("mtu").and_then(|v| v.as_i64()) {
+        let int = |v: &serde_json::Value| -> Option<i64> {
+            v.as_i64()
+                .or_else(|| v.as_str().map(|s| super::ns_int_value(s)))
+        };
+        if let Some(v) = get("mtu").and_then(int) {
             c.mtu = v as u32;
         }
         if !(0x240..0x5B5).contains(&c.mtu) {
             c.mtu = 1350;
         }
-        if let Some(v) = get("tti").and_then(|v| v.as_i64()) {
+        if let Some(v) = get("tti").and_then(int) {
             c.tti = v as u32;
         }
         if !(0xA..0x65).contains(&c.tti) {
             c.tti = 50;
         }
-        if let Some(v) = get("uplinkCapacity").and_then(|v| v.as_i64()) {
+        if let Some(v) = get("uplinkCapacity").and_then(int) {
             c.uplink = v as u32;
         }
         if c.uplink == 0 {
             c.uplink = 5;
         }
-        if let Some(v) = get("downlinkCapacity").and_then(|v| v.as_i64()) {
+        if let Some(v) = get("downlinkCapacity").and_then(int) {
             c.downlink = v as u32;
         }
-        if c.downlink == 0 {
+        // `CBZ W0, skip` at 0x10044B968 — the binary's arm is inverted
+        // relative to uplink: a *nonzero* downlink collapses to 20, so the
+        // option is a no-op unless the config writes 0 (which then stays 0
+        // and floored to 8 segments by the inflight formula).
+        if c.downlink != 0 {
             c.downlink = 20;
         }
-        if let Some(v) = get("congestion").and_then(|v| v.as_bool()) {
-            c.congestion = v;
+        if let Some(v) = get("congestion") {
+            // `boolValue` — NSNumber reads `!= 0`, NSString scans like
+            // Foundation (y/t or a nonzero numeric prefix).
+            c.congestion = v
+                .as_bool()
+                .or_else(|| v.as_i64().map(|n| n != 0))
+                .or_else(|| v.as_str().map(|s| super::ns_bool_value(s)))
+                .unwrap_or(false);
         }
         if let Some(v) = get("header").and_then(|v| v.as_str()) {
             c.obfs_name = v.to_string();
@@ -698,22 +727,38 @@ impl Rtt {
         }
     }
 
-    /// `update:current:` — rtt = now - ack.ts; the asm-verified `extra` arm is
-    /// `minRtt < 4*var ? var : 4*var` and the cap runs before the 1.25x.
-    fn update(&mut self, rtt: u32) {
-        let delta = rtt.abs_diff(self.srtt);
-        self.var = (3 * self.var + delta) >> 2;
-        self.srtt = ((rtt + 7 * self.srtt) >> 3).max(self.min_rtt);
-        let extra = if self.min_rtt < 4 * self.var {
+    /// `update:current:` — rtt = now - ack.ts, now = a4. A sample with the
+    /// high bit set is ignored outright (`a3 & 0x80000000`); the first
+    /// sample seeds `srtt = rtt, var = rtt>>1` instead of filtering from
+    /// zero; `extra` is `4*var` demoted to `var` when `minRtt >= 4*var`;
+    /// the 10000 cap runs before the 1.25x; `updatedTimestamp` follows.
+    fn update(&mut self, rtt: u32, now: u32) {
+        if rtt & 0x8000_0000 != 0 {
+            return;
+        }
+        if self.srtt == 0 {
+            self.srtt = rtt;
+            self.var = rtt >> 1;
+        } else {
+            let delta = rtt.abs_diff(self.srtt);
+            self.var = (3u32.wrapping_mul(self.var).wrapping_add(delta)) >> 2;
+            self.srtt = rtt.wrapping_add(7u32.wrapping_mul(self.srtt)) >> 3;
+            if self.srtt < self.min_rtt {
+                self.srtt = self.min_rtt;
+            }
+        }
+        let extra = if self.min_rtt >= 4u32.wrapping_mul(self.var) {
             self.var
         } else {
-            4 * self.var
+            4u32.wrapping_mul(self.var)
         };
-        self.rto = self.srtt.saturating_add(extra).min(10000) * 5 / 4;
+        let v = self.srtt.wrapping_add(extra).min(10000);
+        self.rto = v.wrapping_add(v >> 2);
+        self.updated = now;
     }
 
     /// `updatePeerRTO:current:` — adopt the peer's reported rto at most once
-    /// per 3000ms.
+    /// per 3000ms, the stamp shared with `update:current:`.
     fn update_peer(&mut self, rto: u32, now: u32) {
         if now.wrapping_sub(self.updated) >= 3000 {
             self.updated = now;
@@ -1065,7 +1110,7 @@ impl Conn {
             self.sw.win.fast_ack(max, self.rt.rto);
             // The sample gate `(now - ts) >> 4 <= 0x270` ≈ delta < 10s.
             if now.wrapping_sub(seg.ts) >> 4 <= 0x270 {
-                self.rt.update(now.wrapping_sub(seg.ts));
+                self.rt.update(now.wrapping_sub(seg.ts), now);
             }
         }
     }
@@ -1317,7 +1362,10 @@ impl Conn {
             self.close_error("mkcp last incoming time");
             return Ok(());
         }
-        if !self.sw.win.q.is_empty() || self.rw.acks.dirty || !self.rw.acks.nums.is_empty() {
+        // `updateNecessary` on both workers: send window non-empty, or the
+        // ack list `hasNumbers`. `dirty` alone does not count — a cleared
+        // list stays dirty and the binary emits no empty ack for it.
+        if !self.sw.win.q.is_empty() || !self.rw.acks.nums.is_empty() {
             self.recv_flush(now)?;
             self.send_flush(now)?;
             if now.wrapping_sub(self.last_ping) >= 3000 {
@@ -1738,24 +1786,43 @@ mod tests {
         assert_eq!(b.rt.rto, 250);
     }
 
-    /// RTT estimator: `(3var+|δ|)>>2`, `srtt=(rtt+7srtt)>>3` floored at
-    /// minRtt, `extra = minRtt < 4var ? var : 4var`, `rto=(srtt+extra)·1.25`
-    /// capped 10s.
+    /// `update:current:` — first sample seeds `srtt=rtt, var=rtt>>1` with no
+    /// minRtt floor; later samples run `(3var+|δ|)>>2`, `(rtt+7srtt)>>3`
+    /// then the floor; `extra = minRtt >= 4var ? var : 4var` and the 10000
+    /// cap lands before the 1.25x. A high-bit sample is ignored entirely,
+    /// and `updated` follows `current:` — which is what rate-limits the
+    /// peer-rto adoption.
     #[test]
     fn rtt_estimator() {
         let mut rt = Rtt::new(50);
-        // First sample seeds both srtt and var.
-        rt.update(40);
-        assert_eq!(rt.srtt, 50); // floored at minRtt
-        rt.update(40);
-        rt.update(40);
-        assert_eq!(rt.srtt, 50);
-        // extra = var when minRtt < 4·var.
+        // First sample: seeded, *not* floored — srtt lands on 40, var on 20.
+        rt.update(40, 1000);
+        assert_eq!((rt.srtt, rt.var), (40, 20));
+        // extra: minRtt 50 >= 4·var 80? no → extra = 80; rto = 120·1.25.
+        assert_eq!(rt.rto, 150);
+        assert_eq!(rt.updated, 1000);
+        rt.update(40, 2000);
         assert_eq!(
-            rt.rto,
-            (((rt.srtt + if 50 < 4 * rt.var { rt.var } else { 4 * rt.var }) as u64).min(10000) * 5
-                / 4) as u32
+            (rt.srtt, rt.var),
+            (50, 15),
+            "second sample filters then floors"
         );
+        // 50 >= 4·15=60? no → extra 60 → rto = 110·1.25 = 137.
+        assert_eq!(rt.rto, 137);
+        rt.update(40, 3000);
+        // var = (3·15 + |40-50|)>>2 = 13; srtt = (40+350)>>3 = 48 → floored 50.
+        assert_eq!((rt.srtt, rt.var), (50, 13));
+        // 50 >= 4·13=52? no → extra 52 → rto = 102·1.25 = 127.
+        assert_eq!(rt.rto, 127);
+        // A high-bit sample is refused — nothing moves.
+        rt.update(0x8000_0040, 4000);
+        assert_eq!((rt.srtt, rt.var, rt.rto), (50, 13, 127));
+        // `updated` is shared: update at t=3000 blocks peer adoption until
+        // t>=6000 even though updatePeerRTO has never run.
+        rt.update_peer(999, 5000);
+        assert_eq!(rt.rto, 127, "peer rto rate-limited by the shared stamp");
+        rt.update_peer(999, 6000);
+        assert_eq!(rt.rto, 999);
     }
 
     /// A due segment retransmits with `timeout=now+rto`, `ts=now`, transmit++,
@@ -2215,13 +2282,18 @@ mod tests {
         );
         let mut g = Obfs::Wireguard;
         assert_eq!(g.header(), vec![4, 0, 0, 0]);
-        // DNS — default baidu question, id fixed at init.
-        if let Obfs::Dns { rr } = Obfs::new("dns", None).unwrap() {
-            assert_eq!(rr[2..12], [1, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
-            assert_eq!(&rr[12..], b"\x03www\x05baidu\x03com\x00\x00\x01\x00\x01");
-        } else {
-            panic!("not dns");
-        }
+        // DNS — default baidu question; `serializeBytes:` stamps the
+        // current number over rr[0..2] then increments it, so the query id
+        // walks upward per packet. The count fields are the u64 `16777217`
+        // stored little-endian: flags 0100, qd 0001, an/ns/ar zero.
+        let mut dns = Obfs::new("dns", None).unwrap();
+        let first = dns.header();
+        let second = dns.header();
+        assert_eq!(&first[2..12], &[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&first[12..], b"\x03www\x05baidu\x03com\x00\x00\x01\x00\x01");
+        let id0 = u16::from_be_bytes([first[0], first[1]]);
+        let id1 = u16::from_be_bytes([second[0], second[1]]);
+        assert_eq!(id1, id0.wrapping_add(1), "the query id walks upward");
     }
 
     /// The `DLWQuicSocket` arm — `serializeBytes:` stamps the head into
@@ -2258,7 +2330,9 @@ mod tests {
         )
         .unwrap();
         let c = Cfg::from_options(Some(&o));
-        assert_eq!((c.mtu, c.tti, c.uplink, c.downlink), (1400, 40, 2, 10));
+        // `CBZ` at 0x10044B968: a nonzero downlink collapses to 20 — the
+        // option is honored only as 0, which then stays 0.
+        assert_eq!((c.mtu, c.tti, c.uplink, c.downlink), (1400, 40, 2, 20));
         assert!(c.congestion);
         assert_eq!(c.obfs_name, "utp");
         assert_eq!(c.seed.as_deref(), Some("s"));
@@ -2266,6 +2340,15 @@ mod tests {
         let o: serde_json::Value = serde_json::from_str(r#"{"mtu":10,"tti":500}"#).unwrap();
         let c = Cfg::from_options(Some(&o));
         assert_eq!((c.mtu, c.tti), (1350, 50));
+        // downlinkCapacity:0 survives (the only way the key has an effect);
+        // `intValue`/`boolValue` accept the JSON string forms too.
+        let o: serde_json::Value = serde_json::from_str(
+            r#"{"uplinkCapacity":"3","downlinkCapacity":0,"congestion":"yes"}"#,
+        )
+        .unwrap();
+        let c = Cfg::from_options(Some(&o));
+        assert_eq!((c.uplink, c.downlink), (3, 0));
+        assert!(c.congestion);
     }
 
     /// Concat walk — several segments in one datagram; conv mismatches are
