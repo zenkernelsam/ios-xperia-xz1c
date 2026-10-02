@@ -30,6 +30,12 @@ pub const CMD_CONNECT: u8 = 0x01;
 /// `ATYP addr port len(2) CRLF payload`, per the spec §2.7 ports.
 pub const CMD_UDP_ASSOCIATE: u8 = 0x03;
 
+/// `generateAuthData`'s flag-8 arm: `server.xtls && !isDatagram &&
+/// (flags & 0x26) == 0` swaps CONNECT for `0xF0` — the node's signal that
+/// this stream speaks XTLS. The read/write/close paths never test flag 8,
+/// so the head is the whole difference.
+pub const CMD_XTLS_CONNECT: u8 = 0xF0;
+
 /// The credential a Trojan request carries: the lowercase hex SHA-224 of the
 /// password, 56 characters.
 pub fn password_hash(password: &str) -> String {
@@ -248,6 +254,22 @@ impl Trojan {
         super::vmess::gost_conn(&self.srv, &mut pool)
     }
 
+    /// `backendConnectWithHost`'s flag-8 arm: `xtls && !isDatagram &&
+    /// !(flags & 0x26)` — 0x26 being ws(2)/ss(4)/httpupgrade(0x20). h2/grpc
+    /// set no flag, so a promoted member stream keeps 0xF0; mux never
+    /// reaches this (`supportsMux` gates xtls out, and `generateMuxData`
+    /// has no xtls arm anyway). Datagram heads stay `0x03`.
+    fn connect_cmd(&self) -> u8 {
+        if self.srv.xtls != 0
+            && self.ss_overlay.is_none()
+            && !matches!(self.srv.obfs.as_str(), "websocket" | "httpupgrade")
+        {
+            CMD_XTLS_CONNECT
+        } else {
+            CMD_CONNECT
+        }
+    }
+
     /// `dial`'s body with the node transport parameterised — `dial_over`
     /// hands in the forward hop's pipe instead of a fresh TCP connect.
     fn dial_inner(
@@ -255,7 +277,7 @@ impl Trojan {
         transport: Option<Box<dyn Stream>>,
         target: &str,
     ) -> io::Result<Box<dyn Stream>> {
-        let head = request_head(&self.password, CMD_CONNECT, target)
+        let head = request_head(&self.password, self.connect_cmd(), target)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         // The head goes first, and the relay's first write of payload follows
         // it on the same stream, which is exactly the wire layout.
@@ -671,6 +693,73 @@ mod tests {
             wire_off: 0,
         };
         (chan, state)
+    }
+
+    /// `generateAuthData`'s flag-8 arm: `xtls && !isDatagram &&
+    /// !(flags & 0x26)` swaps CONNECT for `0xF0` — ws(2), the SS
+    /// overlay(4) and httpupgrade(0x20) each keep `0x01`; h2/grpc set no
+    /// flag and keep `0xF0`.
+    #[test]
+    fn an_xtls_node_sends_command_f0() {
+        let trojan = |obfs: &str, xtls: u8, ss_overlay: Option<(String, String)>| {
+            let srv = Server {
+                obfs: obfs.into(),
+                xtls,
+                ..node("n.example", 443)
+            };
+            Trojan {
+                host: srv.host.clone(),
+                port: srv.port,
+                password: srv.password.clone(),
+                tls: None,
+                gost_sessions: Mutex::new(Vec::new()),
+                ss_overlay,
+                h2_pool: crate::backend::H2Pool::new(&srv),
+                srv,
+            }
+        };
+        assert_eq!(trojan("", 1, None).connect_cmd(), CMD_XTLS_CONNECT);
+        assert_eq!(trojan("", 2, None).connect_cmd(), CMD_XTLS_CONNECT);
+        assert_eq!(trojan("", 0, None).connect_cmd(), CMD_CONNECT);
+        assert_eq!(trojan("h2", 1, None).connect_cmd(), CMD_XTLS_CONNECT);
+        assert_eq!(trojan("grpc", 1, None).connect_cmd(), CMD_XTLS_CONNECT);
+        assert_eq!(trojan("websocket", 1, None).connect_cmd(), CMD_CONNECT);
+        assert_eq!(trojan("httpupgrade", 1, None).connect_cmd(), CMD_CONNECT);
+        assert_eq!(
+            trojan("", 1, Some(("aes-128-gcm".into(), "pw".into()))).connect_cmd(),
+            CMD_CONNECT
+        );
+    }
+
+    /// The `0xF0` actually reaches the wire: a chained `dial_over` on a
+    /// plain transport writes hash, CRLF, `0xF0`, then the address block.
+    #[test]
+    fn the_xtls_head_goes_on_the_wire() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(PipeState {
+            writable: true,
+            ..Default::default()
+        }));
+        let srv = Server {
+            xtls: 1,
+            ..node("n.example", 443)
+        };
+        let backend = new(&srv).unwrap();
+        backend
+            .dial_over(
+                Box::new(Pipe {
+                    state: std::sync::Arc::clone(&state),
+                }),
+                "example.com:443",
+            )
+            .unwrap();
+        let written = state.lock().unwrap().written.clone();
+        assert_eq!(
+            std::str::from_utf8(&written[..56]).unwrap(),
+            password_hash("shadowcore-trojan")
+        );
+        assert_eq!(&written[56..59], &[b'\r', b'\n', CMD_XTLS_CONNECT]);
+        assert_eq!(written[59], 3, "ATYP 3 — domain");
+        assert_eq!(&written[written.len() - 2..], b"\r\n");
     }
 
     /// The associate head is the same layout with cmd 0x03 and the dialed
