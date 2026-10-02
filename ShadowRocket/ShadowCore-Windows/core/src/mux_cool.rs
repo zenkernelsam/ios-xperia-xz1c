@@ -532,9 +532,11 @@ impl MuxSession {
                     wakes: HashMap::new(),
                     ended: HashSet::new(),
                     dead: None,
-                    // A fresh session starts idle — `markSessionIdle` never
-                    // ran, but the group's cleanup treats it the same.
-                    idle_since: Some(std::time::Instant::now()),
+                    // `idleSince` stays 0 until the first
+                    // `removeStreamId:` empties the session —
+                    // `shouldCleanupAfterIdleTimeout:` requires it > 0,
+                    // so a never-used session is never idle-eligible.
+                    idle_since: None,
                     consumed: 0,
                     reads_paused: false,
                     reuse_times: 0,
@@ -1138,7 +1140,9 @@ mod tests {
         let io = TcpStream::connect(addr).unwrap();
         let sess = MuxSession::new(Box::new(crate::io_util::TcpStreamBox(io)), false).unwrap();
         assert!(!sess.is_full());
-        assert!(sess.idle_expired(Duration::ZERO)); // fresh session is idle
+        // `idleSince = 0` at init — a fresh session is never idle-eligible
+        // (`shouldCleanupAfterIdleTimeout:` requires `idleSince > 0`).
+        assert!(!sess.idle_expired(Duration::ZERO));
         let mut streams = Vec::new();
         for _ in 0..7 {
             streams.push(sess.open(vec![0, 80, 1, 10, 0, 0, 1], false).unwrap());

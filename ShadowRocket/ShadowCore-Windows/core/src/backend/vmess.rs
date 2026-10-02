@@ -813,10 +813,23 @@ impl Vmess {
     }
 }
 
-/// `-[DLWMuxSessionGroup setIdleOptionWithString:]` — the binary reads the
-/// `keepalive` "check,timeout,min" triple; our `keepalive` field carries the
-/// seconds, so `< 5` falls back to the binary's `15 + arc4random(15)` default.
+/// `-[DLWMuxSessionGroup initWithServer:manager:]` — `setIdleOptionWithString:`
+/// (the `keepalive` "check,timeout,min" triple) runs for AnyTLS and Snell
+/// only; those are `isPoolMode` groups whose pick-time predicate is
+/// `shouldCleanupAfterIdleTimeout:idleSessionTimeout`. Every other mux
+/// session leaves `idleSessionTimeout = 0`, so that check never fires —
+/// its empty sessions are killed by the per-session `idleTimer` instead:
+/// `resumeIdleTimer` arms `_idleTimeout` (the init constant 10s) on the
+/// last stream's removal and the expiry block disconnects the session.
+/// The lazy pick-time equivalent is a fixed 10s `idle_expired`.
 pub(crate) fn mux_idle_timeout(srv: &Server) -> std::time::Duration {
+    if !matches!(srv.kind.as_str(), "AnyTLS" | "Snell") {
+        return std::time::Duration::from_secs(10);
+    }
+    // `setIdleOptionWithString:` — `keepalive` carries "check,timeout,min";
+    // a lone number lands on `check`, `timeout < 5` falls back to the
+    // (possibly clamped) check interval, `check < 5` to
+    // `15 + arc4random_uniform(15)`.
     let secs = if srv.keepalive >= 5 {
         srv.keepalive
     } else {
@@ -983,24 +996,21 @@ pub(crate) fn gost_conn(
     Ok(sess)
 }
 
-/// `sessionForConnection:` — evict dead sessions and idle-expired ones past
-/// `minIdleSession = 1`, then hand back the first that is not `isFull`
-/// (`total > 7`). `None` means the caller opens a fresh session.
+/// `sessionWithServer:` — the pick predicate removes each entry that is
+/// `shouldRemove` (dead transport, or the per-session `_idleTimeout = 10s`
+/// empty kill the `idle` argument emulates lazily), idle-expired under the
+/// group's `idleSessionTimeout` (only AnyTLS/Snell pool groups set one —
+/// callers pass 10s for the non-pool session timer), or stale under
+/// `server.updated` (our pools are per-server, so that arm never applies).
+/// A session that is `isFull` when the scan reaches it is dropped in
+/// non-pool mode (pool mode would stop the scan instead — no caller is a
+/// pool). The first survivor wins; `open` marks it active.
 pub(crate) fn mux_pick<S: SessionPool>(
     pool: &mut Vec<Arc<S>>,
     idle: std::time::Duration,
 ) -> Option<Arc<S>> {
-    pool.retain(|s| s.usable());
-    let mut kept_idle = 0usize;
-    pool.retain(|s| {
-        if s.stream_count() == 0 && s.idle_expired(idle) {
-            kept_idle += 1;
-            kept_idle <= 1
-        } else {
-            true
-        }
-    });
-    pool.iter().find(|s| !s.is_full()).cloned()
+    pool.retain(|s| s.usable() && !s.idle_expired(idle) && !s.is_full());
+    pool.first().cloned()
 }
 
 /// The mux branch of `-[DLWChainSocket setServer:]` for this class: socket
@@ -4348,5 +4358,87 @@ mod tests {
         let mut buf = [0u8; 64];
         let n = s.read(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"enc-pong");
+    }
+
+    /// `sessionWithServer:`'s pick predicate — every entry that is dead,
+    /// idle-expired (the non-pool `_idleTimeout = 10s` kill emulated
+    /// lazily) or `isFull` is removed from the group; the first survivor
+    /// is the pick. Non-pool mode has no `minIdleSession` keep.
+    #[test]
+    fn mux_pick_evicts_dead_idle_and_full() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct S {
+            usable: bool,
+            empty: bool,
+            expired: bool,
+            full: bool,
+            opened: AtomicBool,
+        }
+        impl S {
+            fn s(usable: bool, empty: bool, expired: bool, full: bool) -> S {
+                S {
+                    usable,
+                    empty,
+                    expired,
+                    full,
+                    opened: AtomicBool::new(false),
+                }
+            }
+        }
+        impl SessionPool for S {
+            fn usable(&self) -> bool {
+                self.usable
+            }
+            fn stream_count(&self) -> usize {
+                usize::from(!self.empty)
+            }
+            fn idle_expired(&self, _t: std::time::Duration) -> bool {
+                self.empty && self.expired
+            }
+            fn is_full(&self) -> bool {
+                self.full
+            }
+        }
+        let dead = Arc::new(S::s(false, true, false, false));
+        let idle = Arc::new(S::s(true, true, true, false));
+        let full = Arc::new(S::s(true, false, false, true));
+        let good = Arc::new(S::s(true, false, false, false));
+        let spare = Arc::new(S::s(true, true, false, false));
+        let mut pool: Vec<Arc<S>> = vec![
+            dead.clone(),
+            idle.clone(),
+            full.clone(),
+            good.clone(),
+            spare.clone(),
+        ];
+        let pick = mux_pick(&mut pool, std::time::Duration::from_secs(10)).unwrap();
+        assert!(Arc::ptr_eq(&pick, &good));
+        let remaining: Vec<bool> = pool
+            .iter()
+            .map(|s| Arc::ptr_eq(s, &good) || Arc::ptr_eq(s, &spare))
+            .collect();
+        assert_eq!(pool.len(), 2);
+        assert!(remaining.iter().all(|x| *x));
+        // `markSessionActive` rides `open` — the pool only hands back refs.
+        good.opened.store(true, Ordering::SeqCst);
+        let _ = Ordering::SeqCst;
+    }
+
+    /// `initWithServer:manager:` — the keepalive triple applies to the
+    /// AnyTLS/Snell pool groups; every other mux kind keeps
+    /// `idleSessionTimeout = 0` and its empties fall to the per-session
+    /// `_idleTimeout = 10` kill.
+    #[test]
+    fn mux_idle_timeout_is_kind_gated() {
+        let mut srv = node("Vmess");
+        srv.keepalive = 300;
+        assert_eq!(mux_idle_timeout(&srv), std::time::Duration::from_secs(10));
+        srv.kind = "Snell".into();
+        srv.keepalive = 30;
+        assert_eq!(mux_idle_timeout(&srv), std::time::Duration::from_secs(30));
+        // `timeout < 5` → the clamped check interval `15 + arc4random(15)`.
+        srv.keepalive = 0;
+        let t = mux_idle_timeout(&srv).as_secs();
+        assert!((15..30).contains(&t));
     }
 }

@@ -935,7 +935,9 @@ impl H2MuxSession {
                     next_h2sid: 1,
                     goaway: false,
                     dead: None,
-                    idle_since: Some(Instant::now()),
+                    // `idleSince` stays 0 until the first emptied session —
+                    // `shouldCleanupAfterIdleTimeout:` requires it > 0.
+                    idle_since: None,
                     reuse_times: 0,
                     max_reuse: max_reuse_times(),
                     grpc: is_grpc(srv),
@@ -1261,7 +1263,7 @@ mod tests {
             next_h2sid: 1,
             goaway: false,
             dead: None,
-            idle_since: Some(Instant::now()),
+            idle_since: None,
             reuse_times: 0,
             max_reuse: 16,
             grpc,

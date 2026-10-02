@@ -1367,7 +1367,8 @@ impl XhttpSession {
                 h3: (cfg.http_version == 3).then(crate::xhttp3::H3Pool::new),
                 next_id: 1,
                 dead: None,
-                idle_since: Some(Instant::now()),
+                // `idleSince` stays 0 until the first emptied session.
+                idle_since: None,
                 reuse_times: 0,
                 max_reuse: max_reuse_times(),
             }),

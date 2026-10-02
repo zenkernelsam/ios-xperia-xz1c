@@ -876,7 +876,8 @@ impl Session {
                     wakes: HashMap::new(),
                     ended: HashSet::new(),
                     dead: None,
-                    idle_since: Some(std::time::Instant::now()),
+                    // `idleSince` stays 0 until the first emptied session.
+                    idle_since: None,
                     reuse_times: 0,
                 }),
                 avail: Condvar::new(),
