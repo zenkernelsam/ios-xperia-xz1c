@@ -1404,7 +1404,6 @@ handles_delta,worker_exit,cleanup,status,reason,head,fingerprint,suite,stamp";
                 }
             }
             peer_exit(&format!("ss-peer-{method}"), &mut child);
-            let _ = child.kill();
         }
         emit_missing(&expected);
         let st1 = proc_stats();
@@ -1457,7 +1456,6 @@ handles_delta,worker_exit,cleanup,status,reason,head,fingerprint,suite,stamp";
                         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
                         matrix(&tag, addr, sink, &[1, 8], socks5_connect);
                         peer_exit(&tag, &mut child);
-                        let _ = child.kill();
                     }
                     None => {
                         for l in matrix_labels(&tag, &[1, 8]) {
@@ -1467,7 +1465,6 @@ handles_delta,worker_exit,cleanup,status,reason,head,fingerprint,suite,stamp";
                 }
             }
             peer_exit(&format!("ss-peer-{method}"), &mut peer_child);
-            let _ = peer_child.kill();
         }
         emit_missing(&expected);
         let (jr, cr, jc, cc) = csv_jsonl_parity();
