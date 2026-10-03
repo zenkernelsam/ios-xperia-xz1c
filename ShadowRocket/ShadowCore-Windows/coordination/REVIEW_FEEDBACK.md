@@ -98,3 +98,17 @@ candidate_fingerprint: 60bcf50d0111613e6822b3466cc1079bd46f1ec0476a36c653c62b850
 decision: APPROVED_WITH_LIMITS
 
 定向 fmt/server-flight/wire/QUIC 全部 exit 0。release 首跑 1622/1/191 exit 101 为负载时序 flake，同码重跑 1623/0/191 exit 0。三套件均实际协商并解码；限制保留 1-RTT/Retry/key update、server 多片、Mach-O/性能等价。
+
+## R060 — 真实 Retry 与 post-Retry Initial key schedule 复审
+
+review_id: R060
+task_id: QUIC-real-retry-post-retry-key-schedule
+reviewed_branch: main
+reviewed_head: 7c3858d1febfd3a4d9b5fda910f74d68790d3ec3
+candidate_head: 7c3858d1febfd3a4d9b5fda910f74d68790d3ec3
+reviewed_fingerprint: 8af1b295296132de2c7da2161e3445fc248e79a8c95e7516d26e6694910f441f
+candidate_fingerprint: 8af1b295296132de2c7da2161e3445fc248e79a8c95e7516d26e6694910f441f
+decision: APPROVED_WITH_LIMITS
+
+证据：真实 Retry/server-flight 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191；全部 exit 0。Retry SCID→client Initial DCID 与新密钥解码均有断言。限制保留 1-RTT/key update/natural server fragmentation/interop/Mach-O/performance。
+

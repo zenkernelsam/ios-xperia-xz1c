@@ -211,3 +211,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - PID 23656 read first; PID 26476 not used.
 - R059 decision: APPROVED_WITH_LIMITS. Handshake packet protection now covers all three QUIC TLS suites with real negotiation and TP decode. Directional tests: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6. Release run A flaked 1622/1/191 exit 101; same-code run B passed 1623/0/191 exit 0.
 - Limits: 1-RTT, Retry, key update, natural server fragmentation, Mach-O and PacketTunnel performance equivalence.
+
+## R060 checkpoint (2026-10-04)
+
+- Candidate 7c3858d1febfd3a4d9b5fda910f74d68790d3ec3; fingerprint 8af1b295296132de2c7da2161e3445fc248e79a8c95e7516d26e6694910f441f; candidate matched before/after.
+- PID 23656 read first; PID 26476 not used.
+- R060 decision: APPROVED_WITH_LIMITS. Real Endpoint::retry produces Retry; reissued Initial DCID equals Retry SCID and decodes with current-flight key schedule across all three suites.
+- Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0. Limits: 1-RTT/key update/natural fragmentation/interop/Mach-O/performance.

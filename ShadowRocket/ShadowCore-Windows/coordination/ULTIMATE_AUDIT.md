@@ -307,3 +307,7 @@ Candidate 0e9710b2 / fingerprint 59531483 closes the peer-side gap with a real i
 ## R059 — three-suite Handshake packet protection approved with limits
 
 Candidate b86070aa / fingerprint 60bcf50d generalizes Handshake decode to AES-128-GCM/SHA-256, AES-256-GCM/SHA-384 and ChaCha20-Poly1305/SHA-256, with real three-suite negotiation and server TP checks. Directional evidence all passed; release run A had one load flake, same-code run B passed 1623/0/191. 1-RTT, Retry, key update, natural fragmentation, Mach-O and PacketTunnel performance equivalence remain unverified.
+
+## R060 — real Retry and post-Retry key schedule approved with limits
+
+Candidate 7c3858d1 / fingerprint 8af1b295 adds real in-process Endpoint::retry coverage. Retry SCID is observed on wire, the client reissues Initial under that DCID, and current-flight Initial secrets decode client TP; server TP remains verified across AES-128, AES-256 and ChaCha20. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. 1-RTT/key update, natural server fragmentation, interop, Mach-O and PacketTunnel performance equivalence remain unverified.

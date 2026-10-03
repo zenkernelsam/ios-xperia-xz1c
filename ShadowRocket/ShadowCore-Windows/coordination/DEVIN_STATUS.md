@@ -43,8 +43,8 @@ cargo test --release --bin shadowcore -- --test-threads=1
 
 status: READY_FOR_REVIEW
 iteration: W4-001
-candidate_head: PENDING
-candidate_fingerprint: PENDING
+candidate_head: 7c3858d1febfd3a4d9b5fda910f74d68790d3ec3
+candidate_fingerprint: 8af1b295296132de2c7da2161e3445fc248e79a8c95e7516d26e6694910f441f
 feedback_seen: R059
 updated_at: 2026-10-04
 

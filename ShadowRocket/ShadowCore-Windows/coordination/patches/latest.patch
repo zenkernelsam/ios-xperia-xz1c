@@ -1,86 +1,87 @@
-diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-15-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-15-to-devin.md
+diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-16-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-16-to-devin.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..8052fd9bc47f61fbcb0b127804cd3f58036718b3
+index 0000000000000000000000000000000000000000..f9a931c1b167328befc6d74e2c49268586eceaf5
 --- /dev/null
-+++ b/ShadowRocket/ShadowCore-Windows/_relay/round-15-to-devin.md
++++ b/ShadowRocket/ShadowCore-Windows/_relay/round-16-to-devin.md
 @@ -0,0 +1,17 @@
-+# R059 — Handshake 三套件通用包保护复审
++# R060 — 真实 Retry 与 post-Retry Initial key schedule 复审
 +
-+review_id: R059
-+task_id: QUIC-handshake-packet-suite-generalization
++review_id: R060
++task_id: QUIC-real-retry-post-retry-key-schedule
 +reviewed_branch: main
-+reviewed_head: b86070aa4697ec864de67ba84d39e29ba85fc55b
-+candidate_head: b86070aa4697ec864de67ba84d39e29ba85fc55b
-+candidate_fingerprint: 60bcf50d0111613e6822b3466cc1079bd46f1ec0476a36c653c62b850508a89c
++reviewed_head: 7c3858d1febfd3a4d9b5fda910f74d68790d3ec3
++candidate_head: 7c3858d1febfd3a4d9b5fda910f74d68790d3ec3
++candidate_fingerprint: 8af1b295296132de2c7da2161e3445fc248e79a8c95e7516d26e6694910f441f
 +decision: APPROVED_WITH_LIMITS
 +
-+终端：先读 PID 23656 ShadowCore-Continue-in-CLI，最后一行 handover；PID 26476 ClientBench 未使用。candidate_matches=true。
++已先读 PID 23656 ShadowCore-Continue-in-CLI；PID 26476 ClientBench 未使用。main、candidate_matches=true。
 +
-+验证：fmt 0；server-flight 三套件循环 1/0 exit 0；wire 26/0/1 exit 0；QUIC 36/0/6 exit 0。release exact candidate 交付记录：run A 1622/1/191 exit 101（并行负载时序 flake），run B 同码 1623/0/191 exit 0；该 flake 如实保留。
++命令：git_sync pull 0；probe 0；next_action 0；fmt 0；真实 Retry/server-flight 1/0 exit 0；wire 26/0/1 exit 0；QUIC 36/0/6 exit 0；exact release 1623/0/191 exit 0；最终 probe 0。
 +
-+代码证据：PacketSuite 覆盖 AES-128-GCM/SHA-256、AES-256-GCM/SHA-384、ChaCha20-Poly1305/SHA-256；AES HP 使用 ECB，ChaCha HP 使用 QUIC-TLS 5.4.4 sample 派生 keystream；Handshake keylog 三套件均真实协商后解码 ServerHello/EE/0x39 TP。
++证据：in-process quinn Endpoint::retry 产生真实 Retry datagram；client 重发 Initial 的 DCID 逐字节等于 Retry SCID；解码器按当前飞行 DCID 重推导 Initial secrets，client TP 与基线一致；server Initial/Handshake 三套件 TP 继续命中。retry=false/true × AES-128/AES-256/ChaCha20 共 6 例。
 +
-+限制：短包头 1-RTT、Retry、key update、自然多片 server Initial、跨实现互操作、Mach-O 与 PacketTunnel 性能等价未验证。首次 release flake 需在后续负载审计中继续记录。
++限制：短包头 1-RTT、key update、自然多片 server Initial、跨实现互操作、Mach-O 与 PacketTunnel 性能等价未验证。
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-index 7348466725ef33757dcc006087903d3eae09ca3a..4bc81735c338ba157afb8bd382384b2148ad7eb8 100644
+index 4bc81735c338ba157afb8bd382384b2148ad7eb8..13a919db04ccf266b94a9f881ea8181d3ed0ccf0 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-@@ -204,3 +204,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
- - PID 23656 ShadowCore screen was read first; ClientBench PID 26476 was not used.
- - R058 decision: APPROVED_WITH_LIMITS. Real in-process quinn client/server captures decode server Initial ServerHello and Handshake EncryptedExtensions TP. AES-128-only, single server Initial, 1-RTT/Retry/peer order and PacketTunnel equivalence remain limited.
- - Evidence: fmt 0; server-flight 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0.
+@@ -211,3 +211,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
+ - PID 23656 read first; PID 26476 not used.
+ - R059 decision: APPROVED_WITH_LIMITS. Handshake packet protection now covers all three QUIC TLS suites with real negotiation and TP decode. Directional tests: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6. Release run A flaked 1622/1/191 exit 101; same-code run B passed 1623/0/191 exit 0.
+ - Limits: 1-RTT, Retry, key update, natural server fragmentation, Mach-O and PacketTunnel performance equivalence.
 +
-+## R059 checkpoint (2026-10-04)
++## R060 checkpoint (2026-10-04)
 +
-+- Candidate b86070aa4697ec864de67ba84d39e29ba85fc55b; fingerprint 60bcf50d0111613e6822b3466cc1079bd46f1ec0476a36c653c62b850508a89c; candidate matched before/after.
++- Candidate 7c3858d1febfd3a4d9b5fda910f74d68790d3ec3; fingerprint 8af1b295296132de2c7da2161e3445fc248e79a8c95e7516d26e6694910f441f; candidate matched before/after.
 +- PID 23656 read first; PID 26476 not used.
-+- R059 decision: APPROVED_WITH_LIMITS. Handshake packet protection now covers all three QUIC TLS suites with real negotiation and TP decode. Directional tests: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6. Release run A flaked 1622/1/191 exit 101; same-code run B passed 1623/0/191 exit 0.
-+- Limits: 1-RTT, Retry, key update, natural server fragmentation, Mach-O and PacketTunnel performance equivalence.
++- R060 decision: APPROVED_WITH_LIMITS. Real Endpoint::retry produces Retry; reissued Initial DCID equals Retry SCID and decodes with current-flight key schedule across all three suites.
++- Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0. Limits: 1-RTT/key update/natural fragmentation/interop/Mach-O/performance.
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-index c667b2c97d8880500bd05a63d74490e8549f04e6..1107eaaa37180e9c40e0dfe8dedb0b3d37f7bacb 100644
+index 1bea1d7dd91d3d22a2d25a452068ce4ece3b118b..b44de0f683082edccee6827f24774ed6a19ae9c5 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-@@ -47,8 +47,8 @@ Initial 实测单片;Mach-O/PacketTunnel 性能等价 UNVERIFIED。
+@@ -43,8 +43,8 @@ cargo test --release --bin shadowcore -- --test-threads=1
  
  status: READY_FOR_REVIEW
  iteration: W4-001
 -candidate_head: PENDING
 -candidate_fingerprint: PENDING
-+candidate_head: b86070aa4697ec864de67ba84d39e29ba85fc55b
-+candidate_fingerprint: 60bcf50d0111613e6822b3466cc1079bd46f1ec0476a36c653c62b850508a89c
- feedback_seen: R058
++candidate_head: 7c3858d1febfd3a4d9b5fda910f74d68790d3ec3
++candidate_fingerprint: 8af1b295296132de2c7da2161e3445fc248e79a8c95e7516d26e6694910f441f
+ feedback_seen: R059
  updated_at: 2026-10-04
  
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 1a729c4d66d32c722a9772e40f81ee7781fa03e6..44abb64bd00049fe27501d947085e10e9f95cf51 100644
+index 44abb64bd00049fe27501d947085e10e9f95cf51..ff54ffe5aa7779fc1b49933b43c9bc37e94b4b4c 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -85,3 +85,16 @@ candidate_fingerprint: 59531483db344c41fcfc03ba36b1bfdff0b8c943bbf5df0b1d6f28af7
+@@ -98,3 +98,17 @@ candidate_fingerprint: 60bcf50d0111613e6822b3466cc1079bd46f1ec0476a36c653c62b850
  decision: APPROVED_WITH_LIMITS
  
- 证据：fmt 0；server-flight 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191，全部 exit 0。真实 in-process quinn server-flight 已解码 ServerHello 与 EncryptedExtensions TP。限制保留：AES-128-only、单片 server Initial、Retry/1-RTT/peer order、Mach-O 和 PacketTunnel 性能等价。
+ 定向 fmt/server-flight/wire/QUIC 全部 exit 0。release 首跑 1622/1/191 exit 101 为负载时序 flake，同码重跑 1623/0/191 exit 0。三套件均实际协商并解码；限制保留 1-RTT/Retry/key update、server 多片、Mach-O/性能等价。
 +
-+## R059 — Handshake 三套件通用包保护复审
++## R060 — 真实 Retry 与 post-Retry Initial key schedule 复审
 +
-+review_id: R059
-+task_id: QUIC-handshake-packet-suite-generalization
++review_id: R060
++task_id: QUIC-real-retry-post-retry-key-schedule
 +reviewed_branch: main
-+reviewed_head: b86070aa4697ec864de67ba84d39e29ba85fc55b
-+candidate_head: b86070aa4697ec864de67ba84d39e29ba85fc55b
-+reviewed_fingerprint: 60bcf50d0111613e6822b3466cc1079bd46f1ec0476a36c653c62b850508a89c
-+candidate_fingerprint: 60bcf50d0111613e6822b3466cc1079bd46f1ec0476a36c653c62b850508a89c
++reviewed_head: 7c3858d1febfd3a4d9b5fda910f74d68790d3ec3
++candidate_head: 7c3858d1febfd3a4d9b5fda910f74d68790d3ec3
++reviewed_fingerprint: 8af1b295296132de2c7da2161e3445fc248e79a8c95e7516d26e6694910f441f
++candidate_fingerprint: 8af1b295296132de2c7da2161e3445fc248e79a8c95e7516d26e6694910f441f
 +decision: APPROVED_WITH_LIMITS
 +
-+定向 fmt/server-flight/wire/QUIC 全部 exit 0。release 首跑 1622/1/191 exit 101 为负载时序 flake，同码重跑 1623/0/191 exit 0。三套件均实际协商并解码；限制保留 1-RTT/Retry/key update、server 多片、Mach-O/性能等价。
++证据：真实 Retry/server-flight 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191；全部 exit 0。Retry SCID→client Initial DCID 与新密钥解码均有断言。限制保留 1-RTT/key update/natural server fragmentation/interop/Mach-O/performance。
++
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index 8f50ed218446380ac99f0a94dd68f10df0eec048..fb6cbe4676749f67bca870161676974cad795f17 100644
+index fb6cbe4676749f67bca870161676974cad795f17..a4f350e325289f6d2a7c652d9950add0de71d30e 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -303,3 +303,7 @@ Candidate bd950601 / fingerprint e23a6e07 closes the earlier synthetic-only gap
- ## R058 — server flight Initial/Handshake wire evidence approved with limits
+@@ -307,3 +307,7 @@ Candidate 0e9710b2 / fingerprint 59531483 closes the peer-side gap with a real i
+ ## R059 — three-suite Handshake packet protection approved with limits
  
- Candidate 0e9710b2 / fingerprint 59531483 closes the peer-side gap with a real in-process quinn client/server datagram exchange. Server Initial ServerHello and Handshake EncryptedExtensions transport parameters decode and match the TUIC-class server config. Evidence: wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Decoder scope is AES-128-GCM/SHA-256 only; natural server Initial fragmentation, other TLS suites, 1-RTT, Retry control, Mach-O and PacketTunnel performance equivalence remain unverified.
+ Candidate b86070aa / fingerprint 60bcf50d generalizes Handshake decode to AES-128-GCM/SHA-256, AES-256-GCM/SHA-384 and ChaCha20-Poly1305/SHA-256, with real three-suite negotiation and server TP checks. Directional evidence all passed; release run A had one load flake, same-code run B passed 1623/0/191. 1-RTT, Retry, key update, natural fragmentation, Mach-O and PacketTunnel performance equivalence remain unverified.
 +
-+## R059 — three-suite Handshake packet protection approved with limits
++## R060 — real Retry and post-Retry key schedule approved with limits
 +
-+Candidate b86070aa / fingerprint 60bcf50d generalizes Handshake decode to AES-128-GCM/SHA-256, AES-256-GCM/SHA-384 and ChaCha20-Poly1305/SHA-256, with real three-suite negotiation and server TP checks. Directional evidence all passed; release run A had one load flake, same-code run B passed 1623/0/191. 1-RTT, Retry, key update, natural fragmentation, Mach-O and PacketTunnel performance equivalence remain unverified.
++Candidate 7c3858d1 / fingerprint 8af1b295 adds real in-process Endpoint::retry coverage. Retry SCID is observed on wire, the client reissues Initial under that DCID, and current-flight Initial secrets decode client TP; server TP remains verified across AES-128, AES-256 and ChaCha20. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. 1-RTT/key update, natural server fragmentation, interop, Mach-O and PacketTunnel performance equivalence remain unverified.
