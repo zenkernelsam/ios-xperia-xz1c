@@ -1,5 +1,59 @@
 # Devin 交付状态
 
+## R060 — 1-RTT 短包头解密到 HANDSHAKE_DONE + odcid 语义修正
+
+R060 批准 Retry 与 post-Retry key schedule,保留"短包头 1-RTT 未
+覆盖"。本轮补全应用流量密钥空间的解密,并修正一个真实行为发现
+(commit `df6090a7`):
+
+- `decode_1rtt(dgram, dcil, keys, expected)` —— 先按 Length 字段
+  跳过前缀 coalesced 长包头(与 `dgram_crypto` 同路径,Retry 不会
+  与短包共 datagram → None);短包头 HP 解低 5 位(`& 0x1f`):
+  2 保留位 + key_phase + pn_len;pn_len 字节截断 PN 经
+  `reconstruct_pn`(RFC 9000 A.3,expected=largest+1 滚动)重建;
+  AEAD 用 `SERVER_TRAFFIC_SECRET_0` 派生的 `PacketKeys` 开。返回
+  `(pn, plaintext)`。
+- 断言(server→client 方向):dcil 取 client Initial 的 SCID 长度
+  (client 发的 CID 即 server 1-RTT 的 DCID);逐 server datagram
+  尝试解码,`expected` 滚动;用 `frame_end` 走帧在明文里找
+  **HANDSHAKE_DONE(0x1e)** —— RFC 9001 要求 server 握手完成后
+  必发,完美真实断言目标。`decoded_1rtt > 0 && saw_done` 全 6 例
+  命中。
+- `odcid_of` 语义修正(真实行为发现)—— client 收到 server
+  Initial 后把**所有**后续包(含重发 Initial)的 DCID 换成 server
+  SCID。server initial secrets 的真正输入 = server **实际回应**
+  的 client Initial:最后一个 DCID ≠ server Initial SCID 的 client
+  Initial(无 retry → 原始随机 DCID;有 retry → 重发包的 Retry
+  SCID)。`server_scid` 必须仅取自 **ptype-0 Initial** 包(Retry
+  的 SCID 不同 —— 那恰是重发包的 DCID)。
+- 顺带实证:quinn 把 `[Initial|Handshake]` coalesce 进**单个**
+  1200B datagram(`(0,0,90)+(2,0,1012)` 同帧解出),解码器按
+  Length 字段逐包走自然处理。
+- 泵循环 break 条件追加"至少一个短包头 server datagram 已捕获",
+  保证 HANDSHAKE_DONE 所在包在窗口内。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_server_flight -- --nocapture  # 1 passed; 0 failed — EXIT=0(6 例,含 1-RTT 断言)
+cargo test wire_                               # 26 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 36 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+                                               # 1623 passed; 0 failed; 191 ignored, 229.49s — EXIT=0
+```
+
+边界保留:key update、自然多片 server Initial、跨实现互操作、
+Mach-O/性能等价仍未覆盖;client 方向 1-RTT 未断言(密钥可得,
+解码路径相同)。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: PENDING
+candidate_fingerprint: PENDING
+feedback_seen: R060
+updated_at: 2026-10-04
+
 ## R059 — 真实 server Retry 反弹 + post-Retry 线级 key schedule
 
 R059 批准三套件包保护通用化,保留限制含"Retry 未覆盖"。本轮把真
@@ -40,13 +94,6 @@ cargo test --release --bin shadowcore -- --test-threads=1
 
 边界保留:短包头 1-RTT、key update、自然多片 server Initial、
 跨实现互操作仍未覆盖;Mach-O/性能等价 UNVERIFIED。
-
-status: READY_FOR_REVIEW
-iteration: W4-001
-candidate_head: 7c3858d1febfd3a4d9b5fda910f74d68790d3ec3
-candidate_fingerprint: 8af1b295296132de2c7da2161e3445fc248e79a8c95e7516d26e6694910f441f
-feedback_seen: R059
-updated_at: 2026-10-04
 
 ## R058 — 包保护解码三套件通用化(AES-256/SHA-384 + ChaCha20)
 
