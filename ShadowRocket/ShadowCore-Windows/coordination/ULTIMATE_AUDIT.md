@@ -33,6 +33,12 @@ Candidate `cf1c1ac039fb8e1bea92ebbe3ae968bca653f620` at fingerprint `bb1c6fa9ba1
 
 The limits are material: PacketTunnel Mach-O is unavailable on Windows, so the matrix proves neither PacketTunnel performance equivalence nor the user's small/low-lock/low-copy/low-memory target. Hy2's CPU/GiB and RSS costs remain optimization targets; release-size/LTO/CRT evidence, A83/Tailscale, A55, portability, and other historical package boundaries remain open. Whole-project completion is not claimed.
 
+## R050 current audit checkpoint (2026-10-03)
+
+Candidate `9834ee31e80581909469f9a384d5a3481f65b03e` at fingerprint `bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47` was reviewed after reading the correct DevinWatchdog screen. R050 approves the evidence/disposition package with limits. The footprint report records an 11.20 MiB release-stripped Windows binary, 17.08 MiB release unstripped, LTO/codegen/strip/panic/CRT/dependency details; the hotspot report measures Hy2 up/c8 at 788.6 CPU-s/GiB and 75.9/150.3 MiB steady/peak RSS and ties the event-driven comparison to PacketTunnel IDA. Boundary evidence explicitly closes A55 as unused, marks A83 demux-only/unsupported data plane on Windows, reconciles portability logs, and supplies A95–A140 rows.
+
+These are evidence approvals, not equivalence claims. PacketTunnel Mach-O remains unavailable for same-harness execution; Hy2 optimization, small-footprint parity, non-Windows target cleanliness, A83 real data plane, and other unsupported surfaces remain open. The ultimate project goal is not complete.
+
 ## Performance evidence backlog (updated 2026-10-02)
 
 The following late commits now have bounded source/IDA evidence notes, but none is a formal acceptance review because Devin's candidate metadata is still the R011-era delivery:

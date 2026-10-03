@@ -35,11 +35,11 @@ The formal ledger covers A1–A94 with reviews R014–R035 (with later bounded c
 | A18–A32 | approved with limits | R029 | changed source or missing per-package evidence |
 | A33–A43e | approved with limits | R031 | changed source or missing per-package evidence |
 | A44–A54 | approved with limits | R014–R020 | changed resolver/QUIC/TLS source |
-| A55 | open inventory finding | R036-F01 | explicit merge/unsupported/omitted disposition required |
+| A55 | closed as unused/omitted with limits | R050 (closes R036-F01) | A54→A56 numbering gap, no A55 commit/source/heading; retain as an explicit unsupported/omitted history item |
 | A56–A66 | approved with limits | R021–R024 | changed source or missing evidence |
 | A67 | approved with limits | R032 | changed source or missing evidence |
 | A68–A82 | approved with limits | R025–R027 | changed source or missing evidence |
-| A83 | P1 open: demux only; no Tailscale control/data plane | R013-F01 | real control/data-plane evidence required |
+| A83 | unsupported/limited: demux only, no Windows Tailscale data plane | R050 (bounded disposition; R013 feature limit remains) | flag/address recognition matches absent-socket behavior; control plane, MagicDNS, exit-node and UDP data plane remain unsupported |
 | A84–A94 | approved with limits | R022–R035 | changed source or missing evidence |
 | A95–A96 | approved with limits | R040 | changed TLS/certificate source |
 | A97 | open disposition | R040-F01 | independent package evidence or explicit unsupported/merged status |
@@ -53,14 +53,14 @@ The formal ledger covers A1–A94 with reviews R014–R035 (with later bounded c
 | Item | State | Owner/evidence | Required proof |
 |---|---|---|---|
 | A55 inventory | open | R036-F01 | merge/unsupported/omitted disposition |
-| Portability | open | R034-F01 | target-by-target reproducible commands/logs |
+| Portability | reconciled but unverified | R050 (R034-F01 bounded close) | Windows host target exit 0; five non-host targets exit 101 in ring/C toolchain/sysroot layer; target-cleanliness remains unverified |
 | W4 B0 benchmark | open | R037-F01 | raw samples and direct baseline; no PacketTunnel parity claim from loopback |
 | Later package inventory | open | R038-F01/R044-F01 | A95–A140 identity/disposition table |
 | A131/A134/A138 boundaries | open | R041-F01 | package identity and review scope |
 | Late commits | mapped and syntax-checked | R042-F01/R044-F02/R045-F04 | 156/156 objects mapped; row 113 is escaped and the current parser reports zero malformed rows |
 | Performance fidelity | limited only | R043 | static/IDA shape accepted; CPU/RSS/throughput/latency still unproved |
 | PacketTunnel performance parity | **unproven** | W4 | same-harness raw comparison or explicit unavailable limitation |
-| Small footprint | **unproven** | W4 | release size, stripped/unstripped, LTO/panic/CRT evidence |
+| Small footprint | measured, not equivalent | R050 | release/debug stripped+unstripped sizes, LTO/panic/CRT/dependency report; PacketTunnel comparison remains unverified |
 | Tailscale real data plane | **unimplemented/unsupported** | R013-F01 | control plane, map, UDP4/UDP6, MagicDNS/exit-node evidence |
 
 ## Late-commit audit queue
@@ -134,6 +134,14 @@ Last updated: R048, 2026-10-03. Current reviewed HEAD: `813411d4896bc7ed9bb4b353
 - R049 decision: W4 `APPROVED_WITH_LIMITS`. PacketTunnel performance parity, release footprint, A83, A55, portability and other historical findings remain open.
 
 Last updated: R049, 2026-10-03. Current reviewed HEAD: `cf1c1ac039fb8e1bea92ebbe3ae968bca653f620`. Current source fingerprint: `bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47`.
+
+## R050 checkpoint (2026-10-03)
+
+- Candidate `9834ee31e80581909469f9a384d5a3481f65b03e`, fingerprint `bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47`; matched before and after review.
+- DevinWatchdog PID `23656` was read first. R050 approved the evidence/disposition package with limits: footprint/hotspots measured, A55 explicitly unused, A83 explicitly unsupported data plane, portability reconciled but unverified.
+- Open performance work: optimize Hy2 QUIC pump (788.6 CPU-s/GiB, 75.9/150.3 MiB RSS), reduce measured hotspot cost, and preserve the honest PacketTunnel-unavailable limit.
+
+Last updated: R050, 2026-10-03. Current reviewed HEAD: `9834ee31e80581909469f9a384d5a3481f65b03e`. Current source fingerprint: `bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47`.
 
 
 

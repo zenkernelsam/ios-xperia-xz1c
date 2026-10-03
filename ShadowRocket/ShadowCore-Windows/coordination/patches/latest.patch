@@ -1,15 +1,197 @@
-diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-5-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-5-to-devin.md
+diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-6-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-6-to-devin.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..6c1f811ce6a288b2dc99dbd02720af711846a795
+index 0000000000000000000000000000000000000000..bd78bdd655a7313bcaf52e2b3d3488ae2dcc66ae
 --- /dev/null
-+++ b/ShadowRocket/ShadowCore-Windows/_relay/round-5-to-devin.md
++++ b/ShadowRocket/ShadowCore-Windows/_relay/round-6-to-devin.md
 @@ -0,0 +1,9 @@
-+# 第 5 轮审计（R049）
++# 第 6 轮审计（R050）
 +
-+R049 已将 W4-001 **APPROVED_WITH_LIMITS**：五组最终 fingerprint-bound 矩阵共 44/44 cells，7 runs/cell，JSON↔CSV parity 全部 true，cleanup 全部 clean，peer exits 和 25-field CSV 齐全；精确候选 full suite 1617 passed / 0 failed / 191 ignored exit 0。PacketTunnel Mach-O 在 Windows 不可执行，性能等价和“小钢炮”目标仍未证明；Hy2 CPU/GiB/RSS 是后续优化目标。
++R050 已批准 footprint/hotspot/boundary 证据包（候选 `9834ee31e80581909469f9a384d5a3481f65b03e`，fingerprint `bb1c6fa9…`）但保留限制：A55 可关闭为 unused/omitted；A83 是 Windows demux-only/unsupported data plane；portability 非 Windows 仍受 ring/C toolchain/sysroot 阻塞并标为 UNVERIFIED；PacketTunnel Mach-O 性能等价未证明。
 +
-+下一包请处理：release footprint（debug/release stripped/unstripped、LTO/panic/CRT、依赖报告）、最高 CPU/RSS/copy/lock hotspots 的实测与 PacketTunnel 证据，以及 A55、A83/Tailscale、R034 portability 和剩余 package boundaries 的明确 disposition。不要重复声称 W4 已证明 PacketTunnel 等价。
++下一包请优化实测 Hy2 QUIC session pump 热点（up/c8 = 788.6 CPU seconds/GiB，75.9 MiB steady / 150.3 MiB peak RSS），对齐 PacketTunnel 的事件驱动 `doReceiveDataWithSocket:` / writable-source 语义；同时准备 `libunwind.dll`/release footprint 的可复现 follow-up。不要把 Loopback/竞品矩阵写成 PacketTunnel 等价。
 +
-+交付严格门禁：停止改源；记录真实命令/exit code；运行 `python coordination/handoff.py ready`；设置 `status: READY_FOR_REVIEW`、当前 candidate_head/fingerprint、`feedback_seen: R049`；确认 `probe.py candidate_matches: true`；最终回复最后一行精确为 `(handover to codex now)`。只有全部满足才算交付。
++严格交付门禁：停止改源；记录真实命令/exit code；运行 `python coordination/handoff.py ready`；设置 `status: READY_FOR_REVIEW`、当前 candidate_head/fingerprint、`feedback_seen: R050`；确认 probe `candidate_matches: true`；最终回复最后一行精确为 `(handover to codex now)`。
 +
 +(handover to codex now)
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
+index 2325fa4d5143bb2a73bdec62488da1ecda7881f1..c71850a5a2143fcf06341cdb48fe7d1048820288 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
++++ b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
+@@ -35,11 +35,11 @@ The formal ledger covers A1–A94 with reviews R014–R035 (with later bounded c
+ | A18–A32 | approved with limits | R029 | changed source or missing per-package evidence |
+ | A33–A43e | approved with limits | R031 | changed source or missing per-package evidence |
+ | A44–A54 | approved with limits | R014–R020 | changed resolver/QUIC/TLS source |
+-| A55 | open inventory finding | R036-F01 | explicit merge/unsupported/omitted disposition required |
++| A55 | closed as unused/omitted with limits | R050 (closes R036-F01) | A54→A56 numbering gap, no A55 commit/source/heading; retain as an explicit unsupported/omitted history item |
+ | A56–A66 | approved with limits | R021–R024 | changed source or missing evidence |
+ | A67 | approved with limits | R032 | changed source or missing evidence |
+ | A68–A82 | approved with limits | R025–R027 | changed source or missing evidence |
+-| A83 | P1 open: demux only; no Tailscale control/data plane | R013-F01 | real control/data-plane evidence required |
++| A83 | unsupported/limited: demux only, no Windows Tailscale data plane | R050 (bounded disposition; R013 feature limit remains) | flag/address recognition matches absent-socket behavior; control plane, MagicDNS, exit-node and UDP data plane remain unsupported |
+ | A84–A94 | approved with limits | R022–R035 | changed source or missing evidence |
+ | A95–A96 | approved with limits | R040 | changed TLS/certificate source |
+ | A97 | open disposition | R040-F01 | independent package evidence or explicit unsupported/merged status |
+@@ -53,14 +53,14 @@ The formal ledger covers A1–A94 with reviews R014–R035 (with later bounded c
+ | Item | State | Owner/evidence | Required proof |
+ |---|---|---|---|
+ | A55 inventory | open | R036-F01 | merge/unsupported/omitted disposition |
+-| Portability | open | R034-F01 | target-by-target reproducible commands/logs |
++| Portability | reconciled but unverified | R050 (R034-F01 bounded close) | Windows host target exit 0; five non-host targets exit 101 in ring/C toolchain/sysroot layer; target-cleanliness remains unverified |
+ | W4 B0 benchmark | open | R037-F01 | raw samples and direct baseline; no PacketTunnel parity claim from loopback |
+ | Later package inventory | open | R038-F01/R044-F01 | A95–A140 identity/disposition table |
+ | A131/A134/A138 boundaries | open | R041-F01 | package identity and review scope |
+ | Late commits | mapped and syntax-checked | R042-F01/R044-F02/R045-F04 | 156/156 objects mapped; row 113 is escaped and the current parser reports zero malformed rows |
+ | Performance fidelity | limited only | R043 | static/IDA shape accepted; CPU/RSS/throughput/latency still unproved |
+ | PacketTunnel performance parity | **unproven** | W4 | same-harness raw comparison or explicit unavailable limitation |
+-| Small footprint | **unproven** | W4 | release size, stripped/unstripped, LTO/panic/CRT evidence |
++| Small footprint | measured, not equivalent | R050 | release/debug stripped+unstripped sizes, LTO/panic/CRT/dependency report; PacketTunnel comparison remains unverified |
+ | Tailscale real data plane | **unimplemented/unsupported** | R013-F01 | control plane, map, UDP4/UDP6, MagicDNS/exit-node evidence |
+ 
+ ## Late-commit audit queue
+@@ -135,6 +135,14 @@ Last updated: R048, 2026-10-03. Current reviewed HEAD: `813411d4896bc7ed9bb4b353
+ 
+ Last updated: R049, 2026-10-03. Current reviewed HEAD: `cf1c1ac039fb8e1bea92ebbe3ae968bca653f620`. Current source fingerprint: `bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47`.
+ 
++## R050 checkpoint (2026-10-03)
++
++- Candidate `9834ee31e80581909469f9a384d5a3481f65b03e`, fingerprint `bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47`; matched before and after review.
++- DevinWatchdog PID `23656` was read first. R050 approved the evidence/disposition package with limits: footprint/hotspots measured, A55 explicitly unused, A83 explicitly unsupported data plane, portability reconciled but unverified.
++- Open performance work: optimize Hy2 QUIC pump (788.6 CPU-s/GiB, 75.9/150.3 MiB RSS), reduce measured hotspot cost, and preserve the honest PacketTunnel-unavailable limit.
++
++Last updated: R050, 2026-10-03. Current reviewed HEAD: `9834ee31e80581909469f9a384d5a3481f65b03e`. Current source fingerprint: `bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47`.
++
+ 
+ 
+ 
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
+index fb63e05bc87487b80b26fe0ced5c069bac68a73b..bd1b2e75e32e8e03625acaaab592d7e1cc0fa5e6 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
++++ b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
+@@ -2,11 +2,55 @@
+ 
+ status: READY_FOR_REVIEW
+ iteration: W4-001
+-candidate_head: cf1c1ac039fb8e1bea92ebbe3ae968bca653f620
++candidate_head: 9834ee31e80581909469f9a384d5a3481f65b03e
+ candidate_fingerprint: bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47
+-feedback_seen: R048
++feedback_seen: R049
+ updated_at: 2026-10-03
+ 
++## R049 — footprint + hotspot 实测 + 边界处置(W4 APPROVED_WITH_LIMITS 后包)
++
++源码零改动(纯证据/文档包)。三份 artifact 在 `core/artifacts/W4-001/`。
++
++- **footprint**(`footprint_report.md`,全部实测):
++  release stripped **11,745,792 B(11.20 MiB,sha256 `96db46f0…`)**;
++  unstripped 17,904,640(17.08 MiB);debug 217,482,752 / stripped
++  31,874,048。参照 PacketTunnel Mach-O 8,988,976(8.57 MiB)—— +31%,
++  但 Mach-O 动态链接 Apple 框架,**不可比、不声称等价**。
++  `.text` 9,189,590;lld map(`artifacts/shadowcore.map`)归因:fat-LTO
++  + cgu=1 把全部 Rust 代码并入单一 CGU 8,649,484 B(89.8%),C/asm
++  对象(ring/curve25519/lua/blake3)≈430KB。profile `lto=fat,
++  codegen-units=1, strip=true, panic=unwind`(catch_unwind 在
++  quic_sni/hysteria 实际使用 → panic=abort 不可行)。CRT=UCRT 动态;
++  唯一非 OS 依赖 `libunwind.dll`(静态 `libunwind.a` 存在,未验证,
++  记为后续选项)。58 direct deps / 239 total。
++- **hotspot 实测**(`hotspot_audit.md`,4 项 + 否定项):
++  - H1 QUIC session pump(quic.rs:814-852 及 hy2/tuic 同构):每次 stream
++    op 持 session Mutex 跑完整 `q.pump()`,WouldBlock 时 `poll(50ms)`。
++    实测 hy2 up/c8 **cpu 788.6 s/GiB**、RSS 76MB/peak 150MB —— trojan
++    同 cell 54.9 s/GiB 的 14 倍,全场最高。IDA 证据:
++    `doReceiveDataWithSocket:` 0x10019d9ec 事件驱动(读源回调→recvmsg
++    →read_pkt→flushEgress),`waitForWritableSocket:` 0x10019ddb8 挂起写
++    源+flush timer —— 二进制无轮询。
++  - H2 socks5/http 第二泵跳:io_util.rs:436 `pump()` 32KiB 栈缓冲零分配;
++    c8 cpu 18-22 s/GiB vs direct 2-3.5 —— 结构性双跳,与二进制双 socket
++    同构(但二进制 didReadData 每块堆 NSData,我们栈缓冲更省)。
++  - H3 UDP 每包 `to_vec()`(udp_relay.rs:115/125/141)+ FakeIp/stats
++    全局锁每包(udp_entry.rs:357/386)—— 与二进制每包 NSData 模型可比,
++    真分歧点是每包全局锁。
++  - H4 QUIC session 缓冲 RSS(hy2 c8 76MB 稳态)。
++  - 否定项:TCP 数据路径无 per-packet clone/alloc/Arc<Mutex>。
++- **边界处置**(`boundary_disposition.md`):
++  - **A55 = 未分配编号**(A54→A56 跳号;`git log --grep A55` 0 commit;
++    源码零引用)—— 与 A110/A111 同类,R036-F01 可关。
++  - **A83 Tailscale = demux-only,数据面声明 unsupported** —— 与二进制
++    `inputPacket:` 在无 socket 平台 routeAvailable 永假、"吞掉 tailnet
++    包"的语义一致(commit `9dd21899`)。
++  - A95–A140 全号处置表补齐(A128-130 身份从旧 status/commit 恢复)。
++  - **R034-F01 可移植性对账**:6 target 逐个 `cargo check` 真实日志
++    (`W4-001/check-*.log`)—— 5 个非 host target 全部 exit **101**
++    于 ring C 工具链/sysroot(gnullvm host exit 0);先前矛盾声明更正为
++    "非 Windows 受阻于 ring 依赖层,本体可移植性 UNVERIFIED"。
++
+ ## R048 — R046 W4 终选矩阵重跑(指纹 `bb1c6fa9…`,源码与 R047 fmt 候选一致)
+ 
+ R048 批准 DNS 派发保真包后,R047 fmt commit `813411d4` 使源码指纹变为
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_TASK.md b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_TASK.md
+index e7e7d05a1e998445dabd80cff65f196730002c3b..72360fda4947af5fbacad4e01e53ca8cdb796bed 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_TASK.md
++++ b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_TASK.md
+@@ -100,6 +100,10 @@ R049 approved W4-001 with limits. The next bounded package must address the rema
+ 
+ Use the mandatory delivery handshake: `handoff.py ready`, exact candidate HEAD/fingerprint, `status: READY_FOR_REVIEW`, `feedback_seen: R049`, `probe.py candidate_matches: true`, and final CLI line `(handover to codex now)`.
+ 
++## R050 next package
++
++R050 approved the footprint/hotspot/boundary evidence with limits. The next bounded work should optimize the measured Hy2 QUIC pump hotspot (788.6 CPU seconds/GiB, 75.9/150.3 MiB RSS at up/c8) against the PacketTunnel event-driven IDA contract, without inventing parity. Also prepare a reproducible release-footprint follow-up (including the `libunwind.dll` packaging decision) and keep non-Windows portability explicitly unverified until C toolchains/sysroots are available. A55 may remain closed as unused; A83 remains an explicit unsupported Windows data plane. Use the mandatory READY_FOR_REVIEW handshake with `feedback_seen: R050` before delivery.
++
+ ## Mandatory delivery handshake (hard requirement)
+ 
+ Codex only starts an audit when the delivery identity is machine-verifiable. After all source edits, tests, artifacts, and commits are complete, Devin must:
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
+index 820762f4f821a01c5a5ba91d3e079be929f0d1bb..0aa2ae2fd33de9b2b40ce22964dcb848c499c2c8 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
++++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
+@@ -1794,3 +1794,33 @@ R046-F01 through F05 are closed for the W4 harness and final evidence. W4-001 is
+ 
+ Advance to the next bounded package only after the updated task is delivered through the mandatory `handoff.py ready` handshake. Do not claim whole-project completion from this W4 approval.
+ 
++## R050 — footprint、热点与边界处置包批准但保留限制
++
++review_id: R050
++task_id: W4-001-footprint-hotspots-boundaries
++decision: APPROVED_WITH_LIMITS
++reviewed_branch: main
++reviewed_head: 7c21f863c391280074357255c1168be135fbb96c
++candidate_head: 9834ee31e80581909469f9a384d5a3481f65b03e
++reviewed_fingerprint: bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47
++candidate_fingerprint: bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47
++reviewed_state: READY_FOR_REVIEW; candidate is an ancestor and Windows fingerprint matched before and after review
++
++### Evidence
++
++- DevinWatchdog screen was read first from PID `23656` (`ShadowCore-Continue-in-CLI`); it reported the R049 footprint/hotspot/boundary delivery. Other Devin sessions were excluded.
++- `core/artifacts/W4-001/footprint_report.md`: exact-candidate release stripped size 11,745,792 B (11.20 MiB), unstripped 17,904,640 B, debug stripped 31,874,048 B; `lto=fat`, `codegen-units=1`, `strip=true`, `panic=unwind`; UCRT plus `libunwind.dll`; 58 direct/239 total crates. The report explicitly marks the Mach-O size comparison UNVERIFIED because Apple frameworks are external to the Mach-O size.
++- `core/artifacts/W4-001/hotspot_audit.md`: H1 QUIC session pump measured Hy2 up/c8 at 788.6 CPU seconds/GiB and 75.9 MiB steady / 150.3 MiB peak RSS, with PacketTunnel event-driven IDA anchors; H2 proxy double-pump; H3 UDP per-datagram copies and global locks; H4 QUIC RSS. The report separates measurements from speculation and lists negative TCP-path findings.
++- `core/artifacts/W4-001/boundary_disposition.md`: A55 is explicitly unused; A83 is explicitly demux-only/unsupported data plane on Windows; A95–A140 have rows; six target checks have real logs (Windows host exit 0; five non-host targets exit 101 in dependency C-toolchain/sysroot layers).
++- `cargo test --release --bin shadowcore` exact-candidate result recorded by Devin: 1617 passed, 0 failed, 191 ignored, exit 0. No business-source diff was introduced by this evidence package.
++
++### Limits
++
++- A83's explicit unsupported disposition closes the inventory ambiguity, not the requested feature. There is no Tailscale control/data plane, MagicDNS, exit-node, or WireGuard data-plane proof on Windows; R013's feature limitation remains.
++- The reported sizes and hot-path measurements are useful baselines, but no same-machine PacketTunnel execution exists and no optimization has yet reduced the 788.6 CPU-s/GiB Hy2 cell or established lock/copy equivalence.
++- Non-Windows portability remains UNVERIFIED because the dependency C toolchain/sysroot fails before ShadowCore code compilation; this is recorded honestly, not treated as a portability pass.
++
++### Decision and next action
++
++Approve this evidence/disposition package with limits. Close the A55 inventory ambiguity as unused/omitted and keep A83, portability, footprint parity, Hy2 optimization, and remaining unsupported protocol surfaces open. Advance the next bounded task to measured optimization and release/portability follow-up. No whole-project completion or PacketTunnel equivalence claim is granted.
++
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
+index 82af722010757e5999316b14e55007a44f6d3e8e..41be7c0f88b3b5f8887cfa5aab8c92d8c35c0745 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
++++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
+@@ -33,6 +33,12 @@ Candidate `cf1c1ac039fb8e1bea92ebbe3ae968bca653f620` at fingerprint `bb1c6fa9ba1
+ 
+ The limits are material: PacketTunnel Mach-O is unavailable on Windows, so the matrix proves neither PacketTunnel performance equivalence nor the user's small/low-lock/low-copy/low-memory target. Hy2's CPU/GiB and RSS costs remain optimization targets; release-size/LTO/CRT evidence, A83/Tailscale, A55, portability, and other historical package boundaries remain open. Whole-project completion is not claimed.
+ 
++## R050 current audit checkpoint (2026-10-03)
++
++Candidate `9834ee31e80581909469f9a384d5a3481f65b03e` at fingerprint `bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47` was reviewed after reading the correct DevinWatchdog screen. R050 approves the evidence/disposition package with limits. The footprint report records an 11.20 MiB release-stripped Windows binary, 17.08 MiB release unstripped, LTO/codegen/strip/panic/CRT/dependency details; the hotspot report measures Hy2 up/c8 at 788.6 CPU-s/GiB and 75.9/150.3 MiB steady/peak RSS and ties the event-driven comparison to PacketTunnel IDA. Boundary evidence explicitly closes A55 as unused, marks A83 demux-only/unsupported data plane on Windows, reconciles portability logs, and supplies A95–A140 rows.
++
++These are evidence approvals, not equivalence claims. PacketTunnel Mach-O remains unavailable for same-harness execution; Hy2 optimization, small-footprint parity, non-Windows target cleanliness, A83 real data plane, and other unsupported surfaces remain open. The ultimate project goal is not complete.
++
+ ## Performance evidence backlog (updated 2026-10-02)
+ 
+ The following late commits now have bounded source/IDA evidence notes, but none is a formal acceptance review because Devin's candidate metadata is still the R011-era delivery:

@@ -2,10 +2,54 @@
 
 status: READY_FOR_REVIEW
 iteration: W4-001
-candidate_head: cf1c1ac039fb8e1bea92ebbe3ae968bca653f620
+candidate_head: 9834ee31e80581909469f9a384d5a3481f65b03e
 candidate_fingerprint: bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47
-feedback_seen: R048
+feedback_seen: R049
 updated_at: 2026-10-03
+
+## R049 — footprint + hotspot 实测 + 边界处置(W4 APPROVED_WITH_LIMITS 后包)
+
+源码零改动(纯证据/文档包)。三份 artifact 在 `core/artifacts/W4-001/`。
+
+- **footprint**(`footprint_report.md`,全部实测):
+  release stripped **11,745,792 B(11.20 MiB,sha256 `96db46f0…`)**;
+  unstripped 17,904,640(17.08 MiB);debug 217,482,752 / stripped
+  31,874,048。参照 PacketTunnel Mach-O 8,988,976(8.57 MiB)—— +31%,
+  但 Mach-O 动态链接 Apple 框架,**不可比、不声称等价**。
+  `.text` 9,189,590;lld map(`artifacts/shadowcore.map`)归因:fat-LTO
+  + cgu=1 把全部 Rust 代码并入单一 CGU 8,649,484 B(89.8%),C/asm
+  对象(ring/curve25519/lua/blake3)≈430KB。profile `lto=fat,
+  codegen-units=1, strip=true, panic=unwind`(catch_unwind 在
+  quic_sni/hysteria 实际使用 → panic=abort 不可行)。CRT=UCRT 动态;
+  唯一非 OS 依赖 `libunwind.dll`(静态 `libunwind.a` 存在,未验证,
+  记为后续选项)。58 direct deps / 239 total。
+- **hotspot 实测**(`hotspot_audit.md`,4 项 + 否定项):
+  - H1 QUIC session pump(quic.rs:814-852 及 hy2/tuic 同构):每次 stream
+    op 持 session Mutex 跑完整 `q.pump()`,WouldBlock 时 `poll(50ms)`。
+    实测 hy2 up/c8 **cpu 788.6 s/GiB**、RSS 76MB/peak 150MB —— trojan
+    同 cell 54.9 s/GiB 的 14 倍,全场最高。IDA 证据:
+    `doReceiveDataWithSocket:` 0x10019d9ec 事件驱动(读源回调→recvmsg
+    →read_pkt→flushEgress),`waitForWritableSocket:` 0x10019ddb8 挂起写
+    源+flush timer —— 二进制无轮询。
+  - H2 socks5/http 第二泵跳:io_util.rs:436 `pump()` 32KiB 栈缓冲零分配;
+    c8 cpu 18-22 s/GiB vs direct 2-3.5 —— 结构性双跳,与二进制双 socket
+    同构(但二进制 didReadData 每块堆 NSData,我们栈缓冲更省)。
+  - H3 UDP 每包 `to_vec()`(udp_relay.rs:115/125/141)+ FakeIp/stats
+    全局锁每包(udp_entry.rs:357/386)—— 与二进制每包 NSData 模型可比,
+    真分歧点是每包全局锁。
+  - H4 QUIC session 缓冲 RSS(hy2 c8 76MB 稳态)。
+  - 否定项:TCP 数据路径无 per-packet clone/alloc/Arc<Mutex>。
+- **边界处置**(`boundary_disposition.md`):
+  - **A55 = 未分配编号**(A54→A56 跳号;`git log --grep A55` 0 commit;
+    源码零引用)—— 与 A110/A111 同类,R036-F01 可关。
+  - **A83 Tailscale = demux-only,数据面声明 unsupported** —— 与二进制
+    `inputPacket:` 在无 socket 平台 routeAvailable 永假、"吞掉 tailnet
+    包"的语义一致(commit `9dd21899`)。
+  - A95–A140 全号处置表补齐(A128-130 身份从旧 status/commit 恢复)。
+  - **R034-F01 可移植性对账**:6 target 逐个 `cargo check` 真实日志
+    (`W4-001/check-*.log`)—— 5 个非 host target 全部 exit **101**
+    于 ring C 工具链/sysroot(gnullvm host exit 0);先前矛盾声明更正为
+    "非 Windows 受阻于 ring 依赖层,本体可移植性 UNVERIFIED"。
 
 ## R048 — R046 W4 终选矩阵重跑(指纹 `bb1c6fa9…`,源码与 R047 fmt 候选一致)
 

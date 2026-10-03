@@ -100,6 +100,10 @@ R049 approved W4-001 with limits. The next bounded package must address the rema
 
 Use the mandatory delivery handshake: `handoff.py ready`, exact candidate HEAD/fingerprint, `status: READY_FOR_REVIEW`, `feedback_seen: R049`, `probe.py candidate_matches: true`, and final CLI line `(handover to codex now)`.
 
+## R050 next package
+
+R050 approved the footprint/hotspot/boundary evidence with limits. The next bounded work should optimize the measured Hy2 QUIC pump hotspot (788.6 CPU seconds/GiB, 75.9/150.3 MiB RSS at up/c8) against the PacketTunnel event-driven IDA contract, without inventing parity. Also prepare a reproducible release-footprint follow-up (including the `libunwind.dll` packaging decision) and keep non-Windows portability explicitly unverified until C toolchains/sysroots are available. A55 may remain closed as unused; A83 remains an explicit unsupported Windows data plane. Use the mandatory READY_FOR_REVIEW handshake with `feedback_seen: R050` before delivery.
+
 ## Mandatory delivery handshake (hard requirement)
 
 Codex only starts an audit when the delivery identity is machine-verifiable. After all source edits, tests, artifacts, and commits are complete, Devin must:

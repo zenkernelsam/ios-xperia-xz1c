@@ -1794,3 +1794,33 @@ R046-F01 through F05 are closed for the W4 harness and final evidence. W4-001 is
 
 Advance to the next bounded package only after the updated task is delivered through the mandatory `handoff.py ready` handshake. Do not claim whole-project completion from this W4 approval.
 
+## R050 — footprint、热点与边界处置包批准但保留限制
+
+review_id: R050
+task_id: W4-001-footprint-hotspots-boundaries
+decision: APPROVED_WITH_LIMITS
+reviewed_branch: main
+reviewed_head: 7c21f863c391280074357255c1168be135fbb96c
+candidate_head: 9834ee31e80581909469f9a384d5a3481f65b03e
+reviewed_fingerprint: bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47
+candidate_fingerprint: bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47
+reviewed_state: READY_FOR_REVIEW; candidate is an ancestor and Windows fingerprint matched before and after review
+
+### Evidence
+
+- DevinWatchdog screen was read first from PID `23656` (`ShadowCore-Continue-in-CLI`); it reported the R049 footprint/hotspot/boundary delivery. Other Devin sessions were excluded.
+- `core/artifacts/W4-001/footprint_report.md`: exact-candidate release stripped size 11,745,792 B (11.20 MiB), unstripped 17,904,640 B, debug stripped 31,874,048 B; `lto=fat`, `codegen-units=1`, `strip=true`, `panic=unwind`; UCRT plus `libunwind.dll`; 58 direct/239 total crates. The report explicitly marks the Mach-O size comparison UNVERIFIED because Apple frameworks are external to the Mach-O size.
+- `core/artifacts/W4-001/hotspot_audit.md`: H1 QUIC session pump measured Hy2 up/c8 at 788.6 CPU seconds/GiB and 75.9 MiB steady / 150.3 MiB peak RSS, with PacketTunnel event-driven IDA anchors; H2 proxy double-pump; H3 UDP per-datagram copies and global locks; H4 QUIC RSS. The report separates measurements from speculation and lists negative TCP-path findings.
+- `core/artifacts/W4-001/boundary_disposition.md`: A55 is explicitly unused; A83 is explicitly demux-only/unsupported data plane on Windows; A95–A140 have rows; six target checks have real logs (Windows host exit 0; five non-host targets exit 101 in dependency C-toolchain/sysroot layers).
+- `cargo test --release --bin shadowcore` exact-candidate result recorded by Devin: 1617 passed, 0 failed, 191 ignored, exit 0. No business-source diff was introduced by this evidence package.
+
+### Limits
+
+- A83's explicit unsupported disposition closes the inventory ambiguity, not the requested feature. There is no Tailscale control/data plane, MagicDNS, exit-node, or WireGuard data-plane proof on Windows; R013's feature limitation remains.
+- The reported sizes and hot-path measurements are useful baselines, but no same-machine PacketTunnel execution exists and no optimization has yet reduced the 788.6 CPU-s/GiB Hy2 cell or established lock/copy equivalence.
+- Non-Windows portability remains UNVERIFIED because the dependency C toolchain/sysroot fails before ShadowCore code compilation; this is recorded honestly, not treated as a portability pass.
+
+### Decision and next action
+
+Approve this evidence/disposition package with limits. Close the A55 inventory ambiguity as unused/omitted and keep A83, portability, footprint parity, Hy2 optimization, and remaining unsupported protocol surfaces open. Advance the next bounded task to measured optimization and release/portability follow-up. No whole-project completion or PacketTunnel equivalence claim is granted.
+
