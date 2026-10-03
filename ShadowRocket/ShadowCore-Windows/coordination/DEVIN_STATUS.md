@@ -47,8 +47,8 @@ Initial 实测单片;Mach-O/PacketTunnel 性能等价 UNVERIFIED。
 
 status: READY_FOR_REVIEW
 iteration: W4-001
-candidate_head: PENDING
-candidate_fingerprint: PENDING
+candidate_head: b86070aa4697ec864de67ba84d39e29ba85fc55b
+candidate_fingerprint: 60bcf50d0111613e6822b3466cc1079bd46f1ec0476a36c653c62b850508a89c
 feedback_seen: R058
 updated_at: 2026-10-04
 

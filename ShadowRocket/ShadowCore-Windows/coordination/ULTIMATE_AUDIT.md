@@ -303,3 +303,7 @@ Candidate bd950601 / fingerprint e23a6e07 closes the earlier synthetic-only gap 
 ## R058 — server flight Initial/Handshake wire evidence approved with limits
 
 Candidate 0e9710b2 / fingerprint 59531483 closes the peer-side gap with a real in-process quinn client/server datagram exchange. Server Initial ServerHello and Handshake EncryptedExtensions transport parameters decode and match the TUIC-class server config. Evidence: wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Decoder scope is AES-128-GCM/SHA-256 only; natural server Initial fragmentation, other TLS suites, 1-RTT, Retry control, Mach-O and PacketTunnel performance equivalence remain unverified.
+
+## R059 — three-suite Handshake packet protection approved with limits
+
+Candidate b86070aa / fingerprint 60bcf50d generalizes Handshake decode to AES-128-GCM/SHA-256, AES-256-GCM/SHA-384 and ChaCha20-Poly1305/SHA-256, with real three-suite negotiation and server TP checks. Directional evidence all passed; release run A had one load flake, same-code run B passed 1623/0/191. 1-RTT, Retry, key update, natural fragmentation, Mach-O and PacketTunnel performance equivalence remain unverified.

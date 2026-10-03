@@ -85,3 +85,16 @@ candidate_fingerprint: 59531483db344c41fcfc03ba36b1bfdff0b8c943bbf5df0b1d6f28af7
 decision: APPROVED_WITH_LIMITS
 
 证据：fmt 0；server-flight 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191，全部 exit 0。真实 in-process quinn server-flight 已解码 ServerHello 与 EncryptedExtensions TP。限制保留：AES-128-only、单片 server Initial、Retry/1-RTT/peer order、Mach-O 和 PacketTunnel 性能等价。
+
+## R059 — Handshake 三套件通用包保护复审
+
+review_id: R059
+task_id: QUIC-handshake-packet-suite-generalization
+reviewed_branch: main
+reviewed_head: b86070aa4697ec864de67ba84d39e29ba85fc55b
+candidate_head: b86070aa4697ec864de67ba84d39e29ba85fc55b
+reviewed_fingerprint: 60bcf50d0111613e6822b3466cc1079bd46f1ec0476a36c653c62b850508a89c
+candidate_fingerprint: 60bcf50d0111613e6822b3466cc1079bd46f1ec0476a36c653c62b850508a89c
+decision: APPROVED_WITH_LIMITS
+
+定向 fmt/server-flight/wire/QUIC 全部 exit 0。release 首跑 1622/1/191 exit 101 为负载时序 flake，同码重跑 1623/0/191 exit 0。三套件均实际协商并解码；限制保留 1-RTT/Retry/key update、server 多片、Mach-O/性能等价。

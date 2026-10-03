@@ -204,3 +204,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - PID 23656 ShadowCore screen was read first; ClientBench PID 26476 was not used.
 - R058 decision: APPROVED_WITH_LIMITS. Real in-process quinn client/server captures decode server Initial ServerHello and Handshake EncryptedExtensions TP. AES-128-only, single server Initial, 1-RTT/Retry/peer order and PacketTunnel equivalence remain limited.
 - Evidence: fmt 0; server-flight 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0.
+
+## R059 checkpoint (2026-10-04)
+
+- Candidate b86070aa4697ec864de67ba84d39e29ba85fc55b; fingerprint 60bcf50d0111613e6822b3466cc1079bd46f1ec0476a36c653c62b850508a89c; candidate matched before/after.
+- PID 23656 read first; PID 26476 not used.
+- R059 decision: APPROVED_WITH_LIMITS. Handshake packet protection now covers all three QUIC TLS suites with real negotiation and TP decode. Directional tests: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6. Release run A flaked 1622/1/191 exit 101; same-code run B passed 1623/0/191 exit 0.
+- Limits: 1-RTT, Retry, key update, natural server fragmentation, Mach-O and PacketTunnel performance equivalence.
