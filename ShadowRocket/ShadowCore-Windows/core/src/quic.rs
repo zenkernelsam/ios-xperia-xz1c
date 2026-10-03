@@ -1681,99 +1681,170 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         Some(v)
     }
 
-    /// Decrypt a client Initial and return the transport parameters the
-    /// `quic_transport_parameters` TLS extension (0x39) carries.
-    fn initial_transport_params(
-        dgram: &[u8],
-    ) -> Option<qp::transport_parameters::TransportParameters> {
+    /// Every CRYPTO fragment carried by every Initial packet inside `dgram`,
+    /// keyed by crypto-stream offset. Coalesced long-header packets are
+    /// walked via their Length fields; undecryptable packet types (Handshake
+    /// from the peer's keys, 0-RTT early-data, Retry) are skipped by length —
+    /// a client's first flight only ever carries Initials on the wire.
+    fn initial_crypto(dgram: &[u8]) -> Vec<(u64, Vec<u8>)> {
         use aes_gcm::aead::{Aead, KeyInit, Payload};
         use cipher05::BlockCipherEncrypt;
 
-        if dgram.len() < 40 || dgram[0] & 0x80 == 0 {
-            return None;
-        }
-        let mut i = 5usize; // skip type+version
-        let dcil = dgram[i] as usize;
-        i += 1;
-        let dcid = dgram.get(i..i + dcil)?.to_vec();
-        i += dcil;
-        let scil = *dgram.get(i)? as usize;
-        i += 1 + scil;
-        let tok = varint(dgram, &mut i)? as usize;
-        i += tok;
-        let plen = varint(dgram, &mut i)? as usize;
-        let pn_off = i;
+        let mut out = Vec::new();
+        let mut secrets: Option<([u8; 16], [u8; 12], [u8; 16])> = None;
+        let mut pos = 0usize;
+        while pos + 40 <= dgram.len() {
+            let b0 = dgram[pos];
+            if b0 & 0x80 == 0 {
+                break; // short header — nothing left to parse
+            }
+            let ptype = (b0 & 0x30) >> 4; // 0=Initial 1=0-RTT 2=Handshake 3=Retry
+            let mut i = pos + 5; // type+version
+            let Some(&dcil_b) = dgram.get(i) else { break };
+            let dcil = dcil_b as usize;
+            i += 1;
+            let Some(dcid) = dgram.get(i..i + dcil) else {
+                break;
+            };
+            let dcid = dcid.to_vec();
+            i += dcil;
+            let Some(&scil_b) = dgram.get(i) else { break };
+            i += 1;
+            let Some(_) = dgram.get(i..i + scil_b as usize) else {
+                break;
+            };
+            i += scil_b as usize;
+            match ptype {
+                0 => {
+                    // Initial: token len + token, then Length, then pn+payload.
+                    let Some(tok) = varint(dgram, &mut i) else {
+                        break;
+                    };
+                    i += tok as usize;
+                    let Some(plen) = varint(dgram, &mut i) else {
+                        break;
+                    };
+                    let plen = plen as usize;
+                    let pn_off = i;
+                    let end = i + plen;
 
-        // RFC 9001 initial secrets — client DCID keys the salt.
-        const SALT: [u8; 20] = [
-            0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8,
-            0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
-        ];
-        let (prk, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(&SALT), &dcid);
-        let mut secret = [0u8; 32];
-        expand_label(&prk, b"client in", &mut secret);
-        let mut key = [0u8; 16];
-        let mut iv = [0u8; 12];
-        let mut hp = [0u8; 16];
-        expand_label(&secret, b"quic key", &mut key);
-        expand_label(&secret, b"quic iv", &mut iv);
-        expand_label(&secret, b"quic hp", &mut hp);
+                    // RFC 9001 initial secrets — first Initial's DCID keys
+                    // the salt; every Initial in this flight shares it.
+                    if secrets.is_none() {
+                        const SALT: [u8; 20] = [
+                            0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6,
+                            0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
+                        ];
+                        let (prk, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(&SALT), &dcid);
+                        let mut secret = [0u8; 32];
+                        expand_label(&prk, b"client in", &mut secret);
+                        let mut key = [0u8; 16];
+                        let mut iv = [0u8; 12];
+                        let mut hp = [0u8; 16];
+                        expand_label(&secret, b"quic key", &mut key);
+                        expand_label(&secret, b"quic iv", &mut iv);
+                        expand_label(&secret, b"quic hp", &mut hp);
+                        secrets = Some((key, iv, hp));
+                    }
+                    let (key, mut iv, hp) = secrets.unwrap();
 
-        // Header protection: AES-128-ECB over the 16-byte sample.
-        let mut block = cipher05::Block::<aes::Aes128>::default();
-        block.copy_from_slice(dgram.get(pn_off + 4..pn_off + 20)?);
-        aes::Aes128::new((&hp[..]).try_into().unwrap()).encrypt_block(&mut block);
-        let mask = block;
-        let mut hdr = dgram[..pn_off].to_vec();
-        hdr[0] ^= mask[0] & 0x0f; // long header: low 4 bits only
-        let pn_len = (hdr[0] & 0x03) as usize + 1;
-        let mut pn = 0u64;
-        for k in 0..pn_len {
-            let v = *dgram.get(pn_off + k)? ^ mask[1 + k];
-            pn = (pn << 8) | u64::from(v);
-            hdr.push(v);
-        }
-        for k in 0..8 {
-            iv[4 + k] ^= (pn >> (8 * (7 - k))) as u8;
-        }
-        let ct = dgram.get(pn_off + pn_len..pn_off + plen)?;
-        let pt = aes_gcm::Aes128Gcm::new_from_slice(&key)
-            .ok()?
-            .decrypt(
-                &aes_gcm::Nonce::from(iv),
-                Payload {
-                    msg: ct,
-                    aad: hdr.as_slice(),
-                },
-            )
-            .ok()?;
+                    // Header protection: AES-128-ECB over the 16-byte sample.
+                    let Some(sample) = dgram.get(pn_off + 4..pn_off + 20) else {
+                        break;
+                    };
+                    let mut block = cipher05::Block::<aes::Aes128>::default();
+                    block.copy_from_slice(sample);
+                    aes::Aes128::new((&hp[..]).try_into().unwrap()).encrypt_block(&mut block);
+                    let mask = block;
+                    let mut hdr = dgram[pos..pn_off].to_vec();
+                    hdr[0] ^= mask[0] & 0x0f; // long header: low 4 bits only
+                    let pn_len = (hdr[0] & 0x03) as usize + 1;
+                    let mut pn = 0u64;
+                    for k in 0..pn_len {
+                        let Some(&v) = dgram.get(pn_off + k) else {
+                            break;
+                        };
+                        let v = v ^ mask[1 + k];
+                        pn = (pn << 8) | u64::from(v);
+                        hdr.push(v);
+                    }
+                    for k in 0..8 {
+                        iv[4 + k] ^= (pn >> (8 * (7 - k))) as u8;
+                    }
+                    let Some(ct) = dgram.get(pn_off + pn_len..end) else {
+                        break;
+                    };
+                    let Some(pt) = aes_gcm::Aes128Gcm::new_from_slice(&key).ok().and_then(|a| {
+                        a.decrypt(
+                            &aes_gcm::Nonce::from(iv),
+                            Payload {
+                                msg: ct,
+                                aad: hdr.as_slice(),
+                            },
+                        )
+                        .ok()
+                    }) else {
+                        pos = end;
+                        continue;
+                    };
 
-        // Walk frames for CRYPTO (0x06) data at offset 0.
-        let mut crypto = Vec::new();
-        let mut f = pt.as_slice();
-        while let Some(&ty) = f.first() {
-            match ty {
-                0x00 => f = &f[1..], // PADDING
-                0x01 => f = &f[1..], // PING
-                0x06 => {
-                    f = &f[1..];
-                    let mut j = 0usize;
-                    let _off = varint(f, &mut j)?;
-                    let n = varint(f, &mut j)? as usize;
-                    j += 0;
-                    crypto.extend_from_slice(f.get(j..j + n)?);
-                    break;
+                    // Collect every CRYPTO fragment — offset-keyed, gaps and
+                    // retransmitted overlaps are reassembled downstream.
+                    let mut f = pt.as_slice();
+                    while let Some(&ty) = f.first() {
+                        match ty {
+                            0x00 | 0x01 => f = &f[1..], // PADDING / PING
+                            0x06 => {
+                                f = &f[1..];
+                                let mut j = 0usize;
+                                let Some(off) = varint(f, &mut j) else { break };
+                                let Some(n) = varint(f, &mut j) else { break };
+                                let n = n as usize;
+                                let Some(data) = f.get(j..j + n) else { break };
+                                out.push((off, data.to_vec()));
+                                f = &f[j + n..];
+                            }
+                            _ => break,
+                        }
+                    }
+                    pos = end;
                 }
-                _ => break,
+                2 => {
+                    // Handshake long-header: skip via its Length field.
+                    let Some(plen) = varint(dgram, &mut i) else {
+                        break;
+                    };
+                    pos = i + plen as usize;
+                }
+                _ => break, // 0-RTT runs to datagram end; Retry has no Length
             }
         }
-        if crypto.len() < 4 || crypto[0] != 0x01 {
-            return None; // not a ClientHello
-        }
-        let ch_len =
-            ((crypto[1] as usize) << 16) | ((crypto[2] as usize) << 8) | crypto[3] as usize;
-        let ch = crypto.get(4..4 + ch_len)?;
+        out
+    }
 
+    /// Reassemble offset-keyed CRYPTO fragments into the contiguous prefix of
+    /// the crypto stream. Overlapping (retransmitted) fragments are trimmed;
+    /// the stream stops at the first gap.
+    fn reassemble(frags: &[(u64, Vec<u8>)]) -> Vec<u8> {
+        let mut s: Vec<&(u64, Vec<u8>)> = frags.iter().collect();
+        s.sort_by_key(|f| f.0);
+        let mut buf = Vec::new();
+        let mut covered = 0u64;
+        for (off, data) in s {
+            if *off > covered {
+                break;
+            }
+            let skip = (covered - off) as usize;
+            if skip < data.len() {
+                buf.extend_from_slice(&data[skip..]);
+                covered += (data.len() - skip) as u64;
+            }
+        }
+        buf
+    }
+
+    /// Parse the transport parameters out of a ClientHello body.
+    fn ch_transport_params(ch: &[u8]) -> Option<qp::transport_parameters::TransportParameters> {
         // Skip legacy_version(2) random(32) sid(<256) ciphers(2n) comps(n).
         let mut p = 34usize;
         p += 1 + *ch.get(p)? as usize;
@@ -1800,24 +1871,76 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         None
     }
 
+    /// Walk TLS handshake messages in the reassembled crypto stream until a
+    /// ClientHello yields transport parameters.
+    fn tp_from_crypto(crypto: &[u8]) -> Option<qp::transport_parameters::TransportParameters> {
+        let mut p = 0usize;
+        while p + 4 <= crypto.len() {
+            let ty = crypto[p];
+            let l = ((crypto[p + 1] as usize) << 16)
+                | ((crypto[p + 2] as usize) << 8)
+                | crypto[p + 3] as usize;
+            let body = crypto.get(p + 4..p + 4 + l)?; // incomplete tail -> None
+            if ty == 0x01 {
+                return ch_transport_params(body);
+            }
+            p += 4 + l;
+        }
+        None
+    }
+
+    /// Decrypt every Initial in `dgram`, reassemble the crypto stream, and
+    /// return the transport parameters the `quic_transport_parameters` TLS
+    /// extension (0x39) carries.
+    fn initial_transport_params(
+        dgram: &[u8],
+    ) -> Option<qp::transport_parameters::TransportParameters> {
+        tp_from_crypto(&reassemble(&initial_crypto(dgram)))
+    }
+
     /// The advertised TPs of all four session classes — captured off the
     /// wire, not from `TransportConfig` Debug. Asserts the IDA-decoded
     /// constants land in the Initial the peer actually sees.
     #[test]
     fn wire_transport_params_are_the_session_classs() {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(250)))
+            .unwrap();
         let remote = sock.local_addr().unwrap();
+        // Accumulate CRYPTO fragments across every datagram the client emits
+        // (first flight + any retransmissions) until the ClientHello parses —
+        // reassembly is exercised by the stream, not by a single packet.
         let capture = |tp: Arc<TransportConfig>, mtu: u16| {
             let mut tls = crate::tls::insecure_config();
             tls.alpn_protocols = vec![b"h3".to_vec()];
             let _q = Quic::new_mtu(remote, "quic.test", Arc::new(tls), tp, mtu).unwrap();
+            let mut frags: Vec<(u64, Vec<u8>)> = Vec::new();
             let mut buf = [0u8; 4096];
-            let n = sock.recv(&mut buf).expect("initial datagram");
-            format!("{:?}", initial_transport_params(&buf[..n]).expect("decode"))
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match sock.recv(&mut buf) {
+                    Ok(n) => {
+                        frags.extend(initial_crypto(&buf[..n]));
+                        if let Some(t) = tp_from_crypto(&reassemble(&frags)) {
+                            break t;
+                        }
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(e) => panic!("recv: {e}"),
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no complete ClientHello"
+                );
+            }
         };
+        let dbg = |t: qp::transport_parameters::TransportParameters| format!("{t:?}");
 
-        let d = capture(transport_config_hysteria(30, "", 1252), 1252);
+        let d = dbg(capture(transport_config_hysteria(30, "", 1252), 1252));
         for want in [
             "initial_max_stream_data_bidi_local: 8388608",
             "initial_max_data: 20971520",
@@ -1832,7 +1955,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             assert!(d.contains(want), "{want} not in {d}");
         }
 
-        let d = capture(transport_config_h3(30, ""), 1200);
+        let d = dbg(capture(transport_config_h3(30, ""), 1200));
         for want in [
             "initial_max_stream_data_bidi_local: 131072",
             "initial_max_data: 131072",
@@ -1844,7 +1967,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             assert!(d.contains(want), "{want} not in {d}");
         }
 
-        let d = capture(transport_config_quicsocket(30, ""), 1200);
+        let d = dbg(capture(transport_config_quicsocket(30, ""), 1200));
         for want in [
             "initial_max_stream_data_bidi_local: 131072",
             "initial_max_streams_bidi: 128",
@@ -1854,7 +1977,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             assert!(d.contains(want), "{want} not in {d}");
         }
 
-        let d = capture(transport_config(30, ""), 1200);
+        let d = dbg(capture(transport_config(30, ""), 1200));
         for want in [
             "initial_max_stream_data_bidi_local: 131072",
             "initial_max_data: 67108864",
@@ -1864,5 +1987,68 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         ] {
             assert!(d.contains(want), "{want} not in {d}");
         }
+    }
+
+    /// The crypto-stream reassembler must produce the same ClientHello —
+    /// and therefore the same transport parameters — regardless of how the
+    /// wire bytes were chopped into CRYPTO frames. Real captured fragments
+    /// are split mid-ClientHello, delivered out of order, and overlapped
+    /// (as retransmissions produce); the decode must be identical.
+    #[test]
+    fn wire_tp_crypto_reassembly_from_split_fragments() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let remote = sock.local_addr().unwrap();
+        let mut tls = crate::tls::insecure_config();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let _q = Quic::new_mtu(
+            remote,
+            "quic.test",
+            Arc::new(tls),
+            transport_config_h3(30, ""),
+            1200,
+        )
+        .unwrap();
+        let mut buf = [0u8; 4096];
+        let n = sock.recv(&mut buf).expect("initial datagram");
+
+        let frags = initial_crypto(&buf[..n]);
+        assert!(!frags.is_empty(), "no CRYPTO frames decoded");
+        let full = reassemble(&frags);
+        let baseline = format!("{:?}", tp_from_crypto(&full).expect("baseline decode"));
+
+        // Split the real crypto stream at points inside the ClientHello and
+        // feed the reassembler out of order — identical decode required.
+        for k in [1usize, 7, full.len() / 2, full.len() - 1] {
+            let two = [(k as u64, full[k..].to_vec()), (0, full[..k].to_vec())];
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    tp_from_crypto(&reassemble(&two)).expect("split decode")
+                ),
+                baseline,
+                "split at {k}"
+            );
+        }
+
+        // Overlapping fragments (retransmission shape): the tail fragment
+        // starts before the first fragment ends.
+        let mid = full.len() / 2;
+        let overlap = [
+            (0, full[..mid + 10].to_vec()),
+            ((mid) as u64, full[mid..].to_vec()),
+        ];
+        assert_eq!(
+            format!(
+                "{:?}",
+                tp_from_crypto(&reassemble(&overlap)).expect("overlap decode")
+            ),
+            baseline,
+        );
+
+        // A gap must stop the stream — a fragment missing the ClientHello
+        // head yields no decode, never a corrupt parse.
+        let gapped = [(4u64, full[4..].to_vec())];
+        assert!(tp_from_crypto(&reassemble(&gapped)).is_none());
     }
 }
