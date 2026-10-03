@@ -1,9 +1,9 @@
 # Devin 交付状态
 
-status: READY_FOR_REVIEW
+status: WORKING
 iteration: W4-001
-candidate_head: 7876554551f59cfd6859d280acb0ee89619d314b
-candidate_fingerprint: 1d3ad2994ef142ebe44b0ef585899a78aa51e40fc527810b316b01b0d4910a89
+candidate_head: UNSET
+candidate_fingerprint: UNSET
 feedback_seen: R046
 updated_at: 2026-10-03
 
@@ -3482,3 +3482,30 @@ A127 follow-up 9 — ordered parser events + the `-4` consult gate
   with a 12s window. `cargo test inbound::` 70/70 (exit 0); full
   `cargo test` 1535 pass, one dns_tunnel upstream-timeout flake
   (passes solo, exit 0); rustfmt clean.
+
+## DNS dispatch fidelity audit — post-R046 (HEAD 6d9e48cc / fp 18e053d7)
+
+IDA-verified `sendDNSQuery:` chain against PacketTunnel.i64 (Hex-Rays):
+- `sendDNSQuery:server:` 0x1000e2f74: `length==0 → nil` → servers:nil.
+- `sendDNSQuery:servers:` 0x1000e3044: `count==0 → sendDNSQuery:type:0`
+  (0x1000e30e4–0x1000e30f4); count==1 → `setMdns(first=="mdns")`,
+  count>1 → `setMdns(0)`; post-loop `query.count==0 → mdns?close:type:3`.
+- `sendDNSQuery:type:` 0x1000e3a08: `t==3→setFallback`; `t!=3 && count==0
+  && fallbackServers.count>0 → type:3`; `clear` always.
+- `writeDNSQuery:type:` 0x1000e36e0: type-0 iterates `dnsSockets`,
+  skips `assignServers` (system uuids included — `createSystemSockets`
+  0x1000db5b4 dual-registers), skips dead-non-system (`isAvaiable` =
+  !failed && (connected|pending|rx>0|tx<20) — dead system still writes),
+  skips `isProxyOverHost`; type-1 unconditional; type-2/3 proxy-gate only.
+- `clear` 0x1000a5014: frees answer buffers only → zero-write query
+  completes empty (not an error).
+
+Rust alignment in core/src/dns_tunnel.rs: Some([]) ≡ None (count-0);
+resolve_auto returns None for dns-direct-system outside option bits;
+mdns derivation scoped to count>0; zero-write tail returns Ok(default).
+Tests: 3 stale Err-assumptions corrected to empty-completion; unit
+resolver timeout widened 150→500ms against parallel-load flakes.
+
+Tests: dns_tunnel 135/135 (7 ignored). Full suite 1615 pass / 2 fail
+(both dns stub recv-timeouts under parallel load, pass isolated — the
+widened timeout addresses this class) / 191 ignored.
