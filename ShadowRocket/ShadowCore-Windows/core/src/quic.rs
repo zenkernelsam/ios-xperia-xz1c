@@ -1695,7 +1695,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     /// PRF (RFC 9001 §5.3–5.4; QUIC-TLS §5.4.4 for the ChaCha20 mask).
     /// Initial packets are ALWAYS `Aes128GcmSha256` regardless of what the
     /// handshake later negotiates.
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum PacketSuite {
         Aes128GcmSha256,
         Aes256GcmSha384,
@@ -1766,6 +1766,16 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 }
             }
         }
+    }
+
+    /// RFC 9001 §6.1 next-generation traffic secret —
+    /// `HKDF-Expand-Label(secret, "quic ku", "", Hash.length)` under the
+    /// negotiated PRF, the key-update input.
+    fn next_secret(secret: &[u8], suite: PacketSuite) -> Vec<u8> {
+        let sha384 = matches!(suite, PacketSuite::Aes256GcmSha384);
+        let mut next = vec![0u8; secret.len()];
+        expand_label(secret, b"quic ku", &mut next, sha384);
+        next
     }
 
     /// HKDF-Expand-Label `quic key`/`quic iv`/`quic hp` from a packet
@@ -2732,7 +2742,8 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut tx = Vec::with_capacity(16384);
         let mut retried = false;
         let mut now = Instant::now();
-        for _ in 0..2000 {
+        let mut kicked = false;
+        for _ in 0..4000 {
             // Drain client transmits into the server endpoint.
             loop {
                 tx.clear();
@@ -2833,7 +2844,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     c.handle_timeout(now);
                 }
             }
-            if kl.get("SERVER_HANDSHAKE_TRAFFIC_SECRET").is_some()
+            let hs_done = kl.get("SERVER_HANDSHAKE_TRAFFIC_SECRET").is_some()
                 && server_dgrams.iter().any(|d| {
                     dgram_crypto(
                         d,
@@ -2843,29 +2854,67 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     )
                     .iter()
                     .any(|(t, _, _)| *t == 2)
-                })
-                // Keep pumping past the handshake flight so at least one
-                // 1-RTT server datagram (carrying HANDSHAKE_DONE) lands
-                // in the capture too.
-                && server_dgrams.iter().any(|d| d[0] & 0x80 == 0)
-            {
+                });
+            // HANDSHAKE_DONE is on the wire once a decoded server 1-RTT
+            // packet's frame walk hits 0x1e. A bare short packet isn't
+            // enough — early server ACKs precede it once post-update
+            // client traffic joins the flow.
+            let done_on_wire = hs_done
+                && kl.get("SERVER_TRAFFIC_SECRET_0").is_some_and(|s| {
+                    let k = packet_keys(&s, psuite);
+                    let scil = client_dgrams
+                        .first()
+                        .map(|c| c[6 + c[5] as usize] as usize)
+                        .unwrap_or(0);
+                    server_dgrams.iter().any(|d| {
+                        decode_1rtt(d, scil, &k, 0).is_some_and(|(_, pt)| {
+                            let mut f = pt.as_slice();
+                            loop {
+                                match f.first() {
+                                    Some(&0x1e) => return true,
+                                    Some(_) => match frame_end(f) {
+                                        Some(n) => f = &f[n..],
+                                        None => return false,
+                                    },
+                                    None => return false,
+                                }
+                            }
+                        })
+                    })
+                });
+            // A gen-1 client packet is on the wire once one decrypts
+            // under `quic ku`-derived next-generation keys.
+            let gen1_seen = kl.get("CLIENT_TRAFFIC_SECRET_0").is_some_and(|s| {
+                let g1 = packet_keys(&next_secret(&s, psuite), psuite);
+                let dcil = server_scid_of(&server_dgrams).len();
+                client_dgrams
+                    .iter()
+                    .any(|d| decode_1rtt(d, dcil, &g1, 0).is_some())
+            });
+            // Kick a real key update exactly once, and only after the
+            // client has CONFIRMED the handshake — i.e. the server's
+            // HANDSHAKE_DONE was delivered to it (the datagram is fed to
+            // `cconn` before it lands in the capture). RFC 9001 §6 forbids
+            // the first update before confirmation; quinn's
+            // `is_established` predates it, and updating early yields a
+            // server-side KEY_UPDATE_ERROR(0x0e) close — seen on the wire.
+            if !kicked && done_on_wire {
+                kicked = true;
+                cconn.force_key_update();
+                cconn.ping();
+            }
+            if done_on_wire && gen1_seen {
                 break;
             }
             now += Duration::from_millis(1);
         }
 
-        // The server's initial secrets key off the client Initial it
-        // actually answered: once the client learns the server's SCID it
-        // adopts it as the DCID of every later packet — including
-        // retransmitted Initials. So the right input is the LAST client
-        // Initial whose DCID is still client-chosen (≠ server SCID):
-        // the original random DCID without a Retry, the reissued
-        // Initial's DCID (the Retry SCID) after one.
-        fn odcid_of(client_dgrams: &[Vec<u8>], server_dgrams: &[Vec<u8>]) -> Vec<u8> {
-            // Server-issued CID = the SCID of the server's first INITIAL
-            // specifically (a Retry's SCID is a different value — it is the
-            // reissued Initial's DCID, which we must NOT exclude).
-            let server_scid = server_dgrams
+        /// Server-issued CID = the SCID of the server's first INITIAL
+        /// specifically (a Retry's SCID is a different value — it is the
+        /// reissued Initial's DCID, which callers must NOT conflate).
+        /// Also the DCID length of client→server 1-RTT packets.
+        fn server_scid_of(server_dgrams: &[Vec<u8>]) -> Vec<u8> {
+            server_dgrams
                 .iter()
                 .find_map(|d| {
                     if d[0] & 0x80 == 0 || (d[0] & 0x30) >> 4 != 0 {
@@ -2878,7 +2927,18 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     i += 1;
                     Some(d[i..i + scil].to_vec())
                 })
-                .unwrap_or_default();
+                .unwrap_or_default()
+        }
+
+        // The server's initial secrets key off the client Initial it
+        // actually answered: once the client learns the server's SCID it
+        // adopts it as the DCID of every later packet — including
+        // retransmitted Initials. So the right input is the LAST client
+        // Initial whose DCID is still client-chosen (≠ server SCID):
+        // the original random DCID without a Retry, the reissued
+        // Initial's DCID (the Retry SCID) after one.
+        fn odcid_of(client_dgrams: &[Vec<u8>], server_dgrams: &[Vec<u8>]) -> Vec<u8> {
+            let server_scid = server_scid_of(server_dgrams);
             let d0 = client_dgrams
                 .iter()
                 .rev()
@@ -2949,12 +3009,34 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut expected = 0u64;
         let mut saw_done = false;
         let mut decoded_1rtt = 0u32;
-        for dg in &server_dgrams {
+        let sapp1 = packet_keys(
+            &next_secret(&kl.get("SERVER_TRAFFIC_SECRET_0").unwrap(), psuite),
+            psuite,
+        );
+        for (i, dg) in server_dgrams.iter().enumerate() {
+            for dcil in 0..20usize {
+                for e in 0..10u64 {
+                    for (g, k) in [(0, &app), (1, &sapp1)] {
+                        if decode_1rtt(dg, dcil, k, e).is_some() {
+                            eprintln!("DBGs srv[{i}] dcil={dcil} e={e} g={g} HIT");
+                        }
+                    }
+                }
+            }
             let Some((pn, pt)) = decode_1rtt(dg, scil, &app, expected) else {
+                eprintln!(
+                    "DBG {psuite:?} r={retry} srv[{i}] len={} b0={:#04x} undecodable exp={expected}",
+                    dg.len(),
+                    dg[0]
+                );
                 continue;
             };
             decoded_1rtt += 1;
             expected = pn + 1;
+            eprintln!(
+                "DBG {psuite:?} r={retry} srv[{i}] pn={pn} pt[..8]={:02x?}",
+                &pt[..pt.len().min(8)]
+            );
             let mut f = pt.as_slice();
             while let Some(&ty) = f.first() {
                 if ty == 0x1e {
@@ -2967,6 +3049,53 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         }
         assert!(decoded_1rtt > 0, "no 1-RTT packet decrypted");
         assert!(saw_done, "no HANDSHAKE_DONE in decoded 1-RTT packets");
+
+        // Client→server 1-RTT packets across the forced key update: the
+        // packet number keeps counting past the flip (RFC 9001 §6.1), and
+        // the AEAD tag — not the phase bit — arbitrates which generation
+        // each packet belongs to. gen-0 opens pre-update packets; only
+        // `quic ku`-derived gen-1 keys open the post-update ping.
+        let c0sec = kl
+            .get("CLIENT_TRAFFIC_SECRET_0")
+            .expect("no client 1-RTT traffic secret");
+        let g0 = packet_keys(&c0sec, psuite);
+        let g1sec = next_secret(&c0sec, psuite);
+        let g1 = packet_keys(&g1sec, psuite);
+        let g2 = packet_keys(&next_secret(&g1sec, psuite), psuite);
+        let g3 = packet_keys(&next_secret(&next_secret(&g1sec, psuite), psuite), psuite);
+        let cdcil = server_scid_of(&server_dgrams).len();
+        let mut cexpected = 0u64;
+        let (mut gen0, mut gen1) = (0u32, 0u32);
+        for (i, dg) in client_dgrams.iter().enumerate() {
+            // Brute diagnostics: unmask b0 under each generation's HP key
+            // and read the key_phase/pn_len — AEAD-independent evidence of
+            // which generation each packet claims.
+            if dg[0] & 0x80 == 0 && i == 2 {
+                eprintln!("DBGr cli[{i}] full={dg:02x?}");
+            }
+            let r0 = decode_1rtt(dg, cdcil, &g0, cexpected);
+            let r1 = decode_1rtt(dg, cdcil, &g1, cexpected);
+            eprintln!(
+                "DBGc {psuite:?} r={retry} cli[{i}] len={} b0={:#04x} g0={:?} g1={:?} exp={cexpected}",
+                dg.len(),
+                dg[0],
+                r0.as_ref().map(|x| x.0),
+                r1.as_ref().map(|x| x.0)
+            );
+            let ((pn, _), gen) = match r0.map(|r| (r, 0u32)).or(r1.map(|r| (r, 1u32))) {
+                Some(r) => r,
+                None => continue,
+            };
+            cexpected = pn + 1;
+            if gen == 0 {
+                gen0 += 1;
+            } else {
+                gen1 += 1;
+            }
+        }
+        eprintln!("DBGc {psuite:?} r={retry} gen0={gen0} gen1={gen1}");
+        assert!(gen0 > 0, "no gen-0 client 1-RTT packet decrypted");
+        assert!(gen1 > 0, "no gen-1 client 1-RTT packet decrypted");
 
         if retry {
             // A real Retry crossed the wire: long header, ptype 3.
