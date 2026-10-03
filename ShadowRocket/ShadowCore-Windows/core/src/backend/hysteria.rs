@@ -666,7 +666,7 @@ impl Session {
                 remote,
                 &cfg.sni,
                 Arc::new(tls),
-                quic::transport_config_mtu(cfg.keepalive, &cfg.cc, mtu),
+                quic::transport_config_hysteria(cfg.keepalive, &cfg.cc, mtu),
                 obfs,
             )?
         } else {
@@ -674,7 +674,7 @@ impl Session {
                 remote,
                 &cfg.sni,
                 Arc::new(tls),
-                quic::transport_config_mtu(cfg.keepalive, &cfg.cc, mtu),
+                quic::transport_config_hysteria(cfg.keepalive, &cfg.cc, mtu),
             )?
         };
         // `flags & 0x100` without a read error → `closeWithReason:@"handshake
@@ -1368,6 +1368,13 @@ impl HyStream {
             }
             match op(&mut s) {
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock && !self.nb.get() => {
+                    // Datagrams already queued (ACKs that reopen the send
+                    // window) — pump inline and retry; park only when the
+                    // socket is truly empty.
+                    if s.q.socket_ready() {
+                        s.pump()?;
+                        continue;
+                    }
                     let fd = s.q.poll_socket();
                     drop(s);
                     match fd {

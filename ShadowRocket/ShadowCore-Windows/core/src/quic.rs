@@ -33,11 +33,23 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Socket read scratch size — a full-size UDP datagram plus headroom.
 const RX_CAP: usize = 65536;
 
-/// `TransportConfig` matching `ngtcp2_transport_params_default` + the overrides
-/// `setupQuicConnection` applies: stream windows 0x20000, 100 bidi + 100 uni
-/// concurrent streams, idle timeout `2 * keepalive`, keepalive pings at
-/// `keepalive` seconds, max UDP payload 1200 both directions, DATAGRAM frames
-/// enabled (TUIC `native` UDP relay needs them; Hysteria needs them too).
+/// `TransportConfig` matching `ngtcp2_transport_params` for the TUIC-class
+/// sessions — `setupQuic`/`setupQuicConnection` on DLWTUICSession (0x1000958bc),
+/// DLWQuicSocket, DLWHTTP3Session, DLWDoqSocket, DLWXHTTP3Socket all write
+/// `DUP 0x20000` + the [0x20000, 0x100000, 0x64, 0x64] block at params
+/// offsets +0xC0..+0xE8: stream_data **128 KiB x3**, initial_max_data
+/// **1 MiB**, streams **100 bidi / 100 uni**, mtu per session, idle
+/// `2 x keepalive` s, ack_delay_exponent 3 and max_ack_delay 25 ms (both
+/// equal quinn's built-in defaults).
+///
+/// ngtcp2 additionally autotunes receive windows up to its `settings`
+/// ceilings — TUIC's are `max_window` 64 MiB / `max_stream_window` 15 MiB —
+/// which quinn cannot emulate (its windows are fixed). We advertise the
+/// binary's stream initial (128 KiB) but the conn ceiling (64 MiB): the
+/// stream flow-control cadence stays wire-identical while conn capacity
+/// matches the binary's steady state rather than its 1 MiB initial.
+/// `send_window` is a local buffering cap (not wire-visible) — 64 MiB
+/// keeps outbound headroom bounded like the binary's app queue.
 pub fn transport_config(keepalive_secs: u64, congestion: &str) -> Arc<TransportConfig> {
     transport_config_mtu(keepalive_secs, congestion, 1200)
 }
@@ -51,12 +63,56 @@ pub fn transport_config_mtu(
     congestion: &str,
     mtu: u16,
 ) -> Arc<TransportConfig> {
+    config_with(keepalive_secs, congestion, mtu, 0x20000, 0x0400_0000, 100, 100, 65536)
+}
+
+/// Hysteria session params — `-[DLWHysteriaSession setupQuicConnection]`
+/// (0x10019c038) writes at transport_params offsets +0xC0..+0x118:
+/// `initial_max_stream_data_*` **0x800000 (8 MiB)**, `initial_max_data`
+/// **0x1400000 (20 MiB)**, `initial_max_streams` **0x400/0x64 (1024/100)**,
+/// `max_udp_payload_size` = mtu, `active_connection_id_limit` 4,
+/// ack_delay_exponent 3, max_ack_delay 25 ms, max_datagram_frame_size 1200.
+/// The settings ceilings equal the initials (no autotune headroom), so
+/// these quinn values are exact rather than approximations.
+/// `datagram_receive_buffer_size` doubles as the advertised
+/// `max_datagram_frame_size` in quinn — 1232 sends ~1200 on the wire and
+/// still accepts a full 1200-byte payload (quinn charges 32 B per frame).
+pub fn transport_config_hysteria(
+    keepalive_secs: u64,
+    congestion: &str,
+    mtu: u16,
+) -> Arc<TransportConfig> {
+    config_with(
+        keepalive_secs,
+        congestion,
+        mtu,
+        0x0080_0000,
+        0x0140_0000,
+        1024,
+        100,
+        1232,
+    )
+}
+
+fn config_with(
+    keepalive_secs: u64,
+    congestion: &str,
+    mtu: u16,
+    stream_rwnd: u32,
+    conn_rwnd: u64,
+    bidi_streams: u32,
+    uni_streams: u32,
+    dgram_rwnd: usize,
+) -> Arc<TransportConfig> {
     let mut tp = TransportConfig::default();
-    tp.stream_receive_window(VarInt::from_u32(0x20000));
-    tp.receive_window(VarInt::from_u32(0x0400_0000));
-    tp.send_window(0x0400_0000);
-    tp.max_concurrent_bidi_streams(VarInt::from_u32(100));
-    tp.max_concurrent_uni_streams(VarInt::from_u32(100));
+    tp.stream_receive_window(VarInt::from_u32(stream_rwnd));
+    tp.receive_window(VarInt::from_u64(conn_rwnd).unwrap_or(VarInt::MAX));
+    // Conn-level outbound buffering cap — local knob, bounded like the
+    // binary's window. (Not the advertised receive window; that is
+    // `receive_window` above.)
+    tp.send_window(conn_rwnd.min(u64::from(u32::MAX)));
+    tp.max_concurrent_bidi_streams(VarInt::from_u32(bidi_streams));
+    tp.max_concurrent_uni_streams(VarInt::from_u32(uni_streams));
     // `setupQuic`/`setupQuicConnection` — `server.keepalive` under 5
     // clamps to 30, not 5: `v < 5 ? 30 : v` in all three sessions.
     let ka = if keepalive_secs < 5 {
@@ -72,7 +128,7 @@ pub fn transport_config_mtu(
     tp.min_mtu(mtu);
     // DATAGRAM support: advertise a receive buffer so the peer may send frames,
     // and size the outbound queue so `send_datagram` accepts packets.
-    tp.datagram_receive_buffer_size(Some(65536));
+    tp.datagram_receive_buffer_size(Some(dgram_rwnd));
     tp.datagram_send_buffer_size(1024 * 1024);
     tp.congestion_controller_factory(congestion_factory(congestion));
     tp.enable_segmentation_offload(false);
@@ -463,6 +519,23 @@ impl Quic {
         self.conn
             .poll_timeout()
             .is_some_and(|t| t <= Instant::now())
+    }
+
+    /// Inbound datagrams already sit in the socket — the read source would
+    /// fire right now. A nonblocking check (`poll` with timeout 0): `true`
+    /// means the pump has work queued in the kernel, `false` that parking
+    /// would actually wait.
+    pub fn socket_ready(&self) -> bool {
+        let Some(fd) = self.poll_socket() else {
+            return false;
+        };
+        let mut fds = [crate::poller::PollFd {
+            fd,
+            events: crate::poller::POLLIN,
+            revents: 0,
+        }];
+        crate::poller::poll(&mut fds, 0).unwrap_or(0) > 0
+            && fds[0].revents & crate::poller::POLLIN != 0
     }
 
     /// Wait on the socket up to `wait`, then pump. The poll loop's wakeup —
@@ -873,6 +946,15 @@ impl QuicStream {
             }
             match op(&mut s) {
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock && !nb => {
+                    // Datagrams already queued (e.g. ACKs that reopen the
+                    // send window) — pump inline like the read source
+                    // firing, and retry without paying an unlock/park/
+                    // relock round. Park only when the socket is truly
+                    // empty.
+                    if s.q.socket_ready() {
+                        s.q.pump()?;
+                        continue;
+                    }
                     // Park WITHOUT the lock: `poll` on the raw socket —
                     // pump runs next round after re-acquiring.
                     let fd = s.q.poll_socket();

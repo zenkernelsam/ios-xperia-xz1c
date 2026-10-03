@@ -820,6 +820,13 @@ impl TuicStream {
             }
             match op(&mut s) {
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock && !self.nb.get() => {
+                    // Datagrams already queued (ACKs that reopen the send
+                    // window) — pump inline and retry; park only when the
+                    // socket is truly empty.
+                    if s.q.socket_ready() {
+                        s.pump()?;
+                        continue;
+                    }
                     let fd = s.q.poll_socket();
                     drop(s);
                     match fd {
