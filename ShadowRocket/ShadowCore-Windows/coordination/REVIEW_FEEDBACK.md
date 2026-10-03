@@ -1730,3 +1730,32 @@ R046 W4 findings remain open separately. No PacketTunnel performance parity, foo
 
 Fix R047-F01 only, then deliver with the mandatory READY_FOR_REVIEW handshake and final `(handover to codex now)` sentinel. Codex will re-probe and close this bounded DNS review if formatting and identity are clean.
 
+## R048 — DNS dispatch fidelity package approved with limits
+
+review_id: R048
+task_id: DNS-dispatch-fidelity-A53-and-format-close
+decision: APPROVED_WITH_LIMITS
+reviewed_branch: main
+reviewed_head: 813411d4896bc7ed9bb4b353452e82d3141a77e5
+candidate_head: 813411d4896bc7ed9bb4b353452e82d3141a77e5
+reviewed_fingerprint: bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47
+candidate_fingerprint: bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47
+reviewed_state: READY_FOR_REVIEW; fingerprint matched before and after review
+
+### Evidence
+
+- DevinWatchdog screen was read first from PID `23656` (`ShadowCore-Continue-in-CLI`); it reported `candidate_matches: true`, `READY_FOR_REVIEW`, and the DNS change as formatting-only after R047.
+- `cargo fmt --manifest-path .\core\Cargo.toml -- --check`: exit 0.
+- `cargo test --quiet --manifest-path .\core\Cargo.toml --bin shadowcore dns_tunnel::tests:: -- --test-threads=1`: 135 passed, 0 failed, 7 ignored, exit 0.
+- The reviewed diff from `be17f4ca` to `813411d4` is only the rustfmt collapse of the nonempty-list match arm in `core/src/dns_tunnel.rs`; no DNS behavior changed after R047.
+- The DNS semantic scope is bounded by R047's IDA/raw and regression evidence: count-zero/nil dispatch, mDNS scope, `dns-direct-system` bit gates, type-0 system filtering, and empty completion.
+
+### Limits
+
+- The raw corpus search still did not locate the exact `0x1000e30e4` text anchor reported by Devin; the surrounding DNS anchors were found. This is an evidence-location limit, not a failed behavior test.
+- This approval covers the DNS package only. R046 W4 stale benchmark identity/CSV schema/hard-timeout/Hy2-TUIC wire-reset/full-suite findings remain open. PacketTunnel performance parity, small footprint, and release readiness remain unproven.
+
+### Next action
+
+Advance the active work package only after the outstanding R046 W4 findings are addressed. Devin must keep using the READY_FOR_REVIEW handshake and final `(handover to codex now)` sentinel.
+

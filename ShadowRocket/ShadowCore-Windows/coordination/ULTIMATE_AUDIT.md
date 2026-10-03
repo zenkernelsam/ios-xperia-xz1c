@@ -23,6 +23,10 @@ Candidate `be17f4ca4c7d29209a4683f32a20975ac4d53197` was reviewed after reading 
 
 The DNS dispatch changes have bounded semantic support from the PacketTunnel anchors listed by Devin and the code review: count-zero/nil dispatch, mDNS flag scope, `dns-direct-system` option gating, type-0 system filtering, and empty completion are covered by 135 focused passing tests. The full local suite also passed 1617 tests with 0 failures and 191 ignored. However `cargo fmt -- --check` exits 1 on a one-line match-arm layout in `dns_tunnel.rs`; the candidate must be reformatted and re-delivered before this DNS package can be closed. One reported raw anchor (`1000e30e4`) was not found by the read-only corpus search and remains an evidence-location limit. R046 W4/performance findings remain open.
 
+## R048 current audit checkpoint (2026-10-03)
+
+Candidate `813411d4896bc7ed9bb4b353452e82d3141a77e5` at fingerprint `bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47` closes R047-F01. The diff is formatting-only; project-local fmt passes and the DNS focused suite is 135/0/7. R048 approves the DNS dispatch fidelity package with limits. The missing exact raw anchor `0x1000e30e4` remains an evidence-location limitation, and all R046 W4/performance findings remain open.
+
 ## Performance evidence backlog (updated 2026-10-02)
 
 The following late commits now have bounded source/IDA evidence notes, but none is a formal acceptance review because Devin's candidate metadata is still the R011-era delivery:

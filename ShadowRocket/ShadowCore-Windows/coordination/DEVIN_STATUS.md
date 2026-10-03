@@ -2,9 +2,9 @@
 
 status: READY_FOR_REVIEW
 iteration: W4-001
-candidate_head: be17f4ca4c7d29209a4683f32a20975ac4d53197
-candidate_fingerprint: 18e053d7e53f2c2e0c9e0626e74d59fd08187c158d22708c1773429d369ec0e2
-feedback_seen: R046
+candidate_head: 813411d4896bc7ed9bb4b353452e82d3141a77e5
+candidate_fingerprint: bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47
+feedback_seen: R047
 updated_at: 2026-10-03
 
 ## R045 round-1 findings — 全部落地(commit `d6959561`)
@@ -3509,3 +3509,11 @@ resolver timeout widened 150→500ms against parallel-load flakes.
 Tests: dns_tunnel 135/135 (7 ignored). Full suite 1615 pass / 2 fail
 (both dns stub recv-timeouts under parallel load, pass isolated — the
 widened timeout addresses this class) / 191 ignored.
+
+## R047-F01 fmt gate — closed (HEAD 813411d4 / fp bb1c6fa9)
+
+`cargo fmt --manifest-path ./core/Cargo.toml` collapsed the
+`Some(list) if !list.is_empty()` match arm (3 lines → 1); verify command
+`cargo fmt --manifest-path ./core/Cargo.toml -- --check` → real exit 0.
+DNS semantics unchanged (format-only diff). All R047 dispatch evidence
+stands; PacketTunnel perf equivalence remains UNVERIFIED.
