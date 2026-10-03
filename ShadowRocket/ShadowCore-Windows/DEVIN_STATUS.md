@@ -3914,3 +3914,45 @@ zero ShadowCore adapters remain. The pass is repeatable, not a flake.
 - Remaining: QUIC endpoint (honest `unsupported` cells emitted),
   PacketTunnel performance (`UNVERIFIED`), real-subscription runs need
   user endpoints.
+
+## R046 delivery — HEAD `f2fd9495`, fingerprint `1d3ad299…`
+
+- **F01 终选证据**:五组 W4 矩阵全部重跑于同一候选
+  `f2fd94955bea976188301aaa6c3334e0d58e5bb8` + 指纹
+  `1d3ad2994ef142ebe44b0ef585899a78aa51e40fc527810b316b01b0d4910a89`
+  (run-header 运行时读取，与 probe.py 字节级一致)——
+  socks5 `b0-1791020753`、tls-quic `b0-1791020759`、
+  competitor `b0-1791020883`、http `b0-1791020930`、ss `b0-1791020941`;
+  44 cell 全部 `cleanup:clean`、零 suite-abort、peer-exit 记录真实
+  `exit:<code>`(kill 后有界等待，不再是恒 `running` 快照)。
+- **F02 CSV 全字段**:固定 24 槽 schema(kind,cell,run,mbps,ttfb_ms,
+  concurrency,dir,status,reason,runs,median,p95,gib,cpu_s,cpu_s_per_gib,
+  ws_kib,peak_ws_kib,rss_steady_kib,handles,handles_delta,connections,
+  worker_exit,cleanup,head,fingerprint,stamp);每 suite 末尾
+  `parity` 记录 + `csv_jsonl_parity()` 断言 run/cell 计数相等
+  —— 五组全部 `match:true`(56/8×4 + 112/16)。
+- **F03 真硬超时**:connect 路径 `connect_timeout(10s)` +
+  握手前即注册 `Cancel`(SYN 与 greeting 都可取消);
+  `spawn_ss_peer` 就绪行改 reader 线程 + `recv_timeout(10s)`
+  (卡死子进程被 kill 且返回 SKIP);worker 泄漏时写
+  `suite-abort` 记录并中止矩阵，不再污染后续 cell。
+- **F04 wire RESET peer 实证**:`HyStream/TuicStream/QuicStream::kill`
+  传播 `stream_reset` 错误、锁 200ms 超时返回 `TimedOut`;
+  新增 `hysteria2_kill_reaches_peer_as_wire_reset` 与
+  `tuic_kill_reaches_peer_as_wire_reset` —— 进程内 quinn peer
+  (h3 auth :status 233 + channel accept / tuic ALPN auth drain +
+  CONNECT)在 sibling 阻塞读并发下 1.3s 内观测到对端
+  `ReadError::Reset`;既有 `quic::tests::kill_reaches_the_peer_as_a_wire_reset`
+  同绿。kill 生命周期 33/33 定向测试全过。
+- **F05 全套件**:`cargo test --release --bin shadowcore`
+  → **1616 passed / 1 failed / 191 ignored**(36.85s);唯一失败
+  `xhttp3::tests::live_status_reject_disconnects_member`("timed out
+  waiting for peer msg")不在本次改动面，隔离复跑 1.01s 通过
+  —— 并行时序 flake(与历史 snell/dns_tunnel 同类),诚实记录。
+- **终选数字**(median MB/s,release,c1/c8):direct 1.6–5.2 GB/s;
+  socks5 c8 1.87–2.01 GB/s;http c8 1.92 GB/s(up);
+  ss-aes c8 530–554、ss-chacha c8 484–493;trojan c8 771–815;
+  hy2 28–57(up/c8 cpu_s/gib=669 为已知 QUIC 轮询代价);
+  sing-box c8 624–698、xray c8 437–491 —— 同量级对照，
+  ~20% sing-box 差距留为优化目标。PacketTunnel Mach-O 不可执行，
+  等价性 UNVERIFIED。
