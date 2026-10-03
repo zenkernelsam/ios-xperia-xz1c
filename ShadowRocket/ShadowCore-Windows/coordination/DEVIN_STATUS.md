@@ -2,10 +2,70 @@
 
 status: READY_FOR_REVIEW
 iteration: W4-001
-candidate_head: 9834ee31e80581909469f9a384d5a3481f65b03e
-candidate_fingerprint: bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47
-feedback_seen: R049
-updated_at: 2026-10-03
+candidate_head: a59710cf519aa01760b9ea0ded2b52300134ec6f
+candidate_fingerprint: b011faa9027b4ba016bef95b27ec741a122161e72474ed625f3d1c3e44d9edc7
+feedback_seen: R050
+updated_at: 2026-10-04
+
+## R050 — Hy2 QUIC session-pump 事件驱动化(H1 热点优化包)
+
+目标:R049 实测的 H1 —— hy2 up/c8 **788.6 s/GiB / RSS 76MB 稳态 / 150MB 峰值**,
+对照二进制 `doReceiveDataWithSocket:`(0x10019d9ec,读源事件驱动)与
+`waitForWritableSocket:`(0x10019ddb8,写源挂起+flush timer)。
+
+**改动**(3 文件:quic.rs / hysteria.rs / tuic.rs;HEAD `a59710cf`,Codex checkpoint 收录):
+
+1. **op 不再无条件 pump**。三个 io 循环(QuicStream/HyStream/TuicStream)
+   改为 `woke` 标志:首轮 pump 一次保留一次性语义;之后 op 成功即返回;
+   WouldBlock → 放锁 park 50ms → 唤醒轮 pump 处理到达数据。即 pump 只在
+   socket 唤醒/定时器到期/nb 一次性时跑 —— 对齐读源回调语义。
+2. **`timer_due()`/`pump_due()` 兜底**:conn 定时器(retransmit/ACK/
+   keepalive/idle)到期、hysteria 30s hopTimer、tuic 10s heartbeat 任一到期
+   时 op 前补 pump —— 永不阻塞的 writer 也保定时语义。
+3. **去复制**:RX 非 obfs `BytesMut::from(rx_scratch[..n])` 直喂(每包
+   2 分配→1);TX/Response 用 `mem::take` scratch 作 slice 进 `send_wire`
+   非 obfs 零拷贝零分配;obfs 路径复用 `obfs_scratch` Vec 消每包分配。
+
+**实测**(`b0_loopback_tls_quic_matrix`,7 runs/cell,run `b0-1791043607-41172`,
+run-header head=`a59710cf` + fingerprint=`b011faa9…` = probe 逐字节):
+
+| cell | R048 基线 | R050 | Δ |
+|---|---|---|---|
+| hy2 up/c8 mbps | 52.8 | 52.9 | +0.2% |
+| **hy2 up/c8 cpu_s/GiB** | **788.6** | **600.2** | **-23.9%** |
+| hy2 up/c8 RSS 稳态 | 75,960 KiB | 84,348 KiB | +11% |
+| **hy2 up/c8 RSS 峰值** | **150,316 KiB** | **128,540 KiB** | **-14.5%** |
+| hy2 dn/c8 | 28.0 / 17.0 | 37.5 / 21.6 | +34% mbps / +27% cpu |
+| hy2 up/c1 | 21.8 / 37.6 | 28.2 / 61.5 | +29% mbps / **+64% cpu** |
+| hy2 dn/c1 | 27.8 / 30.4 | 30.8 / 43.1 | +11% / +42% |
+| trojan up/dn c8 | 729/690 | 893/855 | 对照臂无回归(噪声内偏升) |
+
+**诚实记录**:c8 上传热点达成(CPU -24%、峰值 RSS -15%);c1 两方向
+cpu/GiB 回退 +40~60%(小传输下读路径每 op 摄入变少 → round 数变多),
+吞吐同升 11-29%。steady RSS +11% 为实测,不归因声称。全部 8 cell
+cleanup=clean、worker_exit=ok、peer exit:1、parity match:true。
+
+**回归**:全套件 `cargo test` **1617 passed / 0 failed / 191 ignored,
+57.65s**;quic/hysteria/tuic 定向 57/0 失败;hy2 bulk upload 16MiB
+948ms 落 sink;wire-reset/kill 生命周期测试全绿。
+
+**libunwind 后续(已闭环,非 TODO)**:本构建经 `windows-env.ps1` 的
+`-C target-feature=+crt-static -L .tools/lib-static` 链接静态
+`libunwind.a`;`llvm-objdump -p` 导入表实测 **0 处** libunwind/libgcc
+DLL 引用 —— 单一 exe 部署形态达成。release stripped **11,759,104 B
+(11.21 MiB) sha256 `73f4710e…`**。复现:dot-source
+`core/scripts/windows-env.ps1` 后 `cargo build --release`。
+
+**IDA 新取证(记录待后续包)**:`setupQuicConnection`@0x10019c038 的
+ngtcp2 params xmmword 常量解出 **stream_data 0x800000×3(8MiB)、
+max_data 0x1400000(20MiB)、streams 0x400/0x64(1024b/100u)、
+max_ack_delay 0x17d7840(25ms)、mtu 0x4b0(1200)** —— 与我们
+128KiB stream window / 64MiB conn window / 100b/100u 存在线级参数分歧,
+属下一 fidelity 包(本轮未动 wire 可见参数)。
+
+**边界不变**:Mach-O 不可执行 → PacketTunnel 等价性 UNVERIFIED;loopback
+数字非等价证据;A83 demux-only;非 Windows 可移植性未验证;`HyUdp::send/
+recv` 保留每 op pump(datagram 只能经 pump 摄入,改语义需另包)。
 
 ## R049 — footprint + hotspot 实测 + 边界处置(W4 APPROVED_WITH_LIMITS 后包)
 

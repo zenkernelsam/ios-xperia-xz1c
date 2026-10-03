@@ -39,6 +39,10 @@ Candidate `9834ee31e80581909469f9a384d5a3481f65b03e` at fingerprint `bb1c6fa9ba1
 
 These are evidence approvals, not equivalence claims. PacketTunnel Mach-O remains unavailable for same-harness execution; Hy2 optimization, small-footprint parity, non-Windows target cleanliness, A83 real data plane, and other unsupported surfaces remain open. The ultimate project goal is not complete.
 
+## R051 current audit checkpoint (2026-10-03)
+
+Candidate `a59710cf519aa01760b9ea0ded2b52300134ec6f` at fingerprint `b011faa9027b4ba016bef95b27ec741a122161e72474ed625f3d1c3e44d9edc7` was reviewed after reading the correct DevinWatchdog screen. R051 approves the Hy2 QUIC pump optimization with limits: Hy2 up/c8 CPU fell about 24% and peak RSS about 15% with stable throughput, while c1 CPU/GiB regressed 40–60%. Full suite, 16 MiB bulk upload and kill/wire-reset evidence are recorded as passing. PacketTunnel QUIC transport parameters still differ and require a later fidelity package; no equivalence or completion claim is made.
+
 ## Performance evidence backlog (updated 2026-10-02)
 
 The following late commits now have bounded source/IDA evidence notes, but none is a formal acceptance review because Devin's candidate metadata is still the R011-era delivery:

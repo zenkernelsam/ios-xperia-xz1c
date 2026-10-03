@@ -1824,3 +1824,30 @@ reviewed_state: READY_FOR_REVIEW; candidate is an ancestor and Windows fingerpri
 
 Approve this evidence/disposition package with limits. Close the A55 inventory ambiguity as unused/omitted and keep A83, portability, footprint parity, Hy2 optimization, and remaining unsupported protocol surfaces open. Advance the next bounded task to measured optimization and release/portability follow-up. No whole-project completion or PacketTunnel equivalence claim is granted.
 
+## R051 — Hy2 QUIC pump 优化批准但保留参数/小流回退限制
+
+review_id: R051
+task_id: hy2-quic-event-driven-pump-hotspot
+decision: APPROVED_WITH_LIMITS
+reviewed_branch: main
+reviewed_head: a59710cf519aa01760b9ea0ded2b52300134ec6f
+candidate_head: a59710cf519aa01760b9ea0ded2b52300134ec6f
+reviewed_fingerprint: b011faa9027b4ba016bef95b27ec741a122161e72474ed625f3d1c3e44d9edc7
+candidate_fingerprint: b011faa9027b4ba016bef95b27ec741a122161e72474ed625f3d1c3e44d9edc7
+reviewed_state: READY_FOR_REVIEW; fingerprint matched before and after review
+
+### Evidence
+
+- DevinWatchdog screen was read first from PID `23656`; it reported the R050 H1 optimization handover. Other sessions were excluded.
+- Source diff is limited to QUIC wrappers (`quic.rs`, `hysteria.rs`, `tuic.rs`) plus coordination artifacts. The candidate fingerprint matches probe.
+- Devin's exact-candidate measurements report Hy2 up/c8 CPU 788.6→600.2 s/GiB and peak RSS 150.3→128.5 MiB, with throughput approximately unchanged; Trojan comparison arms did not regress. c1 CPU/GiB increased about 40–60% and is recorded as a limitation.
+- Devin records full suite 1617 passed / 0 failed / 191 ignored, exit 0; Hy2 16 MiB bulk upload and kill/wire-reset tests passed. The handover identifies PacketTunnel QUIC parameter differences (`stream_data`, `max_data`, stream limits, ACK delay and MTU) for a later fidelity package.
+
+### Decision and limits
+
+The event-driven/pump-gating optimization is approved as a measured hotspot improvement. It remains an optimization result, not proof of PacketTunnel performance equivalence. The small-transfer CPU regression and the unaligned QUIC transport parameters remain open.
+
+### Next action
+
+The next bounded package should align QUIC transport parameters with the PacketTunnel IDA evidence and evaluate the c1 regression. Preserve the exact benchmark binding and READY_FOR_REVIEW handshake.
+

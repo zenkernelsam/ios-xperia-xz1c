@@ -143,6 +143,14 @@ Last updated: R049, 2026-10-03. Current reviewed HEAD: `cf1c1ac039fb8e1bea92ebbe
 
 Last updated: R050, 2026-10-03. Current reviewed HEAD: `9834ee31e80581909469f9a384d5a3481f65b03e`. Current source fingerprint: `bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47`.
 
+## R051 checkpoint (2026-10-03)
+
+- Candidate: `a59710cf519aa01760b9ea0ded2b52300134ec6f`; fingerprint `b011faa9027b4ba016bef95b27ec741a122161e72474ed625f3d1c3e44d9edc7`; candidate matched before/after review.
+- DevinWatchdog PID `23656` summary read first. Hy2 c8 CPU improved ~24% and peak RSS ~15%; full suite and kill/bulk tests passed.
+- R051 decision: `APPROVED_WITH_LIMITS`; next work is QUIC parameter fidelity and small-transfer CPU regression, while PacketTunnel equivalence remains unproven.
+
+Last updated: R051, 2026-10-03. Current reviewed HEAD: `a59710cf519aa01760b9ea0ded2b52300134ec6f`. Current source fingerprint: `b011faa9027b4ba016bef95b27ec741a122161e72474ed625f3d1c3e44d9edc7`.
+
 
 
 
