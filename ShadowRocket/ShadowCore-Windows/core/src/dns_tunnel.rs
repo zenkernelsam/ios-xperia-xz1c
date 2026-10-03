@@ -1264,9 +1264,7 @@ impl Resolver {
             .map(|s| (s, true))
             .collect();
         let (mut plan, mut plan_was_fallback): (Vec<(DnsServer, bool)>, bool) = match servers {
-            Some(list) if !list.is_empty() => {
-                (self.dispatch_named(list, mdns), false)
-            }
+            Some(list) if !list.is_empty() => (self.dispatch_named(list, mdns), false),
             // `[v18 count] == 0` — nil and an explicitly empty array are
             // the same test in `queryWithHost:`/`sendDNSQuery:servers:`.
             // `0x80` supplies `["system"]` first; `0x18` rides the proxy
