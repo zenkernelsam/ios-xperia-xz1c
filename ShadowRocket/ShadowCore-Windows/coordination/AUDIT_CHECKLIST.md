@@ -22,7 +22,7 @@ This is the auditor's de-duplication ledger. Read it before every review and upd
 | W1 data integrity/close | approved | R005 | Re-open only for changed close/ownership paths |
 | W2 independent interop | approved | R007 | Re-open only for changed harness or protocol paths |
 | W3 Wintun/system integration | approved | R012 | Two real admin passes; no performance approval |
-| W4 performance baseline | open | R037-F01 | Need raw JSON/CSV, 7+ timed runs, direct baseline, CPU/RSS/handles/connections, and same-harness limits |
+| W4 performance baseline | CHANGES_REQUESTED | R037-F01, R045-F01..F03 | Raw JSONL exists, but build identity is `unknown`, timeout does not cancel the worker, SS/competitor/CSV evidence is missing, and Hy2 status conflicts with the handover |
 | W5 release/portability | open | R034-F01 | Reconcile targets/toolchain and record reproducible commands |
 
 ## Package coverage
@@ -43,9 +43,7 @@ The formal ledger covers A1–A94 with reviews R014–R035 (with later bounded c
 | A84–A94 | approved with limits | R022–R035 | changed source or missing evidence |
 | A95–A96 | approved with limits | R040 | changed TLS/certificate source |
 | A97 | open disposition | R040-F01 | independent package evidence or explicit unsupported/merged status |
-| A98–A106 | **unmapped** | R044-F01 | per-number identity, files, commits, IDA, tests, disposition |
-| A107–A109 | status-only; no independent approval | R040-F01/R044-F01 | bounded review or explicit unsupported/merged status |
-| A110–A126 | **unmapped** | R044-F01 | per-number identity, files, commits, IDA, tests, disposition |
+| A98–A126 | ledger present; semantic approval pending | R045 (ledger close; package review pending) | 30 explicit rows including A125b; each still needs bounded semantic review and evidence validation |
 | A127 | approved with limits | R039 | only reviewed parser/consult-gate surface |
 | A128–A130 | **unmapped unless a row is added** | R038-F01 | explicit identity/disposition |
 | A131–A140 | bounded, mixed | R041 | close A131/A134/A138 identity; link A137 to R012; preserve A140 raw artifact gap |
@@ -59,7 +57,7 @@ The formal ledger covers A1–A94 with reviews R014–R035 (with later bounded c
 | W4 B0 benchmark | open | R037-F01 | raw samples and direct baseline; no PacketTunnel parity claim from loopback |
 | Later package inventory | open | R038-F01/R044-F01 | A95–A140 identity/disposition table |
 | A131/A134/A138 boundaries | open | R041-F01 | package identity and review scope |
-| Late commits | open | R042-F01/R044-F02 | all 156 commits mapped to scope/review |
+| Late commits | mapped with one malformed row | R042-F01/R044-F02/R045-F04 | 156/156 objects mapped; escape `||` in row 113 and rerun machine-readable consistency check |
 | Performance fidelity | limited only | R043 | static/IDA shape accepted; CPU/RSS/throughput/latency still unproved |
 | PacketTunnel performance parity | **unproven** | W4 | same-harness raw comparison or explicit unavailable limitation |
 | Small footprint | **unproven** | W4 | release size, stripped/unstripped, LTO/panic/CRT evidence |
@@ -97,7 +95,13 @@ open findings:
 next action:
 ```
 
-Last updated: R044 inventory expansion, 2026-10-02. Current reviewed HEAD: `73e59602d0f3f417e1900a54a7e26cae62140849`. Current source fingerprint: `b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d`.
+## R045 checkpoint (2026-10-03)
+
+- Candidate reviewed: `f84cb7d6966a594dfe42a609e6f5e05aaba3066c`; Windows fingerprint `170b10b9f149a3f1892af46285d013888e7f935af413d24f13b62cbf414c9f12`; `candidate_matches=true` before and after review.
+- Identity, branch, pull, next-action, format, full unit-suite, feedback, checkpoint, and publish steps are recorded for R045. Full suite: 1614 passed / 0 failed / 190 ignored, exit 0.
+- R045-F01 through F04 remain open; no W4 or PacketTunnel performance-equivalence approval was granted.
+
+Last updated: R045, 2026-10-03. Current reviewed HEAD: `f84cb7d6966a594dfe42a609e6f5e05aaba3066c`. Current source fingerprint: `170b10b9f149a3f1892af46285d013888e7f935af413d24f13b62cbf414c9f12`.
 
 
 

@@ -1,4 +1,14 @@
 
+## R045 current audit checkpoint (2026-10-03)
+
+Candidate `f84cb7d6966a594dfe42a609e6f5e05aaba3066c` was reviewed on `main` at Windows source fingerprint `170b10b9f149a3f1892af46285d013888e7f935af413d24f13b62cbf414c9f12`; the fingerprint matched before and after evidence collection. R045 records `CHANGES_REQUESTED`.
+
+The flow-kill repair is supported by the focused tests and the full local suite (1614 passed, 0 failed, 190 ignored, exit 0): TCP sockets now use nonblocking `poll` emulation, QUIC observes a lock-free killed flag, and Vision/RemoteGuard/response-pump teardown paths are covered. This is a bounded functional approval only.
+
+R044's inventory debt is materially improved: A98–A126 now have 30 explicit disposition rows (including A125b), and all 156 late commits map to a row with an existing Git object. The scope map still has one malformed Markdown row (`34771ed1`, unescaped `||`), so R045-F04 remains open.
+
+W4 is still not accepted. The current B0 headers emit `head: unknown` because `bench.rs` looks for `.git` under the Windows project while the repository Git directory is at the monorepo root (R045-F01). The watchdog returns after `recv_timeout` without cancelling or joining its cell worker (R045-F02). The delivered raw files omit SS and Xray/Sing-box comparator runs and CSV, and record Hy2 upload as timeout despite the handover saying cell-error (R045-F03). Consequently no claim of PacketTunnel performance parity, mainline parity, small footprint, low lock/copy count, or “小钢炮” status is supported.
+
 ## Performance evidence backlog (updated 2026-10-02)
 
 The following late commits now have bounded source/IDA evidence notes, but none is a formal acceptance review because Devin's candidate metadata is still the R011-era delivery:

@@ -1545,3 +1545,73 @@ Devin 标记 `REVISING`、`feedback_seen: R009`，只修 R009-F01/F02 并补免�
 
 
 
+## R045 — Windows kill 修复通过定向回归，但 B0 交付仍不可验收
+
+review_id: R045
+task_id: post-R044-flow-kill-and-b0-delivery
+decision: CHANGES_REQUESTED
+reviewed_branch: main
+reviewed_head: f84cb7d6966a594dfe42a609e6f5e05aaba3066c
+candidate_head: f84cb7d6966a594dfe42a609e6f5e05aaba3066c
+reviewed_fingerprint: 170b10b9f149a3f1892af46285d013888e7f935af413d24f13b62cbf414c9f12
+candidate_fingerprint: 170b10b9f149a3f1892af46285d013888e7f935af413d24f13b62cbf414c9f12
+reviewed_state: READY_FOR_REVIEW; source fingerprint matched before and after evidence collection
+
+### Scope and evidence
+
+- R044 的 A98–A126 逐号表已经存在；30 行（包含明确的 A125b）均列出 identity/disposition、提交、文件、IDA anchor、验证和性能相关性。156 个 late commit 也都出现在 `core/artifacts/late_commit_scope_map.md`，Git 对象均存在。此项只关闭“账本缺失”层面的 R044-F01/F02；它不等于逐包语义批准。
+- `cargo fmt --manifest-path .\core\Cargo.toml -- --check`：exit 0。
+- `cargo test --manifest-path .\core\Cargo.toml --bin shadowcore -- --test-threads=1`：1614 passed, 0 failed, 190 ignored，exit 0（1804 discovered）。其中包括 TCP/QUIC/Vision/RemoteGuard 唤醒、RespArmCell/epoch 测试。
+- `core/artifacts/w4-b0/b0-1791003101-42808.jsonl`：8 个 socks5/direct cells，每 cell 7 个 timed samples；`b0-1791003112-15144.jsonl`：Trojan/Hy2 cells，但 `hy2-quic/up/c1` 和 `hy2-quic/up/c8` 均记录 `status: timeout`。两份 header 的 `head` 都是 `unknown`。
+- 对 `late_commit_scope_map.md` 做了 Git 交叉核对：156/156 提交可解析且无未映射提交；第 113 行 `34771ed1` 的 subject 含未转义 `||`，使 Markdown 行列错位，不能作为机器可读的“实际 changed files”记录。
+
+### R045-F01 · P1 · B0 构建身份丢失
+
+**触发条件：**任何把当前 JSONL 数值归因于候选 HEAD，或据此比较 ShadowCore/竞争核心。
+
+**现象：**`core/src/bench.rs:467-487` 从 `CARGO_MANIFEST_DIR/..\.git` 读取 Git；本仓库的 `.git` 在 `C:\Users\Cisco He\Desktop\Git\Patch\.git`，而不是 `ShadowCore-Windows\.git`。实际生成的两个 `run-header` 均为 `"head":"unknown"`。
+
+**影响：**raw samples 无法证明来自 `f84cb7d6`/指纹 `170b10b9…`，所以不能作为候选的可追溯性能证据，也会让后续 audit 无法检测“二进制与源码错配”。
+
+**修复验收：**使用可靠的构建时注入或向上查找真实 worktree/git-dir；重新运行所有 B0 suites，使每个 header 带完整 40-hex HEAD（并同时记录 Windows source fingerprint），对生成文件做 `git show`/hash 复核。
+
+### R045-F02 · P1 · 240 秒 watchdog 不是硬超时
+
+**触发条件：**任一 cell 卡住或当前 Hy2 上传再次超时。
+
+**现象：**`core/src/bench.rs:539-588` 在普通 `thread::spawn` 上调用 `recv_timeout`；超时分支只写一条 JSONL 并返回，既不取消 `cell_body`，也不 join、关闭其 sockets、终止其 peer 或回收线程。随后 `matrix` 会继续下一个 cell，留下的线程仍可读写同一 proxy/origin 并污染资源和吞吐数据。
+
+**影响：**`status: timeout` 只是观察者超时，不是“cell 被终止”的硬截止；后续 cells 的 CPU/RSS/handles/throughput 不能被解释为独立样本，测试进程还可能在函数返回后继续活动。
+
+**修复验收：**采用可取消的 cell worker（关闭所有 flow/peer 后 join），或每 cell 使用可被杀死且可确认退出的子进程；超时记录 worker/peer 的退出码、清理结果和污染界限，并证明下一 cell 从干净状态开始。不得只增加日志或再次 `recv_timeout`。
+
+### R045-F03 · P1 · W4 矩阵证据不完整且结果自相矛盾
+
+**触发条件：**宣称 W4 或“已达到 PacketTunnel/Xray/Sing-box 性能水平”。
+
+**现象：**当前交付的 raw 文件只有 direct/SOCKS5 和 Trojan/Hy2；要求中的 SS AES-256-GCM、SS ChaCha20-Poly1305、Xray/Sing-box 同 rig 对照没有对应本轮 raw 结果。任务还要求 JSON/CSV，而仓库只有 JSONL。交接说明称 `hy2-quic/up/c8` 是 `cell-error`，但现有 JSONL 是 `timeout`（c1 与 c8 都是 timeout），没有 sing-box reset 的 stderr、socket/peer exit code 或重跑分类证据。
+
+**影响：**不能判断 Hy2 上传是 ShadowCore、peer、清理残留线程还是 harness 的失败；也不能用缺少的 SS/竞争核心数据支持“主流水平”或 PacketTunnel 等价。
+
+**修复验收：**在修复 F01/F02 后，从同一候选运行 direct、SOCKS5、SS 两种 cipher、TLS/Trojan、QUIC/UDP、上下行、c1/c8，每 cell warmup + 7 timed；输出完整 JSONL 和 CSV 原始样本、TTFB/CPU seconds per GiB/steady+peak RSS/handles/connections/exit codes，明确记录 skip/error/timeout，并提供 sing-box/Xray peer 日志和退出码。PacketTunnel Mach-O 继续明确标记 unavailable，不得填估计值。
+
+### R045-F04 · P2 · late-commit scope map 有一行不可解析
+
+**触发条件：**把 `late_commit_scope_map.md` 当作 156 条可被脚本消费的完整 changed-files 账本。
+
+**现象：**第 113 行 `34771ed1` 的 subject `usingTLS || supportsBackendTLS` 含未转义的 `|`，导致该行有 10 个 Markdown 列而其它行有 8 个；提交到 `core/src/backend/ws.rs` 的文件映射因此会被按列错读。
+
+**影响：**审计脚本无法稳定解析这条记录，R044-F02 的“逐提交机器可核对”要求仍未完全满足。
+
+**修复验收：**把管道字符转义或改用 JSON/TSV；运行列数/提交对象/changed-files 一致性检查，输出 156/156 可解析、0 错位、0 未映射。
+
+### 已确认但仍有限制的修复
+
+- `TcpStreamBox` 的非阻塞 + poll 模拟阻塞、`QuicStream` killed flag、`VisionStream::kill` 转发、response-pump epoch/arm 和 TCP_NODELAY 删除均通过本轮定向代码检查及测试。它们不能替代 F01–F03，也不构成 PacketTunnel 性能等价证明。
+- `TcpStreamBox::new` 在 `core/src/io_util.rs:119-124` 忽略 `set_nonblocking(true)` 错误；当前测试没有可注入失败的构造路径。下一轮应让初始化失败可见，或提供能证明失败不会留下同步 recv 的测试。
+- `QuicStream::kill` 在 `core/src/quic.rs:909-919` 对 `stream_reset/stream_stop` 使用 `try_lock` 并忽略错误；定向测试证明本地 reader 被唤醒，但未证明 parked-reader 场景最终把 RESET/STOP 发到 peer。该 wire-side teardown 仍是性能/生命周期的未验证限制。
+
+### 下一步
+
+先修复 R045-F01/F02/F04 并重新生成完整 W4 证据，随后 Codex 再审核 F03 及各 A98–A126 的语义包。A83/Tailscale、A55、R034 portability、W4/PacketTunnel performance parity、small footprint 仍保持历史开放状态。
+

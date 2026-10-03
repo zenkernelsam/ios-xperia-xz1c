@@ -2,10 +2,49 @@
 
 status: READY_FOR_REVIEW
 iteration: W3-001
-candidate_head: 061531f437301070e845b2ca78e6ba3d521220a7
-candidate_fingerprint: b376ab1bfb5fb9e2523b968e48721350cbb70cfcb9a64d38479746090cc5cc9d
-feedback_seen: R011
-updated_at: 2026-10-02
+candidate_head: f84cb7d6966a594dfe42a609e6f5e05aaba3066c
+candidate_fingerprint: 170b10b9f149a3f1892af46285d013888e7f935af413d24f13b62cbf414c9f12
+feedback_seen: R044
+updated_at: 2026-10-03
+
+## R044 修订 — kill/teardown 真修 + 两本账 + B0 严格化
+
+**审核点逐项落地**（详见 `core/artifacts/r044_six_commit_check.md`、
+`a98_a126_disposition.md`、`late_commit_scope_map.md`）：
+
+- **Windows 唤醒缺陷实证修复**（`57e2bb89`）：黑盒探针证明 Winsock
+  `shutdown(Both)`/sibling `closesocket`/`CancelSynchronousIo` 全部无法唤醒
+  parked `recv`（~120s 才返回 10060;`shutdown_probe` 测试 + python 矩阵）。
+  `TcpStreamBox`/`Conn` 改为 socket 常驻非阻塞 + `WSAPoll`（40ms）模拟阻塞——
+  `kill()` 唤醒从 ~120s 降至 ≤40ms；超时返回 `TimedOut`（与真实
+  `SO_RCVTIMEO` 10060 一致，探针实测）;`set_nonblocking(true)` 保留
+  `WouldBlock` 直通。同提交：`QuicStream::kill` 的 killed 标志移出 inner
+  Mutex（否则阻塞读持锁会死锁）+ `VisionStream::kill` 转发 inner。
+- **新增定向测试全绿**:`io_util/quic kill_wakes_a_parked_sibling_read`
+  (~0.19s/~0.14s，此前 vision 同类测试耗时恰 ~120s)、
+  `vision_stream_kill_reaches_the_inner_socket`、`remote_guard_drop_`、
+  `a_superseded_pump_cannot_fin_the_client`、
+  `resp_arm_cell_publish_clear_is_coherent`、
+  `emulated_blocking_honours_raw_mode_and_read_timeout`。
+- **全量套件**:`cargo test --release` → **1614 passed / 0 failed** /
+  190 ignored,exit 0,37.71s。
+- **六提交核对**:`ef6688c3`（泵直写零拷贝+RespArmCell 发布/清除竞态
+  已测）、`92de6eee`（生产侧 TCP_NODELAY 零残留，仅测试内两处）、
+  `2ca2c49d`（-1 超时/0x10000 背压/backendNextReadLength 需求驱动——
+  我们的 32KiB 读是有意偏差，已文档化）、`c1f912af`（B0 harness 升级）、
+  `d0fc3f51`/`aae684de`（kill 契约在 Windows 上现已为真）。
+- **B0 严格化**(`57e2bb89`,`f84cb7d6`)：每 cell 1 warmup+**7 timed
+  runs**,c1/c8 统一，B0J JSONL（`artifacts/w4-b0/b0-*.jsonl`),
+  per-cell cpu/ws/handles/connections,240s 硬超时（cell-error 与
+  timeout 区分）,direct loopback 基线，trojan+TLS / hysteria2(QUIC)
+  臂，packetunnel 列记 `unavailable-macho`。首跑（release,exit 0):
+  direct/up/c1 1924MB/s;socks5 c1 660/590、c8 1789/2014;trojan
+  344–875;hy2 dn/c8 896;**hy2 up/c8 cell-error**(sing-box inbound
+  在 8 并发上传 reset 10054——真实 finding，记录在案）。
+- **两本账**:`late_commit_scope_map.md` 156 行逐条处置（13 iOS
+  out-of-scope / 35 status-ledger / 3 test-surface / 1 fmt / 104
+  implemented→包映射）;`a98_a126_disposition.md` A98–A126 逐号
+  （A110/A111 = unused 编号跳号，非缺失包）。
 
 > **审核者已回归（R011）→ 恢复评审协议**：R011-F01（同名 adapter 预审 fail-closed）与 R011-F02（-DryRun 纯计划化 + mutation journal）均已修复——见下方「R011 修订」；真实 UAC 管理员腿仍待审核放行后由用户择机执行。
 

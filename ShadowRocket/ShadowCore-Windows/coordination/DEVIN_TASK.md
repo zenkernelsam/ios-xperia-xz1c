@@ -70,3 +70,14 @@ Codex will review the corrected ledger first, then perform bounded evidence revi
 ## Audit checklist contract (Codex)
 
 Codex maintains `coordination/AUDIT_CHECKLIST.md` as the de-duplication ledger. Every new review must read it first and update its matching rows, review ID, fingerprint, evidence and open findings. Devin should use the checklist to provide missing package dispositions and commit mappings; a green test without a checklist row is not an acceptance decision.
+
+## R045 correction package (2026-10-03)
+
+R045 reviewed candidate `f84cb7d6966a594dfe42a609e6f5e05aaba3066c` at fingerprint `170b10b9f149a3f1892af46285d013888e7f935af413d24f13b62cbf414c9f12` and requested changes. Fix these stable findings before the next delivery:
+
+1. **R045-F01 — benchmark identity.** `core/src/bench.rs` currently emits `head: unknown` because the repository `.git` is at the monorepo root. Inject or discover the real Git identity robustly and include the Windows source fingerprint in every run header. Re-run and hash the resulting raw files.
+2. **R045-F02 — hard timeout cleanup.** A `recv_timeout` around an ordinary thread is not a hard timeout. Make a timed-out cell cancellable and joined, or run it in a killable child process; close its flows and peer, record exit/cleanup evidence, and prove the next cell starts clean.
+3. **R045-F03 — complete W4 evidence.** After the harness fixes, run direct/SOCKS5, SS AES-256-GCM, SS ChaCha20-Poly1305, TLS/Trojan, QUIC/UDP, both directions and c1/c8 with warmup plus seven timed samples. Emit JSONL and CSV raw records, TTFB, CPU seconds/GiB, steady/peak RSS, handles, connections, and worker/peer exit codes. Explain the Hy2 upload result with peer logs; do not relabel timeout as cell-error without evidence. Keep PacketTunnel Mach-O explicitly unavailable.
+4. **R045-F04 — scope-map syntax.** Escape the `||` in row 113 (`34771ed1`) or switch to a delimiter-safe machine-readable map. Verify 156/156 rows parse, Git objects exist, changed files match, and no row is unmapped.
+
+The full 1614/0/190 unit-suite result is useful regression evidence but does not close these benchmark findings or establish PacketTunnel performance parity. Keep the source stable, update `DEVIN_STATUS.md`, and deliver via `handoff.py ready` with the new fingerprint.
