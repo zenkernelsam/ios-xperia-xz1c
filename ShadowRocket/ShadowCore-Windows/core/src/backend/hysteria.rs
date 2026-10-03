@@ -861,6 +861,13 @@ impl Session {
         Ok(())
     }
 
+    /// A `pump` is owed without a socket wake — a conn timer (retransmit,
+    /// ACK delay, keepalive, idle) or the 30 s `hopTimer` firing. Lets
+    /// stream ops that can proceed skip the full pump.
+    fn pump_due(&mut self) -> bool {
+        self.q.timer_due() || self.hop_at.is_some_and(|at| Instant::now() >= at)
+    }
+
     /// Pump the transport and feed the H3 control channels / auth response.
     fn pump(&mut self) -> io::Result<()> {
         if self.dead.is_some() {
@@ -1338,7 +1345,13 @@ impl HyStream {
     /// poll interval. The session mutex is **released while parked** —
     /// a blocked reader must not starve the sibling writer on the same
     /// stream.
+    ///
+    /// Event-driven like `doReceiveDataWithSocket:`: the pump (socket
+    /// drain + H3 control feeds) runs only when the socket wakes, when a
+    /// timer/hop is due (`pump_due`), or for an `nb` one-shot — an op
+    /// that proceeds immediately pays no session bookkeeping.
     fn io<R>(&self, mut op: impl FnMut(&mut Session) -> io::Result<R>) -> io::Result<R> {
+        let mut woke = true;
         loop {
             let mut s = self.sess.lock().expect("hysteria session");
             if self.killed.load(std::sync::atomic::Ordering::Acquire) {
@@ -1350,7 +1363,9 @@ impl HyStream {
             if let Some(e) = s.dead.take() {
                 return Err(io::Error::new(io::ErrorKind::ConnectionAborted, e));
             }
-            s.pump()?;
+            if std::mem::replace(&mut woke, false) || self.nb.get() || s.pump_due() {
+                s.pump()?;
+            }
             match op(&mut s) {
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock && !self.nb.get() => {
                     let fd = s.q.poll_socket();
@@ -1362,6 +1377,7 @@ impl HyStream {
                         }
                         None => std::thread::sleep(Duration::from_millis(50)),
                     }
+                    woke = true;
                 }
                 r => return r,
             }

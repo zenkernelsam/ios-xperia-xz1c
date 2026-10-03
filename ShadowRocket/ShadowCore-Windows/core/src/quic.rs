@@ -151,6 +151,9 @@ pub struct Quic {
     tx_scratch: Vec<u8>,
     rx_scratch: Vec<u8>,
     ep_scratch: Vec<u8>,
+    /// Reusable obfs buffer — `unwrap`/`wrap` need a `Vec`, so one per-packet
+    /// allocation is avoided by keeping the buffer between datagrams.
+    obfs_scratch: Vec<u8>,
 }
 
 impl Quic {
@@ -233,6 +236,7 @@ impl Quic {
             tx_scratch: Vec::with_capacity(16384),
             rx_scratch: vec![0u8; RX_CAP],
             ep_scratch: Vec::with_capacity(16384),
+            obfs_scratch: Vec::with_capacity(2048),
         };
         // Emit the Initial packet.
         q.flush_tx();
@@ -287,13 +291,22 @@ impl Quic {
                 Ok(0) => {}
                 Ok(n) => {
                     self.rx_count += 1;
-                    let mut raw = self.rx_scratch[..n].to_vec();
-                    if let Some(obfs) = &mut self.obfs {
-                        if !obfs.unwrap(&mut raw) {
-                            continue;
+                    // `recvmsg` -> `read_pkt`: the scratch datagram is handed
+                    // to the endpoint in one owned copy (`BytesMut` is taken
+                    // by quinn) — no intermediate `Vec`. The obfs path needs
+                    // a mutable `Vec`, served by the reusable scratch.
+                    let data = match self.obfs.as_mut() {
+                        Some(obfs) => {
+                            self.obfs_scratch.clear();
+                            self.obfs_scratch
+                                .extend_from_slice(&self.rx_scratch[..n]);
+                            if !obfs.unwrap(&mut self.obfs_scratch) {
+                                continue;
+                            }
+                            BytesMut::from(&self.obfs_scratch[..])
                         }
-                    }
-                    let data = BytesMut::from(&raw[..]);
+                        None => BytesMut::from(&self.rx_scratch[..n]),
+                    };
                     self.ep_scratch.clear();
                     match self.ep.handle(
                         now,
@@ -309,12 +322,15 @@ impl Quic {
                             }
                         }
                         Some(DatagramEvent::Response(t)) => {
-                            let pkt = self.ep_scratch[..t.size].to_vec();
                             // `self.remote`, not `t.destination` — the binary's
                             // dispatch socket is connect()ed, so every wire
                             // packet goes to the *current* remote (which a hop
-                            // may have just moved).
-                            self.send_wire(&pkt, self.remote);
+                            // may have just moved). The scratch is moved out,
+                            // sent as a slice, and put back — zero copy.
+                            let buf = std::mem::take(&mut self.ep_scratch);
+                            self.send_wire(&buf[..t.size], self.remote);
+                            self.ep_scratch = buf;
+                            self.ep_scratch.clear();
                         }
                         Some(DatagramEvent::NewConnection(_)) | None => {}
                     }
@@ -383,10 +399,11 @@ impl Quic {
     /// transient arm — suspend writes and retry; the datagram may drop,
     /// QUIC retransmits. Every other errno is fatal and recorded once.
     fn send_wire(&mut self, payload: &[u8], dest: SocketAddr) {
-        let r = if let Some(obfs) = &mut self.obfs {
-            let mut pkt = payload.to_vec();
-            obfs.wrap(&mut pkt);
-            self.sock.send_to(&pkt, dest)
+        let r = if self.obfs.is_some() {
+            self.obfs_scratch.clear();
+            self.obfs_scratch.extend_from_slice(payload);
+            self.obfs.as_mut().unwrap().wrap(&mut self.obfs_scratch);
+            self.sock.send_to(&self.obfs_scratch, dest)
         } else {
             self.sock.send_to(payload, dest)
         };
@@ -410,9 +427,12 @@ impl Quic {
         self.tx_scratch.clear();
         self.pending_tx = false;
         while let Some(t) = self.conn.poll_transmit(now, 1, &mut self.tx_scratch) {
-            let pkt = self.tx_scratch[..t.size].to_vec();
+            // Move the scratch out, send it as a slice, put it back — a
+            // transmit reaches `sendmsg` without a per-packet `Vec` copy.
+            let buf = std::mem::take(&mut self.tx_scratch);
+            self.send_wire(&buf[..t.size], self.remote);
+            self.tx_scratch = buf;
             self.tx_scratch.clear();
-            self.send_wire(&pkt, self.remote);
             self.pending_tx = true; // may still have more queued
         }
     }
@@ -434,6 +454,15 @@ impl Quic {
         self.sock = sock;
         self.remote = remote;
         Ok(())
+    }
+
+    /// A conn timer (retransmit, ACK delay, keepalive, idle) has come due —
+    /// the pump is owed even when no socket wake has fired, so ops that
+    /// never block still service deadlines.
+    pub fn timer_due(&mut self) -> bool {
+        self.conn
+            .poll_timeout()
+            .is_some_and(|t| t <= Instant::now())
     }
 
     /// Wait on the socket up to `wait`, then pump. The poll loop's wakeup —
@@ -803,15 +832,23 @@ impl QuicStream {
 }
 
 impl QuicStream {
-    /// One pump-and-op round; `nb == false` parks on the UDP socket and
-    /// retries until the stream moves or the connection dies — the
-    /// synchronous shape of `DLWQuicSocket`'s dispatch-source callback
-    /// loop. `killed` is checked every round so `Stream::kill` wakes a
-    /// parked op within one poll interval. The session mutex is
-    /// **released while parked**: a blocked reader must not starve the
-    /// sibling writer (the dup'd halves share this lock), and both must
-    /// still see `killed` the next round.
+    /// One op attempt per round, mirroring the binary's event-driven shape:
+    /// the dispatch-source read callback (`doReceiveDataWithSocket:`) runs
+    /// the pump only when the socket wakes — an op that can proceed does
+    /// not drag a full socket drain / event walk / H3 feed along. `nb ==
+    /// false` parks on the UDP socket and retries until the stream moves
+    /// or the connection dies. `killed` is checked every round so
+    /// `Stream::kill` wakes a parked op within one poll interval. The
+    /// session mutex is **released while parked**: a blocked reader must
+    /// not starve the sibling writer (the dup'd halves share this lock),
+    /// and both must still see `killed` the next round.
+    ///
+    /// `woke` starts `true` so the first attempt still pumps once (fresh
+    /// inbound for one-shot semantics); afterwards the pump runs only on
+    /// socket wakes (`WouldBlock` -> park -> pump) or when a conn timer is
+    /// due (`timer_due` — retransmit/ACK/keepalive/idle deadlines).
     fn io<R>(&self, mut op: impl FnMut(&mut StreamInner) -> io::Result<R>) -> io::Result<R> {
+        let mut woke = true;
         loop {
             let mut s = self.inner.m.lock().expect("quic stream");
             if self.inner.killed.load(std::sync::atomic::Ordering::Acquire) {
@@ -830,8 +867,10 @@ impl QuicStream {
                 };
                 return Err(io::Error::new(io::ErrorKind::ConnectionAborted, named));
             }
-            s.q.pump()?;
             let nb = s.nb;
+            if std::mem::replace(&mut woke, false) || nb || s.q.timer_due() {
+                s.q.pump()?;
+            }
             match op(&mut s) {
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock && !nb => {
                     // Park WITHOUT the lock: `poll` on the raw socket —
@@ -845,6 +884,7 @@ impl QuicStream {
                         }
                         None => std::thread::sleep(Duration::from_millis(50)),
                     }
+                    woke = true;
                 }
                 r => return r,
             }

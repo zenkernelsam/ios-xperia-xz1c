@@ -461,6 +461,15 @@ impl Session {
         })
     }
 
+    /// A `pump` is owed without a socket wake — a conn timer (retransmit,
+    /// ACK delay, keepalive, idle), the 30 s `hopTimer`, or the 10 s
+    /// heartbeat. Lets stream ops that can proceed skip the full pump.
+    fn pump_due(&mut self) -> bool {
+        self.q.timer_due()
+            || self.hop_at.is_some_and(|at| Instant::now() >= at)
+            || (self.version != 0 && self.q.is_connected() && self.last_hb.elapsed() >= HEARTBEAT)
+    }
+
     /// Pump the transport, fire the heartbeat, and drain inbound datagrams +
     /// uni-stream commands into the codec's `inbound` queue.
     fn pump(&mut self) -> io::Result<()> {
@@ -787,7 +796,14 @@ impl TuicStream {
     /// `nb` callers keep raw `WouldBlock`; a kill aborts the park within
     /// one 50 ms poll interval. The session mutex is **released while
     /// parked** — a blocked reader must not starve the sibling writer.
+    ///
+    /// Event-driven like `doReceiveDataWithSocket:`: the pump (socket
+    /// drain + datagram/uni feeds + heartbeat) runs only when the socket
+    /// wakes, when a timer/hop/heartbeat is due (`pump_due`), or for an
+    /// `nb` one-shot — an op that proceeds immediately pays no session
+    /// bookkeeping.
     fn io<R>(&self, mut op: impl FnMut(&mut Session) -> io::Result<R>) -> io::Result<R> {
+        let mut woke = true;
         loop {
             let mut s = self.sess.lock().expect("tuic session");
             if self.killed.load(std::sync::atomic::Ordering::Acquire) {
@@ -799,7 +815,9 @@ impl TuicStream {
             if let Some(e) = s.dead.take() {
                 return Err(io::Error::new(io::ErrorKind::ConnectionAborted, e));
             }
-            s.pump()?;
+            if std::mem::replace(&mut woke, false) || self.nb.get() || s.pump_due() {
+                s.pump()?;
+            }
             match op(&mut s) {
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock && !self.nb.get() => {
                     let fd = s.q.poll_socket();
@@ -811,6 +829,7 @@ impl TuicStream {
                         }
                         None => std::thread::sleep(std::time::Duration::from_millis(50)),
                     }
+                    woke = true;
                 }
                 r => return r,
             }
