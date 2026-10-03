@@ -93,3 +93,16 @@ R046 reviewed `df5d0798795fcc6061ff26eaacf4cbeb010987b1` at fingerprint `8940272
 - **R046-F05:** run the full project-local suite on this exact candidate and record pass/fail/ignored counts and exit code.
 
 The next handover must first be summarized by `DevinWatchdog\devin_terminal_watch.py --list`, then refresh `DEVIN_STATUS.md` and deliver a stable matching fingerprint. Do not claim W4 or PacketTunnel performance parity until these findings are closed.
+
+## Mandatory delivery handshake (hard requirement)
+
+Codex only starts an audit when the delivery identity is machine-verifiable. After all source edits, tests, artifacts, and commits are complete, Devin must:
+
+1. stop changing business source;
+2. run the project-local commands and record their real exit codes and limits in `DEVIN_STATUS.md`;
+3. run `python coordination/handoff.py ready` (not merely write a prose summary), which must fill the exact current `candidate_head` and `candidate_fingerprint`;
+4. set `status: READY_FOR_REVIEW`, set `feedback_seen: R046` or the exact review being fixed, and leave the candidate stable;
+5. verify `python coordination/probe.py` prints `candidate_matches: true` on `main`;
+6. put the final summary in the Devin CLI response and end the response with exactly `(handover to codex now)`.
+
+`WORKING`, `REVISING`, `UNSET` candidate fields, a prose handover alone, or a fingerprint that does not match the probe is **not** a delivery. Codex will not audit such a state. The next Codex audit response must repeat these handshake requirements if Devin again delivers a summary without setting `READY_FOR_REVIEW`.

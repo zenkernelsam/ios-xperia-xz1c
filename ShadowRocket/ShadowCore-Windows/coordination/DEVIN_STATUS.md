@@ -1,9 +1,9 @@
 # Devin 交付状态
 
-status: WORKING
+status: READY_FOR_REVIEW
 iteration: W4-001
-candidate_head: UNSET
-candidate_fingerprint: UNSET
+candidate_head: be17f4ca4c7d29209a4683f32a20975ac4d53197
+candidate_fingerprint: 18e053d7e53f2c2e0c9e0626e74d59fd08187c158d22708c1773429d369ec0e2
 feedback_seen: R046
 updated_at: 2026-10-03
 

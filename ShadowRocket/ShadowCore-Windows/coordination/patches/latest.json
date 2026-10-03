@@ -1,8 +1,8 @@
 {
-  "created_at": "20261003T115501.041359Z",
-  "base_commit": "6d9e48cc9c16ce57bed95beb34d519e4fc4e0d23",
-  "windows_digest": "fae447565850459e461e3206b0068c6584cb9ecc053227490669f71b93bef275",
-  "patch_sha256": "95236f674ff36975796f122a442e3d7269d6e423881ad771e270de6f72498f11",
+  "created_at": "20261003T115955.040281Z",
+  "base_commit": "be17f4ca4c7d29209a4683f32a20975ac4d53197",
+  "windows_digest": "ef95ecc323661f20f33d0ade36f599b2430f47498255b85d9ce9ded736280c2f",
+  "patch_sha256": "189ed998cefeaadf603e5dda6137ccc83a105ba6c8d03a0f032c1cec2aa431a5",
   "file_hashes": {
     "ShadowRocket/ShadowCore-Windows/.gitignore": "c6acfcc41b423354cdc191889a3eada6e624a88972b6f5e9439a940cd4656402",
     "ShadowRocket/ShadowCore-Windows/AGENTS.md": "c1379673458c0e6de7ff8734a4774debe4f6d669931101484e8758ad46783df1",
@@ -18,8 +18,8 @@
     "ShadowRocket/ShadowCore-Windows/_relay/round-2-to-devin.md": "662cb27a6c6f2ca58df4ade787b8fd5988f50c40ed7d63d75631a73e8db28cd7",
     "ShadowRocket/ShadowCore-Windows/cmd/shadowcore/main.go": "e72a842e7511733455722e670ef8b3dfc84afd42bccd2f39c7c68d8e9fd61f44",
     "ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md": "5de1a3ea4ecdf1e3c035e05c784430727a17664f2a254f09f9e879f0bf06cbc5",
-    "ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md": "b4b7af1c70700b779f4cc89fe1627e2c84fc3ffe0d2864d4ddd1f58f5f787b33",
-    "ShadowRocket/ShadowCore-Windows/coordination/DEVIN_TASK.md": "beffa65d8388af4ee0a329a14a0a5b074792d5e9f96efcb2f4b5875247c259fb",
+    "ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md": "26fa32493f3cc996bf0baaed8aa51ab1a4afe55d3720dfe4cc27d0642a99ecfb",
+    "ShadowRocket/ShadowCore-Windows/coordination/DEVIN_TASK.md": "6d7b9d3e1730ef5bc6c1d1b037ea7b495688486406196a2204e23fdc8a37f48e",
     "ShadowRocket/ShadowCore-Windows/coordination/MIGRATION_NOTES.md": "b4ee85caeb48f4fc598604079771ae5d9774a504c2ed399ff128a3eac6f4b75e",
     "ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md": "3bd918aa15a41711ce29fcc76e85f307a32339b2b652fe9190c6de6fdff63e6f",
     "ShadowRocket/ShadowCore-Windows/coordination/REVIEW_PROTOCOL.md": "2f214fbdd960855fe031604b8906a73a5ac06df2f870565a923e3b0b6799127a",
