@@ -927,13 +927,20 @@ impl crate::io_util::Stream for QuicStream {
             if let Ok(mut s) = self.inner.m.try_lock() {
                 s.fin = true;
                 let id = s.id;
-                let _ = s.q.stream_reset(id, 0);
+                // The wire abort must actually queue — a reset failure
+                // surfaces instead of pretending the peer was told.
+                // STOP_SENDING is best-effort (the recv side may already
+                // be finished) but the send-side reset is not.
+                s.q.stream_reset(id, 0)?;
                 let _ = s.q.stream_stop(id, 0);
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        Ok(())
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "quic: kill could not queue the reset (session lock held)",
+        ))
     }
 
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {

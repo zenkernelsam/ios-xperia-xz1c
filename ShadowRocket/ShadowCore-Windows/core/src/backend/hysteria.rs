@@ -1434,12 +1434,19 @@ impl Stream for HyStream {
             .store(true, std::sync::atomic::Ordering::Release);
         for _ in 0..40 {
             if let Ok(mut s) = self.sess.try_lock() {
-                let _ = s.q.stream_reset(self.id, 0);
+                // The wire abort must actually queue — a reset failure
+                // (dead transport, closed stream) surfaces to the caller
+                // instead of pretending the peer was told.
+                s.q.stream_reset(self.id, 0)?;
                 return Ok(());
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        Ok(())
+        // Never report a wire abort that was never queued.
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "hysteria: kill could not queue the reset (session lock held)",
+        ))
     }
 
     fn set_nonblocking(&self, nb: bool) -> io::Result<()> {
@@ -2199,5 +2206,187 @@ mod tests {
             total as u64,
             "sink shortfall"
         );
+    }
+
+    /// A minimal in-process hysteria2 peer: real QUIC handshake (ALPN
+    /// "h3"), drinks the H3 control/QPACK uni streams, answers the auth
+    /// request with HEADERS `:status 233` + FIN, answers the TCP channel
+    /// request with `[0x00][varint 0][varint 0]`, then reports the first
+    /// peer-observed `ReadError::Reset` on the channel stream.
+    fn hy2_reset_peer(sock: std::net::UdpSocket, report: std::sync::mpsc::Sender<u64>) {
+        use bytes::BytesMut;
+        use quinn_proto as qp;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cert =
+            CertificateDer::from(std::fs::read(root.join("src/testdata/pfx_leaf.der")).unwrap());
+        let key =
+            PrivateKeyDer::try_from(std::fs::read(root.join("src/testdata/pfx_key.der")).unwrap())
+                .expect("key der");
+        let mut tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .expect("server tls");
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let qtls = qp::crypto::rustls::QuicServerConfig::try_from(tls).expect("quic tls");
+        let mut scfg = qp::ServerConfig::with_crypto(Arc::new(qtls));
+        scfg.transport_config(crate::quic::transport_config(5, ""));
+        let mut ep = qp::Endpoint::new(
+            Arc::new(qp::EndpointConfig::default()),
+            Some(Arc::new(scfg)),
+            true,
+            None,
+        );
+        sock.set_nonblocking(true).unwrap();
+        let local = sock.local_addr().unwrap().ip();
+        let mut conn: Option<(qp::ConnectionHandle, qp::Connection)> = None;
+        let mut bi_seen: Vec<StreamId> = Vec::new();
+        let mut auth_answered = false;
+        let mut chan_answered = false;
+        let mut rx = vec![0u8; 65536];
+        let mut out = Vec::with_capacity(16384);
+        let mut tx = Vec::with_capacity(16384);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let now = Instant::now();
+            match sock.recv_from(&mut rx) {
+                Ok((n, src)) => {
+                    let data = BytesMut::from(&rx[..n]);
+                    out.clear();
+                    match ep.handle(now, src, Some(local), None, data, &mut out) {
+                        Some(qp::DatagramEvent::NewConnection(inc)) => {
+                            out.clear();
+                            match ep.accept(inc, now, &mut out, None) {
+                                Ok(new) => conn = Some(new),
+                                Err(e) => {
+                                    if let Some(t) = e.response {
+                                        let _ = sock.send_to(&out[..t.size], t.destination);
+                                    }
+                                }
+                            }
+                        }
+                        Some(qp::DatagramEvent::ConnectionEvent(_, ev)) => {
+                            if let Some((_, c)) = conn.as_mut() {
+                                c.handle_event(ev);
+                            }
+                        }
+                        Some(qp::DatagramEvent::Response(t)) => {
+                            let _ = sock.send_to(&out[..t.size], t.destination);
+                        }
+                        None => {}
+                    }
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+            if let Some((h, c)) = conn.as_mut() {
+                while let Some(ev) = c.poll_endpoint_events() {
+                    if let Some(ce) = ep.handle_event(*h, ev) {
+                        c.handle_event(ce);
+                    }
+                }
+                if c.poll_timeout().is_some_and(|t| t <= now) {
+                    c.handle_timeout(now);
+                }
+                // Drain client uni streams (control + qpack enc/dec).
+                while c.streams().accept(quinn_proto::Dir::Uni).is_some() {}
+                while let Some(id) = c.streams().accept(quinn_proto::Dir::Bi) {
+                    bi_seen.push(id);
+                }
+                for (idx, &id) in bi_seen.iter().enumerate() {
+                    // Read whatever arrived; a peer reset ends the test.
+                    let err = {
+                        let mut st = c.recv_stream(id);
+                        let rd = st.read(true);
+                        let mut err = None;
+                        if let Ok(mut chunks) = rd {
+                            loop {
+                                match chunks.next(usize::MAX) {
+                                    Ok(Some(_)) => {}
+                                    Ok(None) => break,
+                                    Err(e) => {
+                                        err = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            let _ = chunks.finalize();
+                        }
+                        err
+                    };
+                    if let Some(qp::ReadError::Reset(code)) = err {
+                        if idx >= 1 {
+                            let _ = report.send(code.into_inner());
+                            return;
+                        }
+                    }
+                    if idx == 0 {
+                        // Auth stream: HEADERS :status 233 + FIN, once.
+                        if !auth_answered {
+                            let block = qpack::encode_block(&[(":status", "233")]);
+                            let head = crate::h3::frame(crate::h3::FRAME_HEADERS, &block);
+                            if c.send_stream(id).write(&head).is_ok() {
+                                let _ = c.send_stream(id).finish();
+                                auth_answered = true;
+                            }
+                        }
+                    } else if !chan_answered {
+                        // TCP channel: the [varint 0x401]… request — the
+                        // accept response is 3 zero bytes.
+                        if c.send_stream(id).write(&[0x00, 0x00, 0x00]).is_ok() {
+                            chan_answered = true;
+                        }
+                    }
+                }
+                while c.poll().is_some() {}
+                if c.is_drained() {
+                    break;
+                }
+                tx.clear();
+                while let Some(t) = c.poll_transmit(now, 1, &mut tx) {
+                    let _ = sock.send_to(&tx[..t.size], t.destination);
+                    tx.clear();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// `closeSocket:` on an hysteria2 channel: the peer observes a real
+    /// RESET_STREAM on the wire — the abort isn't just a local wakeup.
+    /// This is the R046-F04 arm for the `HyStream` wrapper.
+    #[test]
+    fn hysteria2_kill_reaches_peer_as_wire_reset() {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = sock.local_addr().unwrap().port();
+        let (tx_ev, rx_ev) = std::sync::mpsc::channel();
+        std::thread::spawn(move || hy2_reset_peer(sock, tx_ev));
+
+        let s = Server {
+            kind: "Hysteria2".into(),
+            host: "127.0.0.1".into(),
+            port,
+            password: "pw".into(),
+            sni: "pkcs12-test".into(),
+            allow_insecure: true,
+            ..Default::default()
+        };
+        let backend = new(&s).expect("backend");
+        let conn = backend.dial("127.0.0.1:443").expect("dial");
+        let mut wr = conn.dup().expect("dup");
+        // Park a sibling read so kill() contends with a live operation —
+        // the bounded lock retry is what lets the reset reach the wire.
+        let parked = std::thread::spawn(move || {
+            let mut rd = conn;
+            let mut buf = [0u8; 64];
+            let _ = rd.read(&mut buf);
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        wr.kill().expect("kill");
+        match rx_ev.recv_timeout(Duration::from_secs(5)) {
+            Ok(_code) => {}
+            Err(e) => panic!("hy2 peer never saw the reset: {e}"),
+        }
+        let _ = parked.join();
     }
 }

@@ -155,7 +155,6 @@ mod tests {
     /// not write, which is the whole point of a B0 cipher cell. Port 0
     /// reports back on stdout; `None` = SKIP (peer binary absent).
     fn spawn_ss_peer(method: &str) -> Option<(std::net::SocketAddr, std::process::Child)> {
-        use std::io::BufRead;
         let exe = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "\\scripts\\interop\\interop-peer.exe"
@@ -169,22 +168,37 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .spawn()
             .ok()?;
-        let mut line = String::new();
         let mut rdr = std::io::BufReader::new(child.stdout.take()?);
-        if rdr.read_line(&mut line).is_err() {
-            let _ = child.kill();
-            return None;
-        }
-        // `listening 127.0.0.1:P shadowsocks method X` — then keep the
-        // pipe drained so target lines never fill it and stall the peer.
+        // The listen line must arrive inside PEER_STARTUP_TIMEOUT — a
+        // wedged child is killed and reported SKIP, never a matrix hang.
+        // The reader thread stays on the pipe afterwards to keep it
+        // drained so target lines never fill it and stall the peer.
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            use std::io::BufRead;
+            let mut line = String::new();
+            let first = rdr.read_line(&mut line).map(|_| line);
+            let _ = tx.send(first);
+            let mut sink = Vec::new();
+            let _ = rdr.read_to_end(&mut sink);
+        });
+        let line = match rx.recv_timeout(PEER_STARTUP_TIMEOUT) {
+            Ok(Ok(l)) => l,
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        };
+        // `listening 127.0.0.1:P shadowsocks method X`
         let addr = line
             .strip_prefix("listening ")
             .and_then(|s| s.split(' ').next())
             .and_then(|s| s.parse().ok());
-        thread::spawn(move || {
-            let mut sink = Vec::new();
-            let _ = rdr.read_to_end(&mut sink);
-        });
+        if addr.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         addr.map(|a| (a, child))
     }
 
@@ -270,12 +284,16 @@ mod tests {
 
     /// SOCKS5 handshake + CONNECT to `target`; returns the open stream
     /// and the handshake wall-clock (TTFB proxy for the establish path).
+    /// `watch` lands before the greeting so the handshake itself is
+    /// cancellable/bounded — not just the payload phase after it.
     fn socks5_connect(
+        cancel: &Arc<Cancel>,
         proxy: std::net::SocketAddr,
         target: std::net::SocketAddr,
     ) -> (TcpStream, Duration) {
         let t0 = Instant::now();
-        let mut s = TcpStream::connect(proxy).unwrap();
+        let mut s = TcpStream::connect_timeout(&proxy, CONNECT_TIMEOUT).unwrap();
+        cancel.watch(&s);
         s.write_all(b"\x05\x01\x00").unwrap();
         let mut m = [0u8; 2];
         s.read_exact(&mut m).unwrap();
@@ -296,12 +314,15 @@ mod tests {
 
     /// HTTP CONNECT handshake to `target` — the `Mode::Http` inbound's
     /// tunnel path. Waits out the `\r\n\r\n`, checks the 200 status.
+    /// Cancellable from socket creation, same as `socks5_connect`.
     fn http_connect(
+        cancel: &Arc<Cancel>,
         proxy: std::net::SocketAddr,
         target: std::net::SocketAddr,
     ) -> (TcpStream, Duration) {
         let t0 = Instant::now();
-        let mut s = TcpStream::connect(proxy).unwrap();
+        let mut s = TcpStream::connect_timeout(&proxy, CONNECT_TIMEOUT).unwrap();
+        cancel.watch(&s);
         let req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
         s.write_all(req.as_bytes()).unwrap();
         let mut head = Vec::with_capacity(256);
@@ -360,6 +381,12 @@ mod tests {
     /// Any blocking client op parks at most this long — the wedge bound
     /// a cancelled cell is confirmed dead within.
     const SOCK_OP_TIMEOUT: Duration = Duration::from_secs(15);
+    /// The TCP dial itself: a connect that never gets a SYN-ACK would
+    /// otherwise out-live the cell watchdog inside the worker thread.
+    const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Peer binaries must print their listen line inside this window —
+    /// a wedged child becomes SKIP, never a matrix-hang.
+    const PEER_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// `concurrency` clients × `total` bytes each of upload, wall-timed.
     fn upload_run(
@@ -367,7 +394,11 @@ mod tests {
         sink: std::net::SocketAddr,
         concurrency: usize,
         total: usize,
-        connect: fn(std::net::SocketAddr, std::net::SocketAddr) -> (TcpStream, Duration),
+        connect: fn(
+            &Arc<Cancel>,
+            std::net::SocketAddr,
+            std::net::SocketAddr,
+        ) -> (TcpStream, Duration),
         cancel: &Arc<Cancel>,
     ) -> (f64, Duration) {
         let t0 = Instant::now();
@@ -375,8 +406,10 @@ mod tests {
         for _ in 0..concurrency {
             let cancel = Arc::clone(cancel);
             hs.push(thread::spawn(move || {
-                let (mut s, _) = connect(proxy, sink);
-                cancel.watch(&s);
+                // `connect` is `connect_timeout`-bounded and `watch`es
+                // the socket before its handshake — dial/handshake are
+                // inside the cancel boundary, not before it.
+                let (mut s, _) = connect(&cancel, proxy, sink);
                 let b = vec![0xA5u8; CHUNK];
                 let mut left = total;
                 while left > 0 && !cancel.stopped() {
@@ -407,7 +440,11 @@ mod tests {
         source: std::net::SocketAddr,
         concurrency: usize,
         total: usize,
-        connect: fn(std::net::SocketAddr, std::net::SocketAddr) -> (TcpStream, Duration),
+        connect: fn(
+            &Arc<Cancel>,
+            std::net::SocketAddr,
+            std::net::SocketAddr,
+        ) -> (TcpStream, Duration),
         cancel: &Arc<Cancel>,
     ) -> (f64, f64) {
         let t0 = Instant::now();
@@ -418,8 +455,7 @@ mod tests {
             let cancel = Arc::clone(&cancel);
             hs.push(thread::spawn(move || {
                 let t_in = Instant::now();
-                let (mut s, _) = connect(proxy, source);
-                cancel.watch(&s);
+                let (mut s, _) = connect(&cancel, proxy, source);
                 let mut b = vec![0u8; CHUNK];
                 let f0 = Instant::now();
                 let n = match s.read(&mut b) {
@@ -659,7 +695,11 @@ mod tests {
         origin: std::net::SocketAddr,
         conc: usize,
         per_client: usize,
-        connect: fn(std::net::SocketAddr, std::net::SocketAddr) -> (TcpStream, Duration),
+        connect: fn(
+            &Arc<Cancel>,
+            std::net::SocketAddr,
+            std::net::SocketAddr,
+        ) -> (TcpStream, Duration),
         cancel: &Arc<Cancel>,
     ) -> CellOut {
         let mut out = CellOut {
@@ -688,29 +728,60 @@ mod tests {
     /// to confirm death before the cell is reported `leaked`.
     const CLEANUP_WAIT: Duration = Duration::from_secs(45);
 
-    /// CSV twin of the JSONL — one row per timed run plus one `summary`
-    /// row per cell, so a spreadsheet can read the same evidence.
-    fn csv_row(fields: &[String]) {
+    /// CSV twin of the JSONL — same record kinds, one fixed column set
+    /// so a spreadsheet sees every metric the JSONL carries, not just
+    /// throughput. `head`/`fingerprint` land on the run-header row and
+    /// every row carries `stamp` for cross-file joins.
+    const CSV_COLS: &str = "kind,cell,run,dir,concurrency,connections,mbps,ttfb_ms,\
+median_mbps,p95_mbps,cpu_s,cpu_s_per_gib,gib,rss_steady_kib,peak_ws_kib,handles,\
+handles_delta,worker_exit,cleanup,status,reason,head,fingerprint,suite,stamp";
+
+    fn csv_path() -> std::path::PathBuf {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/w4-b0");
         let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join(format!("b0-{}.csv", run_stamp()));
-        if let Ok(mut f) = std::fs::OpenOptions::new()
+        dir.join(format!("b0-{}.csv", run_stamp()))
+    }
+
+    /// 24 fixed slots after the leading `kind` — a missing field is an
+    /// empty slot, never a column shift.
+    fn csv_row(kind: &str, f: [String; 24]) {
+        let path = csv_path();
+        if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
         {
-            if f.metadata().map(|m| m.len() == 0).unwrap_or(false) {
-                let _ = writeln!(f, "cell,run,mbps,ttfb_ms,concurrency,dir,status");
+            if file.metadata().map(|m| m.len() == 0).unwrap_or(false) {
+                let _ = writeln!(file, "{CSV_COLS}");
             }
-            let _ = writeln!(f, "{}", fields.join(","));
+            let mut line = String::with_capacity(128);
+            line.push_str(kind);
+            for v in &f {
+                line.push(',');
+                line.push_str(&v.replace(',', ";"));
+            }
+            let _ = writeln!(file, "{line}");
         }
+    }
+
+    /// A 24-slot record — `csv_row("cell", rec![cell,status])` style.
+    macro_rules! rec {
+        ($($x:expr),* $(,)?) => {{
+            let mut v: [String; 24] = std::array::from_fn(|_| String::new());
+            let mut i = 0usize;
+            $( { v[i] = ($x).to_string(); i += 1; } )*
+            v
+        }};
     }
 
     /// One cell under its deadline: per-cell proc deltas, raw per-run
     /// records, median/p95, status. On failure the worker is cancelled —
     /// client socks force-closed, per-op timeouts bound their exit — and
     /// the exit is confirmed before the next cell begins. A leaked
-    /// worker is recorded, never hidden.
+    /// worker is recorded, never hidden — and the return value tells
+    /// `matrix` to stop the suite rather than run on contaminated state.
+    /// Returns `Some("leaked")` only when the worker could not be
+    /// confirmed dead.
     fn cell(
         label: &str,
         up: bool,
@@ -718,8 +789,12 @@ mod tests {
         origin: std::net::SocketAddr,
         conc: usize,
         per_client: usize,
-        connect: fn(std::net::SocketAddr, std::net::SocketAddr) -> (TcpStream, Duration),
-    ) {
+        connect: fn(
+            &Arc<Cancel>,
+            std::net::SocketAddr,
+            std::net::SocketAddr,
+        ) -> (TcpStream, Duration),
+    ) -> Option<&'static str> {
         let st0 = proc_stats();
         emitted().lock().unwrap().insert(label.to_string());
         let cancel = Cancel::new();
@@ -767,21 +842,43 @@ mod tests {
                         "ttfb_ms": t, "concurrency": conc,
                         "dir": if up { "up" } else { "dn" },
                     }));
-                    csv_row(&[
-                        label.into(),
-                        (i + 1).to_string(),
-                        format!("{m:.2}"),
-                        format!("{t:.3}"),
-                        conc.to_string(),
-                        (if up { "up" } else { "dn" }).into(),
-                        "ok".into(),
-                    ]);
+                    csv_row(
+                        "run",
+                        rec![
+                            label,
+                            (i + 1).to_string(),
+                            (if up { "up" } else { "dn" }),
+                            conc,
+                            conc,
+                            format!("{m:.2}"),
+                            format!("{t:.3}"),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            "ok",
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            run_stamp()
+                        ],
+                    );
                     println!("B0 {label} run{} {:.1} MB/s ttfb_ms={t:.2}", i + 1, m);
                 }
+                let med = median(&out.rates);
+                let p95 = percentile(&out.rates, 0.95);
                 let rec = serde_json::json!({
                     "cell": label, "runs": out.rates,
-                    "median_mbps": median(&out.rates),
-                    "p95_mbps": percentile(&out.rates, 0.95),
+                    "median_mbps": med,
+                    "p95_mbps": p95,
                     "concurrency": conc, "connections": conc,
                     "cpu_s": cpu_s, "gib": gib,
                     "cpu_s_per_gib": cpu_s / gib,
@@ -793,18 +890,38 @@ mod tests {
                 });
                 println!(
                     "B0 {label} median {:.1} MB/s p95 {:.1} cpu_s/GiB={:.2} ws_kib={} peak={} handles_d={} exit={status} cleanup={cleanup}",
-                    rec["median_mbps"], rec["p95_mbps"], rec["cpu_s_per_gib"],
-                    st1.ws_kib, st1.peak_ws_kib, rec["handles_delta"]
+                    med, p95, cpu_s / gib, st1.ws_kib, st1.peak_ws_kib,
+                    st1.handles as i64 - st0.handles as i64
                 );
-                csv_row(&[
-                    label.into(),
-                    "summary".into(),
-                    format!("{:.2}", median(&out.rates)),
-                    String::new(),
-                    conc.to_string(),
-                    (if up { "up" } else { "dn" }).into(),
-                    status.into(),
-                ]);
+                csv_row(
+                    "cell",
+                    rec![
+                        label,
+                        String::new(),
+                        (if up { "up" } else { "dn" }),
+                        conc,
+                        conc,
+                        String::new(),
+                        String::new(),
+                        format!("{med:.2}"),
+                        format!("{p95:.2}"),
+                        format!("{cpu_s:.3}"),
+                        format!("{:.3}", cpu_s / gib),
+                        format!("{gib:.3}"),
+                        st1.ws_kib,
+                        st1.peak_ws_kib,
+                        st1.handles,
+                        st1.handles as i64 - st0.handles as i64,
+                        status,
+                        cleanup,
+                        status,
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        run_stamp()
+                    ],
+                );
                 jlog(rec);
             }
             None => {
@@ -814,17 +931,38 @@ mod tests {
                     "deadline_s": CELL_DEADLINE.as_secs(), "concurrency": conc,
                     "worker_exit": status,
                 }));
-                csv_row(&[
-                    label.into(),
-                    "summary".into(),
-                    String::new(),
-                    String::new(),
-                    conc.to_string(),
-                    (if up { "up" } else { "dn" }).into(),
-                    status.into(),
-                ]);
+                csv_row(
+                    "cell",
+                    rec![
+                        label,
+                        String::new(),
+                        (if up { "up" } else { "dn" }),
+                        conc,
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        status,
+                        cleanup,
+                        status,
+                        format!("deadline_s={}", CELL_DEADLINE.as_secs()),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        run_stamp()
+                    ],
+                );
             }
         }
+        (cleanup == "leaked").then_some("leaked")
     }
 
     /// Direction × concurrency over one proxy/origin pair — the shared
@@ -836,13 +974,17 @@ mod tests {
         proxy: std::net::SocketAddr,
         sink: std::net::SocketAddr,
         concs: &[usize],
-        connect: fn(std::net::SocketAddr, std::net::SocketAddr) -> (TcpStream, Duration),
+        connect: fn(
+            &Arc<Cancel>,
+            std::net::SocketAddr,
+            std::net::SocketAddr,
+        ) -> (TcpStream, Duration),
     ) {
         let per = |c: usize| TOTAL / c;
         for &conc in concs {
             for (label, up) in [("up", true), ("dn", false)] {
                 let origin = if up { sink } else { source_origin(per(conc)) };
-                cell(
+                let leaked = cell(
                     &format!("{prefix}/{label}/c{conc}"),
                     up,
                     proxy,
@@ -851,21 +993,94 @@ mod tests {
                     per(conc),
                     connect,
                 );
+                if leaked.is_some() {
+                    // A worker that cannot be confirmed dead still owns
+                    // sockets — running the next cell on top of it would
+                    // contaminate every later measurement. Stop the suite;
+                    // unrun cells are written `missing` by emit_missing.
+                    println!("B0 suite-abort after {prefix}/{label}/c{conc}: leaked worker");
+                    jlog(serde_json::json!({
+                        "kind": "suite-abort", "after": format!("{prefix}/{label}/c{conc}"),
+                        "reason": "leaked-worker",
+                    }));
+                    csv_row(
+                        "suite-abort",
+                        rec![
+                            format!("{prefix}/{label}/c{conc}"),
+                            String::new(),
+                            (if up { "up" } else { "dn" }),
+                            conc,
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            "leaked",
+                            "leaked-worker",
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            run_stamp()
+                        ],
+                    );
+                    return;
+                }
             }
         }
     }
 
     /// The run header — fixed build identity + rig facts for the record.
+    /// The CSV twin row carries the same head+fingerprint so neither
+    /// file can be quoted without its source binding.
     fn run_header(suite: &str) {
+        let head = build_id();
+        let fp = source_fingerprint();
         jlog(serde_json::json!({
             "kind": "run-header", "suite": suite,
-            "stamp": run_stamp(), "head": build_id(),
-            "fingerprint": source_fingerprint(),
+            "stamp": run_stamp(), "head": head,
+            "fingerprint": fp,
             "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
             "cpus": thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
             "total_bytes_per_dir": TOTAL, "timed_runs": TIMED_RUNS,
             "cell_deadline_s": CELL_DEADLINE.as_secs(),
         }));
+        csv_row(
+            "run-header",
+            rec![
+                suite,
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                head,
+                fp,
+                suite,
+                run_stamp()
+            ],
+        );
     }
 
     /// Labels of cells that emitted a record this run — the missing-cell
@@ -886,15 +1101,35 @@ mod tests {
                 jlog(serde_json::json!({
                     "cell": label, "status": "missing",
                 }));
-                csv_row(&[
-                    label.clone(),
-                    "summary".into(),
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                    "missing".into(),
-                ]);
+                csv_row(
+                    "cell",
+                    rec![
+                        label,
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        "missing",
+                        "no-record",
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        run_stamp()
+                    ],
+                );
             }
         }
     }
@@ -905,6 +1140,35 @@ mod tests {
         jlog(serde_json::json!({
             "cell": label, "status": "skip", "reason": why,
         }));
+        csv_row(
+            "cell",
+            rec![
+                label,
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                "skip",
+                why,
+                String::new(),
+                String::new(),
+                String::new(),
+                run_stamp()
+            ],
+        );
         emitted().lock().unwrap().insert(label.to_string());
     }
 
@@ -931,17 +1195,90 @@ mod tests {
         jlog(serde_json::json!({
             "kind": "peer-exit", "peer": tag, "state": st,
         }));
+        csv_row(
+            "peer-exit",
+            rec![
+                tag,
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                st,
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                run_stamp()
+            ],
+        );
+    }
+
+    /// The F02 audit hook: count cell/run records on both sides of the
+    /// same stamp — a CSV that dropped rows shows up as a mismatch, not
+    /// an absence. Returns (jsonl_runs, csv_runs, jsonl_cells,
+    /// csv_cells); the caller asserts equality.
+    fn csv_jsonl_parity() -> (usize, usize, usize, usize) {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/w4-b0");
+        let jl = dir.join(format!("b0-{}.jsonl", run_stamp()));
+        let mut jr = 0;
+        let mut jc = 0;
+        if let Ok(text) = std::fs::read_to_string(&jl) {
+            for line in text.lines() {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                    continue;
+                };
+                if v.get("run").is_some() {
+                    jr += 1;
+                } else if v.get("cell").is_some() {
+                    jc += 1;
+                }
+            }
+        }
+        let mut cr = 0;
+        let mut cc = 0;
+        if let Ok(text) = std::fs::read_to_string(csv_path()) {
+            for line in text.lines().skip(1) {
+                if line.starts_with("run,") {
+                    cr += 1;
+                } else if line.starts_with("cell,") {
+                    cc += 1;
+                }
+            }
+        }
+        println!("B0 parity jsonl_runs={jr} csv_runs={cr} jsonl_cells={jc} csv_cells={cc}");
+        jlog(serde_json::json!({
+            "kind": "parity", "jsonl_runs": jr, "csv_runs": cr,
+            "jsonl_cells": jc, "csv_cells": cc,
+            "match": jr == cr && jc == cc,
+        }));
+        (jr, cr, jc, cc)
     }
 
     /// Same-window raw ceiling: the client dials the origin directly —
     /// no proxy — so every protocol cell can be read against the loopback
-    /// floor on the same rig.
+    /// floor on the same rig. Same cancel/watch ordering as the proxy
+    /// handshakes.
     fn direct_connect(
+        cancel: &Arc<Cancel>,
         _proxy: std::net::SocketAddr,
         origin: std::net::SocketAddr,
     ) -> (TcpStream, Duration) {
         let t = Instant::now();
-        let s = TcpStream::connect(origin).unwrap();
+        let s = TcpStream::connect_timeout(&origin, CONNECT_TIMEOUT).unwrap();
+        cancel.watch(&s);
         (s, t.elapsed())
     }
 
@@ -990,6 +1327,8 @@ mod tests {
         jlog(
             serde_json::json!({"kind": "reference", "target": "packetunnel", "status": "unavailable-macho"}),
         );
+        let (jr, cr, jc, cc) = csv_jsonl_parity();
+        assert_eq!((jr, jc), (cr, cc), "csv/jsonl record counts diverged");
     }
 
     /// The HTTP-framing arm of the matrix: `Mode::Http` inbound, CONNECT
@@ -1015,6 +1354,8 @@ mod tests {
             st1.peak_ws_kib,
             st1.handles
         );
+        let (jr, cr, jc, cc) = csv_jsonl_parity();
+        assert_eq!((jr, jc), (cr, cc), "csv/jsonl record counts diverged");
     }
 
     /// The AEAD arm: our Shadowsocks backend against the independent Go
@@ -1067,6 +1408,8 @@ mod tests {
             st1.peak_ws_kib,
             st1.handles
         );
+        let (jr, cr, jc, cc) = csv_jsonl_parity();
+        assert_eq!((jr, jc), (cr, cc), "csv/jsonl record counts diverged");
     }
 
     /// W4's same-rig comparison: sing-box and xray each as a
@@ -1120,6 +1463,8 @@ mod tests {
             let _ = peer_child.kill();
         }
         emit_missing(&expected);
+        let (jr, cr, jc, cc) = csv_jsonl_parity();
+        assert_eq!((jr, jc), (cr, cc), "csv/jsonl record counts diverged");
     }
 
     /// TLS arm — our Trojan backend through a sing-box trojan inbound, so
@@ -1204,5 +1549,7 @@ mod tests {
             }
         }
         emit_missing(&expected);
+        let (jr, cr, jc, cc) = csv_jsonl_parity();
+        assert_eq!((jr, jc), (cr, cc), "csv/jsonl record counts diverged");
     }
 }
