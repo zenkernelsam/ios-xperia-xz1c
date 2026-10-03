@@ -1817,14 +1817,20 @@ mod tests {
         assert!(dbg.contains("receive_window: 20971520"), "{dbg}");
         assert!(dbg.contains("max_concurrent_bidi_streams: 1024"), "{dbg}");
         assert!(dbg.contains("max_concurrent_uni_streams: 100"), "{dbg}");
-        assert!(dbg.contains("datagram_receive_buffer_size: Some(1232)"), "{dbg}");
+        assert!(
+            dbg.contains("datagram_receive_buffer_size: Some(1232)"),
+            "{dbg}"
+        );
         assert!(dbg.contains("initial_mtu: 1252"), "{dbg}");
         // TUIC-class stays 128 KiB streams, 64 MiB conn ceiling, 100/100.
         let dbg = format!("{:?}", crate::quic::transport_config(30, ""));
         assert!(dbg.contains("stream_receive_window: 131072"), "{dbg}");
         assert!(dbg.contains("receive_window: 67108864"), "{dbg}");
         assert!(dbg.contains("max_concurrent_bidi_streams: 100"), "{dbg}");
-        assert!(dbg.contains("datagram_receive_buffer_size: Some(65536)"), "{dbg}");
+        assert!(
+            dbg.contains("datagram_receive_buffer_size: Some(65536)"),
+            "{dbg}"
+        );
         // DoQ/HTTP3/XHTTP3-class — 128 KiB all four windows, 1024/20.
         let dbg = format!("{:?}", crate::quic::transport_config_h3(30, ""));
         assert!(dbg.contains("receive_window: 131072"), "{dbg}");

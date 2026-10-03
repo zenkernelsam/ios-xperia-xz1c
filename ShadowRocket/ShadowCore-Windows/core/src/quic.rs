@@ -63,7 +63,16 @@ pub fn transport_config_mtu(
     congestion: &str,
     mtu: u16,
 ) -> Arc<TransportConfig> {
-    config_with(keepalive_secs, congestion, mtu, 0x20000, 0x0400_0000, 100, 100, 65536)
+    config_with(
+        keepalive_secs,
+        congestion,
+        mtu,
+        0x20000,
+        0x0400_0000,
+        100,
+        100,
+        65536,
+    )
 }
 
 /// Hysteria session params — `-[DLWHysteriaSession setupQuicConnection]`
@@ -106,7 +115,16 @@ pub fn transport_config_hysteria(
 /// `DUP V0.2D; STP Q0,Q0`, then `initial_max_streams` `{0x400, 0x14}` =
 /// **1024 bidi / 20 uni** (`xmmword_10055F0E0`). MTU 1200.
 pub fn transport_config_h3(keepalive_secs: u64, congestion: &str) -> Arc<TransportConfig> {
-    config_with(keepalive_secs, congestion, 1200, 0x20000, 0x20000, 1024, 20, 65536)
+    config_with(
+        keepalive_secs,
+        congestion,
+        1200,
+        0x20000,
+        0x20000,
+        1024,
+        20,
+        65536,
+    )
 }
 
 /// `-[DLWQuicSocket setupQuicConnection]` (0x10003cfe8): `DUP V0.2D` of
@@ -114,11 +132,17 @@ pub fn transport_config_h3(keepalive_secs: u64, congestion: &str) -> Arc<Transpo
 /// `initial_max_streams` `{0x80, 0}` = **128 bidi / 0 uni** — the socket
 /// is single-stream, so no unidirectional streams and no DATAGRAM
 /// extension are advertised. MTU 1200.
-pub fn transport_config_quicsocket(
-    keepalive_secs: u64,
-    congestion: &str,
-) -> Arc<TransportConfig> {
-    config_with(keepalive_secs, congestion, 1200, 0x20000, 0x20000, 128, 0, 0)
+pub fn transport_config_quicsocket(keepalive_secs: u64, congestion: &str) -> Arc<TransportConfig> {
+    config_with(
+        keepalive_secs,
+        congestion,
+        1200,
+        0x20000,
+        0x20000,
+        128,
+        0,
+        0,
+    )
 }
 
 fn config_with(
@@ -416,8 +440,7 @@ impl Quic {
                     let data = match self.obfs.as_mut() {
                         Some(obfs) => {
                             self.obfs_scratch.clear();
-                            self.obfs_scratch
-                                .extend_from_slice(&self.rx_scratch[..n]);
+                            self.obfs_scratch.extend_from_slice(&self.rx_scratch[..n]);
                             if !obfs.unwrap(&mut self.obfs_scratch) {
                                 continue;
                             }
