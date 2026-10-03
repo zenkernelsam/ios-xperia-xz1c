@@ -93,10 +93,18 @@ if [ "$LAUNCH" = "yes" ]; then
     mv "$LOG_PATH" "$LOG_PATH.prev" 2>/dev/null || true
     note "已把上一轮日志挪到 ${LOG_PATH##*/}.prev（保证本次判定只看新日志）"
   fi
-  log '启动 App（强制新实例）'
-  open -n "$APP" || { log '启动失败（open 返回非零）'; exit 2; }
+  # [patchset 0025 增补] 不用 `open`：LaunchServices 启动的进程在本机
+  # （VM + Apple Paravirtual GPU）上 eglGetDisplay 恒返回 EGL_NO_DISPLAY，
+  # 而同一二进制直接 exec 则完全正常 —— VM 的 GPU 策略对 launchd 拉起的
+  # 应用做了限制。冒烟只看引擎行为，直接 exec 等价且更可控。
+  BIN="$APP/Contents/MacOS/$(basename "$APP" .app)"
+  [ -x "$BIN" ] || { log "启动失败（找不到可执行文件 $BIN）"; exit 2; }
+  log '启动 App（直接 exec，绕开 LaunchServices GPU 限制）'
+  "$BIN" >/dev/null 2>&1 &
+  SMOKE_PID=$!
   log "等待 ${WAIT_SECONDS} 秒，让它把日志写完"
   sleep "$WAIT_SECONDS"
+  kill "$SMOKE_PID" >/dev/null 2>&1 || true
 fi
 
 if [ ! -f "$LOG_PATH" ]; then

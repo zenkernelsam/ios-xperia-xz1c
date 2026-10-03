@@ -26,17 +26,24 @@ WitchOnTheHolyNight iOS 移植修复合集补丁（patchset 0011~0025）
              模拟器/*.apk/*.exe/.DS_Store 等垃圾；resolver 要求候选目录
              或其父目录存在至少一个非零 xp3（残缺目录不再算命中）；
              打包 rsync 同样排除垃圾。
+  0025       【性能修复】glFinish 回退 glFlush（真机实测 glFinish 把整条
+             Metal 命令队列排空到秒级，tick 退化至 ~2.5s/帧）；
+             engine_tick 派发改纯 fire-and-forget（删 cv_done.wait_for
+             60ms——同步 FFI 等回执让 Dart isolate 每帧堵满预算，UI 只剩
+             ~20% 时间片，表现为设置钮/滑动全界面卡顿）；
+             「追帧超限」告警限流（每 120 次一条）；
+             【探针风暴修复】GetLocallyAccessibleName 加 8192 项解析缓存
+             （菜单/存档界面批量扩展名回退探测：真机实测单帧 Run() 内
+             507 次探针 ≈ 数千次 opendir/readdir + 千级日志写 →
+             Run() 单帧 50s；路径解析结果会话内不变，缓存后重复探测
+             零磁盘访问零日志）；
+             【XP3 段缓存扩容】TVP_SEGCACHE 1MB→32MB/单段 4MB
+             （2006 年 PC 配额在 iOS 上一张大立绘段就挤爆缓存，每次读
+             都重走解压+解密全程）；
+             【观测性】won-hb 拆 Dart/worker 双相位（api=/wapi=），
+             worker 线程注册 mach port 供 won-hang 采样真实 CPU 增量。
 
-生成：git worktree(基线+0001~0010) → 拷入工作区文件 → git add -N → git diff
-  0025       【卡顿修复】glFinish→glFlush 回退（真机实测 glFinish 在
-             ANGLE/Metal 排空整条命令队列到 ~2.4s/tick，帧率 0.4fps 且
-             GPU 长占拖垮 Flutter raster）；engine_tick 派发改纯
-             fire-and-forget——同步 FFI 内 cv_done 等待每帧堵 Dart
-             isolate 60ms 是全 UI 卡顿根源，现返回上一帧结果
-             （TERMINATED 晚一帧传达无妨）；追帧超限日志限流 120 次/条。
-
-生成：临时 worktree commit（基线=HEAD+0001~0010，全集=工作区）→
-      git diff baseline..full（排除 vcpkg/ overlay——归编号补丁管）
+生成：git worktree(基线+0001~0010) → 拷入工作区文件 → 临时 commit → git diff
 diff --git a/bridge/engine_api/include/engine_api.h b/bridge/engine_api/include/engine_api.h
 index 5ea1abf..6f2a710 100644
 --- a/bridge/engine_api/include/engine_api.h
@@ -64,7 +71,7 @@ index 5ea1abf..6f2a710 100644
   * Returns last error message as UTF-8 null-terminated string.
   * The returned pointer remains valid until next API call on the same handle.
 diff --git a/bridge/engine_api/src/engine_api.cpp b/bridge/engine_api/src/engine_api.cpp
-index fc96613..6ddd104 100644
+index fc96613..d1c6ece 100644
 --- a/bridge/engine_api/src/engine_api.cpp
 +++ b/bridge/engine_api/src/engine_api.cpp
 @@ -11,6 +11,7 @@
@@ -123,7 +130,7 @@ index fc96613..6ddd104 100644
  };
  
  namespace {
-@@ -145,6 +172,211 @@ bool g_runtime_startup_active = false;
+@@ -145,6 +172,257 @@ bool g_runtime_startup_active = false;
  engine_handle_t g_runtime_startup_owner = nullptr;
  std::once_flag g_loggers_init_once;
  std::shared_ptr<spdlog::sinks::sink> g_startup_log_sink;
@@ -133,6 +140,10 @@ index fc96613..6ddd104 100644
 +std::shared_ptr<spdlog::sinks::sink> g_runtime_file_sink;
 +std::atomic<const char*> g_main_api{nullptr};
 +std::atomic<uint64_t> g_main_api_since_ms{0};
++// [patch 0025] worker 相位单独一路：0024 实证 Dart 侧 WonApiScope 的
++// 析构会把 worker 卡在 tick 里时的相位抹成 '-'，冻结现场失明。
++std::atomic<const char*> g_worker_api{nullptr};
++std::atomic<uint64_t> g_worker_api_since_ms{0};
 +
 +// [WitchOnTheHolyNight patch 0020] 主线程看门狗：卡死定因的最后一环。
 +// engine_tick 等 API 全在「创建线程」（= Dart 主 isolate）上跑；一旦某个 API
@@ -147,6 +158,9 @@ index fc96613..6ddd104 100644
 +std::atomic<uint64_t> g_won_tick_count{0};
 +#if defined(__APPLE__)
 +mach_port_t g_watchdog_main_thread = MACH_PORT_NULL;
++// [0025] tick 工作线程的 mach port：卡死采样要量的是它（0024 起 tick
++// 已挪出主线程，主线程 CPU 增量对 worker 内阻塞不再有意义）。
++mach_port_t g_watchdog_tick_thread = MACH_PORT_NULL;
 +#endif
 +
 +static inline uint64_t WonNowMs() {
@@ -156,12 +170,12 @@ index fc96613..6ddd104 100644
 +          .count());
 +}
 +
-+uint64_t WonCpuMsOfMainThread() {
 +#if defined(__APPLE__)
-+  if (g_watchdog_main_thread == MACH_PORT_NULL) return 0;
++uint64_t WonCpuMsOf(mach_port_t port) {
++  if (port == MACH_PORT_NULL) return 0;
 +  thread_basic_info_data_t info{};
 +  mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
-+  if (thread_info(g_watchdog_main_thread, THREAD_BASIC_INFO,
++  if (thread_info(port, THREAD_BASIC_INFO,
 +                  reinterpret_cast<thread_info_t>(&info),
 +                  &count) != KERN_SUCCESS) {
 +    return 0;
@@ -170,6 +184,18 @@ index fc96613..6ddd104 100644
 +         info.user_time.microseconds / 1000ull +
 +         static_cast<uint64_t>(info.system_time.seconds) * 1000ull +
 +         info.system_time.microseconds / 1000ull;
++}
++#endif
++uint64_t WonCpuMsOfMainThread() {
++#if defined(__APPLE__)
++  return WonCpuMsOf(g_watchdog_main_thread);
++#else
++  return 0;
++#endif
++}
++uint64_t WonCpuMsOfTickThread() {
++#if defined(__APPLE__)
++  return WonCpuMsOf(g_watchdog_tick_thread);
 +#else
 +  return 0;
 +#endif
@@ -177,42 +203,61 @@ index fc96613..6ddd104 100644
 +
 +void WonWatchdogMain() {
 +  uint64_t lastCpuMs = WonCpuMsOfMainThread();
++  uint64_t lastWorkerCpuMs = WonCpuMsOfTickThread();
 +  const char* lastApi = nullptr;
++  const char* lastWorkerApi = nullptr;
 +  uint64_t lastReportMs = 0;
 +  // [patch 0023] 心跳：5s 一行 [won-hb]。关键判据 —— 真机出现过
 +  // 「画面冻结+BGM继续+无 won-hang」：心跳若继续跳 = Dart isolate
 +  // 卡死而引擎线程活着；心跳也停 = 整个进程/本线程死了；
 +  // tick 数继续涨但 Dart 没上屏 = 光栅/compositor 侧冻结。
++  // [0025] 双相位：api=Dart 侧 API，wapi=tick 工作线程相位。
 +  uint64_t lastHbMs = 0;
 +  uint64_t lastHbTick = 0;
 +  while (!g_watchdog_stop.load()) {
 +    std::this_thread::sleep_for(std::chrono::milliseconds(250));
 +    const char* api = g_main_api.load();
++    const char* wapi = g_worker_api.load();
 +    const uint64_t nowMs = WonNowMs();
 +    if (nowMs - lastHbMs >= 5000) {
 +      const uint64_t tick = g_won_tick_count.load();
-+      spdlog::info("[won-hb] alive tick={} (+{}) api={}", tick,
-+                   tick - lastHbTick, api ? api : "-");
++      spdlog::info("[won-hb] alive tick={} (+{}) api={} wapi={}", tick,
++                   tick - lastHbTick, api ? api : "-", wapi ? wapi : "-");
 +      lastHbMs = nowMs;
 +      lastHbTick = tick;
 +    }
 +    if (api == nullptr) {
 +      lastApi = nullptr;
 +      lastCpuMs = WonCpuMsOfMainThread();
-+      continue;
++    } else {
++      const uint64_t held = nowMs - g_main_api_since_ms.load();
++      const uint64_t cpuNow = WonCpuMsOfMainThread();
++      const uint64_t cpuDelta = cpuNow - lastCpuMs;
++      lastCpuMs = cpuNow;
++      if (held >= 3000 &&
++          (api != lastApi || nowMs - lastReportMs > 2000)) {
++        spdlog::error("[won-hang] 主线程卡在 {} 已 {}ms（窗口CPU增量={}ms）",
++                      api, held, cpuDelta);
++        lastReportMs = nowMs;
++        lastApi = api;
++      }
 +    }
-+    const uint64_t held = WonNowMs() - g_main_api_since_ms.load();
-+    // 采样窗口 CPU 增量：被锁/条件变量阻塞 ⇒ ≈0；忙等追帧 ⇒ ≈窗口时长。
-+    const uint64_t cpuNow = WonCpuMsOfMainThread();
-+    const uint64_t cpuDelta = cpuNow - lastCpuMs;
-+    lastCpuMs = cpuNow;
-+    if (held < 3000) continue;
-+    const uint64_t now = WonNowMs();
-+    if (api != lastApi || now - lastReportMs > 2000) {
-+      spdlog::error("[won-hang] 主线程卡在 {} 已 {}ms（窗口CPU增量={}ms）", api,
-+                    held, cpuDelta);
-+      lastReportMs = now;
-+      lastApi = api;
++    // [0025] worker 相位同样盯 >3s——0024 起真正会卡的是工作线程。
++    if (wapi == nullptr) {
++      lastWorkerApi = nullptr;
++      lastWorkerCpuMs = WonCpuMsOfTickThread();
++    } else {
++      const uint64_t held = nowMs - g_worker_api_since_ms.load();
++      const uint64_t cpuNow = WonCpuMsOfTickThread();
++      const uint64_t cpuDelta = cpuNow - lastWorkerCpuMs;
++      lastWorkerCpuMs = cpuNow;
++      if (held >= 3000 &&
++          (wapi != lastWorkerApi || nowMs - lastReportMs > 2000)) {
++        spdlog::error("[won-hang] tick工作线程卡在 {} 已 {}ms"
++                      "（窗口CPU增量={}ms）", wapi, held, cpuDelta);
++        lastReportMs = nowMs;
++        lastWorkerApi = wapi;
++      }
 +    }
 +  }
 +}
@@ -243,14 +288,22 @@ index fc96613..6ddd104 100644
 +}
 +
 +// RAII 相位标记：进 API 打点，出 API 清。供看门狗读；不碰 impl->mutex。
++// [0025] worker=true 写 g_worker_api 通道——tick 工作线程的相位独立于
++// Dart 侧（之前共用 g_main_api：worker 卡 tick 里时 Dart 侧短 scope 的
++// 析构把相位抹成 '-'，50s 冻结窗口里心跳一度失明到 api=send_input/-）。
 +struct WonApiScope {
-+  explicit WonApiScope(const char* name) { rename(name); }
++  explicit WonApiScope(const char* name, bool worker = false)
++      : worker_(worker) {
++    rename(name);
++  }
 +  // [0024] 同一 API 内换相位（tick 体内 Run/present 分相），不重开 RAII。
 +  void rename(const char* name) {
-+    g_main_api_since_ms.store(WonNowMs());
-+    g_main_api.store(name);
++    (worker_ ? g_worker_api_since_ms : g_main_api_since_ms)
++        .store(WonNowMs());
++    (worker_ ? g_worker_api : g_main_api).store(name);
 +  }
-+  ~WonApiScope() { g_main_api.store(nullptr); }
++  ~WonApiScope() { (worker_ ? g_worker_api : g_main_api).store(nullptr); }
++  bool worker_;
 +};
 +
 +// [patch 0024] 带超时的 impl->mutex 守卫：tick 体在工作线程持锁执行期间
@@ -335,7 +388,7 @@ index fc96613..6ddd104 100644
  constexpr size_t kMaxStartupLogs = 4000;
  
  void PushRuntimeSpdlogToStartupQueue(const spdlog::details::log_msg& msg);
-@@ -209,6 +441,47 @@ void EnsureRuntimeLoggersInitialized() {
+@@ -209,6 +487,47 @@ void EnsureRuntimeLoggersInitialized() {
      auto core_logger = EnsureNamedLogger("core");
      auto tjs2_logger = EnsureNamedLogger("tjs2");
      auto plugin_logger = EnsureNamedLogger("plugin");
@@ -383,7 +436,7 @@ index fc96613..6ddd104 100644
      g_startup_log_sink = std::make_shared<StartupLogSink>();
      auto attach_sink = [](const std::shared_ptr<spdlog::logger>& logger) {
        if (logger == nullptr || g_startup_log_sink == nullptr) {
-@@ -299,7 +572,13 @@ void PushRuntimeSpdlogToStartupQueue(const spdlog::details::log_msg& msg) {
+@@ -299,7 +618,13 @@ void PushRuntimeSpdlogToStartupQueue(const spdlog::details::log_msg& msg) {
    engine_handle_s* target = nullptr;
    {
      std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
@@ -398,7 +451,7 @@ index fc96613..6ddd104 100644
        return;
      }
      if (!IsHandleLiveLocked(g_runtime_startup_owner)) {
-@@ -550,6 +829,33 @@ engine_result_t OpenGameCore(engine_handle_t handle,
+@@ -550,6 +875,33 @@ engine_result_t OpenGameCore(engine_handle_t handle,
                     normalized_game_root_path.c_str());
  #endif
      spdlog::default_logger()->flush();
@@ -432,7 +485,7 @@ index fc96613..6ddd104 100644
      Application->StartApplication(ttstr(normalized_game_root_path.c_str()));
      spdlog::info("engine_open_game: StartApplication returned successfully");
  #if defined(__ANDROID__)
-@@ -661,6 +967,11 @@ void RunOpenGameAsync(engine_handle_t handle,
+@@ -661,6 +1013,11 @@ void RunOpenGameAsync(engine_handle_t handle,
  
  }  // namespace
  
@@ -444,7 +497,7 @@ index fc96613..6ddd104 100644
  extern "C" {
  
  engine_result_t engine_get_runtime_api_version(uint32_t* out_api_version) {
-@@ -707,6 +1018,8 @@ engine_result_t engine_create(const engine_create_desc_t* desc,
+@@ -707,6 +1064,8 @@ engine_result_t engine_create(const engine_create_desc_t* desc,
    impl->owner_thread = std::this_thread::get_id();
    impl->runtime_owner = false;
  
@@ -453,7 +506,7 @@ index fc96613..6ddd104 100644
    auto handle = reinterpret_cast<engine_handle_t>(impl);
    {
      std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
-@@ -719,6 +1032,7 @@ engine_result_t engine_create(const engine_create_desc_t* desc,
+@@ -719,6 +1078,7 @@ engine_result_t engine_create(const engine_create_desc_t* desc,
  }
  
  engine_result_t engine_destroy(engine_handle_t handle) {
@@ -461,7 +514,7 @@ index fc96613..6ddd104 100644
    if (handle == nullptr) {
      SetThreadError(nullptr);
      return ENGINE_RESULT_OK;
-@@ -726,6 +1040,7 @@ engine_result_t engine_destroy(engine_handle_t handle) {
+@@ -726,6 +1086,7 @@ engine_result_t engine_destroy(engine_handle_t handle) {
  
    engine_handle_s* impl = nullptr;
    bool owned_runtime = false;
@@ -469,7 +522,7 @@ index fc96613..6ddd104 100644
    std::thread startup_worker;
  
    {
-@@ -735,11 +1050,24 @@ engine_result_t engine_destroy(engine_handle_t handle) {
+@@ -735,11 +1096,24 @@ engine_result_t engine_destroy(engine_handle_t handle) {
        return result;
      }
  
@@ -495,7 +548,7 @@ index fc96613..6ddd104 100644
  
      owned_runtime = (g_runtime_active && g_runtime_owner == handle);
      if (owned_runtime) {
-@@ -778,7 +1106,15 @@ engine_result_t engine_destroy(engine_handle_t handle) {
+@@ -778,7 +1152,15 @@ engine_result_t engine_destroy(engine_handle_t handle) {
      TVPTerminateCode = 0;
    }
  
@@ -512,7 +565,7 @@ index fc96613..6ddd104 100644
    SetThreadError(nullptr);
    return ENGINE_RESULT_OK;
  }
-@@ -999,7 +1335,11 @@ engine_result_t engine_drain_startup_logs(engine_handle_t handle,
+@@ -999,7 +1381,11 @@ engine_result_t engine_drain_startup_logs(engine_handle_t handle,
    if (result != ENGINE_RESULT_OK) {
      return result;
    }
@@ -525,7 +578,7 @@ index fc96613..6ddd104 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1031,8 +1371,14 @@ engine_result_t engine_drain_startup_logs(engine_handle_t handle,
+@@ -1031,8 +1417,14 @@ engine_result_t engine_drain_startup_logs(engine_handle_t handle,
    return ENGINE_RESULT_OK;
  }
  
@@ -540,7 +593,7 @@ index fc96613..6ddd104 100644
  
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
-@@ -1041,17 +1387,69 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
+@@ -1041,17 +1433,75 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
      return result;
    }
  
@@ -576,6 +629,12 @@ index fc96613..6ddd104 100644
 +// 工作线程主循环：等请求 → 持 impl->mutex 跑完整 tick 体 → 回报。
 +// 相位标记 tick(worker) 会被 won-hb/won-hang 读到——它卡住时日志直接说。
 +void EngineTickWorkerMain(engine_handle_s* impl) {
++#if defined(__APPLE__)
++  // [0025] 登记自己的 mach port：won-hang 采样 worker CPU 增量用它。
++  if (g_watchdog_tick_thread == MACH_PORT_NULL) {
++    g_watchdog_tick_thread = mach_thread_self();
++  }
++#endif
 +  auto& w = impl->tick_worker;
 +  std::unique_lock<std::mutex> lk(w.mtx);
 +  for (;;) {
@@ -601,7 +660,7 @@ index fc96613..6ddd104 100644
 +// 持 impl->mutex 与其它 API 串行化。owner_thread 校验跳过——本函数只由
 +// 工作线程调，线程归属是设计的一部分而非调用约束。
 +engine_result_t EngineTickLocked(engine_handle_s* impl) {
-+  WonApiScope api_scope("engine_tick(worker)");
++  WonApiScope api_scope("engine_tick(worker)", /*worker=*/true);
 +  std::lock_guard<std::recursive_mutex> guard(impl->mutex);
 +
 +  if (g_runtime_startup_active && g_runtime_startup_owner ==
@@ -616,7 +675,7 @@ index fc96613..6ddd104 100644
      return SetHandleErrorAndReturnLocked(
          impl,
          ENGINE_RESULT_INVALID_STATE,
-@@ -1203,16 +1601,15 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
+@@ -1203,16 +1653,15 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
      }
    }
  
@@ -642,7 +701,7 @@ index fc96613..6ddd104 100644
    }
  
    // Drive one full frame (scene update + render + swap). In host mode
-@@ -1222,8 +1619,27 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
+@@ -1222,8 +1671,27 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
    // TVPDrawSceneOnce() only restores GL state and calls SwapBuffer,
    // which is insufficient.
    if (::Application) {
@@ -664,13 +723,13 @@ index fc96613..6ddd104 100644
 +      spdlog::warn("[won-trace] tick#{} Run() 耗时 {}ms（异常偏长，追帧正反馈嫌疑）",
 +                   impl->frame.serial, wonMs);
 +    }
-   }
 +  }
+   }
 +  api_scope.rename("engine_tick:drawscene"); // [0024] present/清扫分相
    ::TVPDrawSceneOnce(0);
  
    // Process deferred texture deletions. iTVPTexture2D::Release() uses
-@@ -1269,22 +1685,28 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
+@@ -1269,22 +1737,28 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
        impl->frame.stride_bytes = layout.stride_bytes;
        impl->frame.ready = true;
        impl->frame.serial += 1;
@@ -707,7 +766,7 @@ index fc96613..6ddd104 100644
    ClearHandleErrorLocked(impl);
    SetThreadError(nullptr);
  #if defined(__ANDROID__)
-@@ -1302,6 +1724,7 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
+@@ -1302,6 +1776,7 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
  }
  
  engine_result_t engine_pause(engine_handle_t handle) {
@@ -715,7 +774,7 @@ index fc96613..6ddd104 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
-@@ -1309,7 +1732,11 @@ engine_result_t engine_pause(engine_handle_t handle) {
+@@ -1309,7 +1784,11 @@ engine_result_t engine_pause(engine_handle_t handle) {
      return result;
    }
  
@@ -728,7 +787,7 @@ index fc96613..6ddd104 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1343,6 +1770,7 @@ engine_result_t engine_pause(engine_handle_t handle) {
+@@ -1343,6 +1822,7 @@ engine_result_t engine_pause(engine_handle_t handle) {
  }
  
  engine_result_t engine_resume(engine_handle_t handle) {
@@ -736,7 +795,7 @@ index fc96613..6ddd104 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
-@@ -1350,7 +1778,11 @@ engine_result_t engine_resume(engine_handle_t handle) {
+@@ -1350,7 +1830,11 @@ engine_result_t engine_resume(engine_handle_t handle) {
      return result;
    }
  
@@ -749,7 +808,7 @@ index fc96613..6ddd104 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1399,7 +1831,11 @@ engine_result_t engine_set_option(engine_handle_t handle,
+@@ -1399,7 +1883,11 @@ engine_result_t engine_set_option(engine_handle_t handle,
      return result;
    }
  
@@ -762,7 +821,7 @@ index fc96613..6ddd104 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1489,6 +1925,7 @@ engine_result_t engine_set_surface_size(engine_handle_t handle,
+@@ -1489,6 +1977,7 @@ engine_result_t engine_set_surface_size(engine_handle_t handle,
                                     "width and height must be > 0");
    }
  
@@ -770,7 +829,7 @@ index fc96613..6ddd104 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
-@@ -1496,7 +1933,11 @@ engine_result_t engine_set_surface_size(engine_handle_t handle,
+@@ -1496,7 +1985,11 @@ engine_result_t engine_set_surface_size(engine_handle_t handle,
      return result;
    }
  
@@ -783,7 +842,7 @@ index fc96613..6ddd104 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1518,6 +1959,10 @@ engine_result_t engine_set_surface_size(engine_handle_t handle,
+@@ -1518,6 +2011,10 @@ engine_result_t engine_set_surface_size(engine_handle_t handle,
    // Propagate the new surface size to the EGL context and viewport.
    if (g_runtime_active && g_runtime_owner == handle) {
      auto& egl = krkr::GetEngineEGLContext();
@@ -794,7 +853,7 @@ index fc96613..6ddd104 100644
      if (egl.IsValid()) {
        if (egl.HasNativeWindow()) {
          // Android WindowSurface mode: setDefaultBufferSize() already
-@@ -1565,6 +2010,7 @@ engine_result_t engine_get_frame_desc(engine_handle_t handle,
+@@ -1565,6 +2062,7 @@ engine_result_t engine_get_frame_desc(engine_handle_t handle,
          "engine_frame_desc_t.struct_size is too small");
    }
  
@@ -802,7 +861,7 @@ index fc96613..6ddd104 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
-@@ -1572,7 +2018,11 @@ engine_result_t engine_get_frame_desc(engine_handle_t handle,
+@@ -1572,7 +2070,11 @@ engine_result_t engine_get_frame_desc(engine_handle_t handle,
      return result;
    }
  
@@ -815,7 +874,7 @@ index fc96613..6ddd104 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1584,8 +2034,17 @@ engine_result_t engine_get_frame_desc(engine_handle_t handle,
+@@ -1584,8 +2086,17 @@ engine_result_t engine_get_frame_desc(engine_handle_t handle,
    }
  
    FrameReadbackLayout layout;
@@ -835,7 +894,7 @@ index fc96613..6ddd104 100644
      layout.width = impl->frame.width;
      layout.height = impl->frame.height;
      layout.stride_bytes = impl->frame.stride_bytes;
-@@ -1614,6 +2073,7 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
+@@ -1614,6 +2125,7 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
                                     "out_pixels is null");
    }
  
@@ -843,7 +902,7 @@ index fc96613..6ddd104 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
-@@ -1621,7 +2081,11 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
+@@ -1621,7 +2133,11 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
      return result;
    }
  
@@ -856,7 +915,7 @@ index fc96613..6ddd104 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1642,15 +2106,19 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
+@@ -1642,15 +2158,19 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
      layout.height = impl->frame.height;
      layout.stride_bytes = impl->frame.stride_bytes;
    } else {
@@ -885,7 +944,7 @@ index fc96613..6ddd104 100644
    }
  
    const size_t required_size =
-@@ -1762,6 +2230,7 @@ engine_result_t engine_send_input(engine_handle_t handle,
+@@ -1762,6 +2282,7 @@ engine_result_t engine_send_input(engine_handle_t handle,
          "engine_input_event_t.struct_size is too small");
    }
  
@@ -893,7 +952,7 @@ index fc96613..6ddd104 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
-@@ -1769,7 +2238,11 @@ engine_result_t engine_send_input(engine_handle_t handle,
+@@ -1769,7 +2290,11 @@ engine_result_t engine_send_input(engine_handle_t handle,
      return result;
    }
  
@@ -906,7 +965,7 @@ index fc96613..6ddd104 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1836,7 +2309,11 @@ engine_result_t engine_set_render_target_iosurface(engine_handle_t handle,
+@@ -1836,7 +2361,11 @@ engine_result_t engine_set_render_target_iosurface(engine_handle_t handle,
      return result;
    }
  
@@ -919,7 +978,7 @@ index fc96613..6ddd104 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1877,6 +2354,13 @@ engine_result_t engine_set_render_target_iosurface(engine_handle_t handle,
+@@ -1877,6 +2406,13 @@ engine_result_t engine_set_render_target_iosurface(engine_handle_t handle,
            "failed to attach IOSurface as render target");
      }
      impl->render.iosurface_attached = true;
@@ -933,7 +992,7 @@ index fc96613..6ddd104 100644
      spdlog::info("engine_set_render_target_iosurface: attached id={} {}x{}",
                   iosurface_id, width, height);
  
-@@ -1903,7 +2387,7 @@ engine_result_t engine_set_render_target_iosurface(engine_handle_t handle,
+@@ -1903,7 +2439,7 @@ engine_result_t engine_set_render_target_iosurface(engine_handle_t handle,
    return SetHandleErrorAndReturnLocked(
        impl,
        ENGINE_RESULT_NOT_SUPPORTED,
@@ -942,7 +1001,7 @@ index fc96613..6ddd104 100644
  #endif
  }
  
-@@ -2000,7 +2484,13 @@ engine_result_t engine_get_frame_rendered_flag(engine_handle_t handle,
+@@ -2000,7 +2536,13 @@ engine_result_t engine_get_frame_rendered_flag(engine_handle_t handle,
      return result;
    }
  
@@ -957,7 +1016,7 @@ index fc96613..6ddd104 100644
    *out_flag = impl->frame.rendered_this_tick ? 1 : 0;
    impl->frame.rendered_this_tick = false;
  
-@@ -2087,7 +2577,11 @@ engine_result_t engine_get_memory_stats(engine_handle_t handle,
+@@ -2087,7 +2629,11 @@ engine_result_t engine_get_memory_stats(engine_handle_t handle,
      return result;
    }
  
@@ -970,7 +1029,7 @@ index fc96613..6ddd104 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -2139,10 +2633,59 @@ const char* engine_get_last_error(engine_handle_t handle) {
+@@ -2139,10 +2685,59 @@ const char* engine_get_last_error(engine_handle_t handle) {
      return g_thread_error.c_str();
    }
    auto* impl = reinterpret_cast<engine_handle_s*>(handle);
@@ -1031,7 +1090,7 @@ index fc96613..6ddd104 100644
  }  // extern "C"
  
  #else
-@@ -2227,7 +2770,6 @@ engine_result_t engine_get_runtime_api_version(uint32_t* out_api_version) {
+@@ -2227,7 +2822,6 @@ engine_result_t engine_get_runtime_api_version(uint32_t* out_api_version) {
    SetThreadError(nullptr);
    return ENGINE_RESULT_OK;
  }
@@ -1039,7 +1098,7 @@ index fc96613..6ddd104 100644
  engine_result_t engine_create(const engine_create_desc_t* desc,
                                engine_handle_t* out_handle) {
    if (desc == nullptr || out_handle == nullptr) {
-@@ -2832,6 +3374,37 @@ const char* engine_get_last_error(engine_handle_t handle) {
+@@ -2832,6 +3426,37 @@ const char* engine_get_last_error(engine_handle_t handle) {
    return impl->last_error.c_str();
  }
  
@@ -1296,11 +1355,50 @@ index c97a35b..24994a9 100644
      }
      return null;
    }
+diff --git a/cpp/core/base/XP3Archive.cpp b/cpp/core/base/XP3Archive.cpp
+index 8a8f2d0..ffa96ac 100644
+--- a/cpp/core/base/XP3Archive.cpp
++++ b/cpp/core/base/XP3Archive.cpp
+@@ -637,8 +637,13 @@ tjs_int64 tTVPXP3Archive::ReadI64FromMem(const tjs_uint8 *mem) {
+ //---------------------------------------------------------------------------
+ // Compressed segment cache related
+ //---------------------------------------------------------------------------
+-#define TVP_SEGCACHE_ONE_LIMIT (1024 * 1024) // max size limit for each segment
+-#define TVP_SEGCACHE_TOTAL_LIMIT (1024 * 1024) // total segment cache size
++// [WitchOnTheHolyNight patch 0025] 段缓存扩容 1MB→32MB（单段上限 4MB）。
++// 原版配额是给 2006 年的 PC 定的；iOS 上 1MB 总额意味着 VN 场景一张
++// 大立绘/背景段就挤爆缓存，每次读取都重新走 解压+解密 全程 —— 真机
++// 实测菜单/切场时 XP3 读路径是主要耗时源之一。现代 iPhone 有数 GB
++// 内存，32MB 缓存完全安全，且能用「已解压字节」换真 CPU 时间。
++#define TVP_SEGCACHE_ONE_LIMIT (4 * 1024 * 1024) // max size limit for each segment
++#define TVP_SEGCACHE_TOTAL_LIMIT (32 * 1024 * 1024) // total segment cache size
+ tjs_uint TVPSegmentCacheLimit = TVP_SEGCACHE_TOTAL_LIMIT;
+ 
+ //---------------------------------------------------------------------------
 diff --git a/cpp/core/base/impl/StorageImpl.cpp b/cpp/core/base/impl/StorageImpl.cpp
-index c0a61d1..8626505 100644
+index c0a61d1..b440720 100644
 --- a/cpp/core/base/impl/StorageImpl.cpp
 +++ b/cpp/core/base/impl/StorageImpl.cpp
-@@ -326,7 +326,10 @@ static int _utf8_strcasecmp_nfc(const char *a, const char *b) {
+@@ -16,6 +16,8 @@
+ #include <filesystem>
+ #include <algorithm>
+ #include <set>
++#include <mutex>
++#include <unordered_map>
+ #include <sys/stat.h>
+ #include <vector>
+ #include "MsgIntf.h"
+@@ -94,6 +96,9 @@ public:
+ 
+     void GetLocallyAccessibleName(ttstr &name) override;
+ 
++    // [0025] 真正的解析逻辑（被 GetLocallyAccessibleName 的缓存层包着）。
++    void GetLocallyAccessibleNameUncached(ttstr &name);
++
+     void GetLocalName(ttstr &name);
+ };
+ 
+@@ -326,7 +331,10 @@ static int _utf8_strcasecmp_nfc(const char *a, const char *b) {
  #include <TargetConditionals.h>
  #endif
  
@@ -1312,7 +1410,7 @@ index c0a61d1..8626505 100644
  const std::vector<std::string> &TVPGetApplicationHomeDirectory();
  const std::vector<ttstr> &_getPrefixPath() {
      static std::vector<ttstr> ret;
-@@ -346,7 +349,7 @@ const std::vector<std::string> &_getHomeDir() {
+@@ -346,10 +354,37 @@ const std::vector<std::string> &_getHomeDir() {
      }
      return ret;
  }
@@ -1321,7 +1419,37 @@ index c0a61d1..8626505 100644
  
  //---------------------------------------------------------------------------
  void tTVPFileMedia::GetLocallyAccessibleName(ttstr &name) {
-@@ -417,7 +420,12 @@ void tTVPFileMedia::GetLocallyAccessibleName(ttstr &name) {
++    // [WitchOnTheHolyNight patch 0025] 解析结果缓存。存储层每次存在性
++    // 探测都会走这里：「逐级 opendir/readdir 大小写纠正 + 多行 debug
++    // 日志」。菜单/存档界面一开会按扩展名回退批量探测（真机实测 50s
++    // 卡窗内 507 次探针 ≈ 数千次目录扫描 + 千级日志写）。路径解析结果
++    // 会话内不变（游戏资源只读），按窄字符串 key 缓存，上限 8192。
++    {
++        static std::mutex s_probe_cache_mtx;
++        static std::unordered_map<std::string, std::string> s_probe_cache;
++        const std::string key = tTJSNarrowStringHolder(name.c_str()).Buf;
++        {
++            std::lock_guard<std::mutex> lk(s_probe_cache_mtx);
++            auto it = s_probe_cache.find(key);
++            if (it != s_probe_cache.end()) {
++                name = ttstr(it->second.c_str());
++                return;
++            }
++        }
++        GetLocallyAccessibleNameUncached(name);
++        std::lock_guard<std::mutex> lk(s_probe_cache_mtx);
++        if (s_probe_cache.size() >= 8192) s_probe_cache.clear();
++        s_probe_cache.emplace(key,
++                              tTJSNarrowStringHolder(name.c_str()).Buf);
++        return;
++    }
++}
++
++void tTVPFileMedia::GetLocallyAccessibleNameUncached(ttstr &name) {
+     ttstr newname;
+ 
+     const tjs_char *ptr = name.c_str();
+@@ -417,7 +452,12 @@ void tTVPFileMedia::GetLocallyAccessibleName(ttstr &name) {
          ptr += 2; // skip "./"
          newname.Clear();
      }
@@ -1335,7 +1463,7 @@ index c0a61d1..8626505 100644
      {
          std::string prefix = "/";
          prefix += tTJSNarrowStringHolder(ptr).Buf;
-@@ -432,6 +440,9 @@ void tTVPFileMedia::GetLocallyAccessibleName(ttstr &name) {
+@@ -432,6 +472,9 @@ void tTVPFileMedia::GetLocallyAccessibleName(ttstr &name) {
              std::string actualPrefix = prefix.substr(0, dir.length());
              if(!_utf8_strcasecmp(actualPrefix.c_str(), dir.c_str())) {
                  newname = prefixPath[i];
@@ -1345,7 +1473,7 @@ index c0a61d1..8626505 100644
                  ptr += prefixPath[i].length();
                  while(*ptr && *ptr == TJS_W('/'))
                      ++ptr;
-@@ -484,80 +495,16 @@ void tTVPFileMedia::GetLocallyAccessibleName(ttstr &name) {
+@@ -484,80 +527,16 @@ void tTVPFileMedia::GetLocallyAccessibleName(ttstr &name) {
      name = newname;
  }
  
@@ -1429,7 +1557,7 @@ index c0a61d1..8626505 100644
  }
  //---------------------------------------------------------------------------
  
-@@ -723,22 +670,16 @@ static tTVPArchive *(*ArchiveCreators[])(
+@@ -723,22 +702,16 @@ static tTVPArchive *(*ArchiveCreators[])(
  // TVPOpenArchive
  //---------------------------------------------------------------------------
  tTVPArchive *TVPOpenArchive(const ttstr &name, bool normalizeFileName) {
