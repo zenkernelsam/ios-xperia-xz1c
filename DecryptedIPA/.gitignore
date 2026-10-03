@@ -1,0 +1,19 @@
+# 大二进制产物不入库（体积卫生）
+*.tipa
+*.ipa
+*.deb
+*.xz
+*.app/
+
+# Python 虚拟环境 / 缓存
+.venv/
+__pycache__/
+*.pyc
+
+# 砸壳中间物
+*.fid
+/stage/
+Payload/
+
+# macOS
+.DS_Store

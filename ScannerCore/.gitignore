@@ -1,0 +1,7 @@
+# 大二进制 / 解包物不入库（体积卫生）
+*.tipa
+*.ipa
+*.app/
+binaries/
+unpacked/
+.DS_Store
