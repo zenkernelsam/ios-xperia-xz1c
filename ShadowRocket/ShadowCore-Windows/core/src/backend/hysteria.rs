@@ -2063,4 +2063,73 @@ mod tests {
         );
         let _ = node_proc.kill();
     }
+
+    /// B0 repro: a bulk upload through the hy2 backend — 16 MiB into a
+    /// discard sink, exactly what `hy2-quic/up/cN` does. Reports the byte
+    /// offset and backend error if the write path breaks.
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn hysteria2_bulk_upload_to_a_sing_box_node() {
+        use crate::backend::interop_test::sing_box_node;
+        let sink = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = sink.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let seen2 = std::sync::Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for s in sink.incoming().flatten() {
+                let seen3 = std::sync::Arc::clone(&seen2);
+                std::thread::spawn(move || {
+                    let mut s = s;
+                    let mut b = vec![0u8; 65536];
+                    while let Ok(n) = s.read(&mut b) {
+                        if n == 0 {
+                            break;
+                        }
+                        seen3.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        let (port, _node) = sing_box_node(
+            r#"{"type":"hysteria2","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","password":"shadowcore-hy2"}],"tls":{"enabled":true,"certificate_path":"__CERT__","key_path":"__KEY__"}}"#,
+        );
+        let mut s = srv("Hysteria2");
+        s.port = port;
+        s.password = "shadowcore-hy2".into();
+        s.sni = "pkcs12-test".into();
+        s.allow_insecure = true;
+        let backend = new(&s).expect("backend");
+        let mut conn = backend.dial(&addr.to_string()).expect("dial");
+        let total = 16usize << 20;
+        let b = vec![0xA5u8; 65536];
+        let mut left = total;
+        let t0 = std::time::Instant::now();
+        while left > 0 {
+            let w = left.min(b.len());
+            match conn.write(&b[..w]) {
+                Ok(0) => panic!("write zero at {}", total - left),
+                Ok(n) => left -= n,
+                Err(e) => panic!("write error at {} of {total}: {e}", total - left),
+            }
+        }
+        let _ = conn.flush();
+        conn.shutdown_write().unwrap();
+        // Wait for the sink to see all bytes or stall (8s bound).
+        let d0 = std::time::Instant::now();
+        while seen.load(std::sync::atomic::Ordering::Relaxed) < total as u64
+            && d0.elapsed() < std::time::Duration::from_secs(8)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        eprintln!(
+            "hy2 bulk upload: wrote {total} in {:?}; sink saw {}",
+            t0.elapsed(),
+            seen.load(std::sync::atomic::Ordering::Relaxed)
+        );
+        assert_eq!(
+            seen.load(std::sync::atomic::Ordering::Relaxed),
+            total as u64,
+            "sink shortfall"
+        );
+    }
 }
