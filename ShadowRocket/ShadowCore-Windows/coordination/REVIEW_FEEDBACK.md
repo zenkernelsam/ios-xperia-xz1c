@@ -57,3 +57,18 @@ decision: APPROVED_WITH_LIMITS
 R055-F01 已关闭：ptype 1|2 按 Length 跳过，Retry/VN 终止；新回归覆盖 0-RTT 前置/后置 coalescing、截断和越界 Length。证据：fmt 0；wire 新测试 1/0；wire 套件 24/0/1；QUIC 34/0/6；exact release 1621/0/191，全部 exit 0。PID 23656 正确且先读屏，PID 26476 未使用。
 
 限制保持：0-RTT 包体、Retry 新 DCID、Handshake 解密、自然多包线上证据、PacketTunnel Mach-O 与性能等价未验证。
+
+## R057 — 加密级跨 datagram CRYPTO 重组与 post-Retry key schedule 复审
+
+review_id: R057
+task_id: QUIC-wire-transport-parameter-multi-packet-reassembly
+reviewed_branch: main
+reviewed_head: bd950601503f4e085db22db1bbf8aaa724b1d709
+candidate_head: bd950601503f4e085db22db1bbf8aaa724b1d709
+reviewed_fingerprint: e23a6e07e1c68c95fa3f4866d27272e056cf027c602a46b115c7b999d48251cb
+candidate_fingerprint: e23a6e07e1c68c95fa3f4866d27272e056cf027c602a46b115c7b999d48251cb
+decision: APPROVED_WITH_LIMITS
+
+证据：fmt 0；新多包测试 1/0；wire 25/0/1；QUIC 35/0/6；exact release 1622/0/191，全部 exit 0。PID 23656 正确且先读屏，PID 26476 未使用。
+
+新增测试覆盖独立加密 Initial 的乱序跨 datagram CRYPTO 重组和不同 DCID 的 secrets 重推导。限制：合成封装与 decoder 共享 RFC helper，不是第三方实现；真实 Retry/Handshake/peer 包序、Mach-O 和 PacketTunnel 性能等价仍未验证。

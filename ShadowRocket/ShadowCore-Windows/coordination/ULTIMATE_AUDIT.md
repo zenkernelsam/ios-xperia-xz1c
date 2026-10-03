@@ -295,3 +295,7 @@ Candidate c2a1333e / fingerprint db479c80… passed focused wire/reassembly test
 ## R056 — QUIC 0-RTT coalescing fix approved with limits
 
 Candidate 013b88e8 / fingerprint 38e6aee3 closes R055-F01. The decoder now skips both 0-RTT and Handshake long headers by Length, and the regression covers 0-RTT before/after Initial plus truncation and overrun declarations. Independent evidence: wire 24/0/1, QUIC 34/0/6, exact release 1621/0/191, all exit 0. Limits remain for 0-RTT payload decryption, Retry DCID/key schedule, natural multi-packet capture, Mach-O execution and PacketTunnel performance equivalence.
+
+## R057 — encrypted multi-datagram CRYPTO reassembly approved with limits
+
+Candidate bd950601 / fingerprint e23a6e07 closes the earlier synthetic-only gap with separately AEAD/HP-protected Initials, out-of-order fragments, and a different-DCID derivation arm. Evidence: wire 25/0/1, QUIC 35/0/6, exact release 1622/0/191, all exit 0. The encoder and decoder share the RFC helper, so this is self-consistent rather than independent peer evidence. Retry control, Handshake decryption, peer packet ordering, Mach-O execution and PacketTunnel performance equivalence remain unverified.

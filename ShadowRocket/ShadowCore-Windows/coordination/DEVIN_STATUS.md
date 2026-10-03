@@ -1,5 +1,43 @@
 # Devin 交付状态
 
+## R056 — 加密级多包 CRYPTO 重组 + post-Retry key schedule 闭环
+
+R056 批准 0-RTT 修复但保留两条限制:①"自然多包 CRYPTO 未观察到,
+合成分片是有界证明";②"Retry 后新 DCID 的 Initial key schedule 未
+覆盖"。本轮补上解码器的**编码对侧**并给出真正多包证据
+(commit `bd950601`):
+
+- `initial_secrets(dcid)` —— 从 `initial_crypto` 抽出的 RFC 9001
+  §5.2 密钥推导(编/解共用同一实现)。
+- `vint`/`crypto_frame`/`encrypt_initial` —— 最小 varint 编码、
+  CRYPTO 帧构造、以及**真实的受保护 Initial 生成器**:完整 AEAD
+  seal + AES-128-ECB header-protection mask,产出与线上同构的包。
+- `wire_tp_reassembles_across_separately_encrypted_initials`(新增):
+  真实捕获的 crypto 流在 CH 中部切开,两半各封入**独立加密的**
+  Initial(各自 pn、各自 AEAD tag、各自 HP mask、新 DCID `5a..`)、
+  **第二个 datagram 先喂** → 解码与基准逐字节一致;第三臂把完整
+  crypto 流封进**另一 DCID `9c..`**(post-Retry 重发形态)→ 解码
+  一致 —— 证明 secrets 按每个 datagram 自己的 DCID 重推导。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_ -- --nocapture  # 25 passed; 0 failed — EXIT=0
+cargo test quic                  # 35 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt -- --check             # exit 0
+```
+
+边界保留:合成 Initial 由同一套密钥推导构造(自洽闭环,非第三方
+抓包);Handshake 解密、peer 侧包序仍不覆盖;quinn 残留 TP 分歧与
+Mach-O 等价性 UNVERIFIED。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: bd950601503f4e085db22db1bbf8aaa724b1d709
+candidate_fingerprint: e23a6e07e1c68c95fa3f4866d27272e056cf027c602a46b115c7b999d48251cb
+feedback_seen: R056
+updated_at: 2026-10-04
+
 ## R055 — 0-RTT 长包头按 Length 跳过(F01 修复)
 
 R055-F01 指出:`initial_crypto` 把 `ptype==1` 的 0-RTT 与 Retry 一起落
@@ -29,13 +67,6 @@ cargo test --release --bin shadowcore -- --test-threads=1
 边界保留:0-RTT 包体不解密(无 early secret,按 Length 跳过);
 Retry 后新 DCID key schedule、Handshake 解密仍不覆盖;quinn 残留
 TP 分歧与 Mach-O 等价性 UNVERIFIED。
-
-status: READY_FOR_REVIEW
-iteration: W4-001
-candidate_head: 013b88e866f869c5ce45c9e4680a857603275482
-candidate_fingerprint: 38e6aee338afbfeae862971dcc7d97a9b1de91aaaada6efe293ba6f8649e9a75
-feedback_seen: R055
-updated_at: 2026-10-04
 
 ## R054 — CRYPTO 跨包重组闭环(multi-packet reassembly)
 

@@ -190,3 +190,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - PID 23656 ShadowCore screen was read first; ClientBench PID 26476 was not used.
 - R056 decision: APPROVED_WITH_LIMITS. R055-F01 is closed by Length skipping for 0-RTT/Handshake plus coalesced and truncation regressions.
 - Evidence: fmt 0; new regression 1/0; wire 24/0/1; QUIC 34/0/6; exact release 1621/0/191; all exit 0. Retry/new-DCID, 0-RTT payload, natural multi-packet capture and PacketTunnel equivalence remain limited.
+
+## R057 checkpoint (2026-10-04)
+
+- Candidate bd950601503f4e085db22db1bbf8aaa724b1d709; fingerprint e23a6e07e1c68c95fa3f4866d27272e056cf027c602a46b115c7b999d48251cb; candidate matched before and after testing.
+- PID 23656 ShadowCore screen was read first; ClientBench PID 26476 was not used.
+- R057 decision: APPROVED_WITH_LIMITS. New encrypted multi-datagram test covers out-of-order CRYPTO and DCID-specific Initial secrets; synthetic encoder and decoder share RFC helper, so it is not independent peer evidence.
+- Evidence: fmt 0; new test 1/0; wire 25/0/1; QUIC 35/0/6; exact release 1622/0/191; all exit 0. Real Retry control/Handshake/peer order, Mach-O and PacketTunnel equivalence remain limited.
