@@ -2,10 +2,54 @@
 
 status: READY_FOR_REVIEW
 iteration: W4-001
-candidate_head: 130fa8e550aa5d3589a1f7817367e609ad9fcd72
+candidate_head: 036d6bcd6b78d6a83fdd0c9f2172c5c2d5f569a4
 candidate_fingerprint: e4852f6be7e2352259f5107ce92b700e8143e031d9856312c1428e84a94127a3
-feedback_seen: R051
+feedback_seen: R052
 updated_at: 2026-10-04
+
+## R052 — 终选矩阵在当前指纹上重跑(F01)
+
+R052-F01:R051 矩阵绑定过期指纹(`d6c240af`,checkpoint `041bdf0c` 时刻),
+fmt 提交 `130fa8e5` 改变源码字节 → 指纹变 `e4852f6b…`。本轮在当前
+候选源码上重跑**全部五臂**(不再复用旧 artifact)。
+
+**命令与结果**(均真实执行,Select-Object 壳层报告 exit 1 是
+PowerShell 管道包装伪影,cargo 自身完成):
+
+```
+cargo build --release                     # Finished release [optimized] 2m58s
+cargo test --release bench::tests::b0_loopback_socks5_matrix -- --ignored      # ok 6.76s
+cargo test --release bench::tests::b0_loopback_http_matrix -- --ignored        # ok 6.93s
+cargo test --release bench::tests::b0_loopback_ss_matrix -- --ignored          # ok 31.10s
+cargo test --release bench::tests::b0_loopback_tls_quic_matrix -- --ignored    # ok 169.07s
+cargo test --release bench::tests::b0_loopback_competitor_matrix -- --ignored  # ok 55.31s
+```
+
+**绑定核验** —— 五组 run-header 全部 `head=036d6bcd` +
+`fingerprint=e4852f6be7e2…`,与 `git rev-parse HEAD` / `probe.py`
+`source_fingerprint` 逐字节一致:
+
+| suite | stamp | cells | parity | peer-exit | missing/abort |
+|---|---|---|---|---|---|
+| socks5 | 1791050716-7908 | 8 | true | 0 | 0 |
+| http | 1791050734-45232 | 4 | true | 0 | 0 |
+| ss | 1791050742-24000 | 8 | true | 2 | 0 |
+| tls-quic | 1791050778-34968 | 8 | true | 2 | 0 |
+| competitor | 1791050947-44844 | 16 | true | 6 | 0 |
+
+合计 **44 cell 全 `cleanup:clean`**,JSONL↔CSV parity 全真,零 missing/
+skip/abort,10 条 peer-exit 真实退出码。
+
+**全套件**(当前源码,dev):`cargo test` 两次 —— 1615/3 与 1617/1/191;
+失败均为并行负载时序类(本轮:`tls::tests::shutdown_write_queues_
+close_notify_once_and_fins_after_the_drain`,隔离复跑 0.01s 通过;
+另两个首跑失败同型)。隔离全绿 = flake 非回归。
+
+**矩阵数字**(median MB/s,tls-quic 臂):trojan c8 783/768,hy2 up/c8
+52.0、dn/c8 34.9,hy2 c1 28.5/29.1 —— 与上轮一致,参数对齐是线级
+fidelity 项;QUIC TP 字节级抓包不可行(quinn `peer_params` 私有),
+断言经 `TransportConfig` Debug + IDA 常量对照;PacketTunnel Mach-O
+等价性仍 **UNVERIFIED**。
 
 ## R051 — QUIC transport 参数全类对齐(IDA 分包参数块取证)
 
