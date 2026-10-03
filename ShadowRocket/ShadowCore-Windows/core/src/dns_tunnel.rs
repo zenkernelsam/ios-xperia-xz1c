@@ -1038,9 +1038,9 @@ impl Resolver {
     ///
     /// `0x80` ⇒ `["system"]`; a direct pool under `0x04`, or `0x20` with a
     /// direct domain ⇒ `["$direct"]`; `dns-direct-system` ⇒ `["system"]`
-    /// (`0x04` keeps it, `0x20` gates it on the domain, neither takes it);
-    /// anything else ⇒ an empty list, which inside `queryWithHost:` is the
-    /// `0x18` proxy arm or type-0.
+    /// (`0x04` keeps it, `0x20` gates it on the domain, neither bit ⇒ nil);
+    /// anything else ⇒ a nil list, which inside `queryWithHost:` is the
+    /// `0x18` proxy arm or the type-0 write set — never an empty answer.
     pub fn resolve_auto(
         &mut self,
         host: &str,
@@ -1055,19 +1055,23 @@ impl Resolver {
         {
             Some("$direct")
         } else if self.dns_direct_system {
+            // `isDNSDirectSystem` arms `system` only inside an option-bit
+            // context: `0x04` unconditionally, `0x20` gated on the domain's
+            // route. With neither bit set the binary's `v58` falls through
+            // to nil — the count-0 dispatch, not the system pool.
             if opts.direct {
                 Some("system")
             } else if opts.rule_direct {
                 domain_direct.then_some("system")
             } else {
-                Some("system")
+                None
             }
         } else {
             None
         };
         match name {
             Some(n) => self.resolve_entry(host, Some(&[n]), None, opts, now),
-            None => self.resolve_entry(host, Some(&[]), None, opts, now),
+            None => self.resolve_entry(host, None, None, opts, now),
         }
     }
 
@@ -1254,33 +1258,29 @@ impl Resolver {
             .map(|s| (s, true))
             .collect();
         let (mut plan, mut plan_was_fallback): (Vec<(DnsServer, bool)>, bool) = match servers {
-            // type:0 — the eligible race, `isProxyOverHost`-gated; an empty
-            // fan-out is the binary's `sendDNSQuery:type:3` arm, so the
-            // fallback pool carries it (also gated).
-            None => {
-                let servers: Vec<(DnsServer, bool)> = self
-                    .eligible()
-                    .into_iter()
-                    .cloned()
-                    .map(|s| (s, true))
-                    .collect();
-                if servers.is_empty() {
-                    (fallback_pool.clone(), true)
-                } else {
-                    (servers, false)
-                }
+            Some(list) if !list.is_empty() => {
+                (self.dispatch_named(list, mdns), false)
             }
-            Some(list) => {
-                if list.is_empty() && opts.force_system {
-                    // `v10 < 0 && !count` — `0x80` supplies the default
-                    // `["system"]` list inside `queryWithHost:` itself.
+            // `[v18 count] == 0` — nil and an explicitly empty array are
+            // the same test in `queryWithHost:`/`sendDNSQuery:servers:`.
+            // `0x80` supplies `["system"]` first; `0x18` rides the proxy
+            // pool (`0x10` skips name-hosted servers); an exhausted proxy
+            // fan-out writes `system` under `0x10` or re-dispatches
+            // `server:@""` → nil → `sendDNSQuery:type:0`; anything else is
+            // the type-0 eligible race outright. An eligible set that
+            // writes nothing is the binary's `sendDNSQuery:type:3` arm —
+            // the fallback pool carries it (gated the same way).
+            _ => {
+                let type0 = |s: &mut Self| -> Vec<(DnsServer, bool)> {
+                    s.eligible()
+                        .into_iter()
+                        .cloned()
+                        .map(|srv| (srv, true))
+                        .collect()
+                };
+                if opts.force_system {
                     (self.dispatch_named(&["system"], mdns), false)
-                } else if list.is_empty() && (opts.v6_gated || opts.proxy) {
-                    // `queryWithHost:`'s first arm — the proxy pool
-                    // (`0x18`), with name-hosted servers skipped under
-                    // `0x10`; nothing writable goes to `systemServers`
-                    // under `0x10` or the fallback arm otherwise. These
-                    // `writeTo:`s are ungated.
+                } else if opts.v6_gated || opts.proxy {
                     let proxies: Vec<(DnsServer, bool)> = self
                         .upstreams
                         .servers_of(Pool::Proxy)
@@ -1302,15 +1302,20 @@ impl Resolver {
                             false,
                         )
                     } else {
-                        (fallback_pool.clone(), true)
+                        let any = type0(self);
+                        if any.is_empty() {
+                            (fallback_pool.clone(), true)
+                        } else {
+                            (any, false)
+                        }
                     }
-                } else if list.is_empty() {
-                    // `sendDNSQuery:servers:` on an empty (non-nil) list
-                    // writes nothing — the query completes empty; the
-                    // fallback pool is only for a list that *wrote* nothing.
-                    return Ok(DnsResult::default());
                 } else {
-                    (self.dispatch_named(list, mdns), false)
+                    let any = type0(self);
+                    if any.is_empty() {
+                        (fallback_pool.clone(), true)
+                    } else {
+                        (any, false)
+                    }
                 }
             }
         };
@@ -5795,52 +5800,57 @@ mod tests {
             .resolve_auto("two.test", true, &ruled, 0)
             .expect("0x20 with a direct domain");
         assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 65)));
-        // A proxied domain under 0x20 names nothing — `queryWithHost:` gets
-        // an empty list, `sendDNSQuery:servers:` writes nothing, and the
-        // query completes empty (no error).
+        // A proxied domain under 0x20 names nothing — `v58` is nil — but
+        // `sendDNSQuery:servers:` treats a nil list as `sendDNSQuery:type:0`:
+        // the type-0 write set, which races every eligible socket. The
+        // direct member answers here like any other.
         let result = r
             .resolve_auto("three.test", false, &ruled, 0)
-            .expect("empty completion");
-        assert!(
-            !result.has_any(),
-            "0x20 with a proxied domain names nothing"
-        );
+            .expect("type-0 race");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 65)));
         dir_h.join().expect("direct stub");
     }
 
-    /// `dns-direct-system` — the tail names `system`; `0x20` gates it on
-    /// the domain's route.
+    /// `dns-direct-system` — `0x04` names `system` outright, `0x20` names
+    /// it only for a direct domain, and with neither bit the binary's `v58`
+    /// is nil: the query rides the type-0 write set (`sendDNSQuery:type:0`),
+    /// where `is_system` servers are skipped — never the `system` pool.
     #[test]
-    fn dns_direct_system_names_system_and_the_rule_bit_gates_it() {
+    fn dns_direct_system_arms_system_only_inside_option_bits() {
         let (sys_at, sys_h) = stub(2, 0, [93, 184, 216, 66], 60);
+        let (fb_at, fb_h) = stub(4, 0, [93, 184, 216, 67], 60);
         let mut ups = Upstreams::new();
-        ups.push(Pool::System, DnsServer::udp(sys_at));
+        let mut sys = DnsServer::udp(sys_at);
+        sys.is_system = true;
+        ups.push(Pool::System, sys);
+        ups.push(Pool::Fallback, DnsServer::udp(fb_at));
         let mut r = Resolver::new(ups)
             .with_dns_direct_system(true)
             .with_timeout(Duration::from_millis(150));
+        // Neither bit — nil → type-0: the fallback member answers; the
+        // system stub is never written (it expects two queries that only
+        // arrive when `system` is actually named — under `0x20` below).
         let result = r
             .resolve_auto("named.test", false, &ResolveOptions::default(), 0)
-            .expect("system named by default");
-        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 66)));
+            .expect("type-0 race");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 67)));
         let ruled = ResolveOptions {
             rule_direct: true,
             ..Default::default()
         };
-        // A proxied domain under 0x20 falls through to the empty list —
-        // `sendDNSQuery:servers:` writes nothing and completes empty.
+        // `0x20` + a proxied domain — nil again → type-0 → fallback.
         let result = r
             .resolve_auto("three.test", false, &ruled, 0)
-            .expect("empty completion");
-        assert!(
-            !result.has_any(),
-            "0x20 with a proxied domain names nothing"
-        );
-        // A direct domain under 0x20 still names system.
+            .expect("type-0 race under 0x20");
+        assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 67)));
+        // `0x20` + a direct domain names `system` — the only dispatch that
+        // reaches the system stub.
         let result = r
             .resolve_auto("two.test", true, &ruled, 0)
             .expect("0x20 with a direct domain");
         assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 66)));
         sys_h.join().expect("system stub");
+        fb_h.join().expect("fallback stub");
     }
 
     // ---- A53 — isProxyOverHost / isDirect / the type-0 system skip ----

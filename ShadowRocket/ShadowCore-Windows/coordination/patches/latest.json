@@ -1,8 +1,8 @@
 {
-  "created_at": "20261003T095522.061083Z",
-  "base_commit": "7876554551f59cfd6859d280acb0ee89619d314b",
-  "windows_digest": "5bf2eca3b240b9e8b3d0e0b4c2963ca3139d7d0bb1100391ab2620c90b0cd158",
-  "patch_sha256": "e25910fdcd275b4aa8de8cbb5df7cf7e7bffeb458b98914212eb2d4e091d0245",
+  "created_at": "20261003T113452.888159Z",
+  "base_commit": "a25b65ba49e2ea6caa0389d56736de154b25987f",
+  "windows_digest": "efbbf42b1d50b16d977f856ba41276c65625f35d760e62162a9e2e8935ef8c39",
+  "patch_sha256": "b6c1effeb27bfc3f60b0b537f5583fc640a7cdc3e5ccaa8df7a08f4b06e57c51",
   "file_hashes": {
     "ShadowRocket/ShadowCore-Windows/.gitignore": "c6acfcc41b423354cdc191889a3eada6e624a88972b6f5e9439a940cd4656402",
     "ShadowRocket/ShadowCore-Windows/AGENTS.md": "c1379673458c0e6de7ff8734a4774debe4f6d669931101484e8758ad46783df1",
@@ -248,7 +248,7 @@
     "ShadowRocket/ShadowCore-Windows/core/src/deoxys.rs": "2a93c2a75b0d490ed9ae0b63a995e2de98f139f0130547f854e80a0e2c8cadbb",
     "ShadowRocket/ShadowCore-Windows/core/src/dns.rs": "add45cdf6b9f3dd83a471f94b41038bbc2f0465bc973299855480c47bd0d6bc6",
     "ShadowRocket/ShadowCore-Windows/core/src/dns_server.rs": "6dc674b077020eee1ae5d4d196ec6ce69aed44b6c50cd422852399a5a37547d4",
-    "ShadowRocket/ShadowCore-Windows/core/src/dns_tunnel.rs": "adeb4fbacf968ad09af5c2cd672efaf544197457706f52d28fcd29057b1debfb",
+    "ShadowRocket/ShadowCore-Windows/core/src/dns_tunnel.rs": "5a7dcd0a37c04c305d19d9c9bde8b3844f26117b3e70b214a444f6e20c338a55",
     "ShadowRocket/ShadowCore-Windows/core/src/dnscrypt.rs": "352734948c53db1d8a921d7cc0e061bd8d35827f1f3a49b80b0b33c2d51f3832",
     "ShadowRocket/ShadowCore-Windows/core/src/doh.rs": "a55ebfefec4926fa894bb3203f73c945db7888095255dfb583dc5fce3b00230c",
     "ShadowRocket/ShadowCore-Windows/core/src/doq.rs": "533ea20fb97d225e9c23259884c5da88d0e112929086b71147fa9b63caad6917",
