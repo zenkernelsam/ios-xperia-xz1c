@@ -507,3 +507,36 @@ flutter analyze 0 / test 46/46 / test_scripts 79/79 / smoke 5/5；
 worktree 逐字节核对。
 **真机待验证**：帧率恢复 0022 水平、UI 全程流畅、exitgame 仍干净退出；
 若仍慢看 `[won-hb]` 新相位 `engine_tick:present`/`Run` 耗时分布。
+
+## 决策 19（patchset=0025 追加）· 50s Run() 单帧：探针风暴 + 段缓存扩容
+
+**0025 首轮真机证据**（14:00 会话）：
+- `tick#1107 Run() 耗时 50656ms` —— 双指呼出系统菜单那一帧 Run() 直接
+  跑 50 秒；稳态 tick 也已退化到 0.25~1.5s。
+- 现场日志构成：5125 行中 **~86% 是 GetLocallyAccessibleName 探针日志**
+  （每次探测 = 逐级 opendir/readdir 大小写纠正 + 3~5 行 debug 写盘）。
+  菜单/存档界面打开时按扩展名回退批量探测 → 目录扫描风暴。
+- 次要病灶：`XP3段缓存=87430B` —— 原版配额 **总额 1MB**（2006 年 PC 时代
+  的默认值），一张大立绘/背景段就挤爆 → 每次读取重新 解密+解压 全程。
+
+**改动**：
+1. `tTVPFileMedia::GetLocallyAccessibleName` 拆成缓存包装 +
+   `GetLocallyAccessibleNameUncached`：8192 项上限的窄串 key 结果缓存
+   （路径解析结果会话内不变——游戏资源只读）；缓存命中时零磁盘访问、
+   零日志。超限整体清空防内存无限涨。
+2. `TVP_SEGCACHE_TOTAL_LIMIT` 1MB→32MB、`ONE_LIMIT` 1MB→4MB：
+   iOS 设备内存充裕，用已解压字节换真 CPU 时间。
+3. 观测性补强：`[won-hb]` 拆 **api=（Dart 侧相位）/ wapi=（worker 相位）**
+   双通道——修掉「worker 卡 Run() 而 Dart 短 FFI 一进一出把相位冲成 -」
+   的盲区；worker 线程注册 mach port，won-hang 采样 worker 真实 CPU
+   增量而非 Dart 线程。
+4. `smoke_macos.sh`：`open` → 直接 exec 二进制。本机 VM（Apple
+   Paravirtual GPU）上 LaunchServices 拉起的进程 eglGetDisplay 恒失败
+   （环境限制，非引擎回归；同一 dylib dlopen 裸调与直接 exec 均正常）。
+
+**验证**：macOS/iOS release 编译链接过；冒烟 10/10（IOSurface 零拷贝、
+启动成功、首帧上屏）；flutter analyze 0 / test 47/47；合集补丁
+0011-0025 重生成并干净 worktree 逐字节核对；IPA 内嵌实证
+patchset=0025 + wapi={} + engine_tick(worker)。
+**真机待验证**：菜单/切场 Run() 不再出现秒级单帧；稳态 tick 回到 ~16ms；
+`[won-hb]` wapi 在若仍慢时直接给出卡相位（Run/drawscene/present）。
