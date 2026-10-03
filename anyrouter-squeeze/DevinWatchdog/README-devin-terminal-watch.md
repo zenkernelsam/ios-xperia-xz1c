@@ -39,7 +39,7 @@ python devin_terminal_watch.py --list
 :: 1) 干跑：只检测 + 打印，不注入
 python devin_terminal_watch.py --once --dry-run
 
-:: 2) 正式看门狗（自动发现所有 devin 终端，每 20s 扫一次）
+:: 2) 正式看门狗（自动识别「正在跑 Devin CLI 的终端」，排除 Devin Desktop；每 20s 扫一次）
 python devin_terminal_watch.py
 
 :: 3) 只盯某个 pid / 调参 / 落盘日志
@@ -52,11 +52,18 @@ python devin_terminal_watch.py --selftest
 python devin_terminal_watch.py --press-enter
 ```
 
+**自动识别规则（v1.1.0）**：默认只盯「正在运行 Devin CLI 的终端」，规则是——
+- 只看可执行文件为**CLI 二进制**（`…\windsurf\devin\bin\devin.exe`）的进程；
+- 排除命令行含 `acp` 的进程（Devin Desktop 用的 ACP 代理）；
+- Devin Desktop 的 Electron（`…\Programs\Devin\Devin.exe`）路径不同 → 天然排除。
+
+并且**每轮都会重新识别**，所以**终端重启/新开都能自动跟上**，无需手动填 pid。
+
 ## 四、参数
 
 | 参数 | 默认 | 说明 |
 |------|------|------|
-| `--pid` | 自动发现 | 只盯指定 pid（可重复） |
+| `--pid` | 自动识别 CLI 终端 | 只盯指定 pid（可重复）；不给则自动识别 Devin CLI 终端并排除 Desktop |
 | `--interval` | `20` | 轮询间隔秒 |
 | `--lines` | `40` | 每次扫描末尾行数 |
 | `--wait` | `130` | 限流后基础等待秒；`0`=命中即注入（不等待） |
@@ -82,6 +89,11 @@ python devin_terminal_watch.py --press-enter
 3. **后台运行若 stdout 是被中途关闭的管道 → 逐秒写 `\r` 会 BrokenPipe 静默崩退。**
    现象：后台跑一会儿就没了，日志停在某行不动。
    修复：倒计时改成「开始时打一行 + 静默 sleep」，并在日志写入处加保护；后台请用 `Start-Process` 重定向到文件（见第八节）。
+
+4. **后台看门狗“弹黑框”闪一下 —— 子进程没加 `CREATE_NO_WINDOW`。**
+   现象：无控制台的后台看门狗每轮（每 20s）闪出一个小黑窗又消失。
+   原因：看门狗自身无控制台，它用 `subprocess` 起 `powershell.exe` 查进程时，Windows 会给这个控制台子程序**新建一个控制台窗口**。
+   修复：该子进程加 `creationflags=subprocess.CREATE_NO_WINDOW`。
 
 （另：中文 Windows 下日志需强制 UTF-8，否则 `⚠/❯` 触发 GBK 编码崩线程——脚本已内置。）
 

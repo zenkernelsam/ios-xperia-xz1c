@@ -1,0 +1,18 @@
+[15:39:02] 日志双写至: C:\Users\Cisco He\Desktop\Git\Patch\anyrouter-squeeze\devin_watch.log
+======================================================================
+Devin 终端看门狗（绑定现有终端）  v1.1.0
+======================================================================
+目标     : 自动识别 Devin CLI 终端（每轮刷新；已排除 Devin Desktop）
+轮询间隔 : 20s   扫描行数: 40
+限流等待 : 基准 130s（解析到 reset 时间则用之）
+续跑文本 : 'Please continue and non-stop' + 回车
+冷却     : 180s（防重复注入）
+模式     : 实弹(命中限流会自动注入)
+Ctrl+C 退出
+
+[15:39:03] PID 23656: ⚠️ 命中限流特征 → 等待 1331s 后注入续跑
+     命中行 | Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit wi
+     命中行 | reset in 22 minutes (at 07:36 UTC). (trace ID: 5179299c2b5d86f207f8e33eb4578294). Send a message to retry
+     命中行 | Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit wi
+     命中行 | reset in 13 minutes (at 07:36 UTC). (trace ID: f0cf40c03669e0576b2aab0ce8b9f578). Send a message to retry
+[15:39:03] ⏳ 等待 1331s（限流窗口）...

@@ -1,0 +1,94 @@
+{
+    "deploymentMode":  "3p",
+    "coworkUserFilesPath":  "C:\\Users\\Cisco He\\Claude",
+    "preferences":  {
+                        "launchPreviewPersistedWorkspaces":  [
+
+                                                             ],
+                        "launchPreviewSessionScopedSessions":  [
+
+                                                               ],
+                        "coworkScheduledTasksEnabled":  true,
+                        "coworkHipaaRestricted":  false,
+                        "ccdScheduledTasksEnabled":  false,
+                        "sidebarMode":  "task",
+                        "bypassPermissionsGateByAccount":  {
+                                                               "3de4d4a4-90ff-40ce-8c97-8c963a60fcc7":  false
+                                                           },
+                        "coworkWebSearchEnabled":  true,
+                        "coworkModelAutoFallbackByAccount":  {
+                                                                 "3de4d4a4-90ff-40ce-8c97-8c963a60fcc7":  true
+                                                             },
+                        "remoteToolsDeviceName":  "desktop-qxzh",
+                        "epitaxyPrefs":  {
+                                             "ccd-sessions-filter":  {
+                                                                         "state":  {
+                                                                                       "selectedProjects":  [
+
+                                                                                                            ]
+                                                                                   },
+                                                                         "version":  0
+                                                                     },
+                                             "desktop-frame.paneStore.v1":  {
+                                                                                "state":  {
+                                                                                              "extraPanesByMode":  {
+
+                                                                                                                   },
+                                                                                              "colWeightsByMode":  {
+
+                                                                                                                   },
+                                                                                              "rowSplit":  0.5,
+                                                                                              "draftNonce":  0
+                                                                                          },
+                                                                                "version":  4
+                                                                            },
+                                             "dframe-group-scopes":  {
+
+                                                                     },
+                                             "dframe-local-slice":  {
+                                                                        "pinnedOrder":  [
+
+                                                                                        ],
+                                                                        "homeProjectsPinnedOrder":  [
+
+                                                                                                    ]
+                                                                    },
+                                             "starred-cowork-spaces":  [
+
+                                                                       ],
+                                             "starred-local-code-sessions":  [
+
+                                                                             ],
+                                             "starred-session-groups":  [
+
+                                                                        ]
+                                         },
+                        "localAgentModeTrustedFolders":  [
+                                                             "C:\\HarmonyProject\\NotaHarmony"
+                                                         ]
+                    },
+    "mcpServers":  {
+                       "ida-pro-mcp":  {
+                                           "command":  "C:\\Users\\Cisco He\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
+                                           "args":  [
+                                                        "C:\\Users\\Cisco He\\AppData\\Local\\Programs\\Python\\Python312\\Lib\\site-packages\\ida_pro_mcp\\server.py"
+                                                    ]
+                                       },
+                       "dart":  {
+                                    "command":  "C:\\Users\\Cisco He\\AppData\\Local\\Flutter\\flutter\\bin\\dart.bat",
+                                    "args":  [
+                                                 "mcp-server"
+                                             ]
+                                },
+                       "deveco-mcp":  {
+                                          "command":  "npx",
+                                          "args":  [
+                                                       "-y",
+                                                       "@deveco-codegenie/mcp"
+                                                   ],
+                                          "env":  {
+                                                      "DEVECO_PATH":  "C:\\Program Files\\Huawei\\DevEco Studio"
+                                                  }
+                                      }
+                   }
+}

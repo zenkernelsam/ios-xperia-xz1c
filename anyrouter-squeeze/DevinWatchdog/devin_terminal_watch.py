@@ -50,6 +50,7 @@ import ctypes
 import os
 import random
 import re
+import subprocess
 import sys
 import time
 from ctypes import wintypes
@@ -71,7 +72,7 @@ KEY_EVENT = 0x0001
 VK_RETURN = 0x0D
 VK_BACK = 0x08
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 DEFAULT_INTERVAL = 20.0
 DEFAULT_LINES = 40
 DEFAULT_WAIT = 130.0
@@ -338,13 +339,36 @@ def parse_wait(tail_text, base_wait, margin, jitter):
 # ----------------------------------------------------------------------------
 # 目标发现
 # ----------------------------------------------------------------------------
+def find_cli_devin_pids():
+    """自动识别『正在运行 Devin CLI 的终端』的 pid：
+    - 只保留可执行文件为 CLI 二进制（…\\windsurf\\devin\\bin\\devin.exe）的进程；
+      Devin Desktop 是 …\\Programs\\Devin\\Devin.exe，路径不同 → 自动排除。
+    - 排除命令行含 `acp` 的进程（Devin Desktop 用的 ACP 代理）。
+    优先用 WMI 取“路径 + 命令行”；失败则回退到按进程名枚举（无控制台的会在读屏阶段被跳过）。"""
+    ps = (
+        "Get-CimInstance Win32_Process -Filter \"Name='devin.exe'\" | "
+        "Where-Object { $_.ExecutablePath -like '*\\windsurf\\devin\\bin\\devin.exe' "
+        "-and $_.CommandLine -notmatch '(^|\\s)acp(\\s|$)' } | "
+        "Select-Object -ExpandProperty ProcessId"
+    )
+    try:
+        out = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps],
+            capture_output=True, text=True, timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        pids = [int(x) for x in (out.stdout or "").split() if x.strip().isdigit()]
+        if pids:
+            return list(dict.fromkeys(pids))
+    except Exception:
+        pass
+    # 回退：按进程名枚举（Desktop 无控制台，会在读屏阶段被自动跳过）
+    return find_pids("devin.exe") or find_pids("devin")
+
+
 def discover_targets(explicit_pids):
     if explicit_pids:
         return list(dict.fromkeys(explicit_pids))
-    pids = find_pids("devin.exe")
-    if not pids:
-        pids = find_pids("devin")
-    return pids
+    return find_cli_devin_pids()
 
 
 # ----------------------------------------------------------------------------
@@ -353,9 +377,9 @@ def discover_targets(explicit_pids):
 def do_list(explicit_pids, lines):
     pids = discover_targets(explicit_pids)
     if not pids:
-        print("没找到任何 devin 进程。")
+        print("没找到运行 Devin CLI 的终端。")
         return 1
-    print(f"发现 {len(pids)} 个 devin 进程：{pids}\n")
+    print(f"发现 {len(pids)} 个 Devin CLI 终端进程：{pids}\n")
     for pid in pids:
         print("=" * 70)
         print(f"PID {pid}")
@@ -443,14 +467,20 @@ def sleep_countdown(seconds):
 
 
 def run_watch(args):
-    pids = discover_targets(args.pid)
-    if not pids:
-        print("没找到任何 devin 进程。请先在你的终端里跑起 devin，或用 --pid 指定。")
+    fixed_pids = list(dict.fromkeys(args.pid)) if args.pid else None
+    pids = fixed_pids if fixed_pids else discover_targets(None)
+    if fixed_pids is not None and not fixed_pids:
+        print("--pid 为空。")
         return 1
     print("=" * 70)
     print(f"Devin 终端看门狗（绑定现有终端）  v{VERSION}")
     print("=" * 70)
-    print(f"目标 PID : {pids}")
+    if fixed_pids is None:
+        print("目标     : 自动识别 Devin CLI 终端（每轮刷新；已排除 Devin Desktop）")
+        if not pids:
+            print("           （当前暂未发现，持续等待……）")
+    else:
+        print(f"目标 PID : {fixed_pids}")
     print(f"轮询间隔 : {args.interval:.0f}s   扫描行数: {args.lines}")
     print(f"限流等待 : 基准 {args.wait:.0f}s（解析到 reset 时间则用之）")
     print(f"续跑文本 : {args.continue_text!r} + 回车")
@@ -462,6 +492,8 @@ def run_watch(args):
     seen_screens = {}  # screen-hash -> (pid, time)  同一屏只处理一次
 
     while True:
+        if fixed_pids is None:
+            pids = discover_targets(None)   # 每轮重新识别：适应终端重启/新开
         now = time.time()
         for pid in list(pids):
             screen = read_console(pid, args.lines)

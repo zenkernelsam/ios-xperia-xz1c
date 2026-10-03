@@ -1,113 +1,19 @@
-diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-4-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-4-to-devin.md
-new file mode 100644
-index 0000000000000000000000000000000000000000..e59e49552f24a8b709b84250b107fcfa717e2c75
---- /dev/null
-+++ b/ShadowRocket/ShadowCore-Windows/_relay/round-4-to-devin.md
-@@ -0,0 +1,7 @@
-+# 第 4 轮审计（R048）
-+
-+R048 已批准 DNS 派发保真包（候选 `813411d4896bc7ed9bb4b353452e82d3141a77e5`，指纹 `bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47`）。`cargo fmt --check` 已 exit 0，DNS 定向测试 135 passed / 0 failed / 7 ignored。R046 的 W4 性能发现仍未关闭，继续执行 `DEVIN_TASK.md` 中的 R046-F01..F05；不要声称 PacketTunnel 性能等价。
-+
-+下一次交付仍必须严格执行：停止改源；记录真实命令和 exit code；运行 `python coordination/handoff.py ready`；设置 `status: READY_FOR_REVIEW`、当前 candidate_head/fingerprint、`feedback_seen: R048`；确认 `probe.py` 输出 `candidate_matches: true`；最终回复最后一行精确为 `(handover to codex now)`。仅 prose 总结、WORKING/REVISING/UNSET 或旧 fingerprint 均不算交付。
-+
-+(handover to codex now)
-diff --git a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-index 9623fd3dba2b8256eff814d4ddcb582ae50726c6..e455136fe6f791c14a54fec7aeb714ae87e28c2b 100644
---- a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-+++ b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-@@ -119,6 +119,14 @@ Last updated: R046, 2026-10-03. Current reviewed HEAD: `df5d0798795fcc6061ff26ea
- 
- Last updated: R047, 2026-10-03. Current reviewed HEAD: `be17f4ca4c7d29209a4683f32a20975ac4d53197`. Current source fingerprint: `18e053d7e53f2c2e0c9e0626e74d59fd08187c158d22708c1773429d369ec0e2`.
- 
-+## R048 checkpoint (2026-10-03)
-+
-+- Candidate reviewed: `813411d4896bc7ed9bb4b353452e82d3141a77e5`; Windows fingerprint `bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47`; `candidate_matches=true` before and after review.
-+- DevinWatchdog PID `23656` was read first and matched the DNS delivery. `cargo fmt --check` passed; DNS tests were 135 passed / 0 failed / 7 ignored.
-+- R048 decision: `APPROVED_WITH_LIMITS` for DNS dispatch fidelity. R046 W4/performance findings remain open.
-+
-+Last updated: R048, 2026-10-03. Current reviewed HEAD: `813411d4896bc7ed9bb4b353452e82d3141a77e5`. Current source fingerprint: `bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47`.
-+
- 
- 
- 
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-index 367165a6b65ff69e9ca8be7c9025f6a849241432..c744de7b8cd0e775321ae89ecb9442547aa8506b 100644
+index c744de7b8cd0e775321ae89ecb9442547aa8506b..d96fd31fcdace5b81f79f33a3c9fa127d511660a 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-@@ -2,9 +2,9 @@
+@@ -1,10 +1,10 @@
+ # Devin 交付状态
  
- status: READY_FOR_REVIEW
+-status: READY_FOR_REVIEW
++status: REVISING
  iteration: W4-001
--candidate_head: be17f4ca4c7d29209a4683f32a20975ac4d53197
--candidate_fingerprint: 18e053d7e53f2c2e0c9e0626e74d59fd08187c158d22708c1773429d369ec0e2
--feedback_seen: R046
-+candidate_head: 813411d4896bc7ed9bb4b353452e82d3141a77e5
-+candidate_fingerprint: bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47
-+feedback_seen: R047
+-candidate_head: 813411d4896bc7ed9bb4b353452e82d3141a77e5
+-candidate_fingerprint: bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47
+-feedback_seen: R047
++candidate_head: UNSET
++candidate_fingerprint: UNSET
++feedback_seen: R048
  updated_at: 2026-10-03
  
  ## R045 round-1 findings — 全部落地(commit `d6959561`)
-@@ -3509,3 +3509,11 @@ resolver timeout widened 150→500ms against parallel-load flakes.
- Tests: dns_tunnel 135/135 (7 ignored). Full suite 1615 pass / 2 fail
- (both dns stub recv-timeouts under parallel load, pass isolated — the
- widened timeout addresses this class) / 191 ignored.
-+
-+## R047-F01 fmt gate — closed (HEAD 813411d4 / fp bb1c6fa9)
-+
-+`cargo fmt --manifest-path ./core/Cargo.toml` collapsed the
-+`Some(list) if !list.is_empty()` match arm (3 lines → 1); verify command
-+`cargo fmt --manifest-path ./core/Cargo.toml -- --check` → real exit 0.
-+DNS semantics unchanged (format-only diff). All R047 dispatch evidence
-+stands; PacketTunnel perf equivalence remains UNVERIFIED.
-diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 4ecf423a2a29050c7625001a8d1ec1d33a147a1d..6743ccb92972d9dd636b65c92de43684e2d5bff8 100644
---- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-+++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -1730,3 +1730,32 @@ R046 W4 findings remain open separately. No PacketTunnel performance parity, foo
- 
- Fix R047-F01 only, then deliver with the mandatory READY_FOR_REVIEW handshake and final `(handover to codex now)` sentinel. Codex will re-probe and close this bounded DNS review if formatting and identity are clean.
- 
-+## R048 — DNS dispatch fidelity package approved with limits
-+
-+review_id: R048
-+task_id: DNS-dispatch-fidelity-A53-and-format-close
-+decision: APPROVED_WITH_LIMITS
-+reviewed_branch: main
-+reviewed_head: 813411d4896bc7ed9bb4b353452e82d3141a77e5
-+candidate_head: 813411d4896bc7ed9bb4b353452e82d3141a77e5
-+reviewed_fingerprint: bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47
-+candidate_fingerprint: bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47
-+reviewed_state: READY_FOR_REVIEW; fingerprint matched before and after review
-+
-+### Evidence
-+
-+- DevinWatchdog screen was read first from PID `23656` (`ShadowCore-Continue-in-CLI`); it reported `candidate_matches: true`, `READY_FOR_REVIEW`, and the DNS change as formatting-only after R047.
-+- `cargo fmt --manifest-path .\core\Cargo.toml -- --check`: exit 0.
-+- `cargo test --quiet --manifest-path .\core\Cargo.toml --bin shadowcore dns_tunnel::tests:: -- --test-threads=1`: 135 passed, 0 failed, 7 ignored, exit 0.
-+- The reviewed diff from `be17f4ca` to `813411d4` is only the rustfmt collapse of the nonempty-list match arm in `core/src/dns_tunnel.rs`; no DNS behavior changed after R047.
-+- The DNS semantic scope is bounded by R047's IDA/raw and regression evidence: count-zero/nil dispatch, mDNS scope, `dns-direct-system` bit gates, type-0 system filtering, and empty completion.
-+
-+### Limits
-+
-+- The raw corpus search still did not locate the exact `0x1000e30e4` text anchor reported by Devin; the surrounding DNS anchors were found. This is an evidence-location limit, not a failed behavior test.
-+- This approval covers the DNS package only. R046 W4 stale benchmark identity/CSV schema/hard-timeout/Hy2-TUIC wire-reset/full-suite findings remain open. PacketTunnel performance parity, small footprint, and release readiness remain unproven.
-+
-+### Next action
-+
-+Advance the active work package only after the outstanding R046 W4 findings are addressed. Devin must keep using the READY_FOR_REVIEW handshake and final `(handover to codex now)` sentinel.
-+
-diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index 815d8b2f8fe3f8b4d50ed0401bd01726ec583e4c..56e879c1d882be50b3b07608db189ec1bd5e82cc 100644
---- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-+++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -23,6 +23,10 @@ Candidate `be17f4ca4c7d29209a4683f32a20975ac4d53197` was reviewed after reading
- 
- The DNS dispatch changes have bounded semantic support from the PacketTunnel anchors listed by Devin and the code review: count-zero/nil dispatch, mDNS flag scope, `dns-direct-system` option gating, type-0 system filtering, and empty completion are covered by 135 focused passing tests. The full local suite also passed 1617 tests with 0 failures and 191 ignored. However `cargo fmt -- --check` exits 1 on a one-line match-arm layout in `dns_tunnel.rs`; the candidate must be reformatted and re-delivered before this DNS package can be closed. One reported raw anchor (`1000e30e4`) was not found by the read-only corpus search and remains an evidence-location limit. R046 W4/performance findings remain open.
- 
-+## R048 current audit checkpoint (2026-10-03)
-+
-+Candidate `813411d4896bc7ed9bb4b353452e82d3141a77e5` at fingerprint `bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47` closes R047-F01. The diff is formatting-only; project-local fmt passes and the DNS focused suite is 135/0/7. R048 approves the DNS dispatch fidelity package with limits. The missing exact raw anchor `0x1000e30e4` remains an evidence-location limitation, and all R046 W4/performance findings remain open.
-+
- ## Performance evidence backlog (updated 2026-10-02)
- 
- The following late commits now have bounded source/IDA evidence notes, but none is a formal acceptance review because Devin's candidate metadata is still the R011-era delivery:
