@@ -1,5 +1,60 @@
 # Devin 交付状态
 
+## R057 — server 侧线级证据:Initial+Handshake 解密与 server TP 提取
+
+R057 批准加密多 datagram CRYPTO 与 DCID 重推导,保留的限制是"peer
+侧包序、Handshake 解密不覆盖"。本轮全内存驱动真实 quinn-proto
+client↔server 握手,捕获双向原始 datagram 并解码 server 飞行
+(commit `14442d89`,Codex checkpoint 吸收):
+
+- `dgram_crypto(dgram, odcid, server_dir, hs)` —— `initial_crypto`
+  泛化:server Initial 用 `server_initial_secrets(odcid)`(`server in`
+  标签 + 客户端原始 DCID);Handshake 包(`ptype==2`)用 keylog 流量
+  secret 派生的 `packet_keys`;0-RTT 仍按 Length 跳过;分片按
+  `(ptype, offset)` 打标(两条独立 offset 空间)。
+- `frame_end` —— RFC 9000 §19 全部帧类型的长度跳过器。实证必要性:
+  server Initial 明文以 ACK(`0x02`)打头,旧的 PADDING/PING/CRYPTO
+  三臂遍历遇 ACK 即断 → 零分片。含 DATAGRAM(0x30/0x31)。
+- `Keylog`(rustls `KeyLog` trait 收集器)+ `hs_keys` ——
+  `SERVER_HANDSHAKE_TRAFFIC_SECRET` → `quic key/iv/hp`。
+- `ee_transport_params` —— server Handshake crypto 流走到
+  EncryptedExtensions(0x08)→ 扩展 0x39 → quinn 自身
+  `TransportParameters::read(Side::Client)` 解析 server TP。
+- `tls.rs` 新增 `insecure_config_aes128`(`#[cfg(test)]`)—— 关键
+  实证:rustls 默认套件序首为 TLS_AES_256_GCM_SHA384,握手流量
+  secret 的 AEAD/HP/PRF 随之切换,AES-128 计划下解密必败;测试把
+  套件钉在 RFC 9001 的 AES-128-GCM/SHA-256 后 Handshake 解码即通。
+- `wire_server_flight_decodes_initial_and_handshake_tp`:全内存
+  2000 轮泵 → client_dgrams=6 / server_dgrams=8;server Initial
+  CRYPTO 流首字节 = `0x02`(ServerHello);Handshake 流 EE 内
+  `0x39` 扩展解析出 server `transport_config(5)`(TUIC 类)——
+  `initial_max_stream_data_bidi_local: 131072`、`initial_max_data:
+  67108864`、`bidi 100`、`uni 100`、`max_udp_payload_size: 1200`
+  全部 wire 实证命中。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_server_flight -- --nocapture  # 1 passed; 0 failed — EXIT=0
+cargo test wire_                               # 26 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 36 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+                                               # 1623 passed; 0 failed; 191 ignored, 228.25s — EXIT=0
+```
+
+边界保留:Handshake 解码仅实现 AES-128-GCM/SHA-256 包保护(测试
+钉套件,协议三套件通用化解码未做);server Initial 实际只含单片
+CRYPTO(多包重组由合成加密包证明);短包头 1-RTT 不覆盖;quinn
+残留 TP 分歧与 Mach-O 等价性 UNVERIFIED。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: PENDING
+candidate_fingerprint: PENDING
+feedback_seen: R057
+updated_at: 2026-10-04
+
 ## R056 — 加密级多包 CRYPTO 重组 + post-Retry key schedule 闭环
 
 R056 批准 0-RTT 修复但保留两条限制:①"自然多包 CRYPTO 未观察到,
@@ -30,13 +85,6 @@ cargo fmt -- --check             # exit 0
 边界保留:合成 Initial 由同一套密钥推导构造(自洽闭环,非第三方
 抓包);Handshake 解密、peer 侧包序仍不覆盖;quinn 残留 TP 分歧与
 Mach-O 等价性 UNVERIFIED。
-
-status: READY_FOR_REVIEW
-iteration: W4-001
-candidate_head: bd950601503f4e085db22db1bbf8aaa724b1d709
-candidate_fingerprint: e23a6e07e1c68c95fa3f4866d27272e056cf027c602a46b115c7b999d48251cb
-feedback_seen: R056
-updated_at: 2026-10-04
 
 ## R055 — 0-RTT 长包头按 Length 跳过(F01 修复)
 
