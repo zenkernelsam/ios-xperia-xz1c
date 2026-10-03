@@ -1681,6 +1681,99 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         Some(v)
     }
 
+    /// RFC 9001 §5.2 client initial secrets for `dcid` — (key, iv, hp).
+    fn initial_secrets(dcid: &[u8]) -> ([u8; 16], [u8; 12], [u8; 16]) {
+        const SALT: [u8; 20] = [
+            0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8,
+            0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
+        ];
+        let (prk, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(&SALT), dcid);
+        let mut secret = [0u8; 32];
+        expand_label(&prk, b"client in", &mut secret);
+        let mut key = [0u8; 16];
+        let mut iv = [0u8; 12];
+        let mut hp = [0u8; 16];
+        expand_label(&secret, b"quic key", &mut key);
+        expand_label(&secret, b"quic iv", &mut iv);
+        expand_label(&secret, b"quic hp", &mut hp);
+        (key, iv, hp)
+    }
+
+    /// QUIC varint encoder — minimal-length form.
+    fn vint(v: u64) -> Vec<u8> {
+        if v < 0x40 {
+            vec![v as u8]
+        } else if v < 0x4000 {
+            vec![0x40 | (v >> 8) as u8, v as u8]
+        } else if v < 0x4000_0000 {
+            vec![
+                0x80 | (v >> 24) as u8,
+                (v >> 16) as u8,
+                (v >> 8) as u8,
+                v as u8,
+            ]
+        } else {
+            let b = v.to_be_bytes();
+            let mut o = vec![0xc0 | b[0]];
+            o.extend_from_slice(&b[1..]);
+            o
+        }
+    }
+
+    /// A CRYPTO frame carrying `data` at crypto-stream `off`.
+    fn crypto_frame(off: u64, data: &[u8]) -> Vec<u8> {
+        let mut f = vec![0x06];
+        f.extend_from_slice(&vint(off));
+        f.extend_from_slice(&vint(data.len() as u64));
+        f.extend_from_slice(data);
+        f
+    }
+
+    /// Build a real encrypted client Initial — the same RFC 9001 key
+    /// schedule, AEAD and header protection the decoder strips — carrying
+    /// `pt` (frame bytes) under `pn`. Lets tests prove multi-packet paths
+    /// with genuinely separate encrypted packets, not re-sliced plaintext.
+    fn encrypt_initial(dcid: &[u8], scid: &[u8], version: &[u8; 4], pn: u64, pt: &[u8]) -> Vec<u8> {
+        use aes_gcm::aead::{Aead, KeyInit, Payload};
+        use cipher05::BlockCipherEncrypt;
+
+        let (key, iv0, hp) = initial_secrets(dcid);
+        let mut iv = iv0;
+        for k in 0..8 {
+            iv[4 + k] ^= (pn >> (8 * (7 - k))) as u8;
+        }
+        // Unprotected long header: 0xc3 = Initial + 4-byte pn.
+        let mut hdr = vec![0xc3u8];
+        hdr.extend_from_slice(version);
+        hdr.push(dcid.len() as u8);
+        hdr.extend_from_slice(dcid);
+        hdr.push(scid.len() as u8);
+        hdr.extend_from_slice(scid);
+        hdr.push(0); // token length
+        let ct_len = 4 + pt.len() + 16; // pn + plaintext + tag
+        hdr.extend_from_slice(&vint(ct_len as u64));
+        let pn_bytes = (pn as u32).to_be_bytes().to_vec();
+        let mut aad = hdr.clone();
+        aad.extend_from_slice(&pn_bytes);
+        let ct = aes_gcm::Aes128Gcm::new_from_slice(&key)
+            .unwrap()
+            .encrypt(&aes_gcm::Nonce::from(iv), Payload { msg: pt, aad: &aad })
+            .unwrap();
+        // Header protection — 4-byte pn, so the sample is ct[0..16].
+        let mut block = cipher05::Block::<aes::Aes128>::default();
+        block.copy_from_slice(&ct[..16]);
+        aes::Aes128::new((&hp[..]).try_into().unwrap()).encrypt_block(&mut block);
+        let mut dgram = hdr;
+        dgram[0] ^= block[0] & 0x0f;
+        let mut pnm = pn_bytes;
+        for k in 0..4 {
+            pnm[k] ^= block[1 + k];
+        }
+        dgram.extend_from_slice(&pnm);
+        dgram.extend_from_slice(&ct);
+        dgram
+    }
+
     /// Every CRYPTO fragment carried by every Initial packet inside `dgram`,
     /// keyed by crypto-stream offset. Coalesced long-header packets are
     /// walked via their Length fields; undecryptable packet types (Handshake
@@ -1731,20 +1824,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     // RFC 9001 initial secrets — first Initial's DCID keys
                     // the salt; every Initial in this flight shares it.
                     if secrets.is_none() {
-                        const SALT: [u8; 20] = [
-                            0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6,
-                            0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
-                        ];
-                        let (prk, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(&SALT), &dcid);
-                        let mut secret = [0u8; 32];
-                        expand_label(&prk, b"client in", &mut secret);
-                        let mut key = [0u8; 16];
-                        let mut iv = [0u8; 12];
-                        let mut hp = [0u8; 16];
-                        expand_label(&secret, b"quic key", &mut key);
-                        expand_label(&secret, b"quic iv", &mut iv);
-                        expand_label(&secret, b"quic hp", &mut hp);
-                        secrets = Some((key, iv, hp));
+                        secrets = Some(initial_secrets(&dcid));
                     }
                     let (key, mut iv, hp) = secrets.unwrap();
 
@@ -2134,5 +2214,83 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         overrun[li] = 0x40 | 0x3f; // claim ~16 KiB
         overrun[li + 1] = 0xff;
         let _ = initial_crypto(&overrun);
+    }
+
+    /// Multi-packet CRYPTO reassembly proven on genuinely separate
+    /// encrypted Initials — not re-sliced plaintext. The real captured
+    /// crypto stream is split mid-ClientHello, each half sealed in its own
+    /// Initial (its own pn, its own AEAD tag, its own header-protection
+    /// mask), and the second datagram is fed first. A third arm re-keys
+    /// the second Initial under a different DCID — the post-Retry shape,
+    /// where the client reissues its Initial with the server's SCID —
+    /// proving secrets re-derive per datagram.
+    #[test]
+    fn wire_tp_reassembles_across_separately_encrypted_initials() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let remote = sock.local_addr().unwrap();
+        let mut tls = crate::tls::insecure_config();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let _q = Quic::new_mtu(
+            remote,
+            "quic.test",
+            Arc::new(tls),
+            transport_config_h3(30, ""),
+            1200,
+        )
+        .unwrap();
+        let mut buf = [0u8; 4096];
+        let n = sock.recv(&mut buf).expect("initial datagram");
+        let real = &buf[..n];
+        let full = reassemble(&initial_crypto(real));
+        let baseline = format!("{:?}", tp_from_crypto(&full).expect("baseline"));
+        let version: [u8; 4] = real[1..5].try_into().unwrap();
+        let dcil = real[5] as usize;
+        let scil = real[6 + dcil] as usize;
+        let scid = &real[7 + dcil..7 + dcil + scil];
+
+        // Split mid-ClientHello into two CRYPTO fragments, each sealed in
+        // its own encrypted Initial under a fresh DCID — the shape a
+        // Retry-reissued flight produces.
+        let mid = full.len() / 2;
+        let new_dcid = [0x5au8; 8];
+        let d1 = encrypt_initial(&new_dcid, scid, &version, 0, &crypto_frame(0, &full[..mid]));
+        let d2 = encrypt_initial(
+            &new_dcid,
+            scid,
+            &version,
+            1,
+            &crypto_frame(mid as u64, &full[mid..]),
+        );
+
+        // Second packet arrives first — out-of-order across datagrams.
+        let mut frags = initial_crypto(&d2);
+        frags.extend(initial_crypto(&d1));
+        assert_eq!(
+            format!(
+                "{:?}",
+                tp_from_crypto(&reassemble(&frags)).expect("two-packet")
+            ),
+            baseline,
+        );
+
+        // Each fragment alone is an incomplete stream — no partial decode.
+        assert!(tp_from_crypto(&reassemble(&initial_crypto(&d2))).is_none());
+        // First fragment alone does decode (its CH head is complete enough
+        // that the TP extension may already be present) — no assertion on
+        // completeness, only that parsing never corrupts.
+        let _ = tp_from_crypto(&reassemble(&initial_crypto(&d1)));
+
+        // Post-Retry: a second flight under yet another DCID still decodes
+        // because secrets derive from each datagram's own DCID.
+        let retry_dcid = [0x9cu8; 8];
+        let d3 = encrypt_initial(&retry_dcid, scid, &version, 0, &crypto_frame(0, &full));
+        assert_eq!(
+            format!(
+                "{:?}",
+                tp_from_crypto(&reassemble(&initial_crypto(&d3))).expect("post-retry")
+            ),
+            baseline,
+        );
     }
 }
