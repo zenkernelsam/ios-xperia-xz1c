@@ -1809,14 +1809,16 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     }
                     pos = end;
                 }
-                2 => {
-                    // Handshake long-header: skip via its Length field.
+                1 | 2 => {
+                    // 0-RTT and Handshake long-headers both carry a Length
+                    // field — skip by it so a coalesced Initial after them
+                    // still decodes. Only Retry/VN lack Length.
                     let Some(plen) = varint(dgram, &mut i) else {
                         break;
                     };
                     pos = i + plen as usize;
                 }
-                _ => break, // 0-RTT runs to datagram end; Retry has no Length
+                _ => break, // Retry has no Length
             }
         }
         out
@@ -2050,5 +2052,87 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         // head yields no decode, never a corrupt parse.
         let gapped = [(4u64, full[4..].to_vec())];
         assert!(tp_from_crypto(&reassemble(&gapped)).is_none());
+    }
+
+    /// A coalesced 0-RTT long-header must be skipped by its Length field so
+    /// an Initial after it still decodes — and any truncation must return
+    /// cleanly, never panic.
+    #[test]
+    fn wire_tp_decode_survives_coalesced_0rtt_and_truncation() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let remote = sock.local_addr().unwrap();
+        let mut tls = crate::tls::insecure_config();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let _q = Quic::new_mtu(
+            remote,
+            "quic.test",
+            Arc::new(tls),
+            transport_config_h3(30, ""),
+            1200,
+        )
+        .unwrap();
+        let mut buf = [0u8; 4096];
+        let n = sock.recv(&mut buf).expect("initial datagram");
+        let real = &buf[..n];
+        let baseline = format!(
+            "{:?}",
+            initial_transport_params(real).expect("baseline decode")
+        );
+
+        // Reuse the real Initial's version + CIDs for a synthetic 0-RTT
+        // packet: [0xd0][ver(4)][dcil][dcid][scil][scid][varint len][payload].
+        let version = &real[1..5];
+        let dcil = real[5] as usize;
+        let dcid = &real[6..6 + dcil];
+        let scil = real[6 + dcil] as usize;
+        let scid = &real[7 + dcil..7 + dcil + scil];
+        let mut zrtt = Vec::new();
+        zrtt.push(0xd0); // long header, ptype 1 (0-RTT)
+        zrtt.extend_from_slice(version);
+        zrtt.push(dcil as u8);
+        zrtt.extend_from_slice(dcid);
+        zrtt.push(scil as u8);
+        zrtt.extend_from_slice(scid);
+        let plen = 4 + 100usize; // 4-byte pn + 100 payload bytes
+        zrtt.push(0x40 | ((plen >> 8) & 0x3f) as u8); // 2-byte varint Length
+        zrtt.push((plen & 0xff) as u8);
+        zrtt.resize(zrtt.len() + plen, 0);
+
+        // 0-RTT coalesced BEFORE the Initial — the Length skip must land on it.
+        let mut first = zrtt.clone();
+        first.extend_from_slice(real);
+        assert_eq!(
+            format!(
+                "{:?}",
+                initial_transport_params(&first).expect("0rtt-first decode")
+            ),
+            baseline,
+        );
+
+        // 0-RTT after the Initial — still terminates cleanly.
+        let mut last = real.to_vec();
+        last.extend_from_slice(&zrtt);
+        assert_eq!(
+            format!(
+                "{:?}",
+                initial_transport_params(&last).expect("0rtt-last decode")
+            ),
+            baseline,
+        );
+
+        // Every truncation of the coalesced datagram must return without
+        // panic — inside a varint, inside header-protection sample range,
+        // or mid-payload.
+        for cut in [1usize, 6, 10, 30, first.len() / 2, first.len() - 1] {
+            let _ = initial_crypto(&first[..cut.min(first.len())]);
+        }
+
+        // A declared Length that overruns the datagram must not panic.
+        let mut overrun = zrtt.clone();
+        let li = 1 + 4 + 1 + dcil + 1 + scil; // offset of the Length varint
+        overrun[li] = 0x40 | 0x3f; // claim ~16 KiB
+        overrun[li + 1] = 0xff;
+        let _ = initial_crypto(&overrun);
     }
 }
