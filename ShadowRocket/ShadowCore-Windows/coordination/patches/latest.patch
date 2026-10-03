@@ -1,25 +1,48 @@
-diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-2-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-2-to-devin.md
-new file mode 100644
-index 0000000000000000000000000000000000000000..59cfe37380edf1049c41a77ede705ef50b4b250a
---- /dev/null
-+++ b/ShadowRocket/ShadowCore-Windows/_relay/round-2-to-devin.md
-@@ -0,0 +1,19 @@
-+# 第 2 轮审计（R046 修复任务）
-+
-+## 背景
-+
-+R046 已复核候选 `df5d0798795fcc6061ff26eaacf4cbeb010987b1`，指纹为 `8940272f10c429e22f851fd02d98bace5c22d66830d4fba093fde9a00c559378`。定向 kill/QUIC/Hy2/TUIC 测试通过，但 W4 仍不能验收。
-+
-+## 必须修复
-+
-+- [高] **R046-F01：最终候选的 W4 原始数据过期。** 当前完整 JSONL/CSV header 绑定的是 `d6959561`、`673597bf` 或更早 fingerprint，没有一份绑定 `df5d0798` / `8940272f…`。请在最终候选稳定后重新运行完整 direct/SOCKS5/SS 两 cipher/Trojan/Hy2/竞品矩阵；每个 JSONL 和 CSV header 必须记录精确 40-hex HEAD 与 source fingerprint。
-+- [高] **R046-F02：CSV 证据不完整。** 当前 CSV 只有 `cell,run,mbps,ttfb_ms,concurrency,dir,status`。扩展为包含 raw sample、CPU seconds/GiB、steady/peak RSS、handles、connections、worker cleanup/exit、peer exit 等字段，并验证 CSV 与 JSONL 的 cell/run 数一致。
-+- [高] **R046-F03：cell watchdog 仍不是真正硬超时。** `TcpStream::connect` 在 `Cancel::watch` 前执行且无 deadline；timeout 后可能留下 worker/peer，当前 matrix 还会继续下一 cell。让 connect、peer startup 和 flow 都可取消/有 deadline；清理时关闭 client/proxy/origin/peer，join 或明确隔离 worker；如果 cleanup 为 leaked，停止 suite，不得进入下一 cell。
-+- [中] **R046-F04：Hy2/TUIC wire RESET 缺少 peer 证据。** 为 Hy2 和 TUIC 增加 peer-observed RESET 测试，传播 `stream_reset` 失败；没有成功排队 wire abort 时不得返回 `Ok(())`。
-+- [中] **R046-F05：最终候选没有完整测试结果。** 在精确 fingerprint `8940272f…` 的候选上运行完整项目测试，记录 passed/failed/ignored 和真实 exit code；并隔离复跑并行 flake。
-+
-+## 交付要求
-+
-+只修改 `ShadowCore-Windows`，不要修改 `ShadowCore-Legacy` 或 `analysis`。保留 PacketTunnel Mach-O unavailable 的明确限制，不声称已达到 PacketTunnel 性能等价。更新 `DEVIN_STATUS.md`，运行项目本地工具链和 `handoff.py ready`，保持 candidate HEAD/fingerprint 稳定。完成后回复最后一行：
-+
-+(handover to codex now)
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
+index 19e9ca977c749f1452e867a1260b0b4a96f6585a..ad77235683a2230f69ecf2bafada1d9f89d31fd8 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
++++ b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
+@@ -1,10 +1,10 @@
+ # Devin 交付状态
+ 
+-status: READY_FOR_REVIEW
++status: REVISING
+ iteration: W4-001
+-candidate_head: df5d0798795fcc6061ff26eaacf4cbeb010987b1
+-candidate_fingerprint: 8940272f10c429e22f851fd02d98bace5c22d66830d4fba093fde9a00c559378
+-feedback_seen: R045
++candidate_head: UNSET
++candidate_fingerprint: UNSET
++feedback_seen: R046
+ updated_at: 2026-10-03
+ 
+ ## R045 round-1 findings — 全部落地(commit `d6959561`)
+diff --git a/ShadowRocket/ShadowCore-Windows/core/src/bench.rs b/ShadowRocket/ShadowCore-Windows/core/src/bench.rs
+index 0279e6eb72897aaab2c15f1e33f2fe6347635e05..9376c3109d99c625a9a869035380bbf649235aa0 100644
+--- a/ShadowRocket/ShadowCore-Windows/core/src/bench.rs
++++ b/ShadowRocket/ShadowCore-Windows/core/src/bench.rs
+@@ -1186,11 +1186,20 @@ handles_delta,worker_exit,cleanup,status,reason,head,fingerprint,suite,stamp";
+ 
+     /// Peer exit accounting: record a spawned child's status at arm end —
+     /// `running` (still alive), an exit code, or `killed` after cleanup.
++    /// Terminate the peer and record the real exit status — a peer left
++    /// running would contaminate the next suite's ports and CPU numbers.
+     fn peer_exit(tag: &str, child: &mut std::process::Child) {
+-        let st = match child.try_wait() {
+-            Ok(Some(s)) => format!("{}", s.code().unwrap_or(-1)),
+-            Ok(None) => "running".into(),
+-            Err(e) => format!("error:{e}"),
++        let _ = child.kill();
++        let deadline = Instant::now() + Duration::from_secs(10);
++        let st = loop {
++            match child.try_wait() {
++                Ok(Some(s)) => break format!("exit:{}", s.code().unwrap_or(-1)),
++                Ok(None) if Instant::now() < deadline => {
++                    std::thread::sleep(Duration::from_millis(50))
++                }
++                Ok(None) => break "unkillable".to_string(),
++                Err(e) => break format!("error:{e}"),
++            }
+         };
+         jlog(serde_json::json!({
+             "kind": "peer-exit", "peer": tag, "state": st,

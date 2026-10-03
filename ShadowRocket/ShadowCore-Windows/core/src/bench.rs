@@ -1184,13 +1184,20 @@ handles_delta,worker_exit,cleanup,status,reason,head,fingerprint,suite,stamp";
         v
     }
 
-    /// Peer exit accounting: record a spawned child's status at arm end —
-    /// `running` (still alive), an exit code, or `killed` after cleanup.
+    /// Terminate the peer and record the real exit status — a peer left
+    /// running would contaminate the next suite's ports and CPU numbers.
     fn peer_exit(tag: &str, child: &mut std::process::Child) {
-        let st = match child.try_wait() {
-            Ok(Some(s)) => format!("{}", s.code().unwrap_or(-1)),
-            Ok(None) => "running".into(),
-            Err(e) => format!("error:{e}"),
+        let _ = child.kill();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let st = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break format!("exit:{}", s.code().unwrap_or(-1)),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50))
+                }
+                Ok(None) => break "unkillable".to_string(),
+                Err(e) => break format!("error:{e}"),
+            }
         };
         jlog(serde_json::json!({
             "kind": "peer-exit", "peer": tag, "state": st,
