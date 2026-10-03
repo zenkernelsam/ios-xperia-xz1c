@@ -2,10 +2,65 @@
 
 status: READY_FOR_REVIEW
 iteration: W4-001
-candidate_head: a59710cf519aa01760b9ea0ded2b52300134ec6f
-candidate_fingerprint: b011faa9027b4ba016bef95b27ec741a122161e72474ed625f3d1c3e44d9edc7
-feedback_seen: R050
+candidate_head: 130fa8e550aa5d3589a1f7817367e609ad9fcd72
+candidate_fingerprint: e4852f6be7e2352259f5107ce92b700e8143e031d9856312c1428e84a94127a3
+feedback_seen: R051
 updated_at: 2026-10-04
+
+## R051 — QUIC transport 参数全类对齐(IDA 分包参数块取证)
+
+R050 批准附 QUIC 参数限制。本轮逐 session 反汇编参数写入块,发现二进制
+存在**四个不同参数类**(此前全部按 TUIC 类实现 —— hysteria 类上轮已拆)。
+
+**IDA 证据**(STP/STUR 参数块 + xmmword 常量解码):
+
+| session | stream_data×3 | initial_max_data | bidi/uni | 依据 |
+|---|---|---|---|---|
+| DLWHysteriaSession 0x10019c038 | 8MiB | 20MiB | 1024/100 | 上轮已拆 `transport_config_hysteria` |
+| DLWTUICSession 0x1000958bc | 128KiB | 1MiB(上限 64MiB autotune) | 100/100 | `xmmword_10055F140/F150` |
+| **DLWQuicSocket 0x10003cfe8** | 128KiB | 128KiB | **128/0** | `DUP V0.2D` 4×0x20000 + `{0x80,0}` |
+| **DLWDoq/HTTP3/XHTTP3** | 128KiB | 128KiB | **1024/20** | `xmmword_10055F0E0`=`{0x400,0x14}` |
+
+(后两者即 `setupQuic` 类:0x1001cacf4 / 0x100055468 / 0x1001c4d20 共享常量)
+
+**新分歧修复**:
+
+1. `transport_config_h3` — HTTP3/XHTTP3 从 TUIC 类改 DoQ 类:conn 64MiB→
+   128KiB、bidi 100→1024、uni 100→20(http3.rs:871、xhttp3.rs:658/2216)。
+   doq.rs 原有配置本就匹配,未动。
+2. `transport_config_quicsocket` — snell/vmess `obfs=quic`(DLWQuicSocket):
+   conn 64MiB→128KiB、bidi 100→128、**uni 100→0**(单流 socket)、
+   **DATAGRAM 不 advertise**(`dgram_rwnd=0` → `max_datagram_frame_size`
+   TP 不发出)。
+3. **endpoint `max_udp_payload_size`** — 此前 `EndpointConfig::default()`
+   advertise **1472**;二进制写 session mtu(1200 系/hy2 1252|1232|1244|1224)。
+   `Quic::build` 现在 `ep_cfg.max_udp_payload_size(mtu)`;`new_mtu`/
+   `new_obfs_mtu` 变体供 hysteria 传 session mtu,其余默认 1200。
+4. TUIC 类保持 128KiB stream + 64MiB conn(二进制 1MiB 初始 + autotune 至
+   64MiB;quinn 固定窗口,取稳态语义 —— 代码注释已记此取舍)。
+
+**不可配置残留分歧**(quinn 硬编码,无 API):`active_connection_id_limit`
+quinn 5(`CidQueue::LEN`)vs 二进制 4;`min_ack_delay` 扩展 TP 恒发
+(ngtcp2 不发);`write_order`/grease 槽。已写入 `transport_config_hysteria`
+文档。DLWMasqueSocket 无 ngtcp2(Apple NWConnection QUIC),参数不可考,
+masque 保留通用类。
+
+**验证**(全真实 exit 0):
+
+- `cargo test` 全套件:**1618 passed / 0 failed / 191 ignored**,52.40s
+- 定向:hysteria 18(+`hysteria_transport_params_match_the_binary` 新断言
+  四类参数)/ quic 31 / tuic 9 / doq 15 / xhttp3 21 / snell 38 / vmess 49 /
+  masque 20 / http3 41 —— 全绿
+- release 11.22 MiB(11,765,248 B,gnullvm+libunwind 静态)
+- 矩阵 `b0-1791047774-41948`(head `041bdf0c` + fp `d6c240af` —— 绑定的是
+  checkpoint 时刻源;最终提交 `130fa8e5` 仅 fmt delta):trojan c8 ~770-790;
+  hy2 up/c8 52.0/cpu 734.8 sGiB(该指标跨 run 噪声大 600-803);
+  hy2 c1 28.5/29.1 —— 参数对齐为线级 fidelity 项,loopback 吞吐不受影响
+  (非流控受限);c1 CPU 无回退(57-62 vs 上轮 61)
+
+**诚实边界**:四类 TP 值经 quinn 公开 setter 无法回读 wire 字节,
+`peer_params` 为 crate 私有 —— 断言走 `TransportConfig` Debug 通道 +
+IDA 常量对照,非字节级抓包验证。Mach-O 等价性仍 UNVERIFIED。
 
 ## R050 — Hy2 QUIC session-pump 事件驱动化(H1 热点优化包)
 

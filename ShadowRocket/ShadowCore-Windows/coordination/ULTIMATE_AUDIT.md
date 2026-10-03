@@ -43,6 +43,10 @@ These are evidence approvals, not equivalence claims. PacketTunnel Mach-O remain
 
 Candidate `a59710cf519aa01760b9ea0ded2b52300134ec6f` at fingerprint `b011faa9027b4ba016bef95b27ec741a122161e72474ed625f3d1c3e44d9edc7` was reviewed after reading the correct DevinWatchdog screen. R051 approves the Hy2 QUIC pump optimization with limits: Hy2 up/c8 CPU fell about 24% and peak RSS about 15% with stable throughput, while c1 CPU/GiB regressed 40–60%. Full suite, 16 MiB bulk upload and kill/wire-reset evidence are recorded as passing. PacketTunnel QUIC transport parameters still differ and require a later fidelity package; no equivalence or completion claim is made.
 
+## R052 current audit checkpoint (2026-10-04)
+
+Candidate `130fa8e550aa5d3589a1f7817367e609ad9fcd72` at fingerprint `e4852f6be7e2352259f5107ce92b700e8143e031d9856312c1428e84a94127a3` was reviewed after the correct DevinWatchdog screen. The four QUIC transport classes are supported by IDA/raw anchors and targeted tests, but the supplied matrix `b0-1791047774-41948` is bound to older fingerprint `d6c240af…` while source changes in `quic.rs`/`hysteria.rs` occurred afterward. R052 therefore requests a final-candidate matrix rerun; no new performance-equivalence claim is accepted.
+
 ## Performance evidence backlog (updated 2026-10-02)
 
 The following late commits now have bounded source/IDA evidence notes, but none is a formal acceptance review because Devin's candidate metadata is still the R011-era delivery:

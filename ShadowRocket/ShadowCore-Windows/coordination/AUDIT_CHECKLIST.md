@@ -151,6 +151,14 @@ Last updated: R050, 2026-10-03. Current reviewed HEAD: `9834ee31e80581909469f9a3
 
 Last updated: R051, 2026-10-03. Current reviewed HEAD: `a59710cf519aa01760b9ea0ded2b52300134ec6f`. Current source fingerprint: `b011faa9027b4ba016bef95b27ec741a122161e72474ed625f3d1c3e44d9edc7`.
 
+## R052 checkpoint (2026-10-04)
+
+- Candidate reviewed: `130fa8e550aa5d3589a1f7817367e609ad9fcd72`; fingerprint `e4852f6be7e2352259f5107ce92b700e8143e031d9856312c1428e84a94127a3`; candidate matched before and after review.
+- DevinWatchdog PID `23656` was read first. QUIC class anchors were found in the read-only corpus; format and targeted tests passed.
+- R052 decision: `CHANGES_REQUESTED` for R052-F01: the matrix header fingerprint `d6c240af…` predates source changes in `quic.rs`/`hysteria.rs` on the reviewed candidate. Re-run final-candidate matrix before claiming parameter-aligned performance.
+
+Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f7817367e609ad9fcd72`. Current source fingerprint: `e4852f6be7e2352259f5107ce92b700e8143e031d9856312c1428e84a94127a3`.
+
 
 
 
