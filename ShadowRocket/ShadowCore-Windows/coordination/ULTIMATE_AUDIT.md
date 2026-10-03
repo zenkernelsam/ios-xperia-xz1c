@@ -287,3 +287,7 @@ Candidate `036d6bcd6b78d6a83fdd0c9f2172c5c2d5f569a4` at fingerprint `e4852f6be7e
 ## R054 current audit checkpoint (2026-10-04)
 
 Candidate `2c5658c78fd38a8bb84428b41b983658fecc30c7` at fingerprint `e59f0401d58e5a9179e8974452521023462808c9c91c44b78c39577489aeabf1` was reviewed after reading the correct DevinWatchdog screen. R054 approves the QUIC Initial wire transport-parameter decoder with limits: it removes header protection, decrypts the actual Initial, extracts ClientHello CRYPTO and parses the TP extension, with 1/0 wire-test and 32/0/6 QUIC suite evidence. The exact full suite is 1619/0/191 exit 0. Coverage is single-Initial; multi-packet CRYPTO reassembly and PacketTunnel Mach-O performance equivalence remain unverified.
+
+## R055 — QUIC Initial CRYPTO reassembly (changes requested)
+
+Candidate c2a1333e / fingerprint db479c80… passed focused wire/reassembly tests and exact release suite (1620 passed, 0 failed, 191 ignored). Review found R055-F01 at core/src/quic.rs:1812-1819: 0-RTT has a Length field but is grouped with Retry under _ => break, so a coalesced 0-RTT followed by Initial is truncated. Require skip-by-Length for 0-RTT, a coalesced regression, and truncated-input safety before approval. PacketTunnel/Mach-O execution and whole-project performance equivalence remain unverified.

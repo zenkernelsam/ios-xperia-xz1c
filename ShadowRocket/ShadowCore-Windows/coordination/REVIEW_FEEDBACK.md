@@ -25,3 +25,20 @@ The wire-level TP claims are materially stronger than the previous Debug-only as
 
 Keep this fidelity package approved with limits. Continue with the next measured optimization or unresolved release/protocol package under the strict READY_FOR_REVIEW handshake.
 
+
+## R055 — QUIC Initial CRYPTO 重组有界审计
+
+review_id: R055
+task_id: QUIC-wire-transport-parameter-multi-packet-reassembly
+reviewed_branch: main
+reviewed_head: c2a1333eecfa3d686de46368967879c42027b257
+candidate_head: c2a1333eecfa3d686de46368967879c42027b257
+reviewed_fingerprint: db479c80d1c59950cf8e10c560ecd7f33c50adac13a8deacf74319032332aae8
+candidate_fingerprint: db479c80d1c59950cf8e10c560ecd7f33c50adac13a8deacf74319032332aae8
+decision: CHANGES_REQUESTED
+
+证据：项目工具链 fmt exit 0；重组测试 1/0 exit 0；wire TP 1/0 exit 0；QUIC 33/0/6 exit 0；exact-candidate release full suite 1620/0/191 exit 0。PID 23656 正确且先读屏，PID 26476 未使用。
+
+R055-F01（P1）：core/src/quic.rs:1812-1819 对 Handshake 按 Length 跳过，却把 0-RTT 与 Retry 一并 _ => break。0-RTT 长包头也有 Length，0-RTT→Initial coalescing 会漏掉后续 Initial。必须按 Length 跳过 0-RTT，保留 Retry 终止，并新增合成 coalesced 回归与截断输入不 panic 测试。
+
+当前候选不批准。R054 已批准的线级 TP/四类 IDA 常量证据保持有效，但多包包排序覆盖仍未闭合；quinn 残余 TP、Mach-O 和 PacketTunnel 性能等价限制继续保留。

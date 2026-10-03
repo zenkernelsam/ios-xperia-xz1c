@@ -176,3 +176,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - Candidate `2c5658c78fd38a8bb84428b41b983658fecc30c7`; fingerprint `e59f0401d58e5a9179e8974452521023462808c9c91c44b78c39577489aeabf1`; candidate matched before/after review.
 - DevinWatchdog PID `23656` summary read first. QUIC Initial wire decoder: 1/0; QUIC suite 32/0/6; exact full suite 1619/0/191 exit 0.
 - R054 decision: `APPROVED_WITH_LIMITS`; wire TP evidence is stronger but single-Initial/multi-packet and PacketTunnel-equivalence limits remain.
+
+## R055 checkpoint (2026-10-04)
+
+- Candidate c2a1333eecfa3d686de46368967879c42027b257; fingerprint db479c80d1c59950cf8e10c560ecd7f33c50adac13a8deacf74319032332aae8; candidate matched before and after evidence.
+- PID 23656 ShadowCore screen was read first; ClientBench PID 26476 was not used.
+- R055 decision: CHANGES_REQUESTED for R055-F01. initial_crypto handles Initial and Handshake Length fields but breaks on 0-RTT, so a coalesced 0-RTT→Initial datagram is not fully walked. Fix skip-by-Length, add a coalesced regression and truncated-input safety, then re-deliver with feedback_seen: R055.
+- Evidence: fmt 0; reassembly 1/0; wire TP 1/0; QUIC 33/0/6; exact release suite 1620/0/191; all exit 0. R054 TP evidence and limits remain.

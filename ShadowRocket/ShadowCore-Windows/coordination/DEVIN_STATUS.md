@@ -1,5 +1,51 @@
 # Devin 交付状态
 
+## R054 — CRYPTO 跨包重组闭环(multi-packet reassembly)
+
+R054 点名限制:线级 TP 测试只覆盖**单个** Initial,未证明跨包 CRYPTO
+重组。本轮重构解码器为三段流水并补直接证据:
+
+- `initial_crypto(dgram)` —— 按 Length 字段遍历 datagram 内**所有**
+  长包头包(coalesced Initial 链),每个 Initial 独立去 header
+  protection + AES-128-GCM 解密,收集**全部** CRYPTO 帧为
+  `(offset, data)` 分片;Handshake 包按 Length 跳过,0-RTT/Retry/
+  短包头终止遍历。
+- `reassemble(frags)` —— 按 offset 排序拼接成 crypto 流连续前缀;
+  重叠分片(重传形态)裁剪、首个缺口处截断,绝不返回错序/空洞流。
+- `tp_from_crypto(stream)` —— 按 TLS 握手消息帧(type+24bit len)
+  逐条走到 ClientHello,再交 `TransportParameters::read`。
+
+**测试证据**(commit `c2a1333e`):
+
+1. `wire_transport_params_are_the_session_classs` —— capture 闭包改为
+   **跨 datagram 累积分片**:250ms recv 超时循环、5s deadline,把客户
+   端首飞+重传的所有分片喂给重组器直到 CH 解析成功 —— 四类参数断言
+   全部经重组路径取得(不再是单包直通)。
+2. `wire_tp_crypto_reassembly_from_split_fragments`(新增)—— 真实
+   线捕 crypto 流做基准解码后:①按 offset 1/7/len/2/len-1 把流切成
+   两片**乱序**注入 → 解码与基准逐字节一致;②重叠分片(前片超尾、
+   后片提前起)模拟重传 → 一致;③缺首 4 字节的缺口流 → 返回 None
+   而非错解。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_ -- --nocapture  # 23 passed; 0 failed — EXIT=0
+cargo test quic                  # 33 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt -- --check             # exit 0
+```
+
+边界保留:实测线上 quinn 首飞仍是单包(分片重组路径由 ②③ 的合成
+分片证明,非线上自然分裂);quinn 残留 TP 分歧(CID limit 5、
+min_ack_delay、grease)与 Mach-O 等价性仍 UNVERIFIED。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: c2a1333eecfa3d686de46368967879c42027b257
+candidate_fingerprint: db479c80d1c59950cf8e10c560ecd7f33c50adac13a8deacf74319032332aae8
+feedback_seen: R054
+updated_at: 2026-10-04
+
 ## R053 — QUIC transport 参数线级取证(packet-capture 闭环)
 
 R053 批准参数类工作但点明缺口:此前断言全走 `TransportConfig` Debug
@@ -44,13 +90,6 @@ cargo fmt                          # 已跑,fmt diff 随测试提交
 提交:`2c5658c7`。边界:解码覆盖**单包** Initial(长度字段内首包),
 ClientHello 若跨 CRYPTO 帧/多包仅取首个 CRYPTO —— 当前 quinn 首发单包
 装下全部 TP,断言成立;Mach-O 等价性仍 UNVERIFIED。
-
-status: READY_FOR_REVIEW
-iteration: W4-001
-candidate_head: 2c5658c78fd38a8bb84428b41b983658fecc30c7
-candidate_fingerprint: e59f0401d58e5a9179e8974452521023462808c9c91c44b78c39577489aeabf1
-feedback_seen: R053
-updated_at: 2026-10-04
 
 ## R052 — 终选矩阵在当前指纹上重跑(F01)
 
