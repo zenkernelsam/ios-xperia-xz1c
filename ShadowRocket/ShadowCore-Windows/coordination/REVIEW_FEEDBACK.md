@@ -112,3 +112,16 @@ decision: APPROVED_WITH_LIMITS
 
 证据：真实 Retry/server-flight 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191；全部 exit 0。Retry SCID→client Initial DCID 与新密钥解码均有断言。限制保留 1-RTT/key update/natural server fragmentation/interop/Mach-O/performance。
 
+
+## R061 — server 1-RTT short-header 解密复审
+
+review_id: R061
+task_id: QUIC-server-1rtt-short-header
+reviewed_branch: main
+reviewed_head: 6b9c7af08b724f8882e92a9b6f827d2f3cd2e301
+candidate_head: 6b9c7af08b724f8882e92a9b6f827d2f3cd2e301
+reviewed_fingerprint: 029740b91f497d44fb5218a9f4d825ec11e10b7ec5c87ac814bb0aab482ba131
+candidate_fingerprint: 029740b91f497d44fb5218a9f4d825ec11e10b7ec5c87ac814bb0aab482ba131
+decision: APPROVED_WITH_LIMITS
+
+证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191；全部 exit 0。真实 server→client 1-RTT HANDSHAKE_DONE 已解码，三套件均覆盖。限制保留 key update、client 1-RTT、自然 server 分片、interop、Mach-O/性能等价。

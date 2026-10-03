@@ -49,8 +49,8 @@ Mach-O/性能等价仍未覆盖;client 方向 1-RTT 未断言(密钥可得,
 
 status: READY_FOR_REVIEW
 iteration: W4-001
-candidate_head: PENDING
-candidate_fingerprint: PENDING
+candidate_head: 6b9c7af08b724f8882e92a9b6f827d2f3cd2e301
+candidate_fingerprint: 029740b91f497d44fb5218a9f4d825ec11e10b7ec5c87ac814bb0aab482ba131
 feedback_seen: R060
 updated_at: 2026-10-04
 

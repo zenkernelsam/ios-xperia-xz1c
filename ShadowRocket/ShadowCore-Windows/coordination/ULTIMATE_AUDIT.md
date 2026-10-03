@@ -311,3 +311,7 @@ Candidate b86070aa / fingerprint 60bcf50d generalizes Handshake decode to AES-12
 ## R060 — real Retry and post-Retry key schedule approved with limits
 
 Candidate 7c3858d1 / fingerprint 8af1b295 adds real in-process Endpoint::retry coverage. Retry SCID is observed on wire, the client reissues Initial under that DCID, and current-flight Initial secrets decode client TP; server TP remains verified across AES-128, AES-256 and ChaCha20. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. 1-RTT/key update, natural server fragmentation, interop, Mach-O and PacketTunnel performance equivalence remain unverified.
+
+## R061 — server 1-RTT short-header evidence approved with limits
+
+Candidate 6b9c7af0 / fingerprint 029740b9 adds server→client short-header decode: application traffic keys, 5-bit HP removal, PN reconstruction and AEAD all produce HANDSHAKE_DONE across three suites and Retry on/off. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Key update, client 1-RTT, natural server fragmentation, interop, Mach-O and PacketTunnel performance remain unverified.

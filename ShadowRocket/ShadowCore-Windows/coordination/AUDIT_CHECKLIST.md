@@ -218,3 +218,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - PID 23656 read first; PID 26476 not used.
 - R060 decision: APPROVED_WITH_LIMITS. Real Endpoint::retry produces Retry; reissued Initial DCID equals Retry SCID and decodes with current-flight key schedule across all three suites.
 - Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0. Limits: 1-RTT/key update/natural fragmentation/interop/Mach-O/performance.
+
+## R061 checkpoint (2026-10-04)
+
+- Candidate 6b9c7af08b724f8882e92a9b6f827d2f3cd2e301; fingerprint 029740b91f497d44fb5218a9f4d825ec11e10b7ec5c87ac814bb0aab482ba131; candidate matched before/after.
+- PID 23656 read first; PID 26476 not used.
+- R061 decision: APPROVED_WITH_LIMITS. Server 1-RTT short-header HP/PN/AEAD decode found HANDSHAKE_DONE in all six suite/retry cases.
+- Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0. Key update, client 1-RTT, natural fragmentation, interop, Mach-O/performance remain limited.
