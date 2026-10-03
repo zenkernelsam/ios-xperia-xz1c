@@ -1,11 +1,52 @@
 # Devin 交付状态
 
-status: REVISING
+status: READY_FOR_REVIEW
 iteration: W4-001
-candidate_head: UNSET
-candidate_fingerprint: UNSET
+candidate_head: cf1c1ac039fb8e1bea92ebbe3ae968bca653f620
+candidate_fingerprint: bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47
 feedback_seen: R048
 updated_at: 2026-10-03
+
+## R048 — R046 W4 终选矩阵重跑(指纹 `bb1c6fa9…`,源码与 R047 fmt 候选一致)
+
+R048 批准 DNS 派发保真包后,R047 fmt commit `813411d4` 使源码指纹变为
+`bb1c6fa9ba13…`;按 R046-F01 在该**精确终选源码**上重跑全部 5 组矩阵。
+期间 Codex 同步产生 `97061ac9`/`cf1c1ac0` 等 checkpoint,run-header `head`
+字段记录运行时刻的 HEAD(`97061ac9`),但五组产物的 `fingerprint` 与
+`probe.py source_fingerprint` **逐字节一致** —— 绑定有效。
+
+- **F01 终选矩阵(5 组 release 跑,全 exit 0,44/44 cell `ok/clean`,
+  零 missing/skip/cell-error/suite-abort)**:
+  - `b0-1791030903-3248` direct+socks5:direct 1817.2–6265.1 MB/s;
+    socks5 up/c8 1771.0、dn/c8 1901.8(cpu 21.0 s/GiB,ws 18.9MB)。
+  - `b0-1791030915-2360` http:672.2–1821.2 MB/s(4/4)。
+  - `b0-1791030926-19360` ss 双 cipher:aes 277.9–598.0、chacha
+    172.6–544.4 MB/s(8/8,Go peer exit:1 实录)。
+  - `b0-1791031024-2064` trojan+hy2:trojan 265.3–729.3;hy2
+    21.8–52.8 MB/s(8/8,诚实 QUIC 数;up/c8 cpu 788.6 s/GiB +
+    ws 75.9MB/peak 150MB = 真实优化目标)。
+  - `b0-1791030959-38688` 竞品 16/16:sing-box aes 255.9–654.2、chacha
+    239.3–590.5;xray aes 165.1–476.7、chacha 148.3–434.6 MB/s。
+    同口径我方 ss c8 ~545–598 vs sing-box ~582–654 —— 同量级,~10%
+    差距(较上轮收窄);hy2 远低于 QUIC 对照是已知优化项。
+- **F02 CSV**:五组 `parity` 记录全部 `match:true`(runs/cells 计数
+  JSONL↔CSV 相等),24 槽 schema 含 runs/cpu_s_per_gib/rss 稳态+峰值/
+  handles_delta/connections/worker_exit/cleanup/head/fingerprint。
+- **F03 硬超时**:`connect_timeout(10s)` + 握手前 `Cancel` 注册、peer
+  就绪 `recv_timeout(10s)`、`leaked`→`suite-abort` —— 本轮无触发,
+  机制在位(代码已于前轮提交)。
+- **F04 wire RESET**:peer-observed 测试 `kill_reaches_the_peer_as_a_
+  wire_reset`(hy2/tuic/quic 4/4 绿)在前轮已落地;hy2 臂 peer-exit
+  `exit:1` 为 sing-box 收到 kill 后的真实退出码。
+- **F05 全套件(精确候选)**:`cargo test --release --bin shadowcore`
+  → **1617 passed / 0 failed / 191 ignored,exit 0,38.93s** —— 零
+  flake,比前轮(1616/1)更干净。
+- **watchdog**:`devin_terminal_watch.py --list` exit 0,3 个 Devin CLI
+  终端(PID 23656 本会话工作中 / 26476 他会话 rate-limit / 4408 配额页),
+  无滞留 shadowcore 测试/peer 僵尸进程。
+- **限制(诚实记录)**:PacketTunnel Mach-O 无法在本 Windows 主机执行,
+  `packetunnel` 列仍为 `unavailable-macho`,**不声称性能等价**;hy2
+  cpu/ws 指标反映 50ms poll 粒度,已列为后续优化目标。
 
 ## R045 round-1 findings — 全部落地(commit `d6959561`)
 

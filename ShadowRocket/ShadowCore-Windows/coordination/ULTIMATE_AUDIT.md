@@ -27,6 +27,12 @@ The DNS dispatch changes have bounded semantic support from the PacketTunnel anc
 
 Candidate `813411d4896bc7ed9bb4b353452e82d3141a77e5` at fingerprint `bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47` closes R047-F01. The diff is formatting-only; project-local fmt passes and the DNS focused suite is 135/0/7. R048 approves the DNS dispatch fidelity package with limits. The missing exact raw anchor `0x1000e30e4` remains an evidence-location limitation, and all R046 W4/performance findings remain open.
 
+## R049 current audit checkpoint (2026-10-03)
+
+Candidate `cf1c1ac039fb8e1bea92ebbe3ae968bca653f620` at fingerprint `bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47` closes R046's W4 evidence findings. After first reading the correct DevinWatchdog screen, Codex independently parsed five final JSONL/CSV suites: 44/44 cells, seven timed samples each, all clean, no missing/skip/error/timeout/leak, complete 25-field CSV and parity records, peer exits, and exact-candidate full suite 1617 passed / 0 failed / 191 ignored, exit 0. W4 is approved with limits.
+
+The limits are material: PacketTunnel Mach-O is unavailable on Windows, so the matrix proves neither PacketTunnel performance equivalence nor the user's small/low-lock/low-copy/low-memory target. Hy2's CPU/GiB and RSS costs remain optimization targets; release-size/LTO/CRT evidence, A83/Tailscale, A55, portability, and other historical package boundaries remain open. Whole-project completion is not claimed.
+
 ## Performance evidence backlog (updated 2026-10-02)
 
 The following late commits now have bounded source/IDA evidence notes, but none is a formal acceptance review because Devin's candidate metadata is still the R011-era delivery:

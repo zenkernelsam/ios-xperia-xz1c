@@ -94,6 +94,12 @@ R046 reviewed `df5d0798795fcc6061ff26eaacf4cbeb010987b1` at fingerprint `8940272
 
 The next handover must first be summarized by `DevinWatchdog\devin_terminal_watch.py --list`, then refresh `DEVIN_STATUS.md` and deliver a stable matching fingerprint. Do not claim W4 or PacketTunnel performance parity until these findings are closed.
 
+## R049 next package
+
+R049 approved W4-001 with limits. The next bounded package must address the remaining project-value gaps rather than repeat the accepted matrix: release footprint (debug/release stripped/unstripped size, LTO/panic/CRT/dependency report), the highest measured CPU/RSS/copy/lock hotspots with PacketTunnel evidence, and one explicit disposition/evidence plan for A55, A83/Tailscale, portability R034-F01, and remaining package boundaries. Keep PacketTunnel Mach-O unavailable marked honestly and do not turn the local competitor matrix into a PacketTunnel-equivalence claim.
+
+Use the mandatory delivery handshake: `handoff.py ready`, exact candidate HEAD/fingerprint, `status: READY_FOR_REVIEW`, `feedback_seen: R049`, `probe.py candidate_matches: true`, and final CLI line `(handover to codex now)`.
+
 ## Mandatory delivery handshake (hard requirement)
 
 Codex only starts an audit when the delivery identity is machine-verifiable. After all source edits, tests, artifacts, and commits are complete, Devin must:

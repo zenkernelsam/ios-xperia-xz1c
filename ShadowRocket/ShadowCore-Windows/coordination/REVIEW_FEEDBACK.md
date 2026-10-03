@@ -1759,3 +1759,38 @@ reviewed_state: READY_FOR_REVIEW; fingerprint matched before and after review
 
 Advance the active work package only after the outstanding R046 W4 findings are addressed. Devin must keep using the READY_FOR_REVIEW handshake and final `(handover to codex now)` sentinel.
 
+## R049 — W4 终选矩阵与 R046 修复闭合，批准但保留性能等价限制
+
+review_id: R049
+task_id: W4-001-final-matrix-and-R046-closure
+decision: APPROVED_WITH_LIMITS
+reviewed_branch: main
+reviewed_head: cf1c1ac039fb8e1bea92ebbe3ae968bca653f620
+candidate_head: cf1c1ac039fb8e1bea92ebbe3ae968bca653f620
+reviewed_fingerprint: bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47
+candidate_fingerprint: bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47
+reviewed_state: READY_FOR_REVIEW; fingerprint matched before and after review
+
+### Evidence
+
+- DevinWatchdog screen was read first from PID `23656` (`ShadowCore-Continue-in-CLI`); it reported the R048 final-matrix handover. Other Devin CLI sessions were excluded.
+- Final artifacts are five suites with exact candidate fingerprint `bb1c6fa9…`: direct/SOCKS5 (`b0-1791030903-3248`), HTTP (`b0-1791030915-2360`), SS (`b0-1791030926-19360`), competitor (`b0-1791030959-38688`), and Trojan/Hy2 (`b0-1791031024-2064`). Their runtime HEAD `97061ac9…` is an ancestor of the reviewed candidate; the fingerprint is the byte-level identity used by `probe.py`.
+- Independent artifact parse: 44 summary cells total; every cell has seven raw timed runs; zero `missing`, `skip`, `cell-error`, `timeout`, `leaked`, or `suite-abort`; every summary has CPU/GiB, steady/peak RSS, handles, connections, worker exit and cleanup fields; all cleanup values are `clean`.
+- All five CSV files have the 25-field schema (`kind` through `stamp`) and parity records. JSONL↔CSV cell/run counts match: 8/56, 4/28, 8/56, 16/112, and 8/56 respectively.
+- Peer exit records are present for SS, competitor, and Trojan/Hy2 arms; the artifacts preserve real exit statuses rather than treating them as PASS.
+- Devin records the exact-candidate full suite: `cargo test --release --bin shadowcore` → 1617 passed, 0 failed, 191 ignored, exit 0. `cargo fmt --check` is clean from the R048 candidate. R046 targeted wire-reset evidence covers Hy2, TUIC, and QUIC (33/33 stated directed tests).
+
+### Decision
+
+R046-F01 through F05 are closed for the W4 harness and final evidence. W4-001 is **APPROVED_WITH_LIMITS**: the matrix is reproducible and shows ShadowCore SS c8 in the same order of magnitude as sing-box/Xray; Hy2 is substantially slower and its CPU/GiB/RSS costs are explicitly retained as optimization targets.
+
+### Limits that remain open
+
+- PacketTunnel Mach-O cannot execute on this Windows host; all final records correctly mark that reference `unavailable-macho`. These numbers do not prove PacketTunnel throughput, CPU, RSS, lock, copy, or footprint equivalence.
+- W4 is a baseline/measurement gate, not a claim that ShadowCore is already the smaller or faster “小钢炮”. Release-size/stripped/LTO/CRT evidence and the remaining hotspot optimization work stay open.
+- Historical open findings remain: A83/Tailscale control/data plane, A55 disposition, portability R034-F01, package-boundary/inventory limits, and any unsupported protocol surfaces.
+
+### Next action
+
+Advance to the next bounded package only after the updated task is delivered through the mandatory `handoff.py ready` handshake. Do not claim whole-project completion from this W4 approval.
+

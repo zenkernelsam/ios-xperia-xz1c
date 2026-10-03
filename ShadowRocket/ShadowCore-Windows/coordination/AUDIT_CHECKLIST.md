@@ -22,7 +22,7 @@ This is the auditor's de-duplication ledger. Read it before every review and upd
 | W1 data integrity/close | approved | R005 | Re-open only for changed close/ownership paths |
 | W2 independent interop | approved | R007 | Re-open only for changed harness or protocol paths |
 | W3 Wintun/system integration | approved | R012 | Two real admin passes; no performance approval |
-| W4 performance baseline | CHANGES_REQUESTED | R037-F01, R045-F01..F03, R046-F01..F03 | R045 fixes are present, but final-candidate raw headers are stale, CSV omits resource/exit fields, and blocked connects/leaked workers still defeat a hard deadline |
+| W4 performance baseline | approved with limits | R049 (R037/R045/R046 closed) | 5 final fingerprint-bound suites, 44/44 cells, seven runs/cell, JSON↔CSV parity, clean cleanup, peer exits and exact-candidate full suite; PacketTunnel parity and footprint remain unproven |
 | W5 release/portability | open | R034-F01 | Reconcile targets/toolchain and record reproducible commands |
 
 ## Package coverage
@@ -126,6 +126,14 @@ Last updated: R047, 2026-10-03. Current reviewed HEAD: `be17f4ca4c7d29209a4683f3
 - R048 decision: `APPROVED_WITH_LIMITS` for DNS dispatch fidelity. R046 W4/performance findings remain open.
 
 Last updated: R048, 2026-10-03. Current reviewed HEAD: `813411d4896bc7ed9bb4b353452e82d3141a77e5`. Current source fingerprint: `bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47`.
+
+## R049 checkpoint (2026-10-03)
+
+- Candidate reviewed: `cf1c1ac039fb8e1bea92ebbe3ae968bca653f620`; fingerprint `bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47`; candidate matched before and after review.
+- DevinWatchdog PID `23656` summary was read first. Final W4 artifacts were independently parsed: 44/44 cells, 7 runs/cell, all cleanup clean, no missing/skip/error/timeout/leak, five CSV/JSON parity records, and exact-candidate full suite 1617/0/191 exit 0.
+- R049 decision: W4 `APPROVED_WITH_LIMITS`. PacketTunnel performance parity, release footprint, A83, A55, portability and other historical findings remain open.
+
+Last updated: R049, 2026-10-03. Current reviewed HEAD: `cf1c1ac039fb8e1bea92ebbe3ae968bca653f620`. Current source fingerprint: `bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47`.
 
 
 
