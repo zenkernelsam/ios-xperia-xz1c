@@ -437,6 +437,23 @@ pub fn insecure_config() -> ClientConfig {
         .with_no_client_auth()
 }
 
+/// `insecure_config` pinned to TLS_AES_128_GCM_SHA256 — the wire-decode tests
+/// only implement the RFC 9001 AES-128-GCM/SHA-256 packet-protection schedule,
+/// so the negotiated suite must not drift to AES-256 or ChaCha20.
+#[cfg(test)]
+pub(crate) fn insecure_config_aes128() -> ClientConfig {
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider
+        .cipher_suites
+        .retain(|c| c.suite() == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
+    ClientConfig::builder_with_provider(provider.into())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoVerify))
+        .with_no_client_auth()
+}
+
 /// `connect` with a caller-supplied `ClientConfig` — MASQUE's `masque_tls_init`
 /// needs a custom verifier (SPKI pin) plus a client certificate, neither of
 /// which the fixed builders above express.

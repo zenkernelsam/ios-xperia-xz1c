@@ -1681,6 +1681,18 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         Some(v)
     }
 
+    /// HKDF-Expand-Label `quic key`/`quic iv`/`quic hp` from a packet
+    /// protection secret — shared by initial and handshake spaces.
+    fn packet_keys(secret: &[u8]) -> ([u8; 16], [u8; 12], [u8; 16]) {
+        let mut key = [0u8; 16];
+        let mut iv = [0u8; 12];
+        let mut hp = [0u8; 16];
+        expand_label(secret, b"quic key", &mut key);
+        expand_label(secret, b"quic iv", &mut iv);
+        expand_label(secret, b"quic hp", &mut hp);
+        (key, iv, hp)
+    }
+
     /// RFC 9001 §5.2 client initial secrets for `dcid` — (key, iv, hp).
     fn initial_secrets(dcid: &[u8]) -> ([u8; 16], [u8; 12], [u8; 16]) {
         const SALT: [u8; 20] = [
@@ -1690,13 +1702,21 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let (prk, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(&SALT), dcid);
         let mut secret = [0u8; 32];
         expand_label(&prk, b"client in", &mut secret);
-        let mut key = [0u8; 16];
-        let mut iv = [0u8; 12];
-        let mut hp = [0u8; 16];
-        expand_label(&secret, b"quic key", &mut key);
-        expand_label(&secret, b"quic iv", &mut iv);
-        expand_label(&secret, b"quic hp", &mut hp);
-        (key, iv, hp)
+        packet_keys(&secret)
+    }
+
+    /// RFC 9001 §5.2 server initial secrets — same salt/DCID-derived PRK,
+    /// `server in` label. `odcid` is the client's original DCID, NOT the
+    /// DCID field inside the server's Initial (that is the client's SCID).
+    fn server_initial_secrets(odcid: &[u8]) -> ([u8; 16], [u8; 12], [u8; 16]) {
+        const SALT: [u8; 20] = [
+            0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8,
+            0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
+        ];
+        let (prk, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(&SALT), odcid);
+        let mut secret = [0u8; 32];
+        expand_label(&prk, b"server in", &mut secret);
+        packet_keys(&secret)
     }
 
     /// QUIC varint encoder — minimal-length form.
@@ -1774,17 +1794,22 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         dgram
     }
 
-    /// Every CRYPTO fragment carried by every Initial packet inside `dgram`,
-    /// keyed by crypto-stream offset. Coalesced long-header packets are
-    /// walked via their Length fields; undecryptable packet types (Handshake
-    /// from the peer's keys, 0-RTT early-data, Retry) are skipped by length —
-    /// a client's first flight only ever carries Initials on the wire.
-    fn initial_crypto(dgram: &[u8]) -> Vec<(u64, Vec<u8>)> {
+    /// Which endpoint emitted a datagram — selects the initial-secret label
+    /// and where the DCID for the PRK comes from. Client Initials key off
+    /// the packet's own DCID (post-Retry reissues carry the new one);
+    /// server Initials key off the client's ORIGINAL DCID (`odcid`), since
+    /// the DCID inside a server Initial is the client's SCID.
+    fn dgram_crypto(
+        dgram: &[u8],
+        odcid: &[u8],
+        server_dir: bool,
+        hs: Option<&([u8; 16], [u8; 12], [u8; 16])>,
+    ) -> Vec<(u8, u64, Vec<u8>)> {
         use aes_gcm::aead::{Aead, KeyInit, Payload};
         use cipher05::BlockCipherEncrypt;
 
         let mut out = Vec::new();
-        let mut secrets: Option<([u8; 16], [u8; 12], [u8; 16])> = None;
+        let mut init: Option<([u8; 16], [u8; 12], [u8; 16])> = None;
         let mut pos = 0usize;
         while pos + 40 <= dgram.len() {
             let b0 = dgram[pos];
@@ -1808,12 +1833,15 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             };
             i += scil_b as usize;
             match ptype {
-                0 => {
+                0 | 2 if ptype == 0 || hs.is_some() => {
                     // Initial: token len + token, then Length, then pn+payload.
-                    let Some(tok) = varint(dgram, &mut i) else {
-                        break;
-                    };
-                    i += tok as usize;
+                    // Handshake: no token — Length directly.
+                    if ptype == 0 {
+                        let Some(tok) = varint(dgram, &mut i) else {
+                            break;
+                        };
+                        i += tok as usize;
+                    }
                     let Some(plen) = varint(dgram, &mut i) else {
                         break;
                     };
@@ -1821,12 +1849,18 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     let pn_off = i;
                     let end = i + plen;
 
-                    // RFC 9001 initial secrets — first Initial's DCID keys
-                    // the salt; every Initial in this flight shares it.
-                    if secrets.is_none() {
-                        secrets = Some(initial_secrets(&dcid));
-                    }
-                    let (key, mut iv, hp) = secrets.unwrap();
+                    let (key, mut iv, hp) = if ptype == 0 {
+                        if init.is_none() {
+                            init = Some(if server_dir {
+                                server_initial_secrets(odcid)
+                            } else {
+                                initial_secrets(&dcid)
+                            });
+                        }
+                        init.unwrap()
+                    } else {
+                        *hs.unwrap()
+                    };
 
                     // Header protection: AES-128-ECB over the 16-byte sample.
                     let Some(sample) = dgram.get(pn_off + 4..pn_off + 20) else {
@@ -1868,24 +1902,25 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                         continue;
                     };
 
-                    // Collect every CRYPTO fragment — offset-keyed, gaps and
-                    // retransmitted overlaps are reassembled downstream.
+                    // Collect every CRYPTO fragment — offset-keyed and tagged
+                    // by packet type since initial and handshake streams are
+                    // independent offset spaces. Frame types we cannot size
+                    // end the walk; all RFC 9000 §19 types are skipped so an
+                    // ACK leading a server Initial cannot hide its CRYPTO.
                     let mut f = pt.as_slice();
                     while let Some(&ty) = f.first() {
-                        match ty {
-                            0x00 | 0x01 => f = &f[1..], // PADDING / PING
-                            0x06 => {
-                                f = &f[1..];
-                                let mut j = 0usize;
-                                let Some(off) = varint(f, &mut j) else { break };
-                                let Some(n) = varint(f, &mut j) else { break };
-                                let n = n as usize;
-                                let Some(data) = f.get(j..j + n) else { break };
-                                out.push((off, data.to_vec()));
-                                f = &f[j + n..];
-                            }
-                            _ => break,
+                        if ty == 0x06 {
+                            let mut j = 1usize;
+                            let Some(off) = varint(f, &mut j) else { break };
+                            let Some(n) = varint(f, &mut j) else { break };
+                            let n = n as usize;
+                            let Some(data) = f.get(j..j + n) else { break };
+                            out.push((ptype, off, data.to_vec()));
+                            f = &f[j + n..];
+                            continue;
                         }
+                        let Some(n) = frame_end(f) else { break };
+                        f = &f[n..];
                     }
                     pos = end;
                 }
@@ -1902,6 +1937,131 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             }
         }
         out
+    }
+
+    /// Total byte length of the frame at `f[0]` — every RFC 9000 §19 frame
+    /// type, so the CRYPTO walk is not derailed by an ACK or a CONNECTION_CLOSE
+    /// sitting before the fragment it needs. `None` = unknown/truncated.
+    fn frame_end(f: &[u8]) -> Option<usize> {
+        let mut j = 0usize;
+        let ty = varint(f, &mut j)?;
+        match ty {
+            0x00 | 0x01 | 0x1e => Some(j), // PADDING / PING / HANDSHAKE_DONE
+            0x02 | 0x03 => {
+                // ACK: largest, delay, range_count, first_range,
+                // then range_count × (gap, range), then ECN counts for 0x03.
+                varint(f, &mut j)?;
+                varint(f, &mut j)?;
+                let ranges = varint(f, &mut j)?;
+                varint(f, &mut j)?;
+                for _ in 0..ranges {
+                    varint(f, &mut j)?;
+                    varint(f, &mut j)?;
+                }
+                if ty == 0x03 {
+                    for _ in 0..3 {
+                        varint(f, &mut j)?;
+                    }
+                }
+                Some(j)
+            }
+            0x04 => {
+                // RESET_STREAM: id, error, final_size
+                for _ in 0..3 {
+                    varint(f, &mut j)?;
+                }
+                Some(j)
+            }
+            0x05 => {
+                varint(f, &mut j)?; // STOP_SENDING: id, error
+                varint(f, &mut j)?;
+                Some(j)
+            }
+            0x06 => {
+                // CRYPTO — caller needs offset+data, so this only advances.
+                varint(f, &mut j)?;
+                let n = varint(f, &mut j)? as usize;
+                f.get(j..j + n)?;
+                Some(j + n)
+            }
+            0x07 => {
+                // NEW_TOKEN: len + token
+                let n = varint(f, &mut j)? as usize;
+                f.get(j..j + n)?;
+                Some(j + n)
+            }
+            0x08..=0x0f => {
+                // STREAM: bit2 OFF, bit1 LEN, bit0 FIN
+                varint(f, &mut j)?; // stream id
+                if ty & 0x04 != 0 {
+                    varint(f, &mut j)?; // offset
+                }
+                let n = if ty & 0x02 != 0 {
+                    varint(f, &mut j)? as usize
+                } else {
+                    f.len() - j
+                };
+                f.get(j..j + n)?;
+                Some(j + n)
+            }
+            0x10 | 0x12 | 0x13 | 0x14 | 0x16 | 0x17 | 0x19 => {
+                varint(f, &mut j)?;
+                Some(j)
+            }
+            0x11 | 0x15 => {
+                varint(f, &mut j)?;
+                varint(f, &mut j)?;
+                Some(j)
+            }
+            0x18 => {
+                // NEW_CONNECTION_ID: seq, retire, cid_len(1), cid, token(16)
+                varint(f, &mut j)?;
+                varint(f, &mut j)?;
+                let l = *f.get(j)? as usize;
+                j += 1;
+                f.get(j..j + l + 16)?;
+                Some(j + l + 16)
+            }
+            0x1a | 0x1b => {
+                f.get(j..j + 8)?;
+                Some(j + 8)
+            }
+            0x1c => {
+                // CONNECTION_CLOSE (transport): err, frame_type, reason_len, reason
+                varint(f, &mut j)?;
+                varint(f, &mut j)?;
+                let n = varint(f, &mut j)? as usize;
+                f.get(j..j + n)?;
+                Some(j + n)
+            }
+            0x1d => {
+                // CONNECTION_CLOSE (application): err, reason_len, reason
+                varint(f, &mut j)?;
+                let n = varint(f, &mut j)? as usize;
+                f.get(j..j + n)?;
+                Some(j + n)
+            }
+            0x30 => Some(f.len()), // DATAGRAM without LEN runs to the end
+            0x31 => {
+                let n = varint(f, &mut j)? as usize;
+                f.get(j..j + n)?;
+                Some(j + n)
+            }
+            _ => None,
+        }
+    }
+
+    /// Every CRYPTO fragment carried by every Initial packet inside `dgram`,
+    /// keyed by crypto-stream offset. Coalesced long-header packets are
+    /// walked via their Length fields; undecryptable packet types (Handshake
+    /// from the peer's keys, 0-RTT early-data, Retry) are skipped by length —
+    /// a client's first flight only ever carries Initials on the wire.
+    fn initial_crypto(dgram: &[u8]) -> Vec<(u64, Vec<u8>)> {
+        dgram_crypto(dgram, &[], false, None)
+            .into_iter()
+            .filter(|(t, _, _)| *t == 0)
+            .map(|(_, off, data)| (off, data))
+            .collect()
     }
 
     /// Reassemble offset-keyed CRYPTO fragments into the contiguous prefix of
@@ -1951,6 +2111,70 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             p += n;
         }
         None
+    }
+
+    /// Walk TLS handshake messages in the server's reassembled handshake
+    /// crypto stream until EncryptedExtensions (0x08) yields the server's
+    /// transport parameters — the peer-side answer to `tp_from_crypto`.
+    fn ee_transport_params(stream: &[u8]) -> Option<qp::transport_parameters::TransportParameters> {
+        let mut p = 0usize;
+        while p + 4 <= stream.len() {
+            let ty = stream[p];
+            let l = ((stream[p + 1] as usize) << 16)
+                | ((stream[p + 2] as usize) << 8)
+                | stream[p + 3] as usize;
+            let body = stream.get(p + 4..p + 4 + l)?;
+            if ty == 0x08 {
+                if body.len() < 2 {
+                    return None;
+                }
+                let total = ((body[0] as usize) << 8) | body[1] as usize;
+                let mut q = 2usize;
+                let end = q + total;
+                while q + 4 <= end {
+                    let ety = ((body[q] as usize) << 8) | body[q + 1] as usize;
+                    let n = ((body[q + 2] as usize) << 8) | body[q + 3] as usize;
+                    q += 4;
+                    if ety == 0x39 {
+                        let mut blob = body.get(q..q + n)?;
+                        return qp::transport_parameters::TransportParameters::read(
+                            qp::Side::Client,
+                            &mut blob,
+                        )
+                        .ok();
+                    }
+                    q += n;
+                }
+                return None;
+            }
+            p += 4 + l;
+        }
+        None
+    }
+
+    /// rustls `KeyLog` collecting labeled secrets — the same material
+    /// SSLKEYLOGFILE captures, kept in memory for the wire tests.
+    #[derive(Debug, Default)]
+    struct Keylog(std::sync::Mutex<Vec<(String, Vec<u8>)>>);
+
+    impl rustls::KeyLog for Keylog {
+        fn log(&self, label: &str, _client_random: &[u8], secret: &[u8]) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((label.to_string(), secret.to_vec()));
+        }
+    }
+
+    impl Keylog {
+        fn get(&self, label: &str) -> Option<Vec<u8>> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(l, _)| l == label)
+                .map(|(_, s)| s.clone())
+        }
     }
 
     /// Walk TLS handshake messages in the reassembled crypto stream until a
@@ -2292,5 +2516,200 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             ),
             baseline,
         );
+    }
+
+    /// The peer side of the wire: drive a real client↔server handshake fully
+    /// in-process, capture every datagram both ways, then decrypt the
+    /// server's Initial (`server in` secrets off the client's original DCID)
+    /// and its Handshake packets (keylog-supplied traffic secrets). Asserts
+    /// the server Initial carries a ServerHello and that the
+    /// EncryptedExtensions `quic_transport_parameters` extension decodes to
+    /// exactly the transport config handed to the server.
+    #[test]
+    fn wire_server_flight_decodes_initial_and_handshake_tp() {
+        let client_addr: SocketAddr = "127.0.0.1:55555".parse().unwrap();
+        let server_addr: SocketAddr = "127.0.0.1:4433".parse().unwrap();
+
+        // Client endpoint with a collecting KeyLog.
+        let kl = Arc::new(Keylog::default());
+        // Pin the suite: our handshake-packet decoder implements the
+        // RFC 9001 AES-128-GCM/SHA-256 schedule only.
+        let mut tls = crate::tls::insecure_config_aes128();
+        tls.key_log = kl.clone();
+        tls.alpn_protocols = vec![b"hq-29".to_vec()];
+        let qtls = qp::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+        let mut ccfg = ClientConfig::new(Arc::new(qtls));
+        ccfg.transport_config(transport_config_h3(30, ""));
+        let mut cep = Endpoint::new(Arc::new(EndpointConfig::default()), None, false, None);
+        let (_ch, mut cconn) = cep
+            .connect(Instant::now(), ccfg, server_addr, "quic.test")
+            .unwrap();
+
+        // Server endpoint — echo_server's config minus the socket.
+        let mut stls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![
+                    CertificateDer::from(pem_der(LEAF_PEM)),
+                    CertificateDer::from(pem_der(CA_PEM)),
+                ],
+                PrivateKeyDer::try_from(pem_der(KEY_PEM)).expect("key"),
+            )
+            .expect("server tls");
+        stls.alpn_protocols = vec![b"hq-29".to_vec()];
+        let qstls = qp::crypto::rustls::QuicServerConfig::try_from(stls).unwrap();
+        let mut scfg = qp::ServerConfig::with_crypto(Arc::new(qstls));
+        scfg.transport_config(transport_config(5, ""));
+        let mut sep_cfg = EndpointConfig::default();
+        sep_cfg.max_udp_payload_size(1200).unwrap();
+        let mut sep = Endpoint::new(Arc::new(sep_cfg), Some(Arc::new(scfg)), true, None);
+
+        let mut sconn: Option<(ConnectionHandle, Connection)> = None;
+        let mut client_dgrams: Vec<Vec<u8>> = Vec::new();
+        let mut server_dgrams: Vec<Vec<u8>> = Vec::new();
+        let mut out = Vec::with_capacity(16384);
+        let mut tx = Vec::with_capacity(16384);
+        let mut now = Instant::now();
+        for _ in 0..2000 {
+            // Drain client transmits into the server endpoint.
+            loop {
+                tx.clear();
+                let Some(t) = cconn.poll_transmit(now, 1, &mut tx) else {
+                    break;
+                };
+                let dgram = tx[..t.size].to_vec();
+                client_dgrams.push(dgram.clone());
+                out.clear();
+                match sep.handle(
+                    now,
+                    client_addr,
+                    Some(server_addr.ip()),
+                    None,
+                    BytesMut::from(&dgram[..]),
+                    &mut out,
+                ) {
+                    Some(DatagramEvent::NewConnection(inc)) => {
+                        out.clear();
+                        match sep.accept(inc, now, &mut out, None) {
+                            Ok(c) => sconn = Some(c),
+                            Err(e) => {
+                                if let Some(t) = e.response {
+                                    server_dgrams.push(out[..t.size].to_vec());
+                                }
+                            }
+                        }
+                    }
+                    Some(DatagramEvent::ConnectionEvent(_, ev)) => {
+                        if let Some((_, c)) = sconn.as_mut() {
+                            c.handle_event(ev);
+                        }
+                    }
+                    Some(DatagramEvent::Response(t)) => {
+                        server_dgrams.push(out[..t.size].to_vec());
+                    }
+                    None => {}
+                }
+            }
+            // Server endpoint events and transmits back into the client.
+            if let Some((h, c)) = sconn.as_mut() {
+                while let Some(ev) = c.poll_endpoint_events() {
+                    if let Some(ce) = sep.handle_event(*h, ev) {
+                        c.handle_event(ce);
+                    }
+                }
+                loop {
+                    tx.clear();
+                    let Some(t) = c.poll_transmit(now, 1, &mut tx) else {
+                        break;
+                    };
+                    let dgram = tx[..t.size].to_vec();
+                    server_dgrams.push(dgram.clone());
+                    out.clear();
+                    if let Some(DatagramEvent::ConnectionEvent(_, ev)) = cep.handle(
+                        now,
+                        server_addr,
+                        Some(client_addr.ip()),
+                        None,
+                        BytesMut::from(&dgram[..]),
+                        &mut out,
+                    ) {
+                        cconn.handle_event(ev);
+                    }
+                }
+            }
+            while let Some(ev) = cconn.poll_endpoint_events() {
+                if let Some(ce) = cep.handle_event(_ch, ev) {
+                    cconn.handle_event(ce);
+                }
+            }
+            if cconn.poll_timeout().is_some_and(|t| t <= now) {
+                cconn.handle_timeout(now);
+            }
+            if let Some((_, c)) = sconn.as_mut() {
+                if c.poll_timeout().is_some_and(|t| t <= now) {
+                    c.handle_timeout(now);
+                }
+            }
+            if kl.get("SERVER_HANDSHAKE_TRAFFIC_SECRET").is_some()
+                && server_dgrams.iter().any(|d| {
+                    dgram_crypto(d, &odcid_of(&client_dgrams), true, hs_keys(&kl).as_ref())
+                        .iter()
+                        .any(|(t, _, _)| *t == 2)
+                })
+            {
+                break;
+            }
+            now += Duration::from_millis(1);
+        }
+
+        // The client's original DCID keys the server's initial secrets.
+        fn odcid_of(client_dgrams: &[Vec<u8>]) -> Vec<u8> {
+            let d0 = &client_dgrams[0];
+            let dcil = d0[5] as usize;
+            d0[6..6 + dcil].to_vec()
+        }
+        fn hs_keys(kl: &Keylog) -> Option<([u8; 16], [u8; 12], [u8; 16])> {
+            kl.get("SERVER_HANDSHAKE_TRAFFIC_SECRET")
+                .map(|s| packet_keys(&s))
+        }
+        let odcid = odcid_of(&client_dgrams);
+        assert!(
+            kl.get("SERVER_HANDSHAKE_TRAFFIC_SECRET").is_some(),
+            "no hs secret logged"
+        );
+
+        // Server Initial crypto → a ServerHello (msg type 0x02) leads.
+        // Server Handshake crypto → EE → server transport parameters.
+        let mut ifrags = Vec::new();
+        let mut hfrags = Vec::new();
+        let hsk = hs_keys(&kl);
+        for d in &server_dgrams {
+            for (t, off, data) in dgram_crypto(d, &odcid, true, hsk.as_ref()) {
+                match t {
+                    0 => ifrags.push((off, data)),
+                    2 => hfrags.push((off, data)),
+                    _ => {}
+                }
+            }
+        }
+        let istream = reassemble(&ifrags);
+        assert!(
+            istream.len() > 4 && istream[0] == 0x02,
+            "no ServerHello: {istream:?}"
+        );
+
+        let hstream = reassemble(&hfrags);
+        let stp = ee_transport_params(&hstream).expect("server TP in EE");
+        let d = format!("{stp:?}");
+        // Server ran transport_config(5, "") — the TUIC class.
+        for want in [
+            "initial_max_stream_data_bidi_local: 131072",
+            "initial_max_data: 67108864",
+            "initial_max_streams_bidi: 100",
+            "initial_max_streams_uni: 100",
+            "max_udp_payload_size: 1200",
+        ] {
+            assert!(d.contains(want), "{want} not in {d}");
+        }
     }
 }

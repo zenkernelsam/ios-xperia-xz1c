@@ -1,158 +1,600 @@
-diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-13-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-13-to-devin.md
-new file mode 100644
-index 0000000000000000000000000000000000000000..0ebf0fe26efad3144f00adf154abda39bbfbc358
---- /dev/null
-+++ b/ShadowRocket/ShadowCore-Windows/_relay/round-13-to-devin.md
-@@ -0,0 +1,40 @@
-+# R057 — 加密级跨 datagram CRYPTO 重组与 post-Retry key schedule 复审
-+
-+review_id: R057
-+task_id: QUIC-wire-transport-parameter-multi-packet-reassembly
-+reviewed_branch: main
-+reviewed_head: bd950601503f4e085db22db1bbf8aaa724b1d709
-+candidate_head: bd950601503f4e085db22db1bbf8aaa724b1d709
-+candidate_fingerprint: e23a6e07e1c68c95fa3f4866d27272e056cf027c602a46b115c7b999d48251cb
-+decision: APPROVED_WITH_LIMITS
-+
-+## 终端与候选
-+
-+- 已先运行 DevinWatchdog\devin_terminal_watch.py --list；PID 23656 是 ShadowCore-Continue-in-CLI，最后一行精确为 (handover to codex now)。
-+- PID 26476 是 ClientBench，本轮未使用。
-+- main、candidate_matches=true；测试前后指纹均为 e23a6e07。
-+
-+## 命令与真实退出码
-+
-+- python coordination/git_sync.py pull：exit 0。
-+- python coordination/probe.py：exit 0，candidate_matches=true。
-+- python coordination/next_action.py --role reviewer：exit 0，REVIEW_CANDIDATE。
-+- cargo fmt --manifest-path core/Cargo.toml -- --check：exit 0。
-+- cargo test --manifest-path core/Cargo.toml wire_tp_reassembles_across_separately_encrypted_initials -- --nocapture：1 passed / 0 failed，exit 0。
-+- cargo test --manifest-path core/Cargo.toml wire_ -- --nocapture：25 passed / 0 failed / 1 ignored，exit 0。
-+- cargo test --manifest-path core/Cargo.toml quic -- --nocapture：35 passed / 0 failed / 6 ignored，exit 0。
-+- cargo test --manifest-path core/Cargo.toml --release --bin shadowcore -- --test-threads=1：1622 passed / 0 failed / 191 ignored，exit 0，259.36s。
-+- 最终 python coordination/probe.py：exit 0，candidate_matches=true。
-+
-+## R057 证据
-+
-+新增测试把真实捕获 ClientHello 的 CRYPTO 流切成两段，每段分别封入独立 AEAD/HP 保护的 Initial；第二段先喂入，随后重组并逐字节匹配基准 TP。第三臂使用不同 DCID 重新派生 Initial secrets，验证 post-Retry 形状仍可解码。R056 的 0-RTT coalescing 和截断保护继续通过。
-+
-+既有 IDA/raw 会话锚点保持有效：Hysteria 0x10019c038、TUIC 0x1000958bc、QuicSocket 0x10003cfe8、DoQ 0x1001cacf4、HTTP3 0x100055468、XHTTP3 0x1001c4d20。
-+
-+## 限制
-+
-+- encrypt_initial 与 initial_secrets 是测试内的 RFC 9001 合成封装，与解码器共享 helper；因此该新增证据证明了跨包状态、乱序和 DCID 重新派生路径，但不是独立第三方加密实现或真实 Retry/peer 抓包。
-+- 0-RTT 包体没有 early secret，当前只按 Length 跳过；Handshake 解密和 peer 侧包序仍未覆盖。
-+- Retry 控制包本身、服务端 SCID 交换和真实 Retry 后的完整握手未覆盖。
-+- PacketTunnel Mach-O 执行、同机性能等价、W4 全局完成仍未验证。
-diff --git a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-index 3c8afa903a261ee39024eb82f1fde30672f1cc0b..8a01fb8f94109812f2f3fb4a12ad58df231ea7b0 100644
---- a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-+++ b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-@@ -190,3 +190,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
- - PID 23656 ShadowCore screen was read first; ClientBench PID 26476 was not used.
- - R056 decision: APPROVED_WITH_LIMITS. R055-F01 is closed by Length skipping for 0-RTT/Handshake plus coalesced and truncation regressions.
- - Evidence: fmt 0; new regression 1/0; wire 24/0/1; QUIC 34/0/6; exact release 1621/0/191; all exit 0. Retry/new-DCID, 0-RTT payload, natural multi-packet capture and PacketTunnel equivalence remain limited.
-+
-+## R057 checkpoint (2026-10-04)
-+
-+- Candidate bd950601503f4e085db22db1bbf8aaa724b1d709; fingerprint e23a6e07e1c68c95fa3f4866d27272e056cf027c602a46b115c7b999d48251cb; candidate matched before and after testing.
-+- PID 23656 ShadowCore screen was read first; ClientBench PID 26476 was not used.
-+- R057 decision: APPROVED_WITH_LIMITS. New encrypted multi-datagram test covers out-of-order CRYPTO and DCID-specific Initial secrets; synthetic encoder and decoder share RFC helper, so it is not independent peer evidence.
-+- Evidence: fmt 0; new test 1/0; wire 25/0/1; QUIC 35/0/6; exact release 1622/0/191; all exit 0. Real Retry control/Handshake/peer order, Mach-O and PacketTunnel equivalence remain limited.
-diff --git a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-index 68dd88ba1b518e4e843278745bf9a5a35ccc9a6a..64a1e62074c37415de48e6e4df4fdedef851dd97 100644
---- a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-+++ b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-@@ -1,5 +1,43 @@
- # Devin 交付状态
+diff --git a/ShadowRocket/ShadowCore-Windows/core/src/quic.rs b/ShadowRocket/ShadowCore-Windows/core/src/quic.rs
+index baa17491e384d9dd28d1950e71d6c17cf4b5068c..ee8dc893c8b0eae0612c9245dcfaa8066eed4cb3 100644
+--- a/ShadowRocket/ShadowCore-Windows/core/src/quic.rs
++++ b/ShadowRocket/ShadowCore-Windows/core/src/quic.rs
+@@ -1681,6 +1681,18 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+         Some(v)
+     }
  
-+## R056 — 加密级多包 CRYPTO 重组 + post-Retry key schedule 闭环
++    /// HKDF-Expand-Label `quic key`/`quic iv`/`quic hp` from a packet
++    /// protection secret — shared by initial and handshake spaces.
++    fn packet_keys(secret: &[u8]) -> ([u8; 16], [u8; 12], [u8; 16]) {
++        let mut key = [0u8; 16];
++        let mut iv = [0u8; 12];
++        let mut hp = [0u8; 16];
++        expand_label(secret, b"quic key", &mut key);
++        expand_label(secret, b"quic iv", &mut iv);
++        expand_label(secret, b"quic hp", &mut hp);
++        (key, iv, hp)
++    }
 +
-+R056 批准 0-RTT 修复但保留两条限制:①"自然多包 CRYPTO 未观察到,
-+合成分片是有界证明";②"Retry 后新 DCID 的 Initial key schedule 未
-+覆盖"。本轮补上解码器的**编码对侧**并给出真正多包证据
-+(commit `bd950601`):
+     /// RFC 9001 §5.2 client initial secrets for `dcid` — (key, iv, hp).
+     fn initial_secrets(dcid: &[u8]) -> ([u8; 16], [u8; 12], [u8; 16]) {
+         const SALT: [u8; 20] = [
+@@ -1690,13 +1702,21 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+         let (prk, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(&SALT), dcid);
+         let mut secret = [0u8; 32];
+         expand_label(&prk, b"client in", &mut secret);
+-        let mut key = [0u8; 16];
+-        let mut iv = [0u8; 12];
+-        let mut hp = [0u8; 16];
+-        expand_label(&secret, b"quic key", &mut key);
+-        expand_label(&secret, b"quic iv", &mut iv);
+-        expand_label(&secret, b"quic hp", &mut hp);
+-        (key, iv, hp)
++        packet_keys(&secret)
++    }
 +
-+- `initial_secrets(dcid)` —— 从 `initial_crypto` 抽出的 RFC 9001
-+  §5.2 密钥推导(编/解共用同一实现)。
-+- `vint`/`crypto_frame`/`encrypt_initial` —— 最小 varint 编码、
-+  CRYPTO 帧构造、以及**真实的受保护 Initial 生成器**:完整 AEAD
-+  seal + AES-128-ECB header-protection mask,产出与线上同构的包。
-+- `wire_tp_reassembles_across_separately_encrypted_initials`(新增):
-+  真实捕获的 crypto 流在 CH 中部切开,两半各封入**独立加密的**
-+  Initial(各自 pn、各自 AEAD tag、各自 HP mask、新 DCID `5a..`)、
-+  **第二个 datagram 先喂** → 解码与基准逐字节一致;第三臂把完整
-+  crypto 流封进**另一 DCID `9c..`**(post-Retry 重发形态)→ 解码
-+  一致 —— 证明 secrets 按每个 datagram 自己的 DCID 重推导。
-+
-+**命令与真实退出码**:
-+
-+```
-+cargo test wire_ -- --nocapture  # 25 passed; 0 failed — EXIT=0
-+cargo test quic                  # 35 passed; 0 failed; 6 ignored — EXIT=0
-+cargo fmt -- --check             # exit 0
-+```
-+
-+边界保留:合成 Initial 由同一套密钥推导构造(自洽闭环,非第三方
-+抓包);Handshake 解密、peer 侧包序仍不覆盖;quinn 残留 TP 分歧与
-+Mach-O 等价性 UNVERIFIED。
-+
-+status: READY_FOR_REVIEW
-+iteration: W4-001
-+candidate_head: bd950601503f4e085db22db1bbf8aaa724b1d709
-+candidate_fingerprint: e23a6e07e1c68c95fa3f4866d27272e056cf027c602a46b115c7b999d48251cb
-+feedback_seen: R056
-+updated_at: 2026-10-04
-+
- ## R055 — 0-RTT 长包头按 Length 跳过(F01 修复)
++    /// RFC 9001 §5.2 server initial secrets — same salt/DCID-derived PRK,
++    /// `server in` label. `odcid` is the client's original DCID, NOT the
++    /// DCID field inside the server's Initial (that is the client's SCID).
++    fn server_initial_secrets(odcid: &[u8]) -> ([u8; 16], [u8; 12], [u8; 16]) {
++        const SALT: [u8; 20] = [
++            0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8,
++            0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
++        ];
++        let (prk, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(&SALT), odcid);
++        let mut secret = [0u8; 32];
++        expand_label(&prk, b"server in", &mut secret);
++        packet_keys(&secret)
+     }
  
- R055-F01 指出:`initial_crypto` 把 `ptype==1` 的 0-RTT 与 Retry 一起落
-@@ -30,13 +68,6 @@ cargo test --release --bin shadowcore -- --test-threads=1
- Retry 后新 DCID key schedule、Handshake 解密仍不覆盖;quinn 残留
- TP 分歧与 Mach-O 等价性 UNVERIFIED。
+     /// QUIC varint encoder — minimal-length form.
+@@ -1774,17 +1794,22 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+         dgram
+     }
  
--status: READY_FOR_REVIEW
--iteration: W4-001
--candidate_head: 013b88e866f869c5ce45c9e4680a857603275482
--candidate_fingerprint: 38e6aee338afbfeae862971dcc7d97a9b1de91aaaada6efe293ba6f8649e9a75
--feedback_seen: R055
--updated_at: 2026-10-04
--
- ## R054 — CRYPTO 跨包重组闭环(multi-packet reassembly)
+-    /// Every CRYPTO fragment carried by every Initial packet inside `dgram`,
+-    /// keyed by crypto-stream offset. Coalesced long-header packets are
+-    /// walked via their Length fields; undecryptable packet types (Handshake
+-    /// from the peer's keys, 0-RTT early-data, Retry) are skipped by length —
+-    /// a client's first flight only ever carries Initials on the wire.
+-    fn initial_crypto(dgram: &[u8]) -> Vec<(u64, Vec<u8>)> {
++    /// Which endpoint emitted a datagram — selects the initial-secret label
++    /// and where the DCID for the PRK comes from. Client Initials key off
++    /// the packet's own DCID (post-Retry reissues carry the new one);
++    /// server Initials key off the client's ORIGINAL DCID (`odcid`), since
++    /// the DCID inside a server Initial is the client's SCID.
++    fn dgram_crypto(
++        dgram: &[u8],
++        odcid: &[u8],
++        server_dir: bool,
++        hs: Option<&([u8; 16], [u8; 12], [u8; 16])>,
++    ) -> Vec<(u8, u64, Vec<u8>)> {
+         use aes_gcm::aead::{Aead, KeyInit, Payload};
+         use cipher05::BlockCipherEncrypt;
  
- R054 点名限制:线级 TP 测试只覆盖**单个** Initial,未证明跨包 CRYPTO
-diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 33b7a4972cc35abace7bc5fdd6eeb9409133c381..264562a00e0f2ff97917fa1f82e22a2227683fda 100644
---- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-+++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -57,3 +57,18 @@ decision: APPROVED_WITH_LIMITS
- R055-F01 已关闭：ptype 1|2 按 Length 跳过，Retry/VN 终止；新回归覆盖 0-RTT 前置/后置 coalescing、截断和越界 Length。证据：fmt 0；wire 新测试 1/0；wire 套件 24/0/1；QUIC 34/0/6；exact release 1621/0/191，全部 exit 0。PID 23656 正确且先读屏，PID 26476 未使用。
+         let mut out = Vec::new();
+-        let mut secrets: Option<([u8; 16], [u8; 12], [u8; 16])> = None;
++        let mut init: Option<([u8; 16], [u8; 12], [u8; 16])> = None;
+         let mut pos = 0usize;
+         while pos + 40 <= dgram.len() {
+             let b0 = dgram[pos];
+@@ -1808,12 +1833,15 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+             };
+             i += scil_b as usize;
+             match ptype {
+-                0 => {
++                0 | 2 if ptype == 0 || hs.is_some() => {
+                     // Initial: token len + token, then Length, then pn+payload.
+-                    let Some(tok) = varint(dgram, &mut i) else {
+-                        break;
+-                    };
+-                    i += tok as usize;
++                    // Handshake: no token — Length directly.
++                    if ptype == 0 {
++                        let Some(tok) = varint(dgram, &mut i) else {
++                            break;
++                        };
++                        i += tok as usize;
++                    }
+                     let Some(plen) = varint(dgram, &mut i) else {
+                         break;
+                     };
+@@ -1821,12 +1849,18 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+                     let pn_off = i;
+                     let end = i + plen;
  
- 限制保持：0-RTT 包体、Retry 新 DCID、Handshake 解密、自然多包线上证据、PacketTunnel Mach-O 与性能等价未验证。
-+
-+## R057 — 加密级跨 datagram CRYPTO 重组与 post-Retry key schedule 复审
-+
-+review_id: R057
-+task_id: QUIC-wire-transport-parameter-multi-packet-reassembly
-+reviewed_branch: main
-+reviewed_head: bd950601503f4e085db22db1bbf8aaa724b1d709
-+candidate_head: bd950601503f4e085db22db1bbf8aaa724b1d709
-+reviewed_fingerprint: e23a6e07e1c68c95fa3f4866d27272e056cf027c602a46b115c7b999d48251cb
-+candidate_fingerprint: e23a6e07e1c68c95fa3f4866d27272e056cf027c602a46b115c7b999d48251cb
-+decision: APPROVED_WITH_LIMITS
-+
-+证据：fmt 0；新多包测试 1/0；wire 25/0/1；QUIC 35/0/6；exact release 1622/0/191，全部 exit 0。PID 23656 正确且先读屏，PID 26476 未使用。
-+
-+新增测试覆盖独立加密 Initial 的乱序跨 datagram CRYPTO 重组和不同 DCID 的 secrets 重推导。限制：合成封装与 decoder 共享 RFC helper，不是第三方实现；真实 Retry/Handshake/peer 包序、Mach-O 和 PacketTunnel 性能等价仍未验证。
-diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index ed73233ee32b998c4f83fad49d2f19314da298bf..bd085330a7e6196052edd6ff5de94bb434c17263 100644
---- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-+++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -295,3 +295,7 @@ Candidate c2a1333e / fingerprint db479c80… passed focused wire/reassembly test
- ## R056 — QUIC 0-RTT coalescing fix approved with limits
+-                    // RFC 9001 initial secrets — first Initial's DCID keys
+-                    // the salt; every Initial in this flight shares it.
+-                    if secrets.is_none() {
+-                        secrets = Some(initial_secrets(&dcid));
+-                    }
+-                    let (key, mut iv, hp) = secrets.unwrap();
++                    let (key, mut iv, hp) = if ptype == 0 {
++                        if init.is_none() {
++                            init = Some(if server_dir {
++                                server_initial_secrets(odcid)
++                            } else {
++                                initial_secrets(&dcid)
++                            });
++                        }
++                        init.unwrap()
++                    } else {
++                        *hs.unwrap()
++                    };
  
- Candidate 013b88e8 / fingerprint 38e6aee3 closes R055-F01. The decoder now skips both 0-RTT and Handshake long headers by Length, and the regression covers 0-RTT before/after Initial plus truncation and overrun declarations. Independent evidence: wire 24/0/1, QUIC 34/0/6, exact release 1621/0/191, all exit 0. Limits remain for 0-RTT payload decryption, Retry DCID/key schedule, natural multi-packet capture, Mach-O execution and PacketTunnel performance equivalence.
+                     // Header protection: AES-128-ECB over the 16-byte sample.
+                     let Some(sample) = dgram.get(pn_off + 4..pn_off + 20) else {
+@@ -1868,24 +1902,25 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+                         continue;
+                     };
+ 
+-                    // Collect every CRYPTO fragment — offset-keyed, gaps and
+-                    // retransmitted overlaps are reassembled downstream.
++                    // Collect every CRYPTO fragment — offset-keyed and tagged
++                    // by packet type since initial and handshake streams are
++                    // independent offset spaces. Frame types we cannot size
++                    // end the walk; all RFC 9000 §19 types are skipped so an
++                    // ACK leading a server Initial cannot hide its CRYPTO.
+                     let mut f = pt.as_slice();
+                     while let Some(&ty) = f.first() {
+-                        match ty {
+-                            0x00 | 0x01 => f = &f[1..], // PADDING / PING
+-                            0x06 => {
+-                                f = &f[1..];
+-                                let mut j = 0usize;
+-                                let Some(off) = varint(f, &mut j) else { break };
+-                                let Some(n) = varint(f, &mut j) else { break };
+-                                let n = n as usize;
+-                                let Some(data) = f.get(j..j + n) else { break };
+-                                out.push((off, data.to_vec()));
+-                                f = &f[j + n..];
+-                            }
+-                            _ => break,
++                        if ty == 0x06 {
++                            let mut j = 1usize;
++                            let Some(off) = varint(f, &mut j) else { break };
++                            let Some(n) = varint(f, &mut j) else { break };
++                            let n = n as usize;
++                            let Some(data) = f.get(j..j + n) else { break };
++                            out.push((ptype, off, data.to_vec()));
++                            f = &f[j + n..];
++                            continue;
+                         }
++                        let Some(n) = frame_end(f) else { break };
++                        f = &f[n..];
+                     }
+                     pos = end;
+                 }
+@@ -1904,6 +1939,131 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+         out
+     }
+ 
++    /// Total byte length of the frame at `f[0]` — every RFC 9000 §19 frame
++    /// type, so the CRYPTO walk is not derailed by an ACK or a CONNECTION_CLOSE
++    /// sitting before the fragment it needs. `None` = unknown/truncated.
++    fn frame_end(f: &[u8]) -> Option<usize> {
++        let mut j = 0usize;
++        let ty = varint(f, &mut j)?;
++        match ty {
++            0x00 | 0x01 | 0x1e => Some(j), // PADDING / PING / HANDSHAKE_DONE
++            0x02 | 0x03 => {
++                // ACK: largest, delay, range_count, first_range,
++                // then range_count × (gap, range), then ECN counts for 0x03.
++                varint(f, &mut j)?;
++                varint(f, &mut j)?;
++                let ranges = varint(f, &mut j)?;
++                varint(f, &mut j)?;
++                for _ in 0..ranges {
++                    varint(f, &mut j)?;
++                    varint(f, &mut j)?;
++                }
++                if ty == 0x03 {
++                    for _ in 0..3 {
++                        varint(f, &mut j)?;
++                    }
++                }
++                Some(j)
++            }
++            0x04 => {
++                // RESET_STREAM: id, error, final_size
++                for _ in 0..3 {
++                    varint(f, &mut j)?;
++                }
++                Some(j)
++            }
++            0x05 => {
++                varint(f, &mut j)?; // STOP_SENDING: id, error
++                varint(f, &mut j)?;
++                Some(j)
++            }
++            0x06 => {
++                // CRYPTO — caller needs offset+data, so this only advances.
++                varint(f, &mut j)?;
++                let n = varint(f, &mut j)? as usize;
++                f.get(j..j + n)?;
++                Some(j + n)
++            }
++            0x07 => {
++                // NEW_TOKEN: len + token
++                let n = varint(f, &mut j)? as usize;
++                f.get(j..j + n)?;
++                Some(j + n)
++            }
++            0x08..=0x0f => {
++                // STREAM: bit2 OFF, bit1 LEN, bit0 FIN
++                varint(f, &mut j)?; // stream id
++                if ty & 0x04 != 0 {
++                    varint(f, &mut j)?; // offset
++                }
++                let n = if ty & 0x02 != 0 {
++                    varint(f, &mut j)? as usize
++                } else {
++                    f.len() - j
++                };
++                f.get(j..j + n)?;
++                Some(j + n)
++            }
++            0x10 | 0x12 | 0x13 | 0x14 | 0x16 | 0x17 | 0x19 => {
++                varint(f, &mut j)?;
++                Some(j)
++            }
++            0x11 | 0x15 => {
++                varint(f, &mut j)?;
++                varint(f, &mut j)?;
++                Some(j)
++            }
++            0x18 => {
++                // NEW_CONNECTION_ID: seq, retire, cid_len(1), cid, token(16)
++                varint(f, &mut j)?;
++                varint(f, &mut j)?;
++                let l = *f.get(j)? as usize;
++                j += 1;
++                f.get(j..j + l + 16)?;
++                Some(j + l + 16)
++            }
++            0x1a | 0x1b => {
++                f.get(j..j + 8)?;
++                Some(j + 8)
++            }
++            0x1c => {
++                // CONNECTION_CLOSE (transport): err, frame_type, reason_len, reason
++                varint(f, &mut j)?;
++                varint(f, &mut j)?;
++                let n = varint(f, &mut j)? as usize;
++                f.get(j..j + n)?;
++                Some(j + n)
++            }
++            0x1d => {
++                // CONNECTION_CLOSE (application): err, reason_len, reason
++                varint(f, &mut j)?;
++                let n = varint(f, &mut j)? as usize;
++                f.get(j..j + n)?;
++                Some(j + n)
++            }
++            0x30 => Some(f.len()), // DATAGRAM without LEN runs to the end
++            0x31 => {
++                let n = varint(f, &mut j)? as usize;
++                f.get(j..j + n)?;
++                Some(j + n)
++            }
++            _ => None,
++        }
++    }
 +
-+## R057 — encrypted multi-datagram CRYPTO reassembly approved with limits
++    /// Every CRYPTO fragment carried by every Initial packet inside `dgram`,
++    /// keyed by crypto-stream offset. Coalesced long-header packets are
++    /// walked via their Length fields; undecryptable packet types (Handshake
++    /// from the peer's keys, 0-RTT early-data, Retry) are skipped by length —
++    /// a client's first flight only ever carries Initials on the wire.
++    fn initial_crypto(dgram: &[u8]) -> Vec<(u64, Vec<u8>)> {
++        dgram_crypto(dgram, &[], false, None)
++            .into_iter()
++            .filter(|(t, _, _)| *t == 0)
++            .map(|(_, off, data)| (off, data))
++            .collect()
++    }
 +
-+Candidate bd950601 / fingerprint e23a6e07 closes the earlier synthetic-only gap with separately AEAD/HP-protected Initials, out-of-order fragments, and a different-DCID derivation arm. Evidence: wire 25/0/1, QUIC 35/0/6, exact release 1622/0/191, all exit 0. The encoder and decoder share the RFC helper, so this is self-consistent rather than independent peer evidence. Retry control, Handshake decryption, peer packet ordering, Mach-O execution and PacketTunnel performance equivalence remain unverified.
+     /// Reassemble offset-keyed CRYPTO fragments into the contiguous prefix of
+     /// the crypto stream. Overlapping (retransmitted) fragments are trimmed;
+     /// the stream stops at the first gap.
+@@ -1953,6 +2113,70 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+         None
+     }
+ 
++    /// Walk TLS handshake messages in the server's reassembled handshake
++    /// crypto stream until EncryptedExtensions (0x08) yields the server's
++    /// transport parameters — the peer-side answer to `tp_from_crypto`.
++    fn ee_transport_params(stream: &[u8]) -> Option<qp::transport_parameters::TransportParameters> {
++        let mut p = 0usize;
++        while p + 4 <= stream.len() {
++            let ty = stream[p];
++            let l = ((stream[p + 1] as usize) << 16)
++                | ((stream[p + 2] as usize) << 8)
++                | stream[p + 3] as usize;
++            let body = stream.get(p + 4..p + 4 + l)?;
++            if ty == 0x08 {
++                if body.len() < 2 {
++                    return None;
++                }
++                let total = ((body[0] as usize) << 8) | body[1] as usize;
++                let mut q = 2usize;
++                let end = q + total;
++                while q + 4 <= end {
++                    let ety = ((body[q] as usize) << 8) | body[q + 1] as usize;
++                    let n = ((body[q + 2] as usize) << 8) | body[q + 3] as usize;
++                    q += 4;
++                    if ety == 0x39 {
++                        let mut blob = body.get(q..q + n)?;
++                        return qp::transport_parameters::TransportParameters::read(
++                            qp::Side::Client,
++                            &mut blob,
++                        )
++                        .ok();
++                    }
++                    q += n;
++                }
++                return None;
++            }
++            p += 4 + l;
++        }
++        None
++    }
++
++    /// rustls `KeyLog` collecting labeled secrets — the same material
++    /// SSLKEYLOGFILE captures, kept in memory for the wire tests.
++    #[derive(Debug, Default)]
++    struct Keylog(std::sync::Mutex<Vec<(String, Vec<u8>)>>);
++
++    impl rustls::KeyLog for Keylog {
++        fn log(&self, label: &str, _client_random: &[u8], secret: &[u8]) {
++            self.0
++                .lock()
++                .unwrap()
++                .push((label.to_string(), secret.to_vec()));
++        }
++    }
++
++    impl Keylog {
++        fn get(&self, label: &str) -> Option<Vec<u8>> {
++            self.0
++                .lock()
++                .unwrap()
++                .iter()
++                .find(|(l, _)| l == label)
++                .map(|(_, s)| s.clone())
++        }
++    }
++
+     /// Walk TLS handshake messages in the reassembled crypto stream until a
+     /// ClientHello yields transport parameters.
+     fn tp_from_crypto(crypto: &[u8]) -> Option<qp::transport_parameters::TransportParameters> {
+@@ -2293,4 +2517,199 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+             baseline,
+         );
+     }
++
++    /// The peer side of the wire: drive a real client↔server handshake fully
++    /// in-process, capture every datagram both ways, then decrypt the
++    /// server's Initial (`server in` secrets off the client's original DCID)
++    /// and its Handshake packets (keylog-supplied traffic secrets). Asserts
++    /// the server Initial carries a ServerHello and that the
++    /// EncryptedExtensions `quic_transport_parameters` extension decodes to
++    /// exactly the transport config handed to the server.
++    #[test]
++    fn wire_server_flight_decodes_initial_and_handshake_tp() {
++        let client_addr: SocketAddr = "127.0.0.1:55555".parse().unwrap();
++        let server_addr: SocketAddr = "127.0.0.1:4433".parse().unwrap();
++
++        // Client endpoint with a collecting KeyLog.
++        let kl = Arc::new(Keylog::default());
++        // Pin the suite: our handshake-packet decoder implements the
++        // RFC 9001 AES-128-GCM/SHA-256 schedule only.
++        let mut tls = crate::tls::insecure_config_aes128();
++        tls.key_log = kl.clone();
++        tls.alpn_protocols = vec![b"hq-29".to_vec()];
++        let qtls = qp::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
++        let mut ccfg = ClientConfig::new(Arc::new(qtls));
++        ccfg.transport_config(transport_config_h3(30, ""));
++        let mut cep = Endpoint::new(Arc::new(EndpointConfig::default()), None, false, None);
++        let (_ch, mut cconn) = cep
++            .connect(Instant::now(), ccfg, server_addr, "quic.test")
++            .unwrap();
++
++        // Server endpoint — echo_server's config minus the socket.
++        let mut stls = rustls::ServerConfig::builder()
++            .with_no_client_auth()
++            .with_single_cert(
++                vec![
++                    CertificateDer::from(pem_der(LEAF_PEM)),
++                    CertificateDer::from(pem_der(CA_PEM)),
++                ],
++                PrivateKeyDer::try_from(pem_der(KEY_PEM)).expect("key"),
++            )
++            .expect("server tls");
++        stls.alpn_protocols = vec![b"hq-29".to_vec()];
++        let qstls = qp::crypto::rustls::QuicServerConfig::try_from(stls).unwrap();
++        let mut scfg = qp::ServerConfig::with_crypto(Arc::new(qstls));
++        scfg.transport_config(transport_config(5, ""));
++        let mut sep_cfg = EndpointConfig::default();
++        sep_cfg.max_udp_payload_size(1200).unwrap();
++        let mut sep = Endpoint::new(Arc::new(sep_cfg), Some(Arc::new(scfg)), true, None);
++
++        let mut sconn: Option<(ConnectionHandle, Connection)> = None;
++        let mut client_dgrams: Vec<Vec<u8>> = Vec::new();
++        let mut server_dgrams: Vec<Vec<u8>> = Vec::new();
++        let mut out = Vec::with_capacity(16384);
++        let mut tx = Vec::with_capacity(16384);
++        let mut now = Instant::now();
++        for _ in 0..2000 {
++            // Drain client transmits into the server endpoint.
++            loop {
++                tx.clear();
++                let Some(t) = cconn.poll_transmit(now, 1, &mut tx) else {
++                    break;
++                };
++                let dgram = tx[..t.size].to_vec();
++                client_dgrams.push(dgram.clone());
++                out.clear();
++                match sep.handle(
++                    now,
++                    client_addr,
++                    Some(server_addr.ip()),
++                    None,
++                    BytesMut::from(&dgram[..]),
++                    &mut out,
++                ) {
++                    Some(DatagramEvent::NewConnection(inc)) => {
++                        out.clear();
++                        match sep.accept(inc, now, &mut out, None) {
++                            Ok(c) => sconn = Some(c),
++                            Err(e) => {
++                                if let Some(t) = e.response {
++                                    server_dgrams.push(out[..t.size].to_vec());
++                                }
++                            }
++                        }
++                    }
++                    Some(DatagramEvent::ConnectionEvent(_, ev)) => {
++                        if let Some((_, c)) = sconn.as_mut() {
++                            c.handle_event(ev);
++                        }
++                    }
++                    Some(DatagramEvent::Response(t)) => {
++                        server_dgrams.push(out[..t.size].to_vec());
++                    }
++                    None => {}
++                }
++            }
++            // Server endpoint events and transmits back into the client.
++            if let Some((h, c)) = sconn.as_mut() {
++                while let Some(ev) = c.poll_endpoint_events() {
++                    if let Some(ce) = sep.handle_event(*h, ev) {
++                        c.handle_event(ce);
++                    }
++                }
++                loop {
++                    tx.clear();
++                    let Some(t) = c.poll_transmit(now, 1, &mut tx) else {
++                        break;
++                    };
++                    let dgram = tx[..t.size].to_vec();
++                    server_dgrams.push(dgram.clone());
++                    out.clear();
++                    if let Some(DatagramEvent::ConnectionEvent(_, ev)) = cep.handle(
++                        now,
++                        server_addr,
++                        Some(client_addr.ip()),
++                        None,
++                        BytesMut::from(&dgram[..]),
++                        &mut out,
++                    ) {
++                        cconn.handle_event(ev);
++                    }
++                }
++            }
++            while let Some(ev) = cconn.poll_endpoint_events() {
++                if let Some(ce) = cep.handle_event(_ch, ev) {
++                    cconn.handle_event(ce);
++                }
++            }
++            if cconn.poll_timeout().is_some_and(|t| t <= now) {
++                cconn.handle_timeout(now);
++            }
++            if let Some((_, c)) = sconn.as_mut() {
++                if c.poll_timeout().is_some_and(|t| t <= now) {
++                    c.handle_timeout(now);
++                }
++            }
++            if kl.get("SERVER_HANDSHAKE_TRAFFIC_SECRET").is_some()
++                && server_dgrams.iter().any(|d| {
++                    dgram_crypto(d, &odcid_of(&client_dgrams), true, hs_keys(&kl).as_ref())
++                        .iter()
++                        .any(|(t, _, _)| *t == 2)
++                })
++            {
++                break;
++            }
++            now += Duration::from_millis(1);
++        }
++
++        // The client's original DCID keys the server's initial secrets.
++        fn odcid_of(client_dgrams: &[Vec<u8>]) -> Vec<u8> {
++            let d0 = &client_dgrams[0];
++            let dcil = d0[5] as usize;
++            d0[6..6 + dcil].to_vec()
++        }
++        fn hs_keys(kl: &Keylog) -> Option<([u8; 16], [u8; 12], [u8; 16])> {
++            kl.get("SERVER_HANDSHAKE_TRAFFIC_SECRET")
++                .map(|s| packet_keys(&s))
++        }
++        let odcid = odcid_of(&client_dgrams);
++        assert!(
++            kl.get("SERVER_HANDSHAKE_TRAFFIC_SECRET").is_some(),
++            "no hs secret logged"
++        );
++
++        // Server Initial crypto → a ServerHello (msg type 0x02) leads.
++        // Server Handshake crypto → EE → server transport parameters.
++        let mut ifrags = Vec::new();
++        let mut hfrags = Vec::new();
++        let hsk = hs_keys(&kl);
++        for d in &server_dgrams {
++            for (t, off, data) in dgram_crypto(d, &odcid, true, hsk.as_ref()) {
++                match t {
++                    0 => ifrags.push((off, data)),
++                    2 => hfrags.push((off, data)),
++                    _ => {}
++                }
++            }
++        }
++        let istream = reassemble(&ifrags);
++        assert!(
++            istream.len() > 4 && istream[0] == 0x02,
++            "no ServerHello: {istream:?}"
++        );
++
++        let hstream = reassemble(&hfrags);
++        let stp = ee_transport_params(&hstream).expect("server TP in EE");
++        let d = format!("{stp:?}");
++        // Server ran transport_config(5, "") — the TUIC class.
++        for want in [
++            "initial_max_stream_data_bidi_local: 131072",
++            "initial_max_data: 67108864",
++            "initial_max_streams_bidi: 100",
++            "initial_max_streams_uni: 100",
++            "max_udp_payload_size: 1200",
++        ] {
++            assert!(d.contains(want), "{want} not in {d}");
++        }
++    }
+ }
+diff --git a/ShadowRocket/ShadowCore-Windows/core/src/tls.rs b/ShadowRocket/ShadowCore-Windows/core/src/tls.rs
+index 355f6bb978eb9aeaca6aaacce554b46e64c73141..9f623bb3ec2e1d3374370cd9d5c5aecf14c67282 100644
+--- a/ShadowRocket/ShadowCore-Windows/core/src/tls.rs
++++ b/ShadowRocket/ShadowCore-Windows/core/src/tls.rs
+@@ -437,6 +437,23 @@ pub fn insecure_config() -> ClientConfig {
+         .with_no_client_auth()
+ }
+ 
++/// `insecure_config` pinned to TLS_AES_128_GCM_SHA256 — the wire-decode tests
++/// only implement the RFC 9001 AES-128-GCM/SHA-256 packet-protection schedule,
++/// so the negotiated suite must not drift to AES-256 or ChaCha20.
++#[cfg(test)]
++pub(crate) fn insecure_config_aes128() -> ClientConfig {
++    let mut provider = rustls::crypto::ring::default_provider();
++    provider
++        .cipher_suites
++        .retain(|c| c.suite() == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
++    ClientConfig::builder_with_provider(provider.into())
++        .with_safe_default_protocol_versions()
++        .unwrap()
++        .dangerous()
++        .with_custom_certificate_verifier(Arc::new(NoVerify))
++        .with_no_client_auth()
++}
++
+ /// `connect` with a caller-supplied `ClientConfig` — MASQUE's `masque_tls_init`
+ /// needs a custom verifier (SPKI pin) plus a client certificate, neither of
+ /// which the fixed builders above express.
