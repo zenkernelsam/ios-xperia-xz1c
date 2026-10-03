@@ -738,6 +738,8 @@ impl Backend for Tuic {
             sess: Arc::new(Mutex::new(s)),
             id: sid,
             fin_sent: false,
+            nb: std::cell::Cell::new(false),
+            killed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }))
     }
 
@@ -771,16 +773,55 @@ struct TuicStream {
     sess: Arc<Mutex<Session>>,
     id: StreamId,
     fin_sent: bool,
+    /// Caller-visible raw mode — `set_nonblocking(true)` surfaces a
+    /// flow-control `Blocked` as `WouldBlock` instead of parking.
+    nb: std::cell::Cell<bool>,
+    /// Whole-flow abort — shared across `dup` halves so `kill()` wakes a
+    /// sibling parked in read/write without the session mutex.
+    killed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl TuicStream {
+    /// The steady-state stream op — mirrors `QuicStream::io`: `Blocked`
+    /// is flow-control backpressure, wait on the QUIC socket and retry.
+    /// `nb` callers keep raw `WouldBlock`; a kill aborts the park within
+    /// one 50 ms poll interval. The session mutex is **released while
+    /// parked** — a blocked reader must not starve the sibling writer.
+    fn io<R>(&self, mut op: impl FnMut(&mut Session) -> io::Result<R>) -> io::Result<R> {
+        loop {
+            let mut s = self.sess.lock().expect("tuic session");
+            if self.killed.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "tuic: stream killed",
+                ));
+            }
+            if let Some(e) = s.dead.take() {
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, e));
+            }
+            s.pump()?;
+            match op(&mut s) {
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock && !self.nb.get() => {
+                    let fd = s.q.poll_socket();
+                    drop(s);
+                    match fd {
+                        Some(fd) => {
+                            let mut fds = [crate::poller::PollFd::new(fd, crate::poller::POLLIN)];
+                            let _ = crate::poller::poll(&mut fds, 50);
+                        }
+                        None => std::thread::sleep(std::time::Duration::from_millis(50)),
+                    }
+                }
+                r => return r,
+            }
+        }
+    }
 }
 
 impl Read for TuicStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut s = self.sess.lock().expect("tuic session");
-        if let Some(e) = s.dead.take() {
-            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, e));
-        }
-        s.pump()?;
-        s.q.stream_read(self.id, buf)
+        let id = self.id;
+        self.io(|s| s.q.stream_read(id, buf))
     }
 }
 
@@ -789,25 +830,23 @@ impl Write for TuicStream {
         if buf.is_empty() {
             return Ok(0);
         }
-        let mut s = self.sess.lock().expect("tuic session");
-        if let Some(e) = s.dead.take() {
-            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, e));
-        }
         if self.fin_sent {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "tuic: FIN sent"));
         }
-        s.pump()?;
-        let r = s.q.stream_write(self.id, buf);
-        // `doWriteQuicDataWithItem` — a non-transient `sendBytes` errno is
-        // `write stream => %u error => %s`, a session kill. Stopped /
-        // closed-stream write errors are the -221..-219 stream-close arm
-        // and stay `BrokenPipe` for the caller.
-        if let Some(e) = s.q.send_err() {
-            let reason = format!("write stream => {} error => {e}", u64::from(self.id));
-            s.dead = Some(reason.clone());
-            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, reason));
-        }
-        r
+        let id = self.id;
+        self.io(|s| {
+            let r = s.q.stream_write(id, buf);
+            // `doWriteQuicDataWithItem` — a non-transient `sendBytes`
+            // errno is `write stream => %u error => %s`, a session kill.
+            // Stopped / closed-stream write errors are the -221..-219
+            // stream-close arm and stay `BrokenPipe` for the caller.
+            if let Some(e) = s.q.send_err() {
+                let reason = format!("write stream => {} error => {e}", u64::from(id));
+                s.dead = Some(reason.clone());
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, reason));
+            }
+            r
+        })
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -821,7 +860,26 @@ impl Stream for TuicStream {
             sess: Arc::clone(&self.sess),
             id: self.id,
             fin_sent: self.fin_sent,
+            nb: std::cell::Cell::new(self.nb.get()),
+            killed: std::sync::Arc::clone(&self.killed),
         }))
+    }
+
+    /// `closeSocket` — whole-flow abort: the flag wakes parked sibling
+    /// reads within a poll interval; the reset reaches the peer when the
+    /// session lock frees.
+    fn kill(&self) -> io::Result<()> {
+        self.killed
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Ok(mut s) = self.sess.try_lock() {
+            let _ = s.q.stream_reset(self.id, 0);
+        }
+        Ok(())
+    }
+
+    fn set_nonblocking(&self, nb: bool) -> io::Result<()> {
+        self.nb.set(nb);
+        Ok(())
     }
 
     fn shutdown_write(&self) -> io::Result<()> {

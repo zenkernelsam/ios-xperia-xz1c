@@ -802,45 +802,59 @@ impl QuicStream {
     }
 }
 
-/// One pump-and-op round; `nb == false` polls the socket and retries until the
-/// stream moves or the connection dies — the synchronous shape of
-/// `DLWQuicSocket`'s dispatch-source callback loop. `killed` is checked every
-/// round so `Stream::kill` wakes a parked op within one poll interval.
-macro_rules! quic_io {
-    ($s:expr, $nb:expr, $shared:expr, $op:expr) => {{
+impl QuicStream {
+    /// One pump-and-op round; `nb == false` parks on the UDP socket and
+    /// retries until the stream moves or the connection dies — the
+    /// synchronous shape of `DLWQuicSocket`'s dispatch-source callback
+    /// loop. `killed` is checked every round so `Stream::kill` wakes a
+    /// parked op within one poll interval. The session mutex is
+    /// **released while parked**: a blocked reader must not starve the
+    /// sibling writer (the dup'd halves share this lock), and both must
+    /// still see `killed` the next round.
+    fn io<R>(&self, mut op: impl FnMut(&mut StreamInner) -> io::Result<R>) -> io::Result<R> {
         loop {
-            if $shared.killed.load(std::sync::atomic::Ordering::Acquire) {
+            let mut s = self.inner.m.lock().expect("quic stream");
+            if self.inner.killed.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
                     "quic: stream killed",
                 ));
             }
-            if let Some(reason) = $s.q.lost() {
+            if let Some(reason) = s.q.lost() {
                 // `doReadData` — `sslError` → the cert error, any other
                 // read_pkt failure → `ngtcp2_conn_read_pkt => %s`.
-                let named = if $s.q.lost_crypto() {
+                let named = if s.q.lost_crypto() {
                     format!("cert verify error => {reason}")
                 } else {
                     format!("ngtcp2_conn_read_pkt => {reason}")
                 };
                 return Err(io::Error::new(io::ErrorKind::ConnectionAborted, named));
             }
-            $s.q.pump()?;
-            match $op {
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock && !$nb => {
-                    $s.q.poll_wait(Duration::from_millis(50))?;
+            s.q.pump()?;
+            let nb = s.nb;
+            match op(&mut s) {
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock && !nb => {
+                    // Park WITHOUT the lock: `poll` on the raw socket —
+                    // pump runs next round after re-acquiring.
+                    let fd = s.q.poll_socket();
+                    drop(s);
+                    match fd {
+                        Some(fd) => {
+                            let mut fds = [crate::poller::PollFd::new(fd, crate::poller::POLLIN)];
+                            let _ = crate::poller::poll(&mut fds, 50);
+                        }
+                        None => std::thread::sleep(Duration::from_millis(50)),
+                    }
                 }
                 r => return r,
             }
         }
-    }};
+    }
 }
 
 impl Read for QuicStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut s = self.inner.m.lock().expect("quic stream");
-        let (nb, id) = (s.nb, s.id);
-        quic_io!(s, nb, &self.inner, s.q.stream_read(id, buf))
+        self.io(|s| s.q.stream_read(s.id, buf))
     }
 }
 
@@ -849,15 +863,14 @@ impl Write for QuicStream {
         if buf.is_empty() {
             return Ok(0);
         }
-        let mut s = self.inner.m.lock().expect("quic stream");
-        if s.fin {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "quic: stream finished",
-            ));
-        }
-        let (nb, id) = (s.nb, s.id);
-        quic_io!(s, nb, &self.inner, {
+        self.io(|s| {
+            if s.fin {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "quic: stream finished",
+                ));
+            }
+            let id = s.id;
             match s.q.stream_write(id, buf) {
                 // `doWriteData` — a `sendBytes` failure is
                 // `closeWithReason:@"quic socket write error => %s"`: the

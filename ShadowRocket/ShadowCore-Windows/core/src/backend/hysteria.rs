@@ -1230,6 +1230,8 @@ impl Backend for Hysteria {
             id: sid,
             leftover: buf,
             fin_sent: false,
+            nb: std::cell::Cell::new(false),
+            killed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }))
     }
 
@@ -1317,6 +1319,54 @@ struct HyStream {
     /// Response bytes past the handshake — already-read payload.
     leftover: Vec<u8>,
     fin_sent: bool,
+    /// Caller-visible raw mode — `set_nonblocking(true)` makes a
+    /// flow-control `Blocked` surface as `WouldBlock` instead of
+    /// parking on the QUIC socket. Per-handle intent, like
+    /// `TcpStreamBox::raw`.
+    nb: std::cell::Cell<bool>,
+    /// Whole-flow abort flag — shared across `dup` halves so `kill()`
+    /// wakes a sibling parked in read/write without needing the session
+    /// mutex it may be holding.
+    killed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl HyStream {
+    /// The steady-state stream op — mirrors `QuicStream::io`: a
+    /// `Blocked` write/read is flow-control backpressure, not an error;
+    /// park on the QUIC socket and retry. `nb` callers keep the raw
+    /// `WouldBlock`; a killed stream aborts the park within one 50 ms
+    /// poll interval. The session mutex is **released while parked** —
+    /// a blocked reader must not starve the sibling writer on the same
+    /// stream.
+    fn io<R>(&self, mut op: impl FnMut(&mut Session) -> io::Result<R>) -> io::Result<R> {
+        loop {
+            let mut s = self.sess.lock().expect("hysteria session");
+            if self.killed.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "hysteria: stream killed",
+                ));
+            }
+            if let Some(e) = s.dead.take() {
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, e));
+            }
+            s.pump()?;
+            match op(&mut s) {
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock && !self.nb.get() => {
+                    let fd = s.q.poll_socket();
+                    drop(s);
+                    match fd {
+                        Some(fd) => {
+                            let mut fds = [crate::poller::PollFd::new(fd, crate::poller::POLLIN)];
+                            let _ = crate::poller::poll(&mut fds, 50);
+                        }
+                        None => std::thread::sleep(Duration::from_millis(50)),
+                    }
+                }
+                r => return r,
+            }
+        }
+    }
 }
 
 impl Read for HyStream {
@@ -1327,12 +1377,8 @@ impl Read for HyStream {
             self.leftover.drain(..n);
             return Ok(n);
         }
-        let mut s = self.sess.lock().expect("hysteria session");
-        if let Some(e) = s.dead.take() {
-            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, e));
-        }
-        s.pump()?;
-        s.q.stream_read(self.id, buf)
+        let id = self.id;
+        self.io(|s| s.q.stream_read(id, buf))
     }
 }
 
@@ -1341,27 +1387,25 @@ impl Write for HyStream {
         if buf.is_empty() {
             return Ok(0);
         }
-        let mut s = self.sess.lock().expect("hysteria session");
-        if let Some(e) = s.dead.take() {
-            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, e));
-        }
         if self.fin_sent {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "hysteria: FIN sent",
             ));
         }
-        s.pump()?;
-        let r = s.q.stream_write(self.id, buf);
-        // `doWriteDataWithSocket` — a non-transient errno is
-        // `write %s => %u error => %s`, a session kill; ngtcp2's
-        // {-221,-222,-223} arm only closes the stream and stays BrokenPipe.
-        if let Some(e) = s.q.send_err() {
-            let reason = format!("write stream => {} error => {e}", u64::from(self.id));
-            s.dead = Some(reason.clone());
-            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, reason));
-        }
-        r
+        let id = self.id;
+        self.io(|s| {
+            let r = s.q.stream_write(id, buf);
+            // `doWriteDataWithSocket` — a non-transient errno is
+            // `write %s => %u error => %s`, a session kill; ngtcp2's
+            // {-221,-222,-223} arm only closes the stream and stays BrokenPipe.
+            if let Some(e) = s.q.send_err() {
+                let reason = format!("write stream => {} error => {e}", u64::from(id));
+                s.dead = Some(reason.clone());
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, reason));
+            }
+            r
+        })
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -1376,7 +1420,26 @@ impl Stream for HyStream {
             id: self.id,
             leftover: self.leftover.clone(),
             fin_sent: self.fin_sent,
+            nb: std::cell::Cell::new(self.nb.get()),
+            killed: Arc::clone(&self.killed),
         }))
+    }
+
+    /// `closeSocket` — whole-flow abort: the flag wakes parked sibling
+    /// reads within a poll interval even while they hold the session
+    /// mutex; the reset reaches the peer when the lock frees.
+    fn kill(&self) -> io::Result<()> {
+        self.killed
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Ok(mut s) = self.sess.try_lock() {
+            let _ = s.q.stream_reset(self.id, 0);
+        }
+        Ok(())
+    }
+
+    fn set_nonblocking(&self, nb: bool) -> io::Result<()> {
+        self.nb.set(nb);
+        Ok(())
     }
 
     fn shutdown_write(&self) -> io::Result<()> {

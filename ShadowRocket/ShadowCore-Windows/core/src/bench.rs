@@ -323,6 +323,44 @@ mod tests {
         (s, t0.elapsed())
     }
 
+    /// Cancellation + forced wake for a cell's client sockets: the flag
+    /// breaks per-chunk loops, `shutdown` wakes non-parked callers, and
+    /// the per-op `SOCK_OP_TIMEOUT` bounds any parked blocking call.
+    struct Cancel {
+        stop: std::sync::atomic::AtomicBool,
+        socks: std::sync::Mutex<Vec<TcpStream>>,
+    }
+
+    impl Cancel {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                stop: std::sync::atomic::AtomicBool::new(false),
+                socks: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+        /// Register a client socket so cancel can force it closed.
+        fn watch(&self, s: &TcpStream) {
+            let _ = s.set_read_timeout(Some(SOCK_OP_TIMEOUT));
+            let _ = s.set_write_timeout(Some(SOCK_OP_TIMEOUT));
+            if let Ok(d) = s.try_clone() {
+                self.socks.lock().unwrap().push(d);
+            }
+        }
+        fn fire(&self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            for s in self.socks.lock().unwrap().drain(..) {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+        }
+        fn stopped(&self) -> bool {
+            self.stop.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    /// Any blocking client op parks at most this long — the wedge bound
+    /// a cancelled cell is confirmed dead within.
+    const SOCK_OP_TIMEOUT: Duration = Duration::from_secs(15);
+
     /// `concurrency` clients × `total` bytes each of upload, wall-timed.
     fn upload_run(
         proxy: std::net::SocketAddr,
@@ -330,18 +368,27 @@ mod tests {
         concurrency: usize,
         total: usize,
         connect: fn(std::net::SocketAddr, std::net::SocketAddr) -> (TcpStream, Duration),
+        cancel: &Arc<Cancel>,
     ) -> (f64, Duration) {
         let t0 = Instant::now();
         let mut hs = Vec::with_capacity(concurrency);
         for _ in 0..concurrency {
+            let cancel = Arc::clone(cancel);
             hs.push(thread::spawn(move || {
                 let (mut s, _) = connect(proxy, sink);
+                cancel.watch(&s);
                 let b = vec![0xA5u8; CHUNK];
                 let mut left = total;
-                while left > 0 {
+                while left > 0 && !cancel.stopped() {
                     let w = left.min(CHUNK);
-                    s.write_all(&b[..w]).unwrap();
-                    left -= w;
+                    match s.write_all(&b[..w]) {
+                        Ok(()) => left -= w,
+                        Err(e) if cancel.stopped() => {
+                            eprintln!("B0 client-cancelled upload ({e})");
+                            break;
+                        }
+                        Err(e) => panic!("client upload: {e}"),
+                    }
                 }
             }));
         }
@@ -361,26 +408,34 @@ mod tests {
         concurrency: usize,
         total: usize,
         connect: fn(std::net::SocketAddr, std::net::SocketAddr) -> (TcpStream, Duration),
+        cancel: &Arc<Cancel>,
     ) -> (f64, f64) {
         let t0 = Instant::now();
         let mut hs = Vec::with_capacity(concurrency);
         let ttfbs = Arc::new(std::sync::Mutex::new(Vec::new()));
         for _ in 0..concurrency {
             let ttfbs = Arc::clone(&ttfbs);
+            let cancel = Arc::clone(&cancel);
             hs.push(thread::spawn(move || {
                 let t_in = Instant::now();
                 let (mut s, _) = connect(proxy, source);
+                cancel.watch(&s);
                 let mut b = vec![0u8; CHUNK];
                 let f0 = Instant::now();
-                let n = s.read(&mut b).unwrap();
+                let n = match s.read(&mut b) {
+                    Ok(n) => n,
+                    Err(_e) if cancel.stopped() => return,
+                    Err(e) => panic!("client download: {e}"),
+                };
                 let ttfb = f0.elapsed().as_secs_f64() * 1000.0;
-                let mut left = total - n;
-                while left > 0 {
-                    let r = s.read(&mut b).unwrap();
-                    if r == 0 {
-                        break;
+                let mut left = total.saturating_sub(n);
+                while left > 0 && !cancel.stopped() {
+                    match s.read(&mut b) {
+                        Ok(0) => break,
+                        Ok(r) => left -= r,
+                        Err(_e) if cancel.stopped() => break,
+                        Err(e) => panic!("client download: {e}"),
                     }
-                    left -= r;
                 }
                 ttfbs.lock().unwrap().push((ttfb, t_in.elapsed()));
             }));
@@ -463,17 +518,41 @@ mod tests {
         })
     }
 
-    /// Build identity for the record — the git HEAD the binary came from.
+    /// Build identity for the record — the git HEAD the binary came
+    /// from. `.git` may sit several directories up (the worktree is a
+    /// shared monorepo checkout) or be a worktree pointer file, so walk
+    /// ancestors instead of assuming a fixed depth.
     fn build_id() -> String {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let head = root.join(".git/HEAD");
+        let mut dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .canonicalize()
+            .unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").into());
+        let git = loop {
+            let cand = dir.join(".git");
+            if cand.is_dir() {
+                break Some(cand);
+            }
+            if cand.is_file() {
+                // worktree/submodule pointer: "gitdir: <path>"
+                if let Ok(t) = std::fs::read_to_string(&cand) {
+                    if let Some(p) = t.trim().strip_prefix("gitdir: ") {
+                        break Some(std::path::PathBuf::from(p.trim()));
+                    }
+                }
+            }
+            if !dir.pop() {
+                break None;
+            }
+        };
+        let Some(git) = git else {
+            return "unknown".into();
+        };
+        let head = git.join("HEAD");
         if let Ok(h) = std::fs::read_to_string(&head) {
             if let Some(r) = h.trim().strip_prefix("ref: ") {
-                if let Ok(c) = std::fs::read_to_string(root.join(".git").join(r)) {
+                if let Ok(c) = std::fs::read_to_string(git.join(r)) {
                     return c.trim().to_string();
                 }
-                // packed-refs fallback
-                if let Ok(pr) = std::fs::read_to_string(root.join(".git/packed-refs")) {
+                if let Ok(pr) = std::fs::read_to_string(git.join("packed-refs")) {
                     for line in pr.lines() {
                         if line.ends_with(r) {
                             return line.split_whitespace().next().unwrap_or("?").into();
@@ -485,6 +564,82 @@ mod tests {
             }
         }
         "unknown".into()
+    }
+
+    /// The same source fingerprint `coordination/probe.py` publishes —
+    /// sha256 over sorted (relpath, file-sha256) pairs for every file the
+    /// probe counts — so a B0 record binds to the audited candidate.
+    /// Mirrors probe.py exactly: walk `core/` minus
+    /// {target,artifacts,.tools,.git,__pycache__,node_modules,.venv},
+    /// drop {.pyc,.log,.exe,.dll,.zip}, then add `ShadowCore-Windows/
+    /// .gitignore` + `scripts/bench.sh`; rel paths are posix-style
+    /// against `ShadowCore-Windows`, file digests feed in RAW bytes.
+    fn source_fingerprint() -> String {
+        use sha2::Digest;
+        fn sha256(b: &[u8]) -> [u8; 32] {
+            let mut h = sha2::Sha256::new();
+            h.update(b);
+            h.finalize().into()
+        }
+        fn hex(b: &[u8]) -> String {
+            b.iter().map(|b| format!("{b:02x}")).collect()
+        }
+        let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf();
+        let root = core.parent().unwrap_or(&core).to_path_buf();
+        const EXCLUDED: &[&str] = &[
+            "target",
+            "artifacts",
+            ".tools",
+            ".git",
+            "__pycache__",
+            "node_modules",
+            ".venv",
+        ];
+        const SKIP_EXT: &[&str] = &["pyc", "log", "exe", "dll", "zip"];
+        let mut paths: Vec<std::path::PathBuf> = Vec::new();
+        let mut stack = vec![core.clone()];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if !EXCLUDED.contains(&name.as_str()) {
+                        stack.push(p);
+                    }
+                } else {
+                    let ext = p
+                        .extension()
+                        .map(|x| x.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    if !SKIP_EXT.contains(&ext.as_str()) && !p.is_symlink() {
+                        paths.push(p);
+                    }
+                }
+            }
+        }
+        paths.push(root.join(".gitignore"));
+        paths.push(root.join("scripts/bench.sh"));
+        let mut keyed: Vec<(String, std::path::PathBuf)> = Vec::new();
+        for p in paths {
+            if let Ok(r) = p.strip_prefix(&root) {
+                keyed.push((r.to_string_lossy().replace('\\', "/"), p));
+            }
+        }
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        keyed.dedup_by(|a, b| a.0 == b.0);
+        let mut h = sha2::Sha256::new();
+        for (rel, p) in &keyed {
+            if !p.is_file() {
+                continue;
+            }
+            h.update(rel.as_bytes());
+            h.update(b"\0");
+            h.update(sha256(&std::fs::read(p).unwrap_or_default()));
+        }
+        hex(&h.finalize())
     }
 
     const TIMED_RUNS: usize = 7;
@@ -505,17 +660,21 @@ mod tests {
         conc: usize,
         per_client: usize,
         connect: fn(std::net::SocketAddr, std::net::SocketAddr) -> (TcpStream, Duration),
+        cancel: &Arc<Cancel>,
     ) -> CellOut {
         let mut out = CellOut {
             rates: Vec::new(),
             ttfbs: Vec::new(),
         };
         for run in 0..=TIMED_RUNS {
+            if cancel.stopped() {
+                break;
+            }
             let (mbps, ttfb) = if up {
-                let (m, _) = upload_run(proxy, origin, conc, per_client, connect);
+                let (m, _) = upload_run(proxy, origin, conc, per_client, connect, cancel);
                 (m, 0.0)
             } else {
-                download_run(proxy, origin, conc, per_client, connect)
+                download_run(proxy, origin, conc, per_client, connect, cancel)
             };
             if run > 0 {
                 out.rates.push(mbps);
@@ -525,8 +684,33 @@ mod tests {
         out
     }
 
+    /// After a deadline trip: cancel, then wait this long for the worker
+    /// to confirm death before the cell is reported `leaked`.
+    const CLEANUP_WAIT: Duration = Duration::from_secs(45);
+
+    /// CSV twin of the JSONL — one row per timed run plus one `summary`
+    /// row per cell, so a spreadsheet can read the same evidence.
+    fn csv_row(fields: &[String]) {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/w4-b0");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("b0-{}.csv", run_stamp()));
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            if f.metadata().map(|m| m.len() == 0).unwrap_or(false) {
+                let _ = writeln!(f, "cell,run,mbps,ttfb_ms,concurrency,dir,status");
+            }
+            let _ = writeln!(f, "{}", fields.join(","));
+        }
+    }
+
     /// One cell under its deadline: per-cell proc deltas, raw per-run
-    /// records, median/p95, status. A timeout is recorded, never silent.
+    /// records, median/p95, status. On failure the worker is cancelled —
+    /// client socks force-closed, per-op timeouts bound their exit — and
+    /// the exit is confirmed before the next cell begins. A leaked
+    /// worker is recorded, never hidden.
     fn cell(
         label: &str,
         up: bool,
@@ -537,55 +721,108 @@ mod tests {
         connect: fn(std::net::SocketAddr, std::net::SocketAddr) -> (TcpStream, Duration),
     ) {
         let st0 = proc_stats();
+        emitted().lock().unwrap().insert(label.to_string());
+        let cancel = Cancel::new();
         let (tx, rx) = std::sync::mpsc::channel();
-        thread::spawn(move || {
-            let _ = tx.send(cell_body(up, proxy, origin, conc, per_client, connect));
+        let c2 = Arc::clone(&cancel);
+        let worker = thread::spawn(move || {
+            let _ = tx.send(cell_body(up, proxy, origin, conc, per_client, connect, &c2));
         });
-        match rx.recv_timeout(CELL_DEADLINE) {
-            Ok(out) => {
-                let st1 = proc_stats();
+        let gib = TOTAL as f64 / (1u64 << 30) as f64;
+        let (status, out) = match rx.recv_timeout(CELL_DEADLINE) {
+            Ok(out) => ("ok", Some(out)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => ("cell-error", None),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => ("timeout", None),
+        };
+        // Cancel + confirm worker death before the next cell begins:
+        // a panicked worker is already dead (join returns the panic);
+        // a timed-out worker gets the cancel flag + force-closed client
+        // sockets and is either confirmed gone or recorded `leaked`.
+        let cleanup = match status {
+            "ok" => {
+                let _ = worker.join();
+                "clean"
+            }
+            "cell-error" => {
+                let _ = worker.join();
+                "worker-dead"
+            }
+            _ => {
+                cancel.fire();
+                match rx.recv_timeout(CLEANUP_WAIT) {
+                    Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        "cancelled-confirmed"
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => "leaked",
+                }
+            }
+        };
+        let st1 = proc_stats();
+        let cpu_s = (st1.cpu_ms - st0.cpu_ms) / 1000.0;
+        match out {
+            Some(out) => {
                 for (i, (m, t)) in out.rates.iter().zip(out.ttfbs.iter()).enumerate() {
                     jlog(serde_json::json!({
                         "cell": label, "run": i + 1, "mbps": m,
                         "ttfb_ms": t, "concurrency": conc,
                         "dir": if up { "up" } else { "dn" },
                     }));
+                    csv_row(&[
+                        label.into(),
+                        (i + 1).to_string(),
+                        format!("{m:.2}"),
+                        format!("{t:.3}"),
+                        conc.to_string(),
+                        (if up { "up" } else { "dn" }).into(),
+                        "ok".into(),
+                    ]);
                     println!("B0 {label} run{} {:.1} MB/s ttfb_ms={t:.2}", i + 1, m);
                 }
                 let rec = serde_json::json!({
-                    "cell": label, "runs": out.rates, "median_mbps": median(&out.rates),
+                    "cell": label, "runs": out.rates,
+                    "median_mbps": median(&out.rates),
                     "p95_mbps": percentile(&out.rates, 0.95),
                     "concurrency": conc, "connections": conc,
-                    "cpu_ms": st1.cpu_ms - st0.cpu_ms, "ws_kib": st1.ws_kib,
+                    "cpu_s": cpu_s, "gib": gib,
+                    "cpu_s_per_gib": cpu_s / gib,
+                    "ws_kib": st1.ws_kib, "rss_steady_kib": st1.ws_kib,
                     "peak_ws_kib": st1.peak_ws_kib,
                     "handles_delta": st1.handles as i64 - st0.handles as i64,
-                    "status": "ok",
+                    "handles": st1.handles,
+                    "worker_exit": status, "cleanup": cleanup,
                 });
                 println!(
-                    "B0 {label} median {:.1} MB/s p95 {:.1} cpu_ms={:.0} ws_kib={} handles_d={}",
-                    rec["median_mbps"],
-                    rec["p95_mbps"],
-                    rec["cpu_ms"],
-                    st1.ws_kib,
-                    rec["handles_delta"]
+                    "B0 {label} median {:.1} MB/s p95 {:.1} cpu_s/GiB={:.2} ws_kib={} peak={} handles_d={} exit={status} cleanup={cleanup}",
+                    rec["median_mbps"], rec["p95_mbps"], rec["cpu_s_per_gib"],
+                    st1.ws_kib, st1.peak_ws_kib, rec["handles_delta"]
                 );
+                csv_row(&[
+                    label.into(),
+                    "summary".into(),
+                    format!("{:.2}", median(&out.rates)),
+                    String::new(),
+                    conc.to_string(),
+                    (if up { "up" } else { "dn" }).into(),
+                    status.into(),
+                ]);
                 jlog(rec);
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                // The cell thread panicked (e.g. a reset connection
-                // propagated through unwrap) — a distinct failure, not
-                // a stall.
-                println!("B0 {label} FAIL cell-error");
+            None => {
+                println!("B0 {label} FAIL {status} cleanup={cleanup}");
                 jlog(serde_json::json!({
-                    "cell": label, "status": "cell-error", "concurrency": conc,
-                }));
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                println!("B0 {label} FAIL hard-timeout {CELL_DEADLINE:?}");
-                jlog(serde_json::json!({
-                    "cell": label, "status": "timeout",
+                    "cell": label, "status": status, "cleanup": cleanup,
                     "deadline_s": CELL_DEADLINE.as_secs(), "concurrency": conc,
+                    "worker_exit": status,
                 }));
+                csv_row(&[
+                    label.into(),
+                    "summary".into(),
+                    String::new(),
+                    String::new(),
+                    conc.to_string(),
+                    (if up { "up" } else { "dn" }).into(),
+                    status.into(),
+                ]);
             }
         }
     }
@@ -623,10 +860,76 @@ mod tests {
         jlog(serde_json::json!({
             "kind": "run-header", "suite": suite,
             "stamp": run_stamp(), "head": build_id(),
+            "fingerprint": source_fingerprint(),
             "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
             "cpus": thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
             "total_bytes_per_dir": TOTAL, "timed_runs": TIMED_RUNS,
             "cell_deadline_s": CELL_DEADLINE.as_secs(),
+        }));
+    }
+
+    /// Labels of cells that emitted a record this run — the missing-cell
+    /// ledger reads it at suite end.
+    fn emitted() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+        static E: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+            std::sync::OnceLock::new();
+        E.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+    }
+
+    /// Cells the suite promised but that never produced a record get an
+    /// explicit `missing` entry — absence must never read as a pass.
+    fn emit_missing(expected: &[String]) {
+        let done = emitted().lock().unwrap();
+        for label in expected {
+            if !done.contains(label) {
+                println!("B0 {label} MISSING no-record");
+                jlog(serde_json::json!({
+                    "cell": label, "status": "missing",
+                }));
+                csv_row(&[
+                    label.clone(),
+                    "summary".into(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    "missing".into(),
+                ]);
+            }
+        }
+    }
+
+    /// Record an expected-cell skip (peer unavailable) — never a pass.
+    fn emit_skip(label: &str, why: &str) {
+        println!("B0 {label} SKIP {why}");
+        jlog(serde_json::json!({
+            "cell": label, "status": "skip", "reason": why,
+        }));
+        emitted().lock().unwrap().insert(label.to_string());
+    }
+
+    /// Every label a `matrix(prefix, ·, concs)` call would run — the
+    /// expected list `emit_missing` audits at suite end.
+    fn matrix_labels(prefix: &str, concs: &[usize]) -> Vec<String> {
+        let mut v = Vec::new();
+        for &c in concs {
+            for d in ["up", "dn"] {
+                v.push(format!("{prefix}/{d}/c{c}"));
+            }
+        }
+        v
+    }
+
+    /// Peer exit accounting: record a spawned child's status at arm end —
+    /// `running` (still alive), an exit code, or `killed` after cleanup.
+    fn peer_exit(tag: &str, child: &mut std::process::Child) {
+        let st = match child.try_wait() {
+            Ok(Some(s)) => format!("{}", s.code().unwrap_or(-1)),
+            Ok(None) => "running".into(),
+            Err(e) => format!("error:{e}"),
+        };
+        jlog(serde_json::json!({
+            "kind": "peer-exit", "peer": tag, "state": st,
         }));
     }
 
@@ -665,6 +968,9 @@ mod tests {
         matrix("direct", sink, sink, &[1, 8], direct_connect);
         let proxy = spawn_proxy();
         matrix("socks5", proxy, sink, &[1, 8], socks5_connect);
+        let mut expected = matrix_labels("direct", &[1, 8]);
+        expected.extend(matrix_labels("socks5", &[1, 8]));
+        emit_missing(&expected);
         let st1 = proc_stats();
         println!(
             "B0 proc cpu_ms={:.0} ws_kib={} peak_ws_kib={} handles={}",
@@ -700,6 +1006,7 @@ mod tests {
             inbound::Mode::Http,
         );
         matrix("http", proxy, sink, &[1, 8], http_connect);
+        emit_missing(&matrix_labels("http", &[1, 8]));
         let st1 = proc_stats();
         println!(
             "B0 proc cpu_ms={:.0} ws_kib={} peak_ws_kib={} handles={}",
@@ -719,12 +1026,14 @@ mod tests {
         run_header("ss");
         let st0 = proc_stats();
         let (sink, _sink_bytes) = sink_origin();
+        let mut expected = Vec::new();
         for method in ["aes-256-gcm", "chacha20-ietf-poly1305"] {
+            let tag = format!("ss-{}", method.replace("-ietf-poly1305", ""));
+            expected.extend(matrix_labels(&tag, &[1, 8]));
             let Some((peer, mut child)) = spawn_ss_peer(method) else {
-                println!("B0 ss/{method} SKIP peer-missing");
-                jlog(
-                    serde_json::json!({"cell": format!("ss-{method}"), "status": "skip-peer-missing"}),
-                );
+                for l in matrix_labels(&tag, &[1, 8]) {
+                    emit_skip(&l, "peer-missing");
+                }
                 continue;
             };
             let srv = crate::backend::Server {
@@ -738,13 +1047,18 @@ mod tests {
             match crate::backend::ss::new(&srv) {
                 Ok(b) => {
                     let proxy = spawn_proxy_with(b.into(), inbound::Mode::Socks5);
-                    let tag = format!("ss-{}", method.replace("-ietf-poly1305", ""));
                     matrix(&tag, proxy, sink, &[1, 8], socks5_connect);
                 }
-                Err(e) => println!("B0 ss/{method} SKIP backend-{e}"),
+                Err(e) => {
+                    for l in matrix_labels(&tag, &[1, 8]) {
+                        emit_skip(&l, &format!("backend-{e}"));
+                    }
+                }
             }
+            peer_exit(&format!("ss-peer-{method}"), &mut child);
             let _ = child.kill();
         }
+        emit_missing(&expected);
         let st1 = proc_stats();
         println!(
             "B0 proc cpu_ms={:.0} ws_kib={} peak_ws_kib={} handles={}",
@@ -761,10 +1075,25 @@ mod tests {
     #[test]
     #[ignore]
     fn b0_loopback_competitor_matrix() {
+        run_header("competitor");
         let (sink, _sink_bytes) = sink_origin();
+        let mut expected = Vec::new();
         for method in ["aes-256-gcm", "chacha20-ietf-poly1305"] {
+            for name in ["sing-box", "xray"] {
+                expected.extend(matrix_labels(
+                    &format!("{name}-{}", method.replace("-ietf-poly1305", "")),
+                    &[1, 8],
+                ));
+            }
             let Some((peer, mut peer_child)) = spawn_ss_peer(method) else {
-                println!("B0 peer/{method} SKIP peer-missing");
+                for name in ["sing-box", "xray"] {
+                    for l in matrix_labels(
+                        &format!("{name}-{}", method.replace("-ietf-poly1305", "")),
+                        &[1, 8],
+                    ) {
+                        emit_skip(&l, "peer-missing");
+                    }
+                }
                 continue;
             };
             let fns: [(
@@ -772,18 +1101,25 @@ mod tests {
                 fn(std::net::SocketAddr, &str) -> Option<(u16, std::process::Child)>,
             ); 2] = [("sing-box", spawn_singbox), ("xray", spawn_xray)];
             for (name, spawn) in fns {
+                let tag = format!("{name}-{}", method.replace("-ietf-poly1305", ""));
                 match spawn(peer, method) {
                     Some((port, mut child)) => {
                         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-                        let tag = format!("{name}-{}", method.replace("-ietf-poly1305", ""));
                         matrix(&tag, addr, sink, &[1, 8], socks5_connect);
+                        peer_exit(&tag, &mut child);
                         let _ = child.kill();
                     }
-                    None => println!("B0 {name}/{method} SKIP spawn-failed"),
+                    None => {
+                        for l in matrix_labels(&tag, &[1, 8]) {
+                            emit_skip(&l, "spawn-failed");
+                        }
+                    }
                 }
             }
+            peer_exit(&format!("ss-peer-{method}"), &mut peer_child);
             let _ = peer_child.kill();
         }
+        emit_missing(&expected);
     }
 
     /// TLS arm — our Trojan backend through a sing-box trojan inbound, so
@@ -796,12 +1132,14 @@ mod tests {
     fn b0_loopback_tls_quic_matrix() {
         run_header("tls-quic");
         let (sink, _sink_bytes) = sink_origin();
+        let mut expected = matrix_labels("trojan-tls", &[1, 8]);
+        expected.extend(matrix_labels("hy2-quic", &[1, 8]));
         // Trojan + TLS
         let (port, node) = sb_node(
             r#"{"type":"trojan","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","password":"shadowcore-trojan"}],"tls":{"enabled":true,"certificate_path":"__CERT__","key_path":"__KEY__"}}"#,
         );
         match node {
-            Some(_node) => {
+            Some(mut node) => {
                 let srv = crate::backend::Server {
                     kind: "Trojan".into(),
                     host: "127.0.0.1".into(),
@@ -817,12 +1155,18 @@ mod tests {
                         let proxy = spawn_proxy_with(b.into(), inbound::Mode::Socks5);
                         matrix("trojan-tls", proxy, sink, &[1, 8], socks5_connect);
                     }
-                    Err(e) => println!("B0 trojan SKIP backend-{e}"),
+                    Err(e) => {
+                        for l in matrix_labels("trojan-tls", &[1, 8]) {
+                            emit_skip(&l, &format!("backend-{e}"));
+                        }
+                    }
                 }
+                peer_exit("trojan-singbox", &mut *node);
             }
             None => {
-                println!("B0 trojan SKIP peer-missing");
-                jlog(serde_json::json!({"cell": "trojan-tls", "status": "skip-peer-missing"}));
+                for l in matrix_labels("trojan-tls", &[1, 8]) {
+                    emit_skip(&l, "peer-missing");
+                }
             }
         }
         // Hysteria2 — TCP flows over a QUIC transport.
@@ -830,7 +1174,7 @@ mod tests {
             r#"{"type":"hysteria2","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","password":"shadowcore-hy2"}],"tls":{"enabled":true,"certificate_path":"__CERT__","key_path":"__KEY__"}}"#,
         );
         match node {
-            Some(_node) => {
+            Some(mut node) => {
                 let srv = crate::backend::Server {
                     kind: "Hysteria2".into(),
                     host: "127.0.0.1".into(),
@@ -845,13 +1189,20 @@ mod tests {
                         let proxy = spawn_proxy_with(b.into(), inbound::Mode::Socks5);
                         matrix("hy2-quic", proxy, sink, &[1, 8], socks5_connect);
                     }
-                    Err(e) => println!("B0 hy2 SKIP backend-{e}"),
+                    Err(e) => {
+                        for l in matrix_labels("hy2-quic", &[1, 8]) {
+                            emit_skip(&l, &format!("backend-{e}"));
+                        }
+                    }
                 }
+                peer_exit("hy2-singbox", &mut *node);
             }
             None => {
-                println!("B0 hy2 SKIP peer-missing");
-                jlog(serde_json::json!({"cell": "hy2-quic", "status": "skip-peer-missing"}));
+                for l in matrix_labels("hy2-quic", &[1, 8]) {
+                    emit_skip(&l, "peer-missing");
+                }
             }
         }
+        emit_missing(&expected);
     }
 }
