@@ -1286,4 +1286,150 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         }
         t.join().expect("server");
     }
+
+    /// Like `echo_server` but reports what the peer did to the accepted
+    /// stream: `Some(code)` when `recv_stream` reports a peer reset,
+    /// `None` if the stream closed without a reset (FIN/drain/deadline).
+    fn reset_probe_server(sock: UdpSocket, report: std::sync::mpsc::Sender<Option<u64>>) {
+        let mut tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![
+                    CertificateDer::from(pem_der(LEAF_PEM)),
+                    CertificateDer::from(pem_der(CA_PEM)),
+                ],
+                PrivateKeyDer::try_from(pem_der(KEY_PEM)).expect("key"),
+            )
+            .expect("server tls");
+        tls.alpn_protocols = vec![b"hq-29".to_vec(), b"h2".to_vec()];
+        let qtls = qp::crypto::rustls::QuicServerConfig::try_from(tls).expect("quic tls");
+        let mut scfg = qp::ServerConfig::with_crypto(Arc::new(qtls));
+        scfg.transport_config(transport_config(5, ""));
+        let mut ep = Endpoint::new(
+            Arc::new(EndpointConfig::default()),
+            Some(Arc::new(scfg)),
+            true,
+            None,
+        );
+        sock.set_nonblocking(true).unwrap();
+        let local = sock.local_addr().unwrap().ip();
+        let mut conn: Option<(ConnectionHandle, Connection)> = None;
+        let mut accepted: Vec<StreamId> = Vec::new();
+        let mut rx = vec![0u8; RX_CAP];
+        let mut out = Vec::with_capacity(16384);
+        let mut tx = Vec::with_capacity(16384);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let now = Instant::now();
+            match sock.recv_from(&mut rx) {
+                Ok((n, src)) => {
+                    let data = BytesMut::from(&rx[..n]);
+                    out.clear();
+                    match ep.handle(now, src, Some(local), None, data, &mut out) {
+                        Some(DatagramEvent::NewConnection(incoming)) => {
+                            out.clear();
+                            match ep.accept(incoming, now, &mut out, None) {
+                                Ok(new) => conn = Some(new),
+                                Err(e) => {
+                                    if let Some(t) = e.response {
+                                        let _ = sock.send_to(&out[..t.size], t.destination);
+                                    }
+                                }
+                            }
+                        }
+                        Some(DatagramEvent::ConnectionEvent(_, ev)) => {
+                            if let Some((_, c)) = conn.as_mut() {
+                                c.handle_event(ev);
+                            }
+                        }
+                        Some(DatagramEvent::Response(t)) => {
+                            let _ = sock.send_to(&out[..t.size], t.destination);
+                        }
+                        None => {}
+                    }
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+            if let Some((h, c)) = conn.as_mut() {
+                while let Some(ev) = c.poll_endpoint_events() {
+                    if let Some(ce) = ep.handle_event(*h, ev) {
+                        c.handle_event(ce);
+                    }
+                }
+                if c.poll_timeout().is_some_and(|t| t <= now) {
+                    c.handle_timeout(now);
+                }
+                while let Some(id) = c.streams().accept(Dir::Bi) {
+                    accepted.push(id);
+                }
+                for &id in &accepted {
+                    let mut st = c.recv_stream(id);
+                    let rd = st.read(true);
+                    if let Ok(mut chunks) = rd {
+                        loop {
+                            match chunks.next(usize::MAX) {
+                                Ok(_) => {}
+                                Err(qp::ReadError::Reset(code)) => {
+                                    let _ = report.send(Some(code.into_inner()));
+                                    return;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let _ = chunks.finalize();
+                    }
+                }
+                while c.poll().is_some() {}
+                if c.is_drained() {
+                    break;
+                }
+                tx.clear();
+                while let Some(t) = c.poll_transmit(now, 1, &mut tx) {
+                    let _ = sock.send_to(&tx[..t.size], t.destination);
+                    tx.clear();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = report.send(None);
+    }
+
+    /// `Stream::kill` is not just a local wakeup: the RESET_STREAM it
+    /// issues must reach the peer. `d0fc3f51`'s `closeSocket:` aborts on
+    /// the wire — this proves the peer observes `ReadError::Reset`.
+    #[test]
+    fn kill_reaches_the_peer_as_a_wire_reset() {
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let remote = srv.local_addr().unwrap();
+        let (tx_ev, rx_ev) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || reset_probe_server(srv, tx_ev));
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(pem_der(CA_PEM))).unwrap();
+        let mut cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(Arc::new(roots))
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"hq-29".to_vec()];
+        let s = QuicStream::new(remote, "quic.test", Arc::new(cfg), transport_config(5, ""))
+            .expect("connect");
+        let mut wr = s.dup().expect("dup");
+        wr.write_all(b"before-kill").expect("write");
+        // Park a reader on the sibling so kill() has to win the lock away
+        // from a live operation — the exact contention the bounded retry
+        // loop exists for.
+        let parked = std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            let mut rd = s;
+            let _ = rd.read(&mut buf);
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        wr.kill().expect("kill");
+        match rx_ev.recv_timeout(Duration::from_secs(5)) {
+            Ok(Some(_code)) => {}
+            other => panic!("peer never saw the reset: {other:?}"),
+        }
+        let _ = parked.join();
+        let _ = t.join();
+    }
 }
