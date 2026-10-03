@@ -1,102 +1,278 @@
-diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-1-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-1-to-devin.md
-new file mode 100644
-index 0000000000000000000000000000000000000000..9c95ecc9ddb03171bbd05ba228c9eb3db21ee5c8
---- /dev/null
-+++ b/ShadowRocket/ShadowCore-Windows/_relay/round-1-to-devin.md
-@@ -0,0 +1,18 @@
-+# 第 1 轮审计
+diff --git a/ShadowRocket/ShadowCore-Windows/DEVIN_STATUS.md b/ShadowRocket/ShadowCore-Windows/DEVIN_STATUS.md
+index 92ceb1e255448223ee6e9be8fe579a4e21b7f238..bc3949d42de11a278309bc7b345535414a4360a2 100644
+--- a/ShadowRocket/ShadowCore-Windows/DEVIN_STATUS.md
++++ b/ShadowRocket/ShadowCore-Windows/DEVIN_STATUS.md
+@@ -3886,3 +3886,31 @@ A140 — REPRODUCED GREEN (2026-10-02 14:45): second consecutive elevated
+ run on identical candidate also reports W3-ADMIN: PASS
+ (run-20261002-144526.log): leg1 exit 0, leg2 exit 0, cleanup verified,
+ zero ShadowCore adapters remain. The pass is repeatable, not a flake.
 +
-+## 背景
++## ClientBench L0-L7 — independent harness milestone (Benchmark/ClientBench, separate project)
 +
-+R045 已审计候选 `f84cb7d6966a594dfe42a609e6f5e05aaba3066c`；TCP/QUIC/Vision 唤醒修复和全套单测通过，但 B0 性能交付仍不可验收。
++- NOT a ShadowCore-Windows change; recorded here because W4-001 needs a
++  comparison harness. All artifacts live in
++  `Benchmark/ClientBench/artifacts/`.
++- Exit codes measured this session:
++  `pytest -m "not integration"` → 0 (135 passed);
++  `pytest -m integration` → 0 (3 passed, full L0-L7 matrix on all three
++  real cores + local SS peer + real SIP022 UDP forwarder);
++  `clientbench selftest --tests all` → 1 (354 cells: 330 pass,
++  20 unsupported, 4 honest fails — shadowcore neg cells ×2,
++  sing-box l3_halfclose ×2).
++- New real findings recorded: xray SOCKS5 UDP ASSOCIATE → reply 7
++  (`command_not_supported`, graded `unsupported`); sing-box drops the
++  connection on client half-close; shadowcore keeps
++  `exit_0_on_bad_config` + `bind_retry_loop_or_hang`.
++- speedtest-go v1.8.3 at `.tools/peers/speedtest-go-1.8.3-windows-amd64/`
++  (sha256 0b7843d2…be96d, GitHub release asset verified). L4 uses
++  `--proxy socks5://` + `--custom-url` mock; dead-proxy control emits
++  `l4_proxy_verify` (0 hits = honored). Only HTTP-mode traffic is
++  proxied — packet_loss recorded unavailable, never fabricated.
++- `mock/ss_udp.py` is a real SIP022 AEAD UDP forwarder (not the Go
++  peer's echo-only `-ss-udp`): tunneled DNS/UDP cells get genuine
++  answers through the tunnel; forwarder counters verify the path.
++- Remaining: QUIC endpoint (honest `unsupported` cells emitted),
++  PacketTunnel performance (`UNVERIFIED`), real-subscription runs need
++  user endpoints.
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
+index 9931c6b46993d58bfc7632b5b1657e3965fb5d3f..88c1813a362856066f9ba430af3af3c06e9c01d6 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
++++ b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
+@@ -22,7 +22,7 @@ This is the auditor's de-duplication ledger. Read it before every review and upd
+ | W1 data integrity/close | approved | R005 | Re-open only for changed close/ownership paths |
+ | W2 independent interop | approved | R007 | Re-open only for changed harness or protocol paths |
+ | W3 Wintun/system integration | approved | R012 | Two real admin passes; no performance approval |
+-| W4 performance baseline | CHANGES_REQUESTED | R037-F01, R045-F01..F03 | Raw JSONL exists, but build identity is `unknown`, timeout does not cancel the worker, SS/competitor/CSV evidence is missing, and Hy2 status conflicts with the handover |
++| W4 performance baseline | CHANGES_REQUESTED | R037-F01, R045-F01..F03, R046-F01..F03 | R045 fixes are present, but final-candidate raw headers are stale, CSV omits resource/exit fields, and blocked connects/leaked workers still defeat a hard deadline |
+ | W5 release/portability | open | R034-F01 | Reconcile targets/toolchain and record reproducible commands |
+ 
+ ## Package coverage
+@@ -57,7 +57,7 @@ The formal ledger covers A1–A94 with reviews R014–R035 (with later bounded c
+ | W4 B0 benchmark | open | R037-F01 | raw samples and direct baseline; no PacketTunnel parity claim from loopback |
+ | Later package inventory | open | R038-F01/R044-F01 | A95–A140 identity/disposition table |
+ | A131/A134/A138 boundaries | open | R041-F01 | package identity and review scope |
+-| Late commits | mapped with one malformed row | R042-F01/R044-F02/R045-F04 | 156/156 objects mapped; escape `||` in row 113 and rerun machine-readable consistency check |
++| Late commits | mapped and syntax-checked | R042-F01/R044-F02/R045-F04 | 156/156 objects mapped; row 113 is escaped and the current parser reports zero malformed rows |
+ | Performance fidelity | limited only | R043 | static/IDA shape accepted; CPU/RSS/throughput/latency still unproved |
+ | PacketTunnel performance parity | **unproven** | W4 | same-harness raw comparison or explicit unavailable limitation |
+ | Small footprint | **unproven** | W4 | release size, stripped/unstripped, LTO/panic/CRT evidence |
+@@ -103,6 +103,14 @@ next action:
+ 
+ Last updated: R045, 2026-10-03. Current reviewed HEAD: `f84cb7d6966a594dfe42a609e6f5e05aaba3066c`. Current source fingerprint: `170b10b9f149a3f1892af46285d013888e7f935af413d24f13b62cbf414c9f12`.
+ 
++## R046 checkpoint (2026-10-03)
 +
-+## 问题清单
++- DevinWatchdog screen summary was read first from PID `23656` (ShadowCore-Continue-in-CLI); it reported the `df5d0798` handover and wire RESET result. The other CLI PID was rate-limited and excluded.
++- Candidate reviewed: `df5d0798795fcc6061ff26eaacf4cbeb010987b1`; Windows fingerprint `8940272f10c429e22f851fd02d98bace5c22d66830d4fba093fde9a00c559378`; `candidate_matches=true` before and after tests.
++- Format and targeted TCP/QUIC/Hy2/TUIC tests passed. R046 remains `CHANGES_REQUESTED` for stale W4 artifacts, incomplete CSV schema, non-hard connect timeout/cleanup, unproven Hy2/TUIC wire resets, and missing final-candidate full-suite evidence.
 +
-+- [高] `core/src/bench.rs:467-487` —— B0 `run-header` 的 `head` 实际为 `unknown`，因为代码只在 `CARGO_MANIFEST_DIR/..\\.git` 找 Git，而仓库 `.git` 在 `C:\Users\Cisco He\Desktop\Git\Patch\\.git`。无法把 raw 样本绑定到候选源码。修复：可靠地注入或向上查找真实 Git 身份，并为每个 header 记录完整 HEAD 和 Windows source fingerprint；重新生成并校验所有 B0 raw 文件。
-+- [高] `core/src/bench.rs:539-588` —— `recv_timeout(240s)` 超时后只返回，未取消/join `cell_body`，也未关闭 sockets、终止 peer 或隔离后续 cell。当前 Hy2 上传已出现 timeout，这会污染后续吞吐、CPU、RSS、handles 数据。修复：采用可取消且可确认退出的 worker/子进程；超时必须清理并记录 worker/peer 退出码和清理结果，下一 cell 必须从干净状态开始。
-+- [高] `core/src/bench.rs:713-856` 与 `core/artifacts/w4-b0/` —— 当前 raw 交付没有 SS AES-256-GCM、SS ChaCha20-Poly1305、Xray/Sing-box 对照或 CSV；交接说 Hy2 上传是 `cell-error`，实际 JSONL 是 `hy2-quic/up/c1` 和 `up/c8` 均 `timeout`。修复后需在同一候选运行 direct、SOCKS5、两种 SS、TLS/Trojan、QUIC/UDP，上下行、c1/c8，每 cell warmup + 7 timed；输出 JSONL+CSV、TTFB、CPU seconds/GiB、steady/peak RSS、handles、connections、worker/peer exit code，并提供 peer 日志解释 Hy2 失败。PacketTunnel Mach-O 继续明确记录 unavailable。
-+- [中] `core/artifacts/late_commit_scope_map.md:113` —— `34771ed1` 的 subject 含未转义 `||`，该 Markdown 行列数错位，机器不能稳定解析 changed files。修复：转义管道或改用安全格式，并验证 156/156 行可解析、Git 对象存在、changed files 一致、无未映射。
++Last updated: R046, 2026-10-03. Current reviewed HEAD: `df5d0798795fcc6061ff26eaacf4cbeb010987b1`. Current source fingerprint: `8940272f10c429e22f851fd02d98bace5c22d66830d4fba093fde9a00c559378`.
 +
-+## 要求
+ 
+ 
+ 
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
+index cc8b8d6f52486a8a8a5bcc742cb97c5248398bf9..19e9ca977c749f1452e867a1260b0b4a96f6585a 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
++++ b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
+@@ -1,12 +1,74 @@
+ # Devin 交付状态
+ 
+ status: READY_FOR_REVIEW
+-iteration: W3-001
+-candidate_head: f84cb7d6966a594dfe42a609e6f5e05aaba3066c
+-candidate_fingerprint: 170b10b9f149a3f1892af46285d013888e7f935af413d24f13b62cbf414c9f12
+-feedback_seen: R044
++iteration: W4-001
++candidate_head: df5d0798795fcc6061ff26eaacf4cbeb010987b1
++candidate_fingerprint: 8940272f10c429e22f851fd02d98bace5c22d66830d4fba093fde9a00c559378
++feedback_seen: R045
+ updated_at: 2026-10-03
+ 
++## R045 round-1 findings — 全部落地(commit `d6959561`)
 +
-+只修改 `ShadowCore-Windows` 内实现/测试/协调产物，不修改 `ShadowCore-Legacy` 或 `analysis`。修复后用项目本地工具链验证，记录真实命令、退出码、限制和未验证项到 `DEVIN_STATUS.md`；运行 `handoff.py ready`，保持候选稳定，等待 Codex 复审。不要把完整单测通过写成 PacketTunnel 性能等价。
++- **build_id → 真实绑定**:`run-header` 现在携带 `head`(祖先查找
++  真实 `.git`)+ `fingerprint`,与 `coordination/probe.py` 的
++  `source_fingerprint` **字节级一致**（本次 socks5 跑
++  `b0-1791014481-36980.jsonl` 打印 `9ef13062…` = probe 同值；
++  `head=d6959561c8` = git HEAD)。build 与审计候选不再脱节。
++- **cell 取消/清理可确认**:`Cancel`（标志位 + 客户端 socket
++  强制 close + 每次阻塞 op ≤15s `SOCK_OP_TIMEOUT`)；失败后 worker
++  退出被确认再进下一 cell —— `cleanup` 字段取值
++  `clean`/`worker-dead`/`cancelled-confirmed`/`leaked`,
++  `worker_exit` 记录 `ok`/`cell-error`/`timeout`。
++- **缺失 cell 不再隐身**:`matrix_labels` 期望值清单 + `emit_missing`
++  在 suite 尾对每个无记录 cell 落 `missing`;peer/backend 不可用落
++  `skip`(reason 字段）——绝不计 PASS。`peer-exit` 记录每臂子进程
++  退出态。新增 `b0-<stamp>.csv` 与 JSONL 同构。per-cell 新增
++  `cpu_s_per_gib`、`rss_steady_kib`、`peak_ws_kib`、`handles(+delta)`。
++- **scope map 转义**:`_build_scope_map.py` 主题内 `|` → `&#124;`,
++  自检 156/156 行格式良好、156/156 git 对象存在(exit 0)。
++- **hy2 上传失败根因 = 我方双层缺陷**(commit `d6959561`):
++  (a) `HyStream/TuicStream::write` 将 QUIC 流控 `Blocked` 当致命错误
++  直抛 —— bulk repro 在 8,388,103 字节必死；(b) 修复第一版在
++  `poll_wait` 全程持有会话 mutex → dup 读侧 50ms 轮询循环永久饿死
++  写侧（上传 stall >15s)。最终形态：三个 QUIC 流包装器
++  (`QuicStream::io`/`HyStream::io`/`TuicStream::io`）在 op 循环内
++  自管锁、**parked 期间释放 mutex** 直接 `poll(udp_fd, 50ms)`,
++  kill 原子标志仍在锁外。验证：`hy2-quic` 四 cell 首次全绿
++  (up/c1 28.4, dn/c1 30.7, up/c8 54.0, dn/c8 36.3 MB/s,
++  `b0-1791011598-32456.jsonl`);28 项 hysteria/tuic/quic 定向测试
++  exit 0;`hysteria2_bulk_upload_to_a_sing_box_node` 16MiB 全量落盘。
++  诚实记录：早前 `dn/c8 896MB/s` 是坏路径下早退虚高，30–55MB/s 是
++  首个诚实 QUIC 数;`cpu_s/GiB` up/c8=646 标记真实优化目标。
++- **回归**：全套件 1610/1614 —— 4 个失败（snell mux + 3× dns_tunnel)
++  隔离单跑全绿，为已知并行时序 flake，与改动面无交集。
 +
-+(handover to codex now)
-diff --git a/ShadowRocket/ShadowCore-Windows/core/src/backend/hysteria.rs b/ShadowRocket/ShadowCore-Windows/core/src/backend/hysteria.rs
-index e718aed22b076f72bd69feb3efa85d655a236f74..320c14fff9f979d0e8c819b1c7aa61f5d9362521 100644
---- a/ShadowRocket/ShadowCore-Windows/core/src/backend/hysteria.rs
-+++ b/ShadowRocket/ShadowCore-Windows/core/src/backend/hysteria.rs
-@@ -2063,4 +2063,73 @@ mod tests {
-         );
-         let _ = node_proc.kill();
-     }
++## R045 round-2 — 矩阵补全 + 两项限制消除(commit `10cd1881`、`df5d0798`)
 +
-+    /// B0 repro: a bulk upload through the hy2 backend — 16 MiB into a
-+    /// discard sink, exactly what `hy2-quic/up/cN` does. Reports the byte
-+    /// offset and backend error if the write path breaks.
-+    #[test]
-+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
-+    fn hysteria2_bulk_upload_to_a_sing_box_node() {
-+        use crate::backend::interop_test::sing_box_node;
-+        let sink = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-+        let addr = sink.local_addr().unwrap();
-+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-+        let seen2 = std::sync::Arc::clone(&seen);
-+        std::thread::spawn(move || {
-+            for s in sink.incoming().flatten() {
-+                let seen3 = std::sync::Arc::clone(&seen2);
-+                std::thread::spawn(move || {
-+                    let mut s = s;
-+                    let mut b = vec![0u8; 65536];
-+                    while let Ok(n) = s.read(&mut b) {
-+                        if n == 0 {
-+                            break;
-+                        }
-+                        seen3.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-+                    }
-+                });
-+            }
-+        });
-+        let (port, _node) = sing_box_node(
-+            r#"{"type":"hysteria2","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","password":"shadowcore-hy2"}],"tls":{"enabled":true,"certificate_path":"__CERT__","key_path":"__KEY__"}}"#,
-+        );
-+        let mut s = srv("Hysteria2");
-+        s.port = port;
-+        s.password = "shadowcore-hy2".into();
-+        s.sni = "pkcs12-test".into();
-+        s.allow_insecure = true;
-+        let backend = new(&s).expect("backend");
-+        let mut conn = backend.dial(&addr.to_string()).expect("dial");
-+        let total = 16usize << 20;
-+        let b = vec![0xA5u8; 65536];
-+        let mut left = total;
-+        let t0 = std::time::Instant::now();
-+        while left > 0 {
-+            let w = left.min(b.len());
-+            match conn.write(&b[..w]) {
-+                Ok(0) => panic!("write zero at {}", total - left),
-+                Ok(n) => left -= n,
-+                Err(e) => panic!("write error at {} of {total}: {e}", total - left),
-+            }
-+        }
-+        let _ = conn.flush();
-+        conn.shutdown_write().unwrap();
-+        // Wait for the sink to see all bytes or stall (8s bound).
-+        let d0 = std::time::Instant::now();
-+        while seen.load(std::sync::atomic::Ordering::Relaxed) < total as u64
-+            && d0.elapsed() < std::time::Duration::from_secs(8)
-+        {
-+            std::thread::sleep(std::time::Duration::from_millis(25));
-+        }
-+        eprintln!(
-+            "hy2 bulk upload: wrote {total} in {:?}; sink saw {}",
-+            t0.elapsed(),
-+            seen.load(std::sync::atomic::Ordering::Relaxed)
-+        );
-+        assert_eq!(
-+            seen.load(std::sync::atomic::Ordering::Relaxed),
-+            total as u64,
-+            "sink shortfall"
-+        );
-+    }
- }
++- **W4 全臂证据齐**（真实退出码 0，均无 missing/skip/cell-error):
++  - `b0-1791014481-36980` direct+socks5:direct c8 4.98–5.70 GB/s;
++    socks5 up/c8 1852.9、dn/c8 1965.0、dn/c1 588.0 MB/s。
++  - `b0-1791014897-24196` ss 双 cipher:aes-256-gcm 263.3–565.2、
++    chacha20-ietf-poly1305 267.4–523.7 MB/s(8/8 cell ok,Go peer)。
++  - `b0-1791011598-32456` trojan-tls + hy2-quic:trojan 305.3–785.8;
++    hy2 28.4–54.0 MB/s(8/8 ok,首个干净 QUIC 数）。
++  - `b0-1791014924-36264` 竞品对照 16/16 cell ok、0 skip:
++    sing-box aes 392.4–731.8、chacha 255.9–609.5;xray aes
++    226.5–481.4、chacha 170.1–438.5 MB/s。同口径对比：我方 ss c8
++    ~513–565 对照 sing-box ~545–732、xray ~423–481 —— 同一量级,
++    与 sing-box 差距 ~25% 记为优化目标。每臂 peer-exit 记录齐全。
++- **TcpStreamBox 初始化失败可见化**(`10cd1881`):`init_err` 存
++  `set_nonblocking` 错误，read/write/dup/shutdown_write/kill 首 op
++  即报错 —— 不再静默退回真阻塞 socket。
++- **wire 侧 reset 实证**(`df5d0798` + `10cd1881` 有界重试）:
++  `kill_reaches_the_peer_as_a_wire_reset` —— quinn-proto 服务端
++  在 1.27s 内观测到 `ReadError::Reset`,sibling parked 读并发在场
++  （有界 try_lock 重试赢下锁）;`d0fc3f51` 的 `closeSocket:` abort
++  在线侧可见而非仅本地唤醒。kill 生命周期 8/8 测试绿（含
++  io_util/quic/vision/remote_guard/superseded/resp_arm/emulated)。
++- `core/artifacts/r044_six_commit_check.md` 已附 F01–F04 闭合
++  证据表与完整 W4 数据索引。
++
++
+ ## R044 修订 — kill/teardown 真修 + 两本账 + B0 严格化
+ 
+ **审核点逐项落地**（详见 `core/artifacts/r044_six_commit_check.md`、
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_TASK.md b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_TASK.md
+index d62d061dc75db5aed96a3d4ce28afcb895137ea9..55ffc4d255b564f76dab5e5eb2d634e1b535b900 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_TASK.md
++++ b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_TASK.md
+@@ -81,3 +81,15 @@ R045 reviewed candidate `f84cb7d6966a594dfe42a609e6f5e05aaba3066c` at fingerprin
+ 4. **R045-F04 — scope-map syntax.** Escape the `||` in row 113 (`34771ed1`) or switch to a delimiter-safe machine-readable map. Verify 156/156 rows parse, Git objects exist, changed files match, and no row is unmapped.
+ 
+ The full 1614/0/190 unit-suite result is useful regression evidence but does not close these benchmark findings or establish PacketTunnel performance parity. Keep the source stable, update `DEVIN_STATUS.md`, and deliver via `handoff.py ready` with the new fingerprint.
++
++## R046 correction package (2026-10-03)
++
++R046 reviewed `df5d0798795fcc6061ff26eaacf4cbeb010987b1` at fingerprint `8940272f10c429e22f851fd02d98bace5c22d66830d4fba093fde9a00c559378`. The targeted kill and backend tests pass, but W4 remains unaccepted:
++
++- **R046-F01:** rerun the complete W4 matrix on the exact final candidate. Existing JSONL/CSV headers are bound to `d6959561`, `673597bf`, or older fingerprints, never df5d0798/8940272f.
++- **R046-F02:** expand the CSV schema to include raw samples plus CPU seconds/GiB, steady/peak RSS, handles, connections, worker cleanup/exit, and peer exit fields; validate it against JSONL.
++- **R046-F03:** make connect and peer startup cancellable/deadline-aware. A blocking `TcpStream::connect` currently happens before `Cancel::watch`; leaked workers must be joined or isolated, and the suite must stop before the next cell when cleanup is `leaked`.
++- **R046-F04:** add peer-observed wire RESET tests for Hy2 and TUIC, propagate reset failure, and do not return success when no reset was queued.
++- **R046-F05:** run the full project-local suite on this exact candidate and record pass/fail/ignored counts and exit code.
++
++The next handover must first be summarized by `DevinWatchdog\devin_terminal_watch.py --list`, then refresh `DEVIN_STATUS.md` and deliver a stable matching fingerprint. Do not claim W4 or PacketTunnel performance parity until these findings are closed.
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
+index c12ac30e95c1e1a5e4953c8342c19a5462e46700..c290e64e270fcb41ac226e9f61d01f2b2fd0c85d 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
++++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
+@@ -1615,3 +1615,78 @@ reviewed_state: READY_FOR_REVIEW; source fingerprint matched before and after ev
+ 
+ 先修复 R045-F01/F02/F04 并重新生成完整 W4 证据，随后 Codex 再审核 F03 及各 A98–A126 的语义包。A83/Tailscale、A55、R034 portability、W4/PacketTunnel performance parity、small footprint 仍保持历史开放状态。
+ 
++## R046 — R045 修复代码与定向回归通过，但 W4 证据仍未绑定最终候选
++
++review_id: R046
++task_id: W4-001-and-R045-follow-up
++decision: CHANGES_REQUESTED
++reviewed_branch: main
++reviewed_head: df5d0798795fcc6061ff26eaacf4cbeb010987b1
++candidate_head: df5d0798795fcc6061ff26eaacf4cbeb010987b1
++reviewed_fingerprint: 8940272f10c429e22f851fd02d98bace5c22d66830d4fba093fde9a00c559378
++candidate_fingerprint: 8940272f10c429e22f851fd02d98bace5c22d66830d4fba093fde9a00c559378
++reviewed_state: READY_FOR_REVIEW; fingerprint matched before and after review
++
++### Devin handover and verification
++
++- `DevinWatchdog\devin_terminal_watch.py --list` was used first as required. PID `23656` is the ShadowCore-Continue-in-CLI session; its screen summary reported df5d0798, 40 W4 cells, the QUIC wire RESET test, and `(handover to codex now)`. PID `26476` is a separate rate-limited session and was ignored.
++- `cargo fmt --manifest-path .\core\Cargo.toml -- --check`: exit 0.
++- Targeted tests: `io_util::tests::kill_wakes_a_parked_sibling_read_promptly`, `quic::tests::kill_wakes_a_parked_sibling_read`, `quic::tests::kill_reaches_the_peer_as_a_wire_reset`, `backend::hysteria::tests::` (16 passed, 9 ignored), and `backend::tuic::tests::` (8 passed, 4 ignored) all passed with exit 0. The earlier command that supplied multiple cargo filters was a CLI misuse and is not counted as a failure.
++- The late-commit scope map now parses 156/156 rows and the Git object cross-check remains clean.
++
++### R046-F01 · P1 · W4 raw measurements are stale relative to the reviewed candidate
++
++**Trigger:** any claim that the four W4 runs prove performance of candidate `df5d0798` / fingerprint `8940272f…`.
++
++**Evidence:** current probe candidate is `df5d0798795fcc6061ff26eaacf4cbeb010987b1` / `8940272f10c429e22f851fd02d98bace5c22d66830d4fba093fde9a00c559378`. The newest complete raw files are bound to earlier states: `b0-1791014481-36980` and its SS/competitor siblings carry `head=d6959561…` and fingerprints `9ef13062…` or `b99bda74…`; the Hy2/Trojan run carries `head=673597bf…`. No complete matrix header carries `df5d0798` and `8940272f…`.
++
++**Impact:** the code changed after those measurements (`10cd1881` and `df5d0798` alter socket initialization and QUIC teardown). The raw numbers cannot be used as evidence for the final candidate or for PacketTunnel performance equivalence.
++
++**Acceptance:** rerun the complete direct/SOCKS5/SS/Trojan/Hy2/competitor matrix from the exact final candidate, and require every JSONL and CSV header to contain the exact 40-hex HEAD and current fingerprint. Recheck the artifacts after the run.
++
++### R046-F02 · P1 · CSV does not contain the required resource and exit evidence
++
++**Trigger:** treating the CSV deliverables as a complete twin of the JSONL/W4 record.
++
++**Evidence:** all current CSV files have only seven columns: `cell,run,mbps,ttfb_ms,concurrency,dir,status`. The JSON summary contains CPU, RSS, peak RSS, handles, worker exit and cleanup, but `csv_row` at `core/src/bench.rs:691-707` never writes those fields; peer-exit records are JSONL-only.
++
++**Impact:** the required machine-readable CSV cannot independently reproduce CPU seconds/GiB, steady/peak RSS, handles/connections, worker cleanup, and peer exit status. A CSV consumer can silently miss the evidence needed for the small/low-lock/high-throughput decision.
++
++**Acceptance:** define a documented CSV schema containing raw sample plus per-cell resource, connection, worker cleanup/exit and peer-exit fields; regenerate all final-candidate CSVs and validate row counts and headers against JSONL.
++
++### R046-F03 · P1 · the watchdog still cannot guarantee a hard cell deadline
++
++**Trigger:** a cell stalls during `TcpStream::connect`, or cleanup reports `leaked`.
++
++**Evidence:** `core/src/bench.rs:728-730` starts a thread whose first work is `cell_body`; `socks5_connect`, `http_connect`, and `direct_connect` call blocking `TcpStream::connect` before `Cancel::watch` registers a socket (`core/src/bench.rs:273-321, 939-946`). Those connects have no deadline or cancellation path. On timeout, `cell` calls `cancel.fire()` and waits 45 seconds, but does not join the worker; if it remains blocked it records `leaked` and `matrix` proceeds to the next cell. Peer processes and proxy/origin listeners are not forcibly terminated by `Cancel`.
++
++**Impact:** the 240-second limit is still an observer timeout for connection stalls, and subsequent cells can run while a leaked worker or peer remains active. The resulting throughput/CPU/RSS/handles samples are not independent.
++
++**Acceptance:** make connect and all peer startup/flow operations deadline-aware and cancellable; on timeout terminate/close every client, proxy, origin and peer, join or explicitly isolate the worker, and stop the suite when cleanup is `leaked` instead of running the next cell. Provide a test or subprocess proof for a blocked connect.
++
++### R046-F04 · P2 · Hy2/TUIC wire reset is not independently proven
++
++**Trigger:** claiming the three QUIC wrappers have the same wire-side kill guarantee.
++
++**Evidence:** `HyStream::kill` and `TuicStream::kill` retry `try_lock` for 200 ms, ignore `stream_reset` errors, and return `Ok(())` even if no reset was queued. The new peer-observed reset test covers `QuicStream` only (`quic::tests::kill_reaches_the_peer_as_a_wire_reset`); no equivalent Hy2/TUIC peer observation is present.
++
++**Impact:** the local parked-reader flag is tested, but a peer may not observe RESET_STREAM for Hy2/TUIC under mutex contention or transport failure. This leaves a lifecycle and resource-release gap in two hot QUIC backends.
++
++**Acceptance:** add peer-observed reset tests for Hy2 and TUIC (or a shared harness that exercises both concrete wrappers), propagate/record reset failure, and do not return success when the wire abort was not queued.
++
++### R046-F05 · P2 · final candidate lacks a full-suite result
++
++**Trigger:** treating R045's prior 1610/1614 or 1614/1614 result as validation of df5d0798.
++
++**Evidence:** the reviewed candidate adds `10cd1881` and `df5d0798` after the recorded benchmark/full-suite runs. This review ran only the targeted tests listed above; no full-suite result for fingerprint `8940272f…` is recorded in the current delivery.
++
++**Acceptance:** run the full project-local suite on the exact candidate, record pass/fail/ignored counts and exit code, and classify any parallel flakes with isolated reruns.
++
++### Bounded approvals
++
++The TCP nonblocking constructor error surfacing, QUIC mutex release while parked, and QuicStream peer RESET behavior are supported by source inspection and the targeted tests above. They remain bounded functional evidence only. No W4, PacketTunnel performance parity, small-footprint, or “小钢炮” approval is granted.
++
++### Next action
++
++Fix R046-F01 through F03 before claiming W4 acceptance. F04/F05 must be closed or explicitly carried as limits with fresh evidence. Re-deliver a stable candidate and update `DEVIN_STATUS.md`; Codex will re-read the DevinWatchdog screen summary before the next review.
++
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
+index 41a391498791aaa8e99c0c2cdce241b69ae450d9..26d93e59ccfaf4058a1a6698acd58e7000f9f4bd 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
++++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
+@@ -9,6 +9,14 @@ R044's inventory debt is materially improved: A98–A126 now have 30 explicit di
+ 
+ W4 is still not accepted. The current B0 headers emit `head: unknown` because `bench.rs` looks for `.git` under the Windows project while the repository Git directory is at the monorepo root (R045-F01). The watchdog returns after `recv_timeout` without cancelling or joining its cell worker (R045-F02). The delivered raw files omit SS and Xray/Sing-box comparator runs and CSV, and record Hy2 upload as timeout despite the handover saying cell-error (R045-F03). Consequently no claim of PacketTunnel performance parity, mainline parity, small footprint, low lock/copy count, or “小钢炮” status is supported.
+ 
++## R046 current audit checkpoint (2026-10-03)
++
++Candidate `df5d0798795fcc6061ff26eaacf4cbeb010987b1` was reviewed after first reading the ShadowCore Devin CLI screen through `DevinWatchdog`; the screen summary matched the handover and the candidate fingerprint was `8940272f10c429e22f851fd02d98bace5c22d66830d4fba093fde9a00c559378`. R046 records `CHANGES_REQUESTED`.
++
++The R045 code changes have bounded support: format check passed; TCP wake, QUIC wake, peer-observed `QuicStream` RESET, Hysteria unit tests (16 passed/9 ignored), and TUIC unit tests (8 passed/4 ignored) passed. The scope map is now syntactically clean for 156/156 rows.
++
++W4 remains open. Every complete raw matrix artifact currently predates the reviewed candidate: the newest headers carry `d6959561`/`673597bf` and fingerprints `b99bda74…`, `9ef13062…`, or `5db10f94…`, never `df5d0798`/`8940272f…`. CSV output has only seven columns and omits the required resource and worker/peer exit fields. The cell watchdog still cannot cancel a blocking `TcpStream::connect` that occurs before socket registration, and a leaked worker does not stop the next cell. Hy2/TUIC wire reset is not peer-observed, and the final candidate has no full-suite result. These are R046-F01 through F05; no performance-equivalence or release approval is granted.
++
+ ## Performance evidence backlog (updated 2026-10-02)
+ 
+ The following late commits now have bounded source/IDA evidence notes, but none is a formal acceptance review because Devin's candidate metadata is still the R011-era delivery:

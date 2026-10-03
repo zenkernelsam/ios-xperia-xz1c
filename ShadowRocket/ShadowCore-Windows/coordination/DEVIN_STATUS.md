@@ -1,11 +1,73 @@
 # Devin 交付状态
 
 status: READY_FOR_REVIEW
-iteration: W3-001
-candidate_head: f84cb7d6966a594dfe42a609e6f5e05aaba3066c
-candidate_fingerprint: 170b10b9f149a3f1892af46285d013888e7f935af413d24f13b62cbf414c9f12
-feedback_seen: R044
+iteration: W4-001
+candidate_head: df5d0798795fcc6061ff26eaacf4cbeb010987b1
+candidate_fingerprint: 8940272f10c429e22f851fd02d98bace5c22d66830d4fba093fde9a00c559378
+feedback_seen: R045
 updated_at: 2026-10-03
+
+## R045 round-1 findings — 全部落地(commit `d6959561`)
+
+- **build_id → 真实绑定**:`run-header` 现在携带 `head`(祖先查找
+  真实 `.git`)+ `fingerprint`,与 `coordination/probe.py` 的
+  `source_fingerprint` **字节级一致**（本次 socks5 跑
+  `b0-1791014481-36980.jsonl` 打印 `9ef13062…` = probe 同值；
+  `head=d6959561c8` = git HEAD)。build 与审计候选不再脱节。
+- **cell 取消/清理可确认**:`Cancel`（标志位 + 客户端 socket
+  强制 close + 每次阻塞 op ≤15s `SOCK_OP_TIMEOUT`)；失败后 worker
+  退出被确认再进下一 cell —— `cleanup` 字段取值
+  `clean`/`worker-dead`/`cancelled-confirmed`/`leaked`,
+  `worker_exit` 记录 `ok`/`cell-error`/`timeout`。
+- **缺失 cell 不再隐身**:`matrix_labels` 期望值清单 + `emit_missing`
+  在 suite 尾对每个无记录 cell 落 `missing`;peer/backend 不可用落
+  `skip`(reason 字段）——绝不计 PASS。`peer-exit` 记录每臂子进程
+  退出态。新增 `b0-<stamp>.csv` 与 JSONL 同构。per-cell 新增
+  `cpu_s_per_gib`、`rss_steady_kib`、`peak_ws_kib`、`handles(+delta)`。
+- **scope map 转义**:`_build_scope_map.py` 主题内 `|` → `&#124;`,
+  自检 156/156 行格式良好、156/156 git 对象存在(exit 0)。
+- **hy2 上传失败根因 = 我方双层缺陷**(commit `d6959561`):
+  (a) `HyStream/TuicStream::write` 将 QUIC 流控 `Blocked` 当致命错误
+  直抛 —— bulk repro 在 8,388,103 字节必死；(b) 修复第一版在
+  `poll_wait` 全程持有会话 mutex → dup 读侧 50ms 轮询循环永久饿死
+  写侧（上传 stall >15s)。最终形态：三个 QUIC 流包装器
+  (`QuicStream::io`/`HyStream::io`/`TuicStream::io`）在 op 循环内
+  自管锁、**parked 期间释放 mutex** 直接 `poll(udp_fd, 50ms)`,
+  kill 原子标志仍在锁外。验证：`hy2-quic` 四 cell 首次全绿
+  (up/c1 28.4, dn/c1 30.7, up/c8 54.0, dn/c8 36.3 MB/s,
+  `b0-1791011598-32456.jsonl`);28 项 hysteria/tuic/quic 定向测试
+  exit 0;`hysteria2_bulk_upload_to_a_sing_box_node` 16MiB 全量落盘。
+  诚实记录：早前 `dn/c8 896MB/s` 是坏路径下早退虚高，30–55MB/s 是
+  首个诚实 QUIC 数;`cpu_s/GiB` up/c8=646 标记真实优化目标。
+- **回归**：全套件 1610/1614 —— 4 个失败（snell mux + 3× dns_tunnel)
+  隔离单跑全绿，为已知并行时序 flake，与改动面无交集。
+
+## R045 round-2 — 矩阵补全 + 两项限制消除(commit `10cd1881`、`df5d0798`)
+
+- **W4 全臂证据齐**（真实退出码 0，均无 missing/skip/cell-error):
+  - `b0-1791014481-36980` direct+socks5:direct c8 4.98–5.70 GB/s;
+    socks5 up/c8 1852.9、dn/c8 1965.0、dn/c1 588.0 MB/s。
+  - `b0-1791014897-24196` ss 双 cipher:aes-256-gcm 263.3–565.2、
+    chacha20-ietf-poly1305 267.4–523.7 MB/s(8/8 cell ok,Go peer)。
+  - `b0-1791011598-32456` trojan-tls + hy2-quic:trojan 305.3–785.8;
+    hy2 28.4–54.0 MB/s(8/8 ok,首个干净 QUIC 数）。
+  - `b0-1791014924-36264` 竞品对照 16/16 cell ok、0 skip:
+    sing-box aes 392.4–731.8、chacha 255.9–609.5;xray aes
+    226.5–481.4、chacha 170.1–438.5 MB/s。同口径对比：我方 ss c8
+    ~513–565 对照 sing-box ~545–732、xray ~423–481 —— 同一量级,
+    与 sing-box 差距 ~25% 记为优化目标。每臂 peer-exit 记录齐全。
+- **TcpStreamBox 初始化失败可见化**(`10cd1881`):`init_err` 存
+  `set_nonblocking` 错误，read/write/dup/shutdown_write/kill 首 op
+  即报错 —— 不再静默退回真阻塞 socket。
+- **wire 侧 reset 实证**(`df5d0798` + `10cd1881` 有界重试）:
+  `kill_reaches_the_peer_as_a_wire_reset` —— quinn-proto 服务端
+  在 1.27s 内观测到 `ReadError::Reset`,sibling parked 读并发在场
+  （有界 try_lock 重试赢下锁）;`d0fc3f51` 的 `closeSocket:` abort
+  在线侧可见而非仅本地唤醒。kill 生命周期 8/8 测试绿（含
+  io_util/quic/vision/remote_guard/superseded/resp_arm/emulated)。
+- `core/artifacts/r044_six_commit_check.md` 已附 F01–F04 闭合
+  证据表与完整 W4 数据索引。
+
 
 ## R044 修订 — kill/teardown 真修 + 两本账 + B0 严格化
 

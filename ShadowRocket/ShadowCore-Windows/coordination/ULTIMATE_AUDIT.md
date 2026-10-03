@@ -9,6 +9,14 @@ R044's inventory debt is materially improved: A98–A126 now have 30 explicit di
 
 W4 is still not accepted. The current B0 headers emit `head: unknown` because `bench.rs` looks for `.git` under the Windows project while the repository Git directory is at the monorepo root (R045-F01). The watchdog returns after `recv_timeout` without cancelling or joining its cell worker (R045-F02). The delivered raw files omit SS and Xray/Sing-box comparator runs and CSV, and record Hy2 upload as timeout despite the handover saying cell-error (R045-F03). Consequently no claim of PacketTunnel performance parity, mainline parity, small footprint, low lock/copy count, or “小钢炮” status is supported.
 
+## R046 current audit checkpoint (2026-10-03)
+
+Candidate `df5d0798795fcc6061ff26eaacf4cbeb010987b1` was reviewed after first reading the ShadowCore Devin CLI screen through `DevinWatchdog`; the screen summary matched the handover and the candidate fingerprint was `8940272f10c429e22f851fd02d98bace5c22d66830d4fba093fde9a00c559378`. R046 records `CHANGES_REQUESTED`.
+
+The R045 code changes have bounded support: format check passed; TCP wake, QUIC wake, peer-observed `QuicStream` RESET, Hysteria unit tests (16 passed/9 ignored), and TUIC unit tests (8 passed/4 ignored) passed. The scope map is now syntactically clean for 156/156 rows.
+
+W4 remains open. Every complete raw matrix artifact currently predates the reviewed candidate: the newest headers carry `d6959561`/`673597bf` and fingerprints `b99bda74…`, `9ef13062…`, or `5db10f94…`, never `df5d0798`/`8940272f…`. CSV output has only seven columns and omits the required resource and worker/peer exit fields. The cell watchdog still cannot cancel a blocking `TcpStream::connect` that occurs before socket registration, and a leaked worker does not stop the next cell. Hy2/TUIC wire reset is not peer-observed, and the final candidate has no full-suite result. These are R046-F01 through F05; no performance-equivalence or release approval is granted.
+
 ## Performance evidence backlog (updated 2026-10-02)
 
 The following late commits now have bounded source/IDA evidence notes, but none is a formal acceptance review because Devin's candidate metadata is still the R011-era delivery:

@@ -3886,3 +3886,31 @@ A140 — REPRODUCED GREEN (2026-10-02 14:45): second consecutive elevated
 run on identical candidate also reports W3-ADMIN: PASS
 (run-20261002-144526.log): leg1 exit 0, leg2 exit 0, cleanup verified,
 zero ShadowCore adapters remain. The pass is repeatable, not a flake.
+
+## ClientBench L0-L7 — independent harness milestone (Benchmark/ClientBench, separate project)
+
+- NOT a ShadowCore-Windows change; recorded here because W4-001 needs a
+  comparison harness. All artifacts live in
+  `Benchmark/ClientBench/artifacts/`.
+- Exit codes measured this session:
+  `pytest -m "not integration"` → 0 (135 passed);
+  `pytest -m integration` → 0 (3 passed, full L0-L7 matrix on all three
+  real cores + local SS peer + real SIP022 UDP forwarder);
+  `clientbench selftest --tests all` → 1 (354 cells: 330 pass,
+  20 unsupported, 4 honest fails — shadowcore neg cells ×2,
+  sing-box l3_halfclose ×2).
+- New real findings recorded: xray SOCKS5 UDP ASSOCIATE → reply 7
+  (`command_not_supported`, graded `unsupported`); sing-box drops the
+  connection on client half-close; shadowcore keeps
+  `exit_0_on_bad_config` + `bind_retry_loop_or_hang`.
+- speedtest-go v1.8.3 at `.tools/peers/speedtest-go-1.8.3-windows-amd64/`
+  (sha256 0b7843d2…be96d, GitHub release asset verified). L4 uses
+  `--proxy socks5://` + `--custom-url` mock; dead-proxy control emits
+  `l4_proxy_verify` (0 hits = honored). Only HTTP-mode traffic is
+  proxied — packet_loss recorded unavailable, never fabricated.
+- `mock/ss_udp.py` is a real SIP022 AEAD UDP forwarder (not the Go
+  peer's echo-only `-ss-udp`): tunneled DNS/UDP cells get genuine
+  answers through the tunnel; forwarder counters verify the path.
+- Remaining: QUIC endpoint (honest `unsupported` cells emitted),
+  PacketTunnel performance (`UNVERIFIED`), real-subscription runs need
+  user endpoints.

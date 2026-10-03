@@ -1615,3 +1615,78 @@ reviewed_state: READY_FOR_REVIEW; source fingerprint matched before and after ev
 
 先修复 R045-F01/F02/F04 并重新生成完整 W4 证据，随后 Codex 再审核 F03 及各 A98–A126 的语义包。A83/Tailscale、A55、R034 portability、W4/PacketTunnel performance parity、small footprint 仍保持历史开放状态。
 
+## R046 — R045 修复代码与定向回归通过，但 W4 证据仍未绑定最终候选
+
+review_id: R046
+task_id: W4-001-and-R045-follow-up
+decision: CHANGES_REQUESTED
+reviewed_branch: main
+reviewed_head: df5d0798795fcc6061ff26eaacf4cbeb010987b1
+candidate_head: df5d0798795fcc6061ff26eaacf4cbeb010987b1
+reviewed_fingerprint: 8940272f10c429e22f851fd02d98bace5c22d66830d4fba093fde9a00c559378
+candidate_fingerprint: 8940272f10c429e22f851fd02d98bace5c22d66830d4fba093fde9a00c559378
+reviewed_state: READY_FOR_REVIEW; fingerprint matched before and after review
+
+### Devin handover and verification
+
+- `DevinWatchdog\devin_terminal_watch.py --list` was used first as required. PID `23656` is the ShadowCore-Continue-in-CLI session; its screen summary reported df5d0798, 40 W4 cells, the QUIC wire RESET test, and `(handover to codex now)`. PID `26476` is a separate rate-limited session and was ignored.
+- `cargo fmt --manifest-path .\core\Cargo.toml -- --check`: exit 0.
+- Targeted tests: `io_util::tests::kill_wakes_a_parked_sibling_read_promptly`, `quic::tests::kill_wakes_a_parked_sibling_read`, `quic::tests::kill_reaches_the_peer_as_a_wire_reset`, `backend::hysteria::tests::` (16 passed, 9 ignored), and `backend::tuic::tests::` (8 passed, 4 ignored) all passed with exit 0. The earlier command that supplied multiple cargo filters was a CLI misuse and is not counted as a failure.
+- The late-commit scope map now parses 156/156 rows and the Git object cross-check remains clean.
+
+### R046-F01 · P1 · W4 raw measurements are stale relative to the reviewed candidate
+
+**Trigger:** any claim that the four W4 runs prove performance of candidate `df5d0798` / fingerprint `8940272f…`.
+
+**Evidence:** current probe candidate is `df5d0798795fcc6061ff26eaacf4cbeb010987b1` / `8940272f10c429e22f851fd02d98bace5c22d66830d4fba093fde9a00c559378`. The newest complete raw files are bound to earlier states: `b0-1791014481-36980` and its SS/competitor siblings carry `head=d6959561…` and fingerprints `9ef13062…` or `b99bda74…`; the Hy2/Trojan run carries `head=673597bf…`. No complete matrix header carries `df5d0798` and `8940272f…`.
+
+**Impact:** the code changed after those measurements (`10cd1881` and `df5d0798` alter socket initialization and QUIC teardown). The raw numbers cannot be used as evidence for the final candidate or for PacketTunnel performance equivalence.
+
+**Acceptance:** rerun the complete direct/SOCKS5/SS/Trojan/Hy2/competitor matrix from the exact final candidate, and require every JSONL and CSV header to contain the exact 40-hex HEAD and current fingerprint. Recheck the artifacts after the run.
+
+### R046-F02 · P1 · CSV does not contain the required resource and exit evidence
+
+**Trigger:** treating the CSV deliverables as a complete twin of the JSONL/W4 record.
+
+**Evidence:** all current CSV files have only seven columns: `cell,run,mbps,ttfb_ms,concurrency,dir,status`. The JSON summary contains CPU, RSS, peak RSS, handles, worker exit and cleanup, but `csv_row` at `core/src/bench.rs:691-707` never writes those fields; peer-exit records are JSONL-only.
+
+**Impact:** the required machine-readable CSV cannot independently reproduce CPU seconds/GiB, steady/peak RSS, handles/connections, worker cleanup, and peer exit status. A CSV consumer can silently miss the evidence needed for the small/low-lock/high-throughput decision.
+
+**Acceptance:** define a documented CSV schema containing raw sample plus per-cell resource, connection, worker cleanup/exit and peer-exit fields; regenerate all final-candidate CSVs and validate row counts and headers against JSONL.
+
+### R046-F03 · P1 · the watchdog still cannot guarantee a hard cell deadline
+
+**Trigger:** a cell stalls during `TcpStream::connect`, or cleanup reports `leaked`.
+
+**Evidence:** `core/src/bench.rs:728-730` starts a thread whose first work is `cell_body`; `socks5_connect`, `http_connect`, and `direct_connect` call blocking `TcpStream::connect` before `Cancel::watch` registers a socket (`core/src/bench.rs:273-321, 939-946`). Those connects have no deadline or cancellation path. On timeout, `cell` calls `cancel.fire()` and waits 45 seconds, but does not join the worker; if it remains blocked it records `leaked` and `matrix` proceeds to the next cell. Peer processes and proxy/origin listeners are not forcibly terminated by `Cancel`.
+
+**Impact:** the 240-second limit is still an observer timeout for connection stalls, and subsequent cells can run while a leaked worker or peer remains active. The resulting throughput/CPU/RSS/handles samples are not independent.
+
+**Acceptance:** make connect and all peer startup/flow operations deadline-aware and cancellable; on timeout terminate/close every client, proxy, origin and peer, join or explicitly isolate the worker, and stop the suite when cleanup is `leaked` instead of running the next cell. Provide a test or subprocess proof for a blocked connect.
+
+### R046-F04 · P2 · Hy2/TUIC wire reset is not independently proven
+
+**Trigger:** claiming the three QUIC wrappers have the same wire-side kill guarantee.
+
+**Evidence:** `HyStream::kill` and `TuicStream::kill` retry `try_lock` for 200 ms, ignore `stream_reset` errors, and return `Ok(())` even if no reset was queued. The new peer-observed reset test covers `QuicStream` only (`quic::tests::kill_reaches_the_peer_as_a_wire_reset`); no equivalent Hy2/TUIC peer observation is present.
+
+**Impact:** the local parked-reader flag is tested, but a peer may not observe RESET_STREAM for Hy2/TUIC under mutex contention or transport failure. This leaves a lifecycle and resource-release gap in two hot QUIC backends.
+
+**Acceptance:** add peer-observed reset tests for Hy2 and TUIC (or a shared harness that exercises both concrete wrappers), propagate/record reset failure, and do not return success when the wire abort was not queued.
+
+### R046-F05 · P2 · final candidate lacks a full-suite result
+
+**Trigger:** treating R045's prior 1610/1614 or 1614/1614 result as validation of df5d0798.
+
+**Evidence:** the reviewed candidate adds `10cd1881` and `df5d0798` after the recorded benchmark/full-suite runs. This review ran only the targeted tests listed above; no full-suite result for fingerprint `8940272f…` is recorded in the current delivery.
+
+**Acceptance:** run the full project-local suite on the exact candidate, record pass/fail/ignored counts and exit code, and classify any parallel flakes with isolated reruns.
+
+### Bounded approvals
+
+The TCP nonblocking constructor error surfacing, QUIC mutex release while parked, and QuicStream peer RESET behavior are supported by source inspection and the targeted tests above. They remain bounded functional evidence only. No W4, PacketTunnel performance parity, small-footprint, or “小钢炮” approval is granted.
+
+### Next action
+
+Fix R046-F01 through F03 before claiming W4 acceptance. F04/F05 must be closed or explicitly carried as limits with fresh evidence. Re-deliver a stable candidate and update `DEVIN_STATUS.md`; Codex will re-read the DevinWatchdog screen summary before the next review.
+

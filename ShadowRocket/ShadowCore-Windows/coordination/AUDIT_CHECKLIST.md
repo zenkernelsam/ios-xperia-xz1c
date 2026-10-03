@@ -22,7 +22,7 @@ This is the auditor's de-duplication ledger. Read it before every review and upd
 | W1 data integrity/close | approved | R005 | Re-open only for changed close/ownership paths |
 | W2 independent interop | approved | R007 | Re-open only for changed harness or protocol paths |
 | W3 Wintun/system integration | approved | R012 | Two real admin passes; no performance approval |
-| W4 performance baseline | CHANGES_REQUESTED | R037-F01, R045-F01..F03 | Raw JSONL exists, but build identity is `unknown`, timeout does not cancel the worker, SS/competitor/CSV evidence is missing, and Hy2 status conflicts with the handover |
+| W4 performance baseline | CHANGES_REQUESTED | R037-F01, R045-F01..F03, R046-F01..F03 | R045 fixes are present, but final-candidate raw headers are stale, CSV omits resource/exit fields, and blocked connects/leaked workers still defeat a hard deadline |
 | W5 release/portability | open | R034-F01 | Reconcile targets/toolchain and record reproducible commands |
 
 ## Package coverage
@@ -57,7 +57,7 @@ The formal ledger covers A1–A94 with reviews R014–R035 (with later bounded c
 | W4 B0 benchmark | open | R037-F01 | raw samples and direct baseline; no PacketTunnel parity claim from loopback |
 | Later package inventory | open | R038-F01/R044-F01 | A95–A140 identity/disposition table |
 | A131/A134/A138 boundaries | open | R041-F01 | package identity and review scope |
-| Late commits | mapped with one malformed row | R042-F01/R044-F02/R045-F04 | 156/156 objects mapped; escape `||` in row 113 and rerun machine-readable consistency check |
+| Late commits | mapped and syntax-checked | R042-F01/R044-F02/R045-F04 | 156/156 objects mapped; row 113 is escaped and the current parser reports zero malformed rows |
 | Performance fidelity | limited only | R043 | static/IDA shape accepted; CPU/RSS/throughput/latency still unproved |
 | PacketTunnel performance parity | **unproven** | W4 | same-harness raw comparison or explicit unavailable limitation |
 | Small footprint | **unproven** | W4 | release size, stripped/unstripped, LTO/panic/CRT evidence |
@@ -102,6 +102,14 @@ next action:
 - R045-F01 through F04 remain open; no W4 or PacketTunnel performance-equivalence approval was granted.
 
 Last updated: R045, 2026-10-03. Current reviewed HEAD: `f84cb7d6966a594dfe42a609e6f5e05aaba3066c`. Current source fingerprint: `170b10b9f149a3f1892af46285d013888e7f935af413d24f13b62cbf414c9f12`.
+
+## R046 checkpoint (2026-10-03)
+
+- DevinWatchdog screen summary was read first from PID `23656` (ShadowCore-Continue-in-CLI); it reported the `df5d0798` handover and wire RESET result. The other CLI PID was rate-limited and excluded.
+- Candidate reviewed: `df5d0798795fcc6061ff26eaacf4cbeb010987b1`; Windows fingerprint `8940272f10c429e22f851fd02d98bace5c22d66830d4fba093fde9a00c559378`; `candidate_matches=true` before and after tests.
+- Format and targeted TCP/QUIC/Hy2/TUIC tests passed. R046 remains `CHANGES_REQUESTED` for stale W4 artifacts, incomplete CSV schema, non-hard connect timeout/cleanup, unproven Hy2/TUIC wire resets, and missing final-candidate full-suite evidence.
+
+Last updated: R046, 2026-10-03. Current reviewed HEAD: `df5d0798795fcc6061ff26eaacf4cbeb010987b1`. Current source fingerprint: `8940272f10c429e22f851fd02d98bace5c22d66830d4fba093fde9a00c559378`.
 
 
 

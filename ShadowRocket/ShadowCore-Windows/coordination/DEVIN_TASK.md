@@ -81,3 +81,15 @@ R045 reviewed candidate `f84cb7d6966a594dfe42a609e6f5e05aaba3066c` at fingerprin
 4. **R045-F04 — scope-map syntax.** Escape the `||` in row 113 (`34771ed1`) or switch to a delimiter-safe machine-readable map. Verify 156/156 rows parse, Git objects exist, changed files match, and no row is unmapped.
 
 The full 1614/0/190 unit-suite result is useful regression evidence but does not close these benchmark findings or establish PacketTunnel performance parity. Keep the source stable, update `DEVIN_STATUS.md`, and deliver via `handoff.py ready` with the new fingerprint.
+
+## R046 correction package (2026-10-03)
+
+R046 reviewed `df5d0798795fcc6061ff26eaacf4cbeb010987b1` at fingerprint `8940272f10c429e22f851fd02d98bace5c22d66830d4fba093fde9a00c559378`. The targeted kill and backend tests pass, but W4 remains unaccepted:
+
+- **R046-F01:** rerun the complete W4 matrix on the exact final candidate. Existing JSONL/CSV headers are bound to `d6959561`, `673597bf`, or older fingerprints, never df5d0798/8940272f.
+- **R046-F02:** expand the CSV schema to include raw samples plus CPU seconds/GiB, steady/peak RSS, handles, connections, worker cleanup/exit, and peer exit fields; validate it against JSONL.
+- **R046-F03:** make connect and peer startup cancellable/deadline-aware. A blocking `TcpStream::connect` currently happens before `Cancel::watch`; leaked workers must be joined or isolated, and the suite must stop before the next cell when cleanup is `leaked`.
+- **R046-F04:** add peer-observed wire RESET tests for Hy2 and TUIC, propagate reset failure, and do not return success when no reset was queued.
+- **R046-F05:** run the full project-local suite on this exact candidate and record pass/fail/ignored counts and exit code.
+
+The next handover must first be summarized by `DevinWatchdog\devin_terminal_watch.py --list`, then refresh `DEVIN_STATUS.md` and deliver a stable matching fingerprint. Do not claim W4 or PacketTunnel performance parity until these findings are closed.
