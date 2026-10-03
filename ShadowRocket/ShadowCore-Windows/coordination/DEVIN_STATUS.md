@@ -1,10 +1,55 @@
 # Devin 交付状态
 
+## R053 — QUIC transport 参数线级取证(packet-capture 闭环)
+
+R053 批准参数类工作但点明缺口:此前断言全走 `TransportConfig` Debug
+通道,从未验证**线上字节**。本轮补齐:`wire_transport_params_are_the_
+session_classs`(core/src/quic.rs ~L1650-1866)在 loopback UDP socket 上
+捕获客户端发出的第一个 Initial,按 RFC 9001 §5.2 派生 initial secret
+(salt `38762cf7…` → HKDF `client in` → `quic key/iv/hp`),AES-128-ECB
+解 header protection、AES-128-GCM 解密负载,遍历 CRYPTO 帧 → TLS
+ClientHello → 扩展 `0x39`(`quic_transport_parameters`),交给 quinn
+自己的 `TransportParameters::read(Side::Server)` 解析 —— 断言的是
+**对端在线上真实看到的字节**,不是配置对象。
+
+**wire 实测值**(从解密 Initial 解出的 `TransportParameters` Debug):
+
+| 类 | stream_data | conn_data | bidi/uni | mtu | dgram |
+|---|---|---|---|---|---|
+| hysteria(mtu 1252) | 8388608 | 20971520 | 1024/100 | 1252 | Some(1232) |
+| h3/DoQ/XHTTP3 | 131072 | 131072 | 1024/20 | 1200 | Some(65535) |
+| quicsocket(snell/vmess) | 131072 | 131072 | 128/0 | 1200 | **None** |
+| tuic(通用 transport_config) | 131072 | 67108864 | 100/100 | 1200 | — |
+
+另解出与 IDA 一致的 `ack_delay_exponent: 3`、`max_ack_delay: 25`。
+线级同时实证 quinn 不可配残留:`active_connection_id_limit: 5`(二进制 4)、
+`min_ack_delay: Some(1000)` 恒发、`grease_quic_bit: true`、`initial_src_cid`
+扩展发送 —— 与 R051 记录的残留分歧清单一一对应,无新分歧。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_transport_params   # 1 passed; 0 failed; finished 0.01s — CARGO_EXIT=0
+cargo test quic                    # 32 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt                          # 已跑,fmt diff 随测试提交
+```
+
+**修复路径**:首版解码器三处编译错(E0425/E0433 `qp::TransportParameters`
+路径 → `qp::transport_parameters::TransportParameters`;E0308 nonce 需借用
+`&Nonce::from(iv)`);首次运行 header-protection 掩码用了短包头的 `0x1f`,
+长包头应为 `0x0f` —— 修正后解密成功;`max_datagram_frame_size` 实测
+`Some(65535)`(quinn 钳 u16 上限)非 65536;mtu 断言需走 `Quic::new_mtu`
+(默认 `new` 发 1200)。
+
+提交:`2c5658c7`。边界:解码覆盖**单包** Initial(长度字段内首包),
+ClientHello 若跨 CRYPTO 帧/多包仅取首个 CRYPTO —— 当前 quinn 首发单包
+装下全部 TP,断言成立;Mach-O 等价性仍 UNVERIFIED。
+
 status: READY_FOR_REVIEW
 iteration: W4-001
-candidate_head: 036d6bcd6b78d6a83fdd0c9f2172c5c2d5f569a4
-candidate_fingerprint: e4852f6be7e2352259f5107ce92b700e8143e031d9856312c1428e84a94127a3
-feedback_seen: R052
+candidate_head: 2c5658c78fd38a8bb84428b41b983658fecc30c7
+candidate_fingerprint: e59f0401d58e5a9179e8974452521023462808c9c91c44b78c39577489aeabf1
+feedback_seen: R053
 updated_at: 2026-10-04
 
 ## R052 — 终选矩阵在当前指纹上重跑(F01)

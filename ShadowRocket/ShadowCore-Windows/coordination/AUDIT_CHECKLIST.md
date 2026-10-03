@@ -171,3 +171,8 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - Candidate reviewed: `036d6bcd6b78d6a83fdd0c9f2172c5c2d5f569a4`; fingerprint `e4852f6be7e2352259f5107ce92b700e8143e031d9856312c1428e84a94127a3`; candidate matched before/after review.
 - DevinWatchdog PID `23656` summary read first. Final five W4 suites are now bound to the exact fingerprint: 44 cells, 7 runs/cell, parity true, no missing/abort/leak; full exact-candidate suite 1618/0/191 exit 0.
 - R053 decision: `APPROVED_WITH_LIMITS`; QUIC transport-class and final matrix identity accepted, wire-byte TP and PacketTunnel equivalence remain unverified.
+## R054 checkpoint (2026-10-04)
+
+- Candidate `2c5658c78fd38a8bb84428b41b983658fecc30c7`; fingerprint `e59f0401d58e5a9179e8974452521023462808c9c91c44b78c39577489aeabf1`; candidate matched before/after review.
+- DevinWatchdog PID `23656` summary read first. QUIC Initial wire decoder: 1/0; QUIC suite 32/0/6; exact full suite 1619/0/191 exit 0.
+- R054 decision: `APPROVED_WITH_LIMITS`; wire TP evidence is stronger but single-Initial/multi-packet and PacketTunnel-equivalence limits remain.
