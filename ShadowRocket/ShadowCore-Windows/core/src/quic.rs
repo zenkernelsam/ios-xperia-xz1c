@@ -1656,18 +1656,27 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     // closing the "no packet capture" gap the Debug-format asserts leave.
     // ---------------------------------------------------------------
 
-    /// HKDF-Expand-Label (`tls13 ` prefix, empty context).
-    fn expand_label(secret: &[u8], label: &[u8], out: &mut [u8]) {
+    /// HKDF-Expand-Label (`tls13 ` prefix, empty context) under the
+    /// negotiated PRF — SHA-256 for AES-128-GCM and ChaCha20, SHA-384 for
+    /// AES-256-GCM (RFC 8446 §B.4 ties the hash to the cipher suite).
+    fn expand_label(secret: &[u8], label: &[u8], out: &mut [u8], sha384: bool) {
         let mut info = Vec::with_capacity(4 + 6 + label.len());
         info.extend_from_slice(&(out.len() as u16).to_be_bytes());
         info.push((6 + label.len()) as u8);
         info.extend_from_slice(b"tls13 ");
         info.extend_from_slice(label);
         info.push(0);
-        hkdf::Hkdf::<sha2::Sha256>::from_prk(secret)
-            .unwrap()
-            .expand(&info, out)
-            .unwrap();
+        if sha384 {
+            hkdf::Hkdf::<sha2::Sha384>::from_prk(secret)
+                .unwrap()
+                .expand(&info, out)
+                .unwrap();
+        } else {
+            hkdf::Hkdf::<sha2::Sha256>::from_prk(secret)
+                .unwrap()
+                .expand(&info, out)
+                .unwrap();
+        }
     }
 
     fn varint(b: &[u8], i: &mut usize) -> Option<u64> {
@@ -1681,42 +1690,126 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         Some(v)
     }
 
-    /// HKDF-Expand-Label `quic key`/`quic iv`/`quic hp` from a packet
-    /// protection secret — shared by initial and handshake spaces.
-    fn packet_keys(secret: &[u8]) -> ([u8; 16], [u8; 12], [u8; 16]) {
-        let mut key = [0u8; 16];
-        let mut iv = [0u8; 12];
-        let mut hp = [0u8; 16];
-        expand_label(secret, b"quic key", &mut key);
-        expand_label(secret, b"quic iv", &mut iv);
-        expand_label(secret, b"quic hp", &mut hp);
-        (key, iv, hp)
+    /// The TLS 1.3 cipher suite a negotiated session picked — selects the
+    /// packet-protection AEAD, its header-protection cipher, and the HKDF
+    /// PRF (RFC 9001 §5.3–5.4; QUIC-TLS §5.4.4 for the ChaCha20 mask).
+    /// Initial packets are ALWAYS `Aes128GcmSha256` regardless of what the
+    /// handshake later negotiates.
+    #[derive(Clone, Copy)]
+    enum PacketSuite {
+        Aes128GcmSha256,
+        Aes256GcmSha384,
+        Chacha20Sha256,
     }
 
-    /// RFC 9001 §5.2 client initial secrets for `dcid` — (key, iv, hp).
-    fn initial_secrets(dcid: &[u8]) -> ([u8; 16], [u8; 12], [u8; 16]) {
+    /// Packet-protection material for one direction of one key space.
+    /// `key`/`hp` are 16 bytes for AES-128, 32 for AES-256/ChaCha20.
+    struct PacketKeys {
+        suite: PacketSuite,
+        key: Vec<u8>,
+        iv: [u8; 12],
+        hp: Vec<u8>,
+    }
+
+    impl PacketKeys {
+        /// RFC 9001 §5.4 header-protection mask for a 16-byte sample —
+        /// AES-ECB encrypt for AES suites, a ChaCha20 keystream block for
+        /// ChaCha20 (counter = sample[0..4] LE, nonce = sample[4..16]).
+        fn hp_mask(&self, sample: &[u8; 16]) -> [u8; 5] {
+            match self.suite {
+                PacketSuite::Aes128GcmSha256 | PacketSuite::Aes256GcmSha384 => {
+                    use cipher05::{BlockCipherEncrypt, KeyInit};
+                    let mut block = cipher05::Block::<aes::Aes128>::default();
+                    block.copy_from_slice(sample);
+                    if self.hp.len() == 16 {
+                        aes::Aes128::new((&self.hp[..]).try_into().unwrap())
+                            .encrypt_block(&mut block);
+                    } else {
+                        aes::Aes256::new((&self.hp[..]).try_into().unwrap())
+                            .encrypt_block(&mut block);
+                    }
+                    block[..5].try_into().unwrap()
+                }
+                PacketSuite::Chacha20Sha256 => {
+                    use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
+                    let counter = u32::from_le_bytes(sample[..4].try_into().unwrap());
+                    let mut c = chacha20::ChaCha20::new(
+                        (&self.hp[..]).try_into().unwrap(),
+                        (&sample[4..16]).try_into().unwrap(),
+                    );
+                    c.seek(u64::from(counter) * 64);
+                    let mut out = [0u8; 5];
+                    c.apply_keystream(&mut out);
+                    out
+                }
+            }
+        }
+
+        /// AEAD-Open `ct` under the suite's cipher with `nonce`.
+        fn decrypt(&self, nonce: &[u8; 12], ct: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
+            use aes_gcm::aead::{Aead, KeyInit, Payload};
+            let p = Payload { msg: ct, aad };
+            match self.suite {
+                PacketSuite::Aes128GcmSha256 => aes_gcm::Aes128Gcm::new_from_slice(&self.key)
+                    .ok()?
+                    .decrypt(aes_gcm::Nonce::from_slice(nonce), p)
+                    .ok(),
+                PacketSuite::Aes256GcmSha384 => aes_gcm::Aes256Gcm::new_from_slice(&self.key)
+                    .ok()?
+                    .decrypt(aes_gcm::Nonce::from_slice(nonce), p)
+                    .ok(),
+                PacketSuite::Chacha20Sha256 => {
+                    chacha20poly1305::ChaCha20Poly1305::new_from_slice(&self.key)
+                        .ok()?
+                        .decrypt(chacha20poly1305::Nonce::from_slice(nonce), p)
+                        .ok()
+                }
+            }
+        }
+    }
+
+    /// HKDF-Expand-Label `quic key`/`quic iv`/`quic hp` from a packet
+    /// protection secret — shared by initial and handshake spaces, sized
+    /// and PRF'd by `suite`.
+    fn packet_keys(secret: &[u8], suite: PacketSuite) -> PacketKeys {
+        let (klen, sha384) = match suite {
+            PacketSuite::Aes128GcmSha256 => (16, false),
+            PacketSuite::Aes256GcmSha384 => (32, true),
+            PacketSuite::Chacha20Sha256 => (32, false),
+        };
+        let mut key = vec![0u8; klen];
+        let mut iv = [0u8; 12];
+        let mut hp = vec![0u8; klen];
+        expand_label(secret, b"quic key", &mut key, sha384);
+        expand_label(secret, b"quic iv", &mut iv, sha384);
+        expand_label(secret, b"quic hp", &mut hp, sha384);
+        PacketKeys { suite, key, iv, hp }
+    }
+
+    /// RFC 9001 §5.2 client initial secrets for `dcid`.
+    fn initial_secrets(dcid: &[u8]) -> PacketKeys {
         const SALT: [u8; 20] = [
             0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8,
             0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
         ];
         let (prk, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(&SALT), dcid);
         let mut secret = [0u8; 32];
-        expand_label(&prk, b"client in", &mut secret);
-        packet_keys(&secret)
+        expand_label(&prk, b"client in", &mut secret, false);
+        packet_keys(&secret, PacketSuite::Aes128GcmSha256)
     }
 
     /// RFC 9001 §5.2 server initial secrets — same salt/DCID-derived PRK,
     /// `server in` label. `odcid` is the client's original DCID, NOT the
     /// DCID field inside the server's Initial (that is the client's SCID).
-    fn server_initial_secrets(odcid: &[u8]) -> ([u8; 16], [u8; 12], [u8; 16]) {
+    fn server_initial_secrets(odcid: &[u8]) -> PacketKeys {
         const SALT: [u8; 20] = [
             0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8,
             0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
         ];
         let (prk, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(&SALT), odcid);
         let mut secret = [0u8; 32];
-        expand_label(&prk, b"server in", &mut secret);
-        packet_keys(&secret)
+        expand_label(&prk, b"server in", &mut secret, false);
+        packet_keys(&secret, PacketSuite::Aes128GcmSha256)
     }
 
     /// QUIC varint encoder — minimal-length form.
@@ -1757,8 +1850,8 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         use aes_gcm::aead::{Aead, KeyInit, Payload};
         use cipher05::BlockCipherEncrypt;
 
-        let (key, iv0, hp) = initial_secrets(dcid);
-        let mut iv = iv0;
+        let pk = initial_secrets(dcid);
+        let mut iv = pk.iv;
         for k in 0..8 {
             iv[4 + k] ^= (pn >> (8 * (7 - k))) as u8;
         }
@@ -1775,14 +1868,14 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let pn_bytes = (pn as u32).to_be_bytes().to_vec();
         let mut aad = hdr.clone();
         aad.extend_from_slice(&pn_bytes);
-        let ct = aes_gcm::Aes128Gcm::new_from_slice(&key)
+        let ct = aes_gcm::Aes128Gcm::new_from_slice(&pk.key)
             .unwrap()
             .encrypt(&aes_gcm::Nonce::from(iv), Payload { msg: pt, aad: &aad })
             .unwrap();
         // Header protection — 4-byte pn, so the sample is ct[0..16].
         let mut block = cipher05::Block::<aes::Aes128>::default();
         block.copy_from_slice(&ct[..16]);
-        aes::Aes128::new((&hp[..]).try_into().unwrap()).encrypt_block(&mut block);
+        aes::Aes128::new((&pk.hp[..]).try_into().unwrap()).encrypt_block(&mut block);
         let mut dgram = hdr;
         dgram[0] ^= block[0] & 0x0f;
         let mut pnm = pn_bytes;
@@ -1803,13 +1896,10 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         dgram: &[u8],
         odcid: &[u8],
         server_dir: bool,
-        hs: Option<&([u8; 16], [u8; 12], [u8; 16])>,
+        hs: Option<&PacketKeys>,
     ) -> Vec<(u8, u64, Vec<u8>)> {
-        use aes_gcm::aead::{Aead, KeyInit, Payload};
-        use cipher05::BlockCipherEncrypt;
-
         let mut out = Vec::new();
-        let mut init: Option<([u8; 16], [u8; 12], [u8; 16])> = None;
+        let mut init: Option<PacketKeys> = None;
         let mut pos = 0usize;
         while pos + 40 <= dgram.len() {
             let b0 = dgram[pos];
@@ -1849,7 +1939,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     let pn_off = i;
                     let end = i + plen;
 
-                    let (key, mut iv, hp) = if ptype == 0 {
+                    let pk = if ptype == 0 {
                         if init.is_none() {
                             init = Some(if server_dir {
                                 server_initial_secrets(odcid)
@@ -1857,19 +1947,17 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                                 initial_secrets(&dcid)
                             });
                         }
-                        init.unwrap()
+                        init.as_ref().unwrap()
                     } else {
-                        *hs.unwrap()
+                        hs.unwrap()
                     };
 
-                    // Header protection: AES-128-ECB over the 16-byte sample.
+                    // Header protection — the suite's mask cipher over the
+                    // 16-byte sample starting 4 bytes into the packet number.
                     let Some(sample) = dgram.get(pn_off + 4..pn_off + 20) else {
                         break;
                     };
-                    let mut block = cipher05::Block::<aes::Aes128>::default();
-                    block.copy_from_slice(sample);
-                    aes::Aes128::new((&hp[..]).try_into().unwrap()).encrypt_block(&mut block);
-                    let mask = block;
+                    let mask = pk.hp_mask(sample.try_into().unwrap());
                     let mut hdr = dgram[pos..pn_off].to_vec();
                     hdr[0] ^= mask[0] & 0x0f; // long header: low 4 bits only
                     let pn_len = (hdr[0] & 0x03) as usize + 1;
@@ -1882,22 +1970,14 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                         pn = (pn << 8) | u64::from(v);
                         hdr.push(v);
                     }
+                    let mut iv = pk.iv;
                     for k in 0..8 {
                         iv[4 + k] ^= (pn >> (8 * (7 - k))) as u8;
                     }
                     let Some(ct) = dgram.get(pn_off + pn_len..end) else {
                         break;
                     };
-                    let Some(pt) = aes_gcm::Aes128Gcm::new_from_slice(&key).ok().and_then(|a| {
-                        a.decrypt(
-                            &aes_gcm::Nonce::from(iv),
-                            Payload {
-                                msg: ct,
-                                aad: hdr.as_slice(),
-                            },
-                        )
-                        .ok()
-                    }) else {
+                    let Some(pt) = pk.decrypt(&iv, ct, &hdr) else {
                         pos = end;
                         continue;
                     };
@@ -2524,17 +2604,20 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     /// and its Handshake packets (keylog-supplied traffic secrets). Asserts
     /// the server Initial carries a ServerHello and that the
     /// EncryptedExtensions `quic_transport_parameters` extension decodes to
-    /// exactly the transport config handed to the server.
-    #[test]
-    fn wire_server_flight_decodes_initial_and_handshake_tp() {
+    /// exactly the transport config handed to the server — under EACH of the
+    /// three TLS 1.3 packet-protection suites QUIC permits.
+    fn server_flight_case(suite: rustls::CipherSuite, psuite: PacketSuite) {
         let client_addr: SocketAddr = "127.0.0.1:55555".parse().unwrap();
         let server_addr: SocketAddr = "127.0.0.1:4433".parse().unwrap();
 
-        // Client endpoint with a collecting KeyLog.
+        // Client endpoint with a collecting KeyLog. The target suite leads
+        // the offer (server honors client order); AES-128 must also be
+        // present — QUIC Initial protection always uses it.
         let kl = Arc::new(Keylog::default());
-        // Pin the suite: our handshake-packet decoder implements the
-        // RFC 9001 AES-128-GCM/SHA-256 schedule only.
-        let mut tls = crate::tls::insecure_config_aes128();
+        let mut tls = crate::tls::insecure_config_suites(&[
+            suite,
+            rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+        ]);
         tls.key_log = kl.clone();
         tls.alpn_protocols = vec![b"hq-29".to_vec()];
         let qtls = qp::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
@@ -2652,9 +2735,14 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             }
             if kl.get("SERVER_HANDSHAKE_TRAFFIC_SECRET").is_some()
                 && server_dgrams.iter().any(|d| {
-                    dgram_crypto(d, &odcid_of(&client_dgrams), true, hs_keys(&kl).as_ref())
-                        .iter()
-                        .any(|(t, _, _)| *t == 2)
+                    dgram_crypto(
+                        d,
+                        &odcid_of(&client_dgrams),
+                        true,
+                        hs_keys(&kl, psuite).as_ref(),
+                    )
+                    .iter()
+                    .any(|(t, _, _)| *t == 2)
                 })
             {
                 break;
@@ -2668,9 +2756,9 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             let dcil = d0[5] as usize;
             d0[6..6 + dcil].to_vec()
         }
-        fn hs_keys(kl: &Keylog) -> Option<([u8; 16], [u8; 12], [u8; 16])> {
+        fn hs_keys(kl: &Keylog, suite: PacketSuite) -> Option<PacketKeys> {
             kl.get("SERVER_HANDSHAKE_TRAFFIC_SECRET")
-                .map(|s| packet_keys(&s))
+                .map(|s| packet_keys(&s, suite))
         }
         let odcid = odcid_of(&client_dgrams);
         assert!(
@@ -2682,7 +2770,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         // Server Handshake crypto → EE → server transport parameters.
         let mut ifrags = Vec::new();
         let mut hfrags = Vec::new();
-        let hsk = hs_keys(&kl);
+        let hsk = hs_keys(&kl, psuite);
         for d in &server_dgrams {
             for (t, off, data) in dgram_crypto(d, &odcid, true, hsk.as_ref()) {
                 match t {
@@ -2710,6 +2798,28 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             "max_udp_payload_size: 1200",
         ] {
             assert!(d.contains(want), "{want} not in {d}");
+        }
+    }
+
+    /// The full client↔server flight decode, replayed under each TLS 1.3
+    /// packet-protection suite a QUIC handshake may negotiate.
+    #[test]
+    fn wire_server_flight_decodes_initial_and_handshake_tp() {
+        for (suite, psuite) in [
+            (
+                rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+                PacketSuite::Aes128GcmSha256,
+            ),
+            (
+                rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+                PacketSuite::Aes256GcmSha384,
+            ),
+            (
+                rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+                PacketSuite::Chacha20Sha256,
+            ),
+        ] {
+            server_flight_case(suite, psuite);
         }
     }
 }

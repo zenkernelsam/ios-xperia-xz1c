@@ -437,15 +437,21 @@ pub fn insecure_config() -> ClientConfig {
         .with_no_client_auth()
 }
 
-/// `insecure_config` pinned to TLS_AES_128_GCM_SHA256 — the wire-decode tests
-/// only implement the RFC 9001 AES-128-GCM/SHA-256 packet-protection schedule,
-/// so the negotiated suite must not drift to AES-256 or ChaCha20.
+/// `insecure_config` offering exactly `keep` cipher suites, in order —
+/// the wire-decode tests replay packet protection per negotiated suite.
+/// QUIC itself requires TLS_AES_128_GCM_SHA256 in the offer (Initial
+/// packets always use it), so callers pass `[target, AES_128]`: rustls's
+/// server honors client preference by default (`ignore_client_order`
+/// false), so the first entry is what gets negotiated.
 #[cfg(test)]
-pub(crate) fn insecure_config_aes128() -> ClientConfig {
+pub(crate) fn insecure_config_suites(keep: &[rustls::CipherSuite]) -> ClientConfig {
     let mut provider = rustls::crypto::ring::default_provider();
-    provider
-        .cipher_suites
-        .retain(|c| c.suite() == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
+    provider.cipher_suites.retain(|c| keep.contains(&c.suite()));
+    provider.cipher_suites.sort_by_key(|c| {
+        keep.iter()
+            .position(|k| *k == c.suite())
+            .unwrap_or(usize::MAX)
+    });
     ClientConfig::builder_with_provider(provider.into())
         .with_safe_default_protocol_versions()
         .unwrap()
