@@ -1690,3 +1690,43 @@ The TCP nonblocking constructor error surfacing, QUIC mutex release while parked
 
 Fix R046-F01 through F03 before claiming W4 acceptance. F04/F05 must be closed or explicitly carried as limits with fresh evidence. Re-deliver a stable candidate and update `DEVIN_STATUS.md`; Codex will re-read the DevinWatchdog screen summary before the next review.
 
+## R047 — DNS 派发保真修复语义通过，但格式门禁未通过
+
+review_id: R047
+task_id: DNS-dispatch-fidelity-A53-and-delivery-handshake
+decision: CHANGES_REQUESTED
+reviewed_branch: main
+reviewed_head: 20bbed64119a173084419a8c944b32ff7987c0c4
+candidate_head: be17f4ca4c7d29209a4683f32a20975ac4d53197
+reviewed_fingerprint: 18e053d7e53f2c2e0c9e0626e74d59fd08187c158d22708c1773429d369ec0e2
+candidate_fingerprint: 18e053d7e53f2c2e0c9e0626e74d59fd08187c158d22708c1773429d369ec0e2
+reviewed_state: READY_FOR_REVIEW; candidate matched before and after evidence collection
+
+### Devin summary and evidence
+
+- The correct ShadowCore CLI screen was read first through `DevinWatchdog\devin_terminal_watch.py --list`; PID `23656` showed the DNS handover. Other CLI sessions were ignored.
+- IDA/raw anchor cross-check found `1000e2f74`, `1000e3044`, `1000e3a08`, `1000e36e0`, `1000a5014`, and `1000e2af0`; the reported `1000e30e4` string was not found in the raw C corpus and remains an evidence-location limit, not a semantic failure.
+- `cargo test --quiet --manifest-path .\core\Cargo.toml --bin shadowcore dns_tunnel::tests:: -- --test-threads=1`: 135 passed, 0 failed, 7 ignored, exit 0.
+- `cargo test --quiet --manifest-path .\core\Cargo.toml --bin shadowcore -- --test-threads=1`: 1617 passed, 0 failed, 191 ignored, exit 0, 1808 discovered.
+- `cargo fmt --manifest-path .\core\Cargo.toml -- --check`: exit 1. The only reported difference is a one-line rustfmt layout in `core/src/dns_tunnel.rs` around the `Some(list) if !list.is_empty()` match arm.
+
+### R047-F01 · P2 · formatting gate fails on the delivered candidate
+
+**Trigger:** treating this candidate as ready for the next package or release checkpoint.
+
+**Evidence:** project-local `cargo fmt -- --check` exits 1 and prints a formatting diff in `core/src/dns_tunnel.rs` at the DNS dispatch match arm. The code has not been formatted after the DNS edits.
+
+**Impact:** the candidate does not satisfy the repository delivery gate and its source is not stable/clean for the next audit checkpoint.
+
+**Acceptance:** run project-local `cargo fmt --manifest-path .\core\Cargo.toml -- --check` with exit 0, refresh `DEVIN_STATUS.md`, run `python coordination/handoff.py ready`, and verify `probe.py` reports the exact candidate fingerprint with `candidate_matches: true`.
+
+### Bounded semantic result
+
+The DNS changes are semantically supported within this bounded review: count-zero/nil dispatch now reaches the type-0 or empty-completion arms, mDNS scope is preserved, `dns-direct-system` is gated by the direct/rule bits, and the zero-upstream path returns an empty result. The focused and full suites passed. The missing raw anchor string `1000e30e4` is retained as an evidence-location limitation; it does not justify claiming complete PacketTunnel DNS proof by itself.
+
+R046 W4 findings remain open separately. No PacketTunnel performance parity, footprint, or release approval is granted by R047.
+
+### Next action
+
+Fix R047-F01 only, then deliver with the mandatory READY_FOR_REVIEW handshake and final `(handover to codex now)` sentinel. Codex will re-probe and close this bounded DNS review if formatting and identity are clean.
+

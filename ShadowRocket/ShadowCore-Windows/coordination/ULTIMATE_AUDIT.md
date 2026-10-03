@@ -17,6 +17,12 @@ The R045 code changes have bounded support: format check passed; TCP wake, QUIC 
 
 W4 remains open. Every complete raw matrix artifact currently predates the reviewed candidate: the newest headers carry `d6959561`/`673597bf` and fingerprints `b99bda74…`, `9ef13062…`, or `5db10f94…`, never `df5d0798`/`8940272f…`. CSV output has only seven columns and omits the required resource and worker/peer exit fields. The cell watchdog still cannot cancel a blocking `TcpStream::connect` that occurs before socket registration, and a leaked worker does not stop the next cell. Hy2/TUIC wire reset is not peer-observed, and the final candidate has no full-suite result. These are R046-F01 through F05; no performance-equivalence or release approval is granted.
 
+## R047 current audit checkpoint (2026-10-03)
+
+Candidate `be17f4ca4c7d29209a4683f32a20975ac4d53197` was reviewed after reading the correct ShadowCore Devin CLI screen through `DevinWatchdog`; Windows fingerprint `18e053d7e53f2c2e0c9e0626e74d59fd08187c158d22708c1773429d369ec0e2`. R047 records `CHANGES_REQUESTED` for one formatting gate.
+
+The DNS dispatch changes have bounded semantic support from the PacketTunnel anchors listed by Devin and the code review: count-zero/nil dispatch, mDNS flag scope, `dns-direct-system` option gating, type-0 system filtering, and empty completion are covered by 135 focused passing tests. The full local suite also passed 1617 tests with 0 failures and 191 ignored. However `cargo fmt -- --check` exits 1 on a one-line match-arm layout in `dns_tunnel.rs`; the candidate must be reformatted and re-delivered before this DNS package can be closed. One reported raw anchor (`1000e30e4`) was not found by the read-only corpus search and remains an evidence-location limit. R046 W4/performance findings remain open.
+
 ## Performance evidence backlog (updated 2026-10-02)
 
 The following late commits now have bounded source/IDA evidence notes, but none is a formal acceptance review because Devin's candidate metadata is still the R011-era delivery:

@@ -111,6 +111,14 @@ Last updated: R045, 2026-10-03. Current reviewed HEAD: `f84cb7d6966a594dfe42a609
 
 Last updated: R046, 2026-10-03. Current reviewed HEAD: `df5d0798795fcc6061ff26eaacf4cbeb010987b1`. Current source fingerprint: `8940272f10c429e22f851fd02d98bace5c22d66830d4fba093fde9a00c559378`.
 
+## R047 checkpoint (2026-10-03)
+
+- Candidate reviewed: `be17f4ca4c7d29209a4683f32a20975ac4d53197`; Windows fingerprint `18e053d7e53f2c2e0c9e0626e74d59fd08187c158d22708c1773429d369ec0e2`; `candidate_matches=true` before and after testing.
+- DevinWatchdog PID `23656` was read first and matched the DNS handover. DNS focused tests: 135/0/7; full suite: 1617/0/191, both exit 0.
+- R047 decision: `CHANGES_REQUESTED` only for F01 formatting (`cargo fmt --check` exit 1). DNS semantic scope is bounded-supported; the W4/R046 findings remain open.
+
+Last updated: R047, 2026-10-03. Current reviewed HEAD: `be17f4ca4c7d29209a4683f32a20975ac4d53197`. Current source fingerprint: `18e053d7e53f2c2e0c9e0626e74d59fd08187c158d22708c1773429d369ec0e2`.
+
 
 
 
