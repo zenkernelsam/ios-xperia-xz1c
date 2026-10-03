@@ -1527,7 +1527,7 @@ mod tests {
         };
         let backend = new(&s).expect("backend");
         let conn = backend.dial("127.0.0.1:443").expect("dial");
-        let mut wr = conn.dup().expect("dup");
+        let wr = conn.dup().expect("dup");
         let parked = std::thread::spawn(move || {
             let mut rd = conn;
             let mut buf = [0u8; 64];

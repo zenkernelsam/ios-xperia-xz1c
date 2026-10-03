@@ -2373,7 +2373,7 @@ mod tests {
         };
         let backend = new(&s).expect("backend");
         let conn = backend.dial("127.0.0.1:443").expect("dial");
-        let mut wr = conn.dup().expect("dup");
+        let wr = conn.dup().expect("dup");
         // Park a sibling read so kill() contends with a live operation —
         // the bounded lock retry is what lets the reset reach the wire.
         let parked = std::thread::spawn(move || {
