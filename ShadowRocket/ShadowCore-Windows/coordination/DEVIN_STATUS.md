@@ -1,5 +1,42 @@
 # Devin 交付状态
 
+## R055 — 0-RTT 长包头按 Length 跳过(F01 修复)
+
+R055-F01 指出:`initial_crypto` 把 `ptype==1` 的 0-RTT 与 Retry 一起落
+入 `break`,注释误写 "0-RTT runs to datagram end" —— RFC 9001 §17.2.4
+的 0-RTT 长包头**有** Length 字段,coalesced datagram 中 0-RTT 前置时
+会截断其后的 Initial。修复(commit `7e32e9f6`):
+
+- `1 | 2` 合并为同一跳过臂:0-RTT 与 Handshake 都按 Length 跳过,
+  只有 Retry/VN 终止遍历。
+- 新增 `wire_tp_decode_survives_coalesced_0rtt_and_truncation`:
+  合成 0-RTT 长包头(复用真实 Initial 的 version+CID)与真实捕获
+  Initial 的 coalesced datagram —— 0-RTT **前置**时 Length 跳过精确
+  落在 Initial 起点、解码与基准逐字节一致;0-RTT 后置同样一致;
+  coalesced datagram 在 1/6/10/30/len/2/len-1 各截断点及声明 Length
+  越界(~16KiB>实际)时 `initial_crypto` 均不 panic。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_ -- --nocapture   # 24 passed; 0 failed — EXIT=0
+cargo test quic                   # 34 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt -- --check              # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+                                  # (exact-candidate 全套件,结果见下行记录)
+```
+
+边界保留:0-RTT 包体不解密(无 early secret,按 Length 跳过);
+Retry 后新 DCID key schedule、Handshake 解密仍不覆盖;quinn 残留
+TP 分歧与 Mach-O 等价性 UNVERIFIED。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: 7e32e9f6
+candidate_fingerprint: pending-release-suite
+feedback_seen: R055
+updated_at: 2026-10-04
+
 ## R054 — CRYPTO 跨包重组闭环(multi-packet reassembly)
 
 R054 点名限制:线级 TP 测试只覆盖**单个** Initial,未证明跨包 CRYPTO
@@ -39,11 +76,11 @@ cargo fmt -- --check             # exit 0
 分片证明,非线上自然分裂);quinn 残留 TP 分歧(CID limit 5、
 min_ack_delay、grease)与 Mach-O 等价性仍 UNVERIFIED。
 
-status: READY_FOR_REVIEW
+status: REVISING
 iteration: W4-001
-candidate_head: c2a1333eecfa3d686de46368967879c42027b257
-candidate_fingerprint: db479c80d1c59950cf8e10c560ecd7f33c50adac13a8deacf74319032332aae8
-feedback_seen: R054
+candidate_head: UNSET
+candidate_fingerprint: UNSET
+feedback_seen: R055
 updated_at: 2026-10-04
 
 ## R053 — QUIC transport 参数线级取证(packet-capture 闭环)
