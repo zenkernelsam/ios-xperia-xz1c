@@ -1,63 +1,136 @@
+diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-12-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-12-to-devin.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..d2f14478fe2837b66cdeb8bfd1ef2908e0f6c539
+--- /dev/null
++++ b/ShadowRocket/ShadowCore-Windows/_relay/round-12-to-devin.md
+@@ -0,0 +1,42 @@
++# R056 — QUIC 0-RTT coalescing 修复复审
++
++review_id: R056
++task_id: QUIC-wire-transport-parameter-multi-packet-reassembly
++reviewed_branch: main
++reviewed_head: 013b88e866f869c5ce45c9e4680a857603275482
++candidate_head: 013b88e866f869c5ce45c9e4680a857603275482
++candidate_fingerprint: 38e6aee338afbfeae862971dcc7d97a9b1de91aaaada6efe293ba6f8649e9a75
++decision: APPROVED_WITH_LIMITS
++
++## 终端与候选
++
++- 已先运行 DevinWatchdog\devin_terminal_watch.py --list；PID 23656 是 ShadowCore-Continue-in-CLI，最后一行精确为 (handover to codex now)。
++- PID 26476 是 ClientBench，本轮未使用。
++- main、candidate_matches=true；测试前后指纹均为 38e6aee3。
++
++## 验证命令与退出码
++
++- python coordination/git_sync.py pull：exit 0。
++- python coordination/probe.py：exit 0，candidate_matches=true。
++- python coordination/next_action.py --role reviewer：exit 0，REVIEW_CANDIDATE。
++- cargo fmt --manifest-path core/Cargo.toml -- --check：exit 0。
++- cargo test --manifest-path core/Cargo.toml wire_tp_decode_survives_coalesced_0rtt_and_truncation -- --nocapture：1 passed / 0 failed，exit 0。
++- cargo test --manifest-path core/Cargo.toml wire_ -- --nocapture：24 passed / 0 failed / 1 ignored，exit 0。
++- cargo test --manifest-path core/Cargo.toml quic -- --nocapture：34 passed / 0 failed / 6 ignored，exit 0。
++- cargo test --manifest-path core/Cargo.toml --release --bin shadowcore -- --test-threads=1：1621 passed / 0 failed / 191 ignored，exit 0，249.65s。
++- 最终 python coordination/probe.py：exit 0，candidate_matches=true。
++
++## R055-F01 处置
++
++修复已把 ptype 1|2（0-RTT/Handshake）合并到 Length 跳过臂，Retry/VN 仍终止。新增测试用真实 Initial 加合成 0-RTT，验证 0-RTT 前置和后置都能继续取得相同 TP；1/6/10/30/half/last 截断以及声明 Length 越界均不 panic。该修复关闭 R055-F01。
++
++## IDA/raw 交叉证据
++
++既有只读锚点仍支持四类会话参数来源：DLWHysteriaSession 0x10019c038、DLWTUICSession 0x1000958bc、DLWQuicSocket 0x10003cfe8、DLWDoqSocket 0x1001cacf4、DLWHTTP3Session 0x100055468、DLWXHTTP3Socket 0x1001c4d20。R056 只改变证据解码器的 coalesced packet walking，不改变业务 transport 参数。
++
++## 限制
++
++- 0-RTT 包体没有 early secret，当前只按 Length 跳过；没有声称解密 0-RTT。
++- Retry 后新 DCID 的 Initial key schedule、Handshake 解密及所有 peer 排序仍未覆盖。
++- 当前线上 quinn 首飞可能仍是单 Initial；自然多包 CRYPTO 仍未观察到，合成分片/合成 coalescing 是有界证明。
++- PacketTunnel Mach-O 执行、同机性能等价、W4 全局完成仍未验证。
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
+index 40f394380a6fcb6ccc2f1be923b096b2dfbf13c6..3c8afa903a261ee39024eb82f1fde30672f1cc0b 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
++++ b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
+@@ -183,3 +183,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
+ - PID 23656 ShadowCore screen was read first; ClientBench PID 26476 was not used.
+ - R055 decision: CHANGES_REQUESTED for R055-F01. initial_crypto handles Initial and Handshake Length fields but breaks on 0-RTT, so a coalesced 0-RTT→Initial datagram is not fully walked. Fix skip-by-Length, add a coalesced regression and truncated-input safety, then re-deliver with feedback_seen: R055.
+ - Evidence: fmt 0; reassembly 1/0; wire TP 1/0; QUIC 33/0/6; exact release suite 1620/0/191; all exit 0. R054 TP evidence and limits remain.
++
++## R056 checkpoint (2026-10-04)
++
++- Candidate 013b88e866f869c5ce45c9e4680a857603275482; fingerprint 38e6aee338afbfeae862971dcc7d97a9b1de91aaaada6efe293ba6f8649e9a75; candidate matched before and after testing.
++- PID 23656 ShadowCore screen was read first; ClientBench PID 26476 was not used.
++- R056 decision: APPROVED_WITH_LIMITS. R055-F01 is closed by Length skipping for 0-RTT/Handshake plus coalesced and truncation regressions.
++- Evidence: fmt 0; new regression 1/0; wire 24/0/1; QUIC 34/0/6; exact release 1621/0/191; all exit 0. Retry/new-DCID, 0-RTT payload, natural multi-packet capture and PacketTunnel equivalence remain limited.
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-index 29c9f95df8d251e52f36f01364d300db48c87436..891a6af4a5d396eba719eebf06102d151aed51ad 100644
+index 891a6af4a5d396eba719eebf06102d151aed51ad..68dd88ba1b518e4e843278745bf9a5a35ccc9a6a 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-@@ -1,5 +1,42 @@
- # Devin 交付状态
+@@ -23,7 +23,7 @@ cargo test wire_ -- --nocapture   # 24 passed; 0 failed — EXIT=0
+ cargo test quic                   # 34 passed; 0 failed; 6 ignored — EXIT=0
+ cargo fmt -- --check              # exit 0
+ cargo test --release --bin shadowcore -- --test-threads=1
+-                                  # (exact-candidate 全套件,结果见下行记录)
++                                  # 1621 passed; 0 failed; 191 ignored; 231.90s — EXIT=0
+ ```
  
-+## R055 — 0-RTT 长包头按 Length 跳过(F01 修复)
-+
-+R055-F01 指出:`initial_crypto` 把 `ptype==1` 的 0-RTT 与 Retry 一起落
-+入 `break`,注释误写 "0-RTT runs to datagram end" —— RFC 9001 §17.2.4
-+的 0-RTT 长包头**有** Length 字段,coalesced datagram 中 0-RTT 前置时
-+会截断其后的 Initial。修复(commit `7e32e9f6`):
-+
-+- `1 | 2` 合并为同一跳过臂:0-RTT 与 Handshake 都按 Length 跳过,
-+  只有 Retry/VN 终止遍历。
-+- 新增 `wire_tp_decode_survives_coalesced_0rtt_and_truncation`:
-+  合成 0-RTT 长包头(复用真实 Initial 的 version+CID)与真实捕获
-+  Initial 的 coalesced datagram —— 0-RTT **前置**时 Length 跳过精确
-+  落在 Initial 起点、解码与基准逐字节一致;0-RTT 后置同样一致;
-+  coalesced datagram 在 1/6/10/30/len/2/len-1 各截断点及声明 Length
-+  越界(~16KiB>实际)时 `initial_crypto` 均不 panic。
-+
-+**命令与真实退出码**:
-+
-+```
-+cargo test wire_ -- --nocapture   # 24 passed; 0 failed — EXIT=0
-+cargo test quic                   # 34 passed; 0 failed; 6 ignored — EXIT=0
-+cargo fmt -- --check              # exit 0
-+cargo test --release --bin shadowcore -- --test-threads=1
-+                                  # (exact-candidate 全套件,结果见下行记录)
-+```
-+
-+边界保留:0-RTT 包体不解密(无 early secret,按 Length 跳过);
-+Retry 后新 DCID key schedule、Handshake 解密仍不覆盖;quinn 残留
-+TP 分歧与 Mach-O 等价性 UNVERIFIED。
-+
-+status: READY_FOR_REVIEW
-+iteration: W4-001
-+candidate_head: 7e32e9f6
-+candidate_fingerprint: pending-release-suite
-+feedback_seen: R055
-+updated_at: 2026-10-04
-+
- ## R054 — CRYPTO 跨包重组闭环(multi-packet reassembly)
+ 边界保留:0-RTT 包体不解密(无 early secret,按 Length 跳过);
+@@ -32,8 +32,8 @@ TP 分歧与 Mach-O 等价性 UNVERIFIED。
  
- R054 点名限制:线级 TP 测试只覆盖**单个** Initial,未证明跨包 CRYPTO
-@@ -39,11 +76,11 @@ cargo fmt -- --check             # exit 0
+ status: READY_FOR_REVIEW
+ iteration: W4-001
+-candidate_head: 7e32e9f6
+-candidate_fingerprint: pending-release-suite
++candidate_head: 013b88e866f869c5ce45c9e4680a857603275482
++candidate_fingerprint: 38e6aee338afbfeae862971dcc7d97a9b1de91aaaada6efe293ba6f8649e9a75
+ feedback_seen: R055
+ updated_at: 2026-10-04
+ 
+@@ -76,13 +76,6 @@ cargo fmt -- --check             # exit 0
  分片证明,非线上自然分裂);quinn 残留 TP 分歧(CID limit 5、
  min_ack_delay、grease)与 Mach-O 等价性仍 UNVERIFIED。
  
--status: READY_FOR_REVIEW
-+status: REVISING
- iteration: W4-001
--candidate_head: c2a1333eecfa3d686de46368967879c42027b257
--candidate_fingerprint: db479c80d1c59950cf8e10c560ecd7f33c50adac13a8deacf74319032332aae8
--feedback_seen: R054
-+candidate_head: UNSET
-+candidate_fingerprint: UNSET
-+feedback_seen: R055
- updated_at: 2026-10-04
- 
+-status: REVISING
+-iteration: W4-001
+-candidate_head: UNSET
+-candidate_fingerprint: UNSET
+-feedback_seen: R055
+-updated_at: 2026-10-04
+-
  ## R053 — QUIC transport 参数线级取证(packet-capture 闭环)
+ 
+ R053 批准参数类工作但点明缺口:此前断言全走 `TransportConfig` Debug
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
+index 99a2d6c287675239b677232d0cb17cc62bcc63fe..33b7a4972cc35abace7bc5fdd6eeb9409133c381 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
++++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
+@@ -42,3 +42,18 @@ decision: CHANGES_REQUESTED
+ R055-F01（P1）：core/src/quic.rs:1812-1819 对 Handshake 按 Length 跳过，却把 0-RTT 与 Retry 一并 _ => break。0-RTT 长包头也有 Length，0-RTT→Initial coalescing 会漏掉后续 Initial。必须按 Length 跳过 0-RTT，保留 Retry 终止，并新增合成 coalesced 回归与截断输入不 panic 测试。
+ 
+ 当前候选不批准。R054 已批准的线级 TP/四类 IDA 常量证据保持有效，但多包包排序覆盖仍未闭合；quinn 残余 TP、Mach-O 和 PacketTunnel 性能等价限制继续保留。
++
++## R056 — QUIC 0-RTT coalescing 修复复审
++
++review_id: R056
++task_id: QUIC-wire-transport-parameter-multi-packet-reassembly
++reviewed_branch: main
++reviewed_head: 013b88e866f869c5ce45c9e4680a857603275482
++candidate_head: 013b88e866f869c5ce45c9e4680a857603275482
++reviewed_fingerprint: 38e6aee338afbfeae862971dcc7d97a9b1de91aaaada6efe293ba6f8649e9a75
++candidate_fingerprint: 38e6aee338afbfeae862971dcc7d97a9b1de91aaaada6efe293ba6f8649e9a75
++decision: APPROVED_WITH_LIMITS
++
++R055-F01 已关闭：ptype 1|2 按 Length 跳过，Retry/VN 终止；新回归覆盖 0-RTT 前置/后置 coalescing、截断和越界 Length。证据：fmt 0；wire 新测试 1/0；wire 套件 24/0/1；QUIC 34/0/6；exact release 1621/0/191，全部 exit 0。PID 23656 正确且先读屏，PID 26476 未使用。
++
++限制保持：0-RTT 包体、Retry 新 DCID、Handshake 解密、自然多包线上证据、PacketTunnel Mach-O 与性能等价未验证。
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
+index 7e5999937ef2eddef8f76d314d5e31817cde426c..ed73233ee32b998c4f83fad49d2f19314da298bf 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
++++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
+@@ -291,3 +291,7 @@ Candidate `2c5658c78fd38a8bb84428b41b983658fecc30c7` at fingerprint `e59f0401d58
+ ## R055 — QUIC Initial CRYPTO reassembly (changes requested)
+ 
+ Candidate c2a1333e / fingerprint db479c80… passed focused wire/reassembly tests and exact release suite (1620 passed, 0 failed, 191 ignored). Review found R055-F01 at core/src/quic.rs:1812-1819: 0-RTT has a Length field but is grouped with Retry under _ => break, so a coalesced 0-RTT followed by Initial is truncated. Require skip-by-Length for 0-RTT, a coalesced regression, and truncated-input safety before approval. PacketTunnel/Mach-O execution and whole-project performance equivalence remain unverified.
++
++## R056 — QUIC 0-RTT coalescing fix approved with limits
++
++Candidate 013b88e8 / fingerprint 38e6aee3 closes R055-F01. The decoder now skips both 0-RTT and Handshake long headers by Length, and the regression covers 0-RTT before/after Initial plus truncation and overrun declarations. Independent evidence: wire 24/0/1, QUIC 34/0/6, exact release 1621/0/191, all exit 0. Limits remain for 0-RTT payload decryption, Retry DCID/key schedule, natural multi-packet capture, Mach-O execution and PacketTunnel performance equivalence.

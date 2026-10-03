@@ -291,3 +291,7 @@ Candidate `2c5658c78fd38a8bb84428b41b983658fecc30c7` at fingerprint `e59f0401d58
 ## R055 — QUIC Initial CRYPTO reassembly (changes requested)
 
 Candidate c2a1333e / fingerprint db479c80… passed focused wire/reassembly tests and exact release suite (1620 passed, 0 failed, 191 ignored). Review found R055-F01 at core/src/quic.rs:1812-1819: 0-RTT has a Length field but is grouped with Retry under _ => break, so a coalesced 0-RTT followed by Initial is truncated. Require skip-by-Length for 0-RTT, a coalesced regression, and truncated-input safety before approval. PacketTunnel/Mach-O execution and whole-project performance equivalence remain unverified.
+
+## R056 — QUIC 0-RTT coalescing fix approved with limits
+
+Candidate 013b88e8 / fingerprint 38e6aee3 closes R055-F01. The decoder now skips both 0-RTT and Handshake long headers by Length, and the regression covers 0-RTT before/after Initial plus truncation and overrun declarations. Independent evidence: wire 24/0/1, QUIC 34/0/6, exact release 1621/0/191, all exit 0. Limits remain for 0-RTT payload decryption, Retry DCID/key schedule, natural multi-packet capture, Mach-O execution and PacketTunnel performance equivalence.

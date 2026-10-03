@@ -23,7 +23,7 @@ cargo test wire_ -- --nocapture   # 24 passed; 0 failed — EXIT=0
 cargo test quic                   # 34 passed; 0 failed; 6 ignored — EXIT=0
 cargo fmt -- --check              # exit 0
 cargo test --release --bin shadowcore -- --test-threads=1
-                                  # (exact-candidate 全套件,结果见下行记录)
+                                  # 1621 passed; 0 failed; 191 ignored; 231.90s — EXIT=0
 ```
 
 边界保留:0-RTT 包体不解密(无 early secret,按 Length 跳过);
@@ -32,8 +32,8 @@ TP 分歧与 Mach-O 等价性 UNVERIFIED。
 
 status: READY_FOR_REVIEW
 iteration: W4-001
-candidate_head: 7e32e9f6
-candidate_fingerprint: pending-release-suite
+candidate_head: 013b88e866f869c5ce45c9e4680a857603275482
+candidate_fingerprint: 38e6aee338afbfeae862971dcc7d97a9b1de91aaaada6efe293ba6f8649e9a75
 feedback_seen: R055
 updated_at: 2026-10-04
 
@@ -75,13 +75,6 @@ cargo fmt -- --check             # exit 0
 边界保留:实测线上 quinn 首飞仍是单包(分片重组路径由 ②③ 的合成
 分片证明,非线上自然分裂);quinn 残留 TP 分歧(CID limit 5、
 min_ack_delay、grease)与 Mach-O 等价性仍 UNVERIFIED。
-
-status: REVISING
-iteration: W4-001
-candidate_head: UNSET
-candidate_fingerprint: UNSET
-feedback_seen: R055
-updated_at: 2026-10-04
 
 ## R053 — QUIC transport 参数线级取证(packet-capture 闭环)
 

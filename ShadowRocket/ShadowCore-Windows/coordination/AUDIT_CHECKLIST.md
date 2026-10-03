@@ -183,3 +183,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - PID 23656 ShadowCore screen was read first; ClientBench PID 26476 was not used.
 - R055 decision: CHANGES_REQUESTED for R055-F01. initial_crypto handles Initial and Handshake Length fields but breaks on 0-RTT, so a coalesced 0-RTT→Initial datagram is not fully walked. Fix skip-by-Length, add a coalesced regression and truncated-input safety, then re-deliver with feedback_seen: R055.
 - Evidence: fmt 0; reassembly 1/0; wire TP 1/0; QUIC 33/0/6; exact release suite 1620/0/191; all exit 0. R054 TP evidence and limits remain.
+
+## R056 checkpoint (2026-10-04)
+
+- Candidate 013b88e866f869c5ce45c9e4680a857603275482; fingerprint 38e6aee338afbfeae862971dcc7d97a9b1de91aaaada6efe293ba6f8649e9a75; candidate matched before and after testing.
+- PID 23656 ShadowCore screen was read first; ClientBench PID 26476 was not used.
+- R056 decision: APPROVED_WITH_LIMITS. R055-F01 is closed by Length skipping for 0-RTT/Handshake plus coalesced and truncation regressions.
+- Evidence: fmt 0; new regression 1/0; wire 24/0/1; QUIC 34/0/6; exact release 1621/0/191; all exit 0. Retry/new-DCID, 0-RTT payload, natural multi-packet capture and PacketTunnel equivalence remain limited.

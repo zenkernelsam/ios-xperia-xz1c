@@ -42,3 +42,18 @@ decision: CHANGES_REQUESTED
 R055-F01（P1）：core/src/quic.rs:1812-1819 对 Handshake 按 Length 跳过，却把 0-RTT 与 Retry 一并 _ => break。0-RTT 长包头也有 Length，0-RTT→Initial coalescing 会漏掉后续 Initial。必须按 Length 跳过 0-RTT，保留 Retry 终止，并新增合成 coalesced 回归与截断输入不 panic 测试。
 
 当前候选不批准。R054 已批准的线级 TP/四类 IDA 常量证据保持有效，但多包包排序覆盖仍未闭合；quinn 残余 TP、Mach-O 和 PacketTunnel 性能等价限制继续保留。
+
+## R056 — QUIC 0-RTT coalescing 修复复审
+
+review_id: R056
+task_id: QUIC-wire-transport-parameter-multi-packet-reassembly
+reviewed_branch: main
+reviewed_head: 013b88e866f869c5ce45c9e4680a857603275482
+candidate_head: 013b88e866f869c5ce45c9e4680a857603275482
+reviewed_fingerprint: 38e6aee338afbfeae862971dcc7d97a9b1de91aaaada6efe293ba6f8649e9a75
+candidate_fingerprint: 38e6aee338afbfeae862971dcc7d97a9b1de91aaaada6efe293ba6f8649e9a75
+decision: APPROVED_WITH_LIMITS
+
+R055-F01 已关闭：ptype 1|2 按 Length 跳过，Retry/VN 终止；新回归覆盖 0-RTT 前置/后置 coalescing、截断和越界 Length。证据：fmt 0；wire 新测试 1/0；wire 套件 24/0/1；QUIC 34/0/6；exact release 1621/0/191，全部 exit 0。PID 23656 正确且先读屏，PID 26476 未使用。
+
+限制保持：0-RTT 包体、Retry 新 DCID、Handshake 解密、自然多包线上证据、PacketTunnel Mach-O 与性能等价未验证。
