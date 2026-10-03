@@ -1,10 +1,10 @@
 # Devin 交付状态
 
-status: READY_FOR_REVIEW
+status: REVISING
 iteration: W4-001
-candidate_head: 813411d4896bc7ed9bb4b353452e82d3141a77e5
-candidate_fingerprint: bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47
-feedback_seen: R047
+candidate_head: UNSET
+candidate_fingerprint: UNSET
+feedback_seen: R048
 updated_at: 2026-10-03
 
 ## R045 round-1 findings — 全部落地(commit `d6959561`)
