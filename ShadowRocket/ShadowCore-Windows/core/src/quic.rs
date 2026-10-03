@@ -2605,8 +2605,11 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     /// the server Initial carries a ServerHello and that the
     /// EncryptedExtensions `quic_transport_parameters` extension decodes to
     /// exactly the transport config handed to the server — under EACH of the
-    /// three TLS 1.3 packet-protection suites QUIC permits.
-    fn server_flight_case(suite: rustls::CipherSuite, psuite: PacketSuite) {
+    /// three TLS 1.3 packet-protection suites QUIC permits. With `retry`,
+    /// the first client Initial is bounced through a real server Retry so
+    /// the post-Retry flight (new DCID, token, rederived initial secrets)
+    /// is exercised on genuine wire bytes.
+    fn server_flight_case(suite: rustls::CipherSuite, psuite: PacketSuite, retry: bool) {
         let client_addr: SocketAddr = "127.0.0.1:55555".parse().unwrap();
         let server_addr: SocketAddr = "127.0.0.1:4433".parse().unwrap();
 
@@ -2652,6 +2655,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut server_dgrams: Vec<Vec<u8>> = Vec::new();
         let mut out = Vec::with_capacity(16384);
         let mut tx = Vec::with_capacity(16384);
+        let mut retried = false;
         let mut now = Instant::now();
         for _ in 0..2000 {
             // Drain client transmits into the server endpoint.
@@ -2673,6 +2677,27 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 ) {
                     Some(DatagramEvent::NewConnection(inc)) => {
                         out.clear();
+                        if retry && !retried {
+                            retried = true;
+                            // Bounce the first Initial with a real Retry —
+                            // the client must reissue under the Retry's SCID
+                            // with the token attached.
+                            let t = sep.retry(inc, &mut out).expect("retry the first Initial");
+                            let rdg = out[..t.size].to_vec();
+                            server_dgrams.push(rdg.clone());
+                            let mut sink = Vec::new();
+                            if let Some(DatagramEvent::ConnectionEvent(_, ev)) = cep.handle(
+                                now,
+                                server_addr,
+                                Some(client_addr.ip()),
+                                None,
+                                BytesMut::from(&rdg[..]),
+                                &mut sink,
+                            ) {
+                                cconn.handle_event(ev);
+                            }
+                            continue;
+                        }
                         match sep.accept(inc, now, &mut out, None) {
                             Ok(c) => sconn = Some(c),
                             Err(e) => {
@@ -2750,9 +2775,16 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             now += Duration::from_millis(1);
         }
 
-        // The client's original DCID keys the server's initial secrets.
+        // The client's *current* Initial DCID keys the server's initial
+        // secrets — after a Retry that is the reissued Initial's DCID
+        // (the Retry SCID), while the original DCID only lives inside
+        // the Retry token. The last client Initial wins.
         fn odcid_of(client_dgrams: &[Vec<u8>]) -> Vec<u8> {
-            let d0 = &client_dgrams[0];
+            let d0 = client_dgrams
+                .iter()
+                .rev()
+                .find(|d| d[0] & 0x80 != 0 && (d[0] & 0x30) >> 4 == 0)
+                .unwrap_or(&client_dgrams[0]);
             let dcil = d0[5] as usize;
             d0[6..6 + dcil].to_vec()
         }
@@ -2799,27 +2831,72 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         ] {
             assert!(d.contains(want), "{want} not in {d}");
         }
+
+        if retry {
+            // A real Retry crossed the wire: long header, ptype 3.
+            let retry_pkts: Vec<&Vec<u8>> = server_dgrams
+                .iter()
+                .filter(|d| d[0] & 0x80 != 0 && (d[0] & 0x30) >> 4 == 3)
+                .collect();
+            assert!(!retry_pkts.is_empty(), "no Retry in server_dgrams");
+
+            // Retry layout: type, version, dcil, dcid(=client SCID),
+            // scil, scid, token, tag — its SCID is the reissue's DCID.
+            let r = retry_pkts[0];
+            let mut ri = 5usize;
+            let dcil = r[ri] as usize;
+            ri += 1 + dcil;
+            let scil = r[ri] as usize;
+            ri += 1;
+            let retry_scid = &r[ri..ri + scil];
+
+            // The client reissued its Initial under the Retry SCID —
+            // the first client datagram whose DCID differs from the
+            // ORIGINAL first datagram's (odcid is already the post-Retry
+            // one under the new `odcid_of`). Its `initial_crypto` decode
+            // is post-Retry key-schedule evidence on genuine wire bytes.
+            let first_dcil = client_dgrams[0][5] as usize;
+            let reissue = client_dgrams
+                .iter()
+                .find(|d| d[6..6 + d[5] as usize] != client_dgrams[0][6..6 + first_dcil])
+                .expect("no post-Retry Initial from client");
+            let re_dcil = reissue[5] as usize;
+            assert_eq!(&reissue[6..6 + re_dcil], retry_scid);
+            let re_tp = tp_from_crypto(&reassemble(&initial_crypto(reissue)))
+                .expect("post-Retry Initial undecodable");
+            assert_eq!(
+                format!("{re_tp:?}"),
+                format!(
+                    "{:?}",
+                    tp_from_crypto(&reassemble(&initial_crypto(&client_dgrams[0])))
+                        .expect("baseline client TP")
+                ),
+            );
+        }
     }
 
     /// The full client↔server flight decode, replayed under each TLS 1.3
-    /// packet-protection suite a QUIC handshake may negotiate.
+    /// packet-protection suite a QUIC handshake may negotiate — each both
+    /// with and without a server Retry bounce.
     #[test]
     fn wire_server_flight_decodes_initial_and_handshake_tp() {
-        for (suite, psuite) in [
-            (
-                rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
-                PacketSuite::Aes128GcmSha256,
-            ),
-            (
-                rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
-                PacketSuite::Aes256GcmSha384,
-            ),
-            (
-                rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
-                PacketSuite::Chacha20Sha256,
-            ),
-        ] {
-            server_flight_case(suite, psuite);
+        for retry in [false, true] {
+            for (suite, psuite) in [
+                (
+                    rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+                    PacketSuite::Aes128GcmSha256,
+                ),
+                (
+                    rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+                    PacketSuite::Aes256GcmSha384,
+                ),
+                (
+                    rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+                    PacketSuite::Chacha20Sha256,
+                ),
+            ] {
+                server_flight_case(suite, psuite, retry);
+            }
         }
     }
 }
