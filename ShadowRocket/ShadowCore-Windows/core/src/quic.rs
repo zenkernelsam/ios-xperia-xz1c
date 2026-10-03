@@ -2144,6 +2144,81 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             .collect()
     }
 
+    /// RFC 9000 A.3 packet-number reconstruction from `nbits` truncated
+    /// bits against the expected (largest-seen + 1) packet number.
+    fn reconstruct_pn(truncated: u64, nbits: u32, expected: u64) -> u64 {
+        let pn_win = 1u64 << nbits;
+        let pn_hwin = pn_win / 2;
+        let pn_mask = pn_win - 1;
+        let candidate = (expected & !pn_mask) | truncated;
+        if candidate + pn_hwin <= expected && candidate < (1 << 62) - pn_win {
+            candidate + pn_win
+        } else if candidate > expected + pn_hwin && candidate >= pn_win {
+            candidate - pn_win
+        } else {
+            candidate
+        }
+    }
+
+    /// Decrypt the first 1-RTT (short-header) packet in `dgram`, walking
+    /// past any leading coalesced long-header packets via their Length
+    /// fields. `dcil` is the destination CID length in this direction —
+    /// derivable from the peer's long headers; `expected` is the next
+    /// packet number in the 1-RTT space for PN reconstruction. Returns
+    /// (packet number, plaintext).
+    fn decode_1rtt(
+        dgram: &[u8],
+        dcil: usize,
+        keys: &PacketKeys,
+        expected: u64,
+    ) -> Option<(u64, Vec<u8>)> {
+        let mut pos = 0usize;
+        // Coalesced long-header packets precede any short packet — skip
+        // them the same way `dgram_crypto` does.
+        while pos < dgram.len() && dgram[pos] & 0x80 != 0 {
+            let ptype = (dgram[pos] & 0x30) >> 4;
+            let mut i = pos + 5;
+            let dc = *dgram.get(i)? as usize;
+            i += 1 + dc;
+            let sc = *dgram.get(i)? as usize;
+            i += 1 + sc;
+            match ptype {
+                0 => {
+                    let tok = varint(dgram, &mut i)?;
+                    i += tok as usize;
+                }
+                1 | 2 => {}
+                _ => return None, // Retry never coalesces with a short packet
+            }
+            let plen = varint(dgram, &mut i)? as usize;
+            pos = i + plen;
+        }
+        let b0 = *dgram.get(pos)?;
+        if b0 & 0x80 != 0 {
+            return None;
+        }
+        let pn_off = pos + 1 + dcil;
+        let sample = dgram.get(pn_off + 4..pn_off + 20)?;
+        let mask = keys.hp_mask(sample.try_into().unwrap());
+        // Short header unprotects five low bits: 2 reserved + key_phase + pn_len.
+        let mut hdr = dgram[pos..pn_off].to_vec();
+        hdr[0] = b0 ^ (mask[0] & 0x1f);
+        let pn_len = (hdr[0] & 0x03) as usize + 1;
+        let mut truncated = 0u64;
+        for k in 0..pn_len {
+            let v = *dgram.get(pn_off + k)? ^ mask[1 + k];
+            truncated = (truncated << 8) | u64::from(v);
+            hdr.push(v);
+        }
+        let pn = reconstruct_pn(truncated, (pn_len * 8) as u32, expected);
+        let mut iv = keys.iv;
+        for k in 0..8 {
+            iv[4 + k] ^= (pn >> (8 * (7 - k))) as u8;
+        }
+        let pt = keys.decrypt(&iv, dgram.get(pn_off + pn_len..)?, &hdr)?;
+        Some((pn, pt))
+    }
+
     /// Reassemble offset-keyed CRYPTO fragments into the contiguous prefix of
     /// the crypto stream. Overlapping (retransmitted) fragments are trimmed;
     /// the stream stops at the first gap.
@@ -2762,28 +2837,56 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 && server_dgrams.iter().any(|d| {
                     dgram_crypto(
                         d,
-                        &odcid_of(&client_dgrams),
+                        &odcid_of(&client_dgrams, &server_dgrams),
                         true,
                         hs_keys(&kl, psuite).as_ref(),
                     )
                     .iter()
                     .any(|(t, _, _)| *t == 2)
                 })
+                // Keep pumping past the handshake flight so at least one
+                // 1-RTT server datagram (carrying HANDSHAKE_DONE) lands
+                // in the capture too.
+                && server_dgrams.iter().any(|d| d[0] & 0x80 == 0)
             {
                 break;
             }
             now += Duration::from_millis(1);
         }
 
-        // The client's *current* Initial DCID keys the server's initial
-        // secrets — after a Retry that is the reissued Initial's DCID
-        // (the Retry SCID), while the original DCID only lives inside
-        // the Retry token. The last client Initial wins.
-        fn odcid_of(client_dgrams: &[Vec<u8>]) -> Vec<u8> {
+        // The server's initial secrets key off the client Initial it
+        // actually answered: once the client learns the server's SCID it
+        // adopts it as the DCID of every later packet — including
+        // retransmitted Initials. So the right input is the LAST client
+        // Initial whose DCID is still client-chosen (≠ server SCID):
+        // the original random DCID without a Retry, the reissued
+        // Initial's DCID (the Retry SCID) after one.
+        fn odcid_of(client_dgrams: &[Vec<u8>], server_dgrams: &[Vec<u8>]) -> Vec<u8> {
+            // Server-issued CID = the SCID of the server's first INITIAL
+            // specifically (a Retry's SCID is a different value — it is the
+            // reissued Initial's DCID, which we must NOT exclude).
+            let server_scid = server_dgrams
+                .iter()
+                .find_map(|d| {
+                    if d[0] & 0x80 == 0 || (d[0] & 0x30) >> 4 != 0 {
+                        return None;
+                    }
+                    let mut i = 5usize;
+                    let dcil = d[i] as usize;
+                    i += 1 + dcil;
+                    let scil = *d.get(i)? as usize;
+                    i += 1;
+                    Some(d[i..i + scil].to_vec())
+                })
+                .unwrap_or_default();
             let d0 = client_dgrams
                 .iter()
                 .rev()
-                .find(|d| d[0] & 0x80 != 0 && (d[0] & 0x30) >> 4 == 0)
+                .find(|d| {
+                    d[0] & 0x80 != 0
+                        && (d[0] & 0x30) >> 4 == 0
+                        && d[6..6 + d[5] as usize] != server_scid[..]
+                })
                 .unwrap_or(&client_dgrams[0]);
             let dcil = d0[5] as usize;
             d0[6..6 + dcil].to_vec()
@@ -2792,7 +2895,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             kl.get("SERVER_HANDSHAKE_TRAFFIC_SECRET")
                 .map(|s| packet_keys(&s, suite))
         }
-        let odcid = odcid_of(&client_dgrams);
+        let odcid = odcid_of(&client_dgrams, &server_dgrams);
         assert!(
             kl.get("SERVER_HANDSHAKE_TRAFFIC_SECRET").is_some(),
             "no hs secret logged"
@@ -2831,6 +2934,39 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         ] {
             assert!(d.contains(want), "{want} not in {d}");
         }
+
+        // 1-RTT key space: the server signals handshake completion with a
+        // HANDSHAKE_DONE (0x1e) frame inside a short-header packet — real
+        // wire evidence that the application-traffic keys, the short-header
+        // header-protection mask, and PN reconstruction all work.
+        let app = kl
+            .get("SERVER_TRAFFIC_SECRET_0")
+            .map(|s| packet_keys(&s, psuite))
+            .expect("no 1-RTT secret logged");
+        // Server→client 1-RTT DCID = the client's SCID from its Initial.
+        let c0 = &client_dgrams[0];
+        let scil = c0[6 + c0[5] as usize] as usize;
+        let mut expected = 0u64;
+        let mut saw_done = false;
+        let mut decoded_1rtt = 0u32;
+        for dg in &server_dgrams {
+            let Some((pn, pt)) = decode_1rtt(dg, scil, &app, expected) else {
+                continue;
+            };
+            decoded_1rtt += 1;
+            expected = pn + 1;
+            let mut f = pt.as_slice();
+            while let Some(&ty) = f.first() {
+                if ty == 0x1e {
+                    saw_done = true;
+                    break;
+                }
+                let Some(n) = frame_end(f) else { break };
+                f = &f[n..];
+            }
+        }
+        assert!(decoded_1rtt > 0, "no 1-RTT packet decrypted");
+        assert!(saw_done, "no HANDSHAKE_DONE in decoded 1-RTT packets");
 
         if retry {
             // A real Retry crossed the wire: long header, ptype 3.
