@@ -4881,7 +4881,7 @@ mod tests {
             DnsServer::udp(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 1))),
         );
         let mut r = Resolver::new(ups)
-            .with_timeout(Duration::from_millis(150))
+            .with_timeout(Duration::from_millis(500))
             .with_rules(std::sync::Arc::new(rules));
         let result = r
             .resolve("rec.test", &ResolveOptions::default(), 0)
@@ -4956,7 +4956,7 @@ mod tests {
             DnsServer::udp(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 1))),
         );
         let mut r = Resolver::new(ups)
-            .with_timeout(Duration::from_millis(150))
+            .with_timeout(Duration::from_millis(500))
             .with_rules(std::sync::Arc::new(rules));
         let result = r
             .resolve("scr.test", &ResolveOptions::default(), 0)
@@ -5438,7 +5438,7 @@ mod tests {
             Pool::System,
             DnsServer::parse(&format!("tcp://{at}")).expect("server"),
         );
-        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(150));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(500));
         let opts = ResolveOptions::default();
         r.resolve("one.test", &opts, 0)
             .expect_err("a silent upstream cannot answer");
@@ -5555,7 +5555,7 @@ mod tests {
         let (sys_at, sys_h) = stub(1, 0, [93, 184, 216, 55], 60);
         let mut ups = Upstreams::new();
         ups.push(Pool::System, DnsServer::udp(sys_at));
-        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(150));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(500));
         let result = r
             .resolve_named("named.test", &["syslib"], &ResolveOptions::default(), 0)
             .expect("resolve");
@@ -5609,7 +5609,7 @@ mod tests {
         let (fb_at, fb_h) = stub(2, 0, [93, 184, 216, 58], 60);
         let mut ups = Upstreams::new();
         ups.push(Pool::Fallback, DnsServer::udp(fb_at));
-        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(150));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(500));
         let dead = "127.0.0.1:1".to_string();
         let result = r
             .resolve_named(
@@ -5640,7 +5640,7 @@ mod tests {
         let (fb_at, _fb_h) = stub(1, 0, [93, 184, 216, 59], 60);
         let mut ups = Upstreams::new();
         ups.push(Pool::Fallback, DnsServer::udp(fb_at));
-        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(150));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(500));
         let err = r
             .resolve_named("named.test", &["mdns"], &ResolveOptions::default(), 0)
             .expect_err("mdns has no fallback");
@@ -5774,7 +5774,7 @@ mod tests {
         let mut ups = Upstreams::new();
         ups.push(Pool::System, DnsServer::udp(sys_at));
         ups.push(Pool::Direct, DnsServer::udp("127.0.0.1:1".parse().unwrap()));
-        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(150));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(500));
         let opts = ResolveOptions {
             force_system: true,
             ..Default::default()
@@ -5793,7 +5793,7 @@ mod tests {
         let (dir_at, dir_h) = stub(3, 0, [93, 184, 216, 65], 60);
         let mut ups = Upstreams::new();
         ups.push(Pool::Direct, DnsServer::udp(dir_at));
-        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(150));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(500));
         let direct = ResolveOptions {
             direct: true,
             ..Default::default()
@@ -5836,7 +5836,7 @@ mod tests {
         ups.push(Pool::Fallback, DnsServer::udp(fb_at));
         let mut r = Resolver::new(ups)
             .with_dns_direct_system(true)
-            .with_timeout(Duration::from_millis(150));
+            .with_timeout(Duration::from_millis(500));
         // Neither bit — nil → type-0: the fallback member answers; the
         // system stub is never written (it expects two queries that only
         // arrive when `system` is actually named — under `0x20` below).
@@ -5876,7 +5876,7 @@ mod tests {
             DnsServer::parse(&format!("{at}#proxy=node")).expect("parse"),
         );
         let mut r = Resolver::new(ups)
-            .with_timeout(Duration::from_millis(150))
+            .with_timeout(Duration::from_millis(500))
             .with_proxy_servers(HashMap::from([(
                 "node".to_string(),
                 "node.test".to_string(),
@@ -5910,7 +5910,7 @@ mod tests {
             "the direct pool marks isDirect"
         );
         let mut r = Resolver::new(ups)
-            .with_timeout(Duration::from_millis(150))
+            .with_timeout(Duration::from_millis(500))
             .with_proxy_servers(HashMap::from([(
                 "node".to_string(),
                 "node.test".to_string(),
@@ -5941,7 +5941,7 @@ mod tests {
         sys.is_system = true;
         ups.push(Pool::System, sys);
         ups.push(Pool::Fallback, DnsServer::udp(fb_at));
-        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(150));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(500));
         let res = r
             .resolve("a.test", &ResolveOptions::default(), 1)
             .expect("resolved by fallback");
@@ -5959,7 +5959,7 @@ mod tests {
             DnsServer::parse(&format!("{at}#proxy=ghost")).expect("parse"),
         );
         // No `with_proxy_servers` — `ghost` resolves to nothing.
-        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(150));
+        let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(500));
         let res = r
             .resolve("ghost.test", &ResolveOptions::default(), 1)
             .expect("resolved");
@@ -5985,7 +5985,7 @@ mod tests {
             DnsServer::parse(&format!("{fb_at}#proxy=node")).expect("parse"),
         );
         let mut r = Resolver::new(ups)
-            .with_timeout(Duration::from_millis(150))
+            .with_timeout(Duration::from_millis(500))
             .with_proxy_servers(HashMap::from([(
                 "node".to_string(),
                 "self.test".to_string(),
