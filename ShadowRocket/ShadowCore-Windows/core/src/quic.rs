@@ -915,19 +915,23 @@ impl crate::io_util::Stream for QuicStream {
     }
 
     /// `-[DLWQuicSocket closeSocket:]` at flow scope. The flag wakes any op
-    /// parked in `quic_io!` within one poll interval; the lock is only
-    /// *tried* for the wire-side RESET_STREAM + STOP_SENDING because a
-    /// sibling blocking read holds it for its whole round — waiting on it
-    /// would trade the wakeup for a deadlock.
+    /// parked in `QuicStream::io` within one poll interval. The wire-side
+    /// RESET_STREAM + STOP_SENDING needs the lock a parked op now *drops*
+    /// during its socket wait, so a bounded retry almost always wins it —
+    /// and the bound means `kill()` itself can never deadlock.
     fn kill(&self) -> io::Result<()> {
         self.inner
             .killed
             .store(true, std::sync::atomic::Ordering::Release);
-        if let Ok(mut s) = self.inner.m.try_lock() {
-            s.fin = true;
-            let id = s.id;
-            let _ = s.q.stream_reset(id, 0);
-            let _ = s.q.stream_stop(id, 0);
+        for _ in 0..40 {
+            if let Ok(mut s) = self.inner.m.try_lock() {
+                s.fin = true;
+                let id = s.id;
+                let _ = s.q.stream_reset(id, 0);
+                let _ = s.q.stream_stop(id, 0);
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
         Ok(())
     }

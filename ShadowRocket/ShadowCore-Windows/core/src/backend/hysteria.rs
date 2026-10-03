@@ -1426,13 +1426,18 @@ impl Stream for HyStream {
     }
 
     /// `closeSocket` — whole-flow abort: the flag wakes parked sibling
-    /// reads within a poll interval even while they hold the session
-    /// mutex; the reset reaches the peer when the lock frees.
+    /// reads within a poll interval; the wire-side reset needs the lock
+    /// a parked op now *drops* during its socket wait, so a bounded
+    /// retry almost always lands it — the bound means no deadlock.
     fn kill(&self) -> io::Result<()> {
         self.killed
             .store(true, std::sync::atomic::Ordering::Release);
-        if let Ok(mut s) = self.sess.try_lock() {
-            let _ = s.q.stream_reset(self.id, 0);
+        for _ in 0..40 {
+            if let Ok(mut s) = self.sess.try_lock() {
+                let _ = s.q.stream_reset(self.id, 0);
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         Ok(())
     }

@@ -109,6 +109,10 @@ pub struct TcpStreamBox {
     /// stays non-blocking so parked reads poll instead of sitting in
     /// `recv`, where a sibling `kill()` could not reach them.
     raw: std::cell::Cell<bool>,
+    /// A failed `set_nonblocking` leaves a genuinely blocking socket —
+    /// any op on it could park where `kill()` cannot reach, so the
+    /// error is surfaced on first use instead of silently degrading.
+    init_err: Option<io::ErrorKind>,
 }
 
 /// How long an emulated-blocking op parks per poll round. Data readiness
@@ -117,10 +121,21 @@ const PARK_MS: i32 = 40;
 
 impl TcpStreamBox {
     pub fn new(s: TcpStream) -> Self {
-        let _ = s.set_nonblocking(true);
         Self {
+            init_err: s.set_nonblocking(true).err().map(|e| e.kind()),
             s,
             raw: std::cell::Cell::new(false),
+        }
+    }
+
+    /// Constructor failure surfacing — every op funnels through this.
+    fn check(&self) -> io::Result<()> {
+        match self.init_err {
+            Some(kind) => Err(io::Error::new(
+                kind,
+                "tcpstreambox: nonblocking setup failed; socket would park",
+            )),
+            None => Ok(()),
         }
     }
 
@@ -133,6 +148,7 @@ impl TcpStreamBox {
 
 impl Read for TcpStreamBox {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.check()?;
         // SO_RCVTIMEO is stored on the socket (and shared by duplicates),
         // but an inert option for a non-blocking recv — the wait loop
         // enforces it as a deadline instead. It is fetched lazily so a
@@ -167,6 +183,7 @@ impl Read for TcpStreamBox {
 }
 impl Write for TcpStreamBox {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.check()?;
         loop {
             match self.s.write(buf) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock && !self.raw.get() => {
@@ -185,12 +202,15 @@ impl Write for TcpStreamBox {
 }
 impl Stream for TcpStreamBox {
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
+        self.check()?;
         Ok(Box::new(TcpStreamBox::new(self.s.try_clone()?)))
     }
     fn shutdown_write(&self) -> io::Result<()> {
+        self.check()?;
         self.s.shutdown(std::net::Shutdown::Write)
     }
     fn kill(&self) -> io::Result<()> {
+        self.check()?;
         self.s.shutdown(std::net::Shutdown::Both)
     }
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
