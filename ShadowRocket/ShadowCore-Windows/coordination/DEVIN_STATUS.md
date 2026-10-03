@@ -1,5 +1,57 @@
 # Devin 交付状态
 
+## R058 — 包保护解码三套件通用化(AES-256/SHA-384 + ChaCha20)
+
+R058 批准 server 侧 Initial/Handshake 解密,保留"Handshake 解码器只
+实现 AES-128-GCM/SHA-256"。本轮把包保护解码泛化到 QUIC 允许的全部
+三个 TLS 1.3 套件(commit `7d19c44e`):
+
+- `PacketSuite`(`Aes128GcmSha256`/`Aes256GcmSha384`/`Chacha20Sha256`)
+  + `PacketKeys{suite,key,iv,hp}` —— 替代原 `(u8;16,u8;12,u8;16)`
+  定长元组;`packet_keys(secret, suite)` 按套件定 key/hp 长度并选
+  HKDF PRF(SHA-384 for AES-256)。
+- `PacketKeys::hp_mask` —— AES 套件走 AES-128/256-ECB over 16B
+  sample;**ChaCha20 走 QUIC-TLS §5.4.4 keystream**(counter =
+  sample[0..4] LE,nonce = sample[4..16],取前 5 字节,`seek(ctr*64)`)。
+- `PacketKeys::decrypt` —— Aes128Gcm/Aes256Gcm/ChaCha20Poly1305 三向
+  AEAD 分发。
+- `expand_label(secret, label, out, sha384)` —— PRF 参数化。
+- `tls.rs`:`insecure_config_aes128` → `insecure_config_suites(&[..])`
+  —— **实证发现** quinn-proto `QuicClientConfig::try_from` 强检
+  `NoInitialCipherSuite`:QUIC Initial 永远用 AES-128,client offer
+  必须含它。钉法改为 offer `[target, AES-128]`(rustls 服务端默认
+  尊重 client 顺序,`ignore_client_order` 默认 false → 首位即
+  协商结果)。
+- `wire_server_flight_decodes_initial_and_handshake_tp` →
+  `server_flight_case(suite, psuite)` 三套件循环:同一 in-process
+  client↔server 握手分别在 AES-128-GCM-SHA256、AES-256-GCM-SHA384、
+  CHACHA20-POLY1305-SHA256 下重放 —— 每种套件下 server Initial
+  解出 ServerHello、Handshake 解出 EE/0x39 并命中 TUIC 类参数。若
+  协商静默回落 AES-128,非目标套件的 `hs_keys` 必然 AEAD 失败 →
+  断言结构本身证明三套协商真实发生。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_server_flight -- --nocapture  # 1 passed; 0 failed — EXIT=0(三套件内部循环)
+cargo test wire_                               # 26 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 36 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+  # run A: 1622 passed; 1 failed; 191 ignored, 224.71s — EXIT=101(负载时序 flake)
+  # run B(同码重跑): 1623 passed; 0 failed; 191 ignored, 212.18s — EXIT=0
+```
+
+边界保留:短包头 1-RTT、Retry、key update 仍不覆盖;server
+Initial 实测单片;Mach-O/PacketTunnel 性能等价 UNVERIFIED。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: PENDING
+candidate_fingerprint: PENDING
+feedback_seen: R058
+updated_at: 2026-10-04
+
 ## R057 — server 侧线级证据:Initial+Handshake 解密与 server TP 提取
 
 R057 批准加密多 datagram CRYPTO 与 DCID 重推导,保留的限制是"peer
@@ -47,13 +99,6 @@ cargo test --release --bin shadowcore -- --test-threads=1
 钉套件,协议三套件通用化解码未做);server Initial 实际只含单片
 CRYPTO(多包重组由合成加密包证明);短包头 1-RTT 不覆盖;quinn
 残留 TP 分歧与 Mach-O 等价性 UNVERIFIED。
-
-status: READY_FOR_REVIEW
-iteration: W4-001
-candidate_head: 0e9710b2062f4621167179be7e56c3876da95bbb
-candidate_fingerprint: 59531483db344c41fcfc03ba36b1bfdff0b8c943bbf5df0b1d6f28af751a7ddb
-feedback_seen: R057
-updated_at: 2026-10-04
 
 ## R056 — 加密级多包 CRYPTO 重组 + post-Retry key schedule 闭环
 
