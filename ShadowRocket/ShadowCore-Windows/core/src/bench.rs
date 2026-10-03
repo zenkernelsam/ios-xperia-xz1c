@@ -571,7 +571,16 @@ mod tests {
                 );
                 jlog(rec);
             }
-            Err(_) => {
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                // The cell thread panicked (e.g. a reset connection
+                // propagated through unwrap) — a distinct failure, not
+                // a stall.
+                println!("B0 {label} FAIL cell-error");
+                jlog(serde_json::json!({
+                    "cell": label, "status": "cell-error", "concurrency": conc,
+                }));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 println!("B0 {label} FAIL hard-timeout {CELL_DEADLINE:?}");
                 jlog(serde_json::json!({
                     "cell": label, "status": "timeout",
