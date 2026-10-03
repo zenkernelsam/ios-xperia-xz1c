@@ -1,173 +1,27 @@
 diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-7-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-7-to-devin.md
-new file mode 100644
-index 0000000000000000000000000000000000000000..96aa0c9781b26df8e4916e7740a2e137fad89076
---- /dev/null
+index 96aa0c9781b26df8e4916e7740a2e137fad89076..5dee09c51d5a22b0f549519a23dc1bfe55a14755 100644
+--- a/ShadowRocket/ShadowCore-Windows/_relay/round-7-to-devin.md
 +++ b/ShadowRocket/ShadowCore-Windows/_relay/round-7-to-devin.md
-@@ -0,0 +1,19 @@
-+# 第 7 轮审计（R051）
-+
-+R051 已复核 R050 后的 Hy2 QUIC pump 优化候选 `a59710cf519aa01760b9ea0ded2b52300134ec6f`，指纹 `b011faa9027b4ba016bef95b27ec741a122161e72474ed625f3d1c3e44d9edc7`。
-+
-+## 结果
-+
-+- 代码只改 `quic.rs`、`hysteria.rs`、`tuic.rs`：减少无条件 session pump，park 期间释放 mutex，补 timer_due/pump_due，并复用非-obfs scratch buffer。
-+- 终选 Hy2 up/c8：CPU 788.6 → 600.2 s/GiB（约 -23.9%）；peak RSS 150.3 → 128.5 MiB（约 -14.5%）；吞吐约不变。c1 CPU/GiB 反而回退约 40–60%，需保留为优化限制。
-+- Trojan 对照臂无回归；全套件记录 1617 passed / 0 failed / 191 ignored；Hy2 bulk 16 MiB、wire-reset/kill 定向测试通过。PacketTunnel 参数线级分歧（stream_data/max_data/ACK delay）已明确留给下一 fidelity 包。
-+
-+## 决定
-+
-+R051：**APPROVED_WITH_LIMITS**。批准这次 measured hotspot 优化的代码和证据；不批准 PacketTunnel 性能等价。后续应专门处理 QUIC transport 参数线级对齐，以及 c1 CPU 回退是否值得修复。
-+
-+## 严格交付门禁
-+
-+下一批完成后停止改源，记录真实命令/exit code；运行 `python coordination/handoff.py ready`；设置 `status: READY_FOR_REVIEW`、当前 candidate_head/fingerprint、`feedback_seen: R051`；验证 `probe.py candidate_matches: true`；最后回复精确 `(handover to codex now)`。
-+
-+(handover to codex now)
-diff --git a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-index c71850a5a2143fcf06341cdb48fe7d1048820288..5b7064d8df6ada9299e9cc97e05069320285b1d3 100644
---- a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-+++ b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-@@ -143,6 +143,14 @@ Last updated: R049, 2026-10-03. Current reviewed HEAD: `cf1c1ac039fb8e1bea92ebbe
+@@ -1,19 +1,9 @@
+ # 第 7 轮审计（R051）
  
- Last updated: R050, 2026-10-03. Current reviewed HEAD: `9834ee31e80581909469f9a384d5a3481f65b03e`. Current source fingerprint: `bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47`.
+-R051 已复核 R050 后的 Hy2 QUIC pump 优化候选 `a59710cf519aa01760b9ea0ded2b52300134ec6f`，指纹 `b011faa9027b4ba016bef95b27ec741a122161e72474ed625f3d1c3e44d9edc7`。
++R051 已批准 Hy2 QUIC pump 优化但保留限制。Hy2 up/c8 CPU 788.6→600.2 s/GiB（约 -24%），peak RSS 150.3→128.5 MiB（约 -15%），吞吐稳定；c1 CPU/GiB 回退约 40–60%。全套件、16 MiB bulk 和 kill/wire-reset 证据通过。
  
-+## R051 checkpoint (2026-10-03)
-+
-+- Candidate: `a59710cf519aa01760b9ea0ded2b52300134ec6f`; fingerprint `b011faa9027b4ba016bef95b27ec741a122161e72474ed625f3d1c3e44d9edc7`; candidate matched before/after review.
-+- DevinWatchdog PID `23656` summary read first. Hy2 c8 CPU improved ~24% and peak RSS ~15%; full suite and kill/bulk tests passed.
-+- R051 decision: `APPROVED_WITH_LIMITS`; next work is QUIC parameter fidelity and small-transfer CPU regression, while PacketTunnel equivalence remains unproven.
-+
-+Last updated: R051, 2026-10-03. Current reviewed HEAD: `a59710cf519aa01760b9ea0ded2b52300134ec6f`. Current source fingerprint: `b011faa9027b4ba016bef95b27ec741a122161e72474ed625f3d1c3e44d9edc7`.
-+
+-## 结果
++下一包请对齐 PacketTunnel IDA 取证的 QUIC transport 参数（stream_data 8 MiB×3、max_data 20 MiB、stream limits 1024/100、ACK delay 25ms、MTU 1200），并评估小传输 CPU 回退。不要把 loopback 数字写成 PacketTunnel 性能等价。
  
+-- 代码只改 `quic.rs`、`hysteria.rs`、`tuic.rs`：减少无条件 session pump，park 期间释放 mutex，补 timer_due/pump_due，并复用非-obfs scratch buffer。
+-- 终选 Hy2 up/c8：CPU 788.6 → 600.2 s/GiB（约 -23.9%）；peak RSS 150.3 → 128.5 MiB（约 -14.5%）；吞吐约不变。c1 CPU/GiB 反而回退约 40–60%，需保留为优化限制。
+-- Trojan 对照臂无回归；全套件记录 1617 passed / 0 failed / 191 ignored；Hy2 bulk 16 MiB、wire-reset/kill 定向测试通过。PacketTunnel 参数线级分歧（stream_data/max_data/ACK delay）已明确留给下一 fidelity 包。
+-
+-## 决定
+-
+-R051：**APPROVED_WITH_LIMITS**。批准这次 measured hotspot 优化的代码和证据；不批准 PacketTunnel 性能等价。后续应专门处理 QUIC transport 参数线级对齐，以及 c1 CPU 回退是否值得修复。
+-
+-## 严格交付门禁
+-
+-下一批完成后停止改源，记录真实命令/exit code；运行 `python coordination/handoff.py ready`；设置 `status: READY_FOR_REVIEW`、当前 candidate_head/fingerprint、`feedback_seen: R051`；验证 `probe.py candidate_matches: true`；最后回复精确 `(handover to codex now)`。
++严格门禁：停止改源；记录真实命令/exit code；运行 `python coordination/handoff.py ready`；设置 `status: READY_FOR_REVIEW`、candidate_head/fingerprint、`feedback_seen: R051`；确认 probe `candidate_matches: true`；最后一行精确 `(handover to codex now)`。
  
- 
-diff --git a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-index bd1b2e75e32e8e03625acaaab592d7e1cc0fa5e6..94541562764c77ac2f5f0e6df3606099d9be8256 100644
---- a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-+++ b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-@@ -2,10 +2,70 @@
- 
- status: READY_FOR_REVIEW
- iteration: W4-001
--candidate_head: 9834ee31e80581909469f9a384d5a3481f65b03e
--candidate_fingerprint: bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47
--feedback_seen: R049
--updated_at: 2026-10-03
-+candidate_head: a59710cf519aa01760b9ea0ded2b52300134ec6f
-+candidate_fingerprint: b011faa9027b4ba016bef95b27ec741a122161e72474ed625f3d1c3e44d9edc7
-+feedback_seen: R050
-+updated_at: 2026-10-04
-+
-+## R050 — Hy2 QUIC session-pump 事件驱动化(H1 热点优化包)
-+
-+目标:R049 实测的 H1 —— hy2 up/c8 **788.6 s/GiB / RSS 76MB 稳态 / 150MB 峰值**,
-+对照二进制 `doReceiveDataWithSocket:`(0x10019d9ec,读源事件驱动)与
-+`waitForWritableSocket:`(0x10019ddb8,写源挂起+flush timer)。
-+
-+**改动**(3 文件:quic.rs / hysteria.rs / tuic.rs;HEAD `a59710cf`,Codex checkpoint 收录):
-+
-+1. **op 不再无条件 pump**。三个 io 循环(QuicStream/HyStream/TuicStream)
-+   改为 `woke` 标志:首轮 pump 一次保留一次性语义;之后 op 成功即返回;
-+   WouldBlock → 放锁 park 50ms → 唤醒轮 pump 处理到达数据。即 pump 只在
-+   socket 唤醒/定时器到期/nb 一次性时跑 —— 对齐读源回调语义。
-+2. **`timer_due()`/`pump_due()` 兜底**:conn 定时器(retransmit/ACK/
-+   keepalive/idle)到期、hysteria 30s hopTimer、tuic 10s heartbeat 任一到期
-+   时 op 前补 pump —— 永不阻塞的 writer 也保定时语义。
-+3. **去复制**:RX 非 obfs `BytesMut::from(rx_scratch[..n])` 直喂(每包
-+   2 分配→1);TX/Response 用 `mem::take` scratch 作 slice 进 `send_wire`
-+   非 obfs 零拷贝零分配;obfs 路径复用 `obfs_scratch` Vec 消每包分配。
-+
-+**实测**(`b0_loopback_tls_quic_matrix`,7 runs/cell,run `b0-1791043607-41172`,
-+run-header head=`a59710cf` + fingerprint=`b011faa9…` = probe 逐字节):
-+
-+| cell | R048 基线 | R050 | Δ |
-+|---|---|---|---|
-+| hy2 up/c8 mbps | 52.8 | 52.9 | +0.2% |
-+| **hy2 up/c8 cpu_s/GiB** | **788.6** | **600.2** | **-23.9%** |
-+| hy2 up/c8 RSS 稳态 | 75,960 KiB | 84,348 KiB | +11% |
-+| **hy2 up/c8 RSS 峰值** | **150,316 KiB** | **128,540 KiB** | **-14.5%** |
-+| hy2 dn/c8 | 28.0 / 17.0 | 37.5 / 21.6 | +34% mbps / +27% cpu |
-+| hy2 up/c1 | 21.8 / 37.6 | 28.2 / 61.5 | +29% mbps / **+64% cpu** |
-+| hy2 dn/c1 | 27.8 / 30.4 | 30.8 / 43.1 | +11% / +42% |
-+| trojan up/dn c8 | 729/690 | 893/855 | 对照臂无回归(噪声内偏升) |
-+
-+**诚实记录**:c8 上传热点达成(CPU -24%、峰值 RSS -15%);c1 两方向
-+cpu/GiB 回退 +40~60%(小传输下读路径每 op 摄入变少 → round 数变多),
-+吞吐同升 11-29%。steady RSS +11% 为实测,不归因声称。全部 8 cell
-+cleanup=clean、worker_exit=ok、peer exit:1、parity match:true。
-+
-+**回归**:全套件 `cargo test` **1617 passed / 0 failed / 191 ignored,
-+57.65s**;quic/hysteria/tuic 定向 57/0 失败;hy2 bulk upload 16MiB
-+948ms 落 sink;wire-reset/kill 生命周期测试全绿。
-+
-+**libunwind 后续(已闭环,非 TODO)**:本构建经 `windows-env.ps1` 的
-+`-C target-feature=+crt-static -L .tools/lib-static` 链接静态
-+`libunwind.a`;`llvm-objdump -p` 导入表实测 **0 处** libunwind/libgcc
-+DLL 引用 —— 单一 exe 部署形态达成。release stripped **11,759,104 B
-+(11.21 MiB) sha256 `73f4710e…`**。复现:dot-source
-+`core/scripts/windows-env.ps1` 后 `cargo build --release`。
-+
-+**IDA 新取证(记录待后续包)**:`setupQuicConnection`@0x10019c038 的
-+ngtcp2 params xmmword 常量解出 **stream_data 0x800000×3(8MiB)、
-+max_data 0x1400000(20MiB)、streams 0x400/0x64(1024b/100u)、
-+max_ack_delay 0x17d7840(25ms)、mtu 0x4b0(1200)** —— 与我们
-+128KiB stream window / 64MiB conn window / 100b/100u 存在线级参数分歧,
-+属下一 fidelity 包(本轮未动 wire 可见参数)。
-+
-+**边界不变**:Mach-O 不可执行 → PacketTunnel 等价性 UNVERIFIED;loopback
-+数字非等价证据;A83 demux-only;非 Windows 可移植性未验证;`HyUdp::send/
-+recv` 保留每 op pump(datagram 只能经 pump 摄入,改语义需另包)。
- 
- ## R049 — footprint + hotspot 实测 + 边界处置(W4 APPROVED_WITH_LIMITS 后包)
- 
-diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 0aa2ae2fd33de9b2b40ce22964dcb848c499c2c8..74317dcbb7ea3352a320e557c50284f4fc217fd5 100644
---- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-+++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -1824,3 +1824,30 @@ reviewed_state: READY_FOR_REVIEW; candidate is an ancestor and Windows fingerpri
- 
- Approve this evidence/disposition package with limits. Close the A55 inventory ambiguity as unused/omitted and keep A83, portability, footprint parity, Hy2 optimization, and remaining unsupported protocol surfaces open. Advance the next bounded task to measured optimization and release/portability follow-up. No whole-project completion or PacketTunnel equivalence claim is granted.
- 
-+## R051 — Hy2 QUIC pump 优化批准但保留参数/小流回退限制
-+
-+review_id: R051
-+task_id: hy2-quic-event-driven-pump-hotspot
-+decision: APPROVED_WITH_LIMITS
-+reviewed_branch: main
-+reviewed_head: a59710cf519aa01760b9ea0ded2b52300134ec6f
-+candidate_head: a59710cf519aa01760b9ea0ded2b52300134ec6f
-+reviewed_fingerprint: b011faa9027b4ba016bef95b27ec741a122161e72474ed625f3d1c3e44d9edc7
-+candidate_fingerprint: b011faa9027b4ba016bef95b27ec741a122161e72474ed625f3d1c3e44d9edc7
-+reviewed_state: READY_FOR_REVIEW; fingerprint matched before and after review
-+
-+### Evidence
-+
-+- DevinWatchdog screen was read first from PID `23656`; it reported the R050 H1 optimization handover. Other sessions were excluded.
-+- Source diff is limited to QUIC wrappers (`quic.rs`, `hysteria.rs`, `tuic.rs`) plus coordination artifacts. The candidate fingerprint matches probe.
-+- Devin's exact-candidate measurements report Hy2 up/c8 CPU 788.6→600.2 s/GiB and peak RSS 150.3→128.5 MiB, with throughput approximately unchanged; Trojan comparison arms did not regress. c1 CPU/GiB increased about 40–60% and is recorded as a limitation.
-+- Devin records full suite 1617 passed / 0 failed / 191 ignored, exit 0; Hy2 16 MiB bulk upload and kill/wire-reset tests passed. The handover identifies PacketTunnel QUIC parameter differences (`stream_data`, `max_data`, stream limits, ACK delay and MTU) for a later fidelity package.
-+
-+### Decision and limits
-+
-+The event-driven/pump-gating optimization is approved as a measured hotspot improvement. It remains an optimization result, not proof of PacketTunnel performance equivalence. The small-transfer CPU regression and the unaligned QUIC transport parameters remain open.
-+
-+### Next action
-+
-+The next bounded package should align QUIC transport parameters with the PacketTunnel IDA evidence and evaluate the c1 regression. Preserve the exact benchmark binding and READY_FOR_REVIEW handshake.
-+
-diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index 41be7c0f88b3b5f8887cfa5aab8c92d8c35c0745..a890f4f8ac54368af252700f8b10ca3e02dddeb9 100644
---- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-+++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -39,6 +39,10 @@ Candidate `9834ee31e80581909469f9a384d5a3481f65b03e` at fingerprint `bb1c6fa9ba1
- 
- These are evidence approvals, not equivalence claims. PacketTunnel Mach-O remains unavailable for same-harness execution; Hy2 optimization, small-footprint parity, non-Windows target cleanliness, A83 real data plane, and other unsupported surfaces remain open. The ultimate project goal is not complete.
- 
-+## R051 current audit checkpoint (2026-10-03)
-+
-+Candidate `a59710cf519aa01760b9ea0ded2b52300134ec6f` at fingerprint `b011faa9027b4ba016bef95b27ec741a122161e72474ed625f3d1c3e44d9edc7` was reviewed after reading the correct DevinWatchdog screen. R051 approves the Hy2 QUIC pump optimization with limits: Hy2 up/c8 CPU fell about 24% and peak RSS about 15% with stable throughput, while c1 CPU/GiB regressed 40–60%. Full suite, 16 MiB bulk upload and kill/wire-reset evidence are recorded as passing. PacketTunnel QUIC transport parameters still differ and require a later fidelity package; no equivalence or completion claim is made.
-+
- ## Performance evidence backlog (updated 2026-10-02)
- 
- The following late commits now have bounded source/IDA evidence notes, but none is a formal acceptance review because Devin's candidate metadata is still the R011-era delivery:
+ (handover to codex now)

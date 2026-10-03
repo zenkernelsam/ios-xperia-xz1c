@@ -1,8 +1,8 @@
 {
-  "created_at": "20261003T162204.490619Z",
-  "base_commit": "a59710cf519aa01760b9ea0ded2b52300134ec6f",
-  "windows_digest": "f7b3de1d7f7512b4d8dc2868f81570522a97c9c696c810581ca5e9facf977a26",
-  "patch_sha256": "f6cce0bf5ab56329255f27c45ac8056bddc3dbd89cf013864ce96d4c67f3bf2c",
+  "created_at": "20261003T162409.587746Z",
+  "base_commit": "0c6f83c1c3320bbec99f403cb8a233b5845a4f47",
+  "windows_digest": "1ed0abe7cb2311dab85d72a5bb646d929b142b57ba5b733c065d8b803e5d70de",
+  "patch_sha256": "e29f87925003cbb8ec5525baebc6d1c8cd89734292b06c371284215de3c0ee40",
   "file_hashes": {
     "ShadowRocket/ShadowCore-Windows/.gitignore": "c6acfcc41b423354cdc191889a3eada6e624a88972b6f5e9439a940cd4656402",
     "ShadowRocket/ShadowCore-Windows/AGENTS.md": "c1379673458c0e6de7ff8734a4774debe4f6d669931101484e8758ad46783df1",
@@ -20,7 +20,7 @@
     "ShadowRocket/ShadowCore-Windows/_relay/round-4-to-devin.md": "aaa62e42931163644c995f8d75afd9b3c8046e936b5ac95e995c4ad69087b4b6",
     "ShadowRocket/ShadowCore-Windows/_relay/round-5-to-devin.md": "f591aeda4797b38b39544e51cc4869b2fe27736776852ad518c4a9a5aa288015",
     "ShadowRocket/ShadowCore-Windows/_relay/round-6-to-devin.md": "86ba4a2b8282d596c677cc62c338f3b6362dbd15f15fd03f813a5cda37961aaa",
-    "ShadowRocket/ShadowCore-Windows/_relay/round-7-to-devin.md": "5b518d8fbb09d99631e134680d7b63eaefc1769c24beb44422b2be41629f8ab4",
+    "ShadowRocket/ShadowCore-Windows/_relay/round-7-to-devin.md": "1e8a6181adfbf2af1fd4073dd6a9317da3ccb2f77d86b7bf0e2ce2967e755146",
     "ShadowRocket/ShadowCore-Windows/cmd/shadowcore/main.go": "e72a842e7511733455722e670ef8b3dfc84afd42bccd2f39c7c68d8e9fd61f44",
     "ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md": "17f7509440199fb7ce0560eeda994fa9e891e5bc09689a20a33350a41e557779",
     "ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md": "92af25cddbc5feb1f3cf8efd68990af943c4f0f1f23363d28f35deef9ae87c1c",
