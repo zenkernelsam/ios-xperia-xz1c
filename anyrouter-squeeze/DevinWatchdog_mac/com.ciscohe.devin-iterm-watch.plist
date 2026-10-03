@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.ciscohe.devin-iterm-watch</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/ciscohe/Desktop/Patch/anyrouter-squeeze/DevinWatchdog_mac/.venv-iterm/bin/python</string>
+        <string>/Users/ciscohe/Desktop/Patch/anyrouter-squeeze/DevinWatchdog_mac/devin_iterm_watch.py</string>
+        <string>--log-file</string>
+        <string>/Users/ciscohe/Desktop/Patch/anyrouter-squeeze/DevinWatchdog_mac/devin_iterm_watch.log</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/ciscohe/Desktop/Patch/anyrouter-squeeze/DevinWatchdog_mac</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>/Users/ciscohe/Desktop/Patch/anyrouter-squeeze/DevinWatchdog_mac/devin_iterm_watch.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/ciscohe/Desktop/Patch/anyrouter-squeeze/DevinWatchdog_mac/devin_iterm_watch.stderr.log</string>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>

@@ -96,6 +96,9 @@ Mac 上无法用 `AttachConsole`，等价物是终端多路复用器/iTerm API�
 
 逻辑与参数与本脚本一致，只是「读屏/注入」两个原语换成 tmux/iTerm。
 
+> ✅ **已落地**：MAC 版已按 iTerm2 官方 Python API 实现，见 `DevinWatchdog_mac/` 目录
+> （`devin_iterm_watch.py` 与 `README-devin-iterm-watch.md`，真机端到端验证通过）。
+
 ## 七、安全与注意
 
 - **只在检测到限流特征时才注入**；正常工作时绝不发消息。
