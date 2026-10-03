@@ -1646,4 +1646,223 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let _ = parked.join();
         let _ = t.join();
     }
+
+    // ---------------------------------------------------------------
+    // Wire-level transport-parameter forensics — the client's first
+    // Initial is captured off a loopback UDP socket and decrypted with
+    // the RFC 9001 §5.2 initial-secret derivation, then its
+    // `quic_transport_parameters` TLS extension is parsed by quinn's own
+    // `TransportParameters::read`. This asserts the *bytes on the wire*,
+    // closing the "no packet capture" gap the Debug-format asserts leave.
+    // ---------------------------------------------------------------
+
+    /// HKDF-Expand-Label (`tls13 ` prefix, empty context).
+    fn expand_label(secret: &[u8], label: &[u8], out: &mut [u8]) {
+        let mut info = Vec::with_capacity(4 + 6 + label.len());
+        info.extend_from_slice(&(out.len() as u16).to_be_bytes());
+        info.push((6 + label.len()) as u8);
+        info.extend_from_slice(b"tls13 ");
+        info.extend_from_slice(label);
+        info.push(0);
+        hkdf::Hkdf::<sha2::Sha256>::from_prk(secret)
+            .unwrap()
+            .expand(&info, out)
+            .unwrap();
+    }
+
+    fn varint(b: &[u8], i: &mut usize) -> Option<u64> {
+        let l = 1usize.checked_shl(u32::from(*b.get(*i)? >> 6))?;
+        let mut v = u64::from(b[*i] & 0x3f);
+        *i += 1;
+        for _ in 1..l {
+            v = (v << 8) | u64::from(*b.get(*i)?);
+            *i += 1;
+        }
+        Some(v)
+    }
+
+    /// Decrypt a client Initial and return the transport parameters the
+    /// `quic_transport_parameters` TLS extension (0x39) carries.
+    fn initial_transport_params(
+        dgram: &[u8],
+    ) -> Option<qp::transport_parameters::TransportParameters> {
+        use aes_gcm::aead::{Aead, KeyInit, Payload};
+        use cipher05::BlockCipherEncrypt;
+
+        if dgram.len() < 40 || dgram[0] & 0x80 == 0 {
+            return None;
+        }
+        let mut i = 5usize; // skip type+version
+        let dcil = dgram[i] as usize;
+        i += 1;
+        let dcid = dgram.get(i..i + dcil)?.to_vec();
+        i += dcil;
+        let scil = *dgram.get(i)? as usize;
+        i += 1 + scil;
+        let tok = varint(dgram, &mut i)? as usize;
+        i += tok;
+        let plen = varint(dgram, &mut i)? as usize;
+        let pn_off = i;
+
+        // RFC 9001 initial secrets — client DCID keys the salt.
+        const SALT: [u8; 20] = [
+            0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8,
+            0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
+        ];
+        let (prk, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(&SALT), &dcid);
+        let mut secret = [0u8; 32];
+        expand_label(&prk, b"client in", &mut secret);
+        let mut key = [0u8; 16];
+        let mut iv = [0u8; 12];
+        let mut hp = [0u8; 16];
+        expand_label(&secret, b"quic key", &mut key);
+        expand_label(&secret, b"quic iv", &mut iv);
+        expand_label(&secret, b"quic hp", &mut hp);
+
+        // Header protection: AES-128-ECB over the 16-byte sample.
+        let mut block = cipher05::Block::<aes::Aes128>::default();
+        block.copy_from_slice(dgram.get(pn_off + 4..pn_off + 20)?);
+        aes::Aes128::new((&hp[..]).try_into().unwrap()).encrypt_block(&mut block);
+        let mask = block;
+        let mut hdr = dgram[..pn_off].to_vec();
+        hdr[0] ^= mask[0] & 0x0f; // long header: low 4 bits only
+        let pn_len = (hdr[0] & 0x03) as usize + 1;
+        let mut pn = 0u64;
+        for k in 0..pn_len {
+            let v = *dgram.get(pn_off + k)? ^ mask[1 + k];
+            pn = (pn << 8) | u64::from(v);
+            hdr.push(v);
+        }
+        for k in 0..8 {
+            iv[4 + k] ^= (pn >> (8 * (7 - k))) as u8;
+        }
+        let ct = dgram.get(pn_off + pn_len..pn_off + plen)?;
+        let pt = aes_gcm::Aes128Gcm::new_from_slice(&key)
+            .ok()?
+            .decrypt(
+                &aes_gcm::Nonce::from(iv),
+                Payload {
+                    msg: ct,
+                    aad: hdr.as_slice(),
+                },
+            )
+            .ok()?;
+
+        // Walk frames for CRYPTO (0x06) data at offset 0.
+        let mut crypto = Vec::new();
+        let mut f = pt.as_slice();
+        while let Some(&ty) = f.first() {
+            match ty {
+                0x00 => f = &f[1..], // PADDING
+                0x01 => f = &f[1..], // PING
+                0x06 => {
+                    f = &f[1..];
+                    let mut j = 0usize;
+                    let _off = varint(f, &mut j)?;
+                    let n = varint(f, &mut j)? as usize;
+                    j += 0;
+                    crypto.extend_from_slice(f.get(j..j + n)?);
+                    break;
+                }
+                _ => break,
+            }
+        }
+        if crypto.len() < 4 || crypto[0] != 0x01 {
+            return None; // not a ClientHello
+        }
+        let ch_len =
+            ((crypto[1] as usize) << 16) | ((crypto[2] as usize) << 8) | crypto[3] as usize;
+        let ch = crypto.get(4..4 + ch_len)?;
+
+        // Skip legacy_version(2) random(32) sid(<256) ciphers(2n) comps(n).
+        let mut p = 34usize;
+        p += 1 + *ch.get(p)? as usize;
+        let csl = ((ch[p] as usize) << 8) | ch[p + 1] as usize;
+        p += 2 + csl;
+        p += 1 + *ch.get(p)? as usize;
+        let ext_total = ((ch[p] as usize) << 8) | ch[p + 1] as usize;
+        p += 2;
+        let end = p + ext_total;
+        while p + 4 <= end {
+            let ty = ((ch[p] as usize) << 8) | ch[p + 1] as usize;
+            let n = ((ch[p + 2] as usize) << 8) | ch[p + 3] as usize;
+            p += 4;
+            if ty == 0x39 {
+                let mut blob = ch.get(p..p + n)?;
+                return qp::transport_parameters::TransportParameters::read(
+                    qp::Side::Server,
+                    &mut blob,
+                )
+                .ok();
+            }
+            p += n;
+        }
+        None
+    }
+
+    /// The advertised TPs of all four session classes — captured off the
+    /// wire, not from `TransportConfig` Debug. Asserts the IDA-decoded
+    /// constants land in the Initial the peer actually sees.
+    #[test]
+    fn wire_transport_params_are_the_session_classs() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let remote = sock.local_addr().unwrap();
+        let capture = |tp: Arc<TransportConfig>, mtu: u16| {
+            let mut tls = crate::tls::insecure_config();
+            tls.alpn_protocols = vec![b"h3".to_vec()];
+            let _q = Quic::new_mtu(remote, "quic.test", Arc::new(tls), tp, mtu).unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.recv(&mut buf).expect("initial datagram");
+            format!("{:?}", initial_transport_params(&buf[..n]).expect("decode"))
+        };
+
+        let d = capture(transport_config_hysteria(30, "", 1252), 1252);
+        for want in [
+            "initial_max_stream_data_bidi_local: 8388608",
+            "initial_max_data: 20971520",
+            "initial_max_streams_bidi: 1024",
+            "initial_max_streams_uni: 100",
+            "max_udp_payload_size: 1252",
+            "max_datagram_frame_size: Some(1232)",
+            "ack_delay_exponent: 3",
+            "max_ack_delay: 25",
+            "active_connection_id_limit: 5",
+        ] {
+            assert!(d.contains(want), "{want} not in {d}");
+        }
+
+        let d = capture(transport_config_h3(30, ""), 1200);
+        for want in [
+            "initial_max_stream_data_bidi_local: 131072",
+            "initial_max_data: 131072",
+            "initial_max_streams_bidi: 1024",
+            "initial_max_streams_uni: 20",
+            "max_udp_payload_size: 1200",
+            "max_datagram_frame_size: Some(65535)",
+        ] {
+            assert!(d.contains(want), "{want} not in {d}");
+        }
+
+        let d = capture(transport_config_quicsocket(30, ""), 1200);
+        for want in [
+            "initial_max_stream_data_bidi_local: 131072",
+            "initial_max_streams_bidi: 128",
+            "initial_max_streams_uni: 0",
+            "max_datagram_frame_size: None",
+        ] {
+            assert!(d.contains(want), "{want} not in {d}");
+        }
+
+        let d = capture(transport_config(30, ""), 1200);
+        for want in [
+            "initial_max_stream_data_bidi_local: 131072",
+            "initial_max_data: 67108864",
+            "initial_max_streams_bidi: 100",
+            "initial_max_streams_uni: 100",
+            "max_udp_payload_size: 1200",
+        ] {
+            assert!(d.contains(want), "{want} not in {d}");
+        }
+    }
 }
