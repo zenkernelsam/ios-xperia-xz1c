@@ -662,19 +662,21 @@ impl Session {
         // `setup`'s mtu arm — `session_mtu`.
         let mtu = session_mtu(cfg.v2, &remote, cfg.session_obfs);
         let mut q = if let Some(obfs) = cfg.obfs.as_ref().map(|o| o.build(cfg.v2)) {
-            Quic::new_obfs(
+            Quic::new_obfs_mtu(
                 remote,
                 &cfg.sni,
                 Arc::new(tls),
                 quic::transport_config_hysteria(cfg.keepalive, &cfg.cc, mtu),
                 obfs,
+                mtu,
             )?
         } else {
-            Quic::new(
+            Quic::new_mtu(
                 remote,
                 &cfg.sni,
                 Arc::new(tls),
                 quic::transport_config_hysteria(cfg.keepalive, &cfg.cc, mtu),
+                mtu,
             )?
         };
         // `flags & 0x100` without a read error → `closeWithReason:@"handshake
@@ -1803,6 +1805,38 @@ mod tests {
         assert!(dbg.contains("min_mtu: 1252"), "{dbg}");
         let dbg = format!("{:?}", crate::quic::transport_config(30, ""));
         assert!(dbg.contains("initial_mtu: 1200"), "{dbg}");
+    }
+
+    /// `setupQuicConnection` (0x10019c038) transport params — 8 MiB stream
+    /// windows, 20 MiB conn, 1024 bidi / 100 uni streams, datagram 1232 —
+    /// distinct from the TUIC-class `transport_config`.
+    #[test]
+    fn hysteria_transport_params_match_the_binary() {
+        let dbg = format!("{:?}", crate::quic::transport_config_hysteria(30, "", 1252));
+        assert!(dbg.contains("stream_receive_window: 8388608"), "{dbg}");
+        assert!(dbg.contains("receive_window: 20971520"), "{dbg}");
+        assert!(dbg.contains("max_concurrent_bidi_streams: 1024"), "{dbg}");
+        assert!(dbg.contains("max_concurrent_uni_streams: 100"), "{dbg}");
+        assert!(dbg.contains("datagram_receive_buffer_size: Some(1232)"), "{dbg}");
+        assert!(dbg.contains("initial_mtu: 1252"), "{dbg}");
+        // TUIC-class stays 128 KiB streams, 64 MiB conn ceiling, 100/100.
+        let dbg = format!("{:?}", crate::quic::transport_config(30, ""));
+        assert!(dbg.contains("stream_receive_window: 131072"), "{dbg}");
+        assert!(dbg.contains("receive_window: 67108864"), "{dbg}");
+        assert!(dbg.contains("max_concurrent_bidi_streams: 100"), "{dbg}");
+        assert!(dbg.contains("datagram_receive_buffer_size: Some(65536)"), "{dbg}");
+        // DoQ/HTTP3/XHTTP3-class — 128 KiB all four windows, 1024/20.
+        let dbg = format!("{:?}", crate::quic::transport_config_h3(30, ""));
+        assert!(dbg.contains("receive_window: 131072"), "{dbg}");
+        assert!(dbg.contains("max_concurrent_bidi_streams: 1024"), "{dbg}");
+        assert!(dbg.contains("max_concurrent_uni_streams: 20"), "{dbg}");
+        // QuicSocket-class — 128 KiB all four windows, 128 bidi / 0 uni,
+        // no DATAGRAM extension.
+        let dbg = format!("{:?}", crate::quic::transport_config_quicsocket(30, ""));
+        assert!(dbg.contains("receive_window: 131072"), "{dbg}");
+        assert!(dbg.contains("max_concurrent_bidi_streams: 128"), "{dbg}");
+        assert!(dbg.contains("max_concurrent_uni_streams: 0"), "{dbg}");
+        assert!(dbg.contains("datagram_receive_buffer_size: None"), "{dbg}");
     }
 
     #[test]

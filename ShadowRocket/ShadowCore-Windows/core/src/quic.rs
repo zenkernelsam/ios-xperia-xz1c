@@ -33,14 +33,15 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Socket read scratch size — a full-size UDP datagram plus headroom.
 const RX_CAP: usize = 65536;
 
-/// `TransportConfig` matching `ngtcp2_transport_params` for the TUIC-class
-/// sessions — `setupQuic`/`setupQuicConnection` on DLWTUICSession (0x1000958bc),
-/// DLWQuicSocket, DLWHTTP3Session, DLWDoqSocket, DLWXHTTP3Socket all write
-/// `DUP 0x20000` + the [0x20000, 0x100000, 0x64, 0x64] block at params
-/// offsets +0xC0..+0xE8: stream_data **128 KiB x3**, initial_max_data
-/// **1 MiB**, streams **100 bidi / 100 uni**, mtu per session, idle
-/// `2 x keepalive` s, ack_delay_exponent 3 and max_ack_delay 25 ms (both
-/// equal quinn's built-in defaults).
+/// `TransportConfig` matching `ngtcp2_transport_params` for the TUIC
+/// session — `-[DLWTUICSession setupQuicConnection]` (0x1000958bc) writes
+/// `xmmword_10055F140`/`xmmword_10055F150`: stream_data **128 KiB x3**,
+/// initial_max_data **1 MiB**, streams **100 bidi / 100 uni**, settings
+/// ceilings `max_window` 64 MiB / `max_stream_window` 15 MiB, mtu 1200,
+/// idle `2 x keepalive` s, ack_delay_exponent 3 and max_ack_delay 25 ms
+/// (both equal quinn's built-in defaults). (The other session classes
+/// carry different constants — `transport_config_h3`,
+/// `transport_config_quicsocket`, `transport_config_hysteria`.)
 ///
 /// ngtcp2 additionally autotunes receive windows up to its `settings`
 /// ceilings — TUIC's are `max_window` 64 MiB / `max_stream_window` 15 MiB —
@@ -54,10 +55,9 @@ pub fn transport_config(keepalive_secs: u64, congestion: &str) -> Arc<TransportC
     transport_config_mtu(keepalive_secs, congestion, 1200)
 }
 
-/// `transport_config` with the session's `mtu` —
-/// `DLWHysteriaSession setup`'s 1252/1232-by-address-family (v2),
-/// 1200 (v1), minus 8 when `obfsParam` is set — written to ngtcp2's
-/// `settings.max_tx_udp_payload_size` and the transport param.
+/// `transport_config` with a non-default `mtu` — the TUIC-class session
+/// parameters above applied to a custom path MTU. (Hysteria sessions use
+/// `transport_config_hysteria`, whose transport params differ.)
 pub fn transport_config_mtu(
     keepalive_secs: u64,
     congestion: &str,
@@ -77,6 +77,12 @@ pub fn transport_config_mtu(
 /// `datagram_receive_buffer_size` doubles as the advertised
 /// `max_datagram_frame_size` in quinn — 1232 sends ~1200 on the wire and
 /// still accepts a full 1200-byte payload (quinn charges 32 B per frame).
+///
+/// Residual quinn-hardwired TP divergences (not configurable): quinn
+/// advertises `active_connection_id_limit` 5 (`CidQueue::LEN`) where the
+/// binary writes 4, always sends the `min_ack_delay` extension TP
+/// (TIMER_GRANULARITY) which ngtcp2 omits, and adds `write_order`/grease
+/// slots the binary does not.
 pub fn transport_config_hysteria(
     keepalive_secs: u64,
     congestion: &str,
@@ -92,6 +98,27 @@ pub fn transport_config_hysteria(
         100,
         1232,
     )
+}
+
+/// `-[DLWHTTP3Session setupQuic]` / `-[DLWXHTTP3Socket setupQuic]` /
+/// `-[DLWDoqSocket setupQuic]` (0x100055468 / 0x1001c4d20 / 0x1001cacf4):
+/// all four windows written 4x `0x20000` (128 KiB each) via
+/// `DUP V0.2D; STP Q0,Q0`, then `initial_max_streams` `{0x400, 0x14}` =
+/// **1024 bidi / 20 uni** (`xmmword_10055F0E0`). MTU 1200.
+pub fn transport_config_h3(keepalive_secs: u64, congestion: &str) -> Arc<TransportConfig> {
+    config_with(keepalive_secs, congestion, 1200, 0x20000, 0x20000, 1024, 20, 65536)
+}
+
+/// `-[DLWQuicSocket setupQuicConnection]` (0x10003cfe8): `DUP V0.2D` of
+/// `0x20000` covers all four windows (128 KiB each), then
+/// `initial_max_streams` `{0x80, 0}` = **128 bidi / 0 uni** — the socket
+/// is single-stream, so no unidirectional streams and no DATAGRAM
+/// extension are advertised. MTU 1200.
+pub fn transport_config_quicsocket(
+    keepalive_secs: u64,
+    congestion: &str,
+) -> Arc<TransportConfig> {
+    config_with(keepalive_secs, congestion, 1200, 0x20000, 0x20000, 128, 0, 0)
 }
 
 fn config_with(
@@ -128,7 +155,8 @@ fn config_with(
     tp.min_mtu(mtu);
     // DATAGRAM support: advertise a receive buffer so the peer may send frames,
     // and size the outbound queue so `send_datagram` accepts packets.
-    tp.datagram_receive_buffer_size(Some(dgram_rwnd));
+    // `dgram_rwnd == 0` advertises no DATAGRAM extension (QuicSocket class).
+    tp.datagram_receive_buffer_size((dgram_rwnd > 0).then_some(dgram_rwnd));
     tp.datagram_send_buffer_size(1024 * 1024);
     tp.congestion_controller_factory(congestion_factory(congestion));
     tp.enable_segmentation_offload(false);
@@ -221,7 +249,7 @@ impl Quic {
         tls: Arc<rustls::ClientConfig>,
         transport: Arc<TransportConfig>,
     ) -> io::Result<Quic> {
-        Self::build(remote, sni, tls, transport, None)
+        Self::build(remote, sni, tls, transport, None, 1200)
     }
 
     /// `new` plus a UDP-level obfuscator installed before the first transmit —
@@ -233,7 +261,32 @@ impl Quic {
         transport: Arc<TransportConfig>,
         obfs: Box<dyn DatagramObfs>,
     ) -> io::Result<Quic> {
-        Self::build(remote, sni, tls, transport, Some(obfs))
+        Self::build(remote, sni, tls, transport, Some(obfs), 1200)
+    }
+
+    /// `new` whose endpoint advertises `max_udp_payload_size = mtu` — the
+    /// binary writes the session mtu into `settings.max_udp_payload_size`,
+    /// which ngtcp2 echoes as the transport parameter.
+    pub(crate) fn new_mtu(
+        remote: SocketAddr,
+        sni: &str,
+        tls: Arc<rustls::ClientConfig>,
+        transport: Arc<TransportConfig>,
+        mtu: u16,
+    ) -> io::Result<Quic> {
+        Self::build(remote, sni, tls, transport, None, mtu)
+    }
+
+    /// `new_obfs` with the hysteria session mtu (see `new_mtu`).
+    pub(crate) fn new_obfs_mtu(
+        remote: SocketAddr,
+        sni: &str,
+        tls: Arc<rustls::ClientConfig>,
+        transport: Arc<TransportConfig>,
+        obfs: Box<dyn DatagramObfs>,
+        mtu: u16,
+    ) -> io::Result<Quic> {
+        Self::build(remote, sni, tls, transport, Some(obfs), mtu)
     }
 
     fn build(
@@ -242,6 +295,7 @@ impl Quic {
         tls: Arc<rustls::ClientConfig>,
         transport: Arc<TransportConfig>,
         obfs: Option<Box<dyn DatagramObfs>>,
+        mtu: u16,
     ) -> io::Result<Quic> {
         // `setupQuicConnection` — TLS-profile context creation fails as
         // `newQUICContextWithTLSProfile failed` (the rustls `try_from`
@@ -262,7 +316,15 @@ impl Quic {
         sock.connect(remote)?;
         sock.set_nonblocking(true)?;
         let local_ip = sock.local_addr().ok().map(|a| a.ip());
-        let mut ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, false, None);
+        // The endpoint default advertises `max_udp_payload_size` 1472; the
+        // binary writes the session mtu (1200-family) into
+        // `settings.max_udp_payload_size` — the transport parameter the
+        // peer reads.
+        let mut ep_cfg = EndpointConfig::default();
+        ep_cfg
+            .max_udp_payload_size(mtu)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let mut ep = Endpoint::new(Arc::new(ep_cfg), None, false, None);
         // `setupQuicConnection` — `ngtcp2_conn_client_new: %s`.
         let (ch, conn) = ep.connect(Instant::now(), cfg, remote, sni).map_err(|e| {
             io::Error::new(io::ErrorKind::Other, format!("ngtcp2_conn_client_new: {e}"))

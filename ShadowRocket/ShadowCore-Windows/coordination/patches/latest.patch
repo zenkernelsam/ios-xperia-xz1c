@@ -1,199 +1,289 @@
+diff --git a/ShadowRocket/ShadowCore-Windows/core/src/backend/http3.rs b/ShadowRocket/ShadowCore-Windows/core/src/backend/http3.rs
+index bb6c0823e4d97c79ff46997cf8062b08cc07e302..799a29e12367921e417ee92608ea4965f6deef3d 100644
+--- a/ShadowRocket/ShadowCore-Windows/core/src/backend/http3.rs
++++ b/ShadowRocket/ShadowCore-Windows/core/src/backend/http3.rs
+@@ -868,7 +868,7 @@ impl Session {
+             remote,
+             &self.cfg.sni,
+             Arc::new(tls),
+-            crate::quic::transport_config(self.cfg.keepalive, &self.cfg.cc),
++            crate::quic::transport_config_h3(self.cfg.keepalive, &self.cfg.cc),
+         )?;
+         let (kick_rd, kick_wr) = crate::mux_cool::wake_pair()?;
+         *self.kick_wr.lock().unwrap() = Some(kick_wr);
 diff --git a/ShadowRocket/ShadowCore-Windows/core/src/backend/hysteria.rs b/ShadowRocket/ShadowCore-Windows/core/src/backend/hysteria.rs
-index c7e3f28ed193bbd3d72e307f760dc3d404fbbf59..7d64e8d5f824458f45c9327f5284b73c11766062 100644
+index 7d64e8d5f824458f45c9327f5284b73c11766062..620e223ac7601af2a300ae4fd60a2cc0dff9403d 100644
 --- a/ShadowRocket/ShadowCore-Windows/core/src/backend/hysteria.rs
 +++ b/ShadowRocket/ShadowCore-Windows/core/src/backend/hysteria.rs
-@@ -666,7 +666,7 @@ impl Session {
+@@ -662,19 +662,21 @@ impl Session {
+         // `setup`'s mtu arm — `session_mtu`.
+         let mtu = session_mtu(cfg.v2, &remote, cfg.session_obfs);
+         let mut q = if let Some(obfs) = cfg.obfs.as_ref().map(|o| o.build(cfg.v2)) {
+-            Quic::new_obfs(
++            Quic::new_obfs_mtu(
                  remote,
                  &cfg.sni,
                  Arc::new(tls),
--                quic::transport_config_mtu(cfg.keepalive, &cfg.cc, mtu),
-+                quic::transport_config_hysteria(cfg.keepalive, &cfg.cc, mtu),
+                 quic::transport_config_hysteria(cfg.keepalive, &cfg.cc, mtu),
                  obfs,
++                mtu,
              )?
          } else {
-@@ -674,7 +674,7 @@ impl Session {
+-            Quic::new(
++            Quic::new_mtu(
                  remote,
                  &cfg.sni,
                  Arc::new(tls),
--                quic::transport_config_mtu(cfg.keepalive, &cfg.cc, mtu),
-+                quic::transport_config_hysteria(cfg.keepalive, &cfg.cc, mtu),
+                 quic::transport_config_hysteria(cfg.keepalive, &cfg.cc, mtu),
++                mtu,
              )?
          };
          // `flags & 0x100` without a read error → `closeWithReason:@"handshake
-@@ -1368,6 +1368,13 @@ impl HyStream {
-             }
-             match op(&mut s) {
-                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock && !self.nb.get() => {
-+                    // Datagrams already queued (ACKs that reopen the send
-+                    // window) — pump inline and retry; park only when the
-+                    // socket is truly empty.
-+                    if s.q.socket_ready() {
-+                        s.pump()?;
-+                        continue;
-+                    }
-                     let fd = s.q.poll_socket();
-                     drop(s);
-                     match fd {
-diff --git a/ShadowRocket/ShadowCore-Windows/core/src/backend/tuic.rs b/ShadowRocket/ShadowCore-Windows/core/src/backend/tuic.rs
-index ed01ffe66349f58bad9241196b5305cf1467a0a5..0ccdace786932e39169c62a2956188792a2f5d3a 100644
---- a/ShadowRocket/ShadowCore-Windows/core/src/backend/tuic.rs
-+++ b/ShadowRocket/ShadowCore-Windows/core/src/backend/tuic.rs
-@@ -820,6 +820,13 @@ impl TuicStream {
-             }
-             match op(&mut s) {
-                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock && !self.nb.get() => {
-+                    // Datagrams already queued (ACKs that reopen the send
-+                    // window) — pump inline and retry; park only when the
-+                    // socket is truly empty.
-+                    if s.q.socket_ready() {
-+                        s.pump()?;
-+                        continue;
-+                    }
-                     let fd = s.q.poll_socket();
-                     drop(s);
-                     match fd {
+@@ -1805,6 +1807,38 @@ mod tests {
+         assert!(dbg.contains("initial_mtu: 1200"), "{dbg}");
+     }
+ 
++    /// `setupQuicConnection` (0x10019c038) transport params — 8 MiB stream
++    /// windows, 20 MiB conn, 1024 bidi / 100 uni streams, datagram 1232 —
++    /// distinct from the TUIC-class `transport_config`.
++    #[test]
++    fn hysteria_transport_params_match_the_binary() {
++        let dbg = format!("{:?}", crate::quic::transport_config_hysteria(30, "", 1252));
++        assert!(dbg.contains("stream_receive_window: 8388608"), "{dbg}");
++        assert!(dbg.contains("receive_window: 20971520"), "{dbg}");
++        assert!(dbg.contains("max_concurrent_bidi_streams: 1024"), "{dbg}");
++        assert!(dbg.contains("max_concurrent_uni_streams: 100"), "{dbg}");
++        assert!(dbg.contains("datagram_receive_buffer_size: Some(1232)"), "{dbg}");
++        assert!(dbg.contains("initial_mtu: 1252"), "{dbg}");
++        // TUIC-class stays 128 KiB streams, 64 MiB conn ceiling, 100/100.
++        let dbg = format!("{:?}", crate::quic::transport_config(30, ""));
++        assert!(dbg.contains("stream_receive_window: 131072"), "{dbg}");
++        assert!(dbg.contains("receive_window: 67108864"), "{dbg}");
++        assert!(dbg.contains("max_concurrent_bidi_streams: 100"), "{dbg}");
++        assert!(dbg.contains("datagram_receive_buffer_size: Some(65536)"), "{dbg}");
++        // DoQ/HTTP3/XHTTP3-class — 128 KiB all four windows, 1024/20.
++        let dbg = format!("{:?}", crate::quic::transport_config_h3(30, ""));
++        assert!(dbg.contains("receive_window: 131072"), "{dbg}");
++        assert!(dbg.contains("max_concurrent_bidi_streams: 1024"), "{dbg}");
++        assert!(dbg.contains("max_concurrent_uni_streams: 20"), "{dbg}");
++        // QuicSocket-class — 128 KiB all four windows, 128 bidi / 0 uni,
++        // no DATAGRAM extension.
++        let dbg = format!("{:?}", crate::quic::transport_config_quicsocket(30, ""));
++        assert!(dbg.contains("receive_window: 131072"), "{dbg}");
++        assert!(dbg.contains("max_concurrent_bidi_streams: 128"), "{dbg}");
++        assert!(dbg.contains("max_concurrent_uni_streams: 0"), "{dbg}");
++        assert!(dbg.contains("datagram_receive_buffer_size: None"), "{dbg}");
++    }
++
+     #[test]
+     fn registry_builds_both_versions() {
+         assert!(new(&srv("Hysteria")).is_ok());
+diff --git a/ShadowRocket/ShadowCore-Windows/core/src/backend/snell.rs b/ShadowRocket/ShadowCore-Windows/core/src/backend/snell.rs
+index c5587b93a993dc95e1db0bc34f467f4a312e344c..59bc9961222d53f271d25da7bf422738d37910b3 100644
+--- a/ShadowRocket/ShadowCore-Windows/core/src/backend/snell.rs
++++ b/ShadowRocket/ShadowCore-Windows/core/src/backend/snell.rs
+@@ -288,7 +288,7 @@ impl Snell {
+             remote,
+             sni,
+             Arc::new(cfg),
+-            crate::quic::transport_config(self.srv.keepalive, &self.srv.proto),
++            crate::quic::transport_config_quicsocket(self.srv.keepalive, &self.srv.proto),
+         )?))
+     }
+ 
+diff --git a/ShadowRocket/ShadowCore-Windows/core/src/backend/vmess.rs b/ShadowRocket/ShadowCore-Windows/core/src/backend/vmess.rs
+index d4cad0349ea72d1aa6690ebfd24da50f1bcedbdb..83bc1db58b509e9b3d705c4ad5f62ffcf035788d 100644
+--- a/ShadowRocket/ShadowCore-Windows/core/src/backend/vmess.rs
++++ b/ShadowRocket/ShadowCore-Windows/core/src/backend/vmess.rs
+@@ -131,7 +131,7 @@ fn quic_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
+         .and_then(|v| v.as_str().map(str::to_string))
+         .filter(|h| !h.is_empty() && h != "none")
+         .and_then(|h| mkcp::Obfs::new(&h, None));
+-    let transport = crate::quic::transport_config(srv.keepalive, &srv.proto);
++    let transport = crate::quic::transport_config_quicsocket(srv.keepalive, &srv.proto);
+     let cfg = Arc::new(cfg);
+     Ok(Box::new(match obfs {
+         Some(o) => crate::quic::QuicStream::new_obfs(remote, sni, cfg, transport, Box::new(o))?,
 diff --git a/ShadowRocket/ShadowCore-Windows/core/src/quic.rs b/ShadowRocket/ShadowCore-Windows/core/src/quic.rs
-index 24aaf82529ffef3eb85f45548bc4fe5d5888256a..6dcb074e4d235b1dec96d346009513e8a5004771 100644
+index 6dcb074e4d235b1dec96d346009513e8a5004771..237a98a62f62e68bb5b980cae49486056d7a9165 100644
 --- a/ShadowRocket/ShadowCore-Windows/core/src/quic.rs
 +++ b/ShadowRocket/ShadowCore-Windows/core/src/quic.rs
-@@ -33,11 +33,23 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+@@ -33,14 +33,15 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
  /// Socket read scratch size — a full-size UDP datagram plus headroom.
  const RX_CAP: usize = 65536;
  
--/// `TransportConfig` matching `ngtcp2_transport_params_default` + the overrides
--/// `setupQuicConnection` applies: stream windows 0x20000, 100 bidi + 100 uni
--/// concurrent streams, idle timeout `2 * keepalive`, keepalive pings at
--/// `keepalive` seconds, max UDP payload 1200 both directions, DATAGRAM frames
--/// enabled (TUIC `native` UDP relay needs them; Hysteria needs them too).
-+/// `TransportConfig` matching `ngtcp2_transport_params` for the TUIC-class
-+/// sessions — `setupQuic`/`setupQuicConnection` on DLWTUICSession (0x1000958bc),
-+/// DLWQuicSocket, DLWHTTP3Session, DLWDoqSocket, DLWXHTTP3Socket all write
-+/// `DUP 0x20000` + the [0x20000, 0x100000, 0x64, 0x64] block at params
-+/// offsets +0xC0..+0xE8: stream_data **128 KiB x3**, initial_max_data
-+/// **1 MiB**, streams **100 bidi / 100 uni**, mtu per session, idle
-+/// `2 x keepalive` s, ack_delay_exponent 3 and max_ack_delay 25 ms (both
-+/// equal quinn's built-in defaults).
-+///
-+/// ngtcp2 additionally autotunes receive windows up to its `settings`
-+/// ceilings — TUIC's are `max_window` 64 MiB / `max_stream_window` 15 MiB —
-+/// which quinn cannot emulate (its windows are fixed). We advertise the
-+/// binary's stream initial (128 KiB) but the conn ceiling (64 MiB): the
-+/// stream flow-control cadence stays wire-identical while conn capacity
-+/// matches the binary's steady state rather than its 1 MiB initial.
-+/// `send_window` is a local buffering cap (not wire-visible) — 64 MiB
-+/// keeps outbound headroom bounded like the binary's app queue.
- pub fn transport_config(keepalive_secs: u64, congestion: &str) -> Arc<TransportConfig> {
+-/// `TransportConfig` matching `ngtcp2_transport_params` for the TUIC-class
+-/// sessions — `setupQuic`/`setupQuicConnection` on DLWTUICSession (0x1000958bc),
+-/// DLWQuicSocket, DLWHTTP3Session, DLWDoqSocket, DLWXHTTP3Socket all write
+-/// `DUP 0x20000` + the [0x20000, 0x100000, 0x64, 0x64] block at params
+-/// offsets +0xC0..+0xE8: stream_data **128 KiB x3**, initial_max_data
+-/// **1 MiB**, streams **100 bidi / 100 uni**, mtu per session, idle
+-/// `2 x keepalive` s, ack_delay_exponent 3 and max_ack_delay 25 ms (both
+-/// equal quinn's built-in defaults).
++/// `TransportConfig` matching `ngtcp2_transport_params` for the TUIC
++/// session — `-[DLWTUICSession setupQuicConnection]` (0x1000958bc) writes
++/// `xmmword_10055F140`/`xmmword_10055F150`: stream_data **128 KiB x3**,
++/// initial_max_data **1 MiB**, streams **100 bidi / 100 uni**, settings
++/// ceilings `max_window` 64 MiB / `max_stream_window` 15 MiB, mtu 1200,
++/// idle `2 x keepalive` s, ack_delay_exponent 3 and max_ack_delay 25 ms
++/// (both equal quinn's built-in defaults). (The other session classes
++/// carry different constants — `transport_config_h3`,
++/// `transport_config_quicsocket`, `transport_config_hysteria`.)
+ ///
+ /// ngtcp2 additionally autotunes receive windows up to its `settings`
+ /// ceilings — TUIC's are `max_window` 64 MiB / `max_stream_window` 15 MiB —
+@@ -54,10 +55,9 @@ pub fn transport_config(keepalive_secs: u64, congestion: &str) -> Arc<TransportC
      transport_config_mtu(keepalive_secs, congestion, 1200)
  }
-@@ -50,13 +62,57 @@ pub fn transport_config_mtu(
+ 
+-/// `transport_config` with the session's `mtu` —
+-/// `DLWHysteriaSession setup`'s 1252/1232-by-address-family (v2),
+-/// 1200 (v1), minus 8 when `obfsParam` is set — written to ngtcp2's
+-/// `settings.max_tx_udp_payload_size` and the transport param.
++/// `transport_config` with a non-default `mtu` — the TUIC-class session
++/// parameters above applied to a custom path MTU. (Hysteria sessions use
++/// `transport_config_hysteria`, whose transport params differ.)
+ pub fn transport_config_mtu(
      keepalive_secs: u64,
      congestion: &str,
-     mtu: u16,
-+) -> Arc<TransportConfig> {
-+    config_with(keepalive_secs, congestion, mtu, 0x20000, 0x0400_0000, 100, 100, 65536)
+@@ -77,6 +77,12 @@ pub fn transport_config_mtu(
+ /// `datagram_receive_buffer_size` doubles as the advertised
+ /// `max_datagram_frame_size` in quinn — 1232 sends ~1200 on the wire and
+ /// still accepts a full 1200-byte payload (quinn charges 32 B per frame).
++///
++/// Residual quinn-hardwired TP divergences (not configurable): quinn
++/// advertises `active_connection_id_limit` 5 (`CidQueue::LEN`) where the
++/// binary writes 4, always sends the `min_ack_delay` extension TP
++/// (TIMER_GRANULARITY) which ngtcp2 omits, and adds `write_order`/grease
++/// slots the binary does not.
+ pub fn transport_config_hysteria(
+     keepalive_secs: u64,
+     congestion: &str,
+@@ -94,6 +100,27 @@ pub fn transport_config_hysteria(
+     )
+ }
+ 
++/// `-[DLWHTTP3Session setupQuic]` / `-[DLWXHTTP3Socket setupQuic]` /
++/// `-[DLWDoqSocket setupQuic]` (0x100055468 / 0x1001c4d20 / 0x1001cacf4):
++/// all four windows written 4x `0x20000` (128 KiB each) via
++/// `DUP V0.2D; STP Q0,Q0`, then `initial_max_streams` `{0x400, 0x14}` =
++/// **1024 bidi / 20 uni** (`xmmword_10055F0E0`). MTU 1200.
++pub fn transport_config_h3(keepalive_secs: u64, congestion: &str) -> Arc<TransportConfig> {
++    config_with(keepalive_secs, congestion, 1200, 0x20000, 0x20000, 1024, 20, 65536)
 +}
 +
-+/// Hysteria session params — `-[DLWHysteriaSession setupQuicConnection]`
-+/// (0x10019c038) writes at transport_params offsets +0xC0..+0x118:
-+/// `initial_max_stream_data_*` **0x800000 (8 MiB)**, `initial_max_data`
-+/// **0x1400000 (20 MiB)**, `initial_max_streams` **0x400/0x64 (1024/100)**,
-+/// `max_udp_payload_size` = mtu, `active_connection_id_limit` 4,
-+/// ack_delay_exponent 3, max_ack_delay 25 ms, max_datagram_frame_size 1200.
-+/// The settings ceilings equal the initials (no autotune headroom), so
-+/// these quinn values are exact rather than approximations.
-+/// `datagram_receive_buffer_size` doubles as the advertised
-+/// `max_datagram_frame_size` in quinn — 1232 sends ~1200 on the wire and
-+/// still accepts a full 1200-byte payload (quinn charges 32 B per frame).
-+pub fn transport_config_hysteria(
++/// `-[DLWQuicSocket setupQuicConnection]` (0x10003cfe8): `DUP V0.2D` of
++/// `0x20000` covers all four windows (128 KiB each), then
++/// `initial_max_streams` `{0x80, 0}` = **128 bidi / 0 uni** — the socket
++/// is single-stream, so no unidirectional streams and no DATAGRAM
++/// extension are advertised. MTU 1200.
++pub fn transport_config_quicsocket(
 +    keepalive_secs: u64,
 +    congestion: &str,
-+    mtu: u16,
 +) -> Arc<TransportConfig> {
-+    config_with(
-+        keepalive_secs,
-+        congestion,
-+        mtu,
-+        0x0080_0000,
-+        0x0140_0000,
-+        1024,
-+        100,
-+        1232,
-+    )
++    config_with(keepalive_secs, congestion, 1200, 0x20000, 0x20000, 128, 0, 0)
 +}
 +
-+fn config_with(
-+    keepalive_secs: u64,
-+    congestion: &str,
-+    mtu: u16,
-+    stream_rwnd: u32,
-+    conn_rwnd: u64,
-+    bidi_streams: u32,
-+    uni_streams: u32,
-+    dgram_rwnd: usize,
- ) -> Arc<TransportConfig> {
-     let mut tp = TransportConfig::default();
--    tp.stream_receive_window(VarInt::from_u32(0x20000));
--    tp.receive_window(VarInt::from_u32(0x0400_0000));
--    tp.send_window(0x0400_0000);
--    tp.max_concurrent_bidi_streams(VarInt::from_u32(100));
--    tp.max_concurrent_uni_streams(VarInt::from_u32(100));
-+    tp.stream_receive_window(VarInt::from_u32(stream_rwnd));
-+    tp.receive_window(VarInt::from_u64(conn_rwnd).unwrap_or(VarInt::MAX));
-+    // Conn-level outbound buffering cap — local knob, bounded like the
-+    // binary's window. (Not the advertised receive window; that is
-+    // `receive_window` above.)
-+    tp.send_window(conn_rwnd.min(u64::from(u32::MAX)));
-+    tp.max_concurrent_bidi_streams(VarInt::from_u32(bidi_streams));
-+    tp.max_concurrent_uni_streams(VarInt::from_u32(uni_streams));
-     // `setupQuic`/`setupQuicConnection` — `server.keepalive` under 5
-     // clamps to 30, not 5: `v < 5 ? 30 : v` in all three sessions.
-     let ka = if keepalive_secs < 5 {
-@@ -72,7 +128,7 @@ pub fn transport_config_mtu(
+ fn config_with(
+     keepalive_secs: u64,
+     congestion: &str,
+@@ -128,7 +155,8 @@ fn config_with(
      tp.min_mtu(mtu);
      // DATAGRAM support: advertise a receive buffer so the peer may send frames,
      // and size the outbound queue so `send_datagram` accepts packets.
--    tp.datagram_receive_buffer_size(Some(65536));
-+    tp.datagram_receive_buffer_size(Some(dgram_rwnd));
+-    tp.datagram_receive_buffer_size(Some(dgram_rwnd));
++    // `dgram_rwnd == 0` advertises no DATAGRAM extension (QuicSocket class).
++    tp.datagram_receive_buffer_size((dgram_rwnd > 0).then_some(dgram_rwnd));
      tp.datagram_send_buffer_size(1024 * 1024);
      tp.congestion_controller_factory(congestion_factory(congestion));
      tp.enable_segmentation_offload(false);
-@@ -465,6 +521,23 @@ impl Quic {
-             .is_some_and(|t| t <= Instant::now())
+@@ -221,7 +249,7 @@ impl Quic {
+         tls: Arc<rustls::ClientConfig>,
+         transport: Arc<TransportConfig>,
+     ) -> io::Result<Quic> {
+-        Self::build(remote, sni, tls, transport, None)
++        Self::build(remote, sni, tls, transport, None, 1200)
      }
  
-+    /// Inbound datagrams already sit in the socket — the read source would
-+    /// fire right now. A nonblocking check (`poll` with timeout 0): `true`
-+    /// means the pump has work queued in the kernel, `false` that parking
-+    /// would actually wait.
-+    pub fn socket_ready(&self) -> bool {
-+        let Some(fd) = self.poll_socket() else {
-+            return false;
-+        };
-+        let mut fds = [crate::poller::PollFd {
-+            fd,
-+            events: crate::poller::POLLIN,
-+            revents: 0,
-+        }];
-+        crate::poller::poll(&mut fds, 0).unwrap_or(0) > 0
-+            && fds[0].revents & crate::poller::POLLIN != 0
+     /// `new` plus a UDP-level obfuscator installed before the first transmit —
+@@ -233,7 +261,32 @@ impl Quic {
+         transport: Arc<TransportConfig>,
+         obfs: Box<dyn DatagramObfs>,
+     ) -> io::Result<Quic> {
+-        Self::build(remote, sni, tls, transport, Some(obfs))
++        Self::build(remote, sni, tls, transport, Some(obfs), 1200)
 +    }
 +
-     /// Wait on the socket up to `wait`, then pump. The poll loop's wakeup —
-     /// also how a caller blocks on a timer it can't observe directly.
-     pub fn poll_wait(&mut self, wait: Duration) -> io::Result<()> {
-@@ -873,6 +946,15 @@ impl QuicStream {
-             }
-             match op(&mut s) {
-                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock && !nb => {
-+                    // Datagrams already queued (e.g. ACKs that reopen the
-+                    // send window) — pump inline like the read source
-+                    // firing, and retry without paying an unlock/park/
-+                    // relock round. Park only when the socket is truly
-+                    // empty.
-+                    if s.q.socket_ready() {
-+                        s.q.pump()?;
-+                        continue;
-+                    }
-                     // Park WITHOUT the lock: `poll` on the raw socket —
-                     // pump runs next round after re-acquiring.
-                     let fd = s.q.poll_socket();
++    /// `new` whose endpoint advertises `max_udp_payload_size = mtu` — the
++    /// binary writes the session mtu into `settings.max_udp_payload_size`,
++    /// which ngtcp2 echoes as the transport parameter.
++    pub(crate) fn new_mtu(
++        remote: SocketAddr,
++        sni: &str,
++        tls: Arc<rustls::ClientConfig>,
++        transport: Arc<TransportConfig>,
++        mtu: u16,
++    ) -> io::Result<Quic> {
++        Self::build(remote, sni, tls, transport, None, mtu)
++    }
++
++    /// `new_obfs` with the hysteria session mtu (see `new_mtu`).
++    pub(crate) fn new_obfs_mtu(
++        remote: SocketAddr,
++        sni: &str,
++        tls: Arc<rustls::ClientConfig>,
++        transport: Arc<TransportConfig>,
++        obfs: Box<dyn DatagramObfs>,
++        mtu: u16,
++    ) -> io::Result<Quic> {
++        Self::build(remote, sni, tls, transport, Some(obfs), mtu)
+     }
+ 
+     fn build(
+@@ -242,6 +295,7 @@ impl Quic {
+         tls: Arc<rustls::ClientConfig>,
+         transport: Arc<TransportConfig>,
+         obfs: Option<Box<dyn DatagramObfs>>,
++        mtu: u16,
+     ) -> io::Result<Quic> {
+         // `setupQuicConnection` — TLS-profile context creation fails as
+         // `newQUICContextWithTLSProfile failed` (the rustls `try_from`
+@@ -262,7 +316,15 @@ impl Quic {
+         sock.connect(remote)?;
+         sock.set_nonblocking(true)?;
+         let local_ip = sock.local_addr().ok().map(|a| a.ip());
+-        let mut ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, false, None);
++        // The endpoint default advertises `max_udp_payload_size` 1472; the
++        // binary writes the session mtu (1200-family) into
++        // `settings.max_udp_payload_size` — the transport parameter the
++        // peer reads.
++        let mut ep_cfg = EndpointConfig::default();
++        ep_cfg
++            .max_udp_payload_size(mtu)
++            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
++        let mut ep = Endpoint::new(Arc::new(ep_cfg), None, false, None);
+         // `setupQuicConnection` — `ngtcp2_conn_client_new: %s`.
+         let (ch, conn) = ep.connect(Instant::now(), cfg, remote, sni).map_err(|e| {
+             io::Error::new(io::ErrorKind::Other, format!("ngtcp2_conn_client_new: {e}"))
+diff --git a/ShadowRocket/ShadowCore-Windows/core/src/xhttp3.rs b/ShadowRocket/ShadowCore-Windows/core/src/xhttp3.rs
+index 16bd4534acef00e443d62439230728256396f46c..8785a96896542a8c94fe7a8115715ed070505357 100644
+--- a/ShadowRocket/ShadowCore-Windows/core/src/xhttp3.rs
++++ b/ShadowRocket/ShadowCore-Windows/core/src/xhttp3.rs
+@@ -655,7 +655,7 @@ impl Xhttp3Socket {
+             remote,
+             &sni,
+             Arc::new(tls),
+-            crate::quic::transport_config(ka, &srv.proto),
++            crate::quic::transport_config_h3(ka, &srv.proto),
+         )?;
+         let (kick_rd, kick_wr) = crate::mux_cool::wake_pair()?;
+         *self.kick_wr.lock().unwrap() = Some(kick_wr);
+@@ -2213,7 +2213,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+             remote,
+             "quic.test",
+             Arc::new(tls),
+-            crate::quic::transport_config(5, ""),
++            crate::quic::transport_config_h3(5, ""),
+         )
+         .unwrap();
+         q.wait_connected(Duration::from_secs(10)).unwrap();

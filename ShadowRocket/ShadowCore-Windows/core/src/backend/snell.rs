@@ -288,7 +288,7 @@ impl Snell {
             remote,
             sni,
             Arc::new(cfg),
-            crate::quic::transport_config(self.srv.keepalive, &self.srv.proto),
+            crate::quic::transport_config_quicsocket(self.srv.keepalive, &self.srv.proto),
         )?))
     }
 

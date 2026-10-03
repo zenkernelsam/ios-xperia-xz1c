@@ -131,7 +131,7 @@ fn quic_socket(srv: &Server) -> io::Result<Box<dyn Stream>> {
         .and_then(|v| v.as_str().map(str::to_string))
         .filter(|h| !h.is_empty() && h != "none")
         .and_then(|h| mkcp::Obfs::new(&h, None));
-    let transport = crate::quic::transport_config(srv.keepalive, &srv.proto);
+    let transport = crate::quic::transport_config_quicsocket(srv.keepalive, &srv.proto);
     let cfg = Arc::new(cfg);
     Ok(Box::new(match obfs {
         Some(o) => crate::quic::QuicStream::new_obfs(remote, sni, cfg, transport, Box::new(o))?,

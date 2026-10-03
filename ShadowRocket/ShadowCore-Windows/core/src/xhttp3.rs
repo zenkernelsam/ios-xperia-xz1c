@@ -655,7 +655,7 @@ impl Xhttp3Socket {
             remote,
             &sni,
             Arc::new(tls),
-            crate::quic::transport_config(ka, &srv.proto),
+            crate::quic::transport_config_h3(ka, &srv.proto),
         )?;
         let (kick_rd, kick_wr) = crate::mux_cool::wake_pair()?;
         *self.kick_wr.lock().unwrap() = Some(kick_wr);
@@ -2213,7 +2213,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             remote,
             "quic.test",
             Arc::new(tls),
-            crate::quic::transport_config(5, ""),
+            crate::quic::transport_config_h3(5, ""),
         )
         .unwrap();
         q.wait_connected(Duration::from_secs(10)).unwrap();

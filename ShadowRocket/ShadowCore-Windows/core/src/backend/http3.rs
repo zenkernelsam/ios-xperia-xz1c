@@ -868,7 +868,7 @@ impl Session {
             remote,
             &self.cfg.sni,
             Arc::new(tls),
-            crate::quic::transport_config(self.cfg.keepalive, &self.cfg.cc),
+            crate::quic::transport_config_h3(self.cfg.keepalive, &self.cfg.cc),
         )?;
         let (kick_rd, kick_wr) = crate::mux_cool::wake_pair()?;
         *self.kick_wr.lock().unwrap() = Some(kick_wr);
