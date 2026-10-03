@@ -1143,7 +1143,13 @@ impl Resolver {
         now: u64,
         consult_hosts: bool,
     ) -> Result<DnsResult, String> {
-        let mdns = opts.mdns || servers == Some(&["mdns"]);
+        // `sendDNSQuery:servers:` sets `mdns` only inside the count>0 arm:
+        // count==1 → `firstObject isEqualToString:@"mdns"`, count>1 → 0.
+        // The count==0 arm never touches the flag, so `opts.mdns` survives.
+        let mdns = match servers {
+            Some(list) if !list.is_empty() => list == ["mdns"],
+            _ => opts.mdns,
+        };
         let host = host.trim_end_matches('.');
         // Options `0x08` — the capability-gated family bit lands on the query
         // at build: `isIPv6Enabled` ⇒ `supportsIPv6`, else `supportsIP4P`
@@ -1331,7 +1337,9 @@ impl Resolver {
             plan_was_fallback = true;
         }
         if plan.is_empty() {
-            return Err("no upstream server is configured".into());
+            // `sendDNSQuery:type:`'s tail — a query that still wrote
+            // nothing `clear`s, an empty completion rather than an error.
+            return Ok(DnsResult::default());
         }
         // The send plan: every (server, qtype) pair — two phases, the named
         // plan and then the fallback pool a spent non-mDNS query
@@ -3445,14 +3453,16 @@ mod tests {
         handle.join().expect("stub");
     }
 
+    /// `sendDNSQuery:type:`'s tail — a query that wrote nothing `clear`s
+    /// its answer buffers and completes, so a resolver with zero upstreams
+    /// answers empty rather than erroring.
     #[test]
-    fn having_no_upstream_at_all_is_an_error_rather_than_a_silent_answer() {
+    fn having_no_upstream_at_all_completes_empty() {
         let mut r = Resolver::new(Upstreams::new());
-        let e = r
+        let hit = r
             .resolve("nowhere.test", &ResolveOptions::default(), 0)
-            .err()
-            .expect("no upstream");
-        assert!(e.contains("no upstream"), "got: {e}");
+            .expect("empty completion");
+        assert!(hit.preferred_ip(false).is_none(), "got: {hit:?}");
     }
 
     /// The path fake-IP depends on: the engine answers a name itself, the pool gives
@@ -5780,7 +5790,7 @@ mod tests {
     /// route is; `0x20` names it only for a direct domain.
     #[test]
     fn the_direct_bits_name_the_direct_pool() {
-        let (dir_at, dir_h) = stub(2, 0, [93, 184, 216, 65], 60);
+        let (dir_at, dir_h) = stub(3, 0, [93, 184, 216, 65], 60);
         let mut ups = Upstreams::new();
         ups.push(Pool::Direct, DnsServer::udp(dir_at));
         let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(150));
@@ -5817,8 +5827,8 @@ mod tests {
     /// where `is_system` servers are skipped — never the `system` pool.
     #[test]
     fn dns_direct_system_arms_system_only_inside_option_bits() {
-        let (sys_at, sys_h) = stub(2, 0, [93, 184, 216, 66], 60);
-        let (fb_at, fb_h) = stub(4, 0, [93, 184, 216, 67], 60);
+        let (sys_at, sys_h) = stub(1, 0, [93, 184, 216, 66], 60);
+        let (fb_at, fb_h) = stub(2, 0, [93, 184, 216, 67], 60);
         let mut ups = Upstreams::new();
         let mut sys = DnsServer::udp(sys_at);
         sys.is_system = true;
@@ -6767,9 +6777,13 @@ mod tests {
             },
         );
         // No wake window: the expired entry is just a merge candidate, and
-        // with no upstreams the resolve fails — the `+2` reprieve is
-        // stamped on the way out.
-        assert!(r.resolve("stale.test", &a_only(), 100).is_err());
+        // with no upstreams the resolve completes empty — the `+2` reprieve
+        // is stamped on the way out.
+        assert!(r
+            .resolve("stale.test", &a_only(), 100)
+            .expect("empty completion")
+            .preferred_ip(false)
+            .is_none());
         assert_eq!(r.context.get("stale.test").expect("entry").expire, 102);
         // `markLowPowerWake` opens the 60s window — the stale hit serves
         // past the reprieve expiry and no second reprieve lands.
@@ -6799,7 +6813,11 @@ mod tests {
         );
         r.mark_low_power_wake(100);
         assert_eq!(r.low_power_wake_until, 0);
-        assert!(r.resolve("stale.test", &a_only(), 100).is_err());
+        assert!(r
+            .resolve("stale.test", &a_only(), 100)
+            .expect("empty completion")
+            .preferred_ip(false)
+            .is_none());
     }
 
     /// The usable-family gate — an entry carrying no address at all (an
