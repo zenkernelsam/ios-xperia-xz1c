@@ -1068,7 +1068,7 @@ mod tests {
         });
         let io = TcpStream::connect(addr).unwrap();
         io.set_nonblocking(false).unwrap();
-        let sess = MuxSession::new(Box::new(crate::io_util::TcpStreamBox(io)), false).unwrap();
+        let sess = MuxSession::new(Box::new(crate::io_util::TcpStreamBox::new(io)), false).unwrap();
         let mut s1 = sess.open(vec![0, 80, 1, 10, 0, 0, 1], false).unwrap();
         let mut s2 = sess.open(vec![1, 187, 1, 10, 0, 0, 2], false).unwrap();
         s1.write_all(b"aa").unwrap();
@@ -1138,7 +1138,7 @@ mod tests {
             while s.read(&mut b).map(|n| n > 0).unwrap_or(false) {}
         });
         let io = TcpStream::connect(addr).unwrap();
-        let sess = MuxSession::new(Box::new(crate::io_util::TcpStreamBox(io)), false).unwrap();
+        let sess = MuxSession::new(Box::new(crate::io_util::TcpStreamBox::new(io)), false).unwrap();
         assert!(!sess.is_full());
         // `idleSince = 0` at init — a fresh session is never idle-eligible
         // (`shouldCleanupAfterIdleTimeout:` requires `idleSince > 0`).

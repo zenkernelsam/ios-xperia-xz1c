@@ -1827,7 +1827,7 @@ pub(crate) fn dial(
         .ok_or(io::ErrorKind::NotFound)?;
     let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
     if !srv.tls {
-        return Ok(Box::new(TcpStreamBox(tcp)));
+        return Ok(Box::new(TcpStreamBox::new(tcp)));
     }
     let no_sni = matches!(dl_sni, Some(s) if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("nosni"));
     let sni = if no_sni {

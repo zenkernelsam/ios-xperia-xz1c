@@ -2989,7 +2989,7 @@ mod tests {
     #[test]
     fn uot_recv_resyncs_past_garbage_bytes() {
         let mut u = SsUoT {
-            s: Box::new(crate::io_util::TcpStreamBox(connected_pair().0)),
+            s: Box::new(crate::io_util::TcpStreamBox::new(connected_pair().0)),
             v2: false,
             addr: Vec::new(),
             request_sent: false,
@@ -3021,7 +3021,7 @@ mod tests {
         drop(server);
         client.set_nonblocking(true).unwrap();
         let mut u = SsUoT {
-            s: Box::new(crate::io_util::TcpStreamBox(client)),
+            s: Box::new(crate::io_util::TcpStreamBox::new(client)),
             v2: false,
             addr: Vec::new(),
             request_sent: false,

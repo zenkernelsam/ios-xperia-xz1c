@@ -913,7 +913,7 @@ impl super::Backend for WsPluginBackend {
     fn dial(&self, _target: &str) -> io::Result<Box<dyn Stream>> {
         let tcp =
             crate::chain_proxy::connect_gated(self.dial.host(), self.dial.port(), self.exempt)?;
-        self.ws_leg(Box::new(crate::io_util::TcpStreamBox(tcp)))
+        self.ws_leg(Box::new(crate::io_util::TcpStreamBox::new(tcp)))
     }
 
     /// A chained transport under the WS leg — TLS terminates the node over
@@ -1154,7 +1154,7 @@ mod tests {
 
         let tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         let mut ws = WsStream::over(
-            Box::new(crate::io_util::TcpStreamBox(tcp)),
+            Box::new(crate::io_util::TcpStreamBox::new(tcp)),
             &Cfg {
                 host: "127.0.0.1".into(),
                 port,
@@ -1334,7 +1334,7 @@ mod tests {
         let b = WsPluginBackend::new(&srv, false);
         let tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         let mut io = b
-            .dial_over(Box::new(crate::io_util::TcpStreamBox(tcp)), "a:1")
+            .dial_over(Box::new(crate::io_util::TcpStreamBox::new(tcp)), "a:1")
             .expect("plugin ws handshake");
         io.write_all(b"probe").unwrap();
         io.flush().unwrap();

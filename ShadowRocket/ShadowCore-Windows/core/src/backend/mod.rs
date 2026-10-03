@@ -804,7 +804,7 @@ impl Server {
                 Ok(Box::new(crate::shadowtls::connect(tcp, &cfg)?))
             }
             Some(cfg) => Ok(Box::new(crate::tls::connect_over_resolved(
-                Box::new(crate::io_util::TcpStreamBox(tcp)),
+                Box::new(crate::io_util::TcpStreamBox::new(tcp)),
                 &cfg.peer,
                 &cfg.peer,
                 std::sync::Arc::new(crate::tls::public_roots()),
@@ -814,7 +814,7 @@ impl Server {
                 None,
                 None,
             )?)),
-            None => Ok(Box::new(crate::io_util::TcpStreamBox(tcp))),
+            None => Ok(Box::new(crate::io_util::TcpStreamBox::new(tcp))),
         }
     }
 }
@@ -3129,7 +3129,7 @@ impl Backend for TlsBackend {
         )?;
         let io: Box<dyn Stream> = match &self.stls {
             Some(cfg) => Box::new(crate::shadowtls::connect(tcp, cfg)?),
-            None => Box::new(crate::io_util::TcpStreamBox(tcp)),
+            None => Box::new(crate::io_util::TcpStreamBox::new(tcp)),
         };
         Ok(Box::new(self.session(io, &self.sni)?))
     }
@@ -3680,7 +3680,7 @@ mod tests {
             }
             fn dial(&self, _: &str) -> io::Result<Box<dyn Stream>> {
                 self.dialed.store(true, Ordering::Relaxed);
-                Ok(Box::new(crate::io_util::TcpStreamBox(
+                Ok(Box::new(crate::io_util::TcpStreamBox::new(
                     self.pipe.try_clone()?,
                 )))
             }
@@ -3790,7 +3790,7 @@ mod tests {
             }
             fn dial(&self, _: &str) -> io::Result<Box<dyn Stream>> {
                 let s = std::net::TcpStream::connect(self.laddr)?;
-                Ok(Box::new(crate::io_util::TcpStreamBox(s)))
+                Ok(Box::new(crate::io_util::TcpStreamBox::new(s)))
             }
             fn dial_udp(
                 &self,
@@ -4152,7 +4152,7 @@ pub(crate) mod chain_tests {
     #[test]
     fn datagram_backends_refuse_a_forwarded_transport() {
         let (echo_port, _e) = echo_peer();
-        let io: Box<dyn Stream> = Box::new(crate::io_util::TcpStreamBox(
+        let io: Box<dyn Stream> = Box::new(crate::io_util::TcpStreamBox::new(
             TcpStream::connect(("127.0.0.1", echo_port)).unwrap(),
         ));
         let mut h = node("Hysteria", 1);

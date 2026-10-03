@@ -50,7 +50,7 @@ pub fn connect(
     server_name: &str,
     roots: Arc<RootCertStore>,
 ) -> io::Result<TlsStream> {
-    connect_over(Box::new(TcpStreamBox(sock)), server_name, roots)
+    connect_over(Box::new(TcpStreamBox::new(sock)), server_name, roots)
 }
 
 /// `connect` over an already-open transport — `-[DLWTLSBackend]`'s shape:
@@ -80,7 +80,7 @@ pub fn connect_with(
     client: Option<ClientAuth>,
 ) -> io::Result<TlsStream> {
     connect_over_with(
-        Box::new(TcpStreamBox(sock)),
+        Box::new(TcpStreamBox::new(sock)),
         server_name,
         roots,
         alpn,
@@ -154,7 +154,7 @@ pub fn connect_resolved(
     client: Option<ClientAuth>,
 ) -> io::Result<TlsStream> {
     connect_over_resolved(
-        Box::new(TcpStreamBox(sock)),
+        Box::new(TcpStreamBox::new(sock)),
         peer,
         host,
         roots,
@@ -445,7 +445,7 @@ pub fn connect_config(
     server_name: &str,
     config: ClientConfig,
 ) -> io::Result<TlsStream> {
-    connect_config_over(Box::new(TcpStreamBox(sock)), server_name, config)
+    connect_config_over(Box::new(TcpStreamBox::new(sock)), server_name, config)
 }
 
 /// `connect_config` over an already-open transport.
@@ -1166,7 +1166,8 @@ mod tests {
             inner: Arc::new(Mutex::new(Session {
                 io: StreamOwned::new(
                     conn,
-                    Box::new(crate::io_util::TcpStreamBox(tcp)) as Box<dyn crate::io_util::Stream>,
+                    Box::new(crate::io_util::TcpStreamBox::new(tcp))
+                        as Box<dyn crate::io_util::Stream>,
                 ),
                 close_sent: false,
                 nonblocking: false,

@@ -887,7 +887,7 @@ impl H2MuxSession {
                 srv.client_auth(),
             )?)
         } else {
-            Box::new(TcpStreamBox(tcp))
+            Box::new(TcpStreamBox::new(tcp))
         };
         Self::attach(io, srv)
     }

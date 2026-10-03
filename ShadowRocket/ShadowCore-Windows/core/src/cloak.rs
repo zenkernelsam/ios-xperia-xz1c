@@ -1291,7 +1291,7 @@ pub fn connect(srv: &Server, cfg: &Cfg) -> io::Result<Arc<Session>> {
         .next()
         .ok_or_else(|| invalid(format!("{}:{} resolves to nothing", srv.host, srv.port)))?;
     let tcp = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(5))?;
-    let io: Box<dyn Stream> = Box::new(crate::io_util::TcpStreamBox(tcp));
+    let io: Box<dyn Stream> = Box::new(crate::io_util::TcpStreamBox::new(tcp));
     let io = if cfg.transport == Transport::Cdn {
         // `hasTLSLayer` — real TLS under the WS handshake (pinned public
         // roots like every other backend path).

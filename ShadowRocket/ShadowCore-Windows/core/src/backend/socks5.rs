@@ -542,7 +542,7 @@ impl Socks {
         // `plugin=shadow-tls` wraps the socket under the TLS stage.
         let io: Box<dyn Stream> = match &self.stls {
             Some(cfg) => Box::new(crate::shadowtls::connect(stream, cfg)?),
-            None => Box::new(TcpStreamBox(stream)),
+            None => Box::new(TcpStreamBox::new(stream)),
         };
         match &self.tls {
             Some((sni, auth, insecure, frag, pin)) => {

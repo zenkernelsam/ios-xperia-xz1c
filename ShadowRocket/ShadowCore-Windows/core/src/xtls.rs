@@ -658,6 +658,13 @@ impl crate::io_util::Stream for VisionStream {
     fn shutdown_write(&self) -> std::io::Result<()> {
         self.inner.shutdown_write()
     }
+
+    /// Whole-flow teardown must reach the socket, not stop at a FIN: the
+    /// default `kill` only forwarded `shutdown_write`, which left the
+    /// read side of a duplicated pump parked inside `inner` forever.
+    fn kill(&self) -> std::io::Result<()> {
+        self.inner.kill()
+    }
 }
 
 /// `arc4random_buf` stand-ins — the binary uses it for pad bytes and the
@@ -690,6 +697,28 @@ fn rand_fill(buf: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
+
+    /// `d0fc3f51` audit arm: `VisionStream::kill` must reach the inner
+    /// socket (whole-flow teardown), not default to `shutdown_write`'s
+    /// FIN — a sibling read parked on the `dup`'d half wakes.
+    #[test]
+    fn vision_stream_kill_reaches_the_inner_socket() {
+        use crate::io_util::{Stream, TcpStreamBox};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        let vs = VisionStream::new(Box::new(TcpStreamBox::new(client)), uuid());
+        let mut rd = vs.dup().unwrap();
+        let parked = std::thread::spawn(move || {
+            let mut b = [0u8; 16];
+            rd.read(&mut b)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        vs.kill().unwrap();
+        let r = parked.join().unwrap();
+        assert!(matches!(r, Ok(0) | Err(_)), "parked read still blocked");
+    }
 
     fn uuid() -> [u8; 16] {
         let mut u = [0u8; 16];

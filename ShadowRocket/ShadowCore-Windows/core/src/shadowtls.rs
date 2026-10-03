@@ -780,7 +780,7 @@ pub fn connect(
     use rustls::{ClientConfig, ClientConnection, StreamOwned};
     use std::sync::Arc;
 
-    let mut stls = ShadowTlsStream::new(TcpStreamBox(sock), cfg);
+    let mut stls = ShadowTlsStream::new(TcpStreamBox::new(sock), cfg);
     if cfg.peer.is_empty() {
         // `pluginTLSPeerWithAllowInsecure:` yields an empty peer only when
         // neither `peer` nor `host` was configured — shadow-tls cannot

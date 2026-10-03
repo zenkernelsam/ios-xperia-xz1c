@@ -4083,7 +4083,7 @@ mod tests {
         let ctx = ctx();
         let mut ls = LuaStream {
             inner: Mutex::new(Inner {
-                s: Box::new(TcpStreamBox(client)),
+                s: Box::new(TcpStreamBox::new(client)),
                 out: std::collections::VecDeque::new(),
                 fin: false,
             }),
@@ -4119,7 +4119,7 @@ mod tests {
         let (server, _) = listener.accept().unwrap();
         let mut ls = LuaStream {
             inner: Mutex::new(Inner {
-                s: Box::new(TcpStreamBox(client)),
+                s: Box::new(TcpStreamBox::new(client)),
                 out: std::collections::VecDeque::new(),
                 fin: false,
             }),
@@ -4149,7 +4149,7 @@ mod tests {
         let (server, _) = listener.accept().unwrap();
         let mut ls = LuaStream {
             inner: Mutex::new(Inner {
-                s: Box::new(TcpStreamBox(client)),
+                s: Box::new(TcpStreamBox::new(client)),
                 out: std::collections::VecDeque::new(),
                 fin: false,
             }),
@@ -4184,7 +4184,7 @@ mod tests {
         let (server, _) = listener.accept().unwrap();
         let mut ls = LuaStream {
             inner: Mutex::new(Inner {
-                s: Box::new(TcpStreamBox(client)),
+                s: Box::new(TcpStreamBox::new(client)),
                 out: std::collections::VecDeque::new(),
                 fin: false,
             }),

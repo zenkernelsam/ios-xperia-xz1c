@@ -723,7 +723,17 @@ impl Quic {
 /// socket until the stream moves; nonblocking mode reports `WouldBlock` so a
 /// poll relay can drive it.
 pub struct QuicStream {
-    inner: Arc<Mutex<StreamInner>>,
+    inner: Arc<Shared>,
+}
+
+/// Connection+stream state and the lock-free abort flag side by side. A
+/// blocking `read`/`write` holds the mutex for its entire pump-and-poll
+/// round, so `kill()` can never reach the connection through it — it must
+/// not try: `Mutex::lock` on a sibling-parked read is a deadlock, not a
+/// wakeup. The parked op watches `killed` between poll rounds instead.
+struct Shared {
+    killed: std::sync::atomic::AtomicBool,
+    m: Mutex<StreamInner>,
 }
 
 struct StreamInner {
@@ -752,12 +762,15 @@ impl QuicStream {
             .open_bidi()
             .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "quic: no bidi stream"))?;
         Ok(QuicStream {
-            inner: Arc::new(Mutex::new(StreamInner {
-                q,
-                id,
-                fin: false,
-                nb: false,
-            })),
+            inner: Arc::new(Shared {
+                killed: std::sync::atomic::AtomicBool::new(false),
+                m: Mutex::new(StreamInner {
+                    q,
+                    id,
+                    fin: false,
+                    nb: false,
+                }),
+            }),
         })
     }
 
@@ -776,22 +789,32 @@ impl QuicStream {
             .open_bidi()
             .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "quic: no bidi stream"))?;
         Ok(QuicStream {
-            inner: Arc::new(Mutex::new(StreamInner {
-                q,
-                id,
-                fin: false,
-                nb: false,
-            })),
+            inner: Arc::new(Shared {
+                killed: std::sync::atomic::AtomicBool::new(false),
+                m: Mutex::new(StreamInner {
+                    q,
+                    id,
+                    fin: false,
+                    nb: false,
+                }),
+            }),
         })
     }
 }
 
 /// One pump-and-op round; `nb == false` polls the socket and retries until the
 /// stream moves or the connection dies — the synchronous shape of
-/// `DLWQuicSocket`'s dispatch-source callback loop.
+/// `DLWQuicSocket`'s dispatch-source callback loop. `killed` is checked every
+/// round so `Stream::kill` wakes a parked op within one poll interval.
 macro_rules! quic_io {
-    ($s:expr, $nb:expr, $op:expr) => {{
+    ($s:expr, $nb:expr, $shared:expr, $op:expr) => {{
         loop {
+            if $shared.killed.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "quic: stream killed",
+                ));
+            }
             if let Some(reason) = $s.q.lost() {
                 // `doReadData` — `sslError` → the cert error, any other
                 // read_pkt failure → `ngtcp2_conn_read_pkt => %s`.
@@ -815,9 +838,9 @@ macro_rules! quic_io {
 
 impl Read for QuicStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut s = self.inner.lock().expect("quic stream");
+        let mut s = self.inner.m.lock().expect("quic stream");
         let (nb, id) = (s.nb, s.id);
-        quic_io!(s, nb, s.q.stream_read(id, buf))
+        quic_io!(s, nb, &self.inner, s.q.stream_read(id, buf))
     }
 }
 
@@ -826,7 +849,7 @@ impl Write for QuicStream {
         if buf.is_empty() {
             return Ok(0);
         }
-        let mut s = self.inner.lock().expect("quic stream");
+        let mut s = self.inner.m.lock().expect("quic stream");
         if s.fin {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -834,7 +857,7 @@ impl Write for QuicStream {
             ));
         }
         let (nb, id) = (s.nb, s.id);
-        quic_io!(s, nb, {
+        quic_io!(s, nb, &self.inner, {
             match s.q.stream_write(id, buf) {
                 // `doWriteData` — a `sendBytes` failure is
                 // `closeWithReason:@"quic socket write error => %s"`: the
@@ -857,7 +880,7 @@ impl Write for QuicStream {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.inner.lock().expect("quic stream").q.pump()
+        self.inner.m.lock().expect("quic stream").q.pump()
     }
 }
 
@@ -872,14 +895,32 @@ impl crate::io_util::Stream for QuicStream {
 
     /// `sendFinWithData`'s FIN-only form — `ngtcp2_conn_shutdown_stream`.
     fn shutdown_write(&self) -> io::Result<()> {
-        let mut s = self.inner.lock().expect("quic stream");
+        let mut s = self.inner.m.lock().expect("quic stream");
         s.fin = true;
         let id = s.id;
         s.q.stream_finish(id)
     }
 
+    /// `-[DLWQuicSocket closeSocket:]` at flow scope. The flag wakes any op
+    /// parked in `quic_io!` within one poll interval; the lock is only
+    /// *tried* for the wire-side RESET_STREAM + STOP_SENDING because a
+    /// sibling blocking read holds it for its whole round — waiting on it
+    /// would trade the wakeup for a deadlock.
+    fn kill(&self) -> io::Result<()> {
+        self.inner
+            .killed
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Ok(mut s) = self.inner.m.try_lock() {
+            s.fin = true;
+            let id = s.id;
+            let _ = s.q.stream_reset(id, 0);
+            let _ = s.q.stream_stop(id, 0);
+        }
+        Ok(())
+    }
+
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
-        self.inner.lock().expect("quic stream").nb = on;
+        self.inner.m.lock().expect("quic stream").nb = on;
         Ok(())
     }
 
@@ -888,11 +929,11 @@ impl crate::io_util::Stream for QuicStream {
     }
 
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
-        self.inner.lock().expect("quic stream").q.poll_socket()
+        self.inner.m.lock().expect("quic stream").q.poll_socket()
     }
 
     fn wants_write(&self) -> bool {
-        self.inner.lock().expect("quic stream").q.wants_write()
+        self.inner.m.lock().expect("quic stream").q.wants_write()
     }
 }
 
@@ -1142,6 +1183,49 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         assert_ne!(src_before.port(), src_after.port(), "same socket reused");
         // Nothing more lands on the old remote.
         assert!(before.recv_from(&mut buf).is_err());
+    }
+
+    /// `Stream::kill` is a real abort, not a FIN: a sibling parked in a
+    /// blocking `read` on the `dup`'d half wakes with ConnectionAborted
+    /// inside a bounded window. This is the `d0fc3f51` audit arm —
+    /// `closeSocket:` must terminate the whole flow, not ask the peer.
+    #[test]
+    fn kill_wakes_a_parked_sibling_read() {
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let remote = srv.local_addr().unwrap();
+        let t = std::thread::spawn(move || echo_server(srv));
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(pem_der(CA_PEM))).unwrap();
+        let mut cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(Arc::new(roots))
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"hq-29".to_vec()];
+        let s = QuicStream::new(remote, "quic.test", Arc::new(cfg), transport_config(5, ""))
+            .expect("connect");
+        let mut rd = s.dup().expect("dup");
+        let parked = std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            rd.read(&mut buf)
+        });
+        // Give the reader a moment to park inside the poll loop before the
+        // teardown lands; the flag itself is what must wake it.
+        std::thread::sleep(Duration::from_millis(200));
+        s.kill().expect("kill");
+        let done = parked.join().expect("reader thread");
+        match done {
+            Err(ref e) if e.kind() == io::ErrorKind::ConnectionAborted => {}
+            other => panic!("parked read did not abort: {other:?}"),
+        }
+        let mut s = s;
+        let mut buf = [0u8; 8];
+        match s.read(&mut buf) {
+            Err(ref e) if e.kind() == io::ErrorKind::ConnectionAborted => {}
+            other => panic!("post-kill read did not abort: {other:?}"),
+        }
+        // No CONNECTION_CLOSE is owed after an abort; the echo server exits
+        // on its own 30 s deadline, so joining would just tax the suite.
+        drop(t);
     }
 
     /// `set_nonblocking(true)` reports `WouldBlock` instead of parking on the

@@ -18,7 +18,7 @@ impl Backend for Direct {
         // chains when the chain proxy is armed. Remote reads carry -1:
         // no timeout (readRemoteData readDataWithTimeout:-1).
         let stream = crate::chain_proxy::connect_target(target)?;
-        Ok(Box::new(TcpStreamBox(stream)))
+        Ok(Box::new(TcpStreamBox::new(stream)))
     }
 
     /// A `direct` node emits no handshake — the forward hop's pipe is the

@@ -425,8 +425,108 @@ mod tests {
         w[w.len() / 2]
     }
 
-    /// One cell = warm-up + 3 timed runs. Prints raw + median lines in a
-    /// grep-able `B0` format for artifacts/w4-b0/ transcripts.
+    fn percentile(v: &[f64], p: f64) -> f64 {
+        let mut w = v.to_vec();
+        w.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let i = ((w.len() - 1) as f64 * p).ceil() as usize;
+        w[i.min(w.len() - 1)]
+    }
+
+    /// `B0J` lines are the machine-readable record — appended to
+    /// `artifacts/w4-b0/b0-<stamp>.jsonl` as well as printed, so a log
+    /// never stands alone as the only sample store.
+    fn jlog(v: serde_json::Value) {
+        let line = v.to_string();
+        println!("B0J {line}");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/w4-b0");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("b0-{}.jsonl", run_stamp()));
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    /// One run-stamp per test binary launch — every B0J line of a run
+    /// shares it so the jsonl is replayable as a unit.
+    fn run_stamp() -> &'static str {
+        static STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        STAMP.get_or_init(|| {
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            format!("{t}-{}", std::process::id())
+        })
+    }
+
+    /// Build identity for the record — the git HEAD the binary came from.
+    fn build_id() -> String {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let head = root.join(".git/HEAD");
+        if let Ok(h) = std::fs::read_to_string(&head) {
+            if let Some(r) = h.trim().strip_prefix("ref: ") {
+                if let Ok(c) = std::fs::read_to_string(root.join(".git").join(r)) {
+                    return c.trim().to_string();
+                }
+                // packed-refs fallback
+                if let Ok(pr) = std::fs::read_to_string(root.join(".git/packed-refs")) {
+                    for line in pr.lines() {
+                        if line.ends_with(r) {
+                            return line.split_whitespace().next().unwrap_or("?").into();
+                        }
+                    }
+                }
+            } else {
+                return h.trim().to_string();
+            }
+        }
+        "unknown".into()
+    }
+
+    const TIMED_RUNS: usize = 7;
+    /// A cell wedging must not hang the matrix — the watchdog returns the
+    /// cell as a failure and the run continues.
+    const CELL_DEADLINE: Duration = Duration::from_secs(240);
+
+    struct CellOut {
+        rates: Vec<f64>,
+        ttfbs: Vec<f64>,
+    }
+
+    /// The timed half of a cell: warm-up discarded, `TIMED_RUNS` recorded.
+    fn cell_body(
+        up: bool,
+        proxy: std::net::SocketAddr,
+        origin: std::net::SocketAddr,
+        conc: usize,
+        per_client: usize,
+        connect: fn(std::net::SocketAddr, std::net::SocketAddr) -> (TcpStream, Duration),
+    ) -> CellOut {
+        let mut out = CellOut {
+            rates: Vec::new(),
+            ttfbs: Vec::new(),
+        };
+        for run in 0..=TIMED_RUNS {
+            let (mbps, ttfb) = if up {
+                let (m, _) = upload_run(proxy, origin, conc, per_client, connect);
+                (m, 0.0)
+            } else {
+                download_run(proxy, origin, conc, per_client, connect)
+            };
+            if run > 0 {
+                out.rates.push(mbps);
+                out.ttfbs.push(ttfb);
+            }
+        }
+        out
+    }
+
+    /// One cell under its deadline: per-cell proc deltas, raw per-run
+    /// records, median/p95, status. A timeout is recorded, never silent.
     fn cell(
         label: &str,
         up: bool,
@@ -436,23 +536,49 @@ mod tests {
         per_client: usize,
         connect: fn(std::net::SocketAddr, std::net::SocketAddr) -> (TcpStream, Duration),
     ) {
-        let mut rates = Vec::new();
-        for run in 0..4 {
-            let (mbps, extra) = if up {
-                let (m, el) = upload_run(proxy, origin, conc, per_client, connect);
-                (m, format!("wall_s={:.3}", el.as_secs_f64()))
-            } else {
-                let (m, t) = download_run(proxy, origin, conc, per_client, connect);
-                (m, format!("ttfb_ms={:.2}", t))
-            };
-            if run == 0 {
-                println!("B0 {label} warmup {mbps:.1} MB/s {extra}");
-            } else {
-                println!("B0 {label} run{run} {mbps:.1} MB/s {extra}");
-                rates.push(mbps);
+        let st0 = proc_stats();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(cell_body(up, proxy, origin, conc, per_client, connect));
+        });
+        match rx.recv_timeout(CELL_DEADLINE) {
+            Ok(out) => {
+                let st1 = proc_stats();
+                for (i, (m, t)) in out.rates.iter().zip(out.ttfbs.iter()).enumerate() {
+                    jlog(serde_json::json!({
+                        "cell": label, "run": i + 1, "mbps": m,
+                        "ttfb_ms": t, "concurrency": conc,
+                        "dir": if up { "up" } else { "dn" },
+                    }));
+                    println!("B0 {label} run{} {:.1} MB/s ttfb_ms={t:.2}", i + 1, m);
+                }
+                let rec = serde_json::json!({
+                    "cell": label, "runs": out.rates, "median_mbps": median(&out.rates),
+                    "p95_mbps": percentile(&out.rates, 0.95),
+                    "concurrency": conc, "connections": conc,
+                    "cpu_ms": st1.cpu_ms - st0.cpu_ms, "ws_kib": st1.ws_kib,
+                    "peak_ws_kib": st1.peak_ws_kib,
+                    "handles_delta": st1.handles as i64 - st0.handles as i64,
+                    "status": "ok",
+                });
+                println!(
+                    "B0 {label} median {:.1} MB/s p95 {:.1} cpu_ms={:.0} ws_kib={} handles_d={}",
+                    rec["median_mbps"],
+                    rec["p95_mbps"],
+                    rec["cpu_ms"],
+                    st1.ws_kib,
+                    rec["handles_delta"]
+                );
+                jlog(rec);
+            }
+            Err(_) => {
+                println!("B0 {label} FAIL hard-timeout {CELL_DEADLINE:?}");
+                jlog(serde_json::json!({
+                    "cell": label, "status": "timeout",
+                    "deadline_s": CELL_DEADLINE.as_secs(), "concurrency": conc,
+                }));
             }
         }
-        println!("B0 {label} median {:.1} MB/s", median(&rates));
     }
 
     /// Direction × concurrency over one proxy/origin pair — the shared
@@ -483,13 +609,53 @@ mod tests {
         }
     }
 
+    /// The run header — fixed build identity + rig facts for the record.
+    fn run_header(suite: &str) {
+        jlog(serde_json::json!({
+            "kind": "run-header", "suite": suite,
+            "stamp": run_stamp(), "head": build_id(),
+            "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
+            "cpus": thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
+            "total_bytes_per_dir": TOTAL, "timed_runs": TIMED_RUNS,
+            "cell_deadline_s": CELL_DEADLINE.as_secs(),
+        }));
+    }
+
+    /// Same-window raw ceiling: the client dials the origin directly —
+    /// no proxy — so every protocol cell can be read against the loopback
+    /// floor on the same rig.
+    fn direct_connect(
+        _proxy: std::net::SocketAddr,
+        origin: std::net::SocketAddr,
+    ) -> (TcpStream, Duration) {
+        let t = Instant::now();
+        let s = TcpStream::connect(origin).unwrap();
+        (s, t.elapsed())
+    }
+
+    /// sing-box node arm — returns (proxy_addr, child) when the peer exe
+    /// exists; our backend dials it as the node, matching interop cells.
+    fn sb_node(json: &str) -> (u16, Option<crate::backend::interop_test::NodeProc>) {
+        let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..\\.tools\\peers\\sing-box-1.14.1-windows-amd64\\sing-box.exe");
+        if !exe.exists() {
+            return (0, None);
+        }
+        let (port, proc) = crate::backend::interop_test::sing_box_node(json);
+        (port, Some(proc))
+    }
+
     #[test]
     #[ignore]
     fn b0_loopback_socks5_matrix() {
+        run_header("socks5");
         let st0 = proc_stats();
         let (sink, _sink_bytes) = sink_origin();
+        // The raw loopback floor in the same process window — the column
+        // every proxied cell is compared against.
+        matrix("direct", sink, sink, &[1, 8], direct_connect);
         let proxy = spawn_proxy();
-        matrix("socks5", proxy, sink, &[1, 4, 16], socks5_connect);
+        matrix("socks5", proxy, sink, &[1, 8], socks5_connect);
         let st1 = proc_stats();
         println!(
             "B0 proc cpu_ms={:.0} ws_kib={} peak_ws_kib={} handles={}",
@@ -497,6 +663,17 @@ mod tests {
             st1.ws_kib,
             st1.peak_ws_kib,
             st1.handles
+        );
+        jlog(serde_json::json!({
+            "kind": "suite-end", "suite": "socks5",
+            "cpu_ms": st1.cpu_ms - st0.cpu_ms, "ws_kib": st1.ws_kib,
+            "peak_ws_kib": st1.peak_ws_kib, "handles": st1.handles,
+        }));
+        // PacketTunnel reference: the Mach-O cannot run on this host —
+        // the comparison column is recorded as unavailable, not blank.
+        println!("B0 packetunnel N/A (Mach-O reference cannot execute on Windows)");
+        jlog(
+            serde_json::json!({"kind": "reference", "target": "packetunnel", "status": "unavailable-macho"}),
         );
     }
 
@@ -506,13 +683,14 @@ mod tests {
     #[test]
     #[ignore]
     fn b0_loopback_http_matrix() {
+        run_header("http");
         let st0 = proc_stats();
         let (sink, _sink_bytes) = sink_origin();
         let proxy = spawn_proxy_with(
             Arc::new(crate::backend::direct::Direct),
             inbound::Mode::Http,
         );
-        matrix("http", proxy, sink, &[1, 16], http_connect);
+        matrix("http", proxy, sink, &[1, 8], http_connect);
         let st1 = proc_stats();
         println!(
             "B0 proc cpu_ms={:.0} ws_kib={} peak_ws_kib={} handles={}",
@@ -529,11 +707,15 @@ mod tests {
     #[test]
     #[ignore]
     fn b0_loopback_ss_matrix() {
+        run_header("ss");
         let st0 = proc_stats();
         let (sink, _sink_bytes) = sink_origin();
         for method in ["aes-256-gcm", "chacha20-ietf-poly1305"] {
             let Some((peer, mut child)) = spawn_ss_peer(method) else {
                 println!("B0 ss/{method} SKIP peer-missing");
+                jlog(
+                    serde_json::json!({"cell": format!("ss-{method}"), "status": "skip-peer-missing"}),
+                );
                 continue;
             };
             let srv = crate::backend::Server {
@@ -548,7 +730,7 @@ mod tests {
                 Ok(b) => {
                     let proxy = spawn_proxy_with(b.into(), inbound::Mode::Socks5);
                     let tag = format!("ss-{}", method.replace("-ietf-poly1305", ""));
-                    matrix(&tag, proxy, sink, &[1, 16], socks5_connect);
+                    matrix(&tag, proxy, sink, &[1, 8], socks5_connect);
                 }
                 Err(e) => println!("B0 ss/{method} SKIP backend-{e}"),
             }
@@ -585,13 +767,82 @@ mod tests {
                     Some((port, mut child)) => {
                         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
                         let tag = format!("{name}-{}", method.replace("-ietf-poly1305", ""));
-                        matrix(&tag, addr, sink, &[1, 16], socks5_connect);
+                        matrix(&tag, addr, sink, &[1, 8], socks5_connect);
                         let _ = child.kill();
                     }
                     None => println!("B0 {name}/{method} SKIP spawn-failed"),
                 }
             }
             let _ = peer_child.kill();
+        }
+    }
+
+    /// TLS arm — our Trojan backend through a sing-box trojan inbound, so
+    /// the cell prices real TLS + trojan framing, not a direct pipe.
+    /// The QUIC arm: hysteria2 (TCP streams over QUIC) through a sing-box
+    /// hy2 inbound. SKIP is recorded when the peer exe is absent — never
+    /// reported as a number.
+    #[test]
+    #[ignore]
+    fn b0_loopback_tls_quic_matrix() {
+        run_header("tls-quic");
+        let (sink, _sink_bytes) = sink_origin();
+        // Trojan + TLS
+        let (port, node) = sb_node(
+            r#"{"type":"trojan","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","password":"shadowcore-trojan"}],"tls":{"enabled":true,"certificate_path":"__CERT__","key_path":"__KEY__"}}"#,
+        );
+        match node {
+            Some(_node) => {
+                let srv = crate::backend::Server {
+                    kind: "Trojan".into(),
+                    host: "127.0.0.1".into(),
+                    port,
+                    password: "shadowcore-trojan".into(),
+                    tls: true,
+                    sni: "pkcs12-test".into(),
+                    allow_insecure: true,
+                    ..Default::default()
+                };
+                match crate::backend::trojan::new(&srv) {
+                    Ok(b) => {
+                        let proxy = spawn_proxy_with(b.into(), inbound::Mode::Socks5);
+                        matrix("trojan-tls", proxy, sink, &[1, 8], socks5_connect);
+                    }
+                    Err(e) => println!("B0 trojan SKIP backend-{e}"),
+                }
+            }
+            None => {
+                println!("B0 trojan SKIP peer-missing");
+                jlog(serde_json::json!({"cell": "trojan-tls", "status": "skip-peer-missing"}));
+            }
+        }
+        // Hysteria2 — TCP flows over a QUIC transport.
+        let (port, node) = sb_node(
+            r#"{"type":"hysteria2","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","password":"shadowcore-hy2"}],"tls":{"enabled":true,"certificate_path":"__CERT__","key_path":"__KEY__"}}"#,
+        );
+        match node {
+            Some(_node) => {
+                let srv = crate::backend::Server {
+                    kind: "Hysteria2".into(),
+                    host: "127.0.0.1".into(),
+                    port,
+                    password: "shadowcore-hy2".into(),
+                    sni: "pkcs12-test".into(),
+                    allow_insecure: true,
+                    ..Default::default()
+                };
+                match crate::backend::hysteria::new(&srv) {
+                    Ok(b) => {
+                        let proxy = spawn_proxy_with(b.into(), inbound::Mode::Socks5);
+                        matrix("hy2-quic", proxy, sink, &[1, 8], socks5_connect);
+                    }
+                    Err(e) => println!("B0 hy2 SKIP backend-{e}"),
+                }
+            }
+            None => {
+                println!("B0 hy2 SKIP peer-missing");
+                jlog(serde_json::json!({"cell": "hy2-quic", "status": "skip-peer-missing"}));
+            }
         }
     }
 }

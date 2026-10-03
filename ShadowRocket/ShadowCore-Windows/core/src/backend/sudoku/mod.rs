@@ -162,7 +162,7 @@ impl SudokuBackend {
                 Ok(Box::new(crate::shadowtls::connect(tcp, cfg)?))
             }
             Some(cfg) => Ok(Box::new(crate::tls::connect_over_resolved(
-                Box::new(TcpStreamBox(tcp)),
+                Box::new(TcpStreamBox::new(tcp)),
                 &cfg.peer,
                 &cfg.peer,
                 std::sync::Arc::new(crate::tls::public_roots()),
@@ -172,7 +172,7 @@ impl SudokuBackend {
                 None,
                 None,
             )?)),
-            None => Ok(Box::new(TcpStreamBox(tcp))),
+            None => Ok(Box::new(TcpStreamBox::new(tcp))),
         }
     }
 

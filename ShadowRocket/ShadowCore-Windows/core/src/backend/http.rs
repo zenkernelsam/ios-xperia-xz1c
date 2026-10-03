@@ -287,7 +287,7 @@ impl Http {
         let base: Box<dyn Stream> = match transport {
             Some(tcp) => match &self.stls {
                 Some(cfg) => Box::new(crate::shadowtls::connect(tcp, cfg)?),
-                None => Box::new(TcpStreamBox(tcp)),
+                None => Box::new(TcpStreamBox::new(tcp)),
             },
             None => return Err(io::Error::new(io::ErrorKind::InvalidInput, "no transport")),
         };

@@ -303,8 +303,8 @@ mod tests {
             .unwrap();
 
         pool.submit(
-            Box::new(TcpStreamBox(client_side)),
-            Box::new(TcpStreamBox(origin_side)),
+            Box::new(TcpStreamBox::new(client_side)),
+            Box::new(TcpStreamBox::new(origin_side)),
         )
         .unwrap();
         (client_far, origin_far)
@@ -412,15 +412,15 @@ mod tests {
             match &pool {
                 Some(p) => {
                     p.submit(
-                        Box::new(TcpStreamBox(client_side)),
-                        Box::new(TcpStreamBox(origin_side)),
+                        Box::new(TcpStreamBox::new(client_side)),
+                        Box::new(TcpStreamBox::new(origin_side)),
                     )
                     .unwrap();
                 }
                 None => relay_threads.push(thread::spawn(move || {
                     let _ = poll_pipe(
-                        Box::new(TcpStreamBox(client_side)),
-                        Box::new(TcpStreamBox(origin_side)),
+                        Box::new(TcpStreamBox::new(client_side)),
+                        Box::new(TcpStreamBox::new(origin_side)),
                     );
                 })),
             }

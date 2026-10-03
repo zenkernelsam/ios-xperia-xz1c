@@ -528,7 +528,7 @@ mod tests {
     #[test]
     fn udp_frame_parse_after_response() {
         let mut u = GostUdp {
-            tcp: Box::new(TcpStreamBox(sockpair().0)),
+            tcp: Box::new(TcpStreamBox::new(sockpair().0)),
             buf: Vec::new(),
             ready: false,
             out: VecDeque::new(),

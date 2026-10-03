@@ -2896,7 +2896,7 @@ mod tests {
             "dial-to"
         }
         fn dial(&self, _: &str) -> std::io::Result<Box<dyn Stream>> {
-            Ok(Box::new(TcpStreamBox(TcpStream::connect(self.0)?)))
+            Ok(Box::new(TcpStreamBox::new(TcpStream::connect(self.0)?)))
         }
     }
 
@@ -2923,7 +2923,7 @@ mod tests {
         }
         fn dial(&self, target: &str) -> std::io::Result<Box<dyn Stream>> {
             self.1.lock().unwrap().push(target.to_string());
-            Ok(Box::new(TcpStreamBox(TcpStream::connect(self.0)?)))
+            Ok(Box::new(TcpStreamBox::new(TcpStream::connect(self.0)?)))
         }
     }
 
@@ -4821,7 +4821,7 @@ mod tests {
                 .find(|(k, _)| k == target)
                 .map(|(_, a)| *a)
                 .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "unmapped"))?;
-            Ok(Box::new(TcpStreamBox(TcpStream::connect(addr)?)))
+            Ok(Box::new(TcpStreamBox::new(TcpStream::connect(addr)?)))
         }
     }
 
@@ -6838,5 +6838,138 @@ mod tests {
         assert!(s.contains("\r\n\r\nxyz"), "{s}");
         drop(c);
         h.join().unwrap().unwrap();
+    }
+
+    /// `ef6688c3` audit arm — the publish/clear race the `RespArmCell`
+    /// atomic hint exists for. A snapshot taken while `armed` reads false
+    /// must be `None`; one taken after `set(Some)` must return THAT arm,
+    /// never a torn or stale state. The toggling writer is a smoke check
+    /// that concurrent publish/clear never panics or wedges the lock.
+    #[test]
+    fn resp_arm_cell_publish_clear_is_coherent() {
+        let cell = std::sync::Arc::new(RespArmCell::new());
+        assert!(cell.armed_snapshot().is_none());
+        let arm = std::sync::Arc::new(RespArm {
+            actions: std::sync::Arc::new(Vec::new()),
+            needs_body: false,
+            enabled: std::sync::atomic::AtomicBool::new(true),
+        });
+        cell.set(Some(std::sync::Arc::clone(&arm)));
+        let snap = cell.armed_snapshot().expect("armed snapshot");
+        assert!(std::sync::Arc::ptr_eq(&snap, &arm));
+        cell.set(None);
+        assert!(cell.armed_snapshot().is_none());
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let cell = std::sync::Arc::clone(&cell);
+            let arm = std::sync::Arc::clone(&arm);
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    cell.set(Some(std::sync::Arc::clone(&arm)));
+                    cell.set(None);
+                }
+            })
+        };
+        for _ in 0..10_000 {
+            let _ = cell.armed_snapshot();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
+        cell.set(None);
+        assert!(cell.armed_snapshot().is_none());
+    }
+
+    /// `aae684de` audit arm — `RemoteGuard::drop` runs `kill()`, so a
+    /// `backendCloseSocket` wakes a pump parked in a blocking read on the
+    /// duplicated half (the two halves share one socket).
+    #[test]
+    fn remote_guard_drop_wakes_the_dupd_pump() {
+        let (remote, _peer) = pair();
+        let dup = remote.try_clone().unwrap();
+        let mut rd: Box<dyn Stream> = Box::new(TcpStreamBox::new(remote));
+        let parked = std::thread::spawn(move || {
+            let mut b = [0u8; 16];
+            rd.read(&mut b)
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        {
+            let _guard = RemoteGuard(Some(Box::new(TcpStreamBox::new(dup))));
+        }
+        // The guard's kill() shut the shared socket — the parked read on
+        // its sibling half returns (EOF or error), not a hang.
+        assert!(matches!(parked.join().unwrap(), Ok(0) | Err(_)));
+    }
+
+    /// `aae684de` audit arm — the epoch contract end to end: a pump whose
+    /// generation was superseded by `backendCloseSocket` must NOT FIN the
+    /// shared client when its remote dies; one still owning the epoch must.
+    #[test]
+    fn a_superseded_pump_cannot_fin_the_client() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        // Case 1: same epoch -> remote EOF FINs the client socket.
+        {
+            let (remote_sock, remote_peer) = pair();
+            let (client_sock, mut app) = pair();
+            drop(remote_peer);
+            let epoch = std::sync::Arc::new(AtomicU64::new(1));
+            let rd: Box<dyn Stream> = Box::new(TcpStreamBox::new(remote_sock));
+            // The pump gets a dup; the test keeps a handle like
+            // `pipeline_forward` keeps `conn` — otherwise the pump's drop
+            // closes the socket outright and a FIN cannot be told apart.
+            let _kept = client_sock.try_clone().unwrap();
+            let cl: Box<dyn Stream> = Box::new(TcpStreamBox::new(client_sock));
+            spawn_response_pump(
+                rd,
+                cl,
+                epoch,
+                1,
+                std::sync::Arc::new(AtomicU64::new(0)),
+                std::sync::Arc::new(AtomicBool::new(false)),
+                std::sync::Arc::new(AtomicBool::new(false)),
+                std::sync::Arc::new(std::sync::Mutex::new(crate::tcp_sniff::RespTracker::new())),
+                std::sync::Arc::new(RespArmCell::new()),
+            );
+            let mut b = [0u8; 4];
+            app.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            match app.read(&mut b) {
+                Ok(0) => {}
+                other => panic!("same-epoch remote EOF did not FIN the client: {other:?}"),
+            }
+        }
+        // Case 2: bumped epoch -> the same remote EOF must leave the client
+        // open; the app's read stays pending (timeout, not EOF).
+        {
+            let (remote_sock, remote_peer) = pair();
+            let (client_sock, mut app) = pair();
+            let epoch = std::sync::Arc::new(AtomicU64::new(1));
+            let rd: Box<dyn Stream> = Box::new(TcpStreamBox::new(remote_sock));
+            let _kept = client_sock.try_clone().unwrap();
+            let cl: Box<dyn Stream> = Box::new(TcpStreamBox::new(client_sock));
+            spawn_response_pump(
+                rd,
+                cl,
+                std::sync::Arc::clone(&epoch),
+                1,
+                std::sync::Arc::new(AtomicU64::new(0)),
+                std::sync::Arc::new(AtomicBool::new(false)),
+                std::sync::Arc::new(AtomicBool::new(false)),
+                std::sync::Arc::new(std::sync::Mutex::new(crate::tcp_sniff::RespTracker::new())),
+                std::sync::Arc::new(RespArmCell::new()),
+            );
+            epoch.fetch_add(1, Ordering::Relaxed);
+            drop(remote_peer);
+            std::thread::sleep(Duration::from_millis(100));
+            app.set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            let mut b = [0u8; 4];
+            match app.read(&mut b) {
+                Ok(0) => panic!("superseded pump FIN'd the client"),
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                other => panic!("unexpected client read result: {other:?}"),
+            }
+        }
     }
 }

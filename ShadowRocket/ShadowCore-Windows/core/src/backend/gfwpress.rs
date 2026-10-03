@@ -617,7 +617,7 @@ mod tests {
     fn reader(key: [u8; 24]) -> GfwRead {
         let (a, _b) = sockpair();
         GfwRead {
-            tcp: Box::new(TcpStreamBox(a)),
+            tcp: Box::new(TcpStreamBox::new(a)),
             key,
             dec_iv: [0u8; 16],
             st: St::Header,
@@ -649,7 +649,7 @@ mod tests {
         let iv = [7u8; 16];
         let (a, _b) = sockpair();
         let w = GfwWrite {
-            tcp: Box::new(TcpStreamBox(a)),
+            tcp: Box::new(TcpStreamBox::new(a)),
             key: k,
             iv,
             host: "example.com".into(),
@@ -679,7 +679,7 @@ mod tests {
         let iv = [3u8; 16];
         let (a, _b) = sockpair();
         let mut w = GfwWrite {
-            tcp: Box::new(TcpStreamBox(a)),
+            tcp: Box::new(TcpStreamBox::new(a)),
             key: k,
             iv,
             host: "example.com".into(),
@@ -701,7 +701,7 @@ mod tests {
         let k = key();
         let (a, _b) = sockpair();
         let mut w = GfwWrite {
-            tcp: Box::new(TcpStreamBox(a)),
+            tcp: Box::new(TcpStreamBox::new(a)),
             key: k,
             iv: [9u8; 16],
             host: "h".into(),

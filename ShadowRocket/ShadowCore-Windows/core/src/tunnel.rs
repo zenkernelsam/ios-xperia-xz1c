@@ -3436,7 +3436,7 @@ mod tests {
                 })?;
             let s = TcpStream::connect(("127.0.0.1", port))?;
             s.set_nodelay(true).ok();
-            Ok(Box::new(TcpStreamBox(s)))
+            Ok(Box::new(TcpStreamBox::new(s)))
         }
     }
 

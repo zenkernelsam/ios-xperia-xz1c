@@ -468,7 +468,7 @@ mod inbound_tests {
         );
         let (port, mut node_proc) = sing_box_node_with_outbound(inbound, &outbound);
         let c = connect_via_sing_box(port, origin);
-        let mut s = crate::io_util::TcpStreamBox(c);
+        let mut s = crate::io_util::TcpStreamBox::new(c);
         assert_echo(&mut s, b"SHADOWCORE-ORIGIN-OK", "sb-client/our-socks5");
         let _ = node_proc.kill();
     }
@@ -484,7 +484,7 @@ mod inbound_tests {
         );
         let (port, mut node_proc) = sing_box_node_with_outbound(inbound, &outbound);
         let c = connect_via_sing_box(port, origin);
-        let mut s = crate::io_util::TcpStreamBox(c);
+        let mut s = crate::io_util::TcpStreamBox::new(c);
         assert_echo(&mut s, b"SHADOWCORE-ORIGIN-OK", "sb-client/our-http");
         let _ = node_proc.kill();
     }
