@@ -1,5 +1,53 @@
 # Devin 交付状态
 
+## R059 — 真实 server Retry 反弹 + post-Retry 线级 key schedule
+
+R059 批准三套件包保护通用化,保留限制含"Retry 未覆盖"。本轮把真
+实的地址验证反弹引入 in-process 握手(commit `3760949f`):
+
+- `server_flight_case(suite, psuite, retry)` —— 首个 client Initial
+  不再直接 `sep.accept`,改走 `sep.retry(inc, out)` 产生真实
+  Retry Transmit 并喂回 client endpoint;client 按协议重发
+  Initial(新 DCID = Retry SCID + token),server 第二个
+  NewConnection 正常 accept。
+- `odcid_of` 修正 —— server initial secrets 取自 client **当前**
+  飞行(最后一个 client Initial)的 DCID:R059 之前用
+  client_dgrams[0] 的原始 DCID,post-Retry 实测确认重发 Initial
+  才是密钥输入,原始 DCID 仅绑定在 Retry token/完整性 tag 内。
+  非 Retry 路径最后一个 Initial 与首个同 DCID,零回归。
+- 测试断言(仅 retry 臂):
+  - server_dgrams 含真实 Retry 长包(ptype 3);
+  - client 重发 Initial 的 DCID == Retry 的 SCID(线级逐字节);
+  - `initial_crypto` 对重发 Initial 解密 → `tp_from_crypto` 解析
+    出与基线逐字节一致的 client TP —— post-Retry 新 DCID 的
+    Initial key schedule 在真实线上字节证明(R056 合成证据升级
+    为真实现象);
+  - server Initial 用新 DCID 解出 ServerHello、Handshake EE
+    解出 server TP(既有断言在 retry 臂同样跑)。
+- 测试规模:`retry ∈ {false, true} × 3 套件 = 6` 例,同一
+  `#[test]` 内循环。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_server_flight -- --nocapture  # 1 passed; 0 failed — EXIT=0(6 例内部循环)
+cargo test wire_                               # 26 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 36 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+                                               # 1623 passed; 0 failed; 191 ignored, 206.13s — EXIT=0
+```
+
+边界保留:短包头 1-RTT、key update、自然多片 server Initial、
+跨实现互操作仍未覆盖;Mach-O/性能等价 UNVERIFIED。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: PENDING
+candidate_fingerprint: PENDING
+feedback_seen: R059
+updated_at: 2026-10-04
+
 ## R058 — 包保护解码三套件通用化(AES-256/SHA-384 + ChaCha20)
 
 R058 批准 server 侧 Initial/Handshake 解密,保留"Handshake 解码器只
@@ -44,13 +92,6 @@ cargo test --release --bin shadowcore -- --test-threads=1
 
 边界保留:短包头 1-RTT、Retry、key update 仍不覆盖;server
 Initial 实测单片;Mach-O/PacketTunnel 性能等价 UNVERIFIED。
-
-status: READY_FOR_REVIEW
-iteration: W4-001
-candidate_head: b86070aa4697ec864de67ba84d39e29ba85fc55b
-candidate_fingerprint: 60bcf50d0111613e6822b3466cc1079bd46f1ec0476a36c653c62b850508a89c
-feedback_seen: R058
-updated_at: 2026-10-04
 
 ## R057 — server 侧线级证据:Initial+Handshake 解密与 server TP 提取
 
