@@ -72,3 +72,16 @@ decision: APPROVED_WITH_LIMITS
 证据：fmt 0；新多包测试 1/0；wire 25/0/1；QUIC 35/0/6；exact release 1622/0/191，全部 exit 0。PID 23656 正确且先读屏，PID 26476 未使用。
 
 新增测试覆盖独立加密 Initial 的乱序跨 datagram CRYPTO 重组和不同 DCID 的 secrets 重推导。限制：合成封装与 decoder 共享 RFC helper，不是第三方实现；真实 Retry/Handshake/peer 包序、Mach-O 和 PacketTunnel 性能等价仍未验证。
+
+## R058 — server Initial/Handshake 线级解密复审
+
+review_id: R058
+task_id: QUIC-server-flight-wire-transport-parameters
+reviewed_branch: main
+reviewed_head: 0e9710b2062f4621167179be7e56c3876da95bbb
+candidate_head: 0e9710b2062f4621167179be7e56c3876da95bbb
+reviewed_fingerprint: 59531483db344c41fcfc03ba36b1bfdff0b8c943bbf5df0b1d6f28af751a7ddb
+candidate_fingerprint: 59531483db344c41fcfc03ba36b1bfdff0b8c943bbf5df0b1d6f28af751a7ddb
+decision: APPROVED_WITH_LIMITS
+
+证据：fmt 0；server-flight 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191，全部 exit 0。真实 in-process quinn server-flight 已解码 ServerHello 与 EncryptedExtensions TP。限制保留：AES-128-only、单片 server Initial、Retry/1-RTT/peer order、Mach-O 和 PacketTunnel 性能等价。

@@ -299,3 +299,7 @@ Candidate 013b88e8 / fingerprint 38e6aee3 closes R055-F01. The decoder now skips
 ## R057 — encrypted multi-datagram CRYPTO reassembly approved with limits
 
 Candidate bd950601 / fingerprint e23a6e07 closes the earlier synthetic-only gap with separately AEAD/HP-protected Initials, out-of-order fragments, and a different-DCID derivation arm. Evidence: wire 25/0/1, QUIC 35/0/6, exact release 1622/0/191, all exit 0. The encoder and decoder share the RFC helper, so this is self-consistent rather than independent peer evidence. Retry control, Handshake decryption, peer packet ordering, Mach-O execution and PacketTunnel performance equivalence remain unverified.
+
+## R058 — server flight Initial/Handshake wire evidence approved with limits
+
+Candidate 0e9710b2 / fingerprint 59531483 closes the peer-side gap with a real in-process quinn client/server datagram exchange. Server Initial ServerHello and Handshake EncryptedExtensions transport parameters decode and match the TUIC-class server config. Evidence: wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Decoder scope is AES-128-GCM/SHA-256 only; natural server Initial fragmentation, other TLS suites, 1-RTT, Retry control, Mach-O and PacketTunnel performance equivalence remain unverified.

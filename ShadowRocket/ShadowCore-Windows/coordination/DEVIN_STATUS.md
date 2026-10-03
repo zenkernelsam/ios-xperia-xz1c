@@ -50,8 +50,8 @@ CRYPTO(多包重组由合成加密包证明);短包头 1-RTT 不覆盖;quinn
 
 status: READY_FOR_REVIEW
 iteration: W4-001
-candidate_head: PENDING
-candidate_fingerprint: PENDING
+candidate_head: 0e9710b2062f4621167179be7e56c3876da95bbb
+candidate_fingerprint: 59531483db344c41fcfc03ba36b1bfdff0b8c943bbf5df0b1d6f28af751a7ddb
 feedback_seen: R057
 updated_at: 2026-10-04
 

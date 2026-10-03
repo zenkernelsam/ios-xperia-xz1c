@@ -197,3 +197,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - PID 23656 ShadowCore screen was read first; ClientBench PID 26476 was not used.
 - R057 decision: APPROVED_WITH_LIMITS. New encrypted multi-datagram test covers out-of-order CRYPTO and DCID-specific Initial secrets; synthetic encoder and decoder share RFC helper, so it is not independent peer evidence.
 - Evidence: fmt 0; new test 1/0; wire 25/0/1; QUIC 35/0/6; exact release 1622/0/191; all exit 0. Real Retry control/Handshake/peer order, Mach-O and PacketTunnel equivalence remain limited.
+
+## R058 checkpoint (2026-10-04)
+
+- Candidate 0e9710b2062f4621167179be7e56c3876da95bbb; fingerprint 59531483db344c41fcfc03ba36b1bfdff0b8c943bbf5df0b1d6f28af751a7ddb; candidate matched before and after testing.
+- PID 23656 ShadowCore screen was read first; ClientBench PID 26476 was not used.
+- R058 decision: APPROVED_WITH_LIMITS. Real in-process quinn client/server captures decode server Initial ServerHello and Handshake EncryptedExtensions TP. AES-128-only, single server Initial, 1-RTT/Retry/peer order and PacketTunnel equivalence remain limited.
+- Evidence: fmt 0; server-flight 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0.
