@@ -2748,14 +2748,22 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             .connect(Instant::now(), ccfg, server_addr, "quic.test")
             .unwrap();
 
-        // Server endpoint — echo_server's config minus the socket.
+        // Server endpoint — echo_server's config minus the socket. The
+        // chain is inflated with repeated CA entries (~3.6KB of DER) so
+        // the Certificate handshake message can no longer fit inside a
+        // single packet: the server's Handshake-space CRYPTO stream must
+        // fragment across multiple packets and datagrams on the wire —
+        // the real multi-packet reassembly evidence. The insecure client
+        // never validates the chain.
+        let ca = CertificateDer::from(pem_der(CA_PEM));
+        let mut chain = vec![CertificateDer::from(pem_der(LEAF_PEM))];
+        for _ in 0..8 {
+            chain.push(ca.clone());
+        }
         let mut stls = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(
-                vec![
-                    CertificateDer::from(pem_der(LEAF_PEM)),
-                    CertificateDer::from(pem_der(CA_PEM)),
-                ],
+                chain,
                 PrivateKeyDer::try_from(pem_der(KEY_PEM)).expect("key"),
             )
             .expect("server tls");
@@ -3198,14 +3206,22 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         // Server Handshake crypto → EE → server transport parameters.
         let mut ifrags = Vec::new();
         let mut hfrags = Vec::new();
+        let mut hs_dgrams = 0u32;
         let hsk = hs_keys(&kl, psuite);
         for d in &server_dgrams {
+            let mut any_hs = false;
             for (t, off, data) in dgram_crypto(d, &odcid, true, hsk.as_ref()) {
                 match t {
                     0 => ifrags.push((off, data)),
-                    2 => hfrags.push((off, data)),
+                    2 => {
+                        any_hs = true;
+                        hfrags.push((off, data));
+                    }
                     _ => {}
                 }
+            }
+            if any_hs {
+                hs_dgrams += 1;
             }
         }
         let istream = reassemble(&ifrags);
@@ -3214,7 +3230,26 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             "no ServerHello: {istream:?}"
         );
 
+        // The inflated certificate chain forces the Handshake CRYPTO
+        // stream across multiple wire packets/datagrams: the stream must
+        // exceed a single packet's payload budget, fragments must come
+        // from ≥2 datagrams, and at least one must continue at a nonzero
+        // crypto-stream offset. `reassemble` then stitches the full EE +
+        // Certificate + CV + Fin sequence the TP parse depends on.
         let hstream = reassemble(&hfrags);
+        assert!(
+            hstream.len() > 1100,
+            "Handshake stream not fragmented on the wire: {}B",
+            hstream.len()
+        );
+        assert!(
+            hs_dgrams >= 2,
+            "Handshake CRYPTO came from a single datagram"
+        );
+        assert!(
+            hfrags.iter().any(|(o, _)| *o > 0),
+            "no continuation fragment — stream never spanned packets"
+        );
         let stp = ee_transport_params(&hstream).expect("server TP in EE");
         let d = format!("{stp:?}");
         // Server ran transport_config(5, "") — the TUIC class.
