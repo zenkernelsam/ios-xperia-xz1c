@@ -1,5 +1,54 @@
 # Devin 交付状态
 
+## R064 — 并发同时发起更新 + 严格丢包 ACK-gap 线级证明
+
+R064 批准三代交替更新与延迟投递 prev_crypto,保留"并发同时更
+新、严格丢包重传、key-discard 过期拒绝"。本轮关闭前两项并把
+prev_crypto 证据升级为 ACK 覆盖(commit `46d604bb`):
+
+- **并发同时发起** —— Stage-1 改为同一泵迭代内 server **与**
+  client 各自 `force_key_update()`:双向 gen-1 包在任一方看到对
+  端 flip 前已发出,RFC 9001 §6 允许的同时发起产生单一 gen-1
+  flip,线上**无** CONNECTION_CLOSE(`!saw_close` 断言覆盖)。
+  之后 client 发 1→2、server 发 2→3,gen-0..3 双向断言照旧全过。
+- **`ack_ranges` 解析器**(RFC 9000 §19.3)—— ACK 帧 → 闭区间
+  `(lo,hi)` 列表,largest/first_range/gap×len 逐段还原,checked
+  减法防下溢。
+- **prev_crypto 证据升级** —— 扣留的 gen-1 包在 gen-2 上线后补
+  投,新断言:其 pn 必须落在**真实 server ACK range 内**
+  (`held_acked`)—— 迟到包的 prev_crypto 解码真实喂进了
+  server 的 1-RTT pn 空间,不再只是"没关连接"。泵 break 条件加
+  `held_acked`,非时序碰巧。
+- **严格丢包 ACK-gap 证明** —— 第二个 client gen-1 包**永不投
+  递**(真丢包,非延迟);断言:`acked_past`(server ACK 覆盖
+  pn > dx —— 确实收到了更晚的包)**且** `!dropped_acked`(任何
+  server ACK range 都不含 dx)—— 丢包缺口在 wire 字节上永久可
+  见。泵内 `ping()` 诱发第二 gen-1 包保证丢包臂必然 arm。
+- 六例(3 套件 × Retry)全过,10.56s。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_server_flight -- --nocapture  # 1 passed; 0 failed — EXIT=0(6 例)
+cargo test wire_                               # 26 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 36 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+                                               # 1623 passed; 0 failed; 191 ignored, 251.31s — EXIT=0
+```
+
+边界保留:≥4 代;key-discard 过期**后**旧密钥**拒绝**路径(丢包
+断言证明"未收到→永不 ACK",非"收到但密钥已弃→静默丢弃");
+丢包仅覆盖 client→server 方向单包;跨实现 HP 语义;自然多片
+server Initial;Mach-O/性能等价 UNVERIFIED。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: 待 probe 填充
+candidate_fingerprint: 待 probe 填充
+feedback_seen: R064
+updated_at: 2026-10-04
+
 ## R063 — 三代更新链(交替发起)+ 跨代延迟投递 prev_crypto
 
 R063 批准两代双向更新链,保留"仅两代、并发更新、丢包下
@@ -36,13 +85,6 @@ cargo test --release --bin shadowcore -- --test-threads=1
 密钥**拒绝**路径未断言(延迟投递在保留窗口内,非过期后);严格
 丢包(更新包本身丢失重传)未覆盖 —— 本轮为乱序/延迟;跨实现
 HP 语义;自然多片 server Initial;Mach-O/性能等价 UNVERIFIED。
-
-status: READY_FOR_REVIEW
-iteration: W4-001
-candidate_head: 55ee8b5f47cc4f4737d966e55665146bb1412e81
-candidate_fingerprint: fc18f19d7bcb056fb2d030080ffa3dd916c81825b8d095853e03332a5c29afd8
-feedback_seen: R063
-updated_at: 2026-10-04
 
 ## R062 — 两代密钥更新链:远端发起 + 本地二次更新(gen 0→1→2)
 
