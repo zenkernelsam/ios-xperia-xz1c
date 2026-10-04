@@ -1,5 +1,58 @@
 # Devin 交付状态
 
+## R061 — QUIC 密钥更新线级解码(双向)+ client→server 1-RTT
+
+R061 批准 server 1-RTT 短包头/HANDSHAKE_DONE 解码,保留"key
+update 未验证、client→server 1-RTT 未断言"。本轮一包关闭两者
+(commit `623b1938`):
+
+- **`next_secret(secret, suite)`** —— RFC 9001 §6.1
+  `HKDF-Expand-Label(secret, "quic ku", "", Hash.length)`,按套件
+  选 SHA-256/SHA-384 PRF,输出长度=hash 长度(32/48)。
+- **`PacketKeys::rotated_next`** —— 关键 wire 实证发现:quinn-proto
+  `update_keys` 只 `mem::replace` `crypto.packet`(AEAD key+iv),
+  `crypto.header`(HP 密钥)**连接生命周期内不换代**。全暴力矩阵
+  (hp_gen × aead_gen × dcil × expected)证明 post-update 包 = gen-0
+  HP + gen-1 AEAD;`quic ku`/`traffic upd`/`quicv2 ku` 标签扫描亦
+  确认 `quic ku` 正确。
+- **泵循环** —— `done_on_wire`(某 server 1-RTT 明文走帧命中
+  0x1e HANDSHAKE_DONE)后置位才 `cconn.force_key_update() +
+  ping()`,一次 latch。时序红线:RFC 9001 §6 禁止握手确认前发起
+  更新 —— quinn 的 `is_established` 早于确认态,提前 kick 实测触发
+  server `CONNECTION_CLOSE 0x1e→err 0x0e KEY_UPDATE_ERROR`;迭代
+  重踢则触发二次更新(同错)。break = `done_on_wire && gen1_seen`
+  (某 client datagram 在 gen-1 旋转密钥下 AEAD 可开)。
+- **断言** —— client→server:`decode_1rtt` 先试 gen-0 再试旋转
+  gen-1,AEAD tag 仲裁代际归属(pn 跨更新连续不重置,单一
+  `cexpected` 滚动),`gen0>0 && gen1>0`;server→client:同法,
+  `decoded_sgen1>0` 覆盖 server 对侧换代。实测 post-update client
+  包明文为 PING+ACK(pn 1..4),server gen-1 包亦全部解开。
+- `server_scid_of` 抽出复用(client→server 1-RTT 的 DCID 长度 =
+  server Initial SCID 长度)。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_server_flight -- --nocapture  # 1 passed; 0 failed — EXIT=0(6 例,双向 gen-1 断言)
+cargo test wire_                               # 26 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 36 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+                                               # 1623 passed; 0 failed; 191 ignored, 238.93s — EXIT=0
+```
+
+边界保留:仅 quinn-proto 行为模型(HP 不换代是该实现实证,跨
+实现互操作未覆盖 —— 若对端按 RFC 全换代 HP 则需另行断言);单次
+更新(并发二次更新/确认路径未断言);自然多片 server Initial;
+Mach-O/性能等价 UNVERIFIED。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: 623b1938d4a0990c45d79e68ef013023140d5b1c
+candidate_fingerprint: <pending-probe>
+feedback_seen: R061
+updated_at: 2026-10-05
+
 ## R060 — 1-RTT 短包头解密到 HANDSHAKE_DONE + odcid 语义修正
 
 R060 批准 Retry 与 post-Retry key schedule,保留"短包头 1-RTT 未
@@ -46,13 +99,6 @@ cargo test --release --bin shadowcore -- --test-threads=1
 边界保留:key update、自然多片 server Initial、跨实现互操作、
 Mach-O/性能等价仍未覆盖;client 方向 1-RTT 未断言(密钥可得,
 解码路径相同)。
-
-status: READY_FOR_REVIEW
-iteration: W4-001
-candidate_head: 6b9c7af08b724f8882e92a9b6f827d2f3cd2e301
-candidate_fingerprint: 029740b91f497d44fb5218a9f4d825ec11e10b7ec5c87ac814bb0aab482ba131
-feedback_seen: R060
-updated_at: 2026-10-04
 
 ## R059 — 真实 server Retry 反弹 + post-Retry 线级 key schedule
 
