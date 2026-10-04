@@ -1,5 +1,61 @@
 # Devin 交付状态
 
+## R073 — 六代更新链 + 截断包号重建修复 + IDA 保真边界
+
+R073 批准 R071 的 gen-5 + 定时器臂(候选 `0a8a6ba7`,取代
+已失效的 R072)。本轮关闭机械代际项并给出首个 Mach-O
+行为证据(commit `8839dfd9`,+103/-72):
+
+- **Stage-6(s→c→s→c→s→c,client 第四次发起)** —— gen-5
+  双向上线后 `cconn.force_key_update()` + ping;`app6`
+  = 六次 `quic ku`;双向 `decode_1rtt` 各试 g0..g6,
+  `decoded_sgen6>0` 与 `gen6>0` 双向断言;break 门禁
+  升到 `srv_g6 && cli_g6`;全程无 CONNECTION_CLOSE。
+- **`decode_1rtt` 截断包号修复(本包真实 bug)** —— quinn
+  在高 pn 下只发 **1 字节包号**(实证:len=30、b0=53、
+  pn_len=1、trunc=205,真实 pn≈460+);`expected=0` 的
+  `reconstruct_pn` 只能得截断值 → nonce 错 → 全部
+  高 pn 包 AEAD 失败(伪影表现为"4800 包不可解")。
+  修复:围绕 primary 重建值试 ±1..3 个 `1<<(pn_len*8)`
+  窗距候选,**AEAD tag 自证**;各扫描点 `expected` 改传
+  `dgrams.len()` 估计(held_acked/done_on_wire/gen1_pn/
+  gen2_pn 全覆盖)。既有臂全保留:held/dropped/held_exp/
+  stale/ACK range/无 close。
+- **IDA 保真边界(PacketTunnel 行为证据)** ——
+  `ngtcp2_conn_initiate_key_update` 在二进制中**不存在**:
+  PacketTunnel 从不主动发起 key update,仅
+  `_ngtcp2_crypto_update_key_cb` 出现在全部 6 个 session
+  回调表(被动处理对端发起)。无 `SSL_set_early_data`/
+  `early_data_enabled` 调用:0-RTT 是 ngtcp2 库级能力但
+  **从未启用**;`GCDSSLSessionCache` 仅说明 TLS 层有
+  1-RTT resumption。**结论:Windows 的主动更新与
+  0-RTT 覆盖是对 PacketTunnel 的严格超集**,非等价要求。
+- **运维:gate70.ps1** —— 机器两次高负载重启后,编译/
+  测试统一经 `scripts/gate70.ps1`(jobs=14/20、
+  BelowNormal、test-threads 14)限载运行。
+
+**命令与真实退出码**(全部经 gate70 限载):
+
+```
+cargo test wire_server_flight    # 1 passed; 0 failed — GATE_EXIT=0(565.04s)
+cargo test wire_                 # 29 passed; 0 failed; 1 ignored — GATE_EXIT=0(411.31s)
+cargo test quic                  # 39 passed; 0 failed; 6 ignored — GATE_EXIT=0(467.37s)
+cargo fmt -- --check             # FMT_EXIT=0(fmt 应用后净)
+cargo test --release --bin shadowcore
+    # 1626 passed; 0 failed; 191 ignored — GATE_EXIT=0(40.73s 运行,编译 9m31s)
+```
+
+边界保留:≥7 代未覆盖;跨实现 HP 语义;跨进程 ticket
+持久化;跨实现 0-RTT 互操作;Mach-O/性能等价 UNVERIFIED
+(IDA 行为证据已开始,性能维度未启动)。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: 8839dfd9023ab381153f6a803495c968ad2ce3ac
+candidate_fingerprint: 65c297882726e9d711881349d0f75e5f136f497cf4f1a60f88a93fd3428c0d08
+feedback_seen: R073
+updated_at: 2026-10-04
+
 ## R071 — 五代更新链 + 同代 prev 槽 3×PTO 定时器精确过期
 
 R071 批准 stateless ticketer 闭环。本轮关闭两项(commit
@@ -44,13 +100,6 @@ cargo test --release --bin shadowcore -- --test-threads=1
 (rustls 策略禁止,结构性不可达);跨进程 ticket 持久化、
 跨实现 0-RTT 互操作未覆盖;≥6 代;跨实现 HP 语义;
 Mach-O/性能等价 UNVERIFIED。
-
-status: WORKING
-iteration: W4-001
-candidate_head: UNSET
-candidate_fingerprint: UNSET
-feedback_seen: R071
-updated_at: 2026-10-04
 
 ## R070 — stateless ticketer:0-RTT 跨实例重放被构造性关闭(RFC8446 §8.1)
 
