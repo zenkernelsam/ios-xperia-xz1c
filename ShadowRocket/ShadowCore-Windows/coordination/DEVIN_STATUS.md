@@ -1,5 +1,59 @@
 # Devin 交付状态
 
+## R069 — 0-RTT anti-replay 双臂 + 拒绝侧 server 流级静默
+
+R069 批准拒绝/丢弃/重写。本轮关闭两项(commit `c164e24b`):
+**server 对拒绝 early bytes 的流级响应** + **anti-replay 双向
+线级证据**。
+
+- **server 流级静默(拒绝臂)** —— conn-2 的
+  `SERVER_TRAFFIC_SECRET_0`(keylog 第 [1] 条)解出全部
+  server→client 1-RTT,`frame_types` 走查:sep2 从未拥有 early
+  密钥(ticket 不解),被弃 stream 在 server 侧从未存在 →
+  线上 **0 个 RESET_STREAM/STOP_SENDING/CONNECTION_CLOSE**。
+  `srv_1rtt>0` 保证扫描非空。
+- **anti-replay 臂 1(同 endpoint)** —— 把捕获的 0-RTT
+  datagram **原样重灌**给 sep:pn 已被消费 → endpoint 去重 →
+  server stream 重读**无任何新字节**;重灌后全部新生
+  server→client 1-RTT 解出,无 STREAM/RESET/STOP/CLOSE 帧。
+- **anti-replay 臂 2(新 endpoint、同 ticket 密钥)** ——
+  `sep_replay` 与 sep 共享 `Arc<QuicServerConfig>`;重灌全部
+  client flight:replay Initial **确实建起新 conn** 并发出
+  server flight —— 但 `has_0rtt()==false`,marker **零再交付**。
+  根因(rustls 源码层实证):默认 `ticketer=NeverProducesTickets`
+  → resumption 走**有状态** `ServerSessionMemoryCache`,其
+  `take()` 在首次 resumption 时 **remove 消费** → conn-2 的真实
+  resumption 已消费 → 重放 flight 只能全握手 → 无 early_secret →
+  0-RTT 包静默丢弃。本 stack 的 anti-replay 由 TLS 单次消费
+  session store 实现,非 pn 密码学边界。
+- 基建:`frame_types`(通用帧类型走查,复用 `frame_end`)。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_0rtt -- --nocapture            # 2 passed; 0 failed — EXIT=0
+cargo test wire_server_flight -- --nocapture   # 1 passed; 0 failed — EXIT=0(35.73s)
+cargo test wire_                               # 28 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 38 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+    # 1624 passed; 1 failed; 191 ignored, 247.78s — EXIT=101
+    # 唯一失败:snell_mux_concurrent_dials_never_double_attach
+    # (并发 timing 测试,与本包 quic.rs 无关);隔离复跑 1/0,0.02s,EXIT=0
+```
+
+边界保留:anti-replay 的"真 ticketer(无状态密钥)"反例臂
+未覆盖(默认配置实证为单次消费);跨进程 ticket 持久化、跨
+实现 0-RTT 互操作未覆盖;≥5 代;同代 prev 槽 3×PTO 精确边界;
+跨实现 HP 语义;Mach-O/性能等价 UNVERIFIED。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: c164e24bbee85ac246a802b6f86e1e3c844748b3
+candidate_fingerprint: fb1c4c1fa9228064669546eeb9de08c95eb821a769719960d54ec693a6d5a553
+feedback_seen: R069
+updated_at: 2026-10-04
+
 ## R068 — 0-RTT 拒绝路径:early 包仍线上可解 + 丢弃语义 + 应用重写送达
 
 R068 批准真实 0-RTT early data 解密与接受交付。本轮关闭其
@@ -46,13 +100,6 @@ cargo test --release --bin shadowcore -- --test-threads=1
 0-RTT 互操作未覆盖;拒绝后 server 侧是否对 early bytes 发
 STREAM 级响应未断言;≥5 代;同代 prev 槽 3×PTO 精确边界;
 跨实现 HP 语义;Mach-O/性能等价 UNVERIFIED。
-
-status: WORKING
-iteration: W4-001
-candidate_head: UNSET
-candidate_fingerprint: UNSET
-feedback_seen: R068
-updated_at: 2026-10-04
 
 ## R067 — 真实 0-RTT early data:线上解密 + 接受后端到端交付
 
