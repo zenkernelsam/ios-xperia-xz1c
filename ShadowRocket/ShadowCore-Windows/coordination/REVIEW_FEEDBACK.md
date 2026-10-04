@@ -283,3 +283,16 @@ candidate_fingerprint: 5f8f87b2ec489aaf3484163a5a068acc44483caa84094b2dbed61b04c
 decision: APPROVED_WITH_LIMITS
 
 旧 R072 因候选替换不落账；当前候选定向证据：stateless 1/0、0-RTT 3/0、wire 30/0/1、QUIC 39/0/6、release 1626/0/191，全部 exit 0。
+
+## R074 — stateless Ticketer anti-replay（当前候选正式复审）
+
+review_id: R074
+task_id: QUIC-stateless-ticket-0rtt-antireplay
+reviewed_branch: main
+reviewed_head: 316c94d37e07d84af6c630bfd22baa5246d0ea1e
+candidate_head: 0a8a6ba79a7bd61e3887f9437fcbb76126ba3a0f
+reviewed_fingerprint: 5f8f87b2ec489aaf3484163a5a068acc44483caa84094b2dbed61b04c2e71325
+candidate_fingerprint: 5f8f87b2ec489aaf3484163a5a068acc44483caa84094b2dbed61b04c2e71325
+decision: APPROVED_WITH_LIMITS
+
+证据：stateless 1/0；0-RTT 3/0；wire 30/0/1；QUIC 39/0/6；release 1626/0/191；全部 exit 0。当前指纹匹配，旧候选结论不复用。

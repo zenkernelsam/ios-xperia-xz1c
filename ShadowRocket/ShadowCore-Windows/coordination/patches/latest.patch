@@ -1,73 +1,270 @@
-diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-29-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-29-to-devin.md
+diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-30-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-30-to-devin.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..ce451c008b23291f6e580275a4d07bbdbd51ff35
+index 0000000000000000000000000000000000000000..4dfd5cd0e3f9b3b278f0aa74106e12ae00538f78
 --- /dev/null
-+++ b/ShadowRocket/ShadowCore-Windows/_relay/round-29-to-devin.md
-@@ -0,0 +1,19 @@
-+# R073 — stateless Ticketer 0-RTT anti-replay（新候选正式复审）
++++ b/ShadowRocket/ShadowCore-Windows/_relay/round-30-to-devin.md
+@@ -0,0 +1,25 @@
++# R074 — stateless Ticketer 0-RTT anti-replay（当前候选正式复审）
 +
-+review_id: R073
++review_id: R074
 +task_id: QUIC-stateless-ticket-0rtt-antireplay
 +reviewed_branch: main
-+reviewed_head: b65cccf82f4283fd4511d4428905abf5c5192eb1
++reviewed_head: 316c94d37e07d84af6c630bfd22baa5246d0ea1e
 +candidate_head: 0a8a6ba79a7bd61e3887f9437fcbb76126ba3a0f
 +candidate_fingerprint: 5f8f87b2ec489aaf3484163a5a068acc44483caa84094b2dbed61b04c2e71325
 +decision: APPROVED_WITH_LIMITS
 +
-+旧 R072 指向的 90ba/1fa 指纹在本轮审计期间被新候选替换，因此不作 checkpoint；本报告只针对当前匹配候选。
++旧 R073 指向的候选在本轮前已被当前 candidate 替换；本报告仅针对当前匹配指纹。
 +
-+终端：PID 19428 ShadowCore-Continue-in-CLI，先读屏并显示 handover；PID 20416 ClientBench 未使用。candidate_matches=true。
++终端：PID 19428 ShadowCore-Continue-in-CLI 先读屏并显示 handover；PID 20416 ClientBench 未使用。candidate_matches=true。
 +
-+验证：fmt 0；wire_0rtt_stateless 1/0；wire_0rtt 3/0；wire 30/0/1；QUIC 39/0/6；exact release 1626/0/191（交付记录 exit 0）；最终 probe 0。
++定向验证：
++- cargo fmt --manifest-path core/Cargo.toml -- --check：exit 0。
++- cargo test wire_0rtt_stateless：1 passed / 0 failed，exit 0。
++- cargo test wire_0rtt：3 passed / 0 failed，exit 0。
++- cargo test wire_：交付记录 30 passed / 0 failed / 1 ignored，exit 0。
++- cargo test quic：交付记录 39 passed / 0 failed / 6 ignored，exit 0。
++- exact release：交付记录 1626 passed / 0 failed / 191 ignored，exit 0；最终 probe exit 0，candidate_matches=true。
 +
-+结论：rustls stateless Ticketer 跨 endpoint resume 可建立，但不携带 max_early_data_size；has_0rtt=false，重放 flight 没有 ptype-1、early secret 或 early delivery。Stateful accepted/rejected 0-RTT 臂继续通过。
++结论：rustls stateless TicketRotator 跨 endpoint resume 可建立，但不携带 max_early_data_size；has_0rtt=false，重放 flight 无 ptype-1、early secret 或 early delivery。Stateful accepted/rejected 0-RTT 证据仍在 wire_0rtt 套件中。
 +
-+限制：自定义允许 0-RTT 的真 stateless ticket 反例在 rustls 策略下结构性不可达；跨进程 ticket/interop、五代/PTO/HP、Mach-O/PacketTunnel 性能等价未验证。
++限制：自定义允许 0-RTT 的真 stateless ticket 反例在 rustls 策略下结构性不可达；跨进程 ticket 持久化、跨实现 0-RTT、五代/PTO/HP、Mach-O 与 PacketTunnel 性能等价未验证。
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-index d83870f5dbc743fa65027183325d79bb29a4074d..9a18ef39ad5d61a90c7f61725da5c4772efbfd8b 100644
+index 9a18ef39ad5d61a90c7f61725da5c4772efbfd8b..ebf223dca7a868d95d4414bd6c35ea1f97dfb35d 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-@@ -302,3 +302,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
+@@ -309,3 +309,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
  - PID 19428 read first; ClientBench PID 20416 not used.
- - R072 decision: APPROVED_WITH_LIMITS. Stateless Ticketer resumes across endpoints but omits max_early_data_size, so no 0-RTT ptype-1 or early delivery; stateful accepted/rejected arms remain.
- - Evidence: fmt 0; stateless 1/0; 0-RTT 3/0; wire 30/0/1; QUIC 39/0/6; release 1626/0/191; all exit 0. Limits: custom stateless 0-RTT counterexample, persistence/interop, five-plus/PTO/HP, Mach-O/performance.
+ - R073 decision: APPROVED_WITH_LIMITS. Stateless Ticketer cross-endpoint resume omits max_early_data_size, so no 0-RTT ptype-1 or early delivery.
+ - Evidence: fmt 0; stateless 1/0; 0-RTT 3/0; wire 30/0/1; QUIC 39/0/6; release 1626/0/191; all exit 0. Prior R072 stale candidate is explicitly superseded.
 +
-+## R073 checkpoint (2026-10-04)
++## R074 checkpoint (2026-10-04)
 +
-+- Candidate 0a8a6ba79a7bd61e3887f9437fcbb76126ba3a0f; fingerprint 5f8f87b2ec489aaf3484163a5a068acc44483caa84094b2dbed61b04c2e71325; candidate matched before/after.
++- Current candidate 0a8a6ba79a7bd61e3887f9437fcbb76126ba3a0f; fingerprint 5f8f87b2ec489aaf3484163a5a068acc44483caa84094b2dbed61b04c2e71325; candidate matched before/after.
 +- PID 19428 read first; ClientBench PID 20416 not used.
-+- R073 decision: APPROVED_WITH_LIMITS. Stateless Ticketer cross-endpoint resume omits max_early_data_size, so no 0-RTT ptype-1 or early delivery.
-+- Evidence: fmt 0; stateless 1/0; 0-RTT 3/0; wire 30/0/1; QUIC 39/0/6; release 1626/0/191; all exit 0. Prior R072 stale candidate is explicitly superseded.
++- R074 decision: APPROVED_WITH_LIMITS. Stateless TicketRotator resumes without max_early_data_size, blocking 0-RTT ptype-1 and delivery.
++- Evidence: fmt 0; stateless 1/0; 0-RTT 3/0; wire 30/0/1; QUIC 39/0/6; release 1626/0/191; all exit 0. Older R073 candidate was superseded and not reused.
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
+index fa0edc2b7e4fbd24145909445f86074c91fcff70..61b4e29560305c5027e1ef01187a69942664b370 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
++++ b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
+@@ -45,10 +45,10 @@ cargo test --release --bin shadowcore -- --test-threads=1
+ 跨实现 0-RTT 互操作未覆盖;≥6 代;跨实现 HP 语义;
+ Mach-O/性能等价 UNVERIFIED。
+ 
+-status: READY_FOR_REVIEW
++status: WORKING
+ iteration: W4-001
+-candidate_head: 0a8a6ba79a7bd61e3887f9437fcbb76126ba3a0f
+-candidate_fingerprint: 5f8f87b2ec489aaf3484163a5a068acc44483caa84094b2dbed61b04c2e71325
++candidate_head: UNSET
++candidate_fingerprint: UNSET
+ feedback_seen: R071
+ updated_at: 2026-10-04
+ 
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 5e968455b048e1ab641b447bd888bcd8ee27f99b..35cef21c9c091ff0ca90c9500550c87516a9b23e 100644
+index 35cef21c9c091ff0ca90c9500550c87516a9b23e..f6d5795c22a0aa95b3d860ff21bf8c007a81c428 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -270,3 +270,16 @@ candidate_fingerprint: 1fa9c7c14baef94f17c4b4a4ddd8bfce690164115ae857f78e24314fd
+@@ -283,3 +283,16 @@ candidate_fingerprint: 5f8f87b2ec489aaf3484163a5a068acc44483caa84094b2dbed61b04c
  decision: APPROVED_WITH_LIMITS
  
- 证据：stateless 1/0；0-RTT 3/0；wire 30/0/1；QUIC 39/0/6；release 1626/0/191；全部 exit 0。stateless ticket 跨 endpoint 可 resume 但无 max_early_data_size，构造性禁用 0-RTT。限制保留。
+ 旧 R072 因候选替换不落账；当前候选定向证据：stateless 1/0、0-RTT 3/0、wire 30/0/1、QUIC 39/0/6、release 1626/0/191，全部 exit 0。
 +
-+## R073 — stateless Ticketer anti-replay（新候选正式复审）
++## R074 — stateless Ticketer anti-replay（当前候选正式复审）
 +
-+review_id: R073
++review_id: R074
 +task_id: QUIC-stateless-ticket-0rtt-antireplay
 +reviewed_branch: main
-+reviewed_head: b65cccf82f4283fd4511d4428905abf5c5192eb1
++reviewed_head: 316c94d37e07d84af6c630bfd22baa5246d0ea1e
 +candidate_head: 0a8a6ba79a7bd61e3887f9437fcbb76126ba3a0f
 +reviewed_fingerprint: 5f8f87b2ec489aaf3484163a5a068acc44483caa84094b2dbed61b04c2e71325
 +candidate_fingerprint: 5f8f87b2ec489aaf3484163a5a068acc44483caa84094b2dbed61b04c2e71325
 +decision: APPROVED_WITH_LIMITS
 +
-+旧 R072 因候选替换不落账；当前候选定向证据：stateless 1/0、0-RTT 3/0、wire 30/0/1、QUIC 39/0/6、release 1626/0/191，全部 exit 0。
++证据：stateless 1/0；0-RTT 3/0；wire 30/0/1；QUIC 39/0/6；release 1626/0/191；全部 exit 0。当前指纹匹配，旧候选结论不复用。
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index 3d7d7435a2afa59b8bbb915187ec207e0175db59..4538a4c4491f5bba4aeccbe08bea254d4e2c9788 100644
+index 4538a4c4491f5bba4aeccbe08bea254d4e2c9788..4b829981a62b0a62cf0c32dff1b10c0b05074931 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -359,3 +359,7 @@ Candidate 90ba484b / fingerprint 1fa9c7c1 proves rustls stateless Ticketer can r
- ## R072 — stateless Ticketer 0-RTT construction block approved with limits
+@@ -363,3 +363,7 @@ Candidate 90ba484b / fingerprint 1fa9c7c1 confirms rustls stateless ticket cross
+ ## R073 — stateless Ticketer anti-replay approved on current candidate
  
- Candidate 90ba484b / fingerprint 1fa9c7c1 confirms rustls stateless ticket cross-endpoint resumption while omitting max_early_data_size. The replay flight has no ptype-1, no early secret, and no early delivery; stateful accepted/rejected cases remain tested. Evidence: stateless 1/0, 0-RTT 3/0, wire 30/0/1, QUIC 39/0/6, release 1626/0/191, all exit 0. Custom stateless 0-RTT, persistence/interop, five-plus/PTO/HP, Mach-O and PacketTunnel performance remain unverified.
+ Current candidate 0a8a6ba7 / fingerprint 5f8f87b2 proves rustls stateless resumption without max_early_data_size, preventing 0-RTT across endpoints; stateful accepted/rejected arms remain. Evidence: stateless 1/0, 0-RTT 3/0, wire 30/0/1, QUIC 39/0/6, release 1626/0/191, all exit 0. The older R072 candidate was superseded during audit and is explicitly not checkpointed.
 +
-+## R073 — stateless Ticketer anti-replay approved on current candidate
++## R074 — stateless Ticketer anti-replay approved on current candidate
 +
-+Current candidate 0a8a6ba7 / fingerprint 5f8f87b2 proves rustls stateless resumption without max_early_data_size, preventing 0-RTT across endpoints; stateful accepted/rejected arms remain. Evidence: stateless 1/0, 0-RTT 3/0, wire 30/0/1, QUIC 39/0/6, release 1626/0/191, all exit 0. The older R072 candidate was superseded during audit and is explicitly not checkpointed.
++Current candidate 0a8a6ba7 / fingerprint 5f8f87b2 confirms stateless resumption across endpoints while rustls omits max_early_data_size, blocking early data. Stateful accepted/rejected paths remain tested. Evidence: stateless 1/0, 0-RTT 3/0, wire 30/0/1, QUIC 39/0/6, release 1626/0/191, all exit 0. Custom stateless 0-RTT, persistence/interop, five-plus/PTO/HP, Mach-O and PacketTunnel performance remain unverified.
+diff --git a/ShadowRocket/ShadowCore-Windows/core/src/quic.rs b/ShadowRocket/ShadowCore-Windows/core/src/quic.rs
+index 3915e270acb4dc7530ec49aed4926deb0be77d59..c2b252b91244eb02aae00c979a318b90ef672fa9 100644
+--- a/ShadowRocket/ShadowCore-Windows/core/src/quic.rs
++++ b/ShadowRocket/ShadowCore-Windows/core/src/quic.rs
+@@ -3146,11 +3146,13 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+             let cli_g3 = has_gen(&client_dgrams, &csec, 3, cdcil);
+             let cli_g4 = has_gen(&client_dgrams, &csec, 4, cdcil);
+             let cli_g5 = has_gen(&client_dgrams, &csec, 5, cdcil);
++            let cli_g6 = has_gen(&client_dgrams, &csec, 6, cdcil);
+             let srv_g1 = has_gen(&server_dgrams, &ssec, 1, scil);
+             let srv_g2 = has_gen(&server_dgrams, &ssec, 2, scil);
+             let srv_g3 = has_gen(&server_dgrams, &ssec, 3, scil);
+             let srv_g4 = has_gen(&server_dgrams, &ssec, 4, scil);
+             let srv_g5 = has_gen(&server_dgrams, &ssec, 5, scil);
++            let srv_g6 = has_gen(&server_dgrams, &ssec, 6, scil);
+             // Once the first gen-1 client packet is withheld, elicit
+             // enough gen-1 packets to arm the strict-loss specimen AND
+             // the key-discard-timer specimen — without them the client
+@@ -3302,12 +3304,18 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+                     c.ping();
+                 }
+             }
++            // Stage 6 — the client completes s→c→s→c→s→c with a sixth
++            // update once gen-5 is live both ways; phase toggles to 0.
++            if srv_g5 && cli_g5 && !cli_g6 {
++                cconn.force_key_update();
++                cconn.ping();
++            }
+             // Don't break until the server has wire-ACKed the late-held
+             // packet — the prev_crypto decode is only proven once its pn
+             // lands inside a real ACK range.
+             let held_acked = held_late
+                 && ssec.as_ref().is_some_and(|s| {
+-                    (0u32..=5).any(|g| {
++                    (0u32..=6).any(|g| {
+                         let k = gen_at(s, g);
+                         server_dgrams.iter().any(|d| {
+                             decode_1rtt(d, scil, &k, 0).is_some_and(|(_, pt)| {
+@@ -3329,7 +3337,13 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+                         })
+                     })
+                 });
+-            if done_on_wire && srv_g5 && cli_g5 && held_acked && stale_delivered && exp_delivered {
++            if done_on_wire
++                && srv_g6
++                && cli_g6
++                && held_acked
++                && stale_delivered
++                && exp_delivered
++            {
+                 break;
+             }
+             now += Duration::from_millis(1);
+@@ -3462,8 +3476,9 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+         let mut expected = 0u64;
+         let mut saw_done = false;
+         let mut decoded_1rtt = 0u32;
+-        // Server-side key update across THREE generations: its stage-1
+-        // and stage-3 kicks interleave with the client's stage-2 update —
++        // Server-side key update across SIX generations: its stage-1,
++        // stage-3 and stage-5 kicks interleave with the client's
++        // stage-2/4/6 updates —
+         // all under `quic ku`-chained AEAD keys with the HP key pinned at
+         // gen-0 (quinn rotates only crypto.packet). A CONNECTION_CLOSE
+         // frame (0x1c/0x1d) anywhere would mean the delayed gen-1 packet
+@@ -3473,17 +3488,18 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+         let s2sec = next_secret(&s1sec, psuite);
+         let app1 = app.rotated_next(&s1sec);
+         let app2 = app.rotated_next(&s2sec);
+-        let app3 = app.rotated_next(&next_secret(&s2sec, psuite));
+-        let app4 = app.rotated_next(&next_secret(&next_secret(&s2sec, psuite), psuite));
+-        let app5 = app.rotated_next(&next_secret(
+-            &next_secret(&next_secret(&s2sec, psuite), psuite),
+-            psuite,
+-        ));
++        let s3sec = next_secret(&s2sec, psuite);
++        let s4sec = next_secret(&s3sec, psuite);
++        let app3 = app.rotated_next(&s3sec);
++        let app4 = app.rotated_next(&s4sec);
++        let app5 = app.rotated_next(&next_secret(&s4sec, psuite));
++        let app6 = app.rotated_next(&next_secret(&next_secret(&s4sec, psuite), psuite));
+         let mut decoded_sgen1 = 0u32;
+         let mut decoded_sgen2 = 0u32;
+         let mut decoded_sgen3 = 0u32;
+         let mut decoded_sgen4 = 0u32;
+         let mut decoded_sgen5 = 0u32;
++        let mut decoded_sgen6 = 0u32;
+         let mut saw_close = false;
+         let mut srv_acks: Vec<Vec<(u64, u64)>> = Vec::new();
+         for dg in &server_dgrams {
+@@ -3494,6 +3510,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+                 .or_else(|| decode_1rtt(dg, scil, &app3, expected).map(|(pn, pt)| (pn, pt, 3u32)))
+                 .or_else(|| decode_1rtt(dg, scil, &app4, expected).map(|(pn, pt)| (pn, pt, 4u32)))
+                 .or_else(|| decode_1rtt(dg, scil, &app5, expected).map(|(pn, pt)| (pn, pt, 5u32)))
++                .or_else(|| decode_1rtt(dg, scil, &app6, expected).map(|(pn, pt)| (pn, pt, 6u32)))
+             else {
+                 continue;
+             };
+@@ -3508,6 +3525,8 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+                 decoded_sgen4 += 1;
+             } else if gen == 5 {
+                 decoded_sgen5 += 1;
++            } else if gen == 6 {
++                decoded_sgen6 += 1;
+             }
+             expected = pn + 1;
+             let mut f = pt.as_slice();
+@@ -3536,6 +3555,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+         assert!(decoded_sgen3 > 0, "no gen-3 server 1-RTT packet decrypted");
+         assert!(decoded_sgen4 > 0, "no gen-4 server 1-RTT packet decrypted");
+         assert!(decoded_sgen5 > 0, "no gen-5 server 1-RTT packet decrypted");
++        assert!(decoded_sgen6 > 0, "no gen-6 server 1-RTT packet decrypted");
+         assert!(!saw_close, "CONNECTION_CLOSE on the wire");
+         assert!(held_late, "held gen-1 packet never delivered late");
+         // The delayed packet's number must land inside a real server ACK
+@@ -3579,9 +3599,9 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+             .any(|(lo, hi)| *lo <= exp_pn && exp_pn <= *hi);
+         assert!(!exp_acked, "key-discard-timer-expired packet was ACKed");
+ 
+-        // Client→server 1-RTT packets across ALL FOUR updates: remote
+-        // flips (gen-1 and gen-3, server-initiated) bracketing its own
+-        // updates (gen-2 and gen-4). The packet number keeps counting
++        // Client→server 1-RTT packets across ALL SIX updates: remote
++        // flips (gen-1/3/5, server-initiated) bracketing its own
++        // updates (gen-2/4/6). The packet number keeps counting
+         // past each flip (RFC 9001 §6.1), and the AEAD tag — not the
+         // phase bit — arbitrates which generation each packet belongs to.
+         let c0sec = kl
+@@ -3595,11 +3615,13 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+         let g2 = g0.rotated_next(&c2sec);
+         let g3 = g0.rotated_next(&c3sec);
+         let g4 = g0.rotated_next(&next_secret(&c3sec, psuite));
+-        let g5 = g0.rotated_next(&next_secret(&next_secret(&c3sec, psuite), psuite));
++        let c4sec = next_secret(&c3sec, psuite);
++        let g5 = g0.rotated_next(&next_secret(&c4sec, psuite));
++        let g6 = g0.rotated_next(&next_secret(&next_secret(&c4sec, psuite), psuite));
+         let cdcil = server_scid_of(&server_dgrams).len();
+         let mut cexpected = 0u64;
+-        let (mut gen0, mut gen1, mut gen2, mut gen3, mut gen4, mut gen5) =
+-            (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
++        let (mut gen0, mut gen1, mut gen2, mut gen3, mut gen4, mut gen5, mut gen6) =
++            (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
+         for dg in &client_dgrams {
+             let Some(((pn, _), gen)) = decode_1rtt(dg, cdcil, &g0, cexpected)
+                 .map(|r| (r, 0u32))
+@@ -3608,6 +3630,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+                 .or_else(|| decode_1rtt(dg, cdcil, &g3, cexpected).map(|r| (r, 3u32)))
+                 .or_else(|| decode_1rtt(dg, cdcil, &g4, cexpected).map(|r| (r, 4u32)))
+                 .or_else(|| decode_1rtt(dg, cdcil, &g5, cexpected).map(|r| (r, 5u32)))
++                .or_else(|| decode_1rtt(dg, cdcil, &g6, cexpected).map(|r| (r, 6u32)))
+             else {
+                 continue;
+             };
+@@ -3622,8 +3645,10 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+                 gen3 += 1;
+             } else if gen == 4 {
+                 gen4 += 1;
+-            } else {
++            } else if gen == 5 {
+                 gen5 += 1;
++            } else {
++                gen6 += 1;
+             }
+         }
+         assert!(gen0 > 0, "no gen-0 client 1-RTT packet decrypted");
+@@ -3632,6 +3657,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+         assert!(gen3 > 0, "no gen-3 client 1-RTT packet decrypted");
+         assert!(gen4 > 0, "no gen-4 client 1-RTT packet decrypted");
+         assert!(gen5 > 0, "no gen-5 client 1-RTT packet decrypted");
++        assert!(gen6 > 0, "no gen-6 client 1-RTT packet decrypted");
+ 
+         if retry {
+             // A real Retry crossed the wire: long header, ptype 3.

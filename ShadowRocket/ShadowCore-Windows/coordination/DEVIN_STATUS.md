@@ -45,10 +45,10 @@ cargo test --release --bin shadowcore -- --test-threads=1
 跨实现 0-RTT 互操作未覆盖;≥6 代;跨实现 HP 语义;
 Mach-O/性能等价 UNVERIFIED。
 
-status: READY_FOR_REVIEW
+status: WORKING
 iteration: W4-001
-candidate_head: 0a8a6ba79a7bd61e3887f9437fcbb76126ba3a0f
-candidate_fingerprint: 5f8f87b2ec489aaf3484163a5a068acc44483caa84094b2dbed61b04c2e71325
+candidate_head: UNSET
+candidate_fingerprint: UNSET
 feedback_seen: R071
 updated_at: 2026-10-04
 

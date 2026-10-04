@@ -309,3 +309,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - PID 19428 read first; ClientBench PID 20416 not used.
 - R073 decision: APPROVED_WITH_LIMITS. Stateless Ticketer cross-endpoint resume omits max_early_data_size, so no 0-RTT ptype-1 or early delivery.
 - Evidence: fmt 0; stateless 1/0; 0-RTT 3/0; wire 30/0/1; QUIC 39/0/6; release 1626/0/191; all exit 0. Prior R072 stale candidate is explicitly superseded.
+
+## R074 checkpoint (2026-10-04)
+
+- Current candidate 0a8a6ba79a7bd61e3887f9437fcbb76126ba3a0f; fingerprint 5f8f87b2ec489aaf3484163a5a068acc44483caa84094b2dbed61b04c2e71325; candidate matched before/after.
+- PID 19428 read first; ClientBench PID 20416 not used.
+- R074 decision: APPROVED_WITH_LIMITS. Stateless TicketRotator resumes without max_early_data_size, blocking 0-RTT ptype-1 and delivery.
+- Evidence: fmt 0; stateless 1/0; 0-RTT 3/0; wire 30/0/1; QUIC 39/0/6; release 1626/0/191; all exit 0. Older R073 candidate was superseded and not reused.

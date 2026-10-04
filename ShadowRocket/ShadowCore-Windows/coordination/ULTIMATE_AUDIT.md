@@ -363,3 +363,7 @@ Candidate 90ba484b / fingerprint 1fa9c7c1 confirms rustls stateless ticket cross
 ## R073 — stateless Ticketer anti-replay approved on current candidate
 
 Current candidate 0a8a6ba7 / fingerprint 5f8f87b2 proves rustls stateless resumption without max_early_data_size, preventing 0-RTT across endpoints; stateful accepted/rejected arms remain. Evidence: stateless 1/0, 0-RTT 3/0, wire 30/0/1, QUIC 39/0/6, release 1626/0/191, all exit 0. The older R072 candidate was superseded during audit and is explicitly not checkpointed.
+
+## R074 — stateless Ticketer anti-replay approved on current candidate
+
+Current candidate 0a8a6ba7 / fingerprint 5f8f87b2 confirms stateless resumption across endpoints while rustls omits max_early_data_size, blocking early data. Stateful accepted/rejected paths remain tested. Evidence: stateless 1/0, 0-RTT 3/0, wire 30/0/1, QUIC 39/0/6, release 1626/0/191, all exit 0. Custom stateless 0-RTT, persistence/interop, five-plus/PTO/HP, Mach-O and PacketTunnel performance remain unverified.
