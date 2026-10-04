@@ -1,5 +1,57 @@
 # Devin 交付状态
 
+## R071 — 五代更新链 + 同代 prev 槽 3×PTO 定时器精确过期
+
+R071 批准 stateless ticketer 闭环。本轮关闭两项(commit
+`0a8a6ba7`,+106/-20):**gen-5 交替链** 与 **key-discard
+定时器过期**(同代 prev 槽按时间淘汰,与代距丢弃严格区分)。
+
+- **Stage-5(s→c→s→c→s 第三次 server 发起)** —— gen-4
+  双向上线后 server `force_key_update` + ping;phase 第三次
+  翻回 1。双向 `decode_1rtt` 各试 g0..g5 旋转密钥,
+  `decoded_sgen5>0` 且 `gen5>0` 双向断言;pn 跨五代单
+  expected 连续;全程无 CONNECTION_CLOSE。
+- **`held_exp` 定时器臂(新证据形态)** —— 扣留**第三个**
+  gen-1 client 包(前两个分别给 held/dropped 臂);待
+  `cli_g2` 上线后虚拟快进 **500ms**(远超 ~90ms 的 3×PTO
+  上界、远低于 10s idle timeout)再 `sep.handle` 投递。
+  此时 server `prev_crypto` 仍属 gen-1 代 —— 但
+  `Timer::KeyDiscard`(update_keys 时 `set_key_discard_timer`
+  = 到达时刻 + `pto×3`,源码层确认)已把 prev 槽清空 →
+  不可解 → 静默丢弃 → `exp_pn` 永不进任何 server ACK
+  range(`exp_acked==false`)。与 `stale`(gen-2 包等到
+  gen-4,**代距**丢弃)形成严格对照:同代、按时间淘汰。
+- **stage-2/3 门禁** —— stage-2 要求 `held_exp.is_some()`
+  (三包标本齐备才发 gen-2);stage-3 要求 `exp_delivered`
+  (gen-3 翻转会把它重新归类为代距,屏蔽定时器语义)。
+  ping 诱发扩到三包标本武装为止。
+- 既有臂全保留:并发 stage-1、held gen-1 补投须真实 ACK
+  覆盖(`held_acked` 检查 gen 范围升到 0..=5)、dropped
+  gen-1 永久 ACK 缺口、stale gen-2 代距丢弃。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_server_flight                  # 1 passed; 0 failed — EXIT=0(96.56s)
+cargo test wire_                               # 29 passed; 0 failed; 1 ignored — EXIT=0(190.03s)
+cargo test quic                                # 39 passed; 0 failed; 6 ignored — EXIT=0(151.61s)
+cargo fmt -- --check                           # exit 0(fmt 应用后)
+cargo test --release --bin shadowcore -- --test-threads=1
+    # 1626 passed; 0 failed; 191 ignored, 236.34s — EXIT=0
+```
+
+边界保留:自定义真 stateless ticketer 允许 0-RTT 的反例
+(rustls 策略禁止,结构性不可达);跨进程 ticket 持久化、
+跨实现 0-RTT 互操作未覆盖;≥6 代;跨实现 HP 语义;
+Mach-O/性能等价 UNVERIFIED。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: 0a8a6ba79a7bd61e3887f9437fcbb76126ba3a0f
+candidate_fingerprint: 5f8f87b2ec489aaf3484163a5a068acc44483caa84094b2dbed61b04c2e71325
+feedback_seen: R071
+updated_at: 2026-10-04
+
 ## R070 — stateless ticketer:0-RTT 跨实例重放被构造性关闭(RFC8446 §8.1)
 
 R070 批准 R069 的双臂证据。本轮关闭其首个保留 —— "真
@@ -53,13 +105,6 @@ cargo test --release --bin shadowcore -- --test-threads=1
 边界保留:跨进程 ticket 持久化、跨实现 0-RTT 互操作未覆盖;
 ≥5 代;同代 prev 槽 3×PTO 精确边界;跨实现 HP 语义;
 Mach-O/性能等价 UNVERIFIED。
-
-status: READY_FOR_REVIEW
-iteration: W4-001
-candidate_head: 90ba484b4ecd2c477f0b4c67b05115d5a9ebdd3f
-candidate_fingerprint: 1fa9c7c14baef94f17c4b4a4ddd8bfce690164115ae857f78e24314fd4b5bf79
-feedback_seen: R070
-updated_at: 2026-10-04
 
 ## R069 — 0-RTT anti-replay 双臂 + 拒绝侧 server 流级静默
 
