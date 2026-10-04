@@ -48,10 +48,10 @@ Mach-O/性能等价 UNVERIFIED。
 
 status: READY_FOR_REVIEW
 iteration: W4-001
-candidate_head: 623b1938d4a0990c45d79e68ef013023140d5b1c
-candidate_fingerprint: <pending-probe>
+candidate_head: f0c1beeadafcf95255612a5f5745fb02930a8cba
+candidate_fingerprint: 7a0b174321db32a1f5e1264ad8950d2862fb596f09d89aa0897a11c5ac6bee4c
 feedback_seen: R061
-updated_at: 2026-10-05
+updated_at: 2026-10-04
 
 ## R060 — 1-RTT 短包头解密到 HANDSHAKE_DONE + odcid 语义修正
 

@@ -225,3 +225,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - PID 23656 read first; PID 26476 not used.
 - R061 decision: APPROVED_WITH_LIMITS. Server 1-RTT short-header HP/PN/AEAD decode found HANDSHAKE_DONE in all six suite/retry cases.
 - Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0. Key update, client 1-RTT, natural fragmentation, interop, Mach-O/performance remain limited.
+
+## R062 checkpoint (2026-10-04)
+
+- Candidate f0c1beeadafcf95255612a5f5745fb02930a8cba; fingerprint 7a0b174321db32a1f5e1264ad8950d2862fb596f09d89aa0897a11c5ac6bee4c; candidate matched before/after.
+- PID 23656 read first; PID 26476 not used.
+- R062 decision: APPROVED_WITH_LIMITS. Bidirectional 1-RTT and one key update are wire-decoded across all three suites and Retry on/off.
+- Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0. Limits: one update, implementation-specific HP behavior, interop, natural fragmentation, Mach-O/performance.

@@ -125,3 +125,16 @@ candidate_fingerprint: 029740b91f497d44fb5218a9f4d825ec11e10b7ec5c87ac814bb0aab4
 decision: APPROVED_WITH_LIMITS
 
 证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191；全部 exit 0。真实 server→client 1-RTT HANDSHAKE_DONE 已解码，三套件均覆盖。限制保留 key update、client 1-RTT、自然 server 分片、interop、Mach-O/性能等价。
+
+## R062 — 双向 1-RTT 与单次 key update 线级复审
+
+review_id: R062
+task_id: QUIC-1rtt-key-update-bidirectional
+reviewed_branch: main
+reviewed_head: f0c1beeadafcf95255612a5f5745fb02930a8cba
+candidate_head: f0c1beeadafcf95255612a5f5745fb02930a8cba
+reviewed_fingerprint: 7a0b174321db32a1f5e1264ad8950d2862fb596f09d89aa0897a11c5ac6bee4c
+candidate_fingerprint: 7a0b174321db32a1f5e1264ad8950d2862fb596f09d89aa0897a11c5ac6bee4c
+decision: APPROVED_WITH_LIMITS
+
+证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191；全部 exit 0。双向 gen0/gen1、连续 PN 和 HANDSHAKE_DONE 均有断言。限制：单次 update、HP 不换代仅属 quinn-proto 实证、跨实现/自然分片/Mach-O/性能等价仍未验证。
