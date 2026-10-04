@@ -76,6 +76,10 @@ abstract class EngineBridgeLike {
   });
   Future<void> notifyFrameAvailable({required int textureId});
   Future<void> disposeIOSurfaceTexture({required int textureId});
+
+  /// 请求宿主拉起一个新的本 app 实例（iOS 走 LiveContainer URL scheme；
+  /// macOS 用不到——Dart 侧直接 `open -n`）。返回 false = 不支持/失败。
+  Future<bool> relaunchApp();
 }
 
 /// 生产实现：把每个调用原样转发给插件。
@@ -215,4 +219,7 @@ class PluginEngineBridgeAdapter implements EngineBridgeLike {
   @override
   Future<void> disposeIOSurfaceTexture({required int textureId}) =>
       _bridge.disposeIOSurfaceTexture(textureId: textureId);
+
+  @override
+  Future<bool> relaunchApp() => _bridge.relaunchApp();
 }

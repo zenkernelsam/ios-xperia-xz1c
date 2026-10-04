@@ -915,23 +915,71 @@ class EngineController extends ChangeNotifier {
   // ---- 收尾 --------------------------------------------------------------
 
   bool _terminating = false;
+  bool _engineTerminated = false;
 
-  /// 引擎主动终止（游戏内 exitgame → TVPTerminated）：干净 stop 后退出进程。
-  /// LiveContainer 里进程退出即回到启动器 —— 这正是用户预期的「退出游戏」。
+  /// 引擎已请求终止并完成拆卸（exitgame → TVPTerminated → stop() 走完）。
+  /// UI 据此切到「游戏已退出」页——不再一闪而过直接 _exit。
+  bool get engineTerminated => _engineTerminated;
+
+  /// 终止流程已经开始（stop 进行中或已完成）。UI 用它提前压住失败页：
+  /// stop() 里 textureId 先 null、engineTerminated 还没置位，中间几百毫秒
+  /// 若没这个门闩就会闪一下红色的「资源未就绪」页。
+  bool get isExiting => _terminating;
+
+  /// 引擎主动终止（游戏内 exitgame → TVPTerminated）：干净 stop 后
+  /// **停留在退出页**，由用户按「退出游戏 / 重启游戏」收尾。
+  /// 直接 _exit 会闪一下再消失（实测观感像闪退），改成有收有据的落页。
   Future<void> _terminateAndExit() async {
     if (_terminating) return;
     _terminating = true;
-    DLog.i('engine', '引擎请求终止（exitgame）—— 停止引擎并退出进程');
-    _setStatus('已退出');
+    DLog.i('engine', '引擎请求终止（exitgame）—— 停止引擎，落退出页');
+    _setStatus('正在停止引擎…');
     try {
       await stop().timeout(const Duration(seconds: 5), onTimeout: () {
-        DLog.w('engine', '停止引擎超时 5s——不再等，直接 _exit');
+        DLog.w('engine', '停止引擎超时 5s——仍落退出页（退出按钮走 _exit 保底）');
       });
     } catch (err) {
-      DLog.w('engine', '终止收尾异常（仍退出进程）', err);
+      DLog.w('engine', '终止收尾异常（仍落退出页）', err);
     }
-    // 给日志 flush 一点时间（DLog 文件写入是异步的）
+    // 给日志 flush 一点时间（DLog 文件写入是异步的），再亮退出页
     await Future<void>.delayed(const Duration(milliseconds: 300));
+    _engineTerminated = true;
+    _setStatus('游戏已退出');
+  }
+
+  /// 退出页「退出游戏」按钮：内核级退出当前进程。
+  /// LiveContainer 下进程消失即回到启动器；macOS 下窗口随之关闭。
+  void exitNow() {
+    DLog.i('engine', '退出页：用户选择退出游戏 → _exit(0)');
+    _forceExit(0);
+  }
+
+  /// 退出页「重启游戏」按钮：先让宿主拉起新实例，再 _exit 当前进程。
+  ///   · iOS/LiveContainer：插件开 livecontainer:// URL，LC 起新实例；
+  ///     不在 LC 下（直装）scheme 未注册 → 返回 false → 仍退出，用户手动重开。
+  ///   · macOS：`open -n <App>.app` 拉起新实例，真重启。
+  Future<void> restartApp() async {
+    DLog.i('engine', '退出页：用户选择重启游戏 → relaunch + _exit');
+    bool launched = false;
+    try {
+      if (Platform.isMacOS) {
+        // resolvedExecutable = <X>.app/Contents/MacOS/<exe>，截到 .app 用 open 拉新实例。
+        final exe = Platform.resolvedExecutable;
+        final marker = exe.indexOf('.app/');
+        if (marker > 0) {
+          final appPath = exe.substring(0, marker + 4);
+          await Process.start('/usr/bin/open', <String>['-n', appPath]);
+          launched = true;
+        }
+      } else {
+        launched = await _bridge.relaunchApp();
+      }
+    } catch (err) {
+      DLog.w('engine', '重启拉起异常（仍将退出进程）', err);
+    }
+    DLog.i('engine', 'relaunch 结果=$launched——当前进程即将退出');
+    // 给 URL 拉起留一点窗口（LC 收到 URL 到起新进程有延迟），再退出自己。
+    await Future<void>.delayed(Duration(milliseconds: launched ? 900 : 300));
     _forceExit(0);
   }
 
