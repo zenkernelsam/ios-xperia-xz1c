@@ -253,3 +253,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - PID 23656 read first; PID 26476 not used.
 - R065 decision: APPROVED_WITH_LIMITS. Concurrent update, strict client-to-server loss ACK gap, and delayed prev_crypto packet ACK coverage are all wire asserted.
 - Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0. Limits: expired old-secret reject, four-plus generations, cross-implementation HP, natural fragmentation, Mach-O/performance.
+
+## R066 checkpoint (2026-10-04)
+
+- Candidate d497094b8adfd1d560791014b23d561045915274; fingerprint c8cd4d2e626f770f3c27c5a1a1adaea392ebf4030aeb9c4e49da0e6a1df5ce07; candidate matched before/after.
+- PID 23656 read first; PID 26476 not used.
+- R066 decision: APPROVED_WITH_LIMITS. Four-generation bidirectional chain and expired gen2 key-discard rejection are wire asserted.
+- Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0. Limits: fifth-plus generation, exact PTO boundary, cross-implementation HP, natural fragmentation, Mach-O/performance.

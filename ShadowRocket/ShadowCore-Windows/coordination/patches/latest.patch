@@ -1,86 +1,86 @@
-diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-21-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-21-to-devin.md
+diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-22-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-22-to-devin.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..a7a97f4e58380107c7ebf2092ae8c69b758e168b
+index 0000000000000000000000000000000000000000..2fc84f9fa23ad65164576c2b9dd43aaaa4c1632c
 --- /dev/null
-+++ b/ShadowRocket/ShadowCore-Windows/_relay/round-21-to-devin.md
++++ b/ShadowRocket/ShadowCore-Windows/_relay/round-22-to-devin.md
 @@ -0,0 +1,17 @@
-+# R065 — 并发更新、严格丢包与 prev_crypto ACK 覆盖复审
++# R066 — 四代 key update 与 key-discard 过期拒绝复审
 +
-+review_id: R065
-+task_id: QUIC-concurrent-update-loss-prev-crypto
++review_id: R066
++task_id: QUIC-four-generation-key-discard
 +reviewed_branch: main
-+reviewed_head: a7f1931c733afc65242a25ba4b4d96927e43c49e
-+candidate_head: a7f1931c733afc65242a25ba4b4d96927e43c49e
-+candidate_fingerprint: 9899ba642783ac05e35f7614afeda4560140770f8777b0dd393cc7531247168b
++reviewed_head: d497094b8adfd1d560791014b23d561045915274
++candidate_head: d497094b8adfd1d560791014b23d561045915274
++candidate_fingerprint: c8cd4d2e626f770f3c27c5a1a1adaea392ebf4030aeb9c4e49da0e6a1df5ce07
 +decision: APPROVED_WITH_LIMITS
 +
 +已先读 PID 23656 ShadowCore-Continue-in-CLI；PID 26476 ClientBench 未使用。candidate_matches=true。
 +
 +命令：git_sync pull 0；probe 0；next_action 0；fmt 0；server-flight 1/0 exit 0；wire 26/0/1 exit 0；QUIC 36/0/6 exit 0；exact release 1623/0/191 exit 0；最终 probe 0。
 +
-+证据：server/client 同一迭代同时 force_key_update 无 CONNECTION_CLOSE；三代双向 gen0..gen3 连续 PN 全解。第二个 client gen1 包真实不投递，server ACK range 覆盖更晚 PN 但不包含 dropped PN，形成 wire-level loss gap。首个 gen1 包延迟到 gen2 后补投，ACK range 覆盖 held PN，证明 prev_crypto 真实接收路径。
++证据：gen0→gen4 双向连续 PN 全解；扣留 gen2 client 包，gen4 上线后真实补投，server 已淘汰 gen2 密钥，包静默丢弃且 PN 不在任何 ACK range。并发更新、held gen1 prev_crypto ACK、dropped gen1 ACK gap 旧臂均保留。三套件×Retry 六例全过。
 +
-+限制：key-discard 过期后旧密钥静默拒绝未直接证明；四代以上、跨实现 HP、自然多片 server Initial、Mach-O 与 PacketTunnel 性能等价未验证。
++限制：五代以上、同代 3×PTO 精确 key-discard 边界、跨实现 HP、自然多片 server Initial、Mach-O 与 PacketTunnel 性能等价未验证。
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-index 166f0bee0987953ab60a9d4e4062b8f53a37b197..d785322832b0a7c7d794b08f0f567027ef69c3db 100644
+index d785322832b0a7c7d794b08f0f567027ef69c3db..5a3874cb70f852e9ed2cf2695a6c43beb5b2f588 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-@@ -246,3 +246,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
+@@ -253,3 +253,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
  - PID 23656 read first; PID 26476 not used.
- - R064 decision: APPROVED_WITH_LIMITS. Three-generation alternating updates and a held gen1 datagram delivered after gen2 prove prev_crypto delayed handling.
- - Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0. Limits: four-plus generations, concurrency, expired old-secret rejection, strict loss/retransmit, interop HP, natural fragmentation, Mach-O/performance.
+ - R065 decision: APPROVED_WITH_LIMITS. Concurrent update, strict client-to-server loss ACK gap, and delayed prev_crypto packet ACK coverage are all wire asserted.
+ - Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0. Limits: expired old-secret reject, four-plus generations, cross-implementation HP, natural fragmentation, Mach-O/performance.
 +
-+## R065 checkpoint (2026-10-04)
++## R066 checkpoint (2026-10-04)
 +
-+- Candidate a7f1931c733afc65242a25ba4b4d96927e43c49e; fingerprint 9899ba642783ac05e35f7614afeda4560140770f8777b0dd393cc7531247168b; candidate matched before/after.
++- Candidate d497094b8adfd1d560791014b23d561045915274; fingerprint c8cd4d2e626f770f3c27c5a1a1adaea392ebf4030aeb9c4e49da0e6a1df5ce07; candidate matched before/after.
 +- PID 23656 read first; PID 26476 not used.
-+- R065 decision: APPROVED_WITH_LIMITS. Concurrent update, strict client-to-server loss ACK gap, and delayed prev_crypto packet ACK coverage are all wire asserted.
-+- Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0. Limits: expired old-secret reject, four-plus generations, cross-implementation HP, natural fragmentation, Mach-O/performance.
++- R066 decision: APPROVED_WITH_LIMITS. Four-generation bidirectional chain and expired gen2 key-discard rejection are wire asserted.
++- Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0. Limits: fifth-plus generation, exact PTO boundary, cross-implementation HP, natural fragmentation, Mach-O/performance.
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-index 224d0fe48faf6052e8381bd9ab0c6d8de3d89dd8..0a55fcb5145da1a3ffb5c98347abf497f1e59179 100644
+index 8840cd050f5ce56d9fca5411f5beeac69a25dfff..9da76cae5fe96f6bb76df53d3bf4206c6fd5b6a3 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-@@ -44,8 +44,8 @@ server Initial;Mach-O/性能等价 UNVERIFIED。
+@@ -40,8 +40,8 @@ cargo test --release --bin shadowcore -- --test-threads=1
  
  status: READY_FOR_REVIEW
  iteration: W4-001
 -candidate_head: 待 probe 填充
 -candidate_fingerprint: 待 probe 填充
-+candidate_head: a7f1931c733afc65242a25ba4b4d96927e43c49e
-+candidate_fingerprint: 9899ba642783ac05e35f7614afeda4560140770f8777b0dd393cc7531247168b
- feedback_seen: R064
++candidate_head: d497094b8adfd1d560791014b23d561045915274
++candidate_fingerprint: c8cd4d2e626f770f3c27c5a1a1adaea392ebf4030aeb9c4e49da0e6a1df5ce07
+ feedback_seen: R065
  updated_at: 2026-10-04
  
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 0eb7e24be188b02a1a2b39f511fc7b49861cf8ce..7cbe7bca96d760fbd64d8c500a386c3f40a53e3f 100644
+index 7cbe7bca96d760fbd64d8c500a386c3f40a53e3f..7af60e1177e7900db3f1eb7e1f98f387423b77a3 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -164,3 +164,16 @@ candidate_fingerprint: fc18f19d7bcb056fb2d030080ffa3dd916c81825b8d095853e03332a5
+@@ -177,3 +177,16 @@ candidate_fingerprint: 9899ba642783ac05e35f7614afeda4560140770f8777b0dd393cc7531
  decision: APPROVED_WITH_LIMITS
  
- 证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191，全部 exit 0。三代双向与 prev_crypto 延迟窗口均覆盖。限制保留四代/并发/过期旧密钥拒绝/严格丢包/跨实现 HP/自然分片/Mach-O/性能等价。
+ 证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191，全部 exit 0。并发更新、ACK gap 丢包和 prev_crypto 延迟包 ACK 覆盖均有断言。限制保留过期旧密钥拒绝、四代以上、跨实现 HP、自然分片、Mach-O/性能等价。
 +
-+## R065 — 并发更新、严格丢包与 prev_crypto ACK 覆盖复审
++## R066 — 四代 key update 与 key-discard 过期拒绝复审
 +
-+review_id: R065
-+task_id: QUIC-concurrent-update-loss-prev-crypto
++review_id: R066
++task_id: QUIC-four-generation-key-discard
 +reviewed_branch: main
-+reviewed_head: a7f1931c733afc65242a25ba4b4d96927e43c49e
-+candidate_head: a7f1931c733afc65242a25ba4b4d96927e43c49e
-+reviewed_fingerprint: 9899ba642783ac05e35f7614afeda4560140770f8777b0dd393cc7531247168b
-+candidate_fingerprint: 9899ba642783ac05e35f7614afeda4560140770f8777b0dd393cc7531247168b
++reviewed_head: d497094b8adfd1d560791014b23d561045915274
++candidate_head: d497094b8adfd1d560791014b23d561045915274
++reviewed_fingerprint: c8cd4d2e626f770f3c27c5a1a1adaea392ebf4030aeb9c4e49da0e6a1df5ce07
++candidate_fingerprint: c8cd4d2e626f770f3c27c5a1a1adaea392ebf4030aeb9c4e49da0e6a1df5ce07
 +decision: APPROVED_WITH_LIMITS
 +
-+证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191，全部 exit 0。并发更新、ACK gap 丢包和 prev_crypto 延迟包 ACK 覆盖均有断言。限制保留过期旧密钥拒绝、四代以上、跨实现 HP、自然分片、Mach-O/性能等价。
++证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191，全部 exit 0。gen0..gen4 双向，过期 gen2 补投静默不 ACK。限制保留五代/精确 PTO 边界/跨实现 HP/自然分片/Mach-O/性能等价。
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index 502f0443b765a587fb0809c88c6efb07b54a177b..37c6b3a321311b25f34f1d76771ce5713cb197aa 100644
+index 37c6b3a321311b25f34f1d76771ce5713cb197aa..946a50c3ae17da4faed50604e0092db1712d585f 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -327,3 +327,7 @@ Candidate baa22527 / fingerprint ee796f93 extends key-update evidence to a remot
- ## R064 — three-generation key update and prev_crypto evidence approved with limits
+@@ -331,3 +331,7 @@ Candidate 55ee8b5f / fingerprint fc18f19d adds alternating server/client/server
+ ## R065 — concurrent update, strict loss and prev_crypto ACK evidence approved with limits
  
- Candidate 55ee8b5f / fingerprint fc18f19d adds alternating server/client/server updates through gen3 and delayed gen1 delivery after gen2. Both directions decode gen0..gen3 with continuous PN and no close frames; all three suites and Retry cases pass. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Four-plus generations, concurrent updates, expired old-secret rejection, strict loss/retransmit, cross-implementation HP, natural fragmentation, Mach-O and PacketTunnel performance remain unverified.
+ Candidate a7f1931c / fingerprint 9899ba64 adds same-iteration concurrent update, a deliberately dropped client gen1 packet with a wire ACK gap, and delayed gen1 delivery proven by server ACK coverage. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Expired old-secret rejection, four-plus generations, cross-implementation HP, natural fragmentation, Mach-O and PacketTunnel performance remain unverified.
 +
-+## R065 — concurrent update, strict loss and prev_crypto ACK evidence approved with limits
++## R066 — four-generation key update and key-discard rejection approved with limits
 +
-+Candidate a7f1931c / fingerprint 9899ba64 adds same-iteration concurrent update, a deliberately dropped client gen1 packet with a wire ACK gap, and delayed gen1 delivery proven by server ACK coverage. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Expired old-secret rejection, four-plus generations, cross-implementation HP, natural fragmentation, Mach-O and PacketTunnel performance remain unverified.
++Candidate d497094b / fingerprint c8cd4d2e adds gen0..gen4 bidirectional updates and feeds an expired gen2 packet after gen4; the packet is silently rejected and absent from all ACK ranges. Existing concurrent update, loss gap and prev_crypto ACK assertions remain. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Fifth-plus generations, exact PTO boundary, cross-implementation HP, natural fragmentation, Mach-O and PacketTunnel performance remain unverified.

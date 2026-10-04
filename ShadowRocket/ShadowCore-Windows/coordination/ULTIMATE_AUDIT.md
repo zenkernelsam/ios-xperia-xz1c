@@ -331,3 +331,7 @@ Candidate 55ee8b5f / fingerprint fc18f19d adds alternating server/client/server 
 ## R065 — concurrent update, strict loss and prev_crypto ACK evidence approved with limits
 
 Candidate a7f1931c / fingerprint 9899ba64 adds same-iteration concurrent update, a deliberately dropped client gen1 packet with a wire ACK gap, and delayed gen1 delivery proven by server ACK coverage. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Expired old-secret rejection, four-plus generations, cross-implementation HP, natural fragmentation, Mach-O and PacketTunnel performance remain unverified.
+
+## R066 — four-generation key update and key-discard rejection approved with limits
+
+Candidate d497094b / fingerprint c8cd4d2e adds gen0..gen4 bidirectional updates and feeds an expired gen2 packet after gen4; the packet is silently rejected and absent from all ACK ranges. Existing concurrent update, loss gap and prev_crypto ACK assertions remain. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Fifth-plus generations, exact PTO boundary, cross-implementation HP, natural fragmentation, Mach-O and PacketTunnel performance remain unverified.

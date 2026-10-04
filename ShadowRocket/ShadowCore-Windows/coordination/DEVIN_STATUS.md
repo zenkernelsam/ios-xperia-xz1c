@@ -40,8 +40,8 @@ cargo test --release --bin shadowcore -- --test-threads=1
 
 status: READY_FOR_REVIEW
 iteration: W4-001
-candidate_head: 待 probe 填充
-candidate_fingerprint: 待 probe 填充
+candidate_head: d497094b8adfd1d560791014b23d561045915274
+candidate_fingerprint: c8cd4d2e626f770f3c27c5a1a1adaea392ebf4030aeb9c4e49da0e6a1df5ce07
 feedback_seen: R065
 updated_at: 2026-10-04
 

@@ -177,3 +177,16 @@ candidate_fingerprint: 9899ba642783ac05e35f7614afeda4560140770f8777b0dd393cc7531
 decision: APPROVED_WITH_LIMITS
 
 证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191，全部 exit 0。并发更新、ACK gap 丢包和 prev_crypto 延迟包 ACK 覆盖均有断言。限制保留过期旧密钥拒绝、四代以上、跨实现 HP、自然分片、Mach-O/性能等价。
+
+## R066 — 四代 key update 与 key-discard 过期拒绝复审
+
+review_id: R066
+task_id: QUIC-four-generation-key-discard
+reviewed_branch: main
+reviewed_head: d497094b8adfd1d560791014b23d561045915274
+candidate_head: d497094b8adfd1d560791014b23d561045915274
+reviewed_fingerprint: c8cd4d2e626f770f3c27c5a1a1adaea392ebf4030aeb9c4e49da0e6a1df5ce07
+candidate_fingerprint: c8cd4d2e626f770f3c27c5a1a1adaea392ebf4030aeb9c4e49da0e6a1df5ce07
+decision: APPROVED_WITH_LIMITS
+
+证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191，全部 exit 0。gen0..gen4 双向，过期 gen2 补投静默不 ACK。限制保留五代/精确 PTO 边界/跨实现 HP/自然分片/Mach-O/性能等价。
