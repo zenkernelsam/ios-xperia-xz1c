@@ -1745,6 +1745,17 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             }
         }
 
+        /// Keys for the generation after `self`: fresh `quic key`/`quic iv`
+        /// from the `quic ku`-updated secret, but the SAME header-protection
+        /// key — wire evidence from quinn-proto shows key update replaces
+        /// only `crypto.packet` (`update_keys` swaps just that field), so
+        /// HP stays at its first-generation value for the conn's life.
+        fn rotated_next(&self, next_secret: &[u8]) -> PacketKeys {
+            let mut n = packet_keys(next_secret, self.suite);
+            n.hp = self.hp.clone();
+            n
+        }
+
         /// AEAD-Open `ct` under the suite's cipher with `nonce`.
         fn decrypt(&self, nonce: &[u8; 12], ct: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
             use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -2883,9 +2894,11 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     })
                 });
             // A gen-1 client packet is on the wire once one decrypts
-            // under `quic ku`-derived next-generation keys.
+            // under `quic ku`-derived next-generation AEAD keys (HP stays
+            // at gen-0 — quinn rotates only `crypto.packet`).
             let gen1_seen = kl.get("CLIENT_TRAFFIC_SECRET_0").is_some_and(|s| {
-                let g1 = packet_keys(&next_secret(&s, psuite), psuite);
+                let g0 = packet_keys(&s, psuite);
+                let g1 = g0.rotated_next(&next_secret(&s, psuite));
                 let dcil = server_scid_of(&server_dgrams).len();
                 client_dgrams
                     .iter()
@@ -3009,34 +3022,24 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut expected = 0u64;
         let mut saw_done = false;
         let mut decoded_1rtt = 0u32;
-        let sapp1 = packet_keys(
-            &next_secret(&kl.get("SERVER_TRAFFIC_SECRET_0").unwrap(), psuite),
-            psuite,
-        );
-        for (i, dg) in server_dgrams.iter().enumerate() {
-            for dcil in 0..20usize {
-                for e in 0..10u64 {
-                    for (g, k) in [(0, &app), (1, &sapp1)] {
-                        if decode_1rtt(dg, dcil, k, e).is_some() {
-                            eprintln!("DBGs srv[{i}] dcil={dcil} e={e} g={g} HIT");
-                        }
-                    }
-                }
-            }
-            let Some((pn, pt)) = decode_1rtt(dg, scil, &app, expected) else {
-                eprintln!(
-                    "DBG {psuite:?} r={retry} srv[{i}] len={} b0={:#04x} undecodable exp={expected}",
-                    dg.len(),
-                    dg[0]
-                );
+        // Server-side key update: once the client flips, the server flips
+        // its send generation too — post-update server packets open under
+        // gen-1 AEAD keys (HP stays gen-0, as on the client).
+        let s0sec = kl.get("SERVER_TRAFFIC_SECRET_0").unwrap();
+        let app1 = app.rotated_next(&next_secret(&s0sec, psuite));
+        let mut decoded_sgen1 = 0u32;
+        for dg in &server_dgrams {
+            let Some((pn, pt, gen)) = decode_1rtt(dg, scil, &app, expected)
+                .map(|(pn, pt)| (pn, pt, 0u32))
+                .or_else(|| decode_1rtt(dg, scil, &app1, expected).map(|(pn, pt)| (pn, pt, 1u32)))
+            else {
                 continue;
             };
             decoded_1rtt += 1;
+            if gen == 1 {
+                decoded_sgen1 += 1;
+            }
             expected = pn + 1;
-            eprintln!(
-                "DBG {psuite:?} r={retry} srv[{i}] pn={pn} pt[..8]={:02x?}",
-                &pt[..pt.len().min(8)]
-            );
             let mut f = pt.as_slice();
             while let Some(&ty) = f.first() {
                 if ty == 0x1e {
@@ -3049,6 +3052,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         }
         assert!(decoded_1rtt > 0, "no 1-RTT packet decrypted");
         assert!(saw_done, "no HANDSHAKE_DONE in decoded 1-RTT packets");
+        assert!(decoded_sgen1 > 0, "no gen-1 server 1-RTT packet decrypted");
 
         // Client→server 1-RTT packets across the forced key update: the
         // packet number keeps counting past the flip (RFC 9001 §6.1), and
@@ -3059,32 +3063,16 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             .get("CLIENT_TRAFFIC_SECRET_0")
             .expect("no client 1-RTT traffic secret");
         let g0 = packet_keys(&c0sec, psuite);
-        let g1sec = next_secret(&c0sec, psuite);
-        let g1 = packet_keys(&g1sec, psuite);
-        let g2 = packet_keys(&next_secret(&g1sec, psuite), psuite);
-        let g3 = packet_keys(&next_secret(&next_secret(&g1sec, psuite), psuite), psuite);
+        let g1 = g0.rotated_next(&next_secret(&c0sec, psuite));
         let cdcil = server_scid_of(&server_dgrams).len();
         let mut cexpected = 0u64;
         let (mut gen0, mut gen1) = (0u32, 0u32);
-        for (i, dg) in client_dgrams.iter().enumerate() {
-            // Brute diagnostics: unmask b0 under each generation's HP key
-            // and read the key_phase/pn_len — AEAD-independent evidence of
-            // which generation each packet claims.
-            if dg[0] & 0x80 == 0 && i == 2 {
-                eprintln!("DBGr cli[{i}] full={dg:02x?}");
-            }
-            let r0 = decode_1rtt(dg, cdcil, &g0, cexpected);
-            let r1 = decode_1rtt(dg, cdcil, &g1, cexpected);
-            eprintln!(
-                "DBGc {psuite:?} r={retry} cli[{i}] len={} b0={:#04x} g0={:?} g1={:?} exp={cexpected}",
-                dg.len(),
-                dg[0],
-                r0.as_ref().map(|x| x.0),
-                r1.as_ref().map(|x| x.0)
-            );
-            let ((pn, _), gen) = match r0.map(|r| (r, 0u32)).or(r1.map(|r| (r, 1u32))) {
-                Some(r) => r,
-                None => continue,
+        for dg in &client_dgrams {
+            let Some(((pn, _), gen)) = decode_1rtt(dg, cdcil, &g0, cexpected)
+                .map(|r| (r, 0u32))
+                .or_else(|| decode_1rtt(dg, cdcil, &g1, cexpected).map(|r| (r, 1u32)))
+            else {
+                continue;
             };
             cexpected = pn + 1;
             if gen == 0 {
@@ -3093,7 +3081,6 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 gen1 += 1;
             }
         }
-        eprintln!("DBGc {psuite:?} r={retry} gen0={gen0} gen1={gen1}");
         assert!(gen0 > 0, "no gen-0 client 1-RTT packet decrypted");
         assert!(gen1 > 0, "no gen-1 client 1-RTT packet decrypted");
 
