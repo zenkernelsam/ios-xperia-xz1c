@@ -2754,6 +2754,8 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut retried = false;
         let mut now = Instant::now();
         let mut srv_kicked = false;
+        let mut held: Option<Vec<u8>> = None;
+        let mut held_late = false;
         for _ in 0..6000 {
             // Drain client transmits into the server endpoint.
             loop {
@@ -2763,6 +2765,20 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 };
                 let dgram = tx[..t.size].to_vec();
                 client_dgrams.push(dgram.clone());
+                // Hold back the first client packet that opens under the
+                // gen-1 rotated keys: it is delivered only once gen-2
+                // traffic is on the wire, forcing the server through its
+                // `prev_crypto` path for a reordered packet.
+                if held.is_none()
+                    && srv_kicked
+                    && kl.get("CLIENT_TRAFFIC_SECRET_0").is_some_and(|s| {
+                        let k = packet_keys(&s, psuite).rotated_next(&next_secret(&s, psuite));
+                        decode_1rtt(&dgram, server_scid_of(&server_dgrams).len(), &k, 0).is_some()
+                    })
+                {
+                    held = Some(dgram);
+                    continue;
+                }
                 out.clear();
                 match sep.handle(
                     now,
@@ -2919,8 +2935,38 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             let ssec = kl.get("SERVER_TRAFFIC_SECRET_0");
             let cli_g1 = has_gen(&client_dgrams, &csec, 1, cdcil);
             let cli_g2 = has_gen(&client_dgrams, &csec, 2, cdcil);
+            let cli_g3 = has_gen(&client_dgrams, &csec, 3, cdcil);
             let srv_g1 = has_gen(&server_dgrams, &ssec, 1, scil);
             let srv_g2 = has_gen(&server_dgrams, &ssec, 2, scil);
+            let srv_g3 = has_gen(&server_dgrams, &ssec, 3, scil);
+            // Deliver the held gen-1 packet only once client gen-2 traffic
+            // is on the wire — the server must then open it through
+            // `prev_crypto` (RFC 9001 §6.2 keeps the old generation for
+            // 3×PTO). Surviving without a close is the wire-level
+            // reordered-packet evidence.
+            if held.is_some() && cli_g2 {
+                let h = held.take().expect("checked non-empty");
+                held_late = true;
+                out.clear();
+                match sep.handle(
+                    now,
+                    client_addr,
+                    Some(server_addr.ip()),
+                    None,
+                    BytesMut::from(&h[..]),
+                    &mut out,
+                ) {
+                    Some(DatagramEvent::ConnectionEvent(_, ev)) => {
+                        if let Some((_, c)) = sconn.as_mut() {
+                            c.handle_event(ev);
+                        }
+                    }
+                    Some(DatagramEvent::Response(t)) => {
+                        server_dgrams.push(out[..t.size].to_vec());
+                    }
+                    _ => {}
+                }
+            }
             // Stage 1 — the SERVER initiates the first update once the
             // handshake is confirmed on the wire: client detects the phase
             // flip → `incoming_key_update` → `update_keys(remote=true)` →
@@ -2944,7 +2990,17 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 cconn.force_key_update();
                 cconn.ping();
             }
-            if done_on_wire && srv_g1 && cli_g1 && srv_g2 && cli_g2 {
+            // Stage 3 — alternating initiator: the SERVER drives the
+            // third update once its gen-2 receive is live, covering the
+            // remote-initiated path a second time; the phase bit toggles
+            // back to 1 for gen-3.
+            if srv_g2 && cli_g2 && !cli_g3 {
+                if let Some((_, c)) = sconn.as_mut() {
+                    c.force_key_update();
+                    c.ping();
+                }
+            }
+            if done_on_wire && srv_g3 && cli_g3 {
                 break;
             }
             now += Duration::from_millis(1);
@@ -3050,20 +3106,28 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut expected = 0u64;
         let mut saw_done = false;
         let mut decoded_1rtt = 0u32;
-        // Server-side key update across TWO generations: its own
-        // stage-1 kick flips it to gen-1, and the client's second update
-        // flips it to gen-2 — all under `quic ku`-chained AEAD keys with
-        // the HP key pinned at gen-0 (quinn rotates only crypto.packet).
+        // Server-side key update across THREE generations: its stage-1
+        // and stage-3 kicks interleave with the client's stage-2 update —
+        // all under `quic ku`-chained AEAD keys with the HP key pinned at
+        // gen-0 (quinn rotates only crypto.packet). A CONNECTION_CLOSE
+        // frame (0x1c/0x1d) anywhere would mean the delayed gen-1 packet
+        // or a timing edge killed the connection — assert none appears.
         let s0sec = kl.get("SERVER_TRAFFIC_SECRET_0").unwrap();
-        let app1 = app.rotated_next(&next_secret(&s0sec, psuite));
-        let app2 = app.rotated_next(&next_secret(&next_secret(&s0sec, psuite), psuite));
+        let s1sec = next_secret(&s0sec, psuite);
+        let s2sec = next_secret(&s1sec, psuite);
+        let app1 = app.rotated_next(&s1sec);
+        let app2 = app.rotated_next(&s2sec);
+        let app3 = app.rotated_next(&next_secret(&s2sec, psuite));
         let mut decoded_sgen1 = 0u32;
         let mut decoded_sgen2 = 0u32;
+        let mut decoded_sgen3 = 0u32;
+        let mut saw_close = false;
         for dg in &server_dgrams {
             let Some((pn, pt, gen)) = decode_1rtt(dg, scil, &app, expected)
                 .map(|(pn, pt)| (pn, pt, 0u32))
                 .or_else(|| decode_1rtt(dg, scil, &app1, expected).map(|(pn, pt)| (pn, pt, 1u32)))
                 .or_else(|| decode_1rtt(dg, scil, &app2, expected).map(|(pn, pt)| (pn, pt, 2u32)))
+                .or_else(|| decode_1rtt(dg, scil, &app3, expected).map(|(pn, pt)| (pn, pt, 3u32)))
             else {
                 continue;
             };
@@ -3072,12 +3136,18 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 decoded_sgen1 += 1;
             } else if gen == 2 {
                 decoded_sgen2 += 1;
+            } else if gen == 3 {
+                decoded_sgen3 += 1;
             }
             expected = pn + 1;
             let mut f = pt.as_slice();
             while let Some(&ty) = f.first() {
                 if ty == 0x1e {
                     saw_done = true;
+                    break;
+                }
+                if ty == 0x1c || ty == 0x1d {
+                    saw_close = true;
                     break;
                 }
                 let Some(n) = frame_end(f) else { break };
@@ -3088,28 +3158,33 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         assert!(saw_done, "no HANDSHAKE_DONE in decoded 1-RTT packets");
         assert!(decoded_sgen1 > 0, "no gen-1 server 1-RTT packet decrypted");
         assert!(decoded_sgen2 > 0, "no gen-2 server 1-RTT packet decrypted");
+        assert!(decoded_sgen3 > 0, "no gen-3 server 1-RTT packet decrypted");
+        assert!(!saw_close, "CONNECTION_CLOSE on the wire");
+        assert!(held_late, "held gen-1 packet never delivered late");
 
-        // Client→server 1-RTT packets across BOTH updates: remote flip
-        // (gen-1, triggered by the server's update) then its own second
-        // update (gen-2, phase bit toggling back to 0). The packet number
-        // keeps counting past each flip (RFC 9001 §6.1), and the AEAD tag
-        // — not the phase bit — arbitrates which generation each packet
-        // belongs to.
+        // Client→server 1-RTT packets across ALL THREE updates: remote
+        // flips (gen-1 and gen-3, server-initiated) bracketing its own
+        // update (gen-2). The packet number keeps counting past each flip
+        // (RFC 9001 §6.1), and the AEAD tag — not the phase bit —
+        // arbitrates which generation each packet belongs to.
         let c0sec = kl
             .get("CLIENT_TRAFFIC_SECRET_0")
             .expect("no client 1-RTT traffic secret");
         let g0 = packet_keys(&c0sec, psuite);
         let c1sec = next_secret(&c0sec, psuite);
+        let c2sec = next_secret(&c1sec, psuite);
         let g1 = g0.rotated_next(&c1sec);
-        let g2 = g0.rotated_next(&next_secret(&c1sec, psuite));
+        let g2 = g0.rotated_next(&c2sec);
+        let g3 = g0.rotated_next(&next_secret(&c2sec, psuite));
         let cdcil = server_scid_of(&server_dgrams).len();
         let mut cexpected = 0u64;
-        let (mut gen0, mut gen1, mut gen2) = (0u32, 0u32, 0u32);
+        let (mut gen0, mut gen1, mut gen2, mut gen3) = (0u32, 0u32, 0u32, 0u32);
         for dg in &client_dgrams {
             let Some(((pn, _), gen)) = decode_1rtt(dg, cdcil, &g0, cexpected)
                 .map(|r| (r, 0u32))
                 .or_else(|| decode_1rtt(dg, cdcil, &g1, cexpected).map(|r| (r, 1u32)))
                 .or_else(|| decode_1rtt(dg, cdcil, &g2, cexpected).map(|r| (r, 2u32)))
+                .or_else(|| decode_1rtt(dg, cdcil, &g3, cexpected).map(|r| (r, 3u32)))
             else {
                 continue;
             };
@@ -3118,13 +3193,16 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 gen0 += 1;
             } else if gen == 1 {
                 gen1 += 1;
-            } else {
+            } else if gen == 2 {
                 gen2 += 1;
+            } else {
+                gen3 += 1;
             }
         }
         assert!(gen0 > 0, "no gen-0 client 1-RTT packet decrypted");
         assert!(gen1 > 0, "no gen-1 client 1-RTT packet decrypted");
         assert!(gen2 > 0, "no gen-2 client 1-RTT packet decrypted");
+        assert!(gen3 > 0, "no gen-3 client 1-RTT packet decrypted");
 
         if retry {
             // A real Retry crossed the wire: long header, ptype 3.
