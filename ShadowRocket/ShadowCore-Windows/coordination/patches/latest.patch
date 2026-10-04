@@ -1,47 +1,96 @@
-diff --git a/ShadowRocket/ShadowCore-Windows/core/src/quic.rs b/ShadowRocket/ShadowCore-Windows/core/src/quic.rs
-index c2b252b91244eb02aae00c979a318b90ef672fa9..6145d032d6295864375930bdd5858ed9c5bb8e6f 100644
---- a/ShadowRocket/ShadowCore-Windows/core/src/quic.rs
-+++ b/ShadowRocket/ShadowCore-Windows/core/src/quic.rs
-@@ -2920,7 +2920,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
-         let mut exp_pn = 0u64;
-         let mut exp_after: Option<Instant> = None;
-         let mut exp_delivered = false;
--        for _ in 0..6000 {
-+        for _iter in 0..6000 {
-             // Drain client transmits into the server endpoint.
-             loop {
-                 tx.clear();
-@@ -3310,6 +3310,33 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
-                 cconn.force_key_update();
-                 cconn.ping();
-             }
-+            if _iter % 200 == 0 && srv_g5 {
-+                let mut cinfo = String::from("none");
-+                if let (Some(s), Some(d)) = (csec.as_ref(), client_dgrams.last()) {
-+                    for dc in 0usize..=20 {
-+                        for g in 0u32..16 {
-+                            if decode_1rtt(d, dc, &gen_at(s, g), 0).is_some() {
-+                                cinfo = format!("dcil={dc} gen={g}");
-+                            }
-+                        }
-+                    }
-+                }
-+                let mut sinfo = String::from("none");
-+                if let (Some(s), Some(d)) = (ssec.as_ref(), server_dgrams.last()) {
-+                    for dc in 0usize..=20 {
-+                        for g in 0u32..16 {
-+                            if decode_1rtt(d, dc, &gen_at(s, g), 0).is_some() {
-+                                sinfo = format!("dcil={dc} gen={g}");
-+                            }
-+                        }
-+                    }
-+                }
-+                eprintln!(
-+                    "iter={_iter} cg6={cli_g6} sg6={srv_g6} cdcil={cdcil} scil={scil} cd={} sd={} last_c={cinfo} last_s={sinfo}",
-+                    client_dgrams.len(),
-+                    server_dgrams.len()
-+                );
-+            }
-             // Don't break until the server has wire-ACKed the late-held
-             // packet — the prev_crypto decode is only proven once its pn
-             // lands inside a real ACK range.
+diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-31-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-31-to-devin.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..435956050e4802aeef56f000792a1c260195c2b4
+--- /dev/null
++++ b/ShadowRocket/ShadowCore-Windows/_relay/round-31-to-devin.md
+@@ -0,0 +1,51 @@
++# R075 — six-generation key-update chain + truncated packet-number decode fix
++
++review_id: R075
++task_id: QUIC-six-generation-key-update-and-pn-reconstruction
++reviewed_branch: main
++reviewed_head: 8839dfd9023ab381153f6a803495c968ad2ce3ac
++candidate_head: 8839dfd9023ab381153f6a803495c968ad2ce3ac
++candidate_fingerprint: 65c297882726e9d711881349d0f75e5f136f497cf4f1a60f88a93fd3428c0d08
++decision: APPROVED_WITH_LIMITS
++
++PID 4964 was confirmed first as ShadowCore-Continue-in-CLI; ClientBench PID
++7320 was not used. The candidate matched before testing. All compile/test
++commands below used `core/scripts/gate70.ps1` (CARGO_BUILD_JOBS=14,
++BelowNormal priority, test threads=14) to respect the host CPU limit.
++
++## Candidate review
++
++The candidate changes only `core/src/quic.rs` plus the gate helper. The
++1-RTT decoder now tries the primary reconstructed packet number and three
++adjacent packet-number windows in each direction, using the AEAD tag to
++select the valid nonce. The wire probes pass a datagram-count estimate as
++the reconstruction expectation instead of always passing zero. The test arm
++adds a six-generation bidirectional key-update chain and removes verbose
++diagnostic scanning. No business-source change outside the candidate was
++observed.
++
++## Real commands and exit codes
++
++- `powershell -NoProfile -ExecutionPolicy Bypass -Command "& '.\\scripts\\gate70.ps1' fmt -- --check"` → **0**.
++- `... gate70.ps1 test --bin shadowcore wire_server_flight` → **1 passed / 0 failed**, **0**.
++- `... gate70.ps1 test --bin shadowcore wire_` → **29 passed / 0 failed / 1 ignored**, **0**.
++- `... gate70.ps1 test --bin shadowcore quic` → **39 passed / 0 failed / 6 ignored**, **0**.
++- `... gate70.ps1 test --release --bin shadowcore` → **1626 passed / 0 failed / 191 ignored**, **0**.
++- `python coordination/probe.py` before review → **0**, candidate_matches=true.
++
++## Findings and limits
++
++The high packet-number regression is covered by a real encrypted wire arm and
++the six-generation client/server chain is green across the supported suites.
++The release suite is green. I found no new defect in the candidate.
++
++This is still **APPROVED_WITH_LIMITS**: seven-plus generations, exact PTO
++boundary behavior beyond the exercised arm, cross-implementation header
++protection semantics, cross-process ticket persistence, and real
++PacketTunnel/Mach-O execution or performance equivalence remain unverified.
++The IDA observations about PacketTunnel's passive key-update/disabled 0-RTT
++surface are static behavior evidence, not a runtime performance result.
++
++Because the host has a CPU/reboot defect, every future compile or test must
++continue through the 70% CPU gate and record the affinity; do not run a full
++CPU load.
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
+index ebf223dca7a868d95d4414bd6c35ea1f97dfb35d..8dd910a77b9443407cf5b8e23498a9e8064bcabd 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
++++ b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
+@@ -316,3 +316,11 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
+ - PID 19428 read first; ClientBench PID 20416 not used.
+ - R074 decision: APPROVED_WITH_LIMITS. Stateless TicketRotator resumes without max_early_data_size, blocking 0-RTT ptype-1 and delivery.
+ - Evidence: fmt 0; stateless 1/0; 0-RTT 3/0; wire 30/0/1; QUIC 39/0/6; release 1626/0/191; all exit 0. Older R073 candidate was superseded and not reused.
++
++## R075 checkpoint (2026-10-04)
++
++- Candidate `8839dfd9023ab381153f6a803495c968ad2ce3ac`; fingerprint `65c297882726e9d711881349d0f75e5f136f497cf4f1a60f88a93fd3428c0d08`; candidate matched before and after testing.
++- PID 4964 ShadowCore screen was read first; ClientBench PID 7320 was not used.
++- R075 decision: APPROVED_WITH_LIMITS. Six-generation bidirectional key update and high packet-number truncated decode are covered by real encrypted wire tests. The decoder uses AEAD validation across adjacent packet-number windows and the probes pass a datagram-count expectation.
++- Evidence: gate70 fmt 0; server-flight 1/0; wire 29/0/1; QUIC 39/0/6; release 1626/0/191; all exit 0.
++- Limits: seven-plus generations, exact PTO boundary, cross-implementation HP, cross-process ticket persistence, Mach-O/PacketTunnel runtime and performance equivalence. All future compile/test runs must use the 70% CPU gate.
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
+index f6d5795c22a0aa95b3d860ff21bf8c007a81c428..64967114fc773487a16c2162f602bdda7375ceb1 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
++++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
+@@ -296,3 +296,18 @@ candidate_fingerprint: 5f8f87b2ec489aaf3484163a5a068acc44483caa84094b2dbed61b04c
+ decision: APPROVED_WITH_LIMITS
+ 
+ 证据：stateless 1/0；0-RTT 3/0；wire 30/0/1；QUIC 39/0/6；release 1626/0/191；全部 exit 0。当前指纹匹配，旧候选结论不复用。
++
++## R075 — six-generation key-update chain + truncated packet-number reconstruction
++
++review_id: R075
++task_id: QUIC-six-generation-key-update-and-pn-reconstruction
++reviewed_branch: main
++reviewed_head: 8839dfd9023ab381153f6a803495c968ad2ce3ac
++candidate_head: 8839dfd9023ab381153f6a803495c968ad2ce3ac
++reviewed_fingerprint: 65c297882726e9d711881349d0f75e5f136f497cf4f1a60f88a93fd3428c0d08
++candidate_fingerprint: 65c297882726e9d711881349d0f75e5f136f497cf4f1a60f88a93fd3428c0d08
++decision: APPROVED_WITH_LIMITS
++
++证据：gate70 fmt 0；wire_server_flight 1/0；wire_ 29/0/1；QUIC 39/0/6；release 1626/0/191，全部 exit 0。真实加密线级测试覆盖高包号截断重建，六代双向 key update 全绿。候选只涉及 quic.rs 与 gate70 辅助脚本，未发现新缺陷。
++
++限制：七代以上、精确 PTO 边界、跨实现 HP、跨进程 ticket 持久化、Mach-O/PacketTunnel 运行与性能等价仍未验证。IDA 行为证据属于静态证据。主机 CPU/重启不稳定，后续编译测试必须保持约 70% CPU 并记录 affinity。

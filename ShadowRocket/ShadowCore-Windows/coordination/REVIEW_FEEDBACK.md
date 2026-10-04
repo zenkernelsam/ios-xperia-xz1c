@@ -296,3 +296,18 @@ candidate_fingerprint: 5f8f87b2ec489aaf3484163a5a068acc44483caa84094b2dbed61b04c
 decision: APPROVED_WITH_LIMITS
 
 证据：stateless 1/0；0-RTT 3/0；wire 30/0/1；QUIC 39/0/6；release 1626/0/191；全部 exit 0。当前指纹匹配，旧候选结论不复用。
+
+## R075 — six-generation key-update chain + truncated packet-number reconstruction
+
+review_id: R075
+task_id: QUIC-six-generation-key-update-and-pn-reconstruction
+reviewed_branch: main
+reviewed_head: 8839dfd9023ab381153f6a803495c968ad2ce3ac
+candidate_head: 8839dfd9023ab381153f6a803495c968ad2ce3ac
+reviewed_fingerprint: 65c297882726e9d711881349d0f75e5f136f497cf4f1a60f88a93fd3428c0d08
+candidate_fingerprint: 65c297882726e9d711881349d0f75e5f136f497cf4f1a60f88a93fd3428c0d08
+decision: APPROVED_WITH_LIMITS
+
+证据：gate70 fmt 0；wire_server_flight 1/0；wire_ 29/0/1；QUIC 39/0/6；release 1626/0/191，全部 exit 0。真实加密线级测试覆盖高包号截断重建，六代双向 key update 全绿。候选只涉及 quic.rs 与 gate70 辅助脚本，未发现新缺陷。
+
+限制：七代以上、精确 PTO 边界、跨实现 HP、跨进程 ticket 持久化、Mach-O/PacketTunnel 运行与性能等价仍未验证。IDA 行为证据属于静态证据。主机 CPU/重启不稳定，后续编译测试必须保持约 70% CPU 并记录 affinity。

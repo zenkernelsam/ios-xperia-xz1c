@@ -316,3 +316,11 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - PID 19428 read first; ClientBench PID 20416 not used.
 - R074 decision: APPROVED_WITH_LIMITS. Stateless TicketRotator resumes without max_early_data_size, blocking 0-RTT ptype-1 and delivery.
 - Evidence: fmt 0; stateless 1/0; 0-RTT 3/0; wire 30/0/1; QUIC 39/0/6; release 1626/0/191; all exit 0. Older R073 candidate was superseded and not reused.
+
+## R075 checkpoint (2026-10-04)
+
+- Candidate `8839dfd9023ab381153f6a803495c968ad2ce3ac`; fingerprint `65c297882726e9d711881349d0f75e5f136f497cf4f1a60f88a93fd3428c0d08`; candidate matched before and after testing.
+- PID 4964 ShadowCore screen was read first; ClientBench PID 7320 was not used.
+- R075 decision: APPROVED_WITH_LIMITS. Six-generation bidirectional key update and high packet-number truncated decode are covered by real encrypted wire tests. The decoder uses AEAD validation across adjacent packet-number windows and the probes pass a datagram-count expectation.
+- Evidence: gate70 fmt 0; server-flight 1/0; wire 29/0/1; QUIC 39/0/6; release 1626/0/191; all exit 0.
+- Limits: seven-plus generations, exact PTO boundary, cross-implementation HP, cross-process ticket persistence, Mach-O/PacketTunnel runtime and performance equivalence. All future compile/test runs must use the 70% CPU gate.
