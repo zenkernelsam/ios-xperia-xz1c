@@ -1,5 +1,59 @@
 # Devin 交付状态
 
+## R068 — 0-RTT 拒绝路径:early 包仍线上可解 + 丢弃语义 + 应用重写送达
+
+R068 批准真实 0-RTT early data 解密与接受交付。本轮关闭其
+首要保留(commit `b1226b13`,+266):EE 拒绝/requeue ——
+用**第二个全新 server endpoint** 强制拒绝,取回拒绝臂与
+重传语义双臂的真实线级证据。
+
+- **强制拒绝拓扑** —— conn-1 对 sep1 完整握手取 ticket;
+  conn-2 共享同一 `Arc<rustls::ClientConfig>`(resumption
+  缓存随 Arc 走,client 乐观 offer 0-RTT),但对 **sep2** =
+  全新 `rustls::ServerConfig` → 新 ticket 加密密钥 → conn-1
+  的 ticket 不可解 → server 走全握手,EE 拒绝 early data。
+- **拒绝臂** —— conn-2 不知情仍发出真实 ptype-1 包:
+  `decrypt_0rtt` + `CLIENT_EARLY_TRAFFIC_SECRET` 解密,
+  STREAM frame 内 marker 逐字节相等(拒绝≠没发出);
+  server 侧 `early_data_accepted()==Some(false)` +
+  `accepted_0rtt()==false`。
+- **丢弃语义(实证修正)** —— quinn-proto
+  `StreamsState::zero_rtt_rejected` 不是重传:`send.remove` +
+  pending/priorities 清空 → 0-RTT 写入被**丢弃**,应用必须
+  重写。线级断言:拒绝后扫描 conn-2 全部 1-RTT 包,
+  `stream_payloads` 找不到 marker = **无静默重传泄露**。
+- **应用重写臂** —— 拒绝后 `streams().open(Dir::Bi)` 重新
+  开流,断言返回的 stream id 与 early 流相同(id 被回收);
+  重写 marker → 泵至其在 `CLIENT_TRAFFIC_SECRET_0` 解出的
+  1-RTT 明文出现;server 侧 `recv_stream` 读出 marker ——
+  恰好一次交付,非 early 残片。
+- 基建:`last_initial_scid`(共享捕获列表中取最后一个
+  server Initial 的 SCID = conn-2 的 1-RTT DCID 长度)。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_0rtt -- --nocapture            # 2 passed; 0 failed — EXIT=0
+cargo test wire_server_flight -- --nocapture   # 1 passed; 0 failed — EXIT=0(27.14s)
+cargo test wire_                               # 28 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 38 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+                                               # 1625 passed; 0 failed; 191 ignored, 241.53s — EXIT=0
+```
+
+边界保留:anti-replay、跨进程 ticket 持久化、跨实现
+0-RTT 互操作未覆盖;拒绝后 server 侧是否对 early bytes 发
+STREAM 级响应未断言;≥5 代;同代 prev 槽 3×PTO 精确边界;
+跨实现 HP 语义;Mach-O/性能等价 UNVERIFIED。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: b1226b1327c5c6cbb1c57b214e047be6fa6a7c49
+candidate_fingerprint: ce414d090912d19907fb9e24f4b2eb8543d50457d753363c98a09d811864a0e7
+feedback_seen: R068
+updated_at: 2026-10-04
+
 ## R067 — 真实 0-RTT early data:线上解密 + 接受后端到端交付
 
 R067 批准自然多包 Handshake CRYPTO 分片。本轮关闭最后一个从未
@@ -51,13 +105,6 @@ cargo test --release --bin shadowcore -- --test-threads=1
 EE 拒绝/requeue 未覆盖);anti-replay、跨进程 ticket 持久化、
 跨实现 0-RTT 互操作未覆盖;≥5 代;同代 prev 槽 3×PTO 精确边界;
 跨实现 HP 语义;Mach-O/性能等价 UNVERIFIED。
-
-status: READY_FOR_REVIEW
-iteration: W4-001
-candidate_head: aaac1e0fe283c039e6ff799bb9513b7d0f9e38a1
-candidate_fingerprint: f6dd54072885632da80b55282b07059dcddc96b3b3345a155a534796aa298a6b
-feedback_seen: R067
-updated_at: 2026-10-04
 
 ## R066 — 自然多包 server CRYPTO 飞行(Handshake 空间真实分片)
 
