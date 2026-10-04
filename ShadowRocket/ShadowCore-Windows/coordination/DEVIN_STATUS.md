@@ -1,5 +1,50 @@
 # Devin 交付状态
 
+## R065 — 四代更新链 + key-discard 过期代静默拒绝
+
+R065 批准并发更新、严格丢包 ACK-gap 与 prev_crypto ACK 覆盖,保
+留"四代以上、key-discard 过期后旧密钥静默拒绝未直接证明"。本轮
+一次关闭两者(commit `48d33256`):
+
+- **Stage-4(交替发起 s→c→s→c)** —— client 在 gen-3 双向上线
+  后发起第四次更新:gen-4 双向流量断言,pn 跨四代单一 expected
+  连续滚动;phase 位第二次翻回 0。
+- **过期代静默拒绝证明** —— 扣留首个 **gen-2** client 包,等
+  **gen-4 上线后**才经 `sep.handle` 补投:此时 server 的 gen-2
+  密钥连 `prev_crypto` 槽位都已淘汰 → 包不可解 → 静默丢弃 → 其
+  pn 永不进入 server 的 1-RTT pn 空间 → **永不 ACK**。断言
+  `stale_delivered=true`(确实喂给了 endpoint)+ `!stale_acked`
+  (任何已解 server ACK range 都不含其 pn)。与 R064 的丢包臂区
+  分:丢包是"未收到→不 ACK",本轮是"收到了但密钥已弃→静默
+  丢弃→不 ACK" —— RFC 9001 §6.4 key-discard 拒绝路径的确定性
+  线级证据(不依赖 3×PTO 估时:prev 槽单代位,gen-4 时 gen-2 必
+  被淘汰)。
+- 既有臂全保留:并发 stage-1、held gen-1 延迟投递须被 ACK 覆盖、
+  dropped gen-1 永不 ACK 但 ACK 覆盖更高 pn、无 CONNECTION_CLOSE。
+- 六例(3 套件 × Retry)全过,29.82s。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_server_flight -- --nocapture  # 1 passed; 0 failed — EXIT=0(6 例)
+cargo test wire_                               # 26 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 36 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+                                               # 1623 passed; 0 failed; 191 ignored, 249.87s — EXIT=0
+```
+
+边界保留:≥5 代;静默丢弃仅覆盖 client→server 方向与"代际过期"
+形态(非 3×PTO 定时器精确边界的同代 prev 槽拒绝);跨实现 HP 语
+义;自然多片 server Initial;Mach-O/性能等价 UNVERIFIED。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: 待 probe 填充
+candidate_fingerprint: 待 probe 填充
+feedback_seen: R065
+updated_at: 2026-10-04
+
 ## R064 — 并发同时发起更新 + 严格丢包 ACK-gap 线级证明
 
 R064 批准三代交替更新与延迟投递 prev_crypto,保留"并发同时更
@@ -41,13 +86,6 @@ cargo test --release --bin shadowcore -- --test-threads=1
 断言证明"未收到→永不 ACK",非"收到但密钥已弃→静默丢弃");
 丢包仅覆盖 client→server 方向单包;跨实现 HP 语义;自然多片
 server Initial;Mach-O/性能等价 UNVERIFIED。
-
-status: READY_FOR_REVIEW
-iteration: W4-001
-candidate_head: a7f1931c733afc65242a25ba4b4d96927e43c49e
-candidate_fingerprint: 9899ba642783ac05e35f7614afeda4560140770f8777b0dd393cc7531247168b
-feedback_seen: R064
-updated_at: 2026-10-04
 
 ## R063 — 三代更新链(交替发起)+ 跨代延迟投递 prev_crypto
 
