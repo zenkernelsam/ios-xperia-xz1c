@@ -1,5 +1,66 @@
 # Devin 交付状态
 
+## R070 — stateless ticketer:0-RTT 跨实例重放被构造性关闭(RFC8446 §8.1)
+
+R070 批准 R069 的双臂证据。本轮关闭其首个保留 —— "真
+ticketer(无状态密钥)"反例臂(commit `90ba484b`,+338),
+并得到一个比原设计更强的结论:在 rustls 上跨实例 0-RTT
+重放**构造上不可能**,两条配置路径都被封死。
+
+- **rustls §8.1 策略(源码层实证)** ——
+  `server/tls13.rs::emit_ticket`:stateless ticket **不写入**
+  `max_early_data_size` 扩展("We implement RFC8446 section
+  8.1: by enforcing that 0-RTT is only possible if using
+  stateful resumption");`early_data_configured` 另在
+  `handle_client_hello` 处再闸 `!ticketer.enabled()`。
+- **`wire_0rtt_stateless_ticketer_blocks_early_data`** ——
+  `stls.ticketer = crypto::ring::Ticketer`(AEAD
+  TicketRotator,密钥在单个 ServerConfig 内生成一次 →
+  sep/sep_replay 共享 `Arc<QuicServerConfig>` 皆可解)。
+- **conn-2 断言链** —— `has_0rtt()==false`(ticket 无
+  early-data 许可);派生的 `CLIENT_EARLY_TRAFFIC_SECRET`
+  (rustls 对 resumption 无条件派生)**解不开任何线上包**;
+  全捕获跨 coalesce 走查 **0 个 ptype-1 长包头**;conn-2
+  server Handshake CRYPTO 流重组 → TLS 消息走查有
+  EE(0x08)无 Certificate(0x0b)/CV(0x0f)= 真 resumption。
+- **重放臂(决定性)** —— conn-2 完整 flight 原样喂
+  `sep_replay`:replay Initial 建新 conn 并发出 flight;CID
+  过滤 + 全 keylog 逐试解得 EE 且无 Certificate ——
+  **无状态 ticket 本身在全新 endpoint 上真实 resume**
+  (ticket 层确可跨实例重放),但 `!has_0rtt()` —— 0-RTT
+  窗口在 ticket 签发策略处就已关闭,与传输层无关。
+- 基建:`hs_msgs` 闭包(CID 过滤 + 全量 keylog 试解 +
+  `reassemble` + TLS 消息类型走查);`has_ptype1`(跨
+  coalesce 的 ptype-1 探测);`stls.key_log` 使 replay conn
+  密钥可见。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_0rtt_stateless                   # 1 passed; 0 failed — EXIT=0
+cargo test wire_0rtt                             # 3 passed; 0 failed — EXIT=0
+cargo test wire_server_flight                    # 1 passed; 0 failed — EXIT=0(54.77s)
+cargo test wire_                                 # 29 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                  # 39 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt -- --check                             # exit 0(fmt 应用后)
+cargo test --release --bin shadowcore -- --test-threads=1
+    # 1624 passed; 2 failed; 191 ignored, 233.53s — EXIT=101
+    # 失败:brook::udp_layer_stamps_odd_time_before_the_address
+    # 与 tls::shutdown_write_queues_close_notify_once…drain
+    # (并发/时序测试,与本包 quic.rs 无关);隔离复跑各 1/0,0.01s
+```
+
+边界保留:跨进程 ticket 持久化、跨实现 0-RTT 互操作未覆盖;
+≥5 代;同代 prev 槽 3×PTO 精确边界;跨实现 HP 语义;
+Mach-O/性能等价 UNVERIFIED。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: 90ba484b4ecd2c477f0b4c67b05115d5a9ebdd3f
+candidate_fingerprint: 1fa9c7c14baef94f17c4b4a4ddd8bfce690164115ae857f78e24314fd4b5bf79
+feedback_seen: R070
+updated_at: 2026-10-04
+
 ## R069 — 0-RTT anti-replay 双臂 + 拒绝侧 server 流级静默
 
 R069 批准拒绝/丢弃/重写。本轮关闭两项(commit `c164e24b`):
@@ -46,13 +107,6 @@ cargo test --release --bin shadowcore -- --test-threads=1
 未覆盖(默认配置实证为单次消费);跨进程 ticket 持久化、跨
 实现 0-RTT 互操作未覆盖;≥5 代;同代 prev 槽 3×PTO 精确边界;
 跨实现 HP 语义;Mach-O/性能等价 UNVERIFIED。
-
-status: READY_FOR_REVIEW
-iteration: W4-001
-candidate_head: c164e24bbee85ac246a802b6f86e1e3c844748b3
-candidate_fingerprint: fb1c4c1fa9228064669546eeb9de08c95eb821a769719960d54ec693a6d5a553
-feedback_seen: R069
-updated_at: 2026-10-04
 
 ## R068 — 0-RTT 拒绝路径:early 包仍线上可解 + 丢弃语义 + 应用重写送达
 
