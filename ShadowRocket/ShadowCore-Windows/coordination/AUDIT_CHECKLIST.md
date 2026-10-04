@@ -288,3 +288,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - PID 19428 ShadowCore read first; ClientBench PID 20416 not used.
 - R070 decision: APPROVED_WITH_LIMITS. Rejection endpoint decodes ptype-1 but drops early stream state; application rewrite on same stream id reaches server once via 1-RTT.
 - Evidence: fmt 0; 0-RTT 2/0; wire 29/0/1; QUIC 38/0/6; release 1625/0/191; all exit 0. Limits: server response to rejected early data, anti-replay, ticket persistence/interop, five-plus/PTO/HP, Mach-O/performance.
+
+## R071 checkpoint (2026-10-04)
+
+- Candidate 90ba484b4ecd2c477f0b4c67b05115d5a9ebdd3f; fingerprint 1fa9c7c14baef94f17c4b4a4ddd8bfce690164115ae857f78e24314fd4b5bf79; candidate matched before/after.
+- PID 19428 read first; ClientBench PID 20416 not used.
+- R071 decision: APPROVED_WITH_LIMITS. Stateless Ticketer cross-endpoint resume is real, but rustls omits max_early_data_size and blocks 0-RTT; replay flight has no ptype-1 and no early delivery.
+- Evidence: stateless 1/0; 0-RTT 3/0; wire 29/0/1; QUIC 38/0/6; release initial 1624/2/191 with two unrelated flakes, isolated reruns green. Limits: custom true-stateless 0-RTT counterexample, cross-process persistence/interop, five-plus/PTO/HP, Mach-O/performance.

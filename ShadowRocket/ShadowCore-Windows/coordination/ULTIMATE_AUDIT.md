@@ -351,3 +351,7 @@ Candidate 39966400 / fingerprint ce414d09 proves an early-data rejection path at
 ## R070 — rejected 0-RTT requeue audit approved with limits
 
 Candidate c164e24b / fingerprint fb1c4c1f confirms the fresh-endpoint rejection path: early STREAM bytes are wire-decrypted but discarded, with no silent retransmission; an explicit application rewrite on the recycled stream id is delivered exactly once over 1-RTT. Evidence: 0-RTT 2/0, wire 29/0/1, QUIC 38/0/6, release 1625/0/191, all exit 0. Server response to rejected bytes, anti-replay, cross-process tickets/interop, five-plus updates, PTO/HP, Mach-O and PacketTunnel performance remain unverified.
+
+## R071 — stateless Ticketer 0-RTT block approved with limits
+
+Candidate 90ba484b / fingerprint 1fa9c7c1 proves rustls stateless Ticketer can resume across endpoints while omitting max_early_data_size, so conn-2 has_0rtt=false and no ptype-1 appears; replay flight completes a full handshake without early delivery. Directional tests pass; release had two unrelated flakes with isolated green reruns. A custom stateless ticket that permits 0-RTT, cross-process persistence, interop, five-plus updates, Mach-O and PacketTunnel performance remain unverified.

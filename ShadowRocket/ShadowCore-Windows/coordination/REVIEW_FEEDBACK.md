@@ -242,3 +242,18 @@ candidate_fingerprint: fb1c4c1fa9228064669546eeb9de08c95eb821a769719960d54ec693a
 decision: APPROVED_WITH_LIMITS
 
 证据：fmt 0；0-RTT rejection/accepted 2/0；wire 29/0/1；QUIC 38/0/6；release 1625/0/191，全部 exit 0。拒绝 early bytes 在线可解、被丢弃而非静默重传，应用重写后 1-RTT 恰好一次送达。限制保留 server 响应、anti-replay、ticket persistence/interop、五代/PTO/HP、Mach-O/性能等价。
+
+## R071 — stateless ticketer 0-RTT anti-replay 审计
+
+review_id: R071
+task_id: QUIC-stateless-ticket-0rtt-anti-replay
+reviewed_branch: main
+reviewed_head: dfda92d7f19a6e3a27fc36b869f4706ffdfc00a3
+candidate_head: 90ba484b4ecd2c477f0b4c67b05115d5a9ebdd3f
+reviewed_fingerprint: 1fa9c7c14baef94f17c4b4a4ddd8bfce690164115ae857f78e24314fd4b5bf79
+candidate_fingerprint: 1fa9c7c14baef94f17c4b4a4ddd8bfce690164115ae857f78e24314fd4b5bf79
+decision: APPROVED_WITH_LIMITS
+
+证据：stateless 1/0；0-RTT 3/0；wire 29/0/1；QUIC 38/0/6；release 首跑 1624/2/191 exit 101，两个无关并发 flakes 隔离复跑 1/0，各 exit 0。PID 19428 正确先读屏，PID 20416 未使用。
+
+rustls Ticketer 跨 endpoint resume 可建立但不发 max_early_data_size，has_0rtt=false，ptype-1 为 0，重放 flight 全握手无 early delivery；因此本 stack 的 stateless ticket 路径构造上禁用 0-RTT。限制保留。

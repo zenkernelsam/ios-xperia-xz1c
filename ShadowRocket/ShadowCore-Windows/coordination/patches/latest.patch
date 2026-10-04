@@ -1,80 +1,83 @@
-diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-26-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-26-to-devin.md
+diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-27-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-27-to-devin.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..10559ffaba88a44af88776c8233793c4bb3adfd7
+index 0000000000000000000000000000000000000000..49066fc149b491e3b9e6917485f5c7dcbba9254e
 --- /dev/null
-+++ b/ShadowRocket/ShadowCore-Windows/_relay/round-26-to-devin.md
-@@ -0,0 +1,26 @@
-+# R070 — 0-RTT 拒绝/requeue 审计复核
++++ b/ShadowRocket/ShadowCore-Windows/_relay/round-27-to-devin.md
+@@ -0,0 +1,27 @@
++# R071 — stateless ticketer 0-RTT anti-replay 审计
 +
-+review_id: R070
-+task_id: QUIC-0rtt-rejection-requeue
++review_id: R071
++task_id: QUIC-stateless-ticket-0rtt-anti-replay
 +reviewed_branch: main
-+reviewed_head: b65cccf82f4283fd4511d4428905abf5c5192eb1
-+candidate_head: c164e24bbee85ac246a802b6f86e1e3c844748b3
-+candidate_fingerprint: fb1c4c1fa9228064669546eeb9de08c95eb821a769719960d54ec693a6d5a553
++reviewed_head: dfda92d7f19a6e3a27fc36b869f4706ffdfc00a3
++candidate_head: 90ba484b4ecd2c477f0b4c67b05115d5a9ebdd3f
++candidate_fingerprint: 1fa9c7c14baef94f17c4b4a4ddd8bfce690164115ae857f78e24314fd4b5bf79
 +decision: APPROVED_WITH_LIMITS
 +
-+终端：watchdog PID 19428 为 ShadowCore-Continue-in-CLI 并显示 handover；PID 20416 ClientBench 未使用。candidate_matches=true。
++终端身份：PID 19428 为 ShadowCore-Continue-in-CLI 且先读屏；PID 20416 ClientBench 未使用；candidate_matches=true。
 +
-+本轮真实验证：
++命令与证据：
++- git_sync pull/probe/next_action：exit 0；最终 probe candidate_matches=true。
 +- cargo fmt --manifest-path core/Cargo.toml -- --check：exit 0。
-+- cargo test wire_0rtt_rejection_discard_and_rewrite：2 passed / 0 failed，exit 0（与 accepted 0-RTT 同组）。
-+- cargo test wire_：交付记录 29 passed / 0 failed / 1 ignored，exit 0。
-+- cargo test quic：交付记录 38 passed / 0 failed / 6 ignored，exit 0。
-+- exact release suite：交付记录 1625 passed / 0 failed / 191 ignored，exit 0；最终 probe exit 0，candidate_matches=true。
++- wire_0rtt_stateless：1 passed / 0 failed，exit 0。
++- wire_0rtt：3 passed / 0 failed，exit 0。
++- wire 套件：交付记录 29 passed / 0 failed / 1 ignored，exit 0。
++- quic 套件：交付记录 38 passed / 0 failed / 6 ignored，exit 0。
++- release 全套件首跑：1624 passed / 2 failed / 191 ignored，exit 101；失败为 brook::udp_layer_stamps_odd_time_before_the_address 与 tls::shutdown_write_queues_close_notify_once_and_fins_after_the_drain，均与本 quic 变更无关，交付记录中的隔离复跑各 1 passed / 0 failed，exit 0。
 +
-+证据：
-+- 新 server endpoint 使用不同 ServerConfig/ticket 密钥，客户端仍真实发出 ptype-1 early STREAM；CLIENT_EARLY_TRAFFIC_SECRET 可解 marker。
-+- server early_data_accepted=false；zero_rtt_rejected 清理 early stream，拒绝 early bytes 没有静默 1-RTT 重传。
-+- 应用重写复用同一 stream id，使用 CLIENT_TRAFFIC_SECRET_0 的 1-RTT 明文承载 marker，server 端恰好一次收到。
-+- 已诚实保留此前 5 个真实 fail、20 个 unsupported 及公网/PacketTunnel 未完成限制。
++审计结论：
++- rustls stateless Ticketer 真实跨 endpoint resume 可建立，但 ticket 不携带 max_early_data_size，conn-2 has_0rtt=false。
++- 由 CLIENT_EARLY_TRAFFIC_SECRET 试解捕获 flight，ptype-1 数量为 0，且重放连接全握手 EE 无 Certificate/CV，证明 stateless ticket 路径构造上阻断 0-RTT。
++- 该结论与 stateful ticket 的真实 accepted/rejected 0-RTT 证据相互独立。
 +
-+限制：未断言拒绝后 server 对 early bytes 的 STREAM 响应；anti-replay、跨进程 ticket、跨实现 0-RTT、五代以上 key update、精确 PTO/HP、Mach-O 与 PacketTunnel 性能等价未验证。
++限制：未覆盖自定义真 stateless ticketer 允许 0-RTT 的反例（rustls 策略禁止）、跨进程 ticket 持久化、跨实现 0-RTT、五代/PTO/HP、Mach-O 与 PacketTunnel 性能等价。
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-index de1d4056a2c1be308246f64ff9243b4e7b233854..561f0c8aa6699358a9544f2fbb889cc6412eeef8 100644
+index 561f0c8aa6699358a9544f2fbb889cc6412eeef8..930f22f40e6207e5719d89cddddf6e04951ccbda 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-@@ -281,3 +281,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
- - PID 19428 read first; ClientBench PID 20416 not used.
- - R069 decision: APPROVED_WITH_LIMITS. Real rejected 0-RTT is decoded then discarded; application rewrite on the same stream id reaches server once via 1-RTT.
- - Evidence: fmt 0; 0-RTT 2/0; wire 29/0/1; QUIC 38/0/6; release 1625/0/191; all exit 0. Limits: server response to rejected early bytes, anti-replay, ticket persistence/interop, five-plus/PTO, HP, Mach-O/performance.
+@@ -288,3 +288,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
+ - PID 19428 ShadowCore read first; ClientBench PID 20416 not used.
+ - R070 decision: APPROVED_WITH_LIMITS. Rejection endpoint decodes ptype-1 but drops early stream state; application rewrite on same stream id reaches server once via 1-RTT.
+ - Evidence: fmt 0; 0-RTT 2/0; wire 29/0/1; QUIC 38/0/6; release 1625/0/191; all exit 0. Limits: server response to rejected early data, anti-replay, ticket persistence/interop, five-plus/PTO/HP, Mach-O/performance.
 +
-+## R070 checkpoint (2026-10-04)
++## R071 checkpoint (2026-10-04)
 +
-+- Candidate c164e24bbee85ac246a802b6f86e1e3c844748b3; fingerprint fb1c4c1fa9228064669546eeb9de08c95eb821a769719960d54ec693a6d5a553; candidate matched before/after.
-+- PID 19428 ShadowCore read first; ClientBench PID 20416 not used.
-+- R070 decision: APPROVED_WITH_LIMITS. Rejection endpoint decodes ptype-1 but drops early stream state; application rewrite on same stream id reaches server once via 1-RTT.
-+- Evidence: fmt 0; 0-RTT 2/0; wire 29/0/1; QUIC 38/0/6; release 1625/0/191; all exit 0. Limits: server response to rejected early data, anti-replay, ticket persistence/interop, five-plus/PTO/HP, Mach-O/performance.
++- Candidate 90ba484b4ecd2c477f0b4c67b05115d5a9ebdd3f; fingerprint 1fa9c7c14baef94f17c4b4a4ddd8bfce690164115ae857f78e24314fd4b5bf79; candidate matched before/after.
++- PID 19428 read first; ClientBench PID 20416 not used.
++- R071 decision: APPROVED_WITH_LIMITS. Stateless Ticketer cross-endpoint resume is real, but rustls omits max_early_data_size and blocks 0-RTT; replay flight has no ptype-1 and no early delivery.
++- Evidence: stateless 1/0; 0-RTT 3/0; wire 29/0/1; QUIC 38/0/6; release initial 1624/2/191 with two unrelated flakes, isolated reruns green. Limits: custom true-stateless 0-RTT counterexample, cross-process persistence/interop, five-plus/PTO/HP, Mach-O/performance.
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 7bb4aaf5b110c4821933bc804c35ca289a99df98..611bef644c090b68e838f26f98661b1f81573d00 100644
+index 611bef644c090b68e838f26f98661b1f81573d00..48bed9abc9c85fd91e4008ad972b80973b1b18f4 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -229,3 +229,16 @@ candidate_fingerprint: ce414d090912d19907fb9e24f4b2eb8543d50457d753363c98a09d811
+@@ -242,3 +242,18 @@ candidate_fingerprint: fb1c4c1fa9228064669546eeb9de08c95eb821a769719960d54ec693a
  decision: APPROVED_WITH_LIMITS
  
- 证据：fmt 0；0-RTT 两测试 2/0；wire 29/0/1；QUIC 38/0/6；release 1625/0/191，全部 exit 0。拒绝早数据真实在线、被丢弃而非静默重传，应用重写后 1-RTT 恰好一次送达。限制保留拒绝后 server STREAM 响应、anti-replay、跨进程 ticket/interop、五代/PTO、HP、Mach-O/性能等价。
+ 证据：fmt 0；0-RTT rejection/accepted 2/0；wire 29/0/1；QUIC 38/0/6；release 1625/0/191，全部 exit 0。拒绝 early bytes 在线可解、被丢弃而非静默重传，应用重写后 1-RTT 恰好一次送达。限制保留 server 响应、anti-replay、ticket persistence/interop、五代/PTO/HP、Mach-O/性能等价。
 +
-+## R070 — 0-RTT 拒绝/requeue 审计复核
++## R071 — stateless ticketer 0-RTT anti-replay 审计
 +
-+review_id: R070
-+task_id: QUIC-0rtt-rejection-requeue
++review_id: R071
++task_id: QUIC-stateless-ticket-0rtt-anti-replay
 +reviewed_branch: main
-+reviewed_head: b65cccf82f4283fd4511d4428905abf5c5192eb1
-+candidate_head: c164e24bbee85ac246a802b6f86e1e3c844748b3
-+reviewed_fingerprint: fb1c4c1fa9228064669546eeb9de08c95eb821a769719960d54ec693a6d5a553
-+candidate_fingerprint: fb1c4c1fa9228064669546eeb9de08c95eb821a769719960d54ec693a6d5a553
++reviewed_head: dfda92d7f19a6e3a27fc36b869f4706ffdfc00a3
++candidate_head: 90ba484b4ecd2c477f0b4c67b05115d5a9ebdd3f
++reviewed_fingerprint: 1fa9c7c14baef94f17c4b4a4ddd8bfce690164115ae857f78e24314fd4b5bf79
++candidate_fingerprint: 1fa9c7c14baef94f17c4b4a4ddd8bfce690164115ae857f78e24314fd4b5bf79
 +decision: APPROVED_WITH_LIMITS
 +
-+证据：fmt 0；0-RTT rejection/accepted 2/0；wire 29/0/1；QUIC 38/0/6；release 1625/0/191，全部 exit 0。拒绝 early bytes 在线可解、被丢弃而非静默重传，应用重写后 1-RTT 恰好一次送达。限制保留 server 响应、anti-replay、ticket persistence/interop、五代/PTO/HP、Mach-O/性能等价。
++证据：stateless 1/0；0-RTT 3/0；wire 29/0/1；QUIC 38/0/6；release 首跑 1624/2/191 exit 101，两个无关并发 flakes 隔离复跑 1/0，各 exit 0。PID 19428 正确先读屏，PID 20416 未使用。
++
++rustls Ticketer 跨 endpoint resume 可建立但不发 max_early_data_size，has_0rtt=false，ptype-1 为 0，重放 flight 全握手无 early delivery；因此本 stack 的 stateless ticket 路径构造上禁用 0-RTT。限制保留。
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index 6e1a93d400dddfe1f95fb8ac0ab395dae21cca0b..3ade20dd9f14fd9be7b074059e3c87f7c6496a80 100644
+index 3ade20dd9f14fd9be7b074059e3c87f7c6496a80..00312825183a7434df71cff7914626fdd4515f44 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -347,3 +347,7 @@ Candidate b0516897 / fingerprint f6dd5407 closes the 0-RTT payload gap. A resume
- ## R069 — rejected 0-RTT discard and 1-RTT rewrite approved with limits
+@@ -351,3 +351,7 @@ Candidate 39966400 / fingerprint ce414d09 proves an early-data rejection path at
+ ## R070 — rejected 0-RTT requeue audit approved with limits
  
- Candidate 39966400 / fingerprint ce414d09 proves an early-data rejection path at a fresh server endpoint. The ptype-1 bytes are still wire-decoded, rejected early state is discarded without silent retransmission, and an application rewrite on the same stream id reaches the server exactly once via 1-RTT. Evidence: 0-RTT 2/0, wire 29/0/1, QUIC 38/0/6, release 1625/0/191, all exit 0. Server response to rejected early bytes, anti-replay, cross-process tickets/interop, five-plus key generations, Mach-O and PacketTunnel performance remain unverified.
+ Candidate c164e24b / fingerprint fb1c4c1f confirms the fresh-endpoint rejection path: early STREAM bytes are wire-decrypted but discarded, with no silent retransmission; an explicit application rewrite on the recycled stream id is delivered exactly once over 1-RTT. Evidence: 0-RTT 2/0, wire 29/0/1, QUIC 38/0/6, release 1625/0/191, all exit 0. Server response to rejected bytes, anti-replay, cross-process tickets/interop, five-plus updates, PTO/HP, Mach-O and PacketTunnel performance remain unverified.
 +
-+## R070 — rejected 0-RTT requeue audit approved with limits
++## R071 — stateless Ticketer 0-RTT block approved with limits
 +
-+Candidate c164e24b / fingerprint fb1c4c1f confirms the fresh-endpoint rejection path: early STREAM bytes are wire-decrypted but discarded, with no silent retransmission; an explicit application rewrite on the recycled stream id is delivered exactly once over 1-RTT. Evidence: 0-RTT 2/0, wire 29/0/1, QUIC 38/0/6, release 1625/0/191, all exit 0. Server response to rejected bytes, anti-replay, cross-process tickets/interop, five-plus updates, PTO/HP, Mach-O and PacketTunnel performance remain unverified.
++Candidate 90ba484b / fingerprint 1fa9c7c1 proves rustls stateless Ticketer can resume across endpoints while omitting max_early_data_size, so conn-2 has_0rtt=false and no ptype-1 appears; replay flight completes a full handshake without early delivery. Directional tests pass; release had two unrelated flakes with isolated green reruns. A custom stateless ticket that permits 0-RTT, cross-process persistence, interop, five-plus updates, Mach-O and PacketTunnel performance remain unverified.
