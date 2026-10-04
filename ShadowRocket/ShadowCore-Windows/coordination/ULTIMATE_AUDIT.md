@@ -339,3 +339,7 @@ Candidate d497094b / fingerprint c8cd4d2e adds gen0..gen4 bidirectional updates 
 ## R067 — natural server Handshake CRYPTO fragmentation approved with limits
 
 Candidate 60260c51 / fingerprint 73435ebf adds a large certificate chain so real Handshake CRYPTO spans multiple packets and datagrams; offset continuation and reassembly reach server transport parameters. Server Initial ServerHello is structurally too small to naturally fragment, so that boundary is explicit. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Five-plus generations, exact PTO boundary, cross-implementation HP, Mach-O and PacketTunnel performance remain unverified.
+
+## R068 — real 0-RTT early data approved with limits
+
+Candidate b0516897 / fingerprint f6dd5407 closes the 0-RTT payload gap. A resumed second connection sends ptype-1 early data, the decoder recovers STREAM bytes from CLIENT_EARLY_TRAFFIC_SECRET, and the server application receives the exact marker. Evidence: 0-RTT 1/0, wire 27/0/1, QUIC 37/0/6, release 1624/0/191, all exit 0. Rejection/requeue, anti-replay, cross-process persistence/interop, five-plus key updates, PTO, Mach-O and PacketTunnel performance remain unverified.

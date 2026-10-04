@@ -1,86 +1,71 @@
-diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-23-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-23-to-devin.md
+diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-24-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-24-to-devin.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..66ef65c9f8bd843568374fbabc30cc2d7d5370bf
+index 0000000000000000000000000000000000000000..bed9f66963792bac7a03a50612467ec4f025a043
 --- /dev/null
-+++ b/ShadowRocket/ShadowCore-Windows/_relay/round-23-to-devin.md
++++ b/ShadowRocket/ShadowCore-Windows/_relay/round-24-to-devin.md
 @@ -0,0 +1,17 @@
-+# R067 — server Handshake CRYPTO 自然多包分片复审
++# R068 — 真实 0-RTT early data 线级复审
 +
-+review_id: R067
-+task_id: QUIC-server-handshake-natural-fragmentation
++review_id: R068
++task_id: QUIC-0rtt-early-data-wire
 +reviewed_branch: main
-+reviewed_head: 60260c51eee2d6b385ad65dc8ed78fc9235e8a21
-+candidate_head: 60260c51eee2d6b385ad65dc8ed78fc9235e8a21
-+candidate_fingerprint: 73435ebf7befc734c4d6a8ae457d75e814e11db3d6c3a85d46c18e37a8ebeed6
++reviewed_head: b0516897a2b12719dc1ac8a514eef8189624f362
++candidate_head: b0516897a2b12719dc1ac8a514eef8189624f362
++candidate_fingerprint: f6dd54072885632da80b55282b07059dcddc96b3b3345a155a534796aa298a6b
 +decision: APPROVED_WITH_LIMITS
 +
 +已先读 PID 23656 ShadowCore-Continue-in-CLI；PID 26476 ClientBench 未使用。candidate_matches=true。
 +
-+命令：git_sync pull 0；probe 0；next_action 0；fmt 0；server-flight 1/0 exit 0；wire 26/0/1 exit 0；QUIC 36/0/6 exit 0；exact release 1623/0/191 exit 0；最终 probe 0。
++命令：git_sync pull 0；probe 0；next_action 0；fmt 0；wire_0rtt 1/0 exit 0；wire 27/0/1 exit 0；QUIC 37/0/6 exit 0；exact release 1624/0/191 exit 0；最终 probe 0。
 +
-+证据：server 证书链改为 leaf+CA×8，使 Handshake CRYPTO 流 >1100B；真实 quinn wire 上跨多个 Handshake 包/datagram，hfrags 存在 offset>0 续片，reassemble 后 EncryptedExtensions 0x39 server TP 成功解析。server Initial 的 ServerHello 约 200B，结构上不自然分片，该限制如实保留。既有 gen0..gen4、并发、丢包、过期拒绝臂全部保留。
++证据：conn-1 完整握手取得 ticket；conn-2 复用同一 Arc ClientConfig、enable_early_data，connect 返回 has_0rtt；握手前写入 MARKER。线上 ptype=1 用 CLIENT_EARLY_TRAFFIC_SECRET 解密，STREAM frame 逐字节得到 MARKER；server early_data_accepted=true，应用 stream 读到完全相同字节，证明真实端到端交付。
 +
-+限制：server Initial 空间分片结构性不可达；≥5 代、同代 prev 3×PTO 精确边界、跨实现 HP、Mach-O 与 PacketTunnel 性能等价未验证。
++限制：EE 拒绝/requeue 路径本配置恒接受；anti-replay、跨进程 ticket 持久化、跨实现 0-RTT 互操作、五代以上 key update、精确 PTO、Mach-O 与 PacketTunnel 性能等价未验证。
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-index 5a3874cb70f852e9ed2cf2695a6c43beb5b2f588..e8ac69e0839db878a33b8c9069409b55cb240992 100644
+index e8ac69e0839db878a33b8c9069409b55cb240992..d2ae3ea25104a747a327afb3d7e25d67bb2e450c 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-@@ -260,3 +260,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
+@@ -267,3 +267,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
  - PID 23656 read first; PID 26476 not used.
- - R066 decision: APPROVED_WITH_LIMITS. Four-generation bidirectional chain and expired gen2 key-discard rejection are wire asserted.
- - Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0. Limits: fifth-plus generation, exact PTO boundary, cross-implementation HP, natural fragmentation, Mach-O/performance.
+ - R067 decision: APPROVED_WITH_LIMITS. Real server Handshake CRYPTO naturally spans multiple packets/datagrams with offset continuation and successful TP reassembly; server Initial fragmentation is structurally unreachable and remains explicit.
+ - Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0.
 +
-+## R067 checkpoint (2026-10-04)
++## R068 checkpoint (2026-10-04)
 +
-+- Candidate 60260c51eee2d6b385ad65dc8ed78fc9235e8a21; fingerprint 73435ebf7befc734c4d6a8ae457d75e814e11db3d6c3a85d46c18e37a8ebeed6; candidate matched before/after.
++- Candidate b0516897a2b12719dc1ac8a514eef8189624f362; fingerprint f6dd54072885632da80b55282b07059dcddc96b3b3345a155a534796aa298a6b; candidate matched before/after.
 +- PID 23656 read first; PID 26476 not used.
-+- R067 decision: APPROVED_WITH_LIMITS. Real server Handshake CRYPTO naturally spans multiple packets/datagrams with offset continuation and successful TP reassembly; server Initial fragmentation is structurally unreachable and remains explicit.
-+- Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0.
-diff --git a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-index 7d7439209eeb7f04d31f8a41eccff818d0b1b303..ba1dd4015f64bd494ee089370aadaebf3544983d 100644
---- a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-+++ b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-@@ -36,8 +36,8 @@ Mach-O/性能等价 UNVERIFIED。
- 
- status: READY_FOR_REVIEW
- iteration: W4-001
--candidate_head: 待 probe 填充
--candidate_fingerprint: 待 probe 填充
-+candidate_head: 60260c51eee2d6b385ad65dc8ed78fc9235e8a21
-+candidate_fingerprint: 73435ebf7befc734c4d6a8ae457d75e814e11db3d6c3a85d46c18e37a8ebeed6
- feedback_seen: R066
- updated_at: 2026-10-04
- 
++- R068 decision: APPROVED_WITH_LIMITS. Real 0-RTT ptype-1 STREAM decrypts and reaches server application stream via resumed conn-2.
++- Evidence: fmt 0; 0-RTT 1/0; wire 27/0/1; QUIC 37/0/6; release 1624/0/191; all exit 0. Limits: rejection/requeue, anti-replay, cross-process ticket/interop, five-plus key generations, PTO, Mach-O/performance.
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 7af60e1177e7900db3f1eb7e1f98f387423b77a3..dff241a46fd321a801d926fa111b5ef17316e41d 100644
+index dff241a46fd321a801d926fa111b5ef17316e41d..c4dd0d45296bf343576577d403f58c3cc0017f3a 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -190,3 +190,16 @@ candidate_fingerprint: c8cd4d2e626f770f3c27c5a1a1adaea392ebf4030aeb9c4e49da0e6a1
+@@ -203,3 +203,16 @@ candidate_fingerprint: 73435ebf7befc734c4d6a8ae457d75e814e11db3d6c3a85d46c18e37a
  decision: APPROVED_WITH_LIMITS
  
- 证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191，全部 exit 0。gen0..gen4 双向，过期 gen2 补投静默不 ACK。限制保留五代/精确 PTO 边界/跨实现 HP/自然分片/Mach-O/性能等价。
+ 证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191，全部 exit 0。真实大证书链使 Handshake CRYPTO 自然跨多包，offset>0 续片与 TP 重组解析均通过。Initial 分片结构性不可达。限制保留。
 +
-+## R067 — server Handshake CRYPTO 自然多包分片复审
++## R068 — 真实 0-RTT early data 线级复审
 +
-+review_id: R067
-+task_id: QUIC-server-handshake-natural-fragmentation
++review_id: R068
++task_id: QUIC-0rtt-early-data-wire
 +reviewed_branch: main
-+reviewed_head: 60260c51eee2d6b385ad65dc8ed78fc9235e8a21
-+candidate_head: 60260c51eee2d6b385ad65dc8ed78fc9235e8a21
-+reviewed_fingerprint: 73435ebf7befc734c4d6a8ae457d75e814e11db3d6c3a85d46c18e37a8ebeed6
-+candidate_fingerprint: 73435ebf7befc734c4d6a8ae457d75e814e11db3d6c3a85d46c18e37a8ebeed6
++reviewed_head: b0516897a2b12719dc1ac8a514eef8189624f362
++candidate_head: b0516897a2b12719dc1ac8a514eef8189624f362
++reviewed_fingerprint: f6dd54072885632da80b55282b07059dcddc96b3b3345a155a534796aa298a6b
++candidate_fingerprint: f6dd54072885632da80b55282b07059dcddc96b3b3345a155a534796aa298a6b
 +decision: APPROVED_WITH_LIMITS
 +
-+证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191，全部 exit 0。真实大证书链使 Handshake CRYPTO 自然跨多包，offset>0 续片与 TP 重组解析均通过。Initial 分片结构性不可达。限制保留。
++证据：fmt 0；0-RTT 1/0；wire 27/0/1；QUIC 37/0/6；release 1624/0/191，全部 exit 0。线上 0-RTT STREAM 解密并在 server 应用 stream 交付。限制保留拒绝/requeue、anti-replay、跨进程 ticket、interop、五代/PTO、Mach-O/性能等价。
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index 946a50c3ae17da4faed50604e0092db1712d585f..fcfc9383b5534ce1c2eb780858e04809ed191d94 100644
+index fcfc9383b5534ce1c2eb780858e04809ed191d94..2191074ba6c1ffab317882d9dae9407e966eff05 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -335,3 +335,7 @@ Candidate a7f1931c / fingerprint 9899ba64 adds same-iteration concurrent update,
- ## R066 — four-generation key update and key-discard rejection approved with limits
+@@ -339,3 +339,7 @@ Candidate d497094b / fingerprint c8cd4d2e adds gen0..gen4 bidirectional updates
+ ## R067 — natural server Handshake CRYPTO fragmentation approved with limits
  
- Candidate d497094b / fingerprint c8cd4d2e adds gen0..gen4 bidirectional updates and feeds an expired gen2 packet after gen4; the packet is silently rejected and absent from all ACK ranges. Existing concurrent update, loss gap and prev_crypto ACK assertions remain. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Fifth-plus generations, exact PTO boundary, cross-implementation HP, natural fragmentation, Mach-O and PacketTunnel performance remain unverified.
+ Candidate 60260c51 / fingerprint 73435ebf adds a large certificate chain so real Handshake CRYPTO spans multiple packets and datagrams; offset continuation and reassembly reach server transport parameters. Server Initial ServerHello is structurally too small to naturally fragment, so that boundary is explicit. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Five-plus generations, exact PTO boundary, cross-implementation HP, Mach-O and PacketTunnel performance remain unverified.
 +
-+## R067 — natural server Handshake CRYPTO fragmentation approved with limits
++## R068 — real 0-RTT early data approved with limits
 +
-+Candidate 60260c51 / fingerprint 73435ebf adds a large certificate chain so real Handshake CRYPTO spans multiple packets and datagrams; offset continuation and reassembly reach server transport parameters. Server Initial ServerHello is structurally too small to naturally fragment, so that boundary is explicit. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Five-plus generations, exact PTO boundary, cross-implementation HP, Mach-O and PacketTunnel performance remain unverified.
++Candidate b0516897 / fingerprint f6dd5407 closes the 0-RTT payload gap. A resumed second connection sends ptype-1 early data, the decoder recovers STREAM bytes from CLIENT_EARLY_TRAFFIC_SECRET, and the server application receives the exact marker. Evidence: 0-RTT 1/0, wire 27/0/1, QUIC 37/0/6, release 1624/0/191, all exit 0. Rejection/requeue, anti-replay, cross-process persistence/interop, five-plus key updates, PTO, Mach-O and PacketTunnel performance remain unverified.

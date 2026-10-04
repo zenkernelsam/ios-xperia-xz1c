@@ -267,3 +267,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - PID 23656 read first; PID 26476 not used.
 - R067 decision: APPROVED_WITH_LIMITS. Real server Handshake CRYPTO naturally spans multiple packets/datagrams with offset continuation and successful TP reassembly; server Initial fragmentation is structurally unreachable and remains explicit.
 - Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0.
+
+## R068 checkpoint (2026-10-04)
+
+- Candidate b0516897a2b12719dc1ac8a514eef8189624f362; fingerprint f6dd54072885632da80b55282b07059dcddc96b3b3345a155a534796aa298a6b; candidate matched before/after.
+- PID 23656 read first; PID 26476 not used.
+- R068 decision: APPROVED_WITH_LIMITS. Real 0-RTT ptype-1 STREAM decrypts and reaches server application stream via resumed conn-2.
+- Evidence: fmt 0; 0-RTT 1/0; wire 27/0/1; QUIC 37/0/6; release 1624/0/191; all exit 0. Limits: rejection/requeue, anti-replay, cross-process ticket/interop, five-plus key generations, PTO, Mach-O/performance.

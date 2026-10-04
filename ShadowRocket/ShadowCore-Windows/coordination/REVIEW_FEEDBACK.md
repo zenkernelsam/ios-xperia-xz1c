@@ -203,3 +203,16 @@ candidate_fingerprint: 73435ebf7befc734c4d6a8ae457d75e814e11db3d6c3a85d46c18e37a
 decision: APPROVED_WITH_LIMITS
 
 证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191，全部 exit 0。真实大证书链使 Handshake CRYPTO 自然跨多包，offset>0 续片与 TP 重组解析均通过。Initial 分片结构性不可达。限制保留。
+
+## R068 — 真实 0-RTT early data 线级复审
+
+review_id: R068
+task_id: QUIC-0rtt-early-data-wire
+reviewed_branch: main
+reviewed_head: b0516897a2b12719dc1ac8a514eef8189624f362
+candidate_head: b0516897a2b12719dc1ac8a514eef8189624f362
+reviewed_fingerprint: f6dd54072885632da80b55282b07059dcddc96b3b3345a155a534796aa298a6b
+candidate_fingerprint: f6dd54072885632da80b55282b07059dcddc96b3b3345a155a534796aa298a6b
+decision: APPROVED_WITH_LIMITS
+
+证据：fmt 0；0-RTT 1/0；wire 27/0/1；QUIC 37/0/6；release 1624/0/191，全部 exit 0。线上 0-RTT STREAM 解密并在 server 应用 stream 交付。限制保留拒绝/requeue、anti-replay、跨进程 ticket、interop、五代/PTO、Mach-O/性能等价。
