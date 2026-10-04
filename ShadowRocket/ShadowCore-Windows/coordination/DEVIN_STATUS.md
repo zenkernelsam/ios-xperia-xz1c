@@ -1,5 +1,50 @@
 # Devin 交付状态
 
+## R062 — 两代密钥更新链:远端发起 + 本地二次更新(gen 0→1→2)
+
+R062 批准双向 1-RTT 解码与单次密钥更新,保留"仅单次更新(并发
+二次更新/确认路径未断言)"。本轮把更新链扩到两代并反转发起方
+(commit `f38013a2`):
+
+- **Stage-1 远端发起** —— `done_on_wire`(HANDSHAKE_DONE 帧已解
+  出并喂给 client → 确认态)后置 `sconn.as_mut()` 的
+  `force_key_update() + ping()`:server 先换代,client 的接收侧
+  走 `incoming_key_update` 路径翻代,其后续发包即在 gen-1 下。
+- **Stage-2 本地二次** —— 泵循环每轮用 `gen_at`(sec → 第 n 代
+  `PacketKeys`,链式 `quic ku` + gen-0 HP 钉住)探每条捕获
+  datagram;client 侧 gen-1 包一旦出现(`has_gen`)才
+  `cconn.force_key_update() + ping()` → gen-2 流量,phase 位翻
+  回 0。break = `srv_g1 && cli_g1 && srv_g2 && cli_g2`。
+- **断言** —— 双向 `decode_1rtt` 各试 g0/g1/g2 旋转密钥,AEAD
+  tag 仲裁代际(非 phase 位);`gen0/gen1/gen2 > 0` 双向全断言,
+  pn 经单一 `expected`/`cexpected` 跨代连续滚动不重排。六例
+  (3 套件 × retry)全过。
+- 泵上限 4000→6000:两代更新 + 3×PTO key-discard 窗口在 1ms/iter
+  模拟时间内仍可覆盖。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_server_flight -- --nocapture  # 1 passed; 0 failed — EXIT=0(6 例,双向 gen-2 断言)
+cargo test wire_                               # 26 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 36 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+                                               # 1623 passed; 0 failed; 191 ignored, 234.66s — EXIT=0
+```
+
+边界保留:仅两代链式更新(≥3 代/并发同时更新/丢包下 prev_crypto
+竞态未断言);HP 不换代是 quinn-proto 实证行为(跨实现对端若按
+RFC 全换代 HP 需另行断言);key-discard 后的 old-secret 拒绝路径未
+断言;自然多片 server Initial;Mach-O/性能等价 UNVERIFIED。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: f38013a235b88470160abd1782c051f85d89f9fe
+candidate_fingerprint: 待 probe 填充
+feedback_seen: R062
+updated_at: 2026-10-04
+
 ## R061 — QUIC 密钥更新线级解码(双向)+ client→server 1-RTT
 
 R061 批准 server 1-RTT 短包头/HANDSHAKE_DONE 解码,保留"key
@@ -45,13 +90,6 @@ cargo test --release --bin shadowcore -- --test-threads=1
 实现互操作未覆盖 —— 若对端按 RFC 全换代 HP 则需另行断言);单次
 更新(并发二次更新/确认路径未断言);自然多片 server Initial;
 Mach-O/性能等价 UNVERIFIED。
-
-status: READY_FOR_REVIEW
-iteration: W4-001
-candidate_head: f0c1beeadafcf95255612a5f5745fb02930a8cba
-candidate_fingerprint: 7a0b174321db32a1f5e1264ad8950d2862fb596f09d89aa0897a11c5ac6bee4c
-feedback_seen: R061
-updated_at: 2026-10-04
 
 ## R060 — 1-RTT 短包头解密到 HANDSHAKE_DONE + odcid 语义修正
 
