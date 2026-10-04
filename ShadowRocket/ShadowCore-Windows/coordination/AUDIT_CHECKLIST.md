@@ -274,3 +274,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - PID 23656 read first; PID 26476 not used.
 - R068 decision: APPROVED_WITH_LIMITS. Real 0-RTT ptype-1 STREAM decrypts and reaches server application stream via resumed conn-2.
 - Evidence: fmt 0; 0-RTT 1/0; wire 27/0/1; QUIC 37/0/6; release 1624/0/191; all exit 0. Limits: rejection/requeue, anti-replay, cross-process ticket/interop, five-plus key generations, PTO, Mach-O/performance.
+
+## R069 checkpoint (2026-10-04)
+
+- Candidate 3996640086e975ce5e4e164255557bf1b50bb08b; fingerprint ce414d090912d19907fb9e24f4b2eb8543d50457d753363c98a09d811864a0e7; candidate matched before/after.
+- PID 19428 read first; ClientBench PID 20416 not used.
+- R069 decision: APPROVED_WITH_LIMITS. Real rejected 0-RTT is decoded then discarded; application rewrite on the same stream id reaches server once via 1-RTT.
+- Evidence: fmt 0; 0-RTT 2/0; wire 29/0/1; QUIC 38/0/6; release 1625/0/191; all exit 0. Limits: server response to rejected early bytes, anti-replay, ticket persistence/interop, five-plus/PTO, HP, Mach-O/performance.

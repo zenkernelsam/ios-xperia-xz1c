@@ -343,3 +343,7 @@ Candidate 60260c51 / fingerprint 73435ebf adds a large certificate chain so real
 ## R068 — real 0-RTT early data approved with limits
 
 Candidate b0516897 / fingerprint f6dd5407 closes the 0-RTT payload gap. A resumed second connection sends ptype-1 early data, the decoder recovers STREAM bytes from CLIENT_EARLY_TRAFFIC_SECRET, and the server application receives the exact marker. Evidence: 0-RTT 1/0, wire 27/0/1, QUIC 37/0/6, release 1624/0/191, all exit 0. Rejection/requeue, anti-replay, cross-process persistence/interop, five-plus key updates, PTO, Mach-O and PacketTunnel performance remain unverified.
+
+## R069 — rejected 0-RTT discard and 1-RTT rewrite approved with limits
+
+Candidate 39966400 / fingerprint ce414d09 proves an early-data rejection path at a fresh server endpoint. The ptype-1 bytes are still wire-decoded, rejected early state is discarded without silent retransmission, and an application rewrite on the same stream id reaches the server exactly once via 1-RTT. Evidence: 0-RTT 2/0, wire 29/0/1, QUIC 38/0/6, release 1625/0/191, all exit 0. Server response to rejected early bytes, anti-replay, cross-process tickets/interop, five-plus key generations, Mach-O and PacketTunnel performance remain unverified.

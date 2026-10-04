@@ -216,3 +216,16 @@ candidate_fingerprint: f6dd54072885632da80b55282b07059dcddc96b3b3345a155a534796a
 decision: APPROVED_WITH_LIMITS
 
 证据：fmt 0；0-RTT 1/0；wire 27/0/1；QUIC 37/0/6；release 1624/0/191，全部 exit 0。线上 0-RTT STREAM 解密并在 server 应用 stream 交付。限制保留拒绝/requeue、anti-replay、跨进程 ticket、interop、五代/PTO、Mach-O/性能等价。
+
+## R069 — 0-RTT 拒绝、丢弃与 1-RTT 重写复审
+
+review_id: R069
+task_id: QUIC-0rtt-rejection-requeue
+reviewed_branch: main
+reviewed_head: 3996640086e975ce5e4e164255557bf1b50bb08b
+candidate_head: 3996640086e975ce5e4e164255557bf1b50bb08b
+reviewed_fingerprint: ce414d090912d19907fb9e24f4b2eb8543d50457d753363c98a09d811864a0e7
+candidate_fingerprint: ce414d090912d19907fb9e24f4b2eb8543d50457d753363c98a09d811864a0e7
+decision: APPROVED_WITH_LIMITS
+
+证据：fmt 0；0-RTT 两测试 2/0；wire 29/0/1；QUIC 38/0/6；release 1625/0/191，全部 exit 0。拒绝早数据真实在线、被丢弃而非静默重传，应用重写后 1-RTT 恰好一次送达。限制保留拒绝后 server STREAM 响应、anti-replay、跨进程 ticket/interop、五代/PTO、HP、Mach-O/性能等价。
