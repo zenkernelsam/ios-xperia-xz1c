@@ -2916,6 +2916,10 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut stale: Option<Vec<u8>> = None;
         let mut stale_pn = 0u64;
         let mut stale_delivered = false;
+        let mut held_exp: Option<Vec<u8>> = None;
+        let mut exp_pn = 0u64;
+        let mut exp_after: Option<Instant> = None;
+        let mut exp_delivered = false;
         for _ in 0..6000 {
             // Drain client transmits into the server endpoint.
             loop {
@@ -2948,6 +2952,16 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     }
                     if dropped_pn.is_none() {
                         dropped_pn = Some(pn);
+                        continue;
+                    }
+                    // Withhold a THIRD gen-1 packet for the key-discard
+                    // TIMER arm: it is delivered while gen-1 is still
+                    // the server's `prev_crypto` generation — but only
+                    // after 3×PTO has elapsed, so the timer (not the
+                    // generation distance) is what kills it.
+                    if held_exp.is_none() && !exp_delivered {
+                        exp_pn = pn;
+                        held_exp = Some(dgram);
                         continue;
                     }
                 }
@@ -3131,15 +3145,18 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             let cli_g2 = has_gen(&client_dgrams, &csec, 2, cdcil);
             let cli_g3 = has_gen(&client_dgrams, &csec, 3, cdcil);
             let cli_g4 = has_gen(&client_dgrams, &csec, 4, cdcil);
+            let cli_g5 = has_gen(&client_dgrams, &csec, 5, cdcil);
             let srv_g1 = has_gen(&server_dgrams, &ssec, 1, scil);
             let srv_g2 = has_gen(&server_dgrams, &ssec, 2, scil);
             let srv_g3 = has_gen(&server_dgrams, &ssec, 3, scil);
             let srv_g4 = has_gen(&server_dgrams, &ssec, 4, scil);
-            // Once the first gen-1 client packet is withheld, elicit one
-            // more gen-1 packet to serve as the strict-loss specimen —
-            // without it the client might produce only a single gen-1
-            // datagram before gen-2 supersedes the generation.
-            if held_armed && dropped_pn.is_none() && !cli_g2 {
+            let srv_g5 = has_gen(&server_dgrams, &ssec, 5, scil);
+            // Once the first gen-1 client packet is withheld, elicit
+            // enough gen-1 packets to arm the strict-loss specimen AND
+            // the key-discard-timer specimen — without them the client
+            // might produce only a single gen-1 datagram before gen-2
+            // supersedes the generation.
+            if held_armed && (dropped_pn.is_none() || held_exp.is_none()) && !cli_g2 {
                 cconn.ping();
             }
             // Deliver the held gen-1 packet only once client gen-2 traffic
@@ -3148,6 +3165,39 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             // 3×PTO). Its packet number later showing up inside a real
             // server ACK range is the wire-level proof the decode fed the
             // server's packet-number space.
+            // Once client gen-2 is on the wire, the server has just
+            // armed its key-discard timer: `prev_crypto` = gen-1 and the
+            // expiry is `arrival + 3×PTO`. Hold the third specimen for
+            // a virtual 500ms — far past that timer, far below the 10s
+            // idle timeout — so the same-generation prev slot dies by
+            // TIME rather than by generation distance (the `stale` arm
+            // covers distance).
+            if cli_g2 && held_exp.is_some() && exp_after.is_none() {
+                exp_after = Some(now + Duration::from_millis(500));
+            }
+            if held_exp.is_some() && exp_after.is_some_and(|t| now >= t) {
+                let h = held_exp.take().expect("checked non-empty");
+                exp_delivered = true;
+                out.clear();
+                match sep.handle(
+                    now,
+                    client_addr,
+                    Some(server_addr.ip()),
+                    None,
+                    BytesMut::from(&h[..]),
+                    &mut out,
+                ) {
+                    Some(DatagramEvent::ConnectionEvent(_, ev)) => {
+                        if let Some((_, c)) = sconn.as_mut() {
+                            c.handle_event(ev);
+                        }
+                    }
+                    Some(DatagramEvent::Response(t)) => {
+                        server_dgrams.push(out[..t.size].to_vec());
+                    }
+                    _ => {}
+                }
+            }
             if held.is_some() && cli_g2 {
                 let h = held.take().expect("checked non-empty");
                 held_late = true;
@@ -3216,21 +3266,22 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 }
             }
             // Stage 2 — once gen-1 traffic is on the wire in BOTH
-            // directions and the loss specimen has been dropped, the
-            // client initiates the second update. `force_key_update` is
-            // ignored while `prev_crypto` is held (RFC 9001 §6.5 allows
-            // one unconfirmed update at a time), so re-kicking is safe;
-            // it fires only after the 3×PTO key-discard timer clears the
-            // old generation.
-            if srv_g1 && cli_g1 && dropped_pn.is_some() && !cli_g2 {
+            // directions and BOTH withheld specimens exist (loss +
+            // key-discard timer), the client initiates the second
+            // update. `force_key_update` is ignored while `prev_crypto`
+            // is held (RFC 9001 §6.5 allows one unconfirmed update at a
+            // time), so re-kicking is safe; it fires only after the
+            // 3×PTO key-discard timer clears the old generation.
+            if srv_g1 && cli_g1 && dropped_pn.is_some() && held_exp.is_some() && !cli_g2 {
                 cconn.force_key_update();
                 cconn.ping();
             }
             // Stage 3 — alternating initiator: the SERVER drives the
-            // third update once its gen-2 receive is live, covering the
-            // remote-initiated path a second time; the phase bit toggles
-            // back to 1 for gen-3.
-            if srv_g2 && cli_g2 && !cli_g3 {
+            // third update once its gen-2 receive is live AND the
+            // timer-expired specimen has been fed (a gen-3 flip would
+            // reclassify it as generation-distance, masking the timer
+            // arm). Phase bit toggles back to 1 for gen-3.
+            if srv_g2 && cli_g2 && exp_delivered && !cli_g3 {
                 if let Some((_, c)) = sconn.as_mut() {
                     c.force_key_update();
                     c.ping();
@@ -3242,12 +3293,21 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 cconn.force_key_update();
                 cconn.ping();
             }
+            // Stage 5 — the server drives a FIFTH update once gen-4 is
+            // live both ways: alternation s→c→s→c→s, phase toggles to
+            // 1 for the third time.
+            if srv_g4 && cli_g4 && !cli_g5 {
+                if let Some((_, c)) = sconn.as_mut() {
+                    c.force_key_update();
+                    c.ping();
+                }
+            }
             // Don't break until the server has wire-ACKed the late-held
             // packet — the prev_crypto decode is only proven once its pn
             // lands inside a real ACK range.
             let held_acked = held_late
                 && ssec.as_ref().is_some_and(|s| {
-                    (0u32..=4).any(|g| {
+                    (0u32..=5).any(|g| {
                         let k = gen_at(s, g);
                         server_dgrams.iter().any(|d| {
                             decode_1rtt(d, scil, &k, 0).is_some_and(|(_, pt)| {
@@ -3269,7 +3329,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                         })
                     })
                 });
-            if done_on_wire && srv_g4 && cli_g4 && held_acked && stale_delivered {
+            if done_on_wire && srv_g5 && cli_g5 && held_acked && stale_delivered && exp_delivered {
                 break;
             }
             now += Duration::from_millis(1);
@@ -3415,10 +3475,15 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let app2 = app.rotated_next(&s2sec);
         let app3 = app.rotated_next(&next_secret(&s2sec, psuite));
         let app4 = app.rotated_next(&next_secret(&next_secret(&s2sec, psuite), psuite));
+        let app5 = app.rotated_next(&next_secret(
+            &next_secret(&next_secret(&s2sec, psuite), psuite),
+            psuite,
+        ));
         let mut decoded_sgen1 = 0u32;
         let mut decoded_sgen2 = 0u32;
         let mut decoded_sgen3 = 0u32;
         let mut decoded_sgen4 = 0u32;
+        let mut decoded_sgen5 = 0u32;
         let mut saw_close = false;
         let mut srv_acks: Vec<Vec<(u64, u64)>> = Vec::new();
         for dg in &server_dgrams {
@@ -3428,6 +3493,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 .or_else(|| decode_1rtt(dg, scil, &app2, expected).map(|(pn, pt)| (pn, pt, 2u32)))
                 .or_else(|| decode_1rtt(dg, scil, &app3, expected).map(|(pn, pt)| (pn, pt, 3u32)))
                 .or_else(|| decode_1rtt(dg, scil, &app4, expected).map(|(pn, pt)| (pn, pt, 4u32)))
+                .or_else(|| decode_1rtt(dg, scil, &app5, expected).map(|(pn, pt)| (pn, pt, 5u32)))
             else {
                 continue;
             };
@@ -3440,6 +3506,8 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 decoded_sgen3 += 1;
             } else if gen == 4 {
                 decoded_sgen4 += 1;
+            } else if gen == 5 {
+                decoded_sgen5 += 1;
             }
             expected = pn + 1;
             let mut f = pt.as_slice();
@@ -3467,6 +3535,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         assert!(decoded_sgen2 > 0, "no gen-2 server 1-RTT packet decrypted");
         assert!(decoded_sgen3 > 0, "no gen-3 server 1-RTT packet decrypted");
         assert!(decoded_sgen4 > 0, "no gen-4 server 1-RTT packet decrypted");
+        assert!(decoded_sgen5 > 0, "no gen-5 server 1-RTT packet decrypted");
         assert!(!saw_close, "CONNECTION_CLOSE on the wire");
         assert!(held_late, "held gen-1 packet never delivered late");
         // The delayed packet's number must land inside a real server ACK
@@ -3498,6 +3567,17 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             .flatten()
             .any(|(lo, hi)| *lo <= stale_pn && stale_pn <= *hi);
         assert!(!stale_acked, "discarded-generation packet was ACKed");
+        // Key-discard TIMER expiry: the third specimen was fed while
+        // gen-1 was still the server's prev generation — but 500ms
+        // after the update that armed the 3×PTO timer. Distinct from
+        // `stale` (killed by generation distance): this one was killed
+        // by `Timer::KeyDiscard` inside the same prev slot.
+        assert!(exp_delivered, "timer-expired gen-1 packet never delivered");
+        let exp_acked = srv_acks
+            .iter()
+            .flatten()
+            .any(|(lo, hi)| *lo <= exp_pn && exp_pn <= *hi);
+        assert!(!exp_acked, "key-discard-timer-expired packet was ACKed");
 
         // Client→server 1-RTT packets across ALL FOUR updates: remote
         // flips (gen-1 and gen-3, server-initiated) bracketing its own
@@ -3515,9 +3595,11 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let g2 = g0.rotated_next(&c2sec);
         let g3 = g0.rotated_next(&c3sec);
         let g4 = g0.rotated_next(&next_secret(&c3sec, psuite));
+        let g5 = g0.rotated_next(&next_secret(&next_secret(&c3sec, psuite), psuite));
         let cdcil = server_scid_of(&server_dgrams).len();
         let mut cexpected = 0u64;
-        let (mut gen0, mut gen1, mut gen2, mut gen3, mut gen4) = (0u32, 0u32, 0u32, 0u32, 0u32);
+        let (mut gen0, mut gen1, mut gen2, mut gen3, mut gen4, mut gen5) =
+            (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
         for dg in &client_dgrams {
             let Some(((pn, _), gen)) = decode_1rtt(dg, cdcil, &g0, cexpected)
                 .map(|r| (r, 0u32))
@@ -3525,6 +3607,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 .or_else(|| decode_1rtt(dg, cdcil, &g2, cexpected).map(|r| (r, 2u32)))
                 .or_else(|| decode_1rtt(dg, cdcil, &g3, cexpected).map(|r| (r, 3u32)))
                 .or_else(|| decode_1rtt(dg, cdcil, &g4, cexpected).map(|r| (r, 4u32)))
+                .or_else(|| decode_1rtt(dg, cdcil, &g5, cexpected).map(|r| (r, 5u32)))
             else {
                 continue;
             };
@@ -3537,8 +3620,10 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 gen2 += 1;
             } else if gen == 3 {
                 gen3 += 1;
-            } else {
+            } else if gen == 4 {
                 gen4 += 1;
+            } else {
+                gen5 += 1;
             }
         }
         assert!(gen0 > 0, "no gen-0 client 1-RTT packet decrypted");
@@ -3546,6 +3631,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         assert!(gen2 > 0, "no gen-2 client 1-RTT packet decrypted");
         assert!(gen3 > 0, "no gen-3 client 1-RTT packet decrypted");
         assert!(gen4 > 0, "no gen-4 client 1-RTT packet decrypted");
+        assert!(gen5 > 0, "no gen-5 client 1-RTT packet decrypted");
 
         if retry {
             // A real Retry crossed the wire: long header, ptype 3.
