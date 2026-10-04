@@ -2252,13 +2252,34 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             truncated = (truncated << 8) | u64::from(v);
             hdr.push(v);
         }
-        let pn = reconstruct_pn(truncated, (pn_len * 8) as u32, expected);
-        let mut iv = keys.iv;
-        for k in 0..8 {
-            iv[4 + k] ^= (pn >> (8 * (7 - k))) as u8;
+        // The wire carries only `pn_len` low bytes of the packet number.
+        // `reconstruct_pn` recovers the full value nearest `expected`; an
+        // `expected` of 0 ("any") only reconstructs correctly while the
+        // true pn fits inside pn_len*8 bits — beyond that the candidate is
+        // off by a multiple of the window, the nonce differs, and AEAD
+        // fails. Try the reconstruction first, then nearby window
+        // multiples; the AEAD tag itself arbitrates which is right.
+        let win = 1u64 << (pn_len * 8);
+        let primary = reconstruct_pn(truncated, (pn_len * 8) as u32, expected);
+        let mut candidates = vec![primary];
+        for k in 1u64..4 {
+            if let Some(hi) = primary.checked_add(k * win).filter(|p| *p < (1 << 62)) {
+                candidates.push(hi);
+            }
+            if let Some(lo) = primary.checked_sub(k * win) {
+                candidates.push(lo);
+            }
         }
-        let pt = keys.decrypt(&iv, dgram.get(pn_off + pn_len..)?, &hdr)?;
-        Some((pn, pt))
+        for pn in candidates {
+            let mut iv = keys.iv;
+            for k in 0..8 {
+                iv[4 + k] ^= (pn >> (8 * (7 - k))) as u8;
+            }
+            if let Some(pt) = keys.decrypt(&iv, dgram.get(pn_off + pn_len..)?, &hdr) {
+                return Some((pn, pt));
+            }
+        }
+        None
     }
 
     /// Decrypt the first 0-RTT (long-header, ptype 1) packet inside
@@ -2920,7 +2941,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut exp_pn = 0u64;
         let mut exp_after: Option<Instant> = None;
         let mut exp_delivered = false;
-        for _iter in 0..6000 {
+        for _ in 0..6000 {
             // Drain client transmits into the server endpoint.
             loop {
                 tx.clear();
@@ -2938,8 +2959,13 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     .then(|| {
                         kl.get("CLIENT_TRAFFIC_SECRET_0").and_then(|s| {
                             let k = packet_keys(&s, psuite).rotated_next(&next_secret(&s, psuite));
-                            decode_1rtt(&dgram, server_scid_of(&server_dgrams).len(), &k, 0)
-                                .map(|(pn, _)| pn)
+                            decode_1rtt(
+                                &dgram,
+                                server_scid_of(&server_dgrams).len(),
+                                &k,
+                                client_dgrams.len() as u64,
+                            )
+                            .map(|(pn, _)| pn)
                         })
                     })
                     .flatten();
@@ -2975,8 +3001,13 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                         kl.get("CLIENT_TRAFFIC_SECRET_0").and_then(|s| {
                             let n1 = next_secret(&s, psuite);
                             let k = packet_keys(&s, psuite).rotated_next(&next_secret(&n1, psuite));
-                            decode_1rtt(&dgram, server_scid_of(&server_dgrams).len(), &k, 0)
-                                .map(|(pn, _)| pn)
+                            decode_1rtt(
+                                &dgram,
+                                server_scid_of(&server_dgrams).len(),
+                                &k,
+                                client_dgrams.len() as u64,
+                            )
+                            .map(|(pn, _)| pn)
                         })
                     })
                     .flatten();
@@ -3102,19 +3133,21 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                         .map(|c| c[6 + c[5] as usize] as usize)
                         .unwrap_or(0);
                     server_dgrams.iter().any(|d| {
-                        decode_1rtt(d, scil, &k, 0).is_some_and(|(_, pt)| {
-                            let mut f = pt.as_slice();
-                            loop {
-                                match f.first() {
-                                    Some(&0x1e) => return true,
-                                    Some(_) => match frame_end(f) {
-                                        Some(n) => f = &f[n..],
+                        decode_1rtt(d, scil, &k, server_dgrams.len() as u64).is_some_and(
+                            |(_, pt)| {
+                                let mut f = pt.as_slice();
+                                loop {
+                                    match f.first() {
+                                        Some(&0x1e) => return true,
+                                        Some(_) => match frame_end(f) {
+                                            Some(n) => f = &f[n..],
+                                            None => return false,
+                                        },
                                         None => return false,
-                                    },
-                                    None => return false,
+                                    }
                                 }
-                            }
-                        })
+                            },
+                        )
                     })
                 });
             // Generation-N keys = `quic ku` applied N times to the gen-0
@@ -3136,7 +3169,13 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             let has_gen = |dgrams: &[Vec<u8>], secret: &Option<Vec<u8>>, n: u32, dcil: usize| {
                 secret.as_ref().is_some_and(|s| {
                     let k = gen_at(s, n);
-                    dgrams.iter().any(|d| decode_1rtt(d, dcil, &k, 0).is_some())
+                    // `expected` = datagrams seen: a bound near the true
+                    // packet number, needed once quinn shortens pn_len
+                    // below the full pn.
+                    let exp = dgrams.len() as u64;
+                    dgrams
+                        .iter()
+                        .any(|d| decode_1rtt(d, dcil, &k, exp).is_some())
                 })
             };
             let csec = kl.get("CLIENT_TRAFFIC_SECRET_0");
@@ -3310,33 +3349,6 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 cconn.force_key_update();
                 cconn.ping();
             }
-            if _iter % 200 == 0 && srv_g5 {
-                let mut cinfo = String::from("none");
-                if let (Some(s), Some(d)) = (csec.as_ref(), client_dgrams.last()) {
-                    for dc in 0usize..=20 {
-                        for g in 0u32..16 {
-                            if decode_1rtt(d, dc, &gen_at(s, g), 0).is_some() {
-                                cinfo = format!("dcil={dc} gen={g}");
-                            }
-                        }
-                    }
-                }
-                let mut sinfo = String::from("none");
-                if let (Some(s), Some(d)) = (ssec.as_ref(), server_dgrams.last()) {
-                    for dc in 0usize..=20 {
-                        for g in 0u32..16 {
-                            if decode_1rtt(d, dc, &gen_at(s, g), 0).is_some() {
-                                sinfo = format!("dcil={dc} gen={g}");
-                            }
-                        }
-                    }
-                }
-                eprintln!(
-                    "iter={_iter} cg6={cli_g6} sg6={srv_g6} cdcil={cdcil} scil={scil} cd={} sd={} last_c={cinfo} last_s={sinfo}",
-                    client_dgrams.len(),
-                    server_dgrams.len()
-                );
-            }
             // Don't break until the server has wire-ACKed the late-held
             // packet — the prev_crypto decode is only proven once its pn
             // lands inside a real ACK range.
@@ -3345,32 +3357,29 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     (0u32..=6).any(|g| {
                         let k = gen_at(s, g);
                         server_dgrams.iter().any(|d| {
-                            decode_1rtt(d, scil, &k, 0).is_some_and(|(_, pt)| {
-                                let mut f = pt.as_slice();
-                                while let Some(&ty) = f.first() {
-                                    if (ty == 0x02 || ty == 0x03)
-                                        && ack_ranges(f).is_some_and(|rs| {
-                                            rs.iter()
-                                                .any(|(lo, hi)| *lo <= held_pn && held_pn <= *hi)
-                                        })
-                                    {
-                                        return true;
+                            decode_1rtt(d, scil, &k, server_dgrams.len() as u64).is_some_and(
+                                |(_, pt)| {
+                                    let mut f = pt.as_slice();
+                                    while let Some(&ty) = f.first() {
+                                        if (ty == 0x02 || ty == 0x03)
+                                            && ack_ranges(f).is_some_and(|rs| {
+                                                rs.iter().any(|(lo, hi)| {
+                                                    *lo <= held_pn && held_pn <= *hi
+                                                })
+                                            })
+                                        {
+                                            return true;
+                                        }
+                                        let Some(n) = frame_end(f) else { break };
+                                        f = &f[n..];
                                     }
-                                    let Some(n) = frame_end(f) else { break };
-                                    f = &f[n..];
-                                }
-                                false
-                            })
+                                    false
+                                },
+                            )
                         })
                     })
                 });
-            if done_on_wire
-                && srv_g6
-                && cli_g6
-                && held_acked
-                && stale_delivered
-                && exp_delivered
-            {
+            if done_on_wire && srv_g6 && cli_g6 && held_acked && stale_delivered && exp_delivered {
                 break;
             }
             now += Duration::from_millis(1);
