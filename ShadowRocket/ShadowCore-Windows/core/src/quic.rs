@@ -3727,6 +3727,13 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     /// `CLIENT_EARLY_TRAFFIC_SECRET` and carry the queued STREAM bytes —
     /// and the offer must be ACCEPTED (`early_data_accepted`), with the
     /// same bytes readable from the server-side stream afterward.
+    /// Then anti-replay is exercised both ways on the live capture:
+    /// re-feeding the 0-RTT datagrams to the SAME endpoint must dedup
+    /// silently (application sees the bytes exactly once), while feeding
+    /// them to a FRESH endpoint sharing the ticket key must NOT
+    /// re-deliver — rustls's default stateful session cache consumes the
+    /// ticket on first use, so the replayed flight falls back to a full
+    /// handshake with no early keys installed.
     #[test]
     fn wire_0rtt_early_data_decodes_on_wire() {
         let client_addr: SocketAddr = "127.0.0.1:55556".parse().unwrap();
@@ -4007,11 +4014,17 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         );
 
         // Anti-replay arm 2 — fresh endpoint, same ticket key: feed the
-        // same captured datagrams to sep_replay. With an empty pn space
-        // nothing dedups, so the replayed Initial spawns a connection
-        // and its 0-RTT portion delivers the marker AGAIN — wire proof
-        // that dedup is per-connection state, not a cryptographic
-        // property (RFC 9001 §8: 0-RTT is replayable by design).
+        // same captured datagrams to sep_replay. Even with an empty pn
+        // space the replayed flight CANNOT re-deliver early bytes on
+        // this stack: rustls's default ServerConfig carries
+        // `ticketer: NeverProducesTickets` (disabled) so resumption is
+        // stateful — `ServerSessionMemoryCache::take` CONSUMES the
+        // stored session on first use. conn-2's genuine resumption on
+        // sep already consumed it, so sep_replay sees the replayed
+        // ClientHello, declines resumption, runs a full handshake, and
+        // never installs early keys — the 0-RTT packets drop silently.
+        // (A config with a real ticketer would replay differently —
+        // that's a separate, config-dependent boundary.)
         let mut sconn3: Vec<(ConnectionHandle, Connection)> = Vec::new();
         for d in cd.iter().chain(replays.iter()) {
             out.clear();
@@ -4043,13 +4056,11 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             !sconn3.is_empty(),
             "fresh endpoint rejected the replayed flight"
         );
-        // The replayed server conns must still emit their flight —
-        // `poll_transmit` drives `write_handshake`, which is where EE
-        // (and therefore the early-data verdict + zero_rtt_crypto)
-        // materializes. Until that happens the buffered 0-RTT packet
-        // waits for keys.
+        // Drive the replayed server conns far enough to emit their
+        // flight (poll_transmit → write_handshake → EE decision); a
+        // resumed conn would install zero_rtt_crypto and swallow the
+        // buffered/replayed 0-RTT packet, delivering the marker.
         let mut sd3: Vec<Vec<u8>> = Vec::new();
-        let mut redelivered = 0u32;
         for _ in 0..600 {
             for (sh, sc) in sconn3.iter_mut() {
                 while let Some(ev) = sc.poll_endpoint_events() {
@@ -4068,48 +4079,37 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     sc.handle_timeout(now);
                 }
             }
-            let mut hit = false;
-            for (_, sc) in sconn3.iter_mut() {
-                let mut got3 = Vec::new();
-                {
-                    let mut st3 = sc.recv_stream(eid);
-                    let read3 = st3.read(true);
-                    if let Ok(mut chunks3) = read3 {
-                        while let Ok(Some(chunk)) = chunks3.next(usize::MAX) {
-                            got3.extend_from_slice(&chunk.bytes);
-                        }
-                    }
-                }
-                if got3 == MARKER {
-                    hit = true;
-                }
-            }
-            if hit {
-                redelivered = 1;
-                break;
-            }
             now += Duration::from_millis(1);
         }
-        for (i, (_, sc)) in sconn3.iter_mut().enumerate() {
-            let r3 = {
-                let mut st3 = sc.recv_stream(eid);
-                st3.read(true).map(|_| ())
-            };
-            eprintln!(
-                "SC3DBG conn{i}: hs={} zrtt={} ed={:?} read={:?} sd3={}",
-                sc.is_handshaking(),
-                sc.has_0rtt(),
-                sc.crypto_session().early_data_accepted(),
-                r3,
-                sd3.len(),
+        assert!(
+            !sd3.is_empty(),
+            "replayed connection never emitted a server flight"
+        );
+        let mut redelivered = 0u32;
+        for (_, sc) in sconn3.iter_mut() {
+            // Resumption declined on the replay → no early keys, so
+            // nothing could have decrypted the 0-RTT packets anyway.
+            assert!(
+                !sc.has_0rtt(),
+                "replayed flight installed early keys — replay NOT deduplicated by TLS"
             );
-        }
-        for (i, d) in sd3.iter().enumerate() {
-            eprintln!("SD3[{i}] len={} b0={:#04x}", d.len(), d[0]);
+            let mut got3 = Vec::new();
+            {
+                let mut st3 = sc.recv_stream(eid);
+                let read3 = st3.read(true);
+                if let Ok(mut chunks3) = read3 {
+                    while let Ok(Some(chunk)) = chunks3.next(usize::MAX) {
+                        got3.extend_from_slice(&chunk.bytes);
+                    }
+                }
+            }
+            if got3 == MARKER {
+                redelivered += 1;
+            }
         }
         assert_eq!(
-            redelivered, 1,
-            "0-RTT replay to a fresh endpoint did not re-deliver the marker exactly once"
+            redelivered, 0,
+            "replayed 0-RTT flight re-delivered early bytes on a fresh endpoint"
         );
     }
 
