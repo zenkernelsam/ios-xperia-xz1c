@@ -138,3 +138,16 @@ candidate_fingerprint: 7a0b174321db32a1f5e1264ad8950d2862fb596f09d89aa0897a11c5a
 decision: APPROVED_WITH_LIMITS
 
 证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191；全部 exit 0。双向 gen0/gen1、连续 PN 和 HANDSHAKE_DONE 均有断言。限制：单次 update、HP 不换代仅属 quinn-proto 实证、跨实现/自然分片/Mach-O/性能等价仍未验证。
+
+## R063 — 双向两代 key update 链复审
+
+review_id: R063
+task_id: QUIC-two-generation-key-update-chain
+reviewed_branch: main
+reviewed_head: baa22527d20edb221c6acb4f2a3e27068ebcd9c2
+candidate_head: baa22527d20edb221c6acb4f2a3e27068ebcd9c2
+reviewed_fingerprint: ee796f93d3c01b8ce59421c2e8994dd698b627fe92a8213f4715995b12cf745f
+candidate_fingerprint: ee796f93d3c01b8ce59421c2e8994dd698b627fe92a8213f4715995b12cf745f
+decision: APPROVED_WITH_LIMITS
+
+证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191，全部 exit 0。双向 gen0/gen1/gen2、连续 PN、三套件和 Retry on/off 均覆盖。限制保留三代/并发/丢包 prev_crypto/old-secret reject、跨实现 HP、自然分片、Mach-O/性能等价。

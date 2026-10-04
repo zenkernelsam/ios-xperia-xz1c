@@ -40,8 +40,8 @@ RFC 全换代 HP 需另行断言);key-discard 后的 old-secret 拒绝路径未
 
 status: READY_FOR_REVIEW
 iteration: W4-001
-candidate_head: f38013a235b88470160abd1782c051f85d89f9fe
-candidate_fingerprint: 待 probe 填充
+candidate_head: baa22527d20edb221c6acb4f2a3e27068ebcd9c2
+candidate_fingerprint: ee796f93d3c01b8ce59421c2e8994dd698b627fe92a8213f4715995b12cf745f
 feedback_seen: R062
 updated_at: 2026-10-04
 

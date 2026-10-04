@@ -232,3 +232,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - PID 23656 read first; PID 26476 not used.
 - R062 decision: APPROVED_WITH_LIMITS. Bidirectional 1-RTT and one key update are wire-decoded across all three suites and Retry on/off.
 - Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0. Limits: one update, implementation-specific HP behavior, interop, natural fragmentation, Mach-O/performance.
+
+## R063 checkpoint (2026-10-04)
+
+- Candidate baa22527d20edb221c6acb4f2a3e27068ebcd9c2; fingerprint ee796f93d3c01b8ce59421c2e8994dd698b627fe92a8213f4715995b12cf745f; candidate matched before/after.
+- PID 23656 read first; PID 26476 not used.
+- R063 decision: APPROVED_WITH_LIMITS. Remote-initiated plus local second key update gives two generations; both directions decode gen0/gen1/gen2 across all suites and Retry cases.
+- Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0. Limits: third/concurrent update, loss races, old-secret rejection, cross-implementation HP, natural fragmentation, Mach-O/performance.

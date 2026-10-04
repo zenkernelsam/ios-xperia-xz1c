@@ -319,3 +319,7 @@ Candidate 6b9c7af0 / fingerprint 029740b9 adds server→client short-header deco
 ## R062 — bidirectional 1-RTT and single key update approved with limits
 
 Candidate f0c1beea / fingerprint 7a0b1743 adds wire decoding of both directions before and after one RFC 9001 quic ku update. All three suites and Retry on/off are exercised; gen1 AEAD/PN and HANDSHAKE_DONE assertions pass. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Multiple updates, cross-implementation HP semantics, natural fragmentation, Mach-O and PacketTunnel performance remain unverified.
+
+## R063 — two-generation bidirectional key update approved with limits
+
+Candidate baa22527 / fingerprint ee796f93 extends key-update evidence to a remote-initiated plus local second update. Both directions decode gen0/gen1/gen2 with continuous packet numbers across three TLS suites and Retry on/off. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Third/concurrent updates, loss races, old-secret rejection, cross-implementation HP semantics, natural fragmentation, Mach-O and PacketTunnel performance remain unverified.
