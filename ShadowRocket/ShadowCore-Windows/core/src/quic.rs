@@ -2152,6 +2152,27 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         }
     }
 
+    /// Decode the ACK frame whose type byte is `f[0]` into inclusive
+    /// `(lo, hi)` acknowledged packet-number ranges (RFC 9000 §19.3).
+    /// `None` = truncated/malformed.
+    fn ack_ranges(f: &[u8]) -> Option<Vec<(u64, u64)>> {
+        let mut j = 1usize;
+        let largest = varint(f, &mut j)?;
+        varint(f, &mut j)?; // ACK delay
+        let range_count = varint(f, &mut j)?;
+        let first_range = varint(f, &mut j)?;
+        let mut lo = largest.checked_sub(first_range)?;
+        let mut out = vec![(lo, largest)];
+        for _ in 0..range_count {
+            let gap = varint(f, &mut j)?;
+            let len = varint(f, &mut j)?;
+            let hi = lo.checked_sub(gap + 2)?;
+            lo = hi.checked_sub(len)?;
+            out.push((lo, hi));
+        }
+        Some(out)
+    }
+
     /// Every CRYPTO fragment carried by every Initial packet inside `dgram`,
     /// keyed by crypto-stream offset. Coalesced long-header packets are
     /// walked via their Length fields; undecryptable packet types (Handshake
@@ -2755,7 +2776,10 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut now = Instant::now();
         let mut srv_kicked = false;
         let mut held: Option<Vec<u8>> = None;
+        let mut held_armed = false;
+        let mut held_pn = 0u64;
         let mut held_late = false;
+        let mut dropped_pn: Option<u64> = None;
         for _ in 0..6000 {
             // Drain client transmits into the server endpoint.
             loop {
@@ -2765,19 +2789,31 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 };
                 let dgram = tx[..t.size].to_vec();
                 client_dgrams.push(dgram.clone());
-                // Hold back the first client packet that opens under the
-                // gen-1 rotated keys: it is delivered only once gen-2
-                // traffic is on the wire, forcing the server through its
-                // `prev_crypto` path for a reordered packet.
-                if held.is_none()
-                    && srv_kicked
-                    && kl.get("CLIENT_TRAFFIC_SECRET_0").is_some_and(|s| {
-                        let k = packet_keys(&s, psuite).rotated_next(&next_secret(&s, psuite));
-                        decode_1rtt(&dgram, server_scid_of(&server_dgrams).len(), &k, 0).is_some()
+                // Withhold the FIRST client packet that opens under the
+                // gen-1 rotated keys (delivered only once gen-2 traffic is
+                // live → server's `prev_crypto` reordered-decode path),
+                // and DROP the second outright — a real loss whose pn gap
+                // must persist in the server's wire ACK ranges forever.
+                let gen1_pn = srv_kicked
+                    .then(|| {
+                        kl.get("CLIENT_TRAFFIC_SECRET_0").and_then(|s| {
+                            let k = packet_keys(&s, psuite).rotated_next(&next_secret(&s, psuite));
+                            decode_1rtt(&dgram, server_scid_of(&server_dgrams).len(), &k, 0)
+                                .map(|(pn, _)| pn)
+                        })
                     })
-                {
-                    held = Some(dgram);
-                    continue;
+                    .flatten();
+                if let Some(pn) = gen1_pn {
+                    if !held_armed {
+                        held_armed = true;
+                        held_pn = pn;
+                        held = Some(dgram);
+                        continue;
+                    }
+                    if dropped_pn.is_none() {
+                        dropped_pn = Some(pn);
+                        continue;
+                    }
                 }
                 out.clear();
                 match sep.handle(
@@ -2939,11 +2975,19 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             let srv_g1 = has_gen(&server_dgrams, &ssec, 1, scil);
             let srv_g2 = has_gen(&server_dgrams, &ssec, 2, scil);
             let srv_g3 = has_gen(&server_dgrams, &ssec, 3, scil);
+            // Once the first gen-1 client packet is withheld, elicit one
+            // more gen-1 packet to serve as the strict-loss specimen —
+            // without it the client might produce only a single gen-1
+            // datagram before gen-2 supersedes the generation.
+            if held_armed && dropped_pn.is_none() && !cli_g2 {
+                cconn.ping();
+            }
             // Deliver the held gen-1 packet only once client gen-2 traffic
             // is on the wire — the server must then open it through
             // `prev_crypto` (RFC 9001 §6.2 keeps the old generation for
-            // 3×PTO). Surviving without a close is the wire-level
-            // reordered-packet evidence.
+            // 3×PTO). Its packet number later showing up inside a real
+            // server ACK range is the wire-level proof the decode fed the
+            // server's packet-number space.
             if held.is_some() && cli_g2 {
                 let h = held.take().expect("checked non-empty");
                 held_late = true;
@@ -2967,26 +3011,31 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     _ => {}
                 }
             }
-            // Stage 1 — the SERVER initiates the first update once the
-            // handshake is confirmed on the wire: client detects the phase
-            // flip → `incoming_key_update` → `update_keys(remote=true)` →
-            // its send keys flip too. RFC 9001 §6 forbids any update
-            // before confirmation; kicking early yields a peer-side
-            // KEY_UPDATE_ERROR(0x0e) close — seen on the wire.
+            // Stage 1 — CONCURRENT initiation: once the handshake is
+            // confirmed on the wire (HANDSHAKE_DONE decoded), the server
+            // AND the client each call force_key_update() in the same
+            // pump iteration — both directions' gen-1 packets cross in
+            // flight before either side observes the other's flip. RFC
+            // 9001 §6 permits simultaneous initiation (a single gen flip
+            // results); §6.5's KEY_UPDATE_ERROR only fires on a second
+            // initiation before confirmation of the first.
             if !srv_kicked && done_on_wire {
                 if let Some((_, c)) = sconn.as_mut() {
                     srv_kicked = true;
                     c.force_key_update();
                     c.ping();
+                    cconn.force_key_update();
+                    cconn.ping();
                 }
             }
-            // Stage 2 — once the client's remote-initiated flip is on the
-            // wire, drive its own second update. `force_key_update` is
+            // Stage 2 — once gen-1 traffic is on the wire in BOTH
+            // directions and the loss specimen has been dropped, the
+            // client initiates the second update. `force_key_update` is
             // ignored while `prev_crypto` is held (RFC 9001 §6.5 allows
             // one unconfirmed update at a time), so re-kicking is safe;
             // it fires only after the 3×PTO key-discard timer clears the
             // old generation.
-            if srv_g1 && cli_g1 && !cli_g2 {
+            if srv_g1 && cli_g1 && dropped_pn.is_some() && !cli_g2 {
                 cconn.force_key_update();
                 cconn.ping();
             }
@@ -3000,7 +3049,34 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     c.ping();
                 }
             }
-            if done_on_wire && srv_g3 && cli_g3 {
+            // Don't break until the server has wire-ACKed the late-held
+            // packet — the prev_crypto decode is only proven once its pn
+            // lands inside a real ACK range.
+            let held_acked = held_late
+                && ssec.as_ref().is_some_and(|s| {
+                    (0u32..=3).any(|g| {
+                        let k = gen_at(s, g);
+                        server_dgrams.iter().any(|d| {
+                            decode_1rtt(d, scil, &k, 0).is_some_and(|(_, pt)| {
+                                let mut f = pt.as_slice();
+                                while let Some(&ty) = f.first() {
+                                    if (ty == 0x02 || ty == 0x03)
+                                        && ack_ranges(f).is_some_and(|rs| {
+                                            rs.iter()
+                                                .any(|(lo, hi)| *lo <= held_pn && held_pn <= *hi)
+                                        })
+                                    {
+                                        return true;
+                                    }
+                                    let Some(n) = frame_end(f) else { break };
+                                    f = &f[n..];
+                                }
+                                false
+                            })
+                        })
+                    })
+                });
+            if done_on_wire && srv_g3 && cli_g3 && held_acked {
                 break;
             }
             now += Duration::from_millis(1);
@@ -3122,6 +3198,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut decoded_sgen2 = 0u32;
         let mut decoded_sgen3 = 0u32;
         let mut saw_close = false;
+        let mut srv_acks: Vec<Vec<(u64, u64)>> = Vec::new();
         for dg in &server_dgrams {
             let Some((pn, pt, gen)) = decode_1rtt(dg, scil, &app, expected)
                 .map(|(pn, pt)| (pn, pt, 0u32))
@@ -3150,6 +3227,11 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     saw_close = true;
                     break;
                 }
+                if ty == 0x02 || ty == 0x03 {
+                    if let Some(rs) = ack_ranges(f) {
+                        srv_acks.push(rs);
+                    }
+                }
                 let Some(n) = frame_end(f) else { break };
                 f = &f[n..];
             }
@@ -3161,6 +3243,25 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         assert!(decoded_sgen3 > 0, "no gen-3 server 1-RTT packet decrypted");
         assert!(!saw_close, "CONNECTION_CLOSE on the wire");
         assert!(held_late, "held gen-1 packet never delivered late");
+        // The delayed packet's number must land inside a real server ACK
+        // range — the wire-level proof its prev_crypto decode fed the
+        // server's 1-RTT packet-number space.
+        let held_acked = srv_acks
+            .iter()
+            .flatten()
+            .any(|(lo, hi)| *lo <= held_pn && held_pn <= *hi);
+        assert!(held_acked, "late-held gen-1 packet never ACKed");
+        // Strict loss: the dropped packet's number must stay OUTSIDE every
+        // server ACK range even though the server acknowledges higher
+        // numbers — a permanent wire-visible loss gap, not lateness.
+        let dx = dropped_pn.expect("loss arm never armed");
+        let acked_past = srv_acks.iter().flatten().any(|(_, hi)| *hi > dx);
+        let dropped_acked = srv_acks
+            .iter()
+            .flatten()
+            .any(|(lo, hi)| *lo <= dx && dx <= *hi);
+        assert!(acked_past, "server never ACKed past the dropped pn");
+        assert!(!dropped_acked, "dropped packet was ACKed on the wire");
 
         // Client→server 1-RTT packets across ALL THREE updates: remote
         // flips (gen-1 and gen-3, server-initiated) bracketing its own
