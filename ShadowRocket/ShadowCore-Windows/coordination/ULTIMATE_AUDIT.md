@@ -347,3 +347,7 @@ Candidate b0516897 / fingerprint f6dd5407 closes the 0-RTT payload gap. A resume
 ## R069 — rejected 0-RTT discard and 1-RTT rewrite approved with limits
 
 Candidate 39966400 / fingerprint ce414d09 proves an early-data rejection path at a fresh server endpoint. The ptype-1 bytes are still wire-decoded, rejected early state is discarded without silent retransmission, and an application rewrite on the same stream id reaches the server exactly once via 1-RTT. Evidence: 0-RTT 2/0, wire 29/0/1, QUIC 38/0/6, release 1625/0/191, all exit 0. Server response to rejected early bytes, anti-replay, cross-process tickets/interop, five-plus key generations, Mach-O and PacketTunnel performance remain unverified.
+
+## R070 — rejected 0-RTT requeue audit approved with limits
+
+Candidate c164e24b / fingerprint fb1c4c1f confirms the fresh-endpoint rejection path: early STREAM bytes are wire-decrypted but discarded, with no silent retransmission; an explicit application rewrite on the recycled stream id is delivered exactly once over 1-RTT. Evidence: 0-RTT 2/0, wire 29/0/1, QUIC 38/0/6, release 1625/0/191, all exit 0. Server response to rejected bytes, anti-replay, cross-process tickets/interop, five-plus updates, PTO/HP, Mach-O and PacketTunnel performance remain unverified.

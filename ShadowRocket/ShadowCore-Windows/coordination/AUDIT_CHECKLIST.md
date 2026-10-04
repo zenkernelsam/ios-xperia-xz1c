@@ -281,3 +281,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - PID 19428 read first; ClientBench PID 20416 not used.
 - R069 decision: APPROVED_WITH_LIMITS. Real rejected 0-RTT is decoded then discarded; application rewrite on the same stream id reaches server once via 1-RTT.
 - Evidence: fmt 0; 0-RTT 2/0; wire 29/0/1; QUIC 38/0/6; release 1625/0/191; all exit 0. Limits: server response to rejected early bytes, anti-replay, ticket persistence/interop, five-plus/PTO, HP, Mach-O/performance.
+
+## R070 checkpoint (2026-10-04)
+
+- Candidate c164e24bbee85ac246a802b6f86e1e3c844748b3; fingerprint fb1c4c1fa9228064669546eeb9de08c95eb821a769719960d54ec693a6d5a553; candidate matched before/after.
+- PID 19428 ShadowCore read first; ClientBench PID 20416 not used.
+- R070 decision: APPROVED_WITH_LIMITS. Rejection endpoint decodes ptype-1 but drops early stream state; application rewrite on same stream id reaches server once via 1-RTT.
+- Evidence: fmt 0; 0-RTT 2/0; wire 29/0/1; QUIC 38/0/6; release 1625/0/191; all exit 0. Limits: server response to rejected early data, anti-replay, ticket persistence/interop, five-plus/PTO/HP, Mach-O/performance.

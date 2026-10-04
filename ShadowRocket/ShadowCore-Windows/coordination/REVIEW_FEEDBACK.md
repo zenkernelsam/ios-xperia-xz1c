@@ -229,3 +229,16 @@ candidate_fingerprint: ce414d090912d19907fb9e24f4b2eb8543d50457d753363c98a09d811
 decision: APPROVED_WITH_LIMITS
 
 证据：fmt 0；0-RTT 两测试 2/0；wire 29/0/1；QUIC 38/0/6；release 1625/0/191，全部 exit 0。拒绝早数据真实在线、被丢弃而非静默重传，应用重写后 1-RTT 恰好一次送达。限制保留拒绝后 server STREAM 响应、anti-replay、跨进程 ticket/interop、五代/PTO、HP、Mach-O/性能等价。
+
+## R070 — 0-RTT 拒绝/requeue 审计复核
+
+review_id: R070
+task_id: QUIC-0rtt-rejection-requeue
+reviewed_branch: main
+reviewed_head: b65cccf82f4283fd4511d4428905abf5c5192eb1
+candidate_head: c164e24bbee85ac246a802b6f86e1e3c844748b3
+reviewed_fingerprint: fb1c4c1fa9228064669546eeb9de08c95eb821a769719960d54ec693a6d5a553
+candidate_fingerprint: fb1c4c1fa9228064669546eeb9de08c95eb821a769719960d54ec693a6d5a553
+decision: APPROVED_WITH_LIMITS
+
+证据：fmt 0；0-RTT rejection/accepted 2/0；wire 29/0/1；QUIC 38/0/6；release 1625/0/191，全部 exit 0。拒绝 early bytes 在线可解、被丢弃而非静默重传，应用重写后 1-RTT 恰好一次送达。限制保留 server 响应、anti-replay、ticket persistence/interop、五代/PTO/HP、Mach-O/性能等价。
