@@ -2920,7 +2920,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut exp_pn = 0u64;
         let mut exp_after: Option<Instant> = None;
         let mut exp_delivered = false;
-        for _ in 0..6000 {
+        for _iter in 0..6000 {
             // Drain client transmits into the server endpoint.
             loop {
                 tx.clear();
@@ -3309,6 +3309,33 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             if srv_g5 && cli_g5 && !cli_g6 {
                 cconn.force_key_update();
                 cconn.ping();
+            }
+            if _iter % 200 == 0 && srv_g5 {
+                let mut cinfo = String::from("none");
+                if let (Some(s), Some(d)) = (csec.as_ref(), client_dgrams.last()) {
+                    for dc in 0usize..=20 {
+                        for g in 0u32..16 {
+                            if decode_1rtt(d, dc, &gen_at(s, g), 0).is_some() {
+                                cinfo = format!("dcil={dc} gen={g}");
+                            }
+                        }
+                    }
+                }
+                let mut sinfo = String::from("none");
+                if let (Some(s), Some(d)) = (ssec.as_ref(), server_dgrams.last()) {
+                    for dc in 0usize..=20 {
+                        for g in 0u32..16 {
+                            if decode_1rtt(d, dc, &gen_at(s, g), 0).is_some() {
+                                sinfo = format!("dcil={dc} gen={g}");
+                            }
+                        }
+                    }
+                }
+                eprintln!(
+                    "iter={_iter} cg6={cli_g6} sg6={srv_g6} cdcil={cdcil} scil={scil} cd={} sd={} last_c={cinfo} last_s={sinfo}",
+                    client_dgrams.len(),
+                    server_dgrams.len()
+                );
             }
             // Don't break until the server has wire-ACKed the late-held
             // packet — the prev_crypto decode is only proven once its pn
