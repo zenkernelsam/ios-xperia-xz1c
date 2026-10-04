@@ -355,3 +355,7 @@ Candidate c164e24b / fingerprint fb1c4c1f confirms the fresh-endpoint rejection 
 ## R071 — stateless Ticketer 0-RTT block approved with limits
 
 Candidate 90ba484b / fingerprint 1fa9c7c1 proves rustls stateless Ticketer can resume across endpoints while omitting max_early_data_size, so conn-2 has_0rtt=false and no ptype-1 appears; replay flight completes a full handshake without early delivery. Directional tests pass; release had two unrelated flakes with isolated green reruns. A custom stateless ticket that permits 0-RTT, cross-process persistence, interop, five-plus updates, Mach-O and PacketTunnel performance remain unverified.
+
+## R072 — stateless Ticketer 0-RTT construction block approved with limits
+
+Candidate 90ba484b / fingerprint 1fa9c7c1 confirms rustls stateless ticket cross-endpoint resumption while omitting max_early_data_size. The replay flight has no ptype-1, no early secret, and no early delivery; stateful accepted/rejected cases remain tested. Evidence: stateless 1/0, 0-RTT 3/0, wire 30/0/1, QUIC 39/0/6, release 1626/0/191, all exit 0. Custom stateless 0-RTT, persistence/interop, five-plus/PTO/HP, Mach-O and PacketTunnel performance remain unverified.
