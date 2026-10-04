@@ -2358,6 +2358,22 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         out
     }
 
+    /// Frame-type varint of every frame inside decrypted plaintext `pt`;
+    /// `frame_end` supplies the per-type lengths. Unknown/truncated tails
+    /// end the walk.
+    fn frame_types(pt: &[u8]) -> Vec<u64> {
+        let mut out = Vec::new();
+        let mut f = pt;
+        while !f.is_empty() {
+            let mut j = 0usize;
+            let Some(ty) = varint(f, &mut j) else { break };
+            out.push(ty);
+            let Some(n) = frame_end(f) else { break };
+            f = &f[n..];
+        }
+        out
+    }
+
     /// Reassemble offset-keyed CRYPTO fragments into the contiguous prefix of
     /// the crypto stream. Overlapping (retransmitted) fragments are trimmed;
     /// the stream stops at the first gap.
@@ -3739,12 +3755,20 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         // Without this the tickets never carry a max_early_data_size
         // and conn-2 cannot offer early data at all.
         stls.max_early_data_size = u32::MAX;
-        let qstls = qp::crypto::rustls::QuicServerConfig::try_from(stls).unwrap();
-        let mut scfg = qp::ServerConfig::with_crypto(Arc::new(qstls));
-        scfg.transport_config(transport_config(5, ""));
-        let mut sep_cfg = EndpointConfig::default();
-        sep_cfg.max_udp_payload_size(1200).unwrap();
-        let mut sep = Endpoint::new(Arc::new(sep_cfg), Some(Arc::new(scfg)), true, None);
+        // Both server endpoints share the SAME Arc<QuicServerConfig> —
+        // the ticket encryption key lives inside it, so sep_replay can
+        // unwrap conn-1's ticket exactly like sep (fresh pn space,
+        // though: cross-endpoint replays are NOT deduplicated).
+        let qstls = Arc::new(qp::crypto::rustls::QuicServerConfig::try_from(stls).unwrap());
+        let make_sep = |qstls: &Arc<qp::crypto::rustls::QuicServerConfig>| {
+            let mut scfg = qp::ServerConfig::with_crypto(qstls.clone());
+            scfg.transport_config(transport_config(5, ""));
+            let mut cfg = EndpointConfig::default();
+            cfg.max_udp_payload_size(1200).unwrap();
+            Endpoint::new(Arc::new(cfg), Some(Arc::new(scfg)), true, None)
+        };
+        let mut sep = make_sep(&qstls);
+        let mut sep_replay = make_sep(&qstls);
         let mut cep = Endpoint::new(Arc::new(EndpointConfig::default()), None, false, None);
 
         // Both connections must share the SAME Arc<ClientConfig> —
@@ -3890,13 +3914,203 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         // must expose the very bytes carried by that decrypted 0-RTT
         // packet on the stream they were written to — the early data
         // was not just emitted, it was delivered.
-        let mut st = sconn[1].1.recv_stream(eid);
-        let mut chunks = st.read(true).expect("server-side early stream unreadable");
-        let mut got = Vec::new();
-        while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
-            got.extend_from_slice(&chunk.bytes);
-        }
+        let got = {
+            let mut st = sconn[1].1.recv_stream(eid);
+            let mut chunks = st.read(true).expect("server-side early stream unreadable");
+            let mut got = Vec::new();
+            while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+                got.extend_from_slice(&chunk.bytes);
+            }
+            got
+        };
         assert_eq!(got, MARKER, "server stream payload != early data");
+
+        // Anti-replay arm 1 — same endpoint: re-inject every captured
+        // datagram that carried decryptable 0-RTT. Those packet numbers
+        // were already consumed in conn-2's application pn space, so the
+        // endpoint must dedup them: no second stream delivery, and no
+        // RESET/STOP/CONNECTION_CLOSE on the wire afterwards.
+        let replays: Vec<Vec<u8>> = cd
+            .iter()
+            .filter(|d| decrypt_0rtt(d, &ek).is_some())
+            .cloned()
+            .collect();
+        assert!(!replays.is_empty(), "no captured 0-RTT datagrams to replay");
+        let sd_mark = sd.len();
+        for d in &replays {
+            out.clear();
+            match sep.handle(
+                now,
+                client_addr,
+                Some(server_addr.ip()),
+                None,
+                BytesMut::from(&d[..]),
+                &mut out,
+            ) {
+                Some(DatagramEvent::ConnectionEvent(sh, ev)) => {
+                    if let Some((_, sc)) = sconn.iter_mut().find(|(x, _)| *x == sh) {
+                        sc.handle_event(ev);
+                    }
+                }
+                Some(DatagramEvent::Response(t)) => sd.push(out[..t.size].to_vec()),
+                _ => {}
+            }
+        }
+        for _ in 0..200 {
+            pump_once(
+                now,
+                &mut clients,
+                &mut cep,
+                &mut sconn,
+                &mut sep,
+                client_addr,
+                server_addr,
+                &mut cd,
+                &mut sd,
+                &mut tx,
+                &mut out,
+            );
+            now += Duration::from_millis(1);
+        }
+        let again = {
+            let mut st2 = sconn[1].1.recv_stream(eid);
+            let mut chunks2 = st2.read(true).expect("stream lost after replay");
+            let mut again = Vec::new();
+            while let Ok(Some(chunk)) = chunks2.next(usize::MAX) {
+                again.extend_from_slice(&chunk.bytes);
+            }
+            again
+        };
+        assert!(
+            again.is_empty(),
+            "replayed 0-RTT datagram re-delivered early bytes"
+        );
+        let ssecs = kl.get_all("SERVER_TRAFFIC_SECRET_0");
+        assert!(ssecs.len() >= 2, "conn-2 server never reached 1-RTT");
+        let sk2 = packet_keys(&ssecs[1], PacketSuite::Aes128GcmSha256);
+        // conn-2's client-chosen CID is the SCID field of its own
+        // Initial, i.e. the DCID of server→client short packets.
+        let c2dcil = last_initial_scid(&cd)
+            .expect("no client Initial for conn-2")
+            .len();
+        let mut post_frames = Vec::new();
+        for d in &sd[sd_mark..] {
+            if let Some((_, pt)) = decode_1rtt(d, c2dcil, &sk2, 0) {
+                post_frames.extend(frame_types(&pt));
+            }
+        }
+        assert!(
+            !post_frames
+                .iter()
+                .any(|t| matches!(t, 0x04 | 0x05 | 0x1c | 0x1d) || (0x08..=0x0f).contains(t)),
+            "replayed datagram provoked stream/close traffic: {post_frames:x?}"
+        );
+
+        // Anti-replay arm 2 — fresh endpoint, same ticket key: feed the
+        // same captured datagrams to sep_replay. With an empty pn space
+        // nothing dedups, so the replayed Initial spawns a connection
+        // and its 0-RTT portion delivers the marker AGAIN — wire proof
+        // that dedup is per-connection state, not a cryptographic
+        // property (RFC 9001 §8: 0-RTT is replayable by design).
+        let mut sconn3: Vec<(ConnectionHandle, Connection)> = Vec::new();
+        for d in cd.iter().chain(replays.iter()) {
+            out.clear();
+            match sep_replay.handle(
+                now,
+                client_addr,
+                Some(server_addr.ip()),
+                None,
+                BytesMut::from(&d[..]),
+                &mut out,
+            ) {
+                Some(DatagramEvent::NewConnection(inc)) => {
+                    out.clear();
+                    if let Ok(nc) = sep_replay.accept(inc, now, &mut out, None) {
+                        sconn3.push(nc);
+                    }
+                }
+                // A standalone 0-RTT datagram only lands once the
+                // replayed Initial already spawned its connection.
+                Some(DatagramEvent::ConnectionEvent(sh, ev)) => {
+                    if let Some((_, sc)) = sconn3.iter_mut().find(|(x, _)| *x == sh) {
+                        sc.handle_event(ev);
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            !sconn3.is_empty(),
+            "fresh endpoint rejected the replayed flight"
+        );
+        // The replayed server conns must still emit their flight —
+        // `poll_transmit` drives `write_handshake`, which is where EE
+        // (and therefore the early-data verdict + zero_rtt_crypto)
+        // materializes. Until that happens the buffered 0-RTT packet
+        // waits for keys.
+        let mut sd3: Vec<Vec<u8>> = Vec::new();
+        let mut redelivered = 0u32;
+        for _ in 0..600 {
+            for (sh, sc) in sconn3.iter_mut() {
+                while let Some(ev) = sc.poll_endpoint_events() {
+                    if let Some(ce) = sep_replay.handle_event(*sh, ev) {
+                        sc.handle_event(ce);
+                    }
+                }
+                loop {
+                    tx.clear();
+                    let Some(t) = sc.poll_transmit(now, 1, &mut tx) else {
+                        break;
+                    };
+                    sd3.push(tx[..t.size].to_vec());
+                }
+                if sc.poll_timeout().is_some_and(|t| t <= now) {
+                    sc.handle_timeout(now);
+                }
+            }
+            let mut hit = false;
+            for (_, sc) in sconn3.iter_mut() {
+                let mut got3 = Vec::new();
+                {
+                    let mut st3 = sc.recv_stream(eid);
+                    let read3 = st3.read(true);
+                    if let Ok(mut chunks3) = read3 {
+                        while let Ok(Some(chunk)) = chunks3.next(usize::MAX) {
+                            got3.extend_from_slice(&chunk.bytes);
+                        }
+                    }
+                }
+                if got3 == MARKER {
+                    hit = true;
+                }
+            }
+            if hit {
+                redelivered = 1;
+                break;
+            }
+            now += Duration::from_millis(1);
+        }
+        for (i, (_, sc)) in sconn3.iter_mut().enumerate() {
+            let r3 = {
+                let mut st3 = sc.recv_stream(eid);
+                st3.read(true).map(|_| ())
+            };
+            eprintln!(
+                "SC3DBG conn{i}: hs={} zrtt={} ed={:?} read={:?} sd3={}",
+                sc.is_handshaking(),
+                sc.has_0rtt(),
+                sc.crypto_session().early_data_accepted(),
+                r3,
+                sd3.len(),
+            );
+        }
+        for (i, d) in sd3.iter().enumerate() {
+            eprintln!("SD3[{i}] len={} b0={:#04x}", d.len(), d[0]);
+        }
+        assert_eq!(
+            redelivered, 1,
+            "0-RTT replay to a fresh endpoint did not re-deliver the marker exactly once"
+        );
     }
 
     /// The rejection arm of the 0-RTT contract: conn-2's early data is
@@ -4145,5 +4359,36 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             got.extend_from_slice(&chunk.bytes);
         }
         assert_eq!(got, MARKER, "server stream payload != rewritten data");
+
+        // Server-side stream-level response to the rejected early
+        // bytes: NONE. sep2's fresh ticket key made conn-1's ticket
+        // opaque, so it never possessed the early keys — the doomed
+        // stream simply never existed server-side, and no RST/STOP is
+        // owed for data that was never readable. Decode every conn-2
+        // server→client 1-RTT packet (its SERVER_TRAFFIC_SECRET_0 is
+        // keylog entry [1]; the DCID is conn-2's client-chosen CID =
+        // SCID field of its own Initial) and walk frame types.
+        let ssecs = kl.get_all("SERVER_TRAFFIC_SECRET_0");
+        assert!(ssecs.len() >= 2, "conn-2 server never reached 1-RTT");
+        let sk2 = packet_keys(&ssecs[1], PacketSuite::Aes128GcmSha256);
+        let sdcil = last_initial_scid(&cd2)
+            .expect("no client Initial for conn-2")
+            .len();
+        let mut srv_1rtt = 0u32;
+        let mut response_frames = 0u32;
+        for d in &sd2 {
+            if let Some((_, pt)) = decode_1rtt(d, sdcil, &sk2, 0) {
+                srv_1rtt += 1;
+                response_frames += frame_types(&pt)
+                    .iter()
+                    .filter(|t| matches!(t, 0x04 | 0x05 | 0x1c | 0x1d))
+                    .count() as u32;
+            }
+        }
+        assert!(srv_1rtt > 0, "no conn-2 server 1-RTT packet decoded");
+        assert_eq!(
+            response_frames, 0,
+            "rejecting server emitted a stream-level response for unreadable early bytes"
+        );
     }
 }

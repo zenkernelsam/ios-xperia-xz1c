@@ -47,10 +47,10 @@ cargo test --release --bin shadowcore -- --test-threads=1
 STREAM 级响应未断言;≥5 代;同代 prev 槽 3×PTO 精确边界;
 跨实现 HP 语义;Mach-O/性能等价 UNVERIFIED。
 
-status: READY_FOR_REVIEW
+status: WORKING
 iteration: W4-001
-candidate_head: b1226b1327c5c6cbb1c57b214e047be6fa6a7c49
-candidate_fingerprint: ce414d090912d19907fb9e24f4b2eb8543d50457d753363c98a09d811864a0e7
+candidate_head: UNSET
+candidate_fingerprint: UNSET
 feedback_seen: R068
 updated_at: 2026-10-04
 
