@@ -1,77 +1,73 @@
-diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-28-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-28-to-devin.md
+diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-29-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-29-to-devin.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..fbe260108ff13dc2da05dff35c7409bc416630e2
+index 0000000000000000000000000000000000000000..ce451c008b23291f6e580275a4d07bbdbd51ff35
 --- /dev/null
-+++ b/ShadowRocket/ShadowCore-Windows/_relay/round-28-to-devin.md
-@@ -0,0 +1,23 @@
-+# R072 — stateless Ticketer 与 0-RTT 构造性阻断复审
++++ b/ShadowRocket/ShadowCore-Windows/_relay/round-29-to-devin.md
+@@ -0,0 +1,19 @@
++# R073 — stateless Ticketer 0-RTT anti-replay（新候选正式复审）
 +
-+review_id: R072
++review_id: R073
 +task_id: QUIC-stateless-ticket-0rtt-antireplay
 +reviewed_branch: main
-+reviewed_head: dfda92d7f19a6e3a27fc36b869f4706ffdfc00a3
-+candidate_head: 90ba484b4ecd2c477f0b4c67b05115d5a9ebdd3f
-+candidate_fingerprint: 1fa9c7c14baef94f17c4b4a4ddd8bfce690164115ae857f78e24314fd4b5bf79
++reviewed_head: b65cccf82f4283fd4511d4428905abf5c5192eb1
++candidate_head: 0a8a6ba79a7bd61e3887f9437fcbb76126ba3a0f
++candidate_fingerprint: 5f8f87b2ec489aaf3484163a5a068acc44483caa84094b2dbed61b04c2e71325
 +decision: APPROVED_WITH_LIMITS
 +
-+终端：先读 PID 19428 ShadowCore-Continue-in-CLI；PID 20416 ClientBench 未使用。candidate_matches=true。
++旧 R072 指向的 90ba/1fa 指纹在本轮审计期间被新候选替换，因此不作 checkpoint；本报告只针对当前匹配候选。
 +
-+本轮复核：
-+- cargo fmt --manifest-path core/Cargo.toml -- --check：exit 0。
-+- cargo test wire_0rtt_stateless：1 passed / 0 failed，exit 0。
-+- cargo test wire_0rtt：3 passed / 0 failed，exit 0。
-+- cargo test wire_：交付记录 30 passed / 0 failed / 1 ignored，exit 0。
-+- cargo test quic：交付记录 39 passed / 0 failed / 6 ignored，exit 0。
-+- exact release：交付记录 1626 passed / 0 failed / 191 ignored，exit 0；最终 probe candidate_matches true。
++终端：PID 19428 ShadowCore-Continue-in-CLI，先读屏并显示 handover；PID 20416 ClientBench 未使用。candidate_matches=true。
 +
-+证据：rustls AEAD TicketRotator 的 stateless ticket 跨 endpoint resume 可完成，但 §8.1 不携带 max_early_data_size；has_0rtt=false、捕获 flight 无 ptype-1、重放连接全握手无 early secret/early delivery。Stateful accepted/rejected 0-RTT 两臂仍通过。
++验证：fmt 0；wire_0rtt_stateless 1/0；wire_0rtt 3/0；wire 30/0/1；QUIC 39/0/6；exact release 1626/0/191（交付记录 exit 0）；最终 probe 0。
 +
-+限制：自定义真 stateless ticketer 允许 0-RTT 的反例在 rustls 策略下结构性不可达；跨进程 ticket 持久化、跨实现 0-RTT、五代/PTO/HP、Mach-O 与 PacketTunnel 性能等价未验证。release 记录需保持真实，任何与本包无关的时序 flakes 不得重分类。
++结论：rustls stateless Ticketer 跨 endpoint resume 可建立，但不携带 max_early_data_size；has_0rtt=false，重放 flight 没有 ptype-1、early secret 或 early delivery。Stateful accepted/rejected 0-RTT 臂继续通过。
++
++限制：自定义允许 0-RTT 的真 stateless ticket 反例在 rustls 策略下结构性不可达；跨进程 ticket/interop、五代/PTO/HP、Mach-O/PacketTunnel 性能等价未验证。
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-index 930f22f40e6207e5719d89cddddf6e04951ccbda..d83870f5dbc743fa65027183325d79bb29a4074d 100644
+index d83870f5dbc743fa65027183325d79bb29a4074d..9a18ef39ad5d61a90c7f61725da5c4772efbfd8b 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-@@ -295,3 +295,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
+@@ -302,3 +302,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
  - PID 19428 read first; ClientBench PID 20416 not used.
- - R071 decision: APPROVED_WITH_LIMITS. Stateless Ticketer cross-endpoint resume is real, but rustls omits max_early_data_size and blocks 0-RTT; replay flight has no ptype-1 and no early delivery.
- - Evidence: stateless 1/0; 0-RTT 3/0; wire 29/0/1; QUIC 38/0/6; release initial 1624/2/191 with two unrelated flakes, isolated reruns green. Limits: custom true-stateless 0-RTT counterexample, cross-process persistence/interop, five-plus/PTO/HP, Mach-O/performance.
+ - R072 decision: APPROVED_WITH_LIMITS. Stateless Ticketer resumes across endpoints but omits max_early_data_size, so no 0-RTT ptype-1 or early delivery; stateful accepted/rejected arms remain.
+ - Evidence: fmt 0; stateless 1/0; 0-RTT 3/0; wire 30/0/1; QUIC 39/0/6; release 1626/0/191; all exit 0. Limits: custom stateless 0-RTT counterexample, persistence/interop, five-plus/PTO/HP, Mach-O/performance.
 +
-+## R072 checkpoint (2026-10-04)
++## R073 checkpoint (2026-10-04)
 +
-+- Candidate 90ba484b4ecd2c477f0b4c67b05115d5a9ebdd3f; fingerprint 1fa9c7c14baef94f17c4b4a4ddd8bfce690164115ae857f78e24314fd4b5bf79; candidate matched before/after.
++- Candidate 0a8a6ba79a7bd61e3887f9437fcbb76126ba3a0f; fingerprint 5f8f87b2ec489aaf3484163a5a068acc44483caa84094b2dbed61b04c2e71325; candidate matched before/after.
 +- PID 19428 read first; ClientBench PID 20416 not used.
-+- R072 decision: APPROVED_WITH_LIMITS. Stateless Ticketer resumes across endpoints but omits max_early_data_size, so no 0-RTT ptype-1 or early delivery; stateful accepted/rejected arms remain.
-+- Evidence: fmt 0; stateless 1/0; 0-RTT 3/0; wire 30/0/1; QUIC 39/0/6; release 1626/0/191; all exit 0. Limits: custom stateless 0-RTT counterexample, persistence/interop, five-plus/PTO/HP, Mach-O/performance.
++- R073 decision: APPROVED_WITH_LIMITS. Stateless Ticketer cross-endpoint resume omits max_early_data_size, so no 0-RTT ptype-1 or early delivery.
++- Evidence: fmt 0; stateless 1/0; 0-RTT 3/0; wire 30/0/1; QUIC 39/0/6; release 1626/0/191; all exit 0. Prior R072 stale candidate is explicitly superseded.
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 48bed9abc9c85fd91e4008ad972b80973b1b18f4..5e968455b048e1ab641b447bd888bcd8ee27f99b 100644
+index 5e968455b048e1ab641b447bd888bcd8ee27f99b..35cef21c9c091ff0ca90c9500550c87516a9b23e 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -257,3 +257,16 @@ decision: APPROVED_WITH_LIMITS
- 证据：stateless 1/0；0-RTT 3/0；wire 29/0/1；QUIC 38/0/6；release 首跑 1624/2/191 exit 101，两个无关并发 flakes 隔离复跑 1/0，各 exit 0。PID 19428 正确先读屏，PID 20416 未使用。
+@@ -270,3 +270,16 @@ candidate_fingerprint: 1fa9c7c14baef94f17c4b4a4ddd8bfce690164115ae857f78e24314fd
+ decision: APPROVED_WITH_LIMITS
  
- rustls Ticketer 跨 endpoint resume 可建立但不发 max_early_data_size，has_0rtt=false，ptype-1 为 0，重放 flight 全握手无 early delivery；因此本 stack 的 stateless ticket 路径构造上禁用 0-RTT。限制保留。
+ 证据：stateless 1/0；0-RTT 3/0；wire 30/0/1；QUIC 39/0/6；release 1626/0/191；全部 exit 0。stateless ticket 跨 endpoint 可 resume 但无 max_early_data_size，构造性禁用 0-RTT。限制保留。
 +
-+## R072 — stateless Ticketer 与 0-RTT 构造性阻断复审
++## R073 — stateless Ticketer anti-replay（新候选正式复审）
 +
-+review_id: R072
++review_id: R073
 +task_id: QUIC-stateless-ticket-0rtt-antireplay
 +reviewed_branch: main
-+reviewed_head: dfda92d7f19a6e3a27fc36b869f4706ffdfc00a3
-+candidate_head: 90ba484b4ecd2c477f0b4c67b05115d5a9ebdd3f
-+reviewed_fingerprint: 1fa9c7c14baef94f17c4b4a4ddd8bfce690164115ae857f78e24314fd4b5bf79
-+candidate_fingerprint: 1fa9c7c14baef94f17c4b4a4ddd8bfce690164115ae857f78e24314fd4b5bf79
++reviewed_head: b65cccf82f4283fd4511d4428905abf5c5192eb1
++candidate_head: 0a8a6ba79a7bd61e3887f9437fcbb76126ba3a0f
++reviewed_fingerprint: 5f8f87b2ec489aaf3484163a5a068acc44483caa84094b2dbed61b04c2e71325
++candidate_fingerprint: 5f8f87b2ec489aaf3484163a5a068acc44483caa84094b2dbed61b04c2e71325
 +decision: APPROVED_WITH_LIMITS
 +
-+证据：stateless 1/0；0-RTT 3/0；wire 30/0/1；QUIC 39/0/6；release 1626/0/191；全部 exit 0。stateless ticket 跨 endpoint 可 resume 但无 max_early_data_size，构造性禁用 0-RTT。限制保留。
++旧 R072 因候选替换不落账；当前候选定向证据：stateless 1/0、0-RTT 3/0、wire 30/0/1、QUIC 39/0/6、release 1626/0/191，全部 exit 0。
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index 00312825183a7434df71cff7914626fdd4515f44..3d7d7435a2afa59b8bbb915187ec207e0175db59 100644
+index 3d7d7435a2afa59b8bbb915187ec207e0175db59..4538a4c4491f5bba4aeccbe08bea254d4e2c9788 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -355,3 +355,7 @@ Candidate c164e24b / fingerprint fb1c4c1f confirms the fresh-endpoint rejection
- ## R071 — stateless Ticketer 0-RTT block approved with limits
+@@ -359,3 +359,7 @@ Candidate 90ba484b / fingerprint 1fa9c7c1 proves rustls stateless Ticketer can r
+ ## R072 — stateless Ticketer 0-RTT construction block approved with limits
  
- Candidate 90ba484b / fingerprint 1fa9c7c1 proves rustls stateless Ticketer can resume across endpoints while omitting max_early_data_size, so conn-2 has_0rtt=false and no ptype-1 appears; replay flight completes a full handshake without early delivery. Directional tests pass; release had two unrelated flakes with isolated green reruns. A custom stateless ticket that permits 0-RTT, cross-process persistence, interop, five-plus updates, Mach-O and PacketTunnel performance remain unverified.
+ Candidate 90ba484b / fingerprint 1fa9c7c1 confirms rustls stateless ticket cross-endpoint resumption while omitting max_early_data_size. The replay flight has no ptype-1, no early secret, and no early delivery; stateful accepted/rejected cases remain tested. Evidence: stateless 1/0, 0-RTT 3/0, wire 30/0/1, QUIC 39/0/6, release 1626/0/191, all exit 0. Custom stateless 0-RTT, persistence/interop, five-plus/PTO/HP, Mach-O and PacketTunnel performance remain unverified.
 +
-+## R072 — stateless Ticketer 0-RTT construction block approved with limits
++## R073 — stateless Ticketer anti-replay approved on current candidate
 +
-+Candidate 90ba484b / fingerprint 1fa9c7c1 confirms rustls stateless ticket cross-endpoint resumption while omitting max_early_data_size. The replay flight has no ptype-1, no early secret, and no early delivery; stateful accepted/rejected cases remain tested. Evidence: stateless 1/0, 0-RTT 3/0, wire 30/0/1, QUIC 39/0/6, release 1626/0/191, all exit 0. Custom stateless 0-RTT, persistence/interop, five-plus/PTO/HP, Mach-O and PacketTunnel performance remain unverified.
++Current candidate 0a8a6ba7 / fingerprint 5f8f87b2 proves rustls stateless resumption without max_early_data_size, preventing 0-RTT across endpoints; stateful accepted/rejected arms remain. Evidence: stateless 1/0, 0-RTT 3/0, wire 30/0/1, QUIC 39/0/6, release 1626/0/191, all exit 0. The older R072 candidate was superseded during audit and is explicitly not checkpointed.

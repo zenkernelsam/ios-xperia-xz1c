@@ -270,3 +270,16 @@ candidate_fingerprint: 1fa9c7c14baef94f17c4b4a4ddd8bfce690164115ae857f78e24314fd
 decision: APPROVED_WITH_LIMITS
 
 证据：stateless 1/0；0-RTT 3/0；wire 30/0/1；QUIC 39/0/6；release 1626/0/191；全部 exit 0。stateless ticket 跨 endpoint 可 resume 但无 max_early_data_size，构造性禁用 0-RTT。限制保留。
+
+## R073 — stateless Ticketer anti-replay（新候选正式复审）
+
+review_id: R073
+task_id: QUIC-stateless-ticket-0rtt-antireplay
+reviewed_branch: main
+reviewed_head: b65cccf82f4283fd4511d4428905abf5c5192eb1
+candidate_head: 0a8a6ba79a7bd61e3887f9437fcbb76126ba3a0f
+reviewed_fingerprint: 5f8f87b2ec489aaf3484163a5a068acc44483caa84094b2dbed61b04c2e71325
+candidate_fingerprint: 5f8f87b2ec489aaf3484163a5a068acc44483caa84094b2dbed61b04c2e71325
+decision: APPROVED_WITH_LIMITS
+
+旧 R072 因候选替换不落账；当前候选定向证据：stateless 1/0、0-RTT 3/0、wire 30/0/1、QUIC 39/0/6、release 1626/0/191，全部 exit 0。
