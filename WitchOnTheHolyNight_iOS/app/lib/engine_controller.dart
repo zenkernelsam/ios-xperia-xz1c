@@ -28,6 +28,7 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_engine_bridge/flutter_engine_bridge.dart';
 
 import 'debug_log.dart';
@@ -60,7 +61,26 @@ class EngineController extends ChangeNotifier {
     this.frameWatchdogTimeout = const Duration(seconds: 60),
     this.frameDumpDir,
     this.frameDumpLimit = 8,
-  }) : _bridge = bridge ?? PluginEngineBridgeAdapter();
+  }) : _bridge = bridge ?? PluginEngineBridgeAdapter() {
+    // [0026] macOS 关窗→NSApplication terminate 直接 exit()，
+    // 静态析构碾过存活引擎线程 → abort 循环关不掉。
+    // AppDelegate 先拦下 terminate（terminateLater），经 channel 请求
+    // 这里跑完 stop() 再 engineForceExit → _exit 内核退出。
+    try {
+      const MethodChannel('flutter_engine_bridge').setMethodCallHandler(
+        (call) async {
+          if (call.method == 'requestShutdown') {
+            DLog.i('engine', '收到宿主退出请求——停引擎后 _exit');
+            await _shutdownThenForceExit();
+          }
+          return null;
+        },
+      );
+    } on Object {
+      // 单测环境没有 WidgetsFlutterBinding：channel 注册不了就跳过，
+      // 宿主关闭路径本来也只存在于真机 App。
+    }
+  }
 
   final EngineBridgeLike _bridge;
 
@@ -904,13 +924,37 @@ class EngineController extends ChangeNotifier {
     DLog.i('engine', '引擎请求终止（exitgame）—— 停止引擎并退出进程');
     _setStatus('已退出');
     try {
-      await stop();
+      await stop().timeout(const Duration(seconds: 5), onTimeout: () {
+        DLog.w('engine', '停止引擎超时 5s——不再等，直接 _exit');
+      });
     } catch (err) {
       DLog.w('engine', '终止收尾异常（仍退出进程）', err);
     }
     // 给日志 flush 一点时间（DLog 文件写入是异步的）
     await Future<void>.delayed(const Duration(milliseconds: 300));
-    exit(0);
+    _forceExit(0);
+  }
+
+  /// [0026] 统一退出点：优先 _exit 内核级退出（跳过静态析构——存活
+  /// 引擎线程在 exit() 的析构阶段会撞死 mutex → abort 循环关不掉；
+  /// _exit 线程随进程直接消失）。FFI 不可用时退回 dart:io exit。
+  void _forceExit(int code) {
+    if (!_bridge.engineForceExit(code)) {
+      exit(code);
+    }
+  }
+
+  /// 宿主（macOS AppDelegate terminateLater）请求的关闭路径：
+  /// 与 exitgame 相同——停引擎 → _exit。
+  Future<void> _shutdownThenForceExit() async {
+    try {
+      await stop().timeout(const Duration(seconds: 5), onTimeout: () {
+        DLog.w('engine', '宿主请求退出：停止超时 5s——直接 _exit');
+      });
+    } catch (err) {
+      DLog.w('engine', '宿主请求退出收尾异常（仍 _exit）', err);
+    }
+    _forceExit(0);
   }
 
   Future<void> stop() async {

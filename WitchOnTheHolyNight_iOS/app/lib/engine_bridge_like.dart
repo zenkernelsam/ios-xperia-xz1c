@@ -31,6 +31,10 @@ abstract class EngineBridgeLike {
 
   Future<int> engineCreate({String? writablePath, String? cachePath});
   Future<int> engineDestroy();
+
+  /// [0026] _exit 内核级退出：跳过静态析构，永不返回。
+  /// 返回 false = FFI 不可用，调用方应退回 dart:io exit。
+  bool engineForceExit(int code);
   Future<int> engineOpenGameAsync(String gameRootPath, {String? startupScript});
 
   Future<int?> engineGetStartupState();
@@ -105,6 +109,9 @@ class PluginEngineBridgeAdapter implements EngineBridgeLike {
 
   @override
   Future<int> engineDestroy() => _bridge.engineDestroy();
+
+  @override
+  bool engineForceExit(int code) => _bridge.engineForceExit(code);
 
   @override
   Future<int> engineOpenGameAsync(String gameRootPath, {String? startupScript}) =>
