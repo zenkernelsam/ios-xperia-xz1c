@@ -1,5 +1,46 @@
 # Devin 交付状态
 
+## R066 — 自然多包 server CRYPTO 飞行(Handshake 空间真实分片)
+
+R066 批准四代链与过期代静默拒绝,保留"自然多片 server Initial"
+等。本轮关闭其可达成形态(commit `e6f3aa9a`):
+
+- **结构性结论(诚实边界)**:server Initial 恒只装 ServerHello
+  (~200B),结构上不可能自然分片 —— 该限制的可证形态是 **server
+  侧 crypto 流跨多包多 datagram 的真实重组**,落在 Handshake 空
+  间。
+- **实现** —— server 证书链塞 `leaf + CA×8`(~3.6KB DER)→
+  Certificate 握手消息超出单包负载 → EE+Cert+CV+Fin 在**真实线
+  上**被 quinn 自然切成多 Handshake 包、跨多个 datagram;client
+  用 insecure verifier,链重复不触发校验。
+- **断言** —— `hstream.len() > 1100`(超单包容量,必分片)、
+  `hs_dgrams >= 2`(分片跨多 datagram)、`hfrags` 含 `off>0` 续
+  片(非各包独立流)、`reassemble` 缝合后 `ee_transport_params`
+  命中 server TP —— 重组正确性由解析成功证明。六例全过,既有
+  全部 arm(gen-0..4、并发、held/dropped/stale)不受影响。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_server_flight -- --nocapture  # 1 passed; 0 failed — EXIT=0(6 例,28.12s)
+cargo test wire_                               # 26 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 36 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+                                               # 1623 passed; 0 failed; 191 ignored, 244.33s — EXIT=0
+```
+
+边界保留:server **Initial** 空间分片结构性不可达(如实记录);
+≥5 代;同代 prev 槽 3×PTO 精确定时边界;跨实现 HP 语义;
+Mach-O/性能等价 UNVERIFIED。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: 待 probe 填充
+candidate_fingerprint: 待 probe 填充
+feedback_seen: R066
+updated_at: 2026-10-04
+
 ## R065 — 四代更新链 + key-discard 过期代静默拒绝
 
 R065 批准并发更新、严格丢包 ACK-gap 与 prev_crypto ACK 覆盖,保
@@ -37,13 +78,6 @@ cargo test --release --bin shadowcore -- --test-threads=1
 边界保留:≥5 代;静默丢弃仅覆盖 client→server 方向与"代际过期"
 形态(非 3×PTO 定时器精确边界的同代 prev 槽拒绝);跨实现 HP 语
 义;自然多片 server Initial;Mach-O/性能等价 UNVERIFIED。
-
-status: READY_FOR_REVIEW
-iteration: W4-001
-candidate_head: d497094b8adfd1d560791014b23d561045915274
-candidate_fingerprint: c8cd4d2e626f770f3c27c5a1a1adaea392ebf4030aeb9c4e49da0e6a1df5ce07
-feedback_seen: R065
-updated_at: 2026-10-04
 
 ## R064 — 并发同时发起更新 + 严格丢包 ACK-gap 线级证明
 
