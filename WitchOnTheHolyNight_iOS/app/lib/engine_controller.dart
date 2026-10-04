@@ -930,14 +930,20 @@ class EngineController extends ChangeNotifier {
     final docsDir = _documentsPath;
     if (docsDir != null) _mirrorEngineRuntimeLog(docsDir);
     if (_textureId != null) {
+      // [0026] 关闭卡死定位：disposeTexture / engineDestroy 是 FFI/MethodChannel
+      // 同步阻塞点——某一步不回来就把 UI isolate 拖死（load 圈画面冻结）。
+      DLog.i('engine', '停止阶段: disposeTexture 前');
       if (_framePath == FramePath.iosurface) {
         await _bridge.disposeIOSurfaceTexture(textureId: _textureId!);
       } else {
         await _bridge.disposeTexture(textureId: _textureId!);
       }
       _textureId = null;
+      DLog.i('engine', '停止阶段: disposeTexture 后');
     }
+    DLog.i('engine', '停止阶段: engineDestroy 前');
     await _bridge.engineDestroy();
+    DLog.i('engine', '停止阶段: engineDestroy 后');
     _started = false;
     _startupSucceeded = false;
     _framePath = FramePath.unknown;
