@@ -2261,6 +2261,85 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         Some((pn, pt))
     }
 
+    /// Decrypt the first 0-RTT (long-header, ptype 1) packet inside
+    /// `dgram` using the client early-traffic `keys`. Coalesced
+    /// Initials are skipped via their Length fields; long-header packet
+    /// numbers are carried in full so no reconstruction is needed.
+    /// Returns (packet number, plaintext).
+    fn decrypt_0rtt(dgram: &[u8], keys: &PacketKeys) -> Option<(u64, Vec<u8>)> {
+        let mut pos = 0usize;
+        while pos < dgram.len() && dgram[pos] & 0x80 != 0 {
+            let ptype = (dgram[pos] & 0x30) >> 4;
+            let mut i = pos + 5;
+            let dcil = *dgram.get(i)? as usize;
+            i += 1 + dcil;
+            let scil = *dgram.get(i)? as usize;
+            i += 1 + scil;
+            match ptype {
+                0 => {
+                    let tok = varint(dgram, &mut i)?;
+                    i += tok as usize;
+                }
+                1 | 2 => {}
+                _ => return None, // Retry/VN carry no Length
+            }
+            let plen = varint(dgram, &mut i)? as usize;
+            if ptype != 1 {
+                pos = i + plen;
+                continue;
+            }
+            let pn_off = i;
+            let end = i + plen;
+            let sample = dgram.get(pn_off + 4..pn_off + 20)?;
+            let mask = keys.hp_mask(sample.try_into().unwrap());
+            let mut hdr = dgram[pos..pn_off].to_vec();
+            hdr[0] ^= mask[0] & 0x0f; // long header: low 4 bits only
+            let pn_len = (hdr[0] & 0x03) as usize + 1;
+            let mut pn = 0u64;
+            for k in 0..pn_len {
+                let v = *dgram.get(pn_off + k)? ^ mask[1 + k];
+                pn = (pn << 8) | u64::from(v);
+                hdr.push(v);
+            }
+            let mut iv = keys.iv;
+            for k in 0..8 {
+                iv[4 + k] ^= (pn >> (8 * (7 - k))) as u8;
+            }
+            let pt = keys.decrypt(&iv, dgram.get(pn_off + pn_len..end)?, &hdr)?;
+            return Some((pn, pt));
+        }
+        None
+    }
+
+    /// Payload bytes of every STREAM frame inside decrypted packet
+    /// plaintext `pt`; non-STREAM frames are walked by `frame_end`.
+    fn stream_payloads(pt: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut f = pt;
+        while let Some(&ty) = f.first() {
+            if (0x08..=0x0f).contains(&ty) {
+                let mut j = 1usize;
+                let Some(_) = varint(f, &mut j) else { break }; // stream id
+                if ty & 0x04 != 0 {
+                    let Some(_) = varint(f, &mut j) else { break }; // offset
+                }
+                let n = if ty & 0x02 != 0 {
+                    let Some(v) = varint(f, &mut j) else { break };
+                    v as usize
+                } else {
+                    f.len() - j
+                };
+                let Some(data) = f.get(j..j + n) else { break };
+                out.push(data.to_vec());
+                f = &f[j + n..];
+                continue;
+            }
+            let Some(n) = frame_end(f) else { break };
+            f = &f[n..];
+        }
+        out
+    }
+
     /// Reassemble offset-keyed CRYPTO fragments into the contiguous prefix of
     /// the crypto stream. Overlapping (retransmitted) fragments are trimmed;
     /// the stream stops at the first gap.
@@ -2371,6 +2450,18 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 .iter()
                 .find(|(l, _)| l == label)
                 .map(|(_, s)| s.clone())
+        }
+
+        /// Every secret logged under `label`, in log order — needed when
+        /// two connections share one `ClientConfig.key_log`.
+        fn get_all(&self, label: &str) -> Vec<Vec<u8>> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(l, _)| l == label)
+                .map(|(_, s)| s.clone())
+                .collect()
         }
     }
 
@@ -3488,5 +3579,305 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 server_flight_case(suite, psuite, retry);
             }
         }
+    }
+
+    /// One pump iteration for the multi-connection wire tests: drain
+    /// every client connection's transmits into `sep`, accept new
+    /// connections into `sconn`, feed server transmits back to `cep`,
+    /// then handle endpoint events and timeouts both ways. `cep.handle`
+    /// / `sep.handle` events carry the destination connection handle —
+    /// routing by it keeps several live connections on one endpoint
+    /// honest. Captured datagrams append to `cd`/`sd`.
+    #[allow(clippy::too_many_arguments)]
+    fn pump_once(
+        now: Instant,
+        clients: &mut [(ConnectionHandle, Connection)],
+        cep: &mut Endpoint,
+        sconn: &mut Vec<(ConnectionHandle, Connection)>,
+        sep: &mut Endpoint,
+        client_addr: SocketAddr,
+        server_addr: SocketAddr,
+        cd: &mut Vec<Vec<u8>>,
+        sd: &mut Vec<Vec<u8>>,
+        tx: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+    ) {
+        for (_, c) in clients.iter_mut() {
+            loop {
+                tx.clear();
+                let Some(t) = c.poll_transmit(now, 1, tx) else {
+                    break;
+                };
+                let dgram = tx[..t.size].to_vec();
+                cd.push(dgram.clone());
+                out.clear();
+                match sep.handle(
+                    now,
+                    client_addr,
+                    Some(server_addr.ip()),
+                    None,
+                    BytesMut::from(&dgram[..]),
+                    out,
+                ) {
+                    Some(DatagramEvent::NewConnection(inc)) => {
+                        out.clear();
+                        match sep.accept(inc, now, out, None) {
+                            Ok(nc) => sconn.push(nc),
+                            Err(e) => {
+                                if let Some(t) = e.response {
+                                    sd.push(out[..t.size].to_vec());
+                                }
+                            }
+                        }
+                    }
+                    Some(DatagramEvent::ConnectionEvent(sh, ev)) => {
+                        if let Some((_, sc)) = sconn.iter_mut().find(|(x, _)| *x == sh) {
+                            sc.handle_event(ev);
+                        }
+                    }
+                    Some(DatagramEvent::Response(t)) => sd.push(out[..t.size].to_vec()),
+                    None => {}
+                }
+            }
+        }
+        for (sh, sc) in sconn.iter_mut() {
+            while let Some(ev) = sc.poll_endpoint_events() {
+                if let Some(ce) = sep.handle_event(*sh, ev) {
+                    sc.handle_event(ce);
+                }
+            }
+            loop {
+                tx.clear();
+                let Some(t) = sc.poll_transmit(now, 1, tx) else {
+                    break;
+                };
+                let dgram = tx[..t.size].to_vec();
+                sd.push(dgram.clone());
+                out.clear();
+                if let Some(DatagramEvent::ConnectionEvent(chh, ev)) = cep.handle(
+                    now,
+                    server_addr,
+                    Some(client_addr.ip()),
+                    None,
+                    BytesMut::from(&dgram[..]),
+                    out,
+                ) {
+                    if let Some((_, cc)) = clients.iter_mut().find(|(x, _)| *x == chh) {
+                        cc.handle_event(ev);
+                    }
+                }
+            }
+        }
+        for (chh, cc) in clients.iter_mut() {
+            while let Some(ev) = cc.poll_endpoint_events() {
+                if let Some(ce) = cep.handle_event(*chh, ev) {
+                    cc.handle_event(ce);
+                }
+            }
+            if cc.poll_timeout().is_some_and(|t| t <= now) {
+                cc.handle_timeout(now);
+            }
+        }
+        for (_, sc) in sconn.iter_mut() {
+            if sc.poll_timeout().is_some_and(|t| t <= now) {
+                sc.handle_timeout(now);
+            }
+        }
+    }
+
+    /// Real 0-RTT on the wire: conn-1 completes the handshake so the
+    /// server issues session tickets; conn-2 shares the same
+    /// `Arc<rustls::ClientConfig>` (rustls' in-memory resumption store
+    /// lives inside it) and offers early data. The emitted 0-RTT
+    /// long-header packets must decrypt under the logged
+    /// `CLIENT_EARLY_TRAFFIC_SECRET` and carry the queued STREAM bytes —
+    /// and the offer must be ACCEPTED (`early_data_accepted`), with the
+    /// same bytes readable from the server-side stream afterward.
+    #[test]
+    fn wire_0rtt_early_data_decodes_on_wire() {
+        let client_addr: SocketAddr = "127.0.0.1:55556".parse().unwrap();
+        let server_addr: SocketAddr = "127.0.0.1:4434".parse().unwrap();
+        const MARKER: &[u8] = b"0RTT-WIRE-EARLY";
+
+        let kl = Arc::new(Keylog::default());
+        let mut tls =
+            crate::tls::insecure_config_suites(&[rustls::CipherSuite::TLS13_AES_128_GCM_SHA256]);
+        tls.key_log = kl.clone();
+        tls.alpn_protocols = vec![b"hq-29".to_vec()];
+        tls.enable_early_data = true;
+        let tls = Arc::new(tls);
+
+        let mut stls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![
+                    CertificateDer::from(pem_der(LEAF_PEM)),
+                    CertificateDer::from(pem_der(CA_PEM)),
+                ],
+                PrivateKeyDer::try_from(pem_der(KEY_PEM)).expect("key"),
+            )
+            .expect("server tls");
+        stls.alpn_protocols = vec![b"hq-29".to_vec()];
+        // Without this the tickets never carry a max_early_data_size
+        // and conn-2 cannot offer early data at all.
+        stls.max_early_data_size = u32::MAX;
+        let qstls = qp::crypto::rustls::QuicServerConfig::try_from(stls).unwrap();
+        let mut scfg = qp::ServerConfig::with_crypto(Arc::new(qstls));
+        scfg.transport_config(transport_config(5, ""));
+        let mut sep_cfg = EndpointConfig::default();
+        sep_cfg.max_udp_payload_size(1200).unwrap();
+        let mut sep = Endpoint::new(Arc::new(sep_cfg), Some(Arc::new(scfg)), true, None);
+        let mut cep = Endpoint::new(Arc::new(EndpointConfig::default()), None, false, None);
+
+        // Both connections must share the SAME Arc<ClientConfig> —
+        // rustls' default resumption store lives inside it. Cloning
+        // the inner struct instead would give conn-2 an empty session
+        // cache and no ticket to resume with.
+        let make_ccfg = |tls: &Arc<rustls::ClientConfig>| {
+            let qtls = qp::crypto::rustls::QuicClientConfig::try_from(tls.clone()).unwrap();
+            let mut ccfg = ClientConfig::new(Arc::new(qtls));
+            ccfg.transport_config(transport_config_h3(30, ""));
+            ccfg
+        };
+        let mut now = Instant::now();
+        let mut clients: Vec<(ConnectionHandle, Connection)> = Vec::new();
+        let mut sconn: Vec<(ConnectionHandle, Connection)> = Vec::new();
+        let mut tx = Vec::with_capacity(16384);
+        let mut out = Vec::with_capacity(16384);
+
+        // Phase A — conn-1 to completion plus a ticket-flight window.
+        let (ch1, c1) = cep
+            .connect(now, make_ccfg(&tls), server_addr, "quic.test")
+            .unwrap();
+        clients.push((ch1, c1));
+        let mut cd: Vec<Vec<u8>> = Vec::new();
+        let mut sd: Vec<Vec<u8>> = Vec::new();
+        let mut settled = 0u32;
+        for _ in 0..2000 {
+            pump_once(
+                now,
+                &mut clients,
+                &mut cep,
+                &mut sconn,
+                &mut sep,
+                client_addr,
+                server_addr,
+                &mut cd,
+                &mut sd,
+                &mut tx,
+                &mut out,
+            );
+            if clients[0].1.is_handshaking() {
+                settled = 0;
+            } else {
+                settled += 1;
+                if settled > 80 {
+                    break;
+                }
+            }
+            now += Duration::from_millis(1);
+        }
+        assert!(!clients[0].1.is_handshaking(), "conn-1 never established");
+
+        // Phase B — conn-2 resumes; `init_0rtt` runs inside
+        // `Connection::new`, so `has_0rtt` is already decided here.
+        let (ch2, c2) = cep
+            .connect(now, make_ccfg(&tls), server_addr, "quic.test")
+            .unwrap();
+        clients.push((ch2, c2));
+        assert!(
+            clients[1].1.has_0rtt(),
+            "resumed connection did not enable 0-RTT (no ticket / no early keys)"
+        );
+        let eid = clients[1]
+            .1
+            .streams()
+            .open(Dir::Bi)
+            .expect("cached peer params deny bidirectional streams");
+        clients[1]
+            .1
+            .send_stream(eid)
+            .write(MARKER)
+            .expect("queue early stream data");
+
+        let mut decoded = false;
+        let mut extra = 0u32;
+        for _ in 0..4000 {
+            pump_once(
+                now,
+                &mut clients,
+                &mut cep,
+                &mut sconn,
+                &mut sep,
+                client_addr,
+                server_addr,
+                &mut cd,
+                &mut sd,
+                &mut tx,
+                &mut out,
+            );
+            if !decoded {
+                decoded = kl.get("CLIENT_EARLY_TRAFFIC_SECRET").is_some_and(|s| {
+                    let k = packet_keys(&s, PacketSuite::Aes128GcmSha256);
+                    cd.iter().any(|d| {
+                        decrypt_0rtt(d, &k)
+                            .is_some_and(|(_, pt)| stream_payloads(&pt).iter().any(|p| p == MARKER))
+                    })
+                });
+            }
+            if decoded && !clients[1].1.is_handshaking() {
+                extra += 1;
+                if extra > 10 {
+                    break;
+                }
+            }
+            now += Duration::from_millis(1);
+        }
+
+        let early = kl
+            .get("CLIENT_EARLY_TRAFFIC_SECRET")
+            .expect("no CLIENT_EARLY_TRAFFIC_SECRET logged — resumption never happened");
+        let ek = packet_keys(&early, PacketSuite::Aes128GcmSha256);
+        let mut zrtt = 0u32;
+        let mut marker_seen = false;
+        for d in &cd {
+            if let Some((_, pt)) = decrypt_0rtt(d, &ek) {
+                zrtt += 1;
+                if stream_payloads(&pt).iter().any(|p| p == MARKER) {
+                    marker_seen = true;
+                }
+            }
+        }
+        assert!(
+            zrtt > 0,
+            "no 0-RTT packet decrypted — early data never hit the wire"
+        );
+        assert!(
+            marker_seen,
+            "decrypted 0-RTT STREAM payloads lack the early-data marker"
+        );
+
+        // The offer was ACCEPTED — rustls' QUIC server accepts early
+        // data when `max_early_data_size` advertises it and the ticket's
+        // transport parameters validate (`validate_resumption_from`).
+        // The marker above proves what the flag reports: bytes queued
+        // before the handshake arrived inside a real 0-RTT packet.
+        assert_eq!(
+            clients[1].1.crypto_session().early_data_accepted(),
+            Some(true),
+        );
+        assert!(clients[1].1.accepted_0rtt());
+
+        // End-to-end on the accepting side: conn-2's server connection
+        // must expose the very bytes carried by that decrypted 0-RTT
+        // packet on the stream they were written to — the early data
+        // was not just emitted, it was delivered.
+        let mut st = sconn[1].1.recv_stream(eid);
+        let mut chunks = st.read(true).expect("server-side early stream unreadable");
+        let mut got = Vec::new();
+        while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+            got.extend_from_slice(&chunk.bytes);
+        }
+        assert_eq!(got, MARKER, "server stream payload != early data");
     }
 }
