@@ -36,8 +36,8 @@ Mach-O/性能等价 UNVERIFIED。
 
 status: READY_FOR_REVIEW
 iteration: W4-001
-candidate_head: 待 probe 填充
-candidate_fingerprint: 待 probe 填充
+candidate_head: 60260c51eee2d6b385ad65dc8ed78fc9235e8a21
+candidate_fingerprint: 73435ebf7befc734c4d6a8ae457d75e814e11db3d6c3a85d46c18e37a8ebeed6
 feedback_seen: R066
 updated_at: 2026-10-04
 

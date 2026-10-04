@@ -335,3 +335,7 @@ Candidate a7f1931c / fingerprint 9899ba64 adds same-iteration concurrent update,
 ## R066 — four-generation key update and key-discard rejection approved with limits
 
 Candidate d497094b / fingerprint c8cd4d2e adds gen0..gen4 bidirectional updates and feeds an expired gen2 packet after gen4; the packet is silently rejected and absent from all ACK ranges. Existing concurrent update, loss gap and prev_crypto ACK assertions remain. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Fifth-plus generations, exact PTO boundary, cross-implementation HP, natural fragmentation, Mach-O and PacketTunnel performance remain unverified.
+
+## R067 — natural server Handshake CRYPTO fragmentation approved with limits
+
+Candidate 60260c51 / fingerprint 73435ebf adds a large certificate chain so real Handshake CRYPTO spans multiple packets and datagrams; offset continuation and reassembly reach server transport parameters. Server Initial ServerHello is structurally too small to naturally fragment, so that boundary is explicit. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Five-plus generations, exact PTO boundary, cross-implementation HP, Mach-O and PacketTunnel performance remain unverified.

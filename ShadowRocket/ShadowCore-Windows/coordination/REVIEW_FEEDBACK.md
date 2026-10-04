@@ -190,3 +190,16 @@ candidate_fingerprint: c8cd4d2e626f770f3c27c5a1a1adaea392ebf4030aeb9c4e49da0e6a1
 decision: APPROVED_WITH_LIMITS
 
 证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191，全部 exit 0。gen0..gen4 双向，过期 gen2 补投静默不 ACK。限制保留五代/精确 PTO 边界/跨实现 HP/自然分片/Mach-O/性能等价。
+
+## R067 — server Handshake CRYPTO 自然多包分片复审
+
+review_id: R067
+task_id: QUIC-server-handshake-natural-fragmentation
+reviewed_branch: main
+reviewed_head: 60260c51eee2d6b385ad65dc8ed78fc9235e8a21
+candidate_head: 60260c51eee2d6b385ad65dc8ed78fc9235e8a21
+reviewed_fingerprint: 73435ebf7befc734c4d6a8ae457d75e814e11db3d6c3a85d46c18e37a8ebeed6
+candidate_fingerprint: 73435ebf7befc734c4d6a8ae457d75e814e11db3d6c3a85d46c18e37a8ebeed6
+decision: APPROVED_WITH_LIMITS
+
+证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191，全部 exit 0。真实大证书链使 Handshake CRYPTO 自然跨多包，offset>0 续片与 TP 重组解析均通过。Initial 分片结构性不可达。限制保留。

@@ -260,3 +260,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - PID 23656 read first; PID 26476 not used.
 - R066 decision: APPROVED_WITH_LIMITS. Four-generation bidirectional chain and expired gen2 key-discard rejection are wire asserted.
 - Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0. Limits: fifth-plus generation, exact PTO boundary, cross-implementation HP, natural fragmentation, Mach-O/performance.
+
+## R067 checkpoint (2026-10-04)
+
+- Candidate 60260c51eee2d6b385ad65dc8ed78fc9235e8a21; fingerprint 73435ebf7befc734c4d6a8ae457d75e814e11db3d6c3a85d46c18e37a8ebeed6; candidate matched before/after.
+- PID 23656 read first; PID 26476 not used.
+- R067 decision: APPROVED_WITH_LIMITS. Real server Handshake CRYPTO naturally spans multiple packets/datagrams with offset continuation and successful TP reassembly; server Initial fragmentation is structurally unreachable and remains explicit.
+- Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0.
