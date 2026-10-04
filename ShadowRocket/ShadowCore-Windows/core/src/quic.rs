@@ -2753,8 +2753,8 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut tx = Vec::with_capacity(16384);
         let mut retried = false;
         let mut now = Instant::now();
-        let mut kicked = false;
-        for _ in 0..4000 {
+        let mut srv_kicked = false;
+        for _ in 0..6000 {
             // Drain client transmits into the server endpoint.
             loop {
                 tx.clear();
@@ -2893,30 +2893,58 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                         })
                     })
                 });
-            // A gen-1 client packet is on the wire once one decrypts
-            // under `quic ku`-derived next-generation AEAD keys (HP stays
-            // at gen-0 — quinn rotates only `crypto.packet`).
-            let gen1_seen = kl.get("CLIENT_TRAFFIC_SECRET_0").is_some_and(|s| {
-                let g0 = packet_keys(&s, psuite);
-                let g1 = g0.rotated_next(&next_secret(&s, psuite));
-                let dcil = server_scid_of(&server_dgrams).len();
-                client_dgrams
-                    .iter()
-                    .any(|d| decode_1rtt(d, dcil, &g1, 0).is_some())
-            });
-            // Kick a real key update exactly once, and only after the
-            // client has CONFIRMED the handshake — i.e. the server's
-            // HANDSHAKE_DONE was delivered to it (the datagram is fed to
-            // `cconn` before it lands in the capture). RFC 9001 §6 forbids
-            // the first update before confirmation; quinn's
-            // `is_established` predates it, and updating early yields a
-            // server-side KEY_UPDATE_ERROR(0x0e) close — seen on the wire.
-            if !kicked && done_on_wire {
-                kicked = true;
+            // Generation-N keys = `quic ku` applied N times to the gen-0
+            // traffic secret; HP stays gen-0 — quinn rotates only
+            // `crypto.packet` (`update_keys` swaps just that field).
+            let gen_at = |sec: &Vec<u8>, n: u32| -> PacketKeys {
+                let g0 = packet_keys(sec, psuite);
+                let mut s = sec.clone();
+                for _ in 0..n {
+                    s = next_secret(&s, psuite);
+                }
+                g0.rotated_next(&s)
+            };
+            let cdcil = server_scid_of(&server_dgrams).len();
+            let scil = client_dgrams
+                .first()
+                .map(|c| c[6 + c[5] as usize] as usize)
+                .unwrap_or(0);
+            let has_gen = |dgrams: &[Vec<u8>], secret: &Option<Vec<u8>>, n: u32, dcil: usize| {
+                secret.as_ref().is_some_and(|s| {
+                    let k = gen_at(s, n);
+                    dgrams.iter().any(|d| decode_1rtt(d, dcil, &k, 0).is_some())
+                })
+            };
+            let csec = kl.get("CLIENT_TRAFFIC_SECRET_0");
+            let ssec = kl.get("SERVER_TRAFFIC_SECRET_0");
+            let cli_g1 = has_gen(&client_dgrams, &csec, 1, cdcil);
+            let cli_g2 = has_gen(&client_dgrams, &csec, 2, cdcil);
+            let srv_g1 = has_gen(&server_dgrams, &ssec, 1, scil);
+            let srv_g2 = has_gen(&server_dgrams, &ssec, 2, scil);
+            // Stage 1 — the SERVER initiates the first update once the
+            // handshake is confirmed on the wire: client detects the phase
+            // flip → `incoming_key_update` → `update_keys(remote=true)` →
+            // its send keys flip too. RFC 9001 §6 forbids any update
+            // before confirmation; kicking early yields a peer-side
+            // KEY_UPDATE_ERROR(0x0e) close — seen on the wire.
+            if !srv_kicked && done_on_wire {
+                if let Some((_, c)) = sconn.as_mut() {
+                    srv_kicked = true;
+                    c.force_key_update();
+                    c.ping();
+                }
+            }
+            // Stage 2 — once the client's remote-initiated flip is on the
+            // wire, drive its own second update. `force_key_update` is
+            // ignored while `prev_crypto` is held (RFC 9001 §6.5 allows
+            // one unconfirmed update at a time), so re-kicking is safe;
+            // it fires only after the 3×PTO key-discard timer clears the
+            // old generation.
+            if srv_g1 && cli_g1 && !cli_g2 {
                 cconn.force_key_update();
                 cconn.ping();
             }
-            if done_on_wire && gen1_seen {
+            if done_on_wire && srv_g1 && cli_g1 && srv_g2 && cli_g2 {
                 break;
             }
             now += Duration::from_millis(1);
@@ -3022,22 +3050,28 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut expected = 0u64;
         let mut saw_done = false;
         let mut decoded_1rtt = 0u32;
-        // Server-side key update: once the client flips, the server flips
-        // its send generation too — post-update server packets open under
-        // gen-1 AEAD keys (HP stays gen-0, as on the client).
+        // Server-side key update across TWO generations: its own
+        // stage-1 kick flips it to gen-1, and the client's second update
+        // flips it to gen-2 — all under `quic ku`-chained AEAD keys with
+        // the HP key pinned at gen-0 (quinn rotates only crypto.packet).
         let s0sec = kl.get("SERVER_TRAFFIC_SECRET_0").unwrap();
         let app1 = app.rotated_next(&next_secret(&s0sec, psuite));
+        let app2 = app.rotated_next(&next_secret(&next_secret(&s0sec, psuite), psuite));
         let mut decoded_sgen1 = 0u32;
+        let mut decoded_sgen2 = 0u32;
         for dg in &server_dgrams {
             let Some((pn, pt, gen)) = decode_1rtt(dg, scil, &app, expected)
                 .map(|(pn, pt)| (pn, pt, 0u32))
                 .or_else(|| decode_1rtt(dg, scil, &app1, expected).map(|(pn, pt)| (pn, pt, 1u32)))
+                .or_else(|| decode_1rtt(dg, scil, &app2, expected).map(|(pn, pt)| (pn, pt, 2u32)))
             else {
                 continue;
             };
             decoded_1rtt += 1;
             if gen == 1 {
                 decoded_sgen1 += 1;
+            } else if gen == 2 {
+                decoded_sgen2 += 1;
             }
             expected = pn + 1;
             let mut f = pt.as_slice();
@@ -3053,36 +3087,44 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         assert!(decoded_1rtt > 0, "no 1-RTT packet decrypted");
         assert!(saw_done, "no HANDSHAKE_DONE in decoded 1-RTT packets");
         assert!(decoded_sgen1 > 0, "no gen-1 server 1-RTT packet decrypted");
+        assert!(decoded_sgen2 > 0, "no gen-2 server 1-RTT packet decrypted");
 
-        // Client→server 1-RTT packets across the forced key update: the
-        // packet number keeps counting past the flip (RFC 9001 §6.1), and
-        // the AEAD tag — not the phase bit — arbitrates which generation
-        // each packet belongs to. gen-0 opens pre-update packets; only
-        // `quic ku`-derived gen-1 keys open the post-update ping.
+        // Client→server 1-RTT packets across BOTH updates: remote flip
+        // (gen-1, triggered by the server's update) then its own second
+        // update (gen-2, phase bit toggling back to 0). The packet number
+        // keeps counting past each flip (RFC 9001 §6.1), and the AEAD tag
+        // — not the phase bit — arbitrates which generation each packet
+        // belongs to.
         let c0sec = kl
             .get("CLIENT_TRAFFIC_SECRET_0")
             .expect("no client 1-RTT traffic secret");
         let g0 = packet_keys(&c0sec, psuite);
-        let g1 = g0.rotated_next(&next_secret(&c0sec, psuite));
+        let c1sec = next_secret(&c0sec, psuite);
+        let g1 = g0.rotated_next(&c1sec);
+        let g2 = g0.rotated_next(&next_secret(&c1sec, psuite));
         let cdcil = server_scid_of(&server_dgrams).len();
         let mut cexpected = 0u64;
-        let (mut gen0, mut gen1) = (0u32, 0u32);
+        let (mut gen0, mut gen1, mut gen2) = (0u32, 0u32, 0u32);
         for dg in &client_dgrams {
             let Some(((pn, _), gen)) = decode_1rtt(dg, cdcil, &g0, cexpected)
                 .map(|r| (r, 0u32))
                 .or_else(|| decode_1rtt(dg, cdcil, &g1, cexpected).map(|r| (r, 1u32)))
+                .or_else(|| decode_1rtt(dg, cdcil, &g2, cexpected).map(|r| (r, 2u32)))
             else {
                 continue;
             };
             cexpected = pn + 1;
             if gen == 0 {
                 gen0 += 1;
-            } else {
+            } else if gen == 1 {
                 gen1 += 1;
+            } else {
+                gen2 += 1;
             }
         }
         assert!(gen0 > 0, "no gen-0 client 1-RTT packet decrypted");
         assert!(gen1 > 0, "no gen-1 client 1-RTT packet decrypted");
+        assert!(gen2 > 0, "no gen-2 client 1-RTT packet decrypted");
 
         if retry {
             // A real Retry crossed the wire: long header, ptype 3.
