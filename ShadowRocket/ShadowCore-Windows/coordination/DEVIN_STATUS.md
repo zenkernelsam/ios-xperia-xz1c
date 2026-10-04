@@ -1,5 +1,49 @@
 # Devin 交付状态
 
+## R063 — 三代更新链(交替发起)+ 跨代延迟投递 prev_crypto
+
+R063 批准两代双向更新链,保留"仅两代、并发更新、丢包下
+prev_crypto 竞态、key-discard 后旧密钥拒绝"。本轮推进两项
+(commit `7e14619f`):
+
+- **Stage-3 交替发起** —— server 发起 0→1、client 发起 1→2
+  后,server 再发起 2→3:远端发起路径二次覆盖,phase 位翻回
+  1。`has_gen`/`gen_at` 参数化天然支持 gen-3(`quic ku` ×3 +
+  gen-0 HP);`decode_1rtt` 双向各试 g0/g1/g2/g3,断言
+  `gen0..gen3 > 0`(双向),pn 跨三代连续。
+- **跨代延迟投递(prev_crypto 乱序证据)** —— 泵循环在 client
+  drain 内**扣留**首个 gen-1 可解的 datagram(扣留判定 = 线上
+  字节在旋转密钥下真实可开),等 client gen-2 流量上线后才经
+  `sep.handle` 补投 → server 对"迟到的上一代包"必须走
+  `prev_crypto`(RFC 9001 §6.2,旧代密钥保留 3×PTO)。断言
+  `held_late=true`(乱序真实发生)+ 全部已解 1-RTT 明文走帧
+  **无一帧 0x1c/0x1d**(连接未因延迟包/时序边缘关闭 —— 此前
+  实测 KEY_UPDATE_ERROR 路径的对照断言)。
+- 六例(3 套件 × Retry)全过,6.87s。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_server_flight -- --nocapture  # 1 passed; 0 failed — EXIT=0(6 例,双向 gen-3 + 延迟投递断言)
+cargo test wire_                               # 26 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 36 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+                                               # 1623 passed; 0 failed; 191 ignored, 235.19s — EXIT=0
+```
+
+边界保留:≥4 代与并发(同时)发起未断言;key-discard 超时后旧
+密钥**拒绝**路径未断言(延迟投递在保留窗口内,非过期后);严格
+丢包(更新包本身丢失重传)未覆盖 —— 本轮为乱序/延迟;跨实现
+HP 语义;自然多片 server Initial;Mach-O/性能等价 UNVERIFIED。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: 待 probe 填充
+candidate_fingerprint: 待 probe 填充
+feedback_seen: R063
+updated_at: 2026-10-04
+
 ## R062 — 两代密钥更新链:远端发起 + 本地二次更新(gen 0→1→2)
 
 R062 批准双向 1-RTT 解码与单次密钥更新,保留"仅单次更新(并发
@@ -37,13 +81,6 @@ cargo test --release --bin shadowcore -- --test-threads=1
 竞态未断言);HP 不换代是 quinn-proto 实证行为(跨实现对端若按
 RFC 全换代 HP 需另行断言);key-discard 后的 old-secret 拒绝路径未
 断言;自然多片 server Initial;Mach-O/性能等价 UNVERIFIED。
-
-status: READY_FOR_REVIEW
-iteration: W4-001
-candidate_head: baa22527d20edb221c6acb4f2a3e27068ebcd9c2
-candidate_fingerprint: ee796f93d3c01b8ce59421c2e8994dd698b627fe92a8213f4715995b12cf745f
-feedback_seen: R062
-updated_at: 2026-10-04
 
 ## R061 — QUIC 密钥更新线级解码(双向)+ client→server 1-RTT
 
