@@ -1,5 +1,64 @@
 # Devin 交付状态
 
+## R067 — 真实 0-RTT early data:线上解密 + 接受后端到端交付
+
+R067 批准自然多包 Handshake CRYPTO 分片。本轮关闭最后一个从未
+解密的包类(commit `aaac1e0f`,纯新增 391 行):0-RTT —— 此前
+仅按 Length 跳过 ptype-1 包体,从未证明 early-data 在线上真的
+出现并可解。
+
+- **双连接 in-process 拓扑** —— conn-1 完整握手取得 session
+  ticket;conn-2 与 conn-1 **共享同一个 `Arc<rustls::ClientConfig>`**
+  (rustls 默认 in-memory resumption store 活在 Arc 内 —— 这是
+  ticket 能跨连接可见的唯一途径,克隆内层 struct 会让 conn-2
+  拿到空缓存)。`enable_early_data = true` + server 侧
+  `max_early_data_size = u32::MAX`(不设它 ticket 不携带
+  early-data 能力,conn-2 根本无法 offer)。
+- **0-RTT 发送** —— conn-2 `connect()` 返回时 `init_0rtt` 已
+  跑:`has_0rtt()==true` 断言缓存 TP + early 密钥齐备;
+  `streams().open(Dir::Bi)` + `send_stream().write(MARKER)` 在
+  握手完成前排队 early data。
+- **`decrypt_0rtt`** —— 长包头 ptype-1 专用解码器:跳过
+  coalesced Initial、HP `&0x0f` 去掩码、长包头全量 pn、AEAD
+  开。`CLIENT_EARLY_TRAFFIC_SECRET` → `packet_keys`(同一
+  `quic key/iv/hp` 标签集,输入换成 early secret)。
+- **断言** —— `zrtt>0`(线上确有可解 0-RTT 包)+
+  `stream_payloads` 逐 STREAM frame 拆出 `MARKER` 逐字节相等
+  (非子串模糊命中)。
+- **接受与端到端交付(实证,非假设)** ——
+  `early_data_accepted()==Some(true)` + `accepted_0rtt()==true`:
+  rustls QUIC server 在 `max_early_data_size>0` 且 ticket 内 TP
+  经 `validate_resumption_from` 校验时自动接受。最强断言:
+  conn-2 的 server 侧 `recv_stream(eid)` 读出与线上解密明文相同
+  的字节 —— early data 不只是发出,是**真实交付**到对端应用。
+- 基建:`pump_once` —— handle 路由的多连接泵(事件里携带的
+  ConnectionHandle 精确分发,conn-1 尾包不会串进 conn-2);
+  `Keylog::get_all`(同 key_log 双连接的按序密钥)。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_0rtt -- --nocapture            # 1 passed; 0 failed — EXIT=0
+cargo test wire_server_flight -- --nocapture   # 1 passed; 0 failed — EXIT=0(6 例,27.18s)
+cargo test wire_                               # 27 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 37 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+                                               # 1624 passed; 0 failed; 191 ignored, 226.19s — EXIT=0
+```
+
+边界保留:0-RTT 拒绝路径(quinn-proto 在本配置下恒接受 ——
+EE 拒绝/requeue 未覆盖);anti-replay、跨进程 ticket 持久化、
+跨实现 0-RTT 互操作未覆盖;≥5 代;同代 prev 槽 3×PTO 精确边界;
+跨实现 HP 语义;Mach-O/性能等价 UNVERIFIED。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: aaac1e0fe283c039e6ff799bb9513b7d0f9e38a1
+candidate_fingerprint: f6dd54072885632da80b55282b07059dcddc96b3b3345a155a534796aa298a6b
+feedback_seen: R067
+updated_at: 2026-10-04
+
 ## R066 — 自然多包 server CRYPTO 飞行(Handshake 空间真实分片)
 
 R066 批准四代链与过期代静默拒绝,保留"自然多片 server Initial"
@@ -33,13 +92,6 @@ cargo test --release --bin shadowcore -- --test-threads=1
 边界保留:server **Initial** 空间分片结构性不可达(如实记录);
 ≥5 代;同代 prev 槽 3×PTO 精确定时边界;跨实现 HP 语义;
 Mach-O/性能等价 UNVERIFIED。
-
-status: READY_FOR_REVIEW
-iteration: W4-001
-candidate_head: 60260c51eee2d6b385ad65dc8ed78fc9235e8a21
-candidate_fingerprint: 73435ebf7befc734c4d6a8ae457d75e814e11db3d6c3a85d46c18e37a8ebeed6
-feedback_seen: R066
-updated_at: 2026-10-04
 
 ## R065 — 四代更新链 + key-discard 过期代静默拒绝
 
