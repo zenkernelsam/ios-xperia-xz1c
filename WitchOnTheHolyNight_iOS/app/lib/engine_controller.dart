@@ -24,8 +24,11 @@
 // 「要不要给 iOS 补 IOSurface 通路」的依据。
 
 import 'dart:async';
+import 'dart:ffi';
 import 'dart:io';
 import 'dart:ui' as ui;
+
+import 'package:ffi/ffi.dart';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -954,32 +957,43 @@ class EngineController extends ChangeNotifier {
     _forceExit(0);
   }
 
-  /// 退出页「重启游戏」按钮：先让宿主拉起新实例，再 _exit 当前进程。
+  /// 退出页「重启游戏」按钮：先让新实例起来，再让当前进程消失。
+  ///   · macOS：`execv` 原地换进程映像——重生实例与「直接 exec」完全同构。
+  ///     实测 `open -n`（LaunchServices/launchd 上下文）必现 shader 编译
+  ///     失败（ANGLE/Metal 编译器服务在 launchd 上下文拿不到），execv
+  ///     继承当前 environ/父进程关系，无此问题；且映像替换是原子的，
+  ///     不存在双实例并存的竞态窗口。
   ///   · iOS/LiveContainer：插件开 livecontainer:// URL，LC 起新实例；
-  ///     不在 LC 下（直装）scheme 未注册 → 返回 false → 仍退出，用户手动重开。
-  ///   · macOS：`open -n <App>.app` 拉起新实例，真重启。
+  ///     不在 LC 下（直装）scheme 未注册 → 返回 false → 仍 _exit，
+  ///     用户手动重开。
   Future<void> restartApp() async {
     DLog.i('engine', '退出页：用户选择重启游戏 → relaunch + _exit');
-    bool launched = false;
     try {
       if (Platform.isMacOS) {
-        // resolvedExecutable = <X>.app/Contents/MacOS/<exe>，截到 .app 用 open 拉新实例。
         final exe = Platform.resolvedExecutable;
-        final marker = exe.indexOf('.app/');
-        if (marker > 0) {
-          final appPath = exe.substring(0, marker + 4);
-          await Process.start('/usr/bin/open', <String>['-n', appPath]);
-          launched = true;
-        }
+        DLog.i('engine', 'macOS 重启走 execv：$exe');
+        // 给日志 flush 留一点窗口再换映像（execv 成功不返回）。
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        final execv = DynamicLibrary.process().lookupFunction<
+            Int32 Function(Pointer<Utf8>, Pointer<Pointer<Utf8>>),
+            int Function(Pointer<Utf8>, Pointer<Pointer<Utf8>>)>('execv');
+        final pathP = exe.toNativeUtf8();
+        final argv = calloc<Pointer<Utf8>>(2)
+          ..[0] = pathP
+          ..[1] = nullptr;
+        execv(pathP, argv);
+        // 能走到这里说明 execv 失败（成功即换映像不返回）——退回 _exit。
+        DLog.w('engine', 'execv 返回了（errno 见系统日志）——退回 _exit');
       } else {
-        launched = await _bridge.relaunchApp();
+        final launched = await _bridge.relaunchApp();
+        DLog.i('engine', 'relaunch 结果=$launched——当前进程即将退出');
+        // 给 LC 收 URL→起新进程留一点窗口，再退出自己。
+        await Future<void>.delayed(
+            Duration(milliseconds: launched ? 900 : 300));
       }
     } catch (err) {
       DLog.w('engine', '重启拉起异常（仍将退出进程）', err);
     }
-    DLog.i('engine', 'relaunch 结果=$launched——当前进程即将退出');
-    // 给 URL 拉起留一点窗口（LC 收到 URL 到起新进程有延迟），再退出自己。
-    await Future<void>.delayed(Duration(milliseconds: launched ? 900 : 300));
     _forceExit(0);
   }
 
