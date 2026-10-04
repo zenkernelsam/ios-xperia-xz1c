@@ -39,8 +39,8 @@ HP 语义;自然多片 server Initial;Mach-O/性能等价 UNVERIFIED。
 
 status: READY_FOR_REVIEW
 iteration: W4-001
-candidate_head: 待 probe 填充
-candidate_fingerprint: 待 probe 填充
+candidate_head: 55ee8b5f47cc4f4737d966e55665146bb1412e81
+candidate_fingerprint: fc18f19d7bcb056fb2d030080ffa3dd916c81825b8d095853e03332a5c29afd8
 feedback_seen: R063
 updated_at: 2026-10-04
 

@@ -1,86 +1,86 @@
-diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-19-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-19-to-devin.md
+diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-20-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-20-to-devin.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..77dcec0ba972fb314e3ad2135507ad4514aa2542
+index 0000000000000000000000000000000000000000..fa274f315bad6439516838193780a50279b4dc92
 --- /dev/null
-+++ b/ShadowRocket/ShadowCore-Windows/_relay/round-19-to-devin.md
++++ b/ShadowRocket/ShadowCore-Windows/_relay/round-20-to-devin.md
 @@ -0,0 +1,17 @@
-+# R063 — 双向两代 key update 链复审
++# R064 — 三代 key update 与 prev_crypto 延迟投递复审
 +
-+review_id: R063
-+task_id: QUIC-two-generation-key-update-chain
++review_id: R064
++task_id: QUIC-three-generation-key-update-prev-crypto
 +reviewed_branch: main
-+reviewed_head: baa22527d20edb221c6acb4f2a3e27068ebcd9c2
-+candidate_head: baa22527d20edb221c6acb4f2a3e27068ebcd9c2
-+candidate_fingerprint: ee796f93d3c01b8ce59421c2e8994dd698b627fe92a8213f4715995b12cf745f
++reviewed_head: 55ee8b5f47cc4f4737d966e55665146bb1412e81
++candidate_head: 55ee8b5f47cc4f4737d966e55665146bb1412e81
++candidate_fingerprint: fc18f19d7bcb056fb2d030080ffa3dd916c81825b8d095853e03332a5c29afd8
 +decision: APPROVED_WITH_LIMITS
 +
 +已先读 PID 23656 ShadowCore-Continue-in-CLI；PID 26476 ClientBench 未使用。candidate_matches=true。
 +
-+命令：git_sync pull 0；probe 0；next_action 0；fmt 0；wire_server_flight 1/0 exit 0；wire 26/0/1 exit 0；QUIC 36/0/6 exit 0；exact release 1623/0/191 exit 0；最终 probe 0。
++命令：git_sync pull 0；probe 0；next_action 0；fmt 0；server-flight 1/0 exit 0；wire 26/0/1 exit 0；QUIC 36/0/6 exit 0；exact release 1623/0/191 exit 0；最终 probe 0。
 +
-+证据：quinn-proto server 先发 key update，client incoming_key_update 进入 gen1；client 再 force_key_update 进入 gen2。双方 decode_1rtt 各尝试 gen0/gen1/gen2，AEAD tag 仲裁代际，单一 PN expected 连续；三套件×Retry on/off 六例均 gen0/gen1/gen2 命中。PacketKeys 保持 quinn-proto 实证的 gen0 HP，仅 AEAD key/iv 按 quic ku 滚动。
++证据：server→client gen0→gen1→gen2→gen3 交替更新，client 方向同步解码 gen0..gen3，PN 连续滚动；首个 gen1 client datagram 被真实扣留，待 gen2 上线后补投，server 通过 prev_crypto 处理迟到上一代包，所有解码明文无连接关闭帧。三套件×Retry on/off 六例全过。
 +
-+限制：仅两代链；未覆盖第三代、并发更新、丢包下 prev_crypto 竞态、key-discard 后旧密钥拒绝、跨实现 HP 语义、自然多片 server Initial、Mach-O 与 PacketTunnel 性能等价。
++限制：四代以上、并发同时更新、key-discard 过期后的旧密钥拒绝、严格丢包重传、跨实现 HP、自然多片 server Initial、Mach-O 与 PacketTunnel 性能等价未验证。
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-index 00f938e05e4ee6f83d8a2108be60145301d04cd8..206a2fa0916ee5eb22d2d3fc5fb645941dca8f55 100644
+index 206a2fa0916ee5eb22d2d3fc5fb645941dca8f55..166f0bee0987953ab60a9d4e4062b8f53a37b197 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-@@ -232,3 +232,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
+@@ -239,3 +239,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
  - PID 23656 read first; PID 26476 not used.
- - R062 decision: APPROVED_WITH_LIMITS. Bidirectional 1-RTT and one key update are wire-decoded across all three suites and Retry on/off.
- - Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0. Limits: one update, implementation-specific HP behavior, interop, natural fragmentation, Mach-O/performance.
+ - R063 decision: APPROVED_WITH_LIMITS. Remote-initiated plus local second key update gives two generations; both directions decode gen0/gen1/gen2 across all suites and Retry cases.
+ - Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0. Limits: third/concurrent update, loss races, old-secret rejection, cross-implementation HP, natural fragmentation, Mach-O/performance.
 +
-+## R063 checkpoint (2026-10-04)
++## R064 checkpoint (2026-10-04)
 +
-+- Candidate baa22527d20edb221c6acb4f2a3e27068ebcd9c2; fingerprint ee796f93d3c01b8ce59421c2e8994dd698b627fe92a8213f4715995b12cf745f; candidate matched before/after.
++- Candidate 55ee8b5f47cc4f4737d966e55665146bb1412e81; fingerprint fc18f19d7bcb056fb2d030080ffa3dd916c81825b8d095853e03332a5c29afd8; candidate matched before/after.
 +- PID 23656 read first; PID 26476 not used.
-+- R063 decision: APPROVED_WITH_LIMITS. Remote-initiated plus local second key update gives two generations; both directions decode gen0/gen1/gen2 across all suites and Retry cases.
-+- Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0. Limits: third/concurrent update, loss races, old-secret rejection, cross-implementation HP, natural fragmentation, Mach-O/performance.
++- R064 decision: APPROVED_WITH_LIMITS. Three-generation alternating updates and a held gen1 datagram delivered after gen2 prove prev_crypto delayed handling.
++- Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0. Limits: four-plus generations, concurrency, expired old-secret rejection, strict loss/retransmit, interop HP, natural fragmentation, Mach-O/performance.
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-index e3879e91457607cee1632513eeddd1dada0b46bf..e8544ad50e11df0499940b74710ef5caa5dcc2bf 100644
+index 306a137250718e92d8eb18deec6e7c4ebf21041e..f47957ef28dbed5cf2ffc59bc5fd230f9a3f6174 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-@@ -40,8 +40,8 @@ RFC 全换代 HP 需另行断言);key-discard 后的 old-secret 拒绝路径未
+@@ -39,8 +39,8 @@ HP 语义;自然多片 server Initial;Mach-O/性能等价 UNVERIFIED。
  
  status: READY_FOR_REVIEW
  iteration: W4-001
--candidate_head: f38013a235b88470160abd1782c051f85d89f9fe
+-candidate_head: 待 probe 填充
 -candidate_fingerprint: 待 probe 填充
-+candidate_head: baa22527d20edb221c6acb4f2a3e27068ebcd9c2
-+candidate_fingerprint: ee796f93d3c01b8ce59421c2e8994dd698b627fe92a8213f4715995b12cf745f
- feedback_seen: R062
++candidate_head: 55ee8b5f47cc4f4737d966e55665146bb1412e81
++candidate_fingerprint: fc18f19d7bcb056fb2d030080ffa3dd916c81825b8d095853e03332a5c29afd8
+ feedback_seen: R063
  updated_at: 2026-10-04
  
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index ca1fc626583da93a5df872012a2460ae1d2ae669..d72e8ba1cef17c6604cec97873289ad87bb2d14a 100644
+index d72e8ba1cef17c6604cec97873289ad87bb2d14a..0eb7e24be188b02a1a2b39f511fc7b49861cf8ce 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -138,3 +138,16 @@ candidate_fingerprint: 7a0b174321db32a1f5e1264ad8950d2862fb596f09d89aa0897a11c5a
+@@ -151,3 +151,16 @@ candidate_fingerprint: ee796f93d3c01b8ce59421c2e8994dd698b627fe92a8213f4715995b1
  decision: APPROVED_WITH_LIMITS
  
- 证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191；全部 exit 0。双向 gen0/gen1、连续 PN 和 HANDSHAKE_DONE 均有断言。限制：单次 update、HP 不换代仅属 quinn-proto 实证、跨实现/自然分片/Mach-O/性能等价仍未验证。
+ 证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191，全部 exit 0。双向 gen0/gen1/gen2、连续 PN、三套件和 Retry on/off 均覆盖。限制保留三代/并发/丢包 prev_crypto/old-secret reject、跨实现 HP、自然分片、Mach-O/性能等价。
 +
-+## R063 — 双向两代 key update 链复审
++## R064 — 三代 key update 与 prev_crypto 延迟投递复审
 +
-+review_id: R063
-+task_id: QUIC-two-generation-key-update-chain
++review_id: R064
++task_id: QUIC-three-generation-key-update-prev-crypto
 +reviewed_branch: main
-+reviewed_head: baa22527d20edb221c6acb4f2a3e27068ebcd9c2
-+candidate_head: baa22527d20edb221c6acb4f2a3e27068ebcd9c2
-+reviewed_fingerprint: ee796f93d3c01b8ce59421c2e8994dd698b627fe92a8213f4715995b12cf745f
-+candidate_fingerprint: ee796f93d3c01b8ce59421c2e8994dd698b627fe92a8213f4715995b12cf745f
++reviewed_head: 55ee8b5f47cc4f4737d966e55665146bb1412e81
++candidate_head: 55ee8b5f47cc4f4737d966e55665146bb1412e81
++reviewed_fingerprint: fc18f19d7bcb056fb2d030080ffa3dd916c81825b8d095853e03332a5c29afd8
++candidate_fingerprint: fc18f19d7bcb056fb2d030080ffa3dd916c81825b8d095853e03332a5c29afd8
 +decision: APPROVED_WITH_LIMITS
 +
-+证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191，全部 exit 0。双向 gen0/gen1/gen2、连续 PN、三套件和 Retry on/off 均覆盖。限制保留三代/并发/丢包 prev_crypto/old-secret reject、跨实现 HP、自然分片、Mach-O/性能等价。
++证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191，全部 exit 0。三代双向与 prev_crypto 延迟窗口均覆盖。限制保留四代/并发/过期旧密钥拒绝/严格丢包/跨实现 HP/自然分片/Mach-O/性能等价。
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-index 58e4b23ce953a9c77b2c1e7b72ed28e75fdad6b7..374ac198d8f1d1d6c0a9e17d19330ee532effe40 100644
+index 374ac198d8f1d1d6c0a9e17d19330ee532effe40..502f0443b765a587fb0809c88c6efb07b54a177b 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/ULTIMATE_AUDIT.md
-@@ -319,3 +319,7 @@ Candidate 6b9c7af0 / fingerprint 029740b9 adds server→client short-header deco
- ## R062 — bidirectional 1-RTT and single key update approved with limits
+@@ -323,3 +323,7 @@ Candidate f0c1beea / fingerprint 7a0b1743 adds wire decoding of both directions
+ ## R063 — two-generation bidirectional key update approved with limits
  
- Candidate f0c1beea / fingerprint 7a0b1743 adds wire decoding of both directions before and after one RFC 9001 quic ku update. All three suites and Retry on/off are exercised; gen1 AEAD/PN and HANDSHAKE_DONE assertions pass. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Multiple updates, cross-implementation HP semantics, natural fragmentation, Mach-O and PacketTunnel performance remain unverified.
+ Candidate baa22527 / fingerprint ee796f93 extends key-update evidence to a remote-initiated plus local second update. Both directions decode gen0/gen1/gen2 with continuous packet numbers across three TLS suites and Retry on/off. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Third/concurrent updates, loss races, old-secret rejection, cross-implementation HP semantics, natural fragmentation, Mach-O and PacketTunnel performance remain unverified.
 +
-+## R063 — two-generation bidirectional key update approved with limits
++## R064 — three-generation key update and prev_crypto evidence approved with limits
 +
-+Candidate baa22527 / fingerprint ee796f93 extends key-update evidence to a remote-initiated plus local second update. Both directions decode gen0/gen1/gen2 with continuous packet numbers across three TLS suites and Retry on/off. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Third/concurrent updates, loss races, old-secret rejection, cross-implementation HP semantics, natural fragmentation, Mach-O and PacketTunnel performance remain unverified.
++Candidate 55ee8b5f / fingerprint fc18f19d adds alternating server/client/server updates through gen3 and delayed gen1 delivery after gen2. Both directions decode gen0..gen3 with continuous PN and no close frames; all three suites and Retry cases pass. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Four-plus generations, concurrent updates, expired old-secret rejection, strict loss/retransmit, cross-implementation HP, natural fragmentation, Mach-O and PacketTunnel performance remain unverified.

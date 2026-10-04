@@ -239,3 +239,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - PID 23656 read first; PID 26476 not used.
 - R063 decision: APPROVED_WITH_LIMITS. Remote-initiated plus local second key update gives two generations; both directions decode gen0/gen1/gen2 across all suites and Retry cases.
 - Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0. Limits: third/concurrent update, loss races, old-secret rejection, cross-implementation HP, natural fragmentation, Mach-O/performance.
+
+## R064 checkpoint (2026-10-04)
+
+- Candidate 55ee8b5f47cc4f4737d966e55665146bb1412e81; fingerprint fc18f19d7bcb056fb2d030080ffa3dd916c81825b8d095853e03332a5c29afd8; candidate matched before/after.
+- PID 23656 read first; PID 26476 not used.
+- R064 decision: APPROVED_WITH_LIMITS. Three-generation alternating updates and a held gen1 datagram delivered after gen2 prove prev_crypto delayed handling.
+- Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0. Limits: four-plus generations, concurrency, expired old-secret rejection, strict loss/retransmit, interop HP, natural fragmentation, Mach-O/performance.

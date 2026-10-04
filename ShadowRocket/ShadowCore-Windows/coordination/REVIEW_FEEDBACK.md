@@ -151,3 +151,16 @@ candidate_fingerprint: ee796f93d3c01b8ce59421c2e8994dd698b627fe92a8213f4715995b1
 decision: APPROVED_WITH_LIMITS
 
 证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191，全部 exit 0。双向 gen0/gen1/gen2、连续 PN、三套件和 Retry on/off 均覆盖。限制保留三代/并发/丢包 prev_crypto/old-secret reject、跨实现 HP、自然分片、Mach-O/性能等价。
+
+## R064 — 三代 key update 与 prev_crypto 延迟投递复审
+
+review_id: R064
+task_id: QUIC-three-generation-key-update-prev-crypto
+reviewed_branch: main
+reviewed_head: 55ee8b5f47cc4f4737d966e55665146bb1412e81
+candidate_head: 55ee8b5f47cc4f4737d966e55665146bb1412e81
+reviewed_fingerprint: fc18f19d7bcb056fb2d030080ffa3dd916c81825b8d095853e03332a5c29afd8
+candidate_fingerprint: fc18f19d7bcb056fb2d030080ffa3dd916c81825b8d095853e03332a5c29afd8
+decision: APPROVED_WITH_LIMITS
+
+证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191，全部 exit 0。三代双向与 prev_crypto 延迟窗口均覆盖。限制保留四代/并发/过期旧密钥拒绝/严格丢包/跨实现 HP/自然分片/Mach-O/性能等价。
