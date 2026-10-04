@@ -4391,4 +4391,342 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             "rejecting server emitted a stream-level response for unreadable early bytes"
         );
     }
+
+    /// Counter-arm to `wire_0rtt_early_data_decodes_on_wire`'s arm-2:
+    /// install a REAL ticketer (`rustls::crypto::ring::Ticketer` — an
+    /// AEAD TicketRotator) and observe that cross-instance 0-RTT replay
+    /// is impossible BY CONSTRUCTION on this stack, not merely by
+    /// single-use storage. rustls strips `max_early_data_size` from
+    /// stateless tickets outright ("We implement RFC8446 section 8.1:
+    /// by enforcing that 0-RTT is only possible if using stateful
+    /// resumption" — tls13::emit_ticket) and additionally gates
+    /// `early_data_configured` on `!ticketer.enabled()`. So conn-2's
+    /// `has_0rtt` is false from the start — no early keys, no 0-RTT
+    /// packets on the wire — while the ticket itself remains genuinely
+    /// replayable: the same captured flight resumes on BOTH endpoints
+    /// (small resumption flight, no Certificate), proving replay
+    /// protection lives in ticket-issuance policy, not the transport.
+    #[test]
+    fn wire_0rtt_stateless_ticketer_blocks_early_data() {
+        let client_addr: SocketAddr = "127.0.0.1:55558".parse().unwrap();
+        let server_addr: SocketAddr = "127.0.0.1:4436".parse().unwrap();
+
+        let kl = Arc::new(Keylog::default());
+        let mut tls =
+            crate::tls::insecure_config_suites(&[rustls::CipherSuite::TLS13_AES_128_GCM_SHA256]);
+        tls.key_log = kl.clone();
+        tls.alpn_protocols = vec![b"hq-29".to_vec()];
+        tls.enable_early_data = true;
+        let tls = Arc::new(tls);
+
+        let mut stls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![
+                    CertificateDer::from(pem_der(LEAF_PEM)),
+                    CertificateDer::from(pem_der(CA_PEM)),
+                ],
+                PrivateKeyDer::try_from(pem_der(KEY_PEM)).expect("key"),
+            )
+            .expect("server tls");
+        stls.alpn_protocols = vec![b"hq-29".to_vec()];
+        stls.max_early_data_size = u32::MAX;
+        // Server-side keylog so the replay endpoint's conns expose
+        // their handshake secrets for wire decode too.
+        stls.key_log = kl.clone();
+        // Stateless AEAD tickets: the rotator's keys live inside this
+        // one ServerConfig, so every endpoint sharing the Arc can
+        // unwrap any ticket it ever minted — no storage, no take().
+        stls.ticketer = rustls::crypto::ring::Ticketer::new().expect("ticketer");
+        assert!(stls.ticketer.enabled(), "ticketer must be enabled");
+
+        let qstls = Arc::new(qp::crypto::rustls::QuicServerConfig::try_from(stls).unwrap());
+        let make_sep = |qstls: &Arc<qp::crypto::rustls::QuicServerConfig>| {
+            let mut scfg = qp::ServerConfig::with_crypto(qstls.clone());
+            scfg.transport_config(transport_config(5, ""));
+            let mut cfg = EndpointConfig::default();
+            cfg.max_udp_payload_size(1200).unwrap();
+            Endpoint::new(Arc::new(cfg), Some(Arc::new(scfg)), true, None)
+        };
+        let mut sep = make_sep(&qstls);
+        let mut sep_replay = make_sep(&qstls);
+        let mut cep = Endpoint::new(Arc::new(EndpointConfig::default()), None, false, None);
+
+        let make_ccfg = |tls: &Arc<rustls::ClientConfig>| {
+            let qtls = qp::crypto::rustls::QuicClientConfig::try_from(tls.clone()).unwrap();
+            let mut ccfg = ClientConfig::new(Arc::new(qtls));
+            ccfg.transport_config(transport_config_h3(30, ""));
+            ccfg
+        };
+        let mut now = Instant::now();
+        let mut clients: Vec<(ConnectionHandle, Connection)> = Vec::new();
+        let mut sconn: Vec<(ConnectionHandle, Connection)> = Vec::new();
+        let mut tx = Vec::with_capacity(16384);
+        let mut out = Vec::with_capacity(16384);
+        let mut cd: Vec<Vec<u8>> = Vec::new();
+        let mut sd: Vec<Vec<u8>> = Vec::new();
+
+        // Phase A — conn-1 to completion plus a ticket-flight window.
+        let (ch1, c1) = cep
+            .connect(now, make_ccfg(&tls), server_addr, "quic.test")
+            .unwrap();
+        clients.push((ch1, c1));
+        let mut settled = 0u32;
+        for _ in 0..2000 {
+            pump_once(
+                now,
+                &mut clients,
+                &mut cep,
+                &mut sconn,
+                &mut sep,
+                client_addr,
+                server_addr,
+                &mut cd,
+                &mut sd,
+                &mut tx,
+                &mut out,
+            );
+            if clients[0].1.is_handshaking() {
+                settled = 0;
+            } else {
+                settled += 1;
+                if settled > 80 {
+                    break;
+                }
+            }
+            now += Duration::from_millis(1);
+        }
+        assert!(!clients[0].1.is_handshaking(), "conn-1 never established");
+
+        // Phase B — conn-2 resumes via the AEAD ticket, but rustls
+        // stripped `max_early_data_size` from it (see emit_ticket), so
+        // the stored session carries no early-data permission and
+        // `has_0rtt` is false at connect: there is nothing to queue,
+        // no CLIENT_EARLY_TRAFFIC_SECRET, no 0-RTT packet class at all.
+        let (ch2, c2) = cep
+            .connect(now, make_ccfg(&tls), server_addr, "quic.test")
+            .unwrap();
+        clients.push((ch2, c2));
+        assert!(
+            !clients[1].1.has_0rtt(),
+            "stateless ticket unexpectedly granted 0-RTT"
+        );
+        let sd1_end = sd.len();
+        let cd1_end = cd.len();
+        let mut settled2 = 0u32;
+        for _ in 0..2000 {
+            pump_once(
+                now,
+                &mut clients,
+                &mut cep,
+                &mut sconn,
+                &mut sep,
+                client_addr,
+                server_addr,
+                &mut cd,
+                &mut sd,
+                &mut tx,
+                &mut out,
+            );
+            if clients[1].1.is_handshaking() {
+                settled2 = 0;
+            } else {
+                settled2 += 1;
+                if settled2 > 60 {
+                    break;
+                }
+            }
+            now += Duration::from_millis(1);
+        }
+        assert!(!clients[1].1.is_handshaking(), "conn-2 never established");
+        // rustls derives (and keylogs) the early traffic secret as
+        // part of the resumption key schedule even when the ticket
+        // lacks early-data permission — derived ≠ used. If a secret
+        // exists it must still not open a single datagram.
+        if let Some(early) = kl.get("CLIENT_EARLY_TRAFFIC_SECRET") {
+            let ek = packet_keys(&early, PacketSuite::Aes128GcmSha256);
+            assert!(
+                cd.iter().all(|d| decrypt_0rtt(d, &ek).is_none()),
+                "an unused early secret nevertheless decrypted a packet"
+            );
+        }
+        // Resumption really happened: decode conn-2's server Handshake
+        // CRYPTO stream and walk the TLS messages — a resumed flight
+        // carries EE + Finished (+ tickets) but NO Certificate(0x0b)
+        // or CertificateVerify(0x0f); a full one must carry both.
+        let init2 = cd
+            .iter()
+            .rev()
+            .find(|d| d[0] & 0x80 != 0 && (d[0] & 0x30) >> 4 == 0)
+            .expect("no conn-2 client Initial");
+        let odcid2 = init2[6..6 + init2[5] as usize].to_vec();
+        let cid2 = last_initial_scid(&cd).expect("no conn-2 client Initial SCID");
+        assert!(
+            kl.get_all("SERVER_HANDSHAKE_TRAFFIC_SECRET").len() >= 2,
+            "conn-2 server never logged hs keys"
+        );
+        // Decode `dgrams` for the conn whose client SCID is `want` —
+        // try every logged secret (re-fetched per call so replay conns'
+        // server-side secrets count too) — and walk the TLS messages.
+        let hs_msgs = |dgrams: &[Vec<u8>], want: &[u8], odcid: &[u8]| {
+            let mut types = Vec::new();
+            for s in kl.get_all("SERVER_HANDSHAKE_TRAFFIC_SECRET") {
+                let hsk = packet_keys(&s, PacketSuite::Aes128GcmSha256);
+                let mut frags = Vec::new();
+                for d in dgrams {
+                    if d.len() < 7 || d[0] & 0x80 == 0 {
+                        continue;
+                    }
+                    let dcil = d[5] as usize;
+                    if d.get(6..6 + dcil) != Some(want) {
+                        continue;
+                    }
+                    for (t, off, data) in dgram_crypto(d, odcid, true, Some(&hsk)) {
+                        if t == 2 {
+                            frags.push((off, data));
+                        }
+                    }
+                }
+                let stream = reassemble(&frags);
+                let mut p = 0usize;
+                while p + 4 <= stream.len() {
+                    types.push(stream[p]);
+                    let l = ((stream[p + 1] as usize) << 16)
+                        | ((stream[p + 2] as usize) << 8)
+                        | stream[p + 3] as usize;
+                    if stream.get(p + 4..p + 4 + l).is_none() {
+                        break;
+                    }
+                    p += 4 + l;
+                }
+                if types.contains(&0x08) {
+                    return types;
+                }
+                types.clear();
+            }
+            types
+        };
+        let types2 = hs_msgs(&sd[sd1_end..], &cid2, &odcid2);
+        assert!(
+            types2.contains(&0x08),
+            "conn-2 flight has no EncryptedExtensions: {types2:x?}"
+        );
+        assert!(
+            !types2.iter().any(|t| *t == 0x0b || *t == 0x0f),
+            "conn-2 flight carries Certificate/CV — full handshake, not resumption: {types2:x?}"
+        );
+        // And nothing 0-RTT ever hit the wire: walk every datagram's
+        // coalesced long-header packets by Length — none may carry
+        // ptype 1. Early data was impossible before a byte left.
+        let has_ptype1 = |d: &Vec<u8>| {
+            let mut pos = 0usize;
+            while pos < d.len() && d[pos] & 0x80 != 0 {
+                let ptype = (d[pos] & 0x30) >> 4;
+                if ptype == 1 {
+                    return true;
+                }
+                if ptype == 3 {
+                    return false; // Retry/VN carry no Length field
+                }
+                let mut i = pos + 5;
+                let Some(&dcil) = d.get(i) else { return false };
+                i += 1 + dcil as usize;
+                let Some(&scil) = d.get(i) else { return false };
+                i += 1 + scil as usize;
+                if ptype == 0 {
+                    let Some(tok) = varint(d, &mut i) else {
+                        return false;
+                    };
+                    i += tok as usize;
+                }
+                let Some(plen) = varint(d, &mut i) else {
+                    return false;
+                };
+                pos = i + plen as usize;
+            }
+            false
+        };
+        let zrtt_hdrs = cd.iter().filter(|d| has_ptype1(d)).count();
+        assert_eq!(
+            zrtt_hdrs, 0,
+            "{zrtt_hdrs} datagrams carry 0-RTT packets despite has_0rtt == false"
+        );
+
+        // The replay arm — feed conn-2's ENTIRE captured flight to
+        // sep_replay. The stateless ticket decrypts here too (nothing
+        // was consumed by sep's resumption), so the replayed Initial
+        // produces a genuine RESUMED connection — same small flight —
+        // yet still no early keys exist anywhere: rustls's §8.1 policy
+        // closed the window before the transport ever saw it.
+        let mut sconn3: Vec<(ConnectionHandle, Connection)> = Vec::new();
+        for d in cd[cd1_end..].iter() {
+            out.clear();
+            match sep_replay.handle(
+                now,
+                client_addr,
+                Some(server_addr.ip()),
+                None,
+                BytesMut::from(&d[..]),
+                &mut out,
+            ) {
+                Some(DatagramEvent::NewConnection(inc)) => {
+                    out.clear();
+                    if let Ok(nc) = sep_replay.accept(inc, now, &mut out, None) {
+                        sconn3.push(nc);
+                    }
+                }
+                Some(DatagramEvent::ConnectionEvent(sh, ev)) => {
+                    if let Some((_, sc)) = sconn3.iter_mut().find(|(x, _)| *x == sh) {
+                        sc.handle_event(ev);
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            !sconn3.is_empty(),
+            "fresh endpoint rejected the replayed flight"
+        );
+        let mut sd3: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..600 {
+            for (sh, sc) in sconn3.iter_mut() {
+                while let Some(ev) = sc.poll_endpoint_events() {
+                    if let Some(ce) = sep_replay.handle_event(*sh, ev) {
+                        sc.handle_event(ce);
+                    }
+                }
+                loop {
+                    tx.clear();
+                    let Some(t) = sc.poll_transmit(now, 1, &mut tx) else {
+                        break;
+                    };
+                    sd3.push(tx[..t.size].to_vec());
+                }
+                if sc.poll_timeout().is_some_and(|t| t <= now) {
+                    sc.handle_timeout(now);
+                }
+            }
+            now += Duration::from_millis(1);
+        }
+        assert!(!sd3.is_empty(), "replayed conn emitted no flight");
+        // Same wire-level discriminator on the replayed flight: the
+        // stateless ticket decrypted on sep_replay too, so its flight
+        // is the resumption shape — EE present, no Certificate. Its
+        // packets also carry conn-2's client SCID as their DCID.
+        let types3 = hs_msgs(&sd3, &cid2, &odcid2);
+        assert!(
+            types3.contains(&0x08),
+            "replay flight has no EncryptedExtensions: {types3:x?}"
+        );
+        assert!(
+            !types3.iter().any(|t| *t == 0x0b || *t == 0x0f),
+            "replay flight carries Certificate/CV — ticket did NOT resume on fresh endpoint: {types3:x?}"
+        );
+        for (_, sc) in sconn3.iter_mut() {
+            assert!(
+                !sc.has_0rtt(),
+                "replay conn has early keys — §8.1 construction broken"
+            );
+        }
+    }
 }
