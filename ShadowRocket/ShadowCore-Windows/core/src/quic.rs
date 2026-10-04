@@ -2311,6 +2311,24 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         None
     }
 
+    /// SCID inside the LAST server Initial found in `dgrams` — needed
+    /// when several connections' flights share one capture list (each
+    /// connection's server Initial is also the DCID of its client→server
+    /// 1-RTT packets).
+    fn last_initial_scid(dgrams: &[Vec<u8>]) -> Option<Vec<u8>> {
+        dgrams.iter().rev().find_map(|d| {
+            if d[0] & 0x80 == 0 || (d[0] & 0x30) >> 4 != 0 {
+                return None;
+            }
+            let mut i = 5usize;
+            let dcil = d[i] as usize;
+            i += 1 + dcil;
+            let scil = *d.get(i)? as usize;
+            i += 1;
+            d.get(i..i + scil).map(|s| s.to_vec())
+        })
+    }
+
     /// Payload bytes of every STREAM frame inside decrypted packet
     /// plaintext `pt`; non-STREAM frames are walked by `frame_end`.
     fn stream_payloads(pt: &[u8]) -> Vec<Vec<u8>> {
@@ -3879,5 +3897,253 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             got.extend_from_slice(&chunk.bytes);
         }
         assert_eq!(got, MARKER, "server stream payload != early data");
+    }
+
+    /// The rejection arm of the 0-RTT contract: conn-2's early data is
+    /// aimed at a SECOND server endpoint whose fresh rustls
+    /// `ServerConfig` carries a different session-ticket key — conn-1's
+    /// ticket is undecryptable there, resumption is declined, and the
+    /// EncryptedExtensions cannot acknowledge early data. The client
+    /// still emits real 0-RTT packets optimistically (it cannot know the
+    /// verdict before EE); they decrypt under its
+    /// `CLIENT_EARLY_TRAFFIC_SECRET`. Rejection DISCARDS the queued
+    /// bytes (`zero_rtt_rejected` resets stream state — no silent
+    /// retransmit), so the application must rewrite: the reopened
+    /// stream's payload then crosses the wire inside a conn-2 1-RTT
+    /// packet and reaches the server stream exactly once.
+    #[test]
+    fn wire_0rtt_rejection_discard_and_rewrite() {
+        let client_addr: SocketAddr = "127.0.0.1:55557".parse().unwrap();
+        let server_addr: SocketAddr = "127.0.0.1:4435".parse().unwrap();
+        const MARKER: &[u8] = b"0RTT-REJ-RESEND";
+
+        let kl = Arc::new(Keylog::default());
+        let mut tls =
+            crate::tls::insecure_config_suites(&[rustls::CipherSuite::TLS13_AES_128_GCM_SHA256]);
+        tls.key_log = kl.clone();
+        tls.alpn_protocols = vec![b"hq-29".to_vec()];
+        tls.enable_early_data = true;
+        let tls = Arc::new(tls);
+
+        // Each Endpoint gets its OWN rustls::ServerConfig: the ticket
+        // encryption key lives inside it, so a ticket minted under sep1's
+        // config is opaque to sep2's — the clean in-process way to make
+        // the server decline resumption (ticket-key rotation).
+        let make_sep = || {
+            let mut stls = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![
+                        CertificateDer::from(pem_der(LEAF_PEM)),
+                        CertificateDer::from(pem_der(CA_PEM)),
+                    ],
+                    PrivateKeyDer::try_from(pem_der(KEY_PEM)).expect("key"),
+                )
+                .expect("server tls");
+            stls.alpn_protocols = vec![b"hq-29".to_vec()];
+            stls.max_early_data_size = u32::MAX;
+            let qstls = qp::crypto::rustls::QuicServerConfig::try_from(stls).unwrap();
+            let mut scfg = qp::ServerConfig::with_crypto(Arc::new(qstls));
+            scfg.transport_config(transport_config(5, ""));
+            let mut cfg = EndpointConfig::default();
+            cfg.max_udp_payload_size(1200).unwrap();
+            Endpoint::new(Arc::new(cfg), Some(Arc::new(scfg)), true, None)
+        };
+        let mut sep1 = make_sep();
+        let mut sep2 = make_sep();
+        let mut cep = Endpoint::new(Arc::new(EndpointConfig::default()), None, false, None);
+
+        let make_ccfg = |tls: &Arc<rustls::ClientConfig>| {
+            let qtls = qp::crypto::rustls::QuicClientConfig::try_from(tls.clone()).unwrap();
+            let mut ccfg = ClientConfig::new(Arc::new(qtls));
+            ccfg.transport_config(transport_config_h3(30, ""));
+            ccfg
+        };
+        let mut now = Instant::now();
+        let mut clients: Vec<(ConnectionHandle, Connection)> = Vec::new();
+        let mut tx = Vec::with_capacity(16384);
+        let mut out = Vec::with_capacity(16384);
+
+        // Phase A — conn-1 against sep1 earns a ticket.
+        let (ch1, c1) = cep
+            .connect(now, make_ccfg(&tls), server_addr, "quic.test")
+            .unwrap();
+        clients.push((ch1, c1));
+        let mut sconn1: Vec<(ConnectionHandle, Connection)> = Vec::new();
+        let mut cd1: Vec<Vec<u8>> = Vec::new();
+        let mut sd1: Vec<Vec<u8>> = Vec::new();
+        let mut settled = 0u32;
+        for _ in 0..2000 {
+            pump_once(
+                now,
+                &mut clients,
+                &mut cep,
+                &mut sconn1,
+                &mut sep1,
+                client_addr,
+                server_addr,
+                &mut cd1,
+                &mut sd1,
+                &mut tx,
+                &mut out,
+            );
+            if clients[0].1.is_handshaking() {
+                settled = 0;
+            } else {
+                settled += 1;
+                if settled > 80 {
+                    break;
+                }
+            }
+            now += Duration::from_millis(1);
+        }
+        assert!(!clients[0].1.is_handshaking(), "conn-1 never established");
+
+        // Phase B — conn-2 still enables 0-RTT client-side and emits
+        // early data, but every one of its datagrams is fed to sep2.
+        let (ch2, c2) = cep
+            .connect(now, make_ccfg(&tls), server_addr, "quic.test")
+            .unwrap();
+        clients.push((ch2, c2));
+        assert!(
+            clients[1].1.has_0rtt(),
+            "resumed connection did not enable 0-RTT client-side"
+        );
+        let eid = clients[1]
+            .1
+            .streams()
+            .open(Dir::Bi)
+            .expect("cached peer params deny bidirectional streams");
+        clients[1]
+            .1
+            .send_stream(eid)
+            .write(MARKER)
+            .expect("queue early stream data");
+
+        let mut sconn2: Vec<(ConnectionHandle, Connection)> = Vec::new();
+        let mut cd2: Vec<Vec<u8>> = Vec::new();
+        let mut sd2: Vec<Vec<u8>> = Vec::new();
+        let mut extra = 0u32;
+        for _ in 0..4000 {
+            pump_once(
+                now,
+                &mut clients,
+                &mut cep,
+                &mut sconn2,
+                &mut sep2,
+                client_addr,
+                server_addr,
+                &mut cd2,
+                &mut sd2,
+                &mut tx,
+                &mut out,
+            );
+            if !clients[1].1.is_handshaking() {
+                extra += 1;
+                if extra > 20 {
+                    break;
+                }
+            }
+            now += Duration::from_millis(1);
+        }
+
+        // The doomed 0-RTT packets still crossed the wire and still
+        // decrypt under conn-2's client early-traffic secret.
+        let early = kl
+            .get("CLIENT_EARLY_TRAFFIC_SECRET")
+            .expect("no CLIENT_EARLY_TRAFFIC_SECRET logged");
+        let ek = packet_keys(&early, PacketSuite::Aes128GcmSha256);
+        let mut zrtt = 0u32;
+        let mut marker_seen = false;
+        for d in &cd2 {
+            if let Some((_, pt)) = decrypt_0rtt(d, &ek) {
+                zrtt += 1;
+                if stream_payloads(&pt).iter().any(|p| p == MARKER) {
+                    marker_seen = true;
+                }
+            }
+        }
+        assert!(zrtt > 0, "no 0-RTT packet decrypted on the rejected flow");
+        assert!(marker_seen, "rejected 0-RTT plaintext lacks the marker");
+
+        // Rejection, observable client-side: EE carries no early_data.
+        assert_eq!(
+            clients[1].1.crypto_session().early_data_accepted(),
+            Some(false),
+        );
+        assert!(!clients[1].1.accepted_0rtt());
+
+        // Rejection semantics are DISCARD, not silent requeue:
+        // `StreamsState::zero_rtt_rejected` removes every outgoing
+        // stream's send state and clears pending — the application must
+        // rewrite. Prove no conn-2 1-RTT packet captured so far carries
+        // the marker (under the SECOND CLIENT_TRAFFIC_SECRET_0; conn-1's
+        // is the first).
+        let secs = kl.get_all("CLIENT_TRAFFIC_SECRET_0");
+        assert!(secs.len() >= 2, "conn-2 never reached 1-RTT keys");
+        let k2 = packet_keys(&secs[1], PacketSuite::Aes128GcmSha256);
+        let cdcil = last_initial_scid(&sd2)
+            .expect("no server Initial for conn-2")
+            .len();
+        let leaked = cd2.iter().any(|d| {
+            decode_1rtt(d, cdcil, &k2, 0)
+                .is_some_and(|(_, pt)| stream_payloads(&pt).iter().any(|p| p == MARKER))
+        });
+        assert!(
+            !leaked,
+            "rejected early data must not be silently retransmitted"
+        );
+
+        // Application-level recovery: `next` was reset to 0, so the
+        // reopened stream reuses id 0; its rewritten bytes go out under
+        // 1-RTT keys this time and must reach the server stream.
+        let eid2 = clients[1]
+            .1
+            .streams()
+            .open(Dir::Bi)
+            .expect("post-rejection stream reopen denied");
+        assert_eq!(eid2, eid, "rejected stream id was not reclaimed");
+        clients[1]
+            .1
+            .send_stream(eid2)
+            .write(MARKER)
+            .expect("rewrite early stream data");
+        let mut resent = false;
+        for _ in 0..2000 {
+            pump_once(
+                now,
+                &mut clients,
+                &mut cep,
+                &mut sconn2,
+                &mut sep2,
+                client_addr,
+                server_addr,
+                &mut cd2,
+                &mut sd2,
+                &mut tx,
+                &mut out,
+            );
+            resent = cd2.iter().any(|d| {
+                decode_1rtt(d, cdcil, &k2, 0)
+                    .is_some_and(|(_, pt)| stream_payloads(&pt).iter().any(|p| p == MARKER))
+            });
+            if resent {
+                break;
+            }
+            now += Duration::from_millis(1);
+        }
+        assert!(resent, "rewritten data never reached the wire under 1-RTT");
+
+        // Delivered exactly once on the accepting side — via the
+        // rewritten 1-RTT copy, since sep2 never had the early keys.
+        let mut st = sconn2[0].1.recv_stream(eid);
+        let mut chunks = st
+            .read(true)
+            .expect("server-side stream unreadable after rewrite");
+        let mut got = Vec::new();
+        while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+            got.extend_from_slice(&chunk.bytes);
+        }
+        assert_eq!(got, MARKER, "server stream payload != rewritten data");
     }
 }
