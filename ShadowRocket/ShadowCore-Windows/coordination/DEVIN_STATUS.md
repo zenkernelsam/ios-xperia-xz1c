@@ -44,8 +44,8 @@ server Initial;Mach-O/性能等价 UNVERIFIED。
 
 status: READY_FOR_REVIEW
 iteration: W4-001
-candidate_head: 待 probe 填充
-candidate_fingerprint: 待 probe 填充
+candidate_head: a7f1931c733afc65242a25ba4b4d96927e43c49e
+candidate_fingerprint: 9899ba642783ac05e35f7614afeda4560140770f8777b0dd393cc7531247168b
 feedback_seen: R064
 updated_at: 2026-10-04
 

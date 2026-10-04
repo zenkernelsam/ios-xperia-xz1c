@@ -327,3 +327,7 @@ Candidate baa22527 / fingerprint ee796f93 extends key-update evidence to a remot
 ## R064 — three-generation key update and prev_crypto evidence approved with limits
 
 Candidate 55ee8b5f / fingerprint fc18f19d adds alternating server/client/server updates through gen3 and delayed gen1 delivery after gen2. Both directions decode gen0..gen3 with continuous PN and no close frames; all three suites and Retry cases pass. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Four-plus generations, concurrent updates, expired old-secret rejection, strict loss/retransmit, cross-implementation HP, natural fragmentation, Mach-O and PacketTunnel performance remain unverified.
+
+## R065 — concurrent update, strict loss and prev_crypto ACK evidence approved with limits
+
+Candidate a7f1931c / fingerprint 9899ba64 adds same-iteration concurrent update, a deliberately dropped client gen1 packet with a wire ACK gap, and delayed gen1 delivery proven by server ACK coverage. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Expired old-secret rejection, four-plus generations, cross-implementation HP, natural fragmentation, Mach-O and PacketTunnel performance remain unverified.

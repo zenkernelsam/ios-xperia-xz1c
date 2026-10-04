@@ -164,3 +164,16 @@ candidate_fingerprint: fc18f19d7bcb056fb2d030080ffa3dd916c81825b8d095853e03332a5
 decision: APPROVED_WITH_LIMITS
 
 证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191，全部 exit 0。三代双向与 prev_crypto 延迟窗口均覆盖。限制保留四代/并发/过期旧密钥拒绝/严格丢包/跨实现 HP/自然分片/Mach-O/性能等价。
+
+## R065 — 并发更新、严格丢包与 prev_crypto ACK 覆盖复审
+
+review_id: R065
+task_id: QUIC-concurrent-update-loss-prev-crypto
+reviewed_branch: main
+reviewed_head: a7f1931c733afc65242a25ba4b4d96927e43c49e
+candidate_head: a7f1931c733afc65242a25ba4b4d96927e43c49e
+reviewed_fingerprint: 9899ba642783ac05e35f7614afeda4560140770f8777b0dd393cc7531247168b
+candidate_fingerprint: 9899ba642783ac05e35f7614afeda4560140770f8777b0dd393cc7531247168b
+decision: APPROVED_WITH_LIMITS
+
+证据：fmt 0；server 1/0；wire 26/0/1；QUIC 36/0/6；release 1623/0/191，全部 exit 0。并发更新、ACK gap 丢包和 prev_crypto 延迟包 ACK 覆盖均有断言。限制保留过期旧密钥拒绝、四代以上、跨实现 HP、自然分片、Mach-O/性能等价。

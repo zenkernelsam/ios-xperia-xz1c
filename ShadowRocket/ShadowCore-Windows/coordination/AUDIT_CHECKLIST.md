@@ -246,3 +246,10 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - PID 23656 read first; PID 26476 not used.
 - R064 decision: APPROVED_WITH_LIMITS. Three-generation alternating updates and a held gen1 datagram delivered after gen2 prove prev_crypto delayed handling.
 - Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0. Limits: four-plus generations, concurrency, expired old-secret rejection, strict loss/retransmit, interop HP, natural fragmentation, Mach-O/performance.
+
+## R065 checkpoint (2026-10-04)
+
+- Candidate a7f1931c733afc65242a25ba4b4d96927e43c49e; fingerprint 9899ba642783ac05e35f7614afeda4560140770f8777b0dd393cc7531247168b; candidate matched before/after.
+- PID 23656 read first; PID 26476 not used.
+- R065 decision: APPROVED_WITH_LIMITS. Concurrent update, strict client-to-server loss ACK gap, and delayed prev_crypto packet ACK coverage are all wire asserted.
+- Evidence: fmt 0; server 1/0; wire 26/0/1; QUIC 36/0/6; release 1623/0/191; all exit 0. Limits: expired old-secret reject, four-plus generations, cross-implementation HP, natural fragmentation, Mach-O/performance.
