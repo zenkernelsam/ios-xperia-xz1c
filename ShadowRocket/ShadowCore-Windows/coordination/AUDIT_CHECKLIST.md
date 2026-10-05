@@ -357,3 +357,17 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - R079 decision: APPROVED_WITH_LIMITS. RFC 9001 Appendix A AES-128 Initial and ChaCha20 short-header packet-protection vectors assert keys, IVs, HP masks, headers, packet numbers and plaintext byte-for-byte, including the production `decode_1rtt` path.
 - Evidence: gate70 fmt 0; RFC vectors 2/0; QUIC 40/0/6; release initial 1627/1/191 exit 101 with one unrelated rule timing failure isolated to 1/0 exit 0.
 - Limits: cross-implementation 0-RTT, Mach-O/PacketTunnel runtime and performance equivalence. All future compile/test runs must use the affinity gate.
+
+## R081 checkpoint (2026-10-06)
+
+- Candidate `074be2049cb65a3d8db5c1ab8746fbb7ca4e152e`; fingerprint `1c015097ef7dc0da5c0d65bb24ff0861ff20dd83c19a5e82c0499639a80d7166`; candidate matched before testing.
+- PID 18428 ShadowCore screen was read first; ClientBench PID 27620 was not used.
+- R081 decision: CHANGES_REQUESTED. Targeted quicgo interop passes 1/0 and fmt passes, but three independent release runs returned 1622/7/191, 1618/11/192 and 1623/6/192, all exit 101. Failures drift across inbound/tunnel/UDP relay tests.
+- Required: preserve raw failures, isolate individually under the affinity gate, and obtain a reproducible release exit 0 before re-review.
+
+## R080 checkpoint (2026-10-06)
+
+- Candidate `7ac4325542add24f236883bce9e659bb79464c39`; fingerprint `96122b8febf24d1cba6813c005ca3cf63c6a0ce96eff5ce47e8e619b9d29b0f0`; candidate matched before testing.
+- PID 18428 ShadowCore screen was read first; ClientBench PID 27620 was not used.
+- R080 decision: CHANGES_REQUESTED. Targeted quicgo interop 1/0 and fmt 0, but independent release runs returned 1622/7/191 exit 101 and 1618/11/192 exit 101. Targeted quicgo rerun passed 1/0; full release reproducibility remains unresolved.
+- Required: stable-host rerun and individual isolation of every release failure under the 70% affinity gate before approval.

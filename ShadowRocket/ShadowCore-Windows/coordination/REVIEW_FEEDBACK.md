@@ -372,3 +372,31 @@ decision: APPROVED_WITH_LIMITS
 证据：gate70 fmt 0；RFC9001 向量 2/0；QUIC 40/0/6，全部 exit 0。AES-128 Initial 与 ChaCha20 short-header 向量逐字节断言通过，并覆盖生产 decode_1rtt 路径。release 首跑 1627/1/191、exit 101；唯一无关规则 timing failure 隔离复跑 1/0、exit 0。未发现新缺陷。
 
 限制：跨实现 0-RTT 互操作、Mach-O/PacketTunnel 运行与性能等价仍未验证。后续编译测试必须继续使用 70% CPU affinity gate。
+
+## R081 — quic-go interop follow-up and event/UDP performance fixes
+
+review_id: R081
+task_id: QUIC-quicgo-interop-followup-and-event-queue-bounds
+reviewed_branch: main
+reviewed_head: 074be2049cb65a3d8db5c1ab8746fbb7ca4e152e
+candidate_head: 074be2049cb65a3d8db5c1ab8746fbb7ca4e152e
+reviewed_fingerprint: 1c015097ef7dc0da5c0d65bb24ff0861ff20dd83c19a5e82c0499639a80d7166
+candidate_fingerprint: 1c015097ef7dc0da5c0d65bb24ff0861ff20dd83c19a5e82c0499639a80d7166
+decision: CHANGES_REQUESTED
+
+定向 quicgo_interop 两次 1/0、fmt 0；但独立 release 三次分别为 1622/7/191、1618/11/192、1623/6/192，均 exit 101，失败集合在 inbound/tunnel/udp_relay 间漂移。目标 arm 通过但 full release 不可复现为 exit 0，必须在同一 70% affinity 环境逐项隔离并取得绿门后再审。
+
+## R080 — quic-go eight-arm interoperability and Windows UDP reset handling
+
+review_id: R080
+task_id: QUIC-quicgo-eight-arm-interop-and-udp-connreset
+reviewed_branch: main
+reviewed_head: 7ac4325542add24f236883bce9e659bb79464c39
+candidate_head: 7ac4325542add24f236883bce9e659bb79464c39
+reviewed_fingerprint: 96122b8febf24d1cba6813c005ca3cf63c6a0ce96eff5ce47e8e619b9d29b0f0
+candidate_fingerprint: 96122b8febf24d1cba6813c005ca3cf63c6a0ce96eff5ce47e8e619b9d29b0f0
+decision: CHANGES_REQUESTED
+
+定向 quicgo_interop 1/0、fmt 0，但 release 首跑 1622/7/191 exit 101，第二次 1618/11/192 exit 101；两次失败集合以 inbound pipeline/rule timing 和 udp_relay 为主，首跑还包含 quicgo arm-D timeout。定向 quicgo 复跑 1/0，说明部分失败可能是时序/主机问题，但 full release gate 仍未复现为 exit 0。
+
+保留所有原始失败；在稳定主机、同一 70% affinity gate 下隔离每个失败并取得完整 release exit 0 后再复审。后续不要拉满 CPU。

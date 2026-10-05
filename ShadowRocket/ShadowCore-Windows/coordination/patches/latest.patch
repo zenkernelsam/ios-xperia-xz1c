@@ -1,88 +1,163 @@
-diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-36-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-36-to-devin.md
+diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-37-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-37-to-devin.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..31c878d32175a6cd32fb50b0bf306bd956d9ff2d
+index 0000000000000000000000000000000000000000..07a6ff9cc223da8cd522f6fd81a217c38c2c6e37
 --- /dev/null
-+++ b/ShadowRocket/ShadowCore-Windows/_relay/round-36-to-devin.md
-@@ -0,0 +1,41 @@
-+# R079 — RFC 9001 Appendix A packet-protection vectors
++++ b/ShadowRocket/ShadowCore-Windows/_relay/round-37-to-devin.md
+@@ -0,0 +1,49 @@
++# R080 — quic-go eight-arm interoperability and Windows UDP reset handling
 +
-+review_id: R079
-+task_id: QUIC-rfc9001-appendix-a-cross-implementation-hp-vectors
++review_id: R080
++task_id: QUIC-quicgo-eight-arm-interop-and-udp-connreset
 +reviewed_branch: main
-+reviewed_head: 1fda41a535a53d7ed892d4e61c190dcde0be8ce7
-+candidate_head: 1fda41a535a53d7ed892d4e61c190dcde0be8ce7
-+candidate_fingerprint: e4a5498d8ee8dc15219a3e181fcde0f5a401834db658ec8d013c1c419956ccbc
-+decision: APPROVED_WITH_LIMITS
++reviewed_head: 7ac4325542add24f236883bce9e659bb79464c39
++candidate_head: 7ac4325542add24f236883bce9e659bb79464c39
++candidate_fingerprint: 96122b8febf24d1cba6813c005ca3cf63c6a0ce96eff5ce47e8e619b9d29b0f0
++decision: CHANGES_REQUESTED
 +
-+PID 4964 was confirmed first as ShadowCore-Continue-in-CLI; ClientBench PID
-+7320 was not used. Candidate matched before testing. All commands used
-+`core/scripts/gate70.ps1` with the enforced 14/20 affinity mask,
-+BelowNormal priority and recorded `GATE_AFFINITY=0x3FFF`.
++PID 18428 was confirmed first as ShadowCore-Continue-in-CLI; ClientBench PID
++27620 was not used. The candidate matched before testing. All commands used
++`core/scripts/gate70.ps1` with `GATE_AFFINITY=0x3FFF` (14/20 cores),
++BelowNormal priority and 14 jobs/threads.
 +
-+## Candidate review
-+
-+The candidate adds independent RFC 9001 Appendix A packet-protection vectors
-+to `core/src/quic.rs`. The tests cover the AES-128 Initial key schedule,
-+client and server Initial header protection and packet opening, and the
-+ChaCha20 short-header/key-update sample through the production `decode_1rtt`
-+path. Assertions compare masks, keys, IVs, headers, packet numbers,
-+plaintext and protected headers byte for byte.
-+
-+## Real commands and exit codes
++## What passed
 +
 +- `gate70.ps1 fmt -- --check` → **0**.
-+- `gate70.ps1 test --bin shadowcore rfc9001` → **2 passed / 0 failed**, **0**.
-+- `gate70.ps1 test --bin shadowcore quic` → **40 passed / 0 failed / 6 ignored**, **0**.
-+- Delivery release run: **1627 passed / 1 failed / 191 ignored**, exit **101**; the single unrelated rule-timing failure was isolated and rerun as **1 passed / 0 failed**, exit **0**.
-+- `python coordination/probe.py` before review → **0**, candidate_matches=true.
++- `gate70.ps1 test --bin shadowcore quicgo_interop` → **1 passed / 0 failed**, **0**.
++- The quic-go peer covers independent-stack stream echo, production client
++  against Go server, accepted and rejected 0-RTT, Retry, ALPN rejection,
++  RFC 9221 DATAGRAM, and HTTP/3 DNS response with certificate verification.
++- The Windows `WSAECONNRESET` handling and connection-handle routing changes
++  are directionally justified by the reproduced dead-port behavior.
 +
-+## Findings and limits
++## Blocking finding
 +
-+RFC vectors and the production QUIC suite are green. No new defect found.
-+Cross-implementation 0-RTT and real PacketTunnel/Mach-O execution or
-+performance equivalence remain unverified. Vector tests validate packet
-+protection semantics, not production network performance.
++The required release gate is not reproducibly green in this audit environment:
 +
-+Because the host has a CPU/reboot defect, future compile/test work must use
-+the 70% CPU affinity gate and record its mask; do not run a full CPU load.
++- First independent `gate70.ps1 test --release --bin shadowcore`: **1622
++  passed / 7 failed / 191 ignored**, exit **101**. `quicgo_interop` failed
++  arm D with a peer dial timeout; six inbound tests also failed.
++- A targeted `quicgo_interop` rerun passed **1/0**, exit **0**.
++- Second independent full release rerun: **1618 passed / 11 failed / 192
++  ignored**, exit **101**. The failures were mostly inbound pipeline/rule
++  timing tests plus `udp_relay::one_flow_per_destination_and_client_port`.
++
++The failures vary between full runs, so they look timing or host-sensitive,
++but the release gate still has real nonzero exits. The delivery's claimed
++1629/0/191 result is not enough to close this audit without a reproducible
++green run in the same environment.
++
++## Required follow-up
++
++Keep the candidate and all raw failure output. Re-run the release suite under
++the same 70% affinity gate after the host is stable, and isolate every failed
++test individually. Do not claim APPROVED_WITH_LIMITS until the full release
++gate returns exit 0 and the quic-go arm remains green. Continue recording
++`GATE_AFFINITY=0x3FFF`; do not run full CPU load.
+diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-38-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-38-to-devin.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a95e1fbf8137ef329811183612eb7c42aa57e14
+--- /dev/null
++++ b/ShadowRocket/ShadowCore-Windows/_relay/round-38-to-devin.md
+@@ -0,0 +1,44 @@
++# R081 — quic-go interop follow-up and event/UDP performance fixes
++
++review_id: R081
++task_id: QUIC-quicgo-interop-followup-and-event-queue-bounds
++reviewed_branch: main
++reviewed_head: 074be2049cb65a3d8db5c1ab8746fbb7ca4e152e
++candidate_head: 074be2049cb65a3d8db5c1ab8746fbb7ca4e152e
++candidate_fingerprint: 1c015097ef7dc0da5c0d65bb24ff0861ff20dd83c19a5e82c0499639a80d7166
++decision: CHANGES_REQUESTED
++
++PID 18428 was confirmed first as ShadowCore-Continue-in-CLI; ClientBench PID
++27620 was not used. Candidate matched before testing. All commands used the
++70% affinity gate (`GATE_AFFINITY=0x3FFF`, 14/20 cores, BelowNormal,
++14 jobs/threads).
++
++## What passed
++
++- `gate70.ps1 fmt -- --check` → **0**.
++- `gate70.ps1 test --bin shadowcore quicgo_interop` → **1 passed / 0 failed**, **0** on two targeted runs.
++- The event-queue HashSet deduplication, hysteria/TUIC housekeeping gates,
++  BytesMut datagram path and Windows `select` fast path are coherent and
++  covered by the targeted interop/QUIC evidence.
++
++## Blocking finding
++
++The full release gate is still not reproducibly green in this audit host:
++
++- Independent release run 1: **1622 passed / 7 failed / 191 ignored**, exit **101**.
++- Independent release run 2: **1618 passed / 11 failed / 192 ignored**, exit **101**.
++- Independent release run 3: **1623 passed / 6 failed / 192 ignored**, exit **101**.
++
++Failures vary across inbound pipeline/rule, tunnel and UDP relay tests. The
++quic-go targeted arm passes, so several failures appear timing or host
++sensitive, but the required release gate still returns nonzero exits. The
++delivery's claimed 1629/0/191 result is therefore not independently
++reproducible here.
++
++## Required follow-up
++
++Keep all raw failure output and isolate each failed test individually under
++the same affinity gate. Re-run the full release suite until it returns exit
++0 in the same environment, then re-audit. Do not claim approval while the
++full gate remains nonzero. Continue recording the 70% affinity mask; do not
++run full CPU load.
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-index 8cae217d51c431b575cd79aec2086d8c82636092..60e48c0831e2b10036a91859150793ed66781bc2 100644
+index 60e48c0831e2b10036a91859150793ed66781bc2..81e16a6e1890dd36cabc50dd9e4c6d8dc805155f 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-@@ -348,3 +348,12 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
- - R078 decision: APPROVED_WITH_LIMITS. Seven-generation bidirectional QUIC key-update wire coverage is green. `gate70.ps1` now enforces and prints the 14/20-core affinity mask inherited by cargo, rustc and tests.
- - Evidence: gate70 fmt 0; server-flight 1/0; wire 29/0/1; QUIC 39/0/6; release 1627/0/191; all exit 0.
- - Limits: cross-implementation HP, cross-implementation 0-RTT, Mach-O/PacketTunnel runtime and performance equivalence. All future compile/test runs must use the affinity gate.
+@@ -357,3 +357,17 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
+ - R079 decision: APPROVED_WITH_LIMITS. RFC 9001 Appendix A AES-128 Initial and ChaCha20 short-header packet-protection vectors assert keys, IVs, HP masks, headers, packet numbers and plaintext byte-for-byte, including the production `decode_1rtt` path.
+ - Evidence: gate70 fmt 0; RFC vectors 2/0; QUIC 40/0/6; release initial 1627/1/191 exit 101 with one unrelated rule timing failure isolated to 1/0 exit 0.
+ - Limits: cross-implementation 0-RTT, Mach-O/PacketTunnel runtime and performance equivalence. All future compile/test runs must use the affinity gate.
 +
++## R081 checkpoint (2026-10-06)
 +
-+## R079 checkpoint (2026-10-05)
++- Candidate `074be2049cb65a3d8db5c1ab8746fbb7ca4e152e`; fingerprint `1c015097ef7dc0da5c0d65bb24ff0861ff20dd83c19a5e82c0499639a80d7166`; candidate matched before testing.
++- PID 18428 ShadowCore screen was read first; ClientBench PID 27620 was not used.
++- R081 decision: CHANGES_REQUESTED. Targeted quicgo interop passes 1/0 and fmt passes, but three independent release runs returned 1622/7/191, 1618/11/192 and 1623/6/192, all exit 101. Failures drift across inbound/tunnel/UDP relay tests.
++- Required: preserve raw failures, isolate individually under the affinity gate, and obtain a reproducible release exit 0 before re-review.
 +
-+- Candidate `1fda41a535a53d7ed892d4e61c190dcde0be8ce7`; fingerprint `e4a5498d8ee8dc15219a3e181fcde0f5a401834db658ec8d013c1c419956ccbc`; candidate matched before and after testing.
-+- PID 4964 ShadowCore screen was read first; ClientBench PID 7320 was not used.
-+- R079 decision: APPROVED_WITH_LIMITS. RFC 9001 Appendix A AES-128 Initial and ChaCha20 short-header packet-protection vectors assert keys, IVs, HP masks, headers, packet numbers and plaintext byte-for-byte, including the production `decode_1rtt` path.
-+- Evidence: gate70 fmt 0; RFC vectors 2/0; QUIC 40/0/6; release initial 1627/1/191 exit 101 with one unrelated rule timing failure isolated to 1/0 exit 0.
-+- Limits: cross-implementation 0-RTT, Mach-O/PacketTunnel runtime and performance equivalence. All future compile/test runs must use the affinity gate.
++## R080 checkpoint (2026-10-06)
++
++- Candidate `7ac4325542add24f236883bce9e659bb79464c39`; fingerprint `96122b8febf24d1cba6813c005ca3cf63c6a0ce96eff5ce47e8e619b9d29b0f0`; candidate matched before testing.
++- PID 18428 ShadowCore screen was read first; ClientBench PID 27620 was not used.
++- R080 decision: CHANGES_REQUESTED. Targeted quicgo interop 1/0 and fmt 0, but independent release runs returned 1622/7/191 exit 101 and 1618/11/192 exit 101. Targeted quicgo rerun passed 1/0; full release reproducibility remains unresolved.
++- Required: stable-host rerun and individual isolation of every release failure under the 70% affinity gate before approval.
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 9396e5e7280c1fe96b663b3315effb894dfc1bc8..611c37581294b6f00fbc83f0b7c904fd968c6596 100644
+index 611c37581294b6f00fbc83f0b7c904fd968c6596..eff30cc0f8ed10614a61f966bd67d1245297d594 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -356,3 +356,19 @@ decision: APPROVED_WITH_LIMITS
- 证据：gate70 fmt 0；wire_server_flight 1/0；wire_ 29/0/1；QUIC 39/0/6；独立 release 1627/0/191，全部 exit 0。gate70 输出并强制 `GATE_AFFINITY=0x3FFF cores=14/20`、BelowNormal、jobs/threads=14；cargo/rustc/测试子进程继承掩码。七代双向 wire arm 全绿，未发现新缺陷。
+@@ -372,3 +372,31 @@ decision: APPROVED_WITH_LIMITS
+ 证据：gate70 fmt 0；RFC9001 向量 2/0；QUIC 40/0/6，全部 exit 0。AES-128 Initial 与 ChaCha20 short-header 向量逐字节断言通过，并覆盖生产 decode_1rtt 路径。release 首跑 1627/1/191、exit 101；唯一无关规则 timing failure 隔离复跑 1/0、exit 0。未发现新缺陷。
  
- 限制：跨实现 HP、跨实现 0-RTT、Mach-O/PacketTunnel 运行与性能等价仍未验证。后续编译测试必须继续使用 affinity gate，禁止拉满 CPU。
+ 限制：跨实现 0-RTT 互操作、Mach-O/PacketTunnel 运行与性能等价仍未验证。后续编译测试必须继续使用 70% CPU affinity gate。
 +
++## R081 — quic-go interop follow-up and event/UDP performance fixes
 +
-+## R079 — RFC 9001 Appendix A packet-protection vectors
-+
-+review_id: R079
-+task_id: QUIC-rfc9001-appendix-a-cross-implementation-hp-vectors
++review_id: R081
++task_id: QUIC-quicgo-interop-followup-and-event-queue-bounds
 +reviewed_branch: main
-+reviewed_head: 1fda41a535a53d7ed892d4e61c190dcde0be8ce7
-+candidate_head: 1fda41a535a53d7ed892d4e61c190dcde0be8ce7
-+reviewed_fingerprint: e4a5498d8ee8dc15219a3e181fcde0f5a401834db658ec8d013c1c419956ccbc
-+candidate_fingerprint: e4a5498d8ee8dc15219a3e181fcde0f5a401834db658ec8d013c1c419956ccbc
-+decision: APPROVED_WITH_LIMITS
++reviewed_head: 074be2049cb65a3d8db5c1ab8746fbb7ca4e152e
++candidate_head: 074be2049cb65a3d8db5c1ab8746fbb7ca4e152e
++reviewed_fingerprint: 1c015097ef7dc0da5c0d65bb24ff0861ff20dd83c19a5e82c0499639a80d7166
++candidate_fingerprint: 1c015097ef7dc0da5c0d65bb24ff0861ff20dd83c19a5e82c0499639a80d7166
++decision: CHANGES_REQUESTED
 +
-+证据：gate70 fmt 0；RFC9001 向量 2/0；QUIC 40/0/6，全部 exit 0。AES-128 Initial 与 ChaCha20 short-header 向量逐字节断言通过，并覆盖生产 decode_1rtt 路径。release 首跑 1627/1/191、exit 101；唯一无关规则 timing failure 隔离复跑 1/0、exit 0。未发现新缺陷。
++定向 quicgo_interop 两次 1/0、fmt 0；但独立 release 三次分别为 1622/7/191、1618/11/192、1623/6/192，均 exit 101，失败集合在 inbound/tunnel/udp_relay 间漂移。目标 arm 通过但 full release 不可复现为 exit 0，必须在同一 70% affinity 环境逐项隔离并取得绿门后再审。
 +
-+限制：跨实现 0-RTT 互操作、Mach-O/PacketTunnel 运行与性能等价仍未验证。后续编译测试必须继续使用 70% CPU affinity gate。
++## R080 — quic-go eight-arm interoperability and Windows UDP reset handling
++
++review_id: R080
++task_id: QUIC-quicgo-eight-arm-interop-and-udp-connreset
++reviewed_branch: main
++reviewed_head: 7ac4325542add24f236883bce9e659bb79464c39
++candidate_head: 7ac4325542add24f236883bce9e659bb79464c39
++reviewed_fingerprint: 96122b8febf24d1cba6813c005ca3cf63c6a0ce96eff5ce47e8e619b9d29b0f0
++candidate_fingerprint: 96122b8febf24d1cba6813c005ca3cf63c6a0ce96eff5ce47e8e619b9d29b0f0
++decision: CHANGES_REQUESTED
++
++定向 quicgo_interop 1/0、fmt 0，但 release 首跑 1622/7/191 exit 101，第二次 1618/11/192 exit 101；两次失败集合以 inbound pipeline/rule timing 和 udp_relay 为主，首跑还包含 quicgo arm-D timeout。定向 quicgo 复跑 1/0，说明部分失败可能是时序/主机问题，但 full release gate 仍未复现为 exit 0。
++
++保留所有原始失败；在稳定主机、同一 70% affinity gate 下隔离每个失败并取得完整 release exit 0 后再复审。后续不要拉满 CPU。
