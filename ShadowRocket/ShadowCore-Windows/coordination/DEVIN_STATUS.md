@@ -1,5 +1,51 @@
 # Devin 交付状态
 
+## R078 — RFC 9001 Appendix A 包保护向量(规范级跨实现 HP 验证)
+
+R078 批准 R077 的七代链 + affinity(候选 `cd0ad7ca`)。本轮
+关闭"cross-implementation header protection"保留 —— 用
+RFC 9001 Appendix A 的独立生成样本字节级验证全部保护原语
+(commit `1fda41a5`,+236 纯测试新增):
+
+- **A.1 密钥表** —— DCID `8394c8f03e515708` → `initial_secret`
+  → `client in`/`server in` → `quic key`/`iv`/`hp` 逐级断言;
+  且 `initial_secrets`/`server_initial_secrets` 两个线上
+  helper 端到端复现同值。
+- **A.2 client Initial** —— AES-ECB HP mask `437b9aec36`、
+  pn=2、unprotected header 逐字节、AEAD open 得 1162B 明文
+  (CRYPTO prefix + 全零 PADDING tail)。
+- **A.3 server Initial** —— mask `2ec0d8356a`、pn=1、
+  ACK+CRYPTO prefix。
+- **A.5 ChaCha20 短包** —— key/iv/hp、`quic ku` 秘密(即每次
+  key-update 的链输入)、`decode_1rtt` 生产路径直接开 RFC 包
+  (pn 654360564、PING payload)、mask `aefefe7d03`、保护后
+  header `4cfe4189` 逐字节。
+- 排错过程顺带实证了 Initial token-length 字段布局(client
+  与 server Initial 都有,空 token = 0x00)。
+
+**命令与真实退出码**(全部经 gate70,GATE_AFFINITY=0x3FFF
+cores=14/20 BelowNormal jobs=14):
+
+```
+cargo test --bin shadowcore rfc9001  # 2/0(incl. quic_sni 既有向量)— GATE_EXIT=0
+cargo fmt -- --check                 # FMT_EXIT=0
+cargo test --bin shadowcore quic     # 40/0/6 — 609.55s,GATE_EXIT=0
+cargo test --release --bin shadowcore
+    # 1627 passed; 1 failed; 191 ignored — 86.05s,GATE_EXIT=101
+    #       an_opaque_flow_consults_on_the_destination_at_once
+    #       ("the ip rule refused" — 规则 timing)
+    # 隔离复跑:1/0(0.41s),GATE_EXIT=0 — 与本包无关
+```
+
+边界保留:跨实现 0-RTT 互操作;Mach-O/性能等价 UNVERIFIED。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: 1fda41a535a53d7ed892d4e61c190dcde0be8ce7
+candidate_fingerprint: e4a5498d8ee8dc15219a3e181fcde0f5a401834db658ec8d013c1c419956ccbc
+feedback_seen: R078
+updated_at: 2026-10-05
+
 ## R077 — 七代更新链 + gate70 CPU affinity 硬上限与记录
 
 R077 批准 R076 的 64-peer LRU(候选 `64b50b66`)。本轮关闭
@@ -33,13 +79,6 @@ cargo test --release --bin shadowcore
 
 边界保留:跨实现 HP 语义;跨实现 0-RTT 互操作;
 Mach-O/性能等价 UNVERIFIED。
-
-status: READY_FOR_REVIEW
-iteration: W4-001
-candidate_head: cd0ad7cafb69b35d91a8257f120c7cdd93db0818
-candidate_fingerprint: 30ba6a6a7202c4d0d7bfdcb264cb9f08b16864dfb098169a0eca876b67a38a96
-feedback_seen: R077
-updated_at: 2026-10-05
 
 ## R076 — GCDSSLSessionCache 保真:64-peer 进程内 LRU + 跨进程持久化证否
 
