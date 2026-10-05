@@ -287,9 +287,63 @@ fn connect_over_flags(
 /// (`OpenSSLReuseSession` keys it by the lowercased SNI). rustls' default
 /// store is per-`ClientConfig`, and a fresh config is built per connect —
 /// without one shared store, resumption never survives the connection.
+///
+/// `-[GCDSSLSessionCache init]` builds a `GCDLinkedMap initWithCapacity:64`
+/// under an `os_unfair_lock` — a **process-lifetime** LRU of 64 peers:
+/// `objectForKey:` and `setObject:forKey:` both `bringNodeToHead:`, and a
+/// count over the limit drops the tail node (`removeTailNode`, released on
+/// a global queue). No file, user-defaults, or keychain access appears in
+/// any accessor — tickets die with the process, so cross-process
+/// persistence is deliberately not reproduced.
 #[derive(Debug)]
 pub(crate) struct SharedSessionCache {
-    inner: Mutex<HashMap<String, SessionEntry>>,
+    inner: Mutex<SessionLru>,
+}
+
+/// `GCDLinkedMap` — a hash map plus a linked list, MRU-first. Every read
+/// (`objectForKey:`) and write (`setObject:forKey:`) bumps the node to the
+/// head; a new node past the count limit evicts the tail.
+#[derive(Debug, Default)]
+struct SessionLru {
+    map: HashMap<String, SessionEntry>,
+    recency: VecDeque<String>,
+}
+
+/// `initWithCapacity:64` — the peer bound.
+const MAX_PEERS: usize = 64;
+
+impl SessionLru {
+    /// `bringNodeToHead:` — move an existing key to the MRU front.
+    fn touch(&mut self, key: &str) {
+        if let Some(i) = self.recency.iter().position(|k| k == key) {
+            let k = self.recency.remove(i).expect("position just found");
+            self.recency.push_front(k);
+        }
+    }
+
+    /// `setObject:forKey:` (tail=false) — hits update in place and bump to
+    /// head; misses insert at head, then `removeTailNode` past the limit.
+    fn entry(&mut self, key: String) -> &mut SessionEntry {
+        if self.map.contains_key(&key) {
+            self.touch(&key);
+        } else {
+            self.recency.push_front(key.clone());
+            while self.recency.len() > MAX_PEERS {
+                if let Some(tail) = self.recency.pop_back() {
+                    self.map.remove(&tail);
+                }
+            }
+        }
+        self.map.entry(key).or_default()
+    }
+
+    /// `objectForKey:` — a hit bumps to head.
+    fn get(&mut self, key: &str) -> Option<&mut SessionEntry> {
+        if self.map.contains_key(key) {
+            self.touch(key);
+        }
+        self.map.get_mut(key)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -313,7 +367,6 @@ impl ClientSessionStore for SharedSessionCache {
             .lock()
             .unwrap()
             .entry(cache_key(&server_name))
-            .or_default()
             .kx_hint = Some(group);
     }
 
@@ -330,7 +383,6 @@ impl ClientSessionStore for SharedSessionCache {
             .lock()
             .unwrap()
             .entry(cache_key(&server_name))
-            .or_default()
             .tls12 = Some(value);
     }
 
@@ -342,8 +394,17 @@ impl ClientSessionStore for SharedSessionCache {
             .and_then(|e| e.tls12.clone())
     }
 
+    /// `removeSessionForKey:` drops the whole node; rustls only clears
+    /// the TLS 1.2 slot — a mutation, not an `objectForKey:` read, so the
+    /// peer keeps its recency and its 1.3 tickets.
     fn remove_tls12_session(&self, server_name: &ServerName<'static>) {
-        if let Some(e) = self.inner.lock().unwrap().get_mut(&cache_key(server_name)) {
+        if let Some(e) = self
+            .inner
+            .lock()
+            .unwrap()
+            .map
+            .get_mut(&cache_key(server_name))
+        {
             e.tls12 = None;
         }
     }
@@ -354,7 +415,7 @@ impl ClientSessionStore for SharedSessionCache {
         value: Tls13ClientSessionValue,
     ) {
         let mut g = self.inner.lock().unwrap();
-        let q = &mut g.entry(cache_key(&server_name)).or_default().tls13;
+        let q = &mut g.entry(cache_key(&server_name)).tls13;
         while q.len() >= MAX_TLS13_TICKETS {
             q.pop_front();
         }
@@ -365,7 +426,7 @@ impl ClientSessionStore for SharedSessionCache {
         self.inner
             .lock()
             .unwrap()
-            .get_mut(&cache_key(server_name))
+            .get(&cache_key(server_name))
             .and_then(|e| e.tls13.pop_front())
     }
 }
@@ -375,7 +436,7 @@ pub(crate) fn shared_session_cache() -> Arc<SharedSessionCache> {
     CACHE
         .get_or_init(|| {
             Arc::new(SharedSessionCache {
-                inner: Mutex::new(HashMap::new()),
+                inner: Mutex::new(SessionLru::default()),
             })
         })
         .clone()
@@ -1151,7 +1212,7 @@ mod tests {
     #[test]
     fn the_session_cache_is_keyed_by_the_lowercased_name() {
         let cache = SharedSessionCache {
-            inner: Mutex::new(HashMap::new()),
+            inner: Mutex::new(SessionLru::default()),
         };
         let mixed = ServerName::try_from("Node.Example.COM".to_string()).unwrap();
         cache.set_kx_hint(mixed, NamedGroup::X25519);
@@ -1295,5 +1356,32 @@ mod tests {
         )
         .is_none());
         assert!(client_auth_from_spec("", std::path::Path::new("")).is_none());
+    }
+
+    /// `GCDLinkedMap initWithCapacity:64`: the 65th peer evicts the
+    /// least-recently-used one; a read bumps its entry back to the head,
+    /// so the tail after the bump is a different peer.
+    #[test]
+    fn session_cache_is_a_64_peer_lru() {
+        let c = SharedSessionCache {
+            inner: Mutex::new(SessionLru::default()),
+        };
+        let name = |i: usize| ServerName::try_from(format!("h{i}.example")).unwrap();
+        for i in 0..65 {
+            c.set_kx_hint(name(i), NamedGroup::X25519);
+        }
+        assert_eq!(c.kx_hint(&name(0)), None, "oldest peer must be evicted");
+        assert_eq!(c.kx_hint(&name(64)), Some(NamedGroup::X25519));
+        // Reading peer 1 bumps it to the head; the next insert must evict
+        // peer 2 — now the tail — not peer 1.
+        assert_eq!(c.kx_hint(&name(1)), Some(NamedGroup::X25519));
+        c.set_kx_hint(name(65), NamedGroup::X25519);
+        assert_eq!(c.kx_hint(&name(65)), Some(NamedGroup::X25519));
+        assert_eq!(
+            c.kx_hint(&name(1)),
+            Some(NamedGroup::X25519),
+            "recently-read peer must survive the eviction"
+        );
+        assert_eq!(c.kx_hint(&name(2)), None, "the LRU tail must go");
     }
 }
