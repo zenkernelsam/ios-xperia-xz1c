@@ -1410,10 +1410,13 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     /// Cross-implementation QUIC interop: a quic-go peer subprocess —
     /// an entirely independent QUIC + Go TLS stack — against production
     /// paths both ways: its client against `echo_server`, our `QuicStream`
-    /// client against its echo server, and a two-connection 0-RTT arm that
-    /// must report `Used0RTT` on the resumed connection. Skips with a note
-    /// when the `go` toolchain or peer source is absent: interop is
-    /// environment-dependent by nature.
+    /// client against its echo server, a two-connection 0-RTT arm that
+    /// must report `Used0RTT` on the resumed connection, its rejection
+    /// counterpart (early data unadvertised → `Used0RTT=false`, echo still
+    /// lands), a Retry arm (`Endpoint::retry` round-trip), and an ALPN
+    /// mismatch arm that must be refused. Skips with a note when the `go`
+    /// toolchain or peer source is absent: interop is environment-
+    /// dependent by nature.
     #[test]
     fn quicgo_interop() {
         use std::io::{BufRead, BufReader};
@@ -1578,6 +1581,24 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 "arm E peer failed: {so} {se}"
             );
             t.join().expect("retry echo server");
+        }
+
+        // Arm F — ALPN mismatch: a quic-go client offering only a protocol
+        // the server does not list must be rejected during the handshake
+        // (no_application_protocol), never negotiated silently.
+        {
+            let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let remote = srv.local_addr().unwrap();
+            let t = std::thread::spawn(move || echo_server_opts(srv, false, 1, false));
+            let addr = remote.to_string();
+            let out = peer(&["-mode", "clientbadalpn", "-addr", &addr]);
+            let so = String::from_utf8_lossy(&out.stdout);
+            let se = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() && so.contains("REJECTED"),
+                "arm F peer failed: {so} {se}"
+            );
+            let _ = t.join();
         }
     }
 

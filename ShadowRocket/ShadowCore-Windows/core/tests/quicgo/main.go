@@ -16,6 +16,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"flag"
 	"fmt"
 	"io"
@@ -35,6 +36,17 @@ bbEE3DYKWlVCbttIo0swSTAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYB
 BQUHAwEwDAYDVR0TAQH/BAIwADAUBgNVHREEDTALgglxdWljLnRlc3QwCgYIKoZI
 zj0EAwIDSAAwRQIhAJB+f50gWFR3bKtEPu8e0hQeVW62EsgeeDg6HamW1tL9AiBb
 uy2VGL2qDsnNBOF9Jd9j1gb+nR/sdHgCQtkHxOZMmg==
+-----END CERTIFICATE-----`
+
+const caPEM = `-----BEGIN CERTIFICATE-----
+MIIBajCCARGgAwIBAgIBATAKBggqhkjOPQQDAjAdMRswGQYDVQQDExJzaGFkb3dj
+b3JlLXRlc3QtY2EwHhcNMjQwMTAxMDAwMDAwWhcNNDAwMTAxMDAwMDAwWjAdMRsw
+GQYDVQQDExJzaGFkb3djb3JlLXRlc3QtY2EwWTATBgcqhkjOPQIBBggqhkjOPQMB
+BwNCAARLN9+frBlEkIGl0A6oyGa3c1UZMTUEAiaeQP8w8pVvr1XjNZ78Kacv1fEx
+VTAlA+jMD3rInCzPnWaq368EEEjCo0IwQDAOBgNVHQ8BAf8EBAMCAoQwDwYDVR0T
+AQH/BAUwAwEB/zAdBgNVHQ4EFgQU21FVDIpNWG5GMJloVv9VDg8nQtAwCgYIKoZI
+zj0EAwIDRwAwRAIgWaPczfWFP5Ni+GLkl2ERysauze6Hnlppa8oUh+NL/LwCIDaW
+M2M+tSC+EnnpUccsXT1eTOUMfHfYxxFXtm8ZgSIv
 -----END CERTIFICATE-----`
 
 const keyPEM = `-----BEGIN EC PRIVATE KEY-----
@@ -72,10 +84,14 @@ func roundTrip(conn *quic.Conn, msg string) error {
 }
 
 func clientTLS() *tls.Config {
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM([]byte(caPEM)) {
+		die("bad CA PEM")
+	}
 	return &tls.Config{
-		InsecureSkipVerify: true,
-		ServerName:         "quic.test",
-		NextProtos:         []string{"hq-29"},
+		RootCAs:    roots,
+		ServerName: "quic.test",
+		NextProtos: []string{"hq-29"},
 	}
 }
 
@@ -91,6 +107,23 @@ func runClient(addr, msg string) {
 		die("%v", err)
 	}
 	fmt.Println("CLIENT_OK")
+}
+
+// runClientBadALPN dials with a NextProtos the server does not offer; the
+// handshake must fail with a no_application_protocol alert. Success means
+// the server negotiated a protocol it should not have.
+func runClientBadALPN(addr string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	conf := clientTLS()
+	conf.NextProtos = []string{"bogus-alpn"}
+	conn, err := quic.DialAddr(ctx, addr, conf, nil)
+	if err != nil {
+		fmt.Printf("REJECTED %v\n", err)
+		return
+	}
+	_ = conn.CloseWithError(0, "unexpected")
+	die("server accepted bogus ALPN")
 }
 
 func runClient0RTT(addr, msg string, require bool) {
@@ -189,7 +222,7 @@ func runServer(addr string) {
 }
 
 func main() {
-	mode := flag.String("mode", "", "client|server|client0rtt")
+	mode := flag.String("mode", "", "client|server|client0rtt|clientbadalpn")
 	addr := flag.String("addr", "", "host:port")
 	msg := flag.String("msg", "quicgo-ping", "payload to echo")
 	require0RTT := flag.Bool("require0rtt", true, "client0rtt: require Used0RTT=true (false = expect clean rejection)")
@@ -200,6 +233,8 @@ func main() {
 	switch *mode {
 	case "client":
 		runClient(*addr, *msg)
+	case "clientbadalpn":
+		runClientBadALPN(*addr)
 	case "server":
 		runServer(*addr)
 	case "client0rtt":
