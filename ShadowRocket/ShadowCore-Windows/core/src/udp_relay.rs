@@ -310,7 +310,9 @@ fn bind_for(at: &SocketAddr) -> io::Result<UdpSocket> {
     } else {
         "[::]:0".parse().expect("v6 bind")
     };
-    UdpSocket::bind(local)
+    let s = UdpSocket::bind(local)?;
+    crate::poller::udp_no_connreset(&s);
+    Ok(s)
 }
 
 #[cfg(test)]
@@ -324,6 +326,7 @@ mod tests {
     /// the count it returns means something.
     fn echo(serves: usize) -> (SocketAddr, thread::JoinHandle<usize>) {
         let sock = UdpSocket::bind("127.0.0.1:0").expect("bind echo");
+        crate::poller::udp_no_connreset(&sock);
         let at = sock.local_addr().expect("addr");
         let handle = thread::spawn(move || {
             let mut buf = [0u8; 2048];

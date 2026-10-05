@@ -2339,7 +2339,11 @@ mod tests {
                         None => {}
                     }
                 }
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                // WSAECONNRESET after a peer port went away is transient,
+                // not fatal — same fix as echo_server_opts in quic.rs.
+                Err(ref e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::ConnectionReset => {}
                 Err(_) => break,
             }
             if let Some((h, c)) = conn.as_mut() {

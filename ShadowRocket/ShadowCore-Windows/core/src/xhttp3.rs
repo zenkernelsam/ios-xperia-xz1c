@@ -2811,9 +2811,11 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                         None => {}
                     }
                 }
+                // WSAECONNRESET after a peer port went away is transient.
                 Err(ref e)
                     if e.kind() == io::ErrorKind::WouldBlock
-                        || e.kind() == io::ErrorKind::TimedOut => {}
+                        || e.kind() == io::ErrorKind::TimedOut
+                        || e.kind() == io::ErrorKind::ConnectionReset => {}
                 Err(ref e) => {
                     eprintln!("[h3srv] recv error: {e:?}");
                     break;

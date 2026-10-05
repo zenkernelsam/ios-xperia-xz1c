@@ -1466,7 +1466,10 @@ mod tests {
                         None => {}
                     }
                 }
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                // WSAECONNRESET after a peer port went away is transient.
+                Err(ref e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::ConnectionReset => {}
                 Err(_) => break,
             }
             if let Some((h, c)) = conn.as_mut() {

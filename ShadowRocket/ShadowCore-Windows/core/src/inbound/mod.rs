@@ -2549,6 +2549,7 @@ fn udp_associate(
         }
     };
     udp.set_nonblocking(true)?;
+    crate::poller::udp_no_connreset(&udp);
     let udp_port = udp.local_addr()?.port();
     let mut rep = Vec::with_capacity(24);
     rep.extend_from_slice(&[0x05, 0x00, 0x00]);
@@ -2624,7 +2625,12 @@ fn udp_associate(
                 let (n, src) = match udp.recv_from(&mut buf) {
                     Ok(v) => v,
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(ref e)
+                        if e.kind() == std::io::ErrorKind::Interrupted
+                            || e.kind() == std::io::ErrorKind::ConnectionReset =>
+                    {
+                        continue;
+                    }
                     Err(_) => return Ok(()),
                 };
                 // `setMaxReceiveIPv4/6BufferSize:1500` — the original

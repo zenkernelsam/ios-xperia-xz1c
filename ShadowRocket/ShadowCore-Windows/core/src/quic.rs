@@ -339,6 +339,9 @@ impl Quic {
         })?;
         sock.connect(remote)?;
         sock.set_nonblocking(true)?;
+        // A transient ICMP unreachable must not surface as a fatal
+        // WSAECONNRESET on recv — the reference stack has no such state.
+        crate::poller::udp_no_connreset(&sock);
         let local_ip = sock.local_addr().ok().map(|a| a.ip());
         // The endpoint default advertises `max_udp_payload_size` 1472; the
         // binary writes the session mtu (1200-family) into
@@ -477,6 +480,9 @@ impl Quic {
                     }
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                // Belt-and-braces: WSAECONNRESET is transient on Windows
+                // even though `udp_no_connreset` should already filter it.
+                Err(ref e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
                 Err(e) => return Err(e),
             }
         }
@@ -591,6 +597,7 @@ impl Quic {
         })?;
         sock.connect(remote)?;
         sock.set_nonblocking(true)?;
+        crate::poller::udp_no_connreset(&sock);
         self.local_ip = sock.local_addr().ok().map(|a| a.ip());
         self.sock = sock;
         self.remote = remote;
@@ -1797,7 +1804,10 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                         None => {}
                     }
                 }
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                // WSAECONNRESET after a peer port went away is transient.
+                Err(ref e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::ConnectionReset => {}
                 Err(_) => break,
             }
             if let Some((h, c)) = conn.as_mut() {

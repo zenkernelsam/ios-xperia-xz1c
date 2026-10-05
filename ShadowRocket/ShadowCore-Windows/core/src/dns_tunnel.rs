@@ -2250,6 +2250,7 @@ impl Resolver {
         let addr = self.socket_addr(server).map_err(io::Error::other)?;
         if server.is_mdns {
             let sock = UdpSocket::bind("0.0.0.0:0")?;
+            crate::poller::udp_no_connreset(&sock);
             sock.set_read_timeout(Some(self.timeout))?;
             sock.set_write_timeout(Some(self.timeout))?;
             return Ok(Pooled::Mdns(sock));
@@ -3241,6 +3242,7 @@ mod tests {
         ttl: u32,
     ) -> (SocketAddr, thread::JoinHandle<()>) {
         let sock = UdpSocket::bind("127.0.0.1:0").expect("bind stub");
+        crate::poller::udp_no_connreset(&sock);
         let at = sock.local_addr().expect("addr");
         let handle = thread::spawn(move || {
             let mut buf = [0u8; 1024];
@@ -3311,6 +3313,7 @@ mod tests {
     /// replies and nothing else, so the retry has to go elsewhere.
     fn truncated_stub(serves: usize) -> (SocketAddr, thread::JoinHandle<()>) {
         let sock = UdpSocket::bind("127.0.0.1:0").expect("bind stub");
+        crate::poller::udp_no_connreset(&sock);
         let at = sock.local_addr().expect("addr");
         let handle = thread::spawn(move || {
             let mut buf = [0u8; 1024];
@@ -4210,6 +4213,7 @@ mod tests {
         thread::JoinHandle<()>,
     ) {
         let sock = UdpSocket::bind("127.0.0.1:0").expect("bind stub");
+        crate::poller::udp_no_connreset(&sock);
         let at = sock.local_addr().expect("addr");
         sock.set_read_timeout(Some(Duration::from_millis(400)))
             .expect("read timeout");
@@ -4743,6 +4747,7 @@ mod tests {
     #[ignore]
     fn perf_resolve_rate() {
         let sock = UdpSocket::bind("127.0.0.1:0").expect("bind stub");
+        crate::poller::udp_no_connreset(&sock);
         let at = sock.local_addr().expect("addr");
         sock.set_read_timeout(Some(Duration::from_millis(500)))
             .expect("read timeout");
@@ -6446,6 +6451,7 @@ mod tests {
         seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     ) -> (SocketAddr, thread::JoinHandle<()>) {
         let sock = UdpSocket::bind("127.0.0.1:0").expect("bind stub");
+        crate::poller::udp_no_connreset(&sock);
         let at = sock.local_addr().expect("addr");
         let handle = thread::spawn(move || {
             let mut buf = [0u8; 1024];
@@ -6541,6 +6547,7 @@ mod tests {
         // Bound but never answering — the probe's wait runs out and the
         // socket never serves the real query.
         let sock = UdpSocket::bind("127.0.0.1:0").expect("bind stub");
+        crate::poller::udp_no_connreset(&sock);
         let at = sock.local_addr().expect("addr");
         let mut ups = Upstreams::new();
         ups.push(Pool::System, DnsServer::udp(at));
@@ -6585,6 +6592,7 @@ mod tests {
         seen: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     ) -> (SocketAddr, thread::JoinHandle<()>) {
         let sock = UdpSocket::bind("127.0.0.1:0").expect("bind stub");
+        crate::poller::udp_no_connreset(&sock);
         let at = sock.local_addr().expect("addr");
         let handle = thread::spawn(move || {
             sock.set_read_timeout(Some(Duration::from_millis(1200)))
