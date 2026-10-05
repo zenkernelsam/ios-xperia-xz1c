@@ -1,5 +1,46 @@
 # Devin 交付状态
 
+## R077 — 七代更新链 + gate70 CPU affinity 硬上限与记录
+
+R077 批准 R076 的 64-peer LRU(候选 `64b50b66`)。本轮关闭
+"seven-plus generations"保留并补齐 reviewer 反复要求的
+affinity(commit `cd0ad7ca`,+43/-10):
+
+- **Stage-7(s→c→s→c→s→c→s)** —— server 第四次发起 6→7,
+  phase 第四次翻回 1。双向 `decode_1rtt` 各试 g0..g7,
+  `decoded_sgen7>0`/`gen7>0` 双向断言,pn 跨七代连续,
+  全程无 CONNECTION_CLOSE。held/dropped/stale/exp/bd
+  边界臂与 ACK 断言原样保留(held_acked 检查升至
+  g0..g7)。
+- **gate70 CPU affinity** —— 除 jobs=14/20、BelowNormal、
+  test-threads 14 外,现对 gate 进程设
+  `ProcessorAffinity=0x3FFF`(逻辑核 0-13,70%),Windows
+  下子进程(cargo/rustc/测试二进制)继承同一掩码;每次
+  调用打印 `GATE_AFFINITY=0x3FFF cores=14/20
+  priority=BelowNormal jobs=14` 供证据记录。
+
+**命令与真实退出码**(全部经 gate70,affinity 已记录):
+
+```
+cargo test --bin shadowcore wire_server_flight
+    # 1 passed; 0 failed — 809.83s,GATE_EXIT=0
+cargo fmt -- --check             # FMT_EXIT=0
+cargo test --bin shadowcore wire_   # 29/0/1 — 805.91s,GATE_EXIT=0
+cargo test --bin shadowcore quic    # 39/0/6 — 620.78s,GATE_EXIT=0
+cargo test --release --bin shadowcore
+    # 1627 passed; 0 failed; 191 ignored — 52.55s,GATE_EXIT=0
+```
+
+边界保留:跨实现 HP 语义;跨实现 0-RTT 互操作;
+Mach-O/性能等价 UNVERIFIED。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: cd0ad7cafb69b35d91a8257f120c7cdd93db0818
+candidate_fingerprint: 30ba6a6a7202c4d0d7bfdcb264cb9f08b16864dfb098169a0eca876b67a38a96
+feedback_seen: R077
+updated_at: 2026-10-05
+
 ## R076 — GCDSSLSessionCache 保真:64-peer 进程内 LRU + 跨进程持久化证否
 
 R076 批准 R075 的精确边界臂(候选 `b6713fb1`)。本轮关闭
@@ -39,13 +80,6 @@ cargo test --release --bin shadowcore
 
 边界保留:≥7 代;跨实现 HP 语义;跨实现 0-RTT 互操作;
 Mach-O/性能等价 UNVERIFIED。
-
-status: READY_FOR_REVIEW
-iteration: W4-001
-candidate_head: 64b50b6644ef72365e6dffba385a075a75d85313
-candidate_fingerprint: 2d1f0fe15aa77de70249c3bdebc5e27acdd941b7fc2291a08cd80f1c54a3b04c
-feedback_seen: R076
-updated_at: 2026-10-05
 
 ## R075 — 精确 key-discard 边界:定时器死线驱动的 gen-1 探针括号
 
