@@ -831,8 +831,7 @@ impl TuicStream {
                     drop(s);
                     match fd {
                         Some(fd) => {
-                            let mut fds = [crate::poller::PollFd::new(fd, crate::poller::POLLIN)];
-                            let _ = crate::poller::poll(&mut fds, 50);
+                            let _ = crate::poller::poll_one(fd, crate::poller::POLLIN, 50);
                         }
                         None => std::thread::sleep(std::time::Duration::from_millis(50)),
                     }

@@ -621,24 +621,17 @@ impl Quic {
         let Some(fd) = self.poll_socket() else {
             return false;
         };
-        let mut fds = [crate::poller::PollFd {
-            fd,
-            events: crate::poller::POLLIN,
-            revents: 0,
-        }];
-        crate::poller::poll(&mut fds, 0).unwrap_or(0) > 0
-            && fds[0].revents & crate::poller::POLLIN != 0
+        crate::poller::poll_one(fd, crate::poller::POLLIN, 0).unwrap_or(0) > 0
     }
 
     /// Wait on the socket up to `wait`, then pump. The poll loop's wakeup —
     /// also how a caller blocks on a timer it can't observe directly.
     pub fn poll_wait(&mut self, wait: Duration) -> io::Result<()> {
-        let mut fds = [crate::poller::PollFd {
-            fd: crate::poller::socket(&self.sock),
-            events: crate::poller::POLLIN,
-            revents: 0,
-        }];
-        let _ = crate::poller::poll(&mut fds, wait.as_millis() as i32);
+        let _ = crate::poller::poll_one(
+            crate::poller::socket(&self.sock),
+            crate::poller::POLLIN,
+            wait.as_millis() as i32,
+        );
         self.pump()
     }
 
@@ -1053,8 +1046,7 @@ impl QuicStream {
                     drop(s);
                     match fd {
                         Some(fd) => {
-                            let mut fds = [crate::poller::PollFd::new(fd, crate::poller::POLLIN)];
-                            let _ = crate::poller::poll(&mut fds, 50);
+                            let _ = crate::poller::poll_one(fd, crate::poller::POLLIN, 50);
                         }
                         None => std::thread::sleep(Duration::from_millis(50)),
                     }
@@ -1261,6 +1253,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         sock.set_nonblocking(true).unwrap();
         let local = sock.local_addr().unwrap().ip();
         let mut conn: Option<(ConnectionHandle, Connection)> = None;
+        let mut live_streams: Vec<StreamId> = Vec::new();
         let mut served = 0usize;
         let mut drained = false;
         let mut rx = vec![0u8; RX_CAP];
@@ -1329,12 +1322,12 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 if c.poll_timeout().is_some_and(|t| t <= now) {
                     c.handle_timeout(now);
                 }
-                let mut streams = Vec::new();
                 while let Some(id) = c.streams().accept(Dir::Bi) {
-                    streams.push(id);
+                    live_streams.push(id);
                 }
                 let mut scratch = Vec::new();
-                for &id in &streams {
+                let mut still_open = Vec::new();
+                for &id in &live_streams {
                     let mut st = c.recv_stream(id);
                     let mut chunks = match st.read(true) {
                         Ok(c) => c,
@@ -1363,8 +1356,14 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     }
                     if fin {
                         let _ = c.send_stream(id).finish();
+                    } else {
+                        // Keep draining every loop — a stream is read on
+                        // each packet round, not only at accept time,
+                        // or the peer's stream window never advances.
+                        still_open.push(id);
                     }
                 }
+                live_streams = still_open;
                 // RFC 9221 datagrams echo back as datagrams.
                 while let Some(d) = c.datagrams().recv() {
                     let _ = c.datagrams().send(d, false);
@@ -1416,6 +1415,143 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut tail = Vec::new();
         let _ = s.read_to_end(&mut tail);
         t.join().expect("server");
+    }
+
+    /// W4-001 hotspot probe: the bench flagged `hy2-quic/up/c8` at ~52 MB/s
+    /// burning 600-800 CPU-s/GiB with ~100 MB RSS while every other cell
+    /// sits at 1-60. This isolates the loopback QUIC *write* path — echo
+    /// server, one bidirectional stream, 256 MiB up, sibling drain — and
+    /// reports throughput plus process CPU per GiB. `#[ignore]`d: run with
+    /// `cargo test --release quic_upload_probe -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn quic_upload_probe() {
+        let gib: f64 = 4.0 / 1024.0;
+        // Toggle between peers by env: default = our echo_server (re-reads
+        // live streams now), `PROBE_PEER=go` = the quic-go echo server.
+        let go_peer = std::env::var("PROBE_PEER").is_ok_and(|v| v == "go");
+        let mut _go_child = None;
+        let remote: SocketAddr = if go_peer {
+            use std::io::{BufRead, BufReader};
+            use std::path::PathBuf;
+            use std::process::{Command, Stdio};
+            let peer = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join(if cfg!(windows) {
+                    "quicgo-peer.exe"
+                } else {
+                    "quicgo-peer"
+                });
+            let mut server = Command::new(&peer)
+                .args(["-mode", "server", "-addr", "127.0.0.1:0"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("go server spawn");
+            let mut line = String::new();
+            BufReader::new(server.stdout.take().unwrap())
+                .read_line(&mut line)
+                .expect("READY");
+            let remote = line
+                .trim()
+                .strip_prefix("READY ")
+                .expect("READY line")
+                .parse()
+                .expect("addr");
+            _go_child = Some(server);
+            remote
+        } else {
+            let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let remote = srv.local_addr().unwrap();
+            _go_child = None;
+            std::thread::spawn(move || echo_server(srv));
+            remote
+        };
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(pem_der(CA_PEM))).unwrap();
+        let mut cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(Arc::new(roots))
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"hq-29".to_vec()];
+
+        // Raw `Quic` drive — no `QuicStream::io` wrapper: write until the
+        // stream window fills, then `poll_wait` (socket wait + pump) and
+        // opportunistically drain the echo so the server's own send window
+        // never backs up.
+        let mut q = Quic::new(remote, "quic.test", Arc::new(cfg), transport_config(5, ""))
+            .expect("connect raw");
+        q.wait_connected(Duration::from_secs(10))
+            .expect("handshake");
+        let id = q.open_bidi().expect("bidi");
+
+        let cpu0 = cpu_ms();
+        let t0 = Instant::now();
+        let chunk = vec![0xABu8; 32 * 1024];
+        let mut sent = 0u64;
+        let mut echoed = 0u64;
+        let target = (gib * 1024.0 * 1024.0 * 1024.0) as u64;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut stalls = 0u64;
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while sent < target && Instant::now() < deadline {
+            match q.stream_write(id, &chunk) {
+                Ok(n) => sent += n as u64,
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    stalls += 1;
+                    if stalls <= 20 || stalls % 1000 == 0 {
+                        eprintln!("STALL#{stalls} sent={sent} echoed={echoed}");
+                    }
+                    if let Err(e) = q.poll_wait(Duration::from_millis(50)) {
+                        panic!("poll_wait: {e}");
+                    }
+                }
+                Err(e) => panic!("write: {e}"),
+            }
+            // Drain whatever echo has arrived — bounded, nonblocking read.
+            loop {
+                match q.stream_read(id, &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => echoed += n as u64,
+                }
+                if echoed >= sent {
+                    break;
+                }
+            }
+        }
+        let wall = t0.elapsed().as_secs_f64();
+        let cpu = (cpu_ms() - cpu0) / 1000.0;
+        eprintln!(
+            "PROBE up={sent}B echoed={echoed}B stalls={stalls} wall={wall:.2}s mbps={:.1} cpu={cpu:.2}s cpu_per_gib={:.1}",
+            sent as f64 * 8.0 / wall / 1e6,
+            cpu / gib,
+        );
+        drop(q);
+        assert!(sent >= target, "upload stalled at {sent}B");
+    }
+
+    /// Process CPU seconds so far (kernel + user), Windows.
+    #[cfg(windows)]
+    fn cpu_ms() -> f64 {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        unsafe {
+            let h = GetCurrentProcess();
+            let (mut c, mut e, mut k, mut u) = (
+                std::mem::zeroed(),
+                std::mem::zeroed(),
+                std::mem::zeroed(),
+                std::mem::zeroed(),
+            );
+            GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u);
+            let t = |f: windows_sys::Win32::Foundation::FILETIME| {
+                (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64
+            };
+            (t(k) + t(u)) as f64 / 10_000.0
+        }
+    }
+    #[cfg(not(windows))]
+    fn cpu_ms() -> f64 {
+        0.0
     }
 
     /// Cross-implementation QUIC interop: a quic-go peer subprocess —
