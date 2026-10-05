@@ -341,3 +341,18 @@ decision: APPROVED_WITH_LIMITS
 证据：gate70 fmt 0；debug TLS 定向 38/1/4 exit 101，其中 shutdown_write close_notify timing failure；release 定向复跑 1/0 exit 0；release 全套 1627/0/191 exit 0。新增 64-peer MRU LRU 测试通过：第 65 个 peer 驱逐最冷节点，读取后再插入会驱逐新尾节点。IDA 证据确认原 PacketTunnel cache 为进程生命周期，无文件/defaults/keychain/跨进程持久化。
 
 限制：七代以上、跨实现 HP、跨实现 0-RTT、Mach-O/PacketTunnel 运行与性能等价仍未验证。主机 CPU/重启不稳定，后续编译测试必须保持约 70% CPU 并记录 affinity。
+
+## R078 — seven-generation QUIC key-update chain and enforced 70% CPU gate
+
+review_id: R078
+task_id: QUIC-seven-generation-chain-and-cpu-affinity-gate
+reviewed_branch: main
+reviewed_head: cd0ad7cafb69b35d91a8257f120c7cdd93db0818
+candidate_head: cd0ad7cafb69b35d91a8257f120c7cdd93db0818
+reviewed_fingerprint: 30ba6a6a7202c4d0d7bfdcb264cb9f08b16864dfb098169a0eca876b67a38a96
+candidate_fingerprint: 30ba6a6a7202c4d0d7bfdcb264cb9f08b16864dfb098169a0eca876b67a38a96
+decision: APPROVED_WITH_LIMITS
+
+证据：gate70 fmt 0；wire_server_flight 1/0；wire_ 29/0/1；QUIC 39/0/6；独立 release 1627/0/191，全部 exit 0。gate70 输出并强制 `GATE_AFFINITY=0x3FFF cores=14/20`、BelowNormal、jobs/threads=14；cargo/rustc/测试子进程继承掩码。七代双向 wire arm 全绿，未发现新缺陷。
+
+限制：跨实现 HP、跨实现 0-RTT、Mach-O/PacketTunnel 运行与性能等价仍未验证。后续编译测试必须继续使用 affinity gate，禁止拉满 CPU。

@@ -340,3 +340,11 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - R077 decision: APPROVED_WITH_LIMITS. `SharedSessionCache` mirrors the IDA-observed process-lifetime `GCDLinkedMap` with a 64-peer MRU LRU; no cross-process persistence path is added. TLS 1.2 removal preserves peer recency and TLS 1.3 tickets.
 - Evidence: gate70 fmt 0; debug TLS 38/1/4 exit 101 with an isolated timing-sensitive shutdown test; release targeted rerun 1/0 exit 0; release 1627/0/191 exit 0.
 - Limits: seven-plus generations, cross-implementation HP, cross-implementation 0-RTT, Mach-O/PacketTunnel runtime and performance equivalence. All future compile/test runs must use the 70% CPU gate.
+
+## R078 checkpoint (2026-10-05)
+
+- Candidate `cd0ad7cafb69b35d91a8257f120c7cdd93db0818`; fingerprint `30ba6a6a7202c4d0d7bfdcb264cb9f08b16864dfb098169a0eca876b67a38a96`; candidate matched before and after testing.
+- PID 4964 ShadowCore screen was read first; ClientBench PID 7320 was not used.
+- R078 decision: APPROVED_WITH_LIMITS. Seven-generation bidirectional QUIC key-update wire coverage is green. `gate70.ps1` now enforces and prints the 14/20-core affinity mask inherited by cargo, rustc and tests.
+- Evidence: gate70 fmt 0; server-flight 1/0; wire 29/0/1; QUIC 39/0/6; release 1627/0/191; all exit 0.
+- Limits: cross-implementation HP, cross-implementation 0-RTT, Mach-O/PacketTunnel runtime and performance equivalence. All future compile/test runs must use the affinity gate.
