@@ -261,7 +261,10 @@ pub struct Quic {
     /// is recorded once for the consumer to turn into its named kill.
     send_err: Option<io::Error>,
     tx_scratch: Vec<u8>,
-    rx_scratch: Vec<u8>,
+    /// Inbound scratch — a `BytesMut` so each received datagram is handed to
+    /// `Endpoint::handle` as a `split_to` view (refcount bump, no memcpy);
+    /// `Vec<u8>` would force a `BytesMut::from` copy per packet.
+    rx_scratch: BytesMut,
     ep_scratch: Vec<u8>,
     /// Reusable obfs buffer — `unwrap`/`wrap` need a `Vec`, so one per-packet
     /// allocation is avoided by keeping the buffer between datagrams.
@@ -393,7 +396,7 @@ impl Quic {
             rx_count: 0,
             send_err: None,
             tx_scratch: Vec::with_capacity(16384),
-            rx_scratch: vec![0u8; RX_CAP],
+            rx_scratch: BytesMut::zeroed(RX_CAP),
             ep_scratch: Vec::with_capacity(16384),
             obfs_scratch: Vec::with_capacity(2048),
             #[cfg(test)]
@@ -464,7 +467,13 @@ impl Quic {
         let now = Instant::now();
         // Inbound datagrams.
         loop {
-            match self.sock.recv(&mut self.rx_scratch) {
+            // `split_to` drains scratch capacity; top it back up so the next
+            // `recv` always has a full datagram window. Realloc only once the
+            // backing block's tail is exhausted — amortized O(1).
+            if self.rx_scratch.len() < RX_CAP {
+                self.rx_scratch.resize(RX_CAP, 0);
+            }
+            match self.sock.recv(&mut self.rx_scratch[..]) {
                 Ok(0) => {}
                 Ok(n) => {
                     self.rx_count += 1;
@@ -473,9 +482,9 @@ impl Quic {
                         self.probe_rx += 1;
                     }
                     // `recvmsg` -> `read_pkt`: the scratch datagram is handed
-                    // to the endpoint in one owned copy (`BytesMut` is taken
-                    // by quinn) — no intermediate `Vec`. The obfs path needs
-                    // a mutable `Vec`, served by the reusable scratch.
+                    // to the endpoint as a `split_to` view — a refcount bump,
+                    // no memcpy. The obfs path needs a mutable `Vec`, served
+                    // by the reusable scratch (opt-in path keeps its copy).
                     let data = match self.obfs.as_mut() {
                         Some(obfs) => {
                             self.obfs_scratch.clear();
@@ -485,7 +494,7 @@ impl Quic {
                             }
                             BytesMut::from(&self.obfs_scratch[..])
                         }
-                        None => BytesMut::from(&self.rx_scratch[..n]),
+                        None => self.rx_scratch.split_to(n),
                     };
                     self.ep_scratch.clear();
                     match self.ep.handle(
