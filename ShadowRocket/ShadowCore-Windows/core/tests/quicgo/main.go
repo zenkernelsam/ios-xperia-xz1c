@@ -17,14 +17,18 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
 	"flag"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"time"
 
 	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 )
 
 const leafPEM = `-----BEGIN CERTIFICATE-----
@@ -203,6 +207,70 @@ func runClientDgram(addr, msg string) {
 	}
 }
 
+// dnsAnswer turns a wire-format DNS query into a minimal valid response:
+// same ID/question, QR|RD|RA, one A answer pointing at 93.184.216.34.
+func dnsAnswer(q []byte) []byte {
+	if len(q) < 12 {
+		return nil
+	}
+	i := 12
+	for i < len(q) && q[i] != 0 {
+		i += int(q[i]) + 1
+	}
+	i += 5 // root label + qtype + qclass
+	if i > len(q) {
+		return nil
+	}
+	resp := append([]byte{}, q[:i]...)
+	resp[2], resp[3] = 0x81, 0x80
+	binary.BigEndian.PutUint16(resp[6:8], 1)
+	return append(resp,
+		0xC0, 0x0C, // name: pointer to the question
+		0x00, 0x01, // A
+		0x00, 0x01, // IN
+		0x00, 0x00, 0x00, 0x3C, // TTL 60
+		0x00, 0x04, // rdlength
+		93, 184, 216, 34, // 93.184.216.34
+	)
+}
+
+// runH3Server serves a real HTTP/3 endpoint (quic-go's http3 package —
+// QPACK, control streams, uni streams, the works) answering every GET's
+// ?dns= parameter with a canned application/dns-message reply.
+func runH3Server(addr string) {
+	cert, err := tls.X509KeyPair([]byte(leafPEM), []byte(keyPEM))
+	if err != nil {
+		die("cert: %v", err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		q, _ := base64.RawURLEncoding.DecodeString(r.URL.Query().Get("dns"))
+		resp := dnsAnswer(q)
+		if resp == nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(resp)
+	})
+	uaddr, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		die("resolve: %v", err)
+	}
+	pc, err := net.ListenUDP("udp", uaddr)
+	if err != nil {
+		die("listen: %v", err)
+	}
+	srv := &http3.Server{
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
+		Handler:   mux,
+	}
+	fmt.Printf("READY %s\n", pc.LocalAddr().String())
+	if err := srv.Serve(pc); err != nil {
+		die("h3 serve: %v", err)
+	}
+}
+
 func echoStream(st *quic.Stream) {
 	_, _ = io.Copy(st, st)
 	st.Close()
@@ -245,7 +313,7 @@ func runServer(addr string) {
 }
 
 func main() {
-	mode := flag.String("mode", "", "client|server|client0rtt|clientbadalpn|clientdgram")
+	mode := flag.String("mode", "", "client|server|client0rtt|clientbadalpn|clientdgram|h3server")
 	addr := flag.String("addr", "", "host:port")
 	msg := flag.String("msg", "quicgo-ping", "payload to echo")
 	require0RTT := flag.Bool("require0rtt", true, "client0rtt: require Used0RTT=true (false = expect clean rejection)")
@@ -262,6 +330,8 @@ func main() {
 		runClientDgram(*addr, *msg)
 	case "server":
 		runServer(*addr)
+	case "h3server":
+		runH3Server(*addr)
 	case "client0rtt":
 		runClient0RTT(*addr, *msg, *require0RTT)
 	default:

@@ -1630,6 +1630,49 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             );
             t.join().expect("dgram echo server");
         }
+
+        // Arm H — true HTTP/3 *layer* interop: the production DoH3 path
+        // (`doq::Socket`, QPACK + uni control streams + DATA frames) runs
+        // a real `?dns=` GET against quic-go's http3.Server.
+        {
+            let mut server = Command::new(&peer_bin)
+                .args(["-mode", "h3server", "-addr", "127.0.0.1:0"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("h3 server spawn");
+            let mut line = String::new();
+            BufReader::new(server.stdout.take().unwrap())
+                .read_line(&mut line)
+                .expect("h3 READY");
+            let remote: SocketAddr = line
+                .trim()
+                .strip_prefix("READY ")
+                .expect("h3 READY line")
+                .parse()
+                .expect("h3 addr");
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(CertificateDer::from(pem_der(CA_PEM))).unwrap();
+            let desc = crate::dns_server::DnsServer::parse("h3://quic.test/dns-query")
+                .expect("h3 server desc");
+            let mut s = crate::doq::Socket::connect(
+                &desc,
+                remote,
+                Some(Arc::new(roots)),
+                Duration::from_secs(15),
+            )
+            .expect("doh3 connect");
+            let q = crate::dns::query(crate::dns::random_id(), "interop.test", 1).expect("query");
+            let resp = s.query(&q, Duration::from_secs(15)).expect("doh3 query");
+            let parsed = crate::dns::parse(&resp).expect("parse");
+            assert_eq!(
+                parsed.addresses(),
+                vec![std::net::Ipv4Addr::new(93, 184, 216, 34)],
+                "arm H answer differs"
+            );
+            let _ = server.kill();
+            let _ = server.wait();
+        }
     }
 
     /// `retarget` is `hopSocket`: the UDP socket is replaced (a new local
