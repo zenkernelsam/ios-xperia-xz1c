@@ -237,9 +237,13 @@ pub struct Quic {
     /// Remote-opened uni streams accepted but not yet claimed.
     uni: VecDeque<StreamId>,
     /// `StreamEvent::Readable` backlog — consumers drain with `take_readable`.
-    readable: VecDeque<StreamId>,
+    /// A HashSet, not a VecDeque: quinn re-fires Readable per inbound packet
+    /// until the app consumes the stream, so a queue variant grows ~1 entry
+    /// per packet on paths that never call `take_*` (hysteria/tuic) — an
+    /// unbounded per-packet leak. Dedup bounds it by live stream count.
+    readable: HashSet<StreamId>,
     /// `StreamEvent::Writable` backlog — flow-control/`Stopped` resume hints.
-    writable: VecDeque<StreamId>,
+    writable: HashSet<StreamId>,
     /// `Finished` — send side fully ACKed, in arrival order.
     finished: VecDeque<StreamId>,
     /// `Stopped` — peer sent STOP_SENDING on our send side.
@@ -262,6 +266,16 @@ pub struct Quic {
     /// Reusable obfs buffer — `unwrap`/`wrap` need a `Vec`, so one per-packet
     /// allocation is avoided by keeping the buffer between datagrams.
     obfs_scratch: Vec<u8>,
+    /// Hotspot accounting for the W4 upload-burn investigation: pumps run,
+    /// wire datagrams in/out, writes that hit flow control.
+    #[cfg(test)]
+    pub probe_pumps: u64,
+    #[cfg(test)]
+    pub probe_rx: u64,
+    #[cfg(test)]
+    pub probe_tx: u64,
+    #[cfg(test)]
+    pub probe_blocked: u64,
 }
 
 impl Quic {
@@ -370,8 +384,8 @@ impl Quic {
             send_done: HashSet::new(),
             closed_recv: HashSet::new(),
             uni: VecDeque::new(),
-            readable: VecDeque::new(),
-            writable: VecDeque::new(),
+            readable: HashSet::new(),
+            writable: HashSet::new(),
             finished: VecDeque::new(),
             stopped: VecDeque::new(),
             dgrams: VecDeque::new(),
@@ -382,6 +396,14 @@ impl Quic {
             rx_scratch: vec![0u8; RX_CAP],
             ep_scratch: Vec::with_capacity(16384),
             obfs_scratch: Vec::with_capacity(2048),
+            #[cfg(test)]
+            probe_pumps: 0,
+            #[cfg(test)]
+            probe_rx: 0,
+            #[cfg(test)]
+            probe_tx: 0,
+            #[cfg(test)]
+            probe_blocked: 0,
         };
         // Emit the Initial packet.
         q.flush_tx();
@@ -391,6 +413,12 @@ impl Quic {
     /// The descriptor a poll loop watches.
     pub fn poll_socket(&self) -> Option<crate::poller::Socket> {
         Some(crate::poller::socket(&self.sock))
+    }
+
+    /// A remote uni stream is waiting for `accept_uni` — lets housekeeping
+    /// run only when classification work exists.
+    pub fn uni_pending(&self) -> bool {
+        !self.uni.is_empty()
     }
 
     /// True while outbound data waits for flow control or ACK — the caller
@@ -424,6 +452,10 @@ impl Quic {
     /// One pump cycle: socket -> endpoint -> connection -> events -> timers ->
     /// transmits. Called under the session lock by every read/write/send/recv.
     pub fn pump(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            self.probe_pumps += 1;
+        }
         if self.lost.is_some() {
             // Keep draining transmits so a queued CONNECTION_CLOSE still leaves.
             self.flush_tx();
@@ -436,6 +468,10 @@ impl Quic {
                 Ok(0) => {}
                 Ok(n) => {
                     self.rx_count += 1;
+                    #[cfg(test)]
+                    {
+                        self.probe_rx += 1;
+                    }
                     // `recvmsg` -> `read_pkt`: the scratch datagram is handed
                     // to the endpoint in one owned copy (`BytesMut` is taken
                     // by quinn) — no intermediate `Vec`. The obfs path needs
@@ -525,8 +561,12 @@ impl Quic {
                             self.uni.push_back(id);
                         }
                     }
-                    StreamEvent::Readable { id } => self.readable.push_back(id),
-                    StreamEvent::Writable { id } => self.writable.push_back(id),
+                    StreamEvent::Readable { id } => {
+                        self.readable.insert(id);
+                    }
+                    StreamEvent::Writable { id } => {
+                        self.writable.insert(id);
+                    }
                     StreamEvent::Available { .. } => {}
                 },
                 Event::DatagramReceived => {
@@ -574,6 +614,10 @@ impl Quic {
         self.tx_scratch.clear();
         self.pending_tx = false;
         while let Some(t) = self.conn.poll_transmit(now, 1, &mut self.tx_scratch) {
+            #[cfg(test)]
+            {
+                self.probe_tx += 1;
+            }
             // Move the scratch out, send it as a slice, put it back — a
             // transmit reaches `sendmsg` without a per-packet `Vec` copy.
             let buf = std::mem::take(&mut self.tx_scratch);
@@ -721,12 +765,16 @@ impl Quic {
 
     /// Streams the engine flagged readable since the last drain.
     pub fn take_readable(&mut self) -> Option<StreamId> {
-        self.readable.pop_front()
+        let id = self.readable.iter().next().copied()?;
+        self.readable.remove(&id);
+        Some(id)
     }
 
     /// Streams whose write side may have unblocked (window bump / stop).
     pub fn take_writable(&mut self) -> Option<StreamId> {
-        self.writable.pop_front()
+        let id = self.writable.iter().next().copied()?;
+        self.writable.remove(&id);
+        Some(id)
     }
 
     /// Send sides fully ACKed (`StreamEvent::Finished`), in order.
@@ -782,10 +830,16 @@ impl Quic {
                 self.flush_tx();
                 Ok(n)
             }
-            Err(qp::WriteError::Blocked) => Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "quic stream blocked",
-            )),
+            Err(qp::WriteError::Blocked) => {
+                #[cfg(test)]
+                {
+                    self.probe_blocked += 1;
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "quic stream blocked",
+                ))
+            }
             Err(e) => Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 format!("quic stream write: {e}"),
@@ -1525,6 +1579,10 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             "PROBE up={sent}B echoed={echoed}B stalls={stalls} wall={wall:.2}s mbps={:.1} cpu={cpu:.2}s cpu_per_gib={:.1}",
             sent as f64 * 8.0 / wall / 1e6,
             cpu / gib,
+        );
+        eprintln!(
+            "PROBE-COUNTERS pumps={} rx={} tx={} blocked={}",
+            q.probe_pumps, q.probe_rx, q.probe_tx, q.probe_blocked
         );
         drop(q);
         assert!(sent >= target, "upload stalled at {sent}B");

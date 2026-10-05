@@ -912,6 +912,31 @@ impl Session {
             });
             return Ok(());
         }
+        // Drain every stream-event queue — nothing else in this session
+        // consumes them, so without this they grow per inbound packet
+        // (bounded only by the HashSet dedup). Then gate the whole H3
+        // sweep on "housekeeping work exists": during a paced upload the
+        // pump runs per flow-control wake and the events belong to the
+        // proxy bidi stream, not control/QPACK/auth — the sweep's ~10
+        // empty stream_reads per cycle were the dominant ~700 CPU-s/GiB
+        // in the hy2/up bench cell. `fresh_uni` pending keeps the sweep
+        // armed until the type byte lands.
+        let mut work = self.q.uni_pending() || !self.fresh_uni.is_empty();
+        while let Some(id) = self.q.take_readable() {
+            if self.fresh_uni.contains(&id)
+                || self.uni_role.contains_key(&id)
+                || self.auth_stream == Some(id)
+                || self.ctrl_stream == Some(id)
+            {
+                work = true;
+            }
+        }
+        while self.q.take_writable().is_some() {}
+        while self.q.take_finished().is_some() {}
+        while self.q.take_stopped().is_some() {}
+        if !work {
+            return Ok(());
+        }
         // Classify freshly accepted remote uni streams by their type byte.
         while let Some(id) = self.q.accept_uni() {
             self.fresh_uni.push(id);

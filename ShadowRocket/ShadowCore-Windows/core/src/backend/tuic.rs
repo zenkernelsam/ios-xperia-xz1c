@@ -527,6 +527,23 @@ impl Session {
                 udp.feed(&d);
             }
         }
+        // Drain every stream-event queue (this session consumes none of them)
+        // and gate the uni-stream sweep on actual work: during a paced
+        // proxy upload the pump runs per flow-control wake and the sweep's
+        // per-stream `stream_read` WouldBlock probes are pure cost — same
+        // fix as the hysteria pump's housekeeping gate.
+        let mut work = self.q.uni_pending();
+        while let Some(id) = self.q.take_readable() {
+            if self.uni_streams.contains(&id) {
+                work = true;
+            }
+        }
+        while self.q.take_writable().is_some() {}
+        while self.q.take_finished().is_some() {}
+        while self.q.take_stopped().is_some() {}
+        if !work {
+            return Ok(());
+        }
         // Remote uni streams (stream-mode Packet commands): accept then drain.
         while let Some(id) = self.q.accept_uni() {
             self.uni_streams.push(id);
