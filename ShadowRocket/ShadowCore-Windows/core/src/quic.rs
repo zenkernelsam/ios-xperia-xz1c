@@ -1220,13 +1220,14 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     /// bidirectional stream byte back, and finish the stream on peer FIN.
     /// `early` advertises `max_early_data_size` so a resuming peer's 0-RTT
     /// streams are accepted; `expected_conns` bounds how many connections
-    /// the loop serves before the deadline guard ends it.
+    /// the loop serves before the deadline guard ends it; `retry` answers
+    /// each unvalidated Initial with a Retry packet instead of accepting.
     /// Exits when the socket stops or the 30s guard fires.
     fn echo_server(sock: UdpSocket) {
-        echo_server_opts(sock, false, 1);
+        echo_server_opts(sock, false, 1, false);
     }
 
-    fn echo_server_opts(sock: UdpSocket, early: bool, expected_conns: usize) {
+    fn echo_server_opts(sock: UdpSocket, early: bool, expected_conns: usize, retry: bool) {
         let mut tls = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(
@@ -1269,6 +1270,12 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     match ev {
                         Some(DatagramEvent::NewConnection(incoming)) => {
                             out.clear();
+                            if retry && !incoming.remote_address_validated() {
+                                if let Ok(t) = ep.retry(incoming, &mut out) {
+                                    let _ = sock.send_to(&out[..t.size], t.destination);
+                                }
+                                continue;
+                            }
                             match ep.accept(incoming, now, &mut out, None) {
                                 Ok(new) => {
                                     served += 1;
@@ -1513,7 +1520,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         {
             let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
             let remote = srv.local_addr().unwrap();
-            let t = std::thread::spawn(move || echo_server_opts(srv, true, 2));
+            let t = std::thread::spawn(move || echo_server_opts(srv, true, 2, false));
             let addr = remote.to_string();
             let out = peer(&["-mode", "client0rtt", "-addr", &addr, "-msg", "0rtt-marker"]);
             let so = String::from_utf8_lossy(&out.stdout);
@@ -1532,7 +1539,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         {
             let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
             let remote = srv.local_addr().unwrap();
-            let t = std::thread::spawn(move || echo_server_opts(srv, false, 2));
+            let t = std::thread::spawn(move || echo_server_opts(srv, false, 2, false));
             let addr = remote.to_string();
             let out = peer(&[
                 "-mode",
@@ -1552,6 +1559,25 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 "arm D peer failed: {so} {se}"
             );
             t.join().expect("rejecting echo server");
+        }
+
+        // Arm E — cross-implementation Retry: the endpoint answers the
+        // tokenless Initial with a Retry packet; quic-go must verify the
+        // integrity tag, resend its Initial with the token (and the
+        // server's chosen SCID), then complete the handshake and echo.
+        {
+            let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let remote = srv.local_addr().unwrap();
+            let t = std::thread::spawn(move || echo_server_opts(srv, false, 1, true));
+            let addr = remote.to_string();
+            let out = peer(&["-mode", "client", "-addr", &addr, "-msg", "retry-ping"]);
+            let so = String::from_utf8_lossy(&out.stdout);
+            let se = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() && so.contains("CLIENT_OK"),
+                "arm E peer failed: {so} {se}"
+            );
+            t.join().expect("retry echo server");
         }
     }
 
