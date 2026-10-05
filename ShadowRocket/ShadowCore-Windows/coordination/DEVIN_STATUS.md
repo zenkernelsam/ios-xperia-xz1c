@@ -5,7 +5,8 @@
 R080 评审结论 CHANGES_REQUESTED:release 门在该审计环境不可复现全绿
 (quicgo_interop arm D 一次 peer dial 超时 + 若干 inbound timing 测试跨
 run 漂移)。本轮按"保留候选 + host 稳定后同 70% 门重跑 + 逐个隔离失败"
-执行,并顺带修复了排障中发现的两个真实热点(commit `16fa6a6a`):
+执行,并顺带修复了排障中发现的三个真实热点(commits `16fa6a6a`
++ `074be204`):
 
 - **`Quic` 流事件队列无界泄漏修复** —— `readable`/`writable` 原先是
   `VecDeque`,quinn 对尚未被应用消费的流**每收一包就重发一次**
@@ -20,12 +21,23 @@ run 漂移)。本轮按"保留候选 + host 稳定后同 70% 门重跑 + 逐个�
   无界增长),仅当 housekeeping 流(`fresh_uni`/`uni_role`/auth/ctrl)
   出现 readable 事件或 `uni_pending` 时才跑 sweep;`fresh_uni` 待分类
   期间保持 armed。TUIC 同型(uni_streams + Packet 命令)。
+- **入向 datagram 零拷贝**(`074be204`)—— `rx_scratch` 由 `Vec<u8>`
+  改 `BytesMut`,`Endpoint::handle`(按值收 BytesMut)改收
+  `split_to` 视图:引用计数 bump 替代每包 memcpy;`split_to` 耗尽
+  scratch 尾部才在循环顶 `resize` 补齐,realloc 摊销 O(1)。obfs
+  路径(salamander/wechat 需可变 Vec)保留一次复制,为主路径
+  外选件。
 - **实测**(同 harness、同 gate、`128MiB`、`sing-box` peer):
-  `hy2-quic/up/c8` CPU **765.1 → 350.9 s/GiB(−54%)**,peak RSS
-  155,436 → 138,464 KiB;median 42.8MB/s / p95 55.0(基线 48.8 ——
-  吞吐基本持平,收益全在 CPU)。`hy2-quic/dn/c8` 23.6 s/GiB 持平。
-  工件 `core/artifacts/w4-b0/b0-<ts>-<pid>.jsonl|csv`,56 runs 8 cells
-  parity true,BENCH_GATE_EXIT=0。
+  `hy2-quic/up/c8` CPU **765.1 → 350.9 s/GiB(−54%)**(`16fa6a6a`
+  树),peak RSS 155,436 → 138,464 KiB;median 42.8MB/s / p95 55.0
+  (基线 48.8 —— 吞吐基本持平,收益全在 CPU)。`hy2-quic/dn/c8`
+  23.6 s/GiB 持平。含 `074be204` 的两次复跑为 589.1 / 358.1 s/GiB —
+  — 该 cell 授予 cadence 方差大(runs 31–63MB/s),诚实区间记
+  **351–589 vs 765 基线(≈2× 中位改善)**。
+  工件 `core/artifacts/w4-b0/b0-<ts>-<pid>.jsonl|csv`;`074be204` 树上
+  五个矩阵(socks5/http/ss/competitor/tls-quic)全部重跑,280 runs /
+  44 cells,头指纹全部 `1c015097…`(= 候选树),parity true,
+  各 GATE_EXIT=0。
 - **R080 要求的复跑结果**:第一次 release 全套 **1628/1/192
   GATE_EXIT=101**,唯一失败 `xhttp3::tests::live_packet_up_get_and_post`
   (peer msg 等待超时)—— 隔离复跑 **1/0,0.01s,GATE_EXIT=0** 确认
@@ -49,19 +61,25 @@ cargo test --bin shadowcore quic        # 41/0/7,587.48s,GATE_EXIT=0
 cargo fmt -- --check                    # FMT_EXIT=0
 cargo test --release --bin shadowcore bench::tests::b0_loopback_tls_quic_matrix -- --ignored
     # 1/0,150.22s,GATE_EXIT=0;hy2 up/c8: 765→351 CPU-s/GiB
+artifacts\_bench_all_gate.ps1(五个矩阵串行)
+    # socks5 6.42s / http 7.77s / ss 24.41s / competitor 47.29s / tls-quic 150.22s
+    # 每矩阵 1/0 + parity true,各 GATE_EXIT=0,指纹全绑 1c015097
+cargo test --release --bin shadowcore bench::tests::b0_loopback_tls_quic_matrix -- --ignored
+    # 二次(含零拷贝):hy2 up/c8 358.1 CPU-s/GiB,GATE_EXIT=0
 cargo test --release --bin shadowcore   # run1: 1628/1/192(xhttp3 flake)
 cargo test --release --bin shadowcore xhttp3::tests::live_packet_up_get_and_post
     # 隔离 1/0,0.01s,GATE_EXIT=0
 cargo test --release --bin shadowcore   # run2: 1629/0/192,98.99s,GATE_EXIT=0
+cargo test --release --bin shadowcore   # run3 @074be204: 1629/0/192,79.54s,GATE_EXIT=0
 ```
 
-边界保留:Mach-O/性能等价 UNVERIFIED;up/c8 剩余 ~351 s/GiB 为
+边界保留:Mach-O/性能等价 UNVERIFIED;up/c8 剩余 ~351–589 s/GiB 为
 peer 授予 cadence 绑定的每包 pump 成本(协议本性),非回归。
 
 status: READY_FOR_REVIEW
 iteration: W4-001
-candidate_head: 16fa6a6a53ff74338b63712183fe6a39acabb29a
-candidate_fingerprint: a1654f2c866c65ea3052aa125d7f719840ac8d25696397f3686807aeb965539e
+candidate_head: 074be2049cb65a3d8db5c1ab8746fbb7ca4e152e
+candidate_fingerprint: 1c015097ef7dc0da5c0d65bb24ff0861ff20dd83c19a5e82c0499639a80d7166
 feedback_seen: R080
 updated_at: 2026-10-06
 
