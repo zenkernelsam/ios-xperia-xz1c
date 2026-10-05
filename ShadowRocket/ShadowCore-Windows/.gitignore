@@ -3,6 +3,8 @@
 /shadowcore.exe
 *.test
 *.out
+/core/tests/quicgo/quicgo-peer
+/core/tests/quicgo/quicgo-peer.exe
 
 # local
 config.json

@@ -1,0 +1,206 @@
+// quic-go interop peer for the shadowcore QUIC suite — a fully
+// independent QUIC/TLS stack (quic-go + Go crypto/tls) driven by the
+// Rust tests to prove cross-implementation wire interop. Modes:
+//
+//	client     — dial ADDR, open a stream, echo-check MSG round-trip
+//	server     — listen on ADDR, echo every accepted stream until close
+//	client0rtt — two dials: the first warms the session cache, the second
+//	             sends MSG before handshake completion (0-RTT) and reports
+//	             ConnectionState.Used0RTT
+//
+// The PEM bundle below is the SAME test CA/leaf/key the Rust suite pins
+// (LEAF_PEM/CA_PEM/KEY_PEM in src/quic.rs) so both directions can
+// authenticate like production.
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"time"
+
+	"github.com/quic-go/quic-go"
+)
+
+const leafPEM = `-----BEGIN CERTIFICATE-----
+MIIBazCCARGgAwIBAgIBAjAKBggqhkjOPQQDAjAdMRswGQYDVQQDExJzaGFkb3dj
+b3JlLXRlc3QtY2EwHhcNMjQwMTAxMDAwMDAwWhcNNDAwMTAxMDAwMDAwWjAUMRIw
+EAYDVQQDEwlxdWljLnRlc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATtuNXD
+I9HclEevXh6WsnhZKHPOobl+hNcL3G5tuI1sxbZJJa56F6O2OB52B0WCfXENn0Y4
+bbEE3DYKWlVCbttIo0swSTAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYB
+BQUHAwEwDAYDVR0TAQH/BAIwADAUBgNVHREEDTALgglxdWljLnRlc3QwCgYIKoZI
+zj0EAwIDSAAwRQIhAJB+f50gWFR3bKtEPu8e0hQeVW62EsgeeDg6HamW1tL9AiBb
+uy2VGL2qDsnNBOF9Jd9j1gb+nR/sdHgCQtkHxOZMmg==
+-----END CERTIFICATE-----`
+
+const keyPEM = `-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEICKxf3mlPVeZYBbxwe/CKAOITxtXtp7jXxZrmwM1vsr4oAoGCCqGSM49
+AwEHoUQDQgAE7bjVwyPR3JRHr14elrJ4WShzzqG5foTXC9xubbiNbMW2SSWuehej
+tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
+-----END EC PRIVATE KEY-----`
+
+func die(format string, a ...any) {
+	fmt.Fprintf(os.Stderr, "peer: "+format+"\n", a...)
+	os.Exit(2)
+}
+
+// roundTrip opens one bidirectional stream, writes msg, closes the write
+// side and verifies the echo comes back byte-identical.
+func roundTrip(conn *quic.Conn, msg string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	st, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		return fmt.Errorf("open stream: %w", err)
+	}
+	if _, err := st.Write([]byte(msg)); err != nil {
+		return fmt.Errorf("write: %w", err)
+	}
+	st.Close()
+	got, err := io.ReadAll(st)
+	if err != nil {
+		return fmt.Errorf("read echo: %w", err)
+	}
+	if string(got) != msg {
+		return fmt.Errorf("echo mismatch: %q != %q", got, msg)
+	}
+	return nil
+}
+
+func clientTLS() *tls.Config {
+	return &tls.Config{
+		InsecureSkipVerify: true,
+		ServerName:         "quic.test",
+		NextProtos:         []string{"hq-29"},
+	}
+}
+
+func runClient(addr, msg string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	conn, err := quic.DialAddr(ctx, addr, clientTLS(), nil)
+	if err != nil {
+		die("dial: %v", err)
+	}
+	defer conn.CloseWithError(0, "done")
+	if err := roundTrip(conn, msg); err != nil {
+		die("%v", err)
+	}
+	fmt.Println("CLIENT_OK")
+}
+
+func runClient0RTT(addr, msg string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	conf := clientTLS()
+	conf.ClientSessionCache = tls.NewLRUClientSessionCache(4)
+
+	// Connection 1: full handshake, echo round-trip proves the link; the
+	// session ticket the server pushes afterward lands in the cache.
+	c1, err := quic.DialAddr(ctx, addr, conf, nil)
+	if err != nil {
+		die("dial-1: %v", err)
+	}
+	if err := roundTrip(c1, "warm"); err != nil {
+		die("warm: %v", err)
+	}
+	time.Sleep(400 * time.Millisecond) // let the ticket frame arrive
+	if err := c1.CloseWithError(0, "done"); err != nil {
+		die("close-1: %v", err)
+	}
+
+	// Connection 2: DialAddrEarly + a stream write before
+	// HandshakeComplete — the bytes ride the first flight as 0-RTT.
+	c2, err := quic.DialAddrEarly(ctx, addr, conf, nil)
+	if err != nil {
+		die("dial-2: %v", err)
+	}
+	defer c2.CloseWithError(0, "done")
+	st, err := c2.OpenStreamSync(ctx)
+	if err != nil {
+		die("open 0rtt stream: %v", err)
+	}
+	if _, err := st.Write([]byte(msg)); err != nil {
+		die("0rtt write: %v", err)
+	}
+	st.Close()
+	select {
+	case <-c2.HandshakeComplete():
+	case <-ctx.Done():
+		die("handshake timeout")
+	}
+	used := c2.ConnectionState().Used0RTT
+	got, err := io.ReadAll(st)
+	if err != nil {
+		die("0rtt echo: %v", err)
+	}
+	fmt.Printf("USED0RTT=%v ECHO_OK=%v\n", used, string(got) == msg)
+	if !used || string(got) != msg {
+		os.Exit(3)
+	}
+}
+
+func echoStream(st *quic.Stream) {
+	_, _ = io.Copy(st, st)
+	st.Close()
+}
+
+func runServer(addr string) {
+	cert, err := tls.X509KeyPair([]byte(leafPEM), []byte(keyPEM))
+	if err != nil {
+		die("cert: %v", err)
+	}
+	tlsConf := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"hq-29"},
+	}
+	ln, err := quic.ListenAddr(addr, tlsConf, &quic.Config{Allow0RTT: true})
+	if err != nil {
+		die("listen: %v", err)
+	}
+	defer ln.Close()
+	fmt.Printf("READY %s\n", ln.Addr().String())
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	for {
+		conn, err := ln.Accept(ctx)
+		if err != nil {
+			fmt.Println("SERVER_DONE")
+			return
+		}
+		go func() {
+			for {
+				st, err := conn.AcceptStream(ctx)
+				if err != nil {
+					conn.CloseWithError(0, "done")
+					return
+				}
+				go echoStream(st)
+			}
+		}()
+	}
+}
+
+func main() {
+	mode := flag.String("mode", "", "client|server|client0rtt")
+	addr := flag.String("addr", "", "host:port")
+	msg := flag.String("msg", "quicgo-ping", "payload to echo")
+	flag.Parse()
+	if _, _, err := net.SplitHostPort(*addr); err != nil {
+		die("bad addr %q: %v", *addr, err)
+	}
+	switch *mode {
+	case "client":
+		runClient(*addr, *msg)
+	case "server":
+		runServer(*addr)
+	case "client0rtt":
+		runClient0RTT(*addr, *msg)
+	default:
+		die("unknown mode %q", *mode)
+	}
+}

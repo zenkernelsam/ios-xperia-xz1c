@@ -1216,10 +1216,17 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         crate::ssr::base64_decode(&body).expect("pem body")
     }
 
-    /// The server half of the loopback: accept one connection, echo every
+    /// The server half of the loopback: accept connections, echo every
     /// bidirectional stream byte back, and finish the stream on peer FIN.
+    /// `early` advertises `max_early_data_size` so a resuming peer's 0-RTT
+    /// streams are accepted; `expected_conns` bounds how many connections
+    /// the loop serves before the deadline guard ends it.
     /// Exits when the socket stops or the 30s guard fires.
     fn echo_server(sock: UdpSocket) {
+        echo_server_opts(sock, false, 1);
+    }
+
+    fn echo_server_opts(sock: UdpSocket, early: bool, expected_conns: usize) {
         let mut tls = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(
@@ -1231,6 +1238,9 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             )
             .expect("server tls");
         tls.alpn_protocols = vec![b"hq-29".to_vec(), b"h2".to_vec()];
+        if early {
+            tls.max_early_data_size = u32::MAX;
+        }
         let qtls = qp::crypto::rustls::QuicServerConfig::try_from(tls).expect("quic tls");
         let mut scfg = qp::ServerConfig::with_crypto(Arc::new(qtls));
         scfg.transport_config(transport_config(5, ""));
@@ -1243,6 +1253,8 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         sock.set_nonblocking(true).unwrap();
         let local = sock.local_addr().unwrap().ip();
         let mut conn: Option<(ConnectionHandle, Connection)> = None;
+        let mut served = 0usize;
+        let mut drained = false;
         let mut rx = vec![0u8; RX_CAP];
         let mut out = Vec::with_capacity(16384);
         let mut tx = Vec::with_capacity(16384);
@@ -1253,21 +1265,31 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 Ok((n, src)) => {
                     let data = BytesMut::from(&rx[..n]);
                     out.clear();
-                    match ep.handle(now, src, Some(local), None, data, &mut out) {
+                    let ev = ep.handle(now, src, Some(local), None, data, &mut out);
+                    match ev {
                         Some(DatagramEvent::NewConnection(incoming)) => {
                             out.clear();
                             match ep.accept(incoming, now, &mut out, None) {
-                                Ok(new) => conn = Some(new),
+                                Ok(new) => {
+                                    served += 1;
+                                    eprintln!("srv: accepted conn #{served}");
+                                    conn = Some(new);
+                                }
                                 Err(e) => {
+                                    eprintln!("srv: accept err {e:?}");
                                     if let Some(t) = e.response {
                                         let _ = sock.send_to(&out[..t.size], t.destination);
                                     }
                                 }
                             }
                         }
-                        Some(DatagramEvent::ConnectionEvent(_, ev)) => {
-                            if let Some((_, c)) = conn.as_mut() {
-                                c.handle_event(ev);
+                        Some(DatagramEvent::ConnectionEvent(h, ev)) => {
+                            // Late packets from a superseded connection must
+                            // not be fed into the live one.
+                            if let Some((ch, c)) = conn.as_mut() {
+                                if *ch == h {
+                                    c.handle_event(ev);
+                                }
                             }
                         }
                         Some(DatagramEvent::Response(t)) => {
@@ -1276,7 +1298,12 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                         None => {}
                     }
                 }
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                // Windows reports ICMP port-unreachable from a prior send_to
+                // as WSAECONNRESET on the next recv — a peer closing its
+                // socket mid-drain must not kill the accept loop.
+                Err(ref e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::ConnectionReset => {}
                 Err(_) => break,
             }
             if let Some((h, c)) = conn.as_mut() {
@@ -1325,14 +1352,20 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     }
                 }
                 while c.poll().is_some() {}
-                // The peer's CONNECTION_CLOSE drains -> done, no 30s wait.
-                if c.is_drained() {
-                    return;
-                }
+                // The peer's CONNECTION_CLOSE drains -> done once every
+                // expected connection has been served, else keep accepting.
+                drained = c.is_drained();
                 tx.clear();
                 while let Some(t) = c.poll_transmit(now, 1, &mut tx) {
                     let _ = sock.send_to(&tx[..t.size], t.destination);
                     tx.clear();
+                }
+            }
+            if drained {
+                conn = None;
+                drained = false;
+                if served >= expected_conns {
+                    return;
                 }
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -1365,6 +1398,132 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut tail = Vec::new();
         let _ = s.read_to_end(&mut tail);
         t.join().expect("server");
+    }
+
+    /// Cross-implementation QUIC interop: a quic-go peer subprocess —
+    /// an entirely independent QUIC + Go TLS stack — against production
+    /// paths both ways: its client against `echo_server`, our `QuicStream`
+    /// client against its echo server, and a two-connection 0-RTT arm that
+    /// must report `Used0RTT` on the resumed connection. Skips with a note
+    /// when the `go` toolchain or peer source is absent: interop is
+    /// environment-dependent by nature.
+    #[test]
+    fn quicgo_interop() {
+        use std::io::{BufRead, BufReader};
+        use std::path::PathBuf;
+        use std::process::{Command, Stdio};
+
+        let peer_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/quicgo");
+        let peer_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(if cfg!(windows) {
+                "quicgo-peer.exe"
+            } else {
+                "quicgo-peer"
+            });
+        if !peer_dir.join("main.go").exists() {
+            eprintln!("quicgo interop: peer source missing, skipping");
+            return;
+        }
+        if !Command::new("go")
+            .arg("version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            eprintln!("quicgo interop: `go` toolchain absent, skipping");
+            return;
+        }
+        let st = Command::new("go")
+            .arg("build")
+            .arg("-o")
+            .arg(&peer_bin)
+            .arg(".")
+            .current_dir(&peer_dir)
+            .status()
+            .expect("go build");
+        assert!(st.success(), "quic-go peer build failed");
+        let peer = |args: &[&str]| -> std::process::Output {
+            Command::new(&peer_bin)
+                .args(args)
+                .output()
+                .expect("peer spawn")
+        };
+
+        // Arm A — quic-go client → production rustls/quinn echo server.
+        {
+            let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let remote = srv.local_addr().unwrap();
+            let t = std::thread::spawn(move || echo_server(srv));
+            let addr = remote.to_string();
+            let out = peer(&["-mode", "client", "-addr", &addr, "-msg", "quicgo-ping"]);
+            let so = String::from_utf8_lossy(&out.stdout);
+            let se = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() && so.contains("CLIENT_OK"),
+                "arm A peer failed: {so} {se}"
+            );
+            t.join().expect("echo server");
+        }
+
+        // Arm B — production `QuicStream` client → quic-go echo server.
+        {
+            let mut server = Command::new(&peer_bin)
+                .args(["-mode", "server", "-addr", "127.0.0.1:0"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("go server spawn");
+            let mut line = String::new();
+            BufReader::new(server.stdout.take().unwrap())
+                .read_line(&mut line)
+                .expect("server READY");
+            let remote: SocketAddr = line
+                .trim()
+                .strip_prefix("READY ")
+                .expect("server READY line")
+                .parse()
+                .expect("server addr");
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(CertificateDer::from(pem_der(CA_PEM))).unwrap();
+            let mut cfg = rustls::ClientConfig::builder()
+                .with_root_certificates(Arc::new(roots))
+                .with_no_client_auth();
+            cfg.alpn_protocols = vec![b"hq-29".to_vec()];
+            let mut s =
+                QuicStream::new(remote, "quic.test", Arc::new(cfg), transport_config(5, ""))
+                    .expect("connect");
+            s.write_all(b"rust-to-go").expect("write");
+            let mut got = [0u8; 10];
+            s.read_exact(&mut got).expect("echo");
+            assert_eq!(&got, b"rust-to-go", "arm B echo differs");
+            s.shutdown_write().expect("fin");
+            let mut tail = Vec::new();
+            let _ = s.read_to_end(&mut tail);
+            let _ = server.kill();
+            let _ = server.wait();
+        }
+
+        // Arm C — quic-go client 0-RTT → rustls/quinn server advertising
+        // max_early_data_size: conn-1 warms the Go session cache, conn-2's
+        // marker rides the resumed connection's first flight; the peer
+        // itself reports `Used0RTT` from its own TLS state.
+        {
+            let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let remote = srv.local_addr().unwrap();
+            let t = std::thread::spawn(move || echo_server_opts(srv, true, 2));
+            let addr = remote.to_string();
+            let out = peer(&["-mode", "client0rtt", "-addr", &addr, "-msg", "0rtt-marker"]);
+            let so = String::from_utf8_lossy(&out.stdout);
+            let se = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() && so.contains("USED0RTT=true") && so.contains("ECHO_OK=true"),
+                "arm C peer failed: {so} {se}"
+            );
+            t.join().expect("0rtt echo server");
+        }
     }
 
     /// `retarget` is `hopSocket`: the UDP socket is replaced (a new local
