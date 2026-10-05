@@ -1,5 +1,55 @@
 # Devin 交付状态
 
+## R075 — 精确 key-discard 边界:定时器死线驱动的 gen-1 探针括号
+
+R075 批准 R073 的六代链 + 截断包号修复(候选 `8839dfd9`)。
+本轮关闭其"exact PTO boundary beyond the exercised arm"保留
+(commit `b6713fb1`,+120/-3):
+
+- **机制** —— 扣留 8 个 gen-1 client 包为边界探针;`cli_g2`
+  上线(key-discard 定时器 = 到达时刻 + 3×PTO 已武装)后:
+  探针 0(sentinel)当拍投递 —— `prev_crypto` 必活 → 必须
+  被 ACK;此后每个探针在 `sconn.poll_timeout()` 报告的**真实
+  定时器死线**逐一投递(无待触发定时器时 25ms 阶梯兜底,
+  800ms 后全部立即投递,绝不让 10s idle 饿死臂)。
+- **括号判定** —— 循环外用真实 `srv_acks` 逐探针分类:
+  `probe_acked[0]==true`(sentinel 经 prev_crypto 入 pn 空间);
+  首个未 ACK 探针 `drop_i` 即边界:丢弃时刻 ∈
+  (`bd_times[drop_i-1]`, `bd_times[drop_i]`];`drop_i` 之后
+  全部单调不 ACK(gen-1 密钥已销);`bd_times[drop_i]-t0`
+  ∈ (0, 1s) —— 与 exp 臂的 500ms 粗采样不同,这是
+  **deadline-driven 的逐定时器括号**,粒度 = 相邻两个真实
+  定时器死线。
+- **排序保护** —— `held_exp` 投递改为等探针排空
+  (`bd_idx >= bd.len()`):gen-3 翻转会把探针重归类为
+  代距丢弃,污染括号。stage-2 门禁加 `bd.len() >= 8`,
+  ping 诱发覆盖探针收集期。
+
+**命令与真实退出码**(全部经 gate70 限载:jobs=14/20、
+BelowNormal、test-threads 14):
+
+```
+cargo test wire_server_flight    # 1 passed; 0 failed — GATE_EXIT=0(757.87s)
+cargo test wire_                 # 29 passed; 0 failed; 1 ignored — GATE_EXIT=0(568.22s)
+cargo test quic                  # 39 passed; 0 failed; 6 ignored — GATE_EXIT=0(459.35s)
+cargo fmt -- --check             # FMT_EXIT=0(fmt 应用后净)
+cargo test --release --bin shadowcore
+    # 1624 passed; 2 failed; 191 ignored — GATE_EXIT=101(48.50s 运行)
+    # 失败:snell_mux_concurrent_dials(并发 timing,R069 已知 flake)
+    #       an_unresolvable_proxy_policy_dials_direct(handshake 超时)
+    # 隔离复跑:各 1/0(0.01s / 0.02s),GATE_EXIT=0 — 与本包无关
+```
+
+边界保留:≥7 代未覆盖;跨实现 HP 语义;跨进程 ticket
+持久化;跨实现 0-RTT 互操作;Mach-O/性能等价 UNVERIFIED。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: b6713fb12ba2d386cf2985acaf114eaa7474390e
+candidate_fingerprint: a1a2ace9849053fc78c84422c0ed36fe9126813a784cee09c7d8aad278c21501
+feedback_seen: R075
+updated_at: 2026-10-05
+
 ## R073 — 六代更新链 + 截断包号重建修复 + IDA 保真边界
 
 R073 批准 R071 的 gen-5 + 定时器臂(候选 `0a8a6ba7`,取代
@@ -48,13 +98,6 @@ cargo test --release --bin shadowcore
 边界保留:≥7 代未覆盖;跨实现 HP 语义;跨进程 ticket
 持久化;跨实现 0-RTT 互操作;Mach-O/性能等价 UNVERIFIED
 (IDA 行为证据已开始,性能维度未启动)。
-
-status: READY_FOR_REVIEW
-iteration: W4-001
-candidate_head: 8839dfd9023ab381153f6a803495c968ad2ce3ac
-candidate_fingerprint: 65c297882726e9d711881349d0f75e5f136f497cf4f1a60f88a93fd3428c0d08
-feedback_seen: R073
-updated_at: 2026-10-04
 
 ## R071 — 五代更新链 + 同代 prev 槽 3×PTO 定时器精确过期
 
