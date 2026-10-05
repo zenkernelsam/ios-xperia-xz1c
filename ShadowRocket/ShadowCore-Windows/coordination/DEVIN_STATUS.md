@@ -1,11 +1,13 @@
 # Devin 交付状态
 
-## R079 — quic-go 跨实现互操作三臂 + 0-RTT(commit 939eb982)
+## R079 — quic-go 跨实现互操作七臂 + WSAECONNRESET 生产修复(commit 9872bdc2)
 
 R079 批准 RFC9001 向量(候选 `1fda41a5`)。本轮关闭
 "cross-implementation 0-RTT" 保留 —— 用 quic-go v0.63.0
-(完全独立栈,非 quinn/rustls 系)做三臂真实互操作
-(commit `939eb982`,+396/-11,peer 源码入 `core/tests/quicgo/`):
+(完全独立栈,非 quinn/rustls 系)做七臂真实互操作;
+排障中又揪出并修复一个 Windows 特有生产 bug。
+commits `939eb982` + `a573e8b5` + `8fc429ad` + `954db945`
++ `17c0765c` + `9872bdc2`,peer 源码入 `core/tests/quicgo/`:
 
 - **Arm A** — quic-go client → 生产 rustls/quinn echo server:
   真实 UDP 握手 + `quicgo-ping` 逐字节 echo
@@ -17,15 +19,37 @@ R079 批准 RFC9001 向量(候选 `1fda41a5`)。本轮关闭
   `ClientSessionCache` → conn-2 `DialAddrEarly`,quic-go 自身
   日志实证 "Installed 0-RTT Write keys / Doing 0-RTT",
   断言 `USED0RTT=true` + `ECHO_OK=true`(0rtt-marker 首飞 echo)
-- **顺手修复两个真 bug**(echo_server_opts,亦为生产同型隐患):
-  - Windows UDP:`send_to` 已消亡端口 → ICMP port-unreachable
-    → 下一次 `recv_from` 报 `ConnectionReset`(WSAECONNRESET);
-    旧代码 `Err(_) => break` 杀掉 accept 循环,conn-2 的
-    全部包落进死 socket(quic-go debug 日志实证其按时发出
-    Initial×2+0-RTT 并 PTO 重传至超时,server 一帧未收)
-  - `ConnectionEvent` 未按 handle 路由:conn-2 到来而 conn-1
-    未 drain 时,迟到的 conn-1 事件会误喂新连接 → 现按
-    `*ch == h` 匹配才转发
+- **Arm D** — 0-RTT 拒绝互操作:server 不宣告 early-data,
+  conn-2 干净回退 —— `USED0RTT=false` + echo 仍成功
+  (同时顺带验证了跨实现会话恢复)
+- **Arm E** — 跨实现 Retry:`Endpoint::retry` 对无 token
+  Initial 回 Retry,quic-go 验证 integrity tag、带 token
+  重发 Initial、握手完成并 echo
+- **Arm F** — ALPN 不匹配拒绝:peer `clientbadalpn` 以
+  服务器未列出的 NextProtos 拨号,握手必须被拒
+  (no_application_protocol),不得静默协商
+- **Arm G** — RFC 9221 DATAGRAM 互操作:`EnableDatagrams`
+  peer 发一帧,server 经 `conn.datagrams()` 回收并回 echo,
+  两端在同一 `max_datagram_frame_size` 契约下
+- **peer 证书真验证**:Go client 固定 CA 于 `RootCAs`
+  (弃 `InsecureSkipVerify`),所有 client 臂真实验签
+- **生产 bug 修复(真)**:Windows 把对已消亡端口的
+  ICMP port-unreachable 翻译成下一次 recv 的
+  `WSAECONNRESET`;`Quic::build`/`Quic::retarget` 的
+  connected socket 从未 `udp_no_connreset`(其余 10+ 处
+  生产 socket 全调了),`pump()` 又 `Err(e) => return Err(e)`
+  —— 一次瞬时 reset 杀死整个 QUIC 会话。修复:
+  两处 socket 补 `SIO_UDP_CONNRESET`,pump 加
+  `continue` 兜底;SOCKS5 UDP-associate 监听器同样补齐;
+  `udp_relay::bind_for`(生产 relay bind)补齐。
+  `ConnectionEvent` 现按 handle 路由,迟到 conn-1 事件
+  不再误喂 conn-2。BSD socket 无此语义,修齐才是真保真。
+- **测试基础设施同型修复**:hysteria/tuic/http3/doq/xhttp3/
+  quic 五个测试 pump 的 `Err(_) => break` 与
+  dns_tunnel/udp_relay/udp_entry/dnscrypt 约一打
+  stub/echo 的 `Err(_) => return`,全补 flag 或容忍 —
+  本次 release 1629/0/191 零 flake(此前同类
+  ConnectionReset 10054 抖动在 dns_tunnel 反复出现)
 - peer exe 构建入 `core/target/`(构建产物不入库),
   `.gitignore` 加 `quicgo-peer*` 防呆;`go` 缺失时测试跳过
 
@@ -33,23 +57,20 @@ R079 批准 RFC9001 向量(候选 `1fda41a5`)。本轮关闭
 cores=14/20 priority=BelowNormal jobs=14`):
 
 ```
-cargo test --bin shadowcore quicgo_interop   # 1/0(1.18s→清诊后 1.87s),GATE_EXIT=0
+cargo test --bin shadowcore quicgo_interop   # 1/0(6.09s,七臂),GATE_EXIT=0
 cargo fmt -- --check                         # FMT_EXIT=0
 cargo test --bin shadowcore quic             # 41/0/6,568.80s,GATE_EXIT=0
 cargo test --release --bin shadowcore
-    # 1628 passed; 1 failed; 191 ignored — 45.50s,GATE_EXIT=101
-    #   × dns_tunnel::a_proxy_bound_socket_carries_dot_through_the_chain
-    #     (ConnectionReset 10054 — 同类 Windows UDP ICMP flake,
-    #      本次打在 dns_tunnel 测试而非本包)
-    # 隔离复跑:1/0(10.03s),GATE_EXIT=0 — 与本包无关
+    # 1629 passed; 0 failed; 191 ignored — 96.90s,GATE_EXIT=0
+    #   quicgo_interop 全七臂 release 下亦过;零 flake
 ```
 
 边界保留:Mach-O/性能等价 UNVERIFIED。
 
 status: READY_FOR_REVIEW
 iteration: W4-001
-candidate_head: 939eb982f823fa67d7a41ea4b72ce6a2e96e2940
-candidate_fingerprint: 7ce9d429830204f2b6075ac0f599c37a933db137bec3e980dba86bbd910953a8
+candidate_head: 9872bdc2954f691fd132f1a1f2186a3c63dba5b6
+candidate_fingerprint: 8b0c5416130695659e17217a93ab107afc754f1b78181cbef67bab42f5b3c4d2
 feedback_seen: R079
 updated_at: 2026-10-06
 
