@@ -1524,6 +1524,35 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             );
             t.join().expect("0rtt echo server");
         }
+
+        // Arm D — 0-RTT rejection interop: the same two-connection flow
+        // against a server that never advertises early data. The resumed
+        // handshake must still complete; the early stream bytes ride the
+        // post-handshake flight instead. Used0RTT must report false.
+        {
+            let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let remote = srv.local_addr().unwrap();
+            let t = std::thread::spawn(move || echo_server_opts(srv, false, 2));
+            let addr = remote.to_string();
+            let out = peer(&[
+                "-mode",
+                "client0rtt",
+                "-addr",
+                &addr,
+                "-msg",
+                "0rtt-denied",
+                "-require0rtt=false",
+            ]);
+            let so = String::from_utf8_lossy(&out.stdout);
+            let se = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success()
+                    && so.contains("USED0RTT=false")
+                    && so.contains("ECHO_OK=true"),
+                "arm D peer failed: {so} {se}"
+            );
+            t.join().expect("rejecting echo server");
+        }
     }
 
     /// `retarget` is `hopSocket`: the UDP socket is replaced (a new local

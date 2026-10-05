@@ -93,7 +93,7 @@ func runClient(addr, msg string) {
 	fmt.Println("CLIENT_OK")
 }
 
-func runClient0RTT(addr, msg string) {
+func runClient0RTT(addr, msg string, require bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	conf := clientTLS()
@@ -139,7 +139,10 @@ func runClient0RTT(addr, msg string) {
 		die("0rtt echo: %v", err)
 	}
 	fmt.Printf("USED0RTT=%v ECHO_OK=%v\n", used, string(got) == msg)
-	if !used || string(got) != msg {
+	// require=false inverts the assertion: a server without early data
+	// must reject 0-RTT cleanly — the handshake completes anyway and
+	// the buffered stream bytes are delivered after it.
+	if used != require || string(got) != msg {
 		os.Exit(3)
 	}
 }
@@ -189,6 +192,7 @@ func main() {
 	mode := flag.String("mode", "", "client|server|client0rtt")
 	addr := flag.String("addr", "", "host:port")
 	msg := flag.String("msg", "quicgo-ping", "payload to echo")
+	require0RTT := flag.Bool("require0rtt", true, "client0rtt: require Used0RTT=true (false = expect clean rejection)")
 	flag.Parse()
 	if _, _, err := net.SplitHostPort(*addr); err != nil {
 		die("bad addr %q: %v", *addr, err)
@@ -199,7 +203,7 @@ func main() {
 	case "server":
 		runServer(*addr)
 	case "client0rtt":
-		runClient0RTT(*addr, *msg)
+		runClient0RTT(*addr, *msg, *require0RTT)
 	default:
 		die("unknown mode %q", *mode)
 	}
