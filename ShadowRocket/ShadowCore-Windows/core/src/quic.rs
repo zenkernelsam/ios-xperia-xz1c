@@ -1315,10 +1315,14 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         );
         sock.set_nonblocking(true).unwrap();
         let local = sock.local_addr().unwrap().ip();
-        let mut conn: Option<(ConnectionHandle, Connection)> = None;
-        let mut live_streams: Vec<StreamId> = Vec::new();
+        // Connections in flight, keyed by handle — a single Option slot
+        // loses packets: a second peer's Initial either overwrote the live
+        // connection (its handshake then starved → dial timeout) or its
+        // ConnectionEvents were fed to the wrong connection. quic-go's
+        // 0-RTT test dials conn-2 while conn-1 is still draining.
+        let mut conns: std::collections::HashMap<ConnectionHandle, (Connection, Vec<StreamId>)> =
+            std::collections::HashMap::new();
         let mut served = 0usize;
-        let mut drained = false;
         let mut rx = vec![0u8; RX_CAP];
         let mut out = Vec::with_capacity(16384);
         let mut tx = Vec::with_capacity(16384);
@@ -1343,7 +1347,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                                 Ok(new) => {
                                     served += 1;
                                     eprintln!("srv: accepted conn #{served}");
-                                    conn = Some(new);
+                                    conns.insert(new.0, (new.1, Vec::new()));
                                 }
                                 Err(e) => {
                                     eprintln!("srv: accept err {e:?}");
@@ -1354,12 +1358,10 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                             }
                         }
                         Some(DatagramEvent::ConnectionEvent(h, ev)) => {
-                            // Late packets from a superseded connection must
-                            // not be fed into the live one.
-                            if let Some((ch, c)) = conn.as_mut() {
-                                if *ch == h {
-                                    c.handle_event(ev);
-                                }
+                            // Routed by handle: late packets from a drained
+                            // connection are ignored, never cross-fed.
+                            if let Some((c, _)) = conns.get_mut(&h) {
+                                c.handle_event(ev);
                             }
                         }
                         Some(DatagramEvent::Response(t)) => {
@@ -1376,7 +1378,9 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                         || e.kind() == io::ErrorKind::ConnectionReset => {}
                 Err(_) => break,
             }
-            if let Some((h, c)) = conn.as_mut() {
+            let mut scratch = Vec::new();
+            let mut still_open = Vec::new();
+            conns.retain(|h, (c, live_streams)| {
                 while let Some(ev) = c.poll_endpoint_events() {
                     if let Some(ce) = ep.handle_event(*h, ev) {
                         c.handle_event(ce);
@@ -1388,9 +1392,9 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 while let Some(id) = c.streams().accept(Dir::Bi) {
                     live_streams.push(id);
                 }
-                let mut scratch = Vec::new();
-                let mut still_open = Vec::new();
-                for &id in &live_streams {
+                scratch.clear();
+                still_open.clear();
+                for &id in live_streams.iter() {
                     let mut st = c.recv_stream(id);
                     let mut chunks = match st.read(true) {
                         Ok(c) => c,
@@ -1426,27 +1430,23 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                         still_open.push(id);
                     }
                 }
-                live_streams = still_open;
+                *live_streams = std::mem::take(&mut still_open);
                 // RFC 9221 datagrams echo back as datagrams.
                 while let Some(d) = c.datagrams().recv() {
                     let _ = c.datagrams().send(d, false);
                 }
                 while c.poll().is_some() {}
-                // The peer's CONNECTION_CLOSE drains -> done once every
-                // expected connection has been served, else keep accepting.
-                drained = c.is_drained();
                 tx.clear();
                 while let Some(t) = c.poll_transmit(now, 1, &mut tx) {
                     let _ = sock.send_to(&tx[..t.size], t.destination);
                     tx.clear();
                 }
-            }
-            if drained {
-                conn = None;
-                drained = false;
-                if served >= expected_conns {
-                    return;
-                }
+                // The peer's CONNECTION_CLOSE drains -> drop the entry; the
+                // server exits once every expected connection is served.
+                !c.is_drained()
+            });
+            if served >= expected_conns && conns.is_empty() {
+                return;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
