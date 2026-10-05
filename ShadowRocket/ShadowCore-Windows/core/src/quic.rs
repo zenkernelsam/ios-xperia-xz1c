@@ -2941,6 +2941,16 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut exp_pn = 0u64;
         let mut exp_after: Option<Instant> = None;
         let mut exp_delivered = false;
+        // Exact key-discard-boundary arm: `bd` holds gen-1 probes that are
+        // delivered one per real server-timer deadline once gen-2 is live,
+        // bracketing the 3×PTO discard instant instead of sampling a
+        // single coarse point. `bd_times` records each delivery instant;
+        // `bd_armed` is the instant client gen-2 first hit the wire.
+        let mut bd: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut bd_times: Vec<Instant> = Vec::new();
+        let mut bd_idx = 0usize;
+        let mut bd_due: Option<Instant> = None;
+        let mut bd_armed: Option<Instant> = None;
         for _ in 0..6000 {
             // Drain client transmits into the server endpoint.
             loop {
@@ -2988,6 +2998,13 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     if held_exp.is_none() && !exp_delivered {
                         exp_pn = pn;
                         held_exp = Some(dgram);
+                        continue;
+                    }
+                    // Fill the boundary-probe set: eight further gen-1
+                    // packets, each delivered later at a real server-timer
+                    // deadline so the first drop brackets the discard.
+                    if bd.len() < 8 {
+                        bd.push((pn, dgram));
                         continue;
                     }
                 }
@@ -3197,7 +3214,8 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             // the key-discard-timer specimen — without them the client
             // might produce only a single gen-1 datagram before gen-2
             // supersedes the generation.
-            if held_armed && (dropped_pn.is_none() || held_exp.is_none()) && !cli_g2 {
+            if held_armed && (dropped_pn.is_none() || held_exp.is_none() || bd.len() < 8) && !cli_g2
+            {
                 cconn.ping();
             }
             // Deliver the held gen-1 packet only once client gen-2 traffic
@@ -3216,7 +3234,11 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             if cli_g2 && held_exp.is_some() && exp_after.is_none() {
                 exp_after = Some(now + Duration::from_millis(500));
             }
-            if held_exp.is_some() && exp_after.is_some_and(|t| now >= t) {
+            // The timer-expired specimen also waits for the boundary
+            // probe set to drain: a gen-3 flip would reclassify the
+            // probes as generation-distance before their ACK/fate is
+            // observed, blurring the measured bracket.
+            if held_exp.is_some() && exp_after.is_some_and(|t| now >= t) && bd_idx >= bd.len() {
                 let h = held_exp.take().expect("checked non-empty");
                 exp_delivered = true;
                 out.clear();
@@ -3260,6 +3282,58 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                         server_dgrams.push(out[..t.size].to_vec());
                     }
                     _ => {}
+                }
+            }
+            // Exact key-discard boundary: once client gen-2 is live the
+            // server's KeyDiscard timer is set at arrival+3×PTO. Feed the
+            // probe set one packet per REAL `poll_timeout` deadline — a
+            // sentinel immediately (prev_crypto is certainly still armed,
+            // so it must be ACKed), then one after each fired timer. The
+            // first probe whose pn never lands in a server ACK range
+            // brackets the discard instant between it and the previously
+            // delivered probe. If no timer is pending (or the next one is
+            // past the arm's budget), fall back to a 25ms ladder; past
+            // t0+800ms deliver the rest immediately — the 10s idle timer
+            // must never starve the arm.
+            if bd_armed.is_none() && cli_g2 && !bd.is_empty() {
+                bd_armed = Some(now);
+                bd_due = Some(now);
+            }
+            if let Some(t0) = bd_armed {
+                if bd_idx < bd.len() {
+                    let due = if now > t0 + Duration::from_millis(800) {
+                        now
+                    } else {
+                        bd_due
+                            .or_else(|| sconn.as_mut().and_then(|(_, c)| c.poll_timeout()))
+                            .filter(|d| *d <= t0 + Duration::from_millis(800))
+                            .unwrap_or(now + Duration::from_millis(25))
+                    };
+                    if now >= due {
+                        bd_times.push(now);
+                        bd_due = None;
+                        let h = bd[bd_idx].1.clone();
+                        bd_idx += 1;
+                        out.clear();
+                        match sep.handle(
+                            now,
+                            client_addr,
+                            Some(server_addr.ip()),
+                            None,
+                            BytesMut::from(&h[..]),
+                            &mut out,
+                        ) {
+                            Some(DatagramEvent::ConnectionEvent(_, ev)) => {
+                                if let Some((_, c)) = sconn.as_mut() {
+                                    c.handle_event(ev);
+                                }
+                            }
+                            Some(DatagramEvent::Response(t)) => {
+                                server_dgrams.push(out[..t.size].to_vec());
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
             // Deliver the stale gen-2 packet only once client gen-4 is on
@@ -3313,7 +3387,13 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             // is held (RFC 9001 §6.5 allows one unconfirmed update at a
             // time), so re-kicking is safe; it fires only after the
             // 3×PTO key-discard timer clears the old generation.
-            if srv_g1 && cli_g1 && dropped_pn.is_some() && held_exp.is_some() && !cli_g2 {
+            if srv_g1
+                && cli_g1
+                && dropped_pn.is_some()
+                && held_exp.is_some()
+                && bd.len() >= 8
+                && !cli_g2
+            {
                 cconn.force_key_update();
                 cconn.ping();
             }
@@ -3634,6 +3714,43 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             .flatten()
             .any(|(lo, hi)| *lo <= exp_pn && exp_pn <= *hi);
         assert!(!exp_acked, "key-discard-timer-expired packet was ACKed");
+        // Exact key-discard boundary: probes were delivered one per real
+        // server-timer deadline. The sentinel (index 0, fed at the arming
+        // instant while `prev_crypto` certainly still held gen-1) must be
+        // ACKed; the first un-ACKed probe then brackets the 3×PTO discard
+        // instant between its own delivery time and the previously
+        // delivered probe's. Everything after the first drop must stay
+        // un-ACKed — the gen-1 keys are already gone.
+        assert!(bd.len() >= 8, "boundary probe set never filled");
+        assert_eq!(bd_idx, bd.len(), "boundary probes never fully delivered");
+        let probe_acked: Vec<bool> = bd[..bd_times.len()]
+            .iter()
+            .map(|(pn, _)| {
+                srv_acks
+                    .iter()
+                    .flatten()
+                    .any(|(lo, hi)| *lo <= *pn && *pn <= *hi)
+            })
+            .collect();
+        assert!(
+            probe_acked[0],
+            "boundary sentinel never ACKed through prev_crypto"
+        );
+        let drop_i = probe_acked
+            .iter()
+            .position(|a| !*a)
+            .expect("no boundary probe was dropped — key-discard never fired");
+        assert!(
+            probe_acked[drop_i..].iter().all(|a| !*a),
+            "a probe was ACKed after the first discard-boundary drop"
+        );
+        let t0 = bd_armed.expect("boundary arm never armed");
+        assert!(bd_times[drop_i] > t0, "boundary drop not after arming");
+        assert!(
+            bd_times[drop_i] - t0 < Duration::from_secs(1),
+            "boundary drop {:?} after arming — not PTO-scale",
+            bd_times[drop_i] - t0
+        );
 
         // Client→server 1-RTT packets across ALL SIX updates: remote
         // flips (gen-1/3/5, server-initiated) bracketing its own
