@@ -180,6 +180,29 @@ func runClient0RTT(addr, msg string, require bool) {
 	}
 }
 
+// runClientDgram dials with EnableDatagrams, sends MSG as an RFC 9221
+// datagram, and verifies the echo datagram is byte-identical.
+func runClientDgram(addr, msg string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	conn, err := quic.DialAddr(ctx, addr, clientTLS(), &quic.Config{EnableDatagrams: true})
+	if err != nil {
+		die("dial: %v", err)
+	}
+	defer conn.CloseWithError(0, "done")
+	if err := conn.SendDatagram([]byte(msg)); err != nil {
+		die("send dgram: %v", err)
+	}
+	got, err := conn.ReceiveDatagram(ctx)
+	if err != nil {
+		die("recv dgram: %v", err)
+	}
+	fmt.Printf("DGRAM_OK=%v\n", string(got) == msg)
+	if string(got) != msg {
+		os.Exit(3)
+	}
+}
+
 func echoStream(st *quic.Stream) {
 	_, _ = io.Copy(st, st)
 	st.Close()
@@ -222,7 +245,7 @@ func runServer(addr string) {
 }
 
 func main() {
-	mode := flag.String("mode", "", "client|server|client0rtt|clientbadalpn")
+	mode := flag.String("mode", "", "client|server|client0rtt|clientbadalpn|clientdgram")
 	addr := flag.String("addr", "", "host:port")
 	msg := flag.String("msg", "quicgo-ping", "payload to echo")
 	require0RTT := flag.Bool("require0rtt", true, "client0rtt: require Used0RTT=true (false = expect clean rejection)")
@@ -235,6 +258,8 @@ func main() {
 		runClient(*addr, *msg)
 	case "clientbadalpn":
 		runClientBadALPN(*addr)
+	case "clientdgram":
+		runClientDgram(*addr, *msg)
 	case "server":
 		runServer(*addr)
 	case "client0rtt":

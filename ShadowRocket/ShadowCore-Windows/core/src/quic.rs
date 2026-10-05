@@ -1365,6 +1365,10 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                         let _ = c.send_stream(id).finish();
                     }
                 }
+                // RFC 9221 datagrams echo back as datagrams.
+                while let Some(d) = c.datagrams().recv() {
+                    let _ = c.datagrams().send(d, false);
+                }
                 while c.poll().is_some() {}
                 // The peer's CONNECTION_CLOSE drains -> done once every
                 // expected connection has been served, else keep accepting.
@@ -1606,6 +1610,25 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 "arm F peer failed: {so} {se}"
             );
             let _ = t.join();
+        }
+
+        // Arm G — RFC 9221 DATAGRAM interop: the peer enables datagrams
+        // and sends one frame; the server must route it through
+        // `conn.datagrams()` and echo it back inside the same transport
+        // parameter contract both sides advertised.
+        {
+            let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let remote = srv.local_addr().unwrap();
+            let t = std::thread::spawn(move || echo_server_opts(srv, false, 1, false));
+            let addr = remote.to_string();
+            let out = peer(&["-mode", "clientdgram", "-addr", &addr, "-msg", "dgram-ping"]);
+            let so = String::from_utf8_lossy(&out.stdout);
+            let se = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() && so.contains("DGRAM_OK=true"),
+                "arm G peer failed: {so} {se}"
+            );
+            t.join().expect("dgram echo server");
         }
     }
 
