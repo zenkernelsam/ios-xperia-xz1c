@@ -1,13 +1,13 @@
 # Devin 交付状态
 
-## R079 — quic-go 跨实现互操作七臂 + WSAECONNRESET 生产修复(commit 9872bdc2)
+## R079 — quic-go 跨实现互操作八臂 + WSAECONNRESET 生产修复(commit ae76a55f)
 
 R079 批准 RFC9001 向量(候选 `1fda41a5`)。本轮关闭
 "cross-implementation 0-RTT" 保留 —— 用 quic-go v0.63.0
-(完全独立栈,非 quinn/rustls 系)做七臂真实互操作;
+(完全独立栈,非 quinn/rustls 系)做八臂真实互操作;
 排障中又揪出并修复一个 Windows 特有生产 bug。
 commits `939eb982` + `a573e8b5` + `8fc429ad` + `954db945`
-+ `17c0765c` + `9872bdc2`,peer 源码入 `core/tests/quicgo/`:
++ `17c0765c` + `9872bdc2` + `ae76a55f`,peer 源码入 `core/tests/quicgo/`:
 
 - **Arm A** — quic-go client → 生产 rustls/quinn echo server:
   真实 UDP 握手 + `quicgo-ping` 逐字节 echo
@@ -31,6 +31,13 @@ commits `939eb982` + `a573e8b5` + `8fc429ad` + `954db945`
 - **Arm G** — RFC 9221 DATAGRAM 互操作:`EnableDatagrams`
   peer 发一帧,server 经 `conn.datagrams()` 回收并回 echo,
   两端在同一 `max_datagram_frame_size` 契约下
+- **Arm H** — 真 HTTP/3 *层*互操作:生产 `doq::Socket`
+  (DoH3,QPACK 编码 + uni 控制流 + HEADERS/DATA 帧)
+  对 quic-go `http3.Server` 发 `GET ?dns=<b64url>`,
+  取回 `application/dns-message` 应答并断言
+  A 记录 93.184.216.34 —— 双实现各自独立的
+  QPACK 编解码器在线上握手。peer 新增 `h3server`
+  模式(`http3.Server.Serve` + `READY` 端口上报)
 - **peer 证书真验证**:Go client 固定 CA 于 `RootCAs`
   (弃 `InsecureSkipVerify`),所有 client 臂真实验签
 - **生产 bug 修复(真)**:Windows 把对已消亡端口的
@@ -57,7 +64,7 @@ commits `939eb982` + `a573e8b5` + `8fc429ad` + `954db945`
 cores=14/20 priority=BelowNormal jobs=14`):
 
 ```
-cargo test --bin shadowcore quicgo_interop   # 1/0(6.09s,七臂),GATE_EXIT=0
+cargo test --bin shadowcore quicgo_interop   # 1/0(9.75s,八臂),GATE_EXIT=0
 cargo fmt -- --check                         # FMT_EXIT=0
 cargo test --bin shadowcore quic             # 41/0/6,568.80s,GATE_EXIT=0
 cargo test --release --bin shadowcore
@@ -67,10 +74,10 @@ cargo test --release --bin shadowcore
 
 边界保留:Mach-O/性能等价 UNVERIFIED。
 
-status: READY_FOR_REVIEW
+status: WORKING
 iteration: W4-001
-candidate_head: 9872bdc2954f691fd132f1a1f2186a3c63dba5b6
-candidate_fingerprint: 8b0c5416130695659e17217a93ab107afc754f1b78181cbef67bab42f5b3c4d2
+candidate_head: UNSET
+candidate_fingerprint: UNSET
 feedback_seen: R079
 updated_at: 2026-10-06
 
