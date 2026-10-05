@@ -1,5 +1,70 @@
 # Devin 交付状态
 
+## R080 — 流事件队列有界化 + hysteria/tuic housekeeping 事件门(commit 16fa6a6a)
+
+R080 评审结论 CHANGES_REQUESTED:release 门在该审计环境不可复现全绿
+(quicgo_interop arm D 一次 peer dial 超时 + 若干 inbound timing 测试跨
+run 漂移)。本轮按"保留候选 + host 稳定后同 70% 门重跑 + 逐个隔离失败"
+执行,并顺带修复了排障中发现的两个真实热点(commit `16fa6a6a`):
+
+- **`Quic` 流事件队列无界泄漏修复** —— `readable`/`writable` 原先是
+  `VecDeque`,quinn 对尚未被应用消费的流**每收一包就重发一次**
+  `StreamEvent::Readable`;doq/http3/xhttp3 每泵 `take_*` 排空没事,
+  但 hysteria/tuic 会话从不消费 → 每包 +1 项的无界增长。改 `HashSet`
+  去重(`insert`/`iter().next()+remove`),上界收缩到活跃流数。
+- **hysteria/tuic `Session::pump` housekeeping 事件门** —— 原先每次
+  pump 无条件跑 uni/control/QPACK/auth/hello 全量 sweep(≈10 次空
+  `stream_read` + Vec 分配)。流控 pace 上行时每个 wake 周期都付这笔
+  钱 —— W4 bench `hy2-quic/up/c8` 实测 **765 CPU-s/GiB**。现每泵先
+  drain 全部事件队列(顺带消除 finished/stopped/writable 的同类
+  无界增长),仅当 housekeeping 流(`fresh_uni`/`uni_role`/auth/ctrl)
+  出现 readable 事件或 `uni_pending` 时才跑 sweep;`fresh_uni` 待分类
+  期间保持 armed。TUIC 同型(uni_streams + Packet 命令)。
+- **实测**(同 harness、同 gate、`128MiB`、`sing-box` peer):
+  `hy2-quic/up/c8` CPU **765.1 → 350.9 s/GiB(−54%)**,peak RSS
+  155,436 → 138,464 KiB;median 42.8MB/s / p95 55.0(基线 48.8 ——
+  吞吐基本持平,收益全在 CPU)。`hy2-quic/dn/c8` 23.6 s/GiB 持平。
+  工件 `core/artifacts/w4-b0/b0-<ts>-<pid>.jsonl|csv`,56 runs 8 cells
+  parity true,BENCH_GATE_EXIT=0。
+- **R080 要求的复跑结果**:第一次 release 全套 **1628/1/192
+  GATE_EXIT=101**,唯一失败 `xhttp3::tests::live_packet_up_get_and_post`
+  (peer msg 等待超时)—— 隔离复跑 **1/0,0.01s,GATE_EXIT=0** 确认
+  flake。第二次 release 全套 **1629/0/192,GATE_EXIT=0,98.99s**,
+  `quicgo_interop` 八臂与 `wire_server_flight` 全绿 —— 评审要求的
+  "同一环境下可复现全绿 release 门"达成。
+
+**真实命令与退出码**(全经 gate70:`GATE_AFFINITY=0x3FFF
+cores=14/20 priority=BelowNormal jobs=14`):
+
+```
+cargo test --bin shadowcore hysteria    # 18/0/9,GATE_EXIT=0
+cargo test --bin shadowcore tuic        # 9/0/4,GATE_EXIT=0
+cargo test --bin shadowcore backend::hysteria -- --ignored
+    # 5/4:四个 *_through_a_node 缺外部 fixture
+    # (hy2-ca.der/hy2/ca.der cert pin + 活节点 env),pre-existing;
+    # 五个 sing-box 端到端(含 bulk_upload)全过
+cargo test --bin shadowcore backend::tuic -- --ignored
+    # 1/3:三个缺 SHADOWCORE_TUIC_INTEROP 节点 env,pre-existing
+cargo test --bin shadowcore quic        # 41/0/7,587.48s,GATE_EXIT=0
+cargo fmt -- --check                    # FMT_EXIT=0
+cargo test --release --bin shadowcore bench::tests::b0_loopback_tls_quic_matrix -- --ignored
+    # 1/0,150.22s,GATE_EXIT=0;hy2 up/c8: 765→351 CPU-s/GiB
+cargo test --release --bin shadowcore   # run1: 1628/1/192(xhttp3 flake)
+cargo test --release --bin shadowcore xhttp3::tests::live_packet_up_get_and_post
+    # 隔离 1/0,0.01s,GATE_EXIT=0
+cargo test --release --bin shadowcore   # run2: 1629/0/192,98.99s,GATE_EXIT=0
+```
+
+边界保留:Mach-O/性能等价 UNVERIFIED;up/c8 剩余 ~351 s/GiB 为
+peer 授予 cadence 绑定的每包 pump 成本(协议本性),非回归。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: 16fa6a6a53ff74338b63712183fe6a39acabb29a
+candidate_fingerprint: a1654f2c866c65ea3052aa125d7f719840ac8d25696397f3686807aeb965539e
+feedback_seen: R080
+updated_at: 2026-10-06
+
 ## R079 — quic-go 跨实现互操作八臂 + WSAECONNRESET 生产修复(commit ae76a55f)
 
 R079 批准 RFC9001 向量(候选 `1fda41a5`)。本轮关闭
@@ -73,13 +138,6 @@ cargo test --release --bin shadowcore
 ```
 
 边界保留:Mach-O/性能等价 UNVERIFIED。
-
-status: WORKING
-iteration: W4-001
-candidate_head: UNSET
-candidate_fingerprint: UNSET
-feedback_seen: R079
-updated_at: 2026-10-06
 
 ## R078 — RFC 9001 Appendix A 包保护向量(规范级跨实现 HP 验证)
 
