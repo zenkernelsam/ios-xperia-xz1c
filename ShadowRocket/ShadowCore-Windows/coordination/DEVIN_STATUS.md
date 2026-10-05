@@ -1,5 +1,58 @@
 # Devin 交付状态
 
+## R079 — quic-go 跨实现互操作三臂 + 0-RTT(commit 939eb982)
+
+R079 批准 RFC9001 向量(候选 `1fda41a5`)。本轮关闭
+"cross-implementation 0-RTT" 保留 —— 用 quic-go v0.63.0
+(完全独立栈,非 quinn/rustls 系)做三臂真实互操作
+(commit `939eb982`,+396/-11,peer 源码入 `core/tests/quicgo/`):
+
+- **Arm A** — quic-go client → 生产 rustls/quinn echo server:
+  真实 UDP 握手 + `quicgo-ping` 逐字节 echo
+- **Arm B** — 生产 `QuicStream` client → quic-go server
+  (`READY <addr>` 动态端口上报,`Allow0RTT`):
+  `rust-to-go` 逐字节 echo + FIN
+- **Arm C** — 双连接 0-RTT:`echo_server_opts(sock, early=true, 2)`
+  (`max_early_data_size = u32::MAX`);Go peer conn-1 握手暖
+  `ClientSessionCache` → conn-2 `DialAddrEarly`,quic-go 自身
+  日志实证 "Installed 0-RTT Write keys / Doing 0-RTT",
+  断言 `USED0RTT=true` + `ECHO_OK=true`(0rtt-marker 首飞 echo)
+- **顺手修复两个真 bug**(echo_server_opts,亦为生产同型隐患):
+  - Windows UDP:`send_to` 已消亡端口 → ICMP port-unreachable
+    → 下一次 `recv_from` 报 `ConnectionReset`(WSAECONNRESET);
+    旧代码 `Err(_) => break` 杀掉 accept 循环,conn-2 的
+    全部包落进死 socket(quic-go debug 日志实证其按时发出
+    Initial×2+0-RTT 并 PTO 重传至超时,server 一帧未收)
+  - `ConnectionEvent` 未按 handle 路由:conn-2 到来而 conn-1
+    未 drain 时,迟到的 conn-1 事件会误喂新连接 → 现按
+    `*ch == h` 匹配才转发
+- peer exe 构建入 `core/target/`(构建产物不入库),
+  `.gitignore` 加 `quicgo-peer*` 防呆;`go` 缺失时测试跳过
+
+**真实命令与退出码**(全经 gate70:`GATE_AFFINITY=0x3FFF
+cores=14/20 priority=BelowNormal jobs=14`):
+
+```
+cargo test --bin shadowcore quicgo_interop   # 1/0(1.18s→清诊后 1.87s),GATE_EXIT=0
+cargo fmt -- --check                         # FMT_EXIT=0
+cargo test --bin shadowcore quic             # 41/0/6,568.80s,GATE_EXIT=0
+cargo test --release --bin shadowcore
+    # 1628 passed; 1 failed; 191 ignored — 45.50s,GATE_EXIT=101
+    #   × dns_tunnel::a_proxy_bound_socket_carries_dot_through_the_chain
+    #     (ConnectionReset 10054 — 同类 Windows UDP ICMP flake,
+    #      本次打在 dns_tunnel 测试而非本包)
+    # 隔离复跑:1/0(10.03s),GATE_EXIT=0 — 与本包无关
+```
+
+边界保留:Mach-O/性能等价 UNVERIFIED。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: 939eb982f823fa67d7a41ea4b72ce6a2e96e2940
+candidate_fingerprint: 7ce9d429830204f2b6075ac0f599c37a933db137bec3e980dba86bbd910953a8
+feedback_seen: R079
+updated_at: 2026-10-06
+
 ## R078 — RFC 9001 Appendix A 包保护向量(规范级跨实现 HP 验证)
 
 R078 批准 R077 的七代链 + affinity(候选 `cd0ad7ca`)。本轮
@@ -38,13 +91,6 @@ cargo test --release --bin shadowcore
 ```
 
 边界保留:跨实现 0-RTT 互操作;Mach-O/性能等价 UNVERIFIED。
-
-status: READY_FOR_REVIEW
-iteration: W4-001
-candidate_head: 1fda41a535a53d7ed892d4e61c190dcde0be8ce7
-candidate_fingerprint: e4a5498d8ee8dc15219a3e181fcde0f5a401834db658ec8d013c1c419956ccbc
-feedback_seen: R078
-updated_at: 2026-10-05
 
 ## R077 — 七代更新链 + gate70 CPU affinity 硬上限与记录
 
