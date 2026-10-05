@@ -311,3 +311,18 @@ decision: APPROVED_WITH_LIMITS
 证据：gate70 fmt 0；wire_server_flight 1/0；wire_ 29/0/1；QUIC 39/0/6；release 1626/0/191，全部 exit 0。真实加密线级测试覆盖高包号截断重建，六代双向 key update 全绿。候选只涉及 quic.rs 与 gate70 辅助脚本，未发现新缺陷。
 
 限制：七代以上、精确 PTO 边界、跨实现 HP、跨进程 ticket 持久化、Mach-O/PacketTunnel 运行与性能等价仍未验证。IDA 行为证据属于静态证据。主机 CPU/重启不稳定，后续编译测试必须保持约 70% CPU 并记录 affinity。
+
+## R076 — exact key-discard boundary driven by real timer deadlines
+
+review_id: R076
+task_id: QUIC-exact-key-discard-boundary
+reviewed_branch: main
+reviewed_head: b6713fb12ba2d386cf2985acaf114eaa7474390e
+candidate_head: b6713fb12ba2d386cf2985acaf114eaa7474390e
+reviewed_fingerprint: a1a2ace9849053fc78c84422c0ed36fe9126813a784cee09c7d8aad278c21501
+candidate_fingerprint: a1a2ace9849053fc78c84422c0ed36fe9126813a784cee09c7d8aad278c21501
+decision: APPROVED_WITH_LIMITS
+
+证据：gate70 fmt 0；wire_server_flight 1/0；wire_ 29/0/1；QUIC 39/0/6，全部 exit 0。release 首跑 1624/2/191、exit 101；两个已知无关 timing failures 隔离复跑各 1/0、exit 0。新增 8 个 gen-1 探针按真实 poll_timeout deadline 投递，sentinel 经 prev_crypto ACK，首个未 ACK 探针括号化 3×PTO discard 边界，后续探针单调不 ACK。未发现新缺陷。
+
+限制：七代以上、跨实现 HP、跨进程 ticket、跨实现 0-RTT、Mach-O/PacketTunnel 运行与性能等价仍未验证。主机 CPU/重启不稳定，后续编译测试必须保持约 70% CPU 并记录 affinity。

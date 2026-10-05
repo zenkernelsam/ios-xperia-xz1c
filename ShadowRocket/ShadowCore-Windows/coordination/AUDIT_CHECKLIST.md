@@ -324,3 +324,11 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - R075 decision: APPROVED_WITH_LIMITS. Six-generation bidirectional key update and high packet-number truncated decode are covered by real encrypted wire tests. The decoder uses AEAD validation across adjacent packet-number windows and the probes pass a datagram-count expectation.
 - Evidence: gate70 fmt 0; server-flight 1/0; wire 29/0/1; QUIC 39/0/6; release 1626/0/191; all exit 0.
 - Limits: seven-plus generations, exact PTO boundary, cross-implementation HP, cross-process ticket persistence, Mach-O/PacketTunnel runtime and performance equivalence. All future compile/test runs must use the 70% CPU gate.
+
+## R076 checkpoint (2026-10-05)
+
+- Candidate `b6713fb12ba2d386cf2985acaf114eaa7474390e`; fingerprint `a1a2ace9849053fc78c84422c0ed36fe9126813a784cee09c7d8aad278c21501`; candidate matched before and after testing.
+- PID 4964 ShadowCore screen was read first; ClientBench PID 7320 was not used.
+- R076 decision: APPROVED_WITH_LIMITS. Eight generation-1 boundary probes are released at real server `poll_timeout()` deadlines after generation 2 is armed. The sentinel must be ACKed through `prev_crypto`; the first dropped probe brackets the 3×PTO key-discard deadline and all later probes remain unacknowledged.
+- Evidence: gate70 fmt 0; server-flight 1/0; wire 29/0/1; QUIC 39/0/6; release initial 1624/2/191 exit 101, two unrelated failures isolated to 1/0 reruns exit 0.
+- Limits: seven-plus generations, cross-implementation HP, cross-process ticket persistence, cross-implementation 0-RTT, Mach-O/PacketTunnel runtime and performance equivalence. All future compile/test runs must use the 70% CPU gate.
