@@ -348,3 +348,12 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - R078 decision: APPROVED_WITH_LIMITS. Seven-generation bidirectional QUIC key-update wire coverage is green. `gate70.ps1` now enforces and prints the 14/20-core affinity mask inherited by cargo, rustc and tests.
 - Evidence: gate70 fmt 0; server-flight 1/0; wire 29/0/1; QUIC 39/0/6; release 1627/0/191; all exit 0.
 - Limits: cross-implementation HP, cross-implementation 0-RTT, Mach-O/PacketTunnel runtime and performance equivalence. All future compile/test runs must use the affinity gate.
+
+
+## R079 checkpoint (2026-10-05)
+
+- Candidate `1fda41a535a53d7ed892d4e61c190dcde0be8ce7`; fingerprint `e4a5498d8ee8dc15219a3e181fcde0f5a401834db658ec8d013c1c419956ccbc`; candidate matched before and after testing.
+- PID 4964 ShadowCore screen was read first; ClientBench PID 7320 was not used.
+- R079 decision: APPROVED_WITH_LIMITS. RFC 9001 Appendix A AES-128 Initial and ChaCha20 short-header packet-protection vectors assert keys, IVs, HP masks, headers, packet numbers and plaintext byte-for-byte, including the production `decode_1rtt` path.
+- Evidence: gate70 fmt 0; RFC vectors 2/0; QUIC 40/0/6; release initial 1627/1/191 exit 101 with one unrelated rule timing failure isolated to 1/0 exit 0.
+- Limits: cross-implementation 0-RTT, Mach-O/PacketTunnel runtime and performance equivalence. All future compile/test runs must use the affinity gate.

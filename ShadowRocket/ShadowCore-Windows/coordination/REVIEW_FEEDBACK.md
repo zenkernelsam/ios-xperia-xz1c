@@ -356,3 +356,19 @@ decision: APPROVED_WITH_LIMITS
 证据：gate70 fmt 0；wire_server_flight 1/0；wire_ 29/0/1；QUIC 39/0/6；独立 release 1627/0/191，全部 exit 0。gate70 输出并强制 `GATE_AFFINITY=0x3FFF cores=14/20`、BelowNormal、jobs/threads=14；cargo/rustc/测试子进程继承掩码。七代双向 wire arm 全绿，未发现新缺陷。
 
 限制：跨实现 HP、跨实现 0-RTT、Mach-O/PacketTunnel 运行与性能等价仍未验证。后续编译测试必须继续使用 affinity gate，禁止拉满 CPU。
+
+
+## R079 — RFC 9001 Appendix A packet-protection vectors
+
+review_id: R079
+task_id: QUIC-rfc9001-appendix-a-cross-implementation-hp-vectors
+reviewed_branch: main
+reviewed_head: 1fda41a535a53d7ed892d4e61c190dcde0be8ce7
+candidate_head: 1fda41a535a53d7ed892d4e61c190dcde0be8ce7
+reviewed_fingerprint: e4a5498d8ee8dc15219a3e181fcde0f5a401834db658ec8d013c1c419956ccbc
+candidate_fingerprint: e4a5498d8ee8dc15219a3e181fcde0f5a401834db658ec8d013c1c419956ccbc
+decision: APPROVED_WITH_LIMITS
+
+证据：gate70 fmt 0；RFC9001 向量 2/0；QUIC 40/0/6，全部 exit 0。AES-128 Initial 与 ChaCha20 short-header 向量逐字节断言通过，并覆盖生产 decode_1rtt 路径。release 首跑 1627/1/191、exit 101；唯一无关规则 timing failure 隔离复跑 1/0、exit 0。未发现新缺陷。
+
+限制：跨实现 0-RTT 互操作、Mach-O/PacketTunnel 运行与性能等价仍未验证。后续编译测试必须继续使用 70% CPU affinity gate。

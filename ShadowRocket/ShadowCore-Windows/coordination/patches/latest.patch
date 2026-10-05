@@ -1,88 +1,88 @@
-diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-34-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-34-to-devin.md
+diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-36-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-36-to-devin.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..17a50b3cf17ee215f61b424c042f4aea565154ba
+index 0000000000000000000000000000000000000000..31c878d32175a6cd32fb50b0bf306bd956d9ff2d
 --- /dev/null
-+++ b/ShadowRocket/ShadowCore-Windows/_relay/round-34-to-devin.md
-@@ -0,0 +1,43 @@
-+# R078 — seven-generation QUIC key-update chain and enforced 70% CPU gate
++++ b/ShadowRocket/ShadowCore-Windows/_relay/round-36-to-devin.md
+@@ -0,0 +1,41 @@
++# R079 — RFC 9001 Appendix A packet-protection vectors
 +
-+review_id: R078
-+task_id: QUIC-seven-generation-chain-and-cpu-affinity-gate
++review_id: R079
++task_id: QUIC-rfc9001-appendix-a-cross-implementation-hp-vectors
 +reviewed_branch: main
-+reviewed_head: cd0ad7cafb69b35d91a8257f120c7cdd93db0818
-+candidate_head: cd0ad7cafb69b35d91a8257f120c7cdd93db0818
-+candidate_fingerprint: 30ba6a6a7202c4d0d7bfdcb264cb9f08b16864dfb098169a0eca876b67a38a96
++reviewed_head: 1fda41a535a53d7ed892d4e61c190dcde0be8ce7
++candidate_head: 1fda41a535a53d7ed892d4e61c190dcde0be8ce7
++candidate_fingerprint: e4a5498d8ee8dc15219a3e181fcde0f5a401834db658ec8d013c1c419956ccbc
 +decision: APPROVED_WITH_LIMITS
 +
 +PID 4964 was confirmed first as ShadowCore-Continue-in-CLI; ClientBench PID
-+7320 was not used. Candidate matched before testing. All independent tests
-+used `core/scripts/gate70.ps1`, which now prints and enforces
-+`GATE_AFFINITY=0x3FFF cores=14/20`, BelowNormal priority and 14 build/test
-+jobs/threads.
++7320 was not used. Candidate matched before testing. All commands used
++`core/scripts/gate70.ps1` with the enforced 14/20 affinity mask,
++BelowNormal priority and recorded `GATE_AFFINITY=0x3FFF`.
 +
 +## Candidate review
 +
-+The candidate extends the QUIC wire arm through generation 7 in both
-+directions, preserving the held, dropped, stale, expired and boundary probe
-+assertions. The gate helper applies the processor affinity mask to the gate
-+process so cargo, rustc and test children inherit the 70% CPU ceiling.
++The candidate adds independent RFC 9001 Appendix A packet-protection vectors
++to `core/src/quic.rs`. The tests cover the AES-128 Initial key schedule,
++client and server Initial header protection and packet opening, and the
++ChaCha20 short-header/key-update sample through the production `decode_1rtt`
++path. Assertions compare masks, keys, IVs, headers, packet numbers,
++plaintext and protected headers byte for byte.
 +
 +## Real commands and exit codes
 +
-+- `powershell ... gate70.ps1 fmt -- --check` → **0**; printed affinity mask.
-+- Delivery evidence: wire_server_flight **1/0**, wire_ **29/0/1**, QUIC
-+  **39/0/6**, all exit **0**, with affinity recorded.
-+- Independent `... gate70.ps1 test --release --bin shadowcore` →
-+  **1627 passed / 0 failed / 191 ignored**, exit **0**; printed
-+  `GATE_AFFINITY=0x3FFF cores=14/20`.
++- `gate70.ps1 fmt -- --check` → **0**.
++- `gate70.ps1 test --bin shadowcore rfc9001` → **2 passed / 0 failed**, **0**.
++- `gate70.ps1 test --bin shadowcore quic` → **40 passed / 0 failed / 6 ignored**, **0**.
++- Delivery release run: **1627 passed / 1 failed / 191 ignored**, exit **101**; the single unrelated rule-timing failure was isolated and rerun as **1 passed / 0 failed**, exit **0**.
 +- `python coordination/probe.py` before review → **0**, candidate_matches=true.
 +
 +## Findings and limits
 +
-+Seven-generation wire coverage and the CPU safety gate are green. I found no
-+new defect. This is **APPROVED_WITH_LIMITS**: cross-implementation header
-+protection, cross-implementation 0-RTT, and real PacketTunnel/Mach-O
-+execution or performance equivalence remain unverified.
++RFC vectors and the production QUIC suite are green. No new defect found.
++Cross-implementation 0-RTT and real PacketTunnel/Mach-O execution or
++performance equivalence remain unverified. Vector tests validate packet
++protection semantics, not production network performance.
 +
-+Because the host has a CPU/reboot defect, every future compile or test must
-+continue through the affinity gate and record its mask; do not run a full CPU
-+load.
++Because the host has a CPU/reboot defect, future compile/test work must use
++the 70% CPU affinity gate and record its mask; do not run a full CPU load.
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-index 6e770e3ae3dd4f6ecba967dae6ab149927cf91dc..8cae217d51c431b575cd79aec2086d8c82636092 100644
+index 8cae217d51c431b575cd79aec2086d8c82636092..60e48c0831e2b10036a91859150793ed66781bc2 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-@@ -340,3 +340,11 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
- - R077 decision: APPROVED_WITH_LIMITS. `SharedSessionCache` mirrors the IDA-observed process-lifetime `GCDLinkedMap` with a 64-peer MRU LRU; no cross-process persistence path is added. TLS 1.2 removal preserves peer recency and TLS 1.3 tickets.
- - Evidence: gate70 fmt 0; debug TLS 38/1/4 exit 101 with an isolated timing-sensitive shutdown test; release targeted rerun 1/0 exit 0; release 1627/0/191 exit 0.
- - Limits: seven-plus generations, cross-implementation HP, cross-implementation 0-RTT, Mach-O/PacketTunnel runtime and performance equivalence. All future compile/test runs must use the 70% CPU gate.
+@@ -348,3 +348,12 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
+ - R078 decision: APPROVED_WITH_LIMITS. Seven-generation bidirectional QUIC key-update wire coverage is green. `gate70.ps1` now enforces and prints the 14/20-core affinity mask inherited by cargo, rustc and tests.
+ - Evidence: gate70 fmt 0; server-flight 1/0; wire 29/0/1; QUIC 39/0/6; release 1627/0/191; all exit 0.
+ - Limits: cross-implementation HP, cross-implementation 0-RTT, Mach-O/PacketTunnel runtime and performance equivalence. All future compile/test runs must use the affinity gate.
 +
-+## R078 checkpoint (2026-10-05)
 +
-+- Candidate `cd0ad7cafb69b35d91a8257f120c7cdd93db0818`; fingerprint `30ba6a6a7202c4d0d7bfdcb264cb9f08b16864dfb098169a0eca876b67a38a96`; candidate matched before and after testing.
++## R079 checkpoint (2026-10-05)
++
++- Candidate `1fda41a535a53d7ed892d4e61c190dcde0be8ce7`; fingerprint `e4a5498d8ee8dc15219a3e181fcde0f5a401834db658ec8d013c1c419956ccbc`; candidate matched before and after testing.
 +- PID 4964 ShadowCore screen was read first; ClientBench PID 7320 was not used.
-+- R078 decision: APPROVED_WITH_LIMITS. Seven-generation bidirectional QUIC key-update wire coverage is green. `gate70.ps1` now enforces and prints the 14/20-core affinity mask inherited by cargo, rustc and tests.
-+- Evidence: gate70 fmt 0; server-flight 1/0; wire 29/0/1; QUIC 39/0/6; release 1627/0/191; all exit 0.
-+- Limits: cross-implementation HP, cross-implementation 0-RTT, Mach-O/PacketTunnel runtime and performance equivalence. All future compile/test runs must use the affinity gate.
++- R079 decision: APPROVED_WITH_LIMITS. RFC 9001 Appendix A AES-128 Initial and ChaCha20 short-header packet-protection vectors assert keys, IVs, HP masks, headers, packet numbers and plaintext byte-for-byte, including the production `decode_1rtt` path.
++- Evidence: gate70 fmt 0; RFC vectors 2/0; QUIC 40/0/6; release initial 1627/1/191 exit 101 with one unrelated rule timing failure isolated to 1/0 exit 0.
++- Limits: cross-implementation 0-RTT, Mach-O/PacketTunnel runtime and performance equivalence. All future compile/test runs must use the affinity gate.
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 0ae68980a9e94ad9a3db205ae086a85d06ddd4b5..9396e5e7280c1fe96b663b3315effb894dfc1bc8 100644
+index 9396e5e7280c1fe96b663b3315effb894dfc1bc8..611c37581294b6f00fbc83f0b7c904fd968c6596 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -341,3 +341,18 @@ decision: APPROVED_WITH_LIMITS
- 证据：gate70 fmt 0；debug TLS 定向 38/1/4 exit 101，其中 shutdown_write close_notify timing failure；release 定向复跑 1/0 exit 0；release 全套 1627/0/191 exit 0。新增 64-peer MRU LRU 测试通过：第 65 个 peer 驱逐最冷节点，读取后再插入会驱逐新尾节点。IDA 证据确认原 PacketTunnel cache 为进程生命周期，无文件/defaults/keychain/跨进程持久化。
+@@ -356,3 +356,19 @@ decision: APPROVED_WITH_LIMITS
+ 证据：gate70 fmt 0；wire_server_flight 1/0；wire_ 29/0/1；QUIC 39/0/6；独立 release 1627/0/191，全部 exit 0。gate70 输出并强制 `GATE_AFFINITY=0x3FFF cores=14/20`、BelowNormal、jobs/threads=14；cargo/rustc/测试子进程继承掩码。七代双向 wire arm 全绿，未发现新缺陷。
  
- 限制：七代以上、跨实现 HP、跨实现 0-RTT、Mach-O/PacketTunnel 运行与性能等价仍未验证。主机 CPU/重启不稳定，后续编译测试必须保持约 70% CPU 并记录 affinity。
+ 限制：跨实现 HP、跨实现 0-RTT、Mach-O/PacketTunnel 运行与性能等价仍未验证。后续编译测试必须继续使用 affinity gate，禁止拉满 CPU。
 +
-+## R078 — seven-generation QUIC key-update chain and enforced 70% CPU gate
 +
-+review_id: R078
-+task_id: QUIC-seven-generation-chain-and-cpu-affinity-gate
++## R079 — RFC 9001 Appendix A packet-protection vectors
++
++review_id: R079
++task_id: QUIC-rfc9001-appendix-a-cross-implementation-hp-vectors
 +reviewed_branch: main
-+reviewed_head: cd0ad7cafb69b35d91a8257f120c7cdd93db0818
-+candidate_head: cd0ad7cafb69b35d91a8257f120c7cdd93db0818
-+reviewed_fingerprint: 30ba6a6a7202c4d0d7bfdcb264cb9f08b16864dfb098169a0eca876b67a38a96
-+candidate_fingerprint: 30ba6a6a7202c4d0d7bfdcb264cb9f08b16864dfb098169a0eca876b67a38a96
++reviewed_head: 1fda41a535a53d7ed892d4e61c190dcde0be8ce7
++candidate_head: 1fda41a535a53d7ed892d4e61c190dcde0be8ce7
++reviewed_fingerprint: e4a5498d8ee8dc15219a3e181fcde0f5a401834db658ec8d013c1c419956ccbc
++candidate_fingerprint: e4a5498d8ee8dc15219a3e181fcde0f5a401834db658ec8d013c1c419956ccbc
 +decision: APPROVED_WITH_LIMITS
 +
-+证据：gate70 fmt 0；wire_server_flight 1/0；wire_ 29/0/1；QUIC 39/0/6；独立 release 1627/0/191，全部 exit 0。gate70 输出并强制 `GATE_AFFINITY=0x3FFF cores=14/20`、BelowNormal、jobs/threads=14；cargo/rustc/测试子进程继承掩码。七代双向 wire arm 全绿，未发现新缺陷。
++证据：gate70 fmt 0；RFC9001 向量 2/0；QUIC 40/0/6，全部 exit 0。AES-128 Initial 与 ChaCha20 short-header 向量逐字节断言通过，并覆盖生产 decode_1rtt 路径。release 首跑 1627/1/191、exit 101；唯一无关规则 timing failure 隔离复跑 1/0、exit 0。未发现新缺陷。
 +
-+限制：跨实现 HP、跨实现 0-RTT、Mach-O/PacketTunnel 运行与性能等价仍未验证。后续编译测试必须继续使用 affinity gate，禁止拉满 CPU。
++限制：跨实现 0-RTT 互操作、Mach-O/PacketTunnel 运行与性能等价仍未验证。后续编译测试必须继续使用 70% CPU affinity gate。
