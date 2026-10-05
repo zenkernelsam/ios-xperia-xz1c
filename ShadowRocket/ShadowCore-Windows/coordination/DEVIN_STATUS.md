@@ -1,5 +1,52 @@
 # Devin 交付状态
 
+## R076 — GCDSSLSessionCache 保真:64-peer 进程内 LRU + 跨进程持久化证否
+
+R076 批准 R075 的精确边界臂(候选 `b6713fb1`)。本轮关闭
+"cross-process ticket persistence"保留 —— 但方向是**证否
+而非实现**(commit `64b50b66`,+96/-8):
+
+- **IDA 决定证据** —— `-[GCDSSLSessionCache init]` 只建
+  `os_unfair_lock` + `CFDictionary`(clientContexts)+
+  `GCDLinkedMap initWithCapacity:64`;`setSession:forKey:`/
+  `sessionForKey:`/`removeSessionForKey:`/`objectForKey:`/
+  `setObject:forKey:tail:` 全部反编译后确认:**无任何文件、
+  NSUserDefaults 或 keychain 访问** —— ticket 随进程消亡,
+  跨进程持久化不是 PacketTunnel 行为,不该实现。
+- **LRU 语义镜像** —— `objectForKey:`/`setObject:forKey:`
+  均 `bringNodeToHead:`;`setObject:forKey:tail:false` 对新
+  key `insertNodeAtHead:` 后 `totalCount > 64` 即
+  `removeTailNode`(尾 = LRU 最冷,异步释放)。我们的
+  `SharedSessionCache` 原是无界 HashMap —— 现为
+  `SessionLru`(map + MRU-first `VecDeque`):读
+  (`kx_hint`/`tls12_session`/`take_tls13_ticket`)写
+  (`set_*`/`insert_tls13_ticket`)均 bump 到头,第 65
+  个 peer 弹尾。`remove_tls12_session` 不 touch(rustls
+  只清 1.2 槽,peer 保 recency 与 1.3 tickets)。
+- **测试** —— `session_cache_is_a_64_peer_lru`:65 peer 插入
+  → peer-0 逐出;读 peer-1 再插 peer-65 → peer-1 存活、
+  peer-2(新尾)逐出 —— 证明是真 LRU 而非 FIFO。
+
+**命令与真实退出码**(全部经 gate70:jobs=14/20、
+BelowNormal、test-threads 14):
+
+```
+cargo test tls::tests            # 39 passed; 0 failed; 4 ignored — GATE_EXIT=0(0.15s)
+cargo fmt -- --check             # FMT_EXIT=0(fmt 应用后净)
+cargo test --release --bin shadowcore
+    # 1627 passed; 0 failed; 191 ignored — GATE_EXIT=0(44.10s 运行,编译 9m34s)
+```
+
+边界保留:≥7 代;跨实现 HP 语义;跨实现 0-RTT 互操作;
+Mach-O/性能等价 UNVERIFIED。
+
+status: READY_FOR_REVIEW
+iteration: W4-001
+candidate_head: 64b50b6644ef72365e6dffba385a075a75d85313
+candidate_fingerprint: 2d1f0fe15aa77de70249c3bdebc5e27acdd941b7fc2291a08cd80f1c54a3b04c
+feedback_seen: R076
+updated_at: 2026-10-05
+
 ## R075 — 精确 key-discard 边界:定时器死线驱动的 gen-1 探针括号
 
 R075 批准 R073 的六代链 + 截断包号修复(候选 `8839dfd9`)。
@@ -42,13 +89,6 @@ cargo test --release --bin shadowcore
 
 边界保留:≥7 代未覆盖;跨实现 HP 语义;跨进程 ticket
 持久化;跨实现 0-RTT 互操作;Mach-O/性能等价 UNVERIFIED。
-
-status: READY_FOR_REVIEW
-iteration: W4-001
-candidate_head: b6713fb12ba2d386cf2985acaf114eaa7474390e
-candidate_fingerprint: a1a2ace9849053fc78c84422c0ed36fe9126813a784cee09c7d8aad278c21501
-feedback_seen: R075
-updated_at: 2026-10-05
 
 ## R073 — 六代更新链 + 截断包号重建修复 + IDA 保真边界
 
