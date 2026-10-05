@@ -326,3 +326,18 @@ decision: APPROVED_WITH_LIMITS
 证据：gate70 fmt 0；wire_server_flight 1/0；wire_ 29/0/1；QUIC 39/0/6，全部 exit 0。release 首跑 1624/2/191、exit 101；两个已知无关 timing failures 隔离复跑各 1/0、exit 0。新增 8 个 gen-1 探针按真实 poll_timeout deadline 投递，sentinel 经 prev_crypto ACK，首个未 ACK 探针括号化 3×PTO discard 边界，后续探针单调不 ACK。未发现新缺陷。
 
 限制：七代以上、跨实现 HP、跨进程 ticket、跨实现 0-RTT、Mach-O/PacketTunnel 运行与性能等价仍未验证。主机 CPU/重启不稳定，后续编译测试必须保持约 70% CPU 并记录 affinity。
+
+## R077 — GCDSSLSessionCache faithful 64-peer process-lifetime LRU
+
+review_id: R077
+task_id: TLS-gcdssl-session-cache-64-peer-lru
+reviewed_branch: main
+reviewed_head: 64b50b6644ef72365e6dffba385a075a75d85313
+candidate_head: 64b50b6644ef72365e6dffba385a075a75d85313
+reviewed_fingerprint: 2d1f0fe15aa77de70249c3bdebc5e27acdd941b7fc2291a08cd80f1c54a3b04c
+candidate_fingerprint: 2d1f0fe15aa77de70249c3bdebc5e27acdd941b7fc2291a08cd80f1c54a3b04c
+decision: APPROVED_WITH_LIMITS
+
+证据：gate70 fmt 0；debug TLS 定向 38/1/4 exit 101，其中 shutdown_write close_notify timing failure；release 定向复跑 1/0 exit 0；release 全套 1627/0/191 exit 0。新增 64-peer MRU LRU 测试通过：第 65 个 peer 驱逐最冷节点，读取后再插入会驱逐新尾节点。IDA 证据确认原 PacketTunnel cache 为进程生命周期，无文件/defaults/keychain/跨进程持久化。
+
+限制：七代以上、跨实现 HP、跨实现 0-RTT、Mach-O/PacketTunnel 运行与性能等价仍未验证。主机 CPU/重启不稳定，后续编译测试必须保持约 70% CPU 并记录 affinity。

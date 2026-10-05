@@ -332,3 +332,11 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - R076 decision: APPROVED_WITH_LIMITS. Eight generation-1 boundary probes are released at real server `poll_timeout()` deadlines after generation 2 is armed. The sentinel must be ACKed through `prev_crypto`; the first dropped probe brackets the 3×PTO key-discard deadline and all later probes remain unacknowledged.
 - Evidence: gate70 fmt 0; server-flight 1/0; wire 29/0/1; QUIC 39/0/6; release initial 1624/2/191 exit 101, two unrelated failures isolated to 1/0 reruns exit 0.
 - Limits: seven-plus generations, cross-implementation HP, cross-process ticket persistence, cross-implementation 0-RTT, Mach-O/PacketTunnel runtime and performance equivalence. All future compile/test runs must use the 70% CPU gate.
+
+## R077 checkpoint (2026-10-05)
+
+- Candidate `64b50b6644ef72365e6dffba385a075a75d85313`; fingerprint `2d1f0fe15aa77de70249c3bdebc5e27acdd941b7fc2291a08cd80f1c54a3b04c`; candidate matched before and after testing.
+- PID 4964 ShadowCore screen was read first; ClientBench PID 7320 was not used.
+- R077 decision: APPROVED_WITH_LIMITS. `SharedSessionCache` mirrors the IDA-observed process-lifetime `GCDLinkedMap` with a 64-peer MRU LRU; no cross-process persistence path is added. TLS 1.2 removal preserves peer recency and TLS 1.3 tickets.
+- Evidence: gate70 fmt 0; debug TLS 38/1/4 exit 101 with an isolated timing-sensitive shutdown test; release targeted rerun 1/0 exit 0; release 1627/0/191 exit 0.
+- Limits: seven-plus generations, cross-implementation HP, cross-implementation 0-RTT, Mach-O/PacketTunnel runtime and performance equivalence. All future compile/test runs must use the 70% CPU gate.

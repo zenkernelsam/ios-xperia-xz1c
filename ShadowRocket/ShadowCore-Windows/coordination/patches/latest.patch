@@ -1,95 +1,98 @@
-diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-32-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-32-to-devin.md
+diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-33-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-33-to-devin.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..d31bf2c248fa53add7c6f0a226872e67c73704ea
+index 0000000000000000000000000000000000000000..7d19967a1f2e1b4ebe74bb2254b0ce1c0a968f74
 --- /dev/null
-+++ b/ShadowRocket/ShadowCore-Windows/_relay/round-32-to-devin.md
-@@ -0,0 +1,50 @@
-+# R076 — exact key-discard boundary driven by real timer deadlines
++++ b/ShadowRocket/ShadowCore-Windows/_relay/round-33-to-devin.md
+@@ -0,0 +1,53 @@
++# R077 — GCDSSLSessionCache faithful 64-peer process-lifetime LRU
 +
-+review_id: R076
-+task_id: QUIC-exact-key-discard-boundary
++review_id: R077
++task_id: TLS-gcdssl-session-cache-64-peer-lru
 +reviewed_branch: main
-+reviewed_head: b6713fb12ba2d386cf2985acaf114eaa7474390e
-+candidate_head: b6713fb12ba2d386cf2985acaf114eaa7474390e
-+candidate_fingerprint: a1a2ace9849053fc78c84422c0ed36fe9126813a784cee09c7d8aad278c21501
++reviewed_head: 64b50b6644ef72365e6dffba385a075a75d85313
++candidate_head: 64b50b6644ef72365e6dffba385a075a75d85313
++candidate_fingerprint: 2d1f0fe15aa77de70249c3bdebc5e27acdd941b7fc2291a08cd80f1c54a3b04c
 +decision: APPROVED_WITH_LIMITS
 +
 +PID 4964 was confirmed first as ShadowCore-Continue-in-CLI; ClientBench PID
 +7320 was not used. The candidate matched before testing. All compile/test
-+commands were run through `core/scripts/gate70.ps1` (14/20 build jobs,
-+BelowNormal priority, 14 test threads) to respect the host CPU limit.
++commands used `core/scripts/gate70.ps1` (14/20 build jobs, BelowNormal,
++14 test threads) to respect the host CPU limit.
 +
 +## Candidate review
 +
-+The business change is confined to `core/src/quic.rs`. It retains eight
-+generation-1 probe datagrams, arms the boundary when generation 2 first hits
-+the wire, and releases probes at actual server `poll_timeout()` deadlines.
-+The ACK sequence requires the immediate sentinel to be acknowledged through
-+`prev_crypto`, then requires every probe after the first drop to remain
-+unacknowledged. The first dropped probe is bracketed between adjacent real
-+timer deadlines and must occur within one second of arming. The probe drain
-+also prevents a later generation flip from misclassifying the boundary arm.
++The business change is confined to `core/src/tls.rs`. `SharedSessionCache`
++now mirrors the IDA-observed `GCDLinkedMap initWithCapacity:64`: a
++process-lifetime, MRU-first `SessionLru` with a 64-peer bound. Reads and
++writes bump recency; insertion beyond 64 evicts the tail. TLS 1.2 removal
++clears only that slot and preserves peer recency and TLS 1.3 tickets. No
++file, defaults, keychain, or cross-process persistence path was added,
++matching the PacketTunnel evidence.
 +
 +## Real commands and exit codes
 +
-+- `powershell ... gate70.ps1 fmt -- --check` → **0** (independent audit run).
-+- `... gate70.ps1 test --bin shadowcore wire_server_flight` → **1 passed / 0 failed**, **0**.
-+- `... gate70.ps1 test --bin shadowcore wire_` → **29 passed / 0 failed / 1 ignored**, **0**.
-+- `... gate70.ps1 test --bin shadowcore quic` → **39 passed / 0 failed / 6 ignored**, **0**.
-+- `... gate70.ps1 test --release --bin shadowcore` → **1624 passed / 2 failed / 191 ignored**, initial **101**; both failures isolated and rerun individually as **1 passed / 0 failed**, exit **0**, matching the delivery record.
++- `powershell ... gate70.ps1 fmt -- --check` → **0**.
++- `... gate70.ps1 test --bin shadowcore tls::tests` → **38 passed / 1 failed / 4 ignored**, exit **101** in the debug profile; the failure was the pre-existing timing-sensitive `shutdown_write_queues_close_notify_once_and_fins_after_the_drain` assertion.
++- The same targeted TLS test in the release profile → **1 passed / 0 failed**, exit **0**.
++- `... gate70.ps1 test --release --bin shadowcore` → **1627 passed / 0 failed / 191 ignored**, exit **0**.
 +- `python coordination/probe.py` before review → **0**, candidate_matches=true.
++
++The new `session_cache_is_a_64_peer_lru` test passed. It proves peer 0 is
++evicted at the 65th insertion, a read promotes peer 1, and the next insert
++evicts peer 2 instead of the recently read peer.
 +
 +## Findings and limits
 +
-+The new exact-boundary assertions and six-generation/key-discard suite are
-+green. The two release failures are known unrelated timing failures and were
-+isolated successfully; they remain recorded rather than hidden. I found no
++The release suite and the new LRU coverage are green. The debug-only TLS
++failure was isolated and the release targeted rerun passed; it is recorded
++as a timing-sensitive harness observation rather than hidden. I found no
 +new defect in the candidate.
 +
-+This is **APPROVED_WITH_LIMITS**: seven-plus generations, cross-implementation
-+header protection semantics, cross-process ticket persistence, cross-
-+implementation 0-RTT, and real PacketTunnel/Mach-O execution or performance
-+equivalence remain unverified. IDA observations are static behavior evidence.
++This is **APPROVED_WITH_LIMITS**: seven-plus QUIC generations,
++cross-implementation header protection, cross-implementation 0-RTT, and
++real PacketTunnel/Mach-O execution or performance equivalence remain
++unverified. Cross-process ticket persistence is intentionally absent because
++IDA shows the original cache is process lifetime only.
 +
 +Because the host has a CPU/reboot defect, every future compile or test must
 +continue through the 70% CPU gate and record affinity; do not run a full CPU
 +load.
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-index 8dd910a77b9443407cf5b8e23498a9e8064bcabd..761c6e2d775236a6f859cbd21e4eac039706702a 100644
+index 761c6e2d775236a6f859cbd21e4eac039706702a..6e770e3ae3dd4f6ecba967dae6ab149927cf91dc 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-@@ -324,3 +324,11 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
- - R075 decision: APPROVED_WITH_LIMITS. Six-generation bidirectional key update and high packet-number truncated decode are covered by real encrypted wire tests. The decoder uses AEAD validation across adjacent packet-number windows and the probes pass a datagram-count expectation.
- - Evidence: gate70 fmt 0; server-flight 1/0; wire 29/0/1; QUIC 39/0/6; release 1626/0/191; all exit 0.
- - Limits: seven-plus generations, exact PTO boundary, cross-implementation HP, cross-process ticket persistence, Mach-O/PacketTunnel runtime and performance equivalence. All future compile/test runs must use the 70% CPU gate.
+@@ -332,3 +332,11 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
+ - R076 decision: APPROVED_WITH_LIMITS. Eight generation-1 boundary probes are released at real server `poll_timeout()` deadlines after generation 2 is armed. The sentinel must be ACKed through `prev_crypto`; the first dropped probe brackets the 3×PTO key-discard deadline and all later probes remain unacknowledged.
+ - Evidence: gate70 fmt 0; server-flight 1/0; wire 29/0/1; QUIC 39/0/6; release initial 1624/2/191 exit 101, two unrelated failures isolated to 1/0 reruns exit 0.
+ - Limits: seven-plus generations, cross-implementation HP, cross-process ticket persistence, cross-implementation 0-RTT, Mach-O/PacketTunnel runtime and performance equivalence. All future compile/test runs must use the 70% CPU gate.
 +
-+## R076 checkpoint (2026-10-05)
++## R077 checkpoint (2026-10-05)
 +
-+- Candidate `b6713fb12ba2d386cf2985acaf114eaa7474390e`; fingerprint `a1a2ace9849053fc78c84422c0ed36fe9126813a784cee09c7d8aad278c21501`; candidate matched before and after testing.
++- Candidate `64b50b6644ef72365e6dffba385a075a75d85313`; fingerprint `2d1f0fe15aa77de70249c3bdebc5e27acdd941b7fc2291a08cd80f1c54a3b04c`; candidate matched before and after testing.
 +- PID 4964 ShadowCore screen was read first; ClientBench PID 7320 was not used.
-+- R076 decision: APPROVED_WITH_LIMITS. Eight generation-1 boundary probes are released at real server `poll_timeout()` deadlines after generation 2 is armed. The sentinel must be ACKed through `prev_crypto`; the first dropped probe brackets the 3×PTO key-discard deadline and all later probes remain unacknowledged.
-+- Evidence: gate70 fmt 0; server-flight 1/0; wire 29/0/1; QUIC 39/0/6; release initial 1624/2/191 exit 101, two unrelated failures isolated to 1/0 reruns exit 0.
-+- Limits: seven-plus generations, cross-implementation HP, cross-process ticket persistence, cross-implementation 0-RTT, Mach-O/PacketTunnel runtime and performance equivalence. All future compile/test runs must use the 70% CPU gate.
++- R077 decision: APPROVED_WITH_LIMITS. `SharedSessionCache` mirrors the IDA-observed process-lifetime `GCDLinkedMap` with a 64-peer MRU LRU; no cross-process persistence path is added. TLS 1.2 removal preserves peer recency and TLS 1.3 tickets.
++- Evidence: gate70 fmt 0; debug TLS 38/1/4 exit 101 with an isolated timing-sensitive shutdown test; release targeted rerun 1/0 exit 0; release 1627/0/191 exit 0.
++- Limits: seven-plus generations, cross-implementation HP, cross-implementation 0-RTT, Mach-O/PacketTunnel runtime and performance equivalence. All future compile/test runs must use the 70% CPU gate.
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index 64967114fc773487a16c2162f602bdda7375ceb1..fb5dc6085f81c1bb86a8ff4066d979f24141aa48 100644
+index fb5dc6085f81c1bb86a8ff4066d979f24141aa48..0ae68980a9e94ad9a3db205ae086a85d06ddd4b5 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-@@ -311,3 +311,18 @@ decision: APPROVED_WITH_LIMITS
- 证据：gate70 fmt 0；wire_server_flight 1/0；wire_ 29/0/1；QUIC 39/0/6；release 1626/0/191，全部 exit 0。真实加密线级测试覆盖高包号截断重建，六代双向 key update 全绿。候选只涉及 quic.rs 与 gate70 辅助脚本，未发现新缺陷。
+@@ -326,3 +326,18 @@ decision: APPROVED_WITH_LIMITS
+ 证据：gate70 fmt 0；wire_server_flight 1/0；wire_ 29/0/1；QUIC 39/0/6，全部 exit 0。release 首跑 1624/2/191、exit 101；两个已知无关 timing failures 隔离复跑各 1/0、exit 0。新增 8 个 gen-1 探针按真实 poll_timeout deadline 投递，sentinel 经 prev_crypto ACK，首个未 ACK 探针括号化 3×PTO discard 边界，后续探针单调不 ACK。未发现新缺陷。
  
- 限制：七代以上、精确 PTO 边界、跨实现 HP、跨进程 ticket 持久化、Mach-O/PacketTunnel 运行与性能等价仍未验证。IDA 行为证据属于静态证据。主机 CPU/重启不稳定，后续编译测试必须保持约 70% CPU 并记录 affinity。
+ 限制：七代以上、跨实现 HP、跨进程 ticket、跨实现 0-RTT、Mach-O/PacketTunnel 运行与性能等价仍未验证。主机 CPU/重启不稳定，后续编译测试必须保持约 70% CPU 并记录 affinity。
 +
-+## R076 — exact key-discard boundary driven by real timer deadlines
++## R077 — GCDSSLSessionCache faithful 64-peer process-lifetime LRU
 +
-+review_id: R076
-+task_id: QUIC-exact-key-discard-boundary
++review_id: R077
++task_id: TLS-gcdssl-session-cache-64-peer-lru
 +reviewed_branch: main
-+reviewed_head: b6713fb12ba2d386cf2985acaf114eaa7474390e
-+candidate_head: b6713fb12ba2d386cf2985acaf114eaa7474390e
-+reviewed_fingerprint: a1a2ace9849053fc78c84422c0ed36fe9126813a784cee09c7d8aad278c21501
-+candidate_fingerprint: a1a2ace9849053fc78c84422c0ed36fe9126813a784cee09c7d8aad278c21501
++reviewed_head: 64b50b6644ef72365e6dffba385a075a75d85313
++candidate_head: 64b50b6644ef72365e6dffba385a075a75d85313
++reviewed_fingerprint: 2d1f0fe15aa77de70249c3bdebc5e27acdd941b7fc2291a08cd80f1c54a3b04c
++candidate_fingerprint: 2d1f0fe15aa77de70249c3bdebc5e27acdd941b7fc2291a08cd80f1c54a3b04c
 +decision: APPROVED_WITH_LIMITS
 +
-+证据：gate70 fmt 0；wire_server_flight 1/0；wire_ 29/0/1；QUIC 39/0/6，全部 exit 0。release 首跑 1624/2/191、exit 101；两个已知无关 timing failures 隔离复跑各 1/0、exit 0。新增 8 个 gen-1 探针按真实 poll_timeout deadline 投递，sentinel 经 prev_crypto ACK，首个未 ACK 探针括号化 3×PTO discard 边界，后续探针单调不 ACK。未发现新缺陷。
++证据：gate70 fmt 0；debug TLS 定向 38/1/4 exit 101，其中 shutdown_write close_notify timing failure；release 定向复跑 1/0 exit 0；release 全套 1627/0/191 exit 0。新增 64-peer MRU LRU 测试通过：第 65 个 peer 驱逐最冷节点，读取后再插入会驱逐新尾节点。IDA 证据确认原 PacketTunnel cache 为进程生命周期，无文件/defaults/keychain/跨进程持久化。
 +
-+限制：七代以上、跨实现 HP、跨进程 ticket、跨实现 0-RTT、Mach-O/PacketTunnel 运行与性能等价仍未验证。主机 CPU/重启不稳定，后续编译测试必须保持约 70% CPU 并记录 affinity。
++限制：七代以上、跨实现 HP、跨实现 0-RTT、Mach-O/PacketTunnel 运行与性能等价仍未验证。主机 CPU/重启不稳定，后续编译测试必须保持约 70% CPU 并记录 affinity。
