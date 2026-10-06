@@ -33,7 +33,7 @@ R052 纪律要求 W4 矩阵工件头绑**最终候选**指纹;树已推进到
 status: READY_FOR_REVIEW
 iteration: W4-001-R083
 feedback_seen: R083
-candidate_head: b4484df4e897f476dec061d0cf3dc0915cb283c2
+candidate_head: dddef53f4bc36f7e3f010050542f439d447323d2
 candidate_fingerprint: 3b8c8591c730efdeb8a6356ea435ce18a73093c8227337c6373989056fe2813a
 updated_at: 2026-10-06
 
