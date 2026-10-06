@@ -1,0 +1,6 @@
+build/
+artifacts/
+*.p12
+*.pem
+*.mobileprovision
+*.provisionprofile
