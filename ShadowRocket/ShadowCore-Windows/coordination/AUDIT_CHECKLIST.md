@@ -358,6 +358,13 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - Evidence: gate70 fmt 0; RFC vectors 2/0; QUIC 40/0/6; release initial 1627/1/191 exit 101 with one unrelated rule timing failure isolated to 1/0 exit 0.
 - Limits: cross-implementation 0-RTT, Mach-O/PacketTunnel runtime and performance equivalence. All future compile/test runs must use the affinity gate.
 
+## R082 checkpoint (2026-10-06)
+
+- Candidate `2a868f48c15a12d8bdb352ef1c9e176fd33a7f04`; fingerprint `9f8f002d2cb6ca9fcd34069b783abf7785578ba280eb63f44d7f12c16a3df720`; candidate matched before testing.
+- PID 18428 ShadowCore screen was read first; ClientBench PID 27620 was not used.
+- R082 decision: CHANGES_REQUESTED. Targeted quicgo 1/0 and fmt 0, but independent release 1627/2/192 exit 101; the two failures isolate to 1/0 reruns. Full release reproducibility remains unresolved.
+- Required: preserve raw failures and obtain a same-tree full release exit 0 under the 70% affinity gate before approval.
+
 ## R081 checkpoint (2026-10-06)
 
 - Candidate `074be2049cb65a3d8db5c1ab8746fbb7ca4e152e`; fingerprint `1c015097ef7dc0da5c0d65bb24ff0861ff20dd83c19a5e82c0499639a80d7166`; candidate matched before testing.
