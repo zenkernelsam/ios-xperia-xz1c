@@ -3,6 +3,36 @@
 归档目录：**已停止推进、但结论仍有效的测量工具**。放在这里是为了让
 `Benchmark/ClientBench/`（当前主线）保持干净，同时不丢失方法与证据。
 
+## 本目录的去向（重要）
+
+**唯一去向：合并进 `Benchmark/ClientBench`。合并完成后，本目录应当整体删除** ——
+这是预期结局，不是"先放着"。接口与字段级规格见 `MERGE-with-ClientBench.md`：
+吞吐维度以新 class `socks_core_throughput` 并入（`sbench --json` 的行直接 append 进 `cells.jsonl`）。
+
+**删除前置条件（全部满足才删）：**
+
+- [ ] ClientBench 能接收并产出 `socks_core_throughput`（`sbench --json` 的输出被其 ArtifactWriter 写入 `cells.jsonl`）
+- [ ] 协议覆盖已补齐（SS 之外至少 VLESS / Trojan 各有 ≥3 个引擎的非零吞吐行）——否则本目录的价值已被 ClientBench 自身的矩阵覆盖
+- [ ] `function_replay`（pttool / 原版 appex 组件级）这一类的**结论与证据**已搬进 ClientBench 的 docs，而不只是把代码删了
+- [ ] `native_utun` 方案（`OPTION-utun-instead-of-ne.md`）已被采纳或明确否决，结论落在 ClientBench docs
+- [ ] 本目录 HANDOVER.md 里的方法学结论已搬走：跨 harness 不可比、同口径≠可比、单轮 A/B 无效、
+      arm64 上 chacha 差异源于"链了哪个加速库"
+
+**删除时要做的事：**
+
+```sh
+cd ShadowRocket && git rm -r Benchmark/Archive
+# 同时删掉 .gitignore 里这几条（否则会留下悬空规则）
+#   Benchmark/Archive/ptcall/pttool
+#   Benchmark/Archive/ptcall/pt_slots.h
+#   Benchmark/Archive/ptcall/ipad/build/
+#   Benchmark/Archive/ptcall/ipad/work/
+#   Benchmark/Archive/ptcall/_iosprobe/
+```
+
+注意：`ipad/work/`、`ipad/build/`、`pttool`、`pt_slots.h` 都是 gitignored 的可再生产物，删目录时自然消失；
+`ShadowRocket/PacketTunnel`（砸壳 appex）与本目录**无关**，不要连带处理。
+
 ## pttool / ShadowBench（`Archive/ptcall/`）
 
 原 `ShadowRocket/analysis/ptcall/`，2026-10-06 用 `git mv` 整体移到这里。
