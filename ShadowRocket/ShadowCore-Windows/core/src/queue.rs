@@ -476,7 +476,7 @@ mod tests {
         // never-firing actor is a real failure.
         let deadline = Instant::now() + crate::testscale::dur_secs(10 as u64);
         while actor.polls() == 0 && Instant::now() < deadline {
-            thread::yield_now();
+            crate::testscale::idle_pause();
         }
         let polls = actor.polls();
         assert!(polls >= 1, "the actor never polled");

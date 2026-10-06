@@ -1897,7 +1897,7 @@ mod tests {
                 Ok(_) => panic!("payload survived a 404"),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     assert!(Instant::now() < deadline, "member never ended");
-                    thread::yield_now();
+                    crate::testscale::idle_pause();
                 }
                 Err(e) => panic!("{e}"),
             }

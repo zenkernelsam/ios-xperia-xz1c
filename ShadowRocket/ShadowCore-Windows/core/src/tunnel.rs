@@ -2432,7 +2432,7 @@ mod tests {
                 host.tcp(handle).state(),
                 tunnel.listener_state()
             );
-            std::thread::yield_now();
+            crate::testscale::idle_pause();
         }
     }
 
@@ -2577,7 +2577,7 @@ mod tests {
             if state.lock().unwrap().sink.len() >= 8 {
                 break;
             }
-            std::thread::yield_now();
+            crate::testscale::idle_pause();
         }
         assert_eq!(
             state.lock().unwrap().sink,
@@ -2631,7 +2631,7 @@ mod tests {
             if host.tcp(cli).state() == tcp::State::Established {
                 break;
             }
-            std::thread::yield_now();
+            crate::testscale::idle_pause();
         }
         assert_eq!(
             host.tcp(cli).state(),
@@ -2678,7 +2678,7 @@ mod tests {
             {
                 break;
             }
-            std::thread::yield_now();
+            crate::testscale::idle_pause();
         }
 
         let text = String::from_utf8_lossy(&received);
@@ -2764,7 +2764,7 @@ mod tests {
             {
                 break;
             }
-            std::thread::yield_now();
+            crate::testscale::idle_pause();
         }
         let text = String::from_utf8_lossy(&received);
         assert!(
@@ -3163,7 +3163,7 @@ mod tests {
         while tunnel.finished() != rounds && Instant::now() < retire_deadline {
             tunnel.poll();
             host.poll();
-            std::thread::yield_now();
+            crate::testscale::idle_pause();
         }
         assert_eq!(
             tunnel.finished(),
@@ -3240,7 +3240,7 @@ mod tests {
                     seen[i] += n;
                 }
             }
-            std::thread::yield_now();
+            crate::testscale::idle_pause();
         }
     }
 
@@ -3301,7 +3301,7 @@ mod tests {
             if let Ok(n) = host.tcp(a).recv_slice(&mut buf) {
                 got.extend_from_slice(&buf[..n]);
             }
-            std::thread::yield_now();
+            crate::testscale::idle_pause();
         }
         assert!(
             got.windows(body.len()).any(|w| w == body.as_bytes()),
@@ -3376,7 +3376,7 @@ mod tests {
                     answer = Some(buf[..n].to_vec());
                     break;
                 }
-                _ => std::thread::yield_now(),
+                _ => crate::testscale::idle_pause(),
             }
         }
 
@@ -3511,7 +3511,7 @@ mod tests {
             if let Ok(n) = host.tcp(a).recv_slice(&mut buf) {
                 got.extend_from_slice(&buf[..n]);
             }
-            std::thread::yield_now();
+            crate::testscale::idle_pause();
         }
 
         assert_eq!(
@@ -3614,7 +3614,7 @@ mod tests {
             if let Ok(n) = host.tcp(a).recv_slice(&mut buf) {
                 got.extend_from_slice(&buf[..n]);
             }
-            std::thread::yield_now();
+            crate::testscale::idle_pause();
         }
         assert_eq!(
             direct_recorder.targets(),
@@ -3668,7 +3668,7 @@ mod tests {
         for _ in 0..50 {
             tunnel.poll();
             host.poll();
-            std::thread::yield_now();
+            crate::testscale::idle_pause();
             if host.tcp(a).state() == tcp::State::Closed {
                 break;
             }
@@ -3814,7 +3814,7 @@ mod tests {
         while recorder.targets().is_empty() && Instant::now() < deadline {
             tunnel.poll();
             host.poll();
-            std::thread::yield_now();
+            crate::testscale::idle_pause();
         }
         assert_eq!(
             recorder.targets(),
@@ -3888,7 +3888,7 @@ mod tests {
             if host.tcp(handle).state() == tcp::State::Established {
                 return;
             }
-            std::thread::yield_now();
+            crate::testscale::idle_pause();
         }
         panic!(
             "the connection never established: {:?}",
@@ -3912,7 +3912,10 @@ mod tests {
             let mut buf = [0u8; 4096];
             match host.tcp(handle).recv_slice(&mut buf) {
                 Ok(0) => {}
-                Ok(n) => received.extend_from_slice(&buf[..n]),
+                Ok(n) => {
+                    received.extend_from_slice(&buf[..n]);
+                    crate::testscale::idle_progress();
+                }
                 Err(_) => {}
             }
             // `CloseWait` is the remote's FIN already arrived — the recv
@@ -3923,7 +3926,7 @@ mod tests {
             ) {
                 break;
             }
-            std::thread::yield_now();
+            crate::testscale::idle_pause();
         }
         received
     }
@@ -4273,8 +4276,9 @@ mod tests {
             let mut buf = [0u8; 4096];
             if let Ok(n) = host.tcp(handle).recv_slice(&mut buf) {
                 got.extend_from_slice(&buf[..n]);
+                crate::testscale::idle_progress();
             }
-            std::thread::yield_now();
+            crate::testscale::idle_pause();
         }
     }
 
@@ -4679,7 +4683,7 @@ mod tests {
             if let Ok(n) = host.tcp(a).recv_slice(&mut buf) {
                 got.extend_from_slice(&buf[..n]);
             }
-            std::thread::yield_now();
+            crate::testscale::idle_pause();
         }
         assert_eq!(
             recorder.targets(),
@@ -4746,7 +4750,7 @@ mod tests {
             if host.tcp(a).state() == tcp::State::Closed {
                 break;
             }
-            std::thread::yield_now();
+            crate::testscale::idle_pause();
         }
         assert_eq!(
             host.tcp(a).state(),
@@ -4870,7 +4874,7 @@ mod tests {
             {
                 break;
             }
-            std::thread::yield_now();
+            crate::testscale::idle_pause();
         }
         assert_eq!(
             (host.tcp(a).state(), host.tcp(b).state()),
@@ -4939,7 +4943,7 @@ mod tests {
             {
                 break;
             }
-            std::thread::yield_now();
+            crate::testscale::idle_pause();
         }
         assert_eq!(
             (host.tcp(a).state(), host.tcp(b).state()),

@@ -1080,7 +1080,7 @@ mod tests {
             {
                 break;
             }
-            std::thread::yield_now();
+            crate::testscale::idle_pause();
         }
         assert_eq!(
             host.tcp(cli_h).state(),

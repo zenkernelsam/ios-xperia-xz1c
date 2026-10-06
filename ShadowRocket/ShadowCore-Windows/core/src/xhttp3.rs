@@ -3189,7 +3189,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     assert!(Instant::now() < deadline, "expected EOF");
-                    std::thread::yield_now();
+                    crate::testscale::idle_pause();
                 }
                 Err(e) => panic!("read: {e}"),
             }

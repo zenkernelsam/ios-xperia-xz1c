@@ -3151,7 +3151,7 @@ mod session_tests {
                 Ok(n) => break n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     assert!(std::time::Instant::now() < deadline, "reply never arrived");
-                    std::thread::yield_now();
+                    crate::testscale::idle_pause();
                 }
                 Err(e) => panic!("recv: {e}"),
             }

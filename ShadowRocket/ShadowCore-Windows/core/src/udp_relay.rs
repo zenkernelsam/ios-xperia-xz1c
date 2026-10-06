@@ -545,7 +545,7 @@ mod tests {
                 Ok(Some(n)) => return Some(n),
                 Ok(None) => return None,
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::yield_now();
+                    crate::testscale::idle_pause();
                 }
                 Err(e) => panic!("recv: {e}"),
             }

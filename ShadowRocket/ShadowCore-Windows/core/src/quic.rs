@@ -1331,10 +1331,13 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut out = Vec::with_capacity(16384);
         let mut tx = Vec::with_capacity(16384);
         let deadline = Instant::now() + crate::testscale::dur_secs(30 as u64);
+        let moved = std::cell::Cell::new(false);
         while Instant::now() < deadline {
+            moved.set(false);
             let now = Instant::now();
             match sock.recv_from(&mut rx) {
                 Ok((n, src)) => {
+                    moved.set(true);
                     let data = BytesMut::from(&rx[..n]);
                     out.clear();
                     let ev = ep.handle(now, src, Some(local), None, data, &mut out);
@@ -1452,7 +1455,10 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             if served >= expected_conns && conns.is_empty() {
                 return;
             }
-            std::thread::yield_now();
+            if moved.get() {
+                crate::testscale::idle_progress();
+            }
+            crate::testscale::idle_pause();
         }
     }
 
@@ -2014,7 +2020,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 Ok(n) => panic!("echo {n} bytes"),
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                     assert!(Instant::now() < deadline, "echo never arrived");
-                    std::thread::yield_now();
+                    crate::testscale::idle_pause();
                 }
                 Err(e) => panic!("read: {e}"),
             }
@@ -2058,10 +2064,13 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut out = Vec::with_capacity(16384);
         let mut tx = Vec::with_capacity(16384);
         let deadline = Instant::now() + crate::testscale::dur_secs(10 as u64);
+        let moved = std::cell::Cell::new(false);
         while Instant::now() < deadline {
+            moved.set(false);
             let now = Instant::now();
             match sock.recv_from(&mut rx) {
                 Ok((n, src)) => {
+                    moved.set(true);
                     let data = BytesMut::from(&rx[..n]);
                     out.clear();
                     match ep.handle(now, src, Some(local), None, data, &mut out) {
@@ -2132,7 +2141,10 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     tx.clear();
                 }
             }
-            std::thread::yield_now();
+            if moved.get() {
+                crate::testscale::idle_progress();
+            }
+            crate::testscale::idle_pause();
         }
         let _ = report.send(None);
     }

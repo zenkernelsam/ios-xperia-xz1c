@@ -165,6 +165,36 @@ pub(crate) mod testscale {
     pub(crate) fn scaled(d: Duration) -> Duration {
         Duration::from_secs_f64(d.as_secs_f64() * factor())
     }
+
+    std::thread_local! {
+        static IDLE_SPINS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Cadence for test wait/drive loops. Under the 70% gate the suite
+    /// fills every affinitized core; a wait loop that `yield_now`s on each
+    /// pass spins at ~100% CPU and starves the helper threads/processes
+    /// (echo servers, quinn pumps, the quic-go peer) that must produce the
+    /// awaited data. Spin hot for the first 64 passes so sub-10ms sniff
+    /// windows stay reachable, then park 1ms per pass. `idle_progress`
+    /// resets the backoff when the loop observed real work.
+    pub(crate) fn idle_pause() {
+        let n = IDLE_SPINS.with(|c| {
+            let n = c.get();
+            c.set(n.saturating_add(1));
+            n
+        });
+        if n < 64 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Reset the `idle_pause` backoff after the loop did observable work
+    /// (bytes moved, a datagram arrived, a connection advanced).
+    pub(crate) fn idle_progress() {
+        IDLE_SPINS.with(|c| c.set(0));
+    }
 }
 
 fn main() {
