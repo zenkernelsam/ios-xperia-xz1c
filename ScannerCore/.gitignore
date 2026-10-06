@@ -5,3 +5,14 @@
 binaries/
 unpacked/
 .DS_Store
+
+# 真机测试样本 / 调试图像（体积大且含私人照片）
+*.ppm
+cap_test.jpg
+nul
+
+# 逆向工具状态
+analysis/.ida-mcp/
+
+# 编译产物
+ppm2png

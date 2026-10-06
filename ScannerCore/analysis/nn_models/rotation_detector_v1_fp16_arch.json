@@ -1,0 +1,76 @@
+{
+ "metadata": [
+  {
+   "metadataOutputVersion": "3.0",
+   "storagePrecision": "Float16",
+   "outputSchema": [
+    {
+     "isOptional": "0",
+     "keyType": "Int64",
+     "formattedType": "Dictionary (Int64 → Double)",
+     "type": "Dictionary",
+     "name": "Identity",
+     "shortDescription": ""
+    },
+    {
+     "isOptional": "0",
+     "formattedType": "Int64",
+     "type": "Int64",
+     "name": "classLabel",
+     "shortDescription": ""
+    }
+   ],
+   "modelParameters": [],
+   "specificationVersion": 4,
+   "computePrecision": "Float16",
+   "isUpdatable": "0",
+   "stateSchema": [],
+   "availability": {
+    "macOS": "10.15",
+    "tvOS": "13.0",
+    "visionOS": "1.0",
+    "watchOS": "6.0",
+    "iOS": "13.0",
+    "macCatalyst": "13.0"
+   },
+   "modelType": {
+    "name": "MLModelType_neuralNetworkClassifier"
+   },
+   "inputSchema": [
+    {
+     "height": "454",
+     "colorspace": "BGR",
+     "isOptional": "0",
+     "width": "454",
+     "isColor": "1",
+     "formattedType": "Image (Color 454 × 454)",
+     "hasSizeFlexibility": "0",
+     "type": "Image",
+     "shortDescription": "",
+     "name": "model_input"
+    }
+   ],
+   "classLabels": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "generatedClassName": "rotation_detector_v1_fp16",
+   "userDefinedMetadata": {
+    "com.github.apple.coremltools.version": "6.3.0",
+    "com.github.apple.coremltools.source": "tensorflow==2.12.0"
+   },
+   "neuralNetworkLayerTypeHistogram": {
+    "Concat": 8,
+    "ActivationReLU": 26,
+    "Transpose": 1,
+    "SoftmaxND": 1,
+    "PoolingINVALID": 3,
+    "Convolution": 26,
+    "ReduceMean": 1
+   },
+   "method": "predict"
+  }
+ ]
+}

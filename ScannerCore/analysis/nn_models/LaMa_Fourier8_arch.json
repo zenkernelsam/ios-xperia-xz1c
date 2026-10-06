@@ -1,0 +1,93 @@
+{
+ "metadata": [
+  {
+   "metadataOutputVersion": "3.0",
+   "storagePrecision": "Mixed (Float32, Palettized (8 bits))",
+   "outputSchema": [
+    {
+     "height": "512",
+     "colorspace": "RGB",
+     "isOptional": "0",
+     "width": "512",
+     "isColor": "1",
+     "formattedType": "Image (Color 512 × 512)",
+     "hasSizeFlexibility": "0",
+     "type": "Image",
+     "shortDescription": "",
+     "name": "output"
+    }
+   ],
+   "modelParameters": [],
+   "specificationVersion": 7,
+   "mlProgramOperationTypeHistogram": {
+    "Transpose": 288,
+    "Ios16.gather": 72,
+    "Crop": 3,
+    "Ios16.add": 109,
+    "Concat": 38,
+    "Ios16.convTranspose": 3,
+    "Ios16.sigmoid": 1,
+    "Ios16.greater": 1,
+    "Pad": 41,
+    "Ios16.sub": 55,
+    "Ios16.cast": 3,
+    "Ios16.conv": 114,
+    "Ios16.constexprLutToDense": 119,
+    "Ios16.relu": 80,
+    "SliceByIndex": 36,
+    "Stack": 18,
+    "Ios16.matmul": 216,
+    "Ios16.batchNorm": 39,
+    "Ios16.reshape": 288,
+    "Ios16.clip": 1,
+    "Ios16.mul": 185
+   },
+   "computePrecision": "Mixed (Float32, Int32)",
+   "isUpdatable": "0",
+   "stateSchema": [],
+   "availability": {
+    "macOS": "13.0",
+    "tvOS": "16.0",
+    "visionOS": "1.0",
+    "watchOS": "9.0",
+    "iOS": "16.0",
+    "macCatalyst": "16.0"
+   },
+   "modelType": {
+    "name": "MLModelType_mlProgram"
+   },
+   "userDefinedMetadata": {
+    "com.github.apple.coremltools.version": "7.0",
+    "com.github.apple.coremltools.source": "torch==2.1.0"
+   },
+   "inputSchema": [
+    {
+     "height": "512",
+     "colorspace": "RGB",
+     "isOptional": "0",
+     "width": "512",
+     "isColor": "1",
+     "formattedType": "Image (Color 512 × 512)",
+     "hasSizeFlexibility": "0",
+     "type": "Image",
+     "shortDescription": "",
+     "name": "image"
+    },
+    {
+     "height": "512",
+     "colorspace": "Grayscale",
+     "isOptional": "0",
+     "width": "512",
+     "isColor": "0",
+     "formattedType": "Image (Grayscale 512 × 512)",
+     "hasSizeFlexibility": "0",
+     "type": "Image",
+     "shortDescription": "",
+     "name": "mask"
+    }
+   ],
+   "generatedClassName": "LaMa_Fourier8",
+   "method": "predict"
+  }
+ ]
+}

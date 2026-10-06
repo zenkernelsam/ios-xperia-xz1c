@@ -1,0 +1,70 @@
+{
+ "metadata": [
+  {
+   "metadataOutputVersion": "3.0",
+   "storagePrecision": "Float16",
+   "outputSchema": [
+    {
+     "height": "224",
+     "colorspace": "Grayscale",
+     "isOptional": "0",
+     "width": "224",
+     "isColor": "0",
+     "formattedType": "Image (Grayscale 224 × 224)",
+     "hasSizeFlexibility": "0",
+     "type": "Image",
+     "shortDescription": "",
+     "name": "image_output"
+    }
+   ],
+   "modelParameters": [],
+   "specificationVersion": 4,
+   "computePrecision": "Float16",
+   "isUpdatable": "0",
+   "stateSchema": [],
+   "availability": {
+    "macOS": "10.15",
+    "tvOS": "13.0",
+    "visionOS": "1.0",
+    "watchOS": "6.0",
+    "iOS": "13.0",
+    "macCatalyst": "13.0"
+   },
+   "modelType": {
+    "name": "MLModelType_neuralNetwork"
+   },
+   "userDefinedMetadata": {
+    "com.github.apple.coremltools.version": "5.1.0",
+    "com.github.apple.coremltools.source": "tensorflow==2.6.2"
+   },
+   "inputSchema": [
+    {
+     "height": "224",
+     "colorspace": "RGB",
+     "isOptional": "0",
+     "width": "224",
+     "isColor": "1",
+     "formattedType": "Image (Color 224 × 224)",
+     "hasSizeFlexibility": "0",
+     "type": "Image",
+     "shortDescription": "",
+     "name": "input_5"
+    }
+   ],
+   "generatedClassName": "linknetTversky",
+   "neuralNetworkLayerTypeHistogram": {
+    "ActivationLinear": 71,
+    "ActivationReLU": 50,
+    "ReshapeStatic": 1,
+    "UnaryThreshold": 35,
+    "UpsampleINVALID": 5,
+    "Add": 14,
+    "Transpose": 1,
+    "Convolution": 68,
+    "PaddingConstant": 4,
+    "ActivationSigmoid": 1
+   },
+   "method": "predict"
+  }
+ ]
+}
