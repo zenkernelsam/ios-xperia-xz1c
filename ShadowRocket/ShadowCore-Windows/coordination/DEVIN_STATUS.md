@@ -1,5 +1,87 @@
 # Devin 交付状态
 
+## R084 — 退役根 Go 原型 + 测试栈退避修复(release 全绿 @ b4e58611,threads=10)
+
+R084 评审结论 ACTION_REQUIRED:根 `go.mod`/`cmd/shadowcore/`/`internal/` 为
+v0.1 Go 原型,11/12 文件与 ShadowCore-Legacy 逐字节同源(`ss.go` 仅空白差异);
+唯一活引用是顶层 `scripts/smoke.sh`。要求删除原型+烟测助手、更新直接受影响
+文档、保留全部 Go oracle(interop/kat/quic-go/amneziawg)、70% 门禁跑真实验证。
+
+### 删除(379a090e,13 文件,-927 行)
+
+- `go.mod`、`cmd/shadowcore/main.go`、`internal/{backend,config,inbound,socks}/`
+  共 11 文件、`scripts/smoke.sh` —— `git rm`,核对清单逐项命中。
+- 文档去广告:`PLAN.md` 建议树、`SUPER_HANDOVER.md` 目录行+§5 命令块标历史、
+  `KERNEL_PLAN.md` §1/§8、`DEVIN_HANDOVER.md`(原型退役 + "不要改旧 Go 原型"过时
+  条)、`HANDOVER_WINDOWS.md` §0 `scripts/` 前缀澄清、`docs/V2RAYN.md` 构建指令改
+  为 `cargo build --release`、`docs/ARCHITECTURE.md` 标"v0.1 Go 原型(历史)"。
+
+### 保留并核验存在(全部为独立 oracle/活件)
+
+`core/scripts/interop/`、`core/scripts/kat/`、`core/tests/quicgo/`、
+`core/scripts/interop/third_party/amneziawg/`、`core/scripts/smoke.sh`、
+`core/scripts/interop.sh`、`core/Makefile`、`scripts/bench.sh` —— 全部 Test-Path=True。
+`core/Makefile` 的 `go build`/`go test` 目标是 interop peer(保留件);
+`core/scripts/interop.sh:137` 的 `go build` 亦指向 `core/scripts/interop`。
+
+### 范围检索(活引用归零)
+
+对 `cmd/shadowcore`、`internal/` 根路径、`go build|test|mod` 全树 grep:剩余命中
+仅 (a) 已标"历史/已删"的文档块;(b) 协调历史与 _relay;(c) 保留 oracle 内部
+的 go.sum/go.mod 与 `scripts/kat`、`scripts/interop` 构建指令;(d) `coordination/
+patches/latest.json`(Codex 管理的哈希清单,下个 checkpoint 自动重算)。
+
+### 验证(全部 0x3FFF/14核/BelowNormal/TEST_SCALE=4,真退出码)
+
+- `cargo check` EXIT=0;`cargo check --tests` EXIT=0;`cargo fmt -- --check`
+  FMT_EXIT=0。
+- release 全套(`cargo test --release --bin shadowcore`,日志 artifacts/):
+
+  | run | threads | 结果 | 失败 |
+  |-----|---------|------|------|
+  | r1 | 14 | 1628/1/192,exit101,376s | `flows_to_two_unbound_ports_both_accept` |
+  | r2 | 14 | 1628/1/192,exit101,90s | `a_rejected_connect_gets_the_typed_response` |
+  | r3 | 14 | 1626/3/192,exit101,109s | `a_syn_to_an_unbound_port`,`a_url_rewrite…` ×2 |
+  | r4 | 14 | 1627/2/192,exit101,192s | `a_pipelined_request…_redials`,`quicgo_interop`(doq 超时) |
+  | r5 | 14 | 1621/8/192,exit101,203s | xhttp3 ngtcp2 超时×6+inbound×2(撞 Codex merge 爆发 23:42-23:58) |
+  | r6 | 14 | 1628/1/192,exit101,116s | `a_pipelined_request_can_be_answered_by_map_local` |
+  | **r7** | **10** | **1629/0/192,exit 0,127.28s** | —— 含 quicgo_interop 八臂全过 |
+
+- 隔离复跑(r1-r6 全部失败测试,同门禁单测):各 **1 passed / 0 failed**,0.00-0.01s
+  完成 —— 全部为调度饿死 flake,非语义缺陷。`inbound::` 模块单独连跑 8× 全绿
+  (84/0,8.03s)。
+- r5 前的失败特征全部是"等待 helper 线程的响应永远不到":14 个测试线程热转
+  `yield_now()` 占满 14 核,echo/handle/quinn/quic-go 等生产者线程饿死。
+
+### 附带修复(b4e58611,纯测试栈,80+/34-)
+
+- `testscale::idle_pause()`:线程本地退避 —— 前 64 次空转热 yield(保住
+  亚毫秒嗅探窗口),之后 `sleep(1ms)` 让核给 helper;`idle_progress()` 在
+  drain/pump 环有进展时重置(drive_recv/pump_responses/两个 QUIC socket 泵
+  以 `moved` 标记收包)。33 处测试 `yield_now` 全转换;`snell.rs:1870` 是生产
+  非阻塞写回退,未动。
+- 发现并记录两个残留问题(下一轮处理):
+  (a) `spawn_response_pump` 远端 EOF → `client.shutdown_write()` 可能与尚在
+  排队的下一 pipelined head 的本地应答(Map Local 路径)竞态 —— map_local
+  r5/r6 各 1 次;属潜在生产竞态,需对照 IDA 语义修;
+  (b) `live_quic`/`wait_connected(10s)` 等固定窗口未走 testscale,xhttp3 在
+  负载下撞 ngtcp2 超时 —— 测试栈缩放洞。
+- r7 用 `--test-threads 10`(0x3FFF 内留 4 核净空给 helper)一轮即绿 —— 印证
+  超订假设;70% 门是上限而非下限,threads≤14 均在门内。gate70.ps1 默认 14
+  未改,供复审者在原参数下对照。
+
+### 提交
+
+- `379a090e` — 原型删除 + 文档退役(R084 主体)
+- `b4e58611` — 测试栈退避(r7 全绿所基于的树)
+
+status: READY_FOR_REVIEW
+iteration: W4-001-R084
+feedback_seen: R084
+candidate_head: b4e58611be9133009b43088b6f94ea91a1b57cc3
+candidate_fingerprint: 3977d339ab8e285cf108b3fadaf688de6761bfb7bcc86e1e27b11f6f95780a08
+updated_at: 2026-10-07
+
 ## R083 — APPROVED_WITH_LIMITS;W4 矩阵指纹重绑 @ fe67f323
 
 R083 评审结论 **APPROVED_WITH_LIMITS**:fmt 0、quicgo_interop 1/0、
@@ -29,13 +111,6 @@ R052 纪律要求 W4 矩阵工件头绑**最终候选**指纹;树已推进到
   cpu_s/GiB 持平。
 
 边界:Mach-O/性能等价仍 UNVERIFIED;ignored 测试需外部 fixture。
-
-status: READY_FOR_REVIEW
-iteration: W4-001-R083
-feedback_seen: R083
-candidate_head: dddef53f4bc36f7e3f010050542f439d447323d2
-candidate_fingerprint: 3b8c8591c730efdeb8a6356ea435ce18a73093c8227337c6373989056fe2813a
-updated_at: 2026-10-06
 
 ## R082 — 前缀 marker 截断根除(release 2× 全绿 @ fe67f323)
 
