@@ -1,0 +1,48 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "socks-in",
+      "protocol": "socks",
+      "listen": "127.0.0.1",
+      "port": 2640,
+      "settings": {
+        "auth": "password",
+        "accounts": [
+          {
+            "user": "***be33c2",
+            "pass": "***9ffc87"
+          }
+        ],
+        "udp": false,
+        "timeout": 0
+      },
+      "sniffing": {
+        "enabled": false
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "shadowsocks",
+      "tag": "out",
+      "settings": {
+        "servers": [
+          {
+            "address": "127.0.0.1",
+            "port": 11394,
+            "method": "aes-256-gcm",
+            "password": "***95060a",
+            "level": 0
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "none"
+      }
+    }
+  ]
+}

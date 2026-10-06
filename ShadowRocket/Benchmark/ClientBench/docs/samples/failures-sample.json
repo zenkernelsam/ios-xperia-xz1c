@@ -1,0 +1,358 @@
+[
+  {
+    "core": "xray",
+    "node_id": "ss-e8c2a7e982ff3a",
+    "node_protocol": "ss",
+    "test": "l6_udp_echo",
+    "status": "unsupported",
+    "error_class": "unsupported_by_core",
+    "count": 3,
+    "examples": [
+      {
+        "attempt": 1,
+        "detail": "associate:command_not_supported;{\"reply\": 7}",
+        "started_at": "2026-10-03T18:26:35.236Z"
+      },
+      {
+        "attempt": 1,
+        "detail": "associate:command_not_supported;{\"reply\": 7}",
+        "started_at": "2026-10-03T18:26:35.252Z"
+      },
+      {
+        "attempt": 1,
+        "detail": "associate:command_not_supported;{\"reply\": 7}",
+        "started_at": "2026-10-03T18:26:35.256Z"
+      }
+    ]
+  },
+  {
+    "core": "xray",
+    "node_id": "direct-397f488f7bf291",
+    "node_protocol": "direct",
+    "test": "l6_udp_echo",
+    "status": "unsupported",
+    "error_class": "unsupported_by_core",
+    "count": 3,
+    "examples": [
+      {
+        "attempt": 1,
+        "detail": "associate:command_not_supported;{\"reply\": 7}",
+        "started_at": "2026-10-03T18:27:45.626Z"
+      },
+      {
+        "attempt": 1,
+        "detail": "associate:command_not_supported;{\"reply\": 7}",
+        "started_at": "2026-10-03T18:27:45.652Z"
+      },
+      {
+        "attempt": 1,
+        "detail": "associate:command_not_supported;{\"reply\": 7}",
+        "started_at": "2026-10-03T18:27:45.655Z"
+      }
+    ]
+  },
+  {
+    "core": "shadowcore",
+    "node_id": "direct-397f488f7bf291",
+    "node_protocol": "direct",
+    "test": "l6_quic",
+    "status": "unsupported",
+    "error_class": "unavailable_endpoint",
+    "count": 1,
+    "examples": [
+      {
+        "attempt": 1,
+        "detail": "no_quic_endpoint_in_fixture_matrix",
+        "started_at": "2026-10-03T18:23:36.696Z"
+      }
+    ]
+  },
+  {
+    "core": "shadowcore",
+    "node_id": "ss-e8c2a7e982ff3a",
+    "node_protocol": "ss",
+    "test": "l3_halfclose",
+    "status": "fail",
+    "error_class": null,
+    "count": 1,
+    "examples": [
+      {
+        "attempt": 1,
+        "detail": "half_close_response_received",
+        "started_at": "2026-10-03T18:24:13.013Z"
+      }
+    ]
+  },
+  {
+    "core": "shadowcore",
+    "node_id": "ss-e8c2a7e982ff3a",
+    "node_protocol": "ss",
+    "test": "l6_quic",
+    "status": "unsupported",
+    "error_class": "unavailable_endpoint",
+    "count": 1,
+    "examples": [
+      {
+        "attempt": 1,
+        "detail": "no_quic_endpoint_in_fixture_matrix",
+        "started_at": "2026-10-03T18:24:54.078Z"
+      }
+    ]
+  },
+  {
+    "core": "shadowcore",
+    "node_id": null,
+    "node_protocol": null,
+    "test": "l0_neg_port",
+    "status": "fail",
+    "error_class": "port_conflict",
+    "count": 1,
+    "examples": [
+      {
+        "attempt": 1,
+        "detail": "bind_retry_loop_or_hang",
+        "started_at": "2026-10-03T18:24:59.430Z"
+      }
+    ]
+  },
+  {
+    "core": "sing-box",
+    "node_id": "ss-e8c2a7e982ff3a",
+    "node_protocol": "ss",
+    "test": "l3_halfclose",
+    "status": "fail",
+    "error_class": "connect_failed",
+    "count": 1,
+    "examples": [
+      {
+        "attempt": 1,
+        "detail": "ConnectionError",
+        "started_at": "2026-10-03T18:25:07.291Z"
+      }
+    ]
+  },
+  {
+    "core": "sing-box",
+    "node_id": "ss-e8c2a7e982ff3a",
+    "node_protocol": "ss",
+    "test": "l6_quic",
+    "status": "unsupported",
+    "error_class": "unavailable_endpoint",
+    "count": 1,
+    "examples": [
+      {
+        "attempt": 1,
+        "detail": "no_quic_endpoint_in_fixture_matrix",
+        "started_at": "2026-10-03T18:25:46.669Z"
+      }
+    ]
+  },
+  {
+    "core": "xray",
+    "node_id": "ss-e8c2a7e982ff3a",
+    "node_protocol": "ss",
+    "test": "l2_dns_udp_socks",
+    "status": "unsupported",
+    "error_class": "unsupported_by_core",
+    "count": 1,
+    "examples": [
+      {
+        "attempt": 1,
+        "detail": "associate:command_not_supported;{\"answers\": [], \"reply\": 7}",
+        "started_at": "2026-10-03T18:25:52.215Z"
+      }
+    ]
+  },
+  {
+    "core": "xray",
+    "node_id": "ss-e8c2a7e982ff3a",
+    "node_protocol": "ss",
+    "test": "l2_nxdomain",
+    "status": "unsupported",
+    "error_class": "unsupported_by_core",
+    "count": 1,
+    "examples": [
+      {
+        "attempt": 1,
+        "detail": "associate:command_not_supported;{\"answers\": [], \"reply\": 7}",
+        "started_at": "2026-10-03T18:25:52.215Z"
+      }
+    ]
+  },
+  {
+    "core": "xray",
+    "node_id": "ss-e8c2a7e982ff3a",
+    "node_protocol": "ss",
+    "test": "l2_timeout_retry",
+    "status": "unsupported",
+    "error_class": "unsupported_by_core",
+    "count": 1,
+    "examples": [
+      {
+        "attempt": 1,
+        "detail": "associate:command_not_supported;{\"answers\": [], \"reply\": 7}",
+        "started_at": "2026-10-03T18:25:52.215Z"
+      }
+    ]
+  },
+  {
+    "core": "xray",
+    "node_id": "ss-e8c2a7e982ff3a",
+    "node_protocol": "ss",
+    "test": "l6_udp_burst",
+    "status": "unsupported",
+    "error_class": "unsupported_by_core",
+    "count": 1,
+    "examples": [
+      {
+        "attempt": 1,
+        "detail": "associate:command_not_supported;{\"reply\": 7}",
+        "started_at": "2026-10-03T18:26:35.259Z"
+      }
+    ]
+  },
+  {
+    "core": "xray",
+    "node_id": "ss-e8c2a7e982ff3a",
+    "node_protocol": "ss",
+    "test": "l6_quic",
+    "status": "unsupported",
+    "error_class": "unavailable_endpoint",
+    "count": 1,
+    "examples": [
+      {
+        "attempt": 1,
+        "detail": "no_quic_endpoint_in_fixture_matrix",
+        "started_at": "2026-10-03T18:26:35.259Z"
+      }
+    ]
+  },
+  {
+    "core": "sing-box",
+    "node_id": "direct-397f488f7bf291",
+    "node_protocol": "direct",
+    "test": "l3_halfclose",
+    "status": "fail",
+    "error_class": "connect_failed",
+    "count": 1,
+    "examples": [
+      {
+        "attempt": 1,
+        "detail": "ConnectionError",
+        "started_at": "2026-10-03T18:26:44.590Z"
+      }
+    ]
+  },
+  {
+    "core": "sing-box",
+    "node_id": "direct-397f488f7bf291",
+    "node_protocol": "direct",
+    "test": "l6_quic",
+    "status": "unsupported",
+    "error_class": "unavailable_endpoint",
+    "count": 1,
+    "examples": [
+      {
+        "attempt": 1,
+        "detail": "no_quic_endpoint_in_fixture_matrix",
+        "started_at": "2026-10-03T18:27:13.830Z"
+      }
+    ]
+  },
+  {
+    "core": "xray",
+    "node_id": "direct-397f488f7bf291",
+    "node_protocol": "direct",
+    "test": "l2_dns_udp_socks",
+    "status": "unsupported",
+    "error_class": "unsupported_by_core",
+    "count": 1,
+    "examples": [
+      {
+        "attempt": 1,
+        "detail": "associate:command_not_supported;{\"answers\": [], \"reply\": 7}",
+        "started_at": "2026-10-03T18:27:19.739Z"
+      }
+    ]
+  },
+  {
+    "core": "xray",
+    "node_id": "direct-397f488f7bf291",
+    "node_protocol": "direct",
+    "test": "l2_nxdomain",
+    "status": "unsupported",
+    "error_class": "unsupported_by_core",
+    "count": 1,
+    "examples": [
+      {
+        "attempt": 1,
+        "detail": "associate:command_not_supported;{\"answers\": [], \"reply\": 7}",
+        "started_at": "2026-10-03T18:27:19.739Z"
+      }
+    ]
+  },
+  {
+    "core": "xray",
+    "node_id": "direct-397f488f7bf291",
+    "node_protocol": "direct",
+    "test": "l2_timeout_retry",
+    "status": "unsupported",
+    "error_class": "unsupported_by_core",
+    "count": 1,
+    "examples": [
+      {
+        "attempt": 1,
+        "detail": "associate:command_not_supported;{\"answers\": [], \"reply\": 7}",
+        "started_at": "2026-10-03T18:27:19.740Z"
+      }
+    ]
+  },
+  {
+    "core": "xray",
+    "node_id": "direct-397f488f7bf291",
+    "node_protocol": "direct",
+    "test": "l6_udp_burst",
+    "status": "unsupported",
+    "error_class": "unsupported_by_core",
+    "count": 1,
+    "examples": [
+      {
+        "attempt": 1,
+        "detail": "associate:command_not_supported;{\"reply\": 7}",
+        "started_at": "2026-10-03T18:27:45.657Z"
+      }
+    ]
+  },
+  {
+    "core": "xray",
+    "node_id": "direct-397f488f7bf291",
+    "node_protocol": "direct",
+    "test": "l6_quic",
+    "status": "unsupported",
+    "error_class": "unavailable_endpoint",
+    "count": 1,
+    "examples": [
+      {
+        "attempt": 1,
+        "detail": "no_quic_endpoint_in_fixture_matrix",
+        "started_at": "2026-10-03T18:27:45.657Z"
+      }
+    ]
+  },
+  {
+    "core": "shadowcore",
+    "node_id": null,
+    "node_protocol": null,
+    "test": "l0_neg_config",
+    "status": "fail",
+    "error_class": "config_invalid",
+    "count": 1,
+    "examples": [
+      {
+        "attempt": 1,
+        "detail": "exit_0_on_bad_config",
+        "started_at": "2026-10-03T18:27:51.027Z"
+      }
+    ]
+  }
+]

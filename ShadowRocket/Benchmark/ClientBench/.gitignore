@@ -1,0 +1,16 @@
+# ClientBench — never commit secrets or run artifacts
+artifacts/
+work/
+*.local.json
+secrets.local.json
+secrets.json
+.subscription-url
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+.tools/
+*.egg-info/
+# core binaries are passed via CLI flags; never copied in
+*.exe
+*.log

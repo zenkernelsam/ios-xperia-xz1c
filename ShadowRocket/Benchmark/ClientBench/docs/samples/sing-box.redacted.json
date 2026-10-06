@@ -1,0 +1,29 @@
+{
+  "log": {
+    "level": "warn",
+    "timestamp": true
+  },
+  "inbounds": [
+    {
+      "type": "socks",
+      "tag": "in",
+      "listen": "127.0.0.1",
+      "listen_port": 14558,
+      "users": [
+        {
+          "username": "***44c3d1",
+          "password": "***d4e25e"
+        }
+      ]
+    }
+  ],
+  "outbounds": [
+    {
+      "server": "127.0.0.1",
+      "server_port": 11394,
+      "type": "shadowsocks",
+      "method": "aes-256-gcm",
+      "password": "***95060a"
+    }
+  ]
+}

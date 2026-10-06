@@ -1,0 +1,16 @@
+[project]
+name = "clientbench"
+version = "0.2.0"
+description = "Subscription-driven multi-core proxy client benchmark (ShadowCore / Xray / sing-box)"
+requires-python = ">=3.10"
+dependencies = ["psutil>=5.9", "PyYAML>=6.0"]
+
+[project.optional-dependencies]
+test = ["pytest>=8.0", "cryptography>=41.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --tb=short"
+markers = [
+    "integration: needs real core binaries and local peers (skipped unless present)",
+]

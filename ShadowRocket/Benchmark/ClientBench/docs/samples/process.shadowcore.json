@@ -1,0 +1,30 @@
+{
+ "root_pid": 22152,
+ "argv_digest": "6897e3ddf4b7ffdc",
+ "command": [
+  "shadowcore.exe",
+  "-config",
+  "shadowcore.json"
+ ],
+ "config_hash": "20a1fdbd41c5330d",
+ "socks_port": 4004,
+ "spawn_ms": 80.81959999981336,
+ "socks_ready_ms": 378.09610000022076,
+ "job_assigned": true,
+ "teardown_ms": 21.318600000086008,
+ "all_descendants_exited": true,
+ "orphan_pids": [],
+ "root_exit_code": 1,
+ "temp_files_cleaned": true,
+ "listening_ports_cleaned": true,
+ "samples": 232,
+ "peak_rss_bytes": 19779584,
+ "peak_private_bytes": 10702848,
+ "total_cpu_ms": 40765.625,
+ "peak_threads": 25,
+ "peak_handles": 281,
+ "peak_conns": 33,
+ "final_rss_bytes": 18264064,
+ "final_handles": 206,
+ "sampler_limitations": []
+}

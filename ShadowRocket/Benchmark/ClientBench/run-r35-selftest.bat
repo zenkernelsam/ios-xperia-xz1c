@@ -1,0 +1,4 @@
+@echo off
+cd /d "C:\Users\Cisco He\Desktop\Git\Patch\ShadowRocket\Benchmark\ClientBench"
+python run-capped.py python -m clientbench selftest --tests all --out artifacts/audit-r35 --shadowcore-bin "C:\Users\Cisco He\Desktop\Git\Patch\ShadowRocket\ShadowCore-Windows\core\target\x86_64-pc-windows-gnullvm\release\shadowcore.exe" --xray-bin "C:\Users\Cisco He\Desktop\Git\Patch\ShadowRocket\ShadowCore-Windows\.tools\peers\xray\xray.exe" --sing-box-bin "C:\Users\Cisco He\Desktop\Git\Patch\ShadowRocket\ShadowCore-Windows\.tools\peers\sing-box-1.14.1-windows-amd64\sing-box.exe" --ss-peer-bin "C:\Users\Cisco He\Desktop\Git\Patch\ShadowRocket\ShadowCore-Windows\core\artifacts\interop-w2\ss_server.exe" --speedtest-bin "C:\Users\Cisco He\Desktop\Git\Patch\ShadowRocket\ShadowCore-Windows\.tools\peers\speedtest-go-1.8.3-windows-amd64\speedtest-go.exe" --emit-local-ss 8388 > selftest-r35.log 2>&1
+echo EXITCODE=%ERRORLEVEL% >> selftest-r35.log

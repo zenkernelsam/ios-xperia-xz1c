@@ -1,0 +1,6 @@
+psutil>=5.9
+PyYAML>=6.0
+pytest>=8.0
+# test/mock-side only: real SS-AEAD UDP forwarder (cryptography is NOT
+# needed by the benchmark core itself)
+cryptography>=41.0

@@ -1,0 +1,69 @@
+{
+  "run_id": "20261003-145816-hr4f",
+  "started_at": "2026-10-03T06:58:16.445Z",
+  "seed": 42,
+  "tests": [
+    "l0",
+    "l1",
+    "l2",
+    "l3",
+    "l4",
+    "l5",
+    "l6",
+    "l7"
+  ],
+  "endpoint": "http://<ip>:11392/ok",
+  "cores": {
+    "xray": {
+      "version": "Xray 26.3.27 (Xray, Penetrates Everything.) d2758a0 (go1.26.1 windows/amd64)",
+      "bin_sha256": "15c2d007954ac53b",
+      "path_sha256": "d24b000593d7"
+    },
+    "shadowcore": {
+      "version": "shadowcore 0.2.0 (Rust, foundation)",
+      "bin_sha256": "a0157e4ba24791e4",
+      "path_sha256": "e7628fb0662d"
+    },
+    "sing-box": {
+      "version": "sing-box version 1.14.1",
+      "bin_sha256": "b838de45bd0b2e6d",
+      "path_sha256": "0f206ccb1dd4"
+    }
+  },
+  "timeouts": {
+    "socks": 8.0,
+    "l1": 15.0
+  },
+  "machine": {
+    "os": "Windows",
+    "os_release": "11",
+    "os_version": "10.0.22631",
+    "machine": "AMD64",
+    "python": "3.12.10",
+    "cpu": "Intel64 Family 6 Model 154 Stepping 0, GenuineIntel",
+    "cpu_cores": 20,
+    "ram_bytes": 34118057984,
+    "power_plan": "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (高性能)",
+    "load_1m": 0.0,
+    "cpu_percent_now": 3.1,
+    "boot_time": 1791006686.2785778
+  },
+  "nodes_total": 1,
+  "subscriptions": [],
+  "comparison_classes": [
+    "xray",
+    "shadowcore",
+    "sing-box",
+    "direct",
+    "runner"
+  ],
+  "limitations": [
+    "exit_ip_only_when_endpoint_reports_it",
+    "no_geoip_lookup",
+    "sampler_overhead_not_subtracted",
+    "packettunnel_performance_unverified",
+    "shadowcore_loopback_auth_not_enforced"
+  ],
+  "schema_version": 1,
+  "tool_version": "0.2.0"
+}

@@ -1,0 +1,14 @@
+{
+  "listen": "127.0.0.1:4004",
+  "servers": [
+    {
+      "type": "Shadowsocks",
+      "host": "127.0.0.1",
+      "port": 11394,
+      "password": "***95060a",
+      "method": "aes-256-gcm",
+      "udp": 1,
+      "title": "local-ss-fixture"
+    }
+  ]
+}
