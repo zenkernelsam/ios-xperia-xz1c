@@ -14,7 +14,16 @@ set -uo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$DIR"
 
-BIN="${BIN:-$DIR/../../binaries/PacketTunnel}"
+BIN="${BIN:-$DIR/../../../binaries/PacketTunnel}"
+# 归档后注意: 这里原来是 $DIR/../../binaries/... (当时在 analysis/ptcall)。
+# 归档到 Benchmark/Archive/ptcall 后要多一层 —— 这次搬家就漏了它, 所以现在写成自相对;
+# 找不到时自动退到仓库根与同步夹里的副本位置。
+if [[ ! -f "$BIN" ]]; then
+    for c in "$DIR/../../../PacketTunnel" \
+             "$HOME/Library/CloudStorage/飞牛同步-HomeNAS/ShadowCore_Original/PacketTunnel"; do
+        [[ -f "$c" ]] && { BIN="$c"; break; }
+    done
+fi
 KEY="${KEY:-000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f}"
 NONCE="${NONCE:-a0a1a2a3a4a5a6a7a8a9aaab}"
 PT="${PT:-000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f}"
