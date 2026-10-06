@@ -1134,7 +1134,7 @@ mod tests {
         thread::spawn(move || {
             let (mut s, _) = l.accept().unwrap();
             let mut b = [0u8; 4096];
-            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = s.set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)));
             while s.read(&mut b).map(|n| n > 0).unwrap_or(false) {}
         });
         let io = TcpStream::connect(addr).unwrap();

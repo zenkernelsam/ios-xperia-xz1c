@@ -423,7 +423,6 @@ mod inbound_tests {
     use super::*;
     use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;
-    use std::time::Duration;
 
     /// Boot our inbound on a thread with a Direct backend; returns its port.
     fn serve_our_inbound(mode: crate::inbound::Mode) -> u16 {
@@ -441,7 +440,8 @@ mod inbound_tests {
         let mut c = TcpStream::connect(("127.0.0.1", sb_port)).unwrap();
         c.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
             .unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        c.set_read_timeout(Some(crate::testscale::dur_secs(10 as u64)))
+            .unwrap();
         let mut head = Vec::new();
         let mut b = [0u8; 1024];
         while !head.ends_with(b"\r\n\r\n") {

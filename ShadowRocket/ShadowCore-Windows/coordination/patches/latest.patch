@@ -1,274 +1,83 @@
-diff --git a/ShadowRocket/ShadowCore-Windows/core/src/backend/hysteria.rs b/ShadowRocket/ShadowCore-Windows/core/src/backend/hysteria.rs
-index 567e2e6a345c179d4c1aa3f9d5d915afa60b5dfe..c7e3f28ed193bbd3d72e307f760dc3d404fbbf59 100644
---- a/ShadowRocket/ShadowCore-Windows/core/src/backend/hysteria.rs
-+++ b/ShadowRocket/ShadowCore-Windows/core/src/backend/hysteria.rs
-@@ -861,6 +861,13 @@ impl Session {
-         Ok(())
-     }
- 
-+    /// A `pump` is owed without a socket wake — a conn timer (retransmit,
-+    /// ACK delay, keepalive, idle) or the 30 s `hopTimer` firing. Lets
-+    /// stream ops that can proceed skip the full pump.
-+    fn pump_due(&mut self) -> bool {
-+        self.q.timer_due() || self.hop_at.is_some_and(|at| Instant::now() >= at)
-+    }
+diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-40-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-40-to-devin.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a0703215b0b06cc0e2ce975d36ecde13fd15add
+--- /dev/null
++++ b/ShadowRocket/ShadowCore-Windows/_relay/round-40-to-devin.md
+@@ -0,0 +1,35 @@
++# R083 — release-gate reproducibility after quic-go and test harness fixes
 +
-     /// Pump the transport and feed the H3 control channels / auth response.
-     fn pump(&mut self) -> io::Result<()> {
-         if self.dead.is_some() {
-@@ -1338,7 +1345,13 @@ impl HyStream {
-     /// poll interval. The session mutex is **released while parked** —
-     /// a blocked reader must not starve the sibling writer on the same
-     /// stream.
-+    ///
-+    /// Event-driven like `doReceiveDataWithSocket:`: the pump (socket
-+    /// drain + H3 control feeds) runs only when the socket wakes, when a
-+    /// timer/hop is due (`pump_due`), or for an `nb` one-shot — an op
-+    /// that proceeds immediately pays no session bookkeeping.
-     fn io<R>(&self, mut op: impl FnMut(&mut Session) -> io::Result<R>) -> io::Result<R> {
-+        let mut woke = true;
-         loop {
-             let mut s = self.sess.lock().expect("hysteria session");
-             if self.killed.load(std::sync::atomic::Ordering::Acquire) {
-@@ -1350,7 +1363,9 @@ impl HyStream {
-             if let Some(e) = s.dead.take() {
-                 return Err(io::Error::new(io::ErrorKind::ConnectionAborted, e));
-             }
--            s.pump()?;
-+            if std::mem::replace(&mut woke, false) || self.nb.get() || s.pump_due() {
-+                s.pump()?;
-+            }
-             match op(&mut s) {
-                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock && !self.nb.get() => {
-                     let fd = s.q.poll_socket();
-@@ -1362,6 +1377,7 @@ impl HyStream {
-                         }
-                         None => std::thread::sleep(Duration::from_millis(50)),
-                     }
-+                    woke = true;
-                 }
-                 r => return r,
-             }
-diff --git a/ShadowRocket/ShadowCore-Windows/core/src/backend/tuic.rs b/ShadowRocket/ShadowCore-Windows/core/src/backend/tuic.rs
-index 0cf552c541635df659a1b592bb5c85ba9d7c7c02..ed01ffe66349f58bad9241196b5305cf1467a0a5 100644
---- a/ShadowRocket/ShadowCore-Windows/core/src/backend/tuic.rs
-+++ b/ShadowRocket/ShadowCore-Windows/core/src/backend/tuic.rs
-@@ -461,6 +461,15 @@ impl Session {
-         })
-     }
- 
-+    /// A `pump` is owed without a socket wake — a conn timer (retransmit,
-+    /// ACK delay, keepalive, idle), the 30 s `hopTimer`, or the 10 s
-+    /// heartbeat. Lets stream ops that can proceed skip the full pump.
-+    fn pump_due(&mut self) -> bool {
-+        self.q.timer_due()
-+            || self.hop_at.is_some_and(|at| Instant::now() >= at)
-+            || (self.version != 0 && self.q.is_connected() && self.last_hb.elapsed() >= HEARTBEAT)
-+    }
++review_id: R083
++task_id: QUIC-quicgo-release-reproducibility-after-r081
++reviewed_branch: main
++reviewed_head: 2a868f48c15a12d8bdb352ef1c9e176fd33a7f04
++candidate_head: 2a868f48c15a12d8bdb352ef1c9e176fd33a7f04
++candidate_fingerprint: 3b8c8591c730efdeb8a6356ea435ce18a73093c8227337c6373989056fe2813a
++decision: APPROVED_WITH_LIMITS
 +
-     /// Pump the transport, fire the heartbeat, and drain inbound datagrams +
-     /// uni-stream commands into the codec's `inbound` queue.
-     fn pump(&mut self) -> io::Result<()> {
-@@ -787,7 +796,14 @@ impl TuicStream {
-     /// `nb` callers keep raw `WouldBlock`; a kill aborts the park within
-     /// one 50 ms poll interval. The session mutex is **released while
-     /// parked** — a blocked reader must not starve the sibling writer.
-+    ///
-+    /// Event-driven like `doReceiveDataWithSocket:`: the pump (socket
-+    /// drain + datagram/uni feeds + heartbeat) runs only when the socket
-+    /// wakes, when a timer/hop/heartbeat is due (`pump_due`), or for an
-+    /// `nb` one-shot — an op that proceeds immediately pays no session
-+    /// bookkeeping.
-     fn io<R>(&self, mut op: impl FnMut(&mut Session) -> io::Result<R>) -> io::Result<R> {
-+        let mut woke = true;
-         loop {
-             let mut s = self.sess.lock().expect("tuic session");
-             if self.killed.load(std::sync::atomic::Ordering::Acquire) {
-@@ -799,7 +815,9 @@ impl TuicStream {
-             if let Some(e) = s.dead.take() {
-                 return Err(io::Error::new(io::ErrorKind::ConnectionAborted, e));
-             }
--            s.pump()?;
-+            if std::mem::replace(&mut woke, false) || self.nb.get() || s.pump_due() {
-+                s.pump()?;
-+            }
-             match op(&mut s) {
-                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock && !self.nb.get() => {
-                     let fd = s.q.poll_socket();
-@@ -811,6 +829,7 @@ impl TuicStream {
-                         }
-                         None => std::thread::sleep(std::time::Duration::from_millis(50)),
-                     }
-+                    woke = true;
-                 }
-                 r => return r,
-             }
-diff --git a/ShadowRocket/ShadowCore-Windows/core/src/quic.rs b/ShadowRocket/ShadowCore-Windows/core/src/quic.rs
-index b2c857ed89abce851f87e4cd7e506568af611d4c..24aaf82529ffef3eb85f45548bc4fe5d5888256a 100644
---- a/ShadowRocket/ShadowCore-Windows/core/src/quic.rs
-+++ b/ShadowRocket/ShadowCore-Windows/core/src/quic.rs
-@@ -151,6 +151,9 @@ pub struct Quic {
-     tx_scratch: Vec<u8>,
-     rx_scratch: Vec<u8>,
-     ep_scratch: Vec<u8>,
-+    /// Reusable obfs buffer — `unwrap`/`wrap` need a `Vec`, so one per-packet
-+    /// allocation is avoided by keeping the buffer between datagrams.
-+    obfs_scratch: Vec<u8>,
- }
- 
- impl Quic {
-@@ -233,6 +236,7 @@ impl Quic {
-             tx_scratch: Vec::with_capacity(16384),
-             rx_scratch: vec![0u8; RX_CAP],
-             ep_scratch: Vec::with_capacity(16384),
-+            obfs_scratch: Vec::with_capacity(2048),
-         };
-         // Emit the Initial packet.
-         q.flush_tx();
-@@ -287,13 +291,22 @@ impl Quic {
-                 Ok(0) => {}
-                 Ok(n) => {
-                     self.rx_count += 1;
--                    let mut raw = self.rx_scratch[..n].to_vec();
--                    if let Some(obfs) = &mut self.obfs {
--                        if !obfs.unwrap(&mut raw) {
--                            continue;
-+                    // `recvmsg` -> `read_pkt`: the scratch datagram is handed
-+                    // to the endpoint in one owned copy (`BytesMut` is taken
-+                    // by quinn) — no intermediate `Vec`. The obfs path needs
-+                    // a mutable `Vec`, served by the reusable scratch.
-+                    let data = match self.obfs.as_mut() {
-+                        Some(obfs) => {
-+                            self.obfs_scratch.clear();
-+                            self.obfs_scratch
-+                                .extend_from_slice(&self.rx_scratch[..n]);
-+                            if !obfs.unwrap(&mut self.obfs_scratch) {
-+                                continue;
-+                            }
-+                            BytesMut::from(&self.obfs_scratch[..])
-                         }
--                    }
--                    let data = BytesMut::from(&raw[..]);
-+                        None => BytesMut::from(&self.rx_scratch[..n]),
-+                    };
-                     self.ep_scratch.clear();
-                     match self.ep.handle(
-                         now,
-@@ -309,12 +322,15 @@ impl Quic {
-                             }
-                         }
-                         Some(DatagramEvent::Response(t)) => {
--                            let pkt = self.ep_scratch[..t.size].to_vec();
-                             // `self.remote`, not `t.destination` — the binary's
-                             // dispatch socket is connect()ed, so every wire
-                             // packet goes to the *current* remote (which a hop
--                            // may have just moved).
--                            self.send_wire(&pkt, self.remote);
-+                            // may have just moved). The scratch is moved out,
-+                            // sent as a slice, and put back — zero copy.
-+                            let buf = std::mem::take(&mut self.ep_scratch);
-+                            self.send_wire(&buf[..t.size], self.remote);
-+                            self.ep_scratch = buf;
-+                            self.ep_scratch.clear();
-                         }
-                         Some(DatagramEvent::NewConnection(_)) | None => {}
-                     }
-@@ -383,10 +399,11 @@ impl Quic {
-     /// transient arm — suspend writes and retry; the datagram may drop,
-     /// QUIC retransmits. Every other errno is fatal and recorded once.
-     fn send_wire(&mut self, payload: &[u8], dest: SocketAddr) {
--        let r = if let Some(obfs) = &mut self.obfs {
--            let mut pkt = payload.to_vec();
--            obfs.wrap(&mut pkt);
--            self.sock.send_to(&pkt, dest)
-+        let r = if self.obfs.is_some() {
-+            self.obfs_scratch.clear();
-+            self.obfs_scratch.extend_from_slice(payload);
-+            self.obfs.as_mut().unwrap().wrap(&mut self.obfs_scratch);
-+            self.sock.send_to(&self.obfs_scratch, dest)
-         } else {
-             self.sock.send_to(payload, dest)
-         };
-@@ -410,9 +427,12 @@ impl Quic {
-         self.tx_scratch.clear();
-         self.pending_tx = false;
-         while let Some(t) = self.conn.poll_transmit(now, 1, &mut self.tx_scratch) {
--            let pkt = self.tx_scratch[..t.size].to_vec();
-+            // Move the scratch out, send it as a slice, put it back — a
-+            // transmit reaches `sendmsg` without a per-packet `Vec` copy.
-+            let buf = std::mem::take(&mut self.tx_scratch);
-+            self.send_wire(&buf[..t.size], self.remote);
-+            self.tx_scratch = buf;
-             self.tx_scratch.clear();
--            self.send_wire(&pkt, self.remote);
-             self.pending_tx = true; // may still have more queued
-         }
-     }
-@@ -436,6 +456,15 @@ impl Quic {
-         Ok(())
-     }
- 
-+    /// A conn timer (retransmit, ACK delay, keepalive, idle) has come due —
-+    /// the pump is owed even when no socket wake has fired, so ops that
-+    /// never block still service deadlines.
-+    pub fn timer_due(&mut self) -> bool {
-+        self.conn
-+            .poll_timeout()
-+            .is_some_and(|t| t <= Instant::now())
-+    }
++PID 18428 was confirmed first as ShadowCore-Continue-in-CLI; ClientBench PID
++27620 was not used. Candidate matched before testing. All commands used the
++70% affinity gate (`GATE_AFFINITY=0x3FFF`, 14/20 cores, BelowNormal,
++14 jobs/threads).
 +
-     /// Wait on the socket up to `wait`, then pump. The poll loop's wakeup —
-     /// also how a caller blocks on a timer it can't observe directly.
-     pub fn poll_wait(&mut self, wait: Duration) -> io::Result<()> {
-@@ -803,15 +832,23 @@ impl QuicStream {
- }
++## Real commands and exit codes
++
++- `gate70.ps1 fmt -- --check` → **0**.
++- `gate70.ps1 test --bin shadowcore quicgo_interop` → **1 passed / 0 failed**, **0**.
++- Independent sequential `gate70.ps1 test --release --bin shadowcore` →
++  **1629 passed / 0 failed / 192 ignored**, **0**.
++- Two inbound tests previously failing in R082 were isolated under the same
++  gate and each passed **1/0**, exit **0**.
++
++## Findings and limits
++
++The release gate is now reproducibly green after the test-harness fixes. The
++quic-go eight-arm interop remains green, and the prior failures were traced to
++test scheduling and timeout budget issues rather than production protocol
++failures. I found no new defect in the candidate.
++
++This is **APPROVED_WITH_LIMITS**. Mach-O/PacketTunnel execution and
++performance equivalence remain unverified; ignored tests still require their
++external fixtures. Future compile/test work must use the affinity gate and
++must not run a full CPU load.
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
+index e9c9d06527134587d89c502f273a03d807444376..0097f81b56c7d75fa196139c8628f889667114d5 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
++++ b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
+@@ -365,6 +365,13 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
+ - R082 decision: CHANGES_REQUESTED. Targeted quicgo 1/0 and fmt 0, but independent release 1627/2/192 exit 101; the two failures isolate to 1/0 reruns. Full release reproducibility remains unresolved.
+ - Required: preserve raw failures and obtain a same-tree full release exit 0 under the 70% affinity gate before approval.
  
- impl QuicStream {
--    /// One pump-and-op round; `nb == false` parks on the UDP socket and
--    /// retries until the stream moves or the connection dies — the
--    /// synchronous shape of `DLWQuicSocket`'s dispatch-source callback
--    /// loop. `killed` is checked every round so `Stream::kill` wakes a
--    /// parked op within one poll interval. The session mutex is
--    /// **released while parked**: a blocked reader must not starve the
--    /// sibling writer (the dup'd halves share this lock), and both must
--    /// still see `killed` the next round.
-+    /// One op attempt per round, mirroring the binary's event-driven shape:
-+    /// the dispatch-source read callback (`doReceiveDataWithSocket:`) runs
-+    /// the pump only when the socket wakes — an op that can proceed does
-+    /// not drag a full socket drain / event walk / H3 feed along. `nb ==
-+    /// false` parks on the UDP socket and retries until the stream moves
-+    /// or the connection dies. `killed` is checked every round so
-+    /// `Stream::kill` wakes a parked op within one poll interval. The
-+    /// session mutex is **released while parked**: a blocked reader must
-+    /// not starve the sibling writer (the dup'd halves share this lock),
-+    /// and both must still see `killed` the next round.
-+    ///
-+    /// `woke` starts `true` so the first attempt still pumps once (fresh
-+    /// inbound for one-shot semantics); afterwards the pump runs only on
-+    /// socket wakes (`WouldBlock` -> park -> pump) or when a conn timer is
-+    /// due (`timer_due` — retransmit/ACK/keepalive/idle deadlines).
-     fn io<R>(&self, mut op: impl FnMut(&mut StreamInner) -> io::Result<R>) -> io::Result<R> {
-+        let mut woke = true;
-         loop {
-             let mut s = self.inner.m.lock().expect("quic stream");
-             if self.inner.killed.load(std::sync::atomic::Ordering::Acquire) {
-@@ -830,8 +867,10 @@ impl QuicStream {
-                 };
-                 return Err(io::Error::new(io::ErrorKind::ConnectionAborted, named));
-             }
--            s.q.pump()?;
-             let nb = s.nb;
-+            if std::mem::replace(&mut woke, false) || nb || s.q.timer_due() {
-+                s.q.pump()?;
-+            }
-             match op(&mut s) {
-                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock && !nb => {
-                     // Park WITHOUT the lock: `poll` on the raw socket —
-@@ -845,6 +884,7 @@ impl QuicStream {
-                         }
-                         None => std::thread::sleep(Duration::from_millis(50)),
-                     }
-+                    woke = true;
-                 }
-                 r => return r,
-             }
++## R083 checkpoint (2026-10-06)
++
++- Candidate `2a868f48c15a12d8bdb352ef1c9e176fd33a7f04`; fingerprint `3b8c8591c730efdeb8a6356ea435ce18a73093c8227337c6373989056fe2813a`; candidate matched before and after testing.
++- PID 18428 ShadowCore screen was read first; ClientBench PID 27620 was not used.
++- R083 decision: APPROVED_WITH_LIMITS. Sequential same-tree release now passes 1629/0/192 exit 0; quicgo_interop 1/0; fmt 0; the two prior inbound failures isolate to 1/0 runs.
++- Limits: Mach-O/PacketTunnel runtime and performance equivalence; ignored external-fixture tests. All future compile/test runs must use the affinity gate.
++
+ ## R081 checkpoint (2026-10-06)
+ 
+ - Candidate `074be2049cb65a3d8db5c1ab8746fbb7ca4e152e`; fingerprint `1c015097ef7dc0da5c0d65bb24ff0861ff20dd83c19a5e82c0499639a80d7166`; candidate matched before testing.
+diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
+index 62338a746c007cd1e2f135f655adfa7e72ac01d2..2e1b580225239c144b53465d62f0d15050df74a8 100644
+--- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
++++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
+@@ -373,6 +373,19 @@ decision: APPROVED_WITH_LIMITS
+ 
+ 限制：跨实现 0-RTT 互操作、Mach-O/PacketTunnel 运行与性能等价仍未验证。后续编译测试必须继续使用 70% CPU affinity gate。
+ 
++## R083 — release-gate reproducibility after quic-go and test harness fixes
++
++review_id: R083
++task_id: QUIC-quicgo-release-reproducibility-after-r081
++reviewed_branch: main
++reviewed_head: 2a868f48c15a12d8bdb352ef1c9e176fd33a7f04
++candidate_head: 2a868f48c15a12d8bdb352ef1c9e176fd33a7f04
++reviewed_fingerprint: 3b8c8591c730efdeb8a6356ea435ce18a73093c8227337c6373989056fe2813a
++candidate_fingerprint: 3b8c8591c730efdeb8a6356ea435ce18a73093c8227337c6373989056fe2813a
++decision: APPROVED_WITH_LIMITS
++
++gate70 fmt 0；quicgo_interop 1/0；同树顺序 release 1629/0/192 exit 0。R082 两个 inbound 失败各自隔离复跑 1/0。之前的全套失败已由测试调度/超时预算修复，未发现生产协议缺陷。Mach-O/PacketTunnel 运行与性能等价仍未验证。
++
+ ## R082 — release-gate reproducibility re-audit
+ 
+ review_id: R082

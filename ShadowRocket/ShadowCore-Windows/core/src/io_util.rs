@@ -833,7 +833,6 @@ mod tests {
     #[test]
     fn pipe_forwards_half_close() {
         use std::net::Shutdown;
-        use std::time::Duration;
 
         let cl = TcpListener::bind("127.0.0.1:0").unwrap();
         let cl_addr = cl.local_addr().unwrap();
@@ -846,10 +845,10 @@ mod tests {
         let (mut origin, _) = ol.accept().unwrap();
 
         client
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
             .unwrap();
         origin
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
             .unwrap();
 
         let h = thread::spawn(move || {
@@ -893,7 +892,6 @@ mod tests {
     #[test]
     fn poll_pipe_carries_both_directions_and_half_closes() {
         use std::net::Shutdown;
-        use std::time::Duration;
 
         let cl = TcpListener::bind("127.0.0.1:0").unwrap();
         let cl_addr = cl.local_addr().unwrap();
@@ -906,10 +904,10 @@ mod tests {
         let (mut origin, _) = ol.accept().unwrap();
 
         client
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
             .unwrap();
         origin
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
             .unwrap();
 
         let h = thread::spawn(move || {
@@ -1336,7 +1334,7 @@ mod tests {
         );
         // Emulated blocking with a read deadline bounds the wait.
         bx.set_nonblocking(false).unwrap();
-        bx.set_read_timeout(Some(Duration::from_millis(120)))
+        bx.set_read_timeout(Some(crate::testscale::dur_ms(120 as u64)))
             .unwrap();
         let t0 = Instant::now();
         let e = bx.read(&mut b).unwrap_err();
@@ -1380,7 +1378,7 @@ mod tests {
         });
         thread::sleep(Duration::from_millis(150));
         drop(spare);
-        match rx.recv_timeout(Duration::from_secs(3)) {
+        match rx.recv_timeout(crate::testscale::dur_secs(3 as u64)) {
             Ok((r, dt)) => eprintln!("closesocket(sibling): {r:?} after {dt:?}"),
             Err(_) => eprintln!("closesocket(sibling): recv still parked after 3s"),
         }
@@ -1409,7 +1407,7 @@ mod tests {
         let last = unsafe { windows_sys::Win32::Networking::WinSock::WSAGetLastError() };
         eprintln!("CancelSynchronousIo -> {ok} last={last}");
         unsafe { CloseHandle(h) };
-        match rx.recv_timeout(Duration::from_secs(3)) {
+        match rx.recv_timeout(crate::testscale::dur_secs(3 as u64)) {
             Ok((r, dt)) => eprintln!("CancelSynchronousIo: {r:?} after {dt:?}"),
             Err(_) => eprintln!("CancelSynchronousIo: recv still parked after 3s"),
         }

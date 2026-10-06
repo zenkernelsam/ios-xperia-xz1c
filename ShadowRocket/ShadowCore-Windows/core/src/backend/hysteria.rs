@@ -662,19 +662,21 @@ impl Session {
         // `setup`'s mtu arm — `session_mtu`.
         let mtu = session_mtu(cfg.v2, &remote, cfg.session_obfs);
         let mut q = if let Some(obfs) = cfg.obfs.as_ref().map(|o| o.build(cfg.v2)) {
-            Quic::new_obfs(
+            Quic::new_obfs_mtu(
                 remote,
                 &cfg.sni,
                 Arc::new(tls),
-                quic::transport_config_mtu(cfg.keepalive, &cfg.cc, mtu),
+                quic::transport_config_hysteria(cfg.keepalive, &cfg.cc, mtu),
                 obfs,
+                mtu,
             )?
         } else {
-            Quic::new(
+            Quic::new_mtu(
                 remote,
                 &cfg.sni,
                 Arc::new(tls),
-                quic::transport_config_mtu(cfg.keepalive, &cfg.cc, mtu),
+                quic::transport_config_hysteria(cfg.keepalive, &cfg.cc, mtu),
+                mtu,
             )?
         };
         // `flags & 0x100` without a read error → `closeWithReason:@"handshake
@@ -908,6 +910,31 @@ impl Session {
             } else {
                 format!("ngtcp2_conn_read_pkt => {reason}")
             });
+            return Ok(());
+        }
+        // Drain every stream-event queue — nothing else in this session
+        // consumes them, so without this they grow per inbound packet
+        // (bounded only by the HashSet dedup). Then gate the whole H3
+        // sweep on "housekeeping work exists": during a paced upload the
+        // pump runs per flow-control wake and the events belong to the
+        // proxy bidi stream, not control/QPACK/auth — the sweep's ~10
+        // empty stream_reads per cycle were the dominant ~700 CPU-s/GiB
+        // in the hy2/up bench cell. `fresh_uni` pending keeps the sweep
+        // armed until the type byte lands.
+        let mut work = self.q.uni_pending() || !self.fresh_uni.is_empty();
+        while let Some(id) = self.q.take_readable() {
+            if self.fresh_uni.contains(&id)
+                || self.uni_role.contains_key(&id)
+                || self.auth_stream == Some(id)
+                || self.ctrl_stream == Some(id)
+            {
+                work = true;
+            }
+        }
+        while self.q.take_writable().is_some() {}
+        while self.q.take_finished().is_some() {}
+        while self.q.take_stopped().is_some() {}
+        if !work {
             return Ok(());
         }
         // Classify freshly accepted remote uni streams by their type byte.
@@ -1368,12 +1395,18 @@ impl HyStream {
             }
             match op(&mut s) {
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock && !self.nb.get() => {
+                    // Datagrams already queued (ACKs that reopen the send
+                    // window) — pump inline and retry; park only when the
+                    // socket is truly empty.
+                    if s.q.socket_ready() {
+                        s.pump()?;
+                        continue;
+                    }
                     let fd = s.q.poll_socket();
                     drop(s);
                     match fd {
                         Some(fd) => {
-                            let mut fds = [crate::poller::PollFd::new(fd, crate::poller::POLLIN)];
-                            let _ = crate::poller::poll(&mut fds, 50);
+                            let _ = crate::poller::poll_one(fd, crate::poller::POLLIN, 50);
                         }
                         None => std::thread::sleep(Duration::from_millis(50)),
                     }
@@ -1798,6 +1831,44 @@ mod tests {
         assert!(dbg.contains("initial_mtu: 1200"), "{dbg}");
     }
 
+    /// `setupQuicConnection` (0x10019c038) transport params — 8 MiB stream
+    /// windows, 20 MiB conn, 1024 bidi / 100 uni streams, datagram 1232 —
+    /// distinct from the TUIC-class `transport_config`.
+    #[test]
+    fn hysteria_transport_params_match_the_binary() {
+        let dbg = format!("{:?}", crate::quic::transport_config_hysteria(30, "", 1252));
+        assert!(dbg.contains("stream_receive_window: 8388608"), "{dbg}");
+        assert!(dbg.contains("receive_window: 20971520"), "{dbg}");
+        assert!(dbg.contains("max_concurrent_bidi_streams: 1024"), "{dbg}");
+        assert!(dbg.contains("max_concurrent_uni_streams: 100"), "{dbg}");
+        assert!(
+            dbg.contains("datagram_receive_buffer_size: Some(1232)"),
+            "{dbg}"
+        );
+        assert!(dbg.contains("initial_mtu: 1252"), "{dbg}");
+        // TUIC-class stays 128 KiB streams, 64 MiB conn ceiling, 100/100.
+        let dbg = format!("{:?}", crate::quic::transport_config(30, ""));
+        assert!(dbg.contains("stream_receive_window: 131072"), "{dbg}");
+        assert!(dbg.contains("receive_window: 67108864"), "{dbg}");
+        assert!(dbg.contains("max_concurrent_bidi_streams: 100"), "{dbg}");
+        assert!(
+            dbg.contains("datagram_receive_buffer_size: Some(65536)"),
+            "{dbg}"
+        );
+        // DoQ/HTTP3/XHTTP3-class — 128 KiB all four windows, 1024/20.
+        let dbg = format!("{:?}", crate::quic::transport_config_h3(30, ""));
+        assert!(dbg.contains("receive_window: 131072"), "{dbg}");
+        assert!(dbg.contains("max_concurrent_bidi_streams: 1024"), "{dbg}");
+        assert!(dbg.contains("max_concurrent_uni_streams: 20"), "{dbg}");
+        // QuicSocket-class — 128 KiB all four windows, 128 bidi / 0 uni,
+        // no DATAGRAM extension.
+        let dbg = format!("{:?}", crate::quic::transport_config_quicsocket(30, ""));
+        assert!(dbg.contains("receive_window: 131072"), "{dbg}");
+        assert!(dbg.contains("max_concurrent_bidi_streams: 128"), "{dbg}");
+        assert!(dbg.contains("max_concurrent_uni_streams: 0"), "{dbg}");
+        assert!(dbg.contains("datagram_receive_buffer_size: None"), "{dbg}");
+    }
+
     #[test]
     fn registry_builds_both_versions() {
         assert!(new(&srv("Hysteria")).is_ok());
@@ -1839,7 +1910,7 @@ mod tests {
             .unwrap();
         let mut resp = Vec::new();
         let mut tmp = [0u8; 4096];
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + crate::testscale::dur_secs(15 as u64);
         loop {
             match conn.read(&mut tmp) {
                 Ok(0) => break,
@@ -1899,7 +1970,7 @@ mod tests {
             .unwrap();
         let mut resp = Vec::new();
         let mut tmp = [0u8; 4096];
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + crate::testscale::dur_secs(15 as u64);
         loop {
             match conn.read(&mut tmp) {
                 Ok(0) => break,
@@ -1939,7 +2010,7 @@ mod tests {
             .expect("dial_udp");
         udp.send(b"hy1-echo-payload").unwrap();
         let mut buf = [0u8; 2048];
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + crate::testscale::dur_secs(15 as u64);
         loop {
             match udp.recv(&mut buf) {
                 Ok(n) => {
@@ -1993,8 +2064,8 @@ mod tests {
         // the leg resends the payload on a timer (as a real app would).
         udp.send(b"hy2-echo-payload").unwrap();
         let mut buf = [0u8; 2048];
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let mut resend = Instant::now() + Duration::from_millis(600);
+        let deadline = Instant::now() + crate::testscale::dur_secs(15 as u64);
+        let mut resend = Instant::now() + crate::testscale::dur_ms(600 as u64);
         loop {
             match udp.recv(&mut buf) {
                 Ok(n) => {
@@ -2007,7 +2078,7 @@ mod tests {
                     }
                     if Instant::now() > resend {
                         udp.send(b"hy2-echo-payload").unwrap();
-                        resend = Instant::now() + Duration::from_millis(600);
+                        resend = Instant::now() + crate::testscale::dur_ms(600 as u64);
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -2262,7 +2333,7 @@ mod tests {
         let mut rx = vec![0u8; 65536];
         let mut out = Vec::with_capacity(16384);
         let mut tx = Vec::with_capacity(16384);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::testscale::dur_secs(10 as u64);
         while Instant::now() < deadline {
             let now = Instant::now();
             match sock.recv_from(&mut rx) {
@@ -2292,7 +2363,11 @@ mod tests {
                         None => {}
                     }
                 }
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                // WSAECONNRESET after a peer port went away is transient,
+                // not fatal — same fix as echo_server_opts in quic.rs.
+                Err(ref e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::ConnectionReset => {}
                 Err(_) => break,
             }
             if let Some((h, c)) = conn.as_mut() {
@@ -2399,7 +2474,7 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(200));
         wr.kill().expect("kill");
-        match rx_ev.recv_timeout(Duration::from_secs(5)) {
+        match rx_ev.recv_timeout(crate::testscale::dur_secs(5 as u64)) {
             Ok(_code) => {}
             Err(e) => panic!("hy2 peer never saw the reset: {e}"),
         }

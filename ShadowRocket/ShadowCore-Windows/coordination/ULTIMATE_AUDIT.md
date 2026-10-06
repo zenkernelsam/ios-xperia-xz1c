@@ -39,6 +39,14 @@ Candidate `9834ee31e80581909469f9a384d5a3481f65b03e` at fingerprint `bb1c6fa9ba1
 
 These are evidence approvals, not equivalence claims. PacketTunnel Mach-O remains unavailable for same-harness execution; Hy2 optimization, small-footprint parity, non-Windows target cleanliness, A83 real data plane, and other unsupported surfaces remain open. The ultimate project goal is not complete.
 
+## R051 current audit checkpoint (2026-10-03)
+
+Candidate `a59710cf519aa01760b9ea0ded2b52300134ec6f` at fingerprint `b011faa9027b4ba016bef95b27ec741a122161e72474ed625f3d1c3e44d9edc7` was reviewed after reading the correct DevinWatchdog screen. R051 approves the Hy2 QUIC pump optimization with limits: Hy2 up/c8 CPU fell about 24% and peak RSS about 15% with stable throughput, while c1 CPU/GiB regressed 40–60%. Full suite, 16 MiB bulk upload and kill/wire-reset evidence are recorded as passing. PacketTunnel QUIC transport parameters still differ and require a later fidelity package; no equivalence or completion claim is made.
+
+## R052 current audit checkpoint (2026-10-04)
+
+Candidate `130fa8e550aa5d3589a1f7817367e609ad9fcd72` at fingerprint `e4852f6be7e2352259f5107ce92b700e8143e031d9856312c1428e84a94127a3` was reviewed after the correct DevinWatchdog screen. The four QUIC transport classes are supported by IDA/raw anchors and targeted tests, but the supplied matrix `b0-1791047774-41948` is bound to older fingerprint `d6c240af…` while source changes in `quic.rs`/`hysteria.rs` occurred afterward. R052 therefore requests a final-candidate matrix rerun; no new performance-equivalence claim is accepted.
+
 ## Performance evidence backlog (updated 2026-10-02)
 
 The following late commits now have bounded source/IDA evidence notes, but none is a formal acceptance review because Devin's candidate metadata is still the R011-era delivery:
@@ -273,3 +281,89 @@ The formal inventory currently ends at A94. `DEVIN_STATUS.md` contains A127 foll
 
 
 
+## R053 current audit checkpoint (2026-10-04)
+
+Candidate `036d6bcd6b78d6a83fdd0c9f2172c5c2d5f569a4` at fingerprint `e4852f6be7e2352259f5107ce92b700e8143e031d9856312c1428e84a94127a3` closes R052-F01. After reading the correct DevinWatchdog screen, Codex independently verified five final JSONL/CSV suites bound to the exact fingerprint: 44/44 cells, seven runs each, parity true, zero missing/abort/leak, and exact-candidate full suite 1618 passed / 0 failed / 191 ignored. R053 approves QUIC parameter-class fidelity and final matrix identity with limits: quinn-private transport parameters were not wire-captured, PacketTunnel Mach-O remains unavailable, and no whole-project performance equivalence claim is made.
+## R054 current audit checkpoint (2026-10-04)
+
+Candidate `2c5658c78fd38a8bb84428b41b983658fecc30c7` at fingerprint `e59f0401d58e5a9179e8974452521023462808c9c91c44b78c39577489aeabf1` was reviewed after reading the correct DevinWatchdog screen. R054 approves the QUIC Initial wire transport-parameter decoder with limits: it removes header protection, decrypts the actual Initial, extracts ClientHello CRYPTO and parses the TP extension, with 1/0 wire-test and 32/0/6 QUIC suite evidence. The exact full suite is 1619/0/191 exit 0. Coverage is single-Initial; multi-packet CRYPTO reassembly and PacketTunnel Mach-O performance equivalence remain unverified.
+
+## R055 — QUIC Initial CRYPTO reassembly (changes requested)
+
+Candidate c2a1333e / fingerprint db479c80… passed focused wire/reassembly tests and exact release suite (1620 passed, 0 failed, 191 ignored). Review found R055-F01 at core/src/quic.rs:1812-1819: 0-RTT has a Length field but is grouped with Retry under _ => break, so a coalesced 0-RTT followed by Initial is truncated. Require skip-by-Length for 0-RTT, a coalesced regression, and truncated-input safety before approval. PacketTunnel/Mach-O execution and whole-project performance equivalence remain unverified.
+
+## R056 — QUIC 0-RTT coalescing fix approved with limits
+
+Candidate 013b88e8 / fingerprint 38e6aee3 closes R055-F01. The decoder now skips both 0-RTT and Handshake long headers by Length, and the regression covers 0-RTT before/after Initial plus truncation and overrun declarations. Independent evidence: wire 24/0/1, QUIC 34/0/6, exact release 1621/0/191, all exit 0. Limits remain for 0-RTT payload decryption, Retry DCID/key schedule, natural multi-packet capture, Mach-O execution and PacketTunnel performance equivalence.
+
+## R057 — encrypted multi-datagram CRYPTO reassembly approved with limits
+
+Candidate bd950601 / fingerprint e23a6e07 closes the earlier synthetic-only gap with separately AEAD/HP-protected Initials, out-of-order fragments, and a different-DCID derivation arm. Evidence: wire 25/0/1, QUIC 35/0/6, exact release 1622/0/191, all exit 0. The encoder and decoder share the RFC helper, so this is self-consistent rather than independent peer evidence. Retry control, Handshake decryption, peer packet ordering, Mach-O execution and PacketTunnel performance equivalence remain unverified.
+
+## R058 — server flight Initial/Handshake wire evidence approved with limits
+
+Candidate 0e9710b2 / fingerprint 59531483 closes the peer-side gap with a real in-process quinn client/server datagram exchange. Server Initial ServerHello and Handshake EncryptedExtensions transport parameters decode and match the TUIC-class server config. Evidence: wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Decoder scope is AES-128-GCM/SHA-256 only; natural server Initial fragmentation, other TLS suites, 1-RTT, Retry control, Mach-O and PacketTunnel performance equivalence remain unverified.
+
+## R059 — three-suite Handshake packet protection approved with limits
+
+Candidate b86070aa / fingerprint 60bcf50d generalizes Handshake decode to AES-128-GCM/SHA-256, AES-256-GCM/SHA-384 and ChaCha20-Poly1305/SHA-256, with real three-suite negotiation and server TP checks. Directional evidence all passed; release run A had one load flake, same-code run B passed 1623/0/191. 1-RTT, Retry, key update, natural fragmentation, Mach-O and PacketTunnel performance equivalence remain unverified.
+
+## R060 — real Retry and post-Retry key schedule approved with limits
+
+Candidate 7c3858d1 / fingerprint 8af1b295 adds real in-process Endpoint::retry coverage. Retry SCID is observed on wire, the client reissues Initial under that DCID, and current-flight Initial secrets decode client TP; server TP remains verified across AES-128, AES-256 and ChaCha20. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. 1-RTT/key update, natural server fragmentation, interop, Mach-O and PacketTunnel performance equivalence remain unverified.
+
+## R061 — server 1-RTT short-header evidence approved with limits
+
+Candidate 6b9c7af0 / fingerprint 029740b9 adds server→client short-header decode: application traffic keys, 5-bit HP removal, PN reconstruction and AEAD all produce HANDSHAKE_DONE across three suites and Retry on/off. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Key update, client 1-RTT, natural server fragmentation, interop, Mach-O and PacketTunnel performance remain unverified.
+
+## R062 — bidirectional 1-RTT and single key update approved with limits
+
+Candidate f0c1beea / fingerprint 7a0b1743 adds wire decoding of both directions before and after one RFC 9001 quic ku update. All three suites and Retry on/off are exercised; gen1 AEAD/PN and HANDSHAKE_DONE assertions pass. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Multiple updates, cross-implementation HP semantics, natural fragmentation, Mach-O and PacketTunnel performance remain unverified.
+
+## R063 — two-generation bidirectional key update approved with limits
+
+Candidate baa22527 / fingerprint ee796f93 extends key-update evidence to a remote-initiated plus local second update. Both directions decode gen0/gen1/gen2 with continuous packet numbers across three TLS suites and Retry on/off. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Third/concurrent updates, loss races, old-secret rejection, cross-implementation HP semantics, natural fragmentation, Mach-O and PacketTunnel performance remain unverified.
+
+## R064 — three-generation key update and prev_crypto evidence approved with limits
+
+Candidate 55ee8b5f / fingerprint fc18f19d adds alternating server/client/server updates through gen3 and delayed gen1 delivery after gen2. Both directions decode gen0..gen3 with continuous PN and no close frames; all three suites and Retry cases pass. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Four-plus generations, concurrent updates, expired old-secret rejection, strict loss/retransmit, cross-implementation HP, natural fragmentation, Mach-O and PacketTunnel performance remain unverified.
+
+## R065 — concurrent update, strict loss and prev_crypto ACK evidence approved with limits
+
+Candidate a7f1931c / fingerprint 9899ba64 adds same-iteration concurrent update, a deliberately dropped client gen1 packet with a wire ACK gap, and delayed gen1 delivery proven by server ACK coverage. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Expired old-secret rejection, four-plus generations, cross-implementation HP, natural fragmentation, Mach-O and PacketTunnel performance remain unverified.
+
+## R066 — four-generation key update and key-discard rejection approved with limits
+
+Candidate d497094b / fingerprint c8cd4d2e adds gen0..gen4 bidirectional updates and feeds an expired gen2 packet after gen4; the packet is silently rejected and absent from all ACK ranges. Existing concurrent update, loss gap and prev_crypto ACK assertions remain. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Fifth-plus generations, exact PTO boundary, cross-implementation HP, natural fragmentation, Mach-O and PacketTunnel performance remain unverified.
+
+## R067 — natural server Handshake CRYPTO fragmentation approved with limits
+
+Candidate 60260c51 / fingerprint 73435ebf adds a large certificate chain so real Handshake CRYPTO spans multiple packets and datagrams; offset continuation and reassembly reach server transport parameters. Server Initial ServerHello is structurally too small to naturally fragment, so that boundary is explicit. Evidence: server 1/0, wire 26/0/1, QUIC 36/0/6, release 1623/0/191, all exit 0. Five-plus generations, exact PTO boundary, cross-implementation HP, Mach-O and PacketTunnel performance remain unverified.
+
+## R068 — real 0-RTT early data approved with limits
+
+Candidate b0516897 / fingerprint f6dd5407 closes the 0-RTT payload gap. A resumed second connection sends ptype-1 early data, the decoder recovers STREAM bytes from CLIENT_EARLY_TRAFFIC_SECRET, and the server application receives the exact marker. Evidence: 0-RTT 1/0, wire 27/0/1, QUIC 37/0/6, release 1624/0/191, all exit 0. Rejection/requeue, anti-replay, cross-process persistence/interop, five-plus key updates, PTO, Mach-O and PacketTunnel performance remain unverified.
+
+## R069 — rejected 0-RTT discard and 1-RTT rewrite approved with limits
+
+Candidate 39966400 / fingerprint ce414d09 proves an early-data rejection path at a fresh server endpoint. The ptype-1 bytes are still wire-decoded, rejected early state is discarded without silent retransmission, and an application rewrite on the same stream id reaches the server exactly once via 1-RTT. Evidence: 0-RTT 2/0, wire 29/0/1, QUIC 38/0/6, release 1625/0/191, all exit 0. Server response to rejected early bytes, anti-replay, cross-process tickets/interop, five-plus key generations, Mach-O and PacketTunnel performance remain unverified.
+
+## R070 — rejected 0-RTT requeue audit approved with limits
+
+Candidate c164e24b / fingerprint fb1c4c1f confirms the fresh-endpoint rejection path: early STREAM bytes are wire-decrypted but discarded, with no silent retransmission; an explicit application rewrite on the recycled stream id is delivered exactly once over 1-RTT. Evidence: 0-RTT 2/0, wire 29/0/1, QUIC 38/0/6, release 1625/0/191, all exit 0. Server response to rejected bytes, anti-replay, cross-process tickets/interop, five-plus updates, PTO/HP, Mach-O and PacketTunnel performance remain unverified.
+
+## R071 — stateless Ticketer 0-RTT block approved with limits
+
+Candidate 90ba484b / fingerprint 1fa9c7c1 proves rustls stateless Ticketer can resume across endpoints while omitting max_early_data_size, so conn-2 has_0rtt=false and no ptype-1 appears; replay flight completes a full handshake without early delivery. Directional tests pass; release had two unrelated flakes with isolated green reruns. A custom stateless ticket that permits 0-RTT, cross-process persistence, interop, five-plus updates, Mach-O and PacketTunnel performance remain unverified.
+
+## R072 — stateless Ticketer 0-RTT construction block approved with limits
+
+Candidate 90ba484b / fingerprint 1fa9c7c1 confirms rustls stateless ticket cross-endpoint resumption while omitting max_early_data_size. The replay flight has no ptype-1, no early secret, and no early delivery; stateful accepted/rejected cases remain tested. Evidence: stateless 1/0, 0-RTT 3/0, wire 30/0/1, QUIC 39/0/6, release 1626/0/191, all exit 0. Custom stateless 0-RTT, persistence/interop, five-plus/PTO/HP, Mach-O and PacketTunnel performance remain unverified.
+
+## R073 — stateless Ticketer anti-replay approved on current candidate
+
+Current candidate 0a8a6ba7 / fingerprint 5f8f87b2 proves rustls stateless resumption without max_early_data_size, preventing 0-RTT across endpoints; stateful accepted/rejected arms remain. Evidence: stateless 1/0, 0-RTT 3/0, wire 30/0/1, QUIC 39/0/6, release 1626/0/191, all exit 0. The older R072 candidate was superseded during audit and is explicitly not checkpointed.
+
+## R074 — stateless Ticketer anti-replay approved on current candidate
+
+Current candidate 0a8a6ba7 / fingerprint 5f8f87b2 confirms stateless resumption across endpoints while rustls omits max_early_data_size, blocking early data. Stateful accepted/rejected paths remain tested. Evidence: stateless 1/0, 0-RTT 3/0, wire 30/0/1, QUIC 39/0/6, release 1626/0/191, all exit 0. Custom stateless 0-RTT, persistence/interop, five-plus/PTO/HP, Mach-O and PacketTunnel performance remain unverified.

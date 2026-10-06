@@ -1554,6 +1554,7 @@ mod tests {
             let (provider, provider_pk) = TestProvider::new(construction);
             let provider: &'static TestProvider = Box::leak(Box::new(provider));
             let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+            crate::poller::udp_no_connreset(&udp);
             let addr = udp.local_addr().unwrap();
             let queries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             {
@@ -1580,6 +1581,7 @@ mod tests {
         let (provider, provider_pk) = TestProvider::new(1);
         let provider: &'static TestProvider = Box::leak(Box::new(provider));
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        crate::poller::udp_no_connreset(&udp);
         let addr = udp.local_addr().unwrap();
         let queries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         {
@@ -1605,6 +1607,7 @@ mod tests {
         let (provider, provider_pk) = TestProvider::new(2);
         let provider: &'static TestProvider = Box::leak(Box::new(provider));
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        crate::poller::udp_no_connreset(&udp);
         let addr = udp.local_addr().unwrap();
         drop(udp);
         let tcp = std::net::TcpListener::bind(addr).unwrap();
@@ -1668,6 +1671,7 @@ mod tests {
         let (provider, provider_pk) = TestProvider::new(1);
         let provider: &'static TestProvider = Box::leak(Box::new(provider));
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        crate::poller::udp_no_connreset(&udp);
         let addr = udp.local_addr().unwrap();
         std::thread::spawn(move || serve_udp_certless(udp, provider, 1));
         let tcp = std::net::TcpListener::bind(addr).unwrap();
@@ -1690,6 +1694,7 @@ mod tests {
         let (provider, provider_pk) = TestProvider::new(1);
         let provider: &'static TestProvider = Box::leak(Box::new(provider));
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        crate::poller::udp_no_connreset(&udp);
         let addr = udp.local_addr().unwrap();
         let certs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         {
@@ -1752,6 +1757,7 @@ mod tests {
         let (provider, provider_pk) = TestProvider::new(1);
         let provider: &'static TestProvider = Box::leak(Box::new(provider));
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        crate::poller::udp_no_connreset(&udp);
         let addr = udp.local_addr().unwrap();
         let queries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         {

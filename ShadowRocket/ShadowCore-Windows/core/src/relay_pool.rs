@@ -296,10 +296,10 @@ mod tests {
         let (client_side, origin_side, client_far, origin_far) = tcp_pair();
 
         client_far
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(crate::testscale::dur_secs(10 as u64)))
             .unwrap();
         origin_far
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(crate::testscale::dur_secs(10 as u64)))
             .unwrap();
 
         pool.submit(
@@ -407,7 +407,7 @@ mod tests {
             let (client_side, origin_side, client_far, origin_far) = tcp_pair();
             // A relay that wedges must fail the bench rather than hang it.
             client_far
-                .set_read_timeout(Some(Duration::from_secs(60)))
+                .set_read_timeout(Some(crate::testscale::dur_secs(60 as u64)))
                 .unwrap();
             match &pool {
                 Some(p) => {

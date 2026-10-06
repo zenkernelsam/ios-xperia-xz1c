@@ -2250,7 +2250,7 @@ mod tests {
         sock.set_nonblocking(true).unwrap();
 
         let mut got = Vec::new();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(5 as u64);
         while got.len() < b"a split record".len() {
             assert!(std::time::Instant::now() < deadline, "record never arrived");
             match try_decode(&mut r).map_err(invalid).unwrap() {
@@ -2330,7 +2330,8 @@ mod tests {
 
         let tcp = TcpStream::connect(addr).unwrap();
         let (mut peer, _) = l.accept().unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        peer.set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
+            .unwrap();
         let mut s = test_stream(&key, &salt, tcp);
 
         s.write_all(b"hi").unwrap();
@@ -2369,7 +2370,7 @@ mod tests {
 
         let tcp = TcpStream::connect(addr).unwrap();
         let (mut peer, _) = l.accept().unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(10)))
+        peer.set_read_timeout(Some(crate::testscale::dur_secs(10 as u64)))
             .unwrap();
         let mut s = test_stream(&key, &salt, tcp);
         s.tcp.set_nonblocking(true).unwrap();
@@ -2444,7 +2445,7 @@ mod tests {
         // Still non-blocking: a flipped socket would make this read wait out
         // the timeout instead of answering WouldBlock.
         s.tcp
-            .set_read_timeout(Some(Duration::from_millis(400)))
+            .set_read_timeout(Some(crate::testscale::dur_ms(400 as u64)))
             .unwrap();
         let mut buf = [0u8; 16];
         match (&s.tcp).read(&mut buf) {
@@ -2528,7 +2529,7 @@ mod tests {
         // A broken disguise stalls rather than answers, so this borrows
         // the boundary leg's nonblocking read + deadline.
         conn.set_nonblocking(true).expect("nonblocking");
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         let mut got = Vec::with_capacity(64);
         let mut buf = [0u8; 1024];
         loop {
@@ -2587,7 +2588,7 @@ mod tests {
         // outer deadline makes that a failure here rather than a hang the
         // harness's watchdog has to clean up.
         conn.set_nonblocking(true).expect("nonblocking");
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         let mut got = Vec::with_capacity(want_len);
         let mut buf = [0u8; 16384];
         let mut refused = false;
@@ -2659,7 +2660,7 @@ mod tests {
 
         const MSG: &[u8] = b"SHADOWCORE-SS-UOT";
         chan.send(MSG).expect("send the datagram");
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         let mut buf = [0u8; 2048];
         loop {
             match chan.recv(&mut buf) {
@@ -2702,7 +2703,8 @@ mod tests {
         let master = ss::evp_bytes_to_key(b"shadowcore-interop", 32);
         let h = std::thread::spawn(move || {
             let (mut c, _) = l.accept().unwrap();
-            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            c.set_read_timeout(Some(crate::testscale::dur_secs(10 as u64)))
+                .unwrap();
             let mut salt = vec![0u8; 32];
             c.read_exact(&mut salt).unwrap();
             let mut rd = ss::Opener::new(
@@ -2756,7 +2758,7 @@ mod tests {
         chan.send(b"hi").expect("send");
 
         let mut out = [0u8; 512];
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         loop {
             match chan.recv(&mut out) {
                 Ok(n) => {
@@ -2805,7 +2807,7 @@ mod tests {
         let mut chan = backend.dial_udp("1.2.3.4", 53, 1, false).expect("dial_udp");
         chan.send(b"hi").expect("send");
         let mut out = [0u8; 512];
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         loop {
             match chan.recv(&mut out) {
                 Ok(0) => {
@@ -2874,7 +2876,7 @@ mod tests {
             let mut chan = backend.dial_udp(host, 53, 1, false).expect("dial_udp");
             chan.send(b"hi").expect("send");
             let mut out = [0u8; 512];
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
             loop {
                 match chan.recv(&mut out) {
                     Ok(0) => {
@@ -2897,7 +2899,7 @@ mod tests {
         let mut chan = backend.dial_udp("1.2.3.4", 53, 1, false).expect("dial_udp");
         chan.send(b"hi").expect("send");
         let mut out = [0u8; 512];
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         loop {
             match chan.recv(&mut out) {
                 Ok(0) => break,
@@ -2922,7 +2924,8 @@ mod tests {
         let master = ss::evp_bytes_to_key(b"shadowcore-interop", 32);
         let peer = std::thread::spawn(move || {
             let (mut c, _) = l.accept().unwrap();
-            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            c.set_read_timeout(Some(crate::testscale::dur_secs(10 as u64)))
+                .unwrap();
             let mut salt = vec![0u8; 32];
             c.read_exact(&mut salt).unwrap();
             let mut rd = ss::Opener::new(
@@ -2967,7 +2970,7 @@ mod tests {
         assert_eq!(&d2[2..], b"hi2");
 
         let mut out = [0u8; 512];
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         loop {
             match chan.recv(&mut out) {
                 Ok(n) => {
@@ -3041,7 +3044,7 @@ mod tests {
     fn client_close_then(u: &mut SsUoT) {
         // The peer socket is already gone: the first read must surface
         // the EOF as UnexpectedEof, not WouldBlock-forever.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(5 as u64);
         loop {
             match u.recv(&mut [0u8; 64]) {
                 Err(ref e) if e.kind() == io::ErrorKind::UnexpectedEof => return,

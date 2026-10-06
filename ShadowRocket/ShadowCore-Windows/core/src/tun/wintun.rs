@@ -916,7 +916,7 @@ pub(crate) mod tests {
             .stdout(std::process::Stdio::null())
             .spawn();
         dev.set_nonblocking(true).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(6 as u64);
         // A fresh adapter also sources Windows traffic we did not ask for
         // (IPv6 router/neighbour solicitations, LLMNR, mDNS). Skip anything
         // that is not the v4 ICMP echo to the peer.
@@ -947,7 +947,7 @@ pub(crate) mod tests {
         // fresh Wintun adapter lands on the Public profile where unsolicited
         // inbound is dropped. Sending the peer a datagram first opens the
         // stateful flow, so the injected reply counts as return traffic.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(5 as u64);
         let listener = loop {
             match UdpSocket::bind((local, 0)) {
                 Ok(s) => break s,
@@ -959,14 +959,14 @@ pub(crate) mod tests {
             }
         };
         listener
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
             .unwrap();
         let port = listener.local_addr().unwrap().port();
         listener.connect((peer, 40000)).unwrap();
         listener.send(b"shadowcore-w3-open").unwrap();
         // The solicitation egresses through the device - drain it (and any
         // residual stack noise) so the ring only holds what we inject next.
-        let drain = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let drain = std::time::Instant::now() + crate::testscale::dur_secs(2 as u64);
         while std::time::Instant::now() < drain {
             match dev.recv() {
                 Ok(p) => {

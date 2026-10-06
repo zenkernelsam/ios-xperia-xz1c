@@ -527,6 +527,23 @@ impl Session {
                 udp.feed(&d);
             }
         }
+        // Drain every stream-event queue (this session consumes none of them)
+        // and gate the uni-stream sweep on actual work: during a paced
+        // proxy upload the pump runs per flow-control wake and the sweep's
+        // per-stream `stream_read` WouldBlock probes are pure cost — same
+        // fix as the hysteria pump's housekeeping gate.
+        let mut work = self.q.uni_pending();
+        while let Some(id) = self.q.take_readable() {
+            if self.uni_streams.contains(&id) {
+                work = true;
+            }
+        }
+        while self.q.take_writable().is_some() {}
+        while self.q.take_finished().is_some() {}
+        while self.q.take_stopped().is_some() {}
+        if !work {
+            return Ok(());
+        }
         // Remote uni streams (stream-mode Packet commands): accept then drain.
         while let Some(id) = self.q.accept_uni() {
             self.uni_streams.push(id);
@@ -820,12 +837,18 @@ impl TuicStream {
             }
             match op(&mut s) {
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock && !self.nb.get() => {
+                    // Datagrams already queued (ACKs that reopen the send
+                    // window) — pump inline and retry; park only when the
+                    // socket is truly empty.
+                    if s.q.socket_ready() {
+                        s.pump()?;
+                        continue;
+                    }
                     let fd = s.q.poll_socket();
                     drop(s);
                     match fd {
                         Some(fd) => {
-                            let mut fds = [crate::poller::PollFd::new(fd, crate::poller::POLLIN)];
-                            let _ = crate::poller::poll(&mut fds, 50);
+                            let _ = crate::poller::poll_one(fd, crate::poller::POLLIN, 50);
                         }
                         None => std::thread::sleep(std::time::Duration::from_millis(50)),
                     }
@@ -1258,7 +1281,7 @@ mod tests {
             .expect("write");
         conn.flush().expect("flush");
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(15 as u64);
         let mut got = Vec::with_capacity(64);
         let mut buf = [0u8; 4096];
         loop {
@@ -1304,7 +1327,7 @@ mod tests {
 
         const MSG: &[u8] = b"SHADOWCORE-TUIC-DGRAM";
         chan.send(MSG).expect("send the datagram");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(15 as u64);
         let mut buf = [0u8; 2048];
         loop {
             match chan.recv(&mut buf) {
@@ -1341,7 +1364,7 @@ mod tests {
 
         const MSG: &[u8] = b"SHADOWCORE-TUIC-STREAM";
         chan.send(MSG).expect("send the datagram");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(15 as u64);
         let mut buf = [0u8; 2048];
         loop {
             match chan.recv(&mut buf) {
@@ -1429,7 +1452,7 @@ mod tests {
         let mut rx = vec![0u8; 65536];
         let mut out = Vec::with_capacity(16384);
         let mut tx = Vec::with_capacity(16384);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::testscale::dur_secs(10 as u64);
         while Instant::now() < deadline {
             let now = Instant::now();
             match sock.recv_from(&mut rx) {
@@ -1459,7 +1482,10 @@ mod tests {
                         None => {}
                     }
                 }
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                // WSAECONNRESET after a peer port went away is transient.
+                Err(ref e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::ConnectionReset => {}
                 Err(_) => break,
             }
             if let Some((h, c)) = conn.as_mut() {
@@ -1554,7 +1580,7 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(200));
         wr.kill().expect("kill");
-        match rx_ev.recv_timeout(Duration::from_secs(5)) {
+        match rx_ev.recv_timeout(crate::testscale::dur_secs(5 as u64)) {
             Ok(_code) => {}
             Err(e) => panic!("tuic peer never saw the reset: {e}"),
         }

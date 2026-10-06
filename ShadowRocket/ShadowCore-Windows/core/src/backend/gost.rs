@@ -588,7 +588,8 @@ mod tests {
         conn.read_exact(&mut got).unwrap();
         assert_eq!(&got, b"ping");
         drop(conn);
-        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        rx.recv_timeout(crate::testscale::dur_secs(5 as u64))
+            .unwrap();
     }
 
     /// Live leg — `interop.sh` spawns the Go `-gost` relay node.
@@ -610,7 +611,7 @@ mod tests {
         conn.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
             .expect("write");
         conn.set_nonblocking(true).expect("nonblocking");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         let mut got = Vec::new();
         let mut buf = [0u8; 1024];
         while std::time::Instant::now() < deadline {
@@ -654,7 +655,7 @@ mod tests {
             .expect("dial_udp");
         const MSG: &[u8] = b"SHADOWCORE-GOST-UDP";
         chan.send(MSG).expect("send");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(15 as u64);
         let mut buf = [0u8; 2048];
         loop {
             match chan.recv(&mut buf) {

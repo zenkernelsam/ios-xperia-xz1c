@@ -2415,7 +2415,7 @@ mod tests {
     }
 
     fn read_to_marker<S: Read>(mut s: S, marker: &[u8]) -> Vec<u8> {
-        let deadline = StdInstant::now() + Duration::from_secs(20);
+        let deadline = StdInstant::now() + crate::testscale::dur_secs(20 as u64);
         let mut got = Vec::new();
         let mut buf = [0u8; 4096];
         while StdInstant::now() < deadline {
@@ -2472,7 +2472,7 @@ mod tests {
         )
         .expect("write");
         conn.flush().expect("flush");
-        let deadline = StdInstant::now() + Duration::from_secs(120);
+        let deadline = StdInstant::now() + crate::testscale::dur_secs(120 as u64);
         let mut got = Vec::with_capacity(8 << 20);
         let mut ttfb = None;
         let mut buf = [0u8; 65536];
@@ -2529,8 +2529,8 @@ mod tests {
             .expect("dial_udp");
         const MSG: &[u8] = b"SHADOWCORE-MIERU-DGRAM";
         chan.send(MSG).expect("send the datagram");
-        let deadline = StdInstant::now() + Duration::from_secs(30);
-        let mut resend = StdInstant::now() + Duration::from_millis(1200);
+        let deadline = StdInstant::now() + crate::testscale::dur_secs(30 as u64);
+        let mut resend = StdInstant::now() + crate::testscale::dur_ms(1200 as u64);
         let mut buf = [0u8; 2048];
         loop {
             match chan.recv(&mut buf) {
@@ -2547,7 +2547,7 @@ mod tests {
                         // Application-level resend alongside ARQ, matching the
                         // binary's callers resubmitting on timeout.
                         let _ = chan.send(MSG);
-                        resend = StdInstant::now() + Duration::from_millis(1200);
+                        resend = StdInstant::now() + crate::testscale::dur_ms(1200 as u64);
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }

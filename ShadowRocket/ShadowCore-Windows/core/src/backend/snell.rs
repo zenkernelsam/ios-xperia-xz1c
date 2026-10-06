@@ -288,7 +288,7 @@ impl Snell {
             remote,
             sni,
             Arc::new(cfg),
-            crate::quic::transport_config(self.srv.keepalive, &self.srv.proto),
+            crate::quic::transport_config_quicsocket(self.srv.keepalive, &self.srv.proto),
         )?))
     }
 
@@ -2586,7 +2586,7 @@ mod tests {
             .expect("dial through snell");
         s.write_all(b"GET / HTTP/1.0\r\nHost: x\r\n\r\n")
             .expect("request");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         let mut got = Vec::new();
         let mut buf = [0u8; 4096];
         loop {
@@ -2633,7 +2633,7 @@ mod tests {
         let mut chan = backend.dial_udp(&thost, tport, 1, false).expect("dial_udp");
         const MSG: &[u8] = b"SHADOWCORE-SNELL-UDP";
         chan.send(MSG).expect("send");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         let mut buf = [0u8; 2048];
         loop {
             match chan.recv(&mut buf) {
@@ -2834,7 +2834,7 @@ mod tests {
             b"raw-second".as_slice(),
         ] {
             chan.send(msg).expect("send");
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
             loop {
                 match chan.recv(&mut buf) {
                     Ok(got) => {
@@ -2902,7 +2902,7 @@ mod tests {
             .expect("dial through snell6");
         s.write_all(b"GET / HTTP/1.0\r\nHost: x\r\n\r\n")
             .expect("request");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         let mut got = Vec::new();
         let mut buf = [0u8; 4096];
         loop {
@@ -2955,7 +2955,7 @@ mod tests {
         let mut chan = backend.dial_udp(&thost, tport, 1, false).expect("dial_udp");
         const MSG: &[u8] = b"SHADOWCORE-SNELL6-UDP";
         chan.send(MSG).expect("send");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         let mut buf = [0u8; 2048];
         loop {
             match chan.recv(&mut buf) {
@@ -3145,7 +3145,7 @@ mod session_tests {
 
         // Reads pass through untouched.
         server.send_to(b"a-reply", peer).expect("reply");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(2 as u64);
         let n = loop {
             match ch.recv(&mut buf) {
                 Ok(n) => break n,
@@ -3629,7 +3629,7 @@ mod session_tests {
         // The FIN is on the wire but the peer holds its answer — the
         // session stays full, so member two must open conn two.
         let mut m2 = backend.mux_session("two.test", 2).expect("member 2");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(5 as u64);
         while conns.load(std::sync::atomic::Ordering::SeqCst) < 2 {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -3701,7 +3701,7 @@ mod session_tests {
         let mut m = backend.mux_session("rst.test", 9).expect("member");
         m.write_all(b"go").unwrap();
         let mut buf = [0u8; 64];
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(5 as u64);
         loop {
             match m.read(&mut buf) {
                 Ok(0) => panic!("a reset session is not a clean EOF"),
@@ -3777,7 +3777,7 @@ mod session_interop {
         let mut s = backend.dial(&format!("{thost}:{tport}")).expect("dial");
         s.write_all(b"GET / HTTP/1.0\r\nHost: x\r\n\r\n")
             .expect("request");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         let mut got = Vec::new();
         let mut buf = [0u8; 4096];
         loop {
@@ -3872,7 +3872,7 @@ mod session_interop {
                 .unwrap_or_else(|e| panic!("member {member} dial: {e}"));
             s.write_all(b"GET / HTTP/1.0\r\nHost: x\r\n\r\n")
                 .expect("request");
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
             let mut got = Vec::new();
             let mut buf = [0u8; 4096];
             loop {

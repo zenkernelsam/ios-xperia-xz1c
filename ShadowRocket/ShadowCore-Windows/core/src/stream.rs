@@ -981,7 +981,7 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc as StdArc;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     /// Wraps the device and classifies every segment the stack sends, so the
     /// acknowledgement count is measured on the wire rather than inferred.
@@ -1080,7 +1080,7 @@ mod tests {
             {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
         assert_eq!(
             host.tcp(cli_h).state(),
@@ -1092,7 +1092,7 @@ mod tests {
         let mut buf = vec![0u8; 32 * 1024];
         let mut received: Vec<u8> = Vec::with_capacity(payload.len());
         let mut sent = 0usize;
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + crate::testscale::dur_secs(20 as u64);
 
         while received.len() < payload.len() {
             assert!(

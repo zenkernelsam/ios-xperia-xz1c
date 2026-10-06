@@ -868,7 +868,7 @@ impl Session {
             remote,
             &self.cfg.sni,
             Arc::new(tls),
-            crate::quic::transport_config(self.cfg.keepalive, &self.cfg.cc),
+            crate::quic::transport_config_h3(self.cfg.keepalive, &self.cfg.cc),
         )?;
         let (kick_rd, kick_wr) = crate::mux_cool::wake_pair()?;
         *self.kick_wr.lock().unwrap() = Some(kick_wr);
@@ -2536,7 +2536,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             None,
         );
         sock.set_nonblocking(true).unwrap();
-        sock.set_read_timeout(Some(Duration::from_millis(10)))
+        sock.set_read_timeout(Some(crate::testscale::dur_ms(10 as u64)))
             .unwrap();
         let local = sock.local_addr().unwrap().ip();
         let mut conn: Option<(ConnectionHandle, Connection)> = None;
@@ -2548,7 +2548,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut reqs: HashMap<StreamId, SrvReqSt> = HashMap::new();
         let mut echo_q: HashMap<StreamId, Vec<u8>> = HashMap::new();
         let mut dec = h3::qpack::Decoder::new();
-        let deadline = Instant::now() + Duration::from_secs(90);
+        let deadline = Instant::now() + crate::testscale::dur_secs(90 as u64);
         while Instant::now() < deadline {
             let now = Instant::now();
             match sock.recv_from(&mut rx) {
@@ -2573,9 +2573,11 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                         None => {}
                     }
                 }
+                // WSAECONNRESET after a peer port went away is transient.
                 Err(ref e)
                     if e.kind() == io::ErrorKind::WouldBlock
-                        || e.kind() == io::ErrorKind::TimedOut => {}
+                        || e.kind() == io::ErrorKind::TimedOut
+                        || e.kind() == io::ErrorKind::ConnectionReset => {}
                 Err(_) => break,
             }
             let Some((h, c)) = conn.as_mut() else {
@@ -2783,7 +2785,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     fn wait_msg(rx: &mpsc::Receiver<SrvMsg>, dur: Duration) -> SrvMsg {
         let deadline = Instant::now() + dur;
         loop {
-            match rx.recv_timeout(Duration::from_millis(100)) {
+            match rx.recv_timeout(crate::testscale::dur_ms(100 as u64)) {
                 Ok(m) => return m,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     assert!(Instant::now() < deadline, "timed out waiting for peer msg");
@@ -2807,7 +2809,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let s = backend.dial("1.2.3.4:80").unwrap();
         let mut unis = Vec::new();
         let mut settings = None;
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + crate::testscale::dur_secs(8 as u64);
         while Instant::now() < deadline && (unis.len() < 3 || settings.is_none()) {
             match wait_msg(&rx, Duration::from_secs(4)) {
                 SrvMsg::Uni(_, role) => unis.push(role),
@@ -2836,7 +2838,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let backend = new(&srv(port)).unwrap();
         let mut s = backend.dial("203.0.113.9:8443").unwrap();
         // CONNECT HEADERS on the request stream.
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + crate::testscale::dur_secs(8 as u64);
         let mut got = false;
         while Instant::now() < deadline && !got {
             if let SrvMsg::Headers(_, f) = wait_msg(&rx, Duration::from_secs(4)) {
@@ -2854,7 +2856,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         s.write_all(b"pong").unwrap();
         let mut buf = [0u8; 8];
         let mut n = 0;
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + crate::testscale::dur_secs(8 as u64);
         while n < 8 && Instant::now() < deadline {
             match s.read(&mut buf[n..]) {
                 Ok(0) => break,
@@ -2866,7 +2868,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         assert_eq!(&buf[..n], b"pingpong");
         // The server observed the same payloads.
         let mut datas = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + crate::testscale::dur_secs(8 as u64);
         while Instant::now() < deadline && datas.len() < 2 {
             if let SrvMsg::Data(_, d) = wait_msg(&rx, Duration::from_secs(4)) {
                 datas.push(d);
@@ -2887,7 +2889,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         // streams — the session multiplexes on one QUIC conn.
         let mut headers = Vec::new();
         let mut datas: HashMap<StreamId, Vec<Vec<u8>>> = HashMap::new();
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + crate::testscale::dur_secs(8 as u64);
         while Instant::now() < deadline && (headers.len() < 2 || datas.len() < 2) {
             match wait_msg(&rx, Duration::from_secs(4)) {
                 SrvMsg::Headers(sid, f) => headers.push((sid, f)),
@@ -2898,7 +2900,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         assert_eq!(headers.len(), 2);
         assert_ne!(headers[0].0, headers[1].0, "members share a stream");
         let (ra, rb) = (&mut [0u8; 3], &mut [0u8; 3]);
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + crate::testscale::dur_secs(8 as u64);
         let (mut na, mut nb) = (0usize, 0usize);
         while (na < 3 || nb < 3) && Instant::now() < deadline {
             if na < 3 {
@@ -2927,7 +2929,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         cfg.padding = true;
         let backend = new(&cfg).unwrap();
         let mut s = backend.dial("1.2.3.4:80").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + crate::testscale::dur_secs(8 as u64);
         let mut pad_hdr = false;
         while Instant::now() < deadline && !pad_hdr {
             if let SrvMsg::Headers(_, f) = wait_msg(&rx, Duration::from_secs(4)) {
@@ -2947,7 +2949,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         }
         let mut got = Vec::new();
         let mut buf = [0u8; 64];
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + crate::testscale::dur_secs(8 as u64);
         while got.len() < want.len() && Instant::now() < deadline {
             match s.read(&mut buf) {
                 Ok(0) => break,
@@ -2973,7 +2975,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         s.write_all(b"world").unwrap();
         let mut got = Vec::new();
         let mut buf = [0u8; 32];
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + crate::testscale::dur_secs(8 as u64);
         while got.len() < 10 && Instant::now() < deadline {
             match s.read(&mut buf) {
                 Ok(0) => break,
@@ -2993,7 +2995,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let (port, rx) = spawn_server();
         let backend = new(&srv(port)).unwrap();
         let mut u = backend.dial_udp("8.8.8.8", 53, 0, false).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + crate::testscale::dur_secs(8 as u64);
         let mut got_auth = false;
         while Instant::now() < deadline && !got_auth {
             if let SrvMsg::Headers(_, f) = wait_msg(&rx, Duration::from_secs(4)) {
@@ -3006,7 +3008,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         u.send(b"second!!").unwrap();
         // Wire shape: [0][8.8.8.8][port:2BE][len:2BE][payload] — v1 prepends
         // the mapped `sub_1000C1CF4` address on EVERY datagram.
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + crate::testscale::dur_secs(8 as u64);
         let mut wires = Vec::new();
         while Instant::now() < deadline && wires.len() < 2 {
             if let SrvMsg::Data(_, d) = wait_msg(&rx, Duration::from_secs(4)) {
@@ -3049,7 +3051,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         };
         let backend = new(&tt).unwrap();
         let mut u = backend.dial_udp("1.2.3.4", 9999, 0, false).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + crate::testscale::dur_secs(8 as u64);
         let mut got_auth = false;
         while Instant::now() < deadline && !got_auth {
             if let SrvMsg::Headers(_, f) = wait_msg(&rx, Duration::from_secs(4)) {
@@ -3060,7 +3062,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         assert!(got_auth, "_udp2 CONNECT not observed");
         u.send(b"pingdata").unwrap();
         // Wire: [BE32(8+37)][37B hdr: ip@30..34, port@34..36][payload].
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + crate::testscale::dur_secs(8 as u64);
         let mut wire = None;
         while Instant::now() < deadline && wire.is_none() {
             if let SrvMsg::Data(_, d) = wait_msg(&rx, Duration::from_secs(4)) {
@@ -3087,7 +3089,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         cfg.uot = 2;
         let backend = new(&cfg).unwrap();
         let mut u = backend.dial_udp("8.8.4.4", 53, 0, false).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + crate::testscale::dur_secs(8 as u64);
         let mut got_auth = false;
         while Instant::now() < deadline && !got_auth {
             if let SrvMsg::Headers(_, f) = wait_msg(&rx, Duration::from_secs(4)) {
@@ -3098,7 +3100,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         assert!(got_auth, "UoT v2 CONNECT not observed");
         u.send(b"first").unwrap();
         u.send(b"second").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + crate::testscale::dur_secs(8 as u64);
         let mut wires = Vec::new();
         while Instant::now() < deadline && wires.len() < 2 {
             if let SrvMsg::Data(_, d) = wait_msg(&rx, Duration::from_secs(4)) {
@@ -3180,7 +3182,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         };
         let backend = new(&tt).unwrap();
         let _s = backend.dial("1.2.3.4:80").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + crate::testscale::dur_secs(8 as u64);
         let mut got = false;
         while Instant::now() < deadline && !got {
             if let SrvMsg::Headers(_, f) = wait_msg(&rx, Duration::from_secs(4)) {

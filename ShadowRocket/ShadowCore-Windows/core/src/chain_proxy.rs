@@ -828,7 +828,7 @@ mod tests {
         let mut s = connect_addr("example.com", 80).unwrap();
         h.join().unwrap();
         let mut first = [0u8; 2];
-        s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        s.set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
             .unwrap();
         s.read_exact(&mut first).unwrap();
         assert_eq!(&first, b"09"); // the stranded bound-port bytes
@@ -959,7 +959,7 @@ mod tests {
             s.write_all(b"v6!").unwrap();
         });
         // 127.0.0.1:9 — the discard port refuses fast on Windows.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(5 as u64);
         let mut s = race_families(
             "127.0.0.1:9".parse().unwrap(),
             format!("[::1]:{p6}").parse().unwrap(),
@@ -987,7 +987,7 @@ mod tests {
         let p4 = l4.local_addr().unwrap().port();
         let p6 = l6.local_addr().unwrap().port();
         l6.set_nonblocking(true).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(5 as u64);
         let mut s = race_families(
             format!("127.0.0.1:{p4}").parse().unwrap(),
             format!("[::1]:{p6}").parse().unwrap(),

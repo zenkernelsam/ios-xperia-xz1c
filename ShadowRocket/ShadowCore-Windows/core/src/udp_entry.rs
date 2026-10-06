@@ -1225,7 +1225,6 @@ mod tests {
     use super::*;
     use std::net::{Ipv6Addr, UdpSocket};
     use std::thread;
-    use std::time::Duration;
 
     /// A datagram from a client to `dst:port` carrying `payload`.
     fn from_client(dst: Ipv4Addr, port: u16, payload: &[u8]) -> Vec<u8> {
@@ -1362,7 +1361,7 @@ mod tests {
         let at = sock.local_addr().expect("addr");
         let handle = thread::spawn(move || {
             let mut buf = [0u8; 1024];
-            sock.set_read_timeout(Some(Duration::from_secs(5)))
+            sock.set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
                 .expect("timeout");
             if let Ok((n, from)) = sock.recv_from(&mut buf) {
                 let q = &buf[..n];
@@ -1669,6 +1668,7 @@ mod tests {
     #[test]
     fn a_sniffed_sni_never_retargets_the_literal_destination() {
         let echo = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        crate::poller::udp_no_connreset(&echo);
         let at = echo.local_addr().expect("addr");
         let mut e = entry();
         let rules = crate::rules::load("FINAL,DIRECT").expect("rules");
@@ -1790,6 +1790,7 @@ mod tests {
     #[test]
     fn an_unbound_proxy_answer_shadows_to_direct() {
         let echo = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        crate::poller::udp_no_connreset(&echo);
         let at = echo.local_addr().expect("addr");
         let mut e = entry();
         let rules = crate::rules::load("FINAL,PROXY").expect("rules");
@@ -1806,6 +1807,7 @@ mod tests {
     #[test]
     fn a_direct_rule_keeps_the_local_relay() {
         let echo = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        crate::poller::udp_no_connreset(&echo);
         let at = echo.local_addr().expect("addr");
         let mut e = entry();
         let rules = crate::rules::load("IP-CIDR,0.0.0.0/0,DIRECT").expect("rules");
@@ -1857,6 +1859,7 @@ mod tests {
     #[test]
     fn an_unreachable_closes_the_flow_it_names() {
         let echo = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        crate::poller::udp_no_connreset(&echo);
         let at = echo.local_addr().expect("addr");
         let dst: Ipv4Addr = at.ip().to_string().parse().expect("v4");
         let mut e = entry();
@@ -1982,6 +1985,7 @@ mod tests {
         // A stub that answers whatever family the query asks — A or AAAA —
         // with a fixed address per family.
         let sock = UdpSocket::bind("127.0.0.1:0").expect("bind stub");
+        crate::poller::udp_no_connreset(&sock);
         let at = sock.local_addr().expect("addr");
         let handle = thread::spawn(move || {
             let mut buf = [0u8; 1024];
@@ -2673,7 +2677,8 @@ mod tests {
     #[test]
     fn an_unset_cap_reaps_the_fresh_socket_after_its_write() {
         let echo = UdpSocket::bind("127.0.0.1:0").expect("bind");
-        echo.set_read_timeout(Some(Duration::from_secs(5)))
+        crate::poller::udp_no_connreset(&echo);
+        echo.set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
             .expect("timeout");
         let at = echo.local_addr().expect("addr");
         let mut e = Entry::new(FakeIp::default_range().expect("default"), 53, None);

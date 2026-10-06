@@ -655,7 +655,7 @@ impl Xhttp3Socket {
             remote,
             &sni,
             Arc::new(tls),
-            crate::quic::transport_config(ka, &srv.proto),
+            crate::quic::transport_config_h3(ka, &srv.proto),
         )?;
         let (kick_rd, kick_wr) = crate::mux_cool::wake_pair()?;
         *self.kick_wr.lock().unwrap() = Some(kick_wr);
@@ -2213,7 +2213,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             remote,
             "quic.test",
             Arc::new(tls),
-            crate::quic::transport_config(5, ""),
+            crate::quic::transport_config_h3(5, ""),
         )
         .unwrap();
         q.wait_connected(Duration::from_secs(10)).unwrap();
@@ -2763,7 +2763,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             None,
         );
         sock.set_nonblocking(true).unwrap();
-        sock.set_read_timeout(Some(Duration::from_millis(10)))
+        sock.set_read_timeout(Some(crate::testscale::dur_ms(10 as u64)))
             .unwrap();
         let local = sock.local_addr().unwrap().ip();
         let mut conn: Option<(ConnectionHandle, Connection)> = None;
@@ -2780,7 +2780,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut echo_q: HashMap<StreamId, Vec<u8>> = HashMap::new();
         let mut dec = h3::qpack::Decoder::new();
         let mut npkts = 0u64;
-        let deadline = Instant::now() + Duration::from_secs(90);
+        let deadline = Instant::now() + crate::testscale::dur_secs(90 as u64);
         while Instant::now() < deadline {
             let now = Instant::now();
             match sock.recv_from(&mut rx) {
@@ -2811,9 +2811,11 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                         None => {}
                     }
                 }
+                // WSAECONNRESET after a peer port went away is transient.
                 Err(ref e)
                     if e.kind() == io::ErrorKind::WouldBlock
-                        || e.kind() == io::ErrorKind::TimedOut => {}
+                        || e.kind() == io::ErrorKind::TimedOut
+                        || e.kind() == io::ErrorKind::ConnectionReset => {}
                 Err(ref e) => {
                     eprintln!("[h3srv] recv error: {e:?}");
                     break;
@@ -3018,9 +3020,9 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     }
 
     fn wait_msg(rx: &mpsc::Receiver<SrvMsg>, dur: Duration) -> SrvMsg {
-        let deadline = Instant::now() + dur;
+        let deadline = Instant::now() + crate::testscale::scaled(dur);
         loop {
-            match rx.recv_timeout(Duration::from_millis(100)) {
+            match rx.recv_timeout(crate::testscale::dur_ms(100 as u64)) {
                 Ok(m) => return m,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     assert!(Instant::now() < deadline, "timed out waiting for peer msg");
@@ -3045,7 +3047,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let _m = sess.open().unwrap();
         let mut unis = Vec::new();
         let mut settings = None;
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + crate::testscale::dur_secs(20 as u64);
         while Instant::now() < deadline && (unis.len() < 3 || settings.is_none()) {
             match wait_msg(&rx, Duration::from_secs(4)) {
                 SrvMsg::Uni(_, role) => unis.push(role),
@@ -3077,7 +3079,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut member = sess.open().unwrap();
         // First: the GET download stream's HEADERS.
         let mut got_get = false;
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + crate::testscale::dur_secs(20 as u64);
         while Instant::now() < deadline && !got_get {
             match wait_msg(&rx, Duration::from_secs(4)) {
                 SrvMsg::Headers(_, f) => {
@@ -3091,7 +3093,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         assert!(got_get, "GET download stream HEADERS not observed");
         // A write → a POST with seq + DATA + FIN.
         member.write_all(b"ping").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + crate::testscale::dur_secs(20 as u64);
         let (mut got_post, mut got_data) = (false, false);
         while Instant::now() < deadline && !(got_post && got_data) {
             match wait_msg(&rx, Duration::from_secs(4)) {
@@ -3127,7 +3129,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         member.write_all(b"def").unwrap();
         let mut got_post = false;
         let mut datas = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + crate::testscale::dur_secs(20 as u64);
         while Instant::now() < deadline && !(got_post && datas.len() >= 2) {
             match wait_msg(&rx, Duration::from_secs(4)) {
                 SrvMsg::Headers(_, f) => {
@@ -3145,7 +3147,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         // Echoed DATA comes back on the same stream → member reads it.
         let mut buf = [0u8; 6];
         let mut got = 0;
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + crate::testscale::dur_secs(20 as u64);
         while got < 6 && Instant::now() < deadline {
             match member.read(&mut buf[got..]) {
                 Ok(0) => break,
@@ -3163,7 +3165,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let sess = live_sess(port, "packet-up");
         let mut member = sess.open().unwrap();
         // Drain until the GET HEADERS are recorded (server answered 404).
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + crate::testscale::dur_secs(20 as u64);
         let mut got_get = false;
         while Instant::now() < deadline && !got_get {
             match wait_msg(&rx, Duration::from_secs(4)) {
@@ -3178,7 +3180,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         assert!(got_get);
         // The 404 → `muxSession:didDisconnectWithStreamId:` — read EOFs.
         let mut buf = [0u8; 8];
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + crate::testscale::dur_secs(20 as u64);
         loop {
             match member.read(&mut buf) {
                 Ok(0) => break,
@@ -3187,7 +3189,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     assert!(Instant::now() < deadline, "expected EOF");
-                    std::thread::sleep(Duration::from_millis(5));
+                    std::thread::yield_now();
                 }
                 Err(e) => panic!("read: {e}"),
             }

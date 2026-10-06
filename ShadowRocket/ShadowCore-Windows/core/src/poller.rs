@@ -77,6 +77,82 @@ pub fn udp_no_connreset(sock: &std::net::UdpSocket) {
 #[cfg(unix)]
 pub fn udp_no_connreset(_sock: &std::net::UdpSocket) {}
 
+/// Single-socket readiness wait for the hot park path. Windows `WSAPoll`
+/// wakes through an internal helper thread and costs ~0.1-0.5 ms per call
+/// even when the socket is already ready — for a flow-control-paced loop
+/// that wakes once per window grant that latency IS the throughput limit
+/// (bench: hy2 upload ~52 MB/s ≈ one 128 KiB window per WSAPoll round).
+/// `select` on a single socket is a plain kernel call and wakes in µs;
+/// on unix this is just `poll` with one fd.
+#[cfg(unix)]
+pub fn poll_one(fd: Socket, events: i16, timeout_ms: i32) -> io::Result<usize> {
+    let mut fds = [PollFd {
+        fd,
+        events,
+        revents: 0,
+    }];
+    poll(&mut fds, timeout_ms)
+}
+
+/// The Windows `select` fast path: single fd, `fd_set` built on the stack,
+/// µs-scale wake latency. `nfds` is ignored on Windows. EINTR-safe via the
+/// same deadline accounting as `poll`.
+#[cfg(windows)]
+pub fn poll_one(fd: Socket, events: i16, timeout_ms: i32) -> io::Result<usize> {
+    use windows_sys::Win32::Networking::WinSock::{select, FD_SET, TIMEVAL};
+    let start = Instant::now();
+    let mut remaining = timeout_ms;
+    loop {
+        let mut rset = FD_SET::default();
+        let mut wset = FD_SET::default();
+        if events & POLLIN != 0 {
+            rset.fd_count = 1;
+            rset.fd_array[0] = fd;
+        }
+        if events & POLLOUT != 0 {
+            wset.fd_count = 1;
+            wset.fd_array[0] = fd;
+        }
+        let mut tv = TIMEVAL {
+            tv_sec: (remaining.max(0) / 1000) as _,
+            tv_usec: ((remaining.max(0) % 1000) * 1000) as _,
+        };
+        let n = unsafe {
+            select(
+                0,
+                if rset.fd_count > 0 {
+                    &mut rset
+                } else {
+                    std::ptr::null_mut()
+                },
+                if wset.fd_count > 0 {
+                    &mut wset
+                } else {
+                    std::ptr::null_mut()
+                },
+                std::ptr::null_mut(),
+                &mut tv,
+            )
+        };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let err = io::Error::from_raw_os_error(unsafe {
+            windows_sys::Win32::Networking::WinSock::WSAGetLastError()
+        });
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+        if timeout_ms >= 0 {
+            remaining =
+                timeout_ms.saturating_sub(start.elapsed().as_millis().min(i32::MAX as u128) as i32);
+            if remaining == 0 {
+                return Ok(0);
+            }
+        }
+    }
+}
+
 /// Wait without allocating. EINTR retries against the original deadline.
 pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> io::Result<usize> {
     if fds.is_empty() {
@@ -297,7 +373,7 @@ mod tests {
         let start = Instant::now();
         waiter.wait(&mut fds, event.as_raw_handle(), 3000).unwrap();
         assert!(
-            start.elapsed() < Duration::from_secs(2),
+            start.elapsed() < crate::testscale::dur_secs(2),
             "socket was missed"
         );
         let _peer = writer.join().unwrap();
@@ -313,7 +389,7 @@ mod tests {
         let start = Instant::now();
         waiter.wait(&mut fds, event.as_raw_handle(), 3000).unwrap();
         assert!(
-            start.elapsed() < Duration::from_secs(2),
+            start.elapsed() < crate::testscale::dur_secs(2),
             "TUN event was missed"
         );
         sender.join().unwrap();
@@ -382,7 +458,7 @@ mod tests {
         let start = Instant::now();
         waiter.wait(&mut fds, event.as_raw_handle(), 3000).unwrap();
         assert!(
-            start.elapsed() < Duration::from_secs(2),
+            start.elapsed() < crate::testscale::dur_secs(2),
             "FD_CLOSE was not reported"
         );
         // The readable close reads as EOF.
@@ -409,7 +485,7 @@ mod tests {
         let start = Instant::now();
         waiter.wait(&mut fds, event.as_raw_handle(), 3000).unwrap();
         assert!(
-            start.elapsed() < Duration::from_secs(2),
+            start.elapsed() < crate::testscale::dur_secs(2),
             "FD_WRITE was not reported"
         );
     }
@@ -443,7 +519,7 @@ mod tests {
         let start = Instant::now();
         waiter.wait(&mut fds, event.as_raw_handle(), 3000).unwrap();
         assert!(
-            start.elapsed() < Duration::from_secs(2),
+            start.elapsed() < crate::testscale::dur_secs(2),
             "the failed pass wedged the socket"
         );
         let mut byte = [0];
@@ -478,7 +554,7 @@ mod tests {
         let start = Instant::now();
         waiter.wait(&mut fds, event.as_raw_handle(), 3000).unwrap();
         assert!(
-            start.elapsed() < Duration::from_secs(2),
+            start.elapsed() < crate::testscale::dur_secs(2),
             "re-registration lost the wakeup"
         );
         std::io::Read::read_exact(&mut conn, &mut buf).unwrap();
@@ -510,7 +586,7 @@ mod tests {
         ];
         let start = Instant::now();
         let n = poll(&mut fds, 500).unwrap();
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < crate::testscale::dur_secs(2));
         // The documented answer is POLLNVAL; this Windows build's WSAPoll may
         // instead skip the dead handle silently. Either is acceptable - what
         // must never happen is phantom readability on a dead socket, or the
@@ -544,7 +620,7 @@ mod tests {
         // Unsignalled: returns on timeout.
         let start = Instant::now();
         waiter.wait(&mut fds, event.as_raw_handle(), 100).unwrap();
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < crate::testscale::dur_secs(2));
         // Signalled from a thread: returns promptly.
         let signal = Arc::clone(&event);
         let sender = std::thread::spawn(move || {
@@ -555,7 +631,7 @@ mod tests {
         });
         let start = Instant::now();
         waiter.wait(&mut fds, event.as_raw_handle(), 3000).unwrap();
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < crate::testscale::dur_secs(2));
         sender.join().unwrap();
     }
 }

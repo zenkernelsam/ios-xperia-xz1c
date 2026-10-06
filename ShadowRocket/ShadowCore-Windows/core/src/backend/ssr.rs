@@ -573,7 +573,6 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
-    use std::time::Duration;
 
     fn srv(host: &str, port: u16) -> Server {
         let mut s = Server::default();
@@ -609,7 +608,8 @@ mod tests {
         let reply = reply.to_vec();
         let h = thread::spawn(move || {
             let (mut sock, _) = lis.accept().unwrap();
-            sock.set_read_timeout(Some(Duration::from_secs(10))).ok();
+            sock.set_read_timeout(Some(crate::testscale::dur_secs(10 as u64)))
+                .ok();
             let mut dec = cipher::Decryptor::new(method, b"test-password").unwrap();
             let info = server_info(&srv("127.0.0.1", port), &[]);
             let mut proto_dec = proto::new_protocol(proto, &info).unwrap();
@@ -619,7 +619,7 @@ mod tests {
             // Read until the head parses and payload follows it. For
             // http_simple the addr head rides the %-encoded GET path.
             let mut buf = [0u8; 4096];
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
             // `atyp | 0x10` marks `verify_sha1`'s OTA: a 10-byte hmac tail
             // follows the address, and decode_addr sees the masked type.
             let head_ready = |p: &[u8]| {
@@ -779,7 +779,7 @@ mod tests {
         let mut buf = [0u8; 256];
         // `DLWUdpRelaySocket` is non-blocking — a reply that has not landed
         // yet is a WouldBlock, not an error.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         let n = loop {
             match dg.recv(&mut buf) {
                 Ok(n) => break n,
@@ -838,7 +838,7 @@ mod tests {
         let mut dg = b.dial_udp("1.2.3.4", 53, 1, false).unwrap();
         dg.send(b"ping-uot").unwrap();
         let mut buf = [0u8; 256];
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         let n = loop {
             match dg.recv(&mut buf) {
                 Ok(n) => break n,
@@ -883,7 +883,7 @@ mod tests {
         conn.flush().expect("flush");
 
         conn.set_nonblocking(true).expect("nonblocking");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(15 as u64);
         let mut got = Vec::with_capacity(64);
         let mut buf = [0u8; 2048];
         loop {
@@ -943,7 +943,7 @@ mod tests {
         conn.flush().expect("flush");
 
         conn.set_nonblocking(true).expect("nonblocking");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(120 as u64);
         let mut got = Vec::with_capacity(8 << 20);
         let mut ttfb = None;
         let mut buf = [0u8; 65536];
@@ -1019,7 +1019,7 @@ mod tests {
 
         const MSG: &[u8] = b"SHADOWCORE-SSR-UDP";
         chan.send(MSG).expect("send the datagram");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(15 as u64);
         let mut buf = [0u8; 2048];
         loop {
             match chan.recv(&mut buf) {

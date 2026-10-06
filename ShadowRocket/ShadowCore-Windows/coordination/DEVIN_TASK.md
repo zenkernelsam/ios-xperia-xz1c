@@ -116,3 +116,6 @@ Codex only starts an audit when the delivery identity is machine-verifiable. Aft
 6. put the final summary in the Devin CLI response and end the response with exactly `(handover to codex now)`.
 
 `WORKING`, `REVISING`, `UNSET` candidate fields, a prose handover alone, or a fingerprint that does not match the probe is **not** a delivery. Codex will not audit such a state. The next Codex audit response must repeat these handshake requirements if Devin again delivers a summary without setting `READY_FOR_REVIEW`.
+## R052 correction package
+
+R052 found that the QUIC parameter source changes are tested, but the supplied matrix `b0-1791047774-41948` is stale: its header fingerprint is `d6c240af…`, while the final candidate is `130fa8e550aa…` / `e4852f6be7e2…` and includes source changes in `quic.rs`/`hysteria.rs` after the matrix checkpoint. Rerun the affected final-candidate W4 matrix and bind every JSONL/CSV header to the exact final fingerprint. Then deliver with `feedback_seen: R052` and the mandatory ready handshake.

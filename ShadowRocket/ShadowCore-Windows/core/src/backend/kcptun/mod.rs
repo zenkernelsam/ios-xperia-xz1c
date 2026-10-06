@@ -622,7 +622,7 @@ mod tests {
             }
         }
         s.flush().expect("flush");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(15 as u64);
         let want = prefix + payload.len();
         let mut got = Vec::new();
         while got.len() < want {
@@ -722,7 +722,7 @@ mod tests {
             }
         });
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(120 as u64);
         let mut got = Vec::new();
         while got.len() < payload.len() {
             let mut buf = vec![0u8; 64 * 1024];

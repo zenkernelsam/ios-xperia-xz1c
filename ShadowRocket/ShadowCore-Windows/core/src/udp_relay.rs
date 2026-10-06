@@ -310,20 +310,23 @@ fn bind_for(at: &SocketAddr) -> io::Result<UdpSocket> {
     } else {
         "[::]:0".parse().expect("v6 bind")
     };
-    UdpSocket::bind(local)
+    let s = UdpSocket::bind(local)?;
+    crate::poller::udp_no_connreset(&s);
+    Ok(s)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     /// A UDP server that echoes what it is sent, for a bounded number of datagrams - so
     /// a test ends when its work is done rather than when a read timeout expires, and so
     /// the count it returns means something.
     fn echo(serves: usize) -> (SocketAddr, thread::JoinHandle<usize>) {
         let sock = UdpSocket::bind("127.0.0.1:0").expect("bind echo");
+        crate::poller::udp_no_connreset(&sock);
         let at = sock.local_addr().expect("addr");
         let handle = thread::spawn(move || {
             let mut buf = [0u8; 2048];
@@ -434,7 +437,7 @@ mod tests {
         let started = Instant::now();
         let _ = relay.recv_from(&key, &mut buf, 0);
         assert!(
-            started.elapsed() < Duration::from_millis(200),
+            started.elapsed() < crate::testscale::dur_ms(200),
             "recv must not wait"
         );
 
@@ -536,13 +539,13 @@ mod tests {
     /// Poll a flow until a datagram arrives or the deadline passes. The loop is the
     /// point: a reply from a real socket is not there the instant the request leaves.
     fn wait_for(relay: &mut Relay, key: &str, buf: &mut [u8], millis: u64) -> Option<usize> {
-        let deadline = Instant::now() + Duration::from_millis(millis.max(1));
+        let deadline = Instant::now() + crate::testscale::dur_ms(millis.max(1));
         while Instant::now() < deadline {
             match relay.recv_from(key, buf, 0) {
                 Ok(Some(n)) => return Some(n),
                 Ok(None) => return None,
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(2));
+                    std::thread::yield_now();
                 }
                 Err(e) => panic!("recv: {e}"),
             }

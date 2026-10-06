@@ -1,11 +1,1440 @@
 # Devin 交付状态
 
+## R082 — 前缀 marker 截断根除(release 2× 全绿 @ fe67f323)
+
+R082 评审结论 CHANGES_REQUESTED:fmt 0、quicgo_interop 1/0,但独立
+release run 得 1627/2/192 exit 101 —— `a_pipelined_reject_drains_
+and_keeps_serving` 与 `a_pipelined_request_to_a_new_authority_redials`,
+两项隔离复跑各 1/0。要求:同树同 affinity 再取 release exit 0。
+
+### 根因(测试 harness,非生产)
+
+`read_until_count`/`read_until_all` 的 marker 是回复的**前缀截断**:
+匹配即返回,回复尾部字节在负载下后至,落进**下一次** `c.read` 或
+`contains` 断言看到的 `rep` 里:
+
+- `a_pipelined_reject_drains_and_keeps_serving`:marker
+  `HTTP/1.1 200 OK\r\nContent-Length: 0\r\n` 停在罐头 200 头部中段
+  (真实回复还有 `Content-Type/Date/Connection: close\r\n\r\n` 尾巴),
+  剩余字节飘进后面 `c.read` → `got_extra != 0` FAIL。
+- `a_pipelined_request_to_a_new_authority_redials`:marker `res-` 是
+  `res-0` 的前缀 —— 尾字节 `0` 可迟到 → `contains("res-0")` FAIL。
+
+### 修复(commit fe67f323,测试代码)
+
+- 全部 16 处 `b"res-"` 前缀 marker 改为断言所需的完整 body
+  (`res-0`/`res-1`/`res-2`),两处 `n≥2` 计数站改 `read_until_all`
+  精确多 marker。
+- 拒绝罐头回复站改等 `Connection: close\r\n\r\n`(回复真实终点,
+  reject.rs `http_response` 线格式)——整个回复排干才返回;顺带消除
+  drop(c) 时未读字节→RST→`handle` Err→join panic 的二阶隐患。
+- 同类前缀 marker 一并修:`101`→`Switching Protocols`、`204`→
+  `No Content`、`"count":2`→`{"count":2}`、`Content-Length: 0`→
+  `HTTP/1.1 200 OK\r\nContent-Length: 0\r\n`。
+- 审计确认 `b"503"`/`b"hello"`/`b"bogus"`/`b"xyz"`/`b"ok!"`/
+  `b"aLONGERBc"` 等 marker 已是断言本体或回复尾段,无截断。
+
+验证:`a_pipelined_reject_drains_and_keeps_serving` 1/0(1.63s)、
+`a_pipelined_request_to_a_new_authority_redials` 1/0(0.03s)、
+`inbound::` 模块 84/0(8.04s)GATE_EXIT=0。
+
+### Release 门(同树 fe67f323,0x3FFF/14c/BelowNormal)
+
+| run | 结果 |
+|---|---|
+| run9 | **1629/0/192, 126.87s, GATE_EXIT=0** |
+| run10 | **1629/0/192, 102.76s, GATE_EXIT=0** |
+
+quicgo_interop 八臂 + wire_server_flight 两轮全绿;原始输出在
+`core/artifacts/release_run9.log`/`release_run10.log`。
+
+边界:Mach-O/性能等价仍 UNVERIFIED。
+
 status: READY_FOR_REVIEW
-iteration: W4-001
-candidate_head: 9834ee31e80581909469f9a384d5a3481f65b03e
-candidate_fingerprint: bb1c6fa9ba13abb4eae668bfcd06f77357a276d7918040c8a9ca42d3ccbf8a47
-feedback_seen: R049
-updated_at: 2026-10-03
+iteration: W4-001-R082
+feedback_seen: R082
+candidate_head: fe67f323df8cf9bfd8aca40939622bc4fe096258
+candidate_fingerprint: 3b8c8591c730efdeb8a6356ea435ce18a73093c8227337c6373989056fe2813a
+updated_at: 2026-10-06
+
+## R081 — 测试栈时序规模化 + 五个真实 flake 根因修复(release 2× 全绿)
+
+R081 评审结论 CHANGES_REQUESTED:同 70% 门下 release 三次分别
+1622/7/191、1618/11/192、1623/6/192 均 exit 101,失败项在
+inbound/tunnel/udp_relay 间漂移;定向 quicgo_interop 两次 1/0、fmt
+--check 0。要求:保留原始输出、同门隔离每个失败、取得**可复现**的
+release exit 0。
+
+按协议执行,全部原始输出保留在 `core/artifacts/release_run*.log`:
+
+| run | 树 | 结果 | 备注 |
+|---|---|---|---|
+| run4 | 0f350062 前态 | 1626/3/192 exit101 | `a_url_rewrite…`、`a_v4_mapped…`、`flows_to_two_unbound_ports…` —— `port A answered: []` |
+| run5 | fd0ae5bb | 1628/1/192 exit101 | `quicgo_interop` arm G dial `no recent network activity` → 隔离复跑 1/0 7.23s(flake) |
+| run6 | 19fa6639 | 1628/1/192 exit101 | `quicgo_interop` arm A 同型超时 |
+| run7 | 2a868f48 | **1629/0/192 GATE_EXIT=0, 138.31s** | quicgo_interop 八臂 + wire_server_flight 全绿 |
+| run8 | 2a868f48 | **1629/0/192 GATE_EXIT=0, 106.65s** | 同树复现第二轮全绿 |
+
+**隔离证据**:run4 的 9 个失败项逐一单测于同门(`--test-threads 14`,
+`artifacts/_isolate_r081.ps1`),全部 9/9 单独通过 —— 证明漂移失败是
+负载下测试线程调度饥饿,非生产缺陷。
+
+### 根因与修复(6 commits,均为测试栈修复,生产语义未动)
+
+- `c4341fc7` —— **echo_server 单槽竞态**:arm D dial-2 的 Initial 在
+  conn-1 未排干时到达,`conn = Some(new)` 覆盖存活连接 → 输家饿死。
+  改为按 handle 路由的 HashMap 多连接回环。
+- `0f350062` —— (a) 新增 `#[cfg(test)] testscale` 模块:
+  `SHADOWCORE_TEST_SCALE` 缩放测试侧**等待界**,gate70.ps1 注入 4;
+  生产语义时长(TTL/keepalive/协议参数)一律不缩。(b) dns_tunnel
+  10054:responder 回显后即丢 socket,Windows 带未读字节关 socket
+  发 RST → responder 改为 drain 到 EOF(带缩放读超时兜底)。
+  (c) socks5_relay 不传播半关闭:relay 主 copy 完成后显式
+  `shutdown(Both)` 两端,teardown 120s→2s。(d) retarget 测试
+  before/after 阻塞 socket 在泵循环内 `recv_from` 憋住 PTO → 改
+  nonblocking + 缩放壁钟 deadline,40s 失败变 1.24s 通过。
+- `fd0ae5bb` —— **Windows 定时器粒度**:测试驱动循环 `sleep(1ms)`
+  实际 ~15.6ms;`MATCH_DELAY_MS[0]=10ms` 的高端口 sniff 窗口一次迭代
+  即耗尽。26 处条件等待循环改 `yield_now()` 热轮询;固定窗口/沉降
+  语义站点保留 sleep;`drive_until_accepted` 的 2000 迭代界(隐式
+  壁钟预算)改为缩放 deadline(15s×scale)。
+- `360eefae` —— udp_relay `elapsed()<200ms` 与 poller 9 处
+  `elapsed()<2s` 原始断言经 `testscale` 缩放。
+- `19fa6639` —— 互操作 echo server `transport_config(15)`,宣告
+  idle≈30s,给负载余量。
+- `2a868f48` —— **quic-go peer 默认 HandshakeIdleTimeout=5s** 是真凶:
+  gate 下 server 线程饿 >5s 即 `no recent network activity`,服务端
+  配置无法影响。peer `clientQuic()` 显式设 HandshakeIdleTimeout/
+  MaxIdleTimeout=60s + KeepAlive=5s;dial ctx 15s→90s,stream ctx→60s。
+
+### 验收状态
+
+release 同树(`2a868f48`)连续两轮 **1629/0/192 exit 0**
+(run7/run8),quicgo_interop 八臂全绿 —— R081 可复现性要求达成。
+fmt --check 已由 R081 验证为 0,本轮改动均已 fmt。
+
+边界:Mach-O/性能等价仍 UNVERIFIED;ignored 测试需外部
+fixture/节点者不计入门禁。
+
+## R080 — 流事件队列有界化 + hysteria/tuic housekeeping 事件门(commit 16fa6a6a)
+
+R080 评审结论 CHANGES_REQUESTED:release 门在该审计环境不可复现全绿
+(quicgo_interop arm D 一次 peer dial 超时 + 若干 inbound timing 测试跨
+run 漂移)。本轮按"保留候选 + host 稳定后同 70% 门重跑 + 逐个隔离失败"
+执行,并顺带修复了排障中发现的三个真实热点(commits `16fa6a6a`
++ `074be204`):
+
+- **`Quic` 流事件队列无界泄漏修复** —— `readable`/`writable` 原先是
+  `VecDeque`,quinn 对尚未被应用消费的流**每收一包就重发一次**
+  `StreamEvent::Readable`;doq/http3/xhttp3 每泵 `take_*` 排空没事,
+  但 hysteria/tuic 会话从不消费 → 每包 +1 项的无界增长。改 `HashSet`
+  去重(`insert`/`iter().next()+remove`),上界收缩到活跃流数。
+- **hysteria/tuic `Session::pump` housekeeping 事件门** —— 原先每次
+  pump 无条件跑 uni/control/QPACK/auth/hello 全量 sweep(≈10 次空
+  `stream_read` + Vec 分配)。流控 pace 上行时每个 wake 周期都付这笔
+  钱 —— W4 bench `hy2-quic/up/c8` 实测 **765 CPU-s/GiB**。现每泵先
+  drain 全部事件队列(顺带消除 finished/stopped/writable 的同类
+  无界增长),仅当 housekeeping 流(`fresh_uni`/`uni_role`/auth/ctrl)
+  出现 readable 事件或 `uni_pending` 时才跑 sweep;`fresh_uni` 待分类
+  期间保持 armed。TUIC 同型(uni_streams + Packet 命令)。
+- **入向 datagram 零拷贝**(`074be204`)—— `rx_scratch` 由 `Vec<u8>`
+  改 `BytesMut`,`Endpoint::handle`(按值收 BytesMut)改收
+  `split_to` 视图:引用计数 bump 替代每包 memcpy;`split_to` 耗尽
+  scratch 尾部才在循环顶 `resize` 补齐,realloc 摊销 O(1)。obfs
+  路径(salamander/wechat 需可变 Vec)保留一次复制,为主路径
+  外选件。
+- **实测**(同 harness、同 gate、`128MiB`、`sing-box` peer):
+  `hy2-quic/up/c8` CPU **765.1 → 350.9 s/GiB(−54%)**(`16fa6a6a`
+  树),peak RSS 155,436 → 138,464 KiB;median 42.8MB/s / p95 55.0
+  (基线 48.8 —— 吞吐基本持平,收益全在 CPU)。`hy2-quic/dn/c8`
+  23.6 s/GiB 持平。含 `074be204` 的两次复跑为 589.1 / 358.1 s/GiB —
+  — 该 cell 授予 cadence 方差大(runs 31–63MB/s),诚实区间记
+  **351–589 vs 765 基线(≈2× 中位改善)**。
+  工件 `core/artifacts/w4-b0/b0-<ts>-<pid>.jsonl|csv`;`074be204` 树上
+  五个矩阵(socks5/http/ss/competitor/tls-quic)全部重跑,280 runs /
+  44 cells,头指纹全部 `1c015097…`(= 候选树),parity true,
+  各 GATE_EXIT=0。
+- **R080 要求的复跑结果**:第一次 release 全套 **1628/1/192
+  GATE_EXIT=101**,唯一失败 `xhttp3::tests::live_packet_up_get_and_post`
+  (peer msg 等待超时)—— 隔离复跑 **1/0,0.01s,GATE_EXIT=0** 确认
+  flake。第二次 release 全套 **1629/0/192,GATE_EXIT=0,98.99s**,
+  `quicgo_interop` 八臂与 `wire_server_flight` 全绿 —— 评审要求的
+  "同一环境下可复现全绿 release 门"达成。
+
+**真实命令与退出码**(全经 gate70:`GATE_AFFINITY=0x3FFF
+cores=14/20 priority=BelowNormal jobs=14`):
+
+```
+cargo test --bin shadowcore hysteria    # 18/0/9,GATE_EXIT=0
+cargo test --bin shadowcore tuic        # 9/0/4,GATE_EXIT=0
+cargo test --bin shadowcore backend::hysteria -- --ignored
+    # 5/4:四个 *_through_a_node 缺外部 fixture
+    # (hy2-ca.der/hy2/ca.der cert pin + 活节点 env),pre-existing;
+    # 五个 sing-box 端到端(含 bulk_upload)全过
+cargo test --bin shadowcore backend::tuic -- --ignored
+    # 1/3:三个缺 SHADOWCORE_TUIC_INTEROP 节点 env,pre-existing
+cargo test --bin shadowcore quic        # 41/0/7,587.48s,GATE_EXIT=0
+cargo fmt -- --check                    # FMT_EXIT=0
+cargo test --release --bin shadowcore bench::tests::b0_loopback_tls_quic_matrix -- --ignored
+    # 1/0,150.22s,GATE_EXIT=0;hy2 up/c8: 765→351 CPU-s/GiB
+artifacts\_bench_all_gate.ps1(五个矩阵串行)
+    # socks5 6.42s / http 7.77s / ss 24.41s / competitor 47.29s / tls-quic 150.22s
+    # 每矩阵 1/0 + parity true,各 GATE_EXIT=0,指纹全绑 1c015097
+cargo test --release --bin shadowcore bench::tests::b0_loopback_tls_quic_matrix -- --ignored
+    # 二次(含零拷贝):hy2 up/c8 358.1 CPU-s/GiB,GATE_EXIT=0
+cargo test --release --bin shadowcore   # run1: 1628/1/192(xhttp3 flake)
+cargo test --release --bin shadowcore xhttp3::tests::live_packet_up_get_and_post
+    # 隔离 1/0,0.01s,GATE_EXIT=0
+cargo test --release --bin shadowcore   # run2: 1629/0/192,98.99s,GATE_EXIT=0
+cargo test --release --bin shadowcore   # run3 @074be204: 1629/0/192,79.54s,GATE_EXIT=0
+```
+
+边界保留:Mach-O/性能等价 UNVERIFIED;up/c8 剩余 ~351–589 s/GiB 为
+peer 授予 cadence 绑定的每包 pump 成本(协议本性),非回归。
+
+## R079 — quic-go 跨实现互操作八臂 + WSAECONNRESET 生产修复(commit ae76a55f)
+
+R079 批准 RFC9001 向量(候选 `1fda41a5`)。本轮关闭
+"cross-implementation 0-RTT" 保留 —— 用 quic-go v0.63.0
+(完全独立栈,非 quinn/rustls 系)做八臂真实互操作;
+排障中又揪出并修复一个 Windows 特有生产 bug。
+commits `939eb982` + `a573e8b5` + `8fc429ad` + `954db945`
++ `17c0765c` + `9872bdc2` + `ae76a55f`,peer 源码入 `core/tests/quicgo/`:
+
+- **Arm A** — quic-go client → 生产 rustls/quinn echo server:
+  真实 UDP 握手 + `quicgo-ping` 逐字节 echo
+- **Arm B** — 生产 `QuicStream` client → quic-go server
+  (`READY <addr>` 动态端口上报,`Allow0RTT`):
+  `rust-to-go` 逐字节 echo + FIN
+- **Arm C** — 双连接 0-RTT:`echo_server_opts(sock, early=true, 2)`
+  (`max_early_data_size = u32::MAX`);Go peer conn-1 握手暖
+  `ClientSessionCache` → conn-2 `DialAddrEarly`,quic-go 自身
+  日志实证 "Installed 0-RTT Write keys / Doing 0-RTT",
+  断言 `USED0RTT=true` + `ECHO_OK=true`(0rtt-marker 首飞 echo)
+- **Arm D** — 0-RTT 拒绝互操作:server 不宣告 early-data,
+  conn-2 干净回退 —— `USED0RTT=false` + echo 仍成功
+  (同时顺带验证了跨实现会话恢复)
+- **Arm E** — 跨实现 Retry:`Endpoint::retry` 对无 token
+  Initial 回 Retry,quic-go 验证 integrity tag、带 token
+  重发 Initial、握手完成并 echo
+- **Arm F** — ALPN 不匹配拒绝:peer `clientbadalpn` 以
+  服务器未列出的 NextProtos 拨号,握手必须被拒
+  (no_application_protocol),不得静默协商
+- **Arm G** — RFC 9221 DATAGRAM 互操作:`EnableDatagrams`
+  peer 发一帧,server 经 `conn.datagrams()` 回收并回 echo,
+  两端在同一 `max_datagram_frame_size` 契约下
+- **Arm H** — 真 HTTP/3 *层*互操作:生产 `doq::Socket`
+  (DoH3,QPACK 编码 + uni 控制流 + HEADERS/DATA 帧)
+  对 quic-go `http3.Server` 发 `GET ?dns=<b64url>`,
+  取回 `application/dns-message` 应答并断言
+  A 记录 93.184.216.34 —— 双实现各自独立的
+  QPACK 编解码器在线上握手。peer 新增 `h3server`
+  模式(`http3.Server.Serve` + `READY` 端口上报)
+- **peer 证书真验证**:Go client 固定 CA 于 `RootCAs`
+  (弃 `InsecureSkipVerify`),所有 client 臂真实验签
+- **生产 bug 修复(真)**:Windows 把对已消亡端口的
+  ICMP port-unreachable 翻译成下一次 recv 的
+  `WSAECONNRESET`;`Quic::build`/`Quic::retarget` 的
+  connected socket 从未 `udp_no_connreset`(其余 10+ 处
+  生产 socket 全调了),`pump()` 又 `Err(e) => return Err(e)`
+  —— 一次瞬时 reset 杀死整个 QUIC 会话。修复:
+  两处 socket 补 `SIO_UDP_CONNRESET`,pump 加
+  `continue` 兜底;SOCKS5 UDP-associate 监听器同样补齐;
+  `udp_relay::bind_for`(生产 relay bind)补齐。
+  `ConnectionEvent` 现按 handle 路由,迟到 conn-1 事件
+  不再误喂 conn-2。BSD socket 无此语义,修齐才是真保真。
+- **测试基础设施同型修复**:hysteria/tuic/http3/doq/xhttp3/
+  quic 五个测试 pump 的 `Err(_) => break` 与
+  dns_tunnel/udp_relay/udp_entry/dnscrypt 约一打
+  stub/echo 的 `Err(_) => return`,全补 flag 或容忍 —
+  本次 release 1629/0/191 零 flake(此前同类
+  ConnectionReset 10054 抖动在 dns_tunnel 反复出现)
+- peer exe 构建入 `core/target/`(构建产物不入库),
+  `.gitignore` 加 `quicgo-peer*` 防呆;`go` 缺失时测试跳过
+
+**真实命令与退出码**(全经 gate70:`GATE_AFFINITY=0x3FFF
+cores=14/20 priority=BelowNormal jobs=14`):
+
+```
+cargo test --bin shadowcore quicgo_interop   # 1/0(9.75s,八臂),GATE_EXIT=0
+cargo fmt -- --check                         # FMT_EXIT=0
+cargo test --bin shadowcore quic             # 41/0/6,568.80s,GATE_EXIT=0
+cargo test --release --bin shadowcore
+    # 1629 passed; 0 failed; 191 ignored — 96.90s,GATE_EXIT=0
+    #   quicgo_interop 全七臂 release 下亦过;零 flake
+```
+
+边界保留:Mach-O/性能等价 UNVERIFIED。
+
+## R078 — RFC 9001 Appendix A 包保护向量(规范级跨实现 HP 验证)
+
+R078 批准 R077 的七代链 + affinity(候选 `cd0ad7ca`)。本轮
+关闭"cross-implementation header protection"保留 —— 用
+RFC 9001 Appendix A 的独立生成样本字节级验证全部保护原语
+(commit `1fda41a5`,+236 纯测试新增):
+
+- **A.1 密钥表** —— DCID `8394c8f03e515708` → `initial_secret`
+  → `client in`/`server in` → `quic key`/`iv`/`hp` 逐级断言;
+  且 `initial_secrets`/`server_initial_secrets` 两个线上
+  helper 端到端复现同值。
+- **A.2 client Initial** —— AES-ECB HP mask `437b9aec36`、
+  pn=2、unprotected header 逐字节、AEAD open 得 1162B 明文
+  (CRYPTO prefix + 全零 PADDING tail)。
+- **A.3 server Initial** —— mask `2ec0d8356a`、pn=1、
+  ACK+CRYPTO prefix。
+- **A.5 ChaCha20 短包** —— key/iv/hp、`quic ku` 秘密(即每次
+  key-update 的链输入)、`decode_1rtt` 生产路径直接开 RFC 包
+  (pn 654360564、PING payload)、mask `aefefe7d03`、保护后
+  header `4cfe4189` 逐字节。
+- 排错过程顺带实证了 Initial token-length 字段布局(client
+  与 server Initial 都有,空 token = 0x00)。
+
+**命令与真实退出码**(全部经 gate70,GATE_AFFINITY=0x3FFF
+cores=14/20 BelowNormal jobs=14):
+
+```
+cargo test --bin shadowcore rfc9001  # 2/0(incl. quic_sni 既有向量)— GATE_EXIT=0
+cargo fmt -- --check                 # FMT_EXIT=0
+cargo test --bin shadowcore quic     # 40/0/6 — 609.55s,GATE_EXIT=0
+cargo test --release --bin shadowcore
+    # 1627 passed; 1 failed; 191 ignored — 86.05s,GATE_EXIT=101
+    #       an_opaque_flow_consults_on_the_destination_at_once
+    #       ("the ip rule refused" — 规则 timing)
+    # 隔离复跑:1/0(0.41s),GATE_EXIT=0 — 与本包无关
+```
+
+边界保留:跨实现 0-RTT 互操作;Mach-O/性能等价 UNVERIFIED。
+
+## R077 — 七代更新链 + gate70 CPU affinity 硬上限与记录
+
+R077 批准 R076 的 64-peer LRU(候选 `64b50b66`)。本轮关闭
+"seven-plus generations"保留并补齐 reviewer 反复要求的
+affinity(commit `cd0ad7ca`,+43/-10):
+
+- **Stage-7(s→c→s→c→s→c→s)** —— server 第四次发起 6→7,
+  phase 第四次翻回 1。双向 `decode_1rtt` 各试 g0..g7,
+  `decoded_sgen7>0`/`gen7>0` 双向断言,pn 跨七代连续,
+  全程无 CONNECTION_CLOSE。held/dropped/stale/exp/bd
+  边界臂与 ACK 断言原样保留(held_acked 检查升至
+  g0..g7)。
+- **gate70 CPU affinity** —— 除 jobs=14/20、BelowNormal、
+  test-threads 14 外,现对 gate 进程设
+  `ProcessorAffinity=0x3FFF`(逻辑核 0-13,70%),Windows
+  下子进程(cargo/rustc/测试二进制)继承同一掩码;每次
+  调用打印 `GATE_AFFINITY=0x3FFF cores=14/20
+  priority=BelowNormal jobs=14` 供证据记录。
+
+**命令与真实退出码**(全部经 gate70,affinity 已记录):
+
+```
+cargo test --bin shadowcore wire_server_flight
+    # 1 passed; 0 failed — 809.83s,GATE_EXIT=0
+cargo fmt -- --check             # FMT_EXIT=0
+cargo test --bin shadowcore wire_   # 29/0/1 — 805.91s,GATE_EXIT=0
+cargo test --bin shadowcore quic    # 39/0/6 — 620.78s,GATE_EXIT=0
+cargo test --release --bin shadowcore
+    # 1627 passed; 0 failed; 191 ignored — 52.55s,GATE_EXIT=0
+```
+
+边界保留:跨实现 HP 语义;跨实现 0-RTT 互操作;
+Mach-O/性能等价 UNVERIFIED。
+
+## R076 — GCDSSLSessionCache 保真:64-peer 进程内 LRU + 跨进程持久化证否
+
+R076 批准 R075 的精确边界臂(候选 `b6713fb1`)。本轮关闭
+"cross-process ticket persistence"保留 —— 但方向是**证否
+而非实现**(commit `64b50b66`,+96/-8):
+
+- **IDA 决定证据** —— `-[GCDSSLSessionCache init]` 只建
+  `os_unfair_lock` + `CFDictionary`(clientContexts)+
+  `GCDLinkedMap initWithCapacity:64`;`setSession:forKey:`/
+  `sessionForKey:`/`removeSessionForKey:`/`objectForKey:`/
+  `setObject:forKey:tail:` 全部反编译后确认:**无任何文件、
+  NSUserDefaults 或 keychain 访问** —— ticket 随进程消亡,
+  跨进程持久化不是 PacketTunnel 行为,不该实现。
+- **LRU 语义镜像** —— `objectForKey:`/`setObject:forKey:`
+  均 `bringNodeToHead:`;`setObject:forKey:tail:false` 对新
+  key `insertNodeAtHead:` 后 `totalCount > 64` 即
+  `removeTailNode`(尾 = LRU 最冷,异步释放)。我们的
+  `SharedSessionCache` 原是无界 HashMap —— 现为
+  `SessionLru`(map + MRU-first `VecDeque`):读
+  (`kx_hint`/`tls12_session`/`take_tls13_ticket`)写
+  (`set_*`/`insert_tls13_ticket`)均 bump 到头,第 65
+  个 peer 弹尾。`remove_tls12_session` 不 touch(rustls
+  只清 1.2 槽,peer 保 recency 与 1.3 tickets)。
+- **测试** —— `session_cache_is_a_64_peer_lru`:65 peer 插入
+  → peer-0 逐出;读 peer-1 再插 peer-65 → peer-1 存活、
+  peer-2(新尾)逐出 —— 证明是真 LRU 而非 FIFO。
+
+**命令与真实退出码**(全部经 gate70:jobs=14/20、
+BelowNormal、test-threads 14):
+
+```
+cargo test tls::tests            # 39 passed; 0 failed; 4 ignored — GATE_EXIT=0(0.15s)
+cargo fmt -- --check             # FMT_EXIT=0(fmt 应用后净)
+cargo test --release --bin shadowcore
+    # 1627 passed; 0 failed; 191 ignored — GATE_EXIT=0(44.10s 运行,编译 9m34s)
+```
+
+边界保留:≥7 代;跨实现 HP 语义;跨实现 0-RTT 互操作;
+Mach-O/性能等价 UNVERIFIED。
+
+## R075 — 精确 key-discard 边界:定时器死线驱动的 gen-1 探针括号
+
+R075 批准 R073 的六代链 + 截断包号修复(候选 `8839dfd9`)。
+本轮关闭其"exact PTO boundary beyond the exercised arm"保留
+(commit `b6713fb1`,+120/-3):
+
+- **机制** —— 扣留 8 个 gen-1 client 包为边界探针;`cli_g2`
+  上线(key-discard 定时器 = 到达时刻 + 3×PTO 已武装)后:
+  探针 0(sentinel)当拍投递 —— `prev_crypto` 必活 → 必须
+  被 ACK;此后每个探针在 `sconn.poll_timeout()` 报告的**真实
+  定时器死线**逐一投递(无待触发定时器时 25ms 阶梯兜底,
+  800ms 后全部立即投递,绝不让 10s idle 饿死臂)。
+- **括号判定** —— 循环外用真实 `srv_acks` 逐探针分类:
+  `probe_acked[0]==true`(sentinel 经 prev_crypto 入 pn 空间);
+  首个未 ACK 探针 `drop_i` 即边界:丢弃时刻 ∈
+  (`bd_times[drop_i-1]`, `bd_times[drop_i]`];`drop_i` 之后
+  全部单调不 ACK(gen-1 密钥已销);`bd_times[drop_i]-t0`
+  ∈ (0, 1s) —— 与 exp 臂的 500ms 粗采样不同,这是
+  **deadline-driven 的逐定时器括号**,粒度 = 相邻两个真实
+  定时器死线。
+- **排序保护** —— `held_exp` 投递改为等探针排空
+  (`bd_idx >= bd.len()`):gen-3 翻转会把探针重归类为
+  代距丢弃,污染括号。stage-2 门禁加 `bd.len() >= 8`,
+  ping 诱发覆盖探针收集期。
+
+**命令与真实退出码**(全部经 gate70 限载:jobs=14/20、
+BelowNormal、test-threads 14):
+
+```
+cargo test wire_server_flight    # 1 passed; 0 failed — GATE_EXIT=0(757.87s)
+cargo test wire_                 # 29 passed; 0 failed; 1 ignored — GATE_EXIT=0(568.22s)
+cargo test quic                  # 39 passed; 0 failed; 6 ignored — GATE_EXIT=0(459.35s)
+cargo fmt -- --check             # FMT_EXIT=0(fmt 应用后净)
+cargo test --release --bin shadowcore
+    # 1624 passed; 2 failed; 191 ignored — GATE_EXIT=101(48.50s 运行)
+    # 失败:snell_mux_concurrent_dials(并发 timing,R069 已知 flake)
+    #       an_unresolvable_proxy_policy_dials_direct(handshake 超时)
+    # 隔离复跑:各 1/0(0.01s / 0.02s),GATE_EXIT=0 — 与本包无关
+```
+
+边界保留:≥7 代未覆盖;跨实现 HP 语义;跨进程 ticket
+持久化;跨实现 0-RTT 互操作;Mach-O/性能等价 UNVERIFIED。
+
+## R073 — 六代更新链 + 截断包号重建修复 + IDA 保真边界
+
+R073 批准 R071 的 gen-5 + 定时器臂(候选 `0a8a6ba7`,取代
+已失效的 R072)。本轮关闭机械代际项并给出首个 Mach-O
+行为证据(commit `8839dfd9`,+103/-72):
+
+- **Stage-6(s→c→s→c→s→c,client 第四次发起)** —— gen-5
+  双向上线后 `cconn.force_key_update()` + ping;`app6`
+  = 六次 `quic ku`;双向 `decode_1rtt` 各试 g0..g6,
+  `decoded_sgen6>0` 与 `gen6>0` 双向断言;break 门禁
+  升到 `srv_g6 && cli_g6`;全程无 CONNECTION_CLOSE。
+- **`decode_1rtt` 截断包号修复(本包真实 bug)** —— quinn
+  在高 pn 下只发 **1 字节包号**(实证:len=30、b0=53、
+  pn_len=1、trunc=205,真实 pn≈460+);`expected=0` 的
+  `reconstruct_pn` 只能得截断值 → nonce 错 → 全部
+  高 pn 包 AEAD 失败(伪影表现为"4800 包不可解")。
+  修复:围绕 primary 重建值试 ±1..3 个 `1<<(pn_len*8)`
+  窗距候选,**AEAD tag 自证**;各扫描点 `expected` 改传
+  `dgrams.len()` 估计(held_acked/done_on_wire/gen1_pn/
+  gen2_pn 全覆盖)。既有臂全保留:held/dropped/held_exp/
+  stale/ACK range/无 close。
+- **IDA 保真边界(PacketTunnel 行为证据)** ——
+  `ngtcp2_conn_initiate_key_update` 在二进制中**不存在**:
+  PacketTunnel 从不主动发起 key update,仅
+  `_ngtcp2_crypto_update_key_cb` 出现在全部 6 个 session
+  回调表(被动处理对端发起)。无 `SSL_set_early_data`/
+  `early_data_enabled` 调用:0-RTT 是 ngtcp2 库级能力但
+  **从未启用**;`GCDSSLSessionCache` 仅说明 TLS 层有
+  1-RTT resumption。**结论:Windows 的主动更新与
+  0-RTT 覆盖是对 PacketTunnel 的严格超集**,非等价要求。
+- **运维:gate70.ps1** —— 机器两次高负载重启后,编译/
+  测试统一经 `scripts/gate70.ps1`(jobs=14/20、
+  BelowNormal、test-threads 14)限载运行。
+
+**命令与真实退出码**(全部经 gate70 限载):
+
+```
+cargo test wire_server_flight    # 1 passed; 0 failed — GATE_EXIT=0(565.04s)
+cargo test wire_                 # 29 passed; 0 failed; 1 ignored — GATE_EXIT=0(411.31s)
+cargo test quic                  # 39 passed; 0 failed; 6 ignored — GATE_EXIT=0(467.37s)
+cargo fmt -- --check             # FMT_EXIT=0(fmt 应用后净)
+cargo test --release --bin shadowcore
+    # 1626 passed; 0 failed; 191 ignored — GATE_EXIT=0(40.73s 运行,编译 9m31s)
+```
+
+边界保留:≥7 代未覆盖;跨实现 HP 语义;跨进程 ticket
+持久化;跨实现 0-RTT 互操作;Mach-O/性能等价 UNVERIFIED
+(IDA 行为证据已开始,性能维度未启动)。
+
+## R071 — 五代更新链 + 同代 prev 槽 3×PTO 定时器精确过期
+
+R071 批准 stateless ticketer 闭环。本轮关闭两项(commit
+`0a8a6ba7`,+106/-20):**gen-5 交替链** 与 **key-discard
+定时器过期**(同代 prev 槽按时间淘汰,与代距丢弃严格区分)。
+
+- **Stage-5(s→c→s→c→s 第三次 server 发起)** —— gen-4
+  双向上线后 server `force_key_update` + ping;phase 第三次
+  翻回 1。双向 `decode_1rtt` 各试 g0..g5 旋转密钥,
+  `decoded_sgen5>0` 且 `gen5>0` 双向断言;pn 跨五代单
+  expected 连续;全程无 CONNECTION_CLOSE。
+- **`held_exp` 定时器臂(新证据形态)** —— 扣留**第三个**
+  gen-1 client 包(前两个分别给 held/dropped 臂);待
+  `cli_g2` 上线后虚拟快进 **500ms**(远超 ~90ms 的 3×PTO
+  上界、远低于 10s idle timeout)再 `sep.handle` 投递。
+  此时 server `prev_crypto` 仍属 gen-1 代 —— 但
+  `Timer::KeyDiscard`(update_keys 时 `set_key_discard_timer`
+  = 到达时刻 + `pto×3`,源码层确认)已把 prev 槽清空 →
+  不可解 → 静默丢弃 → `exp_pn` 永不进任何 server ACK
+  range(`exp_acked==false`)。与 `stale`(gen-2 包等到
+  gen-4,**代距**丢弃)形成严格对照:同代、按时间淘汰。
+- **stage-2/3 门禁** —— stage-2 要求 `held_exp.is_some()`
+  (三包标本齐备才发 gen-2);stage-3 要求 `exp_delivered`
+  (gen-3 翻转会把它重新归类为代距,屏蔽定时器语义)。
+  ping 诱发扩到三包标本武装为止。
+- 既有臂全保留:并发 stage-1、held gen-1 补投须真实 ACK
+  覆盖(`held_acked` 检查 gen 范围升到 0..=5)、dropped
+  gen-1 永久 ACK 缺口、stale gen-2 代距丢弃。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_server_flight                  # 1 passed; 0 failed — EXIT=0(96.56s)
+cargo test wire_                               # 29 passed; 0 failed; 1 ignored — EXIT=0(190.03s)
+cargo test quic                                # 39 passed; 0 failed; 6 ignored — EXIT=0(151.61s)
+cargo fmt -- --check                           # exit 0(fmt 应用后)
+cargo test --release --bin shadowcore -- --test-threads=1
+    # 1626 passed; 0 failed; 191 ignored, 236.34s — EXIT=0
+```
+
+边界保留:自定义真 stateless ticketer 允许 0-RTT 的反例
+(rustls 策略禁止,结构性不可达);跨进程 ticket 持久化、
+跨实现 0-RTT 互操作未覆盖;≥6 代;跨实现 HP 语义;
+Mach-O/性能等价 UNVERIFIED。
+
+## R070 — stateless ticketer:0-RTT 跨实例重放被构造性关闭(RFC8446 §8.1)
+
+R070 批准 R069 的双臂证据。本轮关闭其首个保留 —— "真
+ticketer(无状态密钥)"反例臂(commit `90ba484b`,+338),
+并得到一个比原设计更强的结论:在 rustls 上跨实例 0-RTT
+重放**构造上不可能**,两条配置路径都被封死。
+
+- **rustls §8.1 策略(源码层实证)** ——
+  `server/tls13.rs::emit_ticket`:stateless ticket **不写入**
+  `max_early_data_size` 扩展("We implement RFC8446 section
+  8.1: by enforcing that 0-RTT is only possible if using
+  stateful resumption");`early_data_configured` 另在
+  `handle_client_hello` 处再闸 `!ticketer.enabled()`。
+- **`wire_0rtt_stateless_ticketer_blocks_early_data`** ——
+  `stls.ticketer = crypto::ring::Ticketer`(AEAD
+  TicketRotator,密钥在单个 ServerConfig 内生成一次 →
+  sep/sep_replay 共享 `Arc<QuicServerConfig>` 皆可解)。
+- **conn-2 断言链** —— `has_0rtt()==false`(ticket 无
+  early-data 许可);派生的 `CLIENT_EARLY_TRAFFIC_SECRET`
+  (rustls 对 resumption 无条件派生)**解不开任何线上包**;
+  全捕获跨 coalesce 走查 **0 个 ptype-1 长包头**;conn-2
+  server Handshake CRYPTO 流重组 → TLS 消息走查有
+  EE(0x08)无 Certificate(0x0b)/CV(0x0f)= 真 resumption。
+- **重放臂(决定性)** —— conn-2 完整 flight 原样喂
+  `sep_replay`:replay Initial 建新 conn 并发出 flight;CID
+  过滤 + 全 keylog 逐试解得 EE 且无 Certificate ——
+  **无状态 ticket 本身在全新 endpoint 上真实 resume**
+  (ticket 层确可跨实例重放),但 `!has_0rtt()` —— 0-RTT
+  窗口在 ticket 签发策略处就已关闭,与传输层无关。
+- 基建:`hs_msgs` 闭包(CID 过滤 + 全量 keylog 试解 +
+  `reassemble` + TLS 消息类型走查);`has_ptype1`(跨
+  coalesce 的 ptype-1 探测);`stls.key_log` 使 replay conn
+  密钥可见。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_0rtt_stateless                   # 1 passed; 0 failed — EXIT=0
+cargo test wire_0rtt                             # 3 passed; 0 failed — EXIT=0
+cargo test wire_server_flight                    # 1 passed; 0 failed — EXIT=0(54.77s)
+cargo test wire_                                 # 29 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                  # 39 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt -- --check                             # exit 0(fmt 应用后)
+cargo test --release --bin shadowcore -- --test-threads=1
+    # 1624 passed; 2 failed; 191 ignored, 233.53s — EXIT=101
+    # 失败:brook::udp_layer_stamps_odd_time_before_the_address
+    # 与 tls::shutdown_write_queues_close_notify_once…drain
+    # (并发/时序测试,与本包 quic.rs 无关);隔离复跑各 1/0,0.01s
+```
+
+边界保留:跨进程 ticket 持久化、跨实现 0-RTT 互操作未覆盖;
+≥5 代;同代 prev 槽 3×PTO 精确边界;跨实现 HP 语义;
+Mach-O/性能等价 UNVERIFIED。
+
+## R069 — 0-RTT anti-replay 双臂 + 拒绝侧 server 流级静默
+
+R069 批准拒绝/丢弃/重写。本轮关闭两项(commit `c164e24b`):
+**server 对拒绝 early bytes 的流级响应** + **anti-replay 双向
+线级证据**。
+
+- **server 流级静默(拒绝臂)** —— conn-2 的
+  `SERVER_TRAFFIC_SECRET_0`(keylog 第 [1] 条)解出全部
+  server→client 1-RTT,`frame_types` 走查:sep2 从未拥有 early
+  密钥(ticket 不解),被弃 stream 在 server 侧从未存在 →
+  线上 **0 个 RESET_STREAM/STOP_SENDING/CONNECTION_CLOSE**。
+  `srv_1rtt>0` 保证扫描非空。
+- **anti-replay 臂 1(同 endpoint)** —— 把捕获的 0-RTT
+  datagram **原样重灌**给 sep:pn 已被消费 → endpoint 去重 →
+  server stream 重读**无任何新字节**;重灌后全部新生
+  server→client 1-RTT 解出,无 STREAM/RESET/STOP/CLOSE 帧。
+- **anti-replay 臂 2(新 endpoint、同 ticket 密钥)** ——
+  `sep_replay` 与 sep 共享 `Arc<QuicServerConfig>`;重灌全部
+  client flight:replay Initial **确实建起新 conn** 并发出
+  server flight —— 但 `has_0rtt()==false`,marker **零再交付**。
+  根因(rustls 源码层实证):默认 `ticketer=NeverProducesTickets`
+  → resumption 走**有状态** `ServerSessionMemoryCache`,其
+  `take()` 在首次 resumption 时 **remove 消费** → conn-2 的真实
+  resumption 已消费 → 重放 flight 只能全握手 → 无 early_secret →
+  0-RTT 包静默丢弃。本 stack 的 anti-replay 由 TLS 单次消费
+  session store 实现,非 pn 密码学边界。
+- 基建:`frame_types`(通用帧类型走查,复用 `frame_end`)。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_0rtt -- --nocapture            # 2 passed; 0 failed — EXIT=0
+cargo test wire_server_flight -- --nocapture   # 1 passed; 0 failed — EXIT=0(35.73s)
+cargo test wire_                               # 28 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 38 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+    # 1624 passed; 1 failed; 191 ignored, 247.78s — EXIT=101
+    # 唯一失败:snell_mux_concurrent_dials_never_double_attach
+    # (并发 timing 测试,与本包 quic.rs 无关);隔离复跑 1/0,0.02s,EXIT=0
+```
+
+边界保留:anti-replay 的"真 ticketer(无状态密钥)"反例臂
+未覆盖(默认配置实证为单次消费);跨进程 ticket 持久化、跨
+实现 0-RTT 互操作未覆盖;≥5 代;同代 prev 槽 3×PTO 精确边界;
+跨实现 HP 语义;Mach-O/性能等价 UNVERIFIED。
+
+## R068 — 0-RTT 拒绝路径:early 包仍线上可解 + 丢弃语义 + 应用重写送达
+
+R068 批准真实 0-RTT early data 解密与接受交付。本轮关闭其
+首要保留(commit `b1226b13`,+266):EE 拒绝/requeue ——
+用**第二个全新 server endpoint** 强制拒绝,取回拒绝臂与
+重传语义双臂的真实线级证据。
+
+- **强制拒绝拓扑** —— conn-1 对 sep1 完整握手取 ticket;
+  conn-2 共享同一 `Arc<rustls::ClientConfig>`(resumption
+  缓存随 Arc 走,client 乐观 offer 0-RTT),但对 **sep2** =
+  全新 `rustls::ServerConfig` → 新 ticket 加密密钥 → conn-1
+  的 ticket 不可解 → server 走全握手,EE 拒绝 early data。
+- **拒绝臂** —— conn-2 不知情仍发出真实 ptype-1 包:
+  `decrypt_0rtt` + `CLIENT_EARLY_TRAFFIC_SECRET` 解密,
+  STREAM frame 内 marker 逐字节相等(拒绝≠没发出);
+  server 侧 `early_data_accepted()==Some(false)` +
+  `accepted_0rtt()==false`。
+- **丢弃语义(实证修正)** —— quinn-proto
+  `StreamsState::zero_rtt_rejected` 不是重传:`send.remove` +
+  pending/priorities 清空 → 0-RTT 写入被**丢弃**,应用必须
+  重写。线级断言:拒绝后扫描 conn-2 全部 1-RTT 包,
+  `stream_payloads` 找不到 marker = **无静默重传泄露**。
+- **应用重写臂** —— 拒绝后 `streams().open(Dir::Bi)` 重新
+  开流,断言返回的 stream id 与 early 流相同(id 被回收);
+  重写 marker → 泵至其在 `CLIENT_TRAFFIC_SECRET_0` 解出的
+  1-RTT 明文出现;server 侧 `recv_stream` 读出 marker ——
+  恰好一次交付,非 early 残片。
+- 基建:`last_initial_scid`(共享捕获列表中取最后一个
+  server Initial 的 SCID = conn-2 的 1-RTT DCID 长度)。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_0rtt -- --nocapture            # 2 passed; 0 failed — EXIT=0
+cargo test wire_server_flight -- --nocapture   # 1 passed; 0 failed — EXIT=0(27.14s)
+cargo test wire_                               # 28 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 38 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+                                               # 1625 passed; 0 failed; 191 ignored, 241.53s — EXIT=0
+```
+
+边界保留:anti-replay、跨进程 ticket 持久化、跨实现
+0-RTT 互操作未覆盖;拒绝后 server 侧是否对 early bytes 发
+STREAM 级响应未断言;≥5 代;同代 prev 槽 3×PTO 精确边界;
+跨实现 HP 语义;Mach-O/性能等价 UNVERIFIED。
+
+## R067 — 真实 0-RTT early data:线上解密 + 接受后端到端交付
+
+R067 批准自然多包 Handshake CRYPTO 分片。本轮关闭最后一个从未
+解密的包类(commit `aaac1e0f`,纯新增 391 行):0-RTT —— 此前
+仅按 Length 跳过 ptype-1 包体,从未证明 early-data 在线上真的
+出现并可解。
+
+- **双连接 in-process 拓扑** —— conn-1 完整握手取得 session
+  ticket;conn-2 与 conn-1 **共享同一个 `Arc<rustls::ClientConfig>`**
+  (rustls 默认 in-memory resumption store 活在 Arc 内 —— 这是
+  ticket 能跨连接可见的唯一途径,克隆内层 struct 会让 conn-2
+  拿到空缓存)。`enable_early_data = true` + server 侧
+  `max_early_data_size = u32::MAX`(不设它 ticket 不携带
+  early-data 能力,conn-2 根本无法 offer)。
+- **0-RTT 发送** —— conn-2 `connect()` 返回时 `init_0rtt` 已
+  跑:`has_0rtt()==true` 断言缓存 TP + early 密钥齐备;
+  `streams().open(Dir::Bi)` + `send_stream().write(MARKER)` 在
+  握手完成前排队 early data。
+- **`decrypt_0rtt`** —— 长包头 ptype-1 专用解码器:跳过
+  coalesced Initial、HP `&0x0f` 去掩码、长包头全量 pn、AEAD
+  开。`CLIENT_EARLY_TRAFFIC_SECRET` → `packet_keys`(同一
+  `quic key/iv/hp` 标签集,输入换成 early secret)。
+- **断言** —— `zrtt>0`(线上确有可解 0-RTT 包)+
+  `stream_payloads` 逐 STREAM frame 拆出 `MARKER` 逐字节相等
+  (非子串模糊命中)。
+- **接受与端到端交付(实证,非假设)** ——
+  `early_data_accepted()==Some(true)` + `accepted_0rtt()==true`:
+  rustls QUIC server 在 `max_early_data_size>0` 且 ticket 内 TP
+  经 `validate_resumption_from` 校验时自动接受。最强断言:
+  conn-2 的 server 侧 `recv_stream(eid)` 读出与线上解密明文相同
+  的字节 —— early data 不只是发出,是**真实交付**到对端应用。
+- 基建:`pump_once` —— handle 路由的多连接泵(事件里携带的
+  ConnectionHandle 精确分发,conn-1 尾包不会串进 conn-2);
+  `Keylog::get_all`(同 key_log 双连接的按序密钥)。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_0rtt -- --nocapture            # 1 passed; 0 failed — EXIT=0
+cargo test wire_server_flight -- --nocapture   # 1 passed; 0 failed — EXIT=0(6 例,27.18s)
+cargo test wire_                               # 27 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 37 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+                                               # 1624 passed; 0 failed; 191 ignored, 226.19s — EXIT=0
+```
+
+边界保留:0-RTT 拒绝路径(quinn-proto 在本配置下恒接受 ——
+EE 拒绝/requeue 未覆盖);anti-replay、跨进程 ticket 持久化、
+跨实现 0-RTT 互操作未覆盖;≥5 代;同代 prev 槽 3×PTO 精确边界;
+跨实现 HP 语义;Mach-O/性能等价 UNVERIFIED。
+
+## R066 — 自然多包 server CRYPTO 飞行(Handshake 空间真实分片)
+
+R066 批准四代链与过期代静默拒绝,保留"自然多片 server Initial"
+等。本轮关闭其可达成形态(commit `e6f3aa9a`):
+
+- **结构性结论(诚实边界)**:server Initial 恒只装 ServerHello
+  (~200B),结构上不可能自然分片 —— 该限制的可证形态是 **server
+  侧 crypto 流跨多包多 datagram 的真实重组**,落在 Handshake 空
+  间。
+- **实现** —— server 证书链塞 `leaf + CA×8`(~3.6KB DER)→
+  Certificate 握手消息超出单包负载 → EE+Cert+CV+Fin 在**真实线
+  上**被 quinn 自然切成多 Handshake 包、跨多个 datagram;client
+  用 insecure verifier,链重复不触发校验。
+- **断言** —— `hstream.len() > 1100`(超单包容量,必分片)、
+  `hs_dgrams >= 2`(分片跨多 datagram)、`hfrags` 含 `off>0` 续
+  片(非各包独立流)、`reassemble` 缝合后 `ee_transport_params`
+  命中 server TP —— 重组正确性由解析成功证明。六例全过,既有
+  全部 arm(gen-0..4、并发、held/dropped/stale)不受影响。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_server_flight -- --nocapture  # 1 passed; 0 failed — EXIT=0(6 例,28.12s)
+cargo test wire_                               # 26 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 36 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+                                               # 1623 passed; 0 failed; 191 ignored, 244.33s — EXIT=0
+```
+
+边界保留:server **Initial** 空间分片结构性不可达(如实记录);
+≥5 代;同代 prev 槽 3×PTO 精确定时边界;跨实现 HP 语义;
+Mach-O/性能等价 UNVERIFIED。
+
+## R065 — 四代更新链 + key-discard 过期代静默拒绝
+
+R065 批准并发更新、严格丢包 ACK-gap 与 prev_crypto ACK 覆盖,保
+留"四代以上、key-discard 过期后旧密钥静默拒绝未直接证明"。本轮
+一次关闭两者(commit `48d33256`):
+
+- **Stage-4(交替发起 s→c→s→c)** —— client 在 gen-3 双向上线
+  后发起第四次更新:gen-4 双向流量断言,pn 跨四代单一 expected
+  连续滚动;phase 位第二次翻回 0。
+- **过期代静默拒绝证明** —— 扣留首个 **gen-2** client 包,等
+  **gen-4 上线后**才经 `sep.handle` 补投:此时 server 的 gen-2
+  密钥连 `prev_crypto` 槽位都已淘汰 → 包不可解 → 静默丢弃 → 其
+  pn 永不进入 server 的 1-RTT pn 空间 → **永不 ACK**。断言
+  `stale_delivered=true`(确实喂给了 endpoint)+ `!stale_acked`
+  (任何已解 server ACK range 都不含其 pn)。与 R064 的丢包臂区
+  分:丢包是"未收到→不 ACK",本轮是"收到了但密钥已弃→静默
+  丢弃→不 ACK" —— RFC 9001 §6.4 key-discard 拒绝路径的确定性
+  线级证据(不依赖 3×PTO 估时:prev 槽单代位,gen-4 时 gen-2 必
+  被淘汰)。
+- 既有臂全保留:并发 stage-1、held gen-1 延迟投递须被 ACK 覆盖、
+  dropped gen-1 永不 ACK 但 ACK 覆盖更高 pn、无 CONNECTION_CLOSE。
+- 六例(3 套件 × Retry)全过,29.82s。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_server_flight -- --nocapture  # 1 passed; 0 failed — EXIT=0(6 例)
+cargo test wire_                               # 26 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 36 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+                                               # 1623 passed; 0 failed; 191 ignored, 249.87s — EXIT=0
+```
+
+边界保留:≥5 代;静默丢弃仅覆盖 client→server 方向与"代际过期"
+形态(非 3×PTO 定时器精确边界的同代 prev 槽拒绝);跨实现 HP 语
+义;自然多片 server Initial;Mach-O/性能等价 UNVERIFIED。
+
+## R064 — 并发同时发起更新 + 严格丢包 ACK-gap 线级证明
+
+R064 批准三代交替更新与延迟投递 prev_crypto,保留"并发同时更
+新、严格丢包重传、key-discard 过期拒绝"。本轮关闭前两项并把
+prev_crypto 证据升级为 ACK 覆盖(commit `46d604bb`):
+
+- **并发同时发起** —— Stage-1 改为同一泵迭代内 server **与**
+  client 各自 `force_key_update()`:双向 gen-1 包在任一方看到对
+  端 flip 前已发出,RFC 9001 §6 允许的同时发起产生单一 gen-1
+  flip,线上**无** CONNECTION_CLOSE(`!saw_close` 断言覆盖)。
+  之后 client 发 1→2、server 发 2→3,gen-0..3 双向断言照旧全过。
+- **`ack_ranges` 解析器**(RFC 9000 §19.3)—— ACK 帧 → 闭区间
+  `(lo,hi)` 列表,largest/first_range/gap×len 逐段还原,checked
+  减法防下溢。
+- **prev_crypto 证据升级** —— 扣留的 gen-1 包在 gen-2 上线后补
+  投,新断言:其 pn 必须落在**真实 server ACK range 内**
+  (`held_acked`)—— 迟到包的 prev_crypto 解码真实喂进了
+  server 的 1-RTT pn 空间,不再只是"没关连接"。泵 break 条件加
+  `held_acked`,非时序碰巧。
+- **严格丢包 ACK-gap 证明** —— 第二个 client gen-1 包**永不投
+  递**(真丢包,非延迟);断言:`acked_past`(server ACK 覆盖
+  pn > dx —— 确实收到了更晚的包)**且** `!dropped_acked`(任何
+  server ACK range 都不含 dx)—— 丢包缺口在 wire 字节上永久可
+  见。泵内 `ping()` 诱发第二 gen-1 包保证丢包臂必然 arm。
+- 六例(3 套件 × Retry)全过,10.56s。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_server_flight -- --nocapture  # 1 passed; 0 failed — EXIT=0(6 例)
+cargo test wire_                               # 26 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 36 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+                                               # 1623 passed; 0 failed; 191 ignored, 251.31s — EXIT=0
+```
+
+边界保留:≥4 代;key-discard 过期**后**旧密钥**拒绝**路径(丢包
+断言证明"未收到→永不 ACK",非"收到但密钥已弃→静默丢弃");
+丢包仅覆盖 client→server 方向单包;跨实现 HP 语义;自然多片
+server Initial;Mach-O/性能等价 UNVERIFIED。
+
+## R063 — 三代更新链(交替发起)+ 跨代延迟投递 prev_crypto
+
+R063 批准两代双向更新链,保留"仅两代、并发更新、丢包下
+prev_crypto 竞态、key-discard 后旧密钥拒绝"。本轮推进两项
+(commit `7e14619f`):
+
+- **Stage-3 交替发起** —— server 发起 0→1、client 发起 1→2
+  后,server 再发起 2→3:远端发起路径二次覆盖,phase 位翻回
+  1。`has_gen`/`gen_at` 参数化天然支持 gen-3(`quic ku` ×3 +
+  gen-0 HP);`decode_1rtt` 双向各试 g0/g1/g2/g3,断言
+  `gen0..gen3 > 0`(双向),pn 跨三代连续。
+- **跨代延迟投递(prev_crypto 乱序证据)** —— 泵循环在 client
+  drain 内**扣留**首个 gen-1 可解的 datagram(扣留判定 = 线上
+  字节在旋转密钥下真实可开),等 client gen-2 流量上线后才经
+  `sep.handle` 补投 → server 对"迟到的上一代包"必须走
+  `prev_crypto`(RFC 9001 §6.2,旧代密钥保留 3×PTO)。断言
+  `held_late=true`(乱序真实发生)+ 全部已解 1-RTT 明文走帧
+  **无一帧 0x1c/0x1d**(连接未因延迟包/时序边缘关闭 —— 此前
+  实测 KEY_UPDATE_ERROR 路径的对照断言)。
+- 六例(3 套件 × Retry)全过,6.87s。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_server_flight -- --nocapture  # 1 passed; 0 failed — EXIT=0(6 例,双向 gen-3 + 延迟投递断言)
+cargo test wire_                               # 26 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 36 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+                                               # 1623 passed; 0 failed; 191 ignored, 235.19s — EXIT=0
+```
+
+边界保留:≥4 代与并发(同时)发起未断言;key-discard 超时后旧
+密钥**拒绝**路径未断言(延迟投递在保留窗口内,非过期后);严格
+丢包(更新包本身丢失重传)未覆盖 —— 本轮为乱序/延迟;跨实现
+HP 语义;自然多片 server Initial;Mach-O/性能等价 UNVERIFIED。
+
+## R062 — 两代密钥更新链:远端发起 + 本地二次更新(gen 0→1→2)
+
+R062 批准双向 1-RTT 解码与单次密钥更新,保留"仅单次更新(并发
+二次更新/确认路径未断言)"。本轮把更新链扩到两代并反转发起方
+(commit `f38013a2`):
+
+- **Stage-1 远端发起** —— `done_on_wire`(HANDSHAKE_DONE 帧已解
+  出并喂给 client → 确认态)后置 `sconn.as_mut()` 的
+  `force_key_update() + ping()`:server 先换代,client 的接收侧
+  走 `incoming_key_update` 路径翻代,其后续发包即在 gen-1 下。
+- **Stage-2 本地二次** —— 泵循环每轮用 `gen_at`(sec → 第 n 代
+  `PacketKeys`,链式 `quic ku` + gen-0 HP 钉住)探每条捕获
+  datagram;client 侧 gen-1 包一旦出现(`has_gen`)才
+  `cconn.force_key_update() + ping()` → gen-2 流量,phase 位翻
+  回 0。break = `srv_g1 && cli_g1 && srv_g2 && cli_g2`。
+- **断言** —— 双向 `decode_1rtt` 各试 g0/g1/g2 旋转密钥,AEAD
+  tag 仲裁代际(非 phase 位);`gen0/gen1/gen2 > 0` 双向全断言,
+  pn 经单一 `expected`/`cexpected` 跨代连续滚动不重排。六例
+  (3 套件 × retry)全过。
+- 泵上限 4000→6000:两代更新 + 3×PTO key-discard 窗口在 1ms/iter
+  模拟时间内仍可覆盖。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_server_flight -- --nocapture  # 1 passed; 0 failed — EXIT=0(6 例,双向 gen-2 断言)
+cargo test wire_                               # 26 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 36 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+                                               # 1623 passed; 0 failed; 191 ignored, 234.66s — EXIT=0
+```
+
+边界保留:仅两代链式更新(≥3 代/并发同时更新/丢包下 prev_crypto
+竞态未断言);HP 不换代是 quinn-proto 实证行为(跨实现对端若按
+RFC 全换代 HP 需另行断言);key-discard 后的 old-secret 拒绝路径未
+断言;自然多片 server Initial;Mach-O/性能等价 UNVERIFIED。
+
+## R061 — QUIC 密钥更新线级解码(双向)+ client→server 1-RTT
+
+R061 批准 server 1-RTT 短包头/HANDSHAKE_DONE 解码,保留"key
+update 未验证、client→server 1-RTT 未断言"。本轮一包关闭两者
+(commit `623b1938`):
+
+- **`next_secret(secret, suite)`** —— RFC 9001 §6.1
+  `HKDF-Expand-Label(secret, "quic ku", "", Hash.length)`,按套件
+  选 SHA-256/SHA-384 PRF,输出长度=hash 长度(32/48)。
+- **`PacketKeys::rotated_next`** —— 关键 wire 实证发现:quinn-proto
+  `update_keys` 只 `mem::replace` `crypto.packet`(AEAD key+iv),
+  `crypto.header`(HP 密钥)**连接生命周期内不换代**。全暴力矩阵
+  (hp_gen × aead_gen × dcil × expected)证明 post-update 包 = gen-0
+  HP + gen-1 AEAD;`quic ku`/`traffic upd`/`quicv2 ku` 标签扫描亦
+  确认 `quic ku` 正确。
+- **泵循环** —— `done_on_wire`(某 server 1-RTT 明文走帧命中
+  0x1e HANDSHAKE_DONE)后置位才 `cconn.force_key_update() +
+  ping()`,一次 latch。时序红线:RFC 9001 §6 禁止握手确认前发起
+  更新 —— quinn 的 `is_established` 早于确认态,提前 kick 实测触发
+  server `CONNECTION_CLOSE 0x1e→err 0x0e KEY_UPDATE_ERROR`;迭代
+  重踢则触发二次更新(同错)。break = `done_on_wire && gen1_seen`
+  (某 client datagram 在 gen-1 旋转密钥下 AEAD 可开)。
+- **断言** —— client→server:`decode_1rtt` 先试 gen-0 再试旋转
+  gen-1,AEAD tag 仲裁代际归属(pn 跨更新连续不重置,单一
+  `cexpected` 滚动),`gen0>0 && gen1>0`;server→client:同法,
+  `decoded_sgen1>0` 覆盖 server 对侧换代。实测 post-update client
+  包明文为 PING+ACK(pn 1..4),server gen-1 包亦全部解开。
+- `server_scid_of` 抽出复用(client→server 1-RTT 的 DCID 长度 =
+  server Initial SCID 长度)。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_server_flight -- --nocapture  # 1 passed; 0 failed — EXIT=0(6 例,双向 gen-1 断言)
+cargo test wire_                               # 26 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 36 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+                                               # 1623 passed; 0 failed; 191 ignored, 238.93s — EXIT=0
+```
+
+边界保留:仅 quinn-proto 行为模型(HP 不换代是该实现实证,跨
+实现互操作未覆盖 —— 若对端按 RFC 全换代 HP 则需另行断言);单次
+更新(并发二次更新/确认路径未断言);自然多片 server Initial;
+Mach-O/性能等价 UNVERIFIED。
+
+## R060 — 1-RTT 短包头解密到 HANDSHAKE_DONE + odcid 语义修正
+
+R060 批准 Retry 与 post-Retry key schedule,保留"短包头 1-RTT 未
+覆盖"。本轮补全应用流量密钥空间的解密,并修正一个真实行为发现
+(commit `df6090a7`):
+
+- `decode_1rtt(dgram, dcil, keys, expected)` —— 先按 Length 字段
+  跳过前缀 coalesced 长包头(与 `dgram_crypto` 同路径,Retry 不会
+  与短包共 datagram → None);短包头 HP 解低 5 位(`& 0x1f`):
+  2 保留位 + key_phase + pn_len;pn_len 字节截断 PN 经
+  `reconstruct_pn`(RFC 9000 A.3,expected=largest+1 滚动)重建;
+  AEAD 用 `SERVER_TRAFFIC_SECRET_0` 派生的 `PacketKeys` 开。返回
+  `(pn, plaintext)`。
+- 断言(server→client 方向):dcil 取 client Initial 的 SCID 长度
+  (client 发的 CID 即 server 1-RTT 的 DCID);逐 server datagram
+  尝试解码,`expected` 滚动;用 `frame_end` 走帧在明文里找
+  **HANDSHAKE_DONE(0x1e)** —— RFC 9001 要求 server 握手完成后
+  必发,完美真实断言目标。`decoded_1rtt > 0 && saw_done` 全 6 例
+  命中。
+- `odcid_of` 语义修正(真实行为发现)—— client 收到 server
+  Initial 后把**所有**后续包(含重发 Initial)的 DCID 换成 server
+  SCID。server initial secrets 的真正输入 = server **实际回应**
+  的 client Initial:最后一个 DCID ≠ server Initial SCID 的 client
+  Initial(无 retry → 原始随机 DCID;有 retry → 重发包的 Retry
+  SCID)。`server_scid` 必须仅取自 **ptype-0 Initial** 包(Retry
+  的 SCID 不同 —— 那恰是重发包的 DCID)。
+- 顺带实证:quinn 把 `[Initial|Handshake]` coalesce 进**单个**
+  1200B datagram(`(0,0,90)+(2,0,1012)` 同帧解出),解码器按
+  Length 字段逐包走自然处理。
+- 泵循环 break 条件追加"至少一个短包头 server datagram 已捕获",
+  保证 HANDSHAKE_DONE 所在包在窗口内。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_server_flight -- --nocapture  # 1 passed; 0 failed — EXIT=0(6 例,含 1-RTT 断言)
+cargo test wire_                               # 26 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 36 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+                                               # 1623 passed; 0 failed; 191 ignored, 229.49s — EXIT=0
+```
+
+边界保留:key update、自然多片 server Initial、跨实现互操作、
+Mach-O/性能等价仍未覆盖;client 方向 1-RTT 未断言(密钥可得,
+解码路径相同)。
+
+## R059 — 真实 server Retry 反弹 + post-Retry 线级 key schedule
+
+R059 批准三套件包保护通用化,保留限制含"Retry 未覆盖"。本轮把真
+实的地址验证反弹引入 in-process 握手(commit `3760949f`):
+
+- `server_flight_case(suite, psuite, retry)` —— 首个 client Initial
+  不再直接 `sep.accept`,改走 `sep.retry(inc, out)` 产生真实
+  Retry Transmit 并喂回 client endpoint;client 按协议重发
+  Initial(新 DCID = Retry SCID + token),server 第二个
+  NewConnection 正常 accept。
+- `odcid_of` 修正 —— server initial secrets 取自 client **当前**
+  飞行(最后一个 client Initial)的 DCID:R059 之前用
+  client_dgrams[0] 的原始 DCID,post-Retry 实测确认重发 Initial
+  才是密钥输入,原始 DCID 仅绑定在 Retry token/完整性 tag 内。
+  非 Retry 路径最后一个 Initial 与首个同 DCID,零回归。
+- 测试断言(仅 retry 臂):
+  - server_dgrams 含真实 Retry 长包(ptype 3);
+  - client 重发 Initial 的 DCID == Retry 的 SCID(线级逐字节);
+  - `initial_crypto` 对重发 Initial 解密 → `tp_from_crypto` 解析
+    出与基线逐字节一致的 client TP —— post-Retry 新 DCID 的
+    Initial key schedule 在真实线上字节证明(R056 合成证据升级
+    为真实现象);
+  - server Initial 用新 DCID 解出 ServerHello、Handshake EE
+    解出 server TP(既有断言在 retry 臂同样跑)。
+- 测试规模:`retry ∈ {false, true} × 3 套件 = 6` 例,同一
+  `#[test]` 内循环。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_server_flight -- --nocapture  # 1 passed; 0 failed — EXIT=0(6 例内部循环)
+cargo test wire_                               # 26 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 36 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+                                               # 1623 passed; 0 failed; 191 ignored, 206.13s — EXIT=0
+```
+
+边界保留:短包头 1-RTT、key update、自然多片 server Initial、
+跨实现互操作仍未覆盖;Mach-O/性能等价 UNVERIFIED。
+
+## R058 — 包保护解码三套件通用化(AES-256/SHA-384 + ChaCha20)
+
+R058 批准 server 侧 Initial/Handshake 解密,保留"Handshake 解码器只
+实现 AES-128-GCM/SHA-256"。本轮把包保护解码泛化到 QUIC 允许的全部
+三个 TLS 1.3 套件(commit `7d19c44e`):
+
+- `PacketSuite`(`Aes128GcmSha256`/`Aes256GcmSha384`/`Chacha20Sha256`)
+  + `PacketKeys{suite,key,iv,hp}` —— 替代原 `(u8;16,u8;12,u8;16)`
+  定长元组;`packet_keys(secret, suite)` 按套件定 key/hp 长度并选
+  HKDF PRF(SHA-384 for AES-256)。
+- `PacketKeys::hp_mask` —— AES 套件走 AES-128/256-ECB over 16B
+  sample;**ChaCha20 走 QUIC-TLS §5.4.4 keystream**(counter =
+  sample[0..4] LE,nonce = sample[4..16],取前 5 字节,`seek(ctr*64)`)。
+- `PacketKeys::decrypt` —— Aes128Gcm/Aes256Gcm/ChaCha20Poly1305 三向
+  AEAD 分发。
+- `expand_label(secret, label, out, sha384)` —— PRF 参数化。
+- `tls.rs`:`insecure_config_aes128` → `insecure_config_suites(&[..])`
+  —— **实证发现** quinn-proto `QuicClientConfig::try_from` 强检
+  `NoInitialCipherSuite`:QUIC Initial 永远用 AES-128,client offer
+  必须含它。钉法改为 offer `[target, AES-128]`(rustls 服务端默认
+  尊重 client 顺序,`ignore_client_order` 默认 false → 首位即
+  协商结果)。
+- `wire_server_flight_decodes_initial_and_handshake_tp` →
+  `server_flight_case(suite, psuite)` 三套件循环:同一 in-process
+  client↔server 握手分别在 AES-128-GCM-SHA256、AES-256-GCM-SHA384、
+  CHACHA20-POLY1305-SHA256 下重放 —— 每种套件下 server Initial
+  解出 ServerHello、Handshake 解出 EE/0x39 并命中 TUIC 类参数。若
+  协商静默回落 AES-128,非目标套件的 `hs_keys` 必然 AEAD 失败 →
+  断言结构本身证明三套协商真实发生。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_server_flight -- --nocapture  # 1 passed; 0 failed — EXIT=0(三套件内部循环)
+cargo test wire_                               # 26 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 36 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+  # run A: 1622 passed; 1 failed; 191 ignored, 224.71s — EXIT=101(负载时序 flake)
+  # run B(同码重跑): 1623 passed; 0 failed; 191 ignored, 212.18s — EXIT=0
+```
+
+边界保留:短包头 1-RTT、Retry、key update 仍不覆盖;server
+Initial 实测单片;Mach-O/PacketTunnel 性能等价 UNVERIFIED。
+
+## R057 — server 侧线级证据:Initial+Handshake 解密与 server TP 提取
+
+R057 批准加密多 datagram CRYPTO 与 DCID 重推导,保留的限制是"peer
+侧包序、Handshake 解密不覆盖"。本轮全内存驱动真实 quinn-proto
+client↔server 握手,捕获双向原始 datagram 并解码 server 飞行
+(commit `14442d89`,Codex checkpoint 吸收):
+
+- `dgram_crypto(dgram, odcid, server_dir, hs)` —— `initial_crypto`
+  泛化:server Initial 用 `server_initial_secrets(odcid)`(`server in`
+  标签 + 客户端原始 DCID);Handshake 包(`ptype==2`)用 keylog 流量
+  secret 派生的 `packet_keys`;0-RTT 仍按 Length 跳过;分片按
+  `(ptype, offset)` 打标(两条独立 offset 空间)。
+- `frame_end` —— RFC 9000 §19 全部帧类型的长度跳过器。实证必要性:
+  server Initial 明文以 ACK(`0x02`)打头,旧的 PADDING/PING/CRYPTO
+  三臂遍历遇 ACK 即断 → 零分片。含 DATAGRAM(0x30/0x31)。
+- `Keylog`(rustls `KeyLog` trait 收集器)+ `hs_keys` ——
+  `SERVER_HANDSHAKE_TRAFFIC_SECRET` → `quic key/iv/hp`。
+- `ee_transport_params` —— server Handshake crypto 流走到
+  EncryptedExtensions(0x08)→ 扩展 0x39 → quinn 自身
+  `TransportParameters::read(Side::Client)` 解析 server TP。
+- `tls.rs` 新增 `insecure_config_aes128`(`#[cfg(test)]`)—— 关键
+  实证:rustls 默认套件序首为 TLS_AES_256_GCM_SHA384,握手流量
+  secret 的 AEAD/HP/PRF 随之切换,AES-128 计划下解密必败;测试把
+  套件钉在 RFC 9001 的 AES-128-GCM/SHA-256 后 Handshake 解码即通。
+- `wire_server_flight_decodes_initial_and_handshake_tp`:全内存
+  2000 轮泵 → client_dgrams=6 / server_dgrams=8;server Initial
+  CRYPTO 流首字节 = `0x02`(ServerHello);Handshake 流 EE 内
+  `0x39` 扩展解析出 server `transport_config(5)`(TUIC 类)——
+  `initial_max_stream_data_bidi_local: 131072`、`initial_max_data:
+  67108864`、`bidi 100`、`uni 100`、`max_udp_payload_size: 1200`
+  全部 wire 实证命中。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_server_flight -- --nocapture  # 1 passed; 0 failed — EXIT=0
+cargo test wire_                               # 26 passed; 0 failed; 1 ignored — EXIT=0
+cargo test quic                                # 36 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt --manifest-path Cargo.toml -- --check  # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+                                               # 1623 passed; 0 failed; 191 ignored, 228.25s — EXIT=0
+```
+
+边界保留:Handshake 解码仅实现 AES-128-GCM/SHA-256 包保护(测试
+钉套件,协议三套件通用化解码未做);server Initial 实际只含单片
+CRYPTO(多包重组由合成加密包证明);短包头 1-RTT 不覆盖;quinn
+残留 TP 分歧与 Mach-O 等价性 UNVERIFIED。
+
+## R056 — 加密级多包 CRYPTO 重组 + post-Retry key schedule 闭环
+
+R056 批准 0-RTT 修复但保留两条限制:①"自然多包 CRYPTO 未观察到,
+合成分片是有界证明";②"Retry 后新 DCID 的 Initial key schedule 未
+覆盖"。本轮补上解码器的**编码对侧**并给出真正多包证据
+(commit `bd950601`):
+
+- `initial_secrets(dcid)` —— 从 `initial_crypto` 抽出的 RFC 9001
+  §5.2 密钥推导(编/解共用同一实现)。
+- `vint`/`crypto_frame`/`encrypt_initial` —— 最小 varint 编码、
+  CRYPTO 帧构造、以及**真实的受保护 Initial 生成器**:完整 AEAD
+  seal + AES-128-ECB header-protection mask,产出与线上同构的包。
+- `wire_tp_reassembles_across_separately_encrypted_initials`(新增):
+  真实捕获的 crypto 流在 CH 中部切开,两半各封入**独立加密的**
+  Initial(各自 pn、各自 AEAD tag、各自 HP mask、新 DCID `5a..`)、
+  **第二个 datagram 先喂** → 解码与基准逐字节一致;第三臂把完整
+  crypto 流封进**另一 DCID `9c..`**(post-Retry 重发形态)→ 解码
+  一致 —— 证明 secrets 按每个 datagram 自己的 DCID 重推导。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_ -- --nocapture  # 25 passed; 0 failed — EXIT=0
+cargo test quic                  # 35 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt -- --check             # exit 0
+```
+
+边界保留:合成 Initial 由同一套密钥推导构造(自洽闭环,非第三方
+抓包);Handshake 解密、peer 侧包序仍不覆盖;quinn 残留 TP 分歧与
+Mach-O 等价性 UNVERIFIED。
+
+## R055 — 0-RTT 长包头按 Length 跳过(F01 修复)
+
+R055-F01 指出:`initial_crypto` 把 `ptype==1` 的 0-RTT 与 Retry 一起落
+入 `break`,注释误写 "0-RTT runs to datagram end" —— RFC 9001 §17.2.4
+的 0-RTT 长包头**有** Length 字段,coalesced datagram 中 0-RTT 前置时
+会截断其后的 Initial。修复(commit `7e32e9f6`):
+
+- `1 | 2` 合并为同一跳过臂:0-RTT 与 Handshake 都按 Length 跳过,
+  只有 Retry/VN 终止遍历。
+- 新增 `wire_tp_decode_survives_coalesced_0rtt_and_truncation`:
+  合成 0-RTT 长包头(复用真实 Initial 的 version+CID)与真实捕获
+  Initial 的 coalesced datagram —— 0-RTT **前置**时 Length 跳过精确
+  落在 Initial 起点、解码与基准逐字节一致;0-RTT 后置同样一致;
+  coalesced datagram 在 1/6/10/30/len/2/len-1 各截断点及声明 Length
+  越界(~16KiB>实际)时 `initial_crypto` 均不 panic。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_ -- --nocapture   # 24 passed; 0 failed — EXIT=0
+cargo test quic                   # 34 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt -- --check              # exit 0
+cargo test --release --bin shadowcore -- --test-threads=1
+                                  # 1621 passed; 0 failed; 191 ignored; 231.90s — EXIT=0
+```
+
+边界保留:0-RTT 包体不解密(无 early secret,按 Length 跳过);
+Retry 后新 DCID key schedule、Handshake 解密仍不覆盖;quinn 残留
+TP 分歧与 Mach-O 等价性 UNVERIFIED。
+
+## R054 — CRYPTO 跨包重组闭环(multi-packet reassembly)
+
+R054 点名限制:线级 TP 测试只覆盖**单个** Initial,未证明跨包 CRYPTO
+重组。本轮重构解码器为三段流水并补直接证据:
+
+- `initial_crypto(dgram)` —— 按 Length 字段遍历 datagram 内**所有**
+  长包头包(coalesced Initial 链),每个 Initial 独立去 header
+  protection + AES-128-GCM 解密,收集**全部** CRYPTO 帧为
+  `(offset, data)` 分片;Handshake 包按 Length 跳过,0-RTT/Retry/
+  短包头终止遍历。
+- `reassemble(frags)` —— 按 offset 排序拼接成 crypto 流连续前缀;
+  重叠分片(重传形态)裁剪、首个缺口处截断,绝不返回错序/空洞流。
+- `tp_from_crypto(stream)` —— 按 TLS 握手消息帧(type+24bit len)
+  逐条走到 ClientHello,再交 `TransportParameters::read`。
+
+**测试证据**(commit `c2a1333e`):
+
+1. `wire_transport_params_are_the_session_classs` —— capture 闭包改为
+   **跨 datagram 累积分片**:250ms recv 超时循环、5s deadline,把客户
+   端首飞+重传的所有分片喂给重组器直到 CH 解析成功 —— 四类参数断言
+   全部经重组路径取得(不再是单包直通)。
+2. `wire_tp_crypto_reassembly_from_split_fragments`(新增)—— 真实
+   线捕 crypto 流做基准解码后:①按 offset 1/7/len/2/len-1 把流切成
+   两片**乱序**注入 → 解码与基准逐字节一致;②重叠分片(前片超尾、
+   后片提前起)模拟重传 → 一致;③缺首 4 字节的缺口流 → 返回 None
+   而非错解。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_ -- --nocapture  # 23 passed; 0 failed — EXIT=0
+cargo test quic                  # 33 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt -- --check             # exit 0
+```
+
+边界保留:实测线上 quinn 首飞仍是单包(分片重组路径由 ②③ 的合成
+分片证明,非线上自然分裂);quinn 残留 TP 分歧(CID limit 5、
+min_ack_delay、grease)与 Mach-O 等价性仍 UNVERIFIED。
+
+## R053 — QUIC transport 参数线级取证(packet-capture 闭环)
+
+R053 批准参数类工作但点明缺口:此前断言全走 `TransportConfig` Debug
+通道,从未验证**线上字节**。本轮补齐:`wire_transport_params_are_the_
+session_classs`(core/src/quic.rs ~L1650-1866)在 loopback UDP socket 上
+捕获客户端发出的第一个 Initial,按 RFC 9001 §5.2 派生 initial secret
+(salt `38762cf7…` → HKDF `client in` → `quic key/iv/hp`),AES-128-ECB
+解 header protection、AES-128-GCM 解密负载,遍历 CRYPTO 帧 → TLS
+ClientHello → 扩展 `0x39`(`quic_transport_parameters`),交给 quinn
+自己的 `TransportParameters::read(Side::Server)` 解析 —— 断言的是
+**对端在线上真实看到的字节**,不是配置对象。
+
+**wire 实测值**(从解密 Initial 解出的 `TransportParameters` Debug):
+
+| 类 | stream_data | conn_data | bidi/uni | mtu | dgram |
+|---|---|---|---|---|---|
+| hysteria(mtu 1252) | 8388608 | 20971520 | 1024/100 | 1252 | Some(1232) |
+| h3/DoQ/XHTTP3 | 131072 | 131072 | 1024/20 | 1200 | Some(65535) |
+| quicsocket(snell/vmess) | 131072 | 131072 | 128/0 | 1200 | **None** |
+| tuic(通用 transport_config) | 131072 | 67108864 | 100/100 | 1200 | — |
+
+另解出与 IDA 一致的 `ack_delay_exponent: 3`、`max_ack_delay: 25`。
+线级同时实证 quinn 不可配残留:`active_connection_id_limit: 5`(二进制 4)、
+`min_ack_delay: Some(1000)` 恒发、`grease_quic_bit: true`、`initial_src_cid`
+扩展发送 —— 与 R051 记录的残留分歧清单一一对应,无新分歧。
+
+**命令与真实退出码**:
+
+```
+cargo test wire_transport_params   # 1 passed; 0 failed; finished 0.01s — CARGO_EXIT=0
+cargo test quic                    # 32 passed; 0 failed; 6 ignored — EXIT=0
+cargo fmt                          # 已跑,fmt diff 随测试提交
+```
+
+**修复路径**:首版解码器三处编译错(E0425/E0433 `qp::TransportParameters`
+路径 → `qp::transport_parameters::TransportParameters`;E0308 nonce 需借用
+`&Nonce::from(iv)`);首次运行 header-protection 掩码用了短包头的 `0x1f`,
+长包头应为 `0x0f` —— 修正后解密成功;`max_datagram_frame_size` 实测
+`Some(65535)`(quinn 钳 u16 上限)非 65536;mtu 断言需走 `Quic::new_mtu`
+(默认 `new` 发 1200)。
+
+提交:`2c5658c7`。边界:解码覆盖**单包** Initial(长度字段内首包),
+ClientHello 若跨 CRYPTO 帧/多包仅取首个 CRYPTO —— 当前 quinn 首发单包
+装下全部 TP,断言成立;Mach-O 等价性仍 UNVERIFIED。
+
+## R052 — 终选矩阵在当前指纹上重跑(F01)
+
+R052-F01:R051 矩阵绑定过期指纹(`d6c240af`,checkpoint `041bdf0c` 时刻),
+fmt 提交 `130fa8e5` 改变源码字节 → 指纹变 `e4852f6b…`。本轮在当前
+候选源码上重跑**全部五臂**(不再复用旧 artifact)。
+
+**命令与结果**(均真实执行,Select-Object 壳层报告 exit 1 是
+PowerShell 管道包装伪影,cargo 自身完成):
+
+```
+cargo build --release                     # Finished release [optimized] 2m58s
+cargo test --release bench::tests::b0_loopback_socks5_matrix -- --ignored      # ok 6.76s
+cargo test --release bench::tests::b0_loopback_http_matrix -- --ignored        # ok 6.93s
+cargo test --release bench::tests::b0_loopback_ss_matrix -- --ignored          # ok 31.10s
+cargo test --release bench::tests::b0_loopback_tls_quic_matrix -- --ignored    # ok 169.07s
+cargo test --release bench::tests::b0_loopback_competitor_matrix -- --ignored  # ok 55.31s
+```
+
+**绑定核验** —— 五组 run-header 全部 `head=036d6bcd` +
+`fingerprint=e4852f6be7e2…`,与 `git rev-parse HEAD` / `probe.py`
+`source_fingerprint` 逐字节一致:
+
+| suite | stamp | cells | parity | peer-exit | missing/abort |
+|---|---|---|---|---|---|
+| socks5 | 1791050716-7908 | 8 | true | 0 | 0 |
+| http | 1791050734-45232 | 4 | true | 0 | 0 |
+| ss | 1791050742-24000 | 8 | true | 2 | 0 |
+| tls-quic | 1791050778-34968 | 8 | true | 2 | 0 |
+| competitor | 1791050947-44844 | 16 | true | 6 | 0 |
+
+合计 **44 cell 全 `cleanup:clean`**,JSONL↔CSV parity 全真,零 missing/
+skip/abort,10 条 peer-exit 真实退出码。
+
+**全套件**(当前源码,dev):`cargo test` 两次 —— 1615/3 与 1617/1/191;
+失败均为并行负载时序类(本轮:`tls::tests::shutdown_write_queues_
+close_notify_once_and_fins_after_the_drain`,隔离复跑 0.01s 通过;
+另两个首跑失败同型)。隔离全绿 = flake 非回归。
+
+**矩阵数字**(median MB/s,tls-quic 臂):trojan c8 783/768,hy2 up/c8
+52.0、dn/c8 34.9,hy2 c1 28.5/29.1 —— 与上轮一致,参数对齐是线级
+fidelity 项;QUIC TP 字节级抓包不可行(quinn `peer_params` 私有),
+断言经 `TransportConfig` Debug + IDA 常量对照;PacketTunnel Mach-O
+等价性仍 **UNVERIFIED**。
+
+## R051 — QUIC transport 参数全类对齐(IDA 分包参数块取证)
+
+R050 批准附 QUIC 参数限制。本轮逐 session 反汇编参数写入块,发现二进制
+存在**四个不同参数类**(此前全部按 TUIC 类实现 —— hysteria 类上轮已拆)。
+
+**IDA 证据**(STP/STUR 参数块 + xmmword 常量解码):
+
+| session | stream_data×3 | initial_max_data | bidi/uni | 依据 |
+|---|---|---|---|---|
+| DLWHysteriaSession 0x10019c038 | 8MiB | 20MiB | 1024/100 | 上轮已拆 `transport_config_hysteria` |
+| DLWTUICSession 0x1000958bc | 128KiB | 1MiB(上限 64MiB autotune) | 100/100 | `xmmword_10055F140/F150` |
+| **DLWQuicSocket 0x10003cfe8** | 128KiB | 128KiB | **128/0** | `DUP V0.2D` 4×0x20000 + `{0x80,0}` |
+| **DLWDoq/HTTP3/XHTTP3** | 128KiB | 128KiB | **1024/20** | `xmmword_10055F0E0`=`{0x400,0x14}` |
+
+(后两者即 `setupQuic` 类:0x1001cacf4 / 0x100055468 / 0x1001c4d20 共享常量)
+
+**新分歧修复**:
+
+1. `transport_config_h3` — HTTP3/XHTTP3 从 TUIC 类改 DoQ 类:conn 64MiB→
+   128KiB、bidi 100→1024、uni 100→20(http3.rs:871、xhttp3.rs:658/2216)。
+   doq.rs 原有配置本就匹配,未动。
+2. `transport_config_quicsocket` — snell/vmess `obfs=quic`(DLWQuicSocket):
+   conn 64MiB→128KiB、bidi 100→128、**uni 100→0**(单流 socket)、
+   **DATAGRAM 不 advertise**(`dgram_rwnd=0` → `max_datagram_frame_size`
+   TP 不发出)。
+3. **endpoint `max_udp_payload_size`** — 此前 `EndpointConfig::default()`
+   advertise **1472**;二进制写 session mtu(1200 系/hy2 1252|1232|1244|1224)。
+   `Quic::build` 现在 `ep_cfg.max_udp_payload_size(mtu)`;`new_mtu`/
+   `new_obfs_mtu` 变体供 hysteria 传 session mtu,其余默认 1200。
+4. TUIC 类保持 128KiB stream + 64MiB conn(二进制 1MiB 初始 + autotune 至
+   64MiB;quinn 固定窗口,取稳态语义 —— 代码注释已记此取舍)。
+
+**不可配置残留分歧**(quinn 硬编码,无 API):`active_connection_id_limit`
+quinn 5(`CidQueue::LEN`)vs 二进制 4;`min_ack_delay` 扩展 TP 恒发
+(ngtcp2 不发);`write_order`/grease 槽。已写入 `transport_config_hysteria`
+文档。DLWMasqueSocket 无 ngtcp2(Apple NWConnection QUIC),参数不可考,
+masque 保留通用类。
+
+**验证**(全真实 exit 0):
+
+- `cargo test` 全套件:**1618 passed / 0 failed / 191 ignored**,52.40s
+- 定向:hysteria 18(+`hysteria_transport_params_match_the_binary` 新断言
+  四类参数)/ quic 31 / tuic 9 / doq 15 / xhttp3 21 / snell 38 / vmess 49 /
+  masque 20 / http3 41 —— 全绿
+- release 11.22 MiB(11,765,248 B,gnullvm+libunwind 静态)
+- 矩阵 `b0-1791047774-41948`(head `041bdf0c` + fp `d6c240af` —— 绑定的是
+  checkpoint 时刻源;最终提交 `130fa8e5` 仅 fmt delta):trojan c8 ~770-790;
+  hy2 up/c8 52.0/cpu 734.8 sGiB(该指标跨 run 噪声大 600-803);
+  hy2 c1 28.5/29.1 —— 参数对齐为线级 fidelity 项,loopback 吞吐不受影响
+  (非流控受限);c1 CPU 无回退(57-62 vs 上轮 61)
+
+**诚实边界**:四类 TP 值经 quinn 公开 setter 无法回读 wire 字节,
+`peer_params` 为 crate 私有 —— 断言走 `TransportConfig` Debug 通道 +
+IDA 常量对照,非字节级抓包验证。Mach-O 等价性仍 UNVERIFIED。
+
+## R050 — Hy2 QUIC session-pump 事件驱动化(H1 热点优化包)
+
+目标:R049 实测的 H1 —— hy2 up/c8 **788.6 s/GiB / RSS 76MB 稳态 / 150MB 峰值**,
+对照二进制 `doReceiveDataWithSocket:`(0x10019d9ec,读源事件驱动)与
+`waitForWritableSocket:`(0x10019ddb8,写源挂起+flush timer)。
+
+**改动**(3 文件:quic.rs / hysteria.rs / tuic.rs;HEAD `a59710cf`,Codex checkpoint 收录):
+
+1. **op 不再无条件 pump**。三个 io 循环(QuicStream/HyStream/TuicStream)
+   改为 `woke` 标志:首轮 pump 一次保留一次性语义;之后 op 成功即返回;
+   WouldBlock → 放锁 park 50ms → 唤醒轮 pump 处理到达数据。即 pump 只在
+   socket 唤醒/定时器到期/nb 一次性时跑 —— 对齐读源回调语义。
+2. **`timer_due()`/`pump_due()` 兜底**:conn 定时器(retransmit/ACK/
+   keepalive/idle)到期、hysteria 30s hopTimer、tuic 10s heartbeat 任一到期
+   时 op 前补 pump —— 永不阻塞的 writer 也保定时语义。
+3. **去复制**:RX 非 obfs `BytesMut::from(rx_scratch[..n])` 直喂(每包
+   2 分配→1);TX/Response 用 `mem::take` scratch 作 slice 进 `send_wire`
+   非 obfs 零拷贝零分配;obfs 路径复用 `obfs_scratch` Vec 消每包分配。
+
+**实测**(`b0_loopback_tls_quic_matrix`,7 runs/cell,run `b0-1791043607-41172`,
+run-header head=`a59710cf` + fingerprint=`b011faa9…` = probe 逐字节):
+
+| cell | R048 基线 | R050 | Δ |
+|---|---|---|---|
+| hy2 up/c8 mbps | 52.8 | 52.9 | +0.2% |
+| **hy2 up/c8 cpu_s/GiB** | **788.6** | **600.2** | **-23.9%** |
+| hy2 up/c8 RSS 稳态 | 75,960 KiB | 84,348 KiB | +11% |
+| **hy2 up/c8 RSS 峰值** | **150,316 KiB** | **128,540 KiB** | **-14.5%** |
+| hy2 dn/c8 | 28.0 / 17.0 | 37.5 / 21.6 | +34% mbps / +27% cpu |
+| hy2 up/c1 | 21.8 / 37.6 | 28.2 / 61.5 | +29% mbps / **+64% cpu** |
+| hy2 dn/c1 | 27.8 / 30.4 | 30.8 / 43.1 | +11% / +42% |
+| trojan up/dn c8 | 729/690 | 893/855 | 对照臂无回归(噪声内偏升) |
+
+**诚实记录**:c8 上传热点达成(CPU -24%、峰值 RSS -15%);c1 两方向
+cpu/GiB 回退 +40~60%(小传输下读路径每 op 摄入变少 → round 数变多),
+吞吐同升 11-29%。steady RSS +11% 为实测,不归因声称。全部 8 cell
+cleanup=clean、worker_exit=ok、peer exit:1、parity match:true。
+
+**回归**:全套件 `cargo test` **1617 passed / 0 failed / 191 ignored,
+57.65s**;quic/hysteria/tuic 定向 57/0 失败;hy2 bulk upload 16MiB
+948ms 落 sink;wire-reset/kill 生命周期测试全绿。
+
+**libunwind 后续(已闭环,非 TODO)**:本构建经 `windows-env.ps1` 的
+`-C target-feature=+crt-static -L .tools/lib-static` 链接静态
+`libunwind.a`;`llvm-objdump -p` 导入表实测 **0 处** libunwind/libgcc
+DLL 引用 —— 单一 exe 部署形态达成。release stripped **11,759,104 B
+(11.21 MiB) sha256 `73f4710e…`**。复现:dot-source
+`core/scripts/windows-env.ps1` 后 `cargo build --release`。
+
+**IDA 新取证(记录待后续包)**:`setupQuicConnection`@0x10019c038 的
+ngtcp2 params xmmword 常量解出 **stream_data 0x800000×3(8MiB)、
+max_data 0x1400000(20MiB)、streams 0x400/0x64(1024b/100u)、
+max_ack_delay 0x17d7840(25ms)、mtu 0x4b0(1200)** —— 与我们
+128KiB stream window / 64MiB conn window / 100b/100u 存在线级参数分歧,
+属下一 fidelity 包(本轮未动 wire 可见参数)。
+
+**边界不变**:Mach-O 不可执行 → PacketTunnel 等价性 UNVERIFIED;loopback
+数字非等价证据;A83 demux-only;非 Windows 可移植性未验证;`HyUdp::send/
+recv` 保留每 op pump(datagram 只能经 pump 摄入,改语义需另包)。
 
 ## R049 — footprint + hotspot 实测 + 边界处置(W4 APPROVED_WITH_LIMITS 后包)
 

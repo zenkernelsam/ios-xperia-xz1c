@@ -2165,7 +2165,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             }
             assert_eq!(io.conn.alpn_protocol(), Some(b"h2".as_ref()));
             io.sock
-                .set_read_timeout(Some(Duration::from_secs(10)))
+                .set_read_timeout(Some(crate::testscale::dur_secs(10 as u64)))
                 .unwrap();
             Peer {
                 io,

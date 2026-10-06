@@ -882,7 +882,7 @@ mod tests {
         // rewritten request line back as packet bodies.
         conn.write_all(b"GET /idx HTTP/1.1\r\n\r\n").unwrap();
         conn.set_nonblocking(true).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(5 as u64);
         let mut got = Vec::new();
         let mut buf = [0u8; 512];
         while std::time::Instant::now() < deadline {
@@ -905,7 +905,7 @@ mod tests {
         );
         drop(conn);
         done_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(crate::testscale::dur_secs(5 as u64))
             .expect("server done");
     }
 
@@ -934,7 +934,7 @@ mod tests {
         conn.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
             .expect("write");
         conn.set_nonblocking(true).expect("nonblocking");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         let mut got = Vec::new();
         let mut buf = [0u8; 1024];
         while std::time::Instant::now() < deadline {
