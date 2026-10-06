@@ -10,6 +10,11 @@
 >    （见 `Benchmark/Archive/README.md`）。本项目可测的东西仍然是：
 >    原版 appex 的**组件级** AEAD（pttool）+ 三个 SOCKS 内核的同口径表；
 >    它**不能**回答“原版引擎的端到端吞吐”（那需要可签名的 macOS NE provider）。
+> 4. **两处更正（2026-10-06 补）**：
+>    ① **原版是多协议引擎，不是只有 SS**：二进制里 `hysteria 98 · tuic 42 · vless 23 · trojan 19 · vmess 13 · ss 18`；
+>    本项目只是**只映射了 SS 路径的那几个地址**（见 `run.sh` 的 VA_*）。
+>    ② **原版端到端的唯一场地是 iOS 真机**：它是 iOS-only 二进制（依赖 UIKit/NetworkExtension 等），
+>    macOS 上进程都起不来；macOS 侧的天花板是密码层（`function_replay`）。详见 `../README.md`。
 >
 > 任务 id：`shadowrocket-ptcall`（**自拟**。系统侧 `GetGoal` 返回 `No active goal`，无权威 id 可用）
 > 生成时间：2026-09-20（v1，上一会话，VM 内）

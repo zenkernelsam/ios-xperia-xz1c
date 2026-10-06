@@ -89,6 +89,33 @@ bash build.sh clean all            # 清掉可再生的重型产物（rust targe
 > 要从历史里抹掉则需要 rewrite（filter-repo/BFG）+ force push，属破坏性操作，需用户决定。
 > 另：`.gitignore` 里已有 "large binaries, never commit" 的意图，但只盖了 `binaries/`，没盖仓库根。
 
+## 原版 appex（PacketTunnel）到底是什么，我们测到了哪一层
+
+**它不是一个协议引擎里只有 SS 的那个东西，而是完整的多协议引擎**——二进制字符串计数：
+`hysteria 98 · tuic 42 · vless 23 · trojan 19 · vmess 13 · shadowsocks 18`。
+所以我们**只映射了 SS 路径的那几个地址**（pttool 现状），不等于"原版只有 SS"。
+
+但它仍然无法作为 macOS 吞吐表里的一方，原因要拆成**三种不同的缺席**（别笼统说"macOS 覆盖不到"）：
+
+| 谁缺席 | 事实 | 能否补救 |
+|---|---|---|
+| **引擎：xray** | 装机 xray 二进制里 `hysteria` 命中 **0** → 不支持 HS2/TUIC | ❌ 上游不支持，只能标 `unsupported` |
+| **仪器：本目录的 harness** | `sbench` 只有 SOCKS5 **CONNECT（TCP）**，无 UDP ASSOCIATE、无 UDP origin → QUIC/UDP 协议量不到 | ✅ 可补（工程活）；ClientBench 那边已有 UDP 部分 |
+| **平台：原版自己** | 它是 **iOS-only** 二进制（45 个依赖含 UIKit / NetworkExtension / Photos / WidgetKit…），macOS 上进程都起不来 | ✅ 只能**回 iOS 真机**测端到端 |
+
+**macOS 本身没有限制**：sing-box 在 macOS 上就能跑 hysteria2（其二进制 1298 处 hysteria）。
+
+### 原版的两个诚实位置（别混）
+
+| 位置 | 场地 | measurement_class | 能回答什么 |
+|---|---|---|---|
+| 密码层（pttool 现状） | macOS ✓ | `function_replay` | 每记录 AEAD、派发层成本 |
+| **端到端（真 NE）** | **iOS 真机**（越狱 + 真 App） | `native_packet_tunnel` | 真正的原版吞吐 |
+
+→ **结论：要"原版的端到端性能"，唯一的路是 iOS 真机**（最初那条 iPad 线在这一点上是对的）。
+macOS 侧的天花板就是"密码层"；而原版的 HS2/TUIC 尽管它自己支持，在 macOS 上也无从驱动。
+若要扩展 pttool 去碰它的 VLESS/hysteria 实现，需要**新地址 + 签名 + 证明能脱离 NE 运行**（研究项，不作为对比前提）。
+
 ## 与 ClientBench 的关系
 
 `Benchmark/ClientBench/`（Windows/主线）负责编排与 artifact schema，`macOS agent` 负责真机测量。
