@@ -248,7 +248,11 @@ mod tests {
     /// The cipher and the FEC are off here on purpose - what this test is about is the wiring the plan
     /// was missing (a socket, a session, and one stream over it), and those two layers have their own
     /// tests and their own peer vectors.
-    fn node(socket: UdpSocket) -> std::thread::JoinHandle<()> {
+    fn node(
+        socket: UdpSocket,
+        done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        use std::sync::atomic::Ordering;
         std::thread::spawn(move || {
             let tune = Tune {
                 crypt: Crypt::None,
@@ -258,10 +262,15 @@ mod tests {
             let mut watched: Vec<u32> = Vec::new();
             let mut buf = vec![0u8; tune.mtu + 1];
             let started = Instant::now();
-            for _ in 0..4000 {
+            let mut caller: Option<std::net::SocketAddr> = None;
+            // The node runs until the test says it is finished rather than for a count of its own:
+            // under a full test run the machine is busy, and a loop that gave up after a fixed number
+            // of turns gave up before the round trip had happened.
+            while !done.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(1));
                 let now = started.elapsed().as_millis() as u32;
                 if let Ok((n, from)) = socket.recv_from(&mut buf) {
+                    caller = Some(from);
                     let datagram = buf[..n].to_vec();
                     // The conversation is the first four bytes of a segment, which is how a peer
                     // learns an id this end never agreed on out of band.
@@ -271,7 +280,6 @@ mod tests {
                         Mux::new(conv, tune.clone()).expect("the peer's session")
                     });
                     let _ = session.feed(&datagram);
-                    let _ = session.update(now);
                     // The SYN is how a peer learns which streams exist - the engine reads the same
                     // frame - and `next_stream` keeps this end's numbering clear of the peer's.
                     while let Some(frame) = session.next_control() {
@@ -282,19 +290,27 @@ mod tests {
                             session.next_stream(frame.stream_id);
                         }
                     }
-                    for stream in watched.clone() {
-                        let payload = session.read(stream);
-                        if !payload.is_empty() {
-                            // Answer on the same stream, in a few pieces, so the caller's read has
-                            // something to reassemble.
-                            for piece in payload.chunks(8) {
-                                let _ = session.payload(stream, piece);
+                    if let Some(session) = peer.as_mut() {
+                        for stream in watched.clone() {
+                            let payload = session.read(stream);
+                            if !payload.is_empty() {
+                                // Answer on the same stream, in a few pieces, so the caller's read has
+                                // something to reassemble.
+                                for piece in payload.chunks(8) {
+                                    let _ = session.payload(stream, piece);
+                                }
                             }
                         }
                     }
+                }
+                // The node ticks whether or not anything arrived. A retransmission has no datagram to
+                // announce it, so a node that only moved when it was spoken to let one lost datagram
+                // end the session - which is exactly how this test failed under a full test run and
+                // passed on its own.
+                if let (Some(session), Some(caller)) = (peer.as_mut(), caller) {
                     let _ = session.update(now);
                     for datagram in session.drain_datagrams() {
-                        let _ = socket.send_to(&datagram, from);
+                        let _ = socket.send_to(&datagram, caller);
                     }
                 }
             }
@@ -302,7 +318,7 @@ mod tests {
     }
 
     fn read_with_deadline(stream: &mut KcptunStream, out: &mut [u8]) -> usize {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             match stream.read(out) {
                 Ok(n) if n > 0 => return n,
@@ -321,7 +337,8 @@ mod tests {
     fn a_stream_crosses_a_kcptun_session_over_loopback() {
         let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
         let addr = socket.local_addr().expect("addr");
-        let node = node(socket);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let node = node(socket, done.clone());
 
         let tune = Tune {
             crypt: Crypt::None,
@@ -345,6 +362,7 @@ mod tests {
         stream.shutdown_write().expect("shutdown");
         stream.flush().expect("flush");
 
-        drop(node);
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        node.join().expect("the node finishes when it is told to");
     }
 }

@@ -1,0 +1,45 @@
+set -u
+# Control: two Xray processes talking to each other through the same udpmask. This kernel is not in the
+# picture, so if Xray cannot get through its own obfuscation here, the layer is the environment's problem
+# and not ours. `none` is the control that says the plumbing (server, client, socks, origin) is right.
+#
+# Nothing here needs root: no packet capture, just loopback and a curl through a socks inbound.
+freeport() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()'; }
+T=$(mktemp -d)
+mkdir -p "$T/www"
+echo "SHADOWCORE_SS_OK" > "$T/www/SHADOWCORE_SS_OK.html"
+cd "$T/www" || exit 1
+OPORT=$(freeport)
+python3 -m http.server "$OPORT" --bind 127.0.0.1 > "$T/o.log" 2>&1 </dev/null & OPID=$!
+sleep 1
+UUID="de305d54-75b4-431b-adb2-eb6b9e546014"
+KCPS='"mtu":1350,"tti":50,"uplinkCapacity":5,"downlinkCapacity":20,"congestion":false,"readBufferSize":2,"writeBufferSize":2'
+for H in "$@"; do
+  if [ "$H" = none ]; then
+    M=""
+  else
+    TY=$(printf '%s' "$H" | sed 's/wechat-video/wechat/')
+    M=$(printf ',"udpmasks":[{"type":"header-%s","settings":{}}]' "$TY")
+  fi
+  KPORT=$(freeport)
+  SPORT=$(freeport)
+  printf '{"log":{"loglevel":"warning"},"inbounds":[{"listen":"127.0.0.1","port":%s,"protocol":"vless","settings":{"clients":[{"id":"%s"}],"decryption":"none"},"streamSettings":{"network":"kcp","kcpSettings":{%s}%s}}],"outbounds":[{"protocol":"freedom"}]}\n' \
+    "$KPORT" "$UUID" "$KCPS" "$M" > "$T/srv-$H.json"
+  printf '{"log":{"loglevel":"warning"},"inbounds":[{"listen":"127.0.0.1","port":%s,"protocol":"socks","settings":{"udp":false}}],"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":%s,"users":[{"id":"%s","encryption":"none"}]}]},"streamSettings":{"network":"kcp","kcpSettings":{%s}%s}}]}\n' \
+    "$SPORT" "$KPORT" "$UUID" "$KCPS" "$M" > "$T/cli-$H.json"
+  xray -c "$T/srv-$H.json" > "$T/srv-$H.log" 2>&1 </dev/null & SPID=$!
+  xray -c "$T/cli-$H.json" > "$T/cli-$H.log" 2>&1 </dev/null & CPID=$!
+  sleep 2
+  echo "===== xray -> xray, udpmask=$H (kcp $KPORT, socks $SPORT, origin $OPORT)"
+  if curl -s -m 8 --socks5 "127.0.0.1:$SPORT" "http://127.0.0.1:$OPORT/" | grep -q SHADOWCORE_SS_OK; then
+    echo "  PASS: the body came back through both Xray ends"
+  else
+    echo "  FAIL: nothing came back"
+  fi
+  echo "  --- server log"; tail -2 "$T/srv-$H.log"
+  echo "  --- client log"; tail -3 "$T/cli-$H.log"
+  kill $CPID $SPID 2>/dev/null
+  sleep 1
+done
+kill $OPID 2>/dev/null
+echo "=== done ==="

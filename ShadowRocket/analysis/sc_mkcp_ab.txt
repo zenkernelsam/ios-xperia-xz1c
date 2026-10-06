@@ -1,0 +1,36 @@
+set -u
+# A/B, one node: the same Xray with srtp, the test run twice - with `--lib` and without it. The harness
+# runs it without; the one-off that passed used `--lib`, and everything else (config, env, origin shape)
+# has been shown identical. This is the isolation of the last difference.
+#
+# Compilation is capped at 70% of this machine's cores (it is an iPad host): eight cores, so five jobs.
+CORE=/Users/ciscohe/Desktop/Patch/ShadowRocket/ShadowCore-Legacy/core
+ncpu=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+JOBS=$(( ncpu * 7 / 10 )); [ "$JOBS" -lt 1 ] && JOBS=1
+echo "--- ncpu=$ncpu, cargo jobs=$JOBS (70%) ---"
+export CARGO_BUILD_JOBS="$JOBS"
+T=$(mktemp -d)
+mkdir -p "$T/www"
+echo "SHADOWCORE_SS_OK" > "$T/www/SHADOWCORE_SS_OK.html"
+( cd "$T/www" && exec python3 -m http.server 18096 > "$T/o.log" 2>&1 </dev/null ) & OPID=$!
+cd "$CORE" || exit 1
+cargo build --quiet --tests 2>&1 | tail -2
+KUUID="de305d54-75b4-431b-adb2-eb6b9e546014"
+KPORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+M=',"udpmasks":[{"type":"header-srtp","settings":{}}]'
+printf '{"log":{"loglevel":"warning"},"inbounds":[{"listen":"127.0.0.1","port":%s,"protocol":"vless","settings":{"clients":[{"id":"%s"}],"decryption":"none"},"streamSettings":{"network":"kcp","kcpSettings":{"mtu":1350,"tti":50,"uplinkCapacity":5,"downlinkCapacity":20,"congestion":false,"readBufferSize":2,"writeBufferSize":2}%s}}],"outbounds":[{"protocol":"freedom"}]}\n' \
+  "$KPORT" "$KUUID" "$M" > "$T/xr.json"
+xray -c "$T/xr.json" > "$T/xr.log" 2>&1 </dev/null & XPID=$!
+sleep 1
+run_case() {
+  echo "===== $1"
+  shift
+  env SHADOWCORE_MKCP_INTEROP="127.0.0.1:$KPORT" SHADOWCORE_INTEROP_UUID="$KUUID" \
+      SHADOWCORE_MKCP_HEADER=srtp SHADOWCORE_INTEROP_TARGET="127.0.0.1:18096" \
+      "$@" </dev/null 2>&1 | grep -E "^test result|panicked|bytes came back" | tail -3
+}
+run_case "with --lib"    cargo test --quiet --lib -- --ignored --nocapture mkcp_carries
+run_case "without --lib" cargo test --quiet -- --ignored --nocapture mkcp_carries
+echo "--- xray (last lines) ---"; tail -2 "$T/xr.log"
+echo "--- origin ---"; tail -2 "$T/o.log"
+kill $XPID $OPID 2>/dev/null
