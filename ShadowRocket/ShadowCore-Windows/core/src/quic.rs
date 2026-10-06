@@ -1306,7 +1306,11 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         }
         let qtls = qp::crypto::rustls::QuicServerConfig::try_from(tls).expect("quic tls");
         let mut scfg = qp::ServerConfig::with_crypto(Arc::new(qtls));
-        scfg.transport_config(transport_config(5, ""));
+        // keepalive 15s -> advertised idle 30s: the Go peer's "no recent
+        // network activity" timeout honours the negotiated minimum, and a
+        // starved pump thread under the 70% gate can sit out 10s before it
+        // answers the first Initial.
+        scfg.transport_config(transport_config(15, ""));
         let mut ep = Endpoint::new(
             Arc::new(EndpointConfig::default()),
             Some(Arc::new(scfg)),
@@ -2035,7 +2039,11 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         tls.alpn_protocols = vec![b"hq-29".to_vec(), b"h2".to_vec()];
         let qtls = qp::crypto::rustls::QuicServerConfig::try_from(tls).expect("quic tls");
         let mut scfg = qp::ServerConfig::with_crypto(Arc::new(qtls));
-        scfg.transport_config(transport_config(5, ""));
+        // keepalive 15s -> advertised idle 30s: the Go peer's "no recent
+        // network activity" timeout honours the negotiated minimum, and a
+        // starved pump thread under the 70% gate can sit out 10s before it
+        // answers the first Initial.
+        scfg.transport_config(transport_config(15, ""));
         let mut ep = Endpoint::new(
             Arc::new(EndpointConfig::default()),
             Some(Arc::new(scfg)),
