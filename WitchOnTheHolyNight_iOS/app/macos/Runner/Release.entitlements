@@ -2,7 +2,11 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>com.apple.security.app-sandbox</key>
-	<true/>
+	<!-- [WitchOnTheHolyNight patch] 去掉 app-sandbox。
+	     实测实证：沙盒在 launchd（open/-n/Finder）上下文里激活后，
+	     ANGLE/Metal 的 EGL 初始化拿不到 GPU（EGL context initialization
+	     failed → 全游戏 shader 编译失败 → 启动失败）；同时已沙盒化的
+	     进程 execv 换映像会在 _libsecinit_appsandbox 直接 SIGTRAP。
+	     本地游戏移植不需要沙盒——去掉后 open 启动与 execv 重启都正常。 -->
 </dict>
 </plist>
