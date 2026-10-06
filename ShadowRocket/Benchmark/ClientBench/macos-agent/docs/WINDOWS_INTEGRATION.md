@@ -81,6 +81,8 @@ ssh mac 'benchagent stop'                                       # cleanup if nee
 ```
 
 - `benchtunnel` → `measurement_class=native_packet_tunnel` (NE path)
+- `utunrelay` → `measurement_class=native_utun` (root kernel-utun + userspace
+  terminator; NO entitlement needed — run agent under `sudo`)
 - `relay-harness` → `relay_loopback` (engine self-test)
 - anything else → `socks_core` (spawned proxy process via `--core name=path`)
 
@@ -128,6 +130,19 @@ utun_bytes_in, utun_bytes_out, provider_stats{packets_in,packets_out,…},
 tunnel_traversal_confirmed, preflight_gates[]  (on blocked cells)
 ```
 
+`native_utun` cells additionally carry:
+
+```
+terminator_pid, kernel_iface, privilege="root", spawn_ms,
+ifconfig_exit_code, route_add_exit_code, route_before, route_after,
+utun_bytes_in, utun_bytes_out, provider_stats{packets_in,packets_out,…},
+cleanup{terminator_exited,utun_removed,route_restored,orphans},
+tunnel_traversal_confirmed
+```
+
+and, when the agent isn't root, `unavailable`/`privilege_required` +
+`privilege="root-required"`.
+
 ## 5. Status semantics — identical to Windows ClientBench
 
 `pass`, `fail`, `timeout`, `unsupported`, `unavailable`,
@@ -137,12 +152,18 @@ NOT cross the tunnel — must never count as pass).
 **Comparison rules**:
 - Only cells with `platform=macos AND measurement_class=native_packet_tunnel`
   measure the real NE provider process (extension PID, sampled CPU/RSS).
+- `native_utun` cells measure a **userspace terminator** on a real kernel
+  utun — the datapath is genuine (kernel routing, real IP packets, real
+  utun byte counters) but there is **no NE extension process**. It is the
+  closest honest approximation of `native_packet_tunnel` while NE signing
+  is blocked, and MUST be kept as a distinct class. Never report it as,
+  or merge it into, a `native_packet_tunnel` row.
 - `socks_core` cells measure spawned core processes — comparable to Windows
   `socks`-class rows only under the same endpoint/payload/concurrency/warmup.
 - `relay_loopback` is an engine self-test — exclude from perf comparisons.
 - Never merge macOS rows into a Windows summary table; keep
-  `comparison_class` distinct (`macos-ne-packet-tunnel`, `macos-socks-core`,
-  `macos-relay-selftest`).
+  `comparison_class` distinct (`macos-ne-packet-tunnel`, `macos-utun-relay`,
+  `macos-socks-core`, `macos-relay-selftest`).
 
 ## 6. Evidence required before claiming equivalence
 

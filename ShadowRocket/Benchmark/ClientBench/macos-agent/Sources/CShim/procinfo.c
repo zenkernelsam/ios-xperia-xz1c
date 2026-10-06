@@ -6,6 +6,11 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <net/if_dl.h>
+#include <sys/socket.h>
+#include <sys/ioctl.h>
+#include <sys/kern_control.h>
+#include <sys/sys_domain.h>
+#include <net/if_utun.h>
 
 int cb_task_info(int pid, cb_taskinfo_t *out) {
     struct proc_taskinfo ti;
@@ -86,4 +91,27 @@ int cb_if_bytes(const char *ifname, uint64_t *ibytes, uint64_t *obytes) {
     }
     freeifaddrs(ifa);
     return found;
+}
+
+int cb_utun_open(char *ifname_out, int ifname_len) {
+    int fd = socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL);
+    if (fd < 0) return -1;
+    struct ctl_info ci;
+    memset(&ci, 0, sizeof(ci));
+    strncpy(ci.ctl_name, UTUN_CONTROL_NAME, sizeof(ci.ctl_name) - 1);
+    if (ioctl(fd, CTLIOCGINFO, &ci) < 0) { close(fd); return -2; }
+    struct sockaddr_ctl sc;
+    memset(&sc, 0, sizeof(sc));
+    sc.sc_len = sizeof(sc);
+    sc.sc_family = AF_SYSTEM;
+    sc.ss_sysaddr = AF_SYS_CONTROL;
+    sc.sc_id = ci.ctl_id;
+    sc.sc_unit = 0;              /* kernel assigns next free unit */
+    if (connect(fd, (struct sockaddr *)&sc, sizeof(sc)) < 0) { close(fd); return -3; }
+    if (ifname_out && ifname_len > 0) {
+        socklen_t l = (socklen_t)ifname_len;
+        if (getsockopt(fd, SYSPROTO_CONTROL, UTUN_OPT_IFNAME,
+                       ifname_out, &l) != 0) ifname_out[0] = 0;
+    }
+    return fd;
 }

@@ -36,6 +36,7 @@ public struct RelayStats: Codable {
     public var started_at: String = ""
     public var pid: Int32 = 0
     public var uptime_ms: Double = 0
+    public var comm_ifname: String = ""     // kernel utun iface (native_utun only)
 }
 
 final class TCPSession {

@@ -223,8 +223,19 @@ final class Agent {
             "agent_command_log": [],   // filled at end via finalize extra
         ])
 
+        // default relay endpoint map (tunnel vIP -> loopback mock)
+        var runConfig = config
+        if runConfig.relayMapPath.isEmpty {
+            let mp = artifacts.dir.appendingPathComponent("work/relay-map.json").path
+            writeText(mp, jsonString([
+                "tcp": ["203.0.113.80:80": "127.0.0.1:18080",
+                        "203.0.113.81:18081": "127.0.0.1:18081"],
+                "udp": ["203.0.113.82:18082": "127.0.0.1:18082"],
+            ]))
+            runConfig.relayMapPath = mp
+        }
         let ctx = CellContext(artifacts: artifacts, log: log,
-                              mocks: mocks, config: config)
+                              mocks: mocks, config: runConfig)
         let runner = CellRunner(ctx: ctx)
         var cellNo = 0
         let specs: [(CellSpec, String?)] = {
@@ -244,6 +255,9 @@ final class Agent {
                         case "benchtunnel":
                             s.measurementClass = "native_packet_tunnel"
                             s.comparisonClass = "macos-ne-packet-tunnel"
+                        case "utunrelay":
+                            s.measurementClass = "native_utun"
+                            s.comparisonClass = "macos-utun-relay"
                         case "relay-harness":
                             s.measurementClass = "relay_loopback"
                             s.comparisonClass = "macos-relay-selftest"
@@ -280,6 +294,12 @@ final class Agent {
                 } else {
                     _ = runner.runTunnelCell(spec)
                 }
+            case "native_utun":
+                let bin = config.cores["utunrelay"]
+                    ?? "\(FileManager.default.currentDirectoryPath)/build/benchrelay"
+                _ = runner.runUtunCell(spec, relayBin: bin,
+                                       statsPort: runConfig.relayStatsPort,
+                                       mapPath: runConfig.relayMapPath)
             case "socks_core":
                 _ = runner.runSocksCell(spec, configPath: cfgPath ?? "")
             case "relay_loopback":

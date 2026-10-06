@@ -22,9 +22,12 @@ APPEX_SRCS  := $(wildcard $(SRC)/BenchTunnel/*.swift) \
                $(wildcard $(SRC)/PacketEngine/*.swift)
 CSHIM       := $(SRC)/CShim/procinfo.c
 
-.PHONY: all agent appex app sign clean
+RELAY_SRCS  := $(wildcard $(SRC)/BenchRelay/*.swift) \
+               $(wildcard $(SRC)/PacketEngine/*.swift)
 
-all: agent appex app
+.PHONY: all agent appex app relay sign clean
+
+all: agent appex app relay
 
 $(BUILD)/CShim.o: $(CSHIM) $(SRC)/CShim/procinfo.h
 	@mkdir -p $(BUILD)
@@ -40,6 +43,17 @@ $(BUILD)/benchagent: $(AGENT_SRCS) $(BUILD)/CShim.o
 	  -framework NetworkExtension -framework Foundation -framework CryptoKit \
 	  -o $@
 	codesign -s - $@          # adhoc: runs locally, carries no restricted entitlements
+
+relay: $(BUILD)/benchrelay
+$(BUILD)/benchrelay: $(RELAY_SRCS) $(BUILD)/CShim.o
+	@mkdir -p $(BUILD)
+	$(SWIFTC) -O -j $(JOBS) -sdk $(SDK) \
+	  -import-objc-header $(SRC)/BenchAgent/bridge.h \
+	  -module-name BenchRelay \
+	  $(RELAY_SRCS) $(BUILD)/CShim.o \
+	  -framework Foundation \
+	  -o $@
+	codesign -s - $@          # adhoc: needs no entitlements; must run as root
 
 appex: $(BUILD)/BenchTunnel.appex
 $(BUILD)/BenchTunnel.appex: $(APPEX_SRCS)

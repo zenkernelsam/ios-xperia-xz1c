@@ -72,22 +72,48 @@ func runCmd(_ argv: [String], timeout: Double = 10) -> (code: Int32, out: String
     p.arguments = Array(argv.dropFirst())
     let op = Pipe(), ep = Pipe()
     p.standardOutput = op; p.standardError = ep
-    let sem = DispatchSemaphore(value: 0)
-    var timedOut = false
-    DispatchQueue.global().async {
-        Thread.sleep(forTimeInterval: timeout)
-        if p.isRunning { timedOut = true; p.terminate() }
-        sem.signal()
-    }
     do { try p.run() } catch { return (-1, "", "\(error)", false) }
+    let deadline = Date().addingTimeInterval(timeout)
+    var timedOut = false
+    while p.isRunning {
+        if Date() >= deadline { timedOut = true; p.terminate(); break }
+        usleep(5_000)
+    }
     p.waitUntilExit()
-    _ = sem.wait(timeout: .now() + 2)
     let out = String(data: op.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
     let err = String(data: ep.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
     return (p.terminationStatus, out, err, timedOut)
 }
 
 func hostname() -> String { ProcessInfo.processInfo.hostName }
+
+/// Connect to a loopback TCP endpoint, read until close, parse JSON.
+func tcpJSON(_ host: String, _ port: UInt16, timeout: Double = 3) -> Any? {
+    let s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+    guard s >= 0 else { return nil }
+    defer { close(s) }
+    var sa = sockaddr_in()
+    sa.sin_family = sa_family_t(AF_INET)
+    sa.sin_port = port.bigEndian
+    var a = in_addr(); inet_pton(AF_INET, host, &a)
+    sa.sin_addr = a
+    let rc = withUnsafePointer(to: &sa) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            Darwin.connect(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    guard rc == 0 else { return nil }
+    var tv = timeval(tv_sec: Int(timeout), tv_usec: 0)
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    var all = Data()
+    var buf = [UInt8](repeating: 0, count: 8192)
+    while true {
+        let n = recv(s, &buf, buf.count, 0)
+        if n <= 0 { break }
+        all.append(contentsOf: buf[..<n])
+    }
+    return try? JSONSerialization.jsonObject(with: all)
+}
 
 func machineInfo() -> [String: Any] {
     var mem: UInt64 = 0
