@@ -42,9 +42,22 @@ cd ipad && bash build.sh all       # 重建 iOS 产物与 deb（需要 Xcode 的
 bash build.sh clean all            # 清掉可再生的重型产物（rust target / 克隆的源码 / build）
 ```
 
-已知前提：`ShadowCore-Legacy/` 目录名（`build.sh` 里 `KERNEL_DIR_NAME` 可覆盖）、
-本机插桩的结论**不可**直接套用到目标平台（见 HANDOVER §12.4.3）、
-`ipad/work/` 与 `ipad/build/` 已被 `.gitignore` 覆盖。
+已知前提：
+
+| 前提 | 说明 |
+|---|---|
+| `ShadowCore-Legacy/` 内核源码 | `build.sh` 里的 `KERNEL_DIR_NAME` 可覆盖目录名；rebuild shadowcore 需要它 |
+| **砸壳 appex（`PacketTunnel`，~9 MB）** | **原版那一行/对拍离不开它，但仓库里没有（故意的，见下）**。已知在：`飞牛同步-HomeNAS/ShadowCore_Original/PacketTunnel`、`ShadowRocket/PacketTunnel`（后者**已被 git 跟踪**，见警示）。把它放到 `/var/jb/usr/share/shadowbench/PacketTunnel` 或传给 `run.sh` |
+| Xcode + iPhoneOS SDK | `ipad/build.sh` 的 iOS 三条构建路径都需要（本机在 `/Applications/Xcode.app`） |
+| sing-box / xray 源码 | 构建时浅克隆到 `ipad/work/src`（需网络） |
+| 本机插桩的结论**不可**直接套用到目标平台 | 见 HANDOVER §12.4.3 |
+| `ipad/work/`、`ipad/build/` | 可再生产物，已被 `.gitignore` 覆盖 |
+
+> ⚠️ **醒示**：`ShadowRocket/PacketTunnel` 这个砸壳 app 二进制**被提交进了仓库**（`ecc95e17 "Create PacketTunnel"`），
+> 而本仓推到 GitHub。本 harness 当初就故意**不把它打进 deb**——那是用户的 app 代码，不适合随工具分发。
+> 要停止继续跟踪：`git rm --cached ShadowRocket/PacketTunnel` 并在 `ShadowRocket/.gitignore` 加一条规则；
+> 要从历史里抹掉则需要 rewrite（filter-repo/BFG）+ force push，属破坏性操作，需用户决定。
+> 另：`.gitignore` 里已有 "large binaries, never commit" 的意图，但只盖了 `binaries/`，没盖仓库根。
 
 ## 与 ClientBench 的关系
 
