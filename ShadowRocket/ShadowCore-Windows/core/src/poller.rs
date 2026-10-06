@@ -373,7 +373,7 @@ mod tests {
         let start = Instant::now();
         waiter.wait(&mut fds, event.as_raw_handle(), 3000).unwrap();
         assert!(
-            start.elapsed() < Duration::from_secs(2),
+            start.elapsed() < crate::testscale::dur_secs(2),
             "socket was missed"
         );
         let _peer = writer.join().unwrap();
@@ -389,7 +389,7 @@ mod tests {
         let start = Instant::now();
         waiter.wait(&mut fds, event.as_raw_handle(), 3000).unwrap();
         assert!(
-            start.elapsed() < Duration::from_secs(2),
+            start.elapsed() < crate::testscale::dur_secs(2),
             "TUN event was missed"
         );
         sender.join().unwrap();
@@ -458,7 +458,7 @@ mod tests {
         let start = Instant::now();
         waiter.wait(&mut fds, event.as_raw_handle(), 3000).unwrap();
         assert!(
-            start.elapsed() < Duration::from_secs(2),
+            start.elapsed() < crate::testscale::dur_secs(2),
             "FD_CLOSE was not reported"
         );
         // The readable close reads as EOF.
@@ -485,7 +485,7 @@ mod tests {
         let start = Instant::now();
         waiter.wait(&mut fds, event.as_raw_handle(), 3000).unwrap();
         assert!(
-            start.elapsed() < Duration::from_secs(2),
+            start.elapsed() < crate::testscale::dur_secs(2),
             "FD_WRITE was not reported"
         );
     }
@@ -519,7 +519,7 @@ mod tests {
         let start = Instant::now();
         waiter.wait(&mut fds, event.as_raw_handle(), 3000).unwrap();
         assert!(
-            start.elapsed() < Duration::from_secs(2),
+            start.elapsed() < crate::testscale::dur_secs(2),
             "the failed pass wedged the socket"
         );
         let mut byte = [0];
@@ -554,7 +554,7 @@ mod tests {
         let start = Instant::now();
         waiter.wait(&mut fds, event.as_raw_handle(), 3000).unwrap();
         assert!(
-            start.elapsed() < Duration::from_secs(2),
+            start.elapsed() < crate::testscale::dur_secs(2),
             "re-registration lost the wakeup"
         );
         std::io::Read::read_exact(&mut conn, &mut buf).unwrap();
@@ -586,7 +586,7 @@ mod tests {
         ];
         let start = Instant::now();
         let n = poll(&mut fds, 500).unwrap();
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < crate::testscale::dur_secs(2));
         // The documented answer is POLLNVAL; this Windows build's WSAPoll may
         // instead skip the dead handle silently. Either is acceptable - what
         // must never happen is phantom readability on a dead socket, or the
@@ -620,7 +620,7 @@ mod tests {
         // Unsignalled: returns on timeout.
         let start = Instant::now();
         waiter.wait(&mut fds, event.as_raw_handle(), 100).unwrap();
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < crate::testscale::dur_secs(2));
         // Signalled from a thread: returns promptly.
         let signal = Arc::clone(&event);
         let sender = std::thread::spawn(move || {
@@ -631,7 +631,7 @@ mod tests {
         });
         let start = Instant::now();
         waiter.wait(&mut fds, event.as_raw_handle(), 3000).unwrap();
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < crate::testscale::dur_secs(2));
         sender.join().unwrap();
     }
 }

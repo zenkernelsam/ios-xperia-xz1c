@@ -981,7 +981,7 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc as StdArc;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     /// Wraps the device and classifies every segment the stack sends, so the
     /// acknowledgement count is measured on the wire rather than inferred.

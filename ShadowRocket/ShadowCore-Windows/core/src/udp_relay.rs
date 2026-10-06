@@ -319,7 +319,7 @@ fn bind_for(at: &SocketAddr) -> io::Result<UdpSocket> {
 mod tests {
     use super::*;
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     /// A UDP server that echoes what it is sent, for a bounded number of datagrams - so
     /// a test ends when its work is done rather than when a read timeout expires, and so
@@ -437,7 +437,7 @@ mod tests {
         let started = Instant::now();
         let _ = relay.recv_from(&key, &mut buf, 0);
         assert!(
-            started.elapsed() < Duration::from_millis(200),
+            started.elapsed() < crate::testscale::dur_ms(200),
             "recv must not wait"
         );
 
