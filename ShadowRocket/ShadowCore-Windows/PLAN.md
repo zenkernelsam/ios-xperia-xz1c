@@ -20,11 +20,11 @@
 - M5 脚本层（Lua 5.4 + backend 模块 15 API，ABI `f(self,data)->(code,data)`）。
 - M6 多协议：SSR / VMess-VLESS(+VLESS-Enc) / QUIC 系(Hysteria2/TUIC/MASQUE) / WG 系 / KCP / 长尾。
 
-## 目录（建议）
+## 目录（建议 — 历史的 Go 布局;实际实现的 Go 原型已于 R084 退役,主实现为 Rust `core/`)
 ```
 ShadowCore/
-  go.mod
-  cmd/shadowcore/
+  go.mod            # (已删,历史)
+  cmd/shadowcore/   # (已删,历史)
   internal/tun/         # 收包层
   internal/lwip/        # 或用内核栈；零拷贝桥
   internal/stream/      # TCP 流 FSM / UDP 会话

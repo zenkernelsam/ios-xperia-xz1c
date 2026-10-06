@@ -2,7 +2,12 @@
 
 本内核按 `analysis/PORT_SPEC.md` 的分层自研，目标逻辑等价。
 
-## 分层
+> 本文描述 **v0.1 Go 原型**的分层（历史记录）。该原型源码已于 R084 退役删除
+> （与 `ShadowCore-Legacy` 逐字节同源，Legacy 副本可对照）；当前实现为 Rust
+> `core/`，同分层概念落在 `core/src/`（`inbound/`、`backend/`、`config.rs`、
+> `socks.rs` 等）。
+
+## 分层（v0.1 Go 原型，历史）
 ```
 cmd/shadowcore        入口：加载 config，起 inbound
 internal/config       Server/Inbound 模型（对应 DLWServer 子集）

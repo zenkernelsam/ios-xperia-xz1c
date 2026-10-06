@@ -9,6 +9,9 @@
 
 ## 0. 一分钟摘要：Windows 上能做什么、不能做什么
 
+> 下表 `scripts/` 路径指 **`core/scripts/`**；原型时代的顶层 `scripts/smoke.sh`
+> 已随 v0.1 Go 原型在 R084 删除。
+
 | 能力 | Windows 原生 | 说明 |
 |---|---|---|
 | `cargo test`（当前 97 passed / 0 failed / 12 ignored） | ⚠️ 需先改四处 | 纯 Rust + ring/rustls；但**当前有四处未加 `cfg` 的 unix-only 代码**会让 Windows 构建失败，见下一节 |

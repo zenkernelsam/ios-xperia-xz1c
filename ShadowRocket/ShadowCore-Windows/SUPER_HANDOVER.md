@@ -30,7 +30,7 @@ ShadowCore/                       # ★ 自研内核
   PLAN.md                         # v0 路线图
   KERNEL_PLAN.md                  # ★ v2(Rust) 地基优先计划（F1-F9 / U1-U8 / 验收门）
   README.md  docs/{ARCHITECTURE.md,V2RAYN.md}
-  go.mod  cmd/ internal/ scripts/{smoke.sh,bench.sh}   # v0.1 (Go) 已跑通
+  scripts/bench.sh                 # v0.1 (Go) 原型已退役(R084,与 Legacy 逐字节同源后删除);bench.sh 现为 cargo/core 口径
   core/                           # ★ v2 (Rust) F1 骨架（进行中）
     Cargo.toml
     src/{main.rs,config.rs,socks.rs,io_util.rs,tun.rs,net.rs,stream.rs}
@@ -104,9 +104,9 @@ ShadowCore/                       # ★ 自研内核
 - 未入库（**故意**，见 `.gitignore`）：`binaries/`(153M) · `analysis/.ida-mcp/`(86M) · `unpacked/`(49M) · `*.tipa`(23M) · `*.ipa`(23M)。
 - 提交纪律：只 `git add ShadowRocket/...` 明确路径；commit message 英文 ASCII；**绝不 force push**。
 
-## 5. ShadowCore v0.1（Go）— 已验证 ✅
-- 能力：SOCKS5/HTTP CONNECT(mixed) 入站；后端注册表；`direct/Shadowsocks(AES-GCM AEAD)/Trojan(SHA224+TLS)`。
-- 验证命令（全绿）：
+## 5. ShadowCore v0.1（Go）— 历史记录（源码已于 R084 退役：与 ShadowCore-Legacy 逐字节同源后删除）
+- 能力（当时）：SOCKS5/HTTP CONNECT(mixed) 入站；后端注册表；`direct/Shadowsocks(AES-GCM AEAD)/Trojan(SHA224+TLS)`。
+- 当时的验证命令（全绿，现不可运行 —— 原型源码已删）：
   ```bash
   cd ShadowRocket/ShadowCore
   go build ./... && go test ./...            # SS AEAD 往返通过

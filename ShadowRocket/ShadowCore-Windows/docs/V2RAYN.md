@@ -19,7 +19,8 @@ V2RayN（Windows）本身是 GUI，通过**外部内核**（如 xray.exe / sing-
 以及可能的 core 类型识别）。这是 M6 之后的增强项。
 
 ## 构建（Windows）
+v0.1 Go 原型已于 R084 退役；当前实现为 Rust `core/`：
 ```powershell
-$env:GOOS="windows"; $env:GOARCH="amd64"
-go build -o shadowcore.exe ./cmd/shadowcore
+cd core
+cargo build --release   # 产物: core/target/release/shadowcore.exe
 ```
