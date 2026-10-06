@@ -39,6 +39,7 @@ CSV_COLUMNS = [
     "thread_count", "handle_count", "connection_count",
     "orphan_process_count", "all_descendants_exited",
     "socks_method", "socks_reply", "exit_code", "comparison_class",
+    "measurement_class", "platform", "engine_sha256",
     "measurement_limitation", "detail",
 ]
 
@@ -53,6 +54,45 @@ class RunArtifacts:
         self.cells = JsonlWriter(self.dir / "cells.jsonl")
         self._failures: dict[str, dict] = {}
         self._cell_rows: list[dict] = []
+
+    @classmethod
+    def attach(cls, run_dir: Path, redactor: Redactor) -> "RunArtifacts":
+        """Open an EXISTING run dir for appending imported cells.
+
+        Preloads cells.jsonl into the aggregation state so a later
+        finalize() regenerates summary.csv/summary.json/failures.json over
+        the union of old and new rows. The file itself is append-only —
+        pre-existing rows are never rewritten."""
+        self = cls.__new__(cls)
+        self.run_id = run_dir.name
+        self.redactor = redactor
+        self.dir = Path(run_dir)
+        for sub in ("configs-redacted", "logs", "processes", "work"):
+            (self.dir / sub).mkdir(parents=True, exist_ok=True)
+        self._cell_rows = []
+        self._failures = {}
+        cells_path = self.dir / "cells.jsonl"
+        if cells_path.exists():
+            for line in cells_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                self._cell_rows.append(row)
+                st = row.get("status")
+                if st not in ("pass", None):
+                    key = "|".join(str(row.get(k)) for k in
+                                   ("core", "node_id", "test", "status",
+                                    "error_class"))
+                    bucket = self._failures.setdefault(key, {
+                        "core": row.get("core"),
+                        "node_id": row.get("node_id"),
+                        "node_protocol": row.get("node_protocol"),
+                        "test": row.get("test"), "status": st,
+                        "error_class": row.get("error_class"), "count": 0,
+                        "examples": []})
+                    bucket["count"] += 1
+        self.cells = JsonlWriter(cells_path)   # append mode
+        return self
 
     # --------------------------------------------------------------
     def write_manifest(self, manifest: dict) -> None:
@@ -101,6 +141,9 @@ class RunArtifacts:
     # --------------------------------------------------------------
     def emit(self, cell: dict) -> None:
         """Append one cells.jsonl row and feed the aggregations."""
+        # Every locally-produced cell is the `socks_core` functional class;
+        # imported rows carry their own measurement_class explicitly.
+        cell.setdefault("measurement_class", "socks_core")
         cell = self.redactor.redact_obj(cell)
         self.cells.write(cell)
         self._cell_rows.append(cell)
@@ -136,9 +179,13 @@ class RunArtifacts:
                      "unavailable", "not_proxy_confirmed")
         groups: dict[str, dict] = {}
         per_core: dict[str, dict] = {}
+        per_class: dict[str, dict] = {}
         for c in self._cell_rows:
-            key = f"{c.get('core')}|{c.get('node_protocol')}|{c.get('test')}"
+            mclass = c.get("measurement_class") or "socks_core"
+            key = (f"{mclass}|{c.get('core')}|{c.get('node_protocol')}"
+                   f"|{c.get('test')}")
             g = groups.setdefault(key, {
+                "measurement_class": mclass,
                 "core": c.get("core"), "node_protocol": c.get("node_protocol"),
                 "test": c.get("test"), "cells": 0,
                 **{s: 0 for s in _STATUSES},
@@ -152,6 +199,9 @@ class RunArtifacts:
             pc = per_core.setdefault(core_key, {s: 0 for s in _STATUSES})
             if st in pc:
                 pc[st] += 1
+            mc = per_class.setdefault(mclass, {s: 0 for s in _STATUSES})
+            if st in mc:
+                mc[st] += 1
             for src, dst in (("connect_ms", "connect_ms"),
                              ("ttfb_ms", "ttfb_ms"),
                              ("total_cpu_ms", "total_cpu_ms"),
@@ -182,6 +232,11 @@ class RunArtifacts:
             # per-core status separation — pass/fail/unsupported/
             # unavailable/not_proxy_confirmed never merged across cores
             "per_core_status": per_core,
+            # per-measurement-class separation — socks_core, throughput,
+            # native_* and function_replay rows are never aggregated or
+            # ranked across classes (merge contract §5)
+            "measurement_classes": sorted(per_class),
+            "per_measurement_class": per_class,
             "groups": sorted(groups.values(),
                              key=lambda g: (str(g["core"]), str(g["test"]),
                                             str(g["node_protocol"]))),

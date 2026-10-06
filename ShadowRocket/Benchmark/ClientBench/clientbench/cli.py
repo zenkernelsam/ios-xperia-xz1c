@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 from . import __version__
@@ -305,6 +306,94 @@ def cmd_selftest(args) -> int:
     return code
 
 
+def cmd_import_throughput(args) -> int:
+    """Import sbench-style socks_core_throughput JSONL rows into a run.
+
+    Default: a fresh run dir under --out (import provenance in manifest).
+    With --into RUN_DIR: append rows to an existing run and regenerate
+    its summaries. Exit 2 when any row was rejected — rejected lines are
+    recorded in import-rejected.jsonl, never silently dropped."""
+    from .artifacts import RunArtifacts
+    from .external import import_jsonl
+    from .util import file_sha256, utc_iso
+    redactor = Redactor()
+    files = [Path(f) for f in args.file]
+    missing = [str(f) for f in files if not f.exists()]
+    if missing:
+        print(f"[clientbench] missing input: {missing}", file=sys.stderr)
+        return EXIT_USAGE
+    if args.into:
+        art = RunArtifacts.attach(Path(args.into), redactor)
+    else:
+        run_id = args.run_id or _new_run_id()
+        art = RunArtifacts(Path(args.out), run_id, redactor)
+        art.write_manifest({
+            "run_id": run_id, "started_at": utc_iso(),
+            "kind": "external_import",
+            "sources": [{"file": str(f), "sha256": file_sha256(f, 32)}
+                        for f in files],
+            "measurement_class": "socks_core_throughput",
+        })
+    total_ok, rejected = 0, []
+    for f in files:
+        ok, rej = import_jsonl(f, art, source_name=f.name)
+        total_ok += ok
+        rejected.extend(rej)
+    if rejected:
+        from .util import atomic_write_text
+        atomic_write_text(art.dir / "import-rejected.jsonl",
+                          "\n".join(json.dumps(r, ensure_ascii=False)
+                                    for r in rejected) + "\n")
+    art.finalize({"imported_rows": total_ok,
+                  "rejected_rows": len(rejected)})
+    print(f"[clientbench] imported {total_ok} rows, "
+          f"rejected {len(rejected)} -> {art.dir}")
+    for r in rejected[:10]:
+        print(f"  rejected line {r['line']}: {'; '.join(r['errors'])}",
+              file=sys.stderr)
+    return EXIT_OK if not rejected else EXIT_USAGE
+
+
+def cmd_capability_matrix(args) -> int:
+    """core × protocol feasibility report — no protocol cell is run."""
+    from .artifacts import RunArtifacts
+    from .protomatrix import run_matrix, write_matrix_artifacts
+    from .util import utc_iso
+    redactor = Redactor()
+    adapters = _adapters(args)
+    if not adapters:
+        print("[clientbench] need at least one --*-bin", file=sys.stderr)
+        return EXIT_USAGE
+    peers: dict[str, str] = {}
+    for spec in args.peer or []:
+        proto, _, hp = spec.partition("=")
+        peers[proto.strip()] = hp.strip()
+    run_id = args.run_id or _new_run_id()
+    art = RunArtifacts(Path(args.out), run_id, redactor)
+    art.write_manifest({
+        "run_id": run_id, "started_at": utc_iso(),
+        "kind": "capability_matrix",
+        "cores": {n: {"bin": str(ad.bin_path),
+                      "version": ad.version()} for n, ad in adapters.items()},
+        "peers_declared": {k: v for k, v in peers.items()},
+    })
+    rows = run_matrix(adapters, peers, art)
+    write_matrix_artifacts(art, rows, adapters)
+    art.finalize({"capability_rows": len(rows)})
+    print(f"[clientbench] capability-matrix run_id={run_id}")
+    for r in rows:
+        print(f"  {r['core']:<10} {r['protocol']:<7} {r['status']}"
+              + (f"  ({r['error_class']})" if r.get("error_class") else ""))
+    return (EXIT_CELLS_FAILED if any(r["status"] in ("fail", "timeout")
+                                     for r in rows) else EXIT_OK)
+
+
+def _new_run_id() -> str:
+    from .util import rand_token
+    return time.strftime("%Y%m%d-%H%M%S", time.gmtime()) \
+        + f"-{rand_token(4).lower()}"
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="clientbench",
@@ -414,6 +503,28 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--timeout-l1", type=float, default=15.0)
     sp.add_argument("--seed", type=int, default=42)
     sp.set_defaults(fn=cmd_selftest)
+
+    sp = sub.add_parser("import-throughput",
+                        help="ingest socks_core_throughput JSONL rows "
+                             "(merge contract §4)")
+    sp.add_argument("--file", action="append", required=True,
+                    help="JSONL file of sbench rows (repeatable)")
+    sp.add_argument("--out", default="artifacts")
+    sp.add_argument("--run-id", help="explicit run id for a fresh import")
+    sp.add_argument("--into", metavar="RUN_DIR",
+                    help="append into an existing run dir instead")
+    sp.set_defaults(fn=cmd_import_throughput)
+
+    sp = sub.add_parser("capability-matrix",
+                        help="core × protocol feasibility report "
+                             "(config validation only, no traffic)")
+    common(sp)
+    sp.add_argument("--peer", action="append",
+                    help="declare a real peer endpoint 'proto=host:port' "
+                         "(repeatable); without it the cell is "
+                         "unavailable, not run")
+    sp.add_argument("--run-id")
+    sp.set_defaults(fn=cmd_capability_matrix)
     return p
 
 

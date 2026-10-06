@@ -109,6 +109,20 @@ python -m clientbench doctor \
 python -m clientbench selftest --tests all \
   --shadowcore-bin ...\shadowcore.exe --core-path ...\llvm-mingw\bin ...
 
+# protocol capability matrix — config validity + declared peers only,
+# no protocol traffic is run
+python -m clientbench capability-matrix \
+  --shadowcore-bin ...\shadowcore.exe --xray-bin ...\xray.exe \
+  --sing-box-bin ...\sing-box.exe \
+  --peer ss=127.0.0.1:8388 --out artifacts/capability
+
+# ingest external throughput rows (merge contract §4: sbench --json)
+python -m clientbench import-throughput \
+  --file docs/samples/socks_core_throughput.sample.jsonl \
+  --out artifacts/import1            # fresh run dir
+python -m clientbench import-throughput --file rows.jsonl \
+  --into artifacts/<run_id>          # append + regenerate summaries
+
 # tests
 python -m pytest tests -m "not integration"   # offline
 python -m pytest tests -m integration         # needs real binaries
@@ -128,6 +142,15 @@ python -m pytest tests -m integration         # needs real binaries
 `manifest.json` · `subscriptions.json` · `nodes.json` · `cells.jsonl` ·
 `summary.csv` · `summary.json` · `failures.json` · `configs-redacted/` ·
 `logs/` · `processes/` · `work/` (per-cell scratch, deleted after use)
+
+Every cell carries `measurement_class`. Locally produced cells are
+`socks_core` (functional). Imported throughput rows stay
+`socks_core_throughput`; `native_utun`, `native_utun_engine`,
+`native_packet_tunnel`, and `function_replay` are separate classes that
+are never ranked or aggregated across — `summary.json` exposes
+`per_measurement_class` and `measurement_classes`, and `summary.csv` can
+be filtered by the `measurement_class` column. See
+`docs/PROTOCOL-RUN-PLAN.md` and `MACOS_NEXT_HANDOVER.md`.
 
 Every cell carries the full spec schema — including `root_pid`,
 `descendant_pids`, `startup_ms`, `socks_ready_ms`, `teardown_ms`,

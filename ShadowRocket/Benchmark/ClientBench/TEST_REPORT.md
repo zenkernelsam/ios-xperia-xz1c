@@ -427,6 +427,72 @@ same explicit 14/20-core cap):
 | `python -m clientbench doctor --shadowcore-bin … --xray-bin … --sing-box-bin …` | **0** | all three `ok`; binary unchanged |
 | `python -m clientbench selftest --tests all --emit-local-ss 8388 …` (14-core cap) | **1** | run `artifacts/audit-r44/20261006-204121-uzuj`: **330 pass / 4 fail / 20 unsupported** — baseline; shadowcore `l3_halfclose` passed (14-core record now 26 pass / 6 fail) |
 
+Round-45 verification (same machine, same binary `45e24b09…`,
+same explicit 14/20-core cap):
+
+| command | exit | result |
+|---|---|---|
+| `python -m pytest tests` (14-core cap) | 0 | **158 passed** (`pytest-r45.log` EXITCODE=0) |
+| `python -m clientbench doctor --shadowcore-bin … --xray-bin … --sing-box-bin …` | **0** | all three `ok`; binary unchanged |
+| `python -m clientbench selftest --tests all --emit-local-ss 8388 …` (14-core cap) | **1** | run `artifacts/audit-r45/20261006-212844-brxx`: **330 pass / 4 fail / 20 unsupported** — baseline; shadowcore `l3_halfclose` passed (14-core record now 27 pass / 6 fail) |
+
+Round-46 verification (same machine, same binary `45e24b09…`,
+same explicit 14/20-core cap):
+
+| command | exit | result |
+|---|---|---|
+| `python -m pytest tests` (14-core cap) | 0 | **158 passed** (`pytest-r46.log` EXITCODE=0) |
+| `python -m clientbench doctor --shadowcore-bin … --xray-bin … --sing-box-bin …` | **0** | all three `ok`; binary unchanged |
+| `python -m clientbench selftest --tests all --emit-local-ss 8388 …` (14-core cap) | **1** | run `artifacts/audit-r46/20261006-215310-1o1w`: **330 pass / 4 fail / 20 unsupported** — baseline; shadowcore `l3_halfclose` passed (14-core record now 28 pass / 6 fail) |
+
+Round-47 verification (same machine, same binary `45e24b09…`,
+same explicit 14/20-core cap):
+
+| command | exit | result |
+|---|---|---|
+| `python -m pytest tests` (14-core cap) | 0 | **158 passed** (`pytest-r47.log` EXITCODE=0) |
+| `python -m clientbench doctor --shadowcore-bin … --xray-bin … --sing-box-bin …` | **0** | all three `ok`; binary unchanged |
+| `python -m clientbench selftest --tests all --emit-local-ss 8388 …` (14-core cap) | **1** | run `artifacts/audit-r47/20261006-221400-crk6`: **330 pass / 4 fail / 20 unsupported** — baseline; shadowcore `l3_halfclose` passed (14-core record now 29 pass / 6 fail) |
+
+Round-48 verification (same machine, same binary `45e24b09…`,
+same explicit 14/20-core cap):
+
+| command | exit | result |
+|---|---|---|
+| `python -m pytest tests` (14-core cap) | 0 | **158 passed** (`pytest-r48.log` EXITCODE=0) |
+| `python -m clientbench doctor --shadowcore-bin … --xray-bin … --sing-box-bin …` | **0** | all three `ok`; binary unchanged |
+| `python -m clientbench selftest --tests all --emit-local-ss 8388 …` (14-core cap) | **1** | run `artifacts/audit-r48/20261006-223327-gc4z`: **329 pass / 5 fail / 20 unsupported** — baseline 4 fails **plus shadowcore `l3_halfclose`** (`half_close_response_received`, 4.1 ms, one direction). 14-core record: 29 pass / 7 fail |
+
+Round-49 verification (same machine, same binary `45e24b09…`,
+same explicit 14/20-core cap). Host restarted mid-round: the
+selftest artifact `20261006-225446-xfus` completed **before** the
+restart (354 cells + summary.json at 22:59) and is valid; the
+first pytest run was cut at ~52% (retained as
+`pytest-r49-partial.log`, excluded), then rerun to completion
+after the restart.
+
+| command | exit | result |
+|---|---|---|
+| `python -m pytest tests` (14-core cap, rerun) | 0 | **158 passed** (`pytest-r49.log` EXITCODE=0) |
+| `python -m clientbench doctor --shadowcore-bin … --xray-bin … --sing-box-bin …` | **0** | all three `ok`; binary unchanged |
+| `python -m clientbench selftest --tests all --emit-local-ss 8388 …` (14-core cap) | **1** | run `artifacts/audit-r49/20261006-225446-xfus`: **330 pass / 4 fail / 20 unsupported** — baseline; shadowcore `l3_halfclose` passed (14-core record now 30 pass / 7 fail) |
+
+Round-50 package (Windows merge contract — throughput ingestion,
+measurement classes, capability matrix, VLESS/Trojan run plan). Source
+changes this round: `clientbench/external.py` (new importer),
+`clientbench/protomatrix.py` (capability matrix), `clientbench/cli.py`
+(`import-throughput`, `capability-matrix`), `clientbench/artifacts.py`
+(`measurement_class` column/default + per-class split + `attach()`
+append mode), `docs/PROTOCOL-RUN-PLAN.md`, sample JSONL, tests.
+All under the 14/20-core cap:
+
+| command | exit | result |
+|---|---|---|
+| `python -m pytest tests` (14-core cap) | 0 | **174 passed** (158 prior + 16 new import/matrix schema tests) (`pytest-r50.log` EXITCODE=0) |
+| `python -m clientbench selftest --tests all` (14-core cap) | **1** | `artifacts/audit-r50/20261007-010040-khil`: **330 pass / 4 fail / 20 unsupported** — baseline unchanged; every cell `measurement_class=socks_core`; shadowcore `l3_halfclose` passed (14-core record now 31 pass / 7 fail) |
+| `python -m clientbench capability-matrix --peer ss=127.0.0.1:8388` (14-core cap) | 0 | `artifacts/capability-r50/20261006-165232-8dcc`: direct/ss `pass` on all three cores (xray `run -test` + sing-box `check` accepted configs); vmess/vless/trojan `unavailable` (`no_peer_configured`) on all three |
+| `python -m clientbench import-throughput --file docs/samples/socks_core_throughput.sample.jsonl` | 0 | `artifacts/import-r50/20261006-165241-ubpx`: 3 rows imported, 0 rejected — 2 pass + 1 unsupported, all `measurement_class=socks_core_throughput`, engine identity + window + exit_code preserved |
+
 Round-2 package verification (same machine, earlier binary):
 
 | command | exit | result |

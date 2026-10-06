@@ -65,16 +65,16 @@
 - **sing-box**: `l5_throughput` failed once in Round-7 at the
   `duplex`/`concurrency=4` matrix point — `ok_connections=3` of 4,
   `socks_reply_error` on one of four simultaneous SOCKS CONNECTs —
-  and passed on the Round-8 through Round-44 repeats (all 48 l5
+  and passed on the Round-8 through Round-49 repeats (all 48 l5
   cells each round, including CPU-capped runs). Confirmed
   timing-sensitive, not a stable behaviour difference; the R7
   failure cell remains recorded raw.
 - **shadowcore**: `l3_halfclose` is a contention-sensitive flake —
   passes at 20 cores (R3–R11) and at 14 cores (R13, R15, R16, R18,
-  R19, R20, R21, R22, R26–R41, R43, R44), but
+  R19, R20, R21, R22, R26–R41, R43–R47, R49), but
   fails at ~5 cores (R12), at 14 cores
-  (R14, R17, R23, R24, R25 — R23–R25 consecutive — R42 after a
-  sixteen-round pass streak), and
+  (R14, R17, R23, R24, R25 — R23–R25 consecutive — R42 and R48,
+  each after multi-round pass streaks), and
   once in the R2
   runtime-recovered env (`detail=half_close_response_received`).
   Failure probability rises with CPU contention but is non-zero
@@ -126,6 +126,29 @@
 - A failed `l1_http` on a subscription node says nothing about core
   quality without a reachable real endpoint.
 - warmup cells are excluded from `l5_summary` statistics.
+
+## Measurement classes and merge boundaries
+
+- `measurement_class` separates incomparable evidence:
+  `socks_core` (Windows functional cells — all existing levels),
+  `socks_core_throughput` (imported sbench rows),
+  `native_utun`, `native_utun_engine`, `native_packet_tunnel`, and
+  `function_replay`. Summaries keep per-class status splits
+  (`per_measurement_class`); nothing is ranked or aggregated across
+  classes. `native_packet_tunnel` (real NE provider) and
+  `function_replay` (pttool leaf-function calls into the iOS appex) are
+  different classes and can never stand in for each other — see
+  `MACOS_NEXT_HANDOVER.md`.
+- `import-throughput` accepts only `socks_core_throughput` rows and
+  keeps them narrow: pass rows require verifiable engine identity
+  (`engine.sha256`), `window.direct_baseline_bytes_per_s`, non-empty
+  results, and `exit_code == 0`; `unsupported`/`unavailable` rows pass
+  through with their stated reason; rejected lines land in
+  `import-rejected.jsonl` and flip the exit code to 2.
+- `capability-matrix` proves config validity plus declared peers; it
+  runs no protocol traffic. VLESS/VMess/Trojan show `unavailable`
+  (`no_peer_configured`) until real peers exist — the run plan is in
+  `docs/PROTOCOL-RUN-PLAN.md`.
 
 ## Not done / honesty checklist
 
