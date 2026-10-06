@@ -539,13 +539,13 @@ mod tests {
     /// Poll a flow until a datagram arrives or the deadline passes. The loop is the
     /// point: a reply from a real socket is not there the instant the request leaves.
     fn wait_for(relay: &mut Relay, key: &str, buf: &mut [u8], millis: u64) -> Option<usize> {
-        let deadline = Instant::now() + Duration::from_millis(millis.max(1));
+        let deadline = Instant::now() + crate::testscale::dur_ms(millis.max(1));
         while Instant::now() < deadline {
             match relay.recv_from(key, buf, 0) {
                 Ok(Some(n)) => return Some(n),
                 Ok(None) => return None,
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(2));
+                    std::thread::yield_now();
                 }
                 Err(e) => panic!("recv: {e}"),
             }

@@ -1080,7 +1080,7 @@ mod tests {
             {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
         assert_eq!(
             host.tcp(cli_h).state(),

@@ -2414,21 +2414,26 @@ mod tests {
         want: usize,
         handle: smoltcp::iface::SocketHandle,
     ) {
-        for _ in 0..2000 {
+        // `accepted` moves at consult promotion, and a byte-less consult
+        // waits out the match timer (up to 10s real time for matchType 3):
+        // the bound is wall time, not poll count, or a fast scheduler would
+        // burn the whole iteration budget before the timer can fire.
+        let deadline = Instant::now() + crate::testscale::dur_secs(15);
+        loop {
             tunnel.poll();
             host.poll();
             if tunnel.accepted() >= want {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            assert!(
+                Instant::now() < deadline,
+                "proxy took {} of {want} connections: client {:?}, listener {:?}",
+                tunnel.accepted(),
+                host.tcp(handle).state(),
+                tunnel.listener_state()
+            );
+            std::thread::yield_now();
         }
-        assert!(
-            tunnel.accepted() >= want,
-            "proxy took {} of {want} connections: client {:?}, listener {:?}",
-            tunnel.accepted(),
-            host.tcp(handle).state(),
-            tunnel.listener_state()
-        );
     }
 
     /// A backend whose stream behaves like a session under socket
@@ -2572,7 +2577,7 @@ mod tests {
             if state.lock().unwrap().sink.len() >= 8 {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
         assert_eq!(
             state.lock().unwrap().sink,
@@ -2626,7 +2631,7 @@ mod tests {
             if host.tcp(cli).state() == tcp::State::Established {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
         assert_eq!(
             host.tcp(cli).state(),
@@ -2673,7 +2678,7 @@ mod tests {
             {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
 
         let text = String::from_utf8_lossy(&received);
@@ -2759,7 +2764,7 @@ mod tests {
             {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
         let text = String::from_utf8_lossy(&received);
         assert!(
@@ -3152,13 +3157,13 @@ mod tests {
 
         // Every flow should be retired once both sides are done; if one lingers,
         // its buffers are still held and a long run would exhaust the pool.
-        for _ in 0..500 {
+        // The last FIN is a real socket event — bound the wait on wall time,
+        // not on a poll count a starved scheduler can stretch arbitrarily.
+        let retire_deadline = Instant::now() + crate::testscale::dur_secs(10);
+        while tunnel.finished() != rounds && Instant::now() < retire_deadline {
             tunnel.poll();
             host.poll();
-            if tunnel.finished() == rounds {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
         assert_eq!(
             tunnel.finished(),
@@ -3235,7 +3240,7 @@ mod tests {
                     seen[i] += n;
                 }
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
     }
 
@@ -3296,7 +3301,7 @@ mod tests {
             if let Ok(n) = host.tcp(a).recv_slice(&mut buf) {
                 got.extend_from_slice(&buf[..n]);
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
         assert!(
             got.windows(body.len()).any(|w| w == body.as_bytes()),
@@ -3371,7 +3376,7 @@ mod tests {
                     answer = Some(buf[..n].to_vec());
                     break;
                 }
-                _ => std::thread::sleep(Duration::from_millis(2)),
+                _ => std::thread::yield_now(),
             }
         }
 
@@ -3506,7 +3511,7 @@ mod tests {
             if let Ok(n) = host.tcp(a).recv_slice(&mut buf) {
                 got.extend_from_slice(&buf[..n]);
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
 
         assert_eq!(
@@ -3609,7 +3614,7 @@ mod tests {
             if let Ok(n) = host.tcp(a).recv_slice(&mut buf) {
                 got.extend_from_slice(&buf[..n]);
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
         assert_eq!(
             direct_recorder.targets(),
@@ -3663,7 +3668,7 @@ mod tests {
         for _ in 0..50 {
             tunnel.poll();
             host.poll();
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::yield_now();
             if host.tcp(a).state() == tcp::State::Closed {
                 break;
             }
@@ -3809,7 +3814,7 @@ mod tests {
         while recorder.targets().is_empty() && Instant::now() < deadline {
             tunnel.poll();
             host.poll();
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
         assert_eq!(
             recorder.targets(),
@@ -3883,7 +3888,7 @@ mod tests {
             if host.tcp(handle).state() == tcp::State::Established {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
         panic!(
             "the connection never established: {:?}",
@@ -3910,10 +3915,15 @@ mod tests {
                 Ok(n) => received.extend_from_slice(&buf[..n]),
                 Err(_) => {}
             }
-            if host.tcp(handle).state() == tcp::State::Closed {
+            // `CloseWait` is the remote's FIN already arrived — the recv
+            // queue above is drained by then, so waiting longer adds nothing.
+            if matches!(
+                host.tcp(handle).state(),
+                tcp::State::Closed | tcp::State::CloseWait
+            ) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
         received
     }
@@ -4264,7 +4274,7 @@ mod tests {
             if let Ok(n) = host.tcp(handle).recv_slice(&mut buf) {
                 got.extend_from_slice(&buf[..n]);
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
     }
 
@@ -4669,7 +4679,7 @@ mod tests {
             if let Ok(n) = host.tcp(a).recv_slice(&mut buf) {
                 got.extend_from_slice(&buf[..n]);
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
         assert_eq!(
             recorder.targets(),
@@ -4736,7 +4746,7 @@ mod tests {
             if host.tcp(a).state() == tcp::State::Closed {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::yield_now();
         }
         assert_eq!(
             host.tcp(a).state(),
@@ -4860,7 +4870,7 @@ mod tests {
             {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
         assert_eq!(
             (host.tcp(a).state(), host.tcp(b).state()),
@@ -4929,7 +4939,7 @@ mod tests {
             {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
         assert_eq!(
             (host.tcp(a).state(), host.tcp(b).state()),

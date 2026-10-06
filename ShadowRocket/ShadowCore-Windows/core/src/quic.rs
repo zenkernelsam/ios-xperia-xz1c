@@ -1448,7 +1448,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             if served >= expected_conns && conns.is_empty() {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
     }
 
@@ -2010,7 +2010,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 Ok(n) => panic!("echo {n} bytes"),
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                     assert!(Instant::now() < deadline, "echo never arrived");
-                    std::thread::sleep(Duration::from_millis(5));
+                    std::thread::yield_now();
                 }
                 Err(e) => panic!("read: {e}"),
             }
@@ -2124,7 +2124,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     tx.clear();
                 }
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
         let _ = report.send(None);
     }

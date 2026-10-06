@@ -794,7 +794,7 @@ mod tests {
             if let Ok(p) = host.recv() {
                 return Some(p.to_vec());
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
         None
     }
@@ -803,7 +803,7 @@ mod tests {
         for _ in 0..iters {
             a.poll();
             b.poll();
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
     }
 
@@ -942,7 +942,7 @@ mod tests {
             {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
         assert_eq!(
             host.tcp(cli).state(),
@@ -1044,7 +1044,7 @@ mod tests {
             {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
         assert_eq!(host.tcp(cli).state(), tcp::State::Established);
 
