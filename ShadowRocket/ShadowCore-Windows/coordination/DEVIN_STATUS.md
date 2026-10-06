@@ -1,5 +1,62 @@
 # Devin 交付状态
 
+## R082 — 前缀 marker 截断根除(release 2× 全绿 @ fe67f323)
+
+R082 评审结论 CHANGES_REQUESTED:fmt 0、quicgo_interop 1/0,但独立
+release run 得 1627/2/192 exit 101 —— `a_pipelined_reject_drains_
+and_keeps_serving` 与 `a_pipelined_request_to_a_new_authority_redials`,
+两项隔离复跑各 1/0。要求:同树同 affinity 再取 release exit 0。
+
+### 根因(测试 harness,非生产)
+
+`read_until_count`/`read_until_all` 的 marker 是回复的**前缀截断**:
+匹配即返回,回复尾部字节在负载下后至,落进**下一次** `c.read` 或
+`contains` 断言看到的 `rep` 里:
+
+- `a_pipelined_reject_drains_and_keeps_serving`:marker
+  `HTTP/1.1 200 OK\r\nContent-Length: 0\r\n` 停在罐头 200 头部中段
+  (真实回复还有 `Content-Type/Date/Connection: close\r\n\r\n` 尾巴),
+  剩余字节飘进后面 `c.read` → `got_extra != 0` FAIL。
+- `a_pipelined_request_to_a_new_authority_redials`:marker `res-` 是
+  `res-0` 的前缀 —— 尾字节 `0` 可迟到 → `contains("res-0")` FAIL。
+
+### 修复(commit fe67f323,测试代码)
+
+- 全部 16 处 `b"res-"` 前缀 marker 改为断言所需的完整 body
+  (`res-0`/`res-1`/`res-2`),两处 `n≥2` 计数站改 `read_until_all`
+  精确多 marker。
+- 拒绝罐头回复站改等 `Connection: close\r\n\r\n`(回复真实终点,
+  reject.rs `http_response` 线格式)——整个回复排干才返回;顺带消除
+  drop(c) 时未读字节→RST→`handle` Err→join panic 的二阶隐患。
+- 同类前缀 marker 一并修:`101`→`Switching Protocols`、`204`→
+  `No Content`、`"count":2`→`{"count":2}`、`Content-Length: 0`→
+  `HTTP/1.1 200 OK\r\nContent-Length: 0\r\n`。
+- 审计确认 `b"503"`/`b"hello"`/`b"bogus"`/`b"xyz"`/`b"ok!"`/
+  `b"aLONGERBc"` 等 marker 已是断言本体或回复尾段,无截断。
+
+验证:`a_pipelined_reject_drains_and_keeps_serving` 1/0(1.63s)、
+`a_pipelined_request_to_a_new_authority_redials` 1/0(0.03s)、
+`inbound::` 模块 84/0(8.04s)GATE_EXIT=0。
+
+### Release 门(同树 fe67f323,0x3FFF/14c/BelowNormal)
+
+| run | 结果 |
+|---|---|
+| run9 | **1629/0/192, 126.87s, GATE_EXIT=0** |
+| run10 | **1629/0/192, 102.76s, GATE_EXIT=0** |
+
+quicgo_interop 八臂 + wire_server_flight 两轮全绿;原始输出在
+`core/artifacts/release_run9.log`/`release_run10.log`。
+
+边界:Mach-O/性能等价仍 UNVERIFIED。
+
+status: READY_FOR_REVIEW
+iteration: W4-001-R082
+feedback_seen: R082
+candidate_head: fe67f323df8cf9bfd8aca40939622bc4fe096258
+candidate_fingerprint: 3b8c8591c730efdeb8a6356ea435ce18a73093c8227337c6373989056fe2813a
+updated_at: 2026-10-06
+
 ## R081 — 测试栈时序规模化 + 五个真实 flake 根因修复(release 2× 全绿)
 
 R081 评审结论 CHANGES_REQUESTED:同 70% 门下 release 三次分别
@@ -58,13 +115,6 @@ fmt --check 已由 R081 验证为 0,本轮改动均已 fmt。
 
 边界:Mach-O/性能等价仍 UNVERIFIED;ignored 测试需外部
 fixture/节点者不计入门禁。
-
-status: READY_FOR_REVIEW
-iteration: W4-001-R081
-feedback_seen: R081
-candidate_head: 2a868f48c15a12d8bdb352ef1c9e176fd33a7f04
-candidate_fingerprint: 9f8f002d2cb6ca9fcd34069b783abf7785578ba280eb63f44d7f12c16a3df720
-updated_at: 2026-10-06
 
 ## R080 — 流事件队列有界化 + hysteria/tuic housekeeping 事件门(commit 16fa6a6a)
 
