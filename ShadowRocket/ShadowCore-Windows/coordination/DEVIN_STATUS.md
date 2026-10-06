@@ -1,5 +1,71 @@
 # Devin 交付状态
 
+## R081 — 测试栈时序规模化 + 五个真实 flake 根因修复(release 2× 全绿)
+
+R081 评审结论 CHANGES_REQUESTED:同 70% 门下 release 三次分别
+1622/7/191、1618/11/192、1623/6/192 均 exit 101,失败项在
+inbound/tunnel/udp_relay 间漂移;定向 quicgo_interop 两次 1/0、fmt
+--check 0。要求:保留原始输出、同门隔离每个失败、取得**可复现**的
+release exit 0。
+
+按协议执行,全部原始输出保留在 `core/artifacts/release_run*.log`:
+
+| run | 树 | 结果 | 备注 |
+|---|---|---|---|
+| run4 | 0f350062 前态 | 1626/3/192 exit101 | `a_url_rewrite…`、`a_v4_mapped…`、`flows_to_two_unbound_ports…` —— `port A answered: []` |
+| run5 | fd0ae5bb | 1628/1/192 exit101 | `quicgo_interop` arm G dial `no recent network activity` → 隔离复跑 1/0 7.23s(flake) |
+| run6 | 19fa6639 | 1628/1/192 exit101 | `quicgo_interop` arm A 同型超时 |
+| run7 | 2a868f48 | **1629/0/192 GATE_EXIT=0, 138.31s** | quicgo_interop 八臂 + wire_server_flight 全绿 |
+| run8 | 2a868f48 | **1629/0/192 GATE_EXIT=0, 106.65s** | 同树复现第二轮全绿 |
+
+**隔离证据**:run4 的 9 个失败项逐一单测于同门(`--test-threads 14`,
+`artifacts/_isolate_r081.ps1`),全部 9/9 单独通过 —— 证明漂移失败是
+负载下测试线程调度饥饿,非生产缺陷。
+
+### 根因与修复(6 commits,均为测试栈修复,生产语义未动)
+
+- `c4341fc7` —— **echo_server 单槽竞态**:arm D dial-2 的 Initial 在
+  conn-1 未排干时到达,`conn = Some(new)` 覆盖存活连接 → 输家饿死。
+  改为按 handle 路由的 HashMap 多连接回环。
+- `0f350062` —— (a) 新增 `#[cfg(test)] testscale` 模块:
+  `SHADOWCORE_TEST_SCALE` 缩放测试侧**等待界**,gate70.ps1 注入 4;
+  生产语义时长(TTL/keepalive/协议参数)一律不缩。(b) dns_tunnel
+  10054:responder 回显后即丢 socket,Windows 带未读字节关 socket
+  发 RST → responder 改为 drain 到 EOF(带缩放读超时兜底)。
+  (c) socks5_relay 不传播半关闭:relay 主 copy 完成后显式
+  `shutdown(Both)` 两端,teardown 120s→2s。(d) retarget 测试
+  before/after 阻塞 socket 在泵循环内 `recv_from` 憋住 PTO → 改
+  nonblocking + 缩放壁钟 deadline,40s 失败变 1.24s 通过。
+- `fd0ae5bb` —— **Windows 定时器粒度**:测试驱动循环 `sleep(1ms)`
+  实际 ~15.6ms;`MATCH_DELAY_MS[0]=10ms` 的高端口 sniff 窗口一次迭代
+  即耗尽。26 处条件等待循环改 `yield_now()` 热轮询;固定窗口/沉降
+  语义站点保留 sleep;`drive_until_accepted` 的 2000 迭代界(隐式
+  壁钟预算)改为缩放 deadline(15s×scale)。
+- `360eefae` —— udp_relay `elapsed()<200ms` 与 poller 9 处
+  `elapsed()<2s` 原始断言经 `testscale` 缩放。
+- `19fa6639` —— 互操作 echo server `transport_config(15)`,宣告
+  idle≈30s,给负载余量。
+- `2a868f48` —— **quic-go peer 默认 HandshakeIdleTimeout=5s** 是真凶:
+  gate 下 server 线程饿 >5s 即 `no recent network activity`,服务端
+  配置无法影响。peer `clientQuic()` 显式设 HandshakeIdleTimeout/
+  MaxIdleTimeout=60s + KeepAlive=5s;dial ctx 15s→90s,stream ctx→60s。
+
+### 验收状态
+
+release 同树(`2a868f48`)连续两轮 **1629/0/192 exit 0**
+(run7/run8),quicgo_interop 八臂全绿 —— R081 可复现性要求达成。
+fmt --check 已由 R081 验证为 0,本轮改动均已 fmt。
+
+边界:Mach-O/性能等价仍 UNVERIFIED;ignored 测试需外部
+fixture/节点者不计入门禁。
+
+status: READY_FOR_REVIEW
+iteration: W4-001-R081
+feedback_seen: R081
+candidate_head: 2a868f48c15a12d8bdb352ef1c9e176fd33a7f04
+candidate_fingerprint: 9f8f002d2cb6ca9fcd34069b783abf7785578ba280eb63f44d7f12c16a3df720
+updated_at: 2026-10-06
+
 ## R080 — 流事件队列有界化 + hysteria/tuic housekeeping 事件门(commit 16fa6a6a)
 
 R080 评审结论 CHANGES_REQUESTED:release 门在该审计环境不可复现全绿
@@ -75,13 +141,6 @@ cargo test --release --bin shadowcore   # run3 @074be204: 1629/0/192,79.54s,GATE
 
 边界保留:Mach-O/性能等价 UNVERIFIED;up/c8 剩余 ~351–589 s/GiB 为
 peer 授予 cadence 绑定的每包 pump 成本(协议本性),非回归。
-
-status: READY_FOR_REVIEW
-iteration: W4-001
-candidate_head: 074be2049cb65a3d8db5c1ab8746fbb7ca4e152e
-candidate_fingerprint: 1c015097ef7dc0da5c0d65bb24ff0861ff20dd83c19a5e82c0499639a80d7166
-feedback_seen: R080
-updated_at: 2026-10-06
 
 ## R079 — quic-go 跨实现互操作八臂 + WSAECONNRESET 生产修复(commit ae76a55f)
 
