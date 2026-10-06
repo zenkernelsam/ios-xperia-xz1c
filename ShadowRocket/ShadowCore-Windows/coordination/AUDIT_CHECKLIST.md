@@ -365,6 +365,13 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - R082 decision: CHANGES_REQUESTED. Targeted quicgo 1/0 and fmt 0, but independent release 1627/2/192 exit 101; the two failures isolate to 1/0 reruns. Full release reproducibility remains unresolved.
 - Required: preserve raw failures and obtain a same-tree full release exit 0 under the 70% affinity gate before approval.
 
+## R083 checkpoint (2026-10-06)
+
+- Candidate `2a868f48c15a12d8bdb352ef1c9e176fd33a7f04`; fingerprint `3b8c8591c730efdeb8a6356ea435ce18a73093c8227337c6373989056fe2813a`; candidate matched before and after testing.
+- PID 18428 ShadowCore screen was read first; ClientBench PID 27620 was not used.
+- R083 decision: APPROVED_WITH_LIMITS. Sequential same-tree release now passes 1629/0/192 exit 0; quicgo_interop 1/0; fmt 0; the two prior inbound failures isolate to 1/0 runs.
+- Limits: Mach-O/PacketTunnel runtime and performance equivalence; ignored external-fixture tests. All future compile/test runs must use the affinity gate.
+
 ## R081 checkpoint (2026-10-06)
 
 - Candidate `074be2049cb65a3d8db5c1ab8746fbb7ca4e152e`; fingerprint `1c015097ef7dc0da5c0d65bb24ff0861ff20dd83c19a5e82c0499639a80d7166`; candidate matched before testing.

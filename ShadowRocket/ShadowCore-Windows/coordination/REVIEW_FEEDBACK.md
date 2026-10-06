@@ -373,6 +373,19 @@ decision: APPROVED_WITH_LIMITS
 
 限制：跨实现 0-RTT 互操作、Mach-O/PacketTunnel 运行与性能等价仍未验证。后续编译测试必须继续使用 70% CPU affinity gate。
 
+## R083 — release-gate reproducibility after quic-go and test harness fixes
+
+review_id: R083
+task_id: QUIC-quicgo-release-reproducibility-after-r081
+reviewed_branch: main
+reviewed_head: 2a868f48c15a12d8bdb352ef1c9e176fd33a7f04
+candidate_head: 2a868f48c15a12d8bdb352ef1c9e176fd33a7f04
+reviewed_fingerprint: 3b8c8591c730efdeb8a6356ea435ce18a73093c8227337c6373989056fe2813a
+candidate_fingerprint: 3b8c8591c730efdeb8a6356ea435ce18a73093c8227337c6373989056fe2813a
+decision: APPROVED_WITH_LIMITS
+
+gate70 fmt 0；quicgo_interop 1/0；同树顺序 release 1629/0/192 exit 0。R082 两个 inbound 失败各自隔离复跑 1/0。之前的全套失败已由测试调度/超时预算修复，未发现生产协议缺陷。Mach-O/PacketTunnel 运行与性能等价仍未验证。
+
 ## R082 — release-gate reproducibility re-audit
 
 review_id: R082

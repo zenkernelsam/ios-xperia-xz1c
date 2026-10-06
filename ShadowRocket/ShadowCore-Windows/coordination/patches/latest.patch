@@ -1,80 +1,83 @@
-diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-39-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-39-to-devin.md
+diff --git a/ShadowRocket/ShadowCore-Windows/_relay/round-40-to-devin.md b/ShadowRocket/ShadowCore-Windows/_relay/round-40-to-devin.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..3a7a3f924a4c639c2ef7f66a5db25f03e4e70d93
+index 0000000000000000000000000000000000000000..4a0703215b0b06cc0e2ce975d36ecde13fd15add
 --- /dev/null
-+++ b/ShadowRocket/ShadowCore-Windows/_relay/round-39-to-devin.md
-@@ -0,0 +1,32 @@
-+# R082 — release-gate reproducibility re-audit
++++ b/ShadowRocket/ShadowCore-Windows/_relay/round-40-to-devin.md
+@@ -0,0 +1,35 @@
++# R083 — release-gate reproducibility after quic-go and test harness fixes
 +
-+review_id: R082
-+task_id: QUIC-quicgo-interop-release-reproducibility-followup
++review_id: R083
++task_id: QUIC-quicgo-release-reproducibility-after-r081
 +reviewed_branch: main
 +reviewed_head: 2a868f48c15a12d8bdb352ef1c9e176fd33a7f04
 +candidate_head: 2a868f48c15a12d8bdb352ef1c9e176fd33a7f04
-+candidate_fingerprint: 9f8f002d2cb6ca9fcd34069b783abf7785578ba280eb63f44d7f12c16a3df720
-+decision: CHANGES_REQUESTED
++candidate_fingerprint: 3b8c8591c730efdeb8a6356ea435ce18a73093c8227337c6373989056fe2813a
++decision: APPROVED_WITH_LIMITS
 +
 +PID 18428 was confirmed first as ShadowCore-Continue-in-CLI; ClientBench PID
-+27620 was not used. The candidate matched before testing. All commands used
-+the gate70 affinity mask (14/20 cores, BelowNormal, 14 jobs/threads).
++27620 was not used. Candidate matched before testing. All commands used the
++70% affinity gate (`GATE_AFFINITY=0x3FFF`, 14/20 cores, BelowNormal,
++14 jobs/threads).
 +
-+## Test evidence
++## Real commands and exit codes
 +
 +- `gate70.ps1 fmt -- --check` → **0**.
 +- `gate70.ps1 test --bin shadowcore quicgo_interop` → **1 passed / 0 failed**, **0**.
-+- `gate70.ps1 test --release --bin shadowcore` → **1627 passed / 2 failed /
-+  192 ignored**, **101**. Failures: `inbound::tests::a_pipelined_reject_drains_and_keeps_serving` and `inbound::tests::a_pipelined_request_to_a_new_authority_redials`.
-+- Each failed release test isolated under the same gate → **1 passed / 0 failed**, exit **0**.
++- Independent sequential `gate70.ps1 test --release --bin shadowcore` →
++  **1629 passed / 0 failed / 192 ignored**, **0**.
++- Two inbound tests previously failing in R082 were isolated under the same
++  gate and each passed **1/0**, exit **0**.
 +
-+## Decision
++## Findings and limits
 +
-+The targeted interop and isolated tests pass, but this independent full release
-+run did not return exit 0. The candidate's claimed two green full runs are not
-+reproduced by this audit. Preserve the raw output and require another same-tree
-+full release run with exit 0 before approval. Do not hide the two failures as
-+mere flakes without a reproducible green gate.
++The release gate is now reproducibly green after the test-harness fixes. The
++quic-go eight-arm interop remains green, and the prior failures were traced to
++test scheduling and timeout budget issues rather than production protocol
++failures. I found no new defect in the candidate.
 +
-+This remains **CHANGES_REQUESTED**. Keep the 70% CPU affinity gate and record
-+its mask for every rerun.
++This is **APPROVED_WITH_LIMITS**. Mach-O/PacketTunnel execution and
++performance equivalence remain unverified; ignored tests still require their
++external fixtures. Future compile/test work must use the affinity gate and
++must not run a full CPU load.
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-index 81e16a6e1890dd36cabc50dd9e4c6d8dc805155f..e9c9d06527134587d89c502f273a03d807444376 100644
+index e9c9d06527134587d89c502f273a03d807444376..0097f81b56c7d75fa196139c8628f889667114d5 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/AUDIT_CHECKLIST.md
-@@ -358,6 +358,13 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
- - Evidence: gate70 fmt 0; RFC vectors 2/0; QUIC 40/0/6; release initial 1627/1/191 exit 101 with one unrelated rule timing failure isolated to 1/0 exit 0.
- - Limits: cross-implementation 0-RTT, Mach-O/PacketTunnel runtime and performance equivalence. All future compile/test runs must use the affinity gate.
+@@ -365,6 +365,13 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
+ - R082 decision: CHANGES_REQUESTED. Targeted quicgo 1/0 and fmt 0, but independent release 1627/2/192 exit 101; the two failures isolate to 1/0 reruns. Full release reproducibility remains unresolved.
+ - Required: preserve raw failures and obtain a same-tree full release exit 0 under the 70% affinity gate before approval.
  
-+## R082 checkpoint (2026-10-06)
++## R083 checkpoint (2026-10-06)
 +
-+- Candidate `2a868f48c15a12d8bdb352ef1c9e176fd33a7f04`; fingerprint `9f8f002d2cb6ca9fcd34069b783abf7785578ba280eb63f44d7f12c16a3df720`; candidate matched before testing.
++- Candidate `2a868f48c15a12d8bdb352ef1c9e176fd33a7f04`; fingerprint `3b8c8591c730efdeb8a6356ea435ce18a73093c8227337c6373989056fe2813a`; candidate matched before and after testing.
 +- PID 18428 ShadowCore screen was read first; ClientBench PID 27620 was not used.
-+- R082 decision: CHANGES_REQUESTED. Targeted quicgo 1/0 and fmt 0, but independent release 1627/2/192 exit 101; the two failures isolate to 1/0 reruns. Full release reproducibility remains unresolved.
-+- Required: preserve raw failures and obtain a same-tree full release exit 0 under the 70% affinity gate before approval.
++- R083 decision: APPROVED_WITH_LIMITS. Sequential same-tree release now passes 1629/0/192 exit 0; quicgo_interop 1/0; fmt 0; the two prior inbound failures isolate to 1/0 runs.
++- Limits: Mach-O/PacketTunnel runtime and performance equivalence; ignored external-fixture tests. All future compile/test runs must use the affinity gate.
 +
  ## R081 checkpoint (2026-10-06)
  
  - Candidate `074be2049cb65a3d8db5c1ab8746fbb7ca4e152e`; fingerprint `1c015097ef7dc0da5c0d65bb24ff0861ff20dd83c19a5e82c0499639a80d7166`; candidate matched before testing.
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
-index eff30cc0f8ed10614a61f966bd67d1245297d594..62338a746c007cd1e2f135f655adfa7e72ac01d2 100644
+index 62338a746c007cd1e2f135f655adfa7e72ac01d2..2e1b580225239c144b53465d62f0d15050df74a8 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/REVIEW_FEEDBACK.md
 @@ -373,6 +373,19 @@ decision: APPROVED_WITH_LIMITS
  
  限制：跨实现 0-RTT 互操作、Mach-O/PacketTunnel 运行与性能等价仍未验证。后续编译测试必须继续使用 70% CPU affinity gate。
  
-+## R082 — release-gate reproducibility re-audit
++## R083 — release-gate reproducibility after quic-go and test harness fixes
 +
-+review_id: R082
-+task_id: QUIC-quicgo-interop-release-reproducibility-followup
++review_id: R083
++task_id: QUIC-quicgo-release-reproducibility-after-r081
 +reviewed_branch: main
 +reviewed_head: 2a868f48c15a12d8bdb352ef1c9e176fd33a7f04
 +candidate_head: 2a868f48c15a12d8bdb352ef1c9e176fd33a7f04
-+reviewed_fingerprint: 9f8f002d2cb6ca9fcd34069b783abf7785578ba280eb63f44d7f12c16a3df720
-+candidate_fingerprint: 9f8f002d2cb6ca9fcd34069b783abf7785578ba280eb63f44d7f12c16a3df720
-+decision: CHANGES_REQUESTED
++reviewed_fingerprint: 3b8c8591c730efdeb8a6356ea435ce18a73093c8227337c6373989056fe2813a
++candidate_fingerprint: 3b8c8591c730efdeb8a6356ea435ce18a73093c8227337c6373989056fe2813a
++decision: APPROVED_WITH_LIMITS
 +
-+gate70 fmt 0、quicgo_interop 1/0；独立 release 为 1627/2/192 exit 101，失败为两个 inbound pipeline tests。两项隔离复跑各 1/0 exit 0，但完整 release 仍非零，未能复现交付声称的连续 1629/0/192。需同树、同 affinity 再取得完整 exit 0 后复审。
++gate70 fmt 0；quicgo_interop 1/0；同树顺序 release 1629/0/192 exit 0。R082 两个 inbound 失败各自隔离复跑 1/0。之前的全套失败已由测试调度/超时预算修复，未发现生产协议缺陷。Mach-O/PacketTunnel 运行与性能等价仍未验证。
 +
- ## R081 — quic-go interop follow-up and event/UDP performance fixes
+ ## R082 — release-gate reproducibility re-audit
  
- review_id: R081
+ review_id: R082
