@@ -45,7 +45,7 @@
 set -uo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-REPO="$(cd "$DIR/../../.." && pwd)"                 # ShadowRocket/
+REPO="$(cd "$DIR/../../../.." && pwd)"            # ShadowRocket/ (注意: 归档后在 Benchmark/Archive/ptcall/ipad, 所以是四级)
 OUT="${OUT:-$DIR/build}"
 WORK="${WORK:-$DIR/work}"
 MIN_IOS="${MIN_IOS:-14.0}"
@@ -69,11 +69,15 @@ fi
 VERSION="${VERSION:-1.0.$(git -C "$REPO/.." rev-list --count HEAD 2>/dev/null || echo 0)}"
 # 包内内核的版本: 取"**最后一次改动 ShadowCore 的提交**"而不是仓库 HEAD —— 后者会被我自己
 # 那些 harness/文档提交推着走, 写出来会让人以为内核变了(两者在不同的树里, 很容易搞混)。
-# 注意 pathspec 是**相对仓库根**的: 仓库里是 ShadowRocket/ShadowCore, 写成 ShadowCore 会取到空
+# 内核目录名: 2026-10-06 起 ShadowCore 更名为 **ShadowCore-Legacy**(本项目停做;
+# Windows 端的 ShadowCore-Next 由另一条线维护)。再改名只改这一个变量即可。
+# 必须在下面第一次用到它之前定义(set -u 下用后定义会直接报 unbound —— 已踩过)。
+KERNEL_DIR_NAME="${KERNEL_DIR_NAME:-ShadowCore-Legacy}"
+# 注意 pathspec 是**相对仓库根**的: 仓库里是 ShadowRocket/ShadowCore-Legacy, 写成 ShadowCore 会取到空
 # (已踩过: 那个版本包内 Kernel-Revision 字段是空的)。取不到就回退到该目录的 HEAD。
-KERNEL_PATH="$(basename "$REPO")/ShadowCore"
+KERNEL_PATH="$(basename "$REPO")/$KERNEL_DIR_NAME"
 KERNEL_REV="$(git -C "$REPO/.." log -1 --format=%h -- "$KERNEL_PATH" 2>/dev/null)"
-[[ -n "$KERNEL_REV" ]] || KERNEL_REV="$(git -C "$REPO/ShadowCore" rev-parse --short HEAD 2>/dev/null)"
+[[ -n "$KERNEL_REV" ]] || KERNEL_REV="$(git -C "$REPO/$KERNEL_DIR_NAME" rev-parse --short HEAD 2>/dev/null)"
 [[ -n "$KERNEL_REV" ]] || KERNEL_REV=unknown
 KERNEL_DATE="$(git -C "$REPO/.." log -1 --format=%cd --date=format:'%Y-%m-%d %H:%M' -- "$KERNEL_PATH" 2>/dev/null)"
 PKG_NAME="com.shadowbench.engines"
@@ -84,11 +88,11 @@ hash_of() { ldid -h "$1" 2>/dev/null | sed -n 's/^CDHash=//p' | head -1; }
 
 # name : kind : 模块目录 : 目标
 # sing-box / xray-core 的源码拉到 $WORK/src 下(浅克隆, 版本与已装的 macOS 版同 tag),
-# 这个目录已经被 .gitignore 盖住(analysis/ptcall/ipad/work/), 不会污染仓库。
+# 这个目录已经被 .gitignore 盖住(Benchmark/Archive/ptcall/ipad/work/), 不会污染仓库。
 BINS=(shadowbench-dev:go:"$DIR":devbench.go
       sbench:go:"$DIR":sbench.go
-      shadowcore-go:go:"$REPO/ShadowCore":./cmd/shadowcore
-      shadowcore:rust:"$REPO/ShadowCore/core":shadowcore
+      shadowcore-go:go:"$REPO/$KERNEL_DIR_NAME":./cmd/shadowcore
+      shadowcore:rust:"$REPO/$KERNEL_DIR_NAME/core":shadowcore
       pttool:c:"$DIR/..":pttool.c
       sing-box:go:"$WORK/src/sing-box":./cmd/sing-box
       xray:go:"$WORK/src/xray-core":./main)
@@ -173,7 +177,7 @@ build_one() { # $1 name $2 kind $3 dir $4 target
     c)
         xcode_env || return 1
         "$TC/clang" -target "arm64-apple-ios$MIN_IOS" -isysroot "$SDK" -O2 \
-            -I "$REPO/analysis/ptcall" -o "$OUT/$name" "$dir/$target" || return 1
+            -I "$DIR/.." -o "$OUT/$name" "$dir/$target" || return 1
         ;;
     rust)
         xcode_env || return 1

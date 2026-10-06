@@ -1,5 +1,16 @@
 # HANDOVER — shadowrocket-ptcall
 
+> **【归档说明 2026-10-06】**
+> 1. **本目录已归档**：从 `ShadowRocket/analysis/ptcall/` 整体移到 `ShadowRocket/Benchmark/Archive/ptcall/`（`git mv`，历史保留）。
+>    下文出现的旧路径 `analysis/ptcall/...` 一律按此换算；**操作性命令**已在本次归档中改为新路径。
+> 2. **背景变更**：本项目用的内核自 2026-10-06 起更名为 **ShadowCore-Legacy**，且**不再继续**
+>    （Windows 端的 **ShadowCore-Next** 由另一条线——Devin SWE-2 + GPT 审核——维护）。
+>    因此本文的结论仍是有效的历史测量，但**不再有后续维护**。
+> 3. **方向变更**：后续对比走 `Benchmark/ClientBench/` 的 macOS NetworkExtension 路线
+>    （见 `Benchmark/Archive/README.md`）。本项目可测的东西仍然是：
+>    原版 appex 的**组件级** AEAD（pttool）+ 三个 SOCKS 内核的同口径表；
+>    它**不能**回答“原版引擎的端到端吞吐”（那需要可签名的 macOS NE provider）。
+>
 > 任务 id：`shadowrocket-ptcall`（**自拟**。系统侧 `GetGoal` 返回 `No active goal`，无权威 id 可用）
 > 生成时间：2026-09-20（v1，上一会话，VM 内）
 > **更新：2026-09-20（v2，本轮会话）**：产物已落盘、字节级对拍已复现、**§10.2 结论被推翻并更正**、§4.3 方法被否、新增 ShadowCore 同口径 bench
@@ -397,7 +408,7 @@ cargo test --release --quiet -- --ignored --nocapture bench_aead_ptcall_metric
 ## 8. 常用命令（可直接复制）
 
 > 【v2】产物已落盘，以下路径全部指向 `ShadowRocket/analysis/ptcall/`，不再用 `/tmp`。
-> **最简：`cd ShadowRocket/analysis/ptcall && bash run.sh all`**（build + verify + hw + go + bench）。
+> **最简：`cd ShadowRocket/Benchmark/Archive/ptcall && bash run.sh all`**（build + verify + hw + go + bench）。
 
 ```sh
 # 0) 一键复现（推荐）
