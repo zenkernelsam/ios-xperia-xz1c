@@ -95,10 +95,23 @@
 | `socks_core` | 协议**功能**正确性 + 资源（他们现状） | 同 class 内 |
 | `socks_core_throughput` | **吞吐**（本规格新增） | 同 class、同协议、同 cipher、同并发 |
 | `function_replay` | 原版 appex 的叶子函数（pttool） | 同 class 内 |
-| `native_utun` | root + 内核 utun + 用户态终结（见 `OPTION-utun-instead-of-ne.md`） | 同 class 内 |
-| `native_packet_tunnel` | 真 NE provider | 同 class 内（当前 unavailable） |
+| `native_utun` | root + 内核 utun + 用户态终结（**已实测通过**：commit `88d82a96`、artifacts `macos-utun-003`、`utun4`、9/9 cell、teardown `route_restored=true`） | 同 class 内 |
+| **`native_utun_engine`** | **引擎自己以 TUN 模式跑在同一条真 utun 上**（新机会，见 §5.1） | 同 class、同协议、同 test 路由内 |
+| `native_packet_tunnel` | 真 NE provider | 同 class 内（**仍 unavailable：AMFI 卡死，与 utun 无关**） |
 
 **禁止**：跨 class 排名；把探针 cell 的 `duration_ms/ttfb` 与吞吐 cell 的 MB/s 并列；把 `native_utun` 写成 `native_packet_tunnel`。
+
+### 5.1 必须分清的三件事（否则会得出错的结论）
+
+1. **`native_utun` ≠ NE**：它是**内核 utun + 你们的 root 用户态终结器**，没有 NetworkExtension 参与；
+   NE 依然被 AMFI/provisioning 卡死——`native_utun` 跑通**不代表** NE 能跑，两者必须分开标。
+2. **utun 救不了原版**：Shadowrocket 的引擎在 **iOS-only appex** 里（45 个依赖含 UIKit/NetworkExtension），
+   macOS 上进程都起不来；utun 替换的是"终结器的传输层"，不能把 iOS appex 变成可跑的 macOS 程序。
+   → **原版端到端仍然只有 iOS 真机一条路**；macOS 侧它只能出现在 `function_replay` 里。
+3. **新机会：TUN 模式引擎对比**（本 class）：既然 utun + root 已通，就可以把**支持 tun 模式的引擎**自己跑在 utun 上——
+   同一个 utun、同一条 test /24 路由、同一窗口内横比：`Next-Rust(tun)` vs `sing-box(tun)`（xray 无 tun）
+   ＋ 你们的 `PacketRelay` 作参照。这条与前两项的区别：**它是普通的引擎间对比，只是入口从 SOCKS 换成 utun**，所以有
+   `native_utun_engine` 这个单独 class（不能与 `socks_core_throughput` 并表，因为入口形态不同）。
 
 ---
 
