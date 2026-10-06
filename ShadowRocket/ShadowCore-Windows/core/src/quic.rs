@@ -1326,7 +1326,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut rx = vec![0u8; RX_CAP];
         let mut out = Vec::with_capacity(16384);
         let mut tx = Vec::with_capacity(16384);
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + crate::testscale::dur_secs(30 as u64);
         while Instant::now() < deadline {
             let now = Instant::now();
             match sock.recv_from(&mut rx) {
@@ -1556,7 +1556,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let target = (gib * 1024.0 * 1024.0 * 1024.0) as u64;
         let mut buf = vec![0u8; 64 * 1024];
         let mut stalls = 0u64;
-        let deadline = Instant::now() + Duration::from_secs(45);
+        let deadline = Instant::now() + crate::testscale::dur_secs(45 as u64);
         while sent < target && Instant::now() < deadline {
             match q.stream_write(id, &chunk) {
                 Ok(n) => sent += n as u64,
@@ -1885,7 +1885,11 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let before = UdpSocket::bind("127.0.0.1:0").unwrap();
         let after = UdpSocket::bind("127.0.0.1:0").unwrap();
         for s in [&before, &after] {
-            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            // Nonblocking, not a read timeout: a blocking recv parks the
+            // loop for seconds, during which `poll_wait` cannot run and
+            // quinn's PTO retransmit is never driven — the packet then
+            // arrives after the deadline check and is never observed.
+            s.set_nonblocking(true).unwrap();
         }
         let mut roots = rustls::RootCertStore::empty();
         roots.add(CertificateDer::from(pem_der(CA_PEM))).unwrap();
@@ -1901,12 +1905,14 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         .expect("quic");
         let mut buf = [0u8; 2048];
         // The Initial lands on `before` from the first socket's local port.
+        // `poll_wait` stays the 200ms pump cadence — only the total budget
+        // scales, since a starved scheduler delays quinn's PTO retransmit.
         let mut src_before = None;
-        for _ in 0..10 {
+        let deadline = Instant::now() + crate::testscale::dur_secs(4);
+        while src_before.is_none() && Instant::now() < deadline {
             q.poll_wait(Duration::from_millis(200)).ok();
             if let Ok((_, src)) = before.recv_from(&mut buf) {
                 src_before = Some(src);
-                break;
             }
         }
         let src_before = src_before.expect("initial never arrived");
@@ -1914,11 +1920,11 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         // A retransmit lands on `after` — and the fresh socket means a new
         // local port (the old socket is still bound during the swap).
         let mut src_after = None;
-        for _ in 0..20 {
+        let deadline = Instant::now() + crate::testscale::dur_secs(8);
+        while src_after.is_none() && Instant::now() < deadline {
             q.poll_wait(Duration::from_millis(200)).ok();
             if let Ok((_, src)) = after.recv_from(&mut buf) {
                 src_after = Some(src);
-                break;
             }
         }
         let src_after = src_after.expect("retransmit never arrived");
@@ -1994,7 +2000,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             other => panic!("expected WouldBlock, got {other:?}"),
         }
         s.write_all(b"after-nb").expect("write");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::testscale::dur_secs(5 as u64);
         loop {
             match s.read(&mut buf) {
                 Ok(8) => {
@@ -2043,7 +2049,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut rx = vec![0u8; RX_CAP];
         let mut out = Vec::with_capacity(16384);
         let mut tx = Vec::with_capacity(16384);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::testscale::dur_secs(10 as u64);
         while Instant::now() < deadline {
             let now = Instant::now();
             match sock.recv_from(&mut rx) {
@@ -2153,7 +2159,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         });
         std::thread::sleep(Duration::from_millis(200));
         wr.kill().expect("kill");
-        match rx_ev.recv_timeout(Duration::from_secs(5)) {
+        match rx_ev.recv_timeout(crate::testscale::dur_secs(5 as u64)) {
             Ok(Some(_code)) => {}
             other => panic!("peer never saw the reset: {other:?}"),
         }
@@ -3067,7 +3073,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     #[test]
     fn wire_transport_params_are_the_session_classs() {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        sock.set_read_timeout(Some(Duration::from_millis(250)))
+        sock.set_read_timeout(Some(crate::testscale::dur_ms(250 as u64)))
             .unwrap();
         let remote = sock.local_addr().unwrap();
         // Accumulate CRYPTO fragments across every datagram the client emits
@@ -3079,7 +3085,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             let _q = Quic::new_mtu(remote, "quic.test", Arc::new(tls), tp, mtu).unwrap();
             let mut frags: Vec<(u64, Vec<u8>)> = Vec::new();
             let mut buf = [0u8; 4096];
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + crate::testscale::dur_secs(5 as u64);
             loop {
                 match sock.recv(&mut buf) {
                     Ok(n) => {
@@ -3160,7 +3166,8 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     #[test]
     fn wire_tp_crypto_reassembly_from_split_fragments() {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
+            .unwrap();
         let remote = sock.local_addr().unwrap();
         let mut tls = crate::tls::insecure_config();
         tls.alpn_protocols = vec![b"h3".to_vec()];
@@ -3221,7 +3228,8 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     #[test]
     fn wire_tp_decode_survives_coalesced_0rtt_and_truncation() {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
+            .unwrap();
         let remote = sock.local_addr().unwrap();
         let mut tls = crate::tls::insecure_config();
         tls.alpn_protocols = vec![b"h3".to_vec()];
@@ -3308,7 +3316,8 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     #[test]
     fn wire_tp_reassembles_across_separately_encrypted_initials() {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
+            .unwrap();
         let remote = sock.local_addr().unwrap();
         let mut tls = crate::tls::insecure_config();
         tls.alpn_protocols = vec![b"h3".to_vec()];

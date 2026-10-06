@@ -3870,7 +3870,8 @@ mod tests {
             // sequential conns both serve until the test lets go.
             while let Ok((mut sock, _)) = listener.accept() {
                 c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                sock.set_read_timeout(Some(Duration::from_secs(8))).ok();
+                sock.set_read_timeout(Some(crate::testscale::dur_secs(8 as u64)))
+                    .ok();
                 let Ok(mut conn) = rustls::ServerConnection::new(Arc::new(cfg.clone())) else {
                     break;
                 };
@@ -3991,9 +3992,9 @@ mod tests {
         assert_eq!(reqs.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(conns.load(std::sync::atomic::Ordering::SeqCst), 1);
         // The peer's control/QPACK streams report first — drain to HEADERS.
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + crate::testscale::dur_secs(4 as u64);
         loop {
-            match rx.recv_timeout(Duration::from_millis(100)) {
+            match rx.recv_timeout(crate::testscale::dur_ms(100 as u64)) {
                 Ok(crate::doq::tests::SrvMsg::Headers(..)) => break,
                 Ok(_) => {}
                 _ => panic!("the h3 channel got no HEADERS"),
@@ -4215,7 +4216,7 @@ mod tests {
         let sock = UdpSocket::bind("127.0.0.1:0").expect("bind stub");
         crate::poller::udp_no_connreset(&sock);
         let at = sock.local_addr().expect("addr");
-        sock.set_read_timeout(Some(Duration::from_millis(400)))
+        sock.set_read_timeout(Some(crate::testscale::dur_ms(400 as u64)))
             .expect("read timeout");
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen2 = std::sync::Arc::clone(&seen);
@@ -4749,7 +4750,7 @@ mod tests {
         let sock = UdpSocket::bind("127.0.0.1:0").expect("bind stub");
         crate::poller::udp_no_connreset(&sock);
         let at = sock.local_addr().expect("addr");
-        sock.set_read_timeout(Some(Duration::from_millis(500)))
+        sock.set_read_timeout(Some(crate::testscale::dur_ms(500 as u64)))
             .expect("read timeout");
         let handle = thread::spawn(move || {
             let mut buf = [0u8; 1024];
@@ -5001,7 +5002,7 @@ mod tests {
         // the type-0 fallback must leave it untouched.
         let sys_sock = UdpSocket::bind("127.0.0.1:0").expect("sys sock");
         sys_sock
-            .set_read_timeout(Some(Duration::from_millis(400)))
+            .set_read_timeout(Some(crate::testscale::dur_ms(400 as u64)))
             .expect("timeout");
         let sys_at = sys_sock.local_addr().expect("addr");
         let sys_h = thread::spawn(move || {
@@ -5678,7 +5679,7 @@ mod tests {
         };
         sock.join_multicast_v4(&group, &Ipv4Addr::UNSPECIFIED)
             .expect("join group");
-        sock.set_read_timeout(Some(Duration::from_secs(3)))
+        sock.set_read_timeout(Some(crate::testscale::dur_secs(3 as u64)))
             .expect("read timeout");
         let handle = thread::spawn(move || {
             let mut buf = [0u8; 1024];
@@ -6595,7 +6596,7 @@ mod tests {
         crate::poller::udp_no_connreset(&sock);
         let at = sock.local_addr().expect("addr");
         let handle = thread::spawn(move || {
-            sock.set_read_timeout(Some(Duration::from_millis(1200)))
+            sock.set_read_timeout(Some(crate::testscale::dur_ms(1200 as u64)))
                 .ok();
             let mut buf = [0u8; 1024];
             loop {
@@ -7003,12 +7004,18 @@ mod tests {
                 )
                 .expect("tls cfg");
             let (sock, _) = dot_l.accept().unwrap();
+            sock.set_read_timeout(Some(crate::testscale::dur_secs(30)))
+                .unwrap();
             let conn = rustls::ServerConnection::new(Arc::new(cfg)).unwrap();
             let mut tls = rustls::StreamOwned::new(conn, sock);
             while tls.conn.is_handshaking() {
                 tls.conn.complete_io(&mut tls.sock).unwrap();
             }
-            // [len][query] in, the same frame echoed back.
+            // [len][query] in, the same frame echoed back.  Then read to
+            // EOF: exiting on the echo would drop the socket with the
+            // client's close_notify (and any tail bytes) still unread,
+            // which Windows reports to the client as a TCP RST —
+            // framed_exchange then sees a spurious ConnectionReset.
             let mut len = [0u8; 2];
             tls.read_exact(&mut len).unwrap();
             let mut q = vec![0u8; u16::from_be_bytes(len) as usize];
@@ -7016,6 +7023,14 @@ mod tests {
             tls.write_all(&len).unwrap();
             tls.write_all(&q).unwrap();
             tls.flush().unwrap();
+            // The socket only has to outlive the client's exchange tail —
+            // a short drain bound keeps teardown quick if the far end
+            // never FINs (pooled client sockets are reused, not closed).
+            tls.sock
+                .set_read_timeout(Some(crate::testscale::dur_ms(500 as u64)))
+                .unwrap();
+            let mut sink = [0u8; 512];
+            while tls.read(&mut sink).map(|n| n > 0).unwrap_or(false) {}
         });
         let (relay_port, reached) = crate::backend::chain_tests::socks5_relay();
 
@@ -7034,7 +7049,7 @@ mod tests {
         );
         let mut pooled = r.dial_pooled(&server).expect("dial through the chain");
         let query = dns::query(7, "dob.test", dns::TYPE_A).expect("query");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::testscale::dur_secs(5 as u64);
         let out = run_pooled(&mut pooled, &server, &query, r.timeout, 0, deadline)
             .expect("the framed exchange");
         assert_eq!(out, query, "the DoT frame round-trips the chain");
@@ -7080,7 +7095,7 @@ mod tests {
         );
         let mut pooled = r.dial_pooled(&server).expect("dial through the chain");
         let query = dns::query(11, "cleartext.test", dns::TYPE_A).expect("query");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::testscale::dur_secs(5 as u64);
         let out = run_pooled(&mut pooled, &server, &query, r.timeout, 0, deadline)
             .expect("the framed exchange");
         assert_eq!(out, query, "the cleartext TCP frame round-trips");
@@ -7134,7 +7149,7 @@ mod tests {
         let mut r = resolver("127.0.0.1:1".parse().unwrap());
         let mut pooled = r.dial_pooled(&server).expect("the direct proxy dial");
         let query = dns::query(9, "direct.test", dns::TYPE_A).expect("query");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::testscale::dur_secs(5 as u64);
         let out = run_pooled(&mut pooled, &server, &query, r.timeout, 0, deadline)
             .expect("the framed exchange");
         assert_eq!(out, query);

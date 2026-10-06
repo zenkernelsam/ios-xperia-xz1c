@@ -1092,7 +1092,7 @@ mod tests {
         let mut buf = vec![0u8; 32 * 1024];
         let mut received: Vec<u8> = Vec::with_capacity(payload.len());
         let mut sent = 0usize;
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + crate::testscale::dur_secs(20 as u64);
 
         while received.len() < payload.len() {
             assert!(

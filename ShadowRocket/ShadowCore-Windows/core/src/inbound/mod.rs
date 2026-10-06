@@ -2962,7 +2962,8 @@ mod tests {
         let a = l.local_addr().unwrap();
         let c = TcpStream::connect(a).unwrap();
         let (s, _) = l.accept().unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        c.set_read_timeout(Some(crate::testscale::dur_secs(10 as u64)))
+            .unwrap();
         (c, s)
     }
 
@@ -3281,7 +3282,7 @@ mod tests {
         c.write_all(b"GET http://r.test/x HTTP/1.1\r\nHost: r.test\r\n\r\n")
             .unwrap();
         let mut rep = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + crate::testscale::dur_secs(3 as u64);
         while !rep.windows(4).any(|w| w == b"\r\n\r\n") {
             let mut b = [0u8; 512];
             match c.read(&mut b) {
@@ -3323,7 +3324,7 @@ mod tests {
         c.write_all(b"POST http://r.test/x HTTP/1.1\r\nHost: r.test\r\nContent-Length: 0\r\n\r\n")
             .unwrap();
         let mut rep = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + crate::testscale::dur_secs(3 as u64);
         while !rep.windows(4).any(|w| w == b"\r\n\r\n") {
             let mut b = [0u8; 512];
             match c.read(&mut b) {
@@ -3405,7 +3406,7 @@ mod tests {
         )
         .unwrap();
         let mut rep = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + crate::testscale::dur_secs(3 as u64);
         while !rep.ends_with(b"{}") {
             let mut b = [0u8; 512];
             match c.read(&mut b) {
@@ -3442,7 +3443,7 @@ mod tests {
         )
         .unwrap();
         let mut rep = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + crate::testscale::dur_secs(3 as u64);
         while !rep.windows(4).any(|w| w == b"\r\n\r\n") {
             let mut b = [0u8; 512];
             match c.read(&mut b) {
@@ -3902,7 +3903,8 @@ mod tests {
         assert_ne!(bnd, 0, "the relay port must be bound");
 
         let cu = UdpSocket::bind("127.0.0.1:0").unwrap();
-        cu.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        cu.set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
+            .unwrap();
         let mut pkt = vec![0, 0, 0, 1];
         pkt.extend_from_slice(&echo_ip);
         pkt.extend_from_slice(&echo_addr.port().to_be_bytes());
@@ -3926,7 +3928,7 @@ mod tests {
         // A foreign sender is dropped, not answered.
         let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
         stranger
-            .set_read_timeout(Some(Duration::from_millis(400)))
+            .set_read_timeout(Some(crate::testscale::dur_ms(400 as u64)))
             .unwrap();
         let mut bad = vec![0, 0, 0, 1];
         bad.extend_from_slice(&echo_ip);
@@ -3977,7 +3979,8 @@ mod tests {
         // The backend cannot relay (Refuse), so the datagram rides a direct
         // socket — the echo still comes back.
         let cu = UdpSocket::bind("127.0.0.1:0").unwrap();
-        cu.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        cu.set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
+            .unwrap();
         let mut pkt = vec![0, 0, 0, 1];
         pkt.extend_from_slice(&echo_ip);
         pkt.extend_from_slice(&echo_addr.port().to_be_bytes());
@@ -4044,7 +4047,7 @@ mod tests {
         pkt.extend_from_slice(&53u16.to_be_bytes());
         pkt.extend_from_slice(b"query");
         cu.send_to(&pkt, ("127.0.0.1", bnd)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + crate::testscale::dur_secs(3 as u64);
         loop {
             {
                 let v = seen.0.lock().unwrap();
@@ -4140,7 +4143,7 @@ mod tests {
         seen: &Arc<std::sync::Mutex<Vec<(String, u16, u8)>>>,
         n: usize,
     ) -> Vec<(String, u16, u8)> {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + crate::testscale::dur_secs(3 as u64);
         loop {
             let v = seen.lock().unwrap().clone();
             if v.len() >= n || Instant::now() >= deadline {
@@ -4266,7 +4269,8 @@ mod tests {
         addr.extend_from_slice(&443u16.to_be_bytes());
         udp_send(&cu, bnd, &addr, b"ping");
 
-        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        c.set_read_timeout(Some(crate::testscale::dur_secs(3 as u64)))
+            .unwrap();
         let mut rej = [0u8; 10];
         c.read_exact(&mut rej).unwrap();
         assert_eq!(
@@ -4425,7 +4429,8 @@ mod tests {
         let at = sock.local_addr().unwrap();
         let handle = thread::spawn(move || {
             let mut buf = [0u8; 1024];
-            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            sock.set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
+                .unwrap();
             if let Ok((n, from)) = sock.recv_from(&mut buf) {
                 let q = &buf[..n];
                 let mut end = 12;
@@ -4499,8 +4504,9 @@ mod tests {
         c.write_all(b"GET http://bad.example/x HTTP/1.1\r\nHost: bad.example\r\n\r\n")
             .unwrap();
         let mut rep = Vec::new();
-        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        c.set_read_timeout(Some(crate::testscale::dur_secs(3 as u64)))
+            .unwrap();
+        let deadline = Instant::now() + crate::testscale::dur_secs(3 as u64);
         while !rep.windows(4).any(|w| w == b"\r\n\r\n") {
             let mut b = [0u8; 512];
             match c.read(&mut b) {
@@ -4571,7 +4577,8 @@ mod tests {
             let (mut s, _) = l.accept().unwrap();
             let mut b = [0u8; 4096];
             let mut got = Vec::new();
-            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.set_read_timeout(Some(crate::testscale::dur_secs(3 as u64)))
+                .unwrap();
             // Head + body may arrive split — read until the trailer.
             while !got.ends_with(b"world world") {
                 match s.read(&mut b) {
@@ -4618,7 +4625,8 @@ mod tests {
             let (mut s, _) = l.accept().unwrap();
             let mut b = [0u8; 4096];
             let mut got = Vec::new();
-            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.set_read_timeout(Some(crate::testscale::dur_secs(3 as u64)))
+                .unwrap();
             while !got.ends_with(br#"{"count":2,"tag":"x","extra":"yes"}"#) {
                 match s.read(&mut b) {
                     Ok(0) | Err(_) => break,
@@ -4667,7 +4675,8 @@ mod tests {
             let (mut s, _) = l.accept().unwrap();
             let mut b = [0u8; 4096];
             let mut got = Vec::new();
-            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.set_read_timeout(Some(crate::testscale::dur_secs(3 as u64)))
+                .unwrap();
             while !got.ends_with(b"plain text body") {
                 match s.read(&mut b) {
                     Ok(0) | Err(_) => break,
@@ -4748,8 +4757,9 @@ mod tests {
         c.write_all(b"GET http://mock.test/x HTTP/1.1\r\nHost: mock.test\r\n\r\n")
             .unwrap();
         let mut rep = Vec::new();
-        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        c.set_read_timeout(Some(crate::testscale::dur_secs(3 as u64)))
+            .unwrap();
+        let deadline = Instant::now() + crate::testscale::dur_secs(3 as u64);
         while !rep.ends_with(b"nope") {
             let mut b = [0u8; 512];
             match c.read(&mut b) {
@@ -4786,8 +4796,9 @@ mod tests {
         c.write_all(b"GET http://img.test/p.gif HTTP/1.1\r\nHost: img.test\r\n\r\n")
             .unwrap();
         let mut rep = Vec::new();
-        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        c.set_read_timeout(Some(crate::testscale::dur_secs(3 as u64)))
+            .unwrap();
+        let deadline = Instant::now() + crate::testscale::dur_secs(3 as u64);
         while rep.len() < 4 || !rep.ends_with(&[0x00, 0x3b]) {
             let mut b = [0u8; 512];
             match c.read(&mut b) {
@@ -4840,7 +4851,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let Ok((mut s, _)) = l.accept() else { return };
-            let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
+            let _ = s.set_read_timeout(Some(crate::testscale::dur_secs(8 as u64)));
             let mut buf = Vec::new();
             let mut b = [0u8; 4096];
             let mut done = 0;
@@ -4878,7 +4889,7 @@ mod tests {
     /// deadline) — pipelined answers can arrive in any chunking.
     fn read_until_count(c: &mut TcpStream, marker: &[u8], n: usize) -> Vec<u8> {
         let mut rep = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::testscale::dur_secs(5 as u64);
         loop {
             let seen = rep.windows(marker.len()).filter(|w| *w == marker).count();
             if seen >= n {
@@ -4902,7 +4913,7 @@ mod tests {
     /// deadline) — an answer and a mock can arrive in either order.
     fn read_until_all(c: &mut TcpStream, markers: &[&[u8]]) -> Vec<u8> {
         let mut rep = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::testscale::dur_secs(5 as u64);
         loop {
             if markers
                 .iter()
@@ -4952,8 +4963,12 @@ mod tests {
             text.contains("res-1"),
             "both replies arrived on one client conn: {text}"
         );
-        let first = got.recv_timeout(Duration::from_secs(2)).unwrap();
-        let second = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        let first = got
+            .recv_timeout(crate::testscale::dur_secs(2 as u64))
+            .unwrap();
+        let second = got
+            .recv_timeout(crate::testscale::dur_secs(2 as u64))
+            .unwrap();
         assert!(
             first.starts_with("GET http://o.test/a HTTP/1.1\r\n"),
             "{first}"
@@ -5008,11 +5023,11 @@ mod tests {
             String::from_utf8_lossy(&rep)
         );
         assert!(a_got
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(crate::testscale::dur_secs(2 as u64))
             .unwrap()
             .starts_with("GET http://a.test/1"));
         assert!(b_got
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(crate::testscale::dur_secs(2 as u64))
             .unwrap()
             .starts_with("GET http://b.test/2"));
         drop(c);
@@ -5089,7 +5104,7 @@ mod tests {
         let text = String::from_utf8_lossy(&rep);
         assert!(text.contains("http/1.1 200 OK\r\n"), "{text}");
         assert!(
-            got.recv_timeout(Duration::from_secs(2))
+            got.recv_timeout(crate::testscale::dur_secs(2 as u64))
                 .unwrap()
                 .contains("o.test/a"),
             "the pipelined forward request reached the origin"
@@ -5114,13 +5129,13 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let Ok((mut s, _)) = l.accept() else { return };
-            let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
+            let _ = s.set_read_timeout(Some(crate::testscale::dur_secs(8 as u64)));
             // The upstream head lost Transfer-Encoding, so the origin sees
             // head + raw chunk bytes — answer res-0 on the head, then the
             // pipelined GET lands (its own consulted head) → res-1.
             let mut buf = Vec::new();
             let mut b = [0u8; 4096];
-            let deadline = Instant::now() + Duration::from_secs(8);
+            let deadline = Instant::now() + crate::testscale::dur_secs(8 as u64);
             while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
                 match s.read(&mut b) {
                     Ok(0) | Err(_) => break,
@@ -5165,7 +5180,9 @@ mod tests {
             String::from_utf8_lossy(&rep).contains("res-1"),
             "the head after a chunked body still parsed"
         );
-        let got = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let got = rx
+            .recv_timeout(crate::testscale::dur_secs(2 as u64))
+            .unwrap();
         assert!(
             got.starts_with("POST /up HTTP/1.1\r\n"),
             "the chunked TE raised hop, so the head normalized to origin-form: {got}"
@@ -5204,7 +5221,7 @@ mod tests {
         let rep = read_until_count(&mut c, b"res-", 1);
         assert!(String::from_utf8_lossy(&rep).contains("res-0"));
         assert!(got
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(crate::testscale::dur_secs(2 as u64))
             .unwrap()
             .contains("o.test/a"));
         c.write_all(
@@ -5221,7 +5238,7 @@ mod tests {
         // it into the closed backend: no second dial, no res-1.
         c.write_all(b"GET http://o.test/c HTTP/1.1\r\nHost: o.test\r\n\r\n")
             .unwrap();
-        let _ = c.set_read_timeout(Some(Duration::from_millis(400)));
+        let _ = c.set_read_timeout(Some(crate::testscale::dur_ms(400 as u64)));
         let mut b = [0u8; 512];
         let got_extra = c.read(&mut b).unwrap_or(0);
         assert_eq!(got_extra, 0, "the raw arm dropped the head: {b:?}");
@@ -5250,7 +5267,7 @@ mod tests {
                 let Ok((mut s, _)) = l.accept() else { return };
                 let tx = tx.clone();
                 thread::spawn(move || {
-                    let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
+                    let _ = s.set_read_timeout(Some(crate::testscale::dur_secs(8 as u64)));
                     let mut buf = Vec::new();
                     let mut b = [0u8; 4096];
                     loop {
@@ -5314,8 +5331,12 @@ mod tests {
             text.contains("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"),
             "the changed url re-consulted and took the UA reject: {text}"
         );
-        let first = got.recv_timeout(Duration::from_secs(2)).unwrap();
-        let second = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        let first = got
+            .recv_timeout(crate::testscale::dur_secs(2 as u64))
+            .unwrap();
+        let second = got
+            .recv_timeout(crate::testscale::dur_secs(2 as u64))
+            .unwrap();
         assert!(first.contains("o.test/a") && second.contains("o.test/a"));
         drop(c);
         h.join().unwrap().unwrap();
@@ -5368,8 +5389,12 @@ mod tests {
             "the second dial's reply arrived: {}",
             String::from_utf8_lossy(&rep)
         );
-        let first = got.recv_timeout(Duration::from_secs(2)).unwrap();
-        let second = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        let first = got
+            .recv_timeout(crate::testscale::dur_secs(2 as u64))
+            .unwrap();
+        let second = got
+            .recv_timeout(crate::testscale::dur_secs(2 as u64))
+            .unwrap();
         assert!(first.contains("b.test"), "{first}");
         assert!(second.contains("/y"), "{second}");
         drop(c);
@@ -5386,8 +5411,8 @@ mod tests {
     /// is bounded at 150ms so the deadline is honored instead of
     /// blocking inside one long recv.
     fn read_for(c: &mut TcpStream, ms: u64) -> Vec<u8> {
-        let _ = c.set_read_timeout(Some(Duration::from_millis(150)));
-        let deadline = Instant::now() + Duration::from_millis(ms);
+        let _ = c.set_read_timeout(Some(crate::testscale::dur_ms(150 as u64)));
+        let deadline = Instant::now() + crate::testscale::dur_ms(ms as u64);
         let mut rep = Vec::new();
         let mut b = [0u8; 2048];
         while Instant::now() < deadline {
@@ -5428,7 +5453,9 @@ mod tests {
         c.write_all(b"GARBAGE-NOT-A-REQUEST\r\n").unwrap();
         c.write_all(b"GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\n\r\n")
             .unwrap();
-        let _first = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        let _first = got
+            .recv_timeout(crate::testscale::dur_secs(2 as u64))
+            .unwrap();
         assert!(
             got.recv_timeout(Duration::from_secs(2)).is_err(),
             "a wedged parser never produces a second message"
@@ -5467,8 +5494,12 @@ mod tests {
         let rep = read_until_count(&mut c, b"res-", 2);
         let rep = String::from_utf8_lossy(&rep);
         assert!(rep.contains("res-0") && rep.contains("res-1"), "{rep}");
-        let _first = got.recv_timeout(Duration::from_secs(2)).unwrap();
-        let second = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        let _first = got
+            .recv_timeout(crate::testscale::dur_secs(2 as u64))
+            .unwrap();
+        let second = got
+            .recv_timeout(crate::testscale::dur_secs(2 as u64))
+            .unwrap();
         assert!(
             second.starts_with("GARBAGE-NOT-A-REQUEST\r\nGET http://o.test/b HTTP/1.1\r\n"),
             "the raw arm passed the chunk verbatim: {second}"
@@ -5501,7 +5532,9 @@ mod tests {
         c.write_all(&blob).unwrap();
         c.write_all(b"GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\n\r\n")
             .unwrap();
-        let _first = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        let _first = got
+            .recv_timeout(crate::testscale::dur_secs(2 as u64))
+            .unwrap();
         assert!(
             got.recv_timeout(Duration::from_secs(2)).is_err(),
             "the wedged parser never delivers the trailing head"
@@ -5544,7 +5577,9 @@ mod tests {
         // Now gated: the tail hits a reset parser — "Host:" alone is not
         // a request line.
         c.write_all(b"Host: o.test\r\n\r\n").unwrap();
-        let _first = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        let _first = got
+            .recv_timeout(crate::testscale::dur_secs(2 as u64))
+            .unwrap();
         assert!(
             got.recv_timeout(Duration::from_secs(2)).is_err(),
             "the reset parser errors on the tail — no second message"
@@ -5589,13 +5624,19 @@ mod tests {
         let rep = String::from_utf8_lossy(&rep);
         assert!(rep.contains("res-1"), "req-b completed: {rep}");
         assert!(rep.contains("res-2"), "req-c consulted: {rep}");
-        let _first = got.recv_timeout(Duration::from_secs(2)).unwrap();
-        let second = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        let _first = got
+            .recv_timeout(crate::testscale::dur_secs(2 as u64))
+            .unwrap();
+        let second = got
+            .recv_timeout(crate::testscale::dur_secs(2 as u64))
+            .unwrap();
         assert!(
             second.starts_with("GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\n\r\n"),
             "the raw half plus the pended CRLF: {second}"
         );
-        let third = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        let third = got
+            .recv_timeout(crate::testscale::dur_secs(2 as u64))
+            .unwrap();
         assert!(
             third.starts_with("GET http://o.test/c HTTP/1.1\r\n"),
             "the consulted head: {third}"
@@ -5615,7 +5656,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let Ok((mut s, _)) = l.accept() else { return };
-            let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
+            let _ = s.set_read_timeout(Some(crate::testscale::dur_secs(8 as u64)));
             let mut buf = Vec::new();
             let mut b = [0u8; 4096];
             loop {
@@ -5675,7 +5716,7 @@ mod tests {
             let Ok((mut s, _)) = l.accept() else { return };
             // nodelay — a partial-body write must not sit behind Nagle
             let _ = s.set_nodelay(true);
-            let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
+            let _ = s.set_read_timeout(Some(crate::testscale::dur_secs(8 as u64)));
             let mut buf = Vec::new();
             let mut b = [0u8; 4096];
             loop {
@@ -5740,7 +5781,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let Ok((mut s, _)) = l.accept() else { return };
-            let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
+            let _ = s.set_read_timeout(Some(crate::testscale::dur_secs(8 as u64)));
             let mut buf = Vec::new();
             let mut b = [0u8; 4096];
             let mut first = true;
@@ -5817,9 +5858,9 @@ mod tests {
         c.write_all(b"GET http://z.test/z HTTP/1.1\r\nHost: z.test\r\n\r\n")
             .unwrap();
         let mut acc = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + crate::testscale::dur_secs(3 as u64);
         while Instant::now() < deadline {
-            match got.recv_timeout(Duration::from_secs(2)) {
+            match got.recv_timeout(crate::testscale::dur_secs(2 as u64)) {
                 Ok(chunk) => {
                     acc.extend_from_slice(&chunk);
                     if acc.windows(7).any(|w| w == b"z.test/") {
@@ -5869,7 +5910,9 @@ mod tests {
         assert!(String::from_utf8_lossy(&rep).contains("XYZ bogus"));
         c.write_all(b"GET http://w.test/w HTTP/1.1\r\nHost: w.test\r\n\r\n")
             .unwrap();
-        let acc = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        let acc = got
+            .recv_timeout(crate::testscale::dur_secs(2 as u64))
+            .unwrap();
         let needle = b"w.test/w";
         assert!(
             acc.windows(needle.len()).any(|w| w == needle),
@@ -5909,7 +5952,9 @@ mod tests {
         // a request-shaped blob still forwards raw, no consult, no dial
         c.write_all(b"GET http://z.test/z HTTP/1.1\r\nHost: z.test\r\n\r\n")
             .unwrap();
-        let acc = got.recv_timeout(Duration::from_secs(2)).unwrap();
+        let acc = got
+            .recv_timeout(crate::testscale::dur_secs(2 as u64))
+            .unwrap();
         let needle = b"z.test/z";
         assert!(
             acc.windows(needle.len()).any(|w| w == needle),
@@ -5946,12 +5991,13 @@ mod tests {
         let h = thread::spawn(move || {
             handle(s, Arc::new(Refuse), Mode::Http, Some(consult), None, None)
         });
-        c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        c.set_read_timeout(Some(crate::testscale::dur_secs(15 as u64)))
+            .unwrap();
         // a generous read: loopback on this host has been seen holding a
         // write's tail segment for seconds
         fn read_for(c: &mut TcpStream, needle: &[u8], secs: u64) -> Vec<u8> {
             let mut acc = Vec::new();
-            let deadline = Instant::now() + Duration::from_secs(secs);
+            let deadline = Instant::now() + crate::testscale::dur_secs(secs as u64);
             while Instant::now() < deadline && !acc.windows(needle.len()).any(|w| w == needle) {
                 let mut b = [0u8; 2048];
                 match c.read(&mut b) {
@@ -5991,9 +6037,9 @@ mod tests {
             String::from_utf8_lossy(&rep)
         );
         let mut acc = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + crate::testscale::dur_secs(3 as u64);
         while Instant::now() < deadline {
-            match got.recv_timeout(Duration::from_secs(2)) {
+            match got.recv_timeout(crate::testscale::dur_secs(2 as u64)) {
                 Ok(chunk) => {
                     acc.extend_from_slice(&chunk);
                     if acc.windows(9).any(|w| w == b"q.test/c") {
@@ -6148,8 +6194,9 @@ mod tests {
         c.write_all(b"CONNECT bad.example:443 HTTP/1.1\r\nHost: bad.example:443\r\n\r\n")
             .unwrap();
         let mut rep = Vec::new();
-        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        c.set_read_timeout(Some(crate::testscale::dur_secs(3 as u64)))
+            .unwrap();
+        let deadline = Instant::now() + crate::testscale::dur_secs(3 as u64);
         while !rep.windows(4).any(|w| w == b"\r\n\r\n") {
             let mut b = [0u8; 512];
             match c.read(&mut b) {
@@ -6181,7 +6228,7 @@ mod tests {
         c.write_all(b"GET http://drop.example/x HTTP/1.1\r\nHost: drop.example\r\n\r\n")
             .unwrap();
         c.write_all(b"more bytes for the sink").unwrap();
-        c.set_read_timeout(Some(Duration::from_millis(300)))
+        c.set_read_timeout(Some(crate::testscale::dur_ms(300 as u64)))
             .unwrap();
         let mut b = [0u8; 64];
         let err = c.read(&mut b).unwrap_err();
@@ -6374,7 +6421,8 @@ mod tests {
         let origin_addr = ol.local_addr().unwrap();
         let origin_thread = thread::spawn(move || {
             let (mut s, _) = ol.accept().unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            s.set_read_timeout(Some(crate::testscale::dur_secs(10 as u64)))
+                .unwrap();
             let mut got = Vec::new();
             let mut b = [0u8; 8192];
             loop {
@@ -6725,7 +6773,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let Ok((mut s, _)) = l.accept() else { return };
-            let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
+            let _ = s.set_read_timeout(Some(crate::testscale::dur_secs(8 as u64)));
             let mut buf = Vec::new();
             let mut b = [0u8; 4096];
             let mut done = 0;
@@ -6798,7 +6846,7 @@ mod tests {
         let s = String::from_utf8_lossy(&rep);
         assert!(!s.contains("X-RW"), "unmatched url stays raw: {s}");
         assert!(s.contains("res-1"), "{s}");
-        let _ = got.recv_timeout(Duration::from_secs(2));
+        let _ = got.recv_timeout(crate::testscale::dur_secs(2 as u64));
         drop(c);
         h.join().unwrap().unwrap();
     }
@@ -6937,7 +6985,8 @@ mod tests {
                 std::sync::Arc::new(RespArmCell::new()),
             );
             let mut b = [0u8; 4];
-            app.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            app.set_read_timeout(Some(crate::testscale::dur_secs(2 as u64)))
+                .unwrap();
             match app.read(&mut b) {
                 Ok(0) => {}
                 other => panic!("same-epoch remote EOF did not FIN the client: {other:?}"),
@@ -6966,7 +7015,7 @@ mod tests {
             epoch.fetch_add(1, Ordering::Relaxed);
             drop(remote_peer);
             std::thread::sleep(Duration::from_millis(100));
-            app.set_read_timeout(Some(Duration::from_millis(300)))
+            app.set_read_timeout(Some(crate::testscale::dur_ms(300 as u64)))
                 .unwrap();
             let mut b = [0u8; 4];
             match app.read(&mut b) {

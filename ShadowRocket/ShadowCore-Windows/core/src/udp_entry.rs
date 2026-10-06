@@ -1225,7 +1225,6 @@ mod tests {
     use super::*;
     use std::net::{Ipv6Addr, UdpSocket};
     use std::thread;
-    use std::time::Duration;
 
     /// A datagram from a client to `dst:port` carrying `payload`.
     fn from_client(dst: Ipv4Addr, port: u16, payload: &[u8]) -> Vec<u8> {
@@ -1362,7 +1361,7 @@ mod tests {
         let at = sock.local_addr().expect("addr");
         let handle = thread::spawn(move || {
             let mut buf = [0u8; 1024];
-            sock.set_read_timeout(Some(Duration::from_secs(5)))
+            sock.set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
                 .expect("timeout");
             if let Ok((n, from)) = sock.recv_from(&mut buf) {
                 let q = &buf[..n];
@@ -2679,7 +2678,7 @@ mod tests {
     fn an_unset_cap_reaps_the_fresh_socket_after_its_write() {
         let echo = UdpSocket::bind("127.0.0.1:0").expect("bind");
         crate::poller::udp_no_connreset(&echo);
-        echo.set_read_timeout(Some(Duration::from_secs(5)))
+        echo.set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
             .expect("timeout");
         let at = echo.local_addr().expect("addr");
         let mut e = Entry::new(FakeIp::default_range().expect("default"), 53, None);

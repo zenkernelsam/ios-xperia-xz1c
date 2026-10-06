@@ -132,6 +132,41 @@ mod alloc_count {
     }
 }
 
+/// Test-only wait scaling: every harness "wait for the stub/peer" deadline
+/// is sized for an idle machine. Under the 70% CPU gate the suite runs 14
+/// test threads at BelowNormal, so a stub thread can be starved for
+/// seconds — waits then time out even though nothing is wrong.
+/// `SHADOWCORE_TEST_SCALE` (set by `scripts/gate70.ps1`, default 1.0)
+/// multiplies every wait bound; sleeps and protocol durations stay exact.
+#[cfg(test)]
+pub(crate) mod testscale {
+    use std::sync::OnceLock;
+    use std::time::Duration;
+
+    fn factor() -> f64 {
+        static F: OnceLock<f64> = OnceLock::new();
+        *F.get_or_init(|| {
+            std::env::var("SHADOWCORE_TEST_SCALE")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|f| f.is_finite() && *f > 0.0)
+                .unwrap_or(1.0)
+        })
+    }
+
+    pub(crate) fn dur_ms(ms: u64) -> Duration {
+        Duration::from_secs_f64(ms as f64 * factor() / 1000.0)
+    }
+
+    pub(crate) fn dur_secs(secs: u64) -> Duration {
+        Duration::from_secs_f64(secs as f64 * factor())
+    }
+
+    pub(crate) fn scaled(d: Duration) -> Duration {
+        Duration::from_secs_f64(d.as_secs_f64() * factor())
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut cfg_path = String::new();

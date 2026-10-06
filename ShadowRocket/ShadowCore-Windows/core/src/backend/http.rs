@@ -658,7 +658,7 @@ mod interop {
         let mut s = backend.dial(&format!("{thost}:{tport}")).expect("dial");
         s.write_all(b"GET / HTTP/1.0\r\nHost: x\r\n\r\n")
             .expect("request");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         let mut got = Vec::new();
         let mut buf = [0u8; 4096];
         loop {

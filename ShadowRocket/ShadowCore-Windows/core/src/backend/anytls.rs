@@ -1179,7 +1179,7 @@ mod tests {
         conn.flush().expect("flush");
 
         conn.set_nonblocking(true).expect("nonblocking");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         let mut got = Vec::with_capacity(64);
         let mut buf = [0u8; 1024];
         loop {
@@ -1244,7 +1244,7 @@ mod tests {
 
         const MSG: &[u8] = b"SHADOWCORE-ANYTLS-UOT";
         chan.send(MSG).expect("send the datagram");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         let mut buf = [0u8; 2048];
         loop {
             match chan.recv(&mut buf) {

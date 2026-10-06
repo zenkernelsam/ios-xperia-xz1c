@@ -1761,7 +1761,7 @@ mod tests {
         let mut dev = WgDevice::new(&cfg).unwrap();
         // The constructor's force_handshake already sent an initiation.
         catcher
-            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .set_read_timeout(Some(crate::testscale::dur_secs(3 as u64)))
             .unwrap();
         let mut buf = [0u8; 2048];
         let _n = catcher.recv(&mut buf).expect("initiation arrives");
@@ -1890,7 +1890,7 @@ mod tests {
     }
 
     fn read_to_marker(conn: &mut dyn Stream, marker: &[u8]) -> Vec<u8> {
-        let deadline = StdInstant::now() + Duration::from_secs(20);
+        let deadline = StdInstant::now() + crate::testscale::dur_secs(20 as u64);
         let mut got = Vec::with_capacity(64);
         let mut buf = [0u8; 4096];
         loop {
@@ -1950,7 +1950,7 @@ mod tests {
             .expect("dial_udp");
         const MSG: &[u8] = b"SHADOWCORE-WG-DGRAM";
         chan.send(MSG).expect("send the datagram");
-        let deadline = StdInstant::now() + Duration::from_secs(20);
+        let deadline = StdInstant::now() + crate::testscale::dur_secs(20 as u64);
         let mut buf = [0u8; 2048];
         loop {
             match chan.recv(&mut buf) {

@@ -3593,7 +3593,7 @@ mod tests {
     fn chained_native_udp_onion_wraps_inner_first() {
         let b_udp = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
         b_udp
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
             .unwrap();
         let b_port = b_udp.local_addr().unwrap().port();
         let mut a = srv("Shadowsocks");
@@ -3857,7 +3857,6 @@ pub(crate) mod chain_tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::time::Duration;
 
     pub(crate) fn node(kind: &str, port: u16) -> Server {
         Server {
@@ -3876,7 +3875,8 @@ pub(crate) mod chain_tests {
         let port = l.local_addr().unwrap().port();
         let h = std::thread::spawn(move || {
             let (mut c, _) = l.accept().unwrap();
-            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            c.set_read_timeout(Some(crate::testscale::dur_secs(10 as u64)))
+                .unwrap();
             let mut g = [0u8; 2];
             c.read_exact(&mut g).unwrap();
             assert_eq!(g[0], 5, "socks version");
@@ -3919,8 +3919,16 @@ pub(crate) mod chain_tests {
             let mut t2 = target.try_clone().unwrap();
             let up = std::thread::spawn(move || {
                 let _ = std::io::copy(&mut c2, &mut t2);
+                // Half-close propagation: without this the target never
+                // learns the client hung up and a drain-until-EOF peer
+                // waits on a wire that is silently open forever.
+                let _ = t2.shutdown(std::net::Shutdown::Write);
             });
             let _ = std::io::copy(&mut target, &mut c);
+            // Target half done — releasing the reader thread too: a pooled
+            // client may return its socket to the pool instead of closing,
+            // so `up`'s copy would otherwise sit in a read until timeout.
+            let _ = c.shutdown(std::net::Shutdown::Both);
             let _ = up.join();
             (host, port)
         });
@@ -3933,7 +3941,8 @@ pub(crate) mod chain_tests {
         let port = l.local_addr().unwrap().port();
         let h = std::thread::spawn(move || {
             let (mut c, _) = l.accept().unwrap();
-            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            c.set_read_timeout(Some(crate::testscale::dur_secs(10 as u64)))
+                .unwrap();
             let mut b = [0u8; 64];
             while let Ok(n) = c.read(&mut b) {
                 if n == 0 || c.write_all(&b[..n]).is_err() {
@@ -4055,7 +4064,8 @@ pub(crate) mod chain_tests {
         let port = l.local_addr().unwrap().port();
         let accept = std::thread::spawn(move || {
             let (mut c, _) = l.accept().unwrap();
-            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            c.set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
+                .unwrap();
             let mut first = [0u8; 1];
             c.read_exact(&mut first).unwrap();
             first[0]
@@ -4489,7 +4499,8 @@ pub(crate) mod chain_tests {
             let port = l.local_addr().unwrap().port();
             let seen = std::thread::spawn(move || {
                 let (mut c, _) = l.accept().unwrap();
-                c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                c.set_read_timeout(Some(crate::testscale::dur_secs(10 as u64)))
+                    .unwrap();
                 let mut b = [0u8; 3];
                 c.read_exact(&mut b).unwrap();
                 b

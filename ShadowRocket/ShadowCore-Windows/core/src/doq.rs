@@ -1244,7 +1244,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             None,
         );
         sock.set_nonblocking(true).unwrap();
-        sock.set_read_timeout(Some(Duration::from_millis(10)))
+        sock.set_read_timeout(Some(crate::testscale::dur_ms(10 as u64)))
             .unwrap();
         let local = sock.local_addr().unwrap().ip();
         let mut conn: Option<(quinn_proto::ConnectionHandle, Connection)> = None;
@@ -1256,7 +1256,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut post_wait: HashSet<StreamId> = HashSet::new();
         let mut dec = h3::qpack::Decoder::new();
         let mut h3_ctrl_written = false;
-        let deadline = Instant::now() + Duration::from_secs(90);
+        let deadline = Instant::now() + crate::testscale::dur_secs(90 as u64);
         while Instant::now() < deadline {
             let now = Instant::now();
             match sock.recv_from(&mut rx) {
@@ -1529,9 +1529,9 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     }
 
     pub(crate) fn wait_msg(rx: &mpsc::Receiver<SrvMsg>, dur: Duration) -> SrvMsg {
-        let deadline = Instant::now() + dur;
+        let deadline = Instant::now() + crate::testscale::scaled(dur);
         loop {
-            match rx.recv_timeout(Duration::from_millis(100)) {
+            match rx.recv_timeout(crate::testscale::dur_ms(100 as u64)) {
                 Ok(m) => return m,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     assert!(Instant::now() < deadline, "timed out waiting for peer msg");
@@ -1628,7 +1628,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         assert_eq!(&resp[..2], &[0xCA, 0xFE]);
         assert_eq!(&resp[2..4], &[0x81, 0x80]);
         // The peer decoded our GET headers.
-        let deadline = Instant::now() + Duration::from_secs(6);
+        let deadline = Instant::now() + crate::testscale::dur_secs(6 as u64);
         let mut got = false;
         while Instant::now() < deadline && !got {
             if let SrvMsg::Headers(_, f) = wait_msg(&rx, Duration::from_secs(3)) {
@@ -1683,7 +1683,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut s = Socket::connect(&server, remote, None, Duration::from_secs(10)).unwrap();
         let resp = s.query(&query_msg(0xF00D), Duration::from_secs(8)).unwrap();
         assert_eq!(&resp[..2], &[0xF0, 0x0D]);
-        let deadline = Instant::now() + Duration::from_secs(6);
+        let deadline = Instant::now() + crate::testscale::dur_secs(6 as u64);
         let (mut got_h, mut got_d) = (false, false);
         while Instant::now() < deadline && !(got_h && got_d) {
             match wait_msg(&rx, Duration::from_secs(3)) {

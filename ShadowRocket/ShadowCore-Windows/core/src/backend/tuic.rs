@@ -1281,7 +1281,7 @@ mod tests {
             .expect("write");
         conn.flush().expect("flush");
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(15 as u64);
         let mut got = Vec::with_capacity(64);
         let mut buf = [0u8; 4096];
         loop {
@@ -1327,7 +1327,7 @@ mod tests {
 
         const MSG: &[u8] = b"SHADOWCORE-TUIC-DGRAM";
         chan.send(MSG).expect("send the datagram");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(15 as u64);
         let mut buf = [0u8; 2048];
         loop {
             match chan.recv(&mut buf) {
@@ -1364,7 +1364,7 @@ mod tests {
 
         const MSG: &[u8] = b"SHADOWCORE-TUIC-STREAM";
         chan.send(MSG).expect("send the datagram");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(15 as u64);
         let mut buf = [0u8; 2048];
         loop {
             match chan.recv(&mut buf) {
@@ -1452,7 +1452,7 @@ mod tests {
         let mut rx = vec![0u8; 65536];
         let mut out = Vec::with_capacity(16384);
         let mut tx = Vec::with_capacity(16384);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::testscale::dur_secs(10 as u64);
         while Instant::now() < deadline {
             let now = Instant::now();
             match sock.recv_from(&mut rx) {
@@ -1580,7 +1580,7 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(200));
         wr.kill().expect("kill");
-        match rx_ev.recv_timeout(Duration::from_secs(5)) {
+        match rx_ev.recv_timeout(crate::testscale::dur_secs(5 as u64)) {
             Ok(_code) => {}
             Err(e) => panic!("tuic peer never saw the reset: {e}"),
         }

@@ -1852,10 +1852,10 @@ mod tests {
         assert!(!sess.is_full());
         // shutdown_write → an empty DATA+END_STREAM leaves this session.
         m1.shutdown_write().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + crate::testscale::dur_secs(3 as u64);
         let mut saw_end = false;
         while Instant::now() < deadline && !saw_end {
-            if let Ok((t, _, p)) = rx.recv_timeout(Duration::from_millis(500)) {
+            if let Ok((t, _, p)) = rx.recv_timeout(crate::testscale::dur_ms(500 as u64)) {
                 if t == h2::DATA && p.is_empty() {
                     saw_end = true;
                 }
@@ -1864,7 +1864,7 @@ mod tests {
         assert!(saw_end, "END_STREAM never left the session");
         // The peer mirrored END_STREAM — m1 drains to EOF, m2 unaffected.
         let mut z = [0u8; 1];
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + crate::testscale::dur_secs(3 as u64);
         loop {
             match m1.read(&mut z) {
                 Ok(0) => break,
@@ -1890,7 +1890,7 @@ mod tests {
         // The peer's DATA echo arrives wrapped identically, but the 404
         // ends the member at the status check before payload matters.
         let mut buf = [0u8; 8];
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + crate::testscale::dur_secs(3 as u64);
         loop {
             match m.read(&mut buf) {
                 Ok(0) => break, // ended — correct
@@ -1915,7 +1915,7 @@ mod tests {
         let mut m = sess.open().unwrap();
         m.write_all(b"x").unwrap();
         let mut buf = [0u8; 8];
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + crate::testscale::dur_secs(3 as u64);
         loop {
             match m.read(&mut buf) {
                 Ok(0) => break,

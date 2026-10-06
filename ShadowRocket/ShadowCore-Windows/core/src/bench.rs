@@ -1188,7 +1188,7 @@ handles_delta,worker_exit,cleanup,status,reason,head,fingerprint,suite,stamp";
     /// running would contaminate the next suite's ports and CPU numbers.
     fn peer_exit(tag: &str, child: &mut std::process::Child) {
         let _ = child.kill();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::testscale::dur_secs(10 as u64);
         let st = loop {
             match child.try_wait() {
                 Ok(Some(s)) => break format!("exit:{}", s.code().unwrap_or(-1)),

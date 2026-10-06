@@ -410,13 +410,13 @@ mod tests {
         }
         // Observe the fire rather than bounding it — a starved timer thread
         // may be slow, but a missing fire is a real failure.
-        rx.recv_timeout(Duration::from_secs(10))
+        rx.recv_timeout(crate::testscale::dur_secs(10 as u64))
             .expect("the timer never fired");
         // The burst must collapse: any fires beyond the observed one would
         // arrive within a short drain window.
         let n = fires.load(Ordering::Relaxed);
         assert!(n >= 1);
-        while rx.recv_timeout(Duration::from_millis(50)).is_ok() {}
+        while rx.recv_timeout(crate::testscale::dur_ms(50 as u64)).is_ok() {}
         let n = fires.load(Ordering::Relaxed);
         assert!(
             n <= 3,
@@ -434,11 +434,11 @@ mod tests {
             let _ = tx.send(());
         });
         timer.schedule();
-        rx.recv_timeout(Duration::from_secs(10))
+        rx.recv_timeout(crate::testscale::dur_secs(10 as u64))
             .expect("first fire");
         assert_eq!(fires.load(Ordering::Relaxed), 1);
         timer.schedule();
-        rx.recv_timeout(Duration::from_secs(10))
+        rx.recv_timeout(crate::testscale::dur_secs(10 as u64))
             .expect("rearm fire");
         assert_eq!(fires.load(Ordering::Relaxed), 2);
     }
@@ -474,7 +474,7 @@ mod tests {
         assert_eq!(actor.kicks(), 10_000);
         // Wait for the first poll — a starved actor can be slow, but a
         // never-firing actor is a real failure.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::testscale::dur_secs(10 as u64);
         while actor.polls() == 0 && Instant::now() < deadline {
             thread::yield_now();
         }

@@ -789,7 +789,7 @@ mod interop {
     /// the read — the assertions on the received bytes still prove the
     /// transfer was complete and uncorrupted.
     fn read_to_eof<S: Read>(mut s: S) -> Vec<u8> {
-        let deadline = Instant::now() + Duration::from_secs(120);
+        let deadline = Instant::now() + crate::testscale::dur_secs(120 as u64);
         let mut got = Vec::new();
         let mut buf = [0u8; 65536];
         loop {
@@ -937,7 +937,7 @@ mod interop {
                 .dial_udp(host, port.parse().expect("port"), 1, false)
                 .expect("dial_udp through tunnel");
             d.send(marker).expect("send datagram");
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + crate::testscale::dur_secs(15 as u64);
             let mut buf = [0u8; 2048];
             while Instant::now() < deadline {
                 match d.recv(&mut buf) {
@@ -983,7 +983,7 @@ mod interop {
                     .and_then(|_| s.flush())
                     .expect("write on wrong-key stream");
                 let mut buf = [0u8; 64];
-                let deadline = Instant::now() + Duration::from_secs(30);
+                let deadline = Instant::now() + crate::testscale::dur_secs(30 as u64);
                 loop {
                     match s.read(&mut buf) {
                         Ok(0) => break, // clean EOF: peer dropped us
@@ -1019,7 +1019,7 @@ mod interop {
         )
         .expect("write");
         s.flush().expect("flush");
-        let deadline = Instant::now() + Duration::from_secs(300);
+        let deadline = Instant::now() + crate::testscale::dur_secs(300 as u64);
         let mut got = Vec::with_capacity(n + 4096);
         let mut ttfb = None;
         let mut buf = [0u8; 65536];

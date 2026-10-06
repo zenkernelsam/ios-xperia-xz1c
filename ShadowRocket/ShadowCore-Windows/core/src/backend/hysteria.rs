@@ -1910,7 +1910,7 @@ mod tests {
             .unwrap();
         let mut resp = Vec::new();
         let mut tmp = [0u8; 4096];
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + crate::testscale::dur_secs(15 as u64);
         loop {
             match conn.read(&mut tmp) {
                 Ok(0) => break,
@@ -1970,7 +1970,7 @@ mod tests {
             .unwrap();
         let mut resp = Vec::new();
         let mut tmp = [0u8; 4096];
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + crate::testscale::dur_secs(15 as u64);
         loop {
             match conn.read(&mut tmp) {
                 Ok(0) => break,
@@ -2010,7 +2010,7 @@ mod tests {
             .expect("dial_udp");
         udp.send(b"hy1-echo-payload").unwrap();
         let mut buf = [0u8; 2048];
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + crate::testscale::dur_secs(15 as u64);
         loop {
             match udp.recv(&mut buf) {
                 Ok(n) => {
@@ -2064,8 +2064,8 @@ mod tests {
         // the leg resends the payload on a timer (as a real app would).
         udp.send(b"hy2-echo-payload").unwrap();
         let mut buf = [0u8; 2048];
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let mut resend = Instant::now() + Duration::from_millis(600);
+        let deadline = Instant::now() + crate::testscale::dur_secs(15 as u64);
+        let mut resend = Instant::now() + crate::testscale::dur_ms(600 as u64);
         loop {
             match udp.recv(&mut buf) {
                 Ok(n) => {
@@ -2078,7 +2078,7 @@ mod tests {
                     }
                     if Instant::now() > resend {
                         udp.send(b"hy2-echo-payload").unwrap();
-                        resend = Instant::now() + Duration::from_millis(600);
+                        resend = Instant::now() + crate::testscale::dur_ms(600 as u64);
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -2333,7 +2333,7 @@ mod tests {
         let mut rx = vec![0u8; 65536];
         let mut out = Vec::with_capacity(16384);
         let mut tx = Vec::with_capacity(16384);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::testscale::dur_secs(10 as u64);
         while Instant::now() < deadline {
             let now = Instant::now();
             match sock.recv_from(&mut rx) {
@@ -2474,7 +2474,7 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(200));
         wr.kill().expect("kill");
-        match rx_ev.recv_timeout(Duration::from_secs(5)) {
+        match rx_ev.recv_timeout(crate::testscale::dur_secs(5 as u64)) {
             Ok(_code) => {}
             Err(e) => panic!("hy2 peer never saw the reset: {e}"),
         }

@@ -11,6 +11,11 @@ $self.PriorityClass = 'BelowNormal'
 $self.ProcessorAffinity = [IntPtr]0x3FFF
 Write-Output ("GATE_AFFINITY=0x{0:X} cores=14/20 priority=BelowNormal jobs=14" -f $self.ProcessorAffinity.ToInt64())
 $env:CARGO_BUILD_JOBS = '14'
+# The suite's wait deadlines are sized for an idle machine; 14 test
+# threads at BelowNormal can starve a stub for seconds. Scale every
+# test-side wait bound (crate::testscale) so scheduling latency cannot
+# turn into a false failure. Protocol durations and sleeps stay exact.
+if (-not $env:SHADOWCORE_TEST_SCALE) { $env:SHADOWCORE_TEST_SCALE = '4' }
 $dd = [Array]::IndexOf($CargoArgs, '--')
 if ($CargoArgs[0] -eq 'test') {
     if ($dd -ge 0) {

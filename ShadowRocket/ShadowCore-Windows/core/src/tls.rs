@@ -1232,13 +1232,13 @@ mod tests {
     #[test]
     fn shutdown_write_queues_close_notify_once_and_fins_after_the_drain() {
         use std::net::TcpListener;
-        use std::time::Duration;
 
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         let tcp = TcpStream::connect(addr).unwrap();
         let (mut peer, _) = l.accept().unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        peer.set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
+            .unwrap();
 
         let config = ClientConfig::builder()
             .dangerous()

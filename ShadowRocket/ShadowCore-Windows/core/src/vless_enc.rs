@@ -2019,7 +2019,7 @@ mod interop_tests {
         let flight = build_client_flight(&ctx, aes_hw, true).unwrap();
         let mut tcp = TcpStream::connect(&addr).expect("connect");
         tcp.write_all(&flight.bytes).expect("send flight");
-        tcp.set_read_timeout(Some(std::time::Duration::from_secs(15)))
+        tcp.set_read_timeout(Some(crate::testscale::dur_secs(15 as u64)))
             .unwrap();
 
         // The server flight is self-delimiting — feed the consumer until
@@ -2170,7 +2170,7 @@ mod interop_tests {
         assert!(flight.early_aead.is_none(), "uncached ctx is 1-RTT");
         let mut tcp = TcpStream::connect(&addr).expect("connect 1");
         tcp.write_all(&flight.bytes).unwrap();
-        tcp.set_read_timeout(Some(std::time::Duration::from_secs(15)))
+        tcp.set_read_timeout(Some(crate::testscale::dur_secs(15 as u64)))
             .unwrap();
         let mut buf = Vec::new();
         let hs = loop {
@@ -2200,7 +2200,7 @@ mod interop_tests {
         );
         let mut tcp = TcpStream::connect(&addr).expect("connect 2");
         tcp.write_all(&flight2.bytes).unwrap();
-        tcp.set_read_timeout(Some(std::time::Duration::from_secs(15)))
+        tcp.set_read_timeout(Some(crate::testscale::dur_secs(15 as u64)))
             .unwrap();
         let mut sess = EncSession::from_0rtt_flight(flight2, &ctx, aes_hw).unwrap();
 

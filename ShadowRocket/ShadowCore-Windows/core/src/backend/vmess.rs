@@ -2984,7 +2984,7 @@ mod tests {
         // A peer that accepts the request and then stalls must fail the test,
         // not park it: non-blocking reads plus an outer deadline.
         conn.set_nonblocking(true).expect("nonblocking");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         let mut got = Vec::new();
         let mut buf = [0u8; 4096];
         loop {
@@ -3396,7 +3396,7 @@ mod tests {
 
         for (label, conn) in [("a", &mut a), ("b", &mut b)] {
             conn.set_nonblocking(true).expect("nonblocking");
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
             let mut got = Vec::new();
             let mut buf = [0u8; 4096];
             loop {
@@ -3501,7 +3501,7 @@ mod tests {
         c1.set_nonblocking(true).expect("nonblocking 1");
         c2.set_nonblocking(true).expect("nonblocking 2");
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         let mut got = [Vec::new(), Vec::new()];
         let mut buf = [0u8; 4096];
         loop {
@@ -3554,7 +3554,7 @@ mod tests {
             .expect("dial_udp");
         chan.send(b"mux-udp-probe").expect("send");
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         let mut buf = [0u8; 2048];
         loop {
             match chan.recv(&mut buf) {
@@ -3601,7 +3601,7 @@ mod tests {
         const MSG: &[u8] = b"SHADOWCORE-UDP-ECHO";
         chan.send(MSG).expect("send the datagram");
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         let mut buf = [0u8; 2048];
         loop {
             match chan.recv(&mut buf) {
@@ -3648,7 +3648,7 @@ mod tests {
         const MSG: &[u8] = b"SHADOWCORE-VLESS-UOT";
         chan.send(MSG).expect("send the datagram");
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         let mut buf = [0u8; 2048];
         loop {
             match chan.recv(&mut buf) {

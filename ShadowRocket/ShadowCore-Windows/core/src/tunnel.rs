@@ -2655,7 +2655,7 @@ mod tests {
         );
 
         let mut received = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::testscale::dur_secs(10 as u64);
         while Instant::now() < deadline {
             tunnel.poll();
             host.poll();
@@ -2743,7 +2743,7 @@ mod tests {
         host.tcp(cli).send_slice(request.as_bytes()).unwrap();
 
         let mut received = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + crate::testscale::dur_secs(20 as u64);
         while Instant::now() < deadline {
             tunnel.poll();
             host.poll();
@@ -3115,7 +3115,7 @@ mod tests {
 
             const MARKER: &str = "SHADOWCORE_TUNNEL_SS_OK";
             let mut received = Vec::new();
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + crate::testscale::dur_secs(10 as u64);
             loop {
                 assert!(
                     Instant::now() < deadline,
@@ -3217,7 +3217,7 @@ mod tests {
         );
 
         let mut seen = [0usize; 2];
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + crate::testscale::dur_secs(30 as u64);
         while seen[0] == 0 || seen[1] == 0 {
             assert!(
                 Instant::now() < deadline,
@@ -3283,7 +3283,7 @@ mod tests {
             .unwrap();
 
         let mut got = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + crate::testscale::dur_secs(30 as u64);
         while got.len() < expected_len {
             assert!(
                 Instant::now() < deadline,
@@ -3491,7 +3491,7 @@ mod tests {
             .expect("send the request");
 
         let mut got = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + crate::testscale::dur_secs(30 as u64);
         while !got.ends_with(BODY.as_bytes()) {
             assert!(
                 Instant::now() < deadline,
@@ -3596,7 +3596,7 @@ mod tests {
         host.tcp(a).send_slice(b"hi").expect("send");
 
         let mut got = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + crate::testscale::dur_secs(30 as u64);
         while !got.ends_with(BODY.as_bytes()) {
             assert!(
                 Instant::now() < deadline,
@@ -3723,7 +3723,7 @@ mod tests {
         host: &mut Net<loopback::Endpoint>,
         ms: u64,
     ) {
-        let deadline = Instant::now() + Duration::from_millis(ms);
+        let deadline = Instant::now() + crate::testscale::dur_ms(ms as u64);
         while Instant::now() < deadline {
             tunnel.poll();
             host.poll();
@@ -3805,7 +3805,7 @@ mod tests {
         host.tcp(b)
             .send_slice(b"GET /p HTTP/1.1\r\nHost: other.test\r\n\r\n")
             .expect("send");
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + crate::testscale::dur_secs(15 as u64);
         while recorder.targets().is_empty() && Instant::now() < deadline {
             tunnel.poll();
             host.poll();
@@ -3900,7 +3900,7 @@ mod tests {
         ms: u64,
     ) -> Vec<u8> {
         let mut received = Vec::new();
-        let deadline = Instant::now() + Duration::from_millis(ms);
+        let deadline = Instant::now() + crate::testscale::dur_ms(ms as u64);
         while Instant::now() < deadline {
             tunnel.poll();
             host.poll();
@@ -4243,7 +4243,7 @@ mod tests {
         want: usize,
     ) -> Vec<u8> {
         let mut got = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + crate::testscale::dur_secs(30 as u64);
         loop {
             let responses = got
                 .windows(b"HTTP/1.1".len())
@@ -4654,7 +4654,7 @@ mod tests {
             .expect("send the request");
 
         let mut got = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::testscale::dur_secs(10 as u64);
         while !got.ends_with(b"SHADOWCORE_MAPPED") {
             assert!(
                 Instant::now() < deadline,

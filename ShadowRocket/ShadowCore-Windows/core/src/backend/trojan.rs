@@ -922,7 +922,7 @@ mod tests {
 
         const MSG: &[u8] = b"SHADOWCORE-TROJAN-UDP";
         chan.send(MSG).expect("send the datagram");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         let mut buf = [0u8; 2048];
         loop {
             match chan.recv(&mut buf) {
@@ -966,7 +966,7 @@ mod tests {
 
         const MSG: &[u8] = b"SHADOWCORE-TROJAN-UDP-TLS";
         chan.send(MSG).expect("send the datagram");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         let mut buf = [0u8; 2048];
         loop {
             match chan.recv(&mut buf) {

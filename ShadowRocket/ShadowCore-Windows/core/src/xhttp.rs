@@ -2692,7 +2692,8 @@ mod tests {
 
     /// Read until `\r\n\r\n` or timeout — returns head + any buffered tail.
     fn read_head(s: &mut TcpStream) -> Vec<u8> {
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
+            .unwrap();
         let mut buf = Vec::new();
         let mut tmp = [0u8; 4096];
         while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -2765,7 +2766,8 @@ mod tests {
             assert!(text.contains("Transfer-Encoding: chunked"), "{text}");
             // read one chunk: "4\r\nPING\r\n" — `read_head` may already have
             // swallowed it into `head`'s tail when head+chunk coalesce.
-            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            conn.set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
+                .unwrap();
             let split = head
                 .windows(4)
                 .position(|w| w == b"\r\n\r\n")
@@ -2846,7 +2848,7 @@ mod tests {
             assert!(String::from_utf8_lossy(&head).starts_with("POST "));
             conn.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
                 .unwrap();
-            conn.set_read_timeout(Some(Duration::from_secs(60)))
+            conn.set_read_timeout(Some(crate::testscale::dur_secs(60 as u64)))
                 .unwrap();
             let mut acc: Vec<u8> = Vec::new();
             let mut echoed = 0usize;

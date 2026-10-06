@@ -739,7 +739,8 @@ mod tests {
         std::thread::spawn(move || {
             let mut conn = b.accept().unwrap().0;
             let mut got = Vec::new();
-            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            conn.set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
+                .unwrap();
             let mut buf = [0u8; 4096];
             loop {
                 match conn.read(&mut buf) {
@@ -857,7 +858,7 @@ mod tests {
         let mut st = backend.dial("127.0.0.1:9").expect("dial");
         st.write_all(b"ping-payload").unwrap();
         st.set_nonblocking(true).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         let mut got = Vec::new();
         let mut buf = [0u8; 64];
         while std::time::Instant::now() < deadline && got.len() < 12 {
@@ -904,7 +905,7 @@ mod tests {
         let backend = new(&s).unwrap();
         let mut st = backend.dial("127.0.0.1:9").expect("dial");
         st.set_nonblocking(true).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(5 as u64);
         let mut buf = [0u8; 64];
         let got = loop {
             match st.read(&mut buf) {
@@ -981,7 +982,7 @@ mod tests {
             "magic authority: {fields:?}"
         );
         chan.send(b"udp!").expect("send");
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(5 as u64);
         let mut buf = [0u8; 64];
         loop {
             match chan.recv(&mut buf) {
@@ -1069,7 +1070,7 @@ mod tests {
             "{fields:?}"
         );
         chan.send(b"tt!!").expect("send");
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(5 as u64);
         let mut buf = [0u8; 64];
         loop {
             match chan.recv(&mut buf) {
@@ -1150,7 +1151,7 @@ mod tests {
         conn.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
             .expect("write");
         conn.set_nonblocking(true).expect("nonblocking");
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(10 as u64);
         let mut got = Vec::new();
         let mut buf = [0u8; 1024];
         while std::time::Instant::now() < deadline {
@@ -1199,7 +1200,7 @@ mod tests {
             .expect("dial_udp");
         const MSG: &[u8] = b"SHADOWCORE-HTTP2-UDP";
         chan.send(MSG).expect("send");
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(15 as u64);
         let mut buf = [0u8; 2048];
         loop {
             match chan.recv(&mut buf) {
@@ -1240,7 +1241,7 @@ mod tests {
             .expect("dial_udp");
         const MSG: &[u8] = b"SHADOWCORE-TT-UDP";
         chan.send(MSG).expect("send");
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + crate::testscale::dur_secs(15 as u64);
         let mut buf = [0u8; 2048];
         loop {
             match chan.recv(&mut buf) {
