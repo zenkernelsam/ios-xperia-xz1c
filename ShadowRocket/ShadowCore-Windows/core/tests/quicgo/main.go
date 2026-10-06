@@ -67,7 +67,7 @@ func die(format string, a ...any) {
 // roundTrip opens one bidirectional stream, writes msg, closes the write
 // side and verifies the echo comes back byte-identical.
 func roundTrip(conn *quic.Conn, msg string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	st, err := conn.OpenStreamSync(ctx)
 	if err != nil {
@@ -99,10 +99,25 @@ func clientTLS() *tls.Config {
 	}
 }
 
+// quic-go's default HandshakeIdleTimeout is 5s — under a saturated CI gate
+// the peer's echo server can be starved past that before its first Initial
+// answer lands, surfacing as "timeout: no recent network activity". Test
+// bounds should never bite before the gate's scaled waits do.
+func clientQuic(dgram bool) *quic.Config {
+	return &quic.Config{
+		HandshakeIdleTimeout:  60 * time.Second,
+		MaxIdleTimeout:        60 * time.Second,
+		KeepAlivePeriod:       5 * time.Second,
+		EnableDatagrams:       dgram,
+		Allow0RTT:             true,
+		DisablePathMTUDiscovery: true,
+	}
+}
+
 func runClient(addr, msg string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	conn, err := quic.DialAddr(ctx, addr, clientTLS(), nil)
+	conn, err := quic.DialAddr(ctx, addr, clientTLS(), clientQuic(false))
 	if err != nil {
 		die("dial: %v", err)
 	}
@@ -117,11 +132,11 @@ func runClient(addr, msg string) {
 // handshake must fail with a no_application_protocol alert. Success means
 // the server negotiated a protocol it should not have.
 func runClientBadALPN(addr string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	conf := clientTLS()
 	conf.NextProtos = []string{"bogus-alpn"}
-	conn, err := quic.DialAddr(ctx, addr, conf, nil)
+	conn, err := quic.DialAddr(ctx, addr, conf, clientQuic(false))
 	if err != nil {
 		fmt.Printf("REJECTED %v\n", err)
 		return
@@ -131,14 +146,14 @@ func runClientBadALPN(addr string) {
 }
 
 func runClient0RTT(addr, msg string, require bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	conf := clientTLS()
 	conf.ClientSessionCache = tls.NewLRUClientSessionCache(4)
 
 	// Connection 1: full handshake, echo round-trip proves the link; the
 	// session ticket the server pushes afterward lands in the cache.
-	c1, err := quic.DialAddr(ctx, addr, conf, nil)
+	c1, err := quic.DialAddr(ctx, addr, conf, clientQuic(false))
 	if err != nil {
 		die("dial-1: %v", err)
 	}
@@ -152,7 +167,7 @@ func runClient0RTT(addr, msg string, require bool) {
 
 	// Connection 2: DialAddrEarly + a stream write before
 	// HandshakeComplete — the bytes ride the first flight as 0-RTT.
-	c2, err := quic.DialAddrEarly(ctx, addr, conf, nil)
+	c2, err := quic.DialAddrEarly(ctx, addr, conf, clientQuic(false))
 	if err != nil {
 		die("dial-2: %v", err)
 	}
@@ -187,9 +202,9 @@ func runClient0RTT(addr, msg string, require bool) {
 // runClientDgram dials with EnableDatagrams, sends MSG as an RFC 9221
 // datagram, and verifies the echo datagram is byte-identical.
 func runClientDgram(addr, msg string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	conn, err := quic.DialAddr(ctx, addr, clientTLS(), &quic.Config{EnableDatagrams: true})
+	conn, err := quic.DialAddr(ctx, addr, clientTLS(), clientQuic(true))
 	if err != nil {
 		die("dial: %v", err)
 	}
