@@ -1,0 +1,14 @@
+name: scanner_core_engine
+description: "ScannerCore-Next native image-processing engine (C++ FFI port of the original ScannerCore pipeline)."
+version: 0.0.1
+publish_to: none
+
+environment:
+  sdk: '>=3.9.0 <4.0.0'  # 与 SchoolBox 一致的 Flutter-OH/官方双兼容约束
+
+dependencies:
+  ffi: ^2.1.4
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  test: ^1.28.0

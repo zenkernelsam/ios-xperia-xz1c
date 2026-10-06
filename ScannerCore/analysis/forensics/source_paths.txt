@@ -1,0 +1,402 @@
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/Assets/Asset.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/Assets/AssetLibrary.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/Assets/ImageAsset.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/Assets/PrecompAsset.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/DictionaryInitializable.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/Keyframes/KeyframeData.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/Keyframes/KeyframeGroup.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/LayerEffects/EffectValues/ColorEffectValue.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/LayerEffects/EffectValues/Vector1DEffectValue.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/LayerEffects/LayerEffect.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/LayerStyles/DropShadowStyle.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/LayerStyles/LayerStyle.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/Layers/ImageLayerModel.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/Layers/LayerModel.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/Layers/PreCompLayerModel.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/Layers/ShapeLayerModel.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/Layers/SolidLayerModel.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/Layers/TextLayerModel.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/Objects/DashPattern.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/Objects/Marker.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/Objects/Mask.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/ShapeItems/Ellipse.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/ShapeItems/Fill.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/ShapeItems/GradientFill.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/ShapeItems/GradientStroke.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/ShapeItems/Group.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/ShapeItems/Merge.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/ShapeItems/Rectangle.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/ShapeItems/Repeater.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/ShapeItems/RoundedCorners.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/ShapeItems/Shape.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/ShapeItems/ShapeItem.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/ShapeItems/Star.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/ShapeItems/Stroke.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/ShapeItems/Trim.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/Text/Font.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/Text/Glyph.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/Text/TextAnimator.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Model/Text/TextDocument.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Utility/Primitives/BezierPath.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Utility/Primitives/CGPointExtension.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Utility/Primitives/ColorExtension.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Private/Utility/Primitives/VectorsExtensions.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Public/Animation/LottieAnimation.swift
+/Users/jenkins/Library/Developer/Xcode/DerivedData/rScan-dzgjxmzvjkjbpjamkwndvfuflked/SourcePackages/checkouts/lottie-ios/Sources/Public/Animation/LottieAnimationHelpers.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Adapters/AppsflyerAdapter+Attribution.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Adapters/AppsflyerAdapter.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Adapters/BrazeTracker.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Adapters/RDGANAdapter.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Annotate/SPAnnotationData.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/AppDelegate+Services/Migration/SPMigrationHandler_v7_5.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/AppDelegate+Services/Migration/SPMigrationHandler_v7_5_7.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/AppDelegate+Services/Migration/SPMigrationHandler_v8_12_2.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/AppDelegate+Services/Migration/SPMigrationHandler_v8_21_1.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/AppDelegate+Services/SPAppleFileSystemSanityChecker.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/AppDelegate+Services/SPApplicationDelegate.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/AppDelegate+Services/SPDeepLinksHandler.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/AppDelegate+Services/WebDavServer.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/AppPassword/SPBiometricsAuthentication.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/AttributionDetailsService/AttributionDetailsService.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Capturing/Camera/SPCaptureController.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Capturing/Camera/SPCaptureSession.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Capturing/Camera/SPImageCaptureViewController.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Capturing/CameraHelpers/SPPhotoStabilizationIssuesWatchdog.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Capturing/CameraHelpers/SPPhotoStabilizationManager.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Categorization/RemoteCategorization/RemoteCategorizationService.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Categorization/Services/SPDocumentCategoryMapper.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Categorization/Services/SPImageCategorizationService.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Converter/SPConverter.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Document/OCR/SPDocumentPageOCRContent.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Document/SPDocument+OCRPreprocessing.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Document/SPDocument+Swift.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Document/SPDocument.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Document/SPDocumentManager+Swift.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Document/SPDocumentManager.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Document/SPDocumentNameValidator.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Document/SPDocumentPage+ReceiptRecord.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Document/SPDocumentPage.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Document/SPDocumentsFolder.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Document/SPMiniToProDocumentsMigration+Common.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Document/SPMiniToProDocumentsMigration+Pro.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Document/SPSunsetMiniWizardFlow+Pro.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Document/SPiCloudDocumentsStore.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentEditing/DECClipBoardHelper.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentEditing/DocumentEditingController+Swift.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentEditing/DocumentEditingController.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentEditing/DocumentUploader.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentEditing/LiveText/LiveTextImageView.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentEditing/SPDECDragAndDropHelper.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentEditing_scanner8/Eraser/SPEraserController.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentEditing_scanner8/Eraser/SPEraserImageProvider.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentEditing_scanner8/Eraser/SPEraserUndoRedoSession.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentEditing_scanner8/Eraser/SPEraserViewController.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentEditing_scanner8/PageEdit_scanner8/SPDocumentPageEditViewController.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentEditing_scanner8/PageEdit_scanner8/SPPageEditCropImageProvider.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentEditing_scanner8/TextMode_scanner8/SPTextModeOverlayViewController.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentOperations/SPCreateFolderViewController.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentSearch/ExternalSearch/DeleteSearchableIndexOperation.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentSearch/ExternalSearch/SPSpotlightIndexer.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentSearch/ExternalSearch/SearchableItemOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentSearch/InternalSearch/SPDocumentSearch.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentSearch/InternalSearch/SearchExecution/SPDocumentFullTextSearch.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/CloudKit/CloudKitAccountObserver.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/CloudKit/CloudKitClient.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/CloudKit/CloudKitUserDefaultsStatesStore.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/CloudKit/RecordZoneCoordinator.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/CloudKit/Subscription/CloudSubscriber.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/CloudKit/Subscription/CloudSubscriptionManager.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/CloudSyncOperationsScheduler.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/CombinedDocumentsStore.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/DocumentsStore.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/LocalDocumentsStore.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/Operations/CloudFetchOperation.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/Operations/CloudFetchProcessing.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/Operations/CloudResetLocalStoreOperation.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/Operations/CloudSyncOperation.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/Operations/Delete/CloudDeleteDocumentOperation.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/Operations/Delete/CloudDeleteFolderOperation.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/Operations/Download/CloudDownloadDocumentOperation.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/Operations/Download/CloudRestoreFolderOperation.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/Operations/LocalStorePurgeOperation.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/Operations/RestoreCloudBackgroundTasksOperation.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/Operations/Upload/CloudRestoredUploadDocumentOperation.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/Operations/Upload/CloudRestoredUploadFolderOperation.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/Operations/Upload/CloudUploadDocumentOperation.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/Operations/Upload/CloudUploadFolderOperation.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/StoreConsistencyChecker.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/UbiquitousDocumentsStoreProvider.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/DocumentsStore/UbiquitousToCloudKitDocumentsMigrator.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Expense Report/Editing/ReceiptEditing/SPExpenseReportEditReceiptViewController.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Expense Report/ExpenseReportExportSession.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Expense Report/ReceiptRecognitionAPI/ReceiptRecognitionAPIClient.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Expense Report/ReceiptRecognitionAPI/ReceiptRecognitionAPIRequestComposer.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Expense Report/SPExpenseReportFlow.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/ExtendedTrialCampaign/ExtendedTrialCampaign.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Fax/History/FaxHistoryDetailsViewController/SPFaxHistoryDetailsViewController.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Fax/History/Logic/ResendFax/SPSendFaxTask.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Fax/History/Logic/SPFaxHistoryItemsStore.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Fax/History/Logic/SPFaxNotificationsHandler.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Fax/History/Logic/SPFaxesRemoteObservingService.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Fax/History/Logic/SPMaliciousFaxUsersCleaner.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Fax/History/Logic/SentFaxes/FaxStatus/SPFaxStatusesCheckTask.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Fax/History/Logic/SentFaxes/SPSentFaxesService.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Fax/Send/SPFaxStuckPaymentsHandler.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Fax/Send/SPPamFaxProcessor.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Fax/Send/ViewControllers/CountrySelectorViewController/SPCountrySelectorViewController.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Fax/Send/ViewControllers/FaxConfirmationViewController/SPFaxConfirmationViewController.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Fax/Send/ViewControllers/FaxFormComposerViewController/SPFaxFormComposerViewController.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/HelpViewController.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/ImageInteraction/DocumentEditingService.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/ImageProcessingClasses/ImageDataSource/SPImageDataSource+ImageSaving.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/ImageProcessingClasses/ImageDataSource/SPImageDataSourceFactory.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/ImageProcessingClasses/ImageProcessing.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/ImageProcessingClasses/ProcessingOperations/DocumentPlanarizerOperation.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/ImageProcessingClasses/ProcessingOperations/SPDrawAnnotationStepOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/ImageProcessingClasses/ProcessingOperations/SPImageProcessingStepOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/ImageProcessingClasses/ProcessingOperations/SPQuadWrapStepOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/ImageProcessingClasses/ProcessingOperations/SPShadowRemovalStepOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/ImageProcessingClasses/SPImageProcessingController.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/ImportDocuments/ImportDocumentFromPDFOperation.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/ImportDocuments/ImportDocumentsCoordinator.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Intro/Steps/BuySubscription/SPIntroBuySubscriptionStep.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Logging/RD2SupportLog.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Logging/SPAppStateLogger.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Logging/SPSupportLogHelper.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/MainMenu/MainMenuViewController.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/MainMenu/SPFolderViewController/SPFolderViewController.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/NSFileManager+SPAdditions.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/NSString+documentPathAdditions.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Network/AutoUploader/Clients/SPEvernoteAutoUploadingClient.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Network/AutoUploader/Clients/SPEvernoteUploadingClient.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Network/AutoUploader/SPAutoUploaderController.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Network/AutoUploader/SPAutoUploaderManager.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Network/AutoUploader/SPAutoUploadingConfigurationStorage.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Network/Configurations/NTServerConfigurator.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Network/Configurations/NTServerConfiguratorBox.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Network/Configurations/SPEvernoteConfigurationController.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Network/Configurations/SPGoogleSignInConfiguratorViewController.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Network/Configurations/SPMetaServiceConfigurationController.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Network/SPOnlineServersStorage+Swift.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Network/SPOnlineServersStorageFilesystem.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Network/SPOnlineServersStorageKeychain.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Network/UploadOperations/SPEvernoteUploadOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Network/UploadOperations/SPOnlineServerUploadOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Notifications/SPNotificationsService.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/OCR/AppleVisionOCR/SPAppleVisionOCROperation.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/OCR/AppleVisionOCR/SPAppleVisionOperationBuilder.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/OCR/AppleVisionOCR/SPAppleVisionTextBuilder.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/OCR/GoogleVisionOCR/SPGoogleVisionOCROperation.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/OCR/GoogleVisionOCR/SPGoogleVisionOperationBuilder.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/OCR/OCRSettingsUI/SPOCRListDataSourceHandler.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/OCR/TesseractOCR/SPGetOCRLangPack.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/OCR/TesseractOCR/SPHOCRFormatParser.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/OCR/TesseractOCR/SPTesseractOCRService.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/OCR/TesseractOCR/SPTesseractWrapper.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/PDFGeneration/SPDocumentPDFGenerationDocumentSource.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/PDFGeneration/SPPDFGenerationOperation.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/PDFStore/SPCloudDriveDestination.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/PDFStore/SPDocumentDestinationLocalStorage.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/PDFStore/SPPDFStore.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/PDFStore/SPPDFStoreOperation.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/PDFStore/SPPDFStorePDFActuality.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Paywall/RevenueCat/SPRevCatPurchases.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Paywall/SPOfferCodeChecker.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Paywall/SPPaywall.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Paywall/SPProductStorePromotions.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Paywall/SPSimulatedPurchasesInfoStorage.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Paywall/SPUserDefaultsPurchasesInfoStorage.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/RecentlyDeleted/SPRecentlyDeletedManager.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/RecentlyDeleted/SPRecentlyDeletedRecoverPipeline.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/RecentlyDeleted/SPRecentlyDeletedStorage.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/RecentlyDeleted/SPRecentlyDeletedViewController.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/RecentlyDeleted/SPRecentlyDeletedViewDataSource.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/ReferraOffer/ReferralOfferFeatureController.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/RemindOnScan/ReminderConfigurator.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/RotationDetector/SPImageRotationDetector.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/SPCrashInvestigateLogger.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/SPENNotebooksListViewController.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/SPENTagsListViewController.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/SPEditingController.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/SPEvernoteSubmitViewController.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/SPImageSavingOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/SPLibraryStorage.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/SPMMapAlloc.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/SPMemoryExhaustionRiskCrashLogger.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/SPTemporaryStorageManager.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/ScannerFeatureIdentifierProvider.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Settings/Model/Settings.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/SettingsViewController+Helpers.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Sharing/Helpers/ChangeFileSizePipeline/Steps/SPShareFlowGenerateFileStep.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Sharing/Helpers/SPShareHelper.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Sharing/Helpers/ShareContainers/SPExtractedPDFPagesContainer.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Sharing/Helpers/ShareContainers/SPJPGDocumentContainer.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Sharing/Helpers/ShareContainers/SPTXTDocumentContainer.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Sharing/Share by Link Loop/ShareByLinkAPIClient.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Sharing/Share by Link Loop/ShareByLinkFlow.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Sharing/Share by Link Loop/ShareByLinkRequestComposer.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/StatisticsIntegrationCoordinator.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/StatisticsUserIdProvider.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/ThumbnailGeneration/SPFolderThumbnailsDrawing.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/ThumbnailGeneration/ThumbnailsGenerator/SPThumbnailsGenerator.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Tools/ConvertToImage/ToolsConvertToImageFlow.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Tools/ConvertToText/ToolsConvertToTextFlow.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Transitions/MainToDocumentAnimation/SPDocumentToMainInteractiveTransition.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/UIViewController+RDStatistics.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Widgets/WidgetsContentController.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/Widgets/WidgetsDeepLinksHandler.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/WorkFlow/Controllers/SPWorkflowAddStepViewController.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/WorkFlow/Model/SPWorkflowDeleteOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/WorkFlow/Model/SPWorkflowOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/WorkFlow/Model/SPWorkflowStorage.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/WorkFlow/SPWorkflowInteractionController.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/iCloudSync/Documents Hierarchy/SPICloudDocumentsHierarchy.swift
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/iCloudSync/Downloads/SPICloudFileDownloadsManager.m
+/Users/jenkins/home/workspace/ScannerPro Release/Classes/iCloudSync/SPICloudController.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDBoxOnlineClient/RDBoxOnlineClient/Operations/RSBoxNetFileCopyOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDBoxOnlineClient/RDBoxOnlineClient/Operations/RSBoxNetFileDeleteOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDBoxOnlineClient/RDBoxOnlineClient/Operations/RSBoxNetFileDownloadOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDBoxOnlineClient/RDBoxOnlineClient/Operations/RSBoxNetFileDownloadRequestOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDBoxOnlineClient/RDBoxOnlineClient/Operations/RSBoxNetFileInfoOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDBoxOnlineClient/RDBoxOnlineClient/Operations/RSBoxNetFileMoveOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDBoxOnlineClient/RDBoxOnlineClient/Operations/RSBoxNetFileSearchByNameAndContentOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDBoxOnlineClient/RDBoxOnlineClient/Operations/RSBoxNetFileShareOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDBoxOnlineClient/RDBoxOnlineClient/Operations/RSBoxNetFileThumbnailOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDBoxOnlineClient/RDBoxOnlineClient/Operations/RSBoxNetFileTransferOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDBoxOnlineClient/RDBoxOnlineClient/Operations/RSBoxNetFileUploadOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDBoxOnlineClient/RDBoxOnlineClient/Operations/RSBoxNetFileUploadRequestOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDBoxOnlineClient/RDBoxOnlineClient/Operations/RSBoxNetFolderCopyOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDBoxOnlineClient/RDBoxOnlineClient/Operations/RSBoxNetFolderCreateOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDBoxOnlineClient/RDBoxOnlineClient/Operations/RSBoxNetFolderDeleteOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDBoxOnlineClient/RDBoxOnlineClient/Operations/RSBoxNetFolderInfoOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDBoxOnlineClient/RDBoxOnlineClient/Operations/RSBoxNetFolderMoveOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDBoxOnlineClient/RDBoxOnlineClient/Operations/RSBoxNetOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDBoxOnlineClient/RDBoxOnlineClient/Operations/RSBoxNetRequestFolderContentOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDBoxOnlineClient/RDBoxOnlineClient/RSBoxNetOnlineClient.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDDatabase/RDDatabase/RDDatabase.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDDatabase/RDDatabase/RDDatabaseHandle.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDDatabase/RDDatabase/RDRow.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDDatabase/RDDatabase/RDStatement.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDDropboxOnlineClient/Classes/RSDropboxFilesSearchOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDDropboxOnlineClient/Classes/RSDropboxHelper.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDDropboxOnlineClient/Classes/RSDropboxListFolderOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDDropboxOnlineClient/Classes/RSDropboxOnlineClient.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDDropboxOnlineClient/Classes/RSDropboxUploadOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDDropboxOnlineClient/Classes/RSDropboxUploadRequestsOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDGoogleDriveOnlineClient/GoogleDriveOnlineClient/RSGoogleDriveBatchQueryOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDGoogleDriveOnlineClient/GoogleDriveOnlineClient/RSGoogleDriveEnumerateSharedFilesOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDGoogleDriveOnlineClient/GoogleDriveOnlineClient/RSGoogleDriveFileInfo.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDGoogleDriveOnlineClient/GoogleDriveOnlineClient/RSGoogleDriveOnlineClient.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDOneDriveOnlineClient/onedrive/RSOneDriveFilesSearchOperation.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDOneDriveOnlineClient/onedrive/RSOneDriveLargeFileUploader.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDOneDriveOnlineClient/onedrive/RSOneDriveLogger.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDOneDriveOnlineClient/onedrive/RSOneDriveOnlineClient.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDWebDAVOnlineClient/Classes/RD2WebDAVClientLsParser.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDWebDAVOnlineClient/Classes/RD2WebDAVSessionClient.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/RDWebDAVOnlineClient/RSDavOnlineClient/RSDavOnlineClient.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/Thirdparty/PLzmaSDK/src/../libplzma.h
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/Thirdparty/PLzmaSDK/src/plzma_base_callback.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/Thirdparty/PLzmaSDK/src/plzma_decoder_impl.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/Thirdparty/PLzmaSDK/src/plzma_extract_callback.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/Thirdparty/PLzmaSDK/src/plzma_file_utils.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/Thirdparty/PLzmaSDK/src/plzma_in_streams.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/Thirdparty/PLzmaSDK/src/plzma_mutex.h
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/Thirdparty/PLzmaSDK/src/plzma_open_callback.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/Thirdparty/PLzmaSDK/src/plzma_out_streams.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/Thirdparty/PLzmaSDK/src/plzma_raw_heap_memory.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/Thirdparty/PLzmaSDK/src/plzma_string.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/rdarchiver/RDArchiver/7Z, XZ, TAR/RDArchiverPLZMA.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/rdarchiver/RDArchiver/RAR/RDArchiveRAR.m
+/Users/jenkins/home/workspace/ScannerPro Release/Dependencies/rdarchiver/RDArchiver/ZIP/RDArchiveZIP.m
+/Users/jenkins/home/workspace/ScannerPro Release/Library/CocoaHTTPServer/Core/HTTPConnection.m
+/Users/jenkins/home/workspace/ScannerPro Release/Library/CocoaHTTPServer/Core/HTTPServer.m
+/Users/jenkins/home/workspace/ScannerPro Release/Library/CocoaHTTPServer/Core/Mime/MultipartFormDataParser.m
+/Users/jenkins/home/workspace/ScannerPro Release/Library/CocoaHTTPServer/Core/Mime/MultipartMessageHeader.m
+/Users/jenkins/home/workspace/ScannerPro Release/Library/CocoaHTTPServer/Core/Mime/MultipartMessageHeaderField.m
+/Users/jenkins/home/workspace/ScannerPro Release/Library/CocoaHTTPServer/Core/Responses/HTTPAsyncFileResponse.m
+/Users/jenkins/home/workspace/ScannerPro Release/Library/CocoaHTTPServer/Core/Responses/HTTPFileResponse.m
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/KissXML/KissXML/DDXMLElement.m
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/KissXML/KissXML/DDXMLNode.m
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/api/baseapi.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccmain/applybox.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccmain/control.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccmain/cube_control.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccmain/cube_reco_context.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccmain/equationdetect.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccmain/fixspace.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccmain/ltrresultiterator.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccmain/output.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccmain/pageiterator.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccmain/pagesegmain.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccmain/recogtraining.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccmain/reject.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccmain/resultiterator.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccmain/tessedit.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccmain/tesseract_cube_combiner.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccmain/tesseractclass.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccmain/tfacepp.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccstruct/blamer.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccstruct/blobbox.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccstruct/blobbox.h
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccstruct/coutln.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccstruct/dppoint.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccstruct/fontinfo.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccstruct/fontinfo.h
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccstruct/matrix.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccstruct/matrix.h
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccstruct/normalis.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccstruct/pageres.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccstruct/polyaprx.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccstruct/ratngs.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccstruct/ratngs.h
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccstruct/rejctmap.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccstruct/rejctmap.h
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccstruct/statistc.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccutil/ambigs.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccutil/genericvector.h
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccutil/globaloc.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccutil/serialis.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccutil/strngs.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccutil/tessdatamanager.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccutil/tessdatamanager.h
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccutil/unicharset.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/ccutil/unicharset.h
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/classify/adaptmatch.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/classify/blobclass.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/classify/clusttool.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/classify/intproto.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/classify/mfoutline.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/classify/shapeclassifier.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/cube/char_set.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/cube/tess_lang_model.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/cube/word_unigrams.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/dict/dawg.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/dict/permdawg.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/dict/stopper.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/dict/trie.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/textord/bbgrid.h
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/textord/cjkpitch.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/textord/colfind.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/textord/colpartition.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/textord/colpartitiongrid.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/textord/colpartitionset.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/textord/devanagari_processing.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/textord/equationdetectbase.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/textord/fpchop.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/textord/imagefind.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/textord/makerow.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/textord/pithsync.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/textord/pitsync1.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/textord/strokewidth.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/textord/tablefind.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/textord/tablerecog.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/textord/textord.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/textord/topitch.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/textord/tordmain.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/textord/underlin.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/textord/wordseg.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/textord/workingpartset.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/wordrec/associate.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/wordrec/language_model.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/wordrec/segsearch.cpp
+/Users/jenkins/home/workspace/ScannerPro Release/Pods/rd-tesseract-ocr/wordrec/tface.cpp

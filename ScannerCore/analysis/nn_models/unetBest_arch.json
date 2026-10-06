@@ -1,0 +1,62 @@
+{
+ "metadata": [
+  {
+   "metadataOutputVersion": "3.0",
+   "storagePrecision": "Float32",
+   "outputSchema": [
+    {
+     "hasShapeFlexibility": "0",
+     "isOptional": "0",
+     "dataType": "Double",
+     "formattedType": "MultiArray (Double 1 × 256 × 256)",
+     "shortDescription": "",
+     "shape": "[1, 256, 256]",
+     "name": "output1",
+     "type": "MultiArray"
+    }
+   ],
+   "modelParameters": [],
+   "specificationVersion": 1,
+   "computePrecision": "Float16",
+   "isUpdatable": "0",
+   "availability": {
+    "macOS": "10.13",
+    "tvOS": "11.0",
+    "watchOS": "4.0",
+    "iOS": "11.0",
+    "macCatalyst": "11.0"
+   },
+   "neuralNetworkLayerTypeHistogram": {
+    "Concat": 7,
+    "UpsampleNearestNeighbor": 7,
+    "ActivationReLU": 30,
+    "BatchNorm": 15,
+    "Convolution": 31,
+    "ActivationSigmoid": 1,
+    "PoolingMax": 7
+   },
+   "modelType": {
+    "name": "MLModelType_neuralNetwork"
+   },
+   "userDefinedMetadata": {
+    "coremltoolsVersion": "3.4"
+   },
+   "generatedClassName": "unetBest",
+   "inputSchema": [
+    {
+     "height": "256",
+     "colorspace": "RGB",
+     "isOptional": "0",
+     "width": "256",
+     "isColor": "1",
+     "formattedType": "Image (Color 256 × 256)",
+     "hasSizeFlexibility": "0",
+     "type": "Image",
+     "shortDescription": "",
+     "name": "input_4"
+    }
+   ],
+   "method": "predict"
+  }
+ ]
+}

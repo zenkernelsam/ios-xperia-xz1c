@@ -1,0 +1,92 @@
+{
+ "metadata": [
+  {
+   "metadataOutputVersion": "3.0",
+   "storagePrecision": "Mixed (Float16, Float32)",
+   "outputSchema": [
+    {
+     "height": "512",
+     "colorspace": "RGB",
+     "isOptional": "0",
+     "width": "512",
+     "isColor": "1",
+     "formattedType": "Image (Color 512 × 512)",
+     "hasSizeFlexibility": "0",
+     "type": "Image",
+     "shortDescription": "",
+     "name": "output"
+    }
+   ],
+   "modelParameters": [],
+   "specificationVersion": 6,
+   "mlProgramOperationTypeHistogram": {
+    "Transpose": 288,
+    "Gather": 72,
+    "Sub": 55,
+    "Sigmoid": 1,
+    "Reshape": 288,
+    "Crop": 3,
+    "Matmul": 216,
+    "Cast": 26,
+    "Concat": 38,
+    "Add": 109,
+    "ConvTranspose": 3,
+    "Pad": 41,
+    "Relu": 80,
+    "Conv": 114,
+    "BatchNorm": 39,
+    "Greater": 1,
+    "SliceByIndex": 36,
+    "Stack": 18,
+    "Clip": 1,
+    "Mul": 185
+   },
+   "computePrecision": "Mixed (Float16, Float32, Int32)",
+   "isUpdatable": "0",
+   "stateSchema": [],
+   "availability": {
+    "macOS": "12.0",
+    "tvOS": "15.0",
+    "visionOS": "1.0",
+    "watchOS": "8.0",
+    "iOS": "15.0",
+    "macCatalyst": "15.0"
+   },
+   "modelType": {
+    "name": "MLModelType_mlProgram"
+   },
+   "userDefinedMetadata": {
+    "com.github.apple.coremltools.version": "7.0",
+    "com.github.apple.coremltools.source": "torch==2.1.0"
+   },
+   "inputSchema": [
+    {
+     "height": "512",
+     "colorspace": "RGB",
+     "isOptional": "0",
+     "width": "512",
+     "isColor": "1",
+     "formattedType": "Image (Color 512 × 512)",
+     "hasSizeFlexibility": "0",
+     "type": "Image",
+     "shortDescription": "",
+     "name": "image"
+    },
+    {
+     "height": "512",
+     "colorspace": "Grayscale",
+     "isOptional": "0",
+     "width": "512",
+     "isColor": "0",
+     "formattedType": "Image (Grayscale 512 × 512)",
+     "hasSizeFlexibility": "0",
+     "type": "Image",
+     "shortDescription": "",
+     "name": "mask"
+    }
+   ],
+   "generatedClassName": "LaMa_Fourier_FP16",
+   "method": "predict"
+  }
+ ]
+}
