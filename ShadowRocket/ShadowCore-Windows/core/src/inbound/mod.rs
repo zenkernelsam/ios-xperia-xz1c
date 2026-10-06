@@ -4951,13 +4951,13 @@ mod tests {
         });
         c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n")
             .unwrap();
-        let rep = read_until_count(&mut c, b"res-", 1);
+        let rep = read_until_count(&mut c, b"res-0", 1);
         assert!(String::from_utf8_lossy(&rep).contains("res-0"));
         // Only now does the binary's `flags & 0x40` hold — a head sent
         // before the response takes the raw-forward arm, not the consult.
         c.write_all(b"GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\n\r\n")
             .unwrap();
-        let rep = read_until_count(&mut c, b"res-", 1);
+        let rep = read_until_count(&mut c, b"res-1", 1);
         let text = String::from_utf8_lossy(&rep);
         assert!(
             text.contains("res-1"),
@@ -5008,7 +5008,7 @@ mod tests {
         });
         c.write_all(b"GET http://a.test/1 HTTP/1.1\r\nHost: a.test\r\n\r\n")
             .unwrap();
-        let rep = read_until_count(&mut c, b"res-", 1);
+        let rep = read_until_count(&mut c, b"res-0", 1);
         assert!(
             String::from_utf8_lossy(&rep).contains("res-0"),
             "the first reply arrived: {}",
@@ -5016,7 +5016,7 @@ mod tests {
         );
         c.write_all(b"GET http://b.test/2 HTTP/1.1\r\nHost: b.test\r\n\r\n")
             .unwrap();
-        let rep = read_until_count(&mut c, b"res-", 1);
+        let rep = read_until_count(&mut c, b"res-0", 1);
         assert!(
             String::from_utf8_lossy(&rep).contains("res-0"),
             "the re-dialled reply arrived: {}",
@@ -5171,11 +5171,11 @@ mod tests {
               4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n",
         )
         .unwrap();
-        let rep = read_until_count(&mut c, b"res-", 1);
+        let rep = read_until_count(&mut c, b"res-0", 1);
         assert!(String::from_utf8_lossy(&rep).contains("res-0"));
         c.write_all(b"GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\n\r\n")
             .unwrap();
-        let rep = read_until_count(&mut c, b"res-", 1);
+        let rep = read_until_count(&mut c, b"res-1", 1);
         assert!(
             String::from_utf8_lossy(&rep).contains("res-1"),
             "the head after a chunked body still parsed"
@@ -5218,7 +5218,7 @@ mod tests {
         });
         c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n")
             .unwrap();
-        let rep = read_until_count(&mut c, b"res-", 1);
+        let rep = read_until_count(&mut c, b"res-0", 1);
         assert!(String::from_utf8_lossy(&rep).contains("res-0"));
         assert!(got
             .recv_timeout(crate::testscale::dur_secs(2 as u64))
@@ -5228,7 +5228,7 @@ mod tests {
             b"POST http://bad.test/x HTTP/1.1\r\nHost: bad.test\r\nContent-Length: 4\r\n\r\nbody",
         )
         .unwrap();
-        let rep = read_until_count(&mut c, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n", 1);
+        let rep = read_until_count(&mut c, b"Connection: close\r\n\r\n", 1);
         assert!(
             String::from_utf8_lossy(&rep).contains("Content-Length: 0"),
             "the pipelined reject answered the canned empty 200: {}",
@@ -5325,7 +5325,7 @@ mod tests {
         let _ = read_until_count(&mut c, b"res-1", 1);
         c.write_all(b"GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\nUser-Agent: evilbot\r\n\r\n")
             .unwrap();
-        let rep = read_until_all(&mut c, &[b"Content-Length: 0"]);
+        let rep = read_until_all(&mut c, &[b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"]);
         let text = String::from_utf8_lossy(&rep);
         assert!(
             text.contains("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"),
@@ -5375,7 +5375,7 @@ mod tests {
         });
         c.write_all(b"GET http://a.test/x HTTP/1.1\r\nHost: a.test\r\n\r\n")
             .unwrap();
-        let rep = read_until_count(&mut c, b"res-", 1);
+        let rep = read_until_count(&mut c, b"res-0", 1);
         assert!(
             String::from_utf8_lossy(&rep).contains("res-0"),
             "the first dial's reply arrived: {}",
@@ -5383,7 +5383,7 @@ mod tests {
         );
         c.write_all(b"GET http://c.test/y HTTP/1.1\r\nHost: c.test\r\n\r\n")
             .unwrap();
-        let rep = read_until_count(&mut c, b"res-", 1);
+        let rep = read_until_count(&mut c, b"res-1", 1);
         assert!(
             String::from_utf8_lossy(&rep).contains("res-1"),
             "the second dial's reply arrived: {}",
@@ -5448,7 +5448,7 @@ mod tests {
         });
         c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n")
             .unwrap();
-        let rep = read_until_count(&mut c, b"res-", 1);
+        let rep = read_until_count(&mut c, b"res-0", 1);
         assert!(String::from_utf8_lossy(&rep).contains("res-0"));
         c.write_all(b"GARBAGE-NOT-A-REQUEST\r\n").unwrap();
         c.write_all(b"GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\n\r\n")
@@ -5491,7 +5491,7 @@ mod tests {
         c.write_all(b"GARBAGE-NOT-A-REQUEST\r\n").unwrap();
         c.write_all(b"GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\n\r\n")
             .unwrap();
-        let rep = read_until_count(&mut c, b"res-", 2);
+        let rep = read_until_all(&mut c, &[b"res-0", b"res-1"]);
         let rep = String::from_utf8_lossy(&rep);
         assert!(rep.contains("res-0") && rep.contains("res-1"), "{rep}");
         let _first = got
@@ -5526,7 +5526,7 @@ mod tests {
         });
         c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n")
             .unwrap();
-        let rep = read_until_count(&mut c, b"res-", 1);
+        let rep = read_until_count(&mut c, b"res-0", 1);
         assert!(String::from_utf8_lossy(&rep).contains("res-0"));
         let blob = vec![b'A'; 80 * 1024];
         c.write_all(&blob).unwrap();
@@ -5572,7 +5572,7 @@ mod tests {
         // The next head's first line races res-0 — sent before it is
         // observed, so it leaves raw.
         c.write_all(b"GET http://o.test/b HTTP/1.1\r\n").unwrap();
-        let rep = read_until_count(&mut c, b"res-", 1);
+        let rep = read_until_count(&mut c, b"res-0", 1);
         assert!(String::from_utf8_lossy(&rep).contains("res-0"));
         // Now gated: the tail hits a reset parser — "Host:" alone is not
         // a request line.
@@ -5612,7 +5612,7 @@ mod tests {
         // req-b's lines leave raw — everything but its terminating CRLF.
         c.write_all(b"GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\n")
             .unwrap();
-        let rep = read_until_count(&mut c, b"res-", 1);
+        let rep = read_until_count(&mut c, b"res-0", 1);
         assert!(String::from_utf8_lossy(&rep).contains("res-0"));
         // Gated now: the blank tail is lenient preamble — pendingData.
         c.write_all(b"\r\n").unwrap();
@@ -5620,7 +5620,7 @@ mod tests {
         // CRLF completes req-b at the origin.
         c.write_all(b"GET http://o.test/c HTTP/1.1\r\nHost: o.test\r\n\r\n")
             .unwrap();
-        let rep = read_until_count(&mut c, b"res-", 2);
+        let rep = read_until_all(&mut c, &[b"res-1", b"res-2"]);
         let rep = String::from_utf8_lossy(&rep);
         assert!(rep.contains("res-1"), "req-b completed: {rep}");
         assert!(rep.contains("res-2"), "req-c consulted: {rep}");
@@ -5946,7 +5946,7 @@ mod tests {
             b"GET http://u.test/chat HTTP/1.1\r\nHost: u.test\r\nUpgrade: websocket\r\n\r\n",
         )
         .unwrap();
-        let rep = read_until_count(&mut c, b"101", 1);
+        let rep = read_until_count(&mut c, b"Switching Protocols", 1);
         assert!(String::from_utf8_lossy(&rep).contains("Switching Protocols"));
         // the pump sets the latch before the client ever sees the head —
         // a request-shaped blob still forwards raw, no consult, no dial
@@ -6122,7 +6122,7 @@ mod tests {
         });
         c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n")
             .unwrap();
-        let rep = read_until_count(&mut c, b"204", 1);
+        let rep = read_until_count(&mut c, b"No Content", 1);
         assert!(String::from_utf8_lossy(&rep).contains("No Content"));
         c.write_all(b"GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\nUser-Agent: stop\r\n\r\n")
             .unwrap();
@@ -6160,7 +6160,7 @@ mod tests {
         // pipelined answers then land inside one remote chunk
         c.write_all(b"GET http://o.test/b HTTP/1.1\r\nHost: o.test\r\n\r\n")
             .unwrap();
-        let rep = read_until_count(&mut c, b"res-", 3);
+        let rep = read_until_count(&mut c, b"res-2", 1);
         assert!(
             String::from_utf8_lossy(&rep).contains("res-2"),
             "the pair plus req-b's answer arrived: {}",
@@ -6717,7 +6717,7 @@ mod tests {
         });
         c.write_all(b"GET http://o.test/a HTTP/1.1\r\nHost: o.test\r\n\r\n")
             .unwrap();
-        let rep = read_until_count(&mut c, b"\"count\":2", 1);
+        let rep = read_until_count(&mut c, b"{\"count\":2}", 1);
         let s = String::from_utf8_lossy(&rep);
         // `{"count":2}` reframes to 11 bytes.
         assert!(s.contains("Content-Length: 11\r\n"), "reframed length: {s}");
