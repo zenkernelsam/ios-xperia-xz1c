@@ -1,0 +1,36 @@
+#!/bin/bash
+# One-off: drive the *shaped* interop once per mix mode.
+#
+# The harness's own psk happens to select mode 0, so modes 1 and 2 have no peer evidence unless they
+# are driven by name - and mode 2 is the rule whose derivation was read out of the engine (a label-3
+# PRF under the mix namespace, whose gamma term the compiler had folded into 0xDAA66D2C7DDF743F).
+#
+# Scratch, not part of any build: `bash sc_snell_modes.txt` from anywhere.
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd)
+CORE=/Users/ciscohe/Desktop/Patch/ShadowRocket/ShadowCore-Legacy/core
+T=$(mktemp -d)
+mkdir -p "$T/www"
+echo "SHADOWCORE_SS_OK" > "$T/www/SHADOWCORE_SS_OK.html"
+( cd "$T/www" && exec python3 -m http.server 18099 > "$T/o.log" 2>&1 </dev/null ) & OPID=$!
+sleep 1
+python3 "$HERE/sc_snell_mode_psks.py" > "$T/psks.txt"
+cat "$T/psks.txt"
+cd "$CORE" || exit 1
+while read -r P M REST; do
+  [ -z "$P" ] && continue
+  PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+  printf '{"log":{"level":"error"},"inbounds":[{"type":"snell","tag":"in","listen":"127.0.0.1","listen_port":%s,"version":6,"psk":"%s","mode":"default"}],"outbounds":[{"type":"direct"}]}\n' \
+    "$PORT" "$P" > "$T/sb.json"
+  sing-box run -c "$T/sb.json" > "$T/sb.log" 2>&1 </dev/null & SPID=$!
+  sleep 1
+  echo "=== shaped interop: mix_mode=$M psk=$P $REST ==="
+  env SHADOWCORE_SNELL_INTEROP="127.0.0.1:$PORT" SHADOWCORE_SNELL_PSK="$P" \
+      SHADOWCORE_SNELL_PROTO=6 SHADOWCORE_SNELL_V6_MODE=default SHADOWCORE_SNELL_OBFS=none \
+      SHADOWCORE_INTEROP_MARK=SHADOWCORE_SS_OK SHADOWCORE_INTEROP_TARGET=127.0.0.1:18099 \
+      cargo test --quiet --lib -- --ignored --nocapture snell_carries </dev/null 2>&1 | tail -5
+  echo "  status=${PIPESTATUS[0]}"
+  kill $SPID 2>/dev/null
+done < "$T/psks.txt"
+kill $OPID 2>/dev/null
+echo "=== done ==="

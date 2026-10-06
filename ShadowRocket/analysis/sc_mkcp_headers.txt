@@ -1,0 +1,45 @@
+set -u
+# One-off: the mKCP end-to-end case once per header, so a failure is quick to see and its cause is in
+# the logs. The harness runs the same thing inside interop.sh once this is known to work.
+#
+# The build happens once, here: with it inside the loop a slow compile looks like a hang (it did - a
+# fourteen minute build was mistaken for the test spinning).
+CORE=/Users/ciscohe/Desktop/Patch/ShadowRocket/ShadowCore-Legacy/core
+T=$(mktemp -d)
+mkdir -p "$T/www"
+echo "SHADOWCORE_SS_OK" > "$T/www/SHADOWCORE_SS_OK.html"
+( cd "$T/www" && exec python3 -m http.server 18098 > "$T/o.log" 2>&1 </dev/null ) & OPID=$!
+cd "$CORE" || exit 1
+echo "--- building the tests ---"
+cargo build --quiet --tests 2>&1 | tail -3
+echo "--- origin on 18098, temp $T ---"
+KUUID="de305d54-75b4-431b-adb2-eb6b9e546014"
+for H in "$@"; do
+  KPORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+  if [ "$H" = none ]; then
+    M=""
+  else
+    TY=$(printf '%s' "$H" | sed 's/wechat-video/wechat/')
+    M=$(printf ',"udpmasks":[{"type":"header-%s","settings":{}}]' "$TY")
+  fi
+  printf '{"log":{"loglevel":"warning"},"inbounds":[{"listen":"127.0.0.1","port":%s,"protocol":"vless","settings":{"clients":[{"id":"%s"}],"decryption":"none"},"streamSettings":{"network":"kcp","kcpSettings":{"mtu":1350,"tti":50,"uplinkCapacity":5,"downlinkCapacity":20,"congestion":false,"readBufferSize":2,"writeBufferSize":2}%s}}],"outbounds":[{"protocol":"freedom"}]}\n' \
+    "$KPORT" "$KUUID" "$M" > "$T/xr-$H.json"
+  xray -c "$T/xr-$H.json" > "$T/xr-$H.log" 2>&1 </dev/null & XPID=$!
+  sleep 1
+  echo "===== header=$H (port $KPORT)"
+  if ! kill -0 $XPID 2>/dev/null; then
+    echo "  xray did not start:"
+    tail -3 "$T/xr-$H.log"
+    continue
+  fi
+  env SHADOWCORE_MKCP_INTEROP="127.0.0.1:$KPORT" SHADOWCORE_INTEROP_UUID="$KUUID" \
+      SHADOWCORE_MKCP_HEADER="$H" SHADOWCORE_INTEROP_TARGET="127.0.0.1:18098" \
+      cargo test --quiet --lib -- --ignored --nocapture mkcp_carries </dev/null 2>&1 | grep -vE "^$" | tail -6
+  echo "  --- xray ($H) ---"
+  tail -3 "$T/xr-$H.log"
+  echo "  --- origin ---"
+  tail -2 "$T/o.log"
+  kill $XPID 2>/dev/null
+done
+kill $OPID 2>/dev/null
+echo "=== done ==="

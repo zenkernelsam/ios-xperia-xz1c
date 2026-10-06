@@ -2087,6 +2087,40 @@ Xray 日志里两条 `accepted tcp:…`。**这是本内核第一次让一个真
 **仍然不在这里**：② `mux_pool`/`relay_pool` 整体 `#[cfg(unix)]`（同 §8b-53）；③ `platform` 的 windows 一半仍未在本树验证（同 §8b-53）；④ 内核整体仍带 `#![allow(dead_code)]`，等 U2–U8 的调用层接上再摘。
 
 
+### 8b-53. Snell 的记录层：v4/v5 是同一层，两个实现对着字节，接线在下一格
+
+§8b-41 的账说「接哪一条新协议，判据是本机有没有权威对端」。这一格把那条判据用上了：对端是 **sing-box
+1.14.1 的 `snell` 入站**（已用 `sing-box check` 验过一份 `version: 5` + `obfs_mode: none` 的配置），线格式的
+第二个来源是 `github.com/sagernet/sing-snell`（Go 模块缓存里就有，`snellv4`/`snellv5`/`snellv6` 三份实现）。
+
+**取证（两侧逐字节对得上）**：引擎的 `-DLWSnellBackend backendHandshake`/`handshakeBuffer:` 与 `sing-snell` 的
+`request.go` 都是 `01 | cmd | clientIdLen | hostlen | host | port_be16`；记录头是 7 字节明文
+`04 00 00 | pad_be16 | len_be16` 封成 23 字节（**头部一个 nonce、载荷下一个 nonce**，逐记录 +2）；16 字节 salt
+在首记录前；KDF 是 **Argon2id(psk, salt, 3 passes, 8 KiB, 1 lane, 32B)[:16]**（引擎 `sub_100157C30` 的
+`crypto_pwhash(...,3,0x2000,2)` 与 `crypto.go` 的 `DeriveKey` 同参）；AEAD 是 AES-128-GCM。
+**v4 与 v5 的记录层是同一份**：常数只是进制写法不同（1460/55/39 对 0x5b4/0x37/0x27），所以一个模块同时服务两个
+版本；而对端只有 v5（`snellv4` 只有 client、没有 server），这就是本格**只有 v5 算有对端证据**的原因。
+
+**（a）`src/snell.rs`：记录层本身。** `Sealer`/`Opener` 是纯状态机（不碰 socket，时间 `now` 作参数）：首记录
+padding（256..511 字节）、**padding 的置位密度伪装**（`fillPadding` 的移植：按载荷密文的置位比例反向生成 padding，
+再偶位互换——接收端先换回来再解密）、以及**成帧包络**（每帧额度从 `frameSize-overhead` 起、逐帧 +1421、31 秒
+空闲后重置；每 3×64 KiB 一个 batch）。对外只有 `derive_key`/`increase_nonce`/`request`/`draw_initial_padding`
+与 `Record`/`Sealer`/`Opener`。
+
+**（b）`scripts/snell-peer`：独立 oracle。** 只用 Go 标准库 + 官方 `golang.org/x/crypto/argon2`（**不**导入
+sing-snell），打印 key/header/body/request 四个向量；`snell.rs` 的
+`the_key_the_header_and_the_request_are_the_ones_an_independent_implementation_computes` 把四个都钉住——即
+「KDF、AEAD、头部布局、请求编码」各由两份实现同意的字节。9 条测试（含：padding 改了线上字节但读回来不变、
+半条记录要**等**而不是错误解析、被改动的记录必须报错、nonce 计数器进位）。
+
+**尚未接线（下一格）**：`backend/` 下的 `snell.rs`（`Stream` 包装 + `Server.proto`（`4|5`）+ 把注册表里 `Snell`
+那一行从 `build: None` 变成实现）与 `scripts/interop.sh` 的 `=== snell (peer: sing-box) ===` 段。本格只到「层」，
+与 §8b-48 的 mKCP 可靠层同形：先写层并钉住，接线在下一格。
+
+**验证**：`cargo test --workspace` = 内核 **439 passed / 0 failed / 33 ignored**（434 + snell 的 9）+ 前端 4 passed；
+clippy 0（`--workspace --all-targets`）、`fmt --all --check` 干净。
+
+
 ## 9. 已踩过的坑（避免重犯）
 - **`git add` 的 pathspec 里只要混进一个已不存在的路径，整条 add 就原子失败**，而 `2>/dev/null` 会把这个失败吞得干干净净：本轮两次——一次是改名后仍写 `ShadowCore/` 旧路径，一次是 `git mv tun.rs tun/mod.rs` 之后又写 `tun.rs`。两次的现象完全一样：`git commit` 成功、信息描述了一大堆工作，但**那些文件仍在工作区**，提交里只有前一步已经暂存的东西。规矩：① `git add` **不要**接 `2>/dev/null`，要看它的退出码；② 需要删过的路径时用 `git add -A <dir>` 或只写现有目录；③ **提交后用 `git archive <commit> | tar -x` 把“提交的那棵树”单独构建一遍**——工作区绿不代表提交绿，这一步本轮又抓到一个真问题。④ 而“archive 能构建”还不够：它可能构建的是**另一份内容**（本轮就是这样：`git mv` 暂存了抽取前的 `tun/mod.rs`，而工作区是抽取后的；两个新文件进了提交却没被 `mod` 声明，于是它们只是死文件）。**更强的验证是比内容**：`git archive HEAD | tar -x` 之后 `diff -r` 与工作区的 `src/`，一行不差才算验证了那次提交。
 - **过头的结论也是错的结论（同两次的第二个教训）**：“那棵树构建不起来”写了一笔才发现是**假的**——`git mv` 暂存的仍是抽取前的自洽版本，所以 `0123ffad` 能过 `cargo test --no-run`；它真正过不去的是**门禁的 docs 一步**（`check_docs.py` 抓到 3 处指向旧 `tun.rs` 的陈旧引用）。**量法**：对两个提交各做一次 `git archive` + 构建 + `check_docs.py`，事实才准。写下“看起来更严重的那种错”比写下真实的那种更糟：它会把下一个接手者送到错误的地方。
