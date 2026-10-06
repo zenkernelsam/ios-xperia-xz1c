@@ -8,12 +8,13 @@ unpacked/
 # decompiled C corpus + tooling are tracked (see analysis/MANIFEST.json).
 
 # pttool harness: regenerable artifacts (keep the sources + run.sh).
-analysis/ptcall/pttool
-analysis/ptcall/pt_slots.h
+# 2026-10-06: 整个 harness 从 analysis/ptcall/ 归档到 Benchmark/Archive/ptcall/。
+Benchmark/Archive/ptcall/pttool
+Benchmark/Archive/ptcall/pt_slots.h
 # iPad 构建输出（二进制 / deb / 临时 staging）
-analysis/ptcall/ipad/build/
-analysis/ptcall/ipad/work/
-analysis/ptcall/_iosprobe/
+Benchmark/Archive/ptcall/ipad/build/
+Benchmark/Archive/ptcall/ipad/work/
+Benchmark/Archive/ptcall/_iosprobe/
 
 # Junk / regenerable
 __pycache__/

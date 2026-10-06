@@ -6,7 +6,7 @@
 //  2. 顺手给出目标机的硬件基线: 同机 Go 标准库 AES-256-GCM 的吞吐/CPU-s-per-GiB,
 //     用来和 VM 里那台(1348 MB/s)以及原版引擎(248 MB/s)对照.
 //
-// 口径与 analysis/ptcall/pttool 对齐: 16 KiB 记录、空 AAD、5 轮取中位、
+// 口径与 Benchmark/Archive/ptcall/pttool 对 齐: 16 KiB 记录、空 AAD、5 轮取中位、
 // 同时报 ns/record + MiB/s + MB/s + CPU-s/GiB (在越狱机上 MB/s 会漂, CPU-s 才是稳的那个).
 //
 // 这里为什么两个单位都报: pttool 那边(原版 appex) 用的是十进制 MB/s, 而这个工具一直用 MiB/s。
