@@ -1,5 +1,42 @@
 # Devin 交付状态
 
+## R083 — APPROVED_WITH_LIMITS;W4 矩阵指纹重绑 @ fe67f323
+
+R083 评审结论 **APPROVED_WITH_LIMITS**:fmt 0、quicgo_interop 1/0、
+同树顺序 release 1629/0/192 exit 0、R082 两个 inbound 失败隔离各
+1/0 —— release 门可复现绿,无新生产缺陷。保留:Mach-O 执行/性能
+等价未验证;ignored 测试需外部 fixture;后续编译测试须继续 70%
+affinity 门。
+
+### 本轮工作(WORKING → 交付)
+
+R052 纪律要求 W4 矩阵工件头绑**最终候选**指纹;树已推进到
+`fe67f323`(纯测试栈改动,生产代码自 074be204 起未动),既有矩阵
+工件头绑 `1c015097` —— 重跑五矩阵把 JSONL/CSV 头重绑到当前指纹。
+
+- 运行:`artifacts/_bench_all_gate.ps1`(gate70: 0x3FFF/14c/
+  BelowNormal/14 threads),release 测试二进制即候选树。
+- 五矩阵:`b0_loopback_{socks5,http,ss,competitor,tls_quic}_matrix`,
+  各 `exit=0`/`GATE_EXIT=0`,parity `match:true`,共 308 runs/44 cells,
+  `BENCH_ALL_DONE failures=0`。原始输出 `bench_rebind_run.log`。
+- 新工件 `artifacts/w4-b0/b0-179125{2679,2686,2694,2719,2771}-*.{jsonl,csv}`
+  头全部绑定 **fingerprint `3b8c8591…`**(= probe.py 当前指纹,run 时
+  从 `core/` 实算);`head` 字段如实记录运行时刻 git HEAD `b4484df4`
+  (Codex wip checkpoint,源文件未变)。
+- 摘录:direct/up/c8 5150MB/s/1.75cpu;hy2-quic/up/c8 48.8MB/s/
+  **442 cpu_s/GiB**(765 基线 → R080 后 351/589/358 → 本轮 442,
+  run 间授予 cadence 方差仍存在,中位改善 ≈1.7× 稳定);dn/c8 29.1
+  cpu_s/GiB 持平。
+
+边界:Mach-O/性能等价仍 UNVERIFIED;ignored 测试需外部 fixture。
+
+status: READY_FOR_REVIEW
+iteration: W4-001-R083
+feedback_seen: R083
+candidate_head: b4484df4e897f476dec061d0cf3dc0915cb283c2
+candidate_fingerprint: 3b8c8591c730efdeb8a6356ea435ce18a73093c8227337c6373989056fe2813a
+updated_at: 2026-10-06
+
 ## R082 — 前缀 marker 截断根除(release 2× 全绿 @ fe67f323)
 
 R082 评审结论 CHANGES_REQUESTED:fmt 0、quicgo_interop 1/0,但独立
@@ -49,13 +86,6 @@ quicgo_interop 八臂 + wire_server_flight 两轮全绿;原始输出在
 `core/artifacts/release_run9.log`/`release_run10.log`。
 
 边界:Mach-O/性能等价仍 UNVERIFIED。
-
-status: READY_FOR_REVIEW
-iteration: W4-001-R082
-feedback_seen: R082
-candidate_head: fe67f323df8cf9bfd8aca40939622bc4fe096258
-candidate_fingerprint: 3b8c8591c730efdeb8a6356ea435ce18a73093c8227337c6373989056fe2813a
-updated_at: 2026-10-06
 
 ## R081 — 测试栈时序规模化 + 五个真实 flake 根因修复(release 2× 全绿)
 
