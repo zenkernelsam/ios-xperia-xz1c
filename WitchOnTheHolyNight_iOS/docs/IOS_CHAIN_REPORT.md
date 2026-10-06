@@ -1,20 +1,20 @@
 # iOS 段无人值守结果
 
-- 运行时间：2026-10-03 14:57:22
+- 运行时间：2026-10-04 23:14:21
 - 静态库：已就绪
 - 链条结果：完成
 - IPA：两个 IPA 都已产出
 
 ## 产物
 
-- `WitchOnTheHolyNight_1.0.60.ipa`（1.1G）
-- `WitchOnTheHolyNight_1.0.62.ipa`（1.1G）
-- `WitchOnTheHolyNight_1.0.64.ipa`（1.1G）
-- `WitchOnTheHolyNight_1.0.66.ipa`（1.1G）
-- `WitchOnTheHolyNight-lite_1.0.61.ipa`（ 63M）
-- `WitchOnTheHolyNight-lite_1.0.63.ipa`（ 63M）
-- `WitchOnTheHolyNight-lite_1.0.65.ipa`（ 63M）
-- `WitchOnTheHolyNight-lite_1.0.67.ipa`（ 63M）
+- `WitchOnTheHolyNight_1.0.74.ipa`（1.1G）
+- `WitchOnTheHolyNight_1.0.78.ipa`（1.1G）
+- `WitchOnTheHolyNight_1.0.80.ipa`（1.1G）
+- `WitchOnTheHolyNight_1.0.82.ipa`（1.1G）
+- `WitchOnTheHolyNight-lite_1.0.75.ipa`（ 63M）
+- `WitchOnTheHolyNight-lite_1.0.79.ipa`（ 63M）
+- `WitchOnTheHolyNight-lite_1.0.81.ipa`（ 63M）
+- `WitchOnTheHolyNight-lite_1.0.83.ipa`（ 63M）
 
 ## 关键日志
 
@@ -43,7 +43,7 @@
   [32m✓[0m Documents 对文件 App 可见（lite 包资源放置的前提）（UIFileSharingEnabled=true）
   [32m✓[0m 支持原地打开 Documents 文件（LSSupportsOpeningDocumentsInPlace=true）
   [32m✓[0m 禁用 iPad 多任务缩放（避免画面被改成非 16:9）（UIRequiresFullScreen=true）
-  [32m✓[0m 版本号合法：1.0.67
+  [32m✓[0m 版本号合法：1.0.83
   [32m✓[0m 仅横屏方向
 
 [1m资源[0m
@@ -51,7 +51,7 @@
 
 [1m结果：13 通过，0 失败，0 警告[0m
 可以导入 LiveContainer ✓
-[14:57:22] 自查通过：WitchOnTheHolyNight-lite_1.0.67.ipa
+[23:14:21] 自查通过：WitchOnTheHolyNight-lite_1.0.83.ipa
 
 ===== 阶段 D：写报告 + git 备份 =====
 

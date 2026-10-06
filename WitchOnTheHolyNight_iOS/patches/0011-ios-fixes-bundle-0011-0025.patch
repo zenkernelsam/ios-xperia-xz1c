@@ -47,6 +47,17 @@ WitchOnTheHolyNight iOS 移植修复合集补丁（patchset 0011~0025）
              msgs/timers/watch(:events/:beat)/sound:init，跨 TU 钩子
              won_set_tick_phase（weak 声明兜底不依赖 engine_api），
              直接指认 OpenAL 惰性初始化/定时器/事件派发哪段在卡。
+             【探针风暴二期·真机实锤】0025 缓存只省「同串重复」，
+             扩展名回退每个候选都是新 key——卡相位实测落在
+             Run:watch:events，卡窗内探针日志持续流出（10s 窗 212 行）。
+             三件套：①逐目录 2s TTL 列表缓存（~10 个扩展名候选共享
+             一次 readdir+NFC 全扫）②字面 stat 快路径（大小写已对
+             零扫描；savedata 新文件不受陈旧列表影响）③探针 debug
+             日志限流（flush_on 每行刷盘本身是主成本）。macOS 冒烟
+             实证：首帧 9.6s→4.6s、tick 率 19fps→60fps、won-hang 清零。
+             【won-hang 读竞态守护】wapi/since 分两次 load 的下溢
+             垃圾行（18446744073...ms）判作竞态跳过。
+
 
 生成：git worktree(基线+0001~0010) → 拷入工作区文件 → 临时 commit → git diff
 diff --git a/bridge/engine_api/include/engine_api.h b/bridge/engine_api/include/engine_api.h
@@ -76,7 +87,7 @@ index 5ea1abf..6f2a710 100644
   * Returns last error message as UTF-8 null-terminated string.
   * The returned pointer remains valid until next API call on the same handle.
 diff --git a/bridge/engine_api/src/engine_api.cpp b/bridge/engine_api/src/engine_api.cpp
-index fc96613..ce034bf 100644
+index fc96613..3df9e6a 100644
 --- a/bridge/engine_api/src/engine_api.cpp
 +++ b/bridge/engine_api/src/engine_api.cpp
 @@ -11,6 +11,7 @@
@@ -135,7 +146,7 @@ index fc96613..ce034bf 100644
  };
  
  namespace {
-@@ -145,6 +172,257 @@ bool g_runtime_startup_active = false;
+@@ -145,6 +172,261 @@ bool g_runtime_startup_active = false;
  engine_handle_t g_runtime_startup_owner = nullptr;
  std::once_flag g_loggers_init_once;
  std::shared_ptr<spdlog::sinks::sink> g_startup_log_sink;
@@ -252,11 +263,15 @@ index fc96613..ce034bf 100644
 +      lastWorkerApi = nullptr;
 +      lastWorkerCpuMs = WonCpuMsOfTickThread();
 +    } else {
-+      const uint64_t held = nowMs - g_worker_api_since_ms.load();
++      const uint64_t sinceMs = g_worker_api_since_ms.load();
 +      const uint64_t cpuNow = WonCpuMsOfTickThread();
 +      const uint64_t cpuDelta = cpuNow - lastWorkerCpuMs;
 +      lastWorkerCpuMs = cpuNow;
-+      if (held >= 3000 &&
++      // 读竞态守护：wapi 与 since_ms 分两次读，worker 可能在两次
++      // load 之间换了相位（since 变新）→ held 下溢成天文数字并刷出
++      // 垃圾 won-hang 行。held > 10min 判作竞态，跳过本轮。
++      const uint64_t held = (nowMs > sinceMs) ? (nowMs - sinceMs) : 0;
++      if (held >= 3000 && held <= 600000 &&
 +          (wapi != lastWorkerApi || nowMs - lastReportMs > 2000)) {
 +        spdlog::error("[won-hang] tick工作线程卡在 {} 已 {}ms"
 +                      "（窗口CPU增量={}ms）", wapi, held, cpuDelta);
@@ -393,7 +408,7 @@ index fc96613..ce034bf 100644
  constexpr size_t kMaxStartupLogs = 4000;
  
  void PushRuntimeSpdlogToStartupQueue(const spdlog::details::log_msg& msg);
-@@ -209,6 +487,47 @@ void EnsureRuntimeLoggersInitialized() {
+@@ -209,6 +491,47 @@ void EnsureRuntimeLoggersInitialized() {
      auto core_logger = EnsureNamedLogger("core");
      auto tjs2_logger = EnsureNamedLogger("tjs2");
      auto plugin_logger = EnsureNamedLogger("plugin");
@@ -441,7 +456,7 @@ index fc96613..ce034bf 100644
      g_startup_log_sink = std::make_shared<StartupLogSink>();
      auto attach_sink = [](const std::shared_ptr<spdlog::logger>& logger) {
        if (logger == nullptr || g_startup_log_sink == nullptr) {
-@@ -299,7 +618,13 @@ void PushRuntimeSpdlogToStartupQueue(const spdlog::details::log_msg& msg) {
+@@ -299,7 +622,13 @@ void PushRuntimeSpdlogToStartupQueue(const spdlog::details::log_msg& msg) {
    engine_handle_s* target = nullptr;
    {
      std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
@@ -456,7 +471,7 @@ index fc96613..ce034bf 100644
        return;
      }
      if (!IsHandleLiveLocked(g_runtime_startup_owner)) {
-@@ -550,6 +875,33 @@ engine_result_t OpenGameCore(engine_handle_t handle,
+@@ -550,6 +879,33 @@ engine_result_t OpenGameCore(engine_handle_t handle,
                     normalized_game_root_path.c_str());
  #endif
      spdlog::default_logger()->flush();
@@ -490,7 +505,7 @@ index fc96613..ce034bf 100644
      Application->StartApplication(ttstr(normalized_game_root_path.c_str()));
      spdlog::info("engine_open_game: StartApplication returned successfully");
  #if defined(__ANDROID__)
-@@ -661,6 +1013,22 @@ void RunOpenGameAsync(engine_handle_t handle,
+@@ -661,6 +1017,22 @@ void RunOpenGameAsync(engine_handle_t handle,
  
  }  // namespace
  
@@ -513,7 +528,7 @@ index fc96613..ce034bf 100644
  extern "C" {
  
  engine_result_t engine_get_runtime_api_version(uint32_t* out_api_version) {
-@@ -707,6 +1075,8 @@ engine_result_t engine_create(const engine_create_desc_t* desc,
+@@ -707,6 +1079,8 @@ engine_result_t engine_create(const engine_create_desc_t* desc,
    impl->owner_thread = std::this_thread::get_id();
    impl->runtime_owner = false;
  
@@ -522,7 +537,7 @@ index fc96613..ce034bf 100644
    auto handle = reinterpret_cast<engine_handle_t>(impl);
    {
      std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
-@@ -719,6 +1089,7 @@ engine_result_t engine_create(const engine_create_desc_t* desc,
+@@ -719,6 +1093,7 @@ engine_result_t engine_create(const engine_create_desc_t* desc,
  }
  
  engine_result_t engine_destroy(engine_handle_t handle) {
@@ -530,7 +545,7 @@ index fc96613..ce034bf 100644
    if (handle == nullptr) {
      SetThreadError(nullptr);
      return ENGINE_RESULT_OK;
-@@ -726,6 +1097,7 @@ engine_result_t engine_destroy(engine_handle_t handle) {
+@@ -726,6 +1101,7 @@ engine_result_t engine_destroy(engine_handle_t handle) {
  
    engine_handle_s* impl = nullptr;
    bool owned_runtime = false;
@@ -538,7 +553,7 @@ index fc96613..ce034bf 100644
    std::thread startup_worker;
  
    {
-@@ -735,11 +1107,24 @@ engine_result_t engine_destroy(engine_handle_t handle) {
+@@ -735,11 +1111,24 @@ engine_result_t engine_destroy(engine_handle_t handle) {
        return result;
      }
  
@@ -564,7 +579,7 @@ index fc96613..ce034bf 100644
  
      owned_runtime = (g_runtime_active && g_runtime_owner == handle);
      if (owned_runtime) {
-@@ -778,7 +1163,15 @@ engine_result_t engine_destroy(engine_handle_t handle) {
+@@ -778,7 +1167,15 @@ engine_result_t engine_destroy(engine_handle_t handle) {
      TVPTerminateCode = 0;
    }
  
@@ -581,7 +596,7 @@ index fc96613..ce034bf 100644
    SetThreadError(nullptr);
    return ENGINE_RESULT_OK;
  }
-@@ -999,7 +1392,11 @@ engine_result_t engine_drain_startup_logs(engine_handle_t handle,
+@@ -999,7 +1396,11 @@ engine_result_t engine_drain_startup_logs(engine_handle_t handle,
    if (result != ENGINE_RESULT_OK) {
      return result;
    }
@@ -594,7 +609,7 @@ index fc96613..ce034bf 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1031,8 +1428,14 @@ engine_result_t engine_drain_startup_logs(engine_handle_t handle,
+@@ -1031,8 +1432,14 @@ engine_result_t engine_drain_startup_logs(engine_handle_t handle,
    return ENGINE_RESULT_OK;
  }
  
@@ -609,7 +624,7 @@ index fc96613..ce034bf 100644
  
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
-@@ -1041,17 +1444,75 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
+@@ -1041,17 +1448,75 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
      return result;
    }
  
@@ -691,7 +706,7 @@ index fc96613..ce034bf 100644
      return SetHandleErrorAndReturnLocked(
          impl,
          ENGINE_RESULT_INVALID_STATE,
-@@ -1203,16 +1664,15 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
+@@ -1203,16 +1668,15 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
      }
    }
  
@@ -717,7 +732,7 @@ index fc96613..ce034bf 100644
    }
  
    // Drive one full frame (scene update + render + swap). In host mode
-@@ -1222,8 +1682,27 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
+@@ -1222,8 +1686,27 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
    // TVPDrawSceneOnce() only restores GL state and calls SwapBuffer,
    // which is insufficient.
    if (::Application) {
@@ -745,7 +760,7 @@ index fc96613..ce034bf 100644
    ::TVPDrawSceneOnce(0);
  
    // Process deferred texture deletions. iTVPTexture2D::Release() uses
-@@ -1269,22 +1748,28 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
+@@ -1269,22 +1752,28 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
        impl->frame.stride_bytes = layout.stride_bytes;
        impl->frame.ready = true;
        impl->frame.serial += 1;
@@ -782,7 +797,7 @@ index fc96613..ce034bf 100644
    ClearHandleErrorLocked(impl);
    SetThreadError(nullptr);
  #if defined(__ANDROID__)
-@@ -1302,6 +1787,7 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
+@@ -1302,6 +1791,7 @@ engine_result_t engine_tick(engine_handle_t handle, uint32_t delta_ms) {
  }
  
  engine_result_t engine_pause(engine_handle_t handle) {
@@ -790,7 +805,7 @@ index fc96613..ce034bf 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
-@@ -1309,7 +1795,11 @@ engine_result_t engine_pause(engine_handle_t handle) {
+@@ -1309,7 +1799,11 @@ engine_result_t engine_pause(engine_handle_t handle) {
      return result;
    }
  
@@ -803,7 +818,7 @@ index fc96613..ce034bf 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1343,6 +1833,7 @@ engine_result_t engine_pause(engine_handle_t handle) {
+@@ -1343,6 +1837,7 @@ engine_result_t engine_pause(engine_handle_t handle) {
  }
  
  engine_result_t engine_resume(engine_handle_t handle) {
@@ -811,7 +826,7 @@ index fc96613..ce034bf 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
-@@ -1350,7 +1841,11 @@ engine_result_t engine_resume(engine_handle_t handle) {
+@@ -1350,7 +1845,11 @@ engine_result_t engine_resume(engine_handle_t handle) {
      return result;
    }
  
@@ -824,7 +839,7 @@ index fc96613..ce034bf 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1399,7 +1894,11 @@ engine_result_t engine_set_option(engine_handle_t handle,
+@@ -1399,7 +1898,11 @@ engine_result_t engine_set_option(engine_handle_t handle,
      return result;
    }
  
@@ -837,7 +852,7 @@ index fc96613..ce034bf 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1489,6 +1988,7 @@ engine_result_t engine_set_surface_size(engine_handle_t handle,
+@@ -1489,6 +1992,7 @@ engine_result_t engine_set_surface_size(engine_handle_t handle,
                                     "width and height must be > 0");
    }
  
@@ -845,7 +860,7 @@ index fc96613..ce034bf 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
-@@ -1496,7 +1996,11 @@ engine_result_t engine_set_surface_size(engine_handle_t handle,
+@@ -1496,7 +2000,11 @@ engine_result_t engine_set_surface_size(engine_handle_t handle,
      return result;
    }
  
@@ -858,7 +873,7 @@ index fc96613..ce034bf 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1518,6 +2022,10 @@ engine_result_t engine_set_surface_size(engine_handle_t handle,
+@@ -1518,6 +2026,10 @@ engine_result_t engine_set_surface_size(engine_handle_t handle,
    // Propagate the new surface size to the EGL context and viewport.
    if (g_runtime_active && g_runtime_owner == handle) {
      auto& egl = krkr::GetEngineEGLContext();
@@ -869,7 +884,7 @@ index fc96613..ce034bf 100644
      if (egl.IsValid()) {
        if (egl.HasNativeWindow()) {
          // Android WindowSurface mode: setDefaultBufferSize() already
-@@ -1565,6 +2073,7 @@ engine_result_t engine_get_frame_desc(engine_handle_t handle,
+@@ -1565,6 +2077,7 @@ engine_result_t engine_get_frame_desc(engine_handle_t handle,
          "engine_frame_desc_t.struct_size is too small");
    }
  
@@ -877,7 +892,7 @@ index fc96613..ce034bf 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
-@@ -1572,7 +2081,11 @@ engine_result_t engine_get_frame_desc(engine_handle_t handle,
+@@ -1572,7 +2085,11 @@ engine_result_t engine_get_frame_desc(engine_handle_t handle,
      return result;
    }
  
@@ -890,7 +905,7 @@ index fc96613..ce034bf 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1584,8 +2097,17 @@ engine_result_t engine_get_frame_desc(engine_handle_t handle,
+@@ -1584,8 +2101,17 @@ engine_result_t engine_get_frame_desc(engine_handle_t handle,
    }
  
    FrameReadbackLayout layout;
@@ -910,7 +925,7 @@ index fc96613..ce034bf 100644
      layout.width = impl->frame.width;
      layout.height = impl->frame.height;
      layout.stride_bytes = impl->frame.stride_bytes;
-@@ -1614,6 +2136,7 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
+@@ -1614,6 +2140,7 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
                                     "out_pixels is null");
    }
  
@@ -918,7 +933,7 @@ index fc96613..ce034bf 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
-@@ -1621,7 +2144,11 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
+@@ -1621,7 +2148,11 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
      return result;
    }
  
@@ -931,7 +946,7 @@ index fc96613..ce034bf 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1642,15 +2169,19 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
+@@ -1642,15 +2173,19 @@ engine_result_t engine_read_frame_rgba(engine_handle_t handle,
      layout.height = impl->frame.height;
      layout.stride_bytes = impl->frame.stride_bytes;
    } else {
@@ -960,7 +975,7 @@ index fc96613..ce034bf 100644
    }
  
    const size_t required_size =
-@@ -1762,6 +2293,7 @@ engine_result_t engine_send_input(engine_handle_t handle,
+@@ -1762,6 +2297,7 @@ engine_result_t engine_send_input(engine_handle_t handle,
          "engine_input_event_t.struct_size is too small");
    }
  
@@ -968,7 +983,7 @@ index fc96613..ce034bf 100644
    std::lock_guard<std::recursive_mutex> registry_guard(g_registry_mutex);
    engine_handle_s* impl = nullptr;
    auto result = ValidateHandleLocked(handle, &impl);
-@@ -1769,7 +2301,11 @@ engine_result_t engine_send_input(engine_handle_t handle,
+@@ -1769,7 +2305,11 @@ engine_result_t engine_send_input(engine_handle_t handle,
      return result;
    }
  
@@ -981,7 +996,7 @@ index fc96613..ce034bf 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1836,7 +2372,11 @@ engine_result_t engine_set_render_target_iosurface(engine_handle_t handle,
+@@ -1836,7 +2376,11 @@ engine_result_t engine_set_render_target_iosurface(engine_handle_t handle,
      return result;
    }
  
@@ -994,7 +1009,7 @@ index fc96613..ce034bf 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -1877,6 +2417,13 @@ engine_result_t engine_set_render_target_iosurface(engine_handle_t handle,
+@@ -1877,6 +2421,13 @@ engine_result_t engine_set_render_target_iosurface(engine_handle_t handle,
            "failed to attach IOSurface as render target");
      }
      impl->render.iosurface_attached = true;
@@ -1008,7 +1023,7 @@ index fc96613..ce034bf 100644
      spdlog::info("engine_set_render_target_iosurface: attached id={} {}x{}",
                   iosurface_id, width, height);
  
-@@ -1903,7 +2450,7 @@ engine_result_t engine_set_render_target_iosurface(engine_handle_t handle,
+@@ -1903,7 +2454,7 @@ engine_result_t engine_set_render_target_iosurface(engine_handle_t handle,
    return SetHandleErrorAndReturnLocked(
        impl,
        ENGINE_RESULT_NOT_SUPPORTED,
@@ -1017,7 +1032,7 @@ index fc96613..ce034bf 100644
  #endif
  }
  
-@@ -2000,7 +2547,13 @@ engine_result_t engine_get_frame_rendered_flag(engine_handle_t handle,
+@@ -2000,7 +2551,13 @@ engine_result_t engine_get_frame_rendered_flag(engine_handle_t handle,
      return result;
    }
  
@@ -1032,7 +1047,7 @@ index fc96613..ce034bf 100644
    *out_flag = impl->frame.rendered_this_tick ? 1 : 0;
    impl->frame.rendered_this_tick = false;
  
-@@ -2087,7 +2640,11 @@ engine_result_t engine_get_memory_stats(engine_handle_t handle,
+@@ -2087,7 +2644,11 @@ engine_result_t engine_get_memory_stats(engine_handle_t handle,
      return result;
    }
  
@@ -1045,7 +1060,7 @@ index fc96613..ce034bf 100644
    result = ValidateHandleThreadLocked(impl);
    if (result != ENGINE_RESULT_OK) {
      return result;
-@@ -2139,10 +2696,59 @@ const char* engine_get_last_error(engine_handle_t handle) {
+@@ -2139,10 +2700,59 @@ const char* engine_get_last_error(engine_handle_t handle) {
      return g_thread_error.c_str();
    }
    auto* impl = reinterpret_cast<engine_handle_s*>(handle);
@@ -1106,7 +1121,7 @@ index fc96613..ce034bf 100644
  }  // extern "C"
  
  #else
-@@ -2227,7 +2833,6 @@ engine_result_t engine_get_runtime_api_version(uint32_t* out_api_version) {
+@@ -2227,7 +2837,6 @@ engine_result_t engine_get_runtime_api_version(uint32_t* out_api_version) {
    SetThreadError(nullptr);
    return ENGINE_RESULT_OK;
  }
@@ -1114,7 +1129,7 @@ index fc96613..ce034bf 100644
  engine_result_t engine_create(const engine_create_desc_t* desc,
                                engine_handle_t* out_handle) {
    if (desc == nullptr || out_handle == nullptr) {
-@@ -2832,6 +3437,37 @@ const char* engine_get_last_error(engine_handle_t handle) {
+@@ -2832,6 +3441,37 @@ const char* engine_get_last_error(engine_handle_t handle) {
    return impl->last_error.c_str();
  }
  
@@ -1392,19 +1407,26 @@ index 8a8f2d0..ffa96ac 100644
  
  //---------------------------------------------------------------------------
 diff --git a/cpp/core/base/impl/StorageImpl.cpp b/cpp/core/base/impl/StorageImpl.cpp
-index c0a61d1..b440720 100644
+index c0a61d1..88508da 100644
 --- a/cpp/core/base/impl/StorageImpl.cpp
 +++ b/cpp/core/base/impl/StorageImpl.cpp
-@@ -16,6 +16,8 @@
+@@ -16,8 +16,15 @@
  #include <filesystem>
  #include <algorithm>
  #include <set>
 +#include <mutex>
++#include <atomic>
++#include <chrono>
 +#include <unordered_map>
  #include <sys/stat.h>
  #include <vector>
++#ifndef _WIN32
++#include <unistd.h>
++#endif
  #include "MsgIntf.h"
-@@ -94,6 +96,9 @@ public:
+ 
+ #include "StorageImpl.h"
+@@ -94,6 +101,9 @@ public:
  
      void GetLocallyAccessibleName(ttstr &name) override;
  
@@ -1414,7 +1436,7 @@ index c0a61d1..b440720 100644
      void GetLocalName(ttstr &name);
  };
  
-@@ -326,7 +331,10 @@ static int _utf8_strcasecmp_nfc(const char *a, const char *b) {
+@@ -326,7 +336,10 @@ static int _utf8_strcasecmp_nfc(const char *a, const char *b) {
  #include <TargetConditionals.h>
  #endif
  
@@ -1426,7 +1448,7 @@ index c0a61d1..b440720 100644
  const std::vector<std::string> &TVPGetApplicationHomeDirectory();
  const std::vector<ttstr> &_getPrefixPath() {
      static std::vector<ttstr> ret;
-@@ -346,10 +354,37 @@ const std::vector<std::string> &_getHomeDir() {
+@@ -346,10 +359,37 @@ const std::vector<std::string> &_getHomeDir() {
      }
      return ret;
  }
@@ -1465,7 +1487,7 @@ index c0a61d1..b440720 100644
      ttstr newname;
  
      const tjs_char *ptr = name.c_str();
-@@ -417,7 +452,12 @@ void tTVPFileMedia::GetLocallyAccessibleName(ttstr &name) {
+@@ -417,25 +457,47 @@ void tTVPFileMedia::GetLocallyAccessibleName(ttstr &name) {
          ptr += 2; // skip "./"
          newname.Clear();
      }
@@ -1479,7 +1501,28 @@ index c0a61d1..b440720 100644
      {
          std::string prefix = "/";
          prefix += tTJSNarrowStringHolder(ptr).Buf;
-@@ -432,6 +472,9 @@ void tTVPFileMedia::GetLocallyAccessibleName(ttstr &name) {
+         static const std::vector<ttstr> &prefixPath = _getPrefixPath();
+         static const std::vector<std::string> &homeDir = _getHomeDir();
+-        spdlog::debug("iOS GetLocallyAccessibleName: prefix='{}', homeDir count={}", prefix, homeDir.size());
++        // [patch 0025b] 探针日志大限流：真机实证扩展名回退探测期这些
++        // debug 行每次 miss 3~4 条、且 flush_on(trace) 每行刷盘——
++        // I/O 等待本身就是「Run() 单帧数秒、CPU≈0」的主成本。留一个
++        // 节流计数器，仍能看见探针规模但不再逐条写盘。
++        static std::atomic<int> s_probe_miss_count{0};
++        const int probe_seq = s_probe_miss_count.fetch_add(1);
++        const bool probe_log = (probe_seq < 20) || (probe_seq % 256 == 0);
++        if(probe_log) {
++            spdlog::debug("iOS GetLocallyAccessibleName: prefix='{}', homeDir count={} (#{})",
++                          prefix, homeDir.size(), probe_seq);
++        }
+         for(int i = 0; i < (int)prefixPath.size(); ++i) {
+             const std::string &dir = homeDir[i];
+-            spdlog::debug("  homeDir[{}]='{}' prefixPath[{}]='{}'", i, dir, i, prefixPath[i].AsNarrowStdString());
++            if(probe_log) {
++                spdlog::debug("  homeDir[{}]='{}' prefixPath[{}]='{}'", i, dir, i, prefixPath[i].AsNarrowStdString());
++            }
+             if(prefix.length() < dir.length())
+                 continue;
              std::string actualPrefix = prefix.substr(0, dir.length());
              if(!_utf8_strcasecmp(actualPrefix.c_str(), dir.c_str())) {
                  newname = prefixPath[i];
@@ -1489,7 +1532,119 @@ index c0a61d1..b440720 100644
                  ptr += prefixPath[i].length();
                  while(*ptr && *ptr == TJS_W('/'))
                      ++ptr;
-@@ -484,80 +527,16 @@ void tTVPFileMedia::GetLocallyAccessibleName(ttstr &name) {
+-                spdlog::debug("  iOS prefix matched! newname='{}', remaining ptr='{}'", newname.AsNarrowStdString(), tTJSNarrowStringHolder(ptr).Buf);
++                if(probe_log) {
++                    spdlog::debug("  iOS prefix matched! newname='{}', remaining ptr='{}'", newname.AsNarrowStdString(), tTJSNarrowStringHolder(ptr).Buf);
++                }
+                 break;
+             }
+         }
+@@ -448,22 +510,91 @@ void tTVPFileMedia::GetLocallyAccessibleName(ttstr &name) {
+         if(ptr_end == ptr)
+             break;
+         const tjs_char *ptr_cur = ptr;
+-        tTJSNarrowStringHolder walker(ttstr(ptr, ptr_end - ptr).c_str());
++        const ttstr comp_ttstr(ptr, ptr_end - ptr);
++        tTJSNarrowStringHolder walker(comp_ttstr.c_str());
+         while(*ptr_end && *ptr_end == TJS_W('/'))
+             ++ptr_end;
+         ptr = ptr_end;
+ 
++        newname += "/";
++#if defined(__APPLE__)
++        // [patch 0025b] 目录列表缓存：扩展名回退探测在同一目录里对
++        // ~10 个候选各做一次 opendir+readdir+NFC 全扫（真机实测单个
++        // 事件处理器内一个图像名可引爆数百次扫描 → Run() 单帧 3~17s、
++        // 窗口 CPU≈0 的纯 I/O 等待）。按目录路径做 2s TTL 的列表缓存，
++        // 并在做 NFC 纠正前先用字面 stat 兜底——新写入的文件（savedata
++        // 等）即使撞上过期列表也能先被 stat 命中，语义与原版一致。
++        const std::string dirKey = tTJSNarrowStringHolder(newname.c_str()).Buf;
++        struct won_DirEntries {
++            std::chrono::steady_clock::time_point t;
++            std::vector<std::string> names;
++        };
++        static std::mutex s_dir_mtx;
++        static std::unordered_map<std::string, won_DirEntries> s_dir_cache;
++
++        // 字面 stat 快路径：路径完全对（含大小写）时零扫描
++        {
++            std::string literal = dirKey + walker.Buf;
++            if(::access(literal.c_str(), F_OK) == 0) {
++                newname += comp_ttstr;
++                continue;
++            }
++        }
++
++        std::vector<std::string> listing;
++        bool have_listing = false;
++        {
++            const auto now = std::chrono::steady_clock::now();
++            std::lock_guard<std::mutex> lk(s_dir_mtx);
++            auto it = s_dir_cache.find(dirKey);
++            if(it != s_dir_cache.end() &&
++               now - it->second.t < std::chrono::milliseconds(2000)) {
++                listing = it->second.names;
++                have_listing = true;
++            }
++        }
++        if(!have_listing) {
++            if(DIR *dirp = opendir(dirKey.c_str())) {
++                std::vector<std::string> names;
++                names.reserve(256);
++                while(struct dirent *direntp = readdir(dirp))
++                    names.emplace_back(direntp->d_name);
++                closedir(dirp);
++                {
++                    std::lock_guard<std::mutex> lk(s_dir_mtx);
++                    if(s_dir_cache.size() > 256)
++                        s_dir_cache.clear();
++                    s_dir_cache[dirKey] =
++                        {std::chrono::steady_clock::now(), names};
++                }
++                listing = std::move(names);
++                have_listing = true;
++            }
++        }
++        if(have_listing) {
++            bool found = false;
++            for(const auto &entry : listing) {
++                if(!_utf8_strcasecmp_nfc(walker, entry.c_str())) {
++                    newname += entry.c_str();
++                    found = true;
++                    break;
++                }
++            }
++            if(!found) {
++                newname += ptr_cur;
++                break;
++            }
++        } else {
++            newname += ptr_cur;
++            break;
++        }
++#else
+         DIR *dirp;
+         struct dirent *direntp;
+-        newname += "/";
+         if((dirp = opendir(tTJSNarrowStringHolder(newname.c_str())))) {
+             bool found = false;
+             while((direntp = readdir(dirp)) != nullptr) {
+-#if defined(__APPLE__)
+-                if(!_utf8_strcasecmp_nfc(walker, direntp->d_name)) {
+-#else
+                 if(!_utf8_strcasecmp(walker, direntp->d_name)) {
+-#endif
+                     newname += direntp->d_name;
+                     found = true;
+                     break;
+@@ -478,86 +609,23 @@ void tTVPFileMedia::GetLocallyAccessibleName(ttstr &name) {
+             newname += ptr_cur;
+             break;
+         }
++#endif
+     }
+ 
+ #endif
      name = newname;
  }
  
@@ -1573,7 +1728,7 @@ index c0a61d1..b440720 100644
  }
  //---------------------------------------------------------------------------
  
-@@ -723,22 +702,16 @@ static tTVPArchive *(*ArchiveCreators[])(
+@@ -723,22 +791,16 @@ static tTVPArchive *(*ArchiveCreators[])(
  // TVPOpenArchive
  //---------------------------------------------------------------------------
  tTVPArchive *TVPOpenArchive(const ttstr &name, bool normalizeFileName) {

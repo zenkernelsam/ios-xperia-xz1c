@@ -31,6 +31,10 @@ abstract class EngineBridgeLike {
 
   Future<int> engineCreate({String? writablePath, String? cachePath});
   Future<int> engineDestroy();
+
+  /// [0026] _exit 内核级退出：跳过静态析构，永不返回。
+  /// 返回 false = FFI 不可用，调用方应退回 dart:io exit。
+  bool engineForceExit(int code);
   Future<int> engineOpenGameAsync(String gameRootPath, {String? startupScript});
 
   Future<int?> engineGetStartupState();
@@ -72,6 +76,10 @@ abstract class EngineBridgeLike {
   });
   Future<void> notifyFrameAvailable({required int textureId});
   Future<void> disposeIOSurfaceTexture({required int textureId});
+
+  /// 请求宿主拉起一个新的本 app 实例（iOS 走 LiveContainer URL scheme；
+  /// macOS 用不到——Dart 侧直接 `open -n`）。返回 false = 不支持/失败。
+  Future<bool> relaunchApp();
 }
 
 /// 生产实现：把每个调用原样转发给插件。
@@ -105,6 +113,9 @@ class PluginEngineBridgeAdapter implements EngineBridgeLike {
 
   @override
   Future<int> engineDestroy() => _bridge.engineDestroy();
+
+  @override
+  bool engineForceExit(int code) => _bridge.engineForceExit(code);
 
   @override
   Future<int> engineOpenGameAsync(String gameRootPath, {String? startupScript}) =>
@@ -208,4 +219,7 @@ class PluginEngineBridgeAdapter implements EngineBridgeLike {
   @override
   Future<void> disposeIOSurfaceTexture({required int textureId}) =>
       _bridge.disposeIOSurfaceTexture(textureId: textureId);
+
+  @override
+  Future<bool> relaunchApp() => _bridge.relaunchApp();
 }

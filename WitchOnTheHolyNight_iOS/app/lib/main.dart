@@ -297,7 +297,12 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
       body: Stack(
         children: [
           Positioned.fill(child: _buildStage(textureId)),
-          if (!_booting && textureId == null) Positioned.fill(child: _buildFailurePage(root)),
+          // exitgame 落定页：引擎主动终止后盖在最上层（此时 textureId 已 null，
+          // 不加 engineTerminated 条件的话会先闪一下红色失败页再被盖住）。
+          if (_engine.engineTerminated)
+            Positioned.fill(child: _buildExitedPage()),
+          if (!_booting && textureId == null && !_engine.isExiting)
+            Positioned.fill(child: _buildFailurePage(root)),
           if (_booting) Positioned.fill(child: _buildBootingPage()),
           Positioned(top: 8, right: 8, child: _buildPanelEntry()),
           // 面板：宽度按屏幕自适应（手机上 420 太宽会把主页面文字挤住），
@@ -503,6 +508,77 @@ class _GameShellState extends State<GameShell> with WidgetsBindingObserver {
                 FilledButton(
                   onPressed: () => setState(() => _panelOpen = true),
                   child: const Text('查看日志'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// exitgame 落定页：引擎已干净拆卸，进程还活着，等用户收尾。
+  /// 保留日志尾部（用户要看「退出前引擎最后在干嘛」）+ 三个动作：
+  /// 退出游戏 / 重启游戏 / 复制完整日志。
+  Widget _buildExitedPage() {
+    final logTail = DLog.tail(60).join('\n');
+    return Container(
+      color: const Color(0xFF0B0D14),
+      padding: const EdgeInsets.all(20),
+      child: SafeArea(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('游戏已退出',
+                style: TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 6),
+            Text('引擎已正常停止（${_engine.status}）。进程仍在，等待收尾动作：',
+                style: const TextStyle(color: Colors.white70, fontSize: 13)),
+            const SizedBox(height: 12),
+            Expanded(
+              child: Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.5),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: Colors.white12),
+                ),
+                child: SingleChildScrollView(
+                  child: SelectableText(
+                    logTail.isEmpty ? '（无日志）' : logTail,
+                    style: const TextStyle(
+                        color: Colors.white54, fontSize: 10, fontFamily: 'Menlo'),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                FilledButton.icon(
+                  onPressed: _engine.exitNow,
+                  icon: const Icon(Icons.power_settings_new, size: 18),
+                  label: const Text('退出游戏'),
+                ),
+                const SizedBox(width: 12),
+                FilledButton.tonalIcon(
+                  onPressed: () => unawaited(_engine.restartApp()),
+                  icon: const Icon(Icons.restart_alt, size: 18),
+                  label: const Text('重启游戏'),
+                ),
+                const SizedBox(width: 12),
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    await Clipboard.setData(
+                        ClipboardData(text: await DLog.readAll()));
+                    if (!mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('完整日志已复制')),
+                    );
+                  },
+                  icon: const Icon(Icons.copy_all, size: 18),
+                  label: const Text('复制日志'),
                 ),
               ],
             ),

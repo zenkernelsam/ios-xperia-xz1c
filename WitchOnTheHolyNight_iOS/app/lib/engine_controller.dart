@@ -24,10 +24,14 @@
 // 「要不要给 iOS 补 IOSurface 通路」的依据。
 
 import 'dart:async';
+import 'dart:ffi';
 import 'dart:io';
 import 'dart:ui' as ui;
 
+import 'package:ffi/ffi.dart';
+
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_engine_bridge/flutter_engine_bridge.dart';
 
 import 'debug_log.dart';
@@ -60,7 +64,26 @@ class EngineController extends ChangeNotifier {
     this.frameWatchdogTimeout = const Duration(seconds: 60),
     this.frameDumpDir,
     this.frameDumpLimit = 8,
-  }) : _bridge = bridge ?? PluginEngineBridgeAdapter();
+  }) : _bridge = bridge ?? PluginEngineBridgeAdapter() {
+    // [0026] macOS 关窗→NSApplication terminate 直接 exit()，
+    // 静态析构碾过存活引擎线程 → abort 循环关不掉。
+    // AppDelegate 先拦下 terminate（terminateLater），经 channel 请求
+    // 这里跑完 stop() 再 engineForceExit → _exit 内核退出。
+    try {
+      const MethodChannel('flutter_engine_bridge').setMethodCallHandler(
+        (call) async {
+          if (call.method == 'requestShutdown') {
+            DLog.i('engine', '收到宿主退出请求——停引擎后 _exit');
+            await _shutdownThenForceExit();
+          }
+          return null;
+        },
+      );
+    } on Object {
+      // 单测环境没有 WidgetsFlutterBinding：channel 注册不了就跳过，
+      // 宿主关闭路径本来也只存在于真机 App。
+    }
+  }
 
   final EngineBridgeLike _bridge;
 
@@ -895,22 +918,105 @@ class EngineController extends ChangeNotifier {
   // ---- 收尾 --------------------------------------------------------------
 
   bool _terminating = false;
+  bool _engineTerminated = false;
 
-  /// 引擎主动终止（游戏内 exitgame → TVPTerminated）：干净 stop 后退出进程。
-  /// LiveContainer 里进程退出即回到启动器 —— 这正是用户预期的「退出游戏」。
+  /// 引擎已请求终止并完成拆卸（exitgame → TVPTerminated → stop() 走完）。
+  /// UI 据此切到「游戏已退出」页——不再一闪而过直接 _exit。
+  bool get engineTerminated => _engineTerminated;
+
+  /// 终止流程已经开始（stop 进行中或已完成）。UI 用它提前压住失败页：
+  /// stop() 里 textureId 先 null、engineTerminated 还没置位，中间几百毫秒
+  /// 若没这个门闩就会闪一下红色的「资源未就绪」页。
+  bool get isExiting => _terminating;
+
+  /// 引擎主动终止（游戏内 exitgame → TVPTerminated）：干净 stop 后
+  /// **停留在退出页**，由用户按「退出游戏 / 重启游戏」收尾。
+  /// 直接 _exit 会闪一下再消失（实测观感像闪退），改成有收有据的落页。
   Future<void> _terminateAndExit() async {
     if (_terminating) return;
     _terminating = true;
-    DLog.i('engine', '引擎请求终止（exitgame）—— 停止引擎并退出进程');
-    _setStatus('已退出');
+    DLog.i('engine', '引擎请求终止（exitgame）—— 停止引擎，落退出页');
+    _setStatus('正在停止引擎…');
     try {
-      await stop();
+      await stop().timeout(const Duration(seconds: 5), onTimeout: () {
+        DLog.w('engine', '停止引擎超时 5s——仍落退出页（退出按钮走 _exit 保底）');
+      });
     } catch (err) {
-      DLog.w('engine', '终止收尾异常（仍退出进程）', err);
+      DLog.w('engine', '终止收尾异常（仍落退出页）', err);
     }
-    // 给日志 flush 一点时间（DLog 文件写入是异步的）
+    // 给日志 flush 一点时间（DLog 文件写入是异步的），再亮退出页
     await Future<void>.delayed(const Duration(milliseconds: 300));
-    exit(0);
+    _engineTerminated = true;
+    _setStatus('游戏已退出');
+  }
+
+  /// 退出页「退出游戏」按钮：内核级退出当前进程。
+  /// LiveContainer 下进程消失即回到启动器；macOS 下窗口随之关闭。
+  void exitNow() {
+    DLog.i('engine', '退出页：用户选择退出游戏 → _exit(0)');
+    _forceExit(0);
+  }
+
+  /// 退出页「重启游戏」按钮：先让新实例起来，再让当前进程消失。
+  ///   · macOS：`execv` 原地换进程映像——重生实例与「直接 exec」完全同构。
+  ///     实测 `open -n`（LaunchServices/launchd 上下文）必现 shader 编译
+  ///     失败（ANGLE/Metal 编译器服务在 launchd 上下文拿不到），execv
+  ///     继承当前 environ/父进程关系，无此问题；且映像替换是原子的，
+  ///     不存在双实例并存的竞态窗口。
+  ///   · iOS/LiveContainer：插件开 livecontainer:// URL，LC 起新实例；
+  ///     不在 LC 下（直装）scheme 未注册 → 返回 false → 仍 _exit，
+  ///     用户手动重开。
+  Future<void> restartApp() async {
+    DLog.i('engine', '退出页：用户选择重启游戏 → relaunch + _exit');
+    try {
+      if (Platform.isMacOS) {
+        final exe = Platform.resolvedExecutable;
+        DLog.i('engine', 'macOS 重启走 execv：$exe');
+        // 给日志 flush 留一点窗口再换映像（execv 成功不返回）。
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        final execv = DynamicLibrary.process().lookupFunction<
+            Int32 Function(Pointer<Utf8>, Pointer<Pointer<Utf8>>),
+            int Function(Pointer<Utf8>, Pointer<Pointer<Utf8>>)>('execv');
+        final pathP = exe.toNativeUtf8();
+        final argv = calloc<Pointer<Utf8>>(2)
+          ..[0] = pathP
+          ..[1] = nullptr;
+        execv(pathP, argv);
+        // 能走到这里说明 execv 失败（成功即换映像不返回）——退回 _exit。
+        DLog.w('engine', 'execv 返回了（errno 见系统日志）——退回 _exit');
+      } else {
+        final launched = await _bridge.relaunchApp();
+        DLog.i('engine', 'relaunch 结果=$launched——当前进程即将退出');
+        // 给 LC 收 URL→起新进程留一点窗口，再退出自己。
+        await Future<void>.delayed(
+            Duration(milliseconds: launched ? 900 : 300));
+      }
+    } catch (err) {
+      DLog.w('engine', '重启拉起异常（仍将退出进程）', err);
+    }
+    _forceExit(0);
+  }
+
+  /// [0026] 统一退出点：优先 _exit 内核级退出（跳过静态析构——存活
+  /// 引擎线程在 exit() 的析构阶段会撞死 mutex → abort 循环关不掉；
+  /// _exit 线程随进程直接消失）。FFI 不可用时退回 dart:io exit。
+  void _forceExit(int code) {
+    if (!_bridge.engineForceExit(code)) {
+      exit(code);
+    }
+  }
+
+  /// 宿主（macOS AppDelegate terminateLater）请求的关闭路径：
+  /// 与 exitgame 相同——停引擎 → _exit。
+  Future<void> _shutdownThenForceExit() async {
+    try {
+      await stop().timeout(const Duration(seconds: 5), onTimeout: () {
+        DLog.w('engine', '宿主请求退出：停止超时 5s——直接 _exit');
+      });
+    } catch (err) {
+      DLog.w('engine', '宿主请求退出收尾异常（仍 _exit）', err);
+    }
+    _forceExit(0);
   }
 
   Future<void> stop() async {
@@ -930,14 +1036,20 @@ class EngineController extends ChangeNotifier {
     final docsDir = _documentsPath;
     if (docsDir != null) _mirrorEngineRuntimeLog(docsDir);
     if (_textureId != null) {
+      // [0026] 关闭卡死定位：disposeTexture / engineDestroy 是 FFI/MethodChannel
+      // 同步阻塞点——某一步不回来就把 UI isolate 拖死（load 圈画面冻结）。
+      DLog.i('engine', '停止阶段: disposeTexture 前');
       if (_framePath == FramePath.iosurface) {
         await _bridge.disposeIOSurfaceTexture(textureId: _textureId!);
       } else {
         await _bridge.disposeTexture(textureId: _textureId!);
       }
       _textureId = null;
+      DLog.i('engine', '停止阶段: disposeTexture 后');
     }
+    DLog.i('engine', '停止阶段: engineDestroy 前');
     await _bridge.engineDestroy();
+    DLog.i('engine', '停止阶段: engineDestroy 后');
     _started = false;
     _startupSucceeded = false;
     _framePath = FramePath.unknown;

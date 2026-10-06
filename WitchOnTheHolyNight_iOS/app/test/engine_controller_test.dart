@@ -85,6 +85,12 @@ class FakeEngineBridge implements EngineBridgeLike {
   String engineGetRendererInfo() => 'FakeGLES';
 
   @override
+  bool engineForceExit(int code) => true; // 真实实现 _exit 不返回；测试假装已退出
+
+  @override
+  Future<bool> relaunchApp() async => false; // 测试环境无宿主可拉起
+
+  @override
   Future<int> engineCreate({String? writablePath, String? cachePath}) async {
     calls.add('create:w=$writablePath:c=$cachePath');
     return 0;
