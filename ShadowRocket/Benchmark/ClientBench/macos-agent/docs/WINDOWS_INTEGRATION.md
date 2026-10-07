@@ -184,6 +184,45 @@ Test names: `replay_verify` (ret=80 byte-exact AEAD), `replay_detached_verify`,
 `replay_afternm_verify` (ret=0), `replay_hwscan`, `replay_bench_16k`,
 `replay_bench_1364`, `replay_chacha_bench`.
 
+## 4b. socks_core_throughput rows (sbench --json)
+
+`Benchmark/Archive/ptcall/ipad/sbench.macos` emits merge-contract rows:
+
+```sh
+./sbench.macos run --proto shadowsocks --size-mb 64 --runs 3 \
+  --conns "1 4 8" --warmup 1 --json out.jsonl \
+  --row "scnext|<bin>|-config|sc" --row "xray|xray|run -c|xr" ...
+```
+
+`--proto shadowsocks` (default) uses the in-process SIP004 server;
+`--proto vless|trojan` spawns a **sing-box protocol server** (plaintext
+VLESS/Trojan inbound → direct outbound → client-requested origin) and the
+engine templates carry the matching client outbound — Trojan is plaintext
+too (no TLS in the measured path). `--uuid` sets the VLESS credential.
+
+Contract row fields emitted: `measurement_class=socks_core_throughput`,
+`platform=macos`, `comparison_class=macos-socks-core-throughput`,
+`harness{name:"sbench",rev:git}`, `engine{name,sha256,version,cdhash}`,
+`path{client_edge:"socks5",tunnel:<proto>,cipher:<cipher|"none">,
+outbound_directness:"tunnel"}`, `params{payload_bytes,runs,warmup,
+concurrency[]}`, `results[]{concurrency,median_bytes_per_s,
+cpu_s_per_gib,spread_pct,ttfb_ms,rounds}`, `window{loadavg_1m,
+direct_baseline_bytes_per_s,direct_baseline_by_concurrency,os,arch}`,
+`status`/`reason`/`exit_code` — fail rows keep partial `results`.
+Validated: `clientbench.external.validate_row` accepts all emitted rows.
+
+Verified on this host (`Benchmark/artifacts-mac/`):
+
+| proto | legacy | scnext | xray | sing-box |
+|---|---|---|---|---|
+| shadowsocks aes-256-gcm | 730–1166 MB/s | **~1–3 MB/s, repeated EOF — SS path broken, `fail` row kept** | 560–1043 | 625–1163 |
+| vless (plaintext) | 1258–1966 | 1155–1345 | 995–1484 | 1059–1452 |
+| trojan (plaintext) | 1272–1707 | 830–1313 | 1022–1437 | 1374–1574 |
+
+Baseline `direct` ≈ 2.0–3.0 GB/s per run. scnext's SS failure is an
+engine-side interop issue (SIP004 stream EOF), not a harness bug — VLESS
+and Trojan paths prove its datapath is healthy.
+
 ## 5. Status semantics — identical to Windows ClientBench
 
 `pass`, `fail`, `timeout`, `unsupported`, `unavailable`,

@@ -511,6 +511,81 @@ const tmplXR = `{
                   "method": "@CIPHER@", "password": "@PASSWORD@"}]}}]
 }`
 
+// ---------------- protocol matrix (proto=vless|trojan) ----------------
+//
+// The SS path above stays the default. For --proto=vless|trojan the server
+// side is an external sing-box process (vless/trojan inbound -> direct
+// outbound -> dials the client-requested origin) and the engine carries a
+// matching client outbound. Plaintext VLESS / Trojan (no TLS) — the matrix
+// measures the engine's datapath, not TLS handshakes; TLS variants are a
+// separate knob for a later run.
+
+// scnext/legacy parse the VLESS uuid from `password` (vmess.rs:329):
+// `uuid` is bookkeeping only. Both keys set so either reader works.
+const tmplSCVLESS = `{"listen": "127.0.0.1:@PORT@",
+ "servers": [{"type": "VLESS", "host": "127.0.0.1", "port": @SSPORT@,
+              "password": "@PASSWORD@", "uuid": "@PASSWORD@"}]}`
+
+const tmplGOVLESS = `{"inbounds": [{"type": "mixed", "listen": "127.0.0.1", "port": @PORT@}],
+ "servers": [{"type": "VLESS", "host": "127.0.0.1", "port": @SSPORT@,
+              "password": "@PASSWORD@", "uuid": "@PASSWORD@"}]}`
+
+const tmplSBVLESS = `{
+  "log": {"level": "error"},
+  "inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": @PORT@}],
+  "outbounds": [{"type": "vless", "server": "127.0.0.1", "server_port": @SSPORT@,
+                 "uuid": "@PASSWORD@"}]
+}`
+
+const tmplXRVLESS = `{
+  "log": {"loglevel": "error"},
+  "inbounds": [{"listen": "127.0.0.1", "port": @PORT@, "protocol": "socks",
+                "settings": {"udp": false}}],
+  "outbounds": [{"protocol": "vless", "settings": {"vnext": [{
+                  "address": "127.0.0.1", "port": @SSPORT@,
+                  "users": [{"id": "@PASSWORD@", "encryption": "none"}]}]}}]
+}`
+
+const tmplSCTROJAN = `{"listen": "127.0.0.1:@PORT@",
+ "servers": [{"type": "Trojan", "host": "127.0.0.1", "port": @SSPORT@,
+              "password": "@PASSWORD@"}]}`
+
+const tmplGOTROJAN = `{"inbounds": [{"type": "mixed", "listen": "127.0.0.1", "port": @PORT@}],
+ "servers": [{"type": "Trojan", "host": "127.0.0.1", "port": @SSPORT@,
+              "password": "@PASSWORD@"}]}`
+
+const tmplSBTROJAN = `{
+  "log": {"level": "error"},
+  "inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": @PORT@}],
+  "outbounds": [{"type": "trojan", "server": "127.0.0.1", "server_port": @SSPORT@,
+                 "password": "@PASSWORD@"}]
+}`
+
+const tmplXRTROJAN = `{
+  "log": {"loglevel": "error"},
+  "inbounds": [{"listen": "127.0.0.1", "port": @PORT@, "protocol": "socks",
+                "settings": {"udp": false}}],
+  "outbounds": [{"protocol": "trojan", "settings": {"servers": [{
+                  "address": "127.0.0.1", "port": @SSPORT@,
+                  "password": "@PASSWORD@"}]}}]
+}`
+
+// sing-box protocol server templates (server role: terminate the tunnel,
+// then dial the client-requested target — same contract as the SS server).
+const sbServerVLESS = `{
+  "log": {"level": "error"},
+  "inbounds": [{"type": "vless", "tag": "in", "listen": "127.0.0.1",
+                "listen_port": @SSPORT@, "users": [{"uuid": "@PASSWORD@"}]}],
+  "outbounds": [{"type": "direct", "tag": "d"}]
+}`
+
+const sbServerTROJAN = `{
+  "log": {"level": "error"},
+  "inbounds": [{"type": "trojan", "tag": "in", "listen": "127.0.0.1",
+                "listen_port": @SSPORT@, "users": [{"password": "@PASSWORD@"}]}],
+  "outbounds": [{"type": "direct", "tag": "d"}]
+}`
+
 // ---------------- run ----------------
 
 type roundStat struct {
@@ -754,16 +829,43 @@ type rowSpec struct {
 	cfg  string // 配置模板: sc|go|sb|xr, 或 @文件
 }
 
-func tmplFor(cfg string) (string, error) {
-	switch cfg {
-	case "sc":
-		return tmplSC, nil
-	case "go":
-		return tmplGO, nil
-	case "sb":
-		return tmplSB, nil
-	case "xr":
-		return tmplXR, nil
+func tmplFor(cfg, proto string) (string, error) {
+	switch proto {
+	case "vless":
+		switch cfg {
+		case "sc":
+			return tmplSCVLESS, nil
+		case "go":
+			return tmplGOVLESS, nil
+		case "sb":
+			return tmplSBVLESS, nil
+		case "xr":
+			return tmplXRVLESS, nil
+		}
+	case "trojan":
+		switch cfg {
+		case "sc":
+			return tmplSCTROJAN, nil
+		case "go":
+			return tmplGOTROJAN, nil
+		case "sb":
+			return tmplSBTROJAN, nil
+		case "xr":
+			return tmplXRTROJAN, nil
+		}
+	case "shadowsocks":
+		switch cfg {
+		case "sc":
+			return tmplSC, nil
+		case "go":
+			return tmplGO, nil
+		case "sb":
+			return tmplSB, nil
+		case "xr":
+			return tmplXR, nil
+		}
+	default:
+		return "", fmt.Errorf("unknown proto %q (shadowsocks|vless|trojan)", proto)
 	}
 	b, err := os.ReadFile(cfg)
 	if err != nil {
@@ -772,17 +874,49 @@ func tmplFor(cfg string) (string, error) {
 	return string(b), nil
 }
 
+// startProtoServer spawns the external sing-box protocol server for
+// --proto=vless|trojan. Returns nil for shadowsocks (in-process server).
+func startProtoServer(proto string, port int, secret string) (*exec.Cmd, error) {
+	var tmpl string
+	switch proto {
+	case "vless":
+		tmpl = sbServerVLESS
+	case "trojan":
+		tmpl = sbServerTROJAN
+	default:
+		return nil, nil
+	}
+	singbox, err := exec.LookPath("sing-box")
+	if err != nil {
+		return nil, fmt.Errorf("sing-box not in PATH (needed as %s server): %w", proto, err)
+	}
+	cfg := strings.NewReplacer("@SSPORT@", strconv.Itoa(port),
+		"@PASSWORD@", secret).Replace(tmpl)
+	cfgPath := fmt.Sprintf("%s/sbench-server-%s-%d.json", os.TempDir(), proto, port)
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(singbox, "run", "-c", cfgPath)
+	logPath := fmt.Sprintf("%s/sbench-server-%s-%d.log", os.TempDir(), proto, port)
+	f, _ := os.Create(logPath)
+	cmd.Stdout, cmd.Stderr = f, f
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return cmd, nil
+}
+
 // runRowOne 一个并发度下跑一行: 启引擎 -> warm-up -> RUNS 轮 -> 杀引擎 -> 报数。
 // 引擎 CPU 用 RUSAGE_CHILDREN 增量(引擎是唯一的子进程), 与 bench.sh 的"只算客户端"不同,
 // 这里算的正是引擎自己 —— 对"哪个引擎更省 CPU"这个问题这才是直接答案。
 // 返回值: (本轮统计, 状态, 原因)。status=="" 表示 pass。
-func runRowOne(r rowSpec, conns, originPort, ssPort int, password, cipherName string,
+func runRowOne(r rowSpec, conns, originPort, ssPort int, password, cipherName, proto string,
 	runs, warmup int, startup time.Duration, sizeMB int) (tpResult, string, string) {
 	if _, err := os.Stat(r.bin); err != nil {
 		fmt.Printf("  %-11s FAIL binary missing: %v\n", r.name, err)
 		return tpResult{}, "unavailable", "engine_binary_missing"
 	}
-	tmpl, err := tmplFor(r.cfg)
+	tmpl, err := tmplFor(r.cfg, proto)
 	if err != nil {
 		fmt.Printf("  %-11s no config template: %v\n", r.name, err)
 		return tpResult{}, "unsupported", "no_config_template"
@@ -871,7 +1005,9 @@ func run(args []string) int {
 	runs := fs.Int("runs", 5, "rounds per row, median is reported")
 	connsList := fs.String("conns", "1 8", "concurrent connections per round")
 	cipherName := fs.String("cipher", "aes-256-gcm", "AEAD cipher (aes-256-gcm | aes-128-gcm | chacha20-ietf-poly1305)")
-	password := fs.String("password", "shadowcore-bench", "Shadowsocks password")
+	protoName := fs.String("proto", "shadowsocks", "tunnel protocol: shadowsocks (in-process server) | vless | trojan (sing-box server)")
+	password := fs.String("password", "shadowcore-bench", "Shadowsocks/Trojan password")
+	uuid := fs.String("uuid", "11111111-2222-3333-4444-555555555555", "VLESS uuid")
 	engName := fs.String("engine-name", "engine", "row label (single-row mode)")
 	engBin := fs.String("engine-bin", "", "engine binary (single-row mode; empty = only direct)")
 	engCfg := fs.String("engine-config", "sc", "config template for single-row mode: sc|go|sb|xr|@file")
@@ -916,6 +1052,11 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "sbench: origin: %v\n", err)
 		return 2
 	}
+	secret := *password
+	if *protoName == "vless" {
+		secret = *uuid
+	}
+	var protoSrv *exec.Cmd
 	if *ssExternal != "" {
 		host, portStr, err := net.SplitHostPort(*ssExternal)
 		if err != nil {
@@ -925,13 +1066,31 @@ func run(args []string) int {
 		_ = host
 		ssPort, _ = strconv.Atoi(portStr)
 		fmt.Printf("[sbench] using external SS server %s\n", *ssExternal)
-	} else if _, err := startSSServer(ssPort, *password, *cipherName); err != nil {
-		fmt.Fprintf(os.Stderr, "sbench: ss server: %v\n", err)
-		return 2
+	} else if *protoName == "shadowsocks" {
+		if _, err := startSSServer(ssPort, *password, *cipherName); err != nil {
+			fmt.Fprintf(os.Stderr, "sbench: ss server: %v\n", err)
+			return 2
+		}
+	} else {
+		var err error
+		protoSrv, err = startProtoServer(*protoName, ssPort, secret)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "sbench: %s server: %v\n", *protoName, err)
+			return 2
+		}
+		defer func() { _ = protoSrv.Process.Kill(); _ = protoSrv.Wait() }()
+		if !waitPort(ssPort, 10*time.Second) {
+			fmt.Fprintf(os.Stderr, "sbench: %s server never listened on :%d\n", *protoName, ssPort)
+			return 2
+		}
 	}
-	fmt.Printf("[sbench] origin :%d  ss :%d (%s)  payload %d MiB  runs %d  conns [%s]\n",
-		originPort, ssPort, *cipherName, *sizeMB, *runs, *connsList)
-	fmt.Printf("[sbench] single process: origin + SS server + SOCKS client (self-contained)\n")
+	fmt.Printf("[sbench] origin :%d  %s :%d (%s)  payload %d MiB  runs %d  conns [%s]\n",
+		originPort, *protoName, ssPort, *cipherName, *sizeMB, *runs, *connsList)
+	if *protoName == "shadowsocks" {
+		fmt.Printf("[sbench] single process: origin + SS server + SOCKS client (self-contained)\n")
+	} else {
+		fmt.Printf("[sbench] origin in-process; %s server = sing-box subprocess\n", *protoName)
+	}
 
 	// contract-row accumulator: one JSON object per engine, results keyed by
 	// concurrency. The direct baseline doubles as the row's window health.
@@ -987,7 +1146,7 @@ func run(args []string) int {
 		}
 
 		for _, row := range rows {
-			res, status, reason := runRowOne(row, conns, originPort, ssPort, *password, *cipherName, *runs, *warmup, *startup, *sizeMB)
+			res, status, reason := runRowOne(row, conns, originPort, ssPort, secret, *cipherName, *protoName, *runs, *warmup, *startup, *sizeMB)
 			a, ok := acc[row.name]
 			if !ok {
 				a = &rowAcc{spec: row}
@@ -1004,8 +1163,12 @@ func run(args []string) int {
 	fmt.Printf("\n[sbench] CPU-s/GB 只算引擎进程(子进程 rusage 增量); origin+SS 服务端与客户端同进程, 不单独计。\n")
 
 	if *jsonPath != "" {
+		cipherLabel := *cipherName
+		if *protoName != "shadowsocks" {
+			cipherLabel = "none" // vless/trojan carry no AEAD cipher field
+		}
 		writeContractRows(*jsonPath, accOrder, acc, directBase,
-			*cipherName, *sizeMB, *runs, *warmup, strings.Fields(*connsList))
+			*protoName, cipherLabel, *sizeMB, *runs, *warmup, strings.Fields(*connsList))
 	}
 	return 0
 }
@@ -1013,7 +1176,7 @@ func run(args []string) int {
 // writeContractRows emits one socks_core_throughput object per engine —
 // the exact schema `clientbench import-throughput` validates.
 func writeContractRows(path string, order []string, acc map[string]*rowAcc,
-	directBase map[int]float64, cipherName string, sizeMB, runs, warmup int, connsList []string) {
+	directBase map[int]float64, protoName, cipherName string, sizeMB, runs, warmup int, connsList []string) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "sbench: --json open: %v\n", err)
@@ -1055,7 +1218,7 @@ func writeContractRows(path string, order []string, acc map[string]*rowAcc,
 				"cdhash":  cdhash(a.spec.bin),
 			},
 			Path: map[string]any{
-				"client_edge": "socks5", "tunnel": "shadowsocks",
+				"client_edge": "socks5", "tunnel": protoName,
 				"cipher": cipherName, "outbound_directness": "tunnel",
 			},
 			Params: map[string]any{
