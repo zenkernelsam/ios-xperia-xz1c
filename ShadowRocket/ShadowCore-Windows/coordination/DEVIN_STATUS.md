@@ -79,12 +79,12 @@ Honest limit: the Mac-specific failure was not reproduced on Windows — the
 fix is the evidenced Next-vs-Legacy divergence, not a proven cure for the
 Mac rows; flagged for re-run on the Mac harness.
 
-status: WORKING
+status: READY_FOR_REVIEW
 iteration: W4-001-R085
 feedback_seen: R085
-candidate_head: UNSET
-candidate_fingerprint: UNSET
-updated_at: 2026-10-07
+candidate_head: a5f8db975151e15636aee1d0a7a486290b35c74b
+candidate_fingerprint: 0eed41be6b4e521e310aeedc4af75fd8e5d48cab31e4cc9ddef82a79dd16fc5d
+updated_at: 2026-10-08
 
 
 ## R084 — 退役根 Go 原型 + 测试栈退避修复(release 全绿 @ b4e58611,threads=10)
