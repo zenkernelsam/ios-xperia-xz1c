@@ -530,3 +530,61 @@ bash <(tr -d '\r' < conv.sh)              # PPM → PNG (零依赖编码器 ppm2
 - 成品 JPEG 质量 92→94; corrected 中间图 q95 全分辨率.
 - CMake: bench.cpp/crop_ppm.cpp 含 main 被 glob 进 .so → duplicate symbol,
   已加入排除名单并注释警示.
+
+## Round 12 — 审核报告 P0/P1 修复批 (AUDIT_REPORT + COMPREHENSIVE_AUDIT)
+
+### P0: BUG-3 角点重排 (warp 入口规范化)
+- 根因: `min(x+y)` 直接定 TL, 上游任何角序异常 (梯形误分/用户编辑绕序) 都会把
+  warp 输出转 90° — 与早前 rotation/页尺寸修复叠加后本层补齐最后一环.
+- 修复: `sc_quad_warp` 入口 `normalize_quad_order` — 质心 atan2 角序统一环序 +
+  min(x+y) 定起点; 检测/吸附/预览hint/用户拖拽/书页劈分全部来源免疫.
+- `_rotateForDisplay` 循环移位逻辑复查: 输入序已规范后无需改动.
+
+### P0: ColorDocumentFilter 精度补齐
+- 审核报告称彩色链"缺失"实为已实现 (WB→illum→unsharp→denoise→b/c); 补齐两处精度差:
+  - `denoise` σr: 固定 28 → **Otsu 阈值/4 自适应** (原版 DenoiseFilter 纸/墨分割强度);
+    Otsu 提取至 sc_internal.h 共享, detect.cpp 去重.
+  - 彩链 b/c: 补 `round(x*10)/10` 0.1 档量化 (原版量化后再走 NEON 算式).
+
+### P1: BUG-1 相册导入加固
+- `preferredCameraDevice: CameraDevice.rear` 防御个别机型 source 误解析;
+  失败/取消 → SnackBar 用户可见提示 + AUTO 重新武装.
+- 新增运行时 `Permission.photos.request()` (permission_handler 按 API 映射:
+  ≤12 → READ_EXTERNAL_STORAGE, 13+ → READ_MEDIA_IMAGES).
+- AndroidManifest: READ_EXTERNAL_STORAGE(maxSdk32) / WRITE_EXTERNAL_STORAGE(maxSdk28)
+  / READ_MEDIA_IMAGES 补齐.
+
+### P1: YCbCr 阴影去除
+- `sc_shadow_remove` 除法校正从逐通道 RGB 除法 → **仅 Y 通道**:
+  RGB→YCbCr(BT.601) → Y'=255·Y/(0.9·bg) → Cb/Cr 原样保留 → YCbCr→RGB.
+- 桌面验证: 非裁剪像素色度漂移 ≤0.5 (纯量化往返); 255 饱和边界漂移为固有
+  色域裁剪, 与原版行为一致. BGRA 格式兼容.
+
+### P1: Flounder 质检门 (替代方案)
+- **发现**: `FlounderArtifactClassificator.mlmodelc` = VisionFeaturePrint + GLM 头,
+  特征网络为 Apple 系统内置, mlmodelc 内仅 16KB GLM 权重 — **架构上不可转 TFLite**
+  (详见 QUESTIONS.md Q1).
+- 等价实现: planarize 位移场**水平斜率折叠门** |d(dW)/dx|>0.35 → reject;
+  相邻条带位移差过大 ⇒ 相邻列采样重叠源行 ⇒ 输出必含重影/折叠伪影.
+
+### P1: 错误处理/坐标/资源
+- `_onPreviewTap`: previewSize null/零值早退 (原静默回退 box 尺寸会错位映射);
+  交换逻辑提取为 `_displayPreviewSize` — MediaQuery 方向感知 (竖屏换/横屏不换),
+  `_QuadPainter` 共用同一计算.
+- `_detectAsync`: `ScImage? img` + `img?.free()` — createImage 抛错也保证
+  恰好释放一次. (Dart 单 isolate 模型下 `_detecting` 标志本身原子, 无需 Lock)
+- `_capture` 失败 → SnackBar + 恢复流/AUTO; 文档删除 → AlertDialog 二次确认.
+- 审计对应项经核实已过时: `_camError` 错误屏+重试、border/page_edit 进度条、
+  文档列表 CircularProgressIndicator — 先前轮次已实现.
+
+### 验证
+- native: g++ 全模块编译通过; shadow 色度保持桌面测试通过.
+- `flutter analyze`: 0 error/warning (25 项 info 均为生成代码/工具脚本既有 lint).
+- `flutter test`: 36/36 通过.
+- `flutter build apk --debug`: 成功.
+
+### 待真机复验
+- 横/竖文档各取向输出比例 (BUG-3 终验)
+- 彩色扫描质量 (Otsu-σr denoise)
+- 相册导入权限弹窗一次 + 导入链
+- 阴影文档无色偏
