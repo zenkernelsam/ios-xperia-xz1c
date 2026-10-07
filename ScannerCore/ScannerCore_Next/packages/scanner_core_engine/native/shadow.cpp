@@ -130,7 +130,10 @@ SC_API SCImage* sc_shadow_remove(const SCImage* src, int32_t colorMode) {
   std::vector<float> bg((size_t)sw * sh);
   flood_effuse_bg(L, sw, sh, bg);
 
-  // 3) 光度学应用 out = 255·px/(0.9·bg)  (bg 双线性回升, 行带并行)
+  // 3) 光度学应用 (YCbCr 色彩空间, 原版一致):
+  //    仅 Y 通道做除法校正 Y' = 255·Y/(0.9·bg), Cb/Cr 原样保留 →
+  //    色差分量不受亮度重缩放影响, 彩色文档不产生色偏.
+  //    BT.601 全幅: Y=.299R+.587G+.114B  Cb=−.169R−.331G+.5B+128  Cr=.5R−.419G−.081B+128
   sccore::parallel_rows(h, [&](int y) {
     uint8_t* row = out->data + (size_t)y * out->rowBytes;
     float fy = (y + 0.5f) * sh / h - 0.5f;
@@ -149,8 +152,19 @@ SC_API SCImage* sc_shadow_remove(const SCImage* src, int32_t colorMode) {
                 bg[(size_t)y1 * sw + x1] * wx * wy;
       b = std::max(b * 0.9f, 1.f);            // vDSP_vsmul ×0.9
       if (ch >= 3) {
-        for (int c = 0; c < 3; ++c)
-          p[c] = (uint8_t)std::clamp(p[c] * 255.f / b, 0.f, 255.f);
+        // RGB → YCbCr (BGRA 格式兼容)
+        const int ri = (src->format == 1) ? 2 : 0, bi = 2 - ri;
+        const float R = p[ri], G = p[1], B = p[bi];
+        const float Y  = 0.299f * R + 0.587f * G + 0.114f * B;
+        const float Cb = -0.1687f * R - 0.3313f * G + 0.5f * B + 128.f;
+        const float Cr = 0.5f * R - 0.4187f * G - 0.0813f * B + 128.f;
+        // Y 除法校正 (色度不动)
+        const float Yn = std::clamp(Y * 255.f / b, 0.f, 255.f);
+        // YCbCr → RGB
+        const float cb = Cb - 128.f, cr = Cr - 128.f;
+        p[ri] = (uint8_t)std::clamp(Yn + 1.402f * cr + 0.5f, 0.f, 255.f);
+        p[1] = (uint8_t)std::clamp(Yn - 0.3441f * cb - 0.7141f * cr + 0.5f, 0.f, 255.f);
+        p[bi] = (uint8_t)std::clamp(Yn + 1.772f * cb + 0.5f, 0.f, 255.f);
       } else {
         p[0] = (uint8_t)std::clamp(p[0] * 255.f / b, 0.f, 255.f);
       }
