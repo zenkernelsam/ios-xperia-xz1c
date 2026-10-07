@@ -159,6 +159,22 @@ SC_API int sc_planarize(const SCImage* src, SCImage** out) {
   // 拒绝: 位移过小(本无需展平) / 场含尖刺离群(伪场)
   if (maxD < 3.f || maxRes > std::max(5.f, maxD * 0.55f)) return 1;
 
+  // ── 5.5 伪影质检门 (替代原版 FlounderArtifactClassificator) ──
+  // 原版 v2 用 CoreML 分类器检查展平结果有无重影/折叠伪影.
+  // 模型依赖 Apple 私有 VisionFeaturePrint (mlmodelc 内仅 16KB GLM 头,
+  // 无特征网络权重) — 不可移植 (见 QUESTIONS.md).
+  // 等价判据: 位移场水平斜率 |d(dW)/dx| 过大 ⇒ 相邻列采样重叠源行
+  // ⇒ 输出重影/折叠. 条带宽 = ww/(kStrips-1) (工作分辨率像素).
+  {
+    const float stripW = (float)ww / (kStrips - 1);  // 工作分辨率条带宽
+    float maxSlope = 0;
+    for (int s = 0; s + 1 < kStrips; ++s)
+      maxSlope = std::max(maxSlope, std::fabs(fdy[s + 1] - fdy[s]) / stripW);
+    if (std::getenv("SC_DEBUG"))
+      printf("[dbg] planarize fold-gate maxSlope=%.3f (limit 0.35)\n", maxSlope);
+    if (maxSlope > 0.35f) return 1;  // 场折叠 → 结果必含重影, 拒绝
+  }
+
   // ── 6) 全分辨率位移网格 + 双线性重采样 ──
   SCImage* dst = sc_image_create(src->width, src->height, src->format);
   if (!dst) return 3;
