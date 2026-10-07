@@ -47,6 +47,23 @@ class _DocumentListScreenState extends State<DocumentListScreen> {
   }
 
   Future<void> _delete(ScanDocument d) async {
+    // 删除不可恢复 — 二次确认 (原版 DeleteDocumentAlert 等效)
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('删除文档'),
+        content: Text('确定删除「${d.name}」吗？${d.pages.length} 页将一并删除，无法恢复。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('删除', style: TextStyle(color: Colors.red)),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
     await StorageService.instance.deleteDocument(d);
     _reload();
   }

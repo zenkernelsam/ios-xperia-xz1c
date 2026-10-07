@@ -14,6 +14,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_mlkit_barcode_scanning/google_mlkit_barcode_scanning.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:scanner_core_engine/scanner_core_engine.dart';
 import 'package:sensors_plus/sensors_plus.dart';
 
@@ -321,30 +322,32 @@ class _CaptureScreenState extends State<CaptureScreen>
       const maxDetectW = 480;
       final step = frame.width > maxDetectW ? (frame.width / maxDetectW).ceil() : 1;
       final sw = frame.width ~/ step, sh = frame.height ~/ step;
-      ScImage img;
-      if (step == 1) {
-        img = engine.createImage(y.bytes, frame.width, frame.height,
-            ScFormat.gray, rowBytes: stride);
-      } else {
-        final small = Uint8List(sw * sh);
-        for (var yy = 0; yy < sh; ++yy) {
-          final srow = yy * step * stride;
-          for (var xx = 0; xx < sw; ++xx) {
-            small[yy * sw + xx] = y.bytes[srow + xx * step];
+      // img 可变释放路径: createImage 抛错时 img 仍 null, finally 空安全跳过;
+      // 任何检测/转换异常都保证恰好释放一次, 不泄漏原生堆
+      ScImage? img;
+      try {
+        if (step == 1) {
+          img = engine.createImage(y.bytes, frame.width, frame.height,
+              ScFormat.gray, rowBytes: stride);
+        } else {
+          final small = Uint8List(sw * sh);
+          for (var yy = 0; yy < sh; ++yy) {
+            final srow = yy * step * stride;
+            for (var xx = 0; xx < sw; ++xx) {
+              small[yy * sw + xx] = y.bytes[srow + xx * step];
+            }
+          }
+          img = engine.createImage(small, sw, sh, ScFormat.gray);
+        }
+        // NN 输入独立 try — planes 异常/格式差异绝不能拖死经典检测链
+        Float32List? rgb192;
+        try {
+          rgb192 = _yuvToRgb192(frame);
+        } catch (e) {
+          if (kDebugMode && (_dbgTick % 25) == 0) {
+            debugPrint('[SCN] rgb192 failed: $e');
           }
         }
-        img = engine.createImage(small, sw, sh, ScFormat.gray);
-      }
-      // NN 输入独立 try — planes 异常/格式差异绝不能拖死经典检测链
-      Float32List? rgb192;
-      try {
-        rgb192 = _yuvToRgb192(frame);
-      } catch (e) {
-        if (kDebugMode && (_dbgTick % 25) == 0) {
-          debugPrint('[SCN] rgb192 failed: $e');
-        }
-      }
-      try {
         _detectOn(img,
             so: _cam?.description.sensorOrientation ?? 0,
             dbgTag: 'frame ${frame.width}x${frame.height} '
@@ -353,7 +356,7 @@ class _CaptureScreenState extends State<CaptureScreen>
                 'detect=${sw}x$sh',
             rgb192: rgb192);
       } finally {
-        img.free();
+        img?.free();
       }
     } catch (e) {
       // 诊断必须可见 — 静默吞错=检测链全灭且无迹可查
@@ -770,14 +773,25 @@ class _CaptureScreenState extends State<CaptureScreen>
     ];
   }
 
+  // previewSize 报告的是传感器方向(横); CameraPreview 按显示方向旋转.
+  // 竖屏显示 → w/h 交换, 横屏显示 → 不交换. null/零值 → null (禁止静默回退
+  // 到 box 尺寸 — 那会把对焦/框选映射到错误坐标系).
+  Size? _displayPreviewSize(CameraController? c) {
+    final ps = c?.value.previewSize;
+    if (ps == null || ps.width <= 0 || ps.height <= 0) return null;
+    final portrait = MediaQuery.of(context).orientation == Orientation.portrait;
+    return portrait ? Size(ps.height, ps.width) : Size(ps.width, ps.height);
+  }
+
   // SPCaptureSession.focusAtPoint: focus+exposure 点 + auto 模式
   void _onPreviewTap(TapUpDetails d, Size box) {
     final c = _cam;
     if (c == null || !c.value.isInitialized) return;
     // CameraPreview = AspectRatio → contain-fit 居中 (上下黑边):
     // 屏幕坐标先映射回预览纹理区再归一化
-    final pw = c.value.previewSize?.height ?? box.width;
-    final ph = c.value.previewSize?.width ?? box.height;
+    final disp = _displayPreviewSize(c);
+    if (disp == null) return;
+    final pw = disp.width, ph = disp.height;
     final scale = math.min(box.width / pw, box.height / ph);
     final ox = (box.width - pw * scale) / 2;
     final oy = (box.height - ph * scale) / 2;
@@ -820,6 +834,10 @@ class _CaptureScreenState extends State<CaptureScreen>
     // 离开取景流程前先解除 AUTO 武装 — 否则倒计时在相册页跑完触发误拍
     _auto.stop();
     _pendingShot = false;
+    // Android≤12 需 READ_EXTERNAL_STORAGE 运行时权限 (13+ Photo Picker 豁免,
+    // permission_handler 按 API 自动映射 Permission.photos; 已授权则瞬时返回)
+    await Permission.photos.request();
+    if (!mounted) { _startAuto(); return; }
     try {
       // preferredCameraDevice: 个别机型 source:gallery 误解析为 camera 时
       // 至少兜底后摄, 而非前置弹窗吓用户 (BUG-1 防御)
@@ -907,6 +925,13 @@ class _CaptureScreenState extends State<CaptureScreen>
       }
     } catch (e) {
       debugPrint('capture failed: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('拍照失败，请重试'),
+                duration: Duration(seconds: 2)));
+      }
+      _startAuto();
+      unawaited(_startStream());
     } finally {
       _capturing = false;
     }
@@ -985,9 +1010,8 @@ class _CaptureScreenState extends State<CaptureScreen>
                         duration: const Duration(milliseconds: 300),
                         child: CustomPaint(
                           painter: _QuadPainter.multi(_dispQuads!,
-                              previewSize: Size(
-                                  c.value.previewSize?.height ?? 1,
-                                  c.value.previewSize?.width ?? 1)),
+                              previewSize: _displayPreviewSize(c) ??
+                                  const Size(1, 1)),
                           child: const SizedBox.expand(),
                         ),
                       ),
