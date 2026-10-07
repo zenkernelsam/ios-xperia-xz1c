@@ -57,32 +57,28 @@ Future<DecodedRgba> _decode(Uint8List bytes, int? maxDim) async {
   return Isolate.run(() => _decodeWorker(bytes, maxDim));
 }
 
-/// 解码+取向烘焙.
-/// EXIF 存在 → 字节直通: 下游所有解码端 (ui codec / worker bakeOrientation)
+/// 解码+取向元数据 (EXIF 唯一真相源).
+/// JPEG → 字节直通: 下游所有解码端 (ui codec / worker bakeOrientation)
 /// 都按 EXIF 转正, 坐标系一致 — 零解码零重编码, 保留拍摄全分辨率.
-/// EXIF 缺失且图像仍横置 → 按传感器朝向转正 (兜底, 全分辨率重编码).
-Future<OrientedPhoto> runOrientJob(
-    Uint8List srcBytes, int? sensorOrientation) async {
+/// 无 EXIF 同样直通: 像素即存储取向, 再转纯属猜测 — 相机 takePicture
+/// 必写 EXIF; 无 EXIF 的横版图 (截图/下载图) 绝不能按宽高比强转竖版.
+/// 非 JPEG → 解码+重编码归一化格式 (解码端已按内嵌取向烘焙像素).
+Future<OrientedPhoto> runOrientJob(Uint8List srcBytes) async {
   final exif = jpegExifOrientation(srcBytes);
-  if (exif != null && exif >= 1 && exif <= 8) {
-    final sz = jpegSize(srcBytes);
-    if (sz != null) {
-      // EXIF 5..8 解码后横竖互换 → 报告显示尺寸
-      final swap = exif >= 5;
-      return (jpeg: srcBytes,
-          width: swap ? sz.$2 : sz.$1, height: swap ? sz.$1 : sz.$2);
-    }
+  final sz = jpegSize(srcBytes);
+  if (sz != null) {
+    // EXIF 5..8 解码后横竖互换 → 报告显示尺寸; 无 EXIF → 存储尺寸即显示尺寸
+    final swap = exif != null && exif >= 5;
+    return (jpeg: srcBytes,
+        width: swap ? sz.$2 : sz.$1, height: swap ? sz.$1 : sz.$2);
   }
   final d = await _decode(srcBytes, kMaxProcDim);
   final td = TransferableTypedData.fromList([d.rgba]);
-  final w = d.w, h = d.h, so = sensorOrientation ?? 0;
+  final w = d.w, h = d.h;
   return Isolate.run(() {
     final engine = ScannerCoreEngine.instance;
-    var sc = engine.createImage(
+    final sc = engine.createImage(
         td.materialize().asUint8List(), w, h, ScFormat.rgba);
-    var rot = 0;
-    if (sc.width > sc.height && (so == 90 || so == 270)) rot = 360 - so;
-    if (rot != 0) { final r = engine.rotate(sc, rot); sc.free(); sc = r; }
     final out =
         (jpeg: encodeJpeg(sc, quality: 95), width: sc.width, height: sc.height);
     sc.free();

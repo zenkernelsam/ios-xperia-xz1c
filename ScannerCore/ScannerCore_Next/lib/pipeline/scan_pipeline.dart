@@ -177,7 +177,15 @@ class AutoRotateStep extends ScanStep {
       deg = await NnRotationDetector.instance
           .detectCcw(px, img.width, img.height);
     }
+    final nnDeg = deg;
     deg ??= engine.detectRotation(img);
+    // ±90 会翻转 AR — 启发式在真机横版图上误判代价高 (16:9→9:16),
+    // 只信 NN (conf≥0.5); 启发式仅保留 180 (保 AR, 倒置修正安全).
+    // NN 模型修复后此门自动放行 NN 的 ±90.
+    if (nnDeg == null && (deg == 90 || deg == 270)) {
+      ctx.trace.add('autoRotate heur±$deg → 0 (无 NN 证实, 防 AR 翻转)');
+      deg = 0;
+    }
     ctx.trace.add('autoRotate deg=$deg'); // 真机定位: 误判旋转一眼可查
     if (deg == 0) { ctx.put(outputKey, img); return; }
     ctx.put(outputKey, engine.rotate(img, deg));

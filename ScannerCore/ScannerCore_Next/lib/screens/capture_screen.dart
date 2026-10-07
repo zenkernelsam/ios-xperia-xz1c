@@ -16,7 +16,6 @@ import 'package:google_mlkit_barcode_scanning/google_mlkit_barcode_scanning.dart
 import 'package:image_picker/image_picker.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:scanner_core_engine/scanner_core_engine.dart';
-import 'package:sensors_plus/sensors_plus.dart';
 
 import '../models/scan_document.dart';
 import '../pipeline/auto_capture.dart';
@@ -93,11 +92,8 @@ class _CaptureScreenState extends State<CaptureScreen>
   // 批量会话文档 — 本次取景已存页归属 (batchMode Done 徽章)
   ScanDocument? _sessionDoc;
 
-  // SPCameraDeviceOrientationTracker — 加速度计推导物理朝向.
-  // 应用锁竖屏时 CameraX 仍写 display EXIF, 横握拍摄会歪 —
-  // 用重力象限算 surfaceRotation 修正拍照取向.
-  StreamSubscription<AccelerometerEvent>? _accelSub;
-  int _surfaceDeg = 0; // 0/90/180/270 (Android Surface.ROTATION_*)
+  // 取向: takePicture JPEG EXIF 唯一真相源 (runOrientJob 直通) —
+  // 不再需要加速度计推导 surfaceRotation 修正式
 
   // sessionDefaults — 跨启动保留取景选项 (色彩/闪光/网格/AUTO)
   final _prefs = CapturePrefs();
@@ -128,17 +124,11 @@ class _CaptureScreenState extends State<CaptureScreen>
       }
     });
     _initCamera();
-    _accelSub = accelerometerEventStream().listen((e) {
-      // surface = round(atan2(-x, y)/90)*90 (portrait→0 左旋→90 倒→180 右旋→270)
-      _surfaceDeg =
-          ((math.atan2(-e.x, e.y) * 180 / math.pi / 90).round() * 90 + 360) % 360;
-    });
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _accelSub?.cancel();
     _auto.stop();
     _stab.stop();
     _focusTimer?.cancel();
@@ -911,9 +901,8 @@ class _CaptureScreenState extends State<CaptureScreen>
             bookMode: _captureMode == 1,
             algoMode: _algoMode,
             colorMode: _colorModel,
-            // pixelBufferOrientation: 拍照所需转正角 = sensor - surface
-            sensorOrientation:
-                (c.description.sensorOrientation - _surfaceDeg + 360) % 360,
+            // takePicture JPEG 自带 EXIF — runOrientJob 字节直通,
+            // 下游解码统一按 EXIF 转正 (EXIF 唯一真相源, 无双转)
             document: widget.document ?? _sessionDoc),
       ));
       if (res is ScanDocument) setState(() => _sessionDoc = res);

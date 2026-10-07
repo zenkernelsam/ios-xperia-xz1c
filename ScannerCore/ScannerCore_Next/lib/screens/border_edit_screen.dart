@@ -26,7 +26,6 @@ class BorderEditScreen extends StatefulWidget {
     this.bookMode = false,
     this.algoMode = 2,
     this.colorMode = 2,
-    this.sensorOrientation,
     this.document,
     this.replacePage,
   });
@@ -36,7 +35,6 @@ class BorderEditScreen extends StatefulWidget {
   final bool bookMode;             // captureMode==1 → 一拍两页
   final int algoMode;              // 取景屏色彩条选定 (sessionDefaults)
   final int colorMode;
-  final int? sensorOrientation;
   final ScanDocument? document; // 追加页模式
   final ScanPage? replacePage; // 页编辑重裁 → 覆盖保存回原页位
 
@@ -80,7 +78,7 @@ class _BorderEditScreenState extends State<BorderEditScreen> {
     try {
       final raw = await File(widget.imagePath).readAsBytes();
       if (raw.isEmpty) throw StateError('photo file empty/missing');
-      final o = await runOrientJob(raw, widget.sensorOrientation);
+      final o = await runOrientJob(raw);
       _baked = o.jpeg;
       _imageSize = Size(o.width.toDouble(), o.height.toDouble());
       _ui = await _decodeCapped(o.jpeg); // 放大镜源图 (≤2048 足够)
