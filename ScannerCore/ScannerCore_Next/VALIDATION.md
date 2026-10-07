@@ -588,3 +588,31 @@ bash <(tr -d '\r' < conv.sh)              # PPM → PNG (零依赖编码器 ppm2
 - 彩色扫描质量 (Otsu-σr denoise)
 - 相册导入权限弹窗一次 + 导入链
 - 阴影文档无色偏
+
+## Round 12b — 深度算法审核补齐 (ALGORITHM_DEEP_AUDIT)
+
+### P0: UnsharpMaskFilter 双重硬门 (1.1)
+- 原实现为软化门 (ad<6→0, ad<18 ramp, luma<235 线性衰减, ±20 clamp).
+- 按审核精确语义改为**硬门**: `mask = (|d|≥6) && (luma<235 || |d|≥20)`
+  — 平坦区零噪点; 高光区仅强边缘可锐化 → 无晕圈.
+- σs=2/σr=30 bilateral 基底 + 三档降采样 {1000/2000/≥3} 先前已对齐.
+
+### P1: DenoiseFilter 形态学掩码链 (1.2)
+- 补齐缺失环节: Otsu 二值化 → **15×15 box blur → 5×5 area-min** 生成
+  "纸面掩码" (255=干净纸面 / 0=墨迹边缘).
+- 分离式两遍前缀和 O(n) 实现 box blur; 分离式 min 滤波.
+- 50% 混合由掩码空间调制: 纸面→0.5 全降噪, 墨迹边缘→0 保细节.
+- σr 已前轮改为 Otsu/4 自适应.
+
+### Tilex 余项核实 — 审核项已全部实现 (3.1/3.2)
+- 19-tap σ3 高斯平滑直方图 ✅ (tile_hist_stats, exp(-i²/18) 归一化核)
+- DAD908 松弛迭代 ✅ (≤20 轮, wmean8+wmix2 加权 + 参考场吸附)
+- 脚点/亮暗分类/边框复制 ✅ — 深度审计对应节为旧版快照, 无需改动.
+
+### BUG-3 Dart 侧补强 (2.1)
+- `_rotateForDisplay` TL 判定 min(x+y) → min(x²+y²) (审核方案1),
+  梯形强透视下更稳; 与 warp 入口 normalize_quad_order 双重保险.
+
+### 验证
+- native g++ 编译通过; `flutter analyze` 无新 issue; 测试 36/36;
+  `flutter build apk --debug` 成功.
