@@ -21,23 +21,9 @@ constexpr int kWorkRes = 256;  // 原版 Hough 工作分辨率
 struct HLine { float theta, rho; int votes; };
 
 // Otsu 阈值分割 → 二值文档掩膜 (亮纸 vs 暗桌面)
-[[maybe_unused]] static int otsu_threshold(const uint8_t* g, int w, int h) {
-  int hist[256] = {0};
-  for (int i = 0; i < w * h; ++i) ++hist[g[i]];
-  int total = w * h; double sum = 0;
-  for (int i = 0; i < 256; ++i) sum += i * hist[i];
-  double sumB = 0, wB = 0, maxVar = 0; int thr = 128;
-  for (int t = 0; t < 256; ++t) {
-    wB += hist[t];
-    if (wB == 0) continue;
-    double wF = total - wB;
-    if (wF == 0) break;
-    sumB += t * hist[t];
-    double mB = sumB / wB, mF = (sum - sumB) / wF;
-    double v = wB * wF * (mB - mF) * (mB - mF);
-    if (v > maxVar) { maxVar = v; thr = t; }
-  }
-  return thr;
+// Otsu 阈值已提升至 sc_internal.h 共享 (sccore::otsu_threshold)
+static inline int otsu_threshold(const uint8_t* g, int w, int h) {
+  return sccore::otsu_threshold(g, w, h);
 }
 
 // 形态学闭运算: 7x7 多数滤波 ×2 — 淹没文字/纹理内孔

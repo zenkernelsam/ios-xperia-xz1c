@@ -260,8 +260,15 @@ static void denoise(SCImage* img, int ch) {
       for (int c = 0; c < C; ++c) small[((size_t)y * sw + x) * C + c] = p[c];
     }
 
-  // σr=28: 约 otsu 阈值/4 的纸面均化强度 (原版 bilateralBackgroundFilter σ)
-  const float s2 = 2.f * 2.f * 2.f, r2inv = 1.f / (2.f * 28.f * 28.f);
+  // σr = Otsu阈值/4 (原版 DenoiseFilter: Otsu 分割自适应纸/墨分离强度)
+  std::vector<uint8_t> slum((size_t)sw * sh);
+  for (size_t i = 0; i < slum.size(); ++i) {
+    const uint8_t* q = small.data() + i * C;
+    slum[i] = (C >= 3) ? sccore::lum(q[0], q[1], q[2]) : q[0];
+  }
+  const int otsu = sccore::otsu_threshold(slum.data(), sw, sh);
+  const float sr = std::clamp(otsu / 4.f, 12.f, 64.f);
+  const float s2 = 2.f * 2.f * 2.f, r2inv = 1.f / (2.f * sr * sr);
 
   std::vector<uint8_t> filt((size_t)sw * sh * C);
   for (int y = 0; y < sh; ++y)
@@ -642,12 +649,15 @@ SC_API SCImage* sc_enhance(const SCImage* src, int32_t algo, int32_t colorMode,
     illum_correct(out, ch);
     unsharp(out, ch, 0.45f, 2);  // 原版 σ2/amount×contentTex → 门控+钳制等效
     denoise(out, ch);
-    if (brightness != 0.f || contrast != 0.f) {
+    // 原版: b/c 先量化到 0.1 档位 (round(b*10)/10)
+    const float qb = std::round(brightness * 10.f) / 10.f;
+    const float qc = std::round(contrast * 10.f) / 10.f;
+    if (qb != 0.f || qc != 0.f) {
       // 原版 NEON 算式 (sub_1000DBA80):
       //   q = p·((1−c)+p·c)  [contrast = p↔p² 二次插值]
       //   out = 255·(q·(1+|b|) − (b<0 ? |b| : 0))
-      const float ab = std::fabs(brightness);
-      const float sub = (brightness < 0.f) ? ab * 255.f : 0.f;
+      const float ab = std::fabs(qb);
+      const float sub = (qb < 0.f) ? ab * 255.f : 0.f;
       const float mul = 1.f + ab;
       const int w = out->width, h = out->height;
       sccore::parallel_rows(h, [&](int y) {
@@ -656,7 +666,7 @@ SC_API SCImage* sc_enhance(const SCImage* src, int32_t algo, int32_t colorMode,
           uint8_t* p = row + (size_t)x * ch;
           for (int c = 0; c < std::min(ch, 3); ++c) {
             float pn = p[c] / 255.f;
-            float q = pn * ((1.f - contrast) + pn * contrast);
+            float q = pn * ((1.f - qc) + pn * qc);
             p[c] = clamp8(q * mul * 255.f - sub);
           }
         }
