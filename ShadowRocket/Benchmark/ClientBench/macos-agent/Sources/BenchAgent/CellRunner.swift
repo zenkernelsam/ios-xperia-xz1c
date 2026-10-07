@@ -65,10 +65,21 @@ struct AgentConfig {
     var socksPorts: [String: UInt16] = [:]   // per-core override (e.g. scnext pinned to 1080)
     var relayStatsPort: UInt16 = 18090       // benchrelay stats listener
     var relayMapPath = ""                    // endpoint map JSON for benchrelay
+    var mapperPort: UInt16 = 19090           // socks5 dst-rewrite mapper (engine cells)
 }
 
 final class CellRunner {
     let ctx: CellContext
+
+    /// Mock counter that proves traversal for each test type.
+    private func mockHitCount(for test: String) -> Int {
+        switch test {
+        case "http_fetch": return ctx.mocks.http.hitCount()
+        case "tcp_echo":   return ctx.mocks.tcpEcho.counts().0
+        case "udp_echo":   return ctx.mocks.udpEcho.count()
+        default:           return 0
+        }
+    }
 
     init(ctx: CellContext) { self.ctx = ctx }
 
@@ -130,7 +141,7 @@ final class CellRunner {
         // snapshot "before" state
         let utunBefore = Set(utunInterfaces(log: ctx.log))
         let routeBefore = routeInterface(for: vHTTP, log: ctx.log) ?? "none"
-        let hitsBefore = ctx.mocks.http.hitCount()
+        let hitsBefore = mockHitCount(for: spec.test)
 
         // -- prepare (saveToPreferences — may need user consent once)
         var prepMs: Double = 0
@@ -373,7 +384,7 @@ final class CellRunner {
         let sampler = ResourceSampler(pid: proc.pid, intervalMs: 150)
         sampler.start()
         let token = "cell-\(spec.cellId)-a\(spec.attempt)"
-        let hitsBefore = ctx.mocks.http.hitCount()
+        let hitsBefore = mockHitCount(for: spec.test)
         let tProbe = Date()
         var pr: ProbeResult
         switch spec.test {
@@ -413,7 +424,7 @@ final class CellRunner {
         // endpoint hit proof
         let endpointHits = spec.test == "http_fetch" ?
             ctx.mocks.http.hitTokens().filter { $0 == token }.count
-            : ctx.mocks.http.hitCount() - hitsBefore
+            : mockHitCount(for: spec.test) - hitsBefore
         c["endpoint_hits"] = endpointHits
         c["mock_counters"] = ctx.mocks.hits()
 
@@ -549,7 +560,7 @@ final class CellRunner {
         let traverses = routeAfter == utun
         if !traverses { limitations.append("route_not_via_utun(\(routeAfter))") }
         let ifB0 = ifBytes(utun)
-        let hitsBefore = ctx.mocks.http.hitCount()
+        let hitsBefore = mockHitCount(for: spec.test)
 
         // probe through the kernel-routed tunnel
         let sampler = ResourceSampler(pid: proc.pid, intervalMs: 150)
@@ -607,7 +618,7 @@ final class CellRunner {
 
         let endpointHits = spec.test == "http_fetch"
             ? ctx.mocks.http.hitTokens().filter { $0 == token }.count
-            : ctx.mocks.http.hitCount() - hitsBefore
+            : mockHitCount(for: spec.test) - hitsBefore
         c["endpoint_hits"] = endpointHits
         c["mock_counters"] = ctx.mocks.hits()
         if let b0 = ifB0, let b1 = ifBytes(utun) {
@@ -649,6 +660,303 @@ final class CellRunner {
             c["status"] = "not_proxy_confirmed"; c["error_class"] = "no_endpoint_hit"
         } else if pktsIn == 0 && spec.test != "tunnel_start" && spec.test != "icmp_echo" {
             c["status"] = "not_proxy_confirmed"; c["error_class"] = "no_relay_packets"
+        } else {
+            c["status"] = "pass"
+        }
+        c["tunnel_traversal_confirmed"] = traverseProof
+        if !limitations.isEmpty {
+            c["measurement_limitation"] = limitations.joined(separator: "; ")
+        }
+        ctx.artifacts.emit(c)
+        return c
+    }
+
+    // ---------------------------------------------------------------
+    // native_utun_engine cell: the ENGINE ITSELF opens the kernel utun
+    // (scnext's Darwin utun backend, sing-box `tun` inbound). Traffic
+    // shape is production-like: probe -> kernel route -> utun -> engine
+    // stack -> engine SOCKS5 upstream -> mapper sing-box -> loopback mock.
+    // The measured process is the engine, not a separate terminator.
+    // Engines without a tun inbound report unsupported/engine_no_tun_inbound.
+    private func engineTunConfig(_ engine: String, mapperPort: UInt16,
+                                 workdir: String, cellId: String) -> (cfgPath: String, argv: [String], selfConfiguresIface: Bool)? {
+        switch engine {
+        case "scnext-tun":
+            let bin = ctx.config.cores["scnext-tun"] ?? ctx.config.cores["scnext"] ?? ""
+            guard !bin.isEmpty else { return nil }
+            let cfg: [String: Any] = [
+                "listen": "127.0.0.1:11099",
+                "tun": ["address": "192.0.2.2", "prefix": 30, "port": 1080, "unit": 0,
+                        "udp_relay": true,
+                        // UDP claim hook installs only when dns is set; the
+                        // dummy upstream is never dialed (no port-53 traffic).
+                        "dns": "127.0.0.1:15353"],
+                "servers": [["type": "Socks5", "host": "127.0.0.1", "port": Int(mapperPort)]],
+                "rules": "FINAL,PROXY",
+            ]
+            let p = "\(workdir)/\(cellId).scnext-tun.json"
+            writeText(p, jsonString(cfg))
+            return (p, [bin, "-config", p], false)
+        case "singbox-tun":
+            let bin = ctx.config.cores["singbox-tun"] ?? ctx.config.cores["singbox"]
+                ?? "/opt/homebrew/bin/sing-box"
+            guard FileManager.default.fileExists(atPath: bin) else { return nil }
+            let cfg: [String: Any] = [
+                "log": ["level": "error"],
+                "inbounds": [[
+                    "type": "tun", "tag": "tun-in",
+                    "address": ["192.0.2.2/30"], "mtu": 1500,
+                    "auto_route": false, "strict_route": false,
+                    "stack": "gvisor",
+                ]],
+                "outbounds": [[
+                    "type": "socks", "tag": "up", "version": "5",
+                    "server": "127.0.0.1", "server_port": Int(mapperPort),
+                ]],
+                "route": ["final": "up"],
+            ]
+            let p = "\(workdir)/\(cellId).singbox-tun.json"
+            writeText(p, jsonString(cfg))
+            return (p, [bin, "run", "-c", p], true)
+        default:
+            return nil
+        }
+    }
+
+    private func mapperConfig(workdir: String, cellId: String,
+                              mapperPort: UInt16) -> String {
+        // sing-box socks5 inbound -> port-keyed direct outbounds with
+        // override to loopback mocks. This substitutes for a real remote
+        // node: the engine encodes the original dst (203.0.113.x) in the
+        // SOCKS5 request and the mapper terminates it locally.
+        let cfg: [String: Any] = [
+            "log": ["level": "error"],
+            "inbounds": [[
+                "type": "socks", "tag": "map-in",
+                "listen": "127.0.0.1", "listen_port": Int(mapperPort),
+            ]],
+            "outbounds": [["type": "direct", "tag": "direct"]],
+            // sing-box >=1.11: dst rewrite lives in route rule actions
+            "route": ["rules": [
+                ["port": 80, "action": "route", "outbound": "direct",
+                 "override_address": "127.0.0.1", "override_port": 18080],
+                ["port": 18081, "action": "route", "outbound": "direct",
+                 "override_address": "127.0.0.1", "override_port": 18081],
+                ["port": 18082, "action": "route", "outbound": "direct",
+                 "override_address": "127.0.0.1", "override_port": 18082],
+            ], "final": "direct"],
+        ]
+        let p = "\(workdir)/\(cellId).mapper.json"
+        writeText(p, jsonString(cfg))
+        return p
+    }
+
+    func runUtunEngineCell(_ spec: CellSpec, engine: String, mapperPort: UInt16) -> [String: Any] {
+        var c = baseCell(spec)
+        c["measurement_class"] = "native_utun_engine"
+        c["provider"] = "engine-tun-inbound"
+        c["engine_name"] = engine
+        var limitations = [String]()
+
+        let knownEngines: Set<String> = ["scnext-tun", "singbox-tun"]
+        if !knownEngines.contains(engine) {
+            c["status"] = "unsupported"
+            c["error_class"] = "engine_no_tun_inbound"
+            c["detail"] = "\(engine) has no tun/device inbound on macOS"
+            ctx.artifacts.emit(c); return c
+        }
+        if getuid() != 0 {
+            c["status"] = "unavailable"; c["error_class"] = "privilege_required"
+            c["detail"] = "engine tun needs root (uid=\(getuid()))"
+            c["privilege"] = "root-required"
+            ctx.artifacts.emit(c); return c
+        }
+        guard let (cfgPath, argv, selfCfg) = engineTunConfig(
+                engine, mapperPort: mapperPort,
+                workdir: ctx.artifacts.dir.appendingPathComponent("work").path,
+                cellId: spec.cellId) else {
+            c["status"] = "unavailable"; c["error_class"] = "engine_binary_missing"
+            c["detail"] = "no binary configured for \(engine)"
+            ctx.artifacts.emit(c); return c
+        }
+
+        let logs = ctx.artifacts.dir.appendingPathComponent("logs")
+        let workdir = ctx.artifacts.dir.appendingPathComponent("work").path
+        let singbox = ctx.config.cores["singbox"] ?? "/opt/homebrew/bin/sing-box"
+        let utunBefore = Set(utunInterfaces(log: ctx.log))
+        let routeBefore = routeInterface(for: "203.0.113.80", log: ctx.log) ?? "none"
+
+        // mapper first: engine's upstream must exist before flows arrive
+        let mapCfg = mapperConfig(workdir: workdir, cellId: spec.cellId, mapperPort: mapperPort)
+        let mapProc = ManagedProcess(
+            label: "sb-mapper",
+            argv: [singbox, "run", "-c", mapCfg],
+            workdir: workdir,
+            stdoutPath: logs.appendingPathComponent("\(spec.cellId).mapper.stdout.log").path,
+            stderrPath: logs.appendingPathComponent("\(spec.cellId).mapper.stderr.log").path)
+        guard mapProc.start() else {
+            c["status"] = "fail"; c["error_class"] = "mapper_spawn_failed"
+            ctx.artifacts.emit(c); return c
+        }
+        c["mapper_pid"] = mapProc.pid
+        var mapperReady = false
+        let mapDl = Date().addingTimeInterval(8)
+        while Date() < mapDl && mapProc.alive {
+            if let s = tryDial("127.0.0.1", mapperPort) { Darwin.close(s); mapperReady = true; break }
+            usleep(50_000)
+        }
+        guard mapperReady else {
+            c["status"] = "fail"; c["error_class"] = "mapper_not_ready"
+            c["detail"] = mapProc.alive ? "socks mapper never listened" : "mapper exited: \(mapProc.exitStatus ?? -1)"
+            _ = mapProc.terminate()
+            ctx.artifacts.emit(c); return c
+        }
+
+        // engine with its own kernel utun
+        let engProc = ManagedProcess(
+            label: engine,
+            argv: argv,
+            workdir: workdir,
+            stdoutPath: logs.appendingPathComponent("\(spec.cellId).engine.stdout.log").path,
+            stderrPath: logs.appendingPathComponent("\(spec.cellId).engine.stderr.log").path)
+        let tSpawn = Date()
+        guard engProc.start() else {
+            c["status"] = "fail"; c["error_class"] = "engine_spawn_failed"
+            _ = mapProc.terminate()
+            ctx.artifacts.emit(c); return c
+        }
+        c["spawn_ms"] = Date().timeIntervalSince(tSpawn) * 1000
+        c["engine_pid"] = engProc.pid
+
+        var utunIf: String? = nil
+        let dl = Date().addingTimeInterval(10)
+        while Date() < dl && engProc.alive {
+            if let u = Set(utunInterfaces(log: ctx.log)).subtracting(utunBefore).sorted().first {
+                utunIf = u; break
+            }
+            usleep(50_000)
+        }
+        guard let utun = utunIf else {
+            c["status"] = "fail"; c["error_class"] = "engine_utun_not_created"
+            c["detail"] = engProc.alive ? "no new utun appeared" : "engine exited: \(engProc.exitStatus ?? -1)"
+            c["exit_code"] = engProc.exitStatus ?? NSNull()
+            _ = engProc.terminate(); _ = mapProc.terminate()
+            ctx.artifacts.emit(c); return c
+        }
+        c["kernel_iface"] = utun
+        c["privilege"] = "root"
+        c["engine_configures_iface"] = selfCfg
+
+        // interface + scoped route (never the default route)
+        if !selfCfg {
+            let cfgCmd = ["/sbin/ifconfig", utun, "192.0.2.2", "192.0.2.1", "up"]
+            let rcfg = runCmd(cfgCmd); ctx.log.add(cfgCmd, exit: rcfg.code, timedOut: rcfg.timedOut)
+            c["ifconfig_exit_code"] = rcfg.code
+        }
+        let rtCmd = ["/sbin/route", "-n", "add", "-net", "203.0.113.0/24", "-interface", utun]
+        let rrt = runCmd(rtCmd); ctx.log.add(rtCmd, exit: rrt.code, timedOut: rrt.timedOut)
+        c["route_add_exit_code"] = rrt.code
+        guard rrt.code == 0 else {
+            c["status"] = "fail"; c["error_class"] = "route_add_failed"; c["detail"] = rrt.err
+            _ = engProc.terminate(); _ = mapProc.terminate()
+            ctx.artifacts.emit(c); return c
+        }
+        c["startup_ms"] = Date().timeIntervalSince(tSpawn) * 1000
+
+        let routeAfter = routeInterface(for: "203.0.113.80", log: ctx.log) ?? "none"
+        c["route_before"] = routeBefore; c["route_after"] = routeAfter
+        let traverses = routeAfter == utun
+        if !traverses { limitations.append("route_not_via_utun(\(routeAfter))") }
+        let ifB0 = ifBytes(utun)
+        let hitsBefore = mockHitCount(for: spec.test)
+
+        let sampler = ResourceSampler(pid: engProc.pid, intervalMs: 150)
+        sampler.start()
+        let token = "cell-\(spec.cellId)-a\(spec.attempt)"
+        let tProbe = Date()
+        var pr: ProbeResult
+        switch spec.test {
+        case "http_fetch":
+            pr = probeHTTP(transport: .tunnel, host: "203.0.113.80", port: 80,
+                           path: "/bench/payload", cellToken: token,
+                           expectedBody: "BENCH-PAYLOAD-")
+        case "tcp_echo":
+            let payload = Data((0..<ctx.config.payloadSize).map { UInt8($0 & 0xff) })
+            pr = probeTCPEcho(transport: .tunnel, host: "203.0.113.81",
+                              port: 18081, payload: payload)
+        case "udp_echo":
+            let payload = Data((0..<min(ctx.config.payloadSize, 1400)).map { UInt8($0 & 0xff) })
+            pr = probeUDPEcho(transport: .tunnel, host: "203.0.113.82",
+                              port: 18082, payload: payload)
+        default:
+            pr = ProbeResult(); pr.ok = false; pr.errorClass = "unknown_test"
+        }
+        c["probe_duration_ms"] = Date().timeIntervalSince(tProbe) * 1000
+        c["connect_ms"] = pr.connectMs ?? NSNull()
+        c["ttfb_ms"] = pr.ttfbMs ?? NSNull()
+        c["duration_ms"] = pr.durationMs ?? NSNull()
+        c["bytes"] = pr.bytes
+        c["http_status"] = pr.httpStatus ?? NSNull()
+        sampler.stop()
+        let s = sampler.summarize()
+        c["total_cpu_ms"] = s.cpu_ms ?? NSNull()
+        c["peak_rss_bytes"] = s.peak_rss ?? NSNull()
+        c["steady_rss_bytes"] = s.steady_rss ?? NSNull()
+        c["idle_rss_bytes"] = s.idle_rss ?? NSNull()
+        c["thread_count"] = s.threads ?? NSNull()
+        c["raw_sample_count"] = s.raw.count
+        ctx.artifacts.writeProcessRecord(spec.cellId, [
+            "pid": engProc.pid, "role": "engine-tun",
+            "kernel_iface": utun, "engine": engine,
+            "samples": s.raw.map { [
+                "ts_ms": $0.ts_ms, "rss": $0.rss_bytes,
+                "cpu_user_ns": $0.cpu_user_ns, "cpu_sys_ns": $0.cpu_sys_ns,
+                "threads": $0.threads, "alive": $0.alive] },
+        ])
+
+        let endpointHits = spec.test == "http_fetch"
+            ? ctx.mocks.http.hitTokens().filter { $0 == token }.count
+            : mockHitCount(for: spec.test) - hitsBefore
+        c["endpoint_hits"] = endpointHits
+        c["mock_counters"] = ctx.mocks.hits()
+        if let b0 = ifB0, let b1 = ifBytes(utun) {
+            c["utun_bytes_in"] = b1.ibytes >= b0.ibytes ? b1.ibytes - b0.ibytes : 0
+            c["utun_bytes_out"] = b1.obytes >= b0.obytes ? b1.obytes - b0.obytes : 0
+        }
+
+        // teardown: SIGTERM engine -> its fd close removes the utun + routes
+        let tStop = Date()
+        let kids = descendantPids(of: engProc.pid)
+        let exitCode = engProc.terminate()
+        let mapperExit = mapProc.terminate()
+        c["teardown_ms"] = Date().timeIntervalSince(tStop) * 1000
+        c["exit_code"] = exitCode
+        c["mapper_exit_code"] = mapperExit
+        var gone = true
+        for _ in 0..<30 where cb_pid_alive(engProc.pid) == 1 { usleep(100_000) }
+        gone = cb_pid_alive(engProc.pid) == 0
+        let utunEnd = Set(utunInterfaces(log: ctx.log))
+        let orphans = kids.filter { cb_pid_alive($0) == 1 }
+        c["cleanup"] = [
+            "engine_exited": gone,
+            "mapper_exited": cb_pid_alive(mapProc.pid) == 0,
+            "utun_removed": !utunEnd.contains(utun),
+            "route_restored": routeInterface(for: "203.0.113.80", log: ctx.log) == routeBefore,
+            "orphans": orphans,
+        ] as [String: Any]
+        c["orphan_process_count"] = orphans.count
+        c["all_descendants_exited"] = orphans.isEmpty && gone
+
+        // pass requires traversal proof through the kernel datapath
+        let traverseProof = traverses &&
+            (spec.test != "http_fetch" || endpointHits > 0)
+        if !pr.ok {
+            c["status"] = pr.errorClass == "echo_timeout" ? "timeout" : "fail"
+            c["error_class"] = pr.errorClass
+        } else if !traverses {
+            c["status"] = "not_proxy_confirmed"; c["error_class"] = "route_bypassed_tunnel"
+        } else if spec.test == "http_fetch" && endpointHits == 0 {
+            c["status"] = "not_proxy_confirmed"; c["error_class"] = "no_endpoint_hit"
         } else {
             c["status"] = "pass"
         }
@@ -776,6 +1084,150 @@ final class CellRunner {
         c["detail"] = detail
         c["measurement_limitation"] =
             "in-process synthetic packets — validates relay engine only; NOT a NetworkExtension measurement"
+        ctx.artifacts.emit(c)
+        return c
+    }
+
+    // ---------------------------------------------------------------
+    // function_replay cell: pttool maps the decrypted iOS appex, applies
+    // dyld rebase/bind fixups, and calls leaf functions (crypto dispatch,
+    // libsodium encrypt_detached). This measures the appex's function
+    // layer only — it is never tunnel throughput.
+    func runReplayCell(_ spec: CellSpec) -> [String: Any] {
+        var c = baseCell(spec)
+        c["measurement_class"] = "function_replay"
+        c["comparison_class"] = "macos-function-replay"
+        c["provider"] = "mapped-appex-pttool"
+
+        let root = findRepoRoot()
+        let appex = ctx.config.cores["ptreplay"]
+            ?? ctx.config.cores["packettunnel"]
+            ?? "\(root)/binaries/PacketTunnel"
+        let pttool = ctx.config.cores["pttool"]
+            ?? "\(root)/Benchmark/Archive/ptcall/pttool"
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: pttool), fm.fileExists(atPath: appex) else {
+            c["status"] = "unavailable"; c["error_class"] = "replay_tool_missing"
+            c["detail"] = "pttool=\(pttool) appex=\(appex)"
+            ctx.artifacts.emit(c); return c
+        }
+        c["engine_name"] = "packettunnel-appex"
+        c["engine"] = ["name": "packettunnel-appex",
+                       "path": appex,
+                       "sha256": sha256File(URL(fileURLWithPath: appex)) ?? "",
+                       "platform": "ios-arm64 (decrypted appex, replayed on macOS arm64)"]
+
+        // fixed vectors identical to Archive/ptcall/run.sh — provenance recorded
+        let key = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        let nonce = "a0a1a2a3a4a5a6a7a8a9aaab"
+        let pt64 = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+        let vaDispatch = "0x10010ea00"   // author dispatcher encrypt
+        let vaDetached = "0x1004086b0"   // libsodium aes256gcm encrypt_detached
+        let vaAfternm  = "0x100407804"   // libsodium aes256gcm encrypt_detached_afternm
+        let vaChaCha   = "0x100409920"   // chacha20poly1305_ietf encrypt_detached
+
+        var argv = [pttool, appex, key, nonce]
+        var role = ""
+        var expectedRet: Int? = nil
+        switch spec.test {
+        case "replay_verify":        // byte-exact AEAD through the appex dispatcher
+            argv += ["--dispatch", vaDispatch, "--pt", pt64]
+            role = "dispatch_aes256gcm"; expectedRet = 80
+        case "replay_detached_verify":
+            argv += ["--detached", vaDetached, "--pt", pt64]
+            role = "libsodium_aes256gcm_detached"; expectedRet = 0
+        case "replay_afternm_verify":
+            argv += ["--afternm", vaAfternm, "--pt", pt64]
+            role = "libsodium_aes256gcm_afternm"; expectedRet = 0
+        case "replay_bench_16k":
+            argv += ["--dispatch", vaDispatch, "--bench", "20000",
+                     "--size", "16384", "--runs", "5"]
+            role = "dispatch_aes256gcm_bench"
+        case "replay_bench_1364":
+            argv += ["--dispatch", vaDispatch, "--bench", "200000",
+                     "--size", "1364", "--runs", "5"]
+            role = "dispatch_aes256gcm_bench"
+        case "replay_hwscan":
+            argv += ["--hwscan", vaAfternm, "0xe4c"]
+            role = "hwscan_aes256gcm_afternm"
+        case "replay_chacha_bench":
+            argv += ["--detached", vaChaCha, "--bench", "20000",
+                     "--size", "16384", "--runs", "5"]
+            role = "chacha20poly1305_ietf_bench"
+        default:
+            c["status"] = "unsupported"; c["error_class"] = "unknown_replay_test"
+            c["detail"] = "test=\(spec.test)"
+            ctx.artifacts.emit(c); return c
+        }
+
+        c["replay"] = ["va": argv[4], "role": role,
+                       "key_hex_prefix": String(key.prefix(8)),
+                       "nonce_hex_prefix": String(nonce.prefix(8)),
+                       "argv_tail": Array(argv[4...])]
+        let t0 = Date()
+        let r = runCmd(argv, timeout: spec.test.hasPrefix("replay_bench") ||
+                        spec.test == "replay_chacha_bench" ? 600 : 60)
+        c["duration_ms"] = Date().timeIntervalSince(t0) * 1000
+        c["exit_code"] = r.code
+        ctx.log.add(argv.map { $0 == appex ? "<appex>" : $0 },
+                    exit: r.code, timedOut: r.timedOut)
+        let text = r.out + "\n" + r.err
+
+        // parse the harness evidence lines (image base/slide, rebase counts,
+        // slots, bound symbols, loadavg, ret, median bench, hwscan)
+        func grab(_ pat: String) -> String? {
+            guard let rx = try? NSRegularExpression(pattern: pat),
+                  let m = rx.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+                  m.numberOfRanges > 1,
+                  let rg = Range(m.range(at: 1), in: text) else { return nil }
+            return String(text[rg])
+        }
+        c["image_base"] = grab("base=(0x[0-9a-f]+)") ?? NSNull()
+        c["image_slide"] = grab("slide=(0x[0-9a-f]+)") ?? NSNull()
+        c["rebase_mode"] = "opcode"
+        if let v = grab("rebase=opcode (\\d+)") { c["rebase_fixups"] = Int(v) }
+        if let v = grab("rebase=opcode \\d+ \\(expect (\\d+)\\)") {
+            c["rebase_expected"] = Int(v) }
+        if let v = grab("slots=(\\d+)") { c["slots"] = Int(v) }
+        if let v = grab("resolved=(\\d+)") { c["bound_symbols"] = Int(v) }
+        if let v = grab("unbound=(\\d+)") { c["unbound_symbols"] = Int(v) }
+        if let v = grab("loadavg\\(1m\\) = ([0-9.]+)") { c["loadavg_1m"] = Double(v) }
+        if let v = grab("ret = (-?\\d+)") { c["function_ret"] = Int(v) }
+        if let m = try? NSRegularExpression(
+            pattern: "median:\\s+\\d+ ns/record\\s+([0-9.]+) MB/s\\s+([0-9.]+) CPU-s/GiB.*spread ([0-9.]+)%"),
+           let mm = m.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) {
+            if let r1 = Range(mm.range(at: 1), in: text) {
+                c["median_bytes_per_s"] = (Double(text[r1]) ?? 0) * 1e6 }
+            if let r2 = Range(mm.range(at: 2), in: text) {
+                c["cpu_s_per_gib"] = Double(text[r2]) }
+            if let r3 = Range(mm.range(at: 3), in: text) {
+                c["spread_pct"] = Double(text[r3]) }
+        }
+        // hwscan line is `hwscan <range> (<len> B): aese-group=N pmull=M`
+        if let v = grab("hwscan.*aese-group=(\\d+)") { c["hwscan_aese_group"] = Int(v) }
+        if let v = grab("hwscan.*pmull=(\\d+)") { c["hwscan_pmull"] = Int(v) }
+
+        // keep raw output for audit
+        let logName = "\(spec.cellId).pttool.log"
+        writeText(ctx.artifacts.dir.appendingPathComponent("logs")
+            .appendingPathComponent(logName).path, text)
+        c["raw_log"] = "logs/\(logName)"
+
+        if r.timedOut {
+            c["status"] = "timeout"; c["error_class"] = "replay_timeout"
+        } else if r.code != 0 {
+            c["status"] = "fail"; c["error_class"] = "replay_exit_\(r.code)"
+        } else if let exp = expectedRet {
+            let got = c["function_ret"] as? Int
+            c["status"] = got == exp ? "pass" : "fail"
+            if got != exp { c["error_class"] = "ret_mismatch(\(got ?? -1) vs \(exp))" }
+        } else if c["median_bytes_per_s"] != nil || c["hwscan_aese_group"] != nil {
+            c["status"] = "pass"
+        } else {
+            c["status"] = "fail"; c["error_class"] = "no_output_parsed"
+        }
+        c["measurement_limitation"] =
+            "decrypted iOS appex leaf functions replayed on macOS arm64 — component-level crypto evidence, NOT tunnel throughput"
         ctx.artifacts.emit(c)
         return c
     }

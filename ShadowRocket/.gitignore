@@ -20,3 +20,4 @@ Benchmark/Archive/ptcall/_iosprobe/
 __pycache__/
 *.pyc
 *.log
+Benchmark/artifacts-mac/

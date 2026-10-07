@@ -50,6 +50,8 @@ while let a = it.next() {
     case "--relay-map": config.relayMapPath = it.next() ?? ""
     case "--relay-stats-port":
         config.relayStatsPort = UInt16(it.next() ?? "") ?? config.relayStatsPort
+    case "--mapper-port":
+        config.mapperPort = UInt16(it.next() ?? "") ?? config.mapperPort
     case "--payload-size": config.payloadSize = Int(it.next() ?? "") ?? config.payloadSize
     case "--warmups": config.warmupAttempts = Int(it.next() ?? "") ?? config.warmupAttempts
     case "--attempts": config.timedAttempts = Int(it.next() ?? "") ?? config.timedAttempts

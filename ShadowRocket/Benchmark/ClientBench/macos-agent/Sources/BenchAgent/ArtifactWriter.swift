@@ -10,6 +10,7 @@ final class ArtifactWriter {
     let dir: URL
     let runId: String
     let redactor = Redactor()
+    private(set) var writable = true
     private var cells = [[String: Any]]()
     private var failureBuckets = [String: [String: Any]]()
     private var cellsFile: FileHandle?
@@ -18,9 +19,12 @@ final class ArtifactWriter {
         self.runId = runId
         self.dir = URL(fileURLWithPath: root).appendingPathComponent(runId)
         for sub in ["configs-redacted", "logs", "processes", "work"] {
-            try? FileManager.default.createDirectory(
-                at: dir.appendingPathComponent(sub), withIntermediateDirectories: true)
+            do {
+                try FileManager.default.createDirectory(
+                    at: dir.appendingPathComponent(sub), withIntermediateDirectories: true)
+            } catch { writable = false }
         }
+        if !FileManager.default.fileExists(atPath: dir.path) { writable = false }
     }
 
     func openCells() {

@@ -209,6 +209,12 @@ final class Agent {
         }
 
         let artifacts = ArtifactWriter(root: config.artifactsRoot, runId: runId)
+        guard artifacts.writable else {
+            var out = AgentOutcome(); out.command = "run"
+            out.errorClass = "artifact_dir_unwritable"; out.exitCode = 2
+            out.detail = artifacts.dir.path
+            return out
+        }
         artifacts.openCells()
         mocks.start()
         defer { mocks.stop() }
@@ -258,6 +264,12 @@ final class Agent {
                         case "utunrelay":
                             s.measurementClass = "native_utun"
                             s.comparisonClass = "macos-utun-relay"
+                        case let e where e.hasSuffix("-tun"):
+                            s.measurementClass = "native_utun_engine"
+                            s.comparisonClass = "macos-utun-engine"
+                        case "ptreplay", "packettunnel-replay":
+                            s.measurementClass = "function_replay"
+                            s.comparisonClass = "macos-function-replay"
                         case "relay-harness":
                             s.measurementClass = "relay_loopback"
                             s.comparisonClass = "macos-relay-selftest"
@@ -300,6 +312,11 @@ final class Agent {
                 _ = runner.runUtunCell(spec, relayBin: bin,
                                        statsPort: runConfig.relayStatsPort,
                                        mapPath: runConfig.relayMapPath)
+            case "native_utun_engine":
+                _ = runner.runUtunEngineCell(spec, engine: spec.core,
+                                             mapperPort: config.mapperPort)
+            case "function_replay":
+                _ = runner.runReplayCell(spec)
             case "socks_core":
                 _ = runner.runSocksCell(spec, configPath: cfgPath ?? "")
             case "relay_loopback":
