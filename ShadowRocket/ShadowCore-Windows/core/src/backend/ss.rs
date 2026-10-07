@@ -23,8 +23,10 @@ use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// How much one read may pull off the socket.
-const READ_CHUNK: usize = 16 * 1024;
+/// How much one read may pull off the socket. A full 0x3FFF record plus its
+/// length record is 16,419 wire bytes — larger than a 16 KiB pull, so every
+/// maximum record used to cost at least two reads. 64 KiB covers four.
+const READ_CHUNK: usize = 64 * 1024;
 
 /// Which HKDF recipe derives the per-connection subkey — the label/hash
 /// pairs `sub_10010FBF0` picks between on its settings mode byte.
@@ -1414,20 +1416,31 @@ impl Read for SsStream {
             return Ok(0);
         }
         let mut r = self.r.lock().expect("read side");
+        // Drain decoded records until the caller's buffer is full or the
+        // stream stalls: a 32 KiB pump buffer is two records, and one record
+        // per call doubles the read/decode/lock count for no gain — the
+        // buffered `wire`/`plain` state makes the batching free.
+        let mut copied = 0usize;
         loop {
-            if r.off < r.plain.len() {
-                let n = out.len().min(r.plain.len() - r.off);
-                out[..n].copy_from_slice(&r.plain[r.off..r.off + n]);
+            while r.off < r.plain.len() && copied < out.len() {
+                let n = (out.len() - copied).min(r.plain.len() - r.off);
+                out[copied..copied + n].copy_from_slice(&r.plain[r.off..r.off + n]);
                 r.off += n;
-                return Ok(n);
+                copied += n;
+            }
+            if copied == out.len() {
+                return Ok(copied);
             }
             match try_decode(&mut r).map_err(invalid)? {
                 Some(true) => continue,
-                Some(false) => return Ok(0),
+                Some(false) => return Ok(copied),
                 None => {}
             }
             match fill(&mut r, &mut self.tcp) {
                 Ok(0) => {
+                    if copied > 0 {
+                        return Ok(copied);
+                    }
                     // Clean only if nothing is half-read.
                     if r.wire.len() == r.wire_off {
                         return Ok(0);
@@ -1436,7 +1449,11 @@ impl Read for SsStream {
                 }
                 Ok(_) => {}
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    return Err(io::ErrorKind::WouldBlock.into());
+                    return if copied > 0 {
+                        Ok(copied)
+                    } else {
+                        Err(io::ErrorKind::WouldBlock.into())
+                    };
                 }
                 Err(e) => return Err(e),
             }
@@ -1483,21 +1500,25 @@ impl Write for SsStream {
                 return Ok(0);
             }
         }
+        let mut off = 0usize;
         if !w.salt_sent {
-            let consumed = emit_first(w, buf)?;
-            if consumed > 0 {
-                write_pending(&mut self.tcp, &mut w.out, &mut w.out_off)?;
-                return Ok(consumed);
-            }
+            off = emit_first(w, buf)?;
         }
-        let n = buf.len().min(w.sealer.cap());
-        // Sealed straight into the queue, so a record costs no allocation.
-        w.sealer
-            .seal_record_into(&buf[..n], &mut w.out)
-            .map_err(invalid)?;
+        // Take the caller's whole buffer, splitting at the record cap: the
+        // queue holds whatever the socket does not, so sealing record-at-a-
+        // time per call only multiplied lock/seal/write cycles (the legacy
+        // implementation measured ~230 write calls per MiB that way against
+        // ~6 when the whole buffer is sealed before one drain).
+        while off < buf.len() {
+            let n = (buf.len() - off).min(w.sealer.cap());
+            w.sealer
+                .seal_record_into(&buf[off..off + n], &mut w.out)
+                .map_err(invalid)?;
+            off += n;
+        }
         write_pending(&mut self.tcp, &mut w.out, &mut w.out_off)?;
         // The plaintext is ours now: the ciphertext is queued or already gone.
-        Ok(n)
+        Ok(off)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -1756,20 +1777,29 @@ impl Read for RecordStream {
         }
         let mut r = self.r.lock().expect("read side");
         let mut io = self.io.lock().expect("transport");
+        // Same batching as SsStream::read: drain whole decoded records into
+        // the caller's buffer until it is full or the transport stalls.
+        let mut copied = 0usize;
         loop {
-            if r.off < r.plain.len() {
-                let n = out.len().min(r.plain.len() - r.off);
-                out[..n].copy_from_slice(&r.plain[r.off..r.off + n]);
+            while r.off < r.plain.len() && copied < out.len() {
+                let n = (out.len() - copied).min(r.plain.len() - r.off);
+                out[copied..copied + n].copy_from_slice(&r.plain[r.off..r.off + n]);
                 r.off += n;
-                return Ok(n);
+                copied += n;
+            }
+            if copied == out.len() {
+                return Ok(copied);
             }
             match try_decode(&mut r).map_err(invalid)? {
                 Some(true) => continue,
-                Some(false) => return Ok(0),
+                Some(false) => return Ok(copied),
                 None => {}
             }
             match fill(&mut r, &mut **io) {
                 Ok(0) => {
+                    if copied > 0 {
+                        return Ok(copied);
+                    }
                     if r.wire.len() == r.wire_off {
                         return Ok(0);
                     }
@@ -1777,7 +1807,11 @@ impl Read for RecordStream {
                 }
                 Ok(_) => {}
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    return Err(io::ErrorKind::WouldBlock.into());
+                    return if copied > 0 {
+                        Ok(copied)
+                    } else {
+                        Err(io::ErrorKind::WouldBlock.into())
+                    };
                 }
                 Err(e) => return Err(e),
             }
@@ -1799,19 +1833,19 @@ impl Write for RecordStream {
                 return Ok(0);
             }
         }
+        let mut off = 0usize;
         if !w.salt_sent {
-            let consumed = emit_first(w, buf)?;
-            if consumed > 0 {
-                write_pending(&mut **io, &mut w.out, &mut w.out_off)?;
-                return Ok(consumed);
-            }
+            off = emit_first(w, buf)?;
         }
-        let n = buf.len().min(w.sealer.cap());
-        w.sealer
-            .seal_record_into(&buf[..n], &mut w.out)
-            .map_err(invalid)?;
+        while off < buf.len() {
+            let n = (buf.len() - off).min(w.sealer.cap());
+            w.sealer
+                .seal_record_into(&buf[off..off + n], &mut w.out)
+                .map_err(invalid)?;
+            off += n;
+        }
         write_pending(&mut **io, &mut w.out, &mut w.out_off)?;
-        Ok(n)
+        Ok(off)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -3174,6 +3208,380 @@ mod tests {
             .expect("dial through the shadowtls-wrapped sing-box node");
         assert_echo(&mut *conn, b"SHADOWCORE-ORIGIN-OK", "shadowtls+ss/sing-box");
         let _ = node_proc.kill();
+    }
+
+    /// A scripted in-process SS peer: accepts the node socket, derives the
+    /// subkey from the wire salt, and echoes every decrypted record back as
+    /// its own record until the peer's eof record or FIN. Reports how much
+    /// plaintext arrived and whether the eof record was seen — so a dropped
+    /// tail is attributed to the send or the receive direction exactly.
+    struct EchoPeer {
+        received: usize,
+        eof_record: bool,
+        sent: usize,
+    }
+
+    fn echo_peer(
+        l: TcpListener,
+        key: Vec<u8>,
+        echo_back: bool,
+    ) -> std::thread::JoinHandle<EchoPeer> {
+        std::thread::spawn(move || {
+            let (mut tcp, _) = l.accept().unwrap();
+            let mut salt = vec![0u8; key.len()];
+            tcp.read_exact(&mut salt).unwrap();
+            let subkey = ss::subkey(&key, &salt, key.len()).unwrap();
+            let mut opener = ss::Opener::new(Dispatch::by_name("aes-256-gcm", &subkey).unwrap());
+
+            let mut my_salt = vec![0u8; key.len()];
+            crate::ssr::rand_bytes(&mut my_salt);
+            tcp.write_all(&my_salt).unwrap();
+            let my_sub = ss::subkey(&key, &my_salt, key.len()).unwrap();
+            let mut sealer =
+                ss::Sealer::new(Dispatch::by_name("aes-256-gcm", &my_sub).unwrap(), my_salt);
+
+            let mut wire = Vec::new();
+            let mut buf = [0u8; 65536];
+            let mut received = 0usize;
+            let mut sent = 0usize;
+            let mut saw_eof = false;
+            let mut awaiting: Option<usize> = None;
+            let mut done = false;
+            while !done {
+                let n = tcp.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                wire.extend_from_slice(&buf[..n]);
+                loop {
+                    let n = match awaiting {
+                        Some(n) => n,
+                        None => {
+                            let ll = opener.length_record_len();
+                            if wire.len() < ll {
+                                break;
+                            }
+                            match opener.payload_len(&wire[..ll]).unwrap() {
+                                ss::Record::Eof => {
+                                    saw_eof = true;
+                                    done = true;
+                                    break;
+                                }
+                                ss::Record::Payload(p) => {
+                                    wire.drain(..ll);
+                                    awaiting = Some(p);
+                                    p
+                                }
+                            }
+                        }
+                    };
+                    let prl = opener.payload_record_len(n);
+                    if wire.len() < prl {
+                        break;
+                    }
+                    let mut rec: Vec<u8> = wire.drain(..prl).collect();
+                    if !opener.payload_in_place(&mut rec).unwrap() {
+                        panic!("peer: payload record failed authentication");
+                    }
+                    awaiting = None;
+                    received += rec.len();
+                    if echo_back {
+                        let sealed = sealer.seal_record(&rec).unwrap();
+                        tcp.write_all(&sealed).unwrap();
+                        sent += rec.len();
+                    }
+                }
+            }
+            if echo_back {
+                let eof = sealer.seal_eof().unwrap();
+                tcp.write_all(&eof).unwrap();
+            }
+            let _ = tcp.shutdown(std::net::Shutdown::Both);
+            EchoPeer {
+                received,
+                eof_record: saw_eof,
+                sent,
+            }
+        })
+    }
+
+    /// R085 bisector: the same bulk shape as the sing-box cell but against
+    /// the scripted peer — deterministic bytes both ways, the peer's own
+    /// received/eof counters, and no external implementation. `pipe` and
+    /// `poll_pipe` are both tried: a truncated transfer names the guilty
+    /// direction and shape exactly.
+    fn bulk_through(shape_poll: bool, total: usize) {
+        use crate::io_util::{pipe, poll_pipe, TcpStreamBox};
+        use std::net::Shutdown;
+        use std::time::Instant;
+
+        let pattern = |i: usize| (i >> 6) as u8 ^ i as u8;
+
+        let key = [7u8; 32];
+        let salt = [3u8; 32];
+        let pl = TcpListener::bind("127.0.0.1:0").unwrap();
+        let paddr = pl.local_addr().unwrap();
+        let peer = echo_peer(pl, key.to_vec(), true);
+        let node = test_stream(&key, &salt, std::net::TcpStream::connect(paddr).unwrap());
+
+        let cl = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(cl.local_addr().unwrap()).unwrap();
+        let (server_side, _) = cl.accept().unwrap();
+        let relay = std::thread::spawn(move || {
+            if shape_poll {
+                poll_pipe(Box::new(TcpStreamBox::new(server_side)), Box::new(node))
+                    .expect("poll_pipe");
+            } else if let Err((_c, _r)) =
+                pipe(Box::new(TcpStreamBox::new(server_side)), Box::new(node))
+            {
+                panic!("pipe refused the shareable pair");
+            }
+        });
+
+        let writer = {
+            let mut w = client.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; 65536];
+                let mut off = 0usize;
+                while off < total {
+                    let n = (total - off).min(buf.len());
+                    for (k, b) in buf[..n].iter_mut().enumerate() {
+                        *b = pattern(off + k);
+                    }
+                    w.write_all(&buf[..n]).unwrap();
+                    off += n;
+                }
+                w.shutdown(Shutdown::Write).unwrap();
+            })
+        };
+
+        let t0 = Instant::now();
+        let mut got = 0usize;
+        let mut buf = [0u8; 65536];
+        loop {
+            match client.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    for (k, b) in buf[..n].iter().enumerate() {
+                        assert_eq!(*b, pattern(got + k), "byte {} diverged", got + k);
+                    }
+                    got += n;
+                }
+                Err(e) => panic!("client read: {e}"),
+            }
+        }
+        let dt = t0.elapsed();
+        writer.join().unwrap();
+        let rep = peer.join().unwrap();
+        eprintln!(
+            "[ss-bulk-{}] peer received {} B (eof_record={}), client got {} B back in {dt:?} = {:.1} MB/s",
+            if shape_poll { "poll" } else { "pipe" },
+            rep.received,
+            rep.eof_record,
+            got,
+            got as f64 / dt.as_secs_f64() / 1048576.0
+        );
+        let _ = relay.join();
+        assert_eq!(rep.received, total, "the send path dropped bytes");
+        assert!(rep.eof_record, "the peer never saw the eof record");
+        assert_eq!(got, total, "the receive path dropped bytes");
+    }
+
+    #[test]
+    fn pipe_carries_a_bulk_stream_without_dropping_the_tail() {
+        bulk_through(false, 8 * 1024 * 1024);
+    }
+
+    /// The `SC_RELAY_POLL` shape — the same bulk transfer driven through
+    /// `poll_pipe`'s nonblocking WouldBlock/wants_write machinery.
+    #[test]
+    fn poll_pipe_carries_a_bulk_stream_without_dropping_the_tail() {
+        bulk_through(true, 8 * 1024 * 1024);
+    }
+
+    /// R085 regression pin — the write side must take the caller's whole
+    /// buffer in one `write`, splitting at the 0x3FFF record cap. The
+    /// one-record-per-call version returned `Ok(16383)` here and turned a
+    /// 64 KiB pump write into four lock/seal/drain cycles; the reference
+    /// opener on the peer proves every record still frames and decrypts
+    /// byte-exact, in order, and the sealed eof record ends the stream.
+    #[test]
+    fn a_large_write_is_sealed_as_many_records_in_one_call() {
+        const TOTAL: usize = 4 * ss::MAX_CHUNK + 1000;
+        let pattern = |i: usize| (i >> 6) as u8 ^ i as u8;
+
+        let key = [9u8; 32];
+        let salt = [5u8; 32];
+        let pl = TcpListener::bind("127.0.0.1:0").unwrap();
+        let paddr = pl.local_addr().unwrap();
+        let peer = echo_peer(pl, key.to_vec(), false);
+        let mut st = test_stream(&key, &salt, std::net::TcpStream::connect(paddr).unwrap());
+
+        let mut buf = vec![0u8; TOTAL];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = pattern(i);
+        }
+        // One call consumes the lot: the ciphertext is queued, so the
+        // plaintext is the stream's responsibility now.
+        let n = st.write(&buf).unwrap();
+        assert_eq!(
+            n, TOTAL,
+            "write must consume the whole buffer, not one record"
+        );
+        st.shutdown_write().unwrap();
+
+        let rep = peer.join().unwrap();
+        assert_eq!(rep.received, TOTAL, "the peer's opener lost or split bytes");
+        assert!(rep.eof_record, "the eof record did not follow the data");
+    }
+
+    /// R085 regression pin — the read side must drain every decoded record
+    /// into the caller's buffer in one `read`, not one record per call.
+    /// Four full records (65,532 B) land in a single 64 KiB read here; the
+    /// one-record version returned 16,383 and quadrupled the call count.
+    #[test]
+    fn a_read_fills_the_caller_buffer_across_records() {
+        const RECORDS: usize = 4;
+        const TOTAL: usize = RECORDS * ss::MAX_CHUNK;
+        let pattern = |i: usize| (i >> 6) as u8 ^ i as u8;
+
+        let key = [9u8; 32];
+        let salt = [5u8; 32];
+        let pl = TcpListener::bind("127.0.0.1:0").unwrap();
+        let paddr = pl.local_addr().unwrap();
+        // A scripted sender: salt + RECORDS sealed records, then a FIN.
+        let sender = std::thread::spawn(move || {
+            let (mut tcp, _) = pl.accept().unwrap();
+            let my_salt = [11u8; 32];
+            tcp.write_all(&my_salt).unwrap();
+            let sub = ss::subkey(&key, &my_salt, key.len()).unwrap();
+            let mut sealer = ss::Sealer::new(
+                Dispatch::by_name("aes-256-gcm", &sub).unwrap(),
+                my_salt.to_vec(),
+            );
+            for rec in 0..RECORDS {
+                let mut pt = vec![0u8; ss::MAX_CHUNK];
+                for (k, b) in pt.iter_mut().enumerate() {
+                    *b = pattern(rec * ss::MAX_CHUNK + k);
+                }
+                tcp.write_all(&sealer.seal_record(&pt).unwrap()).unwrap();
+            }
+            tcp.shutdown(Shutdown::Both).unwrap();
+        });
+
+        let mut st = test_stream(&key, &salt, std::net::TcpStream::connect(paddr).unwrap());
+        let mut buf = [0u8; TOTAL];
+        let n = st.read(&mut buf).unwrap();
+        assert_eq!(
+            n, TOTAL,
+            "read must drain every decoded record into the caller's buffer"
+        );
+        for (i, b) in buf.iter().enumerate() {
+            assert_eq!(*b, pattern(i), "byte {i} diverged");
+        }
+        sender.join().unwrap();
+    }
+
+    /// The R085 harness shape against a real peer: a finite origin that
+    /// answers a small request with a position-dependent body, then closes.
+    /// sing-box relays the response; the cell verifies every byte back and
+    /// the clean EOF — a truncated body or a premature stream end shows up
+    /// as an exact byte position, and the origin's send count is the peer
+    /// hit count. (A bulk-echo cell was tried first: sing-box's SS server
+    /// tears down both directions on the client's upstream FIN — with or
+    /// without the eof record, a bare FIN truncates identically — so the
+    /// echo shape can never assert full return bytes through it. The
+    /// server-closes shape is what the real harness measures.)
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn ss_downloads_a_full_body_through_a_sing_box_node() {
+        use crate::backend::interop_test::sing_box_node;
+        use crate::io_util::{pipe, TcpStreamBox};
+        use std::time::Instant;
+
+        const TOTAL: usize = 8 * 1024 * 1024;
+        let pattern = |i: usize| (i >> 6) as u8 ^ i as u8;
+
+        // The origin: read the request marker, stream the body, close.
+        let ol = TcpListener::bind("127.0.0.1:0").unwrap();
+        let oaddr = ol.local_addr().unwrap();
+        let origin = std::thread::spawn(move || {
+            let (mut tcp, _) = ol.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut b = [0u8; 4096];
+            while !seen.windows(2).any(|w| w == b"GO") {
+                let n = tcp.read(&mut b).unwrap();
+                assert!(n > 0, "origin: client went away before the request");
+                seen.extend_from_slice(&b[..n]);
+            }
+            let mut buf = vec![0u8; 65536];
+            let mut sent = 0usize;
+            while sent < TOTAL {
+                let n = (TOTAL - sent).min(buf.len());
+                for (k, x) in buf[..n].iter_mut().enumerate() {
+                    *x = pattern(sent + k);
+                }
+                tcp.write_all(&buf[..n]).unwrap();
+                sent += n;
+            }
+            tcp.shutdown(Shutdown::Both).unwrap();
+            sent
+        });
+
+        let (ss_port, _node) = sing_box_node(
+            r#"{"type":"shadowsocks","tag":"ss","listen":"127.0.0.1","listen_port":__PORT__,"method":"aes-256-gcm","password":"shadowcore-ss"}"#,
+        );
+        let mut s = node("127.0.0.1", ss_port);
+        s.password = "shadowcore-ss".into();
+        s.method = "aes-256-gcm".into();
+        let remote = new(&s)
+            .expect("backend")
+            .dial(&oaddr.to_string())
+            .expect("dial through sing-box");
+
+        let cl = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(cl.local_addr().unwrap()).unwrap();
+        let (server_side, _) = cl.accept().unwrap();
+        let relay = std::thread::spawn(move || {
+            if let Err((_c, _r)) = pipe(Box::new(TcpStreamBox::new(server_side)), remote) {
+                panic!("pipe refused the shareable pair");
+            }
+        });
+
+        client.write_all(b"GO").unwrap();
+        // The body must come back byte-exact and then end with a clean EOF.
+        let t0 = Instant::now();
+        let mut got = 0usize;
+        let mut buf = [0u8; 65536];
+        loop {
+            match client.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    for (k, b) in buf[..n].iter().enumerate() {
+                        assert_eq!(
+                            *b,
+                            pattern(got + k),
+                            "byte {} diverged on the return path",
+                            got + k
+                        );
+                    }
+                    got += n;
+                }
+                Err(e) => panic!("client read: {e}"),
+            }
+        }
+        let dt = t0.elapsed();
+        let sent = origin.join().unwrap();
+        let _ = relay.join();
+        eprintln!(
+            "[ss-body] {sent} B served, {got} B received in {dt:?} = {:.1} MB/s",
+            got as f64 / dt.as_secs_f64() / 1048576.0
+        );
+        assert_eq!(sent, TOTAL, "the origin did not finish the body");
+        assert_eq!(
+            got, TOTAL,
+            "the download path dropped or truncated bytes ({got} of {TOTAL} arrived)"
+        );
     }
 
     /// shadow-tls v2 — same detour chain as v3 but no sid forgery: the

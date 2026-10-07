@@ -1,4 +1,91 @@
 # Devin 交付状态
+## R085 — SS outbound batching repair (record-granularity divergence vs Legacy)
+
+Task: reproduce/repair the Mac R51 scnext-SS ~1-3 MB/s + EOF/fail regression
+(sbench `--proto shadowsocks`, aes-256-gcm, 4 MiB, conns {1,4}, runs=3,
+SIP004 stream through sing-box SS server).
+
+### Windows reproduction attempt (70% gate, real binaries, real peers)
+
+- Production-shaped harness `core/artifacts/_r085_harness.ps1`: released
+  shadowcore.exe as SOCKS5 engine -> sing-box SS server (aes-256-gcm) ->
+  local HTTP origin, curl 3x64 MiB per engine, affinity 0x3FFF/BelowNormal.
+  ShadowCore: 3/3 rows complete, 180-209 MB/s, curl exit 0 each.
+  sing-box client: 204-235 MB/s. xray client: 209-235 MB/s. Direct:
+  504-819 MB/s. **The Mac failure did NOT reproduce in the download shape
+  on Windows** — no truncation, no EOF rows, same order as the independents.
+- Bisectors `bulk_through` (scripted reference peer, deterministic pattern,
+  peer-side decrypt counters): `pipe` 8 MiB both ways exact + eof_record;
+  `poll_pipe` (SC_RELAY_POLL path, WouldBlock/wants_write machinery) same.
+  Both shapes clean pre-fix.
+- Bulk-echo cell through real sing-box: upstream FIN (sealed eof record OR
+  bare FIN — both tested, identical result) makes sing-box tear down the
+  whole relay and drop the in-flight return tail (lost = in-flight bytes).
+  Peer teardown semantics, not ours; the download shape never hits it
+  because the origin closes last. Recorded as evidence, not kept as a
+  red cell.
+
+### Root divergence found and fixed (bounded production change)
+
+`SsStream`/`RecordStream` sealed at most ONE record (<=16,383 B) per
+`write` and decoded at most one per `read`; Legacy (the known-good
+baseline named in R085) seals the caller's whole buffer and drains
+once — its comment records the measured cost (~230 write calls/MiB vs
+~6). On loopback this already cost real throughput; under Mac's
+unix-only relay_pool + conns=4 the amplification plausibly compounds
+into the observed collapse. Fix in `core/src/backend/ss.rs`:
+
+- `SsStream::write` / `RecordStream::write`: seal the whole caller buffer
+  splitting at `sealer.cap()` into the ciphertext queue, one drain,
+  return full consumption. `Ok(0)`-when-queued semantics unchanged.
+- `SsStream::read` / `RecordStream::read`: drain every decoded record
+  into the caller's buffer until full or stall; EOF/EOF-record and
+  WouldBlock semantics unchanged (partial return beats them).
+- `READ_CHUNK` 16 KiB -> 64 KiB: one wire record is 16,419 B so every
+  maximum record used to need two fills; matches Legacy.
+
+### Regression cells (deterministic bytes/EOF/peer-hit, not liveness)
+
+- `a_large_write_is_sealed_as_many_records_in_one_call`: 66,532 B one-shot
+  write; asserts full consumption (fails pre-fix: returned 16,383) +
+  reference-opener byte-exact peer count + eof_record.
+- `a_read_fills_the_caller_buffer_across_records`: 4x16,383 records land
+  in one 64 KiB read (fails pre-fix: returned 16,383) + byte-exact verify.
+- `pipe_/poll_pipe_carries_a_bulk_stream_without_dropping_the_tail`:
+  8 MiB deterministic pattern both directions, peer counters + eof_record.
+- `ss_downloads_a_full_body_through_a_sing_box_node` (--ignored, real
+  peer): finite origin serves 8 MiB then closes; asserts byte-exact body,
+  clean EOF, origin send count = peer hit count.
+
+### Gate evidence (0x3FFF/14c/BelowNormal/TEST_SCALE=4, real exit codes)
+
+- `check --tests` GATE_EXIT=0; `fmt --check` GATE_EXIT=0.
+- `test --release backend::ss::` — 22 passed/0 failed/9 ignored, 0.09s,
+  GATE_EXIT=0 (includes both new pins + both bulk arms).
+- `test --release ss_downloads_a_full_body...` --ignored — 1/0, GATE_EXIT=0;
+  `[ss-body] 8388608 served, 8388608 received, 226.6 MB/s` (peer hit = full).
+- Post-fix throughput on the bulk arms: pipe 92.0 -> 101.1 MB/s,
+  poll_pipe 74.8 -> 110.1 MB/s (+47% on the nonblocking path) — the
+  granularity gap was measurably real on Windows too.
+
+### Boundary disposition (R085 checklist)
+
+16,383 cap preserved (sealer.cap() unchanged); first-response salt/direction
+unchanged (emit_first path only re-ordered); nonce advancement unchanged
+(seal_record_into order preserved, one nonce per record); short writes /
+backpressure unchanged (write_pending + Ok(0) + wants_write); half-close/EOF
+propagation unchanged (eof record + FIN ordering, WouldBlock-until-drained).
+Honest limit: the Mac-specific failure was not reproduced on Windows — the
+fix is the evidenced Next-vs-Legacy divergence, not a proven cure for the
+Mac rows; flagged for re-run on the Mac harness.
+
+status: WORKING
+iteration: W4-001-R085
+feedback_seen: R085
+candidate_head: UNSET
+candidate_fingerprint: UNSET
+updated_at: 2026-10-07
+
 
 ## R084 — 退役根 Go 原型 + 测试栈退避修复(release 全绿 @ b4e58611,threads=10)
 
@@ -75,12 +162,6 @@ patches/latest.json`(Codex 管理的哈希清单,下个 checkpoint 自动重算)
 - `379a090e` — 原型删除 + 文档退役(R084 主体)
 - `b4e58611` — 测试栈退避(r7 全绿所基于的树)
 
-status: READY_FOR_REVIEW
-iteration: W4-001-R084
-feedback_seen: R084
-candidate_head: b4e58611be9133009b43088b6f94ea91a1b57cc3
-candidate_fingerprint: 3977d339ab8e285cf108b3fadaf688de6761bfb7bcc86e1e27b11f6f95780a08
-updated_at: 2026-10-07
 
 ## R083 — APPROVED_WITH_LIMITS;W4 矩阵指纹重绑 @ fe67f323
 
