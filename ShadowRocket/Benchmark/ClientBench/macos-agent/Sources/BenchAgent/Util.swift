@@ -87,6 +87,38 @@ func runCmd(_ argv: [String], timeout: Double = 10) -> (code: Int32, out: String
 
 func hostname() -> String { ProcessInfo.processInfo.hostName }
 
+/// Walk up from cwd until a dir containing `Benchmark/Archive/ptcall/pttool`
+/// (the repo marker) is found; falls back to cwd.
+func findRepoRoot() -> String {
+    var dir = FileManager.default.currentDirectoryPath
+    for _ in 0..<8 {
+        if FileManager.default.fileExists(
+            atPath: dir + "/Benchmark/Archive/ptcall/pttool") { return dir }
+        let parent = (dir as NSString).deletingLastPathComponent
+        if parent == dir { break }
+        dir = parent
+    }
+    return FileManager.default.currentDirectoryPath
+}
+
+/// TCP connect probe — returns the open fd on success, nil otherwise.
+/// Caller closes the fd (or hands it to SocksClient).
+func tryDial(_ host: String, _ port: UInt16, timeout: Double = 2) -> Int32? {
+    let s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+    guard s >= 0 else { return nil }
+    var sa = sockaddr_in()
+    sa.sin_family = sa_family_t(AF_INET)
+    sa.sin_port = port.bigEndian
+    var a = in_addr(); inet_pton(AF_INET, host, &a)
+    sa.sin_addr = a
+    let rc = withUnsafePointer(to: &sa) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            Darwin.connect(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    return rc == 0 ? s : nil
+}
+
 /// Connect to a loopback TCP endpoint, read until close, parse JSON.
 func tcpJSON(_ host: String, _ port: UInt16, timeout: Double = 3) -> Any? {
     let s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)

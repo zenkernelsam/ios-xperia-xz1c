@@ -34,7 +34,10 @@ import (
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -43,6 +46,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -563,6 +567,150 @@ func median(xs []float64) float64 {
 	return s[len(s)/2]
 }
 
+// ---------------- ClientBench contract rows (MERGE §4) ----------------
+//
+// --json <path> writes one socks_core_throughput object per engine,
+// with per-concurrency entries in results[]. Identity (sha256/cdhash/
+// version), window baseline and real exit codes are preserved so the
+// Windows `import-throughput` importer accepts them as-is.
+
+type tpResult struct {
+	Concurrency int     `json:"concurrency"`
+	MedianBps   float64 `json:"median_bytes_per_s"`
+	CpuSPerGib  float64 `json:"cpu_s_per_gib"`
+	SpreadPct   float64 `json:"spread_pct"`
+	TtfbMs      float64 `json:"ttfb_ms,omitempty"`
+}
+
+type tpRow struct {
+	CellID           string         `json:"cell_id"`
+	Platform         string         `json:"platform"`
+	MeasurementClass string         `json:"measurement_class"`
+	ComparisonClass  string         `json:"comparison_class"`
+	Harness          map[string]any `json:"harness"`
+	Engine           map[string]any `json:"engine"`
+	Path             map[string]any `json:"path"`
+	Params           map[string]any `json:"params"`
+	Results          []tpResult     `json:"results,omitempty"`
+	Window           map[string]any `json:"window"`
+	ExitCode         int            `json:"exit_code"`
+	Status           string         `json:"status,omitempty"`
+	Reason           string         `json:"reason,omitempty"`
+}
+
+func sha256File(p string) string {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// engineVersion probes --version/version/-version, first non-empty line.
+func engineVersion(bin string) string {
+	for _, flag := range [][]string{{"--version"}, {"version"}, {"-version"}, {"-v"}} {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		out, err := exec.CommandContext(ctx, bin, flag...).CombinedOutput()
+		cancel()
+		if err != nil {
+			continue // flags that error out (e.g. sing-box --version) print usage text, not a version
+		}
+		for _, ln := range strings.Split(string(out), "\n") {
+			if ln = strings.TrimSpace(ln); ln != "" {
+				return ln
+			}
+		}
+	}
+	return ""
+}
+
+// cdhash of the code signature, if any (`codesign -dv` prints CDHash=…).
+func cdhash(bin string) string {
+	out, _ := exec.Command("codesign", "-dv", bin).CombinedOutput()
+	for _, ln := range strings.Split(string(out), "\n") {
+		if i := strings.Index(ln, "CDHash="); i >= 0 {
+			return strings.TrimSpace(ln[i+7:])
+		}
+	}
+	return ""
+}
+
+func loadavg1m() float64 {
+	out, err := exec.Command("sysctl", "-n", "vm.loadavg").Output()
+	if err != nil {
+		return 0
+	}
+	f := strings.Fields(strings.Trim(string(out), "{} \n"))
+	if len(f) == 0 {
+		return 0
+	}
+	v, _ := strconv.ParseFloat(f[0], 64)
+	return v
+}
+
+func gitRev() string {
+	out, err := exec.Command("git", "rev-parse", "--short", "HEAD").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func spreadPct(speeds []float64) float64 {
+	if len(speeds) == 0 {
+		return 0
+	}
+	lo, hi := speeds[0], speeds[0]
+	for _, s := range speeds {
+		if s < lo {
+			lo = s
+		}
+		if s > hi {
+			hi = s
+		}
+	}
+	m := median(speeds)
+	if m == 0 {
+		return 0
+	}
+	return (hi - lo) / m * 100
+}
+
+// rowAcc accumulates one engine's per-concurrency results across the run.
+type rowAcc struct {
+	spec    rowSpec
+	results []tpResult
+	status  string
+	reason  string
+}
+
+func statsOf(rounds []roundStat, cpuS float64, conns, sizeMB int) tpResult {
+	speeds := make([]float64, 0, len(rounds))
+	ttfbs := make([]float64, 0, len(rounds))
+	for _, r := range rounds {
+		if r.wall > 0 {
+			speeds = append(speeds, float64(r.bytes)/r.wall)
+		}
+		if conns == 1 {
+			ttfbs = append(ttfbs, r.ttfb*1000)
+		}
+	}
+	gb := float64(sizeMB) * float64(conns) / 1024
+	res := tpResult{
+		Concurrency: conns,
+		MedianBps:   median(speeds),
+		SpreadPct:   spreadPct(speeds),
+	}
+	if gb > 0 {
+		res.CpuSPerGib = cpuS / gb
+	}
+	if len(ttfbs) > 0 {
+		res.TtfbMs = median(ttfbs)
+	}
+	return res
+}
+
 func report(name string, cpuS float64, conns, sizeMB int, rounds []roundStat) {
 	speeds := make([]float64, 0, len(rounds))
 	ttfbs := make([]float64, 0, len(rounds))
@@ -627,23 +775,28 @@ func tmplFor(cfg string) (string, error) {
 // runRowOne 一个并发度下跑一行: 启引擎 -> warm-up -> RUNS 轮 -> 杀引擎 -> 报数。
 // 引擎 CPU 用 RUSAGE_CHILDREN 增量(引擎是唯一的子进程), 与 bench.sh 的"只算客户端"不同,
 // 这里算的正是引擎自己 —— 对"哪个引擎更省 CPU"这个问题这才是直接答案。
+// 返回值: (本轮统计, 状态, 原因)。status=="" 表示 pass。
 func runRowOne(r rowSpec, conns, originPort, ssPort int, password, cipherName string,
-	runs, warmup int, startup time.Duration, sizeMB int) {
+	runs, warmup int, startup time.Duration, sizeMB int) (tpResult, string, string) {
+	if _, err := os.Stat(r.bin); err != nil {
+		fmt.Printf("  %-11s FAIL binary missing: %v\n", r.name, err)
+		return tpResult{}, "unavailable", "engine_binary_missing"
+	}
 	tmpl, err := tmplFor(r.cfg)
 	if err != nil {
 		fmt.Printf("  %-11s no config template: %v\n", r.name, err)
-		return
+		return tpResult{}, "unsupported", "no_config_template"
 	}
 	port, err := freePort()
 	if err != nil {
-		return
+		return tpResult{}, "fail", "no_free_port"
 	}
 	cfg := strings.NewReplacer("@PORT@", strconv.Itoa(port), "@SSPORT@", strconv.Itoa(ssPort),
 		"@PASSWORD@", password, "@CIPHER@", cipherName).Replace(tmpl)
 	cfgPath := fmt.Sprintf("%s/sbench-%s-%d.json", os.TempDir(), r.name, port)
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
 		fmt.Printf("  %-11s write config: %v\n", r.name, err)
-		return
+		return tpResult{}, "fail", "config_write_failed"
 	}
 	logPath := fmt.Sprintf("%s/sbench-%s-%d.log", os.TempDir(), r.name, port)
 	logFile, _ := os.Create(logPath)
@@ -653,7 +806,7 @@ func runRowOne(r rowSpec, conns, originPort, ssPort int, password, cipherName st
 	cpuBefore := cpuChildrenSeconds()
 	if err := cmd.Start(); err != nil {
 		fmt.Printf("  %-11s FAIL to start: %v\n", r.name, err)
-		return
+		return tpResult{}, "fail", "engine_start_failed"
 	}
 	if !waitPort(port, startup) {
 		fmt.Printf("  %-11s FAIL to start (log tail)\n", r.name)
@@ -664,7 +817,7 @@ func runRowOne(r rowSpec, conns, originPort, ssPort int, password, cipherName st
 		}
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		return
+		return tpResult{}, "fail", "engine_listen_timeout"
 	}
 	// 冷启动会拖低第一轮(实测 xray 首轮 29.6 MB/s vs 后续 170+), 所以先跑丢弃的 warm-up 轮
 	for w := 0; w < warmup; w++ {
@@ -673,9 +826,11 @@ func runRowOne(r rowSpec, conns, originPort, ssPort int, password, cipherName st
 		}
 	}
 	rounds := make([]roundStat, 0, runs)
+	hadErr := false
 	for i := 0; i < runs; i++ {
 		st, err := runRound(port, originPort, conns)
 		if err != nil {
+			hadErr = true
 			fmt.Printf("  %-11s round %d failed: %v\n", r.name, i+1, err)
 		}
 		rounds = append(rounds, st)
@@ -683,7 +838,8 @@ func runRowOne(r rowSpec, conns, originPort, ssPort int, password, cipherName st
 	_ = cmd.Process.Kill()
 	_ = cmd.Wait()
 	logFile.Close()
-	report(r.name, cpuChildrenSeconds()-cpuBefore, conns, sizeMB, rounds)
+	cpuDelta := cpuChildrenSeconds() - cpuBefore
+	report(r.name, cpuDelta, conns, sizeMB, rounds)
 	// 不往 TMPDIR 里积垃圾: 配置每次都不同(端口随机), 用完即删。
 	// 日志只在"这一行跑出了数"时删 —— 失败时留着, 便于按提示看 log tail。
 	_ = os.Remove(cfgPath)
@@ -697,6 +853,14 @@ func runRowOne(r rowSpec, conns, originPort, ssPort int, password, cipherName st
 	if success {
 		_ = os.Remove(logPath)
 	}
+	res := statsOf(rounds, cpuDelta, conns, sizeMB)
+	if !success {
+		return res, "fail", "zero_throughput_all_rounds"
+	}
+	if hadErr {
+		return res, "fail", "some_rounds_failed"
+	}
+	return res, "", ""
 }
 
 // ---------------- run ----------------
@@ -720,6 +884,7 @@ func run(args []string) int {
 	// 诊断用: 不自起 SS 服务端, 改用外部一个(如 sing-box) —— 用来把"客户端慢"与"我的
 	// SS 服务端与某引擎合不来"分开。
 	ssExternal := fs.String("ss-external", "", "use this existing SS server (host:port) instead of starting one")
+	jsonPath := fs.String("json", "", "append ClientBench contract rows (socks_core_throughput JSONL) to this file")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -768,6 +933,12 @@ func run(args []string) int {
 		originPort, ssPort, *cipherName, *sizeMB, *runs, *connsList)
 	fmt.Printf("[sbench] single process: origin + SS server + SOCKS client (self-contained)\n")
 
+	// contract-row accumulator: one JSON object per engine, results keyed by
+	// concurrency. The direct baseline doubles as the row's window health.
+	acc := map[string]*rowAcc{}
+	var accOrder []string
+	directBase := map[int]float64{}
+
 	for _, connsStr := range strings.Fields(*connsList) {
 		conns, err := strconv.Atoi(connsStr)
 		if err != nil || conns <= 0 {
@@ -812,15 +983,108 @@ func run(args []string) int {
 				rounds = append(rounds, st)
 			}
 			report("direct", 0, conns, *sizeMB, rounds)
+			directBase[conns] = statsOf(rounds, 0, conns, *sizeMB).MedianBps
 		}
 
 		for _, row := range rows {
-			runRowOne(row, conns, originPort, ssPort, *password, *cipherName, *runs, *warmup, *startup, *sizeMB)
+			res, status, reason := runRowOne(row, conns, originPort, ssPort, *password, *cipherName, *runs, *warmup, *startup, *sizeMB)
+			a, ok := acc[row.name]
+			if !ok {
+				a = &rowAcc{spec: row}
+				acc[row.name] = a
+				accOrder = append(accOrder, row.name)
+			}
+			a.results = append(a.results, res) // partial data stays evidence even on fail
+			if status != "" && a.status == "" {
+				a.status, a.reason = status, reason
+			}
 		}
 	}
 
 	fmt.Printf("\n[sbench] CPU-s/GB 只算引擎进程(子进程 rusage 增量); origin+SS 服务端与客户端同进程, 不单独计。\n")
+
+	if *jsonPath != "" {
+		writeContractRows(*jsonPath, accOrder, acc, directBase,
+			*cipherName, *sizeMB, *runs, *warmup, strings.Fields(*connsList))
+	}
 	return 0
+}
+
+// writeContractRows emits one socks_core_throughput object per engine —
+// the exact schema `clientbench import-throughput` validates.
+func writeContractRows(path string, order []string, acc map[string]*rowAcc,
+	directBase map[int]float64, cipherName string, sizeMB, runs, warmup int, connsList []string) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "sbench: --json open: %v\n", err)
+		return
+	}
+	defer f.Close()
+	enc := json.NewEncoder(f)
+	baseKeys := make([]int, 0, len(directBase))
+	for k := range directBase {
+		baseKeys = append(baseKeys, k)
+	}
+	sort.Ints(baseKeys)
+	baseScalar := 0.0
+	basePerConns := map[string]float64{}
+	for _, k := range baseKeys {
+		if baseScalar == 0 {
+			baseScalar = directBase[k]
+		}
+		basePerConns[strconv.Itoa(k)] = directBase[k]
+	}
+	var concs []int
+	for _, s := range connsList {
+		if v, err := strconv.Atoi(s); err == nil {
+			concs = append(concs, v)
+		}
+	}
+	rev := gitRev()
+	for i, name := range order {
+		a := acc[name]
+		row := tpRow{
+			CellID:           fmt.Sprintf("tp-%04d", i+1),
+			Platform:         "macos",
+			MeasurementClass: "socks_core_throughput",
+			ComparisonClass:  "macos-socks-core-throughput",
+			Harness:          map[string]any{"name": "sbench", "rev": rev},
+			Engine: map[string]any{
+				"name": name, "sha256": sha256File(a.spec.bin),
+				"version": engineVersion(a.spec.bin),
+				"cdhash":  cdhash(a.spec.bin),
+			},
+			Path: map[string]any{
+				"client_edge": "socks5", "tunnel": "shadowsocks",
+				"cipher": cipherName, "outbound_directness": "tunnel",
+			},
+			Params: map[string]any{
+				"payload_bytes": int64(sizeMB) * 1048576, "runs": runs,
+				"warmup": warmup, "concurrency": concs,
+			},
+			Window: map[string]any{
+				"loadavg_1m":                     loadavg1m(),
+				"direct_baseline_bytes_per_s":    baseScalar,
+				"direct_baseline_by_concurrency": basePerConns,
+				"os": runtime.GOOS, "arch": runtime.GOARCH,
+			},
+			Results:  a.results,
+			ExitCode: 0,
+		}
+		if a.status != "" {
+			row.Status = a.status
+			row.Reason = a.reason
+			row.ExitCode = 1
+		} else if len(a.results) == 0 {
+			row.Status = "fail"
+			row.Reason = "no_results"
+			row.ExitCode = 1
+		}
+		if err := enc.Encode(row); err != nil {
+			fmt.Fprintf(os.Stderr, "sbench: --json encode %s: %v\n", name, err)
+		}
+	}
+	fmt.Printf("[sbench] contract rows appended to %s (%d engines)\n", path, len(order))
 }
 
 func max(a, b int) int {

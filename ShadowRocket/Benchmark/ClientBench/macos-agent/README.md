@@ -77,7 +77,9 @@ Exit code is the JSON `exit_code` field: 0 ok, 2 runtime/config error,
 |---|---|
 | `native_packet_tunnel` | BenchTunnel NE provider via NETunnelProviderManager — the class ClientBench's `platform=macos` requirement is about |
 | `native_utun` | **root-owned kernel utun + userspace terminator** (`benchrelay` running `PacketRelay` on a real utun fd) — real kernel datapath, but NO NE extension process; needs `sudo`. Never claim it as `native_packet_tunnel`. |
+| `native_utun_engine` | **the measured engine owns the utun** — `scnext-tun` (Rust core's Darwin utun backend + smoltcp) or `singbox-tun` (sing-box `tun` inbound). Probe → kernel route → engine utun → engine stack → engine SOCKS5 upstream → local sing-box **mapper** → loopback mocks. Needs `sudo`. Engines without a tun inbound report `unsupported`/`engine_no_tun_inbound`. |
 | `socks_core` | spawned proxy core (shadowcore-legacy, shadowcore-next rust, …) probed through its SOCKS5 listener |
+| `function_replay` | **component-level replay of the decrypted iOS PacketTunnel appex** via `Benchmark/Archive/ptcall/pttool` — opcode-precise dyld rebase + slot binding, then direct calls to leaf functions (author AEAD dispatcher, libsodium encrypt_detached/afternm, chacha20poly1305). Byte-exact verification + hwscan + per-size bench. NOT tunnel throughput. |
 | `relay_loopback` | PacketRelay driven by synthetic packets in-process — engine self-test only, NOT an NE measurement |
 
 `benchrelay` is the terminator daemon: `PF_SYSTEM/SYSPROTO_CONTROL` →
@@ -123,6 +125,42 @@ CLI also accepts `--core name=/path/to/binary`, `--core-socks name=port`,
   `utunN` and its routes automatically. Verified via `cleanup.utun_removed`
   / `cleanup.route_restored`.
 
+## Traffic topology (native_utun_engine cells)
+
+- The **engine itself** opens the kernel utun (`scnext` spawns its Darwin
+  `utun_control` backend; `sing-box` tun inbound does its own). The agent
+  detects the new `utunN`, runs `ifconfig` only when the engine does not
+  self-configure (`engine_configures_iface` records which), then adds the
+  scoped `203.0.113.0/24` route. Default route untouched.
+- Engine upstream = a local **sing-box mapper**: `socks` inbound on
+  `127.0.0.1:<mapper-port>` (default 19090, `--mapper-port`), route-rule
+  actions `override_address/override_port` rewrite the flow's original
+  destination to the loopback mocks (`port 80→127.0.0.1:18080`,
+  `18081→18081`, `18082→18082`). sing-box ≥1.11 required (override fields
+  live in route actions, not the direct outbound).
+- Measured process = the engine PID (RSS/threads/CPU via the same
+  `ResourceSampler`); mapper PID recorded separately as `mapper_pid`.
+- Engine configs generated per cell into `work/<cell>.<engine>.json`.
+
+## function_replay cells
+
+Core names `ptreplay`/`packettunnel-replay`. Per-test mapping:
+
+| test | pttool call | pass when |
+|---|---|---|
+| `replay_verify` | `--dispatch 0x10010ea00 --pt <64B>` | `ret == 80` (byte-exact AEAD) |
+| `replay_detached_verify` | `--detached 0x1004086b0 --pt <64B>` | `ret == 0` |
+| `replay_afternm_verify` | `--afternm 0x100407804 --pt <64B>` | `ret == 0` |
+| `replay_hwscan` | `--hwscan 0x100407804 0xe4c` | counts parsed |
+| `replay_bench_16k` | `--dispatch … --bench 20000 --size 16384 --runs 5` | median parsed |
+| `replay_bench_1364` | `--bench 200000 --size 1364` | median parsed |
+| `replay_chacha_bench` | `--detached 0x100409920 --bench …` | median parsed |
+
+Evidence per cell: appex `sha256` + path, image base/slide, `rebase_fixups`
+vs expected, `slots`, `bound_symbols`, `unbound_symbols`, `loadavg_1m`,
+`function_ret`, bench `median_bytes_per_s`/`cpu_s_per_gib`/`spread_pct`,
+raw pttool output in `logs/<cell>.pttool.log`, real `exit_code`.
+
 ## Traffic topology (native_packet_tunnel cells)
 
 - Provider sets tunnel addr `192.0.2.2`, remote `192.0.2.1`,
@@ -155,6 +193,23 @@ CLI also accepts `--core name=/path/to/binary`, `--core-socks name=port`,
   This is the honest fallback while NE signing is blocked — it is NOT
   `native_packet_tunnel` (no NE extension process; terminator is our
   root `benchrelay` daemon).
+- `native_utun_engine` cells: verified under root on run
+  `artifacts/macos-eng-004` — **scnext-tun** passes http_fetch/tcp_echo
+  (engine opens `utun4` itself via `com.apple.net.utun_control`, smoltcp
+  accepts every dst port `pretend_tcp`-style, SOCKS5 upstream → mapper →
+  mocks; `udp_echo` = `timeout`: datagram reaches the mock — `hits=1` —
+  but the reply never returns through the engine, real engine limitation).
+  scnext needs `tun.udp_relay=true` + a `tun_dns` entry for the UDP claim
+  hook to exist at all. **singbox-tun** passes all 3 tests (~3ms, clean
+  SIGTERM). scnext ignores SIGTERM → teardown escalates to SIGKILL
+  (~5s) — recorded as `exit_code=-9`, engine behavior not harness bug.
+- `function_replay` cells: verified 7/7 pass on run
+  `artifacts-mac/macos-replay-001` — byte-exact dispatcher verify
+  (ret=80), libsodium detached/afternm ret=0, hwscan confirms ARMv8
+  crypto (aese-group=50, pmull=70 in afternm), bench medians:
+  dispatcher AES-256-GCM ≈607 MB/s @16KiB / ≈590 MB/s @1364B,
+  chacha20poly1305_ietf ≈319 MB/s (reference impl, no pick_best).
+  Component-level evidence only — never tunnel throughput.
 - SOCKS cores verified runnable: `shadowcore-legacy` (rust, socks5;
   UDP ASSOCIATE unsupported → reply code 7), `scnext` (rust Windows core;
   UDP ASSOCIATE works).
