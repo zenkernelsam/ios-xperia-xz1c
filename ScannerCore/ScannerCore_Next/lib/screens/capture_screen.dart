@@ -821,8 +821,15 @@ class _CaptureScreenState extends State<CaptureScreen>
     _auto.stop();
     _pendingShot = false;
     try {
-      final x = await ImagePicker()
-          .pickImage(source: ImageSource.gallery, imageQuality: 100);
+      // preferredCameraDevice: 个别机型 source:gallery 误解析为 camera 时
+      // 至少兜底后摄, 而非前置弹窗吓用户 (BUG-1 防御)
+      final x = await ImagePicker().pickImage(
+          source: ImageSource.gallery,
+          imageQuality: 100,
+          preferredCameraDevice: CameraDevice.rear);
+      if (kDebugMode && x == null) {
+        debugPrint('[SCN] gallery picker returned null (cancel/denied)');
+      }
       if (x == null || !mounted) {
         _startAuto();
         return;
@@ -837,7 +844,11 @@ class _CaptureScreenState extends State<CaptureScreen>
       if (res is ScanDocument) setState(() => _sessionDoc = res);
       _startAuto();
     } catch (e) {
-      debugPrint('import failed: $e');
+      debugPrint('[SCN] import failed: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('无法打开相册，请检查存储权限')));
+      }
       _startAuto();
     }
   }
