@@ -1423,11 +1423,13 @@ class _CaptureScreenState extends State<CaptureScreen>
           _ => (x: x, y: y),
         };
     final pts = [for (final p in q.points) r(p.x, p.y)];
-    // element0 = 显示空间左上 (min x+y), 循环移位保持缠绕方向
+    // element0 = 显示空间左上, 循环移位保持缠绕方向.
+    // BUG-3 修正: min(x+y) 对强透视梯形会误判 (真实 TL 未必是 min x+y);
+    // 改用距原点 (0,0) 平方距离, 对四边形几何最左上的顶点更稳健.
     var i0 = 0;
-    var best = pts[0].x + pts[0].y;
+    var best = pts[0].x * pts[0].x + pts[0].y * pts[0].y;
     for (var i = 1; i < 4; i++) {
-      final s = pts[i].x + pts[i].y;
+      final s = pts[i].x * pts[i].x + pts[i].y * pts[i].y;
       if (s < best) { best = s; i0 = i; }
     }
     return ScQuadNorm(

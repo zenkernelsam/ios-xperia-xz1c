@@ -223,26 +223,23 @@ static void unsharp(SCImage* img, int ch, float amount, int radius) {
                 sblur[(size_t)y1 * sw + x0] * (1 - wx) * wy +
                 sblur[(size_t)y1 * sw + x1] * wx * wy;
       float d = (float)luma[(size_t)y * w + x] - b;
-      // 内容门 (原版 contentTex/whiteThreshold/peakColor 语义):
-      // 锐化强度随 luma 偏离纸白的程度线性上升, 纸面不加噪, 弱梯度不放大;
-      // halo 钳制 ±28 防浮雕
-      float lum8 = luma[(size_t)y * w + x];
-      float gate = std::clamp((235.f - lum8) / 80.f, 0.f, 1.f);
-      float ad = std::fabs(d);
-      if (ad < 6.f) gate = 0.f;
-      else if (ad < 18.f) gate *= (ad - 6.f) / 12.f;
-      d = std::clamp(d * gate, -20.f, 20.f);
+      const float lum8 = luma[(size_t)y * w + x];
+      const float ad = std::fabs(d);
+      // 原版双重硬门 (sub_100CE2240): mask = (|d|≥6) && (luma<235 || |d|≥20)
+      // 平坦区不加噪; 高光区仅强边缘可锐化 → 无晕圈
+      if (!((ad >= 6.f) && (lum8 < 235.f || ad >= 20.f))) continue;
+      const float dd = d * amount;
       if (ch >= 3)
-        for (int c = 0; c < 3; ++c) p[c] = clamp8(p[c] + amount * d);
+        for (int c = 0; c < 3; ++c) p[c] = clamp8(p[c] + dd);
       else
-        p[0] = clamp8(p[0] + amount * d);
+        p[0] = clamp8(p[0] + dd);
     }
   });
 }
 
 // ── Denoise: DenoiseFilter (sub_100CDF7BC) — 降采样 ÷{<1000:1,<2000:2,≥2000:3}
-// → Box15/AreaMin5/Otsu → bilateralBackgroundFilter — CPU 近似: 小图双边滤波
-// σs=2.0 σr≈otsu/4, 5x5 窗 (保边去噪, 纸面均化而文字边缘不被抹)
+// → Otsu 二值化 → 15×15 box + 5×5 area-min 纸面掩码 → 双边滤波
+// (σs=2.0 σr=otsu/4 自适应) → 掩码加权 50% 混合原图
 static void denoise(SCImage* img, int ch) {
   const int w = img->width, h = img->height;
   if (w < 8 || h < 8) return;
@@ -270,6 +267,57 @@ static void denoise(SCImage* img, int ch) {
   const float sr = std::clamp(otsu / 4.f, 12.f, 64.f);
   const float s2 = 2.f * 2.f * 2.f, r2inv = 1.f / (2.f * sr * sr);
 
+  // 原版 DenoiseFilter 掩码链: Otsu 二值化 → 15×15 box blur → 5×5 area-min
+  // 产物 = "纸面掩码" (255=干净纸面, 0=墨迹/边缘) — 用作降噪混合权:
+  // 纸面全混 50%, 墨迹边缘权重→0 (保细节不被抹). 分离式两遍 O(n) 实现.
+  std::vector<uint8_t> mask((size_t)sw * sh);
+  for (size_t i = 0; i < mask.size(); ++i)
+    mask[i] = slum[i] > otsu ? 255 : 0;
+  {
+    // 分离式 15×15 box blur: 两遍前缀和区间求和 (边界截断窗口)
+    std::vector<uint32_t> acc((size_t)sw * sh);
+    // 横向: 每行前缀和 → 行均值 (acc 存 0..255 均值)
+    for (int y = 0; y < sh; ++y) {
+      std::vector<uint32_t> ps((size_t)sw + 1, 0);
+      for (int x = 0; x < sw; ++x) ps[x + 1] = ps[x] + mask[(size_t)y * sw + x];
+      for (int x = 0; x < sw; ++x) {
+        int xa = std::max(x - 7, 0), xb = std::min(x + 7, sw - 1);
+        acc[(size_t)y * sw + x] = (ps[xb + 1] - ps[xa]) / (uint32_t)(xb - xa + 1);
+      }
+    }
+    // 纵向: 每列前缀和 → 最终 15×15 均值写回 mask
+    for (int x = 0; x < sw; ++x) {
+      std::vector<uint32_t> ps((size_t)sh + 1, 0);
+      for (int y = 0; y < sh; ++y) ps[y + 1] = ps[y] + acc[(size_t)y * sw + x];
+      for (int y = 0; y < sh; ++y) {
+        int ya = std::max(y - 7, 0), yb = std::min(y + 7, sh - 1);
+        uint32_t cnt = (uint32_t)(yb - ya + 1);
+        mask[(size_t)y * sw + x] =
+            (uint8_t)std::min(255u, (ps[yb + 1] - ps[ya]) / cnt);
+      }
+    }
+    // 5×5 area-min (分离式 min 滤波)
+    std::vector<uint8_t> tmp((size_t)sw * sh);
+    for (int y = 0; y < sh; ++y)
+      for (int x = 0; x < sw; ++x) {
+        uint8_t m = 255;
+        for (int dx = -2; dx <= 2; ++dx) {
+          int nx = std::clamp(x + dx, 0, sw - 1);
+          m = std::min(m, mask[(size_t)y * sw + nx]);
+        }
+        tmp[(size_t)y * sw + x] = m;
+      }
+    for (int y = 0; y < sh; ++y)
+      for (int x = 0; x < sw; ++x) {
+        uint8_t m = 255;
+        for (int dy = -2; dy <= 2; ++dy) {
+          int ny = std::clamp(y + dy, 0, sh - 1);
+          m = std::min(m, tmp[(size_t)ny * sw + x]);
+        }
+        mask[(size_t)y * sw + x] = m;
+      }
+  }
+
   std::vector<uint8_t> filt((size_t)sw * sh * C);
   for (int y = 0; y < sh; ++y)
     for (int x = 0; x < sw; ++x) {
@@ -291,7 +339,8 @@ static void denoise(SCImage* img, int ch) {
       for (int c = 0; c < C; ++c) o[c] = (uint8_t)std::clamp(acc[c] / wsum + 0.5f, 0.f, 255.f);
     }
 
-  // 回升 + 50% 混合 (保留细节)
+  // 回升 + 掩码加权混合: 纸面 mask≈255 → 50% 混合降噪; 墨迹边缘 mask≈0 →
+  // 权重→0 保留原图细节 (原版 50% blend 由掩码空间调制)
   sccore::parallel_rows(h, [&](int y) {
     uint8_t* row = img->data + (size_t)y * img->rowBytes;
     float fy = std::clamp((y + 0.5f) * sh / h - 0.5f, 0.f, (float)(sh - 1));
@@ -302,12 +351,18 @@ static void denoise(SCImage* img, int ch) {
       float fx = std::clamp((x + 0.5f) * sw / w - 0.5f, 0.f, (float)(sw - 1));
       int x0 = (int)fx, x1 = std::min(x0 + 1, sw - 1);
       float wx = fx - x0;
+      // 掩码同样双线性回升
+      float mw = mask[(size_t)y0 * sw + x0] * (1 - wx) * (1 - wy) +
+                 mask[(size_t)y0 * sw + x1] * wx * (1 - wy) +
+                 mask[(size_t)y1 * sw + x0] * (1 - wx) * wy +
+                 mask[(size_t)y1 * sw + x1] * wx * wy;
+      const float blend = 0.5f * (mw / 255.f);   // 纸面→0.5, 墨迹→0
       for (int c = 0; c < C; ++c) {
         float b = filt[((size_t)y0 * sw + x0) * C + c] * (1 - wx) * (1 - wy) +
                   filt[((size_t)y0 * sw + x1) * C + c] * wx * (1 - wy) +
                   filt[((size_t)y1 * sw + x0) * C + c] * (1 - wx) * wy +
                   filt[((size_t)y1 * sw + x1) * C + c] * wx * wy;
-        p[c] = (uint8_t)std::clamp(p[c] * 0.5f + b * 0.5f + 0.5f, 0.f, 255.f);
+        p[c] = (uint8_t)std::clamp(p[c] * (1.f - blend) + b * blend + 0.5f, 0.f, 255.f);
       }
     }
   });
