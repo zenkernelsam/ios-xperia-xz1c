@@ -60,6 +60,28 @@ static bool invert3(const float M[9], float N[9]) {
 
 } // namespace
 
+// 四角规范化: 任意输入序 → TL,TR,BR,BL
+// BUG-3 根治: min(x+y) 找 TL 对梯形/倾斜四边形会误判 (真实 TL 未必是
+// min(x+y)), 导致 warp 输出旋 90°/镜像. 先按质心角序取一致环序
+// (对凸四边形必得 TL→TR→BR→BL 或镜像), 再 min(x+y) 定起点.
+// 对所有 quad 来源 (检测/吸附/预览hint/用户编辑/书页劈分) 均安全.
+static void normalize_quad_order(const SCQuad* in, SCPoint out[4]) {
+  SCPoint c[4];
+  std::copy(in->corners, in->corners + 4, c);
+  float cx = 0, cy = 0;
+  for (int i = 0; i < 4; ++i) { cx += c[i].x; cy += c[i].y; }
+  cx /= 4; cy /= 4;
+  // 质心角序 (y 向下坐标的顺时针 = atan2 升序)
+  std::sort(c, c + 4, [cx, cy](const SCPoint& a, const SCPoint& b) {
+    return std::atan2(a.y - cy, a.x - cx) < std::atan2(b.y - cy, b.x - cx);
+  });
+  // 环序首点 = 几何左上 (min x+y)
+  int tl = 0;
+  for (int i = 1; i < 4; ++i)
+    if (c[i].x + c[i].y < c[tl].x + c[tl].y) tl = i;
+  for (int i = 0; i < 4; ++i) out[i] = c[(tl + i) % 4];
+}
+
 SC_API SCImage* sc_quad_warp(const SCImage* src, const SCQuad* quad,
                              int32_t outW, int32_t outH, int32_t interp,
                              int32_t pageMode) {
@@ -67,11 +89,15 @@ SC_API SCImage* sc_quad_warp(const SCImage* src, const SCQuad* quad,
   const int ch = sccore::bpp(src);
   const int sw = src->width, sh = src->height;
 
+  // 输入角序规范化 (BUG-3) — 上游空间/来源差异不再能翻转输出
+  SCPoint ord[4];
+  normalize_quad_order(quad, ord);
+
   // 四角转像素坐标
   SCPoint px[4];
   for (int i = 0; i < 4; ++i) {
-    px[i].x = quad->corners[i].x * (sw - 1);
-    px[i].y = quad->corners[i].y * (sh - 1);
+    px[i].x = ord[i].x * (sw - 1);
+    px[i].y = ord[i].y * (sh - 1);
   }
   // 自动输出尺寸: 四边形包围盒 (maxX−minX)×(maxY−minY) & ~7
   // — ip2quadWarpForImage: CIPerspectiveCorrection extent = 变换后四角包围盒
