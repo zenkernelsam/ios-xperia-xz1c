@@ -231,4 +231,17 @@ CGQY41AA
 
 **对开卡的影响**：
 - HG2283 公开工具**只带海力士(Hynix) 3DV7 固件**；黑片真实 die 未知，若**不是海力士 3DV7** → 需匹配固件，公开渠道可能没有 → **开卡可能无解**。
-- 必须先用 `phison_e7_flash_id`（或 MP Tool 自带 Flash Detect）读出十六进制 ID，**首字节判厂商**（`AD`=海力士 / `EC`=三星 / `2C`=美光 / `98`=铠侠 / `45`=闪迪 / `9B`=长江）。
+→ 必须先用 `phison_e7_flash_id`（或 MP Tool 自带 Flash Detect）读出十六进制 ID，**首字节判厂商**（`AD`=海力士 / `EC`=三星 / `2C`=美光 / `98`=铠侠 / `45`=闪迪 / `9B`=长江）。
+
+### 8.2 量产吧论坛页说明要点（2026-10-11 抓取）
+
+来源：量产吧「HG2283 PCIe MP Tool」页。
+
+- **必须搭配 JMicron 主控的转接板/硬盘盒，例如 JMS583**（页面原话）。→ 印证：非 JMS583 盒子会报 `Issue Identify CTL Command Fail`。
+- **JMS583 转接板固件版本**建议 **v00.02.01.02 / v00.02.01.03 / v00.02.01.04**（固件太老可能不通）。
+- 工具包确名：**`HG2283 PCIe MP Tool v1.3.4_20230607【HY3DV7】`** —— 括号 **[HY3DV7]** 即**只支持海力士 3D V7 颗粒**。
+- **编辑密码：`123`**。
+- **“测试站”由 `Common.ini` 控制**：在 `[General Info]` 下改 `TestStationSel`（`02_RDT`=1 / `04_MP`=3）。
+- 相关配套下载：`JMicron JM2033x / JMS5xx / JMS901 M.P. Tool`、`JMicron JMS583 Firmware`。
+
+**现象记录**：用非 JMS583 盒子 + 短接后，工具报 `Lx06 Issue Identify CTL Command Fail` → 端口点亮但 Identify 命令失败 → **判定为转接盒不兼容，需换 JMS583（且固件版本达标）**。
