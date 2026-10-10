@@ -1,0 +1,183 @@
+# SSD_Recovery — aigo 128G NVMe「开卡」恢复交接文档
+
+> 交接对象：另一台电脑上的 Agent / 我本人。
+> 目的：把这块**已锁死为只读的 NVMe SSD** 通过「开卡（量产）」尝试救回。
+> 语言：中文为主；命令、提交信息用 ASCII。
+
+---
+
+## 0. 一句话现状（先看这个）
+
+一块 **aigo NVMe SSD P2000 128GB** 在用 Rufus 制作 Ubuntu To Go 时**写入被中途打断**，之后整盘进入 **主控级硬只读锁死**（Windows / WinPE / Linux 全部无法写入，OS 层已无解）。
+**当前计划：走「开卡（量产 / MP Tool）」尝试恢复。**
+**下一步动作：拆开硬盘，拍主控芯片丝印 → 确定主控型号 → 找匹配的 MP Tool → 开卡。**
+
+> 该盘不值钱，**仅供练手**，不追求数据恢复（数据在做 Ubuntu To Go 时本就已清）。
+
+---
+
+## 1. 硬件信息
+
+| 项目 | 值 |
+|---|---|
+| SSD 型号 | aigo NVMe SSD P2000 128GB |
+| 接口 | NVMe（PCIe），512 B 逻辑扇区 |
+| 容量 | 128.04 GB |
+| 固件版本 (FW Rev) | `APF1M3R1` |
+| 序列号 (SN) | `AA000000000000001500` |
+| 特点 | 典型白牌贴标廉价盘，主控大概率为低端 DRAM-less（联芸 Maxio / 一芯 Yeestor / 慧荣 SMI 等，**待确认**） |
+
+**手上装备（用于开卡）：**
+- **NVMe→USB 硬盘盒**，桥接芯片 **ASMedia ASM2362**（`USB\VID_174C&PID_2362`），10 Gbps，跑 UASP。
+- **CH341 TTL 串口模块**（有 3.3V/5V 跳线，**务必拨到 3.3V**）。
+- 计划在**迷你主机（Windows）**上做开卡（开机箱插 M.2 很麻烦，所以优先走 USB 方案）。
+
+**⚠️ 不要碰的盘**：同一台机器上还有一块 `/dev/nvme1n1` = **001T SSD 1.02TB**（另一块盘，可能有数据）。**任何 format/开卡操作都不要指向它。**
+
+---
+
+## 2. 故障时间线
+
+1. 用 **Rufus** 制作 Ubuntu To Go，加载 Ubuntu ISO，设置了**持久化分区大小**。
+2. 烧录过程中**手动中断停止**。
+3. 重新选择持久化分区大小，**重新开始**，Rufus 进入**格式化**阶段。
+4. 格式化**进行到中途报 I/O 错误**，此后盘再也写不进。
+
+> 关键怀疑：**写入/格式化中途被打断**，是廉价 NVMe 主控进入「保护性只读 / 固件锁」的经典触发条件。
+
+---
+
+## 3. 诊断证据（已做过的，全部失败）
+
+详细原始输出见同目录 [EVIDENCE.md](./EVIDENCE.md)。
+
+### 3.1 Windows 侧
+- `Get-Disk`：`aigo ... IsReadOnly=False, GPT, Online, BusType=USB`，`HealthStatus=Healthy`。
+- `diskpart` → `clean`：报错 **1117 ERROR_IO_DEVICE（由于 I/O 设备错误，无法运行此项请求）**。
+- 系统事件日志：
+  - `disk` **Event 153（警告）**：在**磁盘 1 逻辑块地址 0x0** 处重试 I/O 操作。
+  - `disk` **Event 154（错误）**：I/O 操作失败。
+  - `UASPStor` **Event 129（警告）**：对设备发出**复位（Reset）**。
+
+### 3.2 WinPE 侧（把 M.2 **直插另一台机主板 M.2 槽**测试）
+- `diskpart` → `attributes disk`：
+  ```
+  当前只读状态: 是
+  只读: 否
+  ```
+- `attributes disk clear readonly` → **无效**。
+- **意义**：只读不是来自 Windows 标志位/策略，且**不经过 USB 盒子也一样只读 → 排除 USB 桥接芯片**。
+
+### 3.3 Linux 侧
+- `nvme list` 正常识别设备（`/dev/nvme0n1`，aigo 128GB）。
+- `sudo nvme format /dev/nvme0n1 -f`：
+  ```
+  NVMe status: Attempted Write to Read Only Range: The LBA range specified contains read-only blocks(0x182)
+  ```
+- `sudo nvme sanitize /dev/nvme0 -a 2`：**同样报 0x182**。
+
+### 3.4 结论
+**主控 / 固件级硬只读锁死**（NVMe 状态码 `0x182` = Attempted Write to Read Only Range）。
+- 非 OS 策略问题；直插 M.2 仍只读 → 与 USB 桥接无关；
+- 连最底层的 `nvme format / sanitize` 都被拒 → **OS 层彻底无解**；
+- **只剩两条路：保修换新，或「开卡（量产）」。** 本盘不值钱，选**开卡练手**。
+
+---
+
+## 4. 恢复方案：开卡（量产 / MP Tool）
+
+### 4.0 先明确"开卡"是什么
+用主控厂商的**量产工具（MP Tool）**重新初始化主控、重扫 NAND、重建 FTL 映射表、重刷固件——相当于给盘"重装固件 + 重建地址表"。
+
+### 4.1 前提：必须先确认主控型号（整个开卡的钥匙）
+- **拆开外壳看 PCB 丝印**（首选）：最大那颗芯片 = **主控**（常见丝印如 `MAP1202`、`YS9082HC`、`SM2263XT`、`RTS5765DL` …）；旁边贴的是 **NAND 颗粒**。
+- 或 Linux 挖线索：`sudo nvme id-ctrl /dev/nvme0`、`sudo nvme list -v`（不保证有型号，但值得试）。
+- **主控型号决定：走哪条进入路径、短接哪两点、用哪套工具。**
+
+### 4.2 两条进入路径
+| 路径 | 用什么 | 说明 |
+|---|---|---|
+| **A. USB 盒子 + 短接进 ROM** | NVMe 盒子 | 最常用；断电短接主控 ROM/BOOT 测试点后上电，主控进 ROM 模式，MP Tool 识别 |
+| **B. CH341 TTL 串口** | CH341 + 焊盘 | 部分主控（尤其慧荣 SMI）需要串口发命令/初始化 |
+
+> **重要坑**：**USB 桥接盒（UASP）常常不转发厂商专用命令**，MP Tool 走 USB **可能看不到盘**。
+> **若 USB 认不到 → 改用"直插主板 M.2 槽"**（PCIe 直连，工具用 NVMe 驱动直接访问控制器），成功率最高。
+
+### 4.3 CH341 TTL 接线（路径 B）
+**交叉接线，只接三根：**
+
+| CH341 TTL | 接到硬盘 UART 焊盘 |
+|---|---|
+| **TXD** | → **RXD** |
+| **RXD** | → **TXD** |
+| **GND** | → **GND** |
+| VCC / 5V | **不要接！**（盘由 USB 盒子供电，避免双供电） |
+
+- 参数：**115200 8N1**（部分主控波特率不同，认了主控再定）。
+- **CH341 的 3.3V/5V 跳线 → 3.3V**（5V 可能烧 UART）。
+- 软件：PuTTY / 串口助手。
+
+### 4.4 找焊点（无图纸时）
+- **UART**：主控附近或板边常见一排 **3~4 个圆焊盘**（可能标 `TX/RX/GND/3V3`，或 `J1`/`DEBUG`），也可能是 4-pin 空排针。
+- **GND 定位**：万用表通断档，找与 **USB 外壳/螺丝孔/大电容负极** 相通的焊盘 = GND；TX/RX 通常紧挨着。
+- **ROM 短接点**：主控旁一对小焊盘，常标 `ROM`/`JP`/`BOOT`。
+- 实在找不到就试（反正是砖盘）：接 TTL 监听 115200，上电时若吐启动 log，说明 TX/RX 接对了。
+
+### 4.5 工具与平台要求
+- **MP Tool 基本都是 Windows 程序（GUI .exe）**，Linux / Wine 跑不了。
+- 需要：
+  - **管理员**运行；
+  - **关杀软 / 关 Windows Defender**（未签名软件会被拦）；
+  - 可能需**禁用驱动程序强制签名**；
+  - **挑系统版本**：部分老工具要 **Win7 / 32 位**，新工具可能要 Win10/11 64 位；
+  - 开卡时盘**不应被 Windows 正常挂载**（无盘符 / ROM 模式反而是对的）。
+- **不建议用虚拟机**（透传不了 USB/PCIe 与底层驱动）——用**一台不心疼的物理 Windows 机**。
+
+### 4.6 资源站（找工具/方案）
+- **量产吧**：https://club.liangchanba.com/
+- 数码之家（bbs.mydigit.cn）、恩山论坛等。
+
+### 4.7 预期与风险
+- 盘已砖，**开卡失败 ≈ 维持现状，风险极低**；
+- 成败关键：**MP Tool 版本 + NAND 参数要匹配**；
+- 补一条判断：先看 `sudo nvme smart-log /dev/nvme0` 的 `critical_warning` / `available_spare` / `media_errors` / `percentage_used`——若 NAND/备用块真坏，开卡也难长期可靠，那就直接放弃换新。
+
+---
+
+## 5. 待办清单（给下一个 Agent）
+
+- [ ] **拆开硬盘拍主控丝印**（正反面都拍最好），发回分析。
+- [ ] 记录 `sudo nvme id-ctrl /dev/nvme0` 与 `sudo nvme smart-log /dev/nvme0` 输出。
+- [ ] 确定**主控型号** → 决定走 **USB 短接** 还是 **CH341 串口**。
+- [ ] 去量产吧/数码之家找**匹配主控的 MP Tool**。
+- [ ] 进入 ROM 模式（短接 or 串口）→ MP Tool 识别主控 → 配 NAND 参数 → **开卡**。
+- [ ] 成功后验证，再用 **Rufus** 制作 Ubuntu To Go（持久化分区）。
+
+---
+
+## 6. 有用命令速查
+
+**Windows（管理员）：**
+```powershell
+Get-Disk | Format-Table Number,FriendlyName,Size,IsReadOnly,PartitionStyle,OperationalStatus,BusType -AutoSize
+Get-PhysicalDisk | Select FriendlyName,MediaType,HealthStatus,OperationalStatus,BusType
+# 事件日志（找 I/O 失败/复位）
+Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='disk';Id=153,154} -MaxEvents 3 | Format-List TimeCreated,Id,Message
+Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='UASPStor'} -MaxEvents 2 | Format-List TimeCreated,Id,Message
+```
+
+**Linux：**
+```bash
+sudo nvme list
+sudo nvme id-ctrl /dev/nvme0
+sudo nvme smart-log /dev/nvme0
+sudo nvme format /dev/nvme0n1 -f            # 会返回 0x182（已证实被拒）
+sudo nvme sanitize /dev/nvme0 -a 2          # 同样 0x182
+```
+
+---
+
+## 7. 备注
+
+- 原目标（未完成的）是把 **Ubuntu To Go** 装到移动盘上：用 **Rufus + 持久化分区**最省事；备选 **Ventoy**（多 ISO）或 **WSL2 + debootstrap**（真安装）。
+- 本盘救回后**不建议再当 Ubuntu To Go 主力盘**（廉价 + 出过锁死，可靠性存疑）；换块靠谱的盘/盒子更省心。
