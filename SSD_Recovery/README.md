@@ -10,7 +10,8 @@
 
 一块 **aigo NVMe SSD P2000 128GB** 在用 Rufus 制作 Ubuntu To Go 时**写入被中途打断**，之后整盘进入 **主控级硬只读锁死**（Windows / WinPE / Linux 全部无法写入，OS 层已无解）。
 **当前计划：走「开卡（量产 / MP Tool）」尝试恢复。**
-**下一步动作：拆开硬盘，拍主控芯片丝印 → 确定主控型号 → 找匹配的 MP Tool → 开卡。**
+**主控已确认：`HG2283`（宏芯宇 HosinGlobal，实为群联 PS5013 二次开发）——详细方案见 §8。**
+**下一步：准备 JMS583 转接板 + HG2283 量产工具，短接 ROM 开卡。**
 
 > 该盘不值钱，**仅供练手**，不追求数据恢复（数据在做 Ubuntu To Go 时本就已清）。
 
@@ -146,7 +147,7 @@
 
 ## 5. 待办清单（给下一个 Agent）
 
-- [ ] **拆开硬盘拍主控丝印**（正反面都拍最好），发回分析。
+- [x] ~~拆开硬盘拍主控丝印~~ → **已确认主控 = HG2283**（丝印：`HG2283-N13-31`）。
 - [ ] 记录 `sudo nvme id-ctrl /dev/nvme0` 与 `sudo nvme smart-log /dev/nvme0` 输出。
 - [ ] 确定**主控型号** → 决定走 **USB 短接** 还是 **CH341 串口**。
 - [ ] 去量产吧/数码之家找**匹配主控的 MP Tool**。
@@ -181,3 +182,39 @@ sudo nvme sanitize /dev/nvme0 -a 2          # 同样 0x182
 
 - 原目标（未完成的）是把 **Ubuntu To Go** 装到移动盘上：用 **Rufus + 持久化分区**最省事；备选 **Ventoy**（多 ISO）或 **WSL2 + debootstrap**（真安装）。
 - 本盘救回后**不建议再当 Ubuntu To Go 主力盘**（廉价 + 出过锁死，可靠性存疑）；换块靠谱的盘/盒子更省心。
+
+---
+
+## 8. 主控已确认：HG2283 —— 具体开卡方案（2026-10-11 更新）
+
+**主控丝印（同一颗芯片）：**
+```
+HG2283-N13-31
+XZ2322C
+CGQY41AA
+```
+
+**身份**：`HG2283` = **宏芯宇 HosinGlobal** 的 PCIe NVMe 主控，**本质是群联 Phison PS5013 的二次开发**（另有说法对标 Phison E13）。PCI ID：VID `0x1ED0` / DID `0x2283`。固件家族 `APF1M3Rx`（本盘 `APF1M3R1`）吻合。
+
+**关键结论（社区实测，务必注意）：**
+- **必须用 JMS583 主控的 USB-NVMe 转接板** 才能进 ROM 开卡；**RTL9210 不行**。
+  → ⚠️ **现有 ASM2362 盒子很可能不成功 → 需另购一个 JMS583 转接盒/转接板**。
+- 公开可用的 HG2283 量产工具**只带海力士(Hynix) 3DV7 固件**；先用 **`phison_e7_flash_id`** 读闪存 ID 确认颗粒（示例 `AD 7E 28 0B 00 C0` = 海力士 3DV7）。
+- **本主控走「短接 ROM + USB」，不需要 CH341 TTL**（TTL 可先收起来）。
+
+**操作流程：**
+1. **进 ROM**：短接主控 **ROM 触点** → 用 **JMS583** 转接板接电脑 → 被识别为 ROM 模式 → **去掉短接**。
+2. **读闪存**：用 `phison_e7_flash_id` 确认 主控=HG2283(ROM)、固件版本、闪存 ID。
+3. **开卡**：运行 **`PCIeMPTool.exe`**：
+   - Configuration → **Edit**（密码 **`123`**）
+   - **Pretest = 0**（Reference Original Bad，参考原厂坏块）
+   - 设 Model Name / SN（可默认）
+   - **Save** → **Initialize INI**
+   - 按提示**拔插**硬盘
+   - Main → **Refresh** → **Start**，等待开卡
+   - 结束后**再拔插**，在 Windows 磁盘管理里初始化即恢复可用
+4. 恢复后 → 用 **Rufus** 做 Ubuntu To Go。
+
+**工具/固件来源**：量产部落网（量产吧 https://club.liangchanba.com/ ）→ 群联(Phison)版块 → `HG2283 PCIe MP Tool` / `Phison PS5013 PCIe MP Tool`；Flash ID 工具 `phison_e7_flash_id`。
+
+**注意**：开卡会**清空全盘数据**（本盘无数据，无所谓）。

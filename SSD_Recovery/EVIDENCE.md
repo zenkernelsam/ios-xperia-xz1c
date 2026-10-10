@@ -163,3 +163,18 @@ NVMe status: Attempted Write to Read Only Range: The LBA range specified contain
 | 之后 | WinPE 直插 M.2 仍只读；Linux nvme format/sanitize 返回 0x182 |
 
 **最终结论：主控/固件级硬只读锁死。OS 层无解，走「开卡（量产）」或保修换新。**
+
+---
+
+## 9. 主控丝印（2026-10-11 补充）
+
+同一颗主控芯片上的丝印（三行）：
+```
+HG2283-N13-31
+XZ2322C
+CGQY41AA
+```
+
+→ 主控 = **HG2283**（宏芯宇 HosinGlobal，实为群联 Phison PS5013 二次开发；VID `0x1ED0` / DID `0x2283`）。
+→ 与 §7 中 `nvme list` 的固件版本 `APF1M3R1` 吻合（同族 `APF1M3Rx`）。
+→ 开卡方案见 README §8。
