@@ -255,3 +255,30 @@ FID data unavailable(1) - possible incompatible nvme driver
 ```
 → **根因 = 转接盒为 ASM2362 且固件过旧**。解决路径：① 换 **JMS583**（首选，开箱即用，社区验证）；② 将 ASM2362 固件升级到 **19xxxx**。
 → `phison_e7_flash_id.txt` 报告为空（Identify 失败，无数据）。
+
+### 8.3 MP Tool 的“颗粒绑定”在哪里（2026-10-11 拆解）
+
+工具包结构：
+```
+PCIeMPTool.exe        主程序
+PCIe_MPAPI.dll        核心引擎（14.5MB，含颗粒驱动逻辑）
+PCIe_FlashInfo.dat    内置颗粒表（8KB，二进制无明文）
+Common.ini            通用配置（TestStationSel=3 → 选 04=MP 站）
+Config\04_MP.ini      ★ 关键：把配置钉死为“海力士 3DV7”
+Bin\*.bin             固件镜像（APF*/APS*），由 ISP_MPBINCode 指定
+```
+
+`Config\04_MP.ini` 关键字段：
+```
+[Flash Info]
+Flh_MakeCode=HYNIX
+Flh_ID=AD 7E 28 0B 00 C0 00 00
+[Device Info]
+ISP_MPBINCode=.\Bin\APF1M3R0.bin
+[ConfigID]
+ID=AD 7E 28 0B 00 C0 00 00-3DV7
+```
+
+→ **“只支持海力士 3DV7” = 这套工具包（config + Bin + FlashInfo）就是按海力士 3D V7 编译的**，不是一个能随便切换的选项。
+→ 想支持别的颗粒 = 得换一个“为该颗粒编译的 HG2283 工具包”（自带对应的 04_MP.ini + FW bin）；**光改 ini 不够**（缺对应 FW bin 与引擎驱动）。
+→ 这也解释了工具默认界面里的 `512GB / AD 7E 28 0B…` = `04_MP.ini` 的预设值，**不是读到的盘**。
