@@ -245,3 +245,13 @@ CGQY41AA
 - 相关配套下载：`JMicron JM2033x / JMS5xx / JMS901 M.P. Tool`、`JMicron JMS583 Firmware`。
 
 **现象记录**：用非 JMS583 盒子 + 短接后，工具报 `Lx06 Issue Identify CTL Command Fail` → 端口点亮但 Identify 命令失败 → **判定为转接盒不兼容，需换 JMS583（且固件版本达标）**。
+
+**根因确认（2026-10-11，`phison_e7_flash_id v0.3a` 实测）**：
+```
+Drive : 1(USB)
+ASM2362 with old firmware is not supported, need to update firmware to 19xxxx
+Identify error!
+FID data unavailable(1) - possible incompatible nvme driver
+```
+→ **根因 = 转接盒为 ASM2362 且固件过旧**。解决路径：① 换 **JMS583**（首选，开箱即用，社区验证）；② 将 ASM2362 固件升级到 **19xxxx**。
+→ `phison_e7_flash_id.txt` 报告为空（Identify 失败，无数据）。
