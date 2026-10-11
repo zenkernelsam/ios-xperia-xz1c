@@ -49,6 +49,7 @@ import random
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -61,13 +62,20 @@ from urllib.parse import urlparse
 # ----------------------------------------------------------------------------
 # 常量
 # ----------------------------------------------------------------------------
-DEFAULT_MODEL = "gpt-5.6-sol"
+DEFAULT_MODEL = "gpt-6-astra"
 DEFAULT_BASE_URL = "https://anyrouter.top/v1"
 DEFAULT_PORT = 18180
 DEFAULT_INTERVAL = 5.0        # 基础间隔（秒）
 DEFAULT_JITTER = 2.0          # 抖动幅度（秒），用于防封号/封IP
 AUTH_JSON_PATH = os.path.expanduser("~/.codex/auth.json")
 CONFIG_TOML_PATH = os.path.expanduser("~/.codex/config.toml")
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+# .env 兜底文件候选（按顺序查找）：脚本目录 → 当前目录 → ~/.codex/.env
+ENV_FILE_CANDIDATES = [
+    os.path.join(SCRIPT_DIR, ".env"),
+    os.path.join(os.getcwd(), ".env"),
+    os.path.expanduser("~/.codex/.env"),
+]
 USER_AGENT = "anyroute-squeeze/1.0"
 VERSION = "1.5.2"
 # 连续相同的错误（状态码+错误体）出现该次数后判定为确定性错误，停止重试
@@ -119,13 +127,88 @@ def ts():
     return time.strftime("%H:%M:%S")
 
 
+def build_ssl_context():
+    """构造开启证书校验的 HTTPS 上下文。
+
+    解决 python.org 版 Python 未安装根证书时的
+    `[SSL: CERTIFICATE_VERIFY_FAILED] unable to get local issuer certificate`：
+    优先用 certifi（若已安装），否则依次尝试常见系统 CA bundle，最后回退默认。
+    始终开启校验，不做任何降级（不关闭 verify）。
+    """
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        pass
+    candidates = (
+        "/etc/ssl/cert.pem",                             # macOS 系统根证书
+        "/usr/local/etc/openssl@3/cert.pem",             # Homebrew (Intel)
+        "/usr/local/etc/openssl/cert.pem",
+        "/opt/homebrew/etc/openssl@3/cert.pem",          # Homebrew (Apple Silicon)
+    )
+    for cafile in candidates:
+        if os.path.isfile(cafile):
+            try:
+                return ssl.create_default_context(cafile=cafile)
+            except Exception:
+                continue
+    return ssl.create_default_context()
+
+
+# 全局复用的 HTTPS 校验上下文
+SSL_CONTEXT = build_ssl_context()
+
+
 def esc(s):
     """转义 osascript 字符串里的引号和反斜杠"""
     return str(s).replace("\\", "\\\\").replace('"', '\\"')
 
 
+def parse_env_file(path):
+    """极简 .env 解析：支持 KEY=VALUE、# 注释、export 前缀、可选引号。返回 dict。"""
+    values = {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export "):].strip()
+                key, _, val = line.partition("=")
+                key = key.strip()
+                val = val.strip().strip('"').strip("'")
+                if key:
+                    values[key] = val
+    except Exception:
+        return {}
+    return values
+
+
+def load_key_from_env_files():
+    """从 .env 兜底文件读取 API Key（脚本目录 → 当前目录 → ~/.codex/.env）。"""
+    seen = set()
+    for path in ENV_FILE_CANDIDATES:
+        real = os.path.abspath(path)
+        if real in seen or not os.path.isfile(real):
+            continue
+        seen.add(real)
+        vals = parse_env_file(real)
+        k = vals.get("ANYROUTER_API_KEY") or vals.get("OPENAI_API_KEY")
+        if k:
+            print(f"[{ts()}] 已从 .env 读取 API Key: {real}", flush=True)
+            return k
+    return None
+
+
 def load_key(args):
-    """从 --key / 环境变量 / ~/.codex/auth.json 读取 API Key"""
+    """读取 API Key，优先级：
+       --key > 环境变量(ANYROUTER_API_KEY/OPENAI_API_KEY) > ~/.codex/auth.json
+       > .env 兜底文件（脚本目录 / 当前目录 / ~/.codex/.env）
+
+    注：新版 Codex 桌面端已不再写 ~/.codex/auth.json（token 挪到 config.toml 的
+    experimental_bearer_token），因此 auth.json 缺失属正常，改由 .env 兜底。
+    """
     if args.key:
         return args.key
     env = os.environ.get("ANYROUTER_API_KEY") or os.environ.get("OPENAI_API_KEY")
@@ -139,7 +222,11 @@ def load_key(args):
             return k
     except Exception:
         pass
-    print("错误：未找到 API Key。请用 --key 指定，或设置 ANYROUTER_API_KEY，"
+    k = load_key_from_env_files()
+    if k:
+        return k
+    print("错误：未找到 API Key。请用 --key 指定，或设置环境变量 ANYROUTER_API_KEY，"
+          f"或在 {os.path.join(SCRIPT_DIR, '.env')} 写入 ANYROUTER_API_KEY=sk-xxx，"
           "或确认 ~/.codex/auth.json 存在 OPENAI_API_KEY。")
     sys.exit(1)
 
@@ -277,7 +364,7 @@ def http_post_json(url, body_bytes, key, timeout):
     网络/超时错误会以 URLError 抛出，由调用方捕获。"""
     req = build_request(url, body_bytes, key, stream=False)
     try:
-        with urllib_request.urlopen(req, timeout=timeout) as resp:
+        with urllib_request.urlopen(req, timeout=timeout, context=SSL_CONTEXT) as resp:
             data = resp.read()
             return resp.status, resp.headers, data.decode("utf-8", "replace")
     except HTTPError as e:
@@ -920,7 +1007,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # 流式读取用更长的 socket 超时：高峰时上游推理停顿可能超过默认20s，
         # 否则流会被中途切断，Codex 报 "error decoding response body"
         timeout = PROXY["stream_timeout"] if stream else PROXY["timeout"]
-        return urllib_request.urlopen(req, timeout=timeout)
+        return urllib_request.urlopen(req, timeout=timeout, context=SSL_CONTEXT)
 
     def log_retry(self, attempt, code, body):
         reason = short_reason(code, body) if isinstance(code, int) else f"网络错误 · {body}"
@@ -1009,7 +1096,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         req = urllib_request.Request(url, data=body or None, headers=headers,
                                      method=self.command)
         try:
-            resp = urllib_request.urlopen(req, timeout=PROXY["timeout"])
+            resp = urllib_request.urlopen(req, timeout=PROXY["timeout"], context=SSL_CONTEXT)
         except HTTPError as e:
             err = e.read().decode("utf-8", "replace")
             self.send_json_error(e.code, err)
@@ -1184,7 +1271,7 @@ def main():
     p.add_argument("--model", default=DEFAULT_MODEL,
                    help=f"模型名（默认 {DEFAULT_MODEL}）")
     p.add_argument("--key", default=None,
-                   help="API Key（默认读 ~/.codex/auth.json 或环境变量）")
+                   help="API Key（默认读环境变量 / ~/.codex/auth.json / .env 兜底文件）")
     p.add_argument("--interval", type=float, default=DEFAULT_INTERVAL,
                    help=f"重试基础间隔秒（默认 {DEFAULT_INTERVAL}）")
     p.add_argument("--jitter", type=float, default=DEFAULT_JITTER,

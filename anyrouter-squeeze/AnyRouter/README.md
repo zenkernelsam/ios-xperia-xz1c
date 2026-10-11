@@ -208,8 +208,8 @@ python3 anyroute_squeeze.py --restore-config    # 从最近备份还原 config.t
 |------|------|------|
 | `--mode {probe,proxy}` | `probe` | 模式 |
 | `--base-url` | `https://anyrouter.top/v1` | AnyRouter 根地址 |
-| `--model` | `gpt-5.6-sol` | 模型名 |
-| `--key` | 自动读 `~/.codex/auth.json` | API Key（也可设 `ANYROUTER_API_KEY` 环境变量） |
+| `--model` | `gpt-6-astra` | 模型名 |
+| `--key` | 依次读 环境变量 → `~/.codex/auth.json` → `.env` | API Key（`--key` 显式指定优先级最高） |
 | `--interval` | `5` | 重试基础间隔（秒） |
 | `--jitter` | `2` | 随机抖动（秒），防封号/封IP |
 | `--max-retries` | `0`（无限） | 最大尝试次数，设个值可防止无限跑 |
@@ -225,6 +225,25 @@ python3 anyroute_squeeze.py --restore-config    # 从最近备份还原 config.t
 | `--no-notify` | 关 | 关闭系统通知/提示音 |
 | `--monitor` | 关 | probe 成功后继续监控 |
 | `--apply-config` / `--restore-config` | - | 切换/还原 config.toml（含备份） |
+
+### API Key 从哪来？（`auth.json` 找不到就靠 `.env` 兜底）
+
+新版 Codex 桌面端**已不再写 `~/.codex/auth.json`**（token 挪到了 `config.toml` 的
+`experimental_bearer_token`），所以脚本读 `auth.json` 落空、每次都要 `--key` 手动贴。
+脚本现在的取值顺序（命中即用）：
+
+1. `--key` 命令行参数
+2. 环境变量 `ANYROUTER_API_KEY` / `OPENAI_API_KEY`
+3. `~/.codex/auth.json` 的 `OPENAI_API_KEY`（旧版 Codex 遗留）
+4. **`.env` 兜底文件**：依次找 *脚本目录* → *当前目录* → `~/.codex/.env`，
+   读其中的 `ANYROUTER_API_KEY`（或 `OPENAI_API_KEY`）
+
+本目录已自带 `AnyRouter/.env`（含 `ANYROUTER_API_KEY=sk-...`），且已被 `.gitignore`
+忽略、不会提交进 git。想换 Key 直接改该文件即可，不用再敲 `--key`。
+
+> 注意：脚本**不会**去读 `config.toml` 的 `experimental_bearer_token`——那份 token 可能
+> 属于另一个中转站（如 kuaipao.ai），拿来打 AnyRouter 会 401。AnyRouter 的 Key 只认上面的
+> `.env` / 环境变量 / `--key`。
 
 ---
 
