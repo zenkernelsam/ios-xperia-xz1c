@@ -1,6 +1,6 @@
 #!/bin/sh
 # Cross-compile the core for every installed portability target.
-# Verified green 2025-09-28 (debug profile, real exit codes):
+# Debug build recipes; historical results do not validate the current source:
 #   x86_64-unknown-linux-gnu      -> ELF x86-64 dynamic   (zig cc)
 #   aarch64-unknown-linux-musl    -> ELF aarch64 static   (zig cc, self-contained=off)
 #   aarch64-linux-android         -> ELF aarch64 android24(NDK r28c clang via androcc)
@@ -15,13 +15,25 @@
 #   .tools/ohoscc.exe  -> %OHOS_SDK% clang    (default DevEco openharmony native)
 #   LLVM-MinGW on PATH                        host build-script linker
 #
-# Run from <root>/core through a path WITHOUT spaces (rustc's @linker-arguments
-# file is expanded by zigcc.exe, but a subst drive such as W:\ is still the
-# safest route).
+# Run with Git Bash on Windows, under the project's 70%-CPU gate. The script
+# locates the project from its own path; linker response files preserve spaces.
 
 set -e
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-export RUSTUP_HOME="$ROOT/.tools/rustup" CARGO_HOME="$ROOT/.tools/cargo"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+NATIVE_ROOT="$ROOT"
+if command -v cygpath >/dev/null 2>&1; then
+	NATIVE_ROOT="$(cygpath -m "$ROOT")"
+fi
+export RUSTUP_HOME="$NATIVE_ROOT/.tools/rustup" CARGO_HOME="$NATIVE_ROOT/.tools/cargo"
+export RUSTUP_TOOLCHAIN='1.98.1-x86_64-pc-windows-gnullvm'
+export CARGO_TARGET_DIR="$NATIVE_ROOT/core/target"
+mkdir -p "$ROOT/.tools/tmp" "$ROOT/.tools/zig-cache/global" "$ROOT/.tools/zig-cache/local"
+export TMP="$NATIVE_ROOT/.tools/tmp" TEMP="$NATIVE_ROOT/.tools/tmp"
+export ZIG_GLOBAL_CACHE_DIR="$NATIVE_ROOT/.tools/zig-cache/global"
+export ZIG_LOCAL_CACHE_DIR="$NATIVE_ROOT/.tools/zig-cache/local"
+# windows-env sets Windows-only CRT/link flags. Encoded flags override even a
+# per-recipe RUSTFLAGS, so remove them before choosing a non-Windows target.
+unset CARGO_ENCODED_RUSTFLAGS
 export PATH="$ROOT/.tools/cargo/bin:$ROOT/.tools:$ROOT/.tools/zig:$PATH"
 # LLVM-MinGW is needed for host build-script links:
 if [ -d "$ROOT/.tools" ]; then

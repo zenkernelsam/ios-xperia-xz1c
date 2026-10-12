@@ -39,7 +39,7 @@ if [ -d "$_shadow_llvm" ]; then
     # linked in instead. \x1f is the encoded-rustflags separator; the path must
     # be a native path or the flag arrives untranslated and never matches.
     if [ -f "$_shadow_tools/lib-static/libunwind.a" ]; then
-        export CARGO_ENCODED_RUSTFLAGS="-L"$'\x1f'"$(_shadow_win "$_shadow_tools/lib-static")"
+        export CARGO_ENCODED_RUSTFLAGS="-C"$'\x1f'"target-feature=+crt-static"$'\x1f'"-L"$'\x1f'"$(_shadow_win "$_shadow_tools/lib-static")"
         # MSYS rewrites env vars that look like paths when a native process is
         # spawned; a composite value like "-L\x1fC:/..." is mangled into
         # "C:C:/Program Files/Git/...", a directory that does not exist, and

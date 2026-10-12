@@ -99,11 +99,23 @@ source `7ffbe102` 对照已通过完整回归的 `207175ce`，Go 客户端下载
 
 PacketTunnel 对应证据：`setupReadAndWriteSourcesForNewlyConnectedSocket:` `0x10021b31c` 建立读/写 dispatch source；`doReadData` `0x10021c1cc` 在无当前可读字节时恢复读源后返回，有数据才调用 read。此证据支持按就绪驱动的行为方向，不证明 Windows 完成接口与原版调度实现等价。
 
+## 同一个可执行文件的转发方式对比
+
+`4d1f14d2` 同一 SHA 的 exe，仅分别设置 pipe / poll 两种驱动，256 MiB/轮、七轮：112/112 计时样本及全部保活通过，exit 0；吞吐变化大多约 ±3%，没有解决最初基线下的回退。[矩阵](../core/artifacts/packet-tunnel-audit-2026-10-12/process-driver-v1/summary.json)。
+
+64 条空闲 SS 连接的三轮对照：pipe / poll 分别为 130 / 66 线程、725 / 405 句柄，working set 约 15.39 / 10.25 MiB，私有内存约 20.17 / 13.18 MiB；poll 的空闲周期约 595 万/秒，pipe 为 0。CPU 时间字段因量化均显示 0，不能据此抹掉周期差异。两者连接和清理检查通过。[原始数据](../core/artifacts/packet-tunnel-audit-2026-10-12/idle-driver-v1/result.json)。poll 仍每秒唤醒，线程数仍随连接数增长；本轮保留既有默认方式，没有完成原版的共享事件调度架构。
+
+## 跨平台构建脚本修复
+
+`cross.sh` 原先把 `core` 当项目根，随后进入不存在的 `core/core`；现已正确定位独立 Windows 项目，并将 Cargo 输出、临时文件与 Zig 缓存固定在项目内。清除继承的 Windows 专用 encoded Rust flags，避免它们覆盖非 Windows 配方。Bash 环境补齐 `+crt-static`；实际比较的项目路径、toolchain、target 和 Rust flags 与 PowerShell 一致。[修复前](../core/artifacts/packet-tunnel-audit-2026-10-12/build-env-bash-before.json)、[修复后](../core/artifacts/packet-tunnel-audit-2026-10-12/build-env-bash-after.json)、[PowerShell](../core/artifacts/packet-tunnel-audit-2026-10-12/build-env-powershell.json)。
+
+修复后 `x86_64-unknown-linux-gnu` dev 构建 exit 0，1 分 35 秒；产物检查为 ELF64 x86-64、exit 0，未运行 Linux 二进制。[构建日志](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-linux-native-path.log)、[产物身份](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-linux-native-path.json)、[ELF 检查](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-linux-native-path-elf.txt)。当前工程指纹 `088f0680` 相较 `4d1f14d2` 仅变化这两个构建脚本，Rust 业务源码与上方测量版本相同。Bash Windows release 构建正在验证。
+
 ## 性能诊断与下一步
 
 诊断显示 8 并发下平均一次读约 14–15 KiB，大量几字节返回增加读写调用。修正整记录限制/帧预算能消除完整可用批次的强制拆分，但真实载体的碎片仍存在。Python 和 Go 客户端都观察到了回退；两版都改用已有 poll 转发时，大部分 CPU 差距缩小，说明读取/调度方式需要继续分析。
 
-前一检查点以非阻塞 recv + select 模拟阻塞，并每 40 ms 轮询以保证取消。已验证本机普通阻塞 recv 和已挂起的 OVERLAPPED 读取都不能单靠 shutdown 及时唤醒，必须显式取消。OVERLAPPED WSARecv + CancelIoEx 已通过完整回归；独立探针取消约 0.23 ms（错误 995）。下一步使用同一 `4d1f14d2` exe 对比双向线程与单线程 poll 转发，分离调度开销；移除轮询本身不等于已经取得整体加速。
+前一检查点以非阻塞 recv + select 模拟阻塞，并每 40 ms 轮询以保证取消。已验证本机普通阻塞 recv 和已挂起的 OVERLAPPED 读取都不能单靠 shutdown 及时唤醒，必须显式取消。OVERLAPPED WSARecv + CancelIoEx 已通过完整回归；独立探针取消约 0.23 ms（错误 995）。同版驱动对比已经完成，下一步仍需减少读取/转发碎片和调度开销；移除轮询本身不等于已经取得整体加速。
 
 原始失败、部分矩阵、v2–v8、两种客户端、trace 和中间 exe 均保留。禁止把“少了一次复制”直接写成整体加速。
 
@@ -117,7 +129,7 @@ PacketTunnel 对应证据：`setupReadAndWriteSourcesForNewlyConnectedSocket:` `
 - 审计前 exe SHA-256：`81ebf2260d4a2b7bcf74b7bac34acb86a4fd85b1cc89595b9168915eafa2c86e`。
 - PacketTunnel SHA-256：`973b3142b0e859296f6f3873cbc911a88883999cf5f830cf5a0105855a67c176`，image base `0x100000000`。
 - 仅修改 ShadowCore-Windows，保留其他工作区修改；工具/缓存在 `.tools`，产物在 `core/target`，日志在 `core/artifacts`。未操作系统路由、代理、防火墙或证书。
-- Zig、NDK clang、OHOS clang 的默认路径均存在；`cross.sh` 根路径推导和 Bash 静态 CRT 参数仍需修复/验证，非 Windows 构建尚未重新确认。
+- Zig、NDK clang、OHOS clang 的默认路径均存在；脚本路径与 Bash CRT 已修复，Linux x86-64 dev 构建已验证，其他目标与实际运行仍待确认。
 
 从项目根复测，输出目录须为新目录，不能同时编译或跑其他测试：
 

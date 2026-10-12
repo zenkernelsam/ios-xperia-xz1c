@@ -2,11 +2,18 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Build-script checkpoint — source 088f0680 (WORKING)
+
+- Only core/scripts/cross.sh and windows-env.sh differ from measured Rust source 4d1f14d2. Correct project root/native paths; keep Cargo output, temp and Zig caches local; remove inherited Windows encoded flags before cross compilation; align Bash +crt-static flags with PowerShell.
+- Before/after environment snapshots prove the original missing CRT flag and equality of selected native build settings after repair. Linux x86_64 GNU dev build exit0, 1m35s; ELF64/x86-64 inspection exit0, no Linux runtime claim. `cross-linux-native-path.log/json`, `cross-linux-native-path-elf.txt`.
+- Source fingerprint 088f0680554f4904f7855fc074bf6e0d1ac8067b8da4e2815b22672584c478e3. Bash Windows release build running (`build-bash-static-crt.log`). Rust unit/full and native performance evidence below remains tied to 4d1f14d2 and its exact executables.
+- Same-source 4d1f14d2 pipe/poll 256MiB x7 U/D c1/c8: 112/112 timed +all keepalives pass exit0, throughput mostly within +/-3%. Idle64x3x5s: threads130->66, handles725->405, WS15.39->10.25MiB, private20.17->13.18MiB; idle cycles0->5.95M/s. Both cleanup pass. This reveals a memory/idle-wakeup tradeoff, not a solved performance regression. `process-driver-v1`, `idle-driver-v1`.
+
 ### Current verified source — 4d1f14d2 (download regression remains open)
 
 - Latest 4d1f14d2 vs initial Windows baseline: 112/112 complete timed U/D samples; only two original keepalive timeouts, runner exit 1. c8 D paired AES -13.0%, ChaCha -8.6%; cycles/B +50.0%/+29.4%. Keepalive latest 0.53/0.51ms. `process-native-readiness-final/summary.json`. This is not PacketTunnel runtime/performance acceptance.
 - Latest vs previous 7ffbe102: idle64x3x5s WS18.99->15.38MiB (-19.0%), private20.14->20.15MiB, handles725 both, zero measured idle cycles in both, clean teardown, exit0 (`idle-readiness-v1/result.json`). Full U/D112/112 +keepalives, exit0; c8 D AES paired+4.6% cycles-8.2%, ChaCha-1.9% cycles-0.7% (`process-readiness-v1`).
-- Next diagnostic: same 4d1f14d2 exe, per-arm pipe vs poll driver environments; no production default change yet.
+- Same-executable driver diagnostic is complete; results are recorded above. No performance acceptance or production driver default change.
 - Windows now tries nonblocking recv first and waits with a zero-byte OVERLAPPED only on WouldBlock. No payload buffer is posted while idle. A readiness notification is not EOF; data/EOF comes from recv. Competing readers keep one absolute deadline. Cancel/drain remains mandatory. Removed the production-only unused TcpStream import.
 - PacketTunnel readiness evidence: setupReadAndWriteSourcesForNewlyConnectedSocket 0x10021b31c; doReadData 0x10021c1cc. Native Windows probe passed data, already-ready, FIN and cancellation cases without consuming payload (`zero-byte-overlapped-probe.json`).
 - Current source 4d1f14d291215ba30f30f57936dccbad8bf6296a395ea6cceeaa7755c25aa0a0. Test build exit 0, 5m46s. I/O 15/0, exit 0; complete release regression 1656/0/194, exit 0, 62.52s, 14 threads, source stable. Evidence: `readiness-io.log/json`, `full-native-readiness-14.log/json`. Production build exit 0, 3m37s (`build-readiness.log`); exe 11,784,192B, SHA 3f32b184c25265955e0fe186ace92ce3ca445c04c503a0d3eaf9165430fcede6; import inspection exit 0, no libunwind.dll. Implementation checkpoint 9120710b.
