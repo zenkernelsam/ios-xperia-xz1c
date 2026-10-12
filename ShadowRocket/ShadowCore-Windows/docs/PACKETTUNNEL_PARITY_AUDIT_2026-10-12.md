@@ -2,7 +2,7 @@
 
 日期：2026-10-12。当前完整回归源码 `7523c1c2`；**完整复刻与原版性能等价仍未达成**。
 
-当前完整 release 回归：1692 通过、0 失败、194 忽略。`7523c1c2` 已接入普通 DNS 的有效代理策略，生产构建、七种代理策略场景、原生发送/重试时序和缓存复测均已通过；当前五目标 dev 交叉构建正在验证。非 Windows 实机运行、独立多查询调度、混合/加密传输等仍未完成，不把单个阶段的通过当成全项目验收。
+当前完整 release 回归：1692 通过、0 失败、194 忽略。`7523c1c2` 已接入普通 DNS 的有效代理策略，生产构建、七种代理策略场景、原生发送/重试时序、缓存复测和五目标 dev 交叉构建均已通过。非 Windows 实机运行、独立多查询调度、混合/加密传输等仍未完成，不把单个阶段的通过当成全项目验收。
 
 ## 判断
 
@@ -42,7 +42,7 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 
 ## 测试结果
 
-最新 `7523c1c2`：**1692 通过、0 失败、194 忽略，exit0**，14线程、87.99秒，前后源码不变。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-udp-proxy-v1-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-udp-proxy-v1-14.json)。新增普通DNS的代理路径、关联复用、失败/TC不直连、无额外UDP重试、策略解析、SOCKS缓冲和SS UoT发送推进回归。当前生产 exe 的独立本地复测均通过，五目标交叉构建正在验证。
+最新 `7523c1c2`：**1692 通过、0 失败、194 忽略，exit0**，14线程、87.99秒，前后源码不变。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-udp-proxy-v1-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-udp-proxy-v1-14.json)。新增普通DNS的代理路径、关联复用、失败/TC不直连、无额外UDP重试、策略解析、SOCKS缓冲和SS UoT发送推进回归。当前生产 exe 的独立本地复测及五目标交叉构建均通过。
 
 上一 `48c68f53`：**1685 通过、0 失败、194 忽略，exit0**，14线程、99.39秒，前后源码不变。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-query-clock-v1-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-query-clock-v1-14.json)。新增查询时钟、部分结果、主/备用池交叠和未转换 TLS 备用池的主路并发回归。首轮 DNS debug160/2/7（exit101）保留；两项唤醒窗口测试改为实际扣住 DNS 回复，核对窗口内不查询、窗口外确实查询以及等待中的两秒宽限，随后 DNS162/0/7 与额外桥接测试1/0通过。
 
@@ -231,7 +231,9 @@ PacketTunnel 对应证据：`setupReadAndWriteSourcesForNewlyConnectedSocket:` `
 | HarmonyOS ARM64 | ELF64 AArch64 | 1m08s | 未运行 |
 | macOS ARM64 | Mach-O arm64 | 1m13s | 未运行；Zig 系统库桩链接，保留 xcrun / 原生 SDK 缺失警告 |
 
-当前 `48c68f53` 的五个 dev 构建及架构/格式检查全部exit0，前后源码稳定：[查询时钟五目标记录](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-query-clock-v1/result.json)。这些不是目标平台运行验证，macOS仍有Zig系统库桩与native SDK缺失限制。
+当前 `7523c1c2` 的五个 dev 构建及架构/格式检查全部exit0，前后源码稳定：[普通DNS代理五目标记录](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-udp-proxy-v1/result.json)。依次为Linux GNU x86-64 27.09s、Linux musl ARM64 27.78s、Android ARM64 26.39s、HarmonyOS ARM64 27.66s、macOS ARM64 29.36s；均不是目标平台运行验证，macOS仍有Zig系统库桩与native SDK缺失限制。
+
+上一 `48c68f53` 的五个 dev 构建及架构/格式检查全部exit0，前后源码稳定：[查询时钟五目标记录](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-query-clock-v1/result.json)。
 
 上一检查点 `8b187d4b` 的五个 dev 构建、ELF/Mach-O 架构/格式检查均 exit0，前后源码不变：[原生 DNS 五目标记录](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-native-dns-v1/result.json)。Windows 新增的非阻塞 TCP 建连对应 Unix 实现也参加了这些构建。macOS 仍使用 Zig 系统库桩，native SDK/xcrun 缺失边界保留；这些结果不代表已在目标平台运行。
 
