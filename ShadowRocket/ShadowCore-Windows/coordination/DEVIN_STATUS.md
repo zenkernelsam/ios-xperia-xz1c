@@ -2,6 +2,11 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Native DNS full release passed — 8b187d4b; production/process/cross pending
+
+- Full release1677passed/0failed/194ignored,exit0,75.55s,14threads,source stable (`full-native-dns-fanout-v2-14.log/json`). Testexe SHA e8eb02a23177285317362875d6b56e7534c66727ec98875a5c093a2b4af29392. Test buildexit0,7m45s. Prior1671/6/194 and119/34/7 failures retained. Production release build in progress (`build-native-dns-production-v1.log`), no runtime-after or new cross success yet.
+- Read-only live IDA confirmed PacketTunnel SHA973b3142 /base0x100000000 (`native-dns-followup-ida.json`). Follow-up contract `dns-retry-clock-contract.json` records still-open query-number retry timing/partial-result completion and valid plain-DNS proxy routing. The retained generic UDP timeout/TC-to-TCP path must not be attributed to base canFallbackTransport:0x1001bffe0 (returns0); its binary/spec disposition is separate work.
+
 ### Current native DNS candidate — 8b187d4b (full regression retry pending)
 
 - a2093513 full release FAILED:1671passed/6failed/194ignored,exit101,78.32s (`full-native-dns-fanout-v1-14.log/json`), source unchanged. Five inbound/UDP failures used single-reply A fixtures that answered the new AAAA and closed; one control test assumed A-first arrivals and only three total sends. These are separate from the earlier34DNSfamily failures; all logs remain.

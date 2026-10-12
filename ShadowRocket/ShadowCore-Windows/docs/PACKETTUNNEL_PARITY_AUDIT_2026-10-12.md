@@ -1,8 +1,8 @@
 # ShadowCore-Windows 与 PacketTunnel 对齐审计
 
-日期：2026-10-12。当前已验证源码 `b7c2584f`；**完整复刻与原版性能等价仍未达成**。
+日期：2026-10-12。当前完整回归源码 `8b187d4b`；**完整复刻与原版性能等价仍未达成**。
 
-当前完整 release 回归：1668 通过、0 失败、194 忽略。普通缓存需要刷新时已能先返回旧答案，再后台更新；ECH-only 缓存采用独立条件。实际过期、缓存并发访问、DNS 过代理重入和五个跨平台 dev 构建均有记录。传输中的即时取消、多上游并发及其它功能缺口继续保留，不把这些进展当成全项目验收。
+当前完整 release 回归：1677 通过、0 失败、194 忽略。普通缓存先完成、后台刷新和 ECH-only 独立条件保留；原生字面量 UDP/TCP 查询计划已并发发送，原生刷新可被停止唤醒。当前生产版本与跨平台构建正在复核。不同未缓存查询、加密/混合 DNS、查询重试时序及其它功能缺口继续保留，不把这些进展当成全项目验收。
 
 ## 判断
 
@@ -26,7 +26,7 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 | OpenConnect | CSTP 存在，DTLS 数据通道缺失 | `backend/openconnect.rs` 明确记录；TCP 内承载会影响丢包场景表现 |
 | Provider 控制 | 多项 app-message 操作、运行中后端重载等仍未实现 | A107 动作表是调查记录，不是实现完成证明 |
 | Windows TUN/调度 | Wintun 存在且有历史管理员验证；事件调度尚不等价 | Windows 入站仍使用每连接 pipe/poll 线程，`RelayPool` 仅在 Unix 编译；本轮 SOCKS/SS 数字不代表 TUN 高并发 |
-| DNS/测速调度 | 缓存快路径、普通后台刷新及重入已修复；网络调度仍需改进 | 刷新按完整选项去重，ECH-only 缓存独立判断；多上游并发、传输即时取消及测速中间结果时序仍未完整对齐 |
+| DNS/测速调度 | 原生 UDP/TCP 计划可并发，缓存、普通后台刷新与重入已有修复 | 不同查询仍争用核心锁，混合/加密 DNS、重试时序和有效 UDP 代理策略仍需对齐；刷新取消尚未覆盖所有传输 |
 
 ## 本次修复和减少的开销
 
@@ -42,7 +42,9 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 
 ## 测试结果
 
-最新 source `b7c2584f`：**1668 通过、0 失败、194 忽略，exit 0**，14 线程、70.38 秒、BelowNormal、0x3FFF 上限，前后源码指纹一致。包括缓存先完成、ECH-only 缓存条件、路由选项去重、低电量窗口和停止队列回归。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-refresh-v3-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-refresh-v3-14.json)。
+最新 source `8b187d4b`：**1677 通过、0 失败、194 忽略，exit0**，14 线程、75.55 秒，BelowNormal、affinity 上限0x3FFF，前后源码一致。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-fanout-v2-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-fanout-v2-14.json)。九个新增原生 DNS 用例覆盖并发、取消、半包、回应归属、默认能力和 mDNS 边界。
+
+上一检查点 `b7c2584f`：**1668 通过、0 失败、194 忽略，exit 0**，14 线程、70.38 秒、BelowNormal、0x3FFF 上限，前后源码指纹一致。包括缓存先完成、ECH-only 缓存条件、路由选项去重、低电量窗口和停止队列回归。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-refresh-v3-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-refresh-v3-14.json)。
 
 前一 source `49d0fff8`：**1663 通过、0 失败、194 忽略，exit 0**，14 线程、59.33 秒，前后源码指纹一致。作用域嵌套/异常恢复、传输拥有者标记、嵌套节点缓存读取回归均通过。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-scope-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-scope-14.json)。
 
@@ -70,13 +72,15 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 
 原版 `writeDNSQuery:type:`（`0x1000e36e0`）不等待上一个上游；`writeTo:type:`（`0x1000d9be4`）在支持双栈时先发送 AAAA、再发送 A。并发传输、响应归属、取消和最早期限调度仍在实现中；上述失败不是 PacketTunnel 与 Windows 的吞吐对照。
 
-当前候选 `a2093513` 已为**全部采用原生、字面量地址 UDP/TCP 的查询计划**实现并发发送，包括原始 DNS 报文路径。TCP 建连、半包、发送队列和 UDP→TCP 回退共享就绪事件与最近期限等待；问题报文按类型共享，接收缓冲延迟分配后复用。普通查询的默认双栈能力来自实时委托状态（`initWithDelegate:host:`，`0x1000a3410`），避免把结构体默认值当成启用 IPv6。已取得执行权的原生刷新可通过停止事件唤醒；完成/取消后迟到回复不能改写缓存。
+当前 `8b187d4b` 已为**全部采用原生、字面量地址 UDP/TCP 的查询计划**实现并发发送，包括原始 DNS 报文路径。TCP 建连、半包、发送队列和 UDP→TCP 回退共享就绪事件与最近期限等待；问题报文按类型共享，接收缓冲延迟分配后复用。普通查询的默认双栈能力来自实时委托状态（`initWithDelegate:host:`，`0x1000a3410`），避免把结构体默认值当成启用 IPv6。已取得执行权的原生刷新可通过停止事件唤醒；完成/取消后迟到回复不能改写缓存。
 
 DNS debug **155/0/7，exit0**；控制通道 **12/0，exit0**。新回归包括 UDP/TCP 的发送屏障、AAAA 顺序、迟到/重复/错误域名回复、TCP 回退竞争、超时后半包接续、原生取消、缺省能力以及无 question 的 mDNS 回复。首轮全 DNS **119/34/7，exit101** 保留；旧假服务把新增 AAAA 消耗为唯一的 A 回复，现对 AAAA 回 NODATA，明确测试 A-only 的连接计数场景仍保留原来的连接/重连次数断言。双栈合并测试控制 A 回复先到，同时检查 AAAA 先发，旧“AAAA 不必发送”断言按原版证据纠正。[当前 debug 日志](../core/artifacts/packet-tunnel-audit-2026-10-12/native-dns-debug-v4.log)、[旧失败](../core/artifacts/packet-tunnel-audit-2026-10-12/native-dns-family-v1.json)。
 
-新增 [v3 进程基线](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-fanout-before-v3/result.json) 使用自己绑定的 `::1:443` 假服务和 `probe.localhost`，先真正建立成功的本地 IPv6 探测，再观察目标查询，仍复现串行等待。当前候选的 release 全量回归、实际进程 after 和交叉构建尚在验证。混合/加密/代理 DNS、主机名引导、连接探测仍使用旧传输驱动；不同未缓存查询仍争用核心执行锁。这些限制尚未解除。
+新增 [v3 进程基线](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-fanout-before-v3/result.json) 使用自己绑定的 `::1:443` 假服务和 `probe.localhost`，先真正建立成功的本地 IPv6 探测，再观察目标查询，仍复现串行等待。当前 `8b187d4b` 已通过完整 release 回归；生产 exe、实际进程 after 和交叉构建尚在验证。混合/加密/代理 DNS、主机名引导、连接探测仍使用旧传输驱动；不同未缓存查询仍争用核心执行锁。这些限制尚未解除。
 
-`a2093513` 首轮完整 release **1671/6/194，exit101，78.32s**。[失败记录](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-fanout-v1-14.json)。五项入站/UDP 用例的独立固定 IPv4 假服务也只收一次，另一控制通道用例假定 A 先回复、总共只发三问。后续 `8b187d4b` 仅修正这些测试：IPv4 假服务对 AAAA 回 NODATA；控制用例明确检查四问顺序与对应的双栈/IPv6 提前完成内容。代理选择、目的地址、封装和流创建断言保留，六项 debug 独立复测均 exit0；完整 release 重跑仍待完成。
+`a2093513` 首轮完整 release **1671/6/194，exit101，78.32s**。[失败记录](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-fanout-v1-14.json)。五项入站/UDP 用例的独立固定 IPv4 假服务也只收一次，另一控制通道用例假定 A 先回复、总共只发三问。后续 `8b187d4b` 仅修正这些测试：IPv4 假服务对 AAAA 回 NODATA；控制用例明确检查四问顺序与对应的双栈/IPv6 提前完成内容。代理选择、目的地址、封装和流创建断言保留，六项 debug 独立复测均 exit0；随后完整 release 重跑1677/0/194、exit0，前次失败保留。
+
+只读 live IDA 还确认了待办的具体边界：`fireTimeoutAtTime:`（`0x1000a4304`）按整个查询的 number 推进、在定时点优先完成已有部分答案，当前保留的按传输超时/重发逻辑尚未等价；普通 DNS 的有效代理策略会进入 `setupRelay`（`0x1001c1788`），当前只对 TCP/DoT 选择代理链。现有 UDP 超时/TC 转 TCP 行为也需要单独核对，不能以基类 `canFallbackTransport`（返回0）作其原版证据。[后续行为契约与原始证据](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-retry-clock-contract.json)。
 
 ## 普通缓存先完成，后台刷新
 
