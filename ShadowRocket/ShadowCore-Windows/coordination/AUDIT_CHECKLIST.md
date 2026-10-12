@@ -385,3 +385,32 @@ Last updated: R052, 2026-10-04. Current reviewed HEAD: `130fa8e550aa5d3589a1f781
 - PID 18428 ShadowCore screen was read first; ClientBench PID 27620 was not used.
 - R080 decision: CHANGES_REQUESTED. Targeted quicgo interop 1/0 and fmt 0, but independent release runs returned 1622/7/191 exit 101 and 1618/11/192 exit 101. Targeted quicgo rerun passed 1/0; full release reproducibility remains unresolved.
 - Required: stable-host rerun and individual isolation of every release failure under the 70% affinity gate before approval.
+
+## R085 checkpoint (2026-10-08)
+
+- Candidate a5f8db975151e15636aee1d0a7a486290b35c74b; fingerprint 0eed41be6b4e521e310aeedc4af75fd8e5d48cab31e4cc9ddef82a79dd16fc5d; candidate matched before review.
+- PID 24372 ShadowCore screen was read first; ClientBench PID 12384 was not used.
+- R085 decision: APPROVED_WITH_LIMITS. SS record batching/reads have deterministic byte/EOF tests and a real 8 MiB sing-box download; Mac R51 symptom was not reproduced on Windows and requires Mac rerun.
+- Evidence: gate70 fmt 0; focused SS release 22/0/9 exit 0; ignored real-peer download 1/0 exit 0; all work under 14/20 affinity.
+- Limits: Mac-specific EOF/1–3 MB/s cure unproven; PacketTunnel runtime/performance equivalence remains unverified.
+
+## PT-AUDIT-20261012 — user-requested whole-project parity audit (in progress)
+
+- Documentation: read the 79-file initial Markdown inventory. Current report is `docs/PACKETTUNNEL_PARITY_AUDIT_2026-10-12.md`; original inventory/hashes in the audit artifacts. Existing review approvals remain limited to their recorded candidates/scopes.
+- New blocking claims: no complete PacketTunnel clone or original-performance parity. TLS fingerprint/REALITY/ECH actual handshakes, Tailscale data plane, MITM/per-flow JS, OpenConnect DTLS, provider control and Windows event-loop architecture retain explicit gaps.
+- SS short-response read regressions reproduced (0/2, exit 101), repaired, and native/real sing-box verification recorded. Allocation/compaction pin: 32 records / 128 KiB, 0 steady allocations and 0 ciphertext-tail compaction, not end-to-end zero-copy.
+- B0 accounting/completion defects fixed and three regressions passed. Do not reuse historical normalized CPU figures as speedups. Harness-PID and engine-PID scopes must remain separate.
+- New scheduler/cancellation regressions: `late-and-kill-before.log`, 0 passed / 2 failed, exit 101. Native SS kill does not wake its parked duplicate; expired group probes publish late and consume another slot. IDA 0x10005352c's close flag 0x80 is the one-close contract. Repairs implemented; post-fix execution pending.
+- Latest production A/B v5 source `d309d84af30622d83e3d235a18b1fdd79b786b35305d3417a3870f8c411725ea`: 112/112 verified U/D c1/c8 timed samples, two expected baseline keepalive failures, runner exit 1. Fixed latency medians 0.53/0.73 ms. Download c8 still regresses AES -10.4%, ChaCha -18.4%; CPU cycles/byte also higher. Performance finding remains OPEN.
+- Serial full suite previously 1634/7/194, exit 101. A real test-infrastructure defect was found: DoQ peer spins on nonblocking recv and retains its worker up to testscale(90s). Receiver-owned stop/join and readiness waits are now implemented; exact-candidate full serial validation is running. Prior failures are not erased or called load-only without that result.
+- Evidence directory: `core/artifacts/packet-tunnel-audit-2026-10-12`. Main branch retained; no commit/push/release claimed in this audit.
+
+### Verified checkpoint — source 207175ce (2026-10-12)
+
+- Initial documentation inventory fully read: 79 Markdown files. Current user-facing report: `docs/PACKETTUNNEL_PARITY_AUDIT_2026-10-12.md`; README refreshed.
+- Full release with 14 test threads under 0x3FFF/BelowNormal: 1651 passed / 0 failed / 194 ignored, exit 0, 56.22s. `full-native-direct-recv-14.log/json`. Source 207175ce32d76ce25bcd96c5d6510bba0af8abac2c614cab10b9f964e20e22db.
+- Current native Go-client SS U/D c1/c8 process matrix: 112/112 timed samples byte/digest/EOF verified; only the two expected OLD-exe keepalive timeouts fail, runner exit 1. Current keepalive medians AES0.605ms / ChaCha0.555ms. Current c8 downloads still regress against audit-before Windows: paired -6.5%/-6.9%; cycles/B 6.05->8.62 and6.63->8.70. This is NOT a PacketTunnel runtime comparison or a performance acceptance.
+- Current release 11,778,048B /11.23MiB, SHA d1ba2454863ce2abdeadaa748e25e69ad03bc75510fcce5c4857446a399107c6. Import inspection exit0, no libunwind.dll; Wintun dependencies still apply.
+- Implemented: SS timely short reads, FIN/header/truncation/error ordering, failed-tag scratch retirement, stack length decoding, deferred compaction, native recv into bounded Vec spare capacity, smaller transport lock scope, cancellable read facade; late/duplicate tester-result guard and Arc<Config> sharing; reliable B0 accounting/completion; DoQ/Brook fixture cleanup. Generic TLS/caller Read still has staging and the native wait loop still polls.
+- Performance remains OPEN. Same-HANDLE blocking recv does not wake promptly on local shutdown; do not revert to blocking recv based only on Arc. WSARecv OVERLAPPED + CancelIoEx probe worked (~0.23ms cancellation) but is NOT integrated. Future implementation must cancel AND drain every outstanding request before any borrowed buffer/OVERLAPPED lifetime ends, preserve timeouts/nonblocking mode, and undergo full validation/A-B.
+- Major TLS fingerprint/REALITY/ECH, Tailscale data-plane, MITM/JS, OpenConnect DTLS/provider-control and original Apple performance gaps remain. Cross.sh root and Bash CRT flags still need repair; SDKs exist. Goal is active, no complete/acceptance claim, no commits/pushes in this audit.

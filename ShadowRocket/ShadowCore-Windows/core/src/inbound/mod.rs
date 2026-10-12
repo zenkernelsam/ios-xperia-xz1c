@@ -348,8 +348,8 @@ pub struct ShareStream {
     state: std::sync::atomic::AtomicU8,
     active_ms: std::sync::atomic::AtomicU64,
     epoch: Instant,
-    /// `try_clone` of the accepted socket; `None` only in tests.
-    kick: Option<TcpStream>,
+    /// Cancels the accepted socket's active I/O; `None` only in tests.
+    kick: Option<crate::io_util::TcpCancel>,
 }
 
 impl ShareStream {
@@ -408,7 +408,7 @@ fn evict_stream(table: &ShareTable) -> Option<Arc<ShareStream>> {
     };
     if let Some(v) = &victim {
         if let Some(kick) = &v.kick {
-            let _ = kick.shutdown(std::net::Shutdown::Both);
+            let _ = kick.kill();
         }
         v.state.store(2, std::sync::atomic::Ordering::Relaxed);
     }
@@ -1559,7 +1559,7 @@ pub fn serve(
             Ok(c) => c,
             Err(_) => continue,
         };
-        let entry = {
+        let (c, entry) = {
             let mut list = table.streams.lock().unwrap();
             list.retain(|w| w.upgrade().is_some());
             if list.len() >= 0x200 {
@@ -1583,26 +1583,19 @@ pub fn serve(
                 drop(c);
                 continue;
             }
-            match c.try_clone() {
-                Ok(kick) => {
-                    let e = Arc::new(ShareStream {
-                        state: std::sync::atomic::AtomicU8::new(0),
-                        active_ms: std::sync::atomic::AtomicU64::new(0),
-                        epoch: table.epoch,
-                        kick: Some(kick),
-                    });
-                    list.push(Arc::downgrade(&e));
-                    e
-                }
-                Err(_) => {
-                    drop(c);
-                    continue;
-                }
-            }
+            let c = crate::io_util::TcpStreamBox::new(c);
+            let e = Arc::new(ShareStream {
+                state: std::sync::atomic::AtomicU8::new(0),
+                active_ms: std::sync::atomic::AtomicU64::new(0),
+                epoch: table.epoch,
+                kick: Some(c.cancel_handle()),
+            });
+            list.push(Arc::downgrade(&e));
+            (c, e)
         };
         // A loopback peer takes `config |= 6` and is never asked for share
         // credentials; only a non-loopback accept arms feature 0x100.
-        let auth = share.as_ref().and_then(|a| match c.peer_addr() {
+        let auth = share.as_ref().and_then(|a| match c.socket().peer_addr() {
             Ok(p) if p.ip().is_loopback() => None,
             _ => Some(Arc::clone(a)),
         });
@@ -1625,13 +1618,14 @@ impl Drop for MarkDone {
 }
 
 fn handle(
-    c: TcpStream,
+    c: impl Into<crate::io_util::TcpStreamBox>,
     backend: Arc<dyn Backend>,
     mode: Mode,
     consult: Option<Arc<Consult>>,
     auth: Option<Arc<ShareAuth>>,
     entry: Option<Arc<ShareStream>>,
 ) -> std::io::Result<()> {
+    let c = c.into();
     let _done = MarkDone(entry.clone());
     // `readLocalDataWithTag:maxLength:` — the handshake tags (-1/-3/-10/-19)
     // read with a 5s timeout; every other stage (tag -4/-9/-16, relay reads)
@@ -3560,6 +3554,57 @@ mod tests {
         drop(stale);
     }
 
+    #[test]
+    fn eviction_cancels_a_client_waiting_for_its_first_request() {
+        use std::sync::atomic::{AtomicU64, AtomicU8};
+        let epoch = Instant::now();
+        let table = ShareTable {
+            epoch,
+            streams: std::sync::Mutex::new(Vec::new()),
+            scheduled: std::sync::atomic::AtomicBool::new(false),
+        };
+        let mut keep = Vec::new();
+        for _ in 0..511 {
+            let entry = Arc::new(ShareStream {
+                state: AtomicU8::new(1),
+                active_ms: AtomicU64::new(0),
+                epoch,
+                kick: None,
+            });
+            table.streams.lock().unwrap().push(Arc::downgrade(&entry));
+            keep.push(entry);
+        }
+        let (_client, accepted) = pair();
+        let socket = TcpStreamBox::new(accepted);
+        let entry = Arc::new(ShareStream {
+            state: AtomicU8::new(0),
+            active_ms: AtomicU64::new(0),
+            epoch,
+            kick: Some(socket.cancel_handle()),
+        });
+        table.streams.lock().unwrap().push(Arc::downgrade(&entry));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let owned = Arc::clone(&entry);
+        let worker = thread::spawn(move || {
+            let result = handle(
+                socket,
+                Arc::new(Refuse),
+                Mode::Mixed,
+                None,
+                None,
+                Some(owned),
+            );
+            let _ = done_tx.send(result);
+        });
+        thread::sleep(Duration::from_millis(50));
+        let victim = evict_stream(&table).unwrap();
+        assert!(Arc::ptr_eq(&victim, &entry));
+        let result = done_rx.recv_timeout(crate::testscale::dur_ms(500));
+        entry.kick.as_ref().unwrap().kill().ok();
+        worker.join().unwrap();
+        assert!(result.is_ok(), "eviction must wake the pending handshake");
+    }
+
     /// `didAcceptNewSocket:` — loopback is always served; a non-loopback
     /// peer needs a share feature on (`config & 0x18`) or is disconnected
     /// before a stream exists; an unparseable address is dropped.
@@ -4601,15 +4646,27 @@ mod tests {
             None,
         );
         let (mut c, s) = pair();
-        let h = thread::spawn(move || handle(s, backend, Mode::Http, Some(consult), None, None));
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let h = thread::spawn(move || {
+            let result = handle(s, backend, Mode::Http, Some(consult), None, None);
+            let _ = finished_tx.send(());
+            result
+        });
         c.write_all(
             b"POST http://body.test/x HTTP/1.1\r\nHost: body.test\r\nContent-Length: 11\r\n\r\nhello hello",
         )
         .unwrap();
-        let got = String::from_utf8_lossy(&rx.recv().unwrap()).into_owned();
+        let got = String::from_utf8_lossy(
+            &rx.recv_timeout(crate::testscale::dur_secs(10))
+                .expect("body-rewrite origin did not receive the complete request"),
+        )
+        .into_owned();
         assert!(got.contains("Content-Length: 11\r\n"), "{got}");
         assert!(got.ends_with("world world"), "{got}");
         drop(c);
+        finished_rx
+            .recv_timeout(crate::testscale::dur_secs(10))
+            .expect("body-rewrite handler did not finish after client close");
         h.join().unwrap().unwrap();
     }
 

@@ -1219,6 +1219,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         alpns: Vec<Vec<u8>>,
         mode: u8,
         tx: mpsc::Sender<SrvMsg>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
     ) {
         let mut tls = rustls::ServerConfig::builder()
             .with_no_client_auth()
@@ -1244,8 +1245,6 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             None,
         );
         sock.set_nonblocking(true).unwrap();
-        sock.set_read_timeout(Some(crate::testscale::dur_ms(10 as u64)))
-            .unwrap();
         let local = sock.local_addr().unwrap().ip();
         let mut conn: Option<(quinn_proto::ConnectionHandle, Connection)> = None;
         let mut rx = vec![0u8; 65536];
@@ -1257,7 +1256,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut dec = h3::qpack::Decoder::new();
         let mut h3_ctrl_written = false;
         let deadline = Instant::now() + crate::testscale::dur_secs(90 as u64);
-        while Instant::now() < deadline {
+        while !stop.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline {
             let now = Instant::now();
             match sock.recv_from(&mut rx) {
                 Ok((n, src)) => {
@@ -1289,6 +1288,14 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 Err(_) => break,
             }
             let Some((h, c)) = conn.as_mut() else {
+                // SO_RCVTIMEO cannot park a nonblocking UDP socket. An
+                // idle peer used to spin until the 90-second safety limit,
+                // including after its test had already returned.
+                let _ = crate::poller::poll_one(
+                    crate::poller::socket(&sock),
+                    crate::poller::POLLIN,
+                    100,
+                );
                 continue;
             };
             while let Some(ev) = c.poll_endpoint_events() {
@@ -1498,6 +1505,16 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 let _ = sock.send_to(&out[..t.size], t.destination);
                 out.clear();
             }
+            if c.is_drained() {
+                break;
+            }
+            let wait = c.poll_timeout().map_or(100, |at| {
+                at.saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .clamp(1, 100) as i32
+            });
+            let _ =
+                crate::poller::poll_one(crate::poller::socket(&sock), crate::poller::POLLIN, wait);
         }
     }
 
@@ -1520,12 +1537,50 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         Some((typ, len as usize, n1 + n2))
     }
 
-    pub(crate) fn spawn_peer(alpns: Vec<Vec<u8>>, mode: u8) -> (u16, mpsc::Receiver<SrvMsg>) {
+    /// Own the fixture for exactly the receiver's lifetime, including
+    /// unwinding after a failed assertion. A serial test run must not retain
+    /// CPU-consuming peers from all the tests that came before it.
+    pub(crate) struct Peer {
+        rx: mpsc::Receiver<SrvMsg>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        worker: Option<thread::JoinHandle<()>>,
+    }
+
+    impl std::ops::Deref for Peer {
+        type Target = mpsc::Receiver<SrvMsg>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.rx
+        }
+    }
+
+    impl Drop for Peer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(worker) = self.worker.take() {
+                let done = worker.join();
+                if !thread::panicking() {
+                    done.expect("DoQ test peer panicked");
+                }
+            }
+        }
+    }
+
+    pub(crate) fn spawn_peer(alpns: Vec<Vec<u8>>, mode: u8) -> (u16, Peer) {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = sock.local_addr().unwrap().port();
         let (tx, rx) = mpsc::channel();
-        thread::spawn(move || doq_peer(sock, alpns, mode, tx));
-        (port, rx)
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker = thread::spawn(move || doq_peer(sock, alpns, mode, tx, worker_stop));
+        (
+            port,
+            Peer {
+                rx,
+                stop,
+                worker: Some(worker),
+            },
+        )
     }
 
     pub(crate) fn wait_msg(rx: &mpsc::Receiver<SrvMsg>, dur: Duration) -> SrvMsg {

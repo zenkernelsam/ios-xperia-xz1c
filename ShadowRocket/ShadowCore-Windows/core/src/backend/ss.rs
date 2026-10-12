@@ -15,18 +15,27 @@
 
 use super::{Backend, Datagrams, Server};
 use crate::cipher::{self, ss, Dispatch};
-use crate::io_util::Stream;
+use crate::io_util::{Stream, TcpStreamBox};
 use crate::socks::{encode_addr, encode_addr_parts};
 use crate::tls;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream};
+#[cfg(test)]
+use std::net::Shutdown;
+use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// How much one read may pull off the socket. A full 0x3FFF record plus its
-/// length record is 16,419 wire bytes — larger than a 16 KiB pull, so every
-/// maximum record used to cost at least two reads. 64 KiB covers four.
-const READ_CHUNK: usize = 64 * 1024;
+/// Wire space for a common 64 KiB plaintext batch. AEAD framing adds length
+/// records/tags, salt and (for SIP022) the first response header. A small
+/// 512-byte margin includes those even with a zero-length first response.
+/// A plain 64 KiB budget cuts the fourth large record and makes its small
+/// remainder require another recv and buffer compaction.
+const READ_CHUNK: usize = 64 * 1024 + 512;
+
+#[cfg(test)]
+thread_local! {
+    static COMPACTED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Which HKDF recipe derives the per-connection subkey — the label/hash
 /// pairs `sub_10010FBF0` picks between on its settings mode byte.
@@ -201,12 +210,17 @@ struct ReadSide {
     /// Decrypted bytes not yet handed to the caller.
     plain: Vec<u8>,
     off: usize,
+    /// Byte-stream EOF is sticky even when its record followed data in the
+    /// same batch. `next_unit` keeps FIN separate for Snell's member protocol.
+    read_eof: bool,
+    /// A read that already produced bytes reports a later error next time.
+    pending_error: Option<io::Error>,
 }
 
 /// A Shadowsocks AEAD connection. `dup` shares the state because a relay uses
 /// each half in one direction only, so the locks are uncontended.
 pub struct SsStream {
-    tcp: TcpStream,
+    tcp: TcpStreamBox,
     w: Arc<Mutex<WriteSide>>,
     r: Arc<Mutex<ReadSide>>,
 }
@@ -242,9 +256,9 @@ impl SsStream {
     /// 12-byte salt, HKDF-SHA256 subkey and 2014-byte chunks come through
     /// here.
     pub(crate) fn open_with(srv: &Server, params: Params) -> io::Result<SsStream> {
-        // Still blocking here: the tunnel switches the socket to non-blocking
-        // once the header is on its way, so a slow node does not stall the poll
-        // loop during the handshake.
+        // Dial/handshake expose the blocking contract. Once connected, the
+        // transport stays internally nonblocking so whole-flow cancellation
+        // can wake it; the relay can then request raw WouldBlock results.
         let tcp = crate::chain_proxy::connect_server(srv)?;
         SsStream::with_tcp(tcp, params)
     }
@@ -252,6 +266,8 @@ impl SsStream {
     /// The construction shared by `open_with` and callers that already hold
     /// the socket — an obfs layer that must speak its handshake on the bare
     /// socket before the record layer takes over (Brook `ws`).
+    /// Exposes blocking reads by default; request raw WouldBlock results via
+    /// `Stream::set_nonblocking` on the returned stream.
     pub(crate) fn with_tcp(tcp: TcpStream, params: Params) -> io::Result<SsStream> {
         // A fresh salt per connection; the key is derived from it.
         let mut salt = vec![0u8; params.salt_len];
@@ -268,7 +284,7 @@ impl SsStream {
         let prefix = params.prefix;
 
         Ok(SsStream {
-            tcp,
+            tcp: TcpStreamBox::new(tcp),
             w: Arc::new(Mutex::new(WriteSide {
                 sealer,
                 salt_sent: false,
@@ -288,6 +304,8 @@ impl SsStream {
                 skip: 0,
                 plain: Vec::new(),
                 off: 0,
+                read_eof: false,
+                pending_error: None,
             })),
         })
     }
@@ -359,9 +377,9 @@ impl SsStream {
                 Some(false) => return Ok(0),
                 None => {}
             }
-            match fill(&mut r, &mut self.tcp) {
+            match fill_tcp(&mut r, &self.tcp, true) {
                 Ok(0) => {
-                    if r.wire.len() == r.wire_off {
+                    if r.wire.len() == r.wire_off && r.awaiting.is_none() {
                         return Ok(0);
                     }
                     return Err(invalid("stream ended inside a record".into()));
@@ -1274,23 +1292,53 @@ fn compact(r: &mut ReadSide) {
     if r.wire_off == r.wire.len() {
         r.wire.clear();
     } else {
+        #[cfg(test)]
+        COMPACTED_BYTES.with(|count| count.set(count.get() + r.wire.len() - r.wire_off));
         r.wire.drain(..r.wire_off);
     }
     r.wire_off = 0;
 }
 
 /// Pull one chunk from the transport into `wire`. Returns bytes read, 0 at
-/// EOF. Generic over the read half — TCP for plain nodes, TLS streams for
-/// backends whose record layer rides inside TLS (Brook wss).
+/// EOF. Fallback for arbitrary `Read` carriers (e.g. Brook wss); native TCP
+/// receives straight into the wire buffer through `fill_tcp`.
 fn fill<Rd: Read + ?Sized>(r: &mut ReadSide, tcp: &mut Rd) -> io::Result<usize> {
+    fill_using(r, |buf| tcp.read(buf))
+}
+
+fn fill_using(
+    r: &mut ReadSide,
+    mut read: impl FnMut(&mut [u8]) -> io::Result<usize>,
+) -> io::Result<usize> {
     // Only compact when no half-decoded record is in flight, or the compact
     // would move bytes still needed.
     if r.awaiting.is_none() {
         compact(r);
     }
     let mut buf = [0u8; READ_CHUNK];
-    let n = tcp.read(&mut buf)?;
+    let n = read(&mut buf)?;
     r.wire.extend_from_slice(&buf[..n]);
+    Ok(n)
+}
+
+/// Native TCP can initialize `wire` directly. Avoid clearing a 64 KiB stack
+/// buffer even for WouldBlock/short refills, and avoid copying it into `wire`.
+fn fill_tcp(r: &mut ReadSide, tcp: &TcpStreamBox, may_wait: bool) -> io::Result<usize> {
+    // Everything before wire_off has been consumed. An awaited payload is
+    // represented by its length, not a pointer into that consumed prefix.
+    compact(r);
+    let start = r.wire.len();
+    // Reuse the existing allocation and its initialized partial record. A
+    // small record never forces an extra full chunk on top of that prefix.
+    r.wire.reserve(READ_CHUNK.saturating_sub(start).max(1));
+    let spare = r.wire.spare_capacity_mut();
+    let limit = spare.len().min(READ_CHUNK);
+    let n = tcp.read_uninit(&mut spare[..limit], may_wait)?;
+    assert!(n <= limit, "recv exceeded its provided buffer");
+    // SAFETY: recv_tcp_uninit initializes exactly its returned prefix, bounded
+    // by `limit`; start+limit is within this Vec's capacity. On error the Vec's
+    // initialized length is unchanged. No uninitialized byte is made visible.
+    unsafe { r.wire.set_len(start + n) };
     Ok(n)
 }
 
@@ -1335,19 +1383,18 @@ fn try_decode(r: &mut ReadSide) -> Result<Option<bool>, String> {
             .ok_or_else(|| "2022 response header failed authentication".to_string())?;
         let n = cipher::ss2022::response_head(&pt, r.params.key_len)? as usize;
         r.s2022_head = false;
-        if n == 0 {
-            // A zero first length falls through to the next length record —
-            // `while (a1+168)` skipping straight to the framed read.
-            compact(r);
-            return Ok(None);
-        }
         if n > r.params.read_cap {
             return Err(format!(
                 "record of {n} bytes exceeds the {}-byte chunk limit",
                 r.params.read_cap
             ));
         }
-        r.awaiting = Some(n);
+        // A zero first length falls through to the next framed record in
+        // this same batch (`sub_100110978` skips `while (a1+168)`). It is
+        // neither FIN nor a request for another transport read.
+        if n != 0 {
+            r.awaiting = Some(n);
+        }
     }
 
     let n = match r.awaiting {
@@ -1358,24 +1405,19 @@ fn try_decode(r: &mut ReadSide) -> Result<Option<bool>, String> {
                 compact(r);
                 return Ok(None);
             }
-            // A stack buffer: the length record is at most 2 + 16 bytes, so
-            // there is no reason to allocate one per record.
-            let mut len_rec = [0u8; 32];
-            if len_len > len_rec.len() {
-                return Err(format!("length record of {len_len} bytes is too large"));
-            }
-            len_rec[..len_len].copy_from_slice(&r.wire[r.wire_off..r.wire_off + len_len]);
+            // The opener authenticates the small length field on its stack.
+            let start = r.wire_off;
             r.wire_off += len_len;
-            match opener.payload_len(&len_rec[..len_len])? {
-                ss::Record::Eof => return Ok(Some(false)),
-                ss::Record::Payload(n) => {
-                    r.awaiting = Some(n);
-                    // `+114`'s `a1[0xAA]`: raw padding drained from the
-                    // wire before the payload record.
-                    r.skip = opener.take_skip();
-                    n
-                }
-            }
+            let n = match opener.payload_len(&r.wire[start..start + len_len])? {
+                ss::Record::Eof => 0,
+                ss::Record::Payload(n) => n,
+            };
+            // A zero-length record still has an authenticated payload tag
+            // (`sub_100110978`, a1+172 arm). Consume it before reporting FIN
+            // so Snell's next member starts on the next record and nonce.
+            r.awaiting = Some(n);
+            r.skip = opener.take_skip();
+            n
         }
     };
 
@@ -1406,8 +1448,98 @@ fn try_decode(r: &mut ReadSide) -> Result<Option<bool>, String> {
     }
     r.off = 0;
     r.awaiting = None;
-    compact(r);
-    Ok(Some(true))
+    // Keep the unread tail in place while decoding this batch. Compacting
+    // after every record repeatedly moves the same remaining ciphertext;
+    // the incomplete-record/refill path reclaims the prefix when needed.
+    Ok(Some(n != 0))
+}
+
+/// `DLWSSBackend backendReadData:state:` (0x1001bd08c) transforms the
+/// received batch and returns it. Batch records already received, but do
+/// not wait for a future packet after producing bytes: a keep-alive peer
+/// may need those bytes before it can send anything else.
+fn read_plain(
+    r: &mut ReadSide,
+    out: &mut [u8],
+    mut refill: impl FnMut(&mut ReadSide, bool) -> io::Result<usize>,
+) -> io::Result<usize> {
+    if out.is_empty() {
+        return Ok(0);
+    }
+    if let Some(error) = r.pending_error.take() {
+        return Err(error);
+    }
+    if r.read_eof {
+        return Ok(0);
+    }
+    let mut copied = 0;
+    loop {
+        // This is a byte stream: crossing a record boundary fills the
+        // caller's window and avoids stranding a tiny trailing record in
+        // its own read/write. Datagram consumers use next_record/next_unit.
+        let n = (out.len() - copied).min(r.plain.len() - r.off);
+        out[copied..copied + n].copy_from_slice(&r.plain[r.off..r.off + n]);
+        r.off += n;
+        copied += n;
+        if copied == out.len() {
+            return Ok(copied);
+        }
+        match try_decode(r) {
+            Ok(Some(true)) => continue,
+            Ok(Some(false)) => {
+                r.read_eof = true;
+                return Ok(copied);
+            }
+            Ok(None) => {}
+            Err(error) => return finish_read_error(r, copied, invalid(error), true),
+        }
+        // A refill after producing bytes must never block. Native TCP can
+        // include bytes already queued in the kernel in the same batch.
+        match refill(r, copied == 0) {
+            Ok(0) => {
+                if r.wire.len() == r.wire_off && r.awaiting.is_none() {
+                    r.read_eof = true;
+                    return Ok(copied);
+                }
+                return finish_read_error(
+                    r,
+                    copied,
+                    invalid("stream ended inside a record".into()),
+                    true,
+                );
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                return if copied > 0 { Ok(copied) } else { Err(e) };
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let terminal = e.kind() != io::ErrorKind::TimedOut;
+                return finish_read_error(r, copied, e, terminal);
+            }
+        }
+    }
+}
+
+fn finish_read_error(
+    r: &mut ReadSide,
+    copied: usize,
+    error: io::Error,
+    terminal: bool,
+) -> io::Result<usize> {
+    if terminal {
+        // Failed decryption may leave scratch bytes in `plain`. Retrying
+        // after an error must never expose that unauthenticated buffer.
+        r.plain.clear();
+        r.off = 0;
+        r.read_eof = true;
+    }
+    if copied == 0 {
+        Err(error)
+    } else {
+        r.pending_error = Some(error);
+        Ok(copied)
+    }
 }
 
 impl Read for SsStream {
@@ -1416,48 +1548,9 @@ impl Read for SsStream {
             return Ok(0);
         }
         let mut r = self.r.lock().expect("read side");
-        // Drain decoded records until the caller's buffer is full or the
-        // stream stalls: a 32 KiB pump buffer is two records, and one record
-        // per call doubles the read/decode/lock count for no gain — the
-        // buffered `wire`/`plain` state makes the batching free.
-        let mut copied = 0usize;
-        loop {
-            while r.off < r.plain.len() && copied < out.len() {
-                let n = (out.len() - copied).min(r.plain.len() - r.off);
-                out[copied..copied + n].copy_from_slice(&r.plain[r.off..r.off + n]);
-                r.off += n;
-                copied += n;
-            }
-            if copied == out.len() {
-                return Ok(copied);
-            }
-            match try_decode(&mut r).map_err(invalid)? {
-                Some(true) => continue,
-                Some(false) => return Ok(copied),
-                None => {}
-            }
-            match fill(&mut r, &mut self.tcp) {
-                Ok(0) => {
-                    if copied > 0 {
-                        return Ok(copied);
-                    }
-                    // Clean only if nothing is half-read.
-                    if r.wire.len() == r.wire_off {
-                        return Ok(0);
-                    }
-                    return Err(invalid("stream ended inside a record".into()));
-                }
-                Ok(_) => {}
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    return if copied > 0 {
-                        Ok(copied)
-                    } else {
-                        Err(io::ErrorKind::WouldBlock.into())
-                    };
-                }
-                Err(e) => return Err(e),
-            }
-        }
+        read_plain(&mut r, out, |r, may_block| {
+            fill_tcp(r, &self.tcp, may_block)
+        })
     }
 }
 
@@ -1504,11 +1597,9 @@ impl Write for SsStream {
         if !w.salt_sent {
             off = emit_first(w, buf)?;
         }
-        // Take the caller's whole buffer, splitting at the record cap: the
-        // queue holds whatever the socket does not, so sealing record-at-a-
-        // time per call only multiplied lock/seal/write cycles (the legacy
-        // implementation measured ~230 write calls per MiB that way against
-        // ~6 when the whole buffer is sealed before one drain).
+        // `backendWriteData:` (0x1001bce04) reserves output for the whole
+        // input, then `sub_100110228` splits it at 0x3fff. Preserve that
+        // batching and hand the resulting ciphertext to the socket once.
         while off < buf.len() {
             let n = (buf.len() - off).min(w.sealer.cap());
             w.sealer
@@ -1544,7 +1635,7 @@ impl Stream for SsStream {
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         // The framing is ours; the descriptor is the node's socket, and that is
         // what a poll loop has to watch.
-        Some(crate::poller::socket(&self.tcp))
+        self.tcp.poll_socket()
     }
 
     fn wants_write(&self) -> bool {
@@ -1580,13 +1671,17 @@ impl Stream for SsStream {
         }
         // The socket stays in the event loop's non-blocking mode; shutdown is
         // a pure control operation and works in either mode.
-        self.tcp.shutdown(Shutdown::Write)
+        self.tcp.shutdown_write()
     }
 
     fn kill(&self) -> io::Result<()> {
         // Flow death, not a half-close: drop both directions on the wire so
         // the sibling pump parked in a read on the duplicated half wakes.
-        self.tcp.shutdown(Shutdown::Both)
+        self.tcp.kill()
+    }
+
+    fn set_read_timeout(&self, d: Option<std::time::Duration>) -> io::Result<()> {
+        self.tcp.set_read_timeout(d)
     }
 }
 
@@ -1641,6 +1736,8 @@ impl RecordStream {
                 skip: 0,
                 plain: Vec::new(),
                 off: 0,
+                read_eof: false,
+                pending_error: None,
             })),
         })
     }
@@ -1701,7 +1798,7 @@ impl RecordStream {
             }
             match fill(&mut r, &mut **io) {
                 Ok(0) => {
-                    if r.wire.len() == r.wire_off {
+                    if r.wire.len() == r.wire_off && r.awaiting.is_none() {
                         return Ok(0);
                     }
                     return Err(invalid("stream ended inside a record".into()));
@@ -1755,7 +1852,7 @@ impl RecordStream {
             }
             match fill(&mut r, &mut **io) {
                 Ok(0) => {
-                    if r.wire.len() == r.wire_off {
+                    if r.wire.len() == r.wire_off && r.awaiting.is_none() {
                         return Ok(RecordUnit::Eof);
                     }
                     return Err(invalid("stream ended inside a record".into()));
@@ -1776,46 +1873,15 @@ impl Read for RecordStream {
             return Ok(0);
         }
         let mut r = self.r.lock().expect("read side");
-        let mut io = self.io.lock().expect("transport");
-        // Same batching as SsStream::read: drain whole decoded records into
-        // the caller's buffer until it is full or the transport stalls.
-        let mut copied = 0usize;
-        loop {
-            while r.off < r.plain.len() && copied < out.len() {
-                let n = (out.len() - copied).min(r.plain.len() - r.off);
-                out[copied..copied + n].copy_from_slice(&r.plain[r.off..r.off + n]);
-                r.off += n;
-                copied += n;
+        // Decoding buffered records needs no carrier lock. Only a refill
+        // reaches the shared TLS/mux transport; the write side can progress
+        // independently while this side authenticates its buffered data.
+        read_plain(&mut r, out, |r, may_block| {
+            if !may_block {
+                return Err(io::ErrorKind::WouldBlock.into());
             }
-            if copied == out.len() {
-                return Ok(copied);
-            }
-            match try_decode(&mut r).map_err(invalid)? {
-                Some(true) => continue,
-                Some(false) => return Ok(copied),
-                None => {}
-            }
-            match fill(&mut r, &mut **io) {
-                Ok(0) => {
-                    if copied > 0 {
-                        return Ok(copied);
-                    }
-                    if r.wire.len() == r.wire_off {
-                        return Ok(0);
-                    }
-                    return Err(invalid("stream ended inside a record".into()));
-                }
-                Ok(_) => {}
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    return if copied > 0 {
-                        Ok(copied)
-                    } else {
-                        Err(io::ErrorKind::WouldBlock.into())
-                    };
-                }
-                Err(e) => return Err(e),
-            }
-        }
+            fill(r, &mut **self.io.lock().expect("transport"))
+        })
     }
 }
 
@@ -2230,6 +2296,404 @@ mod tests {
         (c, s)
     }
 
+    /// A remote that stays idle must not retain the read pump after the
+    /// sibling closes the whole SS flow. Close the peer even on failure
+    /// so this regression cannot leave a detached blocking read behind.
+    #[test]
+    fn audit_ss_kill_wakes_a_parked_duplicate() {
+        let (client, server) = connected_pair();
+        client
+            .set_read_timeout(Some(crate::testscale::dur_secs(2)))
+            .unwrap();
+        let stream = test_stream(&[9u8; 32], &[5u8; 32], client);
+        let mut reader = stream.dup().unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            let _ = done_tx.send(reader.read(&mut [0u8; 32]));
+        });
+        entered_rx
+            .recv_timeout(crate::testscale::dur_secs(2))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        stream.kill().unwrap();
+        let wake = done_rx.recv_timeout(crate::testscale::dur_ms(250));
+        let _ = server.shutdown(Shutdown::Both);
+        worker.join().unwrap();
+        assert!(
+            wake.is_ok(),
+            "SS kill did not wake its parked read: {wake:?}"
+        );
+        assert!(matches!(wake.unwrap(), Ok(0) | Err(_)));
+    }
+
+    fn reply_records(key: &[u8], payloads: &[&[u8]], eof: bool) -> Vec<u8> {
+        let salt = vec![0x37; key.len()];
+        let subkey = ss::subkey(key, &salt, key.len()).unwrap();
+        let mut sealer = ss::Sealer::new(
+            Dispatch::by_name("aes-256-gcm", &subkey).unwrap(),
+            salt.clone(),
+        );
+        let mut wire = salt;
+        for payload in payloads {
+            sealer.seal_record_into(payload, &mut wire).unwrap();
+        }
+        if eof {
+            wire.extend_from_slice(&sealer.seal_eof().unwrap());
+        }
+        wire
+    }
+
+    /// The peer keeps the connection open while waiting for the client's
+    /// next request. Already authenticated bytes must be returned without
+    /// waiting for another packet or for the caller's buffer to fill.
+    #[test]
+    fn ss_batched_read_returns_a_short_reply_on_an_open_socket() {
+        let (client, _server) = connected_pair();
+        client
+            .set_read_timeout(Some(crate::testscale::dur_ms(100)))
+            .unwrap();
+        let key = [9u8; 32];
+        let mut stream = test_stream(&key, &[5u8; 32], client);
+        stream.seed_read(&reply_records(&key, &[b"pong"], false));
+        let mut out = [0u8; 32 * 1024];
+        let n = stream.read(&mut out).expect("return the buffered reply");
+        assert_eq!(&out[..n], b"pong");
+    }
+
+    #[test]
+    fn ss_batched_read_includes_records_already_queued_on_the_socket() {
+        let (client, mut server) = connected_pair();
+        client
+            .set_read_timeout(Some(crate::testscale::dur_ms(100)))
+            .unwrap();
+        let key = [9u8; 32];
+        let mut stream = test_stream(&key, &[5u8; 32], client);
+        let wire = reply_records(&key, &[b"first", b"second"], false);
+        let first_end = 32 + 2 + 16 + b"first".len() + 16;
+        stream.seed_read(&wire[..first_end]);
+        server.write_all(&wire[first_end..]).unwrap();
+        let fd = stream.tcp.poll_socket().unwrap();
+        assert!(crate::poller::poll_one(fd, crate::poller::POLLIN, 2000).unwrap() > 0);
+        assert!(crate::poller::queued_tcp_bytes(fd).unwrap() > 0);
+        let mut out = [0u8; 1024];
+        let n = stream
+            .read(&mut out)
+            .expect("drain both received records, then return");
+        assert_eq!(&out[..n], b"firstsecond");
+    }
+
+    /// A deterministic transport sentinel: an extra read is the attempted
+    /// wait for the next request. This also verifies batching across two
+    /// locally available records on arbitrary (e.g. TLS) transports.
+    #[test]
+    fn ss_batched_record_read_does_not_wait_after_buffered_records() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct WaitForRequest(Arc<AtomicUsize>);
+        impl Read for WaitForRequest {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "peer is waiting for the next request",
+                ))
+            }
+        }
+        impl Write for WaitForRequest {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Stream for WaitForRequest {
+            fn dup(&self) -> io::Result<Box<dyn Stream>> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+        }
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let params = params_for("aes-256-gcm", "short-reply").unwrap();
+        let wire = reply_records(&params.master, &[b"first", b"second"], false);
+        let mut stream =
+            RecordStream::over(Box::new(WaitForRequest(reads.clone())), params).unwrap();
+        stream.seed_read(&wire);
+        let mut out = [0u8; 32 * 1024];
+        let n = stream.read(&mut out).expect("return all buffered records");
+        assert_eq!(&out[..n], b"firstsecond");
+        assert_eq!(reads.load(Ordering::Relaxed), 0, "no extra transport read");
+        assert_eq!(
+            stream.read(&mut out).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn ss_batched_eof_is_retained_after_delivering_a_short_reply() {
+        let (client, _server) = connected_pair();
+        client
+            .set_read_timeout(Some(crate::testscale::dur_ms(100)))
+            .unwrap();
+        let key = [9u8; 32];
+        let mut stream = test_stream(&key, &[5u8; 32], client);
+        stream.seed_read(&reply_records(&key, &[b"last reply"], true));
+        let mut out = [0u8; 1024];
+        let n = stream.read(&mut out).unwrap();
+        assert_eq!(&out[..n], b"last reply");
+        // The FIN record was consumed in the same batch, but TCP is still
+        // open. Repeated reads must not wait on that socket again.
+        assert_eq!(stream.read(&mut out).unwrap(), 0);
+        assert_eq!(stream.read(&mut out).unwrap(), 0);
+    }
+
+    #[test]
+    fn ss_batched_short_reply_preserves_the_partial_next_record() {
+        let (client, _server) = connected_pair();
+        let key = [9u8; 32];
+        let mut stream = test_stream(&key, &[5u8; 32], client);
+        stream
+            .set_read_timeout(Some(crate::testscale::dur_ms(250)))
+            .unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let wire = reply_records(&key, &[b"first", b"second"], false);
+        let split = wire.len() - 3;
+        stream.seed_read(&wire[..split]);
+        let mut out = [0u8; 1024];
+        let n = stream.read(&mut out).unwrap();
+        assert_eq!(&out[..n], b"first");
+        assert_eq!(
+            stream.read(&mut out).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        stream.seed_read(&wire[split..]);
+        let n = stream.read(&mut out).unwrap();
+        assert_eq!(&out[..n], b"second");
+        assert_eq!(
+            stream.read(&mut out).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn ss_native_refill_keeps_only_received_bytes_and_preserves_a_partial_record() {
+        let (client, mut peer) = connected_pair();
+        let stream = test_stream(&[9u8; 32], &[5u8; 32], client);
+        stream
+            .set_read_timeout(Some(crate::testscale::dur_ms(250)))
+            .unwrap();
+        let mut state = stream.r.lock().unwrap();
+        state.wire.extend_from_slice(b"done:tail");
+        state.wire_off = 5;
+        state.awaiting = Some(12);
+        let error = fill_tcp(&mut state, &stream.tcp, false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(state.wire.len(), 4, "unused spare capacity is not input");
+        assert_eq!(state.wire, b"tail");
+        peer.write_all(b"next input").unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+        let expected = b"tailnext input";
+        while state.wire.len() < expected.len() {
+            let before = state.wire.len();
+            let n = fill_tcp(&mut state, &stream.tcp, true).unwrap();
+            assert!(n > 0 && n <= expected.len() - before);
+            assert_eq!(state.wire.len(), before + n);
+            assert_eq!(state.wire, &expected[..before + n]);
+        }
+        assert_eq!(fill_tcp(&mut state, &stream.tcp, true).unwrap(), 0);
+        assert_eq!(state.wire, expected, "EOF must not expose spare bytes");
+    }
+
+    #[test]
+    fn ss_batched_wire_budget_fills_two_windows_without_a_tiny_tail_read() {
+        let key = [9u8; 32];
+        let payload: Vec<u8> = (0..16384u32).flat_map(u32::to_be_bytes).collect();
+        let chunks: Vec<&[u8]> = payload.chunks(ss::MAX_CHUNK).collect();
+        assert_eq!(chunks.last().unwrap().len(), 4);
+        let wire = reply_records(&key, &chunks, false);
+        let (client, _server) = connected_pair();
+        let stream = test_stream(&key, &[5u8; 32], client);
+        let mut state = stream.r.lock().unwrap();
+        let mut available = io::Cursor::new(wire);
+        let mut refills = 0;
+        let mut received = vec![0u8; payload.len()];
+        for out in received.chunks_mut(32 * 1024) {
+            let n = read_plain(&mut state, out, |state, _| {
+                refills += 1;
+                fill(state, &mut available)
+            })
+            .unwrap();
+            assert_eq!(n, out.len(), "available tail bytes share the same window");
+        }
+        assert_eq!(received, payload);
+        assert_eq!(
+            refills, 1,
+            "the read budget must include AEAD wire overhead"
+        );
+    }
+
+    #[test]
+    fn ss_batched_read_delivers_authenticated_bytes_before_a_transport_reset() {
+        let (client, _server) = connected_pair();
+        let key = [9u8; 32];
+        let mut stream = test_stream(&key, &[5u8; 32], client);
+        stream.seed_read(&reply_records(&key, &[b"valid response"], false));
+        let mut state = stream.r.lock().unwrap();
+        let mut out = [0u8; 1024];
+        let n = read_plain(&mut state, &mut out, |_, may_block| {
+            assert!(!may_block, "the response has already been decoded");
+            Err(io::ErrorKind::ConnectionReset.into())
+        })
+        .unwrap();
+        assert_eq!(&out[..n], b"valid response");
+        let error = read_plain(&mut state, &mut out, |_, _| {
+            panic!("the pending reset must be reported without another recv")
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(
+            read_plain(&mut state, &mut out, |_, _| panic!()).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn ss_batched_bad_tag_never_exposes_failed_plaintext_on_retry() {
+        let (client, _server) = connected_pair();
+        let key = [9u8; 32];
+        let mut stream = test_stream(&key, &[5u8; 32], client);
+        stream
+            .set_read_timeout(Some(crate::testscale::dur_ms(250)))
+            .unwrap();
+        let mut wire = reply_records(&key, &[b"verified", b"must not escape"], false);
+        *wire.last_mut().unwrap() ^= 1;
+        stream.seed_read(&wire);
+        let mut out = [0u8; 1024];
+        let n = stream.read(&mut out).unwrap();
+        assert_eq!(&out[..n], b"verified");
+        assert_eq!(
+            stream.read(&mut out).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            stream.read(&mut out).unwrap(),
+            0,
+            "failed scratch is never readable"
+        );
+    }
+
+    #[test]
+    fn ss_batched_2022_zero_first_length_continues_the_received_batch() {
+        let method = "2022-blake3-aes-256-gcm";
+        let params = params_for(method, &crate::ssr::base64_encode(&[9u8; 32])).unwrap();
+        let salt = vec![0x37; 32];
+        let subkey = params.subkey(&salt, true).unwrap();
+        let (client, _server) = connected_pair();
+        let mut stream = SsStream::with_tcp(client, params).unwrap();
+        stream
+            .set_read_timeout(Some(crate::testscale::dur_ms(250)))
+            .unwrap();
+        stream.set_nonblocking(true).unwrap();
+        // The response's unframed header: type, timestamp, echoed request
+        // salt, and a zero first-payload length. Ordinary records follow it.
+        let mut head = vec![0u8; 32 + 11];
+        head[0] = 1;
+        head[1..9].copy_from_slice(&unix_secs().to_be_bytes());
+        head[9..41].copy_from_slice(stream.w.lock().unwrap().sealer.salt());
+        let mut sealer = ss::Sealer::new(Dispatch::by_name(method, &subkey).unwrap(), salt.clone());
+        let mut wire = salt;
+        wire.extend_from_slice(&sealer.seal_raw(&head).unwrap());
+        sealer
+            .seal_record_into(b"after empty head", &mut wire)
+            .unwrap();
+        stream.seed_read(&wire);
+        let mut out = [0u8; 1024];
+        let n = stream
+            .read(&mut out)
+            .expect("decode the already received record");
+        assert_eq!(&out[..n], b"after empty head");
+        assert_eq!(
+            stream.read(&mut out).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn ss_batched_fin_keeps_the_next_session_member_aligned() {
+        let params = params_for("aes-256-gcm", "member-fin").unwrap();
+        let salt = vec![0x37; 32];
+        let subkey = params.subkey(&salt, true).unwrap();
+        let mut sealer = ss::Sealer::new(
+            Dispatch::by_name("aes-256-gcm", &subkey).unwrap(),
+            salt.clone(),
+        );
+        let mut wire = salt;
+        for payload in [b"first".as_slice(), b"second".as_slice()] {
+            sealer.seal_record_into(payload, &mut wire).unwrap();
+            wire.extend_from_slice(&sealer.seal_eof().unwrap());
+        }
+        let (client, _server) = connected_pair();
+        let carrier = crate::io_util::TcpStreamBox::new(client);
+        carrier.set_nonblocking(true).unwrap();
+        let mut stream = RecordStream::over(Box::new(carrier), params).unwrap();
+        stream.seed_read(&wire);
+        for payload in [b"first".as_slice(), b"second".as_slice()] {
+            match stream.next_unit().unwrap() {
+                RecordUnit::Data(data) => assert_eq!(data, payload),
+                _ => panic!("expected the member's data"),
+            }
+            assert!(matches!(stream.next_unit().unwrap(), RecordUnit::Fin));
+        }
+    }
+
+    #[test]
+    fn ss_batched_eof_inside_an_authenticated_record_is_an_error() {
+        let key = [9u8; 32];
+        for payload in [b"unfinished".as_slice(), b"".as_slice()] {
+            let wire = reply_records(&key, &[payload], false);
+            // A complete salt and authenticated length, with the entire
+            // payload/tag missing. Buffer compaction must not hide this
+            // pending record and turn a truncated transport into clean EOF.
+            let (client, server) = connected_pair();
+            server.shutdown(Shutdown::Write).unwrap();
+            let mut stream = test_stream(&key, &[5u8; 32], client);
+            stream.seed_read(&wire[..32 + 2 + 16]);
+            let error = stream.read(&mut [0u8; 1024]).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    /// Count the production decoder's actual allocations and ciphertext
+    /// compaction after key setup/buffer warmup. The copy budget is linear
+    /// in input size, so moving the same tail after each record fails it.
+    #[test]
+    fn ss_batched_records_have_no_steady_allocations_and_linear_compaction() {
+        const RECORDS: usize = 32;
+        const TOTAL: usize = RECORDS * 4096;
+        let payload = [0xA5u8; 4096];
+        let records = vec![payload.as_slice(); 2 * RECORDS];
+        let key = [9u8; 32];
+        let wire = reply_records(&key, &records, false);
+        let (client, _server) = connected_pair();
+        let mut stream = test_stream(&key, &[5u8; 32], client);
+        stream.seed_read(&wire);
+        let mut out = vec![0u8; TOTAL];
+        assert_eq!(stream.read(&mut out).unwrap(), TOTAL);
+        COMPACTED_BYTES.with(|count| count.set(0));
+        let before = crate::alloc_count::count();
+        let n = stream.read(&mut out).unwrap();
+        let allocations = crate::alloc_count::count() - before;
+        let copied = COMPACTED_BYTES.with(|count| count.get());
+        assert_eq!(n, TOTAL);
+        assert!(out.iter().all(|&b| b == 0xA5));
+        assert_eq!(allocations, 0, "steady record decoding must not allocate");
+        assert!(copied <= wire.len(), "repeated tail copies: {copied} bytes");
+        eprintln!("[ss-batch] records={RECORDS} plaintext={TOTAL} allocations={allocations} compacted_bytes={copied}");
+    }
+
     /// A record delivered a few bytes at a time must still be decoded, and the
     /// reader must report "nothing yet" rather than a frame error: this is the
     /// non-blocking contract the poll loop depends on, and it is what a short
@@ -2279,6 +2743,8 @@ mod tests {
             skip: 0,
             plain: Vec::new(),
             off: 0,
+            read_eof: false,
+            pending_error: None,
         };
         let mut sock = client;
         sock.set_nonblocking(true).unwrap();
@@ -2313,7 +2779,7 @@ mod tests {
         let key_len = key.len();
         let subkey = ss::subkey(key, salt, key_len).unwrap();
         SsStream {
-            tcp: peer,
+            tcp: TcpStreamBox::new(peer),
             w: Arc::new(Mutex::new(WriteSide {
                 sealer: ss::Sealer::new(
                     Dispatch::by_name("aes-256-gcm", &subkey).unwrap(),
@@ -2347,6 +2813,8 @@ mod tests {
                 skip: 0,
                 plain: Vec::new(),
                 off: 0,
+                read_eof: false,
+                pending_error: None,
             })),
         }
     }
@@ -2454,7 +2922,7 @@ mod tests {
 
         let mut wire = Vec::new();
         peer.read_to_end(&mut wire).unwrap();
-        let s = closer.join().unwrap();
+        let mut s = closer.join().unwrap();
 
         // Wire order: filler bytes, then salt + record + eof, then the FIN
         // (which is what ended the read). The tail must match a reference run
@@ -2482,7 +2950,7 @@ mod tests {
             .set_read_timeout(Some(crate::testscale::dur_ms(400 as u64)))
             .unwrap();
         let mut buf = [0u8; 16];
-        match (&s.tcp).read(&mut buf) {
+        match s.tcp.read(&mut buf) {
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(ref e) if e.kind() == io::ErrorKind::TimedOut => {
                 panic!("the socket was switched back to blocking")
@@ -3435,10 +3903,10 @@ mod tests {
         assert!(rep.eof_record, "the eof record did not follow the data");
     }
 
-    /// R085 regression pin — the read side must drain every decoded record
-    /// into the caller's buffer in one `read`, not one record per call.
-    /// Four full records (65,532 B) land in a single 64 KiB read here; the
-    /// one-record version returned 16,383 and quadrupled the call count.
+    /// R085 batching pin: all four *buffered* records (65,532 plaintext
+    /// bytes) fit in one call. TCP is a byte stream and may deliver fewer
+    /// records per recv, so network packet timing cannot be this assertion's
+    /// precondition. Waiting for unreceived records would deadlock keep-alive.
     #[test]
     fn a_read_fills_the_caller_buffer_across_records() {
         const RECORDS: usize = 4;
@@ -3447,29 +3915,11 @@ mod tests {
 
         let key = [9u8; 32];
         let salt = [5u8; 32];
-        let pl = TcpListener::bind("127.0.0.1:0").unwrap();
-        let paddr = pl.local_addr().unwrap();
-        // A scripted sender: salt + RECORDS sealed records, then a FIN.
-        let sender = std::thread::spawn(move || {
-            let (mut tcp, _) = pl.accept().unwrap();
-            let my_salt = [11u8; 32];
-            tcp.write_all(&my_salt).unwrap();
-            let sub = ss::subkey(&key, &my_salt, key.len()).unwrap();
-            let mut sealer = ss::Sealer::new(
-                Dispatch::by_name("aes-256-gcm", &sub).unwrap(),
-                my_salt.to_vec(),
-            );
-            for rec in 0..RECORDS {
-                let mut pt = vec![0u8; ss::MAX_CHUNK];
-                for (k, b) in pt.iter_mut().enumerate() {
-                    *b = pattern(rec * ss::MAX_CHUNK + k);
-                }
-                tcp.write_all(&sealer.seal_record(&pt).unwrap()).unwrap();
-            }
-            tcp.shutdown(Shutdown::Both).unwrap();
-        });
-
-        let mut st = test_stream(&key, &salt, std::net::TcpStream::connect(paddr).unwrap());
+        let (client, _server) = connected_pair();
+        let mut st = test_stream(&key, &salt, client);
+        let payload: Vec<_> = (0..TOTAL).map(pattern).collect();
+        let records: Vec<_> = payload.chunks(ss::MAX_CHUNK).collect();
+        st.seed_read(&reply_records(&key, &records, false));
         let mut buf = [0u8; TOTAL];
         let n = st.read(&mut buf).unwrap();
         assert_eq!(
@@ -3479,7 +3929,76 @@ mod tests {
         for (i, b) in buf.iter().enumerate() {
             assert_eq!(*b, pattern(i), "byte {i} diverged");
         }
-        sender.join().unwrap();
+    }
+
+    /// Independent-peer keep-alive: the origin sends the next short response
+    /// only after the previous one reached the client. Returning data must
+    /// not depend on the origin closing or filling a relay buffer.
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn ss_keepalive_short_responses_through_a_sing_box_node() {
+        use crate::backend::interop_test::sing_box_node;
+        use std::time::Instant;
+
+        for method in ["aes-256-gcm", "chacha20-ietf-poly1305"] {
+            let (port, _node) = sing_box_node(&format!(
+                r#"{{"type":"shadowsocks","tag":"ss","listen":"127.0.0.1","listen_port":__PORT__,"method":"{method}","password":"shadowcore-ss"}}"#,
+            ));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let target = listener.local_addr().unwrap().to_string();
+            listener.set_nonblocking(true).unwrap();
+            let origin = std::thread::spawn(move || -> io::Result<usize> {
+                let deadline = Instant::now() + crate::testscale::dur_secs(5);
+                let mut tcp = loop {
+                    match listener.accept() {
+                        Ok((tcp, _)) => break tcp,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= deadline {
+                                return Err(io::ErrorKind::TimedOut.into());
+                            }
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                // Winsock accepts can inherit the listener's nonblocking
+                // mode. The request/response origin uses blocking reads.
+                tcp.set_nonblocking(false)?;
+                tcp.set_read_timeout(Some(crate::testscale::dur_secs(5)))?;
+                tcp.set_write_timeout(Some(crate::testscale::dur_secs(5)))?;
+                for round in 0..3u32 {
+                    let mut request = [0u8; 4];
+                    tcp.read_exact(&mut request)?;
+                    assert_eq!(request, round.to_be_bytes());
+                    let mut response = *b"PONG0000";
+                    response[4..].copy_from_slice(&request);
+                    tcp.write_all(&response)?;
+                }
+                let mut done = [0u8; 4];
+                tcp.read_exact(&mut done)?;
+                assert_eq!(&done, b"DONE");
+                tcp.shutdown(Shutdown::Both)?;
+                Ok(3)
+            });
+            let mut server = node("127.0.0.1", port);
+            server.method = method.into();
+            server.password = "shadowcore-ss".into();
+            let mut remote = new(&server).unwrap().dial(&target).unwrap();
+            let mut response = [0u8; 32 * 1024];
+            for round in 0..3u32 {
+                remote.write_all(&round.to_be_bytes()).unwrap();
+                remote.flush().unwrap();
+                let n = remote.read(&mut response).expect("keep-alive reply");
+                assert_eq!(n, 8, "{method}: one reply before the next request");
+                assert_eq!(&response[..4], b"PONG");
+                assert_eq!(&response[4..n], &round.to_be_bytes());
+            }
+            remote.write_all(b"DONE").unwrap();
+            remote.flush().unwrap();
+            assert_eq!(remote.read(&mut response).unwrap(), 0);
+            assert_eq!(origin.join().unwrap().unwrap(), 3);
+            eprintln!("[ss-keepalive] {method}: 3/3 replies, one connection, clean EOF");
+        }
     }
 
     /// The R085 harness shape against a real peer: a finite origin that
@@ -3571,6 +4090,9 @@ mod tests {
             }
         }
         let dt = t0.elapsed();
+        // The origin has finished its direction. Finish ours before joining
+        // the two-sided relay, whose other pump is still reading the client.
+        client.shutdown(Shutdown::Write).unwrap();
         let sent = origin.join().unwrap();
         let _ = relay.join();
         eprintln!(

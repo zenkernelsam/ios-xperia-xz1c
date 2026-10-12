@@ -1461,8 +1461,20 @@ pub mod ss {
                     self.length_record_len()
                 ));
             }
-            match self.dispatch.open(length_record)? {
-                Some(plain) => {
+            // The field is 2 bytes (4 in +114 mode) plus the 16-byte tag.
+            // Opening it through the allocating API created a Vec for every
+            // data record, even though the stream kept its payload buffers.
+            let mut record = [0u8; 4 + 16];
+            if length_record.len() > record.len() {
+                return Err("length record exceeds the supported field width".into());
+            }
+            record[..length_record.len()].copy_from_slice(length_record);
+            match self
+                .dispatch
+                .open_in_place(&mut record[..length_record.len()])?
+            {
+                Some(len) => {
+                    let plain = &record[..len];
                     let n = if self.len_width == 4 {
                         if plain.len() != 4 {
                             return Err("length record did not decrypt to 4 bytes".into());

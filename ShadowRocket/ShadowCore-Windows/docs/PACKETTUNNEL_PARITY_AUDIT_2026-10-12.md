@@ -1,0 +1,106 @@
+# ShadowCore-Windows 与 PacketTunnel 对齐审计
+
+日期：2026-10-12。状态：审计与改进进行中；**未通过完整复刻或原版性能等价验收**。
+
+## 判断
+
+ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Windows Rust 实现，但目前不能认定已经基本完整克隆 PacketTunnel。TLS 指纹/REALITY/ECH 握手、Tailscale 数据面、完整 MITM/JavaScript 等仍有实质缺口；Windows 调度与内存/复制路径也没有达到已证明与原版等价的程度。
+
+本次读完审计起始清单中的 **79 份 Markdown 文档**，覆盖根目录、`docs`、`coordination`、`_relay` 与既有审计产物，排除下载依赖、工具缓存和编译目录中的第三方文档。[逐文件清单及哈希](../core/artifacts/packet-tunnel-audit-2026-10-12/document-inventory.json)、[阅读覆盖记录](../core/artifacts/packet-tunnel-audit-2026-10-12/document-read-status.json)。旧交接记录的阶段完成、测试数和平台结论须结合其候选版本及范围理解。
+
+行为参照是 PacketTunnel Mach-O、只读 IDA/反编译语料和协议规范；反编译文本不是原作者源代码。本次未把 Mac Rust 实现当作规范，也未修改原版、IDA 数据库或 `analysis`。
+
+## 功能与架构边界
+
+| 范围 | 当前判断 | 依据与限制 |
+|---|---|---|
+| SOCKS5/HTTP、直连、规则与代理链 | 有实际转发、鉴权、规则和代理链 | `inbound`、`rules`、`chain_proxy`；当前完整可运行回归通过，仍不代表所有原版组合均覆盖 |
+| SS、Snell、VMess/VLESS、Trojan、AnyTLS 等 | 主要数据路径存在，有多项历史独立互通证据 | 见 `backend` 与 interop 日志；协议名称不能代替每个配置/插件组合的验证 |
+| QUIC/Hysteria/TUIC、DNS/DoH/DoQ | 有实现及大量报文回归 | 当前完整回归通过；194 个忽略项及原版运行对比不在该通过结论内 |
+| TLS 验证、pin、会话缓存、分片 | 有实际实现与回归 | `tls.rs`、`fragment.rs`；不等于 ClientHello 已仿真 |
+| TLS 指纹、REALITY、ECH | 相应完整握手数据路径仍缺失 | `resolved_tls_profile` 调用仍在测试；配置字段/ECH 解析、`raw_public_key` 参与 XHTTP ALPN 选择均不能算实际握手支持 |
+| Tailscale | 实际控制面与数据面缺失 | tailnet 地址识别、无 socket 时丢弃只是分发分支；`udp_entry.rs` 明确报告未实现 |
+| 改写与脚本 | 明文声明式 header/body/jq 改写已有；完整 HTTPS MITM 与每流 JavaScript 缺失 | Lua 代理后端确实存在，使用 Lua 5.3，但不能替代全部脚本功能 |
+| OpenConnect | CSTP 存在，DTLS 数据通道缺失 | `backend/openconnect.rs` 明确记录；TCP 内承载会影响丢包场景表现 |
+| Provider 控制 | 多项 app-message 操作、运行中后端重载等仍未实现 | A107 动作表是调查记录，不是实现完成证明 |
+| Windows TUN/调度 | Wintun 存在且有历史管理员验证；事件调度尚不等价 | Windows 入站仍使用每连接 pipe/poll 线程，`RelayPool` 仅在 Unix 编译；本轮 SOCKS/SS 数字不代表 TUN 高并发 |
+| DNS/测速调度 | 仍有共享锁与取消/中间结果时序待完善 | resolver 锁跨阻塞解析；超时探针的底层主动取消仍不完整；原版可在回调中应用中间结果，当前轮次主要在收齐后落地 |
+
+## 本次修复和减少的开销
+
+- **SS 短响应阻塞**：R085 会在已有明文后继续等未来报文填满窗口。原版 `backendReadData:state:`（`0x1001bd08c`）和解码器 `sub_100110978` 处理当前收到的数据后返回。修复前两个回归均失败，实际旧 Windows exe 的 AES/ChaCha 保活均在 2 秒超时；当前可在同一连接持续交换。
+- **记录正确性**：零长度 SIP022 首响应继续解析同批记录；空 FIN 仍消费/认证 payload tag；EOF 保持终态；截断的已认证记录报错；已验证数据先返回，之后遇到的错误在下次读取报告；认证失败后的缓冲不会在重试时变成可读数据。
+- **少分配、少搬移**：长度字段认证使用栈缓冲，密文按游标消费、需要补充时再压缩；RecordStream 只在补充时取得载体锁。32 条记录/128 KiB 的稳态测试保持零堆分配、零密文尾部压缩。该结论不是整条路径零复制。
+- **原生 TCP 少一次暂存复制**：数据直接进入 `wire` 的空闲容量；系统只初始化返回的 n 字节，验证 n 不超过供给范围后才增加有效长度。去掉约 64 KiB 临时数组和其到 `wire` 的复制；WouldBlock/EOF 不增加有效输入。通用 TLS/任意 Read 载体仍有暂存路径。
+- **读取粒度**：字节流可跨记录填满调用者窗口，数据不足时仍及时返回；增加 512 B 密文余量，避免把 64 KiB 明文预算误当密文预算。结构回归验证一个完整可用的 64 KiB 批次只需一次载体读取、两次 32 KiB 调用者读取；datagram/member 接口继续保留记录边界。
+- **关闭与测速**：SS 使用可取消的非阻塞等待，关闭能释放被复制读端；测速的过期/重复回调只消费一次活动 slot，按最近期限等待，配置通过 Arc 共享而非每探针深复制。`closeWithReason:`（`0x10005352c`）的 flag 0x80 与 `_doNextTesting`（`0x100166648`）是对应证据。
+- **Windows 读取等待**：source `7ffbe102` 已接入 WSARecv OVERLAPPED 和 CancelIoEx；副本共享同一 socket，每个读 facade 懒创建自己的接收事件，空闲读不再每 40 ms 轮询。超时、取消、错误和 unwind 返回前会取消并收齐未完成 I/O，防止系统继续写入已释放的缓冲。配额驱逐也使用同一取消句柄；raw/available-only 读取仍走非阻塞 recv。Unix 保留既有等待路径，Windows 写侧尚未改为完成事件。
+- **测试服务生命周期**：DoQ 伪服务不再空转至 testscale(90s)，改为 readiness/期限等待并随接收器停止、join；Brook 伪服务发送 FIN 后排空请求再关闭，避免未读队列触发 RST。断言未放宽。
+
+## 测试结果
+
+当前 source `7ffbe102` 的完整 release 并发回归：**1655 通过、0 失败、194 忽略，exit 0**，14 测试线程、63.17 秒，affinity 上限 `0x3FFF`、BelowNormal、test scale 4。[原始日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-overlapped-14.log)、[执行身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-overlapped-14.json)。定向 I/O 14/0、SS 36/0/10、配额驱逐 2/0，均 exit 0。新增回归覆盖超时后不偷走下次数据、共享超时与取消、提交前取消竞态、首请求等待中的配额驱逐。生产 release 构建 exit 0，耗时 4 分 18 秒；新路径的吞吐和空闲资源测量尚待完成。
+
+前一检查点 source `207175ce` 的完整回归为 1651/0/194、exit 0；[日志保留](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-direct-recv-14.log)。下方性能表仅对应该前一检查点。
+
+历史失败均保留：早期完整串行 1634/7/194、exit 101；14 线程旧运行有挂起；中途 source `077c8cab` 在 SIP022 测试挂起后终止，属于未完成（exit -1）。那次是新封装引入显式读模式、两个测试仍只设置底层 socket；已修正设置位置并增加等待上限。后续 source `4e8b61c2` 串行完整 1649/0/194、exit 0，随后才取得当前并发全绿结果。新结果不改写旧日志，忽略项不算通过。
+
+## 修正了基准计量错误
+
+旧 B0 把预热加七轮的 CPU 累计值除以一轮 128 MiB，分母少算八倍；下载没有严格验证完整长度/内容，上传没有等源站确认，取消登记还跨轮保留 socket。现在按实际完成字节归一化，核对下载内容/长度，等待上传验收，逐轮释放登记。三个错误检测/计量回归及修正后的 direct + SOCKS5 八单元/56 计时样本通过。
+
+这属于**修正测量，不是内核快了八倍**。旧成绩不能简单除以八后继续用于验收，因为完成条件也不充分。B0 的 PID 包含测试器的客户端/源站，外部竞争内核不在其中；输出已经标明作用域。下面另建的进程 A/B 只采集被测 engine PID。
+
+## 前一检查点性能结果：仍有下载回退
+
+以下比较的是**审计前后的两个 Windows exe**，不是 Windows 与原版 PacketTunnel。被测改进版为前一检查点 source `207175ce`，不能把其数字归给最新 `7ffbe102`。同一本机 sing-box SS 节点与源站，Go bulk 客户端复用缓冲，核对完整长度、SHA-256、源站确认和 EOF；每单元预热一次、交替七轮，每轮总计 128 MiB。
+
+**112/112 计时 bulk 样本完整**；另有两条预期旧版保活超时，runner exit 1。Go 客户端的正常/提前 EOF/坏内容/坏 ACK 工具自检全部通过。其吞吐窗口排除客户端进程启动和预期摘要准备；engine CPU 窗口覆盖启动/清理，客户端 CPU 不计入 engine。保活仍使用 Python。不同客户端的历史结果分表保留。
+
+| 单元 | 审计前中位 MiB/s | 当前中位 MiB/s | 配对吞吐变化中位数 | engine cycles/byte 前 → 后 |
+|---|---:|---:|---:|---:|
+| AES-256-GCM，下载，c1 | 308.8 | 311.2 | +0.2% | 2.95 → 3.47 |
+| AES-256-GCM，下载，c8 | 704.4 | 667.3 | -6.5% | 6.05 → 8.62 |
+| AES-256-GCM，上传，c1 | 228.1 | 235.0 | -0.4% | 2.64 → 2.61 |
+| AES-256-GCM，上传，c8 | 585.6 | 625.6 | +8.0% | 4.96 → 5.41 |
+| ChaCha20-Poly1305，下载，c1 | 262.9 | 252.5 | -5.9% | 3.67 → 4.37 |
+| ChaCha20-Poly1305，下载，c8 | 612.3 | 570.1 | -6.9% | 6.63 → 8.70 |
+| ChaCha20-Poly1305，上传，c1 | 218.0 | 213.1 | -1.5% | 2.67 → 2.84 |
+| ChaCha20-Poly1305，上传，c8 | 517.9 | 519.9 | -0.3% | 5.77 → 5.81 |
+
+当前保活中位数：AES **0.60 ms**，ChaCha **0.56 ms**；旧版同场均在 2 秒超时。本矩阵当前 engine 峰值 working set 约 **5.8–8.6 MiB**，不能推广到全部协议或大连接数。
+
+[原始 JSONL](../core/artifacts/packet-tunnel-audit-2026-10-12/process-native-final/raw.jsonl)、[原始 CSV](../core/artifacts/packet-tunnel-audit-2026-10-12/process-native-final/raw.csv)、[统计](../core/artifacts/packet-tunnel-audit-2026-10-12/process-native-final/summary.json)。短样本的进程时间存在量化/低估，因此同时保留 CPU cycles；I/O counters 未覆盖全部网络快速 I/O，不能拿它冒充精确 syscall/传输字节数。实际 affinity 每行记录（0xFFF 或 0x3FFF，未超过限制）。这套 SS 内部回归矩阵不替代含同窗口 direct、TLS 和 QUIC 的完整 W4 验收。
+
+## 性能诊断与下一步
+
+诊断显示 8 并发下平均一次读约 14–15 KiB，大量几字节返回增加读写调用。修正整记录限制/帧预算能消除完整可用批次的强制拆分，但真实载体的碎片仍存在。Python 和 Go 客户端都观察到了回退；两版都改用已有 poll 转发时，大部分 CPU 差距缩小，说明读取/调度方式需要继续分析。
+
+前一检查点以非阻塞 recv + select 模拟阻塞，并每 40 ms 轮询以保证取消。已验证本机普通阻塞 recv 和已挂起的 OVERLAPPED 读取都不能单靠 shutdown 及时唤醒，必须显式取消。最新实现已接入 OVERLAPPED WSARecv + CancelIoEx，并通过完整回归；独立探针取消约 0.23 ms（错误 995）。下一步对照前一正确版本，实测吞吐、CPU、内存、句柄和延迟；移除轮询本身不等于已经取得整体加速。
+
+原始失败、部分矩阵、v2–v8、两种客户端、trace 和中间 exe 均保留。禁止把“少了一次复制”直接写成整体加速。
+
+## 体积、身份与复现
+
+当前 release：**11,783,680 B（11.24 MiB）**；SHA-256 `e87e2c2c927ca02ed155614f83c2976d10ae70355537972e38c957831d881fef`。[构建日志](../core/artifacts/packet-tunnel-audit-2026-10-12/build-overlapped.log)。前一版导入检查 exit 0、未见 libunwind.dll；新版本导入检查尚待记录。Wintun 模式仍需要其驱动/DLL。PacketTunnel Mach-O 约 8.57 MiB，架构与系统框架依赖不同，文件大小不能作等价结论。release 保留 unwind，使用 LTO、单 codegen unit 与 strip。
+
+- 起始 HEAD：`34c812719f9e3673e9477179dd2d62af4aeeca40`，保持 `main`；从本检查点开始按用户要求每 5 分钟保存本地 commit，提交不代表验收。
+- 当前源指纹：`7ffbe102b1678a0eee307c9bdb197a270111746557e950cfd9edd0afa77e4419`。
+- 审计前 296 文件快照：`0eed41be6b4e521e310aeedc4af75fd8e5d48cab31e4cc9ddef82a79dd16fc5d`。
+- 审计前 exe SHA-256：`81ebf2260d4a2b7bcf74b7bac34acb86a4fd85b1cc89595b9168915eafa2c86e`。
+- PacketTunnel SHA-256：`973b3142b0e859296f6f3873cbc911a88883999cf5f830cf5a0105855a67c176`，image base `0x100000000`。
+- 仅修改 ShadowCore-Windows，保留其他工作区修改；工具/缓存在 `.tools`，产物在 `core/target`，日志在 `core/artifacts`。未操作系统路由、代理、防火墙或证书。
+- Zig、NDK clang、OHOS clang 的默认路径均存在；`cross.sh` 根路径推导和 Bash 静态 CRT 参数仍需修复/验证，非 Windows 构建尚未重新确认。
+
+从项目根复测，输出目录须为新目录，不能同时编译或跑其他测试：
+
+```powershell
+. './core/scripts/windows-env.ps1'
+$auditProcess = [System.Diagnostics.Process]::GetCurrentProcess()
+$auditProcess.PriorityClass = 'BelowNormal'
+$auditProcess.ProcessorAffinity = [IntPtr]0x3FFF
+python .tools/bench_packet_tunnel_audit.py --client go --mib 128 --runs 7 --directions U D --concurrencies 1 8 --output process-native-new
+python .tools/summarize_packet_tunnel_audit.py process-native-new
+```
+
+真正的原版性能对齐仍需要可执行 PacketTunnel 的 Apple 环境、相同流量/连接数/网络条件和一致资源口径。本机无法直接执行该 Mach-O，因此不提供完成百分比或“已经与原版一样快”的结论。

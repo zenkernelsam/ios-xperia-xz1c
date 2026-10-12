@@ -10,6 +10,9 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::thread;
 
+#[cfg(windows)]
+mod windows_recv;
+
 const CHUNK: usize = 4096;
 
 /// The poll relay's per-connection scratch buffer, sized to `pump`'s 32 KiB so
@@ -94,42 +97,89 @@ pub trait Stream: Read + Write + Send {
 
 /// Wrapper so a plain TcpStream participates in the Stream trait.
 ///
-/// Windows never releases a `recv` parked on a duplicated handle when a
-/// sibling calls `shutdown` — measured: the call returns WSAETIMEDOUT
-/// ~120 s late, and neither a sibling `closesocket` nor
-/// `CancelSynchronousIo` aborts it. `kill()` (the binary's
-/// `tcpSocketDidDisconnect:withError:` whole-flow teardown) therefore
-/// cannot rely on the POSIX wake a blocking recv gets. Every wrapped
-/// socket is kept non-blocking internally and `read`/`write` emulate the
-/// blocking contract through `poller::poll`: the retried recv after
-/// `kill()` returns WSAESHUTDOWN inside one poll round.
+/// Windows reads use cancellable OVERLAPPED I/O when a caller may wait.
+/// Ordinary recv stays nonblocking for event-loop/available-only reads.
+/// Clones share one OS handle so CancelIoEx reaches every outstanding read;
+/// each facade keeps its own receive event and caller-visible mode.
 pub struct TcpStreamBox {
-    s: TcpStream,
+    s: std::sync::Arc<TcpSocket>,
     /// The caller-visible `set_nonblocking` intent — the socket itself
-    /// stays non-blocking so parked reads poll instead of sitting in
-    /// `recv`, where a sibling `kill()` could not reach them.
+    /// stays non-blocking; Windows waits use cancellable OVERLAPPED reads
+    /// instead of a plain `recv` that shutdown could not wake.
     raw: std::cell::Cell<bool>,
     /// A failed `set_nonblocking` leaves a genuinely blocking socket —
     /// any op on it could park where `kill()` cannot reach, so the
     /// error is surfaced on first use instead of silently degrading.
     init_err: Option<io::ErrorKind>,
+    #[cfg(windows)]
+    receive_event: std::cell::OnceCell<std::os::windows::io::OwnedHandle>,
 }
 
-/// How long an emulated-blocking op parks per poll round. Data readiness
-/// wakes instantly; the cap only bounds `kill()` wakeup latency.
+struct TcpSocket {
+    stream: TcpStream,
+    #[cfg(windows)]
+    cancelled: std::sync::atomic::AtomicBool,
+    #[cfg(windows)]
+    timeout_ms: std::sync::atomic::AtomicU64,
+}
+
+impl TcpSocket {
+    fn kill(&self) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            self.cancelled
+                .store(true, std::sync::atomic::Ordering::Release);
+            windows_recv::cancel_all(&self.stream);
+        }
+        self.stream.shutdown(std::net::Shutdown::Both)
+    }
+}
+
+/// A thread-safe whole-flow cancellation handle. Unlike a raw TCP clone's
+/// shutdown, this also cancels any pending OVERLAPPED receive.
+#[derive(Clone)]
+pub struct TcpCancel(std::sync::Arc<TcpSocket>);
+
+impl TcpCancel {
+    pub fn kill(&self) -> io::Result<()> {
+        self.0.kill()
+    }
+}
+
+/// Bound for polled writes and the Unix fallback. Windows reads use their
+/// completion event and do not wake periodically while idle.
 const PARK_MS: i32 = 40;
 
 impl TcpStreamBox {
     pub fn new(s: TcpStream) -> Self {
+        let init_err = s.set_nonblocking(true).err().map(|e| e.kind());
+        #[cfg(windows)]
+        let timeout_ms = s
+            .read_timeout()
+            .ok()
+            .flatten()
+            .map_or(0, |d| d.as_millis() as u64);
         Self {
-            init_err: s.set_nonblocking(true).err().map(|e| e.kind()),
-            s,
+            init_err,
+            s: std::sync::Arc::new(TcpSocket {
+                stream: s,
+                #[cfg(windows)]
+                cancelled: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(windows)]
+                timeout_ms: std::sync::atomic::AtomicU64::new(timeout_ms),
+            }),
             raw: std::cell::Cell::new(false),
+            #[cfg(windows)]
+            receive_event: std::cell::OnceCell::new(),
         }
     }
 
     /// Constructor failure surfacing — every op funnels through this.
     fn check(&self) -> io::Result<()> {
+        #[cfg(windows)]
+        if self.s.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
         match self.init_err {
             Some(kind) => Err(io::Error::new(
                 kind,
@@ -142,13 +192,74 @@ impl TcpStreamBox {
     /// The wrapped socket — `Conn` reaches it for the raw socket options
     /// and `try_clone` on `dup`.
     pub fn socket(&self) -> &TcpStream {
-        &self.s
+        &self.s.stream
     }
-}
 
-impl Read for TcpStreamBox {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    pub fn cancel_handle(&self) -> TcpCancel {
+        TcpCancel(std::sync::Arc::clone(&self.s))
+    }
+
+    /// Duplicate the handle without changing the shared socket's mode or
+    /// losing this caller's blocking intent.
+    pub(crate) fn try_clone(&self) -> io::Result<Self> {
         self.check()?;
+        Ok(Self {
+            s: std::sync::Arc::clone(&self.s),
+            raw: std::cell::Cell::new(self.raw.get()),
+            init_err: None,
+            #[cfg(windows)]
+            receive_event: std::cell::OnceCell::new(),
+        })
+    }
+
+    /// Receive directly into a framing buffer's spare capacity. `may_wait`
+    /// is false after a framing reader has produced bytes, so it never
+    /// waits for a peer that is waiting for those bytes itself.
+    pub(crate) fn read_uninit(
+        &self,
+        buf: &mut [std::mem::MaybeUninit<u8>],
+        may_wait: bool,
+    ) -> io::Result<usize> {
+        #[cfg(windows)]
+        {
+            self.check()?;
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            if !may_wait || self.raw.get() {
+                return poller::recv_tcp_uninit(poller::socket(self.socket()), buf);
+            }
+            if self.receive_event.get().is_none() {
+                let event = windows_recv::event()?;
+                // A facade is !Sync and has at most one borrowed receive.
+                let _ = self.receive_event.set(event);
+            }
+            let n = windows_recv::receive(
+                self.socket(),
+                self.receive_event.get().expect("receive event initialized"),
+                buf,
+                self.s.timeout_ms.load(std::sync::atomic::Ordering::Acquire),
+                &self.s.cancelled,
+            )?;
+            assert!(n <= buf.len(), "receive exceeded its provided buffer");
+            Ok(n)
+        }
+        #[cfg(unix)]
+        self.read_with(may_wait, || {
+            poller::recv_tcp_uninit(poller::socket(self.socket()), buf)
+        })
+    }
+
+    #[cfg(unix)]
+    fn read_with(
+        &self,
+        may_wait: bool,
+        mut receive: impl FnMut() -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        self.check()?;
+        if !may_wait || self.raw.get() {
+            return receive();
+        }
         // SO_RCVTIMEO is stored on the socket (and shared by duplicates),
         // but an inert option for a non-blocking recv — the wait loop
         // enforces it as a deadline instead. It is fetched lazily so a
@@ -156,9 +267,10 @@ impl Read for TcpStreamBox {
         let mut timeout = None;
         let start = std::time::Instant::now();
         loop {
-            match self.s.read(buf) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock && !self.raw.get() => {
-                    let rt = *timeout.get_or_insert_with(|| self.s.read_timeout().unwrap_or(None));
+            match receive() {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let rt = *timeout
+                        .get_or_insert_with(|| self.socket().read_timeout().unwrap_or(None));
                     let wait = match rt {
                         Some(t) => {
                             let left = t.saturating_sub(start.elapsed());
@@ -171,57 +283,85 @@ impl Read for TcpStreamBox {
                         }
                         None => PARK_MS,
                     };
-                    poller::poll(
-                        &mut [PollFd::new(poller::socket(&self.s), poller::POLLIN)],
-                        wait,
-                    )?;
+                    poller::poll_one(poller::socket(self.socket()), poller::POLLIN, wait)?;
                 }
                 r => return r,
             }
         }
     }
 }
+
+impl From<TcpStream> for TcpStreamBox {
+    fn from(stream: TcpStream) -> Self {
+        Self::new(stream)
+    }
+}
+
+impl Read for TcpStreamBox {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // SAFETY: MaybeUninit<u8> has the same layout as u8. Forgetting the
+        // initialization is safe; the receive initializes exactly its returned
+        // prefix, and never outlives this exclusive borrow (including cancel).
+        let spare = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast(), buf.len()) };
+        self.read_uninit(spare, true)
+    }
+}
+
 impl Write for TcpStreamBox {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self).write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket().flush()
+    }
+}
+
+/// Record-layer shutdown runs through `&self` while holding its write-side
+/// lock. It needs the same cancellable wait as an ordinary blocking write.
+impl Write for &TcpStreamBox {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.check()?;
         loop {
-            match self.s.write(buf) {
+            match self.socket().write(buf) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock && !self.raw.get() => {
-                    poller::poll(
-                        &mut [PollFd::new(poller::socket(&self.s), poller::POLLOUT)],
-                        PARK_MS,
-                    )?;
+                    poller::poll_one(poller::socket(self.socket()), poller::POLLOUT, PARK_MS)?;
                 }
                 r => return r,
             }
         }
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.s.flush()
+        self.socket().flush()
     }
 }
 impl Stream for TcpStreamBox {
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
-        self.check()?;
-        Ok(Box::new(TcpStreamBox::new(self.s.try_clone()?)))
+        Ok(Box::new(self.try_clone()?))
     }
     fn shutdown_write(&self) -> io::Result<()> {
         self.check()?;
-        self.s.shutdown(std::net::Shutdown::Write)
+        self.socket().shutdown(std::net::Shutdown::Write)
     }
     fn kill(&self) -> io::Result<()> {
-        self.check()?;
-        self.s.shutdown(std::net::Shutdown::Both)
+        self.s.kill()
     }
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         self.raw.set(on);
         Ok(())
     }
     fn poll_socket(&self) -> Option<Socket> {
-        Some(poller::socket(&self.s))
+        Some(poller::socket(self.socket()))
     }
     fn set_read_timeout(&self, d: Option<std::time::Duration>) -> io::Result<()> {
-        self.s.set_read_timeout(d)
+        self.socket().set_read_timeout(d)?;
+        #[cfg(windows)]
+        self.s.timeout_ms.store(
+            self.socket()
+                .read_timeout()?
+                .map_or(0, |d| d.as_millis() as u64),
+            std::sync::atomic::Ordering::Release,
+        );
+        Ok(())
     }
 }
 
@@ -239,13 +379,13 @@ pub struct Conn {
 impl Conn {
     /// `prefix` seeds the queue with a byte already consumed while sniffing
     /// the protocol (mixed inbound), so the handshake still sees it.
-    pub fn new(stream: TcpStream, prefix: Option<u8>) -> Self {
+    pub fn new(stream: impl Into<TcpStreamBox>, prefix: Option<u8>) -> Self {
         let buf = match prefix {
             Some(b) => vec![b],
             None => Vec::new(),
         };
         Conn {
-            stream: TcpStreamBox::new(stream),
+            stream: stream.into(),
             buf,
             off: 0,
         }
@@ -413,7 +553,7 @@ impl Write for Conn {
 impl Stream for Conn {
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
         Ok(Box::new(Conn {
-            stream: TcpStreamBox::new(self.stream.socket().try_clone()?),
+            stream: self.stream.try_clone()?,
             buf: self.buf.clone(),
             off: self.off,
         }))
@@ -435,6 +575,22 @@ impl Stream for Conn {
 /// One direction of a relay: copy until EOF, then forward the EOF as a FIN.
 fn pump(rd: &mut dyn Stream, wr: &mut dyn Stream) {
     let trace = std::env::var_os("SC_PUMP_TRACE").is_some();
+    let mut trace_reads = 0u64;
+    let mut trace_bytes = 0u64;
+    // Successful read sizes: <1 KiB, <4 KiB, <16 KiB, <32 KiB, full.
+    let mut trace_sizes = [0u64; 5];
+    let mut trace_tiny_bytes = 0u64;
+    let mut trace_read_us = 0u128;
+    let mut trace_write_us = 0u128;
+    macro_rules! trace_totals {
+        () => {
+            if trace {
+                eprintln!(
+                    "[pump-stats] {{\"calls\":{trace_reads},\"bytes\":{trace_bytes},\"sizes\":{trace_sizes:?},\"tiny_bytes\":{trace_tiny_bytes},\"read_us\":{trace_read_us},\"write_us\":{trace_write_us}}}"
+                );
+            }
+        };
+    }
     if trace {
         eprintln!("[pump] start");
     }
@@ -443,6 +599,7 @@ fn pump(rd: &mut dyn Stream, wr: &mut dyn Stream) {
             if trace {
                 eprintln!("[pump] exit: {}", $why);
             }
+            trace_totals!();
             return;
         }};
     }
@@ -453,8 +610,23 @@ fn pump(rd: &mut dyn Stream, wr: &mut dyn Stream) {
             Ok(0) => break,
             Ok(n) => {
                 if let Some(t) = t {
-                    if t.elapsed() > std::time::Duration::from_millis(200) {
-                        eprintln!("[pump] read-stall {:?} after {}b", t.elapsed(), n);
+                    let elapsed = t.elapsed();
+                    trace_reads += 1;
+                    trace_bytes += n as u64;
+                    let bucket = match n {
+                        0..=1023 => 0,
+                        1024..=4095 => 1,
+                        4096..=16383 => 2,
+                        16384..=32767 => 3,
+                        _ => 4,
+                    };
+                    trace_sizes[bucket] += 1;
+                    if bucket == 0 {
+                        trace_tiny_bytes += n as u64;
+                    }
+                    trace_read_us += elapsed.as_micros();
+                    if elapsed > std::time::Duration::from_millis(200) {
+                        eprintln!("[pump] read-stall {:?} after {}b", elapsed, n);
                     }
                 }
                 let w = trace.then(std::time::Instant::now);
@@ -464,8 +636,10 @@ fn pump(rd: &mut dyn Stream, wr: &mut dyn Stream) {
                     done!("write error");
                 }
                 if let Some(w) = w {
-                    if w.elapsed() > std::time::Duration::from_millis(200) {
-                        eprintln!("[pump] write-stall {:?} on {}b", w.elapsed(), n);
+                    let elapsed = w.elapsed();
+                    trace_write_us += elapsed.as_micros();
+                    if elapsed > std::time::Duration::from_millis(200) {
+                        eprintln!("[pump] write-stall {:?} on {}b", elapsed, n);
                     }
                 }
             }
@@ -488,6 +662,7 @@ fn pump(rd: &mut dyn Stream, wr: &mut dyn Stream) {
     if trace {
         eprintln!("[pump] fin sent");
     }
+    trace_totals!();
 }
 
 /// Copy bytes both ways until either side closes (half-close on shutdown).
@@ -1277,11 +1452,8 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::Unsupported);
     }
 
-    /// The `TcpStreamBox` blocking contract is emulated over a non-blocking
-    /// socket precisely because a parked `recv` cannot be reached through
-    /// `shutdown` on Windows: this is the whole-flow-teardown wakeup —
-    /// `kill()` on one half must release the sibling read inside ~PARK_MS,
-    /// not the ~120 s a real parked `recv` takes.
+    /// Whole-flow teardown must release the sibling read, including an
+    /// already-submitted Windows OVERLAPPED receive.
     #[test]
     fn kill_wakes_a_parked_sibling_read_promptly() {
         use std::time::{Duration, Instant};
@@ -1332,10 +1504,17 @@ mod tests {
             bx.read(&mut b).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+        // A dup used as the read half must keep that intent too. Keep a
+        // deadline on the socket so a regression fails instead of hanging.
+        bx.set_read_timeout(Some(crate::testscale::dur_ms(120)))
+            .unwrap();
+        let mut duplicate = bx.dup().unwrap();
+        assert_eq!(
+            duplicate.read(&mut b).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
         // Emulated blocking with a read deadline bounds the wait.
         bx.set_nonblocking(false).unwrap();
-        bx.set_read_timeout(Some(crate::testscale::dur_ms(120 as u64)))
-            .unwrap();
         let t0 = Instant::now();
         let e = bx.read(&mut b).unwrap_err();
         // A real blocking recv reports an elapsed SO_RCVTIMEO as TimedOut —
@@ -1345,6 +1524,63 @@ mod tests {
         assert!(
             dt >= Duration::from_millis(90) && dt < Duration::from_secs(3),
             "timeout was {dt:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn overlapped_timeout_is_drained_before_the_next_read() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let mut stream = TcpStreamBox::new(client);
+        stream
+            .set_read_timeout(Some(crate::testscale::dur_ms(20)))
+            .unwrap();
+        let mut old = [0xA5u8; 16];
+        assert_eq!(
+            stream.read(&mut old).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        // A timed-out receive must not remain registered on `old` and steal
+        // the next record after the caller has reused/dropped that buffer.
+        stream
+            .set_read_timeout(Some(crate::testscale::dur_secs(2)))
+            .unwrap();
+        peer.write_all(b"next").unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut next = [0u8; 4];
+        stream.read_exact(&mut next).unwrap();
+        assert_eq!(&next, b"next");
+        assert_eq!(old, [0xA5; 16]);
+        assert_eq!(stream.read(&mut next).unwrap(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn duplicated_reader_observes_timeout_updates_and_cancellation() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        let stream = TcpStreamBox::new(client);
+        let mut read_half = stream.dup().unwrap();
+        stream
+            .set_read_timeout(Some(crate::testscale::dur_ms(20)))
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let _ = tx.send(read_half.read(&mut [0u8; 1]).map_err(|e| e.kind()));
+        });
+        let result = rx.recv_timeout(crate::testscale::dur_secs(1));
+        // Always release the worker before asserting, even if the shared
+        // timeout contract regresses to a permanently parked read.
+        let _ = stream.kill();
+        worker.join().unwrap();
+        assert_eq!(result.unwrap(), Err(io::ErrorKind::TimedOut));
+        let mut stream = stream;
+        assert_eq!(
+            stream.read(&mut [0u8; 1]).unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
         );
     }
 

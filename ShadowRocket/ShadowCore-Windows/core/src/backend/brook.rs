@@ -767,6 +767,8 @@ mod tests {
     ) -> thread::JoinHandle<()> {
         thread::spawn(move || {
             let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(crate::testscale::dur_secs(2)))
+                .unwrap();
             let mut req = Vec::new();
             let mut tmp = [0u8; 1024];
             while !req.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -783,6 +785,16 @@ mod tests {
             assert!(head_extra.is_empty(), "client must not pipeline");
             peer.write_all(&response).unwrap();
             verify(&req, &mut peer);
+            // A client sends its encrypted Brook opener after the upgrade.
+            // Dropping an unread Winsock receive queue resets the connection
+            // and can discard our response. Finish the send side, then drain
+            // until the test client closes, as a graceful peer would.
+            let _ = peer.shutdown(std::net::Shutdown::Write);
+            while let Ok(n) = peer.read(&mut tmp) {
+                if n == 0 {
+                    break;
+                }
+            }
         })
     }
 
@@ -831,6 +843,7 @@ mod tests {
         let mut buf = [0u8; 64];
         let n = stream.read(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"ws-reply");
+        drop(stream);
         server.join().unwrap();
     }
 
@@ -875,6 +888,7 @@ mod tests {
         let mut buf = [0u8; 64];
         let n = stream.read(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"slow-reply");
+        drop(stream);
         server.join().unwrap();
     }
 
@@ -929,6 +943,7 @@ mod tests {
         // 200 is also an accepted status; the dial succeeds and the stream
         // simply has no reply records (peer sends none).
         let _stream = backend.dial("127.0.0.1:80").expect("ws dial");
+        drop(_stream);
         server.join().unwrap();
     }
 

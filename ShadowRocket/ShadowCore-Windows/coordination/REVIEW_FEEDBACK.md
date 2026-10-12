@@ -1,3 +1,26 @@
+## R085 — Shadowsocks outbound batching repair
+
+review_id: R085
+task_id: shadowcore-next-ss-outbound-regression-after-macos-r51
+decision: APPROVED_WITH_LIMITS
+reviewed_branch: main
+reviewed_head: a5f8db975151e15636aee1d0a7a486290b35c74b
+candidate_head: a5f8db975151e15636aee1d0a7a486290b35c74b
+reviewed_fingerprint: 0eed41be6b4e521e310aeedc4af75fd8e5d48cab31e4cc9ddef82a79dd16fc5d
+candidate_fingerprint: 0eed41be6b4e521e310aeedc4af75fd8e5d48cab31e4cc9ddef82a79dd16fc5d
+reviewed_state: READY_FOR_REVIEW; fingerprint matched before and after testing
+
+### Evidence
+
+- PID 24372 ShadowCore screen was read first; ClientBench PID 12384 was not used.
+- Mac R51 reported scnext Shadowsocks at roughly 1–3 MB/s with EOF/fail rows while VLESS/Trojan were healthy. Windows did not reproduce that Mac collapse in the production-shaped download; the candidate is a bounded batching/record-granularity repair, not proof that the Mac symptom is cured.
+- Real commands: corrected gate70 fmt exit 0; focused release SS suite 22 passed / 0 failed / 9 ignored exit 0; independent real-peer 8 MiB sing-box download exit 0, byte-exact and clean EOF at 258.1 MB/s.
+- Regression coverage includes whole-buffer write/read, deterministic 8 MiB pipe and poll_pipe byte/EOF counters, and finite-origin sing-box download.
+
+### Decision and limits
+
+The existing 16,383-byte record cap, salt/key direction, nonce order, short-write queue, and EOF ordering remain unchanged. Approve with limits. Rerun the Mac R51 harness before claiming the original Mac low-throughput/EOF symptom is fixed. PacketTunnel runtime and performance equivalence remain unverified. All future compile/test work uses the 70% affinity gate.
+
 ## R054 — QUIC Initial 线级 transport-parameter 解码闭合，批准但保留边界
 
 review_id: R054

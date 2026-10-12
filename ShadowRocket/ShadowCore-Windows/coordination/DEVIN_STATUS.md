@@ -1,4 +1,37 @@
 # Devin 交付状态
+
+## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
+
+### Verified correctness checkpoint — source 7ffbe102 (2026-10-12)
+
+- All 79 Markdown documents in the initial inventory were read; current assessment is `docs/PACKETTUNNEL_PARITY_AUDIT_2026-10-12.md`. Major PacketTunnel feature/performance gaps remain; this is not acceptance.
+- Full release regression: 1655 passed / 0 failed / 194 ignored, exit 0, 14 threads, 63.17s, BelowNormal and affinity <= 0x3FFF. Evidence: `full-native-overlapped-14.log/json`; source 7ffbe102b1678a0eee307c9bdb197a270111746557e950cfd9edd0afa77e4419.
+- Focused gates: I/O 14/0, SS 36/0/10, quota eviction 2/0, all exit 0 (`families-overlapped.log`). Production build exit 0, 4m18s (`build-overlapped.log`). Current exe 11,783,680 B, SHA e87e2c2c927ca02ed155614f83c2976d10ae70355537972e38c957831d881fef. A new unused TcpStream import warning remains to clean up after this measured checkpoint.
+- Windows waiting reads now use WSARecv OVERLAPPED; each facade lazily owns an event and shares the socket/timeout/cancellation state. Pending guard cancels and drains before returning borrowed storage, including timeout/unwind. Post-submit cancellation closes the kill-before-submit race. Inbound quota eviction uses the shared TcpCancel; both ordinary and overlapped receive probes show shutdown alone is insufficient. Raw/available-only reads stay nonblocking. Unix and write-side polling remain.
+- Earlier fixes retained: SS timely short reads, FIN/tag/truncation/error ordering, failed-tag scratch retirement, stack length decoding, deferred compaction, receive into Vec spare capacity, reduced lock scope; late/duplicate group-result accounting and Arc<Config> sharing; corrected B0 accounting/completion; DoQ/Brook fixture lifecycle.
+- New OVERLAPPED performance is UNMEASURED. Next run compares to the prior fully validated 207175ce checkpoint and measures idle CPU/memory/handles. Do not apply old performance results to this source. Prior 207175ce full matrix: 112/112 complete bulk samples, only two old-exe keepalive timeouts, runner exit 1; c8 download still -6.5% AES / -6.9% ChaCha against the original Windows baseline. None of these is a PacketTunnel runtime comparison.
+- Source and documentation are being saved as a local WIP checkpoint on main, per the user's latest instruction. Current-thread automation `shadowcore-windows` is ACTIVE every 5 minutes for scoped local commits only; preserve unrelated repository changes. Git push is outside that automation.
+- TLS fingerprint/REALITY/ECH, Tailscale data plane, full MITM/JavaScript, OpenConnect DTLS/provider-control, resolver lock, cross.sh path/Bash CRT flags, and original Apple runtime/performance evidence remain open. Goal remains active.
+
+### Historical intermediate checkpoints (not the current status)
+
+Current checkpoint (after v5 / before error-order family gate):
+- Focused native SS kill + late/duplicate group probe regressions PASS 2/0, exit 0 (0.11s), source 077c8cab.
+- Full serial on that source is INCOMPLETE: 301 completed passes, 1 Brook reset failure, 90 ignored, then hung at the SIP022 zero-first-length test. Owned PID 71024 was stopped after a thread snapshot; runner exit -1. Two test fixtures were configuring the bare socket before the new wrapper; now they set Stream mode after wrapping and have a timeout.
+- Current source 4e8b61c2caa3a998993bc0a054c8e69004f8494fa721695ee8ca26ca061c7f5a also defers read errors until authenticated bytes are returned, retires bad-tag scratch, shares immutable Config across probe threads, and makes the Brook test peer drain its unread input after FIN. SS/Brook/group/io_util/DoQ families are running in session 53434; these latest edits are not yet claimed green.
+- SC_RELAY_POLL=1 diagnostic on the existing v5 executable: 56/56 downloads and all before/after keepalives pass, exit 0. Most CPU-cycle delta disappears versus using two different blocking-read behaviors; c8 throughput still differs (-6.7% AES / -11.6% ChaCha). This is a driver diagnostic, not PacketTunnel parity.
+
+
+- Read the 79-document Markdown inventory (including historical artifact ledgers); current parity report: `docs/PACKETTUNNEL_PARITY_AUDIT_2026-10-12.md`. README W0/build-failed claim corrected. This is not overall acceptance.
+- Behavioral source: read-only PacketTunnel IDA/corpus. SS evidence `backendReadData:state:` 0x1001bd08c and decoder 0x100110978. No Mac Rust source used as the contract.
+- Fixed SS wait-after-short-response, per-record length allocation, repeated ciphertext compaction, FIN payload-tag consumption, SIP022 zero-first-length handling, sticky EOF and truncated-record EOF. Latest completed SS gate before the next cancellation change: 31 passed / 0 failed / 10 ignored, exit 0. 32-record/128-KiB steady read: 0 allocations / 0 ciphertext-tail compaction, not end-to-end zero-copy.
+- Fixed B0 normalization/completion/accounting: numerator covers warmup + 7 runs, so denominator is 1 GiB per cell; download validates bytes, upload waits for origin verification; cancellation socket clones released per run. 3 regression tests and 8 direct/SOCKS5 cells / 56 timed samples passed. Resource scope remains test-harness PID and is explicitly labelled.
+- Process-isolated before/after Windows SS benchmark: actual old exe times out on 2-second AES/ChaCha keepalive; fixed exe completes in millisecond range. v2 has 112/112 verified timed bulk rows. v3 and v4 each have 56/56 verified download rows; runner exit 1 is exactly the two old-exe latency failures. v4 c8 paired changes: AES -8.3%, ChaCha -17.6%; cycles/byte also worse. Download regression is OPEN, not a parity success. Raw logs and intermediate executables preserved.
+- Full serial suite remains 1634 passed / 7 failed / 194 ignored, exit 101 (DoH3 x2, group_test x3, inbound x2). Prior 14-thread run had a hang and was terminated with diagnostics. Isolation passes do not erase full-suite failures.
+- New deterministic scheduler/cancellation regressions are being compiled. PacketTunnel `closeWithReason:` 0x10005352c gates on flags & 0x80; current group tester decrements an already-expired slot a second time. Native SS still uses bare blocking TCP for cancellation.
+- v4 release: 11,772,928 bytes; SHA-256 8d65d2c4f3bae6eea2d9934cda22bdbcdb7e0295981b938c4326183f69f91804; import inspection exit 0, no libunwind.dll. Actual benchmark child affinity recorded per row (0xFFF or 0x3FFF), never above the 0x3FFF gate.
+- All new evidence in `core/artifacts/packet-tunnel-audit-2026-10-12`. TLS fingerprint/REALITY/ECH handshakes, Tailscale data plane, MITM/per-flow JavaScript, OpenConnect DTLS, provider-control operations, original Apple runtime/performance comparison and other report limits remain open.
+
 ## R085 — SS outbound batching repair (record-granularity divergence vs Legacy)
 
 Task: reproduce/repair the Mac R51 scnext-SS ~1-3 MB/s + EOF/fail regression
@@ -79,12 +112,12 @@ Honest limit: the Mac-specific failure was not reproduced on Windows — the
 fix is the evidenced Next-vs-Legacy divergence, not a proven cure for the
 Mac rows; flagged for re-run on the Mac harness.
 
-status: READY_FOR_REVIEW
-iteration: W4-001-R085
+status: WORKING
+iteration: PT-AUDIT-20261012
 feedback_seen: R085
-candidate_head: a5f8db975151e15636aee1d0a7a486290b35c74b
-candidate_fingerprint: 0eed41be6b4e521e310aeedc4af75fd8e5d48cab31e4cc9ddef82a79dd16fc5d
-updated_at: 2026-10-08
+candidate_head: UNSET
+candidate_fingerprint: UNSET
+updated_at: 2026-10-12
 
 
 ## R084 — 退役根 Go 原型 + 测试栈退避修复(release 全绿 @ b4e58611,threads=10)

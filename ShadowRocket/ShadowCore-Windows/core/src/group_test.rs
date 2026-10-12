@@ -120,7 +120,7 @@ fn probe(
 fn spawn_probe(
     i: usize,
     unique: &[(crate::backend::Server, Vec<String>)],
-    cfg: &Config,
+    cfg: &Arc<Config>,
     rules: &Arc<Rules>,
     url: &str,
     tx: &std::sync::mpsc::Sender<(usize, Option<TestResult>)>,
@@ -128,11 +128,81 @@ fn spawn_probe(
     let tx = tx.clone();
     let server = unique[i].0.clone();
     let url = url.to_string();
-    let cfg = cfg.clone();
+    // _doNextTesting (0x100166648) retains the selected server and shared
+    // settings. Do not deep-clone the immutable configuration per probe.
+    let cfg = Arc::clone(cfg);
     let rules = Arc::clone(rules);
     std::thread::spawn(move || {
         let _ = tx.send((i, probe(&cfg, &rules, &server, &url)));
     });
+}
+
+/// The rolling window shared by production and a scripted clock/event source.
+/// Keeping the scheduler independent of the network lets expiry and late
+/// callbacks be tested without relying on thread scheduling or wall time.
+fn collect_probes(
+    count: usize,
+    timeout: Duration,
+    mut launch: impl FnMut(usize),
+    mut receive: impl FnMut(
+        Duration,
+    )
+        -> Result<(usize, Option<TestResult>), std::sync::mpsc::RecvTimeoutError>,
+    mut clock: impl FnMut() -> Instant,
+) -> Vec<(usize, TestResult)> {
+    let parallel = parallel_count(count).max(1);
+    let mut spawned_at = vec![None; count];
+    let mut results = Vec::new();
+    let mut next = 0usize;
+    let mut active = 0usize;
+    while active < parallel && next < count {
+        launch(next);
+        spawned_at[next] = Some(clock());
+        next += 1;
+        active += 1;
+    }
+    while active > 0 {
+        // The binary arms one timer per stream (startTimer 0x100051ec4).
+        // Wake for a result or the nearest deadline, not every 10 ms while
+        // every probe is idle. Completed slots have no live deadline.
+        let now = clock();
+        let wait = spawned_at
+            .iter()
+            .flatten()
+            .map(|at| timeout.saturating_sub(now.duration_since(*at)))
+            .min()
+            .unwrap_or(Duration::ZERO);
+        match receive(wait) {
+            Ok((i, result)) => {
+                // closeWithReason: (0x10005352c) gates on flags & 0x80:
+                // timeout and completion close a stream only once. A late
+                // detached probe must neither spend a replacement's slot
+                // nor publish a result after its own timeout was handled.
+                if spawned_at[i].take().is_some() {
+                    active -= 1;
+                    if let Some(result) = result {
+                        results.push((i, result));
+                    }
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        let now = clock();
+        for at in spawned_at.iter_mut() {
+            if at.is_some_and(|t| now.duration_since(t) >= timeout) {
+                *at = None;
+                active -= 1;
+            }
+        }
+        while active < parallel && next < count {
+            launch(next);
+            spawned_at[next] = Some(clock());
+            next += 1;
+            active += 1;
+        }
+    }
+    results
 }
 
 /// One tester round: `_startTestStream` (resolve items → servers, the
@@ -142,7 +212,7 @@ fn spawn_probe(
 /// completion or expiry frees a slot that refills immediately — the
 /// binary's `testStreamDidDisconnect:` → `_doNextTesting` chain, not a
 /// batch barrier.
-fn run_round(rules: &Arc<Rules>, cfg: &Config, group_name: &str) {
+fn run_round(rules: &Arc<Rules>, cfg: &Arc<Config>, group_name: &str) {
     let Some(group) = rules.policy_groups.get(group_name).cloned() else {
         return;
     };
@@ -206,7 +276,6 @@ fn run_round(rules: &Arc<Rules>, cfg: &Config, group_name: &str) {
 
     // `servers` dedupe by uuid — one stream per server, results fan out to
     // every item that resolved to it (`itemsForServer:`).
-    let mut results: Vec<(Vec<String>, TestResult)> = Vec::new();
     let mut seen: HashMap<String, Vec<String>> = HashMap::new();
     for (item, server) in &servers {
         let key = if server.uuid.is_empty() {
@@ -234,46 +303,14 @@ fn run_round(rules: &Arc<Rules>, cfg: &Config, group_name: &str) {
     // `servers.count + streams.count`) streams, refill on every
     // disconnect. `startTimer` gives each stream its own `timeout`
     // deadline — an overrun disconnects and refills the same way.
-    let parallel = parallel_count(unique.len()).max(1);
     let (tx, rx) = channel::<(usize, Option<TestResult>)>();
-    let mut spawned_at: Vec<Option<Instant>> = vec![None; unique.len()];
-    let mut next = 0usize;
-    let mut active = 0usize;
-    while active < parallel && next < unique.len() {
-        spawn_probe(next, &unique, cfg, rules, &url, &tx);
-        spawned_at[next] = Some(Instant::now());
-        next += 1;
-        active += 1;
-    }
-    while active > 0 {
-        match rx.recv_timeout(Duration::from_millis(10)) {
-            Ok((i, result)) => {
-                spawned_at[i] = None;
-                active -= 1;
-                if let Some(result) = result {
-                    results.push((unique[i].1.clone(), result));
-                }
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-        // The per-stream timer fired: past-deadline probes disconnect
-        // and their slots refill. Detached threads keep their dial/read
-        // and end on the OS-level timeout; a late send is discarded.
-        let now = Instant::now();
-        for at in spawned_at.iter_mut() {
-            if at.is_some_and(|t| now.duration_since(t) >= timeout) {
-                *at = None;
-                active -= 1;
-            }
-        }
-        while active < parallel && next < unique.len() {
-            spawn_probe(next, &unique, cfg, rules, &url, &tx);
-            spawned_at[next] = Some(Instant::now());
-            next += 1;
-            active += 1;
-        }
-    }
+    let results = collect_probes(
+        unique.len(),
+        timeout,
+        |i| spawn_probe(i, &unique, cfg, rules, &url, &tx),
+        |wait| rx.recv_timeout(wait),
+        Instant::now,
+    );
 
     // `_handleTestStreamDisconnect:` — a success lands under the item names
     // that resolved to it plus the server's `uuid`/uppercased `title`.
@@ -282,8 +319,9 @@ fn run_round(rules: &Arc<Rules>, cfg: &Config, group_name: &str) {
         let tester = testers
             .entry(group_name.to_string())
             .or_insert_with(|| GroupTester::new(&group));
-        for (items, result) in results {
-            for key in items
+        for (i, result) in results {
+            for key in unique[i]
+                .1
                 .iter()
                 .cloned()
                 .chain(result.uuid.clone())
@@ -313,6 +351,42 @@ pub fn spawn(rules: Arc<Rules>, cfg: Arc<Config>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Five slots expire, replacements are launched, then an expired
+    /// callback and a duplicate completion arrive while another slot is
+    /// live. Neither may publish a result or consume that live slot.
+    #[test]
+    fn audit_expired_and_duplicate_probes_do_not_finish_live_slots() {
+        let start = Instant::now();
+        let now = std::cell::Cell::new(start);
+        let mut events = std::collections::VecDeque::from([
+            (100, None),
+            (101, Some(0)),
+            (102, Some(5)),
+            (103, Some(5)),
+            (104, Some(6)),
+        ]);
+        let mut launched = Vec::new();
+        let results = collect_probes(
+            7,
+            Duration::from_millis(100),
+            |i| launched.push(i),
+            |_| {
+                let (ms, done) = events.pop_front().expect("unexpected extra wait");
+                now.set(start + Duration::from_millis(ms));
+                done.map(|i| (i, Some(TestResult::new(0.01, 0.02))))
+                    .ok_or(std::sync::mpsc::RecvTimeoutError::Timeout)
+            },
+            || now.get(),
+        );
+        assert_eq!(launched, (0..7).collect::<Vec<_>>());
+        assert_eq!(
+            results.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            [5, 6],
+            "only the replacements succeeded; both must finish exactly once"
+        );
+        assert!(events.is_empty(), "a live probe was abandoned");
+    }
 
     /// A stub probe target: answers every connect with a `204` HEAD
     /// response — the `llhttp` success window's mid-point.
@@ -358,7 +432,7 @@ mod tests {
             ))
             .unwrap(),
         );
-        run_round(&rules, &cfg, "ut");
+        run_round(&rules, &Arc::new(cfg), "ut");
         let testers = rules.testers.lock().unwrap();
         let tester = &testers["ut"];
         assert_eq!(
@@ -396,7 +470,7 @@ mod tests {
             ))
             .unwrap(),
         );
-        run_round(&rules, &cfg, "fb");
+        run_round(&rules, &Arc::new(cfg), "fb");
         let testers = rules.testers.lock().unwrap();
         let tester = &testers["fb"];
         assert_eq!(tester.items, ["LIVE-NODE"]);
@@ -423,7 +497,7 @@ mod tests {
             ))
             .unwrap(),
         );
-        run_round(&rules, &cfg, "ut");
+        run_round(&rules, &Arc::new(cfg), "ut");
         let testers = rules.testers.lock().unwrap();
         assert_eq!(
             testers["ut"].times.len(),

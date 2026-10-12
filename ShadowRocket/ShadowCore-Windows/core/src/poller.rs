@@ -1,4 +1,4 @@
-//! Native readiness, with the socket width and event bits chosen by the OS.
+//! Native socket I/O and readiness, with the socket width and event bits chosen by the OS.
 //! A Windows SOCKET is pointer-sized; treating it as a Unix fd truncates it.
 
 use std::io;
@@ -47,6 +47,66 @@ pub fn socket(s: &impl std::os::fd::AsRawFd) -> Socket {
 #[cfg(windows)]
 pub fn socket(s: &impl std::os::windows::io::AsRawSocket) -> Socket {
     s.as_raw_socket() as Socket
+}
+
+/// Receive into uninitialized storage. Only the returned prefix is initialized;
+/// no `&mut [u8]` is formed over the spare region. This is the stable-toolchain
+/// equivalent of TCP's still-unstable `Read::read_buf` primitive.
+pub(crate) fn recv_tcp_uninit(
+    fd: Socket,
+    out: &mut [std::mem::MaybeUninit<u8>],
+) -> io::Result<usize> {
+    if out.is_empty() {
+        return Ok(0);
+    }
+    #[cfg(windows)]
+    let n = unsafe {
+        // recv writes at most `len` bytes and reports exactly that initialized
+        // prefix. The exclusive spare slice remains alive throughout the call.
+        windows_sys::Win32::Networking::WinSock::recv(
+            fd,
+            out.as_mut_ptr().cast(),
+            out.len().min(i32::MAX as usize) as i32,
+            0,
+        )
+    } as isize;
+    #[cfg(unix)]
+    let n = unsafe { libc::recv(fd, out.as_mut_ptr().cast(), out.len(), 0) };
+    if n >= 0 {
+        Ok(n as usize)
+    } else {
+        #[cfg(windows)]
+        let error = io::Error::from_raw_os_error(unsafe {
+            windows_sys::Win32::Networking::WinSock::WSAGetLastError()
+        });
+        #[cfg(unix)]
+        let error = io::Error::last_os_error();
+        Err(error)
+    }
+}
+
+/// Bytes already queued on a TCP socket, without waiting for a future packet.
+/// A framing reader must own the read direction while using this hint before
+/// a blocking recv; another concurrent reader could otherwise consume them.
+#[cfg(all(windows, test))]
+pub fn queued_tcp_bytes(fd: Socket) -> io::Result<usize> {
+    use windows_sys::Win32::Networking::WinSock::{ioctlsocket, WSAGetLastError, FIONREAD};
+    let mut bytes = 0u32;
+    if unsafe { ioctlsocket(fd, FIONREAD, &mut bytes) } == 0 {
+        Ok(bytes as usize)
+    } else {
+        Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }))
+    }
+}
+
+#[cfg(all(unix, test))]
+pub fn queued_tcp_bytes(fd: Socket) -> io::Result<usize> {
+    let mut bytes: libc::c_int = 0;
+    if unsafe { libc::ioctl(fd, libc::FIONREAD as libc::Ioctl, &mut bytes) } == 0 {
+        Ok(bytes.max(0) as usize)
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Windows turns an ICMP port-unreachable against an earlier send into a

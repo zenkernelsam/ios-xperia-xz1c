@@ -5,9 +5,12 @@
 //! or source origin, the real `serve` accept loop, `Mode::Socks5`, the
 //! `Direct` backend — so every byte crosses handshake → consult → relay
 //! threads exactly once. Reported cells: direction × concurrency, warm-
-//! up then >=3 timed runs, raw values plus median. CPU comes from
+//! up then seven timed runs, raw values plus median. CPU comes from
 //! GetProcessTimes, memory/handles from K32GetProcessMemoryInfo and
-//! GetProcessHandleCount. Nothing here is a benchmark *result* — it is
+//! GetProcessHandleCount for this entire test process, including the client
+//! and origin. These are harness costs, not isolated engine/competitor costs.
+//! The resource window includes warmup, and its byte denominator must too.
+//! Nothing here is a benchmark *result* — it is
 //! the instrument; numbers land in artifacts/w4-b0/ when run.
 
 #[cfg(test)]
@@ -82,7 +85,8 @@ mod tests {
         }
     }
 
-    /// A discard origin: accepts, reads to EOF, reports bytes seen.
+    /// A length-delimited sink: verifies the payload and acknowledges the
+    /// bytes received. Successful socket writes alone do not prove delivery.
     fn sink_origin() -> (std::net::SocketAddr, Arc<std::sync::Mutex<u64>>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
@@ -93,21 +97,31 @@ mod tests {
                 let n3 = Arc::clone(&n2);
                 thread::spawn(move || {
                     let mut s = s;
+                    s.set_read_timeout(Some(SOCK_OP_TIMEOUT)).unwrap();
+                    s.set_write_timeout(Some(SOCK_OP_TIMEOUT)).unwrap();
+                    let mut size = [0u8; 8];
+                    s.read_exact(&mut size).expect("upload size");
+                    let total = u64::from_be_bytes(size);
+                    assert!(total <= TOTAL as u64, "upload exceeds the cell budget");
                     let mut b = vec![0u8; CHUNK];
-                    while let Ok(r) = s.read(&mut b) {
-                        if r == 0 {
-                            break;
-                        }
-                        *n3.lock().unwrap() += r as u64;
+                    let mut left = total;
+                    while left > 0 {
+                        let room = (left as usize).min(b.len());
+                        let r = s.read(&mut b[..room]).expect("upload body");
+                        assert!(r > 0, "upload truncated with {left} bytes missing");
+                        assert!(b[..r].iter().all(|&x| x == 0xA5), "upload corruption");
+                        left -= r as u64;
                     }
+                    *n3.lock().unwrap() += total;
+                    s.write_all(&size).expect("acknowledge verified upload");
+                    s.shutdown(std::net::Shutdown::Write).unwrap();
                 });
             }
         });
         (addr, n)
     }
 
-    /// A source origin: accepts, writes `bytes` then keeps the socket
-    /// open briefly so the client's tail isn't RST before it is read.
+    /// A source origin: writes the complete body, then FIN follows the data.
     fn source_origin(bytes: usize) -> std::net::SocketAddr {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
@@ -124,7 +138,7 @@ mod tests {
                         }
                         left -= w;
                     }
-                    thread::sleep(Duration::from_millis(400));
+                    let _ = s.shutdown(std::net::Shutdown::Write);
                 });
             }
         });
@@ -376,6 +390,13 @@ mod tests {
         fn stopped(&self) -> bool {
             self.stop.load(std::sync::atomic::Ordering::Acquire)
         }
+        /// Release each run's cancellation handles. Keeping all eight runs'
+        /// cloned sockets alive inflated handles/RSS and delayed flow EOF.
+        fn finish_run(&self) {
+            for s in self.socks.lock().unwrap().drain(..) {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+        }
     }
 
     /// Any blocking client op parks at most this long — the wedge bound
@@ -410,6 +431,7 @@ mod tests {
                 // the socket before its handshake — dial/handshake are
                 // inside the cancel boundary, not before it.
                 let (mut s, _) = connect(&cancel, proxy, sink);
+                s.write_all(&(total as u64).to_be_bytes()).unwrap();
                 let b = vec![0xA5u8; CHUNK];
                 let mut left = total;
                 while left > 0 && !cancel.stopped() {
@@ -422,6 +444,14 @@ mod tests {
                         }
                         Err(e) => panic!("client upload: {e}"),
                     }
+                }
+                if !cancel.stopped() {
+                    assert_eq!(left, 0, "upload did not finish");
+                    let mut ack = [0u8; 8];
+                    s.read_exact(&mut ack)
+                        .expect("origin upload acknowledgement");
+                    assert_eq!(u64::from_be_bytes(ack), total as u64, "origin byte count");
+                    let _ = s.shutdown(std::net::Shutdown::Both);
                 }
             }));
         }
@@ -458,20 +488,30 @@ mod tests {
                 let (mut s, _) = connect(&cancel, proxy, source);
                 let mut b = vec![0u8; CHUNK];
                 let f0 = Instant::now();
-                let n = match s.read(&mut b) {
+                let room = total.min(b.len());
+                let n = match s.read(&mut b[..room]) {
                     Ok(n) => n,
                     Err(_e) if cancel.stopped() => return,
                     Err(e) => panic!("client download: {e}"),
                 };
+                assert!(b[..n].iter().all(|&x| x == 0x5A), "download corruption");
                 let ttfb = f0.elapsed().as_secs_f64() * 1000.0;
-                let mut left = total.saturating_sub(n);
+                let mut left = total - n;
                 while left > 0 && !cancel.stopped() {
-                    match s.read(&mut b) {
+                    let room = left.min(b.len());
+                    match s.read(&mut b[..room]) {
                         Ok(0) => break,
-                        Ok(r) => left -= r,
+                        Ok(r) => {
+                            assert!(b[..r].iter().all(|&x| x == 0x5A), "download corruption");
+                            left -= r;
+                        }
                         Err(_e) if cancel.stopped() => break,
                         Err(e) => panic!("client download: {e}"),
                     }
+                }
+                if !cancel.stopped() {
+                    assert_eq!(left, 0, "download truncated");
+                    let _ = s.shutdown(std::net::Shutdown::Both);
                 }
                 ttfbs.lock().unwrap().push((ttfb, t_in.elapsed()));
             }));
@@ -686,6 +726,9 @@ mod tests {
     struct CellOut {
         rates: Vec<f64>,
         ttfbs: Vec<f64>,
+        /// Verified application bytes across the same window as proc_stats:
+        /// warmup plus timed runs, not one nominal TOTAL-sized run.
+        resource_bytes: u64,
     }
 
     /// The timed half of a cell: warm-up discarded, `TIMED_RUNS` recorded.
@@ -705,6 +748,7 @@ mod tests {
         let mut out = CellOut {
             rates: Vec::new(),
             ttfbs: Vec::new(),
+            resource_bytes: 0,
         };
         for run in 0..=TIMED_RUNS {
             if cancel.stopped() {
@@ -716,6 +760,11 @@ mod tests {
             } else {
                 download_run(proxy, origin, conc, per_client, connect, cancel)
             };
+            cancel.finish_run();
+            if cancel.stopped() {
+                break;
+            }
+            out.resource_bytes += conc as u64 * per_client as u64;
             if run > 0 {
                 out.rates.push(mbps);
                 out.ttfbs.push(ttfb);
@@ -734,7 +783,7 @@ mod tests {
     /// every row carries `stamp` for cross-file joins.
     const CSV_COLS: &str = "kind,cell,run,dir,concurrency,connections,mbps,ttfb_ms,\
 median_mbps,p95_mbps,cpu_s,cpu_s_per_gib,gib,rss_steady_kib,peak_ws_kib,handles,\
-handles_delta,worker_exit,cleanup,status,reason,head,fingerprint,suite,stamp";
+handles_delta,worker_exit,cleanup,status,reason,head,fingerprint,suite,stamp,resource_scope";
 
     fn csv_path() -> std::path::PathBuf {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/w4-b0");
@@ -760,6 +809,7 @@ handles_delta,worker_exit,cleanup,status,reason,head,fingerprint,suite,stamp";
                 line.push(',');
                 line.push_str(&v.replace(',', ";"));
             }
+            line.push_str(",test_process_including_client_origin_and_warmup");
             let _ = writeln!(file, "{line}");
         }
     }
@@ -803,7 +853,6 @@ handles_delta,worker_exit,cleanup,status,reason,head,fingerprint,suite,stamp";
         let worker = thread::spawn(move || {
             let _ = tx.send(cell_body(up, proxy, origin, conc, per_client, connect, &c2));
         });
-        let gib = TOTAL as f64 / (1u64 << 30) as f64;
         let (status, out) = match rx.recv_timeout(CELL_DEADLINE) {
             Ok(out) => ("ok", Some(out)),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => ("cell-error", None),
@@ -836,6 +885,8 @@ handles_delta,worker_exit,cleanup,status,reason,head,fingerprint,suite,stamp";
         let cpu_s = (st1.cpu_ms - st0.cpu_ms) / 1000.0;
         match out {
             Some(out) => {
+                let gib = out.resource_bytes as f64 / (1u64 << 30) as f64;
+                assert!(gib > 0.0, "no verified bytes in the resource window");
                 for (i, (m, t)) in out.rates.iter().zip(out.ttfbs.iter()).enumerate() {
                     jlog(serde_json::json!({
                         "cell": label, "run": i + 1, "mbps": m,
@@ -882,6 +933,8 @@ handles_delta,worker_exit,cleanup,status,reason,head,fingerprint,suite,stamp";
                     "concurrency": conc, "connections": conc,
                     "cpu_s": cpu_s, "gib": gib,
                     "cpu_s_per_gib": cpu_s / gib,
+                    "resource_bytes": out.resource_bytes,
+                    "resource_scope": "test_process_including_client_origin_and_warmup",
                     "ws_kib": st1.ws_kib, "rss_steady_kib": st1.ws_kib,
                     "peak_ws_kib": st1.peak_ws_kib,
                     "handles_delta": st1.handles as i64 - st0.handles as i64,
@@ -1050,6 +1103,8 @@ handles_delta,worker_exit,cleanup,status,reason,head,fingerprint,suite,stamp";
             "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
             "cpus": thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
             "total_bytes_per_dir": TOTAL, "timed_runs": TIMED_RUNS,
+            "warmup_runs": 1,
+            "resource_scope": "test_process_including_client_origin_and_warmup",
             "cell_deadline_s": CELL_DEADLINE.as_secs(),
         }));
         csv_row(
@@ -1287,6 +1342,86 @@ handles_delta,worker_exit,cleanup,status,reason,head,fingerprint,suite,stamp";
         let s = TcpStream::connect_timeout(&origin, CONNECT_TIMEOUT).unwrap();
         cancel.watch(&s);
         (s, t.elapsed())
+    }
+
+    #[test]
+    fn b0_resource_window_counts_every_peer_verified_run() {
+        const CONC: usize = 2;
+        const BYTES: usize = 4096;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = thread::spawn(move || {
+            let mut received = 0u64;
+            for _ in 0..(TIMED_RUNS + 1) * CONC {
+                let (mut s, _) = listener.accept().unwrap();
+                s.set_read_timeout(Some(SOCK_OP_TIMEOUT)).unwrap();
+                let mut size = [0; 8];
+                s.read_exact(&mut size).unwrap();
+                assert_eq!(u64::from_be_bytes(size), BYTES as u64);
+                let mut data = [0; BYTES];
+                s.read_exact(&mut data).unwrap();
+                assert!(data.iter().all(|&x| x == 0xA5));
+                received += data.len() as u64;
+                s.write_all(&size).unwrap();
+            }
+            received
+        });
+        let cancel = Cancel::new();
+        let out = cell_body(true, addr, addr, CONC, BYTES, direct_connect, &cancel);
+        let received = peer.join().unwrap();
+        assert_eq!(received, 65_536, "eight runs, two clients, 4096 bytes each");
+        assert_eq!(
+            out.resource_bytes, received,
+            "CPU denominator matches the peer"
+        );
+        assert_eq!(out.rates.len(), 7, "warmup stays out of timed rate samples");
+        assert!(
+            cancel.socks.lock().unwrap().is_empty(),
+            "no retained run sockets"
+        );
+    }
+
+    #[test]
+    fn b0_download_rejects_short_or_corrupted_payloads() {
+        for (size, value) in [(16, 0x5A), (32, 0x00)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let peer = thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                s.write_all(&vec![value; size]).unwrap();
+            });
+            let cancel = Cancel::new();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                download_run(addr, addr, 1, 32, direct_connect, &cancel)
+            }));
+            peer.join().unwrap();
+            cancel.finish_run();
+            assert!(result.is_err(), "an invalid body must never produce a rate");
+        }
+    }
+
+    #[test]
+    fn b0_upload_requires_the_origins_byte_acknowledgement() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(SOCK_OP_TIMEOUT)).unwrap();
+            let mut size = [0; 8];
+            s.read_exact(&mut size).unwrap();
+            assert_eq!(u64::from_be_bytes(size), 19);
+            let mut data = [0; 19];
+            s.read_exact(&mut data).unwrap();
+            assert!(data.iter().all(|&x| x == 0xA5));
+            s.write_all(&0u64.to_be_bytes()).unwrap();
+        });
+        let cancel = Cancel::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            upload_run(addr, addr, 1, 19, direct_connect, &cancel)
+        }));
+        peer.join().unwrap();
+        cancel.finish_run();
+        assert!(result.is_err(), "socket enqueue is not origin delivery");
     }
 
     /// sing-box node arm — returns (proxy_addr, child) when the peer exe
