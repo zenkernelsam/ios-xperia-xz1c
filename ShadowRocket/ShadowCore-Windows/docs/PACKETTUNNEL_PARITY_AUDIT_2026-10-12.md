@@ -125,7 +125,11 @@ DNS debug **155/0/7，exit0**；控制通道 **12/0，exit0**。新回归包括 
 
 中间 `6a222c6e` 曾让定向测试通过，却额外自动重发了旧查询，已纠正。其 [反例](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-udp-control-replay-negative-v2/result.json) 因186ms内重放旧请求而exit1；中间exe与初始测试均保留，不作为原版行为验收。当前 `8552d054` 注册全部关联的就绪来源、传播控制EOF，在复用前检查已到达的关闭事件，并把重新连接留到后续查询。原生待答查询保留查询时钟；兼容/加密驱动的完整时序仍待转换。
 
-SOCKS UDP入站与TUN都接收这些事件，终止的关联会移除；入站复用等待数组和回复缓冲，按范围映射事件，无需每次克隆全部目的地址，也不再复制每个入站UDP载荷。稳定大小的缓冲与事件注册回归保持零分配，数据事件不读取控制流。当前定向SOCKS13/0/3、DNS170/0/7均exit0，前后源码稳定；生产after、完整release和交叉构建尚未完成，因此上面的已验证版本仍是 `7523c1c2`。
+SOCKS UDP入站与TUN都接收这些事件，终止的关联会移除；入站复用等待数组和回复缓冲，按范围映射事件，无需每次克隆全部目的地址，也不再复制每个入站UDP载荷。稳定大小的缓冲与事件注册回归保持零分配，数据事件不读取控制流。当前定向SOCKS13/0/3、DNS170/0/7均exit0，前后源码稳定；生产构建exit0，7分13秒，11.39MiB、SHA `8799df4f…`，导入检查exit0且无libunwind.dll。
+
+[生产DNS复测](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-udp-control-after-v2/result.json) 2/2、exit0：被丢弃的请求6.541s结束，无自动重放；下一次新查询另建关联，约8.04ms完成。空闲池复用场景约7.94ms完成，没有数据发到失效端点。[生产入站UDP复测](../core/artifacts/packet-tunnel-audit-2026-10-12/socks-udp-control-after-v1/result.json) exit0：空闲时即观察到控制FIN，新请求约4.08ms经第二条关联返回，5个载荷均逐字节相符。3秒空闲CPU时间/周期增量0，进程线程3、私有内存约3.43MiB。完整release和交叉构建仍在后续验证，当前完整检查点仍是 `7523c1c2`；不把这些本地样本当成原版吞吐比较。
+
+同版 [七项既有生产回归](../core/artifacts/packet-tunnel-audit-2026-10-12/udp-control-runtime-remaining.json) 均exit0、源码未变：代理策略7/7、原生扇出6/6（7.63–32.01ms），静默UDP保持0/2.010/5.025s发送及6.545s结束，没有TCP；备用池3.507s并入后主路仍能获胜。缓存命中8.18ms，TCP代理引导IP/localhost均通过，实际62秒过期后5.97ms先返回旧地址，再更新，恰好2次DNS请求、TCP流均清理。完整release测试程序正在构建。
 
 ## 查询级重试时钟
 
