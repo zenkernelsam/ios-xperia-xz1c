@@ -2,13 +2,16 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
-### User-requested focused closeout — ed064e06 (production build running)
+### User-requested focused closeout and equal protocol coverage — ed064e06
 
 - User narrowed the audit to protocol stability, performance, memory, locks and copies, and requested a handoff for other work. Do not continue broad feature/portability sweeps or automatic goal work after this closeout. The existing five-minute heartbeat now only checkpoints local Git changes.
 - Final source ed064e068268ff7b2f322fc670352eba1d6764cf0c35707d62f00d51fe8a527b: gated debug build exit 0, 24.19s; seven focused suites total 374 passed / 0 failed / 22 ignored, every exit 0 and source stable (`final-focus-*-v3.json`). Poller 12/0, DNS 170/0/7, SOCKS 13/0/3, SS 38/0/10, UDP entry 39/0, I/O 15/0, inbound 87/0/2.
 - DeviceWait now fills socket readiness after a combined wait, allowing UDP control callbacks to observe the wake in that pass. Deterministic regression covers post-probe data, FIN and simultaneous device/socket readiness. The first simultaneous fixture wrongly equated send acceptance with arrival; a real readability barrier fixes it. Keep `final-focus-poller-v1` failure and the v2 test-type compile error; v3 is verified.
 - The last full release attempt (60964550) was 1697/1/194, exit 101, 70.44s. Its remaining DNS fixture read the observation list before joining the bounded receiver. The join now precedes the unchanged three-query assertion, and the focused DNS suite passes. Do not describe the final focused result as a complete release-suite pass. The v3 full/cross/production pipeline stopped on that failure; no cross/production-v3 result exists from that pipeline.
-- One final production build is running (`build-final-focus-production-v3.log`), followed only by two local lifecycle probes and final metadata/commit. Full release and non-Windows matrices are deferred under the revised scope. See `docs/FOCUSED_AUDIT_HANDOFF_2026-10-12.md` and `closeout.json`.
+- Final production build exit 0, 4m54s; 11,942,400 B / 11.39 MiB, SHA 82c84abf991af7c0a2a29150172b591d472f3c3dc734409f1d76cd0bf0954233, imports exit 0/no libunwind.dll. Final DNS control probe 2/2 exit 0 (clock 6.512s, new lookup 6.25/8.13ms); inbound control probe exit 0 (new packet 4.97ms, 3s CPU/cycles 0, private 3,584,000 B). No owned build/test cell remains running.
+- User then required fair performance coverage for every protocol. Same-exe screening now covers 11 successful configurations/44 cells/132 timed samples (16MiB, warmup+3, U/D,c1/c8): Hysteria2, VLESS, VMess AEAD, TUICv5, Trojan/TLS, Snellv3, SS AES/ChaCha, SOCKS5, HTTP and direct control. AnyTLS default and forced-poll keepalive both fail EOF after the peer connects the origin; no throughput is claimed. See `protocol-performance-coverage.json` and `docs/PROTOCOL_PERFORMANCE_MATRIX_2026-10-12.md`.
+- Initial screening v1 had fixture mismatches: omitted VMess alterId=0 selected legacy; JSON allowInsecure was misspelled. Those logs remain, and are not core performance failures. Corrected main v2 is 10/0; supplementary Snell/AnyTLS is 1/1, with AnyTLS forced-poll reproduction also failing. Hy2 up/c8 CPU106s/GiB and TUIC ~8MiB/s become priority investigations; these are local screening values, not PacketTunnel deltas.
+- Every registry type now has an explicit performance status; unmeasured modes and original-runtime parity remain unverified. Full release and non-Windows matrices are deferred under the requested closeout scope. User scope decision requested: deliver/pause vs continue core repairs; do not treat the default suggestion as consent.
 
 ### Historical fixture candidate — 60964550 (full release 1697/1; pipeline stopped)
 

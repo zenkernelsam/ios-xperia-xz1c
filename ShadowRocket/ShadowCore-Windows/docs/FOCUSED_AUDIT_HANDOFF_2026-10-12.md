@@ -6,6 +6,8 @@
 
 最终源码、产物哈希、验证结果与未通过项统一记录在 [本轮收尾索引](../core/artifacts/packet-tunnel-audit-2026-10-12/closeout.json)。历史测量及详细证据见 [完整审计报告](PACKETTUNNEL_PARITY_AUDIT_2026-10-12.md)。
 
+用户随后明确要求所有协议公平覆盖，不能以SS代表其他协议。因此新增 [全协议性能覆盖矩阵](PROTOCOL_PERFORMANCE_MATRIX_2026-10-12.md)：同一exe、相同负载已完成11配置/44格/132个计时样本；AnyTLS保活失败单独列出。30个注册类型及Tailscale特殊路径全部有状态行，未测项一律不算通过。
+
 ## 本轮有证据支持的改进
 
 | 范围 | 改动与实测 | 结论边界 |
@@ -28,11 +30,14 @@
 
 ## 后续优先处理的核心项
 
-1. **SS c8吞吐回退。** 这是相对最初Windows exe的回退，不是PacketTunnel对照。复用 `.tools/bench_packet_tunnel_audit.py`，同对端、同driver、上传/下载、c1/c8、预热及7轮，记录engine PID的CPU/GiB、周期、内存、完整字节与EOF。新脚本校验生产exe哈希和源码身份，默认读取 `release-current.json`；禁止套用陈旧身份文件。
-2. **冷DNS并发与代理握手。** `SharedResolver` 的未缓存查询仍经核心Mutex；把查询状态、socket所有权、超时和取消统一到事件调度。保持缓存共享，不复制完整配置/结果表，不按请求增加线程。保留现有发送顺序、无代理重放和备用池时钟契约。
-3. **Windows共享转发线程。** 当前仍随连接数增线程。启用现有 `RelayPool` 前，必须修复 `MarkDone` 提前完成和异步错误反馈的所有权；还要处理Unix专用唤醒、退出与join。不要仅去掉cfg就启用。见 [调度器具体证据和前置条件](../core/artifacts/packet-tunnel-audit-2026-10-12/windows-relay-next-contract.json)。
-4. **转发暂存复制。** `io_util::step` 当前每次读取先复制进 `Half.pending`。可尝试目的端能直接接收时直接写，仅保留背压尾部；共享worker可共用scratch。必须保留短写、顺序、半关闭、认证失败和取消回归，并用相同driver做A/B。
-5. **代理与DNS池动态生命周期。** 原版UUID按地址生成；主、direct、fallback集合会复用已存在的socket。不要凭直觉增加“每路由一份池”。健康组切换、配置generation/sentinel、TLS/QUIC/DNSCrypt混合计划的异步化仍待处理。
+1. **AnyTLS稳定性（P0）。** sing-box已接受认证并连接本机源站，但默认与强制poll都在保活读取时EOF。先确认数据帧/关闭/复用，不把未测吞吐写为0或通过。复现命令与日志见协议矩阵。
+2. **Hysteria 2与TUIC性能（P1）。** 新同口径初筛中Hy2上传CPU约106秒/GiB，下载约7；TUIC约8MiB/s且CPU低。分别剖析发送pump/流控，以及等待/拥塞/对端限制，不能先入为主认定都是锁的问题。
+3. **全协议公平补齐（P1）。** 当前VLESS、VMess等仅覆盖注明的基础变体；AnyTLS、WireGuard、SSR、HTTP2/3等不得因SS通过而视为通过。按矩阵同一验收标准补长连接、UDP、分配/复制/锁等待及同协议原版对照。
+4. **SS c8吞吐回退。** 保留相对最初Windows exe的回退调查，作为核心项之一，不再独占性能审核。使用同对端、同driver、上传/下载、c1/c8、预热及7轮；生产exe哈希和源码必须匹配。
+5. **冷DNS并发与代理握手。** 未缓存查询仍经核心Mutex，首次代理握手同步。统一查询状态、socket所有权、超时和取消，保持缓存共享、发送顺序及查询时钟，不按请求增加线程。
+6. **Windows共享转发线程。** 当前仍随连接数增线程。启用 `RelayPool` 前必须修复 `MarkDone` 提前完成、异步错误反馈、Unix唤醒和退出/join；不能仅去掉cfg。见 [调度器前置条件](../core/artifacts/packet-tunnel-audit-2026-10-12/windows-relay-next-contract.json)。
+7. **转发暂存复制。** `io_util::step` 先复制每次读取到 `Half.pending`。可尝试直接写入、只保留背压尾部；须保留顺序、短写、半关闭、认证失败/取消回归并做相同driver A/B。
+8. **DNS动态池生命周期。** 原版UUID按地址生成，不凭直觉增加每路由池；健康组切换、generation/sentinel及加密DNS异步化仍待处理。
 
 ## 移交的其他范围
 
