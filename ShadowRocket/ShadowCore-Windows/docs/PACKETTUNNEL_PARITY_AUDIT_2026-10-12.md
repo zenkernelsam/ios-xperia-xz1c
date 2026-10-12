@@ -1,6 +1,6 @@
 # ShadowCore-Windows 与 PacketTunnel 对齐审计
 
-日期：2026-10-12。当前完整回归源码 `48c68f53`；**完整复刻与原版性能等价仍未达成**。
+日期：2026-10-12。当前完整回归源码 `7523c1c2`；**完整复刻与原版性能等价仍未达成**。
 
 当前完整 release 回归：1685 通过、0 失败、194 忽略。`48c68f53` 已接入原生查询的统一重试时钟和备用池并入，生产构建、实际时序、缓存回归和五目标 dev 交叉构建均已验证；目标平台实机运行仍未验证。上一验证检查点 `8b187d4b` 的六场景进程复测、缓存回归和五个 dev 交叉构建均通过；非 Windows 实机运行仍未验证。不同未缓存查询、加密/混合 DNS 及其它功能缺口继续保留，不把这些进展当成全项目验收。
 
@@ -42,7 +42,9 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 
 ## 测试结果
 
-最新 `48c68f53`：**1685 通过、0 失败、194 忽略，exit0**，14线程、99.39秒，前后源码不变。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-query-clock-v1-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-query-clock-v1-14.json)。新增查询时钟、部分结果、主/备用池交叠和未转换 TLS 备用池的主路并发回归。首轮 DNS debug160/2/7（exit101）保留；两项唤醒窗口测试改为实际扣住 DNS 回复，核对窗口内不查询、窗口外确实查询以及等待中的两秒宽限，随后 DNS162/0/7 与额外桥接测试1/0通过。
+最新 `7523c1c2`：**1692 通过、0 失败、194 忽略，exit0**，14线程、87.99秒，前后源码不变。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-udp-proxy-v1-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-udp-proxy-v1-14.json)。新增普通DNS的代理路径、关联复用、失败/TC不直连、无额外UDP重试、策略解析、SOCKS缓冲和SS UoT发送推进回归。生产实测与当前交叉构建尚在验证。
+
+上一 `48c68f53`：**1685 通过、0 失败、194 忽略，exit0**，14线程、99.39秒，前后源码不变。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-query-clock-v1-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-query-clock-v1-14.json)。新增查询时钟、部分结果、主/备用池交叠和未转换 TLS 备用池的主路并发回归。首轮 DNS debug160/2/7（exit101）保留；两项唤醒窗口测试改为实际扣住 DNS 回复，核对窗口内不查询、窗口外确实查询以及等待中的两秒宽限，随后 DNS162/0/7 与额外桥接测试1/0通过。
 
 上一 source `8b187d4b`：**1677 通过、0 失败、194 忽略，exit0**，14 线程、75.55 秒，BelowNormal、affinity 上限0x3FFF，前后源码一致。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-fanout-v2-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-fanout-v2-14.json)。九个新增原生 DNS 用例覆盖并发、取消、半包、回应归属、默认能力和 mDNS 边界。
 

@@ -2,6 +2,11 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Plain DNS proxy full release passed — 7523c1c2 (production/runtime/cross pending)
+
+- Fullrelease1692passed/0failed/194ignored,exit0,87.99s,14threads,source stable (`full-udp-proxy-v1-14.log/json`); testexe SHAa6da77f96f2e3b1a565012b1ecaaa5cdbc9e65caa5decbcc7b8a548e632ff66d. Testbuild0,6m56s. Production build is running (`build-udp-proxy-production-v1.log`); no current runtime-after/cross result yet.
+- Independent proxy probe now checks two distinct DNS names per process, one retained SOCKS association, named IP/localhost nodes, a correctly keyed rule group, host alias, unknown-name current-node fallback, DIRECT and REJECT. Previous baseline shows direct bypass and is preserved. Read-only live IDA relay-upgrade details saved in `udp-proxy-upgrade-ida.json`; pooling/config-generation lifecycle remains separate follow-up.
+
 ### Plain DNS proxy candidate — 7523c1c2 (focused gates pass; full/runtime pending)
 
 - Source7523c1c28abe192ac3949d3aaf1c42bf12e73789a6e7e4c32e961a1fcc94741b. DNS168/0/7,Socks5 10/0/3,SS38/0/10,all exit0 with stable source (`udp-proxy-dns-debug-v3`, `udp-proxy-socks-debug-v1`, `udp-proxy-ss-debug-v1` logs/json). New tests cover actual SOCKS UDP association reuse, literal/hostname bootstrap and DNS destinations, TC/refusal no-direct fallback, relay no-retry, shared path aliases/group lookup, steady send/receive/WouldBlock zero allocations, and accepted SS UoT output draining without another send.
