@@ -43,7 +43,7 @@ use crate::tls;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -580,6 +580,9 @@ pub struct Resolver {
     /// `dnsSockets` — one live socket per upstream address, reused across
     /// queries and re-dialed in place on failure.
     sockets: HashMap<String, Pooled>,
+    /// One lazily allocated datagram buffer for the native driver; no
+    /// per-upstream receive buffers or repeated 64 KiB initialization.
+    native_receive: Vec<u8>,
     /// `dword_100801528` — the id counter stepping +2 per query; a host
     /// query's `queryId` is `counter+1` (odd) and `otherId` `counter+2` (even).
     query_counter: u16,
@@ -645,7 +648,9 @@ pub struct Resolver {
 /// retain this context, instead of copying it after every query.
 struct ResolverContext {
     entries: RwLock<HashMap<String, DnsResult>>,
-    preference: AtomicBool,
+    /// One snapshot of delegate family flags and preference (initWithDelegate:
+    /// host:0x1000a3410), readable without waiting for transport ownership.
+    defaults: AtomicU8,
     low_power_mode: AtomicBool,
     wake_until: AtomicU64,
 }
@@ -654,7 +659,7 @@ impl Default for ResolverContext {
     fn default() -> Self {
         Self {
             entries: RwLock::default(),
-            preference: AtomicBool::new(false),
+            defaults: AtomicU8::new(DEFAULT_IPV4 | DEFAULT_IPV6),
             low_power_mode: AtomicBool::new(true),
             wake_until: AtomicU64::new(0),
         }
@@ -666,10 +671,17 @@ struct CachedLookup {
     refresh: bool,
 }
 
+const DEFAULT_IPV4: u8 = 1;
+const DEFAULT_IPV6: u8 = 2;
+const DEFAULT_PREFER_IPV6: u8 = 4;
+
 impl ResolverContext {
     fn default_options(&self) -> ResolveOptions {
+        let defaults = self.defaults.load(Ordering::Relaxed);
         ResolveOptions {
-            prefer_ipv6: self.preference.load(Ordering::Relaxed),
+            prefer_ipv6: defaults & DEFAULT_PREFER_IPV6 != 0,
+            supports_ipv4: defaults & DEFAULT_IPV4 != 0,
+            supports_ipv6: defaults & DEFAULT_IPV6 != 0,
             ..ResolveOptions::default()
         }
     }
@@ -804,7 +816,7 @@ impl SharedResolver {
     }
 
     pub fn prefer_ipv6(&self) -> bool {
-        self.context.preference.load(Ordering::Relaxed)
+        self.context.defaults.load(Ordering::Relaxed) & DEFAULT_PREFER_IPV6 != 0
     }
 
     fn schedule_refresh(&self, host: &str, opts: ResolveOptions, now: u64) {
@@ -907,6 +919,7 @@ impl Resolver {
             upstreams,
             context: Arc::new(ResolverContext::default()),
             sockets: HashMap::new(),
+            native_receive: Vec::new(),
             query_counter: 0,
             fake_ip: None,
             timeout: Duration::from_secs(5),
@@ -990,17 +1003,43 @@ impl Resolver {
 
     /// The `ResolveOptions` a caller gets when it does not name a preference —
     /// `queryWithHost:`'s caller-independent defaults carrying the tunnel's
-    /// `preferIPv6`.
+    /// `supportsIPv4`, `supportsIPv6`, and `preferIPv6`.
     pub fn default_options(&self) -> ResolveOptions {
         self.context.default_options()
     }
 
     pub fn prefer_ipv6(&self) -> bool {
-        self.context.preference.load(Ordering::Relaxed)
+        self.context.defaults.load(Ordering::Relaxed) & DEFAULT_PREFER_IPV6 != 0
     }
 
     pub fn set_prefer_ipv6(&mut self, on: bool) {
-        self.context.preference.store(on, Ordering::Relaxed);
+        if on {
+            self.context
+                .defaults
+                .fetch_or(DEFAULT_PREFER_IPV6, Ordering::Relaxed);
+        } else {
+            self.context
+                .defaults
+                .fetch_and(!DEFAULT_PREFER_IPV6, Ordering::Relaxed);
+        }
+    }
+
+    fn publish_family_options(&self) {
+        let families = if self.iface.supports_ipv4 {
+            DEFAULT_IPV4
+        } else {
+            0
+        } | if self.tunnel_supports_ipv6 {
+            DEFAULT_IPV6
+        } else {
+            0
+        };
+        self.context
+            .defaults
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some((current & DEFAULT_PREFER_IPV6) | families)
+            })
+            .unwrap();
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Resolver {
@@ -1104,6 +1143,7 @@ impl Resolver {
         // The tunnel's own `supportsIPv6` claim — what `updateIPv6Preference`
         // actually reads — follows the composed interface value.
         self.tunnel_supports_ipv6 = self.iface.supports_ipv6;
+        self.publish_family_options();
     }
 
     /// `updateIPv6Preference` — the tree the binary runs on interface/config
@@ -1130,6 +1170,7 @@ impl Resolver {
             self.probe.cancel();
             self.set_prefer_ipv6(true);
         }
+        self.publish_family_options();
     }
 
     /// `probeWithSystemServers:dnsSockets:completion:` folded: cache check →
@@ -1876,7 +1917,7 @@ impl Resolver {
             .filter(|s| host.is_empty() || !s.is_proxy_over_host(&host, &self.proxy_servers))
             .cloned()
             .collect();
-        self.resolve_wire_plan(packet, servers)
+        self.resolve_wire_plan(packet, servers, false)
     }
 
     /// `sendDNSQuery:server:`/`sendDNSQuery:servers:` — the named-dispatch
@@ -1926,7 +1967,7 @@ impl Resolver {
         if servers.is_empty() {
             return Err("the named dispatch wrote no socket".into());
         }
-        self.resolve_wire_plan(packet, servers)
+        self.resolve_wire_plan(packet, servers, mdns)
     }
 
     /// The `writeTo:`/`read` race both wire entries share: the client id is
@@ -1936,6 +1977,7 @@ impl Resolver {
         &mut self,
         packet: &[u8],
         servers: Vec<DnsServer>,
+        mdns: bool,
     ) -> Result<Vec<u8>, String> {
         let other_id = u16::from_be_bytes([packet[0], packet[1]]);
         self.query_counter = self.query_counter.wrapping_add(2);
@@ -1945,7 +1987,7 @@ impl Resolver {
         let query_id = self.query_counter;
         let mut wire = packet.to_vec();
         wire[..2].copy_from_slice(&query_id.to_be_bytes());
-        let mut deadline = Instant::now() + Duration::from_secs(2);
+        let mut deadline = Instant::now() + Duration::from_millis(if mdns { 1500 } else { 2000 });
         let mut last_err = String::new();
         self.check_cancelled()?;
         if self.native_fanout_supported(servers.iter()) {

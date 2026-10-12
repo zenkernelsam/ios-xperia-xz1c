@@ -1,4 +1,4 @@
-use super::super::{cancel::Cancel, DnsResult, Pool, ResolveOptions, Upstreams};
+use super::super::{cancel::Cancel, DnsResult, Pool, ResolveOptions, SharedResolver, Upstreams};
 use super::*;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
@@ -397,5 +397,69 @@ fn raw_packet_fanout_restores_client_id_from_the_fast_upstream() {
     assert_eq!(
         dns::parse(&answer).unwrap().addresses(),
         [Ipv4Addr::new(93, 184, 216, 8)]
+    );
+}
+
+#[test]
+fn default_lookup_flags_follow_interface_and_probe_without_transport_lock() {
+    let mut resolver = Resolver::new(Upstreams::new());
+    resolver.update_interface("test".into(), 1, true, true, 1, false, false);
+    let shared = SharedResolver::new(resolver);
+    let mut owner = shared.resolver.lock().unwrap();
+    // A disabled family must not be sent merely because the public options
+    // struct has a dual-stack default. Reading the facade must stay lock-free.
+    let options = shared.default_options();
+    assert!(options.supports_ipv4);
+    assert!(!options.supports_ipv6);
+    owner.update_interface("test".into(), 1, true, true, 1, true, false);
+    owner.set_prefer_ipv6(true);
+    let options = shared.default_options();
+    assert!(options.supports_ipv4 && options.supports_ipv6 && options.prefer_ipv6);
+    owner.update_ipv6_preference(0); // No probe server => negative verdict.
+    assert!(!shared.default_options().supports_ipv6);
+    owner.update_interface("v6-only".into(), 2, false, true, 0, false, false);
+    let options = shared.default_options();
+    assert!(!options.supports_ipv4 && options.supports_ipv6);
+}
+
+#[test]
+fn mdns_accepts_a_questionless_answer_only_for_the_asked_name() {
+    let peer = udp();
+    let mut server = DnsServer::udp(peer.local_addr().unwrap());
+    server.is_mdns = true;
+    let (done, worker) = lookup(
+        resolver(vec![server]),
+        "multicast.test",
+        ResolveOptions {
+            mdns: true,
+            ..a_only()
+        },
+    );
+    let (question, from) = receive(&peer);
+    let answer = |name: &[u8]| {
+        let mut answer = question[..12].to_vec();
+        answer[2..4].copy_from_slice(&0x8400u16.to_be_bytes());
+        answer[4..6].copy_from_slice(&0u16.to_be_bytes());
+        answer[6..8].copy_from_slice(&1u16.to_be_bytes());
+        answer.extend_from_slice(name);
+        answer.extend_from_slice(&[0, 1, 0x80, 1]); // A, cache-flush IN
+        answer.extend_from_slice(&120u32.to_be_bytes());
+        answer.extend_from_slice(&[0, 4, 93, 184, 216, 8]);
+        answer
+    };
+    peer.send_to(&answer(b"\x05wrong\x04test\x00"), from)
+        .unwrap();
+    let premature = done.recv_timeout(crate::testscale::dur_ms(50));
+    peer.send_to(&answer(&question[12..question.len() - 4]), from)
+        .unwrap();
+    let correct = done.recv_timeout(crate::testscale::dur_secs(1));
+    worker.join().unwrap();
+    assert!(
+        premature.is_err(),
+        "unrelated mDNS answer consumed the query"
+    );
+    assert_eq!(
+        correct.unwrap().unwrap().ip4,
+        Some(Ipv4Addr::new(93, 184, 216, 8))
     );
 }

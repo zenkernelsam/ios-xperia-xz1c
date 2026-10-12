@@ -70,6 +70,12 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 
 原版 `writeDNSQuery:type:`（`0x1000e36e0`）不等待上一个上游；`writeTo:type:`（`0x1000d9be4`）在支持双栈时先发送 AAAA、再发送 A。并发传输、响应归属、取消和最早期限调度仍在实现中；上述失败不是 PacketTunnel 与 Windows 的吞吐对照。
 
+当前候选 `a2093513` 已为**全部采用原生、字面量地址 UDP/TCP 的查询计划**实现并发发送，包括原始 DNS 报文路径。TCP 建连、半包、发送队列和 UDP→TCP 回退共享就绪事件与最近期限等待；问题报文按类型共享，接收缓冲延迟分配后复用。普通查询的默认双栈能力来自实时委托状态（`initWithDelegate:host:`，`0x1000a3410`），避免把结构体默认值当成启用 IPv6。已取得执行权的原生刷新可通过停止事件唤醒；完成/取消后迟到回复不能改写缓存。
+
+DNS debug **155/0/7，exit0**；控制通道 **12/0，exit0**。新回归包括 UDP/TCP 的发送屏障、AAAA 顺序、迟到/重复/错误域名回复、TCP 回退竞争、超时后半包接续、原生取消、缺省能力以及无 question 的 mDNS 回复。首轮全 DNS **119/34/7，exit101** 保留；旧假服务把新增 AAAA 消耗为唯一的 A 回复，现对 AAAA 回 NODATA，明确测试 A-only 的连接计数场景仍保留原来的连接/重连次数断言。双栈合并测试控制 A 回复先到，同时检查 AAAA 先发，旧“AAAA 不必发送”断言按原版证据纠正。[当前 debug 日志](../core/artifacts/packet-tunnel-audit-2026-10-12/native-dns-debug-v4.log)、[旧失败](../core/artifacts/packet-tunnel-audit-2026-10-12/native-dns-family-v1.json)。
+
+新增 [v3 进程基线](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-fanout-before-v3/result.json) 使用自己绑定的 `::1:443` 假服务和 `probe.localhost`，先真正建立成功的本地 IPv6 探测，再观察目标查询，仍复现串行等待。当前候选的 release 全量回归、实际进程 after 和交叉构建尚在验证。混合/加密/代理 DNS、主机名引导、连接探测仍使用旧传输驱动；不同未缓存查询仍争用核心执行锁。这些限制尚未解除。
+
 ## 普通缓存先完成，后台刷新
 
 原版 `resolve:options:callbackQueue:block:`（`0x1000e0fbc`）先完成可用缓存回调，再决定刷新。`resolveECH:options:callbackQueue:block:`（`0x1000e0334`）则只接受新鲜且非空的 ECH 缓存，允许该缓存没有 IP；不能把普通地址缓存的提前完成套用到 ECH-only。网络响应的 IP/ECH 完成矩阵保持原版 `0x1000a46d0` 行为。

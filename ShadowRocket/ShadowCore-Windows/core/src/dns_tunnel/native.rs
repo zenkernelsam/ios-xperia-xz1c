@@ -208,15 +208,22 @@ impl Resolver {
                     batch.slots[index].stage = Stage::Datagram {
                         write: true,
                         remaining: if request.server.is_mdns { 0 } else { retries },
-                        next: (*deadline).min(Instant::now() + batch.interval),
+                        next: (*deadline).min(
+                            Instant::now()
+                                + if request.server.is_mdns {
+                                    batch.timeout
+                                } else {
+                                    batch.interval
+                                },
+                        ),
                     };
                 }
                 _ => {}
             }
         }
 
+        let mut buf = std::mem::take(&mut self.native_receive);
         let result = (|| {
-            let mut buf = vec![0u8; 65535];
             let mut fds = Vec::with_capacity(batch.channels.len() * 2 + 1);
             let mut sources = Vec::with_capacity(batch.channels.len() * 2);
             loop {
@@ -252,6 +259,9 @@ impl Resolver {
                             } else {
                                 match batch.channels[channel].udp() {
                                     Some(sock) => {
+                                        if buf.is_empty() {
+                                            buf.resize(65535, 0);
+                                        }
                                         sock.recv(&mut buf).map(|n| Some(buf[..n].to_vec()))
                                     }
                                     None => break,
@@ -398,6 +408,7 @@ impl Resolver {
                 );
             }
         }
+        self.native_receive = buf;
         result.map(|result| (result, batch.last_error))
     }
 }
@@ -459,9 +470,14 @@ impl Batch<'_> {
             };
             match result {
                 Ok(n) if n == self.slots[index].wire.len() => {
+                    let interval = if self.channels[channel].server.is_mdns {
+                        self.timeout
+                    } else {
+                        self.interval
+                    };
                     if let Stage::Datagram { write, next, .. } = &mut self.slots[index].stage {
                         *write = false;
-                        *next = (*deadline).min(Instant::now() + self.interval);
+                        *next = (*deadline).min(Instant::now() + interval);
                     }
                     self.slots[index].sent = true;
                 }
@@ -490,7 +506,7 @@ impl Batch<'_> {
                 Stage::Stream { .. } => stream,
                 Stage::Done => false,
             };
-            pending && question_matches(&slot.wire, answer)
+            pending && question_matches(&slot.wire, answer, self.channels[channel].server.is_mdns)
         })
     }
 
@@ -604,9 +620,20 @@ impl Batch<'_> {
     }
 }
 
-fn question_matches(query: &[u8], answer: &[u8]) -> bool {
+fn question_matches(query: &[u8], answer: &[u8], mdns: bool) -> bool {
     // An error response may omit the question, but cannot carry cache data.
     if answer[4..6] == [0, 0] {
+        if mdns {
+            // RFC 6762 answers may omit the question. PacketTunnel's raw
+            // mDNS path recovers it from the original payload (0x1000dce28).
+            return match (dns::decode_name(query, 12), dns::parse(answer)) {
+                (Ok((asked, _)), Ok(response)) => response
+                    .answers
+                    .iter()
+                    .any(|record| record.name.eq_ignore_ascii_case(&asked)),
+                _ => false,
+            };
+        }
         return answer[3] & 0x0f != 0 && answer[6..12] == [0; 6];
     }
     if answer[4..6] != [0, 1] {
@@ -632,6 +659,8 @@ fn dial(server: &DnsServer, timeout: Duration) -> io::Result<Pooled> {
             "[::]:0"
         })?;
         crate::poller::udp_no_connreset(&sock);
+        sock.set_read_timeout(Some(timeout))?;
+        sock.set_write_timeout(Some(timeout))?;
         sock.set_nonblocking(true)?;
         Ok(Pooled::Mdns(sock))
     } else if server.is_tcp() {

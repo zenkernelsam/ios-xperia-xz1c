@@ -415,7 +415,7 @@ impl Dispatcher {
                 host,
                 &crate::dns_tunnel::ResolveOptions {
                     prefer_ipv6: prefer,
-                    ..Default::default()
+                    ..resolver.default_options()
                 },
                 now,
             )

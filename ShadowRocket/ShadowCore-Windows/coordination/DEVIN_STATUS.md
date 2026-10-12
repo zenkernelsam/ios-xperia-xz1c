@@ -2,6 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Current native DNS candidate — a2093513 (release verification in progress)
+
+- Sourcea2093513f8cf22884fd2798af465c15d6d4963a1500304a9d4b49b606e781152. Default lookup family flags now follow the live delegate/interface/probe in one atomic snapshot (initWithDelegate0x1000a3410); control DNS inherits that snapshot. Native receive storage is one lazy reusable buffer. mDNS accepts a questionless matching-name answer, retains timeout settings for compatibility reuse, and named mDNS raw queries use1.5s.
+- DNS debug155/0/7,exit0,11.16s (`native-dns-debug-v4.log`); control12/0,exit0 (`native-dns-control-v1.log`). New tests cover family flags while the core lock is held and questionless mDNS name ownership. Release test compilation in progress (`build-native-dns-tests-v1.log`); no full/current production/process-after/cross-build success claim yet.
+- `dns-fanout-before-v3`: local owned ::1:443 + probe.localhost positively establishes the IPv6 probe; both this case and IPv4 still send only the first upstream's target A and complete only after its release (~1051ms),exit1; allTCPclean. This strengthens the v2 target-only baseline without treating a negative IPv6 probe as proof of dual-family capability.
+
 ### Native DNS fanout — focused regression checkpoint 2dbf90b9
 
 - Source2dbf90b934e5fe6804251f184e0e4e32d5203fc2179222aeaf74c42138cb3086. Native literal UDP/TCP host and raw-packet paths dispatch concurrently; TCP connect, partial framing and UDP fallback share the readiness/deadline driver. Refresh cancellation wakes native waits and keeps late answers out of the cache. Mixed/opaque transports, hostname bootstrap/connect probes and independent uncached-query concurrency remain open.
