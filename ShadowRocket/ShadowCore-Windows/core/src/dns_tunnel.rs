@@ -7899,10 +7899,12 @@ mod tests {
 
     /// `resultForDomain:expired:stale:` under `isLowPowerWakeActive` — an
     /// expired entry inside its stale window still serves, with no reprieve
-    /// and no upstream consult (the resolver has none).
+    /// and no upstream consult. Outside that window the held peer must be
+    /// queried, and the two-second reprieve is visible before its answer.
     #[test]
     fn a_stale_entry_serves_while_the_wake_window_is_open() {
-        let mut r = Resolver::new(Upstreams::new());
+        let (address, seen, release, peer) = held_refresh_peer(false);
+        let mut r = resolver(address);
         r.context.entries.write().unwrap().insert(
             "stale.test".to_string(),
             DnsResult {
@@ -7912,26 +7914,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        // No wake window: the expired entry is just a merge candidate, and
-        // with no upstreams the resolve completes empty — the `+2` reprieve
-        // is stamped on the way out.
-        assert!(r
-            .resolve("stale.test", &a_only(), 100)
-            .expect("empty completion")
-            .preferred_ip(false)
-            .is_none());
-        assert_eq!(
-            r.context
-                .entries
-                .read()
-                .unwrap()
-                .get("stale.test")
-                .expect("entry")
-                .expire,
-            102
-        );
-        // `markLowPowerWake` opens the 60s window — the stale hit serves
-        // past the reprieve expiry and no second reprieve lands.
+        // The wake window serves the old answer without consulting the peer
+        // or changing expiry. A later timeout merge is a different path.
         r.mark_low_power_wake(105);
         let hit = r
             .resolve("stale.test", &a_only(), 106)
@@ -7945,17 +7929,40 @@ mod tests {
                 .get("stale.test")
                 .expect("entry")
                 .expire,
-            102
+            50
         );
+        if seen.try_recv().is_ok() {
+            let _ = release.send(());
+            let _ = peer.join();
+            panic!("active wake window queried the upstream");
+        }
+        let context = Arc::clone(&r.context);
+        let caller = thread::spawn(move || {
+            let answer = r.resolve("stale.test", &a_only(), 166);
+            (r, answer)
+        });
+        let started = seen.recv_timeout(crate::testscale::dur_secs(2));
+        let expire = context.entries.read().unwrap()["stale.test"].expire;
+        let _ = release.send(());
+        let (_resolver, answer) = caller.join().unwrap();
+        peer.join().unwrap();
+        assert!(started.is_ok(), "closed wake window skipped refresh");
+        assert_eq!(
+            expire, 168,
+            "expired entry was not reprieved while awaiting refresh"
+        );
+        assert_eq!(answer.unwrap().ip4, Some(Ipv4Addr::new(93, 184, 216, 8)));
     }
 
     /// The wake mark is gated on `lowPowerMode` — with
-    /// `system-service-low-power = false` the same expired entry stays dead.
+    /// `system-service-low-power = false` the expired entry is refreshed,
+    /// even when markLowPowerWake was called.
     #[test]
     fn the_wake_mark_is_off_when_low_power_mode_is_off() {
         let mut rules = Rules::default();
         rules.low_power_mode = false;
-        let mut r = Resolver::new(Upstreams::new()).with_rules(std::sync::Arc::new(rules));
+        let (address, seen, release, peer) = held_refresh_peer(false);
+        let mut r = resolver(address).with_rules(std::sync::Arc::new(rules));
         r.context.entries.write().unwrap().insert(
             "stale.test".to_string(),
             DnsResult {
@@ -7967,11 +7974,19 @@ mod tests {
         );
         r.mark_low_power_wake(100);
         assert_eq!(r.low_power_wake_until(), 0);
-        assert!(r
-            .resolve("stale.test", &a_only(), 100)
-            .expect("empty completion")
-            .preferred_ip(false)
-            .is_none());
+        let context = Arc::clone(&r.context);
+        let caller = thread::spawn(move || r.resolve("stale.test", &a_only(), 100));
+        let started = seen.recv_timeout(crate::testscale::dur_secs(2));
+        let expire = context.entries.read().unwrap()["stale.test"].expire;
+        let _ = release.send(());
+        let answer = caller.join().unwrap();
+        peer.join().unwrap();
+        assert!(
+            started.is_ok(),
+            "disabled low-power mode served stale without refresh"
+        );
+        assert_eq!(expire, 102);
+        assert_eq!(answer.unwrap().ip4, Some(Ipv4Addr::new(93, 184, 216, 8)));
     }
 
     /// The usable-family gate — an entry carrying no address at all (an

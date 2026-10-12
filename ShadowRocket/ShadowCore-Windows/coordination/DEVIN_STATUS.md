@@ -2,6 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Query-clock candidate — 48c68f53 (focused gates passed; full release pending)
+
+- Source48c68f53e598a0c8e1759668ee979c0b11bec33732c7e89dadd48230381a2244. Native plans share one query-number clock across primary and fallback sockets; TCP state survives query timeouts, silent UDP retries remain UDP, and partial IP results finish at the query tick. The timer core exposes delegate actions so a later supported transport rewrite can delay without restarting a finished query.
+- DNS debug162/0/7,exit0,21.36s (`query-clock-dns-debug-v2.log`) after replacing two empty-upstream wake fixtures with held local peers. They prove no query during the wake window, a real query outside/when disabled, the in-flight +2s reprieve, and the fresh answer after release. Old160/2/7 failure remains. Extra host+raw opaque-fallback bridge test1/0,exit0 (`query-clock-opaque-bridge-debug.log`) verifies native primary fanout remains intact with an unneeded TLS fallback.
+- Checkpoint8b187d4b remains the current verified production exe. Full candidate release, real default-clock after probe and cross builds have not yet run; no broader parity or performance acceptance. Opaque/mixed event drivers and independent concurrent lookups remain open.
+
 ### Query-clock WIP — 0304bffd (focused failures retained; not production acceptance)
 
 - Source0304bffd3c454f8a3068e2326b8861c778a26950375d01c3f763c24a743150c0. QueryClock separates initial2s/mdns1.5s and subsequent1.5s ticks from socket state; native host/raw plans can add fallback sockets at tick2 while primary replies remain eligible. Write credits are counted per socket+ID, partial IP results end at a timer tick, and silent/malformed UDP no longer promotes to TCP. Explicit TC recovery remains a separate RFC path. No per-query thread added.

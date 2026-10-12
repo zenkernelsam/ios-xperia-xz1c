@@ -555,3 +555,55 @@ fn fallback_pool_joins_without_retiring_primary_host_or_packet_queries() {
         );
     }
 }
+
+#[test]
+fn opaque_fallback_keeps_primary_native_fanout_for_host_and_packet_queries() {
+    for raw in [false, true] {
+        let slow = udp();
+        let fast = udp();
+        let unused_tls = TcpListener::bind("127.0.0.1:0").unwrap();
+        unused_tls.set_nonblocking(true).unwrap();
+        let mut upstreams = Upstreams::new();
+        for peer in [&slow, &fast] {
+            upstreams.push(Pool::System, DnsServer::udp(peer.local_addr().unwrap()));
+        }
+        upstreams.push(
+            Pool::Fallback,
+            DnsServer::parse(&format!("tls://{}", unused_tls.local_addr().unwrap())).unwrap(),
+        );
+        let mut resolver = Resolver::new(upstreams);
+        let (done_tx, done) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let result = if raw {
+                let packet = dns::query_a(0x2727, "opaque-fallback.test").unwrap();
+                resolver
+                    .resolve_wire_named(&packet, &["system".into()], None)
+                    .and_then(|wire| dns::parse(&wire))
+                    .map(|answer| answer.addresses().first().copied())
+            } else {
+                resolver
+                    .resolve_named("opaque-fallback.test", &["system"], &a_only(), 0)
+                    .map(|answer| answer.ip4)
+            };
+            done_tx.send(result).unwrap();
+            resolver
+        });
+        let (slow_question, slow_from) = receive(&slow);
+        let (fast_question, fast_from) = receive(&fast);
+        assert_eq!(slow_question, fast_question);
+        fast.send_to(&reply(&fast_question, &[93, 184, 216, 8]), fast_from)
+            .unwrap();
+        let early = done.recv_timeout(crate::testscale::dur_secs(1));
+        slow.send_to(&reply(&slow_question, &[93, 184, 216, 7]), slow_from)
+            .unwrap();
+        let _resolver = worker.join().unwrap();
+        assert_eq!(
+            early.unwrap().unwrap(),
+            Some(Ipv4Addr::new(93, 184, 216, 8))
+        );
+        assert!(
+            matches!(unused_tls.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+            "an unneeded TLS fallback was dialed"
+        );
+    }
+}
