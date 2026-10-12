@@ -2,6 +2,11 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Native DNS fanout WIP — type-check only
+
+- Native literal UDP/TCP host-query batches now own pooled channels, queue AAAA then A, drive nonblocking TCP connect/framing/fallback, and wait on the nearest pending deadline. Query wires share Arc storage except per-server ECS. A native refresh stop has a wake socket and discards completion after cancellation. No per-query thread was added.
+- `check-native-dns-v1.log`: cargo check --tests exit0,18.67s (existing31deprecationwarnings). Runtime regressions, raw packet integration and process-after probes are not yet verified. Mixed/opaque transports and shared uncached-query scheduling remain unfinished. This is a WIP checkpoint, not acceptance.
+
 ### DNS fanout baseline — b7c2584f (WORKING; no fanout implementation yet)
 
 - Local process `dns-fanout-before-v2/result.json`: held first UDP upstream prevents any target query reaching the second; only releasing the first completes lookup, 1029/1042ms, first address7. Target A goes first. Both TCP cleanup checks pass; probe exit1. The first v1 dual-stack observation included startup IPv6 probing and is not isolated target evidence; v2 answers that probe locally with NODATA and uses target-only barriers. All raw records retained.

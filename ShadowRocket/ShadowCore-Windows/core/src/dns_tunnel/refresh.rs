@@ -1,7 +1,7 @@
 //! One lazy refresh worker per resolver, with per-host/query-kind coalescing.
 //! Idle workers block on their queue. No polling and no per-lookup threads.
 
-use super::{DialResolveScope, ResolveOptions, Resolver};
+use super::{cancel::Cancel, DialResolveScope, ResolveOptions, Resolver};
 use std::collections::HashSet;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -23,13 +23,13 @@ struct Job {
     queued_at: Instant,
 }
 
-#[derive(Default)]
 struct State {
     pending: Mutex<HashSet<Key>>,
     changed: Condvar,
     stopping: AtomicBool,
     completed: AtomicU64,
     failed: AtomicU64,
+    cancel: Cancel,
 }
 
 pub(super) struct Worker {
@@ -41,7 +41,14 @@ pub(super) struct Worker {
 impl Worker {
     pub(super) fn start(resolver: Arc<Mutex<Resolver>>) -> io::Result<Self> {
         let (sender, receiver) = mpsc::channel::<Job>();
-        let state = Arc::new(State::default());
+        let state = Arc::new(State {
+            pending: Mutex::default(),
+            changed: Condvar::new(),
+            stopping: AtomicBool::new(false),
+            completed: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            cancel: Cancel::new()?,
+        });
         let active = Arc::clone(&state);
         let thread = thread::Builder::new()
             .name("shadowcore-dns-refresh".into())
@@ -56,7 +63,12 @@ impl Worker {
                             .map_err(|_| "DNS refresh owner poisoned".to_string())?;
                         let _scope = DialResolveScope::enter();
                         let now = job.now.saturating_add(job.queued_at.elapsed().as_secs());
-                        owner.resolve(&job.key.host, &job.key.options, now)
+                        owner.resolve_cancellable(
+                            &job.key.host,
+                            &job.key.options,
+                            now,
+                            &active.cancel,
+                        )
                     }));
                     active.completed.fetch_add(1, Ordering::Relaxed);
                     if !matches!(result, Ok(Ok(_))) {
@@ -87,6 +99,7 @@ impl Worker {
 
     pub(super) fn stop(&mut self) {
         self.state.stopping.store(true, Ordering::Release);
+        self.state.cancel.stop();
         self.sender.take();
     }
 

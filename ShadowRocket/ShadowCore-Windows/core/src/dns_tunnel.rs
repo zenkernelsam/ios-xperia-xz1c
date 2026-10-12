@@ -46,6 +46,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+mod cancel;
+mod native;
+mod native_tcp;
 mod refresh;
 
 /// The pools the engine consults, in the order it declares them.
@@ -531,10 +534,10 @@ enum Pooled {
         sock: UdpSocket,
         /// The lazy `writeFallbackDNSData:` transport — a TCP stream the
         /// socket keeps once a TC answer or send failure creates it.
-        fallback: Option<TcpStream>,
+        fallback: Option<native_tcp::TcpChannel>,
     },
     /// `DLWDotSocket` cleartext arm.
-    Tcp(TcpStream),
+    Tcp(native_tcp::TcpChannel),
     /// `DLWDotSocket` TLS arm, and `DLWDohSocket` when the negotiated ALPN
     /// was `http/1.1` — h2 sessions are per-exchange state and stay fresh.
     Tls(tls::TlsStream),
@@ -585,6 +588,9 @@ pub struct Resolver {
     /// into the context. Without a pool the reserved record is dropped.
     fake_ip: Option<FakeIp>,
     timeout: Duration,
+    /// The current owned query's stop signal. Native waits include its wake
+    /// socket; legacy drivers check it at their completion boundary.
+    active_cancel: Option<cancel::Cancel>,
     /// The public roots a DoT server is verified against, built only when an
     /// upstream can need it: Mozilla's bundle, which travels with the binary
     /// rather than depending on each platform's store.
@@ -903,6 +909,7 @@ impl Resolver {
             query_counter: 0,
             fake_ip: None,
             timeout: Duration::from_secs(5),
+            active_cancel: None,
             roots,
             // `DLWInterfaceManager` reports a dual-stack-capable interface
             // until a caller narrows it; the probe verdict itself starts at
@@ -1230,6 +1237,27 @@ impl Resolver {
         self.resolve_entry(host, None, None, opts, now)
     }
 
+    fn resolve_cancellable(
+        &mut self,
+        host: &str,
+        opts: &ResolveOptions,
+        now: u64,
+        cancel: &cancel::Cancel,
+    ) -> Result<DnsResult, String> {
+        let previous = self.active_cancel.replace(cancel.clone());
+        let result = self.resolve(host, opts, now);
+        self.active_cancel = previous;
+        result
+    }
+
+    fn check_cancelled(&self) -> Result<(), String> {
+        if self.active_cancel.as_ref().is_some_and(|c| c.stopped()) {
+            Err("DNS query cancelled".into())
+        } else {
+            Ok(())
+        }
+    }
+
     /// `resolve:options:` — `resolve_routed` with the `[Host]` consult
     /// armed. `queryWithHost:` never re-enters it.
     fn resolve_entry(
@@ -1443,6 +1471,7 @@ impl Resolver {
         now: u64,
         consult_hosts: bool,
     ) -> Result<DnsResult, String> {
+        self.check_cancelled()?;
         // `sendDNSQuery:servers:` sets `mdns` only inside the count>0 arm:
         // count==1 → `firstObject isEqualToString:@"mdns"`, count>1 → 0.
         // The count==0 arm never touches the flag, so `opts.mdns` survives.
@@ -1556,12 +1585,12 @@ impl Resolver {
         }
         let (query_id, other_id) = self.next_ids();
         // The wire forms `writeTo:` gives one server: type-65 alone when the
-        // query wants HTTPS records, else A, plus AAAA under `otherId` when the
-        // family is supported. A goes first — see the doc comment.
+        // query wants HTTPS records, else AAAA under `otherId` first when
+        // supported, then A under `queryId` (writeTo:0x1000d9be4).
         let forms: Vec<u16> = if opts.supports_https {
             vec![dns::TYPE_HTTPS]
         } else if opts.supports_ipv6 || opts.supports_ip4p {
-            vec![dns::TYPE_A, dns::TYPE_AAAA]
+            vec![dns::TYPE_AAAA, dns::TYPE_A]
         } else {
             vec![dns::TYPE_A]
         };
@@ -1689,7 +1718,7 @@ impl Resolver {
         // and the fallback phase rides the same query's arm.
         let mut deadline = Instant::now() + Duration::from_millis(if mdns { 1500 } else { 2000 });
         let mut last_err = String::new();
-        'phases: for (phase_idx, plan_sends) in phases.into_iter().enumerate() {
+        'phases: for (phase_idx, mut plan_sends) in phases.into_iter().enumerate() {
             // `sendDNSQuery:type:3` sets `query.fallback`; once set, the next
             // tick ends the query instead of re-writing — fallback-phase
             // sends (and a primary plan that *is* the fallback pool) carry
@@ -1699,8 +1728,63 @@ impl Resolver {
             } else {
                 0
             };
+            if self.native_fanout_supported(plan_sends.iter().map(|(server, _, _)| server)) {
+                // One encoded question per type, shared across upstreams.
+                // Only a server-specific ECS rewrite needs a separate wire.
+                let mut wires = HashMap::<u16, Arc<[u8]>>::new();
+                for (_, qtype, id) in &plan_sends {
+                    if !wires.contains_key(qtype) {
+                        wires.insert(*qtype, Arc::from(dns::query(*id, host, *qtype)?));
+                    }
+                }
+                let requests: Vec<_> = plan_sends
+                    .iter()
+                    .map(|(server, qtype, _)| native::Request {
+                        server,
+                        qtype: *qtype,
+                        wire: Arc::clone(&wires[qtype]),
+                    })
+                    .collect();
+                let (finished, error) = self.exchange_native(
+                    &requests,
+                    retries,
+                    &mut deadline,
+                    |owner, server, qtype, answer, count| {
+                        let response = dns::parse(&answer)?;
+                        let merged = owner.absorb(
+                            &mut result,
+                            server,
+                            &response,
+                            qtype,
+                            opts,
+                            host,
+                            &key,
+                            now,
+                        );
+                        // A final empty response still completes a previously
+                        // merged family (processWithIp:0x1000a46d0).
+                        Ok(((merged && query_satisfied(&result, qtype, count, opts))
+                            || (count == 0
+                                && (result.has_any() || (opts.ech_only && result.has_ech()))))
+                        .then_some(()))
+                    },
+                )?;
+                if finished.is_some() {
+                    return Ok(result);
+                }
+                last_err = error;
+                continue;
+            }
+            // The opaque drivers still have synchronous exchanges. Preserve
+            // their existing A-first latency until their state is pollable.
+            if forms.len() == 2 {
+                for sends in plan_sends.chunks_mut(2) {
+                    sends.reverse();
+                }
+            }
             let mut count = plan_sends.len();
             for (server, qtype, id) in plan_sends {
+                self.check_cancelled()?;
                 if Instant::now() >= deadline {
                     break 'phases;
                 }
@@ -1710,6 +1794,7 @@ impl Resolver {
                 };
                 match self.exchange_wire(&server, &query, id, retries, deadline) {
                     Ok(resp) => {
+                        self.check_cancelled()?;
                         count = count.saturating_sub(1);
                         if self.absorb(&mut result, &server, &resp, qtype, opts, host, &key, now)
                             && query_satisfied(&result, qtype, count, opts)
@@ -1718,6 +1803,7 @@ impl Resolver {
                         }
                     }
                     Err(e) => {
+                        self.check_cancelled()?;
                         last_err = e;
                         count = count.saturating_sub(1);
                         // `fallbackTransportForQuery:` — a UDP socket retries the
@@ -1728,6 +1814,7 @@ impl Resolver {
                             if Instant::now() < deadline {
                                 if let Ok(resp) = self.exchange_stream_checked(&server, &query, id)
                                 {
+                                    self.check_cancelled()?;
                                     if self.absorb(
                                         &mut result,
                                         &server,
@@ -1750,6 +1837,7 @@ impl Resolver {
         }
         // `doQueryTimeout` — the deadline spent what it could: prefer a partial
         // merge, then the expired cache entry, then fail.
+        self.check_cancelled()?;
         if result.preferred_ip(opts.prefer_ipv6).is_none() {
             if let Some(p) = &prior {
                 if let Some(ip) = p.preferred_ip(opts.prefer_ipv6) {
@@ -2601,7 +2689,9 @@ impl Resolver {
             return Ok(Pooled::Tls(tls));
         }
         if server.is_tcp() {
-            return dial_tcp(addr, self.timeout).map(Pooled::Tcp);
+            return dial_tcp(addr, self.timeout)
+                .and_then(native_tcp::TcpChannel::from_stream)
+                .map(Pooled::Tcp);
         }
         udp_dial(addr, self.timeout).map(|sock| Pooled::Udp {
             sock,
@@ -2778,13 +2868,24 @@ impl Resolver {
             unreachable!()
         };
         if fallback.is_none() {
-            *fallback = Some(dial_tcp(addr, timeout)?);
+            *fallback = Some(native_tcp::TcpChannel::from_stream(dial_tcp(
+                addr, timeout,
+            )?)?);
         }
-        match framed_exchange(fallback.as_mut().expect("fallback"), query) {
+        match fallback
+            .as_mut()
+            .expect("fallback")
+            .exchange(query, Instant::now() + timeout)
+        {
             Ok(answer) => Ok(answer),
             Err(_) => {
-                *fallback = Some(dial_tcp(addr, timeout)?);
-                framed_exchange(fallback.as_mut().expect("fallback"), query)
+                *fallback = Some(native_tcp::TcpChannel::from_stream(dial_tcp(
+                    addr, timeout,
+                )?)?);
+                fallback
+                    .as_mut()
+                    .expect("fallback")
+                    .exchange(query, Instant::now() + timeout)
             }
         }
     }
@@ -3486,7 +3587,7 @@ fn run_pooled(
         // Retry ticks 1 and 3 reach the plain socket; a TCP fallback elected
         // for the id removes the re-send (`supportsRetry` → relay != 0).
         Pooled::Udp { sock, .. } => udp_exchange(sock, query, timeout, retries, deadline),
-        Pooled::Tcp(sock) => framed_exchange(sock, query),
+        Pooled::Tcp(sock) => sock.exchange(query, deadline.min(Instant::now() + timeout)),
         Pooled::Tls(tls) if server.is_doh() => {
             doh::exchange(tls, false, server, query).map(|a| a.body)
         }
