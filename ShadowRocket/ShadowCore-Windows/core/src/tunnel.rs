@@ -4629,9 +4629,14 @@ mod tests {
     /// the 503 rather than a bare reset (`flags & 0x80000` is set).
     #[test]
     fn a_connect_dial_failure_answers_503() {
-        let (mut tunnel, mut host, recorder, gw) = rig_proxy("FINAL,PROXY", 443);
+        // This case verifies CONNECT's dial-error response. Declare its HTTP
+        // fixture explicitly so a scheduling pause cannot spend the default
+        // 10ms sniff window before the test has supplied the CONNECT head.
+        let (mut tunnel, mut host, recorder, gw) =
+            rig_proxy("force-http-engine-hosts = *\nFINAL,PROXY", 443);
         let a = host.connect(40024, SocketAddr::from((gw, 443)));
         drive_until_accepted_pending(&mut tunnel, &mut host, a);
+        std::thread::sleep(Duration::from_millis(30));
         host.tcp(a)
             .send_slice(b"CONNECT dead.test:1 HTTP/1.1\r\n\r\n")
             .expect("failing connect");

@@ -8211,33 +8211,43 @@ mod tests {
         handle.join().expect("stub");
     }
 
-    /// `lookupProxyHost:port:`'s nil-server arm — a `proxy=` policy that
-    /// resolves to nothing closes the socket with "proxy unavailable"; no
-    /// direct dial is attempted.
+    /// With no current node, an unknown policy and DIRECT both produce
+    /// hasNewProxy=0, so this DoT socket uses the direct TLS transport.
     #[test]
     fn an_unresolvable_proxy_policy_dials_direct() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         let dot_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let dot_port = dot_l.local_addr().unwrap().port();
-        // One accept per policy iteration — each falls through to the
-        // direct DoT dial.
+        // Build the fixture before starting either handshake; this tests the
+        // chosen route, not scheduler latency during certificate setup.
+        let cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![
+                    CertificateDer::from(crate::doq::tests::pem_der(crate::doq::tests::LEAF_PEM)),
+                    CertificateDer::from(crate::doq::tests::pem_der(crate::doq::tests::CA_PEM)),
+                ],
+                PrivateKeyDer::try_from(crate::doq::tests::pem_der(crate::doq::tests::KEY_PEM))
+                    .expect("key"),
+            )
+            .expect("tls cfg");
+        let cfg = Arc::new(cfg);
+        // One accept per policy iteration — each is a direct DoT dial.
         let responder = std::thread::spawn(move || {
-            let cfg = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![
-                        CertificateDer::from(crate::doq::tests::pem_der(
-                            crate::doq::tests::LEAF_PEM,
-                        )),
-                        CertificateDer::from(crate::doq::tests::pem_der(crate::doq::tests::CA_PEM)),
-                    ],
-                    PrivateKeyDer::try_from(crate::doq::tests::pem_der(crate::doq::tests::KEY_PEM))
-                        .expect("key"),
+            dot_l.set_nonblocking(true).unwrap();
+            for _ in 0..2 {
+                crate::poller::poll_one(
+                    crate::poller::socket(&dot_l),
+                    crate::poller::POLLIN,
+                    crate::testscale::dur_secs(2).as_millis() as i32,
                 )
-                .expect("tls cfg");
-            let cfg = Arc::new(cfg);
-            for sock in dot_l.incoming().take(2) {
-                let sock = sock.unwrap();
+                .unwrap();
+                let (sock, _) = dot_l.accept().unwrap();
+                sock.set_nonblocking(false).unwrap();
+                sock.set_read_timeout(Some(crate::testscale::dur_secs(2)))
+                    .unwrap();
+                sock.set_write_timeout(Some(crate::testscale::dur_secs(2)))
+                    .unwrap();
                 let conn = rustls::ServerConnection::new(Arc::clone(&cfg)).unwrap();
                 let mut tls = rustls::StreamOwned::new(conn, sock);
                 while tls.conn.is_handshaking() {
@@ -8259,7 +8269,8 @@ mod tests {
                 "tls://127.0.0.1:{dot_port}#proxy={policy}&skip-cert-verify"
             ))
             .expect("dns server");
-            let mut r = resolver("127.0.0.1:1".parse().unwrap());
+            let mut r = resolver("127.0.0.1:1".parse().unwrap())
+                .with_timeout(crate::testscale::dur_secs(2));
             let mut pooled = r
                 .dial_pooled(&server)
                 .unwrap_or_else(|e| panic!("proxy={policy}: {e}"));

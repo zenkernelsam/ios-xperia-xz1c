@@ -42,6 +42,8 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 
 ## 测试结果
 
+新候选 `8552d054` 的首轮完整release是 **1696通过、2失败、194忽略，exit101**，14线程、158.06s、源码稳定。[原始结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-udp-control-v2-14.json)。失败是DoT测试的200ms握手夹具窗口，以及CONNECT测试在10ms默认嗅探窗口内没来得及送入请求；后者日志实际拨号目标为拦截IP，尚未解析CONNECT。二者同一exe隔离均通过，不能据此删除原失败。`60964550` 只修正夹具初始化/等待及明确HTTP场景配置，503与目标断言保留，还特意延迟30ms再送入CONNECT；两个定向测试通过。生产代码前缀均与855相同：[变动范围及证据](../core/artifacts/packet-tunnel-audit-2026-10-12/udp-control-fixture-scope.json)。当前正在重新构建并运行完整release，以下绿灯仍属于前一完整检查点。
+
 最新 `7523c1c2`：**1692 通过、0 失败、194 忽略，exit0**，14线程、87.99秒，前后源码不变。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-udp-proxy-v1-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-udp-proxy-v1-14.json)。新增普通DNS的代理路径、关联复用、失败/TC不直连、无额外UDP重试、策略解析、SOCKS缓冲和SS UoT发送推进回归。当前生产 exe 的独立本地复测及五目标交叉构建均通过。
 
 上一 `48c68f53`：**1685 通过、0 失败、194 忽略，exit0**，14线程、99.39秒，前后源码不变。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-query-clock-v1-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-query-clock-v1-14.json)。新增查询时钟、部分结果、主/备用池交叠和未转换 TLS 备用池的主路并发回归。首轮 DNS debug160/2/7（exit101）保留；两项唤醒窗口测试改为实际扣住 DNS 回复，核对窗口内不查询、窗口外确实查询以及等待中的两秒宽限，随后 DNS162/0/7 与额外桥接测试1/0通过。
