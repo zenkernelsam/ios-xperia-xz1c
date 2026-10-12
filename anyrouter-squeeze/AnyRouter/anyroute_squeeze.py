@@ -312,6 +312,24 @@ def jittered_wait(interval, jitter, extra_base=0.0):
     return max(interval + extra_base + random.uniform(-jitter, jitter), 1.0)
 
 
+def detect_lan_ip():
+    """探测本机在局域网中的 IP（不实际发包，仅用路由表选源地址）。
+    用于 --bind 非回环时提示其它机器该连哪个地址。失败返回 None。"""
+    s = None
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        return s.getsockname()[0]
+    except Exception:
+        return None
+    finally:
+        if s:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
 class Tee:
     """同时写到终端和日志文件（双写），用于 --log-file"""
 
@@ -1159,10 +1177,14 @@ def run_proxy(args, key):
         "verbose": args.verbose,
     })
 
+    bind = args.bind
+    exposed = bind not in ("127.0.0.1", "localhost", "::1")
+    lan_ip = detect_lan_ip() if exposed else None
+
     print("=" * 64)
     print(f"AnyRouter 自动重试代理（proxy）  v{VERSION}")
     print("=" * 64)
-    print(f"本地监听 : http://127.0.0.1:{args.port}/v1/responses")
+    print(f"本地监听 : http://{bind}:{args.port}/v1/responses")
     print(f"上游转发 : {args.base_url.rstrip('/')}/responses")
     print(f"模型     : {args.model}")
     print(f"重试间隔 : {args.interval}s ± {args.jitter}s"
@@ -1173,13 +1195,19 @@ def run_proxy(args, key):
     print("  [model_providers.custom] 的 base_url 改成：")
     print(f'    base_url = "http://127.0.0.1:{args.port}/v1"')
     print("（可运行: python3 anyroute_squeeze.py --apply-config 自动修改，含备份）")
+    if exposed:
+        print("\n⚠️  已绑定到非回环地址，局域网内其它机器也能连（本代理无鉴权，会共用你的 Key）。")
+        if lan_ip:
+            print(f"   其它机器请把 base_url 指向: http://{lan_ip}:{args.port}/v1")
+        else:
+            print(f"   其它机器请把 base_url 指向: http://<本机局域网IP>:{args.port}/v1")
     print("然后完全退出并重启 ChatGPT/Codex 应用。")
     print("Ctrl+C 随时退出", flush=True)
 
     try:
-        server = ProxyServer(("127.0.0.1", args.port), ProxyHandler)
+        server = ProxyServer((bind, args.port), ProxyHandler)
     except OSError as e:
-        print(f"错误：无法监听 127.0.0.1:{args.port}（{e}）。端口被占用？")
+        print(f"错误：无法监听 {bind}:{args.port}（{e}）。端口被占用？")
         sys.exit(1)
 
     try:
@@ -1288,6 +1316,8 @@ def main():
                    help="打印上游响应头（诊断 error decoding response body 用）")
     p.add_argument("--port", type=int, default=DEFAULT_PORT,
                    help=f"proxy 模式监听端口（默认 {DEFAULT_PORT}）")
+    p.add_argument("--bind", default="127.0.0.1",
+                   help="proxy 监听地址（默认 127.0.0.1 仅本机；设 0.0.0.0 让局域网其它机器连）")
     p.add_argument("--log-file", default=None,
                    help="同时把日志写入该文件（终端仍会输出）")
     p.add_argument("--early-headers", action="store_true",
