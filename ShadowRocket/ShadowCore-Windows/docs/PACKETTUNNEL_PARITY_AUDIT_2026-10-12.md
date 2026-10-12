@@ -117,6 +117,16 @@ DNS debug **155/0/7，exit0**；控制通道 **12/0，exit0**。新回归包括 
 
 首次代理连接/握手仍沿用后端构造路径；多个未缓存查询共享调度、其他传输的异步转换，以及地址UUID/sentinel对应的重建生命周期仍需继续对齐。
 
+## UDP 控制连接生命周期（当前候选验证中）
+
+`7523c1c2` 的 SOCKS UDP 关联只保留控制流，没有等待它的关闭事件。[修正预期后的 DNS 基线](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-udp-control-before-v2/result.json) 显示后续查询仍发到控制已关闭的旧 UDP 端点；[入站 SOCKS UDP 基线](../core/artifacts/packet-tunnel-audit-2026-10-12/socks-udp-control-before-v1/result.json) 的32/512/1400/1字节正常往返通过，控制FIN后却复用旧关联，下一包超时。两项probe均exit1，没有直接DNS/UDP旁路或假服务错误。
+
+原版 `tcpSocketDidDisconnect:withError:`（0x1000b7060）通知关闭并释放UDP及嵌套relay。继续追查 `upgradeRelay` 的block、`writeData:` 与 `supportsRetryForQueryId:otherId:` 还确认：替代relay保持waiting，下一次新写入才连接，已经发出的查询不会在关闭回调里自动重放。[完整补充IDA证据](../core/artifacts/packet-tunnel-audit-2026-10-12/udp-control-lazy-replacement-ida.json)、[行为契约](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-udp-control-contract.json)。
+
+中间 `6a222c6e` 曾让定向测试通过，却额外自动重发了旧查询，已纠正。其 [反例](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-udp-control-replay-negative-v2/result.json) 因186ms内重放旧请求而exit1；中间exe与初始测试均保留，不作为原版行为验收。当前 `8552d054` 注册全部关联的就绪来源、传播控制EOF，在复用前检查已到达的关闭事件，并把重新连接留到后续查询。原生待答查询保留查询时钟；兼容/加密驱动的完整时序仍待转换。
+
+SOCKS UDP入站与TUN都接收这些事件，终止的关联会移除；入站复用等待数组和回复缓冲，按范围映射事件，无需每次克隆全部目的地址，也不再复制每个入站UDP载荷。稳定大小的缓冲与事件注册回归保持零分配，数据事件不读取控制流。当前定向SOCKS13/0/3、DNS170/0/7均exit0，前后源码稳定；生产after、完整release和交叉构建尚未完成，因此上面的已验证版本仍是 `7523c1c2`。
+
 ## 查询级重试时钟
 
 历史基线 [8b187d4b 的静默 UDP](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-retry-clock-before-v1/result.json) 在没有TC回复、没有备用DNS池时，于0/1.51s发送、2.00s转TCP、4.04s关闭，baseline exit1。当前 `48c68f53` 的同类 [实际进程复测](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-retry-clock-after-v1/result.json) 在0/2.015/5.032s发送，6.559s结束，ID保持一致，没有TCP请求，exit0，与原版的正常定时点相符。
