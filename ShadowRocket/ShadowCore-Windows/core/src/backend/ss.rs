@@ -1327,6 +1327,13 @@ fn fill_tcp(r: &mut ReadSide, tcp: &TcpStreamBox, may_wait: bool) -> io::Result<
     // Everything before wire_off has been consumed. An awaited payload is
     // represented by its length, not a pointer into that consumed prefix.
     compact(r);
+    #[cfg(windows)]
+    if r.wire.capacity() == 0 && !tcp.wait_for_input(may_wait)? {
+        // Match the reference's readiness-before-growth ordering. An idle
+        // first read, timeout or empty EOF needs no 64 KiB payload allocation.
+        // Once allocated, steady-state receives still go straight into wire.
+        return Ok(0);
+    }
     let start = r.wire.len();
     // Reuse the existing allocation and its initialized partial record. A
     // small record never forces an extra full chunk on top of that prefix.
@@ -2476,6 +2483,55 @@ mod tests {
             stream.read(&mut out).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ss_native_initial_wait_does_not_allocate_a_wire_buffer() {
+        let (client, mut peer) = connected_pair();
+        let stream = test_stream(&[9u8; 32], &[5u8; 32], client);
+        stream
+            .set_read_timeout(Some(crate::testscale::dur_ms(20)))
+            .unwrap();
+        let mut state = stream.r.lock().unwrap();
+        assert_eq!(state.wire.capacity(), 0);
+        assert_eq!(
+            fill_tcp(&mut state, &stream.tcp, false).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(state.wire.capacity(), 0, "idle poll must not allocate wire");
+        assert_eq!(
+            fill_tcp(&mut state, &stream.tcp, true).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(
+            state.wire.capacity(),
+            0,
+            "timed-out wait must not allocate wire"
+        );
+
+        stream
+            .tcp
+            .set_read_timeout(Some(crate::testscale::dur_secs(2)))
+            .unwrap();
+        let wire = reply_records(&[9u8; 32], &[b"first reply"], false);
+        peer.write_all(&wire).unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+        while state.wire.len() < wire.len() {
+            assert!(fill_tcp(&mut state, &stream.tcp, true).unwrap() > 0);
+        }
+        assert_eq!(state.wire, wire, "peek must preserve the leading salt byte");
+        assert_eq!(fill_tcp(&mut state, &stream.tcp, true).unwrap(), 0);
+
+        let (client, peer) = connected_pair();
+        let empty = test_stream(&[9u8; 32], &[5u8; 32], client);
+        empty
+            .set_read_timeout(Some(crate::testscale::dur_secs(2)))
+            .unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+        let mut state = empty.r.lock().unwrap();
+        assert_eq!(fill_tcp(&mut state, &empty.tcp, true).unwrap(), 0);
+        assert_eq!(state.wire.capacity(), 0, "empty EOF must not allocate wire");
     }
 
     #[test]

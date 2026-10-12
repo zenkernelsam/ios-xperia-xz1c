@@ -219,54 +219,66 @@ impl TcpStreamBox {
         buf: &mut [std::mem::MaybeUninit<u8>],
         may_wait: bool,
     ) -> io::Result<usize> {
-        #[cfg(windows)]
-        {
+        if buf.is_empty() {
             self.check()?;
-            if buf.is_empty() {
-                return Ok(0);
-            }
-            let socket = poller::socket(self.socket());
-            // Already-available data needs only recv: no event reset, posted
-            // request or completion query on this hot path.
-            match poller::recv_tcp_uninit(socket, buf) {
-                Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock && may_wait && !self.raw.get() => {
+            return Ok(0);
+        }
+        let socket = poller::socket(self.socket());
+        self.read_with(may_wait, || poller::recv_tcp_uninit(socket, buf))
+    }
+
+    /// Wait before allocating an initial payload buffer. Peek consumes no
+    /// bytes; false is EOF. The caller must own the read direction between
+    /// this check and its receive, as the SS read-side lock does.
+    #[cfg(windows)]
+    pub(crate) fn wait_for_input(&self, may_wait: bool) -> io::Result<bool> {
+        let mut byte = [0u8; 1];
+        self.read_with(may_wait, || self.socket().peek(&mut byte))
+            .map(|n| n != 0)
+    }
+
+    #[cfg(windows)]
+    fn read_with(
+        &self,
+        may_wait: bool,
+        mut receive: impl FnMut() -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        self.check()?;
+        // Already-available data needs only recv: no event reset, posted
+        // request or completion query on this hot path.
+        match receive() {
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && may_wait && !self.raw.get() => {}
+            result => return result,
+        }
+        let timeout_ms = self.s.timeout_ms.load(std::sync::atomic::Ordering::Acquire);
+        let deadline = (timeout_ms != 0)
+            .then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms));
+        if self.receive_event.get().is_none() {
+            let event = windows_recv::event()?;
+            // A facade is !Sync and has at most one borrowed receive.
+            let _ = self.receive_event.set(event);
+        }
+        loop {
+            windows_recv::wait_readable(
+                self.socket(),
+                self.receive_event.get().expect("receive event initialized"),
+                deadline,
+                &self.s.cancelled,
+            )?;
+            self.check()?;
+            match receive() {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    // Another reader may consume readiness first. Re-arm
+                    // without treating a zero-byte notification as EOF or
+                    // giving this read a fresh timeout on every wakeup.
+                    if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
                 }
                 result => return result,
             }
-            let timeout_ms = self.s.timeout_ms.load(std::sync::atomic::Ordering::Acquire);
-            let deadline = (timeout_ms != 0)
-                .then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms));
-            if self.receive_event.get().is_none() {
-                let event = windows_recv::event()?;
-                // A facade is !Sync and has at most one borrowed receive.
-                let _ = self.receive_event.set(event);
-            }
-            loop {
-                windows_recv::wait_readable(
-                    self.socket(),
-                    self.receive_event.get().expect("receive event initialized"),
-                    deadline,
-                    &self.s.cancelled,
-                )?;
-                self.check()?;
-                match poller::recv_tcp_uninit(socket, buf) {
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        // Another reader may consume readiness first. Re-arm
-                        // without treating a zero-byte notification as EOF or
-                        // giving this read a fresh timeout on every wakeup.
-                        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
-                            return Err(io::ErrorKind::TimedOut.into());
-                        }
-                    }
-                    result => return result,
-                }
-            }
         }
-        #[cfg(unix)]
-        self.read_with(may_wait, || {
-            poller::recv_tcp_uninit(poller::socket(self.socket()), buf)
-        })
     }
 
     #[cfg(unix)]
