@@ -2,10 +2,14 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
-### Plain DNS proxy full release passed — 7523c1c2 (production/runtime/cross pending)
+### Plain DNS proxy production/runtime verified — 7523c1c2 (cross running)
 
-- Fullrelease1692passed/0failed/194ignored,exit0,87.99s,14threads,source stable (`full-udp-proxy-v1-14.log/json`); testexe SHAa6da77f96f2e3b1a565012b1ecaaa5cdbc9e65caa5decbcc7b8a548e632ff66d. Testbuild0,6m56s. Production build is running (`build-udp-proxy-production-v1.log`); no current runtime-after/cross result yet.
-- Independent proxy probe now checks two distinct DNS names per process, one retained SOCKS association, named IP/localhost nodes, a correctly keyed rule group, host alias, unknown-name current-node fallback, DIRECT and REJECT. Previous baseline shows direct bypass and is preserved. Read-only live IDA relay-upgrade details saved in `udp-proxy-upgrade-ida.json`; pooling/config-generation lifecycle remains separate follow-up.
+- Full release: 1692 passed / 0 failed / 194 ignored, exit 0, 87.99s, 14 threads, source stable (`full-udp-proxy-v1-14.log/json`). Test exe SHA a6da77f96f2e3b1a565012b1ecaaa5cdbc9e65caa5decbcc7b8a548e632ff66d; test build exit 0, 6m56s.
+- Production build exit 0, 3m43s; 11,932,672 B / 11.38 MiB, SHA 76ed049c1dda821ab759fef8cc6095078fbc02c216f14b85faa4a46eab92e63c. Imports exit 0, no libunwind.dll, 23 existing warnings; unused test-only dns import warning fixed. Preserved as checkpoint-7523c1c2.exe (`release-udp-proxy.json`).
+- Independent proxy probes `dns-udp-proxy-after-v1` and `dns-udp-proxy-after-idle-v1`: 7/7, exit 0 each. Named IP/localhost, group, host alias and unknown/current-node fallback each see 0 direct DNS / 2 relayed DNS / 1 retained UDP association; DIRECT and REJECT see 2 direct queries and no proxy commands. All seven idle windows: 3s CPU time/cycles increments 0, 2 threads; proxy private memory 3.39–3.54 MiB. Baseline bypass failures retained.
+- Current native fanout: 6/6, 7.98–34.90ms, correct AAAA-first/late discard, exit 0. Silent UDP at 0/2.012/5.025s, close 6.536s, stable ID/no TCP; fallback joins at 3.520s and primary wins before fallback reply, exit 0 each (`dns-fanout-after-udp-proxy`, `dns-retry-after-udp-proxy`, `dns-fallback-after-udp-proxy`).
+- Cache-HOL 10.11ms; existing TCP proxy-DNS bootstrap IP/localhost both pass; real 62s expiry returns old address in 32.11ms before refresh then the new address, exactly 2 DNS queries and clean TCP. All three probe exits 0 (`proxy-checkpoint-cache-runs.json`); refresh idle CPU/cycles 0, total process threads 2→5 without attribution to resolver worker count.
+- Five-target dev cross matrix is running (`cross-udp-proxy-v1/`). Read-only live IDA relay-upgrade evidence is saved in `udp-proxy-upgrade-ida.json`; pooling/config-generation lifecycle, initial proxy handshake scheduling, shared independent-query ownership and opaque transports remain open. Overall goal remains WORKING; no PacketTunnel runtime/performance-equivalence claim.
 
 ### Plain DNS proxy candidate — 7523c1c2 (focused gates pass; full/runtime pending)
 

@@ -2,7 +2,7 @@
 
 日期：2026-10-12。当前完整回归源码 `7523c1c2`；**完整复刻与原版性能等价仍未达成**。
 
-当前完整 release 回归：1685 通过、0 失败、194 忽略。`48c68f53` 已接入原生查询的统一重试时钟和备用池并入，生产构建、实际时序、缓存回归和五目标 dev 交叉构建均已验证；目标平台实机运行仍未验证。上一验证检查点 `8b187d4b` 的六场景进程复测、缓存回归和五个 dev 交叉构建均通过；非 Windows 实机运行仍未验证。不同未缓存查询、加密/混合 DNS 及其它功能缺口继续保留，不把这些进展当成全项目验收。
+当前完整 release 回归：1692 通过、0 失败、194 忽略。`7523c1c2` 已接入普通 DNS 的有效代理策略，生产构建、七种代理策略场景、原生发送/重试时序和缓存复测均已通过；当前五目标 dev 交叉构建正在验证。非 Windows 实机运行、独立多查询调度、混合/加密传输等仍未完成，不把单个阶段的通过当成全项目验收。
 
 ## 判断
 
@@ -26,7 +26,7 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 | OpenConnect | CSTP 存在，DTLS 数据通道缺失 | `backend/openconnect.rs` 明确记录；TCP 内承载会影响丢包场景表现 |
 | Provider 控制 | 多项 app-message 操作、运行中后端重载等仍未实现 | A107 动作表是调查记录，不是实现完成证明 |
 | Windows TUN/调度 | Wintun 存在且有历史管理员验证；事件调度尚不等价 | Windows 入站仍使用每连接 pipe/poll 线程，`RelayPool` 仅在 Unix 编译；本轮 SOCKS/SS 数字不代表 TUN 高并发 |
-| DNS/测速调度 | 原生 UDP/TCP 计划可并发，缓存、普通后台刷新与重入已有修复 | 原生查询时钟已修复；不同查询仍争用核心锁，混合/加密 DNS 和有效 UDP 代理策略仍需对齐，刷新取消尚未覆盖所有传输 |
+| DNS/测速调度 | 原生 UDP/TCP 计划可并发，缓存、后台刷新、重入和普通 DNS 代理已修复 | 不同查询仍争用核心锁，混合/加密 DNS 及动态连接重建仍需对齐，刷新取消尚未覆盖所有传输 |
 
 ## 本次修复和减少的开销
 
@@ -42,7 +42,7 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 
 ## 测试结果
 
-最新 `7523c1c2`：**1692 通过、0 失败、194 忽略，exit0**，14线程、87.99秒，前后源码不变。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-udp-proxy-v1-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-udp-proxy-v1-14.json)。新增普通DNS的代理路径、关联复用、失败/TC不直连、无额外UDP重试、策略解析、SOCKS缓冲和SS UoT发送推进回归。生产实测与当前交叉构建尚在验证。
+最新 `7523c1c2`：**1692 通过、0 失败、194 忽略，exit0**，14线程、87.99秒，前后源码不变。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-udp-proxy-v1-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-udp-proxy-v1-14.json)。新增普通DNS的代理路径、关联复用、失败/TC不直连、无额外UDP重试、策略解析、SOCKS缓冲和SS UoT发送推进回归。当前生产 exe 的独立本地复测均通过，五目标交叉构建正在验证。
 
 上一 `48c68f53`：**1685 通过、0 失败、194 忽略，exit0**，14线程、99.39秒，前后源码不变。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-query-clock-v1-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-query-clock-v1-14.json)。新增查询时钟、部分结果、主/备用池交叠和未转换 TLS 备用池的主路并发回归。首轮 DNS debug160/2/7（exit101）保留；两项唤醒窗口测试改为实际扣住 DNS 回复，核对窗口内不查询、窗口外确实查询以及等待中的两秒宽限，随后 DNS162/0/7 与额外桥接测试1/0通过。
 
@@ -99,7 +99,23 @@ DNS debug **155/0/7，exit0**；控制通道 **12/0，exit0**。新回归包括 
 
 缓存回归也通过：[慢查询期间的缓存命中](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-cache-after-native-fanout/result.json) 5.28ms；[代理 DNS 的字面量/localhost 引导](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-proxy-after-native-fanout/result.json) 两项成功，localhost约37.12ms；[真正等待62秒的过期刷新](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-refresh-after-native-fanout/result.json) 31.15ms先返回旧IP，释放刷新后返回新IP，总共两次DNS请求，均exit0。刷新后空闲3秒 CPU时间/周期0，私有内存3.51MiB、线程5；代码创建一个刷新worker，其余线程来源未归因。
 
-只读 live IDA 还确认了待办的具体边界：`fireTimeoutAtTime:`（`0x1000a4304`）按整个查询的 number 推进、在定时点优先完成已有部分答案，原生完整计划已经按该查询时钟运行，包含尚不可挂起传输的计划仍保留旧驱动；普通 DNS 的有效代理策略会进入 `setupRelay`（`0x1001c1788`），当前只对 TCP/DoT 选择代理链。现有 UDP 超时/TC 转 TCP 行为也需要单独核对，不能以基类 `canFallbackTransport`（返回0）作其原版证据。[后续行为契约与原始证据](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-retry-clock-contract.json)。
+只读 live IDA 还确认了待办的具体边界：`fireTimeoutAtTime:`（`0x1000a4304`）按整个查询的 number 推进、在定时点优先完成已有部分答案，原生完整计划已经按该查询时钟运行，包含尚不可挂起传输的计划仍保留旧驱动；普通 DNS 的有效代理策略会进入 `setupRelay`（`0x1001c1788`），现已按下节接入。静默 UDP 不再转 TCP；TC 的 RFC 恢复单独保留，不能以基类 `canFallbackTransport`（返回0）作其原版证据。[后续行为契约与原始证据](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-retry-clock-contract.json)。
+
+## 普通 DNS 的代理策略
+
+原版 `hasNewProxy`（0x100078a10）和 `DLWDNSPlainSocket connectWithServer:`（0x1001c1788）会把有效 `proxy=` 策略交给 relay；后端决定 UDP/UoT/L3 承载，DNS发送裸payload。`supportsRetryForQueryId:otherId:` 在relay存在时返回false。旧 `48c68f53` 的 [本地基线](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-udp-proxy-before-v1/result.json) 虽能完成请求，却让IP/localhost两种节点都收到零连接，DNS直接发出，probe exit1。
+
+`7523c1c2` 使用选中节点的 datagram 后端，保留关联并共享代理路径的Arc；普通、组、节点别名与当前节点回退都经过策略解析。DNS片段值会小写化，规则组名按原样查找，节点名再按大写索引查找；`DIRECT`/`REJECT`保持原版的nil代理语义，未知名称在有当前节点时回退到该节点。已声明但无法连接的代理不再降级成直连UDP/TCP，TC回复也不绕过代理。[逐项逆向契约](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-udp-proxy-contract.json)。
+
+定向 DNS168/0/7、SOCKS5 10/0/3、SS38/0/10均exit0，随后完整release1692/0/194通过。SOCKS UDP的稳定大小收发及WouldBlock回归测得零分配；SS UoT已接受的部分发送可在后续接收服务中排空，无需再发一个数据报。旧DNS166/2/7、167/1/7失败均保留，涉及缺失路径的错误直连假设和组名测试夹具。
+
+生产 exe SHA `76ed049c…` 的 [七场景实测](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-udp-proxy-after-v1/result.json) 与 [含空闲观测的复测](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-udp-proxy-after-idle-v1/result.json) 都是7/7、exit0。每个进程解析两个不同名称；五种有效代理策略均为直接 DNS 0次、代理 DNS 2次、保留同一 UDP 关联1条，没有改发TCP-DNS。DIRECT/REJECT两项为直接DNS各2次、无代理请求。七个3秒空闲窗口CPU时间/周期增量均0、线程2；代理场景私有内存约3.39–3.54MiB。仅证明这些本地场景，无高并发或原版性能等价结论。
+
+同一 exe 的 [原生六场景](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-fanout-after-udp-proxy/result.json) 6/6通过，保留全上游先发、AAAA先发及迟到回复丢弃。[静默UDP](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-retry-after-udp-proxy/result.json) 在0/2.012/5.025s发送，6.536s关闭，ID稳定且无TCP；[备用池](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-fallback-after-udp-proxy/result.json) 3.520s并入，主路在备用回复释放前完成，均exit0。
+
+[缓存命中](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-cache-after-udp-proxy/result.json) 在慢查询期间约10.11ms完成；[TCP代理DNS引导](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-proxy-after-udp-proxy/result.json) 的IP/localhost节点均通过；[实际62秒过期](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-refresh-after-udp-proxy/result.json) 约32.11ms先返回旧地址，再更新为新地址，恰好两次DNS请求、TCP流均清理。三个probe均exit0；刷新后3秒CPU时间/周期增量0，进程线程2→5，未把系统线程变化归因成解析器worker数。
+
+首次代理连接/握手仍沿用后端构造路径；多个未缓存查询共享调度、其他传输的异步转换，以及地址UUID/sentinel对应的重建生命周期仍需继续对齐。
 
 ## 查询级重试时钟
 
@@ -233,10 +249,10 @@ Bash Windows release 也构建通过（4m34s，exit 0），导入检查无 libun
 
 ## 体积、身份与复现
 
-当前 release（`48c68f53`）：**11,920,896 B（11.37 MiB）**；SHA-256 `cb7e4ee7928680b46d02e5effd7f5636abdcf734e6c512694fef72fc436f5052`。生产构建 exit0，4分12秒，比上一生产exe增加34.5KiB，未新增第三方依赖。[构建日志](../core/artifacts/packet-tunnel-audit-2026-10-12/build-query-clock-production-v1.log)。[导入检查](../core/artifacts/packet-tunnel-audit-2026-10-12/imports-query-clock-v1.log) exit 0、未见 libunwind.dll。Wintun 模式仍需要其驱动/DLL。PacketTunnel Mach-O 约 8.57 MiB，架构与系统框架依赖不同，文件大小不能作等价结论。release 保留 unwind，使用 LTO、单 codegen unit 与 strip。
+当前 release（`7523c1c2`）：**11,932,672 B（11.38 MiB）**；SHA-256 `76ed049c1dda821ab759fef8cc6095078fbc02c216f14b85faa4a46eab92e63c`。生产构建 exit0，3分43秒，比上一生产exe增加11.5KiB，未新增第三方依赖。[构建日志](../core/artifacts/packet-tunnel-audit-2026-10-12/build-udp-proxy-production-v1.log)。[导入检查](../core/artifacts/packet-tunnel-audit-2026-10-12/imports-udp-proxy-v1.log) exit0、未见 libunwind.dll。23项既有生产warning保留，测试专用dns导入warning已修复。Wintun 模式仍需要其驱动/DLL。PacketTunnel Mach-O 约 8.57 MiB，架构与系统框架依赖不同，文件大小不能作等价结论。release 保留 unwind，使用 LTO、单 codegen unit 与 strip。
 
 - 起始 HEAD：`34c812719f9e3673e9477179dd2d62af4aeeca40`，保持 `main`；从本检查点开始按用户要求每 5 分钟保存本地 commit，提交不代表验收。
-- 当前已通过回归的源指纹：`48c68f53e598a0c8e1759668ee979c0b11bec33732c7e89dadd48230381a2244`；SS 内存与吞吐数据主要对应 `25feb49ed156382e2ccc3f937c45b47f43f1623b66875d4dd54c102d3fc0e8c4`，所有旧 exe / 原始记录保留。
+- 当前已通过回归的源指纹：`7523c1c28abe192ac3949d3aaf1c42bf12e73789a6e7e4c32e961a1fcc94741b`；SS 内存与吞吐数据主要对应 `25feb49ed156382e2ccc3f937c45b47f43f1623b66875d4dd54c102d3fc0e8c4`，所有旧 exe / 原始记录保留。
 - 审计前 296 文件快照：`0eed41be6b4e521e310aeedc4af75fd8e5d48cab31e4cc9ddef82a79dd16fc5d`。
 - 审计前 exe SHA-256：`81ebf2260d4a2b7bcf74b7bac34acb86a4fd85b1cc89595b9168915eafa2c86e`。
 - PacketTunnel SHA-256：`973b3142b0e859296f6f3873cbc911a88883999cf5f830cf5a0105855a67c176`，image base `0x100000000`。
