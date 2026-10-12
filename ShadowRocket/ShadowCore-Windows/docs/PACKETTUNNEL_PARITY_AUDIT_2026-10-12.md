@@ -2,7 +2,7 @@
 
 日期：2026-10-12。状态：审计与改进进行中；**未通过完整复刻或原版性能等价验收**。
 
-当前候选 `b7c2584f` 进一步区分原版 ECH-only 的缓存条件，并按完整查询选项去重刷新任务。7项定向测试通过；完整 release 验证待完成。旧的全套失败和主动中止编译记录均保留，尚不据此宣称本候选已验收。
+当前候选 `b7c2584f` 进一步区分原版 ECH-only 的缓存条件，并按完整查询选项去重刷新任务。7项定向测试与完整 release 回归1668/0/194、exit0已通过；生产进程复测待完成。旧的全套失败和主动中止编译记录均保留，尚不据此宣称完整复刻或性能等价。
 
 当前刷新候选 `a2a7843d` 修正零时钟下未设置唤醒标记的边界，并修复一个固定300ms关闭的 HTTP 测试源站生命周期。前一候选完整回归有1项失败，原始日志保留；定向调试回归通过，新的完整 release 验证仍在进行。
 
@@ -54,7 +54,9 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 
 ## 测试结果
 
-最新 source `49d0fff8`：**1663 通过、0 失败、194 忽略，exit 0**，14 线程、59.33 秒，前后源码指纹一致。作用域嵌套/异常恢复、传输拥有者标记、嵌套节点缓存读取回归均通过。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-scope-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-scope-14.json)。
+最新 source `b7c2584f`：**1668 通过、0 失败、194 忽略，exit 0**，14 线程、70.38 秒、BelowNormal、0x3FFF 上限，前后源码指纹一致。包括缓存先完成、ECH-only 缓存条件、路由选项去重、低电量窗口和停止队列回归。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-refresh-v3-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-refresh-v3-14.json)。
+
+前一 source `49d0fff8`：**1663 通过、0 失败、194 忽略，exit 0**，14 线程、59.33 秒，前后源码指纹一致。作用域嵌套/异常恢复、传输拥有者标记、嵌套节点缓存读取回归均通过。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-scope-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-scope-14.json)。
 
 前一 source `3d0c713b`：**1660 通过、0 失败、194 忽略，exit 0**，14 线程、62.56 秒、BelowNormal、affinity 不超过 `0x3FFF`，前后指纹一致。三个共享缓存回归覆盖独立读取、原有缓存规则以及排队后的时钟和默认偏好。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-cache-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-cache-14.json)。
 

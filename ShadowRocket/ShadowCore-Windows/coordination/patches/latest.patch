@@ -1,239 +1,55 @@
+diff --git a/ShadowRocket/ShadowCore-Windows/README.md b/ShadowRocket/ShadowCore-Windows/README.md
+index b582d6e09ea0259db3bada7785469428af221ad8..a9c5d22b7cce4dadabc5fbe948768e15dc88c5e0 100644
+--- a/ShadowRocket/ShadowCore-Windows/README.md
++++ b/ShadowRocket/ShadowCore-Windows/README.md
+@@ -14,7 +14,7 @@ Devin 从 `START_DEVIN.md` 开始，依次阅读 `AGENTS.md`、`DEVIN_HANDOVER.m
+ & './core/scripts/gate70.ps1' build --release --bin shadowcore
+ ```
+ 
+-产物：`core/target/x86_64-pc-windows-gnullvm/release/shadowcore.exe`。2026-10-12 最新完整回归 1663 通过、0 失败、194 忽略（source `49d0fff8`，exit 0）；DNS 缓存复测中，慢查询不再阻塞另一条缓存命中；过代理 DNS 的重入隔离对照也通过；未命中查询和后台刷新仍需改进。已测 SS 检查点为 `25feb49e`：64 / 256 条初始空闲 SS 连接的私有内存相较前一正确版本减少约 20% / 23%；8 并发下载相较最初 Windows 基线仍回退约 8%–9%。五个跨平台 dev 目标也构建通过，但未做跨平台实机运行或原版 PacketTunnel 性能等价验收。详细范围、日志和限制见审计报告。
++产物：`core/target/x86_64-pc-windows-gnullvm/release/shadowcore.exe`。2026-10-12 最新完整回归 1668 通过、0 失败、194 忽略（source `b7c2584f`，exit 0）；DNS 缓存复测中，慢查询不再阻塞另一条缓存命中；过代理 DNS 的重入隔离对照也通过；后台刷新已接入并通过完整回归，实际缓存过期复测待完成；未命中查询的并发调度仍需改进。已测 SS 检查点为 `25feb49e`：64 / 256 条初始空闲 SS 连接的私有内存相较前一正确版本减少约 20% / 23%；8 并发下载相较最初 Windows 基线仍回退约 8%–9%。五个跨平台 dev 目标也构建通过，但未做跨平台实机运行或原版 PacketTunnel 性能等价验收。详细范围、日志和限制见审计报告。
+ 
+ 工具/缓存在 `.tools`，编译产物在 `core/target`，测试日志在 `core/artifacts`。
+ 当前会话每 5 分钟保存 Windows 本地检查点，并检查本项目范围的工作目录；其他项目已有改动保留。此定时任务只执行本地 commit，Devin 不并行改 Git 状态。
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-index c9a6f2356028b3aeae95dc86f65276b0db1b30b9..bb9425e30b71b85a47be3ed07c2b9daf332e8cbb 100644
+index bb9425e30b71b85a47be3ed07c2b9daf332e8cbb..46bbc6a7d23886e38b2e8159f28909a0f8574f4c 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-@@ -2,6 +2,13 @@
+@@ -2,11 +2,11 @@
  
  ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
  
-+### Current candidate — ECH-only cache contract and refresh intent (b7c2584f)
-+
-+- Source b7c2584f4d972c02d76edf40da4151decc7df9ad6059b0dcd0709627ba130b55. PacketTunnel resolveECH0x1000e0334 requires a fresh nonempty ECH blob for its cache completion, unlike ordinary lookup options0x40, which may return an address while refreshing ECH. ECH-only entries may have no IPs. The existing network completion matrix remains unchanged, matching processWithIp0x1000a46d0 rather than inventing a stricter network rule.
-+- Refresh coalescing now includes the complete ResolveOptions (normalized force-renew) so different routes/family intents are not merged. The stop test queues the same host with a different route and checks that only exact duplicates coalesce.
-+- Debug refresh5/0 and ECH-only2/0 pass,exit0 (`dns-refresh-debug-tests-v4.log`, `dns-refresh-ech-only-tests.log`). Zero-wake fix and deterministic HTTP fixture remain. No new full-suite result yet.
-+- The a2a7843d release test build was explicitly stopped (owned Cargo15000/Rustc50980 only) to include these evidence-driven fixes; exit -1, not a timeout/restart success. Prior e57 full1665/1/194 failure remains recorded.
-+
+-### Current candidate — ECH-only cache contract and refresh intent (b7c2584f)
++### Current source — background refresh (b7c2584f, full regression passed)
+ 
+ - Source b7c2584f4d972c02d76edf40da4151decc7df9ad6059b0dcd0709627ba130b55. PacketTunnel resolveECH0x1000e0334 requires a fresh nonempty ECH blob for its cache completion, unlike ordinary lookup options0x40, which may return an address while refreshing ECH. ECH-only entries may have no IPs. The existing network completion matrix remains unchanged, matching processWithIp0x1000a46d0 rather than inventing a stricter network rule.
+ - Refresh coalescing now includes the complete ResolveOptions (normalized force-renew) so different routes/family intents are not merged. The stop test queues the same host with a different route and checks that only exact duplicates coalesce.
+-- Debug refresh5/0 and ECH-only2/0 pass,exit0 (`dns-refresh-debug-tests-v4.log`, `dns-refresh-ech-only-tests.log`). Zero-wake fix and deterministic HTTP fixture remain. No new full-suite result yet.
++- Debug refresh5/0 and ECH-only2/0 pass,exit0 (`dns-refresh-debug-tests-v4.log`, `dns-refresh-ech-only-tests.log`). Zero-wake fix and deterministic HTTP fixture remain. Full release1668/0/194 exit0,14threads,70.38s,source stable (`full-native-dns-refresh-v3-14.log/json`). Production build running; real-expiry after-probe pending.
+ - The a2a7843d release test build was explicitly stopped (owned Cargo15000/Rustc50980 only) to include these evidence-driven fixes; exit -1, not a timeout/restart success. Prior e57 full1665/1/194 failure remains recorded.
+ 
  ### Current candidate — refresh wake sentinel and fixture lifetime (a2a7843d)
- 
- - Source a2a7843d476502ad6c1b004031f7148133878240e82aa6271f9570c9a2fc84f1. Unset wake deadline0 no longer opens a low-power window at relative time0; the ECH refresh regression now uses a stale-capable entry at clock0 to cover it.
-diff --git a/ShadowRocket/ShadowCore-Windows/core/src/dns_tunnel.rs b/ShadowRocket/ShadowCore-Windows/core/src/dns_tunnel.rs
-index c2d7d0b54fd6f95ec9682bcbf2b4cccf6b00fcb9..7511dac08aba4f499fe06103939b559c145c442a 100644
---- a/ShadowRocket/ShadowCore-Windows/core/src/dns_tunnel.rs
-+++ b/ShadowRocket/ShadowCore-Windows/core/src/dns_tunnel.rs
-@@ -199,7 +199,7 @@ impl DnsResult {
- /// `DLWDNSQuery`'s flag ivars folded into what a resolve call carries: the
- /// delegate-derived `supports*` bits, `preferIPv6`, `echOnly`, `mdns`, and the
- /// rule-manager's `allowPrivateIp`.
--#[derive(Clone, Copy, Debug)]
-+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
- pub struct ResolveOptions {
-     /// `preferIPv6` — AAAA completes the query early and wins `preferred_ip`.
-     pub prefer_ipv6: bool,
-@@ -718,6 +718,15 @@ impl ResolverContext {
-         {
-             let cache = self.entries.read().expect("dns cache");
-             let hit = cache.get(key.as_ref())?;
-+            // resolveECH:options:callbackQueue:block: (0x1000e0334)
-+            // accepts only a fresh nonempty ECH cache entry, even when
-+            // that entry has no addresses. Missing/expired ECH is queried.
-+            if opts.ech_only {
-+                return (hit.has_ech() && hit.expire >= now).then(|| CachedLookup {
-+                    result: hit.clone(),
-+                    refresh: false,
-+                });
-+            }
-             if !hit.has_any() {
-                 return None;
-             }
-@@ -1488,6 +1497,14 @@ impl Resolver {
-             let wake_active = self.low_power_wake_active(now);
-             let mut cache = self.context.entries.write().expect("dns cache");
-             if let Some(hit) = cache.get_mut(&key) {
-+                if opts.ech_only {
-+                    if hit.has_ech() && hit.expire >= now {
-+                        return Ok(hit.clone());
-+                    }
-+                    // ECH-only uses the expiry-preserving context read;
-+                    // an address alone is not its cached completion.
-+                    prior = None;
-+                } else
-                 // The usable-family gate — `preferIPv6` asks ip6 then ip4,
-                 // else ip4 then ip6; an entry carrying neither (an ECH-only
-                 // result) reads as a miss either way.
-@@ -5854,7 +5871,15 @@ mod tests {
-         if started.is_ok() {
-             let mut refresh = shared.refresh.lock().unwrap();
-             if let Some(worker) = refresh.as_mut() {
--                assert!(worker.enqueue("queued.test", a_only(), 61));
-+                let mut other_route = a_only();
-+                other_route.force_system = true;
-+                assert!(worker.enqueue("refresh.test", other_route, 61));
-+                assert!(worker.enqueue("refresh.test", other_route, 61));
-+                assert_eq!(
-+                    worker.pending_count(),
-+                    2,
-+                    "different route was coalesced away"
-+                );
-                 worker.stop();
-             }
-         }
-@@ -5939,6 +5964,82 @@ mod tests {
-         assert_eq!(updated.ech, Some(vec![1, 2, 3]));
-     }
- 
-+    #[test]
-+    fn ech_only_waits_for_new_ech_instead_of_returning_an_old_address() {
-+        let (address, seen, release, peer) = held_refresh_peer(true);
-+        let mut upstreams = Upstreams::new();
-+        upstreams.push(Pool::Fallback, DnsServer::udp(address));
-+        let mut resolver = Resolver::new(upstreams);
-+        resolver.save_ip("ech-required.test", "93.184.216.7".parse().unwrap(), 300, 0);
-+        let shared = Arc::new(SharedResolver::new(resolver));
-+        let reader = Arc::clone(&shared);
-+        let opts = ResolveOptions {
-+            supports_https: true,
-+            ech_only: true,
-+            ..a_only()
-+        };
-+        let (tx, rx) = std::sync::mpsc::channel();
-+        let caller = thread::spawn(move || {
-+            let _ = tx.send(reader.resolve("ech-required.test", &opts, 1));
-+        });
-+        let started = seen.recv_timeout(crate::testscale::dur_secs(1));
-+        let early = rx.recv_timeout(crate::testscale::dur_ms(100));
-+        let premature = early.is_ok();
-+        let _ = release.send(());
-+        let answer = match early {
-+            Ok(answer) => answer,
-+            Err(_) => rx.recv_timeout(crate::testscale::dur_secs(2)).unwrap(),
-+        };
-+        caller.join().unwrap();
-+        peer.join().unwrap();
-+        assert!(started.is_ok());
-+        assert!(!premature, "ECH-only completed from an address without ECH");
-+        assert_eq!(answer.unwrap().ech, Some(vec![1, 2, 3]));
-+        assert!(
-+            shared.refresh.lock().unwrap().is_none(),
-+            "ECH-only is a foreground lookup"
-+        );
-+    }
-+
-+    #[test]
-+    fn ech_only_accepts_a_fresh_blob_without_addresses_and_preserves_expiry() {
-+        let resolver = Resolver::new(Upstreams::new());
-+        resolver.context.entries.write().unwrap().insert(
-+            "ech-only.test".into(),
-+            DnsResult {
-+                ech: Some(vec![9, 8, 7]),
-+                expire: 60,
-+                ..Default::default()
-+            },
-+        );
-+        let shared = SharedResolver::new(resolver);
-+        let mut opts = ResolveOptions {
-+            supports_https: true,
-+            ech_only: true,
-+            ..a_only()
-+        };
-+        assert_eq!(
-+            shared.resolve("ech-only.test", &opts, 60).unwrap().ech,
-+            Some(vec![9, 8, 7])
-+        );
-+        assert!(shared
-+            .resolve("ech-only.test", &opts, 61)
-+            .unwrap()
-+            .ech
-+            .is_none());
-+        assert_eq!(
-+            shared.context.entries.read().unwrap()["ech-only.test"].expire,
-+            60
-+        );
-+        opts.force_renew = true;
-+        assert!(shared
-+            .resolve("ech-only.test", &opts, 1)
-+            .unwrap()
-+            .ech
-+            .is_none());
-+        assert!(shared.refresh.lock().unwrap().is_none());
-+    }
-+
-     #[test]
-     fn low_power_stale_and_exact_expiry_hits_do_not_spawn_refresh_work() {
-         let mut resolver = Resolver::new(Upstreams::new());
-diff --git a/ShadowRocket/ShadowCore-Windows/core/src/dns_tunnel/refresh.rs b/ShadowRocket/ShadowCore-Windows/core/src/dns_tunnel/refresh.rs
-index 97c009a78258a3143abeef6fc763dc906ec60316..610600a6c0ebf99078799fefc137558d5f009edb 100644
---- a/ShadowRocket/ShadowCore-Windows/core/src/dns_tunnel/refresh.rs
-+++ b/ShadowRocket/ShadowCore-Windows/core/src/dns_tunnel/refresh.rs
-@@ -14,12 +14,11 @@ use std::time::Instant;
- #[derive(Clone, Hash, PartialEq, Eq)]
- struct Key {
-     host: Arc<str>,
--    https: bool,
-+    options: ResolveOptions,
- }
- 
- struct Job {
-     key: Key,
--    options: ResolveOptions,
-     now: u64,
-     queued_at: Instant,
- }
-@@ -57,7 +56,7 @@ impl Worker {
-                             .map_err(|_| "DNS refresh owner poisoned".to_string())?;
-                         let _scope = DialResolveScope::enter();
-                         let now = job.now.saturating_add(job.queued_at.elapsed().as_secs());
--                        owner.resolve(&job.key.host, &job.options, now)
-+                        owner.resolve(&job.key.host, &job.key.options, now)
-                     }));
-                     active.completed.fetch_add(1, Ordering::Relaxed);
-                     if !matches!(result, Ok(Ok(_))) {
-@@ -95,9 +94,12 @@ impl Worker {
-         if self.stopped() {
-             return false;
-         }
-+        // Re-query the cache outcome, but preserve every routing/family
-+        // option in the coalescing key. Distinct intents are separate jobs.
-+        options.force_renew = true;
-         let key = Key {
-             host: Arc::from(host.trim_end_matches('.').to_ascii_lowercase()),
--            https: options.supports_https,
-+            options,
-         };
-         let mut pending = self.state.pending.lock().unwrap();
-         if !pending.insert(key.clone()) {
-@@ -105,10 +107,8 @@ impl Worker {
-         }
-         // The cached answer has already been selected. Re-entering the
-         // ordinary cache gate here would turn a refresh into another hit.
--        options.force_renew = true;
-         let job = Job {
-             key: key.clone(),
--            options,
-             now,
-             queued_at: Instant::now(),
-         };
-@@ -138,6 +138,11 @@ impl Worker {
-             self.state.failed.load(Ordering::Relaxed),
-         )
-     }
-+
-+    #[cfg(test)]
-+    pub(super) fn pending_count(&self) -> usize {
-+        self.state.pending.lock().unwrap().len()
-+    }
- }
- 
- impl Drop for Worker {
 diff --git a/ShadowRocket/ShadowCore-Windows/docs/PACKETTUNNEL_PARITY_AUDIT_2026-10-12.md b/ShadowRocket/ShadowCore-Windows/docs/PACKETTUNNEL_PARITY_AUDIT_2026-10-12.md
-index 3d65100ccde67137a7f940ae1e1baafc1ec73892..075d63071b65fe0664e59dec81c44cb8fb9fb250 100644
+index 075d63071b65fe0664e59dec81c44cb8fb9fb250..50548a558e06fedbac15026133458640d6f57fd2 100644
 --- a/ShadowRocket/ShadowCore-Windows/docs/PACKETTUNNEL_PARITY_AUDIT_2026-10-12.md
 +++ b/ShadowRocket/ShadowCore-Windows/docs/PACKETTUNNEL_PARITY_AUDIT_2026-10-12.md
-@@ -2,6 +2,8 @@
+@@ -2,7 +2,7 @@
  
  日期：2026-10-12。状态：审计与改进进行中；**未通过完整复刻或原版性能等价验收**。
  
-+当前候选 `b7c2584f` 进一步区分原版 ECH-only 的缓存条件，并按完整查询选项去重刷新任务。7项定向测试通过；完整 release 验证待完成。旧的全套失败和主动中止编译记录均保留，尚不据此宣称本候选已验收。
-+
+-当前候选 `b7c2584f` 进一步区分原版 ECH-only 的缓存条件，并按完整查询选项去重刷新任务。7项定向测试通过；完整 release 验证待完成。旧的全套失败和主动中止编译记录均保留，尚不据此宣称本候选已验收。
++当前候选 `b7c2584f` 进一步区分原版 ECH-only 的缓存条件，并按完整查询选项去重刷新任务。7项定向测试与完整 release 回归1668/0/194、exit0已通过；生产进程复测待完成。旧的全套失败和主动中止编译记录均保留，尚不据此宣称完整复刻或性能等价。
+ 
  当前刷新候选 `a2a7843d` 修正零时钟下未设置唤醒标记的边界，并修复一个固定300ms关闭的 HTTP 测试源站生命周期。前一候选完整回归有1项失败，原始日志保留；定向调试回归通过，新的完整 release 验证仍在进行。
  
- 当前候选 `e57e0fa8` 正在验证缓存先完成、刷新在后台执行的行为，并接入 UDP 域名解析和控制查询。实际缓存过期基线显示，旧版等待刷新约531ms后才返回新答案；原版应先交付可用旧缓存。类型检查通过，运行回归尚未完成。下方已验证结果仍按各自源码身份记录。
+@@ -54,7 +54,9 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
+ 
+ ## 测试结果
+ 
+-最新 source `49d0fff8`：**1663 通过、0 失败、194 忽略，exit 0**，14 线程、59.33 秒，前后源码指纹一致。作用域嵌套/异常恢复、传输拥有者标记、嵌套节点缓存读取回归均通过。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-scope-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-scope-14.json)。
++最新 source `b7c2584f`：**1668 通过、0 失败、194 忽略，exit 0**，14 线程、70.38 秒、BelowNormal、0x3FFF 上限，前后源码指纹一致。包括缓存先完成、ECH-only 缓存条件、路由选项去重、低电量窗口和停止队列回归。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-refresh-v3-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-refresh-v3-14.json)。
++
++前一 source `49d0fff8`：**1663 通过、0 失败、194 忽略，exit 0**，14 线程、59.33 秒，前后源码指纹一致。作用域嵌套/异常恢复、传输拥有者标记、嵌套节点缓存读取回归均通过。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-scope-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-scope-14.json)。
+ 
+ 前一 source `3d0c713b`：**1660 通过、0 失败、194 忽略，exit 0**，14 线程、62.56 秒、BelowNormal、affinity 不超过 `0x3FFF`，前后指纹一致。三个共享缓存回归覆盖独立读取、原有缓存规则以及排队后的时钟和默认偏好。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-cache-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-cache-14.json)。
+ 

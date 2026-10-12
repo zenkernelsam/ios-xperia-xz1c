@@ -2,11 +2,11 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
-### Current candidate — ECH-only cache contract and refresh intent (b7c2584f)
+### Current source — background refresh (b7c2584f, full regression passed)
 
 - Source b7c2584f4d972c02d76edf40da4151decc7df9ad6059b0dcd0709627ba130b55. PacketTunnel resolveECH0x1000e0334 requires a fresh nonempty ECH blob for its cache completion, unlike ordinary lookup options0x40, which may return an address while refreshing ECH. ECH-only entries may have no IPs. The existing network completion matrix remains unchanged, matching processWithIp0x1000a46d0 rather than inventing a stricter network rule.
 - Refresh coalescing now includes the complete ResolveOptions (normalized force-renew) so different routes/family intents are not merged. The stop test queues the same host with a different route and checks that only exact duplicates coalesce.
-- Debug refresh5/0 and ECH-only2/0 pass,exit0 (`dns-refresh-debug-tests-v4.log`, `dns-refresh-ech-only-tests.log`). Zero-wake fix and deterministic HTTP fixture remain. No new full-suite result yet.
+- Debug refresh5/0 and ECH-only2/0 pass,exit0 (`dns-refresh-debug-tests-v4.log`, `dns-refresh-ech-only-tests.log`). Zero-wake fix and deterministic HTTP fixture remain. Full release1668/0/194 exit0,14threads,70.38s,source stable (`full-native-dns-refresh-v3-14.log/json`). Production build running; real-expiry after-probe pending.
 - The a2a7843d release test build was explicitly stopped (owned Cargo15000/Rustc50980 only) to include these evidence-driven fixes; exit -1, not a timeout/restart success. Prior e57 full1665/1/194 failure remains recorded.
 
 ### Current candidate — refresh wake sentinel and fixture lifetime (a2a7843d)
