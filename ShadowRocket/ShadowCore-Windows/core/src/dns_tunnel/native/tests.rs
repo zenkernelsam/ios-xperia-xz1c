@@ -2,7 +2,7 @@ use super::super::{cancel::Cancel, DnsResult, Pool, ResolveOptions, SharedResolv
 use super::*;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
 use std::thread;
 
 fn udp() -> UdpSocket {
@@ -605,5 +605,265 @@ fn opaque_fallback_keeps_primary_native_fanout_for_host_and_packet_queries() {
             matches!(unused_tls.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
             "an unneeded TLS fallback was dialed"
         );
+    }
+}
+
+type ProxyQuestions = Arc<Mutex<Vec<(String, u16, u16)>>>;
+
+fn socks_dns_peer(
+    serves: usize,
+    truncated: bool,
+) -> (SocketAddr, ProxyQuestions, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let relay = udp();
+    let relay_port = relay.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_peer = Arc::clone(&seen);
+    let worker = thread::spawn(move || {
+        let mut control = accept(&listener);
+        control
+            .set_read_timeout(Some(crate::testscale::dur_secs(10)))
+            .unwrap();
+        let mut hello = [0u8; 2];
+        control.read_exact(&mut hello).unwrap();
+        assert_eq!(hello[0], 5);
+        let mut methods = vec![0; hello[1] as usize];
+        control.read_exact(&mut methods).unwrap();
+        assert!(methods.contains(&0));
+        control.write_all(&[5, 0]).unwrap();
+        let mut command = [0u8; 4];
+        control.read_exact(&mut command).unwrap();
+        assert_eq!(
+            &command[..3],
+            &[5, 3, 0],
+            "plain DNS must use the node's UDP associate"
+        );
+        let address_len = match command[3] {
+            1 => 6,
+            4 => 18,
+            3 => {
+                let mut size = [0];
+                control.read_exact(&mut size).unwrap();
+                size[0] as usize + 2
+            }
+            _ => panic!("invalid request address type"),
+        };
+        control.read_exact(&mut vec![0u8; address_len]).unwrap();
+        let mut bound = vec![5, 0, 0, 1, 127, 0, 0, 1];
+        bound.extend_from_slice(&relay_port.to_be_bytes());
+        control.write_all(&bound).unwrap();
+        for _ in 0..serves {
+            let (packet, from) = receive(&relay);
+            assert_eq!(&packet[..3], &[0, 0, 0]);
+            let (host, offset) = match packet[3] {
+                1 => (
+                    Ipv4Addr::new(packet[4], packet[5], packet[6], packet[7]).to_string(),
+                    8,
+                ),
+                3 => {
+                    let n = packet[4] as usize;
+                    (String::from_utf8(packet[5..5 + n].to_vec()).unwrap(), 5 + n)
+                }
+                _ => panic!("unexpected outbound address type"),
+            };
+            let port = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
+            let query = &packet[offset + 2..];
+            seen_peer
+                .lock()
+                .unwrap()
+                .push((host, port, question_type(query)));
+            let mut response = reply(query, if truncated { &[] } else { &[93, 184, 216, 8] });
+            if truncated {
+                response[2] |= 2;
+            }
+            let mut framed = vec![0, 0, 0, 1, 127, 0, 0, 1];
+            framed.extend_from_slice(&port.to_be_bytes());
+            framed.extend_from_slice(&response);
+            relay.send_to(&framed, from).unwrap();
+        }
+        // The DNS socket owns the associate control connection until it is
+        // dropped; premature close or an extra TCP association cannot pass.
+        assert_eq!(control.read(&mut [0u8; 1]).unwrap(), 0);
+        if serves == 0 {
+            // The silent-peer case records every datagram after the query
+            // ends, so retry ticks cannot hide behind a canned response.
+            relay.set_nonblocking(true).unwrap();
+            let mut wire = [0u8; 2048];
+            while let Ok((n, _)) = relay.recv_from(&mut wire) {
+                assert_eq!(&wire[..4], &[0, 0, 0, 1]);
+                seen_peer.lock().unwrap().push((
+                    "silent".into(),
+                    u16::from_be_bytes([wire[8], wire[9]]),
+                    question_type(&wire[10..n]),
+                ));
+            }
+        }
+    });
+    (address, seen, worker)
+}
+
+fn proxy_resolver(dns: DnsServer, node: SocketAddr, host: &str) -> Resolver {
+    resolver(vec![dns]).with_proxy_paths(std::collections::HashMap::from([(
+        "hop".into(),
+        vec![crate::backend::Server {
+            kind: "Socks5".into(),
+            host: host.into(),
+            port: node.port(),
+            udp: 1,
+            ..Default::default()
+        }],
+    )]))
+}
+
+#[test]
+fn plain_dns_proxy_reuses_association_and_preserves_destination() {
+    for (node_host, dns_host) in [
+        ("127.0.0.1", "127.0.0.1"),
+        ("localhost", "resolver.audit.invalid"),
+    ] {
+        let direct = udp();
+        let port = direct.local_addr().unwrap().port();
+        let (node, seen, worker) = socks_dns_peer(2, false);
+        let server = DnsServer::parse(&format!("udp://{dns_host}:{port}#proxy=hop")).unwrap();
+        let mut resolver = proxy_resolver(server, node, node_host);
+        for host in ["first-proxy.test", "second-proxy.test"] {
+            assert_eq!(
+                resolver.resolve(host, &a_only(), 0).unwrap().ip4,
+                Some(Ipv4Addr::new(93, 184, 216, 8))
+            );
+        }
+        assert!(matches!(
+            resolver.sockets.values().next(),
+            Some(Pooled::Relay(_))
+        ));
+        drop(resolver);
+        worker.join().unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(dns_host.into(), port, 1), (dns_host.into(), port, 1)]
+        );
+        direct.set_nonblocking(true).unwrap();
+        assert!(
+            matches!(direct.recv_from(&mut [0u8; 2048]), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+            "proxy-bound DNS leaked directly to the resolver"
+        );
+    }
+}
+
+#[test]
+fn truncated_proxy_dns_never_opens_a_direct_fallback() {
+    let direct = udp();
+    let tcp = TcpListener::bind(direct.local_addr().unwrap()).unwrap();
+    tcp.set_nonblocking(true).unwrap();
+    let (node, _, worker) = socks_dns_peer(1, true);
+    let server =
+        DnsServer::parse(&format!("udp://{}#proxy=hop", direct.local_addr().unwrap())).unwrap();
+    let mut resolver = proxy_resolver(server, node, "127.0.0.1");
+    let query = dns::query_a(0x3535, "tc-proxy.test").unwrap();
+    let answer = resolver.resolve_wire(&query, 0).unwrap();
+    assert!(dns::parse(&answer).unwrap().truncated);
+    assert_eq!(&answer[..2], &0x3535u16.to_be_bytes());
+    drop(resolver);
+    worker.join().unwrap();
+    direct.set_nonblocking(true).unwrap();
+    assert!(
+        matches!(direct.recv_from(&mut [0u8; 2048]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+    );
+    assert!(
+        matches!(tcp.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+        "TC bypassed the proxy"
+    );
+}
+
+#[test]
+fn failed_valid_proxy_does_not_fall_through_to_direct_dns() {
+    let direct = udp();
+    let tcp = TcpListener::bind(direct.local_addr().unwrap()).unwrap();
+    tcp.set_nonblocking(true).unwrap();
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let node = closed.local_addr().unwrap();
+    drop(closed);
+    let server =
+        DnsServer::parse(&format!("udp://{}#proxy=hop", direct.local_addr().unwrap())).unwrap();
+    let mut resolver = proxy_resolver(server.clone(), node, "127.0.0.1");
+    assert!(resolver.resolve("failed-proxy.test", &a_only(), 0).is_err());
+    let query = dns::query_a(3, "failed-proxy.test").unwrap();
+    assert!(resolver.exchange_stream_raw(&server, &query, 3).is_err());
+    direct.set_nonblocking(true).unwrap();
+    assert!(
+        matches!(direct.recv_from(&mut [0u8; 2048]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+    );
+    assert!(matches!(tcp.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+}
+
+#[test]
+fn proxied_dns_has_no_plain_udp_retry_ticks() {
+    let direct = udp();
+    let (node, seen, worker) = socks_dns_peer(0, false);
+    let server =
+        DnsServer::parse(&format!("udp://{}#proxy=hop", direct.local_addr().unwrap())).unwrap();
+    let mut resolver = proxy_resolver(server, node, "127.0.0.1");
+    assert!(resolver.resolve("silent-proxy.test", &a_only(), 0).is_err());
+    drop(resolver);
+    worker.join().unwrap();
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "the relay query was retransmitted as raw UDP"
+    );
+    direct.set_nonblocking(true).unwrap();
+    assert!(
+        matches!(direct.recv_from(&mut [0u8; 2048]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+    );
+}
+
+#[test]
+fn selected_group_and_aliases_share_paths_and_apply_proxy_host_guards() {
+    let path: Arc<[crate::backend::Server]> = vec![crate::backend::Server {
+        kind: "Socks5".into(),
+        host: "node.test".into(),
+        port: 1080,
+        ..Default::default()
+    }]
+    .into();
+    let resolver = Resolver::new(Upstreams::new())
+        .with_shared_proxy_paths(std::collections::HashMap::from([
+            ("hop".into(), Arc::clone(&path)),
+            ("alias".into(), Arc::clone(&path)),
+        ]))
+        .with_rules(Arc::new(
+            // DNS fragments lowercase their values; rule-group keys remain
+            // verbatim. Selected node names then use the uppercase index.
+            crate::rules::load("[Proxy Group]\ndns-node = select, hop\n").unwrap(),
+        ));
+    assert!(Arc::ptr_eq(
+        &resolver.proxy_paths["HOP"],
+        &resolver.proxy_paths["ALIAS"]
+    ));
+    let server = DnsServer::parse("udp://127.0.0.1:53#proxy=DNS-NODE").unwrap();
+    assert!(resolver.proxy_over_host(&server, "node.test"));
+    assert!(!resolver.proxy_over_host(&server, "other.test"));
+    let mut direct = server.clone();
+    direct.is_direct = true;
+    assert!(resolver.effective_proxy(&direct).is_none());
+    assert!(resolver
+        .effective_proxy(&DnsServer::parse("udp://127.0.0.1:53#proxy=missing").unwrap())
+        .is_none());
+
+    let current = Resolver::new(Upstreams::new())
+        .with_shared_proxy_paths(std::collections::HashMap::from([("PROXY".into(), path)]));
+    assert_eq!(
+        current
+            .effective_proxy(&DnsServer::parse("udp://127.0.0.1:53#proxy=missing").unwrap())
+            .as_deref(),
+        Some("PROXY")
+    );
+    for builtin in ["direct", "REJECT", "reject-drop", ""] {
+        assert!(current
+            .effective_proxy(
+                &DnsServer::parse(&format!("udp://127.0.0.1:53#proxy={builtin}")).unwrap()
+            )
+            .is_none());
     }
 }

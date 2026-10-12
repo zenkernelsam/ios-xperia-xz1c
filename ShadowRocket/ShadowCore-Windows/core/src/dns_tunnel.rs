@@ -996,7 +996,10 @@ impl Resolver {
         mut self,
         servers: std::collections::HashMap<String, String>,
     ) -> Resolver {
-        self.proxy_servers = servers;
+        self.proxy_servers = servers
+            .into_iter()
+            .map(|(name, host)| (name.to_uppercase(), host))
+            .collect();
         self
     }
 
@@ -1018,6 +1021,10 @@ impl Resolver {
         mut self,
         paths: std::collections::HashMap<String, Arc<[crate::backend::Server]>>,
     ) -> Resolver {
+        let paths: std::collections::HashMap<_, _> = paths
+            .into_iter()
+            .map(|(name, path)| (name.to_uppercase(), path))
+            .collect();
         for (name, path) in &paths {
             if let Some(node) = path.first() {
                 self.proxy_servers
@@ -1036,11 +1043,30 @@ impl Resolver {
             return None;
         }
         let policy = server.proxy()?;
+        if policy.is_empty() {
+            return None;
+        }
+        // initWithPolicy: latches TAILSCALE before the group lookup.
+        if policy.eq_ignore_ascii_case("TAILSCALE") {
+            return Some("TAILSCALE".into());
+        }
         let (name, _) = self.rules_ref().resolve_policy(policy);
-        (name.eq_ignore_ascii_case("TAILSCALE")
+        let name = name.to_uppercase();
+        if name == "DIRECT" || name == "REJECT" || name.starts_with("REJECT-") {
+            return None;
+        }
+        if name == "TAILSCALE"
             || self.proxy_paths.contains_key(&name)
-            || self.proxy_servers.contains_key(&name))
-        .then_some(name)
+            || self.proxy_servers.contains_key(&name)
+        {
+            Some(name)
+        } else if self.proxy_paths.contains_key("PROXY") || self.proxy_servers.contains_key("PROXY")
+        {
+            // serverWithName:group: falls back to the selected/current node.
+            Some("PROXY".into())
+        } else {
+            None
+        }
     }
 
     fn proxy_path(&self, server: &DnsServer) -> io::Result<Option<Arc<[crate::backend::Server]>>> {
@@ -7121,7 +7147,8 @@ mod tests {
     /// proxy's own hostname on the gated writes; any other name rides it.
     #[test]
     fn a_proxy_bound_server_never_resolves_the_proxys_host() {
-        let (at, handle) = stub(1, 0, [93, 184, 216, 70], 60);
+        let observed = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = observed.local_addr().unwrap();
         let mut ups = Upstreams::new();
         ups.push(
             Pool::System,
@@ -7138,12 +7165,15 @@ mod tests {
             .resolve("node.test", &ResolveOptions::default(), 1)
             .expect("empty ok");
         assert!(!res.has_any(), "the self-resolution is refused");
-        // A different host writes the same server normally.
-        let res = r
+        // This fixture declares a node identity but has no dialable path.
+        // Another name must not silently reach the resolver directly.
+        assert!(r
             .resolve("other.test", &ResolveOptions::default(), 1)
-            .expect("resolved");
-        assert_eq!(res.ip4, Some(Ipv4Addr::new(93, 184, 216, 70)));
-        handle.join().expect("stub");
+            .is_err());
+        observed.set_nonblocking(true).unwrap();
+        assert!(
+            matches!(observed.recv_from(&mut [0u8; 2048]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        );
     }
 
     /// `addDNSAddress:to:type:3` marks the direct pool `isDirect`, and a
@@ -8251,11 +8281,10 @@ mod tests {
         }
     }
 
-    /// The DobSocket election is class-scoped — only a `DotSocket` (TCP/TLS)
-    /// is one. A `proxy=` key on a plain UDP server keeps the datagram
-    /// socket, matching `createSocketWithServer:`'s class table.
+    /// With no selected/current proxy server, hasNewProxy is false and a
+    /// plain DNS socket stays direct. A valid policy is tested via relay.
     #[test]
-    fn a_proxy_policy_on_a_udp_server_keeps_the_plain_socket() {
+    fn an_unknown_udp_proxy_without_a_current_node_keeps_the_plain_socket() {
         let server = DnsServer::parse("127.0.0.1:5053#proxy=x").expect("dns server");
         assert_eq!(server.proxy(), Some("x"));
         let mut r = resolver("127.0.0.1:1".parse().unwrap());

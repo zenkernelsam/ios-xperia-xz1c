@@ -1139,6 +1139,9 @@ pub(crate) fn uot_addr(host: &str, port: u16) -> Result<Vec<u8>, String> {
     Ok(a)
 }
 
+#[cfg(test)]
+mod datagram_progress_tests;
+
 /// The `DLWUoTBackend` datagram channel: UoT frames on the stream the TCP
 /// path built. Writes are `[addr][len:2][payload]` on v1 — the address
 /// rides every packet — and `[01][std-addr][len:2][payload]` once then

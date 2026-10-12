@@ -851,6 +851,9 @@ impl Datagrams for SocksUdp {
 }
 
 #[cfg(test)]
+mod buffer_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -2,6 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Plain DNS proxy candidate — 7523c1c2 (focused gates pass; full/runtime pending)
+
+- Source7523c1c28abe192ac3949d3aaf1c42bf12e73789a6e7e4c32e961a1fcc94741b. DNS168/0/7,Socks5 10/0/3,SS38/0/10,all exit0 with stable source (`udp-proxy-dns-debug-v3`, `udp-proxy-socks-debug-v1`, `udp-proxy-ss-debug-v1` logs/json). New tests cover actual SOCKS UDP association reuse, literal/hostname bootstrap and DNS destinations, TC/refusal no-direct fallback, relay no-retry, shared path aliases/group lookup, steady send/receive/WouldBlock zero allocations, and accepted SS UoT output draining without another send.
+- Earlier DNS166/2/7 and167/1/7 failures retained. A map-only proxy fixture no longer assumes its missing dial path may send directly. Group fixture now respects the binary's distinct normalization: DNS fragment values lowercase; rule-group keys exact; selected node lookup uppercase. Live corpus also shows unknown names fall back to current PROXY when available, while empty/DIRECT/REJECT remain nil. These behaviors are implemented and tested.
+- New production/full-release/cross results remain pending; prior48c68f53/cb7 executable stays the verified baseline. Pool identity across dynamic group changes and first-connect scheduling still need broader fidelity review alongside the shared query owner and opaque transports.
+
 ### Plain DNS proxy routing WIP — type-check passed, runtime not yet verified
 
 - `dns-udp-proxy-before-v1/result.json`: current verified48c/cb7 executable succeeds via direct DNS for both literal and localhost proxy nodes; proxy sees0commands/0DNS while direct peer sees1A. Probeexit1. Reference `dns-udp-proxy-contract.json` records hasNewProxy/relay-factory/writePayload/no-retry anchors, all read-only PacketTunnel evidence.
