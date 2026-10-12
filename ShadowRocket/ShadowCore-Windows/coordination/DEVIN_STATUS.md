@@ -2,6 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### QUIC EOF/completion-memory checkpoint — production validation pending
+
+- Source 0ab3cfa41c5944151e74c6fe6103dbf1ace6a15a747d1bb28826e2e99fe5bccc: debug build exit0,37.30s. Shared QUIC reads now leave state untouched for empty caller buffers and retain FIN consumed alongside the last payload, making subsequent reads return clean EOF. Flow-control credit still flushes immediately; empty reads without generated credit skip redundant transmit polling.
+- Removed the duplicate, never-retired `send_done` HashSet. TUIC's pre-session authentication gate reads the existing completion queues; session consumers drain them afterward. Receive-side EOF tombstone retirement on long-lived multiplex sessions remains a separate memory follow-up, not claimed fixed.
+- The new real-wire last-payload/FIN case and the strengthened empty-read case have reported pass in the ongoing focused QUIC run. The historical six-case key-update wire-forensics test is slow in debug; the runner has a480s hard bound. Complete suite results and production A/B are still pending. Preserve all logs, including unsuccessful build attempts.
+
 ### QUIC deadline/fast-path checkpoint — focused repair still WORKING
 
 - Read-only live IDA confirms Hysteria `updateFlushTimer` 0x1001a1810 and TUIC 0x100099d44 schedule the actual ngtcp2 expiry. Shared `poll_wait` and blocking QuicStream/HyStream/TuicStream parks now honor the QUIC deadline within the existing 50ms cancellation ceiling; positive sub-ms waits round upward and long waits cannot overflow. Blocking operations first use buffered state; nonblocking calls still pump input.

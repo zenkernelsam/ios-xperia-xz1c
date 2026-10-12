@@ -236,8 +236,6 @@ pub struct Quic {
     /// (`0x100..0x200`) — the binary's `sslError` arm that names the kill
     /// `cert verify error => %s` instead of `ngtcp2_conn_read_pkt => %s`.
     lost_crypto: bool,
-    /// Send side fully ACKed or stopped — the auth-ordering gate.
-    send_done: HashSet<StreamId>,
     /// Peer FIN/reset fully consumed — reads report clean EOF forever.
     closed_recv: HashSet<StreamId>,
     /// Remote-opened uni streams accepted but not yet claimed.
@@ -390,7 +388,6 @@ impl Quic {
             connected: false,
             lost: None,
             lost_crypto: false,
-            send_done: HashSet::new(),
             closed_recv: HashSet::new(),
             uni: VecDeque::new(),
             readable: HashSet::new(),
@@ -562,11 +559,9 @@ impl Quic {
                 }
                 Event::Stream(se) => match se {
                     StreamEvent::Finished { id } => {
-                        self.send_done.insert(id);
                         self.finished.push_back(id);
                     }
                     StreamEvent::Stopped { id, .. } => {
-                        self.send_done.insert(id);
                         self.stopped.push_back(id);
                     }
                     // `Opened` = the peer opened a stream — accept() drains it.
@@ -740,10 +735,12 @@ impl Quic {
         Ok(())
     }
 
-    /// True once the send side of `id` is fully ACKed (or stopped) — used to
-    /// keep the authenticate stream ahead of the first data packet.
+    /// True after the send side of `id` is fully ACKed (or stopped), until
+    /// its completion event is consumed. TUIC uses this before handing the
+    /// connection to its session, so authentication precedes data. Reuse the
+    /// event queues instead of retaining every historical ID in a second set.
     pub fn stream_acked(&self, id: StreamId) -> bool {
-        self.send_done.contains(&id)
+        self.finished.contains(&id) || self.stopped.contains(&id)
     }
 
     /// `closed_recv` — the peer's FIN on `id` was fully consumed.
@@ -891,6 +888,11 @@ impl Quic {
     /// Ordered read of whatever a stream has buffered. `Ok(0)` = clean FIN
     /// (all buffered bytes consumed); `WouldBlock` = data may still come.
     pub fn stream_read(&mut self, id: StreamId, out: &mut [u8]) -> io::Result<usize> {
+        // An empty caller buffer consumes neither bytes nor FIN. In
+        // particular it must not create a permanent EOF marker.
+        if out.is_empty() {
+            return Ok(0);
+        }
         if self.closed_recv.contains(&id) {
             return Ok(0);
         }
@@ -908,7 +910,7 @@ impl Quic {
             }
         };
         let mut got = 0usize;
-        let mut blocked = false;
+        let mut finished = false;
         loop {
             // `next` pops whatever it returns — an oversized chunk's uncopied
             // tail would be dropped by `finalize`, so cap each pull at the
@@ -923,11 +925,11 @@ impl Quic {
                     out[got..got + take].copy_from_slice(&chunk.bytes);
                     got += take;
                 }
-                Ok(None) => break,
-                Err(qp::ReadError::Blocked) => {
-                    blocked = true;
+                Ok(None) => {
+                    finished = true;
                     break;
                 }
+                Err(qp::ReadError::Blocked) => break,
                 Err(qp::ReadError::Reset(code)) => {
                     let _ = chunks.finalize();
                     self.closed_recv.insert(id);
@@ -938,16 +940,22 @@ impl Quic {
                 }
             }
         }
-        let _fin = chunks.finalize();
+        let credit = chunks.finalize();
         // Consuming bytes queues MAX_STREAM_DATA/MAX_DATA credit on the conn;
         // without a transmit now it would wait for the next inbound packet or
         // a timer — starving a peer that is flow-control blocked on us.
-        self.flush_tx();
+        if credit.should_transmit() {
+            self.flush_tx();
+        }
+        // quinn releases a stream as soon as next() consumes its FIN, even
+        // if this same read also returned payload. Remember that terminal
+        // state before returning the bytes, so the next read remains EOF.
+        if finished {
+            self.closed_recv.insert(id);
+        }
         if got > 0 {
             Ok(got)
-        } else if !blocked {
-            // `Ok(None)` = peer FIN fully consumed — the terminal read.
-            self.closed_recv.insert(id);
+        } else if finished {
             Ok(0)
         } else {
             Err(io::Error::new(
@@ -1550,8 +1558,53 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
 
         s.shutdown_write().expect("fin");
         let mut tail = Vec::new();
-        let _ = s.read_to_end(&mut tail);
+        s.read_to_end(&mut tail).expect("clean EOF");
+        assert!(tail.is_empty());
         t.join().expect("server");
+    }
+
+    /// Coalesce the request data and FIN into one wire packet. The echo
+    /// peer consumes both, then coalesces its own data+FIN before transmitting.
+    /// A read buffer larger than the reply must return the bytes, followed by
+    /// repeatable clean EOF after quinn has disposed of the receive stream.
+    #[test]
+    fn quic_stream_preserves_eof_with_the_last_payload() {
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let remote = peer.local_addr().unwrap();
+        let worker = std::thread::spawn(move || echo_server(peer));
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(pem_der(CA_PEM))).unwrap();
+        let mut cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"hq-29".to_vec()];
+        let mut stream =
+            QuicStream::new(remote, "quic.test", Arc::new(cfg), transport_config(5, "")).unwrap();
+        {
+            let mut state = stream.inner.m.lock().unwrap();
+            let id = state.id;
+            state.q.conn.send_stream(id).write(b"last-payload").unwrap();
+            state.q.conn.send_stream(id).finish().unwrap();
+            state.fin = true;
+            state.q.flush_tx();
+        }
+        let mut received = [0u8; 64];
+        let read = stream.read(&mut received);
+        let eof = stream.read(&mut [0u8; 1]);
+        let repeated = stream.read(&mut [0u8; 1]);
+        {
+            let mut state = stream.inner.m.lock().unwrap();
+            state
+                .q
+                .conn
+                .close(Instant::now(), VarInt::from_u32(0), Bytes::new());
+            state.q.flush_tx();
+        }
+        worker.join().unwrap();
+        assert_eq!(read.unwrap(), 12);
+        assert_eq!(&received[..12], b"last-payload");
+        assert_eq!(eof.unwrap(), 0);
+        assert_eq!(repeated.unwrap(), 0);
     }
 
     /// W4-001 hotspot probe: the bench flagged `hy2-quic/up/c8` at ~52 MB/s
@@ -2067,6 +2120,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut s = QuicStream::new(remote, "quic.test", Arc::new(cfg), transport_config(5, ""))
             .expect("connect");
         s.set_nonblocking(true).expect("nb");
+        assert_eq!(s.read(&mut []).expect("empty read"), 0);
         let mut buf = [0u8; 64];
         // Nothing sent yet — a nonblocking read must not hang.
         match s.read(&mut buf) {
