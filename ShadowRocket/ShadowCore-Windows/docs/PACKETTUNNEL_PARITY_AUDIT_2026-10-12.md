@@ -2,7 +2,7 @@
 
 日期：2026-10-12。当前完整回归源码 `48c68f53`；**完整复刻与原版性能等价仍未达成**。
 
-当前完整 release 回归：1685 通过、0 失败、194 忽略。`48c68f53` 已接入原生查询的统一重试时钟和备用池并入，生产构建和实际时序已经验证，五目标交叉构建正在进行。上一验证检查点 `8b187d4b` 的六场景进程复测、缓存回归和五个 dev 交叉构建均通过；非 Windows 实机运行仍未验证。不同未缓存查询、加密/混合 DNS 及其它功能缺口继续保留，不把这些进展当成全项目验收。
+当前完整 release 回归：1685 通过、0 失败、194 忽略。`48c68f53` 已接入原生查询的统一重试时钟和备用池并入，生产构建、实际时序、缓存回归和五目标 dev 交叉构建均已验证；目标平台实机运行仍未验证。上一验证检查点 `8b187d4b` 的六场景进程复测、缓存回归和五个 dev 交叉构建均通过；非 Windows 实机运行仍未验证。不同未缓存查询、加密/混合 DNS 及其它功能缺口继续保留，不把这些进展当成全项目验收。
 
 ## 判断
 
@@ -212,6 +212,8 @@ PacketTunnel 对应证据：`setupReadAndWriteSourcesForNewlyConnectedSocket:` `
 | Android ARM64 | ELF64 AArch64 | 1m08s | 未运行 |
 | HarmonyOS ARM64 | ELF64 AArch64 | 1m08s | 未运行 |
 | macOS ARM64 | Mach-O arm64 | 1m13s | 未运行；Zig 系统库桩链接，保留 xcrun / 原生 SDK 缺失警告 |
+
+当前 `48c68f53` 的五个 dev 构建及架构/格式检查全部exit0，前后源码稳定：[查询时钟五目标记录](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-query-clock-v1/result.json)。这些不是目标平台运行验证，macOS仍有Zig系统库桩与native SDK缺失限制。
 
 上一检查点 `8b187d4b` 的五个 dev 构建、ELF/Mach-O 架构/格式检查均 exit0，前后源码不变：[原生 DNS 五目标记录](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-native-dns-v1/result.json)。Windows 新增的非阻塞 TCP 建连对应 Unix 实现也参加了这些构建。macOS 仍使用 Zig 系统库桩，native SDK/xcrun 缺失边界保留；这些结果不代表已在目标平台运行。
 

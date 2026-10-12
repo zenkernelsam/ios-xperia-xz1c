@@ -2,6 +2,11 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Verified query-clock checkpoint — 48c68f53 (overall goal WORKING)
+
+- Fullrelease1685/0/194 exit0,production11.37MiB/SHAcb7e4ee7,real normal/retry/fallback-overlap/cache probes pass. All5currentdevcrossbuilds and ELF/Mach-O inspections exit0,source stable (`cross-query-clock-v1/result.json`). Target runtime remains untested; Darwin SDK/stub limitation remains. No owned build/test session is still running.
+- Preserve all failed/intermediate logs, current source48c68f53 and checkpoint-48c68f53.exe. Next: effective plain-DNS proxy routing, shared independent-query ownership and asynchronous mixed/opaque DNS. Remove the test-only dns import warning and correct stale parent-module timing/fallback comments with the next source change. Broader PacketTunnel features and original-runtime performance are still incomplete; do not mark the overall goal complete.
+
 ### Query-clock production/runtime passed — 48c68f53 (cross running; goal WORKING)
 
 - Productionbuild0,4m12s;11,920,896B/11.37MiB (+34.5KiB),SHA cb7e4ee7928680b46d02e5effd7f5636abdcf734e6c512694fef72fc436f5052,imports0/no libunwind.dll (`release-query-clock.json`). One test-only dns import still warns in production; clean it with the next source change. Fullrelease1685/0/194 remains verified.
