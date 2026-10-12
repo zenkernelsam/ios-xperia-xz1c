@@ -2,11 +2,11 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
-### Build-script checkpoint — source 088f0680 (WORKING)
+### Build-script checkpoint — source 088f0680 (validated builds; goal WORKING)
 
 - Only core/scripts/cross.sh and windows-env.sh differ from measured Rust source 4d1f14d2. Correct project root/native paths; keep Cargo output, temp and Zig caches local; remove inherited Windows encoded flags before cross compilation; align Bash +crt-static flags with PowerShell.
 - Before/after environment snapshots prove the original missing CRT flag and equality of selected native build settings after repair. Linux x86_64 GNU dev build exit0, 1m35s; ELF64/x86-64 inspection exit0, no Linux runtime claim. `cross-linux-native-path.log/json`, `cross-linux-native-path-elf.txt`.
-- Source fingerprint 088f0680554f4904f7855fc074bf6e0d1ac8067b8da4e2815b22672584c478e3. Bash Windows release build running (`build-bash-static-crt.log`). Rust unit/full and native performance evidence below remains tied to 4d1f14d2 and its exact executables.
+- Source fingerprint 088f0680554f4904f7855fc074bf6e0d1ac8067b8da4e2815b22672584c478e3. All five cross-target dev builds and format inspections pass (cross-matrix.json); no non-Windows runtime claim. Darwin used Zig library stubs and reports xcrun/native-SDK missing. Bash native release build exit0,4m34s,import inspection0,no libunwind.dll; its 49ed8af5 exe passed8/8 smoke transfers +allK,exit0. PowerShell canonical build cached0.46s and restores the exact measured 3f32b184 exe through Cargo. Rust inputs remain unchanged from4d1f14d2. LF attribute rule committed dd7c0296; checkout filter CRLF count0.
 - Same-source 4d1f14d2 pipe/poll 256MiB x7 U/D c1/c8: 112/112 timed +all keepalives pass exit0, throughput mostly within +/-3%. Idle64x3x5s: threads130->66, handles725->405, WS15.39->10.25MiB, private20.17->13.18MiB; idle cycles0->5.95M/s. Both cleanup pass. This reveals a memory/idle-wakeup tradeoff, not a solved performance regression. `process-driver-v1`, `idle-driver-v1`.
 
 ### Current verified source — 4d1f14d2 (download regression remains open)

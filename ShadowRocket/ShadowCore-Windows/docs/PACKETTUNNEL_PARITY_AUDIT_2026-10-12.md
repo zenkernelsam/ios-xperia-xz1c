@@ -109,7 +109,19 @@ PacketTunnel 对应证据：`setupReadAndWriteSourcesForNewlyConnectedSocket:` `
 
 `cross.sh` 原先把 `core` 当项目根，随后进入不存在的 `core/core`；现已正确定位独立 Windows 项目，并将 Cargo 输出、临时文件与 Zig 缓存固定在项目内。清除继承的 Windows 专用 encoded Rust flags，避免它们覆盖非 Windows 配方。Bash 环境补齐 `+crt-static`；实际比较的项目路径、toolchain、target 和 Rust flags 与 PowerShell 一致。[修复前](../core/artifacts/packet-tunnel-audit-2026-10-12/build-env-bash-before.json)、[修复后](../core/artifacts/packet-tunnel-audit-2026-10-12/build-env-bash-after.json)、[PowerShell](../core/artifacts/packet-tunnel-audit-2026-10-12/build-env-powershell.json)。
 
-修复后 `x86_64-unknown-linux-gnu` dev 构建 exit 0，1 分 35 秒；产物检查为 ELF64 x86-64、exit 0，未运行 Linux 二进制。[构建日志](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-linux-native-path.log)、[产物身份](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-linux-native-path.json)、[ELF 检查](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-linux-native-path-elf.txt)。当前工程指纹 `088f0680` 相较 `4d1f14d2` 仅变化这两个构建脚本，Rust 业务源码与上方测量版本相同。Bash Windows release 构建正在验证。
+工程指纹 `088f0680` 的以下 dev 交叉构建及产物格式检查全部 exit 0；Rust 业务源码与已测 `4d1f14d2` 相同，仅两个构建脚本变化。[五目标完整身份](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-matrix.json)。
+
+| 目标 | 产物格式 | 构建耗时 | 运行验证 |
+|---|---|---:|---|
+| Linux GNU x86-64 | ELF64 x86-64 | 1m35s | 未运行 |
+| Linux musl ARM64 | ELF64 AArch64 | 1m37s | 未运行 |
+| Android ARM64 | ELF64 AArch64 | 1m08s | 未运行 |
+| HarmonyOS ARM64 | ELF64 AArch64 | 1m08s | 未运行 |
+| macOS ARM64 | Mach-O arm64 | 1m13s | 未运行；Zig 系统库桩链接，保留 xcrun / 原生 SDK 缺失警告 |
+
+这证明当前条件下能编译这些目标，不代表系统集成、实机可运行或性能等价。各目标日志均在审计目录，命令是 Git Bash 的 `core/scripts/cross.sh <target>`，外层统一 BelowNormal、0x3FFF、14 jobs。
+
+Bash Windows release 也构建通过（4m34s，exit 0），导入检查无 libunwind.dll；其独立产物 SHA `49ed8af5...` 已保存，8/8 小规模传输样本和全部保活通过（exit 0），只作功能 smoke，不作性能验收。[产物身份](../core/artifacts/packet-tunnel-audit-2026-10-12/release-bash-static-crt.json)、[smoke](../core/artifacts/packet-tunnel-audit-2026-10-12/bash-native-smoke/summary.json)。随后通过 PowerShell 正常构建，Cargo 命中缓存（0.46s、exit 0），常用输出重新确认为已完整测量的 `3f32b184...`，没有手工替换 Cargo 产物。`.gitattributes` 固定本项目 Shell 脚本 LF；Git checkout filter 验证无 CRLF。
 
 ## 性能诊断与下一步
 
@@ -129,7 +141,7 @@ PacketTunnel 对应证据：`setupReadAndWriteSourcesForNewlyConnectedSocket:` `
 - 审计前 exe SHA-256：`81ebf2260d4a2b7bcf74b7bac34acb86a4fd85b1cc89595b9168915eafa2c86e`。
 - PacketTunnel SHA-256：`973b3142b0e859296f6f3873cbc911a88883999cf5f830cf5a0105855a67c176`，image base `0x100000000`。
 - 仅修改 ShadowCore-Windows，保留其他工作区修改；工具/缓存在 `.tools`，产物在 `core/target`，日志在 `core/artifacts`。未操作系统路由、代理、防火墙或证书。
-- Zig、NDK clang、OHOS clang 的默认路径均存在；脚本路径与 Bash CRT 已修复，Linux x86-64 dev 构建已验证，其他目标与实际运行仍待确认。
+- Zig、NDK clang、OHOS clang 的默认路径均存在；脚本路径与 Bash CRT 已修复，五个 dev 交叉目标已构建并检查格式；跨平台实际运行仍待确认。
 
 从项目根复测，输出目录须为新目录，不能同时编译或跑其他测试：
 
