@@ -2,7 +2,7 @@
 
 日期：2026-10-12。状态：审计与改进进行中；**未通过完整复刻或原版性能等价验收**。
 
-当前待验证候选 `49d0fff8` 修复 DNS 过代理时的同线程重入等待。使用明确命名 hop 的本机对照中，节点写为 IP 时成功、写为 localhost 时超时；作用域恢复与缓存优先保护已接入，完整回归1663/0/194、exit0；实际生产进程复测待完成。
+当前已验证源码 `49d0fff8`：完整回归 **1663/0/194，exit 0**；DNS 缓存访问与传输锁分离，且补齐过代理查询的重入作用域。两个实际进程对照均通过，五个跨平台 dev 目标也已构建并检查格式；这些结果不构成原版功能或性能等价验收。
 
 已验证 DNS 缓存检查点 `3d0c713b`：把短缓存访问与持锁网络 I/O 分离。修复前实际本机探针显示，另一条 DNS 查询等待期间，原本约 31 ms 的缓存命中超过 500 ms 超时；类型检查和完整回归 1660/0/194、exit 0 已通过，生产版与实际进程复测均通过：慢 DNS 被扣住时，缓存请求约 4.46 ms 完成，快域名没有重复查询。下方 SS 内存与性能数据仍属于 `25feb49e`。
 
@@ -32,10 +32,11 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 | OpenConnect | CSTP 存在，DTLS 数据通道缺失 | `backend/openconnect.rs` 明确记录；TCP 内承载会影响丢包场景表现 |
 | Provider 控制 | 多项 app-message 操作、运行中后端重载等仍未实现 | A107 动作表是调查记录，不是实现完成证明 |
 | Windows TUN/调度 | Wintun 存在且有历史管理员验证；事件调度尚不等价 | Windows 入站仍使用每连接 pipe/poll 线程，`RelayPool` 仅在 Unix 编译；本轮 SOCKS/SS 数字不代表 TUN 高并发 |
-| DNS/测速调度 | 仍有共享锁与取消/中间结果时序待完善 | resolver 锁跨阻塞解析；超时探针的底层主动取消仍不完整；原版可在回调中应用中间结果，当前轮次主要在收齐后落地 |
+| DNS/测速调度 | 新鲜缓存已绕开传输锁；未命中查询与刷新仍需改进 | 已修复慢查询阻塞缓存命中和 DNS 过代理重入；上游并发、后台刷新、超时探针主动取消及测速中间结果时序仍未完整对齐 |
 
 ## 本次修复和减少的开销
 
+- **DNS 缓存与重入**：共享同一结果表，缓存只持短读锁，网络传输状态保留独立互斥；不复制整张缓存或配置。取得传输执行权后重读时钟与默认偏好。作用域标记覆盖入站解析，嵌套和异常退出恢复原状态，嵌套节点优先使用已有缓存。详见下方实际进程证据。
 - **SS 短响应阻塞**：R085 会在已有明文后继续等未来报文填满窗口。原版 `backendReadData:state:`（`0x1001bd08c`）和解码器 `sub_100110978` 处理当前收到的数据后返回。修复前两个回归均失败，实际旧 Windows exe 的 AES/ChaCha 保活均在 2 秒超时；当前可在同一连接持续交换。
 - **记录正确性**：零长度 SIP022 首响应继续解析同批记录；空 FIN 仍消费/认证 payload tag；EOF 保持终态；截断的已认证记录报错；已验证数据先返回，之后遇到的错误在下次读取报告；认证失败后的缓冲不会在重试时变成可读数据。
 - **少分配、少搬移**：长度字段认证使用栈缓冲，密文按游标消费、需要补充时再压缩；RecordStream 只在补充时取得载体锁。32 条记录/128 KiB 的稳态测试保持零堆分配、零密文尾部压缩。该结论不是整条路径零复制。
@@ -67,6 +68,17 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 
 这属于**修正测量，不是内核快了八倍**。旧成绩不能简单除以八后继续用于验收，因为完成条件也不充分。B0 的 PID 包含测试器的客户端/源站，外部竞争内核不在其中；输出已经标明作用域。下面另建的进程 A/B 只采集被测 engine PID。
 
+## DNS 实际进程验证
+
+所有端点均为本机假服务，使用真实生产 exe 和 SOCKS 请求：
+
+- **慢查询与缓存命中**：`25feb49e` 的缓存请求在另一条 DNS 响应被扣住时超过 500 ms 超时；`49d0fff8` 在同场景约 **4.37 ms** 完成。快域名始终只有最初一次 DNS 查询，慢请求释放后也正常完成，连接全部清理，after exit 0。[修复前](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-cache-block-before/result.json)、[当前修复后](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-cache-block-after-scope/result.json)。
+- **DNS 过代理重入**：使用明确命名 hop，DNS 通过本机 SOCKS 节点，最终数据连接走独立直连源站，以隔离 DNS 引导路径。`3d0c713b` 的 IP 节点对照成功，但 localhost 节点在 1 秒超时且没有连接代理；`49d0fff8` 两种节点均成功，localhost 约 **39 ms**，after exit 0。[同一隔离场景的 before](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-proxy-scope-isolated-before/result.json)、[after](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-proxy-scope-isolated-after/result.json)。
+
+原版证据：`lookup:options:queue:block:` `0x1000dfce4` 异步派发；`resolve:options:callbackQueue:block:` `0x1000e0fbc` 先调用缓存完成，再决定是否刷新。当前仅新鲜缓存可以绕开传输互斥；未命中查询、多个上游和初始过期缓存刷新仍同步执行。重入时保留既有系统引导回退，未实现完整异步解析器。
+
+测试边界保留：最初 builtin-PROXY 场景的 IP 对照也失败，不能用于隔离 hostname 重入。未隔离的 after 场景已完成 DNS 代理查询，但随后第二次普通 localhost 连接走了现有 localhost.local 规范化路径并超时；该行为没有混入重入修复的成功结论，仍待审。
+
 ## 最新缓冲优化的内存与同版对照
 
 `25feb49e` 对照已正确转发的 `4d1f14d2`，新建且尚无应用响应的 SS 连接、三轮各 5 秒，engine PID 资源如下：
@@ -82,7 +94,7 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 
 ## 当前性能结果：仍有下载回退
 
-以下是审计最初 Windows exe 对照最新 source `25feb49e`，**不是 PacketTunnel 实机对比**。同一本机 sing-box SS 节点和源站、Go bulk 客户端；每单元一次预热加交替七轮，每轮总计 256 MiB，验证完整长度、SHA-256、源站确认和 EOF。
+以下是审计最初 Windows exe 对照最近完整测量的 SS 检查点 `25feb49e`，**不是 PacketTunnel 实机对比**。同一本机 sing-box SS 节点和源站、Go bulk 客户端；每单元一次预热加交替七轮，每轮总计 256 MiB，验证完整长度、SHA-256、源站确认和 EOF。
 
 **112/112 计时 bulk 样本完整**；仅旧版 AES/ChaCha 两项 2 秒保活超时，runner exit 1。最新保活中位数分别 1.20 / 0.72 ms。Go 客户端复用缓冲，吞吐窗口排除进程启动及摘要准备；engine CPU 窗口包含启动/清理，客户端 CPU 不计入 engine。CPU 时间有量化，因此同时保留 cycles；I/O counters 不等于精确网络 syscall 数或传输字节数。
 
@@ -144,7 +156,7 @@ PacketTunnel 对应证据：`setupReadAndWriteSourcesForNewlyConnectedSocket:` `
 | HarmonyOS ARM64 | ELF64 AArch64 | 1m08s | 未运行 |
 | macOS ARM64 | Mach-O arm64 | 1m13s | 未运行；Zig 系统库桩链接，保留 xcrun / 原生 SDK 缺失警告 |
 
-最新 `25feb49e` 修改后也重新完成这五个 dev 目标的构建和格式检查，全部 exit 0：[当前五目标身份](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-lazy-wire-matrix.json)。这证明当前条件下能编译这些目标，不代表系统集成、实机可运行或性能等价。各目标日志均在审计目录，命令是 Git Bash 的 `core/scripts/cross.sh <target>`，外层统一 BelowNormal、0x3FFF、14 jobs。
+`25feb49e` 的五目标结果保留在 [缓冲优化检查点](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-lazy-wire-matrix.json)。当前 `49d0fff8` 也重新完成五个 dev 目标的构建和格式检查，全部 exit 0：[当前五目标身份](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-dns-scope-matrix.json)。这证明当前条件下能编译这些目标，不代表系统集成、实机可运行或性能等价。各目标日志均在审计目录，命令是 Git Bash 的 `core/scripts/cross.sh <target>`，外层统一 BelowNormal、0x3FFF、14 jobs。
 
 Bash Windows release 也构建通过（4m34s，exit 0），导入检查无 libunwind.dll；其独立产物 SHA `49ed8af5...` 已保存，8/8 小规模传输样本和全部保活通过（exit 0），只作功能 smoke，不作性能验收。[产物身份](../core/artifacts/packet-tunnel-audit-2026-10-12/release-bash-static-crt.json)、[smoke](../core/artifacts/packet-tunnel-audit-2026-10-12/bash-native-smoke/summary.json)。随后通过 PowerShell 正常构建，Cargo 命中缓存（0.46s、exit 0），常用输出重新确认为已完整测量的 `3f32b184...`，没有手工替换 Cargo 产物。`.gitattributes` 固定本项目 Shell 脚本 LF；Git checkout filter 验证无 CRLF。
 
@@ -158,10 +170,10 @@ Bash Windows release 也构建通过（4m34s，exit 0），导入检查无 libun
 
 ## 体积、身份与复现
 
-当前 release（`25feb49e`）：**11,784,704 B（11.24 MiB）**；SHA-256 `cc7e74369a129d667408a9f096ed47299f76796f6fddb7520e8e2804cd81ad02`。生产构建 exit 0，3 分 42 秒。[构建日志](../core/artifacts/packet-tunnel-audit-2026-10-12/build-lazy-wire.log)。[导入检查](../core/artifacts/packet-tunnel-audit-2026-10-12/imports-lazy-wire.log) exit 0、未见 libunwind.dll。Wintun 模式仍需要其驱动/DLL。PacketTunnel Mach-O 约 8.57 MiB，架构与系统框架依赖不同，文件大小不能作等价结论。release 保留 unwind，使用 LTO、单 codegen unit 与 strip。
+当前 release（`49d0fff8`）：**11,793,920 B（11.25 MiB）**；SHA-256 `ff38d69c4dd9bf07edd88455cfef5bbd700a4790591205b07c88307989d62dee`。生产构建 exit 0，3 分 40 秒。[构建日志](../core/artifacts/packet-tunnel-audit-2026-10-12/build-dns-scope.log)。[导入检查](../core/artifacts/packet-tunnel-audit-2026-10-12/imports-dns-scope.log) exit 0、未见 libunwind.dll。Wintun 模式仍需要其驱动/DLL。PacketTunnel Mach-O 约 8.57 MiB，架构与系统框架依赖不同，文件大小不能作等价结论。release 保留 unwind，使用 LTO、单 codegen unit 与 strip。
 
 - 起始 HEAD：`34c812719f9e3673e9477179dd2d62af4aeeca40`，保持 `main`；从本检查点开始按用户要求每 5 分钟保存本地 commit，提交不代表验收。
-- 当前已通过回归的源指纹：`25feb49ed156382e2ccc3f937c45b47f43f1623b66875d4dd54c102d3fc0e8c4`；前一主要测量版本为 `4d1f14d291215ba30f30f57936dccbad8bf6296a395ea6cceeaa7755c25aa0a0`。
+- 当前已通过回归的源指纹：`49d0fff8ae44858503753f9c5ea92feeb97afe6e349cf5a511308bb38527e551`；SS 内存与吞吐数据主要对应 `25feb49ed156382e2ccc3f937c45b47f43f1623b66875d4dd54c102d3fc0e8c4`，所有旧 exe / 原始记录保留。
 - 审计前 296 文件快照：`0eed41be6b4e521e310aeedc4af75fd8e5d48cab31e4cc9ddef82a79dd16fc5d`。
 - 审计前 exe SHA-256：`81ebf2260d4a2b7bcf74b7bac34acb86a4fd85b1cc89595b9168915eafa2c86e`。
 - PacketTunnel SHA-256：`973b3142b0e859296f6f3873cbc911a88883999cf5f830cf5a0105855a67c176`，image base `0x100000000`。

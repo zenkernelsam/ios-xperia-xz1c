@@ -2,11 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
-### Current source — DNS transport re-entry scope (49d0fff8, full regression passed)
+### Current verified checkpoint — 49d0fff8 (DNS fixes verified; overall goal WORKING)
 
+- Current process proofs: cache hit4.37ms while slow DNS withheld, one fast-domain query, full cleanup,exit0 (`dns-cache-block-after-scope`). Isolated proxy-DNS bootstrap: before3d IP passes /localhost1s timeout with0proxyaccepts; current49 IP andlocalhost pass, localhost38.95ms,exit0 (`dns-proxy-scope-isolated-before/after`). The unisolated after did finish DNS but later hit existing localhost.local normalization; retain as a separate unresolved boundary. Initial builtin-PROXY control failure is not evidence of isolated re-entry.
 - Source 49d0fff8ae44858503753f9c5ea92feeb97afe6e349cf5a511308bb38527e551. Mark every shared transport owner, including inbound-initiated queries, with a scoped thread-local guard. Nested scopes and unwind restore the previous state. A nested node lookup uses a fresh configured cache answer first, then the existing system-bootstrap fallback for a miss.
 - Real local reproduction on3d0c713b (`dns-proxy-reentry-before-v2`): explicit named hop, literal node21.47ms success and proxied TCP DNS request observed; localhost node times out1s with zero proxy accepts. This is the recursive ownership path. The initial v1 used a builtin-PROXY case whose literal control also timed out, so it does not isolate hostname re-entry and is not counted as this proof.
-- New nesting/unwind/transport-scope/cached-node regressions added. check --tests exit0,18.02s. Release test build exit0,6m07s. Scope regressions2/0 and cached-node1/0 exit0. Complete suite1663/0/194 exit0,14threads,59.33s,source stable (`full-native-dns-scope-14.log/json`). Production build running; re-entry after-probe pending, no process-level fix claim yet.
+- New nesting/unwind/transport-scope/cached-node regressions added. check --tests exit0,18.02s. Release test build exit0,6m07s. Scope regressions2/0 and cached-node1/0 exit0. Complete suite1663/0/194 exit0,14threads,59.33s,source stable (`full-native-dns-scope-14.log/json`). Production build exit0,3m40s; exe11,793,920B, SHA ff38d69c4dd9bf07edd88455cfef5bbd700a4790591205b07c88307989d62dee; imports inspection0/no libunwind.dll. All five current cross-target dev builds/formats exit0 (`cross-dns-scope-matrix.json`); runtime untested/Darwin stubs limit remains.
 
 ### Current source — shared DNS cache (3d0c713b, full regression passed)
 
