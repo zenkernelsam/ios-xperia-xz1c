@@ -2,6 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Native DNS fanout — focused regression checkpoint 2dbf90b9
+
+- Source2dbf90b934e5fe6804251f184e0e4e32d5203fc2179222aeaf74c42138cb3086. Native literal UDP/TCP host and raw-packet paths dispatch concurrently; TCP connect, partial framing and UDP fallback share the readiness/deadline driver. Refresh cancellation wakes native waits and keeps late answers out of the cache. Mixed/opaque transports, hostname bootstrap/connect probes and independent uncached-query concurrency remain open.
+- New native regressions7/0/0,exit0 (`native-dns-debug-v2.log`): held upstream barriers, AAAA-before-A, raw ID restoration, late/duplicate/foreign replies, TCP fallback competition, timeout with retained partial frame, UDP/TCP cancellation. First test compilation v1 exit101 used a nonexistent test-only helper name; corrected to inspect the existing socket map, no execution claim for v1.
+- First whole DNS debug family on320fb724:119passed/34failed/7ignored,exit101 (`native-dns-family-v1.log/json`). Old A-only fixtures consumed their sole canned A response on the newly sent AAAA; fixture now answers AAAA with NODATA. Pool-count tests explicitly request A-only. Family merge test deliberately returns A before AAAA while checking AAAA-first sends; early-preferred-AAAA and cancelled-refresh expectations now follow the binary. Assertions for result contents, TTL/cache keys, socket reuse/redial counts and fallback remain. Current whole DNS debug153/0/7,exit0,11.06s (`native-dns-debug-v3.log`), build28.30s. Full release and process-after validation pending; prior failure logs retained.
+
 ### Native DNS fanout WIP — type-check only
 
 - Native literal UDP/TCP host-query batches now own pooled channels, queue AAAA then A, drive nonblocking TCP connect/framing/fallback, and wait on the nearest pending deadline. Query wires share Arc storage except per-server ECS. A native refresh stop has a wake socket and discards completion after cancellation. No per-query thread was added.

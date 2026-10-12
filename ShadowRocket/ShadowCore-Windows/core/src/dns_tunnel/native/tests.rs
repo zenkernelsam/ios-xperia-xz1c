@@ -1,0 +1,401 @@
+use super::super::{cancel::Cancel, DnsResult, Pool, ResolveOptions, Upstreams};
+use super::*;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
+use std::sync::mpsc;
+use std::thread;
+
+fn udp() -> UdpSocket {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(crate::testscale::dur_secs(2)))
+        .unwrap();
+    sock
+}
+
+fn receive(sock: &UdpSocket) -> (Vec<u8>, SocketAddr) {
+    let mut buf = [0u8; 2048];
+    let (n, from) = sock.recv_from(&mut buf).unwrap();
+    (buf[..n].to_vec(), from)
+}
+
+fn question_type(query: &[u8]) -> u16 {
+    let end = query.len();
+    u16::from_be_bytes([query[end - 4], query[end - 3]])
+}
+
+// Independent fixture encoding: never use the response builder under test.
+fn reply(query: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = query.to_vec();
+    out[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+    out[6..8].copy_from_slice(&u16::from(!data.is_empty()).to_be_bytes());
+    if !data.is_empty() {
+        out.extend_from_slice(&[0xc0, 0x0c]);
+        out.extend_from_slice(&question_type(query).to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&300u32.to_be_bytes());
+        out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        out.extend_from_slice(data);
+    }
+    out
+}
+
+fn framed(body: &[u8]) -> Vec<u8> {
+    let mut out = (body.len() as u16).to_be_bytes().to_vec();
+    out.extend_from_slice(body);
+    out
+}
+
+fn accept(listener: &TcpListener) -> TcpStream {
+    crate::poller::poll_one(
+        crate::poller::socket(listener),
+        POLLIN,
+        crate::testscale::dur_secs(2).as_millis() as i32,
+    )
+    .unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (sock, _) = listener.accept().unwrap();
+    sock.set_nonblocking(false).unwrap();
+    sock.set_read_timeout(Some(crate::testscale::dur_secs(2)))
+        .unwrap();
+    sock.set_write_timeout(Some(crate::testscale::dur_secs(2)))
+        .unwrap();
+    sock
+}
+
+fn frame(sock: &mut TcpStream) -> Vec<u8> {
+    let mut prefix = [0u8; 2];
+    sock.read_exact(&mut prefix).unwrap();
+    let mut body = vec![0u8; u16::from_be_bytes(prefix) as usize];
+    sock.read_exact(&mut body).unwrap();
+    body
+}
+
+fn resolver(servers: Vec<DnsServer>) -> Resolver {
+    let mut upstreams = Upstreams::new();
+    upstreams.set(Pool::System, servers);
+    Resolver::new(upstreams)
+}
+
+fn a_only() -> ResolveOptions {
+    ResolveOptions {
+        supports_ipv6: false,
+        ..Default::default()
+    }
+}
+
+fn lookup(
+    mut resolver: Resolver,
+    host: &'static str,
+    options: ResolveOptions,
+) -> (
+    mpsc::Receiver<Result<DnsResult, String>>,
+    thread::JoinHandle<Resolver>,
+) {
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let result = resolver.resolve(host, &options, 0);
+        tx.send(result).unwrap();
+        resolver
+    });
+    (rx, handle)
+}
+
+#[test]
+fn every_udp_upstream_gets_aaaa_then_a_before_any_answer() {
+    let slow = udp();
+    let fast = udp();
+    let resolver = resolver(vec![
+        DnsServer::udp(slow.local_addr().unwrap()),
+        DnsServer::udp(fast.local_addr().unwrap()),
+    ]);
+    let (done, worker) = lookup(resolver, "fanout.test", ResolveOptions::default());
+    let (slow6, slow_peer) = receive(&slow);
+    let (slow4, slow_peer2) = receive(&slow);
+    let (fast6, fast_peer) = receive(&fast);
+    let (fast4, fast_peer2) = receive(&fast);
+    assert_eq!([question_type(&slow6), question_type(&slow4)], [28, 1]);
+    assert_eq!([question_type(&fast6), question_type(&fast4)], [28, 1]);
+    assert_eq!(slow_peer, slow_peer2);
+    assert_eq!(fast_peer, fast_peer2);
+    assert_eq!(slow6, fast6, "all upstreams share the same AAAA wire ID");
+    assert_eq!(slow4, fast4, "all upstreams share the same A wire ID");
+    fast.send_to(&reply(&fast4, &[93, 184, 216, 8]), fast_peer)
+        .unwrap();
+    let early = done.recv_timeout(crate::testscale::dur_ms(250));
+    // Release the loser only after observing completion; do not leave a
+    // failed implementation parked in the fixture.
+    slow.send_to(&reply(&slow4, &[93, 184, 216, 7]), slow_peer)
+        .unwrap();
+    slow.send_to(&reply(&slow6, &[]), slow_peer).unwrap();
+    fast.send_to(&reply(&fast6, &[]), fast_peer).unwrap();
+    let resolver = worker.join().unwrap();
+    assert_eq!(
+        early
+            .expect("fast server waited for slow server")
+            .unwrap()
+            .ip4,
+        Some(Ipv4Addr::new(93, 184, 216, 8))
+    );
+    assert_eq!(resolver.cached(), 1);
+    assert_eq!(resolver.sockets.len(), 2);
+
+    // Reuse the exact sockets while their old losing datagrams are queued.
+    let (done, worker) = lookup(resolver, "next-fanout.test", a_only());
+    let (next_slow, reused_slow) = receive(&slow);
+    let (next_fast, reused_fast) = receive(&fast);
+    assert_eq!(slow_peer, reused_slow);
+    assert_eq!(fast_peer, reused_fast);
+    assert_ne!(&next_slow[..2], &slow4[..2]);
+    fast.send_to(&reply(&next_fast, &[93, 184, 216, 9]), reused_fast)
+        .unwrap();
+    let result = done
+        .recv_timeout(crate::testscale::dur_secs(1))
+        .unwrap()
+        .unwrap();
+    let resolver = worker.join().unwrap();
+    assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 9)));
+    assert_eq!(
+        resolver.context.entries.read().unwrap()["fanout.test"].ip4,
+        Some(Ipv4Addr::new(93, 184, 216, 8)),
+        "late loser replaced a completed result"
+    );
+}
+
+#[test]
+fn duplicate_and_wrong_question_replies_do_not_consume_pending_slots() {
+    let first = udp();
+    let second = udp();
+    let mut resolver = resolver(vec![
+        DnsServer::udp(first.local_addr().unwrap()),
+        DnsServer::udp(second.local_addr().unwrap()),
+    ]);
+    resolver.ipv6_enabled = true;
+    let options = ResolveOptions {
+        prefer_ipv6: true,
+        ..Default::default()
+    };
+    let (done, worker) = lookup(resolver, "duplicate.test", options);
+    let (_first6, from1) = receive(&first);
+    let (first4, _) = receive(&first);
+    let (second6, from2) = receive(&second);
+    let (_second4, _) = receive(&second);
+    let a = reply(&first4, &[93, 184, 216, 7]);
+    for _ in 0..4 {
+        first.send_to(&a, from1).unwrap();
+    }
+    let id = u16::from_be_bytes([second6[0], second6[1]]);
+    let wrong = dns::query(id, "wrong.test", dns::TYPE_AAAA).unwrap();
+    let v6 = "2001:4860:4860::8888".parse::<Ipv6Addr>().unwrap().octets();
+    second.send_to(&reply(&wrong, &v6), from2).unwrap();
+    let premature = done.recv_timeout(crate::testscale::dur_ms(50));
+    second.send_to(&reply(&second6, &v6), from2).unwrap();
+    let result = match premature {
+        Ok(result) => {
+            worker.join().unwrap();
+            panic!("duplicate/foreign response completed query: {result:?}");
+        }
+        Err(_) => done
+            .recv_timeout(crate::testscale::dur_secs(1))
+            .unwrap()
+            .unwrap(),
+    };
+    worker.join().unwrap();
+    assert_eq!(result.ip4, Some(Ipv4Addr::new(93, 184, 216, 7)));
+    assert_eq!(result.ip6, Some(Ipv6Addr::from(v6)));
+}
+
+#[test]
+fn tcp_upstreams_receive_both_frames_before_any_response() {
+    let first = TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").unwrap();
+    let resolver = resolver(
+        [&first, &second]
+            .iter()
+            .map(|s| DnsServer::parse(&format!("tcp://{}", s.local_addr().unwrap())).unwrap())
+            .collect(),
+    );
+    let (done, worker) = lookup(resolver, "tcp-fanout.test", ResolveOptions::default());
+    let mut slow = accept(&first);
+    let mut fast = accept(&second);
+    let slow6 = frame(&mut slow);
+    let slow4 = frame(&mut slow);
+    let fast6 = frame(&mut fast);
+    let fast4 = frame(&mut fast);
+    assert_eq!([question_type(&slow6), question_type(&slow4)], [28, 1]);
+    assert_eq!([question_type(&fast6), question_type(&fast4)], [28, 1]);
+    let answer = framed(&reply(&fast4, &[93, 184, 216, 8]));
+    fast.write_all(&answer[..1]).unwrap();
+    fast.write_all(&answer[1..]).unwrap();
+    let early = done.recv_timeout(crate::testscale::dur_ms(250));
+    let _ = slow.write_all(&framed(&reply(&slow4, &[93, 184, 216, 7])));
+    worker.join().unwrap();
+    assert_eq!(
+        early
+            .expect("TCP fanout waited on its first server")
+            .unwrap()
+            .ip4,
+        Some(Ipv4Addr::new(93, 184, 216, 8))
+    );
+}
+
+#[test]
+fn udp_tcp_fallback_does_not_block_another_upstream() {
+    let slow = udp();
+    let listener = TcpListener::bind(slow.local_addr().unwrap()).unwrap();
+    let fast = udp();
+    let resolver = resolver(vec![
+        DnsServer::udp(slow.local_addr().unwrap()),
+        DnsServer::udp(fast.local_addr().unwrap()),
+    ]);
+    let (done, worker) = lookup(resolver, "tc-fanout.test", a_only());
+    let (slow_question, slow_from) = receive(&slow);
+    let (fast_question, fast_from) = receive(&fast);
+    let mut truncated = reply(&slow_question, &[]);
+    truncated[2] |= 2;
+    slow.send_to(&truncated, slow_from).unwrap();
+    let mut fallback = accept(&listener);
+    assert_eq!(
+        frame(&mut fallback),
+        slow_question,
+        "fallback changed the query or wire ID"
+    );
+    fast.send_to(&reply(&fast_question, &[93, 184, 216, 8]), fast_from)
+        .unwrap();
+    let early = done.recv_timeout(crate::testscale::dur_ms(250));
+    let _ = fallback.write_all(&framed(&reply(&slow_question, &[93, 184, 216, 7])));
+    let resolver = worker.join().unwrap();
+    assert_eq!(
+        early
+            .expect("held TCP fallback blocked a ready UDP answer")
+            .unwrap()
+            .ip4,
+        Some(Ipv4Addr::new(93, 184, 216, 8))
+    );
+    assert_eq!(
+        resolver.sockets.len(),
+        2,
+        "fallback must stay on its UDP parent"
+    );
+}
+
+#[test]
+fn timeout_retains_tcp_partial_frame_and_discards_its_late_id() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut resolver = resolver(vec![DnsServer::parse(&format!(
+        "tcp://{}",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap()])
+    .with_timeout(crate::testscale::dur_ms(100));
+    let (done_tx, done) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        done_tx
+            .send(resolver.resolve("old-frame.test", &a_only(), 0))
+            .unwrap();
+        done_tx
+            .send(resolver.resolve("new-frame.test", &a_only(), 0))
+            .unwrap();
+        resolver
+    });
+    let mut peer = accept(&listener);
+    let first = frame(&mut peer);
+    let old = framed(&reply(&first, &[93, 184, 216, 7]));
+    peer.write_all(&old[..1]).unwrap();
+    assert!(
+        done.recv_timeout(crate::testscale::dur_secs(1))
+            .unwrap()
+            .is_err(),
+        "partial prefix escaped the deadline"
+    );
+    let second = frame(&mut peer);
+    assert_ne!(&first[..2], &second[..2]);
+    peer.write_all(&old[1..]).unwrap();
+    peer.write_all(&framed(&reply(&second, &[93, 184, 216, 8])))
+        .unwrap();
+    assert_eq!(
+        done.recv_timeout(crate::testscale::dur_secs(1))
+            .unwrap()
+            .unwrap()
+            .ip4,
+        Some(Ipv4Addr::new(93, 184, 216, 8))
+    );
+    let resolver = worker.join().unwrap();
+    assert_eq!(resolver.sockets.len(), 1);
+    assert!(!resolver
+        .context
+        .entries
+        .read()
+        .unwrap()
+        .contains_key("old-frame.test"));
+}
+
+#[test]
+fn cancellation_wakes_native_udp_and_tcp_without_waiting_for_a_reply() {
+    for tcp in [false, true] {
+        let datagram = udp();
+        let listener = TcpListener::bind(datagram.local_addr().unwrap()).unwrap();
+        let server = if tcp {
+            DnsServer::parse(&format!("tcp://{}", listener.local_addr().unwrap())).unwrap()
+        } else {
+            DnsServer::udp(datagram.local_addr().unwrap())
+        };
+        let mut resolver = resolver(vec![server]);
+        let cancel = Cancel::new().unwrap();
+        let stop = cancel.clone();
+        let (done_tx, done) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            done_tx
+                .send(resolver.resolve_cancellable("cancel-native.test", &a_only(), 0, &cancel))
+                .unwrap();
+            resolver
+        });
+        let mut peer = tcp.then(|| accept(&listener));
+        let (query, from) = match &mut peer {
+            Some(peer) => (frame(peer), datagram.local_addr().unwrap()),
+            None => receive(&datagram),
+        };
+        stop.stop();
+        let early = done.recv_timeout(crate::testscale::dur_ms(100));
+        let answer = reply(&query, &[93, 184, 216, 7]);
+        if let Some(peer) = &mut peer {
+            let _ = peer.write_all(&framed(&answer));
+        } else {
+            datagram.send_to(&answer, from).unwrap();
+        }
+        let resolver = worker.join().unwrap();
+        assert!(early
+            .expect("cancellation waited on the network")
+            .unwrap_err()
+            .contains("cancelled"));
+        assert_eq!(resolver.cached(), 0, "cancelled response entered the cache");
+    }
+}
+
+#[test]
+fn raw_packet_fanout_restores_client_id_from_the_fast_upstream() {
+    let slow = udp();
+    let fast = udp();
+    let mut resolver = resolver(vec![
+        DnsServer::udp(slow.local_addr().unwrap()),
+        DnsServer::udp(fast.local_addr().unwrap()),
+    ]);
+    let packet = dns::query_a(0xf301, "raw-fanout.test").unwrap();
+    let (done_tx, done) = mpsc::channel();
+    let worker = thread::spawn(move || done_tx.send(resolver.resolve_wire(&packet, 0)).unwrap());
+    let (slow_query, _) = receive(&slow);
+    let (fast_query, from) = receive(&fast);
+    assert_eq!(slow_query, fast_query);
+    assert_ne!(&fast_query[..2], &0xf301u16.to_be_bytes());
+    fast.send_to(&reply(&fast_query, &[93, 184, 216, 8]), from)
+        .unwrap();
+    let answer = done
+        .recv_timeout(crate::testscale::dur_secs(1))
+        .unwrap()
+        .unwrap();
+    worker.join().unwrap();
+    assert_eq!(&answer[..2], &0xf301u16.to_be_bytes());
+    assert_eq!(
+        dns::parse(&answer).unwrap().addresses(),
+        [Ipv4Addr::new(93, 184, 216, 8)]
+    );
+}

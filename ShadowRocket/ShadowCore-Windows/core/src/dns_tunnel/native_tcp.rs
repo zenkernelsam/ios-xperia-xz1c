@@ -154,8 +154,14 @@ impl TcpChannel {
     pub(super) fn exchange(&mut self, query: &[u8], deadline: Instant) -> io::Result<Vec<u8>> {
         self.queue(Arc::from(query))?;
         let result = (|| loop {
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             self.flush(false)?;
-            while let Some(answer) = self.read()? {
+            for _ in 0..32 {
+                let Some(answer) = self.read()? else {
+                    break;
+                };
                 if answer.len() >= 2 && answer[..2] == query[..2] {
                     return Ok(answer);
                 }

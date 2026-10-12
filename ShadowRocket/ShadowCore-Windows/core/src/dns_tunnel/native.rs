@@ -12,6 +12,9 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+mod tests;
+
 pub(super) struct Request<'a> {
     pub server: &'a DnsServer,
     pub qtype: u16,
@@ -135,6 +138,9 @@ impl Resolver {
         let stopped = || cancel.as_ref().is_some_and(|c| c.stopped());
         if stopped() {
             return Err("DNS query cancelled".into());
+        }
+        if requests.is_empty() {
+            return Ok((None, String::new()));
         }
         for request in requests {
             let channel = match batch
@@ -268,6 +274,16 @@ impl Resolver {
                             let Some(index) = batch.match_reply(channel, stream, &answer) else {
                                 continue;
                             };
+                            if let Stage::Stream { until } = batch.slots[index].stage {
+                                if Instant::now() >= until {
+                                    batch.slots[index].stage = Stage::Done;
+                                    batch.last_error = "DNS stream timed out".into();
+                                    continue;
+                                }
+                            } else if Instant::now() >= *deadline {
+                                batch.expire(deadline);
+                                continue;
+                            }
                             if !stream
                                 && answer[2] & 0x02 != 0
                                 && !batch.channels[channel].server.is_mdns
