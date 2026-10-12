@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### User continued all-protocol core repairs — AnyTLS ACK fix validated in debug
+
+- User explicitly chose continued core stability/performance repair and reiterated all-protocol fairness, low memory and high stability/performance. Continue this focused scope; do not limit it to SS or restart unrelated feature/document sweeps.
+- PacketTunnel parseFrameWithBuffer 0x10004a6e0 sends only nonzero message payloads to 0x10004a978; handleFrameWithZero 0x10004afe0 only handles FIN3/heartbeat8. Our empty SYNACK7 was incorrectly closing AnyTLS streams, reproducing the sing-box keepalive EOF. Empty5 also bypasses the original message handler. Both dispatch guards are corrected; unused inbound padding is skipped without copying into `msg`.
+- Source daa2cde5972e435df88cff79d783b9097e58b40b770d135918697893195cbac0: debug build exit0,37.53s; AnyTLS13/0/4 exit0, stable source. Two real sing-box ignored interop cases were then explicitly run: TCP1/0 and UDP1/0, both exit0. Fragmented/coalesced empty ACK + payload + nonempty error and 512KiB allocation-free padding tests pass. Contract: `anytls-synack-contract.json`.
+- Production performance after this fix remains pending. Next measured targets are Hysteria2 upload CPU and TUIC wait/pacing behavior, with the same per-protocol workload and raw evidence. Current investigation found every io call initializes `woke=true` despite its fast-path comment, and blocking parks use fixed50ms rather than the available QUIC deadlines; no QUIC source edit yet.
+
 ### User-requested focused closeout and equal protocol coverage — ed064e06
 
 - User narrowed the audit to protocol stability, performance, memory, locks and copies, and requested a handoff for other work. Do not continue broad feature/portability sweeps or automatic goal work after this closeout. The existing five-minute heartbeat now only checkpoints local Git changes.

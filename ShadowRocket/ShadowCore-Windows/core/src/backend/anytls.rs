@@ -27,8 +27,9 @@
 //!   `[cmd:1][streamId:4BE][len:2BE][payload]`; `cmd>=0x0B` is fatal
 //!   (`flags|=0x40` -> `closeWithReason:"invalid command"`); cmd 2 is
 //!   stream data, 3 a FIN (`handleFrameWithZero:` -> disconnect), 5 a
-//!   session alert whose text is the close reason, 6 a scheme update,
-//!   7 a stream error, 8 a heart request (answered with `[9][0][0:2]`),
+//!   nonempty session alert whose text is the close reason, 6 a scheme update,
+//!   nonempty 7 a stream error (empty 7 is a successful SYNACK),
+//!   8 a heart request (answered with `[9][0][0:2]`),
 //!   10 server settings carrying `v=` into `peerVersion`.
 //! - `-[DLWAnyTLSBackend backendHandshake]` / `backendWriteData:` /
 //!   `backendReadData:state:` — the SOCKS5-style destination head rides
@@ -205,7 +206,7 @@ struct Session {
     msg: Vec<u8>,
     /// cmd-2 payload bytes waiting for `read`.
     inbox: VecDeque<u8>,
-    /// cmd-3 FIN or cmd-7 stream error seen; reads end after `inbox` drains.
+    /// cmd-3 FIN or nonempty cmd-7 error; reads end after `inbox` drains.
     fin: bool,
     /// `flags & 0x40` — a frame said `cmd >= 0x0B`, or cmd-5 alert.
     dead: Option<String>,
@@ -355,10 +356,12 @@ impl Session {
         while i < data.len() {
             if self.fstate == 7 {
                 let take = (self.flen - self.foff).min(data.len() - i);
-                if self.fcmd == 2 {
-                    self.inbox.extend(&data[i..i + take]);
-                } else {
-                    self.msg.extend_from_slice(&data[i..i + take]);
+                match self.fcmd {
+                    2 => self.inbox.extend(&data[i..i + take]),
+                    5..=7 | 10 => self.msg.extend_from_slice(&data[i..i + take]),
+                    // parseFrameWithBuffer:0x10004a6e0 advances past padding
+                    // and other unhandled payloads without accumulating them.
+                    _ => {}
                 }
                 i += take;
                 self.foff += take;
@@ -416,10 +419,11 @@ impl Session {
                 // FIN: `didDisconnectWithStreamId:` — reads end.
                 self.fin = true;
             }
-            5 => {
+            5 if self.flen != 0 => {
                 // `initWithData:encoding:NSUTF8StringEncoding` — an
                 // undecodable alert payload kills as bare `alert`; an
-                // empty one is a valid empty string, not `alert`.
+                // zero-length frame never calls the message handler in the
+                // binary; handleFrameWithZero:0x10004afe0 ignores it.
                 let reason =
                     String::from_utf8(self.msg.clone()).unwrap_or_else(|_| "alert".to_string());
                 self.dead = Some(reason.clone());
@@ -435,8 +439,10 @@ impl Session {
                     }
                 }
             }
-            7 => {
-                // `didDisconnectWithStreamId:` — stream error = close.
+            7 if self.flen != 0 => {
+                // Only a nonempty SYNACK reaches handleMessageWithBuffer:
+                // (0x10004a978) and disconnects with its error. An empty ACK
+                // takes handleFrameWithZero: and leaves the stream open.
                 self.fin = true;
             }
             8 => {
@@ -1042,6 +1048,48 @@ mod tests {
         let err = s.feed(&f).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
         assert_eq!(s.dead.as_deref(), Some("bye"));
+    }
+
+    #[test]
+    fn empty_synack_and_message_frames_preserve_data_at_every_split() {
+        let mut wire = Vec::new();
+        for cmd in [7u8, 5, 6, 10] {
+            wire.extend_from_slice(&[cmd, 0, 0, 0, 1, 0, 0]);
+        }
+        wire.extend_from_slice(&[2, 0, 0, 0, 1, 0, 4]);
+        wire.extend_from_slice(b"pong");
+        for split in 0..=wire.len() {
+            let (mut session, _) = sess(b"");
+            session.feed(&wire[..split]).unwrap();
+            session.feed(&wire[split..]).unwrap();
+            assert!(!session.fin, "empty SYNACK ended stream at split {split}");
+            assert!(session.dead.is_none(), "empty message became an alert");
+            assert_eq!(session.inbox.iter().copied().collect::<Vec<_>>(), b"pong");
+            // An actual error payload remains terminal after all fragments.
+            let error = [7u8, 0, 0, 0, 1, 0, 3, b'b', b'a', b'd'];
+            for byte in error {
+                session.feed(&[byte]).unwrap();
+            }
+            assert!(session.fin, "nonempty SYNACK error was ignored");
+        }
+    }
+
+    #[test]
+    fn incoming_padding_is_skipped_without_message_storage_or_allocations() {
+        let (mut session, _) = sess(b"");
+        let mut padding = vec![0u8; 7 + 4096];
+        padding[5..7].copy_from_slice(&4096u16.to_be_bytes());
+        let before = crate::alloc_count::count();
+        for _ in 0..128 {
+            for part in padding.chunks(31) {
+                session.feed(part).unwrap();
+            }
+        }
+        let allocated = crate::alloc_count::count() - before;
+        assert_eq!(allocated, 0, "unused padding allocated message storage");
+        assert_eq!(session.msg.capacity(), 0);
+        assert!(session.inbox.is_empty());
+        assert_eq!(session.fstate, 0);
     }
 
     /// The first data write emits `[4][settings]` + `[1][sid][0]` +
