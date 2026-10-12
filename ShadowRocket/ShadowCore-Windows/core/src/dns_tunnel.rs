@@ -291,12 +291,27 @@ pub fn install_shared(resolver: Resolver) -> Arc<SharedResolver> {
 }
 
 thread_local! {
-    /// Guards `resolve_dial` against same-thread re-entry: a `proxy=` DNS
-    /// upstream's own hop connect runs `lookupHost:port:` again while the
-    /// outer resolve still holds the lock. The binary's dispatch queue
-    /// serializes the nested lookup behind the outer one; here the nested
-    /// host takes the system fallback instead of deadlocking.
+    /// A `proxy=` DNS upstream can dial a named node while transport state is
+    /// owned by the outer lookup. The synchronous bootstrap uses a cached
+    /// node answer or the system fallback; it must not re-enter that mutex.
     static IN_DIAL_RESOLVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Cover every shared transport owner, including inbound lookups, and restore
+/// the previous scope on errors or unwind. A proxy DNS socket can otherwise
+/// try to resolve its own node through the mutex it is already holding.
+struct DialResolveScope(bool);
+
+impl DialResolveScope {
+    fn enter() -> Self {
+        Self(IN_DIAL_RESOLVE.with(|flag| flag.replace(true)))
+    }
+}
+
+impl Drop for DialResolveScope {
+    fn drop(&mut self) {
+        IN_DIAL_RESOLVE.with(|flag| flag.set(self.0));
+    }
 }
 
 /// `-[DLWRelaySocket lookupHost:port:]`'s resolve arm, dial-side: an IP
@@ -314,10 +329,14 @@ pub fn resolve_dial(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     }
     let shared = SHARED_DIAL.read().expect("dns shared").clone();
     if let Some((epoch, resolver)) = shared {
-        if !IN_DIAL_RESOLVE.with(|f| f.replace(true)) {
-            let ans = dial_addrs(&resolver, || epoch.elapsed().as_secs(), host, port);
-            IN_DIAL_RESOLVE.with(|f| f.set(false));
-            return ans;
+        if !IN_DIAL_RESOLVE.with(|flag| flag.get()) {
+            let _scope = DialResolveScope::enter();
+            return dial_addrs(&resolver, || epoch.elapsed().as_secs(), host, port);
+        }
+        // A cached node address needs no recursive transport access. Keep it
+        // ahead of the existing system-bootstrap fallback for nested misses.
+        if let Some(answer) = cached_dial_addrs(&resolver, epoch.elapsed().as_secs(), host, port) {
+            return answer;
         }
     }
     (host, port).to_socket_addrs().map(|it| it.collect())
@@ -360,19 +379,37 @@ fn dial_addrs(
     port: u16,
 ) -> io::Result<Vec<SocketAddr>> {
     let lookup = resolver
-        .lookup_with(
-            host,
-            || {
-                let mut opts = resolver.default_options();
-                opts.want_ipv6 = true;
-                opts.v6_gated = true;
-                opts
-            },
-            now,
-        )
+        .lookup_with(host, || dial_options(resolver), now)
         .map_err(|e| io::Error::new(io::ErrorKind::NotFound, e))?;
-    let prefer = lookup.prefer_ipv6;
-    let ans = lookup.result;
+    result_addrs(lookup.result, lookup.prefer_ipv6, host, port)
+}
+
+fn cached_dial_addrs(
+    resolver: &SharedResolver,
+    now: u64,
+    host: &str,
+    port: u16,
+) -> Option<io::Result<Vec<SocketAddr>>> {
+    let opts = dial_options(resolver);
+    resolver
+        .context
+        .fresh(host, &opts, now)
+        .map(|answer| result_addrs(answer, opts.prefer_ipv6, host, port))
+}
+
+fn dial_options(resolver: &SharedResolver) -> ResolveOptions {
+    let mut opts = resolver.default_options();
+    opts.want_ipv6 = true;
+    opts.v6_gated = true;
+    opts
+}
+
+fn result_addrs(
+    ans: DnsResult,
+    prefer: bool,
+    host: &str,
+    port: u16,
+) -> io::Result<Vec<SocketAddr>> {
     let (first, second) = if prefer {
         (ans.ip6.map(IpAddr::V6), ans.ip4.map(IpAddr::V4))
     } else {
@@ -707,6 +744,7 @@ impl SharedResolver {
             .resolver
             .lock()
             .map_err(|_| "DNS resolver lock poisoned".to_string())?;
+        let _scope = DialResolveScope::enter();
         // Waiting for another transport exchange must not age the timestamp
         // used to save this answer, or freeze a default family preference.
         let opts = options();
@@ -5430,6 +5468,68 @@ mod tests {
         let addrs = dial_addrs(&r, || 0, "pinned.test", 443).expect("resolve");
         assert_eq!(addrs, vec![SocketAddr::from(([203, 0, 113, 9], 443))]);
         assert!(dial_addrs(&r, || 0, "unmapped.test", 443).is_err());
+    }
+
+    #[test]
+    fn dial_scope_restores_nested_and_unwound_ownership() {
+        assert!(!IN_DIAL_RESOLVE.with(|flag| flag.get()));
+        {
+            let _outer = DialResolveScope::enter();
+            assert!(IN_DIAL_RESOLVE.with(|flag| flag.get()));
+            {
+                let _nested = DialResolveScope::enter();
+            }
+            assert!(IN_DIAL_RESOLVE.with(|flag| flag.get()));
+        }
+        assert!(!IN_DIAL_RESOLVE.with(|flag| flag.get()));
+        let result = std::panic::catch_unwind(|| {
+            let _scope = DialResolveScope::enter();
+            panic!("intentional dial-scope unwind probe");
+        });
+        assert!(result.is_err());
+        assert!(!IN_DIAL_RESOLVE.with(|flag| flag.get()));
+    }
+
+    #[test]
+    fn shared_transport_ownership_marks_and_restores_dial_scope() {
+        let shared = SharedResolver::new(Resolver::new(Upstreams::new()));
+        let calls = std::cell::Cell::new(0);
+        let answer = shared
+            .lookup("uncached.test", || {
+                if calls.get() == 1 {
+                    assert!(IN_DIAL_RESOLVE.with(|flag| flag.get()));
+                }
+                calls.set(calls.get() + 1);
+                0
+            })
+            .unwrap();
+        assert!(!answer.has_any());
+        assert_eq!(calls.get(), 2);
+        assert!(!IN_DIAL_RESOLVE.with(|flag| flag.get()));
+        assert!(shared.lookup("", || 0).is_err());
+        assert!(!IN_DIAL_RESOLVE.with(|flag| flag.get()));
+    }
+
+    #[test]
+    fn a_nested_node_dial_can_use_the_configured_cache_without_transport() {
+        let mut resolver = Resolver::new(Upstreams::new());
+        resolver.save_ip("node.test", "93.184.216.7".parse().unwrap(), 300, 0);
+        resolver.save_ip("node.test", "2001:db8::7".parse().unwrap(), 300, 0);
+        let shared = SharedResolver::new(resolver);
+        let mut owner = shared.resolver.lock().unwrap();
+        let _scope = DialResolveScope::enter();
+        owner.set_prefer_ipv6(true);
+        let addresses = cached_dial_addrs(&shared, 1, "node.test", 443)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            addresses,
+            vec![
+                SocketAddr::new("2001:db8::7".parse().unwrap(), 443),
+                SocketAddr::new("93.184.216.7".parse().unwrap(), 443),
+            ]
+        );
+        assert!(cached_dial_addrs(&shared, 1, "uncached.test", 443).is_none());
     }
 
     #[test]
