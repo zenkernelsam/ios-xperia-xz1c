@@ -2,12 +2,14 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
-### Current source — 25feb49e (full regression passed; measurements pending)
+### Current verified checkpoint — 25feb49e (memory improved; parity/performance remain OPEN)
 
+- Current vs4d1f14d2 idle: private64 flows20.15->16.05MiB (-20.3%),256 flows71.29->54.94MiB (-22.9%); WS15.39->14.97 /45.28->43.30MiB. CPU increments0 both; thread/handle counts equal, connections stable and cleaned, exit0. `idle-lazy-wire-v1` / `idle-lazy-wire-256`.
+- Current vs4d1f14d2 U/D c1/c8:112/112 timed +allK pass,exit0,256MiBx7; paired throughput -3.5%..+2.3%, no universal speedup (`process-lazy-wire-v1`). Current vs initial Windows baseline:112/112 timed; only2originalKtimeouts,exit1. c8D AES-8.3%/ChaCha-8.8%,cycles+44.8%/+35.1%; currentKmedians1.20/0.72ms (`process-native-lazy-wire-final`). Regression remains OPEN; not PacketTunnel runtime comparison.
 - Source 25feb49ed156382e2ccc3f937c45b47f43f1623b66875d4dd54c102d3fc0e8c4. Windows native SS first waits for readable input/EOF through the existing cancellable driver and a one-byte non-consuming peek before reserving wire capacity. No large payload allocation for an unstarted idle read; subsequent refills retain direct recv into spare capacity. The read-side mutex preserves ownership between readiness and receive.
 - PacketTunnel reference: doReadData 0x10021c1cc checks current availability and resumes its read source before growing a request buffer. Its small prebuffer starts at4096; this does not support eager64KiB payload allocation with no input.
 - Added regression for initial WouldBlock/timeout/empty EOF with no wire allocation, and preservation of the first salt byte once data arrives. Shared Windows wait logic now handles receive and peek; Unix waiting behavior is retained.
-- Test build exit0,6m20s (`build-lazy-wire-tests.log`). Native SS allocation/refill tests2/0 exit0. Complete regression1657/0/194 exit0,14threads,62.19s,source stable (`full-native-lazy-wire-14.log/json`). Production build running (`build-lazy-wire.log`); memory/throughput not yet measured for this source. Prior measurements belong to4d1f14d2; five cross-target build results belong to088f0680.
+- Test build exit0,6m20s (`build-lazy-wire-tests.log`). Native SS allocation/refill tests2/0 exit0. Complete regression1657/0/194 exit0,14threads,62.19s,source stable (`full-native-lazy-wire-14.log/json`). Production build exit0,3m42s; exe11,784,704B, SHA cc7e74369a129d667408a9f096ed47299f76796f6fddb7520e8e2804cd81ad02, import inspection0/no libunwind.dll. Updated all five cross-target dev builds and format inspections on25feb49e: exit0, no runtime claim (`cross-lazy-wire-matrix.json`).
 
 ### Build-script checkpoint — source 088f0680 (validated builds; goal WORKING)
 

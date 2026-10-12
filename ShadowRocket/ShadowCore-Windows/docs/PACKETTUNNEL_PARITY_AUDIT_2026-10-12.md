@@ -2,9 +2,9 @@
 
 日期：2026-10-12。状态：审计与改进进行中；**未通过完整复刻或原版性能等价验收**。
 
-当前源码 `25feb49e` 延后 Windows 原生 SS 首次 wire 缓冲分配：先用不消费数据的就绪检查等待输入，再预留大块接收空间；已分配后的稳态仍直接 recv。初始 WouldBlock、超时、EOF 与首字节保留回归通过，完整回归 1657/0/194、exit 0；生产版正在构建，实际内存与吞吐测量待完成。
+当前源码 `25feb49e` 延后 Windows 原生 SS 首次 wire 缓冲分配：先用不消费数据的就绪检查等待输入，再预留大块接收空间；已分配后的稳态仍直接 recv。初始 WouldBlock、超时、EOF 与首字节保留回归通过，完整回归 1657/0/194、exit 0；生产版构建通过；64 / 256 条初始空闲 SS 连接的私有内存分别降低约 20% / 23%，但相较最初 Windows 基线的并发下载仍有回退。
 
-最近完成完整回归和性能测量的 Rust 源码为 `4d1f14d2`：Windows 改为零字节 OVERLAPPED 就绪通知，再直接 recv，避免空闲时预先提交大块载荷缓冲，并让已有数据的快路径只调用 recv。完整回归 1656/0/194、exit 0；生产构建 exit 0，64 条空闲 SS 连接相较前一 OVERLAPPED 版驻留内存降低约 19%。最初 Windows 基线下的并发下载回退仍未解决；下方按版本和基线分别记录。
+前一已验证检查点 `4d1f14d2`：Windows 改为零字节 OVERLAPPED 就绪通知，再直接 recv，避免空闲时预先提交大块载荷缓冲，并让已有数据的快路径只调用 recv。完整回归 1656/0/194、exit 0；生产构建 exit 0，64 条空闲 SS 连接相较前一 OVERLAPPED 版驻留内存降低约 19%。最初 Windows 基线下的并发下载回退仍未解决；下方按版本和基线分别记录。
 
 ## 判断
 
@@ -59,24 +59,37 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 
 这属于**修正测量，不是内核快了八倍**。旧成绩不能简单除以八后继续用于验收，因为完成条件也不充分。B0 的 PID 包含测试器的客户端/源站，外部竞争内核不在其中；输出已经标明作用域。下面另建的进程 A/B 只采集被测 engine PID。
 
+## 最新缓冲优化的内存与同版对照
+
+`25feb49e` 对照已正确转发的 `4d1f14d2`，新建且尚无应用响应的 SS 连接、三轮各 5 秒，engine PID 资源如下：
+
+| SS 连接数 | 私有内存前 → 后 | 变化 | 驻留内存前 → 后 | 线程 / 句柄（两版相同） |
+|---|---:|---:|---:|---:|
+| 64 | 20.15 → 16.05 MiB | -20.3% | 15.39 → 14.97 MiB | 130 / 725 |
+| 256 | 71.29 → 54.94 MiB | -22.9% | 45.28 → 43.30 MiB | 514 / 2645 |
+
+两版所有空闲窗口的 CPU 时间和周期增量均为 0；128 / 512 条 engine TCP 在窗口中保持，关闭后清理，全部 exit 0。[64 连接原始数据](../core/artifacts/packet-tunnel-audit-2026-10-12/idle-lazy-wire-v1/result.json)、[256 连接原始数据](../core/artifacts/packet-tunnel-audit-2026-10-12/idle-lazy-wire-256/result.json)。这是此场景的进程资源观测；传输数据后缓冲会保留复用，不能推广成所有连接总内存均减少这个比例。线程数量仍随连接数增长。
+
+同两版的 AES/ChaCha、上传/下载、c1/c8 矩阵（256 MiB/轮、预热加七轮）112/112 计时样本及全部保活通过，runner exit 0；配对吞吐变化约 -3.5% 至 +2.3%，没有全面加速的结论。[完整统计](../core/artifacts/packet-tunnel-audit-2026-10-12/process-lazy-wire-v1/summary.json)。
+
 ## 当前性能结果：仍有下载回退
 
-以下是审计最初 Windows exe 对照已测 source `4d1f14d2`，**不是 PacketTunnel 实机对比**。同一本机 sing-box SS 节点和源站、Go bulk 客户端；每单元一次预热加交替七轮，每轮总计 128 MiB，验证完整长度、SHA-256、源站确认和 EOF。
+以下是审计最初 Windows exe 对照最新 source `25feb49e`，**不是 PacketTunnel 实机对比**。同一本机 sing-box SS 节点和源站、Go bulk 客户端；每单元一次预热加交替七轮，每轮总计 256 MiB，验证完整长度、SHA-256、源站确认和 EOF。
 
-**112/112 计时 bulk 样本完整**；仅旧版 AES/ChaCha 两项 2 秒保活超时，runner exit 1。最新保活中位数分别 0.53 / 0.51 ms。Go 客户端复用缓冲，吞吐窗口排除进程启动及摘要准备；engine CPU 窗口包含启动/清理，客户端 CPU 不计入 engine。CPU 时间量化问题由同时保留的 cycles 补充；I/O counters 不等于精确网络 syscall 数或传输字节数。
+**112/112 计时 bulk 样本完整**；仅旧版 AES/ChaCha 两项 2 秒保活超时，runner exit 1。最新保活中位数分别 1.20 / 0.72 ms。Go 客户端复用缓冲，吞吐窗口排除进程启动及摘要准备；engine CPU 窗口包含启动/清理，客户端 CPU 不计入 engine。CPU 时间有量化，因此同时保留 cycles；I/O counters 不等于精确网络 syscall 数或传输字节数。
 
 | 单元 | 审计前 MiB/s 中位数 | 当前 MiB/s 中位数 | 配对吞吐变化中位数 | cycles/byte 前 → 后 |
 |---|---:|---:|---:|---:|
-| AES-256-GCM，下载，c1 | 297.1 | 297.2 | -1.3% | 2.94 → 3.72 |
-| AES-256-GCM，下载，c8 | 696.1 | 613.3 | -13.0% | 6.19 → 9.28 |
-| AES-256-GCM，上传，c1 | 218.9 | 224.9 | +2.9% | 2.81 → 2.73 |
-| AES-256-GCM，上传，c8 | 570.5 | 609.5 | +6.8% | 5.08 → 5.34 |
-| ChaCha20-Poly1305，下载，c1 | 237.5 | 234.4 | -1.9% | 4.64 → 5.46 |
-| ChaCha20-Poly1305，下载，c8 | 528.5 | 431.6 | -8.6% | 6.99 → 9.04 |
-| ChaCha20-Poly1305，上传，c1 | 204.8 | 206.8 | +3.2% | 3.04 → 3.00 |
-| ChaCha20-Poly1305，上传，c8 | 512.3 | 494.2 | -4.4% | 5.85 → 6.06 |
+| AES-256-GCM，下载，c1 | 300.0 | 287.0 | -5.2% | 3.21 → 3.94 |
+| AES-256-GCM，下载，c8 | 721.6 | 661.7 | -8.3% | 6.31 → 9.13 |
+| AES-256-GCM，上传，c1 | 230.8 | 191.0 | -2.9% | 2.61 → 2.75 |
+| AES-256-GCM，上传，c8 | 652.5 | 663.3 | +1.0% | 4.85 → 4.90 |
+| ChaCha20-Poly1305，下载，c1 | 266.2 | 265.8 | -1.5% | 3.67 → 4.27 |
+| ChaCha20-Poly1305，下载，c8 | 619.8 | 578.0 | -8.8% | 6.90 → 9.32 |
+| ChaCha20-Poly1305，上传，c1 | 213.2 | 211.7 | +1.7% | 2.78 → 2.80 |
+| ChaCha20-Poly1305，上传，c8 | 531.8 | 535.6 | +1.8% | 5.55 → 5.57 |
 
-[原始数据](../core/artifacts/packet-tunnel-audit-2026-10-12/process-native-readiness-final/raw.jsonl)、[CSV](../core/artifacts/packet-tunnel-audit-2026-10-12/process-native-readiness-final/raw.csv)、[完整统计](../core/artifacts/packet-tunnel-audit-2026-10-12/process-native-readiness-final/summary.json)。不能声称没有性能回退；此矩阵也不代替包含同窗口 direct、TLS、QUIC 与真实 TUN 高并发的 W4 验收。前一版及中途失败保留，不能拼接不同运行的百分比。
+配对百分比按同轮前后比值计算，不能直接由两列各自中位数相除；样本有明显波动。[原始数据](../core/artifacts/packet-tunnel-audit-2026-10-12/process-native-lazy-wire-final/raw.jsonl)、[CSV](../core/artifacts/packet-tunnel-audit-2026-10-12/process-native-lazy-wire-final/raw.csv)、[完整统计](../core/artifacts/packet-tunnel-audit-2026-10-12/process-native-lazy-wire-final/summary.json)。c8 下载 AES / ChaCha 配对变化为 -8.3% / -8.8%，cycles/byte 增加约 44.8% / 35.1%；不能声称性能回退已解决。此矩阵不代替包含 direct、TLS、QUIC 与真实 TUN 高并发的 W4 验收。历史版本和中途失败保留，不拼接不同运行的百分比。
 
 ## 零字节就绪等待的内存与同版对照
 
@@ -123,7 +136,7 @@ PacketTunnel 对应证据：`setupReadAndWriteSourcesForNewlyConnectedSocket:` `
 | HarmonyOS ARM64 | ELF64 AArch64 | 1m08s | 未运行 |
 | macOS ARM64 | Mach-O arm64 | 1m13s | 未运行；Zig 系统库桩链接，保留 xcrun / 原生 SDK 缺失警告 |
 
-这证明当前条件下能编译这些目标，不代表系统集成、实机可运行或性能等价。各目标日志均在审计目录，命令是 Git Bash 的 `core/scripts/cross.sh <target>`，外层统一 BelowNormal、0x3FFF、14 jobs。
+最新 `25feb49e` 修改后也重新完成这五个 dev 目标的构建和格式检查，全部 exit 0：[当前五目标身份](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-lazy-wire-matrix.json)。这证明当前条件下能编译这些目标，不代表系统集成、实机可运行或性能等价。各目标日志均在审计目录，命令是 Git Bash 的 `core/scripts/cross.sh <target>`，外层统一 BelowNormal、0x3FFF、14 jobs。
 
 Bash Windows release 也构建通过（4m34s，exit 0），导入检查无 libunwind.dll；其独立产物 SHA `49ed8af5...` 已保存，8/8 小规模传输样本和全部保活通过（exit 0），只作功能 smoke，不作性能验收。[产物身份](../core/artifacts/packet-tunnel-audit-2026-10-12/release-bash-static-crt.json)、[smoke](../core/artifacts/packet-tunnel-audit-2026-10-12/bash-native-smoke/summary.json)。随后通过 PowerShell 正常构建，Cargo 命中缓存（0.46s、exit 0），常用输出重新确认为已完整测量的 `3f32b184...`，没有手工替换 Cargo 产物。`.gitattributes` 固定本项目 Shell 脚本 LF；Git checkout filter 验证无 CRLF。
 
@@ -137,10 +150,10 @@ Bash Windows release 也构建通过（4m34s，exit 0），导入检查无 libun
 
 ## 体积、身份与复现
 
-当前 release（`4d1f14d2`）：**11,784,192 B（11.24 MiB）**；SHA-256 `3f32b184c25265955e0fe186ace92ce3ca445c04c503a0d3eaf9165430fcede6`。生产构建 exit 0，3 分 37 秒。[构建日志](../core/artifacts/packet-tunnel-audit-2026-10-12/build-readiness.log)。[导入检查](../core/artifacts/packet-tunnel-audit-2026-10-12/imports-readiness.log) exit 0、未见 libunwind.dll。Wintun 模式仍需要其驱动/DLL。PacketTunnel Mach-O 约 8.57 MiB，架构与系统框架依赖不同，文件大小不能作等价结论。release 保留 unwind，使用 LTO、单 codegen unit 与 strip。
+当前 release（`25feb49e`）：**11,784,704 B（11.24 MiB）**；SHA-256 `cc7e74369a129d667408a9f096ed47299f76796f6fddb7520e8e2804cd81ad02`。生产构建 exit 0，3 分 42 秒。[构建日志](../core/artifacts/packet-tunnel-audit-2026-10-12/build-lazy-wire.log)。[导入检查](../core/artifacts/packet-tunnel-audit-2026-10-12/imports-lazy-wire.log) exit 0、未见 libunwind.dll。Wintun 模式仍需要其驱动/DLL。PacketTunnel Mach-O 约 8.57 MiB，架构与系统框架依赖不同，文件大小不能作等价结论。release 保留 unwind，使用 LTO、单 codegen unit 与 strip。
 
 - 起始 HEAD：`34c812719f9e3673e9477179dd2d62af4aeeca40`，保持 `main`；从本检查点开始按用户要求每 5 分钟保存本地 commit，提交不代表验收。
-- 当前已通过回归的源指纹：`4d1f14d291215ba30f30f57936dccbad8bf6296a395ea6cceeaa7755c25aa0a0`；前一测量版本为 `7ffbe102b1678a0eee307c9bdb197a270111746557e950cfd9edd0afa77e4419`。
+- 当前已通过回归的源指纹：`25feb49ed156382e2ccc3f937c45b47f43f1623b66875d4dd54c102d3fc0e8c4`；前一主要测量版本为 `4d1f14d291215ba30f30f57936dccbad8bf6296a395ea6cceeaa7755c25aa0a0`。
 - 审计前 296 文件快照：`0eed41be6b4e521e310aeedc4af75fd8e5d48cab31e4cc9ddef82a79dd16fc5d`。
 - 审计前 exe SHA-256：`81ebf2260d4a2b7bcf74b7bac34acb86a4fd85b1cc89595b9168915eafa2c86e`。
 - PacketTunnel SHA-256：`973b3142b0e859296f6f3873cbc911a88883999cf5f830cf5a0105855a67c176`，image base `0x100000000`。
