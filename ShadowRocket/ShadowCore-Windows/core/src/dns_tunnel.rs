@@ -199,7 +199,7 @@ impl DnsResult {
 /// `DLWDNSQuery`'s flag ivars folded into what a resolve call carries: the
 /// delegate-derived `supports*` bits, `preferIPv6`, `echOnly`, `mdns`, and the
 /// rule-manager's `allowPrivateIp`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ResolveOptions {
     /// `preferIPv6` — AAAA completes the query early and wins `preferred_ip`.
     pub prefer_ipv6: bool,
@@ -718,6 +718,15 @@ impl ResolverContext {
         {
             let cache = self.entries.read().expect("dns cache");
             let hit = cache.get(key.as_ref())?;
+            // resolveECH:options:callbackQueue:block: (0x1000e0334)
+            // accepts only a fresh nonempty ECH cache entry, even when
+            // that entry has no addresses. Missing/expired ECH is queried.
+            if opts.ech_only {
+                return (hit.has_ech() && hit.expire >= now).then(|| CachedLookup {
+                    result: hit.clone(),
+                    refresh: false,
+                });
+            }
             if !hit.has_any() {
                 return None;
             }
@@ -1488,6 +1497,14 @@ impl Resolver {
             let wake_active = self.low_power_wake_active(now);
             let mut cache = self.context.entries.write().expect("dns cache");
             if let Some(hit) = cache.get_mut(&key) {
+                if opts.ech_only {
+                    if hit.has_ech() && hit.expire >= now {
+                        return Ok(hit.clone());
+                    }
+                    // ECH-only uses the expiry-preserving context read;
+                    // an address alone is not its cached completion.
+                    prior = None;
+                } else
                 // The usable-family gate — `preferIPv6` asks ip6 then ip4,
                 // else ip4 then ip6; an entry carrying neither (an ECH-only
                 // result) reads as a miss either way.
@@ -5854,7 +5871,15 @@ mod tests {
         if started.is_ok() {
             let mut refresh = shared.refresh.lock().unwrap();
             if let Some(worker) = refresh.as_mut() {
-                assert!(worker.enqueue("queued.test", a_only(), 61));
+                let mut other_route = a_only();
+                other_route.force_system = true;
+                assert!(worker.enqueue("refresh.test", other_route, 61));
+                assert!(worker.enqueue("refresh.test", other_route, 61));
+                assert_eq!(
+                    worker.pending_count(),
+                    2,
+                    "different route was coalesced away"
+                );
                 worker.stop();
             }
         }
@@ -5937,6 +5962,82 @@ mod tests {
         let updated = shared.resolve("ech-refresh.test", &opts, 2).unwrap();
         assert_eq!(updated.ip4, Some(Ipv4Addr::new(93, 184, 216, 8)));
         assert_eq!(updated.ech, Some(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn ech_only_waits_for_new_ech_instead_of_returning_an_old_address() {
+        let (address, seen, release, peer) = held_refresh_peer(true);
+        let mut upstreams = Upstreams::new();
+        upstreams.push(Pool::Fallback, DnsServer::udp(address));
+        let mut resolver = Resolver::new(upstreams);
+        resolver.save_ip("ech-required.test", "93.184.216.7".parse().unwrap(), 300, 0);
+        let shared = Arc::new(SharedResolver::new(resolver));
+        let reader = Arc::clone(&shared);
+        let opts = ResolveOptions {
+            supports_https: true,
+            ech_only: true,
+            ..a_only()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let caller = thread::spawn(move || {
+            let _ = tx.send(reader.resolve("ech-required.test", &opts, 1));
+        });
+        let started = seen.recv_timeout(crate::testscale::dur_secs(1));
+        let early = rx.recv_timeout(crate::testscale::dur_ms(100));
+        let premature = early.is_ok();
+        let _ = release.send(());
+        let answer = match early {
+            Ok(answer) => answer,
+            Err(_) => rx.recv_timeout(crate::testscale::dur_secs(2)).unwrap(),
+        };
+        caller.join().unwrap();
+        peer.join().unwrap();
+        assert!(started.is_ok());
+        assert!(!premature, "ECH-only completed from an address without ECH");
+        assert_eq!(answer.unwrap().ech, Some(vec![1, 2, 3]));
+        assert!(
+            shared.refresh.lock().unwrap().is_none(),
+            "ECH-only is a foreground lookup"
+        );
+    }
+
+    #[test]
+    fn ech_only_accepts_a_fresh_blob_without_addresses_and_preserves_expiry() {
+        let resolver = Resolver::new(Upstreams::new());
+        resolver.context.entries.write().unwrap().insert(
+            "ech-only.test".into(),
+            DnsResult {
+                ech: Some(vec![9, 8, 7]),
+                expire: 60,
+                ..Default::default()
+            },
+        );
+        let shared = SharedResolver::new(resolver);
+        let mut opts = ResolveOptions {
+            supports_https: true,
+            ech_only: true,
+            ..a_only()
+        };
+        assert_eq!(
+            shared.resolve("ech-only.test", &opts, 60).unwrap().ech,
+            Some(vec![9, 8, 7])
+        );
+        assert!(shared
+            .resolve("ech-only.test", &opts, 61)
+            .unwrap()
+            .ech
+            .is_none());
+        assert_eq!(
+            shared.context.entries.read().unwrap()["ech-only.test"].expire,
+            60
+        );
+        opts.force_renew = true;
+        assert!(shared
+            .resolve("ech-only.test", &opts, 1)
+            .unwrap()
+            .ech
+            .is_none());
+        assert!(shared.refresh.lock().unwrap().is_none());
     }
 
     #[test]

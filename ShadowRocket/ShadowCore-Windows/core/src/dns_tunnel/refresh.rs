@@ -14,12 +14,11 @@ use std::time::Instant;
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct Key {
     host: Arc<str>,
-    https: bool,
+    options: ResolveOptions,
 }
 
 struct Job {
     key: Key,
-    options: ResolveOptions,
     now: u64,
     queued_at: Instant,
 }
@@ -57,7 +56,7 @@ impl Worker {
                             .map_err(|_| "DNS refresh owner poisoned".to_string())?;
                         let _scope = DialResolveScope::enter();
                         let now = job.now.saturating_add(job.queued_at.elapsed().as_secs());
-                        owner.resolve(&job.key.host, &job.options, now)
+                        owner.resolve(&job.key.host, &job.key.options, now)
                     }));
                     active.completed.fetch_add(1, Ordering::Relaxed);
                     if !matches!(result, Ok(Ok(_))) {
@@ -95,9 +94,12 @@ impl Worker {
         if self.stopped() {
             return false;
         }
+        // Re-query the cache outcome, but preserve every routing/family
+        // option in the coalescing key. Distinct intents are separate jobs.
+        options.force_renew = true;
         let key = Key {
             host: Arc::from(host.trim_end_matches('.').to_ascii_lowercase()),
-            https: options.supports_https,
+            options,
         };
         let mut pending = self.state.pending.lock().unwrap();
         if !pending.insert(key.clone()) {
@@ -105,10 +107,8 @@ impl Worker {
         }
         // The cached answer has already been selected. Re-entering the
         // ordinary cache gate here would turn a refresh into another hit.
-        options.force_renew = true;
         let job = Job {
             key: key.clone(),
-            options,
             now,
             queued_at: Instant::now(),
         };
@@ -137,6 +137,11 @@ impl Worker {
             self.state.completed.load(Ordering::Relaxed),
             self.state.failed.load(Ordering::Relaxed),
         )
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_count(&self) -> usize {
+        self.state.pending.lock().unwrap().len()
     }
 }
 
