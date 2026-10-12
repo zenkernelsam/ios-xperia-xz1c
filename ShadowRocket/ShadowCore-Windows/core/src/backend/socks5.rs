@@ -657,14 +657,11 @@ impl Backend for Socks {
         // dialed (a `0.0.0.0`/stale bound answer still reaches the node).
         let (_bhost, bport, _, _) =
             decode_addr(&bound).ok_or_else(|| invalid("bad bound address"))?;
-        Ok(Box::new(SocksUdp {
-            // The association dies with the control socket — keep it open.
-            _ctrl: ctrl,
-            chan: Box::new(DirectUdp::connect(self.dial.host(), bport)?),
+        Ok(Box::new(SocksUdp::new(
+            ctrl,
+            Box::new(DirectUdp::connect(self.dial.host(), bport)?),
             addr,
-            send_buffer: Vec::new(),
-            receive_buffer: Vec::new(),
-        }))
+        )?))
     }
 
     /// `socketWithServer:`'s `supportsRelay` arm — the UDP-associate
@@ -721,13 +718,7 @@ impl Backend for Socks {
             // `udpRelayForwardServer` nil — a chain-less head binds direct.
             None => Box::new(DirectUdp::connect(&target, bport)?),
         };
-        Ok(Box::new(SocksUdp {
-            _ctrl: ctrl,
-            chan,
-            addr,
-            send_buffer: Vec::new(),
-            receive_buffer: Vec::new(),
-        }))
+        Ok(Box::new(SocksUdp::new(ctrl, chan, addr)?))
     }
 
     /// `udp && supportsUdp` — Socks5's datagram channel is always the
@@ -774,20 +765,79 @@ impl Datagrams for DirectUdp {
 /// `chan` is the bound carrier: a direct socket unchained, or the forward
 /// hop's nested relay socket (`socketWithServer:` on `forward.server`).
 struct SocksUdp {
-    _ctrl: Box<dyn Stream>,
+    ctrl: Box<dyn Stream>,
     chan: Box<dyn Datagrams>,
     addr: Vec<u8>,
     send_buffer: Vec<u8>,
     receive_buffer: Vec<u8>,
+    closed: bool,
+}
+
+impl SocksUdp {
+    fn new(ctrl: Box<dyn Stream>, chan: Box<dyn Datagrams>, addr: Vec<u8>) -> io::Result<Self> {
+        ctrl.set_nonblocking(true)?;
+        if ctrl.poll_socket().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "SOCKS UDP control stream has no readiness source",
+            ));
+        }
+        Ok(Self {
+            ctrl,
+            chan,
+            addr,
+            send_buffer: Vec::new(),
+            receive_buffer: Vec::new(),
+            closed: false,
+        })
+    }
+
+    fn check_open(&self) -> io::Result<()> {
+        if self.closed {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "SOCKS UDP association closed",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn control_ready(&mut self) -> io::Result<()> {
+        if self.ctrl.wants_write() {
+            match self.ctrl.flush() {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+        }
+        // RFC 1928 section 6 binds the association to this connection's
+        // lifetime. DLWTcpRelaySocket tcpSocketDidDisconnect:withError:
+        // (0x1000b7060) closes both its UDP socket and any nested relay.
+        // Read only for a reported control event, never on every datagram.
+        let mut discard = [0u8; 4096];
+        for _ in 0..32 {
+            match self.ctrl.read(&mut discard) {
+                Ok(0) => return Err(io::ErrorKind::BrokenPipe.into()),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Datagrams for SocksUdp {
     fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        self.check_open()?;
         udp_frame_into(&mut self.send_buffer, &self.addr, data);
         self.chan.send(&self.send_buffer)
     }
 
     fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.check_open()?;
         let capacity = buf
             .len()
             .checked_add(24)
@@ -846,12 +896,46 @@ impl Datagrams for SocksUdp {
     }
 
     fn wants_write(&self) -> bool {
-        self.chan.wants_write()
+        !self.closed && (self.chan.wants_write() || self.ctrl.wants_write())
+    }
+
+    fn poll_set(&self, out: &mut Vec<crate::poller::PollFd>, write: bool) {
+        use crate::poller::{PollFd, POLLIN, POLLOUT};
+        if self.closed {
+            return;
+        }
+        self.chan.poll_set(out, write);
+        if let Some(fd) = self.ctrl.poll_socket() {
+            out.push(PollFd::new(
+                fd,
+                POLLIN | if self.ctrl.wants_write() { POLLOUT } else { 0 },
+            ));
+        }
+    }
+
+    fn on_ready(&mut self, event: &crate::poller::PollFd) -> io::Result<()> {
+        self.check_open()?;
+        if event.revents == 0 {
+            return Ok(());
+        }
+        let result = if self.ctrl.poll_socket() == Some(event.fd) {
+            self.control_ready()
+        } else {
+            self.chan.on_ready(event)
+        };
+        if result.is_err() {
+            self.closed = true;
+            let _ = self.ctrl.kill();
+        }
+        result
     }
 }
 
 #[cfg(test)]
 mod buffer_tests;
+
+#[cfg(test)]
+mod control_tests;
 
 #[cfg(test)]
 mod tests {

@@ -610,6 +610,42 @@ fn opaque_fallback_keeps_primary_native_fanout_for_host_and_packet_queries() {
 
 type ProxyQuestions = Arc<Mutex<Vec<(String, u16, u16)>>>;
 
+fn socks_control(listener: &TcpListener, relay_port: u16) -> TcpStream {
+    let mut control = accept(listener);
+    control
+        .set_read_timeout(Some(crate::testscale::dur_secs(10)))
+        .unwrap();
+    let mut hello = [0u8; 2];
+    control.read_exact(&mut hello).unwrap();
+    assert_eq!(hello[0], 5);
+    let mut methods = vec![0; hello[1] as usize];
+    control.read_exact(&mut methods).unwrap();
+    assert!(methods.contains(&0));
+    control.write_all(&[5, 0]).unwrap();
+    let mut command = [0u8; 4];
+    control.read_exact(&mut command).unwrap();
+    assert_eq!(
+        &command[..3],
+        &[5, 3, 0],
+        "plain DNS must use the node's UDP associate"
+    );
+    let address_len = match command[3] {
+        1 => 6,
+        4 => 18,
+        3 => {
+            let mut size = [0];
+            control.read_exact(&mut size).unwrap();
+            size[0] as usize + 2
+        }
+        _ => panic!("invalid request address type"),
+    };
+    control.read_exact(&mut vec![0u8; address_len]).unwrap();
+    let mut bound = vec![5, 0, 0, 1, 127, 0, 0, 1];
+    bound.extend_from_slice(&relay_port.to_be_bytes());
+    control.write_all(&bound).unwrap();
+    control
+}
+
 fn socks_dns_peer(
     serves: usize,
     truncated: bool,
@@ -621,38 +657,7 @@ fn socks_dns_peer(
     let seen = Arc::new(Mutex::new(Vec::new()));
     let seen_peer = Arc::clone(&seen);
     let worker = thread::spawn(move || {
-        let mut control = accept(&listener);
-        control
-            .set_read_timeout(Some(crate::testscale::dur_secs(10)))
-            .unwrap();
-        let mut hello = [0u8; 2];
-        control.read_exact(&mut hello).unwrap();
-        assert_eq!(hello[0], 5);
-        let mut methods = vec![0; hello[1] as usize];
-        control.read_exact(&mut methods).unwrap();
-        assert!(methods.contains(&0));
-        control.write_all(&[5, 0]).unwrap();
-        let mut command = [0u8; 4];
-        control.read_exact(&mut command).unwrap();
-        assert_eq!(
-            &command[..3],
-            &[5, 3, 0],
-            "plain DNS must use the node's UDP associate"
-        );
-        let address_len = match command[3] {
-            1 => 6,
-            4 => 18,
-            3 => {
-                let mut size = [0];
-                control.read_exact(&mut size).unwrap();
-                size[0] as usize + 2
-            }
-            _ => panic!("invalid request address type"),
-        };
-        control.read_exact(&mut vec![0u8; address_len]).unwrap();
-        let mut bound = vec![5, 0, 0, 1, 127, 0, 0, 1];
-        bound.extend_from_slice(&relay_port.to_be_bytes());
-        control.write_all(&bound).unwrap();
+        let mut control = socks_control(&listener, relay_port);
         for _ in 0..serves {
             let (packet, from) = receive(&relay);
             assert_eq!(&packet[..3], &[0, 0, 0]);
@@ -749,6 +754,132 @@ fn plain_dns_proxy_reuses_association_and_preserves_destination() {
             "proxy-bound DNS leaked directly to the resolver"
         );
     }
+}
+
+#[test]
+fn closed_proxy_control_reissues_pending_host_raw_and_compat_queries() {
+    for mode in ["host", "raw", "compat"] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let node = listener.local_addr().unwrap();
+        let first = udp();
+        let second = udp();
+        let direct = udp();
+        let worker = thread::spawn(move || {
+            let control = socks_control(&listener, first.local_addr().unwrap().port());
+            let (original, _) = receive(&first);
+            assert_eq!(&original[..4], &[0, 0, 0, 1]);
+            control.shutdown(std::net::Shutdown::Both).unwrap();
+            drop(control);
+            let mut replacement = socks_control(&listener, second.local_addr().unwrap().port());
+            let (resent, from) = receive(&second);
+            assert_eq!(
+                resent, original,
+                "reconnect preserves the outstanding wire ID and payload"
+            );
+            let mut answer = resent[..10].to_vec();
+            answer.extend_from_slice(&reply(&resent[10..], &[93, 184, 216, 8]));
+            second.send_to(&answer, from).unwrap();
+            assert_eq!(replacement.read(&mut [0]).unwrap(), 0);
+            assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        });
+        let server =
+            DnsServer::parse(&format!("udp://{}#proxy=hop", direct.local_addr().unwrap())).unwrap();
+        let mut owner = proxy_resolver(server.clone(), node, "127.0.0.1");
+        let query = dns::query_a(0x3535, "control-reconnect.test").unwrap();
+        let result = match mode {
+            "host" => owner
+                .resolve("control-reconnect.test", &a_only(), 0)
+                .map(|r| {
+                    assert_eq!(r.ip4, Some(Ipv4Addr::new(93, 184, 216, 8)));
+                }),
+            "raw" => owner.resolve_wire(&query, 0).map(|answer| {
+                assert_eq!(&answer[..2], &query[..2]);
+                assert_eq!(&answer[answer.len() - 4..], &[93, 184, 216, 8]);
+            }),
+            _ => {
+                let mut deadline = Instant::now() + crate::testscale::dur_secs(2);
+                owner
+                    .exchange_native_compat(
+                        &[super::super::native_compat::Request {
+                            server: &server,
+                            qtype: 1,
+                            wire: Arc::from(query),
+                        }],
+                        0,
+                        &mut deadline,
+                        |_, _, _, answer, _| Ok(Some(answer)),
+                    )
+                    .and_then(|(answer, error)| {
+                        answer
+                            .map(|answer| {
+                                assert_eq!(&answer[answer.len() - 4..], &[93, 184, 216, 8]);
+                            })
+                            .ok_or(error)
+                    })
+            }
+        };
+        drop(owner);
+        worker.join().unwrap();
+        result.unwrap();
+        direct.set_nonblocking(true).unwrap();
+        assert!(
+            matches!(direct.recv_from(&mut [0; 2048]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+    }
+}
+
+#[test]
+fn pooled_control_close_is_observed_before_a_new_dns_payload_is_sent() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let node = listener.local_addr().unwrap();
+    let first = udp();
+    let first_peer = first.try_clone().unwrap();
+    let second = udp();
+    let direct = udp();
+    let (close_tx, close_rx) = mpsc::channel();
+    let (closed_tx, closed_rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let control = socks_control(&listener, first_peer.local_addr().unwrap().port());
+        let (query, from) = receive(&first_peer);
+        let mut answer = query[..10].to_vec();
+        answer.extend_from_slice(&reply(&query[10..], &[93, 184, 216, 7]));
+        first_peer.send_to(&answer, from).unwrap();
+        close_rx
+            .recv_timeout(crate::testscale::dur_secs(2))
+            .unwrap();
+        control.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(control);
+        closed_tx.send(()).unwrap();
+        let mut replacement = socks_control(&listener, second.local_addr().unwrap().port());
+        let (query, from) = receive(&second);
+        let mut answer = query[..10].to_vec();
+        answer.extend_from_slice(&reply(&query[10..], &[93, 184, 216, 8]));
+        second.send_to(&answer, from).unwrap();
+        assert_eq!(replacement.read(&mut [0]).unwrap(), 0);
+    });
+    let server =
+        DnsServer::parse(&format!("udp://{}#proxy=hop", direct.local_addr().unwrap())).unwrap();
+    let mut owner = proxy_resolver(server, node, "127.0.0.1");
+    assert_eq!(
+        owner
+            .resolve("first-control.test", &a_only(), 0)
+            .unwrap()
+            .ip4,
+        Some(Ipv4Addr::new(93, 184, 216, 7))
+    );
+    close_tx.send(()).unwrap();
+    closed_rx
+        .recv_timeout(crate::testscale::dur_secs(2))
+        .unwrap();
+    let result = owner.resolve("next-control.test", &a_only(), 0);
+    drop(owner);
+    worker.join().unwrap();
+    assert_eq!(result.unwrap().ip4, Some(Ipv4Addr::new(93, 184, 216, 8)));
+    first.set_nonblocking(true).unwrap();
+    assert!(
+        matches!(first.recv_from(&mut [0; 2048]), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+        "expired endpoint saw another payload"
+    );
 }
 
 #[test]

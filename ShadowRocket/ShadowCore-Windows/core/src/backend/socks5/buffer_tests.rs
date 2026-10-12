@@ -47,7 +47,7 @@ fn socks_udp_steady_send_receive_and_would_block_do_not_allocate() {
     let ready = Arc::new(AtomicBool::new(true));
     let sends = Arc::new(AtomicUsize::new(0));
     let mut udp = SocksUdp {
-        _ctrl: Box::new(Control),
+        ctrl: Box::new(Control),
         chan: Box::new(Carrier {
             ready: Arc::clone(&ready),
             sends: Arc::clone(&sends),
@@ -55,6 +55,7 @@ fn socks_udp_steady_send_receive_and_would_block_do_not_allocate() {
         addr: vec![1, 1, 2, 3, 4, 0, 53],
         send_buffer: Vec::new(),
         receive_buffer: Vec::new(),
+        closed: false,
     };
     let mut out = [0u8; 4];
     udp.send(b"abcd").unwrap();

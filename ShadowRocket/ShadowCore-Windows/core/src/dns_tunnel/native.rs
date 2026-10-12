@@ -162,8 +162,8 @@ impl Resolver {
             batch.append(self, plan.fallback);
         }
         let mut buf = std::mem::take(&mut self.native_receive);
+        let mut fds = std::mem::take(&mut self.native_poll);
         let result = (|| {
-            let mut fds = Vec::new();
             let mut sources = Vec::new();
             loop {
                 if stopped() {
@@ -285,11 +285,8 @@ impl Resolver {
                     if batch.live_on(channel, Transport::Datagram) {
                         let write = !batch.channels[channel].datagrams.is_empty();
                         if let Some(socket) = batch.channels[channel].packets() {
-                            if let Some(fd) = socket.packet_socket() {
-                                let write = write || socket.packet_wants_write();
-                                fds.push(PollFd::new(fd, POLLIN | if write { POLLOUT } else { 0 }));
-                                sources.push((channel, Transport::Datagram));
-                            }
+                            socket.packet_poll_set(&mut fds, write);
+                            sources.resize(fds.len(), (channel, Transport::Datagram));
                         }
                     }
                     if batch.live_on(channel, Transport::Stream) {
@@ -316,11 +313,18 @@ impl Resolver {
                     return Err("DNS query cancelled".into());
                 }
                 for (fd, &(channel, transport)) in fds.iter().zip(&sources) {
-                    if transport == Transport::Stream && fd.revents != 0 {
+                    if fd.revents == 0 {
+                        continue;
+                    }
+                    if transport == Transport::Stream {
                         if let Some(tcp) = batch.channels[channel].tcp() {
                             if let Err(error) = tcp.flush(true) {
                                 batch.stream_error(channel, error, true);
                             }
+                        }
+                    } else if let Some(socket) = batch.channels[channel].packets() {
+                        if let Err(error) = socket.packet_on_ready(fd) {
+                            batch.datagram_error(self, channel, error);
                         }
                     }
                 }
@@ -328,6 +332,7 @@ impl Resolver {
         })();
         batch.restore(self);
         self.native_receive = buf;
+        self.native_poll = fds;
         result.map(|result| (result, batch.last_error))
     }
 }
@@ -344,10 +349,7 @@ impl<'a> Batch<'a> {
                 None => {
                     let key = request.server.address().to_string();
                     let pooled = owner
-                        .sockets
-                        .remove(&key)
-                        .map(Ok)
-                        .unwrap_or_else(|| owner.dial_query_socket(request.server))
+                        .take_query_socket(request.server)
                         .and_then(|pooled| {
                             match &pooled {
                                 Pooled::Udp { sock, .. } | Pooled::Mdns(sock) => {
@@ -598,10 +600,26 @@ impl<'a> Batch<'a> {
                     *new = fallback.take();
                 }
                 self.channels[channel].pooled = Some(replacement);
+                // A control close can arrive after every payload was accepted.
+                // Reopening the association must requeue outstanding writes,
+                // without inventing new response credits or changing wire IDs.
+                self.channels[channel].datagrams.clear();
+                for (index, slot) in self.slots.iter_mut().enumerate() {
+                    if slot.channel == channel && slot.transport == Transport::Datagram {
+                        slot.sent = false;
+                        slot.failed = false;
+                        self.channels[channel]
+                            .datagrams
+                            .extend(std::iter::repeat_n(index, slot.pending));
+                    }
+                }
                 return;
             }
         }
         self.channels[channel].datagrams.clear();
+        if self.channels[channel].is_relay() {
+            self.channels[channel].pooled.take();
+        }
         for slot in &mut self.slots {
             if slot.channel == channel && slot.transport == Transport::Datagram {
                 slot.failed = true;

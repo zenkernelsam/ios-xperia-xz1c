@@ -137,11 +137,7 @@ impl Resolver {
                 None => {
                     let server = request.server;
                     let key = server.address().to_string();
-                    let pooled = self
-                        .sockets
-                        .remove(&key)
-                        .map(Ok)
-                        .unwrap_or_else(|| self.dial_query_socket(server));
+                    let pooled = self.take_query_socket(server);
                     let pooled = pooled
                         .and_then(|pooled| {
                             match &pooled {
@@ -213,8 +209,8 @@ impl Resolver {
         }
 
         let mut buf = std::mem::take(&mut self.native_receive);
+        let mut fds = std::mem::take(&mut self.native_poll);
         let result = (|| {
-            let mut fds = Vec::with_capacity(batch.channels.len() * 2 + 1);
             let mut sources = Vec::with_capacity(batch.channels.len() * 2);
             loop {
                 if stopped() {
@@ -345,14 +341,8 @@ impl Resolver {
                                 && matches!(s.stage, Stage::Datagram { write: true, .. })
                         });
                         if let Some(socket) = batch.channels[channel].packets() {
-                            if let Some(fd) = socket.packet_socket() {
-                                let writing = writing || socket.packet_wants_write();
-                                fds.push(PollFd::new(
-                                    fd,
-                                    POLLIN | if writing { POLLOUT } else { 0 },
-                                ));
-                                sources.push((channel, false));
-                            }
+                            socket.packet_poll_set(&mut fds, writing);
+                            sources.resize(fds.len(), (channel, false));
                         }
                     }
                     if batch.live_on(channel, true) {
@@ -376,11 +366,18 @@ impl Resolver {
                     return Err("DNS query cancelled".into());
                 }
                 for (fd, &(channel, stream)) in fds.iter().zip(&sources) {
-                    if stream && fd.revents != 0 {
+                    if fd.revents == 0 {
+                        continue;
+                    }
+                    if stream {
                         if let Some(tcp) = batch.channels[channel].tcp() {
                             if let Err(error) = tcp.flush(true) {
                                 batch.stream_error(channel, error, deadline);
                             }
+                        }
+                    } else if let Some(socket) = batch.channels[channel].packets() {
+                        if let Err(error) = socket.packet_on_ready(fd) {
+                            batch.datagram_error(self, channel, error, deadline);
                         }
                     }
                 }
@@ -409,6 +406,7 @@ impl Resolver {
             }
         }
         self.native_receive = buf;
+        self.native_poll = fds;
         result.map(|result| (result, batch.last_error))
     }
 }
@@ -622,6 +620,9 @@ impl Batch<'_> {
                     self.start_stream(index, deadline, true);
                 }
             }
+        }
+        if self.channels[channel].is_relay() {
+            self.channels[channel].pooled.take();
         }
     }
 }

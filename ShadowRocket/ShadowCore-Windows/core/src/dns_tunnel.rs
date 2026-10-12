@@ -591,6 +591,8 @@ pub struct Resolver {
     /// One lazily allocated datagram buffer for the native driver; no
     /// per-upstream receive buffers or repeated 64 KiB initialization.
     native_receive: Vec<u8>,
+    /// Reused by native waits and by a relay's idle-association liveness check.
+    native_poll: Vec<crate::poller::PollFd>,
     /// `dword_100801528` — the id counter stepping +2 per query; a host
     /// query's `queryId` is `counter+1` (odd) and `otherId` `counter+2` (even).
     query_counter: u16,
@@ -929,6 +931,7 @@ impl Resolver {
             context: Arc::new(ResolverContext::default()),
             sockets: HashMap::new(),
             native_receive: Vec::new(),
+            native_poll: Vec::new(),
             query_counter: 0,
             fake_ip: None,
             timeout: Duration::from_secs(5),

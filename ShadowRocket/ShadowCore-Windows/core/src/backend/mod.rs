@@ -2102,6 +2102,31 @@ pub trait Datagrams: Send {
     fn wants_write(&self) -> bool {
         false
     }
+
+    /// Append every readiness source owned by this association. A SOCKS UDP
+    /// relay also has a control stream, including those of forwarding hops.
+    /// `write` means the caller still has a payload the channel did not accept.
+    fn poll_set(&self, out: &mut Vec<crate::poller::PollFd>, write: bool) {
+        use crate::poller::{PollFd, POLLIN, POLLOUT};
+        if let Some(fd) = self.poll_socket() {
+            out.push(PollFd::new(
+                fd,
+                POLLIN
+                    | if write || self.wants_write() {
+                        POLLOUT
+                    } else {
+                        0
+                    },
+            ));
+        }
+    }
+
+    /// Service an observed event before sending or receiving more payloads.
+    /// Ordinary datagrams need no work here. Control-stream closure is a
+    /// terminal association error and must reach the owner even without UDP.
+    fn on_ready(&mut self, _event: &crate::poller::PollFd) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// `DLWRelayProtocol` — one hop's per-datagram cipher layer for the native

@@ -61,6 +61,8 @@ const MAX_REFUSALS: usize = 16;
 /// a direct flow keeps in `Relay`.
 struct ProxyFlow {
     chan: Box<dyn crate::backend::Datagrams>,
+    /// This flow's sources in the most recently registered poll set.
+    poll_range: std::ops::Range<usize>,
     last_active: u64,
     /// `udpPacketHeader` — the packet that opened the flow, stored so a
     /// timeout or remote close can answer it `rejectPacket:type:1`.
@@ -127,17 +129,35 @@ pub struct Entry {
 }
 
 impl Entry {
-    pub fn poll_set(&self, out: &mut Vec<crate::poller::PollFd>) {
+    pub fn poll_set(&mut self, out: &mut Vec<crate::poller::PollFd>) {
         self.relay.poll_set(out);
-        for flow in self.proxy_flows.values() {
-            if let Some(sock) = flow.chan.poll_socket() {
-                let mut events = crate::poller::POLLIN;
-                if flow.chan.wants_write() {
-                    events |= crate::poller::POLLOUT;
-                }
-                out.push(crate::poller::PollFd::new(sock, events));
-            }
+        for flow in self.proxy_flows.values_mut() {
+            let start = out.len();
+            flow.chan.poll_set(out, false);
+            flow.poll_range = start..out.len();
         }
+    }
+
+    pub fn on_ready(&mut self, events: &[crate::poller::PollFd]) {
+        // Ranges avoid copying keys or scanning all sockets for each flow.
+        // A control EOF has the same client-visible close as a recv error.
+        self.proxy_flows.retain(|_, flow| {
+            let range = std::mem::take(&mut flow.poll_range);
+            for event in events
+                .get(range)
+                .unwrap_or(&[])
+                .iter()
+                .filter(|event| event.revents != 0)
+            {
+                if flow.chan.on_ready(event).is_err() {
+                    if let Some(answer) = icmp::reject(&flow.packet, true) {
+                        self.out.push(answer);
+                    }
+                    return false;
+                }
+            }
+            true
+        });
     }
 
     pub fn new(pool: FakeIp, dns_port: u16, resolver: Option<Resolver>) -> Entry {
@@ -713,6 +733,7 @@ impl Entry {
                         key.clone(),
                         ProxyFlow {
                             chan,
+                            poll_range: 0..0,
                             last_active: now,
                             packet: packet.to_vec(),
                             quic_matched: quic,
@@ -2173,6 +2194,7 @@ mod tests {
                 chan: Box::new(RecordedChan {
                     payloads: Arc::new(Mutex::new(Vec::new())),
                 }),
+                poll_range: 0..0,
                 last_active: 0,
                 packet: packet.clone(),
                 quic_matched: false,
@@ -2208,6 +2230,7 @@ mod tests {
                 chan: Box::new(RecordedChan {
                     payloads: Arc::new(Mutex::new(Vec::new())),
                 }),
+                poll_range: 0..0,
                 last_active: 7,
                 packet,
                 quic_matched: false,
@@ -2249,6 +2272,7 @@ mod tests {
             key.clone(),
             ProxyFlow {
                 chan: Box::new(DeadChan),
+                poll_range: 0..0,
                 last_active: e.now(),
                 packet,
                 quic_matched: false,
@@ -2260,6 +2284,71 @@ mod tests {
         let replies = e.take_replies();
         assert_eq!(replies.len(), 1, "the client hears the flow ended");
         assert_eq!((replies[0][20], replies[0][21]), (11, 0));
+    }
+
+    #[test]
+    fn an_auxiliary_close_only_retires_its_own_flow_and_quotes_the_opening_packet() {
+        use crate::poller::{self, PollFd, POLLIN};
+        use std::net::UdpSocket;
+        struct Auxiliary {
+            data: UdpSocket,
+            control: UdpSocket,
+        }
+        impl crate::backend::Datagrams for Auxiliary {
+            fn send(&mut self, _: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+            fn recv(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("a control event must not require a data read");
+            }
+            fn poll_set(&self, fds: &mut Vec<PollFd>, _: bool) {
+                fds.push(PollFd::new(poller::socket(&self.data), POLLIN));
+                fds.push(PollFd::new(poller::socket(&self.control), POLLIN));
+            }
+            fn on_ready(&mut self, event: &PollFd) -> io::Result<()> {
+                assert_eq!(
+                    event.fd,
+                    poller::socket(&self.control),
+                    "wrong flow/source mapping"
+                );
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let mut e = entry();
+        let mut wake = None;
+        let mut original = Vec::new();
+        for i in 1..=2 {
+            let data = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let control = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let packet = from_client(Ipv4Addr::new(203, 0, 113, i), 53, b"opening");
+            if i == 1 {
+                wake = Some(control.local_addr().unwrap());
+                original = packet.clone();
+            }
+            e.proxy_flows.insert(
+                i.to_string(),
+                ProxyFlow {
+                    chan: Box::new(Auxiliary { data, control }),
+                    poll_range: 0..0,
+                    last_active: e.now(),
+                    packet,
+                    quic_matched: false,
+                },
+            );
+        }
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut fds = vec![PollFd::new(poller::socket(&sender), POLLIN)];
+        e.poll_set(&mut fds);
+        assert_eq!(fds.len(), 5);
+        sender.send_to(&[1], wake.unwrap()).unwrap();
+        poller::poll(&mut fds, crate::testscale::dur_secs(2).as_millis() as i32).unwrap();
+        e.on_ready(&fds);
+        assert!(!e.proxy_flows.contains_key("1"));
+        assert!(e.proxy_flows.contains_key("2"));
+        let replies = e.take_replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!((replies[0][20], replies[0][21]), (11, 0));
+        assert_eq!(&replies[0][28..48], &original[..20]);
     }
 
     /// `connectToHost:port:` failing on the fresh relay socket is

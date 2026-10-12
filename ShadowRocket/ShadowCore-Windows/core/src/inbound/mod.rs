@@ -2550,6 +2550,7 @@ fn udp_associate(
     /// One destination's channel plus its reply header, precomputed.
     struct Relay {
         chan: Box<dyn Datagrams>,
+        poll_range: std::ops::Range<usize>,
         /// `[00 00 00 atyp addr port]` prepended to replies: the original
         /// rebuilds it from the relay's key (`socketId`), not from the
         /// packet, so it is fixed when the channel opens.
@@ -2566,20 +2567,19 @@ fn udp_associate(
     let mut client: Option<SocketAddr> = None;
     let mut relays: HashMap<(String, u16), Relay> = HashMap::new();
     let mut buf = vec![0u8; 64 * 1024];
+    let mut fds = Vec::new();
+    let mut reply = Vec::new();
     loop {
-        // [client udp, tcp, one per relay channel] - rebuilt each pass as
-        // destinations appear and idle out.
-        let mut keys: Vec<(String, u16)> = Vec::with_capacity(relays.len());
-        let mut fds: Vec<PollFd> = Vec::with_capacity(2 + relays.len());
+        // Each relay can expose its payload socket and nested control streams.
+        // Reuse storage and remember ranges instead of cloning every key.
+        fds.clear();
         fds.push(PollFd::new(poller::socket(&udp), POLLIN));
         let tcp_fd = conn.poll_socket().unwrap_or(poller::INVALID_SOCKET);
         fds.push(PollFd::new(tcp_fd, POLLIN));
-        for (k, r) in relays.iter() {
-            let Some(fd) = r.chan.poll_socket() else {
-                continue;
-            };
-            keys.push(k.clone());
-            fds.push(PollFd::new(fd, POLLIN));
+        for r in relays.values_mut() {
+            let start = fds.len();
+            r.chan.poll_set(&mut fds, false);
+            r.poll_range = start..fds.len();
         }
         poller::poll(&mut fds, SWEEP_MS)?;
 
@@ -2593,6 +2593,15 @@ fn udp_associate(
                 Err(_) => break,
             }
         }
+
+        // Retire an expired control association before a simultaneous client
+        // packet can reuse it. A new datagram may then open a fresh relay.
+        relays.retain(|_, r| {
+            fds[r.poll_range.clone()]
+                .iter()
+                .filter(|event| event.revents != 0)
+                .all(|event| r.chan.on_ready(event).is_ok())
+        });
 
         // Client datagrams: learn the source once, drop other senders, parse
         // the header at offset 3 (RSV/FRAG are not validated - they are not
@@ -2658,12 +2667,21 @@ fn udp_associate(
                         }
                     }
                 }
-                let payload = buf[3 + used..n].to_vec();
+                let payload = &buf[3 + used..n];
                 let key = (host.clone(), port);
                 let now = Instant::now();
                 if let Some(r) = relays.get_mut(&key) {
-                    if r.chan.send(&payload).is_ok() {
+                    let sent = r.chan.send(payload);
+                    if sent.is_ok() {
                         r.last = now;
+                    }
+                    if sent.is_err_and(|e| {
+                        !matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        )
+                    }) {
+                        relays.remove(&key);
                     }
                     continue;
                 }
@@ -2754,7 +2772,7 @@ fn udp_associate(
                 // so the binary's sniffer never runs here.
                 match carrier.dial_udp(&host, port, atyp, false) {
                     Ok(mut chan) => {
-                        let _ = chan.send(&payload);
+                        let _ = chan.send(payload);
                         let header = match encode_addr_parts(&host, port) {
                             Ok(a) => {
                                 let mut h = vec![0, 0, 0];
@@ -2767,6 +2785,7 @@ fn udp_associate(
                             key,
                             Relay {
                                 chan,
+                                poll_range: 0..0,
                                 header,
                                 last: now,
                             },
@@ -2785,31 +2804,31 @@ fn udp_associate(
 
         // Backend replies: wrap the payload in this destination's header and
         // return it to the one client address (`relaySocket:didReceiveData:`).
-        for i in 2..fds.len() {
-            if fds[i].revents & POLLIN == 0 {
-                continue;
+        relays.retain(|_, r| {
+            if !fds[r.poll_range.clone()]
+                .iter()
+                .any(|event| event.revents != 0)
+            {
+                return r.last.elapsed() < IDLE;
             }
-            let Some(r) = relays.get_mut(&keys[i - 2]) else {
-                continue;
-            };
             loop {
                 match r.chan.recv(&mut buf) {
                     Ok(n) => {
                         r.last = Instant::now();
                         if let Some(c) = client {
-                            let mut out = Vec::with_capacity(r.header.len() + n);
-                            out.extend_from_slice(&r.header);
-                            out.extend_from_slice(&buf[..n]);
-                            let _ = udp.send_to(&out, c);
+                            reply.clear();
+                            reply.extend_from_slice(&r.header);
+                            reply.extend_from_slice(&buf[..n]);
+                            let _ = udp.send_to(&reply, c);
                         }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => return false,
                 }
             }
-        }
-
-        relays.retain(|_, r| r.last.elapsed() < IDLE);
+            r.last.elapsed() < IDLE
+        });
     }
     Ok(())
 }

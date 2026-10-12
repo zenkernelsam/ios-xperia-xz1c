@@ -1116,7 +1116,7 @@ impl<D: TunDevice> Tunnel<D> {
             }
         }
         if let Some(udp) = &self.udp {
-            if let Ok(entry) = udp.lock() {
+            if let Ok(mut entry) = udp.lock() {
                 entry.poll_set(&mut fds);
             }
         }
@@ -1140,9 +1140,19 @@ impl<D: TunDevice> Tunnel<D> {
         #[cfg(windows)]
         if let Some(event) = self.net.read_event() {
             let _ = self.device_wait.wait(&mut fds, event, bound.max(0));
+            self.udp_on_ready(&fds);
             return;
         }
         let _ = poller::poll(&mut fds, bound.max(0));
+        self.udp_on_ready(&fds);
+    }
+
+    fn udp_on_ready(&self, fds: &[PollFd]) {
+        if let Some(udp) = &self.udp {
+            if let Ok(mut entry) = udp.lock() {
+                entry.on_ready(fds);
+            }
+        }
     }
 
     /// Flows currently being relayed.

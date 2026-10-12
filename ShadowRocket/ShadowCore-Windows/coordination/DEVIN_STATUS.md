@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### SOCKS UDP control lifecycle WIP — 6a222c6e (runtime-after pending)
+
+- New independent baseline `dns-udp-control-before-v1/result.json`: the verified 7523c1c2 exe fails both pending-query and pooled-reuse cases, exit 1. Only one association is created; after control closure the pooled case sends the next DNS payload to the expired UDP endpoint. Direct DNS sees no requests, and fixture errors are empty.
+- Read-only anchors 0x1000b7060 / 0x1001c28f0 / 0x1000de0c4 and RFC 1928 section 6 bind UDP lifetime to the control stream. `dns-udp-control-contract.json` records evidence and the remaining scheduler/generation boundaries. createAllSockets also confirms direct/fallback sets reuse an existing address UUID; this has not been turned into an invented per-route pool key.
+- Added multi-source datagram readiness and terminal control EOF propagation through DNS, inbound SOCKS UDP and TUN. DNS checks an idle retained association before reuse and requeues already accepted pending wire IDs after recovery. Inbound retains terminal errors only until removal, reuses poll/reply buffers and borrows the incoming payload. No per-datagram control polling or new thread.
+- `cargo check --tests` exit 0, 15.46s, 31 existing warnings (`check-udp-control-v1.log`). First format attempt failed with Windows mapped-file error 1224; bounded retry exit 0 (`fmt-udp-control-v1/v2.log`). Debug test build is running (`build-udp-control-debug-v1.log`); focused/full/production/runtime/cross results for this source remain pending. The previous production exe and its green checkpoint remain the verified release.
+
 ### Plain DNS proxy checkpoint verified — 7523c1c2 (overall goal WORKING)
 
 - Full release: 1692 passed / 0 failed / 194 ignored, exit 0, 87.99s, 14 threads, source stable (`full-udp-proxy-v1-14.log/json`). Test exe SHA a6da77f96f2e3b1a565012b1ecaaa5cdbc9e65caa5decbcc7b8a548e632ff66d; test build exit 0, 6m56s.
