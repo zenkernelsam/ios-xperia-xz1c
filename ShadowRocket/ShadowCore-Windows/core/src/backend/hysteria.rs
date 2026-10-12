@@ -1378,7 +1378,7 @@ impl HyStream {
     /// timer/hop is due (`pump_due`), or for an `nb` one-shot — an op
     /// that proceeds immediately pays no session bookkeeping.
     fn io<R>(&self, mut op: impl FnMut(&mut Session) -> io::Result<R>) -> io::Result<R> {
-        let mut woke = true;
+        let mut woke = false;
         loop {
             let mut s = self.sess.lock().expect("hysteria session");
             if self.killed.load(std::sync::atomic::Ordering::Acquire) {
@@ -1403,12 +1403,17 @@ impl HyStream {
                         continue;
                     }
                     let fd = s.q.poll_socket();
+                    let wait = s.q.wait_duration(Duration::from_millis(50));
                     drop(s);
                     match fd {
                         Some(fd) => {
-                            let _ = crate::poller::poll_one(fd, crate::poller::POLLIN, 50);
+                            let _ = crate::poller::poll_one(
+                                fd,
+                                crate::poller::POLLIN,
+                                quic::poll_millis(wait),
+                            );
                         }
-                        None => std::thread::sleep(Duration::from_millis(50)),
+                        None => std::thread::sleep(wait),
                     }
                     woke = true;
                 }

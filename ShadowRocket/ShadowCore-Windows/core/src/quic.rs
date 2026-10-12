@@ -33,6 +33,12 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Socket read scratch size — a full-size UDP datagram plus headroom.
 const RX_CAP: usize = 65536;
 
+/// `poll` accepts whole milliseconds. Rounding a future deadline down to
+/// zero busy-spins until it expires; very long waits must not wrap negative.
+pub(crate) fn poll_millis(wait: Duration) -> i32 {
+    wait.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
+}
+
 /// `TransportConfig` matching `ngtcp2_transport_params` for the TUIC
 /// session — `-[DLWTUICSession setupQuicConnection]` (0x1000958bc) writes
 /// `xmmword_10055F140`/`xmmword_10055F150`: stream_data **128 KiB x3**,
@@ -677,13 +683,24 @@ impl Quic {
         crate::poller::poll_one(fd, crate::poller::POLLIN, 0).unwrap_or(0) > 0
     }
 
-    /// Wait on the socket up to `wait`, then pump. The poll loop's wakeup —
-    /// also how a caller blocks on a timer it can't observe directly.
+    /// Bound a park by the next connection deadline as well as the caller's
+    /// cancellation/operation ceiling. `updateFlushTimer` in Hysteria/TUIC
+    /// arms the actual ngtcp2 expiry, including pacing and retransmission.
+    pub fn wait_duration(&mut self, ceiling: Duration) -> Duration {
+        self.conn
+            .poll_timeout()
+            .map(|at| at.saturating_duration_since(Instant::now()).min(ceiling))
+            .unwrap_or(ceiling)
+    }
+
+    /// Wait for socket input or the next QUIC deadline, then pump. A quiet
+    /// peer must not postpone a pacing/PTO timer to the caller's full wait.
     pub fn poll_wait(&mut self, wait: Duration) -> io::Result<()> {
+        let wait = self.wait_duration(wait);
         let _ = crate::poller::poll_one(
             crate::poller::socket(&self.sock),
             crate::poller::POLLIN,
-            wait.as_millis() as i32,
+            poll_millis(wait),
         );
         self.pump()
     }
@@ -1064,12 +1081,11 @@ impl QuicStream {
     /// not starve the sibling writer (the dup'd halves share this lock),
     /// and both must still see `killed` the next round.
     ///
-    /// `woke` starts `true` so the first attempt still pumps once (fresh
-    /// inbound for one-shot semantics); afterwards the pump runs only on
-    /// socket wakes (`WouldBlock` -> park -> pump) or when a conn timer is
-    /// due (`timer_due` — retransmit/ACK/keepalive/idle deadlines).
+    /// A blocking op first uses buffered state; reads/writes already flush
+    /// their generated transmits. Pump on a due timer or a blocked op's
+    /// socket wake. Nonblocking one-shot calls still pump fresh input.
     fn io<R>(&self, mut op: impl FnMut(&mut StreamInner) -> io::Result<R>) -> io::Result<R> {
-        let mut woke = true;
+        let mut woke = false;
         loop {
             let mut s = self.inner.m.lock().expect("quic stream");
             if self.inner.killed.load(std::sync::atomic::Ordering::Acquire) {
@@ -1106,12 +1122,17 @@ impl QuicStream {
                     // Park WITHOUT the lock: `poll` on the raw socket —
                     // pump runs next round after re-acquiring.
                     let fd = s.q.poll_socket();
+                    let wait = s.q.wait_duration(Duration::from_millis(50));
                     drop(s);
                     match fd {
                         Some(fd) => {
-                            let _ = crate::poller::poll_one(fd, crate::poller::POLLIN, 50);
+                            let _ = crate::poller::poll_one(
+                                fd,
+                                crate::poller::POLLIN,
+                                poll_millis(wait),
+                            );
                         }
-                        None => std::thread::sleep(Duration::from_millis(50)),
+                        None => std::thread::sleep(wait),
                     }
                     woke = true;
                 }
@@ -1276,6 +1297,49 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     fn pem_der(pem: &str) -> Vec<u8> {
         let body: String = pem.lines().filter(|l| !l.starts_with("---")).collect();
         crate::ssr::base64_decode(&body).expect("pem body")
+    }
+
+    #[test]
+    fn poll_wait_rounds_future_deadlines_up_without_overflow() {
+        assert_eq!(poll_millis(Duration::ZERO), 0);
+        assert_eq!(poll_millis(Duration::from_nanos(1)), 1);
+        assert_eq!(poll_millis(Duration::from_millis(1)), 1);
+        assert_eq!(poll_millis(Duration::from_micros(1001)), 2);
+        assert_eq!(poll_millis(Duration::from_millis(50)), 50);
+        assert_eq!(poll_millis(Duration::MAX), i32::MAX);
+    }
+
+    /// A passive peer never wakes the client's receive socket. Its missing
+    /// ACK must still trigger a wire PTO before a long caller park expires.
+    #[test]
+    fn poll_wait_services_pto_before_the_caller_deadline() {
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(crate::testscale::dur_ms(500)))
+            .unwrap();
+        let cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let mut tp = transport_config(30, "");
+        Arc::get_mut(&mut tp)
+            .unwrap()
+            .initial_rtt(Duration::from_millis(2));
+        let mut q = Quic::new(peer.local_addr().unwrap(), "quic.test", Arc::new(cfg), tp).unwrap();
+        let mut packet = [0u8; 1500];
+        let (initial_len, client) = peer.recv_from(&mut packet).unwrap();
+        assert!(initial_len >= 1200);
+        let before = q.probe_tx;
+        let ceiling = crate::testscale::dur_ms(500);
+        let start = Instant::now();
+        q.poll_wait(ceiling).unwrap();
+        assert!(
+            start.elapsed() < ceiling / 2,
+            "a quiet socket postponed the QUIC deadline: {:?}",
+            start.elapsed()
+        );
+        assert!(q.probe_tx > before, "PTO did not send a probe");
+        let (probe_len, source) = peer.recv_from(&mut packet).unwrap();
+        assert_eq!(source, client);
+        assert!(probe_len >= 1200, "probe must carry a padded Initial");
     }
 
     /// The server half of the loopback: accept connections, echo every

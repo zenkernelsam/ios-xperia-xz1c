@@ -2,6 +2,14 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### QUIC deadline/fast-path checkpoint — focused repair still WORKING
+
+- Read-only live IDA confirms Hysteria `updateFlushTimer` 0x1001a1810 and TUIC 0x100099d44 schedule the actual ngtcp2 expiry. Shared `poll_wait` and blocking QuicStream/HyStream/TuicStream parks now honor the QUIC deadline within the existing 50ms cancellation ceiling; positive sub-ms waits round upward and long waits cannot overflow. Blocking operations first use buffered state; nonblocking calls still pump input.
+- Source 8cc4494d6da26aa3241185052e56da238f97ffb0c54237556850381b060367be: debug build exit0,32.62s. Two new deadline tests pass (2/0,exit0), including a real wire PTO with a completely silent peer. First debug build failed on test-helper names/Arc test setup; fixed, with v1 logs retained. Broader regression and production A/B remain pending.
+- Phase baseline `quic-phase-before-v1` completed exit0 using the archived ed064e06 executable and the phase client. EOF waiting is approximately 0–0.5ms; TUIC's delay is body delivery/acknowledgement, so EOF waiting is not the current bottleneck hypothesis.
+- Follow-up code inspection found empty `stream_read` can mark a live stream closed, and data+FIN consumed in one read does not retain clean EOF. Repair and regression are next before the production build. No throughput improvement is claimed yet.
+- Benchmark cleanup no longer exempts AnyTLS peer TCP: each dial creates a session, so every completed TCP flow must close. New measurements consistently use `audit-client-phases.exe` with its matching source.
+
 ### User continued all-protocol core repairs — AnyTLS ACK fix validated in debug
 
 - User explicitly chose continued core stability/performance repair and reiterated all-protocol fairness, low memory and high stability/performance. Continue this focused scope; do not limit it to SS or restart unrelated feature/document sweeps.
@@ -329,7 +337,7 @@ iteration: PT-AUDIT-20261012
 feedback_seen: R085
 candidate_head: UNSET
 candidate_fingerprint: UNSET
-updated_at: 2026-10-12
+updated_at: 2026-10-13
 
 
 ## R084 — 退役根 Go 原型 + 测试栈退避修复(release 全绿 @ b4e58611,threads=10)
