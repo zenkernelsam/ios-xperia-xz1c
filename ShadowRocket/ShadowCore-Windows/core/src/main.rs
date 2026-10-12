@@ -454,19 +454,24 @@ fn main() {
                     // policy's hop list per named server, `chain` resolved
                     // ahead so the DobSocket build is a lookup. The
                     // built-in `PROXY` policy names the running node.
-                    .with_proxy_paths({
-                        let mut paths: std::collections::HashMap<String, Vec<backend::Server>> =
-                            cfg.servers
-                                .iter()
-                                .filter(|s| !s.title.is_empty())
-                                .filter_map(|s| {
-                                    cfg.chain_path(s, rules.as_ref()).ok().map(|hops| {
-                                        (s.title.clone(), hops.into_iter().cloned().collect())
-                                    })
-                                })
-                                .collect();
+                    .with_shared_proxy_paths({
+                        let mut paths =
+                            std::collections::HashMap::<String, Arc<[backend::Server]>>::new();
+                        for server in &cfg.servers {
+                            if let Ok(hops) = cfg.chain_path(server, rules.as_ref()) {
+                                let path: Arc<[backend::Server]> =
+                                    hops.into_iter().cloned().collect::<Vec<_>>().into();
+                                paths.insert(server.host.clone(), Arc::clone(&path));
+                                if !server.title.is_empty() {
+                                    paths.insert(server.title.clone(), path);
+                                }
+                            }
+                        }
                         if let Ok(hops) = cfg.chain_path(&srv, rules.as_ref()) {
-                            paths.insert("PROXY".to_string(), hops.into_iter().cloned().collect());
+                            paths.insert(
+                                "PROXY".to_string(),
+                                hops.into_iter().cloned().collect::<Vec<_>>().into(),
+                            );
                         }
                         paths
                     })

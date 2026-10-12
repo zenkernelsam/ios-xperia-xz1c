@@ -2,6 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Plain DNS proxy routing WIP — type-check passed, runtime not yet verified
+
+- `dns-udp-proxy-before-v1/result.json`: current verified48c/cb7 executable succeeds via direct DNS for both literal and localhost proxy nodes; proxy sees0commands/0DNS while direct peer sees1A. Probeexit1. Reference `dns-udp-proxy-contract.json` records hasNewProxy/relay-factory/writePayload/no-retry anchors, all read-only PacketTunnel evidence.
+- Added Pooled::Relay through the selected backend's datagram interface, preserving node-specific framing and association reuse. Native and compatibility packet drivers recognize it; effective policy guards prevent proxy errors/TC/DoT from falling into raw direct TCP. Paths share Arc storage, named/host aliases register together, group selection feeds route and loop guards. No whole config/cache copy and no per-query thread introduced.
+- SOCKS UDP send/receive buffers are reused and reply parsing no longer formats an unused address; SS UoT receive servicing drains already accepted pending output. Initial `check-udp-proxy-v1.log` cargo check--tests exit0,12.55s,31existingdeprecationwarnings. New wire/backpressure/allocation regressions, complete release and real after probes still pending. Previous48c remains the verified production executable.
+
 ### Verified query-clock checkpoint — 48c68f53 (overall goal WORKING)
 
 - Fullrelease1685/0/194 exit0,production11.37MiB/SHAcb7e4ee7,real normal/retry/fallback-overlap/cache probes pass. All5currentdevcrossbuilds and ELF/Mach-O inspections exit0,source stable (`cross-query-clock-v1/result.json`). Target runtime remains untested; Darwin SDK/stub limitation remains. No owned build/test session is still running.

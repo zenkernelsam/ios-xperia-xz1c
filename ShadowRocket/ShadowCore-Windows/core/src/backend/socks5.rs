@@ -166,11 +166,18 @@ fn request(cmd: u8, addr: &[u8]) -> Vec<u8> {
     out
 }
 
-fn udp_frame(addr: &[u8], payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(3 + addr.len() + payload.len());
+fn udp_frame_into(out: &mut Vec<u8>, addr: &[u8], payload: &[u8]) {
+    out.clear();
+    out.reserve(3 + addr.len() + payload.len());
     out.extend_from_slice(&[0, 0, 0]);
     out.extend_from_slice(addr);
     out.extend_from_slice(payload);
+}
+
+#[cfg(test)]
+fn udp_frame(addr: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    udp_frame_into(&mut out, addr, payload);
     out
 }
 
@@ -655,6 +662,8 @@ impl Backend for Socks {
             _ctrl: ctrl,
             chan: Box::new(DirectUdp::connect(self.dial.host(), bport)?),
             addr,
+            send_buffer: Vec::new(),
+            receive_buffer: Vec::new(),
         }))
     }
 
@@ -716,6 +725,8 @@ impl Backend for Socks {
             _ctrl: ctrl,
             chan,
             addr,
+            send_buffer: Vec::new(),
+            receive_buffer: Vec::new(),
         }))
     }
 
@@ -766,23 +777,34 @@ struct SocksUdp {
     _ctrl: Box<dyn Stream>,
     chan: Box<dyn Datagrams>,
     addr: Vec<u8>,
+    send_buffer: Vec<u8>,
+    receive_buffer: Vec<u8>,
 }
 
 impl Datagrams for SocksUdp {
     fn send(&mut self, data: &[u8]) -> io::Result<()> {
-        let frame = udp_frame(&self.addr, data);
-        self.chan.send(&frame)
+        udp_frame_into(&mut self.send_buffer, &self.addr, data);
+        self.chan.send(&self.send_buffer)
     }
 
     fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut pkt = vec![0u8; buf.len() + 24];
-        let n = self.chan.recv(&mut pkt)?;
+        let capacity = buf
+            .len()
+            .checked_add(24)
+            .ok_or_else(|| invalid("UDP buffer size overflow"))?;
+        if self.receive_buffer.len() < capacity {
+            self.receive_buffer.resize(capacity, 0);
+        }
+        let n = self.chan.recv(&mut self.receive_buffer[..capacity])?;
         // A nested relay drops nil-decrypts as `Ok(0)` — silence, not a
         // zero-length frame for the head parser to reject.
         if n == 0 {
             return Err(io::Error::from(io::ErrorKind::WouldBlock));
         }
-        pkt.truncate(n);
+        if n > capacity {
+            return Err(invalid("UDP carrier exceeded the receive buffer"));
+        }
+        let pkt = &self.receive_buffer[..n];
         // `parseBuffer` datagram head — rsv0/rsv1/frag are checked
         // byte-wise in the binary.
         if pkt.len() < 4 {
@@ -797,13 +819,23 @@ impl Datagrams for SocksUdp {
         if pkt[2] != 0 {
             return Err(invalid("invalid udp frag"));
         }
-        let Some((_h, _p, atyp, used)) = decode_addr(&pkt[3..]) else {
-            return Err(invalid("invalid address type"));
+        // Only the framing length is needed. Formatting an unused IP string
+        // here allocated on every received datagram.
+        let offset = match pkt[3] {
+            1 => 10,
+            4 => 22,
+            3 => {
+                let length = *pkt.get(4).ok_or_else(|| invalid("invalid address type"))? as usize;
+                if pkt.len() < 7 + length {
+                    return Err(invalid("invalid address type"));
+                }
+                return Err(invalid("address type error => domain address"));
+            }
+            _ => return Err(invalid("invalid address type")),
         };
-        if atyp == 3 {
-            return Err(invalid("address type error => domain address"));
-        }
-        let payload = &pkt[3 + used..];
+        let payload = pkt
+            .get(offset..)
+            .ok_or_else(|| invalid("invalid address type"))?;
         let n = payload.len().min(buf.len());
         buf[..n].copy_from_slice(&payload[..n]);
         Ok(n)

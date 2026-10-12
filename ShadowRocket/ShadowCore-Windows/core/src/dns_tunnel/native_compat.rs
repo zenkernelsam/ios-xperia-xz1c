@@ -64,11 +64,12 @@ impl Channel<'_> {
         )
     }
 
-    fn udp(&self) -> Option<&UdpSocket> {
-        match self.pooled.as_ref()? {
-            Pooled::Udp { sock, .. } | Pooled::Mdns(sock) => Some(sock),
-            _ => None,
-        }
+    fn packets(&mut self) -> Option<&mut Pooled> {
+        self.pooled.as_mut().filter(|p| p.is_packet_channel())
+    }
+
+    fn is_relay(&self) -> bool {
+        self.pooled.as_ref().is_some_and(Pooled::is_relay)
     }
 
     fn tcp(&mut self) -> Option<&mut TcpChannel> {
@@ -140,7 +141,7 @@ impl Resolver {
                         .sockets
                         .remove(&key)
                         .map(Ok)
-                        .unwrap_or_else(|| dial(server, self.timeout));
+                        .unwrap_or_else(|| self.dial_query_socket(server));
                     let pooled = pooled
                         .and_then(|pooled| {
                             match &pooled {
@@ -148,6 +149,7 @@ impl Resolver {
                                     sock.set_nonblocking(true)?
                                 }
                                 Pooled::Tcp(_) => {}
+                                Pooled::Relay(_) => {}
                                 _ => return Err(io::Error::other("unexpected native DNS socket")),
                             }
                             Ok(pooled)
@@ -188,13 +190,17 @@ impl Resolver {
             });
             match batch.channels[channel].pooled {
                 Some(Pooled::Tcp(_)) => batch.start_stream(index, deadline, false),
-                Some(Pooled::Udp { .. }) | Some(Pooled::Mdns(_)) => {
+                Some(Pooled::Udp { .. }) | Some(Pooled::Mdns(_)) | Some(Pooled::Relay(_)) => {
                     batch.slots[index].stage = Stage::Datagram {
                         write: true,
-                        remaining: if request.server.is_mdns { 0 } else { retries },
+                        remaining: if request.server.is_mdns || batch.channels[channel].is_relay() {
+                            0
+                        } else {
+                            retries
+                        },
                         next: (*deadline).min(
                             Instant::now()
-                                + if request.server.is_mdns {
+                                + if request.server.is_mdns || batch.channels[channel].is_relay() {
                                     batch.timeout
                                 } else {
                                     batch.interval
@@ -216,7 +222,7 @@ impl Resolver {
                 }
                 // All initial writes (AAAA then A within each socket) are
                 // submitted before any response can complete the batch.
-                batch.write_datagrams(deadline);
+                batch.write_datagrams(self, deadline);
                 for channel in 0..batch.channels.len() {
                     if let Some(tcp) = batch.channels[channel].tcp() {
                         if let Err(error) = tcp.flush(false) {
@@ -241,12 +247,14 @@ impl Resolver {
                                     None => break,
                                 }
                             } else {
-                                match batch.channels[channel].udp() {
-                                    Some(sock) => {
+                                match batch.channels[channel].packets() {
+                                    Some(socket) => {
                                         if buf.is_empty() {
                                             buf.resize(65535, 0);
                                         }
-                                        sock.recv(&mut buf).map(|n| Some(buf[..n].to_vec()))
+                                        socket
+                                            .recv_packet(&mut buf)
+                                            .map(|n| Some(buf[..n].to_vec()))
                                     }
                                     None => break,
                                 }
@@ -260,7 +268,7 @@ impl Resolver {
                                     if stream {
                                         batch.stream_error(channel, error, deadline);
                                     } else {
-                                        batch.datagram_error(channel, error, deadline);
+                                        batch.datagram_error(self, channel, error, deadline);
                                     }
                                     break;
                                 }
@@ -281,6 +289,7 @@ impl Resolver {
                             if !stream
                                 && answer[2] & 0x02 != 0
                                 && !batch.channels[channel].server.is_mdns
+                                && !batch.channels[channel].is_relay()
                             {
                                 batch.start_stream(index, deadline, true);
                                 continue;
@@ -301,7 +310,10 @@ impl Resolver {
                                 Ok(None) => {}
                                 Err(error) => {
                                     batch.last_error = error;
-                                    if !stream && !batch.channels[channel].server.is_mdns {
+                                    if !stream
+                                        && !batch.channels[channel].server.is_mdns
+                                        && !batch.channels[channel].is_relay()
+                                    {
                                         batch.start_stream(index, deadline, true);
                                     }
                                 }
@@ -310,7 +322,7 @@ impl Resolver {
                     }
                 }
                 batch.expire(deadline);
-                batch.write_datagrams(deadline);
+                batch.write_datagrams(self, deadline);
                 if !batch.slots.iter().any(Slot::live) {
                     return Ok(None);
                 }
@@ -332,12 +344,15 @@ impl Resolver {
                             s.channel == channel
                                 && matches!(s.stage, Stage::Datagram { write: true, .. })
                         });
-                        if let Some(sock) = batch.channels[channel].udp() {
-                            fds.push(PollFd::new(
-                                poller::socket(sock),
-                                POLLIN | if writing { POLLOUT } else { 0 },
-                            ));
-                            sources.push((channel, false));
+                        if let Some(socket) = batch.channels[channel].packets() {
+                            if let Some(fd) = socket.packet_socket() {
+                                let writing = writing || socket.packet_wants_write();
+                                fds.push(PollFd::new(
+                                    fd,
+                                    POLLIN | if writing { POLLOUT } else { 0 },
+                                ));
+                                sources.push((channel, false));
+                            }
                         }
                     }
                     if batch.live_on(channel, true) {
@@ -383,6 +398,7 @@ impl Resolver {
                     sock.set_nonblocking(false).is_ok()
                 }
                 Some(Pooled::Mdns(sock)) => sock.set_nonblocking(false).is_ok(),
+                Some(Pooled::Relay(channel)) => !channel.wants_write(),
                 _ => false,
             };
             if keep {
@@ -438,23 +454,22 @@ impl Batch<'_> {
         }
     }
 
-    fn write_datagrams(&mut self, deadline: &mut Instant) {
+    fn write_datagrams(&mut self, owner: &mut Resolver, deadline: &mut Instant) {
         for index in 0..self.slots.len() {
             if !matches!(self.slots[index].stage, Stage::Datagram { write: true, .. }) {
                 continue;
             }
             let channel = self.slots[index].channel;
-            let Some(sock) = self.channels[channel].udp() else {
+            let server = self.channels[channel].server;
+            let Some(socket) = self.channels[channel].packets() else {
                 continue;
             };
-            let result = if self.channels[channel].server.is_mdns {
-                sock.send_to(&self.slots[index].wire, self.channels[channel].address())
-            } else {
-                sock.send(&self.slots[index].wire)
-            };
+            let result = socket.send_packet(server, &self.slots[index].wire);
             match result {
-                Ok(n) if n == self.slots[index].wire.len() => {
-                    let interval = if self.channels[channel].server.is_mdns {
+                Ok(()) => {
+                    let interval = if self.channels[channel].server.is_mdns
+                        || self.channels[channel].is_relay()
+                    {
                         self.timeout
                     } else {
                         self.interval
@@ -470,8 +485,7 @@ impl Batch<'_> {
                         e.kind(),
                         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                     ) => {}
-                Err(error) => self.datagram_error(channel, error, deadline),
-                Ok(_) => self.datagram_error(channel, io::ErrorKind::WriteZero.into(), deadline),
+                Err(error) => self.datagram_error(owner, channel, error, deadline),
             }
         }
     }
@@ -508,9 +522,11 @@ impl Batch<'_> {
                         *remaining -= 1;
                         *write = true;
                         *next = (*deadline).min(now + self.interval);
-                    } else if self.channels[channel].server.is_mdns {
+                    } else if self.channels[channel].server.is_mdns
+                        || self.channels[channel].is_relay()
+                    {
                         self.slots[index].stage = Stage::Done;
-                        self.last_error = "mDNS query timed out".into();
+                        self.last_error = "DNS packet query timed out".into();
                     } else {
                         self.start_stream(index, deadline, true);
                     }
@@ -568,12 +584,18 @@ impl Batch<'_> {
         let _ = deadline; // Re-dial preserves the original stream deadline.
     }
 
-    fn datagram_error(&mut self, channel: usize, error: io::Error, deadline: &mut Instant) {
+    fn datagram_error(
+        &mut self,
+        owner: &mut Resolver,
+        channel: usize,
+        error: io::Error,
+        deadline: &mut Instant,
+    ) {
         self.last_error = error.to_string();
         let retry = !self.channels[channel].udp_redialed;
         self.channels[channel].udp_redialed = true;
         if retry {
-            if let Ok(mut replacement) = dial(self.channels[channel].server, self.timeout) {
+            if let Ok(mut replacement) = owner.dial_query_socket(self.channels[channel].server) {
                 if let (Pooled::Udp { fallback: new, .. }, Some(Pooled::Udp { fallback, .. })) =
                     (&mut replacement, &mut self.channels[channel].pooled)
                 {
@@ -594,7 +616,7 @@ impl Batch<'_> {
             if self.slots[index].channel == channel
                 && matches!(self.slots[index].stage, Stage::Datagram { .. })
             {
-                if self.channels[channel].server.is_mdns {
+                if self.channels[channel].server.is_mdns || self.channels[channel].is_relay() {
                     self.slots[index].stage = Stage::Done;
                 } else {
                     self.start_stream(index, deadline, true);

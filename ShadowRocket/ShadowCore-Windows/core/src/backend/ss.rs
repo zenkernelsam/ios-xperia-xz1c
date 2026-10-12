@@ -1258,6 +1258,13 @@ impl Datagrams for SsUoT {
                 buf[..pkt.len()].copy_from_slice(&pkt);
                 return Ok(pkt.len());
             }
+            // A datagram already accepted by send() must finish when the
+            // carrier becomes writable, even if no subsequent send occurs.
+            write_pending(&mut *self.s, &mut self.out, &mut self.out_off)?;
+            match self.s.flush() {
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                result => result?,
+            }
             let mut tmp = [0u8; 16384];
             match self.s.read(&mut tmp) {
                 Ok(0) => {

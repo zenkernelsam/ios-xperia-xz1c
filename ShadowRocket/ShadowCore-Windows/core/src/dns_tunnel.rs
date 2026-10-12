@@ -9,8 +9,9 @@
 //! (even) for the AAAA question; answers merge into one `DLWDNSResult` of
 //! `ip4`/`ip6`/`ech`, and the query completes on the first sufficient answer -
 //! AAAA early under `preferIPv6 || !supportsIPv4`, A early under
-//! `!preferIPv6`, otherwise when every outstanding send answered or the 2s
-//! deadline expired (mDNS: 1.5s).
+//! `!preferIPv6`, otherwise at a query timer or after outstanding responses.
+//! The first timer is 2s (mDNS: 1.5s), followed by 1.5s steps; an ordinary
+//! unanswered query without a fallback pool reaches its final tick at 6.5s.
 //!
 //! Native UDP/TCP batches enqueue the whole fan-out set before reading, with
 //! AAAA first. The other transports retain a synchronous compatibility driver.
@@ -18,8 +19,8 @@
 //! way `dnsSocket:didReceiveData:` does - first non-`0.0.0.0`/`::` record,
 //! reserved addresses filtered for non-local names, HTTPS records parsed for
 //! `ipv4hint`/`ipv6hint`/`ech` - and a socket failure retries the same wire id
-//! over the socket's fallback transport (`writeFallbackDNSData:`: UDP falls to
-//! TCP) while the deadline re-arms by `delay` (+2s).
+//! through its owned transport. A selected proxy carries bare DNS payloads
+//! through the node's datagram backend and does not fall through to direct I/O.
 //!
 //! `DLWDNSContext` is the shared result cache keyed by `cacheKey || host`:
 //! entries expire at `now + clamp(ttl)` where `saveIp:` clamps to
@@ -33,7 +34,8 @@
 //!
 //! Transports: UDP and TCP framing, DoT over TLS, DoH (h2 + h1), DoQ/DoH3
 //! (`DLWDoqSocket`), DNSCrypt (`DLWDNSCryptSocket`). A truncated UDP answer
-//! retries over TCP - the same `fallbackTransportForQuery:` the engine makes.
+//! retries over TCP as retained RFC 7766 recovery. It is separate from the
+//! binary's canFallbackTransport selector, whose base implementation is false.
 
 use crate::dns::{self, RData, Response};
 use crate::dns_server::{DnsServer, Kind};
@@ -53,6 +55,7 @@ mod native_compat;
 mod native_tcp;
 mod query_clock;
 mod refresh;
+mod relay;
 
 /// The pools the engine consults, in the order it declares them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -558,6 +561,9 @@ enum Pooled {
     /// The stream the chain emits is already the TLS session, so the
     /// pooled arm speaks the same `[len][msg]` framing `Pooled::Tls` does.
     Dob(Box<dyn crate::io_util::Stream>),
+    /// DLWDNSPlainSocket's selected DLWRelaySocket. Its backend handles
+    /// the node's UDP/UDP-over-stream framing and keeps the association alive.
+    Relay(Box<dyn crate::backend::Datagrams>),
 }
 
 /// `DLWDohSocket`'s h3-upgrade bookkeeping for one server: `live` is the
@@ -624,7 +630,7 @@ pub struct Resolver {
     /// forwards) a `proxy=` DNS server's `DLWDobSocket` dials through. A
     /// name absent here resolves to no server: the socket closes
     /// "proxy unavailable".
-    pub proxy_paths: std::collections::HashMap<String, Vec<crate::backend::Server>>,
+    pub proxy_paths: std::collections::HashMap<String, Arc<[crate::backend::Server]>>,
     /// `DLWDohSocket`'s h3-upgrade state keyed by `dnsServer.address()`: an
     /// `alt-svc` `h3` advertisement sets `learned` (the binary spawns the
     /// `DLWDoqSocket` child there), the child's handshake makes it `live`
@@ -782,7 +788,8 @@ impl ResolverContext {
 
 /// The shared dial/consult facade. Fresh cache hits take only the short cache
 /// read lock. Misses still serialize transport state (pooled sockets, query
-/// IDs and retries); parallel upstream I/O and stale refresh are separate work.
+/// IDs and retries); admitted native queries fan out and cache refresh has a
+/// coalescing worker. Independent concurrent query ownership remains work.
 pub struct SharedResolver {
     resolver: Arc<Mutex<Resolver>>,
     context: Arc<ResolverContext>,
@@ -996,11 +1003,100 @@ impl Resolver {
     /// The resolved hop lists `DLWDNSRulePolicy.server` stands behind a
     /// `proxy=` policy — `Config::chain_path` output keyed by server name.
     pub fn with_proxy_paths(
-        mut self,
+        self,
         paths: std::collections::HashMap<String, Vec<crate::backend::Server>>,
     ) -> Resolver {
+        self.with_shared_proxy_paths(
+            paths
+                .into_iter()
+                .map(|(name, path)| (name, Arc::from(path)))
+                .collect(),
+        )
+    }
+
+    pub fn with_shared_proxy_paths(
+        mut self,
+        paths: std::collections::HashMap<String, Arc<[crate::backend::Server]>>,
+    ) -> Resolver {
+        for (name, path) in &paths {
+            if let Some(node) = path.first() {
+                self.proxy_servers
+                    .entry(name.clone())
+                    .or_insert_with(|| node.host.clone());
+            }
+        }
         self.proxy_paths = paths;
         self
+    }
+
+    /// hasNewProxy re-evaluates the selected policy, including group choices.
+    /// A known but unavailable path is an error, never permission to dial direct.
+    fn effective_proxy(&self, server: &DnsServer) -> Option<String> {
+        if server.is_direct || server.is_mdns {
+            return None;
+        }
+        let policy = server.proxy()?;
+        let (name, _) = self.rules_ref().resolve_policy(policy);
+        (name.eq_ignore_ascii_case("TAILSCALE")
+            || self.proxy_paths.contains_key(&name)
+            || self.proxy_servers.contains_key(&name))
+        .then_some(name)
+    }
+
+    fn proxy_path(&self, server: &DnsServer) -> io::Result<Option<Arc<[crate::backend::Server]>>> {
+        let Some(name) = self.effective_proxy(server) else {
+            return Ok(None);
+        };
+        self.proxy_paths
+            .get(&name)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    format!("DNS proxy policy {name} is unavailable"),
+                )
+            })
+    }
+
+    fn proxy_over_host(&self, server: &DnsServer, host: &str) -> bool {
+        self.effective_proxy(server).is_some_and(|name| {
+            self.proxy_paths
+                .get(&name)
+                .and_then(|hops| hops.first())
+                .map(|node| node.host.as_str())
+                .or_else(|| self.proxy_servers.get(&name).map(String::as_str))
+                .is_some_and(|node| node == host)
+        })
+    }
+
+    fn dial_plain_via_proxy(&self, server: &DnsServer) -> io::Result<Option<Pooled>> {
+        let Some(hops) = self.proxy_path(server)? else {
+            return Ok(None);
+        };
+        let _scope = DialResolveScope::enter();
+        let reg = crate::backend::Registry::builtin();
+        let refs: Vec<_> = hops.iter().collect();
+        let backend = reg.build_named_chain(&refs, 0).map_err(io::Error::other)?;
+        let atyp = if server.host.parse::<Ipv4Addr>().is_ok() {
+            1
+        } else if server.host.parse::<Ipv6Addr>().is_ok() {
+            4
+        } else {
+            3
+        };
+        backend
+            .dial_udp(&server.host, server.port, atyp, false)
+            .map(|channel| Some(Pooled::Relay(channel)))
+    }
+
+    fn dial_query_socket(&self, server: &DnsServer) -> io::Result<Pooled> {
+        if server.kind == Kind::Udp && !server.is_dot() && !server.is_mdns {
+            if let Some(relay) = self.dial_plain_via_proxy(server)? {
+                return Ok(relay);
+            }
+        }
+        native_compat::dial(server, self.timeout)
     }
 
     /// The `ResolveOptions` a caller gets when it does not name a preference —
@@ -1722,13 +1818,12 @@ impl Resolver {
         // guards it). `count` is the outstanding sends of the phase in
         // play, the way the binary's `_count` tracks the writes a
         // completion must still wait for.
-        let proxy_servers = &self.proxy_servers;
         let build = |plan: &[(DnsServer, bool)]| -> Vec<(DnsServer, u16, u16)> {
             let mut sends = Vec::new();
             for (server, gated) in plan {
                 // `isProxyOverHost:` — a `proxy=`-bound server never
                 // resolves the proxy's own hostname.
-                if *gated && server.is_proxy_over_host(host, proxy_servers) {
+                if *gated && self.proxy_over_host(server, host) {
                     continue;
                 }
                 for &qtype in &forms {
@@ -1914,7 +2009,11 @@ impl Resolver {
                             // `fallbackTransportForQuery:` — a UDP socket retries the
                             // same wire id over TCP; `delay` re-arms the deadline.
                             // The mDNS socket carries no fallback arm.
-                            if server.kind == Kind::Udp && !server.is_mdns {
+                            if server.kind == Kind::Udp
+                                && !server.is_mdns
+                                && !server.is_dot()
+                                && self.effective_proxy(&server).is_none()
+                            {
                                 deadline = deadline.max(Instant::now() + Duration::from_secs(2));
                                 if Instant::now() < deadline {
                                     if let Ok(resp) =
@@ -1982,7 +2081,7 @@ impl Resolver {
         let servers: Vec<DnsServer> = self
             .eligible()
             .into_iter()
-            .filter(|s| host.is_empty() || !s.is_proxy_over_host(&host, &self.proxy_servers))
+            .filter(|s| host.is_empty() || !self.proxy_over_host(s, &host))
             .cloned()
             .collect();
         self.resolve_wire_plan(packet, servers, false, false)
@@ -2027,9 +2126,7 @@ impl Resolver {
         };
         let servers: Vec<DnsServer> = plan
             .iter()
-            .filter(|(s, gated)| {
-                !*gated || host.is_empty() || !s.is_proxy_over_host(&host, &self.proxy_servers)
-            })
+            .filter(|(s, gated)| !*gated || host.is_empty() || !self.proxy_over_host(s, &host))
             .map(|(s, _)| s.clone())
             .collect();
         if servers.is_empty() && mdns {
@@ -2064,7 +2161,7 @@ impl Resolver {
         let has_fallback = !fallback_pool.is_empty();
         let fallback: Vec<_> = fallback_pool
             .into_iter()
-            .filter(|s| host.is_empty() || !s.is_proxy_over_host(&host, &self.proxy_servers))
+            .filter(|s| host.is_empty() || !self.proxy_over_host(s, &host))
             .cloned()
             .collect();
         if self.native_fanout_supported(servers.iter().chain(fallback.iter())) {
@@ -2147,7 +2244,11 @@ impl Resolver {
                     Ok(r) => Some(r),
                     Err(e) => {
                         last_err = e;
-                        if server.kind == Kind::Udp && !server.is_mdns {
+                        if server.kind == Kind::Udp
+                            && !server.is_mdns
+                            && !server.is_dot()
+                            && self.effective_proxy(server).is_none()
+                        {
                             self.exchange_stream_raw(server, &wire, query_id).ok()
                         } else {
                             None
@@ -2740,6 +2841,9 @@ impl Resolver {
             self.exchange_pooled(server, query, retries, deadline)
         }
         .map_err(|e| e.to_string())?;
+        if answer.len() < 12 {
+            return Err("DNS reply is shorter than its header".into());
+        }
         // A response that does not carry the question's id is not an answer to
         // this question — taking it is how a forged reply gets into the cache.
         let got = u16::from_be_bytes([answer[0], answer[1]]);
@@ -2751,7 +2855,12 @@ impl Resolver {
         // TC is bit 0x02 of the first flags byte — `0x0200` in the header
         // word, which is `answer[2]` on the wire.
         let truncated = answer.len() > 3 && answer[2] & 0x02 != 0;
-        if truncated && server.kind == Kind::Udp && !server.is_dot() && !server.is_mdns {
+        if truncated
+            && server.kind == Kind::Udp
+            && !server.is_dot()
+            && !server.is_mdns
+            && self.effective_proxy(server).is_none()
+        {
             return self.exchange_stream_raw(server, query, id);
         }
         Ok(answer)
@@ -2782,7 +2891,10 @@ impl Resolver {
             // `DLWMDNSSocket` carries no `writeFallbackDNSData:` arm.
             return Err("an mdns socket has no fallback stream".into());
         }
-        let answer = if server.kind == Kind::Udp {
+        if server.kind == Kind::Udp && !server.is_dot() && self.effective_proxy(server).is_some() {
+            return Err("a proxied DNS datagram has no direct TCP fallback".into());
+        }
+        let answer = if server.kind == Kind::Udp && !server.is_dot() {
             self.exchange_udp_fallback(server, query)
         } else {
             // `supportsRetry` is 0 for the stream classes — the deadline
@@ -2790,6 +2902,9 @@ impl Resolver {
             self.exchange_pooled(server, query, 0, Instant::now())
         }
         .map_err(|e| e.to_string())?;
+        if answer.len() < 12 {
+            return Err("DNS fallback reply is shorter than its header".into());
+        }
         let got = u16::from_be_bytes([answer[0], answer[1]]);
         if got != id {
             return Err(format!(
@@ -2833,6 +2948,11 @@ impl Resolver {
                 .map(Pooled::Dnscrypt)
                 .map_err(io::Error::from);
         }
+        if server.kind == Kind::Udp && !server.is_dot() && !server.is_mdns {
+            if let Some(relay) = self.dial_plain_via_proxy(server)? {
+                return Ok(relay);
+            }
+        }
         // `-[DLWDotSocket connectWithServer:]` → `-[DLWDobSocket
         // lookupHost:port:]` — `hasNewProxy` elects the proxy arm: `proxy=`
         // present, the server isn't the direct pool's (`!isDirect`), and
@@ -2864,7 +2984,7 @@ impl Resolver {
             && server.probe_h3()
             && !server.no_h2()
             && !server.no_h3()
-            && !server.is_in_proxy_pass(&self.proxy_servers)
+            && self.effective_proxy(server).is_none()
         {
             return crate::doq::Socket::connect(server, addr, self.roots.clone(), self.timeout)
                 .map(Pooled::Doq);
@@ -2914,12 +3034,11 @@ impl Resolver {
     /// full `backendWithServer:group:delegate:` build with this socket's
     /// unconditional `isPreTLSBackendRequired` wrap on top.
     fn dial_via_proxy(&mut self, server: &DnsServer) -> io::Result<Option<Pooled>> {
-        let policy = server.proxy().unwrap_or_default().to_string();
-        let (name, _) = self.rules_ref().resolve_policy(&policy);
-        let Some(hops) = self.proxy_paths.get(&name).map(|h| h.clone()) else {
+        let Some(hops) = self.proxy_path(server)? else {
             return Ok(None);
         };
-        let hops = hops.as_slice();
+        let _scope = DialResolveScope::enter();
+        let hops = hops.as_ref();
         let reg = crate::backend::Registry::builtin();
         let refs: Vec<&crate::backend::Server> = hops.iter().collect();
         // `backendWithServer:delegate:depth:` — the recursive hop build.
@@ -3045,6 +3164,12 @@ impl Resolver {
     /// TCP stream, kept on the UDP socket once created. A dead stream is
     /// redialed once, the `upgrade` fold.
     fn exchange_udp_fallback(&mut self, server: &DnsServer, query: &[u8]) -> io::Result<Vec<u8>> {
+        if self.effective_proxy(server).is_some() || server.is_dot() || server.is_mdns {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "DNS transport cannot fall back to direct TCP",
+            ));
+        }
         // The TCP upgrade re-sends through `writeDNSData:` — the ECS arm
         // belongs to this write too.
         let ecs;
@@ -3103,8 +3228,7 @@ impl Resolver {
         retries: u32,
         deadline: Instant,
     ) -> io::Result<Vec<u8>> {
-        let h3_off =
-            server.no_h2() || server.no_h3() || server.is_in_proxy_pass(&self.proxy_servers);
+        let h3_off = server.no_h2() || server.no_h3() || self.effective_proxy(server).is_some();
         if server.probe_h3() && !h3_off {
             return self.exchange_pooled(server, query, retries, deadline);
         }
@@ -3254,7 +3378,7 @@ impl Resolver {
         if !answer.h3_advertised
             || server.no_h2()
             || server.no_h3()
-            || server.is_in_proxy_pass(&self.proxy_servers)
+            || self.effective_proxy(server).is_some()
         {
             return;
         }
@@ -3796,6 +3920,7 @@ fn run_pooled(
         // `writeSocketData:` → `backendWriteData:` emits TLS records of the
         // DoT-framed query; the stream answers in kind.
         Pooled::Dob(s) => framed_exchange(&mut *s, query),
+        Pooled::Relay(channel) => relay::exchange(&mut **channel, query, deadline),
     }
 }
 

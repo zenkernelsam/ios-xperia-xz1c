@@ -2,14 +2,18 @@
 //! remains independent, so the fallback pool can join while primary replies
 //! are still pending. No per-socket retry timer or timeout-to-TCP promotion.
 
-use super::native_compat::{dial, question_matches};
+#[cfg(test)]
+use super::dns;
+use super::native_compat::question_matches;
 use super::native_tcp::{wait_ms, TcpChannel};
 use super::query_clock::{QueryClock, Tick};
-use super::{dns, DnsServer, Kind, Pooled, Resolver};
+use super::{DnsServer, Kind, Pooled, Resolver};
 use crate::poller::{self, PollFd, POLLIN, POLLOUT};
 use std::collections::VecDeque;
 use std::io;
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+#[cfg(test)]
+use std::net::UdpSocket;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -73,11 +77,12 @@ impl Channel<'_> {
         )
     }
 
-    fn udp(&self) -> Option<&UdpSocket> {
-        match self.pooled.as_ref()? {
-            Pooled::Udp { sock, .. } | Pooled::Mdns(sock) => Some(sock),
-            _ => None,
-        }
+    fn packets(&mut self) -> Option<&mut Pooled> {
+        self.pooled.as_mut().filter(|p| p.is_packet_channel())
+    }
+
+    fn is_relay(&self) -> bool {
+        self.pooled.as_ref().is_some_and(Pooled::is_relay)
     }
 
     fn tcp(&mut self) -> Option<&mut TcpChannel> {
@@ -119,7 +124,8 @@ impl Resolver {
                 matches!(server.kind, Kind::Udp | Kind::Tcp)
                     && !server.is_dot()
                     && (server.proxy().is_none() || server.is_direct || server.kind == Kind::Udp)
-                    && server.host.parse::<IpAddr>().is_ok()
+                    && (server.host.parse::<IpAddr>().is_ok()
+                        || (server.kind == Kind::Udp && self.effective_proxy(server).is_some()))
             })
     }
 
@@ -164,7 +170,7 @@ impl Resolver {
                     return Err("DNS query cancelled".into());
                 }
                 // Submit every queued write before processing a completion.
-                batch.write_datagrams();
+                batch.write_datagrams(self);
                 for channel in 0..batch.channels.len() {
                     if let Some(tcp) = batch.channels[channel].tcp() {
                         if let Err(error) = tcp.flush(false) {
@@ -187,12 +193,14 @@ impl Resolver {
                                     None => break,
                                 }
                             } else {
-                                match batch.channels[channel].udp() {
-                                    Some(sock) => {
+                                match batch.channels[channel].packets() {
+                                    Some(socket) => {
                                         if buf.is_empty() {
                                             buf.resize(65535, 0);
                                         }
-                                        sock.recv(&mut buf).map(|n| Some(buf[..n].to_vec()))
+                                        socket
+                                            .recv_packet(&mut buf)
+                                            .map(|n| Some(buf[..n].to_vec()))
                                     }
                                     None => break,
                                 }
@@ -206,7 +214,7 @@ impl Resolver {
                                     if transport == Transport::Stream {
                                         batch.stream_error(channel, error, true);
                                     } else {
-                                        batch.datagram_error(channel, error);
+                                        batch.datagram_error(self, channel, error);
                                     }
                                     break;
                                 }
@@ -217,6 +225,7 @@ impl Resolver {
                             if transport == Transport::Datagram
                                 && answer[2] & 2 != 0
                                 && !batch.channels[channel].server.is_mdns
+                                && !batch.channels[channel].is_relay()
                             {
                                 // Retained RFC 7766 truncated-response recovery;
                                 // this is not the query timer's fallback action.
@@ -268,19 +277,19 @@ impl Resolver {
                     Tick::Wait => {}
                 }
                 batch.expire_connections();
-                batch.write_datagrams();
+                batch.write_datagrams(self);
                 fds.clear();
                 sources.clear();
                 let mut next = batch.clock.next().expect("active query clock");
                 for channel in 0..batch.channels.len() {
                     if batch.live_on(channel, Transport::Datagram) {
-                        if let Some(sock) = batch.channels[channel].udp() {
-                            let write = !batch.channels[channel].datagrams.is_empty();
-                            fds.push(PollFd::new(
-                                poller::socket(sock),
-                                POLLIN | if write { POLLOUT } else { 0 },
-                            ));
-                            sources.push((channel, Transport::Datagram));
+                        let write = !batch.channels[channel].datagrams.is_empty();
+                        if let Some(socket) = batch.channels[channel].packets() {
+                            if let Some(fd) = socket.packet_socket() {
+                                let write = write || socket.packet_wants_write();
+                                fds.push(PollFd::new(fd, POLLIN | if write { POLLOUT } else { 0 }));
+                                sources.push((channel, Transport::Datagram));
+                            }
                         }
                     }
                     if batch.live_on(channel, Transport::Stream) {
@@ -338,13 +347,14 @@ impl<'a> Batch<'a> {
                         .sockets
                         .remove(&key)
                         .map(Ok)
-                        .unwrap_or_else(|| dial(request.server, self.timeout))
+                        .unwrap_or_else(|| owner.dial_query_socket(request.server))
                         .and_then(|pooled| {
                             match &pooled {
                                 Pooled::Udp { sock, .. } | Pooled::Mdns(sock) => {
                                     sock.set_nonblocking(true)?
                                 }
                                 Pooled::Tcp(_) => {}
+                                Pooled::Relay(_) => {}
                                 _ => return Err(io::Error::other("unexpected native DNS socket")),
                             }
                             Ok(pooled)
@@ -410,7 +420,7 @@ impl<'a> Batch<'a> {
             channel
                 .tcp()
                 .is_some_and(|tcp| tcp.queue(Arc::clone(&slot.wire)).is_ok())
-        } else if channel.udp().is_some() {
+        } else if channel.packets().is_some() {
             channel.datagrams.push_back(index);
             true
         } else {
@@ -437,14 +447,16 @@ impl<'a> Batch<'a> {
         // including a form that previously produced NODATA. Bytes are shared.
         for index in 0..self.slots.len() {
             let slot = &self.slots[index];
-            if slot.transport == Transport::Datagram && !self.channels[slot.channel].server.is_mdns
+            if slot.transport == Transport::Datagram
+                && !self.channels[slot.channel].server.is_mdns
+                && !self.channels[slot.channel].is_relay()
             {
                 self.queue(index);
             }
         }
     }
 
-    fn write_datagrams(&mut self) {
+    fn write_datagrams(&mut self, owner: &mut Resolver) {
         for channel in 0..self.channels.len() {
             // One FIFO per socket preserves AAAA/A ordering even if the
             // kernel applied backpressure when a retry was enqueued.
@@ -457,16 +469,13 @@ impl<'a> Batch<'a> {
                     self.channels[channel].datagrams.pop_front();
                     continue;
                 }
-                let Some(sock) = self.channels[channel].udp() else {
+                let server = self.channels[channel].server;
+                let Some(socket) = self.channels[channel].packets() else {
                     break;
                 };
-                let result = if self.channels[channel].server.is_mdns {
-                    sock.send_to(&slot.wire, self.channels[channel].address())
-                } else {
-                    sock.send(&slot.wire)
-                };
+                let result = socket.send_packet(server, &slot.wire);
                 match result {
-                    Ok(n) if n == slot.wire.len() => {
+                    Ok(()) => {
                         self.slots[index].sent = true;
                         self.channels[channel].datagrams.pop_front();
                     }
@@ -479,11 +488,7 @@ impl<'a> Batch<'a> {
                         break
                     }
                     Err(error) => {
-                        self.datagram_error(channel, error);
-                        break;
-                    }
-                    Ok(_) => {
-                        self.datagram_error(channel, io::ErrorKind::WriteZero.into());
+                        self.datagram_error(owner, channel, error);
                         break;
                     }
                 }
@@ -581,12 +586,12 @@ impl<'a> Batch<'a> {
         }
     }
 
-    fn datagram_error(&mut self, channel: usize, error: io::Error) {
+    fn datagram_error(&mut self, owner: &mut Resolver, channel: usize, error: io::Error) {
         self.last_error = error.to_string();
         let retry = !self.channels[channel].udp_redialed;
         self.channels[channel].udp_redialed = true;
         if retry {
-            if let Ok(mut replacement) = dial(self.channels[channel].server, self.timeout) {
+            if let Ok(mut replacement) = owner.dial_query_socket(self.channels[channel].server) {
                 if let (Pooled::Udp { fallback: new, .. }, Some(Pooled::Udp { fallback, .. })) =
                     (&mut replacement, &mut self.channels[channel].pooled)
                 {
@@ -616,6 +621,7 @@ impl<'a> Batch<'a> {
                     sock.set_nonblocking(false).is_ok()
                 }
                 Some(Pooled::Mdns(sock)) => sock.set_nonblocking(false).is_ok(),
+                Some(Pooled::Relay(channel)) => !channel.wants_write(),
                 _ => false,
             };
             if keep {
