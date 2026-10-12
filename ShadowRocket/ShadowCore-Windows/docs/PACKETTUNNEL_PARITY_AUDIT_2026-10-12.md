@@ -2,7 +2,7 @@
 
 日期：2026-10-12。当前完整回归源码 `48c68f53`；**完整复刻与原版性能等价仍未达成**。
 
-当前完整 release 回归：1685 通过、0 失败、194 忽略。`48c68f53` 已接入原生查询的统一重试时钟和备用池并入，生产构建、实际时序与跨平台复测尚在进行。上一验证检查点 `8b187d4b` 的六场景进程复测、缓存回归和五个 dev 交叉构建均通过；非 Windows 实机运行仍未验证。不同未缓存查询、加密/混合 DNS 及其它功能缺口继续保留，不把这些进展当成全项目验收。
+当前完整 release 回归：1685 通过、0 失败、194 忽略。`48c68f53` 已接入原生查询的统一重试时钟和备用池并入，生产构建和实际时序已经验证，五目标交叉构建正在进行。上一验证检查点 `8b187d4b` 的六场景进程复测、缓存回归和五个 dev 交叉构建均通过；非 Windows 实机运行仍未验证。不同未缓存查询、加密/混合 DNS 及其它功能缺口继续保留，不把这些进展当成全项目验收。
 
 ## 判断
 
@@ -26,7 +26,7 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 | OpenConnect | CSTP 存在，DTLS 数据通道缺失 | `backend/openconnect.rs` 明确记录；TCP 内承载会影响丢包场景表现 |
 | Provider 控制 | 多项 app-message 操作、运行中后端重载等仍未实现 | A107 动作表是调查记录，不是实现完成证明 |
 | Windows TUN/调度 | Wintun 存在且有历史管理员验证；事件调度尚不等价 | Windows 入站仍使用每连接 pipe/poll 线程，`RelayPool` 仅在 Unix 编译；本轮 SOCKS/SS 数字不代表 TUN 高并发 |
-| DNS/测速调度 | 原生 UDP/TCP 计划可并发，缓存、普通后台刷新与重入已有修复 | 不同查询仍争用核心锁，混合/加密 DNS、重试时序和有效 UDP 代理策略仍需对齐；刷新取消尚未覆盖所有传输 |
+| DNS/测速调度 | 原生 UDP/TCP 计划可并发，缓存、普通后台刷新与重入已有修复 | 原生查询时钟已修复；不同查询仍争用核心锁，混合/加密 DNS 和有效 UDP 代理策略仍需对齐，刷新取消尚未覆盖所有传输 |
 
 ## 本次修复和减少的开销
 
@@ -97,11 +97,19 @@ DNS debug **155/0/7，exit0**；控制通道 **12/0，exit0**。新回归包括 
 
 缓存回归也通过：[慢查询期间的缓存命中](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-cache-after-native-fanout/result.json) 5.28ms；[代理 DNS 的字面量/localhost 引导](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-proxy-after-native-fanout/result.json) 两项成功，localhost约37.12ms；[真正等待62秒的过期刷新](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-refresh-after-native-fanout/result.json) 31.15ms先返回旧IP，释放刷新后返回新IP，总共两次DNS请求，均exit0。刷新后空闲3秒 CPU时间/周期0，私有内存3.51MiB、线程5；代码创建一个刷新worker，其余线程来源未归因。
 
-只读 live IDA 还确认了待办的具体边界：`fireTimeoutAtTime:`（`0x1000a4304`）按整个查询的 number 推进、在定时点优先完成已有部分答案，当前保留的按传输超时/重发逻辑尚未等价；普通 DNS 的有效代理策略会进入 `setupRelay`（`0x1001c1788`），当前只对 TCP/DoT 选择代理链。现有 UDP 超时/TC 转 TCP 行为也需要单独核对，不能以基类 `canFallbackTransport`（返回0）作其原版证据。[后续行为契约与原始证据](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-retry-clock-contract.json)。
+只读 live IDA 还确认了待办的具体边界：`fireTimeoutAtTime:`（`0x1000a4304`）按整个查询的 number 推进、在定时点优先完成已有部分答案，原生完整计划已经按该查询时钟运行，包含尚不可挂起传输的计划仍保留旧驱动；普通 DNS 的有效代理策略会进入 `setupRelay`（`0x1001c1788`），当前只对 TCP/DoT 选择代理链。现有 UDP 超时/TC 转 TCP 行为也需要单独核对，不能以基类 `canFallbackTransport`（返回0）作其原版证据。[后续行为契约与原始证据](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-retry-clock-contract.json)。
+
+## 查询级重试时钟
+
+历史基线 [8b187d4b 的静默 UDP](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-retry-clock-before-v1/result.json) 在没有TC回复、没有备用DNS池时，于0/1.51s发送、2.00s转TCP、4.04s关闭，baseline exit1。当前 `48c68f53` 的同类 [实际进程复测](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-retry-clock-after-v1/result.json) 在0/2.015/5.032s发送，6.559s结束，ID保持一致，没有TCP请求，exit0，与原版的正常定时点相符。
+
+备用池通过 `[Host]` 显式选择 `server:system`，确保它只在后续定时点加入。[修改前](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-query-fallback-before-v1/result.json) 约4.03s才加入，原主上游已不能完成，客户端超时；[修改后](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-query-fallback-after-v1/result.json) 约3.525s加入，原主上游随后胜出，备用回复仍扣住时客户端已完成，exit0。单元回归另覆盖原始报文路径和部分地址在定时点完成。
+
+每个查询有统一的时钟与待回复计数，各上游仍保留自己的连接、发送队列和半包状态；重试共享问题字节，UDP写入按每个套接字的FIFO保序。TC回复的TCP恢复保留为独立RFC路径，静默/无效UDP不再因此转TCP。`native_compat.rs` 是尚未转换的混合/加密计划的过渡驱动；全解析器的多查询调度和这些传输仍未完成，不能把原生计划的验证推广过去。
+
+正常快路径的 [当前六场景](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-fanout-after-query-clock/result.json) 全部通过，约6.84–33.30ms完成（包含本地SOCKS往返），双栈AAAA先发，迟到回复不改缓存。三秒空闲窗口 CPU时间/周期增量均0、线程2，私有内存3.35–3.43MiB。[缓存命中](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-cache-after-query-clock/result.json) 在慢请求期间约17.98ms完成；[代理引导](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-proxy-after-query-clock/result.json) 两项通过；[实际62秒过期刷新](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-refresh-after-query-clock/result.json) 约16.22ms先返回旧地址，再更新为新地址，全部exit0。这些仍是Windows受控场景，并非PacketTunnel实机吞吐比较。
 
 ## 普通缓存先完成，后台刷新
-
-后续时间线调查已取得独立基线：[静默 UDP 的默认重试](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-retry-clock-before-v1/result.json)，当前源码仍为8b187d4b。没有任何TC回复、没有备用DNS池时，实际UDP在0/1.51s发出，2.00s转TCP，4.04s关闭；与原版的查询编号定时点不符，baseline exit1。原版正常无备用池轨迹应在0/2/5s发送，6.5s到第四次定时点结束，另有部分结果和套接字错误分支。该修复尚未实现，不影响前述已验证的并发发送范围，但说明完整DNS等价仍未达成。
 
 原版 `resolve:options:callbackQueue:block:`（`0x1000e0fbc`）先完成可用缓存回调，再决定刷新。`resolveECH:options:callbackQueue:block:`（`0x1000e0334`）则只接受新鲜且非空的 ECH 缓存，允许该缓存没有 IP；不能把普通地址缓存的提前完成套用到 ECH-only。网络响应的 IP/ECH 完成矩阵保持原版 `0x1000a46d0` 行为。
 
@@ -205,7 +213,7 @@ PacketTunnel 对应证据：`setupReadAndWriteSourcesForNewlyConnectedSocket:` `
 | HarmonyOS ARM64 | ELF64 AArch64 | 1m08s | 未运行 |
 | macOS ARM64 | Mach-O arm64 | 1m13s | 未运行；Zig 系统库桩链接，保留 xcrun / 原生 SDK 缺失警告 |
 
-当前 `8b187d4b` 的五个 dev 构建、ELF/Mach-O 架构/格式检查均 exit0，前后源码不变：[原生 DNS 五目标记录](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-native-dns-v1/result.json)。Windows 新增的非阻塞 TCP 建连对应 Unix 实现也参加了这些构建。macOS 仍使用 Zig 系统库桩，native SDK/xcrun 缺失边界保留；这些结果不代表已在目标平台运行。
+上一检查点 `8b187d4b` 的五个 dev 构建、ELF/Mach-O 架构/格式检查均 exit0，前后源码不变：[原生 DNS 五目标记录](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-native-dns-v1/result.json)。Windows 新增的非阻塞 TCP 建连对应 Unix 实现也参加了这些构建。macOS 仍使用 Zig 系统库桩，native SDK/xcrun 缺失边界保留；这些结果不代表已在目标平台运行。
 
 `25feb49e` 的五目标结果保留在 [缓冲优化检查点](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-lazy-wire-matrix.json)。`49d0fff8` 的五目标记录保留在 [DNS重入检查点](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-dns-scope-matrix.json)。上一检查点 `b7c2584f` 也重新完成五个 dev 目标的构建和格式检查，全部 exit 0：[后台刷新五目标身份](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-dns-refresh-matrix.json)。这证明当前条件下能编译这些目标，不代表系统集成、实机可运行或性能等价。各目标日志均在审计目录，命令是 Git Bash 的 `core/scripts/cross.sh <target>`，外层统一 BelowNormal、0x3FFF、14 jobs。
 
@@ -221,10 +229,10 @@ Bash Windows release 也构建通过（4m34s，exit 0），导入检查无 libun
 
 ## 体积、身份与复现
 
-当前 release（`8b187d4b`）：**11,885,568 B（11.33 MiB）**；SHA-256 `a992464c6ae834b56aa1ab302ff71186f350d3b6c44ab348afbd206f6f679245`。生产构建 exit0，4分21秒，比上一生产exe增加51KiB，未新增第三方依赖。[构建日志](../core/artifacts/packet-tunnel-audit-2026-10-12/build-native-dns-production-v1.log)。[导入检查](../core/artifacts/packet-tunnel-audit-2026-10-12/imports-native-dns-v1.log) exit 0、未见 libunwind.dll。Wintun 模式仍需要其驱动/DLL。PacketTunnel Mach-O 约 8.57 MiB，架构与系统框架依赖不同，文件大小不能作等价结论。release 保留 unwind，使用 LTO、单 codegen unit 与 strip。
+当前 release（`48c68f53`）：**11,920,896 B（11.37 MiB）**；SHA-256 `cb7e4ee7928680b46d02e5effd7f5636abdcf734e6c512694fef72fc436f5052`。生产构建 exit0，4分12秒，比上一生产exe增加34.5KiB，未新增第三方依赖。[构建日志](../core/artifacts/packet-tunnel-audit-2026-10-12/build-query-clock-production-v1.log)。[导入检查](../core/artifacts/packet-tunnel-audit-2026-10-12/imports-query-clock-v1.log) exit 0、未见 libunwind.dll。Wintun 模式仍需要其驱动/DLL。PacketTunnel Mach-O 约 8.57 MiB，架构与系统框架依赖不同，文件大小不能作等价结论。release 保留 unwind，使用 LTO、单 codegen unit 与 strip。
 
 - 起始 HEAD：`34c812719f9e3673e9477179dd2d62af4aeeca40`，保持 `main`；从本检查点开始按用户要求每 5 分钟保存本地 commit，提交不代表验收。
-- 当前已通过回归的源指纹：`8b187d4b9041574c9fca1bee40fb735d5cbe233080af2194542e66ea6e126bb0`；SS 内存与吞吐数据主要对应 `25feb49ed156382e2ccc3f937c45b47f43f1623b66875d4dd54c102d3fc0e8c4`，所有旧 exe / 原始记录保留。
+- 当前已通过回归的源指纹：`48c68f53e598a0c8e1759668ee979c0b11bec33732c7e89dadd48230381a2244`；SS 内存与吞吐数据主要对应 `25feb49ed156382e2ccc3f937c45b47f43f1623b66875d4dd54c102d3fc0e8c4`，所有旧 exe / 原始记录保留。
 - 审计前 296 文件快照：`0eed41be6b4e521e310aeedc4af75fd8e5d48cab31e4cc9ddef82a79dd16fc5d`。
 - 审计前 exe SHA-256：`81ebf2260d4a2b7bcf74b7bac34acb86a4fd85b1cc89595b9168915eafa2c86e`。
 - PacketTunnel SHA-256：`973b3142b0e859296f6f3873cbc911a88883999cf5f830cf5a0105855a67c176`，image base `0x100000000`。

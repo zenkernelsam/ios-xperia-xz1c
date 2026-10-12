@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Query-clock production/runtime passed — 48c68f53 (cross running; goal WORKING)
+
+- Productionbuild0,4m12s;11,920,896B/11.37MiB (+34.5KiB),SHA cb7e4ee7928680b46d02e5effd7f5636abdcf734e6c512694fef72fc436f5052,imports0/no libunwind.dll (`release-query-clock.json`). One test-only dns import still warns in production; clean it with the next source change. Fullrelease1685/0/194 remains verified.
+- Real silent UDP:0/2.01497/5.03174s sends,6.55912s close,stableID,noTCP,exit0 (`dns-retry-clock-after-v1`). Named-system fallback:before8b joins4.02765s after TCP2.014s and primary cannot complete,exit1; after48c joins3.52492s,primary wins before releasing fallback reply,client3.558s,noTCP,exit0 (`dns-query-fallback-before-v1`, `dns-query-fallback-after-v1`).
+- Normal6/6fanout scenarios pass6.84..33.30ms,dualAAAA-first,late discard; idle3s CPUtime/cycles0,threads2,private3.35..3.43MiB (`dns-fanout-after-query-clock`). Cache-HOL17.98ms,proxy bootstrapIP/localhost pass,real62s expired hit returnsold16.22ms thennew/exact2DNSqueries/cleanTCP,all exit0 (`dns-cache-after-query-clock`, `dns-proxy-after-query-clock`, `dns-refresh-after-query-clock`).
+- Current five-target dev cross matrix running (`cross-query-clock-v1/`). Opaque/mixed transport conversion, independent concurrent query ownership and valid plain-DNS proxy routing remain open. No PacketTunnel runtime/performance equivalence claim.
+
 ### Query-clock full release passed — 48c68f53 (production/runtime/cross pending)
 
 - Full release1685passed/0failed/194ignored,exit0,99.39s,14threads,source stable (`full-query-clock-v1-14.log/json`). Testexe SHA5e82c4afd9897abd25c260b8616671ead701d80d68adfa00a3d2ab1cf1ce1b0b. Test buildexit0,6m31s. The longer run includes actual protocol waits rather than shortened query timers. Prior160/2/7 failure retained.
