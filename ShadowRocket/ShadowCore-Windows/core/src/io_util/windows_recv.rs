@@ -1,15 +1,16 @@
-//! A cancellable Windows receive with no periodic readiness polling.
+//! A cancellable Windows readiness wait with no periodic polling.
 //!
-//! The borrowed buffer and stack OVERLAPPED stay alive until completion,
-//! including on timeout, cancellation and unwinding. Each stream facade owns
-//! its event; the underlying socket handle is shared with its cancel handle.
+//! A zero-byte receive avoids keeping a large idle payload buffer resident.
+//! It never consumes data: the caller uses ordinary recv after notification.
+//! The stack OVERLAPPED stays alive until completion, including on timeout,
+//! cancellation and unwinding. Each facade owns its event; the socket handle
+//! is shared with its cancel handle.
 
 use std::io;
-use std::mem::MaybeUninit;
 use std::net::TcpStream;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use windows_sys::Win32::Foundation::{
     ERROR_OPERATION_ABORTED, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
@@ -90,13 +91,12 @@ impl Drop for Pending<'_> {
     }
 }
 
-pub(super) fn receive(
+pub(super) fn wait_readable(
     socket: &TcpStream,
     event: &OwnedHandle,
-    out: &mut [MaybeUninit<u8>],
-    timeout_ms: u64,
+    deadline: Option<Instant>,
     cancelled: &AtomicBool,
-) -> io::Result<usize> {
+) -> io::Result<()> {
     if unsafe { ResetEvent(event.as_raw_handle()) } == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -109,13 +109,15 @@ pub(super) fn receive(
         overlapped: &mut overlapped,
         active: false,
     };
+    let mut dummy = 0u8;
     let buffer = WSABUF {
-        len: out.len().min(u32::MAX as usize) as u32,
-        buf: out.as_mut_ptr().cast(),
+        len: 0,
+        buf: &mut dummy,
     };
     let mut flags = 0;
-    // SAFETY: out is exclusive writable storage. Its allocation and the
-    // borrowed OVERLAPPED/event remain alive through Pending's cancel/drain.
+    // SAFETY: a zero-byte request does not read or write payload storage.
+    // The OVERLAPPED/event remain alive through Pending's cancel/drain. The
+    // service provider captures WSABUF before WSARecv returns.
     let status = unsafe {
         WSARecv(
             pending.socket,
@@ -140,17 +142,17 @@ pub(super) fn receive(
     if cancelled.load(Ordering::Acquire) {
         pending.cancel();
     }
-    if status == 0 || timeout_ms == 0 {
-        return pending.complete(true);
+    if status == 0 || deadline.is_none() {
+        return pending.complete(true).map(|_| ());
     }
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let deadline = deadline.expect("finite wait deadline");
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            // Completion may win the timeout race; retain those received
-            // bytes instead of silently discarding part of the byte stream.
+            // Readiness may win the timeout race. No bytes were consumed;
+            // let the caller perform recv and resolve data/EOF itself.
             return match pending.cancel_and_drain() {
-                Ok(n) => Ok(n),
+                Ok(_) => Ok(()),
                 Err(_) if cancelled.load(Ordering::Acquire) => {
                     Err(io::ErrorKind::ConnectionAborted.into())
                 }
@@ -163,7 +165,7 @@ pub(super) fn receive(
         // u32::MAX is INFINITE, so a finite timeout uses bounded chunks.
         let wait_ms = left.as_millis().max(1).min((u32::MAX - 1) as u128) as u32;
         match unsafe { WaitForSingleObject(event.as_raw_handle(), wait_ms) } {
-            WAIT_OBJECT_0 => return pending.complete(true),
+            WAIT_OBJECT_0 => return pending.complete(true).map(|_| ()),
             WAIT_TIMEOUT => continue,
             WAIT_FAILED => return Err(io::Error::last_os_error()),
             _ => return Err(io::Error::other("unexpected receive event wait result")),
@@ -174,6 +176,7 @@ pub(super) fn receive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
 
     #[test]
     fn cancellation_between_initial_check_and_submission_is_observed() {
@@ -185,8 +188,34 @@ mod tests {
         // TcpStreamBox has already checked false, then kill races before
         // WSARecv. The helper must observe that state AFTER submission.
         let cancelled = AtomicBool::new(true);
-        let mut out = [MaybeUninit::<u8>::uninit(); 16];
-        let error = receive(&socket, &event, &mut out, 100, &cancelled).unwrap_err();
+        let deadline = Some(Instant::now() + crate::testscale::dur_ms(100));
+        let error = wait_readable(&socket, &event, deadline, &cancelled).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(ERROR_OPERATION_ABORTED as i32));
+    }
+
+    #[test]
+    fn readiness_does_not_consume_payload_or_hide_fin() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let event = event().unwrap();
+        let cancelled = AtomicBool::new(false);
+        peer.write_all(b"ready").unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+
+        let deadline = Some(Instant::now() + crate::testscale::dur_secs(2));
+        wait_readable(&socket, &event, deadline, &cancelled).unwrap();
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(crate::testscale::dur_secs(2)))
+            .unwrap();
+        let mut payload = [0u8; 5];
+        socket.read_exact(&mut payload).unwrap();
+        assert_eq!(&payload, b"ready", "readiness must leave all bytes queued");
+
+        socket.set_nonblocking(true).unwrap();
+        wait_readable(&socket, &event, deadline, &cancelled).unwrap();
+        assert_eq!(socket.read(&mut payload).unwrap(), 0);
     }
 }

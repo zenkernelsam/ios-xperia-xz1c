@@ -97,14 +97,14 @@ pub trait Stream: Read + Write + Send {
 
 /// Wrapper so a plain TcpStream participates in the Stream trait.
 ///
-/// Windows reads use cancellable OVERLAPPED I/O when a caller may wait.
-/// Ordinary recv stays nonblocking for event-loop/available-only reads.
+/// Windows reads wait with a cancellable, zero-byte OVERLAPPED request.
+/// Ordinary recv delivers data without pinning the caller's buffer while idle.
 /// Clones share one OS handle so CancelIoEx reaches every outstanding read;
 /// each facade keeps its own receive event and caller-visible mode.
 pub struct TcpStreamBox {
     s: std::sync::Arc<TcpSocket>,
     /// The caller-visible `set_nonblocking` intent — the socket itself
-    /// stays non-blocking; Windows waits use cancellable OVERLAPPED reads
+    /// stays non-blocking; Windows waits use cancellable readiness requests
     /// instead of a plain `recv` that shutdown could not wake.
     raw: std::cell::Cell<bool>,
     /// A failed `set_nonblocking` leaves a genuinely blocking socket —
@@ -189,8 +189,7 @@ impl TcpStreamBox {
         }
     }
 
-    /// The wrapped socket — `Conn` reaches it for the raw socket options
-    /// and `try_clone` on `dup`.
+    /// The wrapped socket, for endpoint information and raw socket options.
     pub fn socket(&self) -> &TcpStream {
         &self.s.stream
     }
@@ -226,23 +225,43 @@ impl TcpStreamBox {
             if buf.is_empty() {
                 return Ok(0);
             }
-            if !may_wait || self.raw.get() {
-                return poller::recv_tcp_uninit(poller::socket(self.socket()), buf);
+            let socket = poller::socket(self.socket());
+            // Already-available data needs only recv: no event reset, posted
+            // request or completion query on this hot path.
+            match poller::recv_tcp_uninit(socket, buf) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && may_wait && !self.raw.get() => {
+                }
+                result => return result,
             }
+            let timeout_ms = self.s.timeout_ms.load(std::sync::atomic::Ordering::Acquire);
+            let deadline = (timeout_ms != 0)
+                .then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms));
             if self.receive_event.get().is_none() {
                 let event = windows_recv::event()?;
                 // A facade is !Sync and has at most one borrowed receive.
                 let _ = self.receive_event.set(event);
             }
-            let n = windows_recv::receive(
-                self.socket(),
-                self.receive_event.get().expect("receive event initialized"),
-                buf,
-                self.s.timeout_ms.load(std::sync::atomic::Ordering::Acquire),
-                &self.s.cancelled,
-            )?;
-            assert!(n <= buf.len(), "receive exceeded its provided buffer");
-            Ok(n)
+            loop {
+                windows_recv::wait_readable(
+                    self.socket(),
+                    self.receive_event.get().expect("receive event initialized"),
+                    deadline,
+                    &self.s.cancelled,
+                )?;
+                self.check()?;
+                match poller::recv_tcp_uninit(socket, buf) {
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        // Another reader may consume readiness first. Re-arm
+                        // without treating a zero-byte notification as EOF or
+                        // giving this read a fresh timeout on every wakeup.
+                        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+                            return Err(io::ErrorKind::TimedOut.into());
+                        }
+                    }
+                    result => return result,
+                }
+            }
         }
         #[cfg(unix)]
         self.read_with(may_wait, || {

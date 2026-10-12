@@ -2,6 +2,15 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Current candidate — source 4d1f14d2 (validation in progress)
+
+- Windows now tries nonblocking recv first and waits with a zero-byte OVERLAPPED only on WouldBlock. No payload buffer is posted while idle. A readiness notification is not EOF; data/EOF comes from recv. Competing readers keep one absolute deadline. Cancel/drain remains mandatory. Removed the production-only unused TcpStream import.
+- PacketTunnel readiness evidence: setupReadAndWriteSourcesForNewlyConnectedSocket 0x10021b31c; doReadData 0x10021c1cc. Native Windows probe passed data, already-ready, FIN and cancellation cases without consuming payload (`zero-byte-overlapped-probe.json`).
+- Candidate source 4d1f14d291215ba30f30f57936dccbad8bf6296a395ea6cceeaa7755c25aa0a0. Test executable build is running (`build-readiness-tests.log`). No test/performance result is claimed for this candidate yet.
+- Measured previous 7ffbe102 vs 207175ce: process-overlapped-v1, 56/56 timed downloads and all keepalives pass, exit 0. Paired throughput AES c1 +0.5%, c8 -1.5%; ChaCha c1 -4.5%, c8 -0.2%; c8 cycles -1.2%/-0.6%. No clear bulk speedup.
+- Idle 64 SS flows, 3 x 5s: 7ffbe102 has zero measured CPU-time/cycle increments, 207175ce median 74M cycles/s. Working set 15.52 ->18.98 MiB, private 20.25 ->20.12 MiB, handles 726->725. All 128 engine TCP flows remain established during measurement and clean up afterward, exit 0. Memory regression motivates the current candidate; its benefit remains unmeasured.
+- Checkpoint 95568cdd saved the previous audited implementation. The user-requested five-minute local commit automation is active; preserve all unrelated dirty work.
+
 ### Verified correctness checkpoint — source 7ffbe102 (2026-10-12)
 
 - All 79 Markdown documents in the initial inventory were read; current assessment is `docs/PACKETTUNNEL_PARITY_AUDIT_2026-10-12.md`. Major PacketTunnel feature/performance gaps remain; this is not acceptance.
@@ -9,7 +18,7 @@
 - Focused gates: I/O 14/0, SS 36/0/10, quota eviction 2/0, all exit 0 (`families-overlapped.log`). Production build exit 0, 4m18s (`build-overlapped.log`). Current exe 11,783,680 B, SHA e87e2c2c927ca02ed155614f83c2976d10ae70355537972e38c957831d881fef. A new unused TcpStream import warning remains to clean up after this measured checkpoint.
 - Windows waiting reads now use WSARecv OVERLAPPED; each facade lazily owns an event and shares the socket/timeout/cancellation state. Pending guard cancels and drains before returning borrowed storage, including timeout/unwind. Post-submit cancellation closes the kill-before-submit race. Inbound quota eviction uses the shared TcpCancel; both ordinary and overlapped receive probes show shutdown alone is insufficient. Raw/available-only reads stay nonblocking. Unix and write-side polling remain.
 - Earlier fixes retained: SS timely short reads, FIN/tag/truncation/error ordering, failed-tag scratch retirement, stack length decoding, deferred compaction, receive into Vec spare capacity, reduced lock scope; late/duplicate group-result accounting and Arc<Config> sharing; corrected B0 accounting/completion; DoQ/Brook fixture lifecycle.
-- New OVERLAPPED performance is UNMEASURED. Next run compares to the prior fully validated 207175ce checkpoint and measures idle CPU/memory/handles. Do not apply old performance results to this source. Prior 207175ce full matrix: 112/112 complete bulk samples, only two old-exe keepalive timeouts, runner exit 1; c8 download still -6.5% AES / -6.9% ChaCha against the original Windows baseline. None of these is a PacketTunnel runtime comparison.
+- OVERLAPPED download and idle results for this checkpoint are recorded above. Do not apply these results to the new readiness candidate. Prior 207175ce full matrix: 112/112 complete bulk samples, only two old-exe keepalive timeouts, runner exit 1; c8 download still -6.5% AES / -6.9% ChaCha against the original Windows baseline. None of these is a PacketTunnel runtime comparison.
 - Source and documentation are being saved as a local WIP checkpoint on main, per the user's latest instruction. Current-thread automation `shadowcore-windows` is ACTIVE every 5 minutes for scoped local commits only; preserve unrelated repository changes. Git push is outside that automation.
 - TLS fingerprint/REALITY/ECH, Tailscale data plane, full MITM/JavaScript, OpenConnect DTLS/provider-control, resolver lock, cross.sh path/Bash CRT flags, and original Apple runtime/performance evidence remain open. Goal remains active.
 
