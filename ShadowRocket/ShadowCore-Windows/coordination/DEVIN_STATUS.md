@@ -2,6 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Query-clock WIP — 0304bffd (focused failures retained; not production acceptance)
+
+- Source0304bffd3c454f8a3068e2326b8861c778a26950375d01c3f763c24a743150c0. QueryClock separates initial2s/mdns1.5s and subsequent1.5s ticks from socket state; native host/raw plans can add fallback sockets at tick2 while primary replies remain eligible. Write credits are counted per socket+ID, partial IP results end at a timer tick, and silent/malformed UDP no longer promotes to TCP. Explicit TC recovery remains a separate RFC path. No per-query thread added.
+- Unconverted opaque/mixed transports retain the former phase driver in native_compat.rs until they can suspend complete session state; their conversion and the shared multi-query owner remain required. This is a transitional architecture, not completed DNS parity.
+- Initial check--tests exit0,23.42s (`check-query-clock-v1.log`); two incidental unused warnings fixed. Current whole DNS debug160passed/2failed/7ignored,exit101,27.74s (`query-clock-dns-debug-v1.log`). Five clock-state tests plus native partial-result and primary-after-fallback tests pass. Failures are two stale-wake tests that inferred "no refresh" from an empty-upstream result; they need live held peers to check the actual gate and reprieve. Full release and runtime-after pending; prior8b187d4b remains the verified production executable.
+
 ### Next DNS fidelity work — retry clock baseline reproduced (source remains8b187d4b)
 
 - `dns-retry-clock-before-v1/result.json`,a992464c productionexe: one local silent UDP server,no fallback pool,no TC ever sent. UDP writes0/1.51086s withsameID; unsolicited TCP query2.00104s; clientclosed4.03547s. Baselineexit1 against original query-clock contract. No retry-clock implementation change has started; native fanout checkpoint remains fully verified in its stated scope.

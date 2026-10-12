@@ -49,7 +49,9 @@ use std::time::{Duration, Instant};
 
 mod cancel;
 mod native;
+mod native_compat;
 mod native_tcp;
+mod query_clock;
 mod refresh;
 
 /// The pools the engine consults, in the order it declares them.
@@ -1709,12 +1711,10 @@ impl Resolver {
             // `[""]` — a named dispatch that wrote nothing re-sends on the
             // fallback pool.
             plan = fallback_pool.clone();
-            plan_was_fallback = true;
-        }
-        if plan.is_empty() {
-            // `sendDNSQuery:type:`'s tail — a query that still wrote
-            // nothing `clear`s, an empty completion rather than an error.
-            return Ok(DnsResult::default());
+            plan_was_fallback = !fallback_pool.is_empty()
+                || servers.is_some_and(|list| !list.is_empty())
+                || opts.force_system
+                || opts.proxy;
         }
         // The send plan: every (server, qtype) pair — two phases, the named
         // plan and then the fallback pool a spent non-mDNS query
@@ -1749,123 +1749,191 @@ impl Resolver {
                 phases.push(fallback);
             }
         }
-        // `count` — the writes the query actually issued; a query gated to
-        // zero by `isProxyOverHost:` completes empty rather than failed.
+        // Plans can be empty after policy gates. The native query clock
+        // still owns their nil completion; clear: only drops encoded data.
         let attempted: usize = phases.iter().map(|p| p.len()).sum();
         let mut result = DnsResult::default();
         // `startWithQueue:` arms `nextRetryTime` once — 2s, 1.5s for mDNS —
         // and the fallback phase rides the same query's arm.
         let mut deadline = Instant::now() + Duration::from_millis(if mdns { 1500 } else { 2000 });
         let mut last_err = String::new();
-        'phases: for (phase_idx, mut plan_sends) in phases.into_iter().enumerate() {
-            // `sendDNSQuery:type:3` sets `query.fallback`; once set, the next
-            // tick ends the query instead of re-writing — fallback-phase
-            // sends (and a primary plan that *is* the fallback pool) carry
-            // no retry budget.
-            let retries = if phase_idx == 0 && !plan_was_fallback {
-                2
-            } else {
-                0
-            };
-            if self.native_fanout_supported(plan_sends.iter().map(|(server, _, _)| server)) {
-                // One encoded question per type, shared across upstreams.
-                // Only a server-specific ECS rewrite needs a separate wire.
-                let mut wires = HashMap::<u16, Arc<[u8]>>::new();
-                for (_, qtype, id) in &plan_sends {
-                    if !wires.contains_key(qtype) {
-                        wires.insert(*qtype, Arc::from(dns::query(*id, host, *qtype)?));
-                    }
+        if self.native_fanout_supported(phases.iter().flatten().map(|(server, _, _)| server)) {
+            let mut wires = HashMap::<u16, Arc<[u8]>>::new();
+            for (_, qtype, id) in phases.iter().flatten() {
+                if !wires.contains_key(qtype) {
+                    wires.insert(*qtype, Arc::from(dns::query(*id, host, *qtype)?));
                 }
-                let requests: Vec<_> = plan_sends
-                    .iter()
-                    .map(|(server, qtype, _)| native::Request {
-                        server,
-                        qtype: *qtype,
-                        wire: Arc::clone(&wires[qtype]),
-                    })
-                    .collect();
-                let (finished, error) = self.exchange_native(
-                    &requests,
-                    retries,
-                    &mut deadline,
-                    |owner, server, qtype, answer, count| {
-                        let response = dns::parse(&answer)?;
-                        let merged = owner.absorb(
-                            &mut result,
+            }
+            let requests: Vec<Vec<_>> = phases
+                .iter()
+                .map(|phase| {
+                    phase
+                        .iter()
+                        .map(|(server, qtype, _)| native::Request {
                             server,
-                            &response,
-                            qtype,
-                            opts,
-                            host,
-                            &key,
-                            now,
-                        );
-                        // A final empty response still completes a previously
-                        // merged family (processWithIp:0x1000a46d0).
-                        Ok(((merged && query_satisfied(&result, qtype, count, opts))
-                            || (count == 0
-                                && (result.has_any() || (opts.ech_only && result.has_ech()))))
-                        .then_some(()))
-                    },
-                )?;
-                if finished.is_some() {
-                    return Ok(result);
-                }
-                last_err = error;
-                continue;
+                            qtype: *qtype,
+                            wire: Arc::clone(&wires[qtype]),
+                        })
+                        .collect()
+                })
+                .collect();
+            let started = Instant::now();
+            let (finished, error) = self.exchange_native(
+                native::Plan {
+                    primary: &requests[0],
+                    fallback: requests.get(1).map(Vec::as_slice).unwrap_or(&[]),
+                    has_fallback: !fallback_pool.is_empty(),
+                    initial_fallback: plan_was_fallback,
+                    mdns,
+                },
+                |owner, server, qtype, answer, count| {
+                    let response = dns::parse(&answer)?;
+                    let merged = owner.absorb(
+                        &mut result,
+                        server,
+                        &response,
+                        qtype,
+                        opts,
+                        host,
+                        &key,
+                        now.saturating_add(started.elapsed().as_secs()),
+                    );
+                    let complete = (merged && query_satisfied(&result, qtype, count, opts))
+                        || (count == 0
+                            && (result.has_any() || (opts.ech_only && result.has_ech())));
+                    Ok(native::Progress {
+                        completed: complete.then_some(()),
+                        has_ip: result.has_any(),
+                    })
+                },
+            )?;
+            if finished.is_some() {
+                return Ok(result);
             }
-            // The opaque drivers still have synchronous exchanges. Preserve
-            // their existing A-first latency until their state is pollable.
-            if forms.len() == 2 {
-                for sends in plan_sends.chunks_mut(2) {
-                    sends.reverse();
-                }
-            }
-            let mut count = plan_sends.len();
-            for (server, qtype, id) in plan_sends {
-                self.check_cancelled()?;
-                if Instant::now() >= deadline {
-                    break 'phases;
-                }
-                let query = match dns::query(id, host, qtype) {
-                    Ok(q) => q,
-                    Err(e) => return Err(e),
+            last_err = error;
+        } else {
+            // Unconverted transports retain their existing traversal. The
+            // query-clock driver above will also own them once their I/O can
+            // suspend without losing session or partial-frame state.
+            'phases: for (phase_idx, mut plan_sends) in phases.into_iter().enumerate() {
+                // `sendDNSQuery:type:3` sets `query.fallback`; once set, the next
+                // tick ends the query instead of re-writing — fallback-phase
+                // sends (and a primary plan that *is* the fallback pool) carry
+                // no retry budget.
+                let retries = if phase_idx == 0 && !plan_was_fallback {
+                    2
+                } else {
+                    0
                 };
-                match self.exchange_wire(&server, &query, id, retries, deadline) {
-                    Ok(resp) => {
-                        self.check_cancelled()?;
-                        count = count.saturating_sub(1);
-                        if self.absorb(&mut result, &server, &resp, qtype, opts, host, &key, now)
-                            && query_satisfied(&result, qtype, count, opts)
-                        {
-                            return Ok(result);
+                if self.native_fanout_supported(plan_sends.iter().map(|(server, _, _)| server)) {
+                    // One encoded question per type, shared across upstreams.
+                    // Only a server-specific ECS rewrite needs a separate wire.
+                    let mut wires = HashMap::<u16, Arc<[u8]>>::new();
+                    for (_, qtype, id) in &plan_sends {
+                        if !wires.contains_key(qtype) {
+                            wires.insert(*qtype, Arc::from(dns::query(*id, host, *qtype)?));
                         }
                     }
-                    Err(e) => {
-                        self.check_cancelled()?;
-                        last_err = e;
-                        count = count.saturating_sub(1);
-                        // `fallbackTransportForQuery:` — a UDP socket retries the
-                        // same wire id over TCP; `delay` re-arms the deadline.
-                        // The mDNS socket carries no fallback arm.
-                        if server.kind == Kind::Udp && !server.is_mdns {
-                            deadline = deadline.max(Instant::now() + Duration::from_secs(2));
-                            if Instant::now() < deadline {
-                                if let Ok(resp) = self.exchange_stream_checked(&server, &query, id)
-                                {
-                                    self.check_cancelled()?;
-                                    if self.absorb(
-                                        &mut result,
-                                        &server,
-                                        &resp,
-                                        qtype,
-                                        opts,
-                                        host,
-                                        &key,
-                                        now,
-                                    ) && query_satisfied(&result, qtype, count, opts)
+                    let requests: Vec<_> = plan_sends
+                        .iter()
+                        .map(|(server, qtype, _)| native_compat::Request {
+                            server,
+                            qtype: *qtype,
+                            wire: Arc::clone(&wires[qtype]),
+                        })
+                        .collect();
+                    let (finished, error) = self.exchange_native_compat(
+                        &requests,
+                        retries,
+                        &mut deadline,
+                        |owner, server, qtype, answer, count| {
+                            let response = dns::parse(&answer)?;
+                            let merged = owner.absorb(
+                                &mut result,
+                                server,
+                                &response,
+                                qtype,
+                                opts,
+                                host,
+                                &key,
+                                now,
+                            );
+                            // A final empty response still completes a previously
+                            // merged family (processWithIp:0x1000a46d0).
+                            Ok(((merged && query_satisfied(&result, qtype, count, opts))
+                                || (count == 0
+                                    && (result.has_any() || (opts.ech_only && result.has_ech()))))
+                            .then_some(()))
+                        },
+                    )?;
+                    if finished.is_some() {
+                        return Ok(result);
+                    }
+                    last_err = error;
+                    continue;
+                }
+                // The opaque drivers still have synchronous exchanges. Preserve
+                // their existing A-first latency until their state is pollable.
+                if forms.len() == 2 {
+                    for sends in plan_sends.chunks_mut(2) {
+                        sends.reverse();
+                    }
+                }
+                let mut count = plan_sends.len();
+                for (server, qtype, id) in plan_sends {
+                    self.check_cancelled()?;
+                    if Instant::now() >= deadline {
+                        break 'phases;
+                    }
+                    let query = match dns::query(id, host, qtype) {
+                        Ok(q) => q,
+                        Err(e) => return Err(e),
+                    };
+                    match self.exchange_wire(&server, &query, id, retries, deadline) {
+                        Ok(resp) => {
+                            self.check_cancelled()?;
+                            count = count.saturating_sub(1);
+                            if self.absorb(
+                                &mut result,
+                                &server,
+                                &resp,
+                                qtype,
+                                opts,
+                                host,
+                                &key,
+                                now,
+                            ) && query_satisfied(&result, qtype, count, opts)
+                            {
+                                return Ok(result);
+                            }
+                        }
+                        Err(e) => {
+                            self.check_cancelled()?;
+                            last_err = e;
+                            count = count.saturating_sub(1);
+                            // `fallbackTransportForQuery:` — a UDP socket retries the
+                            // same wire id over TCP; `delay` re-arms the deadline.
+                            // The mDNS socket carries no fallback arm.
+                            if server.kind == Kind::Udp && !server.is_mdns {
+                                deadline = deadline.max(Instant::now() + Duration::from_secs(2));
+                                if Instant::now() < deadline {
+                                    if let Ok(resp) =
+                                        self.exchange_stream_checked(&server, &query, id)
                                     {
-                                        return Ok(result);
+                                        self.check_cancelled()?;
+                                        if self.absorb(
+                                            &mut result,
+                                            &server,
+                                            &resp,
+                                            qtype,
+                                            opts,
+                                            host,
+                                            &key,
+                                            now,
+                                        ) && query_satisfied(&result, qtype, count, opts)
+                                        {
+                                            return Ok(result);
+                                        }
                                     }
                                 }
                             }
@@ -1917,7 +1985,7 @@ impl Resolver {
             .filter(|s| host.is_empty() || !s.is_proxy_over_host(&host, &self.proxy_servers))
             .cloned()
             .collect();
-        self.resolve_wire_plan(packet, servers, false)
+        self.resolve_wire_plan(packet, servers, false, false)
     }
 
     /// `sendDNSQuery:server:`/`sendDNSQuery:servers:` — the named-dispatch
@@ -1964,10 +2032,10 @@ impl Resolver {
             })
             .map(|(s, _)| s.clone())
             .collect();
-        if servers.is_empty() {
+        if servers.is_empty() && mdns {
             return Err("the named dispatch wrote no socket".into());
         }
-        self.resolve_wire_plan(packet, servers, mdns)
+        self.resolve_wire_plan(packet, servers, mdns, true)
     }
 
     /// The `writeTo:`/`read` race both wire entries share: the client id is
@@ -1978,6 +2046,7 @@ impl Resolver {
         packet: &[u8],
         servers: Vec<DnsServer>,
         mdns: bool,
+        named: bool,
     ) -> Result<Vec<u8>, String> {
         let other_id = u16::from_be_bytes([packet[0], packet[1]]);
         self.query_counter = self.query_counter.wrapping_add(2);
@@ -1987,10 +2056,18 @@ impl Resolver {
         let query_id = self.query_counter;
         let mut wire = packet.to_vec();
         wire[..2].copy_from_slice(&query_id.to_be_bytes());
-        let mut deadline = Instant::now() + Duration::from_millis(if mdns { 1500 } else { 2000 });
+        let deadline = Instant::now() + Duration::from_millis(if mdns { 1500 } else { 2000 });
         let mut last_err = String::new();
         self.check_cancelled()?;
-        if self.native_fanout_supported(servers.iter()) {
+        let host = question_host(packet);
+        let fallback_pool = self.upstreams.servers_of(Pool::Fallback);
+        let has_fallback = !fallback_pool.is_empty();
+        let fallback: Vec<_> = fallback_pool
+            .into_iter()
+            .filter(|s| host.is_empty() || !s.is_proxy_over_host(&host, &self.proxy_servers))
+            .cloned()
+            .collect();
+        if self.native_fanout_supported(servers.iter().chain(fallback.iter())) {
             let wire: Arc<[u8]> = wire.into();
             let qtype = dns::parse(packet)?.qtype;
             let requests: Vec<_> = servers
@@ -2001,10 +2078,54 @@ impl Resolver {
                     wire: Arc::clone(&wire),
                 })
                 .collect();
+            let fallback_requests: Vec<_> = fallback
+                .iter()
+                .map(|server| native::Request {
+                    server,
+                    qtype,
+                    wire: Arc::clone(&wire),
+                })
+                .collect();
             let (answer, error) = self.exchange_native(
+                native::Plan {
+                    primary: &requests,
+                    fallback: &fallback_requests,
+                    has_fallback,
+                    initial_fallback: named && requests.is_empty(),
+                    mdns,
+                },
+                |owner, server, _, answer, _| {
+                    owner
+                        .finish_wire_answer(packet, server, answer, other_id)
+                        .map(|answer| native::Progress {
+                            completed: Some(answer),
+                            has_ip: false,
+                        })
+                },
+            )?;
+            if let Some(answer) = answer {
+                return Ok(answer);
+            }
+            last_err = error;
+        } else if self.native_fanout_supported(servers.iter()) {
+            // An opaque fallback transport has not joined the query driver
+            // yet. Keep the existing primary fanout until that adapter can
+            // suspend with its complete session state.
+            let wire: Arc<[u8]> = wire.into();
+            let qtype = dns::parse(packet)?.qtype;
+            let requests: Vec<_> = servers
+                .iter()
+                .map(|server| native_compat::Request {
+                    server,
+                    qtype,
+                    wire: Arc::clone(&wire),
+                })
+                .collect();
+            let mut phase_deadline = deadline;
+            let (answer, error) = self.exchange_native_compat(
                 &requests,
                 2,
-                &mut deadline,
+                &mut phase_deadline,
                 |owner, server, _, answer, _| {
                     owner
                         .finish_wire_answer(packet, server, answer, other_id)
@@ -3972,9 +4093,8 @@ mod tests {
         handle.join().expect("stub");
     }
 
-    /// `sendDNSQuery:type:`'s tail — a query that wrote nothing `clear`s
-    /// its answer buffers and completes, so a resolver with zero upstreams
-    /// answers empty rather than erroring.
+    /// clear: drops encoded queries, not callbacks. With no upstream the
+    /// query clock reaches a nil completion, represented by an empty result.
     #[test]
     fn having_no_upstream_at_all_completes_empty() {
         let mut r = Resolver::new(Upstreams::new());

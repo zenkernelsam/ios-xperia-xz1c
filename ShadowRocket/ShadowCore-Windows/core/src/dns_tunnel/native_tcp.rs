@@ -86,6 +86,10 @@ impl TcpChannel {
         self.connecting || !self.writes.is_empty()
     }
 
+    pub(super) fn is_connecting(&self) -> bool {
+        self.connecting
+    }
+
     pub(super) fn queue(&mut self, wire: Arc<[u8]>) -> io::Result<()> {
         if wire.len() > u16::MAX as usize {
             return Err(io::Error::new(

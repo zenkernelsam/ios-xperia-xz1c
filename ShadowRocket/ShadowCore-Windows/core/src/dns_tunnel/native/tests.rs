@@ -302,10 +302,10 @@ fn timeout_retains_tcp_partial_frame_and_discards_its_late_id() {
     let old = framed(&reply(&first, &[93, 184, 216, 7]));
     peer.write_all(&old[..1]).unwrap();
     assert!(
-        done.recv_timeout(crate::testscale::dur_secs(1))
+        done.recv_timeout(crate::testscale::dur_secs(3))
             .unwrap()
             .is_err(),
-        "partial prefix escaped the deadline"
+        "partial prefix escaped the query deadline"
     );
     let second = frame(&mut peer);
     assert_ne!(&first[..2], &second[..2]);
@@ -462,4 +462,96 @@ fn mdns_accepts_a_questionless_answer_only_for_the_asked_name() {
         correct.unwrap().unwrap().ip4,
         Some(Ipv4Addr::new(93, 184, 216, 8))
     );
+}
+
+#[test]
+fn a_partial_address_finishes_at_the_query_tick_without_retry_or_tcp() {
+    let peer = udp();
+    let listener = TcpListener::bind(peer.local_addr().unwrap()).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut resolver = resolver(vec![DnsServer::udp(peer.local_addr().unwrap())]);
+    resolver.ipv6_enabled = true;
+    let (done, worker) = lookup(
+        resolver,
+        "partial-clock.test",
+        ResolveOptions {
+            prefer_ipv6: true,
+            ..Default::default()
+        },
+    );
+    let (aaaa, from) = receive(&peer);
+    let (a, _) = receive(&peer);
+    assert_eq!([question_type(&aaaa), question_type(&a)], [28, 1]);
+    peer.send_to(&reply(&a, &[93, 184, 216, 7]), from).unwrap();
+    let completed = done.recv_timeout(crate::testscale::dur_secs(3));
+    let unexpected_tcp = listener.accept().is_ok();
+    let _resolver = worker.join().unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let repeated = peer.recv_from(&mut [0u8; 2048]).is_ok();
+    assert_eq!(
+        completed.unwrap().unwrap().ip4,
+        Some(Ipv4Addr::new(93, 184, 216, 7))
+    );
+    assert!(
+        !repeated,
+        "a query with a partial address was retransmitted"
+    );
+    assert!(
+        !unexpected_tcp,
+        "a silent family was promoted to TCP without TC"
+    );
+}
+
+#[test]
+fn fallback_pool_joins_without_retiring_primary_host_or_packet_queries() {
+    for raw in [false, true] {
+        let primary = udp();
+        let fallback = udp();
+        let mut upstreams = Upstreams::new();
+        upstreams.push(Pool::System, DnsServer::udp(primary.local_addr().unwrap()));
+        upstreams.push(
+            Pool::Fallback,
+            DnsServer::udp(fallback.local_addr().unwrap()),
+        );
+        let mut resolver = Resolver::new(upstreams);
+        let (done_tx, done) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let result = if raw {
+                let query = dns::query_a(0x7171, "join-clock.test").unwrap();
+                resolver
+                    .resolve_wire_named(&query, &["system".into()], None)
+                    .and_then(|wire| dns::parse(&wire))
+                    .map(|answer| answer.addresses().first().copied())
+            } else {
+                resolver
+                    .resolve_named("join-clock.test", &["system"], &a_only(), 0)
+                    .map(|answer| answer.ip4)
+            };
+            done_tx.send(result).unwrap();
+            resolver
+        });
+        let (first, primary_from) = receive(&primary);
+        let (repeated, _) = receive(&primary);
+        assert_eq!(first, repeated, "the retry changed its question or ID");
+        let (fallback_query, fallback_from) = receive(&fallback);
+        assert_eq!(
+            first, fallback_query,
+            "the fallback pool got a different logical query"
+        );
+        // The primary can still win after the fallback pool joined. Hold
+        // the fallback answer until this completion has been observed.
+        primary
+            .send_to(&reply(&first, &[93, 184, 216, 7]), primary_from)
+            .unwrap();
+        let early = done.recv_timeout(crate::testscale::dur_secs(1));
+        fallback
+            .send_to(&reply(&fallback_query, &[93, 184, 216, 8]), fallback_from)
+            .unwrap();
+        let _resolver = worker.join().unwrap();
+        assert_eq!(
+            early.unwrap().unwrap(),
+            Some(Ipv4Addr::new(93, 184, 216, 7)),
+            "fallback dispatch retired the still-pending primary (raw={raw})"
+        );
+    }
 }
