@@ -2,13 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
-### Current candidate — shared DNS cache (3d0c713b, validation pending)
+### Current source — shared DNS cache (3d0c713b, full regression passed)
 
 - Local black-box baseline on cc7e7436: cached control30.87ms; while an unrelated DNS query waits for the fixture, the cache hit times out at500ms. Exactly one wire query for the fast domain, so this is cache access blocked by transport ownership. All endpoints local and flows cleaned. `dns-cache-block-before/result.json`, probe exit1.
 - PacketTunnel lookup0x1000dfce4 dispatches asynchronously; resolve0x1000e0fbc invokes a cached completion before deciding to refresh. Current change shares one result map under a short RwLock, with transport state under its existing mutex. Cached hits use no transport lock or copied map/config.
 - SharedResolver now serves dial and all inbound consult paths. Live preference is atomic; lookup samples clock and default options again after waiting for transport ownership, preserving timestamp/family semantics. Standalone resolver and UDP callers retain their APIs through an accessor.
 - Fresh-only bypass preserves force-renew, HTTPS/ECH, address presence, expiry, reverse/local-name precedence. Cache misses/upstream fan-out and stale/background refresh still serialize; those gaps remain open.
-- Source 3d0c713b108335b7831cb9c0eb4c9ee3ecaf8ac02438c2d967dc9b6f9848aad1. First type-check failed only on one old test's direct map index, corrected. Latest check --tests exit0,18.14s (`check-dns-cache-tests-v2.log`). Three regressions added for unblocked fresh cache, cache gates, and queued time/preference. Release test build running (`build-dns-cache-tests.log`); no runtime success claim yet.
+- Source 3d0c713b108335b7831cb9c0eb4c9ee3ecaf8ac02438c2d967dc9b6f9848aad1. First type-check failed only on one old test's direct map index, corrected. Latest check --tests exit0,18.14s (`check-dns-cache-tests-v2.log`). Three regressions added for unblocked fresh cache, cache gates, and queued time/preference. Release test build exit0,5m45s; shared-cache regressions3/0 exit0; full release1660/0/194 exit0,14threads,62.56s,source stable (`full-native-dns-cache-14.log/json`). Production build running; local after-probe pending, no process-level fix claim yet.
 
 ### Current verified checkpoint — 25feb49e (memory improved; parity/performance remain OPEN)
 

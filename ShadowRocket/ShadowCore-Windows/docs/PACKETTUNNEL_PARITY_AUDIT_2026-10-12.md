@@ -2,7 +2,7 @@
 
 日期：2026-10-12。状态：审计与改进进行中；**未通过完整复刻或原版性能等价验收**。
 
-当前 DNS 缓存候选 `3d0c713b` 正在验证：把短缓存访问与持锁网络 I/O 分离。修复前实际本机探针显示，另一条 DNS 查询等待期间，原本约 31 ms 的缓存命中超过 500 ms 超时；类型检查已通过，运行回归尚未完成。下方已验证内存与性能数据仍属于 `25feb49e`。
+当前 DNS 缓存候选 `3d0c713b` 正在验证：把短缓存访问与持锁网络 I/O 分离。修复前实际本机探针显示，另一条 DNS 查询等待期间，原本约 31 ms 的缓存命中超过 500 ms 超时；类型检查和完整回归 1660/0/194、exit 0 已通过，生产版及实际进程复测待完成。下方 SS 内存与性能数据仍属于 `25feb49e`。
 
 前一已验证源码 `25feb49e` 延后 Windows 原生 SS 首次 wire 缓冲分配：先用不消费数据的就绪检查等待输入，再预留大块接收空间；已分配后的稳态仍直接 recv。初始 WouldBlock、超时、EOF 与首字节保留回归通过，完整回归 1657/0/194、exit 0；生产版构建通过；64 / 256 条初始空闲 SS 连接的私有内存分别降低约 20% / 23%，但相较最初 Windows 基线的并发下载仍有回退。
 
@@ -45,7 +45,9 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 
 ## 测试结果
 
-最新 source `25feb49e`：**1657 通过、0 失败、194 忽略，exit 0**，14 测试线程、62.19 秒，BelowNormal、affinity 不超过 `0x3FFF`，运行前后指纹一致。新增初始缓冲分配回归与原生补充数据回归 2/0、exit 0。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-lazy-wire-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-lazy-wire-14.json)。
+最新 source `3d0c713b`：**1660 通过、0 失败、194 忽略，exit 0**，14 线程、62.56 秒、BelowNormal、affinity 不超过 `0x3FFF`，前后指纹一致。三个共享缓存回归覆盖独立读取、原有缓存规则以及排队后的时钟和默认偏好。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-cache-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-cache-14.json)。
+
+前一 source `25feb49e`：**1657 通过、0 失败、194 忽略，exit 0**，14 测试线程、62.19 秒，BelowNormal、affinity 不超过 `0x3FFF`，运行前后指纹一致。新增初始缓冲分配回归与原生补充数据回归 2/0、exit 0。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-lazy-wire-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-lazy-wire-14.json)。
 
 前一 source `4d1f14d2`：**1656 通过、0 失败、194 忽略，exit 0**，14 测试线程、62.52 秒、BelowNormal、affinity 不超过 `0x3FFF`；运行前后源码指纹一致。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-readiness-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-readiness-14.json)。定向 I/O 15/0、exit 0，包括新增的就绪通知不吞载荷且不隐藏 FIN；既有超时后继续读、取消竞态和配额驱逐回归保留。
 
