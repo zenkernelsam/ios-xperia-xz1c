@@ -2,6 +2,11 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Next DNS fidelity work — retry clock baseline reproduced (source remains8b187d4b)
+
+- `dns-retry-clock-before-v1/result.json`,a992464c productionexe: one local silent UDP server,no fallback pool,no TC ever sent. UDP writes0/1.51086s withsameID; unsolicited TCP query2.00104s; clientclosed4.03547s. Baselineexit1 against original query-clock contract. No retry-clock implementation change has started; native fanout checkpoint remains fully verified in its stated scope.
+- Original normal clock:initial2s,then+1.5s;ticks1/3 retry,tick2 fallback pool,tick4finish;hasAny ends at the next tick. Base canFallbackTransport returns0. Additional anchors show aData/aaaaData increment count per write, and clear only drops encoded query buffers, not callbacks. These details must be re-derived alongside the shared scheduler, rather than copying the old synchronous-fold comments.
+
 ### Verified native DNS checkpoint — 8b187d4b (overall goal WORKING)
 
 - Full release1677/0/194,exit0; production11.33MiB/SHAa992464c; six independent UDP/TCP/TCP+UDP process cases, cache-HOL, proxy bootstrap and real-expiry refresh all pass. Details/evidence immediately below and in docs/PACKETTUNNEL_PARITY_AUDIT_2026-10-12.md.

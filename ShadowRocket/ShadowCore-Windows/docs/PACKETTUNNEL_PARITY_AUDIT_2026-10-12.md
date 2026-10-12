@@ -99,6 +99,8 @@ DNS debug **155/0/7，exit0**；控制通道 **12/0，exit0**。新回归包括 
 
 ## 普通缓存先完成，后台刷新
 
+后续时间线调查已取得独立基线：[静默 UDP 的默认重试](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-retry-clock-before-v1/result.json)，当前源码仍为8b187d4b。没有任何TC回复、没有备用DNS池时，实际UDP在0/1.51s发出，2.00s转TCP，4.04s关闭；与原版的查询编号定时点不符，baseline exit1。原版正常无备用池轨迹应在0/2/5s发送，6.5s到第四次定时点结束，另有部分结果和套接字错误分支。该修复尚未实现，不影响前述已验证的并发发送范围，但说明完整DNS等价仍未达成。
+
 原版 `resolve:options:callbackQueue:block:`（`0x1000e0fbc`）先完成可用缓存回调，再决定刷新。`resolveECH:options:callbackQueue:block:`（`0x1000e0334`）则只接受新鲜且非空的 ECH 缓存，允许该缓存没有 IP；不能把普通地址缓存的提前完成套用到 ECH-only。网络响应的 IP/ECH 完成矩阵保持原版 `0x1000a46d0` 行为。
 
 实际进程使用本机 DNS/SOCKS 假服务，DNS TTL=1 被内核按规则钳为60，真正等待62秒使缓存过期，再扣住刷新回复：
