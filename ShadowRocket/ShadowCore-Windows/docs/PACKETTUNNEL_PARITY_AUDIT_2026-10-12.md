@@ -2,7 +2,7 @@
 
 日期：2026-10-12。状态：审计与改进进行中；**未通过完整复刻或原版性能等价验收**。
 
-当前待验证候选 `25feb49e` 延后 Windows 原生 SS 首次 wire 缓冲分配：先用不消费数据的就绪检查等待输入，再预留大块接收空间；已分配后的稳态仍直接 recv。新增初始 WouldBlock、超时、EOF 与首字节保留回归，测试编译中，尚无该候选的通过或内存收益结论。
+当前源码 `25feb49e` 延后 Windows 原生 SS 首次 wire 缓冲分配：先用不消费数据的就绪检查等待输入，再预留大块接收空间；已分配后的稳态仍直接 recv。初始 WouldBlock、超时、EOF 与首字节保留回归通过，完整回归 1657/0/194、exit 0；生产版正在构建，实际内存与吞吐测量待完成。
 
 最近完成完整回归和性能测量的 Rust 源码为 `4d1f14d2`：Windows 改为零字节 OVERLAPPED 就绪通知，再直接 recv，避免空闲时预先提交大块载荷缓冲，并让已有数据的快路径只调用 recv。完整回归 1656/0/194、exit 0；生产构建 exit 0，64 条空闲 SS 连接相较前一 OVERLAPPED 版驻留内存降低约 19%。最初 Windows 基线下的并发下载回退仍未解决；下方按版本和基线分别记录。
 
@@ -43,7 +43,9 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 
 ## 测试结果
 
-最新 source `4d1f14d2`：**1656 通过、0 失败、194 忽略，exit 0**，14 测试线程、62.52 秒、BelowNormal、affinity 不超过 `0x3FFF`；运行前后源码指纹一致。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-readiness-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-readiness-14.json)。定向 I/O 15/0、exit 0，包括新增的就绪通知不吞载荷且不隐藏 FIN；既有超时后继续读、取消竞态和配额驱逐回归保留。
+最新 source `25feb49e`：**1657 通过、0 失败、194 忽略，exit 0**，14 测试线程、62.19 秒，BelowNormal、affinity 不超过 `0x3FFF`，运行前后指纹一致。新增初始缓冲分配回归与原生补充数据回归 2/0、exit 0。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-lazy-wire-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-lazy-wire-14.json)。
+
+前一 source `4d1f14d2`：**1656 通过、0 失败、194 忽略，exit 0**，14 测试线程、62.52 秒、BelowNormal、affinity 不超过 `0x3FFF`；运行前后源码指纹一致。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-readiness-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-readiness-14.json)。定向 I/O 15/0、exit 0，包括新增的就绪通知不吞载荷且不隐藏 FIN；既有超时后继续读、取消竞态和配额驱逐回归保留。
 
 已验证 source `7ffbe102` 的完整 release 并发回归：**1655 通过、0 失败、194 忽略，exit 0**，14 测试线程、63.17 秒，affinity 上限 `0x3FFF`、BelowNormal、test scale 4。[原始日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-overlapped-14.log)、[执行身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-overlapped-14.json)。定向 I/O 14/0、SS 36/0/10、配额驱逐 2/0，均 exit 0。新增回归覆盖超时后不偷走下次数据、共享超时与取消、提交前取消竞态、首请求等待中的配额驱逐。生产 release 构建 exit 0，耗时 4 分 18 秒；该版的下载与空闲资源测量见下方。
 
@@ -59,7 +61,7 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 
 ## 当前性能结果：仍有下载回退
 
-以下是审计最初 Windows exe 对照最新 source `4d1f14d2`，**不是 PacketTunnel 实机对比**。同一本机 sing-box SS 节点和源站、Go bulk 客户端；每单元一次预热加交替七轮，每轮总计 128 MiB，验证完整长度、SHA-256、源站确认和 EOF。
+以下是审计最初 Windows exe 对照已测 source `4d1f14d2`，**不是 PacketTunnel 实机对比**。同一本机 sing-box SS 节点和源站、Go bulk 客户端；每单元一次预热加交替七轮，每轮总计 128 MiB，验证完整长度、SHA-256、源站确认和 EOF。
 
 **112/112 计时 bulk 样本完整**；仅旧版 AES/ChaCha 两项 2 秒保活超时，runner exit 1。最新保活中位数分别 0.53 / 0.51 ms。Go 客户端复用缓冲，吞吐窗口排除进程启动及摘要准备；engine CPU 窗口包含启动/清理，客户端 CPU 不计入 engine。CPU 时间量化问题由同时保留的 cycles 补充；I/O counters 不等于精确网络 syscall 数或传输字节数。
 

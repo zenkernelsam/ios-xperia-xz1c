@@ -1,221 +1,65 @@
+diff --git a/ShadowRocket/ShadowCore-Windows/README.md b/ShadowRocket/ShadowCore-Windows/README.md
+index 186ab5b6d3b19c29bc804fc9a3414f2b220f6045..20adfe75f36b9824c3d2c1af691d2e27721a0927 100644
+--- a/ShadowRocket/ShadowCore-Windows/README.md
++++ b/ShadowRocket/ShadowCore-Windows/README.md
+@@ -14,7 +14,7 @@ Devin 从 `START_DEVIN.md` 开始，依次阅读 `AGENTS.md`、`DEVIN_HANDOVER.m
+ & './core/scripts/gate70.ps1' build --release --bin shadowcore
+ ```
+ 
+-产物：`core/target/x86_64-pc-windows-gnullvm/release/shadowcore.exe`。检查日志的真实 `GATE_EXIT`。2026-10-12 14 线程完整回归为 1656 通过、0 失败、194 忽略（source `4d1f14d2`，exit 0）；Windows 可取消的零字节就绪等待已接入，64 条空闲 SS 连接相较前一 OVERLAPPED 版驻留内存减少约 19%，最初 Windows 基线下的下载回退仍未解决。原始日志、历史失败及前一版的性能回退仍见审计报告。测试通过不等于 PacketTunnel 功能或性能等价。
++产物：`core/target/x86_64-pc-windows-gnullvm/release/shadowcore.exe`。检查日志的真实 `GATE_EXIT`。2026-10-12 14 线程完整回归为 1657 通过、0 失败、194 忽略（source `25feb49e`，exit 0）；新增延迟分配初始 SS 缓冲。前一已测版本 `4d1f14d2` 的 64 条空闲 SS 连接相较 OVERLAPPED 版驻留内存减少约 19%；新缓冲优化的资源测量待完成，最初 Windows 基线下的下载回退仍未解决。原始日志、历史失败及前一版的性能回退仍见审计报告。测试通过不等于 PacketTunnel 功能或性能等价。
+ 
+ 工具/缓存在 `.tools`，编译产物在 `core/target`，测试日志在 `core/artifacts`。
+ 当前会话每 5 分钟保存 Windows 本地检查点，并检查本项目范围的工作目录；其他项目已有改动保留。此定时任务只执行本地 commit，Devin 不并行改 Git 状态。
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-index 5b4287d9a78ce561a09daf1a4368f3832cfa29f4..9e567408791b13341dd44e7379d1d548b975a473 100644
+index 9e567408791b13341dd44e7379d1d548b975a473..a1575c63c1d8309b8e44a019a3eb0322a9eb96e0 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-@@ -2,6 +2,13 @@
+@@ -2,12 +2,12 @@
  
  ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
  
-+### Current candidate — lazy initial wire allocation (validation pending)
-+
-+- Source 25feb49ed156382e2ccc3f937c45b47f43f1623b66875d4dd54c102d3fc0e8c4. Windows native SS first waits for readable input/EOF through the existing cancellable driver and a one-byte non-consuming peek before reserving wire capacity. No large payload allocation for an unstarted idle read; subsequent refills retain direct recv into spare capacity. The read-side mutex preserves ownership between readiness and receive.
-+- PacketTunnel reference: doReadData 0x10021c1cc checks current availability and resumes its read source before growing a request buffer. Its small prebuffer starts at4096; this does not support eager64KiB payload allocation with no input.
-+- Added regression for initial WouldBlock/timeout/empty EOF with no wire allocation, and preservation of the first salt byte once data arrives. Shared Windows wait logic now handles receive and peek; Unix waiting behavior is retained.
-+- Test executable build running (`build-lazy-wire-tests.log`); no test/performance claim for this candidate yet. The full1656/0/194 and measured memory/throughput results below still belong to4d1f14d2. Five cross-target build results belong to088f0680.
-+
+-### Current candidate — lazy initial wire allocation (validation pending)
++### Current source — 25feb49e (full regression passed; measurements pending)
+ 
+ - Source 25feb49ed156382e2ccc3f937c45b47f43f1623b66875d4dd54c102d3fc0e8c4. Windows native SS first waits for readable input/EOF through the existing cancellable driver and a one-byte non-consuming peek before reserving wire capacity. No large payload allocation for an unstarted idle read; subsequent refills retain direct recv into spare capacity. The read-side mutex preserves ownership between readiness and receive.
+ - PacketTunnel reference: doReadData 0x10021c1cc checks current availability and resumes its read source before growing a request buffer. Its small prebuffer starts at4096; this does not support eager64KiB payload allocation with no input.
+ - Added regression for initial WouldBlock/timeout/empty EOF with no wire allocation, and preservation of the first salt byte once data arrives. Shared Windows wait logic now handles receive and peek; Unix waiting behavior is retained.
+-- Test executable build running (`build-lazy-wire-tests.log`); no test/performance claim for this candidate yet. The full1656/0/194 and measured memory/throughput results below still belong to4d1f14d2. Five cross-target build results belong to088f0680.
++- Test build exit0,6m20s (`build-lazy-wire-tests.log`). Native SS allocation/refill tests2/0 exit0. Complete regression1657/0/194 exit0,14threads,62.19s,source stable (`full-native-lazy-wire-14.log/json`). Production build running (`build-lazy-wire.log`); memory/throughput not yet measured for this source. Prior measurements belong to4d1f14d2; five cross-target build results belong to088f0680.
+ 
  ### Build-script checkpoint — source 088f0680 (validated builds; goal WORKING)
  
- - Only core/scripts/cross.sh and windows-env.sh differ from measured Rust source 4d1f14d2. Correct project root/native paths; keep Cargo output, temp and Zig caches local; remove inherited Windows encoded flags before cross compilation; align Bash +crt-static flags with PowerShell.
-diff --git a/ShadowRocket/ShadowCore-Windows/core/src/backend/ss.rs b/ShadowRocket/ShadowCore-Windows/core/src/backend/ss.rs
-index aae4b60d43dacb4bf8e4f3584c311cb8bb50e185..1238f7dbfb1f4d96f62c1c2b0d8bcedd180d9256 100644
---- a/ShadowRocket/ShadowCore-Windows/core/src/backend/ss.rs
-+++ b/ShadowRocket/ShadowCore-Windows/core/src/backend/ss.rs
-@@ -1327,6 +1327,13 @@ fn fill_tcp(r: &mut ReadSide, tcp: &TcpStreamBox, may_wait: bool) -> io::Result<
-     // Everything before wire_off has been consumed. An awaited payload is
-     // represented by its length, not a pointer into that consumed prefix.
-     compact(r);
-+    #[cfg(windows)]
-+    if r.wire.capacity() == 0 && !tcp.wait_for_input(may_wait)? {
-+        // Match the reference's readiness-before-growth ordering. An idle
-+        // first read, timeout or empty EOF needs no 64 KiB payload allocation.
-+        // Once allocated, steady-state receives still go straight into wire.
-+        return Ok(0);
-+    }
-     let start = r.wire.len();
-     // Reuse the existing allocation and its initialized partial record. A
-     // small record never forces an extra full chunk on top of that prefix.
-@@ -2478,6 +2485,55 @@ mod tests {
-         );
-     }
- 
-+    #[cfg(windows)]
-+    #[test]
-+    fn ss_native_initial_wait_does_not_allocate_a_wire_buffer() {
-+        let (client, mut peer) = connected_pair();
-+        let stream = test_stream(&[9u8; 32], &[5u8; 32], client);
-+        stream
-+            .set_read_timeout(Some(crate::testscale::dur_ms(20)))
-+            .unwrap();
-+        let mut state = stream.r.lock().unwrap();
-+        assert_eq!(state.wire.capacity(), 0);
-+        assert_eq!(
-+            fill_tcp(&mut state, &stream.tcp, false).unwrap_err().kind(),
-+            io::ErrorKind::WouldBlock
-+        );
-+        assert_eq!(state.wire.capacity(), 0, "idle poll must not allocate wire");
-+        assert_eq!(
-+            fill_tcp(&mut state, &stream.tcp, true).unwrap_err().kind(),
-+            io::ErrorKind::TimedOut
-+        );
-+        assert_eq!(
-+            state.wire.capacity(),
-+            0,
-+            "timed-out wait must not allocate wire"
-+        );
-+
-+        stream
-+            .tcp
-+            .set_read_timeout(Some(crate::testscale::dur_secs(2)))
-+            .unwrap();
-+        let wire = reply_records(&[9u8; 32], &[b"first reply"], false);
-+        peer.write_all(&wire).unwrap();
-+        peer.shutdown(Shutdown::Write).unwrap();
-+        while state.wire.len() < wire.len() {
-+            assert!(fill_tcp(&mut state, &stream.tcp, true).unwrap() > 0);
-+        }
-+        assert_eq!(state.wire, wire, "peek must preserve the leading salt byte");
-+        assert_eq!(fill_tcp(&mut state, &stream.tcp, true).unwrap(), 0);
-+
-+        let (client, peer) = connected_pair();
-+        let empty = test_stream(&[9u8; 32], &[5u8; 32], client);
-+        empty
-+            .set_read_timeout(Some(crate::testscale::dur_secs(2)))
-+            .unwrap();
-+        peer.shutdown(Shutdown::Write).unwrap();
-+        let mut state = empty.r.lock().unwrap();
-+        assert_eq!(fill_tcp(&mut state, &empty.tcp, true).unwrap(), 0);
-+        assert_eq!(state.wire.capacity(), 0, "empty EOF must not allocate wire");
-+    }
-+
-     #[test]
-     fn ss_native_refill_keeps_only_received_bytes_and_preserves_a_partial_record() {
-         let (client, mut peer) = connected_pair();
-diff --git a/ShadowRocket/ShadowCore-Windows/core/src/io_util.rs b/ShadowRocket/ShadowCore-Windows/core/src/io_util.rs
-index 37adae5bbdea9cc9b95c8c14ab84f93e8c561222..cd09d2627e3cdaac5de951d5556babcf24015eb1 100644
---- a/ShadowRocket/ShadowCore-Windows/core/src/io_util.rs
-+++ b/ShadowRocket/ShadowCore-Windows/core/src/io_util.rs
-@@ -219,54 +219,66 @@ impl TcpStreamBox {
-         buf: &mut [std::mem::MaybeUninit<u8>],
-         may_wait: bool,
-     ) -> io::Result<usize> {
--        #[cfg(windows)]
--        {
-+        if buf.is_empty() {
-             self.check()?;
--            if buf.is_empty() {
--                return Ok(0);
--            }
--            let socket = poller::socket(self.socket());
--            // Already-available data needs only recv: no event reset, posted
--            // request or completion query on this hot path.
--            match poller::recv_tcp_uninit(socket, buf) {
--                Err(error)
--                    if error.kind() == io::ErrorKind::WouldBlock && may_wait && !self.raw.get() => {
--                }
--                result => return result,
--            }
--            let timeout_ms = self.s.timeout_ms.load(std::sync::atomic::Ordering::Acquire);
--            let deadline = (timeout_ms != 0)
--                .then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms));
--            if self.receive_event.get().is_none() {
--                let event = windows_recv::event()?;
--                // A facade is !Sync and has at most one borrowed receive.
--                let _ = self.receive_event.set(event);
--            }
--            loop {
--                windows_recv::wait_readable(
--                    self.socket(),
--                    self.receive_event.get().expect("receive event initialized"),
--                    deadline,
--                    &self.s.cancelled,
--                )?;
--                self.check()?;
--                match poller::recv_tcp_uninit(socket, buf) {
--                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
--                        // Another reader may consume readiness first. Re-arm
--                        // without treating a zero-byte notification as EOF or
--                        // giving this read a fresh timeout on every wakeup.
--                        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
--                            return Err(io::ErrorKind::TimedOut.into());
--                        }
-+            return Ok(0);
-+        }
-+        let socket = poller::socket(self.socket());
-+        self.read_with(may_wait, || poller::recv_tcp_uninit(socket, buf))
-+    }
-+
-+    /// Wait before allocating an initial payload buffer. Peek consumes no
-+    /// bytes; false is EOF. The caller must own the read direction between
-+    /// this check and its receive, as the SS read-side lock does.
-+    #[cfg(windows)]
-+    pub(crate) fn wait_for_input(&self, may_wait: bool) -> io::Result<bool> {
-+        let mut byte = [0u8; 1];
-+        self.read_with(may_wait, || self.socket().peek(&mut byte))
-+            .map(|n| n != 0)
-+    }
-+
-+    #[cfg(windows)]
-+    fn read_with(
-+        &self,
-+        may_wait: bool,
-+        mut receive: impl FnMut() -> io::Result<usize>,
-+    ) -> io::Result<usize> {
-+        self.check()?;
-+        // Already-available data needs only recv: no event reset, posted
-+        // request or completion query on this hot path.
-+        match receive() {
-+            Err(error)
-+                if error.kind() == io::ErrorKind::WouldBlock && may_wait && !self.raw.get() => {}
-+            result => return result,
-+        }
-+        let timeout_ms = self.s.timeout_ms.load(std::sync::atomic::Ordering::Acquire);
-+        let deadline = (timeout_ms != 0)
-+            .then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms));
-+        if self.receive_event.get().is_none() {
-+            let event = windows_recv::event()?;
-+            // A facade is !Sync and has at most one borrowed receive.
-+            let _ = self.receive_event.set(event);
-+        }
-+        loop {
-+            windows_recv::wait_readable(
-+                self.socket(),
-+                self.receive_event.get().expect("receive event initialized"),
-+                deadline,
-+                &self.s.cancelled,
-+            )?;
-+            self.check()?;
-+            match receive() {
-+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-+                    // Another reader may consume readiness first. Re-arm
-+                    // without treating a zero-byte notification as EOF or
-+                    // giving this read a fresh timeout on every wakeup.
-+                    if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
-+                        return Err(io::ErrorKind::TimedOut.into());
-                     }
--                    result => return result,
-                 }
-+                result => return result,
-             }
-         }
--        #[cfg(unix)]
--        self.read_with(may_wait, || {
--            poller::recv_tcp_uninit(poller::socket(self.socket()), buf)
--        })
-     }
- 
-     #[cfg(unix)]
 diff --git a/ShadowRocket/ShadowCore-Windows/docs/PACKETTUNNEL_PARITY_AUDIT_2026-10-12.md b/ShadowRocket/ShadowCore-Windows/docs/PACKETTUNNEL_PARITY_AUDIT_2026-10-12.md
-index 6f17a33f6b12d926c9a1fae5a7e1d38ee03c1ca2..e2baae1109fd1d0b2f3e4b0395090b07cb447ca5 100644
+index e2baae1109fd1d0b2f3e4b0395090b07cb447ca5..e1682ada78fb3b40f9c6626727a42d8f88d4a143 100644
 --- a/ShadowRocket/ShadowCore-Windows/docs/PACKETTUNNEL_PARITY_AUDIT_2026-10-12.md
 +++ b/ShadowRocket/ShadowCore-Windows/docs/PACKETTUNNEL_PARITY_AUDIT_2026-10-12.md
-@@ -2,7 +2,9 @@
+@@ -2,7 +2,7 @@
  
  日期：2026-10-12。状态：审计与改进进行中；**未通过完整复刻或原版性能等价验收**。
  
--最新源码为 `4d1f14d2`：Windows 改为零字节 OVERLAPPED 就绪通知，再直接 recv，避免空闲时预先提交大块载荷缓冲，并让已有数据的快路径只调用 recv。完整回归 1656/0/194、exit 0；生产构建 exit 0，64 条空闲 SS 连接相较前一 OVERLAPPED 版驻留内存降低约 19%。最初 Windows 基线下的并发下载回退仍未解决；下方按版本和基线分别记录。
-+当前待验证候选 `25feb49e` 延后 Windows 原生 SS 首次 wire 缓冲分配：先用不消费数据的就绪检查等待输入，再预留大块接收空间；已分配后的稳态仍直接 recv。新增初始 WouldBlock、超时、EOF 与首字节保留回归，测试编译中，尚无该候选的通过或内存收益结论。
-+
-+最近完成完整回归和性能测量的 Rust 源码为 `4d1f14d2`：Windows 改为零字节 OVERLAPPED 就绪通知，再直接 recv，避免空闲时预先提交大块载荷缓冲，并让已有数据的快路径只调用 recv。完整回归 1656/0/194、exit 0；生产构建 exit 0，64 条空闲 SS 连接相较前一 OVERLAPPED 版驻留内存降低约 19%。最初 Windows 基线下的并发下载回退仍未解决；下方按版本和基线分别记录。
+-当前待验证候选 `25feb49e` 延后 Windows 原生 SS 首次 wire 缓冲分配：先用不消费数据的就绪检查等待输入，再预留大块接收空间；已分配后的稳态仍直接 recv。新增初始 WouldBlock、超时、EOF 与首字节保留回归，测试编译中，尚无该候选的通过或内存收益结论。
++当前源码 `25feb49e` 延后 Windows 原生 SS 首次 wire 缓冲分配：先用不消费数据的就绪检查等待输入，再预留大块接收空间；已分配后的稳态仍直接 recv。初始 WouldBlock、超时、EOF 与首字节保留回归通过，完整回归 1657/0/194、exit 0；生产版正在构建，实际内存与吞吐测量待完成。
  
- ## 判断
+ 最近完成完整回归和性能测量的 Rust 源码为 `4d1f14d2`：Windows 改为零字节 OVERLAPPED 就绪通知，再直接 recv，避免空闲时预先提交大块载荷缓冲，并让已有数据的快路径只调用 recv。完整回归 1656/0/194、exit 0；生产构建 exit 0，64 条空闲 SS 连接相较前一 OVERLAPPED 版驻留内存降低约 19%。最初 Windows 基线下的并发下载回退仍未解决；下方按版本和基线分别记录。
+ 
+@@ -43,7 +43,9 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
+ 
+ ## 测试结果
+ 
+-最新 source `4d1f14d2`：**1656 通过、0 失败、194 忽略，exit 0**，14 测试线程、62.52 秒、BelowNormal、affinity 不超过 `0x3FFF`；运行前后源码指纹一致。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-readiness-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-readiness-14.json)。定向 I/O 15/0、exit 0，包括新增的就绪通知不吞载荷且不隐藏 FIN；既有超时后继续读、取消竞态和配额驱逐回归保留。
++最新 source `25feb49e`：**1657 通过、0 失败、194 忽略，exit 0**，14 测试线程、62.19 秒，BelowNormal、affinity 不超过 `0x3FFF`，运行前后指纹一致。新增初始缓冲分配回归与原生补充数据回归 2/0、exit 0。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-lazy-wire-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-lazy-wire-14.json)。
++
++前一 source `4d1f14d2`：**1656 通过、0 失败、194 忽略，exit 0**，14 测试线程、62.52 秒、BelowNormal、affinity 不超过 `0x3FFF`；运行前后源码指纹一致。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-readiness-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-readiness-14.json)。定向 I/O 15/0、exit 0，包括新增的就绪通知不吞载荷且不隐藏 FIN；既有超时后继续读、取消竞态和配额驱逐回归保留。
+ 
+ 已验证 source `7ffbe102` 的完整 release 并发回归：**1655 通过、0 失败、194 忽略，exit 0**，14 测试线程、63.17 秒，affinity 上限 `0x3FFF`、BelowNormal、test scale 4。[原始日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-overlapped-14.log)、[执行身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-overlapped-14.json)。定向 I/O 14/0、SS 36/0/10、配额驱逐 2/0，均 exit 0。新增回归覆盖超时后不偷走下次数据、共享超时与取消、提交前取消竞态、首请求等待中的配额驱逐。生产 release 构建 exit 0，耗时 4 分 18 秒；该版的下载与空闲资源测量见下方。
+ 
+@@ -59,7 +61,7 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
+ 
+ ## 当前性能结果：仍有下载回退
+ 
+-以下是审计最初 Windows exe 对照最新 source `4d1f14d2`，**不是 PacketTunnel 实机对比**。同一本机 sing-box SS 节点和源站、Go bulk 客户端；每单元一次预热加交替七轮，每轮总计 128 MiB，验证完整长度、SHA-256、源站确认和 EOF。
++以下是审计最初 Windows exe 对照已测 source `4d1f14d2`，**不是 PacketTunnel 实机对比**。同一本机 sing-box SS 节点和源站、Go bulk 客户端；每单元一次预热加交替七轮，每轮总计 128 MiB，验证完整长度、SHA-256、源站确认和 EOF。
+ 
+ **112/112 计时 bulk 样本完整**；仅旧版 AES/ChaCha 两项 2 秒保活超时，runner exit 1。最新保活中位数分别 0.53 / 0.51 ms。Go 客户端复用缓冲，吞吐窗口排除进程启动及摘要准备；engine CPU 窗口包含启动/清理，客户端 CPU 不计入 engine。CPU 时间量化问题由同时保留的 cycles 补充；I/O counters 不等于精确网络 syscall 数或传输字节数。
  

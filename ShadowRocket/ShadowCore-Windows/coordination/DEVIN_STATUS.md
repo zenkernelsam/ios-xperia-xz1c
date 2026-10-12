@@ -2,12 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
-### Current candidate — lazy initial wire allocation (validation pending)
+### Current source — 25feb49e (full regression passed; measurements pending)
 
 - Source 25feb49ed156382e2ccc3f937c45b47f43f1623b66875d4dd54c102d3fc0e8c4. Windows native SS first waits for readable input/EOF through the existing cancellable driver and a one-byte non-consuming peek before reserving wire capacity. No large payload allocation for an unstarted idle read; subsequent refills retain direct recv into spare capacity. The read-side mutex preserves ownership between readiness and receive.
 - PacketTunnel reference: doReadData 0x10021c1cc checks current availability and resumes its read source before growing a request buffer. Its small prebuffer starts at4096; this does not support eager64KiB payload allocation with no input.
 - Added regression for initial WouldBlock/timeout/empty EOF with no wire allocation, and preservation of the first salt byte once data arrives. Shared Windows wait logic now handles receive and peek; Unix waiting behavior is retained.
-- Test executable build running (`build-lazy-wire-tests.log`); no test/performance claim for this candidate yet. The full1656/0/194 and measured memory/throughput results below still belong to4d1f14d2. Five cross-target build results belong to088f0680.
+- Test build exit0,6m20s (`build-lazy-wire-tests.log`). Native SS allocation/refill tests2/0 exit0. Complete regression1657/0/194 exit0,14threads,62.19s,source stable (`full-native-lazy-wire-14.log/json`). Production build running (`build-lazy-wire.log`); memory/throughput not yet measured for this source. Prior measurements belong to4d1f14d2; five cross-target build results belong to088f0680.
 
 ### Build-script checkpoint — source 088f0680 (validated builds; goal WORKING)
 
