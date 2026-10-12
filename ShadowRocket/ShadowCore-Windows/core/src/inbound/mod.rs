@@ -299,7 +299,7 @@ impl ShareAuth {
 /// tunnel's DNS hijack when one runs.
 pub struct Consult {
     pub rules: Arc<crate::rules::Rules>,
-    pub resolver: Option<Arc<std::sync::Mutex<crate::dns_tunnel::Resolver>>>,
+    pub resolver: Option<Arc<crate::dns_tunnel::SharedResolver>>,
     pub direct: Option<Arc<dyn Backend>>,
     pub pool: Option<crate::udp_entry::SharedPool>,
     /// `DLWServerManager` — a vpn decision's bound server resolves to the
@@ -311,7 +311,7 @@ pub struct Consult {
 impl Consult {
     pub fn new(
         rules: Arc<crate::rules::Rules>,
-        resolver: Option<Arc<std::sync::Mutex<crate::dns_tunnel::Resolver>>>,
+        resolver: Option<Arc<crate::dns_tunnel::SharedResolver>>,
         direct: Option<Arc<dyn Backend>>,
     ) -> Consult {
         Consult {
@@ -1936,12 +1936,8 @@ fn handle(
                 .and_then(|c| {
                     let resolves = match &c.resolver {
                         Some(r) => r
-                            .lock()
+                            .lookup(host, || c.now())
                             .ok()
-                            .and_then(|mut r| {
-                                let opts = r.default_options();
-                                r.resolve(host, &opts, c.now()).ok()
-                            })
                             .is_some_and(|resp| resp.has_any()),
                         None => {
                             use std::net::ToSocketAddrs;
@@ -2222,14 +2218,9 @@ fn decide(req: &Request, consult: &Arc<Consult>) -> (Pick, Option<Rewrite>, bool
     let mut resolved_ip = literal_s.clone();
     if d.needs_resolve() && literal.is_none() {
         let answer = consult.resolver.as_ref().and_then(|r| {
-            r.lock().ok().and_then(|mut resolver| {
-                let opts = resolver.default_options();
-                let prefer = opts.prefer_ipv6;
-                resolver
-                    .resolve(host, &opts, consult.now())
-                    .ok()
-                    .and_then(|resp| resp.preferred_ip(prefer))
-            })
+            r.lookup(host, || consult.now())
+                .ok()
+                .and_then(|resp| resp.preferred_ip())
         });
         match answer {
             Some(ip) => {
@@ -2270,15 +2261,10 @@ fn decide(req: &Request, consult: &Arc<Consult>) -> (Pick, Option<Rewrite>, bool
         rules.match_logical(&mut meta, &mut d, &mut |m| {
             m.final_host().and_then(|h| {
                 consult.resolver.as_ref().and_then(|r| {
-                    r.lock().ok().and_then(|mut resolver| {
-                        let opts = resolver.default_options();
-                        let prefer = opts.prefer_ipv6;
-                        resolver
-                            .resolve(h, &opts, consult.now())
-                            .ok()
-                            .and_then(|resp| resp.preferred_ip(prefer))
-                            .map(|ip| ip.to_string())
-                    })
+                    r.lookup(h, || consult.now())
+                        .ok()
+                        .and_then(|resp| resp.preferred_ip())
+                        .map(|ip| ip.to_string())
                 })
             })
         });
@@ -2399,15 +2385,10 @@ fn carrier_pick(
     if consult.rules.always_ip_address && host.parse::<std::net::IpAddr>().is_err() {
         let ip = resolved_ip.or_else(|| {
             consult.resolver.as_ref().and_then(|r| {
-                r.lock().ok().and_then(|mut resolver| {
-                    let opts = resolver.default_options();
-                    let prefer = opts.prefer_ipv6;
-                    resolver
-                        .resolve(host, &opts, consult.now())
-                        .ok()
-                        .and_then(|resp| resp.preferred_ip(prefer))
-                        .map(|ip| ip.to_string())
-                })
+                r.lookup(host, || consult.now())
+                    .ok()
+                    .and_then(|resp| resp.preferred_ip())
+                    .map(|ip| ip.to_string())
             })
         });
         match ip {
@@ -2713,14 +2694,9 @@ fn udp_associate(
                     // ATYP 3 or a fake address recovered it; a literal is not.
                     if d.needs_resolve() && host.parse::<IpAddr>().is_err() {
                         let answer = consult.resolver.as_ref().and_then(|r| {
-                            r.lock().ok().and_then(|mut resolver| {
-                                let opts = resolver.default_options();
-                                let prefer = opts.prefer_ipv6;
-                                resolver
-                                    .resolve(&host, &opts, consult.now())
-                                    .ok()
-                                    .and_then(|resp| resp.preferred_ip(prefer))
-                            })
+                            r.lookup(&host, || consult.now())
+                                .ok()
+                                .and_then(|resp| resp.preferred_ip())
                         });
                         match answer {
                             Some(ip) => {
@@ -4394,7 +4370,7 @@ mod tests {
         };
         let consult = Arc::new(Consult::new(
             Arc::new(rules),
-            Some(Arc::new(std::sync::Mutex::new(resolver))),
+            Some(Arc::new(crate::dns_tunnel::SharedResolver::new(resolver))),
             None,
         ));
         let (mut c, s) = pair();
@@ -4454,7 +4430,9 @@ mod tests {
                 crate::dns_tunnel::Pool::System,
                 crate::dns_server::DnsServer::udp(server),
             );
-            Arc::new(std::sync::Mutex::new(crate::dns_tunnel::Resolver::new(ups)))
+            Arc::new(crate::dns_tunnel::SharedResolver::new(
+                crate::dns_tunnel::Resolver::new(ups),
+            ))
         });
         Arc::new(Consult::new(Arc::new(rules), resolver, direct))
     }

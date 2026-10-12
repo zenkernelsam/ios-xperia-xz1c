@@ -857,7 +857,7 @@ impl Entry {
         opts.force_renew = force_renew;
         let result = resolver.resolve(host, &opts, now)?;
         let addr = result
-            .preferred_ip(resolver.prefer_ipv6)
+            .preferred_ip(resolver.prefer_ipv6())
             .ok_or_else(|| format!("{host} resolved to no address"))?;
         Ok(SocketAddr::from((addr, port)))
     }
@@ -875,7 +875,7 @@ impl Entry {
         };
         let result = resolver.resolve(host, &resolver.default_options(), now)?;
         let addr = result
-            .preferred_ip(resolver.prefer_ipv6)
+            .preferred_ip(resolver.prefer_ipv6())
             .ok_or_else(|| format!("{host} resolved to no address"))?;
         Ok(SocketAddr::from((addr, port)))
     }

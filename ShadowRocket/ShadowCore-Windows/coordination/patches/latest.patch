@@ -1,121 +1,838 @@
-diff --git a/ShadowRocket/ShadowCore-Windows/README.md b/ShadowRocket/ShadowCore-Windows/README.md
-index 20adfe75f36b9824c3d2c1af691d2e27721a0927..1bfb8b7a7a69952c745f4cc0e6bafc1bea73781c 100644
---- a/ShadowRocket/ShadowCore-Windows/README.md
-+++ b/ShadowRocket/ShadowCore-Windows/README.md
-@@ -14,7 +14,7 @@ Devin 从 `START_DEVIN.md` 开始，依次阅读 `AGENTS.md`、`DEVIN_HANDOVER.m
- & './core/scripts/gate70.ps1' build --release --bin shadowcore
- ```
- 
--产物：`core/target/x86_64-pc-windows-gnullvm/release/shadowcore.exe`。检查日志的真实 `GATE_EXIT`。2026-10-12 14 线程完整回归为 1657 通过、0 失败、194 忽略（source `25feb49e`，exit 0）；新增延迟分配初始 SS 缓冲。前一已测版本 `4d1f14d2` 的 64 条空闲 SS 连接相较 OVERLAPPED 版驻留内存减少约 19%；新缓冲优化的资源测量待完成，最初 Windows 基线下的下载回退仍未解决。原始日志、历史失败及前一版的性能回退仍见审计报告。测试通过不等于 PacketTunnel 功能或性能等价。
-+产物：`core/target/x86_64-pc-windows-gnullvm/release/shadowcore.exe`。2026-10-12 最新完整回归 1657 通过、0 失败、194 忽略（source `25feb49e`，exit 0）。64 / 256 条初始空闲 SS 连接的私有内存相较前一正确版本减少约 20% / 23%；8 并发下载相较最初 Windows 基线仍回退约 8%–9%。五个跨平台 dev 目标也构建通过，但未做跨平台实机运行或原版 PacketTunnel 性能等价验收。详细范围、日志和限制见审计报告。
- 
- 工具/缓存在 `.tools`，编译产物在 `core/target`，测试日志在 `core/artifacts`。
- 当前会话每 5 分钟保存 Windows 本地检查点，并检查本项目范围的工作目录；其他项目已有改动保留。此定时任务只执行本地 commit，Devin 不并行改 Git 状态。
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-index a1575c63c1d8309b8e44a019a3eb0322a9eb96e0..f334cacf68eaea9ba516923b60ffb28b5a67867c 100644
+index f334cacf68eaea9ba516923b60ffb28b5a67867c..545164f611cc7b52adae4299ec2b99d08d230665 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-@@ -2,12 +2,14 @@
+@@ -2,6 +2,14 @@
  
  ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
  
--### Current source — 25feb49e (full regression passed; measurements pending)
-+### Current verified checkpoint — 25feb49e (memory improved; parity/performance remain OPEN)
++### Current candidate — shared DNS cache (3d0c713b, validation pending)
++
++- Local black-box baseline on cc7e7436: cached control30.87ms; while an unrelated DNS query waits for the fixture, the cache hit times out at500ms. Exactly one wire query for the fast domain, so this is cache access blocked by transport ownership. All endpoints local and flows cleaned. `dns-cache-block-before/result.json`, probe exit1.
++- PacketTunnel lookup0x1000dfce4 dispatches asynchronously; resolve0x1000e0fbc invokes a cached completion before deciding to refresh. Current change shares one result map under a short RwLock, with transport state under its existing mutex. Cached hits use no transport lock or copied map/config.
++- SharedResolver now serves dial and all inbound consult paths. Live preference is atomic; lookup samples clock and default options again after waiting for transport ownership, preserving timestamp/family semantics. Standalone resolver and UDP callers retain their APIs through an accessor.
++- Fresh-only bypass preserves force-renew, HTTPS/ECH, address presence, expiry, reverse/local-name precedence. Cache misses/upstream fan-out and stale/background refresh still serialize; those gaps remain open.
++- Source 3d0c713b108335b7831cb9c0eb4c9ee3ecaf8ac02438c2d967dc9b6f9848aad1. First type-check failed only on one old test's direct map index, corrected. Latest check --tests exit0,18.14s (`check-dns-cache-tests-v2.log`). Three regressions added for unblocked fresh cache, cache gates, and queued time/preference. Release test build running (`build-dns-cache-tests.log`); no runtime success claim yet.
++
+ ### Current verified checkpoint — 25feb49e (memory improved; parity/performance remain OPEN)
  
-+- Current vs4d1f14d2 idle: private64 flows20.15->16.05MiB (-20.3%),256 flows71.29->54.94MiB (-22.9%); WS15.39->14.97 /45.28->43.30MiB. CPU increments0 both; thread/handle counts equal, connections stable and cleaned, exit0. `idle-lazy-wire-v1` / `idle-lazy-wire-256`.
-+- Current vs4d1f14d2 U/D c1/c8:112/112 timed +allK pass,exit0,256MiBx7; paired throughput -3.5%..+2.3%, no universal speedup (`process-lazy-wire-v1`). Current vs initial Windows baseline:112/112 timed; only2originalKtimeouts,exit1. c8D AES-8.3%/ChaCha-8.8%,cycles+44.8%/+35.1%; currentKmedians1.20/0.72ms (`process-native-lazy-wire-final`). Regression remains OPEN; not PacketTunnel runtime comparison.
- - Source 25feb49ed156382e2ccc3f937c45b47f43f1623b66875d4dd54c102d3fc0e8c4. Windows native SS first waits for readable input/EOF through the existing cancellable driver and a one-byte non-consuming peek before reserving wire capacity. No large payload allocation for an unstarted idle read; subsequent refills retain direct recv into spare capacity. The read-side mutex preserves ownership between readiness and receive.
- - PacketTunnel reference: doReadData 0x10021c1cc checks current availability and resumes its read source before growing a request buffer. Its small prebuffer starts at4096; this does not support eager64KiB payload allocation with no input.
- - Added regression for initial WouldBlock/timeout/empty EOF with no wire allocation, and preservation of the first salt byte once data arrives. Shared Windows wait logic now handles receive and peek; Unix waiting behavior is retained.
--- Test build exit0,6m20s (`build-lazy-wire-tests.log`). Native SS allocation/refill tests2/0 exit0. Complete regression1657/0/194 exit0,14threads,62.19s,source stable (`full-native-lazy-wire-14.log/json`). Production build running (`build-lazy-wire.log`); memory/throughput not yet measured for this source. Prior measurements belong to4d1f14d2; five cross-target build results belong to088f0680.
-+- Test build exit0,6m20s (`build-lazy-wire-tests.log`). Native SS allocation/refill tests2/0 exit0. Complete regression1657/0/194 exit0,14threads,62.19s,source stable (`full-native-lazy-wire-14.log/json`). Production build exit0,3m42s; exe11,784,704B, SHA cc7e74369a129d667408a9f096ed47299f76796f6fddb7520e8e2804cd81ad02, import inspection0/no libunwind.dll. Updated all five cross-target dev builds and format inspections on25feb49e: exit0, no runtime claim (`cross-lazy-wire-matrix.json`).
+ - Current vs4d1f14d2 idle: private64 flows20.15->16.05MiB (-20.3%),256 flows71.29->54.94MiB (-22.9%); WS15.39->14.97 /45.28->43.30MiB. CPU increments0 both; thread/handle counts equal, connections stable and cleaned, exit0. `idle-lazy-wire-v1` / `idle-lazy-wire-256`.
+diff --git a/ShadowRocket/ShadowCore-Windows/core/src/dns_tunnel.rs b/ShadowRocket/ShadowCore-Windows/core/src/dns_tunnel.rs
+index a74353e46555b3cfb4b5284bce76dfafc2026d4e..041ef6bd3a334d0f74714c2e9d72eeeb02301e37 100644
+--- a/ShadowRocket/ShadowCore-Windows/core/src/dns_tunnel.rs
++++ b/ShadowRocket/ShadowCore-Windows/core/src/dns_tunnel.rs
+@@ -42,7 +42,8 @@ use crate::tls;
+ use std::collections::HashMap;
+ use std::io::{self, Read, Write};
+ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+-use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex, RwLock};
+ use std::time::{Duration, Instant};
  
- ### Build-script checkpoint — source 088f0680 (validated builds; goal WORKING)
+ /// The pools the engine consults, in the order it declares them.
+@@ -277,14 +278,14 @@ impl Default for ResolveOptions {
+ /// non-literal connect host through `lookup:options:`, so hop connects
+ /// take the configured DNS (and the `[Host]`/`resolve:`-layer consults
+ /// inside it), never the system resolver.
+-static SHARED_DIAL: std::sync::RwLock<Option<(Instant, Arc<std::sync::Mutex<Resolver>>)>> =
++static SHARED_DIAL: std::sync::RwLock<Option<(Instant, Arc<SharedResolver>)>> =
+     std::sync::RwLock::new(None);
  
+ /// Install the shared resolver, handing back the `Arc` for the consult —
+ /// hop connects and rule consults share the cache and pooled sockets
+ /// the way the binary's singleton does.
+-pub fn install_shared(resolver: Resolver) -> Arc<std::sync::Mutex<Resolver>> {
+-    let resolver = Arc::new(std::sync::Mutex::new(resolver));
++pub fn install_shared(resolver: Resolver) -> Arc<SharedResolver> {
++    let resolver = Arc::new(SharedResolver::new(resolver));
+     *SHARED_DIAL.write().expect("dns shared") = Some((Instant::now(), resolver.clone()));
+     resolver
+ }
+@@ -314,10 +315,7 @@ pub fn resolve_dial(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+     let shared = SHARED_DIAL.read().expect("dns shared").clone();
+     if let Some((epoch, resolver)) = shared {
+         if !IN_DIAL_RESOLVE.with(|f| f.replace(true)) {
+-            let ans = {
+-                let mut guard = resolver.lock().expect("dns shared");
+-                dial_addrs(&mut guard, epoch.elapsed().as_secs(), host, port)
+-            };
++            let ans = dial_addrs(&resolver, || epoch.elapsed().as_secs(), host, port);
+             IN_DIAL_RESOLVE.with(|f| f.set(false));
+             return ans;
+         }
+@@ -356,18 +354,25 @@ fn pick_udp_addr(addrs: &[SocketAddr]) -> Option<SocketAddr> {
+ /// over the tunnel's own `preferIPv6`, answered preferred-family first
+ /// with the other family next (`connectWithAddress4:address6:`'s pair).
+ fn dial_addrs(
+-    resolver: &mut Resolver,
+-    now: u64,
++    resolver: &SharedResolver,
++    now: impl Fn() -> u64,
+     host: &str,
+     port: u16,
+ ) -> io::Result<Vec<SocketAddr>> {
+-    let mut opts = resolver.default_options();
+-    opts.want_ipv6 = true;
+-    opts.v6_gated = true;
+-    let prefer = opts.prefer_ipv6;
+-    let ans = resolver
+-        .resolve(host, &opts, now)
++    let lookup = resolver
++        .lookup_with(
++            host,
++            || {
++                let mut opts = resolver.default_options();
++                opts.want_ipv6 = true;
++                opts.v6_gated = true;
++                opts
++            },
++            now,
++        )
+         .map_err(|e| io::Error::new(io::ErrorKind::NotFound, e))?;
++    let prefer = lookup.prefer_ipv6;
++    let ans = lookup.result;
+     let (first, second) = if prefer {
+         (ans.ip6.map(IpAddr::V6), ans.ip4.map(IpAddr::V4))
+     } else {
+@@ -528,7 +533,7 @@ struct H3Upgrade {
+ pub struct Resolver {
+     upstreams: Upstreams,
+     /// `DLWDNSContext.cacheMap` — merged results keyed by `cacheKey || host`.
+-    context: HashMap<String, DnsResult>,
++    context: Arc<ResolverContext>,
+     /// `dnsSockets` — one live socket per upstream address, reused across
+     /// queries and re-dialed in place on failure.
+     sockets: HashMap<String, Pooled>,
+@@ -556,9 +561,6 @@ pub struct Resolver {
+     /// is native `supportsIPv6` only while this holds; otherwise it degrades
+     /// to `supportsIP4P` exactly like `queryWithHost:`.
+     pub ipv6_enabled: bool,
+-    /// `DLWDNSTunnel.preferIPv6` — derived by `updateIPv6Preference`; a caller
+-    /// that does not name a preference reads it through `default_options`.
+-    pub prefer_ipv6: bool,
+     /// `DLWRuleManager.isDNSDirectSystem` — the `dns-direct-system` config:
+     /// the `resolve:` tail names `["system"]` when no pool was chosen.
+     pub dns_direct_system: bool,
+@@ -597,6 +599,125 @@ pub struct Resolver {
+     pub rules: Option<std::sync::Arc<crate::rules::Rules>>,
+ }
+ 
++/// Cache reads and preference snapshots must not wait for a socket exchange.
++/// There is one result map: the shared facade and the transport owner both
++/// retain this context, instead of copying it after every query.
++#[derive(Default)]
++struct ResolverContext {
++    entries: RwLock<HashMap<String, DnsResult>>,
++    preference: AtomicBool,
++}
++
++impl ResolverContext {
++    fn default_options(&self) -> ResolveOptions {
++        ResolveOptions {
++            prefer_ipv6: self.preference.load(Ordering::Relaxed),
++            ..ResolveOptions::default()
++        }
++    }
++
++    fn fresh(&self, host: &str, opts: &ResolveOptions, now: u64) -> Option<DnsResult> {
++        let host = host.trim_end_matches('.');
++        // These forms precede the cache in resolve_walk. Keep their special
++        // handling, and never turn force-renew into a cache hit.
++        if opts.force_renew
++            || host.is_empty()
++            || is_local_fqdn(host)
++            || decode_in_addr_arpa(host).is_some()
++        {
++            return None;
++        }
++        let key = if host.bytes().any(|b| b.is_ascii_uppercase()) {
++            std::borrow::Cow::Owned(host.to_ascii_lowercase())
++        } else {
++            std::borrow::Cow::Borrowed(host)
++        };
++        let cache = self.entries.read().expect("dns cache");
++        let hit = cache.get(key.as_ref())?;
++        (hit.has_any() && hit.expire > now && !(opts.supports_https && !hit.has_ech()))
++            .then(|| hit.clone())
++    }
++}
++
++/// The shared dial/consult facade. Fresh cache hits take only the short cache
++/// read lock. Misses still serialize transport state (pooled sockets, query
++/// IDs and retries); parallel upstream I/O and stale refresh are separate work.
++pub struct SharedResolver {
++    resolver: Mutex<Resolver>,
++    context: Arc<ResolverContext>,
++}
++
++pub struct LookupResult {
++    result: DnsResult,
++    prefer_ipv6: bool,
++}
++
++impl LookupResult {
++    pub fn has_any(&self) -> bool {
++        self.result.has_any()
++    }
++
++    pub fn preferred_ip(&self) -> Option<IpAddr> {
++        self.result.preferred_ip(self.prefer_ipv6)
++    }
++}
++
++impl SharedResolver {
++    pub fn new(resolver: Resolver) -> Self {
++        Self {
++            context: Arc::clone(&resolver.context),
++            resolver: Mutex::new(resolver),
++        }
++    }
++
++    pub fn default_options(&self) -> ResolveOptions {
++        self.context.default_options()
++    }
++
++    pub fn resolve(
++        &self,
++        host: &str,
++        opts: &ResolveOptions,
++        now: u64,
++    ) -> Result<DnsResult, String> {
++        self.lookup_with(host, || *opts, || now)
++            .map(|lookup| lookup.result)
++    }
++
++    pub fn lookup(&self, host: &str, clock: impl Fn() -> u64) -> Result<LookupResult, String> {
++        self.lookup_with(host, || self.default_options(), clock)
++    }
++
++    fn lookup_with(
++        &self,
++        host: &str,
++        options: impl Fn() -> ResolveOptions,
++        clock: impl Fn() -> u64,
++    ) -> Result<LookupResult, String> {
++        // PacketTunnel resolve:options:callbackQueue:block: (0x1000e0fbc)
++        // invokes a cached completion before starting a network refresh.
++        let opts = options();
++        if let Some(hit) = self.context.fresh(host, &opts, clock()) {
++            return Ok(LookupResult {
++                result: hit,
++                prefer_ipv6: opts.prefer_ipv6,
++            });
++        }
++        let mut resolver = self
++            .resolver
++            .lock()
++            .map_err(|_| "DNS resolver lock poisoned".to_string())?;
++        // Waiting for another transport exchange must not age the timestamp
++        // used to save this answer, or freeze a default family preference.
++        let opts = options();
++        let result = resolver.resolve(host, &opts, clock())?;
++        Ok(LookupResult {
++            result,
++            prefer_ipv6: opts.prefer_ipv6,
++        })
++    }
++}
++
+ impl Resolver {
+     pub fn new(upstreams: Upstreams) -> Resolver {
+         let roots = upstreams
+@@ -610,7 +731,7 @@ impl Resolver {
+             });
+         Resolver {
+             upstreams,
+-            context: HashMap::new(),
++            context: Arc::new(ResolverContext::default()),
+             sockets: HashMap::new(),
+             query_counter: 0,
+             fake_ip: None,
+@@ -628,7 +749,6 @@ impl Resolver {
+             },
+             tunnel_supports_ipv6: true,
+             ipv6_enabled: false,
+-            prefer_ipv6: false,
+             dns_direct_system: false,
+             low_power_wake_until: 0,
+             proxy_servers: std::collections::HashMap::new(),
+@@ -695,10 +815,15 @@ impl Resolver {
+     /// `queryWithHost:`'s caller-independent defaults carrying the tunnel's
+     /// `preferIPv6`.
+     pub fn default_options(&self) -> ResolveOptions {
+-        ResolveOptions {
+-            prefer_ipv6: self.prefer_ipv6,
+-            ..ResolveOptions::default()
+-        }
++        self.context.default_options()
++    }
++
++    pub fn prefer_ipv6(&self) -> bool {
++        self.context.preference.load(Ordering::Relaxed)
++    }
++
++    pub fn set_prefer_ipv6(&mut self, on: bool) {
++        self.context.preference.store(on, Ordering::Relaxed);
+     }
+ 
+     pub fn with_timeout(mut self, timeout: Duration) -> Resolver {
+@@ -715,7 +840,7 @@ impl Resolver {
+ 
+     /// Entries the shared context currently holds.
+     pub fn cached(&self) -> usize {
+-        self.context.len()
++        self.context.entries.read().expect("dns cache").len()
+     }
+ 
+     /// The id pair a host query draws: `queryId` odd, `otherId = queryId+1`
+@@ -815,12 +940,12 @@ impl Resolver {
+                 }
+             } else {
+                 self.probe.cancel();
+-                self.prefer_ipv6 = false;
++                self.set_prefer_ipv6(false);
+             }
+         } else {
+             // No v4 claim and v6 already proven — the v6-only path.
+             self.probe.cancel();
+-            self.prefer_ipv6 = true;
++            self.set_prefer_ipv6(true);
+         }
+     }
+ 
+@@ -963,7 +1088,7 @@ impl Resolver {
+             let sub = rec.query_value().to_string();
+             let key2 = rec.query_cache_key_for_host(host).to_string();
+             if !rec.has_assigned_dns_servers() && is_local_fqdn(&sub) {
+-                resolve_local(&sub, dns::TYPE_A, self.prefer_ipv6, now)
++                resolve_local(&sub, dns::TYPE_A, self.prefer_ipv6(), now)
+             } else {
+                 // `rec.servers` is nil for a domain record — the substitute
+                 // rides `queryWithHost:servers:`'s empty-list arm (the `0x18`
+@@ -1178,7 +1303,7 @@ impl Resolver {
+         // sync fold of `syslibResolve` (type 1 — the resolve-layer arms all
+         // ask AF_INET).
+         if is_local_fqdn(host) {
+-            return resolve_local(host, dns::TYPE_A, self.prefer_ipv6, now);
++            return resolve_local(host, dns::TYPE_A, self.prefer_ipv6(), now);
+         }
+         // `hostKey` — `cacheKey` verbatim when a rule supplied one, the
+         // lowercased host otherwise.
+@@ -1195,7 +1320,8 @@ impl Resolver {
+         let mut prior: Option<DnsResult> = None;
+         if !opts.force_renew {
+             let wake_active = self.low_power_wake_active(now);
+-            if let Some(hit) = self.context.get_mut(&key) {
++            let mut cache = self.context.entries.write().expect("dns cache");
++            if let Some(hit) = cache.get_mut(&key) {
+                 // The usable-family gate — `preferIPv6` asks ip6 then ip4,
+                 // else ip4 then ip6; an entry carrying neither (an ECH-only
+                 // result) reads as a miss either way.
+@@ -1595,11 +1721,12 @@ impl Resolver {
+         // default ttl for a real address.
+         if let Ok(p) = dns::parse(packet) {
+             let key = p.question.to_ascii_lowercase();
+-            if let Some(entry) = self.context.get(&key) {
++            let cache = self.context.entries.read().expect("dns cache");
++            if let Some(entry) = cache.get(&key) {
+                 let ip = match p.qtype {
+                     dns::TYPE_A => entry.ip4.map(IpAddr::V4),
+                     dns::TYPE_AAAA => entry.ip6.map(IpAddr::V6),
+-                    _ => entry.preferred_ip(self.prefer_ipv6),
++                    _ => entry.preferred_ip(self.prefer_ipv6()),
+                 };
+                 if let Some(ip) = ip {
+                     return Ok(record_ip_echo(packet, &ip.to_string(), 60));
+@@ -1844,7 +1971,7 @@ impl Resolver {
+                     if !supports_ipv6 && qtype == dns::TYPE_AAAA {
+                         return PacketVerdict::Answer(empty_echo(&wire));
+                     }
+-                    return match resolve_local(&name, qtype, self.prefer_ipv6, 0) {
++                    return match resolve_local(&name, qtype, self.prefer_ipv6(), 0) {
+                         Ok(res) => {
+                             let ip = if qtype == dns::TYPE_AAAA {
+                                 res.ip6.map(|a| a.to_string())
+@@ -2082,7 +2209,8 @@ impl Resolver {
+         // `lowPowerDNSStaleTTLForDomain:` — the entry's stale window comes
+         // from the rule manager, not the answer.
+         let stale_ttl = self.rules_ref().low_power_dns_stale_ttl(key);
+-        let entry = self.context.entry(key.to_string()).or_default();
++        let mut cache = self.context.entries.write().expect("dns cache");
++        let entry = cache.entry(key.to_string()).or_default();
+         match ip {
+             IpAddr::V4(a) => entry.ip4 = Some(a),
+             IpAddr::V6(a) => entry.ip6 = Some(a),
+@@ -2101,7 +2229,8 @@ impl Resolver {
+         } else {
+             self.rules_ref().low_power_dns_stale_ttl(key)
+         };
+-        match self.context.get_mut(key) {
++        let mut cache = self.context.entries.write().expect("dns cache");
++        match cache.get_mut(key) {
+             Some(entry) => {
+                 if result.ech.is_some() {
+                     entry.ech = result.ech.clone();
+@@ -2116,7 +2245,7 @@ impl Resolver {
+                 entry.stale_ttl = stale_ttl;
+             }
+             None => {
+-                self.context.insert(key.to_string(), result.clone());
++                cache.insert(key.to_string(), result.clone());
+             }
+         }
+     }
+@@ -5040,7 +5169,7 @@ mod tests {
+             DnsServer::udp(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 1))),
+         );
+         let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(120));
+-        r.context.insert(
++        r.context.entries.write().unwrap().insert(
+             "old.test".into(),
+             DnsResult {
+                 ip4: Some(Ipv4Addr::new(10, 1, 2, 3)),
+@@ -5051,7 +5180,7 @@ mod tests {
+         // The resolve re-asks (upstream dead) — the reprieve is observable on
+         // the stored entry either way the fold ends.
+         let _ = r.resolve("old.test", &ResolveOptions::default(), 30);
+-        assert_eq!(r.context["old.test"].expire, 32);
++        assert_eq!(r.context.entries.read().unwrap()["old.test"].expire, 32);
+     }
+ 
+     /// `probeKeyWithHost:` — the key is the probe host plus the interface
+@@ -5079,7 +5208,7 @@ mod tests {
+         r.update_ipv6_preference(0);
+         assert!(!r.ipv6_enabled);
+         assert!(!r.tunnel_supports_ipv6);
+-        assert!(!r.prefer_ipv6);
++        assert!(!r.prefer_ipv6());
+     }
+ 
+     /// The happy path: the probe's query is AAAA-only, the v6 answer goes to
+@@ -5173,7 +5302,7 @@ mod tests {
+         r.iface.supports_ipv4 = false;
+         r.ipv6_enabled = true;
+         r.update_ipv6_preference(0);
+-        assert!(r.prefer_ipv6);
++        assert!(r.prefer_ipv6());
+     }
+ 
+     /// `supportsIPv4 || !isIPv6Enabled` with neither claim nor verdict —
+@@ -5183,11 +5312,11 @@ mod tests {
+         let mut r = resolver("9.9.9.9:53".parse().expect("addr"));
+         r.tunnel_supports_ipv6 = false;
+         r.ipv6_enabled = false;
+-        r.prefer_ipv6 = true; // a stale preference the update must drop
++        r.set_prefer_ipv6(true); // a stale preference the update must drop
+         r.probe.in_flight = "key".into();
+         r.probe.active = true;
+         r.update_ipv6_preference(0);
+-        assert!(!r.prefer_ipv6);
++        assert!(!r.prefer_ipv6());
+         assert!(r.probe.in_flight.is_empty());
+         assert!(!r.probe.active);
+     }
+@@ -5258,7 +5387,7 @@ mod tests {
+     fn default_options_carry_the_derived_preference() {
+         let mut r = resolver("9.9.9.9:53".parse().expect("addr"));
+         assert!(!r.default_options().prefer_ipv6);
+-        r.prefer_ipv6 = true;
++        r.set_prefer_ipv6(true);
+         assert!(r.default_options().prefer_ipv6);
+     }
+ 
+@@ -5295,10 +5424,134 @@ mod tests {
+              pinned.test = 203.0.113.9\nFINAL,DIRECT",
+         )
+         .expect("rules");
+-        let mut r = Resolver::new(Upstreams::new()).with_rules(std::sync::Arc::new(rules));
+-        let addrs = dial_addrs(&mut r, 0, "pinned.test", 443).expect("resolve");
++        let r = SharedResolver::new(
++            Resolver::new(Upstreams::new()).with_rules(std::sync::Arc::new(rules)),
++        );
++        let addrs = dial_addrs(&r, || 0, "pinned.test", 443).expect("resolve");
+         assert_eq!(addrs, vec![SocketAddr::from(([203, 0, 113, 9], 443))]);
+-        assert!(dial_addrs(&mut r, 0, "unmapped.test", 443).is_err());
++        assert!(dial_addrs(&r, || 0, "unmapped.test", 443).is_err());
++    }
++
++    #[test]
++    fn shared_fresh_cache_is_not_blocked_by_the_transport_owner() {
++        let mut resolver = Resolver::new(Upstreams::new());
++        resolver.save_ip("warm.test", "93.184.216.7".parse().unwrap(), 300, 0);
++        let shared = Arc::new(SharedResolver::new(resolver));
++        // A slow exchange holds transport state, as the local process probe
++        // does with its delayed UDP response. Cached reads must still finish.
++        let transport = shared.resolver.lock().unwrap();
++        let reader = Arc::clone(&shared);
++        let (tx, rx) = std::sync::mpsc::channel();
++        let worker = std::thread::spawn(move || {
++            let _ = tx.send(reader.resolve("warm.test", &a_only(), 1));
++        });
++        let result = rx.recv_timeout(crate::testscale::dur_ms(250));
++        // Release and join even when the regression returns: never leave a
++        // failed assertion with a worker parked on the test's own mutex.
++        drop(transport);
++        worker.join().unwrap();
++        assert_eq!(
++            result
++                .expect("cache hit waited for transport ownership")
++                .unwrap()
++                .ip4,
++            Some(Ipv4Addr::new(93, 184, 216, 7))
++        );
++    }
++
++    #[test]
++    fn shared_lookup_resamples_time_and_preference_after_transport_wait() {
++        use std::sync::atomic::{AtomicU64, AtomicUsize};
++        let rules = crate::rules::load(
++            "use-local-host-item-for-proxy = true\n[Host]\ndelayed.test = 93.184.216.7\nFINAL,DIRECT",
++        ).unwrap();
++        let shared = Arc::new(SharedResolver::new(
++            Resolver::new(Upstreams::new()).with_rules(Arc::new(rules)),
++        ));
++        let time = Arc::new(AtomicU64::new(1));
++        let calls = Arc::new(AtomicUsize::new(0));
++        let mut owner = shared.resolver.lock().unwrap();
++        let reader = Arc::clone(&shared);
++        let read_time = Arc::clone(&time);
++        let read_calls = Arc::clone(&calls);
++        let (tx, rx) = std::sync::mpsc::channel();
++        let worker = std::thread::spawn(move || {
++            reader.lookup("delayed.test", || {
++                let now = read_time.load(Ordering::Relaxed);
++                if read_calls.fetch_add(1, Ordering::Relaxed) == 0 {
++                    let _ = tx.send(now);
++                }
++                now
++            })
++        });
++        let first = rx.recv_timeout(crate::testscale::dur_secs(1));
++        time.store(100, Ordering::Relaxed);
++        owner.set_prefer_ipv6(true);
++        drop(owner);
++        let answer = worker.join().unwrap().unwrap();
++        assert_eq!(first.unwrap(), 1);
++        assert_eq!(
++            answer.result.expire, 160,
++            "TTL must start at execution time"
++        );
++        assert!(answer.prefer_ipv6, "queued lookup froze the old preference");
++        assert!(calls.load(Ordering::Relaxed) >= 2);
++    }
++
++    #[test]
++    fn shared_cache_preserves_refresh_and_special_name_gates() {
++        let mut resolver = Resolver::new(Upstreams::new());
++        resolver.save_ip("warm.test", "93.184.216.7".parse().unwrap(), 300, 0);
++        resolver.save_ip(
++            "7.216.184.93.in-addr.arpa",
++            "1.1.1.1".parse().unwrap(),
++            300,
++            0,
++        );
++        resolver.context.entries.write().unwrap().insert(
++            "ech-only.test".into(),
++            DnsResult {
++                ech: Some(vec![1, 2, 3]),
++                expire: 300,
++                ..Default::default()
++            },
++        );
++        let shared = SharedResolver::new(resolver);
++        assert_eq!(
++            shared.resolve("WARM.TEST.", &a_only(), 1).unwrap().ip4,
++            Some(Ipv4Addr::new(93, 184, 216, 7))
++        );
++        let mut renew = a_only();
++        renew.force_renew = true;
++        assert!(!shared.resolve("warm.test", &renew, 1).unwrap().has_any());
++        let mut needs_ech = a_only();
++        needs_ech.supports_https = true;
++        assert!(!shared
++            .resolve("warm.test", &needs_ech, 1)
++            .unwrap()
++            .has_any());
++        assert!(shared
++            .resolve("ech-only.test", &a_only(), 1)
++            .unwrap()
++            .ech
++            .is_none());
++        assert_eq!(
++            shared
++                .resolve("7.216.184.93.in-addr.arpa", &a_only(), 1)
++                .unwrap()
++                .ip4,
++            Some(Ipv4Addr::new(93, 184, 216, 7)),
++            "the reverse-name answer precedes the cached entry"
++        );
++        assert!(!shared
++            .resolve("warm.test", &a_only(), 300)
++            .unwrap()
++            .has_any());
++        let mut owner = shared.resolver.lock().unwrap();
++        owner.set_prefer_ipv6(true);
++        assert!(shared.default_options().prefer_ipv6);
++        owner.set_prefer_ipv6(false);
++        assert!(!shared.default_options().prefer_ipv6);
+     }
+ 
+     // ---- A49: the dnsSockets pool ----
+@@ -6764,7 +7017,14 @@ mod tests {
+         r.resolve("x.push.apple.com", &a_only(), 0)
+             .expect("resolve");
+         handle.join().expect("stub");
+-        let hit = r.context.get("x.push.apple.com").expect("cached");
++        let hit = r
++            .context
++            .entries
++            .read()
++            .unwrap()
++            .get("x.push.apple.com")
++            .cloned()
++            .expect("cached");
+         assert_eq!(hit.stale_ttl, 21600);
+     }
+ 
+@@ -6774,7 +7034,7 @@ mod tests {
+     #[test]
+     fn a_stale_entry_serves_while_the_wake_window_is_open() {
+         let mut r = Resolver::new(Upstreams::new());
+-        r.context.insert(
++        r.context.entries.write().unwrap().insert(
+             "stale.test".to_string(),
+             DnsResult {
+                 ip4: Some(Ipv4Addr::new(9, 9, 9, 9)),
+@@ -6791,7 +7051,16 @@ mod tests {
+             .expect("empty completion")
+             .preferred_ip(false)
+             .is_none());
+-        assert_eq!(r.context.get("stale.test").expect("entry").expire, 102);
++        assert_eq!(
++            r.context
++                .entries
++                .read()
++                .unwrap()
++                .get("stale.test")
++                .expect("entry")
++                .expire,
++            102
++        );
+         // `markLowPowerWake` opens the 60s window — the stale hit serves
+         // past the reprieve expiry and no second reprieve lands.
+         r.mark_low_power_wake(105);
+@@ -6799,7 +7068,16 @@ mod tests {
+             .resolve("stale.test", &a_only(), 106)
+             .expect("stale serve");
+         assert_eq!(hit.ip4, Some(Ipv4Addr::new(9, 9, 9, 9)));
+-        assert_eq!(r.context.get("stale.test").expect("entry").expire, 102);
++        assert_eq!(
++            r.context
++                .entries
++                .read()
++                .unwrap()
++                .get("stale.test")
++                .expect("entry")
++                .expire,
++            102
++        );
+     }
+ 
+     /// The wake mark is gated on `lowPowerMode` — with
+@@ -6809,7 +7087,7 @@ mod tests {
+         let mut rules = Rules::default();
+         rules.low_power_mode = false;
+         let mut r = Resolver::new(Upstreams::new()).with_rules(std::sync::Arc::new(rules));
+-        r.context.insert(
++        r.context.entries.write().unwrap().insert(
+             "stale.test".to_string(),
+             DnsResult {
+                 ip4: Some(Ipv4Addr::new(9, 9, 9, 9)),
+@@ -6835,7 +7113,7 @@ mod tests {
+         let mut ups = Upstreams::new();
+         ups.push(Pool::System, DnsServer::udp(at));
+         let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(200));
+-        r.context.insert(
++        r.context.entries.write().unwrap().insert(
+             "echonly.test".to_string(),
+             DnsResult {
+                 ech: Some(vec![1, 2, 3]),
+@@ -6859,7 +7137,7 @@ mod tests {
+         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+         let (at, handle) = capture_stub(0, [0, 0, 0, 0], seen.clone());
+         let mut r = resolver(at);
+-        r.context.insert(
++        r.context.entries.write().unwrap().insert(
+             "stale.test".to_string(),
+             DnsResult {
+                 ip4: Some(Ipv4Addr::new(9, 9, 9, 9)),
+diff --git a/ShadowRocket/ShadowCore-Windows/core/src/inbound/mod.rs b/ShadowRocket/ShadowCore-Windows/core/src/inbound/mod.rs
+index fcfd0fb328e263c36e9d15832fd1ab7f6f9bde14..b24f64c207e005abea29088892879042179c4399 100644
+--- a/ShadowRocket/ShadowCore-Windows/core/src/inbound/mod.rs
++++ b/ShadowRocket/ShadowCore-Windows/core/src/inbound/mod.rs
+@@ -299,7 +299,7 @@ impl ShareAuth {
+ /// tunnel's DNS hijack when one runs.
+ pub struct Consult {
+     pub rules: Arc<crate::rules::Rules>,
+-    pub resolver: Option<Arc<std::sync::Mutex<crate::dns_tunnel::Resolver>>>,
++    pub resolver: Option<Arc<crate::dns_tunnel::SharedResolver>>,
+     pub direct: Option<Arc<dyn Backend>>,
+     pub pool: Option<crate::udp_entry::SharedPool>,
+     /// `DLWServerManager` — a vpn decision's bound server resolves to the
+@@ -311,7 +311,7 @@ pub struct Consult {
+ impl Consult {
+     pub fn new(
+         rules: Arc<crate::rules::Rules>,
+-        resolver: Option<Arc<std::sync::Mutex<crate::dns_tunnel::Resolver>>>,
++        resolver: Option<Arc<crate::dns_tunnel::SharedResolver>>,
+         direct: Option<Arc<dyn Backend>>,
+     ) -> Consult {
+         Consult {
+@@ -1936,12 +1936,8 @@ fn handle(
+                 .and_then(|c| {
+                     let resolves = match &c.resolver {
+                         Some(r) => r
+-                            .lock()
++                            .lookup(host, || c.now())
+                             .ok()
+-                            .and_then(|mut r| {
+-                                let opts = r.default_options();
+-                                r.resolve(host, &opts, c.now()).ok()
+-                            })
+                             .is_some_and(|resp| resp.has_any()),
+                         None => {
+                             use std::net::ToSocketAddrs;
+@@ -2222,14 +2218,9 @@ fn decide(req: &Request, consult: &Arc<Consult>) -> (Pick, Option<Rewrite>, bool
+     let mut resolved_ip = literal_s.clone();
+     if d.needs_resolve() && literal.is_none() {
+         let answer = consult.resolver.as_ref().and_then(|r| {
+-            r.lock().ok().and_then(|mut resolver| {
+-                let opts = resolver.default_options();
+-                let prefer = opts.prefer_ipv6;
+-                resolver
+-                    .resolve(host, &opts, consult.now())
+-                    .ok()
+-                    .and_then(|resp| resp.preferred_ip(prefer))
+-            })
++            r.lookup(host, || consult.now())
++                .ok()
++                .and_then(|resp| resp.preferred_ip())
+         });
+         match answer {
+             Some(ip) => {
+@@ -2270,15 +2261,10 @@ fn decide(req: &Request, consult: &Arc<Consult>) -> (Pick, Option<Rewrite>, bool
+         rules.match_logical(&mut meta, &mut d, &mut |m| {
+             m.final_host().and_then(|h| {
+                 consult.resolver.as_ref().and_then(|r| {
+-                    r.lock().ok().and_then(|mut resolver| {
+-                        let opts = resolver.default_options();
+-                        let prefer = opts.prefer_ipv6;
+-                        resolver
+-                            .resolve(h, &opts, consult.now())
+-                            .ok()
+-                            .and_then(|resp| resp.preferred_ip(prefer))
+-                            .map(|ip| ip.to_string())
+-                    })
++                    r.lookup(h, || consult.now())
++                        .ok()
++                        .and_then(|resp| resp.preferred_ip())
++                        .map(|ip| ip.to_string())
+                 })
+             })
+         });
+@@ -2399,15 +2385,10 @@ fn carrier_pick(
+     if consult.rules.always_ip_address && host.parse::<std::net::IpAddr>().is_err() {
+         let ip = resolved_ip.or_else(|| {
+             consult.resolver.as_ref().and_then(|r| {
+-                r.lock().ok().and_then(|mut resolver| {
+-                    let opts = resolver.default_options();
+-                    let prefer = opts.prefer_ipv6;
+-                    resolver
+-                        .resolve(host, &opts, consult.now())
+-                        .ok()
+-                        .and_then(|resp| resp.preferred_ip(prefer))
+-                        .map(|ip| ip.to_string())
+-                })
++                r.lookup(host, || consult.now())
++                    .ok()
++                    .and_then(|resp| resp.preferred_ip())
++                    .map(|ip| ip.to_string())
+             })
+         });
+         match ip {
+@@ -2713,14 +2694,9 @@ fn udp_associate(
+                     // ATYP 3 or a fake address recovered it; a literal is not.
+                     if d.needs_resolve() && host.parse::<IpAddr>().is_err() {
+                         let answer = consult.resolver.as_ref().and_then(|r| {
+-                            r.lock().ok().and_then(|mut resolver| {
+-                                let opts = resolver.default_options();
+-                                let prefer = opts.prefer_ipv6;
+-                                resolver
+-                                    .resolve(&host, &opts, consult.now())
+-                                    .ok()
+-                                    .and_then(|resp| resp.preferred_ip(prefer))
+-                            })
++                            r.lookup(&host, || consult.now())
++                                .ok()
++                                .and_then(|resp| resp.preferred_ip())
+                         });
+                         match answer {
+                             Some(ip) => {
+@@ -4394,7 +4370,7 @@ mod tests {
+         };
+         let consult = Arc::new(Consult::new(
+             Arc::new(rules),
+-            Some(Arc::new(std::sync::Mutex::new(resolver))),
++            Some(Arc::new(crate::dns_tunnel::SharedResolver::new(resolver))),
+             None,
+         ));
+         let (mut c, s) = pair();
+@@ -4454,7 +4430,9 @@ mod tests {
+                 crate::dns_tunnel::Pool::System,
+                 crate::dns_server::DnsServer::udp(server),
+             );
+-            Arc::new(std::sync::Mutex::new(crate::dns_tunnel::Resolver::new(ups)))
++            Arc::new(crate::dns_tunnel::SharedResolver::new(
++                crate::dns_tunnel::Resolver::new(ups),
++            ))
+         });
+         Arc::new(Consult::new(Arc::new(rules), resolver, direct))
+     }
+diff --git a/ShadowRocket/ShadowCore-Windows/core/src/udp_entry.rs b/ShadowRocket/ShadowCore-Windows/core/src/udp_entry.rs
+index a0a1f5cd033a693874f7c44001f86441a8bb1881..140a6e8c79e4fb6c7736d8560fdd9cb365891228 100644
+--- a/ShadowRocket/ShadowCore-Windows/core/src/udp_entry.rs
++++ b/ShadowRocket/ShadowCore-Windows/core/src/udp_entry.rs
+@@ -857,7 +857,7 @@ impl Entry {
+         opts.force_renew = force_renew;
+         let result = resolver.resolve(host, &opts, now)?;
+         let addr = result
+-            .preferred_ip(resolver.prefer_ipv6)
++            .preferred_ip(resolver.prefer_ipv6())
+             .ok_or_else(|| format!("{host} resolved to no address"))?;
+         Ok(SocketAddr::from((addr, port)))
+     }
+@@ -875,7 +875,7 @@ impl Entry {
+         };
+         let result = resolver.resolve(host, &resolver.default_options(), now)?;
+         let addr = result
+-            .preferred_ip(resolver.prefer_ipv6)
++            .preferred_ip(resolver.prefer_ipv6())
+             .ok_or_else(|| format!("{host} resolved to no address"))?;
+         Ok(SocketAddr::from((addr, port)))
+     }
 diff --git a/ShadowRocket/ShadowCore-Windows/docs/PACKETTUNNEL_PARITY_AUDIT_2026-10-12.md b/ShadowRocket/ShadowCore-Windows/docs/PACKETTUNNEL_PARITY_AUDIT_2026-10-12.md
-index e1682ada78fb3b40f9c6626727a42d8f88d4a143..c3f763fb78b5e7c497bbc0e5e77da101e7aec0ee 100644
+index c3f763fb78b5e7c497bbc0e5e77da101e7aec0ee..b111c330d7942c71395ffde2a6b17ca341856fe3 100644
 --- a/ShadowRocket/ShadowCore-Windows/docs/PACKETTUNNEL_PARITY_AUDIT_2026-10-12.md
 +++ b/ShadowRocket/ShadowCore-Windows/docs/PACKETTUNNEL_PARITY_AUDIT_2026-10-12.md
-@@ -2,9 +2,9 @@
+@@ -2,7 +2,9 @@
  
  日期：2026-10-12。状态：审计与改进进行中；**未通过完整复刻或原版性能等价验收**。
  
--当前源码 `25feb49e` 延后 Windows 原生 SS 首次 wire 缓冲分配：先用不消费数据的就绪检查等待输入，再预留大块接收空间；已分配后的稳态仍直接 recv。初始 WouldBlock、超时、EOF 与首字节保留回归通过，完整回归 1657/0/194、exit 0；生产版正在构建，实际内存与吞吐测量待完成。
-+当前源码 `25feb49e` 延后 Windows 原生 SS 首次 wire 缓冲分配：先用不消费数据的就绪检查等待输入，再预留大块接收空间；已分配后的稳态仍直接 recv。初始 WouldBlock、超时、EOF 与首字节保留回归通过，完整回归 1657/0/194、exit 0；生产版构建通过；64 / 256 条初始空闲 SS 连接的私有内存分别降低约 20% / 23%，但相较最初 Windows 基线的并发下载仍有回退。
- 
--最近完成完整回归和性能测量的 Rust 源码为 `4d1f14d2`：Windows 改为零字节 OVERLAPPED 就绪通知，再直接 recv，避免空闲时预先提交大块载荷缓冲，并让已有数据的快路径只调用 recv。完整回归 1656/0/194、exit 0；生产构建 exit 0，64 条空闲 SS 连接相较前一 OVERLAPPED 版驻留内存降低约 19%。最初 Windows 基线下的并发下载回退仍未解决；下方按版本和基线分别记录。
-+前一已验证检查点 `4d1f14d2`：Windows 改为零字节 OVERLAPPED 就绪通知，再直接 recv，避免空闲时预先提交大块载荷缓冲，并让已有数据的快路径只调用 recv。完整回归 1656/0/194、exit 0；生产构建 exit 0，64 条空闲 SS 连接相较前一 OVERLAPPED 版驻留内存降低约 19%。最初 Windows 基线下的并发下载回退仍未解决；下方按版本和基线分别记录。
- 
- ## 判断
- 
-@@ -59,24 +59,37 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
- 
- 这属于**修正测量，不是内核快了八倍**。旧成绩不能简单除以八后继续用于验收，因为完成条件也不充分。B0 的 PID 包含测试器的客户端/源站，外部竞争内核不在其中；输出已经标明作用域。下面另建的进程 A/B 只采集被测 engine PID。
- 
-+## 最新缓冲优化的内存与同版对照
+-当前源码 `25feb49e` 延后 Windows 原生 SS 首次 wire 缓冲分配：先用不消费数据的就绪检查等待输入，再预留大块接收空间；已分配后的稳态仍直接 recv。初始 WouldBlock、超时、EOF 与首字节保留回归通过，完整回归 1657/0/194、exit 0；生产版构建通过；64 / 256 条初始空闲 SS 连接的私有内存分别降低约 20% / 23%，但相较最初 Windows 基线的并发下载仍有回退。
++当前 DNS 缓存候选 `3d0c713b` 正在验证：把短缓存访问与持锁网络 I/O 分离。修复前实际本机探针显示，另一条 DNS 查询等待期间，原本约 31 ms 的缓存命中超过 500 ms 超时；类型检查已通过，运行回归尚未完成。下方已验证内存与性能数据仍属于 `25feb49e`。
 +
-+`25feb49e` 对照已正确转发的 `4d1f14d2`，新建且尚无应用响应的 SS 连接、三轮各 5 秒，engine PID 资源如下：
-+
-+| SS 连接数 | 私有内存前 → 后 | 变化 | 驻留内存前 → 后 | 线程 / 句柄（两版相同） |
-+|---|---:|---:|---:|---:|
-+| 64 | 20.15 → 16.05 MiB | -20.3% | 15.39 → 14.97 MiB | 130 / 725 |
-+| 256 | 71.29 → 54.94 MiB | -22.9% | 45.28 → 43.30 MiB | 514 / 2645 |
-+
-+两版所有空闲窗口的 CPU 时间和周期增量均为 0；128 / 512 条 engine TCP 在窗口中保持，关闭后清理，全部 exit 0。[64 连接原始数据](../core/artifacts/packet-tunnel-audit-2026-10-12/idle-lazy-wire-v1/result.json)、[256 连接原始数据](../core/artifacts/packet-tunnel-audit-2026-10-12/idle-lazy-wire-256/result.json)。这是此场景的进程资源观测；传输数据后缓冲会保留复用，不能推广成所有连接总内存均减少这个比例。线程数量仍随连接数增长。
-+
-+同两版的 AES/ChaCha、上传/下载、c1/c8 矩阵（256 MiB/轮、预热加七轮）112/112 计时样本及全部保活通过，runner exit 0；配对吞吐变化约 -3.5% 至 +2.3%，没有全面加速的结论。[完整统计](../core/artifacts/packet-tunnel-audit-2026-10-12/process-lazy-wire-v1/summary.json)。
-+
- ## 当前性能结果：仍有下载回退
++前一已验证源码 `25feb49e` 延后 Windows 原生 SS 首次 wire 缓冲分配：先用不消费数据的就绪检查等待输入，再预留大块接收空间；已分配后的稳态仍直接 recv。初始 WouldBlock、超时、EOF 与首字节保留回归通过，完整回归 1657/0/194、exit 0；生产版构建通过；64 / 256 条初始空闲 SS 连接的私有内存分别降低约 20% / 23%，但相较最初 Windows 基线的并发下载仍有回退。
  
--以下是审计最初 Windows exe 对照已测 source `4d1f14d2`，**不是 PacketTunnel 实机对比**。同一本机 sing-box SS 节点和源站、Go bulk 客户端；每单元一次预热加交替七轮，每轮总计 128 MiB，验证完整长度、SHA-256、源站确认和 EOF。
-+以下是审计最初 Windows exe 对照最新 source `25feb49e`，**不是 PacketTunnel 实机对比**。同一本机 sing-box SS 节点和源站、Go bulk 客户端；每单元一次预热加交替七轮，每轮总计 256 MiB，验证完整长度、SHA-256、源站确认和 EOF。
+ 前一已验证检查点 `4d1f14d2`：Windows 改为零字节 OVERLAPPED 就绪通知，再直接 recv，避免空闲时预先提交大块载荷缓冲，并让已有数据的快路径只调用 recv。完整回归 1656/0/194、exit 0；生产构建 exit 0，64 条空闲 SS 连接相较前一 OVERLAPPED 版驻留内存降低约 19%。最初 Windows 基线下的并发下载回退仍未解决；下方按版本和基线分别记录。
  
--**112/112 计时 bulk 样本完整**；仅旧版 AES/ChaCha 两项 2 秒保活超时，runner exit 1。最新保活中位数分别 0.53 / 0.51 ms。Go 客户端复用缓冲，吞吐窗口排除进程启动及摘要准备；engine CPU 窗口包含启动/清理，客户端 CPU 不计入 engine。CPU 时间量化问题由同时保留的 cycles 补充；I/O counters 不等于精确网络 syscall 数或传输字节数。
-+**112/112 计时 bulk 样本完整**；仅旧版 AES/ChaCha 两项 2 秒保活超时，runner exit 1。最新保活中位数分别 1.20 / 0.72 ms。Go 客户端复用缓冲，吞吐窗口排除进程启动及摘要准备；engine CPU 窗口包含启动/清理，客户端 CPU 不计入 engine。CPU 时间有量化，因此同时保留 cycles；I/O counters 不等于精确网络 syscall 数或传输字节数。
- 
- | 单元 | 审计前 MiB/s 中位数 | 当前 MiB/s 中位数 | 配对吞吐变化中位数 | cycles/byte 前 → 后 |
- |---|---:|---:|---:|---:|
--| AES-256-GCM，下载，c1 | 297.1 | 297.2 | -1.3% | 2.94 → 3.72 |
--| AES-256-GCM，下载，c8 | 696.1 | 613.3 | -13.0% | 6.19 → 9.28 |
--| AES-256-GCM，上传，c1 | 218.9 | 224.9 | +2.9% | 2.81 → 2.73 |
--| AES-256-GCM，上传，c8 | 570.5 | 609.5 | +6.8% | 5.08 → 5.34 |
--| ChaCha20-Poly1305，下载，c1 | 237.5 | 234.4 | -1.9% | 4.64 → 5.46 |
--| ChaCha20-Poly1305，下载，c8 | 528.5 | 431.6 | -8.6% | 6.99 → 9.04 |
--| ChaCha20-Poly1305，上传，c1 | 204.8 | 206.8 | +3.2% | 3.04 → 3.00 |
--| ChaCha20-Poly1305，上传，c8 | 512.3 | 494.2 | -4.4% | 5.85 → 6.06 |
-+| AES-256-GCM，下载，c1 | 300.0 | 287.0 | -5.2% | 3.21 → 3.94 |
-+| AES-256-GCM，下载，c8 | 721.6 | 661.7 | -8.3% | 6.31 → 9.13 |
-+| AES-256-GCM，上传，c1 | 230.8 | 191.0 | -2.9% | 2.61 → 2.75 |
-+| AES-256-GCM，上传，c8 | 652.5 | 663.3 | +1.0% | 4.85 → 4.90 |
-+| ChaCha20-Poly1305，下载，c1 | 266.2 | 265.8 | -1.5% | 3.67 → 4.27 |
-+| ChaCha20-Poly1305，下载，c8 | 619.8 | 578.0 | -8.8% | 6.90 → 9.32 |
-+| ChaCha20-Poly1305，上传，c1 | 213.2 | 211.7 | +1.7% | 2.78 → 2.80 |
-+| ChaCha20-Poly1305，上传，c8 | 531.8 | 535.6 | +1.8% | 5.55 → 5.57 |
- 
--[原始数据](../core/artifacts/packet-tunnel-audit-2026-10-12/process-native-readiness-final/raw.jsonl)、[CSV](../core/artifacts/packet-tunnel-audit-2026-10-12/process-native-readiness-final/raw.csv)、[完整统计](../core/artifacts/packet-tunnel-audit-2026-10-12/process-native-readiness-final/summary.json)。不能声称没有性能回退；此矩阵也不代替包含同窗口 direct、TLS、QUIC 与真实 TUN 高并发的 W4 验收。前一版及中途失败保留，不能拼接不同运行的百分比。
-+配对百分比按同轮前后比值计算，不能直接由两列各自中位数相除；样本有明显波动。[原始数据](../core/artifacts/packet-tunnel-audit-2026-10-12/process-native-lazy-wire-final/raw.jsonl)、[CSV](../core/artifacts/packet-tunnel-audit-2026-10-12/process-native-lazy-wire-final/raw.csv)、[完整统计](../core/artifacts/packet-tunnel-audit-2026-10-12/process-native-lazy-wire-final/summary.json)。c8 下载 AES / ChaCha 配对变化为 -8.3% / -8.8%，cycles/byte 增加约 44.8% / 35.1%；不能声称性能回退已解决。此矩阵不代替包含 direct、TLS、QUIC 与真实 TUN 高并发的 W4 验收。历史版本和中途失败保留，不拼接不同运行的百分比。
- 
- ## 零字节就绪等待的内存与同版对照
- 
-@@ -123,7 +136,7 @@ PacketTunnel 对应证据：`setupReadAndWriteSourcesForNewlyConnectedSocket:` `
- | HarmonyOS ARM64 | ELF64 AArch64 | 1m08s | 未运行 |
- | macOS ARM64 | Mach-O arm64 | 1m13s | 未运行；Zig 系统库桩链接，保留 xcrun / 原生 SDK 缺失警告 |
- 
--这证明当前条件下能编译这些目标，不代表系统集成、实机可运行或性能等价。各目标日志均在审计目录，命令是 Git Bash 的 `core/scripts/cross.sh <target>`，外层统一 BelowNormal、0x3FFF、14 jobs。
-+最新 `25feb49e` 修改后也重新完成这五个 dev 目标的构建和格式检查，全部 exit 0：[当前五目标身份](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-lazy-wire-matrix.json)。这证明当前条件下能编译这些目标，不代表系统集成、实机可运行或性能等价。各目标日志均在审计目录，命令是 Git Bash 的 `core/scripts/cross.sh <target>`，外层统一 BelowNormal、0x3FFF、14 jobs。
- 
- Bash Windows release 也构建通过（4m34s，exit 0），导入检查无 libunwind.dll；其独立产物 SHA `49ed8af5...` 已保存，8/8 小规模传输样本和全部保活通过（exit 0），只作功能 smoke，不作性能验收。[产物身份](../core/artifacts/packet-tunnel-audit-2026-10-12/release-bash-static-crt.json)、[smoke](../core/artifacts/packet-tunnel-audit-2026-10-12/bash-native-smoke/summary.json)。随后通过 PowerShell 正常构建，Cargo 命中缓存（0.46s、exit 0），常用输出重新确认为已完整测量的 `3f32b184...`，没有手工替换 Cargo 产物。`.gitattributes` 固定本项目 Shell 脚本 LF；Git checkout filter 验证无 CRLF。
- 
-@@ -137,10 +150,10 @@ Bash Windows release 也构建通过（4m34s，exit 0），导入检查无 libun
- 
- ## 体积、身份与复现
- 
--当前 release（`4d1f14d2`）：**11,784,192 B（11.24 MiB）**；SHA-256 `3f32b184c25265955e0fe186ace92ce3ca445c04c503a0d3eaf9165430fcede6`。生产构建 exit 0，3 分 37 秒。[构建日志](../core/artifacts/packet-tunnel-audit-2026-10-12/build-readiness.log)。[导入检查](../core/artifacts/packet-tunnel-audit-2026-10-12/imports-readiness.log) exit 0、未见 libunwind.dll。Wintun 模式仍需要其驱动/DLL。PacketTunnel Mach-O 约 8.57 MiB，架构与系统框架依赖不同，文件大小不能作等价结论。release 保留 unwind，使用 LTO、单 codegen unit 与 strip。
-+当前 release（`25feb49e`）：**11,784,704 B（11.24 MiB）**；SHA-256 `cc7e74369a129d667408a9f096ed47299f76796f6fddb7520e8e2804cd81ad02`。生产构建 exit 0，3 分 42 秒。[构建日志](../core/artifacts/packet-tunnel-audit-2026-10-12/build-lazy-wire.log)。[导入检查](../core/artifacts/packet-tunnel-audit-2026-10-12/imports-lazy-wire.log) exit 0、未见 libunwind.dll。Wintun 模式仍需要其驱动/DLL。PacketTunnel Mach-O 约 8.57 MiB，架构与系统框架依赖不同，文件大小不能作等价结论。release 保留 unwind，使用 LTO、单 codegen unit 与 strip。
- 
- - 起始 HEAD：`34c812719f9e3673e9477179dd2d62af4aeeca40`，保持 `main`；从本检查点开始按用户要求每 5 分钟保存本地 commit，提交不代表验收。
--- 当前已通过回归的源指纹：`4d1f14d291215ba30f30f57936dccbad8bf6296a395ea6cceeaa7755c25aa0a0`；前一测量版本为 `7ffbe102b1678a0eee307c9bdb197a270111746557e950cfd9edd0afa77e4419`。
-+- 当前已通过回归的源指纹：`25feb49ed156382e2ccc3f937c45b47f43f1623b66875d4dd54c102d3fc0e8c4`；前一主要测量版本为 `4d1f14d291215ba30f30f57936dccbad8bf6296a395ea6cceeaa7755c25aa0a0`。
- - 审计前 296 文件快照：`0eed41be6b4e521e310aeedc4af75fd8e5d48cab31e4cc9ddef82a79dd16fc5d`。
- - 审计前 exe SHA-256：`81ebf2260d4a2b7bcf74b7bac34acb86a4fd85b1cc89595b9168915eafa2c86e`。
- - PacketTunnel SHA-256：`973b3142b0e859296f6f3873cbc911a88883999cf5f830cf5a0105855a67c176`，image base `0x100000000`。

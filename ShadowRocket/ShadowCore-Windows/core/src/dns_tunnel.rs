@@ -42,7 +42,8 @@ use crate::tls;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// The pools the engine consults, in the order it declares them.
@@ -277,14 +278,14 @@ impl Default for ResolveOptions {
 /// non-literal connect host through `lookup:options:`, so hop connects
 /// take the configured DNS (and the `[Host]`/`resolve:`-layer consults
 /// inside it), never the system resolver.
-static SHARED_DIAL: std::sync::RwLock<Option<(Instant, Arc<std::sync::Mutex<Resolver>>)>> =
+static SHARED_DIAL: std::sync::RwLock<Option<(Instant, Arc<SharedResolver>)>> =
     std::sync::RwLock::new(None);
 
 /// Install the shared resolver, handing back the `Arc` for the consult —
 /// hop connects and rule consults share the cache and pooled sockets
 /// the way the binary's singleton does.
-pub fn install_shared(resolver: Resolver) -> Arc<std::sync::Mutex<Resolver>> {
-    let resolver = Arc::new(std::sync::Mutex::new(resolver));
+pub fn install_shared(resolver: Resolver) -> Arc<SharedResolver> {
+    let resolver = Arc::new(SharedResolver::new(resolver));
     *SHARED_DIAL.write().expect("dns shared") = Some((Instant::now(), resolver.clone()));
     resolver
 }
@@ -314,10 +315,7 @@ pub fn resolve_dial(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     let shared = SHARED_DIAL.read().expect("dns shared").clone();
     if let Some((epoch, resolver)) = shared {
         if !IN_DIAL_RESOLVE.with(|f| f.replace(true)) {
-            let ans = {
-                let mut guard = resolver.lock().expect("dns shared");
-                dial_addrs(&mut guard, epoch.elapsed().as_secs(), host, port)
-            };
+            let ans = dial_addrs(&resolver, || epoch.elapsed().as_secs(), host, port);
             IN_DIAL_RESOLVE.with(|f| f.set(false));
             return ans;
         }
@@ -356,18 +354,25 @@ fn pick_udp_addr(addrs: &[SocketAddr]) -> Option<SocketAddr> {
 /// over the tunnel's own `preferIPv6`, answered preferred-family first
 /// with the other family next (`connectWithAddress4:address6:`'s pair).
 fn dial_addrs(
-    resolver: &mut Resolver,
-    now: u64,
+    resolver: &SharedResolver,
+    now: impl Fn() -> u64,
     host: &str,
     port: u16,
 ) -> io::Result<Vec<SocketAddr>> {
-    let mut opts = resolver.default_options();
-    opts.want_ipv6 = true;
-    opts.v6_gated = true;
-    let prefer = opts.prefer_ipv6;
-    let ans = resolver
-        .resolve(host, &opts, now)
+    let lookup = resolver
+        .lookup_with(
+            host,
+            || {
+                let mut opts = resolver.default_options();
+                opts.want_ipv6 = true;
+                opts.v6_gated = true;
+                opts
+            },
+            now,
+        )
         .map_err(|e| io::Error::new(io::ErrorKind::NotFound, e))?;
+    let prefer = lookup.prefer_ipv6;
+    let ans = lookup.result;
     let (first, second) = if prefer {
         (ans.ip6.map(IpAddr::V6), ans.ip4.map(IpAddr::V4))
     } else {
@@ -528,7 +533,7 @@ struct H3Upgrade {
 pub struct Resolver {
     upstreams: Upstreams,
     /// `DLWDNSContext.cacheMap` — merged results keyed by `cacheKey || host`.
-    context: HashMap<String, DnsResult>,
+    context: Arc<ResolverContext>,
     /// `dnsSockets` — one live socket per upstream address, reused across
     /// queries and re-dialed in place on failure.
     sockets: HashMap<String, Pooled>,
@@ -556,9 +561,6 @@ pub struct Resolver {
     /// is native `supportsIPv6` only while this holds; otherwise it degrades
     /// to `supportsIP4P` exactly like `queryWithHost:`.
     pub ipv6_enabled: bool,
-    /// `DLWDNSTunnel.preferIPv6` — derived by `updateIPv6Preference`; a caller
-    /// that does not name a preference reads it through `default_options`.
-    pub prefer_ipv6: bool,
     /// `DLWRuleManager.isDNSDirectSystem` — the `dns-direct-system` config:
     /// the `resolve:` tail names `["system"]` when no pool was chosen.
     pub dns_direct_system: bool,
@@ -597,6 +599,125 @@ pub struct Resolver {
     pub rules: Option<std::sync::Arc<crate::rules::Rules>>,
 }
 
+/// Cache reads and preference snapshots must not wait for a socket exchange.
+/// There is one result map: the shared facade and the transport owner both
+/// retain this context, instead of copying it after every query.
+#[derive(Default)]
+struct ResolverContext {
+    entries: RwLock<HashMap<String, DnsResult>>,
+    preference: AtomicBool,
+}
+
+impl ResolverContext {
+    fn default_options(&self) -> ResolveOptions {
+        ResolveOptions {
+            prefer_ipv6: self.preference.load(Ordering::Relaxed),
+            ..ResolveOptions::default()
+        }
+    }
+
+    fn fresh(&self, host: &str, opts: &ResolveOptions, now: u64) -> Option<DnsResult> {
+        let host = host.trim_end_matches('.');
+        // These forms precede the cache in resolve_walk. Keep their special
+        // handling, and never turn force-renew into a cache hit.
+        if opts.force_renew
+            || host.is_empty()
+            || is_local_fqdn(host)
+            || decode_in_addr_arpa(host).is_some()
+        {
+            return None;
+        }
+        let key = if host.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(host.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(host)
+        };
+        let cache = self.entries.read().expect("dns cache");
+        let hit = cache.get(key.as_ref())?;
+        (hit.has_any() && hit.expire > now && !(opts.supports_https && !hit.has_ech()))
+            .then(|| hit.clone())
+    }
+}
+
+/// The shared dial/consult facade. Fresh cache hits take only the short cache
+/// read lock. Misses still serialize transport state (pooled sockets, query
+/// IDs and retries); parallel upstream I/O and stale refresh are separate work.
+pub struct SharedResolver {
+    resolver: Mutex<Resolver>,
+    context: Arc<ResolverContext>,
+}
+
+pub struct LookupResult {
+    result: DnsResult,
+    prefer_ipv6: bool,
+}
+
+impl LookupResult {
+    pub fn has_any(&self) -> bool {
+        self.result.has_any()
+    }
+
+    pub fn preferred_ip(&self) -> Option<IpAddr> {
+        self.result.preferred_ip(self.prefer_ipv6)
+    }
+}
+
+impl SharedResolver {
+    pub fn new(resolver: Resolver) -> Self {
+        Self {
+            context: Arc::clone(&resolver.context),
+            resolver: Mutex::new(resolver),
+        }
+    }
+
+    pub fn default_options(&self) -> ResolveOptions {
+        self.context.default_options()
+    }
+
+    pub fn resolve(
+        &self,
+        host: &str,
+        opts: &ResolveOptions,
+        now: u64,
+    ) -> Result<DnsResult, String> {
+        self.lookup_with(host, || *opts, || now)
+            .map(|lookup| lookup.result)
+    }
+
+    pub fn lookup(&self, host: &str, clock: impl Fn() -> u64) -> Result<LookupResult, String> {
+        self.lookup_with(host, || self.default_options(), clock)
+    }
+
+    fn lookup_with(
+        &self,
+        host: &str,
+        options: impl Fn() -> ResolveOptions,
+        clock: impl Fn() -> u64,
+    ) -> Result<LookupResult, String> {
+        // PacketTunnel resolve:options:callbackQueue:block: (0x1000e0fbc)
+        // invokes a cached completion before starting a network refresh.
+        let opts = options();
+        if let Some(hit) = self.context.fresh(host, &opts, clock()) {
+            return Ok(LookupResult {
+                result: hit,
+                prefer_ipv6: opts.prefer_ipv6,
+            });
+        }
+        let mut resolver = self
+            .resolver
+            .lock()
+            .map_err(|_| "DNS resolver lock poisoned".to_string())?;
+        // Waiting for another transport exchange must not age the timestamp
+        // used to save this answer, or freeze a default family preference.
+        let opts = options();
+        let result = resolver.resolve(host, &opts, clock())?;
+        Ok(LookupResult {
+            result,
+            prefer_ipv6: opts.prefer_ipv6,
+        })
+    }
+}
+
 impl Resolver {
     pub fn new(upstreams: Upstreams) -> Resolver {
         let roots = upstreams
@@ -610,7 +731,7 @@ impl Resolver {
             });
         Resolver {
             upstreams,
-            context: HashMap::new(),
+            context: Arc::new(ResolverContext::default()),
             sockets: HashMap::new(),
             query_counter: 0,
             fake_ip: None,
@@ -628,7 +749,6 @@ impl Resolver {
             },
             tunnel_supports_ipv6: true,
             ipv6_enabled: false,
-            prefer_ipv6: false,
             dns_direct_system: false,
             low_power_wake_until: 0,
             proxy_servers: std::collections::HashMap::new(),
@@ -695,10 +815,15 @@ impl Resolver {
     /// `queryWithHost:`'s caller-independent defaults carrying the tunnel's
     /// `preferIPv6`.
     pub fn default_options(&self) -> ResolveOptions {
-        ResolveOptions {
-            prefer_ipv6: self.prefer_ipv6,
-            ..ResolveOptions::default()
-        }
+        self.context.default_options()
+    }
+
+    pub fn prefer_ipv6(&self) -> bool {
+        self.context.preference.load(Ordering::Relaxed)
+    }
+
+    pub fn set_prefer_ipv6(&mut self, on: bool) {
+        self.context.preference.store(on, Ordering::Relaxed);
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Resolver {
@@ -715,7 +840,7 @@ impl Resolver {
 
     /// Entries the shared context currently holds.
     pub fn cached(&self) -> usize {
-        self.context.len()
+        self.context.entries.read().expect("dns cache").len()
     }
 
     /// The id pair a host query draws: `queryId` odd, `otherId = queryId+1`
@@ -815,12 +940,12 @@ impl Resolver {
                 }
             } else {
                 self.probe.cancel();
-                self.prefer_ipv6 = false;
+                self.set_prefer_ipv6(false);
             }
         } else {
             // No v4 claim and v6 already proven — the v6-only path.
             self.probe.cancel();
-            self.prefer_ipv6 = true;
+            self.set_prefer_ipv6(true);
         }
     }
 
@@ -963,7 +1088,7 @@ impl Resolver {
             let sub = rec.query_value().to_string();
             let key2 = rec.query_cache_key_for_host(host).to_string();
             if !rec.has_assigned_dns_servers() && is_local_fqdn(&sub) {
-                resolve_local(&sub, dns::TYPE_A, self.prefer_ipv6, now)
+                resolve_local(&sub, dns::TYPE_A, self.prefer_ipv6(), now)
             } else {
                 // `rec.servers` is nil for a domain record — the substitute
                 // rides `queryWithHost:servers:`'s empty-list arm (the `0x18`
@@ -1178,7 +1303,7 @@ impl Resolver {
         // sync fold of `syslibResolve` (type 1 — the resolve-layer arms all
         // ask AF_INET).
         if is_local_fqdn(host) {
-            return resolve_local(host, dns::TYPE_A, self.prefer_ipv6, now);
+            return resolve_local(host, dns::TYPE_A, self.prefer_ipv6(), now);
         }
         // `hostKey` — `cacheKey` verbatim when a rule supplied one, the
         // lowercased host otherwise.
@@ -1195,7 +1320,8 @@ impl Resolver {
         let mut prior: Option<DnsResult> = None;
         if !opts.force_renew {
             let wake_active = self.low_power_wake_active(now);
-            if let Some(hit) = self.context.get_mut(&key) {
+            let mut cache = self.context.entries.write().expect("dns cache");
+            if let Some(hit) = cache.get_mut(&key) {
                 // The usable-family gate — `preferIPv6` asks ip6 then ip4,
                 // else ip4 then ip6; an entry carrying neither (an ECH-only
                 // result) reads as a miss either way.
@@ -1595,11 +1721,12 @@ impl Resolver {
         // default ttl for a real address.
         if let Ok(p) = dns::parse(packet) {
             let key = p.question.to_ascii_lowercase();
-            if let Some(entry) = self.context.get(&key) {
+            let cache = self.context.entries.read().expect("dns cache");
+            if let Some(entry) = cache.get(&key) {
                 let ip = match p.qtype {
                     dns::TYPE_A => entry.ip4.map(IpAddr::V4),
                     dns::TYPE_AAAA => entry.ip6.map(IpAddr::V6),
-                    _ => entry.preferred_ip(self.prefer_ipv6),
+                    _ => entry.preferred_ip(self.prefer_ipv6()),
                 };
                 if let Some(ip) = ip {
                     return Ok(record_ip_echo(packet, &ip.to_string(), 60));
@@ -1844,7 +1971,7 @@ impl Resolver {
                     if !supports_ipv6 && qtype == dns::TYPE_AAAA {
                         return PacketVerdict::Answer(empty_echo(&wire));
                     }
-                    return match resolve_local(&name, qtype, self.prefer_ipv6, 0) {
+                    return match resolve_local(&name, qtype, self.prefer_ipv6(), 0) {
                         Ok(res) => {
                             let ip = if qtype == dns::TYPE_AAAA {
                                 res.ip6.map(|a| a.to_string())
@@ -2082,7 +2209,8 @@ impl Resolver {
         // `lowPowerDNSStaleTTLForDomain:` — the entry's stale window comes
         // from the rule manager, not the answer.
         let stale_ttl = self.rules_ref().low_power_dns_stale_ttl(key);
-        let entry = self.context.entry(key.to_string()).or_default();
+        let mut cache = self.context.entries.write().expect("dns cache");
+        let entry = cache.entry(key.to_string()).or_default();
         match ip {
             IpAddr::V4(a) => entry.ip4 = Some(a),
             IpAddr::V6(a) => entry.ip6 = Some(a),
@@ -2101,7 +2229,8 @@ impl Resolver {
         } else {
             self.rules_ref().low_power_dns_stale_ttl(key)
         };
-        match self.context.get_mut(key) {
+        let mut cache = self.context.entries.write().expect("dns cache");
+        match cache.get_mut(key) {
             Some(entry) => {
                 if result.ech.is_some() {
                     entry.ech = result.ech.clone();
@@ -2116,7 +2245,7 @@ impl Resolver {
                 entry.stale_ttl = stale_ttl;
             }
             None => {
-                self.context.insert(key.to_string(), result.clone());
+                cache.insert(key.to_string(), result.clone());
             }
         }
     }
@@ -5040,7 +5169,7 @@ mod tests {
             DnsServer::udp(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 1))),
         );
         let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(120));
-        r.context.insert(
+        r.context.entries.write().unwrap().insert(
             "old.test".into(),
             DnsResult {
                 ip4: Some(Ipv4Addr::new(10, 1, 2, 3)),
@@ -5051,7 +5180,7 @@ mod tests {
         // The resolve re-asks (upstream dead) — the reprieve is observable on
         // the stored entry either way the fold ends.
         let _ = r.resolve("old.test", &ResolveOptions::default(), 30);
-        assert_eq!(r.context["old.test"].expire, 32);
+        assert_eq!(r.context.entries.read().unwrap()["old.test"].expire, 32);
     }
 
     /// `probeKeyWithHost:` — the key is the probe host plus the interface
@@ -5079,7 +5208,7 @@ mod tests {
         r.update_ipv6_preference(0);
         assert!(!r.ipv6_enabled);
         assert!(!r.tunnel_supports_ipv6);
-        assert!(!r.prefer_ipv6);
+        assert!(!r.prefer_ipv6());
     }
 
     /// The happy path: the probe's query is AAAA-only, the v6 answer goes to
@@ -5173,7 +5302,7 @@ mod tests {
         r.iface.supports_ipv4 = false;
         r.ipv6_enabled = true;
         r.update_ipv6_preference(0);
-        assert!(r.prefer_ipv6);
+        assert!(r.prefer_ipv6());
     }
 
     /// `supportsIPv4 || !isIPv6Enabled` with neither claim nor verdict —
@@ -5183,11 +5312,11 @@ mod tests {
         let mut r = resolver("9.9.9.9:53".parse().expect("addr"));
         r.tunnel_supports_ipv6 = false;
         r.ipv6_enabled = false;
-        r.prefer_ipv6 = true; // a stale preference the update must drop
+        r.set_prefer_ipv6(true); // a stale preference the update must drop
         r.probe.in_flight = "key".into();
         r.probe.active = true;
         r.update_ipv6_preference(0);
-        assert!(!r.prefer_ipv6);
+        assert!(!r.prefer_ipv6());
         assert!(r.probe.in_flight.is_empty());
         assert!(!r.probe.active);
     }
@@ -5258,7 +5387,7 @@ mod tests {
     fn default_options_carry_the_derived_preference() {
         let mut r = resolver("9.9.9.9:53".parse().expect("addr"));
         assert!(!r.default_options().prefer_ipv6);
-        r.prefer_ipv6 = true;
+        r.set_prefer_ipv6(true);
         assert!(r.default_options().prefer_ipv6);
     }
 
@@ -5295,10 +5424,134 @@ mod tests {
              pinned.test = 203.0.113.9\nFINAL,DIRECT",
         )
         .expect("rules");
-        let mut r = Resolver::new(Upstreams::new()).with_rules(std::sync::Arc::new(rules));
-        let addrs = dial_addrs(&mut r, 0, "pinned.test", 443).expect("resolve");
+        let r = SharedResolver::new(
+            Resolver::new(Upstreams::new()).with_rules(std::sync::Arc::new(rules)),
+        );
+        let addrs = dial_addrs(&r, || 0, "pinned.test", 443).expect("resolve");
         assert_eq!(addrs, vec![SocketAddr::from(([203, 0, 113, 9], 443))]);
-        assert!(dial_addrs(&mut r, 0, "unmapped.test", 443).is_err());
+        assert!(dial_addrs(&r, || 0, "unmapped.test", 443).is_err());
+    }
+
+    #[test]
+    fn shared_fresh_cache_is_not_blocked_by_the_transport_owner() {
+        let mut resolver = Resolver::new(Upstreams::new());
+        resolver.save_ip("warm.test", "93.184.216.7".parse().unwrap(), 300, 0);
+        let shared = Arc::new(SharedResolver::new(resolver));
+        // A slow exchange holds transport state, as the local process probe
+        // does with its delayed UDP response. Cached reads must still finish.
+        let transport = shared.resolver.lock().unwrap();
+        let reader = Arc::clone(&shared);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = tx.send(reader.resolve("warm.test", &a_only(), 1));
+        });
+        let result = rx.recv_timeout(crate::testscale::dur_ms(250));
+        // Release and join even when the regression returns: never leave a
+        // failed assertion with a worker parked on the test's own mutex.
+        drop(transport);
+        worker.join().unwrap();
+        assert_eq!(
+            result
+                .expect("cache hit waited for transport ownership")
+                .unwrap()
+                .ip4,
+            Some(Ipv4Addr::new(93, 184, 216, 7))
+        );
+    }
+
+    #[test]
+    fn shared_lookup_resamples_time_and_preference_after_transport_wait() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+        let rules = crate::rules::load(
+            "use-local-host-item-for-proxy = true\n[Host]\ndelayed.test = 93.184.216.7\nFINAL,DIRECT",
+        ).unwrap();
+        let shared = Arc::new(SharedResolver::new(
+            Resolver::new(Upstreams::new()).with_rules(Arc::new(rules)),
+        ));
+        let time = Arc::new(AtomicU64::new(1));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut owner = shared.resolver.lock().unwrap();
+        let reader = Arc::clone(&shared);
+        let read_time = Arc::clone(&time);
+        let read_calls = Arc::clone(&calls);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            reader.lookup("delayed.test", || {
+                let now = read_time.load(Ordering::Relaxed);
+                if read_calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    let _ = tx.send(now);
+                }
+                now
+            })
+        });
+        let first = rx.recv_timeout(crate::testscale::dur_secs(1));
+        time.store(100, Ordering::Relaxed);
+        owner.set_prefer_ipv6(true);
+        drop(owner);
+        let answer = worker.join().unwrap().unwrap();
+        assert_eq!(first.unwrap(), 1);
+        assert_eq!(
+            answer.result.expire, 160,
+            "TTL must start at execution time"
+        );
+        assert!(answer.prefer_ipv6, "queued lookup froze the old preference");
+        assert!(calls.load(Ordering::Relaxed) >= 2);
+    }
+
+    #[test]
+    fn shared_cache_preserves_refresh_and_special_name_gates() {
+        let mut resolver = Resolver::new(Upstreams::new());
+        resolver.save_ip("warm.test", "93.184.216.7".parse().unwrap(), 300, 0);
+        resolver.save_ip(
+            "7.216.184.93.in-addr.arpa",
+            "1.1.1.1".parse().unwrap(),
+            300,
+            0,
+        );
+        resolver.context.entries.write().unwrap().insert(
+            "ech-only.test".into(),
+            DnsResult {
+                ech: Some(vec![1, 2, 3]),
+                expire: 300,
+                ..Default::default()
+            },
+        );
+        let shared = SharedResolver::new(resolver);
+        assert_eq!(
+            shared.resolve("WARM.TEST.", &a_only(), 1).unwrap().ip4,
+            Some(Ipv4Addr::new(93, 184, 216, 7))
+        );
+        let mut renew = a_only();
+        renew.force_renew = true;
+        assert!(!shared.resolve("warm.test", &renew, 1).unwrap().has_any());
+        let mut needs_ech = a_only();
+        needs_ech.supports_https = true;
+        assert!(!shared
+            .resolve("warm.test", &needs_ech, 1)
+            .unwrap()
+            .has_any());
+        assert!(shared
+            .resolve("ech-only.test", &a_only(), 1)
+            .unwrap()
+            .ech
+            .is_none());
+        assert_eq!(
+            shared
+                .resolve("7.216.184.93.in-addr.arpa", &a_only(), 1)
+                .unwrap()
+                .ip4,
+            Some(Ipv4Addr::new(93, 184, 216, 7)),
+            "the reverse-name answer precedes the cached entry"
+        );
+        assert!(!shared
+            .resolve("warm.test", &a_only(), 300)
+            .unwrap()
+            .has_any());
+        let mut owner = shared.resolver.lock().unwrap();
+        owner.set_prefer_ipv6(true);
+        assert!(shared.default_options().prefer_ipv6);
+        owner.set_prefer_ipv6(false);
+        assert!(!shared.default_options().prefer_ipv6);
     }
 
     // ---- A49: the dnsSockets pool ----
@@ -6764,7 +7017,14 @@ mod tests {
         r.resolve("x.push.apple.com", &a_only(), 0)
             .expect("resolve");
         handle.join().expect("stub");
-        let hit = r.context.get("x.push.apple.com").expect("cached");
+        let hit = r
+            .context
+            .entries
+            .read()
+            .unwrap()
+            .get("x.push.apple.com")
+            .cloned()
+            .expect("cached");
         assert_eq!(hit.stale_ttl, 21600);
     }
 
@@ -6774,7 +7034,7 @@ mod tests {
     #[test]
     fn a_stale_entry_serves_while_the_wake_window_is_open() {
         let mut r = Resolver::new(Upstreams::new());
-        r.context.insert(
+        r.context.entries.write().unwrap().insert(
             "stale.test".to_string(),
             DnsResult {
                 ip4: Some(Ipv4Addr::new(9, 9, 9, 9)),
@@ -6791,7 +7051,16 @@ mod tests {
             .expect("empty completion")
             .preferred_ip(false)
             .is_none());
-        assert_eq!(r.context.get("stale.test").expect("entry").expire, 102);
+        assert_eq!(
+            r.context
+                .entries
+                .read()
+                .unwrap()
+                .get("stale.test")
+                .expect("entry")
+                .expire,
+            102
+        );
         // `markLowPowerWake` opens the 60s window — the stale hit serves
         // past the reprieve expiry and no second reprieve lands.
         r.mark_low_power_wake(105);
@@ -6799,7 +7068,16 @@ mod tests {
             .resolve("stale.test", &a_only(), 106)
             .expect("stale serve");
         assert_eq!(hit.ip4, Some(Ipv4Addr::new(9, 9, 9, 9)));
-        assert_eq!(r.context.get("stale.test").expect("entry").expire, 102);
+        assert_eq!(
+            r.context
+                .entries
+                .read()
+                .unwrap()
+                .get("stale.test")
+                .expect("entry")
+                .expire,
+            102
+        );
     }
 
     /// The wake mark is gated on `lowPowerMode` — with
@@ -6809,7 +7087,7 @@ mod tests {
         let mut rules = Rules::default();
         rules.low_power_mode = false;
         let mut r = Resolver::new(Upstreams::new()).with_rules(std::sync::Arc::new(rules));
-        r.context.insert(
+        r.context.entries.write().unwrap().insert(
             "stale.test".to_string(),
             DnsResult {
                 ip4: Some(Ipv4Addr::new(9, 9, 9, 9)),
@@ -6835,7 +7113,7 @@ mod tests {
         let mut ups = Upstreams::new();
         ups.push(Pool::System, DnsServer::udp(at));
         let mut r = Resolver::new(ups).with_timeout(Duration::from_millis(200));
-        r.context.insert(
+        r.context.entries.write().unwrap().insert(
             "echonly.test".to_string(),
             DnsResult {
                 ech: Some(vec![1, 2, 3]),
@@ -6859,7 +7137,7 @@ mod tests {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let (at, handle) = capture_stub(0, [0, 0, 0, 0], seen.clone());
         let mut r = resolver(at);
-        r.context.insert(
+        r.context.entries.write().unwrap().insert(
             "stale.test".to_string(),
             DnsResult {
                 ip4: Some(Ipv4Addr::new(9, 9, 9, 9)),
