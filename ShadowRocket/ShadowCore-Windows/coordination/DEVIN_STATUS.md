@@ -2,6 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Verified native DNS checkpoint — 8b187d4b (overall goal WORKING)
+
+- Full release1677/0/194,exit0; production11.33MiB/SHAa992464c; six independent UDP/TCP/TCP+UDP process cases, cache-HOL, proxy bootstrap and real-expiry refresh all pass. Details/evidence immediately below and in docs/PACKETTUNNEL_PARITY_AUDIT_2026-10-12.md.
+- All5currentdevcrossbuilds and ELF/Mach-O format/architecture checks exit0,source stable (`cross-native-dns-v1/result.json`). Target runtime not tested; Darwin library stubs/native SDK limitation remains. No build/test process is still running at this checkpoint.
+- Continue query-number retry timing/partial-result completion and valid plain-DNS proxy policy (`dns-retry-clock-contract.json`, liveIDA SHA973b3142 confirmed), shared multi-query scheduling, other DNS transports and the broader PacketTunnel feature/performance gaps. This checkpoint does not complete the full reconstruction goal.
+
 ### Native DNS production/process verified — 8b187d4b; cross builds running
 
 - Productionbuild0,4m21s;11,885,568B/11.33MiB (+51KiB vsb7),SHAa992464c6ae834b56aa1ab302ff71186f350d3b6c44ab348afbd206f6f679245,imports0/no libunwind.dll (`release-native-dns.json`). Fullrelease1677/0/194 remains verified,source8b187d4b.

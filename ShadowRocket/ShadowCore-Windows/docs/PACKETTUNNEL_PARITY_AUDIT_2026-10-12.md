@@ -2,7 +2,7 @@
 
 日期：2026-10-12。当前完整回归源码 `8b187d4b`；**完整复刻与原版性能等价仍未达成**。
 
-当前完整 release 回归：1677 通过、0 失败、194 忽略。普通缓存先完成、后台刷新和 ECH-only 独立条件保留；原生字面量 UDP/TCP 查询计划已并发发送，原生刷新可被停止唤醒。当前生产版本的六场景进程复测及缓存回归通过，跨平台构建正在复核。不同未缓存查询、加密/混合 DNS、查询重试时序及其它功能缺口继续保留，不把这些进展当成全项目验收。
+当前完整 release 回归：1677 通过、0 失败、194 忽略。普通缓存先完成、后台刷新和 ECH-only 独立条件保留；原生字面量 UDP/TCP 查询计划已并发发送，原生刷新可被停止唤醒。当前生产版本的六场景进程复测、缓存回归和五个跨平台 dev 构建均通过；非 Windows 实机运行仍未验证。不同未缓存查询、加密/混合 DNS、查询重试时序及其它功能缺口继续保留，不把这些进展当成全项目验收。
 
 ## 判断
 
@@ -76,7 +76,7 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 
 DNS debug **155/0/7，exit0**；控制通道 **12/0，exit0**。新回归包括 UDP/TCP 的发送屏障、AAAA 顺序、迟到/重复/错误域名回复、TCP 回退竞争、超时后半包接续、原生取消、缺省能力以及无 question 的 mDNS 回复。首轮全 DNS **119/34/7，exit101** 保留；旧假服务把新增 AAAA 消耗为唯一的 A 回复，现对 AAAA 回 NODATA，明确测试 A-only 的连接计数场景仍保留原来的连接/重连次数断言。双栈合并测试控制 A 回复先到，同时检查 AAAA 先发，旧“AAAA 不必发送”断言按原版证据纠正。[当前 debug 日志](../core/artifacts/packet-tunnel-audit-2026-10-12/native-dns-debug-v4.log)、[旧失败](../core/artifacts/packet-tunnel-audit-2026-10-12/native-dns-family-v1.json)。
 
-新增 [v3 进程基线](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-fanout-before-v3/result.json) 使用自己绑定的 `::1:443` 假服务和 `probe.localhost`，先真正建立成功的本地 IPv6 探测，再观察目标查询，仍复现串行等待。当前 `8b187d4b` 已通过完整 release 回归；生产 exe 与实际进程 after 已通过；交叉构建尚在验证。混合/加密/代理 DNS、主机名引导、连接探测仍使用旧传输驱动；不同未缓存查询仍争用核心执行锁。这些限制尚未解除。
+新增 [v3 进程基线](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-fanout-before-v3/result.json) 使用自己绑定的 `::1:443` 假服务和 `probe.localhost`，先真正建立成功的本地 IPv6 探测，再观察目标查询，仍复现串行等待。当前 `8b187d4b` 已通过完整 release 回归；生产 exe、实际进程 after 和五目标 dev 交叉构建均已验证；非 Windows 实机运行未验证。混合/加密/代理 DNS、主机名引导、连接探测仍使用旧传输驱动；不同未缓存查询仍争用核心执行锁。这些限制尚未解除。
 
 `a2093513` 首轮完整 release **1671/6/194，exit101，78.32s**。[失败记录](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-fanout-v1-14.json)。五项入站/UDP 用例的独立固定 IPv4 假服务也只收一次，另一控制通道用例假定 A 先回复、总共只发三问。后续 `8b187d4b` 仅修正这些测试：IPv4 假服务对 AAAA 回 NODATA；控制用例明确检查四问顺序与对应的双栈/IPv6 提前完成内容。代理选择、目的地址、封装和流创建断言保留，六项 debug 独立复测均 exit0；随后完整 release 重跑1677/0/194、exit0，前次失败保留。
 
@@ -200,6 +200,8 @@ PacketTunnel 对应证据：`setupReadAndWriteSourcesForNewlyConnectedSocket:` `
 | Android ARM64 | ELF64 AArch64 | 1m08s | 未运行 |
 | HarmonyOS ARM64 | ELF64 AArch64 | 1m08s | 未运行 |
 | macOS ARM64 | Mach-O arm64 | 1m13s | 未运行；Zig 系统库桩链接，保留 xcrun / 原生 SDK 缺失警告 |
+
+当前 `8b187d4b` 的五个 dev 构建、ELF/Mach-O 架构/格式检查均 exit0，前后源码不变：[原生 DNS 五目标记录](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-native-dns-v1/result.json)。Windows 新增的非阻塞 TCP 建连对应 Unix 实现也参加了这些构建。macOS 仍使用 Zig 系统库桩，native SDK/xcrun 缺失边界保留；这些结果不代表已在目标平台运行。
 
 `25feb49e` 的五目标结果保留在 [缓冲优化检查点](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-lazy-wire-matrix.json)。`49d0fff8` 的五目标记录保留在 [DNS重入检查点](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-dns-scope-matrix.json)。上一检查点 `b7c2584f` 也重新完成五个 dev 目标的构建和格式检查，全部 exit 0：[后台刷新五目标身份](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-dns-refresh-matrix.json)。这证明当前条件下能编译这些目标，不代表系统集成、实机可运行或性能等价。各目标日志均在审计目录，命令是 Git Bash 的 `core/scripts/cross.sh <target>`，外层统一 BelowNormal、0x3FFF、14 jobs。
 
