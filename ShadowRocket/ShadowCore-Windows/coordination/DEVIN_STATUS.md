@@ -2,11 +2,11 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
-### Current source — background refresh (b7c2584f, full regression passed)
+### Current verified checkpoint — b7c2584f (background refresh verified; goal WORKING)
 
 - Source b7c2584f4d972c02d76edf40da4151decc7df9ad6059b0dcd0709627ba130b55. PacketTunnel resolveECH0x1000e0334 requires a fresh nonempty ECH blob for its cache completion, unlike ordinary lookup options0x40, which may return an address while refreshing ECH. ECH-only entries may have no IPs. The existing network completion matrix remains unchanged, matching processWithIp0x1000a46d0 rather than inventing a stricter network rule.
 - Refresh coalescing now includes the complete ResolveOptions (normalized force-renew) so different routes/family intents are not merged. The stop test queues the same host with a different route and checks that only exact duplicates coalesce.
-- Debug refresh5/0 and ECH-only2/0 pass,exit0 (`dns-refresh-debug-tests-v4.log`, `dns-refresh-ech-only-tests.log`). Zero-wake fix and deterministic HTTP fixture remain. Full release1668/0/194 exit0,14threads,70.38s,source stable (`full-native-dns-refresh-v3-14.log/json`). Production build running; real-expiry after-probe pending.
+- Debug refresh5/0 and ECH-only2/0 pass,exit0 (`dns-refresh-debug-tests-v4.log`, `dns-refresh-ech-only-tests.log`). Zero-wake fix and deterministic HTTP fixture remain. Full release1668/0/194 exit0,14threads,70.38s,source stable (`full-native-dns-refresh-v3-14.log/json`). Production build exit0,6m15s; exe11,833,344B /11.29MiB, SHA fdc12cf13ecc6cd61ad2d51dc62f5509f3fc9abcf2f275c7c587bede3d5c90b8; imports0/no libunwind.dll. Real-expiry probes after62s return oldIP before withheld response (18.71ms /27.67ms), then newIP afterward; exactly2DNSqueries andcleanTCP,exit0. Idleafter3s CPUtime/cycles0,threads2to5,private3.45MiB (no origin-of-extra-threads claim). Both prior DNS probes stillpass. All5currentdevcrossbuilds/formatchecks exit0; runtimeunverified.
 - The a2a7843d release test build was explicitly stopped (owned Cargo15000/Rustc50980 only) to include these evidence-driven fixes; exit -1, not a timeout/restart success. Prior e57 full1665/1/194 failure remains recorded.
 
 ### Current candidate — refresh wake sentinel and fixture lifetime (a2a7843d)

@@ -1,20 +1,8 @@
 # ShadowCore-Windows 与 PacketTunnel 对齐审计
 
-日期：2026-10-12。状态：审计与改进进行中；**未通过完整复刻或原版性能等价验收**。
+日期：2026-10-12。当前已验证源码 `b7c2584f`；**完整复刻与原版性能等价仍未达成**。
 
-当前候选 `b7c2584f` 进一步区分原版 ECH-only 的缓存条件，并按完整查询选项去重刷新任务。7项定向测试与完整 release 回归1668/0/194、exit0已通过；生产进程复测待完成。旧的全套失败和主动中止编译记录均保留，尚不据此宣称完整复刻或性能等价。
-
-当前刷新候选 `a2a7843d` 修正零时钟下未设置唤醒标记的边界，并修复一个固定300ms关闭的 HTTP 测试源站生命周期。前一候选完整回归有1项失败，原始日志保留；定向调试回归通过，新的完整 release 验证仍在进行。
-
-当前候选 `e57e0fa8` 正在验证缓存先完成、刷新在后台执行的行为，并接入 UDP 域名解析和控制查询。实际缓存过期基线显示，旧版等待刷新约531ms后才返回新答案；原版应先交付可用旧缓存。类型检查通过，运行回归尚未完成。下方已验证结果仍按各自源码身份记录。
-
-前一已验证源码 `49d0fff8`：完整回归 **1663/0/194，exit 0**；DNS 缓存访问与传输锁分离，且补齐过代理查询的重入作用域。两个实际进程对照均通过，五个跨平台 dev 目标也已构建并检查格式；这些结果不构成原版功能或性能等价验收。
-
-已验证 DNS 缓存检查点 `3d0c713b`：把短缓存访问与持锁网络 I/O 分离。修复前实际本机探针显示，另一条 DNS 查询等待期间，原本约 31 ms 的缓存命中超过 500 ms 超时；类型检查和完整回归 1660/0/194、exit 0 已通过，生产版与实际进程复测均通过：慢 DNS 被扣住时，缓存请求约 4.46 ms 完成，快域名没有重复查询。下方 SS 内存与性能数据仍属于 `25feb49e`。
-
-前一已验证源码 `25feb49e` 延后 Windows 原生 SS 首次 wire 缓冲分配：先用不消费数据的就绪检查等待输入，再预留大块接收空间；已分配后的稳态仍直接 recv。初始 WouldBlock、超时、EOF 与首字节保留回归通过，完整回归 1657/0/194、exit 0；生产版构建通过；64 / 256 条初始空闲 SS 连接的私有内存分别降低约 20% / 23%，但相较最初 Windows 基线的并发下载仍有回退。
-
-前一已验证检查点 `4d1f14d2`：Windows 改为零字节 OVERLAPPED 就绪通知，再直接 recv，避免空闲时预先提交大块载荷缓冲，并让已有数据的快路径只调用 recv。完整回归 1656/0/194、exit 0；生产构建 exit 0，64 条空闲 SS 连接相较前一 OVERLAPPED 版驻留内存降低约 19%。最初 Windows 基线下的并发下载回退仍未解决；下方按版本和基线分别记录。
+当前完整 release 回归：1668 通过、0 失败、194 忽略。普通缓存需要刷新时已能先返回旧答案，再后台更新；ECH-only 缓存采用独立条件。实际过期、缓存并发访问、DNS 过代理重入和五个跨平台 dev 构建均有记录。传输中的即时取消、多上游并发及其它功能缺口继续保留，不把这些进展当成全项目验收。
 
 ## 判断
 
@@ -38,7 +26,7 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 | OpenConnect | CSTP 存在，DTLS 数据通道缺失 | `backend/openconnect.rs` 明确记录；TCP 内承载会影响丢包场景表现 |
 | Provider 控制 | 多项 app-message 操作、运行中后端重载等仍未实现 | A107 动作表是调查记录，不是实现完成证明 |
 | Windows TUN/调度 | Wintun 存在且有历史管理员验证；事件调度尚不等价 | Windows 入站仍使用每连接 pipe/poll 线程，`RelayPool` 仅在 Unix 编译；本轮 SOCKS/SS 数字不代表 TUN 高并发 |
-| DNS/测速调度 | 新鲜缓存已绕开传输锁；未命中查询与刷新仍需改进 | 已修复慢查询阻塞缓存命中和 DNS 过代理重入；上游并发、后台刷新、超时探针主动取消及测速中间结果时序仍未完整对齐 |
+| DNS/测速调度 | 缓存快路径、普通后台刷新及重入已修复；网络调度仍需改进 | 刷新按完整选项去重，ECH-only 缓存独立判断；多上游并发、传输即时取消及测速中间结果时序仍未完整对齐 |
 
 ## 本次修复和减少的开销
 
@@ -76,6 +64,22 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 
 这属于**修正测量，不是内核快了八倍**。旧成绩不能简单除以八后继续用于验收，因为完成条件也不充分。B0 的 PID 包含测试器的客户端/源站，外部竞争内核不在其中；输出已经标明作用域。下面另建的进程 A/B 只采集被测 engine PID。
 
+## 普通缓存先完成，后台刷新
+
+原版 `resolve:options:callbackQueue:block:`（`0x1000e0fbc`）先完成可用缓存回调，再决定刷新。`resolveECH:options:callbackQueue:block:`（`0x1000e0334`）则只接受新鲜且非空的 ECH 缓存，允许该缓存没有 IP；不能把普通地址缓存的提前完成套用到 ECH-only。网络响应的 IP/ECH 完成矩阵保持原版 `0x1000a46d0` 行为。
+
+实际进程使用本机 DNS/SOCKS 假服务，DNS TTL=1 被内核按规则钳为60，真正等待62秒使缓存过期，再扣住刷新回复：
+
+- 修复前首次过期查询等待约531ms，释放网络回复后才返回新地址。
+- 当前两次复测均在网络回复释放前返回旧地址，分别约19ms /28ms；随后缓存更新，后续查询返回新地址。
+- 每次只有一次初始 DNS 查询和一次刷新，TCP 流清理正常，after exit0。
+
+[修复前](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-refresh-before/result.json)、[修复后](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-refresh-after/result.json)、[含空闲观测的重复验证](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-refresh-after-idle/result.json)。最后一次刷新后3秒窗口内，engine CPU时间和周期增量均为0，私有内存约3.45MiB、working set约6.80MiB；进程线程数2→5，包含运行时/系统线程，未进一步归因。源码只懒创建一个刷新worker，不按查询创建线程。
+
+刷新队列按域名和完整 ResolveOptions 去重，避免合并不同路由意图；共用原缓存和传输状态，不复制整张表或配置。停止会丢弃排队工作并等待当前传输结束，**尚未实现所有传输的即时取消**。未命中查询的上游派发仍串行。原版要求的 AAAA先于A、全上游先派发、共享最早期限定时器等证据已整理在 [并发 DNS 契约](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-async-contract.json)，不能用后台线程替代这些最终要求。
+
+历史验证保留：e57e0fa8全套1665/1/194，HTTP测试源站300ms关闭与后续请求竞争；隔离10/10通过不改写原失败。只将该假源站改为随连接结束，并加400ms暂停验证，原有响应和重连断言保留。未设置唤醒标记0也不再误当时钟0的活跃窗口。a2a7843d编译因补入ECH-only契约修正而主动中止，exit -1；当前候选随后完整回归1668/0/194，exit0。
+
 ## DNS 实际进程验证
 
 所有端点均为本机假服务，使用真实生产 exe 和 SOCKS 请求：
@@ -83,7 +87,7 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 - **慢查询与缓存命中**：`25feb49e` 的缓存请求在另一条 DNS 响应被扣住时超过 500 ms 超时；`49d0fff8` 在同场景约 **4.37 ms** 完成。快域名始终只有最初一次 DNS 查询，慢请求释放后也正常完成，连接全部清理，after exit 0。[修复前](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-cache-block-before/result.json)、[当前修复后](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-cache-block-after-scope/result.json)。
 - **DNS 过代理重入**：使用明确命名 hop，DNS 通过本机 SOCKS 节点，最终数据连接走独立直连源站，以隔离 DNS 引导路径。`3d0c713b` 的 IP 节点对照成功，但 localhost 节点在 1 秒超时且没有连接代理；`49d0fff8` 两种节点均成功，localhost 约 **39 ms**，after exit 0。[同一隔离场景的 before](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-proxy-scope-isolated-before/result.json)、[after](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-proxy-scope-isolated-after/result.json)。
 
-原版证据：`lookup:options:queue:block:` `0x1000dfce4` 异步派发；`resolve:options:callbackQueue:block:` `0x1000e0fbc` 先调用缓存完成，再决定是否刷新。当前仅新鲜缓存可以绕开传输互斥；未命中查询、多个上游和初始过期缓存刷新仍同步执行。重入时保留既有系统引导回退，未实现完整异步解析器。
+原版证据：`lookup:options:queue:block:` `0x1000dfce4` 异步派发；`resolve:options:callbackQueue:block:` `0x1000e0fbc` 先调用缓存完成，再决定是否刷新。当前普通缓存先完成且后台刷新；ECH-only 缓存使用独立条件。未命中查询和多个上游仍同步执行，尚未实现完整异步解析器；重入时保留既有系统引导回退。
 
 测试边界保留：最初 builtin-PROXY 场景的 IP 对照也失败，不能用于隔离 hostname 重入。未隔离的 after 场景已完成 DNS 代理查询，但随后第二次普通 localhost 连接走了现有 localhost.local 规范化路径并超时；该行为没有混入重入修复的成功结论，仍待审。
 
@@ -164,7 +168,7 @@ PacketTunnel 对应证据：`setupReadAndWriteSourcesForNewlyConnectedSocket:` `
 | HarmonyOS ARM64 | ELF64 AArch64 | 1m08s | 未运行 |
 | macOS ARM64 | Mach-O arm64 | 1m13s | 未运行；Zig 系统库桩链接，保留 xcrun / 原生 SDK 缺失警告 |
 
-`25feb49e` 的五目标结果保留在 [缓冲优化检查点](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-lazy-wire-matrix.json)。当前 `49d0fff8` 也重新完成五个 dev 目标的构建和格式检查，全部 exit 0：[当前五目标身份](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-dns-scope-matrix.json)。这证明当前条件下能编译这些目标，不代表系统集成、实机可运行或性能等价。各目标日志均在审计目录，命令是 Git Bash 的 `core/scripts/cross.sh <target>`，外层统一 BelowNormal、0x3FFF、14 jobs。
+`25feb49e` 的五目标结果保留在 [缓冲优化检查点](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-lazy-wire-matrix.json)。`49d0fff8` 的五目标记录保留在 [DNS重入检查点](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-dns-scope-matrix.json)。当前 `b7c2584f` 也重新完成五个 dev 目标的构建和格式检查，全部 exit 0：[当前五目标身份](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-dns-refresh-matrix.json)。这证明当前条件下能编译这些目标，不代表系统集成、实机可运行或性能等价。各目标日志均在审计目录，命令是 Git Bash 的 `core/scripts/cross.sh <target>`，外层统一 BelowNormal、0x3FFF、14 jobs。
 
 Bash Windows release 也构建通过（4m34s，exit 0），导入检查无 libunwind.dll；其独立产物 SHA `49ed8af5...` 已保存，8/8 小规模传输样本和全部保活通过（exit 0），只作功能 smoke，不作性能验收。[产物身份](../core/artifacts/packet-tunnel-audit-2026-10-12/release-bash-static-crt.json)、[smoke](../core/artifacts/packet-tunnel-audit-2026-10-12/bash-native-smoke/summary.json)。随后通过 PowerShell 正常构建，Cargo 命中缓存（0.46s、exit 0），常用输出重新确认为已完整测量的 `3f32b184...`，没有手工替换 Cargo 产物。`.gitattributes` 固定本项目 Shell 脚本 LF；Git checkout filter 验证无 CRLF。
 
@@ -178,10 +182,10 @@ Bash Windows release 也构建通过（4m34s，exit 0），导入检查无 libun
 
 ## 体积、身份与复现
 
-当前 release（`49d0fff8`）：**11,793,920 B（11.25 MiB）**；SHA-256 `ff38d69c4dd9bf07edd88455cfef5bbd700a4790591205b07c88307989d62dee`。生产构建 exit 0，3 分 40 秒。[构建日志](../core/artifacts/packet-tunnel-audit-2026-10-12/build-dns-scope.log)。[导入检查](../core/artifacts/packet-tunnel-audit-2026-10-12/imports-dns-scope.log) exit 0、未见 libunwind.dll。Wintun 模式仍需要其驱动/DLL。PacketTunnel Mach-O 约 8.57 MiB，架构与系统框架依赖不同，文件大小不能作等价结论。release 保留 unwind，使用 LTO、单 codegen unit 与 strip。
+当前 release（`b7c2584f`）：**11,833,344 B（11.29 MiB）**；SHA-256 `fdc12cf13ecc6cd61ad2d51dc62f5509f3fc9abcf2f275c7c587bede3d5c90b8`。生产构建 exit 0，6 分 15 秒。[构建日志](../core/artifacts/packet-tunnel-audit-2026-10-12/build-dns-refresh-v3.log)。[导入检查](../core/artifacts/packet-tunnel-audit-2026-10-12/imports-dns-refresh-v3.log) exit 0、未见 libunwind.dll。Wintun 模式仍需要其驱动/DLL。PacketTunnel Mach-O 约 8.57 MiB，架构与系统框架依赖不同，文件大小不能作等价结论。release 保留 unwind，使用 LTO、单 codegen unit 与 strip。
 
 - 起始 HEAD：`34c812719f9e3673e9477179dd2d62af4aeeca40`，保持 `main`；从本检查点开始按用户要求每 5 分钟保存本地 commit，提交不代表验收。
-- 当前已通过回归的源指纹：`49d0fff8ae44858503753f9c5ea92feeb97afe6e349cf5a511308bb38527e551`；SS 内存与吞吐数据主要对应 `25feb49ed156382e2ccc3f937c45b47f43f1623b66875d4dd54c102d3fc0e8c4`，所有旧 exe / 原始记录保留。
+- 当前已通过回归的源指纹：`b7c2584f4d972c02d76edf40da4151decc7df9ad6059b0dcd0709627ba130b55`；SS 内存与吞吐数据主要对应 `25feb49ed156382e2ccc3f937c45b47f43f1623b66875d4dd54c102d3fc0e8c4`，所有旧 exe / 原始记录保留。
 - 审计前 296 文件快照：`0eed41be6b4e521e310aeedc4af75fd8e5d48cab31e4cc9ddef82a79dd16fc5d`。
 - 审计前 exe SHA-256：`81ebf2260d4a2b7bcf74b7bac34acb86a4fd85b1cc89595b9168915eafa2c86e`。
 - PacketTunnel SHA-256：`973b3142b0e859296f6f3873cbc911a88883999cf5f830cf5a0105855a67c176`，image base `0x100000000`。
