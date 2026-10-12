@@ -64,6 +64,12 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 
 这属于**修正测量，不是内核快了八倍**。旧成绩不能简单除以八后继续用于验收，因为完成条件也不充分。B0 的 PID 包含测试器的客户端/源站，外部竞争内核不在其中；输出已经标明作用域。下面另建的进程 A/B 只采集被测 engine PID。
 
+## 多上游发送的实际差距
+
+`b7c2584f` 的本地进程基线已复现串行等待：先扣住第一个 UDP 上游的回复，再仅放开第二个上游；第二个上游没有收到目标查询，客户端直到放开第一个回复才完成，约 1029 / 1042 ms，返回第一个地址。两个配置均先发 A。测试只使用本机 DNS/SOCKS 假服务，TCP 流清理通过，整体 exit 1。[原始结果](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-fanout-before-v2/result.json)。第一次 v1 的双栈观察混入了启动 IPv6 探测，不能单独作为目标查询的证据；v2 对探测立即返回本地 NODATA，并只用目标域名判断发送屏障，v1 原记录保留。
+
+原版 `writeDNSQuery:type:`（`0x1000e36e0`）不等待上一个上游；`writeTo:type:`（`0x1000d9be4`）在支持双栈时先发送 AAAA、再发送 A。并发传输、响应归属、取消和最早期限调度仍在实现中；上述失败不是 PacketTunnel 与 Windows 的吞吐对照。
+
 ## 普通缓存先完成，后台刷新
 
 原版 `resolve:options:callbackQueue:block:`（`0x1000e0fbc`）先完成可用缓存回调，再决定刷新。`resolveECH:options:callbackQueue:block:`（`0x1000e0334`）则只接受新鲜且非空的 ECH 缓存，允许该缓存没有 IP；不能把普通地址缓存的提前完成套用到 ECH-only。网络响应的 IP/ECH 完成矩阵保持原版 `0x1000a46d0` 行为。

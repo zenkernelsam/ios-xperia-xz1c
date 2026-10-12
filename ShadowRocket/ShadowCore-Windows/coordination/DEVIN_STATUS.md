@@ -2,6 +2,11 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### DNS fanout baseline — b7c2584f (WORKING; no fanout implementation yet)
+
+- Local process `dns-fanout-before-v2/result.json`: held first UDP upstream prevents any target query reaching the second; only releasing the first completes lookup, 1029/1042ms, first address7. Target A goes first. Both TCP cleanup checks pass; probe exit1. The first v1 dual-stack observation included startup IPv6 probing and is not isolated target evidence; v2 answers that probe locally with NODATA and uses target-only barriers. All raw records retained.
+- PacketTunnel writeDNSQuery0x1000e36e0 and writeTo0x1000d9be4 confirm all eligible sockets dispatch without waiting, AAAA before A. Next: owned concurrent transport work and completion/cancellation, preserving fallback/cache semantics. Source remains b7c2584f, full1668/0/194 is the previous verified checkpoint, not a pass for future changes.
+
 ### Current verified checkpoint — b7c2584f (background refresh verified; goal WORKING)
 
 - Source b7c2584f4d972c02d76edf40da4151decc7df9ad6059b0dcd0709627ba130b55. PacketTunnel resolveECH0x1000e0334 requires a fresh nonempty ECH blob for its cache completion, unlike ordinary lookup options0x40, which may return an address while refreshing ECH. ECH-only entries may have no IPs. The existing network completion matrix remains unchanged, matching processWithIp0x1000a46d0 rather than inventing a stricter network rule.
