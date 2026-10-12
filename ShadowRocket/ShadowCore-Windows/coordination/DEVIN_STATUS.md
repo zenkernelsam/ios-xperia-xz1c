@@ -2,11 +2,11 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
-### Current candidate — source 4d1f14d2 (validation in progress)
+### Current verified source — 4d1f14d2 (performance pending)
 
 - Windows now tries nonblocking recv first and waits with a zero-byte OVERLAPPED only on WouldBlock. No payload buffer is posted while idle. A readiness notification is not EOF; data/EOF comes from recv. Competing readers keep one absolute deadline. Cancel/drain remains mandatory. Removed the production-only unused TcpStream import.
 - PacketTunnel readiness evidence: setupReadAndWriteSourcesForNewlyConnectedSocket 0x10021b31c; doReadData 0x10021c1cc. Native Windows probe passed data, already-ready, FIN and cancellation cases without consuming payload (`zero-byte-overlapped-probe.json`).
-- Candidate source 4d1f14d291215ba30f30f57936dccbad8bf6296a395ea6cceeaa7755c25aa0a0. Test executable build is running (`build-readiness-tests.log`). No test/performance result is claimed for this candidate yet.
+- Current source 4d1f14d291215ba30f30f57936dccbad8bf6296a395ea6cceeaa7755c25aa0a0. Test build exit 0, 5m46s. I/O 15/0, exit 0; complete release regression 1656/0/194, exit 0, 62.52s, 14 threads, source stable. Evidence: `readiness-io.log/json`, `full-native-readiness-14.log/json`. Production build running (`build-readiness.log`); performance remains pending. Implementation checkpoint 9120710b.
 - Measured previous 7ffbe102 vs 207175ce: process-overlapped-v1, 56/56 timed downloads and all keepalives pass, exit 0. Paired throughput AES c1 +0.5%, c8 -1.5%; ChaCha c1 -4.5%, c8 -0.2%; c8 cycles -1.2%/-0.6%. No clear bulk speedup.
 - Idle 64 SS flows, 3 x 5s: 7ffbe102 has zero measured CPU-time/cycle increments, 207175ce median 74M cycles/s. Working set 15.52 ->18.98 MiB, private 20.25 ->20.12 MiB, handles 726->725. All 128 engine TCP flows remain established during measurement and clean up afterward, exit 0. Memory regression motivates the current candidate; its benefit remains unmeasured.
 - Checkpoint 95568cdd saved the previous audited implementation. The user-requested five-minute local commit automation is active; preserve all unrelated dirty work.
