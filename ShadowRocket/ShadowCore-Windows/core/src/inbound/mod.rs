@@ -4883,6 +4883,13 @@ mod tests {
     /// each reply is `HTTP/1.1 200 OK` with a `res-N` body — then holds
     /// briefly so the proxy sees the close after the last answer.
     fn canned_origin(requests: usize) -> (std::net::SocketAddr, std::sync::mpsc::Receiver<String>) {
+        canned_origin_lifetime(requests, false)
+    }
+
+    fn canned_origin_lifetime(
+        requests: usize,
+        until_peer_closes: bool,
+    ) -> (std::net::SocketAddr, std::sync::mpsc::Receiver<String>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -4917,7 +4924,13 @@ mod tests {
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(300));
+            if until_peer_closes {
+                // Keep a keep-alive origin alive until the proxy retires it;
+                // a fixed sleep can race a delayed next client request.
+                while s.read(&mut b).map(|n| n > 0).unwrap_or(false) {}
+            } else {
+                std::thread::sleep(Duration::from_millis(300));
+            }
         });
         (addr, rx)
     }
@@ -5028,8 +5041,8 @@ mod tests {
     /// `lookupWithPendingData:`).
     #[test]
     fn a_pipelined_request_to_a_new_authority_redials() {
-        let (a_addr, a_got) = canned_origin(1);
-        let (b_addr, b_got) = canned_origin(1);
+        let (a_addr, a_got) = canned_origin_lifetime(1, true);
+        let (b_addr, b_got) = canned_origin_lifetime(1, true);
         let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
         let direct: Arc<dyn Backend> = Arc::new(ByName(
             Arc::clone(&targets),
@@ -5051,6 +5064,9 @@ mod tests {
             "the first reply arrived: {}",
             String::from_utf8_lossy(&rep)
         );
+        // Deliberately exceed the old fixture's 300 ms lifetime. The old
+        // origin remains open until the authority change retires it.
+        thread::sleep(Duration::from_millis(400));
         c.write_all(b"GET http://b.test/2 HTTP/1.1\r\nHost: b.test\r\n\r\n")
             .unwrap();
         let rep = read_until_count(&mut c, b"res-0", 1);

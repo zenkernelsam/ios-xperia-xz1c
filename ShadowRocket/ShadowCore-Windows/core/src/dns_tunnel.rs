@@ -690,8 +690,8 @@ impl ResolverContext {
     }
 
     fn wake_active(&self, now: u64) -> bool {
-        self.low_power_mode.load(Ordering::Relaxed)
-            && now <= self.wake_until.load(Ordering::Relaxed)
+        let until = self.wake_until.load(Ordering::Relaxed);
+        self.low_power_mode.load(Ordering::Relaxed) && until != 0 && now <= until
     }
 
     fn cached_lookup(&self, host: &str, opts: &ResolveOptions, now: u64) -> Option<CachedLookup> {
@@ -5887,6 +5887,16 @@ mod tests {
         upstreams.push(Pool::Fallback, DnsServer::udp(address));
         let mut resolver = Resolver::new(upstreams);
         resolver.save_ip("ech-refresh.test", "93.184.216.7".parse().unwrap(), 300, 0);
+        // Zero is the unset wake marker, even at the relative clock's
+        // origin. A stale-capable domain must still refresh missing ECH.
+        resolver
+            .context
+            .entries
+            .write()
+            .unwrap()
+            .get_mut("ech-refresh.test")
+            .unwrap()
+            .stale_ttl = 1800;
         let shared = Arc::new(SharedResolver::new(resolver));
         let opts = ResolveOptions {
             supports_https: true,
@@ -5895,7 +5905,7 @@ mod tests {
         let reader = Arc::clone(&shared);
         let (tx, rx) = std::sync::mpsc::channel();
         let caller = thread::spawn(move || {
-            let _ = tx.send(reader.resolve("ech-refresh.test", &opts, 1));
+            let _ = tx.send(reader.resolve("ech-refresh.test", &opts, 0));
         });
         let early = rx.recv_timeout(crate::testscale::dur_ms(100));
         let started = seen.recv_timeout(crate::testscale::dur_secs(1));

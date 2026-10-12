@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Current candidate — refresh wake sentinel and fixture lifetime (a2a7843d)
+
+- Source a2a7843d476502ad6c1b004031f7148133878240e82aa6271f9570c9a2fc84f1. Unset wake deadline0 no longer opens a low-power window at relative time0; the ECH refresh regression now uses a stale-capable entry at clock0 to cover it.
+- e57e0fa8 full release is FAILED:1665 passed/1 failed/194 ignored,exit101,249.57s. Failure is inbound::tests::a_pipelined_request_to_a_new_authority_redials (empty second reply). Original log retained. Isolated same-exe run passed10/10; this does not erase the full failure.
+- That fixture has no DNS resolver. Its origin previously closed300ms after replying, racing a delayed second authority request. Only this test now keeps its canned origins open until the proxy closes them, with a deliberate400ms client pause. Existing payload/redial assertions are unchanged. Debug fixture pass1/0,exit0.
+- Debug refresh family pass5/0,exit0, including strengthened zero-wake case. New release test build running (`build-dns-refresh-tests-v2.log`); no full candidate/runtime-after result yet.
+
 ### Current candidate — cached completion with background refresh (e57e0fa8)
 
 - Source e57e0fa89d478cd8d1bf56cfdbb3eccd43ca212c8205aceb7a48cc0c29ce2027. Cached address results can complete before expired/HTTPS-ECH refresh; force-renew and unusable/special-name gates stay separate. Original context0x1001c336c treats equality with expire as fresh and grants +2s to expired entries; resolve0x1000e0fbc invokes the cache callback before refresh.
