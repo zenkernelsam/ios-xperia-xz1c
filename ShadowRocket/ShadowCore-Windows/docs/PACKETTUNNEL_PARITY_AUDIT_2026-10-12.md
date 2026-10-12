@@ -2,7 +2,7 @@
 
 日期：2026-10-12。状态：审计与改进进行中；**未通过完整复刻或原版性能等价验收**。
 
-最新源码为 `4d1f14d2`：Windows 改为零字节 OVERLAPPED 就绪通知，再直接 recv，避免空闲时预先提交大块载荷缓冲，并让已有数据的快路径只调用 recv。完整回归 1656/0/194、exit 0；生产版正在构建，性能和驻留内存收益仍待实测。下方 `7ffbe102` 的性能数字不归给新代码。
+最新源码为 `4d1f14d2`：Windows 改为零字节 OVERLAPPED 就绪通知，再直接 recv，避免空闲时预先提交大块载荷缓冲，并让已有数据的快路径只调用 recv。完整回归 1656/0/194、exit 0；生产构建 exit 0，64 条空闲 SS 连接相较前一 OVERLAPPED 版驻留内存降低约 19%。最初 Windows 基线下的并发下载回退仍未解决；下方按版本和基线分别记录。
 
 ## 判断
 
@@ -45,7 +45,7 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 
 已验证 source `7ffbe102` 的完整 release 并发回归：**1655 通过、0 失败、194 忽略，exit 0**，14 测试线程、63.17 秒，affinity 上限 `0x3FFF`、BelowNormal、test scale 4。[原始日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-overlapped-14.log)、[执行身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-overlapped-14.json)。定向 I/O 14/0、SS 36/0/10、配额驱逐 2/0，均 exit 0。新增回归覆盖超时后不偷走下次数据、共享超时与取消、提交前取消竞态、首请求等待中的配额驱逐。生产 release 构建 exit 0，耗时 4 分 18 秒；该版的下载与空闲资源测量见下方。
 
-前一检查点 source `207175ce` 的完整回归为 1651/0/194、exit 0；[日志保留](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-direct-recv-14.log)。下方性能表仅对应该前一检查点。
+前一检查点 source `207175ce` 的完整回归为 1651/0/194、exit 0；[日志保留](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-direct-recv-14.log)。该版性能数据保留在 `process-native-final/summary.json`；下方主表已更新到 `4d1f14d2`。
 
 历史失败均保留：早期完整串行 1634/7/194、exit 101；14 线程旧运行有挂起；中途 source `077c8cab` 在 SIP022 测试挂起后终止，属于未完成（exit -1）。那次是新封装引入显式读模式、两个测试仍只设置底层 socket；已修正设置位置并增加等待上限。后续 source `4e8b61c2` 串行完整 1649/0/194、exit 0，随后才取得当前并发全绿结果。新结果不改写旧日志，忽略项不算通过。
 
@@ -55,26 +55,30 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 
 这属于**修正测量，不是内核快了八倍**。旧成绩不能简单除以八后继续用于验收，因为完成条件也不充分。B0 的 PID 包含测试器的客户端/源站，外部竞争内核不在其中；输出已经标明作用域。下面另建的进程 A/B 只采集被测 engine PID。
 
-## 前一检查点性能结果：仍有下载回退
+## 当前性能结果：仍有下载回退
 
-以下比较的是**审计前后的两个 Windows exe**，不是 Windows 与原版 PacketTunnel。被测改进版为前一检查点 source `207175ce`，不能把其数字归给最新 `7ffbe102`。同一本机 sing-box SS 节点与源站，Go bulk 客户端复用缓冲，核对完整长度、SHA-256、源站确认和 EOF；每单元预热一次、交替七轮，每轮总计 128 MiB。
+以下是审计最初 Windows exe 对照最新 source `4d1f14d2`，**不是 PacketTunnel 实机对比**。同一本机 sing-box SS 节点和源站、Go bulk 客户端；每单元一次预热加交替七轮，每轮总计 128 MiB，验证完整长度、SHA-256、源站确认和 EOF。
 
-**112/112 计时 bulk 样本完整**；另有两条预期旧版保活超时，runner exit 1。Go 客户端的正常/提前 EOF/坏内容/坏 ACK 工具自检全部通过。其吞吐窗口排除客户端进程启动和预期摘要准备；engine CPU 窗口覆盖启动/清理，客户端 CPU 不计入 engine。保活仍使用 Python。不同客户端的历史结果分表保留。
+**112/112 计时 bulk 样本完整**；仅旧版 AES/ChaCha 两项 2 秒保活超时，runner exit 1。最新保活中位数分别 0.53 / 0.51 ms。Go 客户端复用缓冲，吞吐窗口排除进程启动及摘要准备；engine CPU 窗口包含启动/清理，客户端 CPU 不计入 engine。CPU 时间量化问题由同时保留的 cycles 补充；I/O counters 不等于精确网络 syscall 数或传输字节数。
 
-| 单元 | 审计前中位 MiB/s | 当前中位 MiB/s | 配对吞吐变化中位数 | engine cycles/byte 前 → 后 |
+| 单元 | 审计前 MiB/s 中位数 | 当前 MiB/s 中位数 | 配对吞吐变化中位数 | cycles/byte 前 → 后 |
 |---|---:|---:|---:|---:|
-| AES-256-GCM，下载，c1 | 308.8 | 311.2 | +0.2% | 2.95 → 3.47 |
-| AES-256-GCM，下载，c8 | 704.4 | 667.3 | -6.5% | 6.05 → 8.62 |
-| AES-256-GCM，上传，c1 | 228.1 | 235.0 | -0.4% | 2.64 → 2.61 |
-| AES-256-GCM，上传，c8 | 585.6 | 625.6 | +8.0% | 4.96 → 5.41 |
-| ChaCha20-Poly1305，下载，c1 | 262.9 | 252.5 | -5.9% | 3.67 → 4.37 |
-| ChaCha20-Poly1305，下载，c8 | 612.3 | 570.1 | -6.9% | 6.63 → 8.70 |
-| ChaCha20-Poly1305，上传，c1 | 218.0 | 213.1 | -1.5% | 2.67 → 2.84 |
-| ChaCha20-Poly1305，上传，c8 | 517.9 | 519.9 | -0.3% | 5.77 → 5.81 |
+| AES-256-GCM，下载，c1 | 297.1 | 297.2 | -1.3% | 2.94 → 3.72 |
+| AES-256-GCM，下载，c8 | 696.1 | 613.3 | -13.0% | 6.19 → 9.28 |
+| AES-256-GCM，上传，c1 | 218.9 | 224.9 | +2.9% | 2.81 → 2.73 |
+| AES-256-GCM，上传，c8 | 570.5 | 609.5 | +6.8% | 5.08 → 5.34 |
+| ChaCha20-Poly1305，下载，c1 | 237.5 | 234.4 | -1.9% | 4.64 → 5.46 |
+| ChaCha20-Poly1305，下载，c8 | 528.5 | 431.6 | -8.6% | 6.99 → 9.04 |
+| ChaCha20-Poly1305，上传，c1 | 204.8 | 206.8 | +3.2% | 3.04 → 3.00 |
+| ChaCha20-Poly1305，上传，c8 | 512.3 | 494.2 | -4.4% | 5.85 → 6.06 |
 
-当前保活中位数：AES **0.60 ms**，ChaCha **0.56 ms**；旧版同场均在 2 秒超时。本矩阵当前 engine 峰值 working set 约 **5.8–8.6 MiB**，不能推广到全部协议或大连接数。
+[原始数据](../core/artifacts/packet-tunnel-audit-2026-10-12/process-native-readiness-final/raw.jsonl)、[CSV](../core/artifacts/packet-tunnel-audit-2026-10-12/process-native-readiness-final/raw.csv)、[完整统计](../core/artifacts/packet-tunnel-audit-2026-10-12/process-native-readiness-final/summary.json)。不能声称没有性能回退；此矩阵也不代替包含同窗口 direct、TLS、QUIC 与真实 TUN 高并发的 W4 验收。前一版及中途失败保留，不能拼接不同运行的百分比。
 
-[原始 JSONL](../core/artifacts/packet-tunnel-audit-2026-10-12/process-native-final/raw.jsonl)、[原始 CSV](../core/artifacts/packet-tunnel-audit-2026-10-12/process-native-final/raw.csv)、[统计](../core/artifacts/packet-tunnel-audit-2026-10-12/process-native-final/summary.json)。短样本的进程时间存在量化/低估，因此同时保留 CPU cycles；I/O counters 未覆盖全部网络快速 I/O，不能拿它冒充精确 syscall/传输字节数。实际 affinity 每行记录（0xFFF 或 0x3FFF，未超过限制）。这套 SS 内部回归矩阵不替代含同窗口 direct、TLS 和 QUIC 的完整 W4 验收。
+## 零字节就绪等待的内存与同版对照
+
+`4d1f14d2` 对照 `7ffbe102`，同样 64 条空闲 SS 连接 / 128 条 engine TCP，三轮各 5 秒：working set 中位数 **18.99 → 15.38 MiB，约降低 19.0%**；私有内存约 20.14 → 20.15 MiB，句柄同为 725。两版全部空闲窗口 CPU 时间与周期增量均为 0，测量期间连接保持、之后清理，exit 0。[结果](../core/artifacts/packet-tunnel-audit-2026-10-12/idle-readiness-v1/result.json)。这是本机此场景的观测，不能推广为所有场景的零 CPU 或总内存降低 19%。
+
+相同两版的上传/下载矩阵 112/112 计时样本及保活全部通过，runner exit 0。c8 下载 AES 配对 +4.6%、cycles/byte -8.2%；ChaCha 配对 -1.9%、cycles/byte -0.7%。[完整统计](../core/artifacts/packet-tunnel-audit-2026-10-12/process-readiness-v1/summary.json)。该基线已包含上一轮修复，与上方最初 Windows 基线不同。
 
 ## OVERLAPPED 检查点的实测
 
@@ -91,7 +95,7 @@ source `7ffbe102` 对照已通过完整回归的 `207175ce`，Go 客户端下载
 
 64 条 SS 空闲连接（engine 128 条 established TCP）、交替三轮、每轮 5 秒：`7ffbe102` 三轮 CPU 时间与周期增量均为 0，前一版每秒周期中位数约 7400 万；这是测量窗口内未观测到活动，不是所有场景的零 CPU 保证。新版本 working set 中位数由 15.52 增至 18.98 MiB，私有内存约 20.25 → 20.12 MiB，句柄 726 → 725。连接数量在测量期间保持，结束后均清理，exit 0。[原始结果](../core/artifacts/packet-tunnel-audit-2026-10-12/idle-overlapped-v1/result.json)。
 
-完整接收缓冲在 OVERLAPPED 请求未完成时可能保持驻留。候选 `4d1f14d2` 采用零字节请求只等待就绪，收到通知后直接 recv；取消仍 cancel + drain，多个读端竞争就绪时沿用同一截止时间重试。独立 WinSock 探针验证无数据时等待、数据不被通知消费、FIN 和取消后的下一次数据均正确：[四场景结果](../core/artifacts/packet-tunnel-audit-2026-10-12/zero-byte-overlapped-probe.json)。内核完整回归已通过，实际资源收益待验证。
+完整接收缓冲在 OVERLAPPED 请求未完成时可能保持驻留。候选 `4d1f14d2` 采用零字节请求只等待就绪，收到通知后直接 recv；取消仍 cancel + drain，多个读端竞争就绪时沿用同一截止时间重试。独立 WinSock 探针验证无数据时等待、数据不被通知消费、FIN 和取消后的下一次数据均正确：[四场景结果](../core/artifacts/packet-tunnel-audit-2026-10-12/zero-byte-overlapped-probe.json)。内核完整回归已通过，驻留内存实测结果见上方。
 
 PacketTunnel 对应证据：`setupReadAndWriteSourcesForNewlyConnectedSocket:` `0x10021b31c` 建立读/写 dispatch source；`doReadData` `0x10021c1cc` 在无当前可读字节时恢复读源后返回，有数据才调用 read。此证据支持按就绪驱动的行为方向，不证明 Windows 完成接口与原版调度实现等价。
 
@@ -99,13 +103,13 @@ PacketTunnel 对应证据：`setupReadAndWriteSourcesForNewlyConnectedSocket:` `
 
 诊断显示 8 并发下平均一次读约 14–15 KiB，大量几字节返回增加读写调用。修正整记录限制/帧预算能消除完整可用批次的强制拆分，但真实载体的碎片仍存在。Python 和 Go 客户端都观察到了回退；两版都改用已有 poll 转发时，大部分 CPU 差距缩小，说明读取/调度方式需要继续分析。
 
-前一检查点以非阻塞 recv + select 模拟阻塞，并每 40 ms 轮询以保证取消。已验证本机普通阻塞 recv 和已挂起的 OVERLAPPED 读取都不能单靠 shutdown 及时唤醒，必须显式取消。OVERLAPPED WSARecv + CancelIoEx 已通过完整回归；独立探针取消约 0.23 ms（错误 995）。下一步实测零字节就绪实现的驻留内存与吞吐；移除轮询本身不等于已经取得整体加速。
+前一检查点以非阻塞 recv + select 模拟阻塞，并每 40 ms 轮询以保证取消。已验证本机普通阻塞 recv 和已挂起的 OVERLAPPED 读取都不能单靠 shutdown 及时唤醒，必须显式取消。OVERLAPPED WSARecv + CancelIoEx 已通过完整回归；独立探针取消约 0.23 ms（错误 995）。下一步使用同一 `4d1f14d2` exe 对比双向线程与单线程 poll 转发，分离调度开销；移除轮询本身不等于已经取得整体加速。
 
 原始失败、部分矩阵、v2–v8、两种客户端、trace 和中间 exe 均保留。禁止把“少了一次复制”直接写成整体加速。
 
 ## 体积、身份与复现
 
-已构建 release（`7ffbe102`）：**11,783,680 B（11.24 MiB）**；SHA-256 `e87e2c2c927ca02ed155614f83c2976d10ae70355537972e38c957831d881fef`。[构建日志](../core/artifacts/packet-tunnel-audit-2026-10-12/build-overlapped.log)。[导入检查](../core/artifacts/packet-tunnel-audit-2026-10-12/imports-overlapped.log) exit 0、未见 libunwind.dll。Wintun 模式仍需要其驱动/DLL。PacketTunnel Mach-O 约 8.57 MiB，架构与系统框架依赖不同，文件大小不能作等价结论。release 保留 unwind，使用 LTO、单 codegen unit 与 strip。
+当前 release（`4d1f14d2`）：**11,784,192 B（11.24 MiB）**；SHA-256 `3f32b184c25265955e0fe186ace92ce3ca445c04c503a0d3eaf9165430fcede6`。生产构建 exit 0，3 分 37 秒。[构建日志](../core/artifacts/packet-tunnel-audit-2026-10-12/build-readiness.log)。[导入检查](../core/artifacts/packet-tunnel-audit-2026-10-12/imports-readiness.log) exit 0、未见 libunwind.dll。Wintun 模式仍需要其驱动/DLL。PacketTunnel Mach-O 约 8.57 MiB，架构与系统框架依赖不同，文件大小不能作等价结论。release 保留 unwind，使用 LTO、单 codegen unit 与 strip。
 
 - 起始 HEAD：`34c812719f9e3673e9477179dd2d62af4aeeca40`，保持 `main`；从本检查点开始按用户要求每 5 分钟保存本地 commit，提交不代表验收。
 - 当前已通过回归的源指纹：`4d1f14d291215ba30f30f57936dccbad8bf6296a395ea6cceeaa7755c25aa0a0`；前一测量版本为 `7ffbe102b1678a0eee307c9bdb197a270111746557e950cfd9edd0afa77e4419`。

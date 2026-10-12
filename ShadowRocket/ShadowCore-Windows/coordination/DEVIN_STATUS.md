@@ -2,11 +2,14 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
-### Current verified source — 4d1f14d2 (performance pending)
+### Current verified source — 4d1f14d2 (download regression remains open)
 
+- Latest 4d1f14d2 vs initial Windows baseline: 112/112 complete timed U/D samples; only two original keepalive timeouts, runner exit 1. c8 D paired AES -13.0%, ChaCha -8.6%; cycles/B +50.0%/+29.4%. Keepalive latest 0.53/0.51ms. `process-native-readiness-final/summary.json`. This is not PacketTunnel runtime/performance acceptance.
+- Latest vs previous 7ffbe102: idle64x3x5s WS18.99->15.38MiB (-19.0%), private20.14->20.15MiB, handles725 both, zero measured idle cycles in both, clean teardown, exit0 (`idle-readiness-v1/result.json`). Full U/D112/112 +keepalives, exit0; c8 D AES paired+4.6% cycles-8.2%, ChaCha-1.9% cycles-0.7% (`process-readiness-v1`).
+- Next diagnostic: same 4d1f14d2 exe, per-arm pipe vs poll driver environments; no production default change yet.
 - Windows now tries nonblocking recv first and waits with a zero-byte OVERLAPPED only on WouldBlock. No payload buffer is posted while idle. A readiness notification is not EOF; data/EOF comes from recv. Competing readers keep one absolute deadline. Cancel/drain remains mandatory. Removed the production-only unused TcpStream import.
 - PacketTunnel readiness evidence: setupReadAndWriteSourcesForNewlyConnectedSocket 0x10021b31c; doReadData 0x10021c1cc. Native Windows probe passed data, already-ready, FIN and cancellation cases without consuming payload (`zero-byte-overlapped-probe.json`).
-- Current source 4d1f14d291215ba30f30f57936dccbad8bf6296a395ea6cceeaa7755c25aa0a0. Test build exit 0, 5m46s. I/O 15/0, exit 0; complete release regression 1656/0/194, exit 0, 62.52s, 14 threads, source stable. Evidence: `readiness-io.log/json`, `full-native-readiness-14.log/json`. Production build running (`build-readiness.log`); performance remains pending. Implementation checkpoint 9120710b.
+- Current source 4d1f14d291215ba30f30f57936dccbad8bf6296a395ea6cceeaa7755c25aa0a0. Test build exit 0, 5m46s. I/O 15/0, exit 0; complete release regression 1656/0/194, exit 0, 62.52s, 14 threads, source stable. Evidence: `readiness-io.log/json`, `full-native-readiness-14.log/json`. Production build exit 0, 3m37s (`build-readiness.log`); exe 11,784,192B, SHA 3f32b184c25265955e0fe186ace92ce3ca445c04c503a0d3eaf9165430fcede6; import inspection exit 0, no libunwind.dll. Implementation checkpoint 9120710b.
 - Measured previous 7ffbe102 vs 207175ce: process-overlapped-v1, 56/56 timed downloads and all keepalives pass, exit 0. Paired throughput AES c1 +0.5%, c8 -1.5%; ChaCha c1 -4.5%, c8 -0.2%; c8 cycles -1.2%/-0.6%. No clear bulk speedup.
 - Idle 64 SS flows, 3 x 5s: 7ffbe102 has zero measured CPU-time/cycle increments, 207175ce median 74M cycles/s. Working set 15.52 ->18.98 MiB, private 20.25 ->20.12 MiB, handles 726->725. All 128 engine TCP flows remain established during measurement and clean up afterward, exit 0. Memory regression motivates the current candidate; its benefit remains unmeasured.
 - Checkpoint 95568cdd saved the previous audited implementation. The user-requested five-minute local commit automation is active; preserve all unrelated dirty work.
