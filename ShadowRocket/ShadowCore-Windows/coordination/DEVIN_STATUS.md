@@ -2,12 +2,20 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
-### Current fixture candidate — 60964550 (release pipeline running)
+### User-requested focused closeout — ed064e06 (production build running)
+
+- User narrowed the audit to protocol stability, performance, memory, locks and copies, and requested a handoff for other work. Do not continue broad feature/portability sweeps or automatic goal work after this closeout. The existing five-minute heartbeat now only checkpoints local Git changes.
+- Final source ed064e068268ff7b2f322fc670352eba1d6764cf0c35707d62f00d51fe8a527b: gated debug build exit 0, 24.19s; seven focused suites total 374 passed / 0 failed / 22 ignored, every exit 0 and source stable (`final-focus-*-v3.json`). Poller 12/0, DNS 170/0/7, SOCKS 13/0/3, SS 38/0/10, UDP entry 39/0, I/O 15/0, inbound 87/0/2.
+- DeviceWait now fills socket readiness after a combined wait, allowing UDP control callbacks to observe the wake in that pass. Deterministic regression covers post-probe data, FIN and simultaneous device/socket readiness. The first simultaneous fixture wrongly equated send acceptance with arrival; a real readability barrier fixes it. Keep `final-focus-poller-v1` failure and the v2 test-type compile error; v3 is verified.
+- The last full release attempt (60964550) was 1697/1/194, exit 101, 70.44s. Its remaining DNS fixture read the observation list before joining the bounded receiver. The join now precedes the unchanged three-query assertion, and the focused DNS suite passes. Do not describe the final focused result as a complete release-suite pass. The v3 full/cross/production pipeline stopped on that failure; no cross/production-v3 result exists from that pipeline.
+- One final production build is running (`build-final-focus-production-v3.log`), followed only by two local lifecycle probes and final metadata/commit. Full release and non-Windows matrices are deferred under the revised scope. See `docs/FOCUSED_AUDIT_HANDOFF_2026-10-12.md` and `closeout.json`.
+
+### Historical fixture candidate — 60964550 (full release 1697/1; pipeline stopped)
 
 - Prior 8552d054 complete release attempt: 1696 passed / 2 failed / 194 ignored, exit 101, 158.06s (`full-udp-control-v2-14.log/json`); test exe SHA e36973049f33a2bd917ce0d842426ba06e047810aa008c13dbf1945e42315a71. Both failures pass individually on that same executable; this does not erase the failure.
 - DNS failure is the direct-DoT fixture's unscaled 200ms handshake bound and certificate setup inside the responder thread. The CONNECT failure recorded target 198.18.0.3:443, not dead.test:1: the default 10ms sniff deadline fired before the fixture supplied its head. Test-only fixes prepare TLS config first, bound server I/O/accept and use testscale for its client, and explicitly enable HTTP matching plus a deliberate 30ms pre-payload delay for the 503 case. Response and target assertions are unchanged.
 - Source 6096455096beccd12e020ada36c4296f576f7aed93de9cc019a1d50adf780e80: debug build exit 0, 52.23s; both focused fixture tests 1/0, exit 0, stable source. Both modified files' complete production prefixes are byte-identical to 8552d054 (`udp-control-fixture-scope.json`); existing production probes remain attributed to that source. The 8552d054 runtime binary is preserved as runtime-8552d054.exe.
-- Sequential current-source pipeline is running: release test rebuild → complete 14-thread suite → five dev cross builds/format checks → production rebuild. Logs use `*-udp-control-*-v3` labels. No current full-suite/cross/production-v3 pass is claimed yet. Overall goal remains WORKING.
+- Release test rebuild exited 0 in 11m01s, then the complete 14-thread suite returned 1697/1/194. The script stopped before cross and production builds. Logs use `*-udp-control-*-v3` labels; no cross/production-v3 pass is claimed from this pipeline.
 
 ### SOCKS UDP control lifecycle production probes passed — 8552d054 (full release pending)
 

@@ -6062,10 +6062,13 @@ mod tests {
             .expect("resolve");
         assert!(r.ipv6_enabled);
         assert_eq!(result.ip6, Some(Ipv6Addr::from(V6_PUBLIC)));
+        // Preferred AAAA can complete before the fixture has recorded the
+        // already-sent A question. Join the bounded receiver before reading
+        // its final observation; the wire-count assertion remains exact.
+        handle.join().expect("stub");
         let asked = seen.lock().expect("seen").clone();
         assert_eq!(asked.len(), 3);
         assert_eq!(asked[0].1, dns::TYPE_AAAA, "the probe's AAAA went first");
-        handle.join().expect("stub");
     }
 
     /// `cancel` drops the in-flight probe — `isCurrent` fails against it.

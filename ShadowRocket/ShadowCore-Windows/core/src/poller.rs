@@ -292,6 +292,16 @@ impl DeviceWait {
         device: std::os::windows::io::RawHandle,
         timeout_ms: i32,
     ) -> io::Result<()> {
+        self.wait_after_probe(sockets, device, timeout_ms, || {})
+    }
+
+    fn wait_after_probe(
+        &self,
+        sockets: &mut [PollFd],
+        device: std::os::windows::io::RawHandle,
+        timeout_ms: i32,
+        after_probe: impl FnOnce(),
+    ) -> io::Result<()> {
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0};
         use windows_sys::Win32::Networking::WinSock::{
@@ -312,6 +322,9 @@ impl DeviceWait {
                 Ok(())
             };
         }
+        // The no-op production callback is optimized away. Tests use this
+        // boundary to make arrivals after the initial probe deterministic.
+        after_probe();
         let mut cached = self.event.borrow_mut();
         if cached.is_none() {
             let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
@@ -362,7 +375,10 @@ impl DeviceWait {
         }
         match error {
             Some(e) => Err(e),
-            None => Ok(()),
+            // Consumers dispatch control events from revents. Readiness may
+            // have arrived while parked, including alongside a device event;
+            // return that observation now instead of needing another loop.
+            None => poll(sockets, 0).map(|_| ()),
         }
     }
 }
@@ -372,6 +388,49 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
+
+    #[cfg(windows)]
+    #[test]
+    fn device_wait_returns_events_arriving_after_its_initial_probe() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+        for (fin, device_ready) in [(false, false), (true, false), (false, true)] {
+            let raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            assert!(!raw.is_null());
+            let device = unsafe { OwnedHandle::from_raw_handle(raw) };
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut local, _) = listener.accept().unwrap();
+            local.set_nonblocking(true).unwrap();
+            let mut fds = [PollFd::new(socket(&local), POLLIN)];
+            let waiter = DeviceWait::default();
+            waiter
+                .wait_after_probe(&mut fds, device.as_raw_handle(), 1000, || {
+                    if fin {
+                        peer.shutdown(std::net::Shutdown::Write).unwrap();
+                    } else {
+                        peer.write_all(b"x").unwrap();
+                    }
+                    if device_ready {
+                        // send() only queues output. Establish that the socket
+                        // is readable before making both wake sources ready.
+                        assert_ne!(poll_one(socket(&local), POLLIN, 1000).unwrap(), 0);
+                        assert_ne!(unsafe { SetEvent(device.as_raw_handle()) }, 0);
+                    }
+                })
+                .unwrap();
+            assert_ne!(
+                fds[0].revents, 0,
+                "lost socket event: fin={fin}, device={device_ready}"
+            );
+            let mut byte = [0];
+            let n = std::io::Read::read(&mut local, &mut byte).unwrap();
+            assert_eq!(n, if fin { 0 } else { 1 });
+            if !fin {
+                assert_eq!(byte, [b'x']);
+            }
+        }
+    }
 
     #[test]
     fn native_poll_observes_readability_and_ignores_disabled_slots() {
