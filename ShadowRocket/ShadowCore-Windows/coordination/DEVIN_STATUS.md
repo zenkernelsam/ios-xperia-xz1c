@@ -2,6 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Current native DNS candidate — 8b187d4b (full regression retry pending)
+
+- a2093513 full release FAILED:1671passed/6failed/194ignored,exit101,78.32s (`full-native-dns-fanout-v1-14.log/json`), source unchanged. Five inbound/UDP failures used single-reply A fixtures that answered the new AAAA and closed; one control test assumed A-first arrivals and only three total sends. These are separate from the earlier34DNSfamily failures; all logs remain.
+- Source8b187d4b9041574c9fca1bee40fb735d5cbe233080af2194542e66ea6e126bb0 changes only those test fixtures relative to a209 production logic. The two fixed-v4 responders now return NODATA for AAAA and keep their A reply. The control fixture checks four sends `[28,1,28,1]`, both IPs for the IPv4-preferred completion and only IPv6 for its early preferred completion. Proxy policy/target, control envelope and real-flow assertions remain.
+- All six previously failing cases pass individually on the new debug executable,exit0,stable source (`native-dns-fixture-debug-1..6.log/json`); buildexit0,28.42s. A new complete release run is required; isolated results do not replace it.
+
 ### Current native DNS candidate — a2093513 (release verification in progress)
 
 - Sourcea2093513f8cf22884fd2798af465c15d6d4963a1500304a9d4b49b606e781152. Default lookup family flags now follow the live delegate/interface/probe in one atomic snapshot (initWithDelegate0x1000a3410); control DNS inherits that snapshot. Native receive storage is one lazy reusable buffer. mDNS accepts a questionless matching-name answer, retains timeout settings for compatibility reuse, and named mDNS raw queries use1.5s.

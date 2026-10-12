@@ -1366,11 +1366,18 @@ mod tests {
             let mut buf = [0u8; 1024];
             sock.set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
                 .expect("timeout");
-            if let Ok((n, from)) = sock.recv_from(&mut buf) {
+            while let Ok((n, from)) = sock.recv_from(&mut buf) {
                 let q = &buf[..n];
                 let mut end = 12;
                 while end < q.len() && q[end] != 0 {
                     end += q[end] as usize + 1;
+                }
+                if q[end + 1..end + 3] == [0, 28] {
+                    let mut nodata = q[..end + 5].to_vec();
+                    nodata[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+                    nodata[6..12].fill(0);
+                    let _ = sock.send_to(&nodata, from);
+                    continue;
                 }
                 let mut reply = Vec::new();
                 reply.extend_from_slice(&q[..2]);
@@ -1383,6 +1390,7 @@ mod tests {
                 reply.extend_from_slice(&[0, 4]);
                 reply.extend_from_slice(&addr);
                 let _ = sock.send_to(&reply, from);
+                break;
             }
         });
         let mut ups = crate::dns_tunnel::Upstreams::new();
@@ -1989,16 +1997,21 @@ mod tests {
         // with a fixed address per family.
         let sock = UdpSocket::bind("127.0.0.1:0").expect("bind stub");
         crate::poller::udp_no_connreset(&sock);
+        sock.set_read_timeout(Some(crate::testscale::dur_secs(2)))
+            .unwrap();
         let at = sock.local_addr().expect("addr");
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let peer_asked = Arc::clone(&asked);
         let handle = thread::spawn(move || {
             let mut buf = [0u8; 1024];
-            // Three sends: one A under the v4 leg, A+AAAA under the v6 one.
-            for _ in 0..3 {
+            // Both queries enqueue AAAA then A, regardless of preference.
+            for _ in 0..4 {
                 let Ok((n, from)) = sock.recv_from(&mut buf) else {
                     return;
                 };
                 let query = &buf[..n];
                 let qtype = u16::from_be_bytes([query[n - 4], query[n - 3]]);
+                peer_asked.lock().unwrap().push(qtype);
                 let mut reply = Vec::new();
                 reply.extend_from_slice(&query[0..2]);
                 reply.extend_from_slice(&0x8180u16.to_be_bytes());
@@ -2044,18 +2057,17 @@ mod tests {
         let gateway = e.pool().gateway_address();
 
         for (prefer, host, want) in [
-            // The A leg completes on the first answer; the v6 leg fans out
-            // both questions and the result carries both families, `ips`
-            // ordered ip4-then-ip6 the way `DLWDNSResult` lists them.
+            // This peer returns AAAA first. IPv4 preference waits for A and
+            // reports both (ip4 then ip6); IPv6 preference completes at AAAA.
             (
                 serde_json::json!(false),
                 "v4.example.test",
-                serde_json::json!(["93.184.216.9"]),
+                serde_json::json!(["93.184.216.9", "2001:4860:4860::8888"]),
             ),
             (
                 serde_json::json!(true),
                 "v6.example.test",
-                serde_json::json!(["93.184.216.9", "2001:4860:4860::8888"]),
+                serde_json::json!(["2001:4860:4860::8888"]),
             ),
         ] {
             let request = {
@@ -2096,6 +2108,7 @@ mod tests {
             assert_eq!(p["state"], 0);
         }
         handle.join().expect("stub");
+        assert_eq!(*asked.lock().unwrap(), [28, 1, 28, 1]);
     }
 
     /// `closeSocketForKey:timeout:1` — an idle flow is closed with an ICMP

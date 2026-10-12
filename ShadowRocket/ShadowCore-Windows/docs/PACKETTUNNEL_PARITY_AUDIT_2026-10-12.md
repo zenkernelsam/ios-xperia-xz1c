@@ -76,6 +76,8 @@ DNS debug **155/0/7，exit0**；控制通道 **12/0，exit0**。新回归包括 
 
 新增 [v3 进程基线](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-fanout-before-v3/result.json) 使用自己绑定的 `::1:443` 假服务和 `probe.localhost`，先真正建立成功的本地 IPv6 探测，再观察目标查询，仍复现串行等待。当前候选的 release 全量回归、实际进程 after 和交叉构建尚在验证。混合/加密/代理 DNS、主机名引导、连接探测仍使用旧传输驱动；不同未缓存查询仍争用核心执行锁。这些限制尚未解除。
 
+`a2093513` 首轮完整 release **1671/6/194，exit101，78.32s**。[失败记录](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-fanout-v1-14.json)。五项入站/UDP 用例的独立固定 IPv4 假服务也只收一次，另一控制通道用例假定 A 先回复、总共只发三问。后续 `8b187d4b` 仅修正这些测试：IPv4 假服务对 AAAA 回 NODATA；控制用例明确检查四问顺序与对应的双栈/IPv6 提前完成内容。代理选择、目的地址、封装和流创建断言保留，六项 debug 独立复测均 exit0；完整 release 重跑仍待完成。
+
 ## 普通缓存先完成，后台刷新
 
 原版 `resolve:options:callbackQueue:block:`（`0x1000e0fbc`）先完成可用缓存回调，再决定刷新。`resolveECH:options:callbackQueue:block:`（`0x1000e0334`）则只接受新鲜且非空的 ECH 缓存，允许该缓存没有 IP；不能把普通地址缓存的提前完成套用到 ECH-only。网络响应的 IP/ECH 完成矩阵保持原版 `0x1000a46d0` 行为。

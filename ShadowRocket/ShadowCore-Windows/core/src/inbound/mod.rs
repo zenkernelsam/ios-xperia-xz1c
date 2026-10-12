@@ -4456,11 +4456,20 @@ mod tests {
             let mut buf = [0u8; 1024];
             sock.set_read_timeout(Some(crate::testscale::dur_secs(5 as u64)))
                 .unwrap();
-            if let Ok((n, from)) = sock.recv_from(&mut buf) {
+            while let Ok((n, from)) = sock.recv_from(&mut buf) {
                 let q = &buf[..n];
                 let mut end = 12;
                 while end < q.len() && q[end] != 0 {
                     end += q[end] as usize + 1;
+                }
+                if q[end + 1..end + 3] == [0, 28] {
+                    // Concurrent DNS asks AAAA before A. This fixed-v4
+                    // fixture must keep its A response for the A question.
+                    let mut nodata = q[..end + 5].to_vec();
+                    nodata[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+                    nodata[6..12].fill(0);
+                    let _ = sock.send_to(&nodata, from);
+                    continue;
                 }
                 let mut reply = Vec::new();
                 reply.extend_from_slice(&q[..2]);
@@ -4473,6 +4482,7 @@ mod tests {
                 reply.extend_from_slice(&[0, 4]);
                 reply.extend_from_slice(&addr);
                 let _ = sock.send_to(&reply, from);
+                break;
             }
         });
         (at, handle)
