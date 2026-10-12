@@ -282,3 +282,24 @@ ID=AD 7E 28 0B 00 C0 00 00-3DV7
 → **“只支持海力士 3DV7” = 这套工具包（config + Bin + FlashInfo）就是按海力士 3D V7 编译的**，不是一个能随便切换的选项。
 → 想支持别的颗粒 = 得换一个“为该颗粒编译的 HG2283 工具包”（自带对应的 04_MP.ini + FW bin）；**光改 ini 不够**（缺对应 FW bin 与引擎驱动）。
 → 这也解释了工具默认界面里的 `512GB / AD 7E 28 0B…` = `04_MP.ini` 的预设值，**不是读到的盘**。
+
+### 8.4 ★ 关键突破：Flash ID 确认 = 海力士 3DV7（2026-10-12）
+
+**JMS583 到位后，`phison_e7_flash_id v0.3a` 读取成功（不再报 ASM2362）：**
+```
+Drive     : 1(USB)
+Bridge    : JMS
+Model     : PCIe SSD
+Fw        : APR1M1R0
+Controller: HG2283 in Rom Mode
+FlashID   : 0xad,0x7e,0x28,0x0b,0x00,0xc0,0x00,0x00 - Hynix 3dv7-176L TLC 16k 512Gb/CE 512Gb/die
+Bank00/01 : 0xad,0x7e,0x28,0x0b,0x00,0xc0,0x00,0x00 - Hynix 3dv7-176L ...
+```
+
+**结论**：
+- 颗粒 = **海力士 Hynix 3D V7-176L TLC**（首字节 `0xAD` = 海力士）；
+- 与 MP Tool `Config\04_MP.ini` 的 `Flh_ID=AD 7E 28 0B 00 C0 00 00` **完全一致**；
+- → **现有【HY3DV7】包直接可用，无需换包、无需缝合**！
+- 客户之前的“黑片不是海力士”的担心**排除**：这盘就是海力士 3D V7（只是自封丝印）。
+
+**下一步（开卡）**：用 `PCIeMPTool.exe`（v1.3.4）→ JMS583 + 短接 ROM → 刷新 → **核对容量=128GB**（模板是 512GB，需改为实际）→ 开卡。
