@@ -2,11 +2,11 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
-### Current candidate — DNS transport re-entry scope (49d0fff8)
+### Current source — DNS transport re-entry scope (49d0fff8, full regression passed)
 
 - Source 49d0fff8ae44858503753f9c5ea92feeb97afe6e349cf5a511308bb38527e551. Mark every shared transport owner, including inbound-initiated queries, with a scoped thread-local guard. Nested scopes and unwind restore the previous state. A nested node lookup uses a fresh configured cache answer first, then the existing system-bootstrap fallback for a miss.
 - Real local reproduction on3d0c713b (`dns-proxy-reentry-before-v2`): explicit named hop, literal node21.47ms success and proxied TCP DNS request observed; localhost node times out1s with zero proxy accepts. This is the recursive ownership path. The initial v1 used a builtin-PROXY case whose literal control also timed out, so it does not isolate hostname re-entry and is not counted as this proof.
-- New nesting/unwind/transport-scope/cached-node regressions added. check --tests exit0,18.02s. Release test build running (`build-dns-scope-tests.log`); no runtime fix claim yet.
+- New nesting/unwind/transport-scope/cached-node regressions added. check --tests exit0,18.02s. Release test build exit0,6m07s. Scope regressions2/0 and cached-node1/0 exit0. Complete suite1663/0/194 exit0,14threads,59.33s,source stable (`full-native-dns-scope-14.log/json`). Production build running; re-entry after-probe pending, no process-level fix claim yet.
 
 ### Current source — shared DNS cache (3d0c713b, full regression passed)
 

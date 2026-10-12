@@ -1,238 +1,55 @@
 diff --git a/ShadowRocket/ShadowCore-Windows/README.md b/ShadowRocket/ShadowCore-Windows/README.md
-index b7f6ae4a6c90c621e7722c6c8eb63da975cfd9c5..bc4ee9c8646913aacaa4bdf72a0dde502acb89a8 100644
+index bc4ee9c8646913aacaa4bdf72a0dde502acb89a8..e99e2593f1e2f4d2892f5bf043ecd0947596ae1b 100644
 --- a/ShadowRocket/ShadowCore-Windows/README.md
 +++ b/ShadowRocket/ShadowCore-Windows/README.md
 @@ -14,7 +14,7 @@ Devin 从 `START_DEVIN.md` 开始，依次阅读 `AGENTS.md`、`DEVIN_HANDOVER.m
  & './core/scripts/gate70.ps1' build --release --bin shadowcore
  ```
  
--产物：`core/target/x86_64-pc-windows-gnullvm/release/shadowcore.exe`。2026-10-12 最新完整回归 1660 通过、0 失败、194 忽略（source `3d0c713b`，exit 0）；DNS 缓存与传输锁分离的进程复测待完成。已测 SS 检查点为 `25feb49e`：64 / 256 条初始空闲 SS 连接的私有内存相较前一正确版本减少约 20% / 23%；8 并发下载相较最初 Windows 基线仍回退约 8%–9%。五个跨平台 dev 目标也构建通过，但未做跨平台实机运行或原版 PacketTunnel 性能等价验收。详细范围、日志和限制见审计报告。
-+产物：`core/target/x86_64-pc-windows-gnullvm/release/shadowcore.exe`。2026-10-12 最新完整回归 1660 通过、0 失败、194 忽略（source `3d0c713b`，exit 0）；DNS 缓存复测中，慢查询不再阻塞另一条缓存命中；过代理 DNS 的重入保护仍在验证。已测 SS 检查点为 `25feb49e`：64 / 256 条初始空闲 SS 连接的私有内存相较前一正确版本减少约 20% / 23%；8 并发下载相较最初 Windows 基线仍回退约 8%–9%。五个跨平台 dev 目标也构建通过，但未做跨平台实机运行或原版 PacketTunnel 性能等价验收。详细范围、日志和限制见审计报告。
+-产物：`core/target/x86_64-pc-windows-gnullvm/release/shadowcore.exe`。2026-10-12 最新完整回归 1660 通过、0 失败、194 忽略（source `3d0c713b`，exit 0）；DNS 缓存复测中，慢查询不再阻塞另一条缓存命中；过代理 DNS 的重入保护仍在验证。已测 SS 检查点为 `25feb49e`：64 / 256 条初始空闲 SS 连接的私有内存相较前一正确版本减少约 20% / 23%；8 并发下载相较最初 Windows 基线仍回退约 8%–9%。五个跨平台 dev 目标也构建通过，但未做跨平台实机运行或原版 PacketTunnel 性能等价验收。详细范围、日志和限制见审计报告。
++产物：`core/target/x86_64-pc-windows-gnullvm/release/shadowcore.exe`。2026-10-12 最新完整回归 1663 通过、0 失败、194 忽略（source `49d0fff8`，exit 0）；DNS 缓存复测中，慢查询不再阻塞另一条缓存命中；过代理 DNS 的重入保护仍在验证。已测 SS 检查点为 `25feb49e`：64 / 256 条初始空闲 SS 连接的私有内存相较前一正确版本减少约 20% / 23%；8 并发下载相较最初 Windows 基线仍回退约 8%–9%。五个跨平台 dev 目标也构建通过，但未做跨平台实机运行或原版 PacketTunnel 性能等价验收。详细范围、日志和限制见审计报告。
  
  工具/缓存在 `.tools`，编译产物在 `core/target`，测试日志在 `core/artifacts`。
  当前会话每 5 分钟保存 Windows 本地检查点，并检查本项目范围的工作目录；其他项目已有改动保留。此定时任务只执行本地 commit，Devin 不并行改 Git 状态。
 diff --git a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-index 77f5a91f3ae99362a91c80ccfa44ce255f8d4588..e26108c86b2db120eaa92901bfb54b01b99f8dbb 100644
+index e26108c86b2db120eaa92901bfb54b01b99f8dbb..c75e0d757a8cb33fa2f67182599c791818aad3ab 100644
 --- a/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
 +++ b/ShadowRocket/ShadowCore-Windows/coordination/DEVIN_STATUS.md
-@@ -2,13 +2,19 @@
+@@ -2,11 +2,11 @@
  
  ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
  
-+### Current candidate — DNS transport re-entry scope (49d0fff8)
-+
-+- Source 49d0fff8ae44858503753f9c5ea92feeb97afe6e349cf5a511308bb38527e551. Mark every shared transport owner, including inbound-initiated queries, with a scoped thread-local guard. Nested scopes and unwind restore the previous state. A nested node lookup uses a fresh configured cache answer first, then the existing system-bootstrap fallback for a miss.
-+- Real local reproduction on3d0c713b (`dns-proxy-reentry-before-v2`): explicit named hop, literal node21.47ms success and proxied TCP DNS request observed; localhost node times out1s with zero proxy accepts. This is the recursive ownership path. The initial v1 used a builtin-PROXY case whose literal control also timed out, so it does not isolate hostname re-entry and is not counted as this proof.
-+- New nesting/unwind/transport-scope/cached-node regressions added. check --tests exit0,18.02s. Release test build running (`build-dns-scope-tests.log`); no runtime fix claim yet.
-+
+-### Current candidate — DNS transport re-entry scope (49d0fff8)
++### Current source — DNS transport re-entry scope (49d0fff8, full regression passed)
+ 
+ - Source 49d0fff8ae44858503753f9c5ea92feeb97afe6e349cf5a511308bb38527e551. Mark every shared transport owner, including inbound-initiated queries, with a scoped thread-local guard. Nested scopes and unwind restore the previous state. A nested node lookup uses a fresh configured cache answer first, then the existing system-bootstrap fallback for a miss.
+ - Real local reproduction on3d0c713b (`dns-proxy-reentry-before-v2`): explicit named hop, literal node21.47ms success and proxied TCP DNS request observed; localhost node times out1s with zero proxy accepts. This is the recursive ownership path. The initial v1 used a builtin-PROXY case whose literal control also timed out, so it does not isolate hostname re-entry and is not counted as this proof.
+-- New nesting/unwind/transport-scope/cached-node regressions added. check --tests exit0,18.02s. Release test build running (`build-dns-scope-tests.log`); no runtime fix claim yet.
++- New nesting/unwind/transport-scope/cached-node regressions added. check --tests exit0,18.02s. Release test build exit0,6m07s. Scope regressions2/0 and cached-node1/0 exit0. Complete suite1663/0/194 exit0,14threads,59.33s,source stable (`full-native-dns-scope-14.log/json`). Production build running; re-entry after-probe pending, no process-level fix claim yet.
+ 
  ### Current source — shared DNS cache (3d0c713b, full regression passed)
  
- - Local black-box baseline on cc7e7436: cached control30.87ms; while an unrelated DNS query waits for the fixture, the cache hit times out at500ms. Exactly one wire query for the fast domain, so this is cache access blocked by transport ownership. All endpoints local and flows cleaned. `dns-cache-block-before/result.json`, probe exit1.
- - PacketTunnel lookup0x1000dfce4 dispatches asynchronously; resolve0x1000e0fbc invokes a cached completion before deciding to refresh. Current change shares one result map under a short RwLock, with transport state under its existing mutex. Cached hits use no transport lock or copied map/config.
- - SharedResolver now serves dial and all inbound consult paths. Live preference is atomic; lookup samples clock and default options again after waiting for transport ownership, preserving timestamp/family semantics. Standalone resolver and UDP callers retain their APIs through an accessor.
- - Fresh-only bypass preserves force-renew, HTTPS/ECH, address presence, expiry, reverse/local-name precedence. Cache misses/upstream fan-out and stale/background refresh still serialize; those gaps remain open.
--- Source 3d0c713b108335b7831cb9c0eb4c9ee3ecaf8ac02438c2d967dc9b6f9848aad1. First type-check failed only on one old test's direct map index, corrected. Latest check --tests exit0,18.14s (`check-dns-cache-tests-v2.log`). Three regressions added for unblocked fresh cache, cache gates, and queued time/preference. Release test build exit0,5m45s; shared-cache regressions3/0 exit0; full release1660/0/194 exit0,14threads,62.56s,source stable (`full-native-dns-cache-14.log/json`). Production build running; local after-probe pending, no process-level fix claim yet.
-+- Source 3d0c713b108335b7831cb9c0eb4c9ee3ecaf8ac02438c2d967dc9b6f9848aad1. First type-check failed only on one old test's direct map index, corrected. Latest check --tests exit0,18.14s (`check-dns-cache-tests-v2.log`). Three regressions added for unblocked fresh cache, cache gates, and queued time/preference. Release test build exit0,5m45s; shared-cache regressions3/0 exit0; full release1660/0/194 exit0,14threads,62.56s,source stable (`full-native-dns-cache-14.log/json`). Production build exit0,3m23s. Local after-probe exit0: cached request4.46ms while slow DNS withheld; exactly one fast-domain DNS query and complete cleanup (`dns-cache-block-after`). Before-probe500ms timeout is retained. Current3d executable ef5b7564 is preserved. Uncached network/fan-out and initial stale refresh still serialize.
- 
- ### Current verified checkpoint — 25feb49e (memory improved; parity/performance remain OPEN)
- 
-diff --git a/ShadowRocket/ShadowCore-Windows/core/src/dns_tunnel.rs b/ShadowRocket/ShadowCore-Windows/core/src/dns_tunnel.rs
-index 041ef6bd3a334d0f74714c2e9d72eeeb02301e37..89c41d1363c16fa1b281b6ee4667da76099a499a 100644
---- a/ShadowRocket/ShadowCore-Windows/core/src/dns_tunnel.rs
-+++ b/ShadowRocket/ShadowCore-Windows/core/src/dns_tunnel.rs
-@@ -291,14 +291,29 @@ pub fn install_shared(resolver: Resolver) -> Arc<SharedResolver> {
- }
- 
- thread_local! {
--    /// Guards `resolve_dial` against same-thread re-entry: a `proxy=` DNS
--    /// upstream's own hop connect runs `lookupHost:port:` again while the
--    /// outer resolve still holds the lock. The binary's dispatch queue
--    /// serializes the nested lookup behind the outer one; here the nested
--    /// host takes the system fallback instead of deadlocking.
-+    /// A `proxy=` DNS upstream can dial a named node while transport state is
-+    /// owned by the outer lookup. The synchronous bootstrap uses a cached
-+    /// node answer or the system fallback; it must not re-enter that mutex.
-     static IN_DIAL_RESOLVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
- }
- 
-+/// Cover every shared transport owner, including inbound lookups, and restore
-+/// the previous scope on errors or unwind. A proxy DNS socket can otherwise
-+/// try to resolve its own node through the mutex it is already holding.
-+struct DialResolveScope(bool);
-+
-+impl DialResolveScope {
-+    fn enter() -> Self {
-+        Self(IN_DIAL_RESOLVE.with(|flag| flag.replace(true)))
-+    }
-+}
-+
-+impl Drop for DialResolveScope {
-+    fn drop(&mut self) {
-+        IN_DIAL_RESOLVE.with(|flag| flag.set(self.0));
-+    }
-+}
-+
- /// `-[DLWRelaySocket lookupHost:port:]`'s resolve arm, dial-side: an IP
- /// literal short-circuits (`addressWithHost:port:`); a name goes to the
- /// shared tunnel under the plain relay socket's `options=0x0A`
-@@ -314,10 +329,14 @@ pub fn resolve_dial(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
-     }
-     let shared = SHARED_DIAL.read().expect("dns shared").clone();
-     if let Some((epoch, resolver)) = shared {
--        if !IN_DIAL_RESOLVE.with(|f| f.replace(true)) {
--            let ans = dial_addrs(&resolver, || epoch.elapsed().as_secs(), host, port);
--            IN_DIAL_RESOLVE.with(|f| f.set(false));
--            return ans;
-+        if !IN_DIAL_RESOLVE.with(|flag| flag.get()) {
-+            let _scope = DialResolveScope::enter();
-+            return dial_addrs(&resolver, || epoch.elapsed().as_secs(), host, port);
-+        }
-+        // A cached node address needs no recursive transport access. Keep it
-+        // ahead of the existing system-bootstrap fallback for nested misses.
-+        if let Some(answer) = cached_dial_addrs(&resolver, epoch.elapsed().as_secs(), host, port) {
-+            return answer;
-         }
-     }
-     (host, port).to_socket_addrs().map(|it| it.collect())
-@@ -360,19 +379,37 @@ fn dial_addrs(
-     port: u16,
- ) -> io::Result<Vec<SocketAddr>> {
-     let lookup = resolver
--        .lookup_with(
--            host,
--            || {
--                let mut opts = resolver.default_options();
--                opts.want_ipv6 = true;
--                opts.v6_gated = true;
--                opts
--            },
--            now,
--        )
-+        .lookup_with(host, || dial_options(resolver), now)
-         .map_err(|e| io::Error::new(io::ErrorKind::NotFound, e))?;
--    let prefer = lookup.prefer_ipv6;
--    let ans = lookup.result;
-+    result_addrs(lookup.result, lookup.prefer_ipv6, host, port)
-+}
-+
-+fn cached_dial_addrs(
-+    resolver: &SharedResolver,
-+    now: u64,
-+    host: &str,
-+    port: u16,
-+) -> Option<io::Result<Vec<SocketAddr>>> {
-+    let opts = dial_options(resolver);
-+    resolver
-+        .context
-+        .fresh(host, &opts, now)
-+        .map(|answer| result_addrs(answer, opts.prefer_ipv6, host, port))
-+}
-+
-+fn dial_options(resolver: &SharedResolver) -> ResolveOptions {
-+    let mut opts = resolver.default_options();
-+    opts.want_ipv6 = true;
-+    opts.v6_gated = true;
-+    opts
-+}
-+
-+fn result_addrs(
-+    ans: DnsResult,
-+    prefer: bool,
-+    host: &str,
-+    port: u16,
-+) -> io::Result<Vec<SocketAddr>> {
-     let (first, second) = if prefer {
-         (ans.ip6.map(IpAddr::V6), ans.ip4.map(IpAddr::V4))
-     } else {
-@@ -707,6 +744,7 @@ impl SharedResolver {
-             .resolver
-             .lock()
-             .map_err(|_| "DNS resolver lock poisoned".to_string())?;
-+        let _scope = DialResolveScope::enter();
-         // Waiting for another transport exchange must not age the timestamp
-         // used to save this answer, or freeze a default family preference.
-         let opts = options();
-@@ -5432,6 +5470,68 @@ mod tests {
-         assert!(dial_addrs(&r, || 0, "unmapped.test", 443).is_err());
-     }
- 
-+    #[test]
-+    fn dial_scope_restores_nested_and_unwound_ownership() {
-+        assert!(!IN_DIAL_RESOLVE.with(|flag| flag.get()));
-+        {
-+            let _outer = DialResolveScope::enter();
-+            assert!(IN_DIAL_RESOLVE.with(|flag| flag.get()));
-+            {
-+                let _nested = DialResolveScope::enter();
-+            }
-+            assert!(IN_DIAL_RESOLVE.with(|flag| flag.get()));
-+        }
-+        assert!(!IN_DIAL_RESOLVE.with(|flag| flag.get()));
-+        let result = std::panic::catch_unwind(|| {
-+            let _scope = DialResolveScope::enter();
-+            panic!("intentional dial-scope unwind probe");
-+        });
-+        assert!(result.is_err());
-+        assert!(!IN_DIAL_RESOLVE.with(|flag| flag.get()));
-+    }
-+
-+    #[test]
-+    fn shared_transport_ownership_marks_and_restores_dial_scope() {
-+        let shared = SharedResolver::new(Resolver::new(Upstreams::new()));
-+        let calls = std::cell::Cell::new(0);
-+        let answer = shared
-+            .lookup("uncached.test", || {
-+                if calls.get() == 1 {
-+                    assert!(IN_DIAL_RESOLVE.with(|flag| flag.get()));
-+                }
-+                calls.set(calls.get() + 1);
-+                0
-+            })
-+            .unwrap();
-+        assert!(!answer.has_any());
-+        assert_eq!(calls.get(), 2);
-+        assert!(!IN_DIAL_RESOLVE.with(|flag| flag.get()));
-+        assert!(shared.lookup("", || 0).is_err());
-+        assert!(!IN_DIAL_RESOLVE.with(|flag| flag.get()));
-+    }
-+
-+    #[test]
-+    fn a_nested_node_dial_can_use_the_configured_cache_without_transport() {
-+        let mut resolver = Resolver::new(Upstreams::new());
-+        resolver.save_ip("node.test", "93.184.216.7".parse().unwrap(), 300, 0);
-+        resolver.save_ip("node.test", "2001:db8::7".parse().unwrap(), 300, 0);
-+        let shared = SharedResolver::new(resolver);
-+        let mut owner = shared.resolver.lock().unwrap();
-+        let _scope = DialResolveScope::enter();
-+        owner.set_prefer_ipv6(true);
-+        let addresses = cached_dial_addrs(&shared, 1, "node.test", 443)
-+            .unwrap()
-+            .unwrap();
-+        assert_eq!(
-+            addresses,
-+            vec![
-+                SocketAddr::new("2001:db8::7".parse().unwrap(), 443),
-+                SocketAddr::new("93.184.216.7".parse().unwrap(), 443),
-+            ]
-+        );
-+        assert!(cached_dial_addrs(&shared, 1, "uncached.test", 443).is_none());
-+    }
-+
-     #[test]
-     fn shared_fresh_cache_is_not_blocked_by_the_transport_owner() {
-         let mut resolver = Resolver::new(Upstreams::new());
 diff --git a/ShadowRocket/ShadowCore-Windows/docs/PACKETTUNNEL_PARITY_AUDIT_2026-10-12.md b/ShadowRocket/ShadowCore-Windows/docs/PACKETTUNNEL_PARITY_AUDIT_2026-10-12.md
-index 6a8989a2c509991301d2ca9ef6e6534b910d0e4c..57f6065a65f476a87658612878516375c134ca84 100644
+index 57f6065a65f476a87658612878516375c134ca84..6d548c5af2f6d67d069be429aa64f9d06fdd5553 100644
 --- a/ShadowRocket/ShadowCore-Windows/docs/PACKETTUNNEL_PARITY_AUDIT_2026-10-12.md
 +++ b/ShadowRocket/ShadowCore-Windows/docs/PACKETTUNNEL_PARITY_AUDIT_2026-10-12.md
-@@ -2,7 +2,9 @@
+@@ -2,7 +2,7 @@
  
  日期：2026-10-12。状态：审计与改进进行中；**未通过完整复刻或原版性能等价验收**。
  
--当前 DNS 缓存候选 `3d0c713b` 正在验证：把短缓存访问与持锁网络 I/O 分离。修复前实际本机探针显示，另一条 DNS 查询等待期间，原本约 31 ms 的缓存命中超过 500 ms 超时；类型检查和完整回归 1660/0/194、exit 0 已通过，生产版及实际进程复测待完成。下方 SS 内存与性能数据仍属于 `25feb49e`。
-+当前待验证候选 `49d0fff8` 修复 DNS 过代理时的同线程重入等待。使用明确命名 hop 的本机对照中，节点写为 IP 时成功、写为 localhost 时超时；作用域恢复与缓存优先保护已接入，类型检查通过，运行验证待完成。
-+
-+已验证 DNS 缓存检查点 `3d0c713b`：把短缓存访问与持锁网络 I/O 分离。修复前实际本机探针显示，另一条 DNS 查询等待期间，原本约 31 ms 的缓存命中超过 500 ms 超时；类型检查和完整回归 1660/0/194、exit 0 已通过，生产版与实际进程复测均通过：慢 DNS 被扣住时，缓存请求约 4.46 ms 完成，快域名没有重复查询。下方 SS 内存与性能数据仍属于 `25feb49e`。
+-当前待验证候选 `49d0fff8` 修复 DNS 过代理时的同线程重入等待。使用明确命名 hop 的本机对照中，节点写为 IP 时成功、写为 localhost 时超时；作用域恢复与缓存优先保护已接入，类型检查通过，运行验证待完成。
++当前待验证候选 `49d0fff8` 修复 DNS 过代理时的同线程重入等待。使用明确命名 hop 的本机对照中，节点写为 IP 时成功、写为 localhost 时超时；作用域恢复与缓存优先保护已接入，完整回归1663/0/194、exit0；实际生产进程复测待完成。
  
- 前一已验证源码 `25feb49e` 延后 Windows 原生 SS 首次 wire 缓冲分配：先用不消费数据的就绪检查等待输入，再预留大块接收空间；已分配后的稳态仍直接 recv。初始 WouldBlock、超时、EOF 与首字节保留回归通过，完整回归 1657/0/194、exit 0；生产版构建通过；64 / 256 条初始空闲 SS 连接的私有内存分别降低约 20% / 23%，但相较最初 Windows 基线的并发下载仍有回退。
+ 已验证 DNS 缓存检查点 `3d0c713b`：把短缓存访问与持锁网络 I/O 分离。修复前实际本机探针显示，另一条 DNS 查询等待期间，原本约 31 ms 的缓存命中超过 500 ms 超时；类型检查和完整回归 1660/0/194、exit 0 已通过，生产版与实际进程复测均通过：慢 DNS 被扣住时，缓存请求约 4.46 ms 完成，快域名没有重复查询。下方 SS 内存与性能数据仍属于 `25feb49e`。
+ 
+@@ -47,7 +47,9 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
+ 
+ ## 测试结果
+ 
+-最新 source `3d0c713b`：**1660 通过、0 失败、194 忽略，exit 0**，14 线程、62.56 秒、BelowNormal、affinity 不超过 `0x3FFF`，前后指纹一致。三个共享缓存回归覆盖独立读取、原有缓存规则以及排队后的时钟和默认偏好。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-cache-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-cache-14.json)。
++最新 source `49d0fff8`：**1663 通过、0 失败、194 忽略，exit 0**，14 线程、59.33 秒，前后源码指纹一致。作用域嵌套/异常恢复、传输拥有者标记、嵌套节点缓存读取回归均通过。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-scope-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-scope-14.json)。
++
++前一 source `3d0c713b`：**1660 通过、0 失败、194 忽略，exit 0**，14 线程、62.56 秒、BelowNormal、affinity 不超过 `0x3FFF`，前后指纹一致。三个共享缓存回归覆盖独立读取、原有缓存规则以及排队后的时钟和默认偏好。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-cache-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-cache-14.json)。
+ 
+ 前一 source `25feb49e`：**1657 通过、0 失败、194 忽略，exit 0**，14 测试线程、62.19 秒，BelowNormal、affinity 不超过 `0x3FFF`，运行前后指纹一致。新增初始缓冲分配回归与原生补充数据回归 2/0、exit 0。[完整日志](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-lazy-wire-14.log)、[身份与结果](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-lazy-wire-14.json)。
  
