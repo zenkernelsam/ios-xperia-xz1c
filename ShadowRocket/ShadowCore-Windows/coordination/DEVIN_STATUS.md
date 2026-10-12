@@ -2,6 +2,11 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Query-clock full release passed — 48c68f53 (production/runtime/cross pending)
+
+- Full release1685passed/0failed/194ignored,exit0,99.39s,14threads,source stable (`full-query-clock-v1-14.log/json`). Testexe SHA5e82c4afd9897abd25c260b8616671ead701d80d68adfa00a3d2ab1cf1ce1b0b. Test buildexit0,6m31s. The longer run includes actual protocol waits rather than shortened query timers. Prior160/2/7 failure retained.
+- Production build is running (`build-query-clock-production-v1.log`). The independent retry-clock probe now also supports a named-system query with a separate fallback pool, releasing the primary only after that pool joins. Runtime-after and current five-target cross results remain pending. No full DNS/PacketTunnel parity claim.
+
 ### Query-clock candidate — 48c68f53 (focused gates passed; full release pending)
 
 - Source48c68f53e598a0c8e1759668ee979c0b11bec33732c7e89dadd48230381a2244. Native plans share one query-number clock across primary and fallback sockets; TCP state survives query timeouts, silent UDP retries remain UDP, and partial IP results finish at the query tick. The timer core exposes delegate actions so a later supported transport rewrite can delay without restarting a finished query.
