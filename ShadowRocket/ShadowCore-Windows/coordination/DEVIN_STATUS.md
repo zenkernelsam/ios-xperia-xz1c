@@ -2,6 +2,14 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Current candidate — cached completion with background refresh (e57e0fa8)
+
+- Source e57e0fa89d478cd8d1bf56cfdbb3eccd43ca212c8205aceb7a48cc0c29ce2027. Cached address results can complete before expired/HTTPS-ECH refresh; force-renew and unusable/special-name gates stay separate. Original context0x1001c336c treats equality with expire as fresh and grants +2s to expired entries; resolve0x1000e0fbc invokes the cache callback before refresh.
+- Local baseline `dns-refresh-before`: TTL1 is actually clamped to60; after62s, first expired lookup waits531.35ms for the held refresh and returns new address8, instead of completing with old address7. Exactly two DNS questions, clean flows; probe exit1.
+- One lazily created worker per SharedResolver, coalescing host/query-kind jobs; one shared cache/transport owner, no configuration or cache-map copies. Idle queue blocks; stop discards queued work and joins the existing in-flight transport operation. Immediate cancellation of every transport remains unfinished, as does parallel uncached upstream dispatch.
+- UDP domain resolution and the control lookup now use the shared facade as well. Cache policy shares live low-power wake/preference state. New regressions cover expired early completion, ECH refresh coalescing, queued-job stop and low-power/equality gates.
+- check --tests exit0,52.53s. First focused test command failed argument forwarding before running tests; corrected direct Cargo invocation is running (`dns-refresh-debug-tests-v2.log`). No focused/full release or process-after success claim yet.
+
 ### Current verified checkpoint — 49d0fff8 (DNS fixes verified; overall goal WORKING)
 
 - Current process proofs: cache hit4.37ms while slow DNS withheld, one fast-domain query, full cleanup,exit0 (`dns-cache-block-after-scope`). Isolated proxy-DNS bootstrap: before3d IP passes /localhost1s timeout with0proxyaccepts; current49 IP andlocalhost pass, localhost38.95ms,exit0 (`dns-proxy-scope-isolated-before/after`). The unisolated after did finish DNS but later hit existing localhost.local normalization; retain as a separate unresolved boundary. Initial builtin-PROXY control failure is not evidence of isolated re-entry.

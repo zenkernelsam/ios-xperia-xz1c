@@ -23,7 +23,7 @@
 
 #[cfg(test)]
 use crate::dns;
-use crate::dns_tunnel::{self, Resolver};
+use crate::dns_tunnel::{self, Resolver, SharedResolver};
 use crate::fakeip::FakeIp;
 use crate::icmp::{self, Icmp};
 use crate::net::Claim;
@@ -89,7 +89,7 @@ pub struct Entry {
     /// direct relay documented as missing.
     proxy_flows: HashMap<String, ProxyFlow>,
     /// Present when a name can be resolved. A datagram to an address does not need it.
-    resolver: Option<Resolver>,
+    resolver: Option<SharedResolver>,
     dns_port: u16,
     /// The demux-level `[General]` knobs - STUN answers, `block-quic`, `hijack-dns`.
     gates: udp::Gates,
@@ -155,7 +155,7 @@ impl Entry {
             sessions: Sessions::new(FLOW_TIMEOUT),
             relay: Relay::new(FLOW_TIMEOUT),
             proxy_flows: HashMap::new(),
-            resolver,
+            resolver: resolver.map(SharedResolver::new),
             dns_port,
             gates: udp::Gates::default(),
             rules: None,
@@ -845,19 +845,24 @@ impl Entry {
         port: u16,
         force_renew: bool,
     ) -> Result<SocketAddr, String> {
-        let now = self.now();
-        let Some(resolver) = self.resolver.as_mut() else {
+        let Some(resolver) = self.resolver.as_ref() else {
             return Err(format!(
                 "{host} has to be resolved and no resolver is configured"
             ));
         };
-        let mut opts = resolver.default_options();
-        opts.direct = true;
-        opts.rule_direct = true;
-        opts.force_renew = force_renew;
-        let result = resolver.resolve(host, &opts, now)?;
+        let result = resolver.lookup_with(
+            host,
+            || {
+                let mut opts = resolver.default_options();
+                opts.direct = true;
+                opts.rule_direct = true;
+                opts.force_renew = force_renew;
+                opts
+            },
+            || self.now(),
+        )?;
         let addr = result
-            .preferred_ip(resolver.prefer_ipv6())
+            .preferred_ip()
             .ok_or_else(|| format!("{host} resolved to no address"))?;
         Ok(SocketAddr::from((addr, port)))
     }
@@ -866,16 +871,14 @@ impl Entry {
     /// equivalent of the lookup `asyncLookupHost:` runs when a rule answer
     /// says `needsResolve`.
     pub fn resolve_addr(&mut self, host: &str, port: u16) -> Result<SocketAddr, String> {
-        // Read the clock before borrowing the resolver: the borrow lasts for the call.
-        let now = self.now();
-        let Some(resolver) = self.resolver.as_mut() else {
+        let Some(resolver) = self.resolver.as_ref() else {
             return Err(format!(
                 "{host} has to be resolved and no resolver is configured"
             ));
         };
-        let result = resolver.resolve(host, &resolver.default_options(), now)?;
+        let result = resolver.lookup(host, || self.now())?;
         let addr = result
-            .preferred_ip(resolver.prefer_ipv6())
+            .preferred_ip()
             .ok_or_else(|| format!("{host} resolved to no address"))?;
         Ok(SocketAddr::from((addr, port)))
     }
@@ -1133,7 +1136,7 @@ impl Claim for Entry {
                 // dispatcher installed the claim is still consumed: the
                 // gateway:80 address belongs to the channel either way.
                 if let Some(control) = self.control.as_mut() {
-                    if let Some(bytes) = control.handle(self.resolver.as_mut(), now, &payload) {
+                    if let Some(bytes) = control.handle(self.resolver.as_ref(), now, &payload) {
                         self.out.push(udp_packet::reply(
                             from,
                             from_port,

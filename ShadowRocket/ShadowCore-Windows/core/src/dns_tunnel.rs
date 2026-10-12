@@ -42,9 +42,11 @@ use crate::tls;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+
+mod refresh;
 
 /// The pools the engine consults, in the order it declares them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -601,11 +603,6 @@ pub struct Resolver {
     /// `DLWRuleManager.isDNSDirectSystem` — the `dns-direct-system` config:
     /// the `resolve:` tail names `["system"]` when no pool was chosen.
     pub dns_direct_system: bool,
-    /// `lowPowerWakeActiveUntil` — `markLowPowerWake` (the provider's
-    /// `wake`) sets `now + 60`; `isLowPowerWakeActive` = the rule manager's
-    /// `lowPowerMode` && `now <= until`. No wake source exists on Windows —
-    /// the field is the fold so the stale-serve arm stays reachable.
-    pub low_power_wake_until: u64,
     /// The `serverWithName:` registry `DLWDNSRulePolicy.lookup` consults:
     /// policy name → proxy-server host. `isProxyOverHost` reads it — a
     /// `proxy=` DNS server refuses the policy's own hostname.
@@ -639,10 +636,27 @@ pub struct Resolver {
 /// Cache reads and preference snapshots must not wait for a socket exchange.
 /// There is one result map: the shared facade and the transport owner both
 /// retain this context, instead of copying it after every query.
-#[derive(Default)]
 struct ResolverContext {
     entries: RwLock<HashMap<String, DnsResult>>,
     preference: AtomicBool,
+    low_power_mode: AtomicBool,
+    wake_until: AtomicU64,
+}
+
+impl Default for ResolverContext {
+    fn default() -> Self {
+        Self {
+            entries: RwLock::default(),
+            preference: AtomicBool::new(false),
+            low_power_mode: AtomicBool::new(true),
+            wake_until: AtomicU64::new(0),
+        }
+    }
+}
+
+struct CachedLookup {
+    result: DnsResult,
+    refresh: bool,
 }
 
 impl ResolverContext {
@@ -671,8 +685,68 @@ impl ResolverContext {
         };
         let cache = self.entries.read().expect("dns cache");
         let hit = cache.get(key.as_ref())?;
-        (hit.has_any() && hit.expire > now && !(opts.supports_https && !hit.has_ech()))
+        (hit.has_any() && hit.expire >= now && !(opts.supports_https && !hit.has_ech()))
             .then(|| hit.clone())
+    }
+
+    fn wake_active(&self, now: u64) -> bool {
+        self.low_power_mode.load(Ordering::Relaxed)
+            && now <= self.wake_until.load(Ordering::Relaxed)
+    }
+
+    fn cached_lookup(&self, host: &str, opts: &ResolveOptions, now: u64) -> Option<CachedLookup> {
+        let host = host.trim_end_matches('.');
+        if opts.force_renew
+            || host.is_empty()
+            || is_local_fqdn(host)
+            || decode_in_addr_arpa(host).is_some()
+        {
+            return None;
+        }
+        let key = if host.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(host.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(host)
+        };
+        let wake = self.wake_active(now);
+        let no_refresh = |hit: &DnsResult| {
+            let stale =
+                wake && hit.stale_ttl > 0 && now <= hit.expire.saturating_add(hit.stale_ttl);
+            (hit.expire >= now || stale)
+                && (!opts.supports_https || hit.has_ech() || (wake && hit.stale_ttl > 0))
+        };
+        {
+            let cache = self.entries.read().expect("dns cache");
+            let hit = cache.get(key.as_ref())?;
+            if !hit.has_any() {
+                return None;
+            }
+            if no_refresh(hit) {
+                return Some(CachedLookup {
+                    result: hit.clone(),
+                    refresh: false,
+                });
+            }
+        }
+        let mut cache = self.entries.write().expect("dns cache");
+        let hit = cache.get_mut(key.as_ref())?;
+        if !hit.has_any() {
+            return None;
+        }
+        if no_refresh(hit) {
+            return Some(CachedLookup {
+                result: hit.clone(),
+                refresh: false,
+            });
+        }
+        // 0x1001c336c grants a two-second reprieve while refresh is pending.
+        if hit.expire < now {
+            hit.expire = now.saturating_add(2);
+        }
+        Some(CachedLookup {
+            result: hit.clone(),
+            refresh: true,
+        })
     }
 }
 
@@ -680,8 +754,9 @@ impl ResolverContext {
 /// read lock. Misses still serialize transport state (pooled sockets, query
 /// IDs and retries); parallel upstream I/O and stale refresh are separate work.
 pub struct SharedResolver {
-    resolver: Mutex<Resolver>,
+    resolver: Arc<Mutex<Resolver>>,
     context: Arc<ResolverContext>,
+    refresh: Mutex<Option<refresh::Worker>>,
 }
 
 pub struct LookupResult {
@@ -703,12 +778,48 @@ impl SharedResolver {
     pub fn new(resolver: Resolver) -> Self {
         Self {
             context: Arc::clone(&resolver.context),
-            resolver: Mutex::new(resolver),
+            resolver: Arc::new(Mutex::new(resolver)),
+            refresh: Mutex::new(None),
         }
     }
 
     pub fn default_options(&self) -> ResolveOptions {
         self.context.default_options()
+    }
+
+    pub fn prefer_ipv6(&self) -> bool {
+        self.context.preference.load(Ordering::Relaxed)
+    }
+
+    fn schedule_refresh(&self, host: &str, opts: ResolveOptions, now: u64) {
+        let mut worker = self.refresh.lock().unwrap();
+        if worker.as_ref().is_some_and(|w| w.stopped()) {
+            worker.take();
+        }
+        if worker.is_none() {
+            match refresh::Worker::start(Arc::clone(&self.resolver)) {
+                Ok(started) => *worker = Some(started),
+                Err(error) => {
+                    eprintln!("dns refresh worker: {error}");
+                    return;
+                }
+            }
+        }
+        if !worker.as_ref().unwrap().enqueue(host, opts, now) {
+            eprintln!("dns refresh worker stopped before accepting {host}");
+        }
+    }
+
+    pub fn dispatch_packet(
+        &self,
+        packet: &[u8],
+        pool: &mut FakeIp,
+        rules: Option<&crate::rules::Rules>,
+        now: u64,
+    ) -> PacketVerdict {
+        let mut resolver = self.resolver.lock().expect("dns resolver");
+        let _scope = DialResolveScope::enter();
+        resolver.dispatch_packet(packet, pool, rules, now)
     }
 
     pub fn resolve(
@@ -717,15 +828,20 @@ impl SharedResolver {
         opts: &ResolveOptions,
         now: u64,
     ) -> Result<DnsResult, String> {
-        self.lookup_with(host, || *opts, || now)
-            .map(|lookup| lookup.result)
+        let started = Instant::now();
+        self.lookup_with(
+            host,
+            || *opts,
+            || now.saturating_add(started.elapsed().as_secs()),
+        )
+        .map(|lookup| lookup.result)
     }
 
     pub fn lookup(&self, host: &str, clock: impl Fn() -> u64) -> Result<LookupResult, String> {
         self.lookup_with(host, || self.default_options(), clock)
     }
 
-    fn lookup_with(
+    pub(crate) fn lookup_with(
         &self,
         host: &str,
         options: impl Fn() -> ResolveOptions,
@@ -734,9 +850,13 @@ impl SharedResolver {
         // PacketTunnel resolve:options:callbackQueue:block: (0x1000e0fbc)
         // invokes a cached completion before starting a network refresh.
         let opts = options();
-        if let Some(hit) = self.context.fresh(host, &opts, clock()) {
+        let now = clock();
+        if let Some(hit) = self.context.cached_lookup(host, &opts, now) {
+            if hit.refresh {
+                self.schedule_refresh(host, opts, now);
+            }
             return Ok(LookupResult {
-                result: hit,
+                result: hit.result,
                 prefer_ipv6: opts.prefer_ipv6,
             });
         }
@@ -788,7 +908,6 @@ impl Resolver {
             tunnel_supports_ipv6: true,
             ipv6_enabled: false,
             dns_direct_system: false,
-            low_power_wake_until: 0,
             proxy_servers: std::collections::HashMap::new(),
             proxy_paths: std::collections::HashMap::new(),
             h3_upgrade: std::collections::HashMap::new(),
@@ -827,6 +946,9 @@ impl Resolver {
     /// The `[Host]`/`[General]` table `resolve:` consults — the shared
     /// `DLWRuleManager` snapshot.
     pub fn with_rules(mut self, rules: std::sync::Arc<crate::rules::Rules>) -> Resolver {
+        self.context
+            .low_power_mode
+            .store(rules.low_power_mode, Ordering::Relaxed);
         self.rules = Some(rules);
         self
     }
@@ -922,13 +1044,19 @@ impl Resolver {
     /// A `lowPowerMode`-off ruleset never wakes.
     pub fn mark_low_power_wake(&mut self, now: u64) {
         if self.rules_ref().low_power_mode {
-            self.low_power_wake_until = now + 60;
+            self.context
+                .wake_until
+                .store(now.saturating_add(60), Ordering::Relaxed);
         }
+    }
+
+    pub fn low_power_wake_until(&self) -> u64 {
+        self.context.wake_until.load(Ordering::Relaxed)
     }
 
     /// `isLowPowerWakeActive` — the wake window with the mode gate.
     fn low_power_wake_active(&self, now: u64) -> bool {
-        self.rules_ref().low_power_mode && now <= self.low_power_wake_until
+        self.context.wake_active(now)
     }
 
     /// `updateInterfaceWithPath:` — the `DLWNetworkPath` fold: the probe-key
@@ -1365,7 +1493,7 @@ impl Resolver {
                 // result) reads as a miss either way.
                 if hit.ip4.is_none() && hit.ip6.is_none() {
                     prior = None;
-                } else if hit.expire > now {
+                } else if hit.expire >= now {
                     if !(opts.supports_https && !hit.has_ech()) {
                         return Ok(hit.clone());
                     }
@@ -5626,7 +5754,7 @@ mod tests {
         assert!(!shared.resolve("warm.test", &renew, 1).unwrap().has_any());
         let mut needs_ech = a_only();
         needs_ech.supports_https = true;
-        assert!(!shared
+        assert!(shared
             .resolve("warm.test", &needs_ech, 1)
             .unwrap()
             .has_any());
@@ -5643,8 +5771,12 @@ mod tests {
             Some(Ipv4Addr::new(93, 184, 216, 7)),
             "the reverse-name answer precedes the cached entry"
         );
-        assert!(!shared
+        assert!(shared
             .resolve("warm.test", &a_only(), 300)
+            .unwrap()
+            .has_any());
+        assert!(shared
+            .resolve("warm.test", &a_only(), 301)
             .unwrap()
             .has_any());
         let mut owner = shared.resolver.lock().unwrap();
@@ -5652,6 +5784,176 @@ mod tests {
         assert!(shared.default_options().prefer_ipv6);
         owner.set_prefer_ipv6(false);
         assert!(!shared.default_options().prefer_ipv6);
+    }
+
+    fn held_refresh_peer(
+        https: bool,
+    ) -> (
+        SocketAddr,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+        thread::JoinHandle<()>,
+    ) {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        socket
+            .set_read_timeout(Some(crate::testscale::dur_secs(3)))
+            .unwrap();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut wire = [0u8; 2048];
+            let (n, peer) = socket.recv_from(&mut wire).unwrap();
+            let question = &wire[..n];
+            let parsed = dns::parse(question).unwrap();
+            assert_eq!(
+                parsed.qtype,
+                if https { dns::TYPE_HTTPS } else { dns::TYPE_A }
+            );
+            seen_tx.send(()).unwrap();
+            release_rx
+                .recv_timeout(crate::testscale::dur_secs(3))
+                .unwrap();
+            let answer = if https {
+                let mut body = vec![0, 1, 0]; // priority 1, root target
+                body.extend_from_slice(&[0, 4, 0, 4, 93, 184, 216, 8]);
+                body.extend_from_slice(&[0, 5, 0, 3, 1, 2, 3]);
+                let mut answer = question.to_vec();
+                answer[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+                answer[6..8].copy_from_slice(&1u16.to_be_bytes());
+                answer.extend_from_slice(&[0xc0, 0x0c]);
+                answer.extend_from_slice(&dns::TYPE_HTTPS.to_be_bytes());
+                answer.extend_from_slice(&dns::CLASS_IN.to_be_bytes());
+                answer.extend_from_slice(&120u32.to_be_bytes());
+                answer.extend_from_slice(&(body.len() as u16).to_be_bytes());
+                answer.extend_from_slice(&body);
+                answer
+            } else {
+                dns::record_ip(question, "93.184.216.8", 120).unwrap()
+            };
+            socket.send_to(&answer, peer).unwrap();
+        });
+        (address, seen_rx, release_tx, worker)
+    }
+
+    #[test]
+    fn expired_cache_returns_before_refresh_and_stop_discards_queued_work() {
+        let (address, seen, release, peer) = held_refresh_peer(false);
+        let mut upstreams = Upstreams::new();
+        upstreams.push(Pool::Fallback, DnsServer::udp(address));
+        let mut resolver = Resolver::new(upstreams);
+        resolver.save_ip("refresh.test", "93.184.216.7".parse().unwrap(), 60, 0);
+        let shared = Arc::new(SharedResolver::new(resolver));
+        let reader = Arc::clone(&shared);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let caller = thread::spawn(move || {
+            let _ = tx.send(reader.resolve("refresh.test", &a_only(), 61));
+        });
+        let early = rx.recv_timeout(crate::testscale::dur_ms(100));
+        let started = seen.recv_timeout(crate::testscale::dur_secs(1));
+        if started.is_ok() {
+            let mut refresh = shared.refresh.lock().unwrap();
+            if let Some(worker) = refresh.as_mut() {
+                assert!(worker.enqueue("queued.test", a_only(), 61));
+                worker.stop();
+            }
+        }
+        let _ = release.send(());
+        caller.join().unwrap();
+        peer.join().unwrap();
+        assert!(started.is_ok(), "refresh was not dispatched");
+        assert_eq!(
+            early
+                .expect("expired cache waited for the network")
+                .unwrap()
+                .ip4,
+            Some(Ipv4Addr::new(93, 184, 216, 7))
+        );
+        let refresh = shared.refresh.lock().unwrap();
+        let worker = refresh.as_ref().expect("refresh worker");
+        assert!(worker.wait_idle(crate::testscale::dur_secs(2)));
+        assert_eq!(worker.counters(), (1, 0), "queued work ran after stop");
+        drop(refresh);
+        assert_eq!(
+            shared.resolve("refresh.test", &a_only(), 62).unwrap().ip4,
+            Some(Ipv4Addr::new(93, 184, 216, 8))
+        );
+    }
+
+    #[test]
+    fn fresh_address_without_ech_returns_while_one_https_refresh_is_pending() {
+        let (address, seen, release, peer) = held_refresh_peer(true);
+        let mut upstreams = Upstreams::new();
+        upstreams.push(Pool::Fallback, DnsServer::udp(address));
+        let mut resolver = Resolver::new(upstreams);
+        resolver.save_ip("ech-refresh.test", "93.184.216.7".parse().unwrap(), 300, 0);
+        let shared = Arc::new(SharedResolver::new(resolver));
+        let opts = ResolveOptions {
+            supports_https: true,
+            ..a_only()
+        };
+        let reader = Arc::clone(&shared);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let caller = thread::spawn(move || {
+            let _ = tx.send(reader.resolve("ech-refresh.test", &opts, 1));
+        });
+        let early = rx.recv_timeout(crate::testscale::dur_ms(100));
+        let started = seen.recv_timeout(crate::testscale::dur_secs(1));
+        let mut repeated = Vec::new();
+        if early.is_ok() {
+            for _ in 0..8 {
+                repeated.push(shared.resolve("ech-refresh.test", &opts, 1));
+            }
+        }
+        let _ = release.send(());
+        caller.join().unwrap();
+        peer.join().unwrap();
+        assert!(started.is_ok());
+        assert_eq!(
+            early
+                .expect("ECH refresh delayed the cached address")
+                .unwrap()
+                .ip4,
+            Some(Ipv4Addr::new(93, 184, 216, 7))
+        );
+        assert!(repeated
+            .into_iter()
+            .all(|r| r.unwrap().ip4 == Some(Ipv4Addr::new(93, 184, 216, 7))));
+        let refresh = shared.refresh.lock().unwrap();
+        let worker = refresh.as_ref().unwrap();
+        assert!(worker.wait_idle(crate::testscale::dur_secs(2)));
+        assert_eq!(worker.counters(), (1, 0));
+        drop(refresh);
+        let updated = shared.resolve("ech-refresh.test", &opts, 2).unwrap();
+        assert_eq!(updated.ip4, Some(Ipv4Addr::new(93, 184, 216, 8)));
+        assert_eq!(updated.ech, Some(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn low_power_stale_and_exact_expiry_hits_do_not_spawn_refresh_work() {
+        let mut resolver = Resolver::new(Upstreams::new());
+        resolver.save_ip("quiet.test", "93.184.216.7".parse().unwrap(), 60, 0);
+        resolver
+            .context
+            .entries
+            .write()
+            .unwrap()
+            .get_mut("quiet.test")
+            .unwrap()
+            .stale_ttl = 1800;
+        resolver.mark_low_power_wake(60);
+        let shared = SharedResolver::new(resolver);
+        let opts = ResolveOptions {
+            supports_https: true,
+            ..a_only()
+        };
+        assert!(shared.resolve("quiet.test", &opts, 60).unwrap().has_any());
+        assert!(shared.resolve("quiet.test", &opts, 61).unwrap().has_any());
+        assert!(shared.refresh.lock().unwrap().is_none());
+        assert_eq!(
+            shared.context.entries.read().unwrap()["quiet.test"].expire,
+            60
+        );
     }
 
     // ---- A49: the dnsSockets pool ----
@@ -7197,7 +7499,7 @@ mod tests {
             },
         );
         r.mark_low_power_wake(100);
-        assert_eq!(r.low_power_wake_until, 0);
+        assert_eq!(r.low_power_wake_until(), 0);
         assert!(r
             .resolve("stale.test", &a_only(), 100)
             .expect("empty completion")

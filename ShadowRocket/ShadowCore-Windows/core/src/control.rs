@@ -40,7 +40,7 @@ use cbc::cipher::block_padding::Pkcs7;
 use cbc::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
 use serde_json::{json, Map, Value};
 
-use crate::dns_tunnel::Resolver;
+use crate::dns_tunnel::SharedResolver;
 
 /// `dlw_isEncryptedNetworkData`'s seven-byte magic.
 const MAGIC: &[u8; 7] = b"DLWENC1";
@@ -352,7 +352,7 @@ impl Dispatcher {
     /// packet loop has no queue to defer to.
     pub fn handle(
         &mut self,
-        resolver: Option<&mut Resolver>,
+        resolver: Option<&SharedResolver>,
         now: u64,
         payload: &[u8],
     ) -> Option<Vec<u8>> {
@@ -399,7 +399,7 @@ impl Dispatcher {
     fn dns_lookup(
         &self,
         req: &Request,
-        resolver: Option<&mut Resolver>,
+        resolver: Option<&SharedResolver>,
         now: u64,
     ) -> Result<Value, &'static str> {
         let payload = req.payload.as_ref();
