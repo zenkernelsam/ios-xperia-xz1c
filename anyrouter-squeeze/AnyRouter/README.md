@@ -167,6 +167,27 @@ python3 anyroute_squeeze.py --mode proxy        # 默认监听 127.0.0.1:18180
 python3 anyroute_squeeze.py --mode proxy --port 18180
 ```
 
+### 让局域网另一台机器也走这个代理（可选）
+
+代理**默认只监听 `127.0.0.1`，别的机器连不上**。要在自家多台机器共用同一台
+主机上的代理，让那台主机用 `--bind 0.0.0.0` 启动：
+
+```bash
+python3 anyroute_squeeze.py --mode proxy --bind 0.0.0.0
+# 启动日志会打印本机局域网 IP，例如：
+#   其它机器请把 base_url 指向: http://192.168.68.66:18180/v1
+```
+
+然后**在其它机器**上把 `config.toml` 的 `base_url` 改成那个局域网 IP：
+
+```toml
+base_url = "http://192.168.68.66:18180/v1"   # 换成启动日志里打印的本机 IP
+```
+
+> ⚠️ 本代理**没有鉴权**，转发时用的是你的 AnyRouter Key。开 `0.0.0.0` 后同网段
+> 任何设备都能白嫖你的额度，请只在可信网络/自己的机器上这么用。
+> （跑代理那台机器自身仍可用 `127.0.0.1:18180`，不受影响。）
+
 ### 让 Codex 走本地代理（二选一）
 
 **方式 A（推荐，一键+自动备份）：**
@@ -208,8 +229,8 @@ python3 anyroute_squeeze.py --restore-config    # 从最近备份还原 config.t
 |------|------|------|
 | `--mode {probe,proxy}` | `probe` | 模式 |
 | `--base-url` | `https://anyrouter.top/v1` | AnyRouter 根地址 |
-| `--model` | `gpt-5.6-sol` | 模型名 |
-| `--key` | 自动读 `~/.codex/auth.json` | API Key（也可设 `ANYROUTER_API_KEY` 环境变量） |
+| `--model` | `gpt-6-astra` | 模型名 |
+| `--key` | 依次读 环境变量 → `~/.codex/auth.json` → `.env` | API Key（`--key` 显式指定优先级最高） |
 | `--interval` | `5` | 重试基础间隔（秒） |
 | `--jitter` | `2` | 随机抖动（秒），防封号/封IP |
 | `--max-retries` | `0`（无限） | 最大尝试次数，设个值可防止无限跑 |
@@ -218,6 +239,7 @@ python3 anyroute_squeeze.py --restore-config    # 从最近备份还原 config.t
 | `--buffer-stream` | 关 | 完整缓冲上游流再一次性发（最稳，截断自动重试；完成前 Codex 无输出） |
 | `--debug-headers` | 关 | 打印上游响应状态和头（诊断 `error decoding response body`） |
 | `--port` | `18180` | proxy 监听端口 |
+| `--bind` | `127.0.0.1` | proxy 监听地址。默认仅本机；设 `0.0.0.0` 让局域网其它机器连（无鉴权，注意共用 Key） |
 | `--early-headers` | 关 | 实验性：提前发响应头+心跳注释（可能触发 `idle timeout waiting for SSE`） |
 | `--keepalive` | `10` | `--early-headers` 模式下心跳注释间隔秒 |
 | `--verbose` | 关 | 记录每一个经过代理的请求（默认成功请求静默） |
@@ -225,6 +247,25 @@ python3 anyroute_squeeze.py --restore-config    # 从最近备份还原 config.t
 | `--no-notify` | 关 | 关闭系统通知/提示音 |
 | `--monitor` | 关 | probe 成功后继续监控 |
 | `--apply-config` / `--restore-config` | - | 切换/还原 config.toml（含备份） |
+
+### API Key 从哪来？（`auth.json` 找不到就靠 `.env` 兜底）
+
+新版 Codex 桌面端**已不再写 `~/.codex/auth.json`**（token 挪到了 `config.toml` 的
+`experimental_bearer_token`），所以脚本读 `auth.json` 落空、每次都要 `--key` 手动贴。
+脚本现在的取值顺序（命中即用）：
+
+1. `--key` 命令行参数
+2. 环境变量 `ANYROUTER_API_KEY` / `OPENAI_API_KEY`
+3. `~/.codex/auth.json` 的 `OPENAI_API_KEY`（旧版 Codex 遗留）
+4. **`.env` 兜底文件**：依次找 *脚本目录* → *当前目录* → `~/.codex/.env`，
+   读其中的 `ANYROUTER_API_KEY`（或 `OPENAI_API_KEY`）
+
+本目录已自带 `AnyRouter/.env`（含 `ANYROUTER_API_KEY=sk-...`），且已被 `.gitignore`
+忽略、不会提交进 git。想换 Key 直接改该文件即可，不用再敲 `--key`。
+
+> 注意：脚本**不会**去读 `config.toml` 的 `experimental_bearer_token`——那份 token 可能
+> 属于另一个中转站（如 kuaipao.ai），拿来打 AnyRouter 会 401。AnyRouter 的 Key 只认上面的
+> `.env` / 环境变量 / `--key`。
 
 ---
 
@@ -249,7 +290,11 @@ python3 anyroute_squeeze.py --restore-config    # 从最近备份还原 config.t
 
 ## 安全与注意事项
 
-1. **代理只绑定 `127.0.0.1`**，不会暴露到局域网/公网，避免他人借用你的 Key。
+1. **代理默认只绑定 `127.0.0.1`**，不会暴露到局域网/公网，避免他人借用你的 Key。
+   确有需要时用 `--bind 0.0.0.0` 开放给局域网（**本代理无鉴权、转发用你的 Key**，
+   请确保只在可信网络/自己的机器上用）；届时其它机器的 `base_url` 要指向
+   **本机局域网 IP**（脚本启动时会打印，如 `http://192.168.x.x:18180/v1`），
+   而不是 `127.0.0.1`。
 2. **保留礼貌节奏**：默认 5s+抖动，不会高频轰炸；`--max-retries` 可设上限。
 3. **全局重试锁**：即使 Codex 同时发起多个请求，也保证**同时只有 1 个请求在打上游**，
    多请求轮流抢锁，避免多路并发轰炸 Anyrouter 触发风控。
