@@ -2,6 +2,14 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Native DNS production/process verified — 8b187d4b; cross builds running
+
+- Productionbuild0,4m21s;11,885,568B/11.33MiB (+51KiB vsb7),SHAa992464c6ae834b56aa1ab302ff71186f350d3b6c44ab348afbd206f6f679245,imports0/no libunwind.dll (`release-native-dns.json`). Fullrelease1677/0/194 remains verified,source8b187d4b.
+- Independent process six cases UDP/TCP/TCP+UDP xIPv4/dual:before b7 every target waits for first release1016..1066ms,exit1; after8b all6 pass9.34..34.40ms before first release,all questions already sent,dualAAAA thenA,late replies ignored,exit0 (`dns-fanout-before-final-v1`, `dns-fanout-after-v1`). Both exe identities checked. This is controlled request latency, not PacketTunnel throughput.
+- All6after idle3s CPUtime/cycles0,threads2,private3.35..3.46MiB/WS6.76..6.90MiB. Non-DNS TCP clean; pooled DNS TCP retained2inTCP/1inmixed. No per-query Rust thread added.
+- Current cache-HOL5.28ms,proxy bootstrapIP/localhost pass(localhost37.12ms),real62s expiry returnsold31.15ms beforeheldrefresh thennew; exactly2DNSqueries/cleanflows. All exit0 (`dns-cache-after-native-fanout`, `dns-proxy-after-native-fanout`, `dns-refresh-after-native-fanout`). Refreshidle3s CPUtime/cycles0,private3.51MiB,threads5; only one Rust refreshworker is attributed.
+- Five-target dev cross matrix is running under the same source/14core cap (`cross-native-dns-v1/`); no current cross/runtime acceptance yet. Retry clock, effective UDP proxy policy, mixed/opaque DNS and independent uncached-query concurrency remain open.
+
 ### Native DNS full release passed — 8b187d4b; production/process/cross pending
 
 - Full release1677passed/0failed/194ignored,exit0,75.55s,14threads,source stable (`full-native-dns-fanout-v2-14.log/json`). Testexe SHA e8eb02a23177285317362875d6b56e7534c66727ec98875a5c093a2b4af29392. Test buildexit0,7m45s. Prior1671/6/194 and119/34/7 failures retained. Production release build in progress (`build-native-dns-production-v1.log`), no runtime-after or new cross success yet.

@@ -2,7 +2,7 @@
 
 日期：2026-10-12。当前完整回归源码 `8b187d4b`；**完整复刻与原版性能等价仍未达成**。
 
-当前完整 release 回归：1677 通过、0 失败、194 忽略。普通缓存先完成、后台刷新和 ECH-only 独立条件保留；原生字面量 UDP/TCP 查询计划已并发发送，原生刷新可被停止唤醒。当前生产版本与跨平台构建正在复核。不同未缓存查询、加密/混合 DNS、查询重试时序及其它功能缺口继续保留，不把这些进展当成全项目验收。
+当前完整 release 回归：1677 通过、0 失败、194 忽略。普通缓存先完成、后台刷新和 ECH-only 独立条件保留；原生字面量 UDP/TCP 查询计划已并发发送，原生刷新可被停止唤醒。当前生产版本的六场景进程复测及缓存回归通过，跨平台构建正在复核。不同未缓存查询、加密/混合 DNS、查询重试时序及其它功能缺口继续保留，不把这些进展当成全项目验收。
 
 ## 判断
 
@@ -76,9 +76,24 @@ ShadowCore-Windows 已是有真实转发能力、主要协议覆盖较广的 Win
 
 DNS debug **155/0/7，exit0**；控制通道 **12/0，exit0**。新回归包括 UDP/TCP 的发送屏障、AAAA 顺序、迟到/重复/错误域名回复、TCP 回退竞争、超时后半包接续、原生取消、缺省能力以及无 question 的 mDNS 回复。首轮全 DNS **119/34/7，exit101** 保留；旧假服务把新增 AAAA 消耗为唯一的 A 回复，现对 AAAA 回 NODATA，明确测试 A-only 的连接计数场景仍保留原来的连接/重连次数断言。双栈合并测试控制 A 回复先到，同时检查 AAAA 先发，旧“AAAA 不必发送”断言按原版证据纠正。[当前 debug 日志](../core/artifacts/packet-tunnel-audit-2026-10-12/native-dns-debug-v4.log)、[旧失败](../core/artifacts/packet-tunnel-audit-2026-10-12/native-dns-family-v1.json)。
 
-新增 [v3 进程基线](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-fanout-before-v3/result.json) 使用自己绑定的 `::1:443` 假服务和 `probe.localhost`，先真正建立成功的本地 IPv6 探测，再观察目标查询，仍复现串行等待。当前 `8b187d4b` 已通过完整 release 回归；生产 exe、实际进程 after 和交叉构建尚在验证。混合/加密/代理 DNS、主机名引导、连接探测仍使用旧传输驱动；不同未缓存查询仍争用核心执行锁。这些限制尚未解除。
+新增 [v3 进程基线](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-fanout-before-v3/result.json) 使用自己绑定的 `::1:443` 假服务和 `probe.localhost`，先真正建立成功的本地 IPv6 探测，再观察目标查询，仍复现串行等待。当前 `8b187d4b` 已通过完整 release 回归；生产 exe 与实际进程 after 已通过；交叉构建尚在验证。混合/加密/代理 DNS、主机名引导、连接探测仍使用旧传输驱动；不同未缓存查询仍争用核心执行锁。这些限制尚未解除。
 
 `a2093513` 首轮完整 release **1671/6/194，exit101，78.32s**。[失败记录](../core/artifacts/packet-tunnel-audit-2026-10-12/full-native-dns-fanout-v1-14.json)。五项入站/UDP 用例的独立固定 IPv4 假服务也只收一次，另一控制通道用例假定 A 先回复、总共只发三问。后续 `8b187d4b` 仅修正这些测试：IPv4 假服务对 AAAA 回 NODATA；控制用例明确检查四问顺序与对应的双栈/IPv6 提前完成内容。代理选择、目的地址、封装和流创建断言保留，六项 debug 独立复测均 exit0；随后完整 release 重跑1677/0/194、exit0，前次失败保留。
+
+实际生产进程复测覆盖六种原生上游场景，全部通过，after exit0。两个上游在任何目标回复释放前均收到应发的问题；双栈顺序均为 AAAA、A。仅放开第二个上游即可完成，首个上游的迟到回复不改写结果，后续缓存仍返回胜出地址。以下计时包含 SOCKS 建连、解析和本地往返，测试控制器故意扣住首上游；比较对象是两个 Windows 版本，不代表 PacketTunnel 实机吞吐。
+
+| 本机受控场景 | 修改前 b7c2584f（ms） | 当前 8b187d4b（ms） |
+|---|---:|---:|
+| UDP IPv4 | 1065.6 | 31.7 |
+| UDP 双栈 | 1026.5 | 34.4 |
+| TCP IPv4 | 1015.9 | 9.3 |
+| TCP 双栈 | 1023.0 | 20.1 |
+| TCP+UDP IPv4 | 1053.3 | 30.7 |
+| TCP+UDP 双栈 | 1041.8 | 32.0 |
+
+[六场景 before](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-fanout-before-final-v1/result.json)、[六场景 after](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-fanout-after-v1/result.json)。六个 after 的三秒空闲窗口内，CPU 时间/周期增量均为0，均为2线程；私有内存3.35–3.46MiB，working set6.76–6.90MiB。业务 TCP 清理完成，DNS/TCP 连接按设计留在池中：TCP场景2条、TCP+UDP场景1条。这是有限场景的资源观测，不能推广到高并发转发。
+
+缓存回归也通过：[慢查询期间的缓存命中](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-cache-after-native-fanout/result.json) 5.28ms；[代理 DNS 的字面量/localhost 引导](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-proxy-after-native-fanout/result.json) 两项成功，localhost约37.12ms；[真正等待62秒的过期刷新](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-refresh-after-native-fanout/result.json) 31.15ms先返回旧IP，释放刷新后返回新IP，总共两次DNS请求，均exit0。刷新后空闲3秒 CPU时间/周期0，私有内存3.51MiB、线程5；代码创建一个刷新worker，其余线程来源未归因。
 
 只读 live IDA 还确认了待办的具体边界：`fireTimeoutAtTime:`（`0x1000a4304`）按整个查询的 number 推进、在定时点优先完成已有部分答案，当前保留的按传输超时/重发逻辑尚未等价；普通 DNS 的有效代理策略会进入 `setupRelay`（`0x1001c1788`），当前只对 TCP/DoT 选择代理链。现有 UDP 超时/TC 转 TCP 行为也需要单独核对，不能以基类 `canFallbackTransport`（返回0）作其原版证据。[后续行为契约与原始证据](../core/artifacts/packet-tunnel-audit-2026-10-12/dns-retry-clock-contract.json)。
 
@@ -186,7 +201,7 @@ PacketTunnel 对应证据：`setupReadAndWriteSourcesForNewlyConnectedSocket:` `
 | HarmonyOS ARM64 | ELF64 AArch64 | 1m08s | 未运行 |
 | macOS ARM64 | Mach-O arm64 | 1m13s | 未运行；Zig 系统库桩链接，保留 xcrun / 原生 SDK 缺失警告 |
 
-`25feb49e` 的五目标结果保留在 [缓冲优化检查点](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-lazy-wire-matrix.json)。`49d0fff8` 的五目标记录保留在 [DNS重入检查点](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-dns-scope-matrix.json)。当前 `b7c2584f` 也重新完成五个 dev 目标的构建和格式检查，全部 exit 0：[当前五目标身份](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-dns-refresh-matrix.json)。这证明当前条件下能编译这些目标，不代表系统集成、实机可运行或性能等价。各目标日志均在审计目录，命令是 Git Bash 的 `core/scripts/cross.sh <target>`，外层统一 BelowNormal、0x3FFF、14 jobs。
+`25feb49e` 的五目标结果保留在 [缓冲优化检查点](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-lazy-wire-matrix.json)。`49d0fff8` 的五目标记录保留在 [DNS重入检查点](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-dns-scope-matrix.json)。上一检查点 `b7c2584f` 也重新完成五个 dev 目标的构建和格式检查，全部 exit 0：[后台刷新五目标身份](../core/artifacts/packet-tunnel-audit-2026-10-12/cross-dns-refresh-matrix.json)。这证明当前条件下能编译这些目标，不代表系统集成、实机可运行或性能等价。各目标日志均在审计目录，命令是 Git Bash 的 `core/scripts/cross.sh <target>`，外层统一 BelowNormal、0x3FFF、14 jobs。
 
 Bash Windows release 也构建通过（4m34s，exit 0），导入检查无 libunwind.dll；其独立产物 SHA `49ed8af5...` 已保存，8/8 小规模传输样本和全部保活通过（exit 0），只作功能 smoke，不作性能验收。[产物身份](../core/artifacts/packet-tunnel-audit-2026-10-12/release-bash-static-crt.json)、[smoke](../core/artifacts/packet-tunnel-audit-2026-10-12/bash-native-smoke/summary.json)。随后通过 PowerShell 正常构建，Cargo 命中缓存（0.46s、exit 0），常用输出重新确认为已完整测量的 `3f32b184...`，没有手工替换 Cargo 产物。`.gitattributes` 固定本项目 Shell 脚本 LF；Git checkout filter 验证无 CRLF。
 
@@ -200,10 +215,10 @@ Bash Windows release 也构建通过（4m34s，exit 0），导入检查无 libun
 
 ## 体积、身份与复现
 
-当前 release（`b7c2584f`）：**11,833,344 B（11.29 MiB）**；SHA-256 `fdc12cf13ecc6cd61ad2d51dc62f5509f3fc9abcf2f275c7c587bede3d5c90b8`。生产构建 exit 0，6 分 15 秒。[构建日志](../core/artifacts/packet-tunnel-audit-2026-10-12/build-dns-refresh-v3.log)。[导入检查](../core/artifacts/packet-tunnel-audit-2026-10-12/imports-dns-refresh-v3.log) exit 0、未见 libunwind.dll。Wintun 模式仍需要其驱动/DLL。PacketTunnel Mach-O 约 8.57 MiB，架构与系统框架依赖不同，文件大小不能作等价结论。release 保留 unwind，使用 LTO、单 codegen unit 与 strip。
+当前 release（`8b187d4b`）：**11,885,568 B（11.33 MiB）**；SHA-256 `a992464c6ae834b56aa1ab302ff71186f350d3b6c44ab348afbd206f6f679245`。生产构建 exit0，4分21秒，比上一生产exe增加51KiB，未新增第三方依赖。[构建日志](../core/artifacts/packet-tunnel-audit-2026-10-12/build-native-dns-production-v1.log)。[导入检查](../core/artifacts/packet-tunnel-audit-2026-10-12/imports-native-dns-v1.log) exit 0、未见 libunwind.dll。Wintun 模式仍需要其驱动/DLL。PacketTunnel Mach-O 约 8.57 MiB，架构与系统框架依赖不同，文件大小不能作等价结论。release 保留 unwind，使用 LTO、单 codegen unit 与 strip。
 
 - 起始 HEAD：`34c812719f9e3673e9477179dd2d62af4aeeca40`，保持 `main`；从本检查点开始按用户要求每 5 分钟保存本地 commit，提交不代表验收。
-- 当前已通过回归的源指纹：`b7c2584f4d972c02d76edf40da4151decc7df9ad6059b0dcd0709627ba130b55`；SS 内存与吞吐数据主要对应 `25feb49ed156382e2ccc3f937c45b47f43f1623b66875d4dd54c102d3fc0e8c4`，所有旧 exe / 原始记录保留。
+- 当前已通过回归的源指纹：`8b187d4b9041574c9fca1bee40fb735d5cbe233080af2194542e66ea6e126bb0`；SS 内存与吞吐数据主要对应 `25feb49ed156382e2ccc3f937c45b47f43f1623b66875d4dd54c102d3fc0e8c4`，所有旧 exe / 原始记录保留。
 - 审计前 296 文件快照：`0eed41be6b4e521e310aeedc4af75fd8e5d48cab31e4cc9ddef82a79dd16fc5d`。
 - 审计前 exe SHA-256：`81ebf2260d4a2b7bcf74b7bac34acb86a4fd85b1cc89595b9168915eafa2c86e`。
 - PacketTunnel SHA-256：`973b3142b0e859296f6f3873cbc911a88883999cf5f830cf5a0105855a67c176`，image base `0x100000000`。
