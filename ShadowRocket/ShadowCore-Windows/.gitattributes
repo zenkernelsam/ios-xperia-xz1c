@@ -1,0 +1,2 @@
+# Git Bash must receive LF scripts even when the Windows checkout uses CRLF.
+*.sh text eol=lf
