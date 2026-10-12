@@ -532,8 +532,9 @@ impl Ipv6Probe {
 /// `dnsSockets[key]` — the live socket per upstream. The binary keys the
 /// dictionary by server `uuid`; the configured address is the stable key
 /// here. A pooled socket outlives one query the way `keepAlive` sockets do;
-/// a failed exchange evicts it and one reconnect is tried — `upgrade`'s
-/// fold. `Udp` carries its lazy TCP fallback on the socket, the way
+/// a failed relay waits for the next write to reconnect; other transports
+/// retain their single-redial compatibility path. `Udp` carries its lazy TCP
+/// fallback on the socket, the way
 /// `DLWDNSPlainSocket` lazily creates a `DLWDotSocket`.
 enum Pooled {
     Udp {
@@ -3140,8 +3141,9 @@ impl Resolver {
     }
 
     /// One exchange on the pooled socket — `writeTo:` on a socket the tunnel
-    /// already holds. A failure evicts the socket and redials once in place
-    /// (`dnsSocketDidClose:` → `upgrade`); a second failure leaves it out.
+    /// already holds. A failed relay waits for the next query to connect again
+    /// (`upgradeRelay` → waiting → `writeData:`). Other transports retain their
+    /// existing single-redial compatibility behavior.
     fn exchange_pooled(
         &mut self,
         server: &DnsServer,
@@ -3150,11 +3152,18 @@ impl Resolver {
         deadline: Instant,
     ) -> io::Result<Vec<u8>> {
         let key = server.address().to_string();
+        if self.sockets.get(&key).is_some_and(Pooled::is_relay) {
+            let mut pooled = self.sockets.remove(&key).unwrap();
+            if self.idle_relay_usable(&mut pooled) {
+                self.sockets.insert(key.clone(), pooled);
+            }
+        }
         if !self.sockets.contains_key(&key) {
             let pooled = self.dial_checked(server)?;
             self.sockets.insert(key.clone(), pooled);
         }
         let timeout = self.timeout;
+        let relay = self.sockets.get(&key).is_some_and(Pooled::is_relay);
         match run_pooled(
             self.sockets.get_mut(&key).expect("pooled"),
             server,
@@ -3169,6 +3178,12 @@ impl Resolver {
             // server keeps its socket and does not get a re-dial's send.
             Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(e),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(e),
+            Err(e) if relay => {
+                // A replacement relay connects only when a later write arrives.
+                // A successful UDP send is never replayed by the close handler.
+                self.sockets.remove(&key);
+                Err(e)
+            }
             Err(_) => {
                 // `canFallbackTransportForQueryId:` is a `DLWDohSocket`
                 // override — the `DLWDNSBaseSocket` original returns 0, so a

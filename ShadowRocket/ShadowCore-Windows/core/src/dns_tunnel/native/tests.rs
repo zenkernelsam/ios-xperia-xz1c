@@ -757,27 +757,37 @@ fn plain_dns_proxy_reuses_association_and_preserves_destination() {
 }
 
 #[test]
-fn closed_proxy_control_reissues_pending_host_raw_and_compat_queries() {
-    for mode in ["host", "raw", "compat"] {
+fn closed_proxy_control_does_not_replay_and_the_next_lookup_redials() {
+    for mode in ["host", "raw", "compat", "legacy"] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let node = listener.local_addr().unwrap();
         let first = udp();
         let second = udp();
         let direct = udp();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let (checked_tx, checked_rx) = mpsc::channel();
         let worker = thread::spawn(move || {
             let control = socks_control(&listener, first.local_addr().unwrap().port());
             let (original, _) = receive(&first);
             assert_eq!(&original[..4], &[0, 0, 0, 1]);
             control.shutdown(std::net::Shutdown::Both).unwrap();
             drop(control);
-            let mut replacement = socks_control(&listener, second.local_addr().unwrap().port());
-            let (resent, from) = receive(&second);
-            assert_eq!(
-                resent, original,
-                "reconnect preserves the outstanding wire ID and payload"
+            finished_rx
+                .recv_timeout(crate::testscale::dur_secs(10))
+                .unwrap();
+            assert!(
+                matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+                "closed relay reconnected without a new query"
             );
-            let mut answer = resent[..10].to_vec();
-            answer.extend_from_slice(&reply(&resent[10..], &[93, 184, 216, 8]));
+            checked_tx.send(()).unwrap();
+            let mut replacement = socks_control(&listener, second.local_addr().unwrap().port());
+            let (next, from) = receive(&second);
+            assert_eq!(
+                dns::decode_name(&next[10..], 12).unwrap().0,
+                "after-control.test"
+            );
+            let mut answer = next[..10].to_vec();
+            answer.extend_from_slice(&reply(&next[10..], &[93, 184, 216, 8]));
             second.send_to(&answer, from).unwrap();
             assert_eq!(replacement.read(&mut [0]).unwrap(), 0);
             assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
@@ -786,16 +796,21 @@ fn closed_proxy_control_reissues_pending_host_raw_and_compat_queries() {
             DnsServer::parse(&format!("udp://{}#proxy=hop", direct.local_addr().unwrap())).unwrap();
         let mut owner = proxy_resolver(server.clone(), node, "127.0.0.1");
         let query = dns::query_a(0x3535, "control-reconnect.test").unwrap();
+        let started = Instant::now();
         let result = match mode {
             "host" => owner
                 .resolve("control-reconnect.test", &a_only(), 0)
-                .map(|r| {
-                    assert_eq!(r.ip4, Some(Ipv4Addr::new(93, 184, 216, 8)));
-                }),
-            "raw" => owner.resolve_wire(&query, 0).map(|answer| {
-                assert_eq!(&answer[..2], &query[..2]);
-                assert_eq!(&answer[answer.len() - 4..], &[93, 184, 216, 8]);
-            }),
+                .map(|_| ()),
+            "raw" => owner.resolve_wire(&query, 0).map(|_| ()),
+            "legacy" => owner
+                .exchange_pooled(
+                    &server,
+                    &query,
+                    0,
+                    Instant::now() + crate::testscale::dur_secs(2),
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
             _ => {
                 let mut deadline = Instant::now() + crate::testscale::dur_secs(2);
                 owner
@@ -818,9 +833,22 @@ fn closed_proxy_control_reissues_pending_host_raw_and_compat_queries() {
                     })
             }
         };
+        let elapsed = started.elapsed();
+        finished_tx.send(()).unwrap();
+        checked_rx
+            .recv_timeout(crate::testscale::dur_secs(2))
+            .unwrap();
+        let next = owner.resolve("after-control.test", &a_only(), 0);
         drop(owner);
         worker.join().unwrap();
-        result.unwrap();
+        assert!(result.is_err(), "{mode} replayed an already accepted query");
+        if mode == "host" || mode == "raw" {
+            assert!(
+                elapsed >= Duration::from_secs(6),
+                "native query skipped its final clock tick"
+            );
+        }
+        assert_eq!(next.unwrap().ip4, Some(Ipv4Addr::new(93, 184, 216, 8)));
         direct.set_nonblocking(true).unwrap();
         assert!(
             matches!(direct.recv_from(&mut [0; 2048]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)

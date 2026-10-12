@@ -4,14 +4,14 @@ use crate::poller::{self, PollFd, POLLIN, POLLOUT};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::Instant;
 
 fn control_pair() -> (Box<dyn Stream>, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let local = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (remote, _) = listener.accept().unwrap();
     remote
-        .set_read_timeout(Some(Duration::from_secs(2)))
+        .set_read_timeout(Some(crate::testscale::dur_secs(2)))
         .unwrap();
     (Box::new(TcpStreamBox::new(local)), remote)
 }
@@ -32,13 +32,24 @@ fn association(ctrl: Box<dyn Stream>, chan: Box<dyn Datagrams>) -> SocksUdp {
 
 fn close_event(udp: &mut SocksUdp) -> io::Error {
     let mut fds = Vec::new();
-    udp.poll_set(&mut fds, false);
-    assert!(fds.iter().all(|fd| fd.events == POLLIN));
-    poller::poll(&mut fds, 2000).unwrap();
-    fds.iter()
-        .filter(|event| event.revents != 0)
-        .find_map(|event| udp.on_ready(event).err())
-        .expect("control EOF must fail an otherwise idle association")
+    let deadline = Instant::now() + crate::testscale::dur_secs(2);
+    while Instant::now() < deadline {
+        fds.clear();
+        udp.poll_set(&mut fds, false);
+        assert!(fds.iter().all(|fd| fd.events == POLLIN));
+        let ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as i32;
+        poller::poll(&mut fds, ms).unwrap();
+        if let Some(error) = fds
+            .iter()
+            .filter(|event| event.revents != 0)
+            .find_map(|event| udp.on_ready(event).err())
+        {
+            return error;
+        }
+    }
+    panic!("control EOF must fail an otherwise idle association");
 }
 
 #[test]

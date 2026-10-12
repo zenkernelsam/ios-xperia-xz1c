@@ -2091,7 +2091,8 @@ pub trait Datagrams: Send {
     /// Read one inbound payload into `buf`, returning its length.
     /// `WouldBlock` means nothing arrived yet.
     fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize>;
-    /// The descriptor a poll loop watches, when the channel has one.
+    /// The primary payload descriptor, when the channel has one. Drivers
+    /// use `poll_set` to include control and forwarding-hop descriptors too.
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         None
     }

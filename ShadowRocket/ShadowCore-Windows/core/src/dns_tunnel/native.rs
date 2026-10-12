@@ -63,6 +63,7 @@ struct Channel<'a> {
     server: &'a DnsServer,
     key: String,
     pooled: Option<Pooled>,
+    relay: bool,
     datagrams: VecDeque<usize>,
     udp_redialed: bool,
     tcp_redialed: bool,
@@ -82,7 +83,7 @@ impl Channel<'_> {
     }
 
     fn is_relay(&self) -> bool {
-        self.pooled.as_ref().is_some_and(Pooled::is_relay)
+        self.relay
     }
 
     fn tcp(&mut self) -> Option<&mut TcpChannel> {
@@ -372,6 +373,7 @@ impl<'a> Batch<'a> {
                     self.channels.push(Channel {
                         server: request.server,
                         key,
+                        relay: pooled.as_ref().is_some_and(Pooled::is_relay),
                         pooled,
                         datagrams: VecDeque::new(),
                         udp_redialed: false,
@@ -590,7 +592,10 @@ impl<'a> Batch<'a> {
 
     fn datagram_error(&mut self, owner: &mut Resolver, channel: usize, error: io::Error) {
         self.last_error = error.to_string();
-        let retry = !self.channels[channel].udp_redialed;
+        // upgradeRelay leaves a replacement waiting for the next write;
+        // supportsRetryForQueryId:otherId: stays false for relay sockets.
+        // Already accepted queries keep their clock, without replay here.
+        let retry = !self.channels[channel].is_relay() && !self.channels[channel].udp_redialed;
         self.channels[channel].udp_redialed = true;
         if retry {
             if let Ok(mut replacement) = owner.dial_query_socket(self.channels[channel].server) {
@@ -600,19 +605,6 @@ impl<'a> Batch<'a> {
                     *new = fallback.take();
                 }
                 self.channels[channel].pooled = Some(replacement);
-                // A control close can arrive after every payload was accepted.
-                // Reopening the association must requeue outstanding writes,
-                // without inventing new response credits or changing wire IDs.
-                self.channels[channel].datagrams.clear();
-                for (index, slot) in self.slots.iter_mut().enumerate() {
-                    if slot.channel == channel && slot.transport == Transport::Datagram {
-                        slot.sent = false;
-                        slot.failed = false;
-                        self.channels[channel]
-                            .datagrams
-                            .extend(std::iter::repeat_n(index, slot.pending));
-                    }
-                }
                 return;
             }
         }

@@ -62,6 +62,18 @@ impl Pooled {
 }
 
 impl Resolver {
+    pub(super) fn idle_relay_usable(&mut self, pooled: &mut Pooled) -> bool {
+        self.native_poll.clear();
+        pooled.packet_poll_set(&mut self.native_poll, false);
+        !self.native_poll.is_empty()
+            && poller::poll(&mut self.native_poll, 0).is_ok()
+            && self
+                .native_poll
+                .iter()
+                .filter(|event| event.revents != 0)
+                .all(|event| pooled.packet_on_ready(event).is_ok())
+    }
+
     pub(super) fn take_query_socket(&mut self, server: &DnsServer) -> io::Result<Pooled> {
         if let Some(mut pooled) = self.sockets.remove(server.address()) {
             // Idle pooled sockets are not owned by an active query loop. Before
@@ -69,15 +81,7 @@ impl Resolver {
             // no new DNS payload may go to that expired association. Reuse the
             // poll vector, and do no extra socket call on ordinary UDP/TCP.
             let healthy = if pooled.is_relay() {
-                self.native_poll.clear();
-                pooled.packet_poll_set(&mut self.native_poll, false);
-                !self.native_poll.is_empty()
-                    && poller::poll(&mut self.native_poll, 0).is_ok()
-                    && self
-                        .native_poll
-                        .iter()
-                        .filter(|event| event.revents != 0)
-                        .all(|event| pooled.packet_on_ready(event).is_ok())
+                self.idle_relay_usable(&mut pooled)
             } else {
                 true
             };

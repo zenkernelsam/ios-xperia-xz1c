@@ -52,6 +52,7 @@ struct Channel<'a> {
     server: &'a DnsServer,
     key: String,
     pooled: Option<Pooled>,
+    relay: bool,
     udp_redialed: bool,
     tcp_redialed: bool,
 }
@@ -69,7 +70,7 @@ impl Channel<'_> {
     }
 
     fn is_relay(&self) -> bool {
-        self.pooled.as_ref().is_some_and(Pooled::is_relay)
+        self.relay
     }
 
     fn tcp(&mut self) -> Option<&mut TcpChannel> {
@@ -155,6 +156,7 @@ impl Resolver {
                     batch.channels.push(Channel {
                         server,
                         key,
+                        relay: pooled.as_ref().is_some_and(Pooled::is_relay),
                         pooled,
                         udp_redialed: false,
                         tcp_redialed: false,
@@ -590,7 +592,7 @@ impl Batch<'_> {
         deadline: &mut Instant,
     ) {
         self.last_error = error.to_string();
-        let retry = !self.channels[channel].udp_redialed;
+        let retry = !self.channels[channel].is_relay() && !self.channels[channel].udp_redialed;
         self.channels[channel].udp_redialed = true;
         if retry {
             if let Ok(mut replacement) = owner.dial_query_socket(self.channels[channel].server) {

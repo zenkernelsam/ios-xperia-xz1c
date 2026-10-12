@@ -2,12 +2,20 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
-### SOCKS UDP control lifecycle WIP — 6a222c6e (runtime-after pending)
+### SOCKS UDP control lifecycle candidate — 8552d054 (production build running)
+
+- Read-only live IDA `udp-control-lazy-replacement-ida.json` completes the chain: upgradeRelay sets waiting and creates the replacement; writeData connects it on a later write; supportsRetry remains false with a relay. The first implementation incorrectly replayed accepted queries on close. Its green focused tests did not establish that behavior's fidelity. The replay was removed and the regression now requires no automatic reconnect, native query-clock completion, and a fresh association on a later query (host/raw/compat/legacy coverage).
+- Corrected independent probe: old 7523c1c2 `dns-udp-control-before-v2` exits 1 because the next query uses the expired association; its initial 6.59s unanswered-query completion is expected. Intermediate 6a222c6e `dns-udp-control-replay-negative-v2` also exits 1 because it automatically resends the old query in 186ms. V1 assumed replay and is preserved as superseded harness evidence.
+- Intermediate production build exit 0, 4m02s; SHA e5b8bb286615757f8a626354fb0ab7ebaab944c3355d8ec825c9a768f58b4a9f, 11,942,912 B, saved as intermediate-6a222c6e-replay.exe, not accepted. Revised source 8552d054b1c871ff23c7f1b3b5e0bbd899424d5bb8462808fafe64a9e1ce43d1: debug build exit 0, 1m22s; SOCKS 13/0/3 and DNS 170/0/7 (35.89s), both exit 0 with stable source. New production build is running (`build-udp-control-production-v2.log`); the verified release checkpoint remains 7523c1c2.
+- Independent inbound UDP baseline `socks-udp-control-before-v1` exits 1: 32/512/1400/1-byte echo payloads pass initially, but control FIN is not observed during idle; the next 68-byte datagram goes to the expired endpoint and times out. Exactly 1 association, no direct bypass and no fixture errors. Its after probe is pending.
+
+### Historical intermediate focused gates — 6a222c6e (replay contract rejected above)
 
 - New independent baseline `dns-udp-control-before-v1/result.json`: the verified 7523c1c2 exe fails both pending-query and pooled-reuse cases, exit 1. Only one association is created; after control closure the pooled case sends the next DNS payload to the expired UDP endpoint. Direct DNS sees no requests, and fixture errors are empty.
 - Read-only anchors 0x1000b7060 / 0x1001c28f0 / 0x1000de0c4 and RFC 1928 section 6 bind UDP lifetime to the control stream. `dns-udp-control-contract.json` records evidence and the remaining scheduler/generation boundaries. createAllSockets also confirms direct/fallback sets reuse an existing address UUID; this has not been turned into an invented per-route pool key.
 - Added multi-source datagram readiness and terminal control EOF propagation through DNS, inbound SOCKS UDP and TUN. DNS checks an idle retained association before reuse and requeues already accepted pending wire IDs after recovery. Inbound retains terminal errors only until removal, reuses poll/reply buffers and borrows the incoming payload. No per-datagram control polling or new thread.
-- `cargo check --tests` exit 0, 15.46s, 31 existing warnings (`check-udp-control-v1.log`). First format attempt failed with Windows mapped-file error 1224; bounded retry exit 0 (`fmt-udp-control-v1/v2.log`). Debug test build is running (`build-udp-control-debug-v1.log`); focused/full/production/runtime/cross results for this source remain pending. The previous production exe and its green checkpoint remain the verified release.
+- `cargo check --tests` exit 0, 15.46s, 31 existing warnings (`check-udp-control-v1.log`). First format attempt failed with Windows mapped-file error 1224; bounded retry exit 0 (`fmt-udp-control-v1/v2.log`). Debug test build exit 0, 47.66s. Focused debug: SOCKS 13/0/3, DNS 170/0/7, UDP entry 39/0/0 and inbound 87/0/2; every run exit 0 with source unchanged (`udp-control-*-debug-v1.log/json`).
+- Its production build later passed, but its replay contract was rejected above. Do not promote it or extend these counts to the revised source. The six added tests at this point covered the initial implementation; the pending-query case has since been corrected against the additional binary evidence.
 
 ### Plain DNS proxy checkpoint verified — 7523c1c2 (overall goal WORKING)
 
