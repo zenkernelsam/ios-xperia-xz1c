@@ -436,7 +436,10 @@ struct Slot {
     /// Member dropped — inbound payload is discarded, the stream still
     /// counts against `total` until it closes, like the binary's ctx.
     detached: bool,
-    /// Wake pipe write end — one byte per delivery/end/death.
+    /// Successful data notification, cleared when the receive queue drains.
+    /// Failed sends remain eligible for a later retry.
+    data_wake_pending: bool,
+    /// Wake pipe write end; end/death retain their existing notifications.
     wake: UdpSocket,
 }
 
@@ -602,7 +605,9 @@ fn deliver(st: &mut St, conn: u32, payload: &[u8]) -> Result<(), &'static str> {
     };
     let delivered = slot.q.len() - before;
     if delivered != 0 {
-        let _ = slot.wake.send(&[0]);
+        if !slot.data_wake_pending {
+            slot.data_wake_pending = matches!(slot.wake.send(&[0]), Ok(1));
+        }
         st.read_budget.receive(delivered);
     }
     // A later malformed field must not leave already delivered bytes outside
@@ -1148,6 +1153,7 @@ impl H2MuxSession {
                 end_sent: false,
                 ended: false,
                 detached: false,
+                data_wake_pending: false,
                 wake: wake_wr,
             },
         );
@@ -1205,6 +1211,7 @@ fn close_member_locked(st: &mut St, conn: u32, detach: bool) -> bool {
         slot.q = VecDeque::new();
         slot.inbuf = Vec::new();
         slot.grpc_parser = GrpcParser::default();
+        slot.data_wake_pending = false;
         slot.delivered = 0;
     }
     if slot.h2sid.is_none() {
@@ -1295,9 +1302,14 @@ pub struct H2MuxStream {
 }
 
 impl H2MuxStream {
-    fn drain_wake(&self) {
+    fn drain_wake(&self, st: &mut St) {
         let mut sink = [0u8; 512];
         while self.wake_rd.recv(&mut sink).is_ok() {}
+        // Queue consumption and rearming share the session lock; no producer
+        // can publish data between clearing the socket and clearing this flag.
+        if let Some(slot) = st.slots.get_mut(&self.shared.conn) {
+            slot.data_wake_pending = false;
+        }
     }
 }
 
@@ -1326,22 +1338,22 @@ impl Read for H2MuxStream {
                     }
                     slot.delivered += n;
                     if slot.q.is_empty() {
-                        self.drain_wake();
+                        self.drain_wake(&mut st);
                     }
                     return Ok(n);
                 }
                 if slot.ended {
-                    self.drain_wake();
+                    self.drain_wake(&mut st);
                     return Ok(0);
                 }
             } else {
                 // Slot freed — member outlived its stream.
-                self.drain_wake();
+                self.drain_wake(&mut st);
                 return Ok(0);
             }
             if let Some(reason) = &st.dead {
                 let reason = reason.clone();
-                self.drain_wake();
+                self.drain_wake(&mut st);
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, reason));
             }
             if sh.nb.load(Ordering::SeqCst) {
@@ -1560,9 +1572,123 @@ mod tests {
                 end_sent: false,
                 ended: false,
                 detached: false,
+                data_wake_pending: false,
                 wake: wr,
             },
         );
+    }
+
+    fn wake_test_member(grpc: bool) -> (H2MuxStream, Arc<Core>, UdpSocket) {
+        let mut state = st(grpc, false);
+        add_slot(&mut state, 1);
+        state.slots.get_mut(&1).unwrap().h2sid = Some(1);
+        state.h2map.insert(1, 1);
+        let (wake_rd, wake_wr) = crate::mux_cool::wake_pair().unwrap();
+        let probe = wake_rd.try_clone().unwrap();
+        state.slots.get_mut(&1).unwrap().wake = wake_wr;
+        let (_kick_rd, kick_wr) = crate::mux_cool::wake_pair().unwrap();
+        let core = Arc::new(Core {
+            st: Mutex::new(state),
+            cv: Condvar::new(),
+            kick_wr,
+        });
+        let sess = Arc::new(H2MuxSession {
+            core: Arc::clone(&core),
+        });
+        let member = H2MuxStream {
+            shared: Arc::new(StreamShared {
+                sess,
+                conn: 1,
+                ended: AtomicBool::new(false),
+                nb: AtomicBool::new(true),
+            }),
+            wake_rd,
+        };
+        (member, core, probe)
+    }
+
+    fn queued_wakes(socket: &UdpSocket) -> usize {
+        let mut count = 0;
+        loop {
+            crate::poller::poll_one(crate::poller::socket(socket), crate::poller::POLLIN, 20)
+                .unwrap();
+            match socket.recv(&mut [0u8; 8]) {
+                Ok(1) => count += 1,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return count,
+                other => panic!("unexpected wake datagram: {other:?}"),
+            }
+            assert!(count < 32, "unbounded wake burst");
+        }
+    }
+
+    #[test]
+    fn data_wake_coalesces_a_burst_and_rearms_after_reading() {
+        for grpc in [false, true] {
+            let (mut member, core, probe) = wake_test_member(grpc);
+            {
+                let mut state = core.st.lock().unwrap();
+                for value in 0..8u8 {
+                    let payload = vec![value; 4096];
+                    let wire = if grpc { grpc_wrap(&payload) } else { payload };
+                    deliver(&mut state, 1, &wire).unwrap();
+                }
+            }
+            let mut half = vec![0u8; 16384];
+            assert_eq!(member.read(&mut half).unwrap(), half.len());
+            assert!(half
+                .chunks_exact(4096)
+                .enumerate()
+                .all(|(i, p)| p.iter().all(|b| *b == i as u8)));
+            let wakes = queued_wakes(&probe);
+            eprintln!("H2_WAKE_PROBE grpc={grpc} deliveries=8 notifications={wakes}");
+            assert_eq!(
+                wakes, 1,
+                "a nonempty ready queue needs one data notification"
+            );
+            assert_eq!(member.read(&mut half).unwrap(), half.len());
+            assert!(half
+                .chunks_exact(4096)
+                .enumerate()
+                .all(|(i, p)| p.iter().all(|b| *b == (i + 4) as u8)));
+            {
+                let mut state = core.st.lock().unwrap();
+                let wire = if grpc {
+                    grpc_wrap(b"next")
+                } else {
+                    b"next".to_vec()
+                };
+                deliver(&mut state, 1, &wire).unwrap();
+            }
+            assert_eq!(
+                queued_wakes(&probe),
+                1,
+                "reading the queue empty rearms data readiness"
+            );
+            assert_eq!(member.read(&mut half).unwrap(), 4);
+            assert_eq!(&half[..4], b"next");
+            close_stream(&mut core.st.lock().unwrap(), 1);
+            assert_eq!(queued_wakes(&probe), 1, "EOF must remain observable");
+            assert_eq!(member.read(&mut half).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn data_wake_failure_can_retry_with_an_already_nonempty_queue() {
+        let (mut member, core, probe) = wake_test_member(false);
+        {
+            let mut state = core.st.lock().unwrap();
+            // An unconnected UDP socket gives a deterministic send failure;
+            // restoration models the next successful notification attempt.
+            let broken = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let live = std::mem::replace(&mut state.slots.get_mut(&1).unwrap().wake, broken);
+            deliver(&mut state, 1, b"first").unwrap();
+            state.slots.get_mut(&1).unwrap().wake = live;
+            deliver(&mut state, 1, b"second").unwrap();
+        }
+        assert_eq!(queued_wakes(&probe), 1);
+        let mut buf = [0u8; 32];
+        assert_eq!(member.read(&mut buf).unwrap(), 11);
+        assert_eq!(&buf[..11], b"firstsecond");
     }
 
     /// Parse a byte buffer into h2 frames.

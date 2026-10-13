@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H2 data-wake coalescing passes targeted checks — 5c77b1e4; production pending
+
+- Previous goal turn made source/measurement progress,including112 checks/current22-config coverage and the194.37→8.82MiB gRPC probe. Current turn isolates a readiness cost: a raw8-delivery burst queues8 wake datagrams. New regression fails on9a7062ac while the send-failure retry control passes (1/1,exit101); preserve that exact scope.
+- A slot now records only successful data notifications. Repeated delivery while ready does not send another byte; draining/rearming occurs under the same session lock. Failed sends remain retryable,even if data is already queued. Terminal notifications retain their existing path. Raw/gRPC bursts,partial/full reads,rearming and EOF all verify; no new lock/thread or payload copy.
+- Source5c77b1e43c5164c5601955ef090455749a1ee7d1a65b2bd67ebba0d0f8b1b172: debug28.65s/exit0,H2mux40/0,VMess22/0,HTTP2 9/0,TUIC20/0,3 TUIC UDP cases,TCP interop14/0 andUDP6/0,total114 passed,all exits0/source stable (`h2-wake-validation-v1.json`). This proves notification coalescing,not throughput improvement.
+- Build/compare production next; keep prior17219dcf/SHA c4936bae as the immediate baseline and560d2d0b for the previously observed VLESS/gRPC gap. Full parity,normal-throughput acceptance,H2 send admission and the old UDP anomaly remain open. Goal stays WORKING.
+
 ### Current17219dcf passes112 targeted and22 configurations; throughput followup open
 
 - Code99aab20b (includesa4b0b64 UDP owner); productionSHAc4936bae,11,970,560B,build260.88s/exit0/import0. Current same-exe22-config screen passes88 cells,264 timed+88 warmups,and64 idle connections/config with source/SHA/bytes/EOF/cleanup/resource checks (`protocol-streaming-core-integrity-v1.json`). Coverage now refers to17219dcf; prior snapshots remain.
@@ -554,7 +561,7 @@ iteration: PT-AUDIT-20261012
 feedback_seen: R085
 candidate_head: UNSET
 candidate_fingerprint: UNSET
-updated_at: 2026-10-13
+updated_at: 2026-10-14
 
 
 ## R084 — 退役根 Go 原型 + 测试栈退避修复(release 全绿 @ b4e58611,threads=10)
