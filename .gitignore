@@ -55,3 +55,4 @@ __pycache__/
 # Qwen Code agent local config (approval mode etc.), not project source
 .qwen/
 
+!SSD_Recovery/*
