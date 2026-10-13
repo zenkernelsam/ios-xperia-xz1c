@@ -786,8 +786,8 @@ fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]
     let mut failed = false;
     while off < data.len() {
         match dst.write(&data[off..]) {
-            // Not an error: a session whose own buffer is full accepts nothing
-            // rather than reporting would-block (see `TlsStream::write`).
+            // Legacy wrappers can report zero acceptance under backpressure.
+            // Retain those bytes just as for WouldBlock.
             Ok(0) => break,
             Ok(n) => {
                 off += n;
@@ -1528,11 +1528,15 @@ mod tests {
         let mut h = Half::new();
         let mut buf = [0u8; RELAY_BUF];
 
+        let mut initial_owned = None;
         let mut len_when_half_drained = None;
         for _ in 0..2000 {
             dst.budget = 64;
             step(&mut src, &mut dst, &mut h, &mut buf);
-            if h.leftover() <= 12 * 1024 && len_when_half_drained.is_none() {
+            // A directly accepted prefix never enters pending. Measure
+            // reclamation against the bytes the queue actually owned.
+            let owned = *initial_owned.get_or_insert(h.pending.len());
+            if h.leftover() <= owned / 2 && len_when_half_drained.is_none() {
                 len_when_half_drained = Some(h.pending.len());
             }
             if h.leftover() == 0 && h.eof {

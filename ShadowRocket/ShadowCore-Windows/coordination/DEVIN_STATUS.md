@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Poll relay submits fresh data without eager staging — 13ce01bc; production A/B running
+
+- Previous goal turn made source/test progress and the Git-only heartbeat saved WIP75374089. Its completed build was29.37s/exit0, but I/O16/1 failed the old reclamation sampling boundary; no production acceptance had been observed. The new direct-buffer and partial-tail regressions already passed. Keep `relay-direct-io-v1` and the original0/2 red run.
+- The existing memory test assumed the entire original24KiB burst entered pending. The new path writes64B immediately, so its queue starts64B smaller and reaches half-owned one iteration later. V2 measures the queue's actual initial owned length, retaining the original16KiB reclaim limit. No production compaction threshold or functional assertion was relaxed.
+- Read-only PacketTunnel `processLocalData:`0x1001811e4 and `writeSocketWithData:`0x100183f40 confirm direct submission when no older queue exists and append/drain ordering when one does. New `step` borrows the current read buffer until writes block, owns only the unsent suffix, and preserves existing backlog ordering and end propagation.1MiB/32-chunk test: extra queue allocations1→0, retained staging capacity32768→0, direct-buffer address check false→true. This does not imply zero copies in ciphers/carriers/kernel (`relay-direct-contract-v2.json`).
+- Source13ce01bcb43ced49f8d3855011428f504dad900e6caefd021deb15ec5d760f94: debug40.54s/exit0. I/O17/0,inbound85/0,WS10/0,VMess22/0,AnyTLS13/0,Trojan19/0,TLS29/0 and14 independent sing-box stream cases all pass, exit0/source stable,total209 (`relay-direct-validation-v2.json`). Production build and diagnostics-off64MiB/7-run/64-idle before/after for AnyTLS,Trojan,VLESS/VMess TLS/WS plus direct are queued sequentially in the owned batch session25866. Do not duplicate that job or claim a speedup before comparing its results.
+
 ### Current production screen passes22/22 — 7d1394f6 (goal remains active)
 
 - `protocol-core-retirement-screen-v1` completed exit0 on production source7d1394f6/SHA0bccebd8:22/22 configurations,88 cells,264 timed+88 warmups,16MiB per sample,U/D,c1/c8. Every configuration passes64 live idle connections with both PONG barriers, EOF and cleanup. Independent result-structure/byte/identity/affinity verification passes (`protocol-core-retirement-integrity-v1.json`). No owned build/test/benchmark session remains running.
