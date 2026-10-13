@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H2 eligible-stream scheduling repaired — 5b4ec4c1; combined production pending
+
+- Per-member notification source8b6e8cac built228.52s/exit0/SHA808215d6 and passed117 checks. Hot64MiB download plus7 live idle siblings on one monitored H2 transport: VLESS/gRPC paired ratio1.974,cycles/byte55.16→8.43; VMess/h2 ratio2.298,57.95→17.85. Persistent thread IDs above100k cycles9→2; total thread count is not claimed reduced. All idle PONG/EOF and hot payload checks pass (`h2-reader-hot-idle-verified-v1.json`). Normal16-cell A/B and64MiB memory probe also complete; keep their8b6 identity.
+- Further native evidence: submitPayload0x1000fd9e0 gives nghttp2 separate stream-bound data providers. Windows mistakenly used its ownership-list analogy as a global FIFO gate. Four regressions fail onfc3d2ffb (0/4,exit101): blocked raw/gRPC member stalls a ready sibling,zero-credit END is stuck,and1024 writes add1024 scheduling entries.
+- Source5b4ec4c1bc4557e74ae5f15fd52b0f56d50c8bfcacb4715898329505e68e3f64: keep one scheduling entry per pending member,skip blocked streams,return after one no-progress pass,and preserve each sendq's byte order. Zero-payload DATA/END progresses without data credit. Debug21.79s/exit0; H2mux47/0,VMess22/0,HTTP2 9/0,TUIC20/0,3 TUIC UDP cases,TCP14/0,UDP6/0,total121 pass,all exits0/source stable (`h2-schedule-validation-v1.json`).
+- Build the combined candidate and compare scheduling/concurrent performance next. This bounds the scheduler index,not the accepted payload queue; sender admission still needs tagged socket-completion and correct write readiness. Full priority-tree/registry/full-release/original-runtime parity and the UDP anomaly remain open. Goal stays WORKING.
+
 ### H2 targeted reader notification validated — 8b6e8cac; production pending
 
 - Previous goal turn made code/performance progress. This turn replaces the broadcast after every transport read (including control/partial frames) with member-scoped condition variables. Data notifies the member when its queue becomes nonempty; terminal member events target that member; connection failure notifies all affected members. One small shared notification object per member,existing mutex/thread counts unchanged,no per-payload allocation.

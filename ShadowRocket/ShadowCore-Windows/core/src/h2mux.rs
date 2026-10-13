@@ -453,7 +453,8 @@ struct St {
     slots: HashMap<u32, Slot>,
     /// `map` — nghttp2 stream id → member conn id.
     h2map: HashMap<u32, u32>,
-    /// `bufferList` — conn ids in send-item submission order.
+    /// One scheduling entry per member with queued egress. Native bufferList
+    /// owns providers; nghttp2 schedules them by stream, not global FIFO.
     order: VecDeque<u32>,
     /// Serialized egress for the pump (headers, DATA, acks, pings).
     out: Vec<u8>,
@@ -514,26 +515,34 @@ fn submit_headers(st: &mut St, conn: u32) {
     st.reuse_times += 1;
 }
 
-/// Serve `bufferList` in submission order — one provider call drains as
-/// much of the head item as flow control and MAX_FRAME_SIZE allow.
+/// Visit eligible stream providers independently, preserving each member's
+/// own FIFO. A stream-level window cannot block a ready sibling or a zero-byte
+/// END_STREAM. One complete scan with no progress returns to await credit.
 fn drain_sends(st: &mut St) {
-    while let Some(&conn) = st.order.front() {
+    let mut blocked = 0;
+    while let Some(conn) = st.order.pop_front() {
         let Some(slot) = st.slots.get(&conn) else {
-            st.order.pop_front();
             continue;
         };
         let Some(h2sid) = slot.h2sid else {
-            st.order.pop_front();
             continue;
         };
         if slot.sendq.is_empty() {
-            st.order.pop_front();
             continue;
         }
-        if matches!(slot.sendq.front(), Some(Send::End)) {
-            emit(st, h2::DATA, h2::FLAG_END_STREAM, h2sid, &[]);
-            st.slots.get_mut(&conn).unwrap().sendq.pop_front();
-            st.order.pop_front();
+        let empty_flags = match slot.sendq.front() {
+            Some(Send::End) => Some(h2::FLAG_END_STREAM),
+            Some(Send::Raw(bytes)) if bytes.is_empty() => Some(0),
+            _ => None,
+        };
+        if let Some(flags) = empty_flags {
+            emit(st, h2::DATA, flags, h2sid, &[]);
+            let slot = st.slots.get_mut(&conn).unwrap();
+            slot.sendq.pop_front();
+            if !slot.sendq.is_empty() {
+                st.order.push_back(conn);
+            }
+            blocked = 0;
             continue;
         }
         let budget = st
@@ -541,14 +550,24 @@ fn drain_sends(st: &mut St) {
             .min(slot.send_win)
             .min(st.peer_max_frame as i64);
         if budget <= 0 {
-            break;
+            st.order.push_back(conn);
+            blocked += 1;
+            if blocked >= st.order.len() {
+                break;
+            }
+            continue;
         }
         // Pull the next chunk out of the head item, then emit it — the
         // slot borrow must end before `st.out` is touched.
         let (wrapped, empty) = if st.grpc {
             let cap = grpc_payload_cap(budget as u64) as usize;
             if cap == 0 {
-                break;
+                st.order.push_back(conn);
+                blocked += 1;
+                if blocked >= st.order.len() {
+                    break;
+                }
+                continue;
             }
             let slot = st.slots.get_mut(&conn).unwrap();
             let Some(Send::Grpc(b)) = slot.sendq.front_mut() else {
@@ -573,8 +592,11 @@ fn drain_sends(st: &mut St) {
         slot.send_win -= wlen;
         if empty {
             slot.sendq.pop_front();
-            st.order.pop_front();
         }
+        if !slot.sendq.is_empty() {
+            st.order.push_back(conn);
+        }
+        blocked = 0;
     }
 }
 
@@ -1187,8 +1209,8 @@ impl H2MuxSession {
 
     /// `writePayload:` — first write submits headers then payload; every
     /// later write submits payload only. Framing happens here (padding wrap
-    /// at enqueue; gRPC re-chunked at emit) and `bufferList` order is kept
-    /// for the pump's drain.
+    /// at enqueue; gRPC re-chunked at emit). Member writes retain their own
+    /// order while ready stream providers are scheduled independently.
     fn member_write(&self, conn: u32, buf: &[u8]) -> io::Result<usize> {
         let mut st = self.core.st.lock().unwrap();
         member_write_locked(&mut st, conn, buf)?;
@@ -1256,8 +1278,11 @@ fn close_member_locked(st: &mut St, conn: u32, detach: bool) -> bool {
     }
     if !slot.end_sent && !slot.ended {
         slot.end_sent = true;
+        let needs_schedule = slot.sendq.is_empty();
         slot.sendq.push_back(Send::End);
-        st.order.push_back(conn);
+        if needs_schedule {
+            st.order.push_back(conn);
+        }
         drain_sends(st);
         return true;
     }
@@ -1281,9 +1306,10 @@ fn member_write_locked(st: &mut St, conn: u32, buf: &[u8]) -> io::Result<()> {
     if st.slots.get(&conn).unwrap().h2sid.is_none() {
         submit_headers(st, conn);
     }
-    {
+    let needs_schedule = {
         let (grpc, padding) = (st.grpc, st.padding);
         let slot = st.slots.get_mut(&conn).unwrap();
+        let was_empty = slot.sendq.is_empty();
         let item = if grpc {
             Send::Grpc(buf.iter().copied().collect())
         } else if padding && slot.pad_sent < PAD_WRITES {
@@ -1294,8 +1320,11 @@ fn member_write_locked(st: &mut St, conn: u32, buf: &[u8]) -> io::Result<()> {
             Send::Raw(buf.iter().copied().collect())
         };
         slot.sendq.push_back(item);
+        was_empty
+    };
+    if needs_schedule {
+        st.order.push_back(conn);
     }
-    st.order.push_back(conn);
     drain_sends(st);
     Ok(())
 }
@@ -2365,6 +2394,101 @@ mod tests {
             .map(|f| f.3.len())
             .sum();
         assert_eq!(sent + resumed, 80_000);
+    }
+
+    fn ready_stream_bypasses_a_blocked_member(grpc: bool) {
+        let mut state = st(grpc, false);
+        add_slot(&mut state, 1);
+        add_slot(&mut state, 2);
+        submit_headers(&mut state, 1);
+        submit_headers(&mut state, 2);
+        state.out.clear();
+        state.slots.get_mut(&1).unwrap().send_win = 0;
+        member_write_locked(&mut state, 1, b"first").unwrap();
+        member_write_locked(&mut state, 1, b"second").unwrap();
+        member_write_locked(&mut state, 2, b"other").unwrap();
+        let sent = frames(&state.out);
+        let expected = if grpc {
+            grpc_wrap(b"other")
+        } else {
+            b"other".to_vec()
+        };
+        assert_eq!(
+            sent,
+            vec![(h2::DATA, 0, 3, expected)],
+            "one blocked stream must not stop a ready sibling"
+        );
+        state.out.clear();
+        handle_frame(&mut state, h2::WINDOW_UPDATE, 0, 1, &64u32.to_be_bytes()).unwrap();
+        let expected = [b"first".as_slice(), b"second".as_slice()]
+            .map(|p| (h2::DATA, 0, 1, if grpc { grpc_wrap(p) } else { p.to_vec() }));
+        assert_eq!(
+            frames(&state.out),
+            expected,
+            "the resumed member preserves its own write order"
+        );
+        assert!(state.order.is_empty());
+    }
+
+    #[test]
+    fn send_schedule_raw_stream_window_does_not_block_a_sibling() {
+        ready_stream_bypasses_a_blocked_member(false);
+    }
+
+    #[test]
+    fn send_schedule_grpc_stream_window_does_not_block_a_sibling() {
+        ready_stream_bypasses_a_blocked_member(true);
+    }
+
+    #[test]
+    fn send_schedule_empty_end_stream_does_not_wait_for_data_credit() {
+        for empty_write in [false, true] {
+            let mut state = st(false, false);
+            add_slot(&mut state, 1);
+            add_slot(&mut state, 2);
+            submit_headers(&mut state, 1);
+            submit_headers(&mut state, 2);
+            state.out.clear();
+            state.send_win_conn = 0;
+            member_write_locked(&mut state, 1, b"blocked").unwrap();
+            let mut expected = Vec::new();
+            if empty_write {
+                member_write_locked(&mut state, 2, b"").unwrap();
+                expected.push((h2::DATA, 0, 3, Vec::new()));
+            }
+            assert!(close_member_locked(&mut state, 2, false));
+            expected.push((h2::DATA, h2::FLAG_END_STREAM, 3, Vec::new()));
+            assert_eq!(frames(&state.out), expected);
+            assert_eq!(
+                state.slots[&1].sendq.len(),
+                1,
+                "blocked payload remains owned"
+            );
+        }
+    }
+
+    #[test]
+    fn send_schedule_index_is_bounded_by_active_members() {
+        let mut state = st(false, false);
+        add_slot(&mut state, 1);
+        submit_headers(&mut state, 1);
+        state.out.clear();
+        state.slots.get_mut(&1).unwrap().send_win = 0;
+        for _ in 0..1024 {
+            member_write_locked(&mut state, 1, b"x").unwrap();
+        }
+        assert_eq!(
+            state.order.len(),
+            1,
+            "blocked-write scheduling must not scan one duplicate entry per payload"
+        );
+        handle_frame(&mut state, h2::WINDOW_UPDATE, 0, 1, &1024u32.to_be_bytes()).unwrap();
+        let bytes: Vec<_> = frames(&state.out)
+            .into_iter()
+            .flat_map(|(_, _, _, p)| p)
+            .collect();
+        assert_eq!(bytes, vec![b'x'; 1024]);
+        assert!(state.order.is_empty());
     }
 
     #[test]
