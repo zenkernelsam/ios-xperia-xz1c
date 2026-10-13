@@ -123,12 +123,13 @@ impl Params {
 /// and before the OTA tail. Applies to the TCP request line and the UoT
 /// handshake alike; `DLWSSRelay` per-datagram writes never pad.
 fn handshake_padding(srv: &Server, head: &mut Vec<u8>) {
-    if !srv.padding {
+    let s2022 = cipher::ss2022::is_2022(&srv.method);
+    if !srv.padding && !s2022 {
         return;
     }
     // `arc4random_uniform(0x384)` draws uniformly — rejection-sample the
     // u16 tail (65536 = 72*900 + 736) so the distribution stays flat.
-    let n = loop {
+    let mut n = loop {
         let mut b = [0u8; 2];
         crate::ssr::rand_bytes(&mut b);
         let v = u16::from_be_bytes(b);
@@ -136,10 +137,17 @@ fn handshake_padding(srv: &Server, head: &mut Vec<u8>) {
             break (v % 0x384) as usize;
         }
     };
+    // SIP022 requires payload or padding in the first variable header. This
+    // eager dial contains only the destination, so a 2022 open needs at least
+    // one padding byte even when the random draw is zero. Keep the original
+    // handshakeBuffer bound; later data records carry no padding here.
+    if s2022 {
+        n = n.max(1);
+    }
     head.extend_from_slice(&(n as u16).to_be_bytes());
-    let mut pad = vec![0u8; n];
-    crate::ssr::rand_bytes(&mut pad);
-    head.extend_from_slice(&pad);
+    let start = head.len();
+    head.resize(start + n, 0);
+    crate::ssr::rand_bytes(&mut head[start..]);
 }
 
 /// `sub_100110228`'s first write (`v6 == 0`). Classic methods emit the
@@ -2092,6 +2100,22 @@ mod tests {
         assert_eq!(head, [3]);
     }
 
+    #[test]
+    fn ss2022_address_only_open_has_nonempty_padding() {
+        let mut srv = node("127.0.0.1", 8388);
+        srv.method = "2022-blake3-aes-256-gcm".into();
+        for host in ["127.0.0.1", "::1", "example.com"] {
+            let address = encode_addr_parts(host, 443).unwrap();
+            let mut header = address.clone();
+            handshake_padding(&srv, &mut header);
+            assert_eq!(&header[..address.len()], address);
+            let pad =
+                u16::from_be_bytes([header[address.len()], header[address.len() + 1]]) as usize;
+            assert!((1..0x384).contains(&pad));
+            assert_eq!(header.len(), address.len() + 2 + pad);
+        }
+    }
+
     /// `sub_100110228`'s `+115` arm seals the whole first payload as ONE
     /// record whose length truncates into the head's u16; our writer caps
     /// at u16::MAX so the stream stays decodable and the tail flows on as
@@ -3654,6 +3678,23 @@ mod tests {
             .dial(&origin.to_string())
             .expect("dial through the sing-box shadowsocks node");
         assert_echo(&mut *conn, b"SHADOWCORE-ORIGIN-OK", "shadowsocks/sing-box");
+        let _ = node_proc.kill();
+    }
+
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn ss2022_exchanges_with_a_sing_box_node() {
+        use crate::backend::interop_test::{assert_echo, echo_origin, sing_box_node};
+        let origin = echo_origin();
+        let (port, mut node_proc) = sing_box_node(
+            r#"{"type":"shadowsocks","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"method":"2022-blake3-aes-256-gcm","password":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="}"#,
+        );
+        let mut server = node("127.0.0.1", port);
+        server.method = "2022-blake3-aes-256-gcm".into();
+        server.password = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=".into();
+        let backend = new(&server).unwrap();
+        let mut stream = backend.dial(&origin.to_string()).unwrap();
+        assert_echo(&mut *stream, b"SHADOWCORE-ORIGIN-OK", "ss2022/sing-box");
         let _ = node_proc.kill();
     }
 

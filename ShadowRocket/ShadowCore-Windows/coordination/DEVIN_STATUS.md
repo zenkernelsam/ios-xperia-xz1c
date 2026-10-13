@@ -2,6 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### SS2022 address-only opening fixed — c4e248b4; consolidated production build next
+
+- The independent peer rejected both the original header without padding and the first candidate's zero padding length (`ss2022-padding-interop-v1`,0/1,exit101). SIP022 requires payload or nonempty padding, and this backend currently sends its destination before caller payload arrives.
+- SS2022 now always includes bounded nonempty padding for that eager opening. `handshakeBuffer:`0x1001bc858 supplies the address/padding/pending-data layout and0x384 random bound; zero draws become1 for the address-only case. Random bytes fill the header directly, eliminating the separate temporary padding allocation/copy. Classic padding behavior is unchanged. Exact native pending-data coalescing/distribution is explicitly not claimed; see `ss2022-opening-contract-v2.json`.
+- Sourcec4e248b482719e72594362e48d771b991c4ce598b79c0f90ba0eeb5828cf9f54: debug build exit0,16.98s; SS39/0/11 and new real sing-box SS2022-AES256 interop1/0, both exit0/source stable. Consolidate this with the validated carrier/H2 batch into one production build, then rerun the nine failed configurations and representative controls.
+
 ### Carrier composition and H2 owner teardown validated — b9bc76a5
 
 - Production3ac693cc (SHA7d1abcf5,11,948,544B; build279.84s/imports0) completed the expanded22-configuration screen:13 configurations passed every bulk cell and64-connection idle check;9 remain incomplete. AnyTLS now passes upload/download c1/c8 and64 live idle connections (14.22MiB,66 threads). `docs/PROTOCOL_CORE_FIXES_2026-10-13.md` records all results and failures, without declaring original performance equivalence.
