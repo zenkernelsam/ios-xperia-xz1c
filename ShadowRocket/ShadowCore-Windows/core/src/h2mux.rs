@@ -54,6 +54,39 @@ const OUR_SETTINGS: [(u32, u32); 4] = [
 const CONN_WINDOW_BUMP: u32 = 0x40_0000;
 /// `startPingTimer` — `repeatInterval:` 30s.
 const PING_EVERY: Duration = Duration::from_secs(30);
+
+/// DLWMuxSession's modern-iOS delivery window (0x1000bb694). This is
+/// application backlog, separate from the HTTP/2 connection/stream windows.
+/// The legacy branch uses128KiB and iOS-on-Mac uses10MiB; Windows uses2MiB.
+const MUX_READ_WINDOW: usize = 0x20_0000;
+
+#[derive(Default)]
+struct ReadBudget {
+    consumed: usize,
+    paused: bool,
+}
+
+impl ReadBudget {
+    /// increaseConsumed:0x1000bbda4 pauses strictly above the window.
+    fn receive(&mut self, bytes: usize) {
+        self.consumed = self.consumed.saturating_add(bytes);
+        if self.consumed > MUX_READ_WINDOW {
+            self.paused = true;
+        }
+    }
+
+    /// ackWithConsumed:0x1000bbe90 clamps at zero and resumes strictly
+    /// below one quarter. Return true when the socket driver needs a wake.
+    fn ack(&mut self, bytes: usize) -> bool {
+        self.consumed = self.consumed.saturating_sub(bytes);
+        if self.paused && self.consumed < MUX_READ_WINDOW / 4 {
+            self.paused = false;
+            true
+        } else {
+            false
+        }
+    }
+}
 /// `initWithDelegate:` — `maxReuseTimes = arc4random_uniform(16) + 16`.
 fn max_reuse_times() -> u64 {
     16 + (getrandom::u32().unwrap_or(0) % 16) as u64
@@ -341,6 +374,9 @@ struct Slot {
     h2sid: Option<u32>,
     /// Inbound payload bytes, post-deparse, for the member to read.
     q: VecDeque<u8>,
+    /// Bytes returned by the last member read; acknowledged on the next
+    /// read request or detach, like DLWMuxSocket's bytesToAck.
+    delivered: usize,
     /// Reassembly buffer the gRPC/padding deparsers consume.
     inbuf: Vec<u8>,
     /// Per-stream writes padded so far (`PAD_WRITES` gate).
@@ -366,6 +402,7 @@ struct St {
     /// Last session/member owner left. The pump must release its I/O even
     /// when a pool retired the session while the peer remains connected.
     owner_gone: bool,
+    read_budget: ReadBudget,
     slots: HashMap<u32, Slot>,
     /// `map` — nghttp2 stream id → member conn id.
     h2map: HashMap<u32, u32>,
@@ -508,6 +545,7 @@ fn deliver(st: &mut St, conn: u32, payload: &[u8]) -> Result<(), &'static str> {
     if slot.detached || slot.ended {
         return Ok(());
     }
+    let before = slot.q.len();
     if grpc {
         slot.inbuf.extend_from_slice(payload);
         grpc_drain(&mut slot.inbuf, &mut slot.q)?;
@@ -520,6 +558,7 @@ fn deliver(st: &mut St, conn: u32, payload: &[u8]) -> Result<(), &'static str> {
         slot.q.extend(payload.iter().copied());
     }
     let _ = slot.wake.send(&[0]);
+    st.read_budget.receive(slot.q.len() - before);
     Ok(())
 }
 
@@ -632,9 +671,10 @@ fn handle_frame(st: &mut St, typ: u8, flags: u8, sid: u32, payload: &[u8]) -> Re
             }
         }
         h2::DATA => {
-            // `increaseConsumed:` — nghttp2 credits every received DATA
-            // payload back on both windows whether or not the stream still
-            // maps to a conn. A zero increment is a connection PROTOCOL_ERROR
+            // Protocol flow-control credit is separate from the mux manager's
+            // increaseConsumed/ackWithConsumed delivery budget. That budget
+            // pauses physical reads when application data has accumulated.
+            // A zero increment is a connection PROTOCOL_ERROR
             // (RFC 7540 §6.9), so a length-0 DATA emits nothing.
             let n = payload.len() as u32;
             if n > 0 {
@@ -706,11 +746,13 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: UdpSocket, core: Arc<Core>) {
     let mut next_ping = Instant::now() + PING_EVERY;
     let mut tmp = [0u8; 16 * 1024];
     loop {
+        let reads_paused;
         {
             let mut st = core.st.lock().unwrap();
             if st.owner_gone {
                 return;
             }
+            reads_paused = st.read_budget.paused;
             if !st.out.is_empty() {
                 inflight.extend(st.out.drain(..));
             }
@@ -756,7 +798,26 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: UdpSocket, core: Arc<Core>) {
                 }
             }
         }
-        match io.read(&mut tmp) {
+        // Pausing input must not strand a TLS/control write already owned by
+        // the carrier. Flush opportunistically; never block waiting for it.
+        if io.wants_write() {
+            if let Err(e) = io.flush() {
+                if !matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) {
+                    let mut st = core.st.lock().unwrap();
+                    die(&core, &mut st, &format!("h2 session flush: {e}"), false);
+                    return;
+                }
+            }
+        }
+        let received = if reads_paused {
+            Err(io::ErrorKind::WouldBlock.into())
+        } else {
+            io.read(&mut tmp)
+        };
+        match received {
             Ok(0) => {
                 let mut st = core.st.lock().unwrap();
                 die(&core, &mut st, "h2 session EOF", true);
@@ -782,14 +843,27 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: UdpSocket, core: Arc<Core>) {
                     .saturating_duration_since(Instant::now())
                     .as_millis()
                     .min(i32::MAX as u128) as i32;
+                let events = if reads_paused {
+                    0
+                } else {
+                    crate::poller::POLLIN
+                } | if io.wants_write() {
+                    crate::poller::POLLOUT
+                } else {
+                    0
+                };
                 let mut fds = [
-                    crate::poller::PollFd::new(io_sock, crate::poller::POLLIN),
                     crate::poller::PollFd::new(
                         crate::poller::socket(&kick_rd),
                         crate::poller::POLLIN,
                     ),
+                    crate::poller::PollFd::new(io_sock, events),
                 ];
-                match crate::poller::poll(&mut fds, wait) {
+                // An ignored readable/hung-up socket must not spin a paused
+                // session. Only application acknowledgements/kicks or pending
+                // output can wake it until the delivery budget resumes.
+                let count = if events == 0 { 1 } else { 2 };
+                match crate::poller::poll(&mut fds[..count], wait) {
                     Ok(_) => {
                         let mut sink = [0u8; 8];
                         while kick_rd.recv(&mut sink).is_ok() {}
@@ -938,6 +1012,7 @@ impl H2MuxSession {
             core: Arc::new(Core {
                 st: Mutex::new(St {
                     owner_gone: false,
+                    read_budget: ReadBudget::default(),
                     slots: HashMap::new(),
                     h2map: HashMap::new(),
                     order: VecDeque::new(),
@@ -1015,6 +1090,7 @@ impl H2MuxSession {
             Slot {
                 h2sid: None,
                 q: VecDeque::new(),
+                delivered: 0,
                 inbuf: Vec::new(),
                 pad_sent: 0,
                 pad_seen: 0,
@@ -1067,17 +1143,26 @@ impl H2MuxSession {
 /// `closeStreamWithId:` under the lock — queue the empty DATA+END_STREAM
 /// when the stream was opened and hasn't ended; `detach` (member drop)
 /// discards future inbound while the stream stays counted until the peer
-/// closes it. Returns whether fresh egress needs a pump kick.
+/// closes it. Returns whether fresh egress or resumed reads need a pump kick.
 fn close_member_locked(st: &mut St, conn: u32, detach: bool) -> bool {
     let Some(slot) = st.slots.get_mut(&conn) else {
         return false;
     };
+    let mut resumed = false;
+    if detach {
+        resumed = st.read_budget.ack(slot.q.len() + slot.delivered);
+        // No reader remains. Release both payload and partial-message storage
+        // rather than keeping a slow member's allocation until peer FIN.
+        slot.q = VecDeque::new();
+        slot.inbuf = Vec::new();
+        slot.delivered = 0;
+    }
     if slot.h2sid.is_none() {
         st.slots.remove(&conn);
         if st.slots.is_empty() {
             st.idle_since = Some(Instant::now());
         }
-        return false;
+        return resumed;
     }
     if detach {
         slot.detached = true;
@@ -1086,7 +1171,7 @@ fn close_member_locked(st: &mut St, conn: u32, detach: bool) -> bool {
             if st.slots.is_empty() {
                 st.idle_since = Some(Instant::now());
             }
-            return false;
+            return resumed;
         }
     }
     if !slot.end_sent && !slot.ended {
@@ -1096,7 +1181,7 @@ fn close_member_locked(st: &mut St, conn: u32, detach: bool) -> bool {
         drain_sends(st);
         return true;
     }
-    false
+    resumed
 }
 
 /// `writePayload:` under the session lock — split out so tests drive the
@@ -1173,6 +1258,15 @@ impl Read for H2MuxStream {
         }
         let sh = &self.shared;
         let mut st = sh.sess.core.st.lock().unwrap();
+        let acknowledged = st
+            .slots
+            .get_mut(&sh.conn)
+            .map(|slot| std::mem::take(&mut slot.delivered))
+            .unwrap_or(0);
+        if st.read_budget.ack(acknowledged) {
+            // No peer packet is required to resume a paused socket.
+            let _ = sh.sess.core.kick_wr.send(&[0]);
+        }
         loop {
             if let Some(slot) = st.slots.get_mut(&sh.conn) {
                 let n = slot.q.len().min(buf.len());
@@ -1180,6 +1274,7 @@ impl Read for H2MuxStream {
                     for (i, b) in slot.q.drain(..n).enumerate() {
                         buf[i] = b;
                     }
+                    slot.delivered += n;
                     if slot.q.is_empty() {
                         self.drain_wake();
                     }
@@ -1264,11 +1359,99 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
+    #[test]
+    fn read_budget_matches_native_pause_and_resume_thresholds() {
+        let mut budget = ReadBudget::default();
+        budget.receive(MUX_READ_WINDOW);
+        assert!(!budget.paused);
+        budget.receive(1);
+        assert!(budget.paused);
+        assert!(!budget.ack(3 * MUX_READ_WINDOW / 4 + 1));
+        assert_eq!(budget.consumed, MUX_READ_WINDOW / 4);
+        assert!(budget.paused, "equality at the low-water mark stays paused");
+        assert!(budget.ack(1));
+        assert!(!budget.paused);
+        budget.ack(usize::MAX);
+        assert_eq!(budget.consumed, 0);
+    }
+
+    #[test]
+    fn next_member_read_acknowledges_delivery_and_wakes_paused_input() {
+        let mut state = st(false, false);
+        add_slot(&mut state, 1);
+        member_write_locked(&mut state, 1, b"request").unwrap();
+        deliver(&mut state, 1, &vec![0x5a; MUX_READ_WINDOW + 1]).unwrap();
+        assert!(state.read_budget.paused);
+        let (wake_rd, wake_wr) = crate::mux_cool::wake_pair().unwrap();
+        state.slots.get_mut(&1).unwrap().wake = wake_wr;
+        let (kick_rd, kick_wr) = crate::mux_cool::wake_pair().unwrap();
+        let sess = Arc::new(H2MuxSession {
+            core: Arc::new(Core {
+                st: Mutex::new(state),
+                cv: Condvar::new(),
+                kick_wr,
+            }),
+        });
+        let core = sess.core.clone();
+        let mut member = H2MuxStream {
+            shared: Arc::new(StreamShared {
+                sess,
+                conn: 1,
+                ended: AtomicBool::new(false),
+                nb: AtomicBool::new(true),
+            }),
+            wake_rd,
+        };
+        let mut body = vec![0; MUX_READ_WINDOW];
+        assert_eq!(member.read(&mut body).unwrap(), MUX_READ_WINDOW);
+        assert!(body.iter().all(|&b| b == 0x5a));
+        // Returning bytes alone does not assume the caller has drained them
+        // to its own downstream socket. The next read is the acknowledgement.
+        assert_eq!(
+            core.st.lock().unwrap().read_budget.consumed,
+            MUX_READ_WINDOW + 1
+        );
+        assert_eq!(member.read(&mut [0u8; 1]).unwrap(), 1);
+        assert!(!core.st.lock().unwrap().read_budget.paused);
+        assert_eq!(core.st.lock().unwrap().read_budget.consumed, 1);
+        assert_eq!(
+            kick_rd.recv(&mut [0u8; 8]).unwrap(),
+            1,
+            "resuming must wake the driver without another peer packet"
+        );
+        assert_eq!(
+            member.read(&mut [0u8; 1]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(core.st.lock().unwrap().read_budget.consumed, 0);
+    }
+
+    #[test]
+    fn detaching_a_slow_member_releases_its_budget_and_storage() {
+        let mut state = st(false, false);
+        add_slot(&mut state, 1);
+        member_write_locked(&mut state, 1, b"request").unwrap();
+        deliver(&mut state, 1, &vec![7; MUX_READ_WINDOW + 1]).unwrap();
+        state.slots.get_mut(&1).unwrap().end_sent = true;
+        assert!(state.read_budget.paused);
+        assert!(
+            close_member_locked(&mut state, 1, true),
+            "a budget resume needs a kick even with no new END_STREAM"
+        );
+        assert_eq!(state.read_budget.consumed, 0);
+        assert!(!state.read_budget.paused);
+        let slot = state.slots.get(&1).unwrap();
+        assert!(slot.detached);
+        assert_eq!(slot.q.capacity(), 0);
+        assert_eq!(slot.inbuf.capacity(), 0);
+    }
+
     /// A `St` with no transport behind it — the state machine tests drive
     /// `member_write_locked`/`handle_frame` directly.
     fn st(grpc: bool, padding: bool) -> St {
         St {
             owner_gone: false,
+            read_budget: ReadBudget::default(),
             slots: HashMap::new(),
             h2map: HashMap::new(),
             order: VecDeque::new(),
@@ -1317,6 +1500,7 @@ mod tests {
             Slot {
                 h2sid: None,
                 q: VecDeque::new(),
+                delivered: 0,
                 inbuf: Vec::new(),
                 pad_sent: 0,
                 pad_seen: 0,

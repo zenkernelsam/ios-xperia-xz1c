@@ -2,6 +2,14 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Native H2 delivery budget restored in debug — 6f79b146
+
+- Frame-only productionff37e0e0 passed the three64MiB/7-run H2-family profiles and direct control. VMess-h2 D/c1 recovered to96.62MiB/s after restoring pump batching, versus95.80 old/76.08 rejected combined candidate. Frame encoding alone does not establish a uniform end-to-end speedup; keep its zero-temporary-allocation claim scoped.
+- An independent slow-reader probe on the accepted b4e78efa baseline exposed the larger memory issue: pause client application reads for2s during64MiB download, VLESS/gRPC private memory68.09MiB versus direct3.41MiB; both eventually pass full digest/EOF. `h2-slow-reader-before-v1` retains raw process peaks and samples.
+- Read-only PacketTunnel chain now confirms the missing mechanism: DLWMuxManager0x100520a88 counts delivered member bytes; DLWMuxSession0x1000bbda4 pauses above its window,0x1000bbe90 resumes below1/4; modern-iOS constructor0x1000bb694 uses2MiB and HTTP2 continueRead0x1000fe574 stops new physical reads while paused. This delivery budget is distinct from HTTP2 WINDOW_UPDATE credit.
+- Add a2MiB Windows delivery budget, acknowledge prior returned bytes on the next member read, wake the driver on low-water resume, and release queued storage/budget on detach. Paused waits watch application kicks and real pending output, avoiding readiness spin. TLS pending output still flushes while reads pause. Bounds cover decoded delivery backlog with frame/message overshoot; partial-message assembly and outbound admission are separate open work.
+- Source6f79b146ec808a9f32eeaf30edbe19cae4676261c942335c53385f1b0dc75ca5: debug build exit0,39.60s; H2mux33/0,VMess22/0,HTTP2 9/0,inbound85/0 and14 live sing-box stream cases,all exit0/source stable,total163 (`h2-read-budget-validation-v1.json`). Production slow-reader and throughput checks are next.
+
 ### H2 fixed-batch candidate rejected after performance recheck — ff37e0e0 frame-only isolation
 
 - Combined1fd06f0d production built successfully (206.52s,11,952,128B,SHAcd32189f…), and all three64MiB/7-run H2-family profiles passed integrity. It did not improve throughput consistently; several download cells regressed. `h2-egress-comparison-v1.json` preserves all samples and resource values.
