@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Reject precise-wait overhead; retain socket lifetime repair — 7599ef5c
+
+- High-resolution peek/timer candidatebb3df1a8 is rejected: all chosen64MiB/7-run Hy2/TUIC cells deliver correct bytes, but no uniform throughput benefit is demonstrated and64 live connections require128 extra handles. Hy2 U/c1 reverse-order recheck: candidate20.11 vs old21.57MiB/s; direct392.01 vs524.78. The initial larger regression is not cleanly attributable to code, and neither comparison proves a gain. Hy1 also passes four16MiB/3-run cells plus64 idle connections. `quic-highres-performance-comparison-v1.json` records the rejection and retains every sample/failure.
+- Remove the experimental waiter, per-socket atomic gate and its prototype tests together; preserve their committed/archived source and all results. Preserve Arc socket leases, the actual QUIC deadline bound and atomic opt-in diagnostic line output. Existing functional tests remain. New source7599ef5c008bab1a27b5c17487730046481873a3a534e9c64ba7ee8588d94543: debug37.15s/exit0; QUIC17/0,Hy18/0,TUIC9/0,DoQ14/0,XHTTP3 21/0,sing-box streams14/0/UDP6/0,all exits0/source stable,total99 (`quic-lease-only-validation-v1.json`). No new production binary yet; release/shadowcore.exe still contains the archived rejected candidate until the next build.
+- Native shape controls find a separate host-path effect:1208-byte repeated Initial packets at2.07/5.71MiB/s (window1/32), versus9.74/28.15 after clearing only the first-byte QUIC marker. This is synthetic Initial traffic, not actual application-data throughput; do not use it to excuse a core regression or claim original parity. Cause remains unproven; no system settings changed. IDA tool namespace is absent and the requested local13337 MCP endpoint timed out on the read-only check.
+- Next core memory issue is now reproduced: the existing live DoQ500-query probe passes all replies in0.52s, but end-of-connection diagnostics show500 retained closed-receive records (`doq-500-records-before-v1`,exit0). The shared HashSet survives for the whole connection; investigate request/stream retirement in DoQ and TUIC UDP. Keep goal active and continue balanced protocol work.
+
 ### QUIC production diagnostics complete — bb3df1a8, throughput verdict open
 
 - Productionbb3df1a8 built in224.54s,exit0;11,966,464B (11.412MiB),SHA93b1eddf212aa515773840bccf0630e6fce7c7c134edfb444358bf297f96909c. Import inspection0/no libunwind.dll. Archived `candidate-quic-highres-v1.exe` is2,560B larger than the diagnostic-before executable (`release-quic-highres-v1.json`). Code checkpointab1febb0.

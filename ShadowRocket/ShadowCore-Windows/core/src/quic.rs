@@ -26,28 +26,19 @@ use qp::{
 };
 use quinn_proto as qp;
 
-#[cfg(windows)]
-mod windows_wait;
-
 /// A socket lease for a park outside the session mutex. Retargeting cannot
-/// close/reuse this handle while an overlapped readiness operation owns it.
+/// close/reuse this handle while a sibling is waiting on its readiness.
 pub struct QuicWait {
     socket: Arc<QuicSocket>,
 }
 
 struct QuicSocket {
     io: UdpSocket,
-    #[cfg(windows)]
-    peek_active: std::sync::atomic::AtomicBool,
 }
 
 impl QuicSocket {
     fn new(io: UdpSocket) -> Self {
-        Self {
-            io,
-            #[cfg(windows)]
-            peek_active: std::sync::atomic::AtomicBool::new(false),
-        }
+        Self { io }
     }
 }
 
@@ -56,16 +47,6 @@ impl QuicWait {
         if duration.is_zero() {
             return Ok(());
         }
-        #[cfg(windows)]
-        if duration < Duration::from_millis(50) {
-            match windows_wait::wait_readable(&self.socket.io, &self.socket.peek_active, duration) {
-                Ok(_) => return Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
-                Err(e) => return Err(e),
-            }
-        }
-        // Keep coarse cancellation/idle parks inexpensive, and preserve the
-        // portable path when high-resolution timers are unavailable.
         crate::poller::poll_one(
             crate::poller::socket(&self.socket.io),
             crate::poller::POLLIN,
