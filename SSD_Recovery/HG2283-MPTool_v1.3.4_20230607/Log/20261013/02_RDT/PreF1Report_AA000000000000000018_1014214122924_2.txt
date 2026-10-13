@@ -1,0 +1,133 @@
+************************************************************
+Day: (13 \ 10 \ 2026) Time: (21:41:22)  TesterSlot:1 
+************************************************************
+=============  INI Setting  ============= 
+[General Info] 
+TestStation=PreF1 
+SlotNumber=16 
+WorkingNo=00000000 
+ModelName=PCIe SSD 
+SerialNum=AA000000000000000014 
+MPVersion=1.0304 
+TestStationSel=1 
+[Flash Info] 
+Flh_Type=TLC_16K 
+Flh_MakeCode=HYNIX 
+Flh_Capacity=131072 
+Flh_Number=2 
+Flh_ID=AD 7E 28 0B 00 C0 00 00 
+Flh_CapacitySel=0 
+Flh_NumberSel=0 
+[Device Info] 
+ControllerType=PCIe-2283HG 
+ICFWVersion=APF1M3R0 
+ISP_CodeVersion=1M3R0 
+ISP_RDTBINCode=.\Bin\APS1M3R1.bin 
+ConnectorType=PCIe 
+SSD Size=M.2(2280)(BGA152) 
+VID=0x1ED0 
+SSVID=0x1ED0 
+DID=0x2283 
+SSID=0x2283 
+CE_Bitmap=0x3 
+PMIC=ps6103 
+ISP_MPBINCode= 
+[Options] 
+AutoIncreseSerialNum=1 
+CheckBurninMarkFirst=0 
+PretestType=0 
+SaveLogOnServer=0 
+OUI=0x2C3EBF 
+Check_NAND_Type=Normal 
+Put_PowerIC=1 
+Put_Thermal_Sensor=0 
+Enable_Hmb=1 
+Put_Load_Switch=1 
+Do_BurnIn_PreTest=1 
+[Log Path] 
+SetServerIP= 
+[RDT] 
+Step=0x07 
+SRAM_TestLoop=1 
+SRAM_TestTime=255 
+SRAM_TestCycle=1 
+NAND_TestLoop=2 
+NAND_TestCycle=2 
+NAND_TestTime=65535 
+NAND_MaxEccCorrectedBitCount=1023 
+NAND_TestCycCount=1 
+NAND_CycleTimeOut=0 
+NAND_TestItem= 1 
+SLC_TestLoop=2 
+SLC_TestCycle=2 
+SLC_TestTime=65535 
+SLC_MaxEccCorrectedBitCount=1023 
+SLC_slcennandforce16ce=0 
+SLC_TestCycCount=1 
+SLC_CycleTimeOut=0 
+SLC_TestItem=01 
+start_wait_time=15 
+CheckTemperature=55 
+Ctl_temp_spec=120 
+Do_RDT=1 
+Other=00 
+[ConfigID] 
+ID=AD 7E 28 0B 00 C0 00 00-3DV7 
+[EraseAll] 
+Do_Erase_First=1 
+Type=19 
+================================== 
+[21:41:22] 
+[21:41:22] Serial Number Get From Setting: 
+[21:41:22] [ Info ] MP AP: V1.0304(China_Normal), MAC Address: , Tester FW: V100020104, Tester ID:00000000006D, Tester Board ID:, ISP FW: APS1M3R1.bin, Station:F1P
+[21:41:22] [ Info ] SCSI Port: 1
+[21:41:33] Get PCIe Gen1x2
+[21:41:33][ Success ] Detect SSD Device insert on Tester OK. 
+[21:41:33] TesterFW version too old,skip OpenShortTest
+[21:41:40] Get PCIe Gen1x2
+[21:41:40] Total_Test_Time : 1
+[21:41:40] Current_Test_Time : 0
+[21:41:40] Check Running Mode
+[21:41:40] FW Name : APR1M1R0
+[21:41:40] Chip ID : 0000000000000000h
+[21:41:40]     Y : 0h
+[21:41:40]     X : 0h
+[21:41:40]     Wafer : 0h
+[21:41:40]     Lot 0 : 0h
+[21:41:40]     Lot 1 : 0h
+[21:41:40]     Lot 2 : 0h
+[21:41:40]     Lot 3 : 0h
+[21:41:41]     Lot 4 : 0h
+[21:41:41]     Lot 5 : 0h
+[21:41:41] Testing(B)
+[21:41:41] Direct Write Register
+[21:41:41] Direct Write Register
+[21:41:41] fw_protect_scrambled 1, fw_protect_aes_key 0
+[21:41:41] Isp Program Burner
+[21:41:41] Isp Program Mem 0
+[21:41:41] Isp Program Mem 1
+[21:41:41] Isp Program Mem 2
+[21:41:41] Isp Program Mem 3
+[21:41:41] Isp Program Mem 4
+[21:41:41] Isp Program Mem 5
+[21:41:41] Isp Program Mem 6
+[21:41:41] Isp Program Mem 7
+[21:41:41] Isp Program Mem 8
+[21:41:41] Isp Program Mem 9
+[21:41:41] Isp Program Mem 10
+[21:41:41] Isp Program Mem 11
+[21:41:41] Isp Jump To Burner
+[21:41:51] Check Running Mode
+[21:41:51] FW Name : APB1M3R1
+[21:41:51] Chip ID : 0000913481874917h
+[21:41:51]     Y : 17h
+[21:41:51]     X : 49h
+[21:41:51]     Wafer : 7h
+[21:41:51]     Lot 0 : Ch
+[21:41:51]     Lot 1 : 10h
+[21:41:51]     Lot 2 : 1Ah
+[21:41:51]     Lot 3 : 22h
+[21:41:51]     Lot 4 : 4h
+[21:41:51]     Lot 5 : 0h
+[21:41:51] Handshake
+[21:41:51] 2283 skip Vuc Protect.
