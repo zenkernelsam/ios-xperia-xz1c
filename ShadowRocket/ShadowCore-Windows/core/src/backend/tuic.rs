@@ -66,6 +66,8 @@ static NEXT_ASSOC: AtomicU32 = AtomicU32::new(0);
 /// First-fragment payload cap: `1150 - addrlen`; later fragments `0x47D`.
 const V5_FIRST_CAP: usize = 1150;
 const V5_FRAG_CAP: usize = 0x47D;
+/// `doWriteQuicDataWithItem`: full v5 wire fragments occupy1160 bytes.
+const V5_RECORD_CAP: usize = 1160;
 
 /// `sendHeartbeat` cadence — `startAfter:1e10 interval:1e10` nanoseconds.
 const HEARTBEAT: Duration = Duration::from_secs(10);
@@ -153,40 +155,38 @@ impl PacketCodec {
 
     // ---- send side ----
 
-    /// v5 `[05][02][assoc:2][pktid:2][ft][fi][len:2][addr|0xFF][data]` — one
-    /// entry per fragment; `pkt_id` post-increments like the binary.
-    fn build_v5(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
-        let mut addr = Vec::with_capacity(32);
-        put_addr(&mut addr, 5, &self.dest.0, self.dest.1);
-        let first_cap = V5_FIRST_CAP.saturating_sub(addr.len());
+    /// v5 `[05][02][assoc:2][pktid:2][ft][fi][len:2][addr|0xFF][data]` — all
+    /// fragments share the native backend's one owned output buffer.
+    fn build_v5(&mut self, data: &[u8]) -> Vec<u8> {
+        let first_cap = V5_FIRST_CAP.saturating_sub(self.addr_len);
         let frag_total = if data.len() <= first_cap {
             1usize
         } else {
-            (data.len() - first_cap) / V5_FRAG_CAP + 2
+            // The count must describe actual payload-bearing fragments;
+            // floor+2 adds an empty member at exact continuation boundaries.
+            1 + (data.len() - first_cap).div_ceil(V5_FRAG_CAP)
         };
         let pkt_id = self.pkt_id;
         self.pkt_id = self.pkt_id.wrapping_add(1);
-        let mut out = Vec::with_capacity(frag_total);
+        let mut out = Vec::with_capacity(data.len() + 10 + self.addr_len + (frag_total - 1) * 11);
         let mut off = 0usize;
         for frag_id in 0..frag_total {
             let cap = if frag_id == 0 { first_cap } else { V5_FRAG_CAP };
             let n = cap.min(data.len() - off);
-            let mut p = Vec::with_capacity(11 + addr.len() + n);
-            p.push(5);
-            p.push(CMD_PACKET);
-            p.extend_from_slice(&(self.assoc as u16).to_be_bytes());
-            p.extend_from_slice(&pkt_id.to_be_bytes());
-            p.push(frag_total as u8);
-            p.push(frag_id as u8);
-            p.extend_from_slice(&(n as u16).to_be_bytes());
+            out.push(5);
+            out.push(CMD_PACKET);
+            out.extend_from_slice(&(self.assoc as u16).to_be_bytes());
+            out.extend_from_slice(&pkt_id.to_be_bytes());
+            out.push(frag_total as u8);
+            out.push(frag_id as u8);
+            out.extend_from_slice(&(n as u16).to_be_bytes());
             if frag_id == 0 {
-                p.extend_from_slice(&addr);
+                put_addr(&mut out, 5, &self.dest.0, self.dest.1);
             } else {
-                p.push(0xFF);
+                out.push(0xFF);
             }
-            p.extend_from_slice(&data[off..off + n]);
+            out.extend_from_slice(&data[off..off + n]);
             off += n;
-            out.push(p);
         }
         out
     }
@@ -1028,11 +1028,18 @@ impl Datagrams for TuicUdp {
         }
         match s.version {
             5 => {
-                let pkts = s.udp.as_mut().unwrap().build_v5(data);
-                for p in pkts {
-                    Self::emit(&mut s, &p)?;
+                let packet = s.udp.as_mut().unwrap().build_v5(data);
+                if s.udp_stream_mode {
+                    // One native write item owns all fragments. Keeping it
+                    // on one uni stream prevents continuation headers from
+                    // overtaking the fragment that establishes the target.
+                    Self::emit(&mut s, &packet)
+                } else {
+                    for fragment in packet.chunks(V5_RECORD_CAP) {
+                        Self::emit(&mut s, fragment)?;
+                    }
+                    Ok(())
                 }
-                Ok(())
             }
             4 => {
                 let p = s.udp.as_ref().unwrap().build_v4(data);
@@ -1339,15 +1346,46 @@ mod tests {
     fn v5_build_fragments_match_parser() {
         let mut c = codec(5);
         let data = vec![0xABu8; 4000];
-        let pkts = c.build_v5(&data);
-        assert!(pkts.len() >= 3);
+        let wire = c.build_v5(&data);
+        assert!(wire.chunks(V5_RECORD_CAP).len() >= 3);
         // Frag0 carries the addr; later frags `0xFF`.
-        assert_eq!(pkts[0][10], 0x01);
-        assert_eq!(pkts[1][10], 0xFF);
-        for pkt in &pkts {
+        assert_eq!(wire[10], 0x01);
+        assert_eq!(wire[V5_RECORD_CAP + 10], 0xFF);
+        for pkt in wire.chunks(V5_RECORD_CAP) {
             c.feed(pkt);
         }
         assert_eq!(c.inbound.pop_front().unwrap(), data);
+    }
+
+    #[test]
+    fn tuic_outbound_encoding_uses_one_owned_allocation() {
+        let mut c = codec(5);
+        let data = vec![0x5a; 8192];
+        let before = crate::alloc_count::count();
+        let wire = c.build_v5(&data);
+        let allocations = crate::alloc_count::count() - before;
+        std::hint::black_box(&wire);
+        eprintln!(
+            "TUIC_ENCODE_PROBE payload_bytes={} allocations={allocations}",
+            data.len()
+        );
+        assert_eq!(allocations, 1, "one buffer owns all packet fragments");
+    }
+
+    #[test]
+    fn tuic_outbound_exact_fragment_boundary_roundtrips() {
+        // IPv4:1143B first payload, then1149B per continuation. Exact
+        // boundaries must not advertise an extra empty fragment.
+        for size in [1143, 2292, 3441] {
+            let mut c = codec(5);
+            let payload = vec![0x37; size];
+            let wire = c.build_v5(&payload);
+            for packet in wire.chunks(V5_RECORD_CAP) {
+                c.feed(packet);
+            }
+            assert_eq!(c.inbound.pop_front(), Some(payload), "{size}B packet");
+            assert!(c.inbound.is_empty());
+        }
     }
 
     #[test]
@@ -1596,6 +1634,14 @@ mod tests {
         check_tuic_udp_sizes(2, &[1, 1200, 8192, 16000, 16384]);
     }
 
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn tuic_udp_stream_cold_fragments_with_a_sing_box_node() {
+        // First payload is within the original SOCKS ingress envelope and
+        // already requires two TUIC fragments. No small priming exchange.
+        check_tuic_udp_sizes(1, &[1400, 2292, 3441]);
+    }
+
     fn check_tuic_udp_sizes(udp_mode: u8, sizes: &[usize]) {
         use crate::backend::interop_test::sing_box_node;
         const COUNT: usize = 20;
@@ -1681,13 +1727,14 @@ mod tests {
     /// stream, then reports the first peer-observed `ReadError::Reset`
     /// on it.
     fn tuic_reset_peer(sock: std::net::UdpSocket, report: std::sync::mpsc::Sender<u64>) {
-        tuic_test_peer(sock, Some(report), None);
+        tuic_test_peer(sock, Some(report), None, None);
     }
 
     fn tuic_test_peer(
         sock: std::net::UdpSocket,
         report: Option<std::sync::mpsc::Sender<u64>>,
         udp_reply_acked: Option<std::sync::mpsc::Sender<StreamId>>,
+        udp_capture: Option<(usize, std::sync::mpsc::Sender<Vec<Vec<u8>>>)>,
     ) {
         use bytes::BytesMut;
         use quinn_proto as qp;
@@ -1718,6 +1765,8 @@ mod tests {
         let mut bi_seen: Vec<StreamId> = Vec::new();
         let mut uni_seen: HashMap<StreamId, Vec<u8>> = HashMap::new();
         let mut reply_sid = None;
+        let mut captured_udp = Vec::new();
+        let mut captured_bytes = 0;
         let mut rx = vec![0u8; 65536];
         let mut out = Vec::with_capacity(16384);
         let mut tx = Vec::with_capacity(16384);
@@ -1815,6 +1864,16 @@ mod tests {
                             c.send_stream(sid).finish().unwrap();
                             reply_sid = Some(sid);
                         }
+                        if let Some((expected_bytes, capture)) = udp_capture.as_ref() {
+                            if msg.starts_with(&[5, 2]) {
+                                captured_bytes += msg.len();
+                                captured_udp.push(msg);
+                                if captured_bytes >= *expected_bytes {
+                                    capture.send(captured_udp).unwrap();
+                                    return;
+                                }
+                            }
+                        }
                     }
                 }
                 while let Some(id) = c.streams().accept(quinn_proto::Dir::Bi) {
@@ -1873,7 +1932,7 @@ mod tests {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = socket.local_addr().unwrap().port();
         let (report, acked) = std::sync::mpsc::channel();
-        let peer = std::thread::spawn(move || tuic_test_peer(socket, None, Some(report)));
+        let peer = std::thread::spawn(move || tuic_test_peer(socket, None, Some(report), None));
         let server = Server {
             host: "127.0.0.1".into(),
             port,
@@ -1932,6 +1991,68 @@ mod tests {
         }
         drop(channel);
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn tuic_outbound_reliable_packet_uses_one_quic_stream() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let (report, captured) = std::sync::mpsc::channel();
+        // 1400B body +17B first header +11B continuation header.
+        let peer =
+            std::thread::spawn(move || tuic_test_peer(socket, None, None, Some((1428, report))));
+        let server = Server {
+            kind: "TUIC".into(),
+            host: "127.0.0.1".into(),
+            port,
+            user: "de305d54-75b4-431b-adb2-eb6b9e546014".into(),
+            password: "shadowcore-tuic".into(),
+            sni: "pkcs12-test".into(),
+            alpn: "tuic".into(),
+            udp: 1,
+            allow_insecure: true,
+            ..Default::default()
+        };
+        let backend = new(&server).unwrap();
+        let mut channel = backend.dial_udp("127.0.0.1", 9, 1, false).unwrap();
+        channel.send(&vec![0x5a; 1400]).unwrap();
+        let deadline = Instant::now() + crate::testscale::dur_secs(3);
+        let messages = loop {
+            if let Ok(messages) = captured.try_recv() {
+                break messages;
+            }
+            // The capture peer intentionally sends no application reply.
+            // Drive queued QUIC output while waiting for its wire evidence.
+            let _ = channel.recv(&mut [0u8; 2048]);
+            assert!(Instant::now() < deadline, "peer did not receive the packet");
+            crate::poller::poll_one(channel.poll_socket().unwrap(), crate::poller::POLLIN, 10)
+                .unwrap();
+        };
+        drop(channel);
+        peer.join().unwrap();
+        assert_eq!(
+            messages.len(),
+            1,
+            "all fragments must use one reliable stream"
+        );
+        let mut wire = messages[0].as_slice();
+        let mut payload = Vec::new();
+        for index in 0..2 {
+            assert_eq!(&wire[..2], &[5, 2]);
+            assert_eq!(&wire[6..8], &[2, index]);
+            let size = u16::from_be_bytes([wire[8], wire[9]]) as usize;
+            let head = if index == 0 {
+                assert_eq!(&wire[10..17], &[1, 127, 0, 0, 1, 0, 9]);
+                17
+            } else {
+                assert_eq!(wire[10], 0xff);
+                11
+            };
+            payload.extend_from_slice(&wire[head..head + size]);
+            wire = &wire[head + size..];
+        }
+        assert!(wire.is_empty());
+        assert_eq!(payload, vec![0x5a; 1400]);
     }
 
     /// `closeSocket:` on a TUIC channel: the peer observes a real

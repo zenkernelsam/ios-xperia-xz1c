@@ -2,6 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### TUIC one-stream concatenation experiment — WIP, interop rejected
+
+- Sourcec257076c26bbcd1c335debbb1efd1b779a8ee8787ba90223d182111a9e10c4c5: debug33.69s/exit0; TUIC18/0 passes, but the independent cold1400B stream-mode exchange stalls (0/1,exit101,tuic-outbound-v1-singbox-udp-cold). The preceding sourcec1b1dc7b had0/3 deterministic failures:8KiB encoding10 allocations,one1400B packet uses2 streams,and exact fragment-boundary roundtrip fails. The original independent cold helper happened to pass on that baseline; preserve this distinction.
+- Raw backend0x1000c2ad8 concatenates fragments and uni sender0x100097120/0x1000978b0 uses one stream. Reproducing multiple Packet commands on that stream fails against sing-box1.14.1: its actual sing-quicv0.7.0 handleUniStream reads one Packet then returns/CancelRead. TUIC v5 SPEC allows an unfragmented Packet on a reliable stream. Do not accept the failed concatenation candidate or claim native wire equivalence to a subsequent standards-compatible framing choice.
+- Next keep one owned buffer/one reliable stream but encode one complete Packet for that stream; keep MTU fragmentation for native DATAGRAM. The exact boundary count correction and encoded-buffer allocation benefit remain under validation. Production still5b3e09c6/SHA4ea96531; no production build of this WIP exists. Public spec snapshot SHA0e7042cb and independently identified peer module zip SHAdc3066ea are preserved under.tools/peers and.tools/downloads.
+
 ### TUIC receive repair production verified; send grouping is next — 5b3e09c6
 
 - Codea5f7986b; production5b3e09c6/SHA4ea96531,11,969,024B,build263.87s/exit0/import0. Initial launchv1 had no cargo in the unsourced shell and never spawned a child; its record now says launch failed. V2 is the current production executable.37 focused checks remain the validation scope.
