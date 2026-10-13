@@ -878,6 +878,9 @@ fn push(s: &mut StreamOwned<ClientConnection, Box<dyn Stream>>) -> io::Result<us
 
 impl Read for TlsStream {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
         let mut s = self.inner.lock().expect("tls session");
         // Inbound must never wait on outbound: `StreamOwned::read` runs
         // `complete_io`, which flushes pending TLS writes before reading —
@@ -889,30 +892,27 @@ impl Read for TlsStream {
         let nonblocking = s.nonblocking;
         let io = &mut s.io;
         loop {
-            match io.conn.read_tls(&mut io.sock) {
-                Ok(_) => {}
-                // A nonblocking socket's empty read is the caller's to
-                // retry. On a blocking socket this error is the read
-                // timeout (or worse) — the caller's wait budget, not an
-                // empty read — so it must surface, not loop.
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock && nonblocking => {}
+            // Drain decrypted bytes before receiving another record. Small
+            // framed reads otherwise fill rustls's plaintext buffer and turn
+            // its backpressure error into a truncated connection. Buffered
+            // data also must not wait on a quiet socket or its read timeout.
+            // GCDAsyncSocket doReadData:0x10021c1cc counts SSL-buffered bytes
+            // and consumes its prebuffer before requesting more wire input.
+            match io.conn.reader().read(out) {
+                Ok(n) => return Ok(n),
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) => return Err(e),
             }
+            // No plaintext remains. A socket WouldBlock is now genuine
+            // input starvation (or the blocking caller's read timeout).
+            io.conn.read_tls(&mut io.sock)?;
             if let Err(e) = io.conn.process_new_packets() {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, e));
             }
-            match io.conn.reader().read(out) {
-                Ok(n) => return Ok(n),
-                // rustls keeps a partial record internally and reports
-                // WouldBlock, so a short read here cannot desynchronise
-                // anything. On a blocking socket the wire read took
-                // ciphertext that yielded no plaintext (handshake tail,
-                // alerts, heartbeats) — keep reading; the next record or
-                // the read timeout ends it. A real EOF never reaches this
-                // arm: `reader` reports `Ok(0)` after `close_notify` and
-                // `UnexpectedEof` without it.
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock && !nonblocking => continue,
-                Err(e) => return Err(e),
+            if nonblocking {
+                // A partial record belongs to the caller's poll loop. In
+                // blocking mode keep driving until plaintext, EOF or timeout.
+                return io.conn.reader().read(out);
             }
         }
     }
@@ -1222,6 +1222,65 @@ mod tests {
         assert_eq!(cache.kx_hint(&other), None);
     }
 
+    /// A peer sends records then waits for the application to consume them.
+    /// Small blocking reads must drain existing plaintext without timing out
+    /// waiting for another record. FIN still follows the entire body.
+    #[test]
+    fn buffered_plaintext_does_not_wait_for_more_socket_input() {
+        use std::net::TcpListener;
+        let server_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(crate::doq::tests::pem_der(
+                    crate::doq::tests::LEAF_PEM,
+                ))],
+                rustls::pki_types::PrivateKeyDer::try_from(crate::doq::tests::pem_der(
+                    crate::doq::tests::KEY_PEM,
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (consumed_tx, consumed_rx) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || -> io::Result<()> {
+            let (tcp, _) = listener.accept()?;
+            tcp.set_read_timeout(Some(crate::testscale::dur_secs(3)))?;
+            tcp.set_write_timeout(Some(crate::testscale::dur_secs(3)))?;
+            let mut tls = rustls::StreamOwned::new(
+                rustls::ServerConnection::new(Arc::new(server_cfg)).unwrap(),
+                tcp,
+            );
+            tls.write_all(&[0x57; 32768])?;
+            tls.flush()?;
+            let _ = ready_tx.send(());
+            let _ = consumed_rx.recv_timeout(crate::testscale::dur_secs(3));
+            tls.conn.send_close_notify();
+            tls.flush()
+        });
+        let tcp = TcpStream::connect(address).unwrap();
+        tcp.set_read_timeout(Some(crate::testscale::dur_ms(200)))
+            .unwrap();
+        let mut stream = connect_config(tcp, "quic.test", insecure_config()).unwrap();
+        ready_rx
+            .recv_timeout(crate::testscale::dur_secs(3))
+            .unwrap();
+        let body = (|| -> io::Result<()> {
+            assert_eq!(stream.read(&mut [])?, 0);
+            let mut part = [0u8; 512];
+            for _ in 0..32768 / part.len() {
+                stream.read_exact(&mut part)?;
+                assert!(part.iter().all(|&b| b == 0x57));
+            }
+            Ok(())
+        })();
+        let _ = consumed_tx.send(());
+        peer.join().unwrap().unwrap();
+        body.expect("buffered plaintext must not wait on the peer");
+        assert_eq!(stream.read(&mut [0u8; 1]).unwrap(), 0);
+    }
+
     /// F05 for the TLS wrapper: close_notify queues once, a session whose own
     /// output is stuck reports WouldBlock instead of letting the FIN pass the
     /// alert, and once the socket drains the FIN follows - a retried call
@@ -1232,6 +1291,47 @@ mod tests {
     #[test]
     fn shutdown_write_queues_close_notify_once_and_fins_after_the_drain() {
         use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Kernel send-buffer fullness is transient even when the application
+        // peer is not reading: delivery into its receive buffer can reopen
+        // the sender between two calls. Hold WouldBlock explicitly until the
+        // test releases it, while keeping the actual wire/FIN assertions.
+        struct WriteGate {
+            inner: Box<dyn Stream>,
+            blocked: Arc<AtomicBool>,
+        }
+        impl Read for WriteGate {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.inner.read(buf)
+            }
+        }
+        impl Write for WriteGate {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.blocked.load(Ordering::Acquire) {
+                    Err(io::ErrorKind::WouldBlock.into())
+                } else {
+                    self.inner.write(buf)
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.inner.flush()
+            }
+        }
+        impl Stream for WriteGate {
+            fn dup(&self) -> io::Result<Box<dyn Stream>> {
+                Ok(Box::new(Self {
+                    inner: self.inner.dup()?,
+                    blocked: Arc::clone(&self.blocked),
+                }))
+            }
+            fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+                self.inner.set_nonblocking(on)
+            }
+            fn shutdown_write(&self) -> io::Result<()> {
+                self.inner.shutdown_write()
+            }
+        }
 
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
@@ -1246,32 +1346,23 @@ mod tests {
             .with_no_client_auth();
         let name = ServerName::try_from("example.test".to_string()).unwrap();
         let conn = ClientConnection::new(Arc::new(config), name).unwrap();
+        let blocked = Arc::new(AtomicBool::new(true));
         let s = TlsStream {
             inner: Arc::new(Mutex::new(Session {
                 io: StreamOwned::new(
                     conn,
-                    Box::new(crate::io_util::TcpStreamBox::new(tcp))
-                        as Box<dyn crate::io_util::Stream>,
+                    Box::new(WriteGate {
+                        inner: Box::new(crate::io_util::TcpStreamBox::new(tcp)),
+                        blocked: Arc::clone(&blocked),
+                    }) as Box<dyn crate::io_util::Stream>,
                 ),
                 close_sent: false,
                 nonblocking: false,
             })),
         };
 
-        // Choke the socket: non-blocking writes until the send buffer refuses,
-        // so the queued records cannot leave.
+        // Neither the ClientHello nor the alert can pass the closed gate.
         s.set_nonblocking(true).unwrap();
-        {
-            let mut sess = s.inner.lock().unwrap();
-            let filler = [0x5Au8; 8192];
-            loop {
-                match sess.io.sock.write(&filler) {
-                    Ok(_) => {}
-                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) => panic!("fill: {e}"),
-                }
-            }
-        }
         // Stuck queue -> backpressure, never a FIN ahead of the alert.
         let e = s
             .shutdown_write()
@@ -1291,6 +1382,7 @@ mod tests {
             }
             wire
         });
+        blocked.store(false, Ordering::Release);
         s.set_nonblocking(false).unwrap();
         s.shutdown_write().unwrap();
         // A retried call must not queue a second close_notify.

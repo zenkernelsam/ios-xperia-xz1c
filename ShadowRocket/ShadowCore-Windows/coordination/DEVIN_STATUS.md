@@ -2,6 +2,14 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Shared TLS truncation repaired — 3ac693cc, production remeasurement next
+
+- Production0b4eb585 built successfully in218.63s:11,948,032B,SHA37f8e7a4b3a71350c0a251d753a73311a456e37347eec96e4674326e768ef170; import inspection exit0/no libunwind.dll. Its same-client follow-up found AnyTLS upload complete but download EOF after78,671B; do not call AnyTLS fully repaired on that build.
+- A direct independent sing-box1MiB regression reproduced the actual cause: `received plaintext buffer full` after98,290B, despite origin write=Ok (`anytls-bulk-red-v2`,0/1,exit101). V1's origin inherited Windows nonblocking mode and returned0; that fixture failure is preserved separately, and v2 explicitly sets blocking plus bounded I/O timeouts.
+- `TlsStream::read` now drains validated plaintext before another wire read and leaves an empty output read free of I/O. Original GCDAsyncSocket doReadData0x10021c1cc counts SSL-buffered bytes and consumes preBuffer first. This repairs the common TLS carrier for AnyTLS and other small-read protocol layers; outbound backpressure remains independent. See `tls-buffer-contract-v1.json`.
+- Source3ac693ccb6c8e69c2956d72e569fa3e97c782da8316d2fa0dad573338f04781c: debug build exit0,29.10s. Current affected suites plus explicit interop:834 unique passed,0 failed,151 selected-but-unrun ignored cases, all exits0/source stable (`tls-buffer-validation-v2.json`). Includes quiet-peer buffered reads, empty reads, real TLS alert/FIN ordering, and the full1MiB AnyTLS download. TLS close test's prior kernel-buffer-full assumption raced asynchronous TCP delivery; v2 uses controlled WouldBlock and preserves exact wire assertions. No complete release-suite pass is claimed.
+- QUIC production screening is still inconclusive for speed: the direct control also slowed across before/after windows. Hy2 c8 upload31.43→27.51MiB/s and download18.73→23.06; TUIC remains around10MiB/s.64 live idle connections passed for both, with final active private memory38.41/32.91MiB on that candidate. Keep raw values and do not label the timer fix a proven general speedup.
+
 ### Independent protocol interop validated — 0b4eb585 (release A/B next)
 
 - Prior source0ab3cfa4 focused backend515/0/163,DoQ14/0/1,xHTTP3 21/0/1,QUIC17/0/1: total567/0/166, all exit0, each source stable. QUIC explicitly excludes the historical six-case key-update forensics test, whose preceding complete debug attempt hit480s and exited without a result summary (`quic-stream-quic-debug-v3.json`). This is not a complete suite pass.

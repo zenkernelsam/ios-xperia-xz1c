@@ -1340,6 +1340,101 @@ mod tests {
         let _ = node_proc.kill();
     }
 
+    /// A bulk response exercises small framed reads over full TLS records;
+    /// a short echo cannot expose plaintext-buffer exhaustion in the carrier.
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn anytls_downloads_a_full_body_through_a_sing_box_node() {
+        use crate::backend::interop_test::sing_box_node;
+        use std::net::{Shutdown, TcpListener};
+        use std::time::{Duration, Instant};
+        const TOTAL: usize = 1024 * 1024;
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        origin.set_nonblocking(true).unwrap();
+        let target = origin.local_addr().unwrap();
+        let deadline = Instant::now() + crate::testscale::dur_secs(8);
+        let writer = std::thread::spawn(move || -> io::Result<()> {
+            let mut socket = loop {
+                match origin.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return Err(io::ErrorKind::TimedOut.into());
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            socket.set_nonblocking(false)?;
+            socket.set_read_timeout(Some(crate::testscale::dur_secs(8)))?;
+            socket.set_write_timeout(Some(crate::testscale::dur_secs(8)))?;
+            let mut request = [0u8; 1];
+            socket.read_exact(&mut request)?;
+            assert_eq!(request, [b'D']);
+            let block = [0x5Au8; 32768];
+            for _ in 0..TOTAL / block.len() {
+                socket.write_all(&block)?;
+            }
+            socket.shutdown(Shutdown::Write)
+        });
+        let (port, mut node_proc) = sing_box_node(
+            r#"{"type":"anytls","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","password":"shadowcore-anytls"}],"tls":{"enabled":true,"certificate_path":"__CERT__","key_path":"__KEY__"}}"#,
+        );
+        let backend = new(&crate::backend::Server {
+            kind: "AnyTLS".into(),
+            host: "127.0.0.1".into(),
+            port,
+            password: "shadowcore-anytls".into(),
+            sni: "pkcs12-test".into(),
+            allow_insecure: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut stream = backend.dial(&target.to_string()).unwrap();
+        let outcome = (|| -> io::Result<usize> {
+            stream.write_all(b"D")?;
+            let mut total = 0;
+            let mut buf = [0u8; 8192];
+            loop {
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                match stream.read(&mut buf) {
+                    Ok(0) => return Ok(total),
+                    Ok(n) => {
+                        if !buf[..n].iter().all(|&b| b == 0x5A) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "payload changed",
+                            ));
+                        }
+                        total += n;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        crate::poller::poll_one(
+                            stream.poll_socket().unwrap(),
+                            crate::poller::POLLIN,
+                            10,
+                        )?;
+                    }
+                    Err(e) => {
+                        return Err(io::Error::new(
+                            e.kind(),
+                            format!("after {total} bytes: {e}"),
+                        ))
+                    }
+                }
+            }
+        })();
+        drop(stream);
+        let _ = node_proc.kill();
+        let sent = writer.join().unwrap();
+        eprintln!("AnyTLS bulk read={outcome:?}; origin write={sent:?}");
+        assert_eq!(outcome.expect("complete AnyTLS download"), TOTAL);
+        sent.expect("origin wrote the complete body");
+    }
+
     /// The UoT-v2 datagram channel against sing-box's anytls inbound —
     /// the `[01][addr][len][p]` framing survives both directions through
     /// code we did not write.
