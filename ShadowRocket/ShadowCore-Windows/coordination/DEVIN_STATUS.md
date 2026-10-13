@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### TUIC outbound production measured — 560d2d0b; anomaly remains open
+
+- Codef5f554e6; production source560d2d0b/SHAb9107e73,11,969,024B (same size as prior),build351.93s/exit0/import0.41 focused checks pass;8KiB encoding allocations10→1 in both modes. Reliable mode uses one complete Packet/uni stream; standard command framing and exact-boundary count are explicitly not claimed byte-identical to the original concatenated layout. Rejected WIPf3703d6c remains.
+- 14 completed paired cells verify:10 from the initial large-reply run,2 from isolated native c8 recheck,2 cold1400B echo cells. Each side14,112 timed+2,016 warmup replies. Full body/nonce,independent-peer port ownership,TCP-control cleanup,priority/affinity and current identity checked (`tuic-outbound-production-assessment-v1.json`).1400B c8 paired throughput ratio1.360 and cycles/byte378.36→306.73; c1 throughput ratio0.998 and cycles390.14→318.18. Process memory is mixed; no universal gain claimed.
+- Initial run is still FAILED: before5b3e09c6,native/c8/8192B,round1 returned31 unexpected bytes. The failed cell's3 successful partial samples are not included in the14-cell summary; all raw results remain. Isolated remaining2 cells passed, but cause and current-version risk remain unresolved. See docs/TUIC_SEND_PERFORMANCE_2026-10-13.md. No owned build/test/benchmark handle remains live after these terminal results.
+- Continue evidence-led core work: unusual UDP reply reproduction,send-backpressure ownership/packet-ID expiry,and H2/gRPC send queues/concurrency. Last full22-config TCP matrix stays13ce01bc; full release,all registry modes,long-run/loss and PacketTunnel runtime parity remain unverified. Goal stays WORKING; don't restart79-document or SS-only audits.
+
 ### TUIC one-allocation send and standard reliable framing validated — 560d2d0b
 
 - Rejected concatenation WIPf3703d6c remains preserved:18 unit passes but independent cold1400B interop0/1. The repaired reliable path sends one complete Packet on one uni stream; native DATAGRAM retains1160B framing. Both modes use one owned Vec, with8KiB encoding allocations10→1. Exact continuation-boundary counts no longer add empty fragments; payloads beyond the u16 limit are rejected before encoding.
