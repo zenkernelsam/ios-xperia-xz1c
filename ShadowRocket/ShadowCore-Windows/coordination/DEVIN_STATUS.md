@@ -2,6 +2,14 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Independent protocol interop validated — 0b4eb585 (release A/B next)
+
+- Prior source0ab3cfa4 focused backend515/0/163,DoQ14/0/1,xHTTP3 21/0/1,QUIC17/0/1: total567/0/166, all exit0, each source stable. QUIC explicitly excludes the historical six-case key-update forensics test, whose preceding complete debug attempt hit480s and exited without a result summary (`quic-stream-quic-debug-v3.json`). This is not a complete suite pass.
+- Explicit interop initially found VMess TCP/WS/h2/gRPC/UDP bad-header failures: the six modern sing-box/Xray fixtures omitted literal alterId="0" and selected PacketTunnel's legacy default. Only those test configurations were corrected; the production prefix is byte-identical (`vmess-interop-fixture-contract-v1.json`). Keep the original9/4 and5/1 failing logs.
+- Current source0b4eb58552d64c1aca001298232fba5eadc8cf437706bb2ff53b7473a8abe366: resumed debug build exit0,66s; VMess module22/0/33,exit0. Explicit independent interop: sing-box stream13/0,UDP6/0,Xray2/0, all exit0 and source stable. Coverage includes AnyTLS,Hy1/Hy2,TUIC,Trojan,SS,VLESS and VMess TCP/WS/h2/gRPC plus their available datagram cases. These are live interchange checks, not bulk performance or original-runtime parity.
+- The earlier v4 build was interrupted: session handle missing, no cargo/rustc/linker process remained and no final compiler exit was captured. Its log is retained with completion unverified; v5 is the verified build, not an inferred success from an executable timestamp.
+- Production build and same-client A/B are next; preserve original ed064e06 baseline. No throughput/memory improvement is claimed before measurements.
+
 ### QUIC EOF/completion-memory checkpoint — production validation pending
 
 - Source 0ab3cfa41c5944151e74c6fe6103dbf1ace6a15a747d1bb28826e2e99fe5bccc: debug build exit0,37.30s. Shared QUIC reads now leave state untouched for empty caller buffers and retain FIN consumed alongside the last payload, making subsequent reads return clean EOF. Flow-control credit still flushes immediately; empty reads without generated credit skip redundant transmit polling.

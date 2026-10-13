@@ -3051,6 +3051,8 @@ mod tests {
             r#"{"type":"vmess","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","uuid":"de305d54-75b4-431b-adb2-eb6b9e546014"}]}"#,
         );
         let mut srv = node("Vmess");
+        // This peer is configured for VMess AEAD, not legacy authentication.
+        srv.alter_id = "0".into();
         srv.port = port;
         let backend = new(&srv).expect("backend");
         let mut conn = backend
@@ -3071,6 +3073,8 @@ mod tests {
             r#"{"listen":"127.0.0.1","port":__PORT__,"protocol":"vmess","settings":{"clients":[{"id":"de305d54-75b4-431b-adb2-eb6b9e546014"}]}}"#,
         );
         let mut srv = node("Vmess");
+        // This peer is configured for VMess AEAD, not legacy authentication.
+        srv.alter_id = "0".into();
         srv.port = port;
         let backend = new(&srv).expect("backend");
         let mut conn = backend
@@ -3110,6 +3114,8 @@ mod tests {
             r#"{"type":"vmess","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","uuid":"de305d54-75b4-431b-adb2-eb6b9e546014"}],"transport":{"type":"ws","path":"/ws","max_early_data":0}}"#,
         );
         let mut srv = node("Vmess");
+        // This peer is configured for VMess AEAD, not legacy authentication.
+        srv.alter_id = "0".into();
         srv.port = port;
         srv.obfs = "websocket".into();
         srv.path = "/ws".into();
@@ -3153,6 +3159,8 @@ mod tests {
             r#"{"type":"vmess","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","uuid":"de305d54-75b4-431b-adb2-eb6b9e546014"}],"transport":{"type":"http","host":["www.example.com"],"path":"/"},"tls":{"enabled":true,"certificate_path":"__CERT__","key_path":"__KEY__"}}"#,
         );
         let mut srv = node("Vmess");
+        // This peer is configured for VMess AEAD, not legacy authentication.
+        srv.alter_id = "0".into();
         srv.port = port;
         srv.obfs = "h2".into();
         srv.path = "/".into();
@@ -3177,6 +3185,8 @@ mod tests {
             r#"{"type":"vmess","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","uuid":"de305d54-75b4-431b-adb2-eb6b9e546014"}],"transport":{"type":"grpc","service_name":"svc"},"tls":{"enabled":true,"certificate_path":"__CERT__","key_path":"__KEY__"}}"#,
         );
         let mut srv = node("Vmess");
+        // This peer is configured for VMess AEAD, not legacy authentication.
+        srv.alter_id = "0".into();
         srv.port = port;
         srv.obfs = "grpc".into();
         srv.path = "svc".into();
@@ -3226,6 +3236,8 @@ mod tests {
             r#"{"type":"vmess","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","uuid":"de305d54-75b4-431b-adb2-eb6b9e546014"}]}"#,
         );
         let mut srv = node("Vmess");
+        // This peer is configured for VMess AEAD, not legacy authentication.
+        srv.alter_id = "0".into();
         srv.port = port;
         let backend = new(&srv).expect("backend");
         let mut chan = backend
