@@ -2126,10 +2126,12 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         // `poll_wait` stays the 200ms pump cadence — only the total budget
         // scales, since a starved scheduler delays quinn's PTO retransmit.
         let mut src_before = None;
+        let mut initial = Vec::new();
         let deadline = Instant::now() + crate::testscale::dur_secs(4);
         while src_before.is_none() && Instant::now() < deadline {
             q.poll_wait(Duration::from_millis(200)).ok();
-            if let Ok((_, src)) = before.recv_from(&mut buf) {
+            if let Ok((n, src)) = before.recv_from(&mut buf) {
+                initial.extend_from_slice(&buf[..n]);
                 src_before = Some(src);
             }
         }
@@ -2141,7 +2143,11 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         // a port hop. Its handle cannot be closed/reused under pending I/O.
         assert!(retired_socket.upgrade().is_some());
         assert_eq!(parked.socket.io.local_addr().unwrap(), src_before);
-        before.send_to(b"old-waiter", src_before).unwrap();
+        // Use QUIC-shaped bytes for the raw socket lifetime check. The
+        // independent native host control accepts a replayed Initial but
+        // drops synthetic text replies after seeing QUIC traffic. These
+        // bytes are never fed to the protocol engine.
+        before.send_to(&initial, src_before).unwrap();
         let receive_deadline = Instant::now() + crate::testscale::dur_secs(2);
         let n = loop {
             match parked.socket.io.recv(&mut buf) {
@@ -2160,7 +2166,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 Err(e) => panic!("retired socket receive: {e}"),
             }
         };
-        assert_eq!(&buf[..n], b"old-waiter");
+        assert_eq!(&buf[..n], initial);
         drop(parked);
         assert!(retired_socket.upgrade().is_none());
         // A retransmit lands on `after` — and the fresh socket means a new

@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### QUIC precise waits pass focused validation — bb3df1a8, production A/B pending
+
+- Sourcebb3df1a8bd338a169bc5e5f62af116af0ecac9f83d4c1763677e2690e187b5fa: debug build22.69s/exit0; targeted format check0. QUIC22/0,Hy18/0,TUIC9/0,DoQ14/0,XHTTP3 21/0,independent sing-box streams14/0,UDP6/0,timing1/0:105 passed, all exits0/source stable.36 diagnostic lines parse completely,0 malformed (`quic-highres-validation-v7.json`). Historical forensic timeout remains excluded; wrong `backend::xhttp3` filter ran0 tests and runner returned2, then corrected `xhttp3::` passed21.
+- The extra lease test's synthetic text reply also fails BEFORE a hop and WITHOUT the new waiter. Independent native Python control reproduces the distinction: after a real captured QUIC Initial, arbitrary replies disappear; replayed Initial bytes arrive intact. Cause in the host network path is unproven. The fixture now uses the captured datagram and still verifies exact bytes, live old socket after hop, distinct new port, PTO on new remote and final lease release. All previous failures/controls are retained (`quic-initial-return-control-v1/v2.json`); no host policy changed.
+- Isolated1ms waits: existing select median15.42855ms, new wait median1.2016ms. This establishes finer timer service only, not protocol throughput or PacketTunnel performance parity. Socket gate prevents overlapping peeks; per-thread handles are reused/closed at thread exit, pending operations cancel/drain before stack release, and an Arc socket lease survives retarget. No new background driver or system timer-resolution change.
+- Production build, isolated Hy2/TUIC RTT diagnostics and diagnostics-off A/B with64 idle connections are next. Preserve last production e2fc1274 executable for the before side. Also retain balanced follow-ups: long-lived QUIC stream bookkeeping/UDP memory, receive scratch copies and other protocol active-memory coverage.
+
 ### Windows QUIC precise-wait candidate — WIP, not accepted
 
 - Actual single-socket `poll_one` uses Windows `select`. Native control confirms its 1/2/5/10ms idle requests take about15.4–15.8ms;20ms takes30.95ms (`quic-retarget-select-control-v1.json`). The earlier WSAPoll observations alone were not evidence for this call path. The new isolated1ms timer probe returned1.07–1.73ms (`quic-highres-timing-v1`,exit0).
@@ -13,7 +20,7 @@
 
 - Diagnostic validation correction: the first parser stopped on libtest stdout interleaving inside a streamed JSON line. Actual accounting is23 valid JSON records and7 interleaved records, not a fully parseable log. All72 functional cases still pass. `quic-stats-validation-v1.json` now records those exclusions; validate complete production diagnostic lines before using them. Atomic line serialization remains pending for the next source batch.
 - Continue balanced core work with the measured Hy2/TUIC bottleneck. Add opt-in `SC_QUIC_STATS` end-of-connection records using quinn's existing RTT/loss/cwnd/flow-control counters; local transient UDP send errors are counted in the existing error branch. Default operation does not log; no per-packet tracing or new driver thread. Benchmark helper explicitly enables/disables the flag and can isolate direction/concurrency cells.
-- Sourcee2fc127468cbac8f8aa53dcaa6c7cc26398f5ed2441a627a05f18d4ea0606790: debug build exit0,45.02s; with diagnostics enabled, QUIC17/0,Hy18/0,TUIC9/0,DoQ14/0 and14 independent sing-box stream cases pass,all exit0/source stable,total72. Emitted diagnostic records parse as JSON (`quic-stats-validation-v1.json`). The historical slow QUIC key-update test remains excluded, not passed.
+- Sourcee2fc127468cbac8f8aa53dcaa6c7cc26398f5ed2441a627a05f18d4ea0606790: debug build exit0,45.02s; with diagnostics enabled, QUIC17/0,Hy18/0,TUIC9/0,DoQ14/0 and14 independent sing-box stream cases pass,all exit0/source stable,total72. Diagnostic parsing has the23-valid/7-interleaved limitation recorded above (`quic-stats-validation-v1.json`). The historical slow QUIC key-update test remains excluded, not passed.
 - Production diagnostic runs will isolate Hy2/TUIC U/D,c1/c8 with full payload/digest/EOF validation. This instrumentation is for attribution; do not mix diagnostic overhead runs into performance acceptance or claim that the bottleneck has been fixed.
 
 ### H2 slow-reader memory improvement verified in production — 6f79b146
