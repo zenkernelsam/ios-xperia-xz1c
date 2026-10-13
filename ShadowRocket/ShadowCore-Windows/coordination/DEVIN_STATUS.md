@@ -2,6 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H2 frame emission removes its temporary buffer — 1fd06f0d
+
+- Completed remaining64MiB/7-run default baselines against the archived b4e78efa executable: VMess gRPC and VLESS gRPC both pass all four cells and64-connection cleanup (`h2-egress-before-grpc-v1`,exit0). Together with `h2-driver-vmess-h2-default-v1`, all three H2-family baselines are now available. The failed forced-poll attempt remains excluded from default comparisons.
+- H2's shared frame encoder now has an append-into-buffer form. H2Mux emit uses it directly, removing the temporary frame Vec and its payload recopy under the session mutex. Existing frame() callers keep their byte format/API. This complements the owned-batch cursor optimization.
+- Source1fd06f0dd3d429ef7d7f73a13cecb5ffc480f043e97c63654ce26602f3999052: debug build exit0,24.77s; h2 3/0,H2mux31/0,VMess22/0,HTTP2 9/0,sing-box streams14/0,all exits0/source stable,total79 (`h2-egress-validation-v3.json`).128 pre-reserved DATA frames have0 extra allocations, and independent frame parsing checks exact payload/flags/IDs. Production build and same-load A/B are next; no throughput improvement claimed yet.
+
 ### H2 egress copy reduction validated — c04904ef; production A/B pending
 
 - Same-binary64MiB/warmup+7 driver experiment: default VMess-h2 completed (c8U/D134.80/57.65MiB/s,27.82/54.42cycles per byte; process peak commit60.85MiB;64 idle connections26.73MiB/139 threads). Forced poll completed U1/U8/D1 but D8 hit a native loopback TCP-connect timeout. Keep its failed result; it does not justify a default-driver change. Remaining driver pairs were not run after that failure.

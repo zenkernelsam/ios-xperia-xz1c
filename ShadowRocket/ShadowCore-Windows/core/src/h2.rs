@@ -55,12 +55,19 @@ const PING_EVERY: Duration = Duration::from_secs(30);
 /// Serialize one frame — `pub` so backend tests script peer responses.
 pub fn frame(typ: u8, flags: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(9 + payload.len());
+    frame_into(&mut out, typ, flags, sid, payload);
+    out
+}
+
+/// Append directly to an owned egress buffer. Callers that already queue
+/// frames need neither a temporary frame allocation nor a second payload copy.
+pub(crate) fn frame_into(out: &mut Vec<u8>, typ: u8, flags: u8, sid: u32, payload: &[u8]) {
+    out.reserve(9 + payload.len());
     out.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
     out.push(typ);
     out.push(flags);
     out.extend_from_slice(&(sid & 0x7fff_ffff).to_be_bytes());
     out.extend_from_slice(payload);
-    out
 }
 
 pub fn send_frame<S: Write>(

@@ -409,8 +409,7 @@ struct Core {
 
 /// Append one framed message to the session's egress buffer.
 fn emit(st: &mut St, typ: u8, flags: u8, sid: u32, payload: &[u8]) {
-    st.out
-        .extend_from_slice(&h2::frame(typ, flags, sid, payload));
+    h2::frame_into(&mut st.out, typ, flags, sid, payload);
 }
 
 /// `submitRequestHeadersWithStreamId:` — allocate the nghttp2 stream id,
@@ -1383,6 +1382,24 @@ mod tests {
             grpc,
             padding,
             fields: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn emit_reuses_the_session_buffer_without_per_frame_allocations() {
+        let mut s = st(false, false);
+        let payload = [0xa5u8; 1024];
+        s.out.reserve(128 * (9 + payload.len()));
+        let before = crate::alloc_count::count();
+        for _ in 0..128 {
+            emit(&mut s, h2::DATA, 0, 0x8000_0007, &payload);
+        }
+        assert_eq!(crate::alloc_count::count() - before, 0);
+        let decoded = frames(&s.out);
+        assert_eq!(decoded.len(), 128);
+        for (typ, flags, sid, body) in decoded {
+            assert_eq!((typ, flags, sid), (h2::DATA, 0, 7));
+            assert_eq!(body, payload);
         }
     }
 
