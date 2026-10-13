@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H2 wake optimization verified in production — 5c77b1e4
+
+- Code50b84b41; productionSHA880bb3be,11,971,072B (+512),build243.66s/exit0/import0.114 targeted checks pass. Data wakes8→1 in the burst regression; partial/full reads,rearm,failed-send retry and EOF preserve readiness. No new locks,threads or payload copies.
+- 8 download comparison cells plus3 reverse rechecks and1 older-baseline check all validate64MiB/warmup+7 paired samples. VMess/gRPC c1 ratios1.621 then1.669; VMess/h2 c1 ratios2.029 then1.924,with CPU-cycle reductions repeated. c8 throughput stays near baseline. VLESS/gRPC c1 first0.847,reverse1.014; against560d2d0b1.037. Keep all windows; no universal speedup or original parity (`h2-wake-assessment-v1.json`).
+- Current same-exe22-config screen passes88 cells,264 timed+88 warmups and64 idle connections/config,with identity/bytes/SHA/EOF/cleanup/resource checks. Current64MiB large-message probe passes full payload/EOF at8.04MiB held private peak and32.57ms first byte. Coverage/current report now identifies5c77; old snapshots remain.
+- Next examine the shared reader-CV broadcast and sender ownership/completion. Native wouldWriteBlock0x1000fe6b0 gates connection window; tcpSocket:didWriteDataWithTag:0x1000ff8dc notifies the stream only on tagged socket completion. See h2-ready-send-contract-2026-10-14.json. Preserve correct writable readiness before sender caps. Old UDP anomaly/ID isolation,full release,long-run/registry/original runtime parity remain open. Goal stays WORKING.
+
 ### H2 data-wake coalescing passes targeted checks — 5c77b1e4; production pending
 
 - Previous goal turn made source/measurement progress,including112 checks/current22-config coverage and the194.37→8.82MiB gRPC probe. Current turn isolates a readiness cost: a raw8-delivery burst queues8 wake datagrams. New regression fails on9a7062ac while the send-failure retry control passes (1/1,exit101); preserve that exact scope.
