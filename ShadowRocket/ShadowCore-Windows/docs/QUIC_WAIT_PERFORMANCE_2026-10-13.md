@@ -24,7 +24,13 @@ debug构建22.69秒、exit0；格式检查exit0。QUIC22、Hy18、TUIC9、DoQ14�
 
 首次并发peek回归失败已通过每socket原子门解决。一次误用`backend::xhttp3::`过滤器匹配0项，运行器返回2；正确的`xhttp3::`随后执行并通过21项。
 
-## 生产验证待办
+## 生产验证进度
+
+生产构建224.54秒、exit0；11,966,464字节，较诊断前版本增加2,560字节。SHA-256为 `93b1eddf212aa515773840bccf0630e6fce7c7c134edfb444358bf297f96909c`，导入检查exit0，无libunwind.dll依赖。
+
+八个隔离诊断格（Hy2/TUIC、上下行、1/8并发、16MiB、预热加1次计时）全部校验通过，72条批量传输QUIC记录均完整解析。TUIC八并发上传RTT仍从约434毫秒到478毫秒，没有消除膨胀，也没有本地发送阻塞。**定时精度改善不能直接写成协议提速。** 详见[诊断对照](../core/artifacts/packet-tunnel-audit-2026-10-12/quic-highres-diagnostics-comparison-v1.json)。
+
+关闭诊断后的64MiB/7次计时对照正在执行。旧版基线的首次TUIC八并发上传在第7个样本遇到本机TCP建连超时；独立对端也记录了连接本机源站超时。失败保留为`quic-highres-before-tuic-v1`，不算作新候选回退。单独复查旧版失败格及下载、64连接空闲已完成，候选结果待汇总。
 
 以已归档的 `candidate-quic-stats-v1.exe`（源码e2fc1274，SHA-256 `8966ae070828e7e0c82b4a6eeaf562d33f5f1c1ec869ad5b3352d94f914be60a`）为before。先对Hy2/TUIC上下载、1/8并发分别检查RTT、丢包与流控统计，再关闭诊断执行吞吐、CPU、内存和64连接清理对照。只保留有稳定性及资源证据支持的优化。
 

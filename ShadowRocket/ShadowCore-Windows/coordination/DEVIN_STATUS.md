@@ -2,6 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### QUIC production diagnostics complete — bb3df1a8, throughput verdict open
+
+- Productionbb3df1a8 built in224.54s,exit0;11,966,464B (11.412MiB),SHA93b1eddf212aa515773840bccf0630e6fce7c7c134edfb444358bf297f96909c. Import inspection0/no libunwind.dll. Archived `candidate-quic-highres-v1.exe` is2,560B larger than the diagnostic-before executable (`release-quic-highres-v1.json`). Code checkpointab1febb0.
+- Eight isolated production diagnostic cells (Hy2/TUIC,U/D,c1/c8,16MiB,warmup+1) all pass full bytes/digest/ACK/EOF/cleanup. All72 bulk QUIC records parse. TUIC c8 upload RTT remains elevated:434.30→477.61ms; no local send blocking or reported packet loss. Fine timers alone have not demonstrated an end-to-end speedup (`quic-highres-diagnostics-comparison-v1.json`).
+- Diagnostics-off64MiB/7-run A/B is running. The first BEFORE TUIC c8 upload failed after6 successful samples at the local proxy TCP connect; the independent sing-box peer also reported a local origin TCP connect timeout. Direct control and TUIC U/c1 completed. Preserve `quic-highres-before-tuic-v1`; no attribution to protocol encoding or the new candidate. An isolated before c8 upload recheck and before downloads/64-idle subsequently complete; after-side measurement is pending. Do not infer a uniform improvement from isolated timer latency.
+
 ### QUIC precise waits pass focused validation — bb3df1a8, production A/B pending
 
 - Sourcebb3df1a8bd338a169bc5e5f62af116af0ecac9f83d4c1763677e2690e187b5fa: debug build22.69s/exit0; targeted format check0. QUIC22/0,Hy18/0,TUIC9/0,DoQ14/0,XHTTP3 21/0,independent sing-box streams14/0,UDP6/0,timing1/0:105 passed, all exits0/source stable.36 diagnostic lines parse completely,0 malformed (`quic-highres-validation-v7.json`). Historical forensic timeout remains excluded; wrong `backend::xhttp3` filter ran0 tests and runner returned2, then corrected `xhttp3::` passed21.
