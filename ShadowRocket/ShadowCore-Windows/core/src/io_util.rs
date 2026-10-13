@@ -751,12 +751,22 @@ impl Half {
 /// that is the signal that another pass is worth making before polling.
 fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]) -> bool {
     let mut moved = false;
+    let mut fresh = 0;
 
     if !h.eof && h.leftover() < buf.len() {
         match src.read(buf) {
             Ok(0) => h.eof = true,
             Ok(n) => {
-                h.pending.extend_from_slice(&buf[..n]);
+                if h.leftover() == 0 {
+                    // `processLocalData:` submits the current block directly
+                    // when no older data is queued. Borrow the relay scratch
+                    // for this pass; only a refused suffix needs ownership.
+                    h.pending.clear();
+                    h.off = 0;
+                    fresh = n;
+                } else {
+                    h.pending.extend_from_slice(&buf[..n]);
+                }
                 moved = true;
             }
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -767,24 +777,39 @@ fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]
         }
     }
 
-    while h.leftover() > 0 {
-        match dst.write(&h.pending[h.off..]) {
+    let data = if fresh > 0 {
+        &buf[..fresh]
+    } else {
+        &h.pending[..]
+    };
+    let mut off = if fresh > 0 { 0 } else { h.off };
+    let mut failed = false;
+    while off < data.len() {
+        match dst.write(&data[off..]) {
             // Not an error: a session whose own buffer is full accepts nothing
             // rather than reporting would-block (see `TlsStream::write`).
             Ok(0) => break,
             Ok(n) => {
-                h.off += n;
+                off += n;
                 moved = true;
             }
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => {
-                h.pending.clear();
-                h.off = 0;
-                h.eof = true;
+                failed = true;
                 break;
             }
         }
+    }
+    if failed {
+        h.pending.clear();
+        h.off = 0;
+        h.eof = true;
+    } else if fresh > 0 {
+        h.pending.extend_from_slice(&buf[off..fresh]);
+        h.off = 0;
+    } else {
+        h.off = off;
     }
     if h.off == h.pending.len() {
         h.pending.clear();
@@ -1200,6 +1225,127 @@ mod tests {
     impl Stream for Source {
         fn dup(&self) -> io::Result<Box<dyn Stream>> {
             Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum WriteAction {
+        Take(usize),
+        Block,
+        Zero,
+        Interrupt,
+    }
+
+    struct CheckedSink {
+        got: Vec<u8>,
+        actions: std::collections::VecDeque<WriteAction>,
+        max_write: usize,
+        read_buffer: Option<(usize, usize)>,
+        all_borrowed: bool,
+        shutdowns: std::cell::Cell<usize>,
+    }
+
+    impl CheckedSink {
+        fn new(actions: &[WriteAction], capacity: usize) -> Self {
+            Self {
+                got: Vec::with_capacity(capacity),
+                actions: actions.iter().copied().collect(),
+                max_write: usize::MAX,
+                read_buffer: None,
+                all_borrowed: true,
+                shutdowns: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl Read for CheckedSink {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+    impl Write for CheckedSink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if let Some((start, end)) = self.read_buffer {
+                let ptr = bytes.as_ptr() as usize;
+                self.all_borrowed &= ptr >= start && ptr + bytes.len() <= end;
+            }
+            let limit = match self.actions.pop_front() {
+                Some(WriteAction::Take(n)) => n,
+                Some(WriteAction::Block) => return Err(io::ErrorKind::WouldBlock.into()),
+                Some(WriteAction::Zero) => return Ok(0),
+                Some(WriteAction::Interrupt) => return Err(io::ErrorKind::Interrupted.into()),
+                None => self.max_write,
+            };
+            let n = bytes.len().min(limit);
+            self.got.extend_from_slice(&bytes[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Stream for CheckedSink {
+        fn dup(&self) -> io::Result<Box<dyn Stream>> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        fn shutdown_write(&self) -> io::Result<()> {
+            self.shutdowns.set(self.shutdowns.get() + 1);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn relay_writable_sink_uses_read_buffer_without_queue_allocation() {
+        const CHUNKS: usize = 32;
+        let payload = vec![0x6b; RELAY_BUF];
+        let chunks = vec![payload.as_slice(); CHUNKS];
+        let mut src = Source::of(&chunks);
+        let mut dst = CheckedSink::new(&[], CHUNKS * RELAY_BUF);
+        dst.max_write = 4096; // positive short writes still need no queue
+        let mut h = Half::new();
+        let mut buf = [0u8; RELAY_BUF];
+        dst.read_buffer = Some((buf.as_ptr() as usize, buf.as_ptr() as usize + buf.len()));
+        let before = crate::alloc_count::count();
+        for _ in 0..=CHUNKS {
+            step(&mut src, &mut dst, &mut h, &mut buf);
+        }
+        let allocations = crate::alloc_count::count() - before;
+        assert_eq!(dst.got.len(), CHUNKS * RELAY_BUF);
+        assert!(dst.got.chunks_exact(RELAY_BUF).all(|b| b == payload));
+        assert!(h.ended && h.leftover() == 0);
+        assert_eq!(dst.shutdowns.get(), 1);
+        eprintln!("RELAY_COPY_PROBE bytes={} allocations={allocations} pending_capacity={} direct_buffer={}", dst.got.len(), h.pending.capacity(), dst.all_borrowed);
+        assert_eq!(
+            (allocations, h.pending.capacity(), dst.all_borrowed),
+            (0, 0, true)
+        );
+    }
+
+    #[test]
+    fn relay_partial_write_owns_only_unsent_tail_and_preserves_order() {
+        for stop in [WriteAction::Block, WriteAction::Zero] {
+            let mut src = Source::of(&[b"0123456789ABCD", b"NEXT"]);
+            let mut dst = CheckedSink::new(
+                &[
+                    WriteAction::Take(5),
+                    WriteAction::Interrupt,
+                    WriteAction::Take(2),
+                    stop,
+                ],
+                18,
+            );
+            let mut h = Half::new();
+            let mut buf = [0u8; RELAY_BUF];
+            step(&mut src, &mut dst, &mut h, &mut buf);
+            assert_eq!(dst.got, b"0123456");
+            assert_eq!(&h.pending[h.off..], b"789ABCD");
+            assert_eq!(h.pending.len(), 7, "only the unsent suffix needs ownership");
+            buf.fill(0xee); // the opposite relay direction reuses this storage
+            step(&mut src, &mut dst, &mut h, &mut buf);
+            step(&mut src, &mut dst, &mut h, &mut buf);
+            assert_eq!(dst.got, b"0123456789ABCDNEXT");
+            assert!(h.ended && h.leftover() == 0);
+            assert_eq!(dst.shutdowns.get(), 1);
         }
     }
 
