@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### TUIC buffered-UDP stall fixed; H3 receive owners retire — 7d1394f6
+
+- The independent sing-box boundary probe first stalls at60000-byte UDP replies, then a32000-byte probe hits the same peer-side `wsarecvfrom: WSAEMSGSIZE` limit. Logs `tuic-udp-stream-before-v1`/`tuic-udp-stream-after-v2` and `artifacts/tmp/sb-13276.log`/`sb-14007.log` remain; do not attribute these peer-buffer failures to a client repair. Compatibility checks use the already accepted1..16384-byte range.
+- A separate controlled real QUIC peer encodes a60000-byte TUIC response independently, then reports FIN fully ACKed while the client drives only transport. Thus all data is buffered before application parsing. Old code reproducibly returns WouldBlock (0/1,exit101,`tuic-buffered-stream-red-v2`) after reading just16KiB. New code drains currently buffered bytes, delivers the exact60000-byte response and retires both uni-stream state and receive-completion records without another packet. Initial helper compile borrow errors remain separately recorded.
+- Add receive-record retirement to existing HTTP3/XHTTP3 owner close/FIN paths too. Source7d1394f628fe96f98be3d5fcdffebdfcb6b3d33f80271b71ef082903714ce29a: debug14.64s/exit0,format check0; TUIC10/0,HTTP3 20/0,XHTTP3 21/0,DoQ17/0,Hy18/0,QUIC17/0,independent TUIC UDP1/0,sing-box streams14/0/UDP6/0,total124 pass,all exit0/source stable (`quic-retirement-validation-v3.json`).20 independent UDP exchanges leave0 receive-completion records and actual stream frames were observed. The historical forensic timeout remains excluded.
+- Next build one production executable for the combined stable batch, replacing the rejected timer experiment, and rerun the common protocol screen. Keep broader fragment-state/packet-ID routing questions tied to the original caller chain and protocol evidence; the raw TUIC backend itself keys fragments by index and uses endpoint address width, so do not silently call these native choices newly introduced Windows bugs.
+
 ### Completed DoQ receive records retire — 7f642a67, TUIC follow-up next
 
 - Three live regressions first fail on source7373775c: RFC9250,Draft DoQ,DoH3 each retain64 completion records after64 byte-checked replies (0/3,exit101). Add explicit receive-owner retirement to the existing FIN/close paths, including H3 content-length delivery that can remove the request before FIN. Active readers still retain EOF; no send-side reset or extra lock is introduced.

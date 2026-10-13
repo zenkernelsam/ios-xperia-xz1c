@@ -1276,6 +1276,7 @@ fn close_quic_stream(sock: &Arc<Xhttp3Socket>, q: &mut Quic, sid: StreamId) {
     }
     let _ = q.stream_reset(sid, CLOSE_ERR);
     let _ = q.stream_stop(sid, CLOSE_ERR);
+    q.retire_receive(sid);
 }
 
 /// Drain `st.ops` on the pump thread — ops parked on `flags & 0x100`
@@ -1698,6 +1699,9 @@ fn on_uni_readable(sock: &Arc<Xhttp3Socket>, q: &mut Quic, sid: StreamId) {
     }
     drop(st);
     // Control-stream frames — first must be SETTINGS.
+    if fin {
+        q.retire_receive(sid);
+    }
     let mut progressed = true;
     while progressed {
         progressed = false;
@@ -1767,6 +1771,7 @@ fn on_req_readable(sock: &Arc<Xhttp3Socket>, q: &mut Quic, sid: StreamId) {
     req_parse(sock, sid);
     if fin {
         on_stream_close(sock, sid);
+        q.retire_receive(sid);
     }
 }
 

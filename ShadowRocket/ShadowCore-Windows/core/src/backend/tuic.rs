@@ -552,29 +552,45 @@ impl Session {
         while i < self.uni_streams.len() {
             let id = self.uni_streams[i];
             let mut buf = [0u8; 16384];
-            match self.q.stream_read(id, &mut buf) {
-                Ok(0) => {
-                    if let Some(mut data) = self.uni_bufs.remove(&id) {
-                        self.feed_stream_command(&mut data);
+            let mut ended = false;
+            // Readiness is edge-like at this layer: a single event can make
+            // more than16KiB available. Drain those bytes before parking;
+            // another network packet is not required to finish a UDP record.
+            loop {
+                match self.q.stream_read(id, &mut buf) {
+                    Ok(0) => {
+                        if let Some(mut data) = self.uni_bufs.remove(&id) {
+                            self.feed_stream_command(&mut data);
+                        }
+                        ended = true;
+                        break;
                     }
-                    self.uni_streams.swap_remove(i);
-                }
-                Ok(n) => {
-                    let mut acc = self.uni_bufs.remove(&id).unwrap_or_default();
-                    acc.extend_from_slice(&buf[..n]);
-                    // Commands are self-delimiting — feed every complete one
-                    // eagerly; a stream may stay open across packets.
-                    self.feed_stream_command(&mut acc);
-                    if !acc.is_empty() {
-                        self.uni_bufs.insert(id, acc);
+                    Ok(n) => {
+                        let mut acc = self.uni_bufs.remove(&id).unwrap_or_default();
+                        acc.extend_from_slice(&buf[..n]);
+                        self.feed_stream_command(&mut acc);
+                        if !acc.is_empty() {
+                            self.uni_bufs.insert(id, acc);
+                        }
+                        if self.q.stream_closed(id) {
+                            self.uni_bufs.remove(&id);
+                            ended = true;
+                            break;
+                        }
                     }
-                    i += 1;
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        self.uni_bufs.remove(&id);
+                        ended = true;
+                        break;
+                    }
                 }
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => i += 1,
-                Err(_) => {
-                    self.uni_bufs.remove(&id);
-                    self.uni_streams.swap_remove(i);
-                }
+            }
+            if ended {
+                self.uni_streams.swap_remove(i);
+                self.q.retire_receive(id);
+            } else {
+                i += 1;
             }
         }
         // Juicity UDP records ride the UDP bidi stream.
@@ -1412,12 +1428,118 @@ mod tests {
         let _ = node_proc.kill();
     }
 
+    /// Exercise reliable UDP packets beyond the driver's16KiB read chunk.
+    /// End-of-session SC_QUIC_STATS also exposes retained receive records.
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn tuic_udp_stream_large_packets_with_a_sing_box_node() {
+        // Preserve the60KB peer-limit diagnostic separately: sing-box
+        // currently reports WSAEMSGSIZE on that target-side UDP reply.
+        check_tuic_udp_stream_sizes(&[1, 1200, 8192, 16384, 60000]);
+    }
+
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn tuic_udp_stream_packets_within_peer_buffer_with_a_sing_box_node() {
+        // The independent node accepts16KiB target UDP messages; both
+        //32KB and60KB replies hit its own WSAEMSGSIZE receive limit.
+        // The controlled QUIC test below retains the full60KB boundary.
+        check_tuic_udp_stream_sizes(&[1, 1200, 8192, 16000, 16384]);
+    }
+
+    fn check_tuic_udp_stream_sizes(sizes: &[usize]) {
+        use crate::backend::interop_test::sing_box_node;
+        const COUNT: usize = 20;
+        let origin = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        origin
+            .set_read_timeout(Some(crate::testscale::dur_secs(3)))
+            .unwrap();
+        let target = origin.local_addr().unwrap();
+        let origin_worker = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 65536];
+            for _ in 0..COUNT {
+                let (n, peer) = origin.recv_from(&mut buf).unwrap();
+                assert_eq!(origin.send_to(&buf[..n], peer).unwrap(), n);
+            }
+        });
+        let (port, mut node_proc) = sing_box_node(
+            r#"{"type":"tuic","tag":"in","listen":"127.0.0.1","listen_port":__PORT__,"users":[{"name":"t","uuid":"de305d54-75b4-431b-adb2-eb6b9e546014","password":"shadowcore-tuic"}],"congestion_control":"bbr","tls":{"enabled":true,"alpn":["tuic"],"certificate_path":"__CERT__","key_path":"__KEY__"}}"#,
+        );
+        let server = Server {
+            kind: "TUIC".into(),
+            host: "127.0.0.1".into(),
+            port,
+            user: "de305d54-75b4-431b-adb2-eb6b9e546014".into(),
+            password: "shadowcore-tuic".into(),
+            sni: "pkcs12-test".into(),
+            alpn: "tuic".into(),
+            udp: 1,
+            allow_insecure: true,
+            ..Default::default()
+        };
+        let backend = new(&server).unwrap();
+        let mut channel = backend
+            .dial_udp(&target.ip().to_string(), target.port(), 1, false)
+            .unwrap();
+        let mut received = vec![0u8; 65536];
+        for seq in 0..COUNT {
+            let mut expected = vec![0x5a; sizes[seq % sizes.len()]];
+            expected[0] = seq as u8;
+            channel.send(&expected).unwrap();
+            let deadline = Instant::now() + crate::testscale::dur_secs(2);
+            loop {
+                match channel.recv(&mut received) {
+                    Ok(n) => {
+                        assert_eq!(&received[..n], expected, "packet {seq}");
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "packet {seq}, {} bytes stalled",
+                            expected.len()
+                        );
+                        crate::poller::poll_one(
+                            channel.poll_socket().unwrap(),
+                            crate::poller::POLLIN,
+                            10,
+                        )
+                        .unwrap();
+                    }
+                    Err(e) => panic!("packet {seq}: {e}"),
+                }
+            }
+        }
+        // A last stream FIN must retire without requiring another UDP
+        // request. No duplicate user packet is permitted during the drain.
+        let deadline = Instant::now() + crate::testscale::dur_ms(100);
+        while Instant::now() < deadline {
+            assert_eq!(
+                channel.recv(&mut received).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            crate::poller::poll_one(channel.poll_socket().unwrap(), crate::poller::POLLIN, 10)
+                .unwrap();
+        }
+        drop(channel);
+        origin_worker.join().unwrap();
+        let _ = node_proc.kill();
+    }
+
     /// A minimal in-process TUIC v5 peer: real QUIC handshake (ALPN
     /// "tuic"), drains the authenticate uni stream (the transport ACK is
     /// what `Session::connect` waits on), accepts the CONNECT bidi
     /// stream, then reports the first peer-observed `ReadError::Reset`
     /// on it.
     fn tuic_reset_peer(sock: std::net::UdpSocket, report: std::sync::mpsc::Sender<u64>) {
+        tuic_test_peer(sock, Some(report), None);
+    }
+
+    fn tuic_test_peer(
+        sock: std::net::UdpSocket,
+        report: Option<std::sync::mpsc::Sender<u64>>,
+        udp_reply_acked: Option<std::sync::mpsc::Sender<StreamId>>,
+    ) {
         use bytes::BytesMut;
         use quinn_proto as qp;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -1445,6 +1567,8 @@ mod tests {
         let local = sock.local_addr().unwrap().ip();
         let mut conn: Option<(qp::ConnectionHandle, qp::Connection)> = None;
         let mut bi_seen: Vec<StreamId> = Vec::new();
+        let mut uni_seen: HashMap<StreamId, Vec<u8>> = HashMap::new();
+        let mut reply_sid = None;
         let mut rx = vec![0u8; 65536];
         let mut out = Vec::with_capacity(16384);
         let mut tx = Vec::with_capacity(16384);
@@ -1496,11 +1620,52 @@ mod tests {
                 // Authenticate/heartbeat uni streams — drain so the
                 // client's FIN gets ACKed (Session::connect waits on it).
                 while let Some(id) = c.streams().accept(quinn_proto::Dir::Uni) {
-                    let mut st = c.recv_stream(id);
-                    let rd = st.read(true);
-                    if let Ok(mut chunks) = rd {
-                        while let Ok(Some(_)) = chunks.next(usize::MAX) {}
-                        let _ = chunks.finalize();
+                    uni_seen.entry(id).or_default();
+                }
+                let ids: Vec<_> = uni_seen.keys().copied().collect();
+                for id in ids {
+                    let mut finished = false;
+                    {
+                        let mut st = c.recv_stream(id);
+                        let rd = st.read(true);
+                        if let Ok(mut chunks) = rd {
+                            loop {
+                                match chunks.next(usize::MAX) {
+                                    Ok(Some(chunk)) => uni_seen
+                                        .get_mut(&id)
+                                        .unwrap()
+                                        .extend_from_slice(&chunk.bytes),
+                                    Ok(None) => {
+                                        finished = true;
+                                        break;
+                                    }
+                                    Err(qp::ReadError::Blocked) => break,
+                                    Err(_) => {
+                                        finished = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            let _ = chunks.finalize();
+                        }
+                    }
+                    if finished {
+                        let msg = uni_seen.remove(&id).unwrap();
+                        if udp_reply_acked.is_some()
+                            && reply_sid.is_none()
+                            && msg.starts_with(&[5, 2])
+                        {
+                            // Independently encode one unfragmented TUIC v5
+                            // response on a remote uni stream, then FIN it.
+                            let mut packet = vec![5, 2, msg[2], msg[3], 0, 0, 1, 0];
+                            packet.extend_from_slice(&60000u16.to_be_bytes());
+                            packet.extend_from_slice(&[1, 127, 0, 0, 1, 0, 9]);
+                            packet.resize(60017, 0x5a);
+                            let sid = c.streams().open(quinn_proto::Dir::Uni).unwrap();
+                            assert_eq!(c.send_stream(sid).write(&packet).unwrap(), packet.len());
+                            c.send_stream(sid).finish().unwrap();
+                            reply_sid = Some(sid);
+                        }
                     }
                 }
                 while let Some(id) = c.streams().accept(quinn_proto::Dir::Bi) {
@@ -1527,11 +1692,20 @@ mod tests {
                         err
                     };
                     if let Some(qp::ReadError::Reset(code)) = err {
-                        let _ = report.send(code.into_inner());
+                        if let Some(report) = report.as_ref() {
+                            let _ = report.send(code.into_inner());
+                        }
                         return;
                     }
                 }
-                while c.poll().is_some() {}
+                while let Some(event) = c.poll() {
+                    if let qp::Event::Stream(qp::StreamEvent::Finished { id }) = event {
+                        if Some(id) == reply_sid {
+                            udp_reply_acked.as_ref().unwrap().send(id).unwrap();
+                            return;
+                        }
+                    }
+                }
                 if c.is_drained() {
                     break;
                 }
@@ -1543,6 +1717,72 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn buffered_udp_stream_drains_and_retires_without_another_packet() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let (report, acked) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || tuic_test_peer(socket, None, Some(report)));
+        let server = Server {
+            host: "127.0.0.1".into(),
+            port,
+            ..Default::default()
+        };
+        let cfg = Arc::new(Cfg {
+            version: 5,
+            host: server.host.clone(),
+            port,
+            dial: server.dial_addr(),
+            sni: "pkcs12-test".into(),
+            insecure: true,
+            pin: None,
+            alpn: "tuic".into(),
+            alpns: vec![b"tuic".to_vec()],
+            user: "de305d54-75b4-431b-adb2-eb6b9e546014".into(),
+            password: "shadowcore-tuic".into(),
+            keepalive: 30,
+            udp_mode: 1,
+            proto: String::new(),
+            name: "tuic",
+        });
+        let mut session = Session::connect(&cfg).unwrap();
+        session.udp = Some(PacketCodec::new(5, 7, ("127.0.0.1".into(), 9)));
+        let mut channel = TuicUdp {
+            sess: Arc::new(Mutex::new(session)),
+        };
+        channel.send(b"request").unwrap();
+        // Drive only the transport until the peer sees every response byte
+        // and its FIN acknowledged. The full60KB now waits in QUIC; no
+        // later network packet may be needed to drain the application data.
+        let deadline = Instant::now() + crate::testscale::dur_secs(3);
+        loop {
+            channel
+                .sess
+                .lock()
+                .unwrap()
+                .q
+                .poll_wait(Duration::from_millis(10))
+                .unwrap();
+            if acked.try_recv().is_ok() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "response was not fully acknowledged"
+            );
+        }
+        let mut payload = vec![0u8; 60000];
+        assert_eq!(channel.recv(&mut payload).unwrap(), payload.len());
+        assert!(payload.iter().all(|&b| b == 0x5a));
+        {
+            let s = channel.sess.lock().unwrap();
+            assert!(s.uni_streams.is_empty() && s.uni_bufs.is_empty());
+            assert_eq!(s.q.retained_receive_records(), 0);
+        }
+        drop(channel);
+        peer.join().unwrap();
     }
 
     /// `closeSocket:` on a TUIC channel: the peer observes a real

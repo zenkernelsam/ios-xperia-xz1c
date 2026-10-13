@@ -1322,6 +1322,7 @@ fn close_stream(sess: &Arc<Session>, q: &mut Quic, id: u32) {
     if let Some(sid) = sid {
         let _ = q.stream_reset(sid, 0);
         let _ = q.stream_stop(sid, 0);
+        q.retire_receive(sid);
         if let Some(m) = sess.members.lock().unwrap().get(&id).cloned() {
             m.eof();
         }
@@ -1503,6 +1504,7 @@ fn on_req_readable(sess: &Arc<Session>, q: &mut Quic, sid: StreamId) {
     req_parse(sess, sid);
     if fin {
         on_stream_close(sess, sid);
+        q.retire_receive(sid);
     }
 }
 
@@ -1764,6 +1766,9 @@ fn on_uni_readable(sess: &Arc<Session>, q: &mut Quic, sid: StreamId) {
     drop(st);
     // Control-stream frames — first must be SETTINGS; GOAWAY marks the
     // conn draining (`shutdown` callback is log-only).
+    if fin {
+        q.retire_receive(sid);
+    }
     let mut progressed = true;
     while progressed {
         progressed = false;

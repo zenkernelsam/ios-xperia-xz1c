@@ -6,6 +6,8 @@
 
 QUIC续修已完成Hy1/Hy2/TUIC的补充生产检查；高精度等待实验因缺乏端到端收益、增加句柄成本而撤回，保留socket等待生命周期及诊断日志修正。详见[QUIC等待与性能记录](QUIC_WAIT_PERFORMANCE_2026-10-13.md)。DoQ/RFC9250、Draft DoQ及DoH3已补请求结束时的记录回收：500次真实DoQ请求后的历史结束标记从500条降到0条，保留活跃读者的EOF；这是内部记录回收验证，尚非整个进程RAM或吞吐收益。见[回收对照](../core/artifacts/packet-tunnel-audit-2026-10-12/doq-retirement-results-v1.json)，TUIC UDP等后续仍在推进。
 
+TUIC UDP流模式现已修复另一处停顿：完整60KB响应已在QUIC缓存中时，旧实现只读16KB便等候新的网络事件；受控真实QUIC回归先失败，改为读尽现有缓存后通过，结束时同时释放流及历史标记。HTTP3/XHTTP3的既有关闭路径也加入标记回收。本批124项定向验证通过，独立sing-box的20个1..16KB UDP包也通过并留下0条历史标记。该对端对32KB/60KB源站UDP回包报接收缓冲不足，失败保留；60KB客户端能力由单独可控QUIC对端验证，不能混称独立对端全范围通过。见[本批验证](../core/artifacts/packet-tunnel-audit-2026-10-12/quic-retirement-validation-v3.json)。
+
 ## 本次修补
 
 - AnyTLS：空成功SYNACK不再断流；跳过未使用的入站填充，512KiB填充回归为零消息缓冲分配。
