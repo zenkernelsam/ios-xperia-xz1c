@@ -2,6 +2,11 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Combined QUIC retirement production build ready — 7d1394f6
+
+- Production build231.10s/exit0,source unchanged;11,961,856B (11.408MiB),SHA0bccebd8b80db6b60d38a76b41ea090f406a6edb69e77e41aef836b608533438. Import inspection0/no libunwind.dll. `release-quic-retirement-v1.json` and `candidate-quic-retirement-v1.exe` bind the build to source7d1394f6/code37ca5fd4. The normal release/shadowcore.exe now contains this stable batch, replacing the rejected high-resolution-wait experiment.
+- One same-binary22-configuration screen is running (`protocol-core-retirement-screen-v1`):16MiB,U/D,c1/c8,warmup+3,64 live idle connections each. No full-suite or PacketTunnel parity claim. Preserve historical b4e78efa22/22 results under their original identity; publish the new screen only after its final source/integrity checks.
+
 ### TUIC buffered-UDP stall fixed; H3 receive owners retire — 7d1394f6
 
 - The independent sing-box boundary probe first stalls at60000-byte UDP replies, then a32000-byte probe hits the same peer-side `wsarecvfrom: WSAEMSGSIZE` limit. Logs `tuic-udp-stream-before-v1`/`tuic-udp-stream-after-v2` and `artifacts/tmp/sb-13276.log`/`sb-14007.log` remain; do not attribute these peer-buffer failures to a client repair. Compatibility checks use the already accepted1..16384-byte range.

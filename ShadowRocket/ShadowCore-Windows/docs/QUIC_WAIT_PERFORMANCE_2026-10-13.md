@@ -4,6 +4,8 @@
 
 撤回后的源码 `7599ef5c008bab1a27b5c17487730046481873a3a534e9c64ba7ee8588d94543` 已通过99项定向验证，生产构建待下一批合并验证。以下 `bb3df1a8` 的105项验证、1毫秒定时结果及生产数据属于被拒绝的实验版本，不是当前默认行为。
 
+后续接收记录回收与TUIC缓存排空修补已合并到 `7d1394f6`：生产构建及依赖检查成功，11,961,856字节，SHA-256 `0bccebd8b80db6b60d38a76b41ea090f406a6edb69e77e41aef836b608533438`，现已替换默认release程序。新批次验证与各协议复测见[协议核心修补记录](PROTOCOL_CORE_FIXES_2026-10-13.md)。
+
 ## 原版契约与本机问题
 
 PacketTunnel 的 Hysteria `updateFlushTimer`（0x1001a1810）和 TUIC 同名函数（0x100099d44）读取实际ngtcp2到期时间；短延迟使用零leeway，到期立即驱动。Windows `poll_one` 实际调用select；原先仅测WSAPoll不足以证明这条调用路径。
