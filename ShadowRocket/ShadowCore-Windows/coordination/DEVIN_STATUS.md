@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H2 fixed-batch candidate rejected after performance recheck — ff37e0e0 frame-only isolation
+
+- Combined1fd06f0d production built successfully (206.52s,11,952,128B,SHAcd32189f…), and all three64MiB/7-run H2-family profiles passed integrity. It did not improve throughput consistently; several download cells regressed. `h2-egress-comparison-v1.json` preserves all samples and resource values.
+- Paired recheck with a direct control confirms a material concern: old VMess-h2 D/c1 95.80MiB/s vs candidate76.08; D/c8 58.48 vs46.20. Candidate direct D/c1 was faster(581.49 vs445.82), so the slowdown cannot simply be attributed to the whole host. The combined candidate is rejected (`h2-egress-rejection-v1.json`).
+- Restore the original pump batching, retaining the separately testable direct frame encoder and terminal-I/O fixture correction. Remove the abandoned EgressBatch implementation and its implementation-specific performance regression; its source commits and all logs remain preserved. No existing functional tests were removed.
+- Sourceff37e0e08fd4e93f4861f9aedb85174f41e97301c19ca08ad0fa09d835a9eea2: debug build exit0,32.52s; h2 3/0,H2mux30/0 and14 real sing-box stream cases,all exit0/source stable. The frame-only variant's production A/B is pending; do not promote the rejected combined binary or claim a speedup.
+
 ### H2 frame emission removes its temporary buffer — 1fd06f0d
 
 - Completed remaining64MiB/7-run default baselines against the archived b4e78efa executable: VMess gRPC and VLESS gRPC both pass all four cells and64-connection cleanup (`h2-egress-before-grpc-v1`,exit0). Together with `h2-driver-vmess-h2-default-v1`, all three H2-family baselines are now available. The failed forced-poll attempt remains excluded from default comparisons.

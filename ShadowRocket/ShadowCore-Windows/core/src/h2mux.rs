@@ -697,41 +697,12 @@ fn die(core: &Core, st: &mut St, reason: &str, clean: bool) {
     core.cv.notify_all();
 }
 
-/// One owned wire batch. A partial write advances a cursor; it never moves
-/// the unsent suffix. Swapping the next batch also hands the empty allocation
-/// back to the producer, avoiding a copy while the session mutex is held.
-#[derive(Default)]
-struct EgressBatch {
-    bytes: Vec<u8>,
-    sent: usize,
-}
-
-impl EgressBatch {
-    fn is_empty(&self) -> bool {
-        self.sent == self.bytes.len()
-    }
-
-    fn take_next(&mut self, pending: &mut Vec<u8>) {
-        if self.is_empty() && !pending.is_empty() {
-            self.bytes.clear();
-            self.sent = 0;
-            std::mem::swap(&mut self.bytes, pending);
-        }
-    }
-
-    fn write_once(&mut self, io: &mut (impl Write + ?Sized)) -> io::Result<usize> {
-        let n = io.write(&self.bytes[self.sent..])?;
-        self.sent += n;
-        Ok(n)
-    }
-}
-
 /// The session thread — `tcpSocket:didReadData:withTag:` plus the write
 /// queue's drain. The transport runs nonblocking so a shared-state TLS
 /// session never starves member writes; poll() waits on the descriptor,
 /// the writer kick pipe, and the 30s ping deadline.
 fn pump(mut io: Box<dyn Stream>, kick_rd: UdpSocket, core: Arc<Core>) {
-    let mut inflight = EgressBatch::default();
+    let mut inflight: Vec<u8> = Vec::new();
     let mut next_ping = Instant::now() + PING_EVERY;
     let mut tmp = [0u8; 16 * 1024];
     loop {
@@ -740,20 +711,25 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: UdpSocket, core: Arc<Core>) {
             if st.owner_gone {
                 return;
             }
-            inflight.take_next(&mut st.out);
+            if !st.out.is_empty() {
+                inflight.extend(st.out.drain(..));
+            }
             if st.dead.is_some() && inflight.is_empty() {
                 core.cv.notify_all();
                 return;
             }
         }
         if !inflight.is_empty() {
-            match inflight.write_once(&mut *io) {
+            match io.write(&inflight) {
                 Ok(0) => {
                     let mut st = core.st.lock().unwrap();
                     die(&core, &mut st, "h2 session write", false);
                     return;
                 }
-                Ok(_) => continue,
+                Ok(n) => {
+                    inflight.drain(..n);
+                    continue;
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     let io_sock = io.poll_socket().unwrap_or(crate::poller::INVALID_SOCKET);
@@ -1287,75 +1263,6 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::mpsc;
     use std::thread;
-
-    #[test]
-    fn egress_batch_keeps_short_write_storage_and_order() {
-        struct ShortWriter {
-            wire: Vec<u8>,
-            expected_ptr: usize,
-            blocked: bool,
-        }
-        impl Write for ShortWriter {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                assert_eq!(
-                    buf.as_ptr() as usize,
-                    self.expected_ptr,
-                    "a partial write moved or recopied the unsent suffix"
-                );
-                if self.blocked {
-                    return Err(io::ErrorKind::WouldBlock.into());
-                }
-                let n = buf.len().min(17);
-                self.wire.extend_from_slice(&buf[..n]);
-                self.expected_ptr += n;
-                Ok(n)
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let first: Vec<u8> = (0..4096).map(|n| (n * 29) as u8).collect();
-        let mut pending = first.clone();
-        let first_ptr = pending.as_ptr() as usize;
-        let mut batch = EgressBatch::default();
-        batch.take_next(&mut pending);
-        assert!(pending.is_empty());
-        let mut sink = ShortWriter {
-            wire: Vec::new(),
-            expected_ptr: first_ptr,
-            blocked: false,
-        };
-        assert_eq!(batch.write_once(&mut sink).unwrap(), 17);
-        pending.extend_from_slice(b"next-batch");
-        let second_ptr = pending.as_ptr() as usize;
-        batch.take_next(&mut pending);
-        assert_eq!(
-            pending, b"next-batch",
-            "new bytes must wait behind the old batch"
-        );
-        sink.blocked = true;
-        assert_eq!(
-            batch.write_once(&mut sink).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-        sink.blocked = false;
-        while !batch.is_empty() {
-            batch.write_once(&mut sink).unwrap();
-        }
-        assert_eq!(sink.wire, first);
-        batch.take_next(&mut pending);
-        assert_eq!(
-            pending.as_ptr() as usize,
-            first_ptr,
-            "producer should reuse the emptied allocation"
-        );
-        assert!(pending.is_empty());
-        sink.expected_ptr = second_ptr;
-        while !batch.is_empty() {
-            batch.write_once(&mut sink).unwrap();
-        }
-        assert_eq!(&sink.wire[first.len()..], b"next-batch");
-    }
 
     /// A `St` with no transport behind it — the state machine tests drive
     /// `member_write_locked`/`handle_frame` directly.
