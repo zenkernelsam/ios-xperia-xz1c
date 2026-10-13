@@ -28,7 +28,9 @@
 //!   v0 always uses the bidi stream.
 //! - `backendReadData` (UDP) — v5: `[05][02]` head, assoc `@2`, frag fields
 //!   `@6/@7`, len `@8`, addr `@10` (`0xFF` on later fragments); requires
-//!   `total == hdr + len` and reassembles fragments keyed by frag_id. v4:
+//!   `total == hdr + len` and reassembles fragments keyed by frag_id. Length
+//!   errors release fragments; complete assembly requires every nonempty
+//!   member and releases the table on either success or rejection. v4:
 //!   len `@6:8`, atype `@8`, header 15/27/`12 + domlen`, `hdr + len <= total`.
 //!   v0: `parseJuicityDatagram` — `[addr][len:2BE][data]` byte-wise records.
 //! - `notifyDidReceiveDatagram:native:` — inbound packets arrive as QUIC
@@ -243,6 +245,10 @@ impl PacketCodec {
             11
         };
         if d.len() != hdr + len {
+            // `backendReadData:state:` drops its payload dictionary on a
+            // length error; stale members must not survive into another
+            // assembly. Release their storage and the table allocation.
+            self.frags = HashMap::new();
             return;
         }
         let payload = &d[hdr..];
@@ -250,13 +256,28 @@ impl PacketCodec {
             self.inbound.push_back(payload.to_vec());
             return;
         }
+        if self.frags.is_empty() {
+            // Native dictionaryWithCapacity uses the declared member count.
+            self.frags.reserve(frag_total as usize);
+        }
         self.frags.insert(frag_id, payload.to_vec());
         if self.frags.len() == frag_total as usize {
-            let mut out = Vec::new();
+            let fragments = std::mem::take(&mut self.frags);
+            // Cardinality alone does not prove that all required indices
+            // exist. Validate before copying so an invalid set never emits
+            // a partial UDP message; every path releases its owned members.
+            let Some(total) = (0..frag_total).try_fold(0usize, |n, index| {
+                let member = fragments.get(&index)?;
+                (!member.is_empty()).then_some(n + member.len())
+            }) else {
+                return;
+            };
+            // Native dataWithCapacity(messageLength) avoids repeated output
+            // growth. Sum the live members so replacement duplicates do not
+            // inflate this reservation.
+            let mut out = Vec::with_capacity(total);
             for i in 0..frag_total {
-                if let Some(p) = self.frags.remove(&i) {
-                    out.extend_from_slice(&p);
-                }
+                out.extend_from_slice(&fragments[&i]);
             }
             self.inbound.push_back(out);
         }
@@ -1194,6 +1215,126 @@ mod tests {
         assert_eq!(c.inbound.pop_front().unwrap(), b"hello");
     }
 
+    /// Independent wire fixture: association7, packet0x1234, IPv4 target.
+    /// Do not use the production packet builder to validate its receive side.
+    fn v5_inbound_fragment(total: u8, index: u8, payload: &[u8]) -> Vec<u8> {
+        let mut wire = vec![5, 2, 0, 7, 0x12, 0x34, total, index];
+        wire.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        if index == 0 || total == 1 {
+            wire.extend_from_slice(&[1, 127, 0, 0, 1, 0, 80]);
+        } else {
+            wire.push(0xff);
+        }
+        wire.extend_from_slice(payload);
+        wire
+    }
+
+    #[test]
+    fn v5_fragment_length_error_retires_pending_payloads() {
+        let mut c = codec(5);
+        c.feed(&v5_inbound_fragment(2, 0, b"old"));
+        assert_eq!(c.frags.len(), 1);
+
+        // The session routes by association before reaching this backend.
+        let mut unrelated = v5_inbound_fragment(2, 1, b"tail");
+        unrelated[3] = 8;
+        unrelated.pop();
+        c.feed(&unrelated);
+        assert_eq!(
+            c.frags.len(),
+            1,
+            "another association cannot clear this one"
+        );
+
+        let mut malformed = v5_inbound_fragment(2, 1, b"tail");
+        malformed.pop(); // still a complete header, but not the declared body
+        c.feed(&malformed);
+        assert!(c.inbound.is_empty());
+        assert_eq!((c.frags.len(), c.frags.capacity()), (0, 0));
+
+        c.feed(&v5_inbound_fragment(2, 0, b"new"));
+        c.feed(&v5_inbound_fragment(2, 1, b"tail"));
+        assert_eq!(c.inbound.pop_front().unwrap(), b"newtail");
+        assert!(c.inbound.is_empty());
+    }
+
+    #[test]
+    fn v5_fragment_missing_index_discards_partial_message() {
+        let mut c = codec(5);
+        c.feed(&v5_inbound_fragment(2, 0, b"left"));
+        c.feed(&v5_inbound_fragment(2, 2, b"wrong-index"));
+        // Two stored entries do not imply that indices0 and1 are present.
+        assert!(
+            c.inbound.is_empty(),
+            "must not deliver a partial UDP message"
+        );
+        assert_eq!((c.frags.len(), c.frags.capacity()), (0, 0));
+
+        c.feed(&v5_inbound_fragment(2, 1, b"right"));
+        c.feed(&v5_inbound_fragment(2, 0, b"fresh"));
+        assert_eq!(c.inbound.pop_front().unwrap(), b"freshright");
+        assert!(c.inbound.is_empty());
+    }
+
+    #[test]
+    fn v5_fragment_empty_member_discards_partial_message() {
+        let mut c = codec(5);
+        // The first header is17B, so this reaches native assembly rather
+        // than the earlier <12B short-command drop.
+        c.feed(&v5_inbound_fragment(2, 0, b""));
+        c.feed(&v5_inbound_fragment(2, 1, b"tail"));
+        assert!(c.inbound.is_empty(), "an empty member invalidates assembly");
+        assert_eq!((c.frags.len(), c.frags.capacity()), (0, 0));
+    }
+
+    #[test]
+    fn v5_fragment_reordered_duplicates_complete_once_and_release_storage() {
+        let mut c = codec(5);
+        for wire in [
+            v5_inbound_fragment(3, 2, b"C"),
+            v5_inbound_fragment(3, 0, b"A"),
+            v5_inbound_fragment(3, 0, b"X"),
+        ] {
+            c.feed(&wire);
+            assert!(c.inbound.is_empty());
+        }
+        c.feed(&v5_inbound_fragment(3, 1, b"B"));
+        assert_eq!(c.inbound.pop_front().unwrap(), b"XBC");
+        assert!(c.inbound.is_empty());
+        assert_eq!((c.frags.len(), c.frags.capacity()), (0, 0));
+    }
+
+    #[test]
+    fn v5_fragment_assembly_allocates_once_and_retires_table() {
+        const PACKETS: usize = 32;
+        const FRAGMENTS: u8 = 8;
+        let wires: Vec<_> = (0..FRAGMENTS)
+            .map(|index| v5_inbound_fragment(FRAGMENTS, index, &vec![index; 1024]))
+            .collect();
+        let expected: Vec<_> = (0..FRAGMENTS)
+            .flat_map(|index| std::iter::repeat_n(index, 1024))
+            .collect();
+        let mut c = codec(5);
+        c.inbound.reserve(1); // isolate fragment/assembly ownership
+        let before = crate::alloc_count::count();
+        let mut retained_capacity = 0;
+        for _ in 0..PACKETS {
+            for wire in &wires {
+                c.feed(wire);
+            }
+            assert_eq!(c.inbound.pop_front().unwrap(), expected);
+            assert!(c.inbound.is_empty());
+            retained_capacity = retained_capacity.max(c.frags.capacity());
+        }
+        let allocations = crate::alloc_count::count() - before;
+        eprintln!("TUIC_FRAGMENT_PROBE packets={PACKETS} bytes_per_packet={} allocations={allocations} retained_table_capacity={retained_capacity}", expected.len());
+        // One table, one owned Vec per fragment, and one assembled output.
+        assert_eq!(
+            (allocations, retained_capacity),
+            (PACKETS * (usize::from(FRAGMENTS) + 2), 0)
+        );
+    }
+
     #[test]
     fn v5_build_fragments_match_parser() {
         let mut c = codec(5);
@@ -1435,7 +1576,7 @@ mod tests {
     fn tuic_udp_stream_large_packets_with_a_sing_box_node() {
         // Preserve the60KB peer-limit diagnostic separately: sing-box
         // currently reports WSAEMSGSIZE on that target-side UDP reply.
-        check_tuic_udp_stream_sizes(&[1, 1200, 8192, 16384, 60000]);
+        check_tuic_udp_sizes(1, &[1, 1200, 8192, 16384, 60000]);
     }
 
     #[test]
@@ -1444,10 +1585,18 @@ mod tests {
         // The independent node accepts16KiB target UDP messages; both
         //32KB and60KB replies hit its own WSAEMSGSIZE receive limit.
         // The controlled QUIC test below retains the full60KB boundary.
-        check_tuic_udp_stream_sizes(&[1, 1200, 8192, 16000, 16384]);
+        check_tuic_udp_sizes(1, &[1, 1200, 8192, 16000, 16384]);
     }
 
-    fn check_tuic_udp_stream_sizes(sizes: &[usize]) {
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn tuic_udp_datagram_fragments_with_a_sing_box_node() {
+        // These larger replies require reassembly over the native QUIC
+        // DATAGRAM path, independently of the reliable uni-stream parser.
+        check_tuic_udp_sizes(2, &[1, 1200, 8192, 16000, 16384]);
+    }
+
+    fn check_tuic_udp_sizes(udp_mode: u8, sizes: &[usize]) {
         use crate::backend::interop_test::sing_box_node;
         const COUNT: usize = 20;
         let origin = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1473,7 +1622,7 @@ mod tests {
             password: "shadowcore-tuic".into(),
             sni: "pkcs12-test".into(),
             alpn: "tuic".into(),
-            udp: 1,
+            udp: udp_mode,
             allow_insecure: true,
             ..Default::default()
         };

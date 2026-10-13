@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### TUIC fragment rejection and storage retirement validated — 5b3e09c6; production pending
+
+- Native backend0x1000c32d8 releases payloads on length mismatch and rejects a completed set with missing/empty members. The native dispatcher0x100098938 routes by association; packet-ID isolation remains a separate issue. Five independently encoded regressions first fail on source33f02738 (0/5,exit101), including partial UDP delivery and retained fragment allocations. All failure logs remain.
+- The scoped repair releases the table on malformed length and on every complete assembly attempt, requires all nonempty indices before copying, reserves the declared table size, and reserves output from actual live payload lengths. Duplicate replacement does not inflate the reservation. No new lock/thread/dependency.32 eight-fragment8KiB messages: allocation calls387→320; retained table capacity14→0 (`tuic-fragments-validation-v1.json`).
+- Source5b3e09c664fa829ca7a718dc49f12438dcd2f526f127a435c09678b83f5aff6b: debug53.92s/exit0. TUIC15/0,independent native DATAGRAM1/0 and reliable UDP stream1/0 (20 byte-checked exchanges each,1..16384B),sing-box streams14/0 and UDP6/0:37 passed,all exits0/source stable. Reordered/duplicate/malformed cases are codec regressions, not an impaired-network claim.
+- Production build and paired UDP resource/performance measurements are next. The latest completed22-config production matrix still belongs to13ce01bc/SHAcb4ceb9e; do not reassign it to this source. Full release, packet-ID/loss stress and original-runtime parity remain unverified. Goal stays WORKING.
+
 ### Relay copy reduction retained; current production22/22 — 13ce01bc
 
 - Previous goal turn made source/test progress; final paired comparisons now complete. Production source13ce01bc/SHAcb4ceb9e,11,962,368B,build399.29s/exit0/import0. No new locks/threads; fully writable1MiB fixture extra staging allocations1→0 and retained capacity32768→0.209 focused checks pass. Code checkpoint9eee2d75; initial failures remain preserved.
