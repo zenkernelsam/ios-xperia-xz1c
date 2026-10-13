@@ -1,0 +1,8 @@
+爱国者P2000 开卡恢复指南：
+
+1. 先试试Erase All
+2. 然后，进入EP模式，选择0. Reference Original Bad，点击初始化Initilization，注意**，init后Pretes会回到3.模式，这个模式会进入RDT，但是SSD很坏的话无法进入，所以要再此选择1. Dont Reference RDT好像是，然后save，之后run，应该就成功了。
+
+
+总之是，一开始选择Pretest 0，init后变成了3，然后再手动切换到0，save，run试试。
+如果不行，就一开始选择Pretest 0, init后变成了3，然后再手动切换到1（Dont Reference Original Bad），save，run，应该可以跳过RDT模式，保持在ROM模式处理。
