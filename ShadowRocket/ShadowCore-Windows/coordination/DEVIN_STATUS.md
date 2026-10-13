@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### gRPC incremental delivery and length safety repaired — 17219dcf
+
+- Native parseGrpc0x1001bbccc emits payload prefixes, accepts repeated protobuf field1 hunks and skips empty outer messages. Five new regressions first fail on9a91cf4a (0/5,exit101):64MiB-message prefix is withheld/outside budget,second hunk is lost,empty frame is rejected,u64 payload length panics,and valid data before a bad suffix is not charged to budget. Failed logs remain.
+- GrpcParser now retains scalar state only and feeds available bytes straight to the existing delivery queue. It checks field length against remaining envelope bytes without overflow-prone addition. Repeated/empty fields work; valid prefix delivery is accounted/woken before a later error. A declared64MiB message exposes16KiB immediately,keeps slot.inbuf capacity0,and pauses at2MiB+16KiB backlog. The earlier wait-until-complete assertion is replaced by the native prefix contract; malformed-length rejection can be earlier than the native parser.
+- Source17219dcf17b6be336d3d874ed6602551c1b52c6ec481be39c357ed150c7e833d: debug39.33s/exit0; H2mux38/0,VMess22/0,HTTP2 9/0,TUIC20/0,three explicit TUIC UDP cases,independent streams14/0 andUDP6/0,total112 passed,all exits0/source stable (`grpc-streaming-validation-v1.json`). This includes the preceding reliable-UDP pending-owner repair; don't add prior43 as separate unique current passes.
+- Build one production executable for the combined batch,then measure large-message memory and common protocol coverage. Last production560d2d0b and complete22-config TCP screen13ce01bc remain historical identities. UDP31B anomaly,packet-ID isolation,H2 send admission and original runtime parity remain open. Goal stays WORKING.
+
 ### Reliable UDP backpressure owner repaired — fb683f7c; combined production pending
 
 - Previous goal turn made code/measurement progress; this turn reproduced two more failures on311e2c4d (0/2,exit101): a64B-credit real QUIC peer causes send to expose WouldBlock after a partial packet, and dropping the channel never reports the required stream reset. The peer gate prevents credit racing the admission check and its RAII stop/join ends even failed fixtures.

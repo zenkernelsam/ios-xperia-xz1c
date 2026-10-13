@@ -287,52 +287,93 @@ fn pad_record(payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `parseGrpc:` — incremental `[flag][mlen:4BE][0x0A][varint][payload]`
-/// deparser over the stream's reassembly buffer. Returns `Ok(())` after
-/// draining every complete message's payload into `out`; `Err` carries the
-/// binary's exact close reason.
-fn grpc_drain(inbuf: &mut Vec<u8>, out: &mut VecDeque<u8>) -> Result<(), &'static str> {
-    loop {
-        if inbuf.len() < 5 {
-            return Ok(());
-        }
-        if inbuf[0] != 0 {
-            return Err("grpc invalid compression identifier");
-        }
-        let mlen = u32::from_be_bytes([inbuf[1], inbuf[2], inbuf[3], inbuf[4]]) as usize;
-        if inbuf.len() < 5 + mlen {
-            return Ok(());
-        }
-        let msg = &inbuf[5..5 + mlen];
-        if msg.is_empty() || msg[0] != 0x0a {
-            return Err("grpc invalid field string type");
-        }
-        // `binary.ReadUvarint` — up to 10 bytes, overflow on the 10th's
-        // high bits; a varint that runs off the message is a length error.
-        let mut plen: u64 = 0;
-        let mut vlen = 0usize;
-        let mut terminated = false;
-        for (i, &b) in msg.iter().enumerate().skip(1) {
-            let n = i - 1; // index within the varint
-            if n == 9 && b > 1 {
-                return Err("grpc binary.ReadUvarint: varint overflows a 64-bit integer");
+/// `parseGrpc:bytes:length:`0x1001bbccc carries counters across network
+/// reads, delivers each available payload prefix, then accepts another
+/// field1 hunk in the same message. No complete-message buffer is needed.
+#[derive(Default)]
+struct GrpcParser {
+    // 0: flag, 1..4: outer length, 5: field tag, 6: varint, 7: payload.
+    state: u8,
+    message_left: u32,
+    field_left: u64,
+    varint_bytes: u8,
+}
+
+impl GrpcParser {
+    fn feed(&mut self, mut data: &[u8], out: &mut VecDeque<u8>) -> Result<(), &'static str> {
+        while !data.is_empty() {
+            if self.state == 7 {
+                // field_left was checked against the remaining u32 envelope
+                // before entering this state, including on32-bit targets.
+                let n = data.len().min(self.field_left as usize);
+                out.extend(data[..n].iter().copied());
+                data = &data[n..];
+                self.message_left -= n as u32;
+                self.field_left -= n as u64;
+                if self.field_left == 0 {
+                    self.state = if self.message_left == 0 { 0 } else { 5 };
+                }
+                continue;
             }
-            plen |= ((b & 0x7f) as u64) << (7 * n);
-            vlen = i;
-            if b & 0x80 == 0 {
-                terminated = true;
-                break;
+            let byte = data[0];
+            data = &data[1..];
+            match self.state {
+                0 => {
+                    if byte != 0 {
+                        return Err("grpc invalid compression identifier");
+                    }
+                    self.message_left = 0;
+                    self.state = 1;
+                }
+                1..=4 => {
+                    self.message_left = (self.message_left << 8) | u32::from(byte);
+                    self.state = if self.state == 4 && self.message_left == 0 {
+                        0 // native accepts empty outer messages
+                    } else {
+                        self.state + 1
+                    };
+                }
+                5 => {
+                    if byte != 0x0a {
+                        return Err("grpc invalid field string type");
+                    }
+                    self.message_left -= 1;
+                    self.field_left = 0;
+                    self.varint_bytes = 0;
+                    self.state = 6;
+                    if self.message_left == 0 {
+                        return Err("grpc binary.ReadUvarint: varint overflows a 64-bit integer");
+                    }
+                }
+                6 => {
+                    let index = self.varint_bytes;
+                    if index >= 10 || (index == 9 && byte > 1) {
+                        return Err("grpc binary.ReadUvarint: varint overflows a 64-bit integer");
+                    }
+                    self.message_left -= 1;
+                    self.field_left |= u64::from(byte & 0x7f) << (7 * index);
+                    self.varint_bytes += 1;
+                    if byte & 0x80 == 0 {
+                        // Compare remaining quantities, never add an untrusted
+                        // u64 to a header offset or truncate it to usize first.
+                        if self.field_left > u64::from(self.message_left) {
+                            return Err("grpc chunk length less than payload length");
+                        }
+                        self.state = if self.field_left != 0 {
+                            7
+                        } else if self.message_left == 0 {
+                            0
+                        } else {
+                            5
+                        };
+                    } else if self.message_left == 0 {
+                        return Err("grpc binary.ReadUvarint: varint overflows a 64-bit integer");
+                    }
+                }
+                _ => unreachable!("invalid gRPC parser state"),
             }
         }
-        if !terminated {
-            return Err("grpc chunk length less than payload length");
-        }
-        let need = 1 + vlen + plen as usize;
-        if mlen < need {
-            return Err("grpc chunk length less than payload length");
-        }
-        out.extend(&msg[1 + vlen..1 + vlen + plen as usize]);
-        inbuf.drain(..5 + mlen);
+        Ok(())
     }
 }
 
@@ -377,8 +418,9 @@ struct Slot {
     /// Bytes returned by the last member read; acknowledged on the next
     /// read request or detach, like DLWMuxSocket's bytesToAck.
     delivered: usize,
-    /// Reassembly buffer the gRPC/padding deparsers consume.
+    /// Partial padding records. gRPC carries only scalar parser state.
     inbuf: Vec<u8>,
+    grpc_parser: GrpcParser,
     /// Per-stream writes padded so far (`PAD_WRITES` gate).
     pad_sent: u32,
     /// Padded records deparsed so far (inbound gate).
@@ -546,20 +588,26 @@ fn deliver(st: &mut St, conn: u32, payload: &[u8]) -> Result<(), &'static str> {
         return Ok(());
     }
     let before = slot.q.len();
-    if grpc {
-        slot.inbuf.extend_from_slice(payload);
-        grpc_drain(&mut slot.inbuf, &mut slot.q)?;
+    let result = if grpc {
+        slot.grpc_parser.feed(payload, &mut slot.q)
     } else if padding {
         slot.inbuf.extend_from_slice(payload);
         let mut seen = slot.pad_seen;
         pad_drain(&mut slot.inbuf, &mut slot.q, &mut seen);
         slot.pad_seen = seen;
+        Ok(())
     } else {
         slot.q.extend(payload.iter().copied());
+        Ok(())
+    };
+    let delivered = slot.q.len() - before;
+    if delivered != 0 {
+        let _ = slot.wake.send(&[0]);
+        st.read_budget.receive(delivered);
     }
-    let _ = slot.wake.send(&[0]);
-    st.read_budget.receive(slot.q.len() - before);
-    Ok(())
+    // A later malformed field must not leave already delivered bytes outside
+    // the budget, or strand that valid prefix without a member wakeup.
+    result
 }
 
 /// `on_stream_close` — the stream's ctx dies: unmap the conn, mark it ended
@@ -1092,6 +1140,7 @@ impl H2MuxSession {
                 q: VecDeque::new(),
                 delivered: 0,
                 inbuf: Vec::new(),
+                grpc_parser: GrpcParser::default(),
                 pad_sent: 0,
                 pad_seen: 0,
                 sendq: VecDeque::new(),
@@ -1155,6 +1204,7 @@ fn close_member_locked(st: &mut St, conn: u32, detach: bool) -> bool {
         // rather than keeping a slow member's allocation until peer FIN.
         slot.q = VecDeque::new();
         slot.inbuf = Vec::new();
+        slot.grpc_parser = GrpcParser::default();
         slot.delivered = 0;
     }
     if slot.h2sid.is_none() {
@@ -1502,6 +1552,7 @@ mod tests {
                 q: VecDeque::new(),
                 delivered: 0,
                 inbuf: Vec::new(),
+                grpc_parser: GrpcParser::default(),
                 pad_sent: 0,
                 pad_seen: 0,
                 sendq: VecDeque::new(),
@@ -1565,38 +1616,135 @@ mod tests {
     #[test]
     fn grpc_drain_accepts_split_messages() {
         let w = grpc_wrap(b"hello");
-        let mut inb = Vec::new();
+        let mut parser = GrpcParser::default();
         let mut out = VecDeque::new();
-        // Feed byte-by-byte — the parser must wait for a whole message.
+        // Once the envelope/tag/varint are known, native delivers each
+        // available prefix rather than waiting for the complete message.
+        let header = w.len() - b"hello".len();
         for (i, &b) in w.iter().enumerate() {
-            inb.push(b);
-            grpc_drain(&mut inb, &mut out).unwrap();
-            if i + 1 < w.len() {
-                assert!(out.is_empty(), "delivered early at byte {i}");
-            }
+            parser.feed(&[b], &mut out).unwrap();
+            assert_eq!(
+                out.iter().copied().collect::<Vec<_>>(),
+                b"hello"[..(i + 1).saturating_sub(header)]
+            );
         }
         assert_eq!(&out.iter().copied().collect::<Vec<_>>(), b"hello");
+    }
+
+    #[test]
+    fn grpc_core_streams_a_large_message_into_the_delivery_budget() {
+        let mut state = st(true, false);
+        add_slot(&mut state, 1);
+        // One64MiB protobuf bytes field, with only its first16KiB present.
+        // The native state7 delivers this prefix immediately; no64MiB
+        // reassembly allocation is required before the member can read.
+        let mut prefix = vec![0];
+        prefix.extend_from_slice(&(64u32 * 1024 * 1024 + 5).to_be_bytes());
+        prefix.extend_from_slice(&[0x0a, 0x80, 0x80, 0x80, 0x20]);
+        prefix.extend_from_slice(&[0x5a; 16384]);
+        deliver(&mut state, 1, &prefix).unwrap();
+        assert_eq!(
+            state.slots[&1].q.len(),
+            16384,
+            "deliver before the message ends"
+        );
+        assert_eq!(state.read_budget.consumed, 16384);
+        assert_eq!(
+            state.slots[&1].inbuf.capacity(),
+            0,
+            "no retained message copy"
+        );
+        for _ in 0..MUX_READ_WINDOW / 16384 {
+            deliver(&mut state, 1, &[0x5a; 16384]).unwrap();
+        }
+        assert!(
+            state.read_budget.paused,
+            "incomplete gRPC cannot bypass the budget"
+        );
+        assert_eq!(state.read_budget.consumed, MUX_READ_WINDOW + 16384);
+        assert_eq!(state.slots[&1].inbuf.capacity(), 0);
+        assert!(state.slots[&1].q.iter().all(|b| *b == 0x5a));
+    }
+
+    #[test]
+    fn grpc_core_delivers_all_hunks_in_one_message() {
+        let mut state = st(true, false);
+        add_slot(&mut state, 1);
+        // Repeated protobuf field1: "ab", "cde" in one9B message.
+        let wire = [
+            0, 0, 0, 0, 9, 0x0a, 2, b'a', b'b', 0x0a, 3, b'c', b'd', b'e',
+        ];
+        deliver(&mut state, 1, &wire).unwrap();
+        assert_eq!(
+            state.slots[&1].q.iter().copied().collect::<Vec<_>>(),
+            b"abcde"
+        );
+        assert_eq!(state.read_budget.consumed, 5);
+    }
+
+    #[test]
+    fn grpc_core_skips_empty_messages_before_the_next_payload() {
+        let mut state = st(true, false);
+        add_slot(&mut state, 1);
+        let wire = [0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0x0a, 1, b'x'];
+        deliver(&mut state, 1, &wire).unwrap();
+        assert_eq!(state.slots[&1].q.iter().copied().collect::<Vec<_>>(), b"x");
+    }
+
+    #[test]
+    fn grpc_core_rejects_u64_payload_length_without_arithmetic_overflow() {
+        let mut state = st(true, false);
+        add_slot(&mut state, 1);
+        // Valid64-bit varint, impossible length within its12B outer message.
+        let mut wire = vec![0, 0, 0, 0, 12, 0x0a];
+        wire.extend_from_slice(&[0xff; 9]);
+        wire.extend_from_slice(&[1, b'x']);
+        assert_eq!(
+            deliver(&mut state, 1, &wire),
+            Err("grpc chunk length less than payload length")
+        );
+        assert!(state.slots[&1].q.is_empty());
+    }
+
+    #[test]
+    fn grpc_core_accounts_valid_prefix_before_rejecting_a_bad_suffix() {
+        let mut state = st(true, false);
+        add_slot(&mut state, 1);
+        let mut wire = grpc_wrap(b"kept");
+        wire.extend_from_slice(&[1, 0, 0, 0, 0]);
+        assert_eq!(
+            deliver(&mut state, 1, &wire),
+            Err("grpc invalid compression identifier")
+        );
+        assert_eq!(
+            state.slots[&1].q.iter().copied().collect::<Vec<_>>(),
+            b"kept"
+        );
+        assert_eq!(
+            state.read_budget.consumed, 4,
+            "already delivered bytes still own budget"
+        );
     }
 
     #[test]
     fn grpc_drain_flags_the_binarys_errors() {
         let mut out = VecDeque::new();
         // Nonzero compression byte.
-        let mut bad = vec![1, 0, 0, 0, 3, 0x0a, 0x01, b'x'];
+        let bad = vec![1, 0, 0, 0, 3, 0x0a, 0x01, b'x'];
         assert_eq!(
-            grpc_drain(&mut bad, &mut out),
+            GrpcParser::default().feed(&bad, &mut out),
             Err("grpc invalid compression identifier")
         );
         // Wrong protobuf field tag.
-        let mut bad = vec![0, 0, 0, 0, 3, 0x12, 0x01, b'x'];
+        let bad = vec![0, 0, 0, 0, 3, 0x12, 0x01, b'x'];
         assert_eq!(
-            grpc_drain(&mut bad, &mut out),
+            GrpcParser::default().feed(&bad, &mut out),
             Err("grpc invalid field string type")
         );
         // mlen smaller than the declared payload.
-        let mut bad = vec![0, 0, 0, 0, 3, 0x0a, 0x05, b'x'];
+        let bad = vec![0, 0, 0, 0, 3, 0x0a, 0x05, b'x'];
         assert_eq!(
-            grpc_drain(&mut bad, &mut out),
+            GrpcParser::default().feed(&bad, &mut out),
             Err("grpc chunk length less than payload length")
         );
         // Varint past the 64-bit ceiling (10 continuation bytes then more).
@@ -1604,7 +1752,7 @@ mod tests {
         bad.extend_from_slice(&[0xff; 9]);
         bad.extend_from_slice(&[0x7f, 0x00]);
         assert_eq!(
-            grpc_drain(&mut bad, &mut out),
+            GrpcParser::default().feed(&bad, &mut out),
             Err("grpc binary.ReadUvarint: varint overflows a 64-bit integer")
         );
     }
