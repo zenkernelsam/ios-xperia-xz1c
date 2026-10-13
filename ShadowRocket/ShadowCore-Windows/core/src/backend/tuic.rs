@@ -837,6 +837,7 @@ impl Backend for Tuic {
         ));
         Ok(Box::new(TuicUdp {
             sess: Arc::new(Mutex::new(s)),
+            pending: None,
         }))
     }
 }
@@ -996,23 +997,98 @@ impl Stream for TuicStream {
 /// ride one bidi stream.
 struct TuicUdp {
     sess: Arc<Mutex<Session>>,
+    /// One accepted UDP message may await reliable-stream credit. Admission
+    /// of another message is refused until this owner has drained.
+    pending: Option<UdpStreamWrite>,
+}
+
+struct UdpStreamWrite {
+    id: StreamId,
+    bytes: Vec<u8>,
+    off: usize,
+    finish: bool,
+}
+
+impl UdpStreamWrite {
+    /// Like native currentWrite/bytesDone, retain the original stream and
+    /// buffer across a short write. A retry never re-encodes accepted bytes.
+    fn advance(&mut self, q: &mut Quic) -> io::Result<bool> {
+        while self.off < self.bytes.len() {
+            match q.stream_write(self.id, &self.bytes[self.off..]) {
+                Ok(0) => return Ok(false),
+                Ok(n) => self.off += n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    return Ok(false);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if self.finish {
+            match q.stream_finish(self.id) {
+                Ok(()) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    return Ok(false);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(true)
+    }
+
+    fn drive(mut self, q: &mut Quic) -> io::Result<Option<Self>> {
+        match self.advance(q) {
+            Ok(true) => Ok(None),
+            Ok(false) => Ok(Some(self)),
+            Err(e) => {
+                let _ = q.stream_reset(self.id, 0);
+                Err(e)
+            }
+        }
+    }
 }
 
 impl TuicUdp {
-    /// Route one packet body to the wire per `server.udp`.
-    fn emit(s: &mut Session, pkt: &[u8]) -> io::Result<()> {
-        let r = if s.udp_stream_mode {
-            let sid =
-                s.q.open_uni()
-                    .ok_or_else(|| invalid("tuic: no uni stream for packet"))?;
-            let mut off = 0;
-            while off < pkt.len() {
-                off += s.q.stream_write(sid, &pkt[off..])?;
-            }
-            s.q.stream_finish(sid)
-        } else {
-            s.q.send_datagram(pkt)
-        };
+    fn resume(s: &mut Session, pending: &mut Option<UdpStreamWrite>) -> io::Result<bool> {
+        if let Some(write) = pending.take() {
+            *pending = write.drive(&mut s.q)?;
+        }
+        Ok(pending.is_none())
+    }
+
+    fn queue_stream(
+        s: &mut Session,
+        pending: &mut Option<UdpStreamWrite>,
+        id: StreamId,
+        bytes: Vec<u8>,
+        finish: bool,
+    ) -> io::Result<()> {
+        debug_assert!(pending.is_none());
+        *pending = UdpStreamWrite {
+            id,
+            bytes,
+            off: 0,
+            finish,
+        }
+        .drive(&mut s.q)?;
+        // Ownership of the whole message transferred, even if QUIC accepted
+        // only a prefix. WouldBlock is reserved for the next message.
+        Ok(())
+    }
+
+    /// Native DATAGRAM remains unreliable; do not turn its drop policy into
+    /// a reliable queue or force POLLOUT while awaiting stream-level credit.
+    fn emit_datagram(s: &mut Session, pkt: &[u8]) -> io::Result<()> {
+        let r = s.q.send_datagram(pkt);
         if r.is_err() {
             if let Some(se) = s.q.send_err() {
                 // Same `sendBytes` errno arm — the item's streamId is not
@@ -1036,6 +1112,9 @@ impl Datagrams for TuicUdp {
             return Err(io::Error::new(io::ErrorKind::ConnectionAborted, e));
         }
         s.pump()?;
+        if !Self::resume(&mut s, &mut self.pending)? {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         if s.udp.is_none() {
             return Err(invalid("tuic: udp channel uninitialised"));
         }
@@ -1046,38 +1125,38 @@ impl Datagrams for TuicUdp {
                     // encoding one complete command for standard TUIC peers.
                     // Concatenated commands on one stream are not portable:
                     // sing-box reads the first and cancels its remaining tail.
+                    let id = s.q.open_uni().ok_or(io::ErrorKind::WouldBlock)?;
                     let packet = s.udp.as_mut().unwrap().build_v5_stream(data);
-                    Self::emit(&mut s, &packet)
+                    Self::queue_stream(&mut s, &mut self.pending, id, packet, true)
                 } else {
                     let packet = s.udp.as_mut().unwrap().build_v5(data);
                     for fragment in packet.chunks(V5_RECORD_CAP) {
-                        Self::emit(&mut s, fragment)?;
+                        Self::emit_datagram(&mut s, fragment)?;
                     }
                     Ok(())
                 }
             }
             4 => {
-                let p = s.udp.as_ref().unwrap().build_v4(data);
-                Self::emit(&mut s, &p)
+                if s.udp_stream_mode {
+                    let id = s.q.open_uni().ok_or(io::ErrorKind::WouldBlock)?;
+                    let packet = s.udp.as_ref().unwrap().build_v4(data);
+                    Self::queue_stream(&mut s, &mut self.pending, id, packet, true)
+                } else {
+                    let packet = s.udp.as_ref().unwrap().build_v4(data);
+                    Self::emit_datagram(&mut s, &packet)
+                }
             }
             _ => {
                 // Juicity: `[addr][len:2BE][data]` records on the UDP bidi
                 // stream; the first write is prefixed `[0x03][addr]`.
                 if s.udp_bidi.is_none() {
-                    s.udp_bidi = Some(
-                        s.q.open_bidi()
-                            .ok_or_else(|| invalid("juicity: no bidi stream for udp"))?,
-                    );
+                    s.udp_bidi = Some(s.q.open_bidi().ok_or(io::ErrorKind::WouldBlock)?);
                 }
                 let id = s.udp_bidi.unwrap();
                 let bind = !s.ju_bound;
                 s.ju_bound = true;
                 let rec = s.udp.as_ref().unwrap().build_v0(data, bind);
-                let mut off = 0;
-                while off < rec.len() {
-                    off += s.q.stream_write(id, &rec[off..])?;
-                }
-                Ok(())
+                Self::queue_stream(&mut s, &mut self.pending, id, rec, false)
             }
         }
     }
@@ -1097,6 +1176,7 @@ impl Datagrams for TuicUdp {
                 return Ok(pkt.len());
             }
             s.pump()?;
+            Self::resume(&mut s, &mut self.pending)?;
             if s.udp.as_ref().is_none_or(|u| u.inbound.is_empty()) {
                 if s.dead.is_some() {
                     continue;
@@ -1121,7 +1201,13 @@ impl Datagrams for TuicUdp {
 impl Drop for TuicUdp {
     /// `sendDissociate` — uni stream `[ver][03][assoc]` + FIN.
     fn drop(&mut self) {
+        // Release the owned application buffer before taking the session
+        // lock, then retire any partial stream at the peer as well.
+        let partial = self.pending.take().map(|write| write.id);
         if let Ok(mut s) = self.sess.lock() {
+            if let Some(id) = partial {
+                let _ = s.q.stream_reset(id, 0);
+            }
             if s.version == 0 || s.dead.is_some() {
                 return;
             }
@@ -1754,6 +1840,36 @@ mod tests {
         udp_reply_acked: Option<std::sync::mpsc::Sender<StreamId>>,
         udp_capture: Option<(usize, std::sync::mpsc::Sender<Vec<Vec<u8>>>)>,
     ) {
+        tuic_test_peer_controlled(sock, report, udp_reply_acked, udp_capture, None);
+    }
+
+    #[derive(Default)]
+    struct UdpReadGate {
+        read: std::sync::atomic::AtomicBool,
+        stop: std::sync::atomic::AtomicBool,
+    }
+
+    struct GatedPeer {
+        gate: Arc<UdpReadGate>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for GatedPeer {
+        fn drop(&mut self) {
+            self.gate.stop.store(true, Ordering::Release);
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    fn tuic_test_peer_controlled(
+        sock: std::net::UdpSocket,
+        report: Option<std::sync::mpsc::Sender<u64>>,
+        udp_reply_acked: Option<std::sync::mpsc::Sender<StreamId>>,
+        udp_capture: Option<(usize, std::sync::mpsc::Sender<Vec<Vec<u8>>>)>,
+        gate: Option<Arc<UdpReadGate>>,
+    ) {
         use bytes::BytesMut;
         use quinn_proto as qp;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -1770,7 +1886,13 @@ mod tests {
         tls.alpn_protocols = vec![b"tuic".to_vec()];
         let qtls = qp::crypto::rustls::QuicServerConfig::try_from(tls).expect("quic tls");
         let mut scfg = qp::ServerConfig::with_crypto(Arc::new(qtls));
-        scfg.transport_config(crate::quic::transport_config(5, ""));
+        let mut transport = crate::quic::transport_config(5, "");
+        if gate.is_some() {
+            Arc::get_mut(&mut transport)
+                .unwrap()
+                .stream_receive_window(qp::VarInt::from_u32(64));
+        }
+        scfg.transport_config(transport);
         let mut ep = qp::Endpoint::new(
             Arc::new(qp::EndpointConfig::default()),
             Some(Arc::new(scfg)),
@@ -1782,6 +1904,7 @@ mod tests {
         let mut conn: Option<(qp::ConnectionHandle, qp::Connection)> = None;
         let mut bi_seen: Vec<StreamId> = Vec::new();
         let mut uni_seen: HashMap<StreamId, Vec<u8>> = HashMap::new();
+        let mut auth_stream = None;
         let mut reply_sid = None;
         let mut captured_udp = Vec::new();
         let mut captured_bytes = 0;
@@ -1789,7 +1912,11 @@ mod tests {
         let mut out = Vec::with_capacity(16384);
         let mut tx = Vec::with_capacity(16384);
         let deadline = Instant::now() + crate::testscale::dur_secs(10 as u64);
-        while Instant::now() < deadline {
+        while Instant::now() < deadline
+            && gate
+                .as_ref()
+                .is_none_or(|g| !g.stop.load(Ordering::Acquire))
+        {
             let now = Instant::now();
             match sock.recv_from(&mut rx) {
                 Ok((n, src)) => {
@@ -1836,10 +1963,20 @@ mod tests {
                 // Authenticate/heartbeat uni streams — drain so the
                 // client's FIN gets ACKed (Session::connect waits on it).
                 while let Some(id) = c.streams().accept(quinn_proto::Dir::Uni) {
+                    auth_stream.get_or_insert(id);
                     uni_seen.entry(id).or_default();
                 }
                 let ids: Vec<_> = uni_seen.keys().copied().collect();
                 for id in ids {
+                    // Authentication can complete; application reads remain
+                    // gated so MAX_STREAM_DATA cannot race the admission check.
+                    if Some(id) != auth_stream
+                        && gate
+                            .as_ref()
+                            .is_some_and(|g| !g.read.load(Ordering::Acquire))
+                    {
+                        continue;
+                    }
                     let mut finished = false;
                     {
                         let mut st = c.recv_stream(id);
@@ -1856,6 +1993,10 @@ mod tests {
                                         break;
                                     }
                                     Err(qp::ReadError::Blocked) => break,
+                                    Err(qp::ReadError::Reset(code)) if report.is_some() => {
+                                        let _ = report.as_ref().unwrap().send(code.into_inner());
+                                        return;
+                                    }
                                     Err(_) => {
                                         finished = true;
                                         break;
@@ -1977,6 +2118,7 @@ mod tests {
         session.udp = Some(PacketCodec::new(5, 7, ("127.0.0.1".into(), 9)));
         let mut channel = TuicUdp {
             sess: Arc::new(Mutex::new(session)),
+            pending: None,
         };
         channel.send(b"request").unwrap();
         // Drive only the transport until the peer sees every response byte
@@ -2060,6 +2202,112 @@ mod tests {
         assert_eq!(u16::from_be_bytes([wire[8], wire[9]]), 1400);
         assert_eq!(&wire[10..17], &[1, 127, 0, 0, 1, 0, 9]);
         assert_eq!(&wire[17..], vec![0x5a; 1400]);
+    }
+
+    fn gated_udp_channel(
+        capture: Option<(usize, std::sync::mpsc::Sender<Vec<Vec<u8>>>)>,
+        reset: Option<std::sync::mpsc::Sender<u64>>,
+    ) -> (Box<dyn Datagrams>, GatedPeer) {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let gate = Arc::new(UdpReadGate::default());
+        let peer_gate = Arc::clone(&gate);
+        let worker = std::thread::spawn(move || {
+            tuic_test_peer_controlled(socket, reset, None, capture, Some(peer_gate));
+        });
+        let peer = GatedPeer {
+            gate,
+            worker: Some(worker),
+        };
+        let server = Server {
+            kind: "TUIC".into(),
+            host: "127.0.0.1".into(),
+            port,
+            user: "de305d54-75b4-431b-adb2-eb6b9e546014".into(),
+            password: "shadowcore-tuic".into(),
+            sni: "pkcs12-test".into(),
+            alpn: "tuic".into(),
+            udp: 1,
+            allow_insecure: true,
+            ..Default::default()
+        };
+        let channel = new(&server)
+            .unwrap()
+            .dial_udp("127.0.0.1", 9, 1, false)
+            .unwrap();
+        (channel, peer)
+    }
+
+    #[test]
+    fn tuic_backpressure_preserves_accepted_packet_and_bounds_admission() {
+        let (report, captured) = std::sync::mpsc::channel();
+        let (mut channel, peer) = gated_udp_channel(Some((2 * 1417, report)), None);
+        let first = vec![0x5a; 1400];
+        let second = vec![0x6b; 1400];
+        // The peer allows only64B of this stream and does not consume them.
+        // Once a prefix was accepted, the UDP API must own its entire tail.
+        channel
+            .send(&first)
+            .expect("retain the partially accepted packet");
+        assert_eq!(
+            channel.send(&second).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        peer.gate.read.store(true, Ordering::Release);
+        let deadline = Instant::now() + crate::testscale::dur_secs(3);
+        let mut second_accepted = false;
+        let mut messages = loop {
+            if !second_accepted {
+                match channel.send(&second) {
+                    Ok(()) => second_accepted = true,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => panic!("send second packet: {e}"),
+                }
+            }
+            // ACK/credit events, without an application reply, must drive
+            // the owned write to completion on the original stream.
+            let _ = channel.recv(&mut [0u8; 2048]);
+            if let Ok(messages) = captured.try_recv() {
+                break messages;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "queued UDP write did not complete"
+            );
+            crate::poller::poll_one(channel.poll_socket().unwrap(), crate::poller::POLLIN, 10)
+                .unwrap();
+        };
+        assert!(second_accepted);
+        drop(channel);
+        drop(peer);
+        assert_eq!(messages.len(), 2, "no abandoned/restarted packet streams");
+        messages.sort_by_key(|m| u16::from_be_bytes([m[4], m[5]]));
+        for (index, message) in messages.iter().enumerate() {
+            assert_eq!(message.len(), 1417);
+            assert_eq!(&message[..2], &[5, 2]);
+            assert_eq!(u16::from_be_bytes([message[4], message[5]]), index as u16);
+            assert_eq!(&message[6..8], &[1, 0]);
+            assert_eq!(u16::from_be_bytes([message[8], message[9]]), 1400);
+            assert_eq!(&message[10..17], &[1, 127, 0, 0, 1, 0, 9]);
+            assert_eq!(
+                &message[17..],
+                if index == 0 { &first[..] } else { &second[..] }
+            );
+        }
+    }
+
+    #[test]
+    fn tuic_backpressure_drop_resets_the_partial_packet_stream() {
+        let (report, reset) = std::sync::mpsc::channel();
+        let (mut channel, peer) = gated_udp_channel(None, Some(report));
+        let _ = channel.send(&vec![0x5a; 1400]);
+        drop(channel);
+        peer.gate.read.store(true, Ordering::Release);
+        assert_eq!(
+            reset.recv_timeout(crate::testscale::dur_secs(3)).unwrap(),
+            0
+        );
+        drop(peer);
     }
 
     /// `closeSocket:` on a TUIC channel: the peer observes a real

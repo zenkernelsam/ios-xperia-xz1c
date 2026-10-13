@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Reliable UDP backpressure owner repaired — fb683f7c; combined production pending
+
+- Previous goal turn made code/measurement progress; this turn reproduced two more failures on311e2c4d (0/2,exit101): a64B-credit real QUIC peer causes send to expose WouldBlock after a partial packet, and dropping the channel never reports the required stream reset. The peer gate prevents credit racing the admission check and its RAII stop/join ends even failed fixtures.
+- UdpStreamWrite now owns one accepted encoded packet's original stream ID, offset and FIN intent. Further admission returns WouldBlock before encoding or incrementing packet ID. recv drives the tail on incoming credit; completion frees the buffer; drop resets the unfinished stream and releases the buffer before locking. No new thread/lock/forced POLLOUT; native DATAGRAM drop semantics stay separate. The owner is on the UDP facade, adding no TCP-session field.
+- Sourcefb683f7c4a09f4ecf47477c7e6e6d4053f38bc0b9308339c2c8451ae682153c1: debug30.87s/exit0; TUIC20/0 plus3 independent TUIC UDP cases,TCP interop14/0,UDP interop6/0,total43 passed,all exits0/source stable (`tuic-backpressure-validation-v1.json`). The live peer sees exactly two complete1417B messages with IDs0/1 and correct1400B bodies; drop sees RESET_STREAM0. Production remains560d2d0b until the combined core build.
+- Continue H2/gRPC core stability and memory: native parseGrpc0x1001bbccc streams payload prefixes and permits repeated hunks; current grpc_drain waits for a whole message, drops trailing hunks, and its untrusted u64 length addition can overflow. Derive failing regressions before changing it. UDP31B anomaly and packet-ID isolation remain open; overall parity is unverified. Goal stays WORKING.
+
 ### TUIC outbound production measured — 560d2d0b; anomaly remains open
 
 - Codef5f554e6; production source560d2d0b/SHAb9107e73,11,969,024B (same size as prior),build351.93s/exit0/import0.41 focused checks pass;8KiB encoding allocations10→1 in both modes. Reliable mode uses one complete Packet/uni stream; standard command framing and exact-boundary count are explicitly not claimed byte-identical to the original concatenated layout. Rejected WIPf3703d6c remains.
