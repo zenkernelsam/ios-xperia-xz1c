@@ -1,0 +1,13 @@
+v0.3a
+OS: 10.0 build 22631 
+Drive     : 1(USB)
+Bridge    : JMS
+Model     : PCIe SSD                                
+Fw        : APR1M1R0
+Size      : 1 MB [0.0 GB]
+LBA Size  : 512
+Controller: HG2283 in Rom Mode
+FlashID   : 0xad,0x7e,0x28,0xb,0x0,0xc0,0x0,0x0 [0x03 0x00 0x02 0x02] - Hynix 3dv7-176L TLC 16k 512Gb/CE 512Gb/die
+Bank00: 0xad,0x7e,0x28,0xb,0x0,0xc0,0x0,0x0 - Hynix 3dv7-176L TLC 16k 512Gb/CE 512Gb/die
+Bank01: 0xad,0x7e,0x28,0xb,0x0,0xc0,0x0,0x0 - Hynix 3dv7-176L TLC 16k 512Gb/CE 512Gb/die
+List of banks possible incorrect

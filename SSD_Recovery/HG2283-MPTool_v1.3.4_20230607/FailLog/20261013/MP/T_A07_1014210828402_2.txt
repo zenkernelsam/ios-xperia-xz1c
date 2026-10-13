@@ -1,0 +1,93 @@
+************************************************************
+Day: (13 \ 10 \ 2026) Time: (21: 8:28)  TesterSlot:1 
+************************************************************
+=============  INI Setting  ============= 
+[General Info] 
+TestStation=F1 
+SlotNumber=16 
+WorkingNo=00000000 
+ModelName=PCIe SSD 
+SerialNum=AA000000000000000004 
+MPVersion=1.0304 
+TestStationSel=3 
+[Flash Info] 
+Flh_Type=TLC_16K 
+Flh_MakeCode=HYNIX 
+Flh_Capacity=131072 
+Flh_Number=2 
+Flh_ID=AD 7E 28 0B 00 C0 00 00 
+Flh_CapacitySel=0 
+Flh_NumberSel=0 
+[Device Info] 
+ControllerType=PCIe-2283HG 
+ICFWVersion=APF1M3R0 
+ISP_CodeVersion=1M3R0 
+ISP_MPBINCode=.\Bin\APF1M3R0.bin 
+ConnectorType=PCIe 
+SSD Size=M.2(2280)(BGA152) 
+VID=0x1ED0 
+SSVID=0x1ED0 
+DID=0x2283 
+SSID=0x2283 
+CE_Bitmap=0x3 
+PMIC=ps6103 
+ISP_RDTBINCode= 
+[Options] 
+AutoIncreseSerialNum=1 
+PretestType=3 
+SaveLogOnServer=0 
+OUI=0x2C3EBF 
+Check_NAND_Type=Normal 
+Put_PowerIC=1 
+Put_Thermal_Sensor=0 
+Enable_Hmb=1 
+Put_Load_Switch=1 
+Check_RDT_Table=1 
+[Log Path] 
+SetServerIP= 
+[ConfigID] 
+ID=AD 7E 28 0B 00 C0 00 00-3DV7 
+[InfoBlock] 
+Byte_144=0 
+[EraseAll] 
+Do_Erase_First=1 
+Type=13 
+================================== 
+[21:08:28] 
+[21:08:28] Serial Number Get From Setting: 
+[21:08:28] [ Info ] MP AP: V1.0304(China_Normal), MAC Address: , Tester FW: V100020104, Tester ID:00000000006D, Tester Board ID:, ISP FW: APF1M3R0.bin, Station:F1T
+[21:08:28] [ Info ] SCSI Port: 1
+[21:08:39] Get PCIe Gen3x2
+[21:08:39] [ Fail ]  Error Message : Issue Identify Controller command Fail(Bridge)
+[21:08:39]              Error Code : T_A07
+[21:08:39]              Debug Flow : Nvme_Bridge_Send_Sq Fail
+[21:08:39]              Debug Message : DIC=0, SCSI Status : 0, System Error : 55
+[0]TO CDB: A1 80 00 00 02 00 00 00 00 00 00 00 00 00 00 00
+[0]TO BUF: 4E 56 4D 45 00 00 00 00 06 00 00 00 00 00 00 00
+[1]TO CDB: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+[1]TO BUF: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+[2]TO CDB: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+[2]TO BUF: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+[3]TO CDB: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+[3]TO BUF: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+[4]TO CDB: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+[4]TO BUF: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+LastIndex=0
+[21:08:39] [ Error End ] Time: (21: 8:39)
+[21:08:39] [ Fail ]  Error Message : Issue Identify Controller command Fail(Bridge)
+[21:08:39]              Error Code : T_A07
+[21:08:39]              Debug Flow : Nvme_Bridge_Send_Sq Fail
+[21:08:39]              Debug Message : DIC=0, SCSI Status : 0, System Error : 55
+[0]TO CDB: A1 80 00 00 02 00 00 00 00 00 00 00 00 00 00 00
+[0]TO BUF: 4E 56 4D 45 00 00 00 00 06 00 00 00 00 00 00 00
+[1]TO CDB: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+[1]TO BUF: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+[2]TO CDB: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+[2]TO BUF: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+[3]TO CDB: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+[3]TO BUF: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+[4]TO CDB: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+[4]TO BUF: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+LastIndex=0
+[21:08:39] [ Error End ] Time: (21: 8:39)
+[ End ] Time: (21: 8:39) 

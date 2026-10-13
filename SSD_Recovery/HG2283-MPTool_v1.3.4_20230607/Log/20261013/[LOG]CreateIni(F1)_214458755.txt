@@ -1,0 +1,53 @@
+[21:44:58] Create param.ini file now ...
+[21:45:10] Get PCIe Gen1x2
+[21:45:10] FW Name : APR1M1R0
+[21:45:10] Chip ID : 0000000000000000h
+[21:45:10]     Y : 0h
+[21:45:10]     X : 0h
+[21:45:10]     Wafer : 0h
+[21:45:10]     Lot 0 : 0h
+[21:45:10]     Lot 1 : 0h
+[21:45:10]     Lot 2 : 0h
+[21:45:10]     Lot 3 : 0h
+[21:45:10]     Lot 4 : 0h
+[21:45:10]     Lot 5 : 0h
+[21:45:10] Handshake
+[21:45:10] 2283 skip Vuc Protect.
+[21:45:10] Load Burner
+[21:45:10] Direct Write Register
+[21:45:10] Direct Write Register
+[21:45:10] fw_protect_scrambled 1, fw_protect_aes_key 0
+[21:45:10] Isp Program Burner
+[21:45:10] Isp Program Mem 0
+[21:45:10] Isp Program Mem 1
+[21:45:10] Isp Program Mem 2
+[21:45:10] Isp Program Mem 3
+[21:45:10] Isp Program Mem 4
+[21:45:10] Isp Program Mem 5
+[21:45:10] Isp Program Mem 6
+[21:45:10] Isp Program Mem 7
+[21:45:10] Isp Program Mem 8
+[21:45:10] Isp Program Mem 9
+[21:45:10] Isp Program Mem 10
+[21:45:10] Isp Program Mem 11
+[21:45:10] Isp Jump To Burner
+[21:45:20] Check Running Mode
+[21:45:20] FW Name : APB1M3R0
+[21:45:20] Chip ID : 0000913481874917h
+[21:45:20]     Y : 17h
+[21:45:20]     X : 49h
+[21:45:20]     Wafer : 7h
+[21:45:20]     Lot 0 : Ch
+[21:45:20]     Lot 1 : 10h
+[21:45:20]     Lot 2 : 1Ah
+[21:45:20]     Lot 3 : 22h
+[21:45:20]     Lot 4 : 4h
+[21:45:20]     Lot 5 : 0h
+[21:45:20] Handshake
+[21:45:20] 2283 skip Vuc Protect.
+[21:45:20] Read System Info
+[21:45:20] Read Flash ID
+[21:45:20] Detect Thermal Sensor Address 0x48
+[21:45:20] Detect Thermal Sensor Address 0x71
+[21:45:20] Detect Thermal Sensor Address 0x70
+[21:45:20] Detect pmic_address (0x3B) Pass.

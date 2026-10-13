@@ -1,0 +1,116 @@
+************************************************************
+Day: (13 \ 10 \ 2026) Time: (21:12:24)  TesterSlot:1 
+************************************************************
+=============  INI Setting  ============= 
+[General Info] 
+TestStation=F1 
+SlotNumber=16 
+WorkingNo=00000000 
+ModelName=PCIe SSD 
+SerialNum=AA000000000000000007 
+MPVersion=1.0304 
+TestStationSel=3 
+[Flash Info] 
+Flh_Type=TLC_16K 
+Flh_MakeCode=HYNIX 
+Flh_Capacity=131072 
+Flh_Number=2 
+Flh_ID=AD 7E 28 0B 00 C0 00 00 
+Flh_CapacitySel=0 
+Flh_NumberSel=0 
+[Device Info] 
+ControllerType=PCIe-2283HG 
+ICFWVersion=APF1M3R0 
+ISP_CodeVersion=1M3R0 
+ISP_MPBINCode=.\Bin\APF1M3R0.bin 
+ConnectorType=PCIe 
+SSD Size=M.2(2280)(BGA152) 
+VID=0x1ED0 
+SSVID=0x1ED0 
+DID=0x2283 
+SSID=0x2283 
+CE_Bitmap=0x3 
+PMIC=ps6103 
+ISP_RDTBINCode= 
+[Options] 
+AutoIncreseSerialNum=1 
+PretestType=3 
+SaveLogOnServer=0 
+OUI=0x2C3EBF 
+Check_NAND_Type=Normal 
+Put_PowerIC=1 
+Put_Thermal_Sensor=0 
+Enable_Hmb=1 
+Put_Load_Switch=1 
+Check_RDT_Table=1 
+[Log Path] 
+SetServerIP= 
+[ConfigID] 
+ID=AD 7E 28 0B 00 C0 00 00-3DV7 
+[InfoBlock] 
+Byte_144=0 
+[EraseAll] 
+Do_Erase_First=1 
+Type=13 
+================================== 
+[21:12:24] 
+[21:12:24] Serial Number Get From Setting: 
+[21:12:24] [ Info ] MP AP: V1.0304(China_Normal), MAC Address: , Tester FW: V100020104, Tester ID:00000000006D, Tester Board ID:, ISP FW: APF1M3R0.bin, Station:F1T
+[21:12:24] [ Info ] SCSI Port: 1
+[21:12:35] Get PCIe Gen1x2
+[21:12:35][ Success ] Detect SSD Device insert on Tester OK. 
+[21:12:35] TesterFW version too old,skip OpenShortTest
+[21:12:42] Get PCIe Gen1x2
+[21:12:42] Total_Test_Time : 1
+[21:12:42] Current_Test_Time : 0
+[21:12:42] Check Running Mode
+[21:12:42] FW Name : APR1M1R0
+[21:12:42] Chip ID : 0000000000000000h
+[21:12:42]     Y : 0h
+[21:12:42]     X : 0h
+[21:12:42]     Wafer : 0h
+[21:12:42]     Lot 0 : 0h
+[21:12:42]     Lot 1 : 0h
+[21:12:42]     Lot 2 : 0h
+[21:12:42]     Lot 3 : 0h
+[21:12:42]     Lot 4 : 0h
+[21:12:42]     Lot 5 : 0h
+[21:12:42] Testing(B)
+[21:12:42] Direct Write Register
+[21:12:42] Direct Write Register
+[21:12:42] fw_protect_scrambled 1, fw_protect_aes_key 0
+[21:12:42] Isp Program Burner
+[21:12:42] Isp Program Mem 0
+[21:12:42] Isp Program Mem 1
+[21:12:42] Isp Program Mem 2
+[21:12:42] Isp Program Mem 3
+[21:12:42] Isp Program Mem 4
+[21:12:42] Isp Program Mem 5
+[21:12:42] Isp Program Mem 6
+[21:12:42] Isp Program Mem 7
+[21:12:42] Isp Program Mem 8
+[21:12:42] Isp Program Mem 9
+[21:12:42] Isp Program Mem 10
+[21:12:42] Isp Program Mem 11
+[21:12:42] Isp Jump To Burner
+[21:12:52] Check Running Mode
+[21:12:52] FW Name : APB1M3R0
+[21:12:52] Chip ID : 0000913481874917h
+[21:12:52]     Y : 17h
+[21:12:52]     X : 49h
+[21:12:52]     Wafer : 7h
+[21:12:52]     Lot 0 : Ch
+[21:12:52]     Lot 1 : 10h
+[21:12:52]     Lot 2 : 1Ah
+[21:12:52]     Lot 3 : 22h
+[21:12:52]     Lot 4 : 4h
+[21:12:52]     Lot 5 : 0h
+[21:12:52] Handshake
+[21:12:52] 2283 skip Vuc Protect.
+[21:12:52] [ Fail Info ]
+[21:12:52]          Error Code : M_T50
+[21:12:52]          Error Message : Device NOT run on RDT FW and run on Boot Mode
+[21:12:52]          Debug Flow : 
+[21:12:52]          Debug Message : 
+[21:12:52] [ /Fail Info ]
+[ End ] Time: (21:12:52) 
