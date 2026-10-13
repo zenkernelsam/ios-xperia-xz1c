@@ -946,7 +946,9 @@ impl H2MuxSession {
                     fbuf: Vec::new(),
                     pending_hdr: None,
                     hpack: hpack::Decoder::new(),
-                    send_win_conn: 65_535 + CONN_WINDOW_BUMP as i64,
+                    // RFC7540: our receive WINDOW_UPDATE grants the peer
+                    // credit; it does not enlarge our own send window.
+                    send_win_conn: 65_535,
                     peer_init_win: 65_535,
                     peer_max_frame: 16_384,
                     next_conn: 1,
@@ -1275,7 +1277,7 @@ mod tests {
             fbuf: Vec::new(),
             pending_hdr: None,
             hpack: hpack::Decoder::new(),
-            send_win_conn: 65_535 + CONN_WINDOW_BUMP as i64,
+            send_win_conn: 65_535,
             peer_init_win: 65_535,
             peer_max_frame: 16_384,
             next_conn: 1,
@@ -1624,6 +1626,32 @@ mod tests {
         let new = frames(&s.out);
         assert_eq!(new.len(), 1);
         assert_eq!(new[0].3, b"tail");
+    }
+
+    #[test]
+    fn initial_connection_credit_is_shared_across_members() {
+        let mut s = st(false, false);
+        add_slot(&mut s, 1);
+        add_slot(&mut s, 2);
+        member_write_locked(&mut s, 1, &vec![1u8; 40_000]).unwrap();
+        member_write_locked(&mut s, 2, &vec![2u8; 40_000]).unwrap();
+        let sent: usize = frames(&s.out)
+            .iter()
+            .filter(|f| f.0 == h2::DATA)
+            .map(|f| f.3.len())
+            .sum();
+        assert_eq!(
+            sent, 65_535,
+            "local receive credit cannot fund outgoing DATA"
+        );
+        s.out.clear();
+        handle_frame(&mut s, h2::WINDOW_UPDATE, 0, 0, &20_000u32.to_be_bytes()).unwrap();
+        let resumed: usize = frames(&s.out)
+            .iter()
+            .filter(|f| f.0 == h2::DATA)
+            .map(|f| f.3.len())
+            .sum();
+        assert_eq!(sent + resumed, 80_000);
     }
 
     #[test]

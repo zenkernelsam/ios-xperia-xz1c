@@ -2,6 +2,14 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Final three screening failures repaired in debug — b4e78efa
+
+- Consolidated productionc4e248b4 built in231.90s,exit0;11,951,104B,SHA0f00add43a2940d2be27ccb5814cde42ba8417634601e416e6a956c38f7ff04e; imports0/no libunwind.dll. `protocol-compose-screen-v1` improved to19/22 complete configurations, including VLESS/VMess TLS,VMess h2/gRPC,VLESS gRPC and the64-connection cleanup checks. Hy1 passed on its fresh isolated-order rerun; prior local TCP-connect failures remain recorded and are not attributed to a protocol repair.
+- Remaining VLESS/VMess WS failures were frame duplication under backpressure: write_pending returned WouldBlock after WsStream already owned/sent part of the frame, so its caller resent the entire payload. New regression uses a3-byte partial write and a controlled block, then independently decodes exactly one frame per accepted payload. Owned frames now return the accepted length while retaining the tail.
+- SS2022 large downloads failed at the classic0x3fff receive bound. Both2022 parameter constructors now accept authenticated u16-length records up to65535; classic limits and native send chunking stay unchanged. The independent sing-box8MiB full-body regression passes.
+- Also corrected H2's initial outgoing connection window to RFC7540's65535; the local receive WINDOW_UPDATE must not enlarge outgoing credit. Two40KB members stop at65535 aggregate bytes until peer credit arrives.
+- Sourceb4e78efa542e531615d80068bb39cc38a94f07957e0b191247150bf6808f766c: debug build exit0,28.68s. Affected suites and explicit interop all pass, source stable (`record-bounds-validation-v1.json`): backend517/0,H2mux29/0,cipher41/0,I/O15/0,inbound85/0,sing-box streams14/0,SS2022 bulk1/0. Production remeasurement is next; a complete22/22 result is not yet claimed.
+
 ### SS2022 address-only opening fixed — c4e248b4; consolidated production build next
 
 - The independent peer rejected both the original header without padding and the first candidate's zero padding length (`ss2022-padding-interop-v1`,0/1,exit101). SIP022 requires payload or nonempty padding, and this backend currently sends its destination before caller payload arrives.

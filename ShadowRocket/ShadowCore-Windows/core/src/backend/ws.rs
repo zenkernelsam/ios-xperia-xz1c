@@ -773,8 +773,14 @@ impl Write for WsStream {
         }
         // `backendWriteBytes` — one write becomes one binary frame.
         w.out.extend_from_slice(&frame(2, buf));
-        write_pending(&mut **io, &mut w.out, &mut w.out_off)?;
-        Ok(buf.len())
+        match write_pending(&mut **io, &mut w.out, &mut w.out_off) {
+            // This frame already owns the caller's bytes. WouldBlock keeps
+            // its tail queued; reporting it to the caller would re-encode
+            // the same payload as a second frame on retry.
+            Ok(()) => Ok(buf.len()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(buf.len()),
+            Err(e) => Err(e),
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -934,6 +940,98 @@ impl super::Backend for WsPluginBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_frame_write_accepts_payload_once_and_keeps_its_tail() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Choked {
+            wire: Arc<Mutex<Vec<u8>>>,
+            blocked: Arc<AtomicBool>,
+            first: bool,
+        }
+        impl Read for Choked {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        }
+        impl Write for Choked {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let n = if self.first {
+                    self.first = false;
+                    buf.len().min(3)
+                } else if self.blocked.load(Ordering::Acquire) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                } else {
+                    buf.len()
+                };
+                self.wire.lock().unwrap().extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Stream for Choked {
+            fn dup(&self) -> io::Result<Box<dyn Stream>> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+        }
+        let wire = Arc::new(Mutex::new(Vec::new()));
+        let blocked = Arc::new(AtomicBool::new(true));
+        let mut stream = WsStream {
+            io: Arc::new(Mutex::new(Box::new(Choked {
+                wire: wire.clone(),
+                blocked: blocked.clone(),
+                first: true,
+            }))),
+            w: Arc::new(Mutex::new(WsWrite {
+                out: Vec::new(),
+                out_off: 0,
+                close_sent: false,
+            })),
+            r: Arc::new(Mutex::new(WsRead {
+                wire: Vec::new(),
+                wire_off: 0,
+                plain: Vec::new(),
+                poff: 0,
+                parse: Parse::new(),
+                errored: false,
+            })),
+        };
+        let payload: Vec<u8> = (0..4096).map(|i| (i * 31) as u8).collect();
+        assert_eq!(stream.write(&payload).unwrap(), payload.len());
+        assert!(stream.wants_write());
+        assert_eq!(
+            stream.write(b"tail").unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        blocked.store(false, Ordering::Release);
+        stream.flush().unwrap();
+        assert!(!stream.wants_write());
+        assert_eq!(stream.write(b"tail").unwrap(), 4);
+        stream.flush().unwrap();
+        let wire = wire.lock().unwrap();
+        // Independent RFC6455 decoding: one extended-length masked frame,
+        // followed by one short frame. No retried/duplicated payload appears.
+        assert_eq!(&wire[..2], &[0x82, 0xfe]);
+        let n = u16::from_be_bytes([wire[2], wire[3]]) as usize;
+        assert_eq!(n, payload.len());
+        let decoded: Vec<u8> = wire[8..8 + n]
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ wire[4 + i % 4])
+            .collect();
+        assert_eq!(decoded, payload);
+        let second = &wire[8 + n..];
+        assert_eq!(&second[..2], &[0x82, 0x84]);
+        assert_eq!(second.len(), 10);
+        let decoded: Vec<u8> = second[6..]
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ second[2 + i % 4])
+            .collect();
+        assert_eq!(decoded, b"tail");
+    }
     use std::net::TcpListener;
     use std::thread;
 

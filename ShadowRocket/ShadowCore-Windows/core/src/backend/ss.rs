@@ -533,7 +533,11 @@ pub(crate) fn params_for(method: &str, password: &str) -> Result<Params, String>
         key_len,
         salt_len: cipher::salt_len_for(method).unwrap_or(key_len),
         cap: ss::MAX_CHUNK,
-        read_cap: ss::MAX_CHUNK,
+        read_cap: if s2022.is_some() {
+            u16::MAX as usize
+        } else {
+            ss::MAX_CHUNK
+        },
         subkey: match (&s2022, &hex) {
             (Some(_), _) => Subkey::Ss2022,
             (None, Some(h)) => Subkey::Ps {
@@ -572,7 +576,11 @@ impl Shadowsocks {
             key_len: self.key_len,
             salt_len: cipher::salt_len_for(&self.method).unwrap_or(self.key_len),
             cap: ss::MAX_CHUNK,
-            read_cap: ss::MAX_CHUNK,
+            read_cap: if self.s2022.is_some() {
+                u16::MAX as usize
+            } else {
+                ss::MAX_CHUNK
+            },
             subkey: match (&self.s2022, &hex) {
                 (Some(_), _) => Subkey::Ss2022,
                 (None, Some(h)) => Subkey::Ps {
@@ -4131,6 +4139,19 @@ mod tests {
     #[test]
     #[ignore = "needs .tools/peers sing-box — run with --ignored"]
     fn ss_downloads_a_full_body_through_a_sing_box_node() {
+        download_full_body_from_sing_box("aes-256-gcm", "shadowcore-ss");
+    }
+
+    #[test]
+    #[ignore = "needs .tools/peers sing-box — run with --ignored"]
+    fn ss2022_downloads_a_full_body_through_a_sing_box_node() {
+        download_full_body_from_sing_box(
+            "2022-blake3-aes-256-gcm",
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+        );
+    }
+
+    fn download_full_body_from_sing_box(method: &str, password: &str) {
         use crate::backend::interop_test::sing_box_node;
         use crate::io_util::{pipe, TcpStreamBox};
         use std::time::Instant;
@@ -4143,6 +4164,10 @@ mod tests {
         let oaddr = ol.local_addr().unwrap();
         let origin = std::thread::spawn(move || {
             let (mut tcp, _) = ol.accept().unwrap();
+            tcp.set_read_timeout(Some(crate::testscale::dur_secs(8)))
+                .unwrap();
+            tcp.set_write_timeout(Some(crate::testscale::dur_secs(8)))
+                .unwrap();
             let mut seen = Vec::new();
             let mut b = [0u8; 4096];
             while !seen.windows(2).any(|w| w == b"GO") {
@@ -4164,12 +4189,13 @@ mod tests {
             sent
         });
 
-        let (ss_port, _node) = sing_box_node(
-            r#"{"type":"shadowsocks","tag":"ss","listen":"127.0.0.1","listen_port":__PORT__,"method":"aes-256-gcm","password":"shadowcore-ss"}"#,
+        let config = format!(
+            r#"{{"type":"shadowsocks","tag":"ss","listen":"127.0.0.1","listen_port":__PORT__,"method":"{method}","password":"{password}"}}"#
         );
+        let (ss_port, _node) = sing_box_node(&config);
         let mut s = node("127.0.0.1", ss_port);
-        s.password = "shadowcore-ss".into();
-        s.method = "aes-256-gcm".into();
+        s.password = password.into();
+        s.method = method.into();
         let remote = new(&s)
             .expect("backend")
             .dial(&oaddr.to_string())
@@ -4177,6 +4203,9 @@ mod tests {
 
         let cl = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = std::net::TcpStream::connect(cl.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(crate::testscale::dur_secs(8)))
+            .unwrap();
         let (server_side, _) = cl.accept().unwrap();
         let relay = std::thread::spawn(move || {
             if let Err((_c, _r)) = pipe(Box::new(TcpStreamBox::new(server_side)), remote) {
