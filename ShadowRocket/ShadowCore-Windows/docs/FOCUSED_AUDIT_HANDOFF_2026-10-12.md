@@ -1,5 +1,7 @@
 # 聚焦审核与后续交接
 
+最新核心续修为[UDP背压与gRPC流式接收](STREAMING_CORE_STABILITY_2026-10-13.md)：源码17219dcf、代码99aab20b，112项定向与当前22配置初筛通过，64MiB消息慢读私有内存194.37→8.82MiB。常规VLESS/gRPC下载等性能项仍开放。先读该报告及当前状态，下面较早版本的数字保留作历史，不重新作为当前成绩。
+
 最新续修：[共享转发少复制](RELAY_COPY_PERFORMANCE_2026-10-13.md)、[TUIC接收分片](TUIC_FRAGMENT_STABILITY_2026-10-13.md)、[TUIC发送与生产对照](TUIC_SEND_PERFORMANCE_2026-10-13.md)。当前程序源码560d2d0b、代码f5f554e6；41项定向通过，14个完成对照格可复核，但旧版侧一次异常短回复尚未定位。接续优先检查该异常、UDP发送背压/packet-ID与H2发送积压；完整22配置TCP表仍属于13ce01bc。
 
 ## 2026-10-13 续修说明

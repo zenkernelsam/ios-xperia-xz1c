@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Current17219dcf passes112 targeted and22 configurations; throughput followup open
+
+- Code99aab20b (includesa4b0b64 UDP owner); productionSHAc4936bae,11,970,560B,build260.88s/exit0/import0. Current same-exe22-config screen passes88 cells,264 timed+88 warmups,and64 idle connections/config with source/SHA/bytes/EOF/cleanup/resource checks (`protocol-streaming-core-integrity-v1.json`). Coverage now refers to17219dcf; prior snapshots remain.
+- Controlled TLS/H2 single64MiB gRPC-message probe passes full SHA/EOF on both versions,observes HTTP2 flow control,and pauses client reads for2s after first byte. Held private peak203,808,768→9,248,768B (194.37→8.82MiB),first byte823.12→24.04ms. No claim of a universal95% RAM saving (`grpc-large-message-memory-v1/result.json`).
+- 16 normal64MiB/7-pair cells (direct,VLESS/VMess-gRPC,VMess-h2,U/D,c1/c8) and targeted reverse-order rechecks complete with valid payloads. Larger upload declines do not persist consistently; VLESS/gRPC D/c1 remains0.892 then0.943. TUIC1400B c1/c8 ratios0.716/0.923 then0.928/1.011. Keep every result; normal-throughput acceptance is OPEN,not replaced by the memory gain (`streaming-core-assessment-v1.json`).
+- No owned build/test/benchmark exec handle remains live. Next core work: H2/TUIC tail latency,wake/batch costs,H2 sender admission with proper write-ready signaling,and TUIC packet-ID/anomaly work. Full release,long-run/registry/original runtime parity remain unverified. Goal stays WORKING. See docs/STREAMING_CORE_STABILITY_2026-10-13.md.
+
 ### gRPC incremental delivery and length safety repaired — 17219dcf
 
 - Native parseGrpc0x1001bbccc emits payload prefixes, accepts repeated protobuf field1 hunks and skips empty outer messages. Five new regressions first fail on9a91cf4a (0/5,exit101):64MiB-message prefix is withheld/outside budget,second hunk is lost,empty frame is rejected,u64 payload length panics,and valid data before a bad suffix is not charged to budget. Failed logs remain.
