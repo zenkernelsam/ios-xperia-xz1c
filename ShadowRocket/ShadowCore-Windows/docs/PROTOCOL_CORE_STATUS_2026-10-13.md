@@ -4,6 +4,8 @@
 
 代码检查点 `9eee2d75`，源码指纹 `13ce01bc`；程序11,962,368字节（11.41MiB），生产构建与运行时依赖检查均exit0，无libunwind.dll。完整身份见[构建记录](../core/artifacts/packet-tunnel-audit-2026-10-12/release-relay-direct-v2.json)。
 
+> 后续生产程序已更新为TUIC接收修补 `5b3e09c6`（37项验证、12格UDP对照），见[TUIC分片报告](TUIC_FRAGMENT_STABILITY_2026-10-13.md)。本页完整22配置表仍对应 `13ce01bc`，其结果不移算到新源码。
+
 ## 已完成的核心修补
 
 - 共享poll转发无旧积压时直接提交读缓冲，背压后只持有未写尾部；1MiB定向场景额外暂存分配1→0、残留容量32KiB→0。当前209项定向验证通过；生产A/B未证明统一提速，详见[少复制报告](RELAY_COPY_PERFORMANCE_2026-10-13.md)。

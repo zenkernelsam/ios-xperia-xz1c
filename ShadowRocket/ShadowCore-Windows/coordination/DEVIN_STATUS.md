@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### TUIC receive repair production verified; send grouping is next — 5b3e09c6
+
+- Codea5f7986b; production5b3e09c6/SHA4ea96531,11,969,024B,build263.87s/exit0/import0. Initial launchv1 had no cargo in the unsourced shell and never spawned a child; its record now says launch failed. V2 is the current production executable.37 focused checks remain the validation scope.
+- `tuic-udp-replies-paired-v1` passes12 cells/84 timed pairs plus12 warmups. Each side12,096 timed+1,728 warmup responses;14B requests produce512/8192/16384B replies,1/8 associations,stream/native DATAGRAM. Full bytes/nonce,independent-peer UDP source-port ownership,control cleanup,affinity and priority verify (`tuic-fragments-production-integrity-v1.json`). CPU/throughput/private memory are mixed; no uniform improvement or PacketTunnel parity claimed.
+- Failed large-echo probes exceed the original SOCKS1500B ingress contract (0x100199494), explaining1490B payloads; those failures remain and no ingress limit was changed. The received-fragment allocation proof remains387→320 calls and retained table14→0 slots. See docs/TUIC_FRAGMENT_STABILITY_2026-10-13.md. Latest complete22-config TCP matrix remains13ce01bc.
+- New send-side fidelity evidence: backend0x1000c2ad8 returns all packet fragments in one buffer; uni writer0x100097120 opens one stream and0x1000978b0 drains that same item. Windows opens one stream per fragment. Continue with a real-QUIC stream-count/ordering regression and an ingress-sized cold first packet; do not mask the difference with prewarming. Goal stays WORKING.
+
 ### TUIC fragment rejection and storage retirement validated — 5b3e09c6; production pending
 
 - Native backend0x1000c32d8 releases payloads on length mismatch and rejects a completed set with missing/empty members. The native dispatcher0x100098938 routes by association; packet-ID isolation remains a separate issue. Five independently encoded regressions first fail on source33f02738 (0/5,exit101), including partial UDP delivery and retained fragment allocations. All failure logs remain.
