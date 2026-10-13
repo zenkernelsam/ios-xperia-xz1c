@@ -2,6 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### QUIC end-of-connection diagnostics added — e2fc1274
+
+- Continue balanced core work with the measured Hy2/TUIC bottleneck. Add opt-in `SC_QUIC_STATS` end-of-connection records using quinn's existing RTT/loss/cwnd/flow-control counters; local transient UDP send errors are counted in the existing error branch. Default operation does not log; no per-packet tracing or new driver thread. Benchmark helper explicitly enables/disables the flag and can isolate direction/concurrency cells.
+- Sourcee2fc127468cbac8f8aa53dcaa6c7cc26398f5ed2441a627a05f18d4ea0606790: debug build exit0,45.02s; with diagnostics enabled, QUIC17/0,Hy18/0,TUIC9/0,DoQ14/0 and14 independent sing-box stream cases pass,all exit0/source stable,total72. Emitted diagnostic records parse as JSON (`quic-stats-validation-v1.json`). The historical slow QUIC key-update test remains excluded, not passed.
+- Production diagnostic runs will isolate Hy2/TUIC U/D,c1/c8 with full payload/digest/EOF validation. This instrumentation is for attribution; do not mix diagnostic overhead runs into performance acceptance or claim that the bottleneck has been fixed.
+
 ### H2 slow-reader memory improvement verified in production — 6f79b146
 
 - Production source6f79b146ec808a9f32eeaf30edbe19cae4676261c942335c53385f1b0dc75ca5 built in221.12s,exit0;11,953,664B/11.40MiB,SHAe357edb2289029d620224249e61a5b7d2c21a14ffcbd9b90e7470c07917f71c6; imports0/no new runtime DLL (`release-h2-read-budget-v1.json`). Code checkpointad154ad2.

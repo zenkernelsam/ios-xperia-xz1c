@@ -264,6 +264,9 @@ pub struct Quic {
     /// backpressure and drop silently (QUIC retransmits); anything else
     /// is recorded once for the consumer to turn into its named kill.
     send_err: Option<io::Error>,
+    /// Transient local UDP send failures. Count only the existing error arm;
+    /// optional end-of-connection diagnostics distinguish these from path loss.
+    send_blocked: u64,
     tx_scratch: Vec<u8>,
     /// Inbound scratch — a `BytesMut` so each received datagram is handed to
     /// `Endpoint::handle` as a `split_to` view (refcount bump, no memcpy);
@@ -398,6 +401,7 @@ impl Quic {
             pending_tx: false,
             rx_count: 0,
             send_err: None,
+            send_blocked: 0,
             tx_scratch: Vec::with_capacity(16384),
             rx_scratch: BytesMut::zeroed(RX_CAP),
             ep_scratch: Vec::with_capacity(16384),
@@ -607,6 +611,9 @@ impl Quic {
         if let Err(e) = r {
             let transient = e.kind() == io::ErrorKind::WouldBlock
                 || matches!(e.raw_os_error(), Some(55) | Some(105) | Some(10055));
+            if transient {
+                self.send_blocked += 1;
+            }
             if !transient && self.send_err.is_none() {
                 self.send_err = Some(e);
             }
@@ -980,6 +987,45 @@ impl Quic {
     /// Inbound QUIC DATAGRAM payloads (`recv_datagram` -> `notifyDidReceiveDatagram:native:1`).
     pub fn recv_datagram(&mut self) -> Option<Bytes> {
         self.dgrams.pop_front()
+    }
+}
+
+impl Drop for Quic {
+    fn drop(&mut self) {
+        // No hot-path logging or additional driver. Explicit diagnostic runs
+        // inspect the counters quinn already maintains, once after a flow ends.
+        if std::env::var_os("SC_QUIC_STATS").is_none() {
+            return;
+        }
+        let stats = self.conn.stats();
+        let record = serde_json::json!({
+            "local_port": self.sock.local_addr().ok().map(|a| a.port()),
+            "remote_port": self.remote.port(),
+            "rtt_us": stats.path.rtt.as_micros(),
+            "min_rtt_us": stats.path.min_rtt.as_micros(),
+            "cwnd": stats.path.cwnd,
+            "mtu": stats.path.current_mtu,
+            "sent_packets": stats.path.sent_packets,
+            "lost_packets": stats.path.lost_packets,
+            "lost_bytes": stats.path.lost_bytes,
+            "congestion_events": stats.path.congestion_events,
+            "udp_tx_bytes": stats.udp_tx.bytes,
+            "udp_rx_bytes": stats.udp_rx.bytes,
+            "udp_tx_datagrams": stats.udp_tx.datagrams,
+            "udp_rx_datagrams": stats.udp_rx.datagrams,
+            "local_send_blocked": self.send_blocked,
+            "local_send_error": self.send_err.as_ref().and_then(|e| e.raw_os_error()),
+            "tx_data_blocked": stats.frame_tx.data_blocked,
+            "tx_stream_data_blocked": stats.frame_tx.stream_data_blocked,
+            "rx_max_data": stats.frame_rx.max_data,
+            "rx_max_stream_data": stats.frame_rx.max_stream_data,
+            "tx_max_data": stats.frame_tx.max_data,
+            "tx_max_stream_data": stats.frame_tx.max_stream_data,
+            "rx_stream_frames": stats.frame_rx.stream,
+            "closed_receive_records": self.closed_recv.len(),
+            "connection_lost": self.lost.is_some(),
+        });
+        let _ = writeln!(std::io::stderr().lock(), "SC_QUIC_STATS {record}");
     }
 }
 
