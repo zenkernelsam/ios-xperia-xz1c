@@ -2,6 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Current production screen passes22/22 — 7d1394f6 (goal remains active)
+
+- `protocol-core-retirement-screen-v1` completed exit0 on production source7d1394f6/SHA0bccebd8:22/22 configurations,88 cells,264 timed+88 warmups,16MiB per sample,U/D,c1/c8. Every configuration passes64 live idle connections with both PONG barriers, EOF and cleanup. Independent result-structure/byte/identity/affinity verification passes (`protocol-core-retirement-integrity-v1.json`). No owned build/test/benchmark session remains running.
+- This is the same executable across VLESS/VMess TCP,TLS,WS,h2/gRPC variants,Hy1/Hy2,TUIC,AnyTLS,Trojan,Snell3,SS AES/ChaCha/2022,SOCKS/HTTP/direct. Current table and limits are in `docs/PROTOCOL_CORE_STATUS_2026-10-13.md`;124 focused tests are bound to this source. DoQ500-query history500→0 and TUIC fully-buffered60000-byte delivery/retirement are separately verified, not inferred from the TCP screen.
+- Current coverage/closeout/progress metadata now points to7d1394f6; preceding snapshots, rejected candidates, peer-buffer limits and all failures remain. Full release, all registry/modes, active long-run/256-flow/UDP-loss testing and original PacketTunnel performance parity remain unverified. Continue evidence-led core work; do not restart79-document or SS-only audits.
+
 ### Combined QUIC retirement production build ready — 7d1394f6
 
 - Production build231.10s/exit0,source unchanged;11,961,856B (11.408MiB),SHA0bccebd8b80db6b60d38a76b41ea090f406a6edb69e77e41aef836b608533438. Import inspection0/no libunwind.dll. `release-quic-retirement-v1.json` and `candidate-quic-retirement-v1.exe` bind the build to source7d1394f6/code37ca5fd4. The normal release/shadowcore.exe now contains this stable batch, replacing the rejected high-resolution-wait experiment.
