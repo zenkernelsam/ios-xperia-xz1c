@@ -2,8 +2,16 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Windows QUIC precise-wait candidate — WIP, not accepted
+
+- Actual single-socket `poll_one` uses Windows `select`. Native control confirms its 1/2/5/10ms idle requests take about15.4–15.8ms;20ms takes30.95ms (`quic-retarget-select-control-v1.json`). The earlier WSAPoll observations alone were not evidence for this call path. The new isolated1ms timer probe returned1.07–1.73ms (`quic-highres-timing-v1`,exit0).
+- Reusable per-thread high-resolution timer and zero-byte overlapped MSG_PEEK candidate retains the UDP socket across parks/port hops. No system timer-resolution change, payload copy or new driver thread. Positive waits below50ms use this path; idle waits and a competing waiter use the existing poll path. One per-socket atomic gate prevents multiple queued peeks: v1 QUIC19/1 exposed that Windows wakes only one; v2 fixed the concurrent-peek case.
+- The strengthened retarget/lease delivery regression is still FAILING on source8a59151dfb5e08250b779c8bb52a403c9147049a6b42ce19bd081d64ce0e1101 (debug build23.56s,exit0). The old handle/local/peer addresses remain valid, but a synthetic datagram to that old socket is not observed. Both parallel and isolated failures are preserved. Independent native connected/unconnected peek controls8/8 pass; the added Rust connected-peek test passes1/0. Do not promote this candidate or claim a throughput gain; resolve the retarget discrepancy before further acceptance.
+- Atomic diagnostic line serialization is included, but complete new diagnostic-log validation and the affected protocol regressions remain pending. Last production binary is still the e2fc1274 diagnostic build; no new production measurements exist yet.
+
 ### QUIC end-of-connection diagnostics added — e2fc1274
 
+- Diagnostic validation correction: the first parser stopped on libtest stdout interleaving inside a streamed JSON line. Actual accounting is23 valid JSON records and7 interleaved records, not a fully parseable log. All72 functional cases still pass. `quic-stats-validation-v1.json` now records those exclusions; validate complete production diagnostic lines before using them. Atomic line serialization remains pending for the next source batch.
 - Continue balanced core work with the measured Hy2/TUIC bottleneck. Add opt-in `SC_QUIC_STATS` end-of-connection records using quinn's existing RTT/loss/cwnd/flow-control counters; local transient UDP send errors are counted in the existing error branch. Default operation does not log; no per-packet tracing or new driver thread. Benchmark helper explicitly enables/disables the flag and can isolate direction/concurrency cells.
 - Sourcee2fc127468cbac8f8aa53dcaa6c7cc26398f5ed2441a627a05f18d4ea0606790: debug build exit0,45.02s; with diagnostics enabled, QUIC17/0,Hy18/0,TUIC9/0,DoQ14/0 and14 independent sing-box stream cases pass,all exit0/source stable,total72. Emitted diagnostic records parse as JSON (`quic-stats-validation-v1.json`). The historical slow QUIC key-update test remains excluded, not passed.
 - Production diagnostic runs will isolate Hy2/TUIC U/D,c1/c8 with full payload/digest/EOF validation. This instrumentation is for attribution; do not mix diagnostic overhead runs into performance acceptance or claim that the bottleneck has been fixed.

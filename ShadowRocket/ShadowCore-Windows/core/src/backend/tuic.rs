@@ -844,19 +844,10 @@ impl TuicStream {
                         s.pump()?;
                         continue;
                     }
-                    let fd = s.q.poll_socket();
+                    let readiness = s.q.wait_handle();
                     let wait = s.q.wait_duration(Duration::from_millis(50));
                     drop(s);
-                    match fd {
-                        Some(fd) => {
-                            let _ = crate::poller::poll_one(
-                                fd,
-                                crate::poller::POLLIN,
-                                quic::poll_millis(wait),
-                            );
-                        }
-                        None => std::thread::sleep(wait),
-                    }
+                    let _ = readiness.wait(wait);
                     woke = true;
                 }
                 r => return r,

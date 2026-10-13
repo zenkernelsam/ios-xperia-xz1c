@@ -26,6 +26,55 @@ use qp::{
 };
 use quinn_proto as qp;
 
+#[cfg(windows)]
+mod windows_wait;
+
+/// A socket lease for a park outside the session mutex. Retargeting cannot
+/// close/reuse this handle while an overlapped readiness operation owns it.
+pub struct QuicWait {
+    socket: Arc<QuicSocket>,
+}
+
+struct QuicSocket {
+    io: UdpSocket,
+    #[cfg(windows)]
+    peek_active: std::sync::atomic::AtomicBool,
+}
+
+impl QuicSocket {
+    fn new(io: UdpSocket) -> Self {
+        Self {
+            io,
+            #[cfg(windows)]
+            peek_active: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl QuicWait {
+    pub fn wait(&self, duration: Duration) -> io::Result<()> {
+        if duration.is_zero() {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        if duration < Duration::from_millis(50) {
+            match windows_wait::wait_readable(&self.socket.io, &self.socket.peek_active, duration) {
+                Ok(_) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
+                Err(e) => return Err(e),
+            }
+        }
+        // Keep coarse cancellation/idle parks inexpensive, and preserve the
+        // portable path when high-resolution timers are unavailable.
+        crate::poller::poll_one(
+            crate::poller::socket(&self.socket.io),
+            crate::poller::POLLIN,
+            poll_millis(duration),
+        )
+        .map(|_| ())
+    }
+}
+
 /// How long `connect` waits for the handshake before giving up. ngtcp2's
 /// settings carry a 10s handshake timeout (`0x2710` ms in `setupQuicConnection`).
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -220,7 +269,7 @@ pub trait DatagramObfs: Send {
 /// `connect()`ed to the peer, so `recv`/`send` need no address handling and the
 /// kernel drops cross-traffic before it reaches us.
 pub struct Quic {
-    sock: UdpSocket,
+    sock: Arc<QuicSocket>,
     ep: Endpoint,
     ch: ConnectionHandle,
     conn: Connection,
@@ -381,7 +430,7 @@ impl Quic {
             io::Error::new(io::ErrorKind::Other, format!("ngtcp2_conn_client_new: {e}"))
         })?;
         let mut q = Quic {
-            sock,
+            sock: Arc::new(QuicSocket::new(sock)),
             ep,
             ch,
             conn,
@@ -422,7 +471,13 @@ impl Quic {
 
     /// The descriptor a poll loop watches.
     pub fn poll_socket(&self) -> Option<crate::poller::Socket> {
-        Some(crate::poller::socket(&self.sock))
+        Some(crate::poller::socket(&self.sock.io))
+    }
+
+    pub fn wait_handle(&self) -> QuicWait {
+        QuicWait {
+            socket: self.sock.clone(),
+        }
     }
 
     /// A remote uni stream is waiting for `accept_uni` — lets housekeeping
@@ -480,7 +535,7 @@ impl Quic {
             if self.rx_scratch.len() < RX_CAP {
                 self.rx_scratch.resize(RX_CAP, 0);
             }
-            match self.sock.recv(&mut self.rx_scratch[..]) {
+            match self.sock.io.recv(&mut self.rx_scratch[..]) {
                 Ok(0) => {}
                 Ok(n) => {
                     self.rx_count += 1;
@@ -604,9 +659,9 @@ impl Quic {
             self.obfs_scratch.clear();
             self.obfs_scratch.extend_from_slice(payload);
             self.obfs.as_mut().unwrap().wrap(&mut self.obfs_scratch);
-            self.sock.send_to(&self.obfs_scratch, dest)
+            self.sock.io.send_to(&self.obfs_scratch, dest)
         } else {
-            self.sock.send_to(payload, dest)
+            self.sock.io.send_to(payload, dest)
         };
         if let Err(e) = r {
             let transient = e.kind() == io::ErrorKind::WouldBlock
@@ -660,7 +715,7 @@ impl Quic {
         sock.set_nonblocking(true)?;
         crate::poller::udp_no_connreset(&sock);
         self.local_ip = sock.local_addr().ok().map(|a| a.ip());
-        self.sock = sock;
+        self.sock = Arc::new(QuicSocket::new(sock));
         self.remote = remote;
         Ok(())
     }
@@ -699,11 +754,7 @@ impl Quic {
     /// peer must not postpone a pacing/PTO timer to the caller's full wait.
     pub fn poll_wait(&mut self, wait: Duration) -> io::Result<()> {
         let wait = self.wait_duration(wait);
-        let _ = crate::poller::poll_one(
-            crate::poller::socket(&self.sock),
-            crate::poller::POLLIN,
-            poll_millis(wait),
-        );
+        let _ = self.wait_handle().wait(wait);
         self.pump()
     }
 
@@ -999,10 +1050,10 @@ impl Drop for Quic {
         }
         let stats = self.conn.stats();
         let record = serde_json::json!({
-            "local_port": self.sock.local_addr().ok().map(|a| a.port()),
+            "local_port": self.sock.io.local_addr().ok().map(|a| a.port()),
             "remote_port": self.remote.port(),
-            "rtt_us": stats.path.rtt.as_micros(),
-            "min_rtt_us": stats.path.min_rtt.as_micros(),
+            "rtt_us": stats.path.rtt.as_micros().min(u64::MAX as u128) as u64,
+            "min_rtt_us": stats.path.min_rtt.as_micros().min(u64::MAX as u128) as u64,
             "cwnd": stats.path.cwnd,
             "mtu": stats.path.current_mtu,
             "sent_packets": stats.path.sent_packets,
@@ -1025,7 +1076,10 @@ impl Drop for Quic {
             "closed_receive_records": self.closed_recv.len(),
             "connection_lost": self.lost.is_some(),
         });
-        let _ = writeln!(std::io::stderr().lock(), "SC_QUIC_STATS {record}");
+        // Serialize before taking stderr so a complete line uses one write,
+        // including when libtest writes progress to the same destination.
+        let line = format!("SC_QUIC_STATS {record}\n");
+        let _ = std::io::stderr().lock().write_all(line.as_bytes());
     }
 }
 
@@ -1173,21 +1227,12 @@ impl QuicStream {
                         s.q.pump()?;
                         continue;
                     }
-                    // Park WITHOUT the lock: `poll` on the raw socket —
+                    // Keep the socket alive while parked outside the lock;
                     // pump runs next round after re-acquiring.
-                    let fd = s.q.poll_socket();
+                    let readiness = s.q.wait_handle();
                     let wait = s.q.wait_duration(Duration::from_millis(50));
                     drop(s);
-                    match fd {
-                        Some(fd) => {
-                            let _ = crate::poller::poll_one(
-                                fd,
-                                crate::poller::POLLIN,
-                                poll_millis(wait),
-                            );
-                        }
-                        None => std::thread::sleep(wait),
-                    }
+                    let _ = readiness.wait(wait);
                     woke = true;
                 }
                 r => return r,
@@ -2089,7 +2134,35 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             }
         }
         let src_before = src_before.expect("initial never arrived");
+        let retired_socket = Arc::downgrade(&q.sock);
+        let parked = q.wait_handle();
         q.retarget(after.local_addr().unwrap()).expect("retarget");
+        // A park outside the session mutex retains the old socket across
+        // a port hop. Its handle cannot be closed/reused under pending I/O.
+        assert!(retired_socket.upgrade().is_some());
+        assert_eq!(parked.socket.io.local_addr().unwrap(), src_before);
+        before.send_to(b"old-waiter", src_before).unwrap();
+        let receive_deadline = Instant::now() + crate::testscale::dur_secs(2);
+        let n = loop {
+            match parked.socket.io.recv(&mut buf) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < receive_deadline,
+                        "retired socket lost its datagram: local={:?} peer={:?} sender={:?}",
+                        parked.socket.io.local_addr(),
+                        parked.socket.io.peer_addr(),
+                        before.local_addr(),
+                    );
+                    // A timer wake does not promise that the packet arrived.
+                    parked.wait(Duration::from_millis(10)).unwrap();
+                }
+                Err(e) => panic!("retired socket receive: {e}"),
+            }
+        };
+        assert_eq!(&buf[..n], b"old-waiter");
+        drop(parked);
+        assert!(retired_socket.upgrade().is_none());
         // A retransmit lands on `after` — and the fresh socket means a new
         // local port (the old socket is still bound during the swap).
         let mut src_after = None;
