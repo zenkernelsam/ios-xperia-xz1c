@@ -2,6 +2,15 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Same-binary protocol screening verified22/22 — b4e78efa (goal still active)
+
+- Production sourceb4e78efa542e531615d80068bb39cc38a94f07957e0b191247150bf6808f766c built in226.79s,exit0. Executable11,951,104B/11.40MiB,SHA65bdd2c0710332b61d80e618241bd77fb91bbacdc5b9fbcf9d81ab6c0cd336f4; import inspection0,no libunwind.dll (`release-record-bounds-v1.json`). Code checkpoint9750321b.
+- `protocol-record-bounds-screen-v1` completed exit0:22/22 configurations,88 cells,264 timed+88 warmup samples,16MiB per cell,U/D,c1/c8. Every configuration also passed64 established idle connections with pre/post PONG,EOF and cleanup. The separate integrity audit checks sample counts, byte accounting,identity,connection cleanup and legitimate H2 pool bounds (`protocol-record-bounds-integrity.json`). No owned build/test/probe exec session is pending.
+- Previously failing variants now pass in production: VLESS WS c8U/D505.49/350.28MiB/s,VMess WS189.62/253.32,SS2022 375.79/548.95. VLESS/VMess TLS and h2/gRPC also pass.64-connection active private memory: VLESS WS12.21MiB,VMess WS13.45MiB,AnyTLS13.95MiB (66 threads each); H2/gRPC still137 threads and21–24.5MiB. These are screening observations, not PacketTunnel deltas or traffic peaks.
+- The latest affected tests contain702 unique passes/0 failures (`record-bounds-validation-v1.json`), including deterministic partial-frame ownership,SS2022 independent8MiB download and H2 connection-window credit. Prior failures,SS2022 zero-padding rejection,fixture errors,interruption and the slow forensic timeout remain preserved. No complete release-suite pass is claimed.
+- All31 coverage rows now carry explicit state and original parityUNVERIFIED. Latest tables and limits are in `docs/PROTOCOL_CORE_FIXES_2026-10-13.md`; the old matrix and focused handoff link there. Initial79 documents remain read; do not restart a broad sweep or let SS replace the other protocols.
+- Continue only evidence-led core work: Hy2/TUIC throughput/CPU (current c8U/D25.04/18.36 and10.36/10.52MiB/s),H2/gRPC concurrency/locks,active and long-run memory,UDP and remaining unmeasured configurations. Exact original-runtime performance parity,full functional clone,full release and large-connection stress remain unverified; the goal is not complete.
+
 ### Final three screening failures repaired in debug — b4e78efa
 
 - Consolidated productionc4e248b4 built in231.90s,exit0;11,951,104B,SHA0f00add43a2940d2be27ccb5814cde42ba8417634601e416e6a956c38f7ff04e; imports0/no libunwind.dll. `protocol-compose-screen-v1` improved to19/22 complete configurations, including VLESS/VMess TLS,VMess h2/gRPC,VLESS gRPC and the64-connection cleanup checks. Hy1 passed on its fresh isolated-order rerun; prior local TCP-connect failures remain recorded and are not attributed to a protocol repair.
