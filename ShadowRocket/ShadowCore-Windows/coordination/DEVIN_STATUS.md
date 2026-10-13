@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### TUIC one-allocation send and standard reliable framing validated — 560d2d0b
+
+- Rejected concatenation WIPf3703d6c remains preserved:18 unit passes but independent cold1400B interop0/1. The repaired reliable path sends one complete Packet on one uni stream; native DATAGRAM retains1160B framing. Both modes use one owned Vec, with8KiB encoding allocations10→1. Exact continuation-boundary counts no longer add empty fragments; payloads beyond the u16 limit are rejected before encoding.
+- This matches native one-buffer/one-stream ownership but intentionally uses the public TUIC command framing for interoperability. Do not claim byte-for-byte native equivalence at these boundaries. SPEC and actual sing-box dependency sources are recorded in tuic-outbound-contract-v2.json; the actual peer reads one Packet then cancels a uni stream's tail.
+- Source560d2d0bde3ef7d109f1504a8c343984592b15cc547c58837306a6b55a06fd62: debug36.26s/exit0; TUIC18/0,cold reliable1/0,native UDP1/0,reliable UDP1/0,sing-box TCP14/0 and UDP6/0,total41 passed,all exits0/source stable. The live capture checks one complete1417B command/FIN for a1400B payload. Prior0/3 failures,baseline cold helper pass,and failed WIP remain,without conflating those evidence scopes.
+- Production build and identified UDP comparisons are next. Latest executable still5b3e09c6/SHA4ea96531; complete22-config TCP coverage remains13ce01bc. Later core work includes UDP backpressure ownership and packet-ID isolation,then remaining H2/per-protocol resource work. Goal stays WORKING.
+
 ### TUIC one-stream concatenation experiment — WIP, interop rejected
 
 - Sourcec257076c26bbcd1c335debbb1efd1b779a8ee8787ba90223d182111a9e10c4c5: debug33.69s/exit0; TUIC18/0 passes, but the independent cold1400B stream-mode exchange stalls (0/1,exit101,tuic-outbound-v1-singbox-udp-cold). The preceding sourcec1b1dc7b had0/3 deterministic failures:8KiB encoding10 allocations,one1400B packet uses2 streams,and exact fragment-boundary roundtrip fails. The original independent cold helper happened to pass on that baseline; preserve this distinction.

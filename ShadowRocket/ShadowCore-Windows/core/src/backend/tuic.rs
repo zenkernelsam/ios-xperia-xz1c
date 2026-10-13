@@ -159,6 +159,16 @@ impl PacketCodec {
     /// fragments share the native backend's one owned output buffer.
     fn build_v5(&mut self, data: &[u8]) -> Vec<u8> {
         let first_cap = V5_FIRST_CAP.saturating_sub(self.addr_len);
+        self.encode_v5(data, first_cap)
+    }
+
+    /// A reliable stream has no DATAGRAM MTU. Send one complete Packet
+    /// command: TUIC v5 peers may read exactly one command per uni stream.
+    fn build_v5_stream(&mut self, data: &[u8]) -> Vec<u8> {
+        self.encode_v5(data, data.len())
+    }
+
+    fn encode_v5(&mut self, data: &[u8], first_cap: usize) -> Vec<u8> {
         let frag_total = if data.len() <= first_cap {
             1usize
         } else {
@@ -1018,6 +1028,9 @@ impl TuicUdp {
 
 impl Datagrams for TuicUdp {
     fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.len() > u16::MAX as usize {
+            return Err(invalid("tuic: datagram exceeds the u16 payload limit"));
+        }
         let mut s = self.sess.lock().expect("tuic session");
         if let Some(e) = s.dead.take() {
             return Err(io::Error::new(io::ErrorKind::ConnectionAborted, e));
@@ -1028,13 +1041,15 @@ impl Datagrams for TuicUdp {
         }
         match s.version {
             5 => {
-                let packet = s.udp.as_mut().unwrap().build_v5(data);
                 if s.udp_stream_mode {
-                    // One native write item owns all fragments. Keeping it
-                    // on one uni stream prevents continuation headers from
-                    // overtaking the fragment that establishes the target.
+                    // Keep the native one-item/one-stream ownership while
+                    // encoding one complete command for standard TUIC peers.
+                    // Concatenated commands on one stream are not portable:
+                    // sing-box reads the first and cancels its remaining tail.
+                    let packet = s.udp.as_mut().unwrap().build_v5_stream(data);
                     Self::emit(&mut s, &packet)
                 } else {
+                    let packet = s.udp.as_mut().unwrap().build_v5(data);
                     for fragment in packet.chunks(V5_RECORD_CAP) {
                         Self::emit(&mut s, fragment)?;
                     }
@@ -1361,15 +1376,18 @@ mod tests {
     fn tuic_outbound_encoding_uses_one_owned_allocation() {
         let mut c = codec(5);
         let data = vec![0x5a; 8192];
-        let before = crate::alloc_count::count();
-        let wire = c.build_v5(&data);
-        let allocations = crate::alloc_count::count() - before;
-        std::hint::black_box(&wire);
-        eprintln!(
-            "TUIC_ENCODE_PROBE payload_bytes={} allocations={allocations}",
-            data.len()
-        );
-        assert_eq!(allocations, 1, "one buffer owns all packet fragments");
+        for native in [false, true] {
+            let before = crate::alloc_count::count();
+            let wire = if native {
+                c.build_v5(&data)
+            } else {
+                c.build_v5_stream(&data)
+            };
+            let allocations = crate::alloc_count::count() - before;
+            std::hint::black_box(&wire);
+            eprintln!("TUIC_ENCODE_PROBE native_datagram={native} payload_bytes={} allocations={allocations}", data.len());
+            assert_eq!(allocations, 1, "one buffer owns the complete packet");
+        }
     }
 
     #[test]
@@ -1998,9 +2016,9 @@ mod tests {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = socket.local_addr().unwrap().port();
         let (report, captured) = std::sync::mpsc::channel();
-        // 1400B body +17B first header +11B continuation header.
+        // Reliable mode: one complete Packet with a17B header and1400B body.
         let peer =
-            std::thread::spawn(move || tuic_test_peer(socket, None, None, Some((1428, report))));
+            std::thread::spawn(move || tuic_test_peer(socket, None, None, Some((1417, report))));
         let server = Server {
             kind: "TUIC".into(),
             host: "127.0.0.1".into(),
@@ -2035,24 +2053,13 @@ mod tests {
             1,
             "all fragments must use one reliable stream"
         );
-        let mut wire = messages[0].as_slice();
-        let mut payload = Vec::new();
-        for index in 0..2 {
-            assert_eq!(&wire[..2], &[5, 2]);
-            assert_eq!(&wire[6..8], &[2, index]);
-            let size = u16::from_be_bytes([wire[8], wire[9]]) as usize;
-            let head = if index == 0 {
-                assert_eq!(&wire[10..17], &[1, 127, 0, 0, 1, 0, 9]);
-                17
-            } else {
-                assert_eq!(wire[10], 0xff);
-                11
-            };
-            payload.extend_from_slice(&wire[head..head + size]);
-            wire = &wire[head + size..];
-        }
-        assert!(wire.is_empty());
-        assert_eq!(payload, vec![0x5a; 1400]);
+        let wire = &messages[0];
+        assert_eq!(wire.len(), 1417);
+        assert_eq!(&wire[..2], &[5, 2]);
+        assert_eq!(&wire[6..8], &[1, 0]);
+        assert_eq!(u16::from_be_bytes([wire[8], wire[9]]), 1400);
+        assert_eq!(&wire[10..17], &[1, 127, 0, 0, 1, 0, 9]);
+        assert_eq!(&wire[17..], vec![0x5a; 1400]);
     }
 
     /// `closeSocket:` on a TUIC channel: the peer observes a real
