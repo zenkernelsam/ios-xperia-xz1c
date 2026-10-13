@@ -363,6 +363,9 @@ struct Slot {
 }
 
 struct St {
+    /// Last session/member owner left. The pump must release its I/O even
+    /// when a pool retired the session while the peer remains connected.
+    owner_gone: bool,
     slots: HashMap<u32, Slot>,
     /// `map` — nghttp2 stream id → member conn id.
     h2map: HashMap<u32, u32>,
@@ -706,6 +709,9 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: UdpSocket, core: Arc<Core>) {
     loop {
         {
             let mut st = core.st.lock().unwrap();
+            if st.owner_gone {
+                return;
+            }
             if !st.out.is_empty() {
                 inflight.extend(st.out.drain(..));
             }
@@ -817,6 +823,17 @@ pub(crate) struct H2MuxSession {
     core: Arc<Core>,
 }
 
+impl Drop for H2MuxSession {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.core.st.lock() {
+            st.owner_gone = true;
+        }
+        // The pump watches this socket in both read and write parks. A
+        // retired pool entry must not keep its transport and thread alive.
+        let _ = self.core.kick_wr.send(&[0]);
+    }
+}
+
 impl H2MuxSession {
     /// `muxSessionDidHandshake`'s eager half: dial the transport, TLS-wrap
     /// it with the h2 ALPN set when the server/plugin asks, write preface +
@@ -921,6 +938,7 @@ impl H2MuxSession {
         let sess = Arc::new(H2MuxSession {
             core: Arc::new(Core {
                 st: Mutex::new(St {
+                    owner_gone: false,
                     slots: HashMap::new(),
                     h2map: HashMap::new(),
                     order: VecDeque::new(),
@@ -1249,6 +1267,7 @@ mod tests {
     /// `member_write_locked`/`handle_frame` directly.
     fn st(grpc: bool, padding: bool) -> St {
         St {
+            owner_gone: false,
             slots: HashMap::new(),
             h2map: HashMap::new(),
             order: VecDeque::new(),
@@ -1876,6 +1895,40 @@ mod tests {
         }
         drop(m1);
         drop(m2);
+    }
+
+    #[test]
+    fn last_member_releases_a_session_retired_from_its_pool() {
+        let (tx, rx) = mpsc::channel();
+        let (port, peer) = echo_peer("200", 0, tx);
+        let sess = H2MuxSession::connect_promoted(&live_srv("h2", port)).unwrap();
+        let core = Arc::downgrade(&sess.core);
+        let mut member = sess.open().unwrap();
+        // Simulate removing a full/expired session from the pool. Its live
+        // member still owns it and must continue exchanging bytes.
+        drop(sess);
+        member.write_all(b"still-live").unwrap();
+        let mut reply = [0u8; 10];
+        member.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"still-live");
+        drop(member);
+        // The peer reports frames until it observes real transport EOF.
+        let deadline = Instant::now() + crate::testscale::dur_secs(2);
+        loop {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!("orphaned H2 transport stayed open"),
+            }
+        }
+        peer.join().unwrap();
+        while core.strong_count() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "orphaned H2 pump retained its core"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]

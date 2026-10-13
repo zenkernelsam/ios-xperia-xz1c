@@ -2,6 +2,15 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Carrier composition and H2 owner teardown validated — b9bc76a5
+
+- Production3ac693cc (SHA7d1abcf5,11,948,544B; build279.84s/imports0) completed the expanded22-configuration screen:13 configurations passed every bulk cell and64-connection idle check;9 remain incomplete. AnyTLS now passes upload/download c1/c8 and64 live idle connections (14.22MiB,66 threads). `docs/PROTOCOL_CORE_FIXES_2026-10-13.md` records all results and failures, without declaring original performance equivalence.
+- VLESS TLS/WS default timeouts became complete successes in a forced-poll1MiB diagnostic. VMess TLS/WS still exposed unsent carrier tails.17 facades now preserve the carrier's threading restriction; facades sharing one I/O mutex (WS,Snell4/5/6,plain H2 wrapper) explicitly require poll. Plain TCP fast paths remain eligible. VMess/WS/record/SSR/Snell/AnyTLS flushes now drive underlying buffered carriers and queued carrier writes remain visible.
+- TLS full-buffer zero acceptance now returns WouldBlock after attempting pending TLS output, matching Write semantics and avoiding false H2/obfs transport closure. A gated regression verifies no plaintext was accepted; existing wire-alert/FIN assertions remain intact.
+- H2 had an orphan pump holding Core/TCP after the last session/member owner disappeared. Drop marks owner_gone and kicks either read/write park; a live member survives pool retirement, then final drop causes peer-observed EOF and releases Core. IDA corpus0x1000fd0a8 invokes invalidateIfNeededForDealloc; the production baseline retained2 transports despite1 idle pool entry.
+- Sourceb9bc76a5a3354ce45ea7509dd30ce4a8e9dbbdd4519c605a30f9d159b93768fb: debug build exit0,34.76s; affected suites plus explicit interop692 unique passed,0 failed,all exits0/source stable (`transport-compose-validation-v1.json`). TLS42/0,backend515/0,H2mux28/0,I/O15/0,inbound85/0 and20 explicitly run sing-box cases overlap as recorded. Production validation for this batch is pending.
+- Additional open cases: SS2022 peer says missing payload/padding; Hy1's concurrent test hit local TCP-connect failures including at the independent peer's origin dial; gRPC bulk still needs after validation. IDA MCP endpoint13337 is currently unavailable (connection refused); the read-only corpus remains available.
+
 ### Shared TLS truncation repaired — 3ac693cc, production remeasurement next
 
 - Production0b4eb585 built successfully in218.63s:11,948,032B,SHA37f8e7a4b3a71350c0a251d753a73311a456e37347eec96e4674326e768ef170; import inspection exit0/no libunwind.dll. Its same-client follow-up found AnyTLS upload complete but download EOF after78,671B; do not call AnyTLS fully repaired on that build.
