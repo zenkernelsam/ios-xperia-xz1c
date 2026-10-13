@@ -375,6 +375,11 @@ impl Write for H2Stream {
 }
 
 impl Stream for H2Stream {
+    // This facade shares one I/O lock across both directions.
+    fn shareable_across_threads(&self) -> bool {
+        false
+    }
+
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
         Ok(Box::new(H2Stream { s: self.s.clone() }))
     }

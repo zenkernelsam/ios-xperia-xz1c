@@ -930,7 +930,7 @@ impl Write for TlsStream {
                 Ok(n) => n,
                 // The session's own buffer is full: nothing was accepted, so the
                 // caller keeps its plaintext and retries.
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(0),
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => 0,
                 Err(e) => return Err(e),
             }
         };
@@ -938,7 +938,14 @@ impl Write for TlsStream {
         // caller's, so a would-block while flushing is not its error to handle -
         // reporting one here would make it resend plaintext we already took.
         push(&mut s.io)?;
-        Ok(n)
+        if n == 0 {
+            // A nonempty write accepted nothing. Signal backpressure using
+            // the Write contract, so carriers do not mistake this for a
+            // closed transport. The pending TLS queue was still driven above.
+            Err(io::ErrorKind::WouldBlock.into())
+        } else {
+            Ok(n)
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -1363,6 +1370,17 @@ mod tests {
 
         // Neither the ClientHello nor the alert can pass the closed gate.
         s.set_nonblocking(true).unwrap();
+        {
+            let mut state = s.inner.lock().unwrap();
+            state.io.conn.set_buffer_limit(Some(0));
+        }
+        let error = s
+            .dup()
+            .unwrap()
+            .write(b"not-accepted")
+            .expect_err("a full TLS buffer must report backpressure, not WriteZero");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        s.inner.lock().unwrap().io.conn.set_buffer_limit(None);
         // Stuck queue -> backpressure, never a FIN ahead of the alert.
         let e = s
             .shutdown_write()

@@ -485,11 +485,20 @@ impl Write for SsrStream {
         let mut guard = self.w.lock().expect("ssr write side");
         let w: &mut SsrWrite = &mut guard;
         let mut io = self.io.lock().expect("ssr transport");
-        write_pending(&mut **io, &mut w.out, &mut w.out_off)
+        write_pending(&mut **io, &mut w.out, &mut w.out_off)?;
+        io.flush()
     }
 }
 
 impl Stream for SsrStream {
+    // Framing preserves the underlying transport's scheduling constraint.
+    fn shareable_across_threads(&self) -> bool {
+        self.io
+            .lock()
+            .expect("ssr transport")
+            .shareable_across_threads()
+    }
+
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
         let inner = self.io.lock().expect("ssr transport").dup()?;
         Ok(Box::new(SsrStream {
@@ -508,10 +517,11 @@ impl Stream for SsrStream {
     }
 
     fn wants_write(&self) -> bool {
-        match self.w.lock() {
+        let queued = match self.w.lock() {
             Ok(w) => !w.out.is_empty(),
             Err(_) => false,
-        }
+        };
+        queued || self.io.lock().expect("ssr transport").wants_write()
     }
 
     fn shutdown_write(&self) -> io::Result<()> {

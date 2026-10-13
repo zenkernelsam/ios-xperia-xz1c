@@ -662,7 +662,8 @@ impl WsStream {
         let w: &mut WsWrite = &mut guard;
         let mut io = self.io.lock().expect("transport");
         w.out.extend_from_slice(&control_frame(9, 0));
-        write_pending(&mut **io, &mut w.out, &mut w.out_off)
+        write_pending(&mut **io, &mut w.out, &mut w.out_off)?;
+        io.flush()
     }
 
     /// `websocketClose` — the 1000 close frame, once.
@@ -785,6 +786,11 @@ impl Write for WsStream {
 }
 
 impl Stream for WsStream {
+    // This facade shares one I/O lock across both directions.
+    fn shareable_across_threads(&self) -> bool {
+        false
+    }
+
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
         Ok(Box::new(WsStream {
             io: Arc::clone(&self.io),
@@ -802,10 +808,11 @@ impl Stream for WsStream {
     }
 
     fn wants_write(&self) -> bool {
-        match self.w.lock() {
+        let queued = match self.w.lock() {
             Ok(w) => !w.out.is_empty(),
             Err(_) => false,
-        }
+        };
+        queued || self.io.lock().expect("transport").wants_write()
     }
 
     fn shutdown_write(&self) -> io::Result<()> {

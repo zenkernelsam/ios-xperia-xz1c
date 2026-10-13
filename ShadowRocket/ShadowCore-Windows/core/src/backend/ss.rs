@@ -1935,11 +1935,20 @@ impl Write for RecordStream {
         let mut guard = self.w.lock().expect("write side");
         let w: &mut WriteSide = &mut guard;
         let mut io = self.io.lock().expect("transport");
-        write_pending(&mut **io, &mut w.out, &mut w.out_off)
+        write_pending(&mut **io, &mut w.out, &mut w.out_off)?;
+        io.flush()
     }
 }
 
 impl Stream for RecordStream {
+    // Framing preserves the underlying transport's scheduling constraint.
+    fn shareable_across_threads(&self) -> bool {
+        self.io
+            .lock()
+            .expect("transport")
+            .shareable_across_threads()
+    }
+
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
         Ok(Box::new(RecordStream {
             io: Arc::new(Mutex::new(self.io.lock().expect("transport").dup()?)),
@@ -1957,10 +1966,11 @@ impl Stream for RecordStream {
     }
 
     fn wants_write(&self) -> bool {
-        match self.w.lock() {
+        let queued = match self.w.lock() {
             Ok(w) => !w.out.is_empty(),
             Err(_) => false,
-        }
+        };
+        queued || self.io.lock().expect("transport").wants_write()
     }
 
     fn shutdown_write(&self) -> io::Result<()> {

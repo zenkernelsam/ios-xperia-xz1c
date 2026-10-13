@@ -447,6 +447,11 @@ impl Write for HttpObfs {
 }
 
 impl Stream for HttpObfs {
+    // Framing preserves the underlying transport's scheduling constraint.
+    fn shareable_across_threads(&self) -> bool {
+        self.inner.shareable_across_threads()
+    }
+
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
         Ok(Box::new(HttpObfs {
             inner: self.inner.dup()?,
@@ -468,6 +473,14 @@ impl Stream for HttpObfs {
 
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         self.inner.set_nonblocking(on)
+    }
+
+    fn poll_socket(&self) -> Option<crate::poller::Socket> {
+        self.inner.poll_socket()
+    }
+
+    fn wants_write(&self) -> bool {
+        self.inner.wants_write()
     }
 }
 

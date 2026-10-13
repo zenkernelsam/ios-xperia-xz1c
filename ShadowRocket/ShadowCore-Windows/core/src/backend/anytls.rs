@@ -528,7 +528,9 @@ impl Write for AnyTlsStream {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.core.lock().expect("anytls session").drain()
+        let mut c = self.core.lock().expect("anytls session");
+        c.drain()?;
+        c.s.flush()
     }
 }
 

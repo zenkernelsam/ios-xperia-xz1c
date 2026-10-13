@@ -337,6 +337,11 @@ impl std::io::Write for ResponseStrip {
 }
 
 impl crate::io_util::Stream for ResponseStrip {
+    // Framing preserves the underlying transport's scheduling constraint.
+    fn shareable_across_threads(&self) -> bool {
+        self.io.shareable_across_threads()
+    }
+
     fn dup(&self) -> std::io::Result<Box<dyn crate::io_util::Stream>> {
         let mut d = ResponseStrip::new(self.io.dup()?, self.accept_any);
         d.strip.buf = self.strip.buf[self.strip.off..].to_vec();
@@ -453,6 +458,11 @@ impl std::io::Write for HttpWrap {
 }
 
 impl crate::io_util::Stream for HttpWrap {
+    // Framing preserves the underlying transport's scheduling constraint.
+    fn shareable_across_threads(&self) -> bool {
+        self.io.shareable_across_threads()
+    }
+
     fn dup(&self) -> std::io::Result<Box<dyn crate::io_util::Stream>> {
         let mut d = HttpWrap::new(self.io.dup()?, &self.srv, self.tls, self.accept_any);
         d.wrote = self.wrote;
@@ -745,6 +755,11 @@ impl std::io::Write for TlsObfs {
 }
 
 impl crate::io_util::Stream for TlsObfs {
+    // Framing preserves the underlying transport's scheduling constraint.
+    fn shareable_across_threads(&self) -> bool {
+        self.io.shareable_across_threads()
+    }
+
     fn dup(&self) -> std::io::Result<Box<dyn crate::io_util::Stream>> {
         let mut d = TlsObfs::new(self.io.dup()?, self.host.clone());
         // The hello-sent flag carries over (a second hello would corrupt
@@ -873,6 +888,11 @@ impl std::io::Write for SeedStream {
 }
 
 impl crate::io_util::Stream for SeedStream {
+    // Framing preserves the underlying transport's scheduling constraint.
+    fn shareable_across_threads(&self) -> bool {
+        self.io.shareable_across_threads()
+    }
+
     fn dup(&self) -> std::io::Result<Box<dyn crate::io_util::Stream>> {
         Ok(Box::new(SeedStream::new(
             self.head[self.off..].to_vec(),

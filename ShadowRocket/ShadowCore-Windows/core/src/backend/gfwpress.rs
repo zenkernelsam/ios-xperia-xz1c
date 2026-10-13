@@ -412,6 +412,11 @@ pub struct GfwStream {
 }
 
 impl Stream for GfwStream {
+    // Framing preserves the underlying transport's scheduling constraint.
+    fn shareable_across_threads(&self) -> bool {
+        self.io.shareable_across_threads()
+    }
+
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
         Ok(Box::new(GfwStream {
             w: self.w.clone(),
@@ -460,7 +465,7 @@ impl Write for GfwStream {
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        self.io.flush()
     }
 }
 

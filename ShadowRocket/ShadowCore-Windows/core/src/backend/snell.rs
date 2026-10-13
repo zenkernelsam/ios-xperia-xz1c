@@ -768,6 +768,11 @@ impl Write for Snell13 {
 }
 
 impl Stream for Snell13 {
+    // Framing preserves the underlying transport's scheduling constraint.
+    fn shareable_across_threads(&self) -> bool {
+        self.inner.shareable_across_threads()
+    }
+
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
         // The status byte is consumed once per association, so a dup shares
         // the seen flag's effect through the shared inner stream.
@@ -964,11 +969,17 @@ impl Write for Snell45 {
         let mut g = self.w.lock().expect("write side");
         let w: &mut W45 = &mut g;
         let mut io = self.tcp.lock().expect("transport");
-        write_pending(&mut **io, &mut w.out, &mut w.out_off)
+        write_pending(&mut **io, &mut w.out, &mut w.out_off)?;
+        io.flush()
     }
 }
 
 impl Stream for Snell45 {
+    // This facade shares one I/O lock across both directions.
+    fn shareable_across_threads(&self) -> bool {
+        false
+    }
+
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
         Ok(Box::new(Snell45 {
             tcp: Arc::clone(&self.tcp),
@@ -1390,15 +1401,18 @@ impl Write for Snell6 {
     fn flush(&mut self) -> io::Result<()> {
         let mut g = self.w.lock().expect("write side");
         let w: &mut W6 = &mut g;
-        write_pending(
-            &mut **self.tcp.lock().expect("transport"),
-            &mut w.out,
-            &mut w.out_off,
-        )
+        let mut io = self.tcp.lock().expect("transport");
+        write_pending(&mut **io, &mut w.out, &mut w.out_off)?;
+        io.flush()
     }
 }
 
 impl Stream for Snell6 {
+    // This facade shares one I/O lock across both directions.
+    fn shareable_across_threads(&self) -> bool {
+        false
+    }
+
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
         Ok(Box::new(Snell6 {
             tcp: Arc::clone(&self.tcp),

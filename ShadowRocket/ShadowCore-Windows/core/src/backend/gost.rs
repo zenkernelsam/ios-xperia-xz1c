@@ -123,6 +123,11 @@ struct GostStream {
 }
 
 impl Stream for GostStream {
+    // Framing preserves the underlying transport's scheduling constraint.
+    fn shareable_across_threads(&self) -> bool {
+        self.io.shareable_across_threads()
+    }
+
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
         Ok(Box::new(GostStream {
             io: self.io.dup()?,

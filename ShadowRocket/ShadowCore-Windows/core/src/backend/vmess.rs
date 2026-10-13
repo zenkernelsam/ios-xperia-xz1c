@@ -2242,11 +2242,17 @@ impl Write for VmessStream {
     fn flush(&mut self) -> io::Result<()> {
         let mut guard = self.w.lock().expect("write side");
         let w: &mut WriteSide = &mut guard;
-        write_pending(&mut *self.inner, &mut w.out, &mut w.out_off)
+        write_pending(&mut *self.inner, &mut w.out, &mut w.out_off)?;
+        self.inner.flush()
     }
 }
 
 impl Stream for VmessStream {
+    // Framing preserves the underlying transport's scheduling constraint.
+    fn shareable_across_threads(&self) -> bool {
+        self.inner.shareable_across_threads()
+    }
+
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
         Ok(Box::new(VmessStream {
             inner: self.inner.dup()?,
@@ -2678,6 +2684,11 @@ impl Write for EncVlessStream {
 }
 
 impl Stream for EncVlessStream {
+    // Framing preserves the underlying transport's scheduling constraint.
+    fn shareable_across_threads(&self) -> bool {
+        self.inner.shareable_across_threads()
+    }
+
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
         Ok(Box::new(EncVlessStream {
             inner: self.inner.dup()?,
@@ -2799,6 +2810,11 @@ impl Write for VlessStream {
 }
 
 impl Stream for VlessStream {
+    // Framing preserves the underlying transport's scheduling constraint.
+    fn shareable_across_threads(&self) -> bool {
+        self.inner.shareable_across_threads()
+    }
+
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
         Ok(Box::new(VlessStream {
             inner: self.inner.dup()?,
