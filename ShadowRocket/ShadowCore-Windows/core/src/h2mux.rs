@@ -698,12 +698,41 @@ fn die(core: &Core, st: &mut St, reason: &str, clean: bool) {
     core.cv.notify_all();
 }
 
+/// One owned wire batch. A partial write advances a cursor; it never moves
+/// the unsent suffix. Swapping the next batch also hands the empty allocation
+/// back to the producer, avoiding a copy while the session mutex is held.
+#[derive(Default)]
+struct EgressBatch {
+    bytes: Vec<u8>,
+    sent: usize,
+}
+
+impl EgressBatch {
+    fn is_empty(&self) -> bool {
+        self.sent == self.bytes.len()
+    }
+
+    fn take_next(&mut self, pending: &mut Vec<u8>) {
+        if self.is_empty() && !pending.is_empty() {
+            self.bytes.clear();
+            self.sent = 0;
+            std::mem::swap(&mut self.bytes, pending);
+        }
+    }
+
+    fn write_once(&mut self, io: &mut (impl Write + ?Sized)) -> io::Result<usize> {
+        let n = io.write(&self.bytes[self.sent..])?;
+        self.sent += n;
+        Ok(n)
+    }
+}
+
 /// The session thread — `tcpSocket:didReadData:withTag:` plus the write
 /// queue's drain. The transport runs nonblocking so a shared-state TLS
 /// session never starves member writes; poll() waits on the descriptor,
 /// the writer kick pipe, and the 30s ping deadline.
 fn pump(mut io: Box<dyn Stream>, kick_rd: UdpSocket, core: Arc<Core>) {
-    let mut inflight: Vec<u8> = Vec::new();
+    let mut inflight = EgressBatch::default();
     let mut next_ping = Instant::now() + PING_EVERY;
     let mut tmp = [0u8; 16 * 1024];
     loop {
@@ -712,25 +741,20 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: UdpSocket, core: Arc<Core>) {
             if st.owner_gone {
                 return;
             }
-            if !st.out.is_empty() {
-                inflight.extend(st.out.drain(..));
-            }
+            inflight.take_next(&mut st.out);
             if st.dead.is_some() && inflight.is_empty() {
                 core.cv.notify_all();
                 return;
             }
         }
         if !inflight.is_empty() {
-            match io.write(&inflight) {
+            match inflight.write_once(&mut *io) {
                 Ok(0) => {
                     let mut st = core.st.lock().unwrap();
                     die(&core, &mut st, "h2 session write", false);
                     return;
                 }
-                Ok(n) => {
-                    inflight.drain(..n);
-                    continue;
-                }
+                Ok(_) => continue,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     let io_sock = io.poll_socket().unwrap_or(crate::poller::INVALID_SOCKET);
@@ -1264,6 +1288,75 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::mpsc;
     use std::thread;
+
+    #[test]
+    fn egress_batch_keeps_short_write_storage_and_order() {
+        struct ShortWriter {
+            wire: Vec<u8>,
+            expected_ptr: usize,
+            blocked: bool,
+        }
+        impl Write for ShortWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                assert_eq!(
+                    buf.as_ptr() as usize,
+                    self.expected_ptr,
+                    "a partial write moved or recopied the unsent suffix"
+                );
+                if self.blocked {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                let n = buf.len().min(17);
+                self.wire.extend_from_slice(&buf[..n]);
+                self.expected_ptr += n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let first: Vec<u8> = (0..4096).map(|n| (n * 29) as u8).collect();
+        let mut pending = first.clone();
+        let first_ptr = pending.as_ptr() as usize;
+        let mut batch = EgressBatch::default();
+        batch.take_next(&mut pending);
+        assert!(pending.is_empty());
+        let mut sink = ShortWriter {
+            wire: Vec::new(),
+            expected_ptr: first_ptr,
+            blocked: false,
+        };
+        assert_eq!(batch.write_once(&mut sink).unwrap(), 17);
+        pending.extend_from_slice(b"next-batch");
+        let second_ptr = pending.as_ptr() as usize;
+        batch.take_next(&mut pending);
+        assert_eq!(
+            pending, b"next-batch",
+            "new bytes must wait behind the old batch"
+        );
+        sink.blocked = true;
+        assert_eq!(
+            batch.write_once(&mut sink).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        sink.blocked = false;
+        while !batch.is_empty() {
+            batch.write_once(&mut sink).unwrap();
+        }
+        assert_eq!(sink.wire, first);
+        batch.take_next(&mut pending);
+        assert_eq!(
+            pending.as_ptr() as usize,
+            first_ptr,
+            "producer should reuse the emptied allocation"
+        );
+        assert!(pending.is_empty());
+        sink.expected_ptr = second_ptr;
+        while !batch.is_empty() {
+            batch.write_once(&mut sink).unwrap();
+        }
+        assert_eq!(&sink.wire[first.len()..], b"next-batch");
+    }
 
     /// A `St` with no transport behind it — the state machine tests drive
     /// `member_write_locked`/`handle_frame` directly.
@@ -1799,17 +1892,40 @@ mod tests {
         max_datas: usize,
         saw: mpsc::Sender<(u8, u32, Vec<u8>)>,
     ) -> (u16, thread::JoinHandle<()>) {
+        fn send_or_closed(socket: &mut TcpStream, data: &[u8]) -> bool {
+            match socket.write_all(data) {
+                Ok(()) => true,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::WriteZero
+                    ) =>
+                {
+                    false
+                }
+                Err(e) => panic!("h2 fixture write: {e}"),
+            }
+        }
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let h = thread::spawn(move || {
             let (mut c, _) = l.accept().unwrap();
+            c.set_read_timeout(Some(crate::testscale::dur_secs(5)))
+                .unwrap();
+            c.set_write_timeout(Some(crate::testscale::dur_secs(5)))
+                .unwrap();
             let mut pre = [0u8; 24];
             c.read_exact(&mut pre).unwrap();
             assert_eq!(&pre, h2::PREFACE);
             // Client SETTINGS must lead; answer ours + read on.
             let (t, _, _, _) = h2::read_frame(&mut c).unwrap();
             assert_eq!(t, h2::SETTINGS);
-            c.write_all(&h2::frame(h2::SETTINGS, 0, 0, &[])).unwrap();
+            if !send_or_closed(&mut c, &h2::frame(h2::SETTINGS, 0, 0, &[])) {
+                return;
+            }
             let mut dec = hpack::Decoder::new();
             let mut datas = 0usize;
             let mut fin_sent = false;
@@ -1820,21 +1936,44 @@ mod tests {
                 };
                 match typ {
                     h2::SETTINGS if flags & h2::FLAG_ACK == 0 => {
-                        c.write_all(&h2::frame(h2::SETTINGS, h2::FLAG_ACK, 0, &[]))
-                            .unwrap();
+                        if !fin_sent
+                            && !send_or_closed(
+                                &mut c,
+                                &h2::frame(h2::SETTINGS, h2::FLAG_ACK, 0, &[]),
+                            )
+                        {
+                            return;
+                        }
                     }
                     h2::HEADERS => {
                         let _ = dec.decode(&payload).unwrap();
                         let block = hpack::encode(&[(":status", status)]);
-                        c.write_all(&h2::frame(h2::HEADERS, h2::FLAG_END_HEADERS, sid, &block))
-                            .unwrap();
+                        if !fin_sent
+                            && !send_or_closed(
+                                &mut c,
+                                &h2::frame(h2::HEADERS, h2::FLAG_END_HEADERS, sid, &block),
+                            )
+                        {
+                            return;
+                        }
                         let _ = saw.send((typ, sid, payload));
                     }
                     h2::DATA => {
-                        c.write_all(&h2::frame(h2::DATA, 0, sid, &payload)).unwrap();
-                        if flags & h2::FLAG_END_STREAM != 0 {
-                            c.write_all(&h2::frame(h2::DATA, h2::FLAG_END_STREAM, sid, &[]))
-                                .unwrap();
+                        if !fin_sent
+                            && !send_or_closed(&mut c, &h2::frame(h2::DATA, 0, sid, &payload))
+                        {
+                            return;
+                        }
+                        if !fin_sent && flags & h2::FLAG_END_STREAM != 0 {
+                            // Final-owner cancellation may race this reply.
+                            // It closes the real transport; it is not a
+                            // fixture panic or evidence that the pump leaked.
+                            if !send_or_closed(
+                                &mut c,
+                                &h2::frame(h2::DATA, h2::FLAG_END_STREAM, sid, &[]),
+                            ) {
+                                return;
+                            }
                         }
                         let _ = saw.send((typ, sid, payload));
                         datas += 1;
@@ -1940,7 +2079,7 @@ mod tests {
         member.read_exact(&mut reply).unwrap();
         assert_eq!(&reply, b"still-live");
         drop(member);
-        // The peer reports frames until it observes real transport EOF.
+        // The peer reports frames until it observes real transport closure.
         let deadline = Instant::now() + crate::testscale::dur_secs(2);
         loop {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {

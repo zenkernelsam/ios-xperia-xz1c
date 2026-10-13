@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H2 egress copy reduction validated — c04904ef; production A/B pending
+
+- Same-binary64MiB/warmup+7 driver experiment: default VMess-h2 completed (c8U/D134.80/57.65MiB/s,27.82/54.42cycles per byte; process peak commit60.85MiB;64 idle connections26.73MiB/139 threads). Forced poll completed U1/U8/D1 but D8 hit a native loopback TCP-connect timeout. Keep its failed result; it does not justify a default-driver change. Remaining driver pairs were not run after that failure.
+- Source inspection found St.out copied into inflight under the session mutex on every pass and Vec::drain moving the unsent suffix after every partial socket write. EgressBatch now owns a fixed FIFO batch, advances an offset, and exchanges empty allocations with St.out only between batches. This removes those two copies, not all HTTP2 copies or unbounded application-queue concerns.
+- Sourcec04904ef8f550cc00126273842c96d3f437428d70b64ab05a38b410037ab5c3c: debug build exit0,21.89s; H2mux30/0,VMess22/0,HTTP2 9/0 and14 explicit sing-box stream cases all exit0/source stable (`h2-egress-validation-v2.json`). The regression verifies buffer addresses across short writes/WouldBlock, allocation reuse, and exact batch order.
+- V1 H2 suite29/1 was an echo-fixture cancellation race: a final-owner drop closed/reset the transport while the fixture unconditionally wrote END_STREAM back. V2 treats terminal connection errors as closure and preserves all live-member byte and Core-release assertions, with bounded fixture socket I/O. Failed logs remain. Production A/B for the copy change is next; existing22/22 results remain attributed to b4e78efa.
+
 ### Same-binary protocol screening verified22/22 — b4e78efa (goal still active)
 
 - Production sourceb4e78efa542e531615d80068bb39cc38a94f07957e0b191247150bf6808f766c built in226.79s,exit0. Executable11,951,104B/11.40MiB,SHA65bdd2c0710332b61d80e618241bd77fb91bbacdc5b9fbcf9d81ab6c0cd336f4; import inspection0,no libunwind.dll (`release-record-bounds-v1.json`). Code checkpoint9750321b.
