@@ -2,6 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Completed DoQ receive records retire — 7f642a67, TUIC follow-up next
+
+- Three live regressions first fail on source7373775c: RFC9250,Draft DoQ,DoH3 each retain64 completion records after64 byte-checked replies (0/3,exit101). Add explicit receive-owner retirement to the existing FIN/close paths, including H3 content-length delivery that can remove the request before FIN. Active readers still retain EOF; no send-side reset or extra lock is introduced.
+- Source7f642a6728dd8894ff40c62e97c6e521ec0a66e4d2fd2bcbcc0a68c1d531ccf9: debug24.61s,exit0; DoQ17/0 and shared QUIC17/0,all exits0/source stable. The existing separate500-query live probe also passes and retains0 completion records, versus500 before (`doq-retirement-results-v1.json`). This is a bound on internal history, not a measured whole-process RAM reduction or speed claim.
+- Continue the same ownership audit in TUIC UDP stream mode and shared HTTP3/XHTTP3 close hooks. Production build is pending the combined batch; do not use the rejected high-resolution-wait executable as the final candidate. Goal remains WORKING across protocols.
+
 ### Reject precise-wait overhead; retain socket lifetime repair — 7599ef5c
 
 - High-resolution peek/timer candidatebb3df1a8 is rejected: all chosen64MiB/7-run Hy2/TUIC cells deliver correct bytes, but no uniform throughput benefit is demonstrated and64 live connections require128 extra handles. Hy2 U/c1 reverse-order recheck: candidate20.11 vs old21.57MiB/s; direct392.01 vs524.78. The initial larger regression is not cleanly attributable to code, and neither comparison proves a gain. Hy1 also passes four16MiB/3-run cells plus64 idle connections. `quic-highres-performance-comparison-v1.json` records the rejection and retains every sample/failure.

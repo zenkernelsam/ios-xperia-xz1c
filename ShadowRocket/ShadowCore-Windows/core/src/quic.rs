@@ -787,6 +787,20 @@ impl Quic {
         self.closed_recv.contains(&id)
     }
 
+    /// The application has retired this receive-side owner. Keep EOF while
+    /// a reader still owns the stream, then release its completion/readiness
+    /// records instead of retaining every historical ID for the connection.
+    /// This does not reset the independent send side or discard live data.
+    pub fn retire_receive(&mut self, id: StreamId) {
+        self.closed_recv.remove(&id);
+        self.readable.remove(&id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_receive_records(&self) -> usize {
+        self.closed_recv.len()
+    }
+
     /// `SSL_get0_alpn_selected` — the negotiated ALPN, once the handshake
     /// has completed (`notifyDidHandshake` reads it to pick the DoQ mode).
     pub fn alpn(&self) -> Option<Vec<u8>> {

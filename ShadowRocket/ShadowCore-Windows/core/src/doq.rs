@@ -538,6 +538,7 @@ impl Socket {
             if fin {
                 // `stream_close` frees the request — partial state drops.
                 self.doq.remove(&sid);
+                self.q.retire_receive(sid);
             }
             return;
         }
@@ -560,12 +561,16 @@ impl Socket {
             }
             if fin {
                 self.draft.remove(&sid);
+                self.q.retire_receive(sid);
             }
             return;
         }
         // A stream that is not ours — drain it so flow control stays honest.
         let mut scratch = [0u8; 4096];
         while matches!(self.q.stream_read(sid, &mut scratch), Ok(n) if n > 0) {}
+        if self.q.stream_closed(sid) {
+            self.q.retire_receive(sid);
+        }
     }
 
     /// Read a stream dry; `(bytes, peer_finished)`.
@@ -590,6 +595,7 @@ impl Socket {
         } else {
             self.doq.remove(&sid);
             self.draft.remove(&sid);
+            self.q.retire_receive(sid);
         }
     }
 
@@ -683,6 +689,9 @@ impl Socket {
     /// `sub_1001D02B8` — `stream_close`: `resp != nil && ok && len >= 3 &&
     /// (clen == 0 || len == clen)` delivers, anything else fails the query.
     fn h3_close(&mut self, sid: StreamId) {
+        // Content-length delivery can already have removed the request
+        // before FIN arrives. The transport record still belongs to it.
+        self.q.retire_receive(sid);
         let Some(req) = self.h3req.remove(&sid) else {
             return;
         };
@@ -756,6 +765,7 @@ impl Socket {
                 let role = h3s.uni_role.get(&sid).copied();
                 h3s.uni_pending.remove(&sid);
                 h3s.uni_role.remove(&sid);
+                self.q.retire_receive(sid);
                 if role == Some(h3::STREAM_CONTROL) || (!h3s.got_settings && role.is_none()) {
                     self.dead
                         .get_or_insert("doq h3 control stream closed".to_string());
@@ -1626,6 +1636,72 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             }
             _ => panic!("no query observed"),
         }
+    }
+
+    #[test]
+    fn live_rfc9250_requests_retire_receive_records() {
+        check_completed_request_retirement(0);
+    }
+
+    #[test]
+    fn live_draft_requests_retire_receive_records() {
+        check_completed_request_retirement(1);
+    }
+
+    #[test]
+    fn live_doh3_requests_retire_receive_records() {
+        check_completed_request_retirement(2);
+    }
+
+    fn check_completed_request_retirement(mode: u8) {
+        let alpn = match mode {
+            0 => b"doq".to_vec(),
+            1 => b"doq-i02".to_vec(),
+            _ => b"h3".to_vec(),
+        };
+        let (port, _rx) = spawn_peer(vec![alpn], mode);
+        let url = if mode == 2 {
+            format!("h3://127.0.0.1:{port}/dns-query#skip-cert-verify=true")
+        } else {
+            format!("doq://127.0.0.1:{port}#skip-cert-verify=true")
+        };
+        let server = DnsServer::parse(&url).unwrap();
+        let remote = format!("127.0.0.1:{port}").parse().unwrap();
+        let mut s = Socket::connect(&server, remote, None, crate::testscale::dur_secs(3)).unwrap();
+        for i in 0..64 {
+            let id = 0xA000 + i;
+            let query = query_msg(id);
+            let response = s.query(&query, crate::testscale::dur_secs(2)).unwrap();
+            let mut expected = if mode == 2 {
+                vec![0, 0, 0x81, 0x80, 0, 1, 0, 0, 0]
+            } else {
+                let mut reply = query;
+                reply[2..4].copy_from_slice(&[0x81, 0x80]);
+                reply
+            };
+            expected[..2].copy_from_slice(&id.to_be_bytes());
+            assert_eq!(response, expected, "mode {mode}, query {i}");
+        }
+        let deadline = Instant::now() + crate::testscale::dur_secs(2);
+        loop {
+            s.pump_events();
+            if s.doq.is_empty() && s.draft.is_empty() && s.h3req.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "finished request context did not retire"
+            );
+            s.q.poll_wait(Duration::from_millis(10)).unwrap();
+        }
+        // HTTP/3 may retain its few control-stream records. Completed
+        // request history must not grow with successful query count.
+        let allowed = if mode == 2 { 3 } else { 0 };
+        assert!(
+            s.q.retained_receive_records() <= allowed,
+            "mode {mode} kept {} closed receive records after64 completed queries",
+            s.q.retained_receive_records(),
+        );
     }
 
     /// Draft ALPN — unframed raw message both ways.

@@ -4,7 +4,7 @@
 
 后续H2读取预算修补已将VLESS/gRPC慢读测试私有内存约从68.1降至6.0MiB，并通过恢复、中途关闭和正常流量检查。最新源码、结果和被拒绝的性能实验见[HTTP/2内存与性能续修](H2_MEMORY_PERFORMANCE_2026-10-13.md)。下方22配置表保留原版本身份，不冒充最新源码的全量复测。
 
-QUIC续修已完成Hy1/Hy2/TUIC的补充生产检查；高精度等待实验因缺乏端到端收益、增加句柄成本而撤回，保留socket等待生命周期及诊断日志修正。详见[QUIC等待与性能记录](QUIC_WAIT_PERFORMANCE_2026-10-13.md)。DoQ500次请求后保留500条结束记录的问题正在继续修复，不能将此轮定时实验称为协议提速。
+QUIC续修已完成Hy1/Hy2/TUIC的补充生产检查；高精度等待实验因缺乏端到端收益、增加句柄成本而撤回，保留socket等待生命周期及诊断日志修正。详见[QUIC等待与性能记录](QUIC_WAIT_PERFORMANCE_2026-10-13.md)。DoQ/RFC9250、Draft DoQ及DoH3已补请求结束时的记录回收：500次真实DoQ请求后的历史结束标记从500条降到0条，保留活跃读者的EOF；这是内部记录回收验证，尚非整个进程RAM或吞吐收益。见[回收对照](../core/artifacts/packet-tunnel-audit-2026-10-12/doq-retirement-results-v1.json)，TUIC UDP等后续仍在推进。
 
 ## 本次修补
 
