@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Relay copy reduction retained; current production22/22 — 13ce01bc
+
+- Previous goal turn made source/test progress; final paired comparisons now complete. Production source13ce01bc/SHAcb4ceb9e,11,962,368B,build399.29s/exit0/import0. No new locks/threads; fully writable1MiB fixture extra staging allocations1→0 and retained capacity32768→0.209 focused checks pass. Code checkpoint9eee2d75; initial failures remain preserved.
+- Both64MiB/7-run A/B arms pass7/7 configurations,28 cells/196 timed+28 warmups and64 idle connections each. Some throughput/CPU/memory cells improve and some worsen. Shared-peer alternating pairs: VMess TLS U/c1 median ratio0.996; VMess WS D/c8 ratio1.042. The16MiB screen shows TLS/WS D/c8 around46MiB/s; paired16MiB controls reproduce46–48 on the old binary too, with median ratios1.051/1.024 and most samples above300 on both. Bimodality remains unexplained; no stable new regression, uniform speed/RAM gain or original parity is claimed (`relay-direct-final-assessment-v1.json`).
+- First current-exe screen is excluded from the constrained matrix: functional22/22, but initial VLESS affinity0xfffff exceeded the limit and priority was not recorded. V2 enforces limits before launch and checks every sample/idle phase. V2 completed exit0:22 configurations,88 cells,264 timed+88 warmups,64 idle connections each; source/identity/full-byte/SHA/ACK/EOF/cleanup and resource checks pass (`protocol-relay-direct-integrity-v1.json`). Coverage/closeout/progress now identify13ce; prior snapshots/failures remain. See docs/RELAY_COPY_PERFORMANCE_2026-10-13.md.
+- Continue focused TUIC malformed-fragment retirement/assembly work from native backend0x1000c32d8 and caller0x100098938; original packet-ID routing behavior needs separate treatment. Full registry/long-run/UDP-loss/original-runtime parity and full release remain unverified. Goal stays WORKING.
+
 ### Poll relay submits fresh data without eager staging — 13ce01bc; production A/B running
 
 - Previous goal turn made source/test progress and the Git-only heartbeat saved WIP75374089. Its completed build was29.37s/exit0, but I/O16/1 failed the old reclamation sampling boundary; no production acceptance had been observed. The new direct-buffer and partial-tail regressions already passed. Keep `relay-direct-io-v1` and the original0/2 red run.
