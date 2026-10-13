@@ -2,6 +2,14 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H2 slow-reader memory improvement verified in production — 6f79b146
+
+- Production source6f79b146ec808a9f32eeaf30edbe19cae4676261c942335c53385f1b0dc75ca5 built in221.12s,exit0;11,953,664B/11.40MiB,SHAe357edb2289029d620224249e61a5b7d2c21a14ffcbd9b90e7470c07917f71c6; imports0/no new runtime DLL (`release-h2-read-budget-v1.json`). Code checkpointad154ad2.
+- Paused-consumer64MiB probe: VLESS/gRPC private68.09→5.96MiB (-91.25%), process peak commit100.33→6.99MiB. VMess-h2 after9.25MiB; direct control3.41MiB. All3 resume cases deliver exact64MiB/digest/EOF and clean up. All3 deliberate-abort cases retire the old flow and successfully serve a fresh two-PONG connection, with at most the one legitimate H2 pool transport retained. `h2-read-budget-results-v1.json` links the raw records.
+- Normal64MiB/warmup+7 validation completed exit0: VMess-h2,VMess-gRPC,VLESS-gRPC and direct,16 cells/112 timed+16 warmups,plus64 idle connections each. All integrity/cleanup checks pass (`h2-read-budget-throughput-v1`). VMess-h2 c1download94.54MiB/s remains near the95.80 baseline recheck; throughput improvements are not uniform and should not be claimed. The demonstrated result is bounded decoded backlog under slow consumers.
+- New report `docs/H2_MEMORY_PERFORMANCE_2026-10-13.md` separates current6f79 validation from the older b4e78efa22/22 baseline. Fixed egress batching was reverted after a confirmed regression; frame emission's zero-temporary-allocation invariant remains scoped. All failed/intermediate artifacts remain.
+- No owned build/test/probe session is running. Goal remains active: QUIC throughput/CPU, H2 outbound admission and large-message assembly, other protocol active/long-run memory and UDP coverage still need evidence-led work. Do not restart full-document or SS-only audits; do not claim full release or original PacketTunnel performance equivalence.
+
 ### Native H2 delivery budget restored in debug — 6f79b146
 
 - Frame-only productionff37e0e0 passed the three64MiB/7-run H2-family profiles and direct control. VMess-h2 D/c1 recovered to96.62MiB/s after restoring pump batching, versus95.80 old/76.08 rejected combined candidate. Frame encoding alone does not establish a uniform end-to-end speedup; keep its zero-temporary-allocation claim scoped.
