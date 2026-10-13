@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H2 targeted reader notification validated — 8b6e8cac; production pending
+
+- Previous goal turn made code/performance progress. This turn replaces the broadcast after every transport read (including control/partial frames) with member-scoped condition variables. Data notifies the member when its queue becomes nonempty; terminal member events target that member; connection failure notifies all affected members. One small shared notification object per member,existing mutex/thread counts unchanged,no per-payload allocation.
+- Local shutdown of an unopened member was also reproduced as a parked-read hang: h2-reader-red on8061f37d passed the data/terminal control but failed local removal (1/1,exit101). Removal now signals both blocking and FD-based readers before dropping the slot. Test cleanup wakes the actual reader predicate and joins even on failure; old failure remains.
+- Source8b6e8cac436d7f35878db8a2bf0f95c7bbf3709e1978674e84721a1d6de00efe: debug24.30s/exit0; H2mux43/0,VMess22/0,HTTP2 9/0,TUIC20/0,3 TUIC UDP cases,TCP interop14/0,UDP6/0,total117 passed,all exits0/source stable (`h2-reader-validation-v2.json`). Tests cover actual parked readers,data,END_STREAM,RST,non200,clean/error death,local removal,and a broken UDP notifier with working blocking notification.
+- Production comparison is next: one hot stream with idle siblings on the same H2 connection,plus ordinary concurrent traffic. Do not attribute a speedup before measuring. Current executable remains5c77b1e4/SHA880bb3be until build finishes. Sender admission/completion,old UDP anomaly/ID isolation,full release/registry/original parity remain open. Goal stays WORKING.
+
 ### H2 wake optimization verified in production — 5c77b1e4
 
 - Code50b84b41; productionSHA880bb3be,11,971,072B (+512),build243.66s/exit0/import0.114 targeted checks pass. Data wakes8→1 in the burst regression; partial/full reads,rearm,failed-send retry and EOF preserve readiness. No new locks,threads or payload copies.

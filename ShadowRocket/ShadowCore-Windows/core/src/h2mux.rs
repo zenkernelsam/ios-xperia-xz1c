@@ -439,6 +439,8 @@ struct Slot {
     /// Successful data notification, cleared when the receive queue drains.
     /// Failed sends remain eligible for a later retry.
     data_wake_pending: bool,
+    /// Blocking readers of this member, independent of sibling streams.
+    readable: Arc<Condvar>,
     /// Wake pipe write end; end/death retain their existing notifications.
     wake: UdpSocket,
 }
@@ -483,8 +485,6 @@ struct St {
 
 struct Core {
     st: Mutex<St>,
-    /// `avail` — signalled on delivery, member end, session death.
-    cv: Condvar,
     /// Poke for the pump's poll — writers signal fresh egress.
     kick_wr: UdpSocket,
 }
@@ -605,6 +605,9 @@ fn deliver(st: &mut St, conn: u32, payload: &[u8]) -> Result<(), &'static str> {
     };
     let delivered = slot.q.len() - before;
     if delivered != 0 {
+        if before == 0 {
+            slot.readable.notify_all();
+        }
         if !slot.data_wake_pending {
             slot.data_wake_pending = matches!(slot.wake.send(&[0]), Ok(1));
         }
@@ -623,6 +626,7 @@ fn close_stream(st: &mut St, h2sid: u32) {
     };
     if let Some(slot) = st.slots.get_mut(&conn) {
         slot.ended = true;
+        slot.readable.notify_all();
         let _ = slot.wake.send(&[0]);
         if slot.detached {
             st.slots.remove(&conn);
@@ -715,6 +719,7 @@ fn handle_frame(st: &mut St, typ: u8, flags: u8, sid: u32, payload: &[u8]) -> Re
                     if !ok || block.2 {
                         if let Some(slot) = st.slots.get_mut(&conn) {
                             slot.ended = true;
+                            slot.readable.notify_all();
                             let _ = slot.wake.send(&[0]);
                         }
                     }
@@ -773,7 +778,7 @@ fn feed(st: &mut St) -> Result<(), String> {
 /// `muxSessionDidDisconnect:error:` — every member ends, the session stops
 /// taking streams. A clean EOF (`err == nil`) ends members to `Ok(0)`; the
 /// `dead` string is set either way so `usable()` is false.
-fn die(core: &Core, st: &mut St, reason: &str, clean: bool) {
+fn die(_core: &Core, st: &mut St, reason: &str, clean: bool) {
     if st.dead.is_some() {
         return;
     }
@@ -785,9 +790,22 @@ fn die(core: &Core, st: &mut St, reason: &str, clean: bool) {
     }
     st.dead = Some(reason.to_string());
     for slot in st.slots.values_mut() {
+        slot.readable.notify_all();
         let _ = slot.wake.send(&[0]);
     }
-    core.cv.notify_all();
+}
+
+fn receive_bytes(core: &Core, bytes: &[u8]) -> bool {
+    let mut st = core.st.lock().unwrap();
+    st.fbuf.extend_from_slice(bytes);
+    if let Err(reason) = feed(&mut st) {
+        die(core, &mut st, &reason, false);
+        return false;
+    }
+    drop(st);
+    // The frame handlers notify members whose read predicate changed.
+    // Partial frames and connection-level control traffic wake no readers.
+    true
 }
 
 /// The session thread — `tcpSocket:didReadData:withTag:` plus the write
@@ -810,7 +828,9 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: UdpSocket, core: Arc<Core>) {
                 inflight.extend(st.out.drain(..));
             }
             if st.dead.is_some() && inflight.is_empty() {
-                core.cv.notify_all();
+                for slot in st.slots.values() {
+                    slot.readable.notify_all();
+                }
                 return;
             }
         }
@@ -877,17 +897,9 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: UdpSocket, core: Arc<Core>) {
                 return;
             }
             Ok(n) => {
-                let mut st = core.st.lock().unwrap();
-                st.fbuf.extend_from_slice(&tmp[..n]);
-                if let Err(reason) = feed(&mut st) {
-                    die(&core, &mut st, &reason, false);
+                if !receive_bytes(&core, &tmp[..n]) {
                     return;
                 }
-                drop(st);
-                // `muxSession:didReadData:` — wake every parked member read;
-                // a delivery, an end, or a sibling's frame can change any
-                // stream's answer.
-                core.cv.notify_all();
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -1091,7 +1103,6 @@ impl H2MuxSession {
                     padding: srv.padding,
                     fields: request_fields(srv),
                 }),
-                cv: Condvar::new(),
                 kick_wr,
             }),
         });
@@ -1137,6 +1148,7 @@ impl H2MuxSession {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, reason.clone()));
         }
         let conn = st.next_conn;
+        let readable = Arc::new(Condvar::new());
         st.next_conn = st.next_conn.wrapping_add(1).max(1);
         st.slots.insert(
             conn,
@@ -1154,6 +1166,7 @@ impl H2MuxSession {
                 ended: false,
                 detached: false,
                 data_wake_pending: false,
+                readable: Arc::clone(&readable),
                 wake: wake_wr,
             },
         );
@@ -1162,8 +1175,11 @@ impl H2MuxSession {
             shared: Arc::new(StreamShared {
                 sess: self.clone(),
                 conn,
+                readable,
                 ended: AtomicBool::new(false),
                 nb: AtomicBool::new(false),
+                #[cfg(test)]
+                wait_probe: None,
             }),
             wake_rd,
         })
@@ -1215,6 +1231,11 @@ fn close_member_locked(st: &mut St, conn: u32, detach: bool) -> bool {
         slot.delivered = 0;
     }
     if slot.h2sid.is_none() {
+        // A reader can already be parked before the first write submits
+        // HEADERS. Signal both blocking and descriptor-driven readers before
+        // removing the slot; their shared signal outlives this map entry.
+        slot.readable.notify_all();
+        let _ = slot.wake.send(&[0]);
         st.slots.remove(&conn);
         if st.slots.is_empty() {
             st.idle_since = Some(Instant::now());
@@ -1224,6 +1245,8 @@ fn close_member_locked(st: &mut St, conn: u32, detach: bool) -> bool {
     if detach {
         slot.detached = true;
         if slot.ended {
+            slot.readable.notify_all();
+            let _ = slot.wake.send(&[0]);
             st.slots.remove(&conn);
             if st.slots.is_empty() {
                 st.idle_since = Some(Instant::now());
@@ -1280,10 +1303,20 @@ fn member_write_locked(st: &mut St, conn: u32, buf: &[u8]) -> io::Result<()> {
 struct StreamShared {
     sess: Arc<H2MuxSession>,
     conn: u32,
+    readable: Arc<Condvar>,
     /// Local write side closed (`shutdown_write` ran).
     ended: AtomicBool,
     /// `set_nonblocking` — reads report `WouldBlock`.
     nb: AtomicBool,
+    #[cfg(test)]
+    wait_probe: Option<std::sync::mpsc::Sender<(u32, bool)>>,
+}
+
+#[cfg(test)]
+impl StreamShared {
+    fn test_wake_reader(&self) {
+        self.readable.notify_all();
+    }
 }
 
 impl Drop for StreamShared {
@@ -1359,7 +1392,15 @@ impl Read for H2MuxStream {
             if sh.nb.load(Ordering::SeqCst) {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
-            st = sh.sess.core.cv.wait(st).unwrap();
+            #[cfg(test)]
+            if let Some(probe) = &sh.wait_probe {
+                let _ = probe.send((sh.conn, true));
+            }
+            st = sh.readable.wait(st).unwrap();
+            #[cfg(test)]
+            if let Some(probe) = &sh.wait_probe {
+                let _ = probe.send((sh.conn, false));
+            }
         }
     }
 }
@@ -1450,7 +1491,6 @@ mod tests {
         let sess = Arc::new(H2MuxSession {
             core: Arc::new(Core {
                 st: Mutex::new(state),
-                cv: Condvar::new(),
                 kick_wr,
             }),
         });
@@ -1459,8 +1499,10 @@ mod tests {
             shared: Arc::new(StreamShared {
                 sess,
                 conn: 1,
+                readable: Arc::clone(&core.st.lock().unwrap().slots[&1].readable),
                 ended: AtomicBool::new(false),
                 nb: AtomicBool::new(true),
+                wait_probe: None,
             }),
             wake_rd,
         };
@@ -1573,6 +1615,7 @@ mod tests {
                 ended: false,
                 detached: false,
                 data_wake_pending: false,
+                readable: Arc::new(Condvar::new()),
                 wake: wr,
             },
         );
@@ -1589,7 +1632,6 @@ mod tests {
         let (_kick_rd, kick_wr) = crate::mux_cool::wake_pair().unwrap();
         let core = Arc::new(Core {
             st: Mutex::new(state),
-            cv: Condvar::new(),
             kick_wr,
         });
         let sess = Arc::new(H2MuxSession {
@@ -1599,8 +1641,10 @@ mod tests {
             shared: Arc::new(StreamShared {
                 sess,
                 conn: 1,
+                readable: Arc::clone(&core.st.lock().unwrap().slots[&1].readable),
                 ended: AtomicBool::new(false),
                 nb: AtomicBool::new(true),
+                wait_probe: None,
             }),
             wake_rd,
         };
@@ -1689,6 +1733,200 @@ mod tests {
         let mut buf = [0u8; 32];
         assert_eq!(member.read(&mut buf).unwrap(), 11);
         assert_eq!(&buf[..11], b"firstsecond");
+    }
+
+    struct BlockedReader {
+        shared: Arc<StreamShared>,
+        result: mpsc::Receiver<Result<Vec<u8>, io::ErrorKind>>,
+        worker: Option<thread::JoinHandle<()>>,
+    }
+
+    impl BlockedReader {
+        fn start(member: &H2MuxStream) -> Self {
+            let mut reader = member.dup().unwrap();
+            let (tx, result) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let mut data = [0u8; 8];
+                let result = reader
+                    .read(&mut data)
+                    .map(|n| data[..n].to_vec())
+                    .map_err(|e| e.kind());
+                let _ = tx.send(result);
+            });
+            Self {
+                shared: Arc::clone(&member.shared),
+                result,
+                worker: Some(worker),
+            }
+        }
+    }
+
+    impl Drop for BlockedReader {
+        fn drop(&mut self) {
+            // Cleanup must also work on the deliberately failing baseline.
+            // Change the predicate under the same lock before forcing a wake.
+            if let Some(slot) = self
+                .shared
+                .sess
+                .core
+                .st
+                .lock()
+                .unwrap()
+                .slots
+                .get_mut(&self.shared.conn)
+            {
+                slot.ended = true;
+            }
+            self.shared.test_wake_reader();
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    fn blocking_test_members(
+        opened: bool,
+    ) -> (
+        Arc<H2MuxSession>,
+        Vec<H2MuxStream>,
+        mpsc::Receiver<(u32, bool)>,
+    ) {
+        let (_kick_rd, kick_wr) = crate::mux_cool::wake_pair().unwrap();
+        let sess = Arc::new(H2MuxSession {
+            core: Arc::new(Core {
+                st: Mutex::new(st(false, false)),
+                kick_wr,
+            }),
+        });
+        let (probe, parked) = mpsc::channel();
+        let mut members = Vec::new();
+        for _ in 0..2 {
+            let mut member = sess.open().unwrap();
+            Arc::get_mut(&mut member.shared).unwrap().wait_probe = Some(probe.clone());
+            if opened {
+                member.write_all(b"request").unwrap();
+            }
+            members.push(member);
+        }
+        (sess, members, parked)
+    }
+
+    fn wait_for_readers(parked: &mpsc::Receiver<(u32, bool)>, count: usize) {
+        let deadline = Instant::now() + crate::testscale::dur_secs(1);
+        let mut waiting = std::collections::HashSet::new();
+        while waiting.len() != count {
+            let (id, asleep) = parked
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if asleep {
+                waiting.insert(id);
+            } else {
+                waiting.remove(&id);
+            }
+        }
+    }
+
+    #[test]
+    fn reader_signal_unopened_shutdown_wakes_a_parked_reader() {
+        let (_sess, members, parked) = blocking_test_members(false);
+        let reader = BlockedReader::start(&members[0]);
+        wait_for_readers(&parked, 1);
+        members[0].shutdown_write().unwrap();
+        let result = reader.result.recv_timeout(crate::testscale::dur_ms(250));
+        drop(reader);
+        assert_eq!(
+            result.unwrap(),
+            Ok(Vec::new()),
+            "removed member must become EOF without network traffic"
+        );
+    }
+
+    #[test]
+    fn reader_signal_unopened_shutdown_notifies_a_nonblocking_member() {
+        let (_sess, mut members, _parked) = blocking_test_members(false);
+        members[0].set_nonblocking(true).unwrap();
+        assert_eq!(
+            members[0].read(&mut [0u8; 1]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let probe = members[0].wake_rd.try_clone().unwrap();
+        members[0].shutdown_write().unwrap();
+        assert_eq!(
+            queued_wakes(&probe),
+            1,
+            "removed slot must wake descriptor-driven readers"
+        );
+        assert_eq!(members[0].read(&mut [0u8; 1]).unwrap(), 0);
+    }
+
+    #[test]
+    fn reader_signal_data_and_terminal_paths_reach_parked_members() {
+        for terminal in 0..5 {
+            let (sess, members, parked) = blocking_test_members(true);
+            let first = BlockedReader::start(&members[0]);
+            let second = BlockedReader::start(&members[1]);
+            wait_for_readers(&parked, 2);
+            if terminal == 0 {
+                // The blocking signal must not depend on UDP wake delivery.
+                sess.core.st.lock().unwrap().slots.get_mut(&1).unwrap().wake =
+                    UdpSocket::bind("127.0.0.1:0").unwrap();
+            }
+            assert!(receive_bytes(&sess.core, &h2::frame(h2::DATA, 0, 1, b"A")));
+            assert_eq!(
+                first
+                    .result
+                    .recv_timeout(crate::testscale::dur_secs(1))
+                    .unwrap(),
+                Ok(b"A".to_vec())
+            );
+            assert!(matches!(
+                second.result.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            match terminal {
+                0 => assert!(receive_bytes(
+                    &sess.core,
+                    &h2::frame(h2::DATA, h2::FLAG_END_STREAM, 3, b"")
+                )),
+                1 => assert!(receive_bytes(
+                    &sess.core,
+                    &h2::frame(h2::RST_STREAM, 0, 3, &[0; 4])
+                )),
+                2 => assert!(receive_bytes(
+                    &sess.core,
+                    &h2::frame(
+                        h2::HEADERS,
+                        h2::FLAG_END_HEADERS,
+                        3,
+                        &hpack::encode(&[(":status", "404")])
+                    )
+                )),
+                3 => die(
+                    &sess.core,
+                    &mut sess.core.st.lock().unwrap(),
+                    "test EOF",
+                    true,
+                ),
+                _ => die(
+                    &sess.core,
+                    &mut sess.core.st.lock().unwrap(),
+                    "test error",
+                    false,
+                ),
+            }
+            let result = second
+                .result
+                .recv_timeout(crate::testscale::dur_secs(1))
+                .unwrap();
+            assert_eq!(
+                result,
+                if terminal == 4 {
+                    Err(io::ErrorKind::BrokenPipe)
+                } else {
+                    Ok(Vec::new())
+                }
+            );
+        }
     }
 
     /// Parse a byte buffer into h2 frames.
