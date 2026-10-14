@@ -2,6 +2,15 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H2 send admission v2 targeted checks pass; production/performance pending
+
+- Checkpoint315499e2 was uncompiled WIP. Source718a440b subsequently passes585 checks/26 runs; releaseSHA20cf22d7,12,009,984B,218.04s/build0/import0;22 configurations pass payload/SHA/EOF/cleanup/resource checks. This is not performance acceptance.
+- VLESS/gRPC64MiB U/c1 paired ratios0.336 and0.315 (same basename/reverse start). Only new process loads ESET monitor in both records. Preserve regression and module identities; do not attribute all differences to source or disable monitoring.
+- A real blocked reader+writer regression shows completion wakes the unrelated reader:sourceb5d73fe3,65/1,exit101,`h2-admission-focus3.json`. Separate read/write Condvars share the same existing mutex;current040e84a8 passes586 targeted checks/26 runs,all source stable (`h2-admission-validation-v2.json`).
+- V2 release complete:SHA7652a07b,12,010,496B,235.74s/build0/import0. V2/v1 paired ratio1.019:reader wake fix is real but does not resolve the major throughput gap. Independent hyper-h2 SETTINGS(0) hold:old accepts64MiB/private growth67,637,248B;v2 backpressures after2,752,512 client bytes/private growth286,720B. Both fully recover64MiB/SHA/END/EOF (`h2-send-admission-memory-v1/result.json`).
+- Diagnostic e3a6f80f release complete:SHAf5ab4654,12,011,520B,232.23s/build0/import0. Opt-in counters show64MiB uploads growing from~5380 DATA frames to~20000,with thousands of partial admissions/blocked retries. Both local residual admission and local wire credit split normal units. Two new real-state regressions fail on332152ec (66/2,exit101,`h2-admission-focus5.json`). All owned jobs are terminal. Next fix residual admission/wire fragmentation while preserving per-member/session/wire bounds;nonblocking readiness must remember the refused write size. Then rerun targeted checks/release/paired measurements and stalled-send memory recovery. See `h2-admission-fragmentation-profile-v1.json`.
+- Details and limits:docs/H2_SEND_ADMISSION_2026-10-14.md;h2-admission-assessment-v1.json. Goal WORKING;full registry/long-run/loss/256-flow/original parity and earlier WS/UDP anomalies remain unverified.
+
 ### Write foundation production verified — b1906afa; H2 mux send admission NEXT
 
 - Code462ecba2/098d7399/c82d0b89; SHA91a2c4c2,11,985,408B (+10752),build215.87s/exit0/import0.574 selected checks and current22/22 configs pass;88 cells,264 timed+88 warmups,64 idle connections/config. Current matrix/coverage now identifyb1906afa. Old identities/failures remain separate.

@@ -344,9 +344,15 @@ impl Stream for FragmentStream {
         )
     }
 
-    fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+    fn poll_stream_set(
+        &self,
+        out: &mut Vec<crate::poller::PollFd>,
+        readable: bool,
+        writable: bool,
+    ) -> io::Result<()> {
         let s = self.inner.lock().expect("fragment");
-        s.sock.poll_stream_set(out, 
+        s.sock.poll_stream_set(
+            out,
             readable,
             writable || !s.outq.is_empty() || !s.pending.is_empty(),
         )

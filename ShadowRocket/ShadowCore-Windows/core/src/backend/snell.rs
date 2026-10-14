@@ -788,7 +788,12 @@ impl Stream for Snell13 {
         self.inner.poll_events(readable, writable)
     }
 
-    fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+    fn poll_stream_set(
+        &self,
+        out: &mut Vec<crate::poller::PollFd>,
+        readable: bool,
+        writable: bool,
+    ) -> io::Result<()> {
         self.inner.poll_stream_set(out, readable, writable)
     }
 
@@ -1006,7 +1011,12 @@ impl Stream for Snell45 {
             .poll_events(readable, writable || queued)
     }
 
-    fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+    fn poll_stream_set(
+        &self,
+        out: &mut Vec<crate::poller::PollFd>,
+        readable: bool,
+        writable: bool,
+    ) -> io::Result<()> {
         let queued = self.w.lock().map(|w| !w.out.is_empty()).unwrap_or(false);
         self.tcp
             .lock()
@@ -1455,7 +1465,12 @@ impl Stream for Snell6 {
             .poll_events(readable, writable || queued)
     }
 
-    fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+    fn poll_stream_set(
+        &self,
+        out: &mut Vec<crate::poller::PollFd>,
+        readable: bool,
+        writable: bool,
+    ) -> io::Result<()> {
         let queued = self.w.lock().map(|w| !w.out.is_empty()).unwrap_or(false);
         self.tcp
             .lock()
@@ -1672,7 +1687,12 @@ impl Stream for SnellSession {
             .poll_events(readable, writable)
     }
 
-    fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+    fn poll_stream_set(
+        &self,
+        out: &mut Vec<crate::poller::PollFd>,
+        readable: bool,
+        writable: bool,
+    ) -> io::Result<()> {
         self.inner
             .lock()
             .expect("session")
@@ -1920,15 +1940,14 @@ impl SessWr {
 /// Wait for a session socket to take more output — the transport the writer
 /// shares with the pump may carry an internal plaintext queue (TLS), which
 /// `wants_write` reports separately. `kick` ends the wait on session close.
-fn wait_writable(
-    io: &dyn Stream,
-    writable: bool,
-    kick: &UdpSocket,
-) -> io::Result<()> {
+fn wait_writable(io: &dyn Stream, writable: bool, kick: &UdpSocket) -> io::Result<()> {
     match io.poll_socket() {
         Some(_) => {
             let mut fds = Vec::with_capacity(3);
-            fds.push(crate::poller::PollFd::new(crate::poller::socket(kick), crate::poller::POLLIN));
+            fds.push(crate::poller::PollFd::new(
+                crate::poller::socket(kick),
+                crate::poller::POLLIN,
+            ));
             io.poll_stream_set(&mut fds, false, writable)?;
             crate::poller::poll(&mut fds, -1)?;
             if fds[0].revents & crate::poller::POLLIN != 0 {

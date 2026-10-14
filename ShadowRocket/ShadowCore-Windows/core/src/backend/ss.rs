@@ -1670,7 +1670,12 @@ impl Stream for SsStream {
         self.tcp.poll_events(readable, writable || queued)
     }
 
-    fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+    fn poll_stream_set(
+        &self,
+        out: &mut Vec<crate::poller::PollFd>,
+        readable: bool,
+        writable: bool,
+    ) -> io::Result<()> {
         let queued = self.w.lock().map(|w| !w.out.is_empty()).unwrap_or(false);
         self.tcp.poll_stream_set(out, readable, writable || queued)
     }
@@ -1995,7 +2000,12 @@ impl Stream for RecordStream {
             .poll_events(readable, writable || queued)
     }
 
-    fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+    fn poll_stream_set(
+        &self,
+        out: &mut Vec<crate::poller::PollFd>,
+        readable: bool,
+        writable: bool,
+    ) -> io::Result<()> {
         let queued = self.w.lock().map(|w| !w.out.is_empty()).unwrap_or(false);
         self.io
             .lock()

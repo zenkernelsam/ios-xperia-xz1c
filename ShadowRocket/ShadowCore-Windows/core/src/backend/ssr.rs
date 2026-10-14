@@ -520,7 +520,12 @@ impl Stream for SsrStream {
             .poll_events(readable, writable || queued)
     }
 
-    fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+    fn poll_stream_set(
+        &self,
+        out: &mut Vec<crate::poller::PollFd>,
+        readable: bool,
+        writable: bool,
+    ) -> io::Result<()> {
         let queued = self.w.lock().map(|w| !w.out.is_empty()).unwrap_or(false);
         self.io
             .lock()

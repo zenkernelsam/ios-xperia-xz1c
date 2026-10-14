@@ -1955,7 +1955,10 @@ fn pump(
         };
         let _ = crate::poller::poll(&mut fds, timeout);
         while kick_rd.recv(&mut tmp).is_ok() {}
-        if fds[..up_end].iter().any(|fd| fd.revents & crate::poller::POLLIN != 0) {
+        if fds[..up_end]
+            .iter()
+            .any(|fd| fd.revents & crate::poller::POLLIN != 0)
+        {
             // Drain until WouldBlock — TLS keeps decrypted backlog past
             // the point the kernel socket empties.
             loop {
@@ -1985,7 +1988,10 @@ fn pump(
             }
         }
         if let Some(dl) = download.as_mut() {
-            if fds[up_end..dl_end].iter().any(|fd| fd.revents & crate::poller::POLLIN != 0) {
+            if fds[up_end..dl_end]
+                .iter()
+                .any(|fd| fd.revents & crate::poller::POLLIN != 0)
+            {
                 loop {
                     match dl.read(&mut tmp) {
                         Ok(0) => {

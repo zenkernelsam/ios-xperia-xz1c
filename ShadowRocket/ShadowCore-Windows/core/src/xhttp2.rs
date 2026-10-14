@@ -1249,7 +1249,10 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp2S
         // `startPingTimer`'s 30s handler, evaluated at its real deadline.
         check_ping(&sock);
 
-        if fds[..io_end].iter().any(|fd| fd.revents & crate::poller::POLLIN != 0) {
+        if fds[..io_end]
+            .iter()
+            .any(|fd| fd.revents & crate::poller::POLLIN != 0)
+        {
             // Drain until WouldBlock — a TLS session holds decrypted
             // backlog past the point the kernel socket empties, so a
             // single read per POLLIN would strand it.

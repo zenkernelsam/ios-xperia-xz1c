@@ -666,9 +666,15 @@ impl Stream for SudokuStream {
         s.sock.poll_events(readable, writable || !s.tx.is_empty())
     }
 
-    fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+    fn poll_stream_set(
+        &self,
+        out: &mut Vec<crate::poller::PollFd>,
+        readable: bool,
+        writable: bool,
+    ) -> io::Result<()> {
         let s = self.inner.lock().expect("sudoku session");
-        s.sock.poll_stream_set(out, readable, writable || !s.tx.is_empty())
+        s.sock
+            .poll_stream_set(out, readable, writable || !s.tx.is_empty())
     }
 
     fn poll_socket(&self) -> Option<crate::poller::Socket> {

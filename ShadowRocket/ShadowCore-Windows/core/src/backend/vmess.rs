@@ -2270,9 +2270,15 @@ impl Stream for VmessStream {
         self.inner.poll_events(readable, writable || queued)
     }
 
-    fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+    fn poll_stream_set(
+        &self,
+        out: &mut Vec<crate::poller::PollFd>,
+        readable: bool,
+        writable: bool,
+    ) -> io::Result<()> {
         let queued = self.w.lock().map(|w| !w.out.is_empty()).unwrap_or(false);
-        self.inner.poll_stream_set(out, readable, writable || queued)
+        self.inner
+            .poll_stream_set(out, readable, writable || queued)
     }
 
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
@@ -2716,7 +2722,12 @@ impl Stream for EncVlessStream {
         self.inner.poll_events(readable, writable)
     }
 
-    fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+    fn poll_stream_set(
+        &self,
+        out: &mut Vec<crate::poller::PollFd>,
+        readable: bool,
+        writable: bool,
+    ) -> io::Result<()> {
         self.inner.poll_stream_set(out, readable, writable)
     }
 
@@ -2848,7 +2859,12 @@ impl Stream for VlessStream {
         self.inner.poll_events(readable, writable)
     }
 
-    fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+    fn poll_stream_set(
+        &self,
+        out: &mut Vec<crate::poller::PollFd>,
+        readable: bool,
+        writable: bool,
+    ) -> io::Result<()> {
         self.inner.poll_stream_set(out, readable, writable)
     }
 

@@ -609,9 +609,15 @@ impl Session {
         )
     }
 
-    pub fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+    pub fn poll_stream_set(
+        &self,
+        out: &mut Vec<crate::poller::PollFd>,
+        readable: bool,
+        writable: bool,
+    ) -> io::Result<()> {
         let needs_credit = !self.pending.is_empty() || self.end_sent;
-        self.io.poll_stream_set(out, 
+        self.io.poll_stream_set(
+            out,
             readable || needs_credit,
             (writable && !needs_credit) || self.out_off < self.out.len(),
         )
