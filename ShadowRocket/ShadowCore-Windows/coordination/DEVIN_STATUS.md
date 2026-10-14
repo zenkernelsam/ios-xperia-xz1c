@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H2 TCP_NODELAY and UDP descriptor discrimination pass605 checks; production NEXT
+
+- Same-binary controls:VLESS/gRPC U/c1 ratio1.546;VMess/H2 U/c8 0.989;VLESS/gRPC D/c8 0.989. Actual socket false/true states and matched monitor modules are recorded (`h2-nodelay-assessment-v2.json`). No universal speedup claimed.
+- Checkpoint202d708e retained v7 failure:UDP wake socket TCP option returns WSAEINVAL10022. Current294b475d reads SO_TYPE and skips non-stream notifications before TCP_NODELAY,without swallowing real TCP errors.605 checks/27 runs pass (v9),all source stable. v8 formatting hit transient mapped-file1224;failure remains.
+- No owned job is live now. NEXT build release-h2-admission-nodelay-v2 on this source,then final22-config screen,stopped-window64MiB recovery and identified H2 throughput pairs against write-foundation. Current source enables TCP_NODELAY by default; --after-nodelay was only meaningful on the archived experimental build.
+- All prior candidates/failures remain. No send limit increase,extra mutex/thread or new payload copy. Keep BelowNormal,0x3fff,14 jobs;never overlap build/test/bench. Goal WORKING;original/all-mode/long-run parity remains unverified.
+
 ### H2 packetization control prepared; current591 checks pass, performance still open
 
 - V5 releaseSHA4c58660a,12,014,080B,350.56s/build0/import0;v5/v4 pair ratio1.039. Fresh v5/write-foundation pair ratio0.630 (`h2-admission-current-foundation-vless-grpc-U-c1-v1`),not performance acceptance.
@@ -662,7 +669,7 @@ iteration: PT-AUDIT-20261012
 feedback_seen: R085
 candidate_head: UNSET
 candidate_fingerprint: UNSET
-updated_at: 2026-10-14
+updated_at: 2026-10-15
 
 
 ## R084 — 退役根 Go 原型 + 测试栈退避修复(release 全绿 @ b4e58611,threads=10)

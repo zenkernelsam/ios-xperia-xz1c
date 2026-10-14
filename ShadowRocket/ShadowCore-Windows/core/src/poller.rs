@@ -53,6 +53,58 @@ pub fn socket(s: &impl std::os::windows::io::AsRawSocket) -> Socket {
 /// A virtual stream can expose a UDP wake socket or a non-socket descriptor;
 /// those do not accept TCP options and are left alone.
 pub(crate) fn enable_tcp_nodelay(fd: Socket) -> io::Result<bool> {
+    // Winsock reports WSAEINVAL, not an unsupported-option error, when
+    // TCP_NODELAY is attempted on a connected UDP wake socket. Classify the
+    // descriptor first rather than suppressing genuine TCP configuration errors.
+    let mut kind: i32 = 0;
+    #[cfg(windows)]
+    let result = unsafe {
+        let mut len = std::mem::size_of_val(&kind) as i32;
+        windows_sys::Win32::Networking::WinSock::getsockopt(
+            fd,
+            windows_sys::Win32::Networking::WinSock::SOL_SOCKET,
+            windows_sys::Win32::Networking::WinSock::SO_TYPE,
+            (&mut kind as *mut i32).cast(),
+            &mut len,
+        )
+    };
+    #[cfg(unix)]
+    let result = unsafe {
+        let mut len = std::mem::size_of_val(&kind) as libc::socklen_t;
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut kind as *mut i32).cast(),
+            &mut len,
+        )
+    };
+    if result != 0 {
+        #[cfg(windows)]
+        let code = unsafe { windows_sys::Win32::Networking::WinSock::WSAGetLastError() };
+        #[cfg(windows)]
+        if code == windows_sys::Win32::Networking::WinSock::WSAENOTSOCK {
+            return Ok(false);
+        }
+        #[cfg(windows)]
+        return Err(io::Error::from_raw_os_error(code));
+        #[cfg(unix)]
+        {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(libc::ENOTSOCK) {
+                Ok(false)
+            } else {
+                Err(error)
+            };
+        }
+    }
+    #[cfg(windows)]
+    let stream = windows_sys::Win32::Networking::WinSock::SOCK_STREAM;
+    #[cfg(unix)]
+    let stream = libc::SOCK_STREAM;
+    if kind != stream {
+        return Ok(false);
+    }
     let enabled: i32 = 1;
     #[cfg(windows)]
     let result = unsafe {

@@ -57,3 +57,11 @@ VLESS/gRPC 上传 64 MiB / 单连接的七对交替测量中位吞吐比为 0.33
 第五版与写入基础版重新交替对照，VLESS/gRPC 单连接 64 MiB 上传中位吞吐比为 0.630，仍未达到性能目标；结果保留在 `h2-admission-current-foundation-vless-grpc-U-c1-v1/result.json`。
 
 当前诊断源码 `b1d3c8036ab018d9f5b8a4b6d1abc3d93062bd07224e54584eec66e5a17c2334` 通过591项针对性检查，新增仅用于对照的 `SC_H2_NODELAY` 选项，默认行为未改。下一步将同一份二进制分别以 TCP_NODELAY 关闭/开启运行，并验证实际 socket 状态、模块、全部字节与 EOF，以隔离 TCP 小包合并的影响。此实验尚未执行，不能据此声称速度改善。
+
+## TCP_NODELAY 对照结果与类型修复
+
+同二进制/相同安全监控模块的七对控制中，VLESS/gRPC U/c1 中位比 1.546；VMess/H2 U/c8 为 0.989，VLESS/gRPC D/c8 为 0.989。三个对照都记录并验证了 TCP_NODELAY 的 false/true 状态、完整 payload、SHA 和 EOF。上传单连接收益明确，八并发差异约 1%；不能把它概括成所有负载均提速。
+
+因此正式在 H2 TCP 连接及附着的 TCP carrier 上启用 TCP_NODELAY。首次 borrowed-descriptor 实现遇到 UDP 唤醒 socket 返回 WSAEINVAL 10022，原失败 `h2-admission-v7-poller.json` 保留。现在先查询 SO_TYPE，跳过非流式通知句柄，再尝试 TCP 选项，避免忽略真正的 TCP 错误。一次格式化因 Windows 用户映射文件占用返回1224（v8），保留日志后 v9 成功。
+
+当前源码 `294b475d8967cf5b81bae93b3edcfd5ca1271ebd9913aefceb0872d55cf1fa96`，605 项针对性检查/27 次运行全部通过、源码稳定（`h2-admission-validation-v9.json`），包含借用 TCP 句柄保持可用、UDP 通知保持可用及现有 Winsock 等待器检查。当前代码已正式启用，无需设置实验环境变量。新的发布程序、完整22配置和最终基线对照仍待完成。
