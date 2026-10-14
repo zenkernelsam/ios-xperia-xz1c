@@ -1024,6 +1024,109 @@ pub fn poll_pipe(a: Box<dyn Stream>, b: Box<dyn Stream>) -> io::Result<()> {
     Ok(())
 }
 
+/// Controlled buffered carrier for ownership/flush regressions. No network
+/// timing decides when writes or physical delivery are permitted.
+#[cfg(test)]
+pub(crate) mod buffered_probe {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    pub(crate) struct State {
+        pub allowance: usize,
+        pub flush_allowed: bool,
+        pub staged: Vec<u8>,
+        pub delivered: Vec<u8>,
+        pub incoming: VecDeque<u8>,
+        pub writes: Vec<(usize, usize)>,
+        pub reads: usize,
+        pub flushes: usize,
+    }
+
+    impl State {
+        pub fn wire(&self) -> Vec<u8> {
+            [self.delivered.as_slice(), self.staged.as_slice()].concat()
+        }
+    }
+
+    struct Carrier(Arc<Mutex<State>>);
+
+    pub(crate) fn carrier() -> (Box<dyn Stream>, Arc<Mutex<State>>) {
+        let state = Arc::new(Mutex::new(State {
+            allowance: usize::MAX,
+            flush_allowed: true,
+            staged: Vec::new(),
+            delivered: Vec::new(),
+            incoming: VecDeque::new(),
+            writes: Vec::new(),
+            reads: 0,
+            flushes: 0,
+        }));
+        (Box::new(Carrier(Arc::clone(&state))), state)
+    }
+
+    impl Read for Carrier {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if out.is_empty() {
+                return Ok(0);
+            }
+            let mut state = self.0.lock().unwrap();
+            state.reads += 1;
+            if state.incoming.is_empty() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let n = out.len().min(state.incoming.len());
+            for byte in &mut out[..n] {
+                *byte = state.incoming.pop_front().unwrap();
+            }
+            Ok(n)
+        }
+    }
+
+    impl Write for Carrier {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if data.is_empty() {
+                return Ok(0);
+            }
+            let mut state = self.0.lock().unwrap();
+            if state.allowance == 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let n = data.len().min(state.allowance);
+            state.allowance -= n;
+            state.writes.push((data.as_ptr() as usize, n));
+            state.staged.extend_from_slice(&data[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            let mut state = self.0.lock().unwrap();
+            state.flushes += 1;
+            if !state.flush_allowed {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let staged = std::mem::take(&mut state.staged);
+            state.delivered.extend_from_slice(&staged);
+            Ok(())
+        }
+    }
+
+    impl Stream for Carrier {
+        fn dup(&self) -> io::Result<Box<dyn Stream>> {
+            Ok(Box::new(Carrier(Arc::clone(&self.0))))
+        }
+        fn wants_write(&self) -> bool {
+            !self.0.lock().unwrap().staged.is_empty()
+        }
+        fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+            if readable || writable || self.wants_write() {
+                poller::POLLIN
+            } else {
+                0
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

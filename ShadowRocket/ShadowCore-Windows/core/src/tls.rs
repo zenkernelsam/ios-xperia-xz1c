@@ -950,7 +950,11 @@ impl Write for TlsStream {
 
     fn flush(&mut self) -> io::Result<()> {
         let mut s = self.inner.lock().expect("tls session");
-        push(&mut s.io).map(|_| ())
+        push(&mut s.io)?;
+        if s.io.conn.wants_write() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        s.io.sock.flush()
     }
 }
 
@@ -996,12 +1000,8 @@ impl Stream for TlsStream {
     fn wants_write(&self) -> bool {
         // The socket may have refused part of a record; without this the relay
         // would wait on readability alone and never retry the send.
-        self.inner
-            .lock()
-            .expect("tls session")
-            .io
-            .conn
-            .wants_write()
+        let s = self.inner.lock().expect("tls session");
+        s.io.conn.wants_write() || s.io.sock.wants_write()
     }
 
     fn shutdown_write(&self) -> io::Result<()> {
@@ -1026,6 +1026,70 @@ impl Stream for TlsStream {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn flush_ownership_propagates_a_lower_carrier_buffer() {
+        use crate::io_util::{buffered_probe, Stream};
+        use std::io::Write;
+        let (io, state) = buffered_probe::carrier();
+        let name = rustls::pki_types::ServerName::try_from("example.test").unwrap();
+        let mut conn =
+            rustls::ClientConnection::new(std::sync::Arc::new(super::insecure_config()), name)
+                .unwrap();
+        while conn.wants_write() {
+            conn.write_tls(&mut std::io::sink()).unwrap();
+        }
+        let mut stream = super::TlsStream {
+            inner: std::sync::Arc::new(std::sync::Mutex::new(super::Session {
+                io: rustls::StreamOwned::new(conn, io),
+                close_sent: false,
+                nonblocking: true,
+            })),
+        };
+        {
+            let mut s = state.lock().unwrap();
+            s.staged.extend_from_slice(b"carrier record");
+            s.flush_allowed = false;
+        }
+        assert_eq!(
+            stream.flush().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(stream.wants_write());
+        state.lock().unwrap().flush_allowed = true;
+        stream.flush().unwrap();
+        assert!(!stream.wants_write());
+        assert_eq!(state.lock().unwrap().delivered, b"carrier record");
+    }
+
+    #[test]
+    fn flush_ownership_reports_queued_tls_records() {
+        use crate::io_util::{buffered_probe, Stream};
+        use std::io::Write;
+        let (io, state) = buffered_probe::carrier();
+        let name = rustls::pki_types::ServerName::try_from("example.test").unwrap();
+        let conn =
+            rustls::ClientConnection::new(std::sync::Arc::new(super::insecure_config()), name)
+                .unwrap();
+        let mut stream = super::TlsStream {
+            inner: std::sync::Arc::new(std::sync::Mutex::new(super::Session {
+                io: rustls::StreamOwned::new(conn, io),
+                close_sent: false,
+                nonblocking: true,
+            })),
+        };
+        state.lock().unwrap().allowance = 0;
+        assert_eq!(
+            stream.flush().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(stream.wants_write());
+        state.lock().unwrap().allowance = usize::MAX;
+        stream.flush().unwrap();
+        assert!(!stream.wants_write());
+        let s = state.lock().unwrap();
+        assert!(s.delivered.len() > 5 && s.delivered[0] == 22);
+    }
+
     use super::*;
 
     #[test]

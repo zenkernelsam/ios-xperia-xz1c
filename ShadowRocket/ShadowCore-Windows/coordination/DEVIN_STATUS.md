@@ -2,6 +2,14 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### TLS/raw-H2 flush ownership and copy reduction validated — b1906afa; production pending
+
+- The writable-event foundation was checkpoint098d7399 (f31b6392,557 pass). New controlled buffered-carrier regressions first return1 pass/9 failures on2b706f51,exit101:TLS/raw H2 could report flush success with lower/own queues outstanding;H2 reported WouldBlock after accepting input,shifted partial-write bytes,repeated END on close retry,and mishandled zero reads/zero DATA credit and SETTINGS release.
+- Currentb1906afa keeps accepted H2 data owned without asking callers to resend;flush drains serialized bytes and the lower carrier before completion,or reports blocked/terminal state. A separate end-request flag prevents repeated END and post-close writes. Output and pending payload use offsets; available-window DATA is framed directly into the reusable output buffer. Pre-reserved48KiB/3-frame regression observes0 intermediate allocations. TLS flush/wants_write propagate lower queues;read progress remains independent of blocked output.
+- Raw H2 also tracks the previous initial window,validates SETTINGS ranges/framing,ignores unrelated PADDED flags,and avoids zero WINDOW_UPDATE. Nonblocking flush waits through poll_events;blocking flush can receive credit itself,with2MiB(+one16KiB read) bounded read-ahead before requiring application consumption. This is not a global receive/send memory cap. Snell wait loops now tolerate a still-blocked flush instead of failing a live session.
+- Debug31.59s/exit0;574 distinct selected checks across26 runs pass,all exit0/source stable (`h2-flush-validation-v2.json`). Earlier v1 has571 passes and is preserved;do not sum repeated runs. No live owned job remains.
+- Build one combined production candidate and test real HTTP2 CONNECT plus current protocol coverage. H2 mux accepted-send admission/physical completion ledger is still pending;do not call this a completed send-memory bound. Latest complete release remainsf2ed0e4e/SHAa911b013. Original parity,registry/long-run/loss/256-flow and the WS/old UDP anomalies remain open. Goal stays WORKING.
+
 ### Virtual write-readiness forwarding validated — f31b6392; admission still pending
 
 - Previous work added the Stream.poll_events contract and a real UDP-wake gated-writer regression; the old relay watched POLLOUT and failed that test (d0bd5a64,0/1,exit101,h2-readiness-red.json). Checkpointa3b0b56f was WIP,not a completed fix.

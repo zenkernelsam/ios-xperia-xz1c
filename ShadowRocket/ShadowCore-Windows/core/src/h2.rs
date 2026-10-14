@@ -116,13 +116,18 @@ pub struct Session {
     data: VecDeque<u8>,
     /// Serialized egress not yet flushed to the transport.
     out: Vec<u8>,
+    out_off: usize,
     /// Payload waiting on send window.
     pending: VecDeque<Vec<u8>>,
+    pending_off: usize,
     send_win_stream: i64,
     send_win_conn: i64,
+    peer_init_win: i64,
     /// Peer's SETTINGS_MAX_FRAME_SIZE for our DATA writes.
     max_frame: usize,
     end_sent: bool,
+    end_requested: bool,
+    nonblocking: std::cell::Cell<bool>,
     last_ping: Instant,
 }
 
@@ -170,11 +175,16 @@ impl Session {
             decoder: hpack::Decoder::new(),
             data: VecDeque::new(),
             out: Vec::new(),
+            out_off: 0,
             pending: VecDeque::new(),
+            pending_off: 0,
             send_win_stream: 65_535,
             send_win_conn: 65_535,
+            peer_init_win: 65_535,
             max_frame: 16_384,
             end_sent: false,
+            end_requested: false,
+            nonblocking: std::cell::Cell::new(false),
             last_ping: Instant::now(),
         };
         let mut hello = Vec::new();
@@ -209,11 +219,41 @@ impl Session {
     /// last byte going out. What fits the send windows serializes now; the
     /// rest waits for WINDOW_UPDATE.
     pub fn queue_data(&mut self, payload: &[u8], end: bool) {
-        if !payload.is_empty() {
-            self.pending.push_back(payload.to_vec());
-        }
         if end {
+            self.end_requested = true;
             self.end_sent = true;
+        }
+        let mut used = 0;
+        // If no older application bytes are waiting, serialize directly from
+        // the caller's slice. Only the unframed tail needs a separate owner.
+        if self.pending.is_empty() {
+            while used < payload.len() {
+                let win = self
+                    .send_win_stream
+                    .min(self.send_win_conn)
+                    .min(self.max_frame as i64);
+                if win <= 0 {
+                    break;
+                }
+                let n = (payload.len() - used).min(win as usize);
+                let last = used + n == payload.len() && self.end_sent;
+                frame_into(
+                    &mut self.out,
+                    DATA,
+                    if last { FLAG_END_STREAM } else { 0 },
+                    self.sid,
+                    &payload[used..used + n],
+                );
+                self.send_win_stream -= n as i64;
+                self.send_win_conn -= n as i64;
+                used += n;
+                if last {
+                    self.end_sent = false;
+                }
+            }
+        }
+        if used < payload.len() {
+            self.pending.push_back(payload[used..].to_vec());
         }
         self.drain_pending();
     }
@@ -227,27 +267,32 @@ impl Session {
             if win <= 0 {
                 break;
             }
-            let n = (front.len() as i64).min(win) as usize;
-            let last = n == front.len() && self.pending.len() == 1 && self.end_sent;
+            let n = ((front.len() - self.pending_off) as i64).min(win) as usize;
+            let complete = self.pending_off + n == front.len();
+            let last = complete && self.pending.len() == 1 && self.end_sent;
             let flags = if last { FLAG_END_STREAM } else { 0 };
-            let chunk = front[..n].to_vec();
-            self.out
-                .extend_from_slice(&frame(DATA, flags, self.sid, &chunk));
+            frame_into(
+                &mut self.out,
+                DATA,
+                flags,
+                self.sid,
+                &front[self.pending_off..self.pending_off + n],
+            );
             self.send_win_stream -= n as i64;
             self.send_win_conn -= n as i64;
-            if n == front.len() {
+            if complete {
                 self.pending.pop_front();
+                self.pending_off = 0;
                 if last {
                     self.end_sent = false; // consumed: END_STREAM emitted
                 }
             } else {
-                self.pending.front_mut().expect("front").drain(..n);
+                self.pending_off += n;
             }
         }
         // An end-of-stream with no payload at all is an empty DATA+END_STREAM.
         if self.end_sent && self.pending.is_empty() {
-            self.out
-                .extend_from_slice(&frame(DATA, FLAG_END_STREAM, self.sid, &[]));
+            frame_into(&mut self.out, DATA, FLAG_END_STREAM, self.sid, &[]);
             self.end_sent = false;
         }
     }
@@ -255,22 +300,53 @@ impl Session {
     /// Push serialized egress at the transport; a `WouldBlock` keeps the
     /// remainder queued for `wants_write`.
     pub fn flush(&mut self) -> io::Result<()> {
-        if self.out.is_empty() {
-            return Ok(());
-        }
-        match self.io.write(&self.out) {
-            Ok(0) => Err(io::Error::new(io::ErrorKind::WriteZero, "h2 transport")),
-            Ok(n) => {
-                self.out.drain(..n);
-                Ok(())
+        loop {
+            if (self.closed || self.goaway) && (!self.pending.is_empty() || self.end_sent) {
+                self.pending.clear();
+                self.pending_off = 0;
+                self.end_sent = false;
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "h2: closed before queued output could complete",
+                ));
             }
-            Err(e) => Err(e),
+            while self.out_off < self.out.len() {
+                match self.io.write(&self.out[self.out_off..]) {
+                    Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "h2 transport")),
+                    Ok(n) => self.out_off += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            self.out.clear();
+            self.out_off = 0;
+            // Acceptance by a buffered carrier is not its write completion.
+            self.io.flush()?;
+            if self.pending.is_empty() && !self.end_sent {
+                return Ok(());
+            }
+            // A blocking protocol carrier must itself receive WINDOW_UPDATE
+            // rather than fail a TLS/other handshake layered over it. Keep
+            // bounded read-ahead; a full queue requires application reads.
+            const FLUSH_READ_AHEAD: usize = 2 * 1024 * 1024;
+            if self.nonblocking.get()
+                || self.data.len() + self.in_buf.len() + self.frag.len() >= FLUSH_READ_AHEAD
+            {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let mut input = [0u8; 16 * 1024];
+            match self.io.read(&mut input) {
+                Ok(0) => self.closed = true,
+                Ok(n) => self.feed(&input[..n])?,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
         }
     }
 
     /// Egress waiting on the transport — acks, window updates, data.
     pub fn wants_write(&self) -> bool {
-        !self.out.is_empty()
+        self.out_off < self.out.len() || self.io.wants_write()
     }
 
     /// Feed freshly-read transport bytes; returns every complete frame's
@@ -300,13 +376,19 @@ impl Session {
             self.in_buf.drain(..9 + len);
 
             // RFC 7540's shared frame surgery: PADDED trims, PRIORITY skips.
-            if flags & FLAG_PADDED != 0 && !payload.is_empty() {
+            if flags & FLAG_PADDED != 0 && !payload.is_empty() && matches!(typ, DATA | HEADERS) {
                 let pad = payload[0] as usize;
                 let end = payload.len().saturating_sub(1 + pad);
                 payload = payload[1..=end.min(payload.len() - 1)].to_vec();
             }
             match typ {
                 SETTINGS => {
+                    if sid != 0
+                        || payload.len() % 6 != 0
+                        || (flags & FLAG_ACK != 0 && !payload.is_empty())
+                    {
+                        return Err(invalid_data("h2: invalid SETTINGS frame"));
+                    }
                     if flags & FLAG_ACK == 0 {
                         // Apply what we can: peer's stream window + frame cap.
                         for kv in payload.chunks_exact(6) {
@@ -316,14 +398,32 @@ impl Session {
                                 4 => {
                                     // RFC 7540 §6.9.2: existing stream
                                     // windows shift by the delta.
-                                    self.send_win_stream += val as i64 - 65_535;
+                                    let delta = val as i64 - self.peer_init_win;
+                                    if val > i32::MAX as u32
+                                        || (!self.closed
+                                            && self.send_win_stream + delta > i32::MAX as i64)
+                                    {
+                                        return Err(invalid_data(
+                                            "h2: SETTINGS flow-control overflow",
+                                        ));
+                                    }
+                                    if !self.closed {
+                                        self.send_win_stream += delta;
+                                    }
+                                    self.peer_init_win = val as i64;
                                 }
-                                5 => self.max_frame = val.max(16_384) as usize,
+                                5 => {
+                                    if !(16_384..=0x00ff_ffff).contains(&val) {
+                                        return Err(invalid_data("h2: invalid maximum frame size"));
+                                    }
+                                    self.max_frame = val as usize;
+                                }
                                 _ => {}
                             }
                         }
                         self.out
                             .extend_from_slice(&frame(SETTINGS, FLAG_ACK, 0, &[]));
+                        self.drain_pending();
                     }
                 }
                 PING => {
@@ -374,14 +474,20 @@ impl Session {
                         // Credit every accepted byte back on both windows —
                         // the `doh` exchange's pattern, matching nghttp2's
                         // auto-consume.
-                        self.out
-                            .extend_from_slice(&frame(WINDOW_UPDATE, 0, 0, &n.to_be_bytes()));
-                        self.out.extend_from_slice(&frame(
-                            WINDOW_UPDATE,
-                            0,
-                            self.sid,
-                            &n.to_be_bytes(),
-                        ));
+                        if n != 0 {
+                            self.out.extend_from_slice(&frame(
+                                WINDOW_UPDATE,
+                                0,
+                                0,
+                                &n.to_be_bytes(),
+                            ));
+                            self.out.extend_from_slice(&frame(
+                                WINDOW_UPDATE,
+                                0,
+                                self.sid,
+                                &n.to_be_bytes(),
+                            ));
+                        }
                         self.data.extend(payload.iter().copied());
                         if flags & FLAG_END_STREAM != 0 {
                             self.closed = true;
@@ -415,6 +521,9 @@ impl Session {
 
     /// Pull inbound bytes into `buf` — `Ok(0)` only at a real close.
     pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         self.maybe_ping();
         loop {
             if !self.data.is_empty() {
@@ -454,7 +563,7 @@ impl Session {
     /// Queue payload + flush what the transport takes. `Write` semantics:
     /// bytes are accepted into `pending` even when the window is shut.
     pub fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if self.closed || self.goaway {
+        if self.closed || self.goaway || self.end_requested {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "h2: the stream is closed",
@@ -462,13 +571,22 @@ impl Session {
         }
         self.maybe_ping();
         self.queue_data(data, false);
-        self.flush()?;
+        match self.flush() {
+            Ok(()) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            Err(e) => return Err(e),
+        }
         Ok(data.len())
     }
 
     /// END_STREAM on the next egress boundary — `submitEndStreamWithStreamId:`.
     pub fn shutdown_write(&mut self) -> io::Result<()> {
-        if !self.end_sent {
+        if !self.end_requested {
+            self.end_requested = true;
             self.end_sent = true;
             self.drain_pending();
         }
@@ -480,12 +598,338 @@ impl Session {
     }
 
     pub fn poll_events(&self, readable: bool, writable: bool) -> i16 {
-        self.io
-            .poll_events(readable, writable || !self.out.is_empty())
+        let needs_credit = !self.pending.is_empty() || self.end_sent;
+        self.io.poll_events(
+            readable || needs_credit,
+            (writable && !needs_credit) || self.out_off < self.out.len(),
+        )
     }
 
     pub fn set_nonblocking(&self, on: bool) -> io::Result<()> {
-        self.io.set_nonblocking(on)
+        self.io.set_nonblocking(on)?;
+        self.nonblocking.set(on);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use crate::io_util::buffered_probe;
+    use std::sync::{Arc, Mutex};
+
+    fn buffered_session() -> (Session, Arc<Mutex<buffered_probe::State>>) {
+        let (io, state) = buffered_probe::carrier();
+        let mut session = Session::open_fields(
+            io,
+            &[(":method", "CONNECT"), (":authority", "example.test:80")],
+        )
+        .unwrap();
+        session.set_nonblocking(true).unwrap();
+        session
+            .feed(&frame(
+                HEADERS,
+                FLAG_END_HEADERS,
+                1,
+                &hpack::encode(&[(":status", "200")]),
+            ))
+            .unwrap();
+        {
+            let mut s = state.lock().unwrap();
+            s.delivered.clear();
+            s.staged.clear();
+            s.writes.clear();
+            s.flushes = 0;
+        }
+        (session, state)
+    }
+
+    #[test]
+    fn flush_ownership_keeps_accepted_data_on_write_block() {
+        let (mut session, state) = buffered_session();
+        state.lock().unwrap().allowance = 0;
+        assert_eq!(
+            session.write(b"owned").unwrap(),
+            5,
+            "owned bytes must not be offered for resending"
+        );
+        state.lock().unwrap().allowance = usize::MAX;
+        session.flush().unwrap();
+        assert_eq!(
+            state.lock().unwrap().wire(),
+            [vec![0, 0, 5, 0, 0, 0, 0, 0, 1], b"owned".to_vec()].concat()
+        );
+    }
+
+    #[test]
+    fn flush_ownership_reaches_a_buffered_carrier() {
+        let (mut session, state) = buffered_session();
+        {
+            let mut s = state.lock().unwrap();
+            s.staged.extend_from_slice(b"already accepted");
+            s.flush_allowed = false;
+        }
+        assert_eq!(
+            session.flush().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(session.wants_write());
+        state.lock().unwrap().flush_allowed = true;
+        session.flush().unwrap();
+        let s = state.lock().unwrap();
+        assert_eq!(s.delivered, b"already accepted");
+        assert!(s.staged.is_empty());
+    }
+
+    #[test]
+    fn flush_ownership_advances_partial_write_without_shifting_bytes() {
+        let (mut session, state) = buffered_session();
+        session.queue_data(b"abcdef", false);
+        for _ in 0..2 {
+            state.lock().unwrap().allowance = 3;
+            let _ = session.flush();
+        }
+        {
+            let s = state.lock().unwrap();
+            assert_eq!(s.writes.len(), 2);
+            assert_eq!(
+                s.writes[1].0,
+                s.writes[0].0 + 3,
+                "retry must borrow the unsent suffix instead of moving it"
+            );
+        }
+        state.lock().unwrap().allowance = usize::MAX;
+        session.flush().unwrap();
+        assert_eq!(
+            state.lock().unwrap().wire(),
+            [vec![0, 0, 6, 0, 0, 0, 0, 0, 1], b"abcdef".to_vec()].concat()
+        );
+    }
+
+    #[test]
+    fn flush_ownership_waits_for_credit_and_emits_end_once() {
+        let (mut session, state) = buffered_session();
+        session
+            .feed(&frame(SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 0]))
+            .unwrap();
+        session.flush().unwrap();
+        state.lock().unwrap().delivered.clear();
+        assert_eq!(session.write(b"hello").unwrap(), 5);
+        assert_eq!(
+            session.flush().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(session.poll_events(false, false), crate::poller::POLLIN);
+        for _ in 0..2 {
+            assert_eq!(
+                session.shutdown_write().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+        session
+            .feed(&frame(SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 5]))
+            .unwrap();
+        session.flush().unwrap();
+        session.shutdown_write().unwrap();
+        assert_eq!(
+            session.write(b"late").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        let expected = [
+            vec![0, 0, 0, 4, 1, 0, 0, 0, 0],
+            vec![0, 0, 5, 0, 1, 0, 0, 0, 1],
+            b"hello".to_vec(),
+        ]
+        .concat();
+        assert_eq!(state.lock().unwrap().wire(), expected);
+    }
+
+    #[test]
+    fn flush_ownership_backpressured_close_is_idempotent() {
+        let (mut session, state) = buffered_session();
+        state.lock().unwrap().allowance = 0;
+        for _ in 0..3 {
+            assert_eq!(
+                session.shutdown_write().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+        state.lock().unwrap().allowance = usize::MAX;
+        session.flush().unwrap();
+        assert_eq!(
+            state.lock().unwrap().wire(),
+            vec![0, 0, 0, 0, 1, 0, 0, 0, 1]
+        );
+    }
+
+    #[test]
+    fn flush_ownership_blocked_output_does_not_gate_input() {
+        let (mut session, state) = buffered_session();
+        session.queue_data(b"held", false);
+        {
+            let mut s = state.lock().unwrap();
+            s.allowance = 0;
+            s.incoming.extend(frame(DATA, 0, 1, b"reply"));
+        }
+        let mut out = [0u8; 5];
+        assert_eq!(session.read(&mut out).unwrap(), 5);
+        assert_eq!(&out, b"reply");
+    }
+
+    #[test]
+    fn flush_ownership_zero_read_leaves_transport_untouched() {
+        let (mut session, state) = buffered_session();
+        state
+            .lock()
+            .unwrap()
+            .incoming
+            .extend(frame(DATA, 0, 1, b"reply"));
+        assert_eq!(session.read(&mut []).unwrap(), 0);
+        assert_eq!(state.lock().unwrap().reads, 0);
+    }
+
+    #[test]
+    fn flush_ownership_empty_data_does_not_emit_zero_credit() {
+        let (mut session, state) = buffered_session();
+        session.feed(&frame(DATA, FLAG_END_STREAM, 1, &[])).unwrap();
+        session.flush().unwrap();
+        assert!(state.lock().unwrap().wire().is_empty());
+    }
+
+    #[test]
+    fn flush_ownership_partial_credit_keeps_submission_order() {
+        let (mut session, state) = buffered_session();
+        session
+            .feed(&frame(SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 3]))
+            .unwrap();
+        session.flush().unwrap();
+        state.lock().unwrap().delivered.clear();
+        assert_eq!(session.write(b"abcdef").unwrap(), 6);
+        assert_eq!(session.write(b"GHI").unwrap(), 3);
+        session
+            .feed(&frame(WINDOW_UPDATE, 0, 1, &6u32.to_be_bytes()))
+            .unwrap();
+        session.flush().unwrap();
+        let wire = state.lock().unwrap().wire();
+        let mut input = wire.as_slice();
+        let mut payload = Vec::new();
+        while !input.is_empty() {
+            let (kind, _, sid, bytes) = read_frame(&mut input).unwrap();
+            if kind == DATA {
+                assert_eq!(sid, 1);
+                payload.extend(bytes);
+            }
+        }
+        assert_eq!(payload, b"abcdefGHI");
+        assert!(session.pending.is_empty());
+    }
+
+    #[test]
+    fn flush_ownership_direct_framing_has_no_intermediate_allocations() {
+        let (mut session, _) = buffered_session();
+        let data = vec![0x5a; 48 * 1024];
+        session.out.reserve(data.len() + 3 * 9);
+        let before = crate::alloc_count::count();
+        session.queue_data(&data, false);
+        let allocations = crate::alloc_count::count() - before;
+        assert_eq!(
+            allocations, 0,
+            "available-window framing needs only the reusable egress buffer"
+        );
+        assert!(session.pending.is_empty());
+        let mut input = session.out.as_slice();
+        for _ in 0..3 {
+            let (kind, flags, sid, bytes) = read_frame(&mut input).unwrap();
+            assert_eq!((kind, flags, sid), (DATA, 0, 1));
+            assert_eq!(bytes, vec![0x5a; 16 * 1024]);
+        }
+        assert!(input.is_empty());
+    }
+
+    #[test]
+    fn flush_ownership_unknown_settings_flags_do_not_strip_payload() {
+        let (mut session, _) = buffered_session();
+        session
+            .feed(&frame(SETTINGS, FLAG_PADDED, 0, &[0, 4, 0, 0, 0, 32]))
+            .unwrap();
+        assert_eq!(session.send_win_stream, 32);
+        session
+            .feed(&frame(SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 64]))
+            .unwrap();
+        assert_eq!(session.send_win_stream, 64);
+    }
+
+    #[test]
+    fn flush_ownership_terminal_stream_does_not_wait_for_credit() {
+        let (mut session, _) = buffered_session();
+        session
+            .feed(&frame(SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 0]))
+            .unwrap();
+        session.write(b"pending").unwrap();
+        session
+            .feed(&frame(RST_STREAM, 0, 1, &8u32.to_be_bytes()))
+            .unwrap();
+        assert_eq!(
+            session.flush().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(session.pending.is_empty());
+        assert_eq!(
+            session.write(b"later").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
+    fn flush_ownership_blocking_mode_drives_window_updates() {
+        let (mut session, state) = buffered_session();
+        session
+            .feed(&frame(SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 0]))
+            .unwrap();
+        session.flush().unwrap();
+        state.lock().unwrap().delivered.clear();
+        session.queue_data(b"ready", false);
+        state
+            .lock()
+            .unwrap()
+            .incoming
+            .extend(frame(WINDOW_UPDATE, 0, 1, &5u32.to_be_bytes()));
+        session.set_nonblocking(false).unwrap();
+        session.flush().unwrap();
+        let s = state.lock().unwrap();
+        assert!(s.reads > 0);
+        assert_eq!(
+            s.delivered,
+            [vec![0, 0, 5, 0, 0, 0, 0, 0, 1], b"ready".to_vec()].concat()
+        );
+    }
+
+    #[test]
+    fn flush_ownership_blocking_read_ahead_is_bounded() {
+        let (mut session, state) = buffered_session();
+        session
+            .feed(&frame(SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 0]))
+            .unwrap();
+        session.flush().unwrap();
+        session.queue_data(b"waiting for credit", false);
+        let packet = frame(DATA, 0, 1, &vec![0x5a; 16 * 1024]);
+        {
+            let mut s = state.lock().unwrap();
+            for _ in 0..160 {
+                s.incoming.extend(&packet);
+            }
+        }
+        session.set_nonblocking(false).unwrap();
+        assert_eq!(
+            session.flush().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let retained = session.data.len() + session.in_buf.len() + session.frag.len();
+        assert!((2 * 1024 * 1024..=2 * 1024 * 1024 + 16 * 1024).contains(&retained));
+        assert!(!state.lock().unwrap().incoming.is_empty());
+        let mut prefix = [0u8; 32];
+        assert_eq!(session.read(&mut prefix).unwrap(), prefix.len());
+        assert_eq!(prefix, [0x5a; 32]);
     }
 }
 

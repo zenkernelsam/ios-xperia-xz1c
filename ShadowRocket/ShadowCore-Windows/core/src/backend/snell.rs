@@ -1834,12 +1834,12 @@ impl SessWr {
                     }
                     if done < data.len() {
                         wait_writable(rs.poll_socket(), rs.poll_events(false, true), kick)?;
-                        rs.flush()?;
+                        flush_attempt(rs)?;
                     }
                 }
                 while rs.wants_write() {
                     wait_writable(rs.poll_socket(), rs.poll_events(false, true), kick)?;
-                    rs.flush()?;
+                    flush_attempt(rs)?;
                 }
                 Ok(())
             }
@@ -1867,7 +1867,7 @@ impl SessWr {
                 rs.send_datagram(&[])?;
                 while rs.wants_write() {
                     wait_writable(rs.poll_socket(), rs.poll_events(false, true), kick)?;
-                    rs.flush()?;
+                    flush_attempt(rs)?;
                 }
                 Ok(())
             }
@@ -1919,6 +1919,21 @@ fn wait_writable(
     }
 }
 
+/// Readiness permits another attempt, not necessarily a complete flush.
+fn flush_attempt(io: &mut (impl Write + ?Sized)) -> io::Result<()> {
+    match io.flush() {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
 /// `maybeWrite` for the explicit record layers: flush `out`, then any
 /// transport-internal queue (`wants_write` — TLS ciphertext, QUIC frames).
 fn drain_out(
@@ -1936,7 +1951,7 @@ fn drain_out(
         if !io.wants_write() {
             return Ok(());
         }
-        io.flush()?;
+        flush_attempt(io)?;
         if !io.wants_write() {
             return Ok(());
         }
@@ -2581,6 +2596,56 @@ impl Stream for SnellMuxStream {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn flush_ownership_retry_does_not_fail_a_live_session() {
+        use super::*;
+        struct PartialFlush {
+            wire: Vec<u8>,
+            pending: bool,
+            attempts: usize,
+        }
+        impl Read for PartialFlush {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        }
+        impl Write for PartialFlush {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.wire.extend_from_slice(data);
+                self.pending = true;
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.attempts += 1;
+                if self.attempts == 1 {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.pending = false;
+                Ok(())
+            }
+        }
+        impl Stream for PartialFlush {
+            fn dup(&self) -> io::Result<Box<dyn Stream>> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+            fn wants_write(&self) -> bool {
+                self.pending
+            }
+        }
+        let mut io = PartialFlush {
+            wire: Vec::new(),
+            pending: false,
+            attempts: 0,
+        };
+        let (kick, _close) = crate::mux_cool::wake_pair().unwrap();
+        let mut out = b"owned".to_vec();
+        let mut off = 0;
+        drain_out(&mut io, &mut out, &mut off, &kick).unwrap();
+        assert_eq!(io.wire, b"owned");
+        assert_eq!(io.attempts, 2);
+        assert!(out.is_empty() && !io.pending);
+    }
+
     use super::*;
     use std::io::{Read, Write};
 
