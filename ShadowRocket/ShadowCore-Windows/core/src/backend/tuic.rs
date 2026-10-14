@@ -36,6 +36,11 @@
 //! - `notifyDidReceiveDatagram:native:` — inbound packets arrive as QUIC
 //!   datagrams (native) or on remote uni streams (stream mode); the assoc id
 //!   at offset 2 routes them.
+//! - The v5 receive repair additionally uses the specification's PKT_ID to
+//!   separate interleaved packets and reads the source address from the wire.
+//!   The native backend's single fragment-ID dictionary cannot provide that
+//!   isolation. Bounded/expiring incomplete packets are a Windows resource
+//!   policy, not a claim that the binary has the same limits.
 //! - `sendDissociate` — uni stream `[ver][03][assoc]` + FIN. `sendHeartbeat` —
 //!   every 10 s, `[ver][04]` as a QUIC DATAGRAM.
 //!
@@ -68,6 +73,13 @@ const V5_FIRST_CAP: usize = 1150;
 const V5_FRAG_CAP: usize = 0x47D;
 /// `doWriteQuicDataWithItem`: full v5 wire fragments occupy1160 bytes.
 const V5_RECORD_CAP: usize = 1160;
+/// Incomplete UDP packets are lossy state, not an unbounded receive queue.
+/// Ten seconds matches the independent sing-quic defragger's age; unlike
+/// its access-refreshed LRU, duplicates cannot extend this absolute lifetime.
+const V5_FRAGMENT_LIFETIME: Duration = Duration::from_secs(10);
+const V5_FRAGMENT_PACKETS: usize = 64;
+const V5_FRAGMENT_BYTES: usize = 1024 * 1024;
+const V5_PACKET_BYTES: usize = u16::MAX as usize;
 
 /// `sendHeartbeat` cadence — `startAfter:1e10 interval:1e10` nanoseconds.
 const HEARTBEAT: Duration = Duration::from_secs(10);
@@ -109,6 +121,230 @@ fn uuid_bytes(user: &str) -> io::Result<[u8; 16]> {
     crate::vmess::parse_uuid(user).map_err(invalid)
 }
 
+struct V5Packet {
+    id: u16,
+    expires: Instant,
+    parts: Vec<Option<Vec<u8>>>,
+    received: u8,
+    bytes: usize,
+}
+
+/// Keep the ordinary single incomplete packet inline. Only interleaving
+/// allocates the bounded side list; direct indexing replaces fragment hashes.
+#[derive(Default)]
+struct V5Fragments {
+    current: Option<V5Packet>,
+    interleaved: Vec<V5Packet>,
+    bytes: usize,
+    next_expiry: Option<Instant>,
+}
+
+impl V5Fragments {
+    fn is_empty(&self) -> bool {
+        self.current.is_none()
+    }
+
+    fn packet_count(&self) -> usize {
+        usize::from(self.current.is_some()) + self.interleaved.len()
+    }
+
+    fn index(&self, id: u16) -> Option<usize> {
+        if self.current.as_ref().is_some_and(|packet| packet.id == id) {
+            Some(0)
+        } else {
+            self.interleaved
+                .iter()
+                .position(|packet| packet.id == id)
+                .map(|n| n + 1)
+        }
+    }
+
+    fn packet(&self, index: usize) -> &V5Packet {
+        if index == 0 {
+            self.current.as_ref().unwrap()
+        } else {
+            &self.interleaved[index - 1]
+        }
+    }
+
+    fn packet_mut(&mut self, index: usize) -> &mut V5Packet {
+        if index == 0 {
+            self.current.as_mut().unwrap()
+        } else {
+            &mut self.interleaved[index - 1]
+        }
+    }
+
+    fn normalize(&mut self) {
+        if self.current.is_none() {
+            self.current = self.interleaved.pop();
+        }
+        if self.interleaved.is_empty() {
+            self.interleaved = Vec::new();
+        }
+        self.next_expiry = self
+            .current
+            .iter()
+            .chain(self.interleaved.iter())
+            .map(|p| p.expires)
+            .min();
+    }
+
+    fn take(&mut self, index: usize) -> V5Packet {
+        let packet = if index == 0 {
+            self.current.take().unwrap()
+        } else {
+            self.interleaved.swap_remove(index - 1)
+        };
+        self.bytes -= packet.bytes;
+        self.normalize();
+        packet
+    }
+
+    fn discard(&mut self, id: u16) {
+        if let Some(index) = self.index(id) {
+            self.take(index);
+        }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        if self.next_expiry.is_none_or(|deadline| deadline > now) {
+            return;
+        }
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|packet| packet.expires <= now)
+        {
+            self.bytes -= self.current.take().unwrap().bytes;
+        }
+        let mut expired_bytes = 0;
+        self.interleaved.retain(|packet| {
+            if packet.expires <= now {
+                expired_bytes += packet.bytes;
+                false
+            } else {
+                true
+            }
+        });
+        self.bytes -= expired_bytes;
+        self.normalize();
+    }
+
+    fn feed(
+        &mut self,
+        id: u16,
+        total: u8,
+        index: u8,
+        payload: &[u8],
+        now: Instant,
+    ) -> Option<Vec<u8>> {
+        self.expire(now);
+        if let Some(slot) = self.index(id) {
+            if self.packet(slot).parts.len() != total as usize {
+                // A new declaration cannot reuse fragments from the old one.
+                self.take(slot);
+            }
+        }
+        let (old_len, packet_bytes) = self.index(id).map_or((0, 0), |slot| {
+            let packet = self.packet(slot);
+            (
+                packet.parts[index as usize].as_ref().map_or(0, Vec::len),
+                packet.bytes,
+            )
+        });
+        if let Some(slot) = self.index(id) {
+            if self.packet(slot).parts[index as usize].as_deref() == Some(payload) {
+                return None; // identical duplicates neither copy nor refresh age
+            }
+        }
+        let new_packet_bytes = packet_bytes - old_len + payload.len();
+        if new_packet_bytes > V5_PACKET_BYTES {
+            self.discard(id);
+            return None;
+        }
+        while self.bytes - old_len + payload.len() > V5_FRAGMENT_BYTES
+            || (self.index(id).is_none() && self.packet_count() >= V5_FRAGMENT_PACKETS)
+        {
+            // Bound accepted fragment ownership before allocating its copy.
+            // Keep this packet's accepted members; evict the oldest other ID.
+            let victim = self
+                .current
+                .iter()
+                .chain(self.interleaved.iter())
+                .enumerate()
+                .filter(|(_, packet)| packet.id != id)
+                .min_by_key(|(_, packet)| packet.expires)
+                .map(|(slot, _)| slot)?;
+            self.take(victim);
+        }
+        if self.index(id).is_none() {
+            let packet = V5Packet {
+                id,
+                expires: now + V5_FRAGMENT_LIFETIME,
+                parts: vec![None; total as usize],
+                received: 0,
+                bytes: 0,
+            };
+            self.next_expiry = Some(
+                self.next_expiry
+                    .map_or(packet.expires, |at| at.min(packet.expires)),
+            );
+            if self.current.is_none() {
+                self.current = Some(packet);
+            } else {
+                self.interleaved.push(packet);
+            }
+        }
+        self.bytes = self.bytes - old_len + payload.len();
+        let slot = self.index(id).unwrap();
+        let packet = self.packet_mut(slot);
+        if packet.parts[index as usize].is_none() {
+            packet.received += 1;
+        }
+        packet.parts[index as usize] = Some(payload.to_vec());
+        packet.bytes = new_packet_bytes;
+        if packet.received as usize != packet.parts.len() {
+            return None;
+        }
+        let packet = self.take(slot);
+        // Preserve native all-or-nothing delivery and release on rejection.
+        if packet
+            .parts
+            .iter()
+            .any(|part| part.as_ref().is_none_or(Vec::is_empty))
+        {
+            return None;
+        }
+        let mut out = Vec::with_capacity(packet.bytes);
+        for part in packet.parts {
+            out.extend_from_slice(&part.unwrap());
+        }
+        Some(out)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.current
+            .iter()
+            .chain(self.interleaved.iter())
+            .map(|p| p.received as usize)
+            .sum()
+    }
+
+    /// Test the retirement of both fragment slots and the interleaving list.
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.interleaved.capacity()
+            + self
+                .current
+                .iter()
+                .chain(self.interleaved.iter())
+                .map(|p| p.parts.capacity())
+                .sum::<usize>()
+    }
+}
+
 /// The UDP packet codec — the `backendWriteData`/`backendReadData` datagram
 /// branch as a standalone machine so the wire math is testable without a QUIC
 /// connection.
@@ -118,13 +354,12 @@ struct PacketCodec {
     assoc: u32,
     /// `spec.v5.pkt_id` — packet counter, post-incremented per packet.
     pkt_id: u16,
-    /// `endpoint->address->var6`: wire length of the configured target — the
-    /// v5 receive header width when continuation fragments carry `0xFF`.
+    /// Wire length of the configured target, used by the outgoing encoder.
     addr_len: usize,
     /// The destination this channel relays to (`backend.endpoint`).
     dest: (String, u16),
-    /// `payloads`/`messageLength` — v5 fragment reassembly keyed by frag_id.
-    frags: HashMap<u8, Vec<u8>>,
+    /// Association-local v5 packets, separated by packet ID and fragment ID.
+    frags: V5Fragments,
     /// `parseJuicityDatagram` state.
     jstate: u8,
     jpending: usize,
@@ -144,7 +379,7 @@ impl PacketCodec {
             pkt_id: 0,
             addr_len: tmp.len(),
             dest,
-            frags: HashMap::new(),
+            frags: V5Fragments::default(),
             jstate: 0,
             jpending: 0,
             jlen: 0,
@@ -238,57 +473,33 @@ impl PacketCodec {
         }
     }
 
-    /// v5: strict `total == hdr + len`, fragments reassembled by frag_id.
+    /// v5: strict wire length, source address width and packet-ID isolation.
     fn feed_v5(&mut self, d: &[u8]) {
-        if d.len() < 12 || d[0] != 5 || d[1] != CMD_PACKET {
+        if d.len() < 10 || d[0] != 5 || d[1] != CMD_PACKET {
             return;
         }
         if u16::from_be_bytes([d[2], d[3]]) != self.assoc as u16 {
             return;
         }
+        let packet_id = u16::from_be_bytes([d[4], d[5]]);
         let frag_total = d[6];
         let frag_id = d[7];
         let len = u16::from_be_bytes([d[8], d[9]]) as usize;
-        let hdr = if frag_id == 0 || frag_total == 1 {
-            10 + self.addr_len
-        } else {
-            11
-        };
-        if d.len() != hdr + len {
-            // `backendReadData:state:` drops its payload dictionary on a
-            // length error; stale members must not survive into another
-            // assembly. Release their storage and the table allocation.
-            self.frags = HashMap::new();
+        if packet_wire_len(5, d) != Some(d.len()) {
+            // A malformed packet must not erase other IDs in this association.
+            self.frags.discard(packet_id);
             return;
         }
-        let payload = &d[hdr..];
+        let payload = &d[d.len() - len..];
         if frag_total == 1 {
+            self.frags.discard(packet_id);
             self.inbound.push_back(payload.to_vec());
             return;
         }
-        if self.frags.is_empty() {
-            // Native dictionaryWithCapacity uses the declared member count.
-            self.frags.reserve(frag_total as usize);
-        }
-        self.frags.insert(frag_id, payload.to_vec());
-        if self.frags.len() == frag_total as usize {
-            let fragments = std::mem::take(&mut self.frags);
-            // Cardinality alone does not prove that all required indices
-            // exist. Validate before copying so an invalid set never emits
-            // a partial UDP message; every path releases its owned members.
-            let Some(total) = (0..frag_total).try_fold(0usize, |n, index| {
-                let member = fragments.get(&index)?;
-                (!member.is_empty()).then_some(n + member.len())
-            }) else {
-                return;
-            };
-            // Native dataWithCapacity(messageLength) avoids repeated output
-            // growth. Sum the live members so replacement duplicates do not
-            // inflate this reservation.
-            let mut out = Vec::with_capacity(total);
-            for i in 0..frag_total {
-                out.extend_from_slice(&fragments[&i]);
-            }
+        if let Some(out) = self
+            .frags
+            .feed(packet_id, frag_total, frag_id, payload, Instant::now())
+        {
             self.inbound.push_back(out);
         }
     }
@@ -507,6 +718,13 @@ impl Session {
         if self.dead.is_some() {
             return Ok(());
         }
+        if let Some(udp) = self.udp.as_mut() {
+            if !udp.frags.is_empty() {
+                // The existing UDP receive/poll loop drives expiry even when
+                // no new application datagram arrives. No per-packet timer.
+                udp.frags.expire(Instant::now());
+            }
+        }
         // `hopTimer` (`repeatInterval:30s`): `hopSocket` rebinds the UDP
         // socket to a re-picked `finalPort`; `createSocket` failure →
         // `closeWithReason:`.
@@ -676,29 +894,37 @@ impl Session {
 
 /// Bytes one leading command occupies — used to step over stream payloads.
 fn packet_wire_len(version: u8, d: &[u8]) -> Option<usize> {
-    if d.len() < 12 {
-        return None;
-    }
     match version {
         5 => {
+            if d.len() < 10 {
+                return None;
+            }
             if d[0] != 5 || d[1] != CMD_PACKET {
                 return Some(0);
             }
+            if d[6] == 0 || d[7] >= d[6] {
+                return Some(0);
+            }
             let len = u16::from_be_bytes([d[8], d[9]]) as usize;
-            let hdr = if d[7] == 0 || d[6] == 1 {
-                match d.get(10).copied() {
-                    Some(0x00) => 10 + 1 + *d.get(11).unwrap_or(&0) as usize + 2,
-                    Some(0x01) => 10 + 1 + 4 + 2,
-                    Some(0x02) => 10 + 1 + 16 + 2,
-                    Some(0xFF) => 11,
+            let address_type = *d.get(10)?;
+            let hdr = if d[7] == 0 {
+                match address_type {
+                    0x00 => 10 + 1 + 1 + *d.get(11)? as usize + 2,
+                    0x01 => 10 + 1 + 4 + 2,
+                    0x02 => 10 + 1 + 16 + 2,
                     _ => return Some(0),
                 }
-            } else {
+            } else if address_type == 0xff {
                 11
+            } else {
+                return Some(0);
             };
-            Some(hdr + len)
+            (d.len() >= hdr).then_some(hdr + len)
         }
         4 => {
+            if d.len() < 12 {
+                return None;
+            }
             if d[0] != 4 || d[1] != CMD_PACKET {
                 return Some(0);
             }
@@ -1335,6 +1561,251 @@ mod tests {
         }
         wire.extend_from_slice(payload);
         wire
+    }
+
+    fn v5_packet_id_fragment(packet: u16, total: u8, index: u8, payload: &[u8]) -> Vec<u8> {
+        let mut wire = v5_inbound_fragment(total, index, payload);
+        wire[4..6].copy_from_slice(&packet.to_be_bytes());
+        wire
+    }
+
+    #[test]
+    fn v5_packet_isolation_interleaved_ids_never_mix() {
+        let mut c = codec(5);
+        c.feed(&v5_packet_id_fragment(10, 2, 0, b"A-first"));
+        c.feed(&v5_packet_id_fragment(11, 2, 1, b"B-last"));
+        assert!(
+            c.inbound.is_empty(),
+            "fragments from different packet IDs cannot complete a message"
+        );
+        c.feed(&v5_packet_id_fragment(11, 2, 0, b"B-first"));
+        assert_eq!(
+            c.inbound.pop_front().as_deref(),
+            Some(&b"B-firstB-last"[..])
+        );
+        c.feed(&v5_packet_id_fragment(10, 2, 1, b"A-last"));
+        assert_eq!(
+            c.inbound.pop_front().as_deref(),
+            Some(&b"A-firstA-last"[..])
+        );
+        assert!(c.inbound.is_empty());
+    }
+
+    #[test]
+    fn v5_packet_isolation_bad_packet_preserves_others() {
+        let mut c = codec(5);
+        c.feed(&v5_packet_id_fragment(10, 2, 0, b"safe"));
+        let mut bad = v5_packet_id_fragment(11, 2, 1, b"broken");
+        bad.pop();
+        c.feed(&bad);
+        c.feed(&v5_packet_id_fragment(10, 2, 1, b"-tail"));
+        assert_eq!(c.inbound.pop_front().as_deref(), Some(&b"safe-tail"[..]));
+        assert!(c.inbound.is_empty());
+    }
+
+    #[test]
+    fn v5_packet_isolation_total_change_retires_old_members() {
+        let mut c = codec(5);
+        c.feed(&v5_packet_id_fragment(10, 3, 0, b"stale"));
+        c.feed(&v5_packet_id_fragment(10, 2, 1, b"-tail"));
+        assert!(
+            c.inbound.is_empty(),
+            "a changed fragment count cannot complete with stale members"
+        );
+        c.feed(&v5_packet_id_fragment(10, 2, 0, b"fresh"));
+        assert_eq!(c.inbound.pop_front().as_deref(), Some(&b"fresh-tail"[..]));
+    }
+
+    #[test]
+    fn v5_packet_isolation_invalid_fragment_counts_drop() {
+        for (total, index) in [(0, 0), (1, 1), (2, 2)] {
+            let mut c = codec(5);
+            c.feed(&v5_packet_id_fragment(10, total, index, b"invalid"));
+            assert!(c.inbound.is_empty());
+            assert!(
+                c.frags.is_empty(),
+                "invalid metadata cannot retain a fragment"
+            );
+        }
+    }
+
+    #[test]
+    fn v5_packet_isolation_rejects_oversize_assembly() {
+        let mut c = codec(5);
+        for index in 0..3 {
+            c.feed(&v5_packet_id_fragment(10, 3, index, &vec![index; 30_000]));
+        }
+        assert!(
+            c.inbound.is_empty(),
+            "a UDP packet cannot exceed the u16 length ceiling"
+        );
+        assert!(c.frags.is_empty());
+    }
+
+    #[test]
+    fn v5_packet_isolation_reads_wire_source_address() {
+        let ipv6 = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 80];
+        let domain = [0, 5, b'a', b'.', b'c', b'o', b'm', 0, 80];
+        for address in [&ipv6[..], &domain[..]] {
+            let mut c = codec(5); // configured target is IPv4; source may differ
+            let mut wire = vec![5, 2, 0, 7, 0, 10, 1, 0, 0, 3];
+            wire.extend_from_slice(address);
+            wire.extend_from_slice(b"yes");
+            c.feed(&wire);
+            assert_eq!(c.inbound.pop_front().as_deref(), Some(&b"yes"[..]));
+        }
+    }
+
+    #[test]
+    fn v5_packet_isolation_stream_domain_boundary() {
+        let mut wire = vec![
+            5, 2, 0, 7, 0, 10, 1, 0, 0, 3, 0, 5, b'a', b'.', b'c', b'o', b'm', 0, 80,
+        ];
+        wire.extend_from_slice(b"yes");
+        assert_eq!(packet_wire_len(5, &wire), Some(wire.len()));
+        for end in 10..19 {
+            assert_eq!(
+                packet_wire_len(5, &wire[..end]),
+                None,
+                "partial address at {end}"
+            );
+        }
+    }
+
+    #[test]
+    fn v5_fragment_expiry_releases_only_old_packets() {
+        let mut fragments = V5Fragments::default();
+        let start = Instant::now();
+        fragments.feed(10, 2, 0, b"expired", start);
+        fragments.feed(11, 2, 1, b"-tail", start + Duration::from_secs(9));
+        fragments.expire(start + V5_FRAGMENT_LIFETIME - Duration::from_nanos(1));
+        assert_eq!(fragments.packet_count(), 2);
+        fragments.expire(start + V5_FRAGMENT_LIFETIME);
+        assert_eq!(fragments.packet_count(), 1);
+        assert_eq!(fragments.bytes, 5);
+        assert_eq!(
+            fragments
+                .feed(11, 2, 0, b"fresh", start + V5_FRAGMENT_LIFETIME)
+                .as_deref(),
+            Some(&b"fresh-tail"[..])
+        );
+        assert!(fragments
+            .feed(10, 2, 1, b"orphan", start + V5_FRAGMENT_LIFETIME)
+            .is_none());
+        fragments.expire(start + V5_FRAGMENT_LIFETIME * 2);
+        assert_eq!(
+            (
+                fragments.packet_count(),
+                fragments.bytes,
+                fragments.capacity()
+            ),
+            (0, 0, 0)
+        );
+        assert!(fragments.next_expiry.is_none());
+    }
+
+    #[test]
+    fn v5_fragment_duplicates_do_not_allocate_or_extend_lifetime() {
+        let mut fragments = V5Fragments::default();
+        let start = Instant::now();
+        fragments.feed(10, 2, 0, b"repeat", start);
+        let before = crate::alloc_count::count();
+        for _ in 0..1024 {
+            assert!(fragments
+                .feed(10, 2, 0, b"repeat", start + Duration::from_secs(9))
+                .is_none());
+        }
+        assert_eq!(crate::alloc_count::count() - before, 0);
+        assert_eq!((fragments.len(), fragments.bytes), (1, 6));
+        fragments.expire(start + V5_FRAGMENT_LIFETIME);
+        assert_eq!((fragments.bytes, fragments.capacity()), (0, 0));
+    }
+
+    #[test]
+    fn v5_fragment_packet_budget_evicts_oldest_and_recovers() {
+        let mut fragments = V5Fragments::default();
+        let start = Instant::now();
+        for id in 0..=V5_FRAGMENT_PACKETS as u16 {
+            fragments.feed(
+                id,
+                2,
+                0,
+                &id.to_be_bytes(),
+                start + Duration::from_millis(id as u64),
+            );
+            assert!(fragments.packet_count() <= V5_FRAGMENT_PACKETS);
+            assert!(fragments.bytes <= V5_FRAGMENT_BYTES);
+        }
+        assert!(
+            fragments.index(0).is_none(),
+            "the oldest incomplete packet is evicted"
+        );
+        let now = start + Duration::from_secs(1);
+        let id = V5_FRAGMENT_PACKETS as u16;
+        let mut expected = id.to_be_bytes().to_vec();
+        expected.extend_from_slice(b"tail");
+        assert_eq!(fragments.feed(id, 2, 1, b"tail", now), Some(expected));
+        assert!(fragments.feed(0, 2, 1, b"orphan", now).is_none());
+        fragments.expire(now + V5_FRAGMENT_LIFETIME);
+        assert_eq!(
+            (
+                fragments.packet_count(),
+                fragments.bytes,
+                fragments.capacity()
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn v5_fragment_byte_budget_limits_incomplete_payloads() {
+        let mut fragments = V5Fragments::default();
+        let start = Instant::now();
+        let payload = vec![0x5a; 60_000];
+        let mut peak = 0;
+        for id in 0..32 {
+            fragments.feed(id, 2, 0, &payload, start + Duration::from_millis(id as u64));
+            peak = peak.max(fragments.bytes);
+            assert!(fragments.bytes <= V5_FRAGMENT_BYTES);
+        }
+        assert_eq!(fragments.packet_count(), V5_FRAGMENT_BYTES / payload.len());
+        assert!(fragments.index(0).is_none());
+        let packet = fragments
+            .feed(31, 2, 1, b"tail", start + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(&packet[..60_000], payload);
+        assert_eq!(&packet[60_000..], b"tail");
+        fragments.expire(start + V5_FRAGMENT_LIFETIME + Duration::from_secs(1));
+        assert_eq!((fragments.bytes, fragments.capacity()), (0, 0));
+        eprintln!("TUIC_FRAGMENT_BUDGET offered_packets=32 payload_per_packet=60000 peak_pending_payload={peak} after_expiry_bytes=0 after_expiry_capacity=0");
+    }
+
+    #[test]
+    fn v5_packet_ids_wrap_and_single_packets_leave_other_ids_intact() {
+        let mut c = codec(5);
+        c.feed(&v5_packet_id_fragment(u16::MAX, 2, 0, b"old"));
+        c.feed(&v5_packet_id_fragment(0, 2, 1, b"-zero"));
+        c.feed(&v5_packet_id_fragment(1, 1, 0, b"single"));
+        assert_eq!(c.inbound.pop_front().as_deref(), Some(&b"single"[..]));
+        c.feed(&v5_packet_id_fragment(0, 2, 0, b"new"));
+        c.feed(&v5_packet_id_fragment(u16::MAX, 2, 1, b"-last"));
+        assert_eq!(c.inbound.pop_front().as_deref(), Some(&b"new-zero"[..]));
+        assert_eq!(c.inbound.pop_front().as_deref(), Some(&b"old-last"[..]));
+        assert_eq!((c.frags.bytes, c.frags.capacity()), (0, 0));
+    }
+
+    #[test]
+    fn v5_packet_address_tags_follow_fragment_position() {
+        let mut c = codec(5);
+        let mut missing_source = vec![5, 2, 0, 7, 0, 1, 1, 0, 0, 1, 0xff, b'x'];
+        c.feed(&missing_source);
+        assert!(c.inbound.is_empty());
+        // A continuation must use the None tag, not a partial source address.
+        missing_source[6] = 2;
+        missing_source[7] = 1;
+        missing_source[10] = 1;
+        c.feed(&missing_source);
+        assert_eq!((c.frags.bytes, c.frags.capacity()), (0, 0));
     }
 
     #[test]
@@ -2145,9 +2616,24 @@ mod tests {
         assert_eq!(channel.recv(&mut payload).unwrap(), payload.len());
         assert!(payload.iter().all(|&b| b == 0x5a));
         {
-            let s = channel.sess.lock().unwrap();
+            let mut s = channel.sess.lock().unwrap();
             assert!(s.uni_streams.is_empty() && s.uni_bufs.is_empty());
             assert_eq!(s.q.retained_receive_records(), 0);
+            // Age a partial packet without sleeping or injecting a new
+            // application datagram. The regular receive call must reclaim it.
+            let expired_at = Instant::now() - V5_FRAGMENT_LIFETIME - Duration::from_secs(1);
+            s.udp
+                .as_mut()
+                .unwrap()
+                .frags
+                .feed(42, 2, 0, b"expired", expired_at);
+            assert_eq!(s.udp.as_ref().unwrap().frags.bytes, 7);
+        }
+        let _ = channel.recv(&mut payload);
+        {
+            let s = channel.sess.lock().unwrap();
+            let fragments = &s.udp.as_ref().unwrap().frags;
+            assert_eq!((fragments.bytes, fragments.capacity()), (0, 0));
         }
         drop(channel);
         peer.join().unwrap();

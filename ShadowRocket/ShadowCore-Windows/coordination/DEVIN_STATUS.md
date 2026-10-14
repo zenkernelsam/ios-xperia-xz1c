@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### TUIC packet isolation and fragment bounds validated — f2ed0e4e; production pending
+
+- Native backend0x1000c32d8 stores only fragment-ID; dispatcher0x100098938 routes associations. Public TUIC v5 requires PKT_ID/FRAG_TOTAL/FRAG_ID assembly and wire source-address parsing. Seven independent-wire regressions all fail onfb69bd9d (0/7,exit101),including mixed IDs,another ID's error erasing state,total changes,invalid counts,90000B assembly,source-address width,and domain command boundary.
+- Currentf2ed0e4e separates packets with one inline assembly and a bounded interleaving list,direct-indexed fragment slots. Windows policy:64 incomplete packets/1MiB accepted payload,65535B per packet,10s absolute lifetime,oldest-other eviction before allocation. Existing UDP pump expires idle state; no new lock/thread. Identical duplicates avoid copying/allocation and cannot extend age. Wire header parsing now counts the domain-length byte and respects source-address type.
+- Debug34.13s/exit0; TUIC33,three explicit UDP cases,TCP14/UDP6,total56 pass,all exits0/source stable.32 ordinary8KiB/eight-fragment packets still320 allocations and0 retained table;32 incomplete60000B inputs peak1020000B pending payload and expire to0. See `tuic-isolation-validation-v1.json` and `tuic-packet-isolation-contract-v1.json`.
+- Production build and UDP packet-rate/CPU/memory comparisons pending. These bounds apply to incomplete fragments,not QUIC/completed queues or all process RAM. Do not call this the cause of the historical31B reply without a matching trace. Latest complete22-config release remains5b4ec4c1/SHA1d235d7a. Goal stays WORKING.
+
 ### H2 combined production verified — 5b4ec4c1; core work continues
 
 - Code3e10101d/ecb99be7; productionSHA1d235d7a,11,972,096B,build218.70s/exit0/import0.121 targeted checks and current22/22 configurations pass;88 cells,264 timed+88 warmups,64 idle connections/config. Identity,bytes,SHA/ACK/EOF,cleanup and resource limits verified (`protocol-h2-schedule-integrity-v1.json`).
