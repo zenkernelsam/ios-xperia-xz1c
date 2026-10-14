@@ -1707,6 +1707,81 @@ mod tests {
         (member, core, probe)
     }
 
+    #[test]
+    fn send_admission_stalled_member_has_a_byte_limit() {
+        for grpc in [false, true] {
+            let (mut member, core, _) = wake_test_member(grpc);
+            member.set_nonblocking(true).unwrap();
+            core.st.lock().unwrap().send_win_conn = 0;
+            let data = [0x5a; 16 * 1024];
+            let mut accepted = 0;
+            let mut blocked = false;
+            for _ in 0..256 {
+                match member.write(&data) {
+                    Ok(n) => {
+                        assert!(n > 0);
+                        accepted += n;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        blocked = true;
+                        break;
+                    }
+                    Err(e) => panic!("unexpected write failure: {e}"),
+                }
+            }
+            assert!(
+                blocked && accepted <= 256 * 1024,
+                "stalled member accepted {accepted} bytes without bounded backpressure"
+            );
+        }
+    }
+
+    #[test]
+    fn send_admission_stalled_session_has_a_shared_limit() {
+        let (first, core, _) = wake_test_member(false);
+        let session = Arc::clone(&first.shared.sess);
+        {
+            let mut state = core.st.lock().unwrap();
+            state.next_conn = 2;
+            state.peer_init_win = 0;
+            state.send_win_conn = 0;
+        }
+        let mut members = vec![first];
+        for _ in 0..8 {
+            members.push(session.open().unwrap());
+        }
+        let mut accepted = 0;
+        let data = [0x5a; 16 * 1024];
+        for member in &mut members {
+            member.set_nonblocking(true).unwrap();
+            for _ in 0..17 {
+                match member.write(&data) {
+                    Ok(n) => accepted += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("unexpected write failure: {e}"),
+                }
+                assert!(
+                    accepted <= 2 * 1024 * 1024,
+                    "stalled session accepted {accepted} bytes"
+                );
+            }
+        }
+        assert!(accepted > 0);
+    }
+
+    #[test]
+    fn send_admission_serialization_is_not_write_completion() {
+        let (mut member, core, _) = wake_test_member(false);
+        member.set_nonblocking(true).unwrap();
+        assert_eq!(member.write(b"owned").unwrap(), 5);
+        assert!(!core.st.lock().unwrap().out.is_empty());
+        assert_eq!(
+            member.flush().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "there is no carrier pump to complete this write"
+        );
+    }
+
     fn queued_wakes(socket: &UdpSocket) -> usize {
         let mut count = 0;
         loop {
