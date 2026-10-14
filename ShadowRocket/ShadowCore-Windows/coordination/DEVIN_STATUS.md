@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### TUIC isolation production verified — f2ed0e4e; performance attribution constrained
+
+- Code78d4a9ee; SHAa911b013,11,974,656B (+2560),build221.16s/exit0/import0.56 targeted checks and current22/22 configurations pass;88 cells,264 timed+88 warmups,64 idle connections/config. Current state now identifiesf2ed; old H2 evidence remains bound to5b4.
+- Twelve UDP paired cells validate12096 timed replies/side,full bytes/nonces,independent source-port ownership and control cleanup. Six same-basename/reverse c1 rechecks pass. Stream8192/16384 ratios0.938/0.929 initially,0.999/0.998 in recheck;512 remains0.933. Do not call small-packet performance accepted.
+- End snapshots on all6 rechecks:only new process loads ESET ebehmoni.dll; baseline has3 extra threads but about2MiB less private memory. A/A with identical current SHA loads the monitor on both sides:512B ratio0.851,private4055040B and2 threads on both;8192B ratio0.981. No guessed overhead subtraction or claim that the source caused/fixed those differences. See `tuic-isolation-assessment-v1.json` and docs/TUIC_PACKET_ISOLATION_2026-10-14.md.
+- Next core work:H2 physical-write admission/readiness and VMess/WS transfer stalls. Previous5b4 WS D/c8 low samples localize1–2 of8 flows to~300ms extra payload time,EOF waits<1ms (`vmess-ws-bimodal-phases-v1.json`); currentf2ed screen281.24MiB/s does not erase that anomaly. TUIC31B cause,full-release,registry,long-run/loss/256-flow and original-runtime parity remain open. All owned build/benchmark handles are terminal. Goal stays WORKING.
+
 ### TUIC packet isolation and fragment bounds validated — f2ed0e4e; production pending
 
 - Native backend0x1000c32d8 stores only fragment-ID; dispatcher0x100098938 routes associations. Public TUIC v5 requires PKT_ID/FRAG_TOTAL/FRAG_ID assembly and wire source-address parsing. Seven independent-wire regressions all fail onfb69bd9d (0/7,exit101),including mixed IDs,another ID's error erasing state,total changes,invalid counts,90000B assembly,source-address width,and domain command boundary.
