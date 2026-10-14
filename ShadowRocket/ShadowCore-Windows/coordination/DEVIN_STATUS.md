@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H2 local admission/frame units and receive scheduling repaired; v4 production NEXT
+
+- Checkpoint9ff480f5 retains the earlier WIP and all failures. Source2815336b has588 targeted passes and releaseSHA1ccdc150. Partial admissions drop to0;v3/v2 paired ratio1.145,still below write-foundation. Preserve `h2-admission-units-pair-vless-grpc-U-c1-v1` and its remaining~17000 DATA frames/64MiB.
+- Native didReadData0x1000ff6a4 performs nghttp2_session_mem_recv2 then flushEgress. New read-batch/owned-short-write regressions fail on3a5e7385 (68/2,exit101,focus6). Currentc9af320f combines same-read credit before scheduling and drains the bounded owned buffer until true backpressure;590 checks/26 runs pass (v4),all source stable. Small peer windows still progress. No limit increases or fixed frame batching.
+- All owned validation jobs are terminal. NEXT build release-h2-admission-v4,run identified paired v4/v3 and v4/write-foundation measurements with opt-in counters,then rerun stopped-window64MiB recovery and the final22-configuration screen. Latest fully measured memory recovery remains040e84a8/v2;do not attribute it to v4 yet.
+- `.tools/paired_h2_admission_protocol.py` now accepts --baseline-label/--candidate-label/--same-basename/--h2-profile. `.tools/probe_h2_send_admission.py --output <fresh> --candidate-label h2-admission-v4` independently validates memory/recovery. Build limits14/20 cores,0x3fff,BelowNormal,jobs14;never overlap builds and benchmarks. Goal WORKING,not complete.
+
 ### H2 send admission v2 targeted checks pass; production/performance pending
 
 - Checkpoint315499e2 was uncompiled WIP. Source718a440b subsequently passes585 checks/26 runs; releaseSHA20cf22d7,12,009,984B,218.04s/build0/import0;22 configurations pass payload/SHA/EOF/cleanup/resource checks. This is not performance acceptance.
