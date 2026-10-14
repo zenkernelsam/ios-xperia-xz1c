@@ -2,6 +2,19 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H2 packetization control prepared; current591 checks pass, performance still open
+
+- V5 releaseSHA4c58660a,12,014,080B,350.56s/build0/import0;v5/v4 pair ratio1.039. Fresh v5/write-foundation pair ratio0.630 (`h2-admission-current-foundation-vless-grpc-U-c1-v1`),not performance acceptance.
+- Currentb1d3c803 adds opt-in SC_H2_NODELAY at the native H2 TCP dial;default behavior stays unchanged.591 checks/26 runs pass (v6). No active owned job remains at this checkpoint. Next build release-h2-admission-nodelay-v1,then same-binary comparison using `.tools/paired_h2_admission_protocol.py --same-build-control --after-nodelay --same-basename --h2-profile --candidate-label h2-admission-nodelay-v1`. Inspect `[h2-socket] nodelay=Ok(false/true)` and module identities before attributing results.
+- Keep all memory limits and physical completion semantics. Latest stopped-window recovery is v4/c9af320f:64MiB/SHA/END/EOF pass,217,088B private growth. Goal WORKING;full22-config validation for the final candidate and original parity remain pending.
+
+### H2 current available-read aggregation passes591 checks; v5 release BUILDING
+
+- V4 sourcec9af320f/releaseSHA177bac7a,12,013,056B,238.95s/build0/import0. V4/v3 paired VLESS/gRPC U/c1 ratio1.307,still below original write-foundation. Current stopped-window64MiB recovery passes SHA/END/EOF;private growthold67,641,344B/current217,088B (`h2-send-admission-memory-v4/result.json`).
+- Current1fc6f666 coalesces already-readable short TLS/carrier records into the existing16KiB scratch before feed,stopping on WouldBlock and preserving terminal state after a valid prefix.591 targeted checks/26 runs pass,source stable (`h2-admission-validation-v5.json`). No memory-limit increase or fixed-frame batch.
+- Active owned build:exec session38691,`release-h2-admission-v5.json`. Verify/wait for that same handle;do not restart or overlap benchmark/build. Next compare v5/v4 and v5/write-foundation with explicit build labels and --h2-profile,then rerun memory recovery/final22-config screen. Native0x1000ff6a4 evidence is preserved;do not restart general document audit.
+- `.tools/paired_h2_admission_protocol.py` and `.tools/probe_h2_send_admission.py` accept explicit candidate labels. v4 assessment is `h2-admission-assessment-v4.json`. All previous failures and asymmetric ESET module loading remain evidence;performance acceptance and overall PacketTunnel parity stay open.
+
 ### H2 local admission/frame units and receive scheduling repaired; v4 production NEXT
 
 - Checkpoint9ff480f5 retains the earlier WIP and all failures. Source2815336b has588 targeted passes and releaseSHA1ccdc150. Partial admissions drop to0;v3/v2 paired ratio1.145,still below write-foundation. Preserve `h2-admission-units-pair-vless-grpc-U-c1-v1` and its remaining~17000 DATA frames/64MiB.

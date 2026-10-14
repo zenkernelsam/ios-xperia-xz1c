@@ -1166,6 +1166,36 @@ impl PumpWriter {
     }
 }
 
+#[derive(Default)]
+struct ReadBatch {
+    bytes: usize,
+    eof: bool,
+    error: Option<io::Error>,
+}
+
+/// A TLS read may return one small plaintext record even when more records
+/// are already available. Fill only the existing scratch buffer, without
+/// waiting for more input, before applying its flow-control notifications.
+fn read_available(io: &mut dyn Stream, out: &mut [u8]) -> ReadBatch {
+    let mut batch = ReadBatch::default();
+    while batch.bytes < out.len() {
+        match io.read(&mut out[batch.bytes..]) {
+            Ok(0) => {
+                batch.eof = true;
+                break;
+            }
+            Ok(n) => batch.bytes += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) => {
+                batch.error = Some(e);
+                break;
+            }
+        }
+    }
+    batch
+}
+
 fn pump(mut io: Box<dyn Stream>, kick_rd: UdpSocket, core: Arc<Core>) {
     let mut writer = PumpWriter::default();
     let mut next_ping = Instant::now() + PING_EVERY;
@@ -1200,28 +1230,25 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: UdpSocket, core: Arc<Core>) {
         // Service input even when a write is blocked: SETTINGS/credit and
         // lower-carrier read progress must not be starved by an output suffix.
         if reads_enabled {
-            match io.read(&mut tmp) {
-                Ok(0) => {
-                    die(&core, &mut core.st.lock().unwrap(), "h2 session EOF", true);
-                    return;
-                }
-                Ok(n) => {
-                    if !receive_bytes(&core, &tmp[..n]) {
-                        return;
-                    }
-                    continue;
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Err(e) => {
-                    die(
-                        &core,
-                        &mut core.st.lock().unwrap(),
-                        &format!("h2 session read: {e}"),
-                        false,
-                    );
-                    return;
-                }
+            let batch = read_available(&mut *io, &mut tmp);
+            if batch.bytes != 0 && !receive_bytes(&core, &tmp[..batch.bytes]) {
+                return;
+            }
+            if let Some(error) = batch.error {
+                die(
+                    &core,
+                    &mut core.st.lock().unwrap(),
+                    &format!("h2 session read: {error}"),
+                    false,
+                );
+                return;
+            }
+            if batch.eof {
+                die(&core, &mut core.st.lock().unwrap(), "h2 session EOF", true);
+                return;
+            }
+            if batch.bytes != 0 {
+                continue;
             }
         }
         if wrote {
@@ -1310,6 +1337,14 @@ impl H2MuxSession {
             .next()
             .ok_or(io::ErrorKind::NotFound)?;
         let tcp = TcpStream::connect(addr)?;
+        // Opt-in packetization experiment; default behavior remains unchanged
+        // until the same-binary latency/throughput comparison is measured.
+        if std::env::var_os("SC_H2_NODELAY").is_some() {
+            tcp.set_nodelay(true)?;
+        }
+        if std::env::var_os("SC_H2_PROFILE").is_some() {
+            eprintln!("[h2-socket] nodelay={:?}", tcp.nodelay());
+        }
         // Two TLS regimes: the *promoted* socket (`suppress_alpn`) was a
         // plain backend socket whose `maybeStartTLS` consulted the
         // backend's `backendTlsSettings` gate on the pre-switch server —
@@ -2542,6 +2577,85 @@ mod tests {
         let probe = probe.lock().unwrap();
         assert!(probe.writes.len() > 1);
         assert_eq!(probe.flushes, 1);
+    }
+
+    #[test]
+    fn send_admission_read_batch_collects_available_records_and_keeps_terminal_state() {
+        struct ReadChunks {
+            inner: Box<dyn Stream>,
+            terminal: Option<io::ErrorKind>,
+        }
+        impl Read for ReadChunks {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                let n = out.len().min(7);
+                match self.inner.read(&mut out[..n]) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => match self.terminal {
+                        Some(io::ErrorKind::UnexpectedEof) => Ok(0),
+                        Some(kind) => Err(kind.into()),
+                        None => Err(e),
+                    },
+                    result => result,
+                }
+            }
+        }
+        impl Write for ReadChunks {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.inner.write(data)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.inner.flush()
+            }
+        }
+        impl Stream for ReadChunks {
+            fn dup(&self) -> io::Result<Box<dyn Stream>> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+        }
+        for (count, terminal) in [
+            (1, None),
+            (2, None),
+            (2, Some(io::ErrorKind::UnexpectedEof)),
+            (2, Some(io::ErrorKind::ConnectionReset)),
+        ] {
+            let (mut member, core, _) = wake_test_member(true);
+            core.st.lock().unwrap().slots.get_mut(&1).unwrap().send_win = 0;
+            member.write_all(&[0x5a; 100]).unwrap();
+            let wire = h2::frame(h2::WINDOW_UPDATE, 0, 1, &8u32.to_be_bytes()).repeat(count);
+            let (inner, probe) = crate::io_util::buffered_probe::carrier();
+            probe.lock().unwrap().incoming.extend(&wire);
+            let mut io = ReadChunks { inner, terminal };
+            let mut buf = [0u8; 64];
+            let batch = read_available(&mut io, &mut buf);
+            assert_eq!(batch.bytes, wire.len());
+            assert_eq!(&buf[..batch.bytes], wire);
+            assert_eq!(batch.eof, terminal == Some(io::ErrorKind::UnexpectedEof));
+            assert_eq!(
+                batch.error.as_ref().map(io::Error::kind),
+                terminal.filter(|kind| *kind != io::ErrorKind::UnexpectedEof)
+            );
+            assert!(receive_bytes(&core, &buf[..batch.bytes]));
+            let data = frames(&core.st.lock().unwrap().out);
+            assert_eq!(
+                data,
+                vec![(
+                    h2::DATA,
+                    0,
+                    1,
+                    grpc_wrap(&vec![0x5a; if count == 2 { 9 } else { 1 }])
+                )]
+            );
+        }
+        // Available input cannot grow this operation past its caller-owned
+        // buffer, even when the carrier can keep returning short reads.
+        let (inner, probe) = crate::io_util::buffered_probe::carrier();
+        probe.lock().unwrap().incoming.extend([7u8; 100]);
+        let mut io = ReadChunks {
+            inner,
+            terminal: None,
+        };
+        let batch = read_available(&mut io, &mut [0u8; 16]);
+        assert_eq!(batch.bytes, 16);
+        assert_eq!(probe.lock().unwrap().incoming.len(), 84);
     }
 
     #[test]

@@ -45,3 +45,15 @@ VLESS/gRPC 上传 64 MiB / 单连接的七对交替测量中位吞吐比为 0.33
 原版 0x1000ff6a4 把整批输入交给 `nghttp2_session_mem_recv2`，成功后才 `flushEgress`。两个新回归（`h2-admission-focus6.json`，68 通过 / 2 失败）确认：逐个窗口更新立即调度会把同批 8+8 字节信用分成两次 1 B gRPC payload；同批合并可发送 9 B，同时单独 8 字节窗口仍允许 1 B 前进。已拥有输出的成功短写也应继续，直到排空或真正背压，再 flush。
 
 第四版 `c9af320f22675f66f7843c0b4d8038e5d6a984f5afe9d564b66c7584ec20f911` 实现上述自然处理边界；每次输出仍受已有线数据窗口约束，遇背压仍服务输入。590 项针对性检查/26 次运行通过、源码稳定（`h2-admission-validation-v4.json`），生产吞吐与零窗口恢复复测尚待完成。没有提高内存额度，也没有添加固定的帧数批次。
+
+## 可用输入合并（更新至2026-10-15）
+
+第四版发布 SHA `177bac7a6fb139da94206b1de85908c33408025a2b77e475483f74fe6405fd4a`，12,013,056 B，构建 238.95 秒，退出码及依赖检查为 0。相对第三版的七对吞吐中位比 1.307；仍低于写入基础基线。第四版重新通过 64 MiB 零窗口恢复、SHA、END、EOF：旧版私有增长 67,641,344 B，新版 217,088 B；新版停发时客户端接收 2,686,976 B，私有峰值 3,973,120 B。见 `h2-admission-assessment-v4.json` 与原始结果。
+
+第五版 `1fc6f6669752bf0febd658cd4bbfc1cd570699ac4cf0245480bcd68dac2ac753` 继续合并当前可读的短 TLS/carrier 记录到原有 16 KiB scratch；遇 WouldBlock 立即处理已有字节，不等待填满。有效前缀后的 EOF/错误单独保留，单次读取不越过现有缓冲。591 项针对性检查/26 次运行通过、源码稳定（`h2-admission-validation-v5.json`）。第五版发布和性能复测正在进行，不能把第四版的测量算到第五版。
+
+## TCP packetization 对照准备
+
+第五版与写入基础版重新交替对照，VLESS/gRPC 单连接 64 MiB 上传中位吞吐比为 0.630，仍未达到性能目标；结果保留在 `h2-admission-current-foundation-vless-grpc-U-c1-v1/result.json`。
+
+当前诊断源码 `b1d3c8036ab018d9f5b8a4b6d1abc3d93062bd07224e54584eec66e5a17c2334` 通过591项针对性检查，新增仅用于对照的 `SC_H2_NODELAY` 选项，默认行为未改。下一步将同一份二进制分别以 TCP_NODELAY 关闭/开启运行，并验证实际 socket 状态、模块、全部字节与 EOF，以隔离 TCP 小包合并的影响。此实验尚未执行，不能据此声称速度改善。
