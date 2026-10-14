@@ -672,27 +672,54 @@ fn handle_frame(st: &mut St, typ: u8, flags: u8, sid: u32, payload: &[u8]) -> Re
     }
     match typ {
         h2::SETTINGS => {
+            // RFC 9113 §6.5: connection-only, complete six-byte settings;
+            // an ACK carries no settings of its own.
+            if sid != 0
+                || payload.len() % 6 != 0
+                || (flags & h2::FLAG_ACK != 0 && !payload.is_empty())
+            {
+                return Err("http2 invalid SETTINGS frame".into());
+            }
             if flags & h2::FLAG_ACK == 0 {
                 for kv in payload.chunks_exact(6) {
                     let id = u16::from_be_bytes([kv[0], kv[1]]);
                     let val = u32::from_be_bytes([kv[2], kv[3], kv[4], kv[5]]) as i64;
                     match id {
                         4 => {
-                            // RFC 7540 §6.9.2 — every live stream's send
-                            // window shifts by the delta.
+                            // RFC 9113 §6.9.2 permits negative windows after
+                            // shrinking, but never a window above 2^31-1.
+                            if val > i32::MAX as i64 {
+                                return Err("http2 initial window exceeds maximum".into());
+                            }
                             let delta = val - st.peer_init_win;
+                            if st.slots.values().any(|slot| {
+                                slot.h2sid.is_some()
+                                    && !slot.ended
+                                    && slot.send_win + delta > i32::MAX as i64
+                            }) {
+                                return Err("http2 SETTINGS flow-control overflow".into());
+                            }
                             st.peer_init_win = val;
                             for slot in st.slots.values_mut() {
-                                if slot.h2sid.is_some() {
+                                if slot.h2sid.is_some() && !slot.ended {
                                     slot.send_win += delta;
                                 }
                             }
                         }
-                        5 => st.peer_max_frame = val.max(16_384) as u64,
+                        5 => {
+                            if !(16_384..=0x00ff_ffff).contains(&val) {
+                                return Err("http2 invalid maximum frame size".into());
+                            }
+                            st.peer_max_frame = val as u64;
+                        }
                         _ => {}
                     }
                 }
                 emit(st, h2::SETTINGS, h2::FLAG_ACK, 0, &[]);
+                // Native didReadData calls flushEgress after nghttp2 applies
+                // the frame. Restored SETTINGS credit must release queued
+                // DATA even if no new member write/WINDOW_UPDATE follows.
+                drain_sends(st);
             }
         }
         h2::PING => {
@@ -2491,6 +2518,110 @@ mod tests {
         assert!(state.order.is_empty());
     }
 
+    fn peer_setting(id: u16, value: u32) -> Vec<u8> {
+        [id.to_be_bytes().as_slice(), value.to_be_bytes().as_slice()].concat()
+    }
+
+    fn settings_resume_queued_members(grpc: bool) {
+        let mut s = st(grpc, false);
+        handle_frame(&mut s, h2::SETTINGS, 0, 0, &peer_setting(4, 0)).unwrap();
+        add_slot(&mut s, 1);
+        add_slot(&mut s, 2);
+        member_write_locked(&mut s, 1, b"first").unwrap();
+        member_write_locked(&mut s, 1, b"second").unwrap();
+        member_write_locked(&mut s, 2, b"other").unwrap();
+        assert!(frames(&s.out).iter().all(|frame| frame.0 != h2::DATA));
+        s.out.clear();
+        // No new member write or WINDOW_UPDATE follows this SETTINGS.
+        handle_frame(&mut s, h2::SETTINGS, 0, 0, &peer_setting(4, 128)).unwrap();
+        let mut expected = vec![(h2::SETTINGS, h2::FLAG_ACK, 0, Vec::new())];
+        for (sid, data) in [(1, &b"first"[..]), (3, &b"other"[..]), (1, &b"second"[..])] {
+            expected.push((
+                h2::DATA,
+                0,
+                sid,
+                if grpc { grpc_wrap(data) } else { data.to_vec() },
+            ));
+        }
+        assert_eq!(
+            frames(&s.out),
+            expected,
+            "ACK is followed by eligible stream data"
+        );
+        assert!(s.order.is_empty());
+    }
+
+    #[test]
+    fn send_window_settings_resume_raw_members() {
+        settings_resume_queued_members(false);
+    }
+
+    #[test]
+    fn send_window_settings_resume_grpc_members() {
+        settings_resume_queued_members(true);
+    }
+
+    #[test]
+    fn send_window_settings_preserve_negative_credit_then_resume() {
+        let mut s = st(false, false);
+        add_slot(&mut s, 1);
+        member_write_locked(&mut s, 1, b"sent").unwrap();
+        handle_frame(&mut s, h2::SETTINGS, 0, 0, &peer_setting(4, 0)).unwrap();
+        assert_eq!(s.slots[&1].send_win, -4);
+        s.out.clear();
+        member_write_locked(&mut s, 1, b"later").unwrap();
+        handle_frame(&mut s, h2::SETTINGS, 0, 0, &peer_setting(4, 4)).unwrap();
+        assert_eq!(s.slots[&1].send_win, 0);
+        assert!(frames(&s.out).iter().all(|frame| frame.0 == h2::SETTINGS));
+        handle_frame(&mut s, h2::SETTINGS, 0, 0, &peer_setting(4, 9)).unwrap();
+        assert_eq!(
+            frames(&s.out).last(),
+            Some(&(h2::DATA, 0, 1, b"later".to_vec()))
+        );
+        assert_eq!(s.slots[&1].send_win, 0);
+        assert_eq!(
+            s.send_win_conn,
+            65_535 - 9,
+            "SETTINGS never grants connection credit"
+        );
+    }
+
+    #[test]
+    fn send_window_settings_reject_out_of_range_values() {
+        for (id, value) in [(4, 0x8000_0000), (5, 0), (5, 16_383), (5, 0x0100_0000)] {
+            let mut s = st(false, false);
+            assert!(handle_frame(&mut s, h2::SETTINGS, 0, 0, &peer_setting(id, value)).is_err());
+            assert_eq!((s.peer_init_win, s.peer_max_frame), (65_535, 16_384));
+            assert!(s.out.is_empty(), "invalid settings cannot be acknowledged");
+        }
+    }
+
+    #[test]
+    fn send_window_settings_reject_live_window_overflow() {
+        let mut s = st(false, false);
+        add_slot(&mut s, 1);
+        submit_headers(&mut s, 1);
+        s.slots.get_mut(&1).unwrap().send_win = 0x7fff_ffff;
+        s.out.clear();
+        assert!(handle_frame(&mut s, h2::SETTINGS, 0, 0, &peer_setting(4, 65_536)).is_err());
+        assert_eq!(s.slots[&1].send_win, 0x7fff_ffff);
+        assert_eq!(s.peer_init_win, 65_535);
+        assert!(s.out.is_empty());
+    }
+
+    #[test]
+    fn send_window_settings_validate_frame_boundaries() {
+        for (flags, sid, payload) in [
+            (0, 1, Vec::new()),
+            (0, 0, vec![0]),
+            (h2::FLAG_ACK, 0, peer_setting(4, 123)),
+        ] {
+            let mut s = st(false, false);
+            assert!(handle_frame(&mut s, h2::SETTINGS, flags, sid, &payload).is_err());
+            assert!(s.out.is_empty());
+        }
+    }
+
     #[test]
     fn settings_initial_window_shifts_live_streams() {
         let mut s = st(false, false);
@@ -2509,6 +2640,25 @@ mod tests {
         // The ack went out.
         assert_eq!(frames(&s.out)[0].0, h2::SETTINGS);
         assert_eq!(frames(&s.out)[0].1, h2::FLAG_ACK);
+    }
+
+    #[test]
+    fn send_window_settings_ignore_closed_members_and_unknown_ids() {
+        let mut s = st(false, false);
+        add_slot(&mut s, 1);
+        submit_headers(&mut s, 1);
+        s.slots.get_mut(&1).unwrap().send_win = i32::MAX as i64;
+        close_stream(&mut s, 1);
+        add_slot(&mut s, 2);
+        submit_headers(&mut s, 2);
+        handle_frame(&mut s, h2::SETTINGS, 0, 0, &peer_setting(4, 65_536)).unwrap();
+        assert_eq!(s.slots[&1].send_win, i32::MAX as i64);
+        assert_eq!(s.slots[&2].send_win, 65_536);
+        handle_frame(&mut s, h2::SETTINGS, 0, 0, &peer_setting(0x1234, u32::MAX)).unwrap();
+        for size in [16_384, 0x00ff_ffff] {
+            handle_frame(&mut s, h2::SETTINGS, 0, 0, &peer_setting(5, size)).unwrap();
+            assert_eq!(s.peer_max_frame, size as u64);
+        }
     }
 
     #[test]

@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H2 SETTINGS wake and bounds repaired — 040f09fa; production pending
+
+- Previous goal turn delivered TUIC isolation and currentf2ed0e4e production22-config coverage. New native0x1000ff6a4 evidence calls flushEgress after successful nghttp2 receive. Windows did not schedule queued DATA when SETTINGS restored stream credit. Six red cases all fail on423bd3e8 (0/6,exit101).
+- Current040f09fa ACKs valid SETTINGS then drains eligible members,keeps legal negative windows,and ignores closed members when adjusting active windows. Rejects bad stream/ACK/tuple framing,initial window above2^31-1,shift overflow,and MAX_FRAME_SIZE outside16384..16777215. H2mux54/0,VMess22/0,HTTP2 9/0,TUIC33/0,three UDP cases andTCP14/0 pass; debug27.47s/exit0.
+- UDP suite initially5/1,exit101:Hysteria1 peer failed before protocol start because its chosen TCP-free port5353 refused UDP bind. Preserved `h2-window-v1-peer-sb-5353.log`. Same binary/source standalone Hysteria1 recheck1/0,exit0;141 distinct selected cases now have passing evidence,not all original runs exited0. See `h2-window-validation-v1.json`; do not erase the failure or count the retry as a new unique case.
+- Production remainsf2ed0e4e/SHAa911b013. Next:bound accepted H2 writes through physical carrier flush; forward virtual writable events through wrappers so UDP wake descriptors cannot POLLOUT-spin. Shared fixture currently checks only TCP when choosing peer ports. No live owned build/benchmark handle remains. Goal stays WORKING.
+
 ### TUIC isolation production verified — f2ed0e4e; performance attribution constrained
 
 - Code78d4a9ee; SHAa911b013,11,974,656B (+2560),build221.16s/exit0/import0.56 targeted checks and current22/22 configurations pass;88 cells,264 timed+88 warmups,64 idle connections/config. Current state now identifiesf2ed; old H2 evidence remains bound to5b4.
