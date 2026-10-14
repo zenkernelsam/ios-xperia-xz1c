@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Write foundation production verified — b1906afa; H2 mux send admission NEXT
+
+- Code462ecba2/098d7399/c82d0b89; SHA91a2c4c2,11,985,408B (+10752),build215.87s/exit0/import0.574 selected checks and current22/22 configs pass;88 cells,264 timed+88 warmups,64 idle connections/config. Current matrix/coverage now identifyb1906afa. Old identities/failures remain separate.
+- Independent hyper-h2 classic CONNECT probe:initial0 then32768 SETTINGS with an ACK barrier. Baselinef2ed acknowledges both but sends0 DATA in3s;current8MiB U/D hash/EOF/end/cleanup pass (`http2-write-foundation-live-v3/result.json`). V1 had initial-window setup race;V2 closed the server before client download completion;both failures remain. This is correctness,not a throughput multiplier or a full proxy/original runtime comparison.
+- Eight64MiB/c8 paired cells (Trojan,AnyTLS,VMess-WS,VLESS-gRPC,U/D) validate with ratios0.975..1.062. All8 end snapshots load ESET ebehmoni.dll only on the new process. AnyTLS16MiB U/c8 ratios0.878 then0.968;current-build A/A0.931. VMess-WS16MiB D/c8 ratio1.159. Preserve low initial16MiB samples (AnyTLS U46.70,VMess-WS D45.32 MiB/s);short-transfer variation and private-memory attribution remain open (`write-foundation-assessment-v1.json`).
+- IMPORTANT:H2 mux sendq/serialized/inflight accepted ownership is still not admission-bounded. Next implement that ledger using actual carrier flush,correct mapped read/write notifications,and close/cancel/sibling fairness. See `h2-send-admission-next-v1.json`. Do not replace this next action with another document reread or broad scan. All owned jobs are terminal. Goal stays WORKING;full-release/registry/long-run/loss/original parity remain unverified.
+
 ### TLS/raw-H2 flush ownership and copy reduction validated — b1906afa; production pending
 
 - The writable-event foundation was checkpoint098d7399 (f31b6392,557 pass). New controlled buffered-carrier regressions first return1 pass/9 failures on2b706f51,exit101:TLS/raw H2 could report flush success with lower/own queues outstanding;H2 reported WouldBlock after accepting input,shifted partial-write bytes,repeated END on close retry,and mishandled zero reads/zero DATA credit and SETTINGS release.
