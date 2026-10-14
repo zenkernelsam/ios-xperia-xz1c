@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H2 combined production verified — 5b4ec4c1; core work continues
+
+- Code3e10101d/ecb99be7; productionSHA1d235d7a,11,972,096B,build218.70s/exit0/import0.121 targeted checks and current22/22 configurations pass;88 cells,264 timed+88 warmups,64 idle connections/config. Identity,bytes,SHA/ACK/EOF,cleanup and resource limits verified (`protocol-h2-schedule-integrity-v1.json`).
+- Controlled zero-window stream A blocks B for the old1.5s observation; current B completes in1.52ms before A credit. Exact replies/EOF and no A credit violation pass. Hot64MiB plus7 idle siblings,against5c77: VLESS/gRPC ratio1.766,cycles43.92→7.88; VMess/h2 ratio2.273,cycles53.59→15.31. Persistent active thread IDs9→2,not total threads.
+- Ordinary16-cell comparisons against8b6 all validate; VLESS U/D c1 initial0.912/0.909,reverse1.045/1.060. No persistent9% loss established; all windows retained. Current64MiB message SHA/EOF passes at8.32MiB held private peak,17.91ms first byte. See `h2-schedule-assessment-v1.json` and docs/H2_CONCURRENCY_STABILITY_2026-10-14.md.
+- Scheduler index is bounded,accepted payload queues are not. Continue TUIC packet-ID isolation/expiry and old31B anomaly,then H2 physical-write admission/readiness. Full release,registry,long-run/loss/256-flow and original-runtime parity remain open. Prior goal work produced code/evidence; resume from results rather than redoing audits. Goal stays WORKING.
+
 ### H2 eligible-stream scheduling repaired — 5b4ec4c1; combined production pending
 
 - Per-member notification source8b6e8cac built228.52s/exit0/SHA808215d6 and passed117 checks. Hot64MiB download plus7 live idle siblings on one monitored H2 transport: VLESS/gRPC paired ratio1.974,cycles/byte55.16→8.43; VMess/h2 ratio2.298,57.95→17.85. Persistent thread IDs above100k cycles9→2; total thread count is not claimed reduced. All idle PONG/EOF and hot payload checks pass (`h2-reader-hot-idle-verified-v1.json`). Normal16-cell A/B and64MiB memory probe also complete; keep their8b6 identity.
