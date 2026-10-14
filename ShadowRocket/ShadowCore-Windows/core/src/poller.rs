@@ -49,6 +49,61 @@ pub fn socket(s: &impl std::os::windows::io::AsRawSocket) -> Socket {
     s.as_raw_socket() as Socket
 }
 
+/// Configure a borrowed TCP transport without taking ownership of its handle.
+/// A virtual stream can expose a UDP wake socket or a non-socket descriptor;
+/// those do not accept TCP options and are left alone.
+pub(crate) fn enable_tcp_nodelay(fd: Socket) -> io::Result<bool> {
+    let enabled: i32 = 1;
+    #[cfg(windows)]
+    let result = unsafe {
+        // The option buffer is an initialized four-byte TCP_NODELAY value;
+        // setsockopt neither stores this pointer nor consumes the descriptor.
+        windows_sys::Win32::Networking::WinSock::setsockopt(
+            fd,
+            windows_sys::Win32::Networking::WinSock::IPPROTO_TCP,
+            windows_sys::Win32::Networking::WinSock::TCP_NODELAY,
+            (&enabled as *const i32).cast(),
+            std::mem::size_of_val(&enabled) as i32,
+        )
+    };
+    #[cfg(unix)]
+    let result = unsafe {
+        // The live caller retains the descriptor; this call only borrows the
+        // integer option buffer for the duration of setsockopt.
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_NODELAY,
+            (&enabled as *const i32).cast(),
+            std::mem::size_of_val(&enabled) as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    let error = {
+        use windows_sys::Win32::Networking::WinSock::*;
+        let code = unsafe { WSAGetLastError() };
+        if matches!(code, WSAENOPROTOOPT | WSAEOPNOTSUPP | WSAENOTSOCK) {
+            return Ok(false);
+        }
+        io::Error::from_raw_os_error(code)
+    };
+    #[cfg(unix)]
+    let error = {
+        let error = io::Error::last_os_error();
+        if matches!(
+            error.raw_os_error(),
+            Some(libc::ENOPROTOOPT | libc::EOPNOTSUPP | libc::ENOTSOCK)
+        ) {
+            return Ok(false);
+        }
+        error
+    };
+    Err(error)
+}
+
 /// Receive into uninitialized storage. Only the returned prefix is initialized;
 /// no `&mut [u8]` is formed over the spare region. This is the stable-toolchain
 /// equivalent of TCP's still-unstable `Read::read_buf` primitive.
@@ -388,6 +443,36 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn tcp_nodelay_configures_a_borrowed_socket_without_closing_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut receiver, _) = listener.accept().unwrap();
+        receiver
+            .set_read_timeout(Some(crate::testscale::dur_secs(1)))
+            .unwrap();
+        sender.set_nodelay(false).unwrap();
+        assert!(enable_tcp_nodelay(socket(&sender)).unwrap());
+        assert!(sender.nodelay().unwrap());
+        assert!(enable_tcp_nodelay(socket(&sender)).unwrap());
+        sender.write_all(b"x").unwrap();
+        let mut byte = [0];
+        std::io::Read::read_exact(&mut receiver, &mut byte).unwrap();
+        assert_eq!(&byte, b"x");
+    }
+
+    #[test]
+    fn tcp_nodelay_leaves_virtual_udp_notifications_usable() {
+        let (reader, writer) = crate::mux_cool::wake_pair().unwrap();
+        assert!(!enable_tcp_nodelay(socket(&reader)).unwrap());
+        assert!(!enable_tcp_nodelay(socket(&writer)).unwrap());
+        writer.send(&[7]).unwrap();
+        poll_one(socket(&reader), POLLIN, 1000).unwrap();
+        let mut byte = [0];
+        assert_eq!(reader.recv(&mut byte).unwrap(), 1);
+        assert_eq!(byte, [7]);
+    }
 
     #[cfg(windows)]
     #[test]

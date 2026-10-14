@@ -1337,11 +1337,9 @@ impl H2MuxSession {
             .next()
             .ok_or(io::ErrorKind::NotFound)?;
         let tcp = TcpStream::connect(addr)?;
-        // Opt-in packetization experiment; default behavior remains unchanged
-        // until the same-binary latency/throughput comparison is measured.
-        if std::env::var_os("SC_H2_NODELAY").is_some() {
-            tcp.set_nodelay(true)?;
-        }
+        // Short H2/TLS frames must not wait behind Nagle while flow-control
+        // progress depends on their delivery. The send queue is already bounded.
+        tcp.set_nodelay(true)?;
         if std::env::var_os("SC_H2_PROFILE").is_some() {
             eprintln!("[h2-socket] nodelay={:?}", tcp.nodelay());
         }
@@ -1396,6 +1394,11 @@ impl H2MuxSession {
     /// business (a tls-wrap forward link, or the caller's own wrap); this
     /// only speaks the h2 preface on it.
     pub fn attach(mut io: Box<dyn Stream>, srv: &Server) -> io::Result<Arc<H2MuxSession>> {
+        // Chained/promoted sessions can arrive through transparent wrappers.
+        // Their poll descriptor reaches TCP; virtual wake descriptors are skipped.
+        if let Some(fd) = io.poll_socket() {
+            crate::poller::enable_tcp_nodelay(fd)?;
+        }
         let mut hello = Vec::new();
         hello.extend_from_slice(h2::PREFACE);
         let mut iv = Vec::with_capacity(OUR_SETTINGS.len() * 6);
