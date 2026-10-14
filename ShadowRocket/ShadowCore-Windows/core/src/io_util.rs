@@ -69,6 +69,20 @@ pub trait Stream: Read + Write + Send {
         false
     }
 
+    /// Readiness for work the caller could not complete. Most streams watch
+    /// the socket directly; virtual streams can signal newly available write
+    /// capacity through a readable wake descriptor instead of POLLOUT.
+    /// Wrappers must preserve their transport's mapping and include any
+    /// output they own when forwarding `writable`.
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        (if readable { poller::POLLIN } else { 0 })
+            | if writable || self.wants_write() {
+                poller::POLLOUT
+            } else {
+                0
+            }
+    }
+
     /// Connection-level failure teardown: kill the socket outright, which is
     /// also how a pump wakes the sibling thread parked in a blocking read on
     /// the same socket (the duplicated half shares the socket object). The
@@ -1017,6 +1031,89 @@ pub fn poll_pipe(a: Box<dyn Stream>, b: Box<dyn Stream>) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn write_readiness_uses_virtual_stream_events() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        };
+        struct Gated {
+            wake: std::net::UdpSocket,
+            ready: Arc<AtomicBool>,
+            accepted: Arc<Mutex<Vec<u8>>>,
+        }
+        impl Read for Gated {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                while self.wake.recv(&mut [0u8; 8]).is_ok() {}
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        }
+        impl Write for Gated {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if !self.ready.load(Ordering::Acquire) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.accepted.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Stream for Gated {
+            fn dup(&self) -> io::Result<Box<dyn Stream>> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+            fn poll_socket(&self) -> Option<Socket> {
+                Some(poller::socket(&self.wake))
+            }
+            fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+                if readable || writable {
+                    poller::POLLIN
+                } else {
+                    0
+                }
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let source = TcpStreamBox::new(socket);
+        client.write_all(b"held").unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        poller::poll_one(source.poll_socket().unwrap(), poller::POLLIN, 1000).unwrap();
+        let (wake, signal) = crate::mux_cool::wake_pair().unwrap();
+        let ready = Arc::new(AtomicBool::new(false));
+        let accepted = Arc::new(Mutex::new(Vec::new()));
+        let sink = Gated {
+            wake,
+            ready: Arc::clone(&ready),
+            accepted: Arc::clone(&accepted),
+        };
+        let mut relay = Relay::new(Box::new(source), Box::new(sink)).unwrap();
+        relay.advance();
+        assert_eq!(relay.fwd.leftover(), 4);
+        let mut fds = Vec::new();
+        assert!(relay.poll_set(&mut fds));
+        assert_eq!(
+            fds[1].events,
+            poller::POLLIN,
+            "wait for capacity, not an always-writable UDP socket"
+        );
+        poller::poll(&mut fds[1..], 20).unwrap();
+        assert_eq!(
+            fds[1].revents, 0,
+            "a blocked virtual writer must be able to sleep"
+        );
+        ready.store(true, Ordering::Release);
+        signal.send(&[1]).unwrap();
+        poller::poll(&mut fds[1..], 1000).unwrap();
+        assert_ne!(fds[1].revents & poller::POLLIN, 0);
+        relay.advance();
+        assert_eq!(&*accepted.lock().unwrap(), b"held");
+        assert_eq!(relay.fwd.leftover(), 0);
+    }
 
     /// A Conn fed by a real socket must hand back only the line the caller
     /// asked for, then replay everything that arrived in the same segment.
