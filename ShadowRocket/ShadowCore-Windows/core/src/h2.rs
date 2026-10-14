@@ -479,6 +479,11 @@ impl Session {
         self.io.poll_socket()
     }
 
+    pub fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        self.io
+            .poll_events(readable, writable || !self.out.is_empty())
+    }
+
     pub fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         self.io.set_nonblocking(on)
     }

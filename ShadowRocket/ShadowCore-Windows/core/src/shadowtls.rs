@@ -751,6 +751,11 @@ impl<S: Stream + 'static> Stream for StlsBox<S> {
     fn shareable_across_threads(&self) -> bool {
         false
     }
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        let s = self.inner.lock().expect("stls session");
+        s.io.poll_events(readable, writable || !s.wq.is_empty())
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.inner.lock().expect("stls session").io.poll_socket()
     }

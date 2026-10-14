@@ -1665,6 +1665,11 @@ impl Stream for SsStream {
         self.tcp.set_nonblocking(on)
     }
 
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        let queued = self.w.lock().map(|w| !w.out.is_empty()).unwrap_or(false);
+        self.tcp.poll_events(readable, writable || queued)
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         // The framing is ours; the descriptor is the node's socket, and that is
         // what a poll loop has to watch.
@@ -1975,6 +1980,14 @@ impl Stream for RecordStream {
 
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         self.io.lock().expect("transport").set_nonblocking(on)
+    }
+
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        let queued = self.w.lock().map(|w| !w.out.is_empty()).unwrap_or(false);
+        self.io
+            .lock()
+            .expect("transport")
+            .poll_events(readable, writable || queued)
     }
 
     fn poll_socket(&self) -> Option<crate::poller::Socket> {

@@ -389,6 +389,10 @@ impl Stream for H2Stream {
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         self.s.lock().expect("h2").set_nonblocking(on)
     }
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        self.s.lock().expect("h2").poll_events(readable, writable)
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.s.lock().expect("h2").poll_socket()
     }

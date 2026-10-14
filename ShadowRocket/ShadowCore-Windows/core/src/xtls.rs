@@ -643,6 +643,10 @@ impl crate::io_util::Stream for VisionStream {
         self.inner.set_nonblocking(on)
     }
 
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        self.inner.poll_events(readable, writable)
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.inner.poll_socket()
     }

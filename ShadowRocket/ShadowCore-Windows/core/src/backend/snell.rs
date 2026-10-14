@@ -784,6 +784,10 @@ impl Stream for Snell13 {
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         self.inner.set_nonblocking(on)
     }
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        self.inner.poll_events(readable, writable)
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.inner.poll_socket()
     }
@@ -990,6 +994,14 @@ impl Stream for Snell45 {
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         self.tcp.lock().expect("transport").set_nonblocking(on)
     }
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        let queued = self.w.lock().map(|w| !w.out.is_empty()).unwrap_or(false);
+        self.tcp
+            .lock()
+            .expect("transport")
+            .poll_events(readable, writable || queued)
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.tcp.lock().expect("transport").poll_socket()
     }
@@ -1423,6 +1435,14 @@ impl Stream for Snell6 {
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         self.tcp.lock().expect("transport").set_nonblocking(on)
     }
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        let queued = self.w.lock().map(|w| !w.out.is_empty()).unwrap_or(false);
+        self.tcp
+            .lock()
+            .expect("transport")
+            .poll_events(readable, writable || queued)
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.tcp.lock().expect("transport").poll_socket()
     }
@@ -1624,6 +1644,14 @@ impl Stream for SnellSession {
             .s
             .shareable_across_threads()
     }
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        self.inner
+            .lock()
+            .expect("session")
+            .s
+            .poll_events(readable, writable)
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.inner.lock().expect("session").s.poll_socket()
     }
@@ -1805,12 +1833,12 @@ impl SessWr {
                         Err(e) => return Err(e),
                     }
                     if done < data.len() {
-                        wait_writable(rs.poll_socket(), kick)?;
+                        wait_writable(rs.poll_socket(), rs.poll_events(false, true), kick)?;
                         rs.flush()?;
                     }
                 }
                 while rs.wants_write() {
-                    wait_writable(rs.poll_socket(), kick)?;
+                    wait_writable(rs.poll_socket(), rs.poll_events(false, true), kick)?;
                     rs.flush()?;
                 }
                 Ok(())
@@ -1838,7 +1866,7 @@ impl SessWr {
             SessWr::Legacy { rs, kick } => {
                 rs.send_datagram(&[])?;
                 while rs.wants_write() {
-                    wait_writable(rs.poll_socket(), kick)?;
+                    wait_writable(rs.poll_socket(), rs.poll_events(false, true), kick)?;
                     rs.flush()?;
                 }
                 Ok(())
@@ -1864,11 +1892,15 @@ impl SessWr {
 /// Wait for a session socket to take more output — the transport the writer
 /// shares with the pump may carry an internal plaintext queue (TLS), which
 /// `wants_write` reports separately. `kick` ends the wait on session close.
-fn wait_writable(sock: Option<crate::poller::Socket>, kick: &UdpSocket) -> io::Result<()> {
+fn wait_writable(
+    sock: Option<crate::poller::Socket>,
+    events: i16,
+    kick: &UdpSocket,
+) -> io::Result<()> {
     match sock {
         Some(s) => {
             let mut fds = [
-                crate::poller::PollFd::new(s, crate::poller::POLLOUT),
+                crate::poller::PollFd::new(s, events),
                 crate::poller::PollFd::new(crate::poller::socket(kick), crate::poller::POLLIN),
             ];
             crate::poller::poll(&mut fds, -1)?;
@@ -1898,7 +1930,7 @@ fn drain_out(
     loop {
         write_pending(io, out, off)?;
         if *off < out.len() {
-            wait_writable(io.poll_socket(), kick)?;
+            wait_writable(io.poll_socket(), io.poll_events(false, true), kick)?;
             continue;
         }
         if !io.wants_write() {
@@ -1908,7 +1940,7 @@ fn drain_out(
         if !io.wants_write() {
             return Ok(());
         }
-        wait_writable(io.poll_socket(), kick)?;
+        wait_writable(io.poll_socket(), io.poll_events(false, true), kick)?;
     }
 }
 

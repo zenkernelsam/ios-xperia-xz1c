@@ -661,6 +661,11 @@ impl Stream for SudokuStream {
     fn shareable_across_threads(&self) -> bool {
         false
     }
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        let s = self.inner.lock().expect("sudoku session");
+        s.sock.poll_events(readable, writable || !s.tx.is_empty())
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.inner.lock().expect("sudoku session").poll_socket()
     }

@@ -1234,10 +1234,7 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp2S
         let mut fds = Vec::with_capacity(2);
         let sock_fd = io.poll_socket();
         {
-            let mut ev = crate::poller::POLLIN;
-            if !inflight.is_empty() || io.wants_write() {
-                ev |= crate::poller::POLLOUT;
-            }
+            let ev = io.poll_events(true, !inflight.is_empty());
             fds.push(crate::poller::PollFd::new(
                 sock_fd.unwrap_or(crate::poller::INVALID_SOCKET),
                 if sock_fd.is_some() { ev } else { 0 },

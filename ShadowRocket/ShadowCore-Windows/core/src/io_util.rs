@@ -612,6 +612,10 @@ impl Stream for Conn {
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         self.stream.set_nonblocking(on)
     }
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        self.stream.poll_events(readable, writable)
+    }
+
     fn poll_socket(&self) -> Option<Socket> {
         self.stream.poll_socket()
     }
@@ -864,14 +868,7 @@ fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]
 /// reading from it has ended, writable while the direction writing to it still
 /// holds bytes.
 fn interest(src: &Half, sink: &Half, s: &dyn Stream) -> i16 {
-    let mut e = 0;
-    if !src.eof && src.leftover() < RELAY_BUF {
-        e |= poller::POLLIN;
-    }
-    if sink.leftover() > 0 || s.wants_write() {
-        e |= poller::POLLOUT;
-    }
-    e
+    s.poll_events(!src.eof && src.leftover() < RELAY_BUF, sink.leftover() > 0)
 }
 
 /// A pair of streams being relayed on one thread.

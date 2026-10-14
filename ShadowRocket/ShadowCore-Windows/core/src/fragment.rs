@@ -336,6 +336,14 @@ impl Stream for FragmentStream {
         false
     }
 
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        let s = self.inner.lock().expect("fragment");
+        s.sock.poll_events(
+            readable,
+            writable || !s.outq.is_empty() || !s.pending.is_empty(),
+        )
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.inner.lock().expect("fragment").sock.poll_socket()
     }

@@ -559,6 +559,11 @@ impl Stream for AnyTlsStream {
         false
     }
 
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        let c = self.core.lock().expect("anytls session");
+        c.s.poll_events(readable, writable || c.out_off < c.out.len())
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.core.lock().expect("anytls session").s.poll_socket()
     }

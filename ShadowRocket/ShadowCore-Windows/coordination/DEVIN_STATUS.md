@@ -2,6 +2,14 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Virtual write-readiness forwarding validated — f31b6392; admission still pending
+
+- Previous work added the Stream.poll_events contract and a real UDP-wake gated-writer regression; the old relay watched POLLOUT and failed that test (d0bd5a64,0/1,exit101,h2-readiness-red.json). Checkpointa3b0b56f was WIP,not a completed fix.
+- Currentf31b6392 routes relay interests through the stream, maps H2 member writes to readable capacity notifications,and forwards requests plus owned output through28 wrapper types. H2/Snell/XHTTP/XHTTP2 internal waits use the same mapping. No new mutex or background thread. This is the prerequisite for bounded H2 admission,not a claim that admission or physical-write accounting is implemented.
+- Debug46.25s/exit0;557 distinct selected checks pass across26 runs,all exit0/source stable (`h2-readiness-validation-v1.json`). The gated writer sleeps until its signal and then forwards exact held bytes. Coverage includes I/O,H2,VMess/VLESS,TLS/ShadowTLS/XTLS/AnyTLS,SS/SSR,Snell,WS,HTTP,GFW/Gost,Lua,Sudoku,XHTTP,inbound and independent TCP14/UDP6 plus3 TUIC UDP cases. TLS substring selectors were deduplicated; do not double-count AnyTLS/ShadowTLS/XTLS.
+- The peer fixture now reserves both TCP and UDP until spawning,avoiding the prior TCP-free/UDP-forbidden5353 selection. This run's UDP suite6/0; originalh2-window-v1 5/1 and peer failure remain preserved.
+- Next:TLS and raw H2 flush/owned-buffer propagation,then H2 admission held until actual carrier flush. Production stillf2ed0e4e/SHAa911b013 and its22-config screen. Quantitative performance/original parity,VMess WS300ms stalls and the old31B UDP anomaly remain open. All owned jobs are terminal. Goal stays WORKING.
+
 ### H2 SETTINGS wake and bounds repaired — 040f09fa; production pending
 
 - Previous goal turn delivered TUIC isolation and currentf2ed0e4e production22-config coverage. New native0x1000ff6a4 evidence calls flushEgress after successful nghttp2 receive. Windows did not schedule queued DATA when SETTINGS restored stream credit. Six red cases all fail on423bd3e8 (0/6,exit101).

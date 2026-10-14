@@ -466,6 +466,10 @@ impl Stream for ActivityStream {
     fn shareable_across_threads(&self) -> bool {
         self.inner.shareable_across_threads()
     }
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        self.inner.poll_events(readable, writable)
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.inner.poll_socket()
     }

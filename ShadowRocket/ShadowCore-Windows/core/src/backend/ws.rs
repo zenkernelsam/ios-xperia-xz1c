@@ -809,6 +809,14 @@ impl Stream for WsStream {
         self.io.lock().expect("transport").set_nonblocking(on)
     }
 
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        let queued = self.w.lock().map(|w| !w.out.is_empty()).unwrap_or(false);
+        self.io
+            .lock()
+            .expect("transport")
+            .poll_events(readable, writable || queued)
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.io.lock().expect("transport").poll_socket()
     }

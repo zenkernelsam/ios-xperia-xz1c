@@ -2265,6 +2265,11 @@ impl Stream for VmessStream {
         self.inner.set_nonblocking(on)
     }
 
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        let queued = self.w.lock().map(|w| !w.out.is_empty()).unwrap_or(false);
+        self.inner.poll_events(readable, writable || queued)
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         // The framing is ours; the descriptor is the node's socket (or the TLS
         // session's), and that is what a poll loop has to watch.
@@ -2702,6 +2707,10 @@ impl Stream for EncVlessStream {
         self.inner.set_nonblocking(on)
     }
 
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        self.inner.poll_events(readable, writable)
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.inner.poll_socket()
     }
@@ -2824,6 +2833,10 @@ impl Stream for VlessStream {
 
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         self.inner.set_nonblocking(on)
+    }
+
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        self.inner.poll_events(readable, writable)
     }
 
     fn poll_socket(&self) -> Option<crate::poller::Socket> {

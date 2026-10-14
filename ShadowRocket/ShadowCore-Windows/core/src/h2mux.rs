@@ -898,7 +898,7 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: UdpSocket, core: Arc<Core>) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     let io_sock = io.poll_socket().unwrap_or(crate::poller::INVALID_SOCKET);
                     let mut fds = [
-                        crate::poller::PollFd::new(io_sock, crate::poller::POLLOUT),
+                        crate::poller::PollFd::new(io_sock, io.poll_events(false, true)),
                         crate::poller::PollFd::new(
                             crate::poller::socket(&kick_rd),
                             crate::poller::POLLIN,
@@ -957,15 +957,7 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: UdpSocket, core: Arc<Core>) {
                     .saturating_duration_since(Instant::now())
                     .as_millis()
                     .min(i32::MAX as u128) as i32;
-                let events = if reads_paused {
-                    0
-                } else {
-                    crate::poller::POLLIN
-                } | if io.wants_write() {
-                    crate::poller::POLLOUT
-                } else {
-                    0
-                };
+                let events = io.poll_events(!reads_paused, false);
                 let mut fds = [
                     crate::poller::PollFd::new(
                         crate::poller::socket(&kick_rd),
@@ -1503,6 +1495,14 @@ impl Stream for H2MuxStream {
 
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         Some(crate::poller::socket(&self.wake_rd))
+    }
+
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        if readable || writable || self.wants_write() {
+            crate::poller::POLLIN
+        } else {
+            0
+        }
     }
 }
 

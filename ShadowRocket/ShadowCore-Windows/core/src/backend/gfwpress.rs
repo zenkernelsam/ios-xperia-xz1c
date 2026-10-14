@@ -433,6 +433,10 @@ impl Stream for GfwStream {
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         self.io.set_nonblocking(on)
     }
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        self.io.poll_events(readable, writable)
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.io.poll_socket()
     }

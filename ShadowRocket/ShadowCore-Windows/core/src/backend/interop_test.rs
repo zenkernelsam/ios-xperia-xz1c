@@ -54,6 +54,20 @@ pub(crate) fn udp_echo_origin() -> std::net::SocketAddr {
 /// this lock from spawn to teardown.
 static CELL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// TCP availability alone does not imply UDP availability on Windows
+/// (for example, a TCP-free5353 can still reject the UDP bind). Hold both
+/// transports until the peer is about to start, including while writing config.
+fn reserve_peer_port() -> (u16, (std::net::TcpListener, std::net::UdpSocket)) {
+    for _ in 0..32 {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("reserve peer UDP port");
+        let port = udp.local_addr().unwrap().port();
+        if let Ok(tcp) = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)) {
+            return (port, (tcp, udp));
+        }
+    }
+    panic!("no shared TCP/UDP loopback port available for the test peer");
+}
+
 /// The peer child — kills on drop so a panicking cell never leaves the
 /// process (and the inherited pipe handles it keeps open) running, then
 /// releases the cell lock. `_rx` keeps the stderr reader thread alive:
@@ -103,11 +117,7 @@ pub(crate) fn sing_box_node_with_outbound(
     let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..\\.tools\\peers\\sing-box-1.14.1-windows-amd64\\sing-box.exe");
     assert!(exe.exists(), "sing-box.exe missing under .tools/peers");
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let (port, port_lease) = reserve_peer_port();
     let dir = std::env::temp_dir().join(format!("sc-sb-{port}"));
     std::fs::create_dir_all(&dir).unwrap();
     // Test cert material is served from testdata — absolute, forward
@@ -131,6 +141,7 @@ pub(crate) fn sing_box_node_with_outbound(
     );
     let cfg_path = dir.join("config.json");
     std::fs::write(&cfg_path, &cfg).unwrap();
+    drop(port_lease);
     let mut child = std::process::Command::new(&exe)
         .args(["run", "-c"])
         .arg(&cfg_path)
@@ -202,11 +213,7 @@ pub(crate) fn xray_node(inbound_json: &str) -> (u16, NodeProc) {
     let exe =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..\\.tools\\peers\\xray\\xray.exe");
     assert!(exe.exists(), "xray.exe missing under .tools/peers");
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let (port, port_lease) = reserve_peer_port();
     let dir = std::env::temp_dir().join(format!("sc-xr-{port}"));
     std::fs::create_dir_all(&dir).unwrap();
     let cfg = format!(
@@ -215,6 +222,7 @@ pub(crate) fn xray_node(inbound_json: &str) -> (u16, NodeProc) {
     );
     let cfg_path = dir.join("config.json");
     std::fs::write(&cfg_path, &cfg).unwrap();
+    drop(port_lease);
     let mut child = std::process::Command::new(&exe)
         .args(["run", "-c"])
         .arg(&cfg_path)

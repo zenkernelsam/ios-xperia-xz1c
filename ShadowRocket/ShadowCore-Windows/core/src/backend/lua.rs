@@ -3704,6 +3704,12 @@ impl Stream for LuaStream {
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         self.inner.lock().expect("lua stream").s.set_nonblocking(on)
     }
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        let s = self.inner.lock().expect("lua stream");
+        let queued = !self.ctx.inject.lock().expect("lua inject").is_empty();
+        s.s.poll_events(readable, writable || queued)
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.inner.lock().expect("lua stream").s.poll_socket()
     }

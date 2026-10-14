@@ -351,6 +351,10 @@ impl crate::io_util::Stream for ResponseStrip {
     fn set_nonblocking(&self, on: bool) -> std::io::Result<()> {
         self.io.set_nonblocking(on)
     }
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        self.io.poll_events(readable, writable)
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.io.poll_socket()
     }
@@ -473,6 +477,11 @@ impl crate::io_util::Stream for HttpWrap {
     fn set_nonblocking(&self, on: bool) -> std::io::Result<()> {
         self.io.set_nonblocking(on)
     }
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        self.io
+            .poll_events(readable, writable || !self.out.is_empty())
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.io.poll_socket()
     }
@@ -776,6 +785,11 @@ impl crate::io_util::Stream for TlsObfs {
     fn set_nonblocking(&self, on: bool) -> std::io::Result<()> {
         self.io.set_nonblocking(on)
     }
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        self.io
+            .poll_events(readable, writable || !self.out.is_empty())
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.io.poll_socket()
     }
@@ -902,6 +916,10 @@ impl crate::io_util::Stream for SeedStream {
     fn set_nonblocking(&self, on: bool) -> std::io::Result<()> {
         self.io.set_nonblocking(on)
     }
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        self.io.poll_events(readable, writable)
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.io.poll_socket()
     }

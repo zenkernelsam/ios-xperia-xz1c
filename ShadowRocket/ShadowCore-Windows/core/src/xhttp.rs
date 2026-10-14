@@ -1930,10 +1930,7 @@ fn pump(
         let mut fds = Vec::with_capacity(3);
         let up_sock = upload.poll_socket();
         {
-            let mut ev = crate::poller::POLLIN;
-            if !inflight.is_empty() || upload.wants_write() {
-                ev |= crate::poller::POLLOUT;
-            }
+            let ev = upload.poll_events(true, !inflight.is_empty());
             fds.push(crate::poller::PollFd::new(
                 up_sock.unwrap_or(crate::poller::INVALID_SOCKET),
                 if up_sock.is_some() { ev } else { 0 },
@@ -1943,7 +1940,7 @@ fn pump(
         fds.push(crate::poller::PollFd::new(
             dl_sock.unwrap_or(crate::poller::INVALID_SOCKET),
             if dl_sock.is_some() {
-                crate::poller::POLLIN
+                download.as_ref().unwrap().poll_events(true, false)
             } else {
                 0
             },
