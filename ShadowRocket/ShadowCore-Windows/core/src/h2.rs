@@ -62,12 +62,16 @@ pub fn frame(typ: u8, flags: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
 /// Append directly to an owned egress buffer. Callers that already queue
 /// frames need neither a temporary frame allocation nor a second payload copy.
 pub(crate) fn frame_into(out: &mut Vec<u8>, typ: u8, flags: u8, sid: u32, payload: &[u8]) {
-    out.reserve(9 + payload.len());
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+    frame_header_into(out, typ, flags, sid, payload.len());
+    out.extend_from_slice(payload);
+}
+
+pub(crate) fn frame_header_into(out: &mut Vec<u8>, typ: u8, flags: u8, sid: u32, len: usize) {
+    out.reserve(9 + len);
+    out.extend_from_slice(&(len as u32).to_be_bytes()[1..]);
     out.push(typ);
     out.push(flags);
     out.extend_from_slice(&(sid & 0x7fff_ffff).to_be_bytes());
-    out.extend_from_slice(payload);
 }
 
 pub fn send_frame<S: Write>(
@@ -600,6 +604,14 @@ impl Session {
     pub fn poll_events(&self, readable: bool, writable: bool) -> i16 {
         let needs_credit = !self.pending.is_empty() || self.end_sent;
         self.io.poll_events(
+            readable || needs_credit,
+            (writable && !needs_credit) || self.out_off < self.out.len(),
+        )
+    }
+
+    pub fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+        let needs_credit = !self.pending.is_empty() || self.end_sent;
+        self.io.poll_stream_set(out, 
             readable || needs_credit,
             (writable && !needs_credit) || self.out_off < self.out.len(),
         )

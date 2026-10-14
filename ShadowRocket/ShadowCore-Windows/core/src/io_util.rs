@@ -83,6 +83,23 @@ pub trait Stream: Read + Write + Send {
             }
     }
 
+    /// Append the descriptors needed by the requested operations and any
+    /// buffered output. Virtual transports may have independent read and
+    /// write notifications; wrappers must forward the whole set.
+    fn poll_stream_set(
+        &self,
+        out: &mut Vec<PollFd>,
+        readable: bool,
+        writable: bool,
+    ) -> io::Result<()> {
+        let events = self.poll_events(readable, writable);
+        if events != 0 {
+            let fd = self.poll_socket().ok_or(io::ErrorKind::Unsupported)?;
+            out.push(PollFd::new(fd, events));
+        }
+        Ok(())
+    }
+
     /// Connection-level failure teardown: kill the socket outright, which is
     /// also how a pump wakes the sibling thread parked in a blocking read on
     /// the same socket (the duplicated half shares the socket object). The
@@ -616,6 +633,10 @@ impl Stream for Conn {
         self.stream.poll_events(readable, writable)
     }
 
+    fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+        self.stream.poll_stream_set(out, readable, writable)
+    }
+
     fn poll_socket(&self) -> Option<Socket> {
         self.stream.poll_socket()
     }
@@ -867,8 +888,12 @@ fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]
 /// Events worth waiting for on one descriptor: readable until the direction
 /// reading from it has ended, writable while the direction writing to it still
 /// holds bytes.
-fn interest(src: &Half, sink: &Half, s: &dyn Stream) -> i16 {
-    s.poll_events(!src.eof && src.leftover() < RELAY_BUF, sink.leftover() > 0)
+fn interest(src: &Half, sink: &Half, s: &dyn Stream, out: &mut Vec<PollFd>) -> io::Result<()> {
+    s.poll_stream_set(
+        out,
+        !src.eof && src.leftover() < RELAY_BUF,
+        sink.leftover() > 0 || (sink.eof && !sink.ended),
+    )
 }
 
 /// A pair of streams being relayed on one thread.
@@ -963,17 +988,13 @@ impl Relay {
     /// is left to wait for: `false` means neither direction can make progress,
     /// so the caller must finish this relay instead of polling.
     ///
-    /// Both descriptors are appended even when only one has interest, so a
-    /// relay always occupies the same slots in the caller's set.
-    pub fn poll_set(&mut self, out: &mut Vec<PollFd>) -> bool {
-        let events_a = interest(&self.fwd, &self.back, &*self.a);
-        let events_b = interest(&self.back, &self.fwd, &*self.b);
-        if events_a == 0 && events_b == 0 {
-            return false;
-        }
-        out.push(PollFd::new(self.fd_a, events_a));
-        out.push(PollFd::new(self.fd_b, events_b));
-        true
+    /// The number of descriptors can change as a virtual stream starts or
+    /// finishes waiting for write capacity.
+    pub fn poll_set(&mut self, out: &mut Vec<PollFd>) -> io::Result<bool> {
+        let start = out.len();
+        interest(&self.fwd, &self.back, &*self.a, out)?;
+        interest(&self.back, &self.fwd, &*self.b, out)?;
+        Ok(out.len() != start)
     }
 }
 
@@ -1011,7 +1032,7 @@ pub fn poll_pipe(a: Box<dyn Stream>, b: Box<dyn Stream>) -> io::Result<()> {
         }
 
         fds.clear();
-        if !relay.poll_set(&mut fds) {
+        if !relay.poll_set(&mut fds)? {
             // Neither direction can make progress, so nothing will change.
             break;
         }
@@ -1195,7 +1216,7 @@ mod tests {
         relay.advance();
         assert_eq!(relay.fwd.leftover(), 4);
         let mut fds = Vec::new();
-        assert!(relay.poll_set(&mut fds));
+        assert!(relay.poll_set(&mut fds).unwrap());
         assert_eq!(
             fds[1].events,
             poller::POLLIN,

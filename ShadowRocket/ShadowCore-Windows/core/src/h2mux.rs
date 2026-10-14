@@ -35,7 +35,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 /// `+[NSURLSession browserUserAgent]` — the same Safari string the HTTP2
@@ -59,6 +59,14 @@ const PING_EVERY: Duration = Duration::from_secs(30);
 /// application backlog, separate from the HTTP/2 connection/stream windows.
 /// The legacy branch uses128KiB and iOS-on-Mac uses10MiB; Windows uses2MiB.
 const MUX_READ_WINDOW: usize = 0x20_0000;
+
+// Windows admission policy, not constants recovered from PacketTunnel.
+// Charges survive framing and carrier acceptance until flush completes.
+const MEMBER_SEND_LIMIT: usize = 256 * 1024;
+const SESSION_SEND_LIMIT: usize = 2 * 1024 * 1024;
+const SEND_CHUNK: usize = 32 * 1024;
+const SEND_ITEM_OVERHEAD: usize = 128;
+const WIRE_SEND_LIMIT: usize = 256 * 1024;
 
 #[derive(Default)]
 struct ReadBudget {
@@ -247,27 +255,33 @@ fn grpc_payload_cap(budget: u64) -> u64 {
 /// `sub_1001BAB70`'s frame layout: compression byte, big-endian message
 /// length, the protobuf field-1 tag, a varint length, then the payload.
 fn grpc_wrap(payload: &[u8]) -> Vec<u8> {
-    let mut varint = Vec::with_capacity(5);
-    let mut n = payload.len() as u64;
+    let mut prefix = [0u8; 16];
+    let len = grpc_prefix(payload.len(), &mut prefix);
+    let mut out = Vec::with_capacity(len + payload.len());
+    out.extend_from_slice(&prefix[..len]);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn grpc_prefix(payload_len: usize, prefix: &mut [u8; 16]) -> usize {
+    prefix[0] = 0;
+    prefix[5] = 0x0a;
+    let mut len = 6;
+    let mut n = payload_len as u64;
     loop {
         let mut b = (n & 0x7f) as u8;
         n >>= 7;
         if n != 0 {
             b |= 0x80;
         }
-        varint.push(b);
+        prefix[len] = b;
+        len += 1;
         if n == 0 {
             break;
         }
     }
-    let mlen = (1 + varint.len() + payload.len()) as u32;
-    let mut out = Vec::with_capacity(5 + mlen as usize);
-    out.push(0);
-    out.extend_from_slice(&mlen.to_be_bytes());
-    out.push(0x0a);
-    out.extend_from_slice(&varint);
-    out.extend_from_slice(payload);
-    out
+    prefix[1..5].copy_from_slice(&((len - 5 + payload_len) as u32).to_be_bytes());
+    len
 }
 
 /// `submitPayload:`'s padding record — `[len:2BE][padlen][payload][rand]`.
@@ -279,11 +293,10 @@ fn pad_record(payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&len.to_be_bytes());
     out.push(pad as u8);
     out.extend_from_slice(payload);
-    let mut r = Vec::with_capacity(pad);
-    for _ in 0..pad.div_ceil(4) {
-        r.extend_from_slice(&getrandom::u32().unwrap_or(0).to_be_bytes());
+    for offset in (0..pad).step_by(4) {
+        let r = getrandom::u32().unwrap_or(0).to_be_bytes();
+        out.extend_from_slice(&r[..(pad - offset).min(4)]);
     }
-    out.extend_from_slice(&r[..pad]);
     out
 }
 
@@ -402,10 +415,59 @@ fn pad_drain(inbuf: &mut Vec<u8>, out: &mut VecDeque<u8>, seen: &mut u32) {
 /// A member's pending egress item. `Raw` bytes are already session-framed
 /// (padding applied at enqueue); `Grpc` holds bare payload and is re-chunked
 /// per DATA frame at emit; `End` is the `submitEndStreamWithStreamId:` op.
-enum Send {
-    Raw(VecDeque<u8>),
-    Grpc(VecDeque<u8>),
-    End,
+struct Send {
+    bytes: Vec<u8>,
+    off: usize,
+    end: bool,
+    sequence: u64,
+    charge: usize,
+    last_wire_end: u64,
+}
+
+struct Completion {
+    conn: u32,
+    sequence: u64,
+    charge: usize,
+    wire_end: u64,
+}
+
+#[derive(Default)]
+struct Egress {
+    charge: usize,
+    emitted: u64,
+    confirmed: u64,
+    completions: VecDeque<Completion>,
+}
+
+// A nonblocking writer allocates this only when it needs a poll set. Each
+// duplicated facade has its own notification, so one consumer cannot drain
+// another's readiness. Blocking writers use the existing member Condvar.
+struct WriteWake {
+    rd: UdpSocket,
+    wr: UdpSocket,
+}
+
+struct WriteWait {
+    wake: Weak<WriteWake>,
+    capacity: bool,
+    flush: Option<u64>,
+    signaled: bool,
+}
+
+impl WriteWait {
+    fn update(&mut self, ready: bool) -> bool {
+        let Some(wake) = self.wake.upgrade() else {
+            return false;
+        };
+        if ready && !self.signaled {
+            self.signaled = matches!(wake.wr.send(&[0]), Ok(1));
+        } else if !ready && self.signaled {
+            let mut sink = [0u8; 32];
+            while wake.rd.recv(&mut sink).is_ok() {}
+            self.signaled = false;
+        }
+        true
+    }
 }
 
 /// `struct StreamContext` — everything the binary hangs off the nghttp2
@@ -427,6 +489,12 @@ struct Slot {
     pad_seen: u32,
     /// Egress waiting on flow control, in submission order.
     sendq: VecDeque<Send>,
+    send_charge: usize,
+    submitted: u64,
+    completed: u64,
+    write_failed: bool,
+    blocking_writers: usize,
+    write_waits: Vec<WriteWait>,
     /// This stream's send window (peer's SETTINGS + WINDOW_UPDATEs).
     send_win: i64,
     /// END_STREAM submitted — writes refuse from here.
@@ -458,6 +526,7 @@ struct St {
     order: VecDeque<u32>,
     /// Serialized egress for the pump (headers, DATA, acks, pings).
     out: Vec<u8>,
+    egress: Egress,
     /// Unparsed inbound bytes.
     fbuf: Vec<u8>,
     /// A HEADERS block still waiting on CONTINUATIONs.
@@ -493,6 +562,79 @@ struct Core {
 /// Append one framed message to the session's egress buffer.
 fn emit(st: &mut St, typ: u8, flags: u8, sid: u32, payload: &[u8]) {
     h2::frame_into(&mut st.out, typ, flags, sid, payload);
+    st.egress.emitted += (9 + payload.len()) as u64;
+}
+
+fn send_overhead(st: &St, slot: &Slot) -> usize {
+    SEND_ITEM_OVERHEAD + if !st.grpc && st.padding && slot.pad_sent < PAD_WRITES { 258 } else { 0 }
+}
+
+fn send_capacity(st: &St, slot: &Slot) -> usize {
+    if st.egress.emitted - st.egress.confirmed >= WIRE_SEND_LIMIT as u64 { return 0; }
+    MEMBER_SEND_LIMIT.saturating_sub(slot.send_charge)
+        .min(SESSION_SEND_LIMIT.saturating_sub(st.egress.charge))
+        .saturating_sub(send_overhead(st, slot))
+        .min(SEND_CHUNK)
+}
+
+fn notify_writers(st: &mut St) {
+    let global_free = SESSION_SEND_LIMIT.saturating_sub(st.egress.charge);
+    let dead = st.dead.is_some();
+    let wire_room = st.egress.emitted - st.egress.confirmed < WIRE_SEND_LIMIT as u64;
+    for slot in st.slots.values_mut() {
+        let overhead = SEND_ITEM_OVERHEAD
+            + if !st.grpc && st.padding && slot.pad_sent < PAD_WRITES { 258 } else { 0 };
+        let capacity = wire_room && !slot.end_sent && !slot.ended
+            && MEMBER_SEND_LIMIT.saturating_sub(slot.send_charge).min(global_free) > overhead;
+        let terminal = dead || slot.ended;
+        slot.write_waits.retain_mut(|wait| {
+            wait.update(terminal || (wait.capacity && capacity)
+                || wait.flush.is_some_and(|seq| slot.completed >= seq))
+        });
+        if slot.blocking_writers != 0 {
+            slot.readable.notify_all();
+        }
+    }
+}
+
+/// Socket completion, not peer ACK or merely copying a DATA frame to `out`.
+fn confirm_writes(st: &mut St, wire_end: u64) {
+    debug_assert!(wire_end >= st.egress.confirmed && wire_end <= st.egress.emitted);
+    st.egress.confirmed = wire_end;
+    while st.egress.completions.front().is_some_and(|c| c.wire_end <= wire_end) {
+        let receipt = st.egress.completions.pop_front().unwrap();
+        st.egress.charge -= receipt.charge;
+        if let Some(slot) = st.slots.get_mut(&receipt.conn) {
+            slot.send_charge -= receipt.charge;
+            slot.completed = slot.completed.max(receipt.sequence);
+        }
+    }
+    notify_writers(st);
+    drain_sends(st);
+}
+
+/// Discard only bytes still owned by the provider. A serialized prefix stays
+/// charged until its carrier completion, even if its slot is removed.
+fn cancel_sends(st: &mut St, conn: u32) {
+    st.order.retain(|&c| c != conn);
+    let Some(slot) = st.slots.get_mut(&conn) else { return };
+    slot.write_failed |= slot.submitted != slot.completed;
+    for pending in slot.sendq.drain(..) {
+        if pending.last_wire_end <= st.egress.confirmed {
+            st.egress.charge -= pending.charge;
+            slot.send_charge -= pending.charge;
+        } else {
+            // Use the current cursor to retain FIFO receipt ordering. This
+            // can hold a canceled prefix longer, but never releases it early.
+            st.egress.completions.push_back(Completion {
+                conn,
+                sequence: pending.sequence,
+                charge: pending.charge,
+                wire_end: st.egress.emitted,
+            });
+        }
+    }
+    notify_writers(st);
 }
 
 /// `submitRequestHeadersWithStreamId:` — allocate the nghttp2 stream id,
@@ -527,29 +669,29 @@ fn drain_sends(st: &mut St) {
         let Some(h2sid) = slot.h2sid else {
             continue;
         };
-        if slot.sendq.is_empty() {
+        if slot.sendq.is_empty() || slot.ended {
             continue;
         }
-        let empty_flags = match slot.sendq.front() {
-            Some(Send::End) => Some(h2::FLAG_END_STREAM),
-            Some(Send::Raw(bytes)) if bytes.is_empty() => Some(0),
-            _ => None,
-        };
-        if let Some(flags) = empty_flags {
-            emit(st, h2::DATA, flags, h2sid, &[]);
-            let slot = st.slots.get_mut(&conn).unwrap();
-            slot.sendq.pop_front();
-            if !slot.sendq.is_empty() {
-                st.order.push_back(conn);
-            }
-            blocked = 0;
-            continue;
+        let wire_free = WIRE_SEND_LIMIT.saturating_sub(
+            (st.egress.emitted - st.egress.confirmed) as usize,
+        );
+        if wire_free < 9 {
+            st.order.push_front(conn);
+            break;
         }
+        let pending = slot.sendq.front().unwrap();
+        let empty = pending.end || (!st.grpc && pending.off == pending.bytes.len());
         let budget = st
             .send_win_conn
             .min(slot.send_win)
-            .min(st.peer_max_frame as i64);
-        if budget <= 0 {
+            .min(st.peer_max_frame as i64)
+            .min((wire_free - 9) as i64);
+        let cap = if empty { 0 } else if st.grpc {
+            grpc_payload_cap(budget.max(0) as u64) as usize
+        } else {
+            budget.max(0) as usize
+        };
+        if !empty && cap == 0 {
             st.order.push_back(conn);
             blocked += 1;
             if blocked >= st.order.len() {
@@ -557,41 +699,38 @@ fn drain_sends(st: &mut St) {
             }
             continue;
         }
-        // Pull the next chunk out of the head item, then emit it — the
-        // slot borrow must end before `st.out` is touched.
-        let (wrapped, empty) = if st.grpc {
-            let cap = grpc_payload_cap(budget as u64) as usize;
-            if cap == 0 {
-                st.order.push_back(conn);
-                blocked += 1;
-                if blocked >= st.order.len() {
-                    break;
-                }
-                continue;
-            }
-            let slot = st.slots.get_mut(&conn).unwrap();
-            let Some(Send::Grpc(b)) = slot.sendq.front_mut() else {
-                unreachable!()
-            };
-            let n = cap.min(b.len());
-            let chunk: Vec<u8> = b.drain(..n).collect();
-            (grpc_wrap(&chunk), b.is_empty())
-        } else {
-            let slot = st.slots.get_mut(&conn).unwrap();
-            let Some(Send::Raw(b)) = slot.sendq.front_mut() else {
-                unreachable!()
-            };
-            let n = (budget as usize).min(b.len());
-            let chunk: Vec<u8> = b.drain(..n).collect();
-            (chunk, b.is_empty())
-        };
-        let wlen = wrapped.len() as i64;
-        emit(st, h2::DATA, 0, h2sid, &wrapped);
-        st.send_win_conn -= wlen;
+        // Borrow the provider directly into the reusable frame buffer. Partial
+        // progress advances an offset, with no drain/shift or temporary frame.
         let slot = st.slots.get_mut(&conn).unwrap();
+        let pending = slot.sendq.front_mut().unwrap();
+        let n = cap.min(pending.bytes.len() - pending.off);
+        let payload = &pending.bytes[pending.off..pending.off + n];
+        let before = st.out.len();
+        if st.grpc && !pending.end {
+            let mut prefix = [0u8; 16];
+            let len = grpc_prefix(n, &mut prefix);
+            h2::frame_header_into(&mut st.out, h2::DATA, 0, h2sid, len + n);
+            st.out.extend_from_slice(&prefix[..len]);
+            st.out.extend_from_slice(payload);
+        } else {
+            h2::frame_into(&mut st.out, h2::DATA,
+                if pending.end { h2::FLAG_END_STREAM } else { 0 }, h2sid, payload);
+        }
+        let wire_len = st.out.len() - before;
+        let wlen = (wire_len - 9) as i64;
+        st.egress.emitted += wire_len as u64;
+        pending.off += n;
+        pending.last_wire_end = st.egress.emitted;
+        st.send_win_conn -= wlen;
         slot.send_win -= wlen;
-        if empty {
-            slot.sendq.pop_front();
+        if pending.off == pending.bytes.len() {
+            let pending = slot.sendq.pop_front().unwrap();
+            st.egress.completions.push_back(Completion {
+                conn,
+                sequence: pending.sequence,
+                charge: pending.charge,
+                wire_end: st.egress.emitted,
+            });
         }
         if !slot.sendq.is_empty() {
             st.order.push_back(conn);
@@ -650,9 +789,10 @@ fn close_stream(st: &mut St, h2sid: u32) {
         slot.ended = true;
         slot.readable.notify_all();
         let _ = slot.wake.send(&[0]);
-        if slot.detached {
-            st.slots.remove(&conn);
-        }
+    }
+    cancel_sends(st, conn);
+    if st.slots.get(&conn).is_some_and(|slot| slot.detached) {
+        st.slots.remove(&conn);
     }
     if st.slots.is_empty() {
         st.idle_since = Some(Instant::now());
@@ -764,14 +904,8 @@ fn handle_frame(st: &mut St, typ: u8, flags: u8, sid: u32, payload: &[u8]) -> Re
                 let ok = fields
                     .iter()
                     .any(|(k, v)| k == ":status" && (v == "200" || v == "HTTP/2 200"));
-                if let Some(&conn) = st.h2map.get(&sid) {
-                    if !ok || block.2 {
-                        if let Some(slot) = st.slots.get_mut(&conn) {
-                            slot.ended = true;
-                            slot.readable.notify_all();
-                            let _ = slot.wake.send(&[0]);
-                        }
-                    }
+                if !ok || block.2 {
+                    close_stream(st, sid);
                 }
             } else {
                 st.pending_hdr = Some(block);
@@ -838,10 +972,18 @@ fn die(_core: &Core, st: &mut St, reason: &str, clean: bool) {
         }
     }
     st.dead = Some(reason.to_string());
+    st.out.clear();
+    st.order.clear();
+    st.egress.charge = 0;
+    st.egress.completions.clear();
     for slot in st.slots.values_mut() {
+        slot.sendq.clear();
+        slot.send_charge = 0;
+        slot.write_failed = true;
         slot.readable.notify_all();
         let _ = slot.wake.send(&[0]);
     }
+    notify_writers(st);
 }
 
 fn receive_bytes(core: &Core, bytes: &[u8]) -> bool {
@@ -861,137 +1003,122 @@ fn receive_bytes(core: &Core, bytes: &[u8]) -> bool {
 /// queue's drain. The transport runs nonblocking so a shared-state TLS
 /// session never starves member writes; poll() waits on the descriptor,
 /// the writer kick pipe, and the 30s ping deadline.
-fn pump(mut io: Box<dyn Stream>, kick_rd: UdpSocket, core: Arc<Core>) {
-    let mut inflight: Vec<u8> = Vec::new();
-    let mut next_ping = Instant::now() + PING_EVERY;
-    let mut tmp = [0u8; 16 * 1024];
-    loop {
-        let reads_paused;
-        {
+#[derive(Default)]
+struct PumpWriter {
+    inflight: Vec<u8>,
+    off: usize,
+    accepted: u64,
+    flush_pending: bool,
+}
+
+impl PumpWriter {
+    fn pending(&self) -> bool { self.off < self.inflight.len() }
+
+    /// One nonblocking output pass. Swap whole buffers, retain the unwritten
+    /// suffix in place, and confirm only what the carrier has actually flushed.
+    fn drive(&mut self, io: &mut dyn Stream, core: &Core) -> io::Result<bool> {
+        if !self.pending() {
+            self.inflight.clear();
+            self.off = 0;
             let mut st = core.st.lock().unwrap();
-            if st.owner_gone {
-                return;
-            }
-            reads_paused = st.read_budget.paused;
-            if !st.out.is_empty() {
-                inflight.extend(st.out.drain(..));
-            }
-            if st.dead.is_some() && inflight.is_empty() {
-                for slot in st.slots.values() {
-                    slot.readable.notify_all();
+            std::mem::swap(&mut self.inflight, &mut st.out);
+        }
+        let mut progress = false;
+        if self.pending() {
+            match io.write(&self.inflight[self.off..]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    self.off += n;
+                    self.accepted += n as u64;
+                    self.flush_pending = true;
+                    progress = true;
                 }
-                return;
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                Err(e) => return Err(e),
             }
         }
-        if !inflight.is_empty() {
-            match io.write(&inflight) {
-                Ok(0) => {
+        if self.flush_pending || io.wants_write() {
+            match io.flush() {
+                Ok(()) if !io.wants_write() => {
+                    self.flush_pending = false;
                     let mut st = core.st.lock().unwrap();
-                    die(&core, &mut st, "h2 session write", false);
+                    if st.egress.confirmed != self.accepted {
+                        confirm_writes(&mut st, self.accepted);
+                        progress = true;
+                    }
+                }
+                Ok(()) => {}
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(progress)
+    }
+}
+
+fn pump(mut io: Box<dyn Stream>, kick_rd: UdpSocket, core: Arc<Core>) {
+    let mut writer = PumpWriter::default();
+    let mut next_ping = Instant::now() + PING_EVERY;
+    let mut tmp = [0u8; 16 * 1024];
+    let mut fds = Vec::with_capacity(3);
+    loop {
+        {
+            let st = core.st.lock().unwrap();
+            if st.owner_gone || st.dead.is_some() { return; }
+        }
+        let wrote = match writer.drive(&mut *io, &core) {
+            Ok(progress) => progress,
+            Err(e) => {
+                die(&core, &mut core.st.lock().unwrap(), &format!("h2 session write: {e}"), false);
+                return;
+            }
+        };
+        let reads_enabled = {
+            let st = core.st.lock().unwrap();
+            // Control responses also need bounded space. One final input read
+            // can append its responses, then egress must drain before more input.
+            !st.read_budget.paused && st.egress.emitted - st.egress.confirmed < WIRE_SEND_LIMIT as u64
+        };
+        // Service input even when a write is blocked: SETTINGS/credit and
+        // lower-carrier read progress must not be starved by an output suffix.
+        if reads_enabled {
+            match io.read(&mut tmp) {
+                Ok(0) => {
+                    die(&core, &mut core.st.lock().unwrap(), "h2 session EOF", true);
                     return;
                 }
                 Ok(n) => {
-                    inflight.drain(..n);
+                    if !receive_bytes(&core, &tmp[..n]) { return; }
                     continue;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    let io_sock = io.poll_socket().unwrap_or(crate::poller::INVALID_SOCKET);
-                    let mut fds = [
-                        crate::poller::PollFd::new(io_sock, io.poll_events(false, true)),
-                        crate::poller::PollFd::new(
-                            crate::poller::socket(&kick_rd),
-                            crate::poller::POLLIN,
-                        ),
-                    ];
-                    if crate::poller::poll(&mut fds, -1).is_err() {
-                        let mut st = core.st.lock().unwrap();
-                        die(&core, &mut st, "h2 session poll", false);
-                        return;
-                    }
-                    let mut sink = [0u8; 8];
-                    while kick_rd.recv(&mut sink).is_ok() {}
-                    continue;
-                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) => {
-                    let mut st = core.st.lock().unwrap();
-                    die(&core, &mut st, &format!("h2 session write: {e}"), false);
+                    die(&core, &mut core.st.lock().unwrap(), &format!("h2 session read: {e}"), false);
                     return;
                 }
             }
         }
-        // Pausing input must not strand a TLS/control write already owned by
-        // the carrier. Flush opportunistically; never block waiting for it.
-        if io.wants_write() {
-            if let Err(e) = io.flush() {
-                if !matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) {
-                    let mut st = core.st.lock().unwrap();
-                    die(&core, &mut st, &format!("h2 session flush: {e}"), false);
-                    return;
-                }
+        if wrote { continue; }
+        let now = Instant::now();
+        if now >= next_ping {
+            let mut st = core.st.lock().unwrap();
+            if st.egress.emitted - st.egress.confirmed < WIRE_SEND_LIMIT as u64 {
+                emit(&mut st, h2::PING, 0, 0, &[0u8; 8]);
             }
+            next_ping = now + PING_EVERY;
+            continue;
         }
-        let received = if reads_paused {
-            Err(io::ErrorKind::WouldBlock.into())
-        } else {
-            io.read(&mut tmp)
-        };
-        match received {
-            Ok(0) => {
-                let mut st = core.st.lock().unwrap();
-                die(&core, &mut st, "h2 session EOF", true);
-                return;
-            }
-            Ok(n) => {
-                if !receive_bytes(&core, &tmp[..n]) {
-                    return;
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                let io_sock = io.poll_socket().unwrap_or(crate::poller::INVALID_SOCKET);
-                let wait = next_ping
-                    .saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .min(i32::MAX as u128) as i32;
-                let events = io.poll_events(!reads_paused, false);
-                let mut fds = [
-                    crate::poller::PollFd::new(
-                        crate::poller::socket(&kick_rd),
-                        crate::poller::POLLIN,
-                    ),
-                    crate::poller::PollFd::new(io_sock, events),
-                ];
-                // An ignored readable/hung-up socket must not spin a paused
-                // session. Only application acknowledgements/kicks or pending
-                // output can wake it until the delivery budget resumes.
-                let count = if events == 0 { 1 } else { 2 };
-                match crate::poller::poll(&mut fds[..count], wait) {
-                    Ok(_) => {
-                        let mut sink = [0u8; 8];
-                        while kick_rd.recv(&mut sink).is_ok() {}
-                        if Instant::now() >= next_ping {
-                            let mut st = core.st.lock().unwrap();
-                            emit(&mut st, h2::PING, 0, 0, &[0u8; 8]);
-                            next_ping = Instant::now() + PING_EVERY;
-                        }
-                    }
-                    Err(_) => {
-                        let mut st = core.st.lock().unwrap();
-                        die(&core, &mut st, "h2 session poll", false);
-                        return;
-                    }
-                }
-            }
-            Err(e) => {
-                let mut st = core.st.lock().unwrap();
-                die(&core, &mut st, &format!("h2 session read: {e}"), false);
-                return;
-            }
+        fds.clear();
+        fds.push(crate::poller::PollFd::new(crate::poller::socket(&kick_rd), crate::poller::POLLIN));
+        let wait = next_ping.saturating_duration_since(now).as_millis().min(i32::MAX as u128) as i32;
+        if let Err(e) = io.poll_stream_set(&mut fds, reads_enabled, writer.pending())
+            .and_then(|()| crate::poller::poll(&mut fds, wait).map(|_| ())) {
+            die(&core, &mut core.st.lock().unwrap(), &format!("h2 session poll: {e}"), false);
+            return;
         }
+        let mut sink = [0u8; 64];
+        while kick_rd.recv(&mut sink).is_ok() {}
     }
 }
 
@@ -1123,6 +1250,7 @@ impl H2MuxSession {
                     h2map: HashMap::new(),
                     order: VecDeque::new(),
                     out: Vec::new(),
+                    egress: Egress::default(),
                     fbuf: Vec::new(),
                     pending_hdr: None,
                     hpack: hpack::Decoder::new(),
@@ -1202,6 +1330,12 @@ impl H2MuxSession {
                 pad_sent: 0,
                 pad_seen: 0,
                 sendq: VecDeque::new(),
+                send_charge: 0,
+                submitted: 0,
+                completed: 0,
+                write_failed: false,
+                blocking_writers: 0,
+                write_waits: Vec::new(),
                 send_win: 65_535,
                 end_sent: false,
                 ended: false,
@@ -1223,6 +1357,7 @@ impl H2MuxSession {
                 wait_probe: None,
             }),
             wake_rd,
+            write_wake: OnceLock::new(),
         })
     }
 
@@ -1230,12 +1365,10 @@ impl H2MuxSession {
     /// later write submits payload only. Framing happens here (padding wrap
     /// at enqueue; gRPC re-chunked at emit). Member writes retain their own
     /// order while ready stream providers are scheduled independently.
-    fn member_write(&self, conn: u32, buf: &[u8]) -> io::Result<usize> {
-        let mut st = self.core.st.lock().unwrap();
-        member_write_locked(&mut st, conn, buf)?;
-        drop(st);
+    fn member_write(&self, shared: &StreamShared, buf: &[u8]) -> io::Result<usize> {
+        let n = shared.wait_write(|st| member_write_locked(st, shared.conn, buf))?;
         let _ = self.core.kick_wr.send(&[0]);
-        Ok(buf.len())
+        Ok(n)
     }
 
     /// `closeStreamWithId:` — queue the empty DATA+END_STREAM when the
@@ -1277,6 +1410,7 @@ fn close_member_locked(st: &mut St, conn: u32, detach: bool) -> bool {
         // removing the slot; their shared signal outlives this map entry.
         slot.readable.notify_all();
         let _ = slot.wake.send(&[0]);
+        for wait in &mut slot.write_waits { wait.update(true); }
         st.slots.remove(&conn);
         if st.slots.is_empty() {
             st.idle_since = Some(Instant::now());
@@ -1297,8 +1431,13 @@ fn close_member_locked(st: &mut St, conn: u32, detach: bool) -> bool {
     }
     if !slot.end_sent && !slot.ended {
         slot.end_sent = true;
+        slot.readable.notify_all();
         let needs_schedule = slot.sendq.is_empty();
-        slot.sendq.push_back(Send::End);
+        slot.submitted += 1;
+        slot.sendq.push_back(Send {
+            bytes: Vec::new(), off: 0, end: true,
+            sequence: slot.submitted, charge: 0, last_wire_end: 0,
+        });
         if needs_schedule {
             st.order.push_back(conn);
         }
@@ -1310,7 +1449,7 @@ fn close_member_locked(st: &mut St, conn: u32, detach: bool) -> bool {
 
 /// `writePayload:` under the session lock — split out so tests drive the
 /// same state machine without a transport.
-fn member_write_locked(st: &mut St, conn: u32, buf: &[u8]) -> io::Result<()> {
+fn member_write_locked(st: &mut St, conn: u32, buf: &[u8]) -> io::Result<usize> {
     if let Some(reason) = &st.dead {
         return Err(io::Error::new(io::ErrorKind::BrokenPipe, reason.clone()));
     }
@@ -1322,6 +1461,12 @@ fn member_write_locked(st: &mut St, conn: u32, buf: &[u8]) -> io::Result<()> {
             return Err(broken("h2 stream ended"));
         }
     }
+    let slot = &st.slots[&conn];
+    let n = buf.len().min(send_capacity(st, slot));
+    if !buf.is_empty() && n == 0 {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    let charge = n + send_overhead(st, slot);
     if st.slots.get(&conn).unwrap().h2sid.is_none() {
         submit_headers(st, conn);
     }
@@ -1329,23 +1474,26 @@ fn member_write_locked(st: &mut St, conn: u32, buf: &[u8]) -> io::Result<()> {
         let (grpc, padding) = (st.grpc, st.padding);
         let slot = st.slots.get_mut(&conn).unwrap();
         let was_empty = slot.sendq.is_empty();
-        let item = if grpc {
-            Send::Grpc(buf.iter().copied().collect())
-        } else if padding && slot.pad_sent < PAD_WRITES {
-            slot.pad_sent += 1;
-            Send::Raw(pad_record(buf).into())
+        let bytes = if !grpc && padding && slot.pad_sent < PAD_WRITES {
+            pad_record(&buf[..n])
         } else {
-            slot.pad_sent += 1;
-            Send::Raw(buf.iter().copied().collect())
+            buf[..n].to_vec()
         };
-        slot.sendq.push_back(item);
+        slot.pad_sent = slot.pad_sent.saturating_add(1);
+        slot.submitted += 1;
+        slot.send_charge += charge;
+        st.egress.charge += charge;
+        slot.sendq.push_back(Send {
+            bytes, off: 0, end: false, sequence: slot.submitted,
+            charge, last_wire_end: 0,
+        });
         was_empty
     };
     if needs_schedule {
         st.order.push_back(conn);
     }
     drain_sends(st);
-    Ok(())
+    Ok(n)
 }
 
 struct StreamShared {
@@ -1358,6 +1506,43 @@ struct StreamShared {
     nb: AtomicBool,
     #[cfg(test)]
     wait_probe: Option<std::sync::mpsc::Sender<(u32, bool)>>,
+}
+
+impl StreamShared {
+    fn wait_write<T>(&self, mut operation: impl FnMut(&mut St) -> io::Result<T>) -> io::Result<T> {
+        let mut st = self.sess.core.st.lock().unwrap();
+        loop {
+            match operation(&mut st) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock
+                    && !self.nb.load(Ordering::SeqCst) => {}
+                result => return result,
+            }
+            if let Some(slot) = st.slots.get_mut(&self.conn) {
+                slot.blocking_writers += 1;
+            }
+            #[cfg(test)]
+            if let Some(probe) = &self.wait_probe { let _ = probe.send((self.conn, true)); }
+            st = self.readable.wait(st).unwrap();
+            if let Some(slot) = st.slots.get_mut(&self.conn) {
+                slot.blocking_writers -= 1;
+            }
+            #[cfg(test)]
+            if let Some(probe) = &self.wait_probe { let _ = probe.send((self.conn, false)); }
+        }
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        let mut target = None;
+        self.wait_write(|st| {
+            if let Some(reason) = &st.dead { return Err(broken(reason)); }
+            let Some(slot) = st.slots.get(&self.conn) else { return Ok(()) };
+            if slot.write_failed { return Err(broken("h2 stream canceled before write completion")); }
+            let sequence = *target.get_or_insert(slot.submitted);
+            if slot.completed >= sequence { return Ok(()); }
+            if slot.ended { return Err(broken("h2 stream ended before write completion")); }
+            Err(io::ErrorKind::WouldBlock.into())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1380,6 +1565,19 @@ pub struct H2MuxStream {
     shared: Arc<StreamShared>,
     /// Wake pipe read end — what `poll_socket` hands a relay.
     wake_rd: UdpSocket,
+    write_wake: OnceLock<Arc<WriteWake>>,
+}
+
+impl Drop for H2MuxStream {
+    fn drop(&mut self) {
+        if let Some(wake) = self.write_wake.get() {
+            if let Ok(mut st) = self.shared.sess.core.st.lock() {
+                if let Some(slot) = st.slots.get_mut(&self.shared.conn) {
+                    slot.write_waits.retain(|wait| !wait.wake.ptr_eq(&Arc::downgrade(wake)));
+                }
+            }
+        }
+    }
 }
 
 impl H2MuxStream {
@@ -1455,15 +1653,16 @@ impl Read for H2MuxStream {
 
 impl Write for H2MuxStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() { return Ok(0); }
         let sh = &self.shared;
         if sh.ended.load(Ordering::SeqCst) {
             return Err(broken("h2 stream ended"));
         }
-        sh.sess.member_write(sh.conn, buf)
+        sh.sess.member_write(sh, buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        self.shared.flush()
     }
 }
 
@@ -1472,6 +1671,7 @@ impl Stream for H2MuxStream {
         Ok(Box::new(H2MuxStream {
             shared: self.shared.clone(),
             wake_rd: self.wake_rd.try_clone()?,
+            write_wake: OnceLock::new(),
         }))
     }
 
@@ -1480,7 +1680,27 @@ impl Stream for H2MuxStream {
     fn shutdown_write(&self) -> io::Result<()> {
         self.shared.ended.store(true, Ordering::SeqCst);
         self.shared.sess.close_member(self.shared.conn, false);
+        self.shared.flush()
+    }
+
+    fn kill(&self) -> io::Result<()> {
+        self.shared.ended.store(true, Ordering::SeqCst);
+        let mut st = self.shared.sess.core.st.lock().unwrap();
+        if let Some(sid) = st.slots.get(&self.shared.conn).filter(|slot| !slot.ended).and_then(|slot| slot.h2sid) {
+            close_stream(&mut st, sid);
+            emit(&mut st, h2::RST_STREAM, 0, sid, &8u32.to_be_bytes());
+        } else {
+            close_member_locked(&mut st, self.shared.conn, false);
+        }
+        drop(st);
+        let _ = self.shared.sess.core.kick_wr.send(&[0]);
         Ok(())
+    }
+
+    fn wants_write(&self) -> bool {
+        let st = self.shared.sess.core.st.lock().unwrap();
+        st.dead.is_none() && st.slots.get(&self.shared.conn)
+            .is_some_and(|slot| !slot.write_failed && slot.submitted != slot.completed)
     }
 
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
@@ -1503,6 +1723,49 @@ impl Stream for H2MuxStream {
         } else {
             0
         }
+    }
+
+    fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+        use crate::poller::{socket, PollFd, POLLIN};
+        let mut st = self.shared.sess.core.st.lock().unwrap();
+        if readable { out.push(PollFd::new(socket(&self.wake_rd), POLLIN)); }
+        let slot = st.slots.get(&self.shared.conn);
+        let terminal = st.dead.is_some() || slot.is_none_or(|slot| slot.ended || slot.write_failed);
+        let capacity = writable && slot.is_some_and(|slot| !slot.end_sent);
+        let flush = slot.filter(|slot| !slot.write_failed && slot.submitted != slot.completed)
+            .map(|slot| slot.submitted);
+        if !capacity && flush.is_none() && !(writable && terminal) {
+            if let (Some(wake), Some(slot)) = (self.write_wake.get(), st.slots.get_mut(&self.shared.conn)) {
+                slot.write_waits.retain_mut(|wait| {
+                    if wait.wake.ptr_eq(&Arc::downgrade(wake)) { wait.update(false); false } else { true }
+                });
+            }
+            return Ok(());
+        }
+        let ready = terminal || (capacity && slot.is_some_and(|slot| send_capacity(&st, slot) != 0));
+        if self.write_wake.get().is_none() {
+            let (rd, wr) = crate::mux_cool::wake_pair()?;
+            let _ = self.write_wake.set(Arc::new(WriteWake { rd, wr }));
+        }
+        let wake = self.write_wake.get().unwrap();
+        if let Some(slot) = st.slots.get_mut(&self.shared.conn) {
+            let weak = Arc::downgrade(wake);
+            let index = slot.write_waits.iter().position(|wait| wait.wake.ptr_eq(&weak));
+            let wait = match index {
+                Some(index) => &mut slot.write_waits[index],
+                None => {
+                    slot.write_waits.push(WriteWait { wake: weak, capacity, flush, signaled: false });
+                    slot.write_waits.last_mut().unwrap()
+                }
+            };
+            wait.capacity = capacity;
+            wait.flush = flush;
+            wait.update(ready);
+        } else {
+            let _ = wake.wr.send(&[0]);
+        }
+        out.push(PollFd::new(socket(&wake.rd), POLLIN));
+        Ok(())
     }
 }
 
@@ -1561,6 +1824,7 @@ mod tests {
                 wait_probe: None,
             }),
             wake_rd,
+            write_wake: OnceLock::new(),
         };
         let mut body = vec![0; MUX_READ_WINDOW];
         assert_eq!(member.read(&mut body).unwrap(), MUX_READ_WINDOW);
@@ -1616,6 +1880,7 @@ mod tests {
             h2map: HashMap::new(),
             order: VecDeque::new(),
             out: Vec::new(),
+                    egress: Egress::default(),
             fbuf: Vec::new(),
             pending_hdr: None,
             hpack: hpack::Decoder::new(),
@@ -1666,6 +1931,12 @@ mod tests {
                 pad_sent: 0,
                 pad_seen: 0,
                 sendq: VecDeque::new(),
+                send_charge: 0,
+                submitted: 0,
+                completed: 0,
+                write_failed: false,
+                blocking_writers: 0,
+                write_waits: Vec::new(),
                 send_win: 65_535,
                 end_sent: false,
                 ended: false,
@@ -1682,6 +1953,8 @@ mod tests {
         add_slot(&mut state, 1);
         state.slots.get_mut(&1).unwrap().h2sid = Some(1);
         state.h2map.insert(1, 1);
+        state.next_conn = 2;
+        state.next_h2sid = 3;
         let (wake_rd, wake_wr) = crate::mux_cool::wake_pair().unwrap();
         let probe = wake_rd.try_clone().unwrap();
         state.slots.get_mut(&1).unwrap().wake = wake_wr;
@@ -1703,6 +1976,7 @@ mod tests {
                 wait_probe: None,
             }),
             wake_rd,
+            write_wake: OnceLock::new(),
         };
         (member, core, probe)
     }
@@ -1780,6 +2054,244 @@ mod tests {
             io::ErrorKind::WouldBlock,
             "there is no carrier pump to complete this write"
         );
+    }
+
+    fn fill_sender(member: &mut H2MuxStream) -> usize {
+        let data = [0x5a; SEND_CHUNK];
+        let mut accepted = 0;
+        loop {
+            match member.write(&data) {
+                Ok(n) => { assert!(n > 0); accepted += n; }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("unexpected admission failure: {e}"),
+            }
+            assert!(accepted <= MEMBER_SEND_LIMIT);
+        }
+        accepted
+    }
+
+    fn grant_send_credit(core: &Core) {
+        let mut state = core.st.lock().unwrap();
+        state.send_win_conn = 8 * 1024 * 1024;
+        for slot in state.slots.values_mut() { slot.send_win = 8 * 1024 * 1024; }
+        drain_sends(&mut state);
+    }
+
+    #[test]
+    fn send_admission_carrier_acceptance_keeps_reservations_until_flush() {
+        for grpc in [false, true] {
+            let (mut member, core, _) = wake_test_member(grpc);
+            grant_send_credit(&core);
+            let accepted = fill_sender(&mut member);
+            let reserved = core.st.lock().unwrap().egress.charge;
+            assert!(accepted > MEMBER_SEND_LIMIT - 4096);
+            let (mut carrier, probe) = crate::io_util::buffered_probe::carrier();
+            probe.lock().unwrap().flush_allowed = false;
+            let mut writer = PumpWriter::default();
+            assert!(writer.drive(&mut *carrier, &core).unwrap());
+            assert_eq!(core.st.lock().unwrap().egress.charge, reserved);
+            assert!(!probe.lock().unwrap().staged.is_empty());
+            assert!(probe.lock().unwrap().delivered.is_empty());
+            assert_eq!(member.write(b"held").unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(member.flush().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            probe.lock().unwrap().flush_allowed = true;
+            assert!(writer.drive(&mut *carrier, &core).unwrap());
+            assert_eq!(core.st.lock().unwrap().egress.charge, 0);
+            member.flush().unwrap();
+            let wire = probe.lock().unwrap().delivered.clone();
+            let mut body = VecDeque::new();
+            let mut parser = GrpcParser::default();
+            for (kind, _, _, data) in frames(&wire) {
+                if kind == h2::DATA {
+                    if grpc { parser.feed(&data, &mut body).unwrap(); }
+                    else { body.extend(data); }
+                }
+            }
+            assert_eq!(body.len(), accepted);
+            assert!(body.iter().all(|&byte| byte == 0x5a));
+            assert_eq!(member.write(b"next").unwrap(), 4);
+        }
+    }
+
+    #[test]
+    fn send_admission_short_carrier_writes_preserve_the_original_buffer() {
+        let (mut member, core, _) = wake_test_member(false);
+        let data = vec![0xa5; SEND_CHUNK];
+        assert_eq!(member.write(&data).unwrap(), data.len());
+        let (mut carrier, probe) = crate::io_util::buffered_probe::carrier();
+        { let mut p = probe.lock().unwrap(); p.allowance = 17; p.flush_allowed = false; }
+        let mut writer = PumpWriter::default();
+        writer.drive(&mut *carrier, &core).unwrap();
+        probe.lock().unwrap().allowance = 19;
+        writer.drive(&mut *carrier, &core).unwrap();
+        {
+            let p = probe.lock().unwrap();
+            assert_eq!(p.writes.len(), 2);
+            assert_eq!(p.writes[1], (p.writes[0].0 + 17, 19));
+        }
+        assert_eq!(member.flush().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        probe.lock().unwrap().allowance = usize::MAX;
+        writer.drive(&mut *carrier, &core).unwrap();
+        assert!(!writer.pending());
+        assert!(member.wants_write());
+        probe.lock().unwrap().flush_allowed = true;
+        writer.drive(&mut *carrier, &core).unwrap();
+        member.flush().unwrap();
+        let wire = probe.lock().unwrap().delivered.clone();
+        let got: Vec<u8> = frames(&wire).into_iter().filter(|f| f.0 == h2::DATA)
+            .flat_map(|f| f.3).collect();
+        assert_eq!(got, data);
+    }
+
+    #[test]
+    fn send_admission_serializing_raw_and_grpc_needs_no_temporary_allocations() {
+        for grpc in [false, true] {
+            let (mut member, core, _) = wake_test_member(grpc);
+            core.st.lock().unwrap().send_win_conn = 0;
+            member.write_all(&[0xa5; SEND_CHUNK]).unwrap();
+            let mut state = core.st.lock().unwrap();
+            state.out.reserve(64 * 1024);
+            state.egress.completions.reserve(1);
+            state.send_win_conn = 1024 * 1024;
+            let before = crate::alloc_count::count();
+            drain_sends(&mut state);
+            assert_eq!(crate::alloc_count::count() - before, 0);
+            assert!(state.slots[&1].sendq.is_empty());
+        }
+    }
+
+    #[test]
+    fn send_admission_unread_input_cannot_spin_or_erase_writer_notifications() {
+        let (mut member, core, _) = wake_test_member(false);
+        let mut duplicate = member.dup().unwrap();
+        core.st.lock().unwrap().send_win_conn = 0;
+        fill_sender(&mut member);
+        deliver(&mut core.st.lock().unwrap(), 1, b"unread").unwrap();
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        member.poll_stream_set(&mut first, false, true).unwrap();
+        duplicate.poll_stream_set(&mut second, false, true).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_ne!(first[0].fd, member.poll_socket().unwrap());
+        assert_ne!(first[0].fd, second[0].fd);
+        assert_eq!(crate::poller::poll(&mut first, 10).unwrap(), 0);
+        assert_eq!(crate::poller::poll(&mut second, 0).unwrap(), 0);
+        grant_send_credit(&core);
+        assert_eq!(crate::poller::poll(&mut first, 0).unwrap(), 0);
+        let (mut carrier, probe) = crate::io_util::buffered_probe::carrier();
+        probe.lock().unwrap().flush_allowed = false;
+        let mut writer = PumpWriter::default();
+        writer.drive(&mut *carrier, &core).unwrap();
+        assert_eq!(crate::poller::poll(&mut first, 0).unwrap(), 0);
+        probe.lock().unwrap().flush_allowed = true;
+        writer.drive(&mut *carrier, &core).unwrap();
+        assert_eq!(member.read(&mut [0u8; 6]).unwrap(), 6);
+        assert_eq!(crate::poller::poll(&mut first, 100).unwrap(), 1);
+        assert_eq!(crate::poller::poll(&mut second, 100).unwrap(), 1);
+        // Clearing this facade's completed interest cannot steal a duplicate's
+        // already published completion notification.
+        first.clear();
+        member.poll_stream_set(&mut first, false, false).unwrap();
+        assert!(first.is_empty());
+        assert_eq!(crate::poller::poll(&mut second, 0).unwrap(), 1);
+        duplicate.flush().unwrap();
+    }
+
+    #[test]
+    fn send_admission_canceled_prefix_stays_charged_after_slot_removal() {
+        let (mut member, core, _) = wake_test_member(false);
+        let session = Arc::clone(&member.shared.sess);
+        core.st.lock().unwrap().send_win_conn = 1;
+        assert_eq!(member.write(&[7; SEND_CHUNK]).unwrap(), SEND_CHUNK);
+        let reserved = core.st.lock().unwrap().egress.charge;
+        member.kill().unwrap();
+        assert_eq!(member.flush().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        drop(member);
+        assert!(!core.st.lock().unwrap().slots.contains_key(&1));
+        assert_eq!(core.st.lock().unwrap().egress.charge, reserved);
+        let (mut carrier, probe) = crate::io_util::buffered_probe::carrier();
+        probe.lock().unwrap().flush_allowed = false;
+        let mut writer = PumpWriter::default();
+        writer.drive(&mut *carrier, &core).unwrap();
+        assert_eq!(core.st.lock().unwrap().egress.charge, reserved);
+        probe.lock().unwrap().flush_allowed = true;
+        writer.drive(&mut *carrier, &core).unwrap();
+        assert_eq!(core.st.lock().unwrap().egress.charge, 0);
+        let wire = probe.lock().unwrap().delivered.clone();
+        let sent = frames(&wire);
+        assert_eq!(sent.iter().filter(|f| f.0 == h2::DATA).flat_map(|f| &f.3).copied().collect::<Vec<_>>(), [7]);
+        assert_eq!(sent.iter().filter(|f| f.0 == h2::RST_STREAM).count(), 1);
+        assert!(session.usable());
+    }
+
+    #[test]
+    fn send_admission_repeated_cancellation_cannot_hide_unflushed_prefixes() {
+        let (first, core, _) = wake_test_member(false);
+        let session = Arc::clone(&first.shared.sess);
+        drop(first);
+        let mut stalled = false;
+        for _ in 0..128 {
+            let mut member = session.open().unwrap();
+            member.set_nonblocking(true).unwrap();
+            core.st.lock().unwrap().send_win_conn = 1;
+            match member.write(&[0xa5; SEND_CHUNK]) {
+                Ok(n) => assert!(n > 0),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => { stalled = true; break; }
+                Err(e) => panic!("{e}"),
+            }
+            member.kill().unwrap();
+            assert!(core.st.lock().unwrap().egress.charge <= SESSION_SEND_LIMIT);
+        }
+        assert!(stalled, "canceled wire prefixes still consume the shared budget");
+        let (mut carrier, _) = crate::io_util::buffered_probe::carrier();
+        PumpWriter::default().drive(&mut *carrier, &core).unwrap();
+        assert_eq!(core.st.lock().unwrap().egress.charge, 0);
+    }
+
+    #[test]
+    fn send_admission_blocking_writer_releases_mutex_and_wakes_on_completion() {
+        let (mut member, core, _) = wake_test_member(false);
+        core.st.lock().unwrap().send_win_conn = 0;
+        fill_sender(&mut member);
+        let (park_tx, park_rx) = mpsc::channel();
+        Arc::get_mut(&mut member.shared).unwrap().wait_probe = Some(park_tx);
+        member.set_nonblocking(false).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let thread = thread::spawn(move || { let _ = done_tx.send(member.write(b"resumed")); });
+        let parked = park_rx.recv_timeout(Duration::from_secs(2));
+        let pending = done_rx.try_recv().is_err();
+        grant_send_credit(&core);
+        let (mut carrier, _) = crate::io_util::buffered_probe::carrier();
+        let driven = PumpWriter::default().drive(&mut *carrier, &core);
+        let result = done_rx.recv_timeout(Duration::from_secs(2));
+        die(&core, &mut core.st.lock().unwrap(), "fixture cleanup", false);
+        thread.join().unwrap();
+        assert_eq!(parked.unwrap(), (1, true));
+        assert!(pending);
+        assert!(driven.unwrap());
+        assert_eq!(result.unwrap().unwrap(), 7);
+    }
+
+    #[test]
+    fn send_admission_end_waits_for_flush_and_is_emitted_once() {
+        let (mut member, core, _) = wake_test_member(false);
+        member.write_all(b"tail").unwrap();
+        assert_eq!(member.shutdown_write().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(member.shutdown_write().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        let mut fds = Vec::new();
+        member.poll_stream_set(&mut fds, false, true).unwrap();
+        assert_eq!(crate::poller::poll(&mut fds, 10).unwrap(), 0);
+        let (mut carrier, probe) = crate::io_util::buffered_probe::carrier();
+        probe.lock().unwrap().flush_allowed = false;
+        let mut writer = PumpWriter::default();
+        writer.drive(&mut *carrier, &core).unwrap();
+        assert_eq!(crate::poller::poll(&mut fds, 0).unwrap(), 0);
+        probe.lock().unwrap().flush_allowed = true;
+        writer.drive(&mut *carrier, &core).unwrap();
+        assert_eq!(crate::poller::poll(&mut fds, 100).unwrap(), 1);
+        member.shutdown_write().unwrap();
+        let wire = probe.lock().unwrap().delivered.clone();
+        assert_eq!(frames(&wire).iter().filter(|f| f.0 == h2::DATA && f.1 & h2::FLAG_END_STREAM != 0).count(), 1);
     }
 
     fn queued_wakes(socket: &UdpSocket) -> usize {

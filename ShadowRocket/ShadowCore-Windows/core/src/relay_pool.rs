@@ -177,6 +177,7 @@ fn worker(queue: Arc<Mutex<Vec<Relay>>>, wake: UnixStream) {
     // because nothing is removed between the poll that produced them and the
     // pass that consumes them.
     let mut ready: Vec<usize> = Vec::new();
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
     // Whether the last poll found anything, which is when another look is worth
     // more than a wait.
     let mut active = false;
@@ -220,10 +221,11 @@ fn worker(queue: Arc<Mutex<Vec<Relay>>>, wake: UnixStream) {
         // Retire anything with nothing left to wait for, rebuilding the set as
         // we go. Rebuilding costs little because it cannot happen often: a relay
         // with no interest in either direction has already reported itself done.
-        // On the way out, every relay owns two slots - `1 + 2k` and `2 + 2k` -
-        // which is what lets the poll results be read back per relay.
+        // Virtual streams can append independent read/write descriptors.
+        // Keep each relay's actual range when rebuilding the reusable set.
         loop {
             fds.clear();
+            ranges.clear();
             fds.push(poller::PollFd {
                 fd: wake_fd,
                 events: libc::POLLIN,
@@ -231,10 +233,12 @@ fn worker(queue: Arc<Mutex<Vec<Relay>>>, wake: UnixStream) {
             });
             let mut stuck = None;
             for (k, r) in relays.iter_mut().enumerate() {
-                if !r.poll_set(&mut fds) {
+                let start = fds.len();
+                if !r.poll_set(&mut fds).unwrap_or(false) {
                     stuck = Some(k);
                     break;
                 }
+                ranges.push(start..fds.len());
             }
             match stuck {
                 None => break,
@@ -259,8 +263,8 @@ fn worker(queue: Arc<Mutex<Vec<Relay>>>, wake: UnixStream) {
         let _ = poller::poll(&mut fds, timeout);
 
         ready.clear();
-        for (k, slot) in fds[1..].chunks(2).enumerate() {
-            if slot[0].revents != 0 || slot[1].revents != 0 {
+        for (k, range) in ranges.iter().enumerate() {
+            if fds[range.clone()].iter().any(|fd| fd.revents != 0) {
                 ready.push(k);
             }
         }

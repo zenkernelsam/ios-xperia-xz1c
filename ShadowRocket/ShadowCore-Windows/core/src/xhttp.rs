@@ -1884,6 +1884,7 @@ fn pump(
     let mut parser = Http1Reader::new();
     let mut inflight: Vec<u8> = Vec::new();
     let mut tmp = [0u8; READ_BUF];
+    let mut fds = Vec::with_capacity(5);
     loop {
         // `doWriteData`/`maybeDequeueWrite` — drain the paced queue when
         // its window opens, then stage committed bytes.
@@ -1927,24 +1928,19 @@ fn pump(
         // Poll: upload readable always (responses are parsed on
         // stream-one, drained otherwise), download readable when it
         // exists, the write kick, plus the pacing deadline.
-        let mut fds = Vec::with_capacity(3);
-        let up_sock = upload.poll_socket();
-        {
-            let ev = upload.poll_events(true, !inflight.is_empty());
-            fds.push(crate::poller::PollFd::new(
-                up_sock.unwrap_or(crate::poller::INVALID_SOCKET),
-                if up_sock.is_some() { ev } else { 0 },
-            ));
+        fds.clear();
+        if let Err(e) = upload.poll_stream_set(&mut fds, true, !inflight.is_empty()) {
+            core.sess.kill(&format!("upload poll: {e}"));
+            return;
         }
-        let dl_sock = download.as_mut().and_then(|d| d.poll_socket());
-        fds.push(crate::poller::PollFd::new(
-            dl_sock.unwrap_or(crate::poller::INVALID_SOCKET),
-            if dl_sock.is_some() {
-                download.as_ref().unwrap().poll_events(true, false)
-            } else {
-                0
-            },
-        ));
+        let up_end = fds.len();
+        if let Some(dl) = download.as_ref() {
+            if let Err(e) = dl.poll_stream_set(&mut fds, true, false) {
+                core.sess.kill(&format!("download poll: {e}"));
+                return;
+            }
+        }
+        let dl_end = fds.len();
         fds.push(crate::poller::PollFd::new(
             crate::poller::socket(&kick_rd),
             crate::poller::POLLIN,
@@ -1959,7 +1955,7 @@ fn pump(
         };
         let _ = crate::poller::poll(&mut fds, timeout);
         while kick_rd.recv(&mut tmp).is_ok() {}
-        if fds[0].revents & crate::poller::POLLIN != 0 {
+        if fds[..up_end].iter().any(|fd| fd.revents & crate::poller::POLLIN != 0) {
             // Drain until WouldBlock — TLS keeps decrypted backlog past
             // the point the kernel socket empties.
             loop {
@@ -1989,7 +1985,7 @@ fn pump(
             }
         }
         if let Some(dl) = download.as_mut() {
-            if fds[1].revents & crate::poller::POLLIN != 0 {
+            if fds[up_end..dl_end].iter().any(|fd| fd.revents & crate::poller::POLLIN != 0) {
                 loop {
                     match dl.read(&mut tmp) {
                         Ok(0) => {

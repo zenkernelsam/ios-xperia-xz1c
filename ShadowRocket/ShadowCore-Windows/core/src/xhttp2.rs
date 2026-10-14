@@ -1191,6 +1191,7 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp2S
 
     let mut inflight: Vec<u8> = Vec::new();
     let mut tmp = [0u8; 16 * 1024];
+    let mut fds = Vec::with_capacity(3);
     loop {
         // Stage egress + serve the DATA provider queue.
         {
@@ -1231,15 +1232,12 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp2S
             return;
         }
         // Poll: readable + writable-when-inflight + kick + ping deadline.
-        let mut fds = Vec::with_capacity(2);
-        let sock_fd = io.poll_socket();
-        {
-            let ev = io.poll_events(true, !inflight.is_empty());
-            fds.push(crate::poller::PollFd::new(
-                sock_fd.unwrap_or(crate::poller::INVALID_SOCKET),
-                if sock_fd.is_some() { ev } else { 0 },
-            ));
+        fds.clear();
+        if let Err(e) = io.poll_stream_set(&mut fds, true, !inflight.is_empty()) {
+            sock.tcp_disconnect(Some(e.to_string()));
+            return;
         }
+        let io_end = fds.len();
         fds.push(crate::poller::PollFd::new(
             crate::poller::socket(&kick_rd),
             crate::poller::POLLIN,
@@ -1251,7 +1249,7 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp2S
         // `startPingTimer`'s 30s handler, evaluated at its real deadline.
         check_ping(&sock);
 
-        if fds[0].revents & crate::poller::POLLIN != 0 {
+        if fds[..io_end].iter().any(|fd| fd.revents & crate::poller::POLLIN != 0) {
             // Drain until WouldBlock — a TLS session holds decrypted
             // backlog past the point the kernel socket empties, so a
             // single read per POLLIN would strand it.

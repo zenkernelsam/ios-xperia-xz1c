@@ -147,6 +147,10 @@ impl Stream for GostStream {
         self.io.poll_events(readable, writable)
     }
 
+    fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+        self.io.poll_stream_set(out, readable, writable)
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.io.poll_socket()
     }

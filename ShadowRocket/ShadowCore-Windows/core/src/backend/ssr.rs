@@ -520,6 +520,14 @@ impl Stream for SsrStream {
             .poll_events(readable, writable || queued)
     }
 
+    fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+        let queued = self.w.lock().map(|w| !w.out.is_empty()).unwrap_or(false);
+        self.io
+            .lock()
+            .expect("ssr transport")
+            .poll_stream_set(out, readable, writable || queued)
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.io.lock().expect("ssr transport").poll_socket()
     }

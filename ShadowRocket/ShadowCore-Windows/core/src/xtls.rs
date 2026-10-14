@@ -647,6 +647,10 @@ impl crate::io_util::Stream for VisionStream {
         self.inner.poll_events(readable, writable)
     }
 
+    fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+        self.inner.poll_stream_set(out, readable, writable)
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.inner.poll_socket()
     }

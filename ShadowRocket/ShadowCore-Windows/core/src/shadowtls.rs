@@ -756,6 +756,11 @@ impl<S: Stream + 'static> Stream for StlsBox<S> {
         s.io.poll_events(readable, writable || !s.wq.is_empty())
     }
 
+    fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+        let s = self.inner.lock().expect("stls session");
+        s.io.poll_stream_set(out, readable, writable || !s.wq.is_empty())
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.inner.lock().expect("stls session").io.poll_socket()
     }

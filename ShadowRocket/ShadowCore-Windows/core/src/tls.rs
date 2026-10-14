@@ -988,6 +988,12 @@ impl Stream for TlsStream {
             .poll_events(readable, writable || s.io.conn.wants_write())
     }
 
+    fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+        let s = self.inner.lock().expect("tls session");
+        s.io.sock
+            .poll_stream_set(out, readable, writable || s.io.conn.wants_write())
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.inner
             .lock()

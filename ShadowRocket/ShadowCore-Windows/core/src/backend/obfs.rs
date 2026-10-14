@@ -355,6 +355,10 @@ impl crate::io_util::Stream for ResponseStrip {
         self.io.poll_events(readable, writable)
     }
 
+    fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+        self.io.poll_stream_set(out, readable, writable)
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.io.poll_socket()
     }
@@ -480,6 +484,11 @@ impl crate::io_util::Stream for HttpWrap {
     fn poll_events(&self, readable: bool, writable: bool) -> i16 {
         self.io
             .poll_events(readable, writable || !self.out.is_empty())
+    }
+
+    fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+        self.io
+            .poll_stream_set(out, readable, writable || !self.out.is_empty())
     }
 
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
@@ -790,6 +799,11 @@ impl crate::io_util::Stream for TlsObfs {
             .poll_events(readable, writable || !self.out.is_empty())
     }
 
+    fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+        self.io
+            .poll_stream_set(out, readable, writable || !self.out.is_empty())
+    }
+
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         self.io.poll_socket()
     }
@@ -918,6 +932,10 @@ impl crate::io_util::Stream for SeedStream {
     }
     fn poll_events(&self, readable: bool, writable: bool) -> i16 {
         self.io.poll_events(readable, writable)
+    }
+
+    fn poll_stream_set(&self, out: &mut Vec<crate::poller::PollFd>, readable: bool, writable: bool) -> io::Result<()> {
+        self.io.poll_stream_set(out, readable, writable)
     }
 
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
