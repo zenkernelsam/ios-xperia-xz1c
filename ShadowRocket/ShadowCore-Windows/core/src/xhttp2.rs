@@ -3166,6 +3166,32 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         drain_data(&mut socket.st.lock().unwrap());
     }
 
+    fn drive_member_sender(
+        writer: &mut SocketWriter,
+        carrier: &mut dyn Stream,
+        socket: &Arc<Xhttp2Socket>,
+    ) -> io::Result<bool> {
+        let mut progress = false;
+        for _ in 0..512 {
+            socket.process_accepted();
+            let serialized = {
+                let mut state = socket.st.lock().unwrap();
+                let before = state.wire_emitted;
+                drain_data(&mut state);
+                state.wire_emitted != before
+            };
+            let written = writer.drive(carrier, socket)?;
+            progress |= serialized || written;
+            if !serialized && !written {
+                return Ok(progress);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "test sender did not quiesce",
+        ))
+    }
+
     #[test]
     fn byte_admission_socket_budget_is_shared_by_live_members() {
         let (first, socket) = send_budget_fixture();
@@ -3198,6 +3224,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut duplicate = stream.dup().unwrap();
         socket.st.lock().unwrap().remote_conn_win = 0;
         fill_member_sender(&mut stream);
+        let charged = socket.st.lock().unwrap().send.charged;
         handle_frame(&socket, h2::HEADERS, h2::FLAG_END_HEADERS, 1, &[0x88]).unwrap();
         handle_frame(&socket, h2::DATA, 0, 1, b"unread").unwrap();
         let mut first = Vec::new();
@@ -3217,6 +3244,12 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         assert_eq!(crate::poller::poll(&mut first, 0).unwrap(), 0);
         trace.lock().unwrap().flush_allowed = true;
         writer.drive(&mut *carrier, &socket).unwrap();
+        // A DATA frame completed, but the first 32 KiB application write
+        // still owns its second frame. Neither quota nor wake may be released.
+        assert_eq!(socket.st.lock().unwrap().send.charged, charged);
+        assert_eq!(crate::poller::poll(&mut first, 0).unwrap(), 0);
+        assert_eq!(crate::poller::poll(&mut second, 0).unwrap(), 0);
+        drive_member_sender(&mut writer, &mut *carrier, &socket).unwrap();
         assert_eq!(stream.read(&mut [0; 6]).unwrap(), 6);
         assert_eq!(crate::poller::poll(&mut first, 100).unwrap(), 1);
         assert_eq!(crate::poller::poll(&mut second, 100).unwrap(), 1);
@@ -3444,7 +3477,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let extra_wake = park_rx.recv_timeout(crate::testscale::dur_ms(50));
         let pending = done_rx.try_recv().is_err();
         grant_member_credit(&socket);
-        let payload = writer.drive(&mut *carrier, &socket);
+        let payload = drive_member_sender(&mut writer, &mut *carrier, &socket);
         let completed = done_rx.recv_timeout(crate::testscale::dur_secs(1));
         stream.kill().unwrap();
         worker.join().unwrap();

@@ -3314,18 +3314,29 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut member = sess.open().unwrap();
         // First: the GET download stream's HEADERS.
         let mut got_get = false;
+        let mut download_path = None;
         let deadline = Instant::now() + crate::testscale::dur_secs(20 as u64);
         while Instant::now() < deadline && !got_get {
             match wait_msg(&rx, Duration::from_secs(4)) {
                 SrvMsg::Headers(_, f) => {
                     if field(&f, ":method") == Some("GET") {
                         got_get = true;
+                        download_path = field(&f, ":path").map(str::to_owned);
                     }
                 }
                 _ => {}
             }
         }
         assert!(got_get, "GET download stream HEADERS not observed");
+        let download_path = download_path.expect("GET path");
+        let expected_post = format!(
+            "{}/0",
+            download_path
+                .split('?')
+                .next()
+                .unwrap()
+                .trim_end_matches('/')
+        );
         // A write → a POST with seq + DATA + FIN.
         member.write_all(b"ping").unwrap();
         let deadline = Instant::now() + crate::testscale::dur_secs(20 as u64);
@@ -3334,7 +3345,11 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             match wait_msg(&rx, Duration::from_secs(4)) {
                 SrvMsg::Headers(_, f) => {
                     if field(&f, ":method") == Some("POST") {
-                        assert!(field(&f, ":path").unwrap().contains('1'));
+                        assert_eq!(
+                            field(&f, ":path").unwrap().split('?').next(),
+                            Some(expected_post.as_str()),
+                            "the first packet uses sequence zero, independent of the random session id"
+                        );
                         got_post = true;
                     }
                 }
