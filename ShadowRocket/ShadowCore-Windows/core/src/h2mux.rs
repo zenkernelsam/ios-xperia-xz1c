@@ -519,6 +519,7 @@ struct Slot {
     write_waits: Vec<WriteWait>,
     /// This stream's send window (peer's SETTINGS + WINDOW_UPDATEs).
     send_win: i64,
+    recv_win: h2::receive::Window,
     /// END_STREAM submitted — writes refuse from here.
     end_sent: bool,
     /// Peer closed the stream (END_STREAM/RST/non-200) — read drains to EOF.
@@ -541,6 +542,7 @@ struct St {
     /// when a pool retired the session while the peer remains connected.
     owner_gone: bool,
     read_budget: ReadBudget,
+    recv_win_conn: h2::receive::Window,
     slots: HashMap<u32, Slot>,
     /// `map` — nghttp2 stream id → member conn id.
     h2map: HashMap<u32, u32>,
@@ -553,8 +555,8 @@ struct St {
     /// Apply a complete transport-read batch before scheduling providers,
     /// matching nghttp2 receive followed by flushEgress in the native driver.
     defer_sends: bool,
-    /// Unparsed inbound bytes.
-    fbuf: Vec<u8>,
+    /// Incremental framing; DATA borrows the transport's existing scratch.
+    inbound: h2::receive::Decoder,
     /// A HEADERS block still waiting on CONTINUATIONs.
     pending_hdr: Option<(u32, Vec<u8>, bool)>,
     hpack: hpack::Decoder,
@@ -658,6 +660,11 @@ fn notify_writers(st: &mut St) {
 fn confirm_writes(st: &mut St, wire_end: u64) {
     debug_assert!(wire_end >= st.egress.confirmed && wire_end <= st.egress.emitted);
     st.egress.confirmed = wire_end;
+    st.recv_win_conn.confirm(wire_end);
+    for slot in st.slots.values_mut() {
+        slot.recv_win.confirm(wire_end);
+    }
+    queue_receive_updates(st);
     if let Some(profile) = &mut st.egress.profile {
         profile.flush_rounds += 1;
     }
@@ -898,16 +905,73 @@ fn close_stream(st: &mut St, h2sid: u32) {
     }
 }
 
-/// One complete inbound frame — `tcpSocket:didReadData:`'s nghttp2 dispatch.
-/// Returns the session's close reason on a fatal parse error.
-fn handle_frame(st: &mut St, typ: u8, flags: u8, sid: u32, payload: &[u8]) -> Result<(), String> {
-    let mut payload = payload;
-    // RFC 7540's PADDED trim applies to DATA and HEADERS alike.
-    if flags & h2::FLAG_PADDED != 0 && !payload.is_empty() && matches!(typ, h2::DATA | h2::HEADERS)
-    {
-        let pad = payload[0] as usize;
-        let end = payload.len().saturating_sub(1 + pad);
-        payload = &payload[1..=end.min(payload.len().saturating_sub(1))];
+fn emit_receive_update(
+    out: &mut Vec<u8>,
+    egress: &mut Egress,
+    window: &mut h2::receive::Window,
+    sid: u32,
+) {
+    if let Some(n) = window.queue_update(egress.emitted + 13) {
+        h2::frame_into(out, h2::WINDOW_UPDATE, 0, sid, &n.to_be_bytes());
+        egress.emitted += 13;
+        if let Some(profile) = &mut egress.profile {
+            profile.control_frames += 1;
+        }
+    }
+}
+
+fn queue_receive_updates(st: &mut St) {
+    if st.dead.is_some() {
+        return;
+    }
+    emit_receive_update(&mut st.out, &mut st.egress, &mut st.recv_win_conn, 0);
+    for slot in st.slots.values_mut() {
+        if !slot.ended {
+            if let Some(sid) = slot.h2sid {
+                emit_receive_update(&mut st.out, &mut st.egress, &mut slot.recv_win, sid);
+            }
+        }
+    }
+}
+
+fn receive_data(
+    st: &mut St,
+    sid: u32,
+    payload: &[u8],
+    flow_bytes: usize,
+    end_stream: bool,
+    frame_end: bool,
+) -> io::Result<()> {
+    if sid == 0 || sid & 1 == 0 || sid >= st.next_h2sid {
+        return Err(h2::receive::fail(1, "DATA on an idle stream"));
+    }
+    st.recv_win_conn.receive(flow_bytes, true)?;
+    let conn = st.h2map.get(&sid).copied();
+    if let Some(conn) = conn {
+        if let Some(slot) = st.slots.get_mut(&conn) {
+            slot.recv_win.receive(flow_bytes, !end_stream)?;
+        }
+        deliver(st, conn, payload).map_err(h2::invalid_data)?;
+        if end_stream && frame_end {
+            close_stream(st, sid);
+        }
+    }
+    emit_receive_update(&mut st.out, &mut st.egress, &mut st.recv_win_conn, 0);
+    if let Some(slot) = conn.and_then(|conn| st.slots.get_mut(&conn)) {
+        if !slot.ended {
+            emit_receive_update(&mut st.out, &mut st.egress, &mut slot.recv_win, sid);
+        }
+    }
+    Ok(())
+}
+
+/// One complete control frame, or a whole DATA frame in state-machine tests.
+fn handle_frame(st: &mut St, typ: u8, flags: u8, sid: u32, payload: &[u8]) -> io::Result<()> {
+    h2::receive::validate_header(typ, flags, sid, payload.len())?;
+    let flow_bytes = payload.len();
+    let mut payload = h2::receive::unpad(typ, flags, payload)?;
+    if st.pending_hdr.is_some() && typ != h2::CONTINUATION {
+        return Err(h2::receive::fail(1, "interrupted header block"));
     }
     match typ {
         h2::SETTINGS => {
@@ -917,7 +981,7 @@ fn handle_frame(st: &mut St, typ: u8, flags: u8, sid: u32, payload: &[u8]) -> Re
                 || payload.len() % 6 != 0
                 || (flags & h2::FLAG_ACK != 0 && !payload.is_empty())
             {
-                return Err("http2 invalid SETTINGS frame".into());
+                return Err(h2::receive::fail(6, "invalid SETTINGS frame"));
             }
             if flags & h2::FLAG_ACK == 0 {
                 for kv in payload.chunks_exact(6) {
@@ -928,7 +992,7 @@ fn handle_frame(st: &mut St, typ: u8, flags: u8, sid: u32, payload: &[u8]) -> Re
                             // RFC 9113 §6.9.2 permits negative windows after
                             // shrinking, but never a window above 2^31-1.
                             if val > i32::MAX as i64 {
-                                return Err("http2 initial window exceeds maximum".into());
+                                return Err(h2::receive::fail(3, "initial window exceeds maximum"));
                             }
                             let delta = val - st.peer_init_win;
                             if st.slots.values().any(|slot| {
@@ -936,7 +1000,7 @@ fn handle_frame(st: &mut St, typ: u8, flags: u8, sid: u32, payload: &[u8]) -> Re
                                     && !slot.ended
                                     && slot.send_win + delta > i32::MAX as i64
                             }) {
-                                return Err("http2 SETTINGS flow-control overflow".into());
+                                return Err(h2::receive::fail(3, "SETTINGS flow-control overflow"));
                             }
                             st.peer_init_win = val;
                             for slot in st.slots.values_mut() {
@@ -947,7 +1011,7 @@ fn handle_frame(st: &mut St, typ: u8, flags: u8, sid: u32, payload: &[u8]) -> Re
                         }
                         5 => {
                             if !(16_384..=0x00ff_ffff).contains(&val) {
-                                return Err("http2 invalid maximum frame size".into());
+                                return Err(h2::receive::fail(1, "invalid maximum frame size"));
                             }
                             st.peer_max_frame = val as u64;
                         }
@@ -970,37 +1034,41 @@ fn handle_frame(st: &mut St, typ: u8, flags: u8, sid: u32, payload: &[u8]) -> Re
             if let Some(profile) = &mut st.egress.profile {
                 profile.window_updates += 1;
             }
-            if payload.len() >= 4 {
-                let inc = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
-                    & 0x7fff_ffff;
-                if sid == 0 {
-                    st.send_win_conn += inc as i64;
-                } else if let Some(&conn) = st.h2map.get(&sid) {
-                    if let Some(slot) = st.slots.get_mut(&conn) {
-                        slot.send_win += inc as i64;
-                    }
+            if sid == 0 {
+                h2::receive::add_send_credit(&mut st.send_win_conn, payload)?;
+            } else if sid & 1 == 0 || sid >= st.next_h2sid {
+                return Err(h2::receive::fail(1, "WINDOW_UPDATE on an idle stream"));
+            } else if let Some(&conn) = st.h2map.get(&sid) {
+                if let Some(slot) = st.slots.get_mut(&conn) {
+                    h2::receive::add_send_credit(&mut slot.send_win, payload)?;
                 }
-                drain_sends(st);
             }
+            drain_sends(st);
         }
         h2::HEADERS | h2::CONTINUATION => {
             let mut block = match (typ, st.pending_hdr.take()) {
-                (h2::HEADERS, _) => (sid, Vec::new(), false),
+                (h2::HEADERS, None) => (sid, Vec::new(), false),
                 (h2::CONTINUATION, Some(p)) if p.0 == sid => p,
-                _ => return Ok(()), // stray continuation — ignore
+                _ => return Err(h2::receive::fail(1, "unexpected CONTINUATION")),
             };
-            if typ == h2::HEADERS && flags & h2::FLAG_PRIORITY != 0 && payload.len() >= 5 {
+            if typ == h2::HEADERS && flags & h2::FLAG_PRIORITY != 0 {
+                if payload.len() < 5 {
+                    return Err(h2::receive::fail(6, "short HEADERS priority"));
+                }
+                if u32::from_be_bytes(payload[..4].try_into().unwrap()) & 0x7fff_ffff == sid {
+                    return Err(h2::receive::fail(1, "self-dependent HEADERS priority"));
+                }
                 payload = &payload[5..];
             }
             block.1.extend_from_slice(payload);
-            if flags & h2::FLAG_END_STREAM != 0 {
+            if typ == h2::HEADERS && flags & h2::FLAG_END_STREAM != 0 {
                 block.2 = true;
             }
             if flags & h2::FLAG_END_HEADERS != 0 {
                 let fields = st
                     .hpack
                     .decode(&block.1)
-                    .map_err(|e| format!("Tear down the connection: {e}"))?;
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                 // `sub_1000FE9A4` — only `:status` matters, and it must be
                 // 200; anything else tears the member down.
                 let ok = fields
@@ -1014,24 +1082,14 @@ fn handle_frame(st: &mut St, typ: u8, flags: u8, sid: u32, payload: &[u8]) -> Re
             }
         }
         h2::DATA => {
-            // Protocol flow-control credit is separate from the mux manager's
-            // increaseConsumed/ackWithConsumed delivery budget. That budget
-            // pauses physical reads when application data has accumulated.
-            // A zero increment is a connection PROTOCOL_ERROR
-            // (RFC 7540 §6.9), so a length-0 DATA emits nothing.
-            let n = payload.len() as u32;
-            if n > 0 {
-                emit(st, h2::WINDOW_UPDATE, 0, 0, &n.to_be_bytes());
-                emit(st, h2::WINDOW_UPDATE, 0, sid, &n.to_be_bytes());
-            }
-            if let Some(&conn) = st.h2map.get(&sid) {
-                if let Err(reason) = deliver(st, conn, payload) {
-                    return Err(reason.to_string());
-                }
-                if flags & h2::FLAG_END_STREAM != 0 {
-                    close_stream(st, sid);
-                }
-            }
+            receive_data(
+                st,
+                sid,
+                payload,
+                flow_bytes,
+                flags & h2::FLAG_END_STREAM != 0,
+                true,
+            )?;
         }
         h2::RST_STREAM => close_stream(st, sid),
         h2::GOAWAY => st.goaway = true,
@@ -1040,24 +1098,25 @@ fn handle_frame(st: &mut St, typ: u8, flags: u8, sid: u32, payload: &[u8]) -> Re
     Ok(())
 }
 
-/// Pull every complete frame out of `fbuf`.
-fn feed(st: &mut St) -> Result<(), String> {
-    loop {
-        if st.fbuf.len() < 9 {
-            return Ok(());
-        }
-        let len = u32::from_be_bytes([0, st.fbuf[0], st.fbuf[1], st.fbuf[2]]) as usize;
-        if st.fbuf.len() < 9 + len {
-            return Ok(());
-        }
-        let typ = st.fbuf[3];
-        let flags = st.fbuf[4];
-        let sid =
-            u32::from_be_bytes([st.fbuf[5], st.fbuf[6], st.fbuf[7], st.fbuf[8]]) & 0x7fff_ffff;
-        let payload: Vec<u8> = st.fbuf[9..9 + len].to_vec();
-        st.fbuf.drain(..9 + len);
-        handle_frame(st, typ, flags, sid, &payload)?;
-    }
+fn feed(st: &mut St, bytes: &[u8]) -> io::Result<()> {
+    let mut inbound = std::mem::take(&mut st.inbound);
+    let result = inbound.feed(bytes, |event| match event {
+        h2::receive::Event::Frame {
+            typ,
+            flags,
+            sid,
+            payload,
+        } => handle_frame(st, typ, flags, sid, payload),
+        h2::receive::Event::Data {
+            sid,
+            payload,
+            flow_bytes,
+            end_stream,
+            frame_end,
+        } => receive_data(st, sid, payload, flow_bytes, end_stream, frame_end),
+    });
+    st.inbound = inbound;
+    result
 }
 
 /// `muxSessionDidDisconnect:error:` — every member ends, the session stops
@@ -1093,12 +1152,11 @@ fn receive_bytes(core: &Core, bytes: &[u8]) -> bool {
     if let Some(profile) = &mut st.egress.profile {
         profile.receive_batches += 1;
     }
-    st.fbuf.extend_from_slice(bytes);
     st.defer_sends = true;
-    let result = feed(&mut st);
+    let result = feed(&mut st, bytes);
     st.defer_sends = false;
     if let Err(reason) = result {
-        die(core, &mut st, &reason, false);
+        die(core, &mut st, &reason.to_string(), false);
         return false;
     }
     drain_sends(&mut st);
@@ -1436,6 +1494,7 @@ impl H2MuxSession {
                 st: Mutex::new(St {
                     owner_gone: false,
                     read_budget: ReadBudget::default(),
+                    recv_win_conn: h2::receive::Window::new(h2::receive::CONNECTION_WINDOW),
                     slots: HashMap::new(),
                     h2map: HashMap::new(),
                     order: VecDeque::new(),
@@ -1447,7 +1506,7 @@ impl H2MuxSession {
                         ..Egress::default()
                     },
                     defer_sends: false,
-                    fbuf: Vec::new(),
+                    inbound: h2::receive::Decoder::default(),
                     pending_hdr: None,
                     hpack: hpack::Decoder::new(),
                     // RFC7540: our receive WINDOW_UPDATE grants the peer
@@ -1534,6 +1593,7 @@ impl H2MuxSession {
                 blocking_writers: Vec::new(),
                 write_waits: Vec::new(),
                 send_win: 65_535,
+                recv_win: h2::receive::Window::new(h2::receive::STREAM_WINDOW),
                 end_sent: false,
                 ended: false,
                 detached: false,
@@ -2186,13 +2246,14 @@ mod tests {
         St {
             owner_gone: false,
             read_budget: ReadBudget::default(),
+            recv_win_conn: h2::receive::Window::new(h2::receive::CONNECTION_WINDOW),
             slots: HashMap::new(),
             h2map: HashMap::new(),
             order: VecDeque::new(),
             out: Vec::new(),
             egress: Egress::default(),
             defer_sends: false,
-            fbuf: Vec::new(),
+            inbound: h2::receive::Decoder::default(),
             pending_hdr: None,
             hpack: hpack::Decoder::new(),
             send_win_conn: 65_535,
@@ -2249,6 +2310,7 @@ mod tests {
                 blocking_writers: Vec::new(),
                 write_waits: Vec::new(),
                 send_win: 65_535,
+                recv_win: h2::receive::Window::new(h2::receive::STREAM_WINDOW),
                 end_sent: false,
                 ended: false,
                 detached: false,
@@ -3961,6 +4023,175 @@ mod tests {
             handle_frame(&mut s, h2::SETTINGS, 0, 0, &peer_setting(5, size)).unwrap();
             assert_eq!(s.peer_max_frame, size as u64);
         }
+    }
+
+    #[test]
+    fn receive_flow_rejects_zero_overflow_and_malformed_window_updates() {
+        for sid in [0, 1] {
+            for body in [
+                vec![],
+                vec![0; 3],
+                vec![0; 4],
+                vec![0; 5],
+                0x7fff_ffffu32.to_be_bytes().to_vec(),
+            ] {
+                let mut state = st(false, false);
+                add_slot(&mut state, 1);
+                member_write_locked(&mut state, 1, b"request").unwrap();
+                let before = (state.send_win_conn, state.slots[&1].send_win);
+                assert!(
+                    handle_frame(&mut state, h2::WINDOW_UPDATE, 0, sid, &body).is_err(),
+                    "sid={sid} body={body:?}"
+                );
+                assert_eq!((state.send_win_conn, state.slots[&1].send_win), before);
+            }
+        }
+    }
+
+    #[test]
+    fn receive_flow_rejects_idle_window_update_and_ignores_closed_stream() {
+        let mut state = st(false, false);
+        add_slot(&mut state, 1);
+        member_write_locked(&mut state, 1, b"request").unwrap();
+        assert!(handle_frame(&mut state, h2::WINDOW_UPDATE, 0, 3, &1u32.to_be_bytes()).is_err());
+        close_stream(&mut state, 1);
+        handle_frame(&mut state, h2::WINDOW_UPDATE, 0, 1, &0u32.to_be_bytes()).unwrap();
+    }
+
+    #[test]
+    fn receive_flow_rejects_bad_padding_without_delivering_payload() {
+        for typ in [h2::DATA, h2::HEADERS] {
+            for payload in [vec![], vec![2, 0]] {
+                let mut state = st(false, false);
+                add_slot(&mut state, 1);
+                member_write_locked(&mut state, 1, b"request").unwrap();
+                assert!(handle_frame(
+                    &mut state,
+                    typ,
+                    h2::FLAG_PADDED | h2::FLAG_END_HEADERS,
+                    1,
+                    &payload
+                )
+                .is_err());
+                assert!(state.slots[&1].q.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn receive_flow_batches_credit_at_the_native_half_window() {
+        let mut state = st(false, false);
+        add_slot(&mut state, 1);
+        member_write_locked(&mut state, 1, b"request").unwrap();
+        let emitted = state.egress.emitted;
+        confirm_writes(&mut state, emitted);
+        state.out.clear();
+        let mut updates = Vec::new();
+        for index in 1..=130 {
+            handle_frame(&mut state, h2::DATA, 0, 1, &[0x5a; 16384]).unwrap();
+            state.slots.get_mut(&1).unwrap().q.clear();
+            state.read_budget.ack(16384);
+            if index < 128 {
+                assert!(state.out.is_empty(), "premature update at frame {index}");
+            }
+            updates.extend(frames(&state.out).into_iter().map(|(typ, _, sid, body)| {
+                assert_eq!(typ, h2::WINDOW_UPDATE);
+                (sid, u32::from_be_bytes(body.try_into().unwrap()))
+            }));
+            state.out.clear();
+            let emitted = state.egress.emitted;
+            confirm_writes(&mut state, emitted);
+        }
+        assert_eq!(updates, [(1, 2097152), (0, 2129920)]);
+    }
+
+    #[test]
+    fn receive_flow_counts_padding_and_terminal_connection_bytes() {
+        let mut state = st(false, false);
+        add_slot(&mut state, 1);
+        member_write_locked(&mut state, 1, b"request").unwrap();
+        state.out.clear();
+        let mut padded = vec![0x5a; 2097152];
+        padded[0] = 255;
+        handle_frame(&mut state, h2::DATA, h2::FLAG_PADDED, 1, &padded).unwrap();
+        assert_eq!(state.slots[&1].q.len(), padded.len() - 256);
+        let updates = frames(&state.out);
+        assert_eq!(
+            updates,
+            [(h2::WINDOW_UPDATE, 0, 1, 2097152u32.to_be_bytes().to_vec())]
+        );
+        handle_frame(
+            &mut state,
+            h2::DATA,
+            h2::FLAG_END_STREAM,
+            1,
+            &vec![0x66; 32767],
+        )
+        .unwrap();
+        assert_eq!(
+            frames(&state.out)[1],
+            (h2::WINDOW_UPDATE, 0, 0, 2129919u32.to_be_bytes().to_vec())
+        );
+        assert!(state.slots[&1].ended);
+    }
+
+    #[test]
+    fn receive_flow_delivers_data_before_the_frame_is_complete() {
+        let (_member, core, _wake) = wake_test_member(false);
+        let wire = h2::frame(h2::DATA, h2::FLAG_END_STREAM, 1, &vec![0x5a; 32768]);
+        assert!(receive_bytes(&core, &wire[..109]));
+        let (received, ended) = {
+            let state = core.st.lock().unwrap();
+            (state.slots[&1].q.len(), state.slots[&1].ended)
+        };
+        assert_eq!(received, 100);
+        assert!(!ended);
+        assert!(receive_bytes(&core, &wire[109..]));
+        let (received, ended) = {
+            let state = core.st.lock().unwrap();
+            (state.slots[&1].q.len(), state.slots[&1].ended)
+        };
+        assert_eq!(received, 32768);
+        assert!(ended);
+    }
+
+    #[test]
+    fn receive_flow_rejects_invalid_control_header_before_buffering_body() {
+        let (_member, core, _wake) = wake_test_member(false);
+        assert!(!receive_bytes(
+            &core,
+            &[0xff, 0xff, 0xff, h2::PING, 0, 0, 0, 0, 0]
+        ));
+    }
+
+    #[test]
+    fn receive_flow_continuation_requires_an_uninterrupted_header_block() {
+        let (_member, core, _wake) = wake_test_member(false);
+        assert!(!receive_bytes(
+            &core,
+            &h2::frame(h2::CONTINUATION, h2::FLAG_END_HEADERS, 1, b"\x88")
+        ));
+        let (_member2, core2, _wake2) = wake_test_member(false);
+        assert!(receive_bytes(&core2, &h2::frame(h2::HEADERS, 0, 1, &[])));
+        assert!(!receive_bytes(&core2, &h2::frame(h2::PING, 0, 0, &[0; 8])));
+    }
+
+    #[test]
+    fn receive_flow_data_batch_needs_no_intermediate_allocations() {
+        let (_member, core, _wake) = wake_test_member(false);
+        let wire = h2::frame(h2::DATA, 0, 1, &[0x5a; 128]).repeat(64);
+        core.st
+            .lock()
+            .unwrap()
+            .slots
+            .get_mut(&1)
+            .unwrap()
+            .q
+            .reserve(8192);
+        let before = crate::alloc_count::count();
+        assert!(receive_bytes(&core, &wire));
+        assert_eq!(crate::alloc_count::count() - before, 0);
+        assert_eq!(core.st.lock().unwrap().slots[&1].q.len(), 8192);
     }
 
     #[test]

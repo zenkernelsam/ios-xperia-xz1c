@@ -1,6 +1,12 @@
 # Devin 交付状态
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
+### H2 receive streaming and credit WIP — f0d85cfb; production pending
+
+- Current receive implementation shares framing between H2 mux and CONNECT/MASQUE. DATA borrows the existing transport scratch; padding counts toward flow credit; fixed frame headers and contiguous CONTINUATION are checked. WINDOW_UPDATE zero/overflow/idle-stream inputs are rejected before credit changes. Native half-window updates replace per-DATA updates; queued receive credit is confirmed only after carrier flush. Existing send admission and application read budget remain.
+- Native corpus addresses 0x100457218/0x10045c8b0/0x10045c9e8/0x10045c2cc and independent nghttp2 1.68.1 reference are indexed in h2-receive-native-contract-v1.json. The local IDA MCP port refused connection; the independent library is not original PacketTunnel runtime evidence.
+- Red2: 0 passed / 18 failed, exit101; first red harness aborted after an assertion held a test mutex and caused destructor panic, preserved and corrected. Initial integration compile found one stale test field (focus1). Current focus2: 124 passed / 0 failed / 7 ignored, exit0/source stable. No production build, screen, throughput or memory evidence yet belongs to this source.
+- All owned jobs are terminal at this checkpoint. Next: finish protocol-error GOAWAY emission and examine independent XHTTP2/DoH receive paths, then broader regression and production/resource comparison. Header resource limits, complete stream state, long-run/loss/256-flow and original runtime parity remain unproven. Overall goal stays WORKING.
 
 ### H2 admission/completion and writer predicates production verified — eefecba4; goal remains WORKING
 

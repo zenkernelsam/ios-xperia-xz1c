@@ -16,6 +16,8 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
+pub(crate) mod receive;
+
 pub(crate) fn invalid_data(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
@@ -104,8 +106,8 @@ pub struct Session {
     io: Box<dyn Stream>,
     /// The CONNECT stream id — always the first client stream (1).
     sid: u32,
-    /// Ingress bytes not yet forming a whole frame.
-    in_buf: Vec<u8>,
+    /// Header/control reassembly; DATA borrows the transport read buffer.
+    inbound: receive::Decoder,
     /// A HEADERS/CONTINUATION block in flight for our stream.
     frag: Vec<u8>,
     frag_end: bool,
@@ -127,6 +129,8 @@ pub struct Session {
     send_win_stream: i64,
     send_win_conn: i64,
     peer_init_win: i64,
+    recv_win_conn: receive::Window,
+    recv_win_stream: receive::Window,
     /// Peer's SETTINGS_MAX_FRAME_SIZE for our DATA writes.
     max_frame: usize,
     end_sent: bool,
@@ -169,7 +173,7 @@ impl Session {
         let mut s = Session {
             io,
             sid: 1,
-            in_buf: Vec::new(),
+            inbound: receive::Decoder::default(),
             frag: Vec::new(),
             frag_end: false,
             status: None,
@@ -185,6 +189,8 @@ impl Session {
             send_win_stream: 65_535,
             send_win_conn: 65_535,
             peer_init_win: 65_535,
+            recv_win_conn: receive::Window::new(receive::CONNECTION_WINDOW),
+            recv_win_stream: receive::Window::new(receive::STREAM_WINDOW),
             max_frame: 16_384,
             end_sent: false,
             end_requested: false,
@@ -326,6 +332,14 @@ impl Session {
             self.out_off = 0;
             // Acceptance by a buffered carrier is not its write completion.
             self.io.flush()?;
+            if !self.io.wants_write() {
+                self.recv_win_conn.confirm(u64::MAX);
+                self.recv_win_stream.confirm(u64::MAX);
+                self.queue_receive_updates();
+                if !self.out.is_empty() {
+                    continue;
+                }
+            }
             if self.pending.is_empty() && !self.end_sent {
                 return Ok(());
             }
@@ -334,7 +348,8 @@ impl Session {
             // bounded read-ahead; a full queue requires application reads.
             const FLUSH_READ_AHEAD: usize = 2 * 1024 * 1024;
             if self.nonblocking.get()
-                || self.data.len() + self.in_buf.len() + self.frag.len() >= FLUSH_READ_AHEAD
+                || self.data.len() + self.inbound.buffered_len() + self.frag.len()
+                    >= FLUSH_READ_AHEAD
             {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
@@ -358,158 +373,162 @@ impl Session {
     /// WINDOW_UPDATE credit) is answered inline; stream bytes land on
     /// `data`.
     pub fn feed(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.in_buf.extend_from_slice(bytes);
-        loop {
-            if self.in_buf.len() < 9 {
-                break;
-            }
-            let len =
-                u32::from_be_bytes([0, self.in_buf[0], self.in_buf[1], self.in_buf[2]]) as usize;
-            if self.in_buf.len() < 9 + len {
-                break;
-            }
-            let typ = self.in_buf[3];
-            let flags = self.in_buf[4];
-            let sid = u32::from_be_bytes([
-                self.in_buf[5],
-                self.in_buf[6],
-                self.in_buf[7],
-                self.in_buf[8],
-            ]) & 0x7fff_ffff;
-            let mut payload = self.in_buf[9..9 + len].to_vec();
-            self.in_buf.drain(..9 + len);
+        let mut inbound = std::mem::take(&mut self.inbound);
+        let result = inbound.feed(bytes, |event| match event {
+            receive::Event::Frame {
+                typ,
+                flags,
+                sid,
+                payload,
+            } => self.handle_frame(typ, flags, sid, payload),
+            receive::Event::Data {
+                sid,
+                payload,
+                flow_bytes,
+                end_stream,
+                frame_end,
+            } => self.receive_data(sid, payload, flow_bytes, end_stream, frame_end),
+        });
+        self.inbound = inbound;
+        result
+    }
 
-            // RFC 7540's shared frame surgery: PADDED trims, PRIORITY skips.
-            if flags & FLAG_PADDED != 0 && !payload.is_empty() && matches!(typ, DATA | HEADERS) {
-                let pad = payload[0] as usize;
-                let end = payload.len().saturating_sub(1 + pad);
-                payload = payload[1..=end.min(payload.len() - 1)].to_vec();
+    fn queue_receive_updates(&mut self) {
+        if let Some(n) = self.recv_win_conn.queue_update(0) {
+            frame_into(&mut self.out, WINDOW_UPDATE, 0, 0, &n.to_be_bytes());
+        }
+        if !self.closed {
+            if let Some(n) = self.recv_win_stream.queue_update(0) {
+                frame_into(&mut self.out, WINDOW_UPDATE, 0, self.sid, &n.to_be_bytes());
             }
-            match typ {
-                SETTINGS => {
-                    if sid != 0
-                        || payload.len() % 6 != 0
-                        || (flags & FLAG_ACK != 0 && !payload.is_empty())
-                    {
-                        return Err(invalid_data("h2: invalid SETTINGS frame"));
+        }
+    }
+
+    fn receive_data(
+        &mut self,
+        sid: u32,
+        payload: &[u8],
+        flow_bytes: usize,
+        end_stream: bool,
+        frame_end: bool,
+    ) -> io::Result<()> {
+        if sid != self.sid {
+            return Err(receive::fail(1, "DATA on an idle stream"));
+        }
+        self.recv_win_conn.receive(flow_bytes, true)?;
+        if !self.closed {
+            self.recv_win_stream.receive(flow_bytes, !end_stream)?;
+            self.data.extend(payload.iter().copied());
+            if end_stream && frame_end {
+                self.closed = true;
+            }
+        }
+        self.queue_receive_updates();
+        Ok(())
+    }
+
+    fn handle_frame(&mut self, typ: u8, flags: u8, sid: u32, payload: &[u8]) -> io::Result<()> {
+        receive::validate_header(typ, flags, sid, payload.len())?;
+        let mut payload = receive::unpad(typ, flags, payload)?;
+        match typ {
+            SETTINGS => {
+                if sid != 0
+                    || payload.len() % 6 != 0
+                    || (flags & FLAG_ACK != 0 && !payload.is_empty())
+                {
+                    return Err(invalid_data("h2: invalid SETTINGS frame"));
+                }
+                if flags & FLAG_ACK == 0 {
+                    // Apply what we can: peer's stream window + frame cap.
+                    for kv in payload.chunks_exact(6) {
+                        let id = u16::from_be_bytes([kv[0], kv[1]]);
+                        let val = u32::from_be_bytes([kv[2], kv[3], kv[4], kv[5]]);
+                        match id {
+                            4 => {
+                                // RFC 7540 §6.9.2: existing stream
+                                // windows shift by the delta.
+                                let delta = val as i64 - self.peer_init_win;
+                                if val > i32::MAX as u32
+                                    || (!self.closed
+                                        && self.send_win_stream + delta > i32::MAX as i64)
+                                {
+                                    return Err(invalid_data("h2: SETTINGS flow-control overflow"));
+                                }
+                                if !self.closed {
+                                    self.send_win_stream += delta;
+                                }
+                                self.peer_init_win = val as i64;
+                            }
+                            5 => {
+                                if !(16_384..=0x00ff_ffff).contains(&val) {
+                                    return Err(invalid_data("h2: invalid maximum frame size"));
+                                }
+                                self.max_frame = val as usize;
+                            }
+                            _ => {}
+                        }
                     }
-                    if flags & FLAG_ACK == 0 {
-                        // Apply what we can: peer's stream window + frame cap.
-                        for kv in payload.chunks_exact(6) {
-                            let id = u16::from_be_bytes([kv[0], kv[1]]);
-                            let val = u32::from_be_bytes([kv[2], kv[3], kv[4], kv[5]]);
-                            match id {
-                                4 => {
-                                    // RFC 7540 §6.9.2: existing stream
-                                    // windows shift by the delta.
-                                    let delta = val as i64 - self.peer_init_win;
-                                    if val > i32::MAX as u32
-                                        || (!self.closed
-                                            && self.send_win_stream + delta > i32::MAX as i64)
-                                    {
-                                        return Err(invalid_data(
-                                            "h2: SETTINGS flow-control overflow",
-                                        ));
-                                    }
-                                    if !self.closed {
-                                        self.send_win_stream += delta;
-                                    }
-                                    self.peer_init_win = val as i64;
-                                }
-                                5 => {
-                                    if !(16_384..=0x00ff_ffff).contains(&val) {
-                                        return Err(invalid_data("h2: invalid maximum frame size"));
-                                    }
-                                    self.max_frame = val as usize;
-                                }
-                                _ => {}
+                    frame_into(&mut self.out, SETTINGS, FLAG_ACK, 0, &[]);
+                    self.drain_pending();
+                }
+            }
+            PING => {
+                if flags & FLAG_ACK == 0 {
+                    frame_into(&mut self.out, PING, FLAG_ACK, 0, payload);
+                }
+            }
+            WINDOW_UPDATE => {
+                if sid == 0 {
+                    receive::add_send_credit(&mut self.send_win_conn, payload)?;
+                } else if sid != self.sid {
+                    return Err(receive::fail(1, "WINDOW_UPDATE on an idle stream"));
+                } else if !self.closed {
+                    receive::add_send_credit(&mut self.send_win_stream, payload)?;
+                }
+                self.drain_pending();
+            }
+            PRIORITY => {}
+            HEADERS | CONTINUATION => {
+                if sid == self.sid {
+                    if typ == HEADERS && flags & FLAG_PRIORITY != 0 {
+                        if payload.len() < 5 {
+                            return Err(receive::fail(6, "short HEADERS priority"));
+                        }
+                        if u32::from_be_bytes(payload[..4].try_into().unwrap()) & 0x7fff_ffff == sid
+                        {
+                            return Err(receive::fail(1, "self-dependent HEADERS priority"));
+                        }
+                        payload = &payload[5..];
+                    }
+                    if typ == HEADERS {
+                        self.frag.clear();
+                        self.frag_end = flags & FLAG_END_STREAM != 0;
+                    }
+                    self.frag.extend_from_slice(payload);
+                    if flags & FLAG_END_HEADERS != 0 {
+                        for (name, value) in self.decoder.decode(&self.frag)? {
+                            if name == ":status" {
+                                self.status = value.parse::<u16>().ok();
                             }
                         }
-                        self.out
-                            .extend_from_slice(&frame(SETTINGS, FLAG_ACK, 0, &[]));
-                        self.drain_pending();
-                    }
-                }
-                PING => {
-                    if flags & FLAG_ACK == 0 {
-                        self.out
-                            .extend_from_slice(&frame(PING, FLAG_ACK, 0, &payload));
-                    }
-                }
-                WINDOW_UPDATE => {
-                    if payload.len() >= 4 {
-                        let inc =
-                            u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
-                                & 0x7fff_ffff;
-                        if sid == 0 {
-                            self.send_win_conn += inc as i64;
-                        } else if sid == self.sid {
-                            self.send_win_stream += inc as i64;
-                        }
-                        self.drain_pending();
-                    }
-                }
-                PRIORITY => {}
-                HEADERS | CONTINUATION => {
-                    if sid == self.sid {
-                        if typ == HEADERS && flags & FLAG_PRIORITY != 0 && payload.len() >= 5 {
-                            payload.drain(..5);
-                        }
-                        self.frag.extend_from_slice(&payload);
-                        if flags & FLAG_END_STREAM != 0 {
-                            self.frag_end = true;
-                        }
-                        if flags & FLAG_END_HEADERS != 0 {
-                            for (name, value) in self.decoder.decode(&self.frag)? {
-                                if name == ":status" {
-                                    self.status = value.parse::<u16>().ok();
-                                }
-                            }
-                            self.frag.clear();
-                            if self.frag_end {
-                                self.closed = true;
-                            }
-                        }
-                    }
-                }
-                DATA => {
-                    if sid == self.sid {
-                        let n = payload.len() as u32;
-                        // Credit every accepted byte back on both windows —
-                        // the `doh` exchange's pattern, matching nghttp2's
-                        // auto-consume.
-                        if n != 0 {
-                            self.out.extend_from_slice(&frame(
-                                WINDOW_UPDATE,
-                                0,
-                                0,
-                                &n.to_be_bytes(),
-                            ));
-                            self.out.extend_from_slice(&frame(
-                                WINDOW_UPDATE,
-                                0,
-                                self.sid,
-                                &n.to_be_bytes(),
-                            ));
-                        }
-                        self.data.extend(payload.iter().copied());
-                        if flags & FLAG_END_STREAM != 0 {
+                        self.frag.clear();
+                        if self.frag_end {
                             self.closed = true;
                         }
                     }
                 }
-                RST_STREAM if sid == self.sid => {
-                    self.rst_error = payload
-                        .get(..4)
-                        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
-                    self.closed = true;
-                }
-                GOAWAY => self.goaway = true,
-                PUSH_PROMISE => {
-                    return Err(invalid_data("h2: unexpected PUSH_PROMISE"));
-                }
-                _ => {}
             }
+            RST_STREAM if sid == self.sid => {
+                self.rst_error = payload
+                    .get(..4)
+                    .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+                self.closed = true;
+            }
+            GOAWAY => self.goaway = true,
+            PUSH_PROMISE => {
+                return Err(invalid_data("h2: unexpected PUSH_PROMISE"));
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -660,6 +679,179 @@ mod session_tests {
             s.flushes = 0;
         }
         (session, state)
+    }
+
+    fn receive_updates(wire: &[u8]) -> Vec<(u32, u32)> {
+        let mut input = std::io::Cursor::new(wire);
+        let mut updates = Vec::new();
+        while input.position() < wire.len() as u64 {
+            let (typ, _, sid, body) = read_frame(&mut input).unwrap();
+            assert_eq!(typ, WINDOW_UPDATE);
+            updates.push((sid, u32::from_be_bytes(body.try_into().unwrap())));
+        }
+        updates
+    }
+
+    #[test]
+    fn receive_flow_rejects_zero_overflow_and_malformed_window_updates() {
+        for sid in [0, 1] {
+            for body in [
+                vec![],
+                vec![0; 3],
+                vec![0; 4],
+                vec![0; 5],
+                0x7fff_ffffu32.to_be_bytes().to_vec(),
+            ] {
+                let (mut session, _) = buffered_session();
+                let before = (session.send_win_conn, session.send_win_stream);
+                assert!(
+                    session.feed(&frame(WINDOW_UPDATE, 0, sid, &body)).is_err(),
+                    "sid={sid} body={body:?}"
+                );
+                assert_eq!((session.send_win_conn, session.send_win_stream), before);
+            }
+        }
+    }
+
+    #[test]
+    fn receive_flow_rejects_idle_window_update_and_ignores_closed_stream() {
+        let (mut session, _) = buffered_session();
+        assert!(session
+            .feed(&frame(WINDOW_UPDATE, 0, 3, &1u32.to_be_bytes()))
+            .is_err());
+        let (mut session, _) = buffered_session();
+        session.feed(&frame(DATA, FLAG_END_STREAM, 1, &[])).unwrap();
+        let before = session.send_win_stream;
+        session
+            .feed(&frame(WINDOW_UPDATE, 0, 1, &0u32.to_be_bytes()))
+            .unwrap();
+        assert_eq!(session.send_win_stream, before);
+    }
+
+    #[test]
+    fn receive_flow_rejects_bad_padding_without_delivering_payload() {
+        for typ in [DATA, HEADERS] {
+            for payload in [vec![], vec![2, 0]] {
+                let (mut session, _) = buffered_session();
+                assert!(session
+                    .feed(&frame(typ, FLAG_PADDED | FLAG_END_HEADERS, 1, &payload))
+                    .is_err());
+                assert!(session.data.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn receive_flow_batches_credit_at_the_native_half_window() {
+        let (mut session, carrier) = buffered_session();
+        let packet = frame(DATA, 0, 1, &vec![0x5a; 16384]);
+        for index in 1..=130 {
+            session.feed(&packet).unwrap();
+            session.data.clear();
+            if index < 128 {
+                assert!(session.out.is_empty(), "premature update at frame {index}");
+            }
+            session.flush().unwrap();
+        }
+        assert_eq!(
+            receive_updates(&carrier.lock().unwrap().wire()),
+            [(1, 2097152), (0, 2129920)]
+        );
+    }
+
+    #[test]
+    fn receive_flow_counts_padding_and_terminal_connection_bytes() {
+        let (mut session, _) = buffered_session();
+        let mut padded = vec![0x5a; 2097152];
+        padded[0] = 255;
+        session.feed(&frame(DATA, FLAG_PADDED, 1, &padded)).unwrap();
+        assert_eq!(session.data.len(), padded.len() - 256);
+        assert_eq!(receive_updates(&session.out), [(1, 2097152)]);
+        session
+            .feed(&frame(DATA, FLAG_END_STREAM, 1, &vec![0x66; 32767]))
+            .unwrap();
+        assert_eq!(receive_updates(&session.out), [(1, 2097152), (0, 2129919)]);
+        assert!(session.closed);
+    }
+
+    #[test]
+    fn receive_flow_delivers_data_before_the_frame_is_complete() {
+        let (mut session, _) = buffered_session();
+        let wire = frame(DATA, FLAG_END_STREAM, 1, &vec![0x5a; 32768]);
+        session.feed(&wire[..109]).unwrap();
+        assert_eq!(session.data.len(), 100);
+        assert!(!session.closed);
+        session.feed(&wire[109..]).unwrap();
+        assert_eq!(session.data.len(), 32768);
+        assert!(session.closed);
+    }
+
+    #[test]
+    fn receive_flow_rejects_invalid_control_header_before_buffering_body() {
+        let (mut session, _) = buffered_session();
+        assert!(session
+            .feed(&[0xff, 0xff, 0xff, PING, 0, 0, 0, 0, 0])
+            .is_err());
+    }
+
+    #[test]
+    fn receive_flow_continuation_requires_an_uninterrupted_header_block() {
+        let (mut session, _) = buffered_session();
+        assert!(session
+            .feed(&frame(CONTINUATION, FLAG_END_HEADERS, 1, b"\x88"))
+            .is_err());
+        let (mut session, _) = buffered_session();
+        session.feed(&frame(HEADERS, 0, 1, &[])).unwrap();
+        assert!(session.feed(&frame(PING, 0, 0, &[0; 8])).is_err());
+    }
+
+    #[test]
+    fn receive_flow_data_batch_needs_no_intermediate_allocations() {
+        let (mut session, _) = buffered_session();
+        let wire = frame(DATA, 0, 1, &[0x5a; 128]).repeat(64);
+        session.data.reserve(8192);
+        let before = crate::alloc_count::count();
+        session.feed(&wire).unwrap();
+        assert_eq!(crate::alloc_count::count() - before, 0);
+        assert_eq!(session.data.len(), 8192);
+    }
+
+    #[test]
+    fn receive_flow_unflushed_credit_cannot_expand_the_peer_window() {
+        let (mut session, carrier) = buffered_session();
+        carrier.lock().unwrap().flush_allowed = false;
+        let packet = frame(DATA, 0, 1, &vec![0x5a; 2 * 1024 * 1024]);
+        session.feed(&packet).unwrap();
+        assert_eq!(
+            session.flush().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        session.feed(&packet).unwrap();
+        assert!(session.feed(&frame(DATA, 0, 1, b"x")).is_err());
+        assert_eq!(session.data.len(), 4 * 1024 * 1024);
+
+        let (mut session, _) = buffered_session();
+        session.feed(&packet).unwrap();
+        session.flush().unwrap();
+        session.feed(&packet).unwrap();
+        session.feed(&frame(DATA, 0, 1, b"x")).unwrap();
+        assert_eq!(session.data.len(), 4 * 1024 * 1024 + 1);
+    }
+
+    #[test]
+    fn receive_flow_continuation_end_stream_flag_is_ignored() {
+        let (mut session, _) = buffered_session();
+        session.feed(&frame(HEADERS, 0, 1, &[])).unwrap();
+        session
+            .feed(&frame(
+                CONTINUATION,
+                FLAG_END_HEADERS | FLAG_END_STREAM,
+                1,
+                b"\x88",
+            ))
+            .unwrap();
+        assert!(!session.closed);
+        assert_eq!(session.status(), Some(200));
     }
 
     #[test]
@@ -942,7 +1134,7 @@ mod session_tests {
             session.flush().unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
-        let retained = session.data.len() + session.in_buf.len() + session.frag.len();
+        let retained = session.data.len() + session.inbound.buffered_len() + session.frag.len();
         assert!((2 * 1024 * 1024..=2 * 1024 * 1024 + 16 * 1024).contains(&retained));
         assert!(!state.lock().unwrap().incoming.is_empty());
         let mut prefix = [0u8; 32];
