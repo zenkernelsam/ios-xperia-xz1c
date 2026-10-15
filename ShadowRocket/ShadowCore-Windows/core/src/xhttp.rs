@@ -51,11 +51,11 @@ use std::time::{Duration, Instant};
 const USER_AGENT: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7_0 like Mac OS X) \
      AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.7 Mobile/15E148 Safari/604.1";
 
-/// `-[DLWMuxSession isFull]` — `reuseTimes > maxReuseTimes || total > 7`;
-/// `maxReuseTimes` samples `arc4random_uniform(16) + 16` like h2mux's.
-fn max_reuse_times() -> u64 {
-    16 + (getrandom::u32().unwrap_or(0) % 16) as u64
-}
+/// XHTTP directly inherits `DLWMuxSession`'s unlimited reuse default:
+/// the first u64 at 0x10055f460 is UINT64_MAX (init 0x1000bb694).
+/// XHTTP init 0x10005bd88 does not apply the ordinary HTTP class's
+/// `arc4random_uniform(16) + 16` override.
+const MAX_REUSE_TIMES: u64 = u64::MAX;
 
 /// `-[DLWChainSocket connectToAddress:server:withTimeout:error:]` —
 /// `withTimeout:5.0` in `start`.
@@ -1288,8 +1288,8 @@ fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 // ---------------------------------------------------------------------------
-// `DLWXHTTPSession` — the poolable mux session. `total` = live member
-// sockets; `isFull` = reuse > sampled max or > 7 members (0x1000bbb40).
+// `DLWXHTTPSession` — the poolable mux session. `total` counts transports
+// for H2/H3 and members for H1; `isFull` retains the native >7 gate.
 // ---------------------------------------------------------------------------
 
 pub(crate) struct XhttpSession {
@@ -1373,7 +1373,7 @@ impl XhttpSession {
                 // `idleSince` stays 0 until the first emptied session.
                 idle_since: None,
                 reuse_times: 0,
-                max_reuse: max_reuse_times(),
+                max_reuse: MAX_REUSE_TIMES,
             }),
         }))
     }

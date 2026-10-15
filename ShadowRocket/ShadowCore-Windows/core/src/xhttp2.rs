@@ -2966,6 +2966,62 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     }
 
     #[test]
+    fn pool_reuse_xhttp_keeps_one_transport_across_many_members() {
+        let mut server = srv();
+        server.mode = "stream-one".into();
+        let session = XhttpSession::connect(&server).unwrap();
+        let socket = sock(&session);
+        socket.h2ready.store(true, Ordering::SeqCst);
+        socket.handshaked.store(true, Ordering::SeqCst);
+        session
+            .st
+            .lock()
+            .unwrap()
+            .h2
+            .as_mut()
+            .unwrap()
+            .sockets
+            .push_back(Arc::clone(&socket));
+        let mut pool = vec![Arc::clone(&session)];
+        let mut opened = 0;
+        let mut failure = None;
+        for _ in 0..64 {
+            let Some(picked) = crate::backend::vmess::mux_pick(&mut pool, Duration::from_secs(10))
+            else {
+                break;
+            };
+            match picked.open() {
+                Ok(member) => {
+                    opened += 1;
+                    drop(member);
+                }
+                Err(error) => {
+                    failure = Some(error.to_string());
+                    break;
+                }
+            }
+        }
+        let transports = session
+            .st
+            .lock()
+            .unwrap()
+            .h2
+            .as_ref()
+            .unwrap()
+            .sockets
+            .len();
+        let members = session.stream_count();
+        session.kill("reuse fixture cleanup");
+        assert!(failure.is_none(), "{failure:?}");
+        assert_eq!(
+            opened, 64,
+            "XHTTP inherits the unlimited base-session reuse default"
+        );
+        assert_eq!(transports, 1);
+        assert_eq!(members, 0);
+    }
+
+    #[test]
     fn byte_admission_counts_header_payload_without_padding_obfuscation() {
         for placement in ["header", "cookie"] {
             for obfuscation in [false, true] {
