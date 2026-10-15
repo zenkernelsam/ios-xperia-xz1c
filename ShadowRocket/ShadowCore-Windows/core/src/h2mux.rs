@@ -570,6 +570,7 @@ struct St {
     next_h2sid: u32,
     goaway: bool,
     dead: Option<String>,
+    protocol_error: Option<u32>,
     idle_since: Option<Instant>,
     /// `reuseTimes` — conns whose first write submitted a stream here.
     reuse_times: u64,
@@ -1068,7 +1069,7 @@ fn handle_frame(st: &mut St, typ: u8, flags: u8, sid: u32, payload: &[u8]) -> io
                 let fields = st
                     .hpack
                     .decode(&block.1)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    .map_err(|_| h2::receive::fail(9, "invalid HPACK block"))?;
                 // `sub_1000FE9A4` — only `:status` matters, and it must be
                 // 200; anything else tears the member down.
                 let ok = fields
@@ -1156,6 +1157,7 @@ fn receive_bytes(core: &Core, bytes: &[u8]) -> bool {
     let result = feed(&mut st, bytes);
     st.defer_sends = false;
     if let Err(reason) = result {
+        st.protocol_error = Some(h2::receive::error_code(&reason));
         die(core, &mut st, &reason.to_string(), false);
         return false;
     }
@@ -1302,6 +1304,8 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: UdpSocket, core: Arc<Core>) {
         if reads_enabled {
             let batch = read_available(&mut *io, &mut tmp);
             if batch.bytes != 0 && !receive_bytes(&core, &tmp[..batch.bytes]) {
+                let code = core.st.lock().unwrap().protocol_error.unwrap_or(1);
+                let _ = h2::receive::send_goaway(&mut *io, &writer.inflight[writer.off..], code);
                 return;
             }
             if let Some(error) = batch.error {
@@ -1314,7 +1318,18 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: UdpSocket, core: Arc<Core>) {
                 return;
             }
             if batch.eof {
-                die(&core, &mut core.st.lock().unwrap(), "h2 session EOF", true);
+                let mut st = core.st.lock().unwrap();
+                let partial = st.inbound.is_partial();
+                die(
+                    &core,
+                    &mut st,
+                    if partial {
+                        "h2 session truncated inbound frame"
+                    } else {
+                        "h2 session EOF"
+                    },
+                    !partial,
+                );
                 return;
             }
             if batch.bytes != 0 {
@@ -1518,6 +1533,7 @@ impl H2MuxSession {
                     next_h2sid: 1,
                     goaway: false,
                     dead: None,
+                    protocol_error: None,
                     // `idleSince` stays 0 until the first emptied session —
                     // `shouldCleanupAfterIdleTimeout:` requires it > 0.
                     idle_since: None,
@@ -2263,6 +2279,7 @@ mod tests {
             next_h2sid: 1,
             goaway: false,
             dead: None,
+            protocol_error: None,
             idle_since: None,
             reuse_times: 0,
             max_reuse: 16,
@@ -4192,6 +4209,73 @@ mod tests {
         assert!(receive_bytes(&core, &wire));
         assert_eq!(crate::alloc_count::count() - before, 0);
         assert_eq!(core.st.lock().unwrap().slots[&1].q.len(), 8192);
+    }
+
+    #[test]
+    fn receive_flow_pump_sends_goaway_and_delivers_a_valid_prefix_before_error() {
+        let (mut member, core, _wake) = wake_test_member(false);
+        member.set_nonblocking(false).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_nonblocking(true).unwrap();
+        let io = TcpStreamBox::new(client);
+        io.set_nonblocking(true).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(crate::testscale::dur_secs(2)))
+            .unwrap();
+        let (kick_rd, _kick_wr) = crate::mux_cool::wake_pair().unwrap();
+        let pump_core = Arc::clone(&core);
+        let task = std::thread::spawn(move || pump(Box::new(io), kick_rd, pump_core));
+        let mut wire = h2::frame(h2::DATA, 0, 1, b"prefix");
+        wire.extend(h2::frame(
+            h2::WINDOW_UPDATE,
+            0,
+            1,
+            &0x7fff_ffffu32.to_be_bytes(),
+        ));
+        peer.write_all(&wire).unwrap();
+        let response = h2::read_frame(&mut peer).unwrap();
+        let mut body = [0; 6];
+        let prefix = member.read_exact(&mut body);
+        let error = member.read(&mut [0; 1]);
+        task.join().unwrap();
+        assert_eq!(
+            response,
+            (
+                h2::GOAWAY,
+                0,
+                0,
+                [0u32.to_be_bytes(), 3u32.to_be_bytes()].concat()
+            )
+        );
+        prefix.unwrap();
+        assert_eq!(&body, b"prefix");
+        assert!(error.is_err());
+    }
+
+    #[test]
+    fn receive_flow_pump_reports_truncated_data_after_delivering_received_bytes() {
+        let (mut member, core, _wake) = wake_test_member(false);
+        member.set_nonblocking(false).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_nonblocking(true).unwrap();
+        let io = TcpStreamBox::new(client);
+        io.set_nonblocking(true).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let (kick_rd, _kick_wr) = crate::mux_cool::wake_pair().unwrap();
+        let pump_core = Arc::clone(&core);
+        let task = std::thread::spawn(move || pump(Box::new(io), kick_rd, pump_core));
+        let wire = h2::frame(h2::DATA, h2::FLAG_END_STREAM, 1, b"unfinished");
+        peer.write_all(&wire[..12]).unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut body = [0; 3];
+        let prefix = member.read_exact(&mut body);
+        let error = member.read(&mut [0; 1]);
+        task.join().unwrap();
+        prefix.unwrap();
+        assert_eq!(&body, b"unf");
+        assert!(error.is_err());
     }
 
     #[test]

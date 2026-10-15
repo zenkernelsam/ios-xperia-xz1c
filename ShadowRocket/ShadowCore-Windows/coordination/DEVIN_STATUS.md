@@ -1,6 +1,12 @@
 # Devin 交付状态
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
+### Shared H2 receive WIP — a140347e; 660 checks, production next
+
+- H2 mux/CONNECT/MASQUE/XHTTP2/DoH now share streaming DATA framing, native half-window credit including padding, invalid-window checks and contiguous header validation. XHTTP2 merges stream maps and preserves partial output in place; DoH keeps empty SETTINGS/GET-POST policy with 16KiB framing and 65535-byte DNS bounds. Protocol error/GOAWAY, prefix-before-error and truncated EOF cases are covered. No added production mutex/thread.
+- Source a140347e; h2-receive-validation-v3.json: 660 passed across29 runs, all exit0/source stable. Includes84 h2mux,40 shared h2,12 doh,27 xhttp2,8MiB XHTTP2 upload/echo,existing independent sing-box regressions. Earlier red2 is0/18/exit101; preserve initial test-destructor panic, stale test-field compilation failure and corrected nonblocking loopback fixture failures.
+- Native corpus + independent nghttp2 default reference are in docs/H2_RECEIVE_FLOW_2026-10-15.md. Online IDA refused connection. The independent Git nghttp2 library is not original PacketTunnel runtime evidence.
+- All owned jobs are terminal at checkpoint. NEXT release-h2-receive-v1, independent large-DATA prefix/reader-hold memory/SHA/EOF probe, H2/gRPC throughput pairs and same-binary22-config screen. No production evidence yet belongs to a140347e; do not reuse the prior eefecba4 measurements as current. Full state/header and XHTTP2 application-backlog bounds,all modes/long-run/loss/256-flow/original runtime parity remain unverified. Goal WORKING.
 ### H2 receive streaming and credit WIP — f0d85cfb; production pending
 
 - Current receive implementation shares framing between H2 mux and CONNECT/MASQUE. DATA borrows the existing transport scratch; padding counts toward flow credit; fixed frame headers and contiguous CONTINUATION are checked. WINDOW_UPDATE zero/overflow/idle-stream inputs are rejected before credit changes. Native half-window updates replace per-DATA updates; queued receive credit is confirmed only after carrier flush. Existing send admission and application read budget remain.

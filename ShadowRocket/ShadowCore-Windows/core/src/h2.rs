@@ -116,6 +116,7 @@ pub struct Session {
     /// END_STREAM or RST_STREAM seen on our stream — reads drain then EOF.
     closed: bool,
     rst_error: Option<u32>,
+    recv_error: Option<(io::ErrorKind, String)>,
     goaway: bool,
     decoder: hpack::Decoder,
     /// Inbound DATA payload bytes ready for the reader.
@@ -179,6 +180,7 @@ impl Session {
             status: None,
             closed: false,
             rst_error: None,
+            recv_error: None,
             goaway: false,
             decoder: hpack::Decoder::new(),
             data: VecDeque::new(),
@@ -355,7 +357,7 @@ impl Session {
             }
             let mut input = [0u8; 16 * 1024];
             match self.io.read(&mut input) {
-                Ok(0) => self.closed = true,
+                Ok(0) => self.receive_eof(),
                 Ok(n) => self.feed(&input[..n])?,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
@@ -390,7 +392,29 @@ impl Session {
             } => self.receive_data(sid, payload, flow_bytes, end_stream, frame_end),
         });
         self.inbound = inbound;
+        if let Err(error) = &result {
+            let code = receive::error_code(error);
+            let _ = receive::send_goaway(&mut *self.io, &self.out[self.out_off..], code);
+            self.recv_error = Some((error.kind(), error.to_string()));
+            self.closed = true;
+            self.goaway = true;
+            self.pending.clear();
+            self.pending_off = 0;
+            self.end_sent = false;
+            self.out.clear();
+            self.out_off = 0;
+        }
         result
+    }
+
+    fn receive_eof(&mut self) {
+        if self.inbound.is_partial() {
+            self.recv_error = Some((
+                io::ErrorKind::UnexpectedEof,
+                "h2: truncated inbound frame or header block".into(),
+            ));
+        }
+        self.closed = true;
     }
 
     fn queue_receive_updates(&mut self) {
@@ -506,7 +530,11 @@ impl Session {
                     }
                     self.frag.extend_from_slice(payload);
                     if flags & FLAG_END_HEADERS != 0 {
-                        for (name, value) in self.decoder.decode(&self.frag)? {
+                        for (name, value) in self
+                            .decoder
+                            .decode(&self.frag)
+                            .map_err(|_| receive::fail(9, "invalid HPACK block"))?
+                        {
                             if name == ":status" {
                                 self.status = value.parse::<u16>().ok();
                             }
@@ -557,6 +585,9 @@ impl Session {
                 return Ok(n);
             }
             if self.closed || self.goaway {
+                if let Some((kind, reason)) = &self.recv_error {
+                    return Err(io::Error::new(*kind, reason.clone()));
+                }
                 if let Some(code) = self.rst_error.take() {
                     return Err(invalid_data(&format!("h2: stream reset (error {code})")));
                 }
@@ -572,11 +603,15 @@ impl Session {
             let mut tmp = [0u8; 16384];
             match self.io.read(&mut tmp) {
                 Ok(0) => {
-                    self.closed = true;
+                    self.receive_eof();
                 }
                 Ok(n) => {
                     self.last_ping = Instant::now();
-                    self.feed(&tmp[..n])?;
+                    if let Err(error) = self.feed(&tmp[..n]) {
+                        if self.data.is_empty() {
+                            return Err(error);
+                        }
+                    }
                 }
                 Err(e) => return Err(e),
             }
@@ -852,6 +887,66 @@ mod session_tests {
             .unwrap();
         assert!(!session.closed);
         assert_eq!(session.status(), Some(200));
+    }
+
+    #[test]
+    fn receive_flow_protocol_error_sends_goaway_after_preserving_valid_prefix() {
+        let (mut session, carrier) = buffered_session();
+        let mut input = frame(DATA, 0, 1, b"valid prefix");
+        input.extend_from_slice(&[0xff, 0xff, 0xff, PING, 0, 0, 0, 0, 0]);
+        carrier.lock().unwrap().incoming.extend(input);
+        let mut output = [0u8; 32];
+        assert_eq!(session.read(&mut output).unwrap(), 12);
+        assert_eq!(&output[..12], b"valid prefix");
+        assert_eq!(
+            session.read(&mut output).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let wire = carrier.lock().unwrap().delivered.clone();
+        let (typ, _, sid, payload) = read_frame(&mut std::io::Cursor::new(wire)).unwrap();
+        assert_eq!((typ, sid), (GOAWAY, 0));
+        assert_eq!(payload, [0u32.to_be_bytes(), 6u32.to_be_bytes()].concat());
+        assert!(session.write(b"after error").is_err());
+    }
+
+    #[test]
+    fn receive_flow_goaway_reports_protocol_flow_size_and_compression_errors() {
+        let cases = [
+            (frame(WINDOW_UPDATE, 0, 0, &[0; 4]), 1),
+            (frame(WINDOW_UPDATE, 0, 1, &0x7fff_ffffu32.to_be_bytes()), 3),
+            (frame(PING, 0, 0, &[0; 7]), 6),
+            (frame(HEADERS, FLAG_END_HEADERS, 1, &[0x80]), 9),
+        ];
+        for (bad, code) in cases {
+            let (mut session, carrier) = buffered_session();
+            assert!(session.feed(&bad).is_err());
+            let wire = carrier.lock().unwrap().delivered.clone();
+            let (typ, _, _, payload) = read_frame(&mut std::io::Cursor::new(wire)).unwrap();
+            assert_eq!(typ, GOAWAY);
+            assert_eq!(u32::from_be_bytes(payload[4..8].try_into().unwrap()), code);
+        }
+    }
+
+    #[test]
+    fn receive_flow_eof_in_data_or_headers_is_not_clean_end_of_stream() {
+        let (mut session, _) = buffered_session();
+        let wire = frame(DATA, FLAG_END_STREAM, 1, b"unfinished");
+        session.feed(&wire[..12]).unwrap();
+        session.receive_eof();
+        let mut output = [0; 32];
+        assert_eq!(session.read(&mut output).unwrap(), 3);
+        assert_eq!(&output[..3], b"unf");
+        assert_eq!(
+            session.read(&mut output).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        let (mut session, _) = buffered_session();
+        session.feed(&frame(HEADERS, 0, 1, b"\x88")).unwrap();
+        session.receive_eof();
+        assert_eq!(
+            session.read(&mut output).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
     }
 
     #[test]

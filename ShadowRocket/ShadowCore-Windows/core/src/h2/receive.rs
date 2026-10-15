@@ -26,6 +26,84 @@ pub(crate) fn fail(code: u32, reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, Failure { code, reason })
 }
 
+pub(crate) fn error_code(error: &io::Error) -> u32 {
+    error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<Failure>())
+        .map_or(1, |e| e.code)
+}
+
+/// Complete an already-started output frame before GOAWAY. Error shutdown
+/// must not block indefinitely on a failed carrier: this is a bounded,
+/// nonblocking, best-effort flush, using the existing descriptor set API.
+pub(crate) fn send_goaway(io: &mut dyn Stream, tail: &[u8], code: u32) -> io::Result<()> {
+    io.set_nonblocking(true)?;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut goaway = [0u8; 17];
+    goaway[2] = 8;
+    goaway[3] = GOAWAY;
+    // Push is disabled: no peer-initiated stream has been processed.
+    goaway[13..].copy_from_slice(&code.to_be_bytes());
+    let parts = [tail, &goaway];
+    let (mut part, mut offset) = (0, 0);
+    let mut fds = Vec::new();
+    loop {
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        while part < parts.len() && offset == parts[part].len() {
+            part += 1;
+            offset = 0;
+        }
+        let result = if part < parts.len() {
+            match io.write(&parts[part][offset..]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    offset += n;
+                    continue;
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            match io.flush() {
+                Ok(()) if !io.wants_write() => return Ok(()),
+                Ok(()) => Err(io::ErrorKind::WouldBlock.into()),
+                Err(e) => Err(e),
+            }
+        };
+        match result {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if part < parts.len() {
+                    let pending = io.wants_write();
+                    match io.flush() {
+                        Ok(()) if pending && !io.wants_write() => continue,
+                        Ok(()) => {}
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+            Ok(()) => unreachable!(),
+        }
+        fds.clear();
+        io.poll_stream_set(&mut fds, false, true)?;
+        if fds.is_empty() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let millis = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(1000) as i32;
+        crate::poller::poll(&mut fds, millis.max(1))?;
+    }
+}
+
 pub(crate) fn validate_header(typ: u8, flags: u8, sid: u32, len: usize) -> io::Result<()> {
     if matches!(typ, DATA | HEADERS | PRIORITY | RST_STREAM | CONTINUATION) && sid == 0 {
         return Err(fail(1, "stream frame on stream zero"));
@@ -168,14 +246,41 @@ pub(crate) struct Decoder {
     padding: usize,
     control: Vec<u8>,
     continuation: Option<u32>,
+    continuations: u8,
+    failed: bool,
+    max_frame: Option<usize>,
 }
 
 impl Decoder {
+    pub fn with_max_frame(max_frame: usize) -> Self {
+        Self {
+            max_frame: Some(max_frame),
+            ..Self::default()
+        }
+    }
+
+    pub fn is_partial(&self) -> bool {
+        self.header_len != 0 || self.current.is_some() || self.continuation.is_some()
+    }
+
     pub fn buffered_len(&self) -> usize {
         self.header_len + self.control.len()
     }
 
     pub fn feed(
+        &mut self,
+        bytes: &[u8],
+        event: impl FnMut(Event<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.failed {
+            return Err(fail(1, "input after a fatal connection error"));
+        }
+        let result = self.feed_inner(bytes, event);
+        self.failed |= result.is_err();
+        result
+    }
+
+    fn feed_inner(
         &mut self,
         mut bytes: &[u8],
         mut event: impl FnMut(Event<'_>) -> io::Result<()>,
@@ -196,6 +301,9 @@ impl Decoder {
                     len: u32::from_be_bytes([0, self.header[0], self.header[1], self.header[2]])
                         as usize,
                 };
+                if h.len > self.max_frame.unwrap_or(0x00ff_ffff) {
+                    return Err(fail(6, "frame exceeds the advertised maximum"));
+                }
                 validate_header(h.typ, h.flags, h.sid, h.len)?;
                 match (self.continuation, h.typ) {
                     (Some(sid), CONTINUATION) if sid == h.sid => {}
@@ -205,6 +313,16 @@ impl Decoder {
                     _ => {}
                 }
                 if matches!(h.typ, HEADERS | CONTINUATION) {
+                    if h.typ == HEADERS {
+                        self.continuations = 0;
+                    } else {
+                        self.continuations += 1;
+                        // nghttp2_option_set_max_continuations defaults to 8;
+                        // the native clients use session_client_new defaults.
+                        if self.continuations > 8 {
+                            return Err(fail(1, "too many CONTINUATION frames"));
+                        }
+                    }
                     self.continuation = if h.flags & FLAG_END_HEADERS == 0 {
                         Some(h.sid)
                     } else {
@@ -437,5 +555,98 @@ mod tests {
         assert_eq!(window, i32::MAX as i64);
         assert!(add_send_credit(&mut window, &1u32.to_be_bytes()).is_err());
         assert_eq!(window, i32::MAX as i64);
+    }
+
+    #[test]
+    fn receive_flow_continuation_limit_matches_the_native_client_default() {
+        for count in [8, 9] {
+            let mut decoder = Decoder::default();
+            let mut wire = frame(HEADERS, FLAG_END_STREAM, 1, &[]);
+            for index in 0..count {
+                wire.extend(frame(
+                    CONTINUATION,
+                    if index + 1 == count {
+                        FLAG_END_HEADERS
+                    } else {
+                        0
+                    },
+                    1,
+                    &[],
+                ));
+            }
+            let result = decoder.feed(&wire, |_| Ok(()));
+            assert_eq!(result.is_ok(), count == 8);
+        }
+    }
+
+    #[test]
+    fn receive_flow_cannot_resume_a_decoder_after_a_fatal_error() {
+        let mut decoder = Decoder::default();
+        assert!(decoder
+            .feed(&frame(PING, 0, 0, &[0; 7]), |_| Ok(()))
+            .is_err());
+        assert!(decoder
+            .feed(&frame(DATA, 0, 1, b"untrusted suffix"), |_| panic!(
+                "fatal connection resumed"
+            ))
+            .is_err());
+    }
+
+    #[test]
+    fn receive_flow_goaway_completes_partial_output_and_flushes_buffered_short_writes() {
+        struct ShortWriter {
+            wire: Vec<u8>,
+            pending: bool,
+        }
+        impl Read for ShortWriter {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        }
+        impl Write for ShortWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.pending {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                let n = bytes.len().min(3);
+                self.wire.extend_from_slice(&bytes[..n]);
+                self.pending = true;
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.pending = false;
+                Ok(())
+            }
+        }
+        impl Stream for ShortWriter {
+            fn dup(&self) -> io::Result<Box<dyn Stream>> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+            fn wants_write(&self) -> bool {
+                self.pending
+            }
+        }
+        let previous = frame(DATA, 0, 1, b"already accepted");
+        let mut writer = ShortWriter {
+            wire: previous[..5].to_vec(),
+            pending: false,
+        };
+        send_goaway(&mut writer, &previous[5..], 3).unwrap();
+        assert!(!writer.pending);
+        let mut wire = std::io::Cursor::new(writer.wire);
+        assert_eq!(
+            read_frame(&mut wire).unwrap(),
+            (DATA, 0, 1, b"already accepted".to_vec())
+        );
+        assert_eq!(
+            read_frame(&mut wire).unwrap(),
+            (
+                GOAWAY,
+                0,
+                0,
+                [0u32.to_be_bytes(), 3u32.to_be_bytes()].concat()
+            )
+        );
+        assert_eq!(wire.position() as usize, wire.get_ref().len());
     }
 }

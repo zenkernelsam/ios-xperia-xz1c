@@ -23,7 +23,7 @@
 //! The h2 path is a minimal client for exactly the socket's job — one request
 //! at a time on stream 1, no multiplexing needed because the resolver asks
 //! sequentially. It speaks the real protocol: client preface, SETTINGS ack,
-//! PING ack, WINDOW_UPDATE for every DATA byte it accepts, HPACK-encoded
+//! PING ack, batched receive-window credit including DATA padding, HPACK-encoded
 //! request headers and a full HPACK decoder (dynamic table, Huffman) for the
 //! response. GET is the default — `:path` is `<path>?dns=<base64url>` — and
 //! the `post` fragment flips to POST with a DATA body, `isPOST`'s branch.
@@ -275,9 +275,8 @@ mod http2 {
     use crate::dns_server::DnsServer;
     use crate::h2::{self, hpack};
     pub use crate::h2::{
-        CONTINUATION, DATA, FLAG_ACK, FLAG_END_HEADERS, FLAG_END_STREAM, FLAG_PADDED,
-        FLAG_PRIORITY, GOAWAY, HEADERS, PING, PREFACE, PRIORITY, PUSH_PROMISE, RST_STREAM,
-        SETTINGS, WINDOW_UPDATE,
+        CONTINUATION, DATA, FLAG_ACK, FLAG_END_HEADERS, FLAG_END_STREAM, FLAG_PRIORITY, GOAWAY,
+        HEADERS, PING, PREFACE, RST_STREAM, SETTINGS, WINDOW_UPDATE,
     };
     use std::io::{self, Read, Write};
 
@@ -286,6 +285,10 @@ mod http2 {
         server: &DnsServer,
         query: &[u8],
     ) -> io::Result<super::Answer> {
+        // RFC 8484: a DNS message is at most 65535 octets.
+        if query.len() > 65_535 {
+            return Err(invalid_data("doh h2: query exceeds DNS message limit"));
+        }
         s.write_all(PREFACE)?;
         h2::send_frame(s, SETTINGS, 0, 0, &[])?;
         let post = server.is_post();
@@ -308,103 +311,235 @@ mod http2 {
             fields.push(("content-length", &length));
         }
         let block = hpack::encode(&fields);
-        h2::send_frame(
-            s,
-            HEADERS,
-            FLAG_END_HEADERS | if post { 0 } else { FLAG_END_STREAM },
-            1,
-            &block,
-        )?;
+        // The peer starts with a 16KiB maximum frame size and a 65535-byte
+        // connection/stream window. Large DNS requests still obey both.
+        let count = block.len().div_ceil(16_384);
+        for (index, chunk) in block.chunks(16_384).enumerate() {
+            h2::send_frame(
+                s,
+                if index == 0 { HEADERS } else { CONTINUATION },
+                (if index + 1 == count {
+                    FLAG_END_HEADERS
+                } else {
+                    0
+                }) | if index == 0 && !post {
+                    FLAG_END_STREAM
+                } else {
+                    0
+                },
+                1,
+                chunk,
+            )?;
+        }
         if post {
-            h2::send_frame(s, DATA, FLAG_END_STREAM, 1, query)?;
+            if query.is_empty() {
+                h2::send_frame(s, DATA, FLAG_END_STREAM, 1, &[])?;
+            } else {
+                let count = query.len().div_ceil(16_384);
+                for (index, chunk) in query.chunks(16_384).enumerate() {
+                    h2::send_frame(
+                        s,
+                        DATA,
+                        if index + 1 == count {
+                            FLAG_END_STREAM
+                        } else {
+                            0
+                        },
+                        1,
+                        chunk,
+                    )?;
+                }
+            }
         }
         s.flush()?;
 
         let mut body = Vec::new();
-        let mut frag = Vec::new(); // HEADERS/CONTINUATION block in flight
+        let mut frag = Vec::new();
+        let mut header_ends = false;
         let mut status = None;
         let mut h3_advertised = false;
-        let mut decoder = hpack::Decoder::new();
-        loop {
-            let (typ, flags, sid, mut payload) = h2::read_frame(s)?;
-            // RFC 7540's shared frame surgery: PADDED trims, PRIORITY skips.
-            if flags & FLAG_PADDED != 0 && !payload.is_empty() {
-                let pad = payload[0] as usize;
-                let end = payload.len().saturating_sub(1 + pad);
-                payload = payload[1..=end.min(payload.len() - 1)].to_vec();
-            }
-            match typ {
-                SETTINGS => {
-                    if flags & FLAG_ACK == 0 {
-                        h2::send_frame(s, SETTINGS, FLAG_ACK, 0, &[])?;
-                        s.flush()?;
-                    }
+        let mut headers = hpack::Decoder::new();
+        // Unlike the mux clients, this one-shot request sent empty SETTINGS.
+        let mut inbound = h2::receive::Decoder::with_max_frame(16_384);
+        let mut connection = h2::receive::Window::new(65_535);
+        let mut stream = h2::receive::Window::new(65_535);
+        let sent = if post { query.len() as i64 } else { 0 };
+        let mut send_connection = 65_535 - sent;
+        let mut send_stream = 65_535 - sent;
+        let mut peer_initial = 65_535;
+        let mut done = false;
+        let mut replies = Vec::new();
+        let mut input = [0u8; 16_384];
+        while !done {
+            let n = match s.read(&mut input) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "doh h2: response ended before END_STREAM",
+                    ))
                 }
-                PING => {
-                    if flags & FLAG_ACK == 0 {
-                        h2::send_frame(s, PING, FLAG_ACK, 0, &payload)?;
-                        s.flush()?;
-                    }
-                }
-                WINDOW_UPDATE | PRIORITY => {}
-                HEADERS | CONTINUATION => {
-                    if typ == HEADERS && flags & FLAG_PRIORITY != 0 && payload.len() >= 5 {
-                        payload.drain(..5);
-                    }
-                    frag.extend_from_slice(&payload);
-                    if flags & FLAG_END_HEADERS != 0 {
-                        for (name, value) in decoder.decode(&frag)? {
-                            match name.as_str() {
-                                ":status" => status = value.parse::<u16>().ok(),
-                                "alt-svc" => h3_advertised |= super::alt_svc_offers_h3(&value),
-                                _ => {}
-                            }
+                Ok(n) => n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            let result = inbound.feed(&input[..n], |event| {
+                match event {
+                    h2::receive::Event::Data {
+                        sid,
+                        payload,
+                        flow_bytes,
+                        end_stream,
+                        frame_end,
+                    } => {
+                        if sid != 1 || done {
+                            return Err(h2::receive::fail(1, "doh DATA on an inactive stream"));
                         }
-                        frag.clear();
+                        connection.receive(flow_bytes, true)?;
+                        stream.receive(flow_bytes, !end_stream)?;
+                        if payload.len() > 65_535 - body.len() {
+                            return Err(h2::receive::fail(1, "DoH body exceeds DNS message limit"));
+                        }
+                        body.extend_from_slice(payload);
+                        if let Some(n) = connection.queue_update(0) {
+                            h2::frame_into(&mut replies, WINDOW_UPDATE, 0, 0, &n.to_be_bytes());
+                        }
+                        if let Some(n) = stream.queue_update(0) {
+                            h2::frame_into(&mut replies, WINDOW_UPDATE, 0, 1, &n.to_be_bytes());
+                        }
+                        done |= end_stream && frame_end;
+                    }
+                    h2::receive::Event::Frame {
+                        typ,
+                        flags,
+                        sid,
+                        payload,
+                    } => {
+                        let mut payload = h2::receive::unpad(typ, flags, payload)?;
+                        match typ {
+                            SETTINGS if flags & FLAG_ACK == 0 => {
+                                for kv in payload.chunks_exact(6) {
+                                    let id = u16::from_be_bytes([kv[0], kv[1]]);
+                                    let value =
+                                        u32::from_be_bytes(kv[2..6].try_into().unwrap()) as i64;
+                                    match id {
+                                        4 => {
+                                            let delta = value - peer_initial;
+                                            if value > i32::MAX as i64
+                                                || send_stream + delta > i32::MAX as i64
+                                            {
+                                                return Err(h2::receive::fail(
+                                                    3,
+                                                    "DoH SETTINGS window overflow",
+                                                ));
+                                            }
+                                            send_stream += delta;
+                                            peer_initial = value;
+                                        }
+                                        5 if !(16_384..=0x00ff_ffff).contains(&value) => {
+                                            return Err(h2::receive::fail(
+                                                1,
+                                                "invalid DoH peer maximum frame size",
+                                            ));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                h2::frame_into(&mut replies, SETTINGS, FLAG_ACK, 0, &[]);
+                            }
+                            PING if flags & FLAG_ACK == 0 => {
+                                h2::frame_into(&mut replies, PING, FLAG_ACK, 0, payload)
+                            }
+                            WINDOW_UPDATE => {
+                                if sid == 0 {
+                                    h2::receive::add_send_credit(&mut send_connection, payload)?;
+                                } else if sid == 1 {
+                                    h2::receive::add_send_credit(&mut send_stream, payload)?;
+                                } else {
+                                    return Err(h2::receive::fail(
+                                        1,
+                                        "DoH WINDOW_UPDATE on an idle stream",
+                                    ));
+                                }
+                            }
+                            HEADERS | CONTINUATION => {
+                                if sid != 1 {
+                                    return Err(h2::receive::fail(
+                                        1,
+                                        "DoH HEADERS on an idle stream",
+                                    ));
+                                }
+                                if typ == HEADERS {
+                                    header_ends = flags & FLAG_END_STREAM != 0;
+                                    frag.clear();
+                                    if flags & FLAG_PRIORITY != 0 {
+                                        if payload.len() < 5 {
+                                            return Err(h2::receive::fail(
+                                                6,
+                                                "short DoH HEADERS priority",
+                                            ));
+                                        }
+                                        if u32::from_be_bytes(payload[..4].try_into().unwrap())
+                                            & 0x7fff_ffff
+                                            == sid
+                                        {
+                                            return Err(h2::receive::fail(
+                                                1,
+                                                "self-dependent DoH HEADERS priority",
+                                            ));
+                                        }
+                                        payload = &payload[5..];
+                                    }
+                                }
+                                frag.extend_from_slice(payload);
+                                if flags & FLAG_END_HEADERS != 0 {
+                                    for (name, value) in headers.decode(&frag).map_err(|_| {
+                                        h2::receive::fail(9, "invalid DoH HPACK block")
+                                    })? {
+                                        match name.as_str() {
+                                            ":status" => status = value.parse::<u16>().ok(),
+                                            "alt-svc" => {
+                                                h3_advertised |= super::alt_svc_offers_h3(&value)
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    frag.clear();
+                                    done |= header_ends;
+                                }
+                            }
+                            RST_STREAM if sid == 1 => {
+                                return Err(invalid_data(&format!(
+                                    "doh h2: the stream was reset (error {})",
+                                    u32::from_be_bytes(payload.try_into().unwrap())
+                                )))
+                            }
+                            GOAWAY => return Err(invalid_data("doh h2: the peer sent GOAWAY")),
+                            _ => {}
+                        }
                     }
                 }
-                DATA => {
-                    if sid == 1 {
-                        // Keep the flow-control windows honest: every DATA
-                        // byte accepted is credited back, connection and
-                        // stream, so a long-lived socket never stalls.
-                        h2::send_frame(
-                            s,
-                            WINDOW_UPDATE,
-                            0,
-                            0,
-                            &(payload.len() as u32).to_be_bytes(),
-                        )?;
-                        h2::send_frame(
-                            s,
-                            WINDOW_UPDATE,
-                            0,
-                            1,
-                            &(payload.len() as u32).to_be_bytes(),
-                        )?;
-                        s.flush()?;
-                        body.extend_from_slice(&payload);
-                    }
+                Ok(())
+            });
+            if let Err(error) = result {
+                if error
+                    .get_ref()
+                    .is_some_and(|e| e.is::<h2::receive::Failure>())
+                {
+                    let payload = [
+                        0u32.to_be_bytes(),
+                        h2::receive::error_code(&error).to_be_bytes(),
+                    ]
+                    .concat();
+                    let _ = h2::send_frame(s, GOAWAY, 0, 0, &payload).and_then(|()| s.flush());
                 }
-                RST_STREAM if sid == 1 => {
-                    let code = payload
-                        .get(..4)
-                        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-                        .unwrap_or(0);
-                    return Err(invalid_data(&format!(
-                        "doh h2: the stream was reset (error {code})"
-                    )));
-                }
-                GOAWAY => {
-                    return Err(invalid_data("doh h2: the peer sent GOAWAY"));
-                }
-                PUSH_PROMISE => {
-                    return Err(invalid_data("doh h2: unexpected PUSH_PROMISE"));
-                }
-                _ => {}
+                return Err(error);
             }
-            if sid == 1 && flags & FLAG_END_STREAM != 0 {
-                break;
+            if !replies.is_empty() {
+                s.write_all(&replies)?;
+                s.flush()?;
+                connection.confirm(u64::MAX);
+                stream.confirm(u64::MAX);
+                replies.clear();
             }
         }
         match status {
@@ -455,6 +590,248 @@ mod tests {
 
     fn server() -> DnsServer {
         DnsServer::parse("https://doh.test/dns-query").expect("parse")
+    }
+
+    type WireFrame = (u8, u8, u32, Vec<u8>);
+
+    fn run_h2_reply(
+        reply: Vec<u8>,
+        query: &[u8],
+        post: bool,
+        read_limit: usize,
+    ) -> (io::Result<Answer>, Vec<WireFrame>) {
+        struct Limited {
+            inner: Mock,
+            limit: usize,
+        }
+        impl Read for Limited {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                let size = output.len().min(self.limit);
+                self.inner.read(&mut output[..size])
+            }
+        }
+        impl Write for Limited {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.inner.write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.inner.flush()
+            }
+        }
+        let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut io = Limited {
+            inner: Mock {
+                written: written.clone(),
+                reads: reply.into(),
+            },
+            limit: read_limit,
+        };
+        let server = DnsServer::parse(if post {
+            "https://doh.test/dns-query#post=true"
+        } else {
+            "https://doh.test/dns-query"
+        })
+        .unwrap();
+        let result = http2::exchange(&mut io, &server, query);
+        let wire = written.lock().unwrap().clone();
+        let mut frames = Vec::new();
+        if !wire.is_empty() {
+            assert!(wire.starts_with(crate::h2::PREFACE));
+            let mut input = std::io::Cursor::new(&wire[crate::h2::PREFACE.len()..]);
+            while input.position() < input.get_ref().len() as u64 {
+                frames.push(crate::h2::read_frame(&mut input).unwrap());
+            }
+        }
+        (result, frames)
+    }
+
+    fn h2_response(body: &[u8]) -> Vec<u8> {
+        use crate::h2::*;
+        let mut wire = frame(SETTINGS, 0, 0, &[]);
+        wire.extend(frame(HEADERS, FLAG_END_HEADERS, 1, &[0x88]));
+        if body.is_empty() {
+            wire.extend(frame(DATA, FLAG_END_STREAM, 1, &[]));
+        }
+        let count = body.len().div_ceil(16_384);
+        for (index, chunk) in body.chunks(16_384).enumerate() {
+            wire.extend(frame(
+                DATA,
+                if index + 1 == count {
+                    FLAG_END_STREAM
+                } else {
+                    0
+                },
+                1,
+                chunk,
+            ));
+        }
+        wire
+    }
+
+    #[test]
+    fn receive_flow_doh_empty_end_emits_no_zero_window_update() {
+        let (answer, frames) = run_h2_reply(h2_response(&[]), b"query", false, usize::MAX);
+        assert!(answer.unwrap().body.is_empty());
+        assert!(frames
+            .iter()
+            .all(|frame| frame.0 != crate::h2::WINDOW_UPDATE));
+    }
+
+    #[test]
+    fn receive_flow_doh_unknown_control_flags_do_not_strip_settings_or_ping() {
+        use crate::h2::*;
+        let mut wire = frame(SETTINGS, FLAG_PADDED, 0, &[0, 5, 0, 0, 0x80, 0]);
+        wire.extend(frame(PING, FLAG_PADDED, 0, &[0x5a; 8]));
+        wire.extend(h2_response(b"DNS!"));
+        let (answer, frames) = run_h2_reply(wire, b"query", false, usize::MAX);
+        assert_eq!(answer.unwrap().body, b"DNS!");
+        assert!(frames.contains(&(PING, FLAG_ACK, 0, vec![0x5a; 8])));
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| f.0 == SETTINGS && f.1 == FLAG_ACK)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn receive_flow_doh_padding_survives_one_byte_input_fragments() {
+        use crate::h2::*;
+        let mut wire = frame(HEADERS, FLAG_END_HEADERS, 1, &[0x88]);
+        wire.extend(frame(
+            DATA,
+            FLAG_PADDED | FLAG_END_STREAM,
+            1,
+            &[2, b'a', b'b', b'c', 0, 0],
+        ));
+        let (answer, frames) = run_h2_reply(wire, b"query", false, 1);
+        assert_eq!(answer.unwrap().body, b"abc");
+        assert!(frames.iter().all(|f| f.0 != WINDOW_UPDATE));
+    }
+
+    #[test]
+    fn receive_flow_doh_padding_only_frames_still_consume_flow_credit() {
+        use crate::h2::*;
+        let mut wire = frame(HEADERS, FLAG_END_HEADERS, 1, &[0x88]);
+        let mut padding = [0u8; 256];
+        padding[0] = 255;
+        for _ in 0..128 {
+            wire.extend(frame(DATA, FLAG_PADDED, 1, &padding));
+        }
+        wire.extend(frame(DATA, FLAG_END_STREAM, 1, &[]));
+        let (answer, frames) = run_h2_reply(wire, b"query", false, usize::MAX);
+        assert!(answer.unwrap().body.is_empty());
+        let updates = frames
+            .into_iter()
+            .filter(|f| f.0 == WINDOW_UPDATE)
+            .map(|f| (f.2, u32::from_be_bytes(f.3.try_into().unwrap())))
+            .collect::<Vec<_>>();
+        assert_eq!(updates, [(0, 32768), (1, 32768)]);
+    }
+
+    #[test]
+    fn receive_flow_doh_rejects_malformed_frames_and_unadvertised_frame_sizes() {
+        use crate::h2::*;
+        for bad in [
+            frame(WINDOW_UPDATE, 0, 0, &[0; 4]),
+            frame(WINDOW_UPDATE, 0, 0, &[0; 3]),
+            frame(DATA, FLAG_PADDED, 1, &[]),
+            frame(DATA, FLAG_PADDED, 1, &[2, 0]),
+            frame(CONTINUATION, FLAG_END_HEADERS, 1, &[0x88]),
+            frame(DATA, FLAG_END_STREAM, 1, &vec![0x5a; 16_385]),
+        ] {
+            let (answer, frames) = run_h2_reply(bad, b"query", false, usize::MAX);
+            assert!(answer.is_err());
+            assert_eq!(frames.last().unwrap().0, GOAWAY);
+        }
+    }
+
+    #[test]
+    fn receive_flow_doh_fragmented_headers_keep_end_stream_on_the_headers_frame() {
+        use crate::h2::*;
+        let block = hpack::encode(&[(":status", "200"), ("alt-svc", "h3=\":443\"")]);
+        for header_end in [false, true] {
+            let mut wire = frame(
+                HEADERS,
+                if header_end { FLAG_END_STREAM } else { 0 },
+                1,
+                &block[..3],
+            );
+            wire.extend(frame(
+                CONTINUATION,
+                FLAG_END_HEADERS | FLAG_END_STREAM,
+                1,
+                &block[3..],
+            ));
+            if !header_end {
+                wire.extend(frame(DATA, FLAG_END_STREAM, 1, b"DNS!"));
+            }
+            let (answer, _) = run_h2_reply(wire, b"query", false, 1);
+            let answer = answer.unwrap();
+            assert_eq!(
+                answer.body,
+                if header_end {
+                    b"".as_slice()
+                } else {
+                    b"DNS!".as_slice()
+                }
+            );
+            assert!(answer.h3_advertised);
+        }
+    }
+
+    #[test]
+    fn receive_flow_doh_enforces_the_dns_message_boundary() {
+        let valid = (0..65_535).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let (answer, _) = run_h2_reply(h2_response(&valid), b"query", false, usize::MAX);
+        assert_eq!(answer.unwrap().body, valid);
+        let (answer, _) = run_h2_reply(h2_response(&vec![0; 65_536]), b"query", false, usize::MAX);
+        assert!(answer
+            .unwrap_err()
+            .to_string()
+            .contains("DNS message limit"));
+        let (answer, frames) = run_h2_reply(Vec::new(), &vec![0; 65_536], false, usize::MAX);
+        assert!(answer
+            .unwrap_err()
+            .to_string()
+            .contains("DNS message limit"));
+        assert!(frames.is_empty());
+    }
+
+    #[test]
+    fn receive_flow_doh_large_get_and_post_respect_initial_frame_limits() {
+        use crate::h2::*;
+        let query = (0..65_535).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        for post in [false, true] {
+            let (answer, frames) = run_h2_reply(h2_response(b"DNS!"), &query, post, usize::MAX);
+            assert_eq!(answer.unwrap().body, b"DNS!");
+            assert!(frames.iter().all(|f| f.3.len() <= 16_384));
+            if post {
+                let data = frames.iter().filter(|f| f.0 == DATA).collect::<Vec<_>>();
+                assert_eq!(data.len(), 4);
+                assert_eq!(
+                    data.iter().filter(|f| f.1 & FLAG_END_STREAM != 0).count(),
+                    1
+                );
+                assert_eq!(data.last().unwrap().1, FLAG_END_STREAM);
+                assert_eq!(
+                    data.iter()
+                        .flat_map(|f| f.3.iter().copied())
+                        .collect::<Vec<_>>(),
+                    query
+                );
+            } else {
+                let headers = frames
+                    .iter()
+                    .filter(|f| matches!(f.0, HEADERS | CONTINUATION))
+                    .collect::<Vec<_>>();
+                assert!(headers.len() > 1);
+                assert_eq!(headers[0].1, FLAG_END_STREAM);
+                assert_eq!(headers.last().unwrap().1, FLAG_END_HEADERS);
+                assert!(headers[1..].iter().all(|f| f.1 & FLAG_END_STREAM == 0));
+            }
+        }
     }
 
     /// The H1 request is byte-for-byte the format string the original writes.
@@ -535,7 +912,13 @@ mod tests {
         assert!(w
             .windows(9)
             .any(|f| f[0..3] == [0, 0, 0] && f[3] == 4 && f[4] == 1));
-        // DATA on stream 1 was flow-controlled: a WINDOW_UPDATE for it.
-        assert!(w.windows(9).any(|f| f[3] == 8));
+        // This tiny terminal body does not need a WINDOW_UPDATE.
+        let mut frames = std::io::Cursor::new(&w[http2::PREFACE.len()..]);
+        while (frames.position() as usize) < w.len() - http2::PREFACE.len() {
+            assert_ne!(
+                crate::h2::read_frame(&mut frames).unwrap().0,
+                http2::WINDOW_UPDATE
+            );
+        }
     }
 }
