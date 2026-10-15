@@ -899,7 +899,6 @@ impl Xhttp2Socket {
     fn part_charge(&self, bytes: usize) -> usize {
         let cfg = &self.sess.cfg;
         let payload = if cfg.is_packet_up()
-            && cfg.x_padding_obfs_mode
             && matches!(cfg.uplink_data_placement.as_str(), "header" | "cookie")
         {
             let encoded = bytes.saturating_mul(4).saturating_add(2) / 3;
@@ -1053,6 +1052,10 @@ impl Xhttp2Socket {
         let (uuid, seq) = {
             let mut entries = self.entries.lock().unwrap();
             let Some(e) = entries.get_mut(&id) else {
+                drop(entries);
+                let (emitted, confirmed) = (st.wire_emitted, st.wire_confirmed);
+                st.send.cancel_part(part, emitted, confirmed);
+                st.send.notify(emitted - confirmed < send::WIRE_LIMIT);
                 return;
             };
             let seq = crate::xhttp::take_packet_sequence(&mut e.seq);
@@ -2914,57 +2917,102 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     fn send_budget_fixture() -> (Xh2MemberStream, Arc<Xhttp2Socket>) {
         let mut server = srv();
         server.mode = "stream-one".into();
+        send_budget_config(server)
+    }
+
+    fn send_budget_config(server: Server) -> (Xh2MemberStream, Arc<Xhttp2Socket>) {
         let session = XhttpSession::connect(&server).unwrap();
         let socket = sock(&session);
+        socket.h2ready.store(true, Ordering::SeqCst);
+        socket.handshaked.store(true, Ordering::SeqCst);
+        let stream = send_budget_member(&socket, 7);
+        (stream, socket)
+    }
+
+    fn send_budget_member(socket: &Arc<Xhttp2Socket>, id: u32) -> Xh2MemberStream {
+        let session = &socket.sess;
         let (read_wake, write_wake) = crate::mux_cool::wake_pair().unwrap();
-        let mut core = member(&session, 7);
+        let mut core = member(session, id);
         Arc::get_mut(&mut core).unwrap().wake_wr = write_wake;
         core.nb.store(true, Ordering::SeqCst);
-        core.socket.set(Arc::downgrade(&socket)).unwrap();
+        core.socket.set(Arc::downgrade(socket)).unwrap();
         socket
             .st
             .lock()
             .unwrap()
             .send
-            .attach(7, Arc::clone(&core.writable));
-        socket
-            .st
-            .lock()
-            .unwrap()
-            .send
-            .accounts
-            .get_mut(&7)
-            .unwrap()
-            .ready = true;
+            .attach(id, Arc::clone(&core.writable));
         {
             let mut state = session.st.lock().unwrap();
-            state.map.insert(7, Member::H2(Arc::clone(&core)));
+            state.map.insert(id, Member::H2(Arc::clone(&core)));
             state
                 .h2
                 .as_mut()
                 .unwrap()
                 .sock_of
-                .insert(7, Arc::clone(&socket));
+                .insert(id, Arc::clone(socket));
         }
-        socket.h2ready.store(true, Ordering::SeqCst);
-        socket.handshaked.store(true, Ordering::SeqCst);
-        socket.st.lock().unwrap().open_test_stream(1, 7, 65_535);
-        socket.entries.lock().unwrap().insert(
-            7,
-            Entry {
-                half_closed: false,
-                uuid: "budget".into(),
-                seq: 0,
-                upload_id: 1,
-                download_id: 1,
-                upload_count: 0,
-                upload_closing: false,
-                upload_closed: false,
-                download_closed: false,
-                member: Arc::clone(&core),
-            },
+        open_entry(socket, &core);
+        Xh2MemberStream::new(core, read_wake)
+    }
+
+    #[test]
+    fn byte_admission_counts_header_payload_without_padding_obfuscation() {
+        for placement in ["header", "cookie"] {
+            for obfuscation in [false, true] {
+                let mut server = srv();
+                server.mode = "packet-up".into();
+                server.obfs_param = serde_json::json!({"options": {
+                    "uplinkDataPlacement": placement,
+                    "uplinkDataKey": "x".repeat(128),
+                    "uplinkChunkSize": 64,
+                    "xPaddingBytes": 0,
+                    "xPaddingObfsMode": obfuscation
+                }})
+                .to_string();
+                let (mut stream, socket) = send_budget_config(server);
+                socket.st.lock().unwrap().peer_max_streams = 0;
+                let accepted = stream.write(&[0xa5; send::CHUNK]).unwrap();
+                socket.process_accepted();
+                let (charged, header_bytes, bodies) = {
+                    let state = socket.st.lock().unwrap();
+                    (
+                        state.send.charged,
+                        state
+                            .pending_opens
+                            .iter()
+                            .filter(|h| h.part != 0)
+                            .map(|h| h.block.len())
+                            .sum::<usize>(),
+                        state.data_q.len(),
+                    )
+                };
+                assert!(accepted > 0 && header_bytes > accepted);
+                assert_eq!(bodies, 0, "the payload is carried by HEADERS");
+                assert!(charged >= header_bytes,
+                    "{placement}, padding obfuscation={obfuscation}: charged {charged}, retained headers {header_bytes}");
+                assert!(charged <= send::MEMBER_LIMIT);
+            }
+        }
+    }
+
+    #[test]
+    fn byte_admission_removed_packet_entry_releases_unserialized_work() {
+        let mut server = srv();
+        server.mode = "packet-up".into();
+        let (mut stream, socket) = send_budget_config(server);
+        stream.write_all(b"pending packet").unwrap();
+        socket.entries.lock().unwrap().remove(&stream.core.id);
+        socket.process_accepted();
+        let charged = socket.st.lock().unwrap().send.charged;
+        assert_eq!(
+            charged, 0,
+            "a disappeared entry cannot retain accepted data"
         );
-        (Xh2MemberStream::new(core, read_wake), socket)
+        assert_eq!(
+            stream.flush().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
     }
 
     #[test]
