@@ -298,9 +298,31 @@ pub mod qpack {
         out.push(value as u8);
     }
 
-    /// A QPACK string literal: the Huffman flag is the bit just above the
-    /// integer prefix (`mask + 1`). `Ok(None)` on truncation.
-    fn get_str(buf: &[u8], off: &mut usize, mask: u8) -> io::Result<Option<Vec<u8>>> {
+    #[derive(Debug)]
+    struct LiteralTooLarge;
+
+    impl std::fmt::Display for LiteralTooLarge {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("qpack: literal exceeds native field limit")
+        }
+    }
+
+    impl std::error::Error for LiteralTooLarge {}
+
+    pub fn is_size_error(error: &io::Error) -> bool {
+        error
+            .get_ref()
+            .is_some_and(|inner| inner.is::<LiteralTooLarge>())
+    }
+
+    /// Parse and bound an encoded string before buffering its body. Native
+    /// nghttp3 read_request/read_encoder use 256/65536 plain-byte limits and
+    /// 160/40960 Huffman-byte limits for names/values respectively.
+    fn string_bytes<'a>(
+        buf: &'a [u8],
+        off: &mut usize,
+        mask: u8,
+    ) -> io::Result<Option<(&'a [u8], bool)>> {
         let Some(&first) = buf.get(*off) else {
             return Ok(None);
         };
@@ -308,14 +330,34 @@ pub mod qpack {
         let Some(len) = get_int(buf, off, mask)? else {
             return Ok(None);
         };
+        let limit = match (mask == 0x7f, huff) {
+            (false, false) => 256,
+            (false, true) => 160,
+            (true, false) => 65536,
+            (true, true) => 40960,
+        };
+        if len > limit {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, LiteralTooLarge));
+        }
         let Some(raw) = buf.get(*off..*off + len as usize) else {
             return Ok(None);
         };
         *off += len as usize;
+        Ok(Some((raw, huff)))
+    }
+
+    /// A QPACK string literal: `Ok(None)` on truncation.
+    fn get_text(buf: &[u8], off: &mut usize, mask: u8) -> io::Result<Option<String>> {
+        let Some((raw, huff)) = string_bytes(buf, off, mask)? else {
+            return Ok(None);
+        };
         if huff {
-            hpack::huffman_decode(raw).map(Some)
+            let bytes = hpack::huffman_decode(raw)?;
+            Ok(Some(String::from_utf8(bytes).unwrap_or_else(|error| {
+                String::from_utf8_lossy(error.as_bytes()).into_owned()
+            })))
         } else {
-            Ok(Some(raw.to_vec()))
+            Ok(Some(String::from_utf8_lossy(raw).into_owned()))
         }
     }
 
@@ -350,6 +392,46 @@ pub mod qpack {
         out
     }
 
+    /// Locate one representation, including native literal-size checks,
+    /// without decoding strings or copying dynamic-table entries.
+    fn field_span(block: &[u8]) -> io::Result<Option<usize>> {
+        let Some(&b) = block.first() else {
+            return Ok(None);
+        };
+        let mut off = 0;
+        if b & 0x80 != 0 {
+            if get_int(block, &mut off, 0x3f)?.is_none() {
+                return Ok(None);
+            }
+        } else if b & 0xc0 == 0x40 {
+            if get_int(block, &mut off, 0x0f)?.is_none() {
+                return Ok(None);
+            }
+            if string_bytes(block, &mut off, 0x7f)?.is_none() {
+                return Ok(None);
+            }
+        } else if b & 0xf0 == 0x10 {
+            if get_int(block, &mut off, 0x0f)?.is_none() {
+                return Ok(None);
+            }
+        } else if b & 0x20 != 0 {
+            if string_bytes(block, &mut off, 0x07)?.is_none() {
+                return Ok(None);
+            }
+            if string_bytes(block, &mut off, 0x7f)?.is_none() {
+                return Ok(None);
+            }
+        } else {
+            if get_int(block, &mut off, 0x07)?.is_none() {
+                return Ok(None);
+            }
+            if string_bytes(block, &mut off, 0x7f)?.is_none() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(off))
+    }
+
     /// The decoder side: dynamic table + encoder-instruction processor.
     /// `insert_count` counts every entry ever inserted (absolute indexing);
     /// `dropped` counts evicted ones, so the absolute index of `dyn_table[i]`
@@ -370,6 +452,17 @@ pub mod qpack {
         pub required_insert_count: u64,
         base: u64,
         offset: usize,
+    }
+
+    #[derive(Default)]
+    pub struct PrefixState {
+        required: Option<(u64, usize)>,
+    }
+
+    impl FieldPrefix {
+        pub fn encoded_len(self) -> usize {
+            self.offset
+        }
     }
 
     impl Default for Decoder {
@@ -469,22 +562,19 @@ pub mod qpack {
                         }
                         self.dyn_get(self.insert_count - 1 - idx)?.0.clone()
                     };
-                    let Some(value) = get_str(buf, &mut off, 0x7f)? else {
+                    let Some(value) = get_text(buf, &mut off, 0x7f)? else {
                         return Ok(start);
                     };
-                    self.insert(name, String::from_utf8_lossy(&value).into_owned())?;
+                    self.insert(name, value)?;
                 } else if b & 0x40 != 0 {
                     // Insert with Literal Name: `01 H namelen(5+) name H vlen(7+) val`.
-                    let Some(name) = get_str(buf, &mut off, 0x1f)? else {
+                    let Some(name) = get_text(buf, &mut off, 0x1f)? else {
                         return Ok(start);
                     };
-                    let Some(value) = get_str(buf, &mut off, 0x7f)? else {
+                    let Some(value) = get_text(buf, &mut off, 0x7f)? else {
                         return Ok(start);
                     };
-                    self.insert(
-                        String::from_utf8_lossy(&name).into_owned(),
-                        String::from_utf8_lossy(&value).into_owned(),
-                    )?;
+                    self.insert(name, value)?;
                 } else if b & 0x20 != 0 {
                     // Set Dynamic Table Capacity: `001 cap(5+)`.
                     let Some(cap) = get_int(buf, &mut off, 0x1f)? else {
@@ -513,16 +603,56 @@ pub mod qpack {
         /// Decode the two prefix integers of a field section: returns
         /// a stable prefix for subsequent retries. RFC 9204 §4.5.1.1.
         pub fn field_prefix(&self, block: &[u8]) -> io::Result<FieldPrefix> {
-            let mut off = 0usize;
-            let enc_ic = get_int(block, &mut off, 0xff)?
-                .ok_or_else(|| invalid_data("qpack: truncated field prefix"))?;
-            let sign = *block
-                .get(off)
-                .ok_or_else(|| invalid_data("qpack: truncated field prefix"))?
-                & 0x80
-                != 0;
-            let base_delta = get_int(block, &mut off, 0x7f)?
-                .ok_or_else(|| invalid_data("qpack: truncated field prefix"))?;
+            self.field_prefix_opt(block)?
+                .ok_or_else(|| invalid_data("qpack: truncated field prefix"))
+        }
+
+        pub fn field_prefix_opt(&self, block: &[u8]) -> io::Result<Option<FieldPrefix>> {
+            self.field_prefix_incremental(block, &mut PrefixState::default())
+        }
+
+        /// Freeze RIC as soon as its integer is complete, even if Delta Base
+        /// arrives later on a different QUIC packet from encoder progress.
+        pub fn field_prefix_incremental(
+            &self,
+            block: &[u8],
+            state: &mut PrefixState,
+        ) -> io::Result<Option<FieldPrefix>> {
+            let (req_ic, mut off) = match state.required {
+                Some(value) => value,
+                None => {
+                    let mut off = 0;
+                    let Some(encoded) = get_int(block, &mut off, 0xff)? else {
+                        return Ok(None);
+                    };
+                    let value = (self.reconstruct_required(encoded)?, off);
+                    state.required = Some(value);
+                    value
+                }
+            };
+            let Some(&sign_byte) = block.get(off) else {
+                return Ok(None);
+            };
+            let sign = sign_byte & 0x80 != 0;
+            let Some(base_delta) = get_int(block, &mut off, 0x7f)? else {
+                return Ok(None);
+            };
+            let base = if sign {
+                if base_delta >= req_ic {
+                    return Err(invalid_data("qpack: base underflow"));
+                }
+                req_ic - base_delta - 1
+            } else {
+                req_ic + base_delta
+            };
+            Ok(Some(FieldPrefix {
+                required_insert_count: req_ic,
+                base,
+                offset: off,
+            }))
+        }
+
+        fn reconstruct_required(&self, enc_ic: u64) -> io::Result<u64> {
             let max_entries = self.max_cap as u64 / 32;
             let full_range = 2 * max_entries;
             let req_ic = if enc_ic == 0 {
@@ -545,19 +675,7 @@ pub mod qpack {
                 }
                 ric
             };
-            let base = if sign {
-                if base_delta >= req_ic {
-                    return Err(invalid_data("qpack: base underflow"));
-                }
-                req_ic - base_delta - 1
-            } else {
-                req_ic + base_delta
-            };
-            Ok(FieldPrefix {
-                required_insert_count: req_ic,
-                base,
-                offset: off,
-            })
+            Ok(req_ic)
         }
 
         /// Decode a complete field section (HEADERS frame payload),
@@ -583,80 +701,81 @@ pub mod qpack {
             block: &[u8],
             prefix: FieldPrefix,
         ) -> io::Result<Option<Vec<(String, String)>>> {
-            let FieldPrefix {
-                required_insert_count: req_ic,
-                base,
-                offset: mut off,
-            } = prefix;
-            if req_ic > self.insert_count {
+            if prefix.required_insert_count > self.insert_count {
                 return Ok(None);
             }
+            let mut off = prefix.offset;
             let mut out = Vec::new();
             while off < block.len() {
-                let b = block[off];
-                if b & 0x80 != 0 {
-                    // Indexed field line: `1 T idx(6+)`.
-                    let t = b & 0x40 != 0;
-                    let idx = get_int(block, &mut off, 0x3f)?
-                        .ok_or_else(|| invalid_data("qpack: truncated index"))?;
-                    let (n, v) = if t {
-                        let (n, v) = *STATIC
-                            .get(idx as usize)
-                            .ok_or_else(|| invalid_data("qpack: bad static index"))?;
-                        (n.to_string(), v.to_string())
-                    } else {
-                        if idx >= base {
-                            return Err(invalid_data("qpack: bad dynamic index"));
-                        }
-                        self.field_get(base - 1 - idx, req_ic)?.clone()
-                    };
-                    out.push((n, v));
-                } else if b & 0xc0 == 0x40 {
-                    // Literal with name reference: `01 N T idx(4+)`.
-                    let t = b & 0x10 != 0;
-                    let idx = get_int(block, &mut off, 0x0f)?
-                        .ok_or_else(|| invalid_data("qpack: truncated index"))?;
-                    let name = if t {
-                        STATIC
-                            .get(idx as usize)
-                            .map(|&(n, _)| n.to_string())
-                            .ok_or_else(|| invalid_data("qpack: bad static name index"))?
-                    } else {
-                        if idx >= base {
-                            return Err(invalid_data("qpack: bad dynamic name index"));
-                        }
-                        self.field_get(base - 1 - idx, req_ic)?.0.clone()
-                    };
-                    let value = get_str(block, &mut off, 0x7f)?
-                        .ok_or_else(|| invalid_data("qpack: truncated value"))?;
-                    out.push((name, String::from_utf8_lossy(&value).into_owned()));
-                } else if b & 0xf0 == 0x10 {
-                    // Indexed field line, post-base: `0001 idx(4+)`.
-                    let idx = get_int(block, &mut off, 0x0f)?
-                        .ok_or_else(|| invalid_data("qpack: truncated index"))?;
-                    let (n, v) = self.field_get(base + idx, req_ic)?.clone();
-                    out.push((n, v));
-                } else if b & 0x20 != 0 {
-                    // Literal with literal name: `001 N H namelen(3+)`.
-                    let name = get_str(block, &mut off, 0x07)?
-                        .ok_or_else(|| invalid_data("qpack: truncated name"))?;
-                    let value = get_str(block, &mut off, 0x7f)?
-                        .ok_or_else(|| invalid_data("qpack: truncated value"))?;
-                    out.push((
-                        String::from_utf8_lossy(&name).into_owned(),
-                        String::from_utf8_lossy(&value).into_owned(),
-                    ));
-                } else {
-                    // Literal with post-base name reference: `0000 N idx(3+)`.
-                    let idx = get_int(block, &mut off, 0x07)?
-                        .ok_or_else(|| invalid_data("qpack: truncated index"))?;
-                    let name = self.field_get(base + idx, req_ic)?.0.clone();
-                    let value = get_str(block, &mut off, 0x7f)?
-                        .ok_or_else(|| invalid_data("qpack: truncated value"))?;
-                    out.push((name, String::from_utf8_lossy(&value).into_owned()));
-                }
+                let (used, field) = self
+                    .decode_field(&block[off..], prefix)?
+                    .ok_or_else(|| invalid_data("qpack: truncated field"))?;
+                off += used;
+                out.push(field);
             }
             Ok(Some(out))
+        }
+
+        /// Decode a single complete representation after its prefix is ready.
+        /// First scan lengths without allocating: fragmented literals must not
+        /// repeatedly copy an already-complete name while waiting for a value.
+        pub fn decode_field(
+            &self,
+            block: &[u8],
+            prefix: FieldPrefix,
+        ) -> io::Result<Option<(usize, (String, String))>> {
+            let Some(used) = field_span(block)? else {
+                return Ok(None);
+            };
+            if prefix.required_insert_count > self.insert_count {
+                return Ok(None);
+            }
+            let req_ic = prefix.required_insert_count;
+            let base = prefix.base;
+            let b = block[0];
+            let mut off = 0;
+            let field = if b & 0x80 != 0 {
+                let idx = get_int(block, &mut off, 0x3f)?.unwrap();
+                if b & 0x40 != 0 {
+                    let &(n, v) = STATIC
+                        .get(idx as usize)
+                        .ok_or_else(|| invalid_data("qpack: bad static index"))?;
+                    (n.to_string(), v.to_string())
+                } else {
+                    if idx >= base {
+                        return Err(invalid_data("qpack: bad dynamic index"));
+                    }
+                    self.field_get(base - 1 - idx, req_ic)?.clone()
+                }
+            } else if b & 0xc0 == 0x40 {
+                let idx = get_int(block, &mut off, 0x0f)?.unwrap();
+                let name = if b & 0x10 != 0 {
+                    STATIC
+                        .get(idx as usize)
+                        .map(|&(n, _)| n.to_string())
+                        .ok_or_else(|| invalid_data("qpack: bad static name index"))?
+                } else {
+                    if idx >= base {
+                        return Err(invalid_data("qpack: bad dynamic name index"));
+                    }
+                    self.field_get(base - 1 - idx, req_ic)?.0.clone()
+                };
+                let value = get_text(block, &mut off, 0x7f)?.unwrap();
+                (name, value)
+            } else if b & 0xf0 == 0x10 {
+                let idx = get_int(block, &mut off, 0x0f)?.unwrap();
+                self.field_get(base + idx, req_ic)?.clone()
+            } else if b & 0x20 != 0 {
+                let name = get_text(block, &mut off, 0x07)?.unwrap();
+                let value = get_text(block, &mut off, 0x7f)?.unwrap();
+                (name, value)
+            } else {
+                let idx = get_int(block, &mut off, 0x07)?.unwrap();
+                let name = self.field_get(base + idx, req_ic)?.0.clone();
+                let value = get_text(block, &mut off, 0x7f)?.unwrap();
+                (name, value)
+            };
+            Ok(Some((used, field)))
         }
     }
 }

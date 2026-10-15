@@ -676,6 +676,9 @@ struct ReqSt {
     data_rem: u64,
     got_headers: bool,
     headers_blocked: bool,
+    header_prefix: Option<h3::qpack::FieldPrefix>,
+    prefix_state: h3::qpack::PrefixState,
+    header_offset: usize,
     recv_ended: bool,
     send_ended: bool,
 }
@@ -688,6 +691,9 @@ impl ReqSt {
             data_rem: 0,
             got_headers: false,
             headers_blocked: false,
+            header_prefix: None,
+            prefix_state: h3::qpack::PrefixState::default(),
+            header_offset: 0,
             recv_ended: false,
             send_ended: false,
         }
@@ -704,7 +710,6 @@ struct AcceptedWrite {
 
 struct BlockedSection {
     sid: StreamId,
-    payload: Vec<u8>,
     prefix: h3::qpack::FieldPrefix,
 }
 
@@ -2013,6 +2018,12 @@ struct ReadContext {
 }
 
 impl ReadContext {
+    fn abandoned(&self) -> bool {
+        self.reader
+            .as_ref()
+            .is_some_and(|m| m.closed.load(Ordering::Acquire))
+    }
+
     fn reader(&self) -> Option<&Arc<Xh3Member>> {
         self.reader
             .as_ref()
@@ -2068,103 +2079,121 @@ fn mark_read_paused(st: &mut H3St, sid: StreamId) {
     }
 }
 
-/// `sub_1001C9934` (`recv_header`) + `sub_1001C9ACC` (`end_headers`):
-/// any `:status` other than "200" disconnects the member; an orphan
-/// stream (`uploadId == -1 && downloadId != sid`) drops its user data.
-fn on_fields(sock: &Arc<Xhttp3Socket>, sid: StreamId, fields: &[(String, String)]) {
-    let mut bad_status = false;
-    for (n, v) in fields {
-        if n == ":status" && v != "200" {
-            bad_status = true;
-        }
-    }
-    let mid = {
-        let st = sock.st.lock().unwrap();
-        match st.sid_member.get(&sid) {
-            Some(m) => *m,
-            None => return,
-        }
-    };
-    if bad_status {
-        #[cfg(debug_assertions)]
-        if std::env::var_os("SC_XHTTP_TRACE").is_some() {
-            eprintln!(
-                "[xhttp3] socket={} stream={sid:?} status={:?}",
-                sock.id,
-                fields
-                    .iter()
-                    .find(|field| field.0 == ":status")
-                    .map(|field| &field.1)
-            );
-        }
-        let member = {
-            let entries = sock.entries.lock().unwrap();
-            entries.get(&mid).map(|e| e.member.clone())
-        };
-        if member.is_some() {
-            sock.sess.close_member(mid);
-        }
+/// Native recv_header only inspects :status; reject before any body is
+/// delivered. Other metadata can be validated without retaining all fields.
+fn on_field(sock: &Arc<Xhttp3Socket>, sid: StreamId, field: &(String, String)) {
+    if field.0 != ":status" || field.1 == "200" {
         return;
     }
-    let orphan = {
-        let entries = sock.entries.lock().unwrap();
-        entries.get(&mid).map_or(false, |e| {
-            e.upload_id.is_none() && e.download_id != Some(sid)
-        })
-    };
+    let member = sock.st.lock().unwrap().sid_member.get(&sid).copied();
+    if let Some(member) = member {
+        sock.sess.close_member(member);
+    }
+}
+
+/// Native end_headers detaches orphan packet POST user data.
+fn on_fields_end(sock: &Arc<Xhttp3Socket>, sid: StreamId) {
+    let mid = sock.st.lock().unwrap().sid_member.get(&sid).copied();
+    let Some(mid) = mid else { return };
+    let orphan = sock
+        .entries
+        .lock()
+        .unwrap()
+        .get(&mid)
+        .is_some_and(|e| e.upload_id.is_none() && e.download_id != Some(sid));
     if orphan {
         sock.st.lock().unwrap().sid_member.remove(&sid);
     }
 }
 
-/// Decode one HEADERS payload — blocked blocks stash until encoder
-/// progress, section acks go to `dec_out`.
-fn decode_block(sock: &Arc<Xhttp3Socket>, sid: StreamId, payload: Vec<u8>) {
-    let fields = {
-        let mut st = sock.st.lock().unwrap();
-        let prefix = match st.qpdec.field_prefix(&payload) {
-            Ok(prefix) => prefix,
-            Err(_) => {
-                frame_error(&mut st, QPACK_DECOMPRESSION_FAILED, "invalid QPACK prefix");
-                return;
-            }
-        };
-        match st.qpdec.decode_prefixed(&payload, prefix) {
-            Ok(Some(fields)) => {
-                acknowledge_section(&mut st, sid, prefix.required_insert_count);
-                Some(fields)
-            }
-            Ok(None) => {
-                if st.blocked.len() >= QPACK_BLOCKED_STREAMS {
-                    frame_error(
-                        &mut st,
-                        QPACK_DECOMPRESSION_FAILED,
-                        "too many blocked streams",
-                    );
-                    return;
-                }
-                if let Some(request) = st.req.get_mut(&sid) {
+#[cfg(test)]
+fn on_fields(sock: &Arc<Xhttp3Socket>, sid: StreamId, fields: &[(String, String)]) {
+    for field in fields {
+        on_field(sock, sid, field);
+    }
+    on_fields_end(sock, sid);
+}
+
+fn compact_header_buffer(request: &mut ReqSt) {
+    if request.header_offset != 0 {
+        request.buf.drain(..request.header_offset);
+        request.header_offset = 0;
+    }
+    // Release a completed large literal's spare allocation before returning
+    // to DATA or a small next field. Compact once per read, not per field.
+    if request.buf.capacity() > 32768
+        && request.buf.capacity() > request.buf.len().saturating_mul(2)
+    {
+        request.buf = request.buf.to_vec();
+    }
+}
+
+enum HeaderStep {
+    Wait,
+    Again,
+    Field((String, String)),
+    Done(u64),
+    Blocked(h3::qpack::FieldPrefix),
+}
+
+/// One prefix or field per step. Buffer only an incomplete bounded literal,
+/// never a complete aggregate HEADERS payload or a Vec of all decoded fields.
+fn header_step(decoder: &h3::qpack::Decoder, request: &mut ReqSt) -> io::Result<HeaderStep> {
+    let (_, remaining) = request.cur.unwrap();
+    let available = remaining.min((request.buf.len() - request.header_offset) as u64) as usize;
+    let start = request.header_offset;
+    let prefix = match request.header_prefix {
+        Some(prefix) => prefix,
+        None => match decoder.field_prefix_incremental(
+            &request.buf[start..start + available],
+            &mut request.prefix_state,
+        )? {
+            Some(prefix) => {
+                let used = prefix.encoded_len();
+                request.header_offset += used;
+                request.cur = Some((h3::FRAME_HEADERS, remaining - used as u64));
+                request.header_prefix = Some(prefix);
+                if prefix.required_insert_count > decoder.insert_count() {
                     request.headers_blocked = true;
-                    st.blocked.push_back(BlockedSection {
-                        sid,
-                        payload,
-                        prefix,
-                    });
+                    compact_header_buffer(request);
+                    return Ok(HeaderStep::Blocked(prefix));
                 }
-                None
+                return Ok(HeaderStep::Again);
             }
-            Err(_) => {
-                frame_error(
-                    &mut st,
-                    QPACK_DECOMPRESSION_FAILED,
-                    "invalid QPACK field section",
-                );
-                None
+            None if available as u64 == remaining => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated QPACK prefix",
+                ))
             }
-        }
+            None => {
+                compact_header_buffer(request);
+                return Ok(HeaderStep::Wait);
+            }
+        },
     };
-    if let Some(fields) = fields {
-        on_fields(sock, sid, &fields);
+    if remaining == 0 {
+        request.cur = None;
+        request.header_prefix = None;
+        request.prefix_state = h3::qpack::PrefixState::default();
+        request.got_headers = true;
+        compact_header_buffer(request);
+        return Ok(HeaderStep::Done(prefix.required_insert_count));
+    }
+    match decoder.decode_field(&request.buf[start..start + available], prefix)? {
+        Some((used, field)) => {
+            request.header_offset += used;
+            request.cur = Some((h3::FRAME_HEADERS, remaining - used as u64));
+            Ok(HeaderStep::Field(field))
+        }
+        None if available as u64 == remaining => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated QPACK field",
+        )),
+        None => {
+            compact_header_buffer(request);
+            Ok(HeaderStep::Wait)
+        }
     }
 }
 
@@ -2191,30 +2220,22 @@ fn retry_blocked(sock: &Arc<Xhttp3Socket>) {
             if !st.req.contains_key(&section.sid) {
                 continue;
             }
-            match st.qpdec.decode_prefixed(&section.payload, section.prefix) {
-                Ok(Some(fields)) => {
-                    st.req.get_mut(&section.sid).unwrap().headers_blocked = false;
-                    acknowledge_section(&mut st, section.sid, section.prefix.required_insert_count);
-                    Some((section.sid, fields))
-                }
-                Ok(None) => {
-                    st.blocked.push_back(section);
-                    None
-                }
-                Err(_) => {
-                    frame_error(
-                        &mut st,
-                        QPACK_DECOMPRESSION_FAILED,
-                        "invalid blocked QPACK section",
-                    );
-                    return;
-                }
+            if section.prefix.required_insert_count > st.qpdec.insert_count() {
+                st.blocked.push_back(section);
+                None
+            } else {
+                st.req.get_mut(&section.sid).unwrap().headers_blocked = false;
+                Some(section.sid)
             }
         };
-        if let Some((sid, fields)) = ready {
-            on_fields(sock, sid, &fields);
-            // This is the physical receive socket, including split pairs.
-            // Resume before reading FIN or any following DATA/trailer frame.
+        if let Some(sid) = ready {
+            req_parse_with(sock, sid, &read_context(sock, sid));
+            // Parse retained data now, and resume QUIC reads on the physical
+            // receive socket next pump iteration. FIN cannot overtake HEADERS.
+            let mut st = sock.st.lock().unwrap();
+            if st.req.contains_key(&sid) {
+                mark_read_paused(&mut st, sid);
+            }
             sock.read_ready.store(true, Ordering::Release);
         }
     }
@@ -2232,9 +2253,12 @@ fn req_parse(sock: &Arc<Xhttp3Socket>, sid: StreamId) -> bool {
 /// staging buffer; it is never silently discarded to obtain flow credit.
 fn req_parse_with(sock: &Arc<Xhttp3Socket>, sid: StreamId, context: &ReadContext) -> bool {
     loop {
+        if context.abandoned() {
+            return false;
+        }
         enum Ev {
             Data(Arc<Xh3Member>, receive::Chunk),
-            Frame(u64, Vec<u8>),
+            Header(HeaderStep),
             Error(u64, &'static str),
             Wait,
             Again,
@@ -2245,7 +2269,8 @@ fn req_parse_with(sock: &Arc<Xhttp3Socket>, sid: StreamId, context: &ReadContext
                 return false;
             }
             st.paused_reads.remove(&sid);
-            let Some(r) = st.req.get_mut(&sid) else {
+            let H3St { req, qpdec, .. } = &mut *st;
+            let Some(r) = req.get_mut(&sid) else {
                 return false;
             };
             if r.headers_blocked {
@@ -2301,12 +2326,18 @@ fn req_parse_with(sock: &Arc<Xhttp3Socket>, sid: StreamId, context: &ReadContext
                         r.cur = (len != n as u64).then_some((typ, len - n as u64));
                         Ev::Again
                     }
-                } else if (r.buf.len() as u64) < len {
-                    Ev::Wait
                 } else {
-                    let payload: Vec<u8> = r.buf.drain(..len as usize).collect();
-                    r.cur = None;
-                    Ev::Frame(typ, payload)
+                    match header_step(qpdec, r) {
+                        Ok(step) => Ev::Header(step),
+                        Err(error) => Ev::Error(
+                            if h3::qpack::is_size_error(&error) {
+                                H3_EXCESSIVE_LOAD
+                            } else {
+                                QPACK_DECOMPRESSION_FAILED
+                            },
+                            "invalid or oversized QPACK field",
+                        ),
+                    }
                 }
             } else {
                 match frame_hdr(&r.buf) {
@@ -2323,8 +2354,8 @@ fn req_parse_with(sock: &Arc<Xhttp3Socket>, sid: StreamId, context: &ReadContext
                         } else if typ == h3::FRAME_DATA {
                             r.data_rem = len;
                             Ev::Again
-                        } else if len == 0 {
-                            Ev::Frame(typ, Vec::new())
+                        } else if len == 0 && typ != h3::FRAME_HEADERS {
+                            Ev::Again
                         } else {
                             r.cur = Some((typ, len));
                             Ev::Again
@@ -2342,10 +2373,26 @@ fn req_parse_with(sock: &Arc<Xhttp3Socket>, sid: StreamId, context: &ReadContext
             Ev::Wait => return false,
             Ev::Again => continue,
             Ev::Data(member, chunk) => member.deliver_chunk(chunk),
-            Ev::Frame(typ, payload) => {
-                if typ == h3::FRAME_HEADERS {
-                    decode_block(sock, sid, payload);
+            Ev::Header(HeaderStep::Wait) => return false,
+            Ev::Header(HeaderStep::Again) => continue,
+            Ev::Header(HeaderStep::Field(field)) => on_field(sock, sid, &field),
+            Ev::Header(HeaderStep::Done(required)) => {
+                acknowledge_section(&mut sock.st.lock().unwrap(), sid, required);
+                on_fields_end(sock, sid);
+            }
+            Ev::Header(HeaderStep::Blocked(prefix)) => {
+                let mut st = sock.st.lock().unwrap();
+                if st.blocked.len() >= QPACK_BLOCKED_STREAMS {
+                    frame_error(
+                        &mut st,
+                        QPACK_DECOMPRESSION_FAILED,
+                        "too many blocked streams",
+                    );
+                    return false;
                 }
+                st.blocked.push_back(BlockedSection { sid, prefix });
+                mark_read_paused(&mut st, sid);
+                return true;
             }
         }
     }
@@ -2495,7 +2542,7 @@ fn on_req_readable(sock: &Arc<Xhttp3Socket>, q: &mut Quic, sid: StreamId) {
         if send_protocol_error(sock, q) {
             return;
         }
-        if paused {
+        if paused || context.abandoned() {
             return;
         }
         let room = context.room().min(scratch.len());
@@ -3996,6 +4043,133 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             assert!(snapshot.0 <= QPACK_FEEDBACK_LIMIT + 10);
             assert_eq!(snapshot.1, Some(H3_EXCESSIVE_LOAD));
         }
+    }
+
+    #[test]
+    fn h3_header_blocks_on_prefix_before_entire_section_arrives() {
+        let (sock, _stream, sid) = receive_fixture();
+        let mut wire = vec![1];
+        h3::put_varint(&mut wire, 64 * 1024 * 1024);
+        wire.extend_from_slice(&[2, 0x80]);
+        sock.st.lock().unwrap().req.get_mut(&sid).unwrap().buf = wire;
+        assert!(
+            req_parse(&sock, sid),
+            "must stop reading as soon as RIC blocks"
+        );
+        let retained = sock.st.lock().unwrap().req[&sid].buf.len();
+        assert!(retained <= 2);
+    }
+
+    #[test]
+    fn h3_header_streams_fields_without_retaining_whole_section() {
+        let (sock, _stream, sid) = receive_fixture();
+        let mut wire = vec![1];
+        h3::put_varint(&mut wire, 64 * 1024 * 1024);
+        wire.extend_from_slice(&[0, 0, 0xd9]);
+        sock.st.lock().unwrap().req.get_mut(&sid).unwrap().buf = wire;
+        req_parse(&sock, sid);
+        for _ in 0..256 {
+            let fields = [0x21, b'x', 1, b'y'].repeat(4096);
+            sock.st
+                .lock()
+                .unwrap()
+                .req
+                .get_mut(&sid)
+                .unwrap()
+                .buf
+                .extend_from_slice(&fields);
+            assert!(!req_parse(&sock, sid));
+            let retained = sock.st.lock().unwrap().req[&sid].buf.len();
+            assert!(
+                retained < 16,
+                "retained {retained} bytes of complete fields"
+            );
+        }
+    }
+
+    #[test]
+    fn h3_header_rejects_native_literal_limits_before_reading_payload() {
+        for (name, huffman, length) in [
+            (true, false, 257),
+            (true, true, 161),
+            (false, false, 65537),
+            (false, true, 40961),
+        ] {
+            let (sock, _stream, sid) = receive_fixture();
+            let mut wire = vec![1];
+            h3::put_varint(&mut wire, 128 * 1024);
+            wire.extend_from_slice(&[0, 0]);
+            if name {
+                pint(&mut wire, length, 3, if huffman { 0x28 } else { 0x20 });
+            } else {
+                wire.extend_from_slice(&[0x21, b'x']);
+                pint(&mut wire, length, 7, if huffman { 0x80 } else { 0 });
+            }
+            sock.st.lock().unwrap().req.get_mut(&sid).unwrap().buf = wire;
+            req_parse(&sock, sid);
+            let code = sock.st.lock().unwrap().protocol_error;
+            assert_eq!(
+                code,
+                Some(H3_EXCESSIVE_LOAD),
+                "literal name={name}, Huffman={huffman}"
+            );
+        }
+    }
+
+    #[test]
+    fn h3_header_fragmented_literal_at_native_limit_remains_valid() {
+        let (sock, mut stream, sid) = receive_fixture();
+        let mut block = vec![0, 0, 0xd9];
+        pint(&mut block, 256, 3, 0x20);
+        block.extend(std::iter::repeat_n(b'x', 256));
+        pint(&mut block, 65536, 7, 0);
+        block.extend(std::iter::repeat_n(b'y', 65536));
+        let mut wire = h3::frame(h3::FRAME_HEADERS, &block);
+        wire.extend_from_slice(&h3::frame(h3::FRAME_DATA, b"body"));
+        for chunk in wire.chunks(1023) {
+            sock.st
+                .lock()
+                .unwrap()
+                .req
+                .get_mut(&sid)
+                .unwrap()
+                .buf
+                .extend_from_slice(chunk);
+            assert!(!req_parse(&sock, sid));
+        }
+        let dead = sock.st.lock().unwrap().dead.clone();
+        assert!(dead.is_none(), "{dead:?}");
+        let mut body = [0; 4];
+        stream.read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"body");
+    }
+
+    #[test]
+    fn h3_header_partial_prefix_freezes_required_insert_count() {
+        let (sock, _stream, sid) = receive_fixture();
+        // RIC=1 arrives separately from the Base, before the encoder can
+        // cycle its wrapping count and evict the originally referenced entry.
+        sock.st.lock().unwrap().req.get_mut(&sid).unwrap().buf = vec![1, 3, 2];
+        assert!(!req_parse(&sock, sid));
+        let mut instructions = qpack_status_insert(b"200");
+        instructions.extend(std::iter::repeat_n(0, 256));
+        sock.st
+            .lock()
+            .unwrap()
+            .qpdec
+            .feed_encoder(&instructions)
+            .unwrap();
+        sock.st
+            .lock()
+            .unwrap()
+            .req
+            .get_mut(&sid)
+            .unwrap()
+            .buf
+            .extend_from_slice(&[0x80, 0x10]);
+        req_parse(&sock, sid);
+        let code = sock.st.lock().unwrap().protocol_error;
+        assert_eq!(code, Some(QPACK_DECOMPRESSION_FAILED));
     }
 
     #[test]

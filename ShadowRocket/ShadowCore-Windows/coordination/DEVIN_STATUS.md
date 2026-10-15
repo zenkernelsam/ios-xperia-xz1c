@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H3 incremental HEADERS release verified — 257662be
+
+- Current source `257662befa11008d5b1a534fb3737607c36399d4ec49c286133e9ab399da9be4`; 154 selected tests across XHTTP3/shared H3/DoQ/HTTP3/MASQUE/Hysteria pass, including 75 XHTTP3 tests and five header resource/prefix cases. Native encoded name/value limits are enforced before payload allocation, fields stream through a cursor, and even a split prefix freezes Required Insert Count before later encoder progress. Original red set: 1 pass / 3 failures.
+- Release `h3-header-v1`: build/import 0 / 282.10 s, 12,137,472 B, SHA `158f800cc8d311901a9f232291a3ce2efb0be7b49b84a8f21bb5b0268b7e819f`, no libunwind DLL. Independent 8 MiB aggregate headers grow 315,392 B versus old release 402,452,480 B; body/EOF/FIN all preserved. Nine header/QPACK release scenarios pass, including oversized field errors, dynamic/static feedback and blocked RESET.
+- Current 64 MiB receive/send recovery grows 573,440 / 294,912 B, full payload/SHA/FIN verified; six Xray c8 mode/direction cells pass. `h3-header-release-v1-assessment.json`; report `docs/H3_HEADER_STREAMING_2026-10-16.md`. All owned builds/tests/probes terminal. No overall CPU/throughput or original-runtime parity claim.
+- NEXT full HTTP header/message semantics and DATA/trailer/Content-Length checks, then control/critical-stream lifecycle and streaming uni input/native encoder-work guard. Non-UTF-8 field fidelity, complete retirement/long-run/loss/reordering/256-flow, earlier intermittent timeouts/slow sample and original runtime parity remain open. Goal WORKING.
+
 ### H3 QPACK ordering, errors and blocked RESET released — 270df2c0
 
 - Current source `270df2c067ff12508180693e0e1a1450176a6f58abfcad0fff55224a2a6f7fa3`; `h3-qpack-v4-xhttp3.json`: 70 H3 passes. Thirteen QPACK checks pass, including malformed sections, dynamic/static ACKs, 100 blocked streams, bounded feedback, frozen insert-count wrap, reference bounds, partial encoder progress and cancellation. The preceding 9644ca5e source also passed 167 selected checks; these are not all relabeled as current-source results.
