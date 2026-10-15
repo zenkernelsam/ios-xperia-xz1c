@@ -2,6 +2,14 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H2 admission/completion and writer predicates production verified — eefecba4; goal remains WORKING
+
+- Code0ee26bf9; releaseSHAffd2ded0,12,016,128B,382.57s/build0/import0.607 checks/27 runs pass. Current22 configs/88 cells/264 timed+88 warmups/64 idle connections verified for bytes/SHA/EOF/cleanup/resources (`h2-admission-predicate-integrity-v1.json`).
+- Current zero-window64MiB restore passes SHA/END/EOF;before private growth67,633,152B,current258,048B/peak3,993,600B. Do not generalize to all process RAM or untested virtual carrier chains.
+- Control-only spurious wake red71/1 is repaired. Timed blocked retries33,181→16,704 (-49.7%);v9→predicate paired ratio0.992. Current VMess/H2 U/c1 vs Windows write-foundation ratio0.958;runtime performance acceptance remains open,not original PacketTunnel equality. Prior reverse/P-core/A-A/module evidence remains separate.
+- All owned jobs are terminal;no build or benchmark needs resuming. Next:focused H2 receive flow-control/invalid-frame boundaries or reproduced TLS short-transfer stalls,then long-run/loss/256-flow/registry evidence. Current screen's unmodified Trojan U/c1 has42.69MiB/s low samples;preserve them.
+- Current reports:docs/H2_SEND_ADMISSION_2026-10-14.md;docs/PROTOCOL_CORE_STATUS_2026-10-13.md;docs/FOCUSED_AUDIT_HANDOFF_2026-10-12.md. Goal is incomplete/WORKING. Do not restart79-document audit or revive historical next-action paragraphs below.
+
 ### H2 writer wait predicates pass607 checks; production comparison NEXT
 
 - 294b475d productionSHAf9fcec54,12,015,616B,254s/build0/import0;22 configs/88 cells/264 timed+88 warmups/64 idle connections pass identity,bytes/SHA/EOF/cleanup/resource verification (`h2-admission-production-integrity-v2.json`). Current same-source zero-window64MiB recovery passes;private growth217,088B/peak3,989,504B.
