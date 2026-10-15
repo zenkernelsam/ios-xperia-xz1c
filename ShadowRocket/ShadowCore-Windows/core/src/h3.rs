@@ -298,6 +298,27 @@ pub mod qpack {
         out.push(value as u8);
     }
 
+    /// Our encoder never inserts dynamic entries. The peer may cancel an
+    /// unreferenced stream, but cannot acknowledge a section or an insertion.
+    pub fn feed_static_decoder(buf: &[u8]) -> io::Result<usize> {
+        let mut off = 0;
+        while off < buf.len() {
+            if buf[off] & 0xc0 != 0x40 {
+                return Err(invalid_data(
+                    "qpack: feedback for nonexistent dynamic references",
+                ));
+            }
+            let start = off;
+            let Some(sid) = get_int(buf, &mut off, 0x3f)? else {
+                return Ok(start);
+            };
+            if sid >= 1 << 62 {
+                return Err(invalid_data("qpack: cancellation stream ID overflow"));
+            }
+        }
+        Ok(off)
+    }
+
     #[derive(Debug)]
     struct LiteralTooLarge;
 

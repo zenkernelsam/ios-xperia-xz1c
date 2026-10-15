@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H3 control input and critical-stream release verified — 573125aa
+
+- Current source `573125aaaa7d0620f6360d147ff48278c0c7ed12caae73581f01460864e081f4`; 94 XHTTP3 tests pass, including nine control tests. Uni reads parse at 8192-byte boundaries, unknown control payloads skip, SETTINGS/GOAWAY parse incrementally, all critical FIN/reset/STOP and duplicate-role cases fail explicitly, and static encoder feedback/128 KiB encoder-work guard are enforced.
+- Release `h3-control-v1`: build/import 0 / 296.63 s, 12,152,320 B, SHA `0e733080e04c213546be552f0725b5c200c34d17d2d2906d86a63a574eeb2f7f`, no libunwind DLL. Twenty-one independent control cases pass. Unknown 8 MiB control extension grows 274,432 B vs old release 23,498,752 B; four header/QPACK/message positives and six Xray c8 mode/direction cells pass. 64 MiB receive/send recovery grows 573,440 / 294,912 B with full payload/SHA/FIN.
+- `h3-control-release-v1-assessment.json`; report `docs/H3_CONTROL_STREAMS_2026-10-16.md`. All owned jobs terminal; no overall CPU/throughput or original-runtime parity claim.
+- NEXT QPACK raw-byte fidelity/copy review: dyn_table still stores Strings produced by UTF-8 replacement, so a one-byte 0xff value can count as three bytes and falsely exceed table capacity. Native dtable_dynamic_add checks original rcbuf byte lengths plus 32 and shares name buffers. Also inspect avoidable per-field literal allocations. Native rate limiting, outbound peer field-size enforcement, complete GOAWAY/retirement, long-run/loss/reordering/256-flow and prior unrelated timeouts/slow sample remain open. Goal WORKING.
+
 ### H3 response message release verified — f029d6cc
 
 - Current source `f029d6cc5dddfe7350f16567354d0d4000381191e619bf54b37f26b04d239af1`; 85 XHTTP3 tests pass, including ten message checks. Invalid DATA/trailer order closes the connection with 0x105; malformed fields/lengths reset only the affected request with 0x10e. Same-socket healthy-member isolation is checked. Native REMOVE_HTTP_HEADER, trailer Content-Length removal, TE: trailers and non-200 XHTTP rejection behavior are preserved.

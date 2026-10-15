@@ -64,6 +64,7 @@
 //! copy. Acceptance publishes didWrite; the byte charge and native ACK
 //! gate remain until QUIC releases the last slice after ACK or reset.
 
+mod control;
 mod message;
 mod receive;
 
@@ -747,7 +748,10 @@ struct H3St {
     uni_pending: HashMap<StreamId, Vec<u8>>,
     /// Peer uni stream → H3 stream type once classified.
     uni_role: HashMap<StreamId, u64>,
-    ctrl_buf: Vec<u8>,
+    control: control::Parser,
+    peer_uni_seen: u8,
+    decoder_input: Vec<u8>,
+    encoder_work: usize,
     got_peer_settings: bool,
     enc_buf: Vec<u8>,
     qpdec: h3::qpack::Decoder,
@@ -759,6 +763,7 @@ struct H3St {
     dec_out: Vec<u8>,
     dec_sid: Option<StreamId>,
     ctrl_sid: Option<StreamId>,
+    enc_sid: Option<StreamId>,
     goaway: bool,
     dead: Option<String>,
     protocol_error: Option<u64>,
@@ -833,7 +838,10 @@ impl Xhttp3Socket {
                 sid_member: HashMap::new(),
                 uni_pending: HashMap::new(),
                 uni_role: HashMap::new(),
-                ctrl_buf: Vec::new(),
+                control: control::Parser::default(),
+                peer_uni_seen: 0,
+                decoder_input: Vec::new(),
+                encoder_work: 0,
                 got_peer_settings: false,
                 enc_buf: Vec::new(),
                 qpdec: h3::qpack::Decoder::new(),
@@ -842,6 +850,7 @@ impl Xhttp3Socket {
                 dec_out: Vec::new(),
                 dec_sid: None,
                 ctrl_sid: None,
+                enc_sid: None,
                 goaway: false,
                 dead: None,
                 protocol_error: None,
@@ -1158,7 +1167,10 @@ impl Xhttp3Socket {
             st.sid_member.clear();
             st.uni_pending.clear();
             st.uni_role.clear();
-            st.ctrl_buf.clear();
+            st.control = control::Parser::default();
+            st.peer_uni_seen = 0;
+            st.decoder_input.clear();
+            st.encoder_work = 0;
             st.got_peer_settings = false;
             st.enc_buf.clear();
             st.qpdec = h3::qpack::Decoder::new();
@@ -1167,6 +1179,7 @@ impl Xhttp3Socket {
             st.dec_out.clear();
             st.dec_sid = None;
             st.ctrl_sid = None;
+            st.enc_sid = None;
             st.goaway = false;
             st.dead = None;
             st.protocol_error = None;
@@ -2441,7 +2454,11 @@ fn req_parse_with(sock: &Arc<Xhttp3Socket>, sid: StreamId, context: &ReadContext
             Ev::Header(HeaderStep::Again) => continue,
             Ev::Header(HeaderStep::Field(field)) => on_field(sock, sid, &field),
             Ev::Header(HeaderStep::Done(required, outcome)) => {
-                acknowledge_section(&mut sock.st.lock().unwrap(), sid, required);
+                {
+                    let mut st = sock.st.lock().unwrap();
+                    acknowledge_section(&mut st, sid, required);
+                    st.encoder_work = 0;
+                }
                 match outcome {
                     Ok(()) => on_fields_end(sock, sid),
                     Err(error) => {
@@ -2478,100 +2495,149 @@ fn frame_hdr(buf: &[u8]) -> Option<(u64, u64, usize)> {
 /// `recv_uni` classification — the first varint on a peer uni stream is
 /// its H3 stream type; route its payload by role after that.
 fn on_uni_readable(sock: &Arc<Xhttp3Socket>, q: &mut Quic, sid: StreamId) {
-    let mut data = Vec::new();
-    let mut fin = false;
-    let mut scratch = [0u8; 8192];
+    let mut scratch = [0; 8192];
     loop {
         match q.stream_read(sid, &mut scratch) {
             Ok(0) => {
-                fin = true;
-                break;
+                end_uni(sock, sid);
+                q.retire_receive(sid);
+                send_protocol_error(sock, q);
+                return;
             }
-            Ok(n) => data.extend_from_slice(&scratch[..n]),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-            Err(_) => {
-                fin = true;
-                break;
-            }
-        }
-    }
-    if data.is_empty() && !fin {
-        return;
-    }
-    let mut st = sock.st.lock().unwrap();
-    if let Some(role) = st.uni_role.get(&sid).copied() {
-        match role {
-            t if t == h3::STREAM_CONTROL => {
-                st.ctrl_buf.extend_from_slice(&data);
-            }
-            t if t == h3::STREAM_QPACK_ENC => {
-                st.enc_buf.extend_from_slice(&data);
-            }
-            _ => {}
-        }
-    } else {
-        let classified = {
-            let p = st.uni_pending.entry(sid).or_default();
-            p.extend_from_slice(&data);
-            h3::get_varint(p).map(|(role, n)| (role, p[n..].to_vec()))
-        };
-        if let Some((role, rest)) = classified {
-            st.uni_role.insert(sid, role);
-            st.uni_pending.remove(&sid);
-            match role {
-                t if t == h3::STREAM_CONTROL => st.ctrl_buf.extend_from_slice(&rest),
-                t if t == h3::STREAM_QPACK_ENC => st.enc_buf.extend_from_slice(&rest),
-                _ => {}
-            }
-        }
-    }
-    if fin {
-        let role = st.uni_role.get(&sid).copied();
-        st.uni_pending.remove(&sid);
-        st.uni_role.remove(&sid);
-        if role == Some(h3::STREAM_CONTROL) || (!st.got_peer_settings && role.is_none()) {
-            // The control stream (or an unclassified uni stream that may
-            // have been it) died — the conn is effectively unusable.
-            st.dead = Some("xhttp h3 control stream closed".into());
-        }
-    }
-    drop(st);
-    // Control-stream frames — first must be SETTINGS.
-    if fin {
-        q.retire_receive(sid);
-    }
-    let mut progressed = true;
-    while progressed {
-        progressed = false;
-        let mut st = sock.st.lock().unwrap();
-        if let Some((typ, _payload)) = h3::pop_frame(&mut st.ctrl_buf) {
-            progressed = true;
-            if !st.got_peer_settings {
-                if typ == h3::FRAME_SETTINGS {
-                    st.got_peer_settings = true;
-                } else {
-                    st.dead = Some("xhttp h3 missing settings".into());
+            Ok(n) => {
+                let stop_unknown = feed_uni_data(sock, sid, &scratch[..n]);
+                if send_protocol_error(sock, q) {
+                    return;
                 }
-            } else if typ == 0x7 {
-                // GOAWAY — `isAvailable` false; in-flight streams continue.
-                st.goaway = true;
+                if stop_unknown {
+                    let _ = q.stream_stop(sid, 0x103);
+                    q.retire_receive(sid);
+                    return;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
+            Err(_) => {
+                end_uni(sock, sid);
+                q.retire_receive(sid);
+                send_protocol_error(sock, q);
+                return;
             }
         }
-        drop(st);
     }
-    // Encoder-stream instructions — feed QPACK, then retry stashed blocks.
-    feed_qpack_encoder(sock);
+}
+
+/// Return true for an unknown stream type, which the native client stops
+/// with 0x103. Retain at most one partial eight-byte stream-type varint.
+fn feed_uni_data(sock: &Arc<Xhttp3Socket>, sid: StreamId, mut data: &[u8]) -> bool {
+    let encoder = {
+        let mut st = sock.st.lock().unwrap();
+        if st.dead.is_some() {
+            return false;
+        }
+        let role = if let Some(role) = st.uni_role.get(&sid).copied() {
+            role
+        } else {
+            let pending = st.uni_pending.entry(sid).or_default();
+            if pending.is_empty() {
+                let Some((&first, rest)) = data.split_first() else {
+                    return false;
+                };
+                pending.push(first);
+                data = rest;
+            }
+            let needed = 1usize << (pending[0] >> 6);
+            let take = (needed - pending.len()).min(data.len());
+            pending.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            let Some((role, _)) = h3::get_varint(pending) else {
+                return false;
+            };
+            st.uni_pending.remove(&sid);
+            let bit = match role {
+                0 => 1,
+                2 => 2,
+                3 => 4,
+                1 => {
+                    frame_error(&mut st, 0x103, "unsupported push stream");
+                    return false;
+                }
+                _ => return true,
+            };
+            if st.peer_uni_seen & bit != 0 {
+                frame_error(&mut st, 0x103, "duplicate critical stream");
+                return false;
+            }
+            st.peer_uni_seen |= bit;
+            st.uni_role.insert(sid, role);
+            role
+        };
+        match role {
+            h3::STREAM_CONTROL => {
+                if let Err(error) = st.control.feed(data) {
+                    frame_error(&mut st, error.code, error.reason);
+                }
+                st.got_peer_settings = st.control.settings_complete;
+                st.goaway |= st.control.goaway.is_some();
+                false
+            }
+            h3::STREAM_QPACK_ENC => {
+                // Native read_encoder allows 128 KiB of instructions since
+                // the last completed field section, then returns -402.
+                st.encoder_work = st.encoder_work.saturating_add(data.len());
+                if st.encoder_work > 128 * 1024 {
+                    frame_error(
+                        &mut st,
+                        QPACK_ENCODER_STREAM_ERROR,
+                        "QPACK encoder work limit exceeded",
+                    );
+                    return false;
+                }
+                st.enc_buf.extend_from_slice(data);
+                true
+            }
+            h3::STREAM_QPACK_DEC => {
+                let mut buf = std::mem::take(&mut st.decoder_input);
+                buf.extend_from_slice(data);
+                match h3::qpack::feed_static_decoder(&buf) {
+                    Ok(used) => {
+                        buf.drain(..used);
+                        st.decoder_input = buf;
+                    }
+                    Err(_) => frame_error(&mut st, 0x202, "invalid QPACK decoder instruction"),
+                }
+                false
+            }
+            _ => unreachable!(),
+        }
+    };
+    if encoder {
+        feed_qpack_encoder(sock);
+    }
+    false
+}
+
+fn end_uni(sock: &Arc<Xhttp3Socket>, sid: StreamId) {
+    let mut st = sock.st.lock().unwrap();
+    let role = st.uni_role.remove(&sid);
+    let partial = st
+        .uni_pending
+        .remove(&sid)
+        .is_some_and(|buf| !buf.is_empty());
+    if matches!(role, Some(0 | 2 | 3)) {
+        frame_error(&mut st, 0x104, "critical unidirectional stream ended");
+    } else if partial {
+        frame_error(&mut st, 0x101, "truncated unidirectional stream type");
+    }
 }
 
 fn feed_qpack_encoder(sock: &Arc<Xhttp3Socket>) {
     let fed = {
         let mut st = sock.st.lock().unwrap();
-        let buf = std::mem::take(&mut st.enc_buf);
+        let mut buf = std::mem::take(&mut st.enc_buf);
         match st.qpdec.feed_encoder(&buf) {
             Ok(consumed) => {
-                if consumed < buf.len() {
-                    st.enc_buf = buf[consumed..].to_vec();
-                }
+                buf.drain(..consumed);
+                st.enc_buf = buf;
                 consumed > 0
             }
             Err(_) => {
@@ -2601,6 +2667,15 @@ fn feed_qpack_encoder(sock: &Arc<Xhttp3Socket>) {
 
 /// `Readable` on a request stream — buffer, parse, then FIN/reset close.
 fn on_req_readable(sock: &Arc<Xhttp3Socket>, q: &mut Quic, sid: StreamId) {
+    if sid.initiator() == quinn_proto::Side::Server {
+        frame_error(
+            &mut sock.st.lock().unwrap(),
+            0x103,
+            "peer opened a bidirectional stream",
+        );
+        send_protocol_error(sock, q);
+        return;
+    }
     if q.stream_received_reset(sid).is_some() {
         close_quic_stream(sock, q, sid);
         return;
@@ -2707,6 +2782,7 @@ fn setup_h3(sock: &Arc<Xhttp3Socket>, q: &mut Quic) -> io::Result<()> {
         .map_err(|e| io::Error::new(e.kind(), format!("xhttp h3 decoder stream: {e}")))?;
     let mut st = sock.st.lock().unwrap();
     st.ctrl_sid = Some(ctrl);
+    st.enc_sid = Some(enc);
     st.dec_sid = Some(dec);
     Ok(())
 }
@@ -2911,7 +2987,19 @@ fn h3_pump(mut q: Quic, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp3Socket>) {
             on_send_done(&sock, sid);
         }
         while let Some(sid) = q.take_stopped() {
-            close_quic_stream(&sock, &mut q, sid);
+            let critical = {
+                let st = sock.st.lock().unwrap();
+                [st.ctrl_sid, st.enc_sid, st.dec_sid].contains(&Some(sid))
+            };
+            if critical {
+                frame_error(
+                    &mut sock.st.lock().unwrap(),
+                    0x104,
+                    "peer stopped a critical stream",
+                );
+            } else {
+                close_quic_stream(&sock, &mut q, sid);
+            }
         }
         while q.take_writable().is_some() {}
         // Newly-accepted peer streams → drain readable ones.
@@ -2919,10 +3007,11 @@ fn h3_pump(mut q: Quic, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp3Socket>) {
             if sid.dir() == quinn_proto::Dir::Uni {
                 on_uni_readable(&sock, &mut q, sid);
             } else {
-                // A peer bidi stream isn't part of the H3 dialect — drain
-                // it so it can't stall the endpoint.
-                let mut b = [0u8; 8192];
-                let _ = q.stream_read(sid, &mut b);
+                frame_error(
+                    &mut sock.st.lock().unwrap(),
+                    0x103,
+                    "peer opened a bidirectional stream",
+                );
             }
         }
         if send_protocol_error(&sock, &mut q) {
@@ -4450,6 +4539,87 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             )
         };
         assert_eq!(snapshot, (true, 1));
+    }
+
+    #[test]
+    fn h3_control_duplicate_critical_roles_are_connection_errors() {
+        for role in [0, 2, 3] {
+            let (sock, _stream, _) = header_fixture();
+            let first = StreamId::new(quinn_proto::Side::Server, Dir::Uni, 0);
+            let second = StreamId::new(quinn_proto::Side::Server, Dir::Uni, 1);
+            assert!(!feed_uni_data(&sock, first, &[role]));
+            assert!(!feed_uni_data(&sock, second, &[role]));
+            let code = sock.st.lock().unwrap().protocol_error;
+            assert_eq!(code, Some(0x103));
+        }
+    }
+
+    #[test]
+    fn h3_control_fin_on_each_critical_role_is_fatal() {
+        for role in [0, 2, 3] {
+            let (sock, _stream, _) = header_fixture();
+            let sid = StreamId::new(quinn_proto::Side::Server, Dir::Uni, 0);
+            feed_uni_data(&sock, sid, &[role]);
+            end_uni(&sock, sid);
+            let code = sock.st.lock().unwrap().protocol_error;
+            assert_eq!(code, Some(0x104));
+        }
+    }
+
+    #[test]
+    fn h3_control_partial_type_and_unknown_stream_retention() {
+        let (sock, _stream, _) = header_fixture();
+        let first = StreamId::new(quinn_proto::Side::Server, Dir::Uni, 0);
+        end_uni(&sock, first); // Native accepts an untyped empty stream.
+        let dead = sock.st.lock().unwrap().dead.clone();
+        assert!(dead.is_none());
+        let unknown = [vec![0x21], vec![0x5a; 1024 * 1024]].concat();
+        assert!(feed_uni_data(&sock, first, &unknown));
+        let retained = {
+            let st = sock.st.lock().unwrap();
+            (st.uni_pending.len(), st.uni_role.len())
+        };
+        assert_eq!(retained, (0, 0));
+        feed_uni_data(&sock, first, &[0x40]);
+        end_uni(&sock, first);
+        let code = sock.st.lock().unwrap().protocol_error;
+        assert_eq!(code, Some(0x101));
+    }
+
+    #[test]
+    fn h3_control_decoder_allows_cancellation_but_not_false_ack() {
+        let (sock, _stream, _) = header_fixture();
+        let sid = StreamId::new(quinn_proto::Side::Server, Dir::Uni, 0);
+        feed_uni_data(&sock, sid, &[3, 0x7f]); // partial cancellation of sid 63
+        feed_uni_data(&sock, sid, &[0]);
+        let snapshot = {
+            let st = sock.st.lock().unwrap();
+            (st.decoder_input.len(), st.dead.is_none())
+        };
+        assert_eq!(snapshot, (0, true));
+        feed_uni_data(&sock, sid, &[0x80]);
+        let code = sock.st.lock().unwrap().protocol_error;
+        assert_eq!(code, Some(0x202));
+        assert!(h3::qpack::feed_static_decoder(&[0]).is_err());
+    }
+
+    #[test]
+    fn h3_control_encoder_work_limit_resets_only_on_completed_headers() {
+        let (sock, _stream, request) = header_fixture();
+        let sid = StreamId::new(quinn_proto::Side::Server, Dir::Uni, 0);
+        let mut wire = vec![2];
+        wire.extend_from_slice(&qpack_status_insert(b"200"));
+        feed_uni_data(&sock, sid, &wire);
+        feed_uni_data(&sock, sid, &[0; 65536]);
+        qpack_request_headers(&sock, request, &[0, 0, 0xd9]);
+        let used = sock.st.lock().unwrap().encoder_work;
+        assert_eq!(used, 0);
+        feed_uni_data(&sock, sid, &[0; 65536]);
+        let code = sock.st.lock().unwrap().protocol_error;
+        assert!(code.is_none());
+        feed_uni_data(&sock, sid, &[0; 65537]);
+        let code = sock.st.lock().unwrap().protocol_error;
+        assert_eq!(code, Some(0x201));
     }
 
     #[test]
