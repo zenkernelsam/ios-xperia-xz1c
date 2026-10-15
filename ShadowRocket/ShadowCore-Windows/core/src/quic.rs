@@ -62,6 +62,20 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Socket read scratch size — a full-size UDP datagram plus headroom.
 const RX_CAP: usize = 65536;
+const RX_ARENA: usize = 2 * RX_CAP;
+
+fn prepare_receive_buffer(buffer: &mut BytesMut) {
+    // A shared BytesMut cannot reclaim its prefix. Resizing a drained 64 KiB
+    // buffer otherwise allocates another 64 KiB and copies the unused tail
+    // for every retained small datagram. Leave a full receive window behind
+    // at least 64 KiB of packed datagrams before rotating to a new arena.
+    if buffer.capacity() < RX_CAP {
+        *buffer = BytesMut::with_capacity(RX_ARENA);
+    }
+    if buffer.len() < RX_CAP {
+        buffer.resize(RX_CAP, 0);
+    }
+}
 
 /// `poll` accepts whole milliseconds. Rounding a future deadline down to
 /// zero busy-spins until it expires; very long waits must not wrap negative.
@@ -298,9 +312,8 @@ pub struct Quic {
     /// optional end-of-connection diagnostics distinguish these from path loss.
     send_blocked: u64,
     tx_scratch: Vec<u8>,
-    /// Inbound scratch — a `BytesMut` so each received datagram is handed to
-    /// `Endpoint::handle` as a `split_to` view (refcount bump, no memcpy);
-    /// `Vec<u8>` would force a `BytesMut::from` copy per packet.
+    /// Receive window carved from shared arenas. Packet views retain packed
+    /// storage instead of pinning a fresh 64 KiB allocation per small packet.
     rx_scratch: BytesMut,
     ep_scratch: Vec<u8>,
     /// Reusable obfs buffer — `unwrap`/`wrap` need a `Vec`, so one per-packet
@@ -433,7 +446,7 @@ impl Quic {
             send_err: None,
             send_blocked: 0,
             tx_scratch: Vec::with_capacity(16384),
-            rx_scratch: BytesMut::zeroed(RX_CAP),
+            rx_scratch: BytesMut::with_capacity(RX_ARENA),
             ep_scratch: Vec::with_capacity(16384),
             obfs_scratch: Vec::with_capacity(2048),
             #[cfg(test)]
@@ -510,12 +523,9 @@ impl Quic {
         let now = Instant::now();
         // Inbound datagrams.
         loop {
-            // `split_to` drains scratch capacity; top it back up so the next
-            // `recv` always has a full datagram window. Realloc only once the
-            // backing block's tail is exhausted — amortized O(1).
-            if self.rx_scratch.len() < RX_CAP {
-                self.rx_scratch.resize(RX_CAP, 0);
-            }
+            // Keep a complete UDP receive window; rotate only after the
+            // arena has amortized its allocation over a batch of packets.
+            prepare_receive_buffer(&mut self.rx_scratch);
             match self.sock.io.recv(&mut self.rx_scratch[..]) {
                 Ok(0) => {}
                 Ok(n) => {
@@ -1373,6 +1383,46 @@ impl crate::io_util::Stream for QuicStream {
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quic_receive_arena_retained_datagrams_amortize_allocations() {
+        let mut scratch = bytes::BytesMut::zeroed(super::RX_CAP);
+        let mut retained = Vec::with_capacity(512);
+        let before = crate::alloc_count::count();
+        for index in 0..512 {
+            super::prepare_receive_buffer(&mut scratch);
+            scratch[..1200].fill((index % 251) as u8);
+            retained.push(scratch.split_to(1200));
+        }
+        let allocations = crate::alloc_count::count() - before;
+        eprintln!("512 retained UDP packets: {allocations} allocations");
+        for (index, packet) in retained.iter().enumerate() {
+            assert!(packet.iter().all(|byte| *byte == (index % 251) as u8));
+        }
+        assert!(
+            allocations <= 64,
+            "512 retained packets required {allocations} allocations"
+        );
+    }
+
+    #[test]
+    fn quic_receive_arena_keeps_full_datagram_capacity_and_retained_contents() {
+        let mut scratch = bytes::BytesMut::zeroed(super::RX_CAP);
+        scratch[..1200].fill(0x11);
+        let small = scratch.split_to(1200);
+        super::prepare_receive_buffer(&mut scratch);
+        assert_eq!(scratch.len(), super::RX_CAP);
+        scratch[..65507].fill(0x22);
+        let large = scratch.split_to(65507);
+        super::prepare_receive_buffer(&mut scratch);
+        assert_eq!(scratch.len(), super::RX_CAP);
+        scratch[..1200].fill(0x33);
+        let later = scratch.split_to(1200);
+        assert!(small.iter().all(|byte| *byte == 0x11));
+        assert_eq!(large.len(), 65507);
+        assert!(large.iter().all(|byte| *byte == 0x22));
+        assert!(later.iter().all(|byte| *byte == 0x33));
+    }
+
     use super::*;
     use crate::io_util::Stream;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};

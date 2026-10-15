@@ -2,6 +2,14 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### QUIC receive arenas verified; H3 receive growth under 1 MiB in debug — 01ebf513
+
+- Current source `01ebf51358c8a668ff28dab5c69a0ad983918650635634f4757f3e50912ecb8a`; `h2-receive-validation-v20-resumed.json` completes 768 selected checks / 31 logical groups. Original QUIC batch timed out at 300 s; its 19 completed tests plus the sole missing test passing serially at 746 s cover the unchanged executable/test inventory. Keep the original timeout and `quic-wire-flight-serial-v1.json`; no process was canceled and no assertion was removed.
+- Shared BytesMut resize was allocating/copying a fresh large buffer while packet slices were retained. QUIC now packs views into 128 KiB arenas while keeping a full 64 KiB receive window. 512 retained-datagram allocations: old 1023, new 21; content and full-size datagram checks pass. Applies to the common QUIC pump; no payload-copy fallback was added.
+- Debug `h3-receive-ownership-v2`: build 0 / 17.57 s, SHA `7d23d90625482e1741af0cc5c43a905bb6dd9520a506af1c70f7523503b46c4c`. Independent H3 receive 3 s hold growth 643,072 B; 13 s hold growth 737,280 B, active flow survives; upload regression growth 294,912 B. All full 64 MiB/SHA/request FIN/response EOF, source/binary stable, owned children terminal. Records `h3-receive-backlog-debug-v2`, `h3-receive-active-idle-debug-v2`, `h3-send-under-receive-debug-v2`.
+- Previous receive-quota-only debug grew 7,602,176 B; pre-fix release grew 68,608,000 B without receive backpressure. Preserve those results and profile distinctions. Report: `docs/H3_RECEIVE_FLOW_2026-10-16.md`.
+- NEXT release build `h3-receive-ownership-v1`, current resource/mode/performance checks, then final protocol screening and remaining bounds/lifecycle checks. All owned jobs terminal at this checkpoint. Goal WORKING; original runtime, complete headers/frame states, long-run/loss/reordering/256-flow and existing WS/late-throughput anomalies remain unverified.
+
 ### H3 receive backpressure implemented; retained datagram allocation next — 600f0f78
 
 - Current source `600f0f78d39bdb9cbd02a0ccf99d551d4204d365f1a2624582659177b391c1d6`; `h2-receive-validation-v19.json`: 748 passes / 30 runs, all exit 0 / source stable, including 48 H3 tests. Debug `h3-receive-ownership-v1` build 0 / 32.78 s, SHA `fb8794f8e195dfdbdf8c9754da1aca0fef3704226cbc9fa8d9aa30f5028155a1`.
