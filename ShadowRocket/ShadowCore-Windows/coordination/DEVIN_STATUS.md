@@ -2,6 +2,15 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### XHTTP ordering verified; send-byte backpressure is the current gap — 4325142f / 701 checks
+
+- Current source4325142f; h2-receive-validation-v10.json:701 passed/30 runs, all exit0/source stable. Debug build-debug-xhttp-open-order-v1.json SHAfc33a2b1 passed independent Xray H3 packet-up8-flow upload; earlier H2 packet-up U/D/c8 and H3 U/D debug checks also passed. Debug rates are not release acceptance.
+- Fixed H3 random send-buffer traversal, prequeued writes crossing native65-ACK gate, blocked-body/config copies (sendq red0/2), and H2/H3 opened-before-pending-replay race (open red0/2). The latter caused an invalid origin length prefix under8 flows. All failures and traces retained; debug-only SC_XHTTP_TRACE logging remains optional.
+- Concrete unmet goal: xhttp2-send-backlog-debug-v1/result.json. Established VLESS/XHTTP2 stream-one, SETTINGS(0) ACK,3s hold:peer application bytes0, client accepted all67,108,864B; private peak71,704,576B/growth67,502,080B. Restore completes64MiB/SHA/both END/EOF, but status=missing_backpressure. Do not label low memory passed.
+- NEXT read docs/XHTTP_SEND_OWNERSHIP_NEXT_2026-10-15.md and implement byte ownership/admission across pre-handshake pending, waiting HEADERS, DATA and unconfirmed output; real flush barriers and independent writer readiness/cancellation. Suggested existing Windows policy256KiB/member,2MiB/socket,32KiB writes is not yet implemented for XHTTP. Preserve protocol modes, pending-prefix order and completed state-machine fixes.
+- All owned jobs are terminal; no build/test/benchmark needs resuming. Latest release on disk is still h2-receive-v3/e897d269/SHA47535f4a, older than current source. New release, uniform-mask read/send memory probes, H2 pairs, Xray mode coverage and22-config screen remain pending after byte-admission fixes. Original/all-mode/long-run/loss/256-flow and earlier anomalies remain open; goal WORKING.
+
+
 ### XHTTP2 request admission and close scheduling — ee0ce101; 697 checks, debug probe next
 
 - Release h2-receive-v3 (e897d269/SHA47535f4a/12,042,240B/424.74s/build0/import0) fixed packet-up PONG/EOF, but16MiB upload timed out. Xray peer trace declares max250, shows~253 open requests and PROTOCOL_ERROR resets; canceled data could stall FIFO. Evidence:xhttp2-packet-up-bulk-diagnostic-v1/{peer.log,concurrent-streams.json}.

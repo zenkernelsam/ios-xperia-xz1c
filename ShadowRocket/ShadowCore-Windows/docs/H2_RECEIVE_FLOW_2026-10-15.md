@@ -1,6 +1,16 @@
 # H2 接收流控与分段解析
 
-当前为 WIP。源码指纹 `ee0ce1014a34d794e5f5ed5000e59beb152b610697584585a47a31e6836cc72c` 已通过 697 项检查、30 次运行（v8），进一步修补 XHTTP2 请求并发和关闭调度。当前改动尚待独立大流量与发布版复核，整体 PacketTunnel 复刻目标仍未完成。
+当前为 WIP。源码 `4325142fe1a93e494d1be6a2ae760db00f27a15db867503e7083e1d917b4acba` 通过 701 项检查、30 次运行（v10）。XHTTP2/H3 的独立大流量互通已有开发构建证据，但停发实验确认应用发送积压仍无有效字节上限。下一步见 [发送所有权交接](XHTTP_SEND_OWNERSHIP_NEXT_2026-10-15.md)。整体复刻与性能目标未完成。
+
+## HTTP/3 发送顺序与握手切换
+
+Xray HTTP/3 日志 `xhttp3-packet-up-peer-diagnostic-v1/peer.log` 报出 `packet queue is too large`。原版 `0x1001c8d70` 使用单个 currentWrite，`0x1001c8b24` 在确认队列达到 65 项时暂停写源。Windows pump 原先仍继续处理已排队写入，且 send_bufs 的 HashMap 遍历打乱了提交顺序。现改为按流创建顺序提交，尊重 pump 确认门槛，重试流限制时保留原缓冲而不复制；配置读取也避免每次写入整份克隆。`h2-receive-sendq-red.json` 为 0/2/exit101，修复后回归通过。
+
+八并发又暴露出握手切换竞态：opened 在旧 pending 重放前公布，新数据可越过请求前缀，源站因此解析出异常长度。HTTP/2 与 HTTP/3 现在持续重放待发送批次，只有在同一 member 锁下确认队列为空后才公布 opened。重放期间不持有 member 锁跨越序列化或 socket 回调。`h2-receive-open-red.json` 为 0/2/exit101，v10 中的可控交错用例与独立 HTTP/3 八并发均通过。
+
+开发构建实验保留于 `xhttp2-request-slots-debug-v1`、`xhttp2-request-slots-debug-D-v1`、`xhttp2-request-slots-debug-U-c8-v1`、`xhttp3-send-order-debug-U-c1-v1`、`xhttp3-send-order-debug-D-c1-v1`、`xhttp3-open-order-debug-U-c8-v1`。所有结果均包含完整性及 EOF，开发构建时序不冒充发布版性能。
+
+停发窗口的新实验 `xhttp2-send-backlog-debug-v1` 虽完整交付 64 MiB/SHA/EOF，却仍接受全部 64 MiB，私有内存增长约 64.4 MiB。因此发送字节额度、真实完成和非阻塞写就绪仍是当前未完成的首要事项。最新发布程序仍对应较早的 e897d269，不包含随后全部修补。
 
 ## 请求并发、关闭与发送队列
 

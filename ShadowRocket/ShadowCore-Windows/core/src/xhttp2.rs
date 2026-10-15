@@ -1845,15 +1845,27 @@ fn open_entry(sock: &Arc<Xhttp2Socket>, member: &Arc<Xh2Member>) {
     // `writePayload:` before handshake has nowhere to go in the binary;
     // the conn-level contract needs those bytes delivered once streams
     // exist (the member's protocol head is written immediately).
-    let pending = {
-        let mut mst = member.st.lock().unwrap();
-        mst.opened = true;
-        std::mem::take(&mut mst.pending)
-    };
-    for w in pending {
-        sock.write_data(member.id, &w);
-    }
+    replay_pending_member(&member, |bytes| sock.write_data(member.id, &bytes));
     sock.kick();
+}
+
+fn replay_pending_member(member: &Arc<Xh2Member>, mut replay: impl FnMut(Vec<u8>)) {
+    loop {
+        let pending = {
+            let mut state = member.st.lock().unwrap();
+            if state.pending.is_empty() {
+                // Publish only after every older batch has entered the same
+                // send path. Concurrent producers stay buffered until then.
+                state.opened = true;
+                return;
+            }
+            std::mem::take(&mut state.pending)
+        };
+        // No member lock spans serialization, callbacks, or socket locking.
+        for bytes in pending {
+            replay(bytes);
+        }
+    }
 }
 
 /// `addResolvedStreamWithId:` for httpVersion == 2 — bind a member to
@@ -2424,6 +2436,43 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             },
         );
         (socket, member)
+    }
+
+    #[test]
+    fn opening_publish_waits_for_all_buffered_and_concurrent_writes() {
+        let (_socket, member) = receive_fixture();
+        member.st.lock().unwrap().pending =
+            vec![b"protocol head".to_vec(), b"request prefix".to_vec()];
+        let mut output = Vec::new();
+        let mut premature = false;
+        let mut injected = false;
+        replay_pending_member(&member, |bytes| {
+            premature |= member.st.lock().unwrap().opened;
+            output.push(bytes);
+            if !injected {
+                member
+                    .st
+                    .lock()
+                    .unwrap()
+                    .pending
+                    .push(b"concurrent body".to_vec());
+                injected = true;
+            }
+        });
+        assert!(
+            !premature,
+            "a live writer could overtake the buffered prefix"
+        );
+        assert_eq!(
+            output,
+            [
+                b"protocol head".to_vec(),
+                b"request prefix".to_vec(),
+                b"concurrent body".to_vec()
+            ]
+        );
+        assert!(member.st.lock().unwrap().pending.is_empty());
+        assert!(member.st.lock().unwrap().opened);
     }
 
     #[test]
