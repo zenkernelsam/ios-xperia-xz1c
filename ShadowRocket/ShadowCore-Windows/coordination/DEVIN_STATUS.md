@@ -2,6 +2,14 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Current XHTTP release validated; one screen timeout remains unexplained — b7d66578 / release v3
+
+- Current source remains `b7d665780e5c74951a6506d543f6670bef394dbea44c423f91dfde1d0931e58e` with 725 targeted passes. `release-xhttp-send-ownership-v3.json`: build/import exit 0, 433.28 s, 12,102,656 B, SHA `29e35b9fa1da004e0b5973f06eec2cb1f4db7dfb3e60d0f8d1aa8ab8da8d6d8b`, no libunwind DLL.
+- Independent release H2 and H3 empty-session probes both expire after about 10.17 s without a new request. H3 tracks the engine-owned QUIC UDP port identified in the peer log and verifies its removal. The separate 13-second zero-window active-flow probe survives the idle interval and completes all 64 MiB/SHA/END/EOF; three-second XHTTP2 hold growth is 233,472 B, 13-second hold growth 225,280 B. Current shared H2 read/write recovery also passes. All six probes are referenced by `xhttp-idle-production-integrity-v3.json`.
+- All 12 current Xray H2 cells pass (three modes × U/D × c1/c8, 64 MiB, warm-up plus three timed samples). Identity, full data/closure and client/engine masks are checked; see `xhttp-send-ownership-release-v3-selected.json`.
+- Initial 22-config screen: 21 complete, 351 successful samples retained, source stable. VLESS/WS D/c8 failed on its last timed sample with SOCKS refusal; engine log reports `connection timed out` during backend dial. Unchanged targeted rerun passes warm-up plus seven timed samples and 64 established-idle connections. Preserve the original failure as UNRESOLVED; this is not a proven fix or an entirely clean initial run. Full evidence: `protocol-screen-xhttp-idle-v3`, `protocol-screen-xhttp-idle-v3-vless-ws-recheck1`, `xhttp-idle-production-integrity-v3.json`.
+- Fixed validation is now recorded. NEXT prioritize remaining H3 send-byte ownership/admission and strict serialized-output bounds, plus retain the intermittent WS dial timeout for focused reproduction. Full retirement/long-run/loss/reordering/256-flow and original runtime parity remain open. All owned jobs terminal; no source rebuild is needed until code changes. Goal WORKING, not complete.
+
 ### Native XHTTP idle expiry implemented — b7d66578 / 725 checks; release v3 next
 
 - Current fingerprint `b7d665780e5c74951a6506d543f6670bef394dbea44c423f91dfde1d0931e58e`; `h2-receive-validation-v17.json`: 725 passed / 30 runs, all exit 0 / source stable. Four new idle lifecycle checks cover expiry, duplicate close, atomic pool reuse, active members, and the actual H3 pump.
