@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H3 response message release verified — f029d6cc
+
+- Current source `f029d6cc5dddfe7350f16567354d0d4000381191e619bf54b37f26b04d239af1`; 85 XHTTP3 tests pass, including ten message checks. Invalid DATA/trailer order closes the connection with 0x105; malformed fields/lengths reset only the affected request with 0x10e. Same-socket healthy-member isolation is checked. Native REMOVE_HTTP_HEADER, trailer Content-Length removal, TE: trailers and non-200 XHTTP rejection behavior are preserved.
+- Release `h3-message-v1`: build/import 0 / 271.49 s, 12,146,176 B, SHA `ef9f322adc2a43b821c819b56c64f3a29148cfa108995629aad3ebad8927cbf2`, no libunwind DLL. Eleven independent message cases plus three header/QPACK checks pass. Old release missing-status and trailing-DATA probes demonstrably leaked PONG / PONGleak; failures preserved. Large-header growth remains 319,488 B.
+- 64 MiB receive/send recovery grows 659,456 / 258,048 B; full payload/SHA/FIN and six Xray c8 mode/direction cells pass. First receive probe failed because the peer could not bind UDP 5355; joint TCP/UDP port selection fixes the harness, unchanged release passes fresh-label rerun. `h3-message-release-v1-assessment.json` preserves that identified infrastructure failure separately from older unexplained failures. Report `docs/H3_MESSAGE_STATE_2026-10-16.md`. All owned jobs terminal.
+- NEXT control/critical-stream lifecycle and incremental uni input/native encoder-work guard. Native read_uni rejects duplicate critical streams and closes of QPACK streams; current Windows reader still needs those checks and streams whole uni batches before parsing. Non-UTF-8 field fidelity, full retirement/long-run/loss/reordering/256-flow, older intermittent timeouts/slow sample and original-runtime parity remain open. Goal WORKING.
+
 ### H3 incremental HEADERS release verified — 257662be
 
 - Current source `257662befa11008d5b1a534fb3737607c36399d4ec49c286133e9ab399da9be4`; 154 selected tests across XHTTP3/shared H3/DoQ/HTTP3/MASQUE/Hysteria pass, including 75 XHTTP3 tests and five header resource/prefix cases. Native encoded name/value limits are enforced before payload allocation, fields stream through a cursor, and even a split prefix freezes Required Insert Count before later encoder progress. Original red set: 1 pass / 3 failures.
