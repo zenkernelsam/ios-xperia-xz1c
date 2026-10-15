@@ -75,6 +75,9 @@ pub(crate) struct RangeCfg {
 }
 
 impl RangeCfg {
+    pub(crate) fn upper_bound(&self) -> u32 {
+        self.from.max(self.to)
+    }
     const fn new(from: u32, to: u32) -> Self {
         // `rangeWithFrom:to:` swaps a reversed pair (0x100144c5c).
         if from <= to {

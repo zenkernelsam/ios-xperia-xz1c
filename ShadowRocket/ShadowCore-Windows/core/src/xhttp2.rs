@@ -66,11 +66,14 @@
 use crate::h2::{self, hpack};
 use crate::io_util::Stream;
 use crate::xhttp::{dial, packet_bodies, request_with, Member, XhttpRequest, XhttpSession};
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
+
+mod send;
 
 /// `nghttp2_submit_settings` iv — identical to `h2mux`'s.
 const OUR_SETTINGS: [(u32, u32); 4] = [
@@ -125,6 +128,7 @@ struct Entry {
     download_id: i32,
     upload_count: u32,
     upload_closing: bool,
+    half_closed: bool,
     upload_closed: bool,
     download_closed: bool,
     member: Arc<Xh2Member>,
@@ -141,7 +145,7 @@ impl Entry {
             self.download_closed = true;
         } else if self.upload_count > 0 {
             self.upload_count -= 1;
-            if self.upload_count > 0 || !self.upload_closing {
+            if self.upload_count > 0 || !(self.upload_closing || self.half_closed) {
                 return self.is_closed();
             }
             self.upload_closed = true;
@@ -166,11 +170,6 @@ struct Xh2MemberSt {
     ended: bool,
     /// Session-kill reason surfaced to readers.
     err: Option<String>,
-    /// Writes submitted before `openWithStreamId:` ran — the binary's
-    /// member conn only starts producing once its streams exist, so the
-    /// earliest payload (a vmess/vless head) must not be dropped.
-    pending: Vec<Vec<u8>>,
-    opened: bool,
 }
 
 pub(crate) struct Xh2Member {
@@ -178,6 +177,8 @@ pub(crate) struct Xh2Member {
     id: u32,
     st: Mutex<Xh2MemberSt>,
     cv: Condvar,
+    writable: Arc<Condvar>,
+    socket: OnceLock<Weak<Xhttp2Socket>>,
     /// Pump → member wake pipe.
     wake_wr: std::net::UdpSocket,
     closed: AtomicBool,
@@ -209,48 +210,98 @@ impl Xh2Member {
         }
         self.cv.notify_all();
         let _ = self.wake_wr.send(&[0]);
+        if let Ok(socket) = self.upload_socket() {
+            socket.cancel_member_sends(self.id, false);
+        }
     }
 
     pub(crate) fn mark_closed(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.eof();
+        if let Ok(socket) = self.upload_socket() {
+            socket.cancel_member_sends(self.id, true);
+        }
     }
 
-    /// `writePayload:` → `socketWithStreamId:` → `writeData:streamId:` —
-    /// buffered while the member's streams do not exist yet.
-    fn write_data(&self, data: &[u8]) -> io::Result<()> {
-        let sock = {
-            let mut mst = self.st.lock().unwrap();
-            if let Some(reason) = &mst.err {
-                return Err(io::Error::new(io::ErrorKind::BrokenPipe, reason.clone()));
-            }
+    fn upload_socket(&self) -> io::Result<Arc<Xhttp2Socket>> {
+        self.socket
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(send::broken)
+    }
+
+    fn wait_write<T>(
+        &self,
+        socket: &Xhttp2Socket,
+        condition: send::Condition,
+        mut operation: impl FnMut(&mut H2St) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut state = socket.st.lock().unwrap();
+        loop {
             if self.closed.load(Ordering::SeqCst) {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "xhttp stream ended",
-                ));
+                return Err(send::broken());
             }
-            if !mst.opened {
-                mst.pending.push(data.to_vec());
-                return Ok(());
+            match operation(&mut state) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && !self.nb.load(Ordering::SeqCst) => {}
+                result => return result,
             }
-            drop(mst);
-            let st = self.sess.st.lock().unwrap();
-            if let Some(reason) = &st.dead {
-                return Err(io::Error::new(io::ErrorKind::BrokenPipe, reason.clone()));
+            state
+                .send
+                .accounts
+                .get_mut(&self.id)
+                .ok_or_else(send::broken)?
+                .blocking
+                .push(condition);
+            state = self.writable.wait(state).unwrap();
+            if let Some(account) = state.send.accounts.get_mut(&self.id) {
+                if let Some(index) = account
+                    .blocking
+                    .iter()
+                    .position(|value| *value == condition)
+                {
+                    account.blocking.swap_remove(index);
+                }
             }
-            st.h2
-                .as_ref()
-                .and_then(|p| p.sock_of.get(&self.id).cloned())
-        };
-        let Some(sock) = sock else {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "xhttp h2 session closed",
-            ));
-        };
-        sock.write_data(self.id, data);
-        Ok(())
+        }
+    }
+
+    fn write_planned(
+        &self,
+        socket: &Xhttp2Socket,
+        data: &[u8],
+        plan: WritePlan,
+    ) -> io::Result<usize> {
+        let result = self.wait_write(socket, send::Condition::Capacity(plan.charge), |state| {
+            let room = state.wire_emitted - state.wire_confirmed < send::WIRE_LIMIT;
+            let reservation = state
+                .send
+                .reserve(self.id, plan.charge, plan.parts, room, false)?;
+            state.accepted.push_back(AcceptedWrite {
+                member: self.id,
+                data: data[..plan.bytes].to_vec(),
+                plan,
+                reservation,
+                close: false,
+            });
+            state.send.notify(room);
+            Ok(plan.bytes)
+        });
+        if result.is_ok() {
+            socket.kick();
+        }
+        result
+    }
+
+    #[cfg(test)]
+    fn write_data(&self, data: &[u8]) -> io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let socket = self.upload_socket()?;
+        let plan = socket.write_plan(data.len())?;
+        self.write_planned(&socket, data, plan)
     }
 }
 
@@ -258,6 +309,22 @@ impl Xh2Member {
 pub(crate) struct Xh2MemberStream {
     core: Arc<Xh2Member>,
     wake_rd: std::net::UdpSocket,
+    owner: Arc<MemberOwner>,
+    write_wake: OnceLock<Arc<send::Wake>>,
+    write_need: usize,
+    flush_target: Cell<Option<u64>>,
+}
+
+struct MemberOwner {
+    core: Weak<Xh2Member>,
+}
+
+impl Drop for MemberOwner {
+    fn drop(&mut self) {
+        if let Some(core) = self.core.upgrade() {
+            core.sess.close_member(core.id);
+        }
+    }
 }
 
 impl Xh2MemberStream {
@@ -293,10 +360,6 @@ impl Read for Xh2MemberStream {
                 self.drain_wake();
                 return Ok(0);
             }
-            if let Some(reason) = core.sess.st.lock().unwrap().dead.clone() {
-                self.drain_wake();
-                return Err(io::Error::new(io::ErrorKind::BrokenPipe, reason));
-            }
             if core.nb.load(Ordering::SeqCst) {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
@@ -305,47 +368,201 @@ impl Read for Xh2MemberStream {
     }
 }
 
+impl Xh2MemberStream {
+    fn new(core: Arc<Xh2Member>, wake_rd: std::net::UdpSocket) -> Self {
+        let owner = Arc::new(MemberOwner {
+            core: Arc::downgrade(&core),
+        });
+        Self {
+            core,
+            wake_rd,
+            owner,
+            write_wake: OnceLock::new(),
+            write_need: 0,
+            flush_target: Cell::new(None),
+        }
+    }
+
+    fn finish_write(&self, close: bool) -> io::Result<()> {
+        let socket = self.core.upload_socket()?;
+        let target = {
+            let mut state = socket.st.lock().unwrap();
+            if close {
+                if let Some(sequence) = state
+                    .send
+                    .accounts
+                    .get(&self.core.id)
+                    .and_then(|a| a.close_sequence)
+                {
+                    sequence
+                } else {
+                    let reservation = state.send.reserve(self.core.id, 0, 1, true, true)?;
+                    state.accepted.push_back(AcceptedWrite {
+                        member: self.core.id,
+                        data: Vec::new(),
+                        plan: WritePlan {
+                            bytes: 0,
+                            packet_size: usize::MAX,
+                            parts: 1,
+                            charge: 0,
+                        },
+                        reservation,
+                        close: true,
+                    });
+                    let room = state.wire_emitted - state.wire_confirmed < send::WIRE_LIMIT;
+                    state.send.notify(room);
+                    reservation.sequence
+                }
+            } else {
+                self.flush_target.get().unwrap_or(
+                    state
+                        .send
+                        .accounts
+                        .get(&self.core.id)
+                        .ok_or_else(send::broken)?
+                        .submitted,
+                )
+            }
+        };
+        self.flush_target.set(Some(target));
+        socket.kick();
+        let result = self
+            .core
+            .wait_write(&socket, send::Condition::Flushed(target), |state| {
+                state.send.flush(self.core.id, target)
+            });
+        if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
+            self.flush_target.set(None);
+        }
+        result
+    }
+}
+
 impl Write for Xh2MemberStream {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.core.write_data(buf)?;
-        Ok(buf.len())
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        self.flush_target.set(None);
+        let socket = self.core.upload_socket()?;
+        let plan = socket.write_plan(bytes.len())?;
+        self.write_need = plan.charge;
+        let result = self.core.write_planned(&socket, bytes, plan);
+        if result.is_ok() {
+            self.write_need = 0;
+        }
+        result
     }
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        self.finish_write(false)
     }
 }
 
 impl Stream for Xh2MemberStream {
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
-        Ok(Box::new(Xh2MemberStream {
-            core: self.core.clone(),
+        Ok(Box::new(Self {
+            core: Arc::clone(&self.core),
             wake_rd: self.wake_rd.try_clone()?,
+            owner: Arc::clone(&self.owner),
+            write_wake: OnceLock::new(),
+            write_need: 0,
+            flush_target: Cell::new(None),
         }))
     }
-
-    /// `closeStreamWithId:` — entry close + session-map removal.
     fn shutdown_write(&self) -> io::Result<()> {
+        self.finish_write(true)
+    }
+    fn kill(&self) -> io::Result<()> {
         self.core.sess.close_member(self.core.id);
         Ok(())
     }
-
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         self.core.nb.store(on, Ordering::SeqCst);
         Ok(())
     }
-
     fn shareable_across_threads(&self) -> bool {
         true
     }
-
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         Some(crate::poller::socket(&self.wake_rd))
+    }
+    fn wants_write(&self) -> bool {
+        self.core.upload_socket().ok().is_some_and(|socket| {
+            socket
+                .st
+                .lock()
+                .unwrap()
+                .send
+                .accounts
+                .get(&self.core.id)
+                .is_some_and(|account| !account.failed && account.completed != account.submitted)
+        })
+    }
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        if readable || writable || self.wants_write() {
+            crate::poller::POLLIN
+        } else {
+            0
+        }
+    }
+    fn poll_stream_set(
+        &self,
+        out: &mut Vec<crate::poller::PollFd>,
+        readable: bool,
+        writable: bool,
+    ) -> io::Result<()> {
+        use crate::poller::{socket as descriptor, PollFd, POLLIN};
+        if readable {
+            out.push(PollFd::new(descriptor(&self.wake_rd), POLLIN));
+        }
+        let socket = self.core.upload_socket().ok();
+        let mut state = socket.as_ref().map(|socket| socket.st.lock().unwrap());
+        let account = state
+            .as_ref()
+            .and_then(|state| state.send.accounts.get(&self.core.id));
+        let terminal = self.core.closed.load(Ordering::SeqCst)
+            || account.is_none_or(|a| a.failed || a.detached);
+        let flush = self.flush_target.get().or_else(|| {
+            account
+                .filter(|a| a.completed != a.submitted)
+                .map(|a| a.submitted)
+        });
+        let capacity = (writable && self.flush_target.get().is_none()).then(|| {
+            self.write_need
+                .max(socket.as_ref().map_or(0, |s| s.part_charge(1)))
+        });
+        if capacity.is_none() && flush.is_none() && !(writable && terminal) {
+            if let (Some(wake), Some(state)) = (self.write_wake.get(), state.as_mut()) {
+                state.send.unwatch(self.core.id, wake);
+            }
+            return Ok(());
+        }
+        if self.write_wake.get().is_none() {
+            let (rd, wr) = crate::mux_cool::wake_pair()?;
+            let _ = self.write_wake.set(Arc::new(send::Wake { rd, wr }));
+        }
+        let wake = self.write_wake.get().unwrap();
+        if let Some(state) = state.as_mut() {
+            let room = state.wire_emitted - state.wire_confirmed < send::WIRE_LIMIT;
+            state
+                .send
+                .watch(self.core.id, wake, send::Interest { capacity, flush }, room);
+        } else {
+            let _ = wake.wr.send(&[0]);
+        }
+        out.push(PollFd::new(descriptor(&wake.rd), POLLIN));
+        Ok(())
     }
 }
 
 impl Drop for Xh2MemberStream {
     fn drop(&mut self) {
-        self.core.sess.close_member(self.core.id);
+        if let (Some(wake), Ok(socket)) = (self.write_wake.get(), self.core.upload_socket()) {
+            if let Ok(mut state) = socket.st.lock() {
+                state.send.unwatch(self.core.id, wake);
+            }
+        }
+        // The shared owner closes the member only after its last facade drops.
     }
 }
 
@@ -361,6 +578,7 @@ struct DataJob {
     buf: Vec<u8>,
     off: usize,
     end_stream: bool,
+    part: u64,
 }
 
 struct H2Stream {
@@ -389,6 +607,49 @@ struct PendingHeaders {
     sid: u32,
     block: Vec<u8>,
     end_stream: bool,
+    part: u64,
+}
+
+#[derive(Clone, Copy)]
+struct WritePlan {
+    bytes: usize,
+    packet_size: usize,
+    parts: usize,
+    charge: usize,
+}
+
+struct AcceptedWrite {
+    member: u32,
+    data: Vec<u8>,
+    plan: WritePlan,
+    reservation: send::Reservation,
+    close: bool,
+}
+
+/// Conservative retained-header allowance. This is a Windows memory policy,
+/// not a recovered PacketTunnel constant or a total-process RAM bound.
+fn packet_header_budget(cfg: &crate::xhttp::XhttpConfig) -> usize {
+    if !cfg.is_packet_up() {
+        return 0;
+    }
+    let fixed = cfg
+        .headers
+        .iter()
+        .fold(0usize, |n, (key, value)| {
+            n.saturating_add(key.len()).saturating_add(value.len())
+        })
+        .saturating_add(cfg.path.len().saturating_mul(2))
+        .saturating_add(cfg.query.len().saturating_mul(2))
+        .saturating_add(cfg.host.len().saturating_mul(2))
+        .saturating_add(cfg.uplink_http_method.len())
+        .saturating_add(cfg.session_key.len())
+        .saturating_add(cfg.seq_key.len())
+        .saturating_add(cfg.x_padding_key.len())
+        .saturating_add(cfg.x_padding_header.len());
+    2048usize
+        .saturating_add(fixed.saturating_mul(4))
+        .saturating_add((cfg.x_padding_bytes.upper_bound() as usize).saturating_mul(4))
+        .saturating_add((cfg.session_length.upper_bound() as usize).saturating_mul(8))
 }
 
 struct H2St {
@@ -396,6 +657,8 @@ struct H2St {
     out: Vec<u8>,
     /// `bufferList` — DATA jobs in submission order.
     data_q: VecDeque<DataJob>,
+    accepted: VecDeque<AcceptedWrite>,
+    send: send::Budget,
     inbound: h2::receive::Decoder,
     defer_sends: bool,
     /// A HEADERS block awaiting CONTINUATIONs.
@@ -444,6 +707,7 @@ pub(crate) struct Xhttp2Socket {
     kick_wr: Mutex<Option<std::net::UdpSocket>>,
     closed: AtomicBool,
     h2ready: AtomicBool,
+    packet_overhead: usize,
     handshaked: AtomicBool,
     start_time: Instant,
     // Sampled at `initWithSession:` (streamId == 0 sockets only).
@@ -469,7 +733,7 @@ impl Xhttp2Socket {
             sess.cfg.xmux.h_max_reusable_secs.rand(),
         );
         Xhttp2Socket {
-            sess,
+            sess: Arc::clone(&sess),
             id,
             download_side,
             parent,
@@ -478,6 +742,8 @@ impl Xhttp2Socket {
             st: Mutex::new(H2St {
                 out: Vec::new(),
                 data_q: VecDeque::new(),
+                accepted: VecDeque::new(),
+                send: send::Budget::default(),
                 inbound: h2::receive::Decoder::default(),
                 defer_sends: false,
                 pending_hdr: None,
@@ -505,6 +771,7 @@ impl Xhttp2Socket {
             kick_wr: Mutex::new(None),
             closed: AtomicBool::new(false),
             h2ready: AtomicBool::new(false),
+            packet_overhead: packet_header_budget(&sess.cfg),
             handshaked: AtomicBool::new(false),
             start_time: Instant::now(),
             max_concurrency: mc,
@@ -629,19 +896,108 @@ impl Xhttp2Socket {
     /// become a sequenced POST stream; other modes append payload DATA
     /// on `entry.uploadId`. Silent no-op on a dead/unready socket,
     /// matching the `h2session && !closed` guard.
-    fn write_data(&self, id: u32, data: &[u8]) {
-        if self.closed.load(Ordering::SeqCst) || !self.h2ready.load(Ordering::SeqCst) {
-            return;
-        }
+    fn part_charge(&self, bytes: usize) -> usize {
         let cfg = &self.sess.cfg;
-        if cfg.is_packet_up() {
-            for body in packet_bodies(cfg, data) {
-                self.submit_packet(id, body);
+        let payload = if cfg.is_packet_up()
+            && cfg.x_padding_obfs_mode
+            && matches!(cfg.uplink_data_placement.as_str(), "header" | "cookie")
+        {
+            let encoded = bytes.saturating_mul(4).saturating_add(2) / 3;
+            bytes.saturating_mul(2).saturating_add(
+                encoded.div_ceil(64).saturating_mul(
+                    cfg.uplink_data_key
+                        .len()
+                        .saturating_mul(3)
+                        .saturating_add(96),
+                ),
+            )
+        } else {
+            bytes
+        };
+        payload
+            .saturating_add(self.packet_overhead)
+            .saturating_add(send::ITEM_OVERHEAD)
+    }
+
+    fn write_plan(&self, size: usize) -> io::Result<WritePlan> {
+        let packet_size = if self.sess.cfg.is_packet_up() {
+            let size = self.sess.cfg.sc_max_each_post_bytes.rand() as usize;
+            if size == 0 {
+                1_000_000
+            } else {
+                size
             }
         } else {
-            self.submit_payload(id, data.to_vec(), false);
+            usize::MAX
+        };
+        let cost = |bytes: usize| {
+            let whole = bytes / packet_size;
+            let tail = bytes % packet_size;
+            self.part_charge(packet_size)
+                .saturating_mul(whole)
+                .saturating_add(if tail != 0 { self.part_charge(tail) } else { 0 })
+        };
+        let (mut low, mut high) = (0, size.min(send::CHUNK));
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            if cost(mid) <= send::MEMBER_LIMIT {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
         }
-        self.kick();
+        if low == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "XHTTP request metadata exceeds send budget",
+            ));
+        }
+        Ok(WritePlan {
+            bytes: low,
+            packet_size,
+            parts: low.div_ceil(packet_size),
+            charge: cost(low),
+        })
+    }
+
+    fn process_accepted(self: &Arc<Self>) {
+        loop {
+            let next = {
+                let mut st = self.st.lock().unwrap();
+                let index = st.accepted.iter().position(|write| {
+                    st.send
+                        .accounts
+                        .get(&write.member)
+                        .is_none_or(|account| account.ready || account.failed || account.detached)
+                });
+                index.and_then(|index| st.accepted.remove(index))
+            };
+            let Some(write) = next else {
+                return;
+            };
+            if write.close {
+                self.submit_write_end(write);
+            } else if self.sess.cfg.is_packet_up() {
+                if write.plan.parts == 1 {
+                    self.submit_packet_part(write.member, write.data, write.reservation.first_part);
+                } else {
+                    for (index, bytes) in write.data.chunks(write.plan.packet_size).enumerate() {
+                        self.submit_packet_part(
+                            write.member,
+                            bytes.to_vec(),
+                            write.reservation.first_part + index as u64,
+                        );
+                    }
+                }
+            } else {
+                self.submit_payload_part(
+                    write.member,
+                    write.data,
+                    false,
+                    write.reservation.first_part,
+                );
+            }
+        }
     }
 
     /// `submitDownloadRequestForEntry:` (0x1000bf700) — GET END_STREAM
@@ -683,10 +1039,15 @@ impl Xhttp2Socket {
     /// `submitPacket:withStreamId:` (0x1000c04b4) — one sequenced POST
     /// per body: HEADERS (`content-length` set) + raw-payload DATA with
     /// END_STREAM; empty bodies END_STREAM on the HEADERS.
+    #[cfg(test)]
     fn submit_packet(&self, id: u32, body: Vec<u8>) {
+        self.submit_packet_part(id, body, 0);
+    }
+
+    fn submit_packet_part(&self, id: u32, body: Vec<u8>, part: u64) {
         let cfg = &self.sess.cfg;
         let mut st = self.st.lock().unwrap();
-        if st.dead.is_some() {
+        if st.dead.is_some() || !st.send.pending(part) {
             return;
         }
         let (uuid, seq) = {
@@ -709,7 +1070,7 @@ impl Xhttp2Socket {
         let mut fields = pseudo_fields(&cfg.uplink_http_method, &cfg.authority(), &req);
         // `content-length` sits between :path and the request headers.
         fields.insert(4, ("content-length".to_string(), body_len.to_string()));
-        let Some(sid) = submit_headers(&mut st, id, &fields, body_len == 0) else {
+        let Some(sid) = submit_headers_part(&mut st, id, &fields, body_len == 0, part) else {
             let detail = st
                 .dead
                 .clone()
@@ -736,6 +1097,7 @@ impl Xhttp2Socket {
                     buf: b,
                     off: 0,
                     end_stream: true,
+                    part,
                 });
             }
         }
@@ -745,9 +1107,9 @@ impl Xhttp2Socket {
 
     /// `submitPayload:withStreamId:flags:` (0x1000c0c04) — raw payload
     /// DATA on `entry.uploadId` (`flags=isPacketUp` for the 2-arg form).
-    fn submit_payload(&self, id: u32, data: Vec<u8>, end_stream: bool) {
+    fn submit_payload_part(&self, id: u32, data: Vec<u8>, end_stream: bool, part: u64) {
         let mut st = self.st.lock().unwrap();
-        if st.dead.is_some() {
+        if st.dead.is_some() || !st.send.pending(part) {
             return;
         }
         let sid = {
@@ -760,14 +1122,95 @@ impl Xhttp2Socket {
                 }
             })
         };
-        let Some(sid) = sid else { return };
+        let Some(sid) = sid else {
+            let (emitted, confirmed) = (st.wire_emitted, st.wire_confirmed);
+            st.send.cancel_part(part, emitted, confirmed);
+            st.send.notify(emitted - confirmed < send::WIRE_LIMIT);
+            return;
+        };
         st.data_q.push_back(DataJob {
             sid,
             buf: data,
             off: 0,
             end_stream,
+            part,
         });
         drop(st);
+        self.kick();
+    }
+
+    fn submit_write_end(self: &Arc<Self>, write: AcceptedWrite) {
+        let packet_up = self.sess.cfg.is_packet_up();
+        let member_eof = {
+            let mut entries = self.entries.lock().unwrap();
+            let Some(entry) = entries.get_mut(&write.member) else {
+                drop(entries);
+                let mut state = self.st.lock().unwrap();
+                let (emitted, confirmed) = (state.wire_emitted, state.wire_confirmed);
+                state
+                    .send
+                    .cancel_part(write.reservation.first_part, emitted, confirmed);
+                state.send.notify(emitted - confirmed < send::WIRE_LIMIT);
+                return;
+            };
+            entry.half_closed = true;
+            if packet_up && entry.upload_count == 0 {
+                entry.upload_closed = true;
+            }
+            if entry.is_closed() {
+                let member = Arc::clone(&entry.member);
+                entries.remove(&write.member);
+                Some(member)
+            } else {
+                None
+            }
+        };
+        if let Some(member) = member_eof {
+            member.eof();
+        }
+        if packet_up {
+            // Packet-up has no upload FIN across its independent POSTs.
+            // Its local close barrier still waits for every earlier ticket.
+            let mut state = self.st.lock().unwrap();
+            let (emitted, confirmed) = (state.wire_emitted, state.wire_confirmed);
+            state
+                .send
+                .mark_wire(write.reservation.first_part, emitted, true);
+            state.send.confirm(confirmed);
+            state.send.notify(emitted - confirmed < send::WIRE_LIMIT);
+        } else {
+            self.submit_payload_part(write.member, Vec::new(), true, write.reservation.first_part);
+        }
+    }
+
+    fn cancel_member_sends(self: &Arc<Self>, member: u32, detach: bool) {
+        if let Some(entry) = self.entries.lock().unwrap().get_mut(&member) {
+            entry.upload_closing = true;
+        }
+        let closed = {
+            let mut state = self.st.lock().unwrap();
+            let (emitted, confirmed) = (state.wire_emitted, state.wire_confirmed);
+            state.send.fail(member, detach, emitted, confirmed);
+            state.accepted.retain(|write| write.member != member);
+            let streams = state
+                .streams
+                .iter()
+                .filter(|(_, stream)| stream.member == member)
+                .map(|(&id, stream)| (id, stream.opened))
+                .collect::<Vec<_>>();
+            for (sid, opened) in streams {
+                if opened {
+                    emit(&mut state, h2::RST_STREAM, 0, sid, &0u32.to_be_bytes());
+                }
+                retire_stream(&mut state, sid);
+            }
+            let room = state.wire_emitted - state.wire_confirmed < send::WIRE_LIMIT;
+            state.send.notify(room);
+            std::mem::take(&mut state.closed_entries)
+        };
+        for (sid, member) in closed {
+            self.on_entry_close(sid, member);
+        }
         self.kick();
     }
 
@@ -810,6 +1253,7 @@ impl Xhttp2Socket {
         }
         if let Some(sid) = end_job {
             self.st.lock().unwrap().data_q.push_back(DataJob {
+                part: 0,
                 sid,
                 buf: Vec::new(),
                 off: 0,
@@ -913,7 +1357,7 @@ impl Xhttp2Socket {
                 // close download id 1 on the other socket of a split pair.
                 if e.upload_count > 0 {
                     e.upload_count -= 1;
-                    if e.upload_count == 0 && e.upload_closing {
+                    if e.upload_count == 0 && (e.upload_closing || e.half_closed) {
                         e.upload_closed = true;
                     }
                 } else if e.upload_id == h2sid as i32 || e.upload_id == -1 {
@@ -967,7 +1411,15 @@ impl Xhttp2Socket {
     /// Session teardown — socket closed by the pool (`closeWithReason:`).
     pub(crate) fn kill(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        self.st.lock().unwrap().dead = Some("xhttp h2 session closed".into());
+        {
+            let mut state = self.st.lock().unwrap();
+            state.dead = Some("xhttp h2 session closed".into());
+            state.send.kill();
+            state.accepted.clear();
+            state.pending_opens.clear();
+            state.data_q.clear();
+            state.out.clear();
+        }
         self.kick();
     }
 
@@ -1013,6 +1465,16 @@ fn submit_headers(
     fields: &[(String, String)],
     end_stream: bool,
 ) -> Option<u32> {
+    submit_headers_part(st, member, fields, end_stream, 0)
+}
+
+fn submit_headers_part(
+    st: &mut H2St,
+    member: u32,
+    fields: &[(String, String)],
+    end_stream: bool,
+    part: u64,
+) -> Option<u32> {
     if st.goaway || st.dead.is_some() || st.next_sid > 0x7fff_ffff {
         return None;
     }
@@ -1029,6 +1491,7 @@ fn submit_headers(
         sid,
         block,
         end_stream,
+        part,
     });
     open_waiting_streams(st);
     Some(sid)
@@ -1041,6 +1504,9 @@ fn open_waiting_streams(st: &mut H2St) {
         return;
     }
     while st.open_streams < st.peer_max_streams as usize {
+        if st.wire_emitted - st.wire_confirmed >= send::WIRE_LIMIT {
+            break;
+        }
         let Some(pending) = st.pending_opens.pop_front() else {
             break;
         };
@@ -1064,6 +1530,8 @@ fn open_waiting_streams(st: &mut H2St) {
                 pending.sid,
                 &[],
             );
+            st.send
+                .mark_wire(pending.part, st.wire_emitted, pending.end_stream);
             continue;
         }
         let max_frame = st.peer_max_frame as usize;
@@ -1081,6 +1549,8 @@ fn open_waiting_streams(st: &mut H2St) {
             );
             offset += n;
         }
+        st.send
+            .mark_wire(pending.part, st.wire_emitted, pending.end_stream);
     }
 }
 
@@ -1094,8 +1564,24 @@ fn retire_stream(st: &mut H2St, sid: u32) {
             .checked_sub(1)
             .expect("H2 open stream count");
     }
-    st.pending_opens.retain(|pending| pending.sid != sid);
-    st.data_q.retain(|job| job.sid != sid);
+    let (emitted, confirmed) = (st.wire_emitted, st.wire_confirmed);
+    st.pending_opens.retain(|pending| {
+        if pending.sid == sid {
+            st.send.cancel_part(pending.part, emitted, confirmed);
+            false
+        } else {
+            true
+        }
+    });
+    st.data_q.retain(|job| {
+        if job.sid == sid {
+            st.send.cancel_part(job.part, emitted, confirmed);
+            false
+        } else {
+            true
+        }
+    });
+    st.send.notify(emitted - confirmed < send::WIRE_LIMIT);
     st.closed_entries.push((sid, stream.member));
 }
 
@@ -1121,12 +1607,17 @@ fn drain_data(st: &mut H2St) {
     }
     open_waiting_streams(st);
     loop {
+        if st.wire_emitted - st.wire_confirmed >= send::WIRE_LIMIT {
+            break;
+        }
         while st
             .data_q
             .front()
             .is_some_and(|job| !st.streams.contains_key(&job.sid))
         {
-            st.data_q.pop_front();
+            let orphan = st.data_q.pop_front().unwrap();
+            st.send
+                .cancel_part(orphan.part, st.wire_emitted, st.wire_confirmed);
         }
         let Some(index) = st.data_q.iter().position(|job| {
             st.streams.get(&job.sid).is_some_and(|stream| {
@@ -1138,7 +1629,8 @@ fn drain_data(st: &mut H2St) {
             break;
         };
         let job = &st.data_q[index];
-        let (sid, offset, len, end_stream) = (job.sid, job.off, job.buf.len(), job.end_stream);
+        let (sid, offset, len, end_stream, part) =
+            (job.sid, job.off, job.buf.len(), job.end_stream, job.part);
         if offset == len {
             st.data_q.remove(index);
             emit(
@@ -1148,6 +1640,7 @@ fn drain_data(st: &mut H2St) {
                 sid,
                 &[],
             );
+            st.send.mark_wire(part, st.wire_emitted, true);
             if end_stream {
                 local_stream_end(st, sid);
             }
@@ -1175,6 +1668,7 @@ fn drain_data(st: &mut H2St) {
             );
             st.wire_emitted += (9 + n) as u64;
         }
+        st.send.mark_wire(part, st.wire_emitted, last);
         st.remote_conn_win -= n as i64;
         st.streams.get_mut(&sid).unwrap().send_win -= n as i64;
         st.data_q[index].off += n;
@@ -1210,12 +1704,15 @@ fn confirm_receive_credit(st: &mut H2St, wire_end: u64) {
         return;
     }
     st.wire_confirmed = wire_end;
+    st.send.confirm(wire_end);
     st.recv_conn.confirm(wire_end);
     queue_receive_update(&mut st.out, &mut st.wire_emitted, &mut st.recv_conn, 0);
     for (&sid, stream) in &mut st.streams {
         stream.recv_win.confirm(wire_end);
         queue_receive_update(&mut st.out, &mut st.wire_emitted, &mut stream.recv_win, sid);
     }
+    st.send
+        .notify(st.wire_emitted - st.wire_confirmed < send::WIRE_LIMIT);
 }
 
 fn receive_data(
@@ -1552,6 +2049,7 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp2S
         if sock.closed.load(Ordering::SeqCst) {
             return;
         }
+        sock.process_accepted();
         let closed = {
             let mut st = sock.st.lock().unwrap();
             drain_data(&mut st);
@@ -1569,27 +2067,38 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp2S
         };
         // One bounded input batch per pass; a blocked writer must still
         // process credit, and a readable peer must not starve its own updates.
-        match io.read(&mut tmp) {
-            Ok(0) => {
-                let partial = sock.st.lock().unwrap().inbound.is_partial();
-                sock.tcp_disconnect(partial.then(|| "xhttp h2: truncated inbound frame".into()));
-                return;
-            }
-            Ok(n) => {
-                if let Err(error) = parse_frames(&sock, &tmp[..n]) {
-                    let code = h2::receive::error_code(&error);
-                    sock.kill_reason(&error.to_string());
-                    let _ =
-                        h2::receive::send_goaway(&mut *io, &writer.inflight[writer.offset..], code);
+        let reads_enabled = {
+            let state = sock.st.lock().unwrap();
+            state.wire_emitted - state.wire_confirmed < send::WIRE_LIMIT
+        };
+        if reads_enabled {
+            match io.read(&mut tmp) {
+                Ok(0) => {
+                    let partial = sock.st.lock().unwrap().inbound.is_partial();
+                    sock.tcp_disconnect(
+                        partial.then(|| "xhttp h2: truncated inbound frame".into()),
+                    );
                     return;
                 }
-                continue;
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(error) => {
-                sock.tcp_disconnect(Some(error.to_string()));
-                return;
+                Ok(n) => {
+                    if let Err(error) = parse_frames(&sock, &tmp[..n]) {
+                        let code = h2::receive::error_code(&error);
+                        sock.kill_reason(&error.to_string());
+                        let _ = h2::receive::send_goaway(
+                            &mut *io,
+                            &writer.inflight[writer.offset..],
+                            code,
+                        );
+                        return;
+                    }
+                    continue;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => {
+                    sock.tcp_disconnect(Some(error.to_string()));
+                    return;
+                }
             }
         }
         if wrote {
@@ -1600,7 +2109,7 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp2S
             return;
         }
         fds.clear();
-        if let Err(error) = io.poll_stream_set(&mut fds, true, writer.pending()) {
+        if let Err(error) = io.poll_stream_set(&mut fds, reads_enabled, writer.pending()) {
             sock.tcp_disconnect(Some(error.to_string()));
             return;
         }
@@ -1773,6 +2282,7 @@ fn open_entry(sock: &Arc<Xhttp2Socket>, member: &Arc<Xh2Member>) {
     sock.entries.lock().unwrap().insert(
         member.id,
         Entry {
+            half_closed: false,
             uuid: cfg.generate_session_id(),
             seq: 0,
             upload_id: -1,
@@ -1841,31 +2351,10 @@ fn open_entry(sock: &Arc<Xhttp2Socket>, member: &Arc<Xh2Member>) {
             }
         }
     }
-    // Mark the member open and replay the buffered writes in order —
-    // `writePayload:` before handshake has nowhere to go in the binary;
-    // the conn-level contract needs those bytes delivered once streams
-    // exist (the member's protocol head is written immediately).
-    replay_pending_member(&member, |bytes| sock.write_data(member.id, &bytes));
-    sock.kick();
-}
-
-fn replay_pending_member(member: &Arc<Xh2Member>, mut replay: impl FnMut(Vec<u8>)) {
-    loop {
-        let pending = {
-            let mut state = member.st.lock().unwrap();
-            if state.pending.is_empty() {
-                // Publish only after every older batch has entered the same
-                // send path. Concurrent producers stay buffered until then.
-                state.opened = true;
-                return;
-            }
-            std::mem::take(&mut state.pending)
-        };
-        // No member lock spans serialization, callbacks, or socket locking.
-        for bytes in pending {
-            replay(bytes);
-        }
+    if let Some(account) = sock.st.lock().unwrap().send.accounts.get_mut(&member.id) {
+        account.ready = true;
     }
+    sock.kick();
 }
 
 /// `addResolvedStreamWithId:` for httpVersion == 2 — bind a member to
@@ -1887,6 +2376,8 @@ pub(crate) fn open_member(sess: &Arc<XhttpSession>) -> io::Result<Box<dyn Stream
             id,
             st: Mutex::new(Xh2MemberSt::default()),
             cv: Condvar::new(),
+            writable: Arc::new(Condvar::new()),
+            socket: OnceLock::new(),
             wake_wr,
             closed: AtomicBool::new(false),
             nb: AtomicBool::new(false),
@@ -1917,6 +2408,12 @@ pub(crate) fn open_member(sess: &Arc<XhttpSession>) -> io::Result<Box<dyn Stream
                 }
             };
             pool.sock_of.insert(id, sock.clone());
+            let _ = member.socket.set(Arc::downgrade(&sock));
+            sock.st
+                .lock()
+                .unwrap()
+                .send
+                .attach(id, Arc::clone(&member.writable));
             if !sock.handshaked() {
                 pool.queued.push(id);
             }
@@ -1934,10 +2431,7 @@ pub(crate) fn open_member(sess: &Arc<XhttpSession>) -> io::Result<Box<dyn Stream
             member
         }
     };
-    Ok(Box::new(Xh2MemberStream {
-        core: member,
-        wake_rd,
-    }))
+    Ok(Box::new(Xh2MemberStream::new(member, wake_rd)))
 }
 
 #[cfg(test)]
@@ -2008,6 +2502,8 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         H2St {
             out: Vec::new(),
             data_q: VecDeque::new(),
+            accepted: VecDeque::new(),
+            send: send::Budget::default(),
             inbound: h2::receive::Decoder::default(),
             defer_sends: false,
             pending_hdr: None,
@@ -2058,6 +2554,8 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             id,
             st: Mutex::new(Xh2MemberSt::default()),
             cv: Condvar::new(),
+            writable: Arc::new(Condvar::new()),
+            socket: OnceLock::new(),
             wake_wr: wr,
             closed: AtomicBool::new(false),
             nb: AtomicBool::new(false),
@@ -2093,6 +2591,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let sess = XhttpSession::connect(&srv()).unwrap();
         let m = member(&sess, 7);
         let mut e = Entry {
+            half_closed: false,
             uuid: "u".into(),
             seq: 0,
             upload_id: 5,
@@ -2113,6 +2612,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         // Packet-up posts drain uploadCount before uploadClosed.
         let (m2, _) = (member(&sess, 8), ());
         let mut e2 = Entry {
+            half_closed: false,
             uuid: "u".into(),
             seq: 0,
             upload_id: -1,
@@ -2225,6 +2725,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         st.remote_conn_win = 5;
         st.open_test_stream(1, 0, 1_000);
         st.data_q.push_back(DataJob {
+            part: 0,
             sid: 1,
             buf: b"0123456789".to_vec(),
             off: 0,
@@ -2254,6 +2755,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut st = h2st();
         st.open_test_stream(1, 0, 1_000);
         st.data_q.push_back(DataJob {
+            part: 0,
             sid: 1,
             buf: Vec::new(),
             off: 0,
@@ -2274,6 +2776,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut st = h2st();
         st.open_test_stream(1, 0, 0);
         st.data_q.push_back(DataJob {
+            part: 0,
             sid: 1,
             buf: b"x".to_vec(),
             off: 0,
@@ -2356,6 +2859,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             st.remote_conn_win = 0;
             st.open_test_stream(1, 0, 0);
             st.data_q.push_back(DataJob {
+                part: 0,
                 sid: 1,
                 buf: b"q".to_vec(),
                 off: 0,
@@ -2387,6 +2891,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         s.entries.lock().unwrap().insert(
             7,
             Entry {
+                half_closed: false,
                 uuid: "u".into(),
                 seq: 0,
                 upload_id: 3,
@@ -2406,10 +2911,173 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         assert!(m.st.lock().unwrap().ended);
     }
 
+    fn send_budget_fixture() -> (Xh2MemberStream, Arc<Xhttp2Socket>) {
+        let mut server = srv();
+        server.mode = "stream-one".into();
+        let session = XhttpSession::connect(&server).unwrap();
+        let socket = sock(&session);
+        let (read_wake, write_wake) = crate::mux_cool::wake_pair().unwrap();
+        let mut core = member(&session, 7);
+        Arc::get_mut(&mut core).unwrap().wake_wr = write_wake;
+        core.nb.store(true, Ordering::SeqCst);
+        core.socket.set(Arc::downgrade(&socket)).unwrap();
+        socket
+            .st
+            .lock()
+            .unwrap()
+            .send
+            .attach(7, Arc::clone(&core.writable));
+        socket
+            .st
+            .lock()
+            .unwrap()
+            .send
+            .accounts
+            .get_mut(&7)
+            .unwrap()
+            .ready = true;
+        {
+            let mut state = session.st.lock().unwrap();
+            state.map.insert(7, Member::H2(Arc::clone(&core)));
+            state
+                .h2
+                .as_mut()
+                .unwrap()
+                .sock_of
+                .insert(7, Arc::clone(&socket));
+        }
+        socket.h2ready.store(true, Ordering::SeqCst);
+        socket.handshaked.store(true, Ordering::SeqCst);
+        socket.st.lock().unwrap().open_test_stream(1, 7, 65_535);
+        socket.entries.lock().unwrap().insert(
+            7,
+            Entry {
+                half_closed: false,
+                uuid: "budget".into(),
+                seq: 0,
+                upload_id: 1,
+                download_id: 1,
+                upload_count: 0,
+                upload_closing: false,
+                upload_closed: false,
+                download_closed: false,
+                member: Arc::clone(&core),
+            },
+        );
+        (Xh2MemberStream::new(core, read_wake), socket)
+    }
+
+    #[test]
+    fn byte_admission_stops_a_member_behind_a_zero_window() {
+        let (mut stream, socket) = send_budget_fixture();
+        socket.st.lock().unwrap().remote_conn_win = 0;
+        let bytes = [0x5a; 65536];
+        let mut accepted = 0;
+        let mut blocked = false;
+        for _ in 0..64 {
+            match stream.write(&bytes) {
+                Ok(n) => accepted += n,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    blocked = true;
+                    break;
+                }
+                Err(error) => panic!("{error}"),
+            }
+            if accepted > 256 * 1024 {
+                break;
+            }
+        }
+        assert!(
+            blocked && accepted <= 256 * 1024,
+            "accepted {accepted} bytes without bounded ownership"
+        );
+    }
+
+    #[test]
+    fn byte_admission_covers_writes_waiting_for_handshake() {
+        let (mut stream, socket) = send_budget_fixture();
+        socket
+            .st
+            .lock()
+            .unwrap()
+            .send
+            .accounts
+            .get_mut(&7)
+            .unwrap()
+            .ready = false;
+        socket.h2ready.store(false, Ordering::SeqCst);
+        let mut accepted = 0;
+        let mut blocked = false;
+        for _ in 0..64 {
+            match stream.write(&[0x5a; 65536]) {
+                Ok(n) => accepted += n,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    blocked = true;
+                    break;
+                }
+                Err(error) => panic!("{error}"),
+            }
+            if accepted > 256 * 1024 {
+                break;
+            }
+        }
+        assert!(
+            blocked && accepted <= 256 * 1024,
+            "pre-handshake accepted {accepted}"
+        );
+    }
+
+    #[test]
+    fn byte_admission_flush_requires_actual_carrier_completion() {
+        let (mut stream, socket) = send_budget_fixture();
+        assert_eq!(stream.write(b"owned payload").unwrap(), 13);
+        assert_eq!(
+            stream.flush().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let (mut carrier, trace) = crate::io_util::buffered_probe::carrier();
+        trace.lock().unwrap().flush_allowed = false;
+        socket.process_accepted();
+        drain_data(&mut socket.st.lock().unwrap());
+        let mut writer = SocketWriter::default();
+        writer.drive(&mut *carrier, &socket).unwrap();
+        assert_eq!(
+            stream.flush().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        trace.lock().unwrap().flush_allowed = true;
+        writer.drive(&mut *carrier, &socket).unwrap();
+        stream.flush().unwrap();
+    }
+
+    #[test]
+    fn byte_admission_dropping_a_duplicate_keeps_the_member_alive() {
+        let (mut stream, _socket) = send_budget_fixture();
+        let duplicate = stream.dup().unwrap();
+        drop(duplicate);
+        assert_eq!(stream.write(b"still open").unwrap(), 10);
+    }
+
     fn receive_fixture() -> (Arc<Xhttp2Socket>, Arc<Xh2Member>) {
         let sess = XhttpSession::connect(&srv()).unwrap();
         let socket = sock(&sess);
         let member = member(&sess, 7);
+        member.socket.set(Arc::downgrade(&socket)).unwrap();
+        socket
+            .st
+            .lock()
+            .unwrap()
+            .send
+            .attach(7, Arc::clone(&member.writable));
+        socket
+            .st
+            .lock()
+            .unwrap()
+            .send
+            .accounts
+            .get_mut(&7)
+            .unwrap()
+            .ready = true;
         sess.st
             .lock()
             .unwrap()
@@ -2424,6 +3092,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         socket.entries.lock().unwrap().insert(
             7,
             Entry {
+                half_closed: false,
                 uuid: "receive-test".into(),
                 seq: 0,
                 upload_id: 1,
@@ -2440,29 +3109,33 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
 
     #[test]
     fn opening_publish_waits_for_all_buffered_and_concurrent_writes() {
-        let (_socket, member) = receive_fixture();
-        member.st.lock().unwrap().pending =
-            vec![b"protocol head".to_vec(), b"request prefix".to_vec()];
-        let mut output = Vec::new();
-        let mut premature = false;
-        let mut injected = false;
-        replay_pending_member(&member, |bytes| {
-            premature |= member.st.lock().unwrap().opened;
-            output.push(bytes);
-            if !injected {
-                member
-                    .st
-                    .lock()
-                    .unwrap()
-                    .pending
-                    .push(b"concurrent body".to_vec());
-                injected = true;
-            }
-        });
-        assert!(
-            !premature,
-            "a live writer could overtake the buffered prefix"
-        );
+        let (mut stream, socket) = send_budget_fixture();
+        {
+            let mut state = socket.st.lock().unwrap();
+            state.send.accounts.get_mut(&7).unwrap().ready = false;
+            state.remote_conn_win = 0;
+        }
+        stream.write_all(b"protocol head").unwrap();
+        stream.write_all(b"request prefix").unwrap();
+        socket
+            .st
+            .lock()
+            .unwrap()
+            .send
+            .accounts
+            .get_mut(&7)
+            .unwrap()
+            .ready = true;
+        stream.write_all(b"concurrent body").unwrap();
+        socket.process_accepted();
+        let output = socket
+            .st
+            .lock()
+            .unwrap()
+            .data_q
+            .iter()
+            .map(|job| job.buf.clone())
+            .collect::<Vec<_>>();
         assert_eq!(
             output,
             [
@@ -2471,8 +3144,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 b"concurrent body".to_vec()
             ]
         );
-        assert!(member.st.lock().unwrap().pending.is_empty());
-        assert!(member.st.lock().unwrap().opened);
+        assert!(socket.st.lock().unwrap().accepted.is_empty());
     }
 
     #[test]
@@ -2601,6 +3273,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             state.streams.get_mut(&1).unwrap().send_win = 0;
             state.streams.get_mut(&1).unwrap().local_end = false;
             state.data_q.push_back(DataJob {
+                part: 0,
                 sid: 1,
                 buf: b"ab".to_vec(),
                 off: 0,
@@ -2713,12 +3386,14 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             submit_headers(&mut state, 2, &[], false).unwrap();
             state.out.clear();
             state.data_q.push_back(DataJob {
+                part: 0,
                 sid: 3,
                 buf: b"waiting".to_vec(),
                 off: 0,
                 end_stream: true,
             });
             state.data_q.push_back(DataJob {
+                part: 0,
                 sid: 1,
                 buf: b"active".to_vec(),
                 off: 0,
@@ -2776,6 +3451,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let output = {
             let mut state = socket.st.lock().unwrap();
             state.data_q.push_back(DataJob {
+                part: 0,
                 sid: 1,
                 buf: Vec::new(),
                 off: 0,
@@ -2798,12 +3474,14 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             state.open_test_stream(3, 9, 65_535);
             state.next_sid = 5;
             state.data_q.push_back(DataJob {
+                part: 0,
                 sid: 1,
                 buf: b"closed".to_vec(),
                 off: 0,
                 end_stream: false,
             });
             state.data_q.push_back(DataJob {
+                part: 0,
                 sid: 3,
                 buf: b"healthy".to_vec(),
                 off: 0,
@@ -2862,6 +3540,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             let mut state = socket.st.lock().unwrap();
             state.streams.get_mut(&1).unwrap().local_end = false;
             state.data_q.push_back(DataJob {
+                part: 0,
                 sid: 1,
                 buf: b"unconfirmed".to_vec(),
                 off: 0,
@@ -2907,6 +3586,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 (3, b"cd".as_slice()),
             ] {
                 state.data_q.push_back(DataJob {
+                    part: 0,
                     sid,
                     buf: body.to_vec(),
                     off: 0,
@@ -2941,6 +3621,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             state.open_test_stream(3, 7, 65_535);
             state.next_sid = 5;
             state.data_q.push_back(DataJob {
+                part: 0,
                 sid: 3,
                 buf: b"owned upload".to_vec(),
                 off: 0,
@@ -3011,6 +3692,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         s.entries.lock().unwrap().insert(
             7,
             Entry {
+                half_closed: false,
                 uuid: "u".into(),
                 seq: 0,
                 upload_id: 3,
@@ -3077,6 +3759,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         s.entries.lock().unwrap().insert(
             7,
             Entry {
+                half_closed: false,
                 uuid: "u".into(),
                 seq: 0,
                 upload_id: -1,
@@ -3452,10 +4135,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let m = member(&sess, 7);
         sess.st.lock().unwrap().map.insert(7, Member::H2(m.clone()));
         let (_rd, wr) = crate::mux_cool::wake_pair().unwrap();
-        let mut stream = Xh2MemberStream {
-            core: m.clone(),
-            wake_rd: _rd,
-        };
+        let mut stream = Xh2MemberStream::new(m.clone(), _rd);
         drop(wr);
         sess.kill("test teardown");
         let mut buf = [0u8; 8];
