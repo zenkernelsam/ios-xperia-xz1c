@@ -179,6 +179,8 @@ pub(crate) struct Xh2Member {
     cv: Condvar,
     writable: Arc<Condvar>,
     socket: OnceLock<Weak<Xhttp2Socket>>,
+    #[cfg(test)]
+    wait_probe: OnceLock<std::sync::mpsc::Sender<send::Condition>>,
     /// Pump → member wake pipe.
     wake_wr: std::net::UdpSocket,
     closed: AtomicBool,
@@ -254,6 +256,10 @@ impl Xh2Member {
                 .ok_or_else(send::broken)?
                 .blocking
                 .push(condition);
+            #[cfg(test)]
+            if let Some(probe) = self.wait_probe.get() {
+                let _ = probe.send(condition);
+            }
             state = self.writable.wait(state).unwrap();
             if let Some(account) = state.send.accounts.get_mut(&self.id) {
                 if let Some(index) = account
@@ -2381,6 +2387,8 @@ pub(crate) fn open_member(sess: &Arc<XhttpSession>) -> io::Result<Box<dyn Stream
             cv: Condvar::new(),
             writable: Arc::new(Condvar::new()),
             socket: OnceLock::new(),
+            #[cfg(test)]
+            wait_probe: OnceLock::new(),
             wake_wr,
             closed: AtomicBool::new(false),
             nb: AtomicBool::new(false),
@@ -2559,6 +2567,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             cv: Condvar::new(),
             writable: Arc::new(Condvar::new()),
             socket: OnceLock::new(),
+            wait_probe: OnceLock::new(),
             wake_wr: wr,
             closed: AtomicBool::new(false),
             nb: AtomicBool::new(false),
@@ -2992,6 +3001,24 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 assert!(charged >= header_bytes,
                     "{placement}, padding obfuscation={obfuscation}: charged {charged}, retained headers {header_bytes}");
                 assert!(charged <= send::MEMBER_LIMIT);
+                {
+                    let mut state = socket.st.lock().unwrap();
+                    state.peer_max_streams = u32::MAX;
+                    drain_data(&mut state);
+                }
+                let (mut carrier, trace) = crate::io_util::buffered_probe::carrier();
+                trace.lock().unwrap().flush_allowed = false;
+                let mut writer = SocketWriter::default();
+                writer.drive(&mut *carrier, &socket).unwrap();
+                assert_eq!(
+                    stream.flush().unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                assert_eq!(socket.st.lock().unwrap().send.charged, charged);
+                trace.lock().unwrap().flush_allowed = true;
+                writer.drive(&mut *carrier, &socket).unwrap();
+                stream.flush().unwrap();
+                assert_eq!(socket.st.lock().unwrap().send.charged, 0);
             }
         }
     }
@@ -3104,6 +3131,375 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let duplicate = stream.dup().unwrap();
         drop(duplicate);
         assert_eq!(stream.write(b"still open").unwrap(), 10);
+    }
+
+    fn fill_member_sender(stream: &mut Xh2MemberStream) {
+        let chunk = [0xa5; send::CHUNK];
+        for bytes in [chunk.as_slice(), &chunk[..1]] {
+            let mut blocked = false;
+            for _ in 0..256 {
+                match stream.write(bytes) {
+                    Ok(n) => assert!(n > 0),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        blocked = true;
+                        break;
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            }
+            assert!(
+                blocked,
+                "member admission must stop before copying more input"
+            );
+        }
+    }
+
+    fn grant_member_credit(socket: &Arc<Xhttp2Socket>) {
+        {
+            let mut state = socket.st.lock().unwrap();
+            state.remote_conn_win = 8 * 1024 * 1024;
+            for stream in state.streams.values_mut() {
+                stream.send_win = 1024 * 1024;
+            }
+        }
+        socket.process_accepted();
+        drain_data(&mut socket.st.lock().unwrap());
+    }
+
+    #[test]
+    fn byte_admission_socket_budget_is_shared_by_live_members() {
+        let (first, socket) = send_budget_fixture();
+        socket.st.lock().unwrap().remote_conn_win = 0;
+        let mut members = vec![first];
+        for id in 8..=15 {
+            members.push(send_budget_member(&socket, id));
+        }
+        for member in &mut members {
+            for _ in 0..7 {
+                assert_eq!(member.write(&[0x5a; send::CHUNK]).unwrap(), send::CHUNK);
+            }
+        }
+        let charged = socket.st.lock().unwrap().send.charged;
+        assert!(charged <= send::SOCKET_LIMIT);
+        let mut waiting = send_budget_member(&socket, 16);
+        assert_eq!(
+            waiting.write(b"x").unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        members[0].kill().unwrap();
+        assert_eq!(waiting.write(b"resumed").unwrap(), 7);
+        assert!(members[1..].iter().all(Stream::wants_write));
+        assert!(socket.st.lock().unwrap().send.charged < charged);
+    }
+
+    #[test]
+    fn byte_admission_writer_notifications_are_independent_of_read_and_duplicates() {
+        let (mut stream, socket) = send_budget_fixture();
+        let mut duplicate = stream.dup().unwrap();
+        socket.st.lock().unwrap().remote_conn_win = 0;
+        fill_member_sender(&mut stream);
+        handle_frame(&socket, h2::HEADERS, h2::FLAG_END_HEADERS, 1, &[0x88]).unwrap();
+        handle_frame(&socket, h2::DATA, 0, 1, b"unread").unwrap();
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        stream.poll_stream_set(&mut first, false, true).unwrap();
+        duplicate.poll_stream_set(&mut second, false, true).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_ne!(first[0].fd, stream.poll_socket().unwrap());
+        assert_ne!(first[0].fd, second[0].fd);
+        assert_eq!(crate::poller::poll(&mut first, 10).unwrap(), 0);
+        assert_eq!(crate::poller::poll(&mut second, 0).unwrap(), 0);
+        grant_member_credit(&socket);
+        let (mut carrier, trace) = crate::io_util::buffered_probe::carrier();
+        trace.lock().unwrap().flush_allowed = false;
+        let mut writer = SocketWriter::default();
+        writer.drive(&mut *carrier, &socket).unwrap();
+        assert_eq!(crate::poller::poll(&mut first, 0).unwrap(), 0);
+        trace.lock().unwrap().flush_allowed = true;
+        writer.drive(&mut *carrier, &socket).unwrap();
+        assert_eq!(stream.read(&mut [0; 6]).unwrap(), 6);
+        assert_eq!(crate::poller::poll(&mut first, 100).unwrap(), 1);
+        assert_eq!(crate::poller::poll(&mut second, 100).unwrap(), 1);
+        first.clear();
+        stream.poll_stream_set(&mut first, false, false).unwrap();
+        assert!(first.is_empty());
+        assert_eq!(crate::poller::poll(&mut second, 0).unwrap(), 1);
+        duplicate.flush().unwrap();
+    }
+
+    #[test]
+    fn byte_admission_canceled_serialized_prefix_survives_partial_carrier_writes() {
+        let (mut stream, socket) = send_budget_fixture();
+        socket.st.lock().unwrap().remote_conn_win = 1;
+        stream.write_all(&[0xa5; send::CHUNK]).unwrap();
+        socket.process_accepted();
+        drain_data(&mut socket.st.lock().unwrap());
+        let charged = socket.st.lock().unwrap().send.charged;
+        let (mut carrier, trace) = crate::io_util::buffered_probe::carrier();
+        trace.lock().unwrap().allowance = 5;
+        let mut writer = SocketWriter::default();
+        writer.drive(&mut *carrier, &socket).unwrap();
+        stream.kill().unwrap();
+        assert_eq!(
+            stream.flush().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(socket.st.lock().unwrap().send.charged, charged);
+        {
+            let mut probe = trace.lock().unwrap();
+            probe.allowance = usize::MAX;
+            probe.flush_allowed = false;
+        }
+        writer.drive(&mut *carrier, &socket).unwrap();
+        assert_eq!(socket.st.lock().unwrap().send.charged, charged);
+        trace.lock().unwrap().flush_allowed = true;
+        writer.drive(&mut *carrier, &socket).unwrap();
+        writer.drive(&mut *carrier, &socket).unwrap();
+        assert_eq!(socket.st.lock().unwrap().send.charged, 0);
+        assert!(!socket.st.lock().unwrap().send.accounts.contains_key(&7));
+        let wire = trace.lock().unwrap().delivered.clone();
+        let sent = frames(&wire);
+        let payload = sent
+            .iter()
+            .filter(|f| f.0 == h2::DATA)
+            .flat_map(|f| f.3.iter().copied())
+            .collect::<Vec<_>>();
+        assert_eq!(payload, [0xa5]);
+        assert_eq!(sent.iter().filter(|f| f.0 == h2::RST_STREAM).count(), 1);
+    }
+
+    #[test]
+    fn byte_admission_multipart_packet_waits_for_every_request_to_flush() {
+        let mut server = srv();
+        server.mode = "packet-up".into();
+        server.obfs_param = r#"{"options":{"scMaxEachPostBytes":3,"xPaddingBytes":0}}"#.into();
+        let (mut stream, socket) = send_budget_config(server);
+        stream.write_all(b"abcdefghij").unwrap();
+        socket.process_accepted();
+        drain_data(&mut socket.st.lock().unwrap());
+        let (charged, wire) = {
+            let state = socket.st.lock().unwrap();
+            (state.send.charged, state.out.clone())
+        };
+        let mut first_end = 0;
+        for frame in frames(&wire) {
+            first_end += 9 + frame.3.len();
+            if frame.0 == h2::DATA {
+                break;
+            }
+        }
+        let (mut carrier, trace) = crate::io_util::buffered_probe::carrier();
+        trace.lock().unwrap().allowance = first_end;
+        let mut writer = SocketWriter::default();
+        writer.drive(&mut *carrier, &socket).unwrap();
+        assert_eq!(socket.st.lock().unwrap().send.charged, charged);
+        assert_eq!(
+            stream.flush().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        trace.lock().unwrap().allowance = usize::MAX;
+        writer.drive(&mut *carrier, &socket).unwrap();
+        stream.flush().unwrap();
+        assert_eq!(socket.st.lock().unwrap().send.charged, 0);
+        let sent = frames(&trace.lock().unwrap().delivered);
+        let payload = sent
+            .iter()
+            .filter(|f| f.0 == h2::DATA)
+            .flat_map(|f| f.3.iter().copied())
+            .collect::<Vec<_>>();
+        assert_eq!(payload, b"abcdefghij");
+        assert_eq!(
+            sent.iter()
+                .filter(|f| f.0 == h2::DATA && f.1 & h2::FLAG_END_STREAM != 0)
+                .count(),
+            4
+        );
+    }
+
+    #[test]
+    fn byte_admission_flush_barrier_ignores_later_duplicate_writes() {
+        let (mut stream, socket) = send_budget_fixture();
+        let mut duplicate = stream.dup().unwrap();
+        stream.write_all(b"first").unwrap();
+        socket.process_accepted();
+        drain_data(&mut socket.st.lock().unwrap());
+        let first_end = socket.st.lock().unwrap().wire_emitted;
+        assert_eq!(
+            stream.flush().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        duplicate.write_all(b"later").unwrap();
+        socket.process_accepted();
+        drain_data(&mut socket.st.lock().unwrap());
+        let (mut carrier, trace) = crate::io_util::buffered_probe::carrier();
+        trace.lock().unwrap().allowance = first_end as usize;
+        let mut writer = SocketWriter::default();
+        writer.drive(&mut *carrier, &socket).unwrap();
+        stream.flush().unwrap();
+        assert_eq!(
+            duplicate.flush().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        trace.lock().unwrap().allowance = usize::MAX;
+        writer.drive(&mut *carrier, &socket).unwrap();
+        duplicate.flush().unwrap();
+    }
+
+    #[test]
+    fn byte_admission_half_close_is_idempotent_and_keeps_download_alive() {
+        for mode in ["stream-one", "stream-up", "packet-up"] {
+            let mut server = srv();
+            server.mode = mode.into();
+            let (mut stream, socket) = send_budget_config(server);
+            let download = socket.entries.lock().unwrap()[&7].download_id as u32;
+            stream.write_all(b"tail").unwrap();
+            for _ in 0..2 {
+                assert_eq!(
+                    stream.shutdown_write().unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+            }
+            assert_eq!(
+                stream.write(b"too late").unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+            socket.process_accepted();
+            drain_data(&mut socket.st.lock().unwrap());
+            let (mut carrier, trace) = crate::io_util::buffered_probe::carrier();
+            trace.lock().unwrap().flush_allowed = false;
+            let mut writer = SocketWriter::default();
+            writer.drive(&mut *carrier, &socket).unwrap();
+            assert_eq!(
+                stream.shutdown_write().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            trace.lock().unwrap().flush_allowed = true;
+            writer.drive(&mut *carrier, &socket).unwrap();
+            stream.shutdown_write().unwrap();
+            stream.shutdown_write().unwrap();
+            assert_eq!(
+                stream.read(&mut [0; 8]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            let sent = frames(&trace.lock().unwrap().delivered);
+            assert_eq!(
+                sent.iter().filter(|f| f.0 == h2::RST_STREAM).count(),
+                0,
+                "{mode}"
+            );
+            assert_eq!(
+                sent.iter()
+                    .filter(|f| f.0 == h2::DATA && f.1 & h2::FLAG_END_STREAM != 0)
+                    .count(),
+                1,
+                "{mode}"
+            );
+            handle_frame(
+                &socket,
+                h2::HEADERS,
+                h2::FLAG_END_HEADERS,
+                download,
+                &[0x88],
+            )
+            .unwrap();
+            handle_frame(
+                &socket,
+                h2::DATA,
+                h2::FLAG_END_STREAM,
+                download,
+                b"download",
+            )
+            .unwrap();
+            let mut response = [0; 8];
+            assert_eq!(stream.read(&mut response).unwrap(), response.len());
+            assert_eq!(&response, b"download");
+            assert_eq!(stream.read(&mut response).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn byte_admission_blocking_capacity_waits_for_payload_flush() {
+        let (mut stream, socket) = send_budget_fixture();
+        socket.st.lock().unwrap().remote_conn_win = 0;
+        fill_member_sender(&mut stream);
+        let (park_tx, park_rx) = std::sync::mpsc::channel();
+        stream.core.wait_probe.set(park_tx).unwrap();
+        stream.set_nonblocking(false).unwrap();
+        let mut duplicate = stream.dup().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = done_tx.send(duplicate.write(&[0x5a; send::CHUNK]));
+        });
+        let parked = park_rx.recv_timeout(crate::testscale::dur_secs(1));
+        emit(
+            &mut socket.st.lock().unwrap(),
+            h2::PING,
+            h2::FLAG_ACK,
+            0,
+            &[0; 8],
+        );
+        let (mut carrier, _) = crate::io_util::buffered_probe::carrier();
+        let mut writer = SocketWriter::default();
+        let control = writer.drive(&mut *carrier, &socket);
+        let extra_wake = park_rx.recv_timeout(crate::testscale::dur_ms(50));
+        let pending = done_rx.try_recv().is_err();
+        grant_member_credit(&socket);
+        let payload = writer.drive(&mut *carrier, &socket);
+        let completed = done_rx.recv_timeout(crate::testscale::dur_secs(1));
+        stream.kill().unwrap();
+        worker.join().unwrap();
+        assert!(matches!(parked, Ok(send::Condition::Capacity(_))));
+        assert!(pending);
+        assert!(control.unwrap() && payload.unwrap());
+        assert!(
+            matches!(extra_wake, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+            "control-only flush must not wake a capacity waiter"
+        );
+        assert_eq!(completed.unwrap().unwrap(), send::CHUNK);
+    }
+
+    #[test]
+    fn byte_admission_cancel_wakes_blocking_capacity_and_flush_waiters() {
+        for capacity in [true, false] {
+            let (mut stream, socket) = send_budget_fixture();
+            socket.st.lock().unwrap().remote_conn_win = 0;
+            if capacity {
+                fill_member_sender(&mut stream);
+            } else {
+                stream.write_all(b"pending").unwrap();
+                assert_eq!(
+                    stream.flush().unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+            }
+            let mut fds = Vec::new();
+            stream.poll_stream_set(&mut fds, false, true).unwrap();
+            assert_eq!(crate::poller::poll(&mut fds, 0).unwrap(), 0);
+            let (park_tx, park_rx) = std::sync::mpsc::channel();
+            stream.core.wait_probe.set(park_tx).unwrap();
+            stream.set_nonblocking(false).unwrap();
+            let mut duplicate = stream.dup().unwrap();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let result = if capacity {
+                    duplicate.write(&[0x5a; send::CHUNK]).map(|_| ())
+                } else {
+                    duplicate.flush()
+                };
+                let _ = done_tx.send(result);
+            });
+            let parked = park_rx.recv_timeout(crate::testscale::dur_secs(1));
+            stream.kill().unwrap();
+            let completed = done_rx.recv_timeout(crate::testscale::dur_secs(1));
+            socket.kill();
+            worker.join().unwrap();
+            assert!(parked.is_ok());
+            assert_eq!(
+                completed.unwrap().unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+            assert_eq!(crate::poller::poll(&mut fds, 100).unwrap(), 1);
+        }
     }
 
     fn receive_fixture() -> (Arc<Xhttp2Socket>, Arc<Xh2Member>) {
@@ -3569,16 +3965,58 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
 
     #[test]
     fn request_slots_goaway_rejects_queued_requests_without_hanging() {
-        let (socket, member) = receive_fixture();
+        let mut server = srv();
+        server.mode = "packet-up".into();
+        let (mut healthy, socket) = send_budget_config(server);
         handle_frame(&socket, h2::SETTINGS, 0, 0, &[0, 3, 0, 0, 0, 1]).unwrap();
-        socket.submit_packet(7, b"queued".to_vec());
+        let mut rejected = send_budget_member(&socket, 9);
+        rejected.write_all(b"queued").unwrap();
+        socket.process_accepted();
         handle_frame(&socket, h2::GOAWAY, 0, 0, &[0, 0, 0, 1, 0, 0, 0, 0]).unwrap();
-        assert!(member.write_data(b"after GOAWAY").is_err());
-        let state = socket.st.lock().unwrap();
-        assert!(state.streams.contains_key(&1));
-        assert!(!state.streams.contains_key(&3));
-        assert!(state.pending_opens.is_empty());
-        assert!(state.data_q.is_empty());
+        assert_eq!(
+            rejected.write(b"after GOAWAY").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            rejected.flush().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        {
+            let state = socket.st.lock().unwrap();
+            assert!(state.streams.contains_key(&1));
+            assert!(!state.streams.contains_key(&3));
+            assert!(!state.streams.contains_key(&5));
+            assert!(state.pending_opens.is_empty());
+            assert!(state.data_q.is_empty());
+            assert_eq!(state.send.charged, 0);
+        }
+        handle_frame(&socket, h2::HEADERS, h2::FLAG_END_HEADERS, 1, &[0x88]).unwrap();
+        handle_frame(&socket, h2::DATA, 0, 1, b"healthy").unwrap();
+        let mut bytes = [0; 7];
+        assert_eq!(healthy.read(&mut bytes).unwrap(), 7);
+        assert_eq!(&bytes, b"healthy");
+    }
+
+    #[test]
+    fn request_slots_goaway_cancels_the_failed_members_other_requests() {
+        let mut server = srv();
+        server.mode = "packet-up".into();
+        let (mut member, socket) = send_budget_config(server);
+        handle_frame(&socket, h2::SETTINGS, 0, 0, &[0, 3, 0, 0, 0, 1]).unwrap();
+        member.write_all(&[0x5a; send::CHUNK]).unwrap();
+        socket.process_accepted();
+        handle_frame(&socket, h2::GOAWAY, 0, 0, &[0, 0, 0, 1, 0, 0, 0, 0]).unwrap();
+        assert_eq!(
+            member.flush().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            member.read(&mut [0; 1]).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(socket.st.lock().unwrap().send.charged, 0);
+        assert!(socket.st.lock().unwrap().streams.is_empty());
+        assert!(socket.st.lock().unwrap().accepted.is_empty());
     }
 
     #[test]
