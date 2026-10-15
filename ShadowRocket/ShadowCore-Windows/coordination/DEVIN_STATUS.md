@@ -2,6 +2,14 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H3 send ownership implemented; 739 targeted checks pass — 5785e0a4
+
+- Current fingerprint `5785e0a47252d73ec5f127eae0cb6643bff338ac2efde6bfd0bdb0dc2e6cf1af`; `h2-receive-validation-v18.json`: 739 passes / 30 runs, all exit 0 / source stable, including 39 H3 checks. All owned jobs terminal at this checkpoint.
+- H3 now reserves application byte/metadata quota before copying, including pre-handshake writes. Shared `core/src/xhttp/send.rs` retains the existing socket mutex for admission and wait predicates; independent writer notifications and shared facade lifetime cover duplicates. H3 QUIC `write_chunks` transfers shared buffers without a second QUIC payload copy. Native didWrite/flush completion is separate from ACK-owned memory release; charges remain until Quinn releases all slices of the allocation.
+- Upload FIN preserves downloads; response FIN no longer discards unfinished upload buffers. Cancellation includes packet POSTs whose user-data association was cleared, resets QUIC before releasing charges, and wakes blocked writers/flush. Preserve native 65/63 ACK gates, ordered stream submission, zero-based packet sequence and pending-prefix ordering.
+- `h3-bytes-red1`: 0/5, confirmed old defects. `h3-bytes-v2`: 9/1, the failed waiter test used a small write that still fit after filling the large-write quota; corrected to the same write size. `h3-bytes-v3`: 14/0, including real QUIC ACK/reset and cancellation. All failures retained. Report: `docs/H3_SEND_OWNERSHIP_2026-10-15.md`.
+- NEXT identified debug build and independent 64 MiB H3 stalled-reader memory/recovery probe, then current release/interoperability/performance. Strict initialization/header output bounds, full retirement, original runtime parity and long-run/loss/reordering/256-flow remain open; prior VLESS/WS dial timeout remains unresolved. Goal WORKING; no historical full-suite result is upgraded.
+
 ### Current XHTTP release validated; one screen timeout remains unexplained — b7d66578 / release v3
 
 - Current source remains `b7d665780e5c74951a6506d543f6670bef394dbea44c423f91dfde1d0931e58e` with 725 targeted passes. `release-xhttp-send-ownership-v3.json`: build/import exit 0, 433.28 s, 12,102,656 B, SHA `29e35b9fa1da004e0b5973f06eec2cb1f4db7dfb3e60d0f8d1aa8ab8da8d6d8b`, no libunwind DLL.

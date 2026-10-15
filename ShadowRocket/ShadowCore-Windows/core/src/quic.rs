@@ -923,6 +923,28 @@ impl Quic {
         }
     }
 
+    /// Transfer shared buffers to QUIC without copying their payloads. Quinn
+    /// advances partially accepted chunks and retains each accepted slice
+    /// until ACK/reset. The caller may keep a Bytes handle to track that
+    /// allocation's lifetime; acceptance alone does not release ownership.
+    pub(crate) fn stream_write_chunks(
+        &mut self,
+        id: StreamId,
+        data: &mut [Bytes],
+    ) -> io::Result<usize> {
+        match self.conn.send_stream(id).write_chunks(data) {
+            Ok(written) => {
+                self.flush_tx();
+                Ok(written.bytes)
+            }
+            Err(qp::WriteError::Blocked) => Err(io::ErrorKind::WouldBlock.into()),
+            Err(e) => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                format!("quic stream write: {e}"),
+            )),
+        }
+    }
+
     /// FIN the send side (`sendFinWithData` / flags=FIN on the last write).
     pub fn stream_finish(&mut self, id: StreamId) -> io::Result<()> {
         match self.conn.send_stream(id).finish() {

@@ -1,32 +1,32 @@
-//! Accepted-write ownership. All methods run under the existing socket mutex.
-//! One application submission may own several HTTP requests. Its charge is
-//! released only after every part has completed a real carrier flush (or an
-//! unsent part is canceled). Serialization and peer ACKs are not completion.
+//! Accepted-write ownership shared by the H2 and H3 socket pumps.
+//! All methods run under the existing socket mutex. Delivery and retention
+//! are separate: H2 releases at carrier flush; H3 reports delivery on QUIC
+//! acceptance but keeps the charge until QUIC releases its retransmit buffer.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::UdpSocket;
 use std::sync::{Arc, Condvar, Weak};
 
-pub(super) const MEMBER_LIMIT: usize = 256 * 1024;
-pub(super) const SOCKET_LIMIT: usize = 2 * 1024 * 1024;
-pub(super) const CHUNK: usize = 32 * 1024;
-pub(super) const WIRE_LIMIT: u64 = 256 * 1024;
-pub(super) const ITEM_OVERHEAD: usize = 512;
+pub(crate) const MEMBER_LIMIT: usize = 256 * 1024;
+pub(crate) const SOCKET_LIMIT: usize = 2 * 1024 * 1024;
+pub(crate) const CHUNK: usize = 32 * 1024;
+pub(crate) const WIRE_LIMIT: u64 = 256 * 1024;
+pub(crate) const ITEM_OVERHEAD: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Condition {
+pub(crate) enum Condition {
     Capacity(usize),
     Flushed(u64),
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct Interest {
+pub(crate) struct Interest {
     pub capacity: Option<usize>,
     pub flush: Option<u64>,
 }
 
-pub(super) struct Wake {
+pub(crate) struct Wake {
     pub rd: UdpSocket,
     pub wr: UdpSocket,
 }
@@ -57,7 +57,7 @@ struct Submission {
     done: bool,
 }
 
-pub(super) struct Account {
+pub(crate) struct Account {
     pub charged: usize,
     pub submitted: u64,
     pub completed: u64,
@@ -77,11 +77,13 @@ struct Ticket {
     sequence: u64,
     charge: usize,
     remaining: usize,
+    undelivered: usize,
 }
 struct Part {
     ticket: u64,
     last_wire: u64,
     awaiting_flush: bool,
+    delivered: bool,
 }
 struct Receipt {
     part: u64,
@@ -89,14 +91,14 @@ struct Receipt {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Reservation {
+pub(crate) struct Reservation {
     pub first_part: u64,
     pub parts: usize,
     pub sequence: u64,
 }
 
 #[derive(Default)]
-pub(super) struct Budget {
+pub(crate) struct Budget {
     pub accounts: HashMap<u32, Account>,
     pub charged: usize,
     dead: bool,
@@ -106,7 +108,7 @@ pub(super) struct Budget {
     receipts: VecDeque<Receipt>,
 }
 
-pub(super) fn broken() -> io::Error {
+pub(crate) fn broken() -> io::Error {
     io::Error::new(
         io::ErrorKind::BrokenPipe,
         "XHTTP write ended before completion",
@@ -180,6 +182,7 @@ impl Budget {
                 sequence,
                 charge,
                 remaining: parts,
+                undelivered: parts,
             },
         );
         for part in first..first + parts as u64 {
@@ -189,6 +192,7 @@ impl Budget {
                     ticket: first,
                     last_wire: 0,
                     awaiting_flush: false,
+                    delivered: false,
                 },
             );
         }
@@ -241,19 +245,29 @@ impl Budget {
         }
     }
 
-    fn complete_part(&mut self, part: u64) {
-        let Some(entry) = self.parts.remove(&part) else {
+    /// A lower transport now owns this part. Cancellation must keep its
+    /// charge until that transport releases the retained allocation.
+    pub fn retain_part(&mut self, part: u64) {
+        if let Some(entry) = self.parts.get_mut(&part) {
+            entry.awaiting_flush = true;
+        }
+    }
+
+    /// Publish the native didWrite callback independently of buffer release.
+    pub fn deliver_part(&mut self, part: u64) {
+        let Some(entry) = self.parts.get_mut(&part) else {
             return;
         };
-        let ticket = self.tickets.get_mut(&entry.ticket).expect("XHTTP ticket");
-        ticket.remaining -= 1;
-        if ticket.remaining != 0 {
+        if entry.delivered {
             return;
         }
-        let ticket = self.tickets.remove(&entry.ticket).unwrap();
-        self.charged -= ticket.charge;
+        entry.delivered = true;
+        let ticket = self.tickets.get_mut(&entry.ticket).expect("XHTTP ticket");
+        ticket.undelivered -= 1;
+        if ticket.undelivered != 0 {
+            return;
+        }
         if let Some(account) = self.accounts.get_mut(&ticket.member) {
-            account.charged -= ticket.charge;
             if let Some(submission) = account
                 .submissions
                 .iter_mut()
@@ -263,6 +277,22 @@ impl Budget {
             }
             while account.submissions.front().is_some_and(|s| s.done) {
                 account.completed = account.submissions.pop_front().unwrap().sequence;
+            }
+        }
+    }
+
+    pub fn complete_part(&mut self, part: u64) {
+        self.deliver_part(part);
+        let Some(entry) = self.parts.remove(&part) else {
+            return;
+        };
+        let ticket = self.tickets.get_mut(&entry.ticket).expect("XHTTP ticket");
+        ticket.remaining -= 1;
+        if ticket.remaining == 0 {
+            let ticket = self.tickets.remove(&entry.ticket).unwrap();
+            self.charged -= ticket.charge;
+            if let Some(account) = self.accounts.get_mut(&ticket.member) {
+                account.charged -= ticket.charge;
             }
         }
     }
@@ -392,7 +422,7 @@ impl Budget {
                             .is_some_and(|sequence| completed >= sequence),
                 )
             });
-            if account.detached && account.submissions.is_empty() {
+            if account.detached && account.submissions.is_empty() && account.charged == 0 {
                 account.writable.notify_all();
                 for watch in &mut account.watches {
                     watch.update(true);
@@ -487,4 +517,131 @@ mod tests {
         assert_eq!(budget.charged, 0);
         assert!(budget.parts.is_empty());
     }
+
+    #[test]
+    fn h3_byte_admission_delivery_does_not_release_quic_retention() {
+        let mut budget = budget();
+        let write = budget.reserve(1, 4096, 2, true, false).unwrap();
+        budget.retain_part(write.first_part);
+        budget.retain_part(write.first_part + 1);
+        budget.deliver_part(write.first_part);
+        assert_eq!(
+            budget.flush(1, write.sequence).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        budget.deliver_part(write.first_part + 1);
+        budget.flush(1, write.sequence).unwrap();
+        assert_eq!(budget.charged, 4096);
+        budget.complete_part(write.first_part + 1);
+        assert_eq!(budget.charged, 4096);
+        budget.fail(1, true, 0, 0);
+        budget.notify(true);
+        assert_eq!(budget.charged, 4096);
+        assert!(budget.accounts.contains_key(&1));
+        budget.complete_part(write.first_part);
+        budget.notify(true);
+        assert_eq!(budget.charged, 0);
+        assert!(budget.accounts.is_empty());
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WritePlan {
+    pub bytes: usize,
+    pub packet_size: usize,
+    pub parts: usize,
+    pub charge: usize,
+}
+
+/// Conservative retained-header allowance. This is a Windows memory policy,
+/// not a recovered PacketTunnel constant or a total-process RAM bound.
+pub(crate) fn packet_header_budget(cfg: &crate::xhttp::XhttpConfig) -> usize {
+    let fixed = cfg
+        .headers
+        .iter()
+        .fold(0usize, |n, (key, value)| {
+            n.saturating_add(key.len()).saturating_add(value.len())
+        })
+        .saturating_add(cfg.path.len().saturating_mul(2))
+        .saturating_add(cfg.query.len().saturating_mul(2))
+        .saturating_add(cfg.host.len().saturating_mul(2))
+        .saturating_add(cfg.uplink_http_method.len())
+        .saturating_add(cfg.session_key.len())
+        .saturating_add(cfg.seq_key.len())
+        .saturating_add(cfg.x_padding_key.len())
+        .saturating_add(cfg.x_padding_header.len());
+    2048usize
+        .saturating_add(fixed.saturating_mul(4))
+        .saturating_add((cfg.x_padding_bytes.upper_bound() as usize).saturating_mul(4))
+        .saturating_add((cfg.session_length.upper_bound() as usize).saturating_mul(8))
+}
+
+pub(crate) fn part_charge(cfg: &crate::xhttp::XhttpConfig, overhead: usize, bytes: usize) -> usize {
+    let payload = if cfg.is_packet_up()
+        && matches!(cfg.uplink_data_placement.as_str(), "header" | "cookie")
+    {
+        let encoded = bytes.saturating_mul(4).saturating_add(2) / 3;
+        bytes.saturating_mul(2).saturating_add(
+            encoded.div_ceil(64).saturating_mul(
+                cfg.uplink_data_key
+                    .len()
+                    .saturating_mul(3)
+                    .saturating_add(96),
+            ),
+        )
+    } else {
+        bytes
+    };
+    payload
+        .saturating_add(overhead)
+        .saturating_add(ITEM_OVERHEAD)
+}
+
+pub(crate) fn write_plan(
+    cfg: &crate::xhttp::XhttpConfig,
+    overhead: usize,
+    size: usize,
+) -> io::Result<WritePlan> {
+    let packet_size = if cfg.is_packet_up() {
+        let size = cfg.sc_max_each_post_bytes.rand() as usize;
+        if size == 0 {
+            1_000_000
+        } else {
+            size
+        }
+    } else {
+        usize::MAX
+    };
+    let cost = |bytes: usize| {
+        let whole = bytes / packet_size;
+        let tail = bytes % packet_size;
+        part_charge(cfg, overhead, packet_size)
+            .saturating_mul(whole)
+            .saturating_add(if tail != 0 {
+                part_charge(cfg, overhead, tail)
+            } else {
+                0
+            })
+    };
+    let (mut low, mut high) = (0, size.min(CHUNK));
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if cost(mid) <= MEMBER_LIMIT {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    if low == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "XHTTP request metadata exceeds send budget",
+        ));
+    }
+    Ok(WritePlan {
+        bytes: low,
+        packet_size,
+        parts: low.div_ceil(packet_size),
+        charge: cost(low),
+    })
 }

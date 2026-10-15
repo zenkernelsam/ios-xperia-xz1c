@@ -38,6 +38,8 @@
 //!     death only detaches upload (stream-one: any conn death kills the
 //!     member).
 
+pub(crate) mod send;
+
 use crate::backend::Server;
 use crate::io_util::{Stream, TcpStreamBox};
 use std::collections::{HashMap, VecDeque};

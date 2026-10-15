@@ -73,7 +73,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-mod send;
+use crate::xhttp::send::{self, WritePlan};
 
 /// `nghttp2_submit_settings` iv — identical to `h2mux`'s.
 const OUR_SETTINGS: [(u32, u32); 4] = [
@@ -616,46 +616,12 @@ struct PendingHeaders {
     part: u64,
 }
 
-#[derive(Clone, Copy)]
-struct WritePlan {
-    bytes: usize,
-    packet_size: usize,
-    parts: usize,
-    charge: usize,
-}
-
 struct AcceptedWrite {
     member: u32,
     data: Vec<u8>,
     plan: WritePlan,
     reservation: send::Reservation,
     close: bool,
-}
-
-/// Conservative retained-header allowance. This is a Windows memory policy,
-/// not a recovered PacketTunnel constant or a total-process RAM bound.
-fn packet_header_budget(cfg: &crate::xhttp::XhttpConfig) -> usize {
-    if !cfg.is_packet_up() {
-        return 0;
-    }
-    let fixed = cfg
-        .headers
-        .iter()
-        .fold(0usize, |n, (key, value)| {
-            n.saturating_add(key.len()).saturating_add(value.len())
-        })
-        .saturating_add(cfg.path.len().saturating_mul(2))
-        .saturating_add(cfg.query.len().saturating_mul(2))
-        .saturating_add(cfg.host.len().saturating_mul(2))
-        .saturating_add(cfg.uplink_http_method.len())
-        .saturating_add(cfg.session_key.len())
-        .saturating_add(cfg.seq_key.len())
-        .saturating_add(cfg.x_padding_key.len())
-        .saturating_add(cfg.x_padding_header.len());
-    2048usize
-        .saturating_add(fixed.saturating_mul(4))
-        .saturating_add((cfg.x_padding_bytes.upper_bound() as usize).saturating_mul(4))
-        .saturating_add((cfg.session_length.upper_bound() as usize).saturating_mul(8))
 }
 
 struct H2St {
@@ -777,7 +743,11 @@ impl Xhttp2Socket {
             kick_wr: Mutex::new(None),
             closed: AtomicBool::new(false),
             h2ready: AtomicBool::new(false),
-            packet_overhead: packet_header_budget(&sess.cfg),
+            packet_overhead: if sess.cfg.is_packet_up() {
+                send::packet_header_budget(&sess.cfg)
+            } else {
+                0
+            },
             handshaked: AtomicBool::new(false),
             start_time: Instant::now(),
             max_concurrency: mc,
@@ -903,66 +873,11 @@ impl Xhttp2Socket {
     /// on `entry.uploadId`. Silent no-op on a dead/unready socket,
     /// matching the `h2session && !closed` guard.
     fn part_charge(&self, bytes: usize) -> usize {
-        let cfg = &self.sess.cfg;
-        let payload = if cfg.is_packet_up()
-            && matches!(cfg.uplink_data_placement.as_str(), "header" | "cookie")
-        {
-            let encoded = bytes.saturating_mul(4).saturating_add(2) / 3;
-            bytes.saturating_mul(2).saturating_add(
-                encoded.div_ceil(64).saturating_mul(
-                    cfg.uplink_data_key
-                        .len()
-                        .saturating_mul(3)
-                        .saturating_add(96),
-                ),
-            )
-        } else {
-            bytes
-        };
-        payload
-            .saturating_add(self.packet_overhead)
-            .saturating_add(send::ITEM_OVERHEAD)
+        send::part_charge(&self.sess.cfg, self.packet_overhead, bytes)
     }
 
     fn write_plan(&self, size: usize) -> io::Result<WritePlan> {
-        let packet_size = if self.sess.cfg.is_packet_up() {
-            let size = self.sess.cfg.sc_max_each_post_bytes.rand() as usize;
-            if size == 0 {
-                1_000_000
-            } else {
-                size
-            }
-        } else {
-            usize::MAX
-        };
-        let cost = |bytes: usize| {
-            let whole = bytes / packet_size;
-            let tail = bytes % packet_size;
-            self.part_charge(packet_size)
-                .saturating_mul(whole)
-                .saturating_add(if tail != 0 { self.part_charge(tail) } else { 0 })
-        };
-        let (mut low, mut high) = (0, size.min(send::CHUNK));
-        while low < high {
-            let mid = low + (high - low).div_ceil(2);
-            if cost(mid) <= send::MEMBER_LIMIT {
-                low = mid;
-            } else {
-                high = mid - 1;
-            }
-        }
-        if low == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "XHTTP request metadata exceeds send budget",
-            ));
-        }
-        Ok(WritePlan {
-            bytes: low,
-            packet_size,
-            parts: low.div_ceil(packet_size),
-            charge: cost(low),
-        })
+        send::write_plan(&self.sess.cfg, self.packet_overhead, size)
     }
 
     fn process_accepted(self: &Arc<Self>) {
