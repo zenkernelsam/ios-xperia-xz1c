@@ -29,8 +29,24 @@ H2 与 H3 共用 `core/src/xhttp/send.rs` 中的额度、提交序号和等待�
 - `h2-receive-h3-bytes-v3.json`：14 项通过，包含实际 QUIC 接受/ACK、reset 释放、共享额度、独立写通知、半关闭、响应提前结束、孤立 POST 取消及阻塞取消。
 - `h2-receive-validation-v18.json`：739 项定向回归通过，含独立 sing-box 用例。全部构建和测试串行，BelowNormal，掩码 `0x3fff`，最多 14 jobs。
 
+## 独立调试资源验证
+
+`build-debug-h3-send-ownership-v1.json`：构建退出 0，39.31 秒，源码稳定；调试可执行文件 SHA 为 `59a2e8c0cc0acd7956dc1a14891fb7bbce2180b560f28e928ca131c7140fc83f`。
+
+新增独立 quic-go 0.63.0 HTTP/3 对端，把流接收窗口固定为 32 KiB，先完成 VLESS 头部及 PONG，再暂停应用读取并恢复。对端不是 Windows 内核的测试替身，恢复校验为完整 64 MiB、SHA、请求 FIN 和客户端实际观察到的响应 EOF。引擎与对端均显式固定 `0x3fff` / BelowNormal；进程已回收，前后源码及二进制身份一致。
+
+| 记录 | 构建类型 | 停读 | 私有内存增长 | 背压及恢复 |
+| --- | --- | --- | --- | --- |
+| `h3-send-backlog-debug-v1` | 当前 debug | 3 秒 | 262,144 B | 背压、64 MiB/SHA/双向结束通过 |
+| `h3-active-window-idle-debug-v1` | 当前 debug | 13 秒 | 258,048 B | 活跃连接未被空闲计时器误关，完整恢复通过 |
+| `h3-send-backlog-before-v1` | 旧 release，源码 b7d66578 | 3 秒 | 2,228,224 B | 也有背压，64 MiB/SHA 正确，但用 RESET 代替请求 FIN，失败保留 |
+
+旧版在这个已建立连接的场景已经存在背压，不能套用 H2 的历史 64 MiB 无背压结论。握手前无界接受仍由红色回归证明。上述旧 release 与新 debug 的差异是资源诊断，不能当成同构建类型的发布性能对照。客户端停读时已提交的字节还包含本地 TCP/中继缓冲，不等于 H3 内部额度。
+
+独立 Xray 的 stream-one、stream-up、packet-up 三种 H3 模式 × 上下行 × 单/八并发，共 12 个调试组合全部通过。每组为 16 MiB 预热和一次正式样本；汇总为 `h3-send-ownership-debug-v1-summary.json`，保留全部 24 个样本。这些数据用于互通与正确性，不代替发布性能验收。
+
 ## 尚未完成
 
-当前改动尚无独立大负载内存探针、当前发布构建或性能数据。下一步先生成带身份的调试构建，使用独立 HTTP/3 对端暂停读取，观察 64 MiB 上传背压、内存及恢复后 SHA/结束信号；再做相应发布与互通验证。
+当前发布构建和发布性能数据仍待生成。下一步构建 `h3-send-ownership-v1` 发布版，并在同一源码下验证资源、互通与性能。
 
 初始化控制流和请求头的严格序列化上界、全部退休路径、长稳/丢包/重排/256 流以及原版运行时对照仍开放。此前 VLESS/WS 的间歇建连超时也未定位。保留这些边界，目标继续 WORKING。

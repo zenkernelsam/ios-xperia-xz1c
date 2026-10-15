@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H3 independent debug resource and 12-cell interop checks pass — 5785e0a4
+
+- Debug `build-debug-h3-send-ownership-v1.json`: build 0 / 39.31 s, SHA `59a2e8c0cc0acd7956dc1a14891fb7bbce2180b560f28e928ca131c7140fc83f`, source stable. Independent quic-go H3 stopped-reader probes pass complete 64 MiB/SHA/request FIN/response EOF: 3-second hold private growth 262,144 B; 13-second hold growth 258,048 B, active flow survives idle expiry. Records `h3-send-backlog-debug-v1` and `h3-active-window-idle-debug-v1`; all owned children joined.
+- IMPORTANT baseline limitation: old b7d66578 release ALSO applies backpressure in the established-flow probe. Its 2,228,224 B growth and correct 64 MiB/SHA are retained, but request completion arrives as RESET rather than FIN; `h3-send-backlog-before-v1` remains failed. Do not claim this H3 baseline accepted all 64 MiB unbounded, or treat old release/new debug as a matched-profile performance comparison.
+- All 12 independent Xray H3 debug cells pass: three modes × U/D × c1/c8, each 16 MiB warmup + one timed sample. Summary `h3-send-ownership-debug-v1-summary.json` retains 24 samples. Current source still has 739 targeted passes / 30 runs. These are debug correctness/resource results, not production acceptance.
+- All owned builds/tests/probes terminal at this checkpoint. NEXT build release `h3-send-ownership-v1`, then current-source resource/mode/performance checks. Keep strict initialization/header bounds, complete retirement paths, VLESS/WS intermittent dial timeout, long-run/loss/reordering/256-flow and original runtime comparison open. Goal WORKING.
+
 ### H3 send ownership implemented; 739 targeted checks pass — 5785e0a4
 
 - Current fingerprint `5785e0a47252d73ec5f127eae0cb6643bff338ac2efde6bfd0bdb0dc2e6cf1af`; `h2-receive-validation-v18.json`: 739 passes / 30 runs, all exit 0 / source stable, including 39 H3 checks. All owned jobs terminal at this checkpoint.
