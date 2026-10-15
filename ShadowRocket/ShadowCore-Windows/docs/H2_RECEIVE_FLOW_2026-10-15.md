@@ -1,6 +1,18 @@
 # H2 接收流控与分段解析
 
-当前为 WIP。源码指纹 `a140347e4446394cec19daf6b9d826fba82e2a8e8454aa3ef59db5a3a6581555` 已通过 660 项检查、29 次运行；发布版、吞吐和进程内存测量尚待完成。整体 PacketTunnel 复刻目标仍未完成，前一版发送谓词候选的生产测量不能算到本版。
+当前为 WIP。源码指纹 `ea5d1513d1db2b0399ccda8bccacc4090512c57e5edb8b19ab95c657b65e31fe` 已通过 682 项检查、30 次运行（v4），加入了 XHTTP2/HTTP3 packet-up 序号修复。新发布版与最终测量尚待完成；整体 PacketTunnel 复刻目标仍未完成。
+
+## Packet-up 后续发现与测量限制
+
+独立 Xray 26.3.27 的 packet-up 首个 PONG 在旧版超时。直接反编译证据确认：H2 `0x1000c04b4` 和 H3 `0x1001c8088` 都先把旧 sequence 格式化到请求，再存储其 unsigned32 后继；`0x100032dd8` 的新建 entry 从零开始。Windows 两条路径却先递增，首包变成 1。Xray 的同版本 `upload_queue.go` 明确从 0 等待，因而无法消费最初的代理头。
+
+HTTP/1、HTTP/2、HTTP/3 现在共用取旧值再回绕递增的实现；HTTP/1 起始值原本正确，只显式统一回绕。修正原有 HTTP/3 测试中首包 1 的错误预期，新增/扩展了线上请求路径的 0、1、u32 最大值及回绕检查。`h2-receive-seq-red2.json` 为 0 通过 / 2 失败 / exit101；修复后的 v4 为 682 通过，含 21 项 XHTTP3 检查。新发布版仍需重新对接 Xray。
+
+首版 a140347e 的发布 SHA 为 `1d7dcca0f7f23c0566eac848c63beb3e4a3526ef7e7ff35aa10b057eae547b8e`，12,041,216 字节，336.16 秒构建和依赖检查均 exit0。大帧实验完成 32 MiB/SHA/双向 END/EOF；新版本能在整帧完成前交付前缀。首次内存增长约 6.5→2.5 MiB，但两边实际亲和性不同，不能作为最终定量对照。
+
+VMess/H2 D/c8 的首次七对中位比 1.312，两边都实际使用 0xFFF；它只属于性能核诊断。VLESS/gRPC D/c1 比值 1.054、VMess/H2 U/c1 比值 1.024 均有明显波动，尚无稳定吞吐结论。Xray stream-one U/D、stream-up U 的数据与 EOF 通过，但部分比较同样存在掩码差异。所有原始结果保留，详见 `h2-receive-observation-limits-v1.json`。
+
+测试工具此前只检查“不超过 0x3FFF”，现在显式设置自有子进程的相同掩码，并记录、核对采样前后值。新结果须在一致的 0x3FFF 条件下重测。Xray 样本还显示约一秒 EOF 等待，载荷与关闭时延分开保留，不删除 EOF 来美化吞吐。
 
 ## 原版依据
 

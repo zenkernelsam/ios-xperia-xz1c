@@ -1683,6 +1683,14 @@ fn next_scheduled_write_time(last_post: Option<Instant>, sc_min_ms: u32) -> u32 
     }
 }
 
+/// PacketTunnel formats the old sequence, then stores its unsigned 32-bit
+/// successor (H2 0x1000c04b4; H3 0x1001c8088). Fresh entries start at zero.
+pub(crate) fn take_packet_sequence(sequence: &mut u32) -> u32 {
+    let current = *sequence;
+    *sequence = sequence.wrapping_add(1);
+    current
+}
+
 /// `doWriteData:` (0x1000c87bc) — serialize one packet body onto `out`:
 /// chunked framing on stream-one, a full sequenced request otherwise
 /// (and `lastPostTime` is stamped here, not at enqueue).
@@ -1697,9 +1705,7 @@ fn post_body(cfg: &XhttpConfig, core: &Xhttp1Core, st: &mut MemberSt, body: Vec<
     }
     let seq = {
         let mut s = core.seq.lock().unwrap();
-        let cur = *s;
-        *s += 1;
-        cur
+        take_packet_sequence(&mut s)
     };
     let req = request_with(
         cfg,

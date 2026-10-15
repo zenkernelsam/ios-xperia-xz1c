@@ -1,6 +1,15 @@
 # Devin 交付状态
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
+
+### XHTTP packet-up zero-based sequence repair — ea5d1513; 682 checks, release v2 next
+
+- Independent Xray packet-up probe timed out on the old Windows baseline before PONG. Native H2 0x1000c04b4 and H3 0x1001c8088 format the old sequence, then store its u32 successor; Windows incorrectly sent1 first. H1/H2/H3 now share postincrement/wrapping semantics. H3's old first-packet1 test was wrong; wire-path regressions cover0/1/MAX/0. Red2=0/2/exit101; preserve the earlier test compile error too.
+- Current source ea5d1513, h2-receive-validation-v4.json:682 passed/30 runs, all exit0/source stable; includes21 xhttp3,28 xhttp2 plus8MiB TLS/h2 echo and all prior660 checks. All owned jobs terminal at this checkpoint.
+- Prior a140347e release-h2-receive-v1:SHA1d7dcca0,12,041,216B,336.16s/build0/import0. Its32MiB partial-frame/reader-hold probe passed SHA/END/EOF, but before mask3fff/afterfff makes quantitative memory comparison non-final. VMess/H2 D/c8 ratio1.312 wasFFF on both sides:diagnostic only. Other v1 pairs and Xray stream-one/stream-up results are preserved in h2-receive-observation-limits-v1.json.
+- Benchmark children now explicitly use3fff; new samples verify before/after equality. Never mix mismatched masks or P-core diagnostics into default acceptance. Xray existing modes have~1s EOF wait; keep complete timing, don't drop EOF for prettier throughput.
+- NEXT build release-h2-receive-v2, run candidate-only Xray packet-up (baseline cannot pass), matching-mask large-frame/memory recovery, H2/gRPC pairs and22-config screen. Tools:probe_h2_receive.py;paired_xhttp_receive.py --candidate-only;paired_h2_admission_protocol.py --engine-affinity 0x3fff. No job should be resumed from older entries. Overall goal remains WORKING;full protocol states/header/backlog bounds/long-run/loss/256-flow/original runtime parity and earlier anomalies remain open.
+
 ### Shared H2 receive WIP — a140347e; 660 checks, production next
 
 - H2 mux/CONNECT/MASQUE/XHTTP2/DoH now share streaming DATA framing, native half-window credit including padding, invalid-window checks and contiguous header validation. XHTTP2 merges stream maps and preserves partial output in place; DoH keeps empty SETTINGS/GET-POST policy with 16KiB framing and 65535-byte DNS bounds. Protocol error/GOAWAY, prefix-before-error and truncated EOF cases are covered. No added production mutex/thread.

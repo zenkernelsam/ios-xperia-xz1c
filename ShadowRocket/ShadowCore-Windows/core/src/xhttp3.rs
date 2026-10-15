@@ -1001,8 +1001,7 @@ fn do_write(
             return Serve::Done;
         };
         let seq = if packet_up {
-            e.seq += 1;
-            Some(e.seq.to_string())
+            Some(crate::xhttp::take_packet_sequence(&mut e.seq).to_string())
         } else {
             None
         };
@@ -2397,56 +2396,68 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     // ---- writeQueue / ackQueue engine -----------------------------------
 
     #[test]
-    fn do_write_packet_up_submits_seq_posts() {
-        let sess = XhttpSession::connect(&srv(443, "packet-up")).unwrap();
-        let sock = mk_sock(&sess);
-        let m = bind(&sess, &sock, 7);
-        sock.entries.lock().unwrap().insert(
-            7,
-            Entry {
-                uuid: "uuid-x".into(),
-                seq: 0,
-                upload_id: None,
-                download_id: None,
-                upload_count: 0,
-                upload_closing: false,
-                upload_closed: false,
-                download_closed: false,
-                member: m,
-            },
-        );
-        let (port, _rx, _gtx) = spawn_server(false, 200);
-        let mut q = live_quic(port);
-        {
-            let mut st = sock.st.lock().unwrap();
-            assert!(matches!(
-                do_write(&sock, &mut q, &mut st, 7, b"aaa".to_vec()),
-                Serve::Done
-            ));
+    fn packet_up_sequence_h3_matches_native_postincrement() {
+        for initial in [0, u32::MAX] {
+            let sess = XhttpSession::connect(&srv(443, "packet-up")).unwrap();
+            let sock = mk_sock(&sess);
+            let m = bind(&sess, &sock, 7);
+            sock.entries.lock().unwrap().insert(
+                7,
+                Entry {
+                    uuid: "uuid-x".into(),
+                    seq: initial,
+                    upload_id: None,
+                    download_id: None,
+                    upload_count: 0,
+                    upload_closing: false,
+                    upload_closed: false,
+                    download_closed: false,
+                    member: m,
+                },
+            );
+            let (port, _rx, _gtx) = spawn_server(false, 200);
+            let mut q = live_quic(port);
+            for (index, body) in [b"aaa".as_slice(), b"bbb".as_slice()]
+                .into_iter()
+                .enumerate()
+            {
+                let (result, fields, data, fin, count, ack) = {
+                    let mut st = sock.st.lock().unwrap();
+                    let result = do_write(&sock, &mut q, &mut st, 7, body.to_vec());
+                    let receipt = st.ack_q.back().unwrap();
+                    let chunk = &st.send_bufs[&receipt.sid][0];
+                    let (fields, data) = decode_chunk(&chunk.data);
+                    (
+                        result,
+                        fields,
+                        data,
+                        chunk.fin,
+                        st.send_bufs.len(),
+                        matches!(receipt.kind, AckKind::Packet),
+                    )
+                };
+                assert!(matches!(result, Serve::Done));
+                assert_eq!(field(&fields, ":method"), Some("POST"));
+                let path = field(&fields, ":path").unwrap();
+                assert!(path.contains("uuid-x"));
+                let sequence = path
+                    .split('?')
+                    .next()
+                    .unwrap()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .parse::<u32>()
+                    .unwrap();
+                assert_eq!(sequence, initial.wrapping_add(index as u32));
+                assert_eq!(data, vec![body.to_vec()]);
+                assert!(fin);
+                assert_eq!(count, index + 1);
+                assert!(ack);
+            }
+            let next = sock.entries.lock().unwrap()[&7].seq;
+            assert_eq!(next, initial.wrapping_add(2));
         }
-        let st = sock.st.lock().unwrap();
-        assert_eq!(st.send_bufs.len(), 1);
-        let (sid, chunks) = st.send_bufs.iter().next().unwrap();
-        assert_eq!(chunks.len(), 1);
-        let c = &chunks[0];
-        assert!(c.fin); // packet-up POSTs END_STREAM
-        let (fields, datas) = decode_chunk(&c.data);
-        assert_eq!(field(&fields, ":method"), Some("POST"));
-        let path = field(&fields, ":path").unwrap();
-        assert!(path.contains("uuid-x") && path.contains('1')); // seq 1
-        assert_eq!(datas, vec![b"aaa".to_vec()]);
-        assert_eq!(st.ack_q.len(), 1);
-        assert_eq!(st.ack_q[0].kind, AckKind::Packet);
-        assert_eq!(st.ack_q[0].sid, *sid);
-        drop(st);
-        // Second write → a NEW stream with seq 2.
-        {
-            let mut st = sock.st.lock().unwrap();
-            do_write(&sock, &mut q, &mut st, 7, b"bbb".to_vec());
-        }
-        let st = sock.st.lock().unwrap();
-        assert_eq!(st.send_bufs.len(), 2);
-        assert_eq!(st.ack_q.len(), 2);
     }
 
     #[test]

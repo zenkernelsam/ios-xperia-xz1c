@@ -669,8 +669,8 @@ impl Xhttp2Socket {
             let Some(e) = entries.get_mut(&id) else {
                 return;
             };
-            e.seq += 1;
-            (e.uuid.clone(), e.seq)
+            let seq = crate::xhttp::take_packet_sequence(&mut e.seq);
+            (e.uuid.clone(), seq)
         };
         let req = request_with(
             cfg,
@@ -2348,6 +2348,37 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         parse_frames(&socket, &credits).unwrap();
         let output = frames(&socket.st.lock().unwrap().out);
         assert_eq!(output, [(h2::DATA, 0, 1, b"ab".to_vec())]);
+    }
+
+    #[test]
+    fn packet_up_sequence_h2_matches_native_postincrement() {
+        for initial in [0, u32::MAX] {
+            let (socket, _member) = receive_fixture();
+            socket.entries.lock().unwrap().get_mut(&7).unwrap().seq = initial;
+            socket.submit_packet(7, b"first".to_vec());
+            socket.submit_packet(7, b"second".to_vec());
+            let output = frames(&socket.st.lock().unwrap().out);
+            let mut decoder = hpack::Decoder::new();
+            let sequences = output
+                .into_iter()
+                .filter(|f| f.0 == h2::HEADERS)
+                .map(|frame| {
+                    let fields = decoder.decode(&frame.3).unwrap();
+                    let path = fields.iter().find(|f| f.0 == ":path").unwrap().1.clone();
+                    path.split('?')
+                        .next()
+                        .unwrap()
+                        .rsplit('/')
+                        .next()
+                        .unwrap()
+                        .parse::<u32>()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(sequences, [initial, initial.wrapping_add(1)]);
+            let next = socket.entries.lock().unwrap()[&7].seq;
+            assert_eq!(next, initial.wrapping_add(2));
+        }
     }
 
     #[test]
