@@ -828,6 +828,7 @@ impl Xhttp2Socket {
         let stream = self.st.lock().unwrap().streams.remove(&h2sid);
         let Some(stream) = stream else { return };
         let mid = stream.member;
+        let split_upload = !self.download_side && self.download_sock.lock().unwrap().is_some();
         let mut rst_sid: Option<u32> = None;
         let mut member_eof: Option<Arc<Xh2Member>> = None;
         {
@@ -835,7 +836,30 @@ impl Xhttp2Socket {
             let Some(e) = entries.get_mut(&mid) else {
                 return;
             };
-            e.close_stream_id(h2sid);
+            let download_ended = !split_upload && e.download_id == h2sid as i32;
+            if self.download_side {
+                if download_ended {
+                    e.download_closed = true;
+                }
+            } else if split_upload {
+                // Stream ids belong to a connection. Upload id 1 must not
+                // close download id 1 on the other socket of a split pair.
+                if e.upload_count > 0 {
+                    e.upload_count -= 1;
+                    if e.upload_count == 0 && e.upload_closing {
+                        e.upload_closed = true;
+                    }
+                } else if e.upload_id == h2sid as i32 || e.upload_id == -1 {
+                    e.upload_closed = true;
+                }
+            } else {
+                e.close_stream_id(h2sid);
+            }
+            // Preserve the native full-close predicate for entry lifetime,
+            // while mapping remote download END to the Rust read half now.
+            if download_ended {
+                member_eof = Some(Arc::clone(&e.member));
+            }
             if e.upload_closing
                 && e.upload_closed
                 && !e.download_closed
@@ -2382,6 +2406,79 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     }
 
     #[test]
+    fn download_eof_h2_does_not_wait_for_upload_cleanup() {
+        let (socket, member) = receive_fixture();
+        {
+            let mut state = socket.st.lock().unwrap();
+            state.streams.insert(3, H2Stream::new(7, 65_535));
+            state.next_sid = 5;
+            state.data_q.push_back(DataJob {
+                sid: 3,
+                buf: b"owned upload".to_vec(),
+                off: 0,
+                end_stream: true,
+            });
+        }
+        {
+            let mut entries = socket.entries.lock().unwrap();
+            entries.get_mut(&7).unwrap().upload_id = 3;
+            entries.get_mut(&7).unwrap().upload_count = 1;
+        }
+        handle_frame(&socket, h2::DATA, h2::FLAG_END_STREAM, 1, b"last bytes").unwrap();
+        let (data, ended) = {
+            let state = member.st.lock().unwrap();
+            (state.q.iter().copied().collect::<Vec<_>>(), state.ended)
+        };
+        assert_eq!(data, b"last bytes");
+        assert!(
+            ended,
+            "download END must wake the member reader without waiting for its write half"
+        );
+        assert!(!member.closed.load(Ordering::SeqCst));
+        let entry = socket.entries.lock().unwrap();
+        assert!(entry[&7].download_closed);
+        assert!(!entry[&7].upload_closed);
+        assert_eq!(entry[&7].upload_count, 1);
+        drop(entry);
+        assert_eq!(
+            socket.st.lock().unwrap().data_q.front().unwrap().buf,
+            b"owned upload"
+        );
+    }
+
+    #[test]
+    fn download_eof_h2_split_connections_do_not_confuse_equal_stream_ids() {
+        let (upload, member) = receive_fixture();
+        let mut download = Xhttp2Socket::new(
+            Arc::clone(&upload.sess),
+            2,
+            true,
+            Some(Arc::downgrade(&upload)),
+        );
+        download.entries = Arc::clone(&upload.entries);
+        let download = Arc::new(download);
+        *upload.download_sock.lock().unwrap() = Some(Arc::clone(&download));
+        download
+            .st
+            .lock()
+            .unwrap()
+            .streams
+            .insert(1, H2Stream::new(7, 65_535));
+        upload.on_stream_close(1);
+        let flags = {
+            let entries = upload.entries.lock().unwrap();
+            entries
+                .get(&7)
+                .map(|e| (e.upload_closed, e.download_closed))
+        };
+        assert_eq!(flags, Some((true, false)));
+        assert!(!member.st.lock().unwrap().ended);
+        download.on_stream_close(1);
+        assert!(member.st.lock().unwrap().ended);
+        assert!(upload.entries.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn data_delivers_only_on_the_download_sid() {
         let sess = XhttpSession::connect(&srv()).unwrap();
         let s = sock(&sess);
@@ -2675,6 +2772,76 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let _peer = handle.join().unwrap();
         drop(member);
         assert_eq!(sess.stream_count(), 0);
+    }
+
+    #[test]
+    fn download_eof_h2_live_reader_ends_while_later_upload_remains_possible() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let session = XhttpSession::connect(&loopback_srv(
+            listener.local_addr().unwrap().port(),
+            "packet-up",
+        ))
+        .unwrap();
+        let task = std::thread::spawn(move || {
+            let mut peer = Peer::accept(&listener);
+            peer.setup();
+            let (download, _, _) = peer.read_headers();
+            peer.write_frame(h2::HEADERS, h2::FLAG_END_HEADERS, download, &[0x88]);
+            let (upload, _, _) = peer.read_headers();
+            let (_, _, _, first) = peer.read_frame();
+            assert_eq!(first, b"PING");
+            peer.write_frame(
+                h2::HEADERS,
+                h2::FLAG_END_HEADERS | h2::FLAG_END_STREAM,
+                upload,
+                &[0x88],
+            );
+            peer.write_frame(h2::DATA, h2::FLAG_END_STREAM, download, b"PONG");
+            let (next, _, fields) = peer.read_headers();
+            assert!(fields
+                .iter()
+                .any(|(k, v)| k == ":path" && v.ends_with("/1")));
+            let (_, _, _, second) = peer.read_frame();
+            assert_eq!(second, b"AFTER");
+            peer.write_frame(
+                h2::HEADERS,
+                h2::FLAG_END_HEADERS | h2::FLAG_END_STREAM,
+                next,
+                &[0x88],
+            );
+            peer
+        });
+        let mut member = session.open().unwrap();
+        member.write_all(b"PING").unwrap();
+        let mut body = [0; 4];
+        member.read_exact(&mut body).unwrap();
+        member.set_nonblocking(true).unwrap();
+        // DATA delivery and its following close callback are separate events.
+        // A nonblocking read may legitimately race between them; wait on the
+        // actual member descriptor instead of assuming an immediate callback.
+        let deadline = Instant::now() + crate::testscale::dur_secs(1);
+        let mut fds = Vec::new();
+        let eof = loop {
+            match member.read(&mut [0; 1]) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    fds.clear();
+                    member.poll_stream_set(&mut fds, true, false).unwrap();
+                    let ms = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .min(1000) as i32;
+                    crate::poller::poll(&mut fds, ms.max(1)).unwrap();
+                }
+                result => break result,
+            }
+        };
+        let upload = member.write_all(b"AFTER");
+        let _peer = task.join().unwrap();
+        assert_eq!(&body, b"PONG");
+        assert!(matches!(eof, Ok(0)), "{eof:?}");
+        upload.unwrap();
     }
 
     /// `stream-up`: GET + an open POST stream; member writes ride that

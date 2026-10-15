@@ -2,6 +2,14 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### XHTTP download EOF and split-id isolation — e897d269; 686 checks, release v3 next
+
+- Sequence-fixed release-h2-receive-v2 (ea5d1513/SHA bcdfc931/12,041,728B/443.21s/build0/import0) passed packet-up PONG, but EOF timed out. Xray debug log xhttp2-packet-up-eof-diagnostic-v1/peer.log proves download DATA/END_STREAM was sent. Rust member reads incorrectly waited for complete upload cleanup.
+- Current e897d269 independently notifies download EOF after queued data, preserving native entry AND/full-cleanup and outstanding uploads. H2 split connections distinguish same-numbered stream ids; H3 retains role-specific cleanup. A real loopback verifies subsequent upload after read EOF. Red=0/3/exit101; v5 had a test-only close-callback race, fixed with bounded descriptor polling; preserve both failures.
+- h2-receive-validation-v6.json:686 passed/30 runs, all exit0/source stable;31 xhttp2,22 xhttp3. All owned jobs terminal at checkpoint. NEXT release-h2-receive-v3, then candidate-only paired_xhttp_receive.py --mode packet-up (and --http-version 3), matching-mask probe_h2_receive.py, H2/gRPC pairs and22-config screen. Explicit child affinity3fff and before/after/client mask checks are now in the benchmark support helper.
+- Previous v1 comparisons remain qualified by h2-receive-observation-limits-v1.json (mixed masks or P-core diagnostics). Do not count v1/v2 production measurements as this source. Xray default UplinkOnly/DownlinkOnly is1s; preserve EOF timing, and keep any peer-policy diagnostic separate. Original runtime/all modes/long-run/loss/256-flow/full half-close/header/backlog bounds remain open. Goal WORKING.
+
+
 ### XHTTP packet-up zero-based sequence repair — ea5d1513; 682 checks, release v2 next
 
 - Independent Xray packet-up probe timed out on the old Windows baseline before PONG. Native H2 0x1000c04b4 and H3 0x1001c8088 format the old sequence, then store its u32 successor; Windows incorrectly sent1 first. H1/H2/H3 now share postincrement/wrapping semantics. H3's old first-packet1 test was wrong; wire-path regressions cover0/1/MAX/0. Red2=0/2/exit101; preserve the earlier test compile error too.

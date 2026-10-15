@@ -1412,16 +1412,18 @@ fn on_stream_close(sock: &Arc<Xhttp3Socket>, sid: StreamId) {
         st.sid_member.remove(&sid)
     };
     let Some(mid) = mid else { return };
+    let split_upload = !sock.download_side && sock.download_sock.lock().unwrap().is_some();
     let member_eof = {
         let mut entries = sock.entries.lock().unwrap();
         let Some(e) = entries.get_mut(&mid) else {
             return;
         };
+        let download_ended = !split_upload && e.download_id == Some(sid);
         if sock.download_side {
             if e.download_id == Some(sid) {
                 e.download_closed = true;
             }
-        } else if sock.download_sock.lock().unwrap().is_some() {
+        } else if split_upload {
             // Upload conn of a split pair — this conn's own streams
             // closing are upload closes.
             if e.upload_id == Some(sid) || e.upload_id.is_none() {
@@ -1430,13 +1432,12 @@ fn on_stream_close(sock: &Arc<Xhttp3Socket>, sid: StreamId) {
         } else {
             e.close_stream_id(sid);
         }
+        let notify = download_ended || e.is_closed();
+        let member = notify.then(|| Arc::clone(&e.member));
         if e.is_closed() {
-            let m = e.member.clone();
             entries.remove(&mid);
-            Some(m)
-        } else {
-            None
         }
+        member
     };
     if let Some(m) = member_eof {
         m.eof();
@@ -2642,6 +2643,51 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         // The packet POST's response HEADERS — entry is an orphan for it.
         on_fields(&sock, post_sid, &[(":status".into(), "200".into())]);
         assert!(!sock.st.lock().unwrap().sid_member.contains_key(&post_sid));
+    }
+
+    #[test]
+    fn download_eof_h3_does_not_wait_for_upload_cleanup() {
+        let sess = XhttpSession::connect(&srv(443, "stream-up")).unwrap();
+        let sock = mk_sock(&sess);
+        let member = bind(&sess, &sock, 7);
+        let down = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 0);
+        let up = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 1);
+        sock.entries.lock().unwrap().insert(
+            7,
+            Entry {
+                uuid: "half-close".into(),
+                seq: 0,
+                upload_id: Some(up),
+                download_id: Some(down),
+                upload_count: 0,
+                upload_closing: false,
+                upload_closed: false,
+                download_closed: false,
+                member: Arc::clone(&member),
+            },
+        );
+        {
+            let mut state = sock.st.lock().unwrap();
+            state.sid_member.insert(down, 7);
+            state.sid_member.insert(up, 7);
+        }
+        on_req_data(&sock, down, b"last bytes");
+        on_stream_close(&sock, down);
+        let (data, ended) = {
+            let state = member.st.lock().unwrap();
+            (state.q.iter().copied().collect::<Vec<_>>(), state.ended)
+        };
+        assert_eq!(data, b"last bytes");
+        assert!(ended);
+        assert!(!member.closed.load(Ordering::SeqCst));
+        let flags = {
+            let entries = sock.entries.lock().unwrap();
+            entries
+                .get(&7)
+                .map(|e| (e.download_closed, e.upload_closed))
+        };
+        assert_eq!(flags, Some((true, false)));
+        assert!(sock.st.lock().unwrap().sid_member.contains_key(&up));
     }
 
     #[test]

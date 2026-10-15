@@ -1,6 +1,16 @@
 # H2 接收流控与分段解析
 
-当前为 WIP。源码指纹 `ea5d1513d1db2b0399ccda8bccacc4090512c57e5edb8b19ab95c657b65e31fe` 已通过 682 项检查、30 次运行（v4），加入了 XHTTP2/HTTP3 packet-up 序号修复。新发布版与最终测量尚待完成；整体 PacketTunnel 复刻目标仍未完成。
+当前为 WIP。源码指纹 `e897d269cc31f346aff89afe413a9de28f49a6c375e36ef207e72328e6f0037e` 已通过 686 项检查、30 次运行（v6），包含 XHTTP 序号、下载 EOF 与分离连接关闭修补。新发布版与最终独立测量尚待完成；整体 PacketTunnel 复刻目标仍未完成。
+
+## 下载 EOF 与 entry 清理
+
+序号修复后的 ea5d1513 发布版（`release-h2-receive-v2.json`，SHA `bcdfc9312621b88a6e4e3c01e2b5672a6a50f88906cf713d08e621b9bdbc554f`，12,041,728 字节，443.21 秒构建/依赖检查 exit0）已经收到 Xray 的 PONG，但读取方仍等不到 EOF。诊断日志 `xhttp2-packet-up-eof-diagnostic-v1/peer.log` 显示对端在约一秒时发出了下载流的空 DATA/END_STREAM。
+
+问题是 Rust 读取端沿用了 entry 的完整双向关闭条件。原版 `0x100032e8c` 的 AND 条件用于完整关闭/清理；读取方应在下载方向结束、已收字节排空后得到 EOF。现在独立通知读取结束，同时保留仍在进行的上传队列和 entry；并修正 H2 分离上传/下载连接时不能用另一连接的相同数字 stream ID 更新关闭状态。H3 保持其原有按连接角色区分的清理，并补上读取结束通知。没有把读取 EOF 改成上传队列的提前丢弃。
+
+`h2-receive-eof-red.json` 为 0 通过 / 3 失败。修复后 v5 的真实回环测试遇到 DATA 通知与 close 回调之间合法的暂时 WouldBlock；测试改为在实际描述符上有界等待，原失败保留。v6 共 686 通过，包括 31 项 XHTTP2、22 项 XHTTP3；真实回环还验证读取 EOF 后可以继续上传，待上传完成再清理。
+
+下一步是 `release-h2-receive-v3` 的独立 Xray packet-up/H3 检查与统一 CPU 掩码的生产验证。完整上传半关闭、头部/应用积压上界、所有模式与长期稳定性仍未证明。Xray 同版本源码还确认其默认单向关闭宽限为一秒；这部分时延将在原始 EOF 指标中保留。
 
 ## Packet-up 后续发现与测量限制
 
