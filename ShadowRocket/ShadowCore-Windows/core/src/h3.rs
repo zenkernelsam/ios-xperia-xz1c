@@ -138,6 +138,8 @@ pub fn parse_settings(body: &[u8]) -> Vec<(u64, u64)> {
 pub mod qpack {
     use super::invalid_data;
     use crate::h2::hpack;
+    use bytes::Bytes;
+    use std::borrow::Cow;
     use std::collections::VecDeque;
     use std::io;
 
@@ -367,18 +369,40 @@ pub mod qpack {
         Ok(Some((raw, huff)))
     }
 
-    /// A QPACK string literal: `Ok(None)` on truncation.
-    fn get_text(buf: &[u8], off: &mut usize, mask: u8) -> io::Result<Option<String>> {
+    fn get_field_bytes<'a>(
+        buf: &'a [u8],
+        off: &mut usize,
+        mask: u8,
+    ) -> io::Result<Option<Cow<'a, [u8]>>> {
         let Some((raw, huff)) = string_bytes(buf, off, mask)? else {
             return Ok(None);
         };
         if huff {
-            let bytes = hpack::huffman_decode(raw)?;
-            Ok(Some(String::from_utf8(bytes).unwrap_or_else(|error| {
-                String::from_utf8_lossy(error.as_bytes()).into_owned()
-            })))
+            hpack::huffman_decode(raw).map(|value| Some(Cow::Owned(value)))
         } else {
-            Ok(Some(String::from_utf8_lossy(raw).into_owned()))
+            Ok(Some(Cow::Borrowed(raw)))
+        }
+    }
+
+    fn get_table_bytes(buf: &[u8], off: &mut usize, mask: u8) -> io::Result<Option<Bytes>> {
+        Ok(get_field_bytes(buf, off, mask)?.map(|value| match value {
+            Cow::Borrowed(raw) => Bytes::copy_from_slice(raw),
+            Cow::Owned(raw) => Bytes::from(raw),
+        }))
+    }
+
+    /// A field view borrows static/dynamic/literal octets. Only Huffman
+    /// literals need a decoding allocation, owned until the caller is done.
+    pub struct Field<'a> {
+        pub name: Cow<'a, [u8]>,
+        pub value: Cow<'a, [u8]>,
+    }
+
+    fn compatibility_text(value: Cow<'_, [u8]>) -> String {
+        match value {
+            Cow::Borrowed(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            Cow::Owned(bytes) => String::from_utf8(bytes)
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
         }
     }
 
@@ -458,7 +482,7 @@ pub mod qpack {
     /// `dropped` counts evicted ones, so the absolute index of `dyn_table[i]`
     /// (newest-first) is `insert_count - 1 - i`.
     pub struct Decoder {
-        dyn_table: VecDeque<(String, String)>,
+        dyn_table: VecDeque<(Bytes, Bytes)>,
         dyn_size: usize,
         dyn_cap: usize,
         insert_count: u64,
@@ -506,7 +530,7 @@ pub mod qpack {
             }
         }
 
-        fn entry_size(n: &str, v: &str) -> usize {
+        fn entry_size(n: &[u8], v: &[u8]) -> usize {
             n.len() + v.len() + 32
         }
 
@@ -522,7 +546,7 @@ pub mod qpack {
             }
         }
 
-        fn insert(&mut self, name: String, value: String) -> io::Result<()> {
+        fn insert(&mut self, name: Bytes, value: Bytes) -> io::Result<()> {
             let sz = Self::entry_size(&name, &value);
             if sz > self.dyn_cap {
                 return Err(invalid_data("qpack: entry exceeds dynamic table capacity"));
@@ -538,7 +562,7 @@ pub mod qpack {
             self.insert_count
         }
 
-        fn field_get(&self, abs: u64, required: u64) -> io::Result<&(String, String)> {
+        fn field_get(&self, abs: u64, required: u64) -> io::Result<&(Bytes, Bytes)> {
             if abs >= required {
                 return Err(invalid_data(
                     "qpack: reference exceeds required insert count",
@@ -548,7 +572,7 @@ pub mod qpack {
         }
 
         /// Dynamic-table lookup by absolute index.
-        fn dyn_get(&self, abs: u64) -> io::Result<&(String, String)> {
+        fn dyn_get(&self, abs: u64) -> io::Result<&(Bytes, Bytes)> {
             if abs < self.dropped || abs >= self.insert_count {
                 return Err(invalid_data("qpack: bad dynamic index"));
             }
@@ -575,7 +599,7 @@ pub mod qpack {
                     let name = if t {
                         STATIC
                             .get(idx as usize)
-                            .map(|&(n, _)| n.to_string())
+                            .map(|&(n, _)| Bytes::from_static(n.as_bytes()))
                             .ok_or_else(|| invalid_data("qpack: bad static name index"))?
                     } else {
                         if idx >= self.insert_count {
@@ -583,16 +607,16 @@ pub mod qpack {
                         }
                         self.dyn_get(self.insert_count - 1 - idx)?.0.clone()
                     };
-                    let Some(value) = get_text(buf, &mut off, 0x7f)? else {
+                    let Some(value) = get_table_bytes(buf, &mut off, 0x7f)? else {
                         return Ok(start);
                     };
                     self.insert(name, value)?;
                 } else if b & 0x40 != 0 {
                     // Insert with Literal Name: `01 H namelen(5+) name H vlen(7+) val`.
-                    let Some(name) = get_text(buf, &mut off, 0x1f)? else {
+                    let Some(name) = get_table_bytes(buf, &mut off, 0x1f)? else {
                         return Ok(start);
                     };
-                    let Some(value) = get_text(buf, &mut off, 0x7f)? else {
+                    let Some(value) = get_table_bytes(buf, &mut off, 0x7f)? else {
                         return Ok(start);
                     };
                     self.insert(name, value)?;
@@ -664,7 +688,9 @@ pub mod qpack {
                 }
                 req_ic - base_delta - 1
             } else {
-                req_ic + base_delta
+                req_ic
+                    .checked_add(base_delta)
+                    .ok_or_else(|| invalid_data("qpack: base overflow"))?
             };
             Ok(Some(FieldPrefix {
                 required_insert_count: req_ic,
@@ -732,19 +758,21 @@ pub mod qpack {
                     .decode_field(&block[off..], prefix)?
                     .ok_or_else(|| invalid_data("qpack: truncated field"))?;
                 off += used;
-                out.push(field);
+                out.push((
+                    compatibility_text(field.name),
+                    compatibility_text(field.value),
+                ));
             }
             Ok(Some(out))
         }
 
-        /// Decode a single complete representation after its prefix is ready.
-        /// First scan lengths without allocating: fragmented literals must not
-        /// repeatedly copy an already-complete name while waiting for a value.
-        pub fn decode_field(
-            &self,
-            block: &[u8],
+        /// Decode one field without copying uncompressed input or table
+        /// entries. The borrowed view cannot outlive the decoder/read buffer.
+        pub fn decode_field<'a>(
+            &'a self,
+            block: &'a [u8],
             prefix: FieldPrefix,
-        ) -> io::Result<Option<(usize, (String, String))>> {
+        ) -> io::Result<Option<(usize, Field<'a>)>> {
             let Some(used) = field_span(block)? else {
                 return Ok(None);
             };
@@ -758,43 +786,66 @@ pub mod qpack {
             let field = if b & 0x80 != 0 {
                 let idx = get_int(block, &mut off, 0x3f)?.unwrap();
                 if b & 0x40 != 0 {
-                    let &(n, v) = STATIC
+                    let &(name, value) = STATIC
                         .get(idx as usize)
                         .ok_or_else(|| invalid_data("qpack: bad static index"))?;
-                    (n.to_string(), v.to_string())
+                    Field {
+                        name: Cow::Borrowed(name.as_bytes()),
+                        value: Cow::Borrowed(value.as_bytes()),
+                    }
                 } else {
                     if idx >= base {
                         return Err(invalid_data("qpack: bad dynamic index"));
                     }
-                    self.field_get(base - 1 - idx, req_ic)?.clone()
+                    let (name, value) = self.field_get(base - 1 - idx, req_ic)?;
+                    Field {
+                        name: Cow::Borrowed(name),
+                        value: Cow::Borrowed(value),
+                    }
                 }
             } else if b & 0xc0 == 0x40 {
                 let idx = get_int(block, &mut off, 0x0f)?.unwrap();
                 let name = if b & 0x10 != 0 {
                     STATIC
                         .get(idx as usize)
-                        .map(|&(n, _)| n.to_string())
+                        .map(|&(name, _)| name.as_bytes())
                         .ok_or_else(|| invalid_data("qpack: bad static name index"))?
                 } else {
                     if idx >= base {
                         return Err(invalid_data("qpack: bad dynamic name index"));
                     }
-                    self.field_get(base - 1 - idx, req_ic)?.0.clone()
+                    self.field_get(base - 1 - idx, req_ic)?.0.as_ref()
                 };
-                let value = get_text(block, &mut off, 0x7f)?.unwrap();
-                (name, value)
+                let value = get_field_bytes(block, &mut off, 0x7f)?.unwrap();
+                Field {
+                    name: Cow::Borrowed(name),
+                    value,
+                }
             } else if b & 0xf0 == 0x10 {
                 let idx = get_int(block, &mut off, 0x0f)?.unwrap();
-                self.field_get(base + idx, req_ic)?.clone()
+                let absolute = base
+                    .checked_add(idx)
+                    .ok_or_else(|| invalid_data("qpack: post-base overflow"))?;
+                let (name, value) = self.field_get(absolute, req_ic)?;
+                Field {
+                    name: Cow::Borrowed(name),
+                    value: Cow::Borrowed(value),
+                }
             } else if b & 0x20 != 0 {
-                let name = get_text(block, &mut off, 0x07)?.unwrap();
-                let value = get_text(block, &mut off, 0x7f)?.unwrap();
-                (name, value)
+                let name = get_field_bytes(block, &mut off, 0x07)?.unwrap();
+                let value = get_field_bytes(block, &mut off, 0x7f)?.unwrap();
+                Field { name, value }
             } else {
                 let idx = get_int(block, &mut off, 0x07)?.unwrap();
-                let name = self.field_get(base + idx, req_ic)?.0.clone();
-                let value = get_text(block, &mut off, 0x7f)?.unwrap();
-                (name, value)
+                let absolute = base
+                    .checked_add(idx)
+                    .ok_or_else(|| invalid_data("qpack: post-base overflow"))?;
+                let name = self.field_get(absolute, req_ic)?.0.as_ref();
+                let value = get_field_bytes(block, &mut off, 0x7f)?.unwrap();
+                Field {
+                    name: Cow::Borrowed(name),
+                    value,
+                }
             };
             Ok(Some((used, field)))
         }

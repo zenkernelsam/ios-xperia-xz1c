@@ -2130,10 +2130,7 @@ fn mark_read_paused(st: &mut H3St, sid: StreamId) {
 
 /// Native recv_header only inspects :status; reject before any body is
 /// delivered. Other metadata can be validated without retaining all fields.
-fn on_field(sock: &Arc<Xhttp3Socket>, sid: StreamId, field: &(String, String)) {
-    if field.0 != ":status" || field.1 == "200" {
-        return;
-    }
+fn on_bad_status(sock: &Arc<Xhttp3Socket>, sid: StreamId) {
     let member = sock.st.lock().unwrap().sid_member.get(&sid).copied();
     if let Some(member) = member {
         sock.sess.close_member(member);
@@ -2158,7 +2155,9 @@ fn on_fields_end(sock: &Arc<Xhttp3Socket>, sid: StreamId) {
 #[cfg(test)]
 fn on_fields(sock: &Arc<Xhttp3Socket>, sid: StreamId, fields: &[(String, String)]) {
     for field in fields {
-        on_field(sock, sid, field);
+        if field.0 == ":status" && field.1 != "200" {
+            on_bad_status(sock, sid);
+        }
     }
     on_fields_end(sock, sid);
 }
@@ -2180,7 +2179,7 @@ fn compact_header_buffer(request: &mut ReqSt) {
 enum HeaderStep {
     Wait,
     Again,
-    Field((String, String)),
+    RejectStatus,
     Done(u64, Result<(), message::Error>),
     MessageError(message::Error),
     Blocked(h3::qpack::FieldPrefix),
@@ -2236,11 +2235,17 @@ fn header_step(decoder: &h3::qpack::Decoder, request: &mut ReqSt) -> io::Result<
         Some((used, field)) => {
             request.header_offset += used;
             request.cur = Some((h3::FRAME_HEADERS, remaining - used as u64));
-            Ok(match request.message.field(&field.0, &field.1) {
-                Ok(true) => HeaderStep::Field(field),
-                Ok(false) => HeaderStep::Again,
-                Err(error) => HeaderStep::MessageError(error),
-            })
+            Ok(
+                match request.message.field_bytes(&field.name, &field.value) {
+                    Ok(true)
+                        if field.name.as_ref() == b":status" && field.value.as_ref() != b"200" =>
+                    {
+                        HeaderStep::RejectStatus
+                    }
+                    Ok(_) => HeaderStep::Again,
+                    Err(error) => HeaderStep::MessageError(error),
+                },
+            )
         }
         None if available as u64 == remaining => Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -2452,7 +2457,7 @@ fn req_parse_with(sock: &Arc<Xhttp3Socket>, sid: StreamId, context: &ReadContext
             Ev::Data(member, chunk) => member.deliver_chunk(chunk),
             Ev::Header(HeaderStep::Wait) => return false,
             Ev::Header(HeaderStep::Again) => continue,
-            Ev::Header(HeaderStep::Field(field)) => on_field(sock, sid, &field),
+            Ev::Header(HeaderStep::RejectStatus) => on_bad_status(sock, sid),
             Ev::Header(HeaderStep::Done(required, outcome)) => {
                 {
                     let mut st = sock.st.lock().unwrap();
@@ -4620,6 +4625,97 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         feed_uni_data(&sock, sid, &[0; 65537]);
         let code = sock.st.lock().unwrap().protocol_error;
         assert_eq!(code, Some(0x201));
+    }
+
+    #[test]
+    fn h3_raw_qpack_table_counts_original_octets() {
+        let mut decoder = h3::qpack::Decoder::new();
+        // Capacity 35; entry x: 0xff occupies 1 + 1 + 32 = 34 bytes.
+        let wire = [0x3f, 4, 0x41, b'x', 1, 0xff];
+        let result = decoder.feed_encoder(&wire);
+        assert!(
+            result.is_ok(),
+            "valid raw-byte entry was rejected: {result:?}"
+        );
+        assert_eq!(result.unwrap(), wire.len());
+    }
+
+    #[test]
+    fn h3_raw_plain_headers_do_not_allocate_per_field() {
+        let (sock, _stream, sid) = header_fixture();
+        let mut block = vec![0, 0, 0xd9];
+        block.extend_from_slice(&[0x21, b'x', 1, b'y'].repeat(1024));
+        sock.st.lock().unwrap().req.get_mut(&sid).unwrap().buf = h3::frame(1, &block);
+        let before = crate::alloc_count::count();
+        req_parse(&sock, sid);
+        let allocations = crate::alloc_count::count() - before;
+        eprintln!("1025 plain/static header fields: {allocations} allocations");
+        assert_eq!(allocations, 0);
+    }
+
+    #[test]
+    fn h3_raw_literal_and_dynamic_views_preserve_bytes_and_storage() {
+        let mut decoder = h3::qpack::Decoder::new();
+        let prefix = decoder.field_prefix(&[0, 0]).unwrap();
+        let literal = [0x21, b'x', 1, 0xff];
+        {
+            let before = crate::alloc_count::count();
+            let (_, field) = decoder.decode_field(&literal, prefix).unwrap().unwrap();
+            let count = crate::alloc_count::count() - before;
+            assert_eq!(count, 0);
+            assert_eq!(field.name.as_ptr(), literal[1..].as_ptr());
+            assert_eq!(field.value.as_ptr(), literal[3..].as_ptr());
+            assert_eq!(field.value.as_ref(), [0xff]);
+        }
+        decoder
+            .feed_encoder(&[0x3f, 4, 0x41, b'x', 1, 0xff])
+            .unwrap();
+        let pointer = {
+            let prefix = decoder.field_prefix(&[2, 0x80]).unwrap();
+            let (_, field) = decoder.decode_field(&[0x10], prefix).unwrap().unwrap();
+            assert_eq!(field.value.as_ref(), [0xff]);
+            field.value.as_ptr() as usize
+        };
+        decoder.feed_encoder(&[0]).unwrap(); // duplicate shares storage, evicts old index
+        let prefix = decoder.field_prefix(&[3, 0x80]).unwrap();
+        let (_, field) = decoder.decode_field(&[0x10], prefix).unwrap().unwrap();
+        assert_eq!(field.value.as_ref(), [0xff]);
+        assert_eq!(field.value.as_ptr() as usize, pointer);
+    }
+
+    #[test]
+    fn h3_raw_huffman_field_retains_its_decoded_bytes() {
+        let decoder = h3::qpack::Decoder::new();
+        let prefix = decoder.field_prefix(&[0, 0]).unwrap();
+        let wire = [
+            0x21, b'x', 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4,
+            0xff,
+        ];
+        let (_, field) = decoder.decode_field(&wire, prefix).unwrap().unwrap();
+        assert_eq!(field.value.as_ref(), b"www.example.com");
+        assert!(matches!(&field.value, std::borrow::Cow::Owned(_)));
+        let mut response = message::Response::default();
+        response.begin_headers().unwrap();
+        response.field_bytes(b":status", b"200").unwrap();
+        assert!(response.field_bytes(b"x", &[0xff]).unwrap());
+    }
+
+    #[test]
+    fn h3_raw_post_base_index_overflow_is_a_decode_error() {
+        for indexed in [true, false] {
+            let mut block = vec![0];
+            pint(&mut block, 1 << 63, 7, 0);
+            pint(
+                &mut block,
+                1 << 63,
+                if indexed { 4 } else { 3 },
+                if indexed { 0x10 } else { 0 },
+            );
+            if !indexed {
+                block.push(0);
+            }
+            assert!(h3::qpack::Decoder::new().decode_block(&block).is_err());
+        }
     }
 
     #[test]

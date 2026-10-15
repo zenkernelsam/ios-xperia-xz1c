@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### QPACK raw-byte fidelity and zero-allocation plain fields released — ea953ef7
+
+- Current source `ea953ef7202bfd0d5624a78cb159b67c2223afb040e16c5eabb9b92223922e37`; 178 selected checks pass, including 99 XHTTP3 tests. Dynamic table stores original Bytes; borrowed field views validate raw bytes, sharing dynamic payloads and owning only Huffman decoding output. The 1025-field allocation regression falls 2050 -> 0. Original capacity-35 / x:0xff false rejection is fixed and verified by an independent dynamic-field peer. Checked post-base arithmetic rejects overflow.
+- Release `h3-raw-v1`: build/import 0 / 265.83 s, 12,152,832 B, SHA `3b0ebcf62fe1a41451527b142ae5c54b0d8566e38a5b1900f2eee2c6b12d2fa0`, no libunwind DLL. Twelve raw/header/message/control cases, 64 MiB receive/send recovery and six Xray c8 mode/direction cells pass. Growth: large headers 319,488 B, receive 692,224 B, send 299,008 B.
+- Three matched same-basename release header pairs vs h3-control-v1: median time ratio 0.6435, CPU time 0.7000, cycles 0.6330. Scope is the 8 MiB ordinary-header workload only; retain every pair and no bulk/original-runtime improvement claim. `h3-raw-header-pairs-v1-summary.json`, `h3-raw-release-v1-assessment.json`, report `docs/H3_RAW_FIELDS_2026-10-16.md`. All owned jobs terminal.
+- NEXT target the independent HTTP3 proxy entry point, then DNS H3: inspection shows backend/http3.rs still buffers whole HEADERS, acknowledges static sections, ignores decode errors and retries blocked headers front-only; doq.rs also retains whole-frame logic. Those states were not fixed by the shared decoder change. Native rate limiting, peer outbound field limits, complete GOAWAY/retirement, long-run/loss/reordering/256-flow, prior unrelated timeouts/slow sample and original-runtime comparison remain open. Goal WORKING.
+
 ### H3 control input and critical-stream release verified — 573125aa
 
 - Current source `573125aaaa7d0620f6360d147ff48278c0c7ed12caae73581f01460864e081f4`; 94 XHTTP3 tests pass, including nine control tests. Uni reads parse at 8192-byte boundaries, unknown control payloads skip, SETTINGS/GOAWAY parse incrementally, all critical FIN/reset/STOP and duplicate-role cases fail explicitly, and static encoder feedback/128 KiB encoder-work guard are enforced.

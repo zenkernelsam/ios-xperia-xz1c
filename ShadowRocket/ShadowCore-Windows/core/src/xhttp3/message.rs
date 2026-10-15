@@ -37,9 +37,14 @@ impl Response {
         Ok(())
     }
 
-    /// False means the native REMOVE_HTTP_HEADER path: consume the field,
-    /// preserve pseudo-header ordering, and do not pass it to the callback.
+    #[cfg(test)]
     pub fn field(&mut self, name: &str, value: &str) -> Result<bool, Error> {
+        self.field_bytes(name.as_bytes(), value.as_bytes())
+    }
+
+    /// False is native REMOVE_HTTP_HEADER. Validate original octets without
+    /// converting or allocating Strings, including legal non-UTF-8 values.
+    pub fn field_bytes(&mut self, name: &[u8], value: &[u8]) -> Result<bool, Error> {
         if !matches!(self.phase, Phase::Headers | Phase::Trailers) {
             return Err(Error::Sequence);
         }
@@ -48,20 +53,20 @@ impl Response {
             self.regular = true;
             return Ok(false);
         }
-        if name.starts_with(':') {
+        if name.starts_with(b":") {
             if self.phase == Phase::Trailers
                 || self.regular
-                || name != ":status"
+                || name != b":status"
                 || self.status.is_some()
             {
                 return Err(malformed("invalid or duplicate response pseudo-header"));
             }
-            if value.len() != 3 || !value.bytes().all(|b| b.is_ascii_digit()) {
+            if value.len() != 3 || !value.iter().all(u8::is_ascii_digit) {
                 return Err(malformed("invalid response status"));
             }
-            let code: u16 = value.parse().unwrap();
-            // Native accepts three digits starting 1..9, except 101. The
-            // XHTTP callback closes every non-200 response immediately.
+            let code = (value[0] - b'0') as u16 * 100
+                + (value[1] - b'0') as u16 * 10
+                + (value[2] - b'0') as u16;
             if !(100..1000).contains(&code) || code == 101 {
                 return Err(malformed("invalid response status"));
             }
@@ -69,7 +74,7 @@ impl Response {
             return Ok(true);
         }
         self.regular = true;
-        for b in name.bytes() {
+        for &b in name {
             if b.is_ascii_lowercase() || b.is_ascii_digit() || b"!#$%&'*+-.^_`|~".contains(&b) {
                 continue;
             }
@@ -78,40 +83,44 @@ impl Response {
             }
             return Ok(false);
         }
-        if matches!(
-            name,
-            "connection" | "proxy-connection" | "keep-alive" | "transfer-encoding" | "upgrade"
-        ) {
+        if [
+            b"connection".as_slice(),
+            b"proxy-connection",
+            b"keep-alive",
+            b"transfer-encoding",
+            b"upgrade",
+        ]
+        .contains(&name)
+        {
             return Err(malformed("connection-specific field in HTTP/3"));
         }
-        if name == "te" {
-            if !value.eq_ignore_ascii_case("trailers") {
+        if name == b"te" {
+            if !value.eq_ignore_ascii_case(b"trailers") {
                 return Err(malformed("invalid TE field"));
             }
             return Ok(true);
         }
-        if name == "content-length" {
+        if name == b"content-length" {
             if self.phase == Phase::Trailers {
                 return Ok(false);
             }
-            if self.length.is_some()
-                || value.is_empty()
-                || !value.bytes().all(|b| b.is_ascii_digit())
-            {
+            if self.length.is_some() || value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
                 return Err(malformed("invalid or duplicate Content-Length"));
             }
-            self.length = Some(
-                value
-                    .parse::<u64>()
-                    .ok()
+            let mut length = 0u64;
+            for &digit in value {
+                length = length
+                    .checked_mul(10)
+                    .and_then(|n| n.checked_add((digit - b'0') as u64))
                     .filter(|n| *n < 1 << 62)
-                    .ok_or(malformed("Content-Length out of range"))?,
-            );
+                    .ok_or(malformed("Content-Length out of range"))?;
+            }
+            self.length = Some(length);
             return Ok(true);
         }
-        if value.starts_with([' ', '\t'])
-            || value.ends_with([' ', '\t'])
-            || value.bytes().any(|b| (b < 32 && b != 9) || b == 127)
+        if value.first().is_some_and(|b| matches!(*b, b' ' | b'\t'))
+            || value.last().is_some_and(|b| matches!(*b, b' ' | b'\t'))
+            || value.iter().any(|&b| (b < 32 && b != 9) || b == 127)
         {
             return Ok(false);
         }
