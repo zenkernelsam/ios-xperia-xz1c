@@ -47,6 +47,12 @@ H2 与 H3 共用 `core/src/xhttp/send.rs` 中的额度、提交序号和等待�
 
 ## 尚未完成
 
-当前发布构建和发布性能数据仍待生成。下一步构建 `h3-send-ownership-v1` 发布版，并在同一源码下验证资源、互通与性能。
+`release-h3-send-ownership-v1.json` 已完成：构建和导入检查退出 0，317.08 秒，12,123,648 B，SHA `392f2bc86caac99666230053233ddd113cb49450439e3eec8618746a61b44c3c`，无 libunwind DLL。发布版 H3 停读 3/13 秒的私有增长均为 258,048 B，完整 64 MiB/SHA/双向结束通过；H3/H2 空闲回收分别约 10.234/10.204 秒；共享 H2 发送恢复也通过。五项身份和掩码核对见 `h3-release-resource-integrity-v1.json`。
+
+发布版 12 个 H3 组合全部通过，每组 64 MiB 预热及三次正式样本。四组交替上传配对中位比为 1.017377 / 1.011339 / 1.000616 / 1.021821；stream-up/c8 最后一组新旧比 0.607232 的慢样本保留，原因未定。汇总为 `h3-send-ownership-release-v1-summary.json`，不能声称全面加速或原版运行时等价。
+
+新发现的接收侧缺口优先处理：`h3-receive-backlog-before-v1/result.json` 在客户端暂停读取 3 秒时，私有内存增长 **68,608,000 B**，独立对端已提交 60,489,728 B；恢复后完整 64 MiB/SHA/双向 FIN 正确，但状态为 `missing_receive_backpressure`。`Xh3Member::deliver` 仍无界追加字节队列，QUIC 读取时已经返还流控额度。发送侧通过不能覆盖接收侧内存。下一步将接收额度与应用消费及缓冲释放关联，保持控制流和其他可读流继续推进。
+
+校正依赖参数范围：`transport_config_h3` 给 `config_with` 的连接窗口是 128 KiB，因此当前 H3 的本地 QUIC `send_window` 也是 128 KiB；通用传输的 64 MiB 不是 H3 的实际值。该本地发送限额不是已证明的原版发送上限，带延迟链路的吞吐仍待检验。依赖包与 Cargo.lock 及关键源码一致性的记录为 `h3-quic-ownership-contract-v1.json`。
 
 初始化控制流和请求头的严格序列化上界、全部退休路径、长稳/丢包/重排/256 流以及原版运行时对照仍开放。此前 VLESS/WS 的间歇建连超时也未定位。保留这些边界，目标继续 WORKING。

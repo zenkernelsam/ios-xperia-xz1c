@@ -2,6 +2,14 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H3 release send checks pass; receive backlog is the next demonstrated defect — 5785e0a4
+
+- Release `h3-send-ownership-v1`: build/import 0, 317.08 s, 12,123,648 B, SHA `392f2bc86caac99666230053233ddd113cb49450439e3eec8618746a61b44c3c`, no libunwind DLL. All 12 H3 release cells pass, each 64 MiB warmup + 3 timed samples; summary `h3-send-ownership-release-v1-summary.json`. Four upload pair medians 1.017377/1.011339/1.000616/1.021821; preserve the late stream-up/c8 0.607232 sample as unexplained, not waived by the median.
+- Five current release resources pass: H3 3/13-second stopped-reader upload growth both 258,048 B with full recovery; H3/H2 empty idle expiry 10.234/10.204 s; shared H2 send recovery. `h3-release-resource-integrity-v1.json` verifies identity/masks. The 739 targeted checks remain bound to this source. All owned jobs terminal at this checkpoint.
+- NEW FAILED independent receive probe: `h3-receive-backlog-before-v1/result.json`, quic-go H3 server, SOCKS client pauses reading 3 s. Engine private growth 68,608,000 B, peer submitted 60,489,728 B; full 64 MiB/SHA/FIN recovers, but no receive backpressure. `deliver` appends to an unbounded member queue after QUIC has already granted read credit. NEXT prioritize H3 receive ownership/admission and consumer wakeups, then validate against this saved release baseline.
+- Prepared tools: `.tools/h3-receive-peer` (independent quic-go; explicit response FIN via public HTTPStream, then waits for request FIN), `.tools/probe_xhttp3_receive_backlog.py`. No receive implementation changes yet. H3's actual local QUIC send_window is 128 KiB from transport_config_h3, not the generic 64 MiB. Dependency hashes match Cargo.lock/archive; `h3-quic-ownership-contract-v1.json`.
+- Strict control/header bounds, complete retirement, 22-config screen after final changes, long-run/loss/reordering/256-flow and original-runtime parity remain open; previous VLESS/WS intermittent timeout remains unresolved. Goal WORKING.
+
 ### H3 independent debug resource and 12-cell interop checks pass — 5785e0a4
 
 - Debug `build-debug-h3-send-ownership-v1.json`: build 0 / 39.31 s, SHA `59a2e8c0cc0acd7956dc1a14891fb7bbce2180b560f28e928ca131c7140fc83f`, source stable. Independent quic-go H3 stopped-reader probes pass complete 64 MiB/SHA/request FIN/response EOF: 3-second hold private growth 262,144 B; 13-second hold growth 258,048 B, active flow survives idle expiry. Records `h3-send-backlog-debug-v1` and `h3-active-window-idle-debug-v1`; all owned children joined.
@@ -783,7 +791,7 @@ iteration: PT-AUDIT-20261012
 feedback_seen: R085
 candidate_head: UNSET
 candidate_fingerprint: UNSET
-updated_at: 2026-10-15
+updated_at: 2026-10-16
 
 
 ## R084 — 退役根 Go 原型 + 测试栈退避修复(release 全绿 @ b4e58611,threads=10)
