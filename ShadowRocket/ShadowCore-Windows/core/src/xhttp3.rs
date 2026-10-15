@@ -64,6 +64,8 @@
 //! copy. Acceptance publishes didWrite; the byte charge and native ACK
 //! gate remain until QUIC releases the last slice after ACK or reset.
 
+mod receive;
+
 use crate::h3;
 use crate::io_util::Stream;
 use crate::quic::Quic;
@@ -72,9 +74,9 @@ use crate::xhttp::{request_with, Member, XhttpRequest, XhttpSession};
 use bytes::Bytes;
 use quinn_proto::StreamId;
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -159,7 +161,9 @@ impl Entry {
 
 #[derive(Default)]
 struct Xh3MemberSt {
-    q: VecDeque<u8>,
+    q: VecDeque<receive::Chunk>,
+    queued_bytes: usize,
+    read_signaled: bool,
     ended: bool,
     err: Option<String>,
     opened: bool,
@@ -170,6 +174,7 @@ pub(crate) struct Xh3Member {
     id: u32,
     st: Mutex<Xh3MemberSt>,
     cv: Condvar,
+    received: Arc<AtomicUsize>,
     wake_wr: std::net::UdpSocket,
     closed: AtomicBool,
     nb: AtomicBool,
@@ -180,13 +185,32 @@ pub(crate) struct Xh3Member {
 }
 
 impl Xh3Member {
+    fn signal_read(&self, state: &mut Xh3MemberSt) {
+        if !state.read_signaled {
+            state.read_signaled = matches!(self.wake_wr.send(&[0]), Ok(1));
+        }
+    }
+
+    fn deliver_chunk(&self, chunk: receive::Chunk) {
+        let mut state = self.st.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) || state.ended || state.err.is_some() {
+            return;
+        }
+        state.queued_bytes += chunk.remaining().len();
+        state.q.push_back(chunk);
+        self.signal_read(&mut state);
+        drop(state);
+        self.cv.notify_all();
+    }
+
+    #[cfg(test)]
     fn deliver(&self, data: &[u8]) {
         if data.is_empty() {
             return;
         }
-        self.st.lock().unwrap().q.extend(data.iter().copied());
-        self.cv.notify_all();
-        let _ = self.wake_wr.send(&[0]);
+        let quota = Arc::new(receive::Quota::default());
+        let credit = quota.reserve(&self.received, data.len()).unwrap();
+        self.deliver_chunk(receive::Chunk::new(data.to_vec(), credit));
     }
 
     /// `muxSession:didDisconnectWithStreamId:` — drain-then-EOF.
@@ -199,9 +223,12 @@ impl Xh3Member {
                 self.closed.load(Ordering::SeqCst)
             );
         }
-        self.st.lock().unwrap().ended = true;
+        {
+            let mut state = self.st.lock().unwrap();
+            state.ended = true;
+            self.signal_read(&mut state);
+        }
         self.cv.notify_all();
-        let _ = self.wake_wr.send(&[0]);
     }
 
     pub(crate) fn fail(&self, reason: &str) {
@@ -213,6 +240,8 @@ impl Xh3Member {
             let mut st = self.st.lock().unwrap();
             st.ended = true;
             st.err = Some(reason.to_string());
+            self.closed.store(true, Ordering::Release);
+            self.signal_read(&mut st);
         }
         if let Ok(socket) = self.upload_socket() {
             let mut state = socket.st.lock().unwrap();
@@ -221,7 +250,6 @@ impl Xh3Member {
             state.send.notify(room);
         }
         self.cv.notify_all();
-        let _ = self.wake_wr.send(&[0]);
     }
 
     pub(crate) fn mark_closed(&self) {
@@ -352,22 +380,36 @@ impl Read for Xh3MemberStream {
         let core = &self.core;
         let mut st = core.st.lock().unwrap();
         loop {
-            let n = st.q.len().min(buf.len());
-            if n > 0 {
-                for (i, b) in st.q.drain(..n).enumerate() {
-                    buf[i] = b;
+            let mut copied = 0;
+            while copied < buf.len() {
+                let Some(chunk) = st.q.front_mut() else { break };
+                let n = chunk.remaining().len().min(buf.len() - copied);
+                buf[copied..copied + n].copy_from_slice(&chunk.remaining()[..n]);
+                chunk.offset += n;
+                let exhausted = chunk.remaining().is_empty();
+                copied += n;
+                st.queued_bytes -= n;
+                if exhausted {
+                    st.q.pop_front();
                 }
-                self.drain_wake();
-                return Ok(n);
             }
-            // `fail` sets both flags — the kill reason must win over a
-            // plain EOF so the member conn logs what the socket logged.
+            if st.q.capacity() > 4 && st.q.len() * 4 < st.q.capacity() {
+                let capacity = st.q.len().max(4);
+                st.q.shrink_to(capacity);
+            }
+            if copied != 0 {
+                // Keep a level-triggered read indication while data or EOF
+                // remains. Partial reads must not consume the sole wakeup.
+                if st.q.is_empty() && !st.ended && st.err.is_none() {
+                    self.drain_wake();
+                    st.read_signaled = false;
+                }
+                return Ok(copied);
+            }
             if let Some(reason) = st.err.clone() {
-                self.drain_wake();
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, reason));
             }
             if st.ended {
-                self.drain_wake();
                 return Ok(0);
             }
             if core.nb.load(Ordering::SeqCst) {
@@ -659,6 +701,10 @@ struct AcceptedWrite {
 }
 
 struct H3St {
+    receive: Arc<receive::Quota>,
+    paused_reads: HashSet<StreamId>,
+    #[cfg(test)]
+    read_pause_probe: Option<std::sync::mpsc::Sender<StreamId>>,
     accepted: VecDeque<AcceptedWrite>,
     send: send::Budget,
     ops: VecDeque<Op>,
@@ -713,6 +759,7 @@ pub(crate) struct Xhttp3Socket {
     kick_wr: Mutex<Option<std::net::UdpSocket>>,
     closed: AtomicBool,
     h3ready: AtomicBool,
+    read_ready: AtomicBool,
     handshaked: AtomicBool,
     /// `tries` — `reconnectWithReason:` retry counter.
     tries: AtomicU32,
@@ -748,6 +795,10 @@ impl Xhttp3Socket {
             download_sock: Mutex::new(None),
             entries: entries.unwrap_or_else(|| Arc::new(Mutex::new(HashMap::new()))),
             st: Mutex::new(H3St {
+                receive: Arc::new(receive::Quota::default()),
+                paused_reads: HashSet::new(),
+                #[cfg(test)]
+                read_pause_probe: None,
                 accepted: VecDeque::new(),
                 send: send::Budget::default(),
                 ops: VecDeque::new(),
@@ -780,6 +831,7 @@ impl Xhttp3Socket {
             kick_wr: Mutex::new(None),
             closed: AtomicBool::new(false),
             h3ready: AtomicBool::new(false),
+            read_ready: AtomicBool::new(false),
             handshaked: AtomicBool::new(false),
             tries: AtomicU32::new(0),
             packet_overhead,
@@ -1066,8 +1118,12 @@ impl Xhttp3Socket {
         }
         {
             let mut st = self.st.lock().unwrap();
+            st.receive.waiting.store(false, Ordering::Release);
+            st.paused_reads.clear();
+            self.read_ready.store(false, Ordering::Release);
             st.send.kill();
             st.send = send::Budget::default();
+            st.receive = Arc::new(receive::Quota::default());
             st.accepted.clear();
             st.ops.clear();
             st.write_q.clear();
@@ -1122,6 +1178,9 @@ impl Xhttp3Socket {
         {
             let mut st = self.st.lock().unwrap();
             st.dead = Some(reason.to_string());
+            st.receive.waiting.store(false, Ordering::Release);
+            st.paused_reads.clear();
+            self.read_ready.store(false, Ordering::Release);
             st.send.kill();
             st.accepted.clear();
             st.write_q.clear();
@@ -1139,6 +1198,9 @@ impl Xhttp3Socket {
         {
             let mut st = self.st.lock().unwrap();
             st.dead = Some("xhttp h3 session closed".into());
+            st.receive.waiting.store(false, Ordering::Release);
+            st.paused_reads.clear();
+            self.read_ready.store(false, Ordering::Release);
             st.send.kill();
             st.accepted.clear();
             st.write_q.clear();
@@ -1451,6 +1513,9 @@ fn apply_open(sock: &Arc<Xhttp3Socket>, q: &mut Quic, id: u32) {
             _ => return,
         }
     };
+    if member.closed.load(Ordering::Acquire) {
+        return;
+    }
     {
         let mut st = sock.st.lock().unwrap();
         st.reuse_times += 1;
@@ -1614,6 +1679,7 @@ fn close_quic_stream(sock: &Arc<Xhttp3Socket>, q: &mut Quic, sid: StreamId) {
         let mut st = sock.st.lock().unwrap();
         st.send_bufs.remove(&sid);
         st.req.remove(&sid);
+        st.paused_reads.remove(&sid);
         let member = st.sid_member.remove(&sid);
         if let Some(member) = member {
             st.send.fail(member, false, 0, 0);
@@ -1816,6 +1882,7 @@ fn on_stream_close(sock: &Arc<Xhttp3Socket>, sid: StreamId) {
     let mid = {
         let mut st = sock.st.lock().unwrap();
         st.req.remove(&sid);
+        st.paused_reads.remove(&sid);
         st.send_bufs.remove(&sid);
         st.sid_member.remove(&sid)
     };
@@ -1855,27 +1922,65 @@ fn on_stream_close(sock: &Arc<Xhttp3Socket>, sid: StreamId) {
 /// `sub_1001C96F0` (`recv_data`) — deliver only when the callback socket
 /// serves downloads (`downloadSide || downloadSocket == nil`) and the
 /// stream is the entry's `downloadId`; extends flow control implicitly.
+struct ReadContext {
+    reader: Option<Arc<Xh3Member>>,
+    quota: Arc<receive::Quota>,
+}
+
+impl ReadContext {
+    fn reader(&self) -> Option<&Arc<Xh3Member>> {
+        self.reader
+            .as_ref()
+            .filter(|m| !m.closed.load(Ordering::Acquire))
+    }
+
+    fn room(&self) -> usize {
+        self.reader().map_or(usize::MAX, |member| {
+            self.quota.available_or_arm(&member.received)
+        })
+    }
+}
+
+fn read_context(sock: &Arc<Xhttp3Socket>, sid: StreamId) -> ReadContext {
+    let serving = sock.download_side || sock.download_sock.lock().unwrap().is_none();
+    let st = sock.st.lock().unwrap();
+    let reader = if serving {
+        st.sid_member.get(&sid).and_then(|mid| {
+            sock.entries
+                .lock()
+                .unwrap()
+                .get(mid)
+                .filter(|entry| entry.download_id == Some(sid))
+                .map(|entry| entry.member.clone())
+        })
+    } else {
+        None
+    };
+    let quota = st.receive.clone();
+    drop(st);
+    quota.bind(sock);
+    ReadContext { reader, quota }
+}
+
+#[cfg(test)]
 fn on_req_data(sock: &Arc<Xhttp3Socket>, sid: StreamId, data: &[u8]) {
     if data.is_empty() {
         return;
     }
-    let serving = sock.download_side || sock.download_sock.lock().unwrap().is_none();
-    if !serving {
-        return;
+    let context = read_context(sock, sid);
+    if let Some(member) = context.reader() {
+        let credit = context.quota.reserve(&member.received, data.len()).unwrap();
+        member.deliver_chunk(receive::Chunk::new(data.to_vec(), credit));
     }
-    let member = {
-        let st = sock.st.lock().unwrap();
-        let mid = match st.sid_member.get(&sid) {
-            Some(m) => *m,
-            None => return,
-        };
-        let entries = sock.entries.lock().unwrap();
-        match entries.get(&mid) {
-            Some(e) if e.download_id == Some(sid) => e.member.clone(),
-            _ => return,
+}
+
+fn mark_read_paused(st: &mut H3St, sid: StreamId) {
+    if st.paused_reads.insert(sid) {
+        #[cfg(test)]
+        if let Some(probe) = &st.read_pause_probe {
+            let _ = probe.send(sid);
         }
-    };
-    member.deliver(data);
+    }
 }
 
 /// `sub_1001C9934` (`recv_header`) + `sub_1001C9ACC` (`end_headers`):
@@ -1984,40 +2089,60 @@ fn retry_blocked(sock: &Arc<Xhttp3Socket>) {
 
 /// Parse buffered frames on a request stream — DATA payloads stream
 /// through chunk-wise (`recv_data` fires per extent).
-fn req_parse(sock: &Arc<Xhttp3Socket>, sid: StreamId) {
+#[cfg(test)]
+fn req_parse(sock: &Arc<Xhttp3Socket>, sid: StreamId) -> bool {
+    req_parse_with(sock, sid, &read_context(sock, sid))
+}
+
+/// Return true only when application memory is full. All parsed DATA is
+/// either transferred as one owned chunk or remains in the bounded read
+/// staging buffer; it is never silently discarded to obtain flow credit.
+fn req_parse_with(sock: &Arc<Xhttp3Socket>, sid: StreamId, context: &ReadContext) -> bool {
     loop {
         enum Ev {
-            Data(Vec<u8>),
+            Data(Arc<Xh3Member>, receive::Chunk),
             Frame(u64, Vec<u8>),
-            Fin,
             Wait,
-            /// State advanced — re-run the parse head.
             Again,
         }
         let ev = {
             let mut st = sock.st.lock().unwrap();
+            st.paused_reads.remove(&sid);
             let Some(r) = st.req.get_mut(&sid) else {
-                return;
+                return false;
             };
             if r.data_rem > 0 {
-                let n = (r.data_rem as usize).min(r.buf.len());
+                let n = r.data_rem.min(r.buf.len() as u64) as usize;
                 if n == 0 {
                     Ev::Wait
-                } else {
-                    let d: Vec<u8> = r.buf.drain(..n).collect();
+                } else if let Some(member) = context.reader() {
+                    let n = n.min(context.quota.available_or_arm(&member.received));
+                    if n == 0 {
+                        mark_read_paused(&mut st, sid);
+                        return true;
+                    }
+                    let credit = context
+                        .quota
+                        .reserve(&member.received, n)
+                        .expect("one receive producer; consumers only release credit");
+                    let data: Vec<_> = r.buf.drain(..n).collect();
                     r.data_rem -= n as u64;
-                    Ev::Data(d)
+                    Ev::Data(member.clone(), receive::Chunk::new(data, credit))
+                } else {
+                    // Upload-only/orphan responses have no application reader.
+                    r.buf.drain(..n);
+                    r.data_rem -= n as u64;
+                    Ev::Again
                 }
             } else if let Some((typ, len)) = r.cur {
                 if (r.buf.len() as u64) < len {
                     Ev::Wait
                 } else {
-                    let p: Vec<u8> = r.buf.drain(..len as usize).collect();
+                    let payload: Vec<u8> = r.buf.drain(..len as usize).collect();
                     r.cur = None;
-                    Ev::Frame(typ, p)
+                    Ev::Frame(typ, payload)
                 }
             } else {
-                // Try the frame header — varint type + varint length.
                 match frame_hdr(&r.buf) {
                     Some((typ, len, hdrlen)) => {
                         r.buf.drain(..hdrlen);
@@ -2036,15 +2161,14 @@ fn req_parse(sock: &Arc<Xhttp3Socket>, sid: StreamId) {
             }
         };
         match ev {
-            Ev::Wait => return,
+            Ev::Wait => return false,
             Ev::Again => continue,
-            Ev::Data(d) => on_req_data(sock, sid, &d),
-            Ev::Frame(typ, p) => match typ {
-                t if t == h3::FRAME_HEADERS => decode_block(sock, sid, &p),
-                t if t == h3::FRAME_DATA => {}
-                _ => {}
-            },
-            Ev::Fin => unreachable!(),
+            Ev::Data(member, chunk) => member.deliver_chunk(chunk),
+            Ev::Frame(typ, payload) => {
+                if typ == h3::FRAME_HEADERS {
+                    decode_block(sock, sid, &payload);
+                }
+            }
         }
     }
 }
@@ -2166,34 +2290,58 @@ fn on_uni_readable(sock: &Arc<Xhttp3Socket>, q: &mut Quic, sid: StreamId) {
 
 /// `Readable` on a request stream — buffer, parse, then FIN/reset close.
 fn on_req_readable(sock: &Arc<Xhttp3Socket>, q: &mut Quic, sid: StreamId) {
-    let mut fin = false;
-    let mut reset = false;
+    let context = read_context(sock, sid);
     let mut scratch = [0u8; 16384];
     loop {
-        match q.stream_read(sid, &mut scratch) {
+        if req_parse_with(sock, sid, &context) {
+            return;
+        }
+        let room = context.room().min(scratch.len());
+        if room == 0 {
+            mark_read_paused(&mut sock.st.lock().unwrap(), sid);
+            return;
+        }
+        match q.stream_read(sid, &mut scratch[..room]) {
             Ok(0) => {
-                fin = true;
-                break;
+                on_response_end(sock, sid);
+                q.retire_receive(sid);
+                return;
             }
             Ok(n) => {
-                let mut st = sock.st.lock().unwrap();
-                if let Some(r) = st.req.get_mut(&sid) {
-                    r.buf.extend_from_slice(&scratch[..n]);
+                if let Some(request) = sock.st.lock().unwrap().req.get_mut(&sid) {
+                    request.buf.extend_from_slice(&scratch[..n]);
                 }
+                // Parse before consuming any more QUIC data. stream_read
+                // returns MAX_DATA credit, so draining blindly would move an
+                // unbounded network backlog into the application queue.
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
             Err(_) => {
-                reset = true;
-                break;
+                close_quic_stream(sock, q, sid);
+                return;
             }
         }
     }
-    req_parse(sock, sid);
-    if reset {
-        close_quic_stream(sock, q, sid);
-    } else if fin {
-        on_response_end(sock, sid);
-        q.retire_receive(sid);
+}
+
+fn resume_paused_reads(sock: &Arc<Xhttp3Socket>, q: &mut Quic) {
+    if !sock.read_ready.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let streams: Vec<_> = sock
+        .st
+        .lock()
+        .unwrap()
+        .paused_reads
+        .iter()
+        .copied()
+        .collect();
+    for sid in streams {
+        on_req_readable(sock, q, sid);
+    }
+    let st = sock.st.lock().unwrap();
+    if st.paused_reads.is_empty() {
+        st.receive.waiting.store(false, Ordering::Release);
     }
 }
 
@@ -2325,6 +2473,7 @@ fn h3_pump(mut q: Quic, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp3Socket>) {
         if sock.closed.load(Ordering::SeqCst) || sock.sess.expire_idle() {
             return;
         }
+        resume_paused_reads(&sock, &mut q);
         // Apply ACK release before dequeueing so queued writes do not wait
         // for an unrelated timer after the native ACK gate opens.
         retire_acked(&mut sock.st.lock().unwrap());
@@ -2481,6 +2630,7 @@ pub(crate) fn open_member(sess: &Arc<XhttpSession>) -> io::Result<Box<dyn Stream
             id,
             st: Mutex::new(Xh3MemberSt::default()),
             cv: Condvar::new(),
+            received: Arc::new(AtomicUsize::new(0)),
             wake_wr,
             closed: AtomicBool::new(false),
             nb: AtomicBool::new(false),
@@ -2671,6 +2821,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             id,
             st: Mutex::new(Xh3MemberSt::default()),
             cv: Condvar::new(),
+            received: Arc::new(AtomicUsize::new(0)),
             wake_wr: wr,
             closed: AtomicBool::new(false),
             nb: AtomicBool::new(false),
@@ -3024,6 +3175,182 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         assert!(accepted > send::MEMBER_LIMIT && accepted <= send::SOCKET_LIMIT);
         assert!(sock.st.lock().unwrap().send.charged <= send::SOCKET_LIMIT);
         sock.sess.kill("test complete");
+    }
+
+    fn receive_fixture() -> (Arc<Xhttp3Socket>, Xh3MemberStream, StreamId) {
+        receive_fixture_mode("stream-one")
+    }
+
+    fn receive_fixture_mode(mode: &str) -> (Arc<Xhttp3Socket>, Xh3MemberStream, StreamId) {
+        let (sock, stream) = send_fixture_mode(mode);
+        let sid = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 0);
+        sock.entries.lock().unwrap().insert(
+            7,
+            Entry {
+                uuid: "receive-test".into(),
+                seq: 0,
+                upload_id: Some(sid),
+                download_id: Some(sid),
+                upload_count: 0,
+                upload_closing: false,
+                upload_closed: false,
+                download_closed: false,
+                member: stream.core.clone(),
+            },
+        );
+        {
+            let mut st = sock.st.lock().unwrap();
+            st.req.insert(sid, ReqSt::new());
+            st.sid_member.insert(sid, 7);
+        }
+        (sock, stream, sid)
+    }
+
+    #[test]
+    fn h3_receive_partial_reads_keep_credit_and_level_readiness() {
+        let (sock, mut stream, sid) = receive_fixture();
+        on_req_data(&sock, sid, &[0x5a; 32768]);
+        let quota = sock.st.lock().unwrap().receive.clone();
+        let charged = 32768 + receive::OVERHEAD;
+        let mut first = [0];
+        stream.read_exact(&mut first).unwrap();
+        assert_eq!(first, [0x5a]);
+        assert_eq!(quota.charged.load(Ordering::Acquire), charged);
+        let mut fds = Vec::new();
+        stream.poll_stream_set(&mut fds, true, false).unwrap();
+        assert_eq!(crate::poller::poll(&mut fds, 0).unwrap(), 1);
+        stream.read_exact(&mut [0; 32767]).unwrap();
+        assert_eq!(quota.charged.load(Ordering::Acquire), 0);
+        assert_eq!(crate::poller::poll(&mut fds, 0).unwrap(), 0);
+        assert!(
+            !sock.read_ready.load(Ordering::Acquire),
+            "healthy reads do not need pump kicks"
+        );
+        stream.core.eof();
+        assert_eq!(stream.read(&mut first).unwrap(), 0);
+        assert_eq!(crate::poller::poll(&mut fds, 0).unwrap(), 1);
+    }
+
+    #[test]
+    fn h3_receive_large_frame_pauses_and_preserves_every_byte() {
+        let (sock, mut stream, sid) = receive_fixture();
+        let payload: Vec<_> = (0..400_000).map(|n| (n % 251) as u8).collect();
+        sock.st.lock().unwrap().req.get_mut(&sid).unwrap().buf =
+            h3::frame(h3::FRAME_DATA, &payload);
+        assert!(req_parse(&sock, sid));
+        assert!(stream.core.received.load(Ordering::Acquire) <= receive::MEMBER_LIMIT);
+        assert!(sock.st.lock().unwrap().paused_reads.contains(&sid));
+        let mut actual = Vec::new();
+        let mut chunk = [0; 32768];
+        while actual.len() < payload.len() {
+            let n = stream.read(&mut chunk).unwrap();
+            assert!(n > 0);
+            actual.extend_from_slice(&chunk[..n]);
+            req_parse(&sock, sid);
+        }
+        assert_eq!(actual, payload);
+        assert_eq!(stream.core.received.load(Ordering::Acquire), 0);
+        let st = sock.st.lock().unwrap();
+        assert_eq!(st.receive.charged.load(Ordering::Acquire), 0);
+        assert!(st.req[&sid].buf.is_empty());
+        assert_eq!(st.req[&sid].data_rem, 0);
+        assert!(st.paused_reads.is_empty());
+    }
+
+    #[test]
+    fn h3_receive_draining_small_chunks_releases_queue_storage() {
+        let (sock, mut stream, sid) = receive_fixture();
+        for _ in 0..200 {
+            on_req_data(&sock, sid, &[0x5a]);
+        }
+        assert!(stream.core.st.lock().unwrap().q.capacity() >= 200);
+        let mut data = [0; 200];
+        stream.read_exact(&mut data).unwrap();
+        assert_eq!(data, [0x5a; 200]);
+        assert!(stream.core.st.lock().unwrap().q.capacity() <= 4);
+        assert_eq!(
+            sock.st
+                .lock()
+                .unwrap()
+                .receive
+                .charged
+                .load(Ordering::Acquire),
+            0
+        );
+    }
+
+    #[test]
+    fn h3_receive_live_quic_resumes_after_application_drains() {
+        let (port, _rx, _grant) = spawn_server(true, 200);
+        let sess = live_sess(port, "stream-one");
+        let mut stream = sess.open().unwrap();
+        let core = {
+            let st = sess.st.lock().unwrap();
+            st.map
+                .values()
+                .find_map(|member| match member {
+                    Member::H3(core) => Some(core.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let sock = core.upload_socket().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        sock.st.lock().unwrap().read_pause_probe = Some(tx);
+        let payload = vec![0x5a; 512 * 1024];
+        stream.write_all(&payload).unwrap();
+        let paused = rx.recv_timeout(crate::testscale::dur_secs(5));
+        let held = core.received.load(Ordering::Acquire);
+        assert!(
+            paused.is_ok(),
+            "QUIC reader never stopped for the application queue"
+        );
+        assert!(held > 0 && held <= receive::MEMBER_LIMIT);
+        let mut actual = vec![0; payload.len()];
+        stream.read_exact(&mut actual).unwrap();
+        assert_eq!(actual, payload);
+        assert_eq!(core.received.load(Ordering::Acquire), 0);
+        sess.kill("test complete");
+    }
+
+    #[test]
+    fn h3_receive_split_pair_charges_and_wakes_only_the_download_socket() {
+        let (upload, mut stream, sid) = receive_fixture_mode("stream-up");
+        let download = Arc::new(Xhttp3Socket::new(
+            upload.sess.clone(),
+            0,
+            true,
+            Some(Arc::downgrade(&upload)),
+            Some(upload.entries.clone()),
+        ));
+        *upload.download_sock.lock().unwrap() = Some(download.clone());
+        download.st.lock().unwrap().sid_member.insert(sid, 7);
+        // Both transports can use the same QUIC ID: the physical socket is
+        // part of the reader's identity, not just the numeric stream ID.
+        on_req_data(&upload, sid, b"wrong side");
+        assert_eq!(stream.core.received.load(Ordering::Acquire), 0);
+        on_req_data(&download, sid, b"download");
+        let quota = download.st.lock().unwrap().receive.clone();
+        quota.waiting.store(true, Ordering::Release);
+        let mut data = [0; 8];
+        stream.read_exact(&mut data).unwrap();
+        assert_eq!(&data, b"download");
+        assert!(download.read_ready.load(Ordering::Acquire));
+        assert!(!upload.read_ready.load(Ordering::Acquire));
+        assert_eq!(quota.charged.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn h3_receive_failed_member_is_not_reopened_by_a_stale_handshake_item() {
+        let sess = XhttpSession::connect(&srv(443, "stream-one")).unwrap();
+        let sock = mk_sock(&sess);
+        let member = bind(&sess, &sock, 7);
+        member.fail("old connection failed");
+        let (port, _rx, _grant) = spawn_server(false, 200);
+        let mut quic = live_quic(port);
+        apply_open(&sock, &mut quic, 7);
+        assert!(sock.entries.lock().unwrap().is_empty());
+        assert_eq!(sock.st.lock().unwrap().reuse_times, 0);
     }
 
     #[test]
@@ -3453,7 +3780,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         on_req_data(&sock, bad, b"nope");
         assert!(m.st.lock().unwrap().q.is_empty());
         on_req_data(&sock, good, b"yes");
-        assert_eq!(m.st.lock().unwrap().q.len(), 3);
+        assert_eq!(m.st.lock().unwrap().queued_bytes, 3);
     }
 
     #[test]
@@ -3538,7 +3865,14 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         on_stream_close(&sock, down);
         let (data, ended) = {
             let state = member.st.lock().unwrap();
-            (state.q.iter().copied().collect::<Vec<_>>(), state.ended)
+            (
+                state
+                    .q
+                    .iter()
+                    .flat_map(|chunk| chunk.remaining().iter().copied())
+                    .collect::<Vec<_>>(),
+                state.ended,
+            )
         };
         assert_eq!(data, b"last bytes");
         assert!(ended);

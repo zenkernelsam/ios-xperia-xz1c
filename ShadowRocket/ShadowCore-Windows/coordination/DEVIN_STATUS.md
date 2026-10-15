@@ -2,6 +2,14 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H3 receive backpressure implemented; retained datagram allocation next — 600f0f78
+
+- Current source `600f0f78d39bdb9cbd02a0ccf99d551d4204d365f1a2624582659177b391c1d6`; `h2-receive-validation-v19.json`: 748 passes / 30 runs, all exit 0 / source stable, including 48 H3 tests. Debug `h3-receive-ownership-v1` build 0 / 32.78 s, SHA `fb8794f8e195dfdbdf8c9754da1aca0fef3704226cbc9fa8d9aa30f5028155a1`.
+- Receive chunks now reserve 128 KiB/member and 2 MiB/transport-generation quota before copying, retain credit through partial reads, and wake only paused readers after actual allocation release. Parsed buffers move into owned chunks; readable/EOF notifications are level-triggered. No new receive mutex/thread. Tests cover actual QUIC pause/resume, split-socket identity, sparse queue storage release, and stale failed-handshake items.
+- Independent `h3-receive-backlog-debug-v1` now applies backpressure (peer submitted 2,555,904 B) and recovers full 64 MiB/SHA/request FIN/response EOF. Private growth is still 7,602,176 B, above the application queue budget. Previous release `h3-receive-backlog-before-v1` grew 68,608,000 B and had no receive backpressure. Profiles differ; these are resource diagnostics, not matched release performance.
+- NEXT inspect/fix the 64 KiB BytesMut receive-scratch/shared-view resize allocation path in `Quic::pump`, then repeat the independent receive probe and current-source validation. Source change not yet released. All owned jobs terminal at this checkpoint. Details: `docs/H3_RECEIVE_FLOW_2026-10-16.md`.
+- Preserve the previous H3 send release results and all failures/outliers. Full control/header bounds, frame-state/retirement coverage, final 22-config screen, long-run/loss/reordering/256-flow and original runtime parity remain open. Goal WORKING.
+
 ### H3 release send checks pass; receive backlog is the next demonstrated defect — 5785e0a4
 
 - Release `h3-send-ownership-v1`: build/import 0, 317.08 s, 12,123,648 B, SHA `392f2bc86caac99666230053233ddd113cb49450439e3eec8618746a61b44c3c`, no libunwind DLL. All 12 H3 release cells pass, each 64 MiB warmup + 3 timed samples; summary `h3-send-ownership-release-v1-summary.json`. Four upload pair medians 1.017377/1.011339/1.000616/1.021821; preserve the late stream-up/c8 0.607232 sample as unexplained, not waived by the median.
