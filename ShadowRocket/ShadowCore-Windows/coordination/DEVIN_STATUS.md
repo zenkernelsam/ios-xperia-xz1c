@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H3 unknown-frame memory and truncated FIN fixed; release next — 194e1fd9
+
+- Current source `194e1fd9ff246e2134182f298a8f9463971f6e1c0fb3c6c5f95a86bdb8241ca8`; `h3-frame-v2-all.json`: 57 H3 passes; focused boundary set 6/0. Original red set 1/3 preserved. Unknown extension payloads now stream-discard; request-illegal frame types fail immediately; clean FIN validates residual frame state before EOF. Connection errors emit QUIC application close 0x105/0x106, and no-push-credit rejects PUSH_PROMISE with 0x108.
+- Native setup/close API evidence and RFC 9114 requirements are recorded in `docs/H3_FRAME_BOUNDARIES_2026-10-16.md`; exact original wrapper error-code values are not claimed equal.
+- Independent baseline `h3-frame-unknown-before-v1`: 64 MiB unknown frame grew 190,611,456 B. Old truncated-DATA peer saw EOF instead of 0x106. Debug implementation `h3-frame-v1` (source 0e9153df, before the final two test additions) grows 299,008 B and preserves the following marker/EOF; three bad-frame probes observe correct 0x105/0x106, with valid prefix preserved. All four probes pass, identities stable, owned children terminal.
+- NEXT current release `h3-frame-v1`, then identical wire/resource probes and relevant positive interop. Header field limits, QPACK blocked state, message ordering, control-stream rules and complete retirement/long-run/loss/reordering/256-flow remain open. Prior performance/timeouts and original-runtime parity remain unresolved. Goal WORKING.
+
 ### H3 DATA transfer released and measured; protocol boundary work next — b0b85587
 
 - Current source `b0b85587449b4a7bf6cbd95a7a29aaa45c645719299703020cc9fb9727f4b21b`; 51 H3 checks pass. `release-h3-receive-move-v1.json`: build/import 0 / 270.61 s, 12,131,840 B, SHA `b9c82dc0a5fa44fcbc750947c8fef5f3cb0ad05362774914606ddc507ac63e8a`, no libunwind DLL. The complete-buffer path avoids an extra payload allocation/copy while charging Vec capacity; sparse/oversized fallback and partial-read accounting remain tested.

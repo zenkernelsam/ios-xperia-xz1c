@@ -907,6 +907,17 @@ impl Quic {
         }
     }
 
+    /// Emit a QUIC application CONNECTION_CLOSE before the owner tears down
+    /// the transport. HTTP/3 uses this for connection-scoped framing errors.
+    pub(crate) fn close_application(&mut self, code: u64, reason: &str) {
+        self.conn.close(
+            Instant::now(),
+            VarInt::from_u64(code).unwrap_or(VarInt::MAX),
+            Bytes::copy_from_slice(reason.as_bytes()),
+        );
+        self.flush_tx();
+    }
+
     /// Write to a locally opened stream; returns how many bytes QUIC accepted.
     /// `WouldBlock` maps to flow-control exhaustion — retry when the socket
     /// next wakes.

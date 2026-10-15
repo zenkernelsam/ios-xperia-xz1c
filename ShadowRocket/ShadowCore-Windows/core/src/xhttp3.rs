@@ -742,6 +742,7 @@ struct H3St {
     ctrl_sid: Option<StreamId>,
     goaway: bool,
     dead: Option<String>,
+    protocol_error: Option<u64>,
     flags: u32,
     reuse_times: u64,
     last_ingress: Instant,
@@ -823,6 +824,7 @@ impl Xhttp3Socket {
                 ctrl_sid: None,
                 goaway: false,
                 dead: None,
+                protocol_error: None,
                 flags: 0,
                 reuse_times: 0,
                 last_ingress: Instant::now(),
@@ -1146,6 +1148,7 @@ impl Xhttp3Socket {
             st.ctrl_sid = None;
             st.goaway = false;
             st.dead = None;
+            st.protocol_error = None;
             st.flags = 0;
             st.last_ingress = Instant::now();
             st.rx_seen = 0;
@@ -1836,12 +1839,44 @@ fn on_send_done(sock: &Arc<Xhttp3Socket>, sid: StreamId) {
 /// App-level stream-close error code (`H3_REQUEST_CANCELLED`-family
 /// constant is irrelevant on the wire vs the binary's 0 — use 0).
 const CLOSE_ERR: u64 = 0;
+const H3_FRAME_UNEXPECTED: u64 = 0x105;
+const H3_FRAME_ERROR: u64 = 0x106;
+const H3_ID_ERROR: u64 = 0x108;
+
+fn frame_error(st: &mut H3St, code: u64, reason: &str) {
+    if st.dead.is_none() {
+        st.dead = Some(format!("HTTP/3 {reason} (0x{code:x})"));
+        st.protocol_error = Some(code);
+    }
+}
+
+fn send_protocol_error(sock: &Arc<Xhttp3Socket>, q: &mut Quic) -> bool {
+    let error = {
+        let mut st = sock.st.lock().unwrap();
+        st.protocol_error
+            .take()
+            .map(|code| (code, st.dead.clone().unwrap_or_default()))
+    };
+    if let Some((code, reason)) = error {
+        q.close_application(code, &reason);
+        sock.kill_reason(&reason);
+        true
+    } else {
+        false
+    }
+}
 
 /// A response FIN ends the download, not the independent upload. The native
 /// stream_close callback only follows completion of both QUIC directions.
 fn on_response_end(sock: &Arc<Xhttp3Socket>, sid: StreamId) {
     let (member, fully_closed) = {
         let mut st = sock.st.lock().unwrap();
+        if st.req.get(&sid).is_some_and(|request| {
+            request.data_rem != 0 || request.cur.is_some() || !request.buf.is_empty()
+        }) {
+            frame_error(&mut st, H3_FRAME_ERROR, "truncated frame at stream FIN");
+            return;
+        }
         let closed = st.req.get_mut(&sid).is_some_and(|request| {
             request.recv_ended = true;
             request.send_ended
@@ -2102,11 +2137,15 @@ fn req_parse_with(sock: &Arc<Xhttp3Socket>, sid: StreamId, context: &ReadContext
         enum Ev {
             Data(Arc<Xh3Member>, receive::Chunk),
             Frame(u64, Vec<u8>),
+            Error(u64, &'static str),
             Wait,
             Again,
         }
         let ev = {
             let mut st = sock.st.lock().unwrap();
+            if st.dead.is_some() {
+                return false;
+            }
             st.paused_reads.remove(&sid);
             let Some(r) = st.req.get_mut(&sid) else {
                 return false;
@@ -2149,7 +2188,18 @@ fn req_parse_with(sock: &Arc<Xhttp3Socket>, sid: StreamId, context: &ReadContext
                     Ev::Again
                 }
             } else if let Some((typ, len)) = r.cur {
-                if (r.buf.len() as u64) < len {
+                if typ != h3::FRAME_HEADERS {
+                    // RFC 9114 unknown extensions are ignored. Stream their
+                    // payload past the parser instead of retaining it all.
+                    let n = len.min(r.buf.len() as u64) as usize;
+                    if n == 0 {
+                        Ev::Wait
+                    } else {
+                        r.buf.drain(..n);
+                        r.cur = (len != n as u64).then_some((typ, len - n as u64));
+                        Ev::Again
+                    }
+                } else if (r.buf.len() as u64) < len {
                     Ev::Wait
                 } else {
                     let payload: Vec<u8> = r.buf.drain(..len as usize).collect();
@@ -2160,7 +2210,15 @@ fn req_parse_with(sock: &Arc<Xhttp3Socket>, sid: StreamId, context: &ReadContext
                 match frame_hdr(&r.buf) {
                     Some((typ, len, hdrlen)) => {
                         r.buf.drain(..hdrlen);
-                        if typ == h3::FRAME_DATA {
+                        if matches!(typ, 2 | 3 | 4 | 6 | 7 | 8 | 9 | 13) {
+                            Ev::Error(
+                                H3_FRAME_UNEXPECTED,
+                                "frame type not allowed on a request stream",
+                            )
+                        } else if typ == 5 {
+                            // No MAX_PUSH_ID has been sent by this client.
+                            Ev::Error(H3_ID_ERROR, "PUSH_PROMISE without push credit")
+                        } else if typ == h3::FRAME_DATA {
                             r.data_rem = len;
                             Ev::Again
                         } else if len == 0 {
@@ -2175,6 +2233,10 @@ fn req_parse_with(sock: &Arc<Xhttp3Socket>, sid: StreamId, context: &ReadContext
             }
         };
         match ev {
+            Ev::Error(code, reason) => {
+                frame_error(&mut sock.st.lock().unwrap(), code, reason);
+                return false;
+            }
             Ev::Wait => return false,
             Ev::Again => continue,
             Ev::Data(member, chunk) => member.deliver_chunk(chunk),
@@ -2307,7 +2369,11 @@ fn on_req_readable(sock: &Arc<Xhttp3Socket>, q: &mut Quic, sid: StreamId) {
     let context = read_context(sock, sid);
     let mut scratch = [0u8; 16384];
     loop {
-        if req_parse_with(sock, sid, &context) {
+        let paused = req_parse_with(sock, sid, &context);
+        if send_protocol_error(sock, q) {
+            return;
+        }
+        if paused {
             return;
         }
         let room = context.room().min(scratch.len());
@@ -2318,6 +2384,9 @@ fn on_req_readable(sock: &Arc<Xhttp3Socket>, q: &mut Quic, sid: StreamId) {
         match q.stream_read(sid, &mut scratch[..room]) {
             Ok(0) => {
                 on_response_end(sock, sid);
+                if send_protocol_error(sock, q) {
+                    return;
+                }
                 q.retire_receive(sid);
                 return;
             }
@@ -2606,6 +2675,9 @@ fn h3_pump(mut q: Quic, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp3Socket>) {
                 let mut b = [0u8; 8192];
                 let _ = q.stream_read(sid, &mut b);
             }
+        }
+        if send_protocol_error(&sock, &mut q) {
+            return;
         }
         // Session death — propagate via `closeWithReason`.
         {
@@ -3464,6 +3536,99 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         apply_open(&sock, &mut quic, 7);
         assert!(sock.entries.lock().unwrap().is_empty());
         assert_eq!(sock.st.lock().unwrap().reuse_times, 0);
+    }
+
+    #[test]
+    fn h3_frame_unknown_payload_is_discarded_incrementally() {
+        let (sock, stream, sid) = receive_fixture();
+        let mut header = Vec::new();
+        h3::put_varint(&mut header, 0x21);
+        h3::put_varint(&mut header, 256 * 1024);
+        sock.st.lock().unwrap().req.get_mut(&sid).unwrap().buf = header;
+        req_parse(&sock, sid);
+        for _ in 0..16 {
+            sock.st
+                .lock()
+                .unwrap()
+                .req
+                .get_mut(&sid)
+                .unwrap()
+                .buf
+                .extend_from_slice(&[0x5a; 16384]);
+            assert!(!req_parse(&sock, sid));
+            let retained = sock.st.lock().unwrap().req[&sid].buf.len();
+            assert_eq!(retained, 0, "unknown frame payload must not accumulate");
+        }
+        assert!(sock.st.lock().unwrap().req[&sid].cur.is_none());
+        assert_eq!(stream.core.st.lock().unwrap().queued_bytes, 0);
+    }
+
+    #[test]
+    fn h3_frame_unknown_extension_preserves_following_data() {
+        let (sock, mut stream, sid) = receive_fixture();
+        let mut wire = h3::frame(0x21, b"ignored extension");
+        wire.extend_from_slice(&h3::frame(h3::FRAME_DATA, b"after extension"));
+        sock.st.lock().unwrap().req.get_mut(&sid).unwrap().buf = wire;
+        assert!(!req_parse(&sock, sid));
+        let mut data = [0; 15];
+        stream.read_exact(&mut data).unwrap();
+        assert_eq!(&data, b"after extension");
+    }
+
+    #[test]
+    fn h3_frame_clean_fin_rejects_incomplete_header_or_payload() {
+        for case in 0..4 {
+            let (sock, _stream, sid) = receive_fixture();
+            {
+                let mut st = sock.st.lock().unwrap();
+                let request = st.req.get_mut(&sid).unwrap();
+                match case {
+                    0 => request.buf = vec![0x40],
+                    1 => request.data_rem = 9,
+                    2 => request.cur = Some((h3::FRAME_HEADERS, 9)),
+                    _ => request.cur = Some((0x21, 9)),
+                }
+            }
+            on_response_end(&sock, sid);
+            assert!(
+                sock.st.lock().unwrap().dead.is_some(),
+                "truncated frame case {case} became a normal EOF"
+            );
+        }
+    }
+
+    #[test]
+    fn h3_frame_control_and_http2_reserved_types_are_rejected_on_requests() {
+        for typ in [2, 3, 4, 6, 7, 8, 9, 13] {
+            let (sock, _stream, sid) = receive_fixture();
+            let mut header = Vec::new();
+            h3::put_varint(&mut header, typ);
+            h3::put_varint(&mut header, 1024 * 1024);
+            sock.st.lock().unwrap().req.get_mut(&sid).unwrap().buf = header;
+            req_parse(&sock, sid);
+            assert!(
+                sock.st.lock().unwrap().dead.is_some(),
+                "illegal request frame {typ} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn h3_frame_push_promise_requires_advertised_push_credit() {
+        let (sock, _stream, sid) = receive_fixture();
+        sock.st.lock().unwrap().req.get_mut(&sid).unwrap().buf = h3::frame(5, &[0]);
+        req_parse(&sock, sid);
+        assert_eq!(sock.st.lock().unwrap().protocol_error, Some(H3_ID_ERROR));
+    }
+
+    #[test]
+    fn h3_frame_boundary_fin_after_empty_unknown_frame_remains_clean() {
+        let (sock, mut stream, sid) = receive_fixture();
+        sock.st.lock().unwrap().req.get_mut(&sid).unwrap().buf = h3::frame(0x21, &[]);
+        assert!(!req_parse(&sock, sid));
+        on_response_end(&sock, sid);
+        assert!(sock.st.lock().unwrap().dead.is_none());
+        assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
     }
 
     #[test]
