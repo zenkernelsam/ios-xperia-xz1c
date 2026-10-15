@@ -2,6 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H3 request frame release checks pass; header/QPACK state next — 194e1fd9
+
+- Release `h3-frame-v1`: build/import 0 / 281.55 s, 12,133,888 B, SHA `97d3498f76aef2ebf1cb986cb6b7a2ac8e3779d81b5e2459914fb8b705e5749b`, no libunwind DLL. Source `194e1fd9ff246e2134182f298a8f9463971f6e1c0fb3c6c5f95a86bdb8241ca8`, 57 H3 checks pass.
+- Independent release 64 MiB unknown extension grows 409,600 B versus the prior release's 190,611,456 B. Truncated DATA/header and illegal request SETTINGS expose 0x106/0x106/0x105 on wire; prefix and following-data checks pass. All four scenarios, normal 64 MiB receive/send recovery (growth 565,248/299,008 B), and six Xray H3 c8 mode/direction cells pass. `h3-frame-release-v1-assessment.json` preserves identities and samples.
+- All owned jobs terminal. NEXT inspect header/QPACK errors and blocking/message order: `got_headers` is not yet a complete validator; `decode_block` error handling and blocked-section behavior need scrutiny. Do not invent native header limits or treat this unknown-frame/FIN fix as complete metadata resource validation. Control streams, full retirement/long-run/loss/reordering/256-flow, previous intermittent timeouts and original runtime parity remain open. Goal WORKING.
+
 ### H3 unknown-frame memory and truncated FIN fixed; release next — 194e1fd9
 
 - Current source `194e1fd9ff246e2134182f298a8f9463971f6e1c0fb3c6c5f95a86bdb8241ca8`; `h3-frame-v2-all.json`: 57 H3 passes; focused boundary set 6/0. Original red set 1/3 preserved. Unknown extension payloads now stream-discard; request-illegal frame types fail immediately; clean FIN validates residual frame state before EOF. Connection errors emit QUIC application close 0x105/0x106, and no-push-credit rejects PUSH_PROMISE with 0x108.
