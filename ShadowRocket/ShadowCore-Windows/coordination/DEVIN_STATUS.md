@@ -2,6 +2,14 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H3 receive release verified; CPU and intermittent idle timeout remain open — 01ebf513
+
+- Current release `h3-receive-ownership-v1`: build/import 0, 272.59 s, 12,131,328 B, SHA `8019b375110c6dc74d79fbc882424cdc4738274d5bcd30add88eccc796d7f617`, no libunwind DLL. Source remains `01ebf51358c8a668ff28dab5c69a0ad983918650635634f4757f3e50912ecb8a`; 768 selected checks / 31 logical groups complete, original QUIC timeout preserved with its successful exact rerun.
+- Independent release download holds: 3 s growth 724,992 B; 13 s growth 704,512 B; upload hold growth 294,912 B. All verify complete 64 MiB/SHA/request FIN/response EOF; idle expires ~10.203 s. `h3-receive-release-resource-integrity-v1.json`. Original unbounded-receive release grew 68,608,000 B in the same 3-second read hold.
+- All 12 current H3 release cells pass (64 MiB warmup + three timed samples each). Five pair throughput medians: 0.9714/1.0304/1.0005/1.0309/1.0019. CPU time ratios mixed; cycle ratios 1.0220/1.0449/1.0825/1.0609/0.9971. No universal efficiency or original-runtime parity claim. Reports `h3-receive-release-matrix-v1.json` and `h3-receive-release-pairs-v1-summary.json`.
+- First 22-config screen: 21 complete; all 352 transfer samples successful, but Hysteria1 idle check timed out after its transfers. Unchanged idle-only 64-flow rerun and full Hysteria1 sequence rerun both pass. Preserve the original timeout UNRESOLVED; current instrumentation adds idle phase/flow diagnostics only. `h3-receive-release-v1-assessment.json` retains all three screen records and performance limitations.
+- All owned jobs terminal. NEXT profile H3 receive read granularity/wakeup/locking against the measured cycle overhead (consider the current 16 KiB reads only after measuring), then control/header/frame bounds and retirement/long-run/loss/reordering/256-flow checks. Previous VLESS/WS timeout and stream-up slow sample remain open. Do not rerun passed screens without a new concern; do not restart the 79-document audit. Goal WORKING.
+
 ### QUIC receive arenas verified; H3 receive growth under 1 MiB in debug — 01ebf513
 
 - Current source `01ebf51358c8a668ff28dab5c69a0ad983918650635634f4757f3e50912ecb8a`; `h2-receive-validation-v20-resumed.json` completes 768 selected checks / 31 logical groups. Original QUIC batch timed out at 300 s; its 19 completed tests plus the sole missing test passing serially at 746 s cover the unchanged executable/test inventory. Keep the original timeout and `quic-wire-flight-serial-v1.json`; no process was canceled and no assertion was removed.
