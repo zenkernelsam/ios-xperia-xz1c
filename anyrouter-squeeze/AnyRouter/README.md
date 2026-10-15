@@ -188,6 +188,25 @@ base_url = "http://192.168.68.66:18180/v1"   # 换成启动日志里打印的本
 > 任何设备都能白嫖你的额度，请只在可信网络/自己的机器上这么用。
 > （跑代理那台机器自身仍可用 `127.0.0.1:18180`，不受影响。）
 
+### 跨中转商续接旧对话（`--strip-foreign-state`）
+
+Codex 走 Responses API 时，会话里带着**由原服务商签名的推理状态**（`reasoning` 项的
+`encrypted_content`，以及 `previous_response_id`）。这些只对"当初生成它的那个服务商"
+有效，一旦把 `base_url` 切到另一个中转商，**继续旧对话就会 400**（新对话则正常）。
+
+加上 `--strip-foreign-state` 后，代理会在转发前把这些"跨商不兼容"的状态洗掉
+（删除 `previous_response_id`、删除 `reasoning` 项、清掉 item 上的 `encrypted_content`），
+从而让旧对话也能接到当前上游。
+
+```bash
+python3 anyroute_squeeze.py --mode proxy --bind 0.0.0.0 --strip-foreign-state
+```
+
+> ⚠️ 取舍：被删掉的是"隐藏的推理链"，可见的对话内容与工具调用（`function_call` /
+> `function_call_output`）都保留，所以能续上；只是模型不再携带之前的内部思考，连续性略降。
+> 配合客户端 `disable_response_storage = true`（让 Codex 每轮携带完整 `input`、不发
+> `previous_response_id`）效果最稳。
+
 ### 让 Codex 走本地代理（二选一）
 
 **方式 A（推荐，一键+自动备份）：**
@@ -240,6 +259,7 @@ python3 anyroute_squeeze.py --restore-config    # 从最近备份还原 config.t
 | `--debug-headers` | 关 | 打印上游响应状态和头（诊断 `error decoding response body`） |
 | `--port` | `18180` | proxy 监听端口 |
 | `--bind` | `127.0.0.1` | proxy 监听地址。默认仅本机；设 `0.0.0.0` 让局域网其它机器连（无鉴权，注意共用 Key） |
+| `--strip-foreign-state` | 关 | 清洗跨中转商不兼容的请求体状态（删 reasoning/encrypted_content/previous_response_id），用于不同中转商之间续接旧对话 |
 | `--early-headers` | 关 | 实验性：提前发响应头+心跳注释（可能触发 `idle timeout waiting for SSE`） |
 | `--keepalive` | `10` | `--early-headers` 模式下心跳注释间隔秒 |
 | `--verbose` | 关 | 记录每一个经过代理的请求（默认成功请求静默） |

@@ -119,6 +119,53 @@ def stream_is_complete(data):
     )
     return any(m in text for m in markers)
 
+
+# 可从请求体里清洗掉的、跨服务商不兼容的状态字段
+FOREIGN_STATE_ITEM_KEYS = ("encrypted_content", "encrypted_reasoning", "signature")
+
+
+def sanitize_request_body(body):
+    """清洗请求体里“跨中转商不兼容”的状态，便于在不同上游之间续接旧对话。
+
+    处理内容：
+      1) 删除顶层 previous_response_id（该响应链 ID 只对原服务商有效）；
+      2) 从 input 列表里删除 type=reasoning 的项（其 encrypted_content 由原服务商
+         签名，换上游后无法校验，会触发 400）；
+      3) 删除任意 item 上的 encrypted_content / signature 等字段。
+
+    返回 (new_body, removed_count)；无法解析时原样返回、计数为 0。
+    """
+    try:
+        obj = json.loads(body)
+    except Exception:
+        return body, 0
+    if not isinstance(obj, dict):
+        return body, 0
+    removed = 0
+    if "previous_response_id" in obj:
+        obj.pop("previous_response_id", None)
+        removed += 1
+    items = obj.get("input")
+    if isinstance(items, list):
+        cleaned = []
+        for it in items:
+            if isinstance(it, dict):
+                if it.get("type") == "reasoning":
+                    removed += 1
+                    continue
+                for k in FOREIGN_STATE_ITEM_KEYS:
+                    if k in it:
+                        it.pop(k, None)
+                        removed += 1
+            cleaned.append(it)
+        obj["input"] = cleaned
+    if removed == 0:
+        return body, 0
+    try:
+        return json.dumps(obj, ensure_ascii=False).encode("utf-8"), removed
+    except Exception:
+        return body, 0
+
 # ----------------------------------------------------------------------------
 # 工具函数
 # ----------------------------------------------------------------------------
@@ -485,6 +532,7 @@ PROXY = {
                               # 若用默认20s会把流切断导致 Codex "error decoding response body"
     "buffer_stream": False, # True=完整缓冲上游流再一次性发出（最稳，完成前Codex看不到输出）
     "debug_headers": False, # True=打印上游响应头（诊断用）
+    "strip_foreign_state": False, # True=清洗跨中转商不兼容的请求体状态（用于续接旧对话）
 }
 
 # 逐跳(hop-by-hop)响应头，转发时必须剥离（RFC 2616 §13.5.1）
@@ -621,6 +669,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
             stream = bool(json.loads(body).get("stream"))
         except Exception:
             stream = False
+        if PROXY.get("strip_foreign_state"):
+            body, _removed = sanitize_request_body(body)
+            if _removed:
+                print(f"[{ts()}] [proxy] 已清洗 {_removed} 处跨商状态（reasoning/encrypted_content/previous_response_id）", flush=True)
         url = self.upstream_url_for(self.path)
         if stream:
             if PROXY.get("early_headers"):
@@ -1175,6 +1227,7 @@ def run_proxy(args, key):
         "buffer_stream": args.buffer_stream,
         "debug_headers": args.debug_headers,
         "verbose": args.verbose,
+        "strip_foreign_state": args.strip_foreign_state,
     })
 
     bind = args.bind
@@ -1191,6 +1244,8 @@ def run_proxy(args, key):
           + ("" if args.max_retries else "（无限重试）"))
     mode = "提前发头+心跳（实验）" if args.early_headers else ("缓冲完整流（--buffer-stream）" if args.buffer_stream else "先重试、成功后才发头（默认，第一版风格）")
     print(f"流模式   : {mode}")
+    if args.strip_foreign_state:
+        print("跨商清洗 : 已开启（删除 reasoning / encrypted_content / previous_response_id）")
     print("\n要让 Codex 走这个代理，请把 ~/.codex/config.toml 中")
     print("  [model_providers.custom] 的 base_url 改成：")
     print(f'    base_url = "http://127.0.0.1:{args.port}/v1"')
@@ -1318,6 +1373,8 @@ def main():
                    help=f"proxy 模式监听端口（默认 {DEFAULT_PORT}）")
     p.add_argument("--bind", default="127.0.0.1",
                    help="proxy 监听地址（默认 127.0.0.1 仅本机；设 0.0.0.0 让局域网其它机器连）")
+    p.add_argument("--strip-foreign-state", action="store_true",
+                   help="清洗跨中转商不兼容的请求体状态（删除 reasoning/encrypted_content/previous_response_id），用于不同中转商之间续接旧对话")
     p.add_argument("--log-file", default=None,
                    help="同时把日志写入该文件（终端仍会输出）")
     p.add_argument("--early-headers", action="store_true",
