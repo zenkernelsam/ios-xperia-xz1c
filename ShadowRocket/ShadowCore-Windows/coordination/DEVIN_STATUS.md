@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H3 DATA transfer released and measured; protocol boundary work next — b0b85587
+
+- Current source `b0b85587449b4a7bf6cbd95a7a29aaa45c645719299703020cc9fb9727f4b21b`; 51 H3 checks pass. `release-h3-receive-move-v1.json`: build/import 0 / 270.61 s, 12,131,840 B, SHA `b9c82dc0a5fa44fcbc750947c8fef5f3cb0ad05362774914606ddc507ac63e8a`, no libunwind DLL. The complete-buffer path avoids an extra payload allocation/copy while charging Vec capacity; sparse/oversized fallback and partial-read accounting remain tested.
+- Current release receive holds 3/13 s grow by 692,224 / 589,824 B; upload hold grows by 294,912 B; all verify full 64 MiB/SHA/both FIN directions. Idle expiry ~10.188 s. Four resources and five release pairs are captured in `h3-receive-move-v1-assessment.json`, source/binary stable.
+- Pair throughput medians vs `h3-receive-ownership-v1`: 1.0055/0.9917/1.0072/1.0088/0.9880; cycle medians 0.9998/1.0110/0.9827/0.9927/1.0108. Performance is broadly unchanged; do not claim a significant CPU or throughput gain. Keep the ownership/copy improvement, all samples, and earlier mixed CPU observations.
+- All owned jobs terminal. NEXT prioritize H3 control/header/frame boundaries and retirement/long-run/loss/reordering/256-flow, rather than repeatedly tuning small throughput differences. The last full selected 768-check set and 22-config screen belong to the previous source. Hysteria1 and VLESS/WS intermittent timeouts, old stream-up slow sample and original-runtime equivalence remain open. Goal WORKING.
+
 ### H3 whole-DATA ownership transfer WIP; release comparison next — b0b85587
 
 - Current source `b0b85587449b4a7bf6cbd95a7a29aaa45c645719299703020cc9fb9727f4b21b`. A complete compact DATA staging Vec now transfers directly to the reader; the quota covers its actual capacity. Sparse/oversized or partially consumed staging still copies only the admitted prefix. Reader chunks retain Vec capacity through partial reads, preventing uncharged retained storage or implicit shrink copies.
