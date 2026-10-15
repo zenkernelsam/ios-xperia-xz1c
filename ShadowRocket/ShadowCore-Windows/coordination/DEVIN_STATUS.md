@@ -2,6 +2,15 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### XHTTP2 request admission and close scheduling — ee0ce101; 697 checks, debug probe next
+
+- Release h2-receive-v3 (e897d269/SHA47535f4a/12,042,240B/424.74s/build0/import0) fixed packet-up PONG/EOF, but16MiB upload timed out. Xray peer trace declares max250, shows~253 open requests and PROTOCOL_ERROR resets; canceled data could stall FIFO. Evidence:xhttp2-packet-up-bulk-diagnostic-v1/{peer.log,concurrent-streams.json}.
+- Current ee0ce101 queues HEADERS behind peer max-concurrent limits; counts half-closed streams until local and remote END; only opened ids receive peer data/credit. Selects earliest ready DATA while retaining per-stream FIFO. Close/RST cancels its work, nonzero RST fails the writer, GOAWAY rejects unprocessed requests, idle-id cancellation sends no RST, exhausted31-bit ids are not reused.
+- h2-receive-slots-red.json=0/7/exit101. v7 had two fixture assumptions (serialized upload still expected in queue; missing local END on completed POST). v8=697 passed/30 source-stable runs, including42 xhttp2. No owned job is live at this checkpoint.
+- NEXT .tools/run_audit_debug.py --label xhttp-request-slots-v1 (dot-source windows-env first), then paired_xhttp_receive.py --candidate-identity core/artifacts/packet-tunnel-audit-2026-10-12/build-debug-xhttp-request-slots-v1.json --candidate-only --mode packet-up --direction U --mib 16 --runs 1 with a fresh output label. Debug is correctness-only; don't use its throughput for release acceptance. After independent success build a new release and redo matching-mask read/write memory, H2 pairs, Xray modes and22-config screen.
+- Tooling now pins owned engines/peers and native sample clients to3fff; before/after masks are checked. Preserve older mixed-mask/P-core diagnostics separately. Application send/backlog bounds and full flush/half-close/fairness contracts remain open, as do all-mode/long-run/loss/256-flow/original-runtime parity. Goal WORKING.
+
+
 ### XHTTP download EOF and split-id isolation — e897d269; 686 checks, release v3 next
 
 - Sequence-fixed release-h2-receive-v2 (ea5d1513/SHA bcdfc931/12,041,728B/443.21s/build0/import0) passed packet-up PONG, but EOF timed out. Xray debug log xhttp2-packet-up-eof-diagnostic-v1/peer.log proves download DATA/END_STREAM was sent. Rust member reads incorrectly waited for complete upload cleanup.

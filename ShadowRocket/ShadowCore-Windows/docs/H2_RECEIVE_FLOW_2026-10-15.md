@@ -1,6 +1,16 @@
 # H2 接收流控与分段解析
 
-当前为 WIP。源码指纹 `e897d269cc31f346aff89afe413a9de28f49a6c375e36ef207e72328e6f0037e` 已通过 686 项检查、30 次运行（v6），包含 XHTTP 序号、下载 EOF 与分离连接关闭修补。新发布版与最终独立测量尚待完成；整体 PacketTunnel 复刻目标仍未完成。
+当前为 WIP。源码指纹 `ee0ce1014a34d794e5f5ed5000e59beb152b610697584585a47a31e6836cc72c` 已通过 697 项检查、30 次运行（v8），进一步修补 XHTTP2 请求并发和关闭调度。当前改动尚待独立大流量与发布版复核，整体 PacketTunnel 复刻目标仍未完成。
+
+## 请求并发、关闭与发送队列
+
+`release-h2-receive-v3.json`（e897d269，SHA `47535f4a697931cfdcc4dcba8fa1339471fa269396e631ae7d826158497b078e`，12,042,240 字节，424.74 秒构建/依赖检查 exit0）打通了 Xray packet-up 的 PONG/EOF 预检，但 16 MiB 上传仍超时。
+
+诊断 `xhttp2-packet-up-bulk-diagnostic-v1/peer.log` 显示 Xray 宣告 MAX_CONCURRENT_STREAMS=250，帧日志重建的未关闭请求峰值达到 253，并出现 PROTOCOL_ERROR 流复位；复位任务留在发送队列还会阻塞后续数据。`concurrent-streams.json` 保留统计及日志时序的限制。
+
+现在 HEADERS 先排队，只有对端并发额度允许才发送。跟踪每个请求的本地/远端 END，半关闭请求继续占名额；新 HEADERS 的发送顺序位于完成本地 END 之后。发送器选择最早可写的任务，避免待开放请求或单个关窗流挡住已开放流，并保留每个流的 FIFO。关闭/复位释放相关任务；非零复位向读取/写入方报告错误。GOAWAY 拒绝未处理请求，取消尚未上线的请求不发送非法 RST，31 位 stream ID 耗尽后不重用旧编号。
+
+`h2-receive-slots-red.json` 为 0 通过 / 7 失败。v7 两项旧夹具分别把“已序列化”误当作“丢弃”、以及漏设已完成上传的本地 END；修正夹具并增加 GOAWAY、RST、取消及同流 FIFO 回归后，v8 为 697 通过（XHTTP2 42 项）。下一步先用可识别的 debug 构建重跑同一 Xray 16 MiB 负载，再做发布版性能验证。排队应用字节的总上界、完整 flush/半关闭等更广泛接口契约仍需验证；本节不宣称全链路内存已受限。
 
 ## 下载 EOF 与 entry 清理
 

@@ -221,6 +221,9 @@ impl Xh2Member {
     fn write_data(&self, data: &[u8]) -> io::Result<()> {
         let sock = {
             let mut mst = self.st.lock().unwrap();
+            if let Some(reason) = &mst.err {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, reason.clone()));
+            }
             if self.closed.load(Ordering::SeqCst) {
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
@@ -364,6 +367,9 @@ struct H2Stream {
     member: u32,
     send_win: i64,
     recv_win: h2::receive::Window,
+    opened: bool,
+    local_end: bool,
+    remote_end: bool,
 }
 
 impl H2Stream {
@@ -372,8 +378,17 @@ impl H2Stream {
             member,
             send_win,
             recv_win: h2::receive::Window::new(h2::receive::STREAM_WINDOW),
+            opened: false,
+            local_end: false,
+            remote_end: false,
         }
     }
+}
+
+struct PendingHeaders {
+    sid: u32,
+    block: Vec<u8>,
+    end_stream: bool,
 }
 
 struct H2St {
@@ -388,6 +403,11 @@ struct H2St {
     dec: hpack::Decoder,
     /// One stream context replaces separate member and send-window maps.
     streams: HashMap<u32, H2Stream>,
+    pending_opens: VecDeque<PendingHeaders>,
+    peer_max_streams: u32,
+    open_streams: usize,
+    last_opened_sid: u32,
+    closed_entries: Vec<(u32, u32)>,
     recv_conn: h2::receive::Window,
     wire_emitted: u64,
     wire_confirmed: u64,
@@ -463,6 +483,11 @@ impl Xhttp2Socket {
                 pending_hdr: None,
                 dec: hpack::Decoder::new(),
                 streams: HashMap::new(),
+                pending_opens: VecDeque::new(),
+                peer_max_streams: u32::MAX,
+                open_streams: 0,
+                last_opened_sid: 0,
+                closed_entries: Vec::new(),
                 recv_conn: h2::receive::Window::new(h2::receive::CONNECTION_WINDOW),
                 wire_emitted: 0,
                 wire_confirmed: 0,
@@ -502,7 +527,7 @@ impl Xhttp2Socket {
             return false;
         }
         let st = self.st.lock().unwrap();
-        if st.dead.is_some() || st.goaway {
+        if st.dead.is_some() || st.goaway || st.next_sid > 0x7fff_ffff {
             return false;
         }
         let count = self.entries.lock().unwrap().len();
@@ -809,15 +834,27 @@ impl Xhttp2Socket {
             .unwrap()
             .clone()
             .unwrap_or_else(|| self.clone());
-        {
+        let closed = {
             let mut st = dl.st.lock().unwrap();
-            emit(
-                &mut st,
-                h2::RST_STREAM,
-                0,
-                download_sid,
-                &0u32.to_be_bytes(),
-            );
+            if st
+                .streams
+                .get(&download_sid)
+                .is_some_and(|stream| stream.opened)
+            {
+                emit(
+                    &mut st,
+                    h2::RST_STREAM,
+                    0,
+                    download_sid,
+                    &0u32.to_be_bytes(),
+                );
+            }
+            retire_stream(&mut st, download_sid);
+            drain_data(&mut st);
+            std::mem::take(&mut st.closed_entries)
+        };
+        for (sid, member) in closed {
+            dl.on_entry_close(sid, member);
         }
         dl.kick();
     }
@@ -825,9 +862,39 @@ impl Xhttp2Socket {
     /// `on_stream_close` bookkeeping — `entry.closeStreamId:` then the
     /// download reset + removal rules (0x1000bd95c).
     fn on_stream_close(self: &Arc<Self>, h2sid: u32) {
-        let stream = self.st.lock().unwrap().streams.remove(&h2sid);
-        let Some(stream) = stream else { return };
-        let mid = stream.member;
+        let closed = {
+            let mut st = self.st.lock().unwrap();
+            retire_stream(&mut st, h2sid);
+            drain_data(&mut st);
+            std::mem::take(&mut st.closed_entries)
+        };
+        for (sid, member) in closed {
+            self.on_entry_close(sid, member);
+        }
+    }
+
+    fn on_remote_end(self: &Arc<Self>, sid: u32) {
+        let (member, full_close) = {
+            let mut st = self.st.lock().unwrap();
+            let Some(stream) = st.streams.get_mut(&sid) else {
+                return;
+            };
+            stream.remote_end = true;
+            (stream.member, stream.local_end)
+        };
+        if full_close {
+            self.on_stream_close(sid);
+        } else if self.download_side || self.download_sock.lock().unwrap().is_none() {
+            let reader = self.entries.lock().unwrap().get(&member).and_then(|entry| {
+                (entry.download_id == sid as i32).then(|| Arc::clone(&entry.member))
+            });
+            if let Some(reader) = reader {
+                reader.eof();
+            }
+        }
+    }
+
+    fn on_entry_close(self: &Arc<Self>, h2sid: u32, mid: u32) {
         let split_upload = !self.download_side && self.download_sock.lock().unwrap().is_some();
         let mut rst_sid: Option<u32> = None;
         let mut member_eof: Option<Arc<Xh2Member>> = None;
@@ -946,71 +1013,134 @@ fn submit_headers(
     fields: &[(String, String)],
     end_stream: bool,
 ) -> Option<u32> {
-    if st.goaway || st.dead.is_some() {
+    if st.goaway || st.dead.is_some() || st.next_sid > 0x7fff_ffff {
         return None;
     }
     let sid = st.next_sid;
-    st.next_sid = st.next_sid.wrapping_add(2).max(1);
+    st.next_sid += 2;
     let refs: Vec<(&str, &str)> = fields
         .iter()
-        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
     let block = hpack::encode(&refs);
-    let maxf = st.peer_max_frame as usize;
-    let end_flag = if end_stream { h2::FLAG_END_STREAM } else { 0 };
-    if block.len() <= maxf {
-        emit(
-            st,
-            h2::HEADERS,
-            h2::FLAG_END_HEADERS | end_flag,
-            sid,
-            &block,
-        );
-    } else {
-        let mut off = 0usize;
-        let mut first = true;
-        while off < block.len() {
-            let n = (block.len() - off).min(maxf);
-            let last = off + n == block.len();
-            let (typ, flags) = if first {
-                (
-                    h2::HEADERS,
-                    if last {
-                        h2::FLAG_END_HEADERS | end_flag
-                    } else {
-                        end_flag
-                    },
-                )
-            } else {
-                (
-                    h2::CONTINUATION,
-                    if last { h2::FLAG_END_HEADERS } else { 0 },
-                )
-            };
-            emit(st, typ, flags, sid, &block[off..off + n]);
-            off += n;
-            first = false;
-        }
-    }
     st.streams
         .insert(sid, H2Stream::new(member, st.peer_init_win));
+    st.pending_opens.push_back(PendingHeaders {
+        sid,
+        block,
+        end_stream,
+    });
+    open_waiting_streams(st);
     Some(sid)
 }
 
-/// Serve `bufferList` in submission order — bounded by the conn window,
-/// the stream window, and the peer's MAX_FRAME_SIZE.
+/// nghttp2 queues requests until SETTINGS_MAX_CONCURRENT_STREAMS permits
+/// another OPEN stream. Reserved local ids have not appeared on the wire.
+fn open_waiting_streams(st: &mut H2St) {
+    if st.defer_sends || st.goaway || st.dead.is_some() {
+        return;
+    }
+    while st.open_streams < st.peer_max_streams as usize {
+        let Some(pending) = st.pending_opens.pop_front() else {
+            break;
+        };
+        let Some(stream) = st.streams.get_mut(&pending.sid) else {
+            continue;
+        };
+        stream.opened = true;
+        stream.local_end = pending.end_stream;
+        st.open_streams += 1;
+        st.last_opened_sid = pending.sid;
+        let end = if pending.end_stream {
+            h2::FLAG_END_STREAM
+        } else {
+            0
+        };
+        if pending.block.is_empty() {
+            emit(
+                st,
+                h2::HEADERS,
+                h2::FLAG_END_HEADERS | end,
+                pending.sid,
+                &[],
+            );
+            continue;
+        }
+        let max_frame = st.peer_max_frame as usize;
+        let mut offset = 0;
+        while offset < pending.block.len() {
+            let n = max_frame.min(pending.block.len() - offset);
+            let first = offset == 0;
+            let last = offset + n == pending.block.len();
+            emit(
+                st,
+                if first { h2::HEADERS } else { h2::CONTINUATION },
+                (if first { end } else { 0 }) | if last { h2::FLAG_END_HEADERS } else { 0 },
+                pending.sid,
+                &pending.block[offset..offset + n],
+            );
+            offset += n;
+        }
+    }
+}
+
+fn retire_stream(st: &mut H2St, sid: u32) {
+    let Some(stream) = st.streams.remove(&sid) else {
+        return;
+    };
+    if stream.opened {
+        st.open_streams = st
+            .open_streams
+            .checked_sub(1)
+            .expect("H2 open stream count");
+    }
+    st.pending_opens.retain(|pending| pending.sid != sid);
+    st.data_q.retain(|job| job.sid != sid);
+    st.closed_entries.push((sid, stream.member));
+}
+
+fn local_stream_end(st: &mut H2St, sid: u32) {
+    let closed = if let Some(stream) = st.streams.get_mut(&sid) {
+        stream.local_end = true;
+        stream.remote_end
+    } else {
+        false
+    };
+    if closed {
+        retire_stream(st, sid);
+        open_waiting_streams(st);
+    }
+}
+
+/// Select the earliest ready provider. A pending request or blocked member
+/// must not prevent an already-open sibling from finishing and freeing a
+/// request slot. Selecting in submission order preserves each stream's FIFO.
 fn drain_data(st: &mut H2St) {
     if st.defer_sends {
         return;
     }
+    open_waiting_streams(st);
     loop {
-        let (sid, off, len, end_stream) = match st.data_q.front() {
-            Some(j) => (j.sid, j.off, j.buf.len(), j.end_stream),
-            None => break,
-        };
-        if len == 0 {
-            // END_STREAM marker — a 0-length DATA costs no window.
+        while st
+            .data_q
+            .front()
+            .is_some_and(|job| !st.streams.contains_key(&job.sid))
+        {
             st.data_q.pop_front();
+        }
+        let Some(index) = st.data_q.iter().position(|job| {
+            st.streams.get(&job.sid).is_some_and(|stream| {
+                stream.opened
+                    && !stream.local_end
+                    && (job.off == job.buf.len() || (st.remote_conn_win > 0 && stream.send_win > 0))
+            })
+        }) else {
+            break;
+        };
+        let job = &st.data_q[index];
+        let (sid, offset, len, end_stream) = (job.sid, job.off, job.buf.len(), job.end_stream);
+        if offset == len {
+            st.data_q.remove(index);
             emit(
                 st,
                 h2::DATA,
@@ -1018,40 +1148,41 @@ fn drain_data(st: &mut H2St) {
                 sid,
                 &[],
             );
+            if end_stream {
+                local_stream_end(st, sid);
+            }
             continue;
         }
-        let swin = st.streams.get(&sid).map_or(0, |stream| stream.send_win);
-        let budget = st.remote_conn_win.min(swin).min(st.peer_max_frame as i64);
-        if budget <= 0 {
-            break;
-        }
-        let n = (budget as usize).min(len - off);
-        let last = off + n == len;
+        let budget = st
+            .remote_conn_win
+            .min(st.streams[&sid].send_win)
+            .min(st.peer_max_frame as i64);
+        let n = (budget as usize).min(len - offset);
+        let last = offset + n == len;
         let flags = if last && end_stream {
             h2::FLAG_END_STREAM
         } else {
             0
         };
-        // Field-precise borrows: the payload slice lives in `data_q`
-        // while `out` is appended — the binary's zero-copy equivalent.
         {
-            let job = st.data_q.front().unwrap();
+            let job = &st.data_q[index];
             h2::frame_into(
                 &mut st.out,
                 h2::DATA,
                 flags,
                 sid,
-                &job.buf[job.off..job.off + n],
+                &job.buf[offset..offset + n],
             );
             st.wire_emitted += (9 + n) as u64;
         }
         st.remote_conn_win -= n as i64;
-        if let Some(stream) = st.streams.get_mut(&sid) {
-            stream.send_win -= n as i64;
-        }
-        st.data_q.front_mut().unwrap().off += n;
+        st.streams.get_mut(&sid).unwrap().send_win -= n as i64;
+        st.data_q[index].off += n;
         if last {
-            st.data_q.pop_front();
+            st.data_q.remove(index);
+            if end_stream {
+                local_stream_end(st, sid);
+            }
         } else {
             break;
         }
@@ -1097,8 +1228,11 @@ fn receive_data(
 ) -> io::Result<()> {
     let mid = {
         let mut st = sock.st.lock().unwrap();
-        if sid == 0 || (!st.streams.contains_key(&sid) && (sid & 1 == 0 || sid >= st.next_sid)) {
+        if sid == 0 || sid & 1 == 0 || sid > st.last_opened_sid {
             return Err(h2::receive::fail(1, "XHTTP2 DATA on an idle stream"));
+        }
+        if st.streams.get(&sid).is_some_and(|stream| stream.remote_end) {
+            return Err(h2::receive::fail(5, "XHTTP2 DATA after remote END_STREAM"));
         }
         st.recv_conn.receive(flow_bytes, true)?;
         let H2St {
@@ -1131,7 +1265,7 @@ fn receive_data(
         }
     }
     if end_stream && frame_end {
-        sock.on_stream_close(sid);
+        sock.on_remote_end(sid);
     }
     Ok(())
 }
@@ -1158,6 +1292,7 @@ fn handle_frame(
                     let id = u16::from_be_bytes([kv[0], kv[1]]);
                     let val = u32::from_be_bytes([kv[2], kv[3], kv[4], kv[5]]) as i64;
                     match id {
+                        3 => st.peer_max_streams = val as u32,
                         4 => {
                             let delta = val - st.peer_init_win;
                             if val > i32::MAX as i64
@@ -1202,18 +1337,21 @@ fn handle_frame(
             let mut st = sock.st.lock().unwrap();
             if sid == 0 {
                 h2::receive::add_send_credit(&mut st.remote_conn_win, payload)?;
-            } else if let Some(stream) = st.streams.get_mut(&sid) {
-                h2::receive::add_send_credit(&mut stream.send_win, payload)?;
-            } else if sid & 1 == 0 || sid >= st.next_sid {
+            } else if sid & 1 == 0 || sid > st.last_opened_sid {
                 return Err(h2::receive::fail(
                     1,
                     "XHTTP2 WINDOW_UPDATE on an idle stream",
                 ));
+            } else if let Some(stream) = st.streams.get_mut(&sid) {
+                h2::receive::add_send_credit(&mut stream.send_win, payload)?;
             }
             drain_data(&mut st);
         }
         h2::HEADERS | h2::CONTINUATION => {
             let mut st = sock.st.lock().unwrap();
+            if sid & 1 == 0 || sid > st.last_opened_sid {
+                return Err(h2::receive::fail(1, "XHTTP2 HEADERS on an idle stream"));
+            }
             // Header blocks cannot interleave (RFC 7540 §6.2): a stray
             // CONTINUATION or a HEADERS mid-block is PROTOCOL_ERROR —
             // nghttp2 surfaces it through `error_callback2` → kill.
@@ -1255,7 +1393,7 @@ fn handle_frame(
                     member_for_sid(sock, sid).map(|m| m.eof());
                 }
                 if block.2 {
-                    sock.on_stream_close(sid);
+                    sock.on_remote_end(sid);
                 }
             } else {
                 st.pending_hdr = Some(block);
@@ -1271,9 +1409,35 @@ fn handle_frame(
                 true,
             )?;
         }
-        h2::RST_STREAM => sock.on_stream_close(sid),
+        h2::RST_STREAM => {
+            if sid & 1 == 0 || sid > sock.st.lock().unwrap().last_opened_sid {
+                return Err(h2::receive::fail(1, "XHTTP2 RST_STREAM on an idle stream"));
+            }
+            let code = u32::from_be_bytes(payload.try_into().unwrap());
+            if code != 0 {
+                if let Some(member) = member_for_sid(sock, sid) {
+                    member.fail(&format!("xhttp h2 stream reset: {code}"));
+                }
+            }
+            sock.on_stream_close(sid);
+        }
         h2::GOAWAY => {
-            sock.st.lock().unwrap().goaway = true;
+            let last = u32::from_be_bytes(payload[..4].try_into().unwrap()) & 0x7fff_ffff;
+            let rejected = {
+                let mut st = sock.st.lock().unwrap();
+                st.goaway = true;
+                st.streams
+                    .iter()
+                    .filter(|(sid, stream)| !stream.opened || **sid > last)
+                    .map(|(&sid, _)| sid)
+                    .collect::<Vec<_>>()
+            };
+            for sid in rejected {
+                if let Some(member) = member_for_sid(sock, sid) {
+                    member.fail("xhttp h2 request was not accepted before GOAWAY");
+                }
+                sock.on_stream_close(sid);
+            }
         }
         _ => {}
     }
@@ -1388,7 +1552,14 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp2S
         if sock.closed.load(Ordering::SeqCst) {
             return;
         }
-        drain_data(&mut sock.st.lock().unwrap());
+        let closed = {
+            let mut st = sock.st.lock().unwrap();
+            drain_data(&mut st);
+            std::mem::take(&mut st.closed_entries)
+        };
+        for (sid, member) in closed {
+            sock.on_entry_close(sid, member);
+        }
         let wrote = match writer.drive(&mut *io, &sock) {
             Ok(progress) => progress,
             Err(error) => {
@@ -1523,6 +1694,11 @@ fn parse_frames(sock: &Arc<Xhttp2Socket>, bytes: &[u8]) -> io::Result<()> {
     st.defer_sends = false;
     if result.is_ok() {
         drain_data(&mut st);
+    }
+    let closed = std::mem::take(&mut st.closed_entries);
+    drop(st);
+    for (sid, member) in closed {
+        sock.on_entry_close(sid, member);
     }
     result
 }
@@ -1825,6 +2001,11 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             pending_hdr: None,
             dec: hpack::Decoder::new(),
             streams: HashMap::new(),
+            pending_opens: VecDeque::new(),
+            peer_max_streams: u32::MAX,
+            open_streams: 0,
+            last_opened_sid: 0,
+            closed_entries: Vec::new(),
             recv_conn: h2::receive::Window::new(h2::receive::CONNECTION_WINDOW),
             wire_emitted: 0,
             wire_confirmed: 0,
@@ -1838,6 +2019,19 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             last_ping_sent: None,
             goaway: false,
             dead: None,
+        }
+    }
+
+    impl H2St {
+        fn open_test_stream(&mut self, sid: u32, member: u32, send_win: i64) {
+            let mut stream = H2Stream::new(member, send_win);
+            stream.opened = true;
+            let previous = self.streams.insert(sid, stream);
+            if previous.is_none_or(|stream| !stream.opened) {
+                self.open_streams += 1;
+            }
+            self.last_opened_sid = self.last_opened_sid.max(sid);
+            self.next_sid = self.next_sid.max(sid + 2);
         }
     }
 
@@ -2017,7 +2211,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     fn drain_data_caps_at_conn_window_then_resumes() {
         let mut st = h2st();
         st.remote_conn_win = 5;
-        st.streams.insert(1, H2Stream::new(0, 1_000));
+        st.open_test_stream(1, 0, 1_000);
         st.data_q.push_back(DataJob {
             sid: 1,
             buf: b"0123456789".to_vec(),
@@ -2046,7 +2240,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     #[test]
     fn drain_data_zero_len_emits_end_stream_marker() {
         let mut st = h2st();
-        st.streams.insert(1, H2Stream::new(0, 1_000));
+        st.open_test_stream(1, 0, 1_000);
         st.data_q.push_back(DataJob {
             sid: 1,
             buf: Vec::new(),
@@ -2066,7 +2260,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     #[test]
     fn drain_data_stalls_on_zero_stream_window() {
         let mut st = h2st();
-        st.streams.insert(1, H2Stream::new(0, 0));
+        st.open_test_stream(1, 0, 0);
         st.data_q.push_back(DataJob {
             sid: 1,
             buf: b"x".to_vec(),
@@ -2110,7 +2304,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let s = sock(&sess);
         {
             let mut st = s.st.lock().unwrap();
-            st.streams.insert(3, H2Stream::new(0, 65_535));
+            st.open_test_stream(3, 0, 65_535);
         }
         let mut p = Vec::new();
         p.extend_from_slice(&4u16.to_be_bytes());
@@ -2148,7 +2342,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         {
             let mut st = s.st.lock().unwrap();
             st.remote_conn_win = 0;
-            st.streams.insert(1, H2Stream::new(0, 0));
+            st.open_test_stream(1, 0, 0);
             st.data_q.push_back(DataJob {
                 sid: 1,
                 buf: b"q".to_vec(),
@@ -2176,14 +2370,8 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let s = sock(&sess);
         let m = member(&sess, 7);
         sess.st.lock().unwrap().map.insert(7, Member::H2(m.clone()));
-        s.st.lock()
-            .unwrap()
-            .streams
-            .insert(1, H2Stream::new(7, 65_535));
-        s.st.lock()
-            .unwrap()
-            .streams
-            .insert(3, H2Stream::new(7, 65_535));
+        s.st.lock().unwrap().open_test_stream(1, 7, 65_535);
+        s.st.lock().unwrap().open_test_stream(3, 7, 65_535);
         s.entries.lock().unwrap().insert(
             7,
             Entry {
@@ -2217,7 +2405,8 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             .insert(7, Member::H2(Arc::clone(&member)));
         {
             let mut state = socket.st.lock().unwrap();
-            state.streams.insert(1, H2Stream::new(7, 65_535));
+            state.open_test_stream(1, 7, 65_535);
+            state.streams.get_mut(&1).unwrap().local_end = true;
             state.next_sid = 3;
         }
         socket.entries.lock().unwrap().insert(
@@ -2361,6 +2550,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         {
             let mut state = socket.st.lock().unwrap();
             state.streams.get_mut(&1).unwrap().send_win = 0;
+            state.streams.get_mut(&1).unwrap().local_end = false;
             state.data_q.push_back(DataJob {
                 sid: 1,
                 buf: b"ab".to_vec(),
@@ -2406,11 +2596,300 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     }
 
     #[test]
+    fn request_slots_wait_for_peer_concurrency_credit() {
+        let sess = XhttpSession::connect(&srv()).unwrap();
+        let socket = sock(&sess);
+        handle_frame(&socket, h2::SETTINGS, 0, 0, &[0, 3, 0, 0, 0, 1]).unwrap();
+        let first = {
+            let mut state = socket.st.lock().unwrap();
+            state.out.clear();
+            assert_eq!(submit_headers(&mut state, 1, &[], true), Some(1));
+            assert_eq!(submit_headers(&mut state, 2, &[], true), Some(3));
+            let out = frames(&state.out);
+            state.out.clear();
+            out
+        };
+        assert_eq!(
+            first.iter().map(|f| (f.0, f.2)).collect::<Vec<_>>(),
+            [(h2::HEADERS, 1)]
+        );
+        socket.on_stream_close(1);
+        let next = frames(&socket.st.lock().unwrap().out);
+        assert_eq!(
+            next.iter().map(|f| (f.0, f.2)).collect::<Vec<_>>(),
+            [(h2::HEADERS, 3)]
+        );
+    }
+
+    #[test]
+    fn request_slots_zero_and_reduced_limits_do_not_abort_open_streams() {
+        let sess = XhttpSession::connect(&srv()).unwrap();
+        let socket = sock(&sess);
+        handle_frame(&socket, h2::SETTINGS, 0, 0, &[0, 3, 0, 0, 0, 0]).unwrap();
+        let before = {
+            let mut state = socket.st.lock().unwrap();
+            state.out.clear();
+            submit_headers(&mut state, 1, &[], true).unwrap();
+            submit_headers(&mut state, 2, &[], true).unwrap();
+            state.out.clone()
+        };
+        assert!(before.is_empty());
+        handle_frame(&socket, h2::SETTINGS, 0, 0, &[0, 3, 0, 0, 0, 1]).unwrap();
+        let output = frames(&socket.st.lock().unwrap().out);
+        assert_eq!(
+            output
+                .iter()
+                .filter(|f| f.0 == h2::HEADERS)
+                .map(|f| f.2)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        handle_frame(&socket, h2::SETTINGS, 0, 0, &[0, 3, 0, 0, 0, 0]).unwrap();
+        socket.st.lock().unwrap().out.clear();
+        socket.on_stream_close(1);
+        assert!(socket.st.lock().unwrap().out.is_empty());
+        handle_frame(&socket, h2::SETTINGS, 0, 0, &[0, 3, 0, 0, 0, 2]).unwrap();
+        let output = frames(&socket.st.lock().unwrap().out);
+        assert!(output.iter().any(|f| f.0 == h2::HEADERS && f.2 == 3));
+    }
+
+    #[test]
+    fn request_slots_pending_headers_cannot_block_an_existing_upload() {
+        let sess = XhttpSession::connect(&srv()).unwrap();
+        let socket = sock(&sess);
+        handle_frame(&socket, h2::SETTINGS, 0, 0, &[0, 3, 0, 0, 0, 1]).unwrap();
+        let output = {
+            let mut state = socket.st.lock().unwrap();
+            submit_headers(&mut state, 1, &[], false).unwrap();
+            submit_headers(&mut state, 2, &[], false).unwrap();
+            state.out.clear();
+            state.data_q.push_back(DataJob {
+                sid: 3,
+                buf: b"waiting".to_vec(),
+                off: 0,
+                end_stream: true,
+            });
+            state.data_q.push_back(DataJob {
+                sid: 1,
+                buf: b"active".to_vec(),
+                off: 0,
+                end_stream: true,
+            });
+            drain_data(&mut state);
+            let output = frames(&state.out);
+            state.out.clear();
+            output
+        };
+        assert_eq!(
+            output,
+            [(h2::DATA, h2::FLAG_END_STREAM, 1, b"active".to_vec())]
+        );
+        handle_frame(
+            &socket,
+            h2::HEADERS,
+            h2::FLAG_END_HEADERS | h2::FLAG_END_STREAM,
+            1,
+            &[0x88],
+        )
+        .unwrap();
+        let output = frames(&socket.st.lock().unwrap().out);
+        assert_eq!(
+            output.iter().map(|f| (f.0, f.2)).collect::<Vec<_>>(),
+            [(h2::HEADERS, 3), (h2::DATA, 3)]
+        );
+    }
+
+    #[test]
+    fn request_slots_remote_end_keeps_an_unfinished_upload_counted() {
+        let sess = XhttpSession::connect(&srv()).unwrap();
+        let socket = sock(&sess);
+        handle_frame(&socket, h2::SETTINGS, 0, 0, &[0, 3, 0, 0, 0, 1]).unwrap();
+        {
+            let mut state = socket.st.lock().unwrap();
+            submit_headers(&mut state, 1, &[], false).unwrap();
+            submit_headers(&mut state, 2, &[], true).unwrap();
+            state.out.clear();
+        }
+        handle_frame(
+            &socket,
+            h2::HEADERS,
+            h2::FLAG_END_HEADERS | h2::FLAG_END_STREAM,
+            1,
+            &[0x88],
+        )
+        .unwrap();
+        let still_open = socket.st.lock().unwrap().streams.contains_key(&1);
+        assert!(
+            still_open,
+            "a half-closed remote stream still occupies a peer slot"
+        );
+        assert!(socket.st.lock().unwrap().out.is_empty());
+        let output = {
+            let mut state = socket.st.lock().unwrap();
+            state.data_q.push_back(DataJob {
+                sid: 1,
+                buf: Vec::new(),
+                off: 0,
+                end_stream: true,
+            });
+            drain_data(&mut state);
+            frames(&state.out)
+        };
+        assert_eq!(
+            output.iter().map(|f| (f.0, f.2)).collect::<Vec<_>>(),
+            [(h2::DATA, 1), (h2::HEADERS, 3)]
+        );
+    }
+
+    #[test]
+    fn request_slots_closed_stream_work_cannot_stall_other_streams() {
+        let (socket, _member) = receive_fixture();
+        {
+            let mut state = socket.st.lock().unwrap();
+            state.open_test_stream(3, 9, 65_535);
+            state.next_sid = 5;
+            state.data_q.push_back(DataJob {
+                sid: 1,
+                buf: b"closed".to_vec(),
+                off: 0,
+                end_stream: false,
+            });
+            state.data_q.push_back(DataJob {
+                sid: 3,
+                buf: b"healthy".to_vec(),
+                off: 0,
+                end_stream: false,
+            });
+        }
+        socket.on_stream_close(1);
+        let output = {
+            let mut state = socket.st.lock().unwrap();
+            drain_data(&mut state);
+            frames(&state.out)
+        };
+        assert_eq!(output, [(h2::DATA, 0, 3, b"healthy".to_vec())]);
+    }
+
+    #[test]
+    fn request_slots_unopened_ids_cannot_receive_data_or_credit() {
+        let sess = XhttpSession::connect(&srv()).unwrap();
+        let socket = sock(&sess);
+        handle_frame(&socket, h2::SETTINGS, 0, 0, &[0, 3, 0, 0, 0, 0]).unwrap();
+        submit_headers(&mut socket.st.lock().unwrap(), 1, &[], false).unwrap();
+        assert!(handle_frame(&socket, h2::WINDOW_UPDATE, 0, 1, &1u32.to_be_bytes()).is_err());
+        assert!(handle_frame(&socket, h2::DATA, 0, 1, b"idle").is_err());
+    }
+
+    #[test]
+    fn request_slots_stream_id_exhaustion_does_not_reuse_wire_ids() {
+        let mut state = h2st();
+        state.next_sid = 0x7fff_ffff;
+        assert_eq!(submit_headers(&mut state, 1, &[], true), Some(0x7fff_ffff));
+        assert_eq!(submit_headers(&mut state, 2, &[], true), None);
+        assert_eq!(
+            frames(&state.out).iter().map(|f| f.2).collect::<Vec<_>>(),
+            [0x7fff_ffff]
+        );
+    }
+
+    #[test]
+    fn request_slots_goaway_rejects_queued_requests_without_hanging() {
+        let (socket, member) = receive_fixture();
+        handle_frame(&socket, h2::SETTINGS, 0, 0, &[0, 3, 0, 0, 0, 1]).unwrap();
+        socket.submit_packet(7, b"queued".to_vec());
+        handle_frame(&socket, h2::GOAWAY, 0, 0, &[0, 0, 0, 1, 0, 0, 0, 0]).unwrap();
+        assert!(member.write_data(b"after GOAWAY").is_err());
+        let state = socket.st.lock().unwrap();
+        assert!(state.streams.contains_key(&1));
+        assert!(!state.streams.contains_key(&3));
+        assert!(state.pending_opens.is_empty());
+        assert!(state.data_q.is_empty());
+    }
+
+    #[test]
+    fn request_slots_reset_is_visible_to_the_writer_and_releases_work() {
+        let (socket, member) = receive_fixture();
+        {
+            let mut state = socket.st.lock().unwrap();
+            state.streams.get_mut(&1).unwrap().local_end = false;
+            state.data_q.push_back(DataJob {
+                sid: 1,
+                buf: b"unconfirmed".to_vec(),
+                off: 0,
+                end_stream: true,
+            });
+        }
+        handle_frame(&socket, h2::RST_STREAM, 0, 1, &7u32.to_be_bytes()).unwrap();
+        assert!(member.write_data(b"after reset").is_err());
+        assert!(member.st.lock().unwrap().err.is_some());
+        let state = socket.st.lock().unwrap();
+        assert!(state.streams.is_empty());
+        assert!(state.data_q.is_empty());
+    }
+
+    #[test]
+    fn request_slots_local_cancel_never_sends_a_reset_for_an_idle_id() {
+        let (socket, _member) = receive_fixture();
+        handle_frame(&socket, h2::SETTINGS, 0, 0, &[0, 3, 0, 0, 0, 1]).unwrap();
+        {
+            let mut state = socket.st.lock().unwrap();
+            state.out.clear();
+            assert_eq!(submit_headers(&mut state, 2, &[], false), Some(3));
+        }
+        socket.reset_download_stream(3);
+        let state = socket.st.lock().unwrap();
+        assert!(state.out.is_empty());
+        assert!(!state.streams.contains_key(&3));
+        assert!(state.pending_opens.is_empty());
+        assert_eq!(state.open_streams, 1);
+    }
+
+    #[test]
+    fn request_slots_ready_sibling_keeps_its_payload_fifo() {
+        let (socket, _member) = receive_fixture();
+        let first = {
+            let mut state = socket.st.lock().unwrap();
+            state.streams.get_mut(&1).unwrap().local_end = false;
+            state.streams.get_mut(&1).unwrap().send_win = 0;
+            state.open_test_stream(3, 9, 65_535);
+            for (sid, body) in [
+                (1, b"held".as_slice()),
+                (3, b"ab".as_slice()),
+                (3, b"cd".as_slice()),
+            ] {
+                state.data_q.push_back(DataJob {
+                    sid,
+                    buf: body.to_vec(),
+                    off: 0,
+                    end_stream: false,
+                });
+            }
+            drain_data(&mut state);
+            let output = frames(&state.out);
+            state.out.clear();
+            output
+        };
+        assert_eq!(
+            first,
+            [
+                (h2::DATA, 0, 3, b"ab".to_vec()),
+                (h2::DATA, 0, 3, b"cd".to_vec())
+            ]
+        );
+        handle_frame(&socket, h2::WINDOW_UPDATE, 0, 1, &4u32.to_be_bytes()).unwrap();
+        assert_eq!(
+            frames(&socket.st.lock().unwrap().out),
+            [(h2::DATA, 0, 1, b"held".to_vec())]
+        );
+    }
+
+    #[test]
     fn download_eof_h2_does_not_wait_for_upload_cleanup() {
         let (socket, member) = receive_fixture();
         {
             let mut state = socket.st.lock().unwrap();
-            state.streams.insert(3, H2Stream::new(7, 65_535));
+            state.remote_conn_win = 0; // keep the owned upload backpressured
+            state.open_test_stream(3, 7, 65_535);
             state.next_sid = 5;
             state.data_q.push_back(DataJob {
                 sid: 3,
@@ -2458,12 +2937,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         download.entries = Arc::clone(&upload.entries);
         let download = Arc::new(download);
         *upload.download_sock.lock().unwrap() = Some(Arc::clone(&download));
-        download
-            .st
-            .lock()
-            .unwrap()
-            .streams
-            .insert(1, H2Stream::new(7, 65_535));
+        download.st.lock().unwrap().open_test_stream(1, 7, 65_535);
         upload.on_stream_close(1);
         let flags = {
             let entries = upload.entries.lock().unwrap();
@@ -2483,14 +2957,8 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let sess = XhttpSession::connect(&srv()).unwrap();
         let s = sock(&sess);
         let m = member(&sess, 7);
-        s.st.lock()
-            .unwrap()
-            .streams
-            .insert(1, H2Stream::new(7, 65_535));
-        s.st.lock()
-            .unwrap()
-            .streams
-            .insert(3, H2Stream::new(7, 65_535));
+        s.st.lock().unwrap().open_test_stream(1, 7, 65_535);
+        s.st.lock().unwrap().open_test_stream(3, 7, 65_535);
         s.entries.lock().unwrap().insert(
             7,
             Entry {
@@ -2527,6 +2995,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let sess = XhttpSession::connect(&srv()).unwrap();
         let s = sock(&sess);
         s.st.lock().unwrap().next_sid = 3; // stream 1 has already closed
+        s.st.lock().unwrap().last_opened_sid = 1;
         handle_frame(&s, h2::DATA, h2::FLAG_END_STREAM, 1, &[]).unwrap();
         let st = s.st.lock().unwrap();
         assert!(st.out.is_empty(), "zero increment is PROTOCOL_ERROR");
@@ -2536,6 +3005,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     fn stray_continuation_and_mid_block_headers_are_protocol_errors() {
         let sess = XhttpSession::connect(&srv()).unwrap();
         let s = sock(&sess);
+        s.st.lock().unwrap().open_test_stream(1, 7, 65_535);
         // CONTINUATION with no open block.
         assert!(handle_frame(&s, h2::CONTINUATION, h2::FLAG_END_HEADERS, 1, &[0x88]).is_err());
         // HEADERS while a block is pending.
@@ -2543,6 +3013,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         assert!(handle_frame(&s, h2::HEADERS, 0, 3, &[0x88]).is_err());
         // CONTINUATION on a different sid than the pending block.
         let s2 = sock(&sess);
+        s2.st.lock().unwrap().open_test_stream(1, 7, 65_535);
         handle_frame(&s2, h2::HEADERS, 0, 1, &[0x88]).unwrap();
         assert!(handle_frame(&s2, h2::CONTINUATION, h2::FLAG_END_HEADERS, 3, &[0x88]).is_err());
     }
@@ -2552,10 +3023,8 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let sess = XhttpSession::connect(&srv()).unwrap();
         let s = sock(&sess);
         let m = member(&sess, 7);
-        s.st.lock()
-            .unwrap()
-            .streams
-            .insert(3, H2Stream::new(7, 65_535));
+        s.st.lock().unwrap().open_test_stream(3, 7, 65_535);
+        s.st.lock().unwrap().streams.get_mut(&3).unwrap().local_end = true;
         s.entries.lock().unwrap().insert(
             7,
             Entry {
