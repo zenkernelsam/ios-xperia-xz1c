@@ -470,6 +470,12 @@ struct WriteWait {
     signaled: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteCondition {
+    Capacity(usize),
+    Flushed(u64),
+}
+
 impl WriteWait {
     fn update(&mut self, ready: bool) -> bool {
         let Some(wake) = self.wake.upgrade() else {
@@ -509,7 +515,7 @@ struct Slot {
     submitted: u64,
     completed: u64,
     write_failed: bool,
-    blocking_writers: usize,
+    blocking_writers: Vec<WriteCondition>,
     write_waits: Vec<WriteWait>,
     /// This stream's send window (peer's SETTINGS + WINDOW_UPDATEs).
     send_win: i64,
@@ -636,7 +642,13 @@ fn notify_writers(st: &mut St) {
                     || wait.flush.is_some_and(|seq| slot.completed >= seq),
             )
         });
-        if slot.blocking_writers != 0 {
+        if slot.blocking_writers.iter().any(|wait| {
+            terminal
+                || match wait {
+                    WriteCondition::Capacity(need) => capacity >= *need,
+                    WriteCondition::Flushed(sequence) => slot.completed >= *sequence,
+                }
+        }) {
             slot.writable.notify_all();
         }
     }
@@ -1519,7 +1531,7 @@ impl H2MuxSession {
                 submitted: 0,
                 completed: 0,
                 write_failed: false,
-                blocking_writers: 0,
+                blocking_writers: Vec::new(),
                 write_waits: Vec::new(),
                 send_win: 65_535,
                 end_sent: false,
@@ -1554,7 +1566,10 @@ impl H2MuxSession {
     /// at enqueue; gRPC re-chunked at emit). Member writes retain their own
     /// order while ready stream providers are scheduled independently.
     fn member_write(&self, shared: &StreamShared, buf: &[u8]) -> io::Result<usize> {
-        let n = shared.wait_write(|st| member_write_locked(st, shared.conn, buf))?;
+        let n = shared.wait_write(
+            Some(WriteCondition::Capacity(buf.len().min(SEND_CHUNK))),
+            |st| member_write_locked(st, shared.conn, buf),
+        )?;
         let _ = self.core.kick_wr.send(&[0]);
         Ok(n)
     }
@@ -1718,7 +1733,11 @@ struct StreamShared {
 }
 
 impl StreamShared {
-    fn wait_write<T>(&self, mut operation: impl FnMut(&mut St) -> io::Result<T>) -> io::Result<T> {
+    fn wait_write<T>(
+        &self,
+        mut condition: Option<WriteCondition>,
+        mut operation: impl FnMut(&mut St) -> io::Result<T>,
+    ) -> io::Result<T> {
         let mut st = self.sess.core.st.lock().unwrap();
         loop {
             match operation(&mut st) {
@@ -1727,16 +1746,28 @@ impl StreamShared {
                 }
                 result => return result,
             }
-            if let Some(slot) = st.slots.get_mut(&self.conn) {
-                slot.blocking_writers += 1;
-            }
+            let Some(slot) = st.slots.get_mut(&self.conn) else {
+                return Err(broken("h2 stream ended"));
+            };
+            // A flush captures its first submission barrier. A later write on
+            // another facade must neither extend that wait nor steal its wake.
+            let registered = *condition.get_or_insert(WriteCondition::Flushed(slot.submitted));
+            slot.blocking_writers.push(registered);
             #[cfg(test)]
             if let Some(probe) = &self.wait_probe {
                 let _ = probe.send((self.conn, true));
             }
             st = self.writable.wait(st).unwrap();
             if let Some(slot) = st.slots.get_mut(&self.conn) {
-                slot.blocking_writers -= 1;
+                // These are a multiset of predicates; equal predicates need
+                // no per-wait allocation or extra identity/lock.
+                if let Some(index) = slot
+                    .blocking_writers
+                    .iter()
+                    .position(|&wait| wait == registered)
+                {
+                    slot.blocking_writers.swap_remove(index);
+                }
             }
             #[cfg(test)]
             if let Some(probe) = &self.wait_probe {
@@ -1747,7 +1778,7 @@ impl StreamShared {
 
     fn flush(&self) -> io::Result<()> {
         let mut target = None;
-        self.wait_write(|st| {
+        self.wait_write(None, |st| {
             if let Some(reason) = &st.dead {
                 return Err(broken(reason));
             }
@@ -2215,7 +2246,7 @@ mod tests {
                 submitted: 0,
                 completed: 0,
                 write_failed: false,
-                blocking_writers: 0,
+                blocking_writers: Vec::new(),
                 write_waits: Vec::new(),
                 send_win: 65_535,
                 end_sent: false,
@@ -2811,6 +2842,87 @@ mod tests {
         assert!(pending);
         assert!(driven.unwrap());
         assert_eq!(result.unwrap().unwrap(), 7);
+    }
+
+    #[test]
+    fn send_admission_control_flush_does_not_wake_a_capacity_waiter() {
+        let (mut member, core, _) = wake_test_member(false);
+        core.st.lock().unwrap().send_win_conn = 0;
+        fill_sender(&mut member);
+        let (park_tx, park_rx) = mpsc::channel();
+        Arc::get_mut(&mut member.shared).unwrap().wait_probe = Some(park_tx);
+        member.set_nonblocking(false).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            let _ = done_tx.send(member.write(b"x"));
+        });
+        let parked = park_rx.recv_timeout(crate::testscale::dur_secs(1));
+        emit(
+            &mut core.st.lock().unwrap(),
+            h2::PING,
+            h2::FLAG_ACK,
+            0,
+            &[0; 8],
+        );
+        let (mut carrier, _) = crate::io_util::buffered_probe::carrier();
+        let mut writer = PumpWriter::default();
+        let control = writer.drive(&mut *carrier, &core);
+        let extra_wake = park_rx.recv_timeout(crate::testscale::dur_ms(50));
+        let still_waiting = done_rx.try_recv().is_err();
+        grant_send_credit(&core);
+        let data = writer.drive(&mut *carrier, &core);
+        let done = done_rx.recv_timeout(crate::testscale::dur_secs(1));
+        die(
+            &core,
+            &mut core.st.lock().unwrap(),
+            "fixture cleanup",
+            false,
+        );
+        thread.join().unwrap();
+        assert_eq!(parked.unwrap(), (1, true));
+        assert!(control.unwrap() && data.unwrap());
+        assert!(still_waiting);
+        assert_eq!(done.unwrap().unwrap(), 1);
+        assert!(
+            matches!(extra_wake, Err(mpsc::RecvTimeoutError::Timeout)),
+            "control-only completion woke a writer without freeing quota: {extra_wake:?}"
+        );
+    }
+
+    #[test]
+    fn send_admission_flush_keeps_its_barrier_when_a_duplicate_writes_later() {
+        let (mut member, core, _) = wake_test_member(false);
+        member.write_all(b"first").unwrap();
+        let first_end = core.st.lock().unwrap().egress.emitted;
+        let (park_tx, park_rx) = mpsc::channel();
+        Arc::get_mut(&mut member.shared).unwrap().wait_probe = Some(park_tx);
+        member.set_nonblocking(false).unwrap();
+        let mut flusher = member.dup().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            let _ = done_tx.send(flusher.flush());
+        });
+        let parked = park_rx.recv_timeout(crate::testscale::dur_secs(1));
+        member.write_all(b"later").unwrap();
+        let (mut carrier, probe) = crate::io_util::buffered_probe::carrier();
+        probe.lock().unwrap().allowance = first_end as usize;
+        let driven = PumpWriter::default().drive(&mut *carrier, &core);
+        let result = done_rx.recv_timeout(crate::testscale::dur_secs(1));
+        let later_pending = member.wants_write();
+        die(
+            &core,
+            &mut core.st.lock().unwrap(),
+            "fixture cleanup",
+            false,
+        );
+        thread.join().unwrap();
+        assert_eq!(parked.unwrap(), (1, true));
+        assert!(driven.unwrap());
+        result.unwrap().unwrap();
+        assert!(
+            later_pending,
+            "the later write was deliberately not flushed"
+        );
     }
 
     #[test]

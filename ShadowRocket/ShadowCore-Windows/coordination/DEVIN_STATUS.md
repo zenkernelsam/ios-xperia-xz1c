@@ -2,6 +2,14 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H2 writer wait predicates pass607 checks; production comparison NEXT
+
+- 294b475d productionSHAf9fcec54,12,015,616B,254s/build0/import0;22 configs/88 cells/264 timed+88 warmups/64 idle connections pass identity,bytes/SHA/EOF/cleanup/resource verification (`h2-admission-production-integrity-v2.json`). Current same-source zero-window64MiB recovery passes;private growth217,088B/peak3,989,504B.
+- Six baseline ratios1.204,1.138,0.913,1.134,0.990,1.151. VMess/H2 U/c1 reverse0.955,P-core-only0.962;A/A0.999 with broad per-sample spread. Keep all windows/module identities;baseline is Windows b1906afa,not original PacketTunnel runtime.
+- Native state-machine regression:control-only flush wakes capacity waiter without releasing quota. Reda7551b75 passes71/fails1 (focus7). Currenteefecba4 records exact blocking capacity/flush predicates under the same existing mutex;flush snapshot remains valid across later duplicate writes.607 targeted checks/27 runs pass (v10),source stable;no extra mutex/thread.
+- All owned jobs are terminal now. NEXT build release-h2-admission-predicate-v1,compare VMess/H2 U/c1 against nodelay-v2 and write-foundation,then identified memory recovery/final22-config screen. Do not restart the broad document audit or change memory limits to hide overhead.
+- Read docs/H2_SEND_ADMISSION_2026-10-14.md and the current integrity/assessment records. Goal WORKING;all-mode/long-run/loss/256-flow/PacketTunnel-runtime parity and earlier short-transfer/UDP anomalies remain unverified.
+
 ### H2 TCP_NODELAY and UDP descriptor discrimination pass605 checks; production NEXT
 
 - Same-binary controls:VLESS/gRPC U/c1 ratio1.546;VMess/H2 U/c8 0.989;VLESS/gRPC D/c8 0.989. Actual socket false/true states and matched monitor modules are recorded (`h2-nodelay-assessment-v2.json`). No universal speedup claimed.
