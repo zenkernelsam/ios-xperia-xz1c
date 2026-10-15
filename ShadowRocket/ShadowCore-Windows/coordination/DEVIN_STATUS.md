@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H3 QPACK ordering, errors and blocked RESET released — 270df2c0
+
+- Current source `270df2c067ff12508180693e0e1a1450176a6f58abfcad0fff55224a2a6f7fa3`; `h3-qpack-v4-xhttp3.json`: 70 H3 passes. Thirteen QPACK checks pass, including malformed sections, dynamic/static ACKs, 100 blocked streams, bounded feedback, frozen insert-count wrap, reference bounds, partial encoder progress and cancellation. The preceding 9644ca5e source also passed 167 selected checks; these are not all relabeled as current-source results.
+- Release `h3-qpack-v1`: build/import 0 / 291.28 s, 12,139,520 B, SHA `4512953357603bda873309426eccf45674a49993162f61a4e672201b5c7636f6`, no libunwind DLL. Six independent raw quic-go QPACK scenarios pass; 64 MiB receive/send recovery grows 569,344 / 294,912 B; six Xray c8 mode/direction cells pass. `h3-qpack-release-v1-assessment.json` preserves identities, wire ACK/cancellation/error codes and samples. No new throughput/CPU improvement claim.
+- Preserved failures: old release leaks PONG before QPACK HEADERS resolve; original seven regression tests fail. Intermediate debug blocks correctly but fails RESET cancellation; fixed with a non-consuming Quinn received_reset check. All owned builds/tests/probes are now terminal. Report `docs/H3_QPACK_STATE_2026-10-16.md`.
+- NEXT incremental HEADERS parsing and native literal-size bounds: native read_request checks encoded name 256 plain / 160 Huffman, value 65536 plain / 40960 Huffman. Native default aggregate field-section setting is 2^62-1, so do not invent a small native aggregate limit. Full header/message semantics, control/critical-stream rules, retirement/long-run/loss/reordering/256-flow, prior timeouts/slow sample and original runtime parity remain open. Goal WORKING.
+
 ### H3 request frame release checks pass; header/QPACK state next — 194e1fd9
 
 - Release `h3-frame-v1`: build/import 0 / 281.55 s, 12,133,888 B, SHA `97d3498f76aef2ebf1cb986cb6b7a2ac8e3779d81b5e2459914fb8b705e5749b`, no libunwind DLL. Source `194e1fd9ff246e2134182f298a8f9463971f6e1c0fb3c6c5f95a86bdb8241ca8`, 57 H3 checks pass.

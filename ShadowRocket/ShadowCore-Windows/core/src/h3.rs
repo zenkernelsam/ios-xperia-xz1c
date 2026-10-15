@@ -363,6 +363,15 @@ pub mod qpack {
         max_cap: usize,
     }
 
+    /// Resolve the wrapping insert count when the field section arrives,
+    /// once. Retrying against a later table must not reinterpret its base.
+    #[derive(Clone, Copy)]
+    pub struct FieldPrefix {
+        pub required_insert_count: u64,
+        base: u64,
+        offset: usize,
+    }
+
     impl Default for Decoder {
         fn default() -> Self {
             Self::new()
@@ -399,12 +408,29 @@ pub mod qpack {
             }
         }
 
-        fn insert(&mut self, name: String, value: String) {
+        fn insert(&mut self, name: String, value: String) -> io::Result<()> {
             let sz = Self::entry_size(&name, &value);
+            if sz > self.dyn_cap {
+                return Err(invalid_data("qpack: entry exceeds dynamic table capacity"));
+            }
             self.dyn_table.push_front((name, value));
             self.dyn_size += sz;
             self.insert_count += 1;
             self.evict();
+            Ok(())
+        }
+
+        pub fn insert_count(&self) -> u64 {
+            self.insert_count
+        }
+
+        fn field_get(&self, abs: u64, required: u64) -> io::Result<&(String, String)> {
+            if abs >= required {
+                return Err(invalid_data(
+                    "qpack: reference exceeds required insert count",
+                ));
+            }
+            self.dyn_get(abs)
         }
 
         /// Dynamic-table lookup by absolute index.
@@ -446,7 +472,7 @@ pub mod qpack {
                     let Some(value) = get_str(buf, &mut off, 0x7f)? else {
                         return Ok(start);
                     };
-                    self.insert(name, String::from_utf8_lossy(&value).into_owned());
+                    self.insert(name, String::from_utf8_lossy(&value).into_owned())?;
                 } else if b & 0x40 != 0 {
                     // Insert with Literal Name: `01 H namelen(5+) name H vlen(7+) val`.
                     let Some(name) = get_str(buf, &mut off, 0x1f)? else {
@@ -458,13 +484,13 @@ pub mod qpack {
                     self.insert(
                         String::from_utf8_lossy(&name).into_owned(),
                         String::from_utf8_lossy(&value).into_owned(),
-                    );
+                    )?;
                 } else if b & 0x20 != 0 {
                     // Set Dynamic Table Capacity: `001 cap(5+)`.
                     let Some(cap) = get_int(buf, &mut off, 0x1f)? else {
                         return Ok(start);
                     };
-                    if cap as usize > self.max_cap {
+                    if cap > self.max_cap as u64 {
                         return Err(invalid_data("qpack: capacity above advertised"));
                     }
                     self.dyn_cap = cap as usize;
@@ -478,15 +504,15 @@ pub mod qpack {
                         return Err(invalid_data("qpack: bad duplicate index"));
                     }
                     let (n, v) = self.dyn_get(self.insert_count - 1 - rel)?.clone();
-                    self.insert(n, v);
+                    self.insert(n, v)?;
                 }
             }
             Ok(off)
         }
 
         /// Decode the two prefix integers of a field section: returns
-        /// `(required_insert_count, base, header_size)`. RFC 9204 §4.5.1.1.
-        fn section_prefix(&self, block: &[u8]) -> io::Result<(u64, u64, usize)> {
+        /// a stable prefix for subsequent retries. RFC 9204 §4.5.1.1.
+        pub fn field_prefix(&self, block: &[u8]) -> io::Result<FieldPrefix> {
             let mut off = 0usize;
             let enc_ic = get_int(block, &mut off, 0xff)?
                 .ok_or_else(|| invalid_data("qpack: truncated field prefix"))?;
@@ -527,7 +553,11 @@ pub mod qpack {
             } else {
                 req_ic + base_delta
             };
-            Ok((req_ic, base, off))
+            Ok(FieldPrefix {
+                required_insert_count: req_ic,
+                base,
+                offset: off,
+            })
         }
 
         /// Decode a complete field section (HEADERS frame payload),
@@ -538,18 +568,28 @@ pub mod qpack {
             &mut self,
             block: &[u8],
         ) -> io::Result<Option<Vec<(String, String)>>> {
-            let (req_ic, _, _) = self.section_prefix(block)?;
-            if req_ic > self.insert_count {
-                return Ok(None);
-            }
-            self.decode_block(block).map(Some)
+            self.decode_prefixed(block, self.field_prefix(block)?)
         }
 
         /// Decode a complete field section (HEADERS frame payload).
         pub fn decode_block(&mut self, block: &[u8]) -> io::Result<Vec<(String, String)>> {
-            let (req_ic, base, mut off) = self.section_prefix(block)?;
+            self.decode_block_opt(block)?
+                .ok_or_else(|| invalid_data("qpack: field section blocked on inserts"))
+        }
+
+        /// `prefix` belongs to these same bytes, parsed on first receipt.
+        pub fn decode_prefixed(
+            &self,
+            block: &[u8],
+            prefix: FieldPrefix,
+        ) -> io::Result<Option<Vec<(String, String)>>> {
+            let FieldPrefix {
+                required_insert_count: req_ic,
+                base,
+                offset: mut off,
+            } = prefix;
             if req_ic > self.insert_count {
-                return Err(invalid_data("qpack: field section blocked on inserts"));
+                return Ok(None);
             }
             let mut out = Vec::new();
             while off < block.len() {
@@ -568,7 +608,7 @@ pub mod qpack {
                         if idx >= base {
                             return Err(invalid_data("qpack: bad dynamic index"));
                         }
-                        self.dyn_get(base - 1 - idx)?.clone()
+                        self.field_get(base - 1 - idx, req_ic)?.clone()
                     };
                     out.push((n, v));
                 } else if b & 0xc0 == 0x40 {
@@ -585,7 +625,7 @@ pub mod qpack {
                         if idx >= base {
                             return Err(invalid_data("qpack: bad dynamic name index"));
                         }
-                        self.dyn_get(base - 1 - idx)?.0.clone()
+                        self.field_get(base - 1 - idx, req_ic)?.0.clone()
                     };
                     let value = get_str(block, &mut off, 0x7f)?
                         .ok_or_else(|| invalid_data("qpack: truncated value"))?;
@@ -594,7 +634,7 @@ pub mod qpack {
                     // Indexed field line, post-base: `0001 idx(4+)`.
                     let idx = get_int(block, &mut off, 0x0f)?
                         .ok_or_else(|| invalid_data("qpack: truncated index"))?;
-                    let (n, v) = self.dyn_get(base + idx)?.clone();
+                    let (n, v) = self.field_get(base + idx, req_ic)?.clone();
                     out.push((n, v));
                 } else if b & 0x20 != 0 {
                     // Literal with literal name: `001 N H namelen(3+)`.
@@ -610,13 +650,13 @@ pub mod qpack {
                     // Literal with post-base name reference: `0000 N idx(3+)`.
                     let idx = get_int(block, &mut off, 0x07)?
                         .ok_or_else(|| invalid_data("qpack: truncated index"))?;
-                    let name = self.dyn_get(base + idx)?.0.clone();
+                    let name = self.field_get(base + idx, req_ic)?.0.clone();
                     let value = get_str(block, &mut off, 0x7f)?
                         .ok_or_else(|| invalid_data("qpack: truncated value"))?;
                     out.push((name, String::from_utf8_lossy(&value).into_owned()));
                 }
             }
-            Ok(out)
+            Ok(Some(out))
         }
     }
 }

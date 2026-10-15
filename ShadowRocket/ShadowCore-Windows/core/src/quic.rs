@@ -981,6 +981,19 @@ impl Quic {
         Ok(())
     }
 
+    /// Observe RESET without consuming queued payload or granting DATA credit.
+    /// Protocol readers paused on application quota or QPACK must still be
+    /// able to abandon a reset stream and release their retained state.
+    pub fn stream_received_reset(&mut self, id: StreamId) -> Option<u64> {
+        if self.closed_recv.contains(&id) {
+            return None;
+        }
+        let code = self.conn.recv_stream(id).received_reset().ok().flatten()?;
+        self.closed_recv.insert(id);
+        self.flush_tx();
+        Some(code.into_inner())
+    }
+
     /// Ordered read of whatever a stream has buffered. `Ok(0)` = clean FIN
     /// (all buffered bytes consumed); `WouldBlock` = data may still come.
     pub fn stream_read(&mut self, id: StreamId, out: &mut [u8]) -> io::Result<usize> {
