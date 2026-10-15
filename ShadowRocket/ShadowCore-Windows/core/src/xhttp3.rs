@@ -557,7 +557,7 @@ impl Xhttp3Socket {
         }
     }
 
-    fn kick(&self) {
+    pub(crate) fn kick(&self) {
         if let Some(w) = self.kick_wr.lock().unwrap().as_ref() {
             let _ = w.send(&[0]);
         }
@@ -1947,7 +1947,7 @@ fn h3_pump(mut q: Quic, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp3Socket>) {
     maybe_handshake_queue(&sock);
     let mut tmp = [0u8; 64];
     loop {
-        if sock.closed.load(Ordering::SeqCst) {
+        if sock.closed.load(Ordering::SeqCst) || sock.sess.expire_idle() {
             return;
         }
         apply_ops(&sock, &mut q);
@@ -1978,6 +1978,7 @@ fn h3_pump(mut q: Quic, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp3Socket>) {
                     .min(i32::MAX as u128) as i32
             })
             .unwrap_or(-1);
+        let timeout_ms = sock.sess.idle_poll_timeout(timeout_ms);
         {
             let quic_fd = q
                 .poll_socket()
@@ -2085,7 +2086,7 @@ pub(crate) fn open_member(sess: &Arc<XhttpSession>) -> io::Result<Box<dyn Stream
         let id = st.next_id;
         st.next_id = st.next_id.wrapping_add(1).max(1);
         st.reuse_times += 1;
-        st.idle_since = None;
+        sess.mark_active_locked(&mut st);
         let member = Arc::new(Xh3Member {
             sess: sess.clone(),
             id,
@@ -3305,6 +3306,45 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let kv = h3::parse_settings(&s);
         assert!(kv.contains(&(h3::SETTINGS_QPACK_MAX_TABLE_CAPACITY, 4096)));
         assert!(kv.contains(&(h3::SETTINGS_QPACK_BLOCKED_STREAMS, 100)));
+    }
+
+    #[test]
+    fn idle_session_h3_pump_observes_expiry_without_new_member_activity() {
+        let (port, rx, _gtx) = spawn_server(false, 200);
+        let session = live_sess(port, "packet-up");
+        let member = session.open().unwrap();
+        let deadline = Instant::now() + crate::testscale::dur_secs(10);
+        let mut opened = false;
+        while Instant::now() < deadline && !opened {
+            if let SrvMsg::Headers(_, fields) = wait_msg(&rx, Duration::from_secs(4)) {
+                opened = field(&fields, ":method") == Some("GET");
+            }
+        }
+        let socket = session
+            .st
+            .lock()
+            .unwrap()
+            .h3
+            .as_ref()
+            .unwrap()
+            .sockets
+            .front()
+            .cloned()
+            .unwrap();
+        drop(member);
+        session.st.lock().unwrap().idle_since = Some(Instant::now() - Duration::from_secs(11));
+        socket.kick();
+        let deadline = Instant::now() + crate::testscale::dur_secs(2);
+        while !socket.closed.load(Ordering::SeqCst) && Instant::now() < deadline {
+            crate::testscale::idle_pause();
+        }
+        let expired = socket.closed.load(Ordering::SeqCst) && !session.usable();
+        session.kill("H3 idle fixture cleanup");
+        assert!(opened, "download request must reach the peer before expiry");
+        assert!(
+            expired,
+            "the QUIC pump must enforce the session idle deadline"
+        );
     }
 
     #[test]

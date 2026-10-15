@@ -2,7 +2,17 @@
 
 本文件记录 XHTTP2 发送所有权修复及尚未完成的独立验证，不代表原版性能或整个协议集合已验收。
 
-当前源码指纹 `40a9f9a1a34bdba39d0606dcc93635513801a2797597cf2534f3ddfc3c6cfa42` 通过 721 项定向检查、30 次运行，所有退出码为 0、源码稳定；见 `h2-receive-validation-v16.json`。其中有 63 项 XHTTP2、25 项 XHTTP3，以及既有 8 MiB XHTTP2 回环和独立 sing-box 用例。最新发布构建 `xhttp-send-ownership-v1` 属于修正会话复用默认值之前的 ac6cfa61；当前源码仍须构建 v2。
+当前源码指纹 `b7d665780e5c74951a6506d543f6670bef394dbea44c423f91dfde1d0931e58e` 通过 725 项定向检查、30 次运行，所有退出码为 0、源码稳定；见 `h2-receive-validation-v17.json`。其中有 66 项 XHTTP2、26 项 XHTTP3，以及既有 8 MiB XHTTP2 回环和独立 sing-box 用例。最新发布构建 `xhttp-send-ownership-v2` 属于补齐真实空闲计时器之前的 40a9f9a1；当前源码仍须构建 v3。
+
+## 空闲会话自动释放
+
+旧发布版 `xhttp2-idle-release-v2` 在一次完整传输后不再发任何请求，13 秒后仍保留 H2 连接，状态为 `missing_idle_expiry`。此前只有下一次池查找才检查空闲超时，无法替代原版计时器。
+
+原版 `removeStreamId:`（`0x1000bbb8c`）在最后一条流移除后标记空闲并启动 `resumeIdleTimer`（`0x1000bc214`）；相邻常量 `0x10055f468` 是整数 10。保存的 ARM64 回调反汇编确认 `0x1000bc470` 创建错误码 8，调用 `muxSessionDidDisconnect:withError:`，最终经 manager 的 invalidate 和 XHTTP cleanup 释放资源。XHTTP 没有 AnyTLS/Snell 的跳过空闲计时器设置，且 socket→session 是强持有。证据为 `xhttp-idle-native-contract-v1.json` 和 `xhttp-idle-native-callback-v1.txt`。
+
+现将截止时间接入已有 H2/H3 泵。活跃数据路径只读一次原子标志；最后成员移除后先发布截止时间，再唤醒泵；重复关闭不刷新时间。池选择在 session mutex 内重新核对状态并取消空闲截止时间，覆盖选择与 open 之间的间隙。过期判断和关闭状态发布使用同一把锁；成员失败回调在释放 session 锁后执行。
+
+四项新回归验证截止时间、重复关闭、再次复用、仍有活跃成员及实际 QUIC 泵。调试构建 `build-debug-xhttp-idle-v1.json`（SHA `e79305020630632cafc04e7da49a3c97f5d1f67f7dccb5a75112d60b7184168b`）在独立 `xhttp2-idle-debug-v1` 中于 10.14 秒释放连接，无后续请求或池查找，数据和进程清理验证通过。H3 的真实 10 秒独立对端观察、全部强制退休路径仍待验证。
 
 ## 会话复用默认值的原版偏差
 
@@ -15,6 +25,8 @@ Windows 原先错误地套用了普通 HTTP 的上限，导致几十条成员流
 新调试构建 `build-debug-xhttp-session-reuse-v1.json`（SHA `609111cecd3e296440b31e4717d0a1b25a12318ced3194550930562e456425df`）完成 `xhttp2-session-reuse-stream-one-u-c8-debug-v1`：每组 64 MiB、八并发，一次预热和七次正式运行。每组均为一条驻留 H2 连接、零残留客户端连接，所有掩码为 `0x3fff`；对端日志全部使用同一源端口 1062。后几组调试速率降至 27.84 / 26.48 / 24.34 MiB/s，保留原样，不能因连接回收通过而声称发布性能已验收。
 
 独立保留旧版对照监听端口超时的失败：`xhttp2-ownership-release-stream-one-u-c8-pair-v1`。它发生在 before 进程，尚未证明与当前复用默认值具有同一根因。
+
+40a9f9a1 的发布构建 `release-xhttp-send-ownership-v2.json` 为 12,100,608 字节，SHA `37f0314c2f3813f33f26d87c930679ab9df41b24b7159076f5702c8252626b7c`，构建 392.42 秒、导入检查通过。连续 64 MiB/c8 发布测试也通过，始终一条驻留连接；后段仍降速，同二进制 A/A 测试两侧都有该现象，中位比 1.015，不能直接认定是新旧代码差异。此版三项内存探针通过，XHTTP2 停发增长 229,376 B，共享 H2 发送增长 335,872 B；接收端仍验证早到前缀、完整 32 MiB、SHA 和 EOF。它们均属于空闲计时修复之前的版本。
 
 ## 当前实现和证据边界
 
@@ -60,8 +72,8 @@ Windows 原先错误地套用了普通 HTTP 的上限，导致几十条成员流
 ## 接手时的事实
 
 - 所有本轮拥有的构建和实验均已终止，无任务需要恢复。
-- 下一步构建发布版 `xhttp-send-ownership-v2`，重跑失败的连续 c8 负载，补齐当前源码的发布版读写内存恢复、XHTTP 模式与吞吐、22 配置/64 空闲连接筛查。40a9f9a1 的 721 项检查及连续 64 次复用调试验证已完成；旧指纹的测量保留各自身份。
-- 满额/空闲会话退出池后的所有权与 Arc 保留需要独立验证；此次默认值修正不证明所有退休路径都无泄漏。输出水位单帧/HEADERS 余量和 H3 字节额度也仍未验收。
+- 下一步构建发布版 `xhttp-send-ownership-v3`，验证真实空闲期限，补齐当前源码的发布版读写内存恢复、XHTTP 模式与吞吐、22 配置/64 空闲连接筛查。b7d66578 的 725 项检查及真实 H2 空闲调试观察已完成；旧指纹的测量保留各自身份。
+- 满额/强制退休路径仍需独立验证，空闲期限修正不等于全部生命周期验收。输出水位单帧/HEADERS 余量、H3 字节额度、H3 真实时间空闲观察和后段吞吐波动也仍待解决或量化。
 - 独立 Xray 的 XHTTP2 packet-up 已通过 debug 上下行及八并发；HTTP/3 packet-up 已通过 debug 单连接上下行和修复后的八并发上行。debug 吞吐不作为发布性能结论。
 - H3 原先因随机发送顺序使 Xray 报 `packet queue is too large`；现已按流创建顺序交付发送缓冲，pump 尊重 65 项确认门槛，阻塞重试保留原缓冲。随后修复了先公布 opened 再重放旧数据的竞态，HTTP/2 和 HTTP/3 均适用。
 - 部分早期生产比较的 CPU 掩码不同，另有同为 0xFFF 的性能核诊断；详见 `h2-receive-observation-limits-v1.json`。默认新测量明确固定自有进程为 0x3FFF，并记录引擎采样前后及客户端掩码。

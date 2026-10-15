@@ -787,7 +787,7 @@ impl Xhttp2Socket {
         }
     }
 
-    fn kick(&self) {
+    pub(crate) fn kick(&self) {
         if let Some(w) = self.kick_wr.lock().unwrap().as_ref() {
             let _ = w.send(&[0]);
         }
@@ -2055,7 +2055,7 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp2S
     let mut tmp = [0u8; 16 * 1024];
     let mut fds = Vec::with_capacity(3);
     loop {
-        if sock.closed.load(Ordering::SeqCst) {
+        if sock.closed.load(Ordering::SeqCst) || sock.sess.expire_idle() {
             return;
         }
         sock.process_accepted();
@@ -2126,7 +2126,8 @@ fn pump(mut io: Box<dyn Stream>, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp2S
             crate::poller::socket(&kick_rd),
             crate::poller::POLLIN,
         ));
-        if let Err(error) = crate::poller::poll(&mut fds, ping_deadline_ms(&sock)) {
+        let timeout = sock.sess.idle_poll_timeout(ping_deadline_ms(&sock));
+        if let Err(error) = crate::poller::poll(&mut fds, timeout) {
             sock.tcp_disconnect(Some(error.to_string()));
             return;
         }
@@ -2379,7 +2380,7 @@ pub(crate) fn open_member(sess: &Arc<XhttpSession>) -> io::Result<Box<dyn Stream
         let id = st.next_id;
         st.next_id = st.next_id.wrapping_add(1).max(1);
         st.reuse_times += 1;
-        st.idle_since = None;
+        sess.mark_active_locked(&mut st);
         let member = Arc::new(Xh2Member {
             sess: sess.clone(),
             id,
@@ -3019,6 +3020,107 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         );
         assert_eq!(transports, 1);
         assert_eq!(members, 0);
+    }
+
+    #[test]
+    fn idle_session_expiry_closes_the_transport_without_another_pool_lookup() {
+        let (stream, socket) = send_budget_fixture();
+        let session = Arc::clone(&socket.sess);
+        session
+            .st
+            .lock()
+            .unwrap()
+            .h2
+            .as_mut()
+            .unwrap()
+            .sockets
+            .push_back(Arc::clone(&socket));
+        let (wake, signal) = crate::mux_cool::wake_pair().unwrap();
+        *socket.kick_wr.lock().unwrap() = Some(signal);
+        assert_eq!(session.idle_poll_timeout(-1), -1);
+        stream.kill().unwrap();
+        let timeout = session.idle_poll_timeout(-1);
+        assert!((9000..=10000).contains(&timeout));
+        assert_ne!(
+            crate::poller::poll_one(crate::poller::socket(&wake), crate::poller::POLLIN, 100)
+                .unwrap(),
+            0
+        );
+        let armed_at = session.st.lock().unwrap().idle_since;
+        session.close_member(u32::MAX);
+        assert_eq!(
+            session.st.lock().unwrap().idle_since,
+            armed_at,
+            "duplicate close cannot renew idle expiry"
+        );
+        session.st.lock().unwrap().idle_since = Some(Instant::now() - Duration::from_secs(11));
+        assert_eq!(session.idle_poll_timeout(30000), 0);
+        assert!(session.expire_idle());
+        assert!(socket.closed.load(Ordering::SeqCst));
+        assert!(!session.usable());
+        assert_eq!(session.stream_count(), 0);
+        assert!(session
+            .st
+            .lock()
+            .unwrap()
+            .h2
+            .as_ref()
+            .unwrap()
+            .sockets
+            .is_empty());
+    }
+
+    #[test]
+    fn idle_session_pool_claim_cancels_the_previous_deadline_before_open() {
+        let (stream, socket) = send_budget_fixture();
+        let session = Arc::clone(&socket.sess);
+        session
+            .st
+            .lock()
+            .unwrap()
+            .h2
+            .as_mut()
+            .unwrap()
+            .sockets
+            .push_back(Arc::clone(&socket));
+        stream.kill().unwrap();
+        session.st.lock().unwrap().idle_since = Some(Instant::now() - Duration::from_secs(9));
+        let mut pool = vec![Arc::clone(&session)];
+        let picked = crate::backend::vmess::mux_pick(&mut pool, Duration::from_secs(10)).unwrap();
+        assert!(Arc::ptr_eq(&picked, &session));
+        assert_eq!(session.idle_poll_timeout(-1), -1);
+        assert!(!session.expire_idle());
+        let active = picked.open().unwrap();
+        assert!(!session.expire_idle());
+        assert!(!socket.closed.load(Ordering::SeqCst));
+        drop(active);
+        session.st.lock().unwrap().idle_since = Some(Instant::now() - Duration::from_secs(11));
+        assert!(!session.claim_for_pool(Duration::from_secs(10)));
+        assert!(session.expire_idle());
+    }
+
+    #[test]
+    fn idle_session_does_not_expire_a_live_member() {
+        let (stream, socket) = send_budget_fixture();
+        let session = Arc::clone(&socket.sess);
+        session
+            .st
+            .lock()
+            .unwrap()
+            .h2
+            .as_mut()
+            .unwrap()
+            .sockets
+            .push_back(Arc::clone(&socket));
+        let sibling = send_budget_member(&socket, 8);
+        stream.kill().unwrap();
+        assert_eq!(session.stream_count(), 1);
+        assert_eq!(session.idle_poll_timeout(-1), -1);
+        session.st.lock().unwrap().idle_since = Some(Instant::now() - Duration::from_secs(11));
+        assert!(!session.expire_idle());
+        assert!(session.usable());
+        drop(sibling);
+        session.kill("active idle fixture cleanup");
     }
 
     #[test]

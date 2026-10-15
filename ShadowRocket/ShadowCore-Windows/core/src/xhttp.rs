@@ -56,6 +56,8 @@ const USER_AGENT: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7_0 like Mac OS 
 /// XHTTP init 0x10005bd88 does not apply the ordinary HTTP class's
 /// `arc4random_uniform(16) + 16` override.
 const MAX_REUSE_TIMES: u64 = u64::MAX;
+/// The adjacent u64 at 0x10055f468; `resumeIdleTimer` uses seconds.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `-[DLWChainSocket connectToAddress:server:withTimeout:error:]` —
 /// `withTimeout:5.0` in `start`.
@@ -1302,6 +1304,8 @@ pub(crate) struct XhttpSession {
     /// `resolveDownloadAddressIfNeeded` gating `addStream:`).
     pub(crate) download_addr: Option<(String, u16)>,
     pub(crate) st: Mutex<SessSt>,
+    /// Active pumps avoid another session lock on their data path.
+    idle_armed: AtomicBool,
 }
 
 /// One member binding — an h1 socket pair or an h2/h3 member stream set.
@@ -1364,6 +1368,7 @@ impl XhttpSession {
             cfg: Arc::new(cfg.clone()),
             srv: srv.clone(),
             download_addr,
+            idle_armed: AtomicBool::new(false),
             st: Mutex::new(SessSt {
                 map: HashMap::new(),
                 h2: (cfg.http_version == 2).then(crate::xhttp2::H2Pool::new),
@@ -1399,7 +1404,7 @@ impl XhttpSession {
             let id = st.next_id;
             st.next_id = st.next_id.wrapping_add(1).max(1);
             st.reuse_times += 1;
-            st.idle_since = None;
+            self.mark_active_locked(&mut st);
             let core = Arc::new(Xhttp1Core {
                 sess: self.clone(),
                 stream_id: id,
@@ -1438,34 +1443,65 @@ impl XhttpSession {
             };
             (member, sock, sock3)
         };
+        let removed = member.is_some();
         match member {
             Some(Member::H1(core)) => core.shutdown(),
             Some(Member::H2(m)) => {
                 m.mark_closed();
-                if let Some(sock) = sock {
+                if let Some(sock) = sock.as_ref() {
                     sock.close_stream(id);
                 }
             }
             Some(Member::H3(m)) => {
                 m.mark_closed();
-                if let Some(sock) = sock3 {
+                if let Some(sock) = sock3.as_ref() {
                     sock.close_stream(id);
                 }
             }
             None => {}
         }
         let mut st = self.st.lock().unwrap();
-        if st.map.is_empty() {
+        let arm = removed && st.map.is_empty() && st.dead.is_none();
+        if arm {
             st.idle_since = Some(Instant::now()); // `markSessionIdle`
+            self.idle_armed.store(true, Ordering::Release);
+        }
+        drop(st);
+        // Publish the deadline before waking the existing pump. Its prior
+        // wait may otherwise last until a much later transport ping.
+        if arm {
+            if let Some(sock) = sock {
+                sock.kick();
+            }
+            if let Some(sock) = sock3 {
+                sock.kick();
+            }
         }
     }
 
     /// `closeWithReason:` → `muxSessionDidDisconnect:` — session kill.
     pub(crate) fn kill(&self, reason: &str) {
+        self.close(reason, false);
+    }
+
+    /// Called outside socket locks; the empty/deadline test and terminal
+    /// publication share the session lock with member admission.
+    pub(crate) fn expire_idle(&self) -> bool {
+        if !self.idle_armed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.close("xhttp session idle timeout", true)
+    }
+
+    fn close(&self, reason: &str, only_if_idle: bool) -> bool {
         let mut st = self.st.lock().unwrap();
+        if only_if_idle && !Self::idle_expired_locked(&st, IDLE_TIMEOUT) {
+            return false;
+        }
         if st.dead.is_none() {
             st.dead = Some(reason.to_string());
         }
+        self.idle_armed.store(false, Ordering::Release);
         let mut socks = Vec::new();
         if let Some(p) = st.h2.as_mut() {
             socks.extend(p.sockets.drain(..));
@@ -1482,19 +1518,55 @@ impl XhttpSession {
             }
             p.queued.clear();
         }
-        for (_, m) in st.map.drain() {
+        let members = std::mem::take(&mut st.map);
+        drop(st);
+        // Failure callbacks may lock a member/socket. Do not retain the
+        // session lock while notifying or dropping those owners.
+        for (_, m) in members {
             match m {
                 Member::H1(c) => c.fail(reason),
                 Member::H2(m) => m.fail(reason),
                 Member::H3(m) => m.fail(reason),
             }
         }
-        drop(st);
         for s in socks {
             s.kill();
         }
         for s in socks3 {
             s.kill();
+        }
+        true
+    }
+
+    pub(crate) fn mark_active_locked(&self, st: &mut SessSt) {
+        st.idle_since = None;
+        self.idle_armed.store(false, Ordering::Release);
+    }
+
+    /// Atomically cancel idle expiry when the backend selects this session,
+    /// including the short interval before `open` registers its member.
+    pub(crate) fn claim_for_pool(&self, idle: Duration) -> bool {
+        let mut st = self.st.lock().unwrap();
+        if st.dead.is_some() || Self::idle_expired_locked(&st, idle) || Self::full_locked(&st) {
+            return false;
+        }
+        self.mark_active_locked(&mut st);
+        true
+    }
+
+    pub(crate) fn idle_poll_timeout(&self, transport_timeout: i32) -> i32 {
+        if !self.idle_armed.load(Ordering::Acquire) {
+            return transport_timeout;
+        }
+        let st = self.st.lock().unwrap();
+        let Some(since) = st.idle_since.filter(|_| st.map.is_empty()) else {
+            return transport_timeout;
+        };
+        let idle = IDLE_TIMEOUT.saturating_sub(since.elapsed()).as_millis() as i32;
+        if transport_timeout < 0 {
+            idle
+        } else {
+            idle.min(transport_timeout)
         }
     }
 
@@ -1524,6 +1596,10 @@ impl XhttpSession {
     }
     pub fn is_full(&self) -> bool {
         let st = self.st.lock().unwrap();
+        Self::full_locked(&st)
+    }
+
+    fn full_locked(st: &SessSt) -> bool {
         if st.reuse_times > st.max_reuse {
             return true;
         }
@@ -1543,6 +1619,10 @@ impl XhttpSession {
     }
     pub fn idle_expired(&self, timeout: Duration) -> bool {
         let st = self.st.lock().unwrap();
+        Self::idle_expired_locked(&st, timeout)
+    }
+
+    fn idle_expired_locked(st: &SessSt, timeout: Duration) -> bool {
         match st.idle_since {
             Some(t) => st.map.is_empty() && t.elapsed() >= timeout,
             None => false,

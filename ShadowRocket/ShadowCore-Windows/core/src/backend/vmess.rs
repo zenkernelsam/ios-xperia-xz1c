@@ -848,6 +848,10 @@ pub(crate) trait SessionPool {
     fn stream_count(&self) -> usize;
     fn idle_expired(&self, timeout: std::time::Duration) -> bool;
     fn is_full(&self) -> bool;
+    /// Timer-aware sessions can reserve reuse before `open` begins.
+    fn try_claim(&self, _idle: std::time::Duration) -> bool {
+        true
+    }
 }
 
 impl SessionPool for crate::mux_cool::MuxSession {
@@ -892,6 +896,9 @@ impl SessionPool for crate::xhttp::XhttpSession {
     }
     fn is_full(&self) -> bool {
         self.is_full()
+    }
+    fn try_claim(&self, idle: std::time::Duration) -> bool {
+        self.claim_for_pool(idle)
     }
 }
 
@@ -1010,7 +1017,7 @@ pub(crate) fn mux_pick<S: SessionPool>(
     idle: std::time::Duration,
 ) -> Option<Arc<S>> {
     pool.retain(|s| s.usable() && !s.idle_expired(idle) && !s.is_full());
-    pool.first().cloned()
+    pool.iter().find(|s| s.try_claim(idle)).cloned()
 }
 
 /// The mux branch of `-[DLWChainSocket setServer:]` for this class: socket
