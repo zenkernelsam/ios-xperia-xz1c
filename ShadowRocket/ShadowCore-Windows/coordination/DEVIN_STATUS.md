@@ -2,6 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### H3 whole-DATA ownership transfer WIP; release comparison next — b0b85587
+
+- Current source `b0b85587449b4a7bf6cbd95a7a29aaa45c645719299703020cc9fb9727f4b21b`. A complete compact DATA staging Vec now transfers directly to the reader; the quota covers its actual capacity. Sparse/oversized or partially consumed staging still copies only the admitted prefix. Reader chunks retain Vec capacity through partial reads, preventing uncharged retained storage or implicit shrink copies.
+- `h2-receive-h3-receive-move-red1.json`: 10 pass / 1 fail, proving the prior complete-buffer path allocated another payload. `h2-receive-h3-receive-move-v1.json`: 12 receive checks pass; `h3-receive-move-v1-all.json`: all 51 H3 checks pass / source stable. Covers pointer transfer, capacity accounting, sparse fallback and existing live QUIC recovery. All owned jobs terminal at this checkpoint.
+- NEXT build release `h3-receive-move-v1`, repeat identified receive/send resource checks and matched release performance against `h3-receive-ownership-v1` before claiming lower CPU. The previous 768-check result belongs to the preceding source, not this new one. Keep original screen timeouts and performance limitations open. Goal WORKING.
+
 ### H3 receive release verified; CPU and intermittent idle timeout remain open — 01ebf513
 
 - Current release `h3-receive-ownership-v1`: build/import 0, 272.59 s, 12,131,328 B, SHA `8019b375110c6dc74d79fbc882424cdc4738274d5bcd30add88eccc796d7f617`, no libunwind DLL. Source remains `01ebf51358c8a668ff28dab5c69a0ad983918650635634f4757f3e50912ecb8a`; 768 selected checks / 31 logical groups complete, original QUIC timeout preserved with its successful exact rerun.

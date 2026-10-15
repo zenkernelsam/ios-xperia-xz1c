@@ -84,16 +84,16 @@ impl Drop for Credit {
 
 pub(super) struct Chunk {
     // Field order releases the allocation before returning its credit.
-    pub data: Box<[u8]>,
+    pub data: Vec<u8>,
     pub offset: usize,
     _credit: Credit,
 }
 
 impl Chunk {
     pub fn new(data: Vec<u8>, credit: Credit) -> Self {
-        debug_assert!(data.len() + OVERHEAD <= credit.charged);
+        debug_assert!(data.capacity() + OVERHEAD <= credit.charged);
         Self {
-            data: data.into_boxed_slice(),
+            data,
             offset: 0,
             _credit: credit,
         }

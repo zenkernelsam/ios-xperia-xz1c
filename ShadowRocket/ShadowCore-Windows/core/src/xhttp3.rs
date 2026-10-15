@@ -2116,16 +2116,30 @@ fn req_parse_with(sock: &Arc<Xhttp3Socket>, sid: StreamId, context: &ReadContext
                 if n == 0 {
                     Ev::Wait
                 } else if let Some(member) = context.reader() {
-                    let n = n.min(context.quota.available_or_arm(&member.received));
+                    let room = context.quota.available_or_arm(&member.received);
+                    let n = n.min(room);
                     if n == 0 {
                         mark_read_paused(&mut st, sid);
                         return true;
                     }
+                    // The common DATA-only buffer can become the reader's
+                    // allocation directly. Charge its capacity, not just its
+                    // length, and avoid retaining sparse/oversized storage.
+                    let transfer = n == r.buf.len()
+                        && r.buf.capacity() <= room
+                        && r.buf.capacity() <= n.saturating_mul(2);
+                    let retained = if transfer { r.buf.capacity() } else { n };
                     let credit = context
                         .quota
-                        .reserve(&member.received, n)
+                        .reserve(&member.received, retained)
                         .expect("one receive producer; consumers only release credit");
-                    let data: Vec<_> = r.buf.drain(..n).collect();
+                    let data = if transfer {
+                        std::mem::take(&mut r.buf)
+                    } else {
+                        let mut data = Vec::with_capacity(n);
+                        data.extend(r.buf.drain(..n));
+                        data
+                    };
                     r.data_rem -= n as u64;
                     Ev::Data(member.clone(), receive::Chunk::new(data, credit))
                 } else {
@@ -3229,6 +3243,105 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         stream.core.eof();
         assert_eq!(stream.read(&mut first).unwrap(), 0);
         assert_eq!(crate::poller::poll(&mut fds, 0).unwrap(), 1);
+    }
+
+    #[test]
+    fn h3_receive_transfers_a_complete_staging_buffer_without_another_payload_allocation() {
+        let (sock, mut stream, sid) = receive_fixture();
+        let payload = vec![0x5a; 32768];
+        let original = payload.as_ptr() as usize;
+        let capacity = payload.capacity();
+        {
+            let mut st = sock.st.lock().unwrap();
+            let request = st.req.get_mut(&sid).unwrap();
+            request.data_rem = payload.len() as u64;
+            request.buf = payload;
+        }
+        assert!(!req_parse(&sock, sid));
+        let retained = stream
+            .core
+            .st
+            .lock()
+            .unwrap()
+            .q
+            .front()
+            .unwrap()
+            .remaining()
+            .as_ptr() as usize;
+        assert_eq!(
+            retained, original,
+            "the complete DATA allocation should transfer to its reader"
+        );
+        assert_eq!(
+            stream.core.received.load(Ordering::Acquire),
+            capacity + receive::OVERHEAD
+        );
+        let mut actual = vec![0; 32768];
+        stream.read_exact(&mut actual).unwrap();
+        assert!(actual.iter().all(|byte| *byte == 0x5a));
+        assert_eq!(stream.core.received.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn h3_receive_sparse_staging_does_not_transfer_oversized_storage() {
+        let (sock, mut stream, sid) = receive_fixture();
+        let mut staging = Vec::with_capacity(1024 * 1024);
+        staging.extend_from_slice(&[0x5a; 8192]);
+        let original = staging.as_ptr() as usize;
+        {
+            let mut st = sock.st.lock().unwrap();
+            let request = st.req.get_mut(&sid).unwrap();
+            request.data_rem = staging.len() as u64;
+            request.buf = staging;
+        }
+        assert!(!req_parse(&sock, sid));
+        let retained = stream
+            .core
+            .st
+            .lock()
+            .unwrap()
+            .q
+            .front()
+            .unwrap()
+            .remaining()
+            .as_ptr() as usize;
+        assert_ne!(retained, original);
+        assert!(stream.core.received.load(Ordering::Acquire) < 16 * 1024);
+        stream.read_exact(&mut [0; 8192]).unwrap();
+        assert_eq!(stream.core.received.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn h3_receive_transferred_spare_capacity_stays_charged_through_partial_reads() {
+        let (sock, mut stream, sid) = receive_fixture();
+        let mut staging = Vec::with_capacity(65536);
+        staging.extend_from_slice(&[0x5a; 32768]);
+        let original = staging.as_ptr() as usize;
+        {
+            let mut st = sock.st.lock().unwrap();
+            let request = st.req.get_mut(&sid).unwrap();
+            request.data_rem = staging.len() as u64;
+            request.buf = staging;
+        }
+        assert!(!req_parse(&sock, sid));
+        let retained = stream
+            .core
+            .st
+            .lock()
+            .unwrap()
+            .q
+            .front()
+            .unwrap()
+            .remaining()
+            .as_ptr() as usize;
+        assert_eq!(retained, original);
+        stream.read_exact(&mut [0; 1]).unwrap();
+        assert_eq!(
+            stream.core.received.load(Ordering::Acquire),
+            65536 + receive::OVERHEAD
+        );
+        stream.read_exact(&mut [0; 32767]).unwrap();
+        assert_eq!(stream.core.received.load(Ordering::Acquire), 0);
     }
 
     #[test]
