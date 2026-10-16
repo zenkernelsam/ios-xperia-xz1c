@@ -58,7 +58,9 @@ use crate::h3::message;
 use crate::h3::request::{header_step, HeaderStep, Request as RequestState};
 use crate::quic::{Quic, HANDSHAKE_TIMEOUT};
 use quinn_proto::{IdleTimeout, StreamId, TransportConfig, VarInt};
-use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(test)]
+use std::collections::HashSet;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -94,7 +96,7 @@ pub struct Socket {
     /// `flags&0x20`: `doq_request_s` per stream — the `[len:2BE]` parser.
     doq: HashMap<StreamId, DoqReq>,
     /// `flags&0x60 == 0`: query streams whose chunks deliver raw.
-    draft: HashSet<StreamId>,
+    draft: HashMap<StreamId, [u8; 2]>,
     /// `flags&0x40`: the nghttp3 side (peer uni streams + QPACK decoder).
     h3s: Option<H3>,
     /// `h3head` list: `h3_request_t` per request stream.
@@ -300,7 +302,7 @@ impl Socket {
             pendings: VecDeque::new(),
             current: None,
             doq: HashMap::new(),
-            draft: HashSet::new(),
+            draft: HashMap::new(),
             h3s: None,
             h3req: HashMap::new(),
             blocked: VecDeque::new(),
@@ -347,6 +349,12 @@ impl Socket {
     /// One query end to end: write, pump, and return the answer carrying
     /// this query's id (or the named failure).
     pub fn query(&mut self, data: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
+        if !(2..=65535).contains(&data.len()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "DNS query size outside 2..=65535",
+            ));
+        }
         self.write_data(data);
         let qid: [u8; 2] = [data[0], *data.get(1).unwrap_or(&0)];
         let deadline = Instant::now() + timeout;
@@ -371,17 +379,74 @@ impl Socket {
             }
             let now = Instant::now();
             if now >= deadline {
+                self.cancel_query(qid);
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "doq: query timed out",
                 ));
             }
             let next = self.q.poll_timeout().unwrap_or(deadline).min(deadline);
-            self.q.poll_wait(
+            if let Err(error) = self.q.poll_wait(
                 next.saturating_duration_since(now)
                     .min(Duration::from_millis(250)),
-            )?;
+            ) {
+                self.cancel_query(qid);
+                return Err(error);
+            }
         }
+    }
+
+    /// The synchronous caller has abandoned this query. Preserve the pooled
+    /// connection, but release every per-query owner and discard late answers.
+    /// This is a Windows lifecycle policy; the native base finish callback is
+    /// a no-op. Wire cancellation uses H3_REQUEST_CANCELLED / DOQ_REQUEST_CANCELLED.
+    fn cancel_query(&mut self, qid: [u8; 2]) {
+        let mut streams: Vec<_> = self
+            .h3req
+            .iter()
+            .filter(|(_, req)| req.qid == qid)
+            .map(|(sid, _)| *sid)
+            .chain(
+                self.doq
+                    .iter()
+                    .filter(|(_, req)| req.qid == qid)
+                    .map(|(sid, _)| *sid),
+            )
+            .chain(
+                self.draft
+                    .iter()
+                    .filter(|(_, id)| **id == qid)
+                    .map(|(sid, _)| *sid),
+            )
+            .collect();
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|packet| packet.qid == qid)
+        {
+            if let Some(sid) = self.current.take().unwrap().sid {
+                streams.push(sid);
+            }
+        }
+        streams.sort_unstable();
+        streams.dedup();
+        self.pendings
+            .retain(|packet| packet.get(..2) != Some(qid.as_slice()));
+        for sid in streams {
+            if self.flags & FL_DOH3 != 0 {
+                self.h3_fail(sid);
+            } else {
+                self.doq.remove(&sid);
+                self.draft.remove(&sid);
+                let _ = self.q.stream_stop(sid, 3);
+                let _ = self.q.stream_reset(sid, 3);
+                self.q.retire_receive(sid);
+            }
+        }
+        self.responses
+            .retain(|response| response.get(..2) != Some(qid.as_slice()));
+        self.failed.retain(|id| *id != qid);
+        self.flush_decoder();
     }
 
     /// `maybeDequeueWrite` — pop one pending query into `currentWrite`
@@ -461,7 +526,7 @@ impl Socket {
             } else if cur.rfc {
                 self.doq.insert(sid, DoqReq::new(cur.qid));
             } else {
-                self.draft.insert(sid);
+                self.draft.insert(sid, cur.qid);
             }
         }
         let sid = cur.sid.expect("just opened");
@@ -626,7 +691,7 @@ impl Socket {
             }
             return;
         }
-        if self.draft.contains(&sid) {
+        if self.draft.contains_key(&sid) {
             let mut fin = false;
             let mut buf = [0u8; 8192];
             loop {
@@ -2102,7 +2167,7 @@ pub(crate) mod tests {
             pendings: VecDeque::new(),
             current: None,
             doq: HashMap::new(),
-            draft: HashSet::new(),
+            draft: HashMap::new(),
             h3s: Some(H3 {
                 resume_reads: VecDeque::new(),
                 decoder_sid: None,
@@ -2170,6 +2235,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     }
 
     pub(crate) enum SrvMsg {
+        Stopped(StreamId, u64),
         Uni(StreamId, u64),
         Headers(StreamId, Vec<(String, String)>),
         Data(StreamId, Vec<u8>),
@@ -2271,7 +2337,10 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             if c.poll_timeout().is_some_and(|t| t <= now) {
                 c.handle_timeout(now);
             }
-            if mode == 2 && !h3_ctrl_written && c.crypto_session().handshake_data().is_some() {
+            if matches!(mode, 2 | 10)
+                && !h3_ctrl_written
+                && c.crypto_session().handshake_data().is_some()
+            {
                 h3_ctrl_written = true;
                 // Control + QPACK uni streams — the client's got_settings
                 // gate wants SETTINGS first on control.
@@ -2283,6 +2352,17 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 for t in [0x02u8, 0x03] {
                     if let Some(sid) = c.streams().open(Dir::Uni) {
                         let _ = c.send_stream(sid).write(&[t]);
+                    }
+                }
+            }
+            if mode >= 10 {
+                while let Some(event) = c.poll() {
+                    if let quinn_proto::Event::Stream(quinn_proto::StreamEvent::Stopped {
+                        id,
+                        error_code,
+                    }) = event
+                    {
+                        let _ = tx.send(SrvMsg::Stopped(id, u64::from(error_code)));
                     }
                 }
             }
@@ -2339,11 +2419,22 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     let _ = chunks.finalize();
                 }
                 let buf = reqs.get(&sid).unwrap().clone();
+                // Timeout fixtures alternate a silent/blocked response with
+                // a healthy response on the same connection and DNS ID.
+                if mode >= 10 && sid.index() % 2 == 0 && !buf.is_empty() {
+                    if mode == 10 {
+                        let mut wire = h3::frame(1, &[2, 0, 0x80]);
+                        wire.extend_from_slice(&h3::frame(0, &[0, 0, 9]));
+                        let _ = c.send_stream(sid).write(&wire);
+                    }
+                    req_fin.insert(sid);
+                    continue;
+                }
                 match mode {
                     // RFC 9250 — [len:2BE][msg id=0]; answer with id 0 too.
                     // RFC 9250 — [len:2BE][msg id=0]; mode 3 answers with a
                     // real A record (`dns::fake_answer`), mode 0 echoes flags.
-                    0 | 3 => {
+                    0 | 3 | 11 => {
                         if buf.len() < 4 {
                             continue;
                         }
@@ -2375,7 +2466,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                         req_fin.insert(sid);
                     }
                     // Draft — raw message; answer raw, keep its id.
-                    1 => {
+                    1 | 12 => {
                         if !fin || buf.is_empty() {
                             continue;
                         }
@@ -2590,6 +2681,87 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 assert_eq!(&msg[2..4], &[0x01, 0x00]);
             }
             _ => panic!("no query observed"),
+        }
+    }
+
+    #[test]
+    fn doq_invalid_query_size_fails_before_queueing() {
+        let mut socket = sock_stub(FL_DOH3);
+        for input in [Vec::new(), vec![0], vec![0; 65536]] {
+            assert_eq!(
+                socket.query(&input, Duration::ZERO).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert!(socket.current.is_none() && socket.pendings.is_empty());
+        assert_eq!(socket.tx_packets, 0);
+    }
+
+    #[test]
+    fn live_doh3_timeout_releases_blocked_query_and_reuses_connection() {
+        check_timeout_retirement(10);
+    }
+
+    #[test]
+    fn live_doq_timeout_releases_query_and_reuses_connection() {
+        check_timeout_retirement(11);
+    }
+
+    #[test]
+    fn live_draft_timeout_releases_query_and_reuses_connection() {
+        check_timeout_retirement(12);
+    }
+
+    fn check_timeout_retirement(mode: u8) {
+        let alpn = match mode {
+            10 => b"h3".to_vec(),
+            11 => b"doq".to_vec(),
+            _ => b"doq-i02".to_vec(),
+        };
+        let (port, peer) = spawn_peer(vec![alpn], mode);
+        let scheme = if mode == 10 { "h3" } else { "doq" };
+        let server = DnsServer::parse(&format!(
+            "{scheme}://127.0.0.1:{port}#skip-cert-verify=true"
+        ))
+        .unwrap();
+        let mut socket = Socket::connect(
+            &server,
+            format!("127.0.0.1:{port}").parse().unwrap(),
+            None,
+            crate::testscale::dur_secs(3),
+        )
+        .unwrap();
+        for iteration in 0..8u16 {
+            let id = 0xB000 + iteration;
+            let query = query_msg(id);
+            let error = socket
+                .query(&query, crate::testscale::dur_ms(80))
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(
+                socket.h3req.is_empty() && socket.doq.is_empty() && socket.draft.is_empty(),
+                "timed-out request retained its transport context"
+            );
+            assert!(socket.blocked.is_empty() && socket.failed.is_empty());
+            assert!(socket.dead.is_none() && socket.is_ready());
+            let response = socket.query(&query, crate::testscale::dur_secs(2)).unwrap();
+            assert_eq!(&response[..2], &id.to_be_bytes());
+            assert_eq!(&response[2..4], &[0x81, 0x80]);
+            let expected = if mode == 10 { 0x10c } else { 3 };
+            let deadline = Instant::now() + crate::testscale::dur_secs(2);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match peer
+                    .recv_timeout(left)
+                    .expect("peer did not receive request cancellation")
+                {
+                    SrvMsg::Stopped(sid, code) if sid.index() == iteration as u64 * 2 => {
+                        assert_eq!(code, expected);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 

@@ -2,6 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### DNS QUIC timeout ownership released — 82f3d5d3
+
+- Source `82f3d5d3cd0593c8f8e47a48822363e8f997f7d806ef9bad56f23797fc254fe3`; 41 selected DoQ/DoH3 tests pass. Four original regressions fail (empty input panic plus retained timeout context in H3/RFC9250/draft). Each transport now passes eight timeout→healthy-query cycles on the same connection/DNS ID and verifies peer cancellation (H3 0x10c / DoQ 3). Timeout releases pending write, request/QPACK metadata and stale response/failure records while preserving connection reuse. This is explicit Windows lifetime policy; native base finishQuery is empty.
+- Release `doq-timeout-v1`: build/import 0 / 208.87 s, 12,207,616 B, SHA `ac1fec8295da2450c916ba7ba980635fcdc85fe1331c90fce5666402227d92f2`, no libunwind DLL. Independent production DNS query cancels after 5.031 s, then the same QUIC transport serves a healthy query in 19.61 ms. Four DNS metadata/control regressions pass; all jobs terminal and identities stable. `doq-timeout-release-v1-assessment.json`; report `docs/DOQ_TIMEOUT_2026-10-16.md`.
+- NEXT remaining independent H3 consumers: Hysteria2 auth and MASQUE still use whole-frame HEADERS/control paths and incomplete dynamic/critical-stream handling. Shared codec tests alone do not certify them. Consider a shared single-response H3 driver using existing control/message/request components, preserving Hysteria status 233 and MASQUE 2xx semantics. Broader retirement/GOAWAY/peer limits, long-run/loss/reordering/256-flow and earlier unrelated failures remain open. Goal WORKING.
+
 ### DNS HTTP3 control streaming and critical lifecycle released — b09634cc
 
 - Source `b09634cceecc89c2e311d41722f17ad314e759dbc32ba951b201f3bc50b6c46b`; 37 selected DoQ/DoH3 tests pass. Shared control parser replaces whole-frame buffering; duplicate/ended peer critical streams, local critical STOP, decoder feedback, encoder work and peer bidi rules are enforced. Opened events immediately read their first bytes; the first debug duplicate-stream failure exposed that missing event path and remains preserved.
