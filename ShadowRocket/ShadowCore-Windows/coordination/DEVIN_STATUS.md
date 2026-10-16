@@ -2,6 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### DNS HTTP3 incremental headers and message bounds released — 96f61457
+
+- Source `96f61457f6cdfa34ee37f40c18b7cb5558c570fb9dfdbf32367741b9e3bed105`; 179 selected tests pass (DoQ/DoH3 31, shared H3 15, direct HTTP3 44, XHTTP3 89). DNS uses shared borrowed/incremental header parsing and HTTP response state. Checked native 16-bit callback lengths prevent wrap; full lengths remain in the message validator. Response body admission is capped at 65535 bytes as an explicit Windows/RFC 8484 policy. Early delivery frees payload while parser state survives until FIN; trailing invalid data cannot generate a second answer/failure. Informational 103→200 is supported.
+- Baseline 8 MiB ordinary headers grow 296,501,248 B; release `doh3-headers-v1` grows 270,336 B. Build/import 0 / 228.69 s, 12,198,400 B, SHA `8caefda9fd01ec306e73edf57bb9a77c6fa04428bf716b7be02335bc0d7dbd45`, no libunwind DLL. Ten independent DNS scenarios pass in debug and release; both HTTP3/XHTTP3 half-close upload regressions pass. `doh3-headers-release-v1-assessment.json`; report `docs/DOH3_HEADERS_MESSAGE_2026-10-16.md`. All owned jobs terminal.
+- NEXT DNS control/critical-stream streaming and lifecycle. Prepared `.tools/edit_doh3_control_v1.py` is NOT applied. Independent peer supports DNS plus shared QPACK/message scenarios. Timeout retirement, broader concurrency/GOAWAY/peer limits, long-run/loss/reordering/256-flow and older unrelated failures remain open. Goal WORKING.
+
 ### DNS HTTP3 QPACK ordering released — 942c3b83
 
 - Current source `942c3b83dd7f5e5516446f8e85fdf6a5225b03bbb2b299851649af5491e48bda`; 23 selected DoQ/DoH3 tests pass, including six new QPACK checks. Complete blocked field sections retain their original prefix; DATA/FIN wait, RESET cancels metadata, ready queries bypass unready entries, and dynamic-only ACK/increment/cancellation feedback is bounded. Three original failures plus intermediate fixture/64-query receive-retirement failures are retained; all resolved in current checks.

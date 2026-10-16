@@ -28,6 +28,12 @@ pub(crate) struct Response {
 }
 
 impl Response {
+    pub(crate) fn status(&self) -> Option<u16> {
+        self.status
+    }
+    pub(crate) fn content_length(&self) -> Option<u64> {
+        self.length
+    }
     pub(crate) fn connect() -> Self {
         Self {
             connect: true,
@@ -144,6 +150,11 @@ impl Response {
 
     pub fn end_headers(&mut self) -> Result<(), Error> {
         match self.phase {
+            Phase::Headers if self.status.is_some_and(|status| status < 200) => {
+                self.phase = Phase::Initial;
+                self.status = None;
+                self.length = None;
+            }
             Phase::Headers if self.status.is_some() => self.phase = Phase::Body,
             Phase::Headers => return Err(Error::Malformed("missing response status")),
             Phase::Trailers => {}

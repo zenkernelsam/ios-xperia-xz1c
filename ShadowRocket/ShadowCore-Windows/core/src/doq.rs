@@ -54,6 +54,8 @@
 use crate::dns_server::DnsServer;
 use crate::doh::base64url;
 use crate::h3;
+use crate::h3::message;
+use crate::h3::request::{header_step, HeaderStep, Request as RequestState};
 use crate::quic::{Quic, HANDSHAKE_TIMEOUT};
 use quinn_proto::{IdleTimeout, StreamId, TransportConfig, VarInt};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -187,25 +189,39 @@ impl DoqReq {
 /// `h3_request_t` — the per-request response state.
 struct BlockedHeaders {
     sid: StreamId,
-    payload: Vec<u8>,
     prefix: h3::qpack::FieldPrefix,
 }
 
 struct H3Req {
-    headers_blocked: bool,
+    wire: RequestState,
+    delivered: bool,
     fin: bool,
     /// `var5` (+22) — the query id for the rewrite.
     qid: [u8; 2],
     /// `var2` (+16) — `:status` was "200".
     ok: bool,
-    /// `var4` (+20) — `content-length`, stored as u16 exactly as the
-    /// binary's `_WORD` write truncates it.
+    /// `var4` (+20): the native callback accepts decimal values <=65535;
+    /// the HTTP message validator separately tracks the full declared length.
     clen: u16,
     /// `var6` (+24) — the accumulating response body.
     resp: Vec<u8>,
-    /// Undigested frame bytes on this stream.
-    buf: Vec<u8>,
 }
+
+impl std::ops::Deref for H3Req {
+    type Target = RequestState;
+    fn deref(&self) -> &RequestState {
+        &self.wire
+    }
+}
+impl std::ops::DerefMut for H3Req {
+    fn deref_mut(&mut self) -> &mut RequestState {
+        &mut self.wire
+    }
+}
+
+/// RFC 8484 bounds a DNS message at 65535 octets. This is a Windows
+/// admission policy, not a claim that the native callback caps its buffer.
+const MAX_DNS_RESPONSE: usize = 65535;
 
 /// The `0x40` machinery: peer uni-stream roles, control/QPACK buffers and
 /// the dynamic-table decoder.
@@ -417,13 +433,16 @@ impl Socket {
                 self.h3req.insert(
                     sid,
                     H3Req {
-                        headers_blocked: false,
+                        wire: RequestState {
+                            buf: Vec::new(),
+                            ..RequestState::new()
+                        },
+                        delivered: false,
                         fin: false,
                         qid: cur.qid,
                         ok: false,
                         clen: 0,
                         resp: Vec::new(),
-                        buf: Vec::new(),
                     },
                 );
             } else if cur.rfc {
@@ -686,120 +705,226 @@ impl Socket {
         }
     }
 
-    /// The frame loop `h3_feed` runs over `req.buf` — HEADERS decodes,
-    /// DATA feeds `recv_data`'s early-delivery check.
+    /// Incremental frame and borrowed-field parsing. Only incomplete bounded
+    /// literals are retained; ordinary fields never collect in a Vec<String>.
     fn h3_frames(&mut self, sid: StreamId) {
+        enum Event {
+            Again,
+            Wait,
+            Deliver,
+            Header(HeaderStep),
+            Message(message::Error),
+            Error(u64, &'static str),
+        }
         loop {
-            if self.dead.is_some() || self.h3req.get(&sid).is_none_or(|r| r.headers_blocked) {
+            if self.dead.is_some() {
                 return;
             }
-            let next = self
-                .h3req
-                .get_mut(&sid)
-                .and_then(|req| h3::pop_frame(&mut req.buf));
-            let Some((typ, payload)) = next else {
-                break;
+            let Some(h3s) = self.h3s.as_ref() else {
+                return;
             };
-            match typ {
-                t if t == h3::FRAME_HEADERS => {
-                    let decoded = self.h3s.as_ref().map(|h| {
-                        let prefix = h.qpdec.field_prefix(&payload)?;
-                        h.qpdec
-                            .decode_prefixed(&payload, prefix)
-                            .map(|fields| (prefix, fields))
-                    });
-                    match decoded {
-                        Some(Ok((prefix, Some(fields)))) => self.h3_fields(sid, prefix, fields),
-                        Some(Ok((prefix, None))) => {
-                            if self.blocked.len() >= 100 {
-                                self.h3_error(0x200, "too many QPACK blocked streams");
-                                return;
-                            }
-                            self.h3req.get_mut(&sid).unwrap().headers_blocked = true;
-                            self.blocked.push_back(BlockedHeaders {
+            let Some(req) = self.h3req.get_mut(&sid) else {
+                return;
+            };
+            if req.headers_blocked {
+                return;
+            }
+            let event = if req.data_rem != 0 {
+                let n = req.data_rem.min(req.buf.len() as u64) as usize;
+                if n == 0 {
+                    Event::Wait
+                } else {
+                    if req.ok && !req.delivered {
+                        let new_len = req.resp.len() + n;
+                        if new_len > MAX_DNS_RESPONSE {
+                            self.h3_message_error(
                                 sid,
-                                payload,
-                                prefix,
-                            });
-                            return;
-                        }
-                        Some(Err(error)) => {
-                            self.h3_error(
-                                if h3::qpack::is_size_error(&error) {
-                                    0x107
-                                } else {
-                                    0x200
-                                },
-                                "invalid QPACK field section",
+                                message::Error::Malformed("DNS response exceeds 65535 octets"),
                             );
                             return;
                         }
-                        None => {
-                            self.h3_error(0x102, "missing HTTP/3 state");
+                        if new_len > req.resp.capacity() {
+                            req.resp.reserve_exact(n);
+                        }
+                        req.resp.extend_from_slice(&req.wire.buf[..n]);
+                    }
+                    req.data_rem -= n as u64;
+                    req.buf.drain(..n);
+                    if req.ok
+                        && !req.delivered
+                        && req.clen != 0
+                        && req.resp.len() == req.clen as usize
+                    {
+                        Event::Deliver
+                    } else {
+                        Event::Again
+                    }
+                }
+            } else if let Some((typ, remaining)) = req.cur {
+                if typ == h3::FRAME_HEADERS {
+                    match header_step(&h3s.qpdec, &mut req.wire) {
+                        Ok(step) => Event::Header(step),
+                        Err(error) => Event::Error(
+                            if h3::qpack::is_size_error(&error) {
+                                0x107
+                            } else {
+                                0x200
+                            },
+                            "invalid QPACK response field",
+                        ),
+                    }
+                } else {
+                    let n = remaining.min(req.buf.len() as u64) as usize;
+                    if n == 0 {
+                        Event::Wait
+                    } else {
+                        req.buf.drain(..n);
+                        req.cur = (remaining != n as u64).then_some((typ, remaining - n as u64));
+                        Event::Again
+                    }
+                }
+            } else if let Some((typ, remaining, used)) = response_frame_header(&req.buf) {
+                req.buf.drain(..used);
+                if matches!(typ, 2 | 3 | 4 | 6 | 7 | 8 | 9 | 13) {
+                    Event::Error(0x105, "invalid response frame type")
+                } else if typ == 5 {
+                    Event::Error(0x108, "PUSH_PROMISE without push credit")
+                } else if typ == h3::FRAME_DATA {
+                    match req.message.data(remaining) {
+                        Err(error) => Event::Message(error),
+                        Ok(())
+                            if !req.delivered
+                                && remaining > (MAX_DNS_RESPONSE - req.resp.len()) as u64 =>
+                        {
+                            Event::Message(message::Error::Malformed(
+                                "DNS response exceeds 65535 octets",
+                            ))
+                        }
+                        Ok(()) => {
+                            req.data_rem = remaining;
+                            Event::Again
+                        }
+                    }
+                } else if typ == h3::FRAME_HEADERS {
+                    match req.message.begin_headers() {
+                        Ok(()) => {
+                            req.cur = Some((typ, remaining));
+                            Event::Again
+                        }
+                        Err(error) => Event::Message(error),
+                    }
+                } else {
+                    req.cur = (remaining != 0).then_some((typ, remaining));
+                    Event::Again
+                }
+            } else {
+                Event::Wait
+            };
+            match event {
+                Event::Again | Event::Header(HeaderStep::Again | HeaderStep::RejectStatus) => {}
+                Event::Wait | Event::Header(HeaderStep::Wait) => return,
+                Event::Deliver => self.h3_deliver(sid),
+                Event::Error(code, reason) => {
+                    self.h3_error(code, reason);
+                    return;
+                }
+                Event::Message(error) | Event::Header(HeaderStep::MessageError(error)) => {
+                    self.h3_message_error(sid, error);
+                    return;
+                }
+                Event::Header(HeaderStep::Done(required, outcome)) => {
+                    if required != 0 {
+                        self.decoder_instruction(u64::from(sid), 7, 0x80);
+                        self.h3s.as_mut().unwrap().known_received =
+                            self.h3s.as_ref().unwrap().known_received.max(required);
+                    }
+                    match outcome {
+                        Ok(()) => {
+                            let req = self.h3req.get_mut(&sid).unwrap();
+                            req.ok = req.message.status() == Some(200);
+                            req.clen = req
+                                .message
+                                .content_length()
+                                .and_then(|length| u16::try_from(length).ok())
+                                .unwrap_or(0);
+                        }
+                        Err(error) => {
+                            self.h3_message_error(sid, error);
                             return;
                         }
                     }
                 }
-                t if t == h3::FRAME_DATA => {
-                    // `sub_1001D0464` — recv_data runs only under `var2`.
-                    let complete = if let Some(req) = self.h3req.get_mut(&sid) {
-                        if req.ok {
-                            req.resp.extend_from_slice(&payload);
-                            req.resp.len() == req.clen as usize
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    if complete {
-                        self.h3_deliver(sid);
+                Event::Header(HeaderStep::Blocked(prefix)) => {
+                    if self.blocked.len() >= 100 {
+                        self.h3_error(0x200, "too many QPACK blocked streams");
+                        return;
                     }
+                    self.blocked.push_back(BlockedHeaders { sid, prefix });
+                    return;
                 }
-                _ => {}
             }
+        }
+    }
+
+    fn h3_message_error(&mut self, sid: StreamId, error: message::Error) {
+        match error {
+            message::Error::Sequence => self.h3_error(0x105, "invalid HTTP response frame order"),
+            message::Error::Malformed(_) => self.h3_fail_code(sid, 0x10e),
         }
     }
 
     /// The early `Length == var4` delivery inside `recv_data`, and the
     /// `stream_close` fallback — both run the same gate.
     fn h3_deliver(&mut self, sid: StreamId) {
-        let Some(req) = self.h3req.remove(&sid) else {
+        let Some(req) = self.h3req.get_mut(&sid) else {
             return;
         };
-        if req.resp.len() >= 3 {
-            let mut resp = req.resp;
-            resp[..2].copy_from_slice(&req.qid);
-            self.responses.push_back(resp);
+        if req.delivered {
+            return;
+        }
+        req.delivered = true;
+        let mut response = std::mem::take(&mut req.resp);
+        if response.len() >= 3 {
+            response[..2].copy_from_slice(&req.qid);
+            self.responses.push_back(response);
         } else {
             self.failed.push_back(req.qid);
         }
     }
 
-    /// `sub_1001D02B8` — `stream_close`: `resp != nil && ok && len >= 3 &&
-    /// (clen == 0 || len == clen)` delivers, anything else fails the query.
+    /// Native answer callbacks can complete before FIN, while nghttp3 retains
+    /// its HTTP state. Keep only that state until FIN to validate trailing input.
     fn h3_close(&mut self, sid: StreamId) {
-        if let Some(req) = self.h3req.get_mut(&sid) {
-            req.fin = true;
-            if req.headers_blocked {
-                return;
-            }
-        }
-        // Content-length delivery can already have removed the request
-        // before FIN arrives. The transport record still belongs to it.
-        self.q.retire_receive(sid);
-        let Some(req) = self.h3req.remove(&sid) else {
+        let Some(req) = self.h3req.get_mut(&sid) else {
+            self.q.retire_receive(sid);
             return;
         };
-        let ok =
-            req.ok && req.resp.len() >= 3 && (req.clen == 0 || req.resp.len() == req.clen as usize);
-        if ok {
-            let mut resp = req.resp;
-            resp[..2].copy_from_slice(&req.qid);
-            self.responses.push_back(resp);
-        } else {
-            self.failed.push_back(req.qid);
+        req.fin = true;
+        if req.headers_blocked {
+            return;
         }
+        if req.cur.is_some() || req.data_rem != 0 || !req.buf.is_empty() {
+            self.h3_error(0x106, "truncated HTTP/3 frame");
+            return;
+        }
+        if let Err(error) = req.message.finish() {
+            self.h3_message_error(sid, error);
+            return;
+        }
+        let deliver = req.ok && !req.delivered;
+        if deliver {
+            self.h3_deliver(sid);
+        }
+        if let Some(req) = self.h3req.remove(&sid) {
+            if !req.delivered {
+                self.failed.push_back(req.qid);
+            }
+        }
+        self.blocked.retain(|section| section.sid != sid);
+        if let Some(h) = self.h3s.as_mut() {
+            h.resume_reads.retain(|pending| *pending != sid);
+        }
+        self.q.retire_receive(sid);
     }
 
     /// `recv_uni` classification — first varint is the stream role; the
@@ -935,41 +1060,23 @@ impl Socket {
         }
     }
 
-    fn h3_fields(
-        &mut self,
-        sid: StreamId,
-        prefix: h3::qpack::FieldPrefix,
-        fields: Vec<(String, String)>,
-    ) {
-        if let Some(req) = self.h3req.get_mut(&sid) {
-            req.headers_blocked = false;
-            for (name, value) in fields {
-                if name == ":status" {
-                    req.ok = value == "200";
-                } else if name == "content-length" {
-                    req.clen = value.parse::<u32>().unwrap_or(0) as u16;
-                }
-            }
-            if prefix.required_insert_count != 0 {
-                self.decoder_instruction(u64::from(sid), 7, 0x80);
-                if let Some(state) = self.h3s.as_mut() {
-                    state.known_received = state.known_received.max(prefix.required_insert_count);
-                }
-            }
-        }
+    fn h3_fail(&mut self, sid: StreamId) {
+        self.h3_fail_code(sid, 0x10c);
     }
 
-    fn h3_fail(&mut self, sid: StreamId) {
+    fn h3_fail_code(&mut self, sid: StreamId, code: u64) {
         if let Some(req) = self.h3req.remove(&sid) {
-            self.failed.push_back(req.qid);
+            if !req.delivered {
+                self.failed.push_back(req.qid);
+            }
             self.decoder_instruction(u64::from(sid), 6, 0x40);
         }
         self.blocked.retain(|section| section.sid != sid);
         if let Some(h) = self.h3s.as_mut() {
             h.resume_reads.retain(|pending| *pending != sid);
         }
-        let _ = self.q.stream_stop(sid, 0x10c);
-        let _ = self.q.stream_reset(sid, 0x10c);
+        let _ = self.q.stream_stop(sid, code);
+        let _ = self.q.stream_reset(sid, code);
         self.q.retire_receive(sid);
     }
 
@@ -984,43 +1091,31 @@ impl Socket {
             if !self.h3req.contains_key(&sid) {
                 continue;
             }
-            let decoded = self
-                .h3s
-                .as_ref()
-                .map(|h| h.qpdec.decode_prefixed(&section.payload, section.prefix));
-            match decoded {
-                Some(Ok(Some(fields))) => {
-                    self.h3_fields(sid, section.prefix, fields);
-                    self.h3_frames(sid);
-                    if self
-                        .h3req
-                        .get(&sid)
-                        .is_some_and(|r| r.fin && !r.headers_blocked)
-                    {
-                        self.h3_close(sid);
-                    } else if self.h3req.contains_key(&sid) {
-                        self.h3s.as_mut().unwrap().resume_reads.push_back(sid);
-                    }
-                }
-                Some(Ok(None)) => self.blocked.push_back(section),
-                Some(Err(error)) => {
-                    self.h3_error(
-                        if h3::qpack::is_size_error(&error) {
-                            0x107
-                        } else {
-                            0x200
-                        },
-                        "invalid blocked QPACK section",
-                    );
-                    return;
-                }
-                None => {
-                    self.h3_error(0x102, "missing HTTP/3 state");
-                    return;
-                }
+            if section.prefix.required_insert_count
+                > self.h3s.as_ref().unwrap().qpdec.insert_count()
+            {
+                self.blocked.push_back(section);
+                continue;
+            }
+            self.h3req.get_mut(&sid).unwrap().headers_blocked = false;
+            self.h3_frames(sid);
+            if self
+                .h3req
+                .get(&sid)
+                .is_some_and(|r| r.fin && !r.headers_blocked)
+            {
+                self.h3_close(sid);
+            } else if self.h3req.contains_key(&sid) {
+                self.h3s.as_mut().unwrap().resume_reads.push_back(sid);
             }
         }
     }
+}
+
+fn response_frame_header(bytes: &[u8]) -> Option<(u64, u64, usize)> {
+    let (typ, n) = h3::get_varint(bytes)?;
+    let (len, m) = h3::get_varint(&bytes[n..])?;
+    Some((typ, len, n + m))
 }
 
 /// `sendHTTP3GetQuery:`/`sendHTTP3PostQuery:` flattened — the HEADERS
@@ -1203,13 +1298,16 @@ pub(crate) mod tests {
         s.h3req.insert(
             sid,
             H3Req {
-                headers_blocked: false,
+                wire: RequestState {
+                    buf: Vec::new(),
+                    ..RequestState::new()
+                },
+                delivered: false,
                 fin: false,
                 qid: [0xBE, 0xEF],
                 ok: false,
                 clen: 0,
                 resp: Vec::new(),
-                buf: Vec::new(),
             },
         );
         let hdr = h3::qpack::encode_block(&[(":status", "200"), ("content-length", "4")]);
@@ -1222,6 +1320,9 @@ pub(crate) mod tests {
         assert_eq!(s.responses.len(), 1);
         assert_eq!(&s.responses[0][..2], &[0xBE, 0xEF]);
         assert_eq!(&s.responses[0][2..], &[9, 9]);
+        assert!(s.h3req[&sid].delivered);
+        assert!(s.h3req[&sid].resp.is_empty());
+        s.h3_close(sid);
         assert!(s.h3req.is_empty());
     }
 
@@ -1234,13 +1335,16 @@ pub(crate) mod tests {
         s.h3req.insert(
             sid,
             H3Req {
-                headers_blocked: false,
+                wire: RequestState {
+                    buf: Vec::new(),
+                    ..RequestState::new()
+                },
+                delivered: false,
                 fin: false,
                 qid: [0x11, 0x22],
                 ok: false,
                 clen: 0,
                 resp: Vec::new(),
-                buf: Vec::new(),
             },
         );
         let hdr = h3::qpack::encode_block(&[(":status", "404"), ("content-length", "4")]);
@@ -1264,15 +1368,25 @@ pub(crate) mod tests {
         s.h3req.insert(
             sid,
             H3Req {
-                headers_blocked: false,
+                wire: RequestState {
+                    buf: Vec::new(),
+                    ..RequestState::new()
+                },
+                delivered: false,
                 fin: false,
                 qid: [0x33, 0x44],
                 ok: true,
                 clen: 0,
                 resp: vec![0, 0, 7],
-                buf: Vec::new(),
             },
         );
+        {
+            let req = s.h3req.get_mut(&sid).unwrap();
+            req.message.begin_headers().unwrap();
+            req.message.field(":status", "200").unwrap();
+            req.message.end_headers().unwrap();
+            req.message.data(3).unwrap();
+        }
         s.h3_close(sid);
         assert_eq!(s.responses.len(), 1);
         assert_eq!(s.responses[0], [0x33, 0x44, 7]);
@@ -1280,13 +1394,16 @@ pub(crate) mod tests {
         s.h3req.insert(
             sid,
             H3Req {
-                headers_blocked: false,
+                wire: RequestState {
+                    buf: Vec::new(),
+                    ..RequestState::new()
+                },
+                delivered: false,
                 fin: false,
                 qid: [0x55, 0x66],
                 ok: true,
                 clen: 0,
                 resp: vec![0, 0],
-                buf: Vec::new(),
             },
         );
         s.h3_close(sid);
@@ -1322,13 +1439,16 @@ pub(crate) mod tests {
         s.h3req.insert(
             sid,
             H3Req {
-                headers_blocked: false,
+                wire: RequestState {
+                    buf: Vec::new(),
+                    ..RequestState::new()
+                },
+                delivered: false,
                 fin: false,
                 qid: [0x77, 0x88],
                 ok: false,
                 clen: 0,
                 resp: Vec::new(),
-                buf: Vec::new(),
             },
         );
         // enc_ic = ReqIC % FullRange + 1 = 2 ⇒ required insert count 1;
@@ -1364,13 +1484,16 @@ pub(crate) mod tests {
         socket.h3req.insert(
             sid,
             H3Req {
-                headers_blocked: false,
+                wire: RequestState {
+                    buf: buf,
+                    ..RequestState::new()
+                },
+                delivered: false,
                 fin: false,
                 qid: [0xab, 0xcd],
                 ok: false,
                 clen: 0,
                 resp: Vec::new(),
-                buf,
             },
         );
         socket.h3_frames(sid);
@@ -1448,7 +1571,7 @@ pub(crate) mod tests {
         socket.retry_blocked();
         assert_eq!(socket.h3s.as_ref().unwrap().decoder_out, [0x80]);
         socket.h3s.as_mut().unwrap().decoder_out.clear();
-        socket.h3req.get_mut(&sid).unwrap().buf = h3::frame(1, &[0, 0, 0xd9]);
+        socket.h3req.get_mut(&sid).unwrap().buf = h3::frame(1, &[0, 0, 0x21, b'x', 1, b'y']);
         socket.h3_frames(sid);
         assert!(socket.h3s.as_ref().unwrap().decoder_out.is_empty());
     }
@@ -1463,18 +1586,22 @@ pub(crate) mod tests {
             .qpdec
             .field_prefix(&[3, 0, 0x80])
             .unwrap();
-        socket.blocked.front_mut().unwrap().payload = vec![3, 0, 0x80];
+        socket.h3req.get_mut(&sid).unwrap().header_prefix =
+            Some(socket.blocked.front().unwrap().prefix);
         let other = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 1);
         socket.h3req.insert(
             other,
             H3Req {
-                headers_blocked: false,
+                wire: RequestState {
+                    buf: h3::frame(1, &[2, 0, 0x80]),
+                    ..RequestState::new()
+                },
+                delivered: false,
                 fin: false,
                 qid: [1, 2],
                 ok: false,
                 clen: 0,
                 resp: Vec::new(),
-                buf: h3::frame(1, &[2, 0, 0x80]),
             },
         );
         socket.h3_frames(other);
@@ -1502,13 +1629,16 @@ pub(crate) mod tests {
             socket.h3req.insert(
                 sid,
                 H3Req {
-                    headers_blocked: false,
+                    wire: RequestState {
+                        buf: h3::frame(1, &[2, 0, 0x80]),
+                        ..RequestState::new()
+                    },
+                    delivered: false,
                     fin: false,
                     qid: [0, index as u8],
                     ok: false,
                     clen: 0,
                     resp: Vec::new(),
-                    buf: h3::frame(1, &[2, 0, 0x80]),
                 },
             );
             socket.h3_frames(sid);
@@ -1523,6 +1653,215 @@ pub(crate) mod tests {
         }
         assert!(socket.dead.as_ref().unwrap().contains("0x107"));
         assert!(socket.h3s.as_ref().unwrap().decoder_out.len() <= 2010);
+    }
+
+    #[test]
+    fn doh3_headers_incremental_plain_fields_keep_storage_bounded() {
+        let mut socket = sock_stub(FL_DOH3);
+        let sid = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 0);
+        let size = 1024 * 1024;
+        let mut buf = Vec::new();
+        h3::put_varint(&mut buf, 1);
+        h3::put_varint(&mut buf, size + 3);
+        buf.extend_from_slice(&[0, 0, 0xd9]);
+        socket.h3req.insert(
+            sid,
+            H3Req {
+                wire: RequestState {
+                    buf: buf,
+                    ..RequestState::new()
+                },
+                delivered: false,
+                fin: false,
+                qid: [1, 2],
+                ok: false,
+                clen: 0,
+                resp: Vec::new(),
+            },
+        );
+        socket.h3_frames(sid);
+        let chunk = [0x21, b'x', 1, b'y'].repeat(2048);
+        for _ in 0..size as usize / chunk.len() {
+            socket
+                .h3req
+                .get_mut(&sid)
+                .unwrap()
+                .buf
+                .extend_from_slice(&chunk);
+            socket.h3_frames(sid);
+            assert!(socket.dead.is_none());
+            assert!(
+                socket.h3req[&sid].buf.capacity() <= 128 * 1024,
+                "aggregate HEADERS retained"
+            );
+        }
+        socket.h3req.get_mut(&sid).unwrap().buf = h3::frame(0, &[0, 0, 9]);
+        socket.h3_frames(sid);
+        socket.h3_close(sid);
+        assert_eq!(socket.responses, VecDeque::from([vec![1, 2, 9]]));
+    }
+
+    #[test]
+    fn doh3_headers_content_length_does_not_wrap_to_a_small_answer() {
+        let mut socket = sock_stub(FL_DOH3);
+        let sid = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 0);
+        let mut buf = h3::frame(
+            1,
+            &h3::qpack::encode_block(&[(":status", "200"), ("content-length", "65539")]),
+        );
+        buf.extend_from_slice(&h3::frame(0, &[0, 0, 9]));
+        socket.h3req.insert(
+            sid,
+            H3Req {
+                wire: RequestState {
+                    buf: buf,
+                    ..RequestState::new()
+                },
+                delivered: false,
+                fin: false,
+                qid: [1, 2],
+                ok: false,
+                clen: 0,
+                resp: Vec::new(),
+            },
+        );
+        socket.h3_frames(sid);
+        assert!(
+            socket.responses.is_empty(),
+            "65539 wrapped to a three-byte early answer"
+        );
+        if let Some(req) = socket.h3req.get(&sid) {
+            assert_eq!(req.clen, 0);
+        }
+    }
+
+    #[test]
+    fn doh3_headers_reject_uppercase_response_fields() {
+        let mut socket = sock_stub(FL_DOH3);
+        let sid = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 0);
+        let mut buf = h3::frame(
+            1,
+            &h3::qpack::encode_block(&[(":status", "200"), ("X-Test", "y")]),
+        );
+        buf.extend_from_slice(&h3::frame(0, &[0, 0, 9]));
+        socket.h3req.insert(
+            sid,
+            H3Req {
+                wire: RequestState {
+                    buf: buf,
+                    ..RequestState::new()
+                },
+                delivered: false,
+                fin: false,
+                qid: [1, 2],
+                ok: false,
+                clen: 0,
+                resp: Vec::new(),
+            },
+        );
+        socket.h3_frames(sid);
+        socket.h3_close(sid);
+        assert!(socket.responses.is_empty());
+        assert_eq!(socket.failed, VecDeque::from([[1, 2]]));
+    }
+
+    fn dns_message_fixture(fields: &[(&str, &str)], body: &[u8]) -> (Socket, StreamId) {
+        let mut socket = sock_stub(FL_DOH3);
+        let sid = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 0);
+        let mut buf = h3::frame(1, &h3::qpack::encode_block(fields));
+        buf.extend_from_slice(&h3::frame(0, body));
+        socket.h3req.insert(
+            sid,
+            H3Req {
+                wire: RequestState {
+                    buf,
+                    ..RequestState::new()
+                },
+                delivered: false,
+                fin: false,
+                qid: [1, 2],
+                ok: false,
+                clen: 0,
+                resp: Vec::new(),
+            },
+        );
+        (socket, sid)
+    }
+
+    #[test]
+    fn doh3_headers_early_answer_keeps_http_validation_until_fin() {
+        let (mut socket, sid) =
+            dns_message_fixture(&[(":status", "200"), ("content-length", "3")], &[0, 0, 9]);
+        socket.h3_frames(sid);
+        assert_eq!(socket.responses.len(), 1);
+        assert!(socket.h3req[&sid].delivered);
+        assert!(socket.h3req[&sid].resp.is_empty());
+        socket.h3req.get_mut(&sid).unwrap().buf = h3::frame(0, &[0xee]);
+        socket.h3_frames(sid);
+        assert!(
+            !socket.h3req.contains_key(&sid),
+            "trailing overrun ignored after early delivery"
+        );
+        assert_eq!(socket.responses, VecDeque::from([vec![1, 2, 9]]));
+        assert!(
+            socket.failed.is_empty(),
+            "completed query must not fail again"
+        );
+        assert!(
+            socket.dead.is_none(),
+            "malformed response must remain stream-scoped"
+        );
+    }
+
+    #[test]
+    fn doh3_headers_short_fin_and_declared_body_overflow_fail_without_answer() {
+        for (length, bytes) in [("4", vec![0, 0, 9]), ("2", vec![0, 0, 9])] {
+            let (mut socket, sid) =
+                dns_message_fixture(&[(":status", "200"), ("content-length", length)], &bytes);
+            socket.h3_frames(sid);
+            socket.h3_close(sid);
+            assert!(socket.responses.is_empty());
+            assert_eq!(socket.failed, VecDeque::from([[1, 2]]));
+            assert!(socket.dead.is_none());
+        }
+    }
+
+    #[test]
+    fn doh3_headers_dns_body_limit_is_checked_before_payload_allocation() {
+        let (mut socket, sid) = dns_message_fixture(&[(":status", "200")], &[]);
+        let req = socket.h3req.get_mut(&sid).unwrap();
+        h3::put_varint(&mut req.buf, 0);
+        h3::put_varint(&mut req.buf, 65536);
+        socket.h3_frames(sid);
+        assert!(!socket.h3req.contains_key(&sid));
+        assert_eq!(socket.failed, VecDeque::from([[1, 2]]));
+        assert!(socket.responses.is_empty());
+    }
+
+    #[test]
+    fn doh3_headers_informational_response_waits_for_the_final_status() {
+        let (mut socket, sid) = dns_message_fixture(&[(":status", "103")], &[]);
+        socket.h3req.get_mut(&sid).unwrap().buf =
+            h3::frame(1, &h3::qpack::encode_block(&[(":status", "103")]));
+        socket.h3_frames(sid);
+        assert!(!socket.h3req[&sid].ok);
+        let mut buf = h3::frame(1, &h3::qpack::encode_block(&[(":status", "200")]));
+        buf.extend_from_slice(&h3::frame(0, &[0, 0, 9]));
+        socket.h3req.get_mut(&sid).unwrap().buf = buf;
+        socket.h3_frames(sid);
+        socket.h3_close(sid);
+        assert_eq!(socket.responses, VecDeque::from([vec![1, 2, 9]]));
+    }
+
+    #[test]
+    fn doh3_headers_native_literal_bound_fails_before_the_literal_arrives() {
+        let (mut socket, sid) = dns_message_fixture(&[(":status", "200")], &[]);
+        let mut buf = vec![1];
+        h3::put_varint(&mut buf, 128 * 1024);
+        buf.extend_from_slice(&[0, 0, 0x27, 0xfa, 1]);
+        socket.h3req.get_mut(&sid).unwrap().buf = buf;
+        socket.h3_frames(sid);
+        assert!(socket.dead.as_ref().unwrap().contains("0x107"));
     }
 
     // -- helpers for the state-machine tests -----------------------------
