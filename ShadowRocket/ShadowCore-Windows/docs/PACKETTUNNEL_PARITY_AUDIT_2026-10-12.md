@@ -1,5 +1,9 @@
 # ShadowCore-Windows 与 PacketTunnel 对齐审计
 
+> 2026-10-16 当前结果请读 [协议稳定性与资源审核](FOCUSED_AUDIT_STATUS_2026-10-16.md)：2026 项当前 debug 测试通过、22/22 release 配置完成、12 组冷启动 256 并发及 4 组持续丢包/乱序检查通过。原版实机性能对照和已记录的偶发异常归因仍未完成。
+> 以下均保留为历史记录；其中“当前”“下一步”和测试数字只对各自旧版本有效，不是尚待重复执行的任务清单。
+
+
 **用户最新范围已收窄为协议稳定性、性能、低内存、少锁和少复制。收尾结果与后续任务请先读 [聚焦交接](FOCUSED_AUDIT_HANDOFF_2026-10-12.md)，不再自动扩展全量审核。** 当前重点回归374/0/22通过；最新完整release尝试60964550为1697/1/194，失败夹具已修正并通过定向测试，但没有据此冒充完整release全绿。最终产物与提交以 [收尾索引](../core/artifacts/packet-tunnel-audit-2026-10-12/closeout.json) 为准。以下保留历史阶段及其版本边界。
 
 **公平覆盖补充：** 已新增 [全协议性能覆盖矩阵](PROTOCOL_PERFORMANCE_MATRIX_2026-10-12.md)，同一exe对Hysteria 2、VLESS、VMess、TUIC、Trojan、Snell、SS等完成11配置/44格/132个计时样本。AnyTLS默认与强制poll保活均失败；所有未测注册类型逐项列出。SS数据不能代替其他协议，所有协议与PacketTunnel的性能等价仍为未验证。

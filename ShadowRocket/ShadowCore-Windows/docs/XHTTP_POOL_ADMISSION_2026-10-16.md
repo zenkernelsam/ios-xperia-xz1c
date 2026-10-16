@@ -61,9 +61,45 @@ verifies it before running tests; it does not accidentally reuse the old binary.
   2.469 seconds. These debug runs are not paired with the old 64 MiB release
   workload for a throughput claim.
 
-Final release, larger transfer/mode checks and renewed broad screening remain
-pending. The earlier broad source passed 2023 tests (201 ignored, one previously
-verified slow QUIC flight test omitted) and 21/22 protocol runs. VMess/TLS had
-one local proxy-connect timeout; an unchanged targeted rerun passes all four
-cells and idle64, but its original cause is not proven. Older VLESS/WS and
-Hysteria1 anomalies also remain separately recorded. Goal WORKING.
+## Final release evidence
+
+Release `xhttp-pool-admission-v2` uses the source fingerprint above. Build and
+import inspection exit 0; build time 215.63 seconds; 12,221,952 bytes; SHA-256
+`f6afec0009bb17ec3ebcaf4374c61e4490fa1d988dd435662500a9b010409c15`.
+No libunwind DLL is imported. Build affinity was 0x3FFF, BelowNormal, 14 jobs;
+builds and measurements were serialized.
+
+- All 12 cold-start cases pass: XHTTP2/3 × stream-one/stream-up/packet-up ×
+  upload/download, each with 256 simultaneous flows and 64 MiB total. Payload,
+  digest, acknowledgement and EOF are verified. No staged-connect workaround
+  is used. Each run returns to zero pooled transports after about 10 seconds.
+  Evidence: `xhttp{2,3}-pool-{mode}-256-{u,d}-release-v2/result.json`.
+- Four XHTTP3 loss/reordering runs pass: stream-one and packet-up, both
+  directions, eight concurrent flows, 16 MiB per round, 24/26/24/26 rounds and
+  60.50/62.03/60.64/62.13 seconds respectively. Total verified transfer is
+  1600 MiB. The relay drops every 97th packet per direction and delays every
+  23rd by 8 ms; recorded drops and delays are nonzero, with no relay error or
+  queue overflow. Packet-up uses native POST pacing. All pools expire and
+  owned processes/relay threads terminate. These are controlled correctness
+  checks, not long-duration WAN or throughput-comparison claims.
+- `post-pool-audit-v1-tests.json`: debug tests exit 0, **2026 passed, 0 failed,
+  201 ignored, one filtered**. The unchanged QUIC flight diagnostic previously
+  passed serially in 746 seconds; it was not rerun on this source. The test
+  executable path and SHA are bound to `identity-h2-receive-pool-admission-v5.json`.
+- `post-pool-audit-v1-protocols/result.json`: current release completes
+  **22/22 configurations, 88 cells, 264 timed samples plus 88 warmups**, and
+  64-connection idle/PONG/EOF/cleanup checks for every configuration. The
+  matrix uses independent sing-box peers except the project Go Snell3 fixture
+  and direct control. All owned peer/engine processes are stopped and joined;
+  recorded termination exit 1 is not presented as normal application exit 0.
+
+The consolidated, SHA-bound evidence is
+`xhttp-pool-admission-release-v2-assessment.json`. Evidence verification itself
+does not rerun tests. Source and release identities remained stable.
+
+The earlier broad source passed 2023 tests and completed 21/22 configurations.
+Its VMess/TLS local connect timeout remains unexplained despite its unchanged
+targeted rerun and the latest complete screen passing. Older VLESS/WS,
+Hysteria1 and slow stream-up observations remain separately recorded.
+Original-runtime performance parity, real TUN concurrency and extended WAN
+reliability are unverified. See the [current focused report](FOCUSED_AUDIT_STATUS_2026-10-16.md).

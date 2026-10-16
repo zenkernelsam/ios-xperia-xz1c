@@ -1,6 +1,16 @@
 # Devin 交付状态
 
-## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
+## PT-AUDIT-20261012 — focused Windows checks ready; whole-goal parity unverified
+
+### Current release checks complete; original runtime comparison remains open — 175d0c20
+
+- Current entry: `docs/FOCUSED_AUDIT_STATUS_2026-10-16.md`. Earlier entries below are historical and do not supersede this result.
+- Release `xhttp-pool-admission-v2`: build/import exit 0, 12,221,952 bytes, SHA `f6afec0009bb17ec3ebcaf4374c61e4490fa1d988dd435662500a9b010409c15`, source `175d0c200b5336736576cb115c00b1aaab10c09d1b9216a81d4031906dc2b35d`; no libunwind DLL.
+- `post-pool-audit-v1-tests.json`: debug tests 2026 passed / 0 failed / 201 ignored / 1 filtered; exit 0. The filtered QUIC flight test's old 746-second pass is not counted as a current execution. Bound test executable `shadowcore-ceb5c6afd98daa89.exe`, SHA `5adf15c6a4d2b34043d4faa3f2909ab0573e5e2142cb45c384e2aba20f22a5de`.
+- Current release protocol screen: 22/22 configurations, 88 cells, 264 timed plus 88 warmup samples; every configuration passes idle64/PONG/EOF/cleanup. All owned peers/engines stopped and joined; recorded exit 1 is harness termination. Original VMess/TLS, VLESS/WS, Hysteria1 timeout and stream-up slow samples remain unexplained, not overwritten by this success.
+- All 12 XHTTP2/3 × three modes × both directions cold 256-flow runs verify 64 MiB each, without staged connects, and pools expire in about 10 seconds. Four 60-second XHTTP3 loss/reordering runs verify 1600 MiB total, with real injected drops/delays and no relay errors/overflow; packet-up uses native POST pacing. Source/binary stable and owned jobs terminal.
+- `.tools/assess_xhttp_pool_release_v2.py` verifies saved evidence only, exit 0; `xhttp-pool-admission-release-v2-assessment.json` records evidence SHA and limits. No tests repeated for report edits. Raw logs/executables remain local ignored artifacts.
+- Next requires original-runtime device/access information for direct performance comparison (question already pending), plus separately scoped investigation of unexplained anomalies, real TUN/WAN and architecture resource gaps. Wider feature/platform work remains handed off. This checkpoint is not whole-goal acceptance.
 
 ### XHTTP pool admission and Windows backlog — final release pending (175d0c20)
 
@@ -943,11 +953,11 @@ Honest limit: the Mac-specific failure was not reproduced on Windows — the
 fix is the evidenced Next-vs-Legacy divergence, not a proven cure for the
 Mac rows; flagged for re-run on the Mac harness.
 
-status: WORKING
+status: READY_FOR_REVIEW
 iteration: PT-AUDIT-20261012
 feedback_seen: R085
-candidate_head: UNSET
-candidate_fingerprint: UNSET
+candidate_head: 6d24ee1c3145d335c042ecea9f42c62733188147
+candidate_fingerprint: 175d0c200b5336736576cb115c00b1aaab10c09d1b9216a81d4031906dc2b35d
 updated_at: 2026-10-16
 
 
