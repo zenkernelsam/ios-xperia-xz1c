@@ -15,6 +15,7 @@
 
 pub(crate) mod control;
 pub(crate) mod message;
+pub(crate) mod receive;
 pub(crate) mod request;
 
 use crate::h2::invalid_data;

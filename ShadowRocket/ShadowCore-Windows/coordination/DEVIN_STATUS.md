@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### HTTP3 proxy receive ownership released — e2133e58
+
+- Current source `e2133e581d1ad1e22e6a21b76f6ef342a74996614d49befcd3791f53b481fbf0`; 188 selected tests pass (HTTP3 proxy 29, XHTTP3 89, shared H3 15, DoQ 17, MASQUE 20, Hysteria 18). Shared receive credit moved to h3/receive.rs with weak transport wake interface; no new mutex/thread. Plain DATA can transfer its Vec; partial reads retain capacity credit; padding/gRPC output coalesces; readiness/EOF is level-triggered. Old transport members cannot write into reconnected state.
+- Baseline direct receive hold consumes all 64 MiB unbounded and grows 124,186,624 B despite correct recovery; original upload hold already passed at 2,535,424 B. Preserve the differing outcomes.
+- Release `http3-receive-v1`: build/import 0 / 208.45 s, 12,179,456 B, SHA `9f4d0193cd7d7719b2e3cc9e767a5a36389e0ce160119b3d0d448acc7660f811`, no libunwind DLL. Plain/padding/gRPC/13-second receive holds grow 704,512 / 577,536 / 589,824 / 696,320 B, all full 64 MiB/SHA/FIN. Upload regression passes at 2,514,944 B. Five direct metadata cases, shared XHTTP receive/send/half-close and six Xray c8 cells pass. `http3-receive-release-v1-assessment.json`; report `docs/HTTP3_CONNECT_RECEIVE_2026-10-16.md`. All jobs terminal.
+- NEXT direct HTTP3 send admission before copying (especially pre-handshake/large writes), stable flush/writer notifications, and ACK-retained ownership. Current write/ACK bookkeeping is still older logic. Idle retirement and DNS H3 frame state also remain open; do not restart the 79-document review. Older unrelated failures, long-run/loss/reordering/256-flow and original-runtime comparison remain unverified. Goal WORKING.
+
 ### HTTP3 proxy metadata and duplex lifetime released — af050c75
 
 - Current source `af050c75a5c52a5d89fbc89640ef6282370d1a16ed017853073513be41d641a1`; 185 selected tests pass (HTTP3 proxy 26, XHTTP3 92, shared H3 12, DoQ 17, MASQUE 20, Hysteria 18). Shared control/message/request header code moved to core/src/h3; seven tests moved with it. CONNECT ignores Content-Length and rejects trailers. QPACK errors/blocking, static/dynamic feedback and critical-stream rules now apply to the proxy entry point.

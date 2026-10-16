@@ -2,26 +2,32 @@
 //! return credit. Credits outlive partial reads and belong to a transport
 //! generation, so reconnecting cannot debit a new connection for old buffers.
 
-use super::Xhttp3Socket;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 // Windows queue policy, not recovered native application-buffer constants.
-pub(super) const MEMBER_LIMIT: usize = 128 * 1024;
-pub(super) const SOCKET_LIMIT: usize = 2 * 1024 * 1024;
-pub(super) const OVERHEAD: usize = 256;
+pub(crate) const MEMBER_LIMIT: usize = 128 * 1024;
+pub(crate) const SOCKET_LIMIT: usize = 2 * 1024 * 1024;
+pub(crate) const OVERHEAD: usize = 256;
+
+/// The actual receive transport owns its resume signal. Credits hold only
+/// a weak link, so completed queues cannot keep a socket/session alive.
+pub(crate) trait Wake: Send + Sync {
+    fn wake_readers(&self);
+}
 
 #[derive(Default)]
-pub(super) struct Quota {
+pub(crate) struct Quota {
     pub charged: AtomicUsize,
     pub waiting: AtomicBool,
-    socket: OnceLock<Weak<Xhttp3Socket>>,
+    socket: OnceLock<Weak<dyn Wake>>,
 }
 
 impl Quota {
-    pub fn bind(&self, socket: &Arc<Xhttp3Socket>) {
+    pub fn bind<T: Wake + 'static>(&self, socket: &Arc<T>) {
         if self.socket.get().is_none() {
-            let _ = self.socket.set(Arc::downgrade(socket));
+            let owner: Arc<dyn Wake> = socket.clone();
+            let _ = self.socket.set(Arc::downgrade(&owner));
         }
     }
 
@@ -60,7 +66,7 @@ impl Quota {
     }
 }
 
-pub(super) struct Credit {
+pub(crate) struct Credit {
     quota: Arc<Quota>,
     member: Arc<AtomicUsize>,
     charged: usize,
@@ -73,16 +79,13 @@ impl Drop for Credit {
         debug_assert!(member >= self.charged && total >= self.charged);
         if self.quota.waiting.swap(false, Ordering::AcqRel) {
             if let Some(socket) = self.quota.socket.get().and_then(Weak::upgrade) {
-                if !socket.closed.load(Ordering::Acquire) {
-                    socket.read_ready.store(true, Ordering::Release);
-                    socket.kick();
-                }
+                socket.wake_readers();
             }
         }
     }
 }
 
-pub(super) struct Chunk {
+pub(crate) struct Chunk {
     // Field order releases the allocation before returning its credit.
     pub data: Vec<u8>,
     pub offset: usize,

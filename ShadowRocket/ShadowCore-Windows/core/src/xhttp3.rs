@@ -64,11 +64,9 @@
 //! copy. Acceptance publishes didWrite; the byte charge and native ACK
 //! gate remain until QUIC releases the last slice after ACK or reset.
 
-mod receive;
-
 use crate::h3;
 use crate::h3::request::{header_step, HeaderStep, Request as ReqSt};
-use crate::h3::{control, message};
+use crate::h3::{control, message, receive};
 use crate::io_util::Stream;
 use crate::quic::Quic;
 use crate::xhttp::send::{self, WritePlan};
@@ -762,6 +760,15 @@ pub(crate) struct Xhttp3Socket {
     c_max_reuse_times: u32,
     h_max_request_times: u32,
     h_max_reusable_secs: u32,
+}
+
+impl receive::Wake for Xhttp3Socket {
+    fn wake_readers(&self) {
+        if !self.closed.load(Ordering::Acquire) {
+            self.read_ready.store(true, Ordering::Release);
+            self.kick();
+        }
+    }
 }
 
 impl Xhttp3Socket {

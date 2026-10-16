@@ -118,7 +118,7 @@
 use super::{Backend, Datagrams, Server};
 use crate::h3;
 use crate::h3::request::{header_step, HeaderStep, Request as ReqSt};
-use crate::h3::{control, message};
+use crate::h3::{control, message, receive};
 use crate::io_util::Stream;
 use crate::quic::Quic;
 use crate::socks::encode_addr_parts;
@@ -350,6 +350,7 @@ impl Http3 {
             nb: AtomicBool::new(false),
             write_closed: AtomicBool::new(false),
             facades: AtomicUsize::new(1),
+            received: Arc::new(AtomicUsize::new(0)),
         });
         sess.open_member(
             member.clone(),
@@ -702,6 +703,8 @@ struct SessionSt {
     decoder_input: Vec<u8>,
     encoder_work: usize,
     resume_reads: HashSet<StreamId>,
+    paused_reads: HashSet<StreamId>,
+    receive: Arc<receive::Quota>,
     got_peer_settings: bool,
     enc_buf: Vec<u8>,
     qpdec: h3::qpack::Decoder,
@@ -740,6 +743,8 @@ impl SessionSt {
             decoder_input: Vec::new(),
             encoder_work: 0,
             resume_reads: HashSet::new(),
+            paused_reads: HashSet::new(),
+            receive: Arc::new(receive::Quota::default()),
             got_peer_settings: false,
             enc_buf: Vec::new(),
             qpdec: h3::qpack::Decoder::new(),
@@ -766,6 +771,7 @@ struct Session {
     kick_wr: Mutex<Option<std::net::UdpSocket>>,
     closed: AtomicBool,
     handshaked: AtomicBool,
+    read_ready: AtomicBool,
     /// `tries` — `reconnect`/`reconnectWithReason:`'s counter.
     tries: AtomicU32,
     /// `reuseTimes` — opens served; `isFull` compares against `max_reuse`.
@@ -785,7 +791,9 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 struct MemberSt {
-    q: VecDeque<u8>,
+    q: VecDeque<receive::Chunk>,
+    queued_bytes: usize,
+    read_signaled: bool,
     ended: bool,
     err: Option<String>,
 }
@@ -802,43 +810,59 @@ struct Member {
     nb: AtomicBool,
     write_closed: AtomicBool,
     facades: AtomicUsize,
+    received: Arc<AtomicUsize>,
 }
 
 impl Member {
-    /// `muxSession:didReadData:withStreamId:` — deliver bytes.
-    fn deliver(&self, data: &[u8]) {
-        if data.is_empty() || self.closed.load(Ordering::Acquire) {
-            return;
+    fn signal_read(&self, st: &mut MemberSt) {
+        if !st.read_signaled && (st.queued_bytes != 0 || st.ended || st.err.is_some()) {
+            st.read_signaled = true;
+            let _ = self.wake_wr.send(&[0]);
         }
-        self.st.lock().unwrap().q.extend(data.iter().copied());
-        self.cv.notify_all();
-        let _ = self.wake_wr.send(&[0]);
     }
 
-    /// `muxSession:didDisconnectWithStreamId:` — drain-then-EOF.
-    fn eof(&self) {
-        self.st.lock().unwrap().ended = true;
+    fn deliver_chunk(&self, chunk: receive::Chunk) {
+        let mut st = self.st.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        st.queued_bytes += chunk.remaining().len();
+        st.q.push_back(chunk);
+        self.signal_read(&mut st);
         self.cv.notify_all();
-        let _ = self.wake_wr.send(&[0]);
+    }
+
+    fn eof(&self) {
+        let mut st = self.st.lock().unwrap();
+        st.ended = true;
+        self.signal_read(&mut st);
+        self.cv.notify_all();
     }
 
     /// Session-level kill — `muxSessionDidDisconnect:withError:` per member.
     fn fail(&self, reason: &str) {
-        self.closed.store(true, Ordering::SeqCst);
-        {
-            let mut st = self.st.lock().unwrap();
-            st.ended = true;
-            st.err = Some(reason.to_string());
-        }
+        self.closed.store(true, Ordering::Release);
+        let mut st = self.st.lock().unwrap();
+        st.ended = true;
+        st.err = Some(reason.to_string());
+        self.signal_read(&mut st);
         self.cv.notify_all();
         self.sess.write_cv.notify_all();
-        let _ = self.wake_wr.send(&[0]);
     }
 
     fn mark_closed(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.eof();
         self.sess.write_cv.notify_all();
+    }
+}
+
+impl receive::Wake for Session {
+    fn wake_readers(&self) {
+        if !self.closed.load(Ordering::Acquire) {
+            self.read_ready.store(true, Ordering::Release);
+            self.kick();
+        }
     }
 }
 
@@ -852,6 +876,7 @@ impl Session {
             kick_wr: Mutex::new(None),
             closed: AtomicBool::new(false),
             handshaked: AtomicBool::new(false),
+            read_ready: AtomicBool::new(false),
             tries: AtomicU32::new(0),
             reuse_times: AtomicU32::new(0),
             max_reuse: 16 + rand_u32() % 16,
@@ -1046,9 +1071,10 @@ impl Session {
             .map(|(_, m)| m)
             .collect();
         for m in members {
-            m.eof();
+            m.mark_closed();
         }
         self.handshaked.store(false, Ordering::SeqCst);
+        self.read_ready.store(false, Ordering::Release);
         self.write_cv.notify_all();
         if let Err(e) = self.start() {
             self.kill_reason(&e.to_string());
@@ -1107,27 +1133,42 @@ impl Read for H3MemberStream {
         let core = &self.core;
         let mut st = core.st.lock().unwrap();
         loop {
-            let n = st.q.len().min(buf.len());
-            if n > 0 {
-                for (i, b) in st.q.drain(..n).enumerate() {
-                    buf[i] = b;
+            self.drain_wake();
+            st.read_signaled = false;
+            if st.queued_bytes != 0 {
+                let mut used = 0;
+                while used < buf.len() {
+                    let Some(front) = st.q.front_mut() else { break };
+                    let n = front.remaining().len().min(buf.len() - used);
+                    buf[used..used + n].copy_from_slice(&front.remaining()[..n]);
+                    front.offset += n;
+                    used += n;
+                    if front.remaining().is_empty() {
+                        st.q.pop_front();
+                    }
                 }
-                self.drain_wake();
-                return Ok(n);
+                st.queued_bytes -= used;
+                if st.q.is_empty() && st.q.capacity() > 4 {
+                    st.q = VecDeque::new();
+                }
+                core.signal_read(&mut st);
+                return Ok(used);
             }
             if let Some(reason) = st.err.clone() {
-                self.drain_wake();
+                core.signal_read(&mut st);
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, reason));
             }
             if st.ended {
-                self.drain_wake();
+                core.signal_read(&mut st);
                 return Ok(0);
             }
-            if let Some(reason) = core.sess.st.lock().unwrap().dead.clone() {
-                self.drain_wake();
-                return Err(io::Error::new(io::ErrorKind::BrokenPipe, reason));
+            if core.sess.closed.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "HTTP/3 session closed",
+                ));
             }
-            if core.nb.load(Ordering::SeqCst) {
+            if core.nb.load(Ordering::Acquire) {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
             st = core.cv.wait(st).unwrap();
@@ -1211,7 +1252,11 @@ impl Drop for H3MemberStream {
             && !self.core.closed.load(Ordering::Acquire);
         self.core.mark_closed();
         if graceful {
-            self.core.st.lock().unwrap().q.clear();
+            {
+                let mut st = self.core.st.lock().unwrap();
+                st.q.clear();
+                st.queued_bytes = 0;
+            }
             self.core
                 .sess
                 .st
@@ -1435,6 +1480,8 @@ fn detach_reader(sess: &Arc<Session>, q: &mut Quic, id: u32) {
             }
             st.blocked.retain(|section| section.sid != sid);
             st.resume_reads.remove(&sid);
+            st.paused_reads.remove(&sid);
+            st.paused_reads.remove(&sid);
             Some((sid, closed))
         })
     };
@@ -1699,6 +1746,59 @@ fn message_error(st: &mut SessionSt, sid: StreamId, error: message::Error) {
     }
 }
 
+struct ReadContext {
+    reader: Option<Arc<Member>>,
+    quota: Arc<receive::Quota>,
+}
+
+impl ReadContext {
+    fn member(&self) -> Option<&Arc<Member>> {
+        self.reader
+            .as_ref()
+            .filter(|member| !member.closed.load(Ordering::Acquire))
+    }
+    fn abandoned(&self) -> bool {
+        self.reader
+            .as_ref()
+            .is_some_and(|member| member.closed.load(Ordering::Acquire))
+    }
+    fn room(&self) -> usize {
+        self.member().map_or(usize::MAX, |member| {
+            self.quota.available_or_arm(&member.received)
+        })
+    }
+}
+
+fn read_context(sess: &Arc<Session>, sid: StreamId) -> ReadContext {
+    let (reader, quota) = {
+        let st = sess.st.lock().unwrap();
+        let reader = st
+            .sid_member
+            .get(&sid)
+            .and_then(|id| sess.members.lock().unwrap().get(id).cloned());
+        (reader, st.receive.clone())
+    };
+    quota.bind(sess);
+    ReadContext { reader, quota }
+}
+
+fn unwrap_data(cfg: &Cfg, ctx: Option<&mut Ctx>, data: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let mut out = Vec::with_capacity(data.len());
+    if cfg.grpc {
+        let ctx = ctx.ok_or("http3 missing grpc receive context")?;
+        ctx.grpc_rx
+            .feed(data, &mut |chunk| out.extend_from_slice(chunk))?;
+    } else if cfg.padding {
+        let ctx = ctx.ok_or("http3 missing padding receive context")?;
+        ctx.pad_rx
+            .feed(data, &mut |chunk| out.extend_from_slice(chunk));
+    } else {
+        out.extend_from_slice(data);
+    }
+    debug_assert!(out.capacity() <= data.len());
+    Ok(out)
+}
+
 fn on_req_readable(sess: &Arc<Session>, q: &mut Quic, sid: StreamId) {
     if sid.initiator() == quinn_proto::Side::Server {
         frame_error(
@@ -1717,13 +1817,15 @@ fn on_req_readable(sess: &Arc<Session>, q: &mut Quic, sid: StreamId) {
         }
         return;
     }
+    let context = read_context(sess, sid);
     let mut scratch = [0; 16384];
     loop {
-        let paused = req_parse(sess, sid);
+        let paused = req_parse_with(sess, sid, &context);
         if send_protocol_error(sess, q) {
             return;
         }
         if paused
+            || context.abandoned()
             || sess
                 .st
                 .lock()
@@ -1734,7 +1836,12 @@ fn on_req_readable(sess: &Arc<Session>, q: &mut Quic, sid: StreamId) {
         {
             return;
         }
-        match q.stream_read(sid, &mut scratch) {
+        let room = context.room().min(scratch.len());
+        if room == 0 {
+            sess.st.lock().unwrap().paused_reads.insert(sid);
+            return;
+        }
+        match q.stream_read(sid, &mut scratch[..room]) {
             Ok(0) => {
                 on_response_end(sess, sid);
                 send_protocol_error(sess, q);
@@ -1777,6 +1884,7 @@ fn on_response_end(sess: &Arc<Session>, sid: StreamId) {
         }
         request.recv_ended = true;
         let closed = request.send_ended;
+        st.paused_reads.remove(&sid);
         (st.sid_member.get(&sid).copied(), closed)
     };
     if let Some(member) = id.and_then(|id| sess.members.lock().unwrap().get(&id).cloned()) {
@@ -1788,9 +1896,17 @@ fn on_response_end(sess: &Arc<Session>, sid: StreamId) {
 }
 
 fn req_parse(sess: &Arc<Session>, sid: StreamId) -> bool {
+    req_parse_with(sess, sid, &read_context(sess, sid))
+}
+
+fn req_parse_with(sess: &Arc<Session>, sid: StreamId, context: &ReadContext) -> bool {
     loop {
+        if context.abandoned() {
+            return false;
+        }
         enum Ev {
-            Data(Vec<u8>),
+            Data(Arc<Member>, receive::Chunk),
+            Fatal(&'static str),
             Header(HeaderStep),
             Error(u64, &'static str),
             Message(message::Error),
@@ -1802,7 +1918,10 @@ fn req_parse(sess: &Arc<Session>, sid: StreamId) -> bool {
             if st.dead.is_some() {
                 return false;
             }
-            let SessionSt { req, qpdec, .. } = &mut *st;
+            st.paused_reads.remove(&sid);
+            let SessionSt {
+                req, qpdec, ctxs, ..
+            } = &mut *st;
             let Some(r) = req.get_mut(&sid) else {
                 return false;
             };
@@ -1810,15 +1929,55 @@ fn req_parse(sess: &Arc<Session>, sid: StreamId) -> bool {
                 return false;
             }
             if r.headers_blocked {
+                st.paused_reads.insert(sid);
                 return true;
             }
             if r.data_rem > 0 {
                 let n = r.data_rem.min(r.buf.len() as u64) as usize;
                 if n == 0 {
                     Ev::Wait
-                } else {
+                } else if let Some(member) = context.member() {
+                    let room = context.quota.available_or_arm(&member.received);
+                    let n = n.min(room);
+                    if n == 0 {
+                        st.paused_reads.insert(sid);
+                        return true;
+                    }
+                    let transfer = !sess.cfg.grpc
+                        && !sess.cfg.padding
+                        && n == r.buf.len()
+                        && r.buf.capacity() <= room
+                        && r.buf.capacity() <= n.saturating_mul(2);
+                    let retained = if transfer { r.buf.capacity() } else { n };
+                    let credit = context
+                        .quota
+                        .reserve(&member.received, retained)
+                        .expect("one receive producer; readers only return credit");
+                    let output = if transfer {
+                        Ok(std::mem::take(&mut r.buf))
+                    } else {
+                        let result = unwrap_data(&sess.cfg, ctxs.get_mut(&member.id), &r.buf[..n]);
+                        r.buf.drain(..n);
+                        result
+                    };
                     r.data_rem -= n as u64;
-                    Ev::Data(r.buf.drain(..n).collect())
+                    match output {
+                        Ok(data) if !data.is_empty() => {
+                            Ev::Data(member.clone(), receive::Chunk::new(data, credit))
+                        }
+                        Ok(_) => {
+                            drop(credit);
+                            Ev::Again
+                        }
+                        Err(reason) => {
+                            drop(credit);
+                            Ev::Fatal(reason)
+                        }
+                    }
+                } else {
+                    r.buf.drain(..n);
+                    r.data_rem -= n as u64;
+                    Ev::Again
                 }
             } else if let Some((typ, len)) = r.cur {
                 if typ == h3::FRAME_HEADERS {
@@ -1886,7 +2045,11 @@ fn req_parse(sess: &Arc<Session>, sid: StreamId) -> bool {
                 message_error(&mut sess.st.lock().unwrap(), sid, error);
                 return false;
             }
-            Ev::Data(data) => on_req_data(sess, sid, &data),
+            Ev::Data(member, chunk) => member.deliver_chunk(chunk),
+            Ev::Fatal(reason) => {
+                sess.kill_reason(reason);
+                return false;
+            }
             Ev::Header(HeaderStep::Wait) => return false,
             Ev::Header(HeaderStep::RejectStatus) => {
                 on_bad_status(sess, sid);
@@ -1913,47 +2076,31 @@ fn req_parse(sess: &Arc<Session>, sid: StreamId) -> bool {
                     return false;
                 }
                 st.blocked.push_back(BlockedSection { sid, prefix });
+                st.paused_reads.insert(sid);
                 return true;
             }
         }
     }
 }
 
-/// A DATA extent on a request stream — `notifyDidReadData:` dispatches
-/// through the ctx's grpc/padding parser or delivers raw. Member delivery
-/// runs after `st` drops — the reader holds `member.st` while checking
-/// `sess.st`, so `sess.st` must never be held across `deliver`.
+#[cfg(test)]
 fn on_req_data(sess: &Arc<Session>, sid: StreamId, data: &[u8]) {
-    let (member, chunks, parse_err) = {
-        let mut st = sess.st.lock().unwrap();
-        let Some(&id) = st.sid_member.get(&sid) else {
-            return;
-        };
-        let member = sess.members.lock().unwrap().get(&id).cloned();
-        let mut chunks: Vec<Vec<u8>> = Vec::new();
-        let parse_err = if sess.cfg.grpc {
-            st.ctxs
-                .get_mut(&id)
-                .and_then(|c| c.grpc_rx.feed(data, &mut |d| chunks.push(d.to_vec())).err())
-        } else if sess.cfg.padding {
-            if let Some(c) = st.ctxs.get_mut(&id) {
-                c.pad_rx.feed(data, &mut |d| chunks.push(d.to_vec()));
-            }
-            None
-        } else {
-            chunks.push(data.to_vec());
-            None
-        };
-        (member, chunks, parse_err)
-    };
-    if let Some(reason) = parse_err {
-        sess.kill_reason(reason);
+    if data.is_empty() {
         return;
     }
-    if let Some(m) = member {
-        for c in chunks {
-            m.deliver(&c);
-        }
+    let context = read_context(sess, sid);
+    let Some(member) = context.member() else {
+        return;
+    };
+    let credit = context.quota.reserve(&member.received, data.len()).unwrap();
+    let output = {
+        let mut st = sess.st.lock().unwrap();
+        unwrap_data(&sess.cfg, st.ctxs.get_mut(&member.id), data)
+    };
+    match output {
+        Ok(data) if !data.is_empty() => member.deliver_chunk(receive::Chunk::new(data, credit)),
+        Ok(_) => {}
+        Err(reason) => sess.kill_reason(reason),
     }
 }
 
@@ -2297,9 +2444,22 @@ fn h3s_pump(mut q: Quic, kick_rd: std::net::UdpSocket, sess: Arc<Session>) {
             return;
         }
         apply_ops(&sess, &mut q);
-        let resumed: Vec<_> = sess.st.lock().unwrap().resume_reads.drain().collect();
+        let resumed = {
+            let mut st = sess.st.lock().unwrap();
+            let mut ready: HashSet<_> = st.resume_reads.drain().collect();
+            if sess.read_ready.swap(false, Ordering::AcqRel) {
+                ready.extend(st.paused_reads.iter().copied());
+            }
+            ready
+        };
         for sid in resumed {
             on_req_readable(&sess, &mut q, sid);
+        }
+        {
+            let st = sess.st.lock().unwrap();
+            if st.paused_reads.is_empty() {
+                st.receive.waiting.store(false, Ordering::Release);
+            }
         }
         maybe_dequeue(&sess);
         flush_send(&sess, &mut q);
@@ -2750,6 +2910,10 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     }
 
     fn meta_fixture() -> (Arc<Session>, H3MemberStream, StreamId) {
+        meta_fixture_mode(false, false)
+    }
+
+    fn meta_fixture_mode(padding: bool, grpc: bool) -> (Arc<Session>, H3MemberStream, StreamId) {
         let sess = Arc::new(Session {
             cfg: Arc::new(Cfg {
                 host: "h".into(),
@@ -2760,8 +2924,8 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 pin: None,
                 keepalive: 30,
                 cc: String::new(),
-                grpc: false,
-                padding: false,
+                grpc,
+                padding,
                 trust_tunnel: false,
                 auth: None,
                 uot: 0,
@@ -2771,6 +2935,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             kick_wr: Mutex::new(None),
             closed: AtomicBool::new(false),
             handshaked: AtomicBool::new(true),
+            read_ready: AtomicBool::new(false),
             tries: AtomicU32::new(0),
             reuse_times: AtomicU32::new(0),
             max_reuse: 31,
@@ -2790,6 +2955,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             nb: AtomicBool::new(true),
             write_closed: AtomicBool::new(false),
             facades: AtomicUsize::new(1),
+            received: Arc::new(AtomicUsize::new(0)),
         });
         sess.members.lock().unwrap().insert(7, member.clone());
         let sid = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 0);
@@ -2953,6 +3119,96 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     }
 
     #[test]
+    fn http3_receive_body_queue_pauses_and_recovers() {
+        let (sess, mut stream, sid) = meta_fixture();
+        meta_headers(&sess, sid, &[0, 0, 0xd9]);
+        let payload: Vec<_> = (0..400_000).map(|n| (n % 251) as u8).collect();
+        sess.st.lock().unwrap().req.get_mut(&sid).unwrap().buf = h3::frame(0, &payload);
+        assert!(
+            req_parse(&sess, sid),
+            "the application queue must stop granting receive credit"
+        );
+        let mut actual = Vec::new();
+        let mut chunk = [0; 32768];
+        while actual.len() < payload.len() {
+            let n = stream.read(&mut chunk).unwrap();
+            assert!(n > 0);
+            actual.extend_from_slice(&chunk[..n]);
+            req_parse(&sess, sid);
+        }
+        assert_eq!(actual, payload);
+    }
+
+    #[test]
+    fn http3_receive_partial_read_keeps_credit_and_level_readiness() {
+        let (sess, mut stream, sid) = meta_fixture();
+        meta_headers(&sess, sid, &[0, 0, 0xd9]);
+        let data = vec![0x5a; 32768];
+        let pointer = data.as_ptr() as usize;
+        {
+            let mut st = sess.st.lock().unwrap();
+            let r = st.req.get_mut(&sid).unwrap();
+            r.data_rem = data.len() as u64;
+            r.buf = data;
+        }
+        assert!(!req_parse(&sess, sid));
+        let retained = stream
+            .core
+            .st
+            .lock()
+            .unwrap()
+            .q
+            .front()
+            .unwrap()
+            .data
+            .as_ptr() as usize;
+        assert_eq!(retained, pointer);
+        stream.read_exact(&mut [0; 1]).unwrap();
+        assert_eq!(
+            stream.core.received.load(Ordering::Acquire),
+            32768 + receive::OVERHEAD
+        );
+        let mut fds = Vec::new();
+        stream.poll_stream_set(&mut fds, true, false).unwrap();
+        assert_eq!(crate::poller::poll(&mut fds, 0).unwrap(), 1);
+        stream.read_exact(&mut [0; 32767]).unwrap();
+        assert_eq!(stream.core.received.load(Ordering::Acquire), 0);
+        assert_eq!(crate::poller::poll(&mut fds, 0).unwrap(), 0);
+        stream.core.eof();
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        assert_eq!(crate::poller::poll(&mut fds, 0).unwrap(), 1);
+    }
+
+    #[test]
+    fn http3_receive_transformed_fragments_coalesce_under_one_credit() {
+        for (padding, grpc) in [(true, false), (false, true)] {
+            let (sess, mut stream, sid) = meta_fixture_mode(padding, grpc);
+            meta_headers(&sess, sid, &[0, 0, 0xd9]);
+            let (wire, expected) = if padding {
+                let mut wire = [0, 1, 2, b'x', 0, 0].repeat(8);
+                wire.extend_from_slice(b"raw");
+                let mut expected = vec![b'x'; 8];
+                expected.extend_from_slice(b"raw");
+                (wire, expected)
+            } else {
+                (
+                    [0, 0, 0, 0, 3, 0x0a, 1, b'x'].repeat(5000),
+                    vec![b'x'; 5000],
+                )
+            };
+            sess.st.lock().unwrap().req.get_mut(&sid).unwrap().buf = h3::frame(0, &wire);
+            assert!(!req_parse(&sess, sid));
+            let chunks = stream.core.st.lock().unwrap().q.len();
+            assert_eq!(chunks, 1);
+            assert!(stream.core.received.load(Ordering::Acquire) <= receive::MEMBER_LIMIT);
+            let mut data = vec![0; expected.len()];
+            stream.read_exact(&mut data).unwrap();
+            assert_eq!(data, expected);
+            assert_eq!(stream.core.received.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
     fn padding_send_wrap() {
         // First eight payloads get `[len:2BE][padLen][payload][pad]`; the
         // ninth goes raw — submitPayload's ctx+30 counter.
@@ -2977,6 +3233,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             kick_wr: Mutex::new(None),
             closed: AtomicBool::new(false),
             handshaked: AtomicBool::new(true),
+            read_ready: AtomicBool::new(false),
             tries: AtomicU32::new(0),
             reuse_times: AtomicU32::new(0),
             max_reuse: 31,
