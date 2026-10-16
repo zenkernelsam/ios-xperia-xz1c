@@ -2,6 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### HTTP3 proxy idle retirement and pool admission released — aa7bf59c
+
+- Current source `aa7bf59c91e235d654cfec23c6ecc6810fd1d352407dd21ed813c90cb3ac861a`; 44 selected direct HTTP3 tests pass, including six idle/pool checks. Queued opens count once; 16 concurrent opens stay within eight members per session. Idle expiry and registration share the state lock; accepted/ACK-owned output stays active. No extra timer thread; separate idle mutex removed; retired pool references release without another lookup.
+- Baseline verified duplex completion still retained the exact QUIC port after 13 seconds. Release `http3-idle-v1`: build/import 0 / 224.83 s, 12,193,792 B, SHA `67eee9ed5a831c6bdaabda788ca30c0873cef5f0679f32c8ffab5041a734f7b3`, no libunwind DLL. Autonomous expiry 10.125 s. Active upload/download holds of 13 s recover all 64 MiB/SHA/FIN with private growth 258,048 / 692,224 B. Half-close upload passes. `http3-idle-release-v1-assessment.json`; report `docs/HTTP3_IDLE_POOL_2026-10-16.md`. All owned jobs terminal.
+- NEXT DNS H3 independent QPACK/body/FIN state and streaming bounds; original full suite and original runtime not newly verified. Complete GOAWAY/peer limits, concurrency/long-run/loss/reordering/256-flow and older unrelated failures remain open. Do not restart the 79-document review. Goal WORKING.
+
 ### HTTP3 proxy send admission, flush and ACK ownership released — 3daf16a5
 
 - Current source `3daf16a5e67e5e48cd0c2eb0c76f7d41e5fc60923513aa52163e698e4549796f`; 202 selected tests pass (HTTP3 proxy 38, XHTTP3 89, H3 15, shared send budget 5, DoQ 17, MASQUE 20, Hysteria 18). Original three send tests failed; final nine cover bounded large/pre-handshake writes, stable flush snapshots, in-place framing, retained-slice cancellation, independent writer notifications, cancellation wake and actual QUIC ACK release.

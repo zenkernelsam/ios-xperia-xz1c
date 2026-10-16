@@ -128,7 +128,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 /// `notifyDidWriteData` — suspend member writes at `>= 0x41` ack-queued packets.
@@ -310,15 +310,17 @@ pub fn new(srv: &Server) -> Result<Box<dyn Backend>, String> {
             auth: proxy_auth(&srv.user, &srv.password),
             uot: srv.uot,
         }),
-        pool: Mutex::new(VecDeque::new()),
+        pool: Arc::new(Mutex::new(VecDeque::new())),
         next_member: AtomicU32::new(1),
     }))
 }
 
+type SessionPool = Mutex<VecDeque<Arc<Session>>>;
+
 struct Http3 {
     cfg: Arc<Cfg>,
     /// `DLWMuxSessionGroup`'s session map — pooled conns, first-fit reuse.
-    pool: Mutex<VecDeque<Arc<Session>>>,
+    pool: Arc<SessionPool>,
     /// `DLWMuxManager nextStreamId` — logical member ids.
     next_member: AtomicU32,
 }
@@ -326,42 +328,49 @@ struct Http3 {
 impl Http3 {
     /// `sessionWithServer:` — reuse the first non-full live session, else
     /// spawn. Pool-mode keeps full sessions listed; expired/dead ones drop.
-    fn session(&self) -> io::Result<Arc<Session>> {
-        let mut pool = self.pool.lock().expect("h3 pool");
+    fn session(&self, pool: &mut VecDeque<Arc<Session>>) -> io::Result<Arc<Session>> {
         pool.retain(|s| s.alive());
         if let Some(s) = pool.iter().find(|s| !s.is_full()) {
             return Ok(s.clone());
         }
-        let s = Session::spawn(&self.cfg)?;
+        let s = Session::spawn(&self.cfg, Arc::downgrade(&self.pool))?;
         pool.push_back(s.clone());
         Ok(s)
     }
 
     fn open_member(&self, auth_str: &str) -> io::Result<Box<dyn Stream>> {
-        let sess = self.session()?;
-        let id = self.next_member.fetch_add(1, Ordering::SeqCst).max(1);
-        let (wake_rd, wake_wr) = crate::mux_cool::wake_pair()?;
-        let member = Arc::new(Member {
-            sess: sess.clone(),
-            id,
-            st: Mutex::new(MemberSt::default()),
-            cv: Condvar::new(),
-            wake_wr,
-            closed: AtomicBool::new(false),
-            opened: AtomicBool::new(false),
-            nb: AtomicBool::new(false),
-            write_closed: AtomicBool::new(false),
-            facades: AtomicUsize::new(1),
-            received: Arc::new(AtomicUsize::new(0)),
-            writable: Arc::new(Condvar::new()),
-            #[cfg(test)]
-            wait_probe: OnceLock::new(),
-        });
-        sess.open_member(
-            member.clone(),
-            proxy_blob(auth_str, self.cfg.auth.as_deref().unwrap_or("")),
-        );
-        Ok(Box::new(H3MemberStream::new(member, wake_rd)))
+        // Select and register under one pool lock so concurrent callers cannot
+        // all take the eighth member slot. The pump never holds st while
+        // removing a session from this pool.
+        let mut pool = self.pool.lock().expect("h3 pool");
+        loop {
+            let sess = self.session(&mut pool)?;
+            let id = self.next_member.fetch_add(1, Ordering::SeqCst).max(1);
+            let (wake_rd, wake_wr) = crate::mux_cool::wake_pair()?;
+            let member = Arc::new(Member {
+                sess: sess.clone(),
+                id,
+                st: Mutex::new(MemberSt::default()),
+                cv: Condvar::new(),
+                wake_wr,
+                closed: AtomicBool::new(false),
+                opened: AtomicBool::new(false),
+                nb: AtomicBool::new(false),
+                write_closed: AtomicBool::new(false),
+                facades: AtomicUsize::new(1),
+                received: Arc::new(AtomicUsize::new(0)),
+                writable: Arc::new(Condvar::new()),
+                #[cfg(test)]
+                wait_probe: OnceLock::new(),
+            });
+            if !sess.open_member(
+                member.clone(),
+                proxy_blob(auth_str, self.cfg.auth.as_deref().unwrap_or("")),
+            ) {
+                continue;
+            }
+            return Ok(Box::new(H3MemberStream::new(member, wake_rd)));
+        }
     }
 }
 
@@ -694,6 +703,7 @@ impl GrpcRx {
 // ---------------------------------------------------------------------------
 
 struct SessionSt {
+    empty_since: Option<Instant>,
     send: send::Budget,
     ops: VecDeque<Op>,
     /// `writeQueue`.
@@ -744,6 +754,7 @@ struct SessionSt {
 impl SessionSt {
     fn new() -> Self {
         SessionSt {
+            empty_since: Some(Instant::now()),
             send: send::Budget::default(),
             ops: VecDeque::new(),
             write_q: VecDeque::new(),
@@ -785,6 +796,7 @@ impl SessionSt {
 
 struct Session {
     cfg: Arc<Cfg>,
+    pool: Weak<SessionPool>,
     st: Mutex<SessionSt>,
     /// `contextList`'s live member set — every ctx's logical owner.
     members: Mutex<HashMap<u32, Arc<Member>>>,
@@ -798,9 +810,6 @@ struct Session {
     reuse_times: AtomicU32,
     /// `maxReuseTimes` — `16 + arc4random_uniform(16)`.
     max_reuse: u32,
-    /// `idleSince` — set when `total` drops to zero; `shouldRemove` is
-    /// `idleTimeout` (10s) past this mark, or `reuseTimes > max && !total`.
-    empty_since: Mutex<Option<Instant>>,
 }
 
 /// `idleTimeout` — the binary's default ten seconds.
@@ -936,9 +945,10 @@ impl receive::Wake for Session {
 
 impl Session {
     /// `init` + `start` — build the conn state and spawn the pump.
-    fn spawn(cfg: &Arc<Cfg>) -> io::Result<Arc<Session>> {
+    fn spawn(cfg: &Arc<Cfg>, pool: Weak<SessionPool>) -> io::Result<Arc<Session>> {
         let sess = Arc::new(Session {
             cfg: cfg.clone(),
+            pool,
             st: Mutex::new(SessionSt::new()),
             members: Mutex::new(HashMap::new()),
             kick_wr: Mutex::new(None),
@@ -948,7 +958,6 @@ impl Session {
             tries: AtomicU32::new(0),
             reuse_times: AtomicU32::new(0),
             max_reuse: 16 + rand_u32() % 16,
-            empty_since: Mutex::new(Some(Instant::now())),
         });
         sess.start()?;
         Ok(sess)
@@ -992,40 +1001,51 @@ impl Session {
         self.reuse_times.load(Ordering::SeqCst) > self.max_reuse || self.total() > 7
     }
 
-    /// `total` — live members + queued opens (`streamIds | queueStreamIds`).
+    /// Native active/queued sets are disjoint. Our registry already includes
+    /// queued opens, so counting Op::Open again would halve pool capacity.
     fn total(&self) -> usize {
-        let live = self.members.lock().unwrap().len();
-        let queued = self
-            .st
-            .lock()
-            .unwrap()
-            .ops
-            .iter()
-            .filter(|o| matches!(o, Op::Open(..)))
-            .count();
-        live + queued
+        self.members.lock().unwrap().len()
     }
 
     /// Pool-pick eligibility — `closed`/`dead`/`shouldRemove` gates:
     /// `idleTimeout` once empty, or `reuseTimes > max` with nothing live.
     fn alive(&self) -> bool {
-        if self.closed.load(Ordering::SeqCst) || self.st.lock().unwrap().dead.is_some() {
-            return false;
+        let st = self.st.lock().unwrap();
+        !self.closed.load(Ordering::Acquire) && st.dead.is_none() && !st.goaway
+    }
+
+    /// The existing pump owns this deadline. Pending work and lower-owned
+    /// allocations keep the session active even after its last facade drops.
+    /// Checking expiry and blocking new registration share the state lock.
+    fn check_idle(&self, now: Instant) -> Result<Option<Instant>, ()> {
+        let mut st = self.st.lock().unwrap();
+        if st.dead.is_some() || self.closed.load(Ordering::Acquire) {
+            return Err(());
         }
-        if self.total() > 0 {
-            *self.empty_since.lock().unwrap() = None;
-            return true;
+        let active = !self.members.lock().unwrap().is_empty()
+            || !st.ops.is_empty()
+            || !st.req.is_empty()
+            || !st.write_q.is_empty()
+            || st.current.is_some()
+            || !st.send_bufs.is_empty()
+            || !st.ack_q.is_empty()
+            || st.send.charged != 0
+            || !st.dec_out.is_empty();
+        if active {
+            st.empty_since = None;
+            return Ok(None);
         }
-        if self.reuse_times.load(Ordering::SeqCst) > self.max_reuse {
-            return false;
-        }
-        let mut since = self.empty_since.lock().unwrap();
-        match *since {
-            Some(t) => t.elapsed() < IDLE_TIMEOUT,
-            None => {
-                *since = Some(Instant::now());
-                true
-            }
+        let since = *st.empty_since.get_or_insert(now);
+        let deadline = if st.goaway || self.reuse_times.load(Ordering::Acquire) > self.max_reuse {
+            now
+        } else {
+            since + IDLE_TIMEOUT
+        };
+        if now >= deadline {
+            st.dead = Some("HTTP/3 idle session retired".into());
+            Err(())
+        } else {
+            Ok(Some(deadline))
         }
     }
 
@@ -1036,22 +1056,23 @@ impl Session {
     }
 
     /// `addStream:` → member registered, `submitProxyPayload:` queued.
-    fn open_member(&self, member: Arc<Member>, blob: Vec<u8>) {
-        if !self.alive() {
-            member.fail("http3 session is closed");
-            return;
-        }
-        self.reuse_times.fetch_add(1, Ordering::SeqCst);
-        self.members
-            .lock()
-            .unwrap()
-            .insert(member.id, member.clone());
+    fn open_member(&self, member: Arc<Member>, blob: Vec<u8>) -> bool {
         {
             let mut st = self.st.lock().unwrap();
+            if self.closed.load(Ordering::Acquire) || st.dead.is_some() || st.goaway {
+                return false;
+            }
+            self.members
+                .lock()
+                .unwrap()
+                .insert(member.id, member.clone());
+            self.reuse_times.fetch_add(1, Ordering::SeqCst);
+            st.empty_since = None;
             st.send.attach(member.id, member.writable.clone());
             st.ops.push_back(Op::Open(member.id, blob));
         }
         self.kick();
+        true
     }
 
     fn write_member(&self, member: &Member, data: &[u8]) -> io::Result<usize> {
@@ -1082,12 +1103,12 @@ impl Session {
     /// `closeStreamWithId:` — queued onto the pump; the member half is
     /// already torn down by the caller (`mark_closed`).
     fn close_member(&self, id: u32) {
-        self.members.lock().unwrap().remove(&id);
-        if self.closed.load(Ordering::SeqCst) {
-            return;
-        }
         {
             let mut st = self.st.lock().unwrap();
+            self.members.lock().unwrap().remove(&id);
+            if self.closed.load(Ordering::SeqCst) {
+                return;
+            }
             cancel_queued(&mut st, id, true);
             st.ops.push_back(Op::Close(id));
         }
@@ -1156,6 +1177,13 @@ impl Session {
             m.fail(reason);
         }
         self.kick();
+        if let Some(pool) = self.pool.upgrade() {
+            let mut pool = pool.lock().unwrap();
+            pool.retain(|session| !std::ptr::eq(session.as_ref(), self));
+            if pool.is_empty() {
+                *pool = VecDeque::new();
+            }
+        }
     }
 }
 
@@ -2685,9 +2713,30 @@ fn h3s_pump(mut q: Quic, kick_rd: std::net::UdpSocket, sess: Arc<Session>) {
                 }
             }
         }
-        // `updateFlushTimer` — poll until the QUIC expiry (or readability).
+        if send_protocol_error(&sess, &mut q) {
+            return;
+        }
+        let idle_deadline = match sess.check_idle(Instant::now()) {
+            Ok(deadline) => deadline,
+            Err(()) => {
+                let reason = sess
+                    .st
+                    .lock()
+                    .unwrap()
+                    .dead
+                    .clone()
+                    .unwrap_or_else(|| "HTTP/3 session closed".into());
+                q.close_application(0, &reason);
+                sess.kill_reason(&reason);
+                return;
+            }
+        };
+        // Poll once for the earlier transport or empty-session deadline.
         let timeout_ms = q
             .poll_timeout()
+            .into_iter()
+            .chain(idle_deadline)
+            .min()
             .map(|t| {
                 t.saturating_duration_since(Instant::now())
                     .as_millis()
@@ -3123,6 +3172,14 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     }
 
     fn meta_fixture_mode(padding: bool, grpc: bool) -> (Arc<Session>, H3MemberStream, StreamId) {
+        meta_fixture_pool(padding, grpc, Weak::new())
+    }
+
+    fn meta_fixture_pool(
+        padding: bool,
+        grpc: bool,
+        pool: Weak<SessionPool>,
+    ) -> (Arc<Session>, H3MemberStream, StreamId) {
         let sess = Arc::new(Session {
             cfg: Arc::new(Cfg {
                 host: "h".into(),
@@ -3139,6 +3196,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 auth: None,
                 uot: 0,
             }),
+            pool,
             st: Mutex::new(SessionSt::new()),
             members: Mutex::new(HashMap::new()),
             kick_wr: Mutex::new(None),
@@ -3148,7 +3206,6 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             tries: AtomicU32::new(0),
             reuse_times: AtomicU32::new(0),
             max_reuse: 31,
-            empty_since: Mutex::new(None),
         });
         let (wake_rd, wake_wr) = crate::mux_cool::wake_pair().unwrap();
         let member = Arc::new(Member {
@@ -3190,6 +3247,146 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             );
         }
         (sess, H3MemberStream::new(member, wake_rd), sid)
+    }
+
+    #[test]
+    fn http3_idle_queued_open_counts_once() {
+        let (sess, stream, _) = meta_fixture();
+        sess.st
+            .lock()
+            .unwrap()
+            .ops
+            .push_back(Op::Open(7, proxy_blob("h:1", "")));
+        let total = sess.total();
+        sess.kill_reason("test complete");
+        drop(stream);
+        assert_eq!(total, 1, "registered queued member was counted twice");
+    }
+
+    #[test]
+    fn http3_idle_concurrent_pool_opens_keep_eight_members_per_session() {
+        let fixtures: Vec<_> = (0..3).map(|_| meta_fixture()).collect();
+        let backend = Http3 {
+            cfg: fixtures[0].0.cfg.clone(),
+            pool: Arc::new(Mutex::new(fixtures.iter().map(|f| f.0.clone()).collect())),
+            next_member: AtomicU32::new(100),
+        };
+        let barrier = std::sync::Barrier::new(16);
+        let streams = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..16)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        backend.open_member("example.com:443").unwrap()
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|job| job.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let counts: Vec<_> = fixtures.iter().map(|f| f.0.total()).collect();
+        for (session, _, _) in &fixtures {
+            session.kill_reason("test complete");
+        }
+        drop(streams);
+        assert_eq!(counts, vec![8, 8, 3]);
+    }
+
+    #[test]
+    fn http3_idle_deadline_restarts_after_activity_and_rejects_late_open() {
+        let (sess, stream, _) = meta_fixture();
+        let now = Instant::now();
+        sess.members.lock().unwrap().clear();
+        *sess.st.lock().unwrap() = SessionSt::new();
+        sess.st.lock().unwrap().empty_since = None;
+        assert_eq!(sess.check_idle(now), Ok(Some(now + IDLE_TIMEOUT)));
+        assert_eq!(
+            sess.check_idle(now + Duration::from_secs(9)),
+            Ok(Some(now + IDLE_TIMEOUT))
+        );
+        assert!(sess.open_member(stream.core.clone(), proxy_blob("h:1", "")));
+        assert_eq!(sess.check_idle(now + Duration::from_secs(13)), Ok(None));
+        sess.close_member(7);
+        {
+            let mut st = sess.st.lock().unwrap();
+            st.ops.clear();
+            st.send.kill();
+        }
+        let ended = now + Duration::from_secs(14);
+        assert_eq!(sess.check_idle(ended), Ok(Some(ended + IDLE_TIMEOUT)));
+        assert_eq!(sess.check_idle(ended + IDLE_TIMEOUT), Err(()));
+        assert!(!sess.open_member(stream.core.clone(), proxy_blob("h:1", "")));
+        sess.kill_reason("test complete");
+    }
+
+    #[test]
+    fn http3_idle_ack_owned_output_survives_without_member_registry() {
+        let (sess, mut stream, _) = meta_fixture();
+        stream.write_all(&[0x5a; 32768]).unwrap();
+        {
+            let mut st = sess.st.lock().unwrap();
+            let Some(Op::Write(id, pending)) = st.ops.pop_front() else {
+                panic!()
+            };
+            submit_payload_locked(&sess.cfg, &mut st, id, pending);
+        }
+        maybe_dequeue(&sess);
+        let retained = {
+            let mut st = sess.st.lock().unwrap();
+            let retained = st.ack_q.front().unwrap().bytes.clone();
+            st.ack_q.front_mut().unwrap().accepted = true;
+            st.send_bufs.clear();
+            st.req.clear();
+            retained
+        };
+        sess.members.lock().unwrap().clear();
+        let now = Instant::now();
+        assert_eq!(sess.check_idle(now + Duration::from_secs(13)), Ok(None));
+        drop(retained);
+        retire_acked(&mut sess.st.lock().unwrap());
+        assert_eq!(
+            sess.check_idle(now + Duration::from_secs(14)),
+            Ok(Some(now + Duration::from_secs(24)))
+        );
+        sess.kill_reason("test complete");
+    }
+
+    #[test]
+    fn http3_idle_retirement_clears_the_pool_without_another_lookup() {
+        let pool = Arc::new(Mutex::new(VecDeque::new()));
+        let (sess, stream, _) = meta_fixture_pool(false, false, Arc::downgrade(&pool));
+        pool.lock().unwrap().push_back(sess.clone());
+        let weak = Arc::downgrade(&sess);
+        sess.kill_reason("test complete");
+        assert!(pool.lock().unwrap().is_empty());
+        drop(stream);
+        drop(sess);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn http3_idle_reuse_limit_and_goaway_wait_for_active_streams() {
+        for goaway in [false, true] {
+            let (sess, stream, _) = meta_fixture();
+            if goaway {
+                sess.st.lock().unwrap().goaway = true;
+            } else {
+                sess.reuse_times
+                    .store(sess.max_reuse + 1, Ordering::Release);
+            }
+            let now = Instant::now();
+            assert_eq!(sess.check_idle(now + Duration::from_secs(13)), Ok(None));
+            sess.members.lock().unwrap().clear();
+            {
+                let mut st = sess.st.lock().unwrap();
+                st.req.clear();
+                st.send.kill();
+            }
+            assert_eq!(sess.check_idle(now + Duration::from_secs(14)), Err(()));
+            sess.kill_reason("test complete");
+            drop(stream);
+        }
     }
 
     fn meta_headers(sess: &Arc<Session>, sid: StreamId, block: &[u8]) {
@@ -3684,7 +3881,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             tries: AtomicU32::new(0),
             reuse_times: AtomicU32::new(0),
             max_reuse: 31,
-            empty_since: Mutex::new(None),
+            pool: Weak::new(),
         };
         let sess = Arc::new(sess);
         let sid = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 0);
