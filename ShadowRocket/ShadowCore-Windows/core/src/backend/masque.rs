@@ -790,19 +790,22 @@ fn rustls_config(cfg: &MasqueCfg, alpn: &[u8]) -> io::Result<rustls::ClientConfi
 // H3 session — `masque_quic_*` + `masque_h3_*` over the tree's quinn wrapper.
 // ---------------------------------------------------------------------------
 
+/// Native masque_h3_init uses nghttp3 defaults, then sets both flag bytes
+/// at settings+32/+33. Dynamic capacity/blocked count remain zero.
+fn masque_h3_settings() -> Vec<u8> {
+    let mut out = Vec::new();
+    for (id, value) in [(6, (1u64 << 62) - 1), (1, 0), (7, 0), (0x33, 1), (8, 1)] {
+        h3::put_varint(&mut out, id);
+        h3::put_varint(&mut out, value);
+    }
+    out
+}
+
 struct H3Dev {
     q: Quic,
     /// CONNECT bidi stream — `session+520`.
     sid: Option<StreamId>,
-    fresh_uni: VecDeque<StreamId>,
-    /// Classified peer uni streams.
-    ctrl_stream: Option<StreamId>,
-    enc_stream: Option<StreamId>,
-    ctrl_buf: Vec<u8>,
-    enc_buf: Vec<u8>,
-    /// HEADERS bytes accumulated on the connect stream (pre-connect).
-    resp: Vec<u8>,
-    qpack: qpack::Decoder,
+    h3: h3::client::Client,
     /// Peer SETTINGS seen (`*(a3+688)`) — gates `submit_connect`.
     settings_seen: bool,
     connected: bool,
@@ -826,10 +829,10 @@ impl H3Dev {
         let remote = resolve(cfg.dial.host(), cfg.dial.port())
             .map_err(|_| invalid("invalid server address"))?;
         let tls = rustls_config(cfg, b"h3")?;
-        let transport = quic::transport_config(cfg.keepalive_s, cfg.cc);
+        let transport = quic::transport_config_mtu(cfg.keepalive_s, cfg.cc, WIRE_MTU as u16);
         // `masque_session_create` failure → closeWithReason:@"failed to
         // create session" (relay socket + ngtcp2 session alloc).
-        let mut q = Quic::new(remote, &cfg.sni, Arc::new(tls), transport)
+        let mut q = Quic::new_mtu(remote, &cfg.sni, Arc::new(tls), transport, WIRE_MTU as u16)
             .map_err(|_| invalid("failed to create session"))?;
         // `masque_session_start` ∉ {-9,0} → `start failed => %s`. A conn
         // lost during the handshake already carries its named literal
@@ -844,13 +847,7 @@ impl H3Dev {
         let mut d = H3Dev {
             q,
             sid: None,
-            fresh_uni: VecDeque::new(),
-            ctrl_stream: None,
-            enc_stream: None,
-            ctrl_buf: Vec::new(),
-            enc_buf: Vec::new(),
-            resp: Vec::new(),
-            qpack: qpack::Decoder::new(),
+            h3: h3::client::Client::with_qpack_capacity(true, 0),
             settings_seen: false,
             connected: false,
             routes_sent: false,
@@ -886,8 +883,9 @@ impl H3Dev {
             .ok_or_else(|| invalid("masque: no uni stream for control"))?;
         let mut head = Vec::new();
         h3::put_varint(&mut head, h3::STREAM_CONTROL);
-        head.extend_from_slice(&h3::frame(h3::FRAME_SETTINGS, &h3::settings_payload()));
+        head.extend_from_slice(&h3::frame(h3::FRAME_SETTINGS, &masque_h3_settings()));
         self.write_all(ctrl, &head)?;
+        self.h3.local_stream(h3::STREAM_CONTROL, ctrl);
         for typ in [h3::STREAM_QPACK_ENC, h3::STREAM_QPACK_DEC] {
             let id = self
                 .q
@@ -896,6 +894,7 @@ impl H3Dev {
             let mut t = Vec::new();
             h3::put_varint(&mut t, typ);
             self.write_all(id, &t)?;
+            self.h3.local_stream(typ, id);
         }
         Ok(())
     }
@@ -932,6 +931,7 @@ impl H3Dev {
         let head = h3::frame(h3::FRAME_HEADERS, &block);
         self.write_all(sid, &head)?;
         self.sid = Some(sid);
+        self.h3.request(sid);
         Ok(())
     }
 
@@ -960,126 +960,23 @@ impl H3Dev {
             self.dead = Some("session closed".into());
             return Ok(());
         }
-        while let Some(id) = self.q.accept_uni() {
-            self.fresh_uni.push_back(id);
+        if let Err(error) = self.h3.pump(&mut self.q) {
+            self.dead = Some(format!("masque h3: {error}"));
+            return Ok(());
         }
-        // Classify fresh peer uni streams by their leading type varint.
-        while let Some(&id) = self.fresh_uni.front() {
-            let mut t = [0u8; 8192];
-            match self.q.stream_read(id, &mut t) {
-                Ok(0) => {
-                    self.fresh_uni.pop_front();
-                }
-                Ok(n) => {
-                    match h3::get_varint(&t[..n]) {
-                        Some((typ, used)) if used <= n => {
-                            match typ {
-                                t if t == h3::STREAM_CONTROL => self.ctrl_stream = Some(id),
-                                t if t == h3::STREAM_QPACK_ENC => self.enc_stream = Some(id),
-                                _ => {}
-                            }
-                            if used < n {
-                                if self.ctrl_stream == Some(id) {
-                                    self.ctrl_buf.extend_from_slice(&t[used..n]);
-                                } else if self.enc_stream == Some(id) {
-                                    self.enc_buf.extend_from_slice(&t[used..n]);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                    self.fresh_uni.pop_front();
-                }
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    self.fresh_uni.pop_front();
-                }
+        self.settings_seen = self.h3.control.settings_complete;
+        if let Some(status) = self.h3.status {
+            if (200..300).contains(&status) {
+                self.connected = true;
+            } else {
+                self.dead = Some(format!("masque h3: connect failed with status {status}"));
+                return Ok(());
             }
         }
-        // Drain classified uni streams.
-        for (sid, buf_is_ctrl) in [(self.ctrl_stream, true), (self.enc_stream, false)] {
-            if let Some(id) = sid {
-                let mut tmp = [0u8; 8192];
-                loop {
-                    match self.q.stream_read(id, &mut tmp) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if buf_is_ctrl {
-                                self.ctrl_buf.extend_from_slice(&tmp[..n]);
-                            } else {
-                                self.enc_buf.extend_from_slice(&tmp[..n]);
-                            }
-                        }
-                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(_) => break,
-                    }
-                }
-            }
-        }
-        // QPACK encoder instructions feed the decoder's dynamic table.
-        if !self.enc_buf.is_empty() {
-            let used = self.qpack.feed_encoder(&self.enc_buf).unwrap_or(0);
-            self.enc_buf.drain(..used.min(self.enc_buf.len()));
-        }
-        // Control stream frames: SETTINGS gates CONNECT submission.
-        while let Some((typ, payload)) = h3::pop_frame(&mut self.ctrl_buf) {
-            if typ == h3::FRAME_SETTINGS {
-                self.settings_seen = true;
-                let _ = h3::parse_settings(&payload);
-            }
-        }
-        // CONNECT response headers -> connected; stream data is consumed and
-        // dropped (the binary's recv_data cb is a no-op).
-        if let Some(sid) = self.sid {
-            let mut buf = [0u8; 8192];
-            loop {
-                match self.q.stream_read(sid, &mut buf) {
-                    Ok(0) => {
-                        // `sub_100448DBC`: connect stream closed -> state 6.
-                        self.dead = Some("masque: connect stream closed".into());
-                        break;
-                    }
-                    Ok(n) => {
-                        if !self.connected {
-                            self.resp.extend_from_slice(&buf[..n]);
-                            while let Some((typ, payload)) = h3::pop_frame(&mut self.resp) {
-                                if typ != h3::FRAME_HEADERS {
-                                    continue;
-                                }
-                                match self.qpack.decode_block(&payload) {
-                                    Ok(fields) => {
-                                        if let Some((_, st)) =
-                                            fields.iter().find(|(n, _)| n == ":status")
-                                        {
-                                            if st
-                                                .parse::<u16>()
-                                                .map(|s| (200..300).contains(&s))
-                                                .unwrap_or(false)
-                                            {
-                                                self.connected = true;
-                                            } else {
-                                                self.dead = Some(format!(
-                                                    "masque h3: connect failed with status {st}"
-                                                ));
-                                            }
-                                        }
-                                    }
-                                    Err(_) => {
-                                        self.dead = Some("masque h3: bad response headers".into());
-                                    }
-                                }
-                            }
-                        }
-                        // Post-connect stream bytes are capsules — consumed,
-                        // not delivered (datagrams carry the packets).
-                    }
-                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(_) => {
-                        self.dead = Some("masque h3: connect stream reset".into());
-                        break;
-                    }
-                }
-            }
+        if self.h3.ended {
+            // Native CONNECT-IP stream closure ends the tunnel (state 6).
+            self.dead = Some("masque: connect stream closed".into());
+            return Ok(());
         }
         // `sub_100449DF8` — datagrams for the connect stream only.
         while let Some(d) = self.q.recv_datagram() {

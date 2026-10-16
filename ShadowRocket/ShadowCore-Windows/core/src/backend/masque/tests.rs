@@ -215,6 +215,19 @@ fn h3_connect_block() {
 }
 
 #[test]
+fn h3_native_settings_enable_datagrams_with_zero_dynamic_capacity() {
+    let settings = h3::parse_settings(&masque_h3_settings());
+    assert_eq!(
+        settings,
+        vec![(6, (1u64 << 62) - 1), (1, 0), (7, 0), (0x33, 1), (8, 1)]
+    );
+    let mut decoder = qpack::Decoder::with_max_capacity(0);
+    assert!(decoder.feed_encoder(&[0x21]).is_err());
+    assert!(decoder.field_prefix(&[2, 0]).is_err());
+    assert!(decoder.decode_block(&[0, 0, 0xd9]).is_ok());
+}
+
+#[test]
 fn uri_split_cases() {
     assert_eq!(
         uri_split("https://cloudflareaccess.com"),

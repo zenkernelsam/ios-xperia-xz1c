@@ -134,6 +134,10 @@ pub(crate) struct Client {
 
 impl Client {
     pub fn new(connect: bool) -> Self {
+        Self::with_qpack_capacity(connect, 4096)
+    }
+
+    pub fn with_qpack_capacity(connect: bool, maximum: usize) -> Self {
         Self {
             control: control::Parser::default(),
             status: None,
@@ -149,7 +153,7 @@ impl Client {
             roles: HashMap::new(),
             partial: HashMap::new(),
             seen: 0,
-            decoder: h3::qpack::Decoder::new(),
+            decoder: h3::qpack::Decoder::with_max_capacity(maximum),
             encoder_input: Vec::new(),
             encoder_work: 0,
             decoder_input: Vec::new(),

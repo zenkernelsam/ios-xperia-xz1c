@@ -2,6 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### MASQUE native H3 settings and MTU — debug verified, release next (1b007083)
+
+- Source `1b007083fdb71ae4d7d368320cdd70bda0cf772bc44355dcb85f20b75d668f0e`; 232 selected tests plus six independent gVisor interop tests pass. MASQUE uses shared bounded H3 driver. Native settings are [6=max,1=0,7=0,51=1,8=1]: extended CONNECT/datagrams enabled, dynamic QPACK disabled. Native evidence `native-masque-settings-v1.json`. This fixes the actual missing-datagram capability; using 1400-byte QUIC MTU then fixes the independently observed large-DATAGRAM failure. All preceding failures retained.
+- Debug `masque-h3-v2` SHA `12578b50a1732e149d00371759964cfb85c46a2010bafcaf51a6669db9889017`; all 27 native-profile probes pass across v2/v2-tail/v2-tail2. Normal cases verify exact native settings, route advertisement, IPv4/UDP checksums and echo; large headers grow438,272 B vs403,795,968 B baseline. Six gVisor tests pass including8 MiB ramp, and actual proxy TCP/DNS/UDP/8 MiB/SHA/EOF passes (`masque-h3-gvisor-production-debug-v1`). All owned jobs terminal. Report `docs/MASQUE_H3_2026-10-16.md`.
+- NEXT release `masque-h3-v1`, all27 probes + production gVisor + other H3 entry regressions, then broader cross-protocol checks/lifecycle/stress and prior failures. Do not claim every QUIC transport parameter equals native: shared Windows receive-window/datagram-buffer policy still differs. Goal WORKING.
+
 ### Hysteria2 shared H3 driver released — 65248f4c
 
 - Source `65248f4c9b0bbce1908127315637a53447b822319292feb342da62190d11513f`; 18 Hysteria + 19 shared H3 tests pass. New `core/src/h3/client.rs` handles one HTTP response with incremental/borrowed fields, dynamic blocking, bounded feedback and critical/control rules. Hysteria status 233 is preserved; v1 remains on its prior path. No new production locks/threads.

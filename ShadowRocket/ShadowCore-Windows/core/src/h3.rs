@@ -88,8 +88,8 @@ pub fn frame(typ: u64, payload: &[u8]) -> Vec<u8> {
 
 /// The client's own SETTINGS body. nghttp3 defaults plus the session's
 /// overrides: `qpack_max_dtable_capacity=4096` and `qpack_blocked_streams=100`
-/// (`v26`/`v27` in `setupHTTP3`). The binary never advertises H3_DATAGRAM
-/// (0x33) anywhere — hysteria/http3/xhttp3/doq all send only these two —
+/// (`v26`/`v27` in `setupHTTP3`). Hysteria/http3/xhttp3/doq omit H3_DATAGRAM
+/// (0x33) and use these two overrides. MASQUE has separate native settings.
 /// and a peer that gates RFC 9297 demuxing on it (sing-box) would race its
 /// H3 datagram reader against ours and kill the conn (ErrCodeDatagramError
 /// 0x33 — observed on sing-box 1.14.1). Masque still prefixes its datagrams
@@ -527,13 +527,17 @@ pub mod qpack {
         /// `max_cap` is the capacity we advertised in SETTINGS — the peer's
         /// `Set Dynamic Table Capacity` may not exceed it.
         pub fn new() -> Decoder {
+            Self::with_max_capacity(4096)
+        }
+
+        pub(crate) fn with_max_capacity(max_cap: usize) -> Decoder {
             Decoder {
                 dyn_table: VecDeque::new(),
                 dyn_size: 0,
                 dyn_cap: 0,
                 insert_count: 0,
                 dropped: 0,
-                max_cap: 4096,
+                max_cap,
             }
         }
 
