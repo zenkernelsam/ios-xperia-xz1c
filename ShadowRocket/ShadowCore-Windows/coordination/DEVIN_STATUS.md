@@ -2,6 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### DNS HTTP3 control streaming and critical lifecycle released — b09634cc
+
+- Source `b09634cceecc89c2e311d41722f17ad314e759dbc32ba951b201f3bc50b6c46b`; 37 selected DoQ/DoH3 tests pass. Shared control parser replaces whole-frame buffering; duplicate/ended peer critical streams, local critical STOP, decoder feedback, encoder work and peer bidi rules are enforced. Opened events immediately read their first bytes; the first debug duplicate-stream failure exposed that missing event path and remains preserved.
+- Release `doh3-control-v1`: build/import 0 / 215.79 s, 12,198,912 B, SHA `c161b9d800369afcc7c9f5d8ffea333dc3e73930b6ffdf41530db86b8c42ad9c`, no libunwind DLL. All 21 control cases and six DNS regressions pass in debug and release. Release unknown-control growth falls 10,752,000 -> 303,104 B. `doh3-control-release-v1-assessment.json`; report `docs/DOH3_CONTROL_2026-10-16.md`. All owned jobs terminal.
+- NEXT timeout/late-answer ownership. DNS H3 pool preserves the socket after timeout, but per-query context currently remains. Native DNSQueryDidFinish calls finishQueryId; the DoQ-inherited base callback at 0x1001bfff4 is empty. Cancellation therefore must be documented as Windows synchronous lifetime policy, not native equivalence. Prepared `.tools/add_doq_timeout_tests_v1.py` and `.tools/edit_doq_timeout_v1.py` are NOT applied. Wider retirement/GOAWAY/peer limits, long-run/loss/reordering/256-flow and earlier unrelated failures remain open. Goal WORKING.
+
 ### DNS HTTP3 incremental headers and message bounds released — 96f61457
 
 - Source `96f61457f6cdfa34ee37f40c18b7cb5558c570fb9dfdbf32367741b9e3bed105`; 179 selected tests pass (DoQ/DoH3 31, shared H3 15, direct HTTP3 44, XHTTP3 89). DNS uses shared borrowed/incremental header parsing and HTTP response state. Checked native 16-bit callback lengths prevent wrap; full lengths remain in the message validator. Response body admission is capped at 65535 bytes as an explicit Windows/RFC 8484 policy. Early delivery frees payload while parser state survives until FIN; trailing invalid data cannot generate a second answer/failure. Informational 103→200 is supported.

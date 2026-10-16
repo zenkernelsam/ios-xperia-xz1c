@@ -233,9 +233,13 @@ struct H3 {
     qpdec: h3::qpack::Decoder,
     uni_role: HashMap<StreamId, u64>,
     uni_pending: HashMap<StreamId, Vec<u8>>,
-    ctrl_buf: Vec<u8>,
+    control: h3::control::Parser,
+    control_sid: Option<StreamId>,
+    encoder_sid: Option<StreamId>,
+    peer_uni_seen: u8,
+    decoder_input: Vec<u8>,
+    encoder_work: usize,
     enc_buf: Vec<u8>,
-    got_settings: bool,
 }
 
 impl Socket {
@@ -419,6 +423,15 @@ impl Socket {
             return;
         };
         if cur.sid.is_none() {
+            if self
+                .h3s
+                .as_ref()
+                .is_some_and(|state| state.control.goaway.is_some())
+            {
+                self.dead =
+                    Some("DNS HTTP/3 session received GOAWAY; reconnect for a new query".into());
+                return;
+            }
             let Some(sid) = self.q.open_bidi() else {
                 // `sendQuicQuery`'s open arm — the binary kills the socket
                 // rather than wait for stream credit.
@@ -508,9 +521,13 @@ impl Socket {
             qpdec: h3::qpack::Decoder::new(),
             uni_role: HashMap::new(),
             uni_pending: HashMap::new(),
-            ctrl_buf: Vec::new(),
+            control: h3::control::Parser::default(),
+            control_sid: Some(ctrl),
+            encoder_sid: Some(enc),
+            peer_uni_seen: 0,
+            decoder_input: Vec::new(),
+            encoder_work: 0,
             enc_buf: Vec::new(),
-            got_settings: false,
         });
         Ok(())
     }
@@ -533,8 +550,21 @@ impl Socket {
             self.dead
                 .get_or_insert(format!("sendmsg returned error: {e}"));
         }
-        while let Some(_sid) = self.q.accept_uni() {
+        while let Some(sid) = self.q.accept_uni() {
             self.rx_packets += 1;
+            if self.flags & FL_DOH3 != 0 && sid.dir() == quinn_proto::Dir::Bi {
+                self.h3_error(0x103, "peer bidirectional stream");
+                return;
+            }
+            if self.flags & FL_DOH3 != 0 {
+                // Quinn's Opened event need not be followed by Readable for
+                // the first bytes. Process them immediately, including a
+                // one-byte critical stream type followed by no more data.
+                self.h3_uni_feed(sid);
+                if self.dead.is_some() {
+                    return;
+                }
+            }
         }
         while let Some(sid) = self.q.take_readable() {
             self.on_readable(sid);
@@ -645,7 +675,20 @@ impl Socket {
     /// runs the `h3_request_t` close gate.
     fn on_stream_close(&mut self, sid: StreamId) {
         if self.flags & FL_DOH3 != 0 {
-            self.h3_fail(sid);
+            let critical = self.h3s.as_ref().is_some_and(|state| {
+                state.control_sid == Some(sid)
+                    || state.encoder_sid == Some(sid)
+                    || state.decoder_sid == Some(sid)
+                    || state
+                        .uni_role
+                        .get(&sid)
+                        .is_some_and(|role| matches!(role, 0 | 2 | 3))
+            });
+            if critical {
+                self.h3_error(0x104, "critical stream stopped");
+            } else {
+                self.h3_fail(sid);
+            }
         } else {
             self.doq.remove(&sid);
             self.draft.remove(&sid);
@@ -833,6 +876,7 @@ impl Socket {
                     return;
                 }
                 Event::Header(HeaderStep::Done(required, outcome)) => {
+                    self.h3s.as_mut().unwrap().encoder_work = 0;
                     if required != 0 {
                         self.decoder_instruction(u64::from(sid), 7, 0x80);
                         self.h3s.as_mut().unwrap().known_received =
@@ -927,80 +971,150 @@ impl Socket {
         self.q.retire_receive(sid);
     }
 
-    /// `recv_uni` classification — first varint is the stream role; the
-    /// control stream's frames and the QPACK encoder's instructions are
-    /// the only ones that matter to us.
+    /// Process bounded uni-stream reads before granting more transport credit.
     fn h3_uni_feed(&mut self, sid: StreamId) {
-        let (data, fin) = self.read_stream(sid);
-        let mut fed = false;
-        if let Some(h3s) = self.h3s.as_mut() {
-            if let Some(role) = h3s.uni_role.get(&sid).copied() {
-                match role {
-                    t if t == h3::STREAM_CONTROL => h3s.ctrl_buf.extend_from_slice(&data),
-                    t if t == h3::STREAM_QPACK_ENC => h3s.enc_buf.extend_from_slice(&data),
-                    _ => {}
+        let mut scratch = [0u8; 8192];
+        loop {
+            match self.q.stream_read(sid, &mut scratch) {
+                Ok(0) => {
+                    self.h3_end_uni(sid);
+                    self.q.retire_receive(sid);
+                    return;
                 }
-            } else {
-                let classified = {
-                    let p = h3s.uni_pending.entry(sid).or_default();
-                    p.extend_from_slice(&data);
-                    h3::get_varint(p).map(|(role, n)| (role, p[n..].to_vec()))
-                };
-                if let Some((role, rest)) = classified {
-                    h3s.uni_role.insert(sid, role);
-                    h3s.uni_pending.remove(&sid);
-                    match role {
-                        t if t == h3::STREAM_CONTROL => h3s.ctrl_buf.extend_from_slice(&rest),
-                        t if t == h3::STREAM_QPACK_ENC => h3s.enc_buf.extend_from_slice(&rest),
-                        _ => {}
+                Ok(n) => {
+                    let unknown = self.h3_uni_data(sid, &scratch[..n]);
+                    if self.dead.is_some() {
+                        return;
                     }
-                }
-            }
-            // Control-stream frames — first must be SETTINGS.
-            while let Some((typ, _)) = h3::pop_frame(&mut h3s.ctrl_buf) {
-                if !h3s.got_settings {
-                    if typ == h3::FRAME_SETTINGS {
-                        h3s.got_settings = true;
-                    } else {
-                        self.dead
-                            .get_or_insert("doq h3 missing settings".to_string());
+                    if unknown {
+                        let _ = self.q.stream_stop(sid, 0x103);
+                        self.q.retire_receive(sid);
                         return;
                     }
                 }
-            }
-            let buf = std::mem::take(&mut h3s.enc_buf);
-            match h3s.qpdec.feed_encoder(&buf) {
-                Ok(consumed) => {
-                    if consumed < buf.len() {
-                        h3s.enc_buf = buf[consumed..].to_vec();
-                    }
-                    fed = consumed > 0;
-                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
                 Err(_) => {
-                    self.h3_error(0x201, "invalid QPACK encoder instruction");
+                    self.h3_end_uni(sid);
+                    self.q.retire_receive(sid);
                     return;
                 }
             }
-            if fin {
-                let role = h3s.uni_role.get(&sid).copied();
-                h3s.uni_pending.remove(&sid);
-                h3s.uni_role.remove(&sid);
-                self.q.retire_receive(sid);
-                if role == Some(h3::STREAM_CONTROL) || (!h3s.got_settings && role.is_none()) {
-                    self.dead
-                        .get_or_insert("doq h3 control stream closed".to_string());
+        }
+    }
+
+    fn h3_uni_data(&mut self, sid: StreamId, mut data: &[u8]) -> bool {
+        if self.dead.is_some() {
+            return false;
+        }
+        let Some(state) = self.h3s.as_mut() else {
+            return false;
+        };
+        let role = if let Some(role) = state.uni_role.get(&sid).copied() {
+            role
+        } else {
+            let pending = state.uni_pending.entry(sid).or_default();
+            if pending.is_empty() {
+                let Some((&first, rest)) = data.split_first() else {
+                    return false;
+                };
+                pending.push(first);
+                data = rest;
+            }
+            let needed = 1usize << (pending[0] >> 6);
+            let take = (needed - pending.len()).min(data.len());
+            pending.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            let Some((role, _)) = h3::get_varint(pending) else {
+                return false;
+            };
+            state.uni_pending.remove(&sid);
+            let bit = match role {
+                0 => 1,
+                2 => 2,
+                3 => 4,
+                1 => {
+                    self.h3_error(0x103, "unsupported push stream");
+                    return false;
+                }
+                _ => return true,
+            };
+            if state.peer_uni_seen & bit != 0 {
+                self.h3_error(0x103, "duplicate critical stream");
+                return false;
+            }
+            state.peer_uni_seen |= bit;
+            state.uni_role.insert(sid, role);
+            role
+        };
+        match role {
+            h3::STREAM_CONTROL => {
+                if let Err(error) = state.control.feed(data) {
+                    self.h3_error(error.code, error.reason);
                 }
             }
+            h3::STREAM_QPACK_ENC => {
+                state.encoder_work = state.encoder_work.saturating_add(data.len());
+                if state.encoder_work > 128 * 1024 {
+                    self.h3_error(0x201, "QPACK encoder work limit exceeded");
+                    return false;
+                }
+                state.enc_buf.extend_from_slice(data);
+                self.h3_encoder_progress();
+            }
+            h3::STREAM_QPACK_DEC => {
+                state.decoder_input.extend_from_slice(data);
+                match h3::qpack::feed_static_decoder(&state.decoder_input) {
+                    Ok(used) => {
+                        state.decoder_input.drain(..used);
+                    }
+                    Err(_) => self.h3_error(0x202, "invalid QPACK decoder instruction"),
+                }
+            }
+            _ => unreachable!(),
         }
+        false
+    }
+
+    fn h3_end_uni(&mut self, sid: StreamId) {
+        let Some(state) = self.h3s.as_mut() else {
+            return;
+        };
+        let role = state.uni_role.remove(&sid);
+        let partial = state
+            .uni_pending
+            .remove(&sid)
+            .is_some_and(|buf| !buf.is_empty());
+        if matches!(role, Some(0 | 2 | 3)) {
+            self.h3_error(0x104, "critical unidirectional stream ended");
+        } else if partial {
+            self.h3_error(0x101, "truncated unidirectional stream type");
+        }
+    }
+
+    fn h3_encoder_progress(&mut self) {
+        let Some(state) = self.h3s.as_mut() else {
+            return;
+        };
+        let mut buffer = std::mem::take(&mut state.enc_buf);
+        let fed = match state.qpdec.feed_encoder(&buffer) {
+            Ok(consumed) => {
+                buffer.drain(..consumed);
+                state.enc_buf = buffer;
+                consumed != 0
+            }
+            Err(_) => {
+                self.h3_error(0x201, "invalid QPACK encoder instruction");
+                return;
+            }
+        };
         if fed {
             self.retry_blocked();
-            if let Some(state) = self.h3s.as_ref() {
-                let received = state.qpdec.insert_count();
-                let increment = received - state.known_received;
-                if increment != 0 {
-                    self.decoder_instruction(increment, 6, 0);
-                    self.h3s.as_mut().unwrap().known_received = received;
-                }
+            let state = self.h3s.as_ref().unwrap();
+            let received = state.qpdec.insert_count();
+            let increment = received - state.known_received;
+            if increment != 0 {
+                self.decoder_instruction(increment, 6, 0);
+                self.h3s.as_mut().unwrap().known_received = received;
             }
         }
     }
@@ -1864,6 +1978,106 @@ pub(crate) mod tests {
         assert!(socket.dead.as_ref().unwrap().contains("0x107"));
     }
 
+    fn peer_uni(index: u64) -> StreamId {
+        StreamId::new(quinn_proto::Side::Server, Dir::Uni, index)
+    }
+
+    #[test]
+    fn doh3_control_duplicate_and_closed_critical_streams_fail() {
+        for role in [0, 2, 3] {
+            let mut socket = sock_stub(FL_DOH3);
+            socket.h3_uni_data(peer_uni(0), &[role]);
+            socket.h3_uni_data(peer_uni(1), &[role]);
+            assert!(socket.dead.as_ref().unwrap().contains("0x103"));
+            let mut socket = sock_stub(FL_DOH3);
+            socket.h3_uni_data(peer_uni(0), &[role]);
+            socket.h3_end_uni(peer_uni(0));
+            assert!(socket.dead.as_ref().unwrap().contains("0x104"));
+        }
+    }
+
+    #[test]
+    fn doh3_control_local_critical_stop_cannot_silently_disable_feedback() {
+        for role in 0..3 {
+            let mut socket = sock_stub(FL_DOH3);
+            let sid = StreamId::new(quinn_proto::Side::Client, Dir::Uni, role);
+            let state = socket.h3s.as_mut().unwrap();
+            match role {
+                0 => state.control_sid = Some(sid),
+                1 => state.encoder_sid = Some(sid),
+                _ => state.decoder_sid = Some(sid),
+            }
+            socket.on_stream_close(sid);
+            assert!(socket.dead.as_ref().unwrap().contains("0x104"));
+        }
+    }
+
+    #[test]
+    fn doh3_control_static_encoder_accepts_cancellation_but_not_ack_or_increment() {
+        for instruction in [0x80, 1] {
+            let mut socket = sock_stub(FL_DOH3);
+            socket.h3_uni_data(peer_uni(0), &[3, instruction]);
+            assert!(socket.dead.as_ref().unwrap().contains("0x202"));
+        }
+        let mut socket = sock_stub(FL_DOH3);
+        socket.h3_uni_data(peer_uni(0), &[3, 0x7f]);
+        socket.h3_uni_data(peer_uni(0), &[1]);
+        assert!(socket.dead.is_none());
+        assert!(socket.h3s.as_ref().unwrap().decoder_input.is_empty());
+    }
+
+    #[test]
+    fn doh3_control_partial_and_unknown_stream_types_have_distinct_outcomes() {
+        let mut socket = sock_stub(FL_DOH3);
+        socket.h3_end_uni(peer_uni(0));
+        assert!(socket.dead.is_none());
+        assert!(socket.h3_uni_data(peer_uni(1), &[0x21, 1, 2, 3]));
+        assert!(socket.h3s.as_ref().unwrap().uni_pending.is_empty());
+        socket.h3_uni_data(peer_uni(2), &[0x40]);
+        socket.h3_end_uni(peer_uni(2));
+        assert!(socket.dead.as_ref().unwrap().contains("0x101"));
+    }
+
+    #[test]
+    fn doh3_control_unknown_payload_streams_before_following_goaway() {
+        let mut socket = sock_stub(FL_DOH3);
+        let sid = peer_uni(0);
+        socket.h3_uni_data(sid, &[0, 4, 0]);
+        let mut header = Vec::new();
+        h3::put_varint(&mut header, 0x21);
+        h3::put_varint(&mut header, 8 * 1024 * 1024);
+        socket.h3_uni_data(sid, &header);
+        for _ in 0..1024 {
+            socket.h3_uni_data(sid, &[0x5a; 8192]);
+        }
+        socket.h3_uni_data(sid, &h3::frame(7, &[0]));
+        assert!(socket.dead.is_none());
+        let state = socket.h3s.as_ref().unwrap();
+        assert!(state.control.settings_complete);
+        assert_eq!(state.control.goaway, Some(0));
+    }
+
+    #[test]
+    fn doh3_control_encoder_work_is_bounded_and_completed_headers_reset_it() {
+        let mut socket = sock_stub(FL_DOH3);
+        socket.h3_uni_data(peer_uni(0), &[2]);
+        for _ in 0..16 {
+            socket.h3_uni_data(peer_uni(0), &[0x20; 8192]);
+        }
+        assert!(socket.dead.is_none());
+        socket.h3_uni_data(peer_uni(0), &[0x20]);
+        assert!(socket.dead.as_ref().unwrap().contains("0x201"));
+        let (mut socket, sid) = dns_message_fixture(&[(":status", "200")], &[]);
+        socket.h3_uni_data(peer_uni(0), &[2]);
+        for _ in 0..16 {
+            socket.h3_uni_data(peer_uni(0), &[0x20; 8192]);
+        }
+        socket.h3_frames(sid);
+        assert_eq!(socket.h3s.as_ref().unwrap().encoder_work, 0);
+        socket.h3_uni_data(peer_uni(0), &[0x20]);
+        assert!(socket.dead.is_none());
+    }
+
     // -- helpers for the state-machine tests -----------------------------
 
     /// A Socket-shaped shell without a handshaked conn — only the pieces
@@ -1897,9 +2111,13 @@ pub(crate) mod tests {
                 qpdec: h3::qpack::Decoder::new(),
                 uni_role: HashMap::new(),
                 uni_pending: HashMap::new(),
-                ctrl_buf: Vec::new(),
+                control: h3::control::Parser::default(),
+                control_sid: None,
+                encoder_sid: None,
+                peer_uni_seen: 0,
+                decoder_input: Vec::new(),
+                encoder_work: 0,
                 enc_buf: Vec::new(),
-                got_settings: false,
             }),
             h3req: HashMap::new(),
             blocked: VecDeque::new(),
