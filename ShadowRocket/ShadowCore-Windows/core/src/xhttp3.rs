@@ -867,7 +867,7 @@ impl Xhttp3Socket {
 
     /// `-[DLWXHTTPSocket isAvailable]` + `isH3HealthyForReuse` for packet-up
     /// (0x1001c6a4c).
-    fn is_available(&self) -> bool {
+    fn is_available(&self, assigned: usize) -> bool {
         if self.closed.load(Ordering::SeqCst) {
             return false;
         }
@@ -875,8 +875,9 @@ impl Xhttp3Socket {
         if st.dead.is_some() || st.goaway {
             return false;
         }
-        let count = self.entries.lock().unwrap().len();
-        if count >= self.max_concurrency as usize {
+        // Pool bindings include members queued before the pump creates an
+        // entry. Counting only entries oversubscribes a fresh connection.
+        if assigned >= self.max_concurrency as usize {
             return false;
         }
         if self.c_max_reuse_times != 0 && st.reuse_times >= self.c_max_reuse_times as u64 {
@@ -2923,7 +2924,7 @@ fn h3_pump(mut q: Quic, kick_rd: std::net::UdpSocket, sock: Arc<Xhttp3Socket>) {
 /// rides `Op::Open` onto the QUIC pump — `submit_request` needs the conn.
 pub(crate) fn open_member(sess: &Arc<XhttpSession>) -> io::Result<Box<dyn Stream>> {
     let (wake_rd, wake_wr) = crate::mux_cool::wake_pair()?;
-    let (member, id) = {
+    let (member, sock, queued, start) = {
         let mut st = sess.st.lock().unwrap();
         if let Some(reason) = &st.dead {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, reason.clone()));
@@ -2947,67 +2948,75 @@ pub(crate) fn open_member(sess: &Arc<XhttpSession>) -> io::Result<Box<dyn Stream
             wait_probe: OnceLock::new(),
         });
         st.map.insert(id, Member::H3(member.clone()));
-        (member, id)
-    };
-    let sock = match pick_socket(sess) {
-        Ok(s) => s,
-        Err(e) => {
-            // `start` failure → `didDisconnectWithStreamId:` — the member
-            // never exists.
-            sess.st.lock().unwrap().map.remove(&id);
-            return Err(e);
-        }
-    };
-    sock.attach(&member, &sock);
-    let queued = {
-        let mut st = sess.st.lock().unwrap();
         let pool = st.h3.as_mut().expect("h3 session without pool");
+        let (sock, start) = pick_socket_locked(sess, pool);
+        // Selection, reservation, attachment and handshake queuing are one
+        // transaction under the existing session mutex. Startup remains
+        // outside it so DNS/transport creation cannot re-enter this lock.
         pool.sock_of.insert(id, sock.clone());
-        if !sock.handshaked() {
+        sock.attach(&member, &sock);
+        let queued = !sock.handshaked();
+        if queued {
             pool.queued.push(id);
-            true
-        } else {
-            false
         }
+        (member, sock, queued, start)
     };
+    if start {
+        if let Err(error) = sock.start() {
+            // Other callers may have reserved this starting socket too.
+            // Publish failure to them rather than leaving queued owners hung.
+            fail_starting_socket(&sock, &format!("xhttp h3 startup failed: {error}"));
+            return Err(error);
+        }
+    }
     if !queued {
-        sock.st.lock().unwrap().ops.push_back(Op::Open(id));
+        sock.st.lock().unwrap().ops.push_back(Op::Open(member.id));
         sock.kick();
     }
     Ok(Box::new(Xh3MemberStream::new(member, wake_rd)))
 }
 
-/// The pool pick — mirrors `XHTTP2Socket`'s reuse scan + `start()` spawn.
-fn pick_socket(sess: &Arc<XhttpSession>) -> io::Result<Arc<Xhttp3Socket>> {
-    let mut st = sess.st.lock().unwrap();
-    if let Some(reason) = st.dead.clone() {
-        return Err(io::Error::new(io::ErrorKind::BrokenPipe, reason));
-    }
-    {
-        let pool = st
-            .h3
-            .as_ref()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "xhttp h3 pool missing"))?;
-        for s in &pool.sockets {
-            if s.is_available() {
-                return Ok(s.clone());
-            }
+fn pick_socket_locked(sess: &Arc<XhttpSession>, pool: &mut H3Pool) -> (Arc<Xhttp3Socket>, bool) {
+    for socket in &pool.sockets {
+        let assigned = pool
+            .sock_of
+            .values()
+            .filter(|owner| Arc::ptr_eq(owner, socket))
+            .count();
+        if socket.is_available(assigned) {
+            return (socket.clone(), false);
         }
     }
-    let pool = st.h3.as_mut().unwrap();
     let id = pool.next_socket_id;
     pool.next_socket_id += 1;
-    let sock = Arc::new(Xhttp3Socket::new(sess.clone(), id, false, None, None));
-    pool.sockets.push_back(sock.clone());
-    drop(st);
-    if let Err(e) = sock.start() {
-        let mut st = sess.st.lock().unwrap();
-        if let Some(p) = st.h3.as_mut() {
-            p.sockets.retain(|s| !Arc::ptr_eq(s, &sock));
-        }
-        return Err(e);
+    let socket = Arc::new(Xhttp3Socket::new(sess.clone(), id, false, None, None));
+    pool.sockets.push_back(socket.clone());
+    (socket, true)
+}
+
+fn fail_starting_socket(socket: &Arc<Xhttp3Socket>, reason: &str) {
+    socket.kill();
+    let members = {
+        let mut state = socket.sess.st.lock().unwrap();
+        let pool = state.h3.as_mut().expect("h3 session without pool");
+        pool.sockets.retain(|other| !Arc::ptr_eq(other, socket));
+        let ids: Vec<_> = pool
+            .sock_of
+            .iter()
+            .filter(|(_, owner)| Arc::ptr_eq(owner, socket))
+            .map(|(&id, _)| id)
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| match state.map.get(&id) {
+                Some(Member::H3(member)) => Some(member.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for member in members {
+        member.fail(reason);
+        socket.sess.close_member(member.id);
     }
-    Ok(sock)
 }
 
 // ---------------------------------------------------------------------------
@@ -4672,12 +4681,106 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         // Not h3-ready → healthy-for-reuse true, and packet-up gate passes
         // (the binary returns 1 before h3 is ready).
         sock.h3ready.store(true, Ordering::SeqCst);
-        assert!(sock.is_available());
+        assert!(sock.is_available(0));
         sock.st.lock().unwrap().goaway = true;
-        assert!(!sock.is_available());
+        assert!(!sock.is_available(0));
         sock.st.lock().unwrap().goaway = false;
         sock.closed.store(true, Ordering::SeqCst);
-        assert!(!sock.is_available());
+        assert!(!sock.is_available(0));
+    }
+
+    #[test]
+    fn pool_admission_h3_counts_concurrent_queued_members() {
+        let sess = XhttpSession::connect(&srv(443, "stream-one")).unwrap();
+        let sockets: Vec<_> = (1..=3)
+            .map(|id| {
+                let mut socket = Xhttp3Socket::new(sess.clone(), id, false, None, None);
+                socket.max_concurrency = 4;
+                Arc::new(socket)
+            })
+            .collect();
+        sess.st
+            .lock()
+            .unwrap()
+            .h3
+            .as_mut()
+            .unwrap()
+            .sockets
+            .extend(sockets.iter().cloned());
+        let barrier = std::sync::Barrier::new(12);
+        let members = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..12)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        open_member(&sess).unwrap()
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|job| job.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let counts = {
+            let state = sess.st.lock().unwrap();
+            let pool = state.h3.as_ref().unwrap();
+            sockets
+                .iter()
+                .map(|socket| {
+                    pool.sock_of
+                        .values()
+                        .filter(|assigned| Arc::ptr_eq(assigned, socket))
+                        .count()
+                })
+                .collect::<Vec<_>>()
+        };
+        sess.kill("test complete");
+        drop(members);
+        assert_eq!(
+            counts,
+            vec![4, 4, 4],
+            "queued opens oversubscribed a socket before its pump ran"
+        );
+    }
+
+    #[test]
+    fn pool_admission_h3_start_failure_preserves_other_sockets() {
+        let session = XhttpSession::connect(&srv(443, "stream-one")).unwrap();
+        let sockets: Vec<_> = (1..=3)
+            .map(|id| {
+                let mut socket = Xhttp3Socket::new(session.clone(), id, false, None, None);
+                socket.max_concurrency = 4;
+                Arc::new(socket)
+            })
+            .collect();
+        session
+            .st
+            .lock()
+            .unwrap()
+            .h3
+            .as_mut()
+            .unwrap()
+            .sockets
+            .extend(sockets.iter().cloned());
+        let members: Vec<_> = (0..12).map(|_| open_member(&session).unwrap()).collect();
+        fail_starting_socket(&sockets[0], "synthetic startup failure");
+        let snapshot = {
+            let state = session.st.lock().unwrap();
+            let pool = state.h3.as_ref().unwrap();
+            (
+                state.dead.is_none(),
+                state.map.len(),
+                pool.sock_of.len(),
+                pool.sockets.len(),
+                state.map.values().all(|member| match member {
+                    Member::H3(member) => !member.closed.load(Ordering::Acquire),
+                    _ => false,
+                }),
+            )
+        };
+        session.kill("test complete");
+        drop(members);
+        assert_eq!(snapshot, (true, 8, 8, 2, true));
     }
 
     #[test]

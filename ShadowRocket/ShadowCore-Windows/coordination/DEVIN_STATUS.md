@@ -2,6 +2,14 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### XHTTP pool admission and Windows backlog — final release pending (175d0c20)
+
+- Prior source1b007083 passed2023 nonignored tests (201 ignored; unchanged746s QUIC flight omitted) and21/22 protocol sweeps. VMess/TLS c8 download hit a local proxy connect timeout; unchanged full targeted rerun passed including idle64. Original cause not proven; preserve `post-h3-audit-v1-*` and `post-h3-vmess-tls-focus-v1`.
+- High-concurrency probe exposed a real pool bug: queued members were not counted. Two red tests assign12 members to one socket with limit4. H2/H3 now count pool bindings; H3 selection/reservation/attachment/handshake queue is atomic under existing session lock, with startup outside it. Failed startup preserves unrelated sockets. Intermediate XHTTP3 91/XHTTP2 63/send-budget5 tests pass.
+- A separate Windows backlog issue caused burst connection refusals. A second listen call was a no-op per Microsoft docs. Final code uses Windows socket2=0.6.1 for first-listen SOMAXCONN_HINT(1024), aligned with observed native backlog1024; active512 gate unchanged. Cargo.lock changed and test executable is now `shadowcore-ceb5c6afd98daa89.exe`. Runner binds actual Cargo executable path+SHA in identity; use that metadata for future tests.
+- Current source `175d0c200b5336736576cb115c00b1aaab10c09d1b9216a81d4031906dc2b35d`. `pool-admission-v5` three tests pass. Debug `xhttp-pool-admission-v3` SHA `60d93e57d925443914852cede0ea5913eeb181df2115d6f10c8f5393bd00ed96` passes cold256 upload/download16MiB in1.953/2.469s. Old stalled and refused runs retained. All jobs terminal. Report `docs/XHTTP_POOL_ADMISSION_2026-10-16.md`.
+- NEXT build release `xhttp-pool-admission-v2`; rerun original64MiB cold256 workload across XHTTP2/3 modes with idle retirement, then faults/longer runs and final broad screening. `.tools/run_xhttp_stress.py` supports --http-version2/3, --staged, --cold-start, --check-idle, --faults and --seconds60. H2 retained pool limit is derived from concurrency; ordinary helpers retain default limit1. Goal WORKING.
+
 ### MASQUE native H3 negotiation, MTU and bounded parsing released — 1b007083
 
 - Source `1b007083fdb71ae4d7d368320cdd70bda0cf772bc44355dcb85f20b75d668f0e`; 232 selected tests plus six independent gVisor tests pass. MASQUE adopts shared bounded H3 driver, native settings [6=max,1=0,7=0,51=1,8=1], zero dynamic QPACK capacity and 1400-byte QUIC operating MTU. The previously missing DATAGRAM setting caused real TCP/UDP/DNS interoperability failure; the old1200-byte cap then caused large-datagram failure. Both are fixed and all failing runs preserved.

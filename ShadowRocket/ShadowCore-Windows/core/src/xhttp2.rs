@@ -765,7 +765,7 @@ impl Xhttp2Socket {
 
     /// `-[DLWXHTTPSocket isAvailable]` + the h2 health addendum
     /// (`-[DLWXHTTP2Socket isAvailable]` 0x1000bf2a4).
-    fn is_available(&self) -> bool {
+    fn is_available(&self, assigned: usize) -> bool {
         if self.closed.load(Ordering::SeqCst) {
             return false;
         }
@@ -773,8 +773,8 @@ impl Xhttp2Socket {
         if st.dead.is_some() || st.goaway || st.next_sid > 0x7fff_ffff {
             return false;
         }
-        let count = self.entries.lock().unwrap().len();
-        if count >= self.max_concurrency as usize {
+        // Pool bindings count queued as well as already-open members.
+        if assigned >= self.max_concurrency as usize {
             return false;
         }
         if self.c_max_reuse_times != 0 && st.reuse_times >= self.c_max_reuse_times as u64 {
@@ -2313,7 +2313,14 @@ pub(crate) fn open_member(sess: &Arc<XhttpSession>) -> io::Result<Box<dyn Stream
         let (sock, ready_now) = {
             let pool = st.h2.as_mut().expect("h2 session without pool");
             // `socketWithStreamId:` — first `isAvailable` in lmap order.
-            let sock = match pool.sockets.iter().find(|s| s.is_available()) {
+            let sock = match pool.sockets.iter().find(|socket| {
+                let assigned = pool
+                    .sock_of
+                    .values()
+                    .filter(|owner| Arc::ptr_eq(owner, socket))
+                    .count();
+                socket.is_available(assigned)
+            }) {
                 Some(s) => s.clone(),
                 None => {
                     // `socketId = ++nextSocketId` before `start`.
@@ -2935,6 +2942,63 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         );
         assert_eq!(transports, 1);
         assert_eq!(members, 0);
+    }
+
+    #[test]
+    fn pool_admission_h2_counts_concurrent_queued_members() {
+        let mut server = srv();
+        server.mode = "stream-one".into();
+        let session = XhttpSession::connect(&server).unwrap();
+        let sockets: Vec<_> = (1..=3)
+            .map(|id| {
+                let mut socket = Xhttp2Socket::new(session.clone(), id, false, None);
+                socket.max_concurrency = 4;
+                Arc::new(socket)
+            })
+            .collect();
+        session
+            .st
+            .lock()
+            .unwrap()
+            .h2
+            .as_mut()
+            .unwrap()
+            .sockets
+            .extend(sockets.iter().cloned());
+        let barrier = std::sync::Barrier::new(12);
+        let members = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..12)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        session.open().unwrap()
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|job| job.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let counts = {
+            let state = session.st.lock().unwrap();
+            let pool = state.h2.as_ref().unwrap();
+            sockets
+                .iter()
+                .map(|socket| {
+                    pool.sock_of
+                        .values()
+                        .filter(|assigned| Arc::ptr_eq(assigned, socket))
+                        .count()
+                })
+                .collect::<Vec<_>>()
+        };
+        session.kill("test complete");
+        drop(members);
+        assert_eq!(
+            counts,
+            vec![4, 4, 4],
+            "queued opens oversubscribed a socket before its pump ran"
+        );
     }
 
     #[test]

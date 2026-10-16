@@ -85,6 +85,39 @@ const VERSION: &str = "0.2.0 (Rust, foundation)";
 /// The port the DNS hijack answers on, which is also the port a client queries.
 const DNS_PORT: u16 = 53;
 
+#[cfg(windows)]
+fn bind_proxy_listener(address: &str) -> std::io::Result<TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    use std::net::ToSocketAddrs;
+    let mut last_error = std::io::Error::new(std::io::ErrorKind::InvalidInput, "no listen address");
+    for address in address.to_socket_addrs()? {
+        let attempt = || -> std::io::Result<TcpListener> {
+            let socket = Socket::new(
+                Domain::for_address(address),
+                Type::STREAM,
+                Some(Protocol::TCP),
+            )?;
+            socket.bind(&address.into())?;
+            // Native listen at 0x1002119e8 requests 1024. Windows requires
+            // SOMAXCONN_HINT(1024), and this must be the first listen call:
+            // calling listen again on TcpListener succeeds without updating
+            // its backlog. The existing 512-active-stream gate is unchanged.
+            socket.listen(-1024)?;
+            Ok(socket.into())
+        };
+        match attempt() {
+            Ok(listener) => return Ok(listener),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+}
+
+#[cfg(not(windows))]
+fn bind_proxy_listener(address: &str) -> std::io::Result<TcpListener> {
+    TcpListener::bind(address)
+}
+
 /// Test-only allocation counter. The F4 gate is "the zero-copy path performs
 /// no extra allocation", which can only be checked by counting allocations
 /// rather than by reading the code.
@@ -376,7 +409,7 @@ fn main() {
     // re-runs the bind forever.
     let mut retry_delay = 0.0f64;
     let listener = loop {
-        match TcpListener::bind(&cfg.listen) {
+        match bind_proxy_listener(&cfg.listen) {
             Ok(l) => break l,
             Err(e) => {
                 eprintln!("listen {}: {e}", cfg.listen);
