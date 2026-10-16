@@ -47,7 +47,7 @@
 //! Addresses: v4/v5 `0x01` IPv4 / `0x02` IPv6 / `0x00` domain (`unk_10055F4C0`
 //! = 0x00); v0 `0x01` IPv4 / `0x04` IPv6 / `0x03` domain; port big-endian.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -366,7 +366,7 @@ struct PacketCodec {
     jlen: usize,
     jmsg: Vec<u8>,
     /// Fully parsed inbound payloads, in arrival order.
-    inbound: VecDeque<Vec<u8>>,
+    inbound: super::datagram_queue::DatagramQueue,
 }
 
 impl PacketCodec {
@@ -384,7 +384,7 @@ impl PacketCodec {
             jpending: 0,
             jlen: 0,
             jmsg: Vec::new(),
-            inbound: VecDeque::new(),
+            inbound: super::datagram_queue::DatagramQueue::new(),
         }
     }
 
@@ -1567,6 +1567,28 @@ mod tests {
         let mut wire = v5_inbound_fragment(total, index, payload);
         wire[4..6].copy_from_slice(&packet.to_be_bytes());
         wire
+    }
+
+    #[test]
+    fn completed_datagrams_bound_tuic_codec_after_reassembly() {
+        let mut c = codec(5);
+        for sequence in 0..128u16 {
+            c.feed(&v5_packet_id_fragment(
+                sequence,
+                2,
+                0,
+                &sequence.to_be_bytes(),
+            ));
+            c.feed(&v5_packet_id_fragment(sequence, 2, 1, b"tail"));
+        }
+        for sequence in 64..128u16 {
+            let mut expected = sequence.to_be_bytes().to_vec();
+            expected.extend_from_slice(b"tail");
+            assert_eq!(c.inbound.pop_front(), Some(expected));
+        }
+        assert!(c.inbound.is_empty());
+        c.feed(&v5_packet_id_fragment(200, 1, 0, b"resumed"));
+        assert_eq!(c.inbound.pop_front().as_deref(), Some(&b"resumed"[..]));
     }
 
     #[test]

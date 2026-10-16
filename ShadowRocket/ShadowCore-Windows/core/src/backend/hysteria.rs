@@ -361,7 +361,7 @@ struct V2Codec {
     frags: HashMap<u8, Vec<u8>>,
     frag_total: usize,
     frag_count: u8,
-    inbound: std::collections::VecDeque<Vec<u8>>,
+    inbound: super::datagram_queue::DatagramQueue,
 }
 
 impl V2Codec {
@@ -374,7 +374,7 @@ impl V2Codec {
             frags: HashMap::new(),
             frag_total: 0,
             frag_count: 0,
-            inbound: std::collections::VecDeque::new(),
+            inbound: super::datagram_queue::DatagramQueue::new(),
         }
     }
 
@@ -481,7 +481,7 @@ struct V1Codec {
     frag_msg: u16,
     frags: HashMap<u8, Vec<u8>>,
     frag_count: u8,
-    inbound: std::collections::VecDeque<Vec<u8>>,
+    inbound: super::datagram_queue::DatagramQueue,
 }
 
 impl V1Codec {
@@ -494,7 +494,7 @@ impl V1Codec {
             frag_msg: 0,
             frags: HashMap::new(),
             frag_count: 0,
-            inbound: std::collections::VecDeque::new(),
+            inbound: super::datagram_queue::DatagramQueue::new(),
         }
     }
 
@@ -1713,6 +1713,38 @@ mod tests {
         assert_eq!(v1_parse_response(&r).unwrap(), Some((0x11223344, 9)));
         assert!(v1_parse_response(&[0x00]).is_err());
         assert!(v1_parse_response(&r[..4]).unwrap().is_none());
+    }
+
+    #[test]
+    fn completed_datagrams_bound_hysteria_codecs_after_reassembly() {
+        let mut enc2 = V2Codec::new(7, addr_bytes("example.com", 443));
+        let mut dec2 = V2Codec::new(7, addr_bytes("example.com", 443));
+        let mut enc1 = V1Codec::new(7, "example.com".into(), 443);
+        let mut dec1 = V1Codec::new(7, "example.com".into(), 443);
+        for sequence in 0..128u8 {
+            let payload = vec![sequence; 3000];
+            for packet in enc2.encode(&payload).iter().rev() {
+                dec2.feed(packet);
+            }
+            for packet in enc1.encode(&payload).iter().rev() {
+                dec1.feed(packet);
+            }
+        }
+        for sequence in 64..128u8 {
+            let expected = vec![sequence; 3000];
+            assert_eq!(dec2.inbound.pop_front().as_ref(), Some(&expected));
+            assert_eq!(dec1.inbound.pop_front().as_ref(), Some(&expected));
+        }
+        assert!(dec1.inbound.is_empty());
+        assert!(dec2.inbound.is_empty());
+        for packet in enc2.encode(b"resumed") {
+            dec2.feed(&packet);
+        }
+        for packet in enc1.encode(b"resumed") {
+            dec1.feed(&packet);
+        }
+        assert_eq!(dec1.inbound.pop_front().as_deref(), Some(&b"resumed"[..]));
+        assert_eq!(dec2.inbound.pop_front().as_deref(), Some(&b"resumed"[..]));
     }
 
     #[test]

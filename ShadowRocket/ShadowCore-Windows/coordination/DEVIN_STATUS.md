@@ -2,6 +2,16 @@
 
 ## PT-AUDIT-20261012 — focused Windows checks ready; whole-goal parity unverified
 
+### User accepts code-based resource assessment; datagram queue bounds — 0471f0e7
+
+- User confirmed no original-runtime device and explicitly removed performance testing/comparison as an acceptance requirement. Do not ask again, wait on that hardware, or resume benchmark sweeps. Continue source/native-evidence review and necessary correctness checks.
+- Removed the duplicate unbounded QUIC datagram queue; consumers now use Quinn's existing bounded receive queue. Two live QUIC regressions fail before the fix (17,408 / 4,096 bytes retained against 2,048-byte budget) and pass after it, including content/order and recovery. Fixture compile failure and red logs are preserved.
+- Completed datagram queues in TUIC, Hysteria1/2 and MASQUE H2/H3 now share a 64-packet / 1-MiB allocated-payload limit, oldest-packet eviction and capacity release. This is a Windows resource policy, not a native constant or whole-process memory ceiling. No payload-copy or mutex added.
+- Current source `0471f0e763a31af5b74c3ac9eca3ad0cff50a2b25da2bb3567b51c86e0d339c2`; test SHA `8bf45d306fb8db557a4d82955404c78b28dd7d7c16051e13a5246b05e40c5952`. Report `docs/DATAGRAM_RECEIVE_MEMORY_2026-10-16.md`. Previous source's full screen is historical; current tests are separately bound.
+- Final2 checks: 274 targeted passes / 0 failures (30 ignored), plus 10 explicitly run independent peer checks; all exit 0 and source stable. The slow QUIC flight and MASQUE performance tests were excluded. One invalid selector ran zero tests and was rejected; actual named TUIC tests passed. First release build failed because is_empty was test-only; the cfg was corrected and the final2 suite rerun. Original failures retained.
+- Final release `datagram-receive-bounds-v2`: build/import exit 0, 12,219,392 bytes, SHA `5e5f53e07cb585a755c69d75a237c8cf1bd630744f3794dace6b1dd663f5d987`, no libunwind DLL, 225.54 seconds; source stable. `datagram-receive-bounds-v2-assessment.json` verifies all evidence identities. No performance benchmarks ran; all owned jobs terminal. This closes the current receive-queue correction, not a claim of original-runtime parity.
+- Static architecture limit remains explicit: Windows per-connection processing/relay threads differ from the native shared queue. Do not silently enable the incomplete Unix relay pool. Wider feature/platform work remains handed off.
+
 ### Current release checks complete; original runtime comparison remains open — 175d0c20
 
 - Current entry: `docs/FOCUSED_AUDIT_STATUS_2026-10-16.md`. Earlier entries below are historical and do not supersede this result.
@@ -956,8 +966,8 @@ Mac rows; flagged for re-run on the Mac harness.
 status: READY_FOR_REVIEW
 iteration: PT-AUDIT-20261012
 feedback_seen: R085
-candidate_head: 6d24ee1c3145d335c042ecea9f42c62733188147
-candidate_fingerprint: 175d0c200b5336736576cb115c00b1aaab10c09d1b9216a81d4031906dc2b35d
+candidate_head: 36160e3e0f8493e71ad1fe2e551d03947028075a
+candidate_fingerprint: 0471f0e763a31af5b74c3ac9eca3ad0cff50a2b25da2bb3567b51c86e0d339c2
 updated_at: 2026-10-16
 
 

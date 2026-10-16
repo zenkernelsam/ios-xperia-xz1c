@@ -812,7 +812,7 @@ struct H3Dev {
     routes_sent: bool,
     /// Packets staged while the session is still handshaking.
     pendings: VecDeque<Vec<u8>>,
-    rxq: VecDeque<Vec<u8>>,
+    rxq: super::datagram_queue::DatagramQueue,
     pkt: Vec<u8>,
     /// `:authority`/`:path` for the delayed CONNECT submission.
     cfg_auth: String,
@@ -852,7 +852,7 @@ impl H3Dev {
             connected: false,
             routes_sent: false,
             pendings: VecDeque::new(),
-            rxq: VecDeque::new(),
+            rxq: super::datagram_queue::DatagramQueue::new(),
             pkt: Vec::new(),
             cfg_auth: cfg.authority.clone(),
             cfg_path: cfg.path.clone(),
@@ -1049,7 +1049,7 @@ struct H2Dev {
     h2: h2wire::Session,
     /// Inbound capsule residue (`session+544` buffer).
     cap: Vec<u8>,
-    rxq: VecDeque<Vec<u8>>,
+    rxq: super::datagram_queue::DatagramQueue,
     pkt: Vec<u8>,
     dead: Option<String>,
 }
@@ -1084,7 +1084,7 @@ impl H2Dev {
         let mut d = H2Dev {
             h2,
             cap: Vec::new(),
-            rxq: VecDeque::new(),
+            rxq: super::datagram_queue::DatagramQueue::new(),
             pkt: Vec::new(),
             dead: None,
         };

@@ -296,8 +296,6 @@ pub struct Quic {
     finished: VecDeque<StreamId>,
     /// `Stopped` — peer sent STOP_SENDING on our send side.
     stopped: VecDeque<StreamId>,
-    /// QUIC DATAGRAM payloads received, in order.
-    dgrams: VecDeque<Bytes>,
     /// True while `conn.poll_transmit` has more queued — POLLOUT hint.
     pending_tx: bool,
     /// Datagrams the socket has handed to the endpoint — the
@@ -440,7 +438,6 @@ impl Quic {
             writable: HashSet::new(),
             finished: VecDeque::new(),
             stopped: VecDeque::new(),
-            dgrams: VecDeque::new(),
             pending_tx: false,
             rx_count: 0,
             send_err: None,
@@ -629,11 +626,10 @@ impl Quic {
                     }
                     StreamEvent::Available { .. } => {}
                 },
-                Event::DatagramReceived => {
-                    while let Some(d) = self.conn.datagrams().recv() {
-                        self.dgrams.push_back(d);
-                    }
-                }
+                // Keep unread datagrams in quinn's receive queue. Draining
+                // into an application queue here defeats its memory cap when
+                // the owner pumps streams but does not consume datagrams.
+                Event::DatagramReceived => {}
                 Event::DatagramsUnblocked => {}
             }
         }
@@ -1087,8 +1083,11 @@ impl Quic {
     }
 
     /// Inbound QUIC DATAGRAM payloads (`recv_datagram` -> `notifyDidReceiveDatagram:native:1`).
+    /// The configured transport budget includes entry overhead; quinn drops
+    /// stale unreliable datagrams under pressure. Ownership moves directly
+    /// to the consumer without another queue, payload copy, or lock.
     pub fn recv_datagram(&mut self) -> Option<Bytes> {
-        self.dgrams.pop_front()
+        self.conn.datagrams().recv()
     }
 }
 
@@ -1787,6 +1786,85 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         assert_eq!(&received[..12], b"last-payload");
         assert_eq!(eof.unwrap(), 0);
         assert_eq!(repeated.unwrap(), 0);
+    }
+
+    fn datagram_receive_budget_case(payload_size: usize, rounds: usize) {
+        const BUDGET: usize = 2048;
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let remote = peer.local_addr().unwrap();
+        let worker = std::thread::spawn(move || echo_server(peer));
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(pem_der(CA_PEM))).unwrap();
+        let mut tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"hq-29".to_vec()];
+        let mut transport = transport_config(5, "");
+        Arc::get_mut(&mut transport)
+            .unwrap()
+            .datagram_receive_buffer_size(Some(BUDGET));
+        let mut q = Quic::new(remote, "quic.test", Arc::new(tls), transport).unwrap();
+        // Always close/join our peer, including a failed regression assertion.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            q.wait_connected(crate::testscale::dur_secs(5)).unwrap();
+            let echo = |q: &mut Quic, bytes: &[u8]| {
+                let before = q.conn.stats().frame_rx.datagram;
+                q.send_datagram(bytes).unwrap();
+                let deadline = Instant::now() + crate::testscale::dur_secs(5);
+                // The transport counter confirms arrival without consuming the
+                // application queue. Multiple pump calls must preserve its cap.
+                while q.conn.stats().frame_rx.datagram == before {
+                    assert!(Instant::now() < deadline, "datagram echo did not arrive");
+                    q.poll_wait(Duration::from_millis(10)).unwrap();
+                }
+            };
+            for sequence in 0..rounds {
+                echo(&mut q, &vec![sequence as u8; payload_size]);
+            }
+            let mut retained = Vec::new();
+            while let Some(bytes) = q.recv_datagram() {
+                retained.push(bytes);
+            }
+            assert!(!retained.is_empty());
+            // Charge each Bytes owner even for an empty payload: a byte-only
+            // budget would still permit an unbounded number of empty frames.
+            let charged = retained.len() * (payload_size + std::mem::size_of::<Bytes>());
+            assert!(
+                charged <= BUDGET,
+                "retained {charged} bytes with budget {BUDGET}"
+            );
+            assert!(
+                retained.len() < rounds,
+                "the slow consumer never applied its bound"
+            );
+            for (offset, bytes) in retained.iter().enumerate() {
+                let sequence = rounds - retained.len() + offset;
+                assert_eq!(bytes.as_ref(), vec![sequence as u8; payload_size]);
+            }
+            // A fully drained queue must resume on subsequent events, and
+            // consumption before pressure must preserve every payload.
+            for sequence in 0..8u8 {
+                let payload = vec![sequence; 512];
+                echo(&mut q, &payload);
+                assert_eq!(q.recv_datagram().unwrap().as_ref(), payload);
+                assert!(q.recv_datagram().is_none());
+            }
+        }));
+        q.close_application(0, "datagram receive regression complete");
+        worker.join().unwrap();
+        if let Err(error) = result {
+            std::panic::resume_unwind(error);
+        }
+    }
+
+    #[test]
+    fn quic_datagram_receive_budget_slow_consumer_and_recovery() {
+        datagram_receive_budget_case(512, 32);
+    }
+
+    #[test]
+    fn quic_datagram_receive_budget_empty_payloads_charge_entries() {
+        datagram_receive_budget_case(0, 128);
     }
 
     /// W4-001 hotspot probe: the bench flagged `hy2-quic/up/c8` at ~52 MB/s
