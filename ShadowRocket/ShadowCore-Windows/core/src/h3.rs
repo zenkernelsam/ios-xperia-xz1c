@@ -13,6 +13,7 @@
 //! streams), `sendHyteria2AuthRequest` (request submission), nghttp3
 //! settings `qpack_max_dtable_capacity=4096`, `qpack_blocked_streams=100`.
 
+pub(crate) mod client;
 pub(crate) mod control;
 pub(crate) mod message;
 pub(crate) mod receive;

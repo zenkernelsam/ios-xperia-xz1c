@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### Hysteria2 shared H3 driver released — 65248f4c
+
+- Source `65248f4c9b0bbce1908127315637a53447b822319292feb342da62190d11513f`; 18 Hysteria + 19 shared H3 tests pass. New `core/src/h3/client.rs` handles one HTTP response with incremental/borrowed fields, dynamic blocking, bounded feedback and critical/control rules. Hysteria status 233 is preserved; v1 remains on its prior path. No new production locks/threads.
+- Release `hysteria-h3-v1`: build/import 0 / 216.92 s, 12,222,976 B, SHA `456b602c2c7068c82cb2d37d8fb82504806110df2b0fc58b49ea29b52317416b`, no libunwind DLL. All 28 independent cases pass (normal cases include actual TCP echo/FIN). Large headers grow 385,024 B vs old release 298,962,944 B; control growth 405,504 B. Harness EOF/status mistakes remain separately documented, not generalized away. All owned jobs terminal.
+- Matched sing-box Hysteria2 c1/c8 U/D, 64 MiB warmup+3 samples and idle64 all pass. Throughput ratios 0.9528/0.9788/0.9920/1.0335; cycle ratios 1.0420/1.0256/1.0078/0.9653. CPU time mixed; no universal efficiency or exact parity claim. Idle131 threads returns to3, private40,124,416 B vs40,574,976 B before. `hysteria-h3-release-v1-assessment.json`; report `docs/HYSTERIA_H3_2026-10-16.md`.
+- NEXT MASQUE adoption. Isolated `.tools/masque-h3-peer` and `.tools/probe_masque_h3.py` are prepared but NOT built/run; validate baseline first. `.tools/edit_masque_h3_v1.py` is prepared but NOT applied. Existing independent gVisor MASQUE interop lives in `core/scripts/interop/main.go`/`interop-peer.exe`. Broader lifecycle/GOAWAY/peer limits, long-run/loss/reordering/256-flow and earlier unrelated failures remain open. Goal WORKING.
+
 ### DNS QUIC timeout ownership released — 82f3d5d3
 
 - Source `82f3d5d3cd0593c8f8e47a48822363e8f997f7d806ef9bad56f23797fc254fe3`; 41 selected DoQ/DoH3 tests pass. Four original regressions fail (empty input panic plus retained timeout context in H3/RFC9250/draft). Each transport now passes eight timeout→healthy-query cycles on the same connection/DNS ID and verifies peer cancellation (H3 0x10c / DoQ 3). Timeout releases pending write, request/QPACK metadata and stale response/failure records while preserving connection reuse. This is explicit Windows lifetime policy; native base finishQuery is empty.

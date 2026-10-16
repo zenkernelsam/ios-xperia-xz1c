@@ -610,6 +610,7 @@ struct Session {
     /// H3 control streams we opened (v2): `[0x00]`+SETTINGS / `[0x02]` /
     /// `[0x03]` prefixes already sent.
     h3_started: bool,
+    h3_client: Option<h3::client::Client>,
     /// The auth request stream (v2) and its buffered response bytes.
     auth_stream: Option<StreamId>,
     auth_buf: Vec<u8>,
@@ -697,6 +698,7 @@ impl Session {
                 .then(|| Instant::now() + HOP_INTERVAL),
             dial: cfg.dial.clone(),
             h3_started: false,
+            h3_client: None,
             auth_stream: None,
             auth_buf: Vec::new(),
             auth: None,
@@ -772,6 +774,7 @@ impl Session {
     /// `setupHTTP3`: open the control + QPACK encoder/decoder uni streams and
     /// write their type bytes (and the SETTINGS frame on control).
     fn start_h3(&mut self) -> io::Result<()> {
+        let mut client = h3::client::Client::new(false);
         let ctrl = self
             .q
             .open_uni()
@@ -783,6 +786,7 @@ impl Session {
         while off < ctrl_head.len() {
             off += self.q.stream_write(ctrl, &ctrl_head[off..])?;
         }
+        client.local_stream(h3::STREAM_CONTROL, ctrl);
         for typ in [h3::STREAM_QPACK_ENC, h3::STREAM_QPACK_DEC] {
             let id = self
                 .q
@@ -794,7 +798,9 @@ impl Session {
                 let n = self.q.stream_write(id, &t)?;
                 t.drain(..n);
             }
+            client.local_stream(typ, id);
         }
+        self.h3_client = Some(client);
         self.h3_started = true;
         Ok(())
     }
@@ -833,6 +839,7 @@ impl Session {
         }
         self.q.stream_finish(id)?;
         self.auth_stream = Some(id);
+        self.h3_client.as_mut().unwrap().request(id);
         Ok(())
     }
 
@@ -910,6 +917,26 @@ impl Session {
             } else {
                 format!("ngtcp2_conn_read_pkt => {reason}")
             });
+            return Ok(());
+        }
+        if self.v2 {
+            if let Some(client) = self.h3_client.as_mut() {
+                if let Err(error) = client.pump(&mut self.q) {
+                    let reason = error.to_string();
+                    self.auth.get_or_insert_with(|| Err(reason.clone()));
+                    self.dead = Some(reason);
+                    return Ok(());
+                }
+                if self.auth.is_none() {
+                    if let Some(status) = client.status {
+                        self.auth = Some(if status == 233 {
+                            Ok(())
+                        } else {
+                            Err(format!("hysteria2: auth failed, status {status}"))
+                        });
+                    }
+                }
+            }
             return Ok(());
         }
         // Drain every stream-event queue — nothing else in this session
