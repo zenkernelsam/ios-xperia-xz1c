@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### HTTP3 proxy send admission, flush and ACK ownership released — 3daf16a5
+
+- Current source `3daf16a5e67e5e48cd0c2eb0c76f7d41e5fc60923513aa52163e698e4549796f`; 202 selected tests pass (HTTP3 proxy 38, XHTTP3 89, H3 15, shared send budget 5, DoQ 17, MASQUE 20, Hysteria 18). Original three send tests failed; final nine cover bounded large/pre-handshake writes, stable flush snapshots, in-place framing, retained-slice cancellation, independent writer notifications, cancellation wake and actual QUIC ACK release.
+- Admission precedes copying: 32 KiB/write, 256 KiB/member, 2 MiB/session including framing/metadata. Input buffer headroom avoids payload re-copy when framing; shared Bytes enter Quinn. Acceptance completes flush while memory stays charged through ACK/reset. Extra session writer mutex/CV removed; polling uses independent readiness signals. Empty FIN tickets stay outside DATA ACK gate.
+- Release `http3-send-v1`: build/import 0 / 217.58 s, 12,190,208 B, SHA `161fab444e983a4e0d62d426808e0c2c0957efa3e50cbb8a987470b0a7bca45b`, no libunwind DLL. Plain/padding/gRPC/13-second upload holds grow 258,048 / 262,144 / 258,048 / 258,048 B; poll upload 294,912 B. All full 64 MiB/SHA/FIN. Four receive-mode regressions, six metadata cases, XHTTP shared resources/half-close and six Xray c8 cells pass. `http3-send-release-v1-assessment.json`; report `docs/HTTP3_CONNECT_SEND_2026-10-16.md`. All jobs terminal.
+- NEXT direct HTTP3 idle-session retirement and pool accounting, then remaining DNS H3 frame state and broader concurrency. Prepared `.tools/probe_http3_idle.py` verifies a completed CONNECT transfer before observing the identified QUIC port without new requests. Long-run/loss/reordering/256-flow, earlier unrelated failures and original-runtime comparison remain open. Goal WORKING.
+
 ### HTTP3 proxy receive ownership released — e2133e58
 
 - Current source `e2133e581d1ad1e22e6a21b76f6ef342a74996614d49befcd3791f53b481fbf0`; 188 selected tests pass (HTTP3 proxy 29, XHTTP3 89, shared H3 15, DoQ 17, MASQUE 20, Hysteria 18). Shared receive credit moved to h3/receive.rs with weak transport wake interface; no new mutex/thread. Plain DATA can transfer its Vec; partial reads retain capacity credit; padding/gRPC output coalesces; readiness/EOF is level-triggered. Old transport members cannot write into reconnected state.

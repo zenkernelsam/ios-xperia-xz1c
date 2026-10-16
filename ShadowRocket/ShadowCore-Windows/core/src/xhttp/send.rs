@@ -111,7 +111,7 @@ pub(crate) struct Budget {
 pub(crate) fn broken() -> io::Error {
     io::Error::new(
         io::ErrorKind::BrokenPipe,
-        "XHTTP write ended before completion",
+        "HTTP write ended before completion",
     )
 }
 
@@ -148,7 +148,7 @@ impl Budget {
         if parts == 0 || charge > MEMBER_LIMIT {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "XHTTP write exceeds the byte budget",
+                "HTTP write exceeds the byte budget",
             ));
         }
         if !seal

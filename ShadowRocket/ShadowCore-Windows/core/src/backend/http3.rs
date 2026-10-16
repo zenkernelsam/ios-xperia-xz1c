@@ -110,10 +110,9 @@
 //!     session-timeout or (`reuseTimes > max && no live streams`).
 //!
 //! The engine is quinn-proto (`crate::quic::Quic`) plus `crate::h3`'s
-//! frame/QPACK layer, as with the XHTTP3 sibling. quinn exposes no
-//! per-offset ACK surface, so `ackQueue`'s byte retirement maps to QUIC
-//! send-buffer acceptance in `flush_send` — the same engine-buffered bound
-//! the binary's `acked_stream_data` enforces.
+//! frame/QPACK layer, as with the XHTTP3 sibling. Accepted writes retain a
+//! byte reservation through every shared Quinn slice; QUIC acceptance reports
+//! write completion separately from ACK/reset releasing the allocation.
 
 use super::{Backend, Datagrams, Server};
 use crate::h3;
@@ -122,11 +121,14 @@ use crate::h3::{control, message, receive};
 use crate::io_util::Stream;
 use crate::quic::Quic;
 use crate::socks::encode_addr_parts;
+use crate::xhttp::send;
+use bytes::Bytes;
 use quinn_proto::StreamId;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// `notifyDidWriteData` — suspend member writes at `>= 0x41` ack-queued packets.
@@ -351,15 +353,15 @@ impl Http3 {
             write_closed: AtomicBool::new(false),
             facades: AtomicUsize::new(1),
             received: Arc::new(AtomicUsize::new(0)),
+            writable: Arc::new(Condvar::new()),
+            #[cfg(test)]
+            wait_probe: OnceLock::new(),
         });
         sess.open_member(
             member.clone(),
             proxy_blob(auth_str, self.cfg.auth.as_deref().unwrap_or("")),
         );
-        Ok(Box::new(H3MemberStream {
-            core: member,
-            wake_rd,
-        }))
+        Ok(Box::new(H3MemberStream::new(member, wake_rd)))
     }
 }
 
@@ -440,38 +442,54 @@ impl Backend for Http3 {
 enum Op {
     /// `submitProxyPayload:` — the CONNECT open.
     Open(u32, Vec<u8>),
-    /// `submitPayload:` — one member write.
-    Write(u32, Vec<u8>),
+    Write(u32, PendingWrite),
     /// `closeStreamWithId:` block.
     Close(u32),
     Reject(u32, u64),
-    Finish(u32),
+    Finish(u32, u64),
     Detach(u32),
 }
 
 /// `DLWHTTP3WritePacket` — `buffers` flattened to the DATA payload the
 /// nghttp3 read-data provider would scatter, plus the ids.
+const SEND_HEADROOM: usize = 32;
+
+struct PendingWrite {
+    buffer: Vec<u8>,
+    part: u64,
+}
+
 struct WritePkt {
     member: u32,
     sid: StreamId,
-    payload: Vec<u8>,
+    data: Bytes,
+    part: u64,
     finish: bool,
 }
 
-/// One outbound extent on a request stream — HEADERS or DATA bytes queued
-/// for the QUIC send buffer.
 struct SendChunk {
-    data: Vec<u8>,
+    data: Bytes,
     off: usize,
     fin: bool,
+    part: u64,
 }
 
-/// `ackQueue` entry — the WritePacket parked until the peer acks its bytes.
-/// `total` is the packet's byte count; `acked` drains front-to-back in
-/// `notify_ack` like the binary's `v5[2] - v5[3]` remainder walk.
+/// A whole encoded allocation retained through QUIC ACK/reset. Acceptance
+/// completes its native write notification, not its memory ownership.
 struct AckEnt {
-    total: u64,
-    acked: u64,
+    member: u32,
+    sid: StreamId,
+    part: u64,
+    bytes: Bytes,
+    accepted: bool,
+}
+
+fn write_capacity(cfg: &Cfg, bytes: usize) -> usize {
+    bytes + SEND_HEADROOM + if cfg.padding { 255 } else { 0 }
+}
+
+fn write_charge(cfg: &Cfg, bytes: usize) -> usize {
+    write_capacity(cfg, bytes) + send::ITEM_OVERHEAD
 }
 
 /// Per-request-stream inbound H3 frame-walk state (same shape as the
@@ -676,6 +694,7 @@ impl GrpcRx {
 // ---------------------------------------------------------------------------
 
 struct SessionSt {
+    send: send::Budget,
     ops: VecDeque<Op>,
     /// `writeQueue`.
     write_q: VecDeque<WritePkt>,
@@ -725,6 +744,7 @@ struct SessionSt {
 impl SessionSt {
     fn new() -> Self {
         SessionSt {
+            send: send::Budget::default(),
             ops: VecDeque::new(),
             write_q: VecDeque::new(),
             current: None,
@@ -781,9 +801,6 @@ struct Session {
     /// `idleSince` — set when `total` drops to zero; `shouldRemove` is
     /// `idleTimeout` (10s) past this mark, or `reuseTimes > max && !total`.
     empty_since: Mutex<Option<Instant>>,
-    /// `setAcceptBytesEnabled`'s member-side wait.
-    write_cv_mu: Mutex<()>,
-    write_cv: Condvar,
 }
 
 /// `idleTimeout` — the binary's default ten seconds.
@@ -811,9 +828,60 @@ struct Member {
     write_closed: AtomicBool,
     facades: AtomicUsize,
     received: Arc<AtomicUsize>,
+    writable: Arc<Condvar>,
+    #[cfg(test)]
+    wait_probe: OnceLock<std::sync::mpsc::Sender<send::Condition>>,
 }
 
 impl Member {
+    fn wait_write<T>(
+        &self,
+        condition: send::Condition,
+        mut operation: impl FnMut(&mut SessionSt) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut st = self.sess.st.lock().unwrap();
+        loop {
+            if st.dead.is_some()
+                || (matches!(condition, send::Condition::Capacity(_))
+                    && (self.closed.load(Ordering::Acquire)
+                        || self.write_closed.load(Ordering::Acquire)))
+            {
+                return Err(send::broken());
+            }
+            match operation(&mut st) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if self.closed.load(Ordering::Acquire) {
+                        return Err(send::broken());
+                    }
+                    if self.nb.load(Ordering::Acquire) {
+                        return Err(error);
+                    }
+                }
+                result => return result,
+            }
+            st.send
+                .accounts
+                .get_mut(&self.id)
+                .ok_or_else(send::broken)?
+                .blocking
+                .push(condition);
+            #[cfg(test)]
+            if let Some(probe) = self.wait_probe.get() {
+                let _ = probe.send(condition);
+            }
+            st = self.writable.wait(st).unwrap();
+            if let Some(account) = st.send.accounts.get_mut(&self.id) {
+                if let Some(index) = account
+                    .blocking
+                    .iter()
+                    .position(|value| *value == condition)
+                {
+                    account.blocking.swap_remove(index);
+                }
+            }
+        }
+    }
+
     fn signal_read(&self, st: &mut MemberSt) {
         if !st.read_signaled && (st.queued_bytes != 0 || st.ended || st.err.is_some()) {
             st.read_signaled = true;
@@ -847,13 +915,13 @@ impl Member {
         st.err = Some(reason.to_string());
         self.signal_read(&mut st);
         self.cv.notify_all();
-        self.sess.write_cv.notify_all();
+        self.writable.notify_all();
     }
 
     fn mark_closed(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.eof();
-        self.sess.write_cv.notify_all();
+        self.writable.notify_all();
     }
 }
 
@@ -881,8 +949,6 @@ impl Session {
             reuse_times: AtomicU32::new(0),
             max_reuse: 16 + rand_u32() % 16,
             empty_since: Mutex::new(Some(Instant::now())),
-            write_cv_mu: Mutex::new(()),
-            write_cv: Condvar::new(),
         });
         sess.start()?;
         Ok(sess)
@@ -980,59 +1046,37 @@ impl Session {
             .lock()
             .unwrap()
             .insert(member.id, member.clone());
-        self.st
-            .lock()
-            .unwrap()
-            .ops
-            .push_back(Op::Open(member.id, blob));
+        {
+            let mut st = self.st.lock().unwrap();
+            st.send.attach(member.id, member.writable.clone());
+            st.ops.push_back(Op::Open(member.id, blob));
+        }
         self.kick();
     }
 
-    /// `writePayload:` → `submitPayload:` — enqueue + kick; gated on the
-    /// `ackQueue` high-water (`setAcceptBytesEnabled(false)` waits here).
-    fn write_member(&self, member: &Member, data: &[u8]) -> io::Result<()> {
-        let id = member.id;
-        {
-            let mut g = self.write_cv_mu.lock().unwrap();
-            loop {
-                let blocked = self.st.lock().unwrap().write_blocked;
-                let dead = self.closed.load(Ordering::SeqCst)
-                    || self.st.lock().unwrap().dead.is_some()
-                    || member.closed.load(Ordering::Acquire)
-                    || member.write_closed.load(Ordering::Acquire);
-                if !blocked || dead {
-                    break;
-                }
-                if self.closed.load(Ordering::SeqCst) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "http3 session is closed",
-                    ));
-                }
-                g = self.write_cv.wait(g).unwrap();
-            }
-        }
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "http3 session is closed",
+    fn write_member(&self, member: &Member, data: &[u8]) -> io::Result<usize> {
+        let n = data.len().min(send::CHUNK);
+        let charge = write_charge(&self.cfg, n);
+        let result = member.wait_write(send::Condition::Capacity(charge), |st| {
+            let room = !st.write_blocked;
+            let reservation = st.send.reserve(member.id, charge, 1, room, false)?;
+            let mut buffer = Vec::with_capacity(write_capacity(&self.cfg, n));
+            buffer.resize(SEND_HEADROOM, 0);
+            buffer.extend_from_slice(&data[..n]);
+            st.ops.push_back(Op::Write(
+                member.id,
+                PendingWrite {
+                    buffer,
+                    part: reservation.first_part,
+                },
             ));
+            st.send.notify(room);
+            Ok(n)
+        });
+        if result.is_ok() {
+            self.kick();
         }
-        {
-            let mut st = self.st.lock().unwrap();
-            if st.dead.is_some()
-                || member.closed.load(Ordering::Acquire)
-                || member.write_closed.load(Ordering::Acquire)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "HTTP/3 write direction closed",
-                ));
-            }
-            st.ops.push_back(Op::Write(id, data.to_vec()));
-        }
-        self.kick();
-        Ok(())
+        result
     }
 
     /// `closeStreamWithId:` — queued onto the pump; the member half is
@@ -1042,7 +1086,11 @@ impl Session {
         if self.closed.load(Ordering::SeqCst) {
             return;
         }
-        self.st.lock().unwrap().ops.push_back(Op::Close(id));
+        {
+            let mut st = self.st.lock().unwrap();
+            cancel_queued(&mut st, id, true);
+            st.ops.push_back(Op::Close(id));
+        }
         self.kick();
     }
 
@@ -1061,6 +1109,7 @@ impl Session {
         // ctx ring's members see `stream_close` → `didDisconnect`.
         {
             let mut st = self.st.lock().unwrap();
+            st.send.kill();
             *st = SessionSt::new();
         }
         let members: Vec<Arc<Member>> = self
@@ -1075,7 +1124,6 @@ impl Session {
         }
         self.handshaked.store(false, Ordering::SeqCst);
         self.read_ready.store(false, Ordering::Release);
-        self.write_cv.notify_all();
         if let Err(e) = self.start() {
             self.kill_reason(&e.to_string());
         }
@@ -1087,7 +1135,16 @@ impl Session {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.st.lock().unwrap().dead = Some(reason.to_string());
+        {
+            let mut st = self.st.lock().unwrap();
+            st.dead = Some(reason.to_string());
+            st.ops.clear();
+            st.write_q.clear();
+            st.current = None;
+            st.send_bufs.clear();
+            st.ack_q.clear();
+            st.send.kill();
+        }
         let members: Vec<Arc<Member>> = self
             .members
             .lock()
@@ -1098,7 +1155,6 @@ impl Session {
         for m in members {
             m.fail(reason);
         }
-        self.write_cv.notify_all();
         self.kick();
     }
 }
@@ -1116,9 +1172,66 @@ impl Drop for Session {
 struct H3MemberStream {
     core: Arc<Member>,
     wake_rd: std::net::UdpSocket,
+    write_wake: OnceLock<Arc<send::Wake>>,
+    write_need: usize,
+    flush_target: Cell<Option<u64>>,
 }
 
 impl H3MemberStream {
+    fn new(core: Arc<Member>, wake_rd: std::net::UdpSocket) -> Self {
+        Self {
+            core,
+            wake_rd,
+            write_wake: OnceLock::new(),
+            write_need: 0,
+            flush_target: Cell::new(None),
+        }
+    }
+
+    fn finish_write(&self, close: bool) -> io::Result<()> {
+        let sess = &self.core.sess;
+        let target = {
+            let mut st = sess.st.lock().unwrap();
+            if close {
+                if let Some(sequence) = st
+                    .send
+                    .accounts
+                    .get(&self.core.id)
+                    .and_then(|a| a.close_sequence)
+                {
+                    sequence
+                } else {
+                    let reservation = st.send.reserve(self.core.id, 0, 1, true, true)?;
+                    self.core.write_closed.store(true, Ordering::Release);
+                    st.ops
+                        .push_back(Op::Finish(self.core.id, reservation.first_part));
+                    let room = !st.write_blocked;
+                    st.send.notify(room);
+                    reservation.sequence
+                }
+            } else {
+                self.flush_target.get().unwrap_or(
+                    st.send
+                        .accounts
+                        .get(&self.core.id)
+                        .ok_or_else(send::broken)?
+                        .submitted,
+                )
+            }
+        };
+        self.flush_target.set(Some(target));
+        sess.kick();
+        let result = self
+            .core
+            .wait_write(send::Condition::Flushed(target), |st| {
+                st.send.flush(self.core.id, target)
+            });
+        if !matches!(&result,Err(error) if error.kind()==io::ErrorKind::WouldBlock) {
+            self.flush_target.set(None);
+        }
+        result
+    }
+
     fn drain_wake(&self) {
         let mut b = [0u8; 64];
         while self.wake_rd.recv(&mut b).is_ok() {}
@@ -1177,21 +1290,20 @@ impl Read for H3MemberStream {
 }
 
 impl Write for H3MemberStream {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.core.closed.load(Ordering::SeqCst) {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "http3 stream ended",
-            ));
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
         }
-        if self.core.nb.load(Ordering::SeqCst) && self.core.sess.st.lock().unwrap().write_blocked {
-            return Err(io::ErrorKind::WouldBlock.into());
+        self.flush_target.set(None);
+        self.write_need = write_charge(&self.core.sess.cfg, data.len().min(send::CHUNK));
+        let result = self.core.sess.write_member(&self.core, data);
+        if result.is_ok() {
+            self.write_need = 0;
         }
-        self.core.sess.write_member(&self.core, buf)?;
-        Ok(buf.len())
+        result
     }
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        self.finish_write(false)
     }
 }
 
@@ -1199,28 +1311,11 @@ impl Stream for H3MemberStream {
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
         let wake_rd = self.wake_rd.try_clone()?;
         self.core.facades.fetch_add(1, Ordering::Relaxed);
-        Ok(Box::new(H3MemberStream {
-            core: self.core.clone(),
-            wake_rd,
-        }))
+        Ok(Box::new(Self::new(self.core.clone(), wake_rd)))
     }
 
     fn shutdown_write(&self) -> io::Result<()> {
-        {
-            let mut st = self.core.sess.st.lock().unwrap();
-            if self.core.closed.load(Ordering::Acquire) || st.dead.is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "HTTP/3 stream closed",
-                ));
-            }
-            if !self.core.write_closed.swap(true, Ordering::AcqRel) {
-                st.ops.push_back(Op::Finish(self.core.id));
-            }
-        }
-        self.core.sess.write_cv.notify_all();
-        self.core.sess.kick();
-        Ok(())
+        self.finish_write(true)
     }
 
     fn kill(&self) -> io::Result<()> {
@@ -1241,10 +1336,75 @@ impl Stream for H3MemberStream {
     fn poll_socket(&self) -> Option<crate::poller::Socket> {
         Some(crate::poller::socket(&self.wake_rd))
     }
+    fn wants_write(&self) -> bool {
+        self.core
+            .sess
+            .st
+            .lock()
+            .unwrap()
+            .send
+            .accounts
+            .get(&self.core.id)
+            .is_some_and(|account| !account.failed && account.completed != account.submitted)
+    }
+    fn poll_events(&self, readable: bool, writable: bool) -> i16 {
+        if readable || writable || self.wants_write() {
+            crate::poller::POLLIN
+        } else {
+            0
+        }
+    }
+    fn poll_stream_set(
+        &self,
+        out: &mut Vec<crate::poller::PollFd>,
+        readable: bool,
+        writable: bool,
+    ) -> io::Result<()> {
+        use crate::poller::{socket, PollFd, POLLIN};
+        if readable {
+            out.push(PollFd::new(socket(&self.wake_rd), POLLIN));
+        }
+        let mut st = self.core.sess.st.lock().unwrap();
+        let account = st.send.accounts.get(&self.core.id);
+        let terminal = self.core.closed.load(Ordering::Acquire)
+            || account.is_none_or(|a| a.failed || a.detached);
+        let flush = self.flush_target.get().or_else(|| {
+            account
+                .filter(|a| a.completed != a.submitted)
+                .map(|a| a.submitted)
+        });
+        let capacity = (writable && self.flush_target.get().is_none())
+            .then(|| self.write_need.max(write_charge(&self.core.sess.cfg, 1)));
+        if capacity.is_none() && flush.is_none() && !(writable && terminal) {
+            if let Some(wake) = self.write_wake.get() {
+                st.send.unwatch(self.core.id, wake);
+            }
+            return Ok(());
+        }
+        if self.write_wake.get().is_none() {
+            let (rd, wr) = crate::mux_cool::wake_pair()?;
+            let _ = self.write_wake.set(Arc::new(send::Wake { rd, wr }));
+        }
+        let wake = self.write_wake.get().unwrap();
+        let room = !st.write_blocked;
+        st.send
+            .watch(self.core.id, wake, send::Interest { capacity, flush }, room);
+        out.push(PollFd::new(socket(&wake.rd), POLLIN));
+        Ok(())
+    }
 }
 
 impl Drop for H3MemberStream {
     fn drop(&mut self) {
+        if let Some(wake) = self.write_wake.get() {
+            self.core
+                .sess
+                .st
+                .lock()
+                .unwrap()
+                .send
+                .unwatch(self.core.id, wake);
+        }
         if self.core.facades.fetch_sub(1, Ordering::AcqRel) != 1 {
             return;
         }
@@ -1284,33 +1444,40 @@ fn apply_ops(sess: &Arc<Session>, q: &mut Quic) {
                 return;
             }
             match st.ops.pop_front() {
-                Some(o) => o,
+                Some(Op::Write(id, pending)) => {
+                    submit_payload_locked(&sess.cfg, &mut st, id, pending);
+                    continue;
+                }
+                Some(Op::Finish(id, part)) => {
+                    if st.send.pending(part) {
+                        if let Some(sid) = st.map.get(&id).copied() {
+                            st.write_q.push_back(WritePkt {
+                                member: id,
+                                sid,
+                                data: Bytes::new(),
+                                part,
+                                finish: true,
+                            });
+                        } else {
+                            st.send.cancel_part(part, 0, 0);
+                        }
+                    }
+                    continue;
+                }
+                Some(op) => op,
                 None => return,
             }
         };
         match op {
             Op::Open(id, blob) => submit_proxy_payload(sess, q, id, blob),
-            Op::Write(id, data) => submit_payload(sess, id, data),
             Op::Close(id) => close_stream(sess, q, id, 0),
             Op::Reject(id, code) => close_stream(sess, q, id, code),
-            Op::Finish(id) => {
-                let mut st = sess.st.lock().unwrap();
-                if let Some(sid) = st.map.get(&id).copied() {
-                    st.write_q.push_back(WritePkt {
-                        member: id,
-                        sid,
-                        payload: Vec::new(),
-                        finish: true,
-                    });
-                }
-            }
             Op::Detach(id) => detach_reader(sess, q, id),
+            Op::Write(..) | Op::Finish(..) => unreachable!(),
         }
     }
 }
 
-/// `submitProxyPayload:` — decode the `[authority][auth]` blob, build the
-/// CONNECT nv list, open the bidi stream, submit HEADERS, register the ctx.
 fn submit_proxy_payload(sess: &Arc<Session>, q: &mut Quic, id: u32, blob: Vec<u8>) {
     let member = sess.members.lock().unwrap().get(&id).cloned();
     let bad = |sess: &Arc<Session>| {
@@ -1366,9 +1533,10 @@ fn submit_proxy_payload(sess: &Arc<Session>, q: &mut Quic, id: u32, blob: Vec<u8
         return;
     }
     st.send_bufs.entry(sid).or_default().push_back(SendChunk {
-        data,
+        data: data.into(),
         off: 0,
         fin: false,
+        part: 0,
     });
     st.sid_member.insert(sid, id);
     st.req.insert(sid, ReqSt::connect());
@@ -1386,54 +1554,94 @@ fn submit_proxy_payload(sess: &Arc<Session>, q: &mut Quic, id: u32, blob: Vec<u8
 
 /// `submitPayload:` — `map[logical]` → sid, then wrap per `padding`/`grpc`
 /// and queue a `WritePkt`.
+#[cfg(test)]
 fn submit_payload(sess: &Arc<Session>, id: u32, data: Vec<u8>) {
-    let mut st = sess.st.lock().unwrap();
-    let Some(&sid) = st.map.get(&id) else {
-        // "http3 session <%@> submit payload with invalid frame id" (log-only).
+    let mut buffer = Vec::with_capacity(write_capacity(&sess.cfg, data.len()));
+    buffer.resize(SEND_HEADROOM, 0);
+    buffer.extend_from_slice(&data);
+    submit_payload_owned(sess, id, PendingWrite { buffer, part: 0 });
+}
+
+/// Fill framing in reserved headroom. The accepted payload never moves or
+/// gets copied again when padding/protobuf and the DATA frame are added.
+#[cfg(test)]
+fn submit_payload_owned(sess: &Arc<Session>, id: u32, pending: PendingWrite) {
+    submit_payload_locked(&sess.cfg, &mut sess.st.lock().unwrap(), id, pending);
+}
+
+fn submit_payload_locked(cfg: &Cfg, st: &mut SessionSt, id: u32, mut pending: PendingWrite) {
+    if !st.send.pending(pending.part) {
+        return;
+    }
+    let Some(sid) = st.map.get(&id).copied() else {
+        st.send.cancel_part(pending.part, 0, 0);
         return;
     };
-    let payload = if sess.cfg.padding {
-        let ctx = st.ctxs.get_mut(&id).expect("ctx for mapped member");
-        if ctx.pad_tx <= PADDING_PACKETS - 1 {
+    let n = pending.buffer.len() - SEND_HEADROOM;
+    let mut prefix = Vec::with_capacity(SEND_HEADROOM);
+    let mut padding = 0usize;
+    let mut inner = Vec::with_capacity(11);
+    if cfg.padding {
+        let Some(ctx) = st.ctxs.get_mut(&id) else {
+            st.send.cancel_part(pending.part, 0, 0);
+            return;
+        };
+        if ctx.pad_tx < PADDING_PACKETS {
             ctx.pad_tx += 1;
-            let plen = data.len() as u16;
-            let padlen = (rand_u32() % 0x100) as u8;
-            let mut p = Vec::with_capacity(data.len() + 3 + padlen as usize);
-            p.extend_from_slice(&plen.to_be_bytes());
-            p.push(padlen);
-            p.extend_from_slice(&data);
-            for _ in 0..padlen {
-                p.push((rand_u32() & 0xff) as u8);
-            }
-            p
-        } else {
-            data
+            padding = (rand_u32() % 256) as usize;
+            inner.extend_from_slice(&(n as u16).to_be_bytes());
+            inner.push(padding as u8);
         }
-    } else if sess.cfg.grpc {
-        // sub_1001BAB70 — `0x0A` field tag + `binary.Uvarint` length, no
-        // 5-byte gRPC envelope.
-        let mut p = Vec::with_capacity(data.len() + 11);
-        p.push(0x0A);
-        uvarint(&mut p, data.len() as u64);
-        p.extend_from_slice(&data);
-        p
-    } else {
-        data
-    };
+    } else if cfg.grpc {
+        inner.push(0x0a);
+        uvarint(&mut inner, n as u64);
+    }
+    h3::put_varint(&mut prefix, h3::FRAME_DATA);
+    h3::put_varint(&mut prefix, (inner.len() + n + padding) as u64);
+    prefix.extend_from_slice(&inner);
+    let start = SEND_HEADROOM - prefix.len();
+    pending.buffer[start..SEND_HEADROOM].copy_from_slice(&prefix);
+    for _ in 0..padding {
+        pending.buffer.push((rand_u32() & 0xff) as u8);
+    }
+    let bytes = Bytes::from(pending.buffer).slice(start..);
     st.write_q.push_back(WritePkt {
         member: id,
         sid,
-        payload,
+        data: bytes,
+        part: pending.part,
         finish: false,
     });
 }
 
-/// `closeStreamWithId:` block — `nghttp3_conn_close_stream(sid, 0)` +
-/// `map.remove` + `flushEgress`. The reset+stop pair is nghttp3's
-/// H3_REQUEST_CANCELLED equivalent on the QUIC stream.
+fn cancel_queued(st: &mut SessionSt, id: u32, detach: bool) {
+    // Drop unsent allocations before releasing their reservations. Framed
+    // receipts remain charged while Quinn holds any shared slice.
+    st.ops.retain(|op|!matches!(op,Op::Open(member,_)|Op::Write(member,_)|Op::Finish(member,_) if *member==id));
+    st.write_q.retain(|packet| packet.member != id);
+    if st
+        .current
+        .as_ref()
+        .is_some_and(|packet| packet.member == id)
+    {
+        st.current = None;
+    }
+    if let Some(sid) = st.map.get(&id).copied() {
+        st.send_bufs.remove(&sid);
+    }
+    for receipt in &mut st.ack_q {
+        if receipt.member == id {
+            receipt.accepted = true;
+        }
+    }
+    st.send.fail(id, detach, 0, 0);
+    retire_acked(st);
+}
+
 fn close_stream(sess: &Arc<Session>, q: &mut Quic, id: u32, code: u64) {
     let sid = {
         let mut st = sess.st.lock().unwrap();
+        cancel_queued(&mut st, id, false);
         let sid = st.map.remove(&id);
         if let Some(s) = sid {
             st.sid_member.remove(&s);
@@ -1455,6 +1663,7 @@ fn close_stream(sess: &Arc<Session>, q: &mut Quic, id: u32, code: u64) {
         let _ = q.stream_reset(sid, code);
         let _ = q.stream_stop(sid, code);
         q.retire_receive(sid);
+        retire_acked(&mut sess.st.lock().unwrap());
         if let Some(m) = sess.members.lock().unwrap().remove(&id) {
             if code == 0 {
                 m.mark_closed();
@@ -1468,6 +1677,11 @@ fn close_stream(sess: &Arc<Session>, q: &mut Quic, id: u32, code: u64) {
 fn detach_reader(sess: &Arc<Session>, q: &mut Quic, id: u32) {
     let detached = {
         let mut st = sess.st.lock().unwrap();
+        if let Some(account) = st.send.accounts.get_mut(&id) {
+            account.detached = true;
+        }
+        let room = !st.write_blocked;
+        st.send.notify(room);
         st.map.get(&id).copied().and_then(|sid| {
             let request = st.req.get_mut(&sid)?;
             let cancel = !request.recv_ended || request.headers_blocked;
@@ -1510,13 +1724,10 @@ enum Serve {
 /// `doWriteData` — `map[streamId]` → `resume_stream`; the packet's payload
 /// becomes a DATA extent on the stream and an `ackQueue` entry.
 fn do_write(sess: &Arc<Session>, st: &mut SessionSt, pkt: WritePkt) -> Serve {
-    let Some(&sid) = st.map.get(&pkt.member) else {
-        // map miss — `currentWrite = 0; maybeDequeueWrite` (drop).
+    let Some(sid) = st.map.get(&pkt.member).copied() else {
+        st.send.cancel_part(pkt.part, 0, 0);
         return Serve::Done;
     };
-    // `nghttp3_conn_resume_stream` on a sid the engine no longer tracks is
-    // a hard `closeWithReason:"... resume stream error: %s"` — the binary
-    // prints the nghttp3 code through `ngtcp2_strerror` → `(unknown)`.
     if !st.req.contains_key(&sid) {
         return Serve::Kill(format!(
             "http3 session <{}> resume stream error: (unknown)",
@@ -1525,24 +1736,28 @@ fn do_write(sess: &Arc<Session>, st: &mut SessionSt, pkt: WritePkt) -> Serve {
     }
     if pkt.finish {
         st.send_bufs.entry(sid).or_default().push_back(SendChunk {
-            data: Vec::new(),
+            data: Bytes::new(),
             off: 0,
             fin: true,
+            part: pkt.part,
         });
         return Serve::Done;
     }
-    let data = h3::frame(h3::FRAME_DATA, &pkt.payload);
-    st.ack_q.push_back(AckEnt {
-        total: data.len() as u64,
-        acked: 0,
-    });
+    st.send.retain_part(pkt.part);
     st.send_bufs.entry(sid).or_default().push_back(SendChunk {
-        data,
+        data: pkt.data.clone(),
         off: 0,
-        fin: false,
+        fin: pkt.finish,
+        part: pkt.part,
     });
-    if st.ack_q.len() >= ACK_HIGH && !st.write_blocked {
-        // `notifyDidWriteData`'s `>= 0x41` arm — `canAcceptBytes = NO`.
+    st.ack_q.push_back(AckEnt {
+        member: pkt.member,
+        sid,
+        part: pkt.part,
+        bytes: pkt.data,
+        accepted: false,
+    });
+    if st.ack_q.len() >= ACK_HIGH {
         st.write_blocked = true;
         st.flags |= 0x80;
     }
@@ -1553,6 +1768,9 @@ fn do_write(sess: &Arc<Session>, st: &mut SessionSt, pkt: WritePkt) -> Serve {
 fn maybe_dequeue(sess: &Arc<Session>) {
     loop {
         let mut st = sess.st.lock().unwrap();
+        if st.write_blocked || st.dead.is_some() {
+            return;
+        }
         if st.current.is_none() {
             st.current = st.write_q.pop_front();
         }
@@ -1573,100 +1791,90 @@ fn maybe_dequeue(sess: &Arc<Session>) {
     }
 }
 
-/// `flushEgress`'s stream half — drain `send_bufs` into the QUIC send
-/// buffers; each accepted byte retires `ack_q` front-to-back like
-/// `notifyAckWriteWithLength:`.
+fn retire_acked(st: &mut SessionSt) {
+    let count = st.ack_q.len();
+    for _ in 0..count {
+        let receipt = st.ack_q.pop_front().unwrap();
+        if receipt.accepted && (receipt.bytes.is_empty() || receipt.bytes.is_unique()) {
+            st.send.complete_part(receipt.part);
+        } else {
+            st.ack_q.push_back(receipt);
+        }
+    }
+    if st.write_blocked && st.ack_q.len() <= ACK_LOW {
+        st.write_blocked = false;
+        st.flags &= !0x80;
+    }
+    st.send.notify(!st.write_blocked);
+}
+
 fn flush_send(sess: &Arc<Session>, q: &mut Quic) {
-    let sids: Vec<StreamId> = {
-        let st = sess.st.lock().unwrap();
-        st.send_bufs.keys().copied().collect()
-    };
+    let mut st = sess.st.lock().unwrap();
+    let sids: Vec<_> = st.send_bufs.keys().copied().collect();
     for sid in sids {
+        let Some(mut queue) = st.send_bufs.remove(&sid) else {
+            continue;
+        };
         loop {
-            let front = {
-                let st = sess.st.lock().unwrap();
-                st.send_bufs
-                    .get(&sid)
-                    .and_then(|queue| queue.front())
-                    .map(|chunk| {
-                        if chunk.fin {
-                            None
-                        } else {
-                            Some(chunk.data[chunk.off..].to_vec())
-                        }
-                    })
+            let Some(chunk) = queue.front_mut() else {
+                break;
             };
-            let Some(front) = front else { break };
-            let bytes = match front {
-                Some(bytes) => bytes,
-                None => {
-                    if q.stream_finish(sid).is_ok() {
-                        if let Some(queue) = sess.st.lock().unwrap().send_bufs.get_mut(&sid) {
-                            queue.pop_front();
-                        }
+            if chunk.off < chunk.data.len() {
+                let mut pending = [chunk.data.slice(chunk.off..)];
+                match q.stream_write_chunks(sid, &mut pending) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        chunk.off += n;
+                        continue;
                     }
-                    break;
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) => {
+                        drop(st);
+                        sess.kill_reason(&format!("http3 stream write: {error}"));
+                        return;
+                    }
                 }
-            };
-            match q.stream_write(sid, &bytes) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let mut st = sess.st.lock().unwrap();
-                    if let Some(c) = st.send_bufs.get_mut(&sid).and_then(|c| c.front_mut()) {
-                        c.off += n;
-                        if c.off >= c.data.len() {
-                            st.send_bufs.get_mut(&sid).unwrap().pop_front();
-                        }
-                    }
-                    notify_ack(&mut st, n as u64);
-                    let unblocked = st.write_blocked && st.ack_q.len() <= ACK_LOW;
-                    if unblocked {
-                        st.write_blocked = false;
-                        st.flags &= !0x80;
-                    }
+            }
+            let part = chunk.part;
+            let fin = chunk.fin;
+            if fin {
+                if let Err(error) = q.stream_finish(sid) {
                     drop(st);
-                    if unblocked {
-                        sess.write_cv.notify_all();
-                    }
+                    sess.kill_reason(&format!("http3 stream finish: {error}"));
+                    return;
                 }
-                Err(_) => break,
+            }
+            queue.pop_front();
+            if fin {
+                st.send.complete_part(part);
+            } else if part != 0 {
+                if let Some(receipt) = st.ack_q.iter_mut().find(|receipt| receipt.part == part) {
+                    receipt.accepted = true;
+                }
+                st.send.deliver_part(part);
             }
         }
-    }
-}
-
-/// `notifyAckWriteWithLength:` — consume `n` bytes front-to-back.
-fn notify_ack(st: &mut SessionSt, mut n: u64) {
-    while n > 0 {
-        let Some(e) = st.ack_q.front_mut() else {
-            break;
-        };
-        let rem = e.total - e.acked;
-        if n < rem {
-            e.acked += n;
-            break;
+        if !queue.is_empty() {
+            st.send_bufs.insert(sid, queue);
         }
-        n -= rem;
-        st.ack_q.pop_front();
     }
+    retire_acked(&mut st);
 }
 
-/// `Finished`/`Stopped` — the send side's real-ACK equivalent; retire any
-/// of the stream's remaining ack entries wholesale.
 fn on_send_done(sess: &Arc<Session>, sid: StreamId) {
     let closed = {
         let mut st = sess.st.lock().unwrap();
         st.send_bufs.remove(&sid);
-        let closed = st.req.get_mut(&sid).is_some_and(|request| {
+        for receipt in &mut st.ack_q {
+            if receipt.sid == sid {
+                receipt.accepted = true;
+            }
+        }
+        retire_acked(&mut st);
+        st.req.get_mut(&sid).is_some_and(|request| {
             request.send_ended = true;
             request.recv_ended
-        });
-        if st.write_blocked && st.ack_q.len() <= ACK_LOW {
-            st.write_blocked = false;
-            st.flags &= !0x80;
-            sess.write_cv.notify_all();
-        }
-        closed
+        })
     };
     if closed {
         on_stream_close(sess, sid);
@@ -2443,6 +2651,7 @@ fn h3s_pump(mut q: Quic, kick_rd: std::net::UdpSocket, sess: Arc<Session>) {
         if sess.closed.load(Ordering::SeqCst) {
             return;
         }
+        retire_acked(&mut sess.st.lock().unwrap());
         apply_ops(&sess, &mut q);
         let resumed = {
             let mut st = sess.st.lock().unwrap();
@@ -2940,8 +3149,6 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             reuse_times: AtomicU32::new(0),
             max_reuse: 31,
             empty_since: Mutex::new(None),
-            write_cv_mu: Mutex::new(()),
-            write_cv: Condvar::new(),
         });
         let (wake_rd, wake_wr) = crate::mux_cool::wake_pair().unwrap();
         let member = Arc::new(Member {
@@ -2956,8 +3163,16 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             write_closed: AtomicBool::new(false),
             facades: AtomicUsize::new(1),
             received: Arc::new(AtomicUsize::new(0)),
+            writable: Arc::new(Condvar::new()),
+            #[cfg(test)]
+            wait_probe: OnceLock::new(),
         });
         sess.members.lock().unwrap().insert(7, member.clone());
+        sess.st
+            .lock()
+            .unwrap()
+            .send
+            .attach(7, member.writable.clone());
         let sid = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 0);
         {
             let mut st = sess.st.lock().unwrap();
@@ -2974,14 +3189,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                 },
             );
         }
-        (
-            sess,
-            H3MemberStream {
-                core: member,
-                wake_rd,
-            },
-            sid,
-        )
+        (sess, H3MemberStream::new(member, wake_rd), sid)
     }
 
     fn meta_headers(sess: &Arc<Session>, sid: StreamId, block: &[u8]) {
@@ -3068,8 +3276,14 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         drop(stream.dup().unwrap());
         assert!(!stream.core.closed.load(Ordering::Acquire));
         stream.write_all(b"queued").unwrap();
-        stream.shutdown_write().unwrap();
-        stream.shutdown_write().unwrap();
+        assert_eq!(
+            stream.shutdown_write().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            stream.shutdown_write().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
         assert_eq!(
             stream.write(b"late").unwrap_err().kind(),
             io::ErrorKind::BrokenPipe
@@ -3079,7 +3293,7 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             (
                 st.ops.len(),
                 matches!(st.ops.front(), Some(Op::Write(7, _))),
-                matches!(st.ops.back(), Some(Op::Finish(7))),
+                matches!(st.ops.back(), Some(Op::Finish(7, _))),
             )
         };
         assert_eq!(shape, (2, true, true));
@@ -3094,7 +3308,8 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         sess.st.lock().unwrap().write_q.push_back(WritePkt {
             member: 7,
             sid,
-            payload: Vec::new(),
+            data: Bytes::new(),
+            part: 0,
             finish: true,
         });
         maybe_dequeue(&sess);
@@ -3209,6 +3424,238 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     }
 
     #[test]
+    fn http3_send_large_write_admits_a_bounded_prefix() {
+        let (_sess, mut stream, _) = meta_fixture();
+        let accepted = stream.write(&vec![0x5a; 1024 * 1024]).unwrap();
+        assert!(
+            accepted > 0 && accepted <= 32768,
+            "accepted {accepted} bytes in one write"
+        );
+    }
+
+    #[test]
+    fn http3_send_prehandshake_backlog_has_a_byte_limit() {
+        let (sess, mut stream, _) = meta_fixture();
+        sess.handshaked.store(false, Ordering::Release);
+        let mut accepted = 0;
+        for _ in 0..64 {
+            match stream.write(&[0x5a; 32768]) {
+                Ok(n) => accepted += n,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(accepted > 0 && accepted <= 256 * 1024);
+                    return;
+                }
+                Err(error) => panic!("unexpected write error: {error}"),
+            }
+        }
+        panic!("queued {accepted} bytes before any transport progress");
+    }
+
+    #[test]
+    fn http3_send_flush_waits_for_transport_acceptance() {
+        let (_sess, mut stream, _) = meta_fixture();
+        stream.write_all(b"queued").unwrap();
+        assert_eq!(
+            stream.flush().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn http3_send_framing_keeps_the_accepted_payload_allocation() {
+        for (padding, grpc) in [(false, false), (true, false), (false, true)] {
+            let (sess, mut stream, sid) = meta_fixture_mode(padding, grpc);
+            stream.write_all(&[0x5a; 32768]).unwrap();
+            let pointer = {
+                let mut st = sess.st.lock().unwrap();
+                let Some(Op::Write(id, pending)) = st.ops.pop_front() else {
+                    panic!("missing accepted write")
+                };
+                let pointer = pending.buffer.as_ptr().wrapping_add(SEND_HEADROOM) as usize;
+                submit_payload_locked(&sess.cfg, &mut st, id, pending);
+                pointer
+            };
+            let snapshot = {
+                let st = sess.st.lock().unwrap();
+                let packet = st.write_q.front().unwrap();
+                let (typ, _, header) = frame_hdr(&packet.data).unwrap();
+                assert_eq!(typ, h3::FRAME_DATA);
+                let prefix = if padding {
+                    3
+                } else if grpc {
+                    let mut p = vec![0x0a];
+                    uvarint(&mut p, 32768);
+                    p.len()
+                } else {
+                    0
+                };
+                (
+                    packet.data[header + prefix..].as_ptr() as usize,
+                    packet.sid == sid,
+                )
+            };
+            assert_eq!(snapshot, (pointer, true));
+        }
+    }
+
+    #[test]
+    fn http3_send_flush_snapshot_ignores_later_duplicate_writes() {
+        let (sess, mut stream, _) = meta_fixture();
+        stream.write_all(b"first").unwrap();
+        let part = {
+            let st = sess.st.lock().unwrap();
+            let Some(Op::Write(_, pending)) = st.ops.front() else {
+                panic!()
+            };
+            pending.part
+        };
+        assert_eq!(
+            stream.flush().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let mut other = stream.dup().unwrap();
+        other.write_all(b"later").unwrap();
+        sess.st.lock().unwrap().send.deliver_part(part);
+        stream.flush().unwrap();
+        assert_eq!(other.flush().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        sess.kill_reason("test complete");
+    }
+
+    #[test]
+    fn http3_send_cancel_keeps_credit_until_last_shared_slice_is_dropped() {
+        let (sess, mut stream, sid) = meta_fixture();
+        stream.write_all(&[0x5a; 32768]).unwrap();
+        {
+            let mut st = sess.st.lock().unwrap();
+            let Some(Op::Write(id, pending)) = st.ops.pop_front() else {
+                panic!()
+            };
+            submit_payload_locked(&sess.cfg, &mut st, id, pending);
+        }
+        maybe_dequeue(&sess);
+        let retained = {
+            let st = sess.st.lock().unwrap();
+            st.send_bufs[&sid].front().unwrap().data.clone()
+        };
+        stream.kill().unwrap();
+        let charged = sess.st.lock().unwrap().send.charged;
+        assert!(charged > 0);
+        drop(retained);
+        retire_acked(&mut sess.st.lock().unwrap());
+        let charged = sess.st.lock().unwrap().send.charged;
+        assert_eq!(charged, 0);
+    }
+
+    #[test]
+    fn http3_send_duplicate_writer_notifications_are_independent() {
+        let (sess, mut stream, _) = meta_fixture();
+        while stream.write(&[0x5a; 32768]).is_ok() {}
+        let mut other = stream.dup().unwrap();
+        assert_eq!(
+            other.write(&[0x5a; 32768]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        stream.poll_stream_set(&mut first, false, true).unwrap();
+        other.poll_stream_set(&mut second, false, true).unwrap();
+        assert_eq!(crate::poller::poll(&mut first, 0).unwrap(), 0);
+        assert_eq!(crate::poller::poll(&mut second, 0).unwrap(), 0);
+        {
+            let mut st = sess.st.lock().unwrap();
+            let Some(Op::Write(_, pending)) = st.ops.pop_front() else {
+                panic!()
+            };
+            let part = pending.part;
+            drop(pending);
+            st.send.complete_part(part);
+            st.send.notify(true);
+        }
+        assert_eq!(crate::poller::poll(&mut first, 0).unwrap(), 1);
+        assert_eq!(crate::poller::poll(&mut second, 0).unwrap(), 1);
+        drop(other);
+        assert_eq!(crate::poller::poll(&mut first, 0).unwrap(), 1);
+        sess.kill_reason("test complete");
+    }
+
+    #[test]
+    fn http3_send_cancellation_wakes_a_blocked_writer() {
+        let (sess, mut stream, _) = meta_fixture();
+        while stream.write(&[0x5a; 32768]).is_ok() {}
+        let (wait_tx, wait_rx) = mpsc::channel();
+        stream.core.wait_probe.set(wait_tx).unwrap();
+        let mut blocked = stream.dup().unwrap();
+        blocked.set_nonblocking(false).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            tx.send(blocked.write(&[0x5a; 32768]).map_err(|e| e.kind()))
+                .unwrap()
+        });
+        wait_rx.recv_timeout(crate::testscale::dur_secs(3)).unwrap();
+        stream.kill().unwrap();
+        assert_eq!(
+            rx.recv_timeout(crate::testscale::dur_secs(3)).unwrap(),
+            Err(io::ErrorKind::BrokenPipe)
+        );
+        worker.join().unwrap();
+        let charged = sess.st.lock().unwrap().send.charged;
+        assert_eq!(charged, 0);
+    }
+
+    #[test]
+    fn http3_send_real_quic_acceptance_retains_memory_until_ack() {
+        let (port, _rx) = spawn_server();
+        let (sess, mut stream, sid) = meta_fixture();
+        let mut tls = crate::tls::insecure_config();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut q = Quic::new(
+            format!("127.0.0.1:{port}").parse().unwrap(),
+            "quic.test",
+            Arc::new(tls),
+            crate::quic::transport_config_h3(5, ""),
+        )
+        .unwrap();
+        q.wait_connected(crate::testscale::dur_secs(5)).unwrap();
+        setup_h3(&sess, &mut q).unwrap();
+        assert_eq!(q.open_bidi(), Some(sid));
+        let headers = h3::frame(
+            1,
+            &h3::qpack::encode_block(&[(":method", "CONNECT"), (":authority", "example.com:443")]),
+        );
+        sess.st
+            .lock()
+            .unwrap()
+            .send_bufs
+            .entry(sid)
+            .or_default()
+            .push_back(SendChunk {
+                data: headers.into(),
+                off: 0,
+                fin: false,
+                part: 0,
+            });
+        stream.write_all(&[0x5a; 32768]).unwrap();
+        apply_ops(&sess, &mut q);
+        maybe_dequeue(&sess);
+        flush_send(&sess, &mut q);
+        stream.flush().unwrap();
+        let charged = sess.st.lock().unwrap().send.charged;
+        assert!(charged > 0, "QUIC acceptance is not ACK release");
+        let deadline = Instant::now() + crate::testscale::dur_secs(5);
+        while sess.st.lock().unwrap().send.charged != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "ACK did not release retained memory"
+            );
+            q.pump().unwrap();
+            retire_acked(&mut sess.st.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        q.close_application(0, "test complete");
+        sess.kill_reason("test complete");
+    }
+
+    #[test]
     fn padding_send_wrap() {
         // First eight payloads get `[len:2BE][padLen][payload][pad]`; the
         // ninth goes raw — submitPayload's ctx+30 counter.
@@ -3238,8 +3685,6 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
             reuse_times: AtomicU32::new(0),
             max_reuse: 31,
             empty_since: Mutex::new(None),
-            write_cv_mu: Mutex::new(()),
-            write_cv: Condvar::new(),
         };
         let sess = Arc::new(sess);
         let sid = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 0);
@@ -3259,7 +3704,9 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         for i in 0..9 {
             submit_payload(&sess, 7, b"xy".to_vec());
             let st = sess.st.lock().unwrap();
-            let p = &st.write_q[i].payload;
+            let mut wire = st.write_q[i].data.to_vec();
+            let (typ, p) = h3::pop_frame(&mut wire).unwrap();
+            assert_eq!(typ, h3::FRAME_DATA);
             if i < 8 {
                 let padlen = p[2] as usize;
                 assert_eq!(&p[..2], &2u16.to_be_bytes());
