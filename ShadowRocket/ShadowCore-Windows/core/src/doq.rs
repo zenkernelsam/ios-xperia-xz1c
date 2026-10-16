@@ -98,7 +98,7 @@ pub struct Socket {
     /// `h3head` list: `h3_request_t` per request stream.
     h3req: HashMap<StreamId, H3Req>,
     /// HEADERS payloads blocked on QPACK encoder inserts (RFC 9204 §2.2.1).
-    blocked: Vec<(StreamId, Vec<u8>)>,
+    blocked: VecDeque<BlockedHeaders>,
     /// `notifyDidReceiveData:` — complete answers, ID restored.
     responses: VecDeque<Vec<u8>>,
     /// `notifyDidFailQueryId:` — wire-order query ids of failed queries.
@@ -185,7 +185,15 @@ impl DoqReq {
 }
 
 /// `h3_request_t` — the per-request response state.
+struct BlockedHeaders {
+    sid: StreamId,
+    payload: Vec<u8>,
+    prefix: h3::qpack::FieldPrefix,
+}
+
 struct H3Req {
+    headers_blocked: bool,
+    fin: bool,
     /// `var5` (+22) — the query id for the rewrite.
     qid: [u8; 2],
     /// `var2` (+16) — `:status` was "200".
@@ -202,6 +210,10 @@ struct H3Req {
 /// The `0x40` machinery: peer uni-stream roles, control/QPACK buffers and
 /// the dynamic-table decoder.
 struct H3 {
+    resume_reads: VecDeque<StreamId>,
+    decoder_sid: Option<StreamId>,
+    decoder_out: Vec<u8>,
+    known_received: u64,
     qpdec: h3::qpack::Decoder,
     uni_role: HashMap<StreamId, u64>,
     uni_pending: HashMap<StreamId, Vec<u8>>,
@@ -271,7 +283,7 @@ impl Socket {
             draft: HashSet::new(),
             h3s: None,
             h3req: HashMap::new(),
-            blocked: Vec::new(),
+            blocked: VecDeque::new(),
             responses: VecDeque::new(),
             failed: VecDeque::new(),
             dead: None,
@@ -405,6 +417,8 @@ impl Socket {
                 self.h3req.insert(
                     sid,
                     H3Req {
+                        headers_blocked: false,
+                        fin: false,
                         qid: cur.qid,
                         ok: false,
                         clen: 0,
@@ -468,6 +482,10 @@ impl Socket {
             .stream_write(dec, &[0x03])
             .map_err(|e| io::Error::new(e.kind(), format!("doq h3 decoder stream: {e}")))?;
         self.h3s = Some(H3 {
+            resume_reads: VecDeque::new(),
+            decoder_sid: Some(dec),
+            decoder_out: Vec::new(),
+            known_received: 0,
             qpdec: h3::qpack::Decoder::new(),
             uni_role: HashMap::new(),
             uni_pending: HashMap::new(),
@@ -502,6 +520,9 @@ impl Socket {
         while let Some(sid) = self.q.take_readable() {
             self.on_readable(sid);
         }
+        while let Some(sid) = self.h3s.as_mut().and_then(|h| h.resume_reads.pop_front()) {
+            self.h3_feed(sid);
+        }
         while let Some(sid) = self.q.take_writable() {
             if self.current.as_ref().is_some_and(|c| c.sid == Some(sid)) {
                 self.do_write();
@@ -514,6 +535,18 @@ impl Socket {
         while let Some(sid) = self.q.take_stopped() {
             self.on_stream_close(sid);
         }
+        let blocked = self.blocked.len();
+        for _ in 0..blocked {
+            let Some(section) = self.blocked.pop_front() else {
+                break;
+            };
+            let sid = section.sid;
+            self.blocked.push_back(section);
+            if self.q.stream_received_reset(sid).is_some() {
+                self.h3_fail(sid);
+            }
+        }
+        self.flush_decoder();
         // `-230` retry + flow-control progress each cycle.
         self.maybe_dequeue();
         self.do_write();
@@ -525,8 +558,10 @@ impl Socket {
         if self.flags & FL_DOH3 != 0 {
             if self.h3req.contains_key(&sid) {
                 self.h3_feed(sid);
-            } else {
+            } else if sid.dir() == quinn_proto::Dir::Uni {
                 self.h3_uni_feed(sid);
+            } else {
+                self.h3_drain_complete(sid);
             }
             return;
         }
@@ -591,7 +626,7 @@ impl Socket {
     /// runs the `h3_request_t` close gate.
     fn on_stream_close(&mut self, sid: StreamId) {
         if self.flags & FL_DOH3 != 0 {
-            self.h3_close(sid);
+            self.h3_fail(sid);
         } else {
             self.doq.remove(&sid);
             self.draft.remove(&sid);
@@ -599,15 +634,55 @@ impl Socket {
         }
     }
 
-    /// Request-stream bytes: buffer, pop frames, run the callbacks.
+    /// Parse each bounded read before granting more stream credit. A blocked
+    /// field section pauses DATA and FIN, but RESET remains observable.
     fn h3_feed(&mut self, sid: StreamId) {
-        let (data, fin) = self.read_stream(sid);
-        if let Some(req) = self.h3req.get_mut(&sid) {
-            req.buf.extend_from_slice(&data);
+        if self.q.stream_received_reset(sid).is_some() {
+            self.h3_fail(sid);
+            return;
         }
-        self.h3_frames(sid);
-        if fin {
-            self.h3_close(sid);
+        let mut scratch = [0u8; 8192];
+        loop {
+            self.h3_frames(sid);
+            if self.dead.is_some() {
+                return;
+            }
+            let Some(req) = self.h3req.get(&sid) else {
+                self.h3_drain_complete(sid);
+                return;
+            };
+            if req.headers_blocked {
+                return;
+            }
+            if req.fin {
+                self.h3_close(sid);
+                return;
+            }
+            match self.q.stream_read(sid, &mut scratch) {
+                Ok(0) => {
+                    self.h3_close(sid);
+                    return;
+                }
+                Ok(n) => self
+                    .h3req
+                    .get_mut(&sid)
+                    .unwrap()
+                    .buf
+                    .extend_from_slice(&scratch[..n]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
+                Err(_) => {
+                    self.h3_fail(sid);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn h3_drain_complete(&mut self, sid: StreamId) {
+        let mut scratch = [0u8; 8192];
+        while matches!(self.q.stream_read(sid, &mut scratch), Ok(n) if n > 0) {}
+        if self.q.stream_closed(sid) {
+            self.q.retire_receive(sid);
         }
     }
 
@@ -615,6 +690,9 @@ impl Socket {
     /// DATA feeds `recv_data`'s early-delivery check.
     fn h3_frames(&mut self, sid: StreamId) {
         loop {
+            if self.dead.is_some() || self.h3req.get(&sid).is_none_or(|r| r.headers_blocked) {
+                return;
+            }
             let next = self
                 .h3req
                 .get_mut(&sid)
@@ -624,28 +702,40 @@ impl Socket {
             };
             match typ {
                 t if t == h3::FRAME_HEADERS => {
-                    let decoded = self
-                        .h3s
-                        .as_mut()
-                        .map(|h| h.qpdec.decode_block_opt(&payload));
+                    let decoded = self.h3s.as_ref().map(|h| {
+                        let prefix = h.qpdec.field_prefix(&payload)?;
+                        h.qpdec
+                            .decode_prefixed(&payload, prefix)
+                            .map(|fields| (prefix, fields))
+                    });
                     match decoded {
-                        Some(Ok(Some(fields))) => {
-                            if let Some(req) = self.h3req.get_mut(&sid) {
-                                for (n, v) in fields {
-                                    // `sub_1001D0650` — recv_header/recv_trailer.
-                                    if n == ":status" {
-                                        req.ok = v == "200";
-                                    } else if n == "content-length" {
-                                        req.clen = v.parse::<u32>().unwrap_or(0) as u16;
-                                    }
-                                }
+                        Some(Ok((prefix, Some(fields)))) => self.h3_fields(sid, prefix, fields),
+                        Some(Ok((prefix, None))) => {
+                            if self.blocked.len() >= 100 {
+                                self.h3_error(0x200, "too many QPACK blocked streams");
+                                return;
                             }
+                            self.h3req.get_mut(&sid).unwrap().headers_blocked = true;
+                            self.blocked.push_back(BlockedHeaders {
+                                sid,
+                                payload,
+                                prefix,
+                            });
+                            return;
                         }
-                        Some(Ok(None)) => self.blocked.push((sid, payload)),
-                        Some(Err(_)) | None => {
-                            self.dead.get_or_insert(
-                                "nghttp3_conn_read_stream returned error".to_string(),
+                        Some(Err(error)) => {
+                            self.h3_error(
+                                if h3::qpack::is_size_error(&error) {
+                                    0x107
+                                } else {
+                                    0x200
+                                },
+                                "invalid QPACK field section",
                             );
+                            return;
+                        }
+                        None => {
+                            self.h3_error(0x102, "missing HTTP/3 state");
                             return;
                         }
                     }
@@ -689,6 +779,12 @@ impl Socket {
     /// `sub_1001D02B8` — `stream_close`: `resp != nil && ok && len >= 3 &&
     /// (clen == 0 || len == clen)` delivers, anything else fails the query.
     fn h3_close(&mut self, sid: StreamId) {
+        if let Some(req) = self.h3req.get_mut(&sid) {
+            req.fin = true;
+            if req.headers_blocked {
+                return;
+            }
+        }
         // Content-length delivery can already have removed the request
         // before FIN arrives. The transport record still belongs to it.
         self.q.retire_receive(sid);
@@ -756,8 +852,7 @@ impl Socket {
                     fed = consumed > 0;
                 }
                 Err(_) => {
-                    self.dead
-                        .get_or_insert("doq h3 qpack encoder stream error".to_string());
+                    self.h3_error(0x201, "invalid QPACK encoder instruction");
                     return;
                 }
             }
@@ -774,33 +869,153 @@ impl Socket {
         }
         if fed {
             self.retry_blocked();
+            if let Some(state) = self.h3s.as_ref() {
+                let received = state.qpdec.insert_count();
+                let increment = received - state.known_received;
+                if increment != 0 {
+                    self.decoder_instruction(increment, 6, 0);
+                    self.h3s.as_mut().unwrap().known_received = received;
+                }
+            }
         }
     }
 
-    /// QPACK-blocked field sections retry after encoder progress.
+    fn h3_error(&mut self, code: u64, reason: &str) {
+        if self.dead.is_none() {
+            self.dead = Some(format!("HTTP/3 {reason} (0x{code:x})"));
+            self.q.close_application(code, reason);
+            self.blocked.clear();
+        }
+    }
+
+    fn decoder_instruction(&mut self, mut value: u64, bits: u8, flags: u8) {
+        if self.dead.is_some() {
+            return;
+        }
+        let Some(state) = self.h3s.as_mut() else {
+            return;
+        };
+        if state.decoder_out.len() > 2000 {
+            self.h3_error(0x107, "QPACK feedback not draining");
+            return;
+        }
+        let mask = (1u64 << bits) - 1;
+        if value < mask {
+            state.decoder_out.push(flags | value as u8);
+            return;
+        }
+        state.decoder_out.push(flags | mask as u8);
+        value -= mask;
+        while value >= 128 {
+            state.decoder_out.push((value as u8 & 127) | 128);
+            value >>= 7;
+        }
+        state.decoder_out.push(value as u8);
+    }
+
+    fn flush_decoder(&mut self) {
+        if self.dead.is_some() {
+            return;
+        }
+        let Some(state) = self.h3s.as_mut() else {
+            return;
+        };
+        let Some(sid) = state.decoder_sid else {
+            return;
+        };
+        if state.decoder_out.is_empty() {
+            return;
+        }
+        match self.q.stream_write(sid, &state.decoder_out) {
+            Ok(n) => {
+                state.decoder_out.drain(..n);
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(_) => self.h3_error(0x104, "QPACK decoder stream stopped"),
+        }
+    }
+
+    fn h3_fields(
+        &mut self,
+        sid: StreamId,
+        prefix: h3::qpack::FieldPrefix,
+        fields: Vec<(String, String)>,
+    ) {
+        if let Some(req) = self.h3req.get_mut(&sid) {
+            req.headers_blocked = false;
+            for (name, value) in fields {
+                if name == ":status" {
+                    req.ok = value == "200";
+                } else if name == "content-length" {
+                    req.clen = value.parse::<u32>().unwrap_or(0) as u16;
+                }
+            }
+            if prefix.required_insert_count != 0 {
+                self.decoder_instruction(u64::from(sid), 7, 0x80);
+                if let Some(state) = self.h3s.as_mut() {
+                    state.known_received = state.known_received.max(prefix.required_insert_count);
+                }
+            }
+        }
+    }
+
+    fn h3_fail(&mut self, sid: StreamId) {
+        if let Some(req) = self.h3req.remove(&sid) {
+            self.failed.push_back(req.qid);
+            self.decoder_instruction(u64::from(sid), 6, 0x40);
+        }
+        self.blocked.retain(|section| section.sid != sid);
+        if let Some(h) = self.h3s.as_mut() {
+            h.resume_reads.retain(|pending| *pending != sid);
+        }
+        let _ = self.q.stream_stop(sid, 0x10c);
+        let _ = self.q.stream_reset(sid, 0x10c);
+        self.q.retire_receive(sid);
+    }
+
+    /// Retry every ready section using its original reconstructed prefix.
     fn retry_blocked(&mut self) {
-        let stashed = std::mem::take(&mut self.blocked);
-        for (sid, payload) in stashed {
+        let count = self.blocked.len();
+        for _ in 0..count {
+            let Some(section) = self.blocked.pop_front() else {
+                break;
+            };
+            let sid = section.sid;
+            if !self.h3req.contains_key(&sid) {
+                continue;
+            }
             let decoded = self
                 .h3s
-                .as_mut()
-                .map(|h| h.qpdec.decode_block_opt(&payload));
+                .as_ref()
+                .map(|h| h.qpdec.decode_prefixed(&section.payload, section.prefix));
             match decoded {
                 Some(Ok(Some(fields))) => {
-                    if let Some(req) = self.h3req.get_mut(&sid) {
-                        for (n, v) in fields {
-                            if n == ":status" {
-                                req.ok = v == "200";
-                            } else if n == "content-length" {
-                                req.clen = v.parse::<u32>().unwrap_or(0) as u16;
-                            }
-                        }
+                    self.h3_fields(sid, section.prefix, fields);
+                    self.h3_frames(sid);
+                    if self
+                        .h3req
+                        .get(&sid)
+                        .is_some_and(|r| r.fin && !r.headers_blocked)
+                    {
+                        self.h3_close(sid);
+                    } else if self.h3req.contains_key(&sid) {
+                        self.h3s.as_mut().unwrap().resume_reads.push_back(sid);
                     }
                 }
-                Some(Ok(None)) => self.blocked.push((sid, payload)),
-                Some(Err(_)) | None => {
-                    self.dead
-                        .get_or_insert("nghttp3_conn_read_stream returned error".to_string());
+                Some(Ok(None)) => self.blocked.push_back(section),
+                Some(Err(error)) => {
+                    self.h3_error(
+                        if h3::qpack::is_size_error(&error) {
+                            0x107
+                        } else {
+                            0x200
+                        },
+                        "invalid blocked QPACK section",
+                    );
+                    return;
+                }
+                None => {
+                    self.h3_error(0x102, "missing HTTP/3 state");
                     return;
                 }
             }
@@ -988,6 +1203,8 @@ pub(crate) mod tests {
         s.h3req.insert(
             sid,
             H3Req {
+                headers_blocked: false,
+                fin: false,
                 qid: [0xBE, 0xEF],
                 ok: false,
                 clen: 0,
@@ -1017,6 +1234,8 @@ pub(crate) mod tests {
         s.h3req.insert(
             sid,
             H3Req {
+                headers_blocked: false,
+                fin: false,
                 qid: [0x11, 0x22],
                 ok: false,
                 clen: 0,
@@ -1045,6 +1264,8 @@ pub(crate) mod tests {
         s.h3req.insert(
             sid,
             H3Req {
+                headers_blocked: false,
+                fin: false,
                 qid: [0x33, 0x44],
                 ok: true,
                 clen: 0,
@@ -1059,6 +1280,8 @@ pub(crate) mod tests {
         s.h3req.insert(
             sid,
             H3Req {
+                headers_blocked: false,
+                fin: false,
                 qid: [0x55, 0x66],
                 ok: true,
                 clen: 0,
@@ -1099,6 +1322,8 @@ pub(crate) mod tests {
         s.h3req.insert(
             sid,
             H3Req {
+                headers_blocked: false,
+                fin: false,
                 qid: [0x77, 0x88],
                 ok: false,
                 clen: 0,
@@ -1131,6 +1356,175 @@ pub(crate) mod tests {
         assert_eq!(s.responses[0], [0x77, 0x88, 9]);
     }
 
+    fn blocked_dns_fixture() -> (Socket, StreamId) {
+        let mut socket = sock_stub(FL_DOH3);
+        let sid = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 0);
+        let mut buf = h3::frame(h3::FRAME_HEADERS, &[2, 0, 0x80]);
+        buf.extend_from_slice(&h3::frame(h3::FRAME_DATA, &[0, 0, 9, 9]));
+        socket.h3req.insert(
+            sid,
+            H3Req {
+                headers_blocked: false,
+                fin: false,
+                qid: [0xab, 0xcd],
+                ok: false,
+                clen: 0,
+                resp: Vec::new(),
+                buf,
+            },
+        );
+        socket.h3_frames(sid);
+        (socket, sid)
+    }
+
+    #[test]
+    fn doh3_qpack_blocked_headers_hold_data_until_encoder_progress() {
+        let (mut socket, sid) = blocked_dns_fixture();
+        assert!(
+            !socket.h3req[&sid].buf.is_empty(),
+            "DATA was consumed before its HEADERS"
+        );
+        let mut encoder = vec![0x3f, 0x21, 0x47];
+        encoder.extend_from_slice(b":status\x03200");
+        socket
+            .h3s
+            .as_mut()
+            .unwrap()
+            .qpdec
+            .feed_encoder(&encoder)
+            .unwrap();
+        socket.retry_blocked();
+        socket.h3_close(sid);
+        assert_eq!(socket.responses, VecDeque::from([vec![0xab, 0xcd, 9, 9]]));
+    }
+
+    #[test]
+    fn doh3_qpack_fin_waits_for_blocked_headers() {
+        let (mut socket, sid) = blocked_dns_fixture();
+        socket.h3_close(sid);
+        assert!(
+            socket.h3req.contains_key(&sid),
+            "FIN overtook blocked HEADERS"
+        );
+        assert!(socket.failed.is_empty());
+        let mut encoder = vec![0x3f, 0x21, 0x47];
+        encoder.extend_from_slice(b":status\x03200");
+        socket
+            .h3s
+            .as_mut()
+            .unwrap()
+            .qpdec
+            .feed_encoder(&encoder)
+            .unwrap();
+        socket.retry_blocked();
+        assert_eq!(socket.responses, VecDeque::from([vec![0xab, 0xcd, 9, 9]]));
+    }
+
+    #[test]
+    fn doh3_qpack_stream_failure_releases_blocked_metadata() {
+        let (mut socket, sid) = blocked_dns_fixture();
+        socket.on_stream_close(sid);
+        assert!(
+            socket.blocked.is_empty(),
+            "failed query retained blocked HEADERS"
+        );
+        assert!(!socket.h3req.contains_key(&sid));
+        assert_eq!(socket.failed, VecDeque::from([[0xab, 0xcd]]));
+        assert_eq!(socket.h3s.as_ref().unwrap().decoder_out, [0x40]);
+    }
+
+    #[test]
+    fn doh3_qpack_only_dynamic_sections_send_an_ack() {
+        let (mut socket, sid) = blocked_dns_fixture();
+        let mut encoder = vec![0x3f, 0x21, 0x47];
+        encoder.extend_from_slice(b":status\x03200");
+        socket
+            .h3s
+            .as_mut()
+            .unwrap()
+            .qpdec
+            .feed_encoder(&encoder)
+            .unwrap();
+        socket.retry_blocked();
+        assert_eq!(socket.h3s.as_ref().unwrap().decoder_out, [0x80]);
+        socket.h3s.as_mut().unwrap().decoder_out.clear();
+        socket.h3req.get_mut(&sid).unwrap().buf = h3::frame(1, &[0, 0, 0xd9]);
+        socket.h3_frames(sid);
+        assert!(socket.h3s.as_ref().unwrap().decoder_out.is_empty());
+    }
+
+    #[test]
+    fn doh3_qpack_ready_query_does_not_wait_behind_an_unready_query() {
+        let (mut socket, sid) = blocked_dns_fixture();
+        socket.blocked.front_mut().unwrap().prefix = socket
+            .h3s
+            .as_ref()
+            .unwrap()
+            .qpdec
+            .field_prefix(&[3, 0, 0x80])
+            .unwrap();
+        socket.blocked.front_mut().unwrap().payload = vec![3, 0, 0x80];
+        let other = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 1);
+        socket.h3req.insert(
+            other,
+            H3Req {
+                headers_blocked: false,
+                fin: false,
+                qid: [1, 2],
+                ok: false,
+                clen: 0,
+                resp: Vec::new(),
+                buf: h3::frame(1, &[2, 0, 0x80]),
+            },
+        );
+        socket.h3_frames(other);
+        let mut encoder = vec![0x3f, 0x21, 0x47];
+        encoder.extend_from_slice(b":status\x03200");
+        socket
+            .h3s
+            .as_mut()
+            .unwrap()
+            .qpdec
+            .feed_encoder(&encoder)
+            .unwrap();
+        socket.retry_blocked();
+        assert!(socket.h3req[&sid].headers_blocked);
+        assert!(socket.h3req[&other].ok);
+        assert_eq!(socket.blocked.len(), 1);
+        assert_eq!(socket.h3s.as_ref().unwrap().decoder_out, [0x84]);
+    }
+
+    #[test]
+    fn doh3_qpack_blocked_streams_and_feedback_are_bounded() {
+        let mut socket = sock_stub(FL_DOH3);
+        for index in 0..101 {
+            let sid = StreamId::new(quinn_proto::Side::Client, Dir::Bi, index);
+            socket.h3req.insert(
+                sid,
+                H3Req {
+                    headers_blocked: false,
+                    fin: false,
+                    qid: [0, index as u8],
+                    ok: false,
+                    clen: 0,
+                    resp: Vec::new(),
+                    buf: h3::frame(1, &[2, 0, 0x80]),
+                },
+            );
+            socket.h3_frames(sid);
+            if index < 100 {
+                assert!(socket.dead.is_none());
+            }
+        }
+        assert!(socket.dead.as_ref().unwrap().contains("0x200"));
+        let mut socket = sock_stub(FL_DOH3);
+        for _ in 0..2002 {
+            socket.decoder_instruction(0, 7, 0x80);
+        }
+        assert!(socket.dead.as_ref().unwrap().contains("0x107"));
+        assert!(socket.h3s.as_ref().unwrap().decoder_out.len() <= 2010);
+    }
+
     // -- helpers for the state-machine tests -----------------------------
 
     /// A Socket-shaped shell without a handshaked conn — only the pieces
@@ -1157,6 +1551,10 @@ pub(crate) mod tests {
             doq: HashMap::new(),
             draft: HashSet::new(),
             h3s: Some(H3 {
+                resume_reads: VecDeque::new(),
+                decoder_sid: None,
+                decoder_out: Vec::new(),
+                known_received: 0,
                 qpdec: h3::qpack::Decoder::new(),
                 uni_role: HashMap::new(),
                 uni_pending: HashMap::new(),
@@ -1165,7 +1563,7 @@ pub(crate) mod tests {
                 got_settings: false,
             }),
             h3req: HashMap::new(),
-            blocked: Vec::new(),
+            blocked: VecDeque::new(),
             responses: VecDeque::new(),
             failed: VecDeque::new(),
             dead: None,

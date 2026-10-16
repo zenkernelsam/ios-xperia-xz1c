@@ -2,6 +2,12 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### DNS HTTP3 QPACK ordering released — 942c3b83
+
+- Current source `942c3b83dd7f5e5516446f8e85fdf6a5225b03bbb2b299851649af5491e48bda`; 23 selected DoQ/DoH3 tests pass, including six new QPACK checks. Complete blocked field sections retain their original prefix; DATA/FIN wait, RESET cancels metadata, ready queries bypass unready entries, and dynamic-only ACK/increment/cancellation feedback is bounded. Three original failures plus intermediate fixture/64-query receive-retirement failures are retained; all resolved in current checks.
+- Prior release fails the independent dynamic DNS case with no ACK. Release `doh3-qpack-v1`: build/import 0 / 216.68 s, 12,198,912 B, SHA `5fa73f4b1cc270f39556bf5cddbe6452fcec7d59c1dcb8e8870805956f1986d6`, no libunwind DLL. Five independent debug and five release cases pass: blocked recovery, static, blocked RESET, malformed section 0x200, bad encoder capacity 0x201. Source/binary stable; all owned jobs terminal. `doh3-qpack-release-v1-assessment.json`; report `docs/DOH3_QPACK_ORDER_2026-10-16.md`.
+- NEXT DoH3 incremental HEADERS and HTTP message/body bounds. New read-only disassembly proves content-length callback checks <=65535 before its u16 store; inherited parse-u32/as-u16 wrap is wrong. Whole HEADERS buffering, split-prefix timing, raw borrowed fields, complete control/critical rules and timeout retirement remain open. Long-run/loss/reordering/256-flow, broader retirement/GOAWAY and earlier unrelated failures remain open. Goal WORKING.
+
 ### HTTP3 proxy idle retirement and pool admission released — aa7bf59c
 
 - Current source `aa7bf59c91e235d654cfec23c6ecc6810fd1d352407dd21ed813c90cb3ac861a`; 44 selected direct HTTP3 tests pass, including six idle/pool checks. Queued opens count once; 16 concurrent opens stay within eight members per session. Idle expiry and registration share the state lock; accepted/ACK-owned output stays active. No extra timer thread; separate idle mutex removed; retired pool references release without another lookup.
