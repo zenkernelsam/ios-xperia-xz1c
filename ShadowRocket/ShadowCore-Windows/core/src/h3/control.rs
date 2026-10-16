@@ -3,7 +3,7 @@
 use crate::h3;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct Error {
+pub(crate) struct Error {
     pub code: u64,
     pub reason: &'static str,
 }
@@ -12,7 +12,7 @@ fn error(code: u64, reason: &'static str) -> Error {
     Error { code, reason }
 }
 
-pub(super) struct Parser {
+pub(crate) struct Parser {
     buf: Vec<u8>,
     cur: Option<(u64, u64)>,
     setting_id: Option<u64>,

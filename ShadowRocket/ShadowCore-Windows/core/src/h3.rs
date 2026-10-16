@@ -13,6 +13,10 @@
 //! streams), `sendHyteria2AuthRequest` (request submission), nghttp3
 //! settings `qpack_max_dtable_capacity=4096`, `qpack_blocked_streams=100`.
 
+pub(crate) mod control;
+pub(crate) mod message;
+pub(crate) mod request;
+
 use crate::h2::invalid_data;
 
 /// QUIC transport varint (RFC 9000 §16) — also the field varint Hysteria2's
@@ -141,6 +145,7 @@ pub mod qpack {
     use bytes::Bytes;
     use std::borrow::Cow;
     use std::collections::VecDeque;
+
     use std::io;
 
     /// RFC 9204 Appendix A — index N is `STATIC[N]`.

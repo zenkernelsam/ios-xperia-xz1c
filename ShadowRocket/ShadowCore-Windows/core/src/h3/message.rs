@@ -2,7 +2,7 @@
 //! RFC 9114 §§4.1–4.3 and PacketTunnel's nghttp3 HTTP callbacks.
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Error {
+pub(crate) enum Error {
     Sequence,
     Malformed(&'static str),
 }
@@ -18,8 +18,9 @@ enum Phase {
 }
 
 #[derive(Default)]
-pub(super) struct Response {
+pub(crate) struct Response {
     phase: Phase,
+    connect: bool,
     status: Option<u16>,
     regular: bool,
     length: Option<u64>,
@@ -27,10 +28,17 @@ pub(super) struct Response {
 }
 
 impl Response {
+    pub(crate) fn connect() -> Self {
+        Self {
+            connect: true,
+            ..Self::default()
+        }
+    }
+
     pub fn begin_headers(&mut self) -> Result<(), Error> {
         self.phase = match self.phase {
             Phase::Initial => Phase::Headers,
-            Phase::Body => Phase::Trailers,
+            Phase::Body if !self.connect => Phase::Trailers,
             _ => return Err(Error::Sequence),
         };
         self.regular = false;
@@ -101,6 +109,13 @@ impl Response {
             return Ok(true);
         }
         if name == b"content-length" {
+            if self.connect
+                && self
+                    .status
+                    .is_some_and(|status| (200..300).contains(&status))
+            {
+                return Ok(false);
+            }
             if self.phase == Phase::Trailers {
                 return Ok(false);
             }
@@ -176,6 +191,18 @@ mod tests {
         r.begin_headers().unwrap();
         r.field(":status", "200").unwrap();
         r
+    }
+
+    #[test]
+    fn h3_message_connect_ignores_body_length_and_has_no_trailers() {
+        let mut r = Response::connect();
+        r.begin_headers().unwrap();
+        r.field(":status", "200").unwrap();
+        assert!(!r.field("content-length", "not a number").unwrap());
+        r.end_headers().unwrap();
+        r.data(100).unwrap();
+        assert_eq!(r.begin_headers(), Err(Error::Sequence));
+        r.finish().unwrap();
     }
 
     #[test]

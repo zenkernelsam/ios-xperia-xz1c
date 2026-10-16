@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — current user-requested PacketTunnel audit (WORKING)
 
+### HTTP3 proxy metadata and duplex lifetime released — af050c75
+
+- Current source `af050c75a5c52a5d89fbc89640ef6282370d1a16ed017853073513be41d641a1`; 185 selected tests pass (HTTP3 proxy 26, XHTTP3 92, shared H3 12, DoQ 17, MASQUE 20, Hysteria 18). Shared control/message/request header code moved to core/src/h3; seven tests moved with it. CONNECT ignores Content-Length and rejects trailers. QPACK errors/blocking, static/dynamic feedback and critical-stream rules now apply to the proxy entry point.
+- Release `http3-meta-v1`: build/import 0 / 221.28 s, 12,171,776 B, SHA `daea2ce406cfb5ead7922fea170cf9a0593368126093d85d73d2ea6828f47d84`, no libunwind DLL. All 22 independent CONNECT cases pass. Large-header private growth 425,984 B vs baseline 397,279,232 B; unknown control 274,432 B. Baseline also failed to complete request FIN; failures preserved.
+- Duplicate facade drop no longer closes live copies. Write shutdown queues FIN behind accepted data; response EOF preserves upload. Both CONNECT and XHTTP3 independently receive response EOF then upload AFTER-FIN and finish cleanly. Seven XHTTP shared-code probes, 64 MiB receive/send recovery (557,056 / 258,048 B) and six Xray c8 cells pass. These XHTTP resource results do not certify direct-proxy DATA budgets. `http3-meta-release-v1-assessment.json`; report `docs/HTTP3_CONNECT_METADATA_2026-10-16.md`. All jobs terminal.
+- NEXT direct HTTP3 receive/write pressure, actual ACK ownership, flush/wakeup and idle retirement. Its DATA queue is still an unbounded byte deque, writes still use old acceptance-based bookkeeping; these were not claimed fixed by metadata work. DNS H3 has an independent older frame path. Rate/peer limits/GOAWAY, long-run/loss/reordering/256-flow, earlier unrelated failures and original-runtime comparison remain open. Goal WORKING.
+
 ### QPACK raw-byte fidelity and zero-allocation plain fields released — ea953ef7
 
 - Current source `ea953ef7202bfd0d5624a78cb159b67c2223afb040e16c5eabb9b92223922e37`; 178 selected checks pass, including 99 XHTTP3 tests. Dynamic table stores original Bytes; borrowed field views validate raw bytes, sharing dynamic payloads and owning only Huffman decoding output. The 1025-field allocation regression falls 2050 -> 0. Original capacity-35 / x:0xff false rejection is fixed and verified by an independent dynamic-field peer. Checked post-base arithmetic rejects overflow.

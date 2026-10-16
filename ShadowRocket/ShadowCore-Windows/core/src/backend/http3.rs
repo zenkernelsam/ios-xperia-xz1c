@@ -117,13 +117,15 @@
 
 use super::{Backend, Datagrams, Server};
 use crate::h3;
+use crate::h3::request::{header_step, HeaderStep, Request as ReqSt};
+use crate::h3::{control, message};
 use crate::io_util::Stream;
 use crate::quic::Quic;
 use crate::socks::encode_addr_parts;
 use quinn_proto::StreamId;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -346,6 +348,8 @@ impl Http3 {
             closed: AtomicBool::new(false),
             opened: AtomicBool::new(false),
             nb: AtomicBool::new(false),
+            write_closed: AtomicBool::new(false),
+            facades: AtomicUsize::new(1),
         });
         sess.open_member(
             member.clone(),
@@ -439,6 +443,9 @@ enum Op {
     Write(u32, Vec<u8>),
     /// `closeStreamWithId:` block.
     Close(u32),
+    Reject(u32, u64),
+    Finish(u32),
+    Detach(u32),
 }
 
 /// `DLWHTTP3WritePacket` — `buffers` flattened to the DATA payload the
@@ -447,6 +454,7 @@ struct WritePkt {
     member: u32,
     sid: StreamId,
     payload: Vec<u8>,
+    finish: bool,
 }
 
 /// One outbound extent on a request stream — HEADERS or DATA bytes queued
@@ -454,6 +462,7 @@ struct WritePkt {
 struct SendChunk {
     data: Vec<u8>,
     off: usize,
+    fin: bool,
 }
 
 /// `ackQueue` entry — the WritePacket parked until the peer acks its bytes.
@@ -466,20 +475,9 @@ struct AckEnt {
 
 /// Per-request-stream inbound H3 frame-walk state (same shape as the
 /// xhttp3 `ReqSt` — nghttp3's `recv_data` fires per extent, not per frame).
-struct ReqSt {
-    buf: Vec<u8>,
-    cur: Option<(u64, u64)>,
-    data_rem: u64,
-}
-
-impl ReqSt {
-    fn new() -> Self {
-        ReqSt {
-            buf: Vec::new(),
-            cur: None,
-            data_rem: 0,
-        }
-    }
+struct BlockedSection {
+    sid: StreamId,
+    prefix: h3::qpack::FieldPrefix,
 }
 
 /// The stream ctx `ngtcp2_conn_set_stream_user_data` points at — logical id,
@@ -699,17 +697,24 @@ struct SessionSt {
     ctxs: HashMap<u32, Ctx>,
     uni_pending: HashMap<StreamId, Vec<u8>>,
     uni_role: HashMap<StreamId, u64>,
-    ctrl_buf: Vec<u8>,
+    control: control::Parser,
+    peer_uni_seen: u8,
+    decoder_input: Vec<u8>,
+    encoder_work: usize,
+    resume_reads: HashSet<StreamId>,
     got_peer_settings: bool,
     enc_buf: Vec<u8>,
     qpdec: h3::qpack::Decoder,
     /// Field blocks stashed on `insert_count` (blocked streams).
-    blocked: VecDeque<(StreamId, Vec<u8>)>,
+    blocked: VecDeque<BlockedSection>,
+    qp_known_received: u64,
     dec_out: Vec<u8>,
     dec_sid: Option<StreamId>,
     ctrl_sid: Option<StreamId>,
+    enc_sid: Option<StreamId>,
     goaway: bool,
     dead: Option<String>,
+    protocol_error: Option<u64>,
     last_ingress: Instant,
     rx_seen: u64,
 }
@@ -730,16 +735,23 @@ impl SessionSt {
             ctxs: HashMap::new(),
             uni_pending: HashMap::new(),
             uni_role: HashMap::new(),
-            ctrl_buf: Vec::new(),
+            control: control::Parser::default(),
+            peer_uni_seen: 0,
+            decoder_input: Vec::new(),
+            encoder_work: 0,
+            resume_reads: HashSet::new(),
             got_peer_settings: false,
             enc_buf: Vec::new(),
             qpdec: h3::qpack::Decoder::new(),
             blocked: VecDeque::new(),
+            qp_known_received: 0,
             dec_out: Vec::new(),
             dec_sid: None,
             ctrl_sid: None,
+            enc_sid: None,
             goaway: false,
             dead: None,
+            protocol_error: None,
             last_ingress: Instant::now(),
             rx_seen: 0,
         }
@@ -788,12 +800,14 @@ struct Member {
     /// `:status 200` seen — `didWriteDataWithStreamId:` bookkeeping.
     opened: AtomicBool,
     nb: AtomicBool,
+    write_closed: AtomicBool,
+    facades: AtomicUsize,
 }
 
 impl Member {
     /// `muxSession:didReadData:withStreamId:` — deliver bytes.
     fn deliver(&self, data: &[u8]) {
-        if data.is_empty() {
+        if data.is_empty() || self.closed.load(Ordering::Acquire) {
             return;
         }
         self.st.lock().unwrap().q.extend(data.iter().copied());
@@ -810,18 +824,21 @@ impl Member {
 
     /// Session-level kill — `muxSessionDidDisconnect:withError:` per member.
     fn fail(&self, reason: &str) {
+        self.closed.store(true, Ordering::SeqCst);
         {
             let mut st = self.st.lock().unwrap();
             st.ended = true;
             st.err = Some(reason.to_string());
         }
         self.cv.notify_all();
+        self.sess.write_cv.notify_all();
         let _ = self.wake_wr.send(&[0]);
     }
 
     fn mark_closed(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.eof();
+        self.sess.write_cv.notify_all();
     }
 }
 
@@ -948,13 +965,16 @@ impl Session {
 
     /// `writePayload:` → `submitPayload:` — enqueue + kick; gated on the
     /// `ackQueue` high-water (`setAcceptBytesEnabled(false)` waits here).
-    fn write_member(&self, id: u32, data: &[u8]) -> io::Result<()> {
+    fn write_member(&self, member: &Member, data: &[u8]) -> io::Result<()> {
+        let id = member.id;
         {
             let mut g = self.write_cv_mu.lock().unwrap();
             loop {
                 let blocked = self.st.lock().unwrap().write_blocked;
-                let dead =
-                    self.closed.load(Ordering::SeqCst) || self.st.lock().unwrap().dead.is_some();
+                let dead = self.closed.load(Ordering::SeqCst)
+                    || self.st.lock().unwrap().dead.is_some()
+                    || member.closed.load(Ordering::Acquire)
+                    || member.write_closed.load(Ordering::Acquire);
                 if !blocked || dead {
                     break;
                 }
@@ -973,11 +993,19 @@ impl Session {
                 "http3 session is closed",
             ));
         }
-        self.st
-            .lock()
-            .unwrap()
-            .ops
-            .push_back(Op::Write(id, data.to_vec()));
+        {
+            let mut st = self.st.lock().unwrap();
+            if st.dead.is_some()
+                || member.closed.load(Ordering::Acquire)
+                || member.write_closed.load(Ordering::Acquire)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "HTTP/3 write direction closed",
+                ));
+            }
+            st.ops.push_back(Op::Write(id, data.to_vec()));
+        }
         self.kick();
         Ok(())
     }
@@ -1118,7 +1146,7 @@ impl Write for H3MemberStream {
         if self.core.nb.load(Ordering::SeqCst) && self.core.sess.st.lock().unwrap().write_blocked {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        self.core.sess.write_member(self.core.id, buf)?;
+        self.core.sess.write_member(&self.core, buf)?;
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -1128,14 +1156,33 @@ impl Write for H3MemberStream {
 
 impl Stream for H3MemberStream {
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
+        let wake_rd = self.wake_rd.try_clone()?;
+        self.core.facades.fetch_add(1, Ordering::Relaxed);
         Ok(Box::new(H3MemberStream {
             core: self.core.clone(),
-            wake_rd: self.wake_rd.try_clone()?,
+            wake_rd,
         }))
     }
 
-    /// `closeStreamWithId:` — member teardown + queued stream close.
     fn shutdown_write(&self) -> io::Result<()> {
+        {
+            let mut st = self.core.sess.st.lock().unwrap();
+            if self.core.closed.load(Ordering::Acquire) || st.dead.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "HTTP/3 stream closed",
+                ));
+            }
+            if !self.core.write_closed.swap(true, Ordering::AcqRel) {
+                st.ops.push_back(Op::Finish(self.core.id));
+            }
+        }
+        self.core.sess.write_cv.notify_all();
+        self.core.sess.kick();
+        Ok(())
+    }
+
+    fn kill(&self) -> io::Result<()> {
         self.core.mark_closed();
         self.core.sess.close_member(self.core.id);
         Ok(())
@@ -1157,8 +1204,25 @@ impl Stream for H3MemberStream {
 
 impl Drop for H3MemberStream {
     fn drop(&mut self) {
+        if self.core.facades.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
+        let graceful = self.core.write_closed.load(Ordering::Acquire)
+            && !self.core.closed.load(Ordering::Acquire);
         self.core.mark_closed();
-        self.core.sess.close_member(self.core.id);
+        if graceful {
+            self.core.st.lock().unwrap().q.clear();
+            self.core
+                .sess
+                .st
+                .lock()
+                .unwrap()
+                .ops
+                .push_back(Op::Detach(self.core.id));
+            self.core.sess.kick();
+        } else {
+            self.core.sess.close_member(self.core.id);
+        }
     }
 }
 
@@ -1182,7 +1246,20 @@ fn apply_ops(sess: &Arc<Session>, q: &mut Quic) {
         match op {
             Op::Open(id, blob) => submit_proxy_payload(sess, q, id, blob),
             Op::Write(id, data) => submit_payload(sess, id, data),
-            Op::Close(id) => close_stream(sess, q, id),
+            Op::Close(id) => close_stream(sess, q, id, 0),
+            Op::Reject(id, code) => close_stream(sess, q, id, code),
+            Op::Finish(id) => {
+                let mut st = sess.st.lock().unwrap();
+                if let Some(sid) = st.map.get(&id).copied() {
+                    st.write_q.push_back(WritePkt {
+                        member: id,
+                        sid,
+                        payload: Vec::new(),
+                        finish: true,
+                    });
+                }
+            }
+            Op::Detach(id) => detach_reader(sess, q, id),
         }
     }
 }
@@ -1243,12 +1320,13 @@ fn submit_proxy_payload(sess: &Arc<Session>, q: &mut Quic, id: u32, blob: Vec<u8
     if st.dead.is_some() {
         return;
     }
-    st.send_bufs
-        .entry(sid)
-        .or_default()
-        .push_back(SendChunk { data, off: 0 });
+    st.send_bufs.entry(sid).or_default().push_back(SendChunk {
+        data,
+        off: 0,
+        fin: false,
+    });
     st.sid_member.insert(sid, id);
-    st.req.insert(sid, ReqSt::new());
+    st.req.insert(sid, ReqSt::connect());
     st.map.insert(id, sid);
     st.ctxs.insert(
         id,
@@ -1301,31 +1379,73 @@ fn submit_payload(sess: &Arc<Session>, id: u32, data: Vec<u8>) {
         member: id,
         sid,
         payload,
+        finish: false,
     });
 }
 
 /// `closeStreamWithId:` block — `nghttp3_conn_close_stream(sid, 0)` +
 /// `map.remove` + `flushEgress`. The reset+stop pair is nghttp3's
 /// H3_REQUEST_CANCELLED equivalent on the QUIC stream.
-fn close_stream(sess: &Arc<Session>, q: &mut Quic, id: u32) {
+fn close_stream(sess: &Arc<Session>, q: &mut Quic, id: u32, code: u64) {
     let sid = {
         let mut st = sess.st.lock().unwrap();
         let sid = st.map.remove(&id);
         if let Some(s) = sid {
             st.sid_member.remove(&s);
-            st.req.remove(&s);
+            retire_request(&mut st, s);
             st.send_bufs.remove(&s);
             st.ctxs.remove(&id);
+            st.write_q.retain(|packet| packet.member != id);
+            if st
+                .current
+                .as_ref()
+                .is_some_and(|packet| packet.member == id)
+            {
+                st.current = None;
+            }
         }
         sid
     };
     if let Some(sid) = sid {
-        let _ = q.stream_reset(sid, 0);
+        let _ = q.stream_reset(sid, code);
+        let _ = q.stream_stop(sid, code);
+        q.retire_receive(sid);
+        if let Some(m) = sess.members.lock().unwrap().remove(&id) {
+            if code == 0 {
+                m.mark_closed();
+            } else {
+                m.fail("HTTP/3 request failed");
+            }
+        }
+    }
+}
+
+fn detach_reader(sess: &Arc<Session>, q: &mut Quic, id: u32) {
+    let detached = {
+        let mut st = sess.st.lock().unwrap();
+        st.map.get(&id).copied().and_then(|sid| {
+            let request = st.req.get_mut(&sid)?;
+            let cancel = !request.recv_ended || request.headers_blocked;
+            request.recv_ended = true;
+            request.headers_blocked = false;
+            request.buf = Vec::new();
+            let closed = request.send_ended;
+            if cancel {
+                decoder_instruction(&mut st, u64::from(sid), 6, 0x40);
+            }
+            st.blocked.retain(|section| section.sid != sid);
+            st.resume_reads.remove(&sid);
+            Some((sid, closed))
+        })
+    };
+    if let Some((sid, closed)) = detached {
         let _ = q.stream_stop(sid, 0);
         q.retire_receive(sid);
-        if let Some(m) = sess.members.lock().unwrap().get(&id).cloned() {
-            m.eof();
+        if closed {
+            on_stream_close(sess, sid);
         }
+    } else {
+        sess.members.lock().unwrap().remove(&id);
     }
 }
 
@@ -1356,15 +1476,24 @@ fn do_write(sess: &Arc<Session>, st: &mut SessionSt, pkt: WritePkt) -> Serve {
             sess.cfg.host
         ));
     }
+    if pkt.finish {
+        st.send_bufs.entry(sid).or_default().push_back(SendChunk {
+            data: Vec::new(),
+            off: 0,
+            fin: true,
+        });
+        return Serve::Done;
+    }
     let data = h3::frame(h3::FRAME_DATA, &pkt.payload);
     st.ack_q.push_back(AckEnt {
         total: data.len() as u64,
         acked: 0,
     });
-    st.send_bufs
-        .entry(sid)
-        .or_default()
-        .push_back(SendChunk { data, off: 0 });
+    st.send_bufs.entry(sid).or_default().push_back(SendChunk {
+        data,
+        off: 0,
+        fin: false,
+    });
     if st.ack_q.len() >= ACK_HIGH && !st.write_blocked {
         // `notifyDidWriteData`'s `>= 0x41` arm — `canAcceptBytes = NO`.
         st.write_blocked = true;
@@ -1408,13 +1537,30 @@ fn flush_send(sess: &Arc<Session>, q: &mut Quic) {
     for sid in sids {
         loop {
             let front = {
-                let mut st = sess.st.lock().unwrap();
-                match st.send_bufs.get_mut(&sid).and_then(|c| c.front_mut()) {
-                    Some(c) if c.off < c.data.len() => Some(c.data[c.off..].to_vec()),
-                    _ => None,
+                let st = sess.st.lock().unwrap();
+                st.send_bufs
+                    .get(&sid)
+                    .and_then(|queue| queue.front())
+                    .map(|chunk| {
+                        if chunk.fin {
+                            None
+                        } else {
+                            Some(chunk.data[chunk.off..].to_vec())
+                        }
+                    })
+            };
+            let Some(front) = front else { break };
+            let bytes = match front {
+                Some(bytes) => bytes,
+                None => {
+                    if q.stream_finish(sid).is_ok() {
+                        if let Some(queue) = sess.st.lock().unwrap().send_bufs.get_mut(&sid) {
+                            queue.pop_front();
+                        }
+                    }
+                    break;
                 }
             };
-            let Some(bytes) = front else { break };
             match q.stream_write(sid, &bytes) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -1461,16 +1607,22 @@ fn notify_ack(st: &mut SessionSt, mut n: u64) {
 /// `Finished`/`Stopped` — the send side's real-ACK equivalent; retire any
 /// of the stream's remaining ack entries wholesale.
 fn on_send_done(sess: &Arc<Session>, sid: StreamId) {
-    let mut st = sess.st.lock().unwrap();
-    // Stream-level ack entries carry no sid link (the binary retires
-    // front-to-back regardless); Finished just bounds nothing extra here —
-    // `notify_ack` already consumed accepted bytes. Keep the map tidy.
-    st.send_bufs.remove(&sid);
-    if st.write_blocked && st.ack_q.len() <= ACK_LOW {
-        st.write_blocked = false;
-        st.flags &= !0x80;
-        drop(st);
-        sess.write_cv.notify_all();
+    let closed = {
+        let mut st = sess.st.lock().unwrap();
+        st.send_bufs.remove(&sid);
+        let closed = st.req.get_mut(&sid).is_some_and(|request| {
+            request.send_ended = true;
+            request.recv_ended
+        });
+        if st.write_blocked && st.ack_q.len() <= ACK_LOW {
+            st.write_blocked = false;
+            st.flags &= !0x80;
+            sess.write_cv.notify_all();
+        }
+        closed
+    };
+    if closed {
+        on_stream_close(sess, sid);
     }
 }
 
@@ -1478,102 +1630,291 @@ fn on_send_done(sess: &Arc<Session>, sid: StreamId) {
 // Inbound — `recv_header`/`recv_data`/`stream_close`/`end_stream`.
 // ---------------------------------------------------------------------------
 
-/// `Readable` on a request stream — buffer, frame-walk, then close check.
-fn on_req_readable(sess: &Arc<Session>, q: &mut Quic, sid: StreamId) {
-    let mut fin = false;
-    let mut scratch = [0u8; 16384];
-    loop {
-        match q.stream_read(sid, &mut scratch) {
-            Ok(0) => {
-                fin = true;
-                break;
-            }
-            Ok(n) => {
-                let mut st = sess.st.lock().unwrap();
-                if let Some(r) = st.req.get_mut(&sid) {
-                    r.buf.extend_from_slice(&scratch[..n]);
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-            Err(_) => {
-                fin = true;
-                break;
-            }
-        }
-    }
-    req_parse(sess, sid);
-    if fin {
-        on_stream_close(sess, sid);
-        q.retire_receive(sid);
+const QPACK_ENCODER_STREAM_ERROR: u64 = 0x201;
+
+fn frame_error(st: &mut SessionSt, code: u64, reason: &str) {
+    if st.dead.is_none() {
+        st.dead = Some(format!("HTTP/3 {reason} (0x{code:x})"));
+        st.protocol_error = Some(code);
     }
 }
 
-/// The frame walk — HEADERS → `recv_header` (`:status` gate), DATA →
-/// `recv_data` → `notifyDidReadData:` → ctx parser → member.
-fn req_parse(sess: &Arc<Session>, sid: StreamId) {
-    loop {
-        enum Ev {
-            Fields(Vec<(String, String)>),
-            Data(Vec<u8>),
+fn send_protocol_error(sess: &Arc<Session>, q: &mut Quic) -> bool {
+    let error = {
+        let mut st = sess.st.lock().unwrap();
+        st.protocol_error
+            .take()
+            .map(|code| (code, st.dead.clone().unwrap_or_default()))
+    };
+    if let Some((code, reason)) = error {
+        q.close_application(code, &reason);
+        sess.kill_reason(&reason);
+        true
+    } else {
+        false
+    }
+}
+
+fn decoder_instruction(st: &mut SessionSt, value: u64, bits: u8, prefix: u8) -> bool {
+    if st.dead.is_some() {
+        return false;
+    }
+    if st.dec_out.len() > 2000 {
+        frame_error(st, 0x107, "QPACK feedback not draining");
+        return false;
+    }
+    pint(&mut st.dec_out, value, bits, prefix);
+    true
+}
+
+fn acknowledge_section(st: &mut SessionSt, sid: StreamId, required: u64) {
+    if required != 0 && decoder_instruction(st, u64::from(sid), 7, 0x80) {
+        st.qp_known_received = st.qp_known_received.max(required);
+    }
+}
+
+fn retire_request(st: &mut SessionSt, sid: StreamId) {
+    if let Some(request) = st.req.remove(&sid) {
+        if !request.recv_ended || request.headers_blocked {
+            decoder_instruction(st, u64::from(sid), 6, 0x40);
         }
-        let ev = {
-            let mut st = sess.st.lock().unwrap();
-            let Some(r) = st.req.get_mut(&sid) else {
-                return;
-            };
-            if r.data_rem > 0 {
-                let n = (r.data_rem as usize).min(r.buf.len());
-                if n == 0 {
-                    return;
-                }
-                let d: Vec<u8> = r.buf.drain(..n).collect();
-                r.data_rem -= n as u64;
-                Some(Ev::Data(d))
-            } else if r.cur.is_none() {
-                let Some((typ, len, hdrlen)) = frame_hdr(&r.buf) else {
-                    return;
-                };
-                r.buf.drain(..hdrlen);
-                if typ == h3::FRAME_DATA {
-                    r.data_rem = len;
-                    continue;
-                }
-                r.cur = Some((typ, len));
-                continue;
-            } else {
-                let (typ, len) = r.cur.unwrap();
-                if (r.buf.len() as u64) < len {
-                    return;
-                }
-                let payload: Vec<u8> = r.buf.drain(..len as usize).collect();
-                r.cur = None;
-                if typ != h3::FRAME_HEADERS {
-                    continue;
-                }
-                // `recv_header` — blocked blocks wait on encoder-stream
-                // progress; a decoded block emits a section ack on our
-                // decoder stream (`deferred_consume`'s accounting folded in).
-                match st.qpdec.decode_block_opt(&payload) {
-                    Ok(Some(fields)) => {
-                        st.dec_out.extend_from_slice(&{
-                            let mut b = Vec::with_capacity(9);
-                            pint(&mut b, u64::from(sid), 7, 0x80);
-                            b
-                        });
-                        Some(Ev::Fields(fields))
+    }
+    st.blocked.retain(|section| section.sid != sid);
+    st.resume_reads.remove(&sid);
+}
+
+fn message_error(st: &mut SessionSt, sid: StreamId, error: message::Error) {
+    match error {
+        message::Error::Sequence => frame_error(st, 0x105, "invalid CONNECT response frame order"),
+        message::Error::Malformed(_) => {
+            if let Some(request) = st.req.get_mut(&sid) {
+                if !request.message_failed {
+                    request.message_failed = true;
+                    if let Some(id) = st.sid_member.get(&sid).copied() {
+                        st.ops.push_back(Op::Reject(id, 0x10e));
                     }
-                    Ok(None) => {
-                        st.blocked.push_back((sid, payload));
-                        continue;
-                    }
-                    Err(_) => continue,
                 }
             }
+        }
+    }
+}
+
+fn on_req_readable(sess: &Arc<Session>, q: &mut Quic, sid: StreamId) {
+    if sid.initiator() == quinn_proto::Side::Server {
+        frame_error(
+            &mut sess.st.lock().unwrap(),
+            0x103,
+            "peer bidirectional stream",
+        );
+        send_protocol_error(sess, q);
+        return;
+    }
+    sess.st.lock().unwrap().resume_reads.remove(&sid);
+    if q.stream_received_reset(sid).is_some() {
+        let id = sess.st.lock().unwrap().sid_member.get(&sid).copied();
+        if let Some(id) = id {
+            close_stream(sess, q, id, 0x10c);
+        }
+        return;
+    }
+    let mut scratch = [0; 16384];
+    loop {
+        let paused = req_parse(sess, sid);
+        if send_protocol_error(sess, q) {
+            return;
+        }
+        if paused
+            || sess
+                .st
+                .lock()
+                .unwrap()
+                .req
+                .get(&sid)
+                .is_none_or(|r| r.message_failed || r.recv_ended)
+        {
+            return;
+        }
+        match q.stream_read(sid, &mut scratch) {
+            Ok(0) => {
+                on_response_end(sess, sid);
+                send_protocol_error(sess, q);
+                q.retire_receive(sid);
+                return;
+            }
+            Ok(n) => {
+                if let Some(r) = sess.st.lock().unwrap().req.get_mut(&sid) {
+                    r.buf.extend_from_slice(&scratch[..n]);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
+            Err(_) => {
+                let id = sess.st.lock().unwrap().sid_member.get(&sid).copied();
+                if let Some(id) = id {
+                    close_stream(sess, q, id, 0x10c);
+                }
+                return;
+            }
+        }
+    }
+}
+
+fn on_response_end(sess: &Arc<Session>, sid: StreamId) {
+    let (id, closed) = {
+        let mut st = sess.st.lock().unwrap();
+        let Some(request) = st.req.get_mut(&sid) else {
+            return;
         };
-        match ev {
-            Some(Ev::Fields(fields)) => on_fields(sess, sid, &fields),
-            Some(Ev::Data(d)) => on_req_data(sess, sid, &d),
-            None => return,
+        if request.headers_blocked || request.message_failed {
+            return;
+        }
+        if request.data_rem != 0 || request.cur.is_some() || !request.buf.is_empty() {
+            frame_error(&mut st, 0x106, "truncated response frame at FIN");
+            return;
+        }
+        if let Err(error) = request.message.finish() {
+            message_error(&mut st, sid, error);
+            return;
+        }
+        request.recv_ended = true;
+        let closed = request.send_ended;
+        (st.sid_member.get(&sid).copied(), closed)
+    };
+    if let Some(member) = id.and_then(|id| sess.members.lock().unwrap().get(&id).cloned()) {
+        member.eof();
+    }
+    if closed {
+        on_stream_close(sess, sid);
+    }
+}
+
+fn req_parse(sess: &Arc<Session>, sid: StreamId) -> bool {
+    loop {
+        enum Ev {
+            Data(Vec<u8>),
+            Header(HeaderStep),
+            Error(u64, &'static str),
+            Message(message::Error),
+            Wait,
+            Again,
+        }
+        let event = {
+            let mut st = sess.st.lock().unwrap();
+            if st.dead.is_some() {
+                return false;
+            }
+            let SessionSt { req, qpdec, .. } = &mut *st;
+            let Some(r) = req.get_mut(&sid) else {
+                return false;
+            };
+            if r.message_failed || r.recv_ended {
+                return false;
+            }
+            if r.headers_blocked {
+                return true;
+            }
+            if r.data_rem > 0 {
+                let n = r.data_rem.min(r.buf.len() as u64) as usize;
+                if n == 0 {
+                    Ev::Wait
+                } else {
+                    r.data_rem -= n as u64;
+                    Ev::Data(r.buf.drain(..n).collect())
+                }
+            } else if let Some((typ, len)) = r.cur {
+                if typ == h3::FRAME_HEADERS {
+                    match header_step(qpdec, r) {
+                        Ok(step) => Ev::Header(step),
+                        Err(error) => Ev::Error(
+                            if h3::qpack::is_size_error(&error) {
+                                0x107
+                            } else {
+                                0x200
+                            },
+                            "invalid QPACK response field",
+                        ),
+                    }
+                } else {
+                    let n = len.min(r.buf.len() as u64) as usize;
+                    if n == 0 {
+                        Ev::Wait
+                    } else {
+                        r.buf.drain(..n);
+                        r.cur = (len != n as u64).then_some((typ, len - n as u64));
+                        Ev::Again
+                    }
+                }
+            } else if let Some((typ, len, used)) = frame_hdr(&r.buf) {
+                r.buf.drain(..used);
+                if matches!(typ, 2 | 3 | 4 | 6 | 7 | 8 | 9 | 13) {
+                    Ev::Error(0x105, "invalid response frame type")
+                } else if typ == 5 {
+                    Ev::Error(0x108, "PUSH_PROMISE without push credit")
+                } else if typ == h3::FRAME_DATA {
+                    match r.message.data(len) {
+                        Ok(()) => {
+                            r.data_rem = len;
+                            Ev::Again
+                        }
+                        Err(error) => Ev::Message(error),
+                    }
+                } else if typ == h3::FRAME_HEADERS {
+                    match r.message.begin_headers() {
+                        Ok(()) => {
+                            r.cur = Some((typ, len));
+                            Ev::Again
+                        }
+                        Err(error) => Ev::Message(error),
+                    }
+                } else {
+                    if len != 0 {
+                        r.cur = Some((typ, len));
+                    }
+                    Ev::Again
+                }
+            } else {
+                Ev::Wait
+            }
+        };
+        match event {
+            Ev::Wait => return false,
+            Ev::Again | Ev::Header(HeaderStep::Again) => {}
+            Ev::Error(code, reason) => {
+                frame_error(&mut sess.st.lock().unwrap(), code, reason);
+                return false;
+            }
+            Ev::Message(error) | Ev::Header(HeaderStep::MessageError(error)) => {
+                message_error(&mut sess.st.lock().unwrap(), sid, error);
+                return false;
+            }
+            Ev::Data(data) => on_req_data(sess, sid, &data),
+            Ev::Header(HeaderStep::Wait) => return false,
+            Ev::Header(HeaderStep::RejectStatus) => {
+                on_bad_status(sess, sid);
+                return false;
+            }
+            Ev::Header(HeaderStep::Done(required, outcome)) => {
+                {
+                    let mut st = sess.st.lock().unwrap();
+                    acknowledge_section(&mut st, sid, required);
+                    st.encoder_work = 0;
+                }
+                match outcome {
+                    Ok(()) => on_headers_ready(sess, sid),
+                    Err(error) => {
+                        message_error(&mut sess.st.lock().unwrap(), sid, error);
+                        return false;
+                    }
+                }
+            }
+            Ev::Header(HeaderStep::Blocked(prefix)) => {
+                let mut st = sess.st.lock().unwrap();
+                if st.blocked.len() >= 100 {
+                    frame_error(&mut st, 0x200, "too many QPACK blocked streams");
+                    return false;
+                }
+                st.blocked.push_back(BlockedSection { sid, prefix });
+                return true;
+            }
         }
     }
 }
@@ -1616,25 +1957,37 @@ fn on_req_data(sess: &Arc<Session>, sid: StreamId, data: &[u8]) {
     }
 }
 
-/// `recv_header` — `:status "200"` marks the member open; anything else
-/// logs "unexpected status" and disconnects the member.
+fn on_headers_ready(sess: &Arc<Session>, sid: StreamId) {
+    let id = sess.st.lock().unwrap().sid_member.get(&sid).copied();
+    if let Some(member) = id.and_then(|id| sess.members.lock().unwrap().get(&id).cloned()) {
+        member.opened.store(true, Ordering::SeqCst);
+    }
+}
+
+fn on_bad_status(sess: &Arc<Session>, sid: StreamId) {
+    let id = {
+        let mut st = sess.st.lock().unwrap();
+        if let Some(r) = st.req.get_mut(&sid) {
+            r.message_failed = true;
+        }
+        st.sid_member.get(&sid).copied()
+    };
+    if let Some(id) = id {
+        if let Some(member) = sess.members.lock().unwrap().get(&id).cloned() {
+            member.mark_closed();
+        }
+        sess.close_member(id);
+    }
+}
+
+#[cfg(test)]
 fn on_fields(sess: &Arc<Session>, sid: StreamId, fields: &[(String, String)]) {
-    let member = {
-        let st = sess.st.lock().unwrap();
-        st.sid_member
-            .get(&sid)
-            .and_then(|id| sess.members.lock().unwrap().get(id).cloned())
-    };
-    let Some(m) = member else {
-        return;
-    };
-    for (n, v) in fields {
-        if n == ":status" {
-            if v == "200" {
-                m.opened.store(true, Ordering::SeqCst);
+    for (name, value) in fields {
+        if name == ":status" {
+            if value == "200" {
+                on_headers_ready(sess, sid);
             } else {
-                // "http3 session <%@> unexpected status => %.*s" (log-only).
-                m.eof();
+                on_bad_status(sess, sid);
             }
         }
     }
@@ -1645,55 +1998,50 @@ fn on_stream_close(sess: &Arc<Session>, sid: StreamId) {
     let member = {
         let mut st = sess.st.lock().unwrap();
         let id = st.sid_member.remove(&sid);
-        st.req.remove(&sid);
+        retire_request(&mut st, sid);
         st.send_bufs.remove(&sid);
         if let Some(i) = id {
             st.map.remove(&i);
             st.ctxs.remove(&i);
-            sess.members.lock().unwrap().get(&i).cloned()
+            sess.members.lock().unwrap().remove(&i)
         } else {
             None
         }
     };
     if let Some(m) = member {
-        m.eof();
+        m.mark_closed();
     }
 }
 
-/// Retry stashed field blocks after encoder-stream progress.
 fn retry_blocked(sess: &Arc<Session>) {
-    loop {
-        let next = {
-            let st = sess.st.lock().unwrap();
-            st.blocked.front().map(|(s, p)| (*s, p.clone()))
-        };
-        let Some((sid, payload)) = next else {
-            return;
-        };
-        let ok = {
+    let count = sess.st.lock().unwrap().blocked.len();
+    for _ in 0..count {
+        let ready = {
             let mut st = sess.st.lock().unwrap();
-            match st.qpdec.decode_block_opt(&payload) {
-                Ok(Some(fields)) => {
-                    st.blocked.pop_front();
-                    st.dec_out.extend_from_slice(&{
-                        let mut b = Vec::with_capacity(9);
-                        pint(&mut b, u64::from(sid), 7, 0x80);
-                        b
-                    });
-                    Some(fields)
-                }
-                _ => None,
+            if st.dead.is_some() {
+                return;
+            }
+            let Some(section) = st.blocked.pop_front() else {
+                return;
+            };
+            if !st.req.contains_key(&section.sid) {
+                continue;
+            }
+            if section.prefix.required_insert_count > st.qpdec.insert_count() {
+                st.blocked.push_back(section);
+                None
+            } else {
+                st.req.get_mut(&section.sid).unwrap().headers_blocked = false;
+                Some(section.sid)
             }
         };
-        match ok {
-            Some(fields) => on_fields(sess, sid, &fields),
-            None => return,
+        if let Some(sid) = ready {
+            req_parse(sess, sid);
+            sess.st.lock().unwrap().resume_reads.insert(sid);
         }
     }
 }
 
-/// QPACK prefix-integer — the `1` + stream-id(7+) Section Acknowledgment
-/// instruction on the decoder stream.
 fn pint(out: &mut Vec<u8>, v: u64, prefix: u8, flags: u8) {
     let max = (1u64 << prefix) - 1;
     if v < max {
@@ -1712,100 +2060,173 @@ fn pint(out: &mut Vec<u8>, v: u64, prefix: u8, flags: u8) {
 /// `Readable` on a uni stream — classify (control/qpack-enc/qpack-dec),
 /// then serve control frames and encoder instructions.
 fn on_uni_readable(sess: &Arc<Session>, q: &mut Quic, sid: StreamId) {
-    let mut data = Vec::new();
-    let mut fin = false;
-    let mut scratch = [0u8; 8192];
+    let mut scratch = [0; 8192];
     loop {
         match q.stream_read(sid, &mut scratch) {
             Ok(0) => {
-                fin = true;
-                break;
+                end_uni(sess, sid);
+                q.retire_receive(sid);
+                send_protocol_error(sess, q);
+                return;
             }
-            Ok(n) => data.extend_from_slice(&scratch[..n]),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-            Err(_) => {
-                fin = true;
-                break;
-            }
-        }
-    }
-    if data.is_empty() && !fin {
-        return;
-    }
-    let mut st = sess.st.lock().unwrap();
-    if let Some(role) = st.uni_role.get(&sid).copied() {
-        match role {
-            t if t == h3::STREAM_CONTROL => st.ctrl_buf.extend_from_slice(&data),
-            t if t == h3::STREAM_QPACK_ENC => st.enc_buf.extend_from_slice(&data),
-            _ => {}
-        }
-    } else {
-        let classified = {
-            let p = st.uni_pending.entry(sid).or_default();
-            p.extend_from_slice(&data);
-            h3::get_varint(p).map(|(role, n)| (role, p[n..].to_vec()))
-        };
-        if let Some((role, rest)) = classified {
-            st.uni_role.insert(sid, role);
-            st.uni_pending.remove(&sid);
-            match role {
-                t if t == h3::STREAM_CONTROL => st.ctrl_buf.extend_from_slice(&rest),
-                t if t == h3::STREAM_QPACK_ENC => st.enc_buf.extend_from_slice(&rest),
-                _ => {}
-            }
-        }
-    }
-    if fin {
-        let role = st.uni_role.get(&sid).copied();
-        st.uni_pending.remove(&sid);
-        st.uni_role.remove(&sid);
-        if role == Some(h3::STREAM_CONTROL) || (!st.got_peer_settings && role.is_none()) {
-            st.dead = Some("http3 control stream closed".into());
-        }
-    }
-    drop(st);
-    // Control-stream frames — first must be SETTINGS; GOAWAY marks the
-    // conn draining (`shutdown` callback is log-only).
-    if fin {
-        q.retire_receive(sid);
-    }
-    let mut progressed = true;
-    while progressed {
-        progressed = false;
-        let mut st = sess.st.lock().unwrap();
-        if let Some((typ, _payload)) = h3::pop_frame(&mut st.ctrl_buf) {
-            progressed = true;
-            if !st.got_peer_settings {
-                if typ == h3::FRAME_SETTINGS {
-                    st.got_peer_settings = true;
-                } else {
-                    st.dead = Some("http3 missing settings".into());
+            Ok(n) => {
+                let stop_unknown = feed_uni_data(sess, sid, &scratch[..n]);
+                if send_protocol_error(sess, q) {
+                    return;
                 }
-            } else if typ == 0x7 {
-                st.goaway = true;
+                if stop_unknown {
+                    let _ = q.stream_stop(sid, 0x103);
+                    q.retire_receive(sid);
+                    return;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
+            Err(_) => {
+                end_uni(sess, sid);
+                q.retire_receive(sid);
+                send_protocol_error(sess, q);
+                return;
             }
         }
-        drop(st);
     }
-    // Encoder-stream instructions — feed QPACK, retry stashed blocks.
+}
+
+/// Return true for an unknown stream type, which the native client stops
+/// with 0x103. Retain at most one partial eight-byte stream-type varint.
+fn feed_uni_data(sess: &Arc<Session>, sid: StreamId, mut data: &[u8]) -> bool {
+    let encoder = {
+        let mut st = sess.st.lock().unwrap();
+        if st.dead.is_some() {
+            return false;
+        }
+        let role = if let Some(role) = st.uni_role.get(&sid).copied() {
+            role
+        } else {
+            let pending = st.uni_pending.entry(sid).or_default();
+            if pending.is_empty() {
+                let Some((&first, rest)) = data.split_first() else {
+                    return false;
+                };
+                pending.push(first);
+                data = rest;
+            }
+            let needed = 1usize << (pending[0] >> 6);
+            let take = (needed - pending.len()).min(data.len());
+            pending.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            let Some((role, _)) = h3::get_varint(pending) else {
+                return false;
+            };
+            st.uni_pending.remove(&sid);
+            let bit = match role {
+                0 => 1,
+                2 => 2,
+                3 => 4,
+                1 => {
+                    frame_error(&mut st, 0x103, "unsupported push stream");
+                    return false;
+                }
+                _ => return true,
+            };
+            if st.peer_uni_seen & bit != 0 {
+                frame_error(&mut st, 0x103, "duplicate critical stream");
+                return false;
+            }
+            st.peer_uni_seen |= bit;
+            st.uni_role.insert(sid, role);
+            role
+        };
+        match role {
+            h3::STREAM_CONTROL => {
+                if let Err(error) = st.control.feed(data) {
+                    frame_error(&mut st, error.code, error.reason);
+                }
+                st.got_peer_settings = st.control.settings_complete;
+                st.goaway |= st.control.goaway.is_some();
+                false
+            }
+            h3::STREAM_QPACK_ENC => {
+                // Native read_encoder allows 128 KiB of instructions since
+                // the last completed field section, then returns -402.
+                st.encoder_work = st.encoder_work.saturating_add(data.len());
+                if st.encoder_work > 128 * 1024 {
+                    frame_error(
+                        &mut st,
+                        QPACK_ENCODER_STREAM_ERROR,
+                        "QPACK encoder work limit exceeded",
+                    );
+                    return false;
+                }
+                st.enc_buf.extend_from_slice(data);
+                true
+            }
+            h3::STREAM_QPACK_DEC => {
+                let mut buf = std::mem::take(&mut st.decoder_input);
+                buf.extend_from_slice(data);
+                match h3::qpack::feed_static_decoder(&buf) {
+                    Ok(used) => {
+                        buf.drain(..used);
+                        st.decoder_input = buf;
+                    }
+                    Err(_) => frame_error(&mut st, 0x202, "invalid QPACK decoder instruction"),
+                }
+                false
+            }
+            _ => unreachable!(),
+        }
+    };
+    if encoder {
+        feed_qpack_encoder(sess);
+    }
+    false
+}
+
+fn end_uni(sess: &Arc<Session>, sid: StreamId) {
+    let mut st = sess.st.lock().unwrap();
+    let role = st.uni_role.remove(&sid);
+    let partial = st
+        .uni_pending
+        .remove(&sid)
+        .is_some_and(|buf| !buf.is_empty());
+    if matches!(role, Some(0 | 2 | 3)) {
+        frame_error(&mut st, 0x104, "critical unidirectional stream ended");
+    } else if partial {
+        frame_error(&mut st, 0x101, "truncated unidirectional stream type");
+    }
+}
+
+fn feed_qpack_encoder(sess: &Arc<Session>) {
     let fed = {
         let mut st = sess.st.lock().unwrap();
-        let buf = std::mem::take(&mut st.enc_buf);
+        let mut buf = std::mem::take(&mut st.enc_buf);
         match st.qpdec.feed_encoder(&buf) {
             Ok(consumed) => {
-                if consumed < buf.len() {
-                    st.enc_buf = buf[consumed..].to_vec();
-                }
+                buf.drain(..consumed);
+                st.enc_buf = buf;
                 consumed > 0
             }
             Err(_) => {
-                st.dead = Some("http3 qpack encoder stream error".into());
+                // Malformed encoder instruction — a QPACK conn error in
+                // nghttp3 terms.
+                frame_error(
+                    &mut st,
+                    QPACK_ENCODER_STREAM_ERROR,
+                    "invalid QPACK encoder instruction",
+                );
                 false
             }
         }
     };
     if fed {
         retry_blocked(sess);
+        let mut st = sess.st.lock().unwrap();
+        let received = st.qpdec.insert_count();
+        if st.dead.is_none() && received > st.qp_known_received {
+            let increment = received - st.qp_known_received;
+            if decoder_instruction(&mut st, increment, 6, 0) {
+                st.qp_known_received = received;
+            }
+        }
     }
 }
 
@@ -1838,6 +2259,7 @@ fn setup_h3(sess: &Arc<Session>, q: &mut Quic) -> io::Result<()> {
         .map_err(|e| io::Error::new(e.kind(), format!("http3 decoder stream: {e}")))?;
     let mut st = sess.st.lock().unwrap();
     st.ctrl_sid = Some(ctrl);
+    st.enc_sid = Some(enc);
     st.dec_sid = Some(dec);
     Ok(())
 }
@@ -1875,6 +2297,10 @@ fn h3s_pump(mut q: Quic, kick_rd: std::net::UdpSocket, sess: Arc<Session>) {
             return;
         }
         apply_ops(&sess, &mut q);
+        let resumed: Vec<_> = sess.st.lock().unwrap().resume_reads.drain().collect();
+        for sid in resumed {
+            on_req_readable(&sess, &mut q, sid);
+        }
         maybe_dequeue(&sess);
         flush_send(&sess, &mut q);
         // Decoder-stream bytes (section acks).
@@ -1955,16 +2381,37 @@ fn h3s_pump(mut q: Quic, kick_rd: std::net::UdpSocket, sess: Arc<Session>) {
             on_send_done(&sess, sid);
         }
         while let Some(sid) = q.take_stopped() {
-            on_send_done(&sess, sid);
+            let (critical, id) = {
+                let st = sess.st.lock().unwrap();
+                (
+                    [st.ctrl_sid, st.enc_sid, st.dec_sid].contains(&Some(sid)),
+                    st.sid_member.get(&sid).copied(),
+                )
+            };
+            if critical {
+                frame_error(
+                    &mut sess.st.lock().unwrap(),
+                    0x104,
+                    "peer stopped a critical stream",
+                );
+            } else if let Some(id) = id {
+                close_stream(&sess, &mut q, id, 0x10c);
+            }
         }
         while q.take_writable().is_some() {}
         while let Some(sid) = q.accept_uni() {
             if sid.dir() == quinn_proto::Dir::Uni {
                 on_uni_readable(&sess, &mut q, sid);
             } else {
-                let mut b = [0u8; 8192];
-                let _ = q.stream_read(sid, &mut b);
+                frame_error(
+                    &mut sess.st.lock().unwrap(),
+                    0x103,
+                    "peer bidirectional stream",
+                );
             }
+        }
+        if send_protocol_error(&sess, &mut q) {
+            return;
         }
         {
             let dead = sess.st.lock().unwrap().dead.clone();
@@ -2300,6 +2747,209 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         let mut p = vec![0x0Au8];
         uvarint(&mut p, 3);
         assert_eq!(p, vec![0x0A, 0x03]);
+    }
+
+    fn meta_fixture() -> (Arc<Session>, H3MemberStream, StreamId) {
+        let sess = Arc::new(Session {
+            cfg: Arc::new(Cfg {
+                host: "h".into(),
+                port: 1,
+                dial: srv(1).dial_addr(),
+                sni: "h".into(),
+                insecure: true,
+                pin: None,
+                keepalive: 30,
+                cc: String::new(),
+                grpc: false,
+                padding: false,
+                trust_tunnel: false,
+                auth: None,
+                uot: 0,
+            }),
+            st: Mutex::new(SessionSt::new()),
+            members: Mutex::new(HashMap::new()),
+            kick_wr: Mutex::new(None),
+            closed: AtomicBool::new(false),
+            handshaked: AtomicBool::new(true),
+            tries: AtomicU32::new(0),
+            reuse_times: AtomicU32::new(0),
+            max_reuse: 31,
+            empty_since: Mutex::new(None),
+            write_cv_mu: Mutex::new(()),
+            write_cv: Condvar::new(),
+        });
+        let (wake_rd, wake_wr) = crate::mux_cool::wake_pair().unwrap();
+        let member = Arc::new(Member {
+            sess: sess.clone(),
+            id: 7,
+            st: Mutex::new(MemberSt::default()),
+            cv: Condvar::new(),
+            wake_wr,
+            closed: AtomicBool::new(false),
+            opened: AtomicBool::new(false),
+            nb: AtomicBool::new(true),
+            write_closed: AtomicBool::new(false),
+            facades: AtomicUsize::new(1),
+        });
+        sess.members.lock().unwrap().insert(7, member.clone());
+        let sid = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 0);
+        {
+            let mut st = sess.st.lock().unwrap();
+            st.map.insert(7, sid);
+            st.sid_member.insert(sid, 7);
+            st.req.insert(sid, ReqSt::connect());
+            st.ctxs.insert(
+                7,
+                Ctx {
+                    sid,
+                    pad_tx: 0,
+                    pad_rx: PadRx::default(),
+                    grpc_rx: GrpcRx::default(),
+                },
+            );
+        }
+        (
+            sess,
+            H3MemberStream {
+                core: member,
+                wake_rd,
+            },
+            sid,
+        )
+    }
+
+    fn meta_headers(sess: &Arc<Session>, sid: StreamId, block: &[u8]) {
+        sess.st
+            .lock()
+            .unwrap()
+            .req
+            .get_mut(&sid)
+            .unwrap()
+            .buf
+            .extend_from_slice(&h3::frame(1, block));
+        req_parse(sess, sid);
+    }
+
+    #[test]
+    fn http3_meta_static_sections_do_not_ack() {
+        let (sess, stream, sid) = meta_fixture();
+        meta_headers(&sess, sid, &[0, 0, 0xd9]);
+        let output = sess.st.lock().unwrap().dec_out.clone();
+        assert!(output.is_empty());
+        assert!(stream.core.opened.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn http3_meta_blocked_headers_pause_body_and_resume_after_insert() {
+        let (sess, mut stream, sid) = meta_fixture();
+        let mut wire = h3::frame(1, &[2, 0x80, 0x10]);
+        wire.extend_from_slice(&h3::frame(0, b"PONG"));
+        sess.st.lock().unwrap().req.get_mut(&sid).unwrap().buf = wire;
+        assert!(req_parse(&sess, sid));
+        assert_eq!(
+            stream.read(&mut [0; 4]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let mut insert = vec![0x3f, 0x45, 0x47];
+        insert.extend_from_slice(b":status");
+        insert.extend_from_slice(&[3, b'2', b'0', b'0']);
+        sess.st.lock().unwrap().enc_buf = insert;
+        feed_qpack_encoder(&sess);
+        let mut data = [0; 4];
+        stream.read_exact(&mut data).unwrap();
+        assert_eq!(&data, b"PONG");
+        let output = sess.st.lock().unwrap().dec_out.clone();
+        assert_eq!(output, [0x80]);
+    }
+
+    #[test]
+    fn http3_meta_malformed_headers_do_not_release_body() {
+        let (sess, stream, sid) = meta_fixture();
+        let mut wire = h3::frame(1, &[0xff]);
+        wire.extend_from_slice(&h3::frame(0, b"secret"));
+        sess.st.lock().unwrap().req.get_mut(&sid).unwrap().buf = wire;
+        req_parse(&sess, sid);
+        let code = sess.st.lock().unwrap().protocol_error;
+        let queued = stream.core.st.lock().unwrap().q.len();
+        assert_eq!(code, Some(0x200));
+        assert_eq!(queued, 0);
+    }
+
+    #[test]
+    fn http3_meta_connect_ignores_length_and_preserves_upload_after_response_fin() {
+        let (sess, mut stream, sid) = meta_fixture();
+        let mut wire = h3::frame(
+            1,
+            &h3::qpack::encode_block(&[(":status", "200"), ("content-length", "1")]),
+        );
+        wire.extend_from_slice(&h3::frame(0, b"body"));
+        sess.st.lock().unwrap().req.get_mut(&sid).unwrap().buf = wire;
+        req_parse(&sess, sid);
+        on_response_end(&sess, sid);
+        let mut data = [0; 4];
+        stream.read_exact(&mut data).unwrap();
+        assert_eq!(&data, b"body");
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        stream.write_all(b"upload after response FIN").unwrap();
+        let live = sess.st.lock().unwrap().req.contains_key(&sid);
+        assert!(live);
+        sess.kill_reason("test complete");
+    }
+
+    #[test]
+    fn http3_meta_duplicate_facade_and_write_fin_are_independent() {
+        let (sess, mut stream, _) = meta_fixture();
+        drop(stream.dup().unwrap());
+        assert!(!stream.core.closed.load(Ordering::Acquire));
+        stream.write_all(b"queued").unwrap();
+        stream.shutdown_write().unwrap();
+        stream.shutdown_write().unwrap();
+        assert_eq!(
+            stream.write(b"late").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        let shape = {
+            let st = sess.st.lock().unwrap();
+            (
+                st.ops.len(),
+                matches!(st.ops.front(), Some(Op::Write(7, _))),
+                matches!(st.ops.back(), Some(Op::Finish(7))),
+            )
+        };
+        assert_eq!(shape, (2, true, true));
+        sess.kill_reason("test complete");
+    }
+
+    #[test]
+    fn http3_meta_fin_follows_payload_and_retirement_waits_for_both_directions() {
+        let (sess, stream, sid) = meta_fixture();
+        meta_headers(&sess, sid, &[0, 0, 0xd9]);
+        submit_payload(&sess, 7, b"payload".to_vec());
+        sess.st.lock().unwrap().write_q.push_back(WritePkt {
+            member: 7,
+            sid,
+            payload: Vec::new(),
+            finish: true,
+        });
+        maybe_dequeue(&sess);
+        let shape = {
+            let st = sess.st.lock().unwrap();
+            let queue = &st.send_bufs[&sid];
+            (
+                queue.len(),
+                queue.front().unwrap().fin,
+                queue.back().unwrap().fin,
+                st.ack_q.len(),
+            )
+        };
+        assert_eq!(shape, (2, false, true, 1));
+        on_response_end(&sess, sid);
+        let live = sess.st.lock().unwrap().map.contains_key(&7);
+        assert!(live);
+        on_send_done(&sess, sid);
+        let remaining = sess.st.lock().unwrap().req.len();
+        assert_eq!(remaining, 0);
+        assert!(stream.core.closed.load(Ordering::Acquire));
     }
 
     #[test]
