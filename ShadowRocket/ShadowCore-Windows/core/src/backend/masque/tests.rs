@@ -52,6 +52,178 @@ fn v6_packet(hl: u8) -> Vec<u8> {
     p
 }
 
+struct CapsuleCarrier {
+    wire: std::io::Cursor<Vec<u8>>,
+    read_limit: usize,
+    eof: bool,
+    killed: Arc<AtomicBool>,
+    fail_flush: Arc<AtomicBool>,
+}
+
+impl Read for CapsuleCarrier {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.wire.position() == self.wire.get_ref().len() as u64 && !self.eof {
+            return Err(would_block());
+        }
+        let n = out.len().min(self.read_limit);
+        self.wire.read(&mut out[..n])
+    }
+}
+
+impl Write for CapsuleCarrier {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        if self.fail_flush.load(Ordering::Relaxed) {
+            Err(io::ErrorKind::BrokenPipe.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Stream for CapsuleCarrier {
+    fn dup(&self) -> io::Result<Box<dyn Stream>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    fn kill(&self) -> io::Result<()> {
+        self.killed.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+fn capsule_device(
+    chunks: &[&[u8]],
+    end: bool,
+    read_limit: usize,
+) -> (H2Dev, Arc<AtomicBool>, Arc<AtomicBool>) {
+    let killed = Arc::new(AtomicBool::new(false));
+    let fail_flush = Arc::new(AtomicBool::new(false));
+    let mut wire = h2wire::frame(
+        h2wire::HEADERS,
+        h2wire::FLAG_END_HEADERS,
+        1,
+        &h2wire::hpack::encode(&[(":status", "200")]),
+    );
+    for chunk in chunks {
+        wire.extend_from_slice(&h2wire::frame(h2wire::DATA, 0, 1, chunk));
+    }
+    if end {
+        wire.extend_from_slice(&h2wire::frame(
+            h2wire::DATA,
+            h2wire::FLAG_END_STREAM,
+            1,
+            &[],
+        ));
+    }
+    let carrier = CapsuleCarrier {
+        wire: std::io::Cursor::new(wire),
+        read_limit,
+        eof: end,
+        killed: Arc::clone(&killed),
+        fail_flush: Arc::clone(&fail_flush),
+    };
+    let h2 = h2wire::Session::open_fields(Box::new(carrier), &[(":method", "CONNECT")]).unwrap();
+    h2.set_nonblocking(true).unwrap();
+    (
+        H2Dev {
+            h2,
+            send_pending: false,
+            cap: Default::default(),
+            rxq: Default::default(),
+            pkt: Vec::new(),
+            dead: None,
+        },
+        killed,
+        fail_flush,
+    )
+}
+
+#[test]
+fn masque_h2_capsule_rejects_oversize_before_collecting_body() {
+    for typ in [0, 0x1234] {
+        let mut header = Vec::new();
+        h3::put_varint(&mut header, typ);
+        h3::put_varint(&mut header, (1u64 << 62) - 1);
+        let prefix = capsule_encode(0, &v4_packet(64));
+        let (mut dev, killed, _) = capsule_device(&[&prefix, &header], false, 16384);
+        dev.pump().unwrap();
+        assert!(
+            dev.dead.as_deref().is_some_and(|e| e.contains("capsule")),
+            "oversized capsule stayed live"
+        );
+        assert!(
+            killed.load(Ordering::Relaxed),
+            "fatal capsule left carrier alive"
+        );
+        assert_eq!(
+            dev.rxq.pop_front(),
+            Some(v4_packet(64)),
+            "valid prefix was lost"
+        );
+        assert!(dev.rxq.is_empty());
+        let mut device = Dev::H2(dev);
+        assert!(
+            device.send(&v4_packet(64)).is_err(),
+            "dead device accepted new data"
+        );
+    }
+}
+
+#[test]
+fn masque_h2_capsule_rejects_truncated_header_or_body_on_fin() {
+    let capsule = capsule_encode(0, &v4_packet(64));
+    for partial in [&[0xc0][..], &capsule[..capsule.len() - 1]] {
+        let (mut dev, killed, _) = capsule_device(&[partial], true, 1);
+        dev.pump().unwrap();
+        assert!(
+            dev.dead
+                .as_deref()
+                .is_some_and(|e| e.contains("truncated capsule")),
+            "{:?}",
+            dev.dead
+        );
+        assert!(killed.load(Ordering::Relaxed));
+        assert!(dev.rxq.is_empty());
+    }
+}
+
+#[test]
+fn masque_h2_capsule_preserves_split_and_coalesced_packets() {
+    let packet = v4_packet(64);
+    let mut stream = capsule_encode(0x1234, &[7; 100]);
+    stream.extend_from_slice(&capsule_encode(0, &packet));
+    stream.extend_from_slice(&capsule_encode(0, &v6_packet(64)));
+    for split in 0..=stream.len() {
+        let (mut dev, _, _) = capsule_device(&[&stream[..split], &stream[split..]], false, 16384);
+        dev.pump().unwrap();
+        assert!(dev.dead.is_none(), "split {split}: {:?}", dev.dead);
+        assert_eq!(dev.rxq.pop_front(), Some(packet.clone()));
+        assert_eq!(dev.rxq.pop_front(), Some(v6_packet(64)));
+        assert!(dev.rxq.is_empty());
+    }
+    // Separate valid DATA frames may be coalesced by the TLS read. Their
+    // aggregate size must not be mistaken for one oversized capsule.
+    let mut large = v4_packet(64);
+    large.resize(1400, 0x5a);
+    let frame = capsule_encode(0, &large);
+    let (mut dev, _, _) = capsule_device(&[&frame, &frame], false, 16384);
+    dev.pump().unwrap();
+    assert!(dev.dead.is_none());
+    assert_eq!(dev.rxq.pop_front(), Some(large.clone()));
+    assert_eq!(dev.rxq.pop_front(), Some(large));
+}
+
+#[test]
+fn masque_h2_capsule_flush_failure_is_terminal() {
+    let (mut dev, killed, fail_flush) = capsule_device(&[], false, 16384);
+    fail_flush.store(true, Ordering::Relaxed);
+    dev.pump().unwrap();
+    assert!(dev.dead.is_some(), "fatal flush was ignored");
+    assert!(killed.load(Ordering::Relaxed));
+}
+
 #[test]
 fn capsule_roundtrip() {
     // `masque_capsule_encode` — varint type + varint len + payload.
@@ -65,6 +237,97 @@ fn capsule_roundtrip() {
     let (t, p) = capsule_take(&mut buf).unwrap();
     assert_eq!((t, p.len()), (3, 64));
     assert!(buf.is_empty());
+}
+
+#[test]
+fn masque_h2_capsule_send_ownership_survives_write_and_flush_backpressure() {
+    for allowance in [0, 7, usize::MAX] {
+        let (io, carrier) = crate::io_util::buffered_probe::carrier();
+        let h2 = h2wire::Session::open_fields(io, &[(":method", "CONNECT")]).unwrap();
+        h2.set_nonblocking(true).unwrap();
+        let mut dev = H2Dev {
+            h2,
+            send_pending: false,
+            cap: Default::default(),
+            rxq: Default::default(),
+            pkt: Vec::new(),
+            dead: None,
+        };
+        {
+            let mut state = carrier.lock().unwrap();
+            state.delivered.clear();
+            state.staged.clear();
+            state.allowance = allowance;
+            state.flush_allowed = false;
+        }
+        let first = v4_packet(64);
+        let second = v4_packet(63);
+        assert!(
+            dev.send_ip(&first).is_ok(),
+            "an accepted capsule must not ask Net to retry it"
+        );
+        for _ in 0..64 {
+            assert_eq!(
+                dev.send_ip(&second).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+        assert!(dev.dead.is_none(), "ordinary pressure killed the session");
+        {
+            let mut state = carrier.lock().unwrap();
+            state.allowance = usize::MAX;
+            state.flush_allowed = true;
+        }
+        dev.pump().unwrap();
+        dev.send_ip(&second).unwrap();
+        let wire = carrier.lock().unwrap().wire();
+        let mut input = std::io::Cursor::new(wire.as_slice());
+        for packet in [first, second] {
+            let (typ, _, sid, body) = h2wire::read_frame(&mut input).unwrap();
+            assert_eq!((typ, sid), (h2wire::DATA, 1));
+            assert_eq!(body, capsule_encode(0, &packet));
+        }
+        assert_eq!(
+            input.position(),
+            wire.len() as u64,
+            "extra or duplicated capsule"
+        );
+    }
+}
+
+#[test]
+fn masque_h2_capsule_zero_window_accepts_only_one_pending_packet() {
+    let (mut dev, _, _) = capsule_device(&[], false, 16384);
+    dev.pump().unwrap();
+    dev.h2
+        .feed(&h2wire::frame(h2wire::SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 0]))
+        .unwrap();
+    let packet = v4_packet(64);
+    dev.send_ip(&packet).unwrap();
+    assert!(dev.send_pending);
+    assert!(
+        !dev.h2.wants_write(),
+        "zero window must not request POLLOUT"
+    );
+    for _ in 0..64 {
+        assert_eq!(
+            dev.send_ip(&packet).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+    dev.h2
+        .feed(&h2wire::frame(
+            h2wire::WINDOW_UPDATE,
+            0,
+            1,
+            &65535u32.to_be_bytes(),
+        ))
+        .unwrap();
+    dev.pump().unwrap();
+    assert!(!dev.send_pending);
+    dev.send_ip(&packet).unwrap();
+    assert!(!dev.send_pending);
+    assert!(dev.dead.is_none());
 }
 
 #[test]

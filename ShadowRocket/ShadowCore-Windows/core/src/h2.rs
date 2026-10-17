@@ -227,6 +227,23 @@ impl Session {
         self.closed || self.goaway
     }
 
+    /// A higher-layer tunnel parser found a terminal error. Stop the carrier
+    /// and release undeliverable input/output; callers retain their own valid
+    /// packet prefix. This does not implement a normal stream half-close.
+    pub(crate) fn abort(&mut self) {
+        self.closed = true;
+        self.end_requested = true;
+        self.end_sent = false;
+        self.data = VecDeque::new();
+        self.pending = VecDeque::new();
+        self.pending_off = 0;
+        self.out = Vec::new();
+        self.out_off = 0;
+        self.frag = Vec::new();
+        self.inbound = receive::Decoder::default();
+        let _ = self.io.kill();
+    }
+
     /// Queue payload bytes for DATA frames; `end` sets END_STREAM on the
     /// last byte going out. What fits the send windows serializes now; the
     /// rest waits for WINDOW_UPDATE.

@@ -64,6 +64,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant as StdInstant};
 
+mod capsule;
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// The lwIP connect deadline — `connectToAddress:server:withTimeout:` clamps
 /// `supportsL3` dials to `a5 = 5.0` (0x10008339c) before the lwip socket arms
@@ -211,6 +213,7 @@ fn route_advertisement_capsule() -> Vec<u8> {
 
 /// Pop one complete `[varint type][varint len][payload]` capsule off `buf`,
 /// keeping the residue — `sub_100448A1C`'s exact consume rule.
+#[cfg(test)]
 fn capsule_take(buf: &mut Vec<u8>) -> Option<(u64, Vec<u8>)> {
     let (typ, n1) = h3::get_varint(buf)?;
     let (len, n2) = h3::get_varint(&buf[n1..])?;
@@ -1047,8 +1050,10 @@ impl H3Dev {
 
 struct H2Dev {
     h2: h2wire::Session,
-    /// Inbound capsule residue (`session+544` buffer).
-    cap: Vec<u8>,
+    /// One accepted capsule until the H2/carrier output is flushed.
+    send_pending: bool,
+    /// Incremental capsule state, bounded by the native wire MTU + 16.
+    cap: capsule::Decoder,
     rxq: super::datagram_queue::DatagramQueue,
     pkt: Vec<u8>,
     dead: Option<String>,
@@ -1083,7 +1088,8 @@ impl H2Dev {
         h2.set_nonblocking(true)?;
         let mut d = H2Dev {
             h2,
-            cap: Vec::new(),
+            send_pending: false,
+            cap: capsule::Decoder::default(),
             rxq: super::datagram_queue::DatagramQueue::new(),
             pkt: Vec::new(),
             dead: None,
@@ -1111,39 +1117,95 @@ impl H2Dev {
         if self.dead.is_some() {
             return Ok(());
         }
-        self.h2.flush().ok();
+        if self.flush_output().is_err() {
+            return Ok(());
+        }
         let mut buf = [0u8; 16384];
         loop {
             match self.h2.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => {
+                    let reason = self
+                        .cap
+                        .finish()
+                        .err()
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "masque h2: stream closed".into());
+                    self.fail(reason);
+                    break;
+                }
                 Ok(n) => {
-                    self.cap.extend_from_slice(&buf[..n]);
-                    while let Some((typ, payload)) = capsule_take(&mut self.cap) {
-                        if typ == 0 && valid_ip_packet(&payload) {
-                            self.rxq.push_back(payload);
-                        }
+                    if let Err(error) = self.cap.feed(&buf[..n], &mut self.rxq) {
+                        self.fail(error.to_string());
+                        break;
                     }
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    self.dead = Some(format!("masque h2: {e}"));
+                    self.fail(format!("masque h2: {e}"));
                     break;
                 }
             }
         }
-        if self.h2.closed() {
-            self.dead = Some("masque h2: stream closed".into());
-        }
         Ok(())
+    }
+
+    fn fail(&mut self, reason: String) {
+        if self.dead.is_none() {
+            self.dead = Some(reason);
+            self.send_pending = false;
+            self.cap = capsule::Decoder::default();
+            self.h2.abort();
+        }
+    }
+
+    fn flush_output(&mut self) -> io::Result<bool> {
+        match self.h2.flush() {
+            Ok(()) => {
+                let complete = !self.h2.wants_write();
+                if complete {
+                    self.send_pending = false;
+                }
+                Ok(complete)
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => {
+                let reason = format!("masque h2: {e}");
+                self.fail(reason.clone());
+                Err(dead_err(reason))
+            }
+        }
     }
 
     /// `masque_h2_send_ip` — capsule type 0 as DATA payload.
     fn send_ip(&mut self, pkt: &[u8]) -> io::Result<()> {
-        self.h2.queue_data(&capsule_encode(0, pkt), false);
-        match self.h2.flush() {
-            Ok(()) => Ok(()),
-            Err(e) => Err(dead_err(format!("masque h2: {e}"))),
+        if let Some(reason) = &self.dead {
+            return Err(dead_err(reason.clone()));
         }
+        if self.send_pending && !self.flush_output()? {
+            // Nothing from this new packet was accepted. Net may retain it.
+            return Err(would_block());
+        }
+        if pkt.len() > capsule::MAX_ENCODED {
+            return Err(invalid("masque h2: packet exceeds capsule buffer"));
+        }
+        let capsule = capsule_encode(0, pkt);
+        if capsule.len() > capsule::MAX_ENCODED {
+            return Err(invalid("masque h2: packet exceeds capsule buffer"));
+        }
+        self.h2.queue_data(&capsule, false);
+        self.send_pending = true;
+        // We own this capsule now. Reporting WouldBlock after acceptance
+        // would make Net stage and submit the same packet a second time.
+        self.flush_output()?;
+        Ok(())
     }
 }
 
@@ -1209,6 +1271,9 @@ impl TunDevice for Dev {
     }
 
     fn send(&mut self, pkt: &[u8]) -> io::Result<()> {
+        if let Some(reason) = self.dead() {
+            return Err(dead_err(reason));
+        }
         match self {
             Dev::H3(d) => d.send_ip(pkt),
             Dev::H2(d) => d.send_ip(pkt),

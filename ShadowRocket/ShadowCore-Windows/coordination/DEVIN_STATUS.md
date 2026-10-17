@@ -2,6 +2,15 @@
 
 ## PT-AUDIT-20261012 — focused Windows checks ready; whole-goal parity unverified
 
+### MASQUE H2 capsule bounds, send ownership and fatal teardown — a7a0b33c
+
+- Current report `docs/MASQUE_H2_CAPSULE_2026-10-17.md`. Native raw/objdump evidence confirms a 1400+16-byte receive buffer and one pending send capsule. Live IDA port13337 was unavailable; the original binary/shared evidence remained read-only.
+- Replaced whole-capsule accumulation with bounded incremental parsing. Unknown bodies within the bound allocate nothing; complete packets avoid staging copies; partial Vec ownership moves to the consumer. Oversized declared lengths fail before allocation, and truncated EOF/fatal IO errors stop the carrier while preserving valid prior packets. Error timing is documented rather than claimed native-identical.
+- Accepted send capsules remain owned until H2/carrier flush completes. A subsequent packet gets WouldBlock before acceptance; Net therefore cannot retry an already accepted capsule. Zero-window, short-write and flush-stall recovery preserve exact output once. No new mutex/thread.
+- Source `a7a0b33c9f1d084874e3f692091dd098f2b572fbc5a191fb472697bd65d1f345`, test SHA `eb4314f5a363ee6856f269c5353266b488f50c5b73486bb871ef995165bf4da9`. Final 9 focused tests are included in 79 related passes / 0 failures / 12 ignored; 7 explicitly run independent H2/H3 checks pass. Performance tests excluded. Earlier red results (1/3 and 7/1) and a missing H2 fixture environment variable failure are retained.
+
+- Release `masque-h2-capsule-v1`: build/import exit 0, 12,222,976 bytes, SHA `19b83c075971769796d7b7ded6c37af8d58f6dec0f3010f58ad04f4bc2c83d1f`, no libunwind DLL; source stable, all owned jobs terminal. `masque-h2-capsule-v1-assessment.json` binds evidence and preserves failures. Runtime tests are debug, not a release sweep. No performance tests ran.
+
 ### User accepts code-based resource assessment; datagram queue bounds — 0471f0e7
 
 - User confirmed no original-runtime device and explicitly removed performance testing/comparison as an acceptance requirement. Do not ask again, wait on that hardware, or resume benchmark sweeps. Continue source/native-evidence review and necessary correctness checks.
@@ -966,9 +975,9 @@ Mac rows; flagged for re-run on the Mac harness.
 status: READY_FOR_REVIEW
 iteration: PT-AUDIT-20261012
 feedback_seen: R085
-candidate_head: 36160e3e0f8493e71ad1fe2e551d03947028075a
-candidate_fingerprint: 0471f0e763a31af5b74c3ac9eca3ad0cff50a2b25da2bb3567b51c86e0d339c2
-updated_at: 2026-10-16
+candidate_head: 63ec4db15e2500dbc567a4fda8d024816fcc8188
+candidate_fingerprint: a7a0b33c9f1d084874e3f692091dd098f2b572fbc5a191fb472697bd65d1f345
+updated_at: 2026-10-17
 
 
 ## R084 — 退役根 Go 原型 + 测试栈退避修复(release 全绿 @ b4e58611,threads=10)
