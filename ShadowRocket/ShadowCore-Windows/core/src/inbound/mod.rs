@@ -2086,21 +2086,22 @@ fn handle(
         // handshake thread returning after a successful pool submission.
         let _done = _done;
         if let Err(e) = result {
-            // `tcpSocketDidDisconnect:withError:`/`didReadData:` — an
-            // errored relay feeds the `fallback` consult, except a flow
-            // whose socket picked the mux transport (`type==2`): mux owns
-            // its retry so the binary calls `success` there instead.
-            if let (Some(c), Some((srv, group))) = (&consult, &feedback) {
-                if srv.socket_kind(false) == crate::backend::SocketKind::Mux {
-                    c.rules.policy_success(srv);
-                } else if let crate::rules::FeedbackOutcome::Rotated { group, item } =
-                    c.rules.policy_fallback(Some(srv), group.as_deref())
-                {
-                    eprintln!("[shadowcore] policy feedback: group {group} rotates to {item}");
+            // Native closeRemoteSocket first requires membership in the
+            // remote chain. A local client cancellation is not a node fault.
+            // No-error remote closes are normalized by their protocol owner;
+            // genuine remote failures retain policy_fallback's mux handling.
+            if crate::io_util::relay_error_is_remote(&e) {
+                if let (Some(c), Some((srv, group))) = (&consult, &feedback) {
+                    if let crate::rules::FeedbackOutcome::Rotated { group, item } =
+                        c.rules.policy_fallback(Some(srv), group.as_deref())
+                    {
+                        eprintln!("[shadowcore] policy feedback: group {group} rotates to {item}");
+                    }
                 }
             }
+            let (endpoint, operation) = crate::io_util::relay_error_location(&e);
             eprintln!(
-                "[shadowcore] {} cannot relay {}: {e}",
+                "[shadowcore] {} cannot relay {}: {e} [{endpoint} {operation}]",
                 backend.name(),
                 req.target
             );

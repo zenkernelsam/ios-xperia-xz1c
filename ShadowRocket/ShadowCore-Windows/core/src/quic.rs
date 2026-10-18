@@ -13,7 +13,7 @@
 //! parameters: 128KiB stream windows, 100 concurrent streams each way, idle
 //! timeout 2x keepalive, datagram support on).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
@@ -280,8 +280,9 @@ pub struct Quic {
     /// (`0x100..0x200`) — the binary's `sslError` arm that names the kill
     /// `cert verify error => %s` instead of `ngtcp2_conn_read_pkt => %s`.
     lost_crypto: bool,
-    /// Peer FIN/reset fully consumed — reads report clean EOF forever.
-    closed_recv: HashSet<StreamId>,
+    /// Receive termination already reported. True denotes a consumed clean
+    /// FIN; false denotes RESET. Both remain terminal for subsequent reads.
+    closed_recv: HashMap<StreamId, bool>,
     /// Remote-opened uni streams accepted but not yet claimed.
     uni: VecDeque<StreamId>,
     /// `StreamEvent::Readable` backlog — consumers drain with `take_readable`.
@@ -432,7 +433,7 @@ impl Quic {
             connected: false,
             lost: None,
             lost_crypto: false,
-            closed_recv: HashSet::new(),
+            closed_recv: HashMap::new(),
             uni: VecDeque::new(),
             readable: HashSet::new(),
             writable: HashSet::new(),
@@ -790,7 +791,7 @@ impl Quic {
 
     /// `closed_recv` — the peer's FIN on `id` was fully consumed.
     pub fn stream_closed(&self, id: StreamId) -> bool {
-        self.closed_recv.contains(&id)
+        self.closed_recv.contains_key(&id)
     }
 
     /// The application has retired this receive-side owner. Keep EOF while
@@ -964,8 +965,32 @@ impl Quic {
 
     /// FIN the send side (`sendFinWithData` / flags=FIN on the last write).
     pub fn stream_finish(&mut self, id: StreamId) -> io::Result<()> {
+        if self.closed_recv.get(&id) == Some(&false) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "quic receive side was reset",
+            ));
+        }
         match self.conn.send_stream(id).finish() {
             Ok(()) | Err(qp::FinishError::ClosedStream) => {}
+            Err(qp::FinishError::Stopped(code))
+                if code.into_inner() == 0 && self.closed_recv.get(&id) == Some(&true) =>
+            {
+                // The peer completed its response and no longer needs request
+                // bytes. Acknowledge its stop and release send buffers; this
+                // is an idempotent close, not a successful in-flight write.
+                let _ = self.conn.send_stream(id).reset(code);
+            }
+            Err(qp::FinishError::Stopped(code)) if code.into_inner() == 0 => {
+                // Send-side completion does not imply receive completion.
+                // Surface a typed stop so a relay can finish writing while
+                // continuing to consume the response or a later RESET.
+                let _ = self.conn.send_stream(id).reset(code);
+                self.flush_tx();
+                return Err(crate::io_util::peer_closed_write(
+                    "quic peer finished reading (code 0)".into(),
+                ));
+            }
             Err(e) => {
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
@@ -981,11 +1006,11 @@ impl Quic {
     /// Protocol readers paused on application quota or QPACK must still be
     /// able to abandon a reset stream and release their retained state.
     pub fn stream_received_reset(&mut self, id: StreamId) -> Option<u64> {
-        if self.closed_recv.contains(&id) {
+        if self.closed_recv.contains_key(&id) {
             return None;
         }
         let code = self.conn.recv_stream(id).received_reset().ok().flatten()?;
-        self.closed_recv.insert(id);
+        self.closed_recv.insert(id, false);
         self.flush_tx();
         Some(code.into_inner())
     }
@@ -998,13 +1023,13 @@ impl Quic {
         if out.is_empty() {
             return Ok(0);
         }
-        if self.closed_recv.contains(&id) {
+        if self.closed_recv.contains_key(&id) {
             return Ok(0);
         }
         let mut stream = self.conn.recv_stream(id);
         let mut chunks = match stream.read(true) {
             Ok(c) => c,
-            Err(qp::ReadableError::ClosedStream) if self.closed_recv.contains(&id) => {
+            Err(qp::ReadableError::ClosedStream) if self.closed_recv.contains_key(&id) => {
                 return Ok(0);
             }
             Err(e) => {
@@ -1037,7 +1062,7 @@ impl Quic {
                 Err(qp::ReadError::Blocked) => break,
                 Err(qp::ReadError::Reset(code)) => {
                     let _ = chunks.finalize();
-                    self.closed_recv.insert(id);
+                    self.closed_recv.insert(id, false);
                     return Err(io::Error::new(
                         io::ErrorKind::ConnectionReset,
                         format!("quic stream reset: {code}"),
@@ -1056,7 +1081,7 @@ impl Quic {
         // if this same read also returned payload. Remember that terminal
         // state before returning the bytes, so the next read remains EOF.
         if finished {
-            self.closed_recv.insert(id);
+            self.closed_recv.insert(id, true);
         }
         if got > 0 {
             Ok(got)
@@ -1543,6 +1568,16 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
     }
 
     fn echo_server_opts(sock: UdpSocket, early: bool, expected_conns: usize, retry: bool) {
+        echo_server_policy(sock, early, expected_conns, retry, None);
+    }
+
+    fn echo_server_policy(
+        sock: UdpSocket,
+        early: bool,
+        expected_conns: usize,
+        retry: bool,
+        stop_after_reply: Option<(u32, bool)>,
+    ) {
         let mut tls = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(
@@ -1680,6 +1715,15 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
                     if !scratch.is_empty() {
                         let _ = c.send_stream(id).write(&scratch);
                         scratch.clear();
+                        if let Some((code, reset_reply)) = stop_after_reply {
+                            if reset_reply {
+                                let _ = c.send_stream(id).reset(VarInt::from_u32(0));
+                            } else {
+                                let _ = c.send_stream(id).finish();
+                            }
+                            let _ = c.recv_stream(id).stop(VarInt::from_u32(code));
+                            continue;
+                        }
                     }
                     if fin {
                         let _ = c.send_stream(id).finish();
@@ -1786,6 +1830,75 @@ tjgedgdFgn1xDZ9GOG2xBNw2ClpVQm7bSA==
         assert_eq!(&received[..12], b"last-payload");
         assert_eq!(eof.unwrap(), 0);
         assert_eq!(repeated.unwrap(), 0);
+    }
+
+    #[test]
+    fn quic_finish_distinguishes_clean_peer_stop_from_early_or_error_stop() {
+        for (code, reset_reply) in [(7, false), (0, true), (0, false)] {
+            let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let remote = peer.local_addr().unwrap();
+            let worker = std::thread::spawn(move || {
+                echo_server_policy(peer, false, 1, false, Some((code, reset_reply)))
+            });
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(CertificateDer::from(pem_der(CA_PEM))).unwrap();
+            let mut tls = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            tls.alpn_protocols = vec![b"hq-29".to_vec()];
+            let mut q =
+                Quic::new(remote, "quic.test", Arc::new(tls), transport_config(5, "")).unwrap();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                q.wait_connected(crate::testscale::dur_secs(5)).unwrap();
+                let id = q.open_bidi().unwrap();
+                assert_eq!(q.stream_write(id, b"reply").unwrap(), 5);
+                let deadline = Instant::now() + crate::testscale::dur_secs(5);
+                while !q.stopped.contains(&id) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "peer STOP_SENDING did not arrive"
+                    );
+                    q.poll_wait(Duration::from_millis(10)).unwrap();
+                }
+                // No receive completion has been consumed yet: even code0
+                // must not turn this early stop into a successful finish.
+                assert!(q.stream_finish(id).is_err());
+                let mut got = Vec::new();
+                loop {
+                    let mut bytes = [0; 64];
+                    match q.stream_read(id, &mut bytes) {
+                        Ok(0) => {
+                            assert!(!reset_reply);
+                            break;
+                        }
+                        Ok(n) => got.extend_from_slice(&bytes[..n]),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline);
+                            q.poll_wait(Duration::from_millis(10)).unwrap();
+                        }
+                        Err(e) => {
+                            assert!(reset_reply);
+                            assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
+                            break;
+                        }
+                    }
+                }
+                if !reset_reply {
+                    assert_eq!(got, b"reply");
+                }
+                let finish = q.stream_finish(id);
+                if code == 0 && !reset_reply {
+                    finish.expect("clean peer completion must be idempotent");
+                } else {
+                    assert!(finish.is_err(), "reset or nonzero stop was hidden");
+                }
+            }));
+            q.close_application(0, "finish classification test complete");
+            worker.join().unwrap();
+            if let Err(error) = result {
+                std::panic::resume_unwind(error);
+            }
+        }
     }
 
     fn datagram_receive_budget_case(payload_size: usize, rounds: usize) {

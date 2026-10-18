@@ -2,6 +2,13 @@
 
 ## PT-AUDIT-20261012 — focused Windows audit in progress; whole-goal parity unverified
 
+### Relay close outcomes — e9b5ef79; H2 half-close remains next
+
+- Remote-chain membership was re-derived from native closeRemoteSocket at0x10011e92c. Relay errors now retain endpoint/operation, so local cancellation cannot trigger node fallback. Normal QUIC STOP_SENDING(0) ends only writing; the response/FIN is still consumed and RESET/nonzero failures remain errors.
+- Current source `e9b5ef79ed237362070ea5dc3c85a9a88719683ae925b33ebd49419f9cb38c20`; test SHA `691ba4fac381d02f8bd11cc10828d2fee84733c55cd770a326af49cfb0a2bf48`; debug `relay-windows-v3` SHA `ce993f8eda69c40bc3dc8975ecbd14f4170070c5c6977419d833ec814c09ddb5`. QUIC22 + IO22 + pool10 + inbound86 =140 current targeted passes. Actual QUIC close red and fixed tests retained.
+- Current debug frontend correctness runs pass22/22 configs; normal QUIC close misreports are gone. Remote Winsock aborts and H2 canceled-write diagnostics remain visible. No performance metrics were collected; all jobs terminal.
+- NEXT H2 receive_data END_STREAM currently closes the entire context and cancels sends. Separate remote EOF from full close using native callback/spec evidence, retain real resets, then complete release validation. Prior full2056 result remains bound to c1557ac3. Report `docs/WINDOWS_SHARED_RELAY_2026-10-18.md`.
+
 ### Windows shared relay WIP — c1557ac3; close classification still open
 
 - Current work: `docs/WINDOWS_SHARED_RELAY_2026-10-18.md`. Four fixed workers, one scratch per worker, 512 queued+active limit, callback-owned completion/feedback, portable wake and shutdown/join. Nonblocking support is explicit; rejected setup returns both stream owners for legacy fallback. Handshake/pipelined HTTP paths are not yet a unified event loop.

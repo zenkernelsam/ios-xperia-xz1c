@@ -766,6 +766,64 @@ pub fn pipe(
 /// The residue is what makes waiting-for-writability meaningful: without it the
 /// loop would have to ask for `POLLOUT` unconditionally, and a socket that is
 /// almost always writable would spin.
+#[derive(Debug)]
+struct RelayFailure {
+    error: io::Error,
+    remote: bool,
+    operation: &'static str,
+}
+
+/// A no-error peer stop closes only our send direction. A relay must still
+/// read the peer's response/FIN, and must preserve any later read failure.
+#[derive(Debug)]
+struct PeerClosedWrite(String);
+impl std::fmt::Display for PeerClosedWrite {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.0)
+    }
+}
+impl std::error::Error for PeerClosedWrite {}
+pub(crate) fn peer_closed_write(reason: String) -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, PeerClosedWrite(reason))
+}
+fn is_peer_closed_write(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<PeerClosedWrite>())
+}
+
+impl std::fmt::Display for RelayFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(out)
+    }
+}
+impl std::error::Error for RelayFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+fn relay_failure(error: io::Error, remote: bool, operation: &'static str) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        RelayFailure {
+            error,
+            remote,
+            operation,
+        },
+    )
+}
+pub(crate) fn relay_error_location(error: &io::Error) -> (&'static str, &'static str) {
+    error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<RelayFailure>())
+        .map(|e| (if e.remote { "remote" } else { "local" }, e.operation))
+        .unwrap_or(("driver", "setup/control"))
+}
+pub(crate) fn relay_error_is_remote(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<RelayFailure>())
+        .is_some_and(|e| e.remote)
+}
+
 struct Half {
     pending: Vec<u8>,
     off: usize,
@@ -773,7 +831,7 @@ struct Half {
     eof: bool,
     /// The sink was already told about that end (FIN or close_notify).
     ended: bool,
-    error: Option<io::Error>,
+    error: Option<(io::Error, &'static str)>,
 }
 
 impl Half {
@@ -818,7 +876,7 @@ fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => {
-                h.error = Some(error);
+                h.error = Some((error, "read"));
                 return true;
             }
         }
@@ -849,7 +907,7 @@ fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]
         }
     }
     if let Some(error) = failed {
-        h.error = Some(error);
+        h.error = Some((error, "write"));
         return true;
     } else if fresh > 0 {
         h.pending.extend_from_slice(&buf[off..fresh]);
@@ -880,7 +938,7 @@ fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]
                 error.kind(),
                 io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
             ) {
-                h.error = Some(error);
+                h.error = Some((error, "flush"));
                 return true;
             }
         }
@@ -892,8 +950,12 @@ fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]
             Err(ref e)
                 if e.kind() == io::ErrorKind::WouldBlock
                     || e.kind() == io::ErrorKind::Interrupted => {}
+            Err(ref e) if is_peer_closed_write(e) => {
+                h.ended = true;
+                moved = true;
+            }
             Err(error) => {
-                h.error = Some(error);
+                h.error = Some((error, "shutdown"));
                 return true;
             }
         }
@@ -985,24 +1047,24 @@ impl Relay {
             return false;
         }
         let fwd = step(&mut *self.a, &mut *self.b, &mut self.fwd, scratch);
-        if let Some(error) = self.fwd.error.take() {
-            self.abort(error);
+        if let Some((error, operation)) = self.fwd.error.take() {
+            self.abort(relay_failure(error, operation != "read", operation));
             return true;
         }
         let back = step(&mut *self.b, &mut *self.a, &mut self.back, scratch);
-        if let Some(error) = self.back.error.take() {
-            self.abort(error);
+        if let Some((error, operation)) = self.back.error.take() {
+            self.abort(relay_failure(error, operation == "read", operation));
             return true;
         }
         // A session may hold output the socket would not take; give it another
         // chance, and wait for writability only if it still holds some.
-        for result in [self.a.flush(), self.b.flush()] {
+        for (remote, result) in [(false, self.a.flush()), (true, self.b.flush())] {
             if let Err(error) = result {
                 if !matches!(
                     error.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                 ) {
-                    self.abort(error);
+                    self.abort(relay_failure(error, remote, "flush"));
                     return true;
                 }
             }
@@ -1070,8 +1132,10 @@ impl Relay {
     /// finishes waiting for write capacity.
     pub fn poll_set(&mut self, out: &mut Vec<PollFd>) -> io::Result<bool> {
         let start = out.len();
-        interest(&self.fwd, &self.back, &*self.a, out)?;
-        interest(&self.back, &self.fwd, &*self.b, out)?;
+        interest(&self.fwd, &self.back, &*self.a, out)
+            .map_err(|e| relay_failure(e, false, "poll"))?;
+        interest(&self.back, &self.fwd, &*self.b, out)
+            .map_err(|e| relay_failure(e, true, "poll"))?;
         Ok(out.len() != start)
     }
 }
@@ -1282,21 +1346,22 @@ mod tests {
                 Ok(())
             }
         }
-        for flush in [false, true] {
+        for (flush, remote) in [(false, false), (true, false), (false, true), (true, true)] {
             let killed = Arc::new(AtomicUsize::new(0));
             let a = End {
-                fail_read: !flush,
-                fail_flush: flush,
+                fail_read: !flush && !remote,
+                fail_flush: flush && !remote,
                 killed: killed.clone(),
             };
             let b = End {
-                fail_read: false,
-                fail_flush: false,
+                fail_read: !flush && remote,
+                fail_flush: flush && remote,
                 killed: killed.clone(),
             };
-            let result = poll_pipe(Box::new(a), Box::new(b));
+            let error = poll_pipe(Box::new(a), Box::new(b)).unwrap_err();
+            assert_eq!(relay_error_is_remote(&error), remote);
             assert_eq!(
-                result.unwrap_err().kind(),
+                error.kind(),
                 if flush {
                     io::ErrorKind::BrokenPipe
                 } else {
@@ -1314,6 +1379,76 @@ mod tests {
             "relay embeds {} bytes",
             std::mem::size_of::<Relay>()
         );
+    }
+
+    #[test]
+    fn relay_completion_peer_stop_keeps_read_side_and_its_errors() {
+        use std::sync::{Arc, Mutex};
+        struct Endpoint {
+            response: std::io::Cursor<Vec<u8>>,
+            stop: bool,
+            reset: bool,
+            received: Arc<Mutex<Vec<u8>>>,
+        }
+        impl Read for Endpoint {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.reset {
+                    return Err(io::ErrorKind::ConnectionReset.into());
+                }
+                self.response.read(out)
+            }
+        }
+        impl Write for Endpoint {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.received.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Stream for Endpoint {
+            fn dup(&self) -> io::Result<Box<dyn Stream>> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+            fn set_nonblocking(&self, _: bool) -> io::Result<()> {
+                Ok(())
+            }
+            fn poll_socket(&self) -> Option<Socket> {
+                Some(1 as Socket)
+            }
+            fn shutdown_write(&self) -> io::Result<()> {
+                if self.stop {
+                    Err(peer_closed_write("peer finished reading".into()))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        for reset in [false, true] {
+            let received = Arc::new(Mutex::new(Vec::new()));
+            let client = Endpoint {
+                response: std::io::Cursor::new(Vec::new()),
+                stop: false,
+                reset: false,
+                received: received.clone(),
+            };
+            let server = Endpoint {
+                response: std::io::Cursor::new(b"complete response".to_vec()),
+                stop: true,
+                reset,
+                received: Arc::new(Mutex::new(Vec::new())),
+            };
+            let result = poll_pipe(Box::new(client), Box::new(server));
+            if reset {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+                assert!(relay_error_is_remote(&error));
+            } else {
+                result.unwrap();
+                assert_eq!(*received.lock().unwrap(), b"complete response");
+            }
+        }
     }
 
     #[test]
