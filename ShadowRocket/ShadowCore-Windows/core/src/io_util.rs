@@ -15,12 +15,9 @@ mod windows_recv;
 
 const CHUNK: usize = 4096;
 
-/// The poll relay's per-connection scratch buffer, sized to `pump`'s 32 KiB so
-/// both shapes move the same chunks: the poll loop pays a `poll` and a
-/// would-block read per pass, so the fewer passes a chunk takes the better,
-/// while the buffer stays small enough that thousands of connections can each
-/// hold one.
-const RELAY_BUF: usize = 32 * 1024;
+/// Reusable scratch owned by a shared worker or a dedicated poll loop. Relay
+/// state contains no inline payload buffer; both drivers move 32 KiB chunks.
+pub(crate) const RELAY_BUF: usize = 32 * 1024;
 
 /// A bidirectional byte stream a backend returns. `dup` lets the copy loop
 /// split it into two directions without unsafe.
@@ -34,12 +31,15 @@ pub trait Stream: Read + Write + Send {
         Ok(())
     }
 
-    /// Switch between blocking and pollable operation, so a single thread can
-    /// service many flows. Streams that cannot report an error and the caller
-    /// falls back to blocking (the in-memory devices used by tests).
+    /// Explicitly opt into nonblocking operation before sharing a worker.
+    /// Unknown implementations refuse it so callers can retain their owners
+    /// and fall back to a blocking relay when supported.
     fn set_nonblocking(&self, on: bool) -> io::Result<()> {
-        let _ = on;
-        Ok(())
+        if on {
+            Err(io::ErrorKind::Unsupported.into())
+        } else {
+            Ok(())
+        }
     }
 
     /// Whether one thread per direction may use this stream.
@@ -773,6 +773,7 @@ struct Half {
     eof: bool,
     /// The sink was already told about that end (FIN or close_notify).
     ended: bool,
+    error: Option<io::Error>,
 }
 
 impl Half {
@@ -782,6 +783,7 @@ impl Half {
             off: 0,
             eof: false,
             ended: false,
+            error: None,
         }
     }
 
@@ -815,9 +817,10 @@ fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]
             }
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
-            // A broken source is an end of direction, not something to retry
-            // forever; the sink still needs its half-close.
-            Err(_) => h.eof = true,
+            Err(error) => {
+                h.error = Some(error);
+                return true;
+            }
         }
     }
 
@@ -827,7 +830,7 @@ fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]
         &h.pending[..]
     };
     let mut off = if fresh > 0 { 0 } else { h.off };
-    let mut failed = false;
+    let mut failed = None;
     while off < data.len() {
         match dst.write(&data[off..]) {
             // Legacy wrappers can report zero acceptance under backpressure.
@@ -839,16 +842,15 @@ fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]
             }
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => {
-                failed = true;
+            Err(error) => {
+                failed = Some(error);
                 break;
             }
         }
     }
-    if failed {
-        h.pending.clear();
-        h.off = 0;
-        h.eof = true;
+    if let Some(error) = failed {
+        h.error = Some(error);
+        return true;
     } else if fresh > 0 {
         h.pending.extend_from_slice(&buf[off..fresh]);
         h.off = 0;
@@ -873,7 +875,15 @@ fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]
     // close_notify) reports WouldBlock and the step is retried after the
     // queue drains - marking the direction ended early would cut it off.
     if h.eof && !h.ended && h.leftover() == 0 {
-        let _ = dst.flush();
+        if let Err(error) = dst.flush() {
+            if !matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) {
+                h.error = Some(error);
+                return true;
+            }
+        }
         match dst.shutdown_write() {
             Ok(()) => {
                 h.ended = true;
@@ -882,9 +892,10 @@ fn step(src: &mut dyn Stream, dst: &mut dyn Stream, h: &mut Half, buf: &mut [u8]
             Err(ref e)
                 if e.kind() == io::ErrorKind::WouldBlock
                     || e.kind() == io::ErrorKind::Interrupted => {}
-            // A sink that cannot take the end at all is already broken:
-            // stop retrying rather than spin, the connection is done.
-            Err(_) => h.ended = true,
+            Err(error) => {
+                h.error = Some(error);
+                return true;
+            }
         }
     }
     moved
@@ -916,7 +927,7 @@ pub struct Relay {
     fwd: Half,
     /// b -> a.
     back: Half,
-    buf: [u8; RELAY_BUF],
+    error: Option<io::Error>,
 }
 
 impl Relay {
@@ -927,13 +938,27 @@ impl Relay {
     /// behaves predictably. A stream with no descriptor is refused here rather
     /// than half-driven.
     pub fn new(a: Box<dyn Stream>, b: Box<dyn Stream>) -> io::Result<Relay> {
-        let unsupported = || io::Error::from(io::ErrorKind::Unsupported);
-        let fd_a = a.poll_socket().ok_or_else(unsupported)?;
-        let fd_b = b.poll_socket().ok_or_else(unsupported)?;
-        a.set_nonblocking(true)?;
+        Self::prepare(a, b).map_err(|(_, _, error)| error)
+    }
+
+    /// Failed setup returns both owners so the caller can use the blocking
+    /// relay when that is supported. Descriptor availability alone does not
+    /// promise that read/write operations are nonblocking.
+    pub(crate) fn prepare(
+        a: Box<dyn Stream>,
+        b: Box<dyn Stream>,
+    ) -> Result<Relay, (Box<dyn Stream>, Box<dyn Stream>, io::Error)> {
+        let (Some(fd_a), Some(fd_b)) = (a.poll_socket(), b.poll_socket()) else {
+            return Err((a, b, io::ErrorKind::Unsupported.into()));
+        };
+        if let Err(error) = a.set_nonblocking(true) {
+            let _ = a.set_nonblocking(false);
+            return Err((a, b, error));
+        }
         if let Err(e) = b.set_nonblocking(true) {
             let _ = a.set_nonblocking(false);
-            return Err(e);
+            let _ = b.set_nonblocking(false);
+            return Err((a, b, e));
         }
         Ok(Relay {
             a,
@@ -942,7 +967,7 @@ impl Relay {
             fd_b,
             fwd: Half::new(),
             back: Half::new(),
-            buf: [0u8; RELAY_BUF],
+            error: None,
         })
     }
 
@@ -950,19 +975,67 @@ impl Relay {
     /// flush what it holds. Returns whether anything changed - bytes moved, or
     /// the end of a direction observed - because that is the signal that
     /// another pass is worth making before waiting.
+    #[cfg(test)]
     pub fn advance(&mut self) -> bool {
-        let fwd = step(&mut *self.a, &mut *self.b, &mut self.fwd, &mut self.buf);
-        let back = step(&mut *self.b, &mut *self.a, &mut self.back, &mut self.buf);
+        self.advance_with(&mut [0; RELAY_BUF])
+    }
+
+    pub(crate) fn advance_with(&mut self, scratch: &mut [u8; RELAY_BUF]) -> bool {
+        if self.error.is_some() {
+            return false;
+        }
+        let fwd = step(&mut *self.a, &mut *self.b, &mut self.fwd, scratch);
+        if let Some(error) = self.fwd.error.take() {
+            self.abort(error);
+            return true;
+        }
+        let back = step(&mut *self.b, &mut *self.a, &mut self.back, scratch);
+        if let Some(error) = self.back.error.take() {
+            self.abort(error);
+            return true;
+        }
         // A session may hold output the socket would not take; give it another
         // chance, and wait for writability only if it still holds some.
-        let _ = self.a.flush();
-        let _ = self.b.flush();
+        for result in [self.a.flush(), self.b.flush()] {
+            if let Err(error) = result {
+                if !matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) {
+                    self.abort(error);
+                    return true;
+                }
+            }
+        }
         fwd | back
+    }
+
+    pub(crate) fn abort(&mut self, error: io::Error) {
+        if self.error.is_none() {
+            self.error = Some(error);
+            let _ = self.a.kill();
+            let _ = self.b.kill();
+            self.fwd.pending = Vec::new();
+            self.fwd.off = 0;
+            self.back.pending = Vec::new();
+            self.back.off = 0;
+        }
+    }
+
+    pub(crate) fn into_result(mut self) -> io::Result<()> {
+        if !self.done() {
+            self.abort(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "relay stopped before completion",
+            ));
+        }
+        self.error.take().map_or(Ok(()), Err)
     }
 
     /// Both directions have ended and both ends were told about it.
     pub fn done(&self) -> bool {
-        self.fwd.ended && self.back.ended
+        self.error.is_some()
+            || (self.fwd.ended && self.back.ended && !self.a.wants_write() && !self.b.wants_write())
     }
 
     /// One line of state, for the diagnostics a shared loop prints when it has
@@ -1026,9 +1099,10 @@ pub fn poll_pipe(a: Box<dyn Stream>, b: Box<dyn Stream>) -> io::Result<()> {
     // Reused across passes rather than rebuilt, so a steady-state relay stops
     // allocating once it has run its first pass.
     let mut fds: Vec<PollFd> = Vec::with_capacity(2);
+    let mut scratch = [0; RELAY_BUF];
 
     loop {
-        let moved = relay.advance();
+        let moved = relay.advance_with(&mut scratch);
         if relay.done() {
             break;
         }
@@ -1047,7 +1121,7 @@ pub fn poll_pipe(a: Box<dyn Stream>, b: Box<dyn Stream>) -> io::Result<()> {
         }
     }
 
-    Ok(())
+    relay.into_result()
 }
 
 /// Controlled buffered carrier for ownership/flush regressions. No network
@@ -1137,6 +1211,9 @@ pub(crate) mod buffered_probe {
     }
 
     impl Stream for Carrier {
+        fn set_nonblocking(&self, _: bool) -> io::Result<()> {
+            Ok(())
+        }
         fn dup(&self) -> io::Result<Box<dyn Stream>> {
             Ok(Box::new(Carrier(Arc::clone(&self.0))))
         }
@@ -1157,6 +1234,151 @@ pub(crate) mod buffered_probe {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn relay_completion_reports_fatal_io_and_cancels_both_sides() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        struct End {
+            fail_read: bool,
+            fail_flush: bool,
+            killed: Arc<AtomicUsize>,
+        }
+        impl Read for End {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                if self.fail_read {
+                    Err(io::ErrorKind::ConnectionReset.into())
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+        impl Write for End {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                if self.fail_flush {
+                    Err(io::ErrorKind::BrokenPipe.into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        impl Stream for End {
+            fn set_nonblocking(&self, _: bool) -> io::Result<()> {
+                Ok(())
+            }
+            fn dup(&self) -> io::Result<Box<dyn Stream>> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+            fn poll_socket(&self) -> Option<Socket> {
+                Some(1 as Socket)
+            }
+            fn kill(&self) -> io::Result<()> {
+                self.killed.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+        for flush in [false, true] {
+            let killed = Arc::new(AtomicUsize::new(0));
+            let a = End {
+                fail_read: !flush,
+                fail_flush: flush,
+                killed: killed.clone(),
+            };
+            let b = End {
+                fail_read: false,
+                fail_flush: false,
+                killed: killed.clone(),
+            };
+            let result = poll_pipe(Box::new(a), Box::new(b));
+            assert_eq!(
+                result.unwrap_err().kind(),
+                if flush {
+                    io::ErrorKind::BrokenPipe
+                } else {
+                    io::ErrorKind::ConnectionReset
+                }
+            );
+            assert_eq!(killed.load(Ordering::Relaxed), 2);
+        }
+    }
+
+    #[test]
+    fn relay_completion_state_does_not_embed_per_flow_scratch() {
+        assert!(
+            std::mem::size_of::<Relay>() < 512,
+            "relay embeds {} bytes",
+            std::mem::size_of::<Relay>()
+        );
+    }
+
+    #[test]
+    fn relay_completion_nonblocking_refusal_keeps_both_stream_owners() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        struct Mode {
+            data: std::io::Cursor<Vec<u8>>,
+            accepts: bool,
+            mode: Arc<AtomicBool>,
+        }
+        impl Read for Mode {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                self.data.read(out)
+            }
+        }
+        impl Write for Mode {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Stream for Mode {
+            fn dup(&self) -> io::Result<Box<dyn Stream>> {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+            fn poll_socket(&self) -> Option<Socket> {
+                Some(1 as Socket)
+            }
+            fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+                if on && !self.accepts {
+                    return Err(io::ErrorKind::Unsupported.into());
+                }
+                self.mode.store(on, Ordering::Release);
+                Ok(())
+            }
+        }
+        let mode = Arc::new(AtomicBool::new(false));
+        let a = Mode {
+            data: std::io::Cursor::new(b"left".to_vec()),
+            accepts: true,
+            mode: mode.clone(),
+        };
+        let b = Mode {
+            data: std::io::Cursor::new(b"right".to_vec()),
+            accepts: false,
+            mode: Arc::new(AtomicBool::new(false)),
+        };
+        let (mut a, mut b, error) = match Relay::prepare(Box::new(a), Box::new(b)) {
+            Ok(_) => panic!("unsupported nonblocking stream was admitted"),
+            Err(owners) => owners,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(!mode.load(Ordering::Acquire));
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        a.read_to_end(&mut left).unwrap();
+        b.read_to_end(&mut right).unwrap();
+        assert_eq!(left, b"left");
+        assert_eq!(right, b"right");
+    }
 
     #[test]
     fn write_readiness_uses_virtual_stream_events() {
@@ -1188,6 +1410,9 @@ mod tests {
             }
         }
         impl Stream for Gated {
+            fn set_nonblocking(&self, _: bool) -> io::Result<()> {
+                Ok(())
+            }
             fn dup(&self) -> io::Result<Box<dyn Stream>> {
                 Err(io::ErrorKind::Unsupported.into())
             }

@@ -127,6 +127,9 @@ impl Write for PendingControl {
 }
 
 impl Stream for PendingControl {
+    fn set_nonblocking(&self, _: bool) -> io::Result<()> {
+        Ok(())
+    }
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
         Err(io::ErrorKind::Unsupported.into())
     }

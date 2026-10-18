@@ -217,6 +217,12 @@ impl Write for SshStream {
 }
 
 impl Stream for SshStream {
+    /// The session transport is permanently nonblocking after session().
+    /// Channel read/write/flush each perform one nonblocking session poll;
+    /// toggling a facade must not change the shared transport's mode.
+    fn set_nonblocking(&self, _: bool) -> io::Result<()> {
+        Ok(())
+    }
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
         Ok(Box::new(SshStream {
             sess: self.sess.clone(),

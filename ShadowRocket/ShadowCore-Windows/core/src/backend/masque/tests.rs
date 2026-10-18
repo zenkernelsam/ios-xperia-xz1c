@@ -84,6 +84,10 @@ impl Write for CapsuleCarrier {
 }
 
 impl Stream for CapsuleCarrier {
+    // This scripted carrier never waits for input or write capacity.
+    fn set_nonblocking(&self, _: bool) -> io::Result<()> {
+        Ok(())
+    }
     fn dup(&self) -> io::Result<Box<dyn Stream>> {
         Err(io::ErrorKind::Unsupported.into())
     }

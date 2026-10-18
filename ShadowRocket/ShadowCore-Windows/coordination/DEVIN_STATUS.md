@@ -1,6 +1,14 @@
 # Devin 交付状态
 
-## PT-AUDIT-20261012 — focused Windows checks ready; whole-goal parity unverified
+## PT-AUDIT-20261012 — focused Windows audit in progress; whole-goal parity unverified
+
+### Windows shared relay WIP — c1557ac3; close classification still open
+
+- Current work: `docs/WINDOWS_SHARED_RELAY_2026-10-18.md`. Four fixed workers, one scratch per worker, 512 queued+active limit, callback-owned completion/feedback, portable wake and shutdown/join. Nonblocking support is explicit; rejected setup returns both stream owners for legacy fallback. Handshake/pipelined HTTP paths are not yet a unified event loop.
+- Original two relay red tests failed; current lifecycle/ownership tests pass. A lost-wake race (wake before dirty publication) was found in the new pool and corrected, with a publication-order regression. IO and callbacks stay outside the queue lock.
+- Current source `c1557ac3944fb9bc854319ca6ab78e7155a8d8ec97568b5ae948895ec8e77a95`; test SHA `61a719502256ffb6352c66b60d246afa52a412c269163cdeb4368e65ae30b179`; fixed5 suite 2056/0/202 plus one filtered, 4 test threads. Prior fixed3 2044/10 and fixed4 2047/9 runs remain recorded; two XHTTP3 timeouts pass unchanged isolation but are unexplained.
+- Debug build `relay-windows-v1` exit 0, SHA `9718584dbe393b11bdd6e047a3f56b5b3eafc3b43abb6afbc8934e3c0145a418`. New correctness-only frontend harness completes 22/22 configs with 8 held PONG flows and 16 verified payload flows per config, EOF and cleanup. No performance samples collected.
+- NEXT investigate close diagnostics: QUIC STOP_SENDING(0), some local aborts/H2 cancellation after complete transfers. Do not mark pool release accepted solely from payload success; preserve legitimate errors and distinguish normal closure. Release for this source is not yet built. All current jobs terminal; goal continues.
 
 ### MASQUE H2 capsule bounds, send ownership and fatal teardown — a7a0b33c
 
@@ -972,12 +980,12 @@ Honest limit: the Mac-specific failure was not reproduced on Windows — the
 fix is the evidenced Next-vs-Legacy divergence, not a proven cure for the
 Mac rows; flagged for re-run on the Mac harness.
 
-status: READY_FOR_REVIEW
+status: WORKING
 iteration: PT-AUDIT-20261012
 feedback_seen: R085
-candidate_head: 63ec4db15e2500dbc567a4fda8d024816fcc8188
-candidate_fingerprint: a7a0b33c9f1d084874e3f692091dd098f2b572fbc5a191fb472697bd65d1f345
-updated_at: 2026-10-17
+candidate_head: UNSET
+candidate_fingerprint: UNSET
+updated_at: 2026-10-18
 
 
 ## R084 — 退役根 Go 原型 + 测试栈退避修复(release 全绿 @ b4e58611,threads=10)

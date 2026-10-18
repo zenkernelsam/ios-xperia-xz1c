@@ -7,11 +7,10 @@ pub mod socks5;
 use crate::backend::{Backend, Datagrams};
 use crate::io_util::{pipe, poll_pipe, Conn, Stream};
 use crate::poller::{self, PollFd, POLLIN};
-#[cfg(unix)]
 use crate::relay_pool;
 use crate::socks::{decode_addr, encode_addr_parts};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 #[cfg(test)]
 use std::net::TcpStream;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
@@ -2082,26 +2081,32 @@ fn handle(
         }
         None => conn.into_stream(),
     };
-    if let Err(e) = relay(client, remote) {
-        // `tcpSocketDidDisconnect:withError:`/`didReadData:` — an
-        // errored relay feeds the `fallback` consult, except a flow
-        // whose socket picked the mux transport (`type==2`): mux owns
-        // its retry so the binary calls `success` there instead.
-        if let (Some(c), Some((srv, group))) = (&consult, &feedback) {
-            if srv.socket_kind(false) == crate::backend::SocketKind::Mux {
-                c.rules.policy_success(srv);
-            } else if let crate::rules::FeedbackOutcome::Rotated { group, item } =
-                c.rules.policy_fallback(Some(srv), group.as_deref())
-            {
-                eprintln!("[shadowcore] policy feedback: group {group} rotates to {item}");
+    let finish = Box::new(move |result: io::Result<()>| {
+        // The share-table lifetime follows the actual relay, not the
+        // handshake thread returning after a successful pool submission.
+        let _done = _done;
+        if let Err(e) = result {
+            // `tcpSocketDidDisconnect:withError:`/`didReadData:` — an
+            // errored relay feeds the `fallback` consult, except a flow
+            // whose socket picked the mux transport (`type==2`): mux owns
+            // its retry so the binary calls `success` there instead.
+            if let (Some(c), Some((srv, group))) = (&consult, &feedback) {
+                if srv.socket_kind(false) == crate::backend::SocketKind::Mux {
+                    c.rules.policy_success(srv);
+                } else if let crate::rules::FeedbackOutcome::Rotated { group, item } =
+                    c.rules.policy_fallback(Some(srv), group.as_deref())
+                {
+                    eprintln!("[shadowcore] policy feedback: group {group} rotates to {item}");
+                }
             }
+            eprintln!(
+                "[shadowcore] {} cannot relay {}: {e}",
+                backend.name(),
+                req.target
+            );
         }
-        eprintln!(
-            "[shadowcore] {} cannot relay {}: {e}",
-            backend.name(),
-            req.target
-        );
-    }
+    });
+    relay(client, remote, finish);
     Ok(())
 }
 
@@ -2846,36 +2851,36 @@ fn udp_associate(
     Ok(())
 }
 
-/// Move bytes both ways with the cheapest shape the pair allows.
-///
-/// For two streams that can split their read/write halves across threads,
-/// `pipe` — one blocking pump per direction — is the binary's own shape:
-/// `GCDAsyncSocket` services each direction on its own socket queue. The
-/// interleaved single-thread `poll_pipe` is reserved for streams that hold
-/// both directions under one lock (TLS session objects), where two pump
-/// threads would serialize on that lock anyway.
-///
-/// A worker pool driving many relays in one poll set (`relay_pool`) is the
-/// shape that stops the thread count from growing with the connection
-/// count. The numbers and the relay A/B live in `relay_pool`; the pool is
-/// reachable by setting `SHADOWCORE_RELAY_POOL`, so the comparison can be
-/// repeated against the shipping binary instead of by editing this file.
-///
-/// `poll_pipe` also covers a pair that exposes descriptors but cannot split;
-/// a stream that can do neither is refused rather than left hanging. Setting
-/// `SC_RELAY_POLL` forces the polled pump even for shareable pairs, so the
-/// two shapes can be A/B'd without recompiling.
-fn relay(mut client: Box<dyn Stream>, mut remote: Box<dyn Stream>) -> Result<(), String> {
-    #[cfg(unix)]
-    if relay_pool::enabled() && client.poll_socket().is_some() && remote.poll_socket().is_some() {
+/// Pollable pairs use the shared worker pool. Completion belongs to the
+/// actual flow; submission does not finish share accounting or feedback.
+/// SC_RELAY_POLL selects the dedicated poll loop, and
+/// SHADOWCORE_RELAY_POOL=0 retains the legacy pipe/poll selection.
+fn relay(mut client: Box<dyn Stream>, mut remote: Box<dyn Stream>, finish: relay_pool::Completion) {
+    let force_poll = std::env::var_os("SC_RELAY_POLL").is_some();
+    if !force_poll
+        && relay_pool::enabled()
+        && client.poll_socket().is_some()
+        && remote.poll_socket().is_some()
+    {
         if let Some(pool) = relay_pool::RelayPool::global() {
-            return pool.submit(client, remote).map_err(|e| e.to_string());
+            match crate::io_util::Relay::prepare(client, remote) {
+                Ok(relay) => {
+                    pool.submit_prepared(relay, finish);
+                    return;
+                }
+                Err((c, r, _error)) => {
+                    client = c;
+                    remote = r;
+                }
+            }
         }
     }
-    let force_poll = std::env::var_os("SC_RELAY_POLL").is_some();
     if !force_poll && client.shareable_across_threads() && remote.shareable_across_threads() {
         match pipe(client, remote) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                finish(Ok(()));
+                return;
+            }
             Err((c, r)) => {
                 client = c;
                 remote = r;
@@ -2883,12 +2888,16 @@ fn relay(mut client: Box<dyn Stream>, mut remote: Box<dyn Stream>) -> Result<(),
         }
     }
     if client.poll_socket().is_some() && remote.poll_socket().is_some() {
-        return poll_pipe(client, remote).map_err(|e| e.to_string());
+        finish(poll_pipe(client, remote));
+        return;
     }
     // Better a precise refusal than a hang: this stream owns both
     // directions and offers no descriptor to poll, so neither shape can
     // carry it.
-    Err("it owns both directions and cannot split for a relay".into())
+    finish(Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "it owns both directions and cannot split for a relay",
+    )));
 }
 
 #[cfg(test)]
@@ -2969,6 +2978,70 @@ mod tests {
         c.set_read_timeout(Some(crate::testscale::dur_secs(10 as u64)))
             .unwrap();
         (c, s)
+    }
+
+    #[test]
+    fn relay_completion_keeps_share_entry_live_after_handshake_thread_returns() {
+        assert!(
+            relay_pool::enabled() && std::env::var_os("SC_RELAY_POLL").is_none(),
+            "this test requires the default pooled relay"
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let backend = Arc::new(DialTo(listener.local_addr().unwrap()));
+        let (mut client, socket) = pair();
+        let entry = Arc::new(ShareStream {
+            state: std::sync::atomic::AtomicU8::new(0),
+            active_ms: std::sync::atomic::AtomicU64::new(0),
+            epoch: Instant::now(),
+            kick: None,
+        });
+        let owned_entry = entry.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handler = thread::spawn(move || {
+            let result = handle(socket, backend, Mode::Socks5, None, None, Some(owned_entry));
+            let _ = tx.send(result);
+        });
+        client.write_all(&[5, 1, 0]).unwrap();
+        let mut greeting = [0; 2];
+        client.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting, [5, 0]);
+        client
+            .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 0, 80])
+            .unwrap();
+        let (mut origin, _) = listener.accept().unwrap();
+        origin
+            .set_read_timeout(Some(crate::testscale::dur_secs(5)))
+            .unwrap();
+        let mut reply = [0; 10];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply[..2], &[5, 0]);
+        rx.recv_timeout(crate::testscale::dur_secs(5))
+            .unwrap()
+            .unwrap();
+        handler.join().unwrap();
+        assert_eq!(
+            entry.state.load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "submission marked the connection done"
+        );
+        client.write_all(b"hello").unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut request = Vec::new();
+        origin.read_to_end(&mut request).unwrap();
+        assert_eq!(request, b"hello");
+        origin.write_all(b"reply").unwrap();
+        origin.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        assert_eq!(response, b"reply");
+        let deadline = Instant::now() + crate::testscale::dur_secs(5);
+        while entry.state.load(std::sync::atomic::Ordering::Acquire) != 2 {
+            assert!(
+                Instant::now() < deadline,
+                "completion did not retire the share entry"
+            );
+            thread::yield_now();
+        }
     }
 
     /// A client that does not offer no-auth gets 0xff, not a claimed method.

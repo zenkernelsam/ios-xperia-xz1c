@@ -619,6 +619,9 @@ mod tests {
             }
         }
         impl Stream for ShortWriter {
+            fn set_nonblocking(&self, _: bool) -> io::Result<()> {
+                Ok(())
+            }
             fn dup(&self) -> io::Result<Box<dyn Stream>> {
                 Err(io::ErrorKind::Unsupported.into())
             }
