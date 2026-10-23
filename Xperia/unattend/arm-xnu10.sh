@@ -18,7 +18,7 @@
 export MSYS_NO_PATHCONV=1
 ADB="C:/Users/Cisco He/Desktop/Git/SchoolBox/Tools/platform-tools_ADB/adb.exe"
 FB="C:/Users/Cisco He/Desktop/Git/SchoolBox/Tools/platform-tools_ADB/fastboot.exe"
-IMG="C:/Users/Cisco He/Desktop/Git/ios-xperia-xz1c/artifacts/shim-xnu9-lilac.img"
+IMG="C:/Users/Cisco He/Desktop/Git/ios-xperia-xz1c/artifacts/shim-xnu10-lilac.img"
 BASE="C:/Users/Cisco He/Desktop/Git/Patch/Xperia/unattend"
 LOG="$BASE/out/arm-xnu10.log"
 DONE="$BASE/out/arm-xnu10.DONE"

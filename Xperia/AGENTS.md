@@ -5,6 +5,24 @@
 
 ---
 
+## >>> 2026-10-23 22:20 重大突破：`fastboot boot` 镜像必须是 Image.gz-dtb <<<
+
+- **根因**：ABL LinuxLoader 只接受 QCOM `Image.gz-dtb`（`gzip(Image)` 后
+  **追加原始 DTB**）。只给 `Image.gz` 时日志报
+  `DTB offset is incorrect, kernel image does not have appended DTB` +
+  `Dtb offset goes beyond the kernel size`，然后**不跳转**、继续处理
+  fastboot 命令。
+- **假信号**：镜像被拒后 USB 也会消失、手机也会掉到充电画面，和
+  “shim 执行后复位”无法区分 → 由此产生的“10 秒必死/看门狗/SPMI 在
+  shim 里失效/MMU 被杀”等结论**全部作废**。
+- **破局**：用 TWRP（`research/twrp-lilac.img`）做对照——同流程第一发就跳。
+- **验证**：beacon65（红/绿/蓝闪屏）用新格式 boot 后屏幕出现 shim
+  console（可见 `65` 等文字），长时间不重启。
+- **工具**：`ios-xperia-xz1c/shim/build.sh` 现在默认产出
+  `out/shim-*-gzdtb.img`（`GZ=1` 时先 gzip 再 `cat ../dtb.img`）。
+- **教训**：payload 不执行时，第一步永远是用已知能启动的镜像做对照 +
+  读 ABL 日志确认是否真的跳转，不要用“USB 消失”当执行证据。
+
 ## 当前状态（2026-10-20 深夜）
 
 - **Bootloader：已永久解锁**（`unlocked:yes` / `secure:no`），P_114 ABL 完好。
@@ -103,6 +121,46 @@ fastboot getvar unlocked                    # → unlocked:yes
 
 注意：XNU 内核走 CI（`gh workflow run xnu.yml`，需 fork 公开仓库，runner macos-14/Xcode 15 —— 新 Xcode 的 iig 与 xnu-8796 IORPC ABI 不兼容）；shim 需先解包 stock boot.img 拿 dtb 到 `shim/../dtb/boot_unpacked/dtb`。
 
+## 拦路狗档案 —— 已破案（2026-10-23，见 HANDOVER-2026-10-23.md）
+
+**根因**：ABL 的 LinuxLoader 只接受 **QCOM `Image.gz-dtb`**（`gzip(Image)` 后**追加原始 DTB**，DTB 不压进 gz）。格式不对时 ABL 不跳转也不报错，设备悬停至复位——**"~10s 死亡"全是假象，我们的代码从未被执行过**。此前"WDT/PMIC/SPMI/EL2/MMU 杀手"清单全部作废。
+
+**正确流程（每会话）**：
+```bash
+cd unlock && ./xperable.exe -B -U -s 0xf49880 -x -4 -6   # ABL 运行时补丁，每次复位后必重打
+./xperable.exe -I <image-gzdtb.img> -1 -c boot -1         # 只发一发！~8-9s 后才跳转
+```
+**只发一发 boot**；第二发会崩 ABL 掉电（历史误判来源）。
+**⚠️ 发射硬条件（2026-10-24 02:38 实锤）**：补丁 stdout 必须亲眼确认
+`patched successfully`（grep 计数>0）才准发射。补丁下载中途 stall
+（只有 `Starting test4` 无 patched 行）时**发射未打补丁的弹 = ABL 拒收
+→ 直接掉 E1F4 充电模式**。宁可重打补丁或 `fastboot reboot bootloader`
+刷新会话，也绝不带着未确认的补丁状态发 `-I ... boot`。
+
+**构建**：`cd shim && GZ=1 BEACON=N bash build.sh /root/stock-ramdisk.img` → `out/shim-beacon-gzdtb.img`。
+
+**已验证能力**：shim 稳定执行（beacon65-78）；shim 内 SPMI 正常（PON 0x88F 写 reason=BOOTLOADER(3)<<1=0x06 → 复位自动回 fastboot，**无人值守循环成立**）；UFS 写仍不落地；屏幕 RGB565 但 ABL EBS 后无新帧（显示通道暂废）。
+
+<details>
+<summary>旧版排除清单（历史存档，全部作废勿读）</summary>
+
+`fastboot boot` 自定义 shim **必在 ~10s 落充电图标**；stock/TWRP 同路径存活（TWRP 实测活着 >20min）。以下为 lilac 上已确认存在的看门狗清单与排除/嫌疑状态：
+
+| 狗 | 地址/寄存器 | 超时 | 状态 |
+|---|---|---|---|
+| **APSS WDT**（`qcom,wdt@17817000` msm-watchdog） | RST=+0x04(写1 pet) EN=+0x08 STS=+0x0C BARK=+0x10 BITE=+0x14，tick=32765Hz | DTB bark=12000ms **pet=10000ms** | ⚠️ 头号嫌疑：pet/disarm 实验均失败，但寄存器读写正确性未验证（pure9 待发） |
+| **PMIC PON_WD**（PM8998 `power-on@800`） | 走 SPMI，不可裸 MMIO；`QPNP_PON_WD_RST_S2_CTL2=+0x57` bit7=EN | **S1_TIMER_MAX=10256ms ≈ 10s** | ⚠️ 与处决窗口吻合度最高；PMIC 级复位=断电=充电图标。但 Linux 正常启动并不关它（全树仅 ramdump 路径调用 `qpnp_pon_wd_config(0)`） |
+| TZ/Secure WDT | SCM `0x02000107` arg=1 disarm（CAF `SCM_SVC_BOOT/SEC_WDOG_DIS`） | — | ❌ smc5 调用后照死，已排除或调用未生效 |
+| Synaptics 触摸狗 | DTB `watchdog_enabled=1, delay=3000` | 3s | ❌ 外设内部狗，不关 CPU 事 |
+
+**已排除的死亡假设**：MMU/cache（pure8）、EL2 入口（pure4）、PSCI 全核签到（pure6）、SMCCC keepalive（pure3）、镜像 ARM\x64 头（本来就有）、FB 画屏越界（0x9d400000 合法 720x1280 已验证）、fastboot 闲置超时（空闲无限活）。
+
+**充电图标新解读（重要）**：不一定是"被谋杀"——可能是 **复位后 XBL/PMIC 对异常 restart_reason 的默认落点**。处决与落地是两件事，死亡时刻需要心跳探针实测（pure9）。
+
+**IMEM 分区图（stock DTB 实测）**：`qcom,msm-imem@146bf000` 4KB 页内含 `tz-log@146bf720`（3KB）。**写标记只能用 <0x720 的区域**；v7 的 0x146bf700/780/800 撞进了 tz-log —— 后续标记一律用 `0x146bf000-0x146bf71f`。
+
+**fastboot boot 怪癖**：同一 fastboot 会话内，第一发 `boot` 常 `OKAY` 但滞留 fastboot（蓝灯未跳），**第二发才真执行**（usb_read failed）。判断真执行看 USB 断连，不看 OKAY。
+
 ## 下一步（按序）
 
 1. [ ] 验证 `fastboot boot` 可用（蓝灯后 `fastboot boot <任意img>` 看命令是否被接受）
@@ -113,6 +171,175 @@ fastboot getvar unlocked                    # → unlocked:yes
 
 ## 变更日志
 
+- **2026-10-24 01:xx**：**xperable `-r/-w` 仅限 DDR——碰 MMIO 会崩 ABL（两次实锤）。**
+  第二次 fastboot 会话补丁成功（`LinuxLoader @ 0x98db9000` +
+  `VerifiedBootDxe @ 0x9b2f0000` patched）后，一条 `-a 0x800f000 -r`（SPMI
+  仲裁器探活）立刻 pipe error → 设备复位 → E1F4 充电。此前想走
+  `xperable -w 0x84200xx` 从 fastboot 直接 arm PON reason 的方案**作废**；
+  arm-pon-fastboot.sh 已停用（改 header 说明）。PON arm 唯一可行路径 =
+  shim 内 SPMI（RET=1，`spmi_write_apid(4,0x88f,0x06)`）。
+  **fastboot 会话防逃逸只能靠：缩短窗口 + 周期性无害 fastboot 命令保活**
+  （ABL 空闲超时会把设备踢出 fastboot）。
+  **E1F4 充电模式恢复**：无软件通道，必须按键 —— 插线状态下 **音量上+电源
+  长按 ~10s** 强制重启，重启中保持音量上 → 直接回 fastboot 蓝灯；
+  或松手进 Android 再 `adb reboot bootloader`。
+  **IMEM mortem 取证协议**（shim loader.c 已内置，只欠收割脚本）：
+  pre-jump 全态 dump `0x146bf700..77f`（magic `0x77667374`）、
+  vectors2 异常 dump `0x146bf780`、XNULDRST 返回记录 `0x146bf800`、
+  early stage `0x146bf200/300/400/500`、restart_reason `0x146bf65c`。
+  收割：`unattend/harvest.sh` = patch → **单字** xperable -r 各槽
+  （禁块读！Android 侧 fmem 块读 IMEM 会 panic，TZ/XPU 保护区）→ `xperable -l`。
+  **DDR 复位即死（xnu5/AGENTS 双证）**：early_durable `0xffbff000`、
+  prz `0xffc07000`、console prz `0xffcc0000`、`/pram` `0xfaff0000`、
+  `sweet_log_ring` 等所有 RAM 通道 = **复位后取证无效**；之前读到的
+  "内核代码"实为新一轮 ABL/XBL 映像残留。panic 全文本暂时只能看屏幕，
+  标记级死因走 IMEM。
+  **>>> 2026-10-24 02:30 标记通道终局定论（实测全家桶）<<<**
+  - **IMEM 全灭**：`0x146bf65c`/`0x764`/`0xb14` NS 可写（shim/Android
+    fmem 写后回读正确）但 **TZ 在复位路径重写整段 tz-log 区**
+    （0x146bf720+ 属 TZ），任何 NS 标记不活到下个 XBL。
+    `0x146bf764` 是 20B 记录体（reason+元数据），`0x146bfb14=cookie
+    0xDEADD00D`；XBL 只在 cookie 有效时把 `0x764` 搬到 `0x146bfaa4`
+    （XResetReasonDxe 读槽）。**写入者 = TZ 复位 teardown，不是 NS。**
+  - **PSCI SYSTEM_RESET 从 shim/ABL 上下文被 TZ 拒绝**（HANDOVER 旧
+    笔记已记，又忘了一次）→ 落到 wfe → WDT 咬 → crash 复位 →
+    `warmboot=0x52d0`。所以 shim 侧做不出"干净 warm reset"。
+  - **0x52d0 = "CRASH W/O DUMPER"** = GCC 硬件原因码回退（record
+    无效时 XBL 用 `0x161020&0x3ff`）。XNU 死→WDT/crash→恒 52d0。
+  - **`warmboot=` 只回显 enum 类**（5500=FASTBOOT/5501-02=NORMAL/
+    5503+≈enum10），不透传任意值；`adb/fastboot reboot` 命令路径
+    会规范化覆盖。
+  - **★ 真通道 = PON spare 寄存器（PMIC 侧，跨一切复位存活）**：
+    `0x88e` 实测 **warm reset（sysrq b）和 crash panic（sysrq c）
+    都存活**；`0x88f`=SOFT_RB_SPARE 路由字节（reason<<1，RET=1
+    机制）。XNU/shim 标记 → SPMI 写 `0x88e` → 收标在 Android：
+    ```
+    echo 0x88e > /sys/kernel/debug/regmap/spmi0-00/address
+    cat /sys/kernel/debug/regmap/spmi0-00/data
+    写：echo "88e <hex>" > .../registers   # ASCII "addr val" 对
+    ```
+    （regmap debugfs 全程无需内核模块；`data` 二进制写会 EINVAL，
+    用 `registers` 文本接口。）
+  - **自动 panic 提取定案**：XNU stage mark → `0x88e`（1B=128
+    标记空间）→ 任意死法存活 → 下个 Android 启动 regmap 直读。
+    warmboot= 保留做粗粒度路由旁证。
+  - **屏幕叠字病灶定位（02:5x 修正）**：~3 次横重复的旧"2160 列
+    GRAM 窗口"假设被 Android fb0 实测**推翻**：`fb0/bits_per_pixel
+    =32`、`fb0/stride=2944`、`virtual_size=720,2560` —— MDP 实际
+    吃 **XRGB8888 @ 2944B/行**（720px+64B 补齐 128B）。我们写
+    RGB565@1440B → 每显示行吞 ~2 行 → 横向重复+纵向压缩。修法 =
+    console/XNU fbcon 全改 **32bpp @ stride 2944**（像素 720 不变，
+    行内 16px 尾垫）。待 BEACON=80v2 照片终验（图案按 32bpp/2944
+    写的，整齐网格=定案）。
+  - **xperable -r/-w 仅限 DDR**（IMEM/MMIО 崩 ABL —— 两次充电
+    模式事故实锤）；探活只看 patch stdout。
+  - **>>> 02:47 PON 通道端到端实锤 <<<**：清 `0x88e=0` → patch →
+    发 XNU 弹 → 落 Android → regmap 读回 **`0x88e=0x02`** = loader
+    最后标记 `0x77665502` 低字节（D010..D018 全过 + 已跳 XNU）。
+    **自动 panic 提取 shim 半段闭环完成**；收割脚本 =
+    `unattend/harvest-pon.sh`（adb+bindershell+regmap，已实测：
+    读 0x88e/0x88f + warmboot + 解码 + 归档 out/pon-*/）。
+  - **0095 XNU 侧 PON 补丁已备**（`xnu/patches/0095-lilac-pon-
+    stage-marks.patch`，待 Mac 构建）：start.s 第 4 slot 映
+    `0x8000000` block（SPMI arbiter 写通道），arm_vm_init 加
+    `slot[3]`，sweet_early.c `early_pon_write()` 裸写
+    `0x8420000`（apid4 WDATA0/CMD/STATUS 轮询）。**PON 编码**：
+    `0x00-0x7f`=stage 低字节，`0x80|stage`=panic（与 stage 区分）。
+  - **BEACON=80 v2**（02:53 发射持屏中）：32bpp XRGB8888 @2944
+    写的上半绿/品红横带+下半黑/白竖条。照片判读：整齐网格=
+    32bpp/2944 定案；斜切=stride 偏；仍重复=bpp 还不对。
+
+  **不进充电模式的零探测安全循环**（2026-10-24 定型，勿再用内存探测）：
+  `xperable patch → xperable -I <img> -1 -c boot -1 → 等 ~54s 自动回
+  fastboot（shim RET=1 PON）→ fastboot reboot → Android → cmdline
+  warmboot=`。**xperable 探活只用 stdout 验证补丁（"patched
+  successfully"），绝不做 -r/-w 探针**；IMEM/MMIО 读取一律走 Android
+  root（fmem 单字 / bindershell），不走 xperable。fastboot 会话唯一威胁
+  = ABL 空闲超时 → 流程要快或周期 getvar 保活。
+
+- **2026-10-24 00:10**：**panic-hang 根因定位 + 0094 PSCI halt_restart。**
+  首射 16bpp 内核后设备没回 fastboot：XNU 晚期 panic 走
+  `panic()->halt_all_cpus(TRUE)->PEHaltRestart(kPEPanicRestartCPU)`，
+  但 **ARM 平台无人注册 `PE_halt_restart`**（`IOPlatformExpert.cpp:336`
+  默认 NULL）→ `haltRestart` 返回 -1 → CPU 进 wfe 死循环 = 黑屏 hang，
+  不再 reset，RET 无法接管。期间设备停在 `VID_0FCE&PID_E1F4`
+  (USB mass-storage 描述符, XBL 层残留/救援模式)。
+  **0094-sweet-arm-psci-halt-restart.patch**：`SweetPlatformExpert::start`
+  里 `PE_halt_restart = sweet_psci_halt_restart`（kPEHaltCPU→
+  SMC 0x84000008 SYSTEM_OFF；其余→SMC 0x84000009 SYSTEM_RESET）
+  —— 所有 panic/halt 经 PSCI 退出 → shim 预置的 PON reason 接管路由。
+  kernel.development.sweet.16bpp-psci (17,076,504B) 已编入验证。
+  另：stage 脚本幂等防御已修（target 存在则 `sys.exit(0)` 跳过而非
+  报错）；deps 启动须显式 `env PATH=/usr/local/bin:...`（install_deps
+  跑在 PATH 重建之前）；`MACOS_VERSION/KERNEL_CONFIG/ARCH_CONFIG/
+  MACHINE_CONFIG` env 传参跳过 gum TTY 菜单。
+- **2026-10-24 凌晨**：**XNU 首次在 lilac 真机运行。**
+  `xperable -B -U -s 0xf49880 -x -4 -6` 补丁后 boot `shim-xnu-16bpp-gzdtb.img`
+  → shim→loader→XNU 全链通，屏幕出 early console 文本（叠字），
+  ramoops `0xffc07000` 读到 `DBGC` 标记（`early_stage_write` 实锤执行）。
+  叠字根因：XNU early console 硬编码 32bpp（`EARLY_STRIDE` 按 dword
+  计），lilac 面板 RGB565/16bpp/1440B stride。**修复 = `0093-lilac-
+  fbcon-16bpp.patch`**（`uint16_t`+`0xffff`+word stride；Stage-0 asm
+  band 已被 0092 禁，不动）。注意 dxb 树补丁应用顺序会覆盖原始
+  context，补丁须以**打完前序补丁后的树**为准生成（本补丁已验证
+  apply）。
+  **RET=1 无人值守机制**：`build.sh RET=1` 在 `loader_boot` 前写 PMIC
+  `SOFT_RB_SPARE(0x88f)=0x06`（BOOTLOADER reason）→ XNU panic/PSCI/
+  WDT 任一复位自动回 fastboot，闭环测试无需人工。
+  **Mac 构建环境打通**（AMD Ryzen 5825U Hackintosh, Xcode 26.3）：
+  KDK 13.5_22G74 已装 `/Library/Developer/KDKs/`；`dxb/build.sh` 的
+  `-j8` 已提 `-j16`；deps 缺 `gum/xcodes/cmake/ninja` → `/usr/local/bin`
+  放 stub 但注意 **build.sh 会重建 PATH**（/usr/local/bin 幸存）且
+  `install_deps` 跑在重建**之前** → 启动须
+  `env PATH=/usr/local/bin:... MACOS_VERSION=13.5 KERNEL_CONFIG=
+  DEVELOPMENT ARCH_CONFIG=ARM64 MACHINE_CONFIG=SWEET ./build.sh`
+  （env 传参跳过 gum TTY 菜单）；stage 脚本幂等防御 → 重建前删
+  `xnu/bsd/pthread/sweet_libpthread`、`xnu/bsd/sweet_hfs`、
+  `xnu/libkern/crypto/sweet_bearssl`。
+  Git：`617b82c`(beacon 体系)+`54c573a`(upstream panic /pram merge)
+  +`94a5874`(0093 补丁)+`97ee29c`(RET=1) 已推 origin/main。
+
+- **2026-10-23 晚**：**突破 2 —— 尾部追加 DTB 导致 ABL 不跳转。**
+  `xperable -l` 读 P_114 ABL 日志发现标准 `fastboot boot` 已解压/加载内核
+  （Kernel Load 0x80080000），但报 `DTB offset is incorrect` /
+  `Dtb offset goes beyond the kernel size` 后不跳转。根因是
+  `shim/build.sh` 把 478KB dtb.img 追加到 Image 尾部，与 Image 头
+  `image_size`（~250KB）不符。**修复：`NO_DTB=1` 构建**（ABL 用 x0 传
+  DTB）。实测无 DTB beacon 用**标准 `fastboot boot` 第一发**即跳转执行
+  （PSHOLD 断电）。同时从 RAM dump 了 P_114 VerifiedBootDxe
+  （`research/VerifiedBootDxe-P114.pe`，0x25FC 已被 `-6` 改为 `b`），
+  `VBDeviceInit` 确认解锁时跳过 AVB。ABL 日志还给出启动标志位表
+  （0x4=USB INSERTED、0x8000=HARD RESET……）和 reset-key/shutdown-timer
+  逻辑；电池画面 = XBL QcomChargerApp 的充电启动 UI，不是故障。
+  新镜像格式：`NO_DTB=1 GZ=1 BEACON=N` + stock ramdisk。
+- **2026-10-22 深夜（23:45 追加）**：**"10s 必死"谜底 = `fastboot boot` 需要
+  xperable 运行时补丁。** 详见 `HANDOVER-BOOT-KILLER.md` 顶部两节。
+  要点：① 每个新 fastboot 会话先 `xperable -B -U -s 0xf49880 -x -4 -6`，
+  再用 `xperable -I <img> -1 -c boot -1` 发 boot（标准 fastboot 客户端不行；
+  打完补丁后第一条 boot 常不跳转，需发两次）；② 补丁重启即失效；
+  ③ shim 确实能执行（PSHOLD/自复位可证）；④ 自复位回 fastboot（RR=
+  0x77665500 + PSCI SYSTEM_RESET）可行，可做全自动测试闭环；
+  ⑤ start.S 曾有 ICH_EISR_EL2 只读寄存器笔误（已 git 回滚）；空 ramdisk
+  会被 ABL 静默拒绝（用 stock ramdisk）；⑥ 待查：delay_ms 是否失效、
+  WDT MMIO 是否挂总线、shim 的 SPMI 写为何不落地（PMIC spare 通道已
+  验证跨冷启动持久）。手机最终状态：stock boot + Android 8.0.0（充电
+  画面按 2 秒电源键回 Android）。
+- **2026-10-23**：**BOOT 谜案破案**（HANDOVER-2026-10-23.md）——根因 = ABL
+  LinuxLoader 只认 `Image.gz-dtb`（gzip+追加裸DTB），格式错时不跳转不报错，
+  悬停复位伪装成"~10s 死亡"。另发现**每会话须先打 xperable ABL 补丁**
+  （`-x -4 -6`，复位失效）。shim 已实测稳定执行+SPMI 可控 PON reason
+  自动回 fastboot（无人值守循环）。屏幕 RGB565 但 EBS 后无帧，显示暂废。
+  下一步：lilac XNU 内核（CI）→ mkpayload → gzdtb shim。
+- **2026-10-22 夜**：**`fastboot boot` shim 必死调查 22+ 发全灭，交接 `HANDOVER-BOOT-KILLER.md`**。
+  TWRP 同路径存活 >20min（环境放行），但 v10 化石镜像今晚也死（非代码退化）。
+  排除：text_offset/gzip/el2全套/MMU/APSS-WDT/TZ-SCM/PSCI/全核/PMIC-PON_WD(SPMI裸驱动)/boot污染/低电。
+  关键认知：① 充电图标=PMIC 冷启动（warmboot=0，一切易失证据销毁，死后取证不可能）
+  ② DSI cmd-mode 面板 FB 写入不上屏，"看屏幕"通道作废
+  ③ `tz-log@146bf720` 占了 IMEM 页 —— 标记限 <0x720
+  ④ SPMI v2 裸驱动已实现 `shim/spmi.c`（PON_WD disarm 无效）。
+  boot 分区已 `flash` 回 stock（`boot-stock-lilac.img`）。
+  **下一棒**：先做 pure12-exec 精确秒表（<3s=代码在跑查定时器；~10s=从未执行查 ABL 路径），
+  再考虑 TWRP kernel 缝合（patch code0 跳 payload）。
 - **2026-10-21 晚**：**Magisk v30.7 永久 root 上线**。流程：Magisk app 修补
   `research/boot-stock-lilac.img` → `fastboot flash boot magisk-patched-lilac.img`
   → bindershell 最后出力（写 `/data/misc/adb/adb_keys` + `magisk --sqlite`
