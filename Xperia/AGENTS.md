@@ -5,6 +5,43 @@
 
 ---
 
+## >>> 2026-10-24 06:35 修正：WDT 判决作废——06:04 起三发全是哑弹 <<<
+
+- **事故**：06:04 起打包改用裸 Mach-O（`k.sweet`）作 ramdisk，
+  loader `magic_ok` 拒跳（"no SWEETXNU payload"）→ **06:05/06:08
+  两发 XNU 一行代码没跑**。ramdisk 必须走
+  `tools/mkpayload.py KERNEL ADT OUT --cmdline 'debug=0xc serial=3
+  cpus=1 keepsyms=1 -enable_kprintf_spam -noprogress'`（ADT=
+  `/root/xnu9.adt`，SWEETXNU magic 开头才收）。
+- **作废结论**：曾以为 `wdt_disarm()` 让 XNU 跑过死亡窗——实际那次
+  是 loader 拒跳后 shim 走到底 PSHOLD 落充电模式。**APSS WDT 元凶论
+  未证实**（"加探针死点提前"仍是弱旁证，需真弹复测）。
+- **残留数据**：`0x88e=a7` 系 03:46 真弹（pon98 内核）遗留，仍有效。
+- **现状**：手机在 E1F4 充电模式（`VID_0FCE&PID_01F4`，充电 App 自
+  熄屏），远程无法退出——**需按电源键回 Android**。
+- **待发弹药**：`shim-dog65-v2-gzdtb.img` = 0111 内核（永不 PSHOLD）
+  + SWEETXNU payload + loader `wdt_arm(60,65)` 长绳兜底。
+- **新 loader 模式**：`wdt_arm(60,65)` 跳前上 65 秒长绳——内核得足
+  时跑/panic，挂死也由狗踢回 Android。
+- **0111 补丁**：SweetPlatformExpert halt 也走 SYSTEM_RESET——堵死
+  "panic→断电→充电模式"无人值守死路（若 TZ 拒收则 wfe→65s 狗兜）。
+- **PON 标记通道**：`0x88e`=门铃（a1 entry→a3 common_start→a4
+  pre-SCTLR→a6/a7 mid→a2 post-MMU），`0x88a-d`=异常字节，
+  `0xffbff000`=POST V=P 铁证，`0xffc07000`=ramoops prz。
+
+## 发射纪律（血泪教训，每次都要过）
+
+1. `xperable -B -U -s 0xf49880 -x -4 -6` → **必须亲眼看到两条
+   `patched successfully`**，缺一条都不发弹。
+2. `xperable -I <img> -1 -c boot -1` 只发一发；跳没跳看
+   `fastboot devices` 空不空，不看 OKAY。
+3. 发射前清 PON 基线（`echo 088e:00 > .../regmap/spmi0-00/registers`，
+   `count` 先设 1）。
+4. 收割走 bindershell root + regmap debugfs（su 不可用）。
+5. **终端安全态排序**：Android(熄屏) > fastboot > 充电模式(自熄屏但要按键) > 裸跑挂死。
+
+---
+
 ## >>> 2026-10-23 22:20 重大突破：`fastboot boot` 镜像必须是 Image.gz-dtb <<<
 
 - **根因**：ABL LinuxLoader 只接受 QCOM `Image.gz-dtb`（`gzip(Image)` 后
