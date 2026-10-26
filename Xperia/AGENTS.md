@@ -111,6 +111,12 @@ sweet/topaz/poplar/sagit/apollo/pandora/HakiOS/UniXNU/elden。
 - **未来 bulletproof 方向**：研究 PMIC PON「插入充电自动开机」或
   RTC 闹钟唤醒，作为断电后的自动恢复；在验证前，GPU 测试只在
   有人值守时进行。
+  - RTC 事实：PM8998 用 **PM8941 RTC 布局**（SPMI SID0、base 0x6000；
+    控制 0x6046（bit7=RTC running）、秒 0x6048 4B LE），见
+    `research/ios_sagit/drivers/bus/QcomSPMI/PMICRTC.h`。
+  - 该驱动**只读**、明确不 enable/stop/set/rearm；写 RTC 闹钟
+    （Android 关机闹钟的自动开机路径）必须有人值守并先确认寄存器
+    与 PMIC 行为，**不在夜间无人值守时实施**。
 
 ---
 
@@ -135,10 +141,20 @@ sweet/topaz/poplar/sagit/apollo/pandora/HakiOS/UniXNU/elden。
   - 已尝试并排除：16KB DMA 对齐、GCC 门控误判、先 RUN 再 epcmd、
     GCTL CoreSoftReset + 清 CSFTRST、**完全不复位直接接管 ABL 控制器**
     —— 均仍在 epcmd 超时。
-  - **结论/暂停**：MSM8998 DWC3 需要 QUSB2 PHY（0x0C012000）SIDDQ/PLL
-    与 USB role/OTG 状态的正式 bring-up，才能让命令接口工作；这属于
-    下一轮专项。代码已留在树内、**boot-arg `lilac_usbdbg=1` 默认关闭**，
-    对主线零影响。夜间不再盲试。
+  - 决定性参考资料：`research/Bergamota/enxerto/usb_dwc3.c`
+    （sweet 家族真机验证）——**GCTL.CoreSoftReset=bit11**、
+    **DCTL.CSFTRST=bit30**、PHYSOFTRST=bit31、epcmd 轮询 50ms；
+    序列：PHY 复位脉冲(1ms) → 100ms → 清 CoreSoftReset →
+    DCTL=CSFTRST 等清 → GUCTL1 bit17/26 + DCTL bit10/12 清 →
+    事件环/DCFG/DEVTEN=7 → ep0/ep1 配置+DALEPENA →
+    **QSCRATCH VBUS override（HS+0x10 bit20/28，SS+0x30 bit24）**
+    → `DCTL|=RUN`。
+  - 已按上述完整重写（lilac QSCRATCH=0x0A8F8800），epcmd 仍 50ms
+    超时（id=5533300a、gctl=00112000、dctl=10f00000）。
+    **剩余怀疑：MSM8998 QUSB2 PHY(0x0C012000) 被 PHYSOFTRST 复位后
+    没有 PLL/power-up 序列，UTMI 时钟未恢复**；ABL 继承假设只在
+    “不复位 PHY”时成立。下一专项：QUSB2 PHY init（或跳过 PHYSOFTRST
+    只做 DCTL 软复位）＋读 QUSB2 PLL_STATUS。
   - 测试镜像：`shim-4k-usbdbg11-boot-gzdtb.img`（最新失败版，留档）。
   - 测试镜像：`shim-4k-usbdbg5-boot-gzdtb.img`（GPU `sweetgpu=1` +
     `sweetgpupause=60` + `lilac_usbdbg=1`，不碰 GPU 寄存器）。
