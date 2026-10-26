@@ -718,3 +718,26 @@ oneplus13t 的 "root device search"。**我们 lilac 的 sweet-UFS 挂根
 - zeta（Surface Duo 2）：UEFI+菜单+payload 通，kernel 卡
 - 每设备页记录：分区几何/prelink/固件/ADT/确切 boot 命令——
   正是我们常量表模板的官方版
+
+
+## 24. 🔥 elden = Y700 Gen4 本机已有 UniXNU port（2026-10-26 晚）
+
+`research/UNIXNU_elden`（jerry-2009）：**Lenovo Legion Y700 四代 TB322FC，
+代号 elden，SM8750P**——我们自己的目标平板已有人在做格式 2 设备仓。
+
+**进度**（docs/PHASE*.md 全套状态文档）：
+- 阶段1 完成：UEFI 菜单+GOP 显示+音量键+FAT payload，**同一镜像两次
+  实机 RAM 冷启动验收**
+- 阶段2.1/2.2 完成：live FDT/内存保留区/ADT/boot CPU/boot-args 全审计；
+  **57 项补丁、4KiB XNU、预链接 kernel.macho 已生成**
+- **目标竟是 iPadOS 17.7.11 + iPad7,1(j120ap) 身份 + xnu-10063
+  （Darwin 23）**——直接奔 iPadOS 17 去，Oryon PAC 红利
+- 未做：DarwinBoot 打包、XNU 实机启动——**正好停在我们即将接力的位置**
+
+配套：`unixnu.com/zh/devices/` 官方总表（~100 设备，比仓内 index 全）。
+新补 clone：`UniXNU-pdx203`（Sony Xperia 1 II, SM8250——Sony 本家
+UEFI 参照）、`UniXNU-fairlady`（一加15T）、`UniXNU-cheeseburger`
+（一加5, MSM8998, UEFI 路线实证）。
+
+**代号勘误**：myron = Redmi K90 Pro Max / Poco F8 Ultra（SM8850）——
+Y700 Gen5 的直系参照；elden 才是 Y700 Gen4 本机。

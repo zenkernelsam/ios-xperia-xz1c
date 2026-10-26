@@ -28,8 +28,9 @@
   Android 会卡在 docomo 咨询页、adb 拉不起来；**必须保证复位回
   fastboot**（内核 probe 入口已加 `0x88f=0x06` 路由，v198c 起生效）。
 - **相机采集（强制）**：正常只用
-  `curl http://192.168.68.57:4747/cam/1/frame.jpg` 抓单帧（**不要**
-  每次先打 `/override`；只在画面卡死/掉线时用 `/override` 恢复摄像头）。
+  `curl http://192.168.68.57:4747/cam/1/frame.jpg` 抓单帧；**每次启动
+  最多 4 张，间隔 ≥30s**（多拍会把 DroidCam 打崩）。**不要**每次先打
+  `/override`；只在画面卡死/掉线时用 `/override` 恢复摄像头。
   **永久停用 `research/grab_cam.py`**（会反复开流导致 DroidCam 崩溃/退出）。
 - **Mac 源码/仓库**：所有源码在 `~/Desktop/ios-xperia-xz1c`
   （内核/GPU 在 `dxb/xnu`；shim/tools/docs 在父仓）。父仓 merge
@@ -57,6 +58,16 @@
 
 ---
 
+## >>> 2026-10-26 18:00 【重大】elden = Y700 Gen4 本机 UniXNU port <<<
+
+- unixnu.com 设备页挖出 `research/UNIXNU_elden`：TB322FC 格式2仓，
+  UEFI 菜单/GOP/按键/FAT 两次实机冷启动通过；57 补丁+4K XNU+
+  prelink kernel.macho 已生成待上机；目标 iPadOS 17.7.11。
+- myron 勘误 = Redmi K90 Pro Max（SM8850）；新 clone：pdx203（Sony
+  SM8250 UEFI）、fairlady、cheeseburger（MSM8998 UEFI 实证）。
+
+---
+
 ## >>> 2026-10-26 16:30 【副线】群友三分享：生态最远 port 到手 <<<
 
 - `research/data-a-live`（pandora/SM8850/A840）：**GPU 合成 iOS 桌面
@@ -65,6 +76,27 @@
   差异全录档（FRONTIER §20）——**Y700/A830 的近乎 1:1 模板**。
 - `research/UniXNU-picasso`：UEFI RAM-boot 无刷机改 GPT 切分区。
 - QcomXnuUsbDebug 串口栈群友在移植中；对 lilac 建议等内核稳定后接。
+
+---
+
+## >>> 2026-10-26 20:55 【v200：GPMU 必须在等 CP 之前（v199 顺序 bug）】<<<
+
+- 对照 sagit `AdrenoStartup::start/gpmu` 发现致命顺序问题：sagit 在
+  ME_INIT 入环（cursor==9）后**立刻加载 GPMU、释放 CM3、等
+  GPMUReady==0xBABEFACE**，**从不先等 RPTR**；我们的代码却把 GPMU
+  放在 `consumed && scratch==0xc0ffee01` 之后——CP 不取指就永远
+  跑不到 GPMU，而 GPMU 不释放 CP 又不会取指（死锁）。
+- v200 修复：ME_INIT + MEM_WRITE + NOP 入环后立即：
+  1) GPMU 固件 → type4 写 0x8800+ 的命令缓冲；
+  2) AGC（0x9807/36 dword）+ PWR_COL + 0x9805=0xBABEFACE；
+  3) **直接写 ring[n]**（不再用 cp_emit/cp_ring，避免覆盖 ME_INIT
+     和 WPTR 回退）；WPTR=n；
+  4) 释放 CM3（0xA8D8=0），等 GPMUReady；
+  5) 最后才等 RPTR==n / scratch。
+  返回 `(consumed && scratch==0xc0ffee01) || gready`。
+- 镜像：`shim-4k-v200-gpmu-before-wait-boot-gzdtb.img`（level 14，
+  安全 shim，60s 停顿）。
+- 测试序：v198c（先确认非安全 CB0 不复位）→ v200（GPMU 先释放）。
 
 ---
 
