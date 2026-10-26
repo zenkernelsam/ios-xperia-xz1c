@@ -42,7 +42,8 @@
   `patched successfully`）→ boot
   **`shim-4k-v198c-serr-boot-gzdtb.img`**（首选：v198c + 安全 shim +
   4096 页正确重打包）→ 抓 `PON route arm` / `secure cb skipped` /
-  `CP consumed`；随后 `shim-4k-v199-nosec-gpmu-boot-gzdtb.img`（GPMU）。
+  `CP consumed`；随后 `shim-4k-v199-serr-boot-gzdtb.img`
+  （level 14 + GPMU，同一安全 shim）。
 - **打包铁律（2026-10-26 20:35 踩坑）**：`tools/mkpayload.py` 只产出
   **SWEETXNU payload**（裸文件，16.7MB），**不能直接 `xperable -I`**
   ——ABL 会报 `Invalid Boot image Header: No Media` 并留在 fastboot。
@@ -64,6 +65,23 @@
   差异全录档（FRONTIER §20）——**Y700/A830 的近乎 1:1 模板**。
 - `research/UniXNU-picasso`：UEFI RAM-boot 无刷机改 GPT 切分区。
 - QcomXnuUsbDebug 串口栈群友在移植中；对 lilac 建议等内核稳定后接。
+
+---
+
+## >>> 2026-10-26 20:53 【铁律：任何重启都必须回 fastboot（不许退步）】<<<
+
+- 三层同时生效才算达标：
+  1) **shim**：`RET=1` 编译时，loader 前无条件写 `0x88f=0x06`；
+     payload 缺失/被拒时也不再跑 UFS 探测后 `rr_route(0x77665501)`
+     （那会进 Android），改为直接 `0x88f=0x06` + PSCI SYSTEM_RESET。
+  2) **内核**：`sweet_gpu_probe()` 一进来（SPMI init 后）就写
+     `0x88f=0x06`，覆盖后续任何 panic/WDT/GPU 复位。
+  3) **cmdline**：`sweetar=300`（内核自动回 fastboot 兜底）。
+- 发弹纪律不变：patch 2/2 确认、只发一发、镜像必须是合法
+  `ANDROID!` boot image（ramdisk 偏移 4096+kernel_pad）。
+- 验证方法：boot 后故意让它复位/panic，`fastboot devices` 应重新
+  出现 `BH905ND69G`；若进 Android 或 docomo 咨询页，说明该镜像
+  没带上述三层，**禁止再用该镜像**。
 
 ---
 
