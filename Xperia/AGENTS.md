@@ -92,6 +92,50 @@ sweet/topaz/poplar/sagit/apollo/pandora/HakiOS/UniXNU/elden。
 
 ---
 
+## >>> 2026-10-27 00:16 【无人值守红线：绝不让它进充电标志】<<<
+
+- 充电标志 = PMIC 断电（PSHOLD/低电保护），不是复位；**断电后软件
+  无法自恢复**，只能人工按电源键。
+- 已知触发：pre-auth secure CB/0x68/0x70（v196）、可能还有 GPU 上电
+  瞬间的 TZ/PMIC 保护。v206 以后 GPU 路径走到 `0xb8` 才断，说明
+  a540 本身不再触发，但 pause/launchd 阶段仍有风险。
+- **无人值守策略（夜间）**：
+  1) 不跑任何 GPU 上电镜像；只跑 `sweetgpu=0/1` 的低风险镜像；
+  2) 每次启动都带 `sweetar=120..180`，保证自动回 fastboot；
+  3) USB CDC 测试若把 USB 打断，也由 `sweetar` 兜底回 fastboot
+     （已实测有效）；
+  4) 一旦发现充电标志/绿灯黑屏，立即停止，等人工。
+- **未来 bulletproof 方向**：研究 PMIC PON「插入充电自动开机」或
+  RTC 闹钟唤醒，作为断电后的自动恢复；在验证前，GPU 测试只在
+  有人值守时进行。
+
+---
+
+## >>> 2026-10-27 00:15 【USB CDC 移植进展 + v206 到 0xb8】<<<
+
+- **v206 的 PON `last step=0xb8`**（下一次启动 shim 读出）：A540 start
+  （含 GPMU、非安全 CB0）**完整跑完并返回**；断电/复位发生在之后
+  （pause/launchd 阶段），不再是 secure 写。
+- **USB CDC（vermeer 移植）**：
+  - 文件：`bsd/dev/vermeer_usb_debug.c`、`vermeer_debug.c`、
+    `vermeer_log_ring.h`、`vermeer_usb_protocol.h`；hook 在
+    `osfmk/console/serial_console.c` 与 `pexpert/arm/pe_kprintf.c`；
+    `bsd_init.c` 里 sweet_gpu_probe 之前启动；boot-arg
+    **`lilac_usbdbg=1`**，默认关闭。
+  - lilac 适配：DWC3 `0x0A800000`（1MB map）、无 SMMU（删 identity）、
+    DMA 直打 PA（32 位、16KB 对齐，`kmem_alloc_contig` 用 `0x3fff`
+    对齐）、GCC 只打印不 bail、QSCRATCH 段删除。
+  - 实机定位（PAD 遥测）：halt/reset/event-address 阶段都过，卡在
+    **`endpoint command timeout`**（DWC3 epcmd）。已改：先清
+    `GUSB2PHYCFG.SUSPHY` 并 `DCTL.RUN=1`，等非 HALTED 后再发
+    START_CONFIG/SET_CONFIG/SET_RESOURCE；构建验证中。
+  - 测试镜像：`shim-4k-usbdbg5-boot-gzdtb.img`（GPU `sweetgpu=1` +
+    `sweetgpupause=60` + `lilac_usbdbg=1`，不碰 GPU 寄存器）。
+  - 观测：Windows 暂未出现新 COM（VID_1209:316E）；手机每次都会在
+    `sweetar=180` 后自动回 fastboot，安全。
+
+---
+
 ## >>> 2026-10-26 22:36 【v206：post-auth 也只走非安全 CB0】<<<
 
 - v205（删除 carveout）实机：boot 后 **~70s 复位回 fastboot**（带安全 shim
