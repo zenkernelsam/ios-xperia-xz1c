@@ -120,6 +120,12 @@ sweet/topaz/poplar/sagit/apollo/pandora/HakiOS/UniXNU/elden。
   `ME_CNTL=0x404 RBBM=0xc00003c1 HW_FAULT=0`。
   level 10 未跑 A540/GPMU，CP 不取指符合预期；早上 v211 才测
   A540 start + GPMU。
+- **v216（level 12 + GPMU + USB + sweetgpuhalt=1）实机**：
+  日志只到 `SWEET GPU: probe level 12`，boot 后约 45–50s 就复位
+  回 fastboot（**不是充电标志**）。说明 level 12 的 A540 段仍有一处
+  致命写在 ~50s 内触发复位，且发生得比日志经 USB 环送出更快。
+  `sweetgpuhalt` 未执行到。下一次用 v215（无 halt）在有人值守时
+  重测，并可用多次短读抢在复位前拿到 a540 行。
 
 ---
 
