@@ -741,3 +741,24 @@ UEFI 参照）、`UniXNU-fairlady`（一加15T）、`UniXNU-cheeseburger`
 
 **代号勘误**：myron = Redmi K90 Pro Max / Poco F8 Ultra（SM8850）——
 Y700 Gen5 的直系参照；elden 才是 Y700 Gen4 本机。
+
+
+## 25. lilac 亲兄弟普查（unixnu.com 官方设备表，MSM8998 全收录）
+
+unixnu.com/zh/devices 上的 MSM8998 端口全集（Sony 系仅 pdx203=SM8250，
+**lilac/poplar/maple 均不在 UniXNU 系**——我们是唯一 Sony 路线）：
+
+| 代号 | 设备 | 仓 | 路线/状态 |
+|---|---|---|---|
+| sagit | 小米6 | dmnakzkahziamnk-a11y | UniXNU + ios-sweet-sagit 双仓（触摸已通） |
+| chiron | 小米 MIX2 | `ios-party`（to-mid/sbccc1888 两 fork） | **HackiOS-8796 主线 + xnu-10063 基线分支并存**——两代 XNU 都在 MSM8998 上玩过 |
+| cheeseburger | 一加5 | DinnerABC/lss717/maozedongae | UniXNU 格式2；**B线：DarwinBoot+4KiB XNU+stock ABL，目标 iPhone10,2 iOS16.7.16，用 iPad7,1/iPadOS17.7.11 当 MSM8998 隔离测试件** |
+| nash | Moto Z2F | fcxuhaq3 | 同上 B 线思路 |
+
+**对我们的意义**：
+1. MSM8998 上 **4KiB XNU + DarwinBoot（UEFI）也被实证**——lilac 将来
+   若换 UEFI 底座有同 SoC 先例（cheeseburger B 线）
+2. `ios-party`/chiron 把 HackiOS 8796 和 xnu-10063 两条基线都放在
+   MSM8998 上——**post-16 XNU 在我们 SoC 上的可行性有人趟过**
+3. iPad7,1/iPadOS17.7.11 被当 "MSM8998 隔离测试件"——无 PAC 身份
+   做新内核 bring-up 已成社区通用技巧，与 elden 的选择互证
