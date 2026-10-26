@@ -5,23 +5,101 @@
 
 ---
 
-## 当前状态（2026-10-26 14:45）
+## 当前状态（2026-10-26 20:01）
 
 - **iOS 16 已从 UFS 根启动到 GUI**（launchd/SpringBoard/WindowServer，
-  hello 屏上屏；数据面补丁跳过迁移；卷健康）。
-- **GPU 路线进行中**：VDD_GFX（PM8005 S1+S4）已使能并验证 **900mV /
-  en=128**；GPUCC CX/GX GDSC 已开（0x222000），AHB 时钟 ON，gfx3d RCG
-  已配（src=PLL0 even, div2, ROOT_OFF 清除, branch=1）。
-  **卡点：Fabia PLL0 配置后不 lock（lock=0/status=0）**，GPU 无时钟，
-  读 RBBM 会 data abort；手机每次 180s 自动回 fastboot。
-- **下一关**：PLL0 回读/时钟源/GPLL0 备选（详见 14:45 条目）；
-  之后才进 CP/PFP/PM4/zap、SMMU、Mesa freedreno(FD540)+sweetgl。
-- **触控/几何待办**：sagit QUP5 + RMI4 F11 真触摸；原生 720x1280
-  几何需用 **CFData(OSData)** 发布 canvas（不是 CFNumber），再试
-  `sweetfb_native=1`；LSE 模拟器（poplar 0086）可消除部分用户态
-  SIGILL（先查扩展崩溃类型再决定）。
-- 方法论/新设备清单：`WORKFLOW-EXPLORATION.md`。
-- 手机当前：fastboot（安全）。
+  hello 上屏；迁移已 data-only 跳过；卷健康）。
+- **GPU 进度（真机验证）**：VDD_GFX 900mV（PM8005 S1+S4）、
+  CX/GX GDSC、Fabia PLL0 lock、gfx3d RCG/branch、RBBM/CP 寄存器可读、
+  **SMMU 恒等映射**、**SCM/zap auth 全 0/0**。
+- **唯一卡点**：CP 不取指（RPTR=0/WPTR=n，scratch=0）。已排除
+  寄存器偏移/PLL/SMMU/电源/GPMU 电源/zap；已找到 sagit 的完整
+  **A540 QcomGPU 驱动**（`research/ios_sagit/drivers/gpu/QcomGPU/`，
+  AdrenoStartup/Submit/Firmware/MMU），并按其顺序做了 pre-zap 版本。
+- **待测镜像（仓库根目录）**：
+  1) `shim-4k-v196p60-pre-zap-gzdtb.img`（**首选**：pre-zap A540
+     startup + 60s 停顿，方便相机读日志；level 13）
+  2) `shim-4k-v196-pre-zap-gzdtb.img`（20s 停顿）
+  3) `shim-4k-v197cp60-pre-zap-gpmu-gzdtb.img`（level 14，pre-zap+GPMU，60s）
+     / `shim-4k-v197c-...`（20s 版）
+  4) `shim-4k-v195-hwcg-gzdtb.img` / `v194-trust0` / `v193-secure-cb`
+- **一键脚本**：`research/boot_v193.sh`（默认 v196；可传镜像名）。
+- **当前手机（2026-10-26 20:05）**：Sony **关机/充电（黑屏+绿灯）**，
+  不在 fastboot/adb；相机画面已由用户恢复（`/cam/1/frame.jpg` 单帧
+  可用）。**adb 里另有 Y700（LMG710ULM）——不要动它**。
+  需要人工长按 **电源+音量上 ~10 秒**回 fastboot。
+- **相机采集（强制）**：正常只用
+  `curl http://192.168.68.57:4747/cam/1/frame.jpg` 抓单帧（**不要**
+  每次先打 `/override`；只在画面卡死/掉线时用 `/override` 恢复摄像头）。
+  **永久停用 `research/grab_cam.py`**（会反复开流导致 DroidCam 崩溃/退出）。
+- **Mac 源码/仓库**：所有源码在 `~/Desktop/ios-xperia-xz1c`
+  （内核/GPU 在 `dxb/xnu`；shim/tools/docs 在父仓）。父仓 merge
+  冲突已解决（0111 取 origin 新版），`mkpayload --blob` 与 GPU
+  脚本/源码快照已提交到 `docs/gpu-a540/`；**已通过 Windows bundle
+  成功 push（main==origin/main）**，Mac 工作区干净（仅 .DS_Store）。
+- **源码现状**：v197c（pre-zap + GPMU 游标修正）；v198 静态 ring
+  补丁未生效（失败未写入），当前 ring 仍是 `kmem_alloc_contig`。
+- **下一动作**：Sony 回 fastboot → `xperable` 双 patch → boot
+  **v198**（pre-auth 只走非安全 CB0，跳过 secure CB/0x68/0x70）→
+  抓 `a540 secure cb skipped` / `CP consumed`；若不再复位且 CP 取指，
+  再跑 v197c 看 `GPMUReady==0xBABEFACE`；仍不通则转 shim/loader
+  bootstrap（清单见 19:15 条目）。
+- **红线**：不写 UFS、不碰 `ufsice@0x1db0000`、不格式化 SD、不
+  devreset、不碰 Y700；破坏性刷写前必须确认。
+
+---
+
+## >>> 2026-10-26 20:10 【v196 实机：secure CB 后立即复位 → v198 只走非安全 CB0】<<<
+
+- v196p60（level 13，pre-zap）实机：内核正常起、SPMI 正常、
+  SMMU identity 全部成功（SMR0=0x80000000 / S2CR0=0 / CB0
+  SCTLR=7 / TCR=0x80001c / TTBR0=0xa1fa0000），
+  A540 pre-zap 段打印到 `a540 secure cb SMR0=... SMR1=... SMR2=...`
+  后 **<10s 内整机复位回 fastboot（蓝灯）**，未打印 pause。
+- 结论：**pre-auth 阶段 SMMU 仍归安全世界所有**；在 zap/auth 之前
+  写 secure CB1/CB2 与 **SMMU 安全寄存器 sACR 0x68 / sCTLR 0x70**
+  触发安全违例 → 直接复位。sagit bridge 的注释同样写明：
+  它只配置**非安全 CB0（SID 0）**，"no secure-context access"。
+- **v198 修复**（`research/patch_v198_nosec.py`）：
+  `sweet_a540_start(int secure_cb)`；pre-zap 传 0（跳过 CB1/2 与
+  0x68/0x70，只保留 identity 的 CB0），post-zap 传 1（原逻辑）。
+  预期日志出现 `a540 secure cb skipped (pre-auth)`，然后继续
+  reset/configure/ME_INIT；这是 sagit 同构的首个真测试。
+- 镜像命名：`shim-4k-v198-nosec-gzdtb.img`（level 13，
+  `sweetgpupause=60`）。
+
+---
+
+## >>> 2026-10-26 20:12 【新神器入库：QcomXnuUsbDebug + WSL 工具】<<<
+
+- **`research/QcomXnuUsbDebug`（邻居评估，已入库）**：XNU 内核内
+  DWC3 CDC ACM USB 调试栈 = 实时内核日志流 + 双向控制 + 按需截图，
+  **不需要 ADB、挂根前可用**。与现有"死后取证"（PON 单字节 /
+  DDR cells / 相机拍屏）互补：PON/fbcon 管内核起来之前，它管起来之后。
+- 对 lilac 三个硬前提天然满足：① 补丁锁 Darwin22/xnu-8796.141.3
+  （同源）；② ABL fastboot 本身就是 DEVICE 模式 USB（VID_0FCE），
+  时钟/PHY/role 已就绪；③ MSM8998 非安全 QSMMUv500 同架构（非 SMMUv3）。
+- 移植成本：写 `soc/Sm8998.h` 常量表（DWC3/GCC/SMMU 基址、SID、
+  IOVA；lilac stock DTB 有 USB3 节点）+ 过 qualify 清单。
+  **风险**：作者标注"尚待完整内核链接和实机验收"，按高潜半成品对待，
+  主线内核稳定后再接，不插队；Y700（SM8750 同 SM8550 代）反而更近。
+- **WSL 工具已备份入库**：`research/wsl-tools/`（gensymvers_final.py、
+  harvest.py、harvest2.py、mkiosroot.sh、ramp_origin.py），
+  `hfsplus.ko` 备份到 `research/hfsplus.ko`（防 WSL 重置）。
+- **注意**：本机 WSL 有两个发行版，工具链在 **Ubuntu-22.04**（默认
+  `Ubuntu` 不是）；访问用 `wsl -d Ubuntu-22.04 -u root`。
+
+---
+
+## >>> 2026-10-26 20:07 【相机采集协议：只抓单帧，停用 grab_cam.py】<<<
+
+- 用户恢复 DroidCam 后实测：`http://192.168.68.57:4747/cam/1/frame.jpg`
+  单帧可用（`curl -m 15 -o now-cam2.jpg <URL>`）。
+- **`research/grab_cam.py` 永久停用**：它会打开视频流，导致 DroidCam
+  反复退出/崩溃。
+- **`/override` 只用于救活摄像头**（画面卡死或掉线时打一次），
+  **不是**每次抓图前的前置动作。
+- 抓图后直接 `Read` 本地 jpg 判读；不要连续高频抓帧。
 
 ---
 
@@ -55,6 +133,61 @@
 原 `ios-xperia-xz1c/AGENTS.md`（硬事实/规则手册，406 行）已**逐字并入**
 本文件末尾 `## 附录A`。仓库根目录的 AGENTS.md 已改为指路牌。
 `research/*/AGENTS.md` 是各上游项目自带工程日志，非本文件副本，保留。
+
+---
+
+## >>> 2026-10-26 19:47 【v197c 离线审计通过】<<<
+
+- 镜像 `shim-4k-v197c-pre-zap-gpmu-gzdtb.img` 审计：
+  - ADT memory-map：GPU-PM4/PFP/**GPMU**/ZAP-MDT/ZAP-SEG 全部存在，
+    PA 在 DRAM 内（0xa24e8000..0xa24fc000）；
+  - cmdline 末尾 `sweetgpu=14 sweetgpupause=20`；
+  - 内核含 `A540 pre-zap`、`a540 gpmu ...`、`a540 consumed` 标记。
+- 测试顺序不变：v196 → v197c → v195 → v194 → v193。
+- 手机仍关机/充电，USB 无枚举；恢复监控在跑。
+
+---
+
+## >>> 2026-10-26 19:45 【v197c：GPMU ring 游标修正】<<<
+
+- 复查发现 v197 的 GPMU 段把 `cp_rb_n` 重置为 0，但 CP 的 RPTR 已停在
+  第一次 ME_INIT 的末尾（~15），WPTR 回退 → CP 不会处理 GPMU 包。
+- 修正：GPMU 包**接着当前游标追加**（不重置），WPTR=新末尾；已重编
+  v197c，镜像 `shim-4k-v197c-pre-zap-gpmu-gzdtb.img`。
+- 其余 GPMU 内容（AGC 0x9807/36 dword、PWR_COL、CM3 释放/0xBABEFACE）
+  与 sagit 逐条对齐。
+- 手机仍关机/充电，USB 无枚举。
+
+---
+
+## >>> 2026-10-26 19:40 【v197：pre-zap A540 + GPMU】<<<
+
+- v197（level 14）：在 v196 的 **pre-zap A540 startup** 成功后，继续
+  按 sagit `AdrenoStartup::gpmu`：
+  - 从 `a540_gpmu.fw2`（裸 fw2：remaining/version/metadata+指令）生成
+    **CP type4 写 0x8800+** 的命令缓冲（gpu_alloc 连续页，页对齐）；
+  - GPMU 电压/阈值、AGC 共享寄存器协议（msg=0x9807，36 dword 负载）、
+    PWR_COL 配置；
+  - CP 包：SET_PROTECTED_MODE 0 → type4 批量写 → SET_PROTECTED_MODE 1；
+  - 释放 CM3（0xA8D8=0），等 `GPMUReady(0xA8E0)==0xBABEFACE`。
+- 镜像 `shim-4k-v197-pre-zap-gpmu-gzdtb.img`（含 GPU-GPMU blob）。
+- 测试顺序最终版：**v196（纯 pre-zap startup）→ v197（pre-zap+GPMU）
+  → v195（post-zap+HGCG+trust0）→ v194 → v193**。
+- 手机仍关机/充电；USB 无枚举。
+
+---
+
+## >>> 2026-10-26 19:30 【v196：按 sagit 顺序先 startup 后 zap】<<<
+
+- 对照 sagit bridge 发现顺序差异：bridge 是 **startup(reset/start/
+  gpmu) → PAS auth → 非安全**；我们之前是 **zap auth → startup**
+  （auth 会复位 GPU，顺序反了）。
+- v196（level 13）：跳过 zap，先跑 A540 startup（reset/configure/32K
+  ring/对齐 fw/ME_INIT），验证 secure 模式下 CP 能否取指。
+  镜像 `shim-4k-v196-pre-zap-gzdtb.img`；脚本默认改为 v196。
+- 测试顺序：v196（pre-zap）→ v195（post-zap+HGCG+trust0）→
+  v194（无 HGCG）→ v193（仅 secure CB）。
+- 手机仍关机/充电，USB 无枚举。
 
 ---
 
@@ -3324,6 +3457,7 @@ v130 首发件与自动化（cron/watcher）均已就绪。
 3. 破坏性刷写（userdata、分区覆写）前必须向用户确认，并明确区分：**内部 userdata ≠ SD 卡**。
 4. 不删除 `Backup/`、`research/`、`unlock/` 下任何产物。
 5. Windows + Git Bash 环境：`adb shell` 里所有以 `/` 开头的路径会被 MSYS 转义成 Windows 路径 —— **必须 `export MSYS_NO_PATHCONV=1`** 或用绝对 Windows 路径。
+6. **相机采集**：只用 `curl .../cam/1/frame.jpg` 抓单帧；**禁止再用 `research/grab_cam.py`**（会让 DroidCam 崩溃）。`/override` 仅在摄像头卡死/掉线时用于恢复，不作常规前置。
 
 ## 设备档案
 
@@ -3450,6 +3584,8 @@ fastboot getvar unlocked                    # → unlocked:yes
 
 - **DroidCam 屏幕直读（全自动，2026-10-24 新增）**：`http://192.168.68.57:4747/cam/1/frame.jpg`
   —— `curl -o /tmp/cam.jpg <URL>` 下载截图直接读屏，无需用户拍照。
+  **只抓单帧；不要用 `research/grab_cam.py`（会开流导致 DroidCam 崩溃）。
+  `/override` 仅当画面卡死/掉线时打一次用于恢复，不作常规前置。**
   注意：发射后**等 ~5s** 再截图（shim 屏要加载）；屏是蓝底白字横屏。
 - **屏幕回读**：shim 开机先把上一轮 PON 门铃（0x88e/0x88f）+ PST1/POST + 0114 起的
   `VEC/ESR/FAR/ELR`（IMEM cell `0x146bf680` 异常 dump，SRAM 跨热复位存活）打印在屏上 → 拍照即收割
