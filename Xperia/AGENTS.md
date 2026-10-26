@@ -27,11 +27,10 @@
 - **当前手机（2026-10-27 07:46）**：用户已按回 **fastboot**（蓝灯，
   `VID_0FCE&PID_0DDE`）。用户上班中；**红线：无人值守只跑
   level ≤10 的镜像，绝不让它进绿灯 E1F4**。
-- **下一动作**：boot **`shim-4k-v221-l10-bypass-usb-boot-gzdtb.img`**
-  （level 10 + `sweetgpubypass=1` + USB；SID0-only bypass）→
-  COM17 → `research/read_com.ps1` → grep `SID0 bypass` /
-  `CP consumed`。**若 consumed=1 → SMMU CB0 页表/翻译是 CP 拦路虎**；
-  若仍 0 → CP/环/ME_INIT 本身。
+- **下一动作**：level 10 + USB 调 SMMU CB0（安全）：先试
+  **TCR T0SZ=32**（sagit `64-input`）与 **SCTLR=0x1167**，再试
+  4KB 页表；用 `research/read_com.ps1` 读 `CP consumed`。
+  基线 v214：consumed=0、不复位。**不要写非 0 SID**。
 - **已知安全事实**：写 SMR/S2CR 的非 0 SID 会**复位 SoC**
   （v218/v220 实锤）；只有 SID0 的 SMR/S2CR 可安全写。
 - **相机采集（强制，双方法保留）**：
@@ -151,8 +150,14 @@ sweet/topaz/poplar/sagit/apollo/pandora/HakiOS/UniXNU/elden。
   断电，说明 **level 12 + USB 组合不安全**，原因未定（电量/
   USB-GPU 交互/secure 写）。**不要再无人值守跑 level 12。**
 - 下一步实验（安全，level 10）：**SID0 bypass**（`sweetgpubypass=1`
-  只写 S2CR0=1）。若 consumed=1 → SMMU CB0 页表/翻译问题；
-  若 0 → CP/环/ME_INIT 本身。
+  只写 S2CR0=1）。**已实机（07:50）**：bypass 写入成功、zap 全 0/0、
+  re-power OK，随后 **CP 测试阶段复位**（没到 consumed 行）。
+  说明 bypass 改变了 SMMU 行为但 TZ 不允许，不能作为方案。
+  **下一步**：在 level 10 调 CB0 页表/TCR/SCTLR（pre-zap 可写）：
+  - 试 TCR T0SZ=32（sagit 用 64-input）vs 现在的 28；
+  - 试 SCTLR=0x1167（sagit）vs 现在的 7；
+  - 或 4KB 页表替代 1GB block；每次用 level 10 + USB 读 consumed。
+  对照基线：v214（level 10，无 bypass）稳定 consumed=0、不复位。
 
 **D. 镜像清单（仓库根目录）**
 - `shim-4k-v221-l10-bypass-usb-boot-gzdtb.img`：**下一步**，level 10 +
