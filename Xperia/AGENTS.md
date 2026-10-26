@@ -48,11 +48,12 @@
 - **源码现状**：v197c（pre-zap + GPMU 游标修正）；v198 静态 ring
   补丁未生效（失败未写入），当前 ring 仍是 `kmem_alloc_contig`。
 - **下一动作（2026-10-27 早上）**：手机在 fastboot。先 boot
-  **`shim-4k-v210-gpu-morning-boot-gzdtb.img`**（level 12 + GPMU +
-  pause 150，无 USB 调试）→ `/cam/1/af` 对焦 → 在 60–140s 抓 1–2 张，
-  读 `a540 gpmu ready=` / `consumed=` / `post-gpmu` / `diag`。
-  PON 已证 v206 跑到 **step 0xb8**（a540 完整返回）。若这次再进充电
-  标志，用户醒着可按键；之后再决定是否做 PHY/role 专项。
+  **`shim-4k-v211-gpu-usb-boot-gzdtb.img`**（level 12 + GPMU +
+  pause 150 + `lilac_usbdbg=1`）→ 等 Windows 出现 COM17 →
+  `powershell -ExecutionPolicy Bypass -File research/read_com.ps1
+  -Port COM17 -Seconds 10 -Out <log>` 读实时内核日志，grep
+  `a540 gpmu ready` / `consumed` / `post-gpmu` / `diag`。
+  **不再需要相机**；若随后断电，日志已经拿到，你人在旁边可按键。
 - **打包铁律（2026-10-26 20:35 踩坑）**：`tools/mkpayload.py` 只产出
   **SWEETXNU payload**（裸文件，16.7MB），**不能直接 `xperable -I`**
   ——ABL 会报 `Invalid Boot image Header: No Media` 并留在 fastboot。
@@ -103,15 +104,16 @@ sweet/topaz/poplar/sagit/apollo/pandora/HakiOS/UniXNU/elden。
   另外 QSCRATCH GENERAL_CFG(+0x08) 的 PIPE-UTMI 时钟选择要
   **置 bit8 → 置 bit0|bit3 → 再清 bit8**（漏了清 bit8 就不出时钟）。
 - 实机：`lilac_usbdbg=1` + `sweetgpu=1` 启动后，Windows 出现
-  **COM17**，读到内核 console 流（本次 171,948 字节）。DWC3 命令接口
-  /枚举/日志全部工作。
-- **读串口注意**：SerialPort 默认 4KB 缓冲会丢字节（日志出现
-  “VERMEEER”/截断）。读取时设 `ReadBufferSize=1MB`、连续
-  `ReadExisting`，或降低 console 输出量（去掉 PAD 刷屏）。
-- 代码：`bsd/dev/vermeer_usb_debug.c`；boot-arg `lilac_usbdbg=1`
-  （默认关闭）。**下一版去掉 PAD/STEP 刷屏**，并把该通道用于 GPU
-  日志（`lilac_usbdbg=1 sweetgpu=12 ...`）。
-- 意义：**不再依赖相机读 panic/内核日志**；相机降级为物理抽查。
+  **COM17**，读到**从 Darwin 内核 banner 开始**的完整 console 流
+  （161KB，含 `SWEET GPU/SPMI`、`VERMEER USB: qusb pwr=0x23→0x22`、
+  `PIPE_UTMI_CLK cfg=0x0000000d`、`connected speed=0`、GET_DESCRIPTOR）。
+  **读法**：`powershell -ExecutionPolicy Bypass -File research/read_com.ps1
+  -Port COM17 -Seconds 8 -Out <log>`（1MB ReadBufferSize、DTR=1）。
+- 注意：console 环的 TX 可能重复尾部数据（日志里大量 PAD 重复），
+  grep 关键字仍然可靠；后续可精简 pad 输出。
+- **下一版 v211**：`shim-4k-v211-gpu-usb-boot-gzdtb.img` =
+  level 12 + GPMU + pause 150 + `lilac_usbdbg=1`。**明早用它**：
+  GPU 日志直接走 COM17，不再依赖相机（即使随后断电，日志已实时收到）。
 
 ---
 
