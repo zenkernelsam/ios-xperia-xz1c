@@ -197,3 +197,61 @@ launchd 之后接入，替掉相机通道做日常调试；PON/fbcon 保留兜�
 - WDT：探测 EL1 可写性（beacon 3 先行）
 - USB：DWC3@SM8750 基址 + SID + IOVA 窗口（填 `soc/Sm8998.h` 式表）
 - fastboot：max-download 上限、oem 命令集（elden PHASE0 有记录）
+
+
+---
+
+## 七、主机侧自动化层（2026-10-26 复审补记——此前漏记）
+
+三层之外还有一层 **L2.5 主机自动化**——这批工具此前散在
+`tools/`、`unattend/`、`research/`，统一登记：
+
+### 构建奴隶（Mac 侧，launchd 常驻）
+
+- `tools/mac-autobuild.sh` + `mac-autobuild-install.sh`：
+  launchd agent `com.xz1c.xnu-autobuild`，每 60s poll origin/main →
+  拉新 commit → 刷新 dxb/patches → 编 `kernel.development.sweet` →
+  落 `~/Library/CloudStorage/飞牛同步-Home-Nas/XNU/` + BUILD_STATUS。
+  **CI-free 持续集成**；`touch ~/xnu-autobuild.pause` 可暂停。
+- **Fn-Sync 通道** = Mac↔Windows 双向传送带（NAS Home 同步，
+  ~20s）——内核/物料投递不经过任何公网。
+- `tools/xnu-cc.py`：用 CI 日志回放单文件编译（本地验证补丁免整编）
+- `tools/validate-patches.sh`：干净树全套补丁 apply 自检
+- `tools/check-exports.py`：离线复现 xnu symbolset 检查
+
+### QEMU 预飞（改真机前必经）
+
+- `tools/qemu-sweet.py PAYLOAD OUTDIR [--secs N] [--gdb] [--live-serial]`：
+  在 QEMU virt 上重演 loader 的全过程（放段/置 ADT/boot_args/跳入口），
+  帧缓冲文本还能解码——**每次改动先 QEMU 过一遍再上真机**，
+  是"每轮修复都实机验证"前置的"先虚机验证"。
+
+### 取证扩展
+
+- `tools/sweet-crash.py`：**照片里的 CRASH 报告 → 符号化**
+  （配合 grab_cam 相机通道，从屏幕照片还原 bt/pc/lr 到 dyld cache
+  符号）——相机通道的解码终端。
+- `tools/sweet-log-pull.sh`：经 OrangeFox 读 userdata 尾部 4MiB
+  常驻 console ring——pstore 之外的另一条死后续命通道。
+- `tools/remotezip.py`：IPSW **单文件拉取**（HTTP range 读 zip 目录，
+  不用下整个 6GB 包）——Asset 通道提速关键。
+- `tools/sparsediff.py` / `patch-launchd-plist.py` /
+  `sweet-root-tweaks.py`：sparse 比对、launchd plist 改写、
+  根卷 bring-up 修改（跳 Setup/激活种子/关 watchdog daemon 等）。
+
+### 完整无人值守栈总览（lilac 实测形态）
+
+```
+[改代码] → validate-patches/xnu-cc（本地快速验证）
+        → QEMU virt 预飞（qemu-sweet.py, gdb/serial）
+        → Mac autobuild watcher（launchd 60s poll → Fn-Sync 投递）
+        → fire_harvest.sh（清 PON→补丁→fastboot boot→等自回→读尸）
+        → 复位后：DDR cells + PON + ramoops + sweet-log-pull
+        → 相机通道（grab_cam）+ sweet-crash.py 符号化照片里的 panic
+        → usbctl/watchdog/arm-xnu10（USB 抖动自愈 + 持久哨兵）
+        → 全程写 AGENTS.md/NOTES.md 证据链
+```
+
+**将来 Y700 直接复用**：把 mac-autobuild 的 watcher/pause 语义、
+qemu-sweet 的 virt 重演、sweet-crash 的照片符号化、remotezip 的
+IPSW 单文件拉取全部照搬——框架无关的主机侧工具链。

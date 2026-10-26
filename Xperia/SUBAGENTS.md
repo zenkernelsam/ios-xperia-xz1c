@@ -175,3 +175,9 @@
 - 可输出给该线的经验：UEFI 训 UFS link→XNU attach 复用、mountroot
   step-marker 仪表化、根卷制备坑、PON/DDR 取证方法论。
 - 本周优先：lilac 主线跑稳+优化（触摸/几何/GPU GLES 按既有顺序）。
+
+## 2026-10-26 19:00 检查点16（主机自动化层补记完成）
+- METHOD-DEBUG-PORTABLE.md 增"第七节：主机侧自动化层"——
+  mac-autobuild watcher、Fn-Sync 通道、qemu-sweet 预飞、
+  sweet-crash 照片符号化、sweet-log-pull、remotezip 单文件拉取。
+- lilac 完整无人值守栈已画成总览图；Y700 可直接复用框架无关层。
