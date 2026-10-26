@@ -151,10 +151,12 @@ sweet/topaz/poplar/sagit/apollo/pandora/HakiOS/UniXNU/elden。
     → `DCTL|=RUN`。
   - 已按上述完整重写（lilac QSCRATCH=0x0A8F8800），epcmd 仍 50ms
     超时（id=5533300a、gctl=00112000、dctl=10f00000）。
-    **剩余怀疑：MSM8998 QUSB2 PHY(0x0C012000) 被 PHYSOFTRST 复位后
-    没有 PLL/power-up 序列，UTMI 时钟未恢复**；ABL 继承假设只在
-    “不复位 PHY”时成立。下一专项：QUSB2 PHY init（或跳过 PHYSOFTRST
-    只做 DCTL 软复位）＋读 QUSB2 PLL_STATUS。
+    **跳过 PHYSOFTRST（保留 ABL 训好的 PHY）也仍超时**；补上
+    **QSCRATCH GENERAL_CFG(+0x08) 的 PIPE-UTMI 时钟选择**
+    （bit8 置位→bit0|bit3，dwc3_qcom_select_utmi_clk）后**仍超时**。
+    **结论：MSM8998 的 DWC3 wrapper/PHY 组合需要更多专用寄存器
+    资料（QSCRATCH role/UTMI 细节、QUSB2 PLL 状态），今晚停止盲试；
+    代码保留、boot-arg 默认关闭。**
   - 测试镜像：`shim-4k-usbdbg11-boot-gzdtb.img`（最新失败版，留档）。
   - 测试镜像：`shim-4k-usbdbg5-boot-gzdtb.img`（GPU `sweetgpu=1` +
     `sweetgpupause=60` + `lilac_usbdbg=1`，不碰 GPU 寄存器）。
