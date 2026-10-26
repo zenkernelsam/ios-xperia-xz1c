@@ -109,6 +109,11 @@ sweet/topaz/poplar/sagit/apollo/pandora/HakiOS/UniXNU/elden。
   `a540 gpmu/consumed/diag`，无需相机。
 - 读串口建议：boot 后等 COM17 出现（~40s），读 8–10s；GPU 段因
   15s SPMI 延时会晚到，必要时读第二次。
+- **level 9 验证**（`shim-4k-v213-gpu9-usb-boot-gzdtb.img`）：
+  USB 日志完整看到 SMMU 恒等映射成功——`SMR0=0x80000000`、
+  `S2CR0=0`、`CBAR0=0x10000`、`CBA2R0=1`、`CB0 SCTLR=0x7`、
+  `TCR=0x80001c`、`TTBR0=0xa1fb3000`、`FSR=0x400`。pre-auth
+  SMMU 与 USB 通道共存，早上 v211 的日志读取无后顾之忧。
 
 ---
 
