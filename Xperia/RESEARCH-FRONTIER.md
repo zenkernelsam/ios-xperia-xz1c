@@ -671,3 +671,21 @@ Android 自愈。即"Android 必须保持可启动"约束下的双系统分区�
   backboardd/SpringBoard/app 全 GPU 渲染，滑屏 20-26fps；
   PMIC reboot reason 回 fastboot 的路由与我们同款。
 - UniXNU-Pagani_SM8750 +1（build 48 boot image + readback）。
+
+
+## 22. UniXNU org kit 大爆发（2026-10-26 晚，13 个新仓入库）
+
+UniXNU 把驱动栈拆成独立仓库公开（均含 AGENTS.md 工程记录）：
+
+- `QcomGeniSpi` — GENI SPI 驱动（触摸/外设通道，lilac 也可参考）
+- `Ath12kWifi` — ath12k Wi-Fi（QCA 系，Y700/多数新机的 WiFi 芯片族）
+- `AppleKeyStoreState` — AKS 密钥存储状态机（sagit fake AKS 同期出现）
+- `VerifiedRoot` — verified root/安全链相关
+- `GopFramebuffer` — GOP/Legacy/MobileDisplay 呈现层（UEFI→XNU 显示桥）
+- `ShengNovatekTouch`/`ShengHidInput`/`ShengPreflight` — 触摸/HID/预检
+- `uefi-sheng`/`UniXNU-sm8550-common`/`VirtioMmioBlock`/`XnuPrelink` —
+  UEFI、SoC 公共件、virtio、内核预链接
+- DarwinBoot clone 失败（可能私有/改名）
+
+均为 SM8550 世代为主，Y700（UEFI 路线）直接受益；QcomGeniSpi/
+GopFramebuffer 的寄存器流程对 lilac 触摸/显示也有读法价值。
