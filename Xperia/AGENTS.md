@@ -92,6 +92,35 @@ sweet/topaz/poplar/sagit/apollo/pandora/HakiOS/UniXNU/elden。
 
 ---
 
+## >>> 2026-10-26 22:36 【v206：post-auth 也只走非安全 CB0】<<<
+
+- v205（删除 carveout）实机：boot 后 **~70s 复位回 fastboot**（带安全 shim
+  路由）。说明 carveout 删除后终于走到 `sweet_a540_start(secure_cb=1)`，
+  而 **post-auth 写 secure CB1/2 与 SMMU 0x68/0x70 仍会触发安全复位**
+  ——安全世界在 PAS auth 后也没把 SMMU secure 寄存器交给我们。
+- v206：post-zap 调用改为 `sweet_a540_start(0)`，全程只用非安全 CB0
+  （CP 的 SID0 走 CB0，足够）；不再写 secure CB/0x68/0x70。
+- 判读：若 v206 不再 70s 复位并打印 `a540 gpmu ready` / `consumed`，
+  则安全 CB 假设实锤；若仍复位，下一步查 RBBM 软复位/CP_PROTECT 等。
+
+---
+
+## >>> 2026-10-26 22:16 【v204 死点实锤：zap 后的 carveout 写入】<<<
+
+- v204（level 12 + GPMU + 诊断）实机画面定格在 `step 0x91` 之后：
+  zap 成功 → 随后进入 `if (level >= 11 && zap_ok)` 的 **carveout 方案**：
+  `ml_io_map(0x95200000, 1MB)` 后把 PM4/PFP 写进 carve+0x10000/0x20000。
+  安全 carveout 只映射已认证的 8KB 段，主机写直接挂总线（此前已实锤
+  data abort），并让 CPU 卡死，WDT 也不一定拉回。
+- **v205 修复**：删除整个 carveout 分支，统一用 `kvtophys` 的普通
+  ring/ucode/scratch（`cp_ring` / `cp_scratch`）继续 CP 测试与 A540
+  start。镜像：`shim-4k-v205-nocarve-boot-gzdtb.img`（level 12 +
+  GPMU + 诊断，pause 150）。
+- 判读：如果 v205 能过 `step 0x92..0x97` 并打印 `a540 gpmu ready` /
+  `consumed`，就说明 carveout 是唯一剩下的死点。
+
+---
+
 ## >>> 2026-10-26 21:50 【v203 里程碑：认证后启动 + GPMU 不复位，跑满 300s】<<<
 
 - `shim-4k-v203-postzap-gpmu-boot-gzdtb.img`（level 12 = zap/auth →

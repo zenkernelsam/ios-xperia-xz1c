@@ -47,6 +47,6 @@ for spec in 70; do
 	echo "$(date +%T) t=${spec}s fastboot=$N" >> "$LOG"
 	last=$spec
 done
-for i in $(seq 1 20); do sleep 2; known=$(fastboot devices 2>/dev/null | grep -c BH905ND69G); echo "$(date +%T) tail fastboot=$known" >> "$LOG"; done
+for i in $(seq 1 5); do sleep 2; known=$(fastboot devices 2>/dev/null | grep -c BH905ND69G); echo "$(date +%T) tail fastboot=$known" >> "$LOG"; done
 cat "$LOG"
 ls -l "$TMP/$TAG"-70.jpg 2>/dev/null
