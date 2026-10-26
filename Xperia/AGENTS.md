@@ -24,9 +24,10 @@
      / `shim-4k-v197c-...`（20s 版）
   4) `shim-4k-v195-hwcg-gzdtb.img` / `v194-trust0` / `v193-secure-cb`
 - **一键脚本**：`research/boot_v193.sh`（默认 v196；可传镜像名）。
-- **当前手机（2026-10-26 20:42）**：人工已送回 **fastboot**（蓝灯）。
-  Android 会卡在 docomo 咨询页、adb 拉不起来；**必须保证复位回
-  fastboot**（内核 probe 入口已加 `0x88f=0x06` 路由，v198c 起生效）。
+- **当前手机（2026-10-27 03:04）**：**E1F4 充电模式**
+  （VID_0FCE&PID_E1F4，黑屏+绿灯）。原因：v217（level 12 +
+  GPMU + halt-after-b8）实机触发**断电**，非复位。**需人工按一次
+  电源键**恢复（必要时电源+音量上 ~10s 回 fastboot）。
 - **相机采集（强制，双方法保留）**：
   - **方法 A（旧，保留）**：`/cam/1/frame.jpg` 单帧；
   - **方法 B（2026-10-26 新增，首选）**：开 `/video?1280x720` 拉
@@ -47,12 +48,13 @@
   成功 push（main==origin/main）**，Mac 工作区干净（仅 .DS_Store）。
 - **源码现状**：v197c（pre-zap + GPMU 游标修正）；v198 静态 ring
   补丁未生效（失败未写入），当前 ring 仍是 `kmem_alloc_contig`。
-- **下一动作（2026-10-27 早上）**：手机在 fastboot。先 boot
-  **`shim-4k-v215-gpu-readback-usb-boot-gzdtb.img`**（level 12 +
-  GPMU + pause 150 + `lilac_usbdbg=1` + 新增 RB/PFP/PM4 基址与
-  GPMU 读回）→ 等 COM17 → `research/read_com.ps1` 读日志，
-  grep `a540`（gpmu ready / consumed / post-gpmu / rb / bases /
-  diag）。**不需要相机**；若随后断电，日志已拿到，人在旁边可按键。
+- **下一动作（2026-10-27 早上）**：手机在 **E1F4 充电模式**。
+  1) 人工按电源键开机；若进 Android，电源+音量上 ~10s 回 fastboot。
+  2) 用户在旁时再测：boot **`shim-4k-v215-gpu-readback-usb-boot-gzdtb.img`**
+     （level 12 + GPMU + pause 150 + USB 日志），等 COM17 读日志，
+     grep `a540`（gpmu ready / consumed / post-gpmu / rb / bases /
+     diag）；**随时准备按电源键**（level ≥12 有断电风险）。
+  3) 无人值守只允许 levels ≤10 的镜像。
 - **打包铁律（2026-10-26 20:35 踩坑）**：`tools/mkpayload.py` 只产出
   **SWEETXNU payload**（裸文件，16.7MB），**不能直接 `xperable -I`**
   ——ABL 会报 `Invalid Boot image Header: No Media` 并留在 fastboot。
@@ -95,6 +97,24 @@ sweet/topaz/poplar/sagit/apollo/pandora/HakiOS/UniXNU/elden。
 
 ---
 
+## >>> 2026-10-27 03:04 【事故：v217 A540 测试 → E1F4 充电模式】<<<
+
+- 测试件：`shim-4k-v217-haltb8-usb-boot-gzdtb.img`（level 12 +
+  GPMU + `lilac_usbdbg=1` + `sweetgpuhalt=1`，halt 放在 b8 之后）。
+- 结果：手机进入 **E1F4 充电模式**（`VID_0FCE&PID_E1F4`，
+  黑屏+绿灯），不是 fastboot。**需人工按电源键**。
+- 结论/红线：
+  1) **A540/GPMU 路径仍可能断电**，halt 放 b8 后也没能避免；
+     之前 PON timing 解码的 b8 结论不足以证明安全。
+  2) **level ≥ 12 的任何镜像都不得无人值守运行**；
+     levels 7/9/10 + USB 是安全的（已验证）。
+  3) 断电后的自动恢复仍未解决（RTC/PON auto-power 未验证）。
+- 早上恢复：按电源键开机；若停在 Android，按电源+音量上 ~10s
+  回 fastboot。然后先用 v215（或不带 halt 的 level 12）**在有人
+  值守下**重测，随时准备按键。
+
+---
+
 ## >>> 2026-10-27 02:22 【GPU + USB 联合验证（level 7）】<<<
 
 - `shim-4k-v212-gpu7-usb-boot-gzdtb.img`（`sweetgpu=7` +
@@ -126,6 +146,14 @@ sweet/topaz/poplar/sagit/apollo/pandora/HakiOS/UniXNU/elden。
   致命写在 ~50s 内触发复位，且发生得比日志经 USB 环送出更快。
   `sweetgpuhalt` 未执行到。下一次用 v215（无 halt）在有人值守时
   重测，并可用多次短读抢在复位前拿到 a540 行。
+- **PON timing 解码 v216**：用 timing shim（4s/step）配无 GPU payload
+  做「步骤读取器」`shim-4k-pon-reader-boot-gzdtb.img`，实测回 fastboot
+  =106s；基线约 74s → 延时 ≈32s → **最后 step = 0xb8**。
+  **结论：A540 start + GPMU 已完整返回，致命复位在 b8 之后的
+  返回/新增读回阶段**。
+- **v217**：`sweetgpuhalt` 移到 b8 之后立即驻留（skip 后续读回），
+  这样既保留 `gpmu ready/consumed/diag` 日志，又避开 b8 后的复位；
+  WDT/`sweetar` 仍会回 fastboot。
 
 ---
 
