@@ -24,10 +24,16 @@
      / `shim-4k-v197c-...`（20s 版）
   4) `shim-4k-v195-hwcg-gzdtb.img` / `v194-trust0` / `v193-secure-cb`
 - **一键脚本**：`research/boot_v193.sh`（默认 v196；可传镜像名）。
-- **当前手机（2026-10-27 03:04）**：**E1F4 充电模式**
-  （VID_0FCE&PID_E1F4，黑屏+绿灯）。原因：v217（level 12 +
-  GPMU + halt-after-b8）实机触发**断电**，非复位。**需人工按一次
-  电源键**恢复（必要时电源+音量上 ~10s 回 fastboot）。
+- **当前手机（2026-10-27 07:46）**：用户已按回 **fastboot**（蓝灯，
+  `VID_0FCE&PID_0DDE`）。用户上班中；**红线：无人值守只跑
+  level ≤10 的镜像，绝不让它进绿灯 E1F4**。
+- **下一动作**：boot **`shim-4k-v221-l10-bypass-usb-boot-gzdtb.img`**
+  （level 10 + `sweetgpubypass=1` + USB；SID0-only bypass）→
+  COM17 → `research/read_com.ps1` → grep `SID0 bypass` /
+  `CP consumed`。**若 consumed=1 → SMMU CB0 页表/翻译是 CP 拦路虎**；
+  若仍 0 → CP/环/ME_INIT 本身。
+- **已知安全事实**：写 SMR/S2CR 的非 0 SID 会**复位 SoC**
+  （v218/v220 实锤）；只有 SID0 的 SMR/S2CR 可安全写。
 - **相机采集（强制，双方法保留）**：
   - **方法 A（旧，保留）**：`/cam/1/frame.jpg` 单帧；
   - **方法 B（2026-10-26 新增，首选）**：开 `/video?1280x720` 拉
@@ -94,6 +100,95 @@ sweet/topaz/poplar/sagit/apollo/pandora/HakiOS/UniXNU/elden。
   差异全录档（FRONTIER §20）——**Y700/A830 的近乎 1:1 模板**。
 - `research/UniXNU-picasso`：UEFI RAM-boot 无刷机改 GPT 切分区。
 - QcomXnuUsbDebug 串口栈群友在移植中；对 lilac 建议等内核稳定后接。
+
+---
+
+## >>> 2026-10-27 07:46 【COMPACT 交接：GPU/USB/CP 全状态】<<<
+
+**A. 手机与红线**
+- fastboot（蓝灯，`VID_0FCE&PID_0DDE`）；用户上班，无人值守。
+- **无人值守只跑 level ≤10**（已验证安全）；**level ≥12 可断电进
+  绿灯 E1F4**，必须有人按键，只在用户在场时测。
+- 充电标志 = 断电，不是复位；软件无法自恢复。
+
+**B. USB CDC 内核日志通道（已打通，重大成果）**
+- 驱动：`dxb/xnu/bsd/dev/vermeer_usb_debug.c`、`vermeer_debug.c`、
+  `vermeer_log_ring.h`、`vermeer_usb_protocol.h`；console hooks 在
+  `osfmk/console/serial_console.c`、`pexpert/arm/pe_kprintf.c`；
+  `bsd_init.c` 在 sweet_gpu_probe 前调用；boot-arg **`lilac_usbdbg=1`**
+  （默认关闭，主线零影响）。
+- lilac 适配关键（真机验证）：
+  1) DWC3 `0x0A800000`，无 SMMU，DMA 直打 PA（32 位、16KB 对齐）；
+  2) **QUSB2 PHY** `0x0C012000`：ABL 留守 `PWR_CTRL1(0x210).POWER_DOWN=1`；
+     写 `(pwr&~1)|CLAMP_N_EN(2)`，等 `PLL_STATUS(0x1A0)`；
+  3) **QSCRATCH** `0x0A8F8800`：`GENERAL_CFG+0x08` 置 bit8 → 置
+     bit0|bit3 → **再清 bit8**（PIPE clock 选 UTMI，漏清 bit8 就没时钟）；
+  4) DWC3 复位：GCTL.CoreSoftReset=**bit11**、DCTL.CSFTRST=**bit30**、
+     PHYSOFTRST=**bit31**；epcmd 轮询 50ms；VBUS override
+     `HS+0x10 bit20/28`、`SS+0x30 bit24`；
+  5) 参考实现：`research/Bergamota/enxerto/usb_dwc3.c`（真机验收）。
+- 实测：Windows 出现 **COM17**，从 Darwin banner 起完整 console；
+  已用它验证 level 7/9/10 的 GPU 日志。读法：
+  `powershell -ExecutionPolicy Bypass -File research/read_com.ps1
+  -Port COM17 -Seconds 10 -Out <log>`（1MB 缓冲、DTR）。
+- **复位后 fastboot USB 需 1–2 分钟再枚举**（蓝灯常亮），不是砖。
+- 注意：console TX 可能重复尾部数据（日志里大量 PAD），grep 可靠。
+
+**C. GPU/CP 现状（截至 07:46）**
+- 已验证（USB 日志，全部安全）：
+  - level 7：S1/S4 900mV、GDSC 0xa0222000、PLL lock=1
+    （mode=0xd0000005）、RCG cfg=0x101、RBBM_STATUS=0x1；
+  - level 9：SMMU 恒等映射 SMR0=0x80000000、S2CR0=0、
+    CBAR0=0x10000、CB0 SCTLR=0x7、TCR=0x80001c、
+    TTBR0=0xa1fb3000、FSR=0x400；
+  - level 10：zap 全 0/0（init_image/mem_setup/auth_and_reset）、
+    re-power OK、CP 测试 **consumed=0 RPTR=0 WPTR=14 scratch=0、
+    ME_CNTL=0x404 RBBM=0xc00003c1 HW_FAULT=0**。
+- **关键新发现**：写 **非 0 SID 的 SMR/S2CR 会复位 SoC**
+  （v218/v220 实锤）；**只有 SID0 可安全写**。multi-SID 假设作废。
+- A540 路径：v206（level 12，无 USB）PON 解码到最后 step=0xb8
+  （A540 start 完成）；但 v216/v217（level 12 + USB）在 ~50s 复位/
+  断电，说明 **level 12 + USB 组合不安全**，原因未定（电量/
+  USB-GPU 交互/secure 写）。**不要再无人值守跑 level 12。**
+- 下一步实验（安全，level 10）：**SID0 bypass**（`sweetgpubypass=1`
+  只写 S2CR0=1）。若 consumed=1 → SMMU CB0 页表/翻译问题；
+  若 0 → CP/环/ME_INIT 本身。
+
+**D. 镜像清单（仓库根目录）**
+- `shim-4k-v221-l10-bypass-usb-boot-gzdtb.img`：**下一步**，level 10 +
+  SID0 bypass + USB（当前内核 07:45 编好，需打包）。
+- `shim-4k-v214-gpu10-usb-boot-gzdtb.img`：level 10 对照（安全，
+  consumed=0 基线）。
+- `shim-4k-v215-gpu-readback-usb-boot-gzdtb.img`：level 12 + GPMU +
+  USB + 读回（有人值守才用）。
+- `shim-4k-v218-multisid-usb-boot-gzdtb.img`：**危险，会复位**（多 SID）。
+- `shim-4k-v219-bypass-usb-boot-gzdtb.img`：**危险**（16 SID bypass）。
+- `shim-4k-v212-gpu7-usb...`、`v213-gpu9-usb...`：level 7/9 安全验证。
+- `shim-4k-v216/v217...`：halt 实验（v217 导致 E1F4，勿用）。
+
+**E. 构建/打包/发弹**
+- 内核：Mac `~/Desktop/ios-xperia-xz1c/dxb`，
+  `rm -f build/xnu.obj/kernel.development.sweet && INCREMENTAL=1 ./build.sh`
+  （PATH 需 `/usr/local/bin`）。产物
+  `build/xnu.obj/DEVELOPMENT_ARM64_SWEET/kernel.development.sweet`。
+- 打包：`tools/mkpayload.py KERNEL /tmp/adt-v144.bin OUT --cmdline "..."`
+  （GPU blob: GPU-PM4/PFP/ZAP-MDT/ZAP-SEG/GPMU）。
+- 封 Android boot image：`research/repack_boot.py <container> <payload> <out>`
+  （容器用 `shim-4k-v198c-serr-boot-gzdtb.img`，ramdisk 偏移 495616）。
+- 发弹：`cd unlock && ./xperable.exe -B -U -s 0xf49880 -x -4 -6`
+  必须 2/2 `patched successfully`；stall 就 `fastboot reboot bootloader`
+  刷新；只发一发 `-I ../<img> -1 -c boot -1`。
+- 取日志：等 COM17（~40s）→ `research/read_com.ps1`；GPU 段因 15s
+  SPMI 延时会晚到，可读第二次。
+
+**F. 历史/待办**
+- iOS 16 已从 UFS 根启动到 GUI（hello）；GPU CP 是当前唯一硬卡点。
+- 触摸（QUP5 0xc179000 / RMI4 F11 / 从机 0x2c）、几何
+  （canvas CFData 4B、1125×2436 居中）、Mesa freedreno FD540 +
+  sweetgl 注入、LSE 模拟器均待后续。
+- 断电自动恢复（RTC/PON auto-power）未实现；PM8998 用 PM8941 RTC
+  布局（SID0/base 0x6000，控制 0x6046 bit7，秒 0x6048），写 PMIC
+  需有人值守。
 
 ---
 
