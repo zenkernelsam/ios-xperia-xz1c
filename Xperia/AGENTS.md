@@ -97,6 +97,21 @@ sweet/topaz/poplar/sagit/apollo/pandora/HakiOS/UniXNU/elden。
 
 ---
 
+## >>> 2026-10-27 03:06 【CP 取指新假设：SMMU stream ID ≠ 0 → v218】<<<
+
+- 对照 sagit configure：A540 的 SECVID_TSB、12 个 ADDR_MODE_CNTL、
+  18 条 CP_PROTECT、HGCG 我们都有；复位/启动顺序也一致。
+- 新假设：**CP 的 SMMU stream ID 可能不是 0**。我们此前只给 SID0
+  建了恒等映射（SMR0/S2CR0），若 CP 用 SID1..15，翻译失败 →
+  RPTR 永远 0（与 level 10 观测一致）。
+- v218：level>=8 的 identity 段把 **SID 1..15 也映射到 CB0 恒等**
+  （SMR=valid|sid，S2CR=0）。安全（无 GPU 写），为早上有人值守
+  测试准备。
+- 镜像：`shim-4k-v218-multisid-usb-boot-gzdtb.img`（level 12 +
+  GPMU + pause 150 + USB，无 halt）。**不在无人值守时启动**。
+
+---
+
 ## >>> 2026-10-27 03:04 【事故：v217 A540 测试 → E1F4 充电模式】<<<
 
 - 测试件：`shim-4k-v217-haltb8-usb-boot-gzdtb.img`（level 12 +
