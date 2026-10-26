@@ -131,3 +131,47 @@
 - 移植条件：固件 DEVICE 模式 USB（lilac ABL 已满足）+ soc/Sm8998.h
   常量表 + qualify 验证。早期项目未经真机验收，按高潜半成品对待。
 - 详情 RESEARCH-FRONTIER §19。
+
+## 2026-10-26 16:30 检查点10（data-a-live = 生态最远 port）
+- research/data-a-live：pandora/SM8850/A840，GPU 全合成桌面 110fps，
+  8核+ADSP，boot_b 开机菜单双系统，Linux 侧 Turnip/Metal 全构建链。
+  Y700 A830 近乎 1:1 参照（同 gen8）；GPU_PLAN.md 是 A8XX 移植圣经。
+- research/UniXNU-picasso：UEFI RAM-boot 无刷机改 GPT 切 unixnu 分区。
+- 群友在移植 QcomXnuUsbDebug 串口栈。
+
+## 2026-10-26 17:00 检查点11（HakiOS 公开 + soc-args.py）
+- hackios-xnu-kernel 重构公开为 HakiOS（新历史，本地 hakios-v2 分支）；
+  tools/soc-args.py 从 DTB 自动出全部 soc_* 常量 = 移植常量表现成实现。
+- sagit fake AKS + 合成手势；apollo CA bridge 纹理函数表；flame A640
+  Metal 实机 20-26fps。
+
+## 2026-10-26 17:30 检查点12（UniXNU kit 爆发）
+- 13 个 UniXNU kit 新仓入 research/（GENI SPI/ath12k WiFi/AKS/GOP FB/
+  Novatek touch/HID/preflight/uefi-sheng/sm8550-common/virtio/prelink）。
+- Y700 UEFI 路线直接受益；lilac 可读 GENI SPI/GOP 参照。
+
+## 2026-10-26 17:50 检查点13（UniXNU 设备总表）
+- SM8750 最前=oneplus13t(XNU S1-S6,卡 root device)；无一台挂根成功。
+- lilac 的 sweet-UFS root 经验=SM8750 生态缺口知识（我们反而领先）。
+- cheeseburger(MSM8998)在 UniXNU 达 XNU entry=我们 SoC 可 UEFI 的证明。
+
+## 2026-10-26 18:00 检查点14（elden=Y700 本机 UniXNU port 已在）
+- research/UNIXNU_elden：TB322FC 格式2设备仓，UEFI菜单/GOP/按键/FAT
+  已两次实机冷启动；57补丁+4KiB XNU+prelink kernel.macho 已备好；
+  目标 iPadOS17.7.11/j120ap；未到 DarwinBoot/XNU 实机=接力点。
+- 新 clone：UniXNU-pdx203（Sony SM8250）、fairlady、cheeseburger
+  （MSM8998 UEFI 实证）。myron 勘误=K90 Pro Max(SM8850)。
+
+## 2026-10-26 18:30 检查点15（PORTING-BIBLE 熔炉建成）
+- 新文档 `PORTING-BIBLE.md`：全生态经验按 9 阶段炼化索引
+  （情报→启动链→内核→存储→显示→输入→GPU→遥测→长期件），
+  每条"坑→解法→代码出处"。代号速查表在文末。
+- 文档三角定位：AGENTS=日志、FRONTIER=动态、BIBLE=方法索引、
+  METHOD-DEBUG=无串口子集。
+
+## 2026-10-26 18:45 检查点15b（Y700 计划定案）
+- 用户定：周末晚些 fork `jerry-2009/UNIXNU_elden` 直接续冲。
+- 接力点 = DarwinBoot 打包 → XNU 实机首启 → root device（他们未到）。
+- 可输出给该线的经验：UEFI 训 UFS link→XNU attach 复用、mountroot
+  step-marker 仪表化、根卷制备坑、PON/DDR 取证方法论。
+- 本周优先：lilac 主线跑稳+优化（触摸/几何/GPU GLES 按既有顺序）。
