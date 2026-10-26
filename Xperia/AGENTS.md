@@ -111,6 +111,9 @@ sweet/topaz/poplar/sagit/apollo/pandora/HakiOS/UniXNU/elden。
   -Port COM17 -Seconds 8 -Out <log>`（1MB ReadBufferSize、DTR=1）。
 - 注意：console 环的 TX 可能重复尾部数据（日志里大量 PAD 重复），
   grep 关键字仍然可靠；后续可精简 pad 输出。
+- **复位后的 USB 再枚举需要 1–2 分钟**（DWC3 被接管后 ABL 重新初始化
+  较慢）；期间 `fastboot devices` 为空、蓝灯常亮，**不是砖**，等
+  1–2 分钟即可。若超过 3 分钟仍无枚举，再人工电源键。
 - **下一版 v211**：`shim-4k-v211-gpu-usb-boot-gzdtb.img` =
   level 12 + GPMU + pause 150 + `lilac_usbdbg=1`。**明早用它**：
   GPU 日志直接走 COM17，不再依赖相机（即使随后断电，日志已实时收到）。
