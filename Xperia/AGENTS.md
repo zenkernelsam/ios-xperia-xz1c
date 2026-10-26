@@ -126,6 +126,8 @@ sweetswipecount=20 sweetgpu=13 sweetgpupause=60" \
   cmdline `sweetgpu=14 sweetgpupause=60`。
 
 **3. 发弹与取数（Windows）**
+- 一键：`bash research/run_gpu_test.sh <img> <tag>`（自动 patch 重试、
+  发弹、28 张连拍、USB 时间线；patch 不到 2/2 拒绝发弹）。
 1) `fastboot devices` 必须看到 `BH905ND69G`；
 2) `cd unlock && ./xperable.exe -B -U -s 0xf49880 -x -4 -6`
    → **必须 2/2 `patched successfully`**；stall 就
