@@ -102,6 +102,11 @@ sweet/topaz/poplar/sagit/apollo/pandora/HakiOS/UniXNU/elden。
   （CP 的 SID0 走 CB0，足够）；不再写 secure CB/0x68/0x70。
 - 判读：若 v206 不再 70s 复位并打印 `a540 gpmu ready` / `consumed`，
   则安全 CB 假设实锤；若仍复位，下一步查 RBBM 软复位/CP_PROTECT 等。
+- **v206 实机（22:42）**：boot 后 ~50s 内就回 fastboot（蓝灯），
+  比 v205 更早，且画面 blur 无日志。两个新怀疑：
+  ① 电池电量低，GPU 上电/PLL 瞬间电流导致 brownout（此前绿灯充电、
+  多次长测）；② v206 改了 post-zap 参数后更早碰到另一处复位。
+  **下一步：先充满电再测**，并在 35s/45s 各抓一张定位复位前最后画面。
 
 ---
 
