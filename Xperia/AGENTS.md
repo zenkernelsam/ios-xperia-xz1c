@@ -48,12 +48,11 @@
 - **源码现状**：v197c（pre-zap + GPMU 游标修正）；v198 静态 ring
   补丁未生效（失败未写入），当前 ring 仍是 `kmem_alloc_contig`。
 - **下一动作（2026-10-27 早上）**：手机在 fastboot。先 boot
-  **`shim-4k-v211-gpu-usb-boot-gzdtb.img`**（level 12 + GPMU +
-  pause 150 + `lilac_usbdbg=1`）→ 等 Windows 出现 COM17 →
-  `powershell -ExecutionPolicy Bypass -File research/read_com.ps1
-  -Port COM17 -Seconds 10 -Out <log>` 读实时内核日志，grep
-  `a540 gpmu ready` / `consumed` / `post-gpmu` / `diag`。
-  **不再需要相机**；若随后断电，日志已经拿到，你人在旁边可按键。
+  **`shim-4k-v215-gpu-readback-usb-boot-gzdtb.img`**（level 12 +
+  GPMU + pause 150 + `lilac_usbdbg=1` + 新增 RB/PFP/PM4 基址与
+  GPMU 读回）→ 等 COM17 → `research/read_com.ps1` 读日志，
+  grep `a540`（gpmu ready / consumed / post-gpmu / rb / bases /
+  diag）。**不需要相机**；若随后断电，日志已拿到，人在旁边可按键。
 - **打包铁律（2026-10-26 20:35 踩坑）**：`tools/mkpayload.py` 只产出
   **SWEETXNU payload**（裸文件，16.7MB），**不能直接 `xperable -I`**
   ——ABL 会报 `Invalid Boot image Header: No Media` 并留在 fastboot。
