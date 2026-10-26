@@ -114,6 +114,13 @@ sweet/topaz/poplar/sagit/apollo/pandora/HakiOS/UniXNU/elden。
   `S2CR0=0`、`CBAR0=0x10000`、`CBA2R0=1`、`CB0 SCTLR=0x7`、
   `TCR=0x80001c`、`TTBR0=0xa1fb3000`、`FSR=0x400`。pre-auth
   SMMU 与 USB 通道共存，早上 v211 的日志读取无后顾之忧。
+- **level 10 验证**（`shim-4k-v214-gpu10-usb-boot-gzdtb.img`）：
+  USB 日志覆盖 zap 全程（`init_image 0/0`、`mem_setup 0/0`、
+  `auth_and_reset 0/0`、`zap OK`）、re-power、CP 测试：
+  `CP consumed=0 RPTR=0 WPTR=14 scratch=0`、
+  `ME_CNTL=0x404 RBBM=0xc00003c1 HW_FAULT=0`。
+  level 10 未跑 A540/GPMU，CP 不取指符合预期；早上 v211 才测
+  A540 start + GPMU。
 
 ---
 
