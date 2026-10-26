@@ -689,3 +689,32 @@ UniXNU 把驱动栈拆成独立仓库公开（均含 AGENTS.md 工程记录）�
 
 均为 SM8550 世代为主，Y700（UEFI 路线）直接受益；QcomGeniSpi/
 GopFramebuffer 的寄存器流程对 lilac 触摸/显示也有读法价值。
+
+
+## 23. UniXNU 官方设备总表（docs/devices/index.md，33 台）
+
+**SM8750 战线（Y700 同芯片，按进度排序）**：
+| 设备 | 状态 | 维护者 |
+|---|---|---|
+| **oneplus13t**（一加13T/Pagani） | **XNU S1→S6 已到**，root device search panic | IssacL04 |
+| hummer（一加 Ace5 Pro） | UEFI 层通，XNU CI 试跑 | 2426120557 |
+| dada（小米15） | UEFI 固件通，XNU 未跑 | 7Night-kqx |
+| piano（小米 Pad8 Pro） | 内核 CI 编译+prelink，未上平板 | code002-2 |
+| erhai（一加 Pad2 Pro） | XNU entry bring-up | wally001012-cyber |
+
+**关键情报**：SM8750 全军**还没有一台挂过根**——卡点就是
+oneplus13t 的 "root device search"。**我们 lilac 的 sweet-UFS 挂根
++launchd 已经越过了这条线**——UFS root 实现是整个 SM8750 生态的
+缺口知识，隔壁的 `sweet_ufs`/ufsroot 路径反而是领先件。
+
+**其他重要行**：
+- **cheeseburger（一加5，MSM8998!）**在 UniXNU 里已到 "XNU entry
+  bar"——**我们 SoC 走 UEFI 路线的存在性证明**
+- giulia（一加 Ace5，SM8650）：Hello/Setup+GUI 已上屏
+- phy120（Find X7 Ultra，SM8650）：开机菜单已通
+- guacamole（一加7 Pro）：iOS 16.7.16 userland 已进
+- droidvm（Gunyah 虚拟机）：iPadOS 17 锁屏+桌面+virtio-net
+- uke（小米 Pad7，SM7675）：XNU entry，等 root
+- zeta（Surface Duo 2）：UEFI+菜单+payload 通，kernel 卡
+- 每设备页记录：分区几何/prelink/固件/ADT/确切 boot 命令——
+  正是我们常量表模板的官方版
