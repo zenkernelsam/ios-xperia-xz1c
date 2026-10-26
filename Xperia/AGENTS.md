@@ -5,6 +5,38 @@
 
 ---
 
+## 当前状态（2026-10-26 14:45）
+
+- **iOS 16 已从 UFS 根启动到 GUI**（launchd/SpringBoard/WindowServer，
+  hello 屏上屏；数据面补丁跳过迁移；卷健康）。
+- **GPU 路线进行中**：VDD_GFX（PM8005 S1+S4）已使能并验证 **900mV /
+  en=128**；GPUCC CX/GX GDSC 已开（0x222000），AHB 时钟 ON，gfx3d RCG
+  已配（src=PLL0 even, div2, ROOT_OFF 清除, branch=1）。
+  **卡点：Fabia PLL0 配置后不 lock（lock=0/status=0）**，GPU 无时钟，
+  读 RBBM 会 data abort；手机每次 180s 自动回 fastboot。
+- **下一关**：PLL0 回读/时钟源/GPLL0 备选（详见 14:45 条目）；
+  之后才进 CP/PFP/PM4/zap、SMMU、Mesa freedreno(FD540)+sweetgl。
+- **触控/几何待办**：sagit QUP5 + RMI4 F11 真触摸；原生 720x1280
+  几何需用 **CFData(OSData)** 发布 canvas（不是 CFNumber），再试
+  `sweetfb_native=1`；LSE 模拟器（poplar 0086）可消除部分用户态
+  SIGILL（先查扩展崩溃类型再决定）。
+- 方法论/新设备清单：`WORKFLOW-EXPLORATION.md`。
+- 手机当前：fastboot（安全）。
+
+---
+
+## >>> 2026-10-26 16:00 【副线】QcomXnuUsbDebug：内核内 USB 实时通道 <<<
+
+- 群友分享 `research/QcomXnuUsbDebug`：DWC3 CDC ACM 从 XNU 内部
+  流式日志+双向控制+截图，**不需要 ADB、挂根前可用**，补丁锁
+  Darwin22/8796.141.3（与我们同 XNU）。
+- 对 lilac 的关键前提已天然满足：ABL fastboot 就是 DEVICE 模式
+  USB；QSMMUv500 同代非 SMMUv3 坑。
+- 移植 = soc/Sm8998.h 常量表 + qualify 验证；早期未实机项目，
+  高潜半成品。隔壁主线到内核稳定后可评估接入。
+
+---
+
 ## >>> 2026-10-26 15:30 【副线】调试方法论泛化成文 <<<
 
 - 新文档 `METHOD-DEBUG-PORTABLE.md`：审核了隔壁 shim/start.S/loader.c
@@ -23,6 +55,560 @@
 原 `ios-xperia-xz1c/AGENTS.md`（硬事实/规则手册，406 行）已**逐字并入**
 本文件末尾 `## 附录A`。仓库根目录的 AGENTS.md 已改为指路牌。
 `research/*/AGENTS.md` 是各上游项目自带工程日志，非本文件副本，保留。
+
+---
+
+## >>> 2026-10-26 19:25 【v195：A540 HGCG 全表移植】<<<
+
+- 从 sagit `AdrenoStartup.h` 自动提取 **96 条 HGCG 时钟门控写**
+  （RBBM_CLOCK_CNTL/HYST/DELAY 全族），加入 A540 configure；
+  v195 = v194 + HGCG。
+- 镜像 `shim-4k-v195-hwcg-gzdtb.img`；一键脚本默认改为 v195。
+- 测试顺序（USB 恢复后）：
+  1) v195（最完整：reset/halt ACK/32K ring/对齐 fw/HGCG/secure CB/
+     TrustControl=0）；
+  2) 若复位或异常 → v194（无 HGCG）隔离；
+  3) 若仍不取指 → v193 + shim/loader bootstrap。
+- 手机仍关机/充电，USB 无枚举。
+
+---
+
+## >>> 2026-10-26 19:20 【v194：TrustControl=0 最终门；两发顺序】<<<
+
+- v194 已打包 `shim-4k-v194-trust0-gzdtb.img`：
+  v193 的全部内容（A540 reset/config/连续 ring/对齐 fw/secure CB1+CB2）
+  + **A540 reset 后写 TrustControl(0xf400)=0**（sagit bridge 在 auth
+  后要求 `!rd(TrustControl)`；这是最后一道非安全门）。
+- 恢复后的测试顺序（USB 一到）：
+  1) **v194**：`bash research/boot_v193.sh`（脚本里镜像名改为 v194 或
+     直接按脚本流程）；看 `a540 trust after reset`、`secure cb SMR2/
+     S2CR2/CB2`、`a540 consumed/scratch`。
+  2) 若 v194 在 trust 写入后复位 → 改用 **v193**（无 trust 写入）定位
+     是否 trust 写入触发复位。
+  3) 若两者都不取指 → shim/loader 侧 bootstrap（见 19:15 清单）。
+- 手机仍关机/充电；USB 恢复监控在跑。
+
+---
+
+## >>> 2026-10-26 19:15 【shim 侧 A540 bootstrap 移植清单】<<<
+
+若 v193（XNU 内 secure CB）不成功，按 sagit `boot/bridge` 在 **shim**
+里做 GPU bootstrap。映射到我们的 shim：
+1) **电源**：`shim/spmi.c` 已有 SPMI 写；照 v167 写 PM8005 S1/S4
+   0x1440/41=900mV + 0x1446=0x80；可选 PM8998 MX。
+2) **时钟/GDSC**：GCC 0x810004 bit0；GPUCC 0x5065000：CX 0x1004、
+   GX 0x1090/0x1094/0x130、PLL0 0x0004/08/38/14/18/10/00/2c/0c、
+   RCG 0x1074/0x1070、branch 0x1098（代码已在 XNU sweet_gpu.c）。
+3) **SMMU**：0x5040000，CB0/CB1/CB2 恒等 L1（GB2..7），SMR/S2CR；
+   sagit handoff 用 bootVA 窗口映射 ring/ucode，shim 可直接用 PA
+   （CP 地址=PA）。
+4) **固件**：把 a530_pm4/pfp.fw 去 4 字节头后放进 shim payload，
+   页对齐；A540 ME_INIT payload {0x2f,3,0x20000000,0,0,0,0,0}。
+5) **启动**：RBBM 0x43 软复位 → ME/VBIF halt ACK → A540 configure
+   （CP_PROTECT/CP_MERCIU=0x400 等）→ 清 VBIF/ME halt → ME_INIT；
+   成功后再按 `AdrenoStartup::gpmu` 加载 a540_gpmu.fw2 命令并释放
+   CM3（0xA8D8=0，等 0xA8E0=0xBABEFACE）。
+6) **交给 XNU**：shim 可在 ADT 写 `gpu-bootstrap=1` 与 ring/状态；
+   XNU sweet_gpu 检测到后跳过 reset，只做用户态提交。
+- 参考：`research/ios_sagit/boot/bridge/gpu_handoff.cpp`（reset/start/
+  gpmu/PAS 顺序）、`drivers/gpu/QcomGPU/AdrenoStartup.h`（寄存器）、
+  `AdrenoFirmware.h`（QWGF 容器）、`QcomGPUPlatform.cpp`（时钟/电源）。
+- 风险：shim 代码量增加、payload 变大；先在离线编译/QEMU 验证。
+
+---
+
+## >>> 2026-10-26 19:05 【恢复后一键脚本 + 后备方案】<<<
+
+- 新脚本 `research/boot_v193.sh`：检查 fastboot → xperable 双 patch
+  （失败不循环、不 devreset）→ boot `shim-4k-v193-secure-cb-gzdtb.img`
+  → 连拍 8 帧。
+- 当前手机：**关机/充电**（黑屏+绿灯），USB 无枚举；需人工按电源。
+- 后备方案（若 v193 仍不取指）：按 sagit `boot/bridge/gpu_handoff.cpp`
+  把 A540 bootstrap 移到 **shim/loader**：
+  1) loader 建私有 SMMU 映射（bootVA 窗口）；
+  2) ring/firmware 放 loader-owned 低物理地址并映射到 bootVA；
+  3) PAS auth 前跑 reset/start/GPMU；auth 后再切非安全；
+  4) XNU 只使用已初始化的 GPU ring。
+  参考代码：`research/ios_sagit/boot/bridge/gpu_handoff.cpp`（~1000 行）
+  与 `drivers/gpu/QcomGPU/`（AdrenoStartup/Submit/Firmware/MMU）。
+- 预期恢复后第一步：`bash research/boot_v193.sh`；看
+  `a540 secure cb SMR2/S2CR2/CB2` 与 `a540 consumed/scratch`。
+
+---
+
+## >>> 2026-10-26 18:55 【手机确认关机充电；v193 secure CB 实验】<<<
+
+- 相机 `/override` 刷新后确认：**屏幕全黑 + 绿灯，手机是关机/充电**，
+  不是相机卡死的假象；USB 从 18:19 起无 fastboot/adb，需人工按键。
+- v193（编译中）：给 GPU 的 **SID 1/2** 建 CB1/CB2 同样恒等页表
+  （CBAR/CBA2R、SMRn=ID|BIT31、S2CRn=CBn|translate），再跑 A540
+  start；验证 secure stream 是否走 TZ 保留的 CB（若可写）。
+- 若 S2CR1/2 被 TZ 锁死，则必须走 sagit 的 loader 侧 bootstrap
+  （bootVA + 私有 SMMU 映射 + auth 前 startup/GPMU）。
+- 待测镜像将命名为 `shim-4k-v193-secure-cb-gzdtb.img`；恢复后先用
+  v193（它包含 v192 的对齐固件/halt ACK）。
+
+---
+
+## >>> 2026-10-26 18:50 【v192：对齐固件+halt ACK；sagit bridge 关键情报】<<<
+
+- v192 已编好并打包 `shim-4k-v192-a540-aligned-gzdtb.img`：
+  PM4/PFP 去 4 字节头后复制到 **页对齐连续缓冲**（各 32KB）；
+  增加 ME/VBIF halt ACK 等待、TrustControl 打印。
+- **sagit bridge 真相**（`boot/bridge/gpu_handoff.cpp`）：
+  1) loader 先建 **私有 bootstrap SMMU 映射**（bootVA 窗口），把 ring
+     放 loader-owned 低地址、firmware 映射到 bootVA；
+  2) 在 **PAS auth 之前**跑 `startup.reset()` → `startup.start()`
+     → `startup.gpmu()` → `startup.stop()`（GPMU 固件响应必须完成）；
+  3) 然后才 PAS init/setup/authenticate（zap），再做 **secure 过渡**
+     （bootEngine.start(...,{true,false})），最后 `TrustControl==0`。
+- 对照结论：我们在 XNU 里直接跑 A540 startup，缺的是 **loader 侧的
+  私有 SMMU bootstrap 上下文/bootVA 映射**；CP 的 secure stream 可能
+  走 TZ 保留的 context，而不是我们 CB0 的恒等映射。
+  → 若 v192 仍不取指，下一步应把 A540 bootstrap 移到 **shim/loader**
+  （或复用 sagit 的 boot/bridge 代码），而不是继续在 XNU 里试寄存器。
+- 手机仍无 USB（黑屏+绿灯），需要人工按键；恢复后先测 v192。
+
+---
+
+## >>> 2026-10-26 18:45 【v191 已编好打包：A540 完整启动序列】<<<
+
+- `shim-4k-v191-a540-start-gzdtb.img` 已生成（level 12）：
+  - RBBM 软复位（0x43=1→0）+ ME halt(0x303)/VBIF halt(15)
+  - GPMU CM3 复位/清零
+  - A540 configure（CP_PROTECT 18 条、CP_MERCIU_SIZE=0x400、
+    VBIF_GATE_OFF_WRREQ_EN=9、hang int、UCHE_DBG_ECO_CNTL_2 等）
+  - 32KB **物理连续** ring（kmem_alloc_contig）+ 16KB scratch
+  - A540 ME_INIT payload **{0x2f,3,0x20000000,0,0,0,0,0}**（无 0xb）
+  - 清 VBIF(0x3080=0)/ME(0x832=0) 后 kick；判据 scratch[0]
+- 依据：`research/ios_sagit/drivers/gpu/QcomGPU/AdrenoStartup.h`
+  （A540-only，2026-10 移植）；另有 AdrenoSubmit/Firmware/MMU 可继续抄。
+- **手机仍无 USB（黑屏+绿灯），需要人工长按电源+音量上**；
+  恢复后先跑这张 v191（不是 v190）：
+  `xperable -B -U -s 0xf49880 -x -4 -6` → `xperable -I
+  shim-4k-v191-a540-start-gzdtb.img -1 -c boot -1`。
+
+---
+
+## >>> 2026-10-26 18:30 【找到 A540 现成启动代码（sagit QcomGPU）】<<<
+
+**重大参考**：`research/ios_sagit/drivers/gpu/QcomGPU/` 是 sagit 的
+**完整 A540 iOS GPU 驱动**（9554 行，2026-10 移植 Linux a5xx）。
+关键文件：
+- `AdrenoStartup.h`（530 行）：A540 reset/configure/start/GPMU；
+- `AdrenoSubmit.h`：CP 寄存器常量（RB/ME/VBIF/GPMU/IRQ）；
+- `AdrenoFirmware.h`：QWGF 容器/CP/GPMU 固件解析；
+- `QcomGPU*`：MMU/secure/submit。
+
+**我们之前 CP 不取指的原因（对照后）**：
+1) 没做 **RBBM 软复位**（0x43=1→0）+ **ME/VBIF halt**；
+2) 没清 **VBIF halt（0x3080=0）**；
+3) **A540 ME_INIT payload 是 {0x2f,3,0x20000000,0,0,0,0,0}**，
+   我们用了 A530 的 `0xb` workaround；
+4) 32KB ring / `RB_CNTL=12|(2<<8)|BIT27`（我们 16KB/11）；
+5) 缺 A540 configure：`CP_MERCIU_SIZE=0x400`、`CP_PROTECT_CNTL=7`+
+   18 条 CP_PROTECT、`VBIF_GATE_OFF_WRREQ_EN=9`、
+   `RBBM_INTERFACE_HANG_INT_CNTL=0x4000ffff`、UCHE_DBG_ECO_CNTL_2 等；
+6) GPMU 需 CP 启动后通过 CP 包加载并释放 CM3（0xBABEFACE）。
+**v191** 已按 `AdrenoStartup.h` 移植 reset/configure/A540 ME_INIT
+（level 12），编译中；手机 USB 仍挂死，待人工重启后测。
+- 恢复后先用 v191（不是 v190）；`shim-4k-v191-a540-start-gzdtb.img`。
+- 若 CP 起来，下一步照 AdrenoStartup::gpmu 做 GPMU 固件/AGC 协议，
+  再进 blitter/渲染。
+
+---
+
+## >>> 2026-10-26 18:22 【USB 挂死，需要物理重启；v190 已备好】<<<
+
+- 18:19 准备启动 v190（level 9，S2CR translate + CP 固件）时，
+  xperable 打补丁阶段报 `LinuxLoader payload send failed` /
+  `libusb_open ... failed`，之后 **fastboot/adb 都不再枚举**；
+  屏幕黑、绿色 LED（充电/低电状态）。按纪律未做任何 devreset，
+  需要人工长按电源+音量上重启（或充电后开机）。
+- **v190 镜像已打好**：
+  `shim-4k-v190-gpu-cp-trans-gzdtb.img`
+  （内核 = v189，含 S2CR 可写实验；cmdline sweetgpu=9 + pause20；
+  GPU-PM4/PFP blob 已注入）。
+- 恢复后步骤：
+  1) 确认 fastboot（人工重启后若进 Android，`adb reboot bootloader`）；
+  2) `xperable -B -U -s 0xf49880 -x -4 -6`（若第一次 send 失败，
+     重插/等枚举后再打，别连续 devreset）；
+  3) `xperable -I shim-4k-v190-gpu-cp-trans-gzdtb.img -1 -c boot -1`；
+  4) 看 `CP consumed/scratch`，这是 translate 下的关键一测。
+- 重要发现（已确认）：S2CR0 可写，fault/translate/bypass 都能回读；
+  之前 CP 测试一直跑在 bypass 下，v190 是第一次在 **translate**
+  下跑 CP。
+
+---
+
+## >>> 2026-10-26 18:15 【S2CR 其实可写：translate 已生效】<<<
+
+- v189 实机：`S2CR0` 写 2→读 2(FAULT)、写 0→读 0(TRANSLATE)、
+  写 1→读 1(BYPASS) —— **寄存器完全可写**；最终已写回 0(translate)。
+  之前看到 0x1 是写入序列/读时序造成的误判。
+- 这改变了 CP 取指假设：之前 CP 测试跑在 **bypass** 下；现在
+  身份映射 CB0 + translate 已就绪，CP 的取指/ring 走 SMMU 翻译。
+- v190（同一内核，level 9 + 固件 blob）：CP 测试将在 translate 下重跑。
+  判据仍是 RPTR==WPTR、scratch[0]==0xc0ffee01。
+- 若 translate 下 CP 工作 → 继续 CP_SET_SECURE_MODE/zap、blitter；
+  若仍不取指 → 转 GPMU 固件/CP 复位研究。
+
+---
+
+## >>> 2026-10-26 18:05 【carveout 扩写会 data abort；S2CR 强制 bypass】<<<
+
+- v188（level 11）：把 ucode/ring/scratch 放进 zap carveout
+  （0x95200000+0x10000 起）时，CPU 写高偏移触发 **Kernel data
+  abort**（在 memcpy/memset 到 carve+0x10000 处）——carveout 只有
+  已认证段（8KB）范围可访问，不能当普通内存扩写。
+- **S2CR0 写入 0（translate）后读回 0x1（bypass）**：硬件没接受
+  translate，或 Secure 侧强制 bypass。下一步实验：写 0x2(FAULT)
+  读回验证寄存器是否可写；若可写再写 0，并检查 CBAR/CB0。
+  （若 SMMU 只能 bypass，CP 取指可能被 secure 流挡住。）
+- 结论：CP 取指是 A540 安全域/GPMU 级问题，不是简单寄存器遗漏。
+  下一步优先级：
+  1) S2CR 可写性实验（translate/fault/bypass）；
+  2) GPMU（CM3）固件加载/释放 CP 复位；
+  3) 参考 A540 Android kgsl 的 secure 模式初始化差异。
+- 每次实验仍自动回 fastboot；GPU 电源/时钟/SMMU/zap 状态保持可复现。
+
+---
+
+## >>> 2026-10-26 17:50 【CP 取指仍未成功；A540 专属卡点】<<<
+
+- v186：RB_CNTL 去掉 NO_UPDATE（0x20B）、PFP/PM4 不去 4 字节头，
+  仍 **RPTR=0 / scratch=0**。
+- v187：zap 成功后**重跑 GDSC/PLL/RCG**（GDSC=0x222000/0x222000、
+  PLL=0xd0000005、RCG=0x101、branch=1），CP 仍不取指；
+  `secure-off read=0 marker=0`。
+- 已排除：GPMU RB/CCU/SP 上电、RPTR_ADDR、NO_UPDATE、固件头、
+  zap/SCM、SMMU 映射、GPU 电源/时钟/重上电。
+- 仍怀疑（按优先级）：
+  1) **A540 GPMU（Cortex-M3）未跑固件**，CP 复位没释放。线索：
+     GPMU_CM3_SYSRESET=0xA8D8、GENERAL_0=0xA8E0（==0xBABEFACE）、
+     a540_gpmu.fw2 写到 GPU 地址 0x5022000（待证实）；
+  2) secure 模式下 CP 只能取 **zap carveout（secure）** 内的
+     ucode/ring：可把 PM4/PFP/ring/scratch 全部放进 0x95200000+
+     的 1MB carveout 再试；
+  3) A540 ucode 入口/版本（stock 只有 a530_pm4/pfp）。
+- 同款 A540 的 sagit 仓库只做 CPU 渲染，无 GPU 参考；iOS-sailfish
+  是 A530，CP 可直接取指，A540 行为不同。
+- 设备当前仍是“GPU 电源/时钟/SMMU/zap 全通，CP 未启动”的状态；
+  每次实验 180-300s 自动回 fastboot，无需人工。
+
+---
+
+## >>> 2026-10-26 17:35 【ZAP 通过（SCM 成功），CP 仍不取指】<<<
+
+- v185 实机：`scm_call` 在本内核可直接工作：
+  - `zap init_image` → 0/0
+  - `zap mem_setup 0x95200000+0x2000` → 0/0
+  - `zap auth_and_reset` → 0/0 → **zap OK**
+  - 之后 CP 测试仍 `RPTR=0 / scratch=0`；`secure-off read=0 marker=0`。
+- 说明：TZ/SCM/zap 链路通了；CP 不取指不是 zap 未加载的问题。
+- v186（低成本变量）：RB_CNTL 去掉 NO_UPDATE（0x20B）、PFP/PM4
+  不去 4 字节头（base=pa，len 全长）。看是否取指。
+- 若仍失败，下一批怀疑：
+  1) **A540 GPMU（Cortex-M3）未跑固件**，CP 复位未被释放
+     （a540_gpmu.fw2 在 assets；需查 GPMU 加载寄存器/流程）；
+  2) CP 在 secure 模式下只能取 **secure carveout** 内的 ring/ucode；
+  3) ucode 版本/入口（a530 vs a540）。
+- 已确认可用件：PON scratch 单次启动内读写、pause20 相机读屏、
+  zap/SCM、SMMU identity、GPU 电源/时钟。
+
+---
+
+## >>> 2026-10-26 17:20 【CP 仍未取指；转 zap/非安全模式】<<<
+
+- v183：CP 固件 blob 找到（pm4 19572 / pfp 15876 字节），ring/scratch
+  PA 正常，ME_INIT + CP_MEM_WRITE 已发；**RPTR=0/WPTR=14、
+  scratch=0、RBBM=0xc0000001、HW_FAULT=0 → CP 未取指**。
+- v184：补 GPMU RB/CCU/SP 上电（`0xa887/0xa881=0x778000`，状态
+  bit20 均=1）、补 **CP_RB_RPTR_ADDR**；ME_CNTL=0；仍 RPTR=0、
+  scratch=0。GPMU 不是瓶颈。
+- 判断：A540 的 CP 可能被 **secure 模式/XPU** 挡住（A530 可直接跑，
+  A540 未必）。下一步 v185：移植 sailfish 的 **scm_call（smc #0）+
+  zap_load**：
+  - PAS id 13；carveout `pil_ipa_gpu_region@95200000`（1MB，DTB 实锤）；
+  - a540_zap.mdt/.b02；PAS_INIT_IMAGE(2/1) → MEM_SETUP(2/2) →
+    AUTH_AND_RESET(2/5)；
+  - zap 成功后发 CP_SET_SECURE_MODE 0 + 第二标记 0x5ec0de00。
+- 备注：PON scratch 写入在同一次启动内可读回（0xa5），但**跨启动
+  会被清**（读回仍是 shim 写的 0x5a），不能当跨 boot 遥测；靠
+  pause 20s + 相机/panic 横幅。
+- 若 zap 后仍不取指：试 RB_CNTL=0x20B（去掉 NO_UPDATE）、
+  CP_INSTR 不去 4 字节头、S2CR 强制 translate、检查 ucode 版本。
+
+---
+
+## >>> 2026-10-26 16:55 【SMMU 恒等映射成功；进入 CP 自检】<<<
+
+- v182 实机：步骤码 0x80..0x87 全部 **rc=0**，回读：
+  - `SMR0=0x80000000`（stream 0）、`S2CR0=0x1`（**bypass**，硬件未接受
+    translate=0 的写入；GPU 直接看物理地址，对我们恒等映射无碍）、
+  - `CBAR0=0x10000`、`CBA2R0=1`、`CB0 SCTLR=0x7`、
+    `TCR=0x80001c`、`TTBR0=pt`、TLB sync=1。
+  - L1：GB2..7 的 1GB block（VA=PA，normal NC），静态 16KB 页。
+- 结论：**GPU SMMU 内存通路已建立**（bypass 也可）。
+- v183：CP 自检（level 9，zap 之前的安全模式）：
+  - 静态 16KB ring + 16KB scratch；PFP/PM4 固件从 payload blob 取
+    （文件前 4 字节头，CP_INSTR_BASE 用 pa+4/len-4）；
+  - a5xx_hw_init 子集 + RB_BASE/CNTL + ME_INIT +
+    CP_MEM_WRITE(0xc0ffee01)；步骤码 0x90..0x97；
+  - 跑 `--blob GPU-PM4=a530_pm4.fw --blob GPU-PFP=a530_pfp.fw`。
+  - 判据：RPTR==WPTR 且 scratch[0]==0xc0ffee01 → **CP WORKS**。
+- 若 CP 不取指：查 GPMU RB/CCU/SP 上电、PFP/PM4 固件匹配、
+  S2CR bypass 是否影响 CP 的取指（必要时强制 translate）。
+
+---
+
+## >>> 2026-10-26 16:45 【SMMU 偏移真相 + PON scratch 遥测通道】<<<
+
+- **PON scratch 遥测成立**：v181 早期自检
+  `sweet_spmi_write_ppid(0x008,0x88e,0xa5)` → `rc=0 read=0 val=0xa5`
+  —— 写入/读回都成功。以后每步写步骤码，复位后下次启动最前面
+  读回（`SWEET GPU: last step=0xNN`），不再依赖相机。
+- **SMMU 两个偏移的真相**（DTB + kgsl 源码）：
+  - CPU 侧：`qcom,kgsl-iommu reg = 0x5040000 size 0x10000`，
+    ARM SMMU 标准布局，**CB0 = 0x8000**（v177 读 0x48000 直接
+    挂死/复位，所以 level 8 从未执行）。
+  - `qcom,gpu-offset = 0x48000` 是 **GPU AHB 地址偏移**
+    （kgsl 的 type0 包 get_reg_ahbaddr 用），**不是 CPU ioremap 偏移**。
+  - GR1=0x1000（CBAR0/CBA2R0），SMR0=0x800，S2CR0=0xc00。
+- v182：CB 改回 0x8000、SMMU 只映射 64KB；步骤码 0x80..0x87
+  覆盖 map/pt/CB/SMR/S2CR 各阶段。下一步看 last step 定位。
+
+---
+
+## >>> 2026-10-26 16:05 【SMMU 布局确认；开始恒等映射】<<<
+
+- v177 只读探针（lilac GPU SMMU @0x5040000）：
+  **ID0=0x40016403、ID1=0x2c000003、S2CR0=0x2800ff(FAULT)、
+  micro(0x6000)=0x170、SMR0=0**；寄存器可访问。
+  CB 基址按 qcom,gpu-offset 用 **0x48000**（不是 msm8996 的 0x8000），
+  GR1 仍按 ARM SMMU 用 0x1000（CBAR0@+0、CBA2R0@+0x800）。
+- v178：为 gfx3d_user 建恒等映射：
+  - `gpu_alloc()` = `kmem_alloc_contig` + `pmap_find_phys`
+    （需 extern `ppnum_t pmap_find_phys(pmap_t, addr64_t)`）；
+  - L1：GB 2..7，1GB block，VA=PA，AttrIndx0/AP[1]/SH outer/AF；
+  - CB0@0x48000：SCTLR=0、TCR2=(7<<15)|1、TCR=28|BIT23、
+    MAIR0=0x44、TTBR0=pt、SCTLR=7；GR1 CBAR0=1<<16、CBA2R0=1；
+    SMR0=1<<31、S2CR0=0；TLBI+sync。
+  - 目标是回读校验 SMR0/S2CR0/CBAR0/CBA2R0/SCTLR/TCR/TTBR0。
+- **CP 测试（下一步）**：a530_pm4/pfp.fw 前 4 字节是头，载入 CP 时
+  用 pa+4/len-4；payload 里加 `--blob GPU-PM4/PFP`；CP ring 16KB、
+  CP_RB_CNTL=11|(2<<8)|BIT27、ME_INIT(0x48)+CP_MEM_WRITE 自检；
+  A540 可先不 zap（保持 secure），先证明 CP 能取指并写内存。
+- 注意：GPU 寄存器 offsetwords×4；SMMU/GPUCC 字节偏移。
+
+---
+
+## >>> 2026-10-26 15:40 【CP 寄存器可读；下一阶段=SMMU+CP 固件移植】<<<
+
+- v176 实机（同一上电序列 + CP 寄存器自检）：
+  - `RBBM_STATUS=0x1, RBBM_AHB_ERROR_STATUS=0, RBBM_STATUS3=0`；
+  - `CP rb=0, CP_ME_CNTL=0x383, PFP_INSTR_BASE=0, PM4_INSTR_BASE=0`
+    —— CP 块可访问，固件尚未加载（符合预期）。
+  - 探测后系统继续启动到用户态，GPU 上电/时钟不影响系统。
+- **结论：A540 的电源（S1/S4 900mV）、GDSC（CX/GX）、PLL0、
+  gfx3d RCG、GPU/CP 寄存器通路全部打通。**
+- **下一阶段（MP1）**：移植 sailfish CP+SMMU：
+  参考 `/tmp/xnu-sf/bsd/dev/sweet_gpu.c`（2250 行；SMMU L1 表在
+  line 419 附近，CP init 在 sweetgpu=2 段），lilac 常量：
+  GPU 0x5000000(256KB)、SMMU 0x5040000(64KB, CB@0x48000)、
+  PAS id 13、carveout 0x95200000(1MB)；固件
+  `~/Desktop/ios-assets/gpu/{a530_pm4.fw,a530_pfp.fw,a540_zap.mdt,a540_zap.b02}`；
+  打包用 `mkpayload --blob GPU-PM4/PFP/ZAP-MDT/ZAP-SEG`。
+  顺序：SMMU 恒等映射 → CP_RB(ring 内存) → PFP/PM4 ucode → ME_INIT
+  → zap → CP_STATUS 自检。GPMU 可跳过（A540 硬件可直启 CP）。
+- 工具链提醒：GPU 寄存器 offsetwords×4；GPUCC/SMMU 字节偏移；
+  内核 io_submap 8MB，映射要复用；每次 panic 180s 自动回 fastboot。
+
+---
+
+## >>> 2026-10-26 15:30 【GPU 点亮：RBBM_STATUS=0x1，寄存器通路打通】<<<
+
+- v175（PLL lock 判 MODE bit31 + GPU 寄存器字偏移 ×4）实机：
+  - VDD_GFX 900mV、CX/GX GDSC=0x222000、XO 分支=1；
+  - Fabia PLL0：**lock=1**，mode=0xd0000005，op=0x1；
+  - gfx3d RCG：cmd=0x10、cfg=0x101（PLL0-even/div2）、branch=1；
+  - **RBBM_STATUS(0x4F5*4)=0x1，RBBM_AHB_ERROR_STATUS=0，
+    RBBM_STATUS3=0** —— GPU 已上电、有时钟、寄存器可读写；
+  - 系统继续启动到用户态（未 panic），说明 GPU 上电不破坏系统。
+- 这是 A540 bring-up 的**电源/时钟/寄存器三级全通**里程碑。
+- **下一阶段**：CP 子系统 —— 移植 sailfish `sweet_gpu.c` 的
+  CP_RB/PFP/PM4/ME_INIT 与 zap（PAS id 13，carveout 0x95200000），
+  先做 SMMU 恒等映射，再用 `mkpayload --blob GPU-PM4/PFP/ZAP-MDT/ZAP-SEG`
+  注入固件；目标是 CP_STATUS 可读、ME_INIT 成功，再谈用户态 Mesa。
+- 设备寄存器偏移纪律：GPU 寄存器（0x5000000）用 **offsetwords ×4**；
+  GPUCC/SMMU 用字节偏移。
+
+---
+
+## >>> 2026-10-26 15:10 【第二个关键修正：GPU 寄存器偏移以 32-bit 字计】<<<
+
+- v174：PLL lock 判定修正后走 PLL0-even RCG（cmd=0x10/cfg=0x101/
+  branch=0x1），但读 `0x5000000+0x4F5` 仍 data abort。
+- **根因**：kgsl 的寄存器偏移是 **offsetwords（32-bit 字）**，
+  `kgsl_regread` 内部乘 4；`A5XX_RBBM_STATUS=0x4F5` 的字节地址是
+  **0x13D4**。我直接读字节偏移 0x4F5 = 非对齐 MMIO → data abort。
+  也就是说 GPU 很可能早已可用，只是读地址错了。
+- v175：改为 `0x4F5*4`，并顺带读 `RBBM_AHB_ERROR_STATUS(0x4F4*4)`、
+  `RBBM_STATUS3(0x530*4)`。这是“GPU 是否活着”的判定点。
+- 这条对后续 CP/zap/SMMU 所有 GPU 寄存器访问都适用：**GPU 寄存器
+  偏移一律 ×4**；GPUCC/SMMU 寄存器是字节偏移，不要混。
+
+---
+
+## >>> 2026-10-26 15:00 【PLL0 其实已锁定：lock 位在 MODE bit31】<<<
+
+- v173 回读：PLL 配置全部落地（L=0x12/cal=0x3f/frac=0xc00/
+  cfg=0x20485699/uctl=0x7）；XO 分支 0x1020=0x1（开）；
+  **MODE(0x00)=0xd0000005 → bit31=1 = PLL_LOCK_DET 已置位**。
+- **关键事实：Fabia PLL 的 lock 位在 MODE(0x00) bit31，不在
+  STATUS(0x24)**（CAF `wait_for_pll()` 读的就是 PLL_MODE）。
+  之前误读 0x24=0，误判未锁定并走了 GPLL0 备选（src=5 无时钟），
+  所以 RBBM 读才 data abort。
+- v174：lock 判定改为 MODE bit31；锁定后走 PLL0-even RCG
+  （cfg=0x101, div2, ROOT_OFF 清，branch=1），再读 RBBM_STATUS(0x4F5)。
+- 若 v174 仍 abort，下一步查：gfx3d branch 实际 bit0、rbbmtimer
+  时钟（RCG 0x10b0 / branch 0x10d0）、PLL 后分频 USER_CTL[11:8]、
+  GX 域是否真的出 reset。
+
+---
+
+## >>> 2026-10-26 14:45 【v172：GDSC 上电成功；PLL0 不 lock（下一关）】<<<
+
+- level 5/4 只读探针限定为 `level==5/4`，避免在 GDSC 上电前碰 GX 寄存器
+  （之前 v169/v170 的 data abort 就死在 RCG 读）。
+- **v172（sweetgpu=6）实机**：
+  - `l6 gpuc/gpu` 映射成功；
+  - **CX_GDSCR=0x222000、GX_GDSCR=0x222000**（bit0=0，双域已开）；
+  - BCR/reset/clamp 序列执行完毕；
+  - Fabia PLL0 配置写入后：**lock=0，mode=0，status=0 —— PLL 没有锁定**；
+  - RCG：cmd=0x10、cfg=0x101（src=PLL0 even、div2）、branch=0x1；
+  - 读 `0x50004F5`（RBBM）触发 data abort（PLL 死 → GPU 无时钟），
+    180s 后自动回 fastboot。
+- **下一关：PLL0**。排查顺序：
+  1) 配置后回读 0x04/0x08/0x38/0x14/0x18/0x10/0x00/0x2c/0x24，
+     确认写入落地；
+  2) 读/写 gpucc_xo 分支 0x1020（PLL 的输入时钟），确认 XO 没被门控；
+  3) lock 轮询延长到 5ms；确认 status 的 lock 位仍是 bit31；
+  4) 设 USER_CTL(0x0c) OUT_MASK=0x7 再等 lock；
+  5) 备选：把 gfx3d RCG 的 src 直接切到 **GPLL0（src=5）**，
+     绕开 PLL0（硬件 mux 可能支持，software map 里被注释掉了）。
+- 电源/时钟结论已稳定：VDD_GFX 900mV 两相 ON；GPUCC 双 GDSC ON；
+  AHB 时钟 ON；只差 GPU PLL 输出。CP/zap 移植可并行准备。
+
+---
+
+## >>> 2026-10-26 14:25 【v170：PLL+RCG 同读触发 data abort，转入 GDSC 上电】<<<
+
+- v170（去掉 GCC 映射、GPUCC 单次映射）仍在 PLL 打印后触发
+  **Kernel data abort**（ESR 0x96000010，外部同步 abort；FAR 指向
+  GPUCC/SPMI 映射边界附近），不是 kernel_alloc。说明不是映射数量问题。
+- 判别：v168 **单独**读 GPUCC（CX/GX GDSCR、RCG、branch）全部成功；
+  v169/v170 先读 PLL0 再读 RCG 就 abort。最可能是 **GX 域仍处于
+  collapse/clamp 时访问 0x1000 段寄存器** 的时序问题（PLL 在 CX 域
+  可读，RCG/GDSCR 在 GX 域）。结论：**上电顺序必须先行**，在 GX
+  域断电时不要继续探寄存器。
+- 下一轮（v171）严格按 kgsl 顺序，**只写不读 GX 寄存器**：
+  1) 写 CX_GDSCR(0x1004) bit0=0，delay 10us；
+  2) 写 GX_BCR(0x1090)=1，delay 1us，=0；
+  3) 读改 0x130：bit4 置位→delay→清位→清 bit0(clamp)；
+  4) 写 GX_GDSCR(0x1094) bit0=0，delay 10us；
+  5) 配置 PLL0（Fabia：L=0x12/cal=0x3f/frac=0xc00/config_ctl=
+     0x20485699/config_ctl_hi=0x2067/user_ctl_hi=0x4805，
+     standby→reset_n→run→poll lock→OUTCTRL）；
+  6) RCG 0x1070：src=1(PLL0 even)、M/N/D 按 1:1、清 bit31(ROOT_OFF)；
+  7) branch 0x1098 bit0=1；delay；
+  8) 读 `0x50004F5`（A5XX_RBBM_STATUS）确认 GPU 活着。
+- 电话当前：每次 panic 后 180s 自动复位回 fastboot（已验证多次）。
+
+---
+
+## >>> 2026-10-26 14:15 【PLL0 未配置；io_submap 只有 8MB 的坑】<<<
+
+- v169 实机读到 GPU PLL0：**mode=0 opmode=0 status=0**，
+  L=0x1a、cal=0x1a、frac=0xc555、user_ctl=0x107 —— 是复位默认值，
+  **bootloader 没有配置/开启 PLL0**。所以 gfx3d 时钟不能直接开，
+  必须先按 Fabia PLL 序列配置 PLL0（L=0x12、cal=0x3f、frac=0xc00、
+  config_ctl=0x20485699、config_ctl_hi=0x2067、user_ctl_hi=0x4805，
+  再 standby→reset_n→run→等 lock→OUTCTRL）。
+- v169 在打印 PLL 后触发 `kernel_alloc ... failed with 3 @vm_kern.c:170`
+  并 halt（180s 后自动复位回 fastboot）。根因线索：arm 的
+  **`IO_MAP_SIZE = 8MB`**（osfmk/arm/io_map.c），`ml_io_map` 从
+  io_submap 永久分配 VA；重复/大块映射会把它耗完（16MB observer
+  映射当初就是因此失败）。**新纪律：一个设备块只映射一次，复用；
+  大窗口（>几十 KB）尽量按需小块映射。**
+- v170：去掉 GCC 的额外映射（GPU_CFG_AHB 已确认 bit0=1），
+  GPUCC 只映射一份，重读 GDSCR/RCG，验证不再 panic。
+- 待办（下一轮）：PLL0 配置 → RCG 选 PLL0-even/1:1 → 清 ROOT_OFF →
+  开 branch → CX/GX GDSC 上电（顺序：CX 先、GX BCR/clamp/reset 后）
+  → 读 A5XX_RBBM_STATUS(0x4F5) 自检 → 再进 CP/zap。
+
+---
+
+## >>> 2026-10-26 14:00 【VDD_GFX 已上电 900mV；GPUCC 可访问】<<<
+
+- **v167/v168 实机**：`sweet_spmi_write_ppid` 写入成功（rc=0/0）。
+  PM8005 S1/S4：752mV 使能成功 → 再写 0x40=0x84/0x41=0x03，
+  读回 **v=900mV mode=6 en=128**，S1/S4 两相都 ON，系统继续正常
+  启动到 launchd（无 panic）。**VDD_GFX 电源域打通。**
+- APID 注意：同一 ppid 可能有多个 APID（本次 0x514 命中 APID 1，
+  之前是 110，均 owner 0）；`sp_find_apid` 取第一个 owner 0 的即可。
+- **GPUCC 可访问**（先确认 GCC GPU_CFG_AHB 已开）：
+  `gpu_cfg_ahb=0x20008001`（bit0=1）；
+  `CX_GDSCR=0x222001`、`GX_GDSCR=0x222001`（bit0=1 → 两域都
+  collapse/off）；`GX_BCR=0`、clamp(0x130)=0x1（GX 被 clamp）；
+  `gfx3d RCG(0x1070)=0x80000000`（CMD_ROOT_OFF），branch(0x1098)=
+  `0x80000620`（bit0=0，时钟关）。
+- **下一步 v169（只读）**：读 GPU PLL0（MODE 0x00/OPMODE 0x2c/
+  STATUS 0x24/L/CAL/FRAC）与 RCG CFG/M/N/D，判断 bootloader 是否
+  已配好 PLL/分频；若已配好，v170 只需清 CMD_ROOT_OFF + 开 branch，
+  再按 CX→GX GDSC 顺序上电（序列见 §12:10 条目）。
+
+---
+
+## >>> 2026-10-26 13:45 【v166 自校验：PM8005 是 common2 布局；v167 开始上电】<<<
+
+v166 实机（`sweetgpupause=6`）自校验读数：
+- 同一字节 8-bit/16-bit 两种读法 **完全一致** → SPMI 读写路径可信。
+- PM8005 S1：type=0x1C(FTS)、sub=0x02、revid=0；
+  0x40=0xF0、0x41=0x02、0x45=6、0x46=0。
+- 判读：这是 **common2 布局**（0x40/0x41 = 16-bit 电压，单位 mV：
+  **0x02F0 = 752mV**；0x45=6 = AUTO 模式）。不是 range/set 布局。
+  en=0 → VDD_GFX 两相关闭，电压预置 752mV。
+  与主线路 qcom_spmi-regulator 的 FTS426 寄存器（0x40/0x41 LSB/MSB）
+  一致；subtype 值差异不影响使用。
+- **v167（写入阶段，`sweetgpu=2`）**：新增 `sweet_spmi_write_ppid`
+  （EE0 写通道 0x8400000 + 0x8000*APID 惰性映射；≤0xFF 用 EXT_WRITE=2，
+  >0xFF 用 EXT_WRITEL=0）。策略：**先不改电压**，只在 752mV 使能
+  S1/S4（0x46=0x80），读回确认；`sweetgpu=3` 才升到 900mV(0x0384)。
+  一次一个变量；若使能后系统异常，自动复位 180s 回 fastboot。
+
+---
+
+## >>> 2026-10-26 13:30 【v165 探测读数 + v166 自校验】<<<
+
+**v165 实机读数**（`sweetgpupause=6`，读屏成功；随后正常进 iOS，
+`sweetar=180` 到点自动回 fastboot）：
+- APID 归属：PM8005 S1 (ppid 0x514) → **APID 110 owner 0（APPS 可写）**；
+  PM8005 S4 (0x51d) → **APID 67 owner 0**；PM8998 S9 (0x02c) → APID 114
+  owner 4（RPM）；PM8998 S1 (0x014) → **not mapped**（CX 由 RPM 管）。
+- 原始状态（待 v166 复核）：GFX S1 rng=240 set=2 mode=6 en=0；
+  GFX S4 set=2 en=0；MX S9 en=128。即 **VDD_GFX 两相均关闭**。
+- 疑点：S1 的 rng=0xF0 与 CAF 电压表 range_sel(0/1) 对不上，可能
+  读命令/地址形式不对。**v166** 改为按 CAF regmap 选 opcode
+  （addr≤0xFF 用 EXT_READ=13，>0xFF 用 EXT_READL=1），并加自校验：
+  同一控制字节用 8-bit/16-bit 两种形式读、读 S1 type/subtype(0x04/0x05)
+  与 PM8005 revid(ppid 0x501/0x00)。预期 type=0x1C(FTS)、sub=0x08。
+
+下一步（②）：确认 type=FTS 后，S1 电压码 = (target-350mV)/5mV，
+  900mV → 0x6E；先写 set(0x41)、再清 en(0x46)=0x80 使能；
+  S4 同步；然后才碰 GPUCC（GCC GPU_CFG_AHB @0x100000+0x71004 bit0，
+  GPUCC @0x5065000：CX GDSCR 0x1004、GX GDSCR 0x1094、GX_BCR 0x1090、
+  0x130 bit4 reset/bit0 clamp、gfx3d RCG 0x1070/分支 0x1098）。
 
 ---
 
