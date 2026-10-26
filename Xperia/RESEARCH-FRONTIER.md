@@ -762,3 +762,54 @@ unixnu.com/zh/devices 上的 MSM8998 端口全集（Sony 系仅 pdx203=SM8250，
    MSM8998 上——**post-16 XNU 在我们 SoC 上的可行性有人趟过**
 3. iPad7,1/iPadOS17.7.11 被当 "MSM8998 隔离测试件"——无 PAC 身份
    做新内核 bring-up 已成社区通用技巧，与 elden 的选择互证
+
+
+---
+
+## §26 日志传输双雄：nabu ESP 读回 + vermeer USB CDC（2026-10-26）
+
+群友新货，两条"内核日志出机"的互补路线，均已**真机验证**：
+
+### nabu-xnu-log-readback（zzweiqing，米板5/SM8150）
+
+XNU console 钩子（编译期注入 `serial_putc_crlf`）→ 4MiB 静态 BSS
+RAM 环（try-lock，竞争即弃绝不死等）→ **普通内核线程**写 ESP 里
+预分配的 `XNU2LOG.BIN` → 复位进 Android/Recovery 后 ADB **只读**拉回。
+
+硬核点：
+- **卷归属证明链**：GPT 主备表 CRC → ESP GUID/名 → FAT32 BPB →
+  双 FAT 逐块一致 → 目录链唯一文件 → `NABUCFG2` 配置块 → 窗口
+  不与 OS 区重叠——**任何一步不过就拒写**，绝不"看起来像就写"。
+- **双槽提交**：payload WRITE(10)+FUA → SYNC CACHE → header(CRC)
+  → SYNC CACHE；读回按 sequence 选最新且校验通过的槽。
+- **panic 路径零磁盘 I/O**——panic 只落 RAM 环，已提交槽保留最后态。
+- 2026-10-26 实测：Recovery 只读回 **15,303 字节真 XNU 文本**。
+
+对 lilac 的意义：**"内核线程 → UFS 写 + FUA + SYNC"跨复位存活**
+已被同代 UFS 设备实锤——我们 shim 期 WRITE10+FUA 不持久的失败，
+差别在"写入者是谁"：shim（存储栈未起）vs 内核线程（驱动已活）。
+appslog(sda58) 磁盘日志器的路**通的**；归属证明链照抄到 appslog
+边界即可（我们没有 ESP，但 appslog 是现成的日志分区）。
+
+### ios-vermeer-lab（xyyyds0106，红米K70/SM8550）
+
+SM8550 全实验室，已到 Hello/setup 界面、SpringBoard 在事件循环，
+正在啃触摸冻结。三件东西对我们有直接价值：
+
+1. **`vermeer_usb_debug.c`（456 行）：真机验收过的简化版 USB CDC**——
+   `#if defined(ARM64_BOARD_CONFIG_SWEET)` **就是 sweet 系代码**！
+   复用 ABL PHY/时钟，全程不改 GCC/SMMU/PMIC；16KiB DMA arena；
+   SM8550 侧只需一条 identity SMMU 路由（lilac 无 SMMU 连这步都省）。
+   实机：Windows Usbser COM6、108KB 早期日志+崩溃日志、ping/status/
+   replay/sample 全通、close/reopen 活。boot-arg `vermeer_usb=1` 选择加入。
+   **对 lilac 是比 QcomXnuUsbDebug 更贴的起点**：同家族、轻十倍、
+   真机验证过；缺 panic drain/截图/重启（QcomXnuUsbDebug 的长项）。
+2. **GUI 采样器（sample 命令）**：内核线程定期存用户线程栈 +
+   dyld 私有镜像路径/基址 → USB 查询回传 → 可符号化——
+   "画面冻结但系统活着"的专用诊断，GUI 调试期直接抄。
+3. **`frame`/`input` 只读计数器**：提交/呈现帧数、拷贝字节、
+   丢失面 + 触摸入口/HID 分发数——零侵入观测 GUI 管线活没活。
+
+路线建议更新：**lilac 移植第一跳用 vermeer 薄驱动起步**
+（枚举+日志流+查询，几天工作量），QcomXnuUsbDebug 作为
+二期（panic drain/截图/双向控制/重启）。

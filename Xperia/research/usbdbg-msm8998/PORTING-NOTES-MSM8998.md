@@ -65,3 +65,20 @@ USB CDC 的边际收益要等 GUI/backboardd 阶段才爆发。
 - [ ] 首验顺序：枚举 → 固定日志 → worker → 压力 → 控制 → reboot → 截图
 - [ ] 截图 provider：注册 fbcon 扫描映射（fb @0x9D400000）
 - [ ] PSCI SMC reset 单独验收后再置 QUD_PSCI_SMC_RESET=1
+
+---
+
+## 2026-10-26 增补：vermeer 薄驱动是更贴的第一跳
+
+群友 `ios-vermeer-lab`（红米K70/SM8550）的 `xnu/vermeer/vermeer_usb_debug.c`
+（456 行）已**真机验收**：Windows Usbser COM6、108KB 早期日志、
+ping/status/replay/sample 双向查询、close/reopen 活。关键：
+**`#if defined(ARM64_BOARD_CONFIG_SWEET)`——sweet 家族代码**。
+
+与本档案的差异：它用"identity SMMU 路由+复用 ABL PHY/时钟"，
+全程不改 GCC/SMMU/PMIC——**lilac 无 SMMU，连 identity 路由都不用**，
+只需 DWC3 regs + 16KiB 连续 PA arena。无 panic 传输/截图/重启。
+
+修订接入策略：**第一跳照 vermeer 薄驱动做**（枚举+日志流+只读查询，
+工作量从"平台移植"降为"改基址+去 SMMU 路由"），QcomXnuUsbDebug
+降级为二期（要 panic drain/截图/重启时再叠加）。两仓均在 research/。
