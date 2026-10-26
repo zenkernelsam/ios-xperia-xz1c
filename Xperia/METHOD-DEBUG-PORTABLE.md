@@ -255,3 +255,12 @@ launchd 之后接入，替掉相机通道做日常调试；PON/fbcon 保留兜�
 **将来 Y700 直接复用**：把 mac-autobuild 的 watcher/pause 语义、
 qemu-sweet 的 virt 重演、sweet-crash 的照片符号化、remotezip 的
 IPSW 单文件拉取全部照搬——框架无关的主机侧工具链。
+
+### 通道替换关系（2026-10-26 补记）
+
+QcomXnuUsbDebug 若验收通过，**相机通道降级而非退役**：
+USB CDC 接管③期全部职责（实时日志流/panic drain/双向控制/截图），
+相机保留三个不可替代场景——①②期（USB 未起）的可视化、
+面板物理真相校验（上游明示：PNG 只证明注册图像被读出，
+不证明面板真实显示）、独立故障域兜底（相机走 WiFi，与 USB
+电缆零共享故障面）。无人值守判读由"看屏"升级为"grep 日志特征"。
