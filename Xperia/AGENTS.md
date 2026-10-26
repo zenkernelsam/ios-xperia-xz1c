@@ -88,6 +88,25 @@ sweet/topaz/poplar/sagit/apollo/pandora/HakiOS/UniXNU/elden。
 
 ---
 
+## >>> 2026-10-26 21:50 【v203 里程碑：认证后启动 + GPMU 不复位，跑满 300s】<<<
+
+- `shim-4k-v203-postzap-gpmu-boot-gzdtb.img`（level 12 = zap/auth →
+  A540 start(secure_cb=1) → GPMU 先释放；pause 150）实机：
+  - 70s/105s/180s 均 **fastboot=0**（未复位）；v198c/v200/v202 都在
+    约 75s 复位。
+  - ~300s 后内核 `sweetar=300` 自动复位并 **回到 fastboot**（路由链正常）。
+  - 结论：**pre-auth 启动才是复位源**；认证后启动 + GPMU 不触发安全
+    违例。这与 sagit 顺序（startup/gpmu 在 auth 之前）冲突，但我们
+    的可用路径是 auth→start→gpmu。
+- timing shim（`shim-4k-v203-timing-boot-gzdtb.img`，按 PON 0x88e
+  延时 4s/step）实测回 fastboot = 327s，基线约 300–310s，差值落在
+  step 0xb4–0xb7 附近（测量噪声 ±10s）——**A540 start 至少走到
+  GPMU/等待段，没有在早期寄存器写入处死**。
+- **下一步**：需要读内核日志确认 `gpmu ready` / `consumed`。相机仍
+  只服务一次请求；下次启动在 50–70s 抓 **1 张**，或人工读屏。
+
+---
+
 ## >>> 2026-10-26 21:24 【v202：A540 start 内部分段 PON step】<<<
 
 - 为定位 pre-auth 复位死点，在 `sweet_a540_start()` 内加：
