@@ -36,6 +36,9 @@
     会回 `DroidCam busy`（310B HTML）或 200/0，此时先关浏览器。
   - 每次启动**最多抓 1–2 张**（70s 一张即可）；`/override` 仅在卡死
     时救活；**永久停用 `research/grab_cam.py`**。
+  - **对焦（2026-10-27 解除旧禁令）**：画面模糊时**必须**先
+    `curl -m 5 http://192.168.68.57:4747/cam/1/af`，等 ~2s 再抓帧。
+    白天用户手动对焦时曾禁用 AF；夜间无人值守需要自己对焦。
   - 兜底：人工截图（用户已多次用此法提供关键日志/panic）。
 - **Mac 源码/仓库**：所有源码在 `~/Desktop/ios-xperia-xz1c`
   （内核/GPU 在 `dxb/xnu`；shim/tools/docs 在父仓）。父仓 merge
@@ -126,9 +129,11 @@ sweet/topaz/poplar/sagit/apollo/pandora/HakiOS/UniXNU/elden。
     DMA 直打 PA（32 位、16KB 对齐，`kmem_alloc_contig` 用 `0x3fff`
     对齐）、GCC 只打印不 bail、QSCRATCH 段删除。
   - 实机定位（PAD 遥测）：halt/reset/event-address 阶段都过，卡在
-    **`endpoint command timeout`**（DWC3 epcmd）。已改：先清
-    `GUSB2PHYCFG.SUSPHY` 并 `DCTL.RUN=1`，等非 HALTED 后再发
-    START_CONFIG/SET_CONFIG/SET_RESOURCE；构建验证中。
+    **`endpoint command timeout`**（DWC3 epcmd）。用 `/af` 对焦后读到
+    `pre-ep gctl=00112000 dctl=00080600 dsts=00120030 phycfg=00002500`
+    → **DCTL bit11 CSFTRST=1**（核心仍在复位）、RUN=0，命令必然超时。
+    已修：GCTL CoreSoftReset 后显式清 `DCTL.CSFTRST`、重写
+    PrtCapDir=2，再 RUN=1，然后才发 START_CONFIG/SET_CONFIG。
   - 测试镜像：`shim-4k-usbdbg5-boot-gzdtb.img`（GPU `sweetgpu=1` +
     `sweetgpupause=60` + `lilac_usbdbg=1`，不碰 GPU 寄存器）。
   - 观测：Windows 暂未出现新 COM（VID_1209:316E）；手机每次都会在
@@ -3163,7 +3168,8 @@ v130 首发件与自动化（cron/watcher）均已就绪。
   按同一思路处理并记录。
 - **注意**：v90 起 panic linger 8e9 次循环（~10s），panic 文本可拍照；
   之后 PSCI reset，185s 狗兜底。摄像头已由用户切**手动对焦**，
-  **不要再调 /cam/1/af**。
+  **不要再调 /cam/1/af**。（**2026-10-27 解除**：夜间无人值守画面模糊时
+  应主动 `/cam/1/af` 对焦，见顶部相机协议。）
 - **v90 时间线**：step 135 之后在 commpage 里停留 ~30s 才 assert
   （page 分配/pmap 嵌套较慢），panic+linger 约在 boot 后 45-65s，
   抓拍窗口要放到 50-65s。
