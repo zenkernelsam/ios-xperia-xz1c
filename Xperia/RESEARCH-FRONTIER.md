@@ -649,3 +649,25 @@ Android 自愈。即"Android 必须保持可启动"约束下的双系统分区�
 分区法、bootmgr 菜单、Linux 构建链、ios-fuxi 的"根卷当文件"策略
 都可借。lilac userdata 已整卷刷 iOS——将来想要 Android+iOS 共存，
 可回退后改走 picasso/fuxi 分区方案重刷。
+
+
+## 21. 2026-10-26 下午批量更新
+
+- **hackios-xnu-kernel 重构为 HakiOS 公开**（+632，历史重写，
+  本地 `hakios-v2` 分支存新树）：1454★，iOS 16.5 用户态
+  （xnu-8796.121.2）、自研 EFI loader、UEFI port、Linux WiFi 兼容层、
+  QEMU virt。移植杀手锏 `tools/soc-args.py`：**从设备 DTB 自动提取
+  全部 16 个 soc_* 常量**（含 PAS 固件 id、IPA fw 名）——就是我们
+  METHOD-DEBUG-PORTABLE 的"每机常量表"的现成实现；`devices/` 目录
+  即 port 模板。`prebuilt/` 有现成内核/loader。
+- **ios-apollo +22**（BadApple）：CA bridge 运行时找 texture 函数表
+  + uniform switch，补齐 GL renderer 缺失函数（materials/vibrancy/
+  variable blur），CA 自有 image surfaces、backboardd 不再逐帧等
+  GPU；壁纸 PNG 走 boot image；touch 每 pulse 上报。
+- **ios-sweet-sagit +4**：**fake AKS wrap/unwrap**（AppleKeyStore
+  查询应答——数据迁移刚需）+ 采样器改 p_name 匹配；
+  **合成 home 手势**：底边带注入 + 定时器重复解锁手势（自动过锁屏）。
+- **ios-flame 确认 Metal-on-A640 实机**：Turnip+metal2vulkan，
+  backboardd/SpringBoard/app 全 GPU 渲染，滑屏 20-26fps；
+  PMIC reboot reason 回 fastboot 的路由与我们同款。
+- UniXNU-Pagani_SM8750 +1（build 48 boot image + readback）。
