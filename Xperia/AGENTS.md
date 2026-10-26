@@ -5,11 +5,80 @@
 
 ---
 
+## >>> 2026-10-26 15:30 【副线】调试方法论泛化成文 <<<
+
+- 新文档 `METHOD-DEBUG-PORTABLE.md`：审核了隔壁 shim/start.S/loader.c
+  的 PON 遥测+恢复路由体系（0x88e 遥测/0x88f 路由、DDR 五区 cells、
+  WDT 兜底、90s 内核自复位、XNULDRST 回跳），提炼为可移植四层模型。
+- **重要修正**：DDR 在 WDT→fastboot 链中**存活**（bootstrap tables
+  读回证明），推翻附录A 旧结论"DDR 全死"；冷复位/断电才死。
+- 给隔壁的代码审核小问题见文档第四节。
+- Y700 移植时首批 5 个 beacon 已列：存活矩阵→PON 路由→WDT 可写性→
+  granule/CPU→FB 几何。
+
+---
+
 ## >>> 2026-10-26 文档合并：本文件为唯一权威 AGENTS.md <<<
 
 原 `ios-xperia-xz1c/AGENTS.md`（硬事实/规则手册，406 行）已**逐字并入**
 本文件末尾 `## 附录A`。仓库根目录的 AGENTS.md 已改为指路牌。
 `research/*/AGENTS.md` 是各上游项目自带工程日志，非本文件副本，保留。
+
+---
+
+## >>> 2026-10-26 13:05 【GPU 探测实机进展：SPMI 布局三连修】<<<
+
+- **v161**：新增 `bsd/dev/sweet_gpu.c`（boot-arg `sweetgpu=1`）与
+  `sweet_spmi_read_ppid/describe`。首次上机：打完 "probe level 1" 后
+  ~10s 黑屏复位回 fastboot —— 卡在 `sweet_spmi_init`。
+- **根因**：`sweet_spmi.c` 的基址不是 lilac 的 SPMI：
+  错用 core 0x0c440000 / obs 0x0e600000 / cfg 0x0c40a000，且通道步长
+  0x80。**shim 已验证的 lilac/MSM8998 布局**是：
+  core **0x0800f000**（APID map @+0x800，4B×512）、cnfg **0x0800a000**
+  （ownership @+0x700）、obs **0x09400000**、chnls **0x08400000**、
+  通道步长 **0x8000**（EE0）。读错地址 = 总线挂死 → WDT。
+  （AGENTS 旧条目里 shim 的 PON 写 APID4/8 早已实锤这套布局。）
+- **v163**：按上述布局修正 + arb 版本放宽到 v2/v3；上机后正常跑进
+  `spmi init`，打印 core/cfg 地址，然后 **`kernel_alloc(...16777216...)`
+  failed with 3 @vm_kern.c:170** —— 一次性 ml_io_map 16MB observer 窗口
+  把内核 KVA 用爆。机器没复位，但探测失败。
+- **v164**：observer 改为**按 APID 惰性映射 0x8000 通道窗口**（缓存
+  `sp_obs_ch[512]`），轮询上限降到 400ms。正在构建/待上机。
+- 教训：内核 KVA 很紧，不要把 16MB 设备窗口整段 ml_io_map；
+  SPMI 访问必须与 shim 的已验证常量逐字对齐，别信"看起来像"的基址。
+- **v164 上机成功**：惰性通道映射后不再 panic；探测执行完毕，系统继续
+  启动到 **SpringBoard/hello 界面**（约 20s 上屏），说明 SPMI 访问安全。
+  但探测输出在两次相机采样之间被 GUI 覆盖，没读到数值。
+- **v165**：结果压成 3 行（GFX S1/S4、CX S1、MX S9 的 range/set/mode/en），
+  新增 `sweetgpupause=N` 在打印后忙等 N 秒（相机可读），并把
+  `sweetar` 缩到 180s（实验后自动回 fastboot）。已去掉 `sweetnoreboot`，
+  任何 panic 都会自动复位回 fastboot。
+
+---
+
+## >>> 2026-10-26 14:30 【战略资源研判：对当前三线的取舍】<<<
+
+隔壁 13:00/14:00 两批情报已读，落到我们身上的动作：
+
+1. **LSE 模拟器（poplar 0086，188 行）**：Kryo280=ARMv8.0 无 LSE，
+   iOS 16 用户态部分库会触发非法指令。我们已能跑到 SpringBoard，
+   说明主路径未命中，但**扩展崩溃（PhotosRelive/GCCWidgets）不能
+   再默认归因 GPU**——先查 crash log 的 ESR/exception 类型：若
+   EC=0x00（unknown instruction）就是 LSE，移植 0086 即可；若是
+   GPU/MTL 相关再走 GPU 线。成本低，排在 GPU 探测之后。
+2. **原生几何（sagit c574057/1fa98a5）**：canvas-width/height 必须是
+   **CFData(OSData)**，写 CFNumber 会崩 backboardd（我们 v146 已踩过）。
+   正确做法 = 用 OSData 发布 720x1280 原生几何后重试 `sweetfb_native=1`；
+   若 WindowServer 不再卡 appearance transition，则中央裁切、清晰度、
+   旋转、触摸坐标（目标=720x1280）一起解决。**优先于继续加合成映射**。
+3. **GPU 主线不变**：A540 继续 sailfish/freedreno；但 Y700（A830/gen8）
+   不要照抄 A5xx——`NativeAdreno-myron` 的 `a8xx` 分支有 A840/gen8
+   寄存器表，SM8750 的 UniXNU port 已有 5 家（Pagani/erhai/hummer/
+   dada/piano），UEFI 三件套齐全。Y700 的 GPU 应走 gen8 + Turnip/Metal
+   路线，与 A540 分叉。
+
+结论：当前先完成 GPU 只读探测（SPMI 布局已按 shim 实测修正，v163），
+然后并行做 LSE 取证/移植与原生几何 CFData 实验；三者不冲突。
 
 ---
 
