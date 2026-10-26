@@ -97,6 +97,20 @@ sweet/topaz/poplar/sagit/apollo/pandora/HakiOS/UniXNU/elden。
 
 ---
 
+## >>> 2026-10-27 03:18 【v219：SMMU bypass 诊断选项】<<<
+
+- 新 boot-arg **`sweetgpubypass=1`**：identity 段把 SID0–15 的
+  S2CR 全部设为 **bypass (1)**，绕过 stage-1 翻译。
+- 用途：若 v218（多 SID translate）仍 `consumed=0`，用 v219 判断
+  是否 SMMU 翻译问题：
+  - v219 能取指 → 问题在 SMMU 页表/上下文，转向 CB0 页表调试；
+  - v219 也不取指 → 问题在 CP/环/ME_INIT 本身。
+- 镜像：`shim-4k-v219-bypass-usb-boot-gzdtb.img`（level 12 + GPMU +
+  pause 150 + USB + `sweetgpubypass=1`）。**有人值守才启动**。
+- 早上测试顺序：v218（多 SID）→ 若 consumed=0 → v219（bypass）。
+
+---
+
 ## >>> 2026-10-27 03:06 【CP 取指新假设：SMMU stream ID ≠ 0 → v218】<<<
 
 - 对照 sagit configure：A540 的 SECVID_TSB、12 个 ADDR_MODE_CNTL、
