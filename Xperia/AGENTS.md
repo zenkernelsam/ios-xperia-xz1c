@@ -95,6 +95,26 @@ sweet/topaz/poplar/sagit/apollo/pandora/HakiOS/UniXNU/elden。
 
 ---
 
+## >>> 2026-10-27 02:07 【USB CDC 打通：COM17 + 内核日志流】<<<
+
+- **最后一块拼图 = QUSB2 PHY 上电**：ABL 在 `fastboot boot` 后把
+  QUSB2（lilac `0x0C012000`）留在 **PWR_CTRL1.POWER_DOWN=1**；必须
+  写 `(pwr&~1)|CLAMP_N_EN(2)`、等 `PLL_STATUS bit5 (LOCKED)`。
+  另外 QSCRATCH GENERAL_CFG(+0x08) 的 PIPE-UTMI 时钟选择要
+  **置 bit8 → 置 bit0|bit3 → 再清 bit8**（漏了清 bit8 就不出时钟）。
+- 实机：`lilac_usbdbg=1` + `sweetgpu=1` 启动后，Windows 出现
+  **COM17**，读到内核 console 流（本次 171,948 字节）。DWC3 命令接口
+  /枚举/日志全部工作。
+- **读串口注意**：SerialPort 默认 4KB 缓冲会丢字节（日志出现
+  “VERMEEER”/截断）。读取时设 `ReadBufferSize=1MB`、连续
+  `ReadExisting`，或降低 console 输出量（去掉 PAD 刷屏）。
+- 代码：`bsd/dev/vermeer_usb_debug.c`；boot-arg `lilac_usbdbg=1`
+  （默认关闭）。**下一版去掉 PAD/STEP 刷屏**，并把该通道用于 GPU
+  日志（`lilac_usbdbg=1 sweetgpu=12 ...`）。
+- 意义：**不再依赖相机读 panic/内核日志**；相机降级为物理抽查。
+
+---
+
 ## >>> 2026-10-27 00:16 【无人值守红线：绝不让它进充电标志】<<<
 
 - 充电标志 = PMIC 断电（PSHOLD/低电保护），不是复位；**断电后软件
