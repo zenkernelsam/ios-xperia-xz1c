@@ -117,3 +117,83 @@ DDR retention、fastboot 上限、按键组合（Power+Vol-?）、UEFI 下的替
   UniXNU `sheng-log` 尾区日志模式可直接用
 - **额外通道**：Y700 AVB 用公共 testkey 签名 → 锁 BL 也能跑自签内核（EDL/LTBox 兜底）
 - **未知**：PON 断电存活性、WDT 是否在 EL1 可写、fastboot 尺寸上限——第一批 beacon 就测这些
+
+
+---
+
+## 六、lilac 无人值守工作流终审（2026-10-26）
+
+### 完整闭环（实测跑通的形态）
+
+```
+                    ┌─ 相机通道：DroidCam MJPEG → grab_cam.py 截屏 ─┐
+                    │   （fbcon/panic 文本视觉取证，手动对焦）      │
+[Android adb]       ▼                                              │
+ 清 PON 基线 ──► [fastboot] ──► 补丁 ABL ──► fastboot boot IMG ──► [XNU]
+   ▲                                                               │
+   │            ┌─ 正常：90s/185s 内核自复位（PON 0x88f=0x06）◄──────┤
+   │            ├─ panic：入口 arm 0x88f → PSCI reset               │
+   │            ├─ 异常：XNULDRST 跳回 shim → DDR dump + PON 镜像    │
+   │            └─ WDT 兜底：bark 180s / bite 185s                  │
+   ▼                                                               │
+ [回 fastboot] ──► 重补丁 ──► 读 DDR cells                          │
+   （0xA3000000 内核异常 / 0xA1FC884F panic cell /                   │
+    0xFB000000 panic log 顶区 / 0x9F700000 PANG）                    │
+   ▼                                                               │
+ [reboot Android] ──► 读 PON marker ──► pon_steps.py 解码 ──► 写档   │
+```
+
+**自动化层**：`fire_harvest.sh`（一轮完整循环）→ `usbctl.ps1`
+（VID_0FCE PnP 重插守护）→ `watchdog.sh`（adb 阶梯）→
+`arm-xnu10.sh`（持久哨兵，sighting→发射→判落点→收证→自 re-arm）。
+**解码层**：`pon_steps.py`、`ddr_cell.py`、`panic_*.py`、
+`assert_*.py`、`patch_vNNN_*.py` 版本化注入史。
+
+### 审核结论：三个此前没写进方法论的资产
+
+1. **相机通道是独立遥测层**——DroidCam MJPEG 流是"无串口时代的
+   screen console 读回器"。通用化要求：手机亮屏即出 fbcon 文本
+   （lilac 已做），帧抓取脚本与设备无关。**写进 L1 矩阵第 9 行**：
+   "OCR/视觉通道——同 boot 全存活，无依赖"。
+2. **版本化补丁脚本体系** `patch_vNNN_*.py`：每版一次真实修改留下
+   审计轨道，可精确复现任一历史镜像——比裸 diff 强的证据链。
+3. **"发射→自回→读尸"三段式**（fire_harvest）：关键设计是
+   **复位后先回 fastboot 读 DDR（此时 cells 还活着），再 reboot
+   Android 读 PON**——顺序错了 DDR 会被 ABL/XBL 清掉。
+
+### UniXNU/UEFI 路线映射（Y700 迁移用）
+
+| lilac（ABL-shim） | UniXNU（UEFI） | 迁移难度 |
+|---|---|---|
+| shim C+asm（beacon 框架） | UEFI app / DarwinBoot 阶段 | 中——beacon 逻辑搬 C 即可 |
+| fastboot boot boot.img | fastboot boot UEFI img / ESP | 零 |
+| PON SPMI marker | 同（PMIC 层不变，寄存器表重测） | 低——PM8550 PON 地址待填 |
+| DDR cells 0xA3xxxx | 同物理内存，选空闲区即可 | 零 |
+| 内核 90s 自复位 | 同（XNU timer IRQ，框架无关） | 零 |
+| XNULDRST 回跳 | DarwinBoot 的等价返回约定 | 低 |
+| WDT | msm-watchdog→SM8750 可能 TZ 托管 | 待探测（beacon 3） |
+| IMEM warmboot 通道 | IMEM 地址不同+ABL 不 echo cmdline | 换 PON/UEFI var |
+| fbcon | GOP framebuffer 已给（elden 实证） | **更低**——UEFI 直接送 |
+| pstore/ramoops | 同（Android 回读后） | 零 |
+| **额外通道** | EDK2 mass-storage / UFS dump、EDL/testkey 兜底 | Y700 独有红利 |
+
+### QcomXnuUsbDebug 在矩阵里的位置
+
+| | 覆盖区间 | 与现有通道关系 |
+|---|---|---|
+| PON/fbcon/DDR | 内核出生前 ~ 死 | 不动摇——早期唯一取证 |
+| **USB CDC（本神器）** | **内核存活期间** | **升级**：实时流日志+双向控制+截图，免相机 |
+| pstore/UFS log | 复位后 | 互补——它管活，这些管死 |
+
+接入条件：XNU 能走到驱动 init 的代码点 + DWC3 的 DEVICE-mode 资格
+（lilac ABL 已备好，SM8998 DWC3 基址在 stock DTB 的 `usb3` 节点；
+SM8750 参考 `soc/Sm8550.h` 模板改表）。**建议时机**：内核能稳定跑到
+launchd 之后接入，替掉相机通道做日常调试；PON/fbcon 保留兜底。
+
+### 待补设备常量（Y700/elden）
+
+- PON：PM8550 系 SPMI SID/寄存器（ele: elden 的 feeds/board.toml 可能有）
+- DDR 空闲区：UEFI 保留图外选 32MB（elden `dts/elden.dts` 有内存图）
+- WDT：探测 EL1 可写性（beacon 3 先行）
+- USB：DWC3@SM8750 基址 + SID + IOVA 窗口（填 `soc/Sm8998.h` 式表）
+- fastboot：max-download 上限、oem 命令集（elden PHASE0 有记录）
