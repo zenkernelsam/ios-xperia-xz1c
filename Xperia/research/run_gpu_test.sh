@@ -32,9 +32,8 @@ echo "patched 2/2"
 
 frame() {
 	local tag="$1"
-	local code
-	code=$(curl -s -m 12 -o "$TMP/$TAG-$tag.jpg" -w '%{http_code}' "$CAM")
-	echo "$(date +%T) frame $tag http=$code size=$(stat -c %s "$TMP/$TAG-$tag.jpg" 2>/dev/null || echo 0)" >> "$LOG"
+	bash research/grab_stream.sh "$TMP/$TAG-$tag.jpg" >> "$LOG" 2>&1
+	echo "$(date +%T) frame $tag size=$(stat -c %s "$TMP/$TAG-$tag.jpg" 2>/dev/null || echo 0)" >> "$LOG"
 }
 
 (cd unlock && ./xperable.exe -I "../$IMG" -1 -c boot -1) || true

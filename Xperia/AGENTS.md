@@ -27,12 +27,16 @@
 - **当前手机（2026-10-26 20:42）**：人工已送回 **fastboot**（蓝灯）。
   Android 会卡在 docomo 咨询页、adb 拉不起来；**必须保证复位回
   fastboot**（内核 probe 入口已加 `0x88f=0x06` 路由，v198c 起生效）。
-- **相机采集（强制）**：正常只用
-  `curl http://192.168.68.57:4747/cam/1/frame.jpg` 抓单帧。
-  **实测 DroidCam 往往只成功服务 1 次请求就崩**（之后 HTTP 200/0 字节
-  或 000）；因此**每次启动只抓 1 张**，时间点选 70s，且**不要**先做
-  健康检查（会消耗唯一一次）。`/override` 只在卡死时救活，救活后
-  需立刻使用；**永久停用 `research/grab_cam.py`**。
+- **相机采集（强制，双方法保留）**：
+  - **方法 A（旧，保留）**：`/cam/1/frame.jpg` 单帧；
+  - **方法 B（2026-10-26 新增，首选）**：开 `/video?1280x720` 拉
+    ≤6 秒 multipart MJPEG，取第一张完整 JPEG 后立即关流：
+    `bash research/grab_stream.sh OUT`（内部先试 A，失败再走 B）。
+  - DroidCam **同一时间只服务一个客户端**；浏览器预览开着时，HTTP
+    会回 `DroidCam busy`（310B HTML）或 200/0，此时先关浏览器。
+  - 每次启动**最多抓 1–2 张**（70s 一张即可）；`/override` 仅在卡死
+    时救活；**永久停用 `research/grab_cam.py`**。
+  - 兜底：人工截图（用户已多次用此法提供关键日志/panic）。
 - **Mac 源码/仓库**：所有源码在 `~/Desktop/ios-xperia-xz1c`
   （内核/GPU 在 `dxb/xnu`；shim/tools/docs 在父仓）。父仓 merge
   冲突已解决（0111 取 origin 新版），`mkpayload --blob` 与 GPU
