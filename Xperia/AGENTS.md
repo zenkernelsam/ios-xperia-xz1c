@@ -24,10 +24,9 @@
      / `shim-4k-v197c-...`（20s 版）
   4) `shim-4k-v195-hwcg-gzdtb.img` / `v194-trust0` / `v193-secure-cb`
 - **一键脚本**：`research/boot_v193.sh`（默认 v196；可传镜像名）。
-- **当前手机（2026-10-26 20:05）**：Sony **关机/充电（黑屏+绿灯）**，
-  不在 fastboot/adb；相机画面已由用户恢复（`/cam/1/frame.jpg` 单帧
-  可用）。**adb 里另有 Y700（LMG710ULM）——不要动它**。
-  需要人工长按 **电源+音量上 ~10 秒**回 fastboot。
+- **当前手机（2026-10-26 20:42）**：人工已送回 **fastboot**（蓝灯）。
+  Android 会卡在 docomo 咨询页、adb 拉不起来；**必须保证复位回
+  fastboot**（内核 probe 入口已加 `0x88f=0x06` 路由，v198c 起生效）。
 - **相机采集（强制）**：正常只用
   `curl http://192.168.68.57:4747/cam/1/frame.jpg` 抓单帧（**不要**
   每次先打 `/override`；只在画面卡死/掉线时用 `/override` 恢复摄像头）。
@@ -39,11 +38,19 @@
   成功 push（main==origin/main）**，Mac 工作区干净（仅 .DS_Store）。
 - **源码现状**：v197c（pre-zap + GPMU 游标修正）；v198 静态 ring
   补丁未生效（失败未写入），当前 ring 仍是 `kmem_alloc_contig`。
-- **下一动作**：Sony 回 fastboot → `xperable` 双 patch → boot
-  **v198**（pre-auth 只走非安全 CB0，跳过 secure CB/0x68/0x70）→
-  抓 `a540 secure cb skipped` / `CP consumed`；若不再复位且 CP 取指，
-  再跑 v197c 看 `GPMUReady==0xBABEFACE`；仍不通则转 shim/loader
-  bootstrap（清单见 19:15 条目）。
+- **下一动作**：Sony 回 fastboot → `xperable` 双 patch（必须 2/2
+  `patched successfully`）→ boot
+  **`shim-4k-v198c-serr-boot-gzdtb.img`**（首选：v198c + 安全 shim +
+  4096 页正确重打包）→ 抓 `PON route arm` / `secure cb skipped` /
+  `CP consumed`；随后 `shim-4k-v199-nosec-gpmu-boot-gzdtb.img`（GPMU）。
+- **打包铁律（2026-10-26 20:35 踩坑）**：`tools/mkpayload.py` 只产出
+  **SWEETXNU payload**（裸文件，16.7MB），**不能直接 `xperable -I`**
+  ——ABL 会报 `Invalid Boot image Header: No Media` 并留在 fastboot。
+  必须再包成 Android boot image：`shim/build.sh`（GZ=1，payload 作为
+  ramdisk）或把 payload 原位替换进既有 `shim-*-gzdtb.img` 的 ramdisk
+  区（同尺寸时零改头）。裸发 = 内核一行没跑，别误判成“复位”。
+- **临时大件已移到** `Xperia/_backup-temp/`（userdata-dump.raw /
+  iosroot*.raw / iosparts，约 49GB，未入 git，待用户整理）。
 - **红线**：不写 UFS、不碰 `ufsice@0x1db0000`、不格式化 SD、不
   devreset、不碰 Y700；破坏性刷写前必须确认。
 
@@ -57,6 +64,163 @@
   差异全录档（FRONTIER §20）——**Y700/A830 的近乎 1:1 模板**。
 - `research/UniXNU-picasso`：UEFI RAM-boot 无刷机改 GPT 切分区。
 - QcomXnuUsbDebug 串口栈群友在移植中；对 lilac 建议等内核稳定后接。
+
+---
+
+## >>> 2026-10-26 20:42 【会话工作流总纲（compact 后必读）】<<<
+
+**0. 机器与目录**
+- Windows 权威仓：`C:\Users\Cisco He\Desktop\Git\Patch\Xperia`（git 根是
+  上一级 `Patch`；远端 `zenkernelsam/Patch` main）。只放脚本/镜像/文档。
+- Mac 构建机：`ssh ciscohe@192.168.68.59`（免密）。内核源码
+  `~/Desktop/ios-xperia-xz1c/dxb/xnu`；shim 在 `shim/`；`dtb.img` 在仓库根；
+  GPU 固件 `~/Desktop/ios-assets/gpu/`。**内核只改 Mac，不要在 Windows 改。**
+- 用户可能开着 `tools/mac-autobuild.sh`（pid 720 类），**不要杀用户进程**。
+
+**1. 内核增量构建（Mac）**
+```bash
+ssh ciscohe@192.168.68.59 'cd ~/Desktop/ios-xperia-xz1c/dxb && \
+  rm -f build/xnu.obj/kernel.development.sweet && \
+  nohup env PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin \
+  MACOS_VERSION=13.5 KERNEL_CONFIG=DEVELOPMENT ARCH_CONFIG=ARM64 \
+  MACHINE_CONFIG=SWEET INCREMENTAL=1 ./build.sh > /tmp/build.log 2>&1 &'
+```
+- PATH 必须含 `/usr/local/bin`（gum/xcodes），否则 build.sh 误判缺依赖退出。
+- 产物 `build/xnu.obj/DEVELOPMENT_ARM64_SWEET/kernel.development.sweet`；
+  完成标志 `🎉 XNU Incremental Build Done!`，`grep -c "error:" == 0`。
+
+**2. 打包（Mac → Windows）**
+```bash
+python3 tools/mkpayload.py KERNEL /tmp/adt-v144.bin /tmp/payload.bin \
+  --cmdline "serial=3 cpus=1 keepsyms=1 -noprogress -v rd=ufsroot0 \
+unentitled_ios_sim_launch=1 ufsrw=1 rootrw=1 sweetfb_direct=0 \
+sweetfb_noconsole=1 sweetar=300 sweetfulltouch=1 sweetswipe=300 \
+sweetswipecount=20 sweetgpu=13 sweetgpupause=60" \
+  --blob GPU-PM4=.../a530_pm4.fw --blob GPU-PFP=.../a530_pfp.fw \
+  --blob GPU-ZAP-MDT=.../a540_zap.mdt --blob GPU-ZAP-SEG=.../a540_zap.b02
+```
+- `mkpayload` 只产**裸 SWEETXNU payload**，直接发必被 ABL 拒
+  （`Invalid Boot image Header: No Media`）。
+- 用 `research/repack_boot.py CONTAINER payload OUT` 替换既有 Android
+  boot 镜像（`shim-4k-v196p60-pre-zap-gzdtb.img`）里的 ramdisk；
+  自动改 `ramdisk_size`，保留 kernel/gz-dtb/tail。scp 回 Windows。
+- level 14（GPMU）额外 `--blob GPU-GPMU=.../a540_gpmu.fw2`，
+  cmdline `sweetgpu=14 sweetgpupause=60`。
+
+**3. 发弹与取数（Windows）**
+1) `fastboot devices` 必须看到 `BH905ND69G`；
+2) `cd unlock && ./xperable.exe -B -U -s 0xf49880 -x -4 -6`
+   → **必须 2/2 `patched successfully`**；stall 就
+   `fastboot reboot bootloader`，等 10s 重试；**绝不带未确认补丁发弹**；
+3) `./xperable.exe -I ../<img> -1 -c boot -1`，**每补丁只发一发**；
+4) 发后 `fastboot devices` 变空 = 已跳转；仍可见 = 镜像被拒（查 `ANDROID!` 头）；
+5) 相机：`curl -m 10 -o frame.jpg http://192.168.68.57:4747/cam/1/frame.jpg`，
+   每 5–6s 一张（boot 后 ~30–90s 才有内核日志）；断流首选 `/override`，
+   **禁用 `grab_cam.py`**；
+6) 无人值守回 fastboot：内核 probe 入口写 **0x88f=0x06**（v198c 起）+
+   0111 never-PSHOLD + cmdline `sweetar=300`。若仍进 Android，说明复位
+   发生在 probe 之前或路由未落 → 人工长按电源(+音量上)回 fastboot。
+   **已修（20:51）**：shim 的 `loader_boot()` 错误路径原本会跑 UFS 探测
+   数分钟后 `rr_route(0x77665501)` **正常启动 Android**。现在在
+   `con_str("LOADER", why)` 后直接 `0x88f=0x06` + PSCI SYSTEM_RESET，
+   payload 出错也会回 fastboot。新 shim 已用 WSL 工具链重编，镜像
+   `shim-4k-v198c-serr-boot-gzdtb.img`（含 v198c payload，首选测试件）。
+
+**4. 源码修改纪律**
+- 远程改文件用“本地写 Python 脚本 → scp → python3 执行”，精确断言替换。
+- **别用 heredoc 直接写含 `\n` 的 C 字符串**（JSON 会把 `\\n` 退化成真换行，
+  已两次踩坑）；用 `chr(92)+'n'` 拼，改完 `sed -n` 验证 printf 完整。
+- 改完必须重建；Windows 里的旧快照不能当构建源。
+
+**5. git 流程**
+- Mac 父仓 push 无凭据时：Windows clone + `git bundle` 导入 + fast-forward
+  后 push；或让用户用 GitHub Desktop。
+- Windows `Patch` 仓只 add 指定文件（**勿 add** `flash/fw/`、
+  `backup*.ab`、`_backup-temp/`）；`_backup-temp/` 已加入 .git/info/exclude。
+
+**6. 当前 GPU 测试序列（按序）**
+1) **v198c**：level 13，非安全 CB0 + PON 路由，60s 停顿；
+   判据 `a540 secure cb skipped`，且不再复位、走到 `CP consumed`；
+2) **v199**：level 14，v198c + GPMU（必须带 GPU-GPMU blob）；
+   判据 `GPMUReady==0xBABEFACE`、`CP consumed=1`、RPTR==WPTR、
+   scratch[0]==0xc0ffee01、`TrustControl==0`；
+3) 若仍复位：读 PON 0x88e 的 last step 定位（RBBM reset / ME_INIT /
+   GPMU 哪一段）；若不复位但不取指：查 CP_PROTECT、TrustControl、
+   SMMU FSR、CP_ME_CNTL，并考虑 shim/loader 侧 bootstrap。
+
+---
+
+## >>> 2026-10-26 20:40 【全量 AGENTS 精读：A540 权威顺序 + 新工具约束】<<<
+
+- **sagit 权威顺序**（`ios_sagit/boot/bridge/gpu_handoff.cpp:617-647`）：
+  `reset → start(ME_INIT) → gpmu → stop → PAS auth → 非安全`。
+  **GPMU 未释放时 CP 不会取指**（A540 有 CM3/GPMU；A6xx 的 GMU/HFI 不适用）。
+  我们 v196/v198 都是 `gpmu=0`，即使不复位也预期不取指。
+- **A540 常量复核**（`AdrenoSubmit.h` / `AdrenoStartup.h`）：
+  - 寄存器偏移是 **offsetwords，读写在 C 里 ×4**；RB 基址 `0x0800*4`。
+  - RingControl = `12|(2<<8)|BIT27`（32 KiB、32B block、无 RPTR shadow）；
+    重编 RB_CNTL 会清 RPTR，破坏保留的 PFP 状态。
+  - ME_INIT payload `{0x2f,3,0x20000000,0,0,0,0,0}`（opcode 0x48），
+    **不要 A530 的 0xb**；CP_MERCIU_SIZE=0x400；CP_PROTECT_CNTL=7
+    + 18 条保护；VBIF_GATE_OFF_WRREQ=9；HANG_INT=0x4000ffff。
+  - SMMU CB0 = **0x8000**、4 KiB 页；sagit 生产路径明确禁 identity/
+    bypass/secure context，但我们的 CP 自检阶段可用 CB0 恒等映射。
+- **GPMU**：CM3 复位 `0xA8D8`，GENERAL_0/Ready `0xA8E0`，
+  Error `0xA8E1`，应答 `0xBABEFACE`；先写 0 清 ready 再释放 CM3。
+- **QcomXnuUsbDebug 硬约束**（`research/QcomXnuUsbDebug/AGENTS.md`）：
+  只允许私有 translated DMA，**禁 identity/BYPASS 与全局 SMMU 写**；
+  三页表、2 MiB 对齐 32 位 IOVA、仅 8 页 DMA；`FSR=0x400` 是 FORMAT
+  不是 fault；只挂 kprintf 会漏 printf/IOLog；冷启动时钟/PHY 未实现。
+  当前仅模型验证，**不插队**。
+- **Snapintosh 坑**：单次 `CP_MEMCPY` >1 MiB 会挂 GPU（4 MiB 实测）；
+  只借设计，寄存器/GMU 不可套用。
+- **A540 成功判据（sagit `AdrenoSubmit.h:300-332`）**：除 CP consumed/
+  RPTR 外，最后还要 **`TrustControl==0`**（非安全态）。
+- **同代设备经验**：
+  - s9（SDM845/A630，GPU 基址同为 0x5000000）：CP 已跑通 NOP+
+    MEM_WRITE；4 KiB PTE；**不要读 `CP_ALWAYS_ON`（CPU 读会假死）**；
+    `a630_sqe` 窗口 0x8000 太小（固件 34,188B）→ 固件区要够大
+    （我们 PM4/PFP 各 0x8000，需分别确认不越界）。
+  - raphael（A640）：SMMU IDR0=0x4c017e06（4 KiB、5 CB）；
+    **FSR=0x400 是 FORMAT，不是 fault**；S2CR FAULT 写入需编码转换。
+  - picasso（A620）：SMMU 连续读会挂总线；CR0 可能被 TZ 锁死。
+  - flame（A640）：A640 已跑 Metal v2；恢复 = RBBM 软复位 + CP 重 init。
+- **iOS16 用户态路线**：Metal→`EAGLContext initWithAPI:3`→
+  `CA::OGL::GLESContext`，`enable_ogl` 默认开，**16.x 不需 vtable 钩子**；
+  A540 只走 GLES（Mesa freedreno FD540），不要 Turnip/metal2vulkan。
+- **触摸（lilac 可直接套 sagit）**：QUP5 `0x0c179000`、GCC clk37/46、
+  rate8=19.2MHz、GPIO87/88 func3 2mA、RMI4 F11；lilac 从机 `0x2c`
+  （sagit 是 `0x20`）。lemonadep 教训：Synaptics TCM 只
+  `SET_DYNAMIC_CONFIG(0x24)+REZERO(0x27)`，**永不 COMMIT_CONFIG(0x28)**。
+- **几何**：`canvas-width/height` 必须是 **4 字节 CFData**，从 IOService
+  父节点读取；上报 1125×2436 居中映射，别报物理分辨率。
+- **v198 实机（20:38）**：合法 boot image 已被接受，shim 走到
+  `Sweet milestone 4: xnu` 并跳内核；随后黑屏 + **红灯**、USB 消失
+  = 低电/充电（非 GPU 复位）。需充电后重跑并抓内核日志。
+- **教训（20:49 修正）**：Android boot 头按 **page size 4096** 对齐，
+  ramdisk 实际偏移 = `4096 + round_up(kernel,4096)` = **495616**；
+  之前按 2048 写导致 shim 报 `no SWEETXNU payload`、不跳内核并回
+  Android。`research/repack_boot.py` 已改为 4096 并对齐检查。
+
+---
+
+## >>> 2026-10-26 20:36 【避免充电模式（黑屏+绿灯 / E1F4）铁律】<<<
+
+- **本质**：充电标志 = 手机被**断电**（不是复位）。历史实锤两处：
+  ① loader 拒跳后 shim 走到底写 **PSHOLD**；② kernel panic 走
+  **PSCI SYSTEM_OFF**。PSHOLD 写 0 = power off，落地就是 E1F4 充电
+  UI（SONY CD-ROM + mass storage），adb/fastboot 全灭，只能人工按键。
+- **必须同时满足**：
+  1) 内核带 **0111 never-PSHOLD**：panic/halt 一律 `SYSTEM_RESET`；
+  2) shim 预置 `0x88f=0x06` 路由，挂死也能回 fastboot；
+  3) **只在 patch 2/2 确认后发弹**；发送 stall 时先
+     `fastboot reboot bootloader` 刷新，绝不带未确认补丁发弹；
+  4) 只发 **合法 Android boot image**（见打包铁律），裸 payload 会被
+     loader 拒跳 → PSHOLD；
+  5) 不 `devreset`、不写 PSHOLD、不 `fastboot reboot`（用
+     `reboot bootloader`）。
+- **黑色+绿灯 ≠ 充电中可自动恢复**：必须人工长按电源（或电源+音量上）
+  回 fastboot；远程无法退出。
 
 ---
 

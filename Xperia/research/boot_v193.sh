@@ -1,8 +1,8 @@
 #!/bin/bash
 # One-shot after the phone is powered back into fastboot:
-# patch xperable (once), boot the GPU test image, capture frames.
-# Camera rule: single-frame endpoint only. /override is only for reviving
-# a stuck camera; never use grab_cam.py (it crashes DroidCam).
+# patch xperable (require both "patched successfully"), boot the GPU image,
+# capture frames via the single-frame camera endpoint.
+# Camera rule: never use grab_cam.py; /override only to revive a stuck camera.
 set -u
 cd "$(dirname "$0")/.." || exit 1
 IMG="${1:-shim-4k-v198-nosec-gzdtb.img}"
@@ -17,19 +17,21 @@ if ! fastboot devices 2>/dev/null | grep -q "BH905ND69G"; then
 fi
 
 echo "== xperable patch =="
-(cd unlock && ./xperable.exe -B -U -s 0xf49880 -x -4 -6) || {
-	echo "patch send failed; unplug/replug or retry once, do NOT devreset"
+PATCH_OUT=$(cd unlock && ./xperable.exe -B -U -s 0xf49880 -x -4 -6 2>&1)
+echo "$PATCH_OUT" | tail -6
+if [ "$(echo "$PATCH_OUT" | grep -c 'patched successfully')" -lt 2 ]; then
+	echo "patch NOT confirmed; not booting (fastboot reboot bootloader, then retry)"
 	exit 1
-}
+fi
 sleep 2
 
 echo "== boot $IMG =="
 (cd unlock && ./xperable.exe -I "$(pwd)/../$IMG" -1 -c boot -1) || true
-sleep 22
+sleep 26
 
 echo "== capture =="
 for i in 1 2 3 4 5 6 7 8; do
 	curl -s -m 10 -o "$TMP/$TAG-$i.jpg" "$CAM"
-	sleep 5
+	sleep 6
 done
 ls -l "$TMP/$TAG"-*.jpg
