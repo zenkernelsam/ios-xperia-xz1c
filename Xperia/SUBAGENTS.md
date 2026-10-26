@@ -181,3 +181,11 @@
   mac-autobuild watcher、Fn-Sync 通道、qemu-sweet 预飞、
   sweet-crash 照片符号化、sweet-log-pull、remotezip 单文件拉取。
 - lilac 完整无人值守栈已画成总览图；Y700 可直接复用框架无关层。
+
+## 2026-10-26 23:00 检查点17（USB CDC 交接主线）
+- 新文档 `HANDOVER-USB-CDC.md`：vermeer 薄驱动移植配方已打包
+  交大师兄执行。lilac 无 SMMU → vermeer identity() 整段删，
+  DMA 直打 PA；boot-arg 选择加入，主线零改动。
+- 动机：相机通道不稳，AMFI 期 SweetAMFI（内核 shim）日志
+  可实时流。覆盖面实话说清：只管 kernel console，
+  ①②期/userspace stdout/panic 传输照旧走老通道。
