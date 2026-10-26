@@ -96,6 +96,22 @@ sweet/topaz/poplar/sagit/apollo/pandora/HakiOS/UniXNU/elden。
 
 ---
 
+## >>> 2026-10-27 02:22 【GPU + USB 联合验证（level 7）】<<<
+
+- `shim-4k-v212-gpu7-usb-boot-gzdtb.img`（`sweetgpu=7` +
+  `lilac_usbdbg=1` + pause 30）实机：COM17 在 boot 后约 40s 出现，
+  连续两次读取拿到完整 GPU 电源/时钟/SMMU 日志：
+  - S1/S4 752→900mV、en=128；GDSC CX/GX=0xa0222000；PLL lock=1
+    （mode=0xd0000005）；RCG cfg=0x101 branch=1；RBBM_STATUS=0x1；
+  - SMMU ID0=0x48016403 ID1=0x20008003 SCR0=0x200626；
+    SMR0=0、S2CR0=0x200ff（level 7 仍 bypass，符合预期）。
+- 结论：**USB 日志通道与 GPU 探测共存**，可在明早直接读
+  `a540 gpmu/consumed/diag`，无需相机。
+- 读串口建议：boot 后等 COM17 出现（~40s），读 8–10s；GPU 段因
+  15s SPMI 延时会晚到，必要时读第二次。
+
+---
+
 ## >>> 2026-10-27 02:07 【USB CDC 打通：COM17 + 内核日志流】<<<
 
 - **最后一块拼图 = QUSB2 PHY 上电**：ABL 在 `fastboot boot` 后把
