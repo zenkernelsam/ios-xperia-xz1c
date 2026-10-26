@@ -47,12 +47,12 @@
   成功 push（main==origin/main）**，Mac 工作区干净（仅 .DS_Store）。
 - **源码现状**：v197c（pre-zap + GPMU 游标修正）；v198 静态 ring
   补丁未生效（失败未写入），当前 ring 仍是 `kmem_alloc_contig`。
-- **下一动作**：Sony 回 fastboot → `xperable` 双 patch（必须 2/2
-  `patched successfully`）→ boot
-  **`shim-4k-v198c-serr-boot-gzdtb.img`**（首选：v198c + 安全 shim +
-  4096 页正确重打包）→ 抓 `PON route arm` / `secure cb skipped` /
-  `CP consumed`；随后 `shim-4k-v199-serr-boot-gzdtb.img`
-  （level 14 + GPMU，同一安全 shim）。
+- **下一动作（2026-10-27 早上）**：手机在 fastboot。先 boot
+  **`shim-4k-v210-gpu-morning-boot-gzdtb.img`**（level 12 + GPMU +
+  pause 150，无 USB 调试）→ `/cam/1/af` 对焦 → 在 60–140s 抓 1–2 张，
+  读 `a540 gpmu ready=` / `consumed=` / `post-gpmu` / `diag`。
+  PON 已证 v206 跑到 **step 0xb8**（a540 完整返回）。若这次再进充电
+  标志，用户醒着可按键；之后再决定是否做 PHY/role 专项。
 - **打包铁律（2026-10-26 20:35 踩坑）**：`tools/mkpayload.py` 只产出
   **SWEETXNU payload**（裸文件，16.7MB），**不能直接 `xperable -I`**
   ——ABL 会报 `Invalid Boot image Header: No Media` 并留在 fastboot。
@@ -130,10 +130,16 @@ sweet/topaz/poplar/sagit/apollo/pandora/HakiOS/UniXNU/elden。
     对齐）、GCC 只打印不 bail、QSCRATCH 段删除。
   - 实机定位（PAD 遥测）：halt/reset/event-address 阶段都过，卡在
     **`endpoint command timeout`**（DWC3 epcmd）。用 `/af` 对焦后读到
-    `pre-ep gctl=00112000 dctl=00080600 dsts=00120030 phycfg=00002500`
-    → **DCTL bit11 CSFTRST=1**（核心仍在复位）、RUN=0，命令必然超时。
-    已修：GCTL CoreSoftReset 后显式清 `DCTL.CSFTRST`、重写
-    PrtCapDir=2，再 RUN=1，然后才发 START_CONFIG/SET_CONFIG。
+    `pre-ep gctl=00112000 dctl=00080000 dsts=00120030 phycfg=00002500`
+    → GCTL 是 OTG（PrtCapDir=3），**DCTL.RUN 置不上、命令接口不响应**。
+  - 已尝试并排除：16KB DMA 对齐、GCC 门控误判、先 RUN 再 epcmd、
+    GCTL CoreSoftReset + 清 CSFTRST、**完全不复位直接接管 ABL 控制器**
+    —— 均仍在 epcmd 超时。
+  - **结论/暂停**：MSM8998 DWC3 需要 QUSB2 PHY（0x0C012000）SIDDQ/PLL
+    与 USB role/OTG 状态的正式 bring-up，才能让命令接口工作；这属于
+    下一轮专项。代码已留在树内、**boot-arg `lilac_usbdbg=1` 默认关闭**，
+    对主线零影响。夜间不再盲试。
+  - 测试镜像：`shim-4k-usbdbg11-boot-gzdtb.img`（最新失败版，留档）。
   - 测试镜像：`shim-4k-usbdbg5-boot-gzdtb.img`（GPU `sweetgpu=1` +
     `sweetgpupause=60` + `lilac_usbdbg=1`，不碰 GPU 寄存器）。
   - 观测：Windows 暂未出现新 COM（VID_1209:316E）；手机每次都会在
