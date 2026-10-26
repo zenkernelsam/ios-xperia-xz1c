@@ -59,6 +59,14 @@
 
 ---
 
+## >>> 2026-10-26 18:30 【副线】PORTING-BIBLE.md 建成 <<<
+
+全生态经验熔炉：9 阶段索引（每坑→解法→代码出处），横跨
+sweet/topaz/poplar/sagit/apollo/pandora/HakiOS/UniXNU/elden。
+文档分工：AGENTS=日志、FRONTIER=动态、BIBLE=方法索引。
+
+---
+
 ## >>> 2026-10-26 18:00 【重大】elden = Y700 Gen4 本机 UniXNU port <<<
 
 - unixnu.com 设备页挖出 `research/UNIXNU_elden`：TB322FC 格式2仓，
@@ -77,6 +85,23 @@
   差异全录档（FRONTIER §20）——**Y700/A830 的近乎 1:1 模板**。
 - `research/UniXNU-picasso`：UEFI RAM-boot 无刷机改 GPT 切分区。
 - QcomXnuUsbDebug 串口栈群友在移植中；对 lilac 建议等内核稳定后接。
+
+---
+
+## >>> 2026-10-26 21:24 【v202：A540 start 内部分段 PON step】<<<
+
+- 为定位 pre-auth 复位死点，在 `sweet_a540_start()` 内加：
+  - `0xb2` halt 完成、RBBM 软复位之前；
+  - `0xb3` RBBM 复位之后、CM3 复位寄存器之前；
+  - `0xb4` configure 之后、bases/ring 之前；
+  - `0xb5` RB base/RCG 配置之后、ME_INIT 之前；
+  - `0xb6` ME_INIT 入环（WPTR=n）之后；
+  - `0xb7` GPMU（若启用）之后、等 CP 之前；
+  - `0xb8` 函数返回前。
+- 判读：复位后下一次启动的 shim 蓝屏 `PONe/f 88e=` 即最后到达的
+  step；缺哪个 step 就说明死在它前面那条写操作。
+- v201 实测：level 14 + `sweetgpupause=150` 仍在 **~75s 复位**，
+  说明不是 pause 结束，而是 A540 start 内部某处触发（v198c 同样 ~75s）。
 
 ---
 
