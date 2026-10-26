@@ -49,6 +49,17 @@
 
 ---
 
+## >>> 2026-10-26 16:30 【副线】群友三分享：生态最远 port 到手 <<<
+
+- `research/data-a-live`（pandora/SM8850/A840）：**GPU 合成 iOS 桌面
+  ~110fps**，锁屏/触摸/8核全通，boot_b 双系统菜单，234 补丁。
+  Turnip/Metal 插件 Linux 交叉构建链（无需 Xcode），A8XX 寄存器
+  差异全录档（FRONTIER §20）——**Y700/A830 的近乎 1:1 模板**。
+- `research/UniXNU-picasso`：UEFI RAM-boot 无刷机改 GPT 切分区。
+- QcomXnuUsbDebug 串口栈群友在移植中；对 lilac 建议等内核稳定后接。
+
+---
+
 ## >>> 2026-10-26 20:10 【v196 实机：secure CB 后立即复位 → v198 只走非安全 CB0】<<<
 
 - v196p60（level 13，pre-zap）实机：内核正常起、SPMI 正常、

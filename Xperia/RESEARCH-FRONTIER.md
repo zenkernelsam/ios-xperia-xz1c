@@ -602,3 +602,50 @@ xiaoleGun 的高通 XNU USB 调试传输栈：**DWC3 CDC ACM 内核日志通道 
   告别相机拍屏和 PON 猜码；双向控制可下发重启/查询——比现有
   自动化层升一代。移植工作量 = Sm8998.h 常量表（stock DTB 里有
   USB3 DWC3 节点）+ qualify 逐项验证 + XNU 补丁合入
+
+
+## 20. data-a-live / UniXNU-picasso GPT 方案（2026-10-26 群友分享）
+
+### data-a-live（research/data-a-live）—— 生态最远的真机 port
+
+小米 17 Pro（**pandora，SM8850 = 骁龙8Elite Gen5，Adreno 840**）跑
+xnu-8796 + iOS 16.7.16：**GPU 全合成桌面 ~110fps@120Hz**、锁屏/触摸/
+按键/亮度通、**8 核全开带调频**、ADSP 通信已起、234 个补丁。
+
+**对 Y700 Gen4 是近乎 1:1 的参照**（SM8750/A830 同属 8Elite/gen8 家族）：
+
+- **GPU 栈完整链路在 Linux 可编**：`tools/turnip/build_ios_linux.sh`
+  （meson 交叉 `-Dvulkan-drivers=freedreno -Dfreedreno-kmds=darwin
+  -Dtu-darwin-abi-dir` → `libvulkan_freedreno.dylib`，无需 Xcode）；
+  `tools/metal/build_plugin_linux.sh`（NativeAdrenoMetal.bundle，
+  clang18+ld64.lld+Rust metal2vulkan，WSL 可跑）
+- **A8XX 已知差异全部录档**（GPU_PLAN.md）：fence `0x885→0x82c`、
+  CP timer `0x980→0x8e7`、GMU timer 重算、BV 读指针 `0x808`；
+  `TU_DEBUG=sysmem,nocb` 防 BR/BV 互等卡死（gen8 binning 通病）；
+  NativeMetalPlugin.mm 里 iPadOS17 QuartzCore 硬编码地址 iOS16 必须删
+- **ios-fuxi 的 backboardd 三拒已解**：mip10/memoryless RGBA16Float/
+  第二颜色附件——pandora 全过（VK_EXT_rasterization_order_attachment_
+  access 声明问题是 fuxi 181 个帧缓冲拒绝的根因）
+- **黑科技**：drm-shim 在 PC 上模拟 A840（chip_id `0x44050a31`），
+  离线把 590 个 Metal shader 编成 840 机器码 + 预编译管线缓存打进
+  固件包（136 个 backboardd 管线，编译 744ms）
+- **双系统成品方案**：userdata 尾部切 `ios` 分区（slot34）+
+  boot_b 槽位开机菜单（音量上倒数5秒选 iOS，默认安卓）+
+  Magisk guard 模块——**不接电脑也能进 iOS**
+- **第三种 rootfs 策略**：ios-fuxi 路线 = iOS 根卷当 userdata 里
+  一个固定文件（不改 GPT、不清数据）
+- 音频线：SMEM/SMP2P/GLINK/GPR/ADSP 固件已通（喇叭在做）；
+  SOCCP 电量计在做
+
+### UniXNU-picasso PR#1：无刷机 GPT 重分区
+
+自写 UEFI 驱动经 `fastboot boot`（纯 RAM）现场改写主+备份 GPT 及
+CRC：缩 userdata，尾部新切 `unixnu` 分区（slot34,128GiB）——
+**不 flash 任何分区**改完分区表；之后 format userdata+metadata，
+Android 自愈。即"Android 必须保持可启动"约束下的双系统分区法，
+与我们 METHOD-DEBUG-PORTABLE 的"临时介质→harness"模型完全一致。
+
+**对 lilac**：gen8 特有内容不适用（A540 维持 GLES 路线），但双系统
+分区法、bootmgr 菜单、Linux 构建链、ios-fuxi 的"根卷当文件"策略
+都可借。lilac userdata 已整卷刷 iOS——将来想要 Android+iOS 共存，
+可回退后改走 picasso/fuxi 分区方案重刷。
