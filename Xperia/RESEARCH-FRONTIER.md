@@ -856,3 +856,32 @@ SM8550 全实验室，已到 Hello/setup 界面、SpringBoard 在事件循环，
   **只有本轮可能出现的字符串**。
 - **packaging**：`--trust-cache` 是独立打包参数，缺了内核打
   `no external trust caches found`——elden/iPadOS 路线同注意。
+
+
+---
+
+## §28 arm64e→arm64 强制转换路线评估（2026-10-27）
+
+群友在搞的"剥 PAC"方向，参照系是 `research/Bergamota`（Poco F1/
+SD845，sweet 同族）：`docs/IOS18_FEASIBILITY.md`（149 行指令普查）
++ `IOS18_PORT.md`（PoC 实录）+ `tools/pacstrip.py`。
+
+**普查结论（623.4M 指令全扫）**：PAC 类全部有同尺寸 ARMv8.0
+替换（HINT 空间本 NOP；RETAB→RET、BLRAA→BLR、PACIA→NOP 等）；
+唯一不可 1:1 的是 FJCVTZS（474 处，仅 JSC/WebCore）。真正成本在
+① xnu-11215 级内核契约（slide-info v5/新 trap/commpage）
+② A12+ 硬件服务假设 ③ 2.4GB 缓存+全二进制重写+CS 绕过。
+作者自估 SpringBoard-on-18 = **5-9 人月**；PoC 1-3 天（目前仅
+静态验证，`sweetarm64e=1`+AMFI op0x5a 补丁已进树未跑机）。
+
+**关键取件技巧**：iOS 18 restore ramdisk = 未加密完整 arm64e
+用户态（dyld+116 dylib 真 fixups）；dyld cache 提取件不可加载。
+iOS18 dyld 在 shared region magic 不符时自动无缓存从盘加载。
+
+**对我们的定位**：
+- Y700/Oryon：指令全有 → 只需剥 PAC 一类 = 绕开 Apple 私有
+  PAC 契约的最短路；瓶颈只剩 xnu-11215 内核（=UniXNU 主线方向）。
+  iPadOS 18+ 从"封顶"变"难但有路"。
+- lilac/Kryo280(ARMv8.0)：比 SD845 更缺指令（LRCPC/DotProd/FP16），
+  重写面更大 + 内核仍 8796——理论可破 16 天花板，需先换内核代
+  （chiron xnu-10063 基线先例），远期项不进近期计划。
