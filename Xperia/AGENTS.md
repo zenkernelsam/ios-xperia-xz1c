@@ -27,10 +27,84 @@
 - **当前手机（2026-10-27 07:46）**：用户已按回 **fastboot**（蓝灯，
   `VID_0FCE&PID_0DDE`）。用户上班中；**红线：无人值守只跑
   level ≤10 的镜像，绝不让它进绿灯 E1F4**。
-- **下一动作**：level 10 + USB 调 SMMU CB0（安全）：先试
-  **TCR T0SZ=32**（sagit `64-input`）与 **SCTLR=0x1167**，再试
-  4KB 页表；用 `research/read_com.ps1` 读 `CP consumed`。
-  基线 v214：consumed=0、不复位。**不要写非 0 SID**。
+- **v222 实机（2026-10-27 08:24，level 10 + USB，SMMU 对齐 sailfish）**：
+  `shim-4k-v222-smmualign-boot-gzdtb.img`。结果：SCTLR=0x27（含
+  CFRE）、S2CR0 固定 translate(0)、SMR0=0x80000000；SMMU 恒等映射在
+  **zap auth 后仍然完好**（pre-CP 读回一致，假设“zap 擦 SMMU”否决）；
+  RBCCU/SP 上电 rbccu=1 sp=1；CP 仍 **consumed=0 RPTR=0 WPTR=14
+  scratch=0、HW_FAULT=0、sGFSR=0、CB0 FSR=0x400 恒定、FSYNR0=0**；
+  ME_CNTL=0x404（sagit `Halt=0x303` 不匹配 → 之前根本没做过 halt 语义）。
+- **v223 实机（level 10 + USB）**：halt 轮询后 ME 仍=0x404、
+  VBIF 释放后=0xe0000，CP 仍 consumed=0；`CP release ME=0x404`；
+  trust=**0x1**（zap 后正常，需 CP_SET_SECURE_MODE 才归 0）、
+  GPMU=0/0、CM3=0x1（保持复位，sagit 首启也如此）。
+  `ME_CNTL&0x303` 永不匹配 → A540 上该 halt 位定义与 sagit 注释不符。
+- **v224 实机（加 RBBM_SW_RESET + A540 ME_INIT workaround=0）**：
+  **两次都在 probe 入口 15s 延时内/CP 段复位回 fastboot**（未进
+  E1F4）。sagit 只在确认 halt 后才允许 RBBM reset；我们 ME=0x404
+  无法确认 halt，故无条件 reset 不安全。**结论：level 10 不做
+  RBBM_SW_RESET**（v225 改为 boot-arg `sweetgpurbm=1` 才做）。
+- **v225 实机（关键诊断，level 10 + USB）**：
+  `CP cfg rb=0xa1fbb000/0 cntl=0x800020b rptr=0 wptr=0 ctx=0
+  ib=0xa25ec000/0 pfp=0xa25f4000/0 me=0x303 stat=0 wfi=0`，
+  随后 `CP release ME=0x404 VBIF=0xe0000`，
+  `CP consumed=0 RPTR=0 WPTR=14(want 14) cntl=0x800020b`。
+  → **halt 0x303 生效、释放后 0x404 是“运行中”状态**（不是错误）；
+  RB/IB/PFP 基址、RB_CNTL(bit27)、门铃 WPTR 全部 latch；RPTR 不动。
+- **v226–v232 全部实机（level 10 + USB）与已排除项**：
+  - v226（blob+4）、v228（页对齐+4 + a540_start 完整 configure：
+    VBIF gate/perfctr/HGCG/CP_PROTECT/UCHE/0x0e60/0x0e04）：
+    ib/pfp 基址、RB_CNTL(bit27)、WPTR 全 latch；halt=1（ME 0x303）
+    → 释放后 ME=0x404；**RPTR 恒 0、scratch 恒 0、无 HW_FAULT/
+    sGFSR/CP_INT**。
+  - v230：环中追加 `CP_SET_SECURE_MODE(0)+CP_WAIT_FOR_IDLE`+第二
+    marker → 仍不消费；SMMU `SMR1/2=0`、`S2CR1/2=0x200ff`、
+    `CB1/2 SCTLR=0`（SID1/2 未启用），`sACR=0`。
+  - v231：A5xx 无 a4xx 的 CP RAM 接口（0x1F7–0x1FA 读回
+    0xDEADBEEF）；**zap 后、写 halt 前 ME 已是 0x303**（固件已
+    停好）；AHB error status=0x13d0（来源未明，非 CP_INT）。
+  - v229（CP 测试移到 zap 前）：**CP 启动即复位 SoC** → secure
+    固件不允许 pre-zap 启动 CP；**顺序必须 zap→CP**。
+  - v232（改 a530v1 微码，同内核）：仍 consumed=0 → 微码版本排除。
+  - v227（halt 后 RBBM 软复位）：**复位 SoC**（与 v224 相同）→
+    **level 10 绝不做 RBBM_SW_RESET**。
+- **结论**：SMMU identity、门铃、基址、halt/release、完整 configure、
+  微码(+4/对齐/版本)、CP 顺序均已排除。剩余方向：**secure/trust=1**
+  （zap 后未归 0）与 **GPMU 未引导**（gpmu=0/0、cm3=0x1）可能是
+  CP 不取指的环境前提。直接写 SECVID_TRUST(0xf400)=0 风险高，
+  不无人值守做。
+- **v233 实机（重大里程碑：GPMU 活了）**：zap 后主机直写
+  GPMU IRAM（0x8800+，readback 正常）+ a540_start 同款 AGC 握手 +
+  释放 CM3 → **`gpmu=0xBABEFACE/0 cm3=0`**！但同一轮 CP 测试仍
+  `consumed=0 RPTR=0 WPTR=21`、trust=1、无 fault。
+  → **GPMU 不是 CP 取指的前提**（或至少单独 GPMU 不够）。
+  `sweetgpmu=1` 门控；镜像 `research/shim-4k-v233-gpmuhost-boot-gzdtb.img`。
+- **v234 实机（用户批准，trust 写）**：`SECVID_TRUST=0` 写入后
+  **立即复位回 fastboot（蓝灯，未进 E1F4）** → 非安全世界直接写
+  trust 被 TZ 拒绝；**此路不可行，不再试**。
+- **v235 实机**：把 GPMU 主机加载移到 **zap 之前**（Linux 顺序），
+  zap 前后 GPMU 均 `BABEFACE`，但 **trust 仍=1、CP 仍 consumed=0**。
+- **v236（已打补丁在构建）**：补上 Android KGSL
+  `a5xx_microcode_load` 中 zap 后的
+  **SCM `SET_REMOTE_STATE(state=0, id=13)`**（svc=1, cmd=0xA,
+  arginfo=0x2），boot-arg `sweetgpuresume=1`。这是下游 A540
+  每次 rb_start 都会发的“放行”调用，可能是 SecureFirmware
+  warm-handoff 的关键。镜像 `research/shim-4k-v236-remotestate-boot-gzdtb.img`。
+- **静态资源**：已从 shim 容器提取 lilac DTB 到
+  `C:\Users\Cisco He\AppData\Local\Temp\lilac-dtb.bin`，确认
+  `gfx3d_user iommus=<...,0>`（SID0）、`qcom,gpu-offset=0x48000`
+  （= SMMU+0x8000，与我们的 CB0 一致）、
+  `pil_ipa_gpu_region@95200000` 1MB（zap carveout 基址正确）。
+  另发现 Android 下游 KGSL 源码在
+  `research/ios_sagit/docs/gpu/reference/adreno_a5xx.c`（含完整
+  rb_start 顺序）。**不要写非 0 SID**。
+- **摄像头（用户 2026-10-27 重申）**：**每次采集前先
+  `curl -m 5 http://192.168.68.57:4747/cam/1/af` 触发自动对焦，
+  等 ~2s，再拉 MJPEG 流取一帧**。统一用
+  `bash research/grab_stream.sh OUT`（脚本已内置 AF→2s→流→单帧兜底）；
+  单帧 `/cam/1/frame.jpg` 只作兜底；`/override` 仅救活卡死的 DroidCam。
+  无人值守/夜间也必须自行 AF，不要假设白天不用对焦。
+  **不要写非 0 SID**。
 - **已知安全事实**：写 SMR/S2CR 的非 0 SID 会**复位 SoC**
   （v218/v220 实锤）；只有 SID0 的 SMR/S2CR 可安全写。
 - **相机采集（强制，双方法保留）**：
@@ -42,9 +116,10 @@
     会回 `DroidCam busy`（310B HTML）或 200/0，此时先关浏览器。
   - 每次启动**最多抓 1–2 张**（70s 一张即可）；`/override` 仅在卡死
     时救活；**永久停用 `research/grab_cam.py`**。
-  - **对焦（2026-10-27 解除旧禁令）**：画面模糊时**必须**先
-    `curl -m 5 http://192.168.68.57:4747/cam/1/af`，等 ~2s 再抓帧。
-    白天用户手动对焦时曾禁用 AF；夜间无人值守需要自己对焦。
+  - **对焦（2026-10-27 用户最终指令）**：**每次采集前都要**
+    `curl -m 5 http://192.168.68.57:4747/cam/1/af`，等 ~2s，再抓帧。
+    白天用户手动对焦时曾禁用 AF；现在无论昼夜、只要用户不在，
+    一律自己先 AF，不做“白天不用对焦”的假设。
   - 兜底：人工截图（用户已多次用此法提供关键日志/panic）。
 - **Mac 源码/仓库**：所有源码在 `~/Desktop/ios-xperia-xz1c`
   （内核/GPU 在 `dxb/xnu`；shim/tools/docs 在父仓）。父仓 merge
