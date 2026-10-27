@@ -90,14 +90,37 @@
   arginfo=0x2），boot-arg `sweetgpuresume=1`。这是下游 A540
   每次 rb_start 都会发的“放行”调用，可能是 SecureFirmware
   warm-handoff 的关键。镜像 `research/shim-4k-v236-remotestate-boot-gzdtb.img`。
-- **静态资源**：已从 shim 容器提取 lilac DTB 到
-  `C:\Users\Cisco He\AppData\Local\Temp\lilac-dtb.bin`，确认
-  `gfx3d_user iommus=<...,0>`（SID0）、`qcom,gpu-offset=0x48000`
-  （= SMMU+0x8000，与我们的 CB0 一致）、
-  `pil_ipa_gpu_region@95200000` 1MB（zap carveout 基址正确）。
-  另发现 Android 下游 KGSL 源码在
-  `research/ios_sagit/docs/gpu/reference/adreno_a5xx.c`（含完整
-  rb_start 顺序）。**不要写非 0 SID**。
+- **v236 实机（SCM remote_state）**：zap 后
+  `SCM SET_REMOTE_STATE(0,13)` 返回 **0/0 成功**，GPMU 仍 BABEFACE，
+  但 **trust=1、CP consumed=0**。至此 Android KGSL `a5xx_rb_start`
+  的每一步都已在 XNU 复刻（bases/RB_CNTL/RB_BASE、zap+remote_state、
+  ME_CNTL=0、ME_INIT、CP_SET_SECURE_MODE、GPMU），CP 仍不取指。
+- **v237 实机（2MB 页表）**：`sweetgpu2m=1` 把 GB2 拆成
+  512×2MB 恒等块（L2 表 0xa1fb7000，TTBR0 0xa1fb3000），
+  SCTLR=0x27/TCR 不变；**CP 仍 consumed=0、无 fault**。
+  → SMMU 块大小/页表级别也排除。
+- **最终判断（2026-10-27 10:45）**：卡点在**安全域 SMMU**。
+  lilac DT 的 gfx3d_user 带 `qcom,hyp_secure_alloc`；Android 的
+  arm-smmu-msm8998.c 用 **`scm_restore_sec_cfg(sec_id)`** 恢复安全
+  SMMU 配置、用 **`hyp_assign_phys()`** 把页表页交给 secure VM。
+  GPU 处于 trust=1 时其取指走安全 bank/安全页表；我们的非安全 CB0
+  identity 对它不可见。非安全世界写 trust/SID 会被 TZ 复位（v234/
+  v218 实锤）。**复刻 KGSL 的 secure IOMMU 初始化**是唯一剩余的
+  软件路径，需要 SCM sec_id/hyp 协议，属研究级、不能盲试。
+- **静态资源（DT/KGSL 参考）**：lilac DTB 已提取到
+  `C:\Users\Cisco He\AppData\Local\Temp\lilac-dtb.bin`
+  （shim 容器 offset 0x34AE，totalsize 0x74CDE；解析器
+  `research/fdt_dump.py`）。确认：gfx3d_user `iommus=<0x19e,0>`
+  （SID0）、`qcom,gpu-offset=0x48000`（= SMMU+0x8000，我们的 CB0
+  位置正确）、`qcom,micro-mmu-control=0x6000`（IMPL_DEF1 HALTI/IDLE，
+  非取指路由）、`pil_ipa_gpu_region@95200000` 1MB（zap carveout
+  基址正确）、touch 为 `synaptics_clearpad@2c`。Android 下游 KGSL
+  源码在 `research/ios_sagit/docs/gpu/reference/adreno_a5xx.c`。
+- **下一步（静态优先）**：读 `arm-smmu-msm8998.c` 的
+  `arm_smmu_restore_sec_cfg` / `hyp_assign_phys` / KGSL iommu 的
+  secure 流程，评估从 XNU 发 `scm_restore_sec_cfg` 的可行性；
+  或等用户在家做一次性受控实验。手机当前安全在 fastboot。
+  **不要写非 0 SID**。
 - **摄像头（用户 2026-10-27 重申）**：**每次采集前先
   `curl -m 5 http://192.168.68.57:4747/cam/1/af` 触发自动对焦，
   等 ~2s，再拉 MJPEG 流取一帧**。统一用
