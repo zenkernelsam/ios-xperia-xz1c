@@ -813,3 +813,46 @@ SM8550 全实验室，已到 Hello/setup 界面、SpringBoard 在事件循环，
 路线建议更新：**lilac 移植第一跳用 vermeer 薄驱动起步**
 （枚举+日志流+查询，几天工作量），QcomXnuUsbDebug 作为
 二期（panic drain/截图/双向控制/重启）。
+
+
+---
+
+## §27 nabu-usb-cdc：QcomXnuUsbDebug 首个真机验收 port（2026-10-27）
+
+`github.com/Lux12138/nabu-usb-cdc`——小米平板5（SM8150）跑 **iPadOS
+17.7.11（XNU 21H461）**，CDC ACM 上板实录全档：COM3 枚举 ~25-32s、
+单轮 10,806B/179 行内核日志、**含 APFS 挂载与 launchd/dyld AMFI
+拒绝正文**（`'/sbin/launchd' is adhoc signed`/`unsuitable CT policy 0`）。
+
+### 对 lilac 的直接修正
+
+1. **覆盖面更正**：userspace 的 AMFI 拒绝**会**经过 kernel console
+   出 USB——上午交接文档里"只管 kernel console"偏保守，AMFI
+   战场上 launchd/dyld 拒绝正文是能实时看到的。
+2. **他们最苦的仗我们不用打**：r5-r7 全耗在 SMMU（SID 0x140 被固件
+   占用→identity lease→S2CR TYPE 被重编码 FAULT→bypass-bank 才通）。
+   **lilac USB 无 SMMU，整段省略**——这就是"无 iommus"判定的红利。
+3. **他们确实做了 Prepare 层**（GCC/复位/PHY 冷启部分）——lilac 的
+   ABL fastboot 把这些训得更好，大概率更省；但若 qualify 报"状态未
+   就绪"，`QcomUsbPrepare.c` 的 SM8150 序列是同代最近参照。
+
+### 普适踩坑（跨设备，全部录档 docs/03-traps.md）
+
+- **panic 文本进不了串口是代码顺序问题**：`panic_spin_forever()` 里
+  restart hook 排在 `panic_drain()` 之前→drain 永远执行不到。
+  **我们接入时 drain 必须排在复位路径前**；且"串口没有 panic"
+  ≠"没有 panic"（无 `QCOM PANIC END` 不能反证）。
+- **WDT 名义 bite ≠ 实际**：写 240s 实测 ~40s 就咬——lilac 的
+  32,765Hz 计数同理，先标定再规划。
+- **PON 不能判复位源**：WDT 复位与 PSCI 复位同值 0x80041——
+  判"内核跑没跑过"只能看 COM 口出没出现。
+- **内核侧 hang-reset 不可靠**：只有平台侧（bootloader/UEFI）武装的
+  硬件狗能兜底 panic 级挂死——印证我们 shim 期武装 WDT 的设计。
+- **主机侧陷阱**：PnP 出现后 +0.5s 才能开 COM；**必须先置 DTR**
+  （设备仅 dtr=1 才发 IN，否则"零字节"是假阴性）；捕获必须在
+  boot 前启动（窗口 ~32s）；短超时连读到端口消失。
+- **标记不可见性**：只写内存 ring 的标记"屏幕没显示"≠"没执行"——
+  和我们 DDR cell 的判读规则一致：判"本轮到哪"要用
+  **只有本轮可能出现的字符串**。
+- **packaging**：`--trust-cache` 是独立打包参数，缺了内核打
+  `no external trust caches found`——elden/iPadOS 路线同注意。

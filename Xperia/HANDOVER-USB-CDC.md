@@ -54,3 +54,28 @@ AMFI/GUI 期需要实时内核日志流。**
 - nabu 磁盘读回：`research/nabu-xnu-log-readback/`（appslog 二期配方）
 - QcomXnuUsbDebug 二期：`research/QcomXnuUsbDebug/`（porting doc 已读）
 - 相机降级方案：METHOD-DEBUG-PORTABLE.md "通道替换关系"节
+
+
+---
+
+## 追加（同日）：nabu-usb-cdc 真机验收修正
+
+群友 `Lux12138/nabu-usb-cdc`（米板5/SM8150+iPadOS17.7.11）已把
+QcomXnuUsbDebug **真机跑通**（COM3/179行/含 AMFI 拒绝正文）。
+对本交接的修正：
+
+1. **覆盖面扩大**：launchd/dyld 的 AMFI 拒绝（`unsuitable CT policy`
+   等）**会实时流过 CDC**——原文"userspace stdout 不经过"需限定：
+   kernel 侧打印的 AMFI exec 判定在覆盖内，纯 userspace printf 不在。
+2. **SMMU 战役豁免**：他们 r5-r7 全部耗在 SID 占用/bypass-bank，
+   lilac 无 SMMU——**最大难点不存在**，剩纯 DWC3+时钟资格检查。
+3. **接入时必改顺序**：panic drain hook 必须在 restart 之前调
+   （他们因顺序反了导致 panic 文本进不了串口）。
+4. **主机捕获四件套**：boot 前启动捕获 / PnP+0.5s 再开 / **先置 DTR**
+   / 150ms 短超时连读到端口消失。
+5. 验收清单第 5 项补"日志静止 ≠ 死亡"判读规则——无新字节 30s+
+   且 COM 消失才算一轮结束；`QCOM PANIC END` 缺席不能反证无 panic。
+
+首选实现仍以 vermeer 薄驱动起步；nabu-usb-cdc 的
+`module/soc/Sm8150.h`+`QcomUsbPrepare.c` 是"SOC 已就绪资格"
+的最佳结构参照（lilac 大概率只用其中时钟/PHY 资格部分）。
