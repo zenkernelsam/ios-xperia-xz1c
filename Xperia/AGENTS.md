@@ -116,10 +116,22 @@
   非取指路由）、`pil_ipa_gpu_region@95200000` 1MB（zap carveout
   基址正确）、touch 为 `synaptics_clearpad@2c`。Android 下游 KGSL
   源码在 `research/ios_sagit/docs/gpu/reference/adreno_a5xx.c`。
-- **下一步（静态优先）**：读 `arm-smmu-msm8998.c` 的
-  `arm_smmu_restore_sec_cfg` / `hyp_assign_phys` / KGSL iommu 的
-  secure 流程，评估从 XNU 发 `scm_restore_sec_cfg` 的可行性；
-  或等用户在家做一次性受控实验。手机当前安全在 fastboot。
+- **v238 已备好待构建（2026-10-28，重大假设）**：Sony 原厂 4.4 源码
+  （`research/sony-kernel-4.4`）显示 KGSL 用 `kgsl_allocate_global`
+  分配 **PM4/PFP 微码、ringbuffer、scratch/memptrs**，其 GPU 地址来自
+  `KGSL_IOMMU_GLOBAL_MEM_BASE = 0xFC000000`（A5xx 窗口 **8MB**，
+  `ADRENO_MMU_GLOBAL_MEMSZ_8M`）——即 **CP 的取指走全局 aperture
+  0xFC000000..0xFC7FFFFF**，而我们一直用物理地址身份映射，CP 可能
+  根本看不见。补丁 `research/patch_v238_globalva.py`（boot-arg
+  `sweetgpugva=1`）把 ring/scratch/pm4/pfp 以 4KB 页映射到
+  `0xFC000000/0xFC010000/0xFC020000/0xFC030000`，并用这些 VA 编程
+  CP_RB_BASE/RPTR_ADDR/ME+PFP_INSTR_BASE/MEM_WRITE。
+  说明见 `ios-xperia-xz1c/research/gpu-cp-20261027/README-v238.md`。
+  等 Mac 恢复后应用→构建→发弹；成功判据 `CP consumed=1`。
+- **环境状态（2026-10-28 晚）**：用户电脑换主板+加 SSD 并重装/迁移中；
+  Mac（192.168.68.59）SSH 暂时不可达，手机 USB 未连接（fastboot/
+  adb 均为空）。`C:\tmp` 已清理：截图→Temp、脚本→
+  `ios-xperia-xz1c/research/`、boot 工件→`ios-xperia-xz1c/artifacts/`。
   **不要写非 0 SID**。
 - **摄像头（用户 2026-10-27 重申）**：**每次采集前先
   `curl -m 5 http://192.168.68.57:4747/cam/1/af` 触发自动对焦，
