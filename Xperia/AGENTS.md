@@ -111,6 +111,10 @@
 - **离线任务总表**：`OFFLINE-BACKLOG-20261029.md`（compact 后照此续做：显示/DPU、SMP、触摸 HID、xzp-ios、WDT/QR、GPU）。
 - v240 已构建：`research/shim-4k-v240-gva-dispdiag-boot-gzdtb.img`（sha `da397632aa644416`，GPU 同 v238 + VIG0/CTL0 dump）。
 - QSEED 相位公式已取：`phase=(2^21*src)/dst`；1125→720=`0x320000`，2436→1280=`3991142`。
+- **v248 HID 自检（已构建，sha `bc1874d2d2e15250`）**：同 v247 内核，
+  cmdline 增加 `sweethidtest=15`（15s 后模拟 Home），用于独立验证
+  SweetHID 发布链路（与触摸解耦）。镜像
+  `research/shim-4k-v248-hidtest-boot-gzdtb.img`。
 - **v247 触摸诊断（已构建，sha `d9a09fe88d991e43`）**：在 v245 基础上
   增加 F$11 query 打印、前 3 次原始包 16 字节 hexdump、读取错误码；
   源码已确认（grep `F11 query`=1）后才编译。镜像

@@ -142,6 +142,10 @@
   hexdump、错误码），`research/shim-4k-v247-rmi4-diag-boot-gzdtb.img`；
   v246（b7ef99f3）诊断未写入，作废。
 
+- **v248（已构建，sha `bc1874d2`）**：HID 自检（`sweethidtest=15`，
+  15s 模拟 Home），验证 SweetHID 发布链路；
+  `research/shim-4k-v248-hidtest-boot-gzdtb.img`。
+
 ## G. 镜像/提交索引
 - `research/shim-4k-v238-gva-boot-gzdtb.img`（676b7127…）
 - `research/shim-4k-v239-gva-secvid-boot-gzdtb.img`（7be14eaf…）
