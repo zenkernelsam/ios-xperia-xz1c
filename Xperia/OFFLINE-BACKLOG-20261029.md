@@ -106,6 +106,10 @@
   - 待办：补 FILTER_BILINEAR/init_phase 精确值，再实现 `sweetfb_direct=2`
     （1125×2436→720×1280）。
 
+- **v244（已构建，sha `ecc5debc`）**：`sweetfb_direct=2` QSEED3 缩放直扫
+  （BGRA8888 + opmode 0xC0014401 + preload 0x03040304 + phase 公式），
+  镜像 `research/shim-4k-v244-direct2-boot-gzdtb.img`。
+
 ## G. 镜像/提交索引
 - `research/shim-4k-v238-gva-boot-gzdtb.img`（676b7127…）
 - `research/shim-4k-v239-gva-secvid-boot-gzdtb.img`（7be14eaf…）

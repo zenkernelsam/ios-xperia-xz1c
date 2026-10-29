@@ -111,6 +111,12 @@
 - **离线任务总表**：`OFFLINE-BACKLOG-20261029.md`（compact 后照此续做：显示/DPU、SMP、触摸 HID、xzp-ios、WDT/QR、GPU）。
 - v240 已构建：`research/shim-4k-v240-gva-dispdiag-boot-gzdtb.img`（sha `da397632aa644416`，GPU 同 v238 + VIG0/CTL0 dump）。
 - QSEED 相位公式已取：`phase=(2^21*src)/dst`；1125→720=`0x320000`，2436→1280=`3991142`。
+- **v244（已构建，sha `ecc5debc1924a5f4`）**：`sweetfb_direct=2` 走
+  QSEED3 直扫——VIG0 SSPP（BGRA8888/尺寸/opmode 0x80000000）+ qseed
+  （opmode 0xC0014401、preload 0x03040304、phase=(2^21*src)/dst）
+  → 1125×2436 硬件缩放到 720×1280，flush 0x20001 + CTL_START kick。
+  镜像 `research/shim-4k-v244-direct2-boot-gzdtb.img`。风险：未真机验证，
+  黑屏/花屏则回退 v241/拷贝路径。
 - **v241（已构建，sha `78ff8a22b9865266`）**：`sweetfb_selftest=1` 时在 0x96000000 画 720×1280 BGRA 彩条，写 SRC_FORMAT=0x236FF/UNPACK=0x03020001/SRC_SIZE/OUT_SIZE，flush 0x20001 后写 CTL_START(0x1C)=1；用于验证零拷贝写通路 + cmd kick。
 - 后续离线：QSEED3 缩放、SMP（gold_gicr_prepare + cpus=4）、触摸 IOHID 层、xzp-ios APFS/UEFI 提取。
 
