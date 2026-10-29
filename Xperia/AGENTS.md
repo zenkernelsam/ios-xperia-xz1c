@@ -5,6 +5,75 @@
 
 ---
 
+## >>> 2026-10-29 【方向校正 · 师兄六项情报（a8020a4a / FRONTIER §29）】<<<
+
+> 以下为 2026-10-29 隔壁一次性情报的消化结论，**优先于旧方向**。
+> 旧「当前状态（2026-10-26 20:01）」及 v222–v237 条目保留作历史证据。
+
+### ① 触摸：先别怪触摸，HID 发布层才是关键
+- iOS `HID.txt` 结论正确：触摸 IC 只是 transport，必须经
+  **IOHIDFamily 发布独立的 Digitizer/Touch Screen 设备**。
+- **backboardd 不起多半不是触摸的锅**：先查 **IOMFB / IOSurface /
+  sandbox**，再动触摸。
+- 参考件都在库内：`research/ShengHidInput/NativeHidInput.cpp`、
+  `research/UniXNU-sheng/package/HidInputProbe.cpp`、myron 同款。
+- lilac 的 `lilac_touch_rmi4.c` 骨架之上还要叠一层
+  **IOHIDDevice 发布层**才算通到 userland（Synaptics Clearpad @0x2c，
+  DT 已确认）。
+
+### ② WDT：「打开就能躺」成立，但有四个前提
+1. 读回确认 **armed**；2. **bite 实测标定**（nabu 名义 240s、实测
+~40s 就咬）；3. 记录**复位落点**；4. **PON 单独判不了复位源**。
+shim 期武装 WDT 本身就是「Mu 侧」等价物——躺之前先把这四项做扎实。
+
+### ③ 日志新通道：OneSend QR 帧导出
+- unixnu log-capture 与我们的矩阵同构（被独立印证）；新增
+  **OneSend QR 帧导出**：固件期日志走 QR 外带，**完全不依赖 USB**。
+- 相机/USB 不稳时的备胎；Y700 UEFI 期直接可用。参考：
+  `UniXNU` 仓的 sheng `BootLog.c` / `linux-log/`。
+
+### ④ iPadOS 27 GPU 分支：对 lilac 只作架构参考
+- Adreno740：**hangcheck + GPU restart/replay**（掉驱动可恢复）、
+  按需页表；AdrenoMetal：encoding thread 默认开 + draw-stats；
+  GopFramebuffer 供 half-float 帧给 GPU 转换。
+- **lilac(A540) 只抄架构思路**；Y700 才是渲染栈升级包。
+
+### ⑤ 本轮最大情报：xzp-ios（maple / XZ Premium，同门）
+- 已通 stage4：自建 Sony UEFI → 源构建 XNU 8796 → 自研 UFS 驱动
+  （同一个 **0x01da4000**）直挂真 Apple **APFS** → 原版 launchd 完整
+  跑起 + **IOSurface 80/80** 检过。
+- 可直接搬：**1088MiB trick**（4K 硬件跑 16K 签名页）、**APFS 原生根**、
+  **无 Mac 的 GCC XNU 构建链**、`kern.redwood_switch_root`。
+- 分工：他们领先 APFS/UEFI 底座，我们领先真 GUI/USB CDC——强互补。
+
+### ⑥ 全仓 sweep：11 仓有货
+- **Pagani_SM8750**（一加 13T）：iPadOS 17.7.11 界面 + 8 核 SMP +
+  触摸可用（S3910/GENI SPI）；`hummer` 整仓改基底抄 Pagani。
+- **cheeseburger（MSM8998）**：iPad7,1 iPadOS **17.7.11** 已实操
+  → 「无 PAC 上 iPadOS17」成立，**lilac 天花板从硬墙降为软墙**。
+- `picasso`：UniXNU 补丁版 CDC console（真机+采集脚本）= 第三份参考。
+- `dada`→SpringBoard、`pong`→桌面+触摸、`data-a-live`→音频栈、
+  `nash`→UFS 逐写 marker（与我们独立印证）。
+- Y700 Gen4 TWRP 设备树（polygraphene）→ Recovery 读回环境有着落。
+
+### 据此修正的推进顺序
+1. **今晚首要**：v238（CP 全局 aperture 0xFC000000）发弹验证
+   ——镜像已构建；手机现在在充电界面，等用户晚上按键回 fastboot。
+2. **触摸**：先核 IOMFB/IOSurface/sandbox；再在 rmi4 骨架上叠
+   IOHIDDevice 发布层（照 ShengHidInput / UniXNU-sheng），不要先追
+   backboardd。
+3. **中期后路**：APFS/UEFI 直接借 xzp-ios（1088MiB trick、
+   switch_root、GCC 构建链），不再自研重复；lilac 上 iPadOS 17.7.11
+   可行性有 cheeseburger 背书（但先 GPU/UI）。
+4. **WDT**：三前置+复位落点做完再谈“躺”；QR 日志作为相机/USB
+   不稳时的备胎。
+5. **Y700 跟 Pagani 走**（用户平板，不碰实体）。
+
+红线不变：不写 UFS、不碰 ufsice@0x1db0000、不格式化 SD、不写
+PSHOLD、无人值守不进绿灯 E1F4、破坏性步骤先问用户。
+
+---
+
 ## 当前状态（2026-10-26 20:01）
 
 - **iOS 16 已从 UFS 根启动到 GUI**（launchd/SpringBoard/WindowServer，
