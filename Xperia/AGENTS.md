@@ -5,6 +5,24 @@
 
 ---
 
+## >>> 2026-10-29 发布审计（今晚发弹清单，已逐个校验 sha/cmdline/结构）<<<
+
+| 用途 | 镜像 | sha256 前缀 | 关键 boot-arg |
+|---|---|---|---|
+| GPU 首选 | shim-4k-v238-gva-boot-gzdtb.img | 676b7127539e8030 | gpmu,gpuresume,gpugva |
+| GPU 备选 | shim-4k-v239-gva-secvid-boot-gzdtb.img | 7be14eaf6e708a1f | +gpuvid |
+| 显示 dump | shim-4k-v240-gva-dispdiag-boot-gzdtb.img | da397632aa644416 | gva |
+| 显示彩条 | shim-4k-v241-disp-selftest-boot-gzdtb.img | 78ff8a22b9865266 | +selftest |
+| 显示缩放直扫 | shim-4k-v244-direct2-boot-gzdtb.img | ecc5debc1924a5f4 | +direct=2 |
+| SMP 稳妥 | shim-4k-v243-smp4-boot-gzdtb.img | 9d45ceacb1f0ff78 | cpus=4 |
+| SMP 进攻 | shim-4k-v242-smp8-boot-gzdtb.img | e0a0b3d08ab74c7b | cpus=8 |
+| HID 自检 | shim-4k-v248-hidtest-boot-gzdtb.img | bc1874d2d2e15250 | +hidtest=15 |
+| 触摸首选 | shim-4k-v249-rmi4-355k-boot-gzdtb.img | 04c96385a3293c59 | +rmi4,355k |
+| 触摸备用 | shim-4k-v247-rmi4-diag-boot-gzdtb.img | d9a09fe88d991e43 | +rmi4 |
+| 作废勿用 | v245 / v246（旧分频/诊断未入） | fa237f32 / b7ef99f3 | — |
+
+---
+
 ## COMPACT 纪律（2026-10-29 用户硬性要求）
 
 - **上下文到 ~90% 之前**，必须执行一次「全量记忆扫描」：
