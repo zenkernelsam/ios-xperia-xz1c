@@ -295,3 +295,51 @@ lilac 可用 appslog（现成 16MiB 日志分区）当载体。
 - **捕获工具读数本身可以是假阴性**（DTR 未置/开启时机晚/超时一次
   即关）；采集器永远先设备一步启动。
 - 挂死兜底只信平台侧武装的硬件狗；内核自救钩子默认不可依赖。
+
+## 八、北极星：纯线缆全生命周期日志（2026-10-29 用户定调）
+
+> 终极目标：**任何阶段都有串口级日志直达电脑 + 自动回 fastboot，
+> 零人手、零相机依赖**。相机只保留为物理真值抽检工具，不再是
+> 日志通道。以下为按此目标对两台设备的差距审计。
+
+### lilac 现状 vs 北极星
+
+| 阶段 | 现在有什么 | 距北极星还差 | 补法 |
+|---|---|---|---|
+| ① shim/loader | PON 1字节、DDR cells（死后）、fbcon（屏） | **唯一真实缺口：活体串口** | **shim 内嵌 DWC3 CDC gadget**（轮询式，裸机代码；ABL 已把 USB 留在 DEVICE 模式，DWC3/QUSB2/QSCRATCH 序列与内核侧完全同序——vermeer/picasso 实现已给出全部寄存器级配方） |
+| ② XNU 早期 | DDR 异常 cells、serial_putc backlog 环 | 基本覆盖 | backlog 在 USB init 时统一倒出（QcomXnuUsbDebug e2e2b7c 的 cold-entry 捕获就是这模式，直接沿用） |
+| ③ 内核存活 | `lilac_usbdbg=1` 已实机（COM17 全程日志） | **已达标** | — |
+| ④ panic/死亡 | DDR cells+PON 死后读 | panic 文本不经 CDC | drain 钩子排 restart 前 + 预分配描述符 + panic 上下文无锁路径（nabu 判读律） |
+| ⑤ 复位恢复 | WDT 90s→fastboot（不碰 PSHOLD） | **已达标** | — |
+| ⑥ 死后取证 | DDR→PON→userdata 尾 ring | 持久盘日志未上 | appslog 16MiB 分区按 nabu 双槽配方 |
+
+**结论：lilac 距北极星只差一块拼图——shim 期 USB 串口。**
+做完后全生命周期在电缆上无盲区，相机彻底退役为抽检。
+
+### Y700/elden 预设矩阵（UniXNU 底座）
+
+| 阶段 | 现成件 | 补法 |
+|---|---|---|
+| UEFI/固件 | Advanced Logger（UniXNU 内置） | 固定 PA RAM 环 → 下一阶段读出转 CDC，或 UEFI 内挂 USB gadget（DWC3 同址 0x0a600000）；QR 导出留作 cable 失效时的兜底 |
+| DarwinBoot/XNU 早期 | 同 lilac ② backlog 模式 | picasso 补丁为模板（基址相同） |
+| 内核存活 | picasso CDC-ACM XNU patch（真机验证） | 移植=配置；DWC3/QSCRATCH/GCC 地址逐字节相同 |
+| panic | 同 lilac ④ 同一套 drain 工作 | — |
+| 复位恢复 | UEFI 菜单超时→Android；WDT 待探 | SM8750 WDT EL1 可写性实测标定（方法论已列） |
+| 持久盘 | VerifiedRoot/RamBlock 套件 + sheng linux-log 配方 | ESP 预分配文件双槽提交 |
+
+### 实现顺序（lilac，两小步一大步）
+1. **panic drain 排序修正**（最小）：现成 CDC 上补 panic 通道，
+   drain→restart 顺序 + 预分配路径，一次构建可验。
+2. **shim 期 CDC gadget**（关键拼图）：把 vermeer/picasso 的 DWC3
+   gadget 序列精简成纯轮询裸机版塞进 shim——DELAY 容忍大，
+   只要出字就算赢；先只读 TX（日志出机），控制面留给内核版。
+3. **appslog 持久盘**（并行）：nabu 双槽配方落地。
+
+三步完成后 lilac 达成北极星：开机到 panic 全链路电缆日志、
+WDT 自动回 fastboot、DDR/PON/盘三路死后取证、相机仅月度抽检。
+
+### 不变式重申
+- 每个通道只管它活得了的阶段；调试链路与故障域不共线
+  （相机/WiFi 是独立故障域，保留但降级）。
+- 默认关闭、boot-arg 选择加入；硬件资格不满足时 bail，主线零改动。
+- 每轮 boot 产出带 boot-ID 的证据目录（UniXNU 官方 runner 规范同款）。
