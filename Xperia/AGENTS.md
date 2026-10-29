@@ -103,6 +103,14 @@
 - **v241（已构建，sha `78ff8a22b9865266`）**：`sweetfb_selftest=1` 时在 0x96000000 画 720×1280 BGRA 彩条，写 SRC_FORMAT=0x236FF/UNPACK=0x03020001/SRC_SIZE/OUT_SIZE，flush 0x20001 后写 CTL_START(0x1C)=1；用于验证零拷贝写通路 + cmd kick。
 - 后续离线：QSEED3 缩放、SMP（gold_gicr_prepare + cpus=4）、触摸 IOHID 层、xzp-ios APFS/UEFI 提取。
 
+### 2026-10-29 13:56 全量记忆扫描记录
+- 已读：主 `AGENTS.md`（COMPACT 纪律/硬约束/今晚清单/方向情报一、二）、
+  `SUBAGENTS.md`、`ios-xperia-xz1c/AGENTS.md`、Mac `AGENTS.md`/`NOTES.md` 顶部。
+- 结论：路径硬约束一致；方向情报已入档；无冲突。
+- 四镜像就绪：v238（676b7127）/v239（7be14eaf）/v240（da397632）/
+  v241（78ff8a22，显示彩条自测）。
+- 离线总表：`OFFLINE-BACKLOG-20261029.md`（QSEED3/SMP/触摸 HID/xzp-ios/WDT）。
+
 ### 战略顺序（情报二）
 CPU 调度 → 锁 1fps（sheng-vsync=1）→ DPU 零拷贝 scanout → 再上 GPU。
 参考：`research/unixnu-nativemobiledisplay`、`ArmCpu`、`ArmSmmu4K`，
