@@ -200,6 +200,19 @@
 - 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
   `ca6ff550`。日志已归档 `research/logs/`。
 
+### 23:15 状态补充（v267/v268）
+- 用户确认 v262 后是**绿灯充电界面**；长按电源回 fastboot，硬件安全，
+  但该 bypass 方向永久禁用（无人值守绝不发）。
+- v267（SCM2+mask-all+128KB 连续微码窗+stop）：COM17 出现但日志在
+  第二次 GPMU host load 后被截断，设备被 WDT 复位——**stop 快速复位
+  已生效（约 3–4 分钟）**，但抓取窗口太晚，丢了关键段。
+- **新假设（v268）**：stock DTB 明确 `qcom,hyp_secure_alloc`，SMMU
+  走查可能读不了内核 .data 里的页表。v268 把 L1/L2/L3 复制到
+  `gpu_alloc` 的 12KB 连续内存并让 TTBR0 指向它（日志
+  `PT in GPU mem 0x...`），其余保留 v267 全部修正。
+- 长期：即使 CP 打通，主页还需要 IOGPU/Metal 用户态栈（当前内核只有
+  SweetSurface/SweetFramebuffer）；sagit 的 QcomGPU+Metal 是唯一现成
+  参考，属于后续大工程。
 ### 22:30 v262（SMMU 未识别流 bypass）实机失联
 - 做法：SMR0 置无效 + `sCR0.USFCFG(bit10)=0` + S2CR0=0 + TLB 失效，
   ring/微码全物理地址（`sweetgpuphys=1`）。
