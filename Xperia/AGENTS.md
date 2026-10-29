@@ -424,6 +424,12 @@ PSHOLD、无人值守不进绿灯 E1F4、破坏性步骤先问用户。
   512×2MB 恒等块（L2 表 0xa1fb7000，TTBR0 0xa1fb3000），
   SCTLR=0x27/TCR 不变；**CP 仍 consumed=0、无 fault**。
   → SMMU 块大小/页表级别也排除。
+- **2026-10-29 复核（sony-kernel-4.4 kgsl_iommu.c）**：gfx3d_user 的
+  用户页表走**非安全 CB**；`KGSL_MMU_SECURE_PT` 仅供受保护内容；
+  `CP_SMMU_APERTURE_ID` 的 SCM 调用在 **msm8998 被显式跳过**；
+  `ctx->gpu_offset(0x48000)+reg` 再次确认 CB0 = SMMU+0x8000。
+  → “安全域 SMMU 挡 CP”的权重下调，**全局 aperture (v238) 仍是首选
+  假设**。
 - **最终判断（2026-10-27 10:45）**：卡点在**安全域 SMMU**。
   lilac DT 的 gfx3d_user 带 `qcom,hyp_secure_alloc`；Android 的
   arm-smmu-msm8998.c 用 **`scm_restore_sec_cfg(sec_id)`** 恢复安全

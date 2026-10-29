@@ -68,6 +68,10 @@
 - QR 日志：sheng `BootLog.c` / `linux-log/` 的 OneSend QR 帧导出，
   作为相机/USB 不稳时的备胎；纯软件可先移植阅读。
 
+- **kgsl_iommu.c 复核（2026-10-29）**：用户 CB 非安全、secure PT 仅
+  受保护内容、msm8998 跳过 SCM aperture；CB0=SMMU+0x8000 再次确认。
+  → 优先验证 v238 全局 aperture。
+
 ## F. GPU CP（今晚真机）
 - v238（全局 aperture 0xFC000000，sha `676b7127…`）→ 失败换
   v239（SECVID TSB，sha `7be14eaf…`）→ 可选 v240（dump）。
