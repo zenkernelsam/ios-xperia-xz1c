@@ -75,22 +75,6 @@
   不再盲试。
 - 一键：`bash research/run_v238.sh <img> <tag>`。
 
-- **xzp-ios 已读档（2026-10-29）**：`research/xzp-ios/BUILD.md` + stage1-4。
-  - **1088 MiB 区间 `[0xA4000000,0xE8000000)`**；4 KiB 硬件翻译 + 16 KiB
-    软件页；恰好 1 GiB 会选 4 KiB 软件页并拒绝共享缓存 16 KiB 签名单元；
-    交接 context 需完整对齐的 16 KiB 物理空间（`SonyUfsPrepare.h`、
-    `fix_stage4j_page_policy.py`）。
-  - 内核：`stage3/sony-xnu8796/` 打到 HackiOS XNU8796；iPhoneOS 16.5 SDK +
-    Theos/cctools + 私有 Clang11；`build_worker.py` 记录审计。
-  - UFS：`stage4/sony-xnu-storage/kernel_worker.py`、`SonyUfsContract.h`；
-    用 `extent_probe.c` 在目标机重测 extent（lilac UFS 0x01da4000）。
-  - PID1：`stage2/pid1-heartbeat` 或 `stage4/pid1-apfs-j`；
-    `scripts/build_pid1_macho.py` + `KernelContract.h`。
-  - APFS：`stage4/apfs_stream.py`、`build_apfs_images.py`（64 KiB 分块压缩）。
-  - 公开包不含 Apple 镜像/SDK，无一键刷写；只用临时 `fastboot boot`。
-- **下一步**：用 `extent_probe.c` 对 lilac 做只读 extent 测量，再评估
-  xnu8796 补丁套到我们树上的可行性。
-
 ## G. 镜像/提交索引
 - `research/shim-4k-v238-gva-boot-gzdtb.img`（676b7127…）
 - `research/shim-4k-v239-gva-secvid-boot-gzdtb.img`（7be14eaf…）
