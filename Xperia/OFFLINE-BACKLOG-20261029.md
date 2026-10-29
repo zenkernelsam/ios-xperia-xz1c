@@ -1,0 +1,84 @@
+# lilac 离线任务总表（2026-10-29 深夜，compact 后照此续做）
+
+> 只工作 D 盘：`D:\Desktop\Git\Patch\Xperia`、`D:\Desktop\Git\ios-xperia-xz1c`。
+> 永不读写 `C:\Users\Cisco He\Desktop`。Mac `ciscohe@192.168.68.54`。
+> 手机当前在充电界面，真机测试等用户晚上按键回 fastboot。
+
+## A. 显示零拷贝 DPU scanout（最高优先，GPU 无关）
+- **现状**：内核已有 topaz 版直扫（`SweetSurface.cpp` 池 6×16MiB@0x96000000；
+  `SweetFramebuffer.cpp` `directPresent/scanFrom`，开关 `sweetfb_direct`）。
+  实机日志证明 VIG0 基址正确（`src=0x9d400000 stride=2160`）。
+- **已备镜像**：
+  - v240 diag：`research/shim-4k-v240-gva-dispdiag-boot-gzdtb.img`（sha
+    `da397632aa644416`）→ 启动打印 VIG0/CTL0 寄存器。
+  - v241 selftest：`research/shim-4k-v241-disp-selftest-boot-gzdtb.img`（sha `78ff8a22b9865266`）
+    （构建中；`sweetfb_selftest=1`）→ 0x96000000 画 720×1280 BGRA 彩条，
+    写 SRC_FORMAT=0x236FF/UNPACK=0x03020001/SRC_SIZE/OUT_SIZE，
+    flush 0x20001 + `CTL_START(0x1C)=1`。
+- **SDE v1 常量**（sony-kernel-4.4）：
+  - `SRC_SIZE=(h<<16)|w`、`OUT_SIZE` 同；`SRC_XY/OUT_XY=(y<<16)|x`。
+  - BGRA8888：`SRC_FORMAT=0x236FF`、`UNPACK=0x03020001`。
+  - flush：VIG0=BIT(0)、CTL=BIT(17)、LMn=BIT(6+n)。
+  - CTL：`CTL_TOP 0x014`、`CTL_START 0x01C`。
+  - QSEED 相位：`phase=(2^21*src)/dst`；1125→720=`0x320000`，
+    2436→1280=`3991142`。
+- **下一步**：
+  1. v241 真机看彩条 → 若成功，直扫写通路成立；若黑屏，看 v240 dump
+     （格式/尺寸/opmode）。
+  2. 实现 `sweetfb_direct=2`：客户端 surface 1125×2436 BGRA + QSEED3
+     缩放到 720×1280（VIG 0x210..0x22C 相位；QSEED3 preload/sharpen 按
+     `mdss_mdp_pp.c` 落），cmd-mode CTL kick + TE/done。
+  3. 验证后把默认路径切到直扫，保留拷贝 fallback（boot-arg 可回退）。
+- **风险**：mdss iommu 可能受 `hyp_secure_alloc` 限制（显示 SMMU 未用；
+  本方案直打 PA，不经过 SMMU）；CTL kick 无 IRQ 处理时可能卡显示，不影响
+  USB 控制台/系统。
+
+## B. CPU/SMP（战略第 1 步）
+- **现状**：cmdline `cpus=1`；SWEET 支持 `SWEET_SMP_MAX_CPUS 8`，
+  PSCI CPU_ON；topaz 需要 shim 预铺 `gold_gicr_prepare()`（我们缺）。
+- **下一步**：
+  1. 从 topaz shim（`research/` 或导入补丁 0085-0089 来源）提取
+     `gold_gicr_prepare()`；在 shim 里为 Gold/Silver 全部 redistributor
+     做 WAKER/IGROUPR/IPRIORITY 初始化。
+  2. 先 `cpus=4`（Gold 0x100-0x103）候选镜像；再 8 核。
+  3. 拓扑/调度：参考 `research/ArmCpu` 与 Pagani（Clutch pset 跨 8 核）。
+- **风险**：Silver 核 16K granule 问题（我们 4K，理论上可用）；GIC
+  redistributor 未初始化会挂。全程 WDT 兜底。
+
+## C. 触摸 IOHID 发布层
+- **现状**：`lilac_touch_rmi4.c` 骨架已有；DT 确认 Synaptics
+  `clearpad@2c`；发布层未接。
+- **下一步**：
+  1. 先查 backboardd 为何不起：IOMFB/IOSurface/sandbox（不要先怪触摸）。
+  2. 按 `research/ShengHidInput/NativeHidInput.cpp`、
+     `research/UniXNU-sheng/package/HidInputProbe.cpp`、myron 同款，
+     在 rmi4 骨架之上叠 IOHIDDevice 发布层（Digitizer/Touch Screen）。
+  3. 用 `SweetHID` 现有通道先做自检注入，再接真 IC。
+
+## D. xzp-ios（maple）长期后路
+- **可搬**：1088MiB trick（4K 硬件跑 16K 签名页）、原生 APFS 根、
+  无 Mac 的 GCC XNU 构建链、`kern.redwood_switch_root`。
+- **下一步**：在 `research/` 找到 xzp-ios 仓（或让师兄同步），提取
+  1) UEFI 构建脚本；2) APFS 挂载/根切换补丁；3) 1088MiB 常量与
+  签名页处理；写成 lilac 迁移清单。
+
+## E. WDT / QR 日志
+- WDT：四前提（armed 读回、bite 标定、复位落点、PON 判不了源）；
+  需手机在手上实测（nabu 名义 240s/实测 ~40s）。
+- QR 日志：sheng `BootLog.c` / `linux-log/` 的 OneSend QR 帧导出，
+  作为相机/USB 不稳时的备胎；纯软件可先移植阅读。
+
+## F. GPU CP（今晚真机）
+- v238（全局 aperture 0xFC000000，sha `676b7127…`）→ 失败换
+  v239（SECVID TSB，sha `7be14eaf…`）→ 可选 v240（dump）。
+- 仍失败则转 secure SMMU 研究（hyp_secure_alloc / scm_restore_sec_cfg），
+  不再盲试。
+- 一键：`bash research/run_v238.sh <img> <tag>`。
+
+## G. 镜像/提交索引
+- `research/shim-4k-v238-gva-boot-gzdtb.img`（676b7127…）
+- `research/shim-4k-v239-gva-secvid-boot-gzdtb.img`（7be14eaf…）
+- `research/shim-4k-v240-gva-dispdiag-boot-gzdtb.img`（da397632…）
+- `research/shim-4k-v241-disp-selftest-boot-gzdtb.img`（见 AGENTS 更新）
+- Mac 分支 `lilac-gpu`：108642a00（v238+v239）、5c3f37bba（v240）。
+- Patch 仓：d990f2d3（离线 checkpoint）。
