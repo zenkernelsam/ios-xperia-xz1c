@@ -200,6 +200,17 @@
 - 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
   `ca6ff550`。日志已归档 `research/logs/`。
 
+### 04:40 64KB 失败根因 + hyp_assign ABI
+- 64KB `kernel_alloc` 失败根因：**SMMU 的 ml_io_map(0x05040000,0x10000)**
+  被重复调用耗尽内核映射；已改为 `sweet_smmu_map()` 缓存一次，
+  v322 实机不再出现该失败。
+- CP 结果不变（ucode 全 F、consumed=0、ME=0x404、FSR=0x400）。
+  ATOS 很可能是**翻译故障**（页表被 TZ/hyp 拒绝），而非未完成。
+- 已查 vendor ABI：`hyp_assign_phys` → `SCM_SIP_FNID(SCM_SVC_MP=0xC,
+  MEM_PROT_ASSIGN_ID=0x16)`；源 VMID HLOS=0x3，目的权限
+  READ=4|WRITE=2|EXEC=1；desc 7 参数（sg_table PA/size、dest PA/size）。
+- 下一实验（v323）：把 3 页 L1/L2/L3 从 HLOS 分配给候选 GPU VMID
+  （CP_NON_PIXEL=0xB / CP_PIXEL=0xA 先试其一），再做 ATOS/CP 测试。
 ### 04:25 phys 模式停住 + 64KB 分配失败复现
 - v320（`sweetgpuphys=1`，kernel `51d4ee93`）：屏幕依次显示
   `SMMU bypass scr=0x200626/0x200626 smr0=0`（USFCFG 写未生效）→
