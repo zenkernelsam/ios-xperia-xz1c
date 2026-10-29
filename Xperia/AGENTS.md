@@ -146,6 +146,43 @@
   `0x9800+5=0xBABEFACE` 与 AGC 消息 → `CM3_SYSRESET=0` → 轮询
   `GENERAL_0==0xBABEFACE`；host IRAM 直写不是原厂路径。
 
+### 21:31 显示自检（v241）实机成功
+- 日志：`VIG0 dump size=0x50002d0 img=0x50002d0 xy=0 out=0x50002d0
+  fmt=0x2243f ... ctl_top=0x20020 ctl_start=0`；
+  `selftest bars src=0x96000000 size=0x50002d0 out=0x50002d0
+  fmt=0x236ff ctl_start=0`。
+- 相机确认：**面板显示 720×1280 直扫内容，verbose 文字清晰可读**，
+  左侧可见彩条边缘 → VIG0 直写 + cmd kick + 扫描通路已验证。
+- 用户目标“今晚进 iOS 主页”的路径：v244（QSEED3 1125×2436→720×1280）
+  直接扫 backboardd 提交的 surface；若 SpringBoard 软件合成在跑，
+  应能看到主页。v244 已挂哨兵等待 fastboot。
+- 备选：若 v244 黑屏，改做“把 backboardd 首个 swap surface 直接扫到
+  面板”的调试镜像（dump 首帧到 DDR，COM 读回校验）。
+
+### 21:35 叠字根因实锤 + v260 修复
+- v244（direct=2）未接管（这轮 backboardd 还没 swap），屏幕仍是拷贝
+  路径；用户确认 verbose 文字**叠在一起**。
+- 根因：`fSurfRowBytes=2880`（4BPP BGRA console surface），但
+  `fBootStride=2160`（boot RGB888 面板 stride）——每行错 720 字节，
+  逐行偏移造成叠字/斜列。
+- v260 修复（`SweetFramebuffer.cpp` init 末尾）：若
+  `fBootStride != fSurfRowBytes`，改为 `fBootStride=fSurfRowBytes`
+  并设 VIG0 `SRC_FORMAT=0x236FF`、`UNPACK=0x03020001`、stride=2880、
+  flush；日志 `SWEET FB: console scan BGRA stride 2880`。
+  完成后 console 即应清晰；若 backboardd 提交 swap，direct=2 会
+  自动缩放上屏（主页）。
+
+### 21:44 v260 实机：console 清晰（用户确认）
+- 日志出现 `SWEET FB: console scan BGRA stride 2880`；用户确认
+  verbose 大幅恢复、可读。
+- 底部残影（文字叠在一起）= 开机早期按旧 stride(2160) 写进同一块
+  显存的旧行，被新格式当 BGRA 解释；不是新文字重叠。
+- v261：init 切换格式后把 720×1280×2880 surface **一次性清零**，
+  再让 console 重画 → 底部残影消失。
+- 仍未见到 backboardd `SWEET FB: swap` 行（45s 抓取窗口内）；
+  v261 启动后追加读 COM 30–60s 再确认，若仍无 swap，则做
+  “首帧 dump + 强制直扫”调试镜像。
+
 ---
 
 ## >>> 2026-10-29 深夜 sagit 破局情报（CP 取指五星配方）<<<
