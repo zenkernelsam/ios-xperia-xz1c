@@ -1005,3 +1005,58 @@ iOS18 dyld 在 shared region magic 不符时自动无缓存从盘加载。
   xzp-ios 的 APFS 根 + 1088MiB trick 组合起来——MSM8998 理论上可以
   摸到 iPadOS 17 userland（arm64 切片还在）。近期仍聚焦 iOS16 完全体，
   但"16 封顶"从硬墙降为软墙，记入远期选项。
+
+## §30 群友"显示控制器"方法论核实 + unixnu-nativemobiledisplay 成品件（2026-10-29）
+
+### 群友方法论（逐条核实 → 全部成立且已有上游实现）
+1. **"别用 framebuffer copy，会非常卡"** → 正确。对应成品：
+   `research/unixnu-nativemobiledisplay`（RigoLigoRLC，SM-T733/SM7325 实机验证）。
+   **NativeDpuSurface.cpp**（790行）：把每张待呈现 IOSurface 的物理页
+   映射进**显示 SMMU CB4**（两条 32MiB IOVA），按页属性选 MAIR
+   （WB→coherent、Normal NC→NC、managed-RT 按策略），store barrier 发表
+   → TLB 同步 → **VIG0 pipe 地址直接指 IOSurface IOVA → CTL0 flush 切换**。
+   **零 CPU 拷贝、零 cache 维护**——群友说的"地址映射"就是这玩意。
+2. **"高通显示控制器也有缩放实现，软件缩放很卡"** → 正确。
+   SDE SSPP pipe 的 src/dst rect + scaler 寄存器组都在 offset 表里
+   （`NativeDpuScanout.cpp` 的 PipeOffsets，源自下游 `sde_hw_sspp`）——
+   源面尺寸 ≠ 面板分辨率时让 pipe 硬件缩放。
+3. **"调试时分辨率指定最低的 ~600×300"** → 部分适用。
+   对固定 GRAM 的 cmd 面板（lilac 720×1280）是"**缩小源面**再让 pipe
+   放大"省渲染开销；对 Y700 高刷屏则真有 mode 可选。
+4. **"先锁 1fps，调度搞不好会卡死"** → 正确且**机制现成**：
+   `sheng-vsync=<Hz>` boot-arg——GOP scanout 无 vblank 中断时由定时器
+   work-loop 发原版 vsync 消息；锁到 =1 就是群友说的"一秒一帧"。
+   带 DPU 中断时走 INTF1 vblank→frame count→work loop，天然 pacing。
+5. **"先搞 CPU 调度"** → 正确。Pagani 先例：先修 Clutch pset 跨 8 核
+   再验显示。我们 cpus=1 状态下 unbounded 渲染循环必饿死系统——
+   锁帧正是兜底；`ArmCpu` kit（GIC+timer+CPU start）是 SMP 底座。
+
+### 附赠神器（同一个仓）
+- **`native_legacy_frame_profile_dump`**：512 条完成请求历史，
+  每行记 composition_start/accepted/read_fence_active/producer_ready/
+  dpu_submit/display_lower_upper 的连续时钟 us——**呈现延迟全链路
+  仪表化白拿**，比我们自己加 printf 高一个量级。
+- **完成类型**：1=surface / 2=blanking / 3=firmware fallback / 4=dropped
+  ——呈现失败模式已分类，排错直接读类型。
+- **GPU 协调**：GPU scheduler 给 surface backing 加 read reservation，
+  DPU 扫描期间禁止 GPU 覆写；**CPU 产生的 surface 无需 GPU 依赖**——
+  **A540 还没通也能先上 DPU scanout**（重大：显示零拷贝不等 GPU！）。
+
+### lilac 移植要点（MSM8998 = SDE v1.x，比 SM7325 老一代）
+- 换寄存器表：`sony-kernel-4.4` 里 msm8998 `sde_hw_*`/`mdss_mdp` 头文件
+  就是 offset 来源（MDP/SSP/CTL/LM/INTF 结构同族不同址）。
+- **DSI cmd-mode**：scanout = MDP→DSI 写 GRAM，用 CTL kick +
+  done/TE 中断代替连续 INTF vblank；我们 fbcon 能显示说明面板侧
+  有现行通路（cmd/video 待实测——疑点待硬件确认）。
+- **显示 SMMU 风险**（诚实标注）：mdss 的 iommus SID 是否同样受
+  `hyp_secure_alloc` 安全域牵制未知——v237 GPU 结论可能同样适用；
+  备选 = 显示 pipe 直打 PA 的 passthrough CB（参照 picasso USB 的
+  "无 SMMU 直打"经验）。
+- Pagani（Y700 参照系）：CPU fb → 此 DPU scanout 是其后继升级路线，
+  SM8750 DPU 与 SM7325 同代更近。
+
+### UniXNU org 补漏（本轮新 clone 7 个 kit）
+`ArmCpu`（GIC/timer/CPU start）、`ArmDTPlatform`、`ArmSmmu4K`
+（GPU/存储 SMMU 4K 页）、`ArmVirtPlatform`、`RamBlock`（RAM Data 卷
++稀疏种子）、`SoftwareAES`、`VirtioMmioConsole`——
+org 47 仓自此**全部入库**（本地 68 仓）。

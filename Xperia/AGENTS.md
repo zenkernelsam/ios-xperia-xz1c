@@ -5,6 +5,56 @@
 
 ---
 
+## 🔴 路径硬约束（2026-10-29，永久有效）
+
+- **绝对禁止读写 Windows `C:\Users\Cisco He\Desktop`**（即将被永久清除）。
+  不要再 `ls/cat/find/git` 指向该目录，也不要从那里复制任何文件。
+- Windows 唯一工作区：
+  - `D:\Desktop\Git\Patch\Xperia`
+  - `D:\Desktop\Git\ios-xperia-xz1c`
+- 临时文件只放 `C:\Users\Cisco He\AppData\Local\Temp`（不是 Desktop）。
+- Mac 工作区仍为 `~/Desktop/ios-xperia-xz1c`（Mac 本机路径，不受此限）。
+- 若发现脚本/文档里还有 `C:\Users\Cisco He\Desktop`，一律改成 D: 对应路径。
+
+---
+
+## >>> 2026-10-29 今晚实测清单（v238/v239 镜像已备）<<<
+
+**手机现在在充电标志界面**（今早出门状态）→ 需你长按电源回 **fastboot**
+（蓝灯）；`fastboot devices` 必须看到 `BH905ND69G`。
+
+### 首选：v238（CP 全局 aperture 0xFC000000）
+1. `cd D:\Desktop\Git\Patch\Xperia\unlock`
+2. `./xperable.exe -B -U -s 0xf49880 -x -4 -6`
+   → 必须 **2/2 patched successfully**；stall 就 `fastboot reboot bootloader`
+   等 10s 重试；**绝不带未确认补丁发弹**。
+3. `./xperable.exe -I ../research/shim-4k-v238-gva-boot-gzdtb.img -1 -c boot -1`
+   （sha256 前缀 `676b7127539e8030`；若文件丢失告诉我，我重建）
+4. 等 COM17 枚举（~35–45s），读日志：
+   `powershell -ExecutionPolicy Bypass -File ..\research\read_com.ps1 -Port COM17 -Seconds 60 -Out "$env:TEMP\v238-run.log"`
+5. grep 关键字：
+   - `SWEET GPU: GVA rb=0xfc000000 rptr=0xfc010010 me=0xfc020000 pf=0xfc030000`
+   - `SWEET GPU: CP cfg rb=0xfc000000/0 ... ib=0xfc020000/0 pfp=0xfc030000/0`
+   - `SWEET GPU: CP consumed=1 RPTR=21 WPTR=21 ... scratch=0xc0ffee01`
+   **成功判据**：`consumed=1` 且 scratch=0xc0ffee01（至少 RPTR 前进）。
+6. 结果任一情况都告诉我；手机随后会自动回 fastboot（PON route 0x06）。
+
+### 备选：v239（v238 + 原厂 SECVID TSB：base=0xEC000000 / 256MB）
+- 镜像：`research/shim-4k-v239-gva-secvid-boot-gzdtb.img`
+  （cmdline 额外带 `sweetgpuvid=1`；日志会出现
+  `SWEET GPU: SECVID TSB base=0xec000000 size=0x10000000`）
+- 若 v238 consumed=0，直接用同样步骤换 v239 再测一次。
+
+### 判读要点
+- `RPTR 前进但 scratch=0` → CP 已在取指，写被 secure 拦；下一步看
+  `trust` 是否仍 1，并试 `CP_SET_SECURE_MODE` 后的第二个 marker。
+- 仍 `RPTR=0` → 说明不是全局 aperture 地址问题；转 secure SMMU
+  深挖（xzp-ios/cheeseburger 路线或受控 JTAG），不再盲试。
+- 若复位回 fastboot：正常恢复；**记录是否蓝灯/绿灯**，绝不要 PSHOLD。
+- 红线不变：不写 UFS、不碰 ufsice@0x1db0000、不格式化 SD、不写 PSHOLD。
+
+---
+
 ## >>> 2026-10-29 【方向校正 · 师兄六项情报（a8020a4a / FRONTIER §29）】<<<
 
 > 以下为 2026-10-29 隔壁一次性情报的消化结论，**优先于旧方向**。
@@ -71,6 +121,22 @@ shim 期武装 WDT 本身就是「Mu 侧」等价物——躺之前先把这四�
 
 红线不变：不写 UFS、不碰 ufsice@0x1db0000、不格式化 SD、不写
 PSHOLD、无人值守不进绿灯 E1F4、破坏性步骤先问用户。
+
+### ⑦ 追加（2026-10-29 晚）：群友"显示控制器"方法论核实 = 成立且有成品
+- 群友四条（不拷 fb/硬件缩放/最低分辨率/先锁 1fps 再搞调度）**全部
+  成立**，且上游已有实机成品：
+  `research/unixnu-nativemobiledisplay`（SM7325）——
+  **NativeDpuSurface** 把 IOSurface 页映进显示 SMMU CB4 → VIG0 pipe
+  直扫 → CTL0 flush，零拷贝零 cache 维护；
+  **`sheng-vsync=<Hz>`** boot-arg = 现成的帧率锁（调试设 1）；
+  INTF1 vblank→work loop 的 pacing + 512 条帧延迟历史仪表化白拿。
+- **重大解耦**：CPU 产生的 surface **不需要 GPU**——A540 没通也能
+  先把零拷贝显示路修好（不等 GPU！）。
+- lilac 移植点：换 msm8998 `sde_hw_*` 寄存器表（sony-kernel-4.4 有）、
+  DSI cmd-mode 用 CTL kick+done/TE 中断；**风险**：mdss iommus 是否
+  同受 hyp_secure_alloc 安全域牵制未知（备选 passthrough CB 直打 PA）。
+- UniXNU org 7 个漏网 kit 已全入库（ArmCpu/ArmSmmu4K/RamBlock 等），
+  org 47 仓齐。详见 FRONTIER §30、BIBLE 阶段4。
 
 ---
 

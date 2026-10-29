@@ -59,8 +59,13 @@
 | fbcon 早期控制台 | splash fb 直写文字 | lilac fbcon 16/32bpp |
 | 呈现几何 | canvas 属性必须 CFData 非 CFNumber；原生分辨率上报 | sagit 1fa98a5 + c574057 |
 | 硬件合成（CPU 期） | MDP 直扫 IOSurface，禁 CPU 拷屏 | topaz 0092-0103 |
+| **DPU scanout 成品件** | IOSurface 页→显示 SMMU CB→VIG pipe→CTL flush；零拷贝零 cache 维护；CPU surface 不需 GPU | `unixnu-nativemobiledisplay` NativeDpuSurface/Scanout（SM7325 实机）|
+| 硬件缩放 | SDE SSPP pipe src/dst rect + scaler，禁软件缩放 | 同上 PipeOffsets（sde_hw_sspp 表）|
+| **帧率锁定** | `sheng-vsync=<Hz>` boot-arg；无 vblank 时定时器 work-loop；调试锁 1fps | 同上 + NativeDpuInterrupt |
+| 呈现仪表化 | 512 条帧历史：合成起/accept/fence/GPU 备妥/DPU submit/显示区间 us | `native_legacy_frame_profile_dump` |
 | CoreAnimation 软渲染 | CA bridge 纹理函数表运行时解析 | apollo 4f92cda + sailfish |
 | 壁纸/资源 | PNG 走 boot image 进根卷 | apollo 2f26de0 |
+| **调度先于帧率** | 渲染循环未限速会饿死调度；先 Clutch/SMP（cpus=1 时锁 1fps） | 群友实测律 + Pagani Clutch pset 修复 + `ArmCpu` kit |
 
 ## 阶段 5：输入（触摸/按键）
 
