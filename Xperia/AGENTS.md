@@ -200,6 +200,23 @@
 - 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
   `ca6ff550`。日志已归档 `research/logs/`。
 
+### 22:30 v262（SMMU 未识别流 bypass）实机失联
+- 做法：SMR0 置无效 + `sCR0.USFCFG(bit10)=0` + S2CR0=0 + TLB 失效，
+  ring/微码全物理地址（`sweetgpuphys=1`）。
+- 结果：发弹后 **COM17 不出现、fastboot 不返回**（仅 COM1），
+  疑似整机挂起/进充电界面 → 需用户长按电源。
+- 结论：未识别流 bypass 在这颗 BL/TZ 上同样不安全，暂停该方向。
+- v263 镜像 `research/shim-4k-v263-scm2-boot-gzdtb.img`
+  （sha `325b8896`，kernel `14d6068d`，GVA 模式，不启用 phys/bypass）：
+  把 SCM resume 移到 INSTR_BASE 之后、释放之前。
+- v264（编译中）：加 CP UCODE_DBG（0x82A/0x82B PFP、0x82F/0x830 ME）
+  读回 4 个字，判断微码是否真的进了 CP。
+- v262 的教训：phys/bypass 开关（sweetgpuphys=1）会硬挂/失联，
+  后续无人值守只发 GVA 版本，phys 需有人在场。
+- v263（已改源码待编完）：按原厂顺序把 SCM
+  `SET_REMOTE_STATE(0,13)` 移到 PM4/PFP INSTR_BASE **之后**、
+  释放之前（TZ 可能在 resume 时锁存微码基址）。
+
 ---
 
 ## >>> 2026-10-29 深夜 sagit 破局情报（CP 取指五星配方）<<<
