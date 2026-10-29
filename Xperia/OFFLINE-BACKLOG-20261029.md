@@ -157,6 +157,22 @@
   （0x318；DT 19.2MHz src），诊断版；
   `research/shim-4k-v249-rmi4-355k-boot-gzdtb.img`。
 
+- **WDT 四前提落地流程（2026-10-29 定稿，需手机在手上）**：
+  1. **armed 读回**：shim `wdt_arm(2,3)` 后读 WDT 控制/LOAD 回读（shim 控制台
+     或 PON 0x889-0x88d 打点）；确认 ENABLE=1、LOAD=BARK/BITE 预期。
+  2. **bite 标定**：用 shim 的 PON timing 技巧——武装后不再 pet，记录从
+     `xperable boot` 到 fastboot 重新枚举的秒数；对照名义 240s（nabu 实测
+     约 40s），得到 lilac 的实际 bite 斜率。重复 2 次取稳定值。
+  3. **复位落点**：每次 bite 后确认 `fastboot devices` 能看到 `BH905ND69G`
+     （PON route 0x06 已武装），并记录 LED 颜色；若进 E1F4 立即停止并
+     请用户按键（红线）。
+  4. **PON 判源**：同时记录 0x88e(step)/0x88f(route)/0x889-0x88d(门铃)，
+     证明 PON 单独不能区分 WDT/PSHOLD/异常复位——复位源必须配合
+     shim 打点或 last-step 才能定。
+  - 结论：shim 期 WDT 即 Mu 侧等价物；「躺」之前必须完成 1-3 的实测，
+    **不做无人值守 bite 测试**（可能进 E1F4）。工具：`research/read_com.ps1`
+    （若有 USB）＋ `fastboot devices` 计时。
+
 ## G. 镜像/提交索引
 - `research/shim-4k-v238-gva-boot-gzdtb.img`（676b7127…）
 - `research/shim-4k-v239-gva-secvid-boot-gzdtb.img`（7be14eaf…）
