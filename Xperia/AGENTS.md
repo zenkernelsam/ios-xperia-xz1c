@@ -200,6 +200,16 @@
 - 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
   `ca6ff550`。日志已归档 `research/logs/`。
 
+### 02:00 屏幕是实时 console + 卡点定位
+- 修正：屏幕并非旧帧，fbcon 实时刷新；清空区会被重绘。v294 拍屏
+  看到最后一行 **step 0xb3**——卡在 GVA 段新增的 **PT-in-GPU-memory
+  12KB 分配/映射**；v295 已移除该块，恢复静态页表。
+- 拍屏还确认：GPMU2 skip 生效、fw 128KB 窗分配（0xb2）通过；
+  探针此前“停 0x91”就是被 PT 分配卡住。
+- 下一发 v296（kernel v295）：GVA + fw 窗 + SCM2 + no PT-gpu，
+  跑完应能在**屏幕 console** 上直接读到 `CP cfg / consumed / later`。
+- 取证结论：USB 断流不可靠，但屏幕是实时 console，照片可读；
+  后续一律用 pause=120 + 拍屏。
 ### 01:46 持久通道全部否证
 - DDR cell（0xA3000000）：两轮均读回 magic=0 → 复位后不保留。
 - PON scratch：仍 0x5e → 不保留。
