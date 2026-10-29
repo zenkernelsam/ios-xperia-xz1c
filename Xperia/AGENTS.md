@@ -200,6 +200,16 @@
 - 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
   `ca6ff550`。日志已归档 `research/logs/`。
 
+### 05:00 hyp_assign 首试卡 TZ（ABI 用错）
+- v324（kernel `b8ffe8f7`，`sweetgpuassign=1`）：未见 `hyp_assign`
+  打印，内核卡在 SCM 调用，WDT 回 fastboot（安全）。
+- 原因：qcom SCM 的 args 只有 x2..x5 走寄存器；**x6 是 continuation/
+  extra_arg_buf 指针**。我们把 args6 塞进 x6，TZ 等待 continuation。
+- 正确做法（下一版）：x5=args5；把 args6..args9 放进连续的
+  `extra_arg_buf`，x6=该 buffer 的 PA；arginfo 最低位/标志按
+  SCM_ARGS 编码（7 字段 0x16667 待复核）。
+- 注：本次已确认 hyp_assign 参数结构：ent{pa,size}、src{vm=3}、
+  dst{vm,perm=RWX,ctx=0,ctx_size=0}，均为 64B 对齐、需 flush。
 ### 04:40 64KB 失败根因 + hyp_assign ABI
 - 64KB `kernel_alloc` 失败根因：**SMMU 的 ml_io_map(0x05040000,0x10000)**
   被重复调用耗尽内核映射；已改为 `sweet_smmu_map()` 缓存一次，
