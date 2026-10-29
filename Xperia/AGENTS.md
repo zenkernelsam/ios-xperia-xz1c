@@ -200,6 +200,14 @@
 - 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
   `ca6ff550`。日志已归档 `research/logs/`。
 
+### 02:45 v301 USB 重启未生效
+- 内核 `cfecf83c`：`vermeer_usb_debug_start()` 改为可重入（文件级
+  attempted），探针末尾 `sweetusbrestart=1` 时调用重启 + 2s 延时。
+- 实机：日志仍止于 zap（10KB），无 `restarting USB` 行；原因是旧
+  轮询线程未退出，重入与旧状态冲突（u/busy/DMA 抢占）。
+- 修法（下一轮）：先置 `u.failed=true` 让旧线程退出循环并等待；
+  再清 attempted、重分配 DMA、重新 start；日志 cursor 保留，
+  可把 zap 之后未发送的 CP 结果补发出来。
 ### 02:30 v299 大信标仍不刷新
 - v299（kernel `ac11ed14`，beacons 放大到 100px 并放在已知可见带）
   拍屏与旧帧完全一致，且无白色完成标记 → **探针期间对 0x9d400000
