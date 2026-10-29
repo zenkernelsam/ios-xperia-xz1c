@@ -183,6 +183,23 @@
   v261 启动后追加读 COM 30–60s 再确认，若仍无 swap，则做
   “首帧 dump + 强制直扫”调试镜像。
 
+### 21:58 今晚收尾状态（COMPACT 备份）
+- **显示已通**：v261（sha `45040a60`，kernel `ca6ff550`）实机 console
+  清晰无叠字，底部旧行残影已清零；VIG0 720×1280 BGRA stride 2880 直扫。
+- **主页结论**：补读 COM 见 backboardd 反复
+  `matching IOAcceleratorES -> none`，且**没有任何 `SWEET FB: swap`**
+  → SpringBoard 无 GPU 加速器就不合成，主页卡在 GPU，不是激活/keystore。
+- **GPU CP 现状**：v258 门禁全过（amb=1/prot=7）、GPMU cold OK、
+  微码头有效（pm4 `0x5ff063`/pfp `0x5ff087`），但 `ME_CNTL=0x404`
+  不变、`consumed=0`。RBBM_SW_RESET 即便先 halt micro-MMU（v259）
+  仍整机复位 → 此路在本 BL/TZ 上禁止。
+- **下一批假设（待续）**：① CP 安全取指走 SID2/CB2，页表由 TZ 持有，
+  需 secure carveout / PAS 安全映射；② ME 启动需 CPZ/TZ 握手；
+  ③ 用 CP_ME_RAM/UCODE_DBG 路径试载微码（header 无 a4xx 式寄存器）；
+  ④ 向师兄要 lilac 上“安全的 RBBM 复位/CPZ 初始化”实机序列。
+- 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
+  `ca6ff550`。日志已归档 `research/logs/`。
+
 ---
 
 ## >>> 2026-10-29 深夜 sagit 破局情报（CP 取指五星配方）<<<
