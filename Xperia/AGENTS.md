@@ -200,6 +200,11 @@
 - 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
   `ca6ff550`。日志已归档 `research/logs/`。
 
+### 23:41 用户睡眠期间的硬约束（临时）
+- 只允许 level ≤10 的 GVA 测试；**禁止** sweetgpuphys / bypass /
+  sweetgpurb（都会导致整机挂起或充电界面，无人复位会 block 一晚）。
+- 每轮测试跑完即停手；让 WDT 把手机送回 fastboot 并保持，不再连发。
+- 不跑需要人工按键的镜像；不写 UFS/PSHOLD。
 ### 23:35 抓日志根因：VERMEER PAD 刷屏
 - v267/v268/v269 的 144KB 日志截断**不是内核挂**：日志里 11033 行
   `VERMEER PAD`（约132KB）来自 `vermeer_usb_debug.c` 的 pad()，
