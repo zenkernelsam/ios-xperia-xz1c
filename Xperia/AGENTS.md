@@ -200,6 +200,16 @@
 - 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
   `ca6ff550`。日志已归档 `research/logs/`。
 
+### 01:15 遥测否证与收口
+- v285 在探针结束把结果写 PON scratch（0x80|bits）；跑两轮后，
+  第二轮早期仍 `last step=0x5e`——**PON scratch 不跨复位保留**
+  （0x5e 是固件默认），不能用于跨轮遥测。
+- USB CDC 在 GPU 上电后必断流（~11.8KB，至 zap），屏幕信标又受
+  残留画面/相机取景影响；目前**没有稳定通道**读 CP 结果。
+- 下一步遥测候选：IMEM restart_reason（warmboot，ABL 回显）、
+  DDR cell（仅软复位有效）、或把结果直接写进 fastboot 可见的
+  `warmboot=`/cmdline 回显路径。
+- 手机状态：每轮测试后均自动回 fastboot；无哨兵常驻。
 ### 00:46 深夜 COMPACT 状态（2026-10-30）
 - **显示**：console 清晰（stride 修复），v241 直扫彩条成功；主页仍卡 GPU。
 - **GPU 探针**：USB CDC 在 GPU 上电后必断流（~11.8KB），
