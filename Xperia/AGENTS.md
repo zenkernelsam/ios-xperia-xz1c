@@ -111,9 +111,11 @@
 - **离线任务总表**：`OFFLINE-BACKLOG-20261029.md`（compact 后照此续做：显示/DPU、SMP、触摸 HID、xzp-ios、WDT/QR、GPU）。
 - v240 已构建：`research/shim-4k-v240-gva-dispdiag-boot-gzdtb.img`（sha `da397632aa644416`，GPU 同 v238 + VIG0/CTL0 dump）。
 - QSEED 相位公式已取：`phase=(2^21*src)/dst`；1125→720=`0x320000`，2436→1280=`3991142`。
-- **v246 触摸诊断（已构建，sha `b7ef99f3e3a37e24`）**：v245 基础上
-  增加 F$11 query 打印、前 3 次原始包 16 字节 hexdump、读取错误码。
-  镜像 `research/shim-4k-v246-rmi4-diag-boot-gzdtb.img`；**今晚用这发**。
+- **v247 触摸诊断（已构建，sha `d9a09fe88d991e43`）**：在 v245 基础上
+  增加 F$11 query 打印、前 3 次原始包 16 字节 hexdump、读取错误码；
+  源码已确认（grep `F11 query`=1）后才编译。镜像
+  `research/shim-4k-v247-rmi4-diag-boot-gzdtb.img`；**今晚用这发**。
+  注：v246 (`b7ef99f3`) 那次诊断代码实际未写入，已作废勿用。
 - **v245 触摸首灯（已构建，sha `fa237f32830c264b`）**：新内核驱动
   `bsd/dev/sweet_touch_rmi4.c`（QUP5@0xC179000 + RMI4 PDT/F$11 →
   `sweet_hid_touch()`），已挂 conf/files 与 bsd_init；boot-arg

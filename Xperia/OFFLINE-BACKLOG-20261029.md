@@ -138,8 +138,9 @@
   SweetHID），`sweetrmi4=1 sweetrmi4delay=60`；镜像
   `research/shim-4k-v245-rmi4-boot-gzdtb.img`。
 
-- **v246（已构建，sha `b7ef99f3`）**：RMI4 诊断版（F11 query、
-  原始包 hexdump、错误码），`research/shim-4k-v246-rmi4-diag-boot-gzdtb.img`。
+- **v247（已构建，sha `d9a09fe8`）**：RMI4 诊断版（F11 query、原始包
+  hexdump、错误码），`research/shim-4k-v247-rmi4-diag-boot-gzdtb.img`；
+  v246（b7ef99f3）诊断未写入，作废。
 
 ## G. 镜像/提交索引
 - `research/shim-4k-v238-gva-boot-gzdtb.img`（676b7127…）
