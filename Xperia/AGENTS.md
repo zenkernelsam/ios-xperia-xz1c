@@ -18,6 +18,61 @@
 
 ---
 
+## >>> 2026-10-29 晚【COMPACT 备份：显示直扫离线进展 + 今晚清单】<<<
+
+> 压缩/复活后先读本节，再看「🔴 路径硬约束」与「今晚实测清单」。
+> **只在 D 盘工作，永不碰 `C:\Users\Cisco He\Desktop`。**
+
+### 环境
+- Windows 仓：`D:\Desktop\Git\Patch\Xperia`、`D:\Desktop\Git\ios-xperia-xz1c`。
+- Mac：`ciscohe@192.168.68.54`，源码 `~/Desktop/ios-xperia-xz1c/dxb/xnu`
+  （分支 lilac-gpu，已提交 v238+v239 `108642a00`）；ADT 已恢复为
+  `/private/tmp/adt-v144.bin`（源 `artifacts/lilac-v2.adt`），
+  d22ap.adt 已补回 `research/ipsw-x/`。
+- 手机：今早在**充电标志界面**，晚上需人工长按电源回 fastboot；
+  当前无 USB 连接。
+
+### 今晚两发子弹（已构建/校验）
+- v238：`research/shim-4k-v238-gva-boot-gzdtb.img`
+  sha256 前缀 `676b7127539e8030`；cmdline 含
+  `sweetgpmu=1 sweetgpuresume=1 sweetgpugva=1`；
+  把 ring/scratch/PM4/PFP 映射到 CP 全局 aperture `0xFC000000`。
+- v239：`research/shim-4k-v239-gva-secvid-boot-gzdtb.img`
+  sha256 前缀 `7be14eaf6e708a1f`；额外 `sweetgpuvid=1`，按原厂
+  `_set_secvid` 设 SECVID TSB base=0xEC000000/size=256MB。
+- 一键：`bash research/run_v238.sh <img> <tag>`；判据 `CP consumed=1`。
+
+### 显示直扫（本次离线最大进展）
+- 内核已有 topaz 版直扫：`SweetSurface.cpp` 的 6×16MiB 池
+  @0x96000000（lilac 已改好），`SweetFramebuffer.cpp` 的
+  `directPresent/scanFrom`；由 `sweetfb_direct` 开关（我们 cmdline 设 0）。
+- 实机日志证据：
+  `SWEET FB: MDP VIG0 src 0x9d400000 stride 2160 (boot), direct scanout ready`
+  → **VIG0 基址 0x0C905000 正确**（sde-off 争论不影响）；
+  boot 面板 720×1280 RGB888、splash @0x9d400000、逻辑呈现 1125×2436
+  （当前靠软件缩放）。
+- 现有 `scanFrom` 只写：VIG0 `SRC0_ADDR 0x14`、`SRC_YSTRIDE0 0x24`、
+  `CTL0 FLUSH 0x18 = 0x20001`。**缺**：`SRC_FORMAT 0x30`、
+  `SRC_UNPACK_PATTERN 0x34`、`SRC_SIZE 0x00`、`OUT_SIZE 0x0C`、
+  `SRC_XY/OUT_XY`，以及 QSEED3 缩放（1125×2436→720×1280）。
+  直接拿 4bpp BGRA surface 直扫会错色/斜屏。
+- 原厂 msm8998 编码（`sony-kernel-4.4`）：
+  - `SRC_SIZE = (h<<16)|w`，`OUT_SIZE` 同编码（mdss_mdp_pipe.c）。
+  - flush 位：VIG0=BIT(0)，CTL=BIT(17)，LMn=BIT(6+n)（mdss_mdp_ctl.c）。
+  - 格式/UNPACK 表在 mdss_mdp_format_params；QSEED3 相位步进在
+    VIG 0x210..0x22C（`MDSS_MDP_REG_VIG_QSEED2_*`）。
+- 下一步（离线可做）：从原厂表提取 RGBA/BGRA format+unpack 值与
+  QSEED3 phase step 公式，实现 `sweetfb_direct=2`（SDE v1：先 720×1280
+  1:1，再 1125×2436→720×1280 硬件缩放），构建一张显示测试镜像，
+  等手机可用时验证；保留拷贝路径 fallback。
+
+### 战略顺序（情报二）
+CPU 调度 → 锁 1fps（sheng-vsync=1）→ DPU 零拷贝 scanout → 再上 GPU。
+参考：`research/unixnu-nativemobiledisplay`、`ArmCpu`、`ArmSmmu4K`，
+移植计划 `research/DPU-SCANOUT-PLAN-20261029.md`。
+
+---
+
 ## >>> 2026-10-29 今晚实测清单（v238/v239 镜像已备）<<<
 
 **手机现在在充电标志界面**（今早出门状态）→ 需你长按电源回 **fastboot**
