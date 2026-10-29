@@ -189,3 +189,15 @@
 - 动机：相机通道不稳，AMFI 期 SweetAMFI（内核 shim）日志
   可实时流。覆盖面实话说清：只管 kernel console，
   ①②期/userspace stdout/panic 传输照旧走老通道。
+
+## 2026-10-29 检查点18（环境迁移复核完成）
+- 工作区迁至 `D:\Desktop\Git\`；Patch 与 ios-xperia-xz1c 两仓
+  HEAD 同步（8d131406 / 68ab851），remote 无损。
+- **C:\Users\Cisco He\Desktop\Git\ 下有同 commit 旧副本——
+  严禁工作**，待用户回收站处理。
+- WSL `/mnt/d/` 可读；默认用户 `cisco`（非 root）；`/root/xz1c`、
+  `/root/*.adt`、`hfsplus.ko` 状态未知——ADT 由 mkadt.py 重建。
+- Mac SSH 失联：`192.168.68.59` ping 通但 22 超时（疑 IP 易主），
+  `ciscomac.local` 不解析。**v238 构建前必须重发现 Mac IP**。
+- 路径修订：Patch/AGENTS.md 全部 C:\→D:\ + ios-xperia-xz1c/
+  AGENTS.md 指路牌已同步。
