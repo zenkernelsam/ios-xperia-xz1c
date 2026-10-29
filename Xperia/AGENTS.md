@@ -111,6 +111,13 @@
 - **离线任务总表**：`OFFLINE-BACKLOG-20261029.md`（compact 后照此续做：显示/DPU、SMP、触摸 HID、xzp-ios、WDT/QR、GPU）。
 - v240 已构建：`research/shim-4k-v240-gva-dispdiag-boot-gzdtb.img`（sha `da397632aa644416`，GPU 同 v238 + VIG0/CTL0 dump）。
 - QSEED 相位公式已取：`phase=(2^21*src)/dst`；1125→720=`0x320000`，2436→1280=`3991142`。
+- **v245 触摸首灯（已构建，sha `fa237f32830c264b`）**：新内核驱动
+  `bsd/dev/sweet_touch_rmi4.c`（QUP5@0xC179000 + RMI4 PDT/F$11 →
+  `sweet_hid_touch()`），已挂 conf/files 与 bsd_init；boot-arg
+  `sweetrmi4=1`、`sweetrmi4delay=60`（默认关）。镜像
+  `research/shim-4k-v245-rmi4-boot-gzdtb.img`。日志关键字：
+  `SWEET RMI4: QUP5 status=... devstat=...`、`PDT entries=`、`F$11`。
+  风险：I2C/QUP 首次探测可能挂总线；延迟 60s + WDT 兜底。
 - **v244（已构建，sha `ecc5debc1924a5f4`）**：`sweetfb_direct=2` 走
   QSEED3 直扫——VIG0 SSPP（BGRA8888/尺寸/opmode 0x80000000）+ qseed
   （opmode 0xC0014401、preload 0x03040304、phase=(2^21*src)/dst）

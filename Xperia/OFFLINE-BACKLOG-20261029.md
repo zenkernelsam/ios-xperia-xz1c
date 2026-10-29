@@ -131,6 +131,10 @@
 - **参考**：`research/ios-sailfish/xnu/patches/0096-sweet-pixel1-touch-rmi4.patch`
   （A530 的 iOS RMI4 成品）、`research/ios_sagit/drivers/input/SynapticsTouch/RMI4.h`。
 
+- **v245（已构建，sha `fa237f32`）**：内核 RMI4 驱动（QUP5+RMI4+
+  SweetHID），`sweetrmi4=1 sweetrmi4delay=60`；镜像
+  `research/shim-4k-v245-rmi4-boot-gzdtb.img`。
+
 ## G. 镜像/提交索引
 - `research/shim-4k-v238-gva-boot-gzdtb.img`（676b7127…）
 - `research/shim-4k-v239-gva-secvid-boot-gzdtb.img`（7be14eaf…）
