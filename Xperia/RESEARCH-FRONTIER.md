@@ -885,3 +885,123 @@ iOS18 dyld 在 shared region magic 不符时自动无缓存从盘加载。
 - lilac/Kryo280(ARMv8.0)：比 SD845 更缺指令（LRCPC/DotProd/FP16），
   重写面更大 + 内核仍 8796——理论可破 16 天花板，需先换内核代
   （chiron xnu-10063 基线先例），远期项不进近期计划。
+
+## §29 六连情报大扫荡（2026-10-28 晚，用户六连发）
+
+### A. HID 到 userland 的正路（`D:\Desktop\iOS HID.txt`，群友解答）
+- **核心**：触摸 IC 驱动只是 transport，backboardd/SpringBoard 永不直接读它。
+  必须经 IOHIDFamily 发布 Digitizer/Touch Screen HID 设备再注入事件：
+  `touch IC → NativeHidInput(IOHIDDevice) → IOHIDEventDriver →
+  IOHIDEventSystem → backboardd → SpringBoard`。
+- 参考文件已全部在库：`UniXNU-sheng/package/HidInputProbe.cpp`（= myron 同款：
+  :192 `OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily")` +
+  match IOHIDEventDriver；:216-232 `init→attach(resource)→start(resource)`）、
+  `ShengHidInput/NativeHidInput.cpp`、`UniXNU/drivers/NativeHidInput/`、
+  `UniXNU-myron/drivers/NativeHidInput`。
+- 描述符要点：Usage Page 0x0D/Usage 0x04、独立 digitizer 服务（**不可**做成
+  keyboard-first 混合描述符——backboardd 按 primary usage+Built-In 匹配）、
+  X/Y logical min/max 必须覆盖面板、TipSwitch/InRange/ContactID/ContactCount、
+  report IDs。时间戳用 `mach_continuous_time`；myron 有 edge-tip 兜底
+  wrapper（NativeHidInput.cpp:54-90，vtable copy+dispatch 替换）。
+- **重要纠偏**：`backboardd 不起 ≠ 触摸问题`——它还依赖
+  IOMobileFramebuffer/IOGPU/IOSurface + launchd/bootstrap + entitlements；
+  HID 服务存在但 backboardd 退出时先查显示/GPU/sandbox 的退出原因行。
+- **与 lilac 触摸骨架对接**：`research/touch-skeleton/lilac_touch_rmi4.c`
+  （Synaptics clearpad@2c）是 IC 侧；需在其上叠 NativeHidInput 同款
+  IOHIDDevice 发布层才算"接到 userland"。
+- **Y700 更省事**：PaganiInput（见下）已是 SM8750 上验证可用的
+  original-ABI HID 触摸驱动（S3910/GENI SPI）——elden 触摸大概率同系。
+
+### B. "Mu 侧 WDT 打开就可以躺"——群友口诀核实
+- 与 nabu-usb-cdc 实测互相印证：**平台侧（Mu/firmware）武装的硬件狗是
+  唯一被证明可靠的 hang 复位**；内核自理的 panic/reboot 在硬死时指望不上。
+- 但四条验收铁律（我们文档已定，此处重申）：
+  ① 必须**读回**确认真的 armed，不是"配置了"；② 名义超时不可信——
+  nabu 名义 240s 实测 ~40s 咬，**bite 必先标定**；③ 记录复位落点
+  （fastboot/recovery/充电图标——lilac 禁 PSHOLD）；④ PON 判不了复位源，
+  靠 CDC 有无/日志/其他证据交叉。
+- 对 lilac：我们 shim 期武装 WDT 的既有设计就是"Mu 侧"的等价物——
+  **结论：口诀正确，前提是把"武装+标定+落点"三件事先做扎实再躺**。
+- 对 Y700/UniXNU：SM8750 上 WDT 是否 EL1 可写待探（方法论移植表已列）。
+
+### C. unixnu.com/porting/log-capture（官方方法论文档）
+- 官方分阶段模型与我们矩阵同构：固件日志（Advanced Logger）→
+  XNU 入口（UART/fbcon）→ 持久存储（保留区+内核写+Linux/Recovery 读）
+  → 自动化回归（定时回 bootloader + host runner + 按 boot ID 的证据目录）。
+- **sheng 参考件**（官方点名）：`BootLog.c`、`BootReset.c`、
+  `BootResetCore.h`、`package/linux-log/`、`scripts/read-sheng-log.py`
+  ——UEFI 侧的日志环+复位+Linux 读回全实现，UniXNU 仓内可查。
+- **独有新工具**：**OneSend QR 导出**——固件期日志经 QR 帧外带，
+  Up/Down 或 j/k 调转速；文件名带 model/date/time/revision/checkpoint。
+  给我们：①②期（shim/早期 XNU）在相机不稳时多一条**不依赖 USB 的
+  日志外带通道**；Y700 UEFI 期直接可用。
+- host runner 规范与我们 fire_harvest 同构（boot→观察返回→reader→
+  decode→确认 bootloader 状态；超时记失败阶段+保留半成品证据）——
+  **我们的方法论被官方文档独立印证**。
+
+### D. iPadOS27 GPU parity 分支（UniXNU 三件套，sheng 主线、Y700 直接受益）
+- **Adreno740/ipados27**（领先主干 35 commits）：
+  msm hangcheck + **GPU restart with replay**（掉驱动可恢复）、
+  按需 GPU 页表 + 2^ias 地址空间、IO-coherent owned BOs、
+  BO pool 分块增长（免 XNU contiguous search）、GPU restart 后保客户端、
+  SMMU fault 收尾→restart、render server 读 userdata import region。
+- **AdrenoMetal/ipados27**（~18 commits）：
+  **encoding thread 默认开**（encoder 调用闭包入队，独立线程跑）、
+  mimalloc 全局分配器、Core Image kernels by name、ahead-compiled
+  pipelines、Apple 语义的 waits/imports/heaps/compiler 修复、
+  block-compressed layouts、RenderBox、
+  **draw-stats 诊断**（/private/var/ngpu/debug/draw-stats）+ 失败首尾日志。
+- **GopFramebuffer/ipados27**（2 commits）：swapped surface 保留 client
+  mapping；**向 GPU client 供 half-float 帧做转换**（GOP↔GPU 桥接）。
+- 定位：A7xx/A8xx 驱动栈——**对 lilac(A540) 仅架构参考；对 Y700 是
+  正主升级**（SM8750P 的 A830 与 sheng A750/A740 同代架构族）。
+  "iPadOS27 parity" 意味渲染路径正在向 iPadOS 26 世代对齐——天花板情报。
+
+### E. 🔥 baozi977/xzp-ios —— maple（XZ Premium SO-04J）已通 stage4，同 SoC 亲兄弟
+- **进度（README 声明，reports/ 佐证）**：Sony 自建 UEFI（edk2-msm8998 钉版，
+  SEC/4KiB MMU/DXE/自研 DXE 驱动）→ 源构建 **XNU 8796.121.2**（Darwin 22.5.0）
+  → UniXNU 菜单+Sony 显示修复+Apple ABI 模拟 → **stage4：自研 UFS 驱动
+  （控制器同一 0x01da4000）直读真 Apple APFS system image →
+  `kern.redwood_switch_root` → 原版 Apple launchd "Early boot complete" +
+  notifyd/cfprefsd 工作 + IOSurface 接口 80 检 0 失**。
+- **对 lilac 可直接搬的神器**：
+  1. **1088MiB 内存 trick**——1GiB→XNU 选 4K 软件页→共享缓存 16K 签名段被
+     拒；改成 1088MiB 让 XNU 用 16KiB 软件页跑在 4K 硬件颗粒上。
+     **4K 硬件跑 16K 页签名用户态的官方解法**，反向也启发我们的页表取舍。
+  2. **APFS 原生根卷**：Android 把 system.apfs 分段推到未加密
+     `/data/xzpios-stage4/`，XNU UFS 驱动直接挂真 Apple 镜像——比我们 HFS
+     rootfs 高一代，**也是 iOS17+/iPadOS 的必需品**（17 起无 HFS 根）。
+  3. **无 Mac 的 XNU 构建**：阿里云 GCC9.4/binutils2.35.2 源构建
+     xnu-8796 全过程（edk2 同链）——Mac 依赖的潜在解绑路径。
+  4. Sony ramoops/pstore console + SCM 定时复位 90s 自回 UEFI/Android——
+     与我们的 WDT/自回模式同构且**同为 Sony Yoshino 平台实机验证**。
+  5. `kern.redwood_switch_root` —— XNU 自带 switch_root，换根不用自研。
+- 差异提醒：maple 是 4K 面板（3840×2160），lilac 720×1280；显示/触摸
+  硬件不同，但 SoC/UFS/PMIC/电源域与 Yoshino 主板件 99% 相同
+  （sonyxperiadev 官方 DT 原话）。
+- 他们缺而我们领先：真 GUI（hello/WindowServer/SpringBoard）、USB CDC、
+  PON/DDR 取证体系。他们领先：APFS 根、IOSurface、UEFI 底座、源构建链。
+  **强互补，且 maple 是 lilac 一奶同胞（Yoshino 三兄弟）**。
+
+### F. 全仓 sweep（11 仓有新货，已 fetch 入库）
+| 仓 | 新 | 关键变化 |
+|---|---|---|
+| **UniXNU-Pagani_SM8750** | +43 | **🔥 elden 最近亲**（一加13T/SM8750）：build39 进 **iPadOS 17.7.11 系统界面**（4GiB DarwinBoot 窗口+1GiB RAM Data+CPU fb+60Hz 软刷新）；build63 **8核 SMP + 触摸可用**；Clutch pset 跨 8 核修复；PaganiPanel（真 AppleARMBacklight 血统，DCS 0x51/0x28/0x29 命令 FIFO）；launchd 停 8 服务策略（identityservicesd/locationd/CommCenter/bluetoothd/PerfPowerServices/iomfb_fdr_loader/iconservicesagent/watchdogd）；IOHIDEventDriver 等 IOHIDResource 再绑 |
+| **UniXNU-hummer** | +98 | 整仓改基底=Pagani 移植（同 SM8750/同 21H461 IPSW）——**Pagani 配方正在 SM8750 家族内复制**，elden 可直接跟 |
+| **data-a-live** | +66 | GPU 毕业后进军 **iOS 音频栈**：VirtualAudio/IOAudio2Device、喇叭功放 GPIO174、ring/silent switch ADT——我们 GUI 之后的下一站样板 |
+| **UniXNU-nash** | +44 | MSM8998 上 `build-arm-driver.py` 只读 UFS probe：**先开全部 UFS GCC 时钟再 GDSC、AXI RCG 先于 branch 时钟、逐写 marker**——与我们 marker 法独立印证，UFS 时序表可对照 |
+| **UniXNU-pong** | +26 | SM8475 iOS 16.6.1 已到桌面+触摸；A730 Metal 未验 |
+| **UniXNU-picasso** | +3 | **🔥 CDC-ACM console 的 UniXNU 补丁版**：SM7250 DWC3@0x0a600000+QSCRATCH+0xf8800+GCC@0x100000，早期 bsd_init 轮询→内核线程交接，1209:0001 @480Mbps，完整内核日志拉回+macOS 采集脚本——**第三份真机验证的 CDC 参考（且是 patch 格式）** |
+| **UniXNU-cheeseburger** | +11 | **🔥 MSM8998 走 iPad7,1 iPadOS 17.7.11 路线**（B3 隔离夹具）：dyld cache 签名/AMFI 兼容 args/DarwinBoot 窗口扩容全踩过——**"无 PAC 的 MSM8998 上 iPadOS17"已是社区实操，lilac 天花板可能不止 iOS16** |
+| **UniXNU-dada** | +1 | SM8650 机 userland **已到 SpringBoard**（+UFS 诊断日志） |
+| **QcomXnuUsbDebug** | +1 | 新 commit：完整内核**+用户**日志整合（sysctl+paged 收集器+CRC+原子重试+coverage gate；28+15+28 检过；仍待真机验收） |
+| **UniXNU** | +149 | 全 docs 自动化（设备记录自动生成/发布）、porting 指南扩 GPU 内存路径/mic/WCN7850——无代码变更但情报密度升高 |
+| **Bergamota** | +223 | 大量新增（pacstrip/iOS18 线持续推进，未细读，标记待深挖） |
+
+- **新仓发现**：`polygraphene/android_device_lenovo_TB322FC`——
+  **Y700 Gen4 的 TWRP 设备树**（锁机可 EDL+testkey 刷）→ Y700 的
+  Recovery 读取环境有着落了（nabu 式 ESP 读回的前置条件）。
+- **lilac 天花板重估**：cheeseburger 的 iPad7,1/iPadOS17.7.11 路线 +
+  xzp-ios 的 APFS 根 + 1088MiB trick 组合起来——MSM8998 理论上可以
+  摸到 iPadOS 17 userland（arm64 切片还在）。近期仍聚焦 iOS16 完全体，
+  但"16 封顶"从硬墙降为软墙，记入远期选项。

@@ -215,6 +215,44 @@
 
 ---
 
+## >>> 2026-10-28 晚 【六连情报大扫荡：HID/MuWDT/log-capture/iPadOS27/xzp-ios/全仓sweep】<<<
+
+- **HID 正路定档**（`D:\Desktop\iOS HID.txt`）：触摸 IC 只是 transport；
+  必须经 IOHIDFamily 发布 Digitizer/Touch Screen（独立服务、非 keyboard-first），
+  链=IC→NativeHidInput→IOHIDEventDriver→IOHIDEventSystem→backboardd。
+  参考件全在库（ShengHidInput/、UniXNU*/drivers/NativeHidInput、
+  UniXNU-sheng/package/HidInputProbe.cpp）。**backboardd 不起≠触摸锅**——
+  先查 IOMFB/IOGPU/IOSurface/sandbox 退出原因。lilac 触摸骨架需在其上叠
+  IOHIDDevice 发布层；Y700 可用 PaganiInput（SM8750 已验证）。
+- **"Mu 侧 WDT 打开就能躺"核实正确**，前提：读回确认 armed、bite 实测标定
+  （nabu 名义240s实测~40s）、记录复位落点、勿单靠 PON 判复位源。
+- **unixnu.com/porting/log-capture**：官方分阶段模型与我们矩阵同构；
+  sheng 参考件（BootLog.c/BootReset.c/linux-log/read-sheng-log.py）在 UniXNU 仓；
+  **OneSend QR 帧导出**=固件期不依赖 USB 的日志外带新工具（Y700 UEFI 期直接用）。
+- **iPadOS27 GPU parity 三件套**（sheng 主线）：Adreno740 增 hangcheck+GPU
+  restart/replay、按需页表、IO-coherent BO；AdrenoMetal 增 encoding thread
+  默认开+mimalloc+Core Image by-name+draw-stats 诊断；GopFramebuffer 增
+  client mapping 保留+half-float 帧供 GPU 转换。**对 Y700 是正主升级，
+  对 lilac(A540) 仅架构参考**；渲染路径正向 iPadOS26 世代对齐。
+- **🔥 xzp-ios（maple/SO-04J，同 SoC 一奶同胞）已通 stage4**：Sony 自建 UEFI
+  →源构建 XNU 8796.121.2→自研 UFS 驱动（同一 0x01da4000）直挂**真 Apple APFS
+  system image**→`kern.redwood_switch_root`→原版 launchd Early boot complete
+  +notifyd/cfprefsd+IOSurface 80检0失。可搬神器：**1088MiB trick**（4K 硬件跑
+  16K 页签名共享缓存）、APFS 原生根、无 Mac 的 GCC9.4 XNU 源构建链、
+  ramoops console、SCM 90s 自回。他们领先 APFS/IOSurface/UEFI 底座，
+  我们领先真 GUI/USB CDC/PON-DDR 取证——强互补。
+- **全仓 sweep**：11 仓新货已 fetch。**Pagani_SM8750（一加13T）= elden 最近亲**：
+  build39 已进 iPadOS17.7.11 系统界面，build63 **8核+触摸可用**（S3910/GENI SPI），
+  Clutch pset 修复、8 服务 launchd 策略全录档；hummer 整仓改基底为 Pagani
+  移植——配方正在 SM8750 家族复制。picasso 出 **UniXNU 补丁版 CDC-ACM
+  console**（真机验证+macOS 采集脚本）=第三份 CDC 参考。cheeseburger 在
+  **MSM8998 上走 iPad7,1 iPadOS17.7.11**——"无 PAC 上 iPadOS17"社区实操，
+  lilac 天花板从硬墙降为软墙。dada→SpringBoard；pong→iOS16.6.1 桌面+触摸；
+  data-a-live 进军音频栈（VirtualAudio/IOAudio2Device）；QcomXnuUsbDebug
+  新增完整内核+用户日志整合。新仓：polygraphene Y700 Gen4 TWRP 设备树
+  （EDL+testkey 可救）→Y700 的 Recovery 读回环境有着落。
+- 详见 RESEARCH-FRONTIER.md §29。
+
 ## >>> 2026-10-26 18:30 【副线】PORTING-BIBLE.md 建成 <<<
 
 全生态经验熔炉：9 阶段索引（每坑→解法→代码出处），横跨
