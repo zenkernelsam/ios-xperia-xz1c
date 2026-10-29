@@ -200,13 +200,15 @@
   **严禁在 C: 副本里工作**——否则双头分叉；待用户决定后
   回收站处理，不要手动删。
 - **WSL**：`/mnt/d/Desktop/Git/` 直接可读；默认用户是 `cisco`
-  （非 root）。`/root/xz1c` 符号链接与 `/root/*.adt`、`payload_*`、
-  `wslk/fs/hfsplus/hfsplus.ko` **状态未知/可能已随重建丢失**——
-  ADT 可用 `tools/mkadt.py` 重建；需重建 xz1c 软链指向
-  `/mnt/d/Desktop/Git/ios-xperia-xz1c`。
-- **Mac 构建机失联**：`192.168.68.59` ping 通但 SSH 超时
-  （疑 DHCP 换机占 IP）；`ciscomac.local` 不解析。
-  **v238 构建前必须先重发现 Mac IP**（查路由器/Fn-Sync 端）。
+  （非 root，写 /root 用 `wsl -u root`）。`/root` 旧工件确认丢失：
+  xz1c 软链、xnu*.adt、payload_*、`wslk/fs/hfsplus/hfsplus.ko` 全没。
+- **Mac 构建机已重发现**：新 IP = **`192.168.68.54`**（Darwin/
+  CiscoMac.local 实测，VM 重开机后 host key 已变，known_hosts
+  旧条目已清）。旧 `.59` 被别的设备占用（ping 通但 SSH 超时），
+  `ciscomac.local` 仍不解析——一律用 IP。
+- **WSL 已修复**：`/root/xz1c` → `/mnt/d/Desktop/Git/ios-xperia-xz1c`
+  软链已重建；`/root/xnu9.adt` 已由 `tools/mkadt.py` 重新生成
+  （12,868B）。`hfsplus.ko` 自编译模块丢失，要用时须重编 WSL 内核。
 - **路径引用已全局修订**：本文件工具路径/WSL 挂载点 +
   `ios-xperia-xz1c/AGENTS.md` 指路牌，C:\ → D:\。
 - 手机当前状态未知（10-27 最后在 fastboot 蓝灯）。
@@ -633,14 +635,14 @@ sweet/topaz/poplar/sagit/apollo/pandora/HakiOS/UniXNU/elden。
 **0. 机器与目录**
 - Windows 权威仓：`C:\Users\Cisco He\Desktop\Git\Patch\Xperia`（git 根是
   上一级 `Patch`；远端 `zenkernelsam/Patch` main）。只放脚本/镜像/文档。
-- Mac 构建机：`ssh ciscohe@192.168.68.59`（免密）。内核源码
+- Mac 构建机：`ssh ciscohe@192.168.68.54`（免密）。内核源码
   `~/Desktop/ios-xperia-xz1c/dxb/xnu`；shim 在 `shim/`；`dtb.img` 在仓库根；
   GPU 固件 `~/Desktop/ios-assets/gpu/`。**内核只改 Mac，不要在 Windows 改。**
 - 用户可能开着 `tools/mac-autobuild.sh`（pid 720 类），**不要杀用户进程**。
 
 **1. 内核增量构建（Mac）**
 ```bash
-ssh ciscohe@192.168.68.59 'cd ~/Desktop/ios-xperia-xz1c/dxb && \
+ssh ciscohe@192.168.68.54 'cd ~/Desktop/ios-xperia-xz1c/dxb && \
   rm -f build/xnu.obj/kernel.development.sweet && \
   nohup env PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin \
   MACOS_VERSION=13.5 KERNEL_CONFIG=DEVELOPMENT ARCH_CONFIG=ARM64 \
@@ -4073,7 +4075,7 @@ v130 首发件与自动化（cron/watcher）均已就绪。
 - **WR 自测判决**（v14）：`0x88e` 写 0x5A 读回 0x5A = **真·scratch**；`0x890/0x8b0-0x8b3` 全死。**唯一可用数据通道 = `0x88e` 一个字节**；`0x88f` 只用于路由（0x04/0x06）。
 - **DroidCam 对焦优化**：抓图前先 `curl http://192.168.68.57:4747/cam/1/af` 触发自动对焦，等 ~2s 再 `curl .../cam/1/frame.jpg`——字更清。
 - **构建提速**（用户要求）：① 标记/机器码改动 → **直接二进制 patch Mach-O**（秒级，本页有实例：0120 就是 k0119 字节替换出的）② 源码改动 → Mac `INCREMENTAL=1 ./build.sh`（已加开关，~4min，跳过 deps/patches/headers/libs，只走 `build_xnu` 的 make install）。③ 全量 `./build.sh` 只在结构变更时用。
-- **增量构建命令**：`ssh ciscohe@192.168.68.59 'cd ~/Desktop/ios-xperia-xz1c/dxb && rm -f build/xnu.obj/kernel.development.sweet && env PATH=... MACOS_VERSION=13.5 KERNEL_CONFIG=DEVELOPMENT ARCH_CONFIG=ARM64 MACHINE_CONFIG=SWEET INCREMENTAL=1 ./build.sh'`（删的是检查哨兵 `xnu.obj/kernel.development.sweet`，真产物在 `xnu.obj/DEVELOPMENT_ARM64_SWEET/`）。
+- **增量构建命令**：`ssh ciscohe@192.168.68.54 'cd ~/Desktop/ios-xperia-xz1c/dxb && rm -f build/xnu.obj/kernel.development.sweet && env PATH=... MACOS_VERSION=13.5 KERNEL_CONFIG=DEVELOPMENT ARCH_CONFIG=ARM64 MACHINE_CONFIG=SWEET INCREMENTAL=1 ./build.sh'`（删的是检查哨兵 `xnu.obj/kernel.development.sweet`，真产物在 `xnu.obj/DEVELOPMENT_ARM64_SWEET/`）。
 - **PON 门铃协议确认无误**（对比 spmi.c）：`MOV64 x12,0x8420000`（apid4 写通道）→ `[x12,#0x10]`=WDATA0 数据 → `[x12]`=CH_CMD=`(reg&0xff)<<4`（OP_WRITE=0）。`spmi_write_apid(4,addr,val)` 同构。注意 msm8998 有 `enable-ahb-bus-workaround`：写前应先读 `ARB_CNFG+0x6000`，否则事务可能坏——`spmi_write_apid` 没做，目前仍能落。
 - 死寄存器（写了读不出，勿再用作标记）：`0x889`-`0x88d`。可用：门铃 `0x88e`、路由 `0x88f`。
 - 自动化链路全绿：`adb reboot bootloader`→xperable 双 patch→`xperable -I img -1 -c boot -1`→等 ~10s→`curl http://192.168.68.57:4747/cam/1/frame.jpg` 读屏→内核死→WDT→Android 自动回。**全程零人工**。截图统一存 `C:\Users\Cisco He\AppData\Local\Temp\cam-*.jpg`。
@@ -4275,13 +4277,13 @@ fastboot getvar unlocked                    # → unlocked:yes
 
 ### Mac 构建机（Hackintosh，ssh 可达）
 
-- **地址：`ciscohe@192.168.68.59`**（局域网；`.191.x`/`.137.x` 的旧别名已废；
-  **2026-10-29 起此 IP 已失效**：ping 通但 SSH 超时，IP 待重发现）
+- **地址：`ciscohe@192.168.68.54`**（2026-10-29 迁移后新 IP，旧 `.59`
+  已易主；`.191.x`/`.137.x` 的旧别名与 `ciscomac.local` 均废，用 IP）
 - 硬件：AMD Ryzen 5825U Hackintosh，Xcode 26.3，KDK `13.5_22G74` 已装 `/Library/Developer/KDKs/`
 - 源码树：`~/Desktop/ios-xperia-xz1c/dxb/`（dxb = darwin-xnu-build 包装器，xnu 源码在 `dxb/xnu/`）
 - **构建命令**（必须 env 传参跳过 gum TTY 菜单）：
   ```bash
-  ssh ciscohe@192.168.68.59
+  ssh ciscohe@192.168.68.54
   cd ~/Desktop/ios-xperia-xz1c/dxb
   rm -f build/xnu.obj/kernel.development.sweet   # 触发重编（否则报 already built）
   env PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin \

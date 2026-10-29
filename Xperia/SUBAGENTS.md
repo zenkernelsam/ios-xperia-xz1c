@@ -49,7 +49,7 @@
 
 ## 环境
 
-- Mac: `ssh ciscohe@192.168.68.59`（免密已配），macOS 15.8.1。
+- Mac: `ssh ciscohe@192.168.68.54`（免密已配），macOS 15.8.1。
 - IPSW: `~/Desktop/ios-assets/ipsw/iPhoneX_16.7.16_20H392_Restore.ipsw` (6.17GB 已下完)
 - 解包: `~/Desktop/ios-assets/ipsw-unpack/` →
   OS=`087-86698-044.dmg`(4.7G) SystemOS=`087-86593-047.dmg`(2.7G) AppOS=`087-86715-047.dmg`(10M)
@@ -196,8 +196,10 @@
 - **C:\Users\Cisco He\Desktop\Git\ 下有同 commit 旧副本——
   严禁工作**，待用户回收站处理。
 - WSL `/mnt/d/` 可读；默认用户 `cisco`（非 root）；`/root/xz1c`、
-  `/root/*.adt`、`hfsplus.ko` 状态未知——ADT 由 mkadt.py 重建。
-- Mac SSH 失联：`192.168.68.59` ping 通但 22 超时（疑 IP 易主），
-  `ciscomac.local` 不解析。**v238 构建前必须重发现 Mac IP**。
+  `/root/*.adt`、`hfsplus.ko` 确认丢失；**xz1c 软链已重建**，
+  `/root/xnu9.adt` 已由 mkadt.py 重生成（12,868B）。
+- **Mac 已重发现**：新 IP `192.168.68.54`（Darwin/CiscoMac 实测，
+  host key 已换）；旧 `.59` 被别机占用，`ciscomac.local` 不解析，
+  一律用 IP。v238 构建可恢复。
 - 路径修订：Patch/AGENTS.md 全部 C:\→D:\ + ios-xperia-xz1c/
   AGENTS.md 指路牌已同步。
