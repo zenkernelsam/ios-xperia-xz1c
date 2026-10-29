@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.." || exit 1
 IMG="${1:?image name}"
 TAG="${2:-test}"
 TMP="${TEMP:-/c/Users/Cisco He/AppData/Local/Temp}"
-CAM="http://192.168.68.57:4747/cam/1/frame.jpg"
+CAM="http://192.168.68.60:4747/cam/1/frame.jpg"
 LOG="$TMP/$TAG-cam.log"
 export MSYS_NO_PATHCONV=1
 : > "$LOG"

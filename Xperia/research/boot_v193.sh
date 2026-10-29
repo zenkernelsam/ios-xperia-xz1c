@@ -7,7 +7,7 @@ set -u
 cd "$(dirname "$0")/.." || exit 1
 IMG="${1:-shim-4k-v198-nosec-gzdtb.img}"
 TMP="${TEMP:-/c/Users/Cisco He/AppData/Local/Temp}"
-CAM="http://192.168.68.57:4747/cam/1/frame.jpg"
+CAM="http://192.168.68.60:4747/cam/1/frame.jpg"
 TAG="${2:-v198}"
 export MSYS_NO_PATHCONV=1
 

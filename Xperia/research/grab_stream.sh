@@ -9,14 +9,14 @@ WOUT=$(cygpath -w "$OUT" 2>/dev/null || echo "$OUT")
 rm -f "$OUT"
 
 # 1. Trigger autofocus and give the lens ~2 s to settle.
-curl -s -m 5 "http://192.168.68.57:4747/cam/1/af" >/dev/null || true
+curl -s -m 5 "http://192.168.68.60:4747/cam/1/af" >/dev/null || true
 sleep 2
 
 # 2. Method B (preferred): MJPEG stream, extract the first complete JPEG.
 BIN="${OUT}.mjpeg"
 WBIN=$(cygpath -w "$BIN" 2>/dev/null || echo "$BIN")
 rm -f "$BIN"
-curl -s -m 6 -o "$WBIN" "http://192.168.68.57:4747/video?1280x720" || true
+curl -s -m 6 -o "$WBIN" "http://192.168.68.60:4747/video?1280x720" || true
 if [ -s "$BIN" ]; then
 	python - "$WBIN" "$WOUT" <<'PY'
 import sys
@@ -37,7 +37,7 @@ PY
 fi
 
 # 3. Fallback: single frame (server may be busy with a viewer).
-curl -s -m 6 -o "$WOUT" "http://192.168.68.57:4747/cam/1/frame.jpg" || true
+curl -s -m 6 -o "$WOUT" "http://192.168.68.60:4747/cam/1/frame.jpg" || true
 sz=$(stat -c %s "$OUT" 2>/dev/null || echo 0)
 if [ "$sz" -gt 1000 ]; then
 	echo "frame.jpg ok $sz"

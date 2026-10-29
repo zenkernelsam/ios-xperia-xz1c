@@ -28,6 +28,55 @@
 
 ---
 
+## >>> 2026-10-29 20:10 真机 v238 首轮（用户回家后）<<<
+
+- **摄像头新地址**：`http://192.168.68.60:4747/`（旧 .57 作废，已全仓替换）。
+  抓图规矩不变：先 `/cam/1/af` 等 2s，再 frame/stream。
+- **v238 已实机起跳**：patch 2/2，boot 成功，COM17 ~40s 枚举。
+  日志证明**内核活到用户态**（`backboardd`/`SpringBoard`/`exec fairplayd.H2`、
+  `SWEET AKS` 大量调用，`VERMEER PAD` 刷屏 3.5 万行）。
+- **屏幕**：verbose 阶段花屏（软件 fbcon/缩放路径），随后停在苹果 logo，
+  无可用文字——符合"无 GPU 时 UIKit 出不来"的预期，不是新故障。
+- **本轮日志缺口**：第一次抓 694KB 因脚本把 `$TEMP`（Git Bash=/tmp）
+  传给 PowerShell 变成不存在的 `D:\tmp\...` 而丢失——**早期 GPU 行
+  （SWEET GPU/CP consumed）正好在那一段**。第二次 493KB 从用户态开始，
+  只有 `SWEET FB: swap ... 1125x2436 RGBA`、`display on/off`，无 panic。
+- **已修**：`run_v238.sh` 用 `cygpath -w` 传 Windows 路径，COM17 一出现
+  立刻开读（sleep 1），只读 45s；下次从第一行含 backlog 抓全。
+- **下一步**：等内核自复位（挂根后 ~15min）回 fastboot，自动重跑 v238
+  抓全量早期日志；再按清单推进 v239/显示/SMP/触摸。
+
+---
+
+## >>> 2026-10-29 北极星资源（师兄差距审计，已入 METHOD §8）<<<
+
+**目标形态**：开机→XNU 早期→存活→panic 全链路都在一根 USB 电缆上，
+自动回 fastboot，DDR/PON/盘三路死后取证，相机只做月度物理抽检。
+
+**lilac 差距（只有一块真拼图）**
+- ① shim/loader：PON/DDR/fbcon 已有；**唯一缺活体串口** →
+  shim 内嵌纯轮询 DWC3 CDC gadget（TX-only 先赢；ABL 已把 USB 留在
+  DEVICE 模式，vermeer/picasso 寄存器序列现成，见
+  `research/` 与 HANDOVER-USB-CDC）。
+- ② XNU 早期：serial backlog 环已有，USB init 时倒出 ✅。
+- ③ 内核存活：`lilac_usbdbg=1` 实机 COM17 ✅。
+- ④ panic：文本不经 CDC → **drain 必须先于 restart**，panic 路径
+  预分配描述符、零磁盘 I/O（nabu 判读律）。
+- ⑤ 复位：WDT 90s→fastboot ✅（不碰 PSHOLD）。
+- ⑥ 死后取证：appslog 16MiB 双槽持久盘未上（nabu 配方：GPT CRC→
+  分区身份→FS→预分配链→双槽提交；panic 不写盘）。
+
+**实现顺序（已入档，不抢今晚实测）**
+1. panic drain 排序修正（一次构建可验）；
+2. shim CDC gadget（关键拼图）；
+3. appslog 双槽持久盘（并行）。
+
+**纪律重申**：复位源 PON 不可区分 WDT/PSCI；WDT 名义 bite≠实际
+（先标定）；"没在某通道看到"≠"没执行"；采集器先设备一步启动；
+挂死兜底只信平台武装的硬件狗。
+
+---
+
 ## >>> 2026-10-29 发布审计（今晚发弹清单，已逐个校验 sha/cmdline/结构）<<<
 
 | 用途 | 镜像 | sha256 前缀 | 关键 boot-arg |
@@ -508,7 +557,7 @@ PSHOLD、无人值守不进绿灯 E1F4、破坏性步骤先问用户。
   `ios-xperia-xz1c/research/`、boot 工件→`ios-xperia-xz1c/artifacts/`。
   **不要写非 0 SID**。
 - **摄像头（用户 2026-10-27 重申）**：**每次采集前先
-  `curl -m 5 http://192.168.68.57:4747/cam/1/af` 触发自动对焦，
+  `curl -m 5 http://192.168.68.60:4747/cam/1/af` 触发自动对焦，
   等 ~2s，再拉 MJPEG 流取一帧**。统一用
   `bash research/grab_stream.sh OUT`（脚本已内置 AF→2s→流→单帧兜底）；
   单帧 `/cam/1/frame.jpg` 只作兜底；`/override` 仅救活卡死的 DroidCam。
@@ -526,7 +575,7 @@ PSHOLD、无人值守不进绿灯 E1F4、破坏性步骤先问用户。
   - 每次启动**最多抓 1–2 张**（70s 一张即可）；`/override` 仅在卡死
     时救活；**永久停用 `research/grab_cam.py`**。
   - **对焦（2026-10-27 用户最终指令）**：**每次采集前都要**
-    `curl -m 5 http://192.168.68.57:4747/cam/1/af`，等 ~2s，再抓帧。
+    `curl -m 5 http://192.168.68.60:4747/cam/1/af`，等 ~2s，再抓帧。
     白天用户手动对焦时曾禁用 AF；现在无论昼夜、只要用户不在，
     一律自己先 AF，不做“白天不用对焦”的假设。
   - 兜底：人工截图（用户已多次用此法提供关键日志/panic）。
@@ -1089,7 +1138,7 @@ sweetswipecount=20 sweetgpu=13 sweetgpupause=60" \
    `fastboot reboot bootloader`，等 10s 重试；**绝不带未确认补丁发弹**；
 3) `./xperable.exe -I ../<img> -1 -c boot -1`，**每补丁只发一发**；
 4) 发后 `fastboot devices` 变空 = 已跳转；仍可见 = 镜像被拒（查 `ANDROID!` 头）；
-5) 相机：`curl -m 10 -o frame.jpg http://192.168.68.57:4747/cam/1/frame.jpg`，
+5) 相机：`curl -m 10 -o frame.jpg http://192.168.68.60:4747/cam/1/frame.jpg`，
    每 5–6s 一张（boot 后 ~30–90s 才有内核日志）；断流首选 `/override`，
    **禁用 `grab_cam.py`**；
 6) 无人值守回 fastboot：内核 probe 入口写 **0x88f=0x06**（v198c 起）+
@@ -1243,7 +1292,7 @@ sweetswipecount=20 sweetgpu=13 sweetgpupause=60" \
 
 ## >>> 2026-10-26 20:07 【相机采集协议：只抓单帧，停用 grab_cam.py】<<<
 
-- 用户恢复 DroidCam 后实测：`http://192.168.68.57:4747/cam/1/frame.jpg`
+- 用户恢复 DroidCam 后实测：`http://192.168.68.60:4747/cam/1/frame.jpg`
   单帧可用（`curl -m 15 -o now-cam2.jpg <URL>`）。
 - **`research/grab_cam.py` 永久停用**：它会打开视频流，导致 DroidCam
   反复退出/崩溃。
@@ -2069,7 +2118,7 @@ qup_msg 状态机，别重新踩坑。
   用来"点过" hello/Setup 界面；另有既有 `sweethidtest=<秒>`（周期按
   Home/Menu 键）。产物 `k0288-4k-v156.macho`。
 - **当前设备状态**：停在 fastboot（安全）；卷干净、可随时再发。
-- **阻塞项**：DroidCam（192.168.68.57:4747）`/cam/1/frame.jpg`
+- **阻塞项**：DroidCam（192.168.68.60:4747）`/cam/1/frame.jpg`
   僵死（af/ping 正常）——需要人把那台相机设备的 app 划掉重开；
   否则无法判读朝向实验。
 - **今晚新工具**：`sweetar` 已真正生效（v155，替换了整段 SWEET 块）；
@@ -4191,7 +4240,7 @@ v130 首发件与自动化（cron/watcher）均已就绪。
   `0x9f800000`）。每次打包必须
   `python3 tools/mkadt.py /root/xnuXX.adt` 重新生成（0xA0000000 /
   mem 0x5af00000）。已用 `/root/xnu12.adt`（stride 2160）。
-- **摄像头**：DroidCam `192.168.68.57:4747` 在 20:05 后**掉线**
+- **摄像头**：DroidCam `192.168.68.60:4747` 在 20:05 后**掉线**
   （ping 通但 HTTP 000）；当前主遥测 = PON + bindershell regmap。
 - **状态机**：v70 已自动回 fastboot → `fastboot reboot` → Android
   起来 → bindershell root 可读 regmap。每个循环约 2 分钟。
@@ -4483,12 +4532,12 @@ v130 首发件与自动化（cron/watcher）均已就绪。
 - **payload 全链路已验证无误**：`__start=_start=entry_va=0xfffffe0007497488`，JUMP PA `0xA0C97488` 字节级正确（E0/a0 门铃就在入口前 20 条指令内），loader probe1 还做 64-word 比对，跳错不可能。
 - 0120：`Lexc_dump` 改报**向量槽号**（x14>>7）到 `0x88e`——v13 实报 **slot0=EL1t sync**。0121 改报 **ESR.EC**——v15 实报 **0x21 = Instruction Abort（同级 EL）**：**实锤死在 `msr SCTLR_EL1`+`isb` 后的第一条取指，V=P 翻译表有罪**。0122 计划报 ESR.IFSC(bits[5:0]) 定位失败级别。
 - **WR 自测判决**（v14）：`0x88e` 写 0x5A 读回 0x5A = **真·scratch**；`0x890/0x8b0-0x8b3` 全死。**唯一可用数据通道 = `0x88e` 一个字节**；`0x88f` 只用于路由（0x04/0x06）。
-- **DroidCam 对焦优化**：抓图前先 `curl http://192.168.68.57:4747/cam/1/af` 触发自动对焦，等 ~2s 再 `curl .../cam/1/frame.jpg`——字更清。
+- **DroidCam 对焦优化**：抓图前先 `curl http://192.168.68.60:4747/cam/1/af` 触发自动对焦，等 ~2s 再 `curl .../cam/1/frame.jpg`——字更清。
 - **构建提速**（用户要求）：① 标记/机器码改动 → **直接二进制 patch Mach-O**（秒级，本页有实例：0120 就是 k0119 字节替换出的）② 源码改动 → Mac `INCREMENTAL=1 ./build.sh`（已加开关，~4min，跳过 deps/patches/headers/libs，只走 `build_xnu` 的 make install）。③ 全量 `./build.sh` 只在结构变更时用。
 - **增量构建命令**：`ssh ciscohe@192.168.68.54 'cd ~/Desktop/ios-xperia-xz1c/dxb && rm -f build/xnu.obj/kernel.development.sweet && env PATH=... MACOS_VERSION=13.5 KERNEL_CONFIG=DEVELOPMENT ARCH_CONFIG=ARM64 MACHINE_CONFIG=SWEET INCREMENTAL=1 ./build.sh'`（删的是检查哨兵 `xnu.obj/kernel.development.sweet`，真产物在 `xnu.obj/DEVELOPMENT_ARM64_SWEET/`）。
 - **PON 门铃协议确认无误**（对比 spmi.c）：`MOV64 x12,0x8420000`（apid4 写通道）→ `[x12,#0x10]`=WDATA0 数据 → `[x12]`=CH_CMD=`(reg&0xff)<<4`（OP_WRITE=0）。`spmi_write_apid(4,addr,val)` 同构。注意 msm8998 有 `enable-ahb-bus-workaround`：写前应先读 `ARB_CNFG+0x6000`，否则事务可能坏——`spmi_write_apid` 没做，目前仍能落。
 - 死寄存器（写了读不出，勿再用作标记）：`0x889`-`0x88d`。可用：门铃 `0x88e`、路由 `0x88f`。
-- 自动化链路全绿：`adb reboot bootloader`→xperable 双 patch→`xperable -I img -1 -c boot -1`→等 ~10s→`curl http://192.168.68.57:4747/cam/1/frame.jpg` 读屏→内核死→WDT→Android 自动回。**全程零人工**。截图统一存 `C:\Users\Cisco He\AppData\Local\Temp\cam-*.jpg`。
+- 自动化链路全绿：`adb reboot bootloader`→xperable 双 patch→`xperable -I img -1 -c boot -1`→等 ~10s→`curl http://192.168.68.60:4747/cam/1/frame.jpg` 读屏→内核死→WDT→Android 自动回。**全程零人工**。截图统一存 `C:\Users\Cisco He\AppData\Local\Temp\cam-*.jpg`。
 
 ---
 
@@ -4595,7 +4644,7 @@ v130 首发件与自动化（cron/watcher）均已就绪。
   0114 抓到 `0x88e=0xEE`（异常向量首次捕获），但自建向量 dump 溢出
   `.align 7` 槽位踩烂了表 → **0115 已重写为 16 槽×8B 紧凑表 +
   0116 把异常 dump 挪进 IMEM `0x146bf680`（DRAM cell 不跨复位）**，
-  v8 弹待射。**DroidCam `192.168.68.57:4747` 直读屏幕 = 全自动收割闭环。**
+  v8 弹待射。**DroidCam `192.168.68.60:4747` 直读屏幕 = 全自动收割闭环。**
 - **关键案情（勿再走弯路）**：之前"表空"证据全部作废——0x889-0x88d 是
   **死寄存器**（写了读不出，只有 0x88e/0x88f 可写）；0x88c/0x88d 的
   L2/KVA dump 槽位选错（读的是本来就不映射的项）。memSize 布局 shim
@@ -4734,7 +4783,7 @@ fastboot getvar unlocked                    # → unlocked:yes
 
 ### 收割通道（不依赖 root）
 
-- **DroidCam 屏幕直读（全自动，2026-10-24 新增）**：`http://192.168.68.57:4747/cam/1/frame.jpg`
+- **DroidCam 屏幕直读（全自动，2026-10-24 新增）**：`http://192.168.68.60:4747/cam/1/frame.jpg`
   —— `curl -o /tmp/cam.jpg <URL>` 下载截图直接读屏，无需用户拍照。
   **只抓单帧；不要用 `research/grab_cam.py`（会开流导致 DroidCam 崩溃）。
   `/override` 仅当画面卡死/掉线时打一次用于恢复，不作常规前置。**
