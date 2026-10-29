@@ -200,6 +200,14 @@
 - 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
   `ca6ff550`。日志已归档 `research/logs/`。
 
+### 04:20 ATOS+halt 仍不完成
+- v319（kernel `51d4ee93`）：`MMU halt 0x178->0x17c idle=1`，
+  但 ATOS `0xfc000000/0xfc020000` 仍 `PAR=0 ATSR=0x1`（ACTIVE 不落）→
+  即使 walker halt，CB0 翻译也不返回结果；CP 仍 `consumed=0`、`ME=0x404`。
+- 同屏出现 `kernel_alloc(...,65536,0x1000) failed with 3 @vm_kern.c:170`
+  （64KB 内核分配失败）——需排查我们的 gpu_alloc/页表分配是否偶发失败。
+- 下一步假设：CP 取指走**安全 SID/CB2**（TZ 持有表）；可试在 micro-MMU
+  halt 下给 CB2 配同表并 ATOS 验证（风险中，需人在场）。
 ### 03:45 CP 结果实锤（屏幕实时可读）
 - v315（kernel `8b918fb3`，移除 128KB 微码窗）拍屏读到完整结果：
   `CP ucode pfp/me = 0xffffffff...`（CP 内部微码 RAM 全 1，未载入）、
