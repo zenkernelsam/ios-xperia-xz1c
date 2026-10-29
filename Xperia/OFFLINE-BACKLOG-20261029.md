@@ -107,6 +107,9 @@
     `PHASE_BITS 0x3F`；preload 默认 H=4/V=3。
   - 参考：`mdss_mdp_pp.c: mdss_mdp_qseed3_setup`、`mdss_mdp_pipe.c:
     mdss_mdp_pipe_calc_qseed3_cfg`、`mdss_mdp_hwio.h`。
+  - **宿主单测（2026-10-29）**：`research/test_qseed3.c` 六项检查全过
+    （px=0x320000、py=0x3CE666、pre=0x03040304、opmode=0xC0014401、
+    src=0x09840465、dst=0x050002D0，RC=0）；v244 参数与原厂公式一致。
   - 待办：补 FILTER_BILINEAR/init_phase 精确值，再实现 `sweetfb_direct=2`
     （1125×2436→720×1280）。
 
