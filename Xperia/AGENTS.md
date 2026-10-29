@@ -200,6 +200,15 @@
 - 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
   `ca6ff550`。日志已归档 `research/logs/`。
 
+### 04:25 phys 模式停住 + 64KB 分配失败复现
+- v320（`sweetgpuphys=1`，kernel `51d4ee93`）：屏幕依次显示
+  `SMMU bypass scr=0x200626/0x200626 smr0=0`（USFCFG 写未生效）→
+  `PHYS rb=0xa17c3000 …`，之后不再前进（CP cfg 未打印）。
+- 同一画面再次出现 `kernel_alloc(…,65536,0x1000) failed with 3
+  @vm_kern.c:170`——疑似 `SWEET_FB_SWAP_REC_SIZE`/IOMallocData 失败，
+  需单独排查（若真是 swap 记录，可能影响 backboardd 呈现）。
+- 决定：phys/bypass 路线停止（不安全且不前进）；后续只做 GVA。
+  下一条 CP 假设：安全 SID/CB2（需有人在场再试）。
 ### 04:20 ATOS+halt 仍不完成
 - v319（kernel `51d4ee93`）：`MMU halt 0x178->0x17c idle=1`，
   但 ATOS `0xfc000000/0xfc020000` 仍 `PAR=0 ATSR=0x1`（ACTIVE 不落）→
