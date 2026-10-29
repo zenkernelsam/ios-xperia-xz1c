@@ -200,6 +200,15 @@
 - 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
   `ca6ff550`。日志已归档 `research/logs/`。
 
+### 08:45 次日晨间：hyp_assign 导致充电界面（禁路）
+- 修正后的 SCM7（extra_arg_buf）v326 实机后手机进入**绿灯充电界面**
+  （用户手动恢复 fastboot）。hyp_assign 路线与 bypass/RBBM 同列：
+  **无人值守禁用**。
+- 用户外出期间策略（再次生效）：只发 GVA + `sweetgpustop`（已验证
+  WDT 回 fastboot）；每轮后必须确认 `fastboot devices` 有设备。
+- v327（离线已编）：safe phys2——只加 1GiB identity 映射并把
+  ring/微码基址改成物理地址，**不写 SMR/S2CR/USFCFG**，用 CP 是否
+  消费环来验证“CP 取指是否走 AHB 物理”。
 ### 05:00 hyp_assign 首试卡 TZ（ABI 用错）
 - v324（kernel `b8ffe8f7`，`sweetgpuassign=1`）：未见 `hyp_assign`
   打印，内核卡在 SCM 调用，WDT 回 fastboot（安全）。
