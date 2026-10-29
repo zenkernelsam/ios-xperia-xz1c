@@ -402,6 +402,26 @@ shim 期武装 WDT 本身就是「Mu 侧」等价物——躺之前先把这四�
 红线不变：不写 UFS、不碰 ufsice@0x1db0000、不格式化 SD、不写
 PSHOLD、无人值守不进绿灯 E1F4、破坏性步骤先问用户。
 
+### ⑦b 追加（2026-10-29 晚）：🔥🔥 sagit 已跑 iPadOS 18.7.10 + A540 GPU 原生作业成功
+- **隔壁 Mi 6（同 MSM8998+A540）换血重开 ios_sagit**：XNU 11417
+  （Darwin 24.6）Linux 源构建、EDK2 启动链、**round71 已完成 22 笔
+  原生合成 GPU 作业**——我们卡死的 CP 取指问题他们有活答案。
+- **CP 配方已提炼移交**：`research/GPU-CP-FETCH-RECIPE-20261029.md`
+  ——五差：PAS-13 三步握手（Acquire→Resume→Validate=Warm）、
+  **ring 内 CP_SET_SECURE_MODE 自清 trust**（trust=1 可解，
+  寄存器永不写）、13 项启动门禁（VBIF 15位全 halt/ContextSwitch/
+  ErrorIRQs 是我们没查的）、**不重排 RB_CNTL**（保 PFP 预取态）、
+  释放顺序 VBIF→ME。
+- **DVFS 全套真机验证**：QcomOSM 双簇 22/30 档、300MHz–2.36GHz、
+  4+8 核——"CPU 调度"问题的完整答案。
+- **kernelcache_patcher**：iPad7c（A10/arm64）228 kext 虚表 ABI
+  比对——跑原版 Apple kext 的工具链。
+- DPU 零拷贝扫描已通（同 nativemobiledisplay 思路，MSM8998 实证）。
+- **lilac 天花板彻底改写**：同 SoC 已到 iPadOS 18.7.10，不再只是
+  iOS16/17；目标体系应重估。
+- 另：cheeseburger 官方设备页确认 **iPadOS 界面已上 MSM8998 真机**
+  （UP1 用户确认）；ios-sweet（dipa-studio）公开，SM7150 已到桌面。
+
 ### ⑦ 追加（2026-10-29 晚）：群友"显示控制器"方法论核实 = 成立且有成品
 - 群友四条（不拷 fb/硬件缩放/最低分辨率/先锁 1fps 再搞调度）**全部
   成立**，且上游已有实机成品：
