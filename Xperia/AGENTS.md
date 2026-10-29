@@ -200,6 +200,14 @@
 - 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
   `ca6ff550`。日志已归档 `research/logs/`。
 
+### 03:00 USB 重启 v2 致挂
+- `u.failed=true` + delay + memset + 重 start：实机无 `restarting USB`
+  输出、COM17 消失、WDT 回 fastboot → 重入仍不安全（旧线程/状态）。
+- 决定：**暂停 USB 重启路线**，不再无人值守尝试。
+- 剩余遥测候选（按可行性）：① PMIC SDAM/RTC scratch（跨复位、
+  可能不被 XBL 清洗，需查 PM8998 寄存器）；② 行为式二进制信号
+  （consumed 则继续进用户态=苹果 logo，否则 stop=黑屏）。
+- 手机当前 fastboot；后续测试仍守红线。
 ### 02:45 v301 USB 重启未生效
 - 内核 `cfecf83c`：`vermeer_usb_debug_start()` 改为可重入（文件级
   attempted），探针末尾 `sweetusbrestart=1` 时调用重启 + 2s 延时。
