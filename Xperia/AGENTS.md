@@ -97,6 +97,10 @@
   1125×2436→720×1280 的 QSEED3 缩放与 cmd-mode kick）。
 
 ### 2026-10-29 深夜追加（离线）
+- **SMP 进展**：ADT 8 核顺序 Silver 0x0-0x3（boot=cpu0）+ Gold 0x100-0x103；
+  GICR_BASE=0x17b00000；Mac shim 已加 `gic_prepare_smp()`（全部 secondary
+  的 WAKER/IGROUPR/优先级/vtimer+ptimer+SGI1）。**构建阻塞**：WSL 交叉
+  gcc 丢失、Mac 不装；恢复后 `shim/build.sh` + `cpus=8`（cpumask 含 bit0）。
 - **离线任务总表**：`OFFLINE-BACKLOG-20261029.md`（compact 后照此续做：显示/DPU、SMP、触摸 HID、xzp-ios、WDT/QR、GPU）。
 - v240 已构建：`research/shim-4k-v240-gva-dispdiag-boot-gzdtb.img`（sha `da397632aa644416`，GPU 同 v238 + VIG0/CTL0 dump）。
 - QSEED 相位公式已取：`phase=(2^21*src)/dst`；1125→720=`0x320000`，2436→1280=`3991142`。

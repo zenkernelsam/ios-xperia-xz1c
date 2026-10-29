@@ -11,7 +11,7 @@
 - **已备镜像**：
   - v240 diag：`research/shim-4k-v240-gva-dispdiag-boot-gzdtb.img`（sha
     `da397632aa644416`）→ 启动打印 VIG0/CTL0 寄存器。
-  - v241 selftest：`research/shim-4k-v241-disp-selftest-boot-gzdtb.img`（sha `78ff8a22b9865266`）
+  - v241 selftest：`research/shim-4k-v241-disp-selftest-boot-gzdtb.img`
     （构建中；`sweetfb_selftest=1`）→ 0x96000000 画 720×1280 BGRA 彩条，
     写 SRC_FORMAT=0x236FF/UNPACK=0x03020001/SRC_SIZE/OUT_SIZE，
     flush 0x20001 + `CTL_START(0x1C)=1`。
