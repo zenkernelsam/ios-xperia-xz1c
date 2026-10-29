@@ -118,6 +118,13 @@
   （OUT_BLK 1<<10、IN_BLK 1<<12、UNPACK 1<<14、PACK 1<<15）、
   `CLK_CTL=0x400`（hs=3，fs=((src/clk)/2)-3；355k@50MHz=0x343，
   @19.2MHz=0x318）、`QUP_CONFIG=I2C_MINI_CORE|N_VAL_V2(7)`。
+  - **2026-10-29 二次核实（关键修正）**：TLMM 实际 **EAST tile =
+    0x03400000+0x900000 = 0x03D00000**，GPIO_CFG 步长 0x1000；GPIO87/88
+    的 I2C5 功能索引=**3**（PINGROUP 顺序），IRQ125=gpio。GCC：AHB 是
+    VOTED，使能 `0x52004 |= BIT(17)`；QUP5 apps `0x21008 |= BIT(0)`，
+    halt 看 BIT(31)。I2C 分频用 i2c-qup 编码 `hs=3,
+    fs=((src/clk)/2)-3`；保守取 fs=0xF7（50MHz→~100k，19.2MHz→~38k）。
+    骨架已按以上修正并同步 Mac。
   - 下一步：实现 shim 侧 `touch_probe()`（qup_init → page0 0x13 →
     PDT 扫描 → F$01 唤醒 → F$11 读指），或直接接进 XNU 并调用
     `sweet_hid_touch()`；先做只读探测，不改分区。
