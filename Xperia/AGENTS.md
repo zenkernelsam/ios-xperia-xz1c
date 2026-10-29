@@ -116,6 +116,35 @@
      `CM3_SYSRESET=0` 后轮询 ready），不是我们用的 host IRAM 直写。
 - v256 据此改：先做 GPMU CM3 冷复位 + 清中断（mask/clear），
   ring 顺序改回 ME_INIT 在前、0x66 在后，再 release/kick。
+### 21:11 v256 结果
+- `GPMU cold cm3=0x1 ready=0 err=0 irqm=0`：冷复位成功；
+  `CP cfg rb=0xa17bf000 ... me=0x303`，release 后仍 `ME=0x404`、
+  `consumed=0`、`ahb_err=0x13d0`。ME 依旧停在 0x404。
+- 剩余差异（v257）：sagit `RB_CNTL=12|(2<<8)|(1<<27)`（含 bit27
+  “no RPTR shadow”，我们缺 bit27）；且 `reset()` 里做过
+  **RBBM_SW_RESET_CMD=1→0**（我们在 v224 曾因它重启 SoC，故 gated
+  在 `sweetgpurb=1`，默认关）。门禁加打印 CP_ADDR_MODE_CNTL/CP_PROTECT_CNTL。
+### 21:18 v257（RBBM 复位）/ 21:21 v258（bit27）结果
+- v257 带 `sweetgpurb=1`：日志停在 GVA 行，**RBBM_SW_RESET 再次整机
+  复位**（v224 结论复现）；手机自动回 fastboot，无需人工。
+- v258 同内核去掉 `sweetgpurb`：`CP gates amb=0x1 prot=0x7`（门禁全过）、
+  `cntl=0x800020b`（bit27 已生效）、GPMU cold 成功，仍 `consumed=0`、
+  `ME=0x404`。
+- **v259**：怀疑 RBBM 复位炸机是因为没先 halt micro-MMU（KGSL 在 GPU
+  复位前必 halt）。改：SMMU impl-def `0x6000` 置 HALT_REQ(bit2)、
+  轮询 IDLE(bit3) → RBBM_SW_RESET → resume；并打印 PM4/PFP 微码头
+  两 dword，验证 blob 拷贝正确。风险仍为整机复位，手机可自回 fastboot。
+
+### sagit 常量备查（AdrenoSubmit/Startup）
+- `RingDwords=8192`（32KB）；`RingControl=12|(2<<8)|(1<<27)`；
+  16KB 环对应 `11|(2<<8)|(1<<27)`。
+- 包：ME_INIT=0x48(载荷 {0x2f,3,0x20000000,0,0,0,0,0})、MEM_WRITE=0x3D、
+  WAIT_MEM_WRITES=0x12、WAIT=0x26、SET_SECURE_MODE=0x66、NOP=0x10、
+  CACHE_FLUSH_TS=0x46、SET_PROTECTED_MODE=0x5F、IB=0x3F。
+- `CompletionIRQ=1<<20`；`ErrorIRQs=0x7e|(1<<9)|(1<<23)|(1<<24)|(1<<25)|(1<<28)`。
+- GPMU 冷启动：`CM3_SYSRESET=1`、Ready/Error 清零 → CP ring 写
+  `0x9800+5=0xBABEFACE` 与 AGC 消息 → `CM3_SYSRESET=0` → 轮询
+  `GENERAL_0==0xBABEFACE`；host IRAM 直写不是原厂路径。
 
 ---
 
