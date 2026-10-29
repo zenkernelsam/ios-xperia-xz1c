@@ -200,6 +200,18 @@
 - 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
   `ca6ff550`。日志已归档 `research/logs/`。
 
+### 00:40 深夜进展（v267–v281）
+- CDC 串口在 GPU 上电/zap 附近会静默断流（每轮只到 ~11.8KB），
+  不是内核挂；屏幕也不可靠（AppleCLCD 未初始化时仍按 boot RGB888/2160 扫描）。
+- 因此新增**屏幕信标**：`sweet_gpu_step()` 每次在 framebuffer 画一格，
+  探针结束再画 8-bit 结果与最后 step 码；相机即可直接判读，
+  完全绕开 USB。v281 把两行移到屏幕中央 y≈560/640 便于拍。
+- 另有 `sweetgpustop=1`（探针后 wfe，WDT ~3 分钟回 fastboot）、
+  `sweetgpmu2=0`（跳过第二次 GPMU host boot——它之后的 AGC 写会卡）。
+- 当前判据：若屏幕 8-bit 行出现，说明探针完整跑完；bits:
+  b0 consumed、b1 trustoff、b2 ME==0x404、b3 scratch==c0ffee01、
+  b4 PT 在 GPU 内存。下一轮按这组 bit 决定修 CP 方向。
+- 红线仍守：不跑 bypass/RBBM；手机最终回 fastboot。
 ### 23:41 用户睡眠期间的硬约束（临时）
 - 只允许 level ≤10 的 GVA 测试；**禁止** sweetgpuphys / bypass /
   sweetgpurb（都会导致整机挂起或充电界面，无人复位会 block 一晚）。
