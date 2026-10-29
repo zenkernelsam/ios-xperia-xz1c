@@ -200,6 +200,13 @@
 - 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
   `ca6ff550`。日志已归档 `research/logs/`。
 
+### 03:05 行为式探针可用（负例）
+- 内核 `21705948` 加 `sweetgpupass=1`：探针结束若 `g_cp_result&1`
+  （CP consumed）则不 stop、继续进用户态（屏幕出苹果 logo）。
+- v305 实机：无 logo、屏幕保持旧帧 → 判定 `consumed=0`（stop 生效）。
+  该探针可作为后续 CP 修复的二元成功判据（logo=成功），不依赖串口。
+- 注意：屏幕旧帧问题仍在，但“苹果 logo”是全新大字/整屏图像，
+  可与旧帧区分。
 ### 03:00 USB 重启 v2 致挂
 - `u.failed=true` + delay + memset + 重 start：实机无 `restarting USB`
   输出、COM17 消失、WDT 回 fastboot → 重入仍不安全（旧线程/状态）。
