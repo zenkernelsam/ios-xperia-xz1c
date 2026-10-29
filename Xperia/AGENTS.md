@@ -200,6 +200,12 @@
 - 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
   `ca6ff550`。日志已归档 `research/logs/`。
 
+### 03:10 secure-mode 先发仍不消费
+- v307（kernel `e4d832e6`，ring 头 0x66+wait，再 ME_INIT）实机无
+  苹果 logo → `consumed=0`；该顺序不是破局点。
+- 屏幕仍为旧帧；下一步最简判据：探针开始**整屏涂纯色**（例如深蓝），
+  相机看到颜色即证明“内核直写能上屏”，随后把结果画成超大色块。
+- 之后继续 CP 方向：secure SID/CB2、ME 微码启动、GPMU/CP 顺序。
 ### 03:05 行为式探针可用（负例）
 - 内核 `21705948` 加 `sweetgpupass=1`：探针结束若 `g_cp_result&1`
   （CP consumed）则不 stop、继续进用户态（屏幕出苹果 logo）。
