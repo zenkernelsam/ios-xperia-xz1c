@@ -5,6 +5,29 @@
 
 ---
 
+## >>> 2026-10-29 90% COMPACT 复活指引（先读这一段）<<<
+
+- **手机**：在充电界面；需用户长按电源回 fastboot。goal 已 blocked，
+  用户 `/goal resume` 后继续。
+- **只工作 D 盘**：`D:\Desktop\Git\Patch\Xperia`、`D:\Desktop\Git\ios-xperia-xz1c`；
+  Mac `ciscohe@192.168.68.54`（`~/Desktop/ios-xperia-xz1c`）；
+  **永不碰 `C:\Users\Cisco He\Desktop`**。
+- **发弹**：看下一节「发布审计」表 + 「今晚实测清单」；
+  一键 `bash research/run_v238.sh <img> <tag>`。
+- **离线已完成**：GPU v238/v239；显示 v240/v241/v244（QSEED3 数学
+  单测过）；SMP v242/v243（新 shim + GICR 预铺）；触摸 v247/v248/v249
+  （内核 RMI4 驱动 + F$11 单测）；发布审计全绿。
+- **关键事实**：CP 首选假设=全局 aperture `0xFC000000`（v238）；
+  kgsl_iommu 复核：用户 CB 非安全、msm8998 跳过 SCM aperture；
+  触摸 DT：19.2MHz→355k、无 reset/VDD、勿触发固件刷写；
+  VIG0=`0x0C905000`、QSEED3=VIG0+`0xA00`。
+- **下一步**：按真机日志推进；离线可做 IRQ 触摸 / secure SMMU /
+  xzp-ios APFS。
+- **记忆位置**：本文件顶部（发布审计/清单/方向一、二/显示直扫/
+  COMPACT 备份）+ `OFFLINE-BACKLOG-20261029.md` + Mac `NOTES.md`。
+
+---
+
 ## >>> 2026-10-29 发布审计（今晚发弹清单，已逐个校验 sha/cmdline/结构）<<<
 
 | 用途 | 镜像 | sha256 前缀 | 关键 boot-arg |
