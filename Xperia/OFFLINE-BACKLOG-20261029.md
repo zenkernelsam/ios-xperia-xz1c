@@ -146,6 +146,10 @@
   15s 模拟 Home），验证 SweetHID 发布链路；
   `research/shim-4k-v248-hidtest-boot-gzdtb.img`。
 
+- **v249（已构建，sha `04c96385`）**：RMI4 355kHz 精确分频
+  （0x318；DT 19.2MHz src），诊断版；
+  `research/shim-4k-v249-rmi4-355k-boot-gzdtb.img`。
+
 ## G. 镜像/提交索引
 - `research/shim-4k-v238-gva-boot-gzdtb.img`（676b7127…）
 - `research/shim-4k-v239-gva-secvid-boot-gzdtb.img`（7be14eaf…）
