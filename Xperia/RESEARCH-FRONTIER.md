@@ -1060,3 +1060,66 @@ iOS18 dyld 在 shared region magic 不符时自动无缓存从盘加载。
 （GPU/存储 SMMU 4K 页）、`ArmVirtPlatform`、`RamBlock`（RAM Data 卷
 +稀疏种子）、`SoftwareAES`、`VirtioMmioConsole`——
 org 47 仓自此**全部入库**（本地 68 仓）。
+
+## §31 Y700 Gen4 的正主 Linux 内核：h0cheung/tb322fc-linux-kernel（2026-10-29）
+
+### 定位结论
+- `mydanyi/armadaos-freedom`（128★，1157 commits）才是 Y700 Gen4/Gen5
+  的真身项目——ArmadaOS fork + **kShimC 多系统启动**（中文菜单已实机验证），
+  不是 hashtagbasit 那个从没真机启动过的 SteamOS 分支。
+- 其板级 DTS 原样取自 **`h0cheung/tb322fc-linux-kernel`**（v7.2.8-elden
+  分支，GEEKiDoS/linux fork，作者 Pengyu Luo）——**这就是 lilac 项目里
+  sony-kernel-4.4 的 Y700 等价物：权威硬件常量源**。
+- 已稀疏检出入库 `research/tb322fc-linux-kernel`：
+  `sm8750-lenovo-elden.dts`（2471行手写）+ `sm8750.dtsi`（8051行 SoC 全集）。
+
+### 挖到的硬件情报（实机验证过的）
+- **设备树身份**：`lenovo,elden` + `qcom,sm8750`——与 UniXNU elden 仓
+  代号完全对上。
+- **触摸**：**Novatek NT36536 on SPI4**（QUP SPI，10MHz，固件
+  `novatek_ts_csot_3k_fw.bin`）——**不是 Pagani 的 Synaptics S3910**！
+  坐标 19041×30401（即 1904×3040 屏 ×10）。UniXNU 的
+  `ShengNovatekTouch` kit 正好是 Novatek 系驱动——**Y700 触摸直接对口**。
+- **显示**：**dual-DSI bonded**（dsi0 master + dsi1 共 dsi0_phy PLL），
+  mdss iommus SID `0x800/ctx2`（接口 SID 0x1003-0x1005 系列），
+  splash_mem `0xfc800000`。
+- **PMIC 家族**：pm8550 + pm8550ve + pmih0108 + pmk8550（SM8750 全套）。
+- **热区**：CPU 12 区 + GPU 8 区，junction 105℃/滞回5℃（库存阈值）。
+- **USB**：双 Type-C 口共一个控制器切换（eusb_repeater @I2C 0x4f +
+  eusb_mux），usb-role-switch。
+
+### 🔑 Qualcomm 地址复用定律（本次最大发现）
+SM8750 的基址与 SM7325/SM7250 **逐字节相同**：
+| 块 | SM8750(elden) | SM7325(nativemobiledisplay) | SM7250(picasso) |
+|---|---|---|---|
+| DWC3 | 0x0a600000 | — | 0x0a600000 |
+| MDSS/DPU | 0x0ae00000 | 0x0ae00000 | — |
+| apps_smmu | 0x15000000 | 0x15000000 | 0x15000000 |
+| GCC | 0x00100000 | — | 0x00100000 |
+| SPMI | 0x0c400000 | — | — |
+| TLMM | 0x0f100000 | — | — |
+| UFS hc | 0x07760000 | — | — |
+
+→ **NativeDpuScanout 的寄存器框架对 Y700 大概率近乎直译**
+（DPU 基址相同，只需换 SDE 代际 offset 表）；picasso CDC 的 DWC3 代码
+在 SM8750 上基址都不用改。
+
+### armadaos-freedom 的可移植方法（kShimC 哲学 = 我们的 SWEET shim 镜像）
+- **kShimC**：4MiB runtime 打进 Android boot image 提供多系统菜单——
+  概念上与我们的 shim 完全相同（不刷分区、菜单选目标系统、可回 Android）。
+- **SMMU boot-handoff 知识**：`qcom,preserve-boot-mappings` +
+  `0146-iommu-arm-smmu-elden-boot-handoff.patch`——**保留 bootloader
+  SMMU 映射的交接手法**，正是我们 GOP/显示直扫要用的同款思路。
+- **DT 修补哲学**：ramoops `0xc2000000`/splash `0xfc800000` 保留地址
+  但 status=disabled（未验证先停用）；memory 由 kShim handoff 重建；
+  mdss 去 iommus——**谨慎值标定的示范**。
+- 实机已验证：kShimC 中文菜单、Android/Linux 双启动、触摸（坐标修正后）、
+  Steam 会话重开显示、G9 手柄。长期稳定性在验中。
+- 五代（baldur/SM8850）共用内核但 DT/载荷独立——boot 镜像不可互刷
+  （我们 elden 专属配置同理）。
+
+### 对周末计划的影响
+Y700 的"硬件宪法"已就位：`tb322fc-linux-kernel` DTS 当寄存器真源 +
+`armadaos-freedom` 当 boot-handoff/方法论参照 + `UNIXNU_elden` 当 fork
+基底 + `Pagani_SM8750` 当 SoC 配方——**四件套齐，比 lilac 当年的起点
+高了一个数量级**。
