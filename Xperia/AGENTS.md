@@ -77,6 +77,46 @@
   “页表是否真的生效”，再决定走 CP 侧（ME_INIT/secure）还是 SMMU 侧
   （hyp_secure_alloc / 页表内存归属）。
 
+### 20:37 v252 ATOS（时序有 bug）+ 关键认知
+- v252 首版 ATOS 没等 ACTIVE 置位就读 PAR，`PAR=0 OK` 不可信；
+  已改为 delay(10)+轮询并打印 ATSR，v253 重测。
+- **读 sagit `QcomGPUMapper` / `RetainedPageTables.h` 后的关键认知**：
+  他们**不新建页表**，只校验固件保留的 SMMU 页表契约
+  （ttbr/streams/range）——这解释了我们的自建页表可能不被
+  TZ/hypervisor 接受（写进去读得回，翻译不生效）。
+- v253 同时加入 `sweetgpuphys=1` 逃逸路径：S2CR0=bypass(0x200ff)
+  + RB/RPTR/微码全部用物理地址（`ring_pa`/`scratch_pa`/`pm4_base`），
+  彻底绕开 SMMU。若 ATOS 失败，下一发直接 phys。
+
+### 20:50 v253/v254 结果：S2CR bypass 被 TZ 丢弃
+- v253：ATOS 仍 `PAR=0 ATSR=0x1 OK`——ACTIVE 一直不清（原厂 ATOS
+  前要先 micro-MMU halt，0x6000 的 HALT_REQ/IDLE，我们没做），
+  自建页表**仍未证真**。
+- v254（`sweetgpuphys=1`）：`PHYS rb=0xa17bf000 ...` 但
+  **`s2cr=0`**——写 `0x200ff`（bypass）被硬件丢弃，CP 仍在
+  translate 模式；物理地址无映射 → `consumed=0`、AHB 错 0x13d0。
+- 结论：**TZ 允许 S2CR0 写 0（translate），不允许写回 bypass**。
+  因此 phys 路径改为「translate + 1GiB 恒等映射」：新增
+  `smmu_l2p[512]` 2MiB 块表（0x80000000–0xBFFFFFFF → 同址），
+  `smmu_l1[2]` 挂上，ring/scratch/PM4/PFP 继续用物理地址。
+  v255 已构建；同时打印 CBFRSYNRA0（GR1+0x400）定位故障 SID。
+
+### 21:02 v255 结果与 sagit 冷启动对照
+- v255（phys + 1GiB 恒等映射）：`CP cfg rb=0xa17bf000 ... ib=0xa3378000`
+  仍 `consumed=0`；`SMMU fault SID=0 GFSR=0 CBFRSYNRA0=0`、
+  `CP_INT=0 HW_FAULT=0`——**SMMU 没有任何故障记录，CP 根本没开始取指**。
+- `ME_CNTL` 写 0 后读回 `0x404`（sagit 期望 0）——CP 停在未初始化状态。
+- **sagit 冷启动路径（AdrenoStartup.h reset/start）关键差异**：
+  1) `reset()`：ME halt(0x303)+VBIF 15 后 `GPMU_CM3_SYSRESET=1`、
+     清 GPMUReady/GPMUError，再校验 CM3==1、ready==0、err==0；
+  2) `start()`：写 MEBase/PFPBase/RBBase/ContextSwitch/RB_CNTL，
+     **先 release（VBIF=0 → ME=0）再在 ring 里 put CP_ME_INIT(0x48)**
+     并 kick；ME_INIT 载荷 `{0x2f,3,0x20000000,0,0,0,0,0}`；
+  3) GPMU 固件走 **CP ring + AGC 协议**（0x9800 数据区写 0xBABEFACE、
+     `CM3_SYSRESET=0` 后轮询 ready），不是我们用的 host IRAM 直写。
+- v256 据此改：先做 GPMU CM3 冷复位 + 清中断（mask/clear），
+  ring 顺序改回 ME_INIT 在前、0x66 在后，再 release/kick。
+
 ---
 
 ## >>> 2026-10-29 深夜 sagit 破局情报（CP 取指五星配方）<<<
