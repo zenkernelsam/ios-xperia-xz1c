@@ -104,7 +104,10 @@
   （Image.gz-dtb 488141B）；`mkbootimg` 缺失，改用
   `research/repack_kernel_boot.py` 组装。**镜像已出**：
   `research/shim-4k-v242-smp8-boot-gzdtb.img`（sha `e0a0b3d08ab74c7b`，
-  `cpus=8` + GPU v238 参数）。风险：SMP 首次启动可能挂，WDT 兜底。
+  `cpus=8` + GPU v238 参数）与稳妥档
+  `research/shim-4k-v243-smp4-boot-gzdtb.img`（sha `9d45ceacb1f0ff78`，
+  `cpus=4`=Silver 0-3，先验证 redistributor 预铺）。风险：首次 SMP
+  可能挂，WDT 兜底。shim 二进制已确认含 `smp secondaries prepared`。
 - **离线任务总表**：`OFFLINE-BACKLOG-20261029.md`（compact 后照此续做：显示/DPU、SMP、触摸 HID、xzp-ios、WDT/QR、GPU）。
 - v240 已构建：`research/shim-4k-v240-gva-dispdiag-boot-gzdtb.img`（sha `da397632aa644416`，GPU 同 v238 + VIG0/CTL0 dump）。
 - QSEED 相位公式已取：`phase=(2^21*src)/dst`；1125→720=`0x320000`，2436→1280=`3991142`。
