@@ -200,6 +200,17 @@
 - 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
   `ca6ff550`。日志已归档 `research/logs/`。
 
+### 03:45 CP 结果实锤（屏幕实时可读）
+- v315（kernel `8b918fb3`，移除 128KB 微码窗）拍屏读到完整结果：
+  `CP ucode pfp/me = 0xffffffff...`（CP 内部微码 RAM 全 1，未载入）、
+  `CP cfg ib=0xfc020000 ... me=0x303`、`release ME=0x404`、
+  `consumed=0`、`SMMU fault SID=0 GFSR=0`、`trust=0x1`。
+- 5-bit 结果信标实测 = `0b00100`（仅 ME==0x404），与 console 一致 →
+  信标+屏显遥测**正式可用**。
+- 结论：CP 不取指根因是**微码未进入 CP RAM**；SMMU 无故障记录。
+- 下一实验（v316）：AHB 直载微码——a4xx 风格 `CP_ME_RAM_WADDR/DATA`
+  （0x1F8/0x1FA）写 PM4/PFP，PFP 也可试 `CP_PFP_UCODE_ADDR/DATA`
+  （0x82A/0x82B），随后读 `0x82F/0x830`、`0x82A` 验证 RAM 不再全 1。
 ### 03:25 屏显通道打通（BGRA/2880）
 - v311（kernel `8e60f1e8`）：AppleCLCD 已初始化，面板实际是
   **BGRA8888 / stride 2880**；整屏洋红填充成功，屏幕出现清晰的
