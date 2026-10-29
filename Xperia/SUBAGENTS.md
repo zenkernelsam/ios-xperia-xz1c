@@ -7,6 +7,19 @@
 > 「§>>> 2026-10-29」；副线任务按该节修正（触摸 HID 发布层、xzp-ios
 > APFS/UEFI、Pagani/Y700 跟随、WDT 四前提、QR 日志）。
 
+## 🔴 路径硬约束（2026-10-29，永久有效）
+
+- **绝对禁止读写 Windows `C:\Users\Cisco He\Desktop`**（即将被永久清除）。
+  不要再 `ls/cat/find/git` 指向该目录，也不要从那里复制任何文件。
+- Windows 唯一工作区：
+  - `D:\Desktop\Git\Patch\Xperia`
+  - `D:\Desktop\Git\ios-xperia-xz1c`
+- 临时文件只放 `C:\Users\Cisco He\AppData\Local\Temp`（不是 Desktop）。
+- Mac 工作区仍为 `~/Desktop/ios-xperia-xz1c`（Mac 本机路径，不受此限）。
+- 若发现脚本/文档里还有 `C:\Users\Cisco He\Desktop`，一律改成 D: 对应路径。
+
+---
+
 ## 用户硬性约束（不可违反）
 
 1. **不碰 Sony 手机**——主线 agent 在用它调试内核。一切只读操作也要克制。
