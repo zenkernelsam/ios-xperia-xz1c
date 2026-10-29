@@ -200,6 +200,15 @@
 - 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
   `ca6ff550`。日志已归档 `research/logs/`。
 
+### 03:25 屏显通道打通（BGRA/2880）
+- v311（kernel `8e60f1e8`）：AppleCLCD 已初始化，面板实际是
+  **BGRA8888 / stride 2880**；整屏洋红填充成功，屏幕出现清晰的
+  8 格绿/红色块（step 码信标）——**直写屏幕通道确认可用**。
+- 同一画面显示 console 停在 `step 0x91`，GVA 行未打印 →
+  探针在 GVA 段（pm4/pfp/fw 分配或映射）挂住；此前 v294 的
+  0xb0–0xb3 说明部分分配可通过，需更细 step 定位。
+- 下一步：在 GVA 段加细分 step（0xb5/0xb6…），信标行移到无文字区
+  （y≈300），跑一发定位挂点；之后继续 CP。
 ### 03:10 secure-mode 先发仍不消费
 - v307（kernel `e4d832e6`，ring 头 0x66+wait，再 ME_INIT）实机无
   苹果 logo → `consumed=0`；该顺序不是破局点。
