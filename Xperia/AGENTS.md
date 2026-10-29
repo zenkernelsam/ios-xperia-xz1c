@@ -87,6 +87,8 @@
     （PLANE_INTERLEAVED=0、COLOR_8BIT=3、通道 G=0/B=1/R=2/A=3）。
   - flush：VIG0=`BIT(0)`、CTL=`BIT(17)`（所以 0x20001 对 VIG0 仍成立）。
   - CTL：`CTL_TOP 0x014`、`CTL_START 0x01C`（cmd-mode kick 候选）。
+  - QSEED 相位步进公式（mdss_mdp_util.c）：`phase = (2^21 * src) / dst`；
+    1125→720 得 `0x320000`（3276800），2436→1280 得 `3991142`。
 - **v240（已构建）**：`research/shim-4k-v240-gva-dispdiag-boot-gzdtb.img`
   （sha256 前缀 `da397632aa644416`，GPU 参数同 v238 + VIG0/CTL0 只读 dump）
   ——启动时打印 VIG0
