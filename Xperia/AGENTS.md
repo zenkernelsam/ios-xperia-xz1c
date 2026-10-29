@@ -24,6 +24,8 @@
 （蓝灯）；`fastboot devices` 必须看到 `BH905ND69G`。
 
 ### 首选：v238（CP 全局 aperture 0xFC000000）
+**一键脚本**：`bash research/run_v238.sh research/shim-4k-v238-gva-boot-gzdtb.img v238`（自动 2/2 校验、发弹、等 COM17、读 60s、打印关键行；手机不在 fastboot 会直接退出）。
+
 1. `cd D:\Desktop\Git\Patch\Xperia\unlock`
 2. `./xperable.exe -B -U -s 0xf49880 -x -4 -6`
    → 必须 **2/2 patched successfully**；stall 就 `fastboot reboot bootloader`
@@ -40,7 +42,7 @@
 6. 结果任一情况都告诉我；手机随后会自动回 fastboot（PON route 0x06）。
 
 ### 备选：v239（v238 + 原厂 SECVID TSB：base=0xEC000000 / 256MB）
-- 镜像：`research/shim-4k-v239-gva-secvid-boot-gzdtb.img`
+- 镜像：`research/shim-4k-v239-gva-secvid-boot-gzdtb.img`（已就绪，sha256 前缀 `7be14eaf6e708a1f`）
   （cmdline 额外带 `sweetgpuvid=1`；日志会出现
   `SWEET GPU: SECVID TSB base=0xec000000 size=0x10000000`）
 - 若 v238 consumed=0，直接用同样步骤换 v239 再测一次。
@@ -52,6 +54,52 @@
   深挖（xzp-ios/cheeseburger 路线或受控 JTAG），不再盲试。
 - 若复位回 fastboot：正常恢复；**记录是否蓝灯/绿灯**，绝不要 PSHOLD。
 - 红线不变：不写 UFS、不碰 ufsice@0x1db0000、不格式化 SD、不写 PSHOLD。
+
+---
+
+## >>> 2026-10-29 情报二【显示零拷贝 DPU scanout · 028591e1】<<<
+
+> **今天最值钱的结论：CPU 产生的 surface 完全不需要 GPU——DPU scanout
+> 只要 IOSurface 的物理页。显示与 GPU 彻底解耦，A540 还卡着也能先把
+> 零拷贝显示修好。**
+
+### 上游成品（不用摸石头）
+- `research/unixnu-nativemobiledisplay`（SM7325 实机）：
+  **NativeDpuSurface** 把 IOSurface 物理页映进显示 **SMMU CB4** →
+  **VIG0 pipe** 地址直指 surface → **CTL0 flush** 切换。
+  零拷贝、零 cache 维护。
+- 硬件缩放现成：SDE **SSPP src/dst rect + scaler 寄存器表**（源自
+  下游 `sde_hw_sspp`）；软件缩放很卡。
+- 调试分辨率可压到 ~600×300：lilac 是 **cmd 面板，缩小源面再由 pipe
+  放大**；Y700 有真 mode 可选。
+- **先锁 1fps**：`sheng-vsync=<Hz>` boot-arg 就是帧率锁（GOP 无 vblank
+  时用定时器 work-loop 发 vsync），设 `=1` 即群友方案。
+- **先搞 CPU 调度**：Pagani 先例（先修 Clutch pset 跨 8 核再验显示）；
+  `research/ArmCpu` kit 已入库。
+- 附赠：**512 条帧延迟仪表**（composition→fence→DPU submit→上屏 us 级
+  全链路），呈现仪表化白拿。
+
+### lilac 移植三关（诚实入档）
+1. **寄存器表换代**：SM7325 → msm8998 **SDE v1**；表源就是
+   `research/sony-kernel-4.4` 的 SDE 头文件。
+2. **DSI cmd-mode**：CTL kick + done/TE 中断，替代连续 vblank。
+3. **风险**：mdss 的 iommus 可能和 GPU 一样吃 `hyp_secure_alloc`
+   安全域（v237 那堵墙）；**备选 passthrough CB 直打 PA**
+   （picasso 的 USB 有先例）。
+
+### 战略顺序（据此调整）
+**CPU 调度 → 锁 1fps → DPU 零拷贝 scanout → 再上 GPU**。
+GPU 的 v238（CP 全局 aperture）今晚仍并行实测；但即使 CP 不通，
+显示/UI 这条线可以独立向前推进，不再被 GPU 卡死。
+
+### 本地参考索引
+- **移植计划**：`research/DPU-SCANOUT-PLAN-20261029.md`（lilac SDE v1/DSM 三关与回退）
+- `research/unixnu-nativemobiledisplay`（DPU/IOSurface 映射成品）
+- `research/ArmCpu`（CPU 调度/Clutch pset）
+- `research/ArmSmmu4K`（4K 页表/SMMU kit）
+- `research/sony-kernel-4.4`（msm8998 SDE v1 寄存器表源）
+- UniXNU org 47 仓已齐，本地 68 仓（ArmCpu/ArmSmmu4K/RamBlock/
+  SoftwareAES 等漏网 kit 已入库）。
 
 ---
 
