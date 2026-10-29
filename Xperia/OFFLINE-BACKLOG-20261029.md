@@ -110,6 +110,20 @@
   （BGRA8888 + opmode 0xC0014401 + preload 0x03040304 + phase 公式），
   镜像 `research/shim-4k-v244-direct2-boot-gzdtb.img`。
 
+- **触摸线进展（2026-10-29）**：`SweetHID.cpp` 已有 Digitizer/TouchScreen
+  发布层与 `sweet_hid_touch()`；`bsd/dev/sweet_touch.c` 目前是 **Goodix**
+  后端（lilac 是 Synaptics RMI4）。骨架
+  `research/touch-skeleton/lilac_touch_rmi4.c` 已按原厂 i2c-qup.c 回填：
+  `QUP_I2C_STATUS=0x404/BUS_ACTIVE=BIT(8)`、`IO_MODE=0x008`
+  （OUT_BLK 1<<10、IN_BLK 1<<12、UNPACK 1<<14、PACK 1<<15）、
+  `CLK_CTL=0x400`（hs=3，fs=((src/clk)/2)-3；355k@50MHz=0x343，
+  @19.2MHz=0x318）、`QUP_CONFIG=I2C_MINI_CORE|N_VAL_V2(7)`。
+  - 下一步：实现 shim 侧 `touch_probe()`（qup_init → page0 0x13 →
+    PDT 扫描 → F$01 唤醒 → F$11 读指），或直接接进 XNU 并调用
+    `sweet_hid_touch()`；先做只读探测，不改分区。
+- **参考**：`research/ios-sailfish/xnu/patches/0096-sweet-pixel1-touch-rmi4.patch`
+  （A530 的 iOS RMI4 成品）、`research/ios_sagit/drivers/input/SynapticsTouch/RMI4.h`。
+
 ## G. 镜像/提交索引
 - `research/shim-4k-v238-gva-boot-gzdtb.img`（676b7127…）
 - `research/shim-4k-v239-gva-secvid-boot-gzdtb.img`（7be14eaf…）
