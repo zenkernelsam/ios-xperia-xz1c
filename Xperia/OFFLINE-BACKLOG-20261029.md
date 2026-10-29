@@ -75,6 +75,37 @@
   不再盲试。
 - 一键：`bash research/run_v238.sh <img> <tag>`。
 
+- **xzp-ios 已读档（2026-10-29）**：`research/xzp-ios/BUILD.md` + stage1-4。
+  - **1088 MiB 区间 `[0xA4000000,0xE8000000)`**；4 KiB 硬件翻译 + 16 KiB
+    软件页；恰好 1 GiB 会选 4 KiB 软件页并拒绝共享缓存 16 KiB 签名单元；
+    交接 context 需完整对齐的 16 KiB 物理空间（`SonyUfsPrepare.h`、
+    `fix_stage4j_page_policy.py`）。
+  - 内核：`stage3/sony-xnu8796/` 打到 HackiOS XNU8796；iPhoneOS 16.5 SDK +
+    Theos/cctools + 私有 Clang11；`build_worker.py` 记录审计。
+  - UFS：`stage4/sony-xnu-storage/kernel_worker.py`、`SonyUfsContract.h`；
+    用 `extent_probe.c` 在目标机重测 extent（lilac UFS 0x01da4000）。
+  - PID1：`stage2/pid1-heartbeat` 或 `stage4/pid1-apfs-j`；
+    `scripts/build_pid1_macho.py` + `KernelContract.h`。
+  - APFS：`stage4/apfs_stream.py`、`build_apfs_images.py`（64 KiB 分块压缩）。
+  - 公开包不含 Apple 镜像/SDK，无一键刷写；只用临时 `fastboot boot`。
+- **下一步**：用 `extent_probe.c` 对 lilac 做只读 extent 测量，再评估
+  xnu8796 补丁套到我们树上的可行性。
+- **QSEED3 缩放配方（2026-10-29 提取，lilac SDE v1）**：
+  - 基址：VIG0 块 `0x0C905000` + qseed 偏移 `0xA00`。
+  - 寄存器（相对 qseed）：`OP_MODE 0x04`、`PHASE_INIT 0x0C`、
+    `PHASE_STEP_Y_H 0x10`、`Y_V 0x14`、`UV_H 0x18`、`UV_V 0x1C`、
+    `PRELOAD 0x20`、`SRC_SIZE_Y_RGB_A 0x40`、`SRC_SIZE_UV 0x44`、
+    `DST_SIZE 0x48`；尺寸 `(h&0x1FFFF)<<16 | (w&0x1FFFF)`。
+  - 相位：`phase=(2^21*src)/dst`（掩码 `0xFFFFFF`）；1125→720
+    `0x320000`，2436→1280 `3991142`。
+  - op_mode：`SCALER_EN BIT(0)`、`SCALER_ALPHA_EN BIT(10)`、
+    `SCALER_BIT_WIDTH 14`、`Y_FILTER_CFG 16`（bilinear，枚举待查）；
+    `PHASE_BITS 0x3F`；preload 默认 H=4/V=3。
+  - 参考：`mdss_mdp_pp.c: mdss_mdp_qseed3_setup`、`mdss_mdp_pipe.c:
+    mdss_mdp_pipe_calc_qseed3_cfg`、`mdss_mdp_hwio.h`。
+  - 待办：补 FILTER_BILINEAR/init_phase 精确值，再实现 `sweetfb_direct=2`
+    （1125×2436→720×1280）。
+
 ## G. 镜像/提交索引
 - `research/shim-4k-v238-gva-boot-gzdtb.img`（676b7127…）
 - `research/shim-4k-v239-gva-secvid-boot-gzdtb.img`（7be14eaf…）
