@@ -200,6 +200,14 @@
 - 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
   `ca6ff550`。日志已归档 `research/logs/`。
 
+### 09:00 v328 安全 phys2：地址路线排除
+- v328（kernel `63a85d69`，`sweetgpuphys2=1`，只加 identity 映射、
+  不碰 SMR/S2CR/USFCFG）：串口完整拿到
+  `PHYS2 rb=0xa17c3000 me=0xa333c000 pf=0xa3344000`、
+  `CP cfg ... me=0x303`、`consumed=0`。
+- 结论：**CP 不是寻址/SMMU 问题**，而是安全状态（trust=1）下不取微码。
+- 下一步（v329）：用 TZ 代理 `scm_io_write(PA=0x0503d000, 0)`
+  （RBBM+0xF400*4，SCM SVC=5 cmd=2）清 trust，读回后继续 CP。
 ### 08:45 次日晨间：hyp_assign 导致充电界面（禁路）
 - 修正后的 SCM7（extra_arg_buf）v326 实机后手机进入**绿灯充电界面**
   （用户手动恢复 fastboot）。hyp_assign 路线与 bypass/RBBM 同列：
