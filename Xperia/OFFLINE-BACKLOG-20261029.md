@@ -125,6 +125,9 @@
     halt 看 BIT(31)。I2C 分频用 i2c-qup 编码 `hs=3,
     fs=((src/clk)/2)-3`；保守取 fs=0xF7（50MHz→~100k，19.2MHz→~38k）。
     骨架已按以上修正并同步 Mac。
+  - **宿主单测（2026-10-29）**：`research/touch-skeleton/test_f11.c` 用合成
+    F$11 包验证解析/缩放（x=1087→362、y=1919→639、z=64），`RC=0`；
+    RX 两字节 tag 回显已在内核驱动中固定先吞后读。
   - 下一步：实现 shim 侧 `touch_probe()`（qup_init → page0 0x13 →
     PDT 扫描 → F$01 唤醒 → F$11 读指），或直接接进 XNU 并调用
     `sweet_hid_touch()`；先做只读探测，不改分区。
