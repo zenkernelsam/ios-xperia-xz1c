@@ -5,6 +5,26 @@
 
 ---
 
+## COMPACT 纪律（2026-10-29 用户硬性要求）
+
+- **上下文到 ~90% 之前**，必须执行一次「全量记忆扫描」：
+  1) 依次读：本 `AGENTS.md`、`SUBAGENTS.md`、
+     `D:\Desktop\Git\ios-xperia-xz1c\AGENTS.md`、
+     `D:\Desktop\Git\ios-xperia-xz1c\NOTES.md`、Mac
+     `~/Desktop/ios-xperia-xz1c/AGENTS.md` 与 `NOTES.md`；以及
+     `research/*/AGENTS.md` 中与 lilac 当前任务相关的
+     （ios_sagit / Bergamota / unixnu-nativemobiledisplay）。
+  2) 把当前状态、最新结论、下一步、未完成实验、镜像/hash、
+     路径与红线，全部写回主 `AGENTS.md` 顶部（格式照
+     「COMPACT 备份」节）。
+  3) 提交并 push（Patch 仓）；Mac 仓本地提交；必要时提示用户
+     走 bundle。
+- 复活后第一步同样先读这些文件，再动手。
+- 路径硬约束始终优先：只在 D 盘工作，永不读写
+  `C:\Users\Cisco He\Desktop`。
+
+---
+
 ## 🔴 路径硬约束（2026-10-29，永久有效）
 
 - **绝对禁止读写 Windows `C:\Users\Cisco He\Desktop`**（即将被永久清除）。
@@ -61,10 +81,18 @@
   - flush 位：VIG0=BIT(0)，CTL=BIT(17)，LMn=BIT(6+n)（mdss_mdp_ctl.c）。
   - 格式/UNPACK 表在 mdss_mdp_format_params；QSEED3 相位步进在
     VIG 0x210..0x22C（`MDSS_MDP_REG_VIG_QSEED2_*`）。
-- 下一步（离线可做）：从原厂表提取 RGBA/BGRA format+unpack 值与
-  QSEED3 phase step 公式，实现 `sweetfb_direct=2`（SDE v1：先 720×1280
-  1:1，再 1125×2436→720×1280 硬件缩放），构建一张显示测试镜像，
-  等手机可用时验证；保留拷贝路径 fallback。
+- 已提取的 SDE v1 常量（可直接落代码）：
+  - `SRC_SIZE = (h<<16)|w`、`OUT_SIZE` 同编码、`SRC_XY/OUT_XY=(y<<16)|x`。
+  - **BGRA8888**：`SRC_FORMAT=0x236FF`、`UNPACK=0x03020001`
+    （PLANE_INTERLEAVED=0、COLOR_8BIT=3、通道 G=0/B=1/R=2/A=3）。
+  - flush：VIG0=`BIT(0)`、CTL=`BIT(17)`（所以 0x20001 对 VIG0 仍成立）。
+  - CTL：`CTL_TOP 0x014`、`CTL_START 0x01C`（cmd-mode kick 候选）。
+- **v240（已构建）**：`research/shim-4k-v240-gva-dispdiag-boot-gzdtb.img`
+  （sha256 前缀 `da397632aa644416`，GPU 参数同 v238 + VIG0/CTL0 只读 dump）
+  ——启动时打印 VIG0
+  `size/img/xy/out/outxy/fmt/unpack/op/vigop` 与 CTL `top/start`，
+  用来确认真机 boot 配置后再写 `sweetfb_direct=2`（1:1 先通，再做
+  1125×2436→720×1280 的 QSEED3 缩放与 cmd-mode kick）。
 
 ### 战略顺序（情报二）
 CPU 调度 → 锁 1fps（sheng-vsync=1）→ DPU 零拷贝 scanout → 再上 GPU。
@@ -101,6 +129,9 @@ CPU 调度 → 锁 1fps（sheng-vsync=1）→ DPU 零拷贝 scanout → 再上 G
   （cmdline 额外带 `sweetgpuvid=1`；日志会出现
   `SWEET GPU: SECVID TSB base=0xec000000 size=0x10000000`）
 - 若 v238 consumed=0，直接用同样步骤换 v239 再测一次。
+- 可选：v240（同 GPU 参数 + 显示只读 dump）
+  `research/shim-4k-v240-gva-dispdiag-boot-gzdtb.img`（sha `da397632aa644416`），
+  日志会多出 `SWEET FB: VIG0 dump size=... fmt=...`，为后面的零拷贝直扫取证。
 
 ### 判读要点
 - `RPTR 前进但 scratch=0` → CP 已在取指，写被 secure 拦；下一步看
