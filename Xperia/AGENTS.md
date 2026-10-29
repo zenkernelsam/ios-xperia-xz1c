@@ -46,6 +46,68 @@
 - **下一步**：等内核自复位（挂根后 ~15min）回 fastboot，自动重跑 v238
   抓全量早期日志；再按清单推进 v239/显示/SMP/触摸。
 
+### 20:12 v238r / 20:16 v239r 实机结果（全量日志已存）
+- v238r：`GVA rb=0xfc000000 ... CP consumed=0 RPTR=0 WPTR=21`
+  `CP release ME=0x404 VBIF=0xe0000`，`CP ahb_err=0x13d0`，
+  trust=0x1，GPMU=`0xbabeface/0`（GPMU 已活）。
+- v239r（SECVID TSB 0xec000000/256MB）：与 v238 **逐行相同**，
+  SECVID TSB 不是瓶颈。
+- 诊断结论（对照 sagit 配方）：
+  1) 我们页表描述符 bit6=AP[2]=1 → **全映射只读**，CP 写 RPTR
+     到 scratch 即 AHB 错——v250 已改 RW；
+  2) 我们每次重写 RB_CNTL（含 bit31）→ v250 改为保留活值，
+     仅当 size 字段不为 11 才补默认；
+  3) ring 头顺序改为 sagit 的 `0x66/0x26` 先发（保留 ME_INIT 其次）；
+  4) WPTR 在释放前 publish；VBIF→ME 释放顺序保持并打印；
+  5) 轮询同时要求 trust 清零（trustoff）。
+- 日志归档：`research/logs/v238r-com.log`；v239 日志在
+  `$TEMP/v239r-com.log`。
+
+### 20:27 v250 实机（sagit retained 路径第一版）
+- 镜像 `research/shim-4k-v250-retained-boot-gzdtb.img`
+  （sha `9be17882`），结果：
+  `CP pre rb=0 cntl=0 me=0x303 vbif=0xf000f cs=0 trust=0x1 int=0 cpint=0`
+  → **固件没有留下已拥有的 ring**（RB_BASE/RB_CNTL 都是 0），
+  retained 前提不成立；`RB_CNTL 0 -> 0x20b` 后仍 `consumed=0 trustoff=0`。
+  另发现 **payload 漏了 GPU-GPMU blob**（`GPMU blob missing`，
+  gpmu=0/0 cm3=1），此发 GPMU 无效。
+- v251（补 `GPU-GPMU=a540_gpmu.fw2`，sha `9d9248d3`）待发。
+- v252 规划：SMMU **ATOS 翻译探针**（ATS1PR 0x800 / ATSR 0x8F0 /
+  PAR 0x50-0x54，翻译 0xfc000000 与 0xfc020000），先判定
+  “页表是否真的生效”，再决定走 CP 侧（ME_INIT/secure）还是 SMMU 侧
+  （hyp_secure_alloc / 页表内存归属）。
+
+---
+
+## >>> 2026-10-29 深夜 sagit 破局情报（CP 取指五星配方）<<<
+
+**同 SoC 实机天花板改写**：sagit（Mi 6，MSM8998 + A540）已跑
+**iPadOS 18.7.10（XNU 11417 / Darwin 24.6）**；round71 完成 22 笔原生
+合成 GPU 作业（Metal/IOGPU 真提交）；round73 DPU 零拷贝扫描
+2,073,600 像素全对上；DVFS 双簇 22/30 档、4+8 核 300MHz–2.36GHz 全跑。
+→ lilac 的目标版本上修为 iPadOS 18.7.10；CPU 调度直接参考 QcomOSM/DVFS。
+
+**CP 取指五点配方（移交文档 `research/GPU-CP-FETCH-RECIPE-20261029.md`）**
+1. **PAS-13 三步握手**：Acquire → Resume → Validate(state==Warm)。
+   我们 v236 只裸发 `SET_REMOTE_STATE`，缺 Validate 确认。
+2. **trust=1 的钥匙在 ring 里**：authenticated ZAP 后向 ring 发
+   `CP_SET_SECURE_MODE(non-secure)` + wait 包，CP 取指时自己清 trust；
+   **永不直写 trust 寄存器**（v234 直写复位即前车之鉴）。
+3. **13 项启动门禁**：VBIF 15 位全部 halt、ContextSwitch、ErrorIRQs，
+   逐项核对，不许跳。
+4. **不重排 RB_CNTL**：会打掉固件已建好的 PFP 预取态——我们每次
+   zap 后重写 RB_CNTL 是错的。
+5. **释放顺序 VBIF → ME**（不是 ME → VBIF）。
+
+**下一版（v250）据此改**：SMMU 页表改 RW（现 bit6=只读，CP 写 RPTR
+必失败）+ 保留固件 RB_CNTL + ring 里发 non-secure 模式包 + 门禁全查
++ VBIF→ME 释放序。v239 若仍在跑只作为 SECVID 对照。
+
+**战略资源**：sagit 源码（Linux 主机构建 XNU，不用 Mac）、
+kernelcache_patcher（原版 Apple kext ABI 比对，228 kext）、
+cheeseburger 官方设备页（MSM8998 iPadOS UI）、ios-sweet（SM7150 到桌面）、
+tb322fc-linux-kernel（Y700 已入库）。
+
 ---
 
 ## >>> 2026-10-29 北极星资源（师兄差距审计，已入 METHOD §8）<<<
