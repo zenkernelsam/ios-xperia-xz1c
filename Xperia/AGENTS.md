@@ -96,6 +96,12 @@
   用来确认真机 boot 配置后再写 `sweetfb_direct=2`（1:1 先通，再做
   1125×2436→720×1280 的 QSEED3 缩放与 cmd-mode kick）。
 
+### 2026-10-29 深夜追加（离线）
+- v240 已构建：`research/shim-4k-v240-gva-dispdiag-boot-gzdtb.img`（sha `da397632aa644416`，GPU 同 v238 + VIG0/CTL0 dump）。
+- QSEED 相位公式已取：`phase=(2^21*src)/dst`；1125→720=`0x320000`，2436→1280=`3991142`。
+- **v241（进行中）**：`sweetfb_selftest=1` 时在 0x96000000 画 720×1280 BGRA 彩条，写 SRC_FORMAT=0x236FF/UNPACK=0x03020001/SRC_SIZE/OUT_SIZE，flush 0x20001 后写 CTL_START(0x1C)=1；用于验证零拷贝写通路 + cmd kick。
+- 后续离线：QSEED3 缩放、SMP（gold_gicr_prepare + cpus=4）、触摸 IOHID 层、xzp-ios APFS/UEFI 提取。
+
 ### 战略顺序（情报二）
 CPU 调度 → 锁 1fps（sheng-vsync=1）→ DPU 零拷贝 scanout → 再上 GPU。
 参考：`research/unixnu-nativemobiledisplay`、`ArmCpu`、`ArmSmmu4K`，
