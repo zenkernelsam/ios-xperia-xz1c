@@ -128,9 +128,11 @@
   CP_RB_BASE/RPTR_ADDR/ME+PFP_INSTR_BASE/MEM_WRITE。
   说明见 `ios-xperia-xz1c/research/gpu-cp-20261027/README-v238.md`。
   等 Mac 恢复后应用→构建→发弹；成功判据 `CP consumed=1`。
-- **环境状态（2026-10-28 晚）**：用户电脑换主板+加 SSD 并重装/迁移中；
-  Mac（192.168.68.59）SSH 暂时不可达，手机 USB 未连接（fastboot/
-  adb 均为空）。`C:\tmp` 已清理：截图→Temp、脚本→
+- **环境状态（2026-10-29 复核）**：电脑已换主板+SSD 并迁移完成，
+  工作区现在 **`D:\Desktop\Git\`**；C 盘留有同 commit 旧副本，
+  **只认 D:**。Mac SSH 仍失联（IP 待重发现，详见
+  `## >>> 2026-10-29` 条目），v238 构建暂被挡；手机 USB 未连接。
+  `C:\tmp` 已清理：截图→Temp、脚本→
   `ios-xperia-xz1c/research/`、boot 工件→`ios-xperia-xz1c/artifacts/`。
   **不要写非 0 SID**。
 - **摄像头（用户 2026-10-27 重申）**：**每次采集前先
@@ -180,6 +182,34 @@
   iosroot*.raw / iosparts，约 49GB，未入 git，待用户整理）。
 - **红线**：不写 UFS、不碰 `ufsice@0x1db0000`、不格式化 SD、不
   devreset、不碰 Y700；破坏性刷写前必须确认。
+
+---
+
+## >>> 2026-10-29 【环境迁移复核：工作区整体迁到 D 盘】<<<
+
+用户换主板+加 SSD 后重装系统，工作区从
+`C:\Users\Cisco He\Desktop\Git\` 迁移到 **`D:\Desktop\Git\`**。
+本次复核结果：
+
+- **两仓完好且同步**：`D:\Desktop\Git\Patch`（AGENTS 顶 8d131406）
+  与 `D:\Desktop\Git\ios-xperia-xz1c`（顶 68ab851）git 历史完整，
+  remote 均为 GitHub URL 不受影响；platform-tools 在
+  `D:\Desktop\Git\SchoolBox\Tools\platform-tools_ADB\` 就位。
+- **⚠️ C 盘旧副本仍在**：`C:\Users\Cisco He\Desktop\Git\` 下
+  Patch 与 ios-xperia-xz1c 与 D 盘**同一 commit**（旧迁移副本）。
+  **严禁在 C: 副本里工作**——否则双头分叉；待用户决定后
+  回收站处理，不要手动删。
+- **WSL**：`/mnt/d/Desktop/Git/` 直接可读；默认用户是 `cisco`
+  （非 root）。`/root/xz1c` 符号链接与 `/root/*.adt`、`payload_*`、
+  `wslk/fs/hfsplus/hfsplus.ko` **状态未知/可能已随重建丢失**——
+  ADT 可用 `tools/mkadt.py` 重建；需重建 xz1c 软链指向
+  `/mnt/d/Desktop/Git/ios-xperia-xz1c`。
+- **Mac 构建机失联**：`192.168.68.59` ping 通但 SSH 超时
+  （疑 DHCP 换机占 IP）；`ciscomac.local` 不解析。
+  **v238 构建前必须先重发现 Mac IP**（查路由器/Fn-Sync 端）。
+- **路径引用已全局修订**：本文件工具路径/WSL 挂载点 +
+  `ios-xperia-xz1c/AGENTS.md` 指路牌，C:\ → D:\。
+- 手机当前状态未知（10-27 最后在 fastboot 蓝灯）。
 
 ---
 
@@ -4196,7 +4226,7 @@ v130 首发件与自动化（cron/watcher）均已就绪。
 | 备份副本 | `backup_apps.ab`（147MB 未加密 adb backup）、`contacts.vcf`、`contacts_raw.txt`、`sms_ie.apk` |
 | 其他 | `make_vcf.py`（联系人转换）、`zadig.exe`、各 zip 原始包 |
 
-工具路径：`C:\Users\Cisco He\Desktop\Git\SchoolBox\Tools\platform-tools_ADB\` 下的 `adb.exe` / `fastboot.exe`。
+工具路径：`D:\Desktop\Git\SchoolBox\Tools\platform-tools_ADB\` 下的 `adb.exe` / `fastboot.exe`。
 
 ## 已验证的操作手册
 
@@ -4245,7 +4275,8 @@ fastboot getvar unlocked                    # → unlocked:yes
 
 ### Mac 构建机（Hackintosh，ssh 可达）
 
-- **地址：`ciscohe@192.168.68.59`**（局域网；`.191.x`/`.137.x` 的旧别名已废）
+- **地址：`ciscohe@192.168.68.59`**（局域网；`.191.x`/`.137.x` 的旧别名已废；
+  **2026-10-29 起此 IP 已失效**：ping 通但 SSH 超时，IP 待重发现）
 - 硬件：AMD Ryzen 5825U Hackintosh，Xcode 26.3，KDK `13.5_22G74` 已装 `/Library/Developer/KDKs/`
 - 源码树：`~/Desktop/ios-xperia-xz1c/dxb/`（dxb = darwin-xnu-build 包装器，xnu 源码在 `dxb/xnu/`）
 - **构建命令**（必须 env 传参跳过 gum TTY 菜单）：
@@ -4266,7 +4297,7 @@ fastboot getvar unlocked                    # → unlocked:yes
 
 ### WSL2 `Ubuntu-22.04`（root）= shim/payload/打包车间
 
-- Windows 工作目录在 WSL 内是 `/mnt/c/Users/Cisco He/Desktop/Git/`
+- Windows 工作目录在 WSL 内是 `/mnt/d/Desktop/Git/`（2026-10-29 迁移后）
 - 已装：`aarch64-linux-gnu-gcc`、`mkbootimg`（`/opt/mkbootimg`）、`img2simg`/`simg2img`、`hfsprogs`、`apfs-fuse`、`rsync`、`dtc`、`gh`、`python3`、`cpio`
 - **ADT**：`/root/xnu9.adt`（mkpayload 必需，本机唯一副本）
 - **payload 打包**：
@@ -4280,7 +4311,7 @@ fastboot getvar unlocked                    # → unlocked:yes
 
 ### Windows 刷写台
 
-- 工具：`C:\Users\Cisco He\Desktop\Git\SchoolBox\Tools\platform-tools_ADB\`（adb.exe/fastboot.exe）
+- 工具：`D:\Desktop\Git\SchoolBox\Tools\platform-tools_ADB\`（adb.exe/fastboot.exe）
 - xperable 在 `Patch/Xperia/unlock/`；发射镜像统一放 `Patch/Xperia/` 根目录（相对路径踩过坑）
 - **完整发射序列**（Android→自动 fastboot→patch→boot）：
   ```bash
@@ -4657,14 +4688,15 @@ SweetGPU 用户态 ABI；⑥ Mesa FD540+sweetgl 注入，CA 自动走 GLES。
   Snapdragon 835 (MSM8998), 4 GB RAM, 720x1280 DSI command-mode panel,
   UFS (SKhynix H28U62301AMR). Android 8.0.0 / 47.1.F.1.105, XFL = O_77,
   bootloader P_114, **unlocked via xperable (CVE-2021-1931)**.
-- Working repo (this clone): `C:\Users\Cisco He\Desktop\Git\ios-xperia-xz1c`
-  WSL path: `/root/xz1c` (symlink → /mnt/c/...). Build host: WSL2 Ubuntu-22.04
+- Working repo (this clone): `D:\Desktop\Git\ios-xperia-xz1c`
+  WSL path: `/root/xz1c` (symlink → /mnt/d/Desktop/Git/ios-xperia-xz1c;
+  2026-10-29 迁移后需重建). Build host: WSL2 Ubuntu-22.04
   (`wsl -d Ubuntu-22.04`), cross toolchain `aarch64-linux-gnu-*` installed,
   mkbootimg at `/opt/mkbootimg`.
-- Windows side (adb/fastboot): `C:\Users\Cisco He\Desktop\Git\SchoolBox\Tools\platform-tools_ADB`
+- Windows side (adb/fastboot): `D:\Desktop\Git\SchoolBox\Tools\platform-tools_ADB`
   Use `adb -s BH905ND69G` (a stale `emulator-5556 offline` entry exists — ignore).
   `MSYS_NO_PATHCONV=1` required in Git Bash for adb paths.
-- Original research dir `C:\Users\Cisco He\Desktop\Git\Patch\Xperia` still holds
+- Original research dir `D:\Desktop\Git\Patch\Xperia` still holds
   firmware, TA/XFL backups, unlock tools and `research/lilac-stock.dtb`.
   Do not delete `unlock/xfl-backup-original.img` or `flash/fw/tadump/`.
 
