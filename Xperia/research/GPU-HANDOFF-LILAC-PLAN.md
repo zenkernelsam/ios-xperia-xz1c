@@ -143,3 +143,18 @@ split ring 保留）。纯单变量，日志会打印 `zap skipped`。
    kernelcache 注入，要么把核心 C++ 裁剪进 bsd/dev（需评估 XNU 内核
    内 C++ 支持与体积）。
 5. **验收**：先 hello triangle（离屏），再 SpringBoard 合成出主页。
+
+### 移植可行性量化（2026-10-30 盘点）
+- 规模：`ios_sagit/drivers/gpu/QcomGPU` 共 **9,325 行 C++**（含
+  AdrenoSubmit/Startup/MMU/Mapper/Pipeline/Native/Intercept 等）。
+- 依赖：libkern C++（OSData/OSArray/OSNumber）、IOKit（IOService/
+  IODeviceMemory）、`mach/clock`、以及 Apple 私有 GPU 头
+  `GPUNativeMemory.h`、`GPUDiagnostics.h`、`A5xxRegs.h`（sagit 仓内
+  自带）。均为内核内可用类型。
+- 我方可行路径：不用 kext 注入，而是把 QcomGPU 源**编进 bsd/dev**
+  （内核内 C++，与 libkern 同环境），由 sweet_gpu.c 的 CP 成功路径
+  手动实例化 `QcomGPU::start(provider)`，平台数据（SMMU 域、firmware
+  VA、pm4/pfp）由现有探针直接提供。
+- 前置：CP 必须真实执行（本晚 v340-v344 目标）；否则 IOGPU 无硬件可谈。
+- 预估：先接 AdrenoSubmit+AdrenoMMU+QcomGPUMapper（≈3k 行）做
+  Fill32/timestamp 真机闭环，再上 Native/Pipeline（≈6k 行）。
