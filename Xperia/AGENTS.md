@@ -3,6 +3,22 @@
 > 本文件是跨会话交接的**权威状态记录**。接手前先读 `## 当前状态` 和 `## 红线`。
 > 每完成一个里程碑更新 `## 当前状态` 并在 `## 变更日志` 追加一条。沟通用简体中文。
 
+### 2026-10-30 GPU 全景扫 + sagit 配方升级（commit 待填）
+- **sagit 是当前宇宙中心**：+5 GPU commit，Metal0.77/GPU1.88——系统合成器
+  单启动 22 笔真实 GPU 作业、GPU surface 经显示 MMU→DPU 零拷贝上屏、
+  完整 AIR→NIR→a5xx 编译器。且发现**其 GPU 安全引导在 UEFI 桥阶段完成**
+  （PAS+ZAP+SMMU+时钟全在 XNU 前），内核只收 40B DT——我们内核期做
+  PAS 的阶段定位可能本来就错，配方文档已改写（GPU-CP-FETCH-RECIPE）。
+- **SCM 延续 ABI 两处印证**：sagit Transport + Bergamota 9c43ca4 都按
+  Linux 写法续传（x0=1+x6 cookie）——v324 hyp_assign 卡死的正解。
+- **GPU 三路已验证**：sagit 原生 Metal(A540)、data-a-live(pandora/SM8850)
+  Turnip+NativeMetal ~110fps、ios-flame(Pixel4/A640) 20-26fps。
+  elden 走 Turnip 路（data-a-live 的 CI 交叉编译链+测试程序现成），
+  lilac 走 sagit 路（Turnip-a5xx 上游 WIP 中，指望不上）。
+- **ios-flame 附赠**：wland 用户态 WiFi、USB 以太网+SSH+内核文件服务
+  +实时内核日志——传输/外设参考全家桶；hakios：喇叭/摄像头/var 持久化。
+- research/ 新增 ios-flame、hakios-metal、hakios-xnu-kernel 三仓。
+
 ---
 
 ## >>> 2026-10-29 90% COMPACT 复活指引（先读这一段）<<<

@@ -1123,3 +1123,29 @@ Y700 的"硬件宪法"已就位：`tb322fc-linux-kernel` DTS 当寄存器真源 
 `armadaos-freedom` 当 boot-handoff/方法论参照 + `UNIXNU_elden` 当 fork
 基底 + `Pagani_SM8750` 当 SoC 配方——**四件套齐，比 lilac 当年的起点
 高了一个数量级**。
+
+## §32 (2026-10-30) GPU 全景：三条已验证路径 + sagit 完成态
+
+**本轮核心问题：有没有人真的把 GPU 驱动起来了？答案：有，而且三条路都通。**
+
+### 路径对比（全部真机验证）
+
+| 路径 | 代表 | GPU | 栈 | 状态 |
+|---|---|---|---|---|
+| **原生 Metal** | `ios_sagit` | **A540（lilac 同款！）** | 内核 QcomGPU + 用户态 QcomMTL(_MTLDevice 子类) + 自研 AIR→NIR→a5xx 编译器 | 系统合成器单启动 22 笔 GPU 作业；GPU surface 经显示 MMU→DPU 零拷贝上屏全对；Metal0.77/GPU1.88；完整 UI 动画仍 WIP |
+| **Turnip+metal2vulkan** | `data-a-live`(pandora) | A840/SM8850 | 内核驱动(msm-DRM式user client) + Mesa Turnip(darwin后端,iOS16 CI交叉编译) + UniXNU NativeMetal | **GPU 合成 UI ~110fps@120Hz**，8核DVFS+idle，ADSP已通 |
+| 同上 | `ios-flame`(Pixel4) | A640/SM8150 | 同上（SweetMetal 模板→正在迁 UniXNU 栈） | iOS16.7.16 GPU 合成 20-26fps；**WCN3990 WiFi 用户态驱动(wland)、USB 以太网+SSH+内核文件服务+实时内核日志**——全是现成的传输/外设参考 |
+| Mesa GLES | `hakios` | A642L/SD778G | 内核 HakiosGPU(msm DRM 请求) + freedreno GLES；AIR→NIR→ir3 Metal 翻译 WIP(321/456 模块到 ir3，54 已上机) | GLES 已渲染；**喇叭+麦、振动、摄像头进 Camera.app、`/private/var` UFS 持久写入、Sileo/Procursus** |
+
+### lilac 定案：走 sagit（唯一同 GPU 且最深）
+- Turnip-a5xx **上游还在开发**（mesa-dev 2025-11 Connor Abbott，a5xx 无 bindless → Vulkan 1.2 不可达，基础 Vulkan 可期）——metal2vulkan 路线对 A540 是未来选项不是现在
+- sagit 补发 5 个 GPU commit：原生 Metal 渲染扩展、按协商字节上限批量命令、raster 状态复用、版本化 RB/CCU 计数器诊断、普通混合进 GMEM 诊断——**仍在快速推进，值得钉版本跟踪**
+- 其 `boot/bridge/` 真机已验证 PAS+ZAP+CP 提交；`tools/gpu-compiler/` 是完整 AIR→NIR→a5xx（间接调用/矩阵/SIMD/可见函数专项文件）
+
+### elden 定案：Turnip 路（A830 属 a8xx 家族）
+- data-a-live 的 `tools/turnip`/`tools/metal` GitHub Actions 交叉编译链 + `vktest/pgputest/mtltest` 测试程序 = Y700 的现成 GPU 验证脚手架
+- NativeMetal(UniXNU) + metal2vulkan + Turnip-darwin 已证实能在 iOS16 合成桌面——elden 到时候不用等"27 parity"
+
+### 彩蛋
+- Bergamota `9c43ca4` 独立修了 SCM 延续 ABI（x6 token 续传）——**和我们 v324 卡死同一个坑**，写法已收进 CP 配方文档
+- Bergamota 还在做 `renegade-rs`（Rust 版：sparse/HFS+ reader/pacstrip/fixupcheck）和 `83be578` 集成了 QcomXnuUsbDebug

@@ -97,3 +97,50 @@ timestamp 包 → publish RBWrite → VBIFHalt=0 → MEControl=0 →
 3. PAS-13 握手改三步：Acquire→Resume→Validate(Warm+RemoteState)
 4. 停止 zap 后重排 RB_CNTL，复用固件环游标
 5. 释放顺序 VBIF→ME
+
+## 2026-10-30 增补：配方升级为"完整架构答案"
+
+又细读了 sagit 的 `boot/bridge/gpu_handoff.cpp` + `drivers/security/QcomSCM/SCMPAS.h`，
+结论修正：**他们把 GPU 安全引导全部放在 UEFI 桥阶段**（XNU 之前），内核只通过
+40B `qcom,gpu-handoff` DT 接管已活硬件。我们在内核 bsd_init 期做 PAS/zap，
+阶段可能本身就是错的——ABL 刚交权的上下文里 PAS 才认。
+
+### SCM 延续 ABI（v324 hyp_assign 卡死的正解，两处独立印证）
+- sagit `Transport::invoke`：SMC 返回 x0=1 = 被中断 → 重发
+  `x0=1` + 原 x1..x5/x7 + **x6=monitor 返回的 cookie**，最多 1023 次；
+  x0=-12 busy → sleep30ms 重试 ≤20；**WAITQ_SLEEP 不是 MSM8998 ABI，
+  不能当新事务重试也不能当完成**（注释原文）。
+- Bergamota `9c43ca4`："GPU zap loader resumes an interrupted SCM call
+  like Linux (original x1-x5, x6 token, x7 = 0)"——他们也在 GPU zap
+  加载里修同一个坑。**我们 v324 把 args6 塞 x6 正是踩了这个**：
+  x6 是 continuation/extra_arg_buf 指针不是普通参数。
+
+### PAS-13 精确调用编码（`SCMPAS.h`，Linux v6.12 qcom_scm ABI）
+- sip = `0x02000000 | (svc<<8) | cmd`；peripheral=13=GPU
+- 探测：`svc6/cmd1` 先试 64bit 再回退 SMC32（probe 不改外设态）
+- `IS_SUPPORTED`：svc2/cmd7, arg=13
+- `INIT_IMAGE`：svc2/cmd1, args(13, metadata_addr)
+- `MEM_SETUP`：svc2/cmd2, args(13, addr, bytes)——**固定地址 MDT 可跳过
+  （程序头自带目的地址，Linux 加载器故意 skip cmd2）**
+- `AUTH_AND_RESET`：svc2/cmd5；`SHUTDOWN`：svc2/cmd6
+- **`resume()`= svc1/cmd10, args(0,13) → Warm**——对应内核侧
+  `SecureFirmwareRequest` 的 Resume
+- 状态机 Empty→Metadata→Region→Authenticated→Warm/Faulted，
+  相位错直接 Invalid 不发 SMC——比我们的裸发严谨
+
+### 桥架构（`gpu_handoff.cpp`，真机已验证冷启动+PAS+DMA提交）
+UEFI 阶段完成：SMCCC probe → PAS support-query → init(metadata)→
+setup(image)→authenticate(ZAP) → CX/GX+私有GPU时钟+RPM通道 →
+RetainedPageTables（**不建表，校验固件保留表契约**）→ 桥内
+CP 提交自检（Fill32/Copy32/Barrier+timestamp 核对）→ 40B DT 交接内核。
+内核 `AdrenoSubmit.h`：接管 32KiB ring、禁 RPTR shadow、
+CP_INDIRECT_BUFFER_PFE + CACHE_FLUSH_TS|IRQ 门铃、真实 IRQ +
+10ms 定时兜底、500ms 无完成判故障——**先等 ring 消费+idle 才开放能力**。
+
+### 对 lilac 的行动修订
+1. shim/loader 阶段做 PAS+ZAP（不等到内核）——我们有 XFL shim 槽位
+2. 所有 SCM 调用包一层 Transport 延续逻辑（x0=1/x6 cookie）——
+   这也修 hyp_assign 卡死
+3. 页表策略改"校验固件保留表"而非自建（我们 v255 证 SMMU 无 fault
+   但 CP 不取指——很可能就是自建表被 TZ 拒认）
+4. 桥内先跑 CP 提交自检再交接——把 GPU 问题在 XNU 之前就关掉
