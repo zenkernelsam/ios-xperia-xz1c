@@ -44,4 +44,4 @@ sleep 1
 WLOG=$(cygpath -w "$LOG" 2>/dev/null || echo "$LOG")
 powershell -ExecutionPolicy Bypass -File research/read_com.ps1 -Port COM17 -Seconds 45 -Out "$WLOG" 2>&1
 echo "--- key lines ($LOG) ---"
-grep -aE "SWEET GPU: (GVA|CP cfg|CP release|CP consumed|CP later|SECVID|SCM remote|zap OK|GPMU host|probe|init)" "$LOG" | tail -30
+grep -aE "SWEET GPU: (GVA|CP cfg|CP split|CP release|CP consumed|CP later|SECVID|SCM remote|zap OK|GPMU host|probe|init)" "$LOG" | tail -30

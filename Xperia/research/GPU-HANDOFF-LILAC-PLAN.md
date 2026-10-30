@@ -99,3 +99,19 @@ ready=0xBABEFACE，但 vendor 路径是 CP 执行。
 - vendor 先 `TLBIALL` 再使能 CB，并在每步 readback 校验；我们缺 TLBI
   全清与 readback 门禁（v342 可补 TLBI 这一安全项）。
 
+## 晚间判定树（20:00 后，有人值守）
+按 v340 →（可选 v338 对照）→ v341 顺序，日志关键行：
+`SHIM EL`、`SECVID cfg/trust/tsb_base/size/cntl`、`CP split A ... mi=`、
+`CP consumed/trustoff/fence/ME_CNTL/RBBM/ahb_err`。
+
+| 观察 | 结论 | 下一步 |
+|---|---|---|
+| v340 `consumed=1` 或 `trust=0` | CP 已取指 | 立即加 CP_MEM_WRITE+fence 验证（v342a），并准备 GPMU ring 路径 |
+| v340 consumed=0, trust=1（预期） | 旧顺序不行 | 发 v341 |
+| v341 `mi=1`（ME_INIT 被消费） | **转折点**：纯 ME_INIT 即可启动 CP | v342 = v341 的 A 周期 + GPMU ring + 0x66/fence；同时查 SECVID TSB 真值 |
+| v341 `mi=0` | CP 根本不取指 | 依序试 v342b：CB0 vendor 对齐（TCR/SCR/SACR/TLBIALL）/ 尝试把 ring 放进 TSB 窗口 / 复核 SCM resume 时序 |
+| `SHIM EL=2` | shim 在 EL2 | 战略转 shim 冷启动生产者（可 RBBM reset/全平台接管），XNU 只接管 handoff |
+| `SHIM EL=1` | 只能 XNU 路径 | 继续顺序/寄存器假设；RBBM reset 仍禁用 |
+| SECVID `tsb_base/size` 非零且窗口不含 0xFC000000 | TZ 限定安全取指窗口 | v342c：把 ring/固件/页表整体搬到 TSB 窗口内再试（不改 trust） |
+
+
