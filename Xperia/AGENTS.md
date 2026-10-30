@@ -200,6 +200,16 @@
 - 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
   `ca6ff550`。日志已归档 `research/logs/`。
 
+### 09:45 白天离线计划（手机不可达 12h）
+- 手机黑屏充电，无 adb/fastboot；期间**零实机操作**。
+- 离线四件事：
+  1) 文档归档（本节+Mac NOTES）；
+  2) 一键发弹脚本 `research/fire_retain.sh`（fastboot 检查→补丁→发
+     v332→读 COM→提示拍屏）；
+  3) 源码级分析：kgsl/sagit 的 secure CP 冷启动是否仍有可用路径
+     （重点：PAS+zap 后 TZ 对 CP_FW/CPZ 的授权、SCM 参数顺序、
+     trust 清零点）；
+  4) Android 恢复 runbook（newflasher，`.ta` 隔离，供晚上可选）。
 ### 09:30 热接力失败（手机熄屏充电）
 - `fastboot reboot` 后 Android 未起（90s 无 adb），屏幕黑、蓝灯充电；
   无法 adb reboot bootloader，手机停在不可达状态（需用户长按电源）。
