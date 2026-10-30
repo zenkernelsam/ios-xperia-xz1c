@@ -251,6 +251,17 @@
   5 个 GPU blob 全在、kernel 字段与新 shim 字节一致（b15902bd）、
   内核含 `CP split A` / `CP LIVE` 字符串。构建脚本
   `research/make_v341.sh`（Windows 一键：mkpayload+repack）。
+- **v342 已构建并打包（2026-10-30 09:43）**：
+  `research/shim-4k-v342-ringsplit-nozap-boot-gzdtb.img`，sha
+  `1239a26c`，kernel `05655d46`。= v341 + `sweetgpunozap=1`
+  （跳过我们自己的 PAS/ZAP；GPMU host、SCM resume、split ring 全保留）。
+  源码 diff 仅 12 行（已核）；镜像 cmdline/5 blob/内核字符串均已验证。
+  动机：TZ 已持 trust=1，我们的 zap 可能多余且其 auth_and_reset 会扰动。
+- **v341 可复现**：用 kernel `d45a7462` 重跑 `make_v341.sh` 得到与
+  `e7b81d46` 逐字节相同的镜像（pipeline 已闭环）。
+- **发弹顺序（20:00 后）**：v340 → v341 → v342 →（可选）v338；
+  一键 `CONFIRM=1 bash research/fire_tonight.sh`（自动 patch/boot/
+  COM 45s/相机截图/等 fastboot）。
 - **ADT 真相**：v340 payload 内嵌 ADT = `ios-xperia-xz1c/artifacts/
   lilac-v2.adt`（12868B，base）由 mkpayload 追加 5 条 GPU memory-map
   后变 13128B；已实测去掉条目后与原文件字节一致。打包**必须用
