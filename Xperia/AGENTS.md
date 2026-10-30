@@ -216,6 +216,45 @@
 - **Android runbook**：`research/ANDROID-RECOVERY-RUNBOOK.md`
   （`.ta` 实际 9 个，隔离后再 newflasher）。
 
+### 10:55 runbook 审计修正（离线，无设备操作）
+- **9 vs 8 `.ta` 差异已解**：第 9 个是 zip 内
+  `boot/Lilac_Docomo_XBootConfig_MiscTA.ta`；`flash/` 根本没有 `boot/`
+  目录（也无需解压，正好连 bootloader sin 一起隔离）。根目录 8 个已在
+  `flash/_holdback/`。
+- **newflasher 源码核实**（munjeni master + 本地 exe 字符串一致）：
+  `.ta` 只扫**工作目录根层**、不递归 → `fw/tadump/tadump_*.ta` 天然
+  不会被刷（不删、不改名，硬性红线不变）；`_holdback/` 在上一层也安全。
+- **旧答案序列 `n/a/n/n/n` 是错的**，实际提示顺序（update.xml 缺失时）：
+  ①GordonGate `n` ②keep userdata `n`（**n=擦除**，FBE 修复必需）
+  ③reboot `a` ④dump TA `n` → `printf 'n\nn\na\nn\n'`。
+  电量 <15% 会多一问 risk，须手动 `y`（`n`=中止刷写）→ 刷前充满。
+  且 reboot 问句里任何未列字符（含 `n`）=关机。
+- `update.xml` 不存在已确认 → keep-userdata 询问一定会出现（否则会按
+  默认 `keep_userdata=false` 擦除，行为相同但无从确认）。
+
+### 11:00 sagit 生产者源码到手 + v341 构建（离线）
+- **重大**：`research/ios_sagit/boot/bridge/gpu_handoff.cpp` 是 sagit
+  平台侧完整 A540 生产者（EFI 阶段）；`AdrenoStartup.h` 是 reset/start/
+  gpmu 的逐寄存器参考。我们驱动其实**已含完整 configure()/HGCG 表**，
+  真正差异在**顺序**：vendor 先 ME_INIT 单独跑通（RPTR 前进证 CP 活），
+  再 GPMU（经 CP ring 的 AGC + 0x5f 保护开关），最后在 zap 认证后以
+  第二周期发 `0x66/0x26 + 0x46 fence`，判据 fence==1 && trust==0。
+  我们此前（含 v340）把 0x66 放在 ME_INIT 前面。
+- **reset() 仍禁用**（红线）；vendor 也需要 ME halt+VBIF drain 后才
+  RBBM reset，我们不走。
+- **v341**：新增 boot-arg `sweetgpuringsplit=1`，ring 拆两周期，A 失败
+  直接打印并跳过 B。cmdline = v340 原串 + `sweetgpuringsplit=1`。
+- **打包路径已实测**：payload 在 boot header 的 **ramdisk 字段 `0x10`**
+  （不是 second stage；`0x18` 恒 0）。用 v340 往返重打包，字节完全一致
+  sha `9e4a79de`；`ramdisk_off=495616` 不变。工具
+  `research/repack_kernel_boot.py`。
+- v340 cmdline（从镜像 payload 0x48 提取，供复现）：
+  `serial=3 cpus=1 keepsyms=1 -noprogress -v rd=ufsroot0
+  unentitled_ios_sim_launch=1 ufsrw=1 rootrw=1 sweetfb_direct=2
+  sweetfb_noconsole=0 sweetar=180 sweetgpu=10 sweetgpupause=120
+  sweetgpmu=1 sweetgpmu2=0 sweetgpuresume=1 sweetgpugva=1
+  lilac_usbdbg=1 sweetgpustop=1`
+
 ### 晚间 A/B 清单（20:00 后，需用户在场/授权）
 - **TSB 假设已被源码否决**：vendor `a5xx_start`（reference/a5xx_gpu.c:888）
   确实写 `TSB_CNTL=0`、`TSB_TRUSTED_BASE/SIZE=0`，与我们的做法一致；

@@ -41,3 +41,49 @@ firmware initialized / **non-secure** / firmware quiesced。
 - 不写 SMR/S2CR bypass（曾导致充电界面）。
 - 不做 RBBM reset。
 - 任何新步骤前先 arm PON fastboot；失败必须 WDT 回 fastboot。
+
+---
+
+## 2026-10-30 源码级补充：sagit 生产者真实序列
+
+`research/ios_sagit/boot/bridge/gpu_handoff.cpp` + `drivers/gpu/QcomGPU/
+AdrenoStartup.h` 就是 saga 侧完整的 A540 冷启动/接管生产者。要点：
+
+### reset()（我们**禁用**，仅记录）
+前置：`MEControl&0x303==0x303` 且 `VBIFHalted&15==15`。随后
+`RBBM_SW_RESET_CMD=1→读→0`，再 halt，并校验 RBRead/RBWrite/
+ContextSwitch=0、trust≤1；再 `GPMU_CM3_SYSRESET=1` 清零 GPMU 状态。
+—— 即便有完整前置，我们仍按红线不执行。
+
+### start()（我们已基本照抄）
+1. 校验 CP 已 halt、VBIF drain、ring 空。
+2. `configure()`：~150 个 a5xx 寄存器（含 SECVID TSB 全零、
+   CP_PROTECT、ADDR_MODE=1、HGCG 表）——**我们已有完整表**。
+3. ME/PFP/RB 基址（64 位成对写）、ContextSwitch=0、
+   `RBControl=12|(2<<8)|(1<<27)`（32KB ring；我们 16KB ring 用 11）。
+4. 先 `VBIFHalt=0; MEControl=0` 释放，再下发 **ME_INIT 单独一包**并踢
+   WPTR，等 RPTR==cursor 且 Status/CPInterrupt 干净才算 CP 活。
+
+### gpmu()（关键差异）
+ME_INIT 退役后才经 **CP ring** 发 AGC：`0x5f(0)` 关保护 → `0x3f`
+从 GPU VA 执行 AGC 命令流（IRAM 0x8800 分块、odd parity）→
+`0x5f(1)` 恢复；然后 `GPMU_CM3_SYSRESET=0`，等 `GPMUReady==
+0xbabeface`。我们用 host 直写 AGC（`sweet_gpmu_host_boot`）已能让
+ready=0xBABEFACE，但 vendor 路径是 CP 执行。
+
+### 安全切换（我们此前顺序不同）
+在 zap PAS 认证**之后**再开第二个 ring 周期：
+`0x66(0)` + `0x26` + `0x46 CACHE_FLUSH_TS|IRQ`（写 fence=1），
+释放 CP，**成功判据 = fence==1 && TrustControl==0 && ring 排空**。
+即：ME_INIT/GPMU 先行，secure-mode 是给已运行的固件的一次事务；
+我们此前把 0x66 放在 ME_INIT 前面（v340 仍如此）。
+
+### lilac 落点
+- v340：现有顺序 + SCM pre-resume + SECVID dump + shim EL。
+- **v341（已构建待发）**：`sweetgpuringsplit=1` —— ring 拆两周期：
+  A) 仅 ME_INIT → 等 RPTR 前进（CP 活的首要证据）；
+  B) 若 A 成功：halt → 追加 0x66/0x26 + MEM_WRITE + 0x46 fence，
+     释放后判据 fence==1 && trust==0。A 失败则明确打印并跳过 B。
+- 日志关键字：`CP split A ... mi=`、`CP release`、`CP consumed=...
+  fence=... CP LIVE/no write`。
+
