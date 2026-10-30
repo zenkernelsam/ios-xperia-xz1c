@@ -200,6 +200,18 @@
 - 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
   `ca6ff550`。日志已归档 `research/logs/`。
 
+### 09:55 战略结论：sagit 用 EFI 阶段 GPU handoff
+- 读 `research/ios_sagit/docs/gpu/*`：他们在 **EFI 桥接阶段** 完成
+  CP/PFP/GPMU 初始化，再以 40 字节 `qcom,gpu-handoff`（含 bank0
+  页表/retained 状态）交给 XNU；`AdrenoSubmit::start()` 只是接管。
+- 与 vendor 一致：有 CONTENT_PROTECTION 时 trust 只能由 CP 在 ring
+  里 `CP_SET_SECURE_MODE` 切换——前提是 CP 已经能取指（安全域预载）。
+- 因此 lilac 的路只有两条：
+  A) **shim 阶段做 GPU 安全初始化**（若 shim 在 EL2 或有 TZ 通道，
+     先探明 CurrentEL 再决定实现）；
+  B) Android 恢复后用 **kexec 保留 GPU 状态**（普通 reboot 不保留）。
+- 今晚优先 A 的探针：shim 打印 CurrentEL + 只读 GPU/SMMU 状态；
+  若 shim 为 EL2，再试 trust/CP 初始化（必须先 arm PON fastboot）。
 ### 09:45 白天离线计划（手机不可达 12h）
 - 手机黑屏充电，无 adb/fastboot；期间**零实机操作**。
 - 离线四件事：
