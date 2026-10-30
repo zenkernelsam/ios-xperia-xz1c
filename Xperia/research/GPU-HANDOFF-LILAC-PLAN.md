@@ -87,3 +87,15 @@ ready=0xBABEFACE，但 vendor 路径是 CP 执行。
 - 日志关键字：`CP split A ... mi=`、`CP release`、`CP consumed=...
   fence=... CP LIVE/no write`。
 
+### SMMU CB0 与 vendor 的差异（v342 素材，未改）
+`gpu_smmu.h::initialize` 的 vendor 写法 vs 我们（sweet_gpu.c 的 CB0 块）：
+- TCR：vendor `(1<<23)|(2<<12)|(64-input)`，input 按其 IDR 取 40；
+  我们固定 `28|(1<<23)`（等价 36-bit）且表按 36-bit 构建。**自洽，
+  所以 ATOS 挂起不应归因于此**；若 v342 要对齐，必须同时改页表层级。
+- vendor 还写全局 `SCR0 |= 0x1c36`（先屏蔽 fault 相关位）、`0x1800=1`、
+  `0x1000=0x1f300`、`GR1_CBAR=1<<16` 与 `CBA2R=1`、`CBn_TTBCR2=...`
+  ——我们只写 SMR/S2CR/GR1/CB0，没有动词全局 SCR/SACR。
+  这些属 TZ 遗留全局寄存器，**默认不动**；仅作为 v342 有人值守候选。
+- vendor 先 `TLBIALL` 再使能 CB，并在每步 readback 校验；我们缺 TLBI
+  全清与 readback 门禁（v342 可补 TLBI 这一安全项）。
+

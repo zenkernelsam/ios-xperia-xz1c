@@ -244,6 +244,18 @@
   RBBM reset，我们不走。
 - **v341**：新增 boot-arg `sweetgpuringsplit=1`，ring 拆两周期，A 失败
   直接打印并跳过 B。cmdline = v340 原串 + `sweetgpuringsplit=1`。
+- **v341 已构建并打包（2026-10-30 09:36）**：
+  `research/shim-4k-v341-ringsplit-boot-gzdtb.img`，sha256 前缀
+  `e7b81d46`，kernel `d45a7462`（16,712,408B），payload 16,769,152B，
+  ramdisk_off 495616。镜像内已验证：cmdline 含 `sweetgpuringsplit=1`、
+  5 个 GPU blob 全在、kernel 字段与新 shim 字节一致（b15902bd）、
+  内核含 `CP split A` / `CP LIVE` 字符串。构建脚本
+  `research/make_v341.sh`（Windows 一键：mkpayload+repack）。
+- **ADT 真相**：v340 payload 内嵌 ADT = `ios-xperia-xz1c/artifacts/
+  lilac-v2.adt`（12868B，base）由 mkpayload 追加 5 条 GPU memory-map
+  后变 13128B；已实测去掉条目后与原文件字节一致。打包**必须用
+  lilac-v2.adt**（不能用 `research/ipsw-x/d22ap.adt`，它没有
+  dram-base，mkpayload 会报错）。
 - **打包路径已实测**：payload 在 boot header 的 **ramdisk 字段 `0x10`**
   （不是 second stage；`0x18` 恒 0）。用 v340 往返重打包，字节完全一致
   sha `9e4a79de`；`ramdisk_off=495616` 不变。工具
@@ -281,6 +293,11 @@
   `SECVID_TSB_CNTL/BASE/SIZE`（vendor 不动 TSB），保留 TZ/zap 配置；
   发弹后拍屏读 `CP consumed`。若仍 0，再跑 v333 读 EL。
 ### 晚间 A/B 清单（20:00 后，需用户在场/授权）
+- **v341（新增，第二发候选）**：
+  `research/shim-4k-v341-ringsplit-boot-gzdtb.img`（sha `e7b81d46`，
+  kernel `d45a7462`）= `sweetgpuringsplit=1` 双周期 ring
+  （先 ME_INIT 单独验证 RPTR 前进，再 0x66+0x26+0x46 fence）。
+  建议顺序：v340 → v338（可选对照）→ **v341**（顺序假设最强）。
 - A（只 XNU，安全）：长按电源→fastboot；`bash research/fire_retain.sh`
   → 拍照读 `SHIM EL=` 与 `RETAIN …`；WDT 自动回 fastboot。
 - B（救 Android）：按 runbook 进绿灯 flash mode → newflasher 全量重刷
