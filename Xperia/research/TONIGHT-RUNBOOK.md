@@ -23,7 +23,8 @@ done
 ```
 
 期望前缀：v340 `9e4a79de` / v341 `e7b81d46` / v343 `88f14067` /
-v344 `a25855ab` / v342 `1239a26c` / v338 `dce4f1b2`。
+v344 `a25855ab` / v342 `1239a26c` / v338 `dce4f1b2` /
+v345 `4531b3b1` / v346 `f1f28b23`。
 不一致 → 停止，先查文件被谁覆盖。
 
 相机自检（可选）：`curl -m 5 http://192.168.68.60:4747/cam/1/af`。
@@ -53,6 +54,8 @@ CONFIRM=1 bash research/fire_tonight.sh
 | v344 | a25855ab | | | |
 | v342 | 1239a26c | | | |
 | v338 | dce4f1b2 | | | |
+| v345 | 4531b3b1 | | | |
+| v346 | f1f28b23 | | | |
 
 信标解码（y≈390，左→右；绿=1 红=0）：
 b0 consumed / b1 trustoff / b2 ME==0x404 / b3 scratch 写入 / b4 页表。
@@ -68,8 +71,8 @@ b0 consumed / b1 trustoff / b2 ME==0x404 / b3 scratch 写入 / b4 页表。
 | 观察 | 结论 | 动作 |
 |---|---|---|
 | 任一发 `consumed=1` 或信标 b0=1 | CP 已取指 | 其余镜像可跳过；直接进入 §4 |
-| v341 `mi=1` | ME_INIT 即可启动 CP | v343/v344 仍跑（顺序对照），之后做 v345（见 §4） |
-| v341 `mi=0` 且 v343 也 0 | 与 0x66 位置/周期无关 | 跑 v344（IRAM 读回）；全 F → CP 核不可访问，转 CB0/TSB/SCM 方向 |
+| v341 `mi=1` | ME_INIT 即可启动 CP | v343/v344 仍跑（顺序对照）；CP 活后另建 v347（DMA 探针，见 §4） |
+| v341 `mi=0` 且 v343 也 0 | 与 0x66 位置/周期无关 | 跑 v344（IRAM 读回）；随后 v345（CB0 对齐）、v346（TSB 窗口） |
 | v342 比 v341 好 | 我们的 ZAP 有害 | 后续镜像一律带 `sweetgpunozap=1` |
 | `SHIM EL=2` | shim 在 EL2 | 记下；下次做 shim 冷启动生产者（可 RBBM reset） |
 | SECVID tsb_base/size 非零且不含 0xFC000000 | TZ 限定安全窗口 | 准备 v346：ring/固件搬进 TSB 窗口 |
@@ -77,7 +80,7 @@ b0 consumed / b1 trustoff / b2 ME==0x404 / b3 scratch 写入 / b4 页表。
 ## 4. 出现 CP LIVE 之后的下一步（预留）
 
 1. 立即拍照 + 存日志，更新 AGENTS「当前状态」。
-2. 用 v341 的 B 周期已验证 MEM_WRITE+fence；下一步 v345：
+2. 用 v341 的 B 周期已验证 MEM_WRITE+fence；下一步建 v347：
    split + 真实 DMA 探针（Fill32/Copy32 + 读回校验），再 GPMU ring 路径。
 3. 之后才谈 40B handoff 与 IOGPU/Metal（移植清单见
    `GPU-HANDOFF-LILAC-PLAN.md` 末尾）。

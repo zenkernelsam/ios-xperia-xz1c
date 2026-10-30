@@ -289,8 +289,17 @@
   v341（d45a7462，未激活参数时行为等同 v340）。cmdline = v340 +
   `sweetgpurm=1`：用 CP IRAM 写口（0x82F/0x830、0x82A/0x82B）直载
   PM4/PFP 并读回，判断 CP 核是否可访问（全 F=核未上电/被挡）。
+- **v345/v346 已构建打包（2026-10-30 10:24，kernel `c0dd088f`）**：
+  - v345 `shim-4k-v345-cb-boot-gzdtb.img` sha `4531b3b1`：
+    `sweetgpucb=1`，按 sagit `gpu_smmu.h::initialize` 对齐 SMMU CB0：
+    SCR0|0x1c36、SMR0 清、CB0 关→配 CBAR0=0x1f300、CBA2R0=1、
+    **TCR 补 SH0=(2<<12)**、TLBIALL+TLBSYNC、CB 使能 0x1167、
+    S2CR0=0、SMR0=valid；每步读回并打印 `CB vendor ...`。
+  - v346 `shim-4k-v346-tsbap-boot-gzdtb.img` sha `f1f28b23`：
+    `sweetgputsbap=1`，把 SECVID TSB 指向 `0xFC000000/8MB`（不改
+    CNTL），打印 before/after，验证「安全取指窗口=TSB」假设。
 - **发弹顺序（20:00 后）**：v340 → v341 → v343 → v344 → v342 →
-  （可选）v338；一键 `CONFIRM=1 bash research/fire_tonight.sh`。
+  v338 → v345 → v346（一键脚本已按此序）。
 - **ADT 真相**：v340 payload 内嵌 ADT = `ios-xperia-xz1c/artifacts/
   lilac-v2.adt`（12868B，base）由 mkpayload 追加 5 条 GPU memory-map
   后变 13128B；已实测去掉条目后与原文件字节一致。打包**必须用

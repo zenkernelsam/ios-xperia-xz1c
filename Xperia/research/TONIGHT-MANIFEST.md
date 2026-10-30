@@ -8,6 +8,8 @@
 | shim-4k-v343-minit-first-boot-gzdtb.img | 88f14067c11505ab | see AGENTS | single cycle, ME_INIT first |
 | shim-4k-v344-rm-boot-gzdtb.img | a25855ab7c07c04d | see AGENTS | direct CP IRAM load probe |
 | shim-4k-v342-ringsplit-nozap-boot-gzdtb.img | 1239a26cfed9cb6e | see AGENTS | v341 without our PAS/ZAP |
+| shim-4k-v345-cb-boot-gzdtb.img | 4531b3b179bebef1 | c0dd088f | vendor-exact SMMU CB0 (TCR SH0, SCR0/CBAR/CBA2R, TLBIALL) |
+| shim-4k-v346-tsbap-boot-gzdtb.img | f1f28b23e33b94dc | c0dd088f | TSB window = 0xFC000000 aperture hypothesis |
 
 ## 屏幕信标解码（y≈390，左→右 5 格；绿=1，红=0）
 - b0 绿：CP consumed（RPTR==WPTR；split 模式只在 B 周期有包时为 1）

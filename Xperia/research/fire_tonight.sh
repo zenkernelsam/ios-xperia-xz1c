@@ -23,6 +23,8 @@ if [ ${#IMGS[@]} -eq 0 ]; then
 		research/shim-4k-v344-rm-boot-gzdtb.img
 		research/shim-4k-v342-ringsplit-nozap-boot-gzdtb.img
 		research/shim-4k-v338-el-secvid-boot-gzdtb.img
+		research/shim-4k-v345-cb-boot-gzdtb.img
+		research/shim-4k-v346-tsbap-boot-gzdtb.img
 	)
 fi
 
