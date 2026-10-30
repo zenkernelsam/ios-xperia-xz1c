@@ -6194,3 +6194,34 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   PMIC 判定进 E1F4。**无人值守时不要连续高频复位**。
 - 待用户在家长按电源恢复 fastboot 后再继续；下一步仍为
   halt→RBCCU→configure 段的源码级二分。
+
+## >>> 2026-10-31 师兄战略情报（落档 0238c014）：阶段定位纠偏 <<<
+
+> 三条路均已验证："GPU 驱动起来"有解；lilac 走 sagit 原生 Metal。
+
+### 三条已验证 GPU 路径（选型定案）
+| 路径 | 代表 | GPU | 实绩 |
+|---|---|---|---|
+| 原生 Metal | ios_sagit | A540（lilac 同款） | 合成器 22 笔 GPU 作业、GPU surface→DPU 零拷贝上屏全对、自研 AIR→NIR→a5xx 编译器 |
+| Turnip+metal2vulkan | data-a-live (pandora/SM8850) | A840 | GPU 合成 ~110fps@120Hz、CI 交叉编译 |
+| 同上 | ios-flame (Pixel4) | A640 | iOS16.7.16 合成 20-26fps、wland WiFi/USB 网/SSH |
+
+### 最深发现：我们的阶段定位可能错了
+- sagit 把 **PAS+ZAP+SMMU+GPU 时钟全部放在 UEFI 桥阶段**（XNU 之前），
+  内核只收 40B `qcom,gpu-handoff` 接管活硬件；桥内先跑 CP 自检
+  （Fill32/Copy32+timestamp）再交接。
+- 我们在内核 `bsd_init` 期做 PAS/zap → **ABL 刚交权的上下文 PAS 才认**。
+  lilac 有 XFL shim 槽位，此架构可直接搬。
+- **方向调整**：停止内核内 PAS/zap 磕碰；主攻 **shim 阶段 GPU 生产者**
+  （时钟/电源/NoC → SMMU bank0 → 认证 ZAP → CP ME_INIT+GPMU →
+  quiesce → 40B handoff）。这很可能是 CP 一直不取指的真正原因。
+
+### v324 卡死正解（两处独立印证）
+- SCM 被中断时按 Linux 续传：**x0=1 + x6=monitor 返回的 cookie，
+  x1-x5/x7 不变**。sagit `Transport::invoke` 与 Bergamota `9c43ca4`
+  一致；我们此前把 args6 塞进 x6 正是踩坑点。
+
+### 分工
+- **lilac → sagit 原生 Metal**（唯一同 A540）。
+- elden → Turnip（A830/a8xx），用 data-a-live CI 链 + vktest/mtltest。
+- 三仓已入库：ios-flame、hakios-metal、hakios-xnu-kernel；配方按桥架构重写。
