@@ -131,3 +131,15 @@ split ring 保留）。纯单变量，日志会打印 `zap skipped`。
   直接复用其 Metal/IOGPU 栈，需要评估 kernelcache 注入模型或把
   核心（AdrenoSubmit/Pipeline/Mapper）裁剪进 bsd/dev。
 - 该工作在 CP 取指成功前没有意义；先按判定树推进 CP。
+
+### CP 打通后的 IOGPU/Metal 移植清单（sagit 文档索引）
+1. **IOGPU 桥**：`docs/gpu/native-iogpu.md`——IOSurface 导入、作业私有
+   页表、原生准入门控、Mercury 初始化；先在 QEMU/offline 过编译。
+2. **Metal 桥**：`docs/gpu/metal.md`——AIR/metallib AOT+JIT、Render/Compute
+   编码、纹理/sampler、常量区、IOSurface 纹理与混合状态。
+3. **显示**：零拷贝 DPU scanout 我方已验；需把 IOGPU framebuffer 与
+   DPU 绑定（sagit `ui-render-handoff.json` 可作契约参考）。
+4. **交付模型选择**：sagit = kext 注入 iOS18 kernelcache；我方要么
+   kernelcache 注入，要么把核心 C++ 裁剪进 bsd/dev（需评估 XNU 内核
+   内 C++ 支持与体积）。
+5. **验收**：先 hello triangle（离屏），再 SpringBoard 合成出主页。
