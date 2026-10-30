@@ -6225,3 +6225,27 @@ QCA6390 Wi-Fi in progress. Secondary reference.
 - **lilac → sagit 原生 Metal**（唯一同 A540）。
 - elden → Turnip（A830/a8xx），用 data-a-live CI 链 + vktest/mtltest。
 - 三仓已入库：ios-flame、hakios-metal、hakios-xnu-kernel；配方按桥架构重写。
+
+## >>> 2026-10-31 01:10 里程碑：shim 阶段 PAS 成功 + 内核稳定平台建立 <<<
+
+- **shim/gpu.c 已落地**（SCM 含 x6 cookie 续传；ADT 解析 memory-map；
+  MDT/SEG → init_image/mem_setup/auth_and_reset），loader 在跳 XNU 前
+  调用，`shimgpu=1` 门控；屏幕显示：
+  `PAS init/setup/auth st=0 v=0` → **GPU PAS OK at shim stage（EL1）**。
+- **早死回归定位并修复**：新内核 probe 后 ~5s 整机复位 = 在 GPMU
+  reload 之后又执行 sagit cold CM3 reset（把 GPMU 打死），随后
+  RBCCU/SP 上电 AHB 卡死。`sweetgpunocold=1` 后内核**完整跑完 probe**
+  （到 holding console 120s），屏幕完整可读。
+- **微码直载打通**：`sweetgpurm=1` → `AHB ucode rd me=0x7a.. pfp=0x1b..`
+  （IRAM 真实读回）；但 `CP split A mi=0`，CP 仍不取指；
+  ME_CNTL=0x404、RBBM=0xc00003c1、ahb_err=0x13d0、SMMU 无 fault。
+- **已排除**：SMMU CB0 vendor 对齐（v368 无变化）、ATOS（无 fault）、
+  pre-resume、gpmu2、显示参数、cold、SMMU 重配。
+- **当前镜像**：v365 `shim-4k-v365-shim-nocold`（PAS+全 probe 稳定）、
+  v366 split、v367 rm+split、v368 +cb；均 nocold+gpmu2+shim PAS。
+  结果一致：consumed=0 / trust=1 / ME=0x404。
+- **下一步候选**：① 仅剩的 vendor 正规步骤 = `startup.reset()`
+  （RBBM_SW_RESET，前置 ME halt+VBIF drain 已满足）——但属既有红线，
+  需用户批准；② 把 CP 初始化也搬进 shim（sagit 完整生产者），
+  在 ABL 刚交权窗口内做；③ 查 TZ 是否在 ABL 阶段已把 CP 置于安全态
+  （trust=1 来源），再决定清除路径。
