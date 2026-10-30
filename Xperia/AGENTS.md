@@ -6141,3 +6141,29 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   curl example: `curl -H "Authorization: token $GH_TOKEN"
   https://api.github.com/repos/zenkernelsam/ios-xperia-xz1c/actions/artifacts`
 
+
+## >>> 2026-10-30 深夜实机：Docomo 修复的副作用与 GPU 早死真相 <<<
+
+- **Docomo 修复**：newflasher 全量重刷（v58，答案 `n,a,n`）成功，
+  Android 复活、adb 可用。**但 iOS 根就在 userdata**（`sweet_ufs.c`
+  默认 `ufsroot=userdata`）→ 被 `userdata.sin` 刷空。
+- **根恢复**：`ios16-root-lilac.img` → sparse（12.1GB, 27695 chunks,
+  4,194,304×4K）→ `fastboot -S 512M flash userdata` 23/23 OKAY（337s）。
+  之后 v238 验证：COM17 ~40s、478KB 日志、`CP consumed=0 trust=0x1`。
+- **新内核“早死”现象**：v338/v340/v341/v343/v342/v349/v350 全部在
+  USB 枚举后 ~5 秒复位回 fastboot，COM 只到 ~13KB，停在
+  `CP halt=1 ... trust=0x1` 之后（RKCCU/SP 上电/configure 段）。
+  旧 v238 内核同环境完整跑完 300s——**是新内核回归**。
+- **已排除**：ATOS 不再是问题（v340 日志：`ATOS 0xfc000000 -> PAR=0
+  ATSR=0x1 OK`）；pre-CP SMMU 重配（v349 gate off 后仍死）；SECVID；
+  SCM pre-resume 返回 `0xFFFFFFFE`（失败，应移除该参数；resume2 0/0）。
+- **已定位因素 1**：`sweetgpmu2=0`（v340 起）导致 zap 后 GPMU 冷死
+  （halt 行 `gpmu=0/0 cm3=1`）；改 gpmu2=1 后恢复 `0xbabeface`，
+  但仍复位 → 还有第二个差异。
+- **日志通道**：已实现 `sweetlogdump=1`（v348，sha `103fe116`）：启动时
+  回放 userdata 尾部持久环；配合 `sweetlog=0` 可读上一发。但当前环每次
+  boot 被 10s 首刷重写，只能存 ~10KB；后续可改为跨 boot 追加。
+- **镜像**：v349 `d21a1719`（split, 无 reinit/无 pre-resume）、
+  v350 `b5c84728`（v349 + gpmu2=1）；均仍早死。
+- **下一步**：源码级 diff v238 旧内核 vs 当前，聚焦 halt→RBCCU→
+  configure 段新增写；逐个 gate 复现。**手机已在 fastboot，无绿灯**。
