@@ -298,8 +298,14 @@
   - v346 `shim-4k-v346-tsbap-boot-gzdtb.img` sha `f1f28b23`：
     `sweetgputsbap=1`，把 SECVID TSB 指向 `0xFC000000/8MB`（不改
     CNTL），打印 before/after，验证「安全取指窗口=TSB」假设。
+- **v347 已构建打包（2026-10-30 10:29，kernel `4a6a4df1`）**：
+  `research/shim-4k-v347-dma-boot-gzdtb.img` sha `09ef919a` =
+  `sweetgpuringsplit=1 sweetgpudma=1`：split B 周期追加真实 DMA 探针
+  （CP_MEM_WRITE 填 64 词 → CP_MEM_TO_MEM 拷贝 → 0x12/0x26 →
+  0x46 fence），CPU 端校验 64/64 并打印 `CP DMA copy ok=64/64`。
+  仅在 split A（`mi=1`）成立后才有意义。
 - **发弹顺序（20:00 后）**：v340 → v341 → v343 → v344 → v342 →
-  v338 → v345 → v346（一键脚本已按此序）。
+  v338 → v345 → v346 → **v347**（脚本已按此序，共 9 发）。
 - **ADT 真相**：v340 payload 内嵌 ADT = `ios-xperia-xz1c/artifacts/
   lilac-v2.adt`（12868B，base）由 mkpayload 追加 5 条 GPU memory-map
   后变 13128B；已实测去掉条目后与原文件字节一致。打包**必须用
