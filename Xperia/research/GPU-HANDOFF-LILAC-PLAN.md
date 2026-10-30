@@ -158,3 +158,37 @@ split ring 保留）。纯单变量，日志会打印 `zap skipped`。
 - 前置：CP 必须真实执行（本晚 v340-v344 目标）；否则 IOGPU 无硬件可谈。
 - 预估：先接 AdrenoSubmit+AdrenoMMU+QcomGPUMapper（≈3k 行）做
   Fill32/timestamp 真机闭环，再上 Native/Pipeline（≈6k 行）。
+
+---
+
+## 2026-10-31 阶段纠偏：ZAP/PAS 搬到 shim（依据师兄 0238c014）
+
+### 实测事实
+- 屏幕读回：**SHIM EL = 1（EL1）**，PHYS base=0x9F800000，
+  VIRT=0xFFFFFFF006000000，ENTRY=0xFFFFFFF007427488。
+  sagit 的桥在 EL2；我们在 EL1，但 SCM 走 SMC conduit 在 EL1 合法
+  （Linux qcom_scm 同级），PAS/ZAP 可在 shim 阶段发起。
+- v324 卡死正解：SCM 被中断续传 = **x0=1 + x6=cookie（monitor 返回），
+  x1-x5/x7 不变**；此前把 args6 放 x6 是错误。
+
+### 新主路径（lilac）
+1. **shim 阶段 GPU 生产者**（在 XNU 之前）：
+   a. MMIO：GPU 0x05000000/0x40000、SMMU 0x05040000/0x10000、
+      GPUCC 0x05065000；shim 已有 MMU，直接 map device。
+   b. 时钟/电源：GPUCC PLL + GX/CX GDSC（沿用内核已验证序列）。
+   c. SMMU bank0：TTBR/TCR/CBAR/SMR/S2CR（沿用内核已验证块）。
+   d. PAS：init_image/mem_setup/auth_and_reset（ZAP blob 从 payload
+      读，carveout 0x95200000+0x2000，与内核版相同）。
+   e. CP：ME/PFP base + ME_INIT + GPMU（host 或 ring）+ quiesce。
+   f. 生成 40B `qcom,gpu-handoff` 写入 ADT /chosen 交给 XNU。
+2. XNU 只做校验 + 接管（后续 Metal 栈来自 sagit）。
+
+### 为什么可能解决 CP 不取指
+- ABL→shim 的信任上下文尚未被 XNU/BSD 初始化扰动；
+  TZ 对 PAS/ZAP 的判定可能只在“平台刚交接”窗口内成立。
+
+### 下一步（shim 代码，待做）
+- 新增 `shim/gpu.c`：SCM 封装（含 x6 cookie 续传）、PAS、ZAP 载入、
+  GPUCC/SMMU 初始化、屏幕/UART 打印每一步结果。
+- 先做 **PAS-only 探针**：只 init_image/mem_setup/auth_and_reset，
+  屏幕打印 status；成功即证明“阶段”假设。
