@@ -217,6 +217,12 @@
   （`.ta` 实际 9 个，隔离后再 newflasher）。
 
 ### 晚间 A/B 清单（20:00 后，需用户在场/授权）
+- **TSB 假设已被源码否决**：vendor `a5xx_start`（reference/a5xx_gpu.c:888）
+  确实写 `TSB_CNTL=0`、`TSB_TRUSTED_BASE/SIZE=0`，与我们的做法一致；
+  v337/v338 保留 TSB 只是为了读真值，不再当破局点。
+- **新顺序假设 v340**：kgsl 是 **SCM resume(0,13) 在 zap PIL 之前**，
+  我们原先相反。已加 `SCM pre-resume`（受 `sweetgpuresume=1` 控制），
+  晚上在 v338 之后测。
 - **今晚第一发 v338（合并版）**：
   `research/shim-4k-v338-el-secvid-boot-gzdtb.img`（sha `dce4f1b2`）
   = 新 shim（打印 `SHIM EL=`）+ kernel v336（不写 TSB + 只读 SECVID dump
