@@ -747,6 +747,12 @@ tb322fc-linux-kernel（Y700 已入库）。
 
 ---
 
+## 📷 摄像头固定协议（2026-10-31，用户强调，必读）
+**override → AF → 2s → MJPEG 视频流抽帧**；禁止连拍单帧；
+`frame.jpg` 仅兜底；`grab_cam.py` 永久停用。
+完整流程与抽帧代码见 `research/CAMERA-PROTOCOL.md`。
+DroidCam busy 时唯一解：`/override` 后重来。
+
 ## 🔴 路径硬约束（2026-10-29，永久有效）
 
 - **绝对禁止读写 Windows `C:\Users\Cisco He\Desktop`**（即将被永久清除）。
