@@ -223,6 +223,11 @@
 - **新顺序假设 v340**：kgsl 是 **SCM resume(0,13) 在 zap PIL 之前**，
   我们原先相反。已加 `SCM pre-resume`（受 `sweetgpuresume=1` 控制），
   晚上在 v338 之后测。
+- **今晚首选 v340（全合并）**：
+  `research/shim-4k-v340-preresume-boot-gzdtb.img`（sha `9e4a79de`，
+  kernel `5a17ab6a`）= 新 shim EL 打印 + SECVID 只读 dump + 不写 TSB
+  + **SCM pre-resume（zap 之前）** + CP consumed。一发回答全部问题。
+- **v338**（sha `dce4f1b2`）作为无 pre-resume 对照。
 - **今晚第一发 v338（合并版）**：
   `research/shim-4k-v338-el-secvid-boot-gzdtb.img`（sha `dce4f1b2`）
   = 新 shim（打印 `SHIM EL=`）+ kernel v336（不写 TSB + 只读 SECVID dump
