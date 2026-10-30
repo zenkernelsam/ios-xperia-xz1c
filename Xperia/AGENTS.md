@@ -1,5 +1,22 @@
 # AGENTS.md — Sony SO-02K (Xperia XZ1 Compact / lilac) 工作日志
 
+## 📷 摄像头（DroidCam）唯一正确流程（2026-10-31 用户硬性要求）
+
+**每次抓屏必须：`/override` → `/cam/1/af` → 等 2 秒 → MJPEG 视频流 → 抽帧。**
+连拍单帧 (`frame.jpg` x N) 是错误用法；`grab_cam.py` **永久停用**。
+
+```bash
+CAM=http://192.168.68.60:4747
+curl -m 5 "$CAM/override"; sleep 1      # 踢掉残留会话（busy 的唯一解）
+curl -m 5 "$CAM/cam/1/af"; sleep 2      # 自动对焦 + 等镜头收敛
+curl -m 45 -o out.mjpeg "$CAM/video?1280x720"
+# 从 out.mjpeg 中按 ff d8 ... ff d9 抽 JPEG，每 5 帧存一张
+```
+
+- 抽帧代码与排障（busy/糊/横屏 rotate 90）见 `research/CAMERA-PROTOCOL.md`。
+- `frame.jpg` 仅作视频流失败时的单次兜底。
+- 读图前把照片 rotate(90, expand=True)。
+
 > 本文件是跨会话交接的**权威状态记录**。接手前先读 `## 当前状态` 和 `## 红线`。
 > 每完成一个里程碑更新 `## 当前状态` 并在 `## 变更日志` 追加一条。沟通用简体中文。
 
@@ -746,12 +763,6 @@ tb322fc-linux-kernel（Y700 已入库）。
   `C:\Users\Cisco He\Desktop`。
 
 ---
-
-## 📷 摄像头固定协议（2026-10-31，用户强调，必读）
-**override → AF → 2s → MJPEG 视频流抽帧**；禁止连拍单帧；
-`frame.jpg` 仅兜底；`grab_cam.py` 永久停用。
-完整流程与抽帧代码见 `research/CAMERA-PROTOCOL.md`。
-DroidCam busy 时唯一解：`/override` 后重来。
 
 ## 🔴 路径硬约束（2026-10-29，永久有效）
 
