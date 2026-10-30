@@ -6333,3 +6333,13 @@ QCA6390 Wi-Fi in progress. Secondary reference.
 - 已按 vendor 顺序修正 reset：halt+drain 校验 → RBBM_SW_RESET →
   CM3 reset；v376/v381 已用新 shim 重打包（02:11）。
 - 等用户恢复 fastboot + 批准 A 后执行。
+
+### 02:36 v387/v388 决定性证据（长停留+中途AF后可读屏）
+- v387（auth→shutdown→resume）：`RES st=FFFFFFFE`、`mi=0 me=0x404`。
+- v388（加打印）：`SHUT st=0`（成功）→ 阶段回 Empty，但 **RES 仍
+  FFFFFFFE（Invalid）** → 不是阶段问题，是 TZ 安全态拒绝 resume
+  （文档要求“非安全状态”）。
+- 结论：trust=1 只能由 CP 执行 `SET_SECURE_MODE` 退出；CP 要跑必须先
+  **reset 到已知停止态**（kgsl/sagit 的 RBBM_SW_RESET）。所有非红线
+  路径已穷尽。
+- 摄像头成功要素：结果页停留 12s + 录流中途再次 `/af`；帧清晰可读。
