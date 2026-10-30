@@ -114,6 +114,14 @@ ready=0xBABEFACE，但 vendor 路径是 CP 执行。
 | `SHIM EL=1` | 只能 XNU 路径 | 继续顺序/寄存器假设；RBBM reset 仍禁用 |
 | SECVID `tsb_base/size` 非零且窗口不含 0xFC000000 | TZ 限定安全取指窗口 | v342c：把 ring/固件/页表整体搬到 TSB 窗口内再试（不改 trust） |
 
+### v342 预置（`sweetgpunozap=1`）
+动机：TZ 已把 trust 置 1（说明安全域已处理 GPU）；我们的 PAS/ZAP
+round-trip 可能不是 CP 取指的前提，反而其 `auth_and_reset` 会扰动状态。
+v342 = v341 + **跳过 sweet_zap_load**（GPMU host 保留、SCM resume 保留、
+split ring 保留）。纯单变量，日志会打印 `zap skipped`。
+判定：若 v342 的 `CP split A mi=1` 而 v341 `mi=0`，说明 zap 反而有害；
+若都 0，说明与 zap 无关，转向 CB0/TSB/SCM 方向。
+
 
 
 ## 后续（CP 打通之后）—— Metal/IOGPU 路线备注
