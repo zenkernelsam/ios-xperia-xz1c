@@ -217,6 +217,11 @@
   （`.ta` 实际 9 个，隔离后再 newflasher）。
 
 ### 晚间 A/B 清单（20:00 后，需用户在场/授权）
+- **首要（新假设）v335**：`research/shim-4k-v335-notsb-boot-gzdtb.img`
+  （sha `29219aec`，kernel `9f6d5596`）——不再清零
+  `SECVID_TSB_CNTL/BASE/SIZE`（vendor 不动 TSB），保留 TZ/zap 配置；
+  发弹后拍屏读 `CP consumed`。若仍 0，再跑 v333 读 EL。
+### 晚间 A/B 清单（20:00 后，需用户在场/授权）
 - A（只 XNU，安全）：长按电源→fastboot；`bash research/fire_retain.sh`
   → 拍照读 `SHIM EL=` 与 `RETAIN …`；WDT 自动回 fastboot。
 - B（救 Android）：按 runbook 进绿灯 flash mode → newflasher 全量重刷
