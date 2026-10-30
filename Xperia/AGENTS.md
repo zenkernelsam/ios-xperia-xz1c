@@ -6257,3 +6257,15 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   GPUCC/GDSC/PLL/RCG 并打印 TRUST/TSB/ME/STATUS，便于判断 TZ 安全态。
 - **用户要求**：不要进 Android/iOS 系统（橙灯）也不要充电界面（绿灯）；
   发射前必须确认 fastboot，且只在用户在场时。
+
+### 01:22 无人值守安全网：shim 早期 PON fastboot 路由（已验证）
+- `shim_main` 最前面无条件写 PMIC PON `0x8f=0x06`（拆线前/清屏前），
+  并打印 route_before/after；内核 `sweet_gpu_probe` 里的同项保留。
+- **实测 v372**：shim 在 GPU2 页读 SECVID 处挂住（屏幕停在
+  `GPU PWR cx=A0222000 ... PLL lock=1 RCG ok` 之后），随后复位
+  **直接回到 fastboot（BH905ND69G）**，没有进 Android/充电界面。
+- 说明 reset→fastboot 安全网成立；但 **shim 读 SECVID 会卡**：PM8005
+  S1/S4 轨没开（内核 level2 才开）。v373 已在 shim 里先开 S1/S4
+  （`0x1446/0x1d46=0x80`），待 USB 恢复后实测能否读到 TRUST/TSB/ME。
+- **USB 抽风**：fastboot 序列号出现 `????` 或 patch 连续 0/2 时，
+  需用户拔插一次 USB；不要连续盲发。
