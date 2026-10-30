@@ -6269,3 +6269,15 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   （`0x1446/0x1d46=0x80`），待 USB 恢复后实测能否读到 TRUST/TSB/ME。
 - **USB 抽风**：fastboot 序列号出现 `????` 或 patch 连续 0/2 时，
   需用户拔插一次 USB；不要连续盲发。
+
+### 01:28 v374：shim PAS+上电+干净交接（已验证）
+- shim：PON 路由 → PAS 三步 OK → PM8005 S1/S4 → GPUCC/GDSC/PLL/RCG
+  全部成功（屏幕 `GPU PWR cx=A0222000 gx=A02220.. PLL lock=1 RCG ok`）。
+- SECVID 读取在 shim 仍会卡（需完整 GPMU/zap 后），已从 shim 移除。
+- 交接 XNU 正常：COM17 ~45s、日志稳定、`probe level 1`；
+  约 140s 后看门狗复位 **自动回 fastboot**（PON 安全网两次实测通过）。
+- **USB 句柄抽风的修复法**：`fastboot reboot bootloader` 后再 patch，
+  立即恢复 2/2（比拔线快）。
+- 下一步（B 路线）：把 sagit 完整 CP 生产者搬进 shim：
+  SMMU identity + CB0 → ring/ucode 缓冲 → IRAM 微码 → RB_BASE/INSTR_BASE
+  → ME_INIT → 轮询 RPTR/consumed，屏幕分步打印。
