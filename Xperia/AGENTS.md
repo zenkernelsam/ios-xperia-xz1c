@@ -6294,3 +6294,11 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   VBIF drain 已校验 + 空 ring/trust<=1 校验 + GPMU CM3 reset）。
   属既有红线，**待用户明确批准**。
 - PON 安全网继续有效：所有 run 结束都回 fastboot。
+
+### 01:47 v378/v379：TSB 清零与 configure 子集均无效
+- v378（shim 清 TSB + addr-mode，读回 base=0 size=0）：`mi=0 me=0x404`。
+- v379（shim 写 CP_ADDR_MODE/PROTECT/MEQ/ROCIU/CHICKEN/AHB）：同样 `mi=0`。
+- 至此：shim 阶段 PAS/上电/SMMU/IRAM 微码/GPMU/TSB/configure 全做过，
+  CP 仍处于「复位/安全保持」（ME=0x404，halt 不再 latch）。
+- **结论**：必须执行 vendor 的 `startup.reset()`（RBBM_SW_RESET）或获得
+  TZ 侧非安全释放；v376（shimrst=1）已备好，等待红线批准。
