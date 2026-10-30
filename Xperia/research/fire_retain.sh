@@ -4,7 +4,7 @@
 # usage: fire_retain.sh [image]
 set -u
 cd "$(dirname "$0")/.." || exit 1
-IMG="${1:-research/shim-4k-v332-retain-boot-gzdtb.img}"
+IMG="${1:-research/shim-4k-v333-shimel-boot-gzdtb.img}"
 TAG=retain
 LOG="/tmp/$TAG-com.log"
 WLOG=$(cygpath -w "$LOG" 2>/dev/null || echo "$LOG")

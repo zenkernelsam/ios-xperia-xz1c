@@ -6,7 +6,8 @@
 ## 前置（硬性）
 1. 手机进 **绿灯 flash mode**：关机后按住 **音量下** 插 USB。
 2. 固件包：`SO-02K_47.1.F.1.105_1311-8845_R14B.zip`（本仓库根）。
-3. **隔离**：把 `*.ta`（8 个）与 `partition/` 移到 `flash/_holdback/`。
+3. **隔离**：把 `*.ta`（实际 9 个，以 zip 列表为准）与 `partition/` 移到
+   `flash/_holdback/`。
    `.ta` 会写 Trim Area，`master-reset.ta` 可能清 unlock → Docomo 重锁。
 4. 确认 `flash/` 中无 boot/xfl 相关 sin（O_77 exploit + P_114 ABL 不受影响）。
 

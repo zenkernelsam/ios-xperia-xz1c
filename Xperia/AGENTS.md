@@ -200,6 +200,27 @@
 - 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
   `ca6ff550`。日志已归档 `research/logs/`。
 
+### 10:45 白天离线产物（已完成）
+- **shim EL 探针**：Mac 主源 `shim.c` 在 `loader_boot` 前加
+  `con_hex("SHIM EL", CurrentEL>>2&3)`；Mac shim 源已同步到 D: 仓并在
+  WSL 交叉编译（Image.gz-dtb 488103B），与 retained 探针 payload 合成
+  **v333**：`research/shim-4k-v333-shimel-boot-gzdtb.img`
+  sha256 前缀 `5a5d34b7`。`research/fire_retain.sh` 默认改发 v333。
+- **40B handoff 格式（sagit hardware-submission.md）**：
+  `version=1, flags=127, chip=0x05040001, firmwareMode=1,
+  pm4=CP_ME_INSTR_BASE, pfp=CP_PFP_INSTR_BASE, reserved=0`；
+  flags 承诺含 clocks/power/NoC pinned、exclusive mapper、firmware
+  initialized、**non-secure**、firmware quiesced；驱动另查
+  `SECVID_TRUST_CNTL==0`、GPMU ready、PFP/ME halted、ring idle。
+  → 平台必须先把 trust 降到 0 并保留 SMMU bank0；XNU 只接管。
+- **Android runbook**：`research/ANDROID-RECOVERY-RUNBOOK.md`
+  （`.ta` 实际 9 个，隔离后再 newflasher）。
+
+### 晚间 A/B 清单（20:00 后，需用户在场/授权）
+- A（只 XNU，安全）：长按电源→fastboot；`bash research/fire_retain.sh`
+  → 拍照读 `SHIM EL=` 与 `RETAIN …`；WDT 自动回 fastboot。
+- B（救 Android）：按 runbook 进绿灯 flash mode → newflasher 全量重刷
+  → adb 恢复 → 再评估 kexec/relay。
 ### 09:55 战略结论：sagit 用 EFI 阶段 GPU handoff
 - 读 `research/ios_sagit/docs/gpu/*`：他们在 **EFI 桥接阶段** 完成
   CP/PFP/GPMU 初始化，再以 40 字节 `qcom,gpu-handoff`（含 bank0
