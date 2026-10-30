@@ -200,6 +200,14 @@
 - 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
   `ca6ff550`。日志已归档 `research/logs/`。
 
+### 09:30 热接力失败（手机熄屏充电）
+- `fastboot reboot` 后 Android 未起（90s 无 adb），屏幕黑、蓝灯充电；
+  无法 adb reboot bootloader，手机停在不可达状态（需用户长按电源）。
+- 已备好 v332 只读 retained 探针（kernel `8c9b992a`，
+  image `f665d2b1`，cmdline 带 `sweetgpuretain=1`）：
+  只读 RB/INSTR/SMMU/trust 并 wfe，不写 trust/SMMU/RBBM。
+- 恢复步骤（用户回家）：长按电源→fastboot；`fastboot reboot` 进
+  Android→桌面→`adb reboot bootloader`→发 v332 读 kgsl 遗留状态。
 ### 09:20 用户外出期间“零实机”政策（最高优先级）
 - 09:10 后再次出现充电界面（用户在外无法复位）；经查当前已由
   WDT 回到 fastboot。即日起：
