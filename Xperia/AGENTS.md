@@ -6302,3 +6302,9 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   CP 仍处于「复位/安全保持」（ME=0x404，halt 不再 latch）。
 - **结论**：必须执行 vendor 的 `startup.reset()`（RBBM_SW_RESET）或获得
   TZ 侧非安全释放；v376（shimrst=1）已备好，等待红线批准。
+
+### 01:51 v380：PAS resume(0,13) before init 亦无效
+- shim 在 init 前调用 resume 后，CP 仍 `mi=0 me=0x404`（resume 查询行
+  被后续清屏遮住，但行为无变化）。
+- **非红线路径已全部穷尽**。下一步只有 A（RBBM_SW_RESET，v376 已备）
+  或 TZ 侧释放；等用户批准。
