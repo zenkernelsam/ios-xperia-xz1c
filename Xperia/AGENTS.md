@@ -28,6 +28,26 @@
 
 ---
 
+## >>> 2026-10-30 白天收官 · 今晚执行单（先读）<<<
+
+- **今晚入口**：`research/TONIGHT-RUNBOOK.md`（逐步核对/表格/判定树/
+  异常处理）。一键：`CONFIRM=1 bash research/fire_tonight.sh`。
+- **六发按序**：v340 `9e4a79de` → v341 `e7b81d46` → v343 `88f14067`
+  → v344 `a25855ab` → v342 `1239a26c` →（可选）v338 `dce4f1b2`。
+  manifest：`research/TONIGHT-MANIFEST.md`（含信标解码）。
+- **每发三件套**：COM log、相机照片、结果表一行；缺一不可。
+- **判定树**：见 runbook §3；核心分叉 = `mi=` / `consumed` / `SHIM EL`
+  / SECVID TSB 窗口。
+- **新假设集合**：v341 双周期（vendor 顺序）、v343 ME_INIT 在前单周期、
+  v344 CP IRAM 直载、v342 跳过我方 PAS/ZAP。
+- **打包可复现**：ADT 用 `ios-xperia-xz1c/artifacts/lilac-v2.adt`；
+  `repack_kernel_boot.py`；ramdisk_off=495616；v341 已字节级复现。
+- **离线已备**：sagit 生产者源码解读、SMMU CB0 差异、IOGPU/Metal 移植
+  可行性（9.3k 行，内核内 C++）全部在
+  `research/GPU-HANDOFF-LILAC-PLAN.md`。
+
+---
+
 ## >>> 2026-10-29 20:10 真机 v238 首轮（用户回家后）<<<
 
 - **摄像头新地址**：`http://192.168.68.60:4747/`（旧 .57 作废，已全仓替换）。
