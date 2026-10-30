@@ -259,7 +259,12 @@
   动机：TZ 已持 trust=1，我们的 zap 可能多余且其 auth_and_reset 会扰动。
 - **v341 可复现**：用 kernel `d45a7462` 重跑 `make_v341.sh` 得到与
   `e7b81d46` 逐字节相同的镜像（pipeline 已闭环）。
-- **发弹顺序（20:00 后）**：v340 → v341 → v342 →（可选）v338；
+- **v343 已构建并打包（2026-10-30 09:49）**：
+  `research/shim-4k-v343-minit-first-boot-gzdtb.img`，sha `88f14067`，
+  kernel `00fb3ed3`。= v340 寄存器流程 + `sweetgpurorder=1`：
+  单周期 ring 但 **ME_INIT 在前**、随后 0x66/0x26 + MEM_WRITE + 0x46
+  fence。用于把「0x66 在 ME_INIT 前」与「必须双周期」两个假设分开。
+- **发弹顺序（20:00 后）**：v340 → v341 → v343 → v342 →（可选）v338；
   一键 `CONFIRM=1 bash research/fire_tonight.sh`（自动 patch/boot/
   COM 45s/相机截图/等 fastboot）。
 - **ADT 真相**：v340 payload 内嵌 ADT = `ios-xperia-xz1c/artifacts/

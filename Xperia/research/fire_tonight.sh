@@ -19,6 +19,7 @@ if [ ${#IMGS[@]} -eq 0 ]; then
 	IMGS=(
 		research/shim-4k-v340-preresume-boot-gzdtb.img
 		research/shim-4k-v341-ringsplit-boot-gzdtb.img
+		research/shim-4k-v343-minit-first-boot-gzdtb.img
 		research/shim-4k-v342-ringsplit-nozap-boot-gzdtb.img
 		research/shim-4k-v338-el-secvid-boot-gzdtb.img
 	)
