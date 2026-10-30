@@ -264,9 +264,13 @@
   kernel `00fb3ed3`。= v340 寄存器流程 + `sweetgpurorder=1`：
   单周期 ring 但 **ME_INIT 在前**、随后 0x66/0x26 + MEM_WRITE + 0x46
   fence。用于把「0x66 在 ME_INIT 前」与「必须双周期」两个假设分开。
-- **发弹顺序（20:00 后）**：v340 → v341 → v343 → v342 →（可选）v338；
-  一键 `CONFIRM=1 bash research/fire_tonight.sh`（自动 patch/boot/
-  COM 45s/相机截图/等 fastboot）。
+- **v344 已打包（零编译，2026-10-30 09:49）**：
+  `research/shim-4k-v344-rm-boot-gzdtb.img`，sha `a25855ab`，内核沿用
+  v341（d45a7462，未激活参数时行为等同 v340）。cmdline = v340 +
+  `sweetgpurm=1`：用 CP IRAM 写口（0x82F/0x830、0x82A/0x82B）直载
+  PM4/PFP 并读回，判断 CP 核是否可访问（全 F=核未上电/被挡）。
+- **发弹顺序（20:00 后）**：v340 → v341 → v343 → v344 → v342 →
+  （可选）v338；一键 `CONFIRM=1 bash research/fire_tonight.sh`。
 - **ADT 真相**：v340 payload 内嵌 ADT = `ios-xperia-xz1c/artifacts/
   lilac-v2.adt`（12868B，base）由 mkpayload 追加 5 条 GPU memory-map
   后变 13128B；已实测去掉条目后与原文件字节一致。打包**必须用
