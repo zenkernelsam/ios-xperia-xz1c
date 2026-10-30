@@ -217,6 +217,10 @@
   （`.ta` 实际 9 个，隔离后再 newflasher）。
 
 ### 晚间 A/B 清单（20:00 后，需用户在场/授权）
+- **第一发 v337**：`research/shim-4k-v337-secvid-boot-gzdtb.img`
+  （sha `6aa5dff9`，kernel `2cf827b1`）——不写 TSB，并**只读打印**
+  `SECVID cfg/trust/tsb_base/size/cntl`，先看 TZ/zap 留下的真实值，
+  同时看 CP consumed。之后才是 v335（不打印版）。
 - **首要（新假设）v335**：`research/shim-4k-v335-notsb-boot-gzdtb.img`
   （sha `29219aec`，kernel `9f6d5596`）——不再清零
   `SECVID_TSB_CNTL/BASE/SIZE`（vendor 不动 TSB），保留 TZ/zap 配置；
