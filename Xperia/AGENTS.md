@@ -6167,3 +6167,14 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   v350 `b5c84728`（v349 + gpmu2=1）；均仍早死。
 - **下一步**：源码级 diff v238 旧内核 vs 当前，聚焦 halt→RBCCU→
   configure 段新增写；逐个 gate 复现。**手机已在 fastboot，无绿灯**。
+
+### 23:10 追加：v351/v352 与 E1F4 事故
+- v351（`d5761396`，v350 + `sweetfb_direct=0/noconsole=1`）仍早死，
+  排除显示参数。
+- v352（`52e2fe9c`，kernel `118bbaba` + `sweetgpupwr=0` 跳过
+  RBCCU/SP 上电）**未成功发射**：patch 会话中 USB 掉线，手机进入
+  **E1F4 充电界面**（VID_0FCE&PID_E1F4）。
+- 观察：新内核每次 probe 后 ~5 秒整机复位回 fastboot；多次复位后
+  PMIC 判定进 E1F4。**无人值守时不要连续高频复位**。
+- 待用户在家长按电源恢复 fastboot 后再继续；下一步仍为
+  halt→RBCCU→configure 段的源码级二分。
