@@ -200,6 +200,13 @@
 - 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
   `ca6ff550`。日志已归档 `research/logs/`。
 
+### 09:20 用户外出期间“零实机”政策（最高优先级）
+- 09:10 后再次出现充电界面（用户在外无法复位）；经查当前已由
+  WDT 回到 fastboot。即日起：
+  1) **无人值守不发任何镜像**，包括 GVA；
+  2) 只有用户明确说“可以发”且在 fastboot 时才发；
+  3) trust（直写/TZ）、hyp_assign、SMR/USFCFG、RBBM reset 永久禁用；
+  4) 每发前 `fastboot devices`，发后 3 分钟内必须复核回 fastboot。
 ### 09:10 TZ 代理清 trust 也复位（禁路）
 - v329/v330（`sweetgputrust=1`）：`scm_io_write(0x0503d000,0)`
   （RBM+0xF400*4，SCM 0x5/0x2）执行后设备复位回 fastboot，
