@@ -6308,3 +6308,11 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   被后续清屏遮住，但行为无变化）。
 - **非红线路径已全部穷尽**。下一步只有 A（RBBM_SW_RESET，v376 已备）
   或 TZ 侧释放；等用户批准。
+
+### 02:11 安全策略修正（E1F4 教训）与 A 变体就绪
+- 连续自动复位（脚本内二次 patch+boot）会触发 PMIC 进 E1F4 充电界面；
+  PON 0x8f=0x06 只保证“软件复位→fastboot”，不覆盖充电器启动决策。
+- **新纪律**：一次运行只发一发；结束等 fastboot，超时即停，绝不自动重发。
+- 已按 vendor 顺序修正 reset：halt+drain 校验 → RBBM_SW_RESET →
+  CM3 reset；v376/v381 已用新 shim 重打包（02:11）。
+- 等用户恢复 fastboot + 批准 A 后执行。
