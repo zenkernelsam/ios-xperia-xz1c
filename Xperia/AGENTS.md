@@ -6281,3 +6281,16 @@ QCA6390 Wi-Fi in progress. Secondary reference.
 - 下一步（B 路线）：把 sagit 完整 CP 生产者搬进 shim：
   SMMU identity + CB0 → ring/ucode 缓冲 → IRAM 微码 → RB_BASE/INSTR_BASE
   → ME_INIT → 轮询 RPTR/consumed，屏幕分步打印。
+
+### 01:38 shim 生产者补齐 GPMU 后仍不取指（v375/v377）
+- v375（shim PAS+上电+SMMU identity+IRAM 微码+ME_INIT）：
+  `uc_me=0x6A5C5FDD / rptr=0 mi=0 / me=0x404 / stopped=0`；随后正常跳 XNU。
+- v377（再加 shim GPMU host：instr=2923、`ready=1 rdy=0xBABEFACE`）：
+  结果完全相同，仍 `mi=0 me=0x404`。
+- 结论：微码、SMMU、GPMU、坐标/顺序都排除，CP 核被 TZ 保持在
+  复位/安全态；ME_CNTL 二次 halt 也不 latch（stopped=0）。
+- **准备但未发射**：v376 `shim-4k-v376-shimrst`（`shimrst=1`）=
+  shim 内 vendor `startup.reset()`（RBBM_SW_RESET，前置 ME halt+
+  VBIF drain 已校验 + 空 ring/trust<=1 校验 + GPMU CM3 reset）。
+  属既有红线，**待用户明确批准**。
+- PON 安全网继续有效：所有 run 结束都回 fastboot。
