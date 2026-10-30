@@ -217,6 +217,11 @@
   （`.ta` 实际 9 个，隔离后再 newflasher）。
 
 ### 晚间 A/B 清单（20:00 后，需用户在场/授权）
+- **今晚第一发 v338（合并版）**：
+  `research/shim-4k-v338-el-secvid-boot-gzdtb.img`（sha `dce4f1b2`）
+  = 新 shim（打印 `SHIM EL=`）+ kernel v336（不写 TSB + 只读 SECVID dump
+  + CP consumed）。一发同时回答：shim 级别 + TZ 留下的 SECVID 真值 + CP 状态。
+- **v337**（sha `6aa5dff9`，旧 shim）留作对照。
 - **第一发 v337**：`research/shim-4k-v337-secvid-boot-gzdtb.img`
   （sha `6aa5dff9`，kernel `2cf827b1`）——不写 TSB，并**只读打印**
   `SECVID cfg/trust/tsb_base/size/cntl`，先看 TZ/zap 留下的真实值，
