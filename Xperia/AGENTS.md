@@ -200,6 +200,20 @@
 - 今晚镜像：v260 `c8c4e865`、v261 `45040a60`；kernel `fb3b6691`/
   `ca6ff550`。日志已归档 `research/logs/`。
 
+### 09:10 TZ 代理清 trust 也复位（禁路）
+- v329/v330（`sweetgputrust=1`）：`scm_io_write(0x0503d000,0)`
+  （RBM+0xF400*4，SCM 0x5/0x2）执行后设备复位回 fastboot，
+  屏幕黑、无结果 → **TZ 不允许改 trust**，与直写寄存器同结局。
+- 至此 CP 冷启动路径全部否证：GVA/phys2 地址无关、SMR/USFCFG
+  bypass 禁、hyp_assign 禁、trust 直写/TZ 写禁、RBBM reset 禁。
+- 结论：本机 CP 微码只能由引导器/Android 在安全域预载（sagit 的
+  retained-firmware 模型）。下一步需要“热接力”实验：
+  1) 用户启动一次 Android（kgsl 初始化 CP/secure 微码与 SMMU 表）；
+  2) `adb reboot bootloader`（热复位，尽量不彻底断电）；
+  3) 立刻 fastboot boot 我们的“retained 探针”——只读 RB_BASE/
+     RB_CNTL/INSTR_BASE/SMMU TTBR，若已被 kgsl 配好则复用，
+     不写 RBBM、不写 trust、不重排 RB_CNTL。
+- 代码侧准备：`research/patch_v331_retained_probe.py`（只读+复用）。
 ### 09:00 v328 安全 phys2：地址路线排除
 - v328（kernel `63a85d69`，`sweetgpuphys2=1`，只加 identity 映射、
   不碰 SMR/S2CR/USFCFG）：串口完整拿到
