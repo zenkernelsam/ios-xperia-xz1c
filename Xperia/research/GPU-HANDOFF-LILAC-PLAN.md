@@ -115,3 +115,11 @@ ready=0xBABEFACE，但 vendor 路径是 CP 执行。
 | SECVID `tsb_base/size` 非零且窗口不含 0xFC000000 | TZ 限定安全取指窗口 | v342c：把 ring/固件/页表整体搬到 TSB 窗口内再试（不改 trust） |
 
 
+
+## 后续（CP 打通之后）—— Metal/IOGPU 路线备注
+- sagit（Mi 6 / SDM835）的 QcomGPU 是 **kext + kernelcache patcher**
+  （`ios_sagit/Makefile`：build-drivers → 注入 iOS18 kernelcache，
+  配 EFI bridge）；我们当前是 monolithic 内核内置驱动。将来若要
+  直接复用其 Metal/IOGPU 栈，需要评估 kernelcache 注入模型或把
+  核心（AdrenoSubmit/Pipeline/Mapper）裁剪进 bsd/dev。
+- 该工作在 CP 取指成功前没有意义；先按判定树推进 CP。
