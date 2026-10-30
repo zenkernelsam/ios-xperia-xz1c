@@ -6249,3 +6249,11 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   需用户批准；② 把 CP 初始化也搬进 shim（sagit 完整生产者），
   在 ABL 刚交权窗口内做；③ 查 TZ 是否在 ABL 阶段已把 CP 置于安全态
   （trust=1 来源），再决定清除路径。
+
+### 01:17 shim 屏幕容量坑 + v371
+- shim con_* 是定行屏幕：PAS 段已占满后，后续 `GPU PWR/TRUST/...`
+  仍执行但画到屏幕外（看起来像卡住，实际 loader 正常跳 XNU）。
+- v371 `shim-4k-v371-pwrstate2`：PAS 后 `con_clear` 重开一页，再上电
+  GPUCC/GDSC/PLL/RCG 并打印 TRUST/TSB/ME/STATUS，便于判断 TZ 安全态。
+- **用户要求**：不要进 Android/iOS 系统（橙灯）也不要充电界面（绿灯）；
+  发射前必须确认 fastboot，且只在用户在场时。
