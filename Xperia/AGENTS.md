@@ -6847,3 +6847,16 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   裁剪为最小“单资源投票”进 XNU（GLINK rpm_requests 通道 + APCS IPC），
   投 ldoa28=0xA8 后复测扫描/PDT。
 - 镜像：v448 c71fcbe6、v449 f46893d7。手机在 fastboot。
+
+### 07:00 v450：SMP 8 核实机达成（目标“CPU 全部拉起来”✔）
+- 镜像 `shim-4k-v450-smp8-boot-gzdtb.img`（sha 0d6bf184，cmdline `cpus=8`）。
+- COM 实读：
+  `cpu=3 mpidr=0x3 came alive; SGI1 OK`（Silver）
+  `cpu=4..7 mpidr=0x100..0x103 came alive; SGI1 OK`（Gold）
+  `SWEET CPU: 8/8 CPUs initialized, SGI1 verified`
+  `mcache: 8 CPU(s), 64 bytes CPU cache line size`
+  `SWEET: root up, auto-reset deadline -> 180 s`
+- 结论：4K 内核 + GICR 预铺下，**8 核（4 Silver + 4 Gold）全部 PSCI 上线并完成
+  SGI1 汇合**，XNU 单核启动成功过渡到 8 核。
+- 用户目标三项：CPU ✔（已实机）；触控（差 LDO28/RPM）；
+  GPU（TZ SVC_MP 封闭）。下一步继续把 RPM 投票补上。
