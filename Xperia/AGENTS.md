@@ -6800,3 +6800,22 @@ QCA6390 Wi-Fi in progress. Secondary reference.
      需从 sony 4.4 板级代码/GPIO dtsi 反查）；
   3) QUP 层已基本验证正确（时钟/分频/打包/计数），可暂缓。
 - 镜像：v444 8a918605。手机在 fastboot。
+
+### 06:35 v446/v447：触摸供电真相（LDO28 + GPIO133）与两次修正
+- **DT 找到供电**（yoshino-common.dtsi）：
+  `qcom,platform-touch-vddio-gpio = <&tlmm 133 0>`；
+  `touch-avdd-supply = <&pm8998_l28>`；且 `&pm8998_l28 { qcom,init-enable=<0> }`。
+  → 触摸 IC 的 AVDD 由 **PM8998 LDO28（RPM-SMD 控制，开机默认不使能）**，
+  VDDIO 由 **GPIO133** 使能；两者在我们 boot 下大概率都是关的，
+  这解释了 **全总线扫描 hits=0（无任何从机 ACK）**。
+- v446：直接解引用物理 0x03500000（WEST TLMM）→ 未映射 panic（已回 fastboot）。
+- v447：改用 `ml_io_map(0x03500000,0x90000)` 驱动 GPIO133：
+  `ctl=0`（mux gpio）、`io=0x2` —— **OE(bit9) 写入未落地**（仅 OUT 位），
+  引脚仍为输入；扫描仍 hits=0。
+- 下一步（触摸）：
+  1) 查 msm8998 TLMM OE 位极性/写法（可能 OE=bit9 为只读或需专用序列），
+     让 GPIO133 真正输出高；
+  2) 打开 PM8998 LDO28：RPM-SMD 路由（需要 RPM vote）或用 APPS 直写 SPMI
+     （需先确认 LDO28 的 ppid/APID owner，谨慎，避免误伤其他轨）；
+  3) 之后再扫描/PDT。
+- 镜像：v446 b32c76b5、v447 782166e1。手机在 fastboot。
