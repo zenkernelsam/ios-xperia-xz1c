@@ -6894,3 +6894,19 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   3) 恢复流程沿用 run_v238.sh 的“补丁→镜像→等 COM”单链，不手搓第二条。
 - v452 镜像已备好（sha 94a17f38cd7d454a，`sweetpmic28=3`），待手机回 fastboot
   后**单发**测试（EE0 写失败→临时借用 APID owner→写→恢复 owner→扫描）。
+
+### 08:00 离线准备：RPM GLINK 投票客户端 + 可靠的 Mac 构建方式
+- 新增 `xnu/bsd/dev/sweet_rpm.c`（`bsd/conf/files` 已注册），开机参数
+  `sweetrpmvote=1` 时在触摸线程内执行 **一次** LDO28 投票，然后由
+  `sweetpmic28=1` 只读回读确认并拉高 GPIO89(reset)、再扫描。
+- 协议依据：RPM msg RAM **0x00778000/0x7000**，TOC 在末尾 256B
+  （magic 0x67727430），FIFO 项 id `ap2r`/`r2ap`（tail@+0、head@+4、data@+8）；
+  APCS 门铃 = 写 bit0 到 **0x17911008**；GIC SPI 168 不接（纯轮询）。
+- 帧/载荷：GLINK native（VERSION/OPEN "rpm_requests"/OPEN_ACK/TX_DATA）；
+  RPM 包 = `"req"` + len + {msg_id, flags=0(ACTIVE), type=0x616f646c,
+  id=28, dlen=24} + KVP {`swen`=1, `uv`=3000000}。回包解析 `msg#`/`err`。
+- 安全约束：仅当 TX head/tail 与 RX tail 均为 0（XBL 交接后的干净状态）才
+  动链路；游标脏则打印并放弃，不重置 FIFO。
+- 镜像 v453（`sweetrpmvote=1 sweetpmic28=1`）构建中，待手机回 fastboot 后单发。
+- 构建可靠性：后台 `nohup` 在本机会随 ssh 断开被杀；改用
+  `screen -dmS build bash -c '... ./build.sh > log; echo $? > rc'` 脱离会话。
