@@ -6576,3 +6576,21 @@ QCA6390 Wi-Fi in progress. Secondary reference.
 - 另一路：向师兄确认 lilac 的 CPZ/zap 释放细节（是否需要 PIL 的
   subsystem_get 钩子 / qcom,pil-info 节点 / 特定固件名）。
 - 手机已按 0x06 回 fastboot；今晚停在 fastboot 安全态。
+
+### 01:35 无人值守夜战 v415/v416：内核屏显通道恢复 + 内核态 SMMU 真值
+- **新方法**：`sweetfb_direct=0` 时内核 verbose console **完整上屏**（720x1280）；
+  配合摄像头视频流可直接读内核日志，不依赖 COM（本轮内核 USB 始终未枚举）。
+- v415（`sweetgpunospmi=1` 跳过 SPMI 段 + `shimponly=1` 仅上电）证明：
+  **跳过 SPMI 段后内核不再早死**，能跑到 GPU 段。
+- v416（同内核，direct=0）屏幕实读：
+  `RBBM_STATUS=0x1 CP rb=0 me=0x303`
+  `SMMU ID0=48016403 ID1=20000003 SCR0=00200626`
+  `CB0 SCTLR=0 TTBR0=0 TCR=0 FSR=0`
+  **TRUST=0x1 TSB=0/0 ME=0x303**
+  `identity SMR0=80000000 S2CR0=0 CBAR0=10000 CBA2R0=1
+   CB0 SCTLR=27 TCR=80001c TTBR0=a17c3000 FSR=400 sync=1`
+  然后 **SMR0..SMR4 读成功、停在第 5 个 SMR 读（0x814）挂总线**。
+- 结论：内核态与 shim 态看到的 TZ 拓扑一致；**SMR4+ 读在两种上下文都会挂**
+  （shim 0x810、内核 0x814，边界随上下文略异）。dump 已限制为 SMR0-3/S2CR0-3/CB0。
+- v417 = 限制 dump 后的内核（继续走 GPMU→resume→zap→CP），待发。
+- 安全：每发后均确认 fastboot；无一次进 Android/充电界面。
