@@ -6753,3 +6753,19 @@ QCA6390 Wi-Fi in progress. Secondary reference.
      参考 i2c-msm-v2.c:187-197 的 tag 表）；
   3) 再跑 PDT/F$11。
 - 镜像：v437 7ad3d6e9、v438 a58aef3e、v439 3f042b28。手机在 fastboot。
+
+### 05:45 v440-v442：触摸 QUP 定位到 tag 流（时钟已证正常）
+- v440：CONFIG 补 `APP_CLK_ON_EN|CORE_CLK_ON_EN`（0x3207 读回生效）。
+- v441：GCC 实读 `q5c=0x1`（QUP5 apps 分支已开、未 halt）、
+  `rcg=0`（bi_tcxo/÷1=19.2MHz）、`ahb=0x808a9d80`（bit17 已 vote）；
+  `clk=0x318`（19.2MHz→355kHz）正常。
+- v442：加传输返回码诊断 → **`XFER wr=-6 rd=-6`（NACK）**，
+  `i2cs=0x11383c8` = **INVALID_TAG(23)/INVALID_READ_ADDR(24)/
+  INVALID_READ_SEQ(25)+NACK(3)+FAILED(6)**；`op=0x10`。
+- 结论：供电/引脚/总线/时钟全部正常，问题在 **QUP v2 的 tag 流格式**；
+  我们按 i2c-msm-v2 的 two-tag 表构造（[0x81,addr,0x83,len]+data /
+  [0x81,addr|1,0x87,len]）仍被判 INVALID_TAG。下一步：
+  1) 先用“纯读”单 tag 验证（[0x81,addr|1,0x87,len]）；
+  2) 试 N_VAL=0xF、block 模式（iom 读回 0xA5 的位域需按 v2 解释）；
+  3) 对照 i2c-msm-v2 的 fifo_wr_buf/word 对齐与 MX_WRITE_COUNT 单位。
+- 镜像：v440 6e3cc83c、v441 714945e2、v442 f13aca14。手机在 fastboot。
