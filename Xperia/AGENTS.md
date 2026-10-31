@@ -17,6 +17,68 @@ curl -m 45 -o out.mjpeg "$CAM/video?1280x720"
 - `frame.jpg` 仅作视频流失败时的单次兜底。
 - 读图前把照片 rotate(90, expand=True)。
 
+## >>> 2026-10-31 COMPACT 交接（先读这一段）<<<
+
+**目标**：进 iOS 主页，触控+GPU+全核。已见过 hello 界面。
+
+**当前阻塞**：手机在 **Android（Docomo 卡死，MTP 01F4，无 adb）**，
+需用户长按电源回 fastboot。根因：按用户口头指示把 PON route 改成
+0x86，实测 0x86 → Android。**已回滚并定为红线：route 永远只用 0x06。**
+
+**已攻克的（全部有屏幕/日志实拍）**：
+- shim(EL1)：PON 0x06 → GPU PAS init/setup/auth(0/0) → PM8005 S1/S4 →
+  GDSC/PLL/RCG → SMMU identity → （可选 GPMU 0xBABEFACE / TSB / CFG /
+  CP: IRAM 微码 0x7A5C5FDD + ME_INIT）→ 跳 XNU，干净交接。
+- 内核：`sweetgpunocold=1` 修复“probe 后 5s 整机复位”；完整 probe
+  可跑到 `holding console 120s`。`SCM resume(0,13)` 内核侧返回 0/0。
+- 排除：RBBM reset（写即挂/TZ 阻止）、GX 掉电再上电、PAS 顺序、
+  Shutdown→Resume（resume 在 shim -2）、TSB、configure、GPMU。
+- CP 恒 `ME=0x404 / RPTR=0`（不取指）。
+
+**Sony kgsl 源码结论（research/sony-kernel-4.4/，师兄 2c35b85c）**：
+- gfx3d_user = SID0；**gfx3d_secure = SID2**；secure VA 窗口
+  `[0xEC000000,0xFC000000)` 256MB；secure VMID = **VMID_CP_PIXEL 0xA**。
+- 微码经 GPUVA/SID0 取指（非 AHB）；CP aperture SCM 在 msm8998 被跳过。
+- 顺序：power → INSTR_BASE(GPUVA) → resume(0,13) → zap(PIL) → ME_INIT。
+- **假设 H1**：zap 已跑，CP 在 secure 态；需把页表页/数据页 hyp_assign
+  给 VMID 0xA，配置 secure CB（SID2），ring/ucode 放 0xEC… 窗口，再
+  ME_INIT，ring 内 `CP_SET_SECURE_MODE(0)` 退出安全态。
+
+**待发镜像（research/，sha 前缀）**
+| 镜像 | sha | 用途 |
+|---|---|---|
+| shim-4k-v395-pon06-dump-boot-gzdtb.img | 389b2d39 | **首选**：0x06+内核 SMMU SMR0-7/S2CR0-7/CB0-3 dump |
+| shim-4k-v396-hyp-boot-gzdtb.img | 107b35c0 | shim `hyp_assign→VMID 0xA` 最小探针 |
+| shim-4k-v394-smmudump-boot-gzdtb.img | c8d45de0 | 旧 0x86 版，**勿用**（会进 Android） |
+| shim-4k-v392-gxcycle-boot-gzdtb.img | c6c5a2bb | GX 掉电复位对照 |
+| shim-4k-v381-all-boot-gzdtb.img | 525c96f6 | 全合并（含 RBBM reset，会挂） |
+
+**用户回 fastboot 后的顺序**
+1. `bash research/run_v238.sh research/shim-4k-v395-pon06-dump-boot-gzdtb.img v395`
+   读 COM 的 `SMMU SMR2/S2CR2/CB*`（若截断，用 12s 屏幕停留+录流）。
+2. 发 v396，读屏 `GPU HYP st/v`：验证 hyp_assign ABI。
+3. 若 HYP=0/0：在 `shim/gpu.c` 里实现 secure CB（SID2/SMR2/S2CR2→CB1、
+   TTBR/TCR/SCTLR、0xEC000000→ring/ucode 页表）、hyp_assign 全部页，
+   CP 基址用 0xEC…，再 ME_INIT。
+4. 备选：`fastboot boot research/boot-adb-force-lilac.img` → `research/kgsl-dump.sh`
+   抓 Sony kgsl 真实状态表（40–90s 窗口，需快）。
+
+**代码位置**
+- shim：`D:/Desktop/Git/ios-xperia-xz1c/shim/`（gpu.c= PAS/上电/CP/hyp；
+  loader.c=12s 停留；shim.c=最早 PON 0x06；console.c 定行屏幕）。
+- 内核：Mac `~/Desktop/ios-xperia-xz1c/dxb/xnu/bsd/dev/sweet_gpu.c`
+  （`sweetgpusmmudump` dump、`sweetgpuv2`、`sweetgpunocold/nosmmureinit/
+  gpmu2/gpurm` 门控；本地镜像在 `C:/Users/Cisco He/AppData/Local/Temp/sweetgpu/sweet_gpu.c`）。
+- 打包：`research/make_v39x.sh`（**必须用 `python` 不是 `python3`**；
+  容器 v338 + `repack_kernel_boot.py`）。
+- 构建：Mac `dxb` build.sh --kc（KDK 13.5）；shim WSL `GZ=1 DTB_RAW=1 ./build.sh`。
+
+**操作纪律**
+- 一次只发一发；等 fastboot，超时即停，不自动重发。
+- 无人值守 PON route 只用 0x06；0x86 永久禁用。
+- USB 抽风：`fastboot reboot bootloader` 后重 patch。
+- 摄像头：override → af → 2s → MJPEG 流抽帧（见本文件顶部协议）。
+
 > 本文件是跨会话交接的**权威状态记录**。接手前先读 `## 当前状态` 和 `## 红线`。
 > 每完成一个里程碑更新 `## 当前状态` 并在 `## 变更日志` 追加一条。沟通用简体中文。
 
