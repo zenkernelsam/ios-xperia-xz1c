@@ -6734,3 +6734,22 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   触摸供电轨（PM8998 LDO，RPM 管理，XNU 未开）；先读回 GPIO87/88/125
   配置与 I2C 线电平，再决定改 pinctrl 还是补 PMIC。
 - 安全：本发正常回 fastboot（未启用 gpu 路径，0x06 仍由 shim 早期 arm）。
+
+### 05:15 v437-v439：触摸线收敛（引脚/总线正常，QUP 模式位不生效）
+- **TLMM 修正生效**：`PIN ctl87=0xc ctl88=0xc ctl125=0x80`
+  （mux=3 blsp_i2c5，pull/drv=0；读回 io87=1 io88=1 → 总线空闲高）。
+- **QUP 读数**：`state=0x1c cfg=0x207 iom=0xa5 clk=0x318 i2cs=0xc000000 err=0`
+  - `I2C_STATUS` bit26/27 = **SDA/SCL 电平**（i2c-msm-v2.h），0xC000000 是
+    “两线空闲高”，不是错误；
+  - `IO_MODES` 写入 `PACK|UNPACK(0xC000)` 后读回 **0xA5**（模式位不落地），
+    实际疑似 BLOCK 模式 → FIFO 单 tag 包不会被执行 → `devstat=0 / PDT=0`；
+  - `QUP_I2C_MASTER_CFG=1` 是 **two-tag 版协议**（msm8998 QUP v2），
+    我们发的是单 tag（0x81/0x82/0x83/0x87）；v439 置 0 关闭后仍无变化 →
+    需要确认 QUP5 核心时钟是否真正运行（GCC branch/RCG halt 位）。
+- 触摸下一步（明确）：
+  1) 读 GCC QUP5 CBCR 的 HALT 位与 RCG 实际字段，确认 19.2MHz 真的在跑；
+     必要时按 clk-rcg2 方式写 CMD_RCGR（root en + src sel + div）；
+  2) 若时钟 OK：实现 two-tag 打包（QUP_TAG2_START|DATA_WR<<16 等，
+     参考 i2c-msm-v2.c:187-197 的 tag 表）；
+  3) 再跑 PDT/F$11。
+- 镜像：v437 7ad3d6e9、v438 a58aef3e、v439 3f042b28。手机在 fastboot。
