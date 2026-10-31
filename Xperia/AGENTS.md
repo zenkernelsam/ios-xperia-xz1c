@@ -6648,3 +6648,25 @@ QCA6390 Wi-Fi in progress. Secondary reference.
 - v423：GVA 模式下 ring=0xEC000000、scratch=0xEC010000、pm4=0xEC020000、
   pfp=0xEC030000（CB0 4K 页表映射到各自 PA），TSB=0xEC000000/256MB，
   zap 前基址也用同一窗口。若“安全 CP 只在 TSB 窗口内取指”，此发应见 RPTR 前进。
+
+### 02:58 v423/v424：TSB 0xEC 窗口假设失败（穷尽矩阵完成）
+- v423：ring/scratch/pm4/pfp 在 `0xEC000000` 窗口（CB0 4K 页表），
+  `TSB=0xEC000000/SZ_256M`，在 zap 后编程 → 仍
+  `consumed=0 trustoff=0 RPTR=0 ME=0x404 trust=1`，
+  `SMR1=0 S2CR1=0x200ff SMR2=0 S2CR2=0x200ff CB1=0 CB2=0 sACR=0`。
+- v424：TSB 提前到 zap 前（kgsl `_set_secvid` 时序）→ 完全相同。
+- **结论（高置信）**：CP 取指被 TZ 硬保持；HLOS 侧（shim/内核）所有已知
+  合法/半合法手段均已穷尽：
+  上电顺序×2、PAS/zap 时序×2、基址时序×2、GPMU host×2、IRAM 微码、
+  resume(0,13)（-2）、remote_state(0,13)（0/0）、GVA 0xFC/0xEC 双窗口、
+  TSB 0xFC/0xEC×2 时序、SID3 重路由（被 TZ 强制回 SID0）、CB5（读写挂）、
+  hyp_assign（EINVAL）、trust 直写（复位）、RBBM 0x43/0x45（复位/挂）。
+- **安全状态**：本轮所有复位均回 fastboot；无一次 Android/充电界面。
+- **早间选项**：
+  1) 向师兄要 lilac 的 **CPZ/zap 释放/安全 SMMU 握手**具体序列（最关键）；
+  2) Android 真值（需 userdata 不被 iOS 占，或接受 Docomo 风险并行）；
+  3) 换思路：先做 AP 侧（触摸/SMP/显示）并等待 GPU 情报；
+  4) 研究 TZ 侧接口：`GET_FEAT_VERSION(FEATURE_ID_CP=12)` 是否支持
+     `hyp_assign`（EINVAL 可能意味着该 TZ 不支持 CP 动态分配）。
+- 今晚内核改动均在 Mac 工作树（sweet_gpu.c：nospmi/TRUST 打印/限制 dump/
+  pre-zap bases/TSB 窗口/trustseq 实验；`.bak.v415-pre` 可回退）。
