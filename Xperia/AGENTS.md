@@ -6463,3 +6463,63 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   1) v395 `shim-4k-v395-pon06-dump`（0x06 路由 + SMMU SMR/S2CR/CB dump）
   2) v396 `shim-4k-v396-hyp`（shim hyp_assign → VMID 0xA 探针）
   3) `research/kgsl-dump.sh`（Android adb-force 后抓 Sony kgsl 答案表）
+
+## >>> 2026-11-01 00:30 【突破：TZ 的 GPU 安全拓扑实测 + shim 屏显取证矩阵】<<<
+
+**本轮方法定型**：内核 COM 在 GPU 电源段必断/复位，改为 **shim 屏显 + 摄像头视频流**
+（override→af→2s→MJPEG 120s，抽帧 rotate90）。新增 `research/read_com_auto.ps1`
+（自动重连任意 COM + `replay` 命令，可捞 CDC 断流后的环形 backlog）。
+`research/read_com_loop.ps1` 只认 COM17，已证明不够用。
+
+### 实测硬件拓扑（v401/v403/v404/v407/v408 屏显，多次复现）
+- **SMMU ID0=0x48016403 SCR0=0x00200626**（TZ 安全配置后的值；旧 0x40016403 是别态）。
+- **SMR0=SMR1=SMR2=0；SMR3=0x80000003 → TZ 把 stream SID3 设为有效流**。
+- **S2CR0=S2CR1=S2CR2=0x000200FF（BYPASS）；S2CR3=0x30000005（TRANSLATE, CB=5）**。
+  → **CP 的取指流是 SID3 → CB5**，CB5 页表归 TZ；我们配的 CB0/SID0 与 CP 无关。
+- CB0 SCTLR=0/TTBR=0/TCR=0（未启用）。
+- **TRUST=1**（多次），TSB base=0 size=0。
+- **写 SMR0=0x80000003 → 读回仍是 0x80000000**（SID 字段被 TZ 强制回 0）；
+  **读 SMR4(0x810) 整机复位**（该实例只实现 SMR0-3，v400 实测）；
+  **读写 CB5(0xd000) 整机挂起**（v402 写挂、v408 只读挂）→ 安全 bank 完全不可触。
+- CP 侧：微码经 AHB IRAM 载入成功 `uc_me=0x7A5C5FFD`；`halt_me=0x303` 可停；
+  释放后恒 `me=0x404 rptr=0 mi=0 stopped=0`。
+
+### hyp_assign 实测（VMID_CP_PIXEL=0xA，Sony secure_buffer ABI）
+- vendor ABI（drivers/soc/qcom/secure_buffer.c）：fn=**SIP|SMC64 = 0x42000C16**，
+  arginfo=**SCM_ARGS(7,RO,VAL,RO,VAL,RO,VAL,VAL)=0x1117**，x2=sg表PA、x3=sg表字节、
+  x4=srcVM表PA、**x5=额外参数缓冲PA（args[3..9]，u64={dst_info_pa,dst_size,0...}）**。
+  旧 shim 的 arginfo=0x16667、x5 塞错缓冲 → v324/v326 复位/充电的根因。
+- v404-v407 修正后：**st=0xFFFFFFFE（EINVAL_ARG），不再复位**；kgsl 形态
+  `dest={HLOS RW, CP R}`、单页 4KB、全页对齐仍 EINVAL；32 位约定同样 EINVAL。
+- is_call_avail(SVC_INFO,1) 64/32 实测均 `st=0 v=0`（不可用）。
+- 结论：**从 shim/HLOS 直接 hyp_assign 给 CP 不可行**（本 TZ 拒绝该 SIP 调用）。
+
+### Sony kgsl 关键事实（lilac = 无 content-protection）
+- DT 无 `qcom,content-protection` → `ADRENO_CONTENT_PROTECTION` 未设 →
+  `a5xx_powerup`：`RBBM_BLOCK_SW_RESET_CMD(0x45)=BIT(16)` →
+  **`SECVID_TRUST_CNTL(0xF400)=0`（“comes up secured, make it unsecured by default”）** →
+  `a5xx_gpmu_init`。→ trust=0 是 Android 常态，**不是靠 zap 清**。
+- `a5xx_ucode_load`（mmu.secured 时）：先写 PM4/PFP INSTR_BASE →
+  `resume(0,13)`（cpz_retention 时跳过）→ 再 `subsystem_get("zap")` 走 PIL 执行 zap。
+- 我们内核 v234 写 trust=0 复位的原因待查；**新假设：顺序/前置状态（需先 power+
+  block sw reset，且在 PAS 之前）**。v409 计划：shim 改 kgsl 顺序
+  `power → trust=0 → GPMU → PAS → resume(0,13) → CP`。
+
+### 本轮镜像（research/）
+| 镜像 | sha | 内容 |
+|---|---|---|
+| v397 | 192d3d45 | shim 快照页（在 GPMU 前读 SMMU → 挂） |
+| v398 | 9773b23a | 快照页提前（仍挂） |
+| v399 | 14567eb7 | shim 预上电 + 内核 level10 dump（内核仍早死） |
+| v400 | f5253809 | shim 实时 dump（读到 SMR4 复位）→ 发现 SMR0-3 限制 |
+| v401 | 3e657343 | 安全 dump（SMR0-3/S2CR0-3/CB0）+ dump-only |
+| v402 | 01f6a305 | 写 CB5 恒等（挂） |
+| v403 | 4939ec30 | SMR0=SID3 重路由（被 TZ 强制回 SID0） |
+| v404 | 3a7840c8 | hyp ABI 修正（4 段缓冲）→ EINVAL |
+| v405 | 031c2dcb | hyp dest=HLOS+CP → EINVAL |
+| v406 | 61d01374 | hyp 单页 kgsl 形态 → EINVAL |
+| v407 | c3c6f0a4 | SCM64/32 探针 + HYP64/32 → 全 EINVAL |
+| v408 | 197eb262 | TRUST/TSB/CB5 只读 → TRUST=1，CB5 读挂 |
+
+**日志/帧**：`%TEMP%\v39x-com.log`、`%TEMP%\v40{0..8}.mjpeg` 与抽帧目录。
+**纪律不变**：PON 只用 0x06；一次一发；摄像头协议；UFS/SD/PSHOLD 红线。
