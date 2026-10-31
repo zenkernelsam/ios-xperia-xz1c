@@ -1149,3 +1149,51 @@ Y700 的"硬件宪法"已就位：`tb322fc-linux-kernel` DTS 当寄存器真源 
 ### 彩蛋
 - Bergamota `9c43ca4` 独立修了 SCM 延续 ABI（x6 token 续传）——**和我们 v324 卡死同一个坑**，写法已收进 CP 配方文档
 - Bergamota 还在做 `renegade-rs`（Rust 版：sparse/HFS+ reader/pacstrip/fixupcheck）和 `83be578` 集成了 QcomXnuUsbDebug
+
+## §33 (2026-10-30) elden 锁BL永续路线：testkey recovery + GPT 双系统（已验证）
+
+**用户设备：Y700 Gen4 TB322FC 1TB，ZUXOS 1.5.10.229（超 testkey 窗）**
+
+### 已验证的架构（社区每段都有先例）
+- **testkey AVB**：联想出厂用 AOSP 公共 testkey 签启动链——testkey 重签
+  的镜像在**锁 BL** 下过 AVB（ll1zt 内核、polygraphene TWRP、LTBox、
+  学术论文 AVBTestKeyInTheWild 四重印证）
+- **recovery 当宿主**：TWRP 就是锁 BL 下 EDL 写 recovery_a+b 的现货先例；
+  我们的 UniXNU loader 包成 boot/recovery 镜像格式（同容器）→
+  `adb reboot recovery`（锁 BL 合法功能）→ UniXNU → XNU → iPadOS
+- **混合 recovery**：单一镜像内置菜单（kShimC 模式）——
+  [UniXNU 链] / [stock recovery] / [回 Android]；TWRP 也可作为菜单项
+- **fastboot flash 锁 BL 不可用** → 一切写盘走 9008（qdl-rs/bkerler-edl/
+  LTBox，loader=`xbl_s_devprg_ns.melf`，phys-part-idx=4）
+- **vbmeta 链**：改镜像字节必须重算 digest + 重建 vbmeta 描述符 +
+  testkey 重签 vbmeta（LTBox 流程）；boot footer 需保留 3 个 Prop 描述符
+- **ARB 是软 AVB rollback index**（按分区记账）非 e-fuse——重签时
+  index 写够即绕开；LTBox 用 fastboot 读设备 floor
+- **⚠️ relock 有变砖先例**——方案里**永不解锁**，无需回锁
+- **9008 无加密**永远可救；`userdata备份=加密字节意义不大`
+
+### 版本红线（新约束）
+- testkey 窗口 **ZUXOS ≤ 1.5.10.138**（信任在 ABL 里，新 ABL 已拔）
+- 官方解锁最后版本 1.1.11.076
+- **用户在 .229 → 前置步骤二选一**：
+  a) 9008 只写旧 `abl_a`+`abl_b`（≤138 stock，Lenovo 签名 XBL 照收，
+     LTBox 就是靠"留旧ABL"在新固件上续命）——最小改动
+  b) QFIL 全量降级到 ≤138 包（1.5.10.117 有完整包）——最干净
+- **先做便宜实验**：签个 trivial 镜像写 recovery_b 试启动——
+  若 .229 的 ABL 其实还认 testkey（窗口边界可能保守），直接跳过降级
+
+### GPT 双系统手术（趁新机器先做）
+- 先例：pmOS 双系统通用套路——TWRP 里跑 `sgdisk`/`parted`（设备上现做，
+  不用离线 hex）；userdata 是末分区，**尾部缩** 96-128GB → 追加
+  `ipados` 分区（FAT32，UEFI 免费读）
+- 条目规则：现有条目逐字节保留；只改 userdata size + 追加新条目；
+  4K 对齐；主备 GPT + CRC 同步
+- Android 按 name 找分区，不认识的无视；FBE 只管 userdata
+- **顺序**：testkey-signed TWRP 先进 recovery → 机上 sgdisk 手术 →
+  再换 UniXNU recovery（或菜单共存）
+
+### 阶段规划（定稿）
+P0 查版本(已得 .229) → P1 9008 全备份+验证 → P2 abl 降级 or 实证
+testkey → P3 签名 recovery 混合体（UniXNU存根+TWRP菜单）+ vbmeta →
+P4 TWRP 里 sgdisk 开 ipados 区 → P5 迭代期（adb push→dd→reboot
+recovery，payload 永不签名永不刷flash）→ P6 iPadOS rootfs 落区
