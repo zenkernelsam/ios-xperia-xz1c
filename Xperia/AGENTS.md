@@ -6670,3 +6670,26 @@ QCA6390 Wi-Fi in progress. Secondary reference.
      `hyp_assign`（EINVAL 可能意味着该 TZ 不支持 CP 动态分配）。
 - 今晚内核改动均在 Mac 工作树（sweet_gpu.c：nospmi/TRUST 打印/限制 dump/
   pre-zap bases/TSB 窗口/trustseq 实验；`.bak.v415-pre` 可回退）。
+
+### 04:05 夜战收尾：hyp_assign EINVAL 全矩阵 + TZ 能力实锤
+- **TZ 能力**（内核 SCM 探针 v425）：
+  `is_call_available(SVC_MP,0x16)=1`（**支持 MEM_PROT_ASSIGN**）；
+  `GET_FEAT_VERSION(CP=12)=0x401000`（CP 特性 **1.0.0**，即无 v2 动态 chunk）。
+- **内核态 hyp_assign 正确 ABI**（v427 起）：arginfo 0x1117、x5=7×u64
+  `{dest_pa,48,0…}`、dest={HLOS RW, VM R}、src={HLOS}、4KB 页对齐。
+  结果仍 **ret=-2 (EINVAL)**。
+- **EINVAL 横扫矩阵**（全部 -2，无一成功）：
+  VMID={8,9,10,11,13,17,18}；fn={SIP64 0x42000C16, SIP32 0x02000C16,
+  QSEEOS 0x32000C16/0x72000C16（这两个 -1）}；缓冲对齐 64B vs 4KB；
+  页来源 内核 BSS vs `kmem_alloc_contig`（0xa2ffc000）。
+- 结论：TZ 宣告支持但拒绝我们的参数，缺失的约束只能从**Android kgsl 实跑**
+  或**师兄情报**获得（可能的额外步骤：hyp_assign 前需 CP 保护锁/VMID 归属、
+  或名单结构另有字段）。
+- **顺带修复**：XNU `flush_dcache(addr,size,phys)` 第三参 TRUE=物理地址；
+  对 VA 传 TRUE 会 `phys_tok_range illegal PA` panic（v426 实锤）——以后所有
+  VA 用 FALSE、PA 用 TRUE。
+- 本轮镜像：v415 58764cae、v416 406042ba、v417 02cddc62、v418 4428524b、
+  v419 2d7615ea、v420 d28dc386、v421 4dacbf81、v422 7d5f60ba、v423 3a26c6c0、
+  v424 6bcff18f、v425 3f9beadf、v426 744d68ee、v427 e0fc0f2e、v428 0ef39c21、
+  v429 54da38aa、v430 535a2ffa、v431 7aac4427。
+- 手机全程安全回 fastboot；无 Android/充电界面。夜战到此收手。
