@@ -6831,3 +6831,19 @@ QCA6390 Wi-Fi in progress. Secondary reference.
      我们主动开轨；
   2) 或把 sagit 的 QcomRPM 模块裁剪出“单资源投票”到 XNU/shim；
   3) 在此之前，触摸扫描保持 hits=0 是预期行为，无需重复验证。
+
+### 06:55 v448/v449：触摸电源定论（必须 RPM-SMD）
+- v448：GPIO133 RMW 前后值 `ctl 0x203->0x200 io 0->0->0x3`；
+  查 pinctrl-msm.c 确认 **OE 位在 CTL(bit9)**（不是 IO 寄存器）——
+  ctl bit9 原本已为 1、OUT=1、pad 读 1 → **vddio GPIO133 早已是输出高**。
+- v449：直读 PMIC SPMI ppid 0x5B00（PM8994 LDO28 基址参考）：
+  `t/su/rg/set/md/en` 全部 **-1（无映射）**；对照 PON ppid 0x0008 正常（0/0x1）。
+  → APPS EE 无法直接访问 PM8998 LDO28，**只能经 RPM-SMD 投票**。
+- RPM 投票参数（照 sagit `RPMRails.h`）：
+  `id=284, type=0x616f646c("ldoa"), resource=28`；3.008V → level **0xA8**。
+- 触摸结论链闭环：引脚✔ 总线电平✔ QUP✔ 时钟✔ vddio✔ → **唯一缺口 = LDO28
+  (touch-avdd) 未开，且只能 RPM**。
+- 白天任务：把 sagit `drivers/power/QcomRPM/`（RPMTransport.h + QcomRPM.cpp）
+  裁剪为最小“单资源投票”进 XNU（GLINK rpm_requests 通道 + APCS IPC），
+  投 ldoa28=0xA8 后复测扫描/PDT。
+- 镜像：v448 c71fcbe6、v449 f46893d7。手机在 fastboot。
