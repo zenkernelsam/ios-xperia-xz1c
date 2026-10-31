@@ -6627,3 +6627,24 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   后续 `gpu_rd(gpu,...)` 触发异常挂死。
 - 教训：**GPU 段只允许一次 0x40000 映射并复用**；任何新增 ml_io_map 都必须先核对余量。
 - v419 = 复用 `gpre` 写 zap 前基址（同一变量），代码见 Mac sweet_gpu.c level≥10。
+
+### 02:30 v420-v422：trust 直写在内核上下文同样复位（禁路确认）
+- v420：重 halt（0x303）在 CP 已释放后挂总线 → 无输出复位。
+- v421：跳过后 halt，先写 0x45(BIT16) —— 仍立即复位（TQ blk 行未出）。
+- v422：只写 `SECVID_TRUST_CNTL=0`：屏显 `TQ skip-halt me=0x404` 后立即复位，
+  `TQ trust` 行未出 → **内核上下文写 trust=0 同样被 TZ 拒绝**（v234 复现）。
+- 结论：trust 非安全直写永久禁止；唯一合法清 trust = CP 环内 SET_SECURE_MODE。
+
+### 02:35 【关键源码线索】kgsl `_set_secvid()` 的 TSB 参数
+- `adreno.c:_set_secvid`（在 start 前调用）：
+  `TSB_CNTL=0`、`TSB_TRUSTED_BASE = KGSL_IOMMU_SECURE_BASE`、
+  `TSB_TRUSTED_SIZE = SZ_256M`。
+- `kgsl_iommu.h`：`SECURE_SIZE=SZ_256M`、
+  `SECURE_BASE = GLOBAL_MEM_BASE - 256MB`；A5xx `GLOBAL_MEM_BASE=0xFC000000`
+  → **TSB = [0xEC000000, 0xFC000000)**，即导师说的安全窗口。
+- 我们此前：v346 把 TSB 指 0xFC000000/8MB（错窗口）；v239 设了 0xEC…/256MB
+  但 ring 仍在 0xFC（没进窗口）。**从未同时满足“ring/ucode 在 0xEC 窗口 + TSB
+  指向 0xEC”**。
+- v423：GVA 模式下 ring=0xEC000000、scratch=0xEC010000、pm4=0xEC020000、
+  pfp=0xEC030000（CB0 4K 页表映射到各自 PA），TSB=0xEC000000/256MB，
+  zap 前基址也用同一窗口。若“安全 CP 只在 TSB 窗口内取指”，此发应见 RPTR 前进。
