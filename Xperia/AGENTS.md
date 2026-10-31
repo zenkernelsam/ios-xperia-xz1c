@@ -6547,3 +6547,18 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   2) 若仍 trust=1：探 zap 是否真执行（CP/RBBM 状态、TZ 日志不可得），
      或评估 boot Android 取 kgsl 真值（adb-force 镜像有 40-90s 进充电界面的
      历史风险，需用户在场）。
+
+### 00:45 v412/v413：kgsl 全序 + 全局 VA 0xFC000000 仍 mi=0
+- v412（dump 里含 CB5 读）卡在 CB5 读，根本没到 CP 段——CB5 读必挂，已从 dump 移除。
+- v413（v392 payload：shimcp=1/shimgpmu=1）：**power → PAS → RES2 → GPMU →
+  dump(20s) → CB0 恒等(GB2+GB3) → SID3 路由 → halt(0x303) → IRAM 微码 →
+  bases=0xFC000000 窗口（cp_win@PA 0xA3000000，2MB 块映射）→ ME_INIT → WPTR=9 →
+  释放 → rptr=0 mi=0 me=0x404**；随后第二 kick（0x66+0x26, WPTR=13）
+  的 `GPU SEC` 行未打印即复位。
+- 结论：只要 CP 不取指，环内 CP_SET_SECURE_MODE 无从执行；CB5/trust 仍锁。
+- **下一步建议**（见待办）：
+  A) Android 真值：`fastboot boot research/boot-adb-force-lilac.img` → adb →
+     `research/kgsl-dump.sh`（trust/SMR/S2CR/CB*/zap 状态/dmesg），
+     窗口 40-90s，有进充电界面历史风险，**必须用户在旁**；
+  B) 内核侧按 kgsl 顺序复刻（需 Mac 重编，迭代慢）；
+  C) 停一晚，明日按 A/B 继续。
