@@ -6819,3 +6819,15 @@ QCA6390 Wi-Fi in progress. Secondary reference.
      （需先确认 LDO28 的 ppid/APID owner，谨慎，避免误伤其他轨）；
   3) 之后再扫描/PDT。
 - 镜像：v446 b32c76b5、v447 782166e1。手机在 fastboot。
+
+### 06:40 LDO28 路径评估（离线）
+- stock DTB 无直寄存器节点；PM8998 LDO28 走 **RPM-SMD**（rpm-regulator-ldoa28）。
+- 参考实现：`research/ios_sagit/boot/bridge/firmware_rpm.h` +
+  `research/ios_sagit/drivers/power/QcomRPM/`（RPMRails/RPMFirmwareRequests/
+  RPMClockHandoff/NPA 协议捕获与重放）——是“桥阶段捕获固件 RPM 投票”的
+  完整机制，可作移植蓝本，但工作量不小，不适合无人值守盲试。
+- 触摸最短路径（白天）：
+  1) 若能在 Android 下读到 touch-avdd/LDO28 状态，即可确认是否真的需要
+     我们主动开轨；
+  2) 或把 sagit 的 QcomRPM 模块裁剪出“单资源投票”到 XNU/shim；
+  3) 在此之前，触摸扫描保持 hits=0 是预期行为，无需重复验证。
