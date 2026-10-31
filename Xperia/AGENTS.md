@@ -6618,3 +6618,12 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   我们内核此前是 zap 之后才写基址。v418 在 zap 前写入
   `ME_BASE=0xFC020000 PFP_BASE=0xFC030000 RB_BASE=0xFC000000
    RPTR_ADDR=0xFC010010 RB_CNTL=0x800020b`，若 TZ 在 zap 时锁存基址，CP 才可能取指。
+
+### 01:58 v418 复盘：io_submap 耗尽 ⇒ kernel_alloc(262144) 失败 ⇒ CP 段挂死
+- v418 两次都在 `CP test enter` 处冻结，屏显
+  `kernel_alloc(0xfffffff3a7ab20, 262144, 0x1000) failed with 3 @vm_kern.c:170`。
+- 根因：我在 zap 前新增了一次 `ml_io_map(GPU,0x40000)`（256KB），
+  把 arm 的 **8MB io_submap** 用尽；此后 `gpu = ml_io_map(...)` 返回 0，
+  后续 `gpu_rd(gpu,...)` 触发异常挂死。
+- 教训：**GPU 段只允许一次 0x40000 映射并复用**；任何新增 ml_io_map 都必须先核对余量。
+- v419 = 复用 `gpre` 写 zap 前基址（同一变量），代码见 Mac sweet_gpu.c level≥10。
