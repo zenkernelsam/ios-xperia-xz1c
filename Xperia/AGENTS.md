@@ -6369,3 +6369,13 @@ QCA6390 Wi-Fi in progress. Secondary reference.
      调用过某个 SCM/TA 做“CPZ 释放”？
   2) 先启 Android/kgsl 让 GPU 非安全运行，再 kexec 保留状态给 XNU；
   3) 继续 Turnip/其它 GPU 路径（同样需要 CP）。
+
+### 11:04 事故：PON route 0x86 → ABL 进 Android（非 fastboot）
+- 用户口头要求“路由 0x86 确保回 fastboot”；shim/内核改为 0x86 后，
+  v394 复位结果进入 **Android 系统（MTP 01F4）**，无 adb，无法远程回
+  fastboot。
+- 对照：此前所有 run 写 **0x06** 均稳定回 fastboot；文档明确
+  `0x88f` bits[7:1]=原因码，0x06=BOOTLOADER。**0x86 不是 fastboot 路由**
+  （0x86 更像是 scratch/beacon 值，v113 的 PON=0x86 是信标不是路由）。
+- 已立即回滚 shim+内核为 0x06 并重编（kernel v395）。
+- 教训：无人值守路由只用 0x06；任何 0x8x 值先查寄存器语义。
