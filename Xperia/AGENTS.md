@@ -6392,3 +6392,12 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   0xEC000000 窗口 → ME_INIT**。shim 已加入最小 `shimsec=1`（hyp_assign AB1
   探针，结果屏幕打印），镜像 v396 待发。
 - PON 安全网：**只用 0x06**（0x86 实测进 Android，见上条事故）。
+
+### 11:09 红线补充（用户强调）：PON route 永远只用 0x06
+- 实测：0x86 → ABL 进 Android（Docomo 卡死、无 adb，用户必须人工长按）。
+- 0x06 → 连续多次复位均回 fastboot。**任何镜像不得再写 0x86 到 0x88f。**
+- 当前手机在 Android；等待用户长按电源回 fastboot。
+- 已就绪待发（用户回来后按序）：
+  1) v395 `shim-4k-v395-pon06-dump`（0x06 路由 + SMMU SMR/S2CR/CB dump）
+  2) v396 `shim-4k-v396-hyp`（shim hyp_assign → VMID 0xA 探针）
+  3) `research/kgsl-dump.sh`（Android adb-force 后抓 Sony kgsl 答案表）
