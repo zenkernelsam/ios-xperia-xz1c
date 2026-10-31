@@ -6784,3 +6784,19 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   ③ 或直接拿 Android 的 i2c-qup dmesg/寄存器快照对照。
 - 触摸线现状：引脚/供电/总线/时钟/分频全部正常，仅剩 QUP tag 引擎协议。
 - 镜像：v443 b3fa2be0。手机在 fastboot。
+
+### 06:05 v444：QUP 深度读数 → 疑似从机无应答
+- `QUP2 hw=0x20070000`（QUP v2.7）、`st=0x1d`、`iom=0xc0a5`
+  （**PACK/UNPACK 实际生效**，之前 init 时读 0xA5 只是尚未设置）、
+  `ocnt=3`（正好是最后 partial word 的 3 个填充字节 → QUP 按
+  MX_WRITE_COUNT=5 消费了 5 字节，tag 流被正常吃进）。
+- 但 `i2cs=0x11363C8`：NACK(3) + INVALID_TAG/READ_ADDR/READ_SEQ。
+  结合 ocnt 正确消费，**更像 0x2c 从机不 ACK**（触摸 IC 未处于可应答状态：
+  复位/供电/唤醒），NACK 后的 tag 错误位是连带效应。
+- 下一步（触摸，按序）：
+  1) 全地址扫描（0x08–0x77 读 1 字节）判断“全 NACK”还是“只有 0x2c 无应答”，
+     若全 NACK → 查供电轨/总线；若其它地址有 ACK → 查 IC reset/唤醒；
+  2) 查 lilac 触摸可能的 reset/供电 GPIO 或 PM8998 LDO（DT 节点未声明，
+     需从 sony 4.4 板级代码/GPIO dtsi 反查）；
+  3) QUP 层已基本验证正确（时钟/分频/打包/计数），可暂缓。
+- 镜像：v444 8a918605。手机在 fastboot。
