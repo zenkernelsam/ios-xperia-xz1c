@@ -6693,3 +6693,14 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   v424 6bcff18f、v425 3f9beadf、v426 744d68ee、v427 e0fc0f2e、v428 0ef39c21、
   v429 54da38aa、v430 535a2ffa、v431 7aac4427。
 - 手机全程安全回 fastboot；无 Android/充电界面。夜战到此收手。
+
+### 04:25 v432/v433：hyp 参数面彻底穷尽 → 判定该 TZ 实际不支持
+- v432：src VMID 0..9 全扫 → 全 -2。
+- v433：长度字段矩阵（esz∈{16,1} × ssz∈{4,1} × dsz∈{48,2}，8 组）→ 全 -2；
+  fn 变体 SIP64/SIP32=-2、QSEEOS=-1；VMID 8/9/A/B/D/11/12 全 -2；
+  缓冲 64B/4K 对齐、BSS/kmem 页均无效。
+- **判定**：TZ 的 IS_CALL_AVAIL 对 0x16 报 1，但 CP 特性 1.0.0 的实现对任何
+  合法参数都回 EINVAL_ARG → 该 TZ 实际不支持 HLOS 发起的 VMID 分配；
+  与“content protection 未 provision 的机型上该路径无人使用”一致。
+- **GPU 安全域路径到此为止**，剩余只有外部情报（师兄/Android 真值）。
+- 镜像：v432 65c481e4、v433 4a66639d。手机在 fastboot。
