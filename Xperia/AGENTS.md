@@ -6523,3 +6523,27 @@ QCA6390 Wi-Fi in progress. Secondary reference.
 
 **日志/帧**：`%TEMP%\v39x-com.log`、`%TEMP%\v40{0..8}.mjpeg` 与抽帧目录。
 **纪律不变**：PON 只用 0x06；一次一发；摄像头协议；UFS/SD/PSHOLD 红线。
+
+### 00:45 追加：trust 的真实语义 + v409-v411
+- **写 trust=0 只存在于 `a5xx_gpmu_reset()` 这个 GPMU 出错恢复 work 里**
+  （`RBBM_BLOCK_SW_RESET_CMD(0x45)=BIT16` → `TRUST_CNTL(0xF400)=0` → gpmu_init）。
+  正常开机 trust=1，清 trust 的正路是 `adreno_set_unsecured_mode()`：
+  zap 已载入时 → **环内发 CP_SET_SECURE_MODE(0)**（`adreno_switch_to_unsecure_mode`，
+  仅 2 dword + submit_spin）；无 zap 时才直写 trust 寄存器。
+- 顺序（`a5xx_rb_start`）：RPTR_ADDR → RB_CNTL → RB_BASE → `a5xx_microcode_load`
+  （INSTR_BASE → [resume(0,13) 仅当 zap 句柄已存在] → subsystem_get(zap)）→
+  **CP_ME_CNTL=0 释放** → `a5xx_send_me_init`（ME_INIT 入环）→
+  **CP_SET_SECURE_MODE(0)** → `a5xx_gpmu_init`。
+- v409/v410：shim 内 kgsl 顺序测 trust —— **写 0x45(BIT16) 即整机复位**
+  （0x43 同样，v389 已证），TZ 封锁 RBBM 复位/trust 寄存器写。
+- v411（先上电再 PAS）：TRUST 仍 **1**；CB5 读仍挂 → **仅补上电不足以让 zap 执行**。
+- 结论：CB5 存在但 HLOS 不可触，说明 TZ 的安全 SMMU 仍在锁闭态；
+  需让 zap 真正执行（或走 Android 的 zap/PIL 路径）后 CB5/trust 才开放。
+- 下一步（按优先级）：
+  1) shim 完整 kgsl 顺序：power → PAS → **resume(0,13)** → GPMU → IRAM →
+     ME_INIT(0x48) → **0x66 CP_SET_SECURE_MODE(0)+0x26 wait**，并把 ring/ucode
+     放到 GPU 全局 VA `0xFC000000` 窗口（CB0 恒等表加 0xFC000000→PA 映射），
+     读 trust/RPTR 判定；
+  2) 若仍 trust=1：探 zap 是否真执行（CP/RBBM 状态、TZ 日志不可得），
+     或评估 boot Android 取 kgsl 真值（adb-force 镜像有 40-90s 进充电界面的
+     历史风险，需用户在场）。
