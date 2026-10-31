@@ -6718,3 +6718,19 @@ QCA6390 Wi-Fi in progress. Secondary reference.
 - **这条线在软件层面已到尽头**，剩下的钥匙在：① 师兄的 lilac 实战序列；
   ② Android 真值（需可用 userdata）；③ 另一种 GPU 方案（同样受此锁）。
 - 镜像：v434 f7c1df60、v435 6145dab0。手机在 fastboot，安全。
+
+### 04:50 v436：触摸轴首次真机数据（QUP5 起不来总线）
+- 镜像 `shim-4k-v436-touch-boot-gzdtb.img`（sha 285ecac2，无 GPU 路径，
+  cmdline `sweetrmi4=1 sweetrmi4delay=20`）。
+- COM 实读：
+  `SWEET RMI4: starting in 20 s` →
+  `SWEET RMI4: QUP5 status=0xc000000 devstat=0` →
+  `SWEET RMI4: PDT entries=0` → `SWEET RMI4: no F$11, stop`。
+- 判读：QUP 控制器可访问、无总线错误标志位（ERR_MASK 未命中），但**触摸 IC
+  没有任何 ACK**（PDT=0）→ 更可能是 **触摸供电/复位或 GPIO 功能号配置**
+  （驱动里 TLMM `(3<<0)|(3<<6)|(8<<10)` 的位域需要与 msm8998 定义核对），
+  而非 RMI4 协议问题。
+- 下一步（触摸）：核对 msm8998 TLMM 位域（func/drive/pull 位置）与
+  触摸供电轨（PM8998 LDO，RPM 管理，XNU 未开）；先读回 GPIO87/88/125
+  配置与 I2C 线电平，再决定改 pinctrl 还是补 PMIC。
+- 安全：本发正常回 fastboot（未启用 gpu 路径，0x06 仍由 shim 早期 arm）。
