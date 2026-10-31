@@ -6860,3 +6860,23 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   SGI1 汇合**，XNU 单核启动成功过渡到 8 核。
 - 用户目标三项：CPU ✔（已实机）；触控（差 LDO28/RPM）；
   GPU（TZ SVC_MP 封闭）。下一步继续把 RPM 投票补上。
+
+### 07:15 v451：LDO28 探测成功——v449 的 -1 是 PPID 编码错误（不是无映射）
+- 关键修正：`sweet_spmi_*_ppid` 的 PPID = `(sid << 8) | (addr >> 8)`，且函数
+  对 `ppid > 0xfff` 直接返回 -1。v449 用 **0x5B00**（这是块地址，不是 PPID）
+  → 必然全 -1；正确 PPID = **0x005B**（PM8998 USID 0，块 0x5B00）。
+- v451 实读（sha b3ad48df5de555d6，`sweetpmic28=1`）：
+  `SWEET PMIC: si=0 L28 t=0/0x6 su=0/0xb rg=0/0 set=0/0 md=0/0 en=0/0 pon=0/0x1`
+  `SWEET SPMI: ppid 0x5b APID 146 owner 4`
+- 解读：type=0x06、subtype=0x0B = **P600 LDO**；range/set/mode/enable 全 0
+  → LDO28 确实处于“未编程+关闭”状态；PON 0x0008 正常作对照。
+- 电压编码（qcom_spmi-regulator.c pldo_ranges）：range 3 = 1.55–3.075V、
+  25mV/step → **3.0V = range 3, set 58 (0x3A)**；ENABLE=0x46[7]。
+- 权限：APPS=EE0，而 LDO28 的 APID(146) owner=EE4 → EE0 直写可能被 arb 拒绝。
+- 触摸 DT 补全：reset=GPIO89、int=GPIO125、vddio=GPIO133；LDO28 仅
+  touch-avdd 使用（yoshino-common 1320/3142/3149）。GPIO89 属 EAST tile
+  （0x03D00000+0x59000），CTL: mux[4:2]=0, drv[8:6]=3, OE=bit9；IO: OUT=bit1。
+- v452 计划（单发双阶段）：先 EE0 直写 range/set/mode/enable 并回读；若被拒，
+  临时把 APID 146 owner 改成 0（RMW，仅 bits[2:0]），重写，立即恢复 owner=4；
+  成功后拉高 GPIO89（先低 5ms 再高），再总线扫描（期望 0x2C ACK）。
+- 镜像：v451 b3ad48df5de555d6。手机在 fastboot。
