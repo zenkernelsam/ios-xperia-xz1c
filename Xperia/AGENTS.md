@@ -6355,3 +6355,17 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   **RPM/GCC/BIMC 租约与平台上下文**（sagit 文档明确要求先持租约
   再 BOOT_SET_REMOTE_STATE）。下一步：把 RPM/NoC vote 纳入 shim
   生产者，或在 XNU 内按 sagit warm 路径实现再测。
+
+### 10:24 v391/v392：warm 路径与 GX 掉电复位
+- v391（内核 v2：上电+halt/drain → SCM resume(0,13) → IRAM → ME_INIT）：
+  日志 `SCM resume2 -> 0/0`，但 CP 仍 `me=0x404 consumed=0`。
+- v392（shim GX GDSC 掉电→上电，替代 RBBM reset）：`GPU COFF gx=A0222000`，
+  CP 仍 `mi=0 me=0x404`。
+- **总结论**：CP 核被 TZ 硬保持，软件侧（reset/掉电/resume/PAS/顺序/
+  微码/SMMU/TSB/config/GPMU）全部排除。sagit 之所以能跑，是其平台
+  交接时 GPU 未被 TZ 置为 secure+halt。
+- **下一步候选**（需外部情报/新路径）：
+  1) 问师兄：sagit 的 TZ 是否在 ABL 阶段把 GPU 置 non-secure？他们是否
+     调用过某个 SCM/TA 做“CPZ 释放”？
+  2) 先启 Android/kgsl 让 GPU 非安全运行，再 kexec 保留状态给 XNU；
+  3) 继续 Turnip/其它 GPU 路径（同样需要 CP）。
