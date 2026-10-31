@@ -6379,3 +6379,16 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   （0x86 更像是 scratch/beacon 值，v113 的 PON=0x86 是信标不是路由）。
 - 已立即回滚 shim+内核为 0x06 并重编（kernel v395）。
 - 教训：无人值守路由只用 0x06；任何 0x8x 值先查寄存器语义。
+
+### 11:06 Sony kgsl 源码级结论（师兄 2c35b85c 的本地印证）
+- lib: `research/sony-kernel-4.4/drivers/gpu/msm/`。
+- **安全上下文**：`gfx3d_user` SID0，`gfx3d_secure` **SID2**，secure VA 窗口
+  `[0xEC000000,0xFC000000)`（256MB），secure VMID=`VMID_CP_PIXEL=0xA`。
+- 微码经 **GPUVA + SID0/用户 CB** 取指，不走 AHB（v316 AHB 读回 F 属正常）。
+- CP SMMU aperture SCM（SVC_MP,0x1B）在 **msm8998 上被显式跳过**，不是缺口。
+- Sony 顺序：power → INSTR_BASE(GPUVA) → resume(0,13) → zap(PIL) → ME_INIT。
+  其中 resume 仅在 zap_handle 已存在时调用（我们 kernel resume2=0/0 对应）。
+- 下一步：把 **hyp_assign 页给 VMID 0xA → 建 secure CB 页表 → ring/ucode 放
+  0xEC000000 窗口 → ME_INIT**。shim 已加入最小 `shimsec=1`（hyp_assign AB1
+  探针，结果屏幕打印），镜像 v396 待发。
+- PON 安全网：**只用 0x06**（0x86 实测进 Android，见上条事故）。
