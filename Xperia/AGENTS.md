@@ -6594,3 +6594,27 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   （shim 0x810、内核 0x814，边界随上下文略异）。dump 已限制为 SMR0-3/S2CR0-3/CB0。
 - v417 = 限制 dump 后的内核（继续走 GPMU→resume→zap→CP），待发。
 - 安全：每发后均确认 fastboot；无一次进 Android/充电界面。
+
+### 01:45 v417 内核态完整 CP 序列（屏显+COM 双证）
+- 日志（节选）：
+  `SMMU SMR3=80000003 S2CR3=30000005`（与 shim 一致）
+  `GPMU host ready=1 0xbabeface`
+  `SCM pre-resume -> 4294967294 (-2)` ← **内核也是 -2**（v391 的 0/0 是第二次 resume）
+  `zap init_image/mem_setup/auth_and_reset -> 0/0/0/0，zap OK`
+  `re-power GDSC=0xa0222000/0xa0222000 PLL=0xd0000005 RCG=0x101`
+  `SCM remote_state(0,13) -> 0/0`
+  `GVA rb=0xfc000000 rptr=0xfc010010 me=0xfc020000 pf=0xfc030000`
+  `CP cfg ... cntl=0x800020b ib=0xfc020000 pfp=0xfc030000 me=0x303`
+  `CP release ME=0x404 VBIF=0xe0000 trust=0x1`
+  `CP consumed=0 trustoff=0 RPTR=0 WPTR=21 cntl=0x800020b scratch=0 fence=0 no write`
+  `CP ME_CNTL=0x404 RBBM=0xc00003c1 HW_FAULT=0`
+  `post-CP sGFSR=0 CB0 FSR=0x400 SMR0=0x80000000 S2CR0=0 SCTLR=0x27`
+  `SMMU banks SMR1=0 S2CR1=0x200ff SMR2=0 S2CR2=0x200ff CB1=0 CB2=0 sACR=0`
+  `CP later ME=0x404 VBIF=0xe0000 CP_INT=0 trust=0x1 gpmu=0xbabeface/0 cm3=0`
+  `CP ahb_err=0x13d0 status3=0`
+- 结论：内核上下文（zap 真跑过、resume2 0/0、remote_state 0/0）CP 仍不取指；
+  trust 仍 1。**SID3/CB5 与 trust 是同一把锁**，非安全侧全试完。
+- **v418 新变量**：kgsl 的 a5xx_microcode_load 是“先写 INSTR/RB 基址，再 resume、再 zap”；
+  我们内核此前是 zap 之后才写基址。v418 在 zap 前写入
+  `ME_BASE=0xFC020000 PFP_BASE=0xFC030000 RB_BASE=0xFC000000
+   RPTR_ADDR=0xFC010010 RB_CNTL=0x800020b`，若 TZ 在 zap 时锁存基址，CP 才可能取指。
