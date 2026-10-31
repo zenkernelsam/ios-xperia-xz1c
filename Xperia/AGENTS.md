@@ -6704,3 +6704,17 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   与“content protection 未 provision 的机型上该路径无人使用”一致。
 - **GPU 安全域路径到此为止**，剩余只有外部情报（师兄/Android 真值）。
 - 镜像：v432 65c481e4、v433 4a66639d。手机在 fastboot。
+
+### 04:45 v434/v435：SVC_MP 服务面整体不可用（终局证据）
+- v434：`restore_sec_cfg(GPU=18,0)` → **-2**；`set_cb_format(18,5)` → **-1**；
+  CB5 仍未读（分支未执行）。
+- v435：device_id 0..27 全扫 `RESTORE_SEC_CFG` → **无一返回 0**。
+- 结合 v425-v433（hyp 全参数矩阵 EINVAL），结论：
+  **本机 TZ 对 APPS EE 不开放 SVC_MP(0xC) 服务**（PAS=SVC_2、
+  SET_REMOTE_STATE=SVC_1、INFO=SVC_6 均正常）。因此：
+  - hazard/hyp_assign、secure SMMU restore、CB format 全部无法发起；
+  - CB5 访问挂 = TZ 根本不交出安全 bank；
+  - CP 被 TZ 保持在安全态，非安全侧无钥匙。
+- **这条线在软件层面已到尽头**，剩下的钥匙在：① 师兄的 lilac 实战序列；
+  ② Android 真值（需可用 userdata）；③ 另一种 GPU 方案（同样受此锁）。
+- 镜像：v434 f7c1df60、v435 6145dab0。手机在 fastboot，安全。
