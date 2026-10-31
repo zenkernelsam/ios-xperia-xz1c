@@ -6343,3 +6343,15 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   **reset 到已知停止态**（kgsl/sagit 的 RBBM_SW_RESET）。所有非红线
   路径已穷尽。
 - 摄像头成功要素：结果页停留 12s + 录流中途再次 `/af`；帧清晰可读。
+
+### 10:10 v381/v389/v390（用户已解禁 RBBM reset）
+- v389（reset 分步标记）：卡在 **step1**——写入 RBBM_SW_RESET_CMD=1
+  即挂总线；TZ 安全态下 RBBM reset 被硬件阻止（随后看门狗复位，
+  PON 安全网再次回 fastboot）。
+- v390（kgsl 顺序：仅上电 + CP，无 PAS/zap）：仍 `mi=0 me=0x404
+  stopped=0`。说明 CP 不启动与 zap 顺序无关。
+- 结论：TZ 把 CP 核保持在硬复位；唯一能“合法释放”的 SCM resume
+  在 shim 返回 -2（Invalid），内核上下文却返回 0/0——差异指向
+  **RPM/GCC/BIMC 租约与平台上下文**（sagit 文档明确要求先持租约
+  再 BOOT_SET_REMOTE_STATE）。下一步：把 RPM/NoC vote 纳入 shim
+  生产者，或在 XNU 内按 sagit warm 路径实现再测。
