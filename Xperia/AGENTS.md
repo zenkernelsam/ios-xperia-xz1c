@@ -6880,3 +6880,17 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   临时把 APID 146 owner 改成 0（RMW，仅 bits[2:0]），重写，立即恢复 owner=4；
   成功后拉高 GPIO89（先低 5ms 再高），再总线扫描（期望 0x2C ACK）。
 - 镜像：v451 b3ad48df5de555d6。手机在 fastboot。
+
+### 07:35 事故：v452 未发出，手机落入 E1F4 绿灯充电界面（无人值守红线）
+- 现象：先跑了一次 `xperable -B -U`（2/2），随即又重复跑了一次补丁（0/2），
+  然后 `xperable -I` 在发送 4 字节时 USB 断开（libusb No such device），
+  ABL 未收到完整 boot 包，掉入充电模式。USB PID 确认 `VID_0FCE&PID_E1F4`。
+- 后果：无串口、无 fastboot；充电模式只能靠**电源键**退出（无法远程）。
+  手机处于充电界面（安全，但违反“离开时必须在 fastboot”约束）。
+- 教训（下一次必须遵守）：
+  1) **每轮只补丁一次**，看到 2/2 后立刻 `-I` 发镜像，绝不重复补丁；
+  2) 发送镜像前确认 fastboot 设备仍在；`-I` 后若 USB 报错，立即停止，
+     不要在同一会话里重试；
+  3) 恢复流程沿用 run_v238.sh 的“补丁→镜像→等 COM”单链，不手搓第二条。
+- v452 镜像已备好（sha 94a17f38cd7d454a，`sweetpmic28=3`），待手机回 fastboot
+  后**单发**测试（EE0 写失败→临时借用 APID owner→写→恢复 owner→扫描）。
