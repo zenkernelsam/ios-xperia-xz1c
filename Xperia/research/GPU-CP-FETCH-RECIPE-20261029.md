@@ -144,3 +144,62 @@ CP_INDIRECT_BUFFER_PFE + CACHE_FLUSH_TS|IRQ 门铃、真实 IRQ +
 3. 页表策略改"校验固件保留表"而非自建（我们 v255 证 SMMU 无 fault
    但 CP 不取指——很可能就是自建表被 TZ 拒认）
 4. 桥内先跑 CP 提交自检再交接——把 GPU 问题在 XNU 之前就关掉
+
+## 2026-10-30 增补 2：Sony kgsl 答案对照（sony-kernel-4.4 实锤）
+
+师弟报告"ME=0x404 / RPTR=0 / ucode 全F / SMMU 无故障"后，
+在 Sony 下游内核找到逐条答案：
+
+### Sony kgsl 的 GPU 启动序列（adreno_a5xx.c）
+1. GPU power 上电（rail+时钟）
+2. **PM4/PFP 微码不进 AHB**——`A5XX_CP_PM4_INSTR_BASE_LO/HI`
+   与 `A5XX_CP_PFP_INSTR_BASE_LO/HI`（L2215-2229）写
+   `pm4_fw->memdesc.gpuaddr` / `pfp_fw->memdesc.gpuaddr`
+   = **GPUVA**，CP 经 gfx3d_user SMMU 从 DRAM 自取微码。
+   **我们 v316 的 AHB CP_ME_RAM 路线全 F 不是错误信号，
+   是这颗芯片本来就不走那条路**——该读数永远全 F，别再纠结。
+3. `if (!device->mmu.secured) return 0;`（L2233-2236）——
+   zap 只在 SMMU 有 **gfx3d_secure 上下文**时才加载
+4. **SCM resume 调用就在 Sony 源码里**（L2243-2252）：
+   `scm_call2_atomic(SCM_SIP_FNID(SCM_SVC_BOOT, 0xA), desc)`，
+   `args[0]=0, args[1]=13, arginfo=SCM_ARGS(2)`，
+   注释原文"write the zap shader base address into the
+   appropriate register"——与 sagit `resume()` svc1/cmd10
+   (0,13) **是同一个调用**，Sony 官方顺序就是先设指令基址
+   → resume(0,13) → `subsystem_get(zap_name)` PIL 加载
+   → CP ME_INIT。
+5. RBBM_SECVID_TSB_TRUSTED_BASE=KGSL_IOMMU_SECURE_BASE、
+   TSB_CONTROL=0（adreno.c L1799+）
+
+### GPUVA 地图（kgsl_iommu.h L26-42，与 v239 数字全对上）
+- `GLOBAL_MEM_BASE64 = 0xFC000000`，A5XX global 区 8MB
+  → [0xFC000000,0xFC800000)（ring/ucode/memstore 都在这）
+- `SECURE_SIZE = 256MB` → **secure 窗 [0xEC000000,0xFC000000)**
+  ——v239 写的 TSB base 0xec000000 地址本身是对的
+- DT iommu 上下文：`gfx3d_user`（非安全 CB）+
+  `gfx3d_secure`/`gfx3d_secure_alt`（secure CB，
+  `DOMAIN_ATTR_SECURE_VMID=VMID_CP_PIXEL`）
+
+### ME=0x404 的统一解释（三假设按概率排）
+**H1 zap 已跑过、GPU 已在 secure 态**：内核 resume(0,13)=0/0
+= TZ 账本里 GPU 已 warm/owned——很可能某次 auth 真成功了。
+此时 CP 取指走 **gfx3d_secure CB**（secure 窗 0xEC000000+），
+该 CB 页表须 hyp_assign 分给 VMID_CP_PIXEL（v324 ABI 修好后）。
+我们所有 0xFC000000 global-VA 尝试在非安全 CB 上做，
+secure CB 无映射 → CP 取不到指，**故障打在 TZ 侧的安全 CB 上，
+我们 CB0 的 FSR 当然看不到**。修法：secure CB 建表 +
+MEBase/ring 放 secure 窗 + TSB（v239 半成品）→ 起指后
+ring 内 SET_SECURE_MODE(0) 落回非安全。
+**H2 取指流的 CB 不是我们配的那个**：GPU fetch 流路由到
+别的 CB（SMR/S2CR 没全核）或 CB0 被 TZ 覆写 → 全部 CB 的
+FSR + 完整 SMR/S2CR dump 一次查清。
+**H3 zap 从没执行**：auth "到位"未核返回值，或 blob 不是
+lilac 自己的 a540_zap.mbn（Sony 熔断签名，linux-firmware/
+小米件必挂）——先查 shim 日志里 init/setup/auth 真实返回值。
+
+### kexec 暖接管（Q3 答案）——可行，但先做更便宜的取证
+`fastboot boot` Android → kgsl 把 GPU 起起来 → ramoops/debugfs
+dump：全套 SMR/S2CR/各 CB 寄存器、TSB、trust、ME_CNTL、
+ring/ucode 的 GPUVA。一份 dump = Sony TZ 的完整答案对照表，
+之后照抄或 warm-takeover（sagit RetainedPageTables 就是为
+这个设计的）。比继续盲试快一个量级。
