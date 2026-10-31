@@ -6769,3 +6769,18 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   2) 试 N_VAL=0xF、block 模式（iom 读回 0xA5 的位域需按 v2 解释）；
   3) 对照 i2c-msm-v2 的 fifo_wr_buf/word 对齐与 MX_WRITE_COUNT 单位。
 - 镜像：v440 6e3cc83c、v441 714945e2、v442 f13aca14。手机在 fastboot。
+
+### 05:55 v443：分频编码已修正，QUP 仍判 INVALID_TAG
+- DT 实际 `qcom,clk-freq-out = <400000>`（不是 355k）；CAF 分频表
+  400k → fs=28、ht=14，寄存器编码 `(ht<<16)|fs = 0x000E001C`（旧 0x318 把
+  hs 放在 bits[9:8]、ht=0，属非法）。
+- v443 已改为 0xE001C（读回一致），但仍
+  `XFER wr=-6 rd=-6`、`i2cs=0x11363C8`（NACK+INVALID_TAG/READ_ADDR/SEQ）、
+  `cfg=0x3207 iom=0xA5 state=0x1C`。
+- 说明：tag 流被 QUP 解析器拒绝与时钟分频无关；下一步需
+  ① 读 `QUP_HW_VERSION(0x30)` 确认 QUP 版本/两 tag 支持；
+  ② 逐字节对照 CAF `i2c_msm_fifo_xfer_wr_tag` 的写出序列（含末尾 partial
+     word 的 flush 与 read 结束的 `INPUT_EOT|FLUSH_STOP` 字 0x96/0x93）；
+  ③ 或直接拿 Android 的 i2c-qup dmesg/寄存器快照对照。
+- 触摸线现状：引脚/供电/总线/时钟/分频全部正常，仅剩 QUP tag 引擎协议。
+- 镜像：v443 b3fa2be0。手机在 fastboot。
