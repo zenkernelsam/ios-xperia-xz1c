@@ -6562,3 +6562,17 @@ QCA6390 Wi-Fi in progress. Secondary reference.
      窗口 40-90s，有进充电界面历史风险，**必须用户在旁**；
   B) 内核侧按 kgsl 顺序复刻（需 Mac 重编，迭代慢）；
   C) 停一晚，明日按 A/B 继续。
+
+### 00:55 v414：基址提前到 zap 之前仍无效
+- 在 power 之后、PAS 之前先写 INSTR/RB/RPTR/RB_CNTL 基址（kgsl 的
+  a5xx_microcode_load 顺序），结果与 v413 完全一致：
+  `identity ok → SID3 → halt 0x303 → uc_me=0x7A5C5FFD → rptr=0 mi=0 me=0x404`。
+- 至此 shim 侧所有已知变量（上电顺序、PAS 时机、基址时机、全局 VA、
+  GPMU、IRAM、SID3 路由、0x66）均无效；CP 核仍被 TZ 保持。
+- **关键未解**：zap 是否真的执行过（trust 恒 1、CB5 不可触）。
+  内核上下文 SCM resume(0,13) 返回 0/0（shim 返回 -2）这一差异值得利用：
+  下一轮内核侧：power→基址→PAS→resume→ME release→ME_INIT→0x66，
+  同轮读 trust/RPTR（v415 内核镜像，需 Mac 重编）。
+- 另一路：向师兄确认 lilac 的 CPZ/zap 释放细节（是否需要 PIL 的
+  subsystem_get 钩子 / qcom,pil-info 节点 / 特定固件名）。
+- 手机已按 0x06 回 fastboot；今晚停在 fastboot 安全态。
