@@ -7112,3 +7112,19 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   4) GPU 抄 sagit（真机验证过的 a5xx PAS+ZAP+CP）的 SMMU 采纳/校验法，
      而非 Bergamota（GPU 未通）。
 - 触控成果与 v483 镜像（76714743）不变；手机回 fastboot。
+
+### 21:32 GUI 长跑对照实验：排除 WDT/触摸/SMP，指向 guest 自重启
+- v489（sweetnowdt=1 关 APSS WDT + noconsole=1 + sweetar=2400）：<10 分钟回 fastboot。
+- v490（再加 sweetrmi4=0，无触摸线程）：<10 分钟复位。
+- v491（再加 cpus=4）：<10 分钟复位。
+- APSS WDT 真值：base 0x17817000、RST=0x04、EN=0x08、**bark 12s/pet 10s**；
+  仅在 vtimer 中断里喂狗。`sweetnowdt=1` 已在 bsd_init 关闭 EN（v488 内核）。
+- PON 原因（USID0 ppid 0x0008）：r1=0x3，其余全 0（ABL 可能已清；USID1/2 未读）。
+- 推论：复位来自 **guest 用户态主动重启**（launchd/守护进程看门狗路径），
+  与 WDT/触摸/SMP 无关；历史 hello 的 ~30 分钟是在两天前的 guest 栈上达到的。
+- 下一步（白天）：
+  1) 在 PON SOFT_RESET_REASON（0x0E/0x0F）与 WARM_RESET（0x0A/0x0B）上读
+     USID0/1/2 三个 PMIC，确认 soft-reset 来源；
+  2) 对比 v149 时代的 cmdline/root 补丁与当前差异（DataMigrator/keybagd 改动）；
+  3) 或先不追 GUI，转 GPU（sagit 成功路线：CB/SID 采纳+校验）。
+- 镜像：v489 b855c577、v490 96c64e8a、v491 28632f76；手机回 fastboot。
