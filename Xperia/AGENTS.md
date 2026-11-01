@@ -6959,3 +6959,11 @@ QCA6390 Wi-Fi in progress. Secondary reference.
      （fast/4.4 × 19.2M/50M × 355k/400k/100k，全部 hs=3），对 0x2C 探测，
      命中即采用，并打印 `CLK <val> -> ret`，避免盲猜源时钟。
 - 源码注释同步更新（旧注释误写 0x318）。
+
+### 08:39 v457：加 LDO14(vddio) 回读，v456 同扫频
+- 旧日志复核：`XFER wr=-6 rd=-6 i2cs=0x11363c8 op=0x10 err=0` → 总线在发时钟、
+  从机不回 ACK（NACK 标志位），不是 QUP 死机；电源/时钟质量二选一或并存。
+- v457 在 PMIC 探针里加读 `pm8998_l14`（触摸 vddio，block 0x4D00 → PPID 0x004D）
+  的 0x45/0x46，确认 vddio 是否真的开着。
+- v457 sha **ca43d11fef3d857c**，参数与 v456 相同（扫描 LDO28 三路 + 分频扫频）。
+- 优先发 v457；若 `L14 en` 为 0，则下一步先开 L14 再谈 L28。
