@@ -6975,3 +6975,16 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   先 EE0 写 0x46|0x80，被拒则借用 APID owner 再写并恢复；只改使能不动电压。
 - v458 sha **0f2cc3db17823b73**（其余同 v457：L28 三路 + 分频扫频 + 时序）。
 - 优先级：v458 > v457 > v456（v458 覆盖 L14 缺失的电源假设）。
+
+### 08:49 GPU 情报路线重开：TWRP 是可用地面真值通道（但仅限有人值守）
+- 复查历史：TWRP 曾用 `fastboot boot research/twrp-lilac.img` + adb root 成功
+  读写（HFS 取证），但 2026-xx 记录明确：**fastboot boot 的标准镜像
+  （TWRP/insecure/adb-force）会在 adbd 出现后 ~40–90s 掉进 E1F4 充电界面**。
+- 因此新增 `research/twrp_kgsl_probe.sh`（仅 CONFIRM=1 且有人值守时运行）：
+  先 `umount /data`，35s 内只读抓取 dmesg、kgsl sysfs/debugfs、以及
+  GPU SMMU(0x05040000)/micro-mmu(0x506000? 见 DT)/devmem 寄存器，
+  随后立刻 `adb reboot bootloader` 回 fastboot；若 adb 未起会明确告警。
+- 目的：拿到 stock kgsl 在 TZ 下的真实 SMMU/SID/secure 配置与 dmesg，
+  对照我们在 XNU 里 SVC_MP 全 EINVAL 的差异，为 GPU 找突破口。
+- 使用顺序（等用户醒）：电源键→fastboot → 发 v458 测触控（自回 fastboot）
+  → 若用户在场，再跑本脚本抓 kgsl 真值。
