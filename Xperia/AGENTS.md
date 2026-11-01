@@ -6946,3 +6946,16 @@ QCA6390 Wi-Fi in progress. Secondary reference.
      打印 `TP ack after N ms` 或 `TP still NACK after 500 ms`，再做全总线扫描。
 - 镜像 `shim-4k-v455-ldo28all-timing-boot-gzdtb.img` sha **47af0fc146c3b52f**
   （与 v454 同参数，含最新时序）。手机回 fastboot 后**发这一枚**。
+
+### 08:24 疑似触摸第二根因：I2C 分频器 hs_div 写成了 0
+- 复核两份驱动（Sony 4.4 `i2c-qup.c` 与 sagit 参考的新版）：
+  `CLK_CTL = (ht<<16) | (hs<<8) | fs`，**hs_div 恒为 3**；快速模式
+  `fs = ((src/clk)-6)*2/3`，标准模式 `fs = (src/clk)/2 - 3`。
+- 我们此前写的是 `0x000E001C` = ht14/fs28/**hs0** —— hs 少了 3，时钟占空比
+  非法，可能在电源正常时仍导致全总线 NACK。
+- v456 改动：
+  1) 默认改为 `0x000E031C`（fast、19.2M、400k、hs=3）；
+  2) 新增 `sweetrmi4clkscan=1`：上电后依次尝试 8 组分频
+     （fast/4.4 × 19.2M/50M × 355k/400k/100k，全部 hs=3），对 0x2C 探测，
+     命中即采用，并打印 `CLK <val> -> ret`，避免盲猜源时钟。
+- 源码注释同步更新（旧注释误写 0x318）。
