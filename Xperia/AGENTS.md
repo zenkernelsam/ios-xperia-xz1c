@@ -7169,3 +7169,85 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   设置（SMR0=0x80000000、S2CR0=0x30000000、CB0@0x8000 的 SCTLR/TTBR0/TCR/
   CBAR/CBA2R），确保 ring/scratch/pm4/pfp 都进 smmu_l1，然后跑 a540_start +
   CP NOP 自检；zap 已 PAS-13 通，无需 secure 上下文。
+
+## >>> 2026-11-01 深夜：COMPACT 续命手册（触控完成 / GPU 真值 / 主页阻塞）<<<
+
+### 0. 目标与状态（未完成，勿标 complete）
+- 目标：lilac 进 iOS 主页，要求触控 + GPU + CPU 全开。
+- **CPU 8/8 ✅**（v450 起，SGI1 汇合）。
+- **触控 ✅**（2026-11-01 实机：用户手指滑动，`SWEET HID: touch 0 down/up at x,y`）。
+- **GPU ⏳**：PAS-13 zap 已通；差非安全 SMMU + CP NOP。
+- **iOS 主页 ⏳**：guest 用户态 <10 分钟静默自重启（非 WDT/触摸/SMP）。
+- GPU 不是主页前置（纯 CPU 渲染可进主页）。
+
+### 1. 红线（永久）
+- PON route 只用 0x06；一次一发；每发后等 fastboot；不自动连发。
+- 不写 UFS、不碰 ufsice@0x1db0000、不格式化 SD、不写 PSHOLD；破坏性步骤先问。
+- 不动 `C:\Users\Cisco He\Desktop`；临时文件只放 `%TEMP%`；Mac 只在 `~/Desktop/ios-xperia-xz1c`。
+- 只操作 **BH905ND69G**（fastboot 里若出现隔壁 HA2A1PT2，绝不碰）；串口只用 COM≥10（COM3=隔壁 9008，永不打开）。
+- `flash/fw/tadump/`、`unlock/xfl-backup-original.img`、`_backup-temp` 备份不可删。
+
+### 2. 路径与工具
+- 权威仓：`D:\Desktop\Git\Patch\Xperia`（本文件）；另一仓 `D:\Desktop\Git\ios-xperia-xz1c`。
+- Mac 构建：`~/Desktop/ios-xperia-xz1c/dxb`（xnu、build.sh）；内核产出 `build/xnu.sym/kernel.development.sweet`。
+- 打包：`research/make_vXXX.sh`（调用 `ios-xperia-xz1c/tools/mkpayload.py` + `research/repack_kernel_boot.py`，容器 `research/shim-4k-v338-el-secvid-boot-gzdtb.img`，ADT `artifacts/lilac-v2.adt`，固件 `research/firmware-extract/fw-vendor`）。
+- fastboot/adb：`C:\Android\platform-tools` 或 `D:\Desktop\Git\SchoolBox\Tools\platform-tools_ADB`。
+- USB 驱动恢复：`D:\Desktop\Git\Patch\Xperia\zadig.exe`（管理员；选 BH905ND69G/0FCE:0DDE → WinUSB → Install/Replace）。Windows 节点偶尔 Error(Problem 28)，重绑即可。
+- 串口：`research/read_com_auto.ps1` 已加固为 COM≥10；枚举可能慢到 ~160s；会发 `replay` 取回缓冲日志。
+
+### 3. 触控（✅ 已完成，复现要点）
+- 真 PM8998 在 **SPMI USID1**；`L28@1 en=0x80 set=0x0b md=0x7`、`L14@1 en=0x80`。USID0 的 L28 恒 0（RPM 不控）。
+- 关键修复：`tp_reset_release` 曾把字索引当字节偏移（`>>2`），实际写到 0x03D16400；正确是 `st.tlmm + TLMM_GPIO_CFG(89)`=GPIO89@0x03D59000。修正后 `TP ack after 100 ms`、`SCAN ack addr=0x2c`。
+- 芯片 Synaptics **S3330**：页选择寄存器 **0xFF** + 8 位寄存器（SMBus：先写寄存器指针再读）；块读 **≤32B**。
+- PDT：页 0 起点 **0xEF**，从 0xEE 向下，字段 number,int_count,data,ctrl,command,query；number=0 翻页（4 页）。实读 F$34/F$01/F$12/F$54/F$55。
+- 寄存器描述符：QUERY00 bit0=1；CTRL presence@QUERY+4、DATA presence@QUERY+7；F12 映射 c8=0/c20=7/c23=9/c28=14；坐标上限 719×1279。
+- 2D 是 **F$12**：每对象 8B `[type,xL,xH,yL,yH,z,wx,wy]`，type==1 手指；坐标直接映射 720×1280；空闲全 0 正常。
+- 已验证镜像：**v483** `research/shim-4k-v483-chunk32-boot-gzdtb.img` sha `76714743`；内核 `%TEMP%\kernel_v483.sweet`。
+
+### 4. GUI 主页阻塞（guest 自重启）
+- 长跑对照：v485/v486（noconsole 0/1）、v489（`sweetnowdt=1` 关 APSS WDT）、v490（无触摸）、v491（cpus=4）→ 全部 <10 分钟静默复位。
+- PON 原因（USID0/1/2）：sid0/2 `r1=0x3`，wr/sr 全 0；无 WDT/软复位记录。
+- APSS WDT 真值：base 0x17817000，RST=0x04，EN=0x08，**bark 12s/pet 10s**，只在 vtimer 中断喂；`sweetnowdt=1` 已在 bsd_init 写 EN=0（内核 v488）。
+- 结论：**guest（launchd/守护进程）主动重启**。历史 hello 约 30 分钟出现在两天前的 guest 栈（v149 时代）；git 无 v149 构建脚本/源码快照。
+- 下一步：内核插桩 reboot/panic 入口（打印 PID/comm/原因），把 `sweetnoreboot` 修为“真冻结不重启”，长跑一次定位具体 daemon；再对比当时 cmdline（`sweetfb_direct=0 sweetfb_noconsole=1 sweetnoreboot=1`）与 root 补丁。
+
+### 5. GPU（真值已定，下一步实现）
+- 来源：TWRP 实测 + Sony 4.4 stock 源码。
+- TWRP 探针（有人值守）：push 固件到 /tmp/fw，`mount --bind /tmp/fw /vendor/firmware`（不写 UFS；Android ueventd 不认 firmware_class.path）。
+  结果：stock kgsl 加载 `a530_pm4.fw、a530_pfp.fw、a540_gpmu.fw2、a540_zap.mdt/.b02`，PIL 打印 `a540_zap: Brought out of reset`。
+- TWRP 无法拿运行时寄存器：无 /dev/mem；debugfs 可挂但 kgsl 无节点。
+- 设备树真值：`gfx3d_user iommus=<SMMU, **SID0**>` + `qcom,gpu-offset=0x48000`；`gfx3d_secure=<SMMU, **SID2**>`；kgsl-hyp firmware `a540_zap`、pas-id 13；无 qcom,secvid。
+- 源码真值（kgsl_iommu.c）：
+  - 非安全：arm-smmu `_attach_pt` 把 SID0 接到用户全局 PT；**CB0 偏移 0x8000、步长 0x1000** → `SID0→CB0 translate`；msm8998 被显式排除在 `kgsl_program_smmu_aperture()`(SVC_MP) 之外，**不需要 TZ/SCM**。
+  - secure：SID2 + hyp 分配 CB（我们曾 dump 到 SMR3=0x80000003/S2CR3=0x30000005 即它），`VMID_CP_PIXEL`；CP NOP 不需要。
+- **实现任务（下一步）**：`sweet_gpu.c` 改为
+  `SMR0=0x80000000`、`S2CR0=0x30000000`、CB0@SMMU+0x8000 写 SCTLR/TTBR0/TCR/CBAR/CBA2R；
+  确保 ring/scratch/pm4/pfp 都进 `smmu_l1`；跑 `a540_start(0) + zap(PAS-13) + CP NOP + CP_MEM_WRITE/EVENT`。
+  不要碰 secure CB / 0x68 / 0x70 / trust（历史复位均为误写自伤）。
+- 参考（已成功案例）：sagit `drivers/gpu/QcomGPU`、`drivers/bus/QcomSMMU`（同 A540、XNU、真机验证 PAS+ZAP+CP）。
+  Bergamota（SD845）GPU 未通，只借鉴其 CPU 渲染主页经验。
+
+### 6. 构建 / 发射 / 校验
+- Mac 构建（screen 脱离会话，约 8 分钟）：
+```
+cd ~/Desktop/ios-xperia-xz1c/dxb
+rm -f build/xnu.obj/kernel.development.sweet
+screen -dmS b bash -c 'PATH=/usr/local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin \
+KERNEL_CONFIG=DEVELOPMENT ARCH_CONFIG=ARM64 MACHINE_CONFIG=SWEET MACOS_VERSION=13.5 INCREMENTAL=1 \
+./build.sh > /tmp/build.log 2>&1; echo $? > /tmp/build.rc'
+```
+- scp `build/xnu.sym/kernel.development.sweet` → `%TEMP%\kernel_vXXX.sweet`；跑 `research/make_vXXX.sh <kernel>`；`fastboot -s BH905ND69G boot <img>`。
+- 源码镜像：`%TEMP%\sweetsrc\{sweet_touch_rmi4.c,sweet_rpm.c,sweet_spmi.c/.h}`、`%TEMP%\sweetgpu\`；改完 scp 到 Mac 的 `dxb/xnu/bsd/dev/`。
+- 注意：本环境 heredoc 会把 `\n` 折成真换行，改 C 字符串时用 `chr(92)+'n'`。
+
+### 7. 镜像/内核清单（近期）
+- v483 `76714743` 触控验证版（保留）。
+- v488 内核：`sweetnowdt` + PON dump（`%TEMP%\kernel_v488.sweet`）。
+- v489 `b855c577`、v490 `96c64e8a`、v491 `28632f76`（长跑对照）。
+- v492 `59049012`（三 PMIC PON 探针）。
+- 保留容器：v338；SMP 基线 v450；RPM 验证 v462。
+
+### 8. 建议顺序
+1. GPU：按 §5 实现 SID0/CB0，发一版跑 CP NOP。
+2. 主页：按 §4 插桩 reboot + 真冻结，抓 guest 重启源。
+3. 手机当前在 fastboot（蓝灯）。
