@@ -7048,3 +7048,20 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   v472 beca6f82、v473 7358a71d、v474 67dfb424、v475 ca4cca7d。
 - 下一步：确认芯片是否 bootloader 模式（读 BL 信息/尝试页切换），
   必要时按原厂驱动加载 `touch_module_id_0x??.img` 固件，再取 F$01/F$11。
+
+### 18:10 v479-v483：★触控实机打通★（芯片→F12→HID 事件）
+- 芯片确认：Synaptics **S3330**，RMI2 风格访问：**页选择寄存器 0xFF + 8 位寄存器**
+  （SMBus 读=先写寄存器指针再读；块读 **≤32 字节**，80 字节长读会失败）。
+- PDT：页 0 起点 **0xEF**，从 0xEE 向下，字段顺序
+  number, int_count, data, ctrl, command, query；number=0 则翻页（共 4 页）。
+  实读：**F$34 / F$01 / F$12 / F$54 / F$55**（2D 触摸是 **F$12**）。
+- 寄存器描述符（QUERY00 bit0=1）：CTRL presence@QUERY+4、DATA presence@QUERY+7，
+  位图→打包偏移；本机 F12 映射 c8=0、c20=7、c23=9、c28=14；
+  坐标上限寄存器读出 **719×1279**（正好 720×1280 面板坐标）。
+- 数据格式：每对象 8B `[type, xL,xH, yL,yH, z, wx, wy]`，type==1 为手指；
+  读到全 0 = 无触摸（正常）。**用户实测滑动**后出现：
+  `SWEET HID: touch 0 down/up at 264,1092 ...` —— 触控链路成立。
+- 镜像：v479 3339ca24、v480 81499590、v481 01214903、v482 f7dc01b7、
+  **v483 76714743**（分块 32B 读 + F12 数据）为触控验证版。
+- 待办：清除调试刷屏、触摸线程提前（不等 15s）、可选 IRQ(GPIO125)；
+  GPU 仍待 TWRP 真值；然后尝试在 iOS UI 上用触摸操作。
