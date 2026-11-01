@@ -7065,3 +7065,20 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   **v483 76714743**（分块 32B 读 + F12 数据）为触控验证版。
 - 待办：清除调试刷屏、触摸线程提前（不等 15s）、可选 IRQ(GPIO125)；
   GPU 仍待 TWRP 真值；然后尝试在 iOS UI 上用触摸操作。
+
+### 18:46 TWRP 实机真值：kgsl/GPU SMMU 配置（守候采集，已回 fastboot）
+- TWRP（whatawurst 4.4.302）下 `adb -s BH905ND69G` 采集；打开 `/dev/kgsl-3d0`
+  会触发 kgsl start：`request_firmware(a530_pm4.fw)`（TWRP 无固件，-11）。
+- 设备树真值：
+  - `soc/qcom,kgsl-iommu` reg `<0x05040000 0x10000>`，子域：
+    - **gfx3d_user**: iommus = <phandle 0x1a4, **sid 0**>，另有
+      **qcom,gpu-offset = 0x48000**；
+    - **gfx3d_secure**: iommus = <0x1a4, **sid 2**>；
+  - 属性含 `qcom,hyp_secure_alloc`、`qcom,micro-mmu-control`、`qcom,protect`；
+  - **无 qcom,secvid 属性**（此前假设作废）；
+  - `qcom,kgsl-hyp`: firmware-name=`a540_zap`，**pas-id=13**。
+- 结论/下一步：此前 XNU GPU 探针把 secure SID 当作 3，实际为 **2**；
+  非安全 SID=0。GPU SMMU 编程应按 (SID0→CB0/user, SID2→secure) 重试，
+  并研究 `gpu-offset 0x48000`（kgsl 在 GPU 寄存器块内的 SMMU 控制口）。
+- 采集文件：`%TEMP%\twrp-kgsl{,2,3}\`（dmesg/设备树属性）。
+- 手机已 `adb reboot bootloader` 回 fastboot。
