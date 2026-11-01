@@ -6910,3 +6910,20 @@ QCA6390 Wi-Fi in progress. Secondary reference.
 - 镜像 v453（`sweetrpmvote=1 sweetpmic28=1`）构建中，待手机回 fastboot 后单发。
 - 构建可靠性：后台 `nohup` 在本机会随 ssh 断开被杀；改用
   `screen -dmS build bash -c '... ./build.sh > log; echo $? > rc'` 脱离会话。
+
+### 08:05 当前状态（手机仍为 E1F4，等待电源键）
+- 内核（08:02 构建，含 `sweet_rpm.c` 与修正后的触摸探针）已打包两枚镜像：
+  - **v452** `shim-4k-v452-ldo28on-boot-gzdtb.img` sha **c057cd754c4acf5e**
+    （`sweetpmic28=3`：EE0 直写 → 被拒则临时借用 APID owner → 写 range/set/
+    mode/enable → 恢复 owner → GPIO89 复位 → 扫描）
+  - **v453** `shim-4k-v453-rpmvote-boot-gzdtb.img` sha **6c5635923edd124f**
+    （`sweetrpmvote=1 sweetpmic28=1`：RPM-GLINK 投 ldoa28=3.0V → 只读回读 →
+    GPIO89 复位 → 扫描）
+- 建议顺序：手机回 fastboot 后先发 **v452**（不改 RPM 链路，风险最低）；
+  若日志显示 `L28 ee0 wr=-1...` 且 `own=-1`（arb 拒绝/不可改），再发 **v453**。
+- 发射必须用 `research/fire_once.sh`（单次补丁→校验 2/2→立即发镜像→等 COM），
+  不再手工重复补丁。手机 E1F4 只能靠**电源键**退出。
+- 关键读法：v452 看 `SWEET PMIC: L28 ee0 ...` 与 `L28 own=...`；任一路径
+  `rb=.../0x80` 后应出现 `reset gpio89`，随后 `SCAN ack addr=0x2c`。
+  v453 看 `SWEET RPM: tx=... rx=...`、`link up`、`reply id=... err=0`，
+  再 `SWEET PMIC: ... en=0/0x80`。
