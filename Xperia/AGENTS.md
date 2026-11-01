@@ -7015,3 +7015,13 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   restart+dis/en 未修复。处置顺序：换 USB 端口（新实例重绑）→ 管理员
   Device Manager 更新驱动 → 最后才考虑 devreset/重启（均有风险，且不得
   影响隔壁 9008 作业）。
+
+### 12:35 暂停点：等隔壁 9008 完成 + Windows 重启后再发 v462
+- 现状：手机在 fastboot（`PID_0DDE`），但 Windows 侧驱动 **Problem 28**
+  （`fastboot devices` 认不到）。可能因刚安装 9008/高通驱动改变了 USB 驱动
+  绑定；用户决定等 9008 作业完成后重启 Windows（重启会清掉 pending-config）。
+- 恢复顺序：重启 → 确认 `fastboot devices` 有 BH905ND69G（用
+  `D:\Desktop\Git\SchoolBox\Tools\platform-tools_ADB` 或 `C:\Android\platform-tools`）
+  → 单发 **v462**（sha `1d290cddcea2922f`，RPM 请求矩阵 + off→2.9V→3.0V 强制落盘）
+  → 看 `SWEET RPM: trial/bust ...` 与 `TP ack`；若仍无 ACK，再按日志决定下一步。
+- 红线：不碰 9008/VID_05C6、不打开 COM3、不 devreset、不重启（由用户主导）。
