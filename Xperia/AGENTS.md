@@ -6967,3 +6967,11 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   的 0x45/0x46，确认 vddio 是否真的开着。
 - v457 sha **ca43d11fef3d857c**，参数与 v456 相同（扫描 LDO28 三路 + 分频扫频）。
 - 优先发 v457；若 `L14 en` 为 0，则下一步先开 L14 再谈 L28。
+
+### 08:47 v458：vddio(L14) 也做使能兜底
+- pm8998_l14 = 触摸 vddio，stock `init-enable=0`（但有 RPM proxy consumer）。
+  若 APPS 启动时它是关的，仅开 L28 也不会 ACK。
+- v458 在探针里读 L14（type/subtype/range/set/mode/en）；en 未置位且 pm>=2 时：
+  先 EE0 写 0x46|0x80，被拒则借用 APID owner 再写并恢复；只改使能不动电压。
+- v458 sha **0f2cc3db17823b73**（其余同 v457：L28 三路 + 分频扫频 + 时序）。
+- 优先级：v458 > v457 > v456（v458 覆盖 L14 缺失的电源假设）。
