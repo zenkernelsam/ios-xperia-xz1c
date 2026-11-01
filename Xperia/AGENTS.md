@@ -7137,3 +7137,17 @@ QCA6390 Wi-Fi in progress. Secondary reference.
 - 今日收工状态：CPU 8/8 ✔、触控实机 ✔（HID down/up 坐标正确）；
   GPU（PAS-13 ✔，secure SMMU 墙仍在，真值已备）；GUI 受 guest 重启阻塞。
 - 手机回 fastboot；明日起点：对比 hello 时代 guest 配置/补丁，定位 launchd 重启源。
+
+### 22:30 TWRP 补固件跑通 stock kgsl（重要新事实）
+- Android ueventd 不认 `firmware_class.path`；它只查 /etc/firmware、/odm/firmware、
+  /vendor/firmware、/firmware/image、/vendor/firmware_mnt/image。
+- **合规做法**：adb push 固件到 /tmp/fw，再 `mount --bind /tmp/fw /vendor/firmware`
+  （只改内存命名空间，不写 UFS）。SELinux 为 permissive，ueventd 能读到。
+- 结果（TWRP dmesg）：kgsl 成功加载 **a530_pm4.fw、a530_pfp.fw、a540_gpmu.fw2、
+  a540_zap.mdt/.b02**，PIL 打印 `a540_zap: Brought out of reset`。
+  → stock 路径下 TZ 认证/加载完全可行，固件名与我们 payload blob 一致。
+- 限制：TWRP 内核**没有 /dev/mem**，也没有 kgsl debugfs；devmem 不可用
+  （“bad width”/“/dev/mem: No such file”）。因此本轮无法直接 dump SMMU 寄存器。
+- 下一步取 SMMU 真值的合规路径：自建一个带 /dev/mem 或调试节点的内核/模块，
+  或从 kgsl 源码推导（Linux a5xx）；TWRP 路线到此为止。
+- 手机已 reboot bootloader（fastboot）。
