@@ -7003,3 +7003,15 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   admin usbctl replug。
 - 镜像：v459 bd26b59a、v460 053bb375、v461 3ed99d99 **v462 1d290cdd**（矩阵
   active/sleep×uv/swen/uv+ma + 强制 off→2.9V→3.0V 状态变化）。
+
+### 12:29 路径纠正（Desktop 迁移后）
+- SchoolBox 工具已在 **D 盘**：`D:\Desktop\Git\SchoolBox\Tools\platform-tools_ADB\`
+  （adb/fastboot 37.0.1）。`unattend/usbctl.ps1` 里旧的
+  `C:\Users\Cisco He\Desktop\...` 路径已全部替换为 D 盘路径；AGENTS/脚本里
+  其它引用 Desktop 的旧信息需按此纠正。
+- 本机 fastboot 驱动故障：lilac 节点 `0DDE` 报 **Problem 28
+  (CM_PROB_FAILED_INSTALL)**，`fastboot devices` 认不到。DriverStore 里
+  `android_usb.inf`/`android_winusb.inf` 都在；replug 的
+  restart+dis/en 未修复。处置顺序：换 USB 端口（新实例重绑）→ 管理员
+  Device Manager 更新驱动 → 最后才考虑 devreset/重启（均有风险，且不得
+  影响隔壁 9008 作业）。
