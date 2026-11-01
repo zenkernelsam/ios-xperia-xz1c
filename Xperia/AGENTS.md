@@ -7082,3 +7082,17 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   并研究 `gpu-offset 0x48000`（kgsl 在 GPU 寄存器块内的 SMMU 控制口）。
 - 采集文件：`%TEMP%\twrp-kgsl{,2,3}\`（dmesg/设备树属性）。
 - 手机已 `adb reboot bootloader` 回 fastboot。
+
+### 18:52 抄作业：Bergamota（Poco F1/SDM845）真机经验
+- **主页/锁屏/触摸在纯 CPU 渲染下可达**（无 GPU）；他们 GPU 至今未通。
+  → 我们的 v485 长跑（sweetfb_direct=0, noconsole=1, sweetar=2400）就是这条路；
+  hello 历史上约 30 分钟上屏（见 2026-10-26 记录）。
+- GPU 可抄细节（docs/GPU_A630_BRINGUP.md）：
+  - CP 非安全流用 **SMMU CB1 + SMR 槽 2（SID 0，translate）**，绝不写
+    secure/RBBM_SECVID 寄存器（XPU violation 会复位）；
+  - GMU 用 CB0 + SID 4/5；“masked SMR 不会保留”（0083）；
+  - zap 走 PAS-13 INIT_IMAGE/MEM_SETUP/AUTH_AND_RESET（我们已 0/0 成功）；
+  - CP 顺序：AHB fence → SP clk → hw_init → SMMU → SQE_CNTL → ME_INIT →
+    zap → CP_SET_SECURE_MODE 0 → NOP+CP_MEM_WRITE+EVENT → 轮询 RPTR。
+- 我们旧 GPU 探针的错误：把 SID 当作 CB 编号（SID3/CB5）且 S2CR 未置 translate
+  位。下一版 v486 按 CB1/SMR2/SID0/0x30000001 修正（磁盘准备，等 v485 结束再发）。
