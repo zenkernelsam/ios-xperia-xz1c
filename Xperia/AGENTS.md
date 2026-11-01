@@ -7151,3 +7151,21 @@ QCA6390 Wi-Fi in progress. Secondary reference.
 - 下一步取 SMMU 真值的合规路径：自建一个带 /dev/mem 或调试节点的内核/模块，
   或从 kgsl 源码推导（Linux a5xx）；TWRP 路线到此为止。
 - 手机已 reboot bootloader（fastboot）。
+
+### 22:36 GPU 寄存器真值（源码级，Sony msm8998 stock）
+- TWRP 路线确认拿不到运行时寄存器：debugfs 可挂但 **kgsl 无 debugfs 节点**，
+  且内核无 /dev/mem；devmem 不可用。
+- 但 stock kgsl_iommu 源码给出确定答案：
+  - 非安全 GPU 流 gfx3d_user = **SID0**，由 arm-smmu 的 `_attach_pt`
+    （iommu_attach_device）接到**用户态全局 PT**；CB0 偏移 0x8000、CB 步长 0x1000
+    → **SID0 → CB0 translate**，全程无 SCM/TZ 调用（msm8998 被显式
+    排除在 `kgsl_program_smmu_aperture()` 的 SVC_MP 调用之外）。
+  - secure 流 gfx3d_secure = **SID2**，需要 mmu->secured + HYP_SECURE_ALLOC，
+    `DOMAIN_ATTR_SECURE_VMID = VMID_CP_PIXEL`，CB 由 hyp 分配（我们此前 dump 的
+    SMR3=0x80000003/S2CR3=0x30000005 很可能就是 hyp 预配的安全上下文）。
+  - 非安全路径**不需要**碰 secure CB/0x68/0x70/trust——我们之前的复位都是写错
+    SID/CB 造成的自伤。
+- 结论/下一步（GPU 捷径）：在 sweet_gpu.c 用 **SID0→CB0 translate** 重写 SMMU
+  设置（SMR0=0x80000000、S2CR0=0x30000000、CB0@0x8000 的 SCTLR/TTBR0/TCR/
+  CBAR/CBA2R），确保 ring/scratch/pm4/pfp 都进 smmu_l1，然后跑 a540_start +
+  CP NOP 自检；zap 已 PAS-13 通，无需 secure 上下文。
