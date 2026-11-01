@@ -7128,3 +7128,12 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   2) 对比 v149 时代的 cmdline/root 补丁与当前差异（DataMigrator/keybagd 改动）；
   3) 或先不追 GUI，转 GPU（sagit 成功路线：CB/SID 采纳+校验）。
 - 镜像：v489 b855c577、v490 96c64e8a、v491 28632f76；手机回 fastboot。
+
+### 22:10 最后一次探针：三 PMIC PON 原因均为 0（无软/热复位记录）
+- v492（sha 59049012）读 USID0/1/2 的 PON_REASON/WARM/SOFT/WD：
+  sid0: r1=0x3，wr/sr 全 0；sid1 全 0（该 USID 无 PON 映射）；sid2 同 sid0。
+- 结合 v489-v491 对照（关 WDT/无触摸/cpus=4 均 <10 分钟复位）：
+  **复位不是 PMIC 记录源，也不是 WDT/触摸/SMP，指向 guest 用户态主动重启**。
+- 今日收工状态：CPU 8/8 ✔、触控实机 ✔（HID down/up 坐标正确）；
+  GPU（PAS-13 ✔，secure SMMU 墙仍在，真值已备）；GUI 受 guest 重启阻塞。
+- 手机回 fastboot；明日起点：对比 hello 时代 guest 配置/补丁，定位 launchd 重启源。
