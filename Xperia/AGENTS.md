@@ -6988,3 +6988,18 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   对照我们在 XNU 里 SVC_MP 全 EINVAL 的差异，为 GPU 找突破口。
 - 使用顺序（等用户醒）：电源键→fastboot → 发 v458 测触控（自回 fastboot）
   → 若用户在场，再跑本脚本抓 kgsl 真值。
+
+### 12:05 v459/v460/v461/v462：RPM-GLINK 实机打通；直写 APID 会卡死
+- **RPM 链路成功**（v459 起）：TOC tx=0x200/1784 rx=0x900/1784 游标全 0；
+  VERSION/OPEN "rpm_requests" 握手 OK（`link up, remote cid 2`）；
+  `ldoa 28 = 3000000uV` 请求收到 `msg#` ACK（`err=0`）。
+- **但 PMIC 未变**：投票后 1s 轮询，L28 en/rg/set/md 仍全 0；8 组分频全 NACK。
+  推测 RPM 缓存了“已开/同电压”状态（ABL 曾直接开关），重复投票不落盘。
+- **危险确认**：v458 里 EE0 直接写 L28（APID owner=EE4）会把总线/CPU 卡死，
+  约 70s 后 WDT + PON 0x06 自动回 fastboot。**直写非本 EE 的 APID 永久禁用。**
+- L14（PPID 0x004D）在本机 SPMI 映射表里不存在（读全 -1），无法用 SPMI 碰。
+- `fastboot boot IMG` 实测稳定（6.3s），优于 xperable 的 bulk 通道；但 v460 复位后
+  **fastboot USB 会话僵死**（PID 0DDE 在、fastboot devices 不认），需物理拔插或
+  admin usbctl replug。
+- 镜像：v459 bd26b59a、v460 053bb375、v461 3ed99d99 **v462 1d290cdd**（矩阵
+  active/sleep×uv/swen/uv+ma + 强制 off→2.9V→3.0V 状态变化）。
