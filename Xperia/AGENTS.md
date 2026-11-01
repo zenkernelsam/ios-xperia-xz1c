@@ -7096,3 +7096,19 @@ QCA6390 Wi-Fi in progress. Secondary reference.
     zap → CP_SET_SECURE_MODE 0 → NOP+CP_MEM_WRITE+EVENT → 轮询 RPTR。
 - 我们旧 GPU 探针的错误：把 SID 当作 CB 编号（SID3/CB5）且 S2CR 未置 translate
   位。下一版 v486 按 CB1/SMR2/SID0/0x30000001 修正（磁盘准备，等 v485 结束再发）。
+
+### 19:57 v485/v486 长跑 GUI 尝试：未出画面，均提前复位
+- v485（noconsole=1, direct=0, sweetar=2400）：9/19/28 分钟摄像头均为黑屏；
+  约 37 分钟前已回 fastboot（非 sweetar 到点）。
+- v486（noconsole=0, sweetnoreboot=1, sweetar=2400）：10/20 分钟黑屏，
+  19:47 查 fastboot 已在线 → 实际 <20 分钟就复位；COM CDC 未枚举（仅 COM1），
+  无法取 panic 文本。
+- 结论：当前 v483 基线的 guest 在 20 分钟内会 panic/复位，未到历史 hello 的
+  ~30 分钟；且 40 分钟版 USB CDC 不枚举，需先恢复串口遥测。
+- 下一步（白天）：
+  1) 回到 v483 短跑参数验证 COM，再二分 sweetar/noreboot/长跑差异；
+  2) 抓 guest panic（sweetnoreboot 是否生效需确认；必要时改内核 panic 路径）；
+  3) 显示尝试 sweetfb_direct=2（scale）与历史 v149 配置对照；
+  4) GPU 抄 sagit（真机验证过的 a5xx PAS+ZAP+CP）的 SMMU 采纳/校验法，
+     而非 Bergamota（GPU 未通）。
+- 触控成果与 v483 镜像（76714743）不变；手机回 fastboot。
