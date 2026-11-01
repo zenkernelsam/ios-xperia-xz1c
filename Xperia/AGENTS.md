@@ -6927,3 +6927,14 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   `rb=.../0x80` 后应出现 `reset gpio89`，随后 `SCAN ack addr=0x2c`。
   v453 看 `SWEET RPM: tx=... rx=...`、`link up`、`reply id=... err=0`，
   再 `SWEET PMIC: ... en=0/0x80`。
+
+### 08:12 v454：单发兜底镜像（先 SPMI/借 owner，再 RPM），并修掉 pm==1 不释放复位的 bug
+- 发现并修复：v453 的 `pm==1` 复位释放被误嵌在 `pm>=2` 分支里，RPM 投票成功后
+  不会拉高 GPIO89。现改为统一的 `rail_on` 状态机：SPMI 读/WRITE/借用 owner
+  或 RPM 回执任一成功 → `tp_reset_release()` 一次。
+- v454 镜像 `shim-4k-v454-ldo28all-boot-gzdtb.img` sha **b8a5f399912b9389**
+  （`sweetpmic28=3 sweetrpmvote=1`）：EE0 直写→被拒借 owner→仍失败则 RPM
+  投票；最后统一释放复位并扫描。手机回 fastboot 后**优先发这一枚**。
+- DT 复核：touch 在 BLSP1 QUP5 @0x0C179000、slave 0x2C、clk 355kHz（我们 400k
+  可接受）；GPIO87/88 drive-strength=2、bias-disable；复位/供电由 DSI 节点
+  的 platform-touch-reset-gpio(89)/touch-avdd(L28) 管理。
