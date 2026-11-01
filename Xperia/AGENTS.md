@@ -7025,3 +7025,26 @@ QCA6390 Wi-Fi in progress. Secondary reference.
   → 单发 **v462**（sha `1d290cddcea2922f`，RPM 请求矩阵 + off→2.9V→3.0V 强制落盘）
   → 看 `SWEET RPM: trial/bust ...` 与 `TP ack`；若仍无 ACK，再按日志决定下一步。
 - 红线：不碰 9008/VID_05C6、不打开 COM3、不 devreset、不重启（由用户主导）。
+
+### 14:00-16:30 v458→v475：触控链路实机打通（电源/复位/I2C/读全部 OK）
+- **SPMI USID1 才是真正的 PM8998**：`L28@1 en=0x80 set=0x0b md=0x7`、
+  `L14@1 en=0x80`（USID0 的 L28 恒 0，RPM 不控制它；此前一直读错 PMIC）。
+  非法资源 id=200 会返回 `err=1`，证明 RPM 资源层真在校验；LDO28/17 投票
+  全部 ACK，但 USID0 寄存器不变——USID1 本来已开，无需再投。
+- **复位 bug（关键）**：`tp_reset_release` 把字索引当字节偏移（`>>2`），
+  一直写到 0x03D16400 而非 GPIO89 的 0x03D59000。修正后：
+  `reset gpio89 ctl=0x2c0 io=0x3`，**触摸芯片开始 ACK**。
+- **I2C RMI4 地址是“小端 lo,hi”**（v473 LE 扫描 76 个非零寄存器；
+  BE 全 0）。之前的 1 字节地址与 BE 16 位都读不到。
+- 实机结果（v468/v469/v473）：`TP ack after 100 ms`、`SCAN ack addr=0x2c`、
+  `RX raw 87 01 <data>`（QUP 读通路正确）。
+- **剩余问题**：页 0 dump 在 0xE0-0xEF 有一个 20 字节块，
+  `0xE0: 01 12 30 27 0d 06 01 01 28 00 0c 00 41 34 00 00`，
+  按 Sony 原厂（PDT 起点 **0xEF**、从 0xEE 向下、每项 6B、number 在最高字节）
+  解析不出合法 PDT（0xEE=0x00）——**像 Bootloader/非应用模式**。
+  原厂 `clearpad_incell_core.c` 有 bootloader 检测与固件加载路径
+  （`STATUS_FLASH_STATUS_DEVICE_NOT_IN_BOOTLOADER_MODE`、`PID_BOOTLOADER`）。
+- 镜像：v468 f848f821、v469 a6163953、v470 96aaf0fc、v471 5e13c670、
+  v472 beca6f82、v473 7358a71d、v474 67dfb424、v475 ca4cca7d。
+- 下一步：确认芯片是否 bootloader 模式（读 BL 信息/尝试页切换），
+  必要时按原厂驱动加载 `touch_module_id_0x??.img` 固件，再取 F$01/F$11。
