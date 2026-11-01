@@ -6938,3 +6938,11 @@ QCA6390 Wi-Fi in progress. Secondary reference.
 - DT 复核：touch 在 BLSP1 QUP5 @0x0C179000、slave 0x2C、clk 355kHz（我们 400k
   可接受）；GPIO87/88 drive-strength=2、bias-disable；复位/供电由 DSI 节点
   的 platform-touch-reset-gpio(89)/touch-avdd(L28) 管理。
+
+### 08:21 v455：加触摸上电时序（等控制器启动）后单发
+- 上电链最后补两点（避免“电源刚上就扫描”的假 NACK）：
+  1) `rail_on` 后复位释放再等 100ms；
+  2) 扫描前先对 0x2C 做 8 次、50ms 间隔的探测（最多 500ms），
+     打印 `TP ack after N ms` 或 `TP still NACK after 500 ms`，再做全总线扫描。
+- 镜像 `shim-4k-v455-ldo28all-timing-boot-gzdtb.img` sha **47af0fc146c3b52f**
+  （与 v454 同参数，含最新时序）。手机回 fastboot 后**发这一枚**。
