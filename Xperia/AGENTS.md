@@ -7652,3 +7652,61 @@ Apple logo 实拍。GPU 侧在飞的是 shim/gpu.c 未提交重写。
   1) 做一个最小 IOAcceleratorES 软件 stub，让 CoreAnimation 继续；
   2) 按 recipe 做 shim 阶段 GPU（真正解）；
   3) 修 SweetFramebuffer 的 4 连平铺（stride/窗口）。
+
+## >>> 2026-11-03 08:26 【路线修正：按大师兄 HANDOVER/RECON 执行】<<<
+- 已提交：Patch `bdb7e226`（AGENTS+HANDOVER/RECON+脚本）、Windows shim
+  `192f96e` 与 `497718c`（删 trust 写/保留 0x45、继续 SMMU/CP dump）、
+  Mac xnu `15be42d05`、Mac dxb `26fca19`、Mac 顶层 `062723e`。
+- 方向：GPU 从“内核冷启动/写 trust”切到 **shim 阶段 sagit 式引导**：
+  power → GPMU 0x45 BIT16（保留，vendor）→ PAS/ZAP → live SMMU dump
+  （SMR0-3/S2CR0-3/CB0/TRUST/TSB，20s 屏显停留）→ SID0 identity →
+  SID3 路由试验 → halt → AHB 微码 → ME_INIT → （可选 hyp_assign）→
+  WPTR kick → in-ring 0x66 退安全态 → 保持 halt 交 XNU。
+- 依据：A540 有 ADRENO_CONTENT_PROTECTION，kgsl 在 lilac 不清 trust，
+  TRUST_CNTL 是 protected reg；trust=1 在 authenticated ZAP 下合法。
+- v523 `shim-4k-v523-siddump-boot-gzdtb.img`（sha ed5954b6，shim 新编译
+  08:25）以 `shimgpu=1 shimkgsl=1` 发射，摄像头抓 shim 蓝屏。
+- GUI 结论不变：launchd 修复后 userland 稳定，SpringBoard 首帧等
+  IOAcceleratorES；GPU 是主页必经之路；4 苹果平铺是 SweetFramebuffer
+  的 stride/逻辑尺寸问题，待加速器通后再修。
+- 后续：读 SID3/SMR 实值 → 若 secure（SID3→CB5）搬 0xEC000000 安全窗
+  或 secure-global SCM；补 sagit 私有 GPU 时钟/RPM 通道；hyp_assign
+  VMID 0xA；mondrian 时序；poplar LSE 补丁入库。
+
+## >>> 2026-11-03 08:53 【实锤：CP 取指流是 SID3→CB5（TZ secure）】<<<
+- v526（`shimgpu=1 shimkgsl=1 shimcp=1`，shim 已删 0x45/trust 写）
+  红屏 dump 清晰可读：
+  - ID0=48016403 ID1=2000.... SCR0=00200626 micro=0
+  - SMR0-2=0；**SMR3=80000003（valid SID3）**
+  - S2CR0-2=000200FF（FAULT,CBF）；**S2CR3=30000005（translate,CB5）**
+  - CB0 sctlr=0 ttbr=0 tcr=0；TRUST=1；TSB=0
+- 大师兄判断正确：CP fetch = **secure stream SID3→CB5**。shim 的
+  `shim_smmu_route_sid3()` 只写 SMR0=SID3/S2CR0=CB0，未清 SMR3，
+  SID3 会同时匹配 SMR0/SMR3（冲突），CP 仍走 TZ CB5 或直接挂。
+- 另：`0x45 BIT16` 在 shim 里也会挂总线（v524 红屏只到 GPU3/TRUST，
+  GPU BLK 未出），大师兄“保留 0x45”对 lilac 不成立；现已一并删除。
+- shim 分两段：probe 到 PAS 返回；**CP producer 需 `shimcp=1`**，
+  SMMU dump/identity/SID3 路由/CP 自检都在这一段。
+- 下一步 v527：route_sid3 先写 SMR3=0（清 TZ 匹配），再 SMR0=SID3、
+  S2CR0=CB0；45s dump + 更长录像覆盖 CP 自检（rptr/mi/sec/trust）。
+
+## >>> 2026-11-03 09:01 【GPU 终极实锤：TZ 锁死 SMR3/SID3→CB5，HLOS 无法改】<<<
+- v529（`shimgpu=1 shimkgsl=1 shimcp=1`，shim：删 0x45/trust、dump 45s、
+  `gpu_delay_ms` 每秒 wdt_pet、identity/route 逐写打印）红屏完整可读：
+  - ID1..ID7 全部通过（SCR0/CBAR0/CBA2R、CB0 配置与使能、SMR0/S2CR0、
+    sACR sync 都写成功）→ **CB0/SMR0/S2CR0 可写**。
+  - RT1 写 SMR3=0，读回 **smr3=80000003、s2cr3=30000005（完全没变）**
+    → TZ 强制保持 SID3→CB5 安全流，忽略 HLOS 写。
+  - CP：halt_me=00000303（成功）、uc_me=6A5C1FDD（AHB 微码已载）、
+    但 **rptr=00000000 mi=0000** → CP 仍不取指（fetch 走 TZ 的 CB5）。
+- 结论：**非安全 CB0 恒等表与 SID3 重路由在 HLOS/shim 阶段无解**。
+  GPU 只能：①在 UEFI/桥阶段（TZ 上锁前）完成初始化（sagit XnuBridge）；
+  ②TZ/SCM 协助配置 CB5；③从 Android/kgsl 已初始化的状态接力。
+- 附带真值：
+  - 45s 屏显停留必须喂 APSS WDT，否则会误判成 SMMU 写挂死（之前
+    v524/v526/v527 的“identity 挂”其实是 WDT 到点）。
+  - `0x45 BIT16`（GPMU 块复位）在 shim 里也会挂总线（v524 只到 GPU3/
+    TRUST），大师兄“保留 0x45”对 lilac 不成立，已删除。
+  - shim 分 probe（到 PAS 返回）与 `shimcp=1` 的 CP producer 两段。
+- GUI：launchd 修复后 userland 稳定，但 SpringBoard 首帧等
+  IOAcceleratorES——GPU 是主页必经之路；现确认该路被 TZ 阶段卡死。
