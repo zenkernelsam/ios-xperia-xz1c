@@ -8402,6 +8402,14 @@ SWEET GPU: A540 start enter (gpmu=1)
   b) Android/kgsl 暖接力（厂商内核拉起 GPU 再交 XNU）；
   c) 自定义 XBL/pre-TZ 桥。
 
+## v565（DAIF 探针，sha `dc414fcc`）
+
+- auth 后 `DAIF=0x200`（仅 D mask，IRQ 已开）；`ml_set_interrupts_enabled(TRUE)`
+  后仍 0x200 → **不是中断屏蔽导致 ml_io_map 挂**。
+- CP test 仍 m0→m0b 后无 m1。
+- 内核侧可用假设基本清空（电源轨/GDSC/PLL/RCG/总线/IRQ/早映射均排除）。
+  下一步转向路线 a/b：XNU→shim 或 Android 暖接力。
+
 ## 为什么 Linux 能拉起 GPU、我们不能（结论）
 
 Linux 的 GPU 启动是 **TZ 授权链**，不是寄存器序列：
