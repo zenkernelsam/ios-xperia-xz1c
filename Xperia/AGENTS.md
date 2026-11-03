@@ -8116,3 +8116,15 @@ ZAP 后 `TRUST=0x10000001` 也不足以换来 CB5。**secure CB5 不再是可用
 - 手机状态：每次 shim 跑完进 XNU，sweetar=120 经 PON 0x06 自动回 fastboot；
   已多次验证可无人值守复位（偶发 exploit payload 中断会掉 E1F4，需按键）。
 
+# ================= v538：GPMU/CFG/TSB 全开仍 rptr=0（2026-11-03 20:55） =================
+
+- v538（sha `46aaa0f3`）：同 v537 镜像，cmdline 开
+  `shimgpmu=1 shimcfg=1 shimtsb=1`；实拍仍 `CPRES mi=0 rptr=0`。
+- shim 侧可试的 CP 组合（AHB 写、微码位置、SID0/SID3 路由、GPMU/CFG/TSB）
+  已全部排除。**根因收敛为：CP 仍处 secure 态，ZAP 未真正运行/认证，
+  所以不取非安全 ring。**
+- 继续 GPU 需要的、shim 给不了的东西：
+  1. PIL 的 RPM 时钟投票（mas_crypto 四路）→ 才能让 TZ 真正验签并跑 ZAP；
+  2. 或者从 TZ 侧拿 CB5（已证不可行）。
+- 因此下一步只能是：内核侧复刻 kgsl/PIL（工程量大），或先转 CPU 渲染主页。
+
