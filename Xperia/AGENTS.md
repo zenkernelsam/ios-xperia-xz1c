@@ -8820,6 +8820,25 @@ is_supported(1)          -> 0/0     (对照 audio 也是 0)
 - 结论要以 v590 的 `SURF|...|`（直接采样提交的 IOSurface）为准；
   在跑 v590 之前，不能断定 UI 停在 logo。若 SURF 里已有锁屏/主页，
   说明 CPU 渲染路径其实已经在出画面，只是我们之前看错了缓冲区。
+
+## v591（04:32）：暖接力消费者只读校验
+
+- `sweet_gpu.c` 在 v588 解析器基础上新增 `sweet_gpu_handoff_validate()`：
+  当记录被接受且 `sweetgpuhandoff=1` 时，**只读**对比：
+  - `TRUST_CNTL(0xf400)` 必须为 0（non-secure）；
+  - `CP_RB_BASE(0x800/801)` 非 0、`RB_CNTL(0x802)`；
+  - `CP_PFP_INSTR_BASE(0x835/836)` / `CP_ME_INSTR_BASE(0x838/839)`
+    与记录里的 pfp/pm4 完全一致；
+  - `ME_CNTL(0x832)` 的 halt 位已清（CP 在跑）；
+  - 同时打印 RPTR_ADDR/RPTR/WPTR。
+  打印 `handoff validate PASS/FAIL`，随后 **直接 return，不执行冷启动**
+  （避免碰生产者的 GPU）。dummy 记录（pm4/pfp=0）只打印
+  “validate skipped (dummy record)”。
+- 编译通过（Mac xnu `f1a39cb2e`）；镜像
+  `research/shim-4k-v591-handoff-validate-boot-gzdtb.img`
+  （sha `346cb727`，cmdline 同 v588，带 dummy 记录）。
+- 真生产者就绪后：把记录里的 pm4/pfp 换成 kgsl 的值，此镜像即可
+  直接验证“能否安全接管”；PASS 后再写 kick/用户态。
 - 真正的接管逻辑（跳过 PAS/RBBM、复用 HW ring）等生产者可用后再写，
   避免未验证代码污染冷启动路径。
 
