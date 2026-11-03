@@ -8323,6 +8323,19 @@ SWEET GPU: A540 start enter (gpmu=1)
   3) 若都不行，考虑把 CP 段放回 shim（shim 的 MMIO 不走 pmap），但
      RPM 投票目前只在内核侧。
 
+## v560（auth 后、re-power 前映射，sha `927fddb6`）
+
+- 在 `zap OK` 之后立刻 `ml_io_map(0x05000000)`（re-power 之前）：
+  串口 `zap OK` 后**连 `post-zap gpu map=` 都没有** → auth 之后任何时刻
+  映射 GPU 都会挂；只有上电/认证**之前**映射能成功。
+- 结合 v559：唯一不挂的时机是 GPU 上电+auth 之前；但 v557 在 auth 前
+  映射后，auth 打印没有出现（可能是 flush 伪影，也可能是真挂），需要
+  用“早映射 + delay 包围 auth 前后”再验证一次。
+- 当前内核侧 CP 段被 pmap/总线行为卡住；下一步二选一：
+  a) 早映射（上电前）并把 auth 前后的 print 都加 delay，确认 auth 是否
+     真的挂（如果只是伪影，早映射路线可行）；
+  b) 放弃内核侧 CP，把 CP 段放回 shim（MMIO 可靠），另想办法补 RPM。
+
 ## 为什么 Linux 能拉起 GPU、我们不能（结论）
 
 Linux 的 GPU 启动是 **TZ 授权链**，不是寄存器序列：
