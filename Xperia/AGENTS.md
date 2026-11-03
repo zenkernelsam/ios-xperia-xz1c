@@ -8631,3 +8631,21 @@ v568 修改（已编译，2026-11-04 01:30）：
   `%TEMP%\com17_v568_babeface.log`、`com17_v569_cp_ring.log`、
   `com17_v577_trustw_hang.log`。手机留在 fastboot。
 
+## 补充核对（02:40）：PIL SCM 调用参数与厂商一致
+
+对照 `subsys-pil-tz.c`：
+- `SCM_SVC_PIL=0x2`；INIT_IMAGE=1、MEM_SETUP=2、
+  AUTH_AND_RESET=5；
+- init_image arginfo = `SCM_ARGS(2, VAL, RW)` = 0x82，
+  args=(pas_id, metadata_pa)；
+- mem_setup arginfo=3，args=(pas_id, addr, len)；
+- auth_and_reset arginfo=1，args=(pas_id)。
+我们的 `sweet_zap_load()` 完全一致（svc=2/cmd=1/2/5，
+arginfo 0x82/3/1），因此 **auth 返回 0/0 是真实的，TZ 确实
+接受了请求**；CP 不取指不是 SCM 参数错误。
+后续若继续纯 HLOS 路线，应重点查：
+1. CP 取指所需的 secure TSB/stream 是否必须由 kgsl/PIL 上下文
+   建立（当前 SID2/3 被 TZ 锁）；
+2. 是否有未文档化的“CP 启动/释放”门控（RBBM 0x43 写挂总线
+   说明 TZ 仍拦截关键写）。
+
