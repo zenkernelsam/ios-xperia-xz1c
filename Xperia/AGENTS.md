@@ -8807,6 +8807,19 @@ is_supported(1)          -> 0/0     (对照 audio 也是 0)
 - 待测镜像 `research/shim-4k-v590-tzptbl-boot-gzdtb.img`
   （sha `99cda95c`，`sweetfbshot=3600 sweetfbshot_surface=1
   sweetswipe=300`）。手机回 fastboot 后即可验证。
+
+### 重要修正（04:28 代码审计）
+
+- `present()` 会先尝试 `directPresent()`：单 layer、surface 有
+  `scanoutPhys`、且 `width>=panel` 时，**直接让 MDP 扫描该 IOSurface**
+  （1125×2436 → 面板 720×1280，由 MDP 硬件缩放），不经过
+  `fPixels` 拷贝。我们日志里的 layer 是 1125×2436、bpe=4，满足条件。
+- 因此 **v584/v585 用 `fPixels` 采样得到的“面板停在 Apple logo”可能
+  是假象**：`fPixels` 可能只是旧拷贝，而 MDP 实际扫描的是
+  SpringBoard 最新 surface。
+- 结论要以 v590 的 `SURF|...|`（直接采样提交的 IOSurface）为准；
+  在跑 v590 之前，不能断定 UI 停在 logo。若 SURF 里已有锁屏/主页，
+  说明 CPU 渲染路径其实已经在出画面，只是我们之前看错了缓冲区。
 - 真正的接管逻辑（跳过 PAS/RBBM、复用 HW ring）等生产者可用后再写，
   避免未验证代码污染冷启动路径。
 
