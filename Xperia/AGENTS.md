@@ -8880,6 +8880,23 @@ is_supported(1)          -> 0/0     (对照 audio 也是 0)
   编译通过（Mac `959a0f322`）。待测镜像
   `research/shim-4k-v592-smmuimpl-boot-gzdtb.img`（sha `2c5d063a`）。
 - 若 v592 让 ATOS/CP 取指变化，就继续补 GCC 三路 SMMU 时钟。
+
+## v593（04:48）：使能 SMMU 的 GCC 时钟（合并 v592）
+
+- GCC base `0x00100000`（DTS `qcom,gcc@100000`）；CBCR 偏移：
+  `GCC_BIMC_GFX_CBCR=0x46040`、`GCC_GPU_CFG_AHB_CBCR=0x71004`、
+  `GCC_GPU_BIMC_GFX_CBCR=0x71010`。
+- `sweetgpusmmuclk=1` 分别映射 GCC `0x140000+0x8000` 与
+  `0x170000+0x2000`，对三个 CBCR 做 read-modify-write（bit0=1），
+  延时后打印回读。
+- 编译通过（Mac `4c8ebffd1`）；镜像
+  `research/shim-4k-v593-smmuclk-boot-gzdtb.img`（sha `65c70a64`），
+  cmdline 同时带 `sweetgpusmmuimpl=1 sweetgpusmmuclk=1`。
+- 下一步实机判读（手机回 fastboot 后）：
+  1. 看 `SMMU GCC clk ...` 回读 bit0 是否置位；
+  2. 看 ATOS/CP 是否变化；
+  3. 若仍无变化，回到取证：用 Android 正常态 dump 对照
+     SMR/S2CR/CB0 与 trust，确认 TZ 到底怎么配 secure 流。
 - 真正的接管逻辑（跳过 PAS/RBBM、复用 HW ring）等生产者可用后再写，
   避免未验证代码污染冷启动路径。
 
