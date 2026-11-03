@@ -7982,3 +7982,37 @@ ABL/XBL 后期都改不了；继续在 shim/ABL 里试 SCM 没有意义。
 2. 自定义 XBL 桥（风险高，需用户同意）。
 3. 并行：ios-sweet CPU 渲染先拿主页（需改 rootfs，先问用户）。
 
+# ================= TWRP kgsl 取证 + ZAP 缺口（2026-11-03 20:40） =================
+
+详见 `research/TWRP-KGSL-20261103.md`（原始 dmesg 在 %TEMP%\twrp-kgsl）。
+
+## 硬事实
+
+- TWRP：whatawurst 4.4.302，msm8998/lilac，GPU `Adreno540v2`，内核正常起 adbd。
+- GPU SMMU：**5040000.arm,smmu-kgsl**；域 `gfx3d_user`、`gfx3d_secure`。
+- `secure_region`：0xf7800000，92 MiB；secure VMID = `VMID_CP_PIXEL`。
+- DT `qcom,kgsl-hyp`：pil-tz-generic，**pas-id 13**，固件 `a540_zap`，
+  `qcom,mas-crypto = <&mas_crypto_c0>`，时钟
+  `scm_core_clk/scm_iface_clk/xo/aggre2`。
+- TWRP 里 `kgsl-hyp: invalid resource / Failed to iomap` → ZAP 没加载，
+  所以 TWRP 里也没有 gfx3d_secure 的实例；这解释了“为什么 TZ 一直锁着”。
+
+## 下一步的明确缺口
+
+shim 已做 PAS init/mem_setup/auth(13)（打印 st=0），但没有：
+1. **给 mas_crypto 投票时钟**（TZ 验证签名需要 crypto 时钟）；
+2. 按内核 `_init_secure_pt` 的顺序做 secure CB 的 `hyp_assign`
+   （secure PT 页给 HLOS+VMID_CP_PIXEL，HLOS RW / secure R），
+   再 `restore_sec_cfg` / `set_cb_format`。
+Apollo 的 `research/ios-apollo/xnu/patches/0105..0109` 已有验证过的
+ZAP SCM 阶梯（原子查询→INIT_IMAGE→MEM_SETUP→AUTH_AND_RESET→
+CP_SET_SECURE_MODE），可直接抄到 shim。
+
+## TWRP 取证纪律（已踩过）
+
+- `twrp_kgsl_probe.sh` 的 30s 等待太慢；adbd 在 ~30–45s 才到 `recovery`
+  状态，且窗口 ~40–90s。改为 0.5s 轮询，**先抢 dmesg**。
+- TWRP 里 `busybox` 不存在，`devmem` 在 `/system/bin/devmem`；
+  `/sys/kernel/debug/kgsl` 要在挂 debugfs 后才出现。
+- TWRP 不挂 /data，对 iOS root 无写风险；结束后 `adb reboot bootloader`。
+
