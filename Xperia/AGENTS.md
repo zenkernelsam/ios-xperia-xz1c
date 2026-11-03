@@ -8900,3 +8900,15 @@ is_supported(1)          -> 0/0     (对照 audio 也是 0)
 - 真正的接管逻辑（跳过 PAS/RBBM、复用 HW ring）等生产者可用后再写，
   避免未验证代码污染冷启动路径。
 
+
+## v594（04:48）：SMMU 修复 A/B（不带 sagit CB 重配）
+
+- 同一 v593 内核，cmdline 去掉 `sweetgpucb=1`，保留
+  `sweetgpusmmuimpl=1 sweetgpusmmuclk=1`；镜像
+  `research/shim-4k-v594-smmuclk-nocb-boot-gzdtb.img`（sha `db5976cf`）。
+- 早间对照矩阵（手机回 fastboot 后依次跑）：
+  1. v592（impl only，cb on）→ 看 impl-defs 单独效果；
+  2. v593（impl+clk，cb on）→ 看时钟+impl 组合；
+  3. v594（impl+clk，cb off）→ 排除 sagit CB 重配的干扰。
+  判据：`SMMU impl-defs written`、`SMMU GCC clk ...` 回读、
+  ATOS 结果、CP split/consumed、RPTR。
