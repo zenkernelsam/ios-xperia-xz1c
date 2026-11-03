@@ -8509,3 +8509,100 @@ RBBM reset 又会挂——所以寄存器序列全搬也没用。
 SMMU）仍 mi=0，下一步 v541 = vendor SMMU + 32KB ring + 上述 readback 门禁；
 shimrst=1（RBBM reset）只在有人值守时再试（红线）。
 
+# ================= v568 诊断：GPMU host boot 从未执行（2026-11-04 01:30） =================
+
+回看 v567 的 COM17 日志
+（`%TEMP%\com17_v567.log`）发现关键事实：
+
+- `SWEET GPU: pre-zap GPMU ready=0 0` 与 `GPMU2 done 0` 之间
+  **没有** `GPMU host load instr=...` / `GPMU host ready=...`；
+- 原因：`sweet_gpmu_host_boot()` 函数开头自带
+  `PE_parse_boot_argn("sweetgpmu")==1` 门禁，而 v567 cmdline
+  只有 `sweetgpu=12`，没有 `sweetgpmu` → 两次调用都静默 return 0。
+- 所以 v567 的 “GPMU cold ready=0” 只是 `step 0x93` 的冷复位回读
+  （刚写 `0xa8d8=1`），不是启动结果；真正的 host AGC 从未跑过。
+- 日志在 `GPMU cold` 后停止：下一条诊断一次读 `0xf000/0xf400/
+  0xf800-0xf803`，其中某个 SECVID 读会 stall（shim 注释亦警告）。
+
+v568 修改（已编译，2026-11-04 01:30）：
+
+1. 删除 `sweet_gpmu_host_boot()` 内部的 `sweetgpmu` 门禁，
+   由调用点决定；
+2. `step 0x93` 冷复位后**重新**调用 host boot（否则 GPMU2 的成果
+   会被冷复位清掉），并打印 `GPMU cold boot=%d rdy=%#x`；
+3. SECVID 诊断移到 `sweetsecvid=1` 之后，且逐条打印，避免 stall
+   吞掉后续日志；
+4. pre-zap host boot 暂用 `sweetgpmupre=1` 门禁（默认关），
+   v568 只测 auth 后 GPMU2 + 冷复位后 boot，避免未值守时在
+   zap 前挂死。
+
+# ================= v568–v574 实测（2026-11-04 02:10） =================
+
+- **v568**（sha `c678936c`）：门禁修好后 host AGC 真正执行，
+  串口 `GPMU host ready=1 0xbabeface/0 cm3=0` —— **GPMU 冷启动成功**。
+  但随后 step 0x93 的 CM3 冷复位把 GPMU 清零，再次 host boot 在
+  “load instr=2923” 后挂住。
+- **v569**（sha `16505065`，cmdline + `sweetgpunocold=1`）：
+  GPMU 保持 BABEFACE 一直到 CP 段：
+  `CP gates amb=0x1 prot=0x7` → `CP release ME=0x404 VBIF=0xe0000
+  trust=0x1` → `RPTR=0 WPTR=21(want 21)` → `CP consumed=0`。
+  即 **CP 不取指**，TRUST 仍为 1。
+- **v570**（sha `c1a8618b`，`sweetgpurorder=1` 让 ME_INIT 成为
+  ring 第一包，对齐厂商）→ 仍 `RPTR=0 WPTR=26`。
+- **v571**（sha `88f140cf`，`sweetgpusid=1` 把 SID2/3 路由到 CB0）：
+  写 SMR2 生效（`SMR2=0x80000002`），但 **S2CR1/S2CR2 写被 TZ 锁死**
+  （仍为 0x200ff），SMR1 被忽略。安全流仍不可路由。
+- **v572a**（sha `1db57507`，`sweetgpurb=1` 做完整 RBBM 软复位）：
+  在 step 0x93 后再无输出 —— RBBM 软复位再次挂总线，放弃。
+- **v573**（sha `8b54c865`，`sweetgpucb=1` 用 sagit 的 CB 配置
+  SCR0/TTBCR2/TCR/SCTLR=0x1167）→ 仍 `RPTR=0`，FSR=0x400。
+  另：ATOS 探针的 “OK” 判据有误（ATSR bit0=ACTIVE 一直为 1 时
+  PAR=0 也被判 OK），之前 “SMMU ATOS OK” 不可信。
+- **v574**（sha `86ed9d81`，`sweetgpuringsplit=1` 只发 9 dword
+  ME_INIT，完全照 sagit `start()`）→ `CP split A rptr=0(want 9)
+  mi=0`。第一次启动 RPM `gpu clocks -> -1`（偶发，重试即好）。
+- 关键差异：sagit 的顺序是 **先 VBIFHalt=0、再 MEControl=0，
+  最后才 kick（写 WPTR）**；我们一直先写 WPTR 再解 halt，
+  doorbell 可能在 CP 停机时被丢弃。**v575** 已在两处 release 打印前
+  补一次 `CP_RB_WPTR=cp_rb_n` 的 post-unhalt kick。
+- 下一卡点仍是 CP 取指。若 v575 的 RPTR 前进，则继续
+  ME_INIT→CP_SET_SECURE_MODE(0)→trust=0；若不前进，优先查
+  CP 指令基址的 SMMU 翻译（ATOS 需在 SMMU halt+ATSR 正确判读下做）。
+
+# ================= v575–v578 实测与当前状态（2026-11-04 02:35） =================
+
+- **v575**（sha `2fb1741b`）：在 CP release 前补写一次
+  `CP_RB_WPTR=cp_rb_n`（post-unhalt kick，对齐 sagit 的
+  VBIFHalt=0→MEControl=0→kick 顺序）→ 仍 `RPTR=0 WPTR=9`。
+- **v576**（sha `784c3376`）：`sweetgpmupre=1` 先启 GPMU 再 auth。
+  串口 `pre-zap GPMU ready=0 0xbabeface`（返回值 0 是
+  `sweet_gpmu_host_boot()` 只打印不返回 gr 的旧 bug；寄存器确为
+  BABEFACE）→ auth 仍 0/0 → trust 仍 0x1 → `RPTR=0`。
+- **v577**（sha `e1d1d38c`）：`sweetgputrustw=1` 在 release 前
+  直接写 `0xf400=0` → 串口停在 `trustw before=0x1` ——
+  **SECVID_TRUST_CNTL 写会挂 AHB 总线**（TZ 保护），确认只能走
+  CP/ZAP 路径。WDT 后手机自动回到 fastboot。
+- **v578**（sha `15e9ab14`）：`sweetgpu_norb=1` 跳过 RBBM 软复位，
+  让 sagit 风格 `sweet_a540_start()` 完整跑通（此前每次都停在
+  step 0xb2 是因为下一步就是 RBBM_SW_RESET）。结果：
+  - a540 halt=0（VBIF=0xe000e，bit0 未 drain）、ME=0x707；
+  - `SMMU SID0 CB0 setup FAIL`，其中 `sync=0`（CB TLBIALL 不
+    retire）、FSR=0x400、SCTLR=0x1167、TCR=0x802018；
+  - `a540 consumed=0 RPTR=0 WPTR=14`，GPMU 全程
+    `0xbabeface` 保持；`A540 start FAIL`。
+- 当前结论：GPMU 冷启动、PAS/ZAP 授权链、SMMU 身份表都已通；
+  **唯一卡点 = CP 从不取指**（两条路径 RPTR 都是 0）。
+  直接写 TRUST 会挂总线；SID2/3 被 TZ 锁；SMMU TLBIALL 不
+  retire（SID0 setup 的 sync=0）说明 CB/SMMU 运行态仍不完整。
+- 下一步优先级：
+  1. 用 `sweetgpucb=1 + sweetgpusid0=1 + sweetgpu_norb=1`
+     组合，先查 TLBIALL sync 为何 0（对比 sagit gpu_smmu.h 的
+     TLBI 写法：cb+0x618 写 0、轮询 cb+0x7f4）；
+  2. 若 SMMU 仍不 retire，考虑 warm handoff（Android kgsl 起来
+     后交接）——TZ 安全 CB/SID2/3 只有 kgsl/PIL 上下文能配。
+  3. 串口日志已另存：
+     `%TEMP%\com17_v568_babeface.log`（v568 GPMU BABEFACE）、
+     `com17_v569_cp_ring.log`（v569 CP ring 不取指）、
+     `com17_v577_trustw_hang.log`（TRUST 写挂）。
+- 手机已回到 fastboot（BH905ND69G）。
+
