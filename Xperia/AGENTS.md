@@ -8099,3 +8099,20 @@ ZAP 后 `TRUST=0x10000001` 也不足以换来 CB5。**secure CB5 不再是可用
    必须先经用户同意。
 4. Android/kgsl 暖接力或自定义 XBL 桥：工作量大、风险高。
 
+# ================= v536/v537：CP 取指仍失败（2026-11-03 20:50） =================
+
+- **v536**（sha `75f8d6f7`）：CP 结果改成整屏色块（绿=mi=1，红/蓝=mi=0）+
+  20s 保持。实拍：`CPRES mi=00000000 rptr=00000000`，屏幕为失败色。
+- **v537**（sha `0439cdc0`）：把 SID3 改走 **SMR1**，保留 SMR0=SID0，
+  让 CP 取指无论走哪个 SID 都落 CB0；实拍仍 `mi=0 rptr=0`。
+- 已排除：AHB ucode 写入、微码未放入 cp_win、SID0/SID3 路由。
+- 剩余可能：
+  1. CP 仍处 secure 态，ZAP 未真正认证（PIL 先投 **RPM** 的 mas_crypto
+     时钟：`RPM_SMD_CE1_CLK/QSEECOM_CE1_CLK/CXO_SMD_PIL_SSC_CLK/
+     RPM_SMD_AGGR2_NOC_CLK`；shim 没有 RPM 投票，内核有）。
+  2. ME 释放/CP 初始化不完整（kgsl 的 GPMU/RBBM 顺序）。
+- 结论：在 shim 里继续盲试价值低；下一步应在 **XNU 内核侧**（有 RPM/时钟
+  框架与完整 kgsl 参考）复刻 a5xx 启动，或先转 CPU 渲染主页。
+- 手机状态：每次 shim 跑完进 XNU，sweetar=120 经 PON 0x06 自动回 fastboot；
+  已多次验证可无人值守复位（偶发 exploit payload 中断会掉 E1F4，需按键）。
+
