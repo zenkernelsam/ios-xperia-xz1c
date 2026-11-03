@@ -8660,3 +8660,22 @@ arginfo 0x82/3/1），因此 **auth 返回 0/0 是真实的，TZ 确实
 - 当前最可疑的只剩“CP 自身的启动/取指门控”（可能需要
   kgsl/PIL 上下文或 RBBM 复位，而 0x43 写被 TZ 拦截）。
 
+## v581（02:50）：按 arm-smmu 正确流程重做 ATOS
+
+- 修正点：必须在 **SMMU halt** 后、`CB_RESUME=TERMINATE`、
+  `SCTLR.CFCFG=0` 的前提下写 `CB_ATS1PR`，再轮询 `ATSR`。
+- 实测（`sweetgpuatos=1`，v581 sha `1121da20`）：
+  ```
+  ATOS2 0xa17d7000 ATSR=0x1 PAR=0 fault=0 HUNG
+  ATOS2 0xa3488000 ATSR=0x1 PAR=0 fault=0 HUNG
+  ATOS2 0xa3490000 ATSR=0x1 PAR=0 fault=0 HUNG
+  ATOS2 done sctlr=0x27
+  ```
+  三个 VA（ring / PM4 / PFP）都拿不到有效 PAR。
+- 另注：SCR0 读回 `0x201e36`，bit0=0。若按 ARM SMMU-500 语义
+  bit0=SMMUEN，则 **SMMU 全局未使能**；而 sagit 的 CB 配置也
+  故意把 bit0 清掉（`| 0x1c36`）。这与“TZ 掌管 SMMU、HLOS
+  只能做有限配置”的判断一致。
+- 结论：无法在 HLOS 侧用 ATOS 证明地址翻译，也无法改变
+  SMMU 安全配置；CP 取指卡点在 TZ/SMMU 层，纯寄存器路线到此为止。
+
