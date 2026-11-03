@@ -8760,3 +8760,17 @@ is_supported(1)          -> 0/0     (对照 audio 也是 0)
   长按电源键重启，再在开机瞬间按住音量下（或 `adb reboot bootloader`
   若调试已开）进入 fastboot。
 
+## v588（04:15）：暖接力消费端骨架（仅解析，未实机验证）
+
+- `sweet_gpu.c` 新增 `sweet_gpu_handoff_probe()`：
+  `sweetgpuhandoff=1` 时从 ADT 读 `GPU-HANDOFF`（sagit 40B：
+  version/flags/chip/firmwareMode/pm4/pfp/reserved），校验
+  version=1、chip=0x05040001，打印 pm4/pfp；记录缺失/非法时
+  打印原因并**完全走原冷启动路径**（无行为变化）。
+- 已编译通过（0 error，Mac xnu 提交 `256b5de59`），但因手机在
+  Android 无法实机启动验证；下一轮进 fastboot 后先跑
+  `sweetgpu=12 sweetgpuhandoff=1`（无 blob）确认 “handoff absent”
+  且原路径不受影响。
+- 真正的接管逻辑（跳过 PAS/RBBM、复用 HW ring）等生产者可用后再写，
+  避免未验证代码污染冷启动路径。
+
