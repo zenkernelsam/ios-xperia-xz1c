@@ -8336,6 +8336,21 @@ SWEET GPU: A540 start enter (gpmu=1)
      真的挂（如果只是伪影，早映射路线可行）；
   b) 放弃内核侧 CP，把 CP 段放回 shim（MMIO 可靠），另想办法补 RPM。
 
+## v561（早映射 + auth 前后延迟，sha `b8721d15`）
+
+- 早映射打印成功；RPM 三票 OK；`zap init_image/mem_setup 0/0`；
+  之后 **auth 打印即使有 500ms 前后延迟也不出现** → **不是 flush 伪影，
+  早映射真的会让 `auth_and_reset` 挂**。
+- 结合 v559/v560：
+  - zap 前映射 GPU → auth 挂；
+  - zap 后映射 GPU → map 挂。
+  - XNU 侧“映射 GPU”与“ZAP 认证”目前互斥。
+- 新线索：vendor/ sagit 会在 GPU 启动时同时投 **RPM NoC/带宽**
+  （`rpm_interconnect`、average/peak bandwidth），我们只投了时钟。
+  auth_and_reset 可能清掉了 ABL 留下的总线投票，之后 GPU AXI 被夹住，
+  任何 GPU 访问（包括 map 的副作用）都会挂。下一步：实现 RPM 总线
+  投票（resource type/带宽）再看 auth 后映射是否恢复。
+
 ## 为什么 Linux 能拉起 GPU、我们不能（结论）
 
 Linux 的 GPU 启动是 **TZ 授权链**，不是寄存器序列：
