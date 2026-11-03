@@ -8771,6 +8771,10 @@ is_supported(1)          -> 0/0     (对照 audio 也是 0)
   Android 无法实机启动验证；下一轮进 fastboot 后先跑
   `sweetgpu=12 sweetgpuhandoff=1`（无 blob）确认 “handoff absent”
   且原路径不受影响。
+- 已打好待测镜像 `research/shim-4k-v588-handoff-boot-gzdtb.img`
+  （sha `7945fd98`，cmdline 含 `sweetgpuhandoff=1`，并带一个
+  合法 dummy 40B 记录 pm4/pfp=0/flags=7，用于验证 “handoff ok”
+  打印与冷启动路径兼容）。
 - 真正的接管逻辑（跳过 PAS/RBBM、复用 HW ring）等生产者可用后再写，
   避免未验证代码污染冷启动路径。
 
