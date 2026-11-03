@@ -1,52 +1,70 @@
-#!/bin/bash
-# One-command GPU test: patch -> boot -> 4 foreground camera frames + USB.
-# Camera discipline: at most 4 single frames per boot, spaced >=25s.
-# usage: bash research/run_gpu_test.sh <img> <tag>
-set -u
-cd "$(dirname "$0")/.." || exit 1
-IMG="${1:?image name}"
-TAG="${2:-test}"
-TMP="${TEMP:-/c/Users/Cisco He/AppData/Local/Temp}"
-CAM="http://192.168.68.60:4747/cam/1/frame.jpg"
-LOG="$TMP/$TAG-cam.log"
-export MSYS_NO_PATHCONV=1
-: > "$LOG"
+#!/usr/bin/env bash
+# One-shot supervised GPU shim test: exploit -> camera -> boot image -> classify
+# the CPRES colour screen. Usage: run_gpu_test.sh <boot-gzdtb.img> [seconds]
+set -euo pipefail
+IMG="${1:?usage: run_gpu_test.sh IMG [seconds]}"
+SECS="${2:-125}"
+SERIAL=BH905ND69G
+CAM=http://192.168.68.60:4747
+XP="D:/Desktop/Git/Patch/Xperia/unlock/xperable.exe"
+FB="C:/Android/platform-tools/fastboot.exe"
+TMP="${TEMP:-C:/Users/Cisco He/AppData/Local/Temp}"
+OUT="$TMP/gpu-test-$(date +%H%M%S)"
+mkdir -p "$OUT"
 
-if ! fastboot devices 2>/dev/null | grep -q BH905ND69G; then
-	echo "phone is not in fastboot"; exit 1
-fi
+"$FB" -s "$SERIAL" getvar product >/dev/null 2>&1 || { echo "REFUSE: no BH905ND69G in fastboot"; exit 1; }
 
-patch_once() {
-	(cd unlock && ./xperable.exe -B -U -s 0xf49880 -x -4 -6 2>&1)
-}
-P=$(patch_once); C=$(echo "$P" | grep -c 'patched successfully')
-if [ "$C" -lt 2 ]; then
-	echo "patch stalled ($C/2); refreshing fastboot session"
-	fastboot reboot bootloader >/dev/null 2>&1; sleep 10
-	P=$(patch_once); C=$(echo "$P" | grep -c 'patched successfully')
-fi
-if [ "$C" -lt 2 ]; then
-	echo "patch NOT confirmed; refusing to boot"; echo "$P" | tail -3; exit 1
-fi
-echo "patched 2/2"
+echo "== exploit"
+(cd "D:/Desktop/Git/Patch/Xperia/unlock" && ./xperable.exe -B -U -s 0xf49880 -x -4 -6)
 
-frame() {
-	local tag="$1"
-	bash research/grab_stream.sh "$TMP/$TAG-$tag.jpg" >> "$LOG" 2>&1
-	echo "$(date +%T) frame $tag size=$(stat -c %s "$TMP/$TAG-$tag.jpg" 2>/dev/null || echo 0)" >> "$LOG"
-}
+echo "== camera session + AF"
+curl -m 5 -s "$CAM/override" || true
+sleep 1
+curl -m 5 -s "$CAM/cam/1/af" || true
+sleep 2
 
-(cd unlock && ./xperable.exe -I "../$IMG" -1 -c boot -1) || true
-BOOT=$(date +%s)
-last=0
-for spec in 70; do
-	now=$(( $(date +%s) - BOOT ))
-	d=$(( spec - now )); [ $d -gt 0 ] && sleep $d
-	frame $spec
-	N=$(fastboot devices 2>/dev/null | grep -c BH905ND69G)
-	echo "$(date +%T) t=${spec}s fastboot=$N" >> "$LOG"
-	last=$spec
-done
-for i in $(seq 1 5); do sleep 2; known=$(fastboot devices 2>/dev/null | grep -c BH905ND69G); echo "$(date +%T) tail fastboot=$known" >> "$LOG"; done
-cat "$LOG"
-ls -l "$TMP/$TAG"-70.jpg 2>/dev/null
+echo "== stream ${SECS}s in background"
+curl -m "$SECS" -s -o "$OUT/stream.mjpeg" "$CAM/video?1280x720" &
+CURL_PID=$!
+sleep 1
+
+echo "== boot"
+"$XP" -I "$IMG" -1 -c boot -1 || true
+
+wait "$CURL_PID" || true
+echo "== frames -> $OUT"
+python - "$OUT" <<'PY'
+import sys
+from pathlib import Path
+from PIL import Image
+out = Path(sys.argv[1])
+d = (out / "stream.mjpeg").read_bytes()
+frames, i = [], 0
+while True:
+    a = d.find(b"\xff\xd8", i)
+    if a < 0: break
+    b = d.find(b"\xff\xd9", a)
+    if b < 0: break
+    frames.append(d[a:b+2]); i = b + 2
+print("frames", len(frames))
+if not frames:
+    raise SystemExit("no frames")
+last = frames[-12:]
+for k, fr in enumerate(last):
+    (out / f"last{k:02d}.jpg").write_bytes(fr)
+# dominant colour of the centre region of the final frame
+im = Image.open(out / "last11.jpg").convert("RGB")
+w, h = im.size
+c = im.crop((w // 4, h // 4, 3 * w // 4, 3 * h // 4)).resize((1, 1), Image.LANCZOS).getpixel((0, 0))
+print("centre RGB", c)
+r, g, b = c
+if g > 80 and g > r + 40 and g > b + 40:
+    print("RESULT: GREEN (CP mi=1, RPTR hit 9)")
+elif r > 80 and r > g + 40 and r > b + 40:
+    print("RESULT: RED (CP mi=0)")
+elif b > 80 and b > r + 40 and b > g + 40:
+    print("RESULT: BLUE (CP mi=0; BGR-encoded red)")
+else:
+    print("RESULT: other / no colour hold captured")
+PY
+echo "artifacts: $OUT"

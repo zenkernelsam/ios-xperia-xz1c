@@ -8128,3 +8128,45 @@ ZAP 后 `TRUST=0x10000001` 也不足以换来 CB5。**secure CB5 不再是可用
   2. 或者从 TZ 侧拿 CB5（已证不可行）。
 - 因此下一步只能是：内核侧复刻 kgsl/PIL（工程量大），或先转 CPU 渲染主页。
 
+# ================= UEFI/sagit 桥对照：CP 取指的关键差异（2026-11-03 21:05） =================
+
+参考：`research/ios_sagit/boot/bridge/gpu_handoff.cpp`、`gpu_smmu.h`、
+`drivers/bus/QcomSMMU/ContextTLB.h`（同 MSM8998 + A540 的真机成功实现）。
+
+## 结论：sagit 的 CP ME_INIT 在 ZAP 之前就能跑通
+
+`loadZap()` 的顺序：
+1. 在 **retained SMMU 表**上建私有 bootstrap 映射（bootVA：ring/fence/
+   firmware，均在 bootVA..+0x800000）；
+2. （可选 reset）
+3. `startup.start(cp, ring, bootVA)` → **ME_INIT 成功**（此时 ZAP 还没做）；
+4. `startup.gpmu(...)` 经 CP ring 跑 AGC；
+5. 然后才 PAS init/setup/auth（ZAP）；
+6. `bootEngine.start(..., {true,false})` → 0x66/0x26/0x46 fence，
+   判据 `fence==1 && TrustControl==0`。
+
+## vendor SMMU CB 初始化（我们 shim 的值此前是错的）
+
+`gpu_smmu.h::initialize()`：
+- `SCR0 = (rd & ~(1|(3<<14)|(1<<13))) | 0x1c36`
+- 清 SMR[target]，CB SCTLR=0
+- `0x1800=1`、`0x1000=0x1f300`
+- `CB+0x10 = (7<<15)|(1<<4)|IPS`（IPS: output 40→2，36→1）
+- `CB+0x30 = (1<<23)|(2<<12)|(64-input)`（T0SZ + IRGN0）
+- TTBR0/1、MAIR(0x38)=0x44
+- **先 TLBIALL（0x618=0，0x7f0=~0，轮询 0x7f4 bit0）**
+- 再 `CB SCTLR = 0x1167`
+- 最后 `S2CR=0`（translate）+ `SMR=valid|SID`
+我们旧 shim：SCTLR=0x27、TCR 缺 (2<<12)、TTBCR2 缺 bit4/IPS、无 TLBIALL、
+SMR/S2CR 顺序相反 → 很可能是 CP 取指失败的直接原因。
+
+## v539（已打包，待发）
+
+- shim 的 `shim_gpu_smmu_identity()` 已按上述 vendor 序列重写（CB0/SID0，
+  36-bit VA 表，IPS=2/40-bit PA）。
+- 镜像 `shim-4k-v539-tzptbl-boot-gzdtb.img` sha `cd413e214a37f389`。
+- 发法同 v536：exploit → 摄像头长流 → `xperable -I ... boot`；
+  CP 结果看整屏色块（绿=mi=1，蓝/红=0）+ `CPRES` 行。
+- 若仍 mi=0：按 sagit 经验检查 CBA2R/CBAR(0x1000) 与 retained 表；
+  或把 ring/firmware 放到 TZ 的 TSB 窗口（sagit 也用私有 bootVA）。
+
