@@ -8181,8 +8181,35 @@ SMR/S2CR 顺序相反 → 很可能是 CP 取指失败的直接原因。
 - 已排除：SMMU CB 配置、TLBI 写法、SID0/2/3 路由、32KB ring、CP 门禁、
   RBBM reset。剩余差异只在 sagit 的 **retained 表私有 bootVA 映射** 与
   **GPMU 的 CP-ring AGC 路径**（我们 host 直写可到 BABEFACE，但 CP 不跑）。
-- 结论：在 shim 层能安全试的已到尽头。GPU 下一阶段只能走：
-  (a) XNU 内核侧 retained 表/PIL；或 (b) 先做 CPU 渲染主页（需 UFS 授权）。
+# ================= v545–v549：主线 a5xx_hw_init 全量移植后仍 rptr=0（2026-11-03 21:55） =================
+
+按 `research/ios_sagit/docs/gpu/reference/a5xx_gpu.c`（主线 msm）逐项补齐：
+
+- **v545**（sha `d00693a7`）：12 个 `*_ADDR_MODE_CNTL=1`、TSB_CNTL=0 /
+  TRUSTED_BASE/SIZE=0、完整 `CP_PROTECT` 18 项（含 TSB/TRUST_CNTL/CP/RB/
+  VPC/UCHE/SMMU）。仍 `mi=0 rptr=0`。
+- **v546**（sha `d1b38105`）：UCHE 全套（CACHE_WAYS/TRAP/WRITE_THRU/
+  GMEM_RANGE/MODE_CNTL）+ RBBM_AHB_CNTL2 + TPL1/RB/UCHE_DBG_ECO。
+  仍 `mi=0 rptr=0`。
+- **v547**（sha `2dcaff55`）：主线 `a5xx_set_hwcg(true)` 全表（96 项，
+  RBBM_CLOCK_CNTL/DELAY/HYST/MODE 等 + a540 GPMU 两项 + CLOCK_CNTL=
+  0xaaa8aa00 + ISDB_CNT=0x182）。仍 `mi=0 rptr=0`。
+- **v548**（sha `509b6864`）：开 `shimgpmu=1`（host GPMU AGC，BABEFACE）。
+  仍 `mi=0 rptr=0`。
+- **v549**（sha `e6756c35`）：再加 `shimres=1`（SCM BOOT/0xA PAS resume
+  0,13，主线在 zap 后调用）。仍 `mi=0 rptr=0`。
+
+## 结论（重要）
+
+- 主线 hw_init 的寄存器序列已基本全搬进 shim；CP 仍然完全不消费 ring。
+- 结合 `TRUST=0x10000001`（TZ 把 GPU 置为 secure）、TZ 拒绝一切 secure
+  SMMU SCM（shim/ABL/MAP2_FLAT/PTBL）、RBBM reset 会挂——**CP 的取指被
+  TZ 的 secure 态/secure CB5 锁住，HLOS/shim 侧没有合法映射路径**。
+- 因此 shim 阶段的 GPU 冷启动到头了。GPU 只剩：
+  1. **Android/kgsl 暖接力**（厂商内核用 TZ 把 GPU/secure 流拉起，再
+     kexec/warm 进 XNU 接管）——最现实；
+  2. 自定义 XBL/pre-TZ 桥（风险最高）。
+- 所有镜像、脚本、结论已提交，随时可从 fastboot 复现上述每一步。
 
 # ================= sagit AdrenoStartup::start() 对照（2026-11-03 21:10） =================
 
