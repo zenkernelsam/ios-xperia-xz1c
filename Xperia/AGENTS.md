@@ -8722,3 +8722,21 @@ stride 2160, RGB888）逐字节采样，并每 N tick 打一张（最多 10 张�
   `%TEMP%\com17_v584.log`、`com17_v585.log`。
 - 该截屏工具可继续用于后续 GPU 打通后的主页验收（比 DroidCam 可靠）。
 
+# ================= v586：TZ PAS 查询 + cmd7 会卡死 SCM（2026-11-04 04:00） =================
+
+按 Apollo 的 SCM ladder 在 `sweet_zap_load()` 最前面加入原子查询：
+
+```
+is_call_available(init)  -> 0/0x1   (查询本身可用，返回 1)
+is_supported(13)         -> 0/0     (TZ 对 GPU PAS 13 返回“不支持/未知”)
+is_supported(1)          -> 0/0     (对照 audio 也是 0)
+```
+
+- 注意：厂商 4.4 内核并不使用 PAS_IS_SUPPORTED，故 0 可能是“该 TZ 未实现
+  cmd7”，而非权威否定；随后 `init_image` 再未返回，整机 WDT 回 fastboot。
+  **结论：cmd7 在本机 TZ 上不可用且会卡死 SCM，已在源码中回退**
+  （Mac xnu 树上该实验未留 diff）。
+- 这进一步说明：HLOS 侧无法可靠探测/驱动 TZ 的 PAS 状态，只能依赖
+  Android/kgsl 或 pre-TZ 上下文的完整安全链。
+- 恢复：WDT 后自动回 fastboot；手机已确认在 BH905ND69G fastboot。
+
