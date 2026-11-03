@@ -8855,6 +8855,31 @@ is_supported(1)          -> 0/0     (对照 audio 也是 0)
   mem_setup size——那是非 relocatable/保留区语义；这条是假线索。
 - 结论：ZAP 的 init_image/mem_setup/auth 参数与厂商一致，卡点仍在
   TZ 侧（secure CB/CP 启动），不在 ZAP 装载。
+
+## v592（04:42）：SMMU attach-impl-defs —— 新的高价值线索
+
+从 stock DTB 的 `arm,smmu-kgsl@5040000` 解出：
+
+- `qcom-tz-device-id="GPU"`、`qcom,skip-init`、`qcom,dynamic` →
+  SMMU 由 TZ 初始化，kgsl 只做 attach。
+- **`attach-impl-defs` 20 对寄存器值**（kgsl attach 时写入）：
+  `0x6000=0x2378, 0x6060=0x1055, 0x6470=0x00110011, 0x6478=0,
+  0x647c=0x01000100, 0x6480/84=0x81108110, 0x6488/8c=0x03e003e0,
+  0x6490=0x80008010, 0x6494=0x8020, 0x649c=6, 0x6800=6,
+  0x6900=0x3ff, 0x6924=0x604, 0x6928=0x11000, 0x6930=0x800,
+  0x6960=3, 0x6b64=0x1a5551, 0x6b68=0x2aaa2f82`。
+  我们此前**从未写过这些**；`0x6000` 正是我们 halt 用的
+  IMPL_DEF1_MICRO_MMU_CTRL。
+- SMMU 时钟（GCC，不是 GPUCC）：`gcc_gpu_cfg_ahb_clk`、
+  `gcc_bimc_gfx_clk`、`gcc_gpu_bimc_gfx_clk`——我们也没使能，
+  是下一个候选线索。
+- iommu 映射确认：`gfx3d_user = <&kgsl_smmu 0>`、
+  `gfx3d_secure = <&kgsl_smmu 2>`（SID0/SID2），user 另有
+  `qcom,gpu-offset=0x48000`。
+- 已加 `sweetgpusmmuimpl=1`（默认关）在 CB 配置前写入上述 20 对值；
+  编译通过（Mac `959a0f322`）。待测镜像
+  `research/shim-4k-v592-smmuimpl-boot-gzdtb.img`（sha `2c5d063a`）。
+- 若 v592 让 ATOS/CP 取指变化，就继续补 GCC 三路 SMMU 时钟。
 - 真正的接管逻辑（跳过 PAS/RBBM、复用 HW ring）等生产者可用后再写，
   避免未验证代码污染冷启动路径。
 
