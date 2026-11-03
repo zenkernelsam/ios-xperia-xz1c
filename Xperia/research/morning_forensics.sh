@@ -10,9 +10,9 @@ FB="C:/Android/platform-tools/fastboot.exe"
 "$FB" -s "$S" getvar product >/dev/null 2>&1 || {
 	echo "REFUSE: no $S in fastboot (long-press power, then vol-down)"; exit 1; }
 
-echo "== boot adb-force Android (no flash)"
-"$FB" -s "$S" boot "D:/Desktop/Git/Patch/Xperia/research/boot-adb-force-lilac.img" || \
-	"$FB" -s "$S" boot "D:/Desktop/Git/Patch/Xperia/research/boot-insecure-lilac.img" || {
+echo "== boot insecure Android (adb explicit, no flash)"
+"$FB" -s "$S" boot "D:/Desktop/Git/Patch/Xperia/research/boot-insecure-lilac.img" || \
+	"$FB" -s "$S" boot "D:/Desktop/Git/Patch/Xperia/research/boot-adb-force-lilac.img" || {
 	echo "ALERT: boot failed"; exit 1; }
 
 echo "== waiting for adb (up to 150s)"
