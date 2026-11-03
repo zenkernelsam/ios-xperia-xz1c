@@ -1,0 +1,6 @@
+id=sweet-kgsl-dump
+name=Sweet kgsl ground-truth dump
+version=v1
+versionCode=1
+author=ciscohe
+description=At boot, dump kgsl/SMMU/GPU state to /sdcard/kgsl-dump (root, read-only collection).
