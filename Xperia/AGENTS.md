@@ -8306,6 +8306,23 @@ SWEET GPU: A540 start enter (gpmu=1)
 - 现状：发 v557 前 exploit 失败，手机掉 E1F4，需物理
   **音量上+电源 ~10 秒**回 fastboot 后继续。
 
+## v559（撤销早映射 + m0b，sha `84e0999d`）
+
+- v557 在 zap **前**做 GPU 映射：两轮实测 `auth_and_reset` 都不返回
+  （而 v551–v556 均为 0/0）→ **zap 前映射 GPU 会破坏 ZAP 路径**，已撤销。
+- v559（撤销早映射、保留 m0/m0b/delay）：串口与屏幕一致：
+  `zap auth_and_reset 0/0 → zap OK → re-power → step 0x90 → CP test enter
+  → CP m0 → CP m0b delay ok` 后无任何输出，**屏幕也没有 panic 文本**
+  （实拍确认）。即：zap 后的 `ml_io_map(0x05000000)` 静默挂死
+  （不是控制台没 flush，也不是 panic）。
+- 结论/下一步：
+  1) 尝试把 CP test 的 GPU mapping 移到 **auth 之后、re-power 之前**
+     或改在 probe 更早但 zap 之后建立；
+  2) 或改用已有 level≥6 的映射变量（hoist 到函数作用域）且**不再**新增
+     map 调用；
+  3) 若都不行，考虑把 CP 段放回 shim（shim 的 MMIO 不走 pmap），但
+     RPM 投票目前只在内核侧。
+
 ## 为什么 Linux 能拉起 GPU、我们不能（结论）
 
 Linux 的 GPU 启动是 **TZ 授权链**，不是寄存器序列：
