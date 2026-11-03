@@ -8679,3 +8679,22 @@ arginfo 0x82/3/1），因此 **auth 返回 0/0 是真实的，TZ 确实
 - 结论：无法在 HLOS 侧用 ATOS 证明地址翻译，也无法改变
   SMMU 安全配置；CP 取指卡点在 TZ/SMMU 层，纯寄存器路线到此为止。
 
+## v582–v583（03:00）：UCODE RAM 与 RBBM 定时器
+
+- **v582**（sha `d1147c76`，`sweetgpurm=1`）：通过
+  `CP_PFP_UCODE_DBG_ADDR/DATA (0x82a/0x82b)` 与
+  `CP_ME_UCODE_DBG_ADDR/DATA (0x82f/0x830)` 把 PM4/PFP
+  微码直写进 CP 指令 RAM，读回
+  `me=0x6a5c5fdd pfp=0x101041bd`（非 0xffffffff，说明端口可用），
+  但 `RPTR` 仍为 0 —— **不是取指内容问题，是 CP 没有被放出来**。
+- **v583**（sha `1e96e81b`）：在 GPUCC 里补 `gpucc_rbbmtimer_clk`
+  （branch 0x10d0=1，RCG 0x10b0/0x10b4 设 XO）。结果连续两次
+  **GPMU host boot 在 AGC 处挂死**（`load instr=2923` 后无输出），
+  说明我们猜的 rbbmtimer RCG parent/div 寄存器映射不对，已回退。
+  （该 GPUCC 是 sdm660 同族映射：gfx3d branch 0x1098、
+  rbbmtimer branch 0x10d0、rcg 0x10b0 —— 参考
+  `gpucc-sdm660.c`，但 msm8998 的 parent_map 可能不同。）
+- 至此夜间可做的 HLOS 侧实验全部做完：GPMU 已稳，CP 仍不放行。
+  下一步必须借外部上下文（kgsl/PIL、pre-TZ）或拿到 Android 侧
+  正常启动后的 CP/RB/SMMU 寄存器快照做逐字段对照。
+
