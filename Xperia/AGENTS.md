@@ -8211,6 +8211,42 @@ SMR/S2CR 顺序相反 → 很可能是 CP 取指失败的直接原因。
   2. 自定义 XBL/pre-TZ 桥（风险最高）。
 - 所有镜像、脚本、结论已提交，随时可从 fastboot 复现上述每一步。
 
+# ================= 下一阶段：Android→XNU 暖接力（2026-11-03 22:05） =================
+
+## 为什么 Linux 能拉起 GPU、我们不能（结论）
+
+Linux 的 GPU 启动是 **TZ 授权链**，不是寄存器序列：
+1. PIL 先投 RPM mas_crypto 四路时钟（`CE1/QSEECOM/CXO/AGGR2`）→ TZ 能验签；
+2. `pas_init_image(13, a540_zap.mdt)` → `mem_setup` → `auth_and_reset`；
+   TZ 在 GPU 上**真正运行 ZAP shader**；
+3. ZAP 把 CP 从 secure 态放出，CP 才开始取 HLOS ring。
+我们的 shim 做了 2 的调用（返回 0），但没有 1 的时钟票、也不在 PIL 上下文，
+TZ 没有真正跑 ZAP → `TRUST=0x10000001` 保持 secure，CP 永不取指；
+同时 TZ 拒绝一切 secure-SMMU SCM（shim/ABL/PTBL/MAP2_FLAT/内核 -2/-1），
+RBBM reset 又会挂——所以寄存器序列全搬也没用。
+
+## 暖接力设计要点（下一步实现）
+
+- **生产者**（Android 厂商内核）：让 kgsl 正常启动 GPU（PIL/ZAP/secure 流），
+  然后保留 GPU 电源/时钟/NoC、halt/drain CP、ring idle，把运行态交给 XNU。
+- **交接契约**：40B `qcom,gpu-handoff`（见 `GPU-HANDOFF-LILAC-PLAN.md`）：
+  version/flags/chip/firmwareMode/pm4/pfp/reserved；flags 里必须含
+  “non-secure / firmware initialized / quiesced”。
+- **消费者**（XNU `sweet_gpu.c`）：新增 handoff 模式（如
+  `sweetgpuhandoff=1`），跳过 PAS/ZAP/RBBM reset，校验 pm4/pfp/ring 与
+  40B 记录后直接接管；现有 `sweet_gpuv2` 实验代码可复用。
+- **跳转方式**：Android 内核加载 shim/XNU 镜像并 kexec/warm jump
+  （ABL 不再重跑），shim 需支持 `shimwarm=1` 跳过 GPU 冷启动。
+- 待办：先拿到 kgsl 成功态的完整寄存器/ring 快照（Android adb 或
+  TWRP pstore/ramoops），确认 40B 字段真值，再实现两端。
+
+## v550（待发，sha `264e57ba`）
+
+- 与 v549 同 shim，cmdline 加 `shimnoauth=1`（**完全跳过 PAS auth**）。
+- 用途：验证“我们的 auth 是否反而把 CP 重置回 secure”。若 mi=1 →
+  auth 有害，暖接力应完全跳过它；若 mi=0 → 进一步确认 CP 只能靠
+  厂商授权路径启动。
+
 # ================= sagit AdrenoStartup::start() 对照（2026-11-03 21:10） =================
 
 `research/ios_sagit/drivers/gpu/QcomGPU/AdrenoStartup.h` 的 CP 启动还有
