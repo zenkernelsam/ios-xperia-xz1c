@@ -8793,6 +8793,20 @@ is_supported(1)          -> 0/0     (对照 audio 也是 0)
   消费者（`sweetgpuhandoff=1`）的对照，并解释 HLOS 冷启动
   RPTR=0 的 TZ 行为。只读采集，不写任何分区。
 - 提交 `c7efb92f`。
+
+## v590（04:26）：直接采样 SpringBoard 提交的 surface
+
+- `SweetFramebuffer.cpp` 新增 `sweetfbshot_surface=1`：在 `sweetfbshot`
+  的周期快照里，额外按 `fPending` 的 layer mask/id 找到最新 swap 的
+  `SweetSurface`，打印它的尺寸/bpr/bpe 以及 44×22 灰度图（前缀
+  `SURF|...|`），用于区分：
+  - 若 surface 也只有 Apple logo → SpringBoard 本身卡在等 GPU；
+  - 若 surface 里有锁屏/主页内容而面板只有 logo → 是我们的
+    present/合成路径问题，可在**没有 GPU**的情况下推进主页。
+- 已编译通过（0 error，Mac xnu 提交 `bb292a41f`）。
+- 待测镜像 `research/shim-4k-v590-tzptbl-boot-gzdtb.img`
+  （sha `99cda95c`，`sweetfbshot=3600 sweetfbshot_surface=1
+  sweetswipe=300`）。手机回 fastboot 后即可验证。
 - 真正的接管逻辑（跳过 PAS/RBBM、复用 HW ring）等生产者可用后再写，
   避免未验证代码污染冷启动路径。
 
