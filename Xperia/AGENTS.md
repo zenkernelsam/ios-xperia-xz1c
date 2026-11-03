@@ -8649,3 +8649,14 @@ arginfo 0x82/3/1），因此 **auth 返回 0/0 是真实的，TZ 确实
 2. 是否有未文档化的“CP 启动/释放”门控（RBBM 0x43 写挂总线
    说明 TZ 仍拦截关键写）。
 
+## v580（02:40）：pre-zap A540 路径对照
+
+- cmdline `sweetgpu=13 sweetgpu_norb=1 sweetgpusid0=1
+  sweetgpucb=1`，Auth 前的 `sweet_a540_start()` 完整跑通：
+  `a540 gpmu words=2947 instr=2923` → `GPMU ready=1 0xbabeface`
+  → `consumed=0 RPTR=0 WPTR=22/27`；`A540 pre-zap OK`。
+- 结论：**auth 前后 CP 都不取指**，与 GPMU、信任态无关；
+  GPMU 是 AHB 直写路径启动的，不经过 CP ring。
+- 当前最可疑的只剩“CP 自身的启动/取指门控”（可能需要
+  kgsl/PIL 上下文或 RBBM 复位，而 0x43 写被 TZ 拦截）。
+
