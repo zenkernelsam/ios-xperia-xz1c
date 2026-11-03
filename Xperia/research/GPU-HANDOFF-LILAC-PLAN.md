@@ -221,18 +221,17 @@ split ring 保留）。纯单变量，日志会打印 `zap skipped`。
 
 | off | size | 字段 | 值 |
 |----|----|------|----|
-| 0  | 4  | magic | `0x4F484755` ("GWHO") |
-| 4  | 4  | version | 1 |
-| 8  | 4  | flags | bit0 non-secure，bit1 fw-initialized，bit2 quiesced，bit3 ring-valid |
-| 12 | 4  | chip | 0x540（A540） |
-| 16 | 8  | pm4_gpuva | PM4 微码 GPU VA（kgsl `pm4.gpuaddr`） |
-| 24 | 8  | pfp_gpuva | PFP 微码 GPU VA |
-| 32 | 8  | ring_gpuva | CP ring GPU VA（RB_BASE） |
-| 40 | 4  | ring_dwords | ring 大小（dword，2 的幂，如 4096） |
-| 44 | 4  | rptr_gpuva_lo | RPTR shadow GPU VA（低 32 位，可为 0） |
+| 0  | 4  | version | 1 |
+| 4  | 4  | flags | bit0 non-secure，bit1 fw-initialized，bit2 quiesced，bit3 ring-valid（ring 由硬件读回，不在记录里） |
+| 8  | 4  | chip | `0x05040001`（sagit 约定；A540） |
+| 12 | 4  | firmwareMode | 1（CP 固件已初始化并保留） |
+| 16 | 8  | pm4 | CP_ME_INSTR_BASE / kgsl `pm4.gpuaddr` |
+| 24 | 8  | pfp | CP_PFP_INSTR_BASE / kgsl `pfp.gpuaddr` |
+| 32 | 8  | reserved | 0（与 sagit 40B 记录逐字节兼容） |
 
-> 注：若实际记录放宽到 48 字节，保留 0–39 字段不变，尾部追加
-> `rptr_gpuva_hi` 与 `smmu_bypass` 两个 u32。
+> ring 的 GPU VA/大小/RPTR 地址**不放进记录**：消费者直接从
+> `CP_RB_BASE / CP_RB_CNTL / CP_RB_RPTR_ADDR` 读回并校验，避免 40B
+> 契约与 sagit 记录冲突。
 
 ## 生产者（Android 侧 kgsl）职责
 
@@ -247,8 +246,8 @@ split ring 保留）。纯单变量，日志会打印 `zap skipped`。
 
 ## 消费者（XNU `sweet_gpu.c`）职责
 
-1. `sweetgpuhandoff=1`：解析 ADT `GPU-HANDOFF`，校验 magic/version/chip
-   与 flags 的 bit0–2；失败则打印原因并退回正常冷启动路径（安全）。
+1. `sweetgpuhandoff=1`：解析 ADT `GPU-HANDOFF`（40B），校验
+   version/chip 与 flags 的 bit0–2；失败则打印原因并退回正常冷启动路径（安全）。
 2. 跳过 PAS/ZAP/RBBM/CM3 复位/GPUCC 重写；只做：
    - 读回 `CP_RB_BASE/CP_RB_CNTL/CP_PFP_INSTR_BASE/CP_ME_INSTR_BASE`
      与记录比对；不一致则中止，不清 GPU。
