@@ -7715,3 +7715,19 @@ Apple logo 实拍。GPU 侧在飞的是 shim/gpu.c 未提交重写。
   手机当前 **USB 未连接**（线/口被拔或 guest USB 未枚举）。电池健康，
   设备在电池上运行；PON 0x06 + auto-reset 会把它带回 fastboot。
   用户回来插线即可继续；不要再盲发。
+
+## >>> 2026-11-03 09:24 【shim 阶段 TZ 也拒绝 secure CB5】<<<
+- v530 在 CP 段调用 Sony arm-smmu 同款 SCM 并打印返回：
+  - `restore_sec_cfg(sec_id=18, cb=5)`（SVC_MP 0xC/cmd2）→
+    **st=FFFFFFFE (EINVAL), v=FFFFFFFF**
+  - `set_cb_format(18,5,enable=1)`（SVC_SMMU_PROGRAM 0x15/cmd1）→
+    **st=FFFFFFFF**
+  - identity/route 仍成功；SMR3 读回仍 80000003；CP rptr=0。
+- 结论：**secure CB5 完全由 TZ 掌握，shim 的 EL 上下文也被拒**。
+  结合 SMR3 写被忽略，shim 阶段已晚于 TZ 上锁；UEFI/桥阶段（sagit）
+  或 Android/kgsl 已初始化状态接力，是仅剩的硬件路线。
+- 决策建议：
+  1) 向 sagit 作者索取 XnuBridge 的 TZ/PAS/SMMU 交接细节与 sec_id/ABI；
+  2) 评估 Android→XNU 的暖 kexec 接力（借厂商 TZ 已配置好的 CB5）；
+  3) 若短期要主页，可做软件 IOAcceleratorES stub 让 SpringBoard 先渲染
+     （不满足 GPU 目标，但能验证 UI）。
