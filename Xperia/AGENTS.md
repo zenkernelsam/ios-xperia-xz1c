@@ -8362,6 +8362,21 @@ SWEET GPU: A540 start enter (gpmu=1)
   msm8998 的 mas/slv RPM id）再试；或改为在 ABL/更早阶段保留总线票。
 - 当前内核侧仍卡在“auth 后 GPU 不可访问/映射挂”。
 
+## v563（总线 id 26/512，sha `5551d52b`）
+
+- 去掉 v560 残留的 post-auth map 块后，流程恢复到 re-power/CP test。
+- 总线票改用 `masb/26`、`slvsb/512`（1GiB/s，active+sleep）仍全部
+  **err=1** → RPM 总线资源/键格式仍不对（不是简单 ID 问题）。
+- CP test：m0 → m0b → **无 m1** → auth 后 `ml_io_map(0x05000000)` 依旧挂，
+  与总线票无关（映射是 CPU 侧）。
+- 可能方向：
+  a) 查清 RPM 总线 KVP 的正确编码（是否 u64、键、资源类型、还是
+     vector 结构）；
+  b) 放弃内核侧 CP：让 XNU 先完成 RPM 时钟 + ZAP，再把 CP 段交回
+     shim（shim MMIO 可靠），需要设计 XNU→shim 的调用/跳转；
+  c) 查 XNU `ml_io_map` 在 GPU 复位后的挂点（是否 pmap 与设备
+     attribute/NoC 有关）。
+
 ## 为什么 Linux 能拉起 GPU、我们不能（结论）
 
 Linux 的 GPU 启动是 **TZ 授权链**，不是寄存器序列：
