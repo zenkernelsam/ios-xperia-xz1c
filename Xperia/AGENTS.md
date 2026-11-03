@@ -8912,3 +8912,35 @@ is_supported(1)          -> 0/0     (对照 audio 也是 0)
   3. v594（impl+clk，cb off）→ 排除 sagit CB 重配的干扰。
   判据：`SMMU impl-defs written`、`SMMU GCC clk ...` 回读、
   ATOS 结果、CP split/consumed、RPTR。
+
+# ================= ★ 突破：v593/v594 CP LIVE、trust=0（2026-11-04 05:05） =================
+
+**根因找到了：SMMU 的三路 GCC 时钟从未使能。**
+
+- `gcc_bimc_gfx_clk`（CBCR 0x46040）、`gcc_gpu_cfg_ahb_clk`
+  （0x71004）、`gcc_gpu_bimc_gfx_clk`（0x71010）由
+  `sweetgpusmmuclk=1` 置位后：
+  ```
+  SMMU GCC clk bimc_gfx=0x1 cfg_ahb=0x20008001 gpu_bimc=0x1
+  SMMU impl-defs written (20)
+  SMMU ATOS 0xfc000000 -> PAR=0x40000000fc000b82 ATSR=0 OK   (全部 VA 通过)
+  CP split A rptr=9(want 9) mi=1 me=0 vbif=0xf0000 trust=0x1
+  CP consumed=1 trustoff=1 RPTR=25 scratch=0xc0ffee02 fence=0x1 CP LIVE
+  CP later ME=0 trust=0 gpmu=0xbabeface
+  CP micro2 stat=0x48a; ucode pfp/me 读出真实指令
+  ```
+- 即：**ATOS 真正翻译成功、CP 取指并执行 ME_INIT、环内
+  CP_SET_SECURE_MODE(0) 把 trust 清 0、MEM_WRITE 落地、fence=1**。
+- 对照：
+  - v592（只写 impl-defs、不使能时钟）→ ATOS 仍 ATSR=1/PAR=0、
+    RPTR=0。**impl-defs 单独不够**。
+  - v593（时钟+impl-defs+sagit CB）→ CP LIVE。
+  - v594（时钟+impl-defs、**不做** sagit CB 重配，SCTLR=0x27）
+    → 同样 CP LIVE。**CB 重配不是必需**，核心是时钟。
+- 之前所有“TZ 锁死、HLOS 无解”的结论要修正为：
+  **缺的是 SMMU 的 GCC 分支时钟**；TZ 并未阻止 CP 启动。
+- 镜像：v593 `65c70a64`、v594 `db5976cf`；
+  相关源码提交 Mac xnu `959a0f322`（impl-defs）、`4c8ebffd1`（时钟）。
+- 下一步（GPU 真正“工作”）：保持 CP live，接入 GPU 内存/命令提交
+  与 Metal/IOGPU 驱动；`sweetgpudma` 的 CP_MEM_TO_MEM 自检可直接
+  用来验证 CP 的数据通路。手机已回 fastboot，无充电界面。
