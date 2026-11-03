@@ -8944,3 +8944,18 @@ is_supported(1)          -> 0/0     (对照 audio 也是 0)
 - 下一步（GPU 真正“工作”）：保持 CP live，接入 GPU 内存/命令提交
   与 Metal/IOGPU 驱动；`sweetgpudma` 的 CP_MEM_TO_MEM 自检可直接
   用来验证 CP 的数据通路。手机已回 fastboot，无充电界面。
+
+## 05:58 v595 尝试失败 — 手机落入 E1F4（需电源键）
+
+- v595 = v593 cmdline + `sweetgpudma=1`（CP 双向 DMA 自检），镜像
+  `research/shim-4k-v595-dma-boot-gzdtb.img`（sha `be8f84c7`，**未实机验证**）。
+- 发射时 exploit 出现已知的间歇性 test4 失败
+  （`libusb_bulk_transfer failed / LinuxLoader payload send failed`），
+  随后 `fastboot reboot-bootloader` 使 ABL 掉入 **E1F4 充电界面**
+  （`VID_0FCE&PID_E1F4`，大容量存储）。
+- 按既有结论（AGENTS 6889/6914/8117）：E1F4 安全但**只能靠电源键退出**；
+  不得用 9008/COM3、也不该反复重试 exploit。已停止所有设备操作。
+- 重要：**突破本身已完成并记录**（v593/v594 CP LIVE、trust=0），
+  本次失败只影响 DMA 自检这一步。
+- 用户回来后：长按电源 ~10-15s 退出充电界面 → 进 fastboot 后
+  先跑 v595（DMA 自检），再继续 GPU 数据通路/Metal。
