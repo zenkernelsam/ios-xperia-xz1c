@@ -7710,3 +7710,8 @@ Apple logo 实拍。GPU 侧在飞的是 shim/gpu.c 未提交重写。
   - shim 分 probe（到 PAS 返回）与 `shimcp=1` 的 CP producer 两段。
 - GUI：launchd 修复后 userland 稳定，但 SpringBoard 首帧等
   IOAcceleratorES——GPU 是主页必经之路；现确认该路被 TZ 阶段卡死。
+
+- 09:04 现场：PnP 里 0FCE 设备全部 Present=False，串口只剩 COM1 →
+  手机当前 **USB 未连接**（线/口被拔或 guest USB 未枚举）。电池健康，
+  设备在电池上运行；PON 0x06 + auto-reset 会把它带回 fastboot。
+  用户回来插线即可继续；不要再盲发。
