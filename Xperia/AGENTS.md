@@ -8279,6 +8279,21 @@ SWEET GPU: A540 start enter (gpmu=1)
   表示 CP 阶段，或把 CP test 的 `ml_io_map` 换成复用已有映射，确认是否
   map 本身挂。
 
+## v555（FB 色块信号，sha `f3bd2eec`）
+
+- 在 CP test 各阶段插入 `sweet_fb_signal()`（写 0x9d400000，720x1280）：
+  A 绿（CP map 前）、B 蓝（map 后）、C 红（blob 后）、D 白（GPMU2 后）。
+- 实拍：只有启动早期（~4-6s）出现白/红/蓝（shim 控制台），kernel 阶段
+  **没有整屏色** → XNU 阶段 0x9d400000 已不再被扫描（或 mapping 失败），
+  FB 信号通道不可用。
+- 目前唯一可靠通道仍是 **COM17 串口**（read_com_once.ps1 + DTR + replay）；
+  它止于 `CP m0`，可能只是控制台未 flush，不能断定 CPU 停在该点。
+- 下一步（下轮）：
+  1) 让内核在 CP 阶段把进度写入 **持久 UFS 日志**（sweet_log_append，
+     已有），然后由 shim 的 UFS 读路径在下次开机 dump（需给 shim 加
+     读取 sweet_ufs 环的程序）；
+  2) 或给控制台加同步 flush（等待 USB 发送完成）后再继续 CP。
+
 ## 为什么 Linux 能拉起 GPU、我们不能（结论）
 
 Linux 的 GPU 启动是 **TZ 授权链**，不是寄存器序列：
