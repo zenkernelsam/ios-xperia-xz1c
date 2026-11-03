@@ -8080,3 +8080,22 @@ ZAP 后 `TRUST=0x10000001` 也不足以换来 CB5。**secure CB5 不再是可用
 - 去掉 AHB ucode 写入；打印 `GPU UC pm4w/pfpw`。
 - 目的：验证 CP 取指是否恢复（RPTR=9、ME 状态）。
 
+## v535（sha `14fd14c5`）与当前未决点
+
+- v535 加“开机早读 PON 0x8e”打印；v534/v535 均在屏幕转 XNU 瞬间
+  把 CP 的 `rptr=/me=/GPU SEC` 行盖掉，未能实读。
+- 早期 PON 块读到 `0x8e=0x4C`，但按 shim 的 code 公式（0x40|mi<<2|…）
+  对不上（0x4C 的 bit3 无定义），**更像 PMIC 自身状态字节**，不能据此
+  判定 RPTR。PON 0x8e 通道暂不可信。
+- 结论：secure CB 确认不可用；非安全 CP 的 RPTR/ME 仍未知。下一手要么
+  用更稳的持久通道（UFS log / 下次开机早读专用 spare），要么换路线。
+
+## 路线判断（2026-11-03 20:40）
+
+1. GPU secure 流：**TZ 关闭，已放弃**。
+2. GPU 非安全 CP：需要确认 ZAP 是否真的认证成功（PIL 的 mas_crypto
+   时钟是内核经 RPM 投票的；shim 未投）。仍可查，但成本高。
+3. 主页可用 CPU 渲染路线（ios-sweet）先拿到 UI+触控；需改 rootfs（UFS 写），
+   必须先经用户同意。
+4. Android/kgsl 暖接力或自定义 XBL 桥：工作量大、风险高。
+
