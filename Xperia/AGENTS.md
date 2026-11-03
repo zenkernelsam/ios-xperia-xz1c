@@ -8016,3 +8016,32 @@ CP_SET_SECURE_MODE），可直接抄到 shim。
   `/sys/kernel/debug/kgsl` 要在挂 debugfs 后才出现。
 - TWRP 不挂 /data，对 iOS root 无写风险；结束后 `adb reboot bootloader`。
 
+# ================= v532 secure-PTBL 探针结果（2026-11-03 20:30） =================
+
+镜像 `shim-4k-v532-tzptbl-boot-gzdtb.img` sha `9deb3827c9f79e8b`，
+shim 干净跑完并交接 XNU（用户看到四苹果）。屏幕实拍读数：
+
+```
+TRUST trust=10000001          <- ZAP 认证已生效（旧结论 trust=0 是读法/时机问题）
+TZ0   size=00000000 flag=00000000 st=00000000
+      -> IOMMU_SECURE_PTBL_SIZE(0xC/3) 返回 size=0，PTBL_INIT 被跳过
+TZ1 restore_sec_cfg 18/5  st=FFFFFFFF v=FFFFFFFE   (仍被拒)
+TZ2 set_cb_format  18/5   st=FFFFFFFE v=FFFFFFFF   (仍被拒)
+```
+
+结论：lilac 的 TZ 不接受我们自建 PTBL 的 restore 路径；但 ZAP 已认证。
+按 kernel `io-pgtable-msm-secure.c`，secure CB 的实际映射接口是 SCM：
+
+- `IOMMU_SECURE_PTBL_SIZE   = 0xC/3`
+- `IOMMU_SECURE_PTBL_INIT   = 0xC/4`  (arginfo `SCM_ARGS(3,RW,VAL,VAL)` = 0x23)
+- `IOMMU_SECURE_MAP2_FLAT   = 0xC/0x12` (arginfo `SCM_ARGS(8,RW,VAL*7)` = 0x28)
+  x2=pa_list PA, x3=cnt, x4=chunk_size, x5=PA of
+  `[sec_id, cb, iova, len, 0]`；iova/pa/len 必须 1 MiB 对齐
+- `IOMMU_SECURE_UNMAP2_FLAT = 0xC/0x13`
+
+secure VA 窗 `0xEC000000..0xFC000000`（256 MiB），VMID_CP_PIXEL=0xA。
+v533（sha `ac8f8732`）已实现 `shim_secure_map()` 探针：
+把 `0xEC000000` 映射到 `0x9D400000`（1 MiB），再复测 restore_sec_cfg。
+后续若 TZM=0，就把 ring/ucode 物理页按 1 MiB 段落映射进 secure 窗，
+MEBase/ring 指到 secure VA，再让 CP 取指。
+
