@@ -7749,3 +7749,30 @@ Apple logo 实拍。GPU 侧在飞的是 shim/gpu.c 未提交重写。
 - 我们当前 backboardd 仍在等 IOAcceleratorES，且四个苹果 boot logo
   未过渡；下一步应复制 ios-sweet 的“CPU 渲染 + 跳过 Setup/激活 +
   launchd jobs”组合，先拿到主页（不依赖 GPU）。
+
+## >>> 2026-11-03 11:45 【UEFI 桥准备完成：ABL RAM 注入骨架】<<<
+- 结论：shim 入口只有 `x0=DTB`（Linux Image 协议，Boot Services 已退），
+  没有 EFI System Table → 在 shim 里用 UEFI 协议不可行。UEFI 桥必须在
+  **ABL/XBL 内部**执行。
+- 注入通道：`unlock/xperable.exe` 支持 `-a addr -I file -w` 任意 RAM 写、
+  `-M/-a/-s/-r/-O` 读、`-P file` PE 重定位加载、`-p` 补丁序列；-B/-U/
+  -x -4 -6 是既有 fastboot exploit，纯 RAM（重启即失，不写 UFS）。
+- LinuxLoader-p114.pe：.text 0x1000–0xE7000；fastboot 分发器 0x281FC，
+  boot case 0x28690；code cave：0xE6C28(984B)、0xBB239(535B)、
+  0x2D108(250B)。
+- 已构建 `research/uefi-bridge/abl_stub.S`（332B，链在 0xE6C28）：
+  - 保存 x0–x30/NZCV → IMEM 写 magic `ALB1` → 调
+    `restore_sec_cfg(18,5)` 与 `set_cb_format(18,5,1)`（带 x0=1 续传）
+    → 结果写 IMEM 0x146bf800+ → 恢复寄存器 → 执行原指令
+    `str x28,[sp,#-64]!` → `b 0x28200`。
+  - hook：0x281FC 写 `8b fa 02 14`（`b 0xE6C28`）。
+  - `build.sh` 已验证尺寸/编码；`inject_abl.sh` 是注入模板（未执行）。
+- shim 已加读点：loader 在跳 XNU 前若发现 IMEM magic，打印
+  `ABL ST r=/rv=`、`ABL F s=/v=` 并停留 8s 供摄像头；镜像 v531
+  `shim-4k-v531-ablstub-read-boot-gzdtb.img`（sha 09ef2153）。
+- 判读：若 ABL 阶段 SCM 返回 0 → ABL 权限够，继续做 PA S/ZAP/时钟/
+  CP 自检；若仍 EINVAL/-1（与 shim 相同）→ ABL 也已晚于 TZ 上锁，
+  只能自定义 XBL/桥或 Android→XNU 暖接力。
+- 风险：ABL 内坏 stub 会挂死，需要物理关机重启；纯 RAM，不写 UFS。
+  晚上用户在场时执行 inject_abl.sh + 触发一次 fastboot 命令，再 boot
+  v531 读屏。
