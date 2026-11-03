@@ -43,12 +43,16 @@ _start:
 	mrs	x9, nzcv
 	str	x9, [sp, #0xf8]
 
-	/* IMEM base */
-	movz	x9, #0xf800
-	movk	x9, #0x146b, lsl #16
-	movz	x10, #0x4c31
-	movk	x10, #0x4142, lsl #16		/* 'ALB1' */
-	str	x10, [x9, #0]
+	/* IMEM base (x19) and DDR scratch (x20); both callee-saved across SMC
+	 * per SMCCC. The DDR copy is readable via xperable without booting. */
+	movz	x19, #0xf800
+	movk	x19, #0x146b, lsl #16
+	movz	x20, #0xf000
+	movk	x20, #0x9d7f, lsl #16
+	movz	x21, #0x4c31
+	movk	x21, #0x4142, lsl #16		/* 'ALB1' */
+	str	x21, [x19, #0]
+	str	x21, [x20, #0]
 
 	/* restore_sec_cfg(sec_id=18, cb=5): SVC_MP 0xC cmd 2, arginfo 2 */
 	movz	x0, #0x0c02
@@ -60,16 +64,18 @@ _start:
 	mov	x5, #0
 	mov	x6, #0
 	mov	x7, #0
-	mov	w11, #0
+	mov	w22, #0
 1:	smc	#0
 	cmp	x0, #1				/* interrupted: resend fn=1 */
 	b.ne	2f
 	mov	x0, #1
-	add	w11, w11, #1
-	cmp	w11, #20
+	add	w22, w22, #1
+	cmp	w22, #20
 	b.lo	1b
-2:	str	x0, [x9, #8]
-	str	x1, [x9, #16]
+2:	str	x0, [x19, #8]
+	str	x1, [x19, #16]
+	str	x0, [x20, #8]
+	str	x1, [x20, #16]
 
 	/* set_cb_format(18,5,1): SVC_SMMU_PROGRAM 0x15 cmd 1, arginfo 3 */
 	movz	x0, #0x1501
@@ -81,16 +87,18 @@ _start:
 	mov	x5, #0
 	mov	x6, #0
 	mov	x7, #0
-	mov	w11, #0
+	mov	w22, #0
 3:	smc	#0
 	cmp	x0, #1
 	b.ne	4f
 	mov	x0, #1
-	add	w11, w11, #1
-	cmp	w11, #20
+	add	w22, w22, #1
+	cmp	w22, #20
 	b.lo	3b
-4:	str	x0, [x9, #24]
-	str	x1, [x9, #32]
+4:	str	x0, [x19, #24]
+	str	x1, [x19, #32]
+	str	x0, [x20, #24]
+	str	x1, [x20, #32]
 
 	/* restore everything, then run the replaced instruction */
 	ldr	x9, [sp, #0xf8]

@@ -1,55 +1,70 @@
 #!/usr/bin/env bash
-# ABL UEFI-stage probe injection for lilac (RAM only, no UFS writes).
+# ABL UEFI-stage TZ probe for lilac (RAM only, no UFS writes).
+#
+# VERIFIED 2026-11-03: restore_sec_cfg(18,5)=-2, set_cb_format(18,5,1)=-1
+# from the ABL -> TZ locks the GPU secure CB5 before UEFI too.
 #
 # PREREQUISITES / WARNINGS
-#  - Phone in fastboot (blue LED), user present: a bad stub can hang the ABL
-#    and needs a physical power-cycle.
-#  - xperable talks fastboot/USB, never the 9008 COM port.
-#  - Everything here is RAM-only; a reboot drops it.
-#  - Read tools/xperable -h and research/IDA-BOOTLOADER-NOTES.md first.
+#  - fastboot (blue LED), BH905ND69G the ONLY fastboot device: xperable opens
+#    by VID/PID and cannot select a serial. Never run it with a second phone
+#    (e.g. HA2A1PT2) in fastboot.
+#  - Bad stub can hang ABL; recovery is Vol Up + Power ~10s.
+#  - Everything is RAM-only; reboot drops it.
 #
 # What it does
-#  1. exploit LinuxLoader (same -B -U -s/-x -4 -6 sequence used before)
-#  2. list module bases (-m) and derive LinuxLoader's runtime base
-#  3. write abl_stub.bin to the .text cave at RVA 0xE6C28
-#  4. verify the readback
-#  5. patch the fastboot dispatcher entry (0x281FC) to `b cave`
-#  6. trigger with a harmless fastboot getvar; the stub writes its SCM results
-#     to IMEM 0x146bf800 (magic 'ALB1', restore_sec_cfg/set_cb_format status)
+#  1. exploit LinuxLoader (-x -4) and patch VerifiedBoot (-6)
+#  2. write a patched LinuxLoader image (stub at 0xE6C28 + hook at 0x281FC)
+#     with xperable's proven whole-image write path
+#  3. trigger the hook with a harmless getvar
+#  4. read the DDR result copy (no boot needed)
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 XP="D:/Desktop/Git/Patch/Xperia/unlock/xperable.exe"
-FB="D:/Desktop/Git/SchoolBox/Tools/platform-tools_ADB/fastboot.exe"
-STUB="$HERE/abl_stub.bin"
+FB="C:/Android/platform-tools/fastboot.exe"
 SERIAL="BH905ND69G"
-CAVE_RVA=0xE6C28
-HOOK_RVA=0x281FC
-HOOK_BYTES="8b,fa,02,14"   # b 0xE6C28 from 0x281FC
+SRC="D:/Desktop/Git/Patch/Xperia/unlock/LinuxLoader-p114.pe"
+STUB="$HERE/abl_stub.bin"
+WORK="${TMPDIR:-/tmp}/ablprobe.$$"
+mkdir -p "$WORK"
+trap 'rm -rf "$WORK"' EXIT
+
+# The filename MUST contain "LinuxLoader-p114.pe": xperable's -P only applies
+# its -4 patch set when strstr(name, "LinuxLoader-p114.pe") matches.
+PE="$WORK/LinuxLoader-p114.pe.ablstub.pe"
 
 [ -f "$STUB" ] || { echo "build abl_stub.bin first (research/uefi-bridge/build.sh)"; exit 1; }
-"$FB" -s "$SERIAL" getvar version-bootloader >/dev/null 2>&1 || { echo "not in fastboot"; exit 1; }
+[ -f "$SRC" ] || { echo "missing $SRC"; exit 1; }
+"$FB" -s "$SERIAL" getvar product >/dev/null 2>&1 || { echo "BH905ND69G not in fastboot"; exit 1; }
 
-echo "== exploit + patch (RAM)"
+python - "$SRC" "$STUB" "$PE" <<'PY'
+import sys
+src, stubp, out = sys.argv[1], sys.argv[2], sys.argv[3]
+d = bytearray(open(src, "rb").read())
+stub = open(stubp, "rb").read()
+d[0x281FC:0x28200] = bytes.fromhex("8bfa0214")   # b 0xE6C28
+d[0xE6C28:0xE6C28+len(stub)] = stub
+open(out, "wb").write(d)
+print("patched PE:", out, "stub", len(stub), "bytes")
+PY
+
+echo "== exploit"
 "$XP" -B -U -s 0xf49880 -x -4 -6
 
-echo "== module bases"
-"$XP" -m | tee "$HERE/xp_modules.txt"
-BASE=$(sed -n 's/^.*LinuxLoader[^0-9]*0x\([0-9a-fA-F]*\).*$/\1/p' "$HERE/xp_modules.txt" | head -1)
-[ -n "$BASE" ] || { echo "could not parse LinuxLoader base; edit xp_modules.txt manually"; exit 1; }
-BASE=$((16#$BASE))
-echo "LinuxLoader base = $(printf '0x%x' "$BASE")"
+echo "== install stub+hook (whole-image write; must say 'applied LinuxLoader ext patch')"
+OUT=$("$XP" -x -M LinuxLoader -P "$PE" -w 2>&1)
+echo "$OUT" | tail -3
+echo "$OUT" | grep -q "applied LinuxLoader ext patch" || { echo "PATCH NOT APPLIED (filename rule)"; exit 1; }
 
-echo "== write stub at $(printf '0x%x' $((BASE+CAVE_RVA)))"
-"$XP" -a $((BASE+CAVE_RVA)) -I "$STUB" -w
+echo "== trigger dispatcher"
+"$FB" -s "$SERIAL" getvar version-bootloader >/dev/null
 
-echo "== readback verify"
-"$XP" -a $((BASE+CAVE_RVA)) -s "$(stat -c%s "$STUB")" -r -O "$HERE/stub_read.bin"
-cmp "$STUB" "$HERE/stub_read.bin" && echo "stub readback OK"
-
-echo "== patch dispatcher 0x281FC"
-"$XP" -a $((BASE+HOOK_RVA)) -p "0:$HOOK_BYTES" -w
-
-echo "== trigger (harmless getvar); stub runs on the dispatcher entry"
-"$FB" -s "$SERIAL" getvar version-bootloader
-
-echo "done. Reboot the phone; read IMEM 0x146bf800 via the shim build that prints it."
+echo "== read results"
+"$XP" -a 0x9D7FF000 -s 40 -r -O "$WORK/abl_res.bin" >/dev/null
+python - "$WORK/abl_res.bin" <<'PY'
+import struct, sys
+d = open(sys.argv[1], "rb").read()
+q = lambda o: struct.unpack("<Q", d[o:o+8])[0]
+print("magic 0x%08x (want 0x41424c31)" % (q(0) & 0xffffffff))
+print("restore_sec_cfg(18,5)  status=%#x value=%#x" % (q(8), q(16)))
+print("set_cb_format(18,5,1)  status=%#x value=%#x" % (q(24), q(32)))
+PY

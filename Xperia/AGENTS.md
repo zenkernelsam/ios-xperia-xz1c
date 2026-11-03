@@ -7929,3 +7929,56 @@ KERNEL_CONFIG=DEVELOPMENT ARCH_CONFIG=ARM64 MACHINE_CONFIG=SWEET MACOS_VERSION=1
    同时可用 ios-sweet CPU 路先拿主页（需用户同意改 rootfs）。
 4. GPU 任何新尝试：一次一发、PON 0x06、WDT 喂狗、保持 XNU/内核可回 fastboot。
 
+# ================= ABL/UEFI 阶段 TZ 探针结论（2026-11-03 20:15） =================
+
+**结论：ABL/UEFI 阶段也拿不到 GPU secure SMMU 的 TZ 权限，UEFI 桥路线关闭。**
+
+## 实测结果（真机 BH905ND69G，P_114）
+
+探针在 ABL（LinuxLoader，fastboot 分发器 0x281FC 入口）执行，
+stub 链在 code cave 0xE6C28：
+
+```
+DDR 0x9D7FF000 (同份结果也写 IMEM 0x146bf800)
++0x00  0x41424C31 'ALB1'
++0x08  restore_sec_cfg(sec_id=18, cb=5)   x0 = 0xFFFFFFFFFFFFFFFE (-2)  x1 = -4
++0x18  set_cb_format(18,5,1)              x0 = 0xFFFFFFFFFFFFFFFF (-1)  x1 = 0
+```
+
+与 shim(EL1) 阶段一致（EINVAL / -1）→ **TZ 在 ABL 之前就已锁定 secure CB5**，
+ABL/XBL 后期都改不了；继续在 shim/ABL 里试 SCM 没有意义。
+
+## 可复现步骤（已验证）
+
+1. fastboot 蓝灯、仅 BH905ND69G 在线（xperable 不能按序列号选设备！）
+2. `xperable -B -U -s 0xf49880 -x -4 -6`
+3. 生成带 stub+hook 的 PE（文件名**必须包含** `LinuxLoader-p114.pe`，
+   否则 xperable 不附加 -4 补丁，见下）：
+   - 0x281FC ← `8b fa 02 14`（b 0xE6C28）
+   - 0xE6C28 ← `research/uefi-bridge/abl_stub.bin`
+4. `xperable -x -M LinuxLoader -P <patched>.pe -w`
+   - 输出必须含 `applied LinuxLoader ext patch`
+5. 触发：`fastboot -s BH905ND69G getvar version-bootloader`
+6. 读结果：`xperable -a 0x9D7FF000 -s 40 -r -O res.bin`（小传输，无需 boot）
+
+## 新踩的坑（重要）
+
+- **xperable `-P` 补丁判定**：`strstr(argv[0], "LinuxLoader-p114.pe")`，
+  文件名必须含这个原串（如 `LinuxLoader-p114.pe.ablstub.pe`）。名字不对会
+  写回**未打补丁**镜像 → erase 指针机制失效 → restore 失败 → 下载指针仍
+  指向 LinuxLoader 基址 → 下一次 boot 下载把 21MB 写进代码区，**卡在 16MB**。
+- **不要小写 .text cave**：`-a base+0xE6C28 -I stub -w` 会复位 ABL（疑似
+  代码页/对齐）。用整段 `-P ... -w`（946KB，已验证稳定）。
+- **stub SMC 后 x9/x10 会被清**：结果必须写到 X19–X21（SMCCC callee-saved）
+  指向的地址；旧 stub 用 x9 导致写错地址、可能连带破坏 ABL 状态。
+  stub 已改为同时写 IMEM + DDR 0x9D7FF000。
+- 若 ABL 卡在 download（fastboot 只显示 waiting、设备仍在 0DDE）：
+  音量上+电源 ~10s 回蓝灯，RAM 补丁全丢，重跑即可。
+
+## 下一步（按预案）
+
+1. **Android/kgsl 暖接力**：boot stock Android/TWRP，抓 kgsl debugfs、
+   SMMU/CB5/trust/ring 状态，看 vendor 实际怎么用 secure 流。
+2. 自定义 XBL 桥（风险高，需用户同意）。
+3. 并行：ios-sweet CPU 渲染先拿主页（需改 rootfs，先问用户）。
+
