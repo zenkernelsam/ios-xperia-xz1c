@@ -7731,3 +7731,21 @@ Apple logo 实拍。GPU 侧在飞的是 shim/gpu.c 未提交重写。
   2) 评估 Android→XNU 的暖 kexec 接力（借厂商 TZ 已配置好的 CB5）；
   3) 若短期要主页，可做软件 IOAcceleratorES stub 让 SpringBoard 先渲染
      （不满足 GPU 目标，但能验证 UI）。
+
+### ios-sweet 的“无 GPU 主页”参考（本轮新线索）
+- `research/ios-sweet/NOTES.md`：同 SWEET 内核栈，**无 GPU 也把 iOS 16.7
+  SpringBoard 主屏跑起来了**（v14/0069s）：home screen、Settings、Control
+  Center、触摸/按键均工作，CPU 渲染经 CoreAnimation→backboardd→
+  IOCoreSurfaceRoot→AppleCLCD swap。
+- 他们的早期记录：backboardd 同样反复找 IOAcceleratorES→none；但
+  ProgressUI/Setup 的 CPU 路径能出帧。关键配套：
+  - 0046 IOSurface+IOMobileFramebuffer（我们已有 SweetSurface/FB）
+  - 0064 PRIV_WORK_INTERVAL（我们有）
+  - 0068 IOSurface lookup cached（backboardd snapshot 崩溃）
+  - 0070 pid_hibernate（syscall 435，离开前台/导航）
+  - 0071 触摸边缘事件
+  - v14 镜像：跳过 Setup/激活、移除 CommCenter/看门狗 jobs、
+    `display-scale` / `sweetfb_hz=30` / `sweetfb_noconsole=1`
+- 我们当前 backboardd 仍在等 IOAcceleratorES，且四个苹果 boot logo
+  未过渡；下一步应复制 ios-sweet 的“CPU 渲染 + 跳过 Setup/激活 +
+  launchd jobs”组合，先拿到主页（不依赖 GPU）。
