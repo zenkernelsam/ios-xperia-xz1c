@@ -8388,6 +8388,20 @@ SWEET GPU: A540 start enter (gpmu=1)
   再在 map 前读一次 GPUCC/GDSC 状态确认 CX=on。
 - 同时保留 RPM 时钟投票（已 ACK）；总线票格式仍待查（err=1）。
 
+## v564（PMIC S1/S4 轨重开，sha `e52fbcaa`）
+
+- 在 re-power 前补了 PM8005 S1(0x514/0x1446=0x80) 与 S4(0x51d/0x1d46=0x80)：
+  日志出现 `rails re-enabled`，re-power 正常，但 CP test 仍 m0→m0b 后
+  **无 m1** → 映射挂与 PMIC 轨也无关。
+- 至此内核侧已排除：总线票（err=1）、PMIC 轨、GDSC/PLL/RCG re-power、
+  SMMU/信任链（auth 0/0）。auth 后 `ml_io_map(0x05000000)` 依然静默挂。
+- 判断：这是 XNU `ml_io_map` 在 GPU 经过 auth_and_reset 后的行为问题
+  （映射本身触发/等待了 GPU 侧事务），不是寄存器序列能修的。
+- 结论：**内核侧 CP 冷启动到此为止**。后续只剩：
+  a) 从 XNU 跳回 shim 做 CP（shim MMIO 可靠；需设计 MMU/入口切换）；
+  b) Android/kgsl 暖接力（厂商内核拉起 GPU 再交 XNU）；
+  c) 自定义 XBL/pre-TZ 桥。
+
 ## 为什么 Linux 能拉起 GPU、我们不能（结论）
 
 Linux 的 GPU 启动是 **TZ 授权链**，不是寄存器序列：
