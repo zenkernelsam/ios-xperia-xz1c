@@ -8294,6 +8294,18 @@ SWEET GPU: A540 start enter (gpmu=1)
      读取 sweet_ufs 环的程序）；
   2) 或给控制台加同步 flush（等待 USB 发送完成）后再继续 CP。
 
+## v556/v557（2026-11-03 23:40）
+
+- **v556**（`451e3606`）：在 m0/m1/m2/GPMU2 的 print 后各加 `delay(500)`
+  让 USB 调试线程 flush。串口仍只到 `CP m0` → 确认卡点是
+  **`ml_io_map(0x05000000, 0x40000)` 本身**（不是控制台未 flush）。
+- **v557**（`3c7f77ca`，已构建待发）：在 `sweet_gpu_probe` 入口（zap 前）
+  只映射一次 GPU（`gpu_early`，打印 map 值），CP test 改为复用该映射，
+  避免 zap 后第 4 次重复 ml_io_map。验证“重复映射/换上下文后 map 挂”的
+  假设。
+- 现状：发 v557 前 exploit 失败，手机掉 E1F4，需物理
+  **音量上+电源 ~10 秒**回 fastboot 后继续。
+
 ## 为什么 Linux 能拉起 GPU、我们不能（结论）
 
 Linux 的 GPU 启动是 **TZ 授权链**，不是寄存器序列：
