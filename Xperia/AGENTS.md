@@ -8351,6 +8351,17 @@ SWEET GPU: A540 start enter (gpmu=1)
   任何 GPU 访问（包括 map 的副作用）都会挂。下一步：实现 RPM 总线
   投票（resource type/带宽）再看 auth 后映射是否恢复。
 
+## v562（NoC 带宽投票，sha `b09118a2`）
+
+- 无早映射后 **auth_and_reset 恢复 0/0**。
+- 在 auth 后投 RPM 总线（`masb/6`、`slvsb/11`，bw=1GiB/s / 1MiB/s，
+  active+sleep）——四条全部 **`err=1`**（RPM 拒绝），
+  `post-auth bus vote -1`；随后日志停在 `zap OK`（re-power/CP 未出）。
+- 说明总线 KVP 的 type/ID/长度还不对（err=1 是资源/键无效）。
+  下一步查 `msm_bus_fabric_adhoc.c` 的完整编码（KVP 长度、资源类型名、
+  msm8998 的 mas/slv RPM id）再试；或改为在 ABL/更早阶段保留总线票。
+- 当前内核侧仍卡在“auth 后 GPU 不可访问/映射挂”。
+
 ## 为什么 Linux 能拉起 GPU、我们不能（结论）
 
 Linux 的 GPU 启动是 **TZ 授权链**，不是寄存器序列：
