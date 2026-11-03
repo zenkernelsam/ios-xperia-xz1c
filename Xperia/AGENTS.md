@@ -8839,6 +8839,22 @@ is_supported(1)          -> 0/0     (对照 audio 也是 0)
   （sha `346cb727`，cmdline 同 v588，带 dummy 记录）。
 - 真生产者就绪后：把记录里的 pm4/pfp 换成 kgsl 的值，此镜像即可
   直接验证“能否安全接管”；PASS 后再写 kick/用户态。
+
+## 04:40 ZAP 加载参数核对（排除 1MB 误判）
+
+- stock DTB 的 `kgsl-hyp`：compatible `qcom,pil-tz-generic`、
+  `qcom,pas-id=0xd(13)`、`firmware-name="a540_zap"`，**没有 clocks /
+  vmid 属性**；旧交接里“缺 mas_crypto 时钟”对本机不成立。
+- `a540_zap.mdt`：loadable ph2 `paddr=0x5000 filesz=0x1324 memsz=0x1324`。
+- vendor `peripheral-loader.c`：relocatable 镜像走
+  `pil_alloc_region()` 自行 `dma_alloc`，`mem_setup(region_start,
+  region_end-region_start)` 的 size = **max-min = 0x2000**（4K 对齐后），
+  段放在 region_start。与我们 `mem_setup(0x95200000, 0x2000)` + 段放
+  `ZAP_PA` **一致**。
+- 因此 **不要**按 DT 的 `pil_ipa_gpu_region@95200000` 1MB 去改
+  mem_setup size——那是非 relocatable/保留区语义；这条是假线索。
+- 结论：ZAP 的 init_image/mem_setup/auth 参数与厂商一致，卡点仍在
+  TZ 侧（secure CB/CP 启动），不在 ZAP 装载。
 - 真正的接管逻辑（跳过 PAS/RBBM、复用 HW ring）等生产者可用后再写，
   避免未验证代码污染冷启动路径。
 
