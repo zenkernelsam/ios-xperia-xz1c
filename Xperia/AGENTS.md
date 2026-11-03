@@ -8265,6 +8265,20 @@ SWEET GPU: A540 start enter (gpmu=1)
   3) 检查 CP 是否仍在 secure 态：zap OK 后 TRUST 是否变 0（日志里
      zap 后未再打印 TRUST，需补一条）。
 
+## v553/v554 探针（2026-11-03 23:05）
+
+- v553（`726de7b4`）：在 CP test 入口加 m0/m1/m2/GPMU2 探针；串口停在
+  **`CP m0 io_map next`**。m1 的 printf 参数里读了 `0xf400`（TRUST），
+  怀疑 zap 后 GPU MMIO 访问会挂。
+- v554（`7bda16b9`）：去掉 m1 的 MMIO 读，仍停在 **`CP m0`** → 嫌疑
+  落在 `ml_io_map(0x05000000,0x40000)` 或后续（控制台未 flush）。
+- 屏幕信标（`sweet_beacon_code`）可见但受 SweetFramebuffer 4× 平铺干扰，
+  码值不可靠；PON scratch 被 shim 自身写成 `0x5e`（每次启动日志
+  `last step=0x5e`），也不能当 kernel 进度。
+- 下一步：改为在内核里用 **framebuffer 大色块**（不依赖控制台 flush）
+  表示 CP 阶段，或把 CP test 的 `ml_io_map` 换成复用已有映射，确认是否
+  map 本身挂。
+
 ## 为什么 Linux 能拉起 GPU、我们不能（结论）
 
 Linux 的 GPU 启动是 **TZ 授权链**，不是寄存器序列：
