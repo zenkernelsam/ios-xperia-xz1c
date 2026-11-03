@@ -64,7 +64,13 @@ echo "== SMMU/GMU raw regs (root, devmem if present)"
 if [ -n "$ROOT" ]; then
 	{
 		adb -s "$S" shell 'which devmem busybox' 2>&1
-		for r in 0x5044000 0x5044010 0x5046000 0x5048000 0x504c000 0x05000000 0x05000043 0x05000f00 0x05000f40; do
+		# CB5 (0x5048d000+) is TZ-owned and was observed to hang HLOS reads
+		# (v402/v408); do NOT touch it. CB0/SMR/S2CR/SCR0 are safe.
+		for r in 0x5044000 0x5044010 0x5046000 0x5048000 0x504c000 0x05000000 \
+			0x5040000 0x5040008 0x5040048 \
+			0x5040800 0x5040804 0x5040808 0x504080c \
+			0x5040c00 0x5040c04 0x5040c08 0x5040c0c \
+			0x5048058 0x05000043 0x05000f00 0x05000f40; do
 			echo "== $r"
 			adb -s "$S" exec-out sh -c "su -c 'devmem $r 32' 2>&1 || su -c 'busybox devmem $r 32' 2>&1"
 		done
