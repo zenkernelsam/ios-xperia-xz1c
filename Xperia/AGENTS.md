@@ -8170,3 +8170,27 @@ SMR/S2CR 顺序相反 → 很可能是 CP 取指失败的直接原因。
 - 若仍 mi=0：按 sagit 经验检查 CBA2R/CBAR(0x1000) 与 retained 表；
   或把 ring/firmware 放到 TZ 的 TSB 窗口（sagit 也用私有 bootVA）。
 
+# ================= sagit AdrenoStartup::start() 对照（2026-11-03 21:10） =================
+
+`research/ios_sagit/drivers/gpu/QcomGPU/AdrenoStartup.h` 的 CP 启动还有
+我们 shim 缺的门禁：
+
+1. **先 reset()**：要求 `MEControl&Halt==Halt`、`VBIFHalted&15==15`，然后
+   `RBBM_SW_RESET_CMD=1→读→0`、重新 halt、校验 RBRead/RBWrite/ContextSwitch=0
+   且 TrustControl≤1；再 `GPMU_CM3_SYSRESET=1`、清 GPMUReady/Error。
+   **我们按红线一直没做 RBBM reset**（曾写即挂）。
+2. start() 先校验 `RBRead/RBWrite==0`、ME halt、VBIF drain。
+3. 写 ME/PFP/RB 基址、`ContextSwitch=0`、`RBControl=RingControl`（32KB ring，
+   我们 16KB 用 11）、`RBWrite=0`、清中断（OwnedIRQs）。
+4. **逐项 readback 门禁**：ME/PFP/RB 基址、RBControl、RBRead/Write=0、
+   ContextSwitch=0、`CP_ADDR_MODE_CNTL==1`、`CP_PROTECT_CNTL==7`。
+5. `VBIFHalt=0; MEControl=0` 释放，写 ME_INIT（0x48/8 + 我们同款 payload），
+   然后 kick 等 RPTR==9。
+6. GPMU 用 **CP ring 的 AGC 协议**（0x5f/0x3f），不是 host 直写；最后
+   `GPMU_CM3_SYSRESET=0`，等 GPMUReady==0xBABEFACE。
+
+结论：我们 shim 的 ME_INIT/RB 基址内容与它一致；差异在 **RBBM/GPMU reset、
+32KB ring、readback 门禁、CP_ADDR_MODE/PROTECT 校验**。若 v540（vendor
+SMMU）仍 mi=0，下一步 v541 = vendor SMMU + 32KB ring + 上述 readback 门禁；
+shimrst=1（RBBM reset）只在有人值守时再试（红线）。
+
