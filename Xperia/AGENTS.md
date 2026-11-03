@@ -7776,3 +7776,156 @@ Apple logo 实拍。GPU 侧在飞的是 shim/gpu.c 未提交重写。
 - 风险：ABL 内坏 stub 会挂死，需要物理关机重启；纯 RAM，不写 UFS。
   晚上用户在场时执行 inject_abl.sh + 触发一次 fastboot 命令，再 boot
   v531 读屏。
+
+# ================= COMPACT 2 续命手册（2026-11-03 11:50） =================
+
+> compact 后先读本节，再读 §五 的 GPU 真值与 §六 的 GPU-CP-FETCH-RECIPE。
+> 手机：Xperia XZ1 Compact（lilac, MSM8998/A540），序列号 BH905ND69G。
+> 当前在 fastboot（蓝灯），电池健康，USB 已连。
+
+## 0. 目标与状态（勿误标完成）
+用户目标：进到 iOS 主页面，要求 **触控 + GPU + CPU 全开**。
+- CPU 8/8：✅ 实机（SWEET CPU 8/8）。
+- 触控：✅ 实机（S3330/RMI2，手指滑动 HID 坐标正确，v483）。
+- GUI userland：✅ **launchd 复位根因已修**（v520/v522）：
+  `EXEC_EXIT_REASON_WRONG_PLATFORM`（ns9 code 0xe）→ initproc panic 已消除；
+  launchd/SpringBoard/backboardd 可跑满 1 小时，`SWEET FB 194k swaps`。
+  但 SpringBoard 首帧仍在等 `IOAcceleratorES`（无 GPU），屏幕停在
+  四苹果 boot logo（SweetFramebuffer 的 1125x2436→720x1280 呈现还有
+  4 连平铺问题）。
+- GPU：❌ **卡在 TZ 安全边界**（实锤，见下）：
+  - CP fetch 流是 TZ 的 **SID3→CB5**（SMR3=0x80000003、S2CR3=0x30000005）。
+  - 写 SMR3 被 TZ 强制回原值；`restore_sec_cfg(18,5)`=EINVAL、
+    `set_cb_format(18,5)`=-1，**在 shim EL 上下文也一样**。
+  - 自建 CB0 恒等表/SID0 路由完全无效；CP rptr=0（微码已载 uc_me=6A5C1FDD）。
+  - 0x45 BIT16（GPMU 块复位）在 XNU 和 shim 都会挂总线；trust(0xF400)
+    是 protected reg，不能写。
+- 主页另有一条 **不依赖 GPU** 的 CPU 渲染路：ios-sweet 已实证主屏
+  （见 §7）。
+
+## 1. 红线（必须保持）
+- PON route 只用 **0x06**；一次一发；每发后等 fastboot；不自动连发。
+- 不写 UFS、不 flash/erase、不碰 ufsice、不写 PSHOLD；破坏性步骤先问。
+- **只操作 BH905ND69G**；fastboot 里可能出现隔壁 HA2A1PT2，绝不碰。
+- 串口只用 **COM≥10**；**COM3 是 9008，永不打开/写入**。
+- 临时文件只放 `%TEMP%`；Mac 只在 `~/Desktop/ios-xperia-xz1c`。
+- flash/fw/tadump、unlock/xfl-backup-original.img、_backup-temp 不可删。
+
+## 2. 路径 / 工具 / 构建 / 发射
+- 权威日志：`D:\Desktop\Git\Patch\Xperia\AGENTS.md`。
+- 内核源码（Mac）：`ciscohe@192.168.68.54:~/Desktop/ios-xperia-xz1c/dxb/xnu`
+  （git 分支 `lilac-gpu`）。
+- shim：`D:\Desktop\Git\ios-xperia-xz1c\shim`；构建在 **WSL Ubuntu-22.04**：
+  `wsl -d Ubuntu-22.04 -e bash -lc 'cd /mnt/d/Desktop/Git/ios-xperia-xz1c/shim && GZ=1 bash build.sh'`
+  → `out/Image.gz-dtb`。
+- 打包：`D:\Desktop\Git\Patch\Xperia\research\make_vXXX.sh <kernel>`；
+  ADT `D:\Desktop\Git\ios-xperia-xz1c\artifacts\lilac-v2.adt`；
+  容器 `research/shim-4k-v338-el-secvid-boot-gzdtb.img`；
+  固件 `research/firmware-extract/fw-vendor/`。
+- fastboot：`D:\Desktop\Git\SchoolBox\Tools\platform-tools_ADB\fastboot.exe`
+  （永远 `-s BH905ND69G`）。
+- xperable：`D:\Desktop\Git\Patch\Xperia\unlock\xperable.exe`
+  （RAM 读写/PE 重定位/补丁；不碰 9008）。
+- IDA Professional 9.0 已装；LinuxLoader i64 在 unlock。
+- 摄像头：`http://192.168.68.60:4747`（见 §8 协议）。
+- 本地源码镜像：`%TEMP%\sweetsrc`、`%TEMP%\sweetgpu`、`%TEMP%\guisrc`。
+- UEFI 桥骨架：`research/uefi-bridge/{abl_stub.S,build.sh,inject_abl.sh}`。
+- Mac 内核构建（screen 脱离，约 5–8 分钟）：
+```
+cd ~/Desktop/ios-xperia-xz1c/dxb
+rm -f /tmp/build.rc build/xnu.obj/kernel.development.sweet
+screen -dmS b bash -c 'PATH=/usr/local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin \
+KERNEL_CONFIG=DEVELOPMENT ARCH_CONFIG=ARM64 MACHINE_CONFIG=SWEET MACOS_VERSION=13.5 INCREMENTAL=1 \
+./build.sh > /tmp/build.log 2>&1; echo $? > /tmp/build.rc'
+```
+  等 `/tmp/build.rc` 出现（**先删旧 rc**），scp
+  `build/xnu.sym/kernel.development.sweet` 到 `%TEMP%\kernel_vNNN.sweet`，
+  再用 make_vNNN.sh 打包，`fastboot -s BH905ND69G boot <img>` 一发。
+
+## 3. 近期提交（恢复后先 git log 核对）
+- Patch `cd33ed5d` uefi-bridge 骨架/v531；`30b84a49` v524–v529/SID3；
+  `c1b1ddeb` 现场；`bdb7e226` launchd 修复+工具；`7a64e0c5` ios-sweet 参考。
+- shim `452603d` IMEM 读屏；`c312595` TZ SCM 探针；`6655c8c` WDT 喂狗+
+  SID3 真值；`497718c` 删 trust/保留 0x45；`192f96e` GPU handoff 重写。
+- Mac xnu `15be42d05`（launchd 修复等 19 文件）；dxb `26fca19`（-j16/
+  arm64+patches）；顶层 `062723e`（NOTES）。
+
+## 4. 关键实机结论（一次看懂）
+1. **launchd 复位**：`process_signature()` 的 spawn 平台检查在
+   `psa_platform==0` 且无 no-sandbox entitlement 时给 launchd 发
+   `EXEC_EXIT_REASON_WRONG_PLATFORM` SIGKILL；`psignal_internal` 对
+   initproc 死亡 panic → panic linger（TICK55≈4.6min）→ ~9min 复位。
+   修复：SWEET 下短路平台检查（`exec %s`），并保留 CS_SIGNED/taskgated 放行。
+   **不要再把 GUI 复位归因于 WDT/PMIC/sampler/TZ**。
+2. **GPU 取指流**：shim live dump（v526/v529）：
+   ID0=48016403 ID1=2000.. SCR0=00200626；SMR0–2=0，
+   **SMR3=80000003**；S2CR0–2=000200FF（FAULT），
+   **S2CR3=30000005（translate CB5）**；CB0 sctlr/ttbr=0；TRUST=1；TSB=0。
+3. **TZ 边界**：清 SMR3 写被忽略；`scm_restore_sec_cfg(18,5)` 与
+   `set_cb_format(18,5,1)` 在 shim 里仍 EINVAL/-1。CP halt/微码成功但
+   rptr=0。非安全 CB0 路线到此为止。
+4. **45s 屏显必须喂狗**：shim `gpu_delay_ms()` 已每秒 `wdt_pet()`；
+   否则 WDT 到点会伪装成“SMMU 写挂死”。
+5. `0x45 BIT16` 挂总线（XNU+shim 都挂）；`0xF400` trust 写是 protected reg。
+
+## 5. 最新镜像/内核清单
+- v520 `a659362e`（launchd+平台修复内核 6750a035）——GUI 基线。
+- v522 `31a2a99f`（v520 + `sweetar=3600 sweetswipe=300`，1h 长跑）。
+- v526 `38744f6e`、v527 `7712cc9d`、v529 `4ab26a5c`（shim SID3/SMR 取证）。
+- v530 `9614be87`（shim TZ SCM 探针：restore EINVAL / set_cb_format -1）。
+- v531 `09ef2153`（**新 shim**：发现 IMEM `ALB1` 时打印 `ABL ST/F` 并停 8s；
+  普通 GUI 启动）。
+- 保留：v483 `76714743`（触控）、v338 容器、SMP 基线 v450、v462。
+- UEFI 桥 stub：`research/uefi-bridge/abl_stub.bin`（332B，链 0xE6C28）。
+
+## 6. 今晚第一件事：ABL UEFI 注入测试（用户在场再做）
+- 目的：在 ABL（UEFI，XBL 之后）里调 TZ SCM，判断“UEFI 阶段”是否比
+  shim 更早、权限是否够。
+- 前置：手机 fastboot；用户在场（坏 stub 会挂 ABL，需物理关机）。
+- 流程（脚本 `research/uefi-bridge/inject_abl.sh`，未执行过）：
+  1) `xperable -B -U -s 0xf49880 -x -4 -6`；
+  2) `xperable -m` 取 LinuxLoader base；
+  3) 写 stub 到 base+0xE6C28 并读回校验；
+  4) 0x281FC 写 `8b,fa,02,14`（`b 0xE6C28`）；
+  5) `fastboot getvar version-bootloader` 触发分发器（stub 执行）；
+  6) boot **v531** → shim 屏显 `ABL ST r=/rv=`、`ABL F s=/v=`（8s）。
+- 判读：SCM 返回 0 → ABL 权限够，继续做 SMMU/时钟/CP 自检；
+  仍 EINVAL/-1 → ABL 也晚于 TZ 上锁，转自定义 XBL 桥或 Android 暖接力。
+- 回滚：重启即失（纯 RAM，无 UFS 写入）；若挂死长按电源。
+
+## 7. 备选路线
+- **Android/kgsl dump**（GGPU recipe 推荐的最便宜取证）：启动 stock
+  Android/TWRP（adb 可回 bootloader），抓 kgsl debugfs
+  `/sys/kernel/debug/kgsl`（globals/proc/设备目录）、ramoops、尽量用
+  fmem/模块拿 SMMU 寄存器；目标是 TZ 允许 kgsl 的完整 SMMU/CB5/trust/
+  ring GPUVA 状态。TWRP 无 /dev/mem、arm-smmu 无 debugfs，需另想办法。
+- **ios-sweet CPU 主页**：无 GPU 拿到 iOS 16.7 主屏（同 SWEET 栈）。
+  关键：跳过 Setup/激活、移除 CommCenter/看门狗 jobs、display-scale、
+  `sweetfb_hz=30 sweetfb_noconsole=1`；改 rootfs 需写 UFS（先问用户）。
+  我们内核已有 0046/0064/0068/0070/0071 同族代码，差 rootfs 状态。
+
+## 8. 已知坑 / 操作纪律
+- **串口**：`read_com_once.ps1`（单次打开、不 churn、失败保留端口）；
+  `com_supervisor.ps1`（25s 子进程重启）。VERMEER USB 在 bus reset 后
+  永久 fail，禁止频繁开关端口。`replay` 可捞 ring backlog。
+- **摄像头协议**：`override` → sleep 1 → `/cam/1/af` → sleep 2 →
+  `/video?1280x720` MJPEG → SOI/EOI 抽帧 → `rotate(90,expand=True)`。
+  **目标画面出现后再 AF**；糊了就重来；`frame.jpg` 仅兜底；长流
+  ~2min 会断，用短段/多段。
+- **CRLF**：用 Python 写过的 .sh/.S 会变 CRLF，WSL/bash 报
+  `pipefail\r`；用 `sed -i 's/\r$//'` 修。
+- **build.rc 陈旧**：每次构建前 `rm -f /tmp/build.rc`。
+- **heredoc**：本环境会把 `\n` 折成真换行；C 字符串用 `chr(92)+'n'`。
+- **WinUSB**：Problem 28 用 Zadig 重绑（管理员）。
+- **fastboot boot**：有时第一次只暂存，第二发才跳；标准 fastboot 目前正常。
+- **DroidCam 地址**：`192.168.68.60:4747`（不是 .68）。
+- 自动复位：内核 `sweetar`（60–3600s）；shim 亦 arm WDT（bark60/bite65）。
+  PON 0x06 保证复位回 fastboot。
+
+## 9. 恢复后的建议顺序
+1. 读本节 + `git log` + `fastboot devices` 确认 BH905ND69G。
+2. 用户在场时做 §6 的 ABL 注入测试（一发），判读 UEFI 阶段 TZ 权限。
+3. 若 ABL 也不行：优先 Android/kgsl dump（§7），再决定自定义 XBL 或暖接力；
+   同时可用 ios-sweet CPU 路先拿主页（需用户同意改 rootfs）。
+4. GPU 任何新尝试：一次一发、PON 0x06、WDT 喂狗、保持 XNU/内核可回 fastboot。
+
