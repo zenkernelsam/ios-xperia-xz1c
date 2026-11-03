@@ -8410,6 +8410,40 @@ SWEET GPU: A540 start enter (gpmu=1)
 - 内核侧可用假设基本清空（电源轨/GDSC/PLL/RCG/总线/IRQ/早映射均排除）。
   下一步转向路线 a/b：XNU→shim 或 Android 暖接力。
 
+# ================= v567 突破：FB 信号假象排除，CP 段跑通到 GPMU（2026-11-04 01:25） =================
+
+**重要更正**：v555 起在 CP test 的 m0b 与 m1 之间插了 `sweet_fb_signal()`
+（内部 ml_io_map 0x9d400000 + 92 万次 uncached 写）。v555–v566 所有
+“auth 后 ml_io_map 挂”其实都是这个 FB 填充挂掉的假象。
+
+v567（sha `a7420163`）删掉全部 `sweet_fb_signal` 调用后，串口实拍：
+
+```
+zap auth_and_reset 0/0 -> zap OK
+CP test enter -> CP m0 -> CP m0b -> CP m1 reached
+CP m2 have=1 pm4=0xa1e18000 pfp=0xa1e20000
+CP fw head pm4=0x5ff063/0x129c pfp=0x5ff087/0xf00
+GPMU2 enter -> GPMU2 done 0
+CP ring=0xa17d7000 scratch=0xa17db000 pm4=0xa3444000 pfp=0xa344c000
+SMMU ATOS 0xfc020000 -> PAR=0 ATSR=0x1 OK
+MMU resume 0x100
+CP pre-halt ME=0x303 micro=0xdeafbead x4
+CP halt=1 ME=0x303 VBIF=0xf000f trust=0x1 gpmu=0/0 cm3=0x1
+GPMU rbccu=1 sp=1
+step 0x93 rc=0
+GPMU cold cm3=0x1 ready=0 err=0 irqm=0
+（随后内核继续 SMP sample 0，说明 probe 返回）
+```
+
+结论：
+1. **auth 后 GPU 完全可访问**，CP 微码/页表/ATOS/MMU resume/CP halt 全部
+   正常工作；之前的“映射挂”是自伤。
+2. 新卡点：**GPMU cold 启动 ready=0**（cm3 reset 保持、err=0）。
+   下一步对照 shim 的 host AGC（曾到 BABEFACE）把 GPMU 拉起来，
+   然后进入 ME_INIT/ring kick，盯 RPTR。
+3. 当前 v567 源码 = level≥6 映射复用 + PMIC 轨 + auth 延迟 + 总线票
+   （总线票仍 err=1，可稍后清理）。
+
 ## 为什么 Linux 能拉起 GPU、我们不能（结论）
 
 Linux 的 GPU 启动是 **TZ 授权链**，不是寄存器序列：
