@@ -8377,6 +8377,17 @@ SWEET GPU: A540 start enter (gpmu=1)
   c) 查 XNU `ml_io_map` 在 GPU 复位后的挂点（是否 pmap 与设备
      attribute/NoC 有关）。
 
+## 新假设：CX GDSC / 电源域（2026-11-04 00:52）
+
+- GPU 寄存器在 **CX** 域；zap 的 `auth_and_reset` 会复位 GPU。
+  内核 re-power 只写了 `GPUCC 0x1004/0x1094/0x0130/...`（GX/GDSC 子集），
+  可能没有把 **CX GDSC** 拉回，导致 auth 后任何 GPU 访问（含 ml_io_map
+  触发的设备事务）挂死。
+- 下一步：把 shim `shim_gpu_power()` 的完整 GPUCC/PMIC 上电序列
+  （GDSC CX+GX、PLL、RCG、branch）移植进内核的 post-zap re-power，
+  再在 map 前读一次 GPUCC/GDSC 状态确认 CX=on。
+- 同时保留 RPM 时钟投票（已 ACK）；总线票格式仍待查（err=1）。
+
 ## 为什么 Linux 能拉起 GPU、我们不能（结论）
 
 Linux 的 GPU 启动是 **TZ 授权链**，不是寄存器序列：
