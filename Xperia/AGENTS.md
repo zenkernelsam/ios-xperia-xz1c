@@ -8698,3 +8698,27 @@ arginfo 0x82/3/1），因此 **auth 返回 0/0 是真实的，TZ 确实
   下一步必须借外部上下文（kgsl/PIL、pre-TZ）或拿到 Android 侧
   正常启动后的 CP/RB/SMMU 寄存器快照做逐字段对照。
 
+# ================= v584–v585：串口 ASCII 截屏 + 主页状态实测（2026-11-04 03:40） =================
+
+新增能力（SweetFramebuffer.cpp）：`sweetfbshot=<vsync ticks>`
+（60Hz）在 vsync 定时器里把面板内存 `fPixels` 采样成 44×22
+灰度字符画，经 IOLog 走 COM17。v585 起按 bpp=3（720×1280,
+stride 2160, RGB888）逐字节采样，并每 N tick 打一张（最多 10 张），
+同时打印 `SWEET FB SHOT end avg=<亮度>`。**不需要摄像头即可看屏幕。**
+
+- **v584**（sha `63c6d124`，单张 @21600≈360s）：`SHOT 720x1280
+  stride 2160`，画面几乎全黑，中部偏左一个小亮点（Apple logo），
+  底部有少量散点 —— **不是主页图标网格**。
+- **v585**（sha `d9bdc048`，每 3600 tick≈60s 一张，共 7 张）：
+  avg 从 25（60s，控制台/启动画面）降到 7→4→5→7→9，最后一张
+  （≈7min）仍是**正中一个 Apple logo**，无锁屏/主页元素。
+  同一时段 userland 仍在跑（swaps 26000+，CommCenter 有过一次
+  sig11）。结论：**swaps 计数 ≠ 可见 UI**；面板一直停在启动
+  Apple logo，SpringBoard 很可能卡在等 GPU（Metal/IOGPU）。
+- 这修正了之前“SpringBoard 已在 CPU 渲染下出帧=UI 已显示”的
+  推断：帧在提交，但屏幕没有进入锁屏/主页。
+- 复现命令：`research/make_v584.sh`、`make_v585.sh`、
+  `run_v584.sh`、`run_v585.sh`；日志
+  `%TEMP%\com17_v584.log`、`com17_v585.log`。
+- 该截屏工具可继续用于后续 GPU 打通后的主页验收（比 DroidCam 可靠）。
+
