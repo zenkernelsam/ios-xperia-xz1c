@@ -19,3 +19,19 @@
 - b3 绿：scratch==0xc0ffee01（CP 真的写了内存）
 - b4 绿：页表已分配
 示例：`01011`（绿红绿红绿）= consumed+trustoff+scratch —— CP LIVE。
+
+## 2026-10-31 shim-stage images
+| img | purpose |
+|---|---|
+| shim-4k-v361-shimgpu-boot-gzdtb.img | 901670b8f6789ed6 |
+| shim-4k-v362-shimgpu2-boot-gzdtb.img | 39c216f75067d327 |
+| shim-4k-v363-shimgpu3-boot-gzdtb.img | caa3d06370a5aed6 |
+| shim-4k-v369-tzstate-boot-gzdtb.img | 75608b989175dbd7 |
+| shim-4k-v370-pwrstate-boot-gzdtb.img | b785a1431dcd008f |
+| shim-4k-v371-pwrstate2-boot-gzdtb.img | 74c517b330cbe17d |
+| shim-4k-v372-pon-boot-gzdtb.img | cba314bfb4694e6e |
+| shim-4k-v373-rail-boot-gzdtb.img | 8ba381e5cb6993e2 |
+| shim-4k-v374-clean-boot-gzdtb.img | 696ad562226e7960 |
+| shim-4k-v375-shimcp-boot-gzdtb.img | 0bff0dd22d6d51a9 |
+| shim-4k-v376-shimrst-boot-gzdtb.img | d3a4dada93626c68 |
+| shim-4k-v377-shimgpmu-boot-gzdtb.img | f1b965ec2d836947 |

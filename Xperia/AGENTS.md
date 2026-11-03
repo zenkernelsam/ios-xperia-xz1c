@@ -7251,3 +7251,404 @@ KERNEL_CONFIG=DEVELOPMENT ARCH_CONFIG=ARM64 MACHINE_CONFIG=SWEET MACOS_VERSION=1
 1. GPU：按 §5 实现 SID0/CB0，发一版跑 CP NOP。
 2. 主页：按 §4 插桩 reboot + 真冻结，抓 guest 重启源。
 3. 手机当前在 fastboot（蓝灯）。
+
+## >>> 2026-11-01 23:00 【GPU 实机：SID0/CB0 配方就位；RBBM_SW_RESET 仍是死点】<<<
+
+- 内核 `sweet_gpu.c` 已按 sagit bridge 实现非安全 SID0→CB0：
+  `CBAR0=0x1f300`、`CBA2R0=1`、`SCTLR=0x1167`、`TCR=(1<<23)|(2<<12)|(64-in)`、
+  `TCR2=(7<<15)|(1<<4)|ips`、`MAIR0=0x44`、`TTBR0=l1 物理地址`、
+  TLBIALL(0x618)/TLBSYNC(0x7f0/0x7f4) 握手；1GiB 恒等映射 0x80000000+
+  （覆盖 4GiB，in/out 位宽读 ID2 并 clamp 40）；**不碰 CB1/2、SID2、0x68/0x70**。
+  新增 boot arg `sweetgpusid0=1`（默认关，显式开）。
+- 新增 level 15：zap/auth → A540 startup（GPMU on）→ CP MEM_WRITE/NOP；
+  跳过 legacy level≥9 CP 测试；`a540_want_gpmu=1`。
+- v493/v494 实机（v494 = v493 同内核，`sweetar=1800`）日志：
+  - l8 旧路径：`SMR0=0x80000000 S2CR0=0 CBAR0=0x10000 CBA2R0=0x1
+    SCTLR=0x27 TCR=0x80001c`（旧配方，证实 CB0 可写）。
+  - zap：init_image/mem_setup/auth_and_reset 全 0/0；re-power 正常；
+    `A540 start enter (gpmu=1)`；fw/ring 都分到 0xa37bc000..0xa37d4000；
+    `a540 halt=1 ME=0x303 VBIF=0xf000f trust=0x1`；`step 0xb2` 后**日志终止**。
+  - 结论：**post-zap 写 RBBM_SW_RESET_CMD(0x43)=1 仍挂总线**
+    （与 v389 pre-zap 相同），随后 WDT 复位回 fastboot；新 SID0 代码尚未跑到。
+  - 因此 A540 内 RBBM/CM3 reset 增加 `sweetgpu_norb=1` 跳过（zap 的
+    auth_and_reset 已复位过 GPU；此时 ME/VBIF 已 halt+drain）。
+- 串口捕获修正：`read_com_auto.ps1` 在 USB 重枚举时 Read 会挂死、丢日志；
+  新增 `research/read_com_live.ps1`（逐块 AppendAllText 落盘、ReadTimeout、
+  断链重连），v494 用它成功取回 24KB 启动日志。**以后长跑一律用 live 版。**
+- 下一版 v495：`sweetgpu=15 sweetgpusid0=1 sweetgpu_norb=1 sweetar=1800
+  sweetgpustop=1`，目标看到 `SMMU SID0->CB0 pt=... SCTLR=0x1167 sync=1` 与
+  `a540 consumed/scratch=0xc0ffee01`。
+
+## >>> 2026-11-01 23:15 【v495 实机：SID0/CB0 成功；CP 仍不取指；vendor 顺序真相】<<<
+
+- v495（`sweetgpu_norb=1` 跳过 RBBM/CM3 reset）实机（COM 29KB，含完整段）：
+  - `a540 RBBM/CM3 reset skipped (post-zap)` → 活过 b2/b3。
+  - **SID0/CB0 配方成功**：`SMMU id0=0x48016403 id1=0x20008003 id2=0x7511
+    in=40 out=36 CBAR=0x1f300 CBA2R=0x1 SCTLR=0x1167 TCR=0x802018
+    TCR2=0x38011 sync=1 SMR0=0x80000000 S2CR0=0 FSR=0x400`（无 fault）。
+  - `a540 cfg ME=0x303 rctl=0x800020c prot=0x7`；GPMU fw 2947 words 写入，
+    但 `gpmu ready=0 (0/0) cm3=0`；`consumed=0 RPTR=0 WPTR=22/27 scratch=0`；
+    `diag ME_CNTL=0x1 trust=0x1`。→ **SMMU/CB0 不是瓶颈；CP 根本不取指。**
+- Sony vendor 顺序（`adreno_a5xx.c` a5xx_rb_start）：
+  1) RPTR_ADDR/RB_CNTL/RB_BASE；2) microcode_load（INSTR_BASE → resume → zap）；
+  3) `CP_ME_CNTL=0`；4) `a5xx_send_me_init`（**第一次取指发生在 trust=1**）；
+  5) `adreno_set_unsecured_mode`：有 zap_handle 时走
+     **CP 包 `CP_SET_SECURE_MODE(0x66)=0`**（环上命令，CP 执行后才退出安全）；
+     只有 zap_handle 为空才直接写 `SECVID_TRUST_CNTL(0xF400)=0`；
+  6) `a5xx_gpmu_init`（GPMU 也依赖 CP 先跑起来，故 GPMU ready=0 是结果不是原因）。
+- 推论：CP 第一次取指走**安全流 SID3→CB5（TZ 的页表，只映射 zap carveout）**，
+  我们的 ring/ucode 在 HLOS PA，CB5 不映射 → 取指 fault，RPTR=0。CB5 从
+  HLOS 不可写/不可读（v402/v408 挂死）；kgsl 的 secure PT 由 SCM/arm-smmu 建。
+- 新增实验：v496 在 post-zap、CP halt 状态下按 vendor power-up 形态
+  `RBBM_BLOCK_SW_RESET_CMD(0x45)=BIT(16)` → `SECVID_TRUST_CNTL=0`，
+  试图让 CP 第一次取指就走 SID0/CB0（绕过 CB5）。注意这是 vendor 的
+  **无 zap_handle 回退**写法；若复位，说明该 TZ 只允许 CP 自己退出安全态。
+- 串口：`read_com_live.ps1` 仍会在 USB 拔除时卡死；已改为“每发一枪前
+  重启读取器 + 打完 40s 后强制再开一个短读”，并用 DroidCam 屏显兜底
+  （`cam_v496.mjpeg` 已验证能清晰读到 `A540 start FAIL / STOP for WDT`）。
+
+## >>> 2026-11-01 23:50 【GUI 阻塞重大嫌疑：自家 sampler 线程在 sample 2 打死内核】<<<
+
+- v496（trust 路线）实机：屏显停在 `trust seq before trust=0x1 45=0`，
+  没有 `after` 行；~70s 后回 fastboot。→ **post-zap 写
+  `RBBM_BLOCK_SW_RESET_CMD(0x45)=BIT(16)` 或 `SECVID_TRUST_CNTL=0`
+  都会挂/复位**（与 v422 直接写 trust 复位一致）。TZ 不允许 HLOS 清
+  trust；CP 首取指只能走 TZ 的 SID3/CB5 安全流。GPU 本轮到此为止：
+  SID0/CB0 配方已验证正确，卡点回到 TZ 安全边界。
+- GUI 长跑：v497 = 同一内核 + 插桩（reboot/reboot_kernel 打印 PID/comm、
+  boot 时打印 DDR marks），cmdline `sweetar=900 sweetnoreboot=1`，
+  **reset 时间 ≈ 启动后 5.5 分钟（+330s）**；COM 里只有
+  `SMP --- sample 0/1`，没有 sample 2，也没有任何 `userspace reboot`/
+  `reboot_kernel` 打印、没有 panic 字符串。
+- `sweet_sample.c`：90s 后第一次打印 `SMP --- sample 0`，之后每 120s 一次
+  → sample 2 恰好在 +330s。**时间与复位点精确吻合**；且只有
+  SpringBoard/backboardd 存在时才会进入 `sweet_sample_task`（打印 per-thread
+  pc/lr/bt），前两次只是空跑，第三次才开始采样 → 极可能采样器自身导致
+  panic/复位。历史上的“guest 用户态自重启”结论需重审。
+- DDR marks 发现：`sweet_panic_cell` 在 kernel BSS，**下一次 XNU 启动会被
+  清零**，所以“prev”只能看到本次启动刚写的 STEP 155；panic/RBT 跨启动
+  取证必须靠 shim 在 XNU 之前读取，或改写固定 DRAM 地址。本轮 live COM
+  才是有效证据。
+- v498（`sweetsample=-`，其余同 v497）待发：若存活超过 6 分钟，则
+  复位源实锤是 sampler，之后应修 sampler（或默认关闭）再测 SpringBoard
+  与主页。手机当前 v497 第二跑，预计 23:54 左右自动回 fastboot。
+
+### v498/v499 实机（sampler 关掉后仍有第二次复位）
+- v498（`sweetsample=-`）：**活过 sample-2 点（+5.5min）**，00:02 仍在跑；
+  但 ~00:03:35（+8.5min）左右又回 fastboot，无任何 `userspace reboot`/
+  `reboot_kernel` 打印。
+- v499（同内核，`sweetar=3600 sampler off`）：00:03:46 启动，**00:13:25 已回
+  fastboot**（+9.7min 内复位）。
+- 结论：sampler 是 5.5min 复位元凶（两次精确重现），但还存在第二个
+  ~8–10min 的复位源。COM ring 在复位瞬间丢失，且每次 `replay` 会把
+  “VERMEER DEBUG: replay”写进 ring，最后内容总是自引用，无法从下一次
+  replay 看到死前信息。→ 改用 **DroidCam 连续录像**抓死前屏幕（panic
+  banner 会保持 60s）。
+- 触控远程注入：`sweet_touch_rmi4.c` 增加 `sweet_swipe_req` 与
+  `sweet_inject_swipe()`（在扫描线程里执行，不在 IRQ）；`vermeer_usb_debug.c`
+  增加串口命令 **`swipe`**（锁屏上滑）。内核 v500（sha 214de3a7）已带此功能。
+- v500（sha 52b79b3d）cmdline：`sweetar=1200 sweetsample=- sweetnoreboot=1`
+  + 触控；640x480 连续录屏 13 分钟 + 串口。目标：抓到第二个复位源死前画面。
+
+### v500/v501 追加事实
+- v500：+9.7min 内回 fastboot；屏幕在 ~+4.2min 变黑（DroidCam 帧已确认），
+  之后到复位都黑，无 panic 横幅（若背光/控制台被关，横幅也不可见）。
+- v501（HB 心跳 + 串口 `swipe` 命令）：boot 00:32:03；HB 正常；在
+  +4.5min 注入一次合成上滑（HID 层看到 `touch 0 down 360,1152 / up 360,256`）
+  后，控制台/HB 停在 HB10，随后复位。**但无串口 churn、无 swipe 的隔离跑
+  （v501 00:41:39）仍在 ~8-9min 复位** → swipe 不是唯一原因，复位是周期性的。
+- DroidCam 长流不稳定（两次都在 ~2min 自行断流）；分段 55s 也失败，屏显取证
+  此刻不可靠。
+- 持久取证方案：`sweet_panic_cell`（BSS）会被下一次 XNU 清零；framebuffer
+  末页 0x9d7ff000 会被 shim 清屏；**改用 shim 保留的 debug_region DDR 尾页
+  0xffbff000**（`sweet_early.c` 注释保证“nothing else touches”，早标记只用
+  word0/1；我们用 word16+）。新增 `sweet_pm_init/mark/read`：
+  - slot0 = 触控线程心跳 `0x48420000|n`
+  - slot1 = host_reboot `0x48000000|options`（**新发现的静默复位入口，
+    host_reboot→halt_all_cpus，绕过 reboot_kernel**）
+  - slot2/3 = panic 标记/caller
+  - slot4 = reboot_kernel howto；slot5 = ARST（内核 90s/auto-reset 定时器）
+  - 下次启动在 STEP155 打印 `SWEET PM: hb=... host=... panic=...` 后清零。
+- v503（内核 dd19c00d / 镜像 95f95fad）双启动流程：Boot A 跑 ~8min →
+  Boot B 抓 `SWEET PM:` 读数，定位是 host_reboot / panic / 硬挂。
+
+## >>> 2026-11-02 20:10 【GUI 复位继续排除；GPU 改 pre-zap 清 trust】<<<
+
+- 2026-11-01 深夜～02:00 追加实机结论：
+  - v503/v504/v505：`host_reboot`（含 `sweetnohostreboot=1` 抑制）、
+    `PEHaltRestart`（`sweetnohalt=1` 抑制+打印 type/LR）都不是复位源；
+    复位仍发生，且无任何打印。
+  - v506（每 ~25s 串口注入一次上滑、保持活动）：仍 ~7min 复位，排除
+    空闲休眠/活动看门狗。
+  - v507（`sweetrmi4=0` 完全关触控）：20:03:41 boot → 20:10:47 已回
+    fastboot（~7min），**排除“触控轮询打到掉电总线”假设**。
+  - fastboot `battery-voltage: 4303`（4.30V）→ 排除低电/欠压。
+  - 持久标记：`0x9d7ff000`（fb 末页）被 shim 清；`0xffbff000`
+    （debug_region DDR 尾页）跨 `fastboot boot` 也被清/读 0；BSS 被
+    XNU 清零。→ 跨启动取证目前只能靠 shim 侧读取，未做。
+  - 仍未排除：guest 驱动直接打 PMIC/PON、TZ/XPU 安全复位、硬件看门狗。
+- GPU：本轮新实验 **v508**（`sweetgpu=15 sweetgpusid0=1 sweetgpu_norb=1
+  sweetgputrustpre=1`）：把 `RBBM_BLOCK_SW_RESET_CMD(0x45)=BIT(16)` +
+  `SECVID_TRUST_CNTL(0xF400)=0` 按 vendor a5xx_powerup 顺序移到 **zap 之前**
+  （pre-zap，微码 bases 之后），随后 zap → A540 startup。判读：若 pre-zap
+  trust 写不挂，且 zap 后 `diag trust=0`、CP `consumed=1/scratch=0xc0ffee01`，
+  则安全流切换成功；若 pre-zap 写就挂，则 TZ 连 powerup 形态的块复位也不放。
+
+### v508 实机（20:21）——GPU trust 路径正式封闭
+- 日志最后一行：`SWEET GPU: pre-zap trust before trust=0x1 45=0 ME=0x303
+  VBIF=0xf0000`，**没有 `after`**；随后 WDT 回 fastboot。
+- 结论：`RBBM_BLOCK_SW_RESET_CMD(0x45)=BIT(16)` / `SECVID_TRUST_CNTL=0`
+  无论 pre-zap 还是 post-zap，从 HLOS 写都会挂总线。TZ 把 GPU 的 secure
+  门完全锁死；CP 想退出 secure 只能执行环上的 `CP_SET_SECURE_MODE`，而
+  第一次取指又必须走 TZ 的 SID3→CB5 —— 鸡生蛋，HLOS 无解。
+- 后续只有三条路：
+  1) 让 TZ/SCM 帮我们把 ring/ucode 映射进 secure CB5（需要 TZ 调用或
+     bootloader 配合）；
+  2) 先让 stock Android/TWRP 的 kgsl 把 GPU 跑到 non-secure，再 kexec/接力
+     给 XNU（保留 GPU 上电与 trust=0 状态）；
+  3) 问 sagit 作者：他们的 TZ 在交给 XNU 前是否已把 GPU 置 non-secure
+     （EFI 阶段 zap？TZ 白名单？），拿到确切交接方式再复刻。
+
+## >>> 2026-11-03 00:20 【GUI 复位再排除：PMIC-WD / UFS 日志；全局停点 TICK55】<<<
+
+- 已建立“死后取证”链路：内核把控制台日志持久化到 userdata 尾部 4MiB
+  （`SWEET LOG`），`sweetlogdump=1` 可在下一次启动回放上一次最后 12KB。
+  v511 是 dump-only 镜像；实机回放成功。
+- 新增独立心跳线程 `sweettick=N`（不碰 task 状态），与触控线程区分。
+- 实机结论（多组对照）：
+  - 带触控 / 关触控（`sweetrmi4=0`）：TICK 都精确停在 **55**（≈4.6min）。
+  - 关 PMIC PON 看门狗（读 0x54/0x55/0x56/0x57，清 WD_EN；实测 0x56
+    bit7 本来就没置位、sid1 写 -1）：仍复位。
+  - 关 UFS 持久日志（`sweetlog=0`）：仍停在 TICK55 后复位。
+  - 电量 3.95–4.30V、APSS WDT 已关、sampler 已关、串口单次打开：均无效。
+- 因此 ~4.6min 是**全局控制台/内核停点**（不是单线程），~2–5min 后整机复位；
+  guest 在 ~4.2min 接管/黑屏显示，时间高度吻合。
+- 正在测 **v516 `sweetfb=0`**（不发布 AppleCLCD/MDP 显示驱动）：
+  若 TICK 能过 55/不复位 → 显示驱动触碰 MDP/DSI 保护寄存器是触发点。
+- GPU 研究（本地仓库）关键答案：`research/GPU-CP-FETCH-RECIPE-20261029.md`
+  - sagit（同 MSM8998+A540）把 GPU 安全引导放在 **UEFI/桥阶段**，XNU 只接管；
+  - **永不写 trust 寄存器**；CP 在环里 `CP_SET_SECURE_MODE` 自己切；
+    `trust==1` 在 authenticated ZAP 下合法；
+  - 页表用固件保留表（RetainedPageTables），自建表可能被 TZ 拒认；
+  - 桥内跑 Fill/Copy/Barrier CP 自检后才交接；
+  - secure 窗 [0xEC000000,0xFC000000)，global 窗 0xFC000000+8MB；
+    hyp_assign 要给 VMID_CP_PIXEL，SCM 用 x0=1/x6 cookie 延续 ABI。
+  → lilac 的下一步 GPU 方案：把 PAS+ZAP+CP 自检移到 **shim 阶段**
+    （shim/gpu.c 已有 PAS，但缺 SMMU/ring/CP 自检），而不是在内核里冷启动。
+
+## >>> 2026-11-03 01:15 【GUI 复位根因破案：launchd 被 CS_KILLED → initproc panic】<<<
+
+- 给 SError/同步异常/panic 加了无锁持久日志（`sweet_log_append` 直写
+  4MiB ring，由 1s flusher 落 UFS），实机抓到：
+  `PANI unexpected SIGKILL of launchd (CS_KILLED) with reason -- namespa...`
+  且位置正好在 `load_init_program: attempting to load /sbin/launchd` 之后。
+- 完整时间线：launchd exec → `process_signature()` 的 taskgated upcall
+  失败（SWEET 没有 taskgated 守护进程）→ 内核给 initproc 发带
+  CODESIGNING reason 的 SIGKILL → `psignal_internal` 对 initproc 的调试
+  panic 保险触发 → panic linger（60e9 次循环 ≈4.6min，TICK 继续打印到
+  TICK55）→ 平台层再 linger → ~9min 复位。
+  **与 TZ/硬件无关**；之前所有“静默复位”都是这条链路。
+- 修复（v519，内核 bsd/kern/kern_exec.c `process_signature`）：SWEET 下
+  在 `CS_SIGNED` 快速路径之后直接放行（`proc_csflags_set(p, CS_SIGNED)`，
+  taskgated bypass），rootfs 按平台信任（与 sweet_amfi.c 的设计一致）。
+  launchd 及后续 daemon 的 exec 不再被杀，initproc panic 不再出现。
+- 验证计划：v519 用 `ufslogsecs=1 sweettick=5 sweetsample=-` 跑 ≥12min；
+  若不再在 TICK55 停/不再复位，则 launchd 真正跑起来；随后 dump 持久
+  日志看 userland 服务进度，并用 DroidCam 看锁屏/主页。
+
+### v519 实机：taskgated bypass 没够，真正原因是 WRONG_PLATFORM
+- v519（只加 CS_SIGNED/taskgated 快速放行）仍复位；dump 拿到完整 pani：
+  `PANI unexpected SIGKILL of launchd (CS_KILLED) with reason -- namespace 9 code 0xe description none`
+  - namespace 9 = `OS_REASON_EXEC`；code 0xe = **`EXEC_EXIT_REASON_WRONG_PLATFORM`**。
+- 位置：`kern_exec.c: process_signature()` 的 `#if XNU_TARGET_OS_OSX`
+  平台检查：`psa==NULL || psa_platform==0` 且没有
+  `com.apple.private.security.no-sandbox` entitlement（或
+  `unentitled_ios_sim_launch` 启动参数）→ 直接 `EACCES` + SIGKILL。
+  我们的 bypass 在它之后，永远到不了。
+- v520 修复：SWEET 下把整段 spawn 平台检查短路——`if (proc_platform(p)==
+  PLATFORM_IOS) printf("exec %s\n")`，不再创建 WRONG_PLATFORM reason。
+  后面仍保留 taskgated/CS_SIGNED 放行。目标：`exec launchd` 打出来、
+  不再 PANI、活过 10 分钟。
+
+### v520 实机（01:41:42 起飞）——GUI 复位彻底解决，userland 跑起来了
+- 01:51:35（+10min）**未回 fastboot**；COM17 在线；LIVE 日志显示
+  launchd 已 exec 成功并派生 daemon：`fairplayd.H2 / xpcproxy /
+  CommCenter / bluetoothd`，TICK 123 仍在。
+- `backboardd` 正在匹配 `IOAcceleratorES/Legacy`（无 GPU 是预期的），
+  `SWEET AKS` 出现 `SpringBoard` 的 keybag 查询 → **SpringBoard 已启动**。
+- 结论：此前所有“guest 静默自重启”都是 launchd 被
+  `EXEC_EXIT_REASON_WRONG_PLATFORM` SIGKILL → initproc panic → linger
+  （TICK55≈4.6min）→ 平台层再 linger → ~9min 复位。**与 TZ/硬件无关**。
+- 镜像 v520 `shim-4k-v520-platform-boot-gzdtb.img`（sha `a659362e`，
+  内核 6750a035）。`sweetar=1200` 会在 ~02:03 自动回 fastboot；下一步用
+  同内核打一版 `sweetar=3600`，长跑看 SpringBoard 是否渲染锁屏/主页
+  （CPU 渲染；GPU 仍受 TZ 限制）。DroidCam 目前取流失败，屏幕证据暂缺，
+  以持久日志 + COM 为准。
+
+## >>> 2026-11-03 02:30 【里程碑：launchd 修复后 userland 稳定 + SpringBoard 持续出帧】<<<
+
+- v522（内核 sha 77fbefbf，镜像 `shim-4k-v522-swipe-boot-gzdtb.img`
+  sha `31a2a99f`）：v520 内核 + `sweetar=3600 ufslogsecs=10
+  sweetswipe=300`（定时上滑，独立内核线程每 300s 置一次 swipe 请求）。
+- 实机（02:09:25 起飞）：
+  - 02:18（+9min）仍存活；daemon 循环 exec `xpcproxy / fairplayd.H2 /
+    bluetoothd / CommCenter`；SpringBoard 已 exec 并做 AKS 查询；
+    **`SWEET FB: 28000 swaps`**。
+  - 02:28（+19min）仍存活；**`SWEET FB: 63000 swaps`，速率 ~60fps**；
+    SpringBoard 未再 exec（非崩溃循环）；HB 37；自动上滑已执行 3 次。
+  - 说明 launchd → SpringBoard → backboardd 的 UI 管线在 CPU 渲染下持续
+    出帧；之前所有复位确系 `EXEC_EXIT_REASON_WRONG_PLATFORM` panic。
+- 仍缺：屏幕/摄像头视觉确认（DroidCam 主机 ping 通但 HTTP 无响应，App 掉线）。
+  下次可加内核“framebuffer shot over USB”命令或等用户开机确认。
+- 待办：跑满 1h 后 dump 持久日志确认无 panic；GPU 仍按 recipe 的
+  shim 阶段 PAS+ZAP+CP 自检方案推进。
+
+### 1 小时长跑结果（03:10:53 自动回 fastboot）
+- 02:09:25 起飞，`sweetar=3600` 定时复位；全程无 fastboot/无 panic：
+  - 02:28（+19min）`SWEET FB: 63000 swaps`；02:58（+49min）170000；
+    03:08（+59min）**194000+ swaps**（约 60fps 持续）。
+  - SpringBoard 只 exec 一次（非崩溃循环），backboardd/WindowServer
+    持续提交帧；自动上滑 3 次全部执行。
+- 复位后 v511 dump 的 v522 尾部：**没有 PANI**（launchd panic 已消失），
+  只有大量 `SEXC 96000047`（内核 copyin/copyout 的正常用户缺页，
+  PC 固定 0xfffffff00742f4b8）。这些标记当前会淹没持久日志，下版应只在
+  “未处理/致命”类异常时记录（例如 EC 非 0x24/0x25 或 fixup 失败）。
+- 结论：**launchd/平台签名问题已解决，iOS userland + SpringBoard UI
+  管线在 CPU 渲染下可稳定运行 1 小时**。仍缺屏幕视觉确认（DroidCam App
+  掉线，主机 ping 通、HTTP 000），下次可用 framebuffer shot over USB
+  或等用户肉眼确认。
+- 下一步：
+  1) 视觉确认锁屏/主页（建议去掉自动上滑或改为一次，避免打开多任务）；
+  2) GPU 按 `GPU-CP-FETCH-RECIPE` 走 shim 阶段 PAS+ZAP+保留页表+CP 自检；
+  3) 清理 SEXC 日志过滤；持久日志/panic 面包屑保留。
+
+
+
+
+
+
+
+## >>> 2026-11-03 师兄侦察回执：GPU 方向审计 + 上游情报（lilac 专线）<<<
+
+> 📦 **今日整合交接**：`research/HANDOVER-20261103.md`——实机状态、
+> repo 跟随判决表（实证/同签名/参考/勿跟）、师弟下一单按序 6 步。
+
+**今晨真突破已核实**：launchd `EXEC_EXIT_REASON_WRONG_PLATFORM` 修复
+（v520/v522）→ userland 稳定 1h+、SpringBoard ~60fps CPU 渲染、屏上
+Apple logo 实拍。GPU 侧在飞的是 shim/gpu.c 未提交重写。
+
+### 新 shim GPU 设计逐条审计（对照 sony-kernel-4.4 kgsl 源码）
+
+✅ **保持**（vendor-faithful）：
+- power→bases→PAS→resume(0,13) 顺序 = kgsl a5xx_microcode_load
+- `BLOCK_SW_RESET_CMD(0x45) BIT(16)` = GPMU 块软复位——**与炸过两次的
+  `SW_RESET_CMD(0x43)` 是不同寄存器**，kgsl `a5xx_regulator_enable`
+  每次启动都写，安全。
+- 全局窗 0xFC000000→0xA3000000 独立 L3 块 + GB3 恒等（补 >0xC0000000 洞）
+- hyp_assign 厂商 ABI（dst[2]: HLOS perm6 RW + VMID0xA perm4 R）✓
+- ME_INIT 后环内 `0x66 SET_SECURE_MODE(0)` + `0x26 WAIT` = recipe 正统
+- `shim_smmu_dump_live` 逐行冻屏定位法（SMR 只读 0-3，CB5 不碰）✓
+
+❌ **死代码——删掉或降级为"预期无效"标注**：
+- `wr32(0xF400*4, 0)` 清 trust：kgsl 里是
+  `if (!ADRENO_CONTENT_PROTECTION) kgsl_regwrite(TRUST_CNTL, 0)`——
+  **gpulist 实锤 A540 带 ADRENO_CONTENT_PROTECTION**，该写在 lilac
+  stock 上永远不会执行；且 TRUST_CNTL 在 protected-regs 清单
+  (adreno_a5xx.c:347, num_protected_regs=0x20)，secure 态下被 RBBM
+  丢弃。`shimkgsl=1` 跑完 `tr=` 若仍 1 不是写入失败，是设计丢弃。
+  真退出路径 = zap + 环内 0x66（主路径已有）。
+
+⚠️ **验证点**：
+- `shim_smmu_route_sid3`：SMR0/S2CR0 读回已打印；若 SID3 确为 CP 取指流，
+  consumed>0 或出现第一个 SMMU fault 即破题（v255 的"零 fault"恰因
+  fault 去了不可见的 CB5）。
+- micro-MMU：kgsl 的 halt/idle 是**环内 CP_REG_RMW 驱动**（0x6000>>2 =
+  reg 0x1800，需 CP 先跑起来）；直接 MMIO 写 SMMU+0x6000 未必等价。
+- CP_WIN_PA 0xA3000000：确认与 ZAP_PA(0x95200000)/内核/ramdisk 无撞车。
+- hyp_assign 目前只 assign 测试页；ABI 验证后下一步 assign 真 CP 窗
+  （0xA3000000 2MiB）+ 页表页给 VMID 0xA。
+
+### 上游情报（今晨新捞）
+- **Turnip-a5xx 正式判死**：mesa-dev 11/3 Connor Abbott 明言 no plans
+  （a6xx bindless 架构鸿沟）；ir3 a5xx GL 仍活跃（编译器参考可用）。
+- **a540_zap 正名**：sony gpulist `zap_name="a540_zap"` + pm4/pfp=a530 +
+  gpmu=a540_gpmu.fw2（gpmu 3.0）；fw-vendor/ 已有 lilac 本机提取件 ✓
+  （zap 是 OEM 签名——**绝不能用 linux-firmware 的 OnePlus 签名版**）。
+- **sonyxperiadev/kernel**（Sony 官方 OSS）：yoshino mainline DT +
+  aosp/K.P.1.0.r1 下游 kgsl 分支（a540_hwcg_regs 表 + protected 清单）。
+- **msm8998-mainline/linux (gitlab)**：合法 A540 bring-up——zap-shader
+  节点、gpu_mem shared-dma-pool、pm8005_s1 电压 hack（0.988V 高频稳）、
+  gpio-reserved 0-4/81-4。
+- **UniXNU 驱动栈 = A740+ 专属**（unixnu.com/drivers 实锤），a5xx 零复用；
+  nash/cheeseburger MSM8998 UniXNU 兄弟只到 XNU 引导，GPU 无货。
+- sagit 原生 Metal 仍是 lilac GPU 唯一活路——结论不变。
+
+### 全矿扫描结论（详见 research/RECON-LILAC-20261103.md）
+- **ios_sagit = GPU 答案库**：XnuBridge.efi 已完整跑通 PAS/ZAP/SMMU/
+  私有 GPU 时钟/RPM 接续 + 桥内 CP 实提交自检；GPU1.88 真机 22 笔
+  合成作业 + DPU 直扫。我们最可能缺的件 = 私有 GPU 时钟 + RPM 通道。
+- **ios-fajita 同签名故障**："dispatch completes but writes nothing"
+  + "level 3 blocks service mode" = 我们 consumed=0 + trust=1 的
+  SDM845 版本；其 NOTES 是诊断路径参照。
+- **ios-mondrian 时序陷阱**：敲铃后立即读 GPU 寄存器即挂——poll
+  consumed 的读法需核对间隔。
+- **ios-poplar 预防针**：MSM8998 无 LSE，userland 原子指令需内核
+  模拟（poplar 有现成补丁，SpringBoard 大 app 时代必中）。
+- **ios-sailfish/sunfish**：Wi-Fi 原生栈可用、modem 经 PAS 启动——
+  外设阶段教科书，PAS 参数可交叉验证我们的调用格式。
+- 新入库 6 仓（sonyxperiadev-kernel、msm8998-mainline-linux、
+  cheeseburger-dinner、qcom-fw-setup、whatawurst-lilac、
+  sony-yoshino-common）+ 78 仓 fetch 完成。
+
+---
+
+## >>> 2026-11-02 20:30 【暂停：用户更换膨胀电池；下次从这里继续】<<<
+
+- 用户通知：手机电池**膨胀**，立即停止所有实机操作并换电池。
+- 停止时状态：手机在 **fastboot**（未跑系统），BH905ND69G；没有串口/摄像头
+  读取进程；未再发任何 boot/flash。
+- 已就绪、**尚未发射**：v509 `research/shim-4k-v509-fbtrace-boot-gzdtb.img`
+  （sha `fdc71983`；内核 `%TEMP%\kernel_v509.sweet`，sha 30277b98），
+  cmdline 带 `sweetfbtrace=1`；用于验证 guest 第一次 MDP `scanFrom`
+  （VIG0 src/stride + CTL flush）是否就是 ~4min 黑屏后 5–9min 静默复位的
+  触发点。源码改动已保存到 Mac（SweetFramebuffer.cpp）。
+- 换电池后恢复顺序：
+  1) 确认能正常进 fastboot、电池电压正常；
+  2) 先跑 v509（supervisor + camera），看 `SWEET FB: scanFrom pa=...`
+     之后是否立刻复位；
+  3) GPU 方向需外部情报（TZ/SCM 或 Android kgsl 状态接力），不要继续
+     HLOS 清 trust 的盲试。
+
+
+
+
+
+
+
+
+## >>> 2026-11-03 07:55 【视觉确认：launchd 修复后可见 iOS 开机 logo】<<<
+- v522 实机（07:41:30 起飞）DroidCam 抓屏（.60 地址，视频流法）：
+  +1.8min / +6.5min / +11min 均为 **Apple logo 开机画面 + 底部内核
+  console 日志**（logo 呈 4 连平铺，疑与 1125x2436 逻辑面/720x1280
+  面板的呈现缩放有关）。
+- COM 实况：launchd 正常，CommCenter 以 SIGABRT（ns2 sig6）崩溃循环
+  （无 baseband，预期）；ReportCrash 工作；`SWEET FB: 37000 swaps`。
+  SpringBoard 已 exec 但屏幕首帧尚未接管（仍显示 boot logo）。
+- 下一步：继续每 ~5min 抓屏，看 20–30min 是否进入锁屏/hello；
+  若仍停在 logo，排查 SweetFramebuffer 的 1125x2436→720x1280
+  呈现（4 连 logo 是线索），或 boot logo 依赖的 GPU/显示服务。
+
+### 07:55→08:15 视觉/日志补充
+- 07:43–08:14（+2…+33min）DroidCam 共 6 段视频：**始终是四个 Apple
+  logo + 底部内核 console**，进度条白线位置基本不变；用户现场确认“四个苹果”。
+- COM：`Early boot complete. Continuing system boot`、`exec SpringBoard`、
+  `exec nanoregistrylaunchd`；backboardd 反复 `IOAcceleratorES/Legacy -> none`；
+  `SWEET FB: 113000–115000 swaps`（~60fps 仍在出帧）；CommCenter 无基带
+  SIGABRT 循环；SpringBoard AKS 查询正常。
+- 判断：userland 已过 early boot，**SpringBoard UI 首帧未接管**，很可能等
+  GPU/IOAcceleratorES（或软件渲染 stub）；四个苹果横向 4 连是另一个
+  stride/逻辑尺寸呈现问题（720x1280 面板 vs 1125x2436 逻辑面）。
+- 下一步候选：
+  1) 做一个最小 IOAcceleratorES 软件 stub，让 CoreAnimation 继续；
+  2) 按 recipe 做 shim 阶段 GPU（真正解）；
+  3) 修 SweetFramebuffer 的 4 连平铺（stride/窗口）。
