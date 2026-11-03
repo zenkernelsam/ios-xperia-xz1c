@@ -8740,3 +8740,23 @@ is_supported(1)          -> 0/0     (对照 audio 也是 0)
   Android/kgsl 或 pre-TZ 上下文的完整安全链。
 - 恢复：WDT 后自动回 fastboot；手机已确认在 BH905ND69G fastboot。
 
+# ================= v587（04:08）：stock Magisk 镜像启动 Android 成功 =================
+
+- 镜像 `research/boot-magisk-lilac.img`（64MiB，`ANDROID!`）的 DTB 中
+  **含 `kgsl-hyp` 与 `a540_zap`**（TWRP 的 DT 缺这两个资源，正是
+  TWRP kgsl 失败的原因）。
+- `fastboot -s BH905ND69G boot boot-magisk-lilac.img`（只 boot，不写
+  UFS）约 2 分钟后 USB 枚举为 **`VID_0FCE&PID_01F4`（Sony MTP）**，
+  说明 **Android 正常起来了**；不是 E1F4 充电回退。
+- `adb devices` 为空 —— 该 Android 的“USB 调试”未开启（或未授权），
+  所以拿不到 root shell；Magisk 已在 boot 里但无法通过 adb su 使用。
+- 结论：
+  1. 这台机器在 **带完整 DT 资源的 stock 内核**下能正常启动并运行
+     Android（GPU/TZ 路径是通的），进一步印证我们的 HLOS 冷启动失败
+     是 TZ/secure-CB 上下文问题，不是硬件。
+  2. 后续若想做暖接地的寄存器取证，需要用户先打开“USB 调试”并授权
+     本机，再用 Magisk root 抓 kgsl/SMMU 现场。
+- **手机当前停在 Android（MTP），不在 fastboot。** 下次继续刷机前，
+  长按电源键重启，再在开机瞬间按住音量下（或 `adb reboot bootloader`
+  若调试已开）进入 fastboot。
+
