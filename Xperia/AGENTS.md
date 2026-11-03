@@ -8775,6 +8775,24 @@ is_supported(1)          -> 0/0     (对照 audio 也是 0)
   （sha `7945fd98`，cmdline 含 `sweetgpuhandoff=1`，并带一个
   合法 dummy 40B 记录 pm4/pfp=0/flags=7，用于验证 “handoff ok”
   打印与冷启动路径兼容）。
+
+## v589（04:20）：Magisk 开机取证模块（无需 adb）
+
+- 手机当前在 stock Android（MTP），USB 调试未开；为了仍能拿到
+  “GPU 正常工作时”的 kgsl/SMMU 现场，做了 Magisk 模块：
+  `research/sweet-kgsl-dump-v1.zip`（源码在
+  `research/kgsl-dump-magisk/`，含从 Magisk APK 提取的正规
+  `module_installer.sh` update-binary）。
+- 安装：MTP 把 zip 拖到 `Download/` → Magisk App → Modules →
+  Install from storage → 重启 → ~2 分钟后从内部存储
+  `kgsl-dump/log.txt` 取回。
+- 采集：kgsl debugfs `registers/mmu/dev/preempt`、sysfs、dmesg
+  （kgsl/zap/smmu）、以及原始寄存器 devmem（0x43/0xf00/0xf40、
+  CP RB_BASE/RB_CNTL/RPTR_ADDR/RPTR/WPTR/INSTR_BASE、SMMU 0x5046/48k）。
+- 目的：拿到正常 Android 下 TRUST/CP_RB_* 的真实值，作为暖接力
+  消费者（`sweetgpuhandoff=1`）的对照，并解释 HLOS 冷启动
+  RPTR=0 的 TZ 行为。只读采集，不写任何分区。
+- 提交 `c7efb92f`。
 - 真正的接管逻辑（跳过 PAS/RBBM、复用 HW ring）等生产者可用后再写，
   避免未验证代码污染冷启动路径。
 
