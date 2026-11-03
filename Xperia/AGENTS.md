@@ -8045,3 +8045,38 @@ v533（sha `ac8f8732`）已实现 `shim_secure_map()` 探针：
 后续若 TZM=0，就把 ring/ucode 物理页按 1 MiB 段落映射进 secure 窗，
 MEBase/ring 指到 secure VA，再让 CP 取指。
 
+# ================= v533/v534：secure CB 全封；回到非安全 CP 路径 =================
+
+## v533（sha `ac8f8732`）屏幕实拍
+
+```
+TZ0   size=00000000 flag=0 st=0          (PTBL_SIZE 仍为 0)
+TZ1   restore_sec_cfg 18/5  st=FFFFFFFF v=FFFFFFFE
+TZ2   set_cb_format  18/5   st=FFFFFFFE v=FFFFFFFF
+TZM   MAP2_FLAT 0xEC000000<-0x9D400000  st=FFFFFFFF v=0   <-- 也被拒
+TZ1b  restore again         st=FFFFFFFF v=FFFFFFFF
+```
+
+结论：shim / ABL / MAP2_FLAT 三条 secure SMMU SCM 路线全部被 lilac TZ 拒绝；
+ZAP 后 `TRUST=0x10000001` 也不足以换来 CB5。**secure CB5 不再是可用目标。**
+
+## 重要源码对照（a5xx 正常渲染）
+
+- **正常渲染只用 SID0/CB0（gfx3d_user），不需要 secure CB。**
+- `adreno_a5xx.c:a5xx_microcode_load` 只写
+  `CP_PM4_INSTR_BASE/CP_PFP_INSTR_BASE = firmware 的 GPUVA`，**不走 AHB
+  ucode 端口**（0x82f/0x830/0x82a/0x82b 是 a4xx 老路径，写它可能弄坏 a5xx CP）。
+- 顺序：bases → 清 ME_HALT → `a5xx_send_me_init` →（zap 存在时）
+  `adreno_switch_to_unsecure_mode` → `CP_SET_SECURE_MODE(0x66)`。
+- 我们的 shim 已把 pm4/pfp 拷进 cp_win（0xA3000000）并用 CB0 把
+  0xFC000000 映射过去；v534 移除了错误的 AHB 写入，并打印
+  cp_win 里的 `pm4w/pfpw`（期望 0x7A5C5FDD 之类的微码首字）与后续 RPTR。
+- 若 RPTR 仍为 0：下一个怀疑点是 **ZAP auth 并未真正生效**（PIL 需要
+  `qcom,mas-crypto` 时钟 `scm_core_clk/scm_iface_clk/xo/aggre2`，
+  内核在 auth 前投票；shim 没投 → TZ 可能返回 0 但没跑 ZAP）。
+
+## v534（sha `be2e3318`）
+
+- 去掉 AHB ucode 写入；打印 `GPU UC pm4w/pfpw`。
+- 目的：验证 CP 取指是否恢复（RPTR=9、ME 状态）。
+
