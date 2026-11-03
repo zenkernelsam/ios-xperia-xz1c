@@ -8251,6 +8251,20 @@ SWEET GPU: A540 start enter (gpmu=1)
 3. 串口抓取姿势（重要）：`read_com_once.ps1` 会 DTR + 发 `replay`，
    必须用它；裸开 COM 不加 DTR/不发 replay 会 0 字节。
 
+## v552（level 12，GPMU off，sha `6ca394e7`）
+
+- 同一内核，`sweetgpu=12 sweetgpuckl=1`；串口日志同样：
+  RPM 三票全 `err=0` → zap init/mem_setup/auth `0/0` → `zap OK` →
+  `CP test enter` 后**无输出**（WDT 复位）。
+- 结论：A540 start（level 15）与 CP test（level 12）都在 CP 段停住；
+  授权前置已无问题，剩下的就是 CP 取指本身。下一步方向：
+  1) 在 CP test 入口前后加粗粒度打印/看门狗点，定位第一条不返回的
+     寄存器操作；
+  2) 对照 vendor `a5xx_rb_start` 的环/ME 细节（32KB ring、IRQ mask、
+     RPTR shadow、ADDR_MODE 全套已具备）；
+  3) 检查 CP 是否仍在 secure 态：zap OK 后 TRUST 是否变 0（日志里
+     zap 后未再打印 TRUST，需补一条）。
+
 ## 为什么 Linux 能拉起 GPU、我们不能（结论）
 
 Linux 的 GPU 启动是 **TZ 授权链**，不是寄存器序列：
