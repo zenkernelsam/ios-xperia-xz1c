@@ -8167,8 +8167,22 @@ SMR/S2CR 顺序相反 → 很可能是 CP 取指失败的直接原因。
 - 镜像 `shim-4k-v539-tzptbl-boot-gzdtb.img` sha `cd413e214a37f389`。
 - 发法同 v536：exploit → 摄像头长流 → `xperable -I ... boot`；
   CP 结果看整屏色块（绿=mi=1，蓝/红=0）+ `CPRES` 行。
-- 若仍 mi=0：按 sagit 经验检查 CBA2R/CBAR(0x1000) 与 retained 表；
-  或把 ring/firmware 放到 TZ 的 TSB 窗口（sagit 也用私有 bootVA）。
+# ================= v542–v544：vendor SMMU 走通，CP 仍不取指（2026-11-03 21:25） =================
+
+- **v542**（sha `da4c8795`）：发现 v540 卡在 ID3 ——sagit 的 TLBIALL/TLBSYNC 是
+  **CB 相对**（`cb+0x618/0x7f0/0x7f4`），写全局 `sm+0x618` 在 lilac 上会挂总线。
+  改成 CB 相对后 vendor CB0 init 全过（ID1–ID7、identity ok），CPRES 可达但
+  `mi=0 rptr=0`。
+- **v543**（sha `eeaf61df`）：按 DT `gfx3d_secure iommus=<&kgsl_smmu 2>` 把
+  **SID2** 也接 CB0（SMR2/S2CR2），SID0/2/3 全落 CB0；仍 `mi=0 rptr=0`。
+- **v544**（sha `2e65dc14`）：加 `shimrst=1`（sagit 式 RBBM_SW_RESET +
+  GPMU_CM3_SYSRESET，带 halt/VBIF 前置校验）。控制台停在 RT1 后，手机约 1 分钟
+  内自动回 fastboot —— **RBBM reset 仍挂/触发 SoC 复位，红线继续有效**。
+- 已排除：SMMU CB 配置、TLBI 写法、SID0/2/3 路由、32KB ring、CP 门禁、
+  RBBM reset。剩余差异只在 sagit 的 **retained 表私有 bootVA 映射** 与
+  **GPMU 的 CP-ring AGC 路径**（我们 host 直写可到 BABEFACE，但 CP 不跑）。
+- 结论：在 shim 层能安全试的已到尽头。GPU 下一阶段只能走：
+  (a) XNU 内核侧 retained 表/PIL；或 (b) 先做 CPU 渲染主页（需 UFS 授权）。
 
 # ================= sagit AdrenoStartup::start() 对照（2026-11-03 21:10） =================
 
