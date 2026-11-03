@@ -8211,7 +8211,45 @@ SMR/S2CR 顺序相反 → 很可能是 CP 取指失败的直接原因。
   2. 自定义 XBL/pre-TZ 桥（风险最高）。
 - 所有镜像、脚本、结论已提交，随时可从 fastboot 复现上述每一步。
 
-# ================= 下一阶段：Android→XNU 暖接力（2026-11-03 22:05） =================
+# ================= v551：RPM 时钟投票打通 ZAP/授权链（2026-11-03 22:40） =================
+
+## 实现（已在内核源码，Mac 构建通过）
+
+- `bsd/dev/sweet_rpm.c` 新增通用 `sweet_rpm_request(type,id,key,value,set)`
+  与 `sweet_rpm_vote_gpu_clocks()`：
+  - XO：`0x306b6c63/0` ENABLE=1
+  - CE1：`0x6563/0` RATE=85710000
+  - AGGR2：`0x72676761/2` RATE=300000000
+- `bsd/dev/sweet_gpu.c::sweet_zap_load()` 开头按 `sweetgpuckl=1` 投票。
+- 内核 `kernel.development.sweet` 22:28 构建，符号
+  `_sweet_rpm_request/_sweet_rpm_vote_gpu_clocks` 已确认在镜像里。
+- 打包 v551（sha `efc53670`）：`shimponly=1 sweetgpu=15 sweetgpuckl=1`。
+
+## 串口实测（COM17，read_com_once.ps1 + DTR + replay）
+
+```
+SWEET RPM: link up, remote cid 2
+SWEET RPM: clk 0x306b6c63/0 key=0x62616e45 val=1        -> reply 0x52503031 err=0
+SWEET RPM: clk 0x6563/0   key=0x7a484b val=85710000     -> reply 0x52503032 err=0
+SWEET RPM: clk 0x72676761/2 key=0x7a484b val=300000000  -> reply 0x52503033 err=0
+SWEET RPM: gpu clocks xo=0 ce=0 aggr2=0
+SWEET GPU: zap init_image -> 0/0
+SWEET GPU: zap mem_setup 0x95200000+0x2000 -> 0/0
+SWEET GPU: zap auth_and_reset -> 0/0
+SWEET GPU: zap OK
+SWEET GPU: re-power GDSC=0xa0222000 PLL=0xd0000005 RCG=0x101
+SWEET GPU: A540 start enter (gpmu=1)
+（此后无输出 -> A540 启动段挂住，WDT 复位）
+```
+
+结论：
+1. **授权链（RPM 时钟 + PAS/ZAP）已完全打通**——这是“Linux 能、我们不能”
+   的关键缺口，现已在 XNU 内核侧复现。
+2. 新卡点：内核 `A540 start`（GPMU=1 路径）挂住。下一步用
+   `sweetgpu=12`（GPMU off）或 `sweetgpunozap=1` 对照，定位是 GPMU
+   还是 CP 段挂。
+3. 串口抓取姿势（重要）：`read_com_once.ps1` 会 DTR + 发 `replay`，
+   必须用它；裸开 COM 不加 DTR/不发 replay 会 0 字节。
 
 ## 为什么 Linux 能拉起 GPU、我们不能（结论）
 
