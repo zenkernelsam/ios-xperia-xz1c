@@ -8606,3 +8606,28 @@ v568 修改（已编译，2026-11-04 01:30）：
      `com17_v577_trustw_hang.log`（TRUST 写挂）。
 - 手机已回到 fastboot（BH905ND69G）。
 
+# ================= v579 与 TZ 归属结论（2026-11-04 02:37） =================
+
+- **v579**（sha `365ac81c`）：`sweetgputsb=1`（pre-zap TSB 写
+  `0xec000000/0x10000000 cntl=0`）+ `sweetgpmupre=1` +
+  `sweetgpurorder=1` + `sweetgpu_norb=1 sweetgpusid0=1`。
+  串口仍 `CP split A rptr=0 mi=0`、GFSR=0、SMMU 无任何 CP 事务。
+  即 **CP 完全不发 SMMU 访问**，TSB/RB/trust 寄存器层都已不是变量。
+- 多条证据汇合，判断 **TZ 仍把 GPU 视为安全世界所有**：
+  1. `RBBM_SW_RESET_CMD(0x43)` 写即挂总线（TZ XPU 拦截）；
+  2. `SECVID_TRUST_CNTL(0xf400)` 写即挂总线；
+  3. SID2/SID3 的 S2CR 写被忽略、SMR1 被忽略（安全流锁定）；
+  4. ZAP auth 虽返回 0/0，但 trust 始终 1，CP 不取指。
+  与我们 shim/ABL/KGSL 探测的结论一致：TZ 未真正释放 GPU。
+- 因此纯 HLOS 寄存器路线到顶。可行的后续只有：
+  A. **Android/kgsl 暖接力**（kgsl 完成 PIL/ZAP 后把 GPU 交给 XNU）；
+  B. **pre-TZ/自定义 XBL 桥**在 TZ 加载前接管 GPU；
+  C. 找到能让 TZ 真正执行 ZAP 的 PAS 上下文（PIL 的完整
+     mem_setup/auth 参数，而非当前手写 SCM 序列）。
+- 已知小 bug（下次顺手修）：`sweet_gpmu_host_boot()` 内层虽然
+  轮询到 BABEFACE，但函数最终 `return 0`，导致
+  `pre-zap GPMU ready=0 0xbabeface` 的返回值误导；GPMU 实际已启动。
+- 今晚产出：v568–v579 镜像/脚本均已入库；关键日志在
+  `%TEMP%\com17_v568_babeface.log`、`com17_v569_cp_ring.log`、
+  `com17_v577_trustw_hang.log`。手机留在 fastboot。
+
