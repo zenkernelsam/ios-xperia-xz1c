@@ -8975,3 +8975,22 @@ is_supported(1)          -> 0/0     (对照 audio 也是 0)
   `research/hackios-xnu-kernel/drivers/gpu/hakios.gpu.cpp`（完整
   msm DRM 风格 ABI）与 sailfish 0150 补丁；见
   `research/GPU-GLES-PORT-PLAN.md`。
+
+## 17:29 阶段 2 完成 + 阶段 3 基础（编译通过，v597）
+
+- 内核 `SweetGPU` 用户客户端现已支持：
+  - sel 10 BO new：`IOBufferMemoryDescriptor`，检查物理连续、恒等 GPU VA
+    （`sweet_gpu_bo_va` 检查 0x80000000..0xC0000000），返回 handle/VA/用户映射；
+  - sel 11 BO free：等最后一次 submit 的 fence 后再释放；
+  - sel 12 导入 IOSurface：取 surface 物理页/恒等 VA，submit 前 flush；
+  - sel 13 submit：IB → `CP_INDIRECT_BUFFER_PFE`，尾部 `CP_MEM_WRITE(seq)`
+    写 scratch+0x20，kick WPTR，轮询 fence；支持 ring 回绕（NOP 填充）；
+  - sel 14 wait、sel 15 info。
+- 新增 `sweetgpusvc=1`：CP 测试成功后保留 CP LIVE，并**跳过会 halt CP 的
+  a540 阶段**；服务使用 cp_ring/cp_scratch（16KB ring）。
+- 阶段 3 已完成导入部分；**GPU present/合成仍待用户态 GLES 打通后接入**。
+- 编译 0 error（Mac `1a1614f84`）。镜像
+  `research/shim-4k-v597-sweetgpu-bo-boot-gzdtb.img`（sha `60ab6df8`，
+  cmdline 含 `sweetgpusvc=1`）。
+- 下一步：用户态 sweetgl（Mesa freedreno）构建与注入；手机回 fastboot 后
+  按 v595 → v596 → v597 验证。
