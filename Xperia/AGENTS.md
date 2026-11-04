@@ -8994,3 +8994,124 @@ is_supported(1)          -> 0/0     (对照 audio 也是 0)
   cmdline 含 `sweetgpusvc=1`）。
 - 下一步：用户态 sweetgl（Mesa freedreno）构建与注入；手机回 fastboot 后
   按 v595 → v596 → v597 验证。
+
+# ================= ★ 压缩前复活档案（2026-11-04 21:10） =================
+
+## 一、已验证的里程碑（实机串口）
+
+1. **v593/v594（决定性突破）**：使能 SMMU 的 GCC 三路时钟后，
+   ATOS 全部 `PAR=0x40000000... ATSR=0 OK`；
+   `CP split A rptr=9(want 9) mi=1`；
+   `CP consumed=1 trustoff=1 RPTR=... scratch=0xc0ffee02 fence=0x1 CP LIVE`，
+   `trust=0`、`ME=0`。根因：`gcc_bimc_gfx_clk / gcc_gpu_cfg_ahb_clk /
+   gcc_gpu_bimc_gfx_clk` 从未使能；impl-defs 单独不够（v592 失败）。
+2. **v595**：`CP DMA copy ok=64/64`（CP 双向内存通路）。
+3. **v596**：`SWEET GPU: SweetGPU registered (stage 1)`。
+4. **v597**：`SWEET GPU: service on wptr=478 ring=0xa17d7000 fence=...`，
+   CP 保持 LIVE（`sweetgpusvc=1` 跳过会 halt CP 的 a540 阶段）。
+5. **v598**：用户客户端 sel 13 改为 sweetgl 的 16 字节 IB
+   `{va_lo, va_hi, dwords, pad}`，新增 sel 16（fence 查询）。
+6. **v599**：submit 成功后对列出的 BO 再做一次 cache flush；
+   cmdline 加 `cs_enforcement_disable=1 launchd_unsecure_cache=1`。
+7. **root 重建并已刷入**：`/usr/lib/sweetgl.dylib`（Mesa freedreno GLES +
+   sweet_drm + EAGL shim，14.6MB）、`/usr/lib/libglapi.0.dylib`；
+   `com.apple.backboardd.plist` 加 `EnvironmentVariables ->
+   DYLD_INSERT_LIBRARIES=/usr/lib/sweetgl.dylib`。
+8. **v600**：cmdline 再加 `amfi_get_out_of_my_way=1`；已发射一次，
+   **日志尚未判读**（用户中断）。
+
+## 二、当前卡点（下一步从这里接）
+
+- backboardd 已 `exec backboardd`，但日志里**没有 sweetgl/BO/提交**输出
+  → 注入大概率被 dyld 对平台二进制的限制忽略。
+- 下一步顺序：
+  1. 读 `%TEMP%\com17_v600.log`（若被清理则重跑 v600），grep
+     `sweetgl|dyld|backboardd|BO|submit`；
+  2. 若仍未加载：**包一层 backboardd**——把 `/usr/libexec/backboardd`
+     复制为 `/usr/libexec/backboardd.sweet`，`codesign -f -s -`，
+     launchd plist 的 Program 指向副本（保留 DYLD 环境），重做 root 镜像；
+  3. 若仍失败：移植 sailfish 的 `sweetenv`（patch 0163）到内核 exec 路径，
+     或补 SweetAMFI 的平台策略（当前 `platform binary policy registered (0)`，
+     selector 9 unsupported）。
+
+## 三、代码与提交
+
+- Mac xnu（`~/Desktop/ios-xperia-xz1c/dxb/xnu`）：
+  - `3cce822a4` v599：16B IB、sel16、post-submit flush；
+  - `1a1614f84` stage 2：BO 恒等 VA、IOSurface import、submit/fence、sel 10-15；
+  - `4c8ebffd1` GCC SMMU 时钟；`959a0f322` attach-impl-defs。
+- 内核文件：`bsd/dev/sweet_gpu.{c,h}`、`iokit/Kernel/arm/SweetGPU.cpp`、
+  `iokit/conf/files.arm64`、`iokit/KernelConfigTables.cpp`。
+- 服务设计：BO 恒等 GPU VA（PA 在 0x80000000..0xC0000000）；
+  sel 10 new / 11 free / 12 import IOSurface / 13 submit / 14 wait /
+  15 info / 16 completed；ring 复用 `cp_ring`（16KB，wptr=478 起），
+  回绕用 NOP 填充；fence 用 `CP_MEM_WRITE(seq)` 写 `scratch+0x20`。
+- 用户态源码已备份到 D 盘：
+  `D:\Desktop\Git\Patch\Xperia\research\sweetgl-lilac\`
+  （build.sh、sweetgl.c、sweet_drm.c、eagl.c、layerdump.c、compat.c、
+  gen-dispatch.py、ios-dispatch.txt、include/）。
+
+## 四、镜像与 root（都在 D 盘）
+
+- 待测/已验证镜像（`D:\Desktop\Git\Patch\Xperia\research\`）：
+  v595 `be8f84c7`、v596 `48d75c71`、v597 `60ab6df8`、
+  v598 `fa245858`、v599 `b165a974`、v600 `8a9f6005`。
+- **已刷入的 root**：
+  `D:\Desktop\Git\ios-xperia-xz1c\research\ipsw-x\ios16-root-lilac-gl.simg`
+  （12.16GB sparse，4,194,304 blocks）。
+- 原始/备份（勿删）：同目录 `ios16-root-lilac.img`（16GB raw）、
+  `ios16-root-lilac.simg`；`Patch\Xperia\_backup-temp\iosroot-fixed.raw`、
+  `iosroot_hfs.raw`、`userdata-dump.raw`。
+- 注意：`Patch\Xperia\research\ipsw-x` 已被清理；root 相关输入都在
+  `ios-xperia-xz1c\research\ipsw-x`。
+
+## 五、Mac 构建环境（复活用）
+
+- Mesa：`~/Desktop/ios-xperia-xz1c/research/mesa`（24.3.4）+
+  `mesa-ios`（已配置，23 个静态库已生成）。
+  - 环境：`PATH=~/Desktop/ios-xperia-xz1c/research/tools/bison/bin:
+    ~/Library/Python/3.9/bin:/usr/bin:/bin`
+    `BISON_PKGDATADIR=~/Desktop/ios-xperia-xz1c/research/tools/bison/share/bison`
+  - 已打的 Mesa 兼容补丁：freedreno_bo.c 的 Apple os_mmap→sweet_drm_bo_map、
+    freedreno/meson.build 在 darwin 构建 drm、build_id.c/h 的 Apple stub、
+    freedreno_screen.c 无 sysinfo、libxml2 跳过 xmllint、
+    libvdrm 条件链接、sweetgl include 里的 syncobj 声明与 sweet_drm stub。
+- sweetgl：`~/Desktop/ios-xperia-xz1c/research/sweetgl-lilac`，
+  `sh build.sh` 产出 `out/sweetgl.dylib` 与 `out/libglapi.0.dylib`
+  （链接用 `-undefined dynamic_lookup -not_for_dyld_shared_cache`）。
+- 内核构建：`dxb/build.sh`，env 带 `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`、
+  `MACOS_VERSION=13.5 KERNEL_CONFIG=DEVELOPMENT ARCH_CONFIG=ARM64
+  MACHINE_CONFIG=SWEET INCREMENTAL=1 KDKROOT=~/KDKs/KDK_13.5_22G74.kdk`；
+  改完删 `build/xnu.obj/kernel.development.sweet` 强制重编。
+
+## 六、root 重建/刷写流程（已验证）
+
+1. Mac 上：`hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage
+   <raw>` → `diskutil mount /dev/diskN`（无需 sudo，挂到 `/Volumes/iOSRoot`）。
+2. 拷贝 dylib 到 `/usr/lib`，改 backboardd plist（plutil -insert
+   EnvironmentVariables -json ...），`hdiutil detach`。
+3. `python3 ios-sailfish/tools/img2simg.py raw out.simg`。
+4. scp 回 Windows（约 12.16GB），
+   `fastboot -s BH905ND69G flash userdata out.simg`（约 338s/24 chunks）。
+5. 大写入后 fastboot 偶发“serial 乱码/写端点超时”：**拔插 USB** 即恢复；
+   不要在此时反复 reboot-bootloader（曾掉 E1F4）。
+
+## 七、串口与红线
+
+- 串口：`research/read_com_once.ps1` 已改为**只认 USB
+  VID_1209&PID_0001**（注册表 PortName），默认 COM17；单次打开+DTR+replay。
+- 红线：只碰 BH905ND69G；COM3/9008 永不打开；PON 只用 0x06、一次一发；
+  UFS 只在“重建 iOS root”时写（用户已批准）；不写 PSHOLD/不格式化 SD；
+  不删 `flash/fw/`、`unlock/xfl-backup-original.img`、`_backup-temp`。
+- macOS 不乱拉屎：rootwork（16GB raw+12GB simg）在确认 root 可用后要删除；
+  bison/mesa/mesa-ios 都在 `~/Desktop/ios-xperia-xz1c/research` 项目内；
+  pip 的 meson/ninja/mako/pyyaml 在用户目录，必要时可卸载。
+
+## 八、恢复后的第一串动作
+
+1. `cd /d/Desktop/Git/Patch/Xperia/research && fastboot devices`
+   （无设备→拔插 USB；仍是 fastboot 就继续）。
+2. 读/重跑 v600，确认 sweetgl 是否被 backboardd 加载；
+3. 未加载→按“包一层 backboardd / sweetenv”方案改 root，重刷；
+4. 加载后看 `sweetgl:` 日志：BO new/submit 是否成功、GLES 是否出帧，
+   再让 SpringBoard 用 GLES 渲染锁屏/主页（SweetFramebuffer 负责呈现）。
