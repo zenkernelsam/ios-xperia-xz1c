@@ -8959,3 +8959,19 @@ is_supported(1)          -> 0/0     (对照 audio 也是 0)
   本次失败只影响 DMA 自检这一步。
 - 用户回来后：长按电源 ~10-15s 退出充电界面 → 进 fastboot 后
   先跑 v595（DMA 自检），再继续 GPU 数据通路/Metal。
+
+## 15:07 阶段 1：SweetGPU 服务进内核（编译通过）+ v596 镜像
+
+- 新增 `bsd/dev/sweet_gpu.h`（a540 UAPI）、`iokit/Kernel/arm/SweetGPU.cpp`
+  （IOService/UserClient：sel 14 wait、sel 15 info），并在
+  `iokit/conf/files.arm64`、`iokit/KernelConfigTables.cpp` 注册。
+- `sweet_gpu.c` 加 API 桩；`sweet_gpu_ready()` 反映 CP LIVE（g_cp_result bit0）。
+- 已编译通过（Mac，0 error）。镜像
+  `research/shim-4k-v596-sweetgpu-boot-gzdtb.img`（sha `48d75c71`，
+  cmdline 同 v595，含 sweetgpudma=1）。
+- 今晚顺序：先 v595（CP 双向 DMA），再 v596（看串口
+  `SWEET GPU: SweetGPU registered (stage 1)`，同时再跑一次 DMA）。
+- 阶段 2（VM/BO/submit sel 10–13）参考：
+  `research/hackios-xnu-kernel/drivers/gpu/hakios.gpu.cpp`（完整
+  msm DRM 风格 ABI）与 sailfish 0150 补丁；见
+  `research/GPU-GLES-PORT-PLAN.md`。
