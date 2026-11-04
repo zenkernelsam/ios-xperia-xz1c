@@ -77,3 +77,27 @@ SpringBoard/backboardd
 4. BO 往返：内核自检写/GPU 读，回读一致。
 5. sweetgl selftest：清屏 + 三角形上屏。
 6. CoreAnimation：锁屏 → 主页。
+
+## 参考代码（2026-11-04 补充）
+
+- `research/ios-sailfish`：a5xx 的 a530 bring-up + GLES 路线（补丁形式，
+  已在 Mac 上尝试套到 xnu-8796.101.5；90/187 失败，因为它是 blacktop
+  定制基线，不能直接还原最终源码）。
+- `research/hackios-xnu-kernel`（Mac 上已克隆，MIT/APSL）：
+  `drivers/gpu/hakios.adreno.c`（167KB 完整 KMD）+
+  `drivers/gpu/hakios.gpu.cpp`（43KB IOKit 服务/用户客户端），
+  实现了 **msm DRM 风格的 buffer/submitqueue/msm_gem_submit ABI**，
+  可直接作为阶段 2 的服务与提交层参考；a6xx 硬件细节不适用，
+  但 VM/BO/fence/用户客户端结构可复用。
+- 策略：**阶段 2 用 sailfish 的 SweetGPU selector 模型（10–15）** +
+  hackios 的 BO/submit 结构做交叉参考；a5xx 寄存器/ZAP/CP 已由我们
+  自己打通（v593/v594）。用户态仍用 sailfish 的 `tools/sweetgl`
+  （它已按 selector 模型写好 `sweet_drm`）。
+
+## 阶段 2 拆解（下一步实施）
+
+1. `sweet_gpu.c`：GPU VA 空间（L1/L2/L3、4K 页、guard、first-fit）；
+2. `sweet_gpu.c`：`sweet_gpu_bo_new/janitor/import_surface` +
+   `sweet_gpu_submit`（IB 包、seqno、fence 页、wait）；
+3. `SweetGPU.cpp`：selector 10/11/12/13 接到上述函数；
+4. 编译 + 用户态 `sweet_drm` selftest（连服务、拿 info、建 BO）。
