@@ -59,3 +59,61 @@
 - AdrenoMetal 的 NativeAdreno KMD 是 A740 专用；我们只能抄它的
   ABI/前端，不能直接搬驱动。
 - Turnip a5xx 移植是一项独立大工程，不应与“先让主页出画面”绑定。
+
+---
+
+# 修正 v2（2026-11-04 06:30）：方向改抄 ios-sailfish
+
+## 先纠正上一版
+
+- **hakios-metal 不是渲染器**：它自己的 README 写明 “Not yet: shaders … only after
+  that can CoreAnimation draw through Metal instead of through OpenGL ES”。
+  目前只有 blit/fill 命令模型，**无法渲染 iOS UI**。群友说得对。
+  它只能当 PM4/提交/fence 的参考。
+- **Turnip 不支持 a5xx**：Mesa `src/freedreno/vulkan/tu_device.cc` 中
+  `A5XX` 出现 **0 次**（只有 A6XX/A7XX/A8XX）。因此 AdrenoMetal +
+  Turnip 在 A540 上不能直接复用；要走 Vulkan 必须先移植 Turnip a5xx（大工程）。
+- 同 SoC 的 UniXNU-cheeseburger / nash（MSM8998）**尚无 GPU**；
+  生态里没有现成的 a5xx Vulkan 方案。
+
+## 新的主参考：joranv1/ios-sailfish（Pixel 1，Adreno 530，a5xx）
+
+本地已克隆 `research/ios-sailfish`。它的实机状态（2026-10-22）：
+
+- `fastboot boot` 20 秒到**锁屏**，锁屏/主页/App Library/控制中心/设置/全部
+  系统 App 可用；触控、亮度、显示睡眠、Wi-Fi 都通了。
+- **GPU：CoreAnimation 自带的 OpenGL ES 渲染器，跑在 Mesa freedreno 上，
+  通过自研 XNU 内核 GPU 驱动**（Adreno 530 @600MHz，power/clock/SMMU/CP
+  微码/zap via TrustZone/BO+提交）。
+- **明确 No Metal**：CA 回退到 GLES；需要 Metal 的 App 不工作。
+  ——但“主页可达”的目标用 GLES 就够了。
+- 用户态同为 iOS 16.7.16（iPhone 8 userland），和 lilac 的 iOS 16.7 同代。
+- 关键件：
+  - `xnu/patches/0119–0151`：GPU power/CP/SMMU/zap/compute/blit/
+    BO submit/user client；
+  - `0155–0165`：SMMU fault 非致命、IOSurface 行/地址/只读、GPU present@600MHz、
+    IO map 64MB、IOAcceleratorES 静默；
+  - `tools/sweetgl/`：Mesa freedreno + `sweet_drm`（libdrm/msm 模拟，
+    接内核 BO/submit）+ `eagl.c`（EAGL shim）+ 注入用 `sweetgl.dylib`；
+  - boot args：`sweetgpu=8 sweetgpuclk=600 … sweetenv=backboardd:
+    DYLD_INSERT_LIBRARIES=/usr/lib/sweetgl.dylib`。
+  - 内核侧 compute shader（`tools/gpu-shaders`、`ir3asm`）用于帧缩放。
+
+## 对 lilac 的移植清单（修正后的路线）
+
+1. **内核 UAPI**：把 sailfish 的 BO/submit user client（0138/0150）与
+   IOSurface present（0157–0162）移植到我们已 CP-live 的 `sweet_gpu.c`；
+   注意我们是 **4K 页**（sailfish 16K），补丁里的页/偏移假设要改。
+2. **用户态 sweetgl**：为 iOS 16.7/arm64 构建 Mesa freedreno（a540 已支持），
+   改 `sweet_drm` 适配我们的 UAPI；EAGL shim 注入 backboardd。
+3. **呈现链**：SweetFramebuffer/SweetSurface 走 GPU present（双缓冲、
+   GPU 缩放 750×1334 → 720×1280/或面板逻辑尺寸），保留现有 CPU 路径兜底。
+4. **里程碑**：clear color → 全屏 quad → CA 合成一层 → 锁屏 → 主页。
+5. **风险**：a530→a540 的 GPMU/RBCCU/UBWC 差异；MSM8996→MSM8998 的
+   RPM/GPUCC/SMMU 差异；4K 页适配；面板方向/缩放。
+
+## Vulkan/Metal2Vulkan 的定位
+
+- 保留 AdrenoMetal/metal2vulkan 作为 **Metal 前端与 AIR→SPIR-V 的参考**；
+  只有未来做 Turnip a5xx 移植或转 A6xx+ 设备时才启用。
+- 当前不把主页押在 Vulkan 上。
