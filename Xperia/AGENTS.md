@@ -9492,3 +9492,24 @@ CRASH backboardd: 0 次
 - v634 镜像 `7ddaa67da2b7c93f`（= v633 内核 + sweetfbshot）。
 - 手机在 `sweetar=300` 后自动回 fastboot；用户睡眠中，无人值守循环
   继续（一次一发、PON 0x06）。
+
+## ★ v635 实测（23:35）：环回绕修复 → CP 不再超时，GPU 提交零错误
+
+```
+submit seq=1..8 (logged) ; timeout dump=0 ; MESA error=0 ; backboardd crash=0
+SWEET FB: swap 3..57 ... ; 1000/2000 swaps 计数正常
+```
+- 根因确认：submit 在环尾只把 NOP 填到 **4094**，`cp_ring[4095]`
+  残留旧数据后 wptr 归零；CP 到环尾吃到半个包即停（v634 的
+  `submit 466 timed out wptr=112 rptr=96`）。修复：填满 4096。
+- 修复后：无超时、无 Mesa 错误、无 backboardd 崩溃，合成循环
+  持续 swap。
+- 但 SURF（CA 显示面）仍近黑（ASCII avg=2，仅中心小元素），
+  面板 avg 7–12：5 分钟内尚未出现主页（历史上 hello 约 30 分钟）。
+- **下一步**：长跑验证 —— 内核 v635 + `sweetar=3600` + `sweetfbshot=1800`
+  （每 30 分钟一张 ASCII），观察 30–60 分钟内锁屏/主页是否出现；
+  若仍黑，查 SpringBoard 首帧/呈现缩放（SURF 是 1125x2436，
+  directPresent 到 720x1280 面板）。
+- 超时诊断代码仍在（`timeout dump rptr/wptr/me/rbbm/ahb` + ring[..]），
+  以后有超时可立刻看停点。
+- 镜像 v635 `4e1594f49cc36be4`。
