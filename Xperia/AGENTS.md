@@ -9513,3 +9513,43 @@ SWEET FB: swap 3..57 ... ; 1000/2000 swaps 计数正常
 - 超时诊断代码仍在（`timeout dump rptr/wptr/me/rbbm/ahb` + ring[..]），
   以后有超时可立刻看停点。
 - 镜像 v635 `4e1594f49cc36be4`。
+
+# ============ 2026-11-05 23:40 v636 判读 + v637 准备（触控参数缺口） ============
+
+## v636 实况（23:22 起飞，sweetar=3600）
+
+- 启动正常：early pool arena 48MB @0xb4f40000；`sweetgl: screen FD530`；
+  `attachImage -> 1`；CA 持续 `TexImage2D 691x12`、`sel 13 submit ret 0`、
+  `SWEET FB: swap 3..83`（layer 0，surface 2/3，1125x2436 BGRA）。
+- 无 submit 超时、无 Mesa error、无 backboardd 崩溃。
+- 三次定时截屏（前 5 分钟，`sweetfbshot=1800` 上限 10 张）：
+  面板 avg 61→9→10（仍是 verbose 控制台文本覆盖）；SURF id=2/3 avg=2，
+  只有中心一团（约 200px 宽，形状与 Apple logo 一致）。
+- 结论：GPU 合成链路稳定，SpringBoard 已通过 CA/GLES 画启动 UI，
+  但未到 hello/锁屏；历史 hello 约 30 分钟上屏，继续等。
+- 串口 `input`：`touch-calls=0 hid-dispatches=0`，
+  `SWEET RMI4: disabled (sweetrmi4=0)` —— **v6xx cmdline 漏了
+  `sweetrmi4=1`**（驱动默认关），触控本轮未启动。
+
+## v637（已打包，待 v636 自回后发射）
+
+- 内核 = v633/v635 全部修复 + 新诊断：
+  - `SweetFramebuffer.cpp`：`sweetfbshot` 上限 10→130 张；注册
+    `vermeer_debug_frame_register()`，串口 `frame` 命令可**按需**
+    打印当前面板 + SURF ASCII（此前打印 unavailable）。
+- 镜像 `research/shim-4k-v637-longrun2-boot-gzdtb.img`
+  sha **21014b0c9ee07b04**（kernel_v637.macho sha 7cc94a7a554ae7e3）。
+- cmdline 增量：
+  `sweetfb_noconsole=1`（面板只显示 CA 合成帧，控制台仍进串口）、
+  `sweetswipe=600`、`sweetrmi4=1 sweetrmi4delay=60`、
+  `sweetfbshot=1800 sweetfbshot_surface=1`、`sweetar=3600`。
+- 预期：boot+30s 起每 30 秒一张 ASCII，覆盖 65 分钟；任何时候串口发
+  `frame` 立即抓一张；`swipe`/`input` 在 RMI4 起来后可用。
+
+## 发射顺序（v636 00:22 自回 fastboot 后）
+
+1. `fastboot devices` 只认 BH905ND69G；
+2. `read_com_once.ps1 -Seconds 2400 -Out %TEMP%\com17_v637.log`；
+3. `xperable -B -U -s 0xf49880 -x -4 -6`（必须 2× patched successfully）；
+4. `xperable -I ../research/shim-4k-v637-longrun2-boot-gzdtb.img -1 -c boot -1`；
+5. 观察 `SWEET FB SHOT/SURF`（每 30s）与 30–60 分钟是否出现 hello/锁屏/主页。
