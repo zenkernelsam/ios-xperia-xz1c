@@ -9115,3 +9115,310 @@ is_supported(1)          -> 0/0     (对照 audio 也是 0)
 3. 未加载→按“包一层 backboardd / sweetenv”方案改 root，重刷；
 4. 加载后看 `sweetgl:` 日志：BO new/submit 是否成功、GLES 是否出帧，
    再让 SpringBoard 用 GLES 渲染锁屏/主页（SweetFramebuffer 负责呈现）。
+
+# ================= ★★★ GPU 里程碑：Mesa GLES 在 A540 上出像素（2026-11-05 00:05） ★★★
+
+串口原话（v615）：
+`|backboardd| sweetgl: selftest fbo 8cd5 linked 1 err 0 px(32,32) ff0000ff
+px(224,224) 0000ffff context 818.1 ms draw+readback 858.94 ms ->
+MESA GLES ON THE ADRENO WORKS`
+以及 `sweetgl: second frame clear+draw+finish 67.70 ms`。
+即：Mesa 24.3.4 freedreno → sweet_drm → SweetGPU 用户客户端 → CP ring →
+A540 渲染 → glReadPixels 回读，全链路正确（离屏三角形红/蓝像素全对）。
+
+## 今晚打通的链条（按顺序，均为实机验证）
+
+1. **dyld 不认 DYLD_* 的根因**：dyld 向 AMFI 查
+   `__mac_syscall("AMFI", 0x5a, {in, &out})`；我们的 policy 名叫
+   "SWEET AMFI" 且无 `mpo_policy_syscall` → dyld 一律不认。
+   修：policy 改名 "AMFI"、加 syscall 返回 flags 0x7f（v601/v602 kernel）。
+2. **launchd 会剥掉 plist 里的 DYLD_***：v602 诊断
+   `SWEET ENV: backboardd incoming DYLD_INSERT_LIBRARIES absent`
+   → 内核 `sweetenv=backboardd:DYLD_INSERT_LIBRARIES=/usr/lib/sweetgl.dylib`
+   注入（移植 sailfish 0104/0163，支持 ';' 多进程）。
+3. **GPU BO**：原实现只虚拟连续却按物理连续校验，且 identity 窗口
+   只有 1GB。改 `inTaskWithPhysicalMask(..., 0xffffffff) |
+   kIOMemoryPhysicallyContiguous`，窗口 0x80000000..0x180000000
+   （SMMU L1 1GB 块实际覆盖 4GB，ATOS 0xfc000000 验证过）。
+4. **Mesa 崩溃 pc=0**：符号化 `_st_api_create_context+0x284` =
+   Mesa 24.3.4 `st_manager.c:1043` 无条件调 `fscreen->get_param`。
+   在 sweetgl 的 `sweetgl_image_hooks` 里补 `frontend_get_param`（返回 0）。
+5. **CA 深色面 b3a8**：面板声明 P3 时 CA 建 2-plane 'b3a8' 面。
+   ADT `/product:artwork-display-gamut` P3→sRGB（`lilac-v2-srgb.adt`，
+   在 0x2fb4 处 len 3→5、值 8 字节，整体 +4 字节安全拼接）。
+6. **显示面导入失败**：SweetSurface 的物理连续池被 `sweetfb_direct=0`
+   错误关掉（那只是 FB 送屏模式）。改为池始终启用；CA 的 1125x2436
+   BGRA 面落入 0x96000000 池，identity 导入成功。
+7. **所有 GPU submit 卡死的真凶**：`SweetGPUUserClient::submit` 在
+   16 KiB 内核栈上放 `handles[4096]`（16 KiB）+ `ibs[64]` → 17.4 KiB
+   栈溢出，函数入口即挂，连第一条 printf 都执行不到。
+   改为 IOMalloc 堆分配（v615）。修完 selftest 立刻全绿。
+
+## 当前卡点
+
+- selftest（离屏）全绿；CA 侧：EAGLContext 建成、显示面建好并导入，
+  但 **CA 还没有发出任何绘制**（无 GLI trace、无 swap、无崩溃），
+  backboardd 各线程处于空闲等待。下一步要看清 CA 在 attach 之后等什么
+  （怀疑与 IOMFB 显示属性/模式或 CA 渲染器选择有关；sel 79 我们仍返回零）。
+
+## 镜像
+
+v601 0bfe4192 / v602 9de086a6 / v603 70e3090d / v604 0190c4f2 /
+v605 fe21535b / v606 70e3090d(同 v603) / v607 68f2b561 / v608 539d73e9 /
+v609 f7d0c8da / v610 d4e061d3 / v611 3a66b026 / v612 c10e439b /
+v613 05f75e0d / v614 6bb40a9e / v615 200a3841。
+kernel 源码改动（Mac）：sweet_amfi.c（AMFI 策略+syscall）、kern_exec.c
+（sweetenv）、SweetSurface.cpp（池始终开+日志）、sweet_sample.c
+（sweetsample_iv）、SweetGPU.cpp（BO 连续/4GB、submit 堆分配+诊断）、
+sweet_gpu.c（BO 窗口 0x180000000、submit 日志）。
+用户态：eagl.c 补 `frontend_get_param`（root 已刷入该 dylib）。
+ADT：`D:\Desktop\Git\ios-xperia-xz1c\artifacts\lilac-v2-srgb.adt`。
+
+## 下一步候选
+
+1. 看 v615 屏幕实际显示（用户目视）；若全黑/无帧，给 IOMFB sel 79
+   （显示属性 1580B）与 sel 68/74 补上合理值，或对齐 sailfish 的
+   “通知/模式”语义。
+2. 在 m_attach/m_tex 成功路径加日志（需重刷 root）；或在 CA 的 GLI
+   调用上加全量 trace，定位 attach 之后 CA 到底在等什么。
+3. 一旦 CA 出第一帧：验证 SwapEnd 呈现（SweetFramebuffer swap），
+   再推进锁屏/主页与触控。
+
+## 2026-11-05 02:00 状态（用户外出，晚间继续）
+
+- **Mesa GLES 自检已全绿（v615）**：见上一节。
+- **v616（GLERR slot trace）**：CA 只在 EAGLContext 后调用了一次
+  `first call of slot 104 glGetIntegerv`，随后完全静默（无 attach 失败、
+  无 draw、无 swap、无崩溃）；线程采样显示全部空闲等待，无 Mesa 栈。
+- **v617（IOAcceleratorES 桩）**：移植 sailfish 0166——CA 的
+  `CAMetalContextCreate` 会轮询 `IOServiceMatching("IOAcceleratorES")`
+  300×100ms（30s）。桩加入后日志变为 `-> 1 found`（探测立即通过），
+  但 CA 仍然只到 `glGetIntegerv` 就停（所以桩必要但不充分）。
+- **v618（已刷 root、未发射）**：root 内是**诊断版 sweetgl**
+  （glGetIntegerv 的 pname/返回值、attachImage/texImageIOSurface 进出
+  与结构、setCurrentContext）；boot 镜像
+  `shim-4k-v618-diag2-boot-gzdtb.img`（内核 = v617：sweetenv、AMFI
+  0x7f、BO 4GB/物理连续、submit 堆分配、IOAcceleratorES、采样 10s，
+  `sweetar=300`，env = DYLD_INSERT_LIBRARIES + SWEETGL_GLERR=1 +
+  SWEETGL_TRACE=1）。
+- **当前阻塞（物理）**：12GB 刷写后 USB OUT 端点卡死：`fastboot devices`
+  能列出 BH905ND69G，但 `getvar`/xperable 大包全部
+  `AdbWriteEndpointSync`/`libusb_bulk_transfer` 超时。**需要拔插一次
+  USB 线**（手机保持 fastboot，别 reboot-bootloader）。
+- 恢复后第一串动作：
+  1. `fastboot devices` 确认 BH905ND69G；
+  2. `cd research && powershell -File read_com_once.ps1 -Seconds 300
+     -Out %TEMP%\com17_v618c.log` 后台起捕获；
+  3. `cd unlock && ./xperable.exe -B -U -s 0xf49880 -x -4 -6`，必须看到
+     LinuxLoader + VerifiedBootDxe 两行 `patched successfully`；
+  4. `./xperable.exe -I ../research/shim-4k-v618-diag2-boot-gzdtb.img
+     -1 -c boot -1`（一发）；
+  5. grep：`glGetIntegerv(`、`attachImage`、`texImageIOSurface`、
+     `first call of slot`、`SWEET GPU: submit`、`SWEET FB: swap`。
+     若 attach 成功但仍无 draw → CA 在等外部状态（重点查 IOMFB
+     sel 79 显示属性/sel 68 与 SpringBoard 的提交）；若 attach 卡住 →
+     栈/线程采样定位到 Mesa。
+- 相关文件：`research/make_v618.sh`、`shim-4k-v618-diag2-boot-gzdtb.img`
+  （sha 9a633fcd）；root `D:\Desktop\Git\ios-xperia-xz1c\research\
+  ipsw-x\ios16-root-lilac-gl3.simg`（12.19GB，已刷入 userdata）；
+  Mac rootwork 同源 raw/simg（gl3）。
+
+- **v619（已打包，替代 v618 发射）**：内核 = v618 全部内容 +
+  IOMFB 诊断：`sel 68` 的 8 字节 payload（两个 u32）与 sel 74/79
+  请求的输出长度会打印；root 仍是 gl3（诊断版 sweetgl）。
+  镜像 `shim-4k-v619-sel68-boot-gzdtb.img` sha `0a79dccc`。
+  USB 仍处于“能枚举、bulk 超时”的卡死状态（getvar 也失败），
+  必须物理拔插一次后才能发射。
+
+# ================= 2026-11-05 晚：CA 卡点破案链（v619–v631） =================
+
+## 结论速览
+
+1. **RPM 脏游标会卡死启动**：上一靴在 RPM VERSION 握手时复位会留下
+   `txh=8`；下一靴 `sweet_rpm` 拒绝碰脏链路 → zap 拿不到时钟 →
+   `zap load begin` 后 SCM 卡死。已加 `sweetrpmreset=1`（清零四个游标）
+   + 等待期间每 64ms 重踢 APCS 门铃 + 握手超时自动重试。
+2. **iPhone X (D22AP) 的 IOMFB ABI 与 iPhone 8 不同**：实测 CA 调
+   `sel57`（0 进 1 出，已实现为返回默认 surface 端口）、`sel50`
+   （参数 func=0x10000 refcon=0）、`sel68`（8 字节 {0x200000,0}）、
+   以及 15/22/29/33/74/79/27/17/84 等。**CA 从不调用
+   registerNotificationPort**（内核已加日志确认）。
+3. **CA 主线程固定阻塞在 dispatch_semaphore_wait**（QuartzCore 内，
+   pc=libsystem semaphore stub、sp 跨样本不变），不是空闲 runloop。
+4. **背板 ASCII 快照（sweetfbshot）**：卡住时面板仍是内核 verbose
+   文本，从无 swap；即 CA 从未 first-present。
+5. **物理连续池是毒药**（决定性对照）：
+   - v626（CPU、无注入、无 accel 桩）：仍 0 swap。
+   - v627（同上 + `sweetpool=0`）：**2000 swaps 正常**。
+   - v628：池面 create 在 slot 日志后、returnSurface 前停住
+     （create 结果日志与 addRef 映射日志都不出）→ 旧的固定
+     0x96000000 “洞”不可映射/不可触碰。
+6. **v630（内核管理连续页 11MB 尝试）**：CA **跑完了完整 GLES 渲染**
+   （attachImage→FBO→shader→glDrawElements），但 arena 分配失败
+   （16–96MB 连续都拿不到）→ 面回退非连续 → attach import failed
+   → CA 在共享缓存里 sig11（pc 0x1f50e5e70）循环重启。
+7. **v631（构建中）**：arena 提前到 AppleCLCD::start（launchd 之前）
+   分配，尺寸 192/96/48/16MB 递减；每面用
+   `IOMemoryDescriptor::withPhysicalAddress(arena_pa+off)` 子描述符
+   （本内核无 withSubRange）。预期 `early pool arena` + `pool pa`
+   日志、attach import 成功、GLES 绘制、submit、swap。
+
+## 新开关/代码位置（Mac xnu）
+
+- `bsd/dev/sweet_rpm.c`：`sweetrpmreset=1`（脏游标清零）、rr_wait
+  周期 re-kick、VERSION 超时重试。
+- `iokit/Kernel/arm/SweetFramebuffer.cpp`：
+  - `sel 57` → 返回默认 surface 端口（log `sel57 ... -> port`）；
+  - `sel 50` → 记录 func/refcon（仅当像用户指针时存为 vsync 回调）；
+  - `sel 68` → 打印 8 字节 payload；sel 74/79 打印请求输出长度；
+  - `registerNotificationPort` 打印 port/type/refcon（实测 CA 不调用）；
+  - AppleCLCD::start 调 `sweet_surface_pool_init()`（v631）。
+- `iokit/Kernel/arm/SweetSurface.cpp`：
+  - `sweetpool=0` 关闭池（A/B 用）；
+  - `sweet_surface_pool_init()`：启动早期分配物理连续 arena；
+  - create 从 arena 切子描述符，scanoutPhys=arena_pa+off。
+
+## 镜像（research/，sha 前缀）
+
+v621 030d26cf（RPM 修复）/ v622 47b9142d（sel57）/
+v623 80fc170e（sel50+通知日志）/ v624 5f9fc5ff（fbshot）/
+v625 9a085d99（仅 SpringBoard 注入，构造器只装 vibrant fill，无 EAGL）/
+v626 cbd034c8（CPU 对照）/ v627 51ce595a（池关，**swap 恢复**）/
+v628 d40262bc（池映射日志）/ v629 f28a6bb2（内核连续页）/
+v630 88dfe4f9（arena 后置，CA 跑完 GLES 但 import 失败）/
+v631（构建中，arena 前置）。
+
+## 当前手机状态
+
+v630 在跑（backboardd 崩溃循环），`sweetar=300` 后自动回 fastboot；
+PON 0x06。v631 构建完成后按 make_v630.sh 的方式打包
+（先改输出名）再发射。
+
+## v631 实测（21:33）：attach 导入成功，CA 完成首帧 GLES 绘制后崩
+
+```
+SWEET SURF: early pool arena pa 0xb4f80000 size 50331648   (48MB)
+SWEET SURF: id 0 1125x2436 pool pa 0xb4f80000 size 11239424
+sweetgl: attachImage surf 2 BGRA 1125x2436 ... -> pipe 54 tex 1, err 0
+sweetgl: attachImage -> 1                    (导入成功！)
+... shader 1/2 source, program 3, uniforms, attribs ...
+SWEET GPU: bo new 1048576 / 32768 x3 / 16384 x3
+sweetgl: first call of slot 67 glDrawElements
+SWEET SURF: backboardd sel 6                 (SwapWait)
+CRASH backboardd pc 0x208ef9e70 ... far 0x30
+```
+- **首个重大进展**：早期 arena（FB start 分配 48MB 连续、PA 0xb4f80000）
+  让显示面可被 GPU 恒等导入，attach 成功、CA 走完 shader/FBO/draw。
+- **仍无 CP submit**：Mesa 尚未 flush（CA 在 SwapWait 后即崩），
+  内核没有 `submit seq`。
+- 崩溃点与 v630 相同（共享缓存 QuartzCore，far=0x30），发生在
+  glDrawElements + SwapWait 之后；怀疑与 `SWEETGL_GLERR=1`（会吞掉
+  GL 错误）或 draw 后的状态有关。**下一靴先去掉 GLERR 只留 TRACE**
+  （纯 env，无需重编），再评估是否需要符号化该 pc。
+
+## 重启电脑前状态（2026-11-05 21:40）
+
+- 手机：v631 在跑，`sweetar=300` 后自动回 fastboot（PON 0x06）。
+  电脑重启不影响该自动回退。
+- 复活要点：读本节 + 「2026-11-05 晚：CA 卡点破案链」；下一发用
+  `research/make_v630.sh` 改输出名（env 去掉 SWEETGL_GLERR）或直接
+  改 `make_v631.sh` 的 sweetenv，内核沿用 v631。
+
+# ============ ★★ 复活档案 v2（2026-11-05 22:55，压缩前）★★ ============
+
+## 0. 一分钟看懂
+
+- 目标：lilac 进 iOS 主屏，GPU + 触控 + 8 核。
+- 已达成：CPU 8/8、触控、launchd/SpringBoard 稳定；**Mesa GLES 在 A540
+  上渲染并回读正确（v615 自检全绿）**；**CA 现在能成功导入显示面并
+  完成 shader/FBO/glDrawElements（v631/v632）**。
+- 唯一卡点：`glDrawElements` 之后 CA 在 QuartzCore 崩溃
+  （`far=0x30`，pc 在共享缓存）。最后一条内核日志是
+  `SWEET SURF: backboardd sel 6` —— IOSurfaceRoot 的 selector 6 正好
+  紧贴崩溃。假设：sel6 应返回 surface 的 mach port，我们一直零填充，
+  CA 解引用 NULL+0x30。
+- v633 已实现 sel6 返回 surface 端口（并打印 sel5/9/27 参数），
+  **已打包未实机**：`research/shim-4k-v633-sel6port-boot-gzdtb.img`
+  sha `6f8cb0f1`，内核 = v631 + sel6（
+  `%TEMP%\kernel-v633.macho`）。
+- 手机在 fastboot；`sweetar=300` + PON 0x06 保证每靴自回。
+
+## 1. 今晚验证过的链条（v619→v633）
+
+1. **RPM 脏游标**：上一靴在 VERSION 握手时复位 → `txh=8` 残留；
+   下一靴 refusing → zap 拿不到时钟 → SCM 卡死。修：
+   `sweetrpmreset=1`（清零 txh/txt/rxh/rxt）+ rr_wait 每 64ms 重踢
+   APCS 门铃 + VERSION 超时重试。
+2. **iPhone X IOMFB ABI**（与 iPhone 8 不同）：
+   - `sel57`（0 进 1 出）= 默认 surface 端口 → 已实现并返回端口；
+   - `sel50`（2 入）= func=0x10000 refcon=0（不是回调指针）；
+   - `sel68`（8 字节 {0x200000,0}）= 表面创建前的最后一个 IOMFB 调用；
+   - CA **从不调用 registerNotificationPort**（已加日志确认）。
+3. **CA 主线程固定阻塞在 dispatch_semaphore_wait**（QuartzCore 内）——
+   但那发生在“池面 create 卡死”的靴；池修好后 CA 直接进入渲染。
+4. **固定 0x96000000 物理池是毒药**：
+   - v627 `sweetpool=0`：CPU 路径 2000 swaps 恢复；
+   - v628：池面 create 在 slot 日志后、returnSurface 前停住（create
+     结果日志都没有）→ 该“洞”不可映射/写入；
+   - v629：改内核托管连续页（11MB 单次）→ CA 恢复但分配失败。
+5. **早期 arena（v631 起）**：FB start（launchd 前）分配 48MB 物理连续
+   （PA 0xb4f40000/0xb4f80000），每面用
+   `IOMemoryDescriptor::withPhysicalAddress(arena_pa+off)` 子描述符。
+   → `attachImage -> 1` 成功、`pipe 54 tex 1 err 0`。
+6. **v632（去 GLERR）**：同样走到 draw + `SWEET SURF sel 6` 后崩，
+   证明不是 GLERR 吞错误导致。
+7. **v633（未发）**：sel6 返回 surface 端口（`sweet_surface_port_in_task`），
+   若假设成立应看到 Mesa flush → 内核 `SWEET GPU: submit seq` →
+   `SWEET FB: swap` → 面板出帧。
+
+## 2. 复活后立刻做
+
+1. `fastboot devices`（只许 BH905ND69G；隔壁 HA2A1PT2 出现就停）。
+2. 起串口：`research/read_com_once.ps1 -Seconds 240 -Out %TEMP%\com17_v633.log`。
+3. `cd unlock && ./xperable.exe -B -U -s 0xf49880 -x -4 -6`（必须两行
+   patched successfully）→ `-I ../research/shim-4k-v633-sel6port-boot-gzdtb.img -1 -c boot -1`。
+4. grep：`sel6 id=`、`SWEET GPU: submit seq`、`SWEET FB: swap`、
+   `CRASH backboardd`。
+   - 若 submit/swap 出现 → 继续解决呈现/UI；
+   - 若仍在 sels 6 后崩 → 读 `sel6 id=... port=...`：若 port=0 说明
+     id 不对（尝试把 sel6 的入参换个解释，或对 FB 自己的 surface
+     返回端口）；若 port≠0 仍崩 → sel6 语义不是端口（可能期望结构体
+     输出），下一步改为记录 5/9/27 参数并按形状实现。
+5. 备选（成本低）：把 make 脚本里 sweetenv 的 `SWEETGL_TRACE=1` 也
+   去掉，排除 trace 路径影响。
+
+## 3. 文件/镜像/环境
+
+- 镜像（research/）：v617 80fc…（该行为 v623 实为 sha 80fc170e）、
+  v621 030d26cf、v622 47b9142d、v623 80fc170e、v624 5f9fc5ff、
+  v625 9a085d99、v626 cbd034c8、v627 51ce595a、v628 d40262bc、
+  v629 f28a6bb2、v630 88dfe4f9、v631 687e7263、v632 ab9b17d0、
+  **v633 6f8cb0f1**。
+- 内核源码快照（今晚全部改动）：
+  `research/kernel-src-20261105/sweet-src-20261105.tgz`（含
+  sweet_rpm.c、sweet_gpu.c/h、sweet_sample.c、sweet_amfi.c、
+  kern_exec.c、SweetGPU.cpp、SweetSurface.cpp/h、SweetFramebuffer.cpp、
+  files.arm64、KernelConfigTables.cpp）。
+- 用户态 sweetgl：`research/sweetgl-lilac/`（含 eagl.c 的
+  frontend_get_param、gen-dispatch、build.sh）；已刷入 root 的版本
+  对应 `ios16-root-lilac-gl3.simg`（含 get_param + 诊断日志）。
+- root：`D:\Desktop\Git\ios-xperia-xz1c\research\ipsw-x\`
+  （gl/gl2/gl3 simg + 16GB raw；gl3 已刷）。Mac rootwork 同源。
+- ADT：`ios-xperia-xz1c\artifacts\lilac-v2-srgb.adt`（P3→sRGB）。
+- Mac：`ciscohe@192.168.68.54`，xnu `~/Desktop/ios-xperia-xz1c/dxb/xnu`；
+  构建命令见本文件「2026-11-05 晚」节与 checkpoint v1；bash 里
+  `clang++ -std=c++20` 等只用于离线工具。
+- 串口只用 COM≥10（VID_1209）；COM3=9008 永不打开。
+
+## 4. 战略备注（用户 22:50 提问）
+
+- “跳过 Keystore/UniXNU 指南”**不是当前瓶颈**：SweetAKS 桩一直在应答，
+  launchd/SpringBoard 正常运行；卡点是 CA 的绘制→提交→呈现。
+- 若 sel6 方向最终失败，两条大路：
+  A. 换 **D20AP（iPhone 8）userland**（sailfish 的 GLES 已验证组合，
+     ABI 与我们 FB 匹配；需 iPhone_4.7_P3_16.7.16 IPSW + 重建 root +
+     改 ADT 身份，成本 ~2h）；
+  B. 符号化 QuartzCore（需从 iOS dyld shared cache 提取；Mac 本地
+     dyld 源码缺私有头，未编译成功）。
+- 红线不变：只碰 BH905ND69G；PON 0x06；一次一发；UFS 仅在重建 root
+  时写；不删备份；电脑重启不影响手机自回 fastboot。
