@@ -9553,3 +9553,56 @@ SWEET FB: swap 3..57 ... ; 1000/2000 swaps 计数正常
 3. `xperable -B -U -s 0xf49880 -x -4 -6`（必须 2× patched successfully）；
 4. `xperable -I ../research/shim-4k-v637-longrun2-boot-gzdtb.img -1 -c boot -1`；
 5. 观察 `SWEET FB SHOT/SURF`（每 30s）与 30–60 分钟是否出现 hello/锁屏/主页。
+
+# ============ 2026-11-06 00:25 gl4 已刷（v14 配方）+ USB 需拔插 ============
+
+## v636 结论（23:22–00:23，完整 1 小时）
+
+- GPU/CA 全链路稳定 1 小时：无 submit 超时、无 Mesa error、无 backboardd 崩溃；
+  swaps 增到 153000；画面始终是 **Apple logo + 进度条 + 内核控制台文本**。
+- 摄像头实拍（23:48/23:56/00:08）确认：面板是 CA 合成的 Apple logo，
+  但 **4 连平铺**（1125x2436→720x1280 呈现 bug），另有粉色块/绿条伪影。
+- 对照 ios-sweet NOTES：同款“logo+进度条”= **数据迁移启动画面**，
+  他们约 60 分钟走满；迁移后 SpringBoard 常驻但不再画新内容。
+  要把主页拿出来，必须按他们 **image v14** 的配方预置 Setup 跳过。
+- 另发现：v6xx cmdline 一直漏了 `sweetrmi4=1`（驱动默认关），
+  所以本轮触控没启动（`input` 返回 touch-calls=0）。
+
+## gl4 root（ios-sweet v14 配方，已刷入 userdata）
+
+- Mac 上对 `rootwork/ios16-root-lilac.img` 运行
+  `research/ios-sweet/tools/sweet-root-tweaks.py`（sudo），实际改动：
+  - launchd.plist：7 个 `_PanicOnCrash`→`_PanicOnCrasX`，移除 2 个 CommCenter job；
+  - 新建 `/private/var/containers/{Bundle,Data/System,Shared/SystemGroup,Temp}`；
+  - VirtualAudio.plugin 移到 HAL.disabled；MediaToolbox D22/D221/Default
+    StartRecorderServer=false；
+  - com.apple.migration.plist `LastSystemVersion=20H392`（跳过 1 小时迁移）；
+  - com.apple.springboard.plist BKNoWatchdogs / FBLaunchWatchdogExceptions /
+    MCForceShowCloudConfigurationUI=false；
+  - com.apple.purplebuddy.plist SetupDone/SetupFinishedAllSteps/SetupVersion=11/
+    daemonizeNeedsToRun=false；notbackedup mini-buddy 全 false；
+    managedconfiguration.notbackedup LockdownActivation…=false。
+  - mobileactivationd data ark 未种（镜像里还没有该容器）；ADT 的
+    certificate-production-status=0 / security-mode=1 已确认存在。
+- 新镜像 `ios16-root-lilac-gl4.simg`（12,195,181,544B，
+  sha256 **f8dbbbd27d9016405a602e992b8da415**，两端一致），
+  00:17–00:23 `fastboot flash userdata` 成功（24 chunks，327s）。
+- 刷完 USB bulk 端点再次卡死（`AdbWriteEndpointSync failed` /
+  直接 libusb bulk 也超时）。libusb `dev.reset()` 只能让序列号变
+  `????????????`，不能恢复；**必须物理拔插 USB**（手机留在 fastboot 蓝灯）。
+
+## v637 已就绪（等拔插后自动发射）
+
+- 镜像 `research/shim-4k-v637-longrun2-boot-gzdtb.img`
+  sha **21014b0c9ee07b04**（内核 v635 + 按需 `frame` 截屏 + 65 分钟定时截屏）。
+- cmdline：`sweetfb_noconsole=1 sweetswipe=600 sweetrmi4=1
+  sweetrmi4delay=60 sweetfbshot=1800 sweetfbshot_surface=1 sweetar=3600`。
+- 自动恢复脚本 `research/auto_resume_v637.sh` 已在后台运行（每 20s 检查
+  序列号可读且 getvar 可用）：一旦用户拔插恢复，自动
+  `xperable -B -U -s 0xf49880 -x -4 -6`（必须 2× patched）→
+  `xperable -I ../research/shim-4k-v637-longrun2-boot-gzdtb.img -1 -c boot -1`
+  → 串口捕获 2400s 到 `%TEMP%\com17_v637.log`。
+- 预期（gl4 生效）：跳过迁移与 Hello，SpringBoard 直接画锁屏/主页；
+  启动 ~1–3 分钟即可从 `SWEET FB SHOT/SURF` 或串口 `frame` 判读。
+- 若仍停在 logo：下一手查 SpringBoard 线程栈（`sample`）与
+  `com.apple.purplebuddy`/launchd 日志，或对 LiveBoard 属性补 sel 79。
