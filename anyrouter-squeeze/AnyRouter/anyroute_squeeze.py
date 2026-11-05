@@ -29,6 +29,10 @@ AnyRouter 自动"挤"进去工具（probe 探测 / proxy 自动重试代理）
    转发给 AnyRouter；遇到负载上限 / 429 / 5xx 时自动带抖动间隔重发同一个请求，
    直到成功，再把流式(SSE)响应透传给 Codex。彻底免除手动重试。
 
+   注意：**任何可重试错误都不返回给 Codex**（只有 401/402/403/404 才原样返回）。
+   一旦把 400/500 返回，Codex 自己的 retry 计数就 +1，凑满 5/5 就会终止对话；
+   同一错误连续出现很多次时本代理只会放慢重试节奏，永不放弃。
+
 用法示例
 --------
 python3 anyroute_squeeze.py                        # probe 模式（默认）
@@ -62,7 +66,7 @@ from urllib.parse import urlparse
 # ----------------------------------------------------------------------------
 # 常量
 # ----------------------------------------------------------------------------
-DEFAULT_MODEL = "gpt-6-astra"
+DEFAULT_MODEL = "gpt-6.1-sol"
 DEFAULT_BASE_URL = "https://anyrouter.top/v1"
 DEFAULT_PORT = 18180
 DEFAULT_INTERVAL = 5.0        # 基础间隔（秒）
@@ -77,13 +81,19 @@ ENV_FILE_CANDIDATES = [
     os.path.expanduser("~/.codex/.env"),
 ]
 USER_AGENT = "anyroute-squeeze/1.0"
-VERSION = "1.5.2"
-# 连续相同的错误（状态码+错误体）出现该次数后判定为确定性错误，停止重试
-DETERMINISTIC_ERR_LIMIT = 8
+VERSION = "1.5.4"
+# 重试间隔硬上限（秒）。**抢位置优先**：负载上限往往是秒级窗口，等太久（15s/60s）
+# 就抢不到位置了，所以即使同一个错误连续出现，也只保持 ≤5s 一次的节奏。
+# 注：429 带 Retry-After 时仍尊重服务端（避免被封），不受此上限约束。
+SAME_ERROR_SLOWDOWN_AFTER = 8
+RETRY_MAX_WAIT = 5.0
 
 # 判定"容量/高负载"的错误特征（大小写不敏感）
 CAPACITY_PATTERNS = [
     re.compile(r"get_channel_failed", re.I),
+    re.compile(r"channel_error", re.I),
+    re.compile(r"no available", re.I),
+    re.compile(r"无可用", re.I),
     re.compile(r"high demand", re.I),
     re.compile(r"负载", re.I),
     re.compile(r"上限", re.I),
@@ -303,8 +313,8 @@ def classify(status, body):
         return "capacity" if any(p.search(text) for p in CAPACITY_PATTERNS) else "retry"
     # 400 及其它 4xx：AnyRouter 在渠道满载/渠道异常时也会返回 400（实测与 500
     # 交错出现），同样是暂时性错误 —— 与 500 同待遇：兜住自动重试，不返回给 Codex
-    # 免得 Codex 停止对话。确定性 400（如请求体格式错误）由"连续相同错误计数"
-    # 防死循环（见 _consecutive_error_check），连续 N 次仍失败才原样返回。
+    # 免得 Codex 自己 retry +1、凑满 5/5 后终止对话。重试节奏由
+    # ProxyHandler.retry_delay 的渐进退避控制，永不返回错误。
     return "capacity" if any(p.search(text) for p in CAPACITY_PATTERNS) else "retry"
 
 
@@ -359,6 +369,16 @@ def jittered_wait(interval, jitter, extra_base=0.0):
     return max(interval + extra_base + random.uniform(-jitter, jitter), 1.0)
 
 
+def fmt_duration(seconds):
+    """把秒数格式化成 12s / 3m05s / 1h20m 便于日志阅读"""
+    seconds = int(max(seconds, 0))
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m{seconds % 60:02d}s"
+    return f"{seconds // 3600}h{(seconds % 3600) // 60:02d}m"
+
+
 def detect_lan_ip():
     """探测本机在局域网中的 IP（不实际发包，仅用路由表选源地址）。
     用于 --bind 非回环时提示其它机器该连哪个地址。失败返回 None。"""
@@ -386,9 +406,14 @@ class Tee:
         self.closed = False
 
     def write(self, data):
+        # 防止 emoji 在 GBK 等窄编码终端/文件里抛 UnicodeEncodeError
+        # （异常会冲破代理循环 → 变成 500 返回给 Codex → retry +1）
+        try:
+            self.stream.write(data)
+        except UnicodeEncodeError:
+            self.stream.write(data.encode("ascii", "replace").decode("ascii"))
         if self.closed:
-            return self.stream.write(data)
-        self.stream.write(data)
+            return
         self.file.write(data)
         return len(data)
 
@@ -560,26 +585,41 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         # 写锁：心跳线程与主线程可能同时写 wfile，需要串行化
         self._write_lock = threading.Lock()
-        # 连续相同错误计数（防确定性 400 无限重试死循环，见 _consecutive_error_check）
+        # 连续相同错误计数（只用于放慢重试节奏，绝不用来放弃重试）
         self._consec_err_key = None
         self._consec_err_count = 0
+        # 本次请求开始重试的时间戳，仅用于日志里显示已兜底多久
+        self._retry_started = None
         super().__init__(*args, **kwargs)
 
-    def _consecutive_error_check(self, code, err_body):
-        """同一个错误（状态码+错误体）连续出现 DETERMINISTIC_ERR_LIMIT 次，
-        判定为确定性错误（重试无效），返回 True 表示应停止重试并原样返回。
-        防止把 400 兜住后，请求体格式错误之类的确定性 400 无限刷上游。"""
+    def _note_same_error(self, code, err_body):
+        """累加"连续相同错误"的次数并返回该次数（错误一变就重新计 1）。"""
         key = f"{code}:{err_body}"
         if key == self._consec_err_key:
             self._consec_err_count += 1
         else:
             self._consec_err_key = key
             self._consec_err_count = 1
-        if self._consec_err_count >= DETERMINISTIC_ERR_LIMIT:
-            self._consec_err_key = None
-            self._consec_err_count = 0
-            return True
-        return False
+        return self._consec_err_count
+
+    def retry_delay(self, code, headers, err_body=""):
+        """本次重试前要等多久（抢位置优先，一律 ≤ RETRY_MAX_WAIT 秒）。
+
+        **任何可重试错误都不会返回给 Codex** —— 一旦返回（哪怕只是 400/500），
+        Codex 自己的 retry 计数就会 +1，凑满 5/5 就终止对话。所以这里只控制节奏、
+        永不放弃：同一错误连续出现多少都保持 5 秒内的快节奏去抢位置。
+        """
+        streak = self._note_same_error(code, err_body)
+        ra = headers.get("Retry-After") if (code == 429 and headers) else None
+        if ra and str(ra).isdigit():
+            # 服务端明确要求等待（且不想被封）时，尊重它
+            delay = max(float(ra), 1.0)
+        else:
+            delay = retry_wait(code, None)
+        if streak > SAME_ERROR_SLOWDOWN_AFTER:
+            print(f"[{ts()}] [proxy] 同一错误已连续 {streak} 次 → 本次等 {delay:.1f}s 再试"
+                  f"（保持快节奏继续重试，不返回给 Codex）", flush=True)
+        return delay
 
     def log_message(self, fmt, *args):
         # 默认静默成功请求；--verbose 时记录每一个经过代理的请求
@@ -707,15 +747,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     print(f"[{ts()}] [proxy] ⛔ 不可重试错误 {e.code}，原样返回给 Codex：{short_reason(e.code, err_body)}", flush=True)
                     self.send_json_error(e.code, err_body)
                     return
-                if self._consecutive_error_check(e.code, err_body):
-                    print(f"[{ts()}] [proxy] ⛔ 连续 {DETERMINISTIC_ERR_LIMIT} 次相同错误，判定为确定性失败（重试无效），原样返回：{short_reason(e.code, err_body)}", flush=True)
-                    self.send_json_error(e.code, err_body)
-                    return
                 self.log_retry(attempt, e.code, err_body)
                 if PROXY["max_retries"] and attempt >= PROXY["max_retries"]:
                     self.send_json_error(e.code, err_body)
                     return
-                if self._sleep_retry(retry_wait(e.code, e.headers)):
+                if self._sleep_retry(self.retry_delay(e.code, e.headers, err_body)):
                     print(f"[{ts()}] [proxy] 客户端已断开，停止重试（避免僵尸线程）", flush=True)
                     return
                 continue
@@ -724,7 +760,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 if PROXY["max_retries"] and attempt >= PROXY["max_retries"]:
                     self.send_json_error(502, json.dumps({"error": {"message": str(e)}}))
                     return
-                if self._sleep_retry(retry_wait(0, None)):
+                if self._sleep_retry(self.retry_delay(0, None, str(e))):
                     print(f"[{ts()}] [proxy] 客户端已断开，停止重试（避免僵尸线程）", flush=True)
                     return
                 continue
@@ -753,15 +789,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     print(f"[{ts()}] [proxy] ⛔ 不可重试错误 {e.code}，原样返回给 Codex：{short_reason(e.code, err_body)}", flush=True)
                     self.send_json_error(e.code, err_body)
                     return
-                if self._consecutive_error_check(e.code, err_body):
-                    print(f"[{ts()}] [proxy] ⛔ 连续 {DETERMINISTIC_ERR_LIMIT} 次相同错误，判定为确定性失败（重试无效），原样返回：{short_reason(e.code, err_body)}", flush=True)
-                    self.send_json_error(e.code, err_body)
-                    return
                 self.log_retry(attempt, e.code, err_body)
                 if PROXY["max_retries"] and attempt >= PROXY["max_retries"]:
                     self.send_json_error(e.code, err_body)
                     return
-                if self._sleep_retry(retry_wait(e.code, e.headers)):
+                if self._sleep_retry(self.retry_delay(e.code, e.headers, err_body)):
                     print(f"[{ts()}] [proxy] 客户端已断开，停止重试（避免僵尸线程）", flush=True)
                     return
                 continue
@@ -770,7 +802,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 if PROXY["max_retries"] and attempt >= PROXY["max_retries"]:
                     self.send_json_error(502, json.dumps({"error": {"message": str(e)}}))
                     return
-                if self._sleep_retry(retry_wait(0, None)):
+                if self._sleep_retry(self.retry_delay(0, None, str(e))):
                     print(f"[{ts()}] [proxy] 客户端已断开，停止重试（避免僵尸线程）", flush=True)
                     return
                 continue
@@ -792,7 +824,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 if PROXY["max_retries"] and attempt >= PROXY["max_retries"]:
                     self.send_json_error(502, json.dumps({"error": {"message": "upstream read timeout"}}))
                     return
-                if self._sleep_retry(retry_wait(0, None)):
+                if self._sleep_retry(self.retry_delay(0, None, "read-timeout")):
                     return
                 continue
             except Exception as e:
@@ -804,7 +836,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 if PROXY["max_retries"] and attempt >= PROXY["max_retries"]:
                     self.send_json_error(502, json.dumps({"error": {"message": str(e)}}))
                     return
-                if self._sleep_retry(retry_wait(0, None)):
+                if self._sleep_retry(self.retry_delay(0, None, str(e))):
                     return
                 continue
             finally:
@@ -818,7 +850,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 if PROXY["max_retries"] and attempt >= PROXY["max_retries"]:
                     self.send_json_error(502, json.dumps({"error": {"message": "upstream stream truncated"}}))
                     return
-                if self._sleep_retry(retry_wait(0, None)):
+                if self._sleep_retry(self.retry_delay(0, None, "truncated-stream")):
                     return
                 continue
 
@@ -895,15 +927,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     print(f"[{ts()}] [proxy] ⛔ 不可重试错误 {e.code}，原样返回给 Codex：{short_reason(e.code, err_body)}", flush=True)
                     self.send_json_error(e.code, err_body)
                     return
-                if self._consecutive_error_check(e.code, err_body):
-                    print(f"[{ts()}] [proxy] ⛔ 连续 {DETERMINISTIC_ERR_LIMIT} 次相同错误，判定为确定性失败（重试无效），原样返回：{short_reason(e.code, err_body)}", flush=True)
-                    self.send_json_error(e.code, err_body)
-                    return
                 self.log_retry(attempt, e.code, err_body)
                 if PROXY["max_retries"] and attempt >= PROXY["max_retries"]:
                     self.send_json_error(e.code, err_body)
                     return
-                time.sleep(retry_wait(e.code, e.headers))
+                time.sleep(self.retry_delay(e.code, e.headers, err_body))
                 continue
             except Exception as e:
                 self.log_retry(attempt, "network", str(e))
@@ -978,17 +1006,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         print(f"[{ts()}] [proxy] ⛔ 不可重试错误 {e.code}，以 error 事件结束", flush=True)
                         self._send_error_event(e.code, err_body)
                         return
-                    if self._consecutive_error_check(e.code, err_body):
-                        _stop_keepalive()
-                        print(f"[{ts()}] [proxy] ⛔ 连续 {DETERMINISTIC_ERR_LIMIT} 次相同错误，判定为确定性失败（重试无效），原样返回：{short_reason(e.code, err_body)}", flush=True)
-                        self._send_error_event(e.code, err_body)
-                        return
                     self.log_retry(attempt, e.code, err_body)
                     if PROXY["max_retries"] and attempt >= PROXY["max_retries"]:
                         _stop_keepalive()
                         self._send_error_event(e.code, err_body)
                         return
-                    if self._interruptible_sleep(retry_wait(e.code, e.headers), client_gone):
+                    if self._interruptible_sleep(self.retry_delay(e.code, e.headers, err_body), client_gone):
                         return
                     continue
                 except Exception as e:
@@ -1081,7 +1104,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
     def log_retry(self, attempt, code, body):
         reason = short_reason(code, body) if isinstance(code, int) else f"网络错误 · {body}"
-        print(f"[{ts()}] [proxy] 尝试 #{attempt}: {reason} → 等待后自动重试", flush=True)
+        if self._retry_started is None:
+            self._retry_started = time.time()
+        held = time.time() - self._retry_started
+        print(f"[{ts()}] [proxy] 尝试 #{attempt}: {reason} → 等待后自动重试（已兜底 {fmt_duration(held)}）", flush=True)
 
     # ---------- 把上游 2xx 响应流式(chunked)透传给 Codex ----------
     def copy_upstream_headers(self, resp, extra_skip=None):
@@ -1204,12 +1230,15 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
 
 def retry_wait(code, headers):
-    """计算重试等待秒数（考虑 Retry-After + 抖动）"""
+    """计算重试等待秒数（考虑 Retry-After + 抖动，且不超过 RETRY_MAX_WAIT）。
+
+    单独保留成函数，方便网络错误等场景直接调用（这些场景没有 429 的 Retry-After）。
+    """
     if code == 429 and headers:
         ra = headers.get("Retry-After")
-        if ra and ra.isdigit():
+        if ra and str(ra).isdigit():
             return max(float(ra), 1.0)
-    return jittered_wait(PROXY["interval"], PROXY["jitter"])
+    return min(jittered_wait(PROXY["interval"], PROXY["jitter"]), RETRY_MAX_WAIT)
 
 
 def run_proxy(args, key):
@@ -1240,8 +1269,8 @@ def run_proxy(args, key):
     print(f"本地监听 : http://{bind}:{args.port}/v1/responses")
     print(f"上游转发 : {args.base_url.rstrip('/')}/responses")
     print(f"模型     : {args.model}")
-    print(f"重试间隔 : {args.interval}s ± {args.jitter}s"
-          + ("" if args.max_retries else "（无限重试）"))
+    print(f"重试间隔 : {args.interval}s ± {args.jitter}s（单次等待上限 {RETRY_MAX_WAIT:.0f}s）"
+          + ("" if args.max_retries else "，无限重试"))
     mode = "提前发头+心跳（实验）" if args.early_headers else ("缓冲完整流（--buffer-stream）" if args.buffer_stream else "先重试、成功后才发头（默认，第一版风格）")
     print(f"流模式   : {mode}")
     if args.strip_foreign_state:
@@ -1393,9 +1422,16 @@ def main():
                    help="从最近备份还原 ~/.codex/config.toml")
     args = p.parse_args()
 
-    # 无论是否在终端，都按行缓冲输出（便于重定向/后台运行看日志）
+    # 无论是否在终端，都按行缓冲输出（便于重定向/后台运行看日志）。
+    # errors="replace" 非常重要：Windows 控制台/重定向到 GBK 文件时，
+    # 日志里的 ✅/⛔ emoji 会抛 UnicodeEncodeError，被 do_POST 兜底成 500 返回给
+    # Codex（= 又给 Codex 的 retry 计数 +1），因此这里必须容忍不可编码字符。
     try:
-        sys.stdout.reconfigure(line_buffering=True)
+        sys.stdout.reconfigure(line_buffering=True, errors="replace")
+    except Exception:
+        pass
+    try:
+        sys.stderr.reconfigure(line_buffering=True, errors="replace")
     except Exception:
         pass
 
