@@ -9451,3 +9451,22 @@ CRASH backboardd: 0 次
 2. 若 UI 已出但无触控：触控链路之前已验证（v483），确认 SpringBoard
    接收即可。
 3. 保留 v633 镜像 `6f8cb0f1` 作为 GLES 里程碑基线。
+
+## v633 补充（23:10）：渲染在跑，但部分 submit 超时
+
+- 实时串口：CA 持续 `TexImage2D`、`sel13 submit`、`sel14 wait`、
+  `bo new`；说明 GLES 管线在持续工作。
+- 但出现大量 `sweetgl: submit (1 IBs, N bos) failed: e00002d6`
+  （= **kIOReturnTimeout**）：内核 `sweet_gpu_submit` 等 fence
+  3 秒未到返回 -1。前 8 笔提交成功，之后 19-BO/复杂批次超时。
+- 推断：CP 在某个批次后停住（GPU fault / 等待内存值），后续 fence
+  不落地。下一步（v635 方向）：
+  1. 在内核 submit 超时点打印 CP_RB_RPTR/WPTR、ME_CNTL、RBBM_STATUS、
+     RBBM_AHB_ERROR、SMMU GFSR/CB FSR，确认是 fault 还是等待；
+  2. 核对 IB 0x3f 的 size 单位（freedreno 用 dwords；若 CP 期望
+     bytes 则大 IB 直接异常）——用一个已知小 IB（NOP+MEM_WRITE）
+     成功、再逐步加大的对照；
+  3. 检查 Mesa 的 `CP_WAIT_MEM_WRITES/CP_EVENT_WRITE` 是否依赖我们
+     未实现的 IOCTL（如 submitqueue priorities/TS 同步）。
+- v634（镜像已打包 `7ddaa67da2b7c93f`，内核 v633 + `sweetfbshot=1800
+  sweetfbshot_surface=1`）用于视觉确认面板/SURF 是否已出 UI。
