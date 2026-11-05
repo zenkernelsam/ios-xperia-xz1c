@@ -9470,3 +9470,25 @@ CRASH backboardd: 0 次
      未实现的 IOCTL（如 submitqueue priorities/TS 同步）。
 - v634（镜像已打包 `7ddaa67da2b7c93f`，内核 v633 + `sweetfbshot=1800
   sweetfbshot_surface=1`）用于视觉确认面板/SURF 是否已出 UI。
+
+## v634 实测（23:25）：面板有微弱内容，CP 在环内停住
+
+- 面板 ASCII（44×22，avg=20）：有零星文字状 @ 分布（启动 logo/文字层），
+  不是主页图标网格。
+- 最后一次 swap 的 SURF id=2（1125x2436）：**几乎全空，avg=2**，仅中心
+  一小团 —— CA 的显示面还没画出 UI。
+- 内核：`SWEET GPU: submit 466 timed out (wptr=112 rptr=96 fence=0x1c4)`；
+  随后所有 submit 超时。**CP 只消费到环内偏移 96，剩 16 dword 不处理**。
+- 高置信怀疑：**环回绕/对齐**。submit 包在环尾被 NOP 填到 4095 后
+  wptr 归零，但 CP 的 RB_CNTL block=32B，跨回绕/未对齐的 IB 包可能让
+  CP 停住。下一次实验：
+  1. 超时时打印环内 96..127 的 16 个 dword，确认停住的是哪个包；
+  2. 把回绕策略改为“整包不跨尾”（尾留 ≥ need 的 NOP，且 32B 对齐），
+     或直接把 16KB ring 增大到 32KB/64KB（RB_CNTL 改 12/13）；
+  3. 同时打印 CP_HW_FAULT/RBBM_AHB_ERROR/ME_CNTL/GFSR 判 fault。
+- 另：首 8 笔 submit 成功、后段 19-BO 批次超时，与“复杂批次触发
+  某条命令”一致（也可能是 CP 等待内存值/IB size 单位问题，排在环
+  回绕之后验证）。
+- v634 镜像 `7ddaa67da2b7c93f`（= v633 内核 + sweetfbshot）。
+- 手机在 `sweetar=300` 后自动回 fastboot；用户睡眠中，无人值守循环
+  继续（一次一发、PON 0x06）。
