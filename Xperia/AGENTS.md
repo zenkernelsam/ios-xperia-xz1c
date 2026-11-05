@@ -9422,3 +9422,32 @@ CRASH backboardd pc 0x208ef9e70 ... far 0x30
      dyld 源码缺私有头，未编译成功）。
 - 红线不变：只碰 BH905ND69G；PON 0x06；一次一发；UFS 仅在重建 root
   时写；不删备份；电脑重启不影响手机自回 fastboot。
+
+## ★ v633 实测（2026-11-05 23:05）：CA GLES 全链路打通
+
+```
+SWEET SURF: sel6 id=0 port=0 in=0 -> 0xe00002f0   (CA 容忍 NotFound，继续)
+sweetgl: attachImage -> 1
+... shader/FBO/TexImage2D (691x12 纹理上传) ...
+SWEET GPU: submit seq=1..8 ibs=1 wptr=482..538   (CP 提交成功)
+SWEET FB: swap 3/6/10/12/17/25 ... layer 0 surface 2/3 1125x2436 BGRA
+CRASH backboardd: 0 次
+```
+**关键修正**：IOSurfaceRoot `sel6`（无参数）应返回 **kIOReturnNotFound**，
+而不是 default 的“成功+零输出”。CA 对 NotFound 有正确处理；对
+“成功但返回 0 端口”会解引用 NULL+0x30 崩溃（v630/v631/v632 的崩因）。
+- 现在：CA 用 Mesa GLES 渲染、CP 实际提交、SwapEnd 呈现，
+  backboardd 不再崩溃。
+- 面板是否已显示 UI 待视觉确认（下一靴开 sweetfbshot 抓 ASCII）。
+
+## 下一步（复活后第一件事）
+
+1. 打包 v634 = 内核 v633 + cmdline 加 `sweetfbshot=1800
+   sweetfbshot_surface=1`（make_v633.sh 改输出名即可），发射后读 COM 的
+   `SWEET FB SHOT|` 与 `SURF|` ASCII：
+   - 若 SURF/面板出现锁屏/主页 → 目标达成，接着做触控与稳定性；
+   - 若仍是 console/logo → 查 directPresent/swap 拷贝路径与
+     SpringBoard 首帧。
+2. 若 UI 已出但无触控：触控链路之前已验证（v483），确认 SpringBoard
+   接收即可。
+3. 保留 v633 镜像 `6f8cb0f1` 作为 GLES 里程碑基线。
