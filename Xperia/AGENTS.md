@@ -9606,3 +9606,11 @@ SWEET FB: swap 3..57 ... ; 1000/2000 swaps 计数正常
   启动 ~1–3 分钟即可从 `SWEET FB SHOT/SURF` 或串口 `frame` 判读。
 - 若仍停在 logo：下一手查 SpringBoard 线程栈（`sample`）与
   `com.apple.purplebuddy`/launchd 日志，或对 LiveBoard 属性补 sel 79。
+
+## v638 后备（呈现 A/B，已打包未发射）
+
+- `research/shim-4k-v638-direct2-boot-gzdtb.img` sha **ac7993f4a86d9b29**
+  = 与 v637 同内核/cmdline，仅 `sweetfb_direct=2`（走 directPresent 的
+  MDP 硬件缩放 1125x2436→720x1280，替代 CPU 拷贝，针对 4 连 logo）。
+- 发射顺序：先 v637（验证 gl4 是否直达锁屏/主页）；若主页出现但 4 连
+  平铺影响判读/使用，再发 v638 做呈现 A/B。
