@@ -9722,3 +9722,14 @@ SWEET FB: swap 3..57 ... ; 1000/2000 swaps 计数正常
   （已传回，与 Mac 同源；刷前可再核对大小 12,195,431,400B）。
 - 断电后的顺序：v644（5 分钟）→ 若 RPM 恢复且呈现正确 → 刷 gl5 →
   v645 长跑 → 盯 `SWEET FB SURF/SHOT`、`SMP lsd`、`exec SpringBoard`。
+
+## RPM 重试结果（10:04）
+
+- 09:43 与 09:58 两次 v644（中间在 fastboot 静置 9 分钟）仍是
+  `version handshake timeout`，GPU 时钟 -1，未进 userland；
+  两次均在 sweetar=300 后经 PON 0x06 **自动回到 fastboot**（路线可靠）。
+- 结论：插拔 USB / bootloader 重启都无法复位 RPM；RPM 固件/通道需要
+  **整机断电**（长按电源到完全关机，或拔电池）才能恢复。
+- 手机现在安全停在 fastboot（BH905ND69G），未再发射。
+- 用户回来后：长按电源 ~15–20s 完全关机 → 按住音量上插 USB 回 fastboot
+  → 先发 v644 验证 RPM；恢复后按 v644 → 刷 gl5 → v645 长跑。
