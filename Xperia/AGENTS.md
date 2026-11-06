@@ -9816,3 +9816,19 @@ SWEET FB: swap 3..57 ... ; 1000/2000 swaps 计数正常
 - 回收站**未清空**（用户选择先留着，可恢复）。
 - macOS 清理推迟到用户回家重启后（dxb/build 573M、mesa 517M、
   mesa-ios 120M、/tmp/ipsw64 89M、rootwork 大 simg 待议）。
+
+# ============ 2026-11-06 21:20 gl5 已刷 + 交接文档 ============
+
+- **gl5 已刷入 userdata**：`ios16-root-lilac-gl5.simg`
+  （12,195,431,400B，sha256 **e9bf1547b6a7e9a33b51c2749c643bc2**），
+  `fastboot flash userdata` 24 段 OK（371s）。gl5 = gl4 去掉 migration-skip，
+  让 datamigrator 首靴正常跑一次（Setup 仍跳过）。
+- 刷完 USB 再次假死（`????????????`）；**先拔插数据线**再做后续。
+- **v648** `shim-4k-v648-gl5long-boot-gzdtb.img` sha **0d88bc0cc7843377**
+  （kernel v647：norpm + async + CPU CA；`sweetar=7200`）——gl5 长跑用。
+- **安全锁**：新增 `research/guarded_xperable.sh`，所有 xperable 调用
+  必须经过它（fastboot 唯一 + libusb 唯一 + 序列号匹配），
+  post_rpm_gl5.sh / retry_rpm_loop.sh 已改走它。
+- **交接文档**：`D:\Desktop\Git\Patch\Xperia\HANDOVER-2026-11-06.md`
+  （一句话现状、两个卡点证据、镜像/脚本清单、one-shot 命令、构建/坑）。
+  接手的师傅可直接按第 6 节执行。
