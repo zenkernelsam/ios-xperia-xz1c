@@ -25,7 +25,7 @@ for cycle in $(seq 1 30); do
 		continue
 	fi
 
-	P=$( (./guarded_xperable.sh -B -U -s 0xf49880 -x -4 -6 2>&1) )
+	P=$( (research/guarded_xperable.sh -B -U -s 0xf49880 -x -4 -6 2>&1) )
 	C=$(echo "$P" | grep -c 'patched successfully')
 	if [ "$C" -ne 2 ]; then
 		log "cycle $cycle: patch $C/2 - stop for manual check"
@@ -36,7 +36,7 @@ for cycle in $(seq 1 30); do
 	powershell -ExecutionPolicy Bypass -File research/read_com_once.ps1 \
 		-Seconds 330 -Out "$TMP/rpm_cycle_$cycle.log" >/dev/null 2>&1 &
 	CAP=$!
-	(./guarded_xperable.sh -I "../$IMG" -1 -c boot -1) >> "$LOG" 2>&1
+	(research/guarded_xperable.sh -I "../$IMG" -1 -c boot -1) >> "$LOG" 2>&1
 
 	# wait for the PON 0x06 return to fastboot
 	back=0
