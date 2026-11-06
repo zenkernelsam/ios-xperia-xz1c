@@ -9707,3 +9707,18 @@ SWEET FB: swap 3..57 ... ; 1000/2000 swaps 计数正常
 - `/tmp/ipsw64/ipsw`（x86_64 v3.1.742），缓存取自 root 镜像
   `/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64`；
   `ipsw dyld a2s <cache> <addr - slide>`（主程序用 `addr - mh + 0x100000000`）。
+
+## 待断电后的弹药（2026-11-06 09:35 已打包）
+
+- **v644** `shim-4k-v644-scaler-boot-gzdtb.img` sha **512e44f888b4c386**
+  （kernel v644：scaler 对齐修复 + copy 诊断 + 20s 洋红/青闪屏探针；
+  direct=2 xf=8 sweetar=300）——用于断电后第一发快速验证
+  RPM/缩放呈现是否恢复。
+- **v645** `shim-4k-v645-longmig-boot-gzdtb.img` sha **cceb655c06105278**
+  （kernel v645：去掉闪屏/颜色探针，保留 scaler 修复与 copy 诊断；
+  direct=2 xf=8 sweetar=7200）——配合 gl5（迁移版 root）做 2 小时长跑，
+  让 datamigrator/LaunchServices 完成首靴建库。
+- gl5：`D:\Desktop\Git\ios-xperia-xz1c\research\ipsw-x\ios16-root-lilac-gl5.simg`
+  （已传回，与 Mac 同源；刷前可再核对大小 12,195,431,400B）。
+- 断电后的顺序：v644（5 分钟）→ 若 RPM 恢复且呈现正确 → 刷 gl5 →
+  v645 长跑 → 盯 `SWEET FB SURF/SHOT`、`SMP lsd`、`exec SpringBoard`。
