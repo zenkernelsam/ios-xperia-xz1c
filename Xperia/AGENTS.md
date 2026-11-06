@@ -9801,3 +9801,18 @@ SWEET FB: swap 3..57 ... ; 1000/2000 swaps 计数正常
 - 触控：RMI4 已内置，`sweetrmi4=1 sweetrmi4delay=60` 已进 v646/v647。
 - Wi-Fi/BT：SWEET 内核无 PCIe/SDIO/UART BT 驱动栈，短期不做。
 - 显示：v643 已确认写屏有效；scaler 对齐修复在 v644+，断电后实机验证。
+
+# ============ 2026-11-06 14:20 磁盘清理（用户要求进回收站） ============
+
+- Windows %TEMP%：187 个文件约 832MB（kernel_v*.macho、*.mjpeg、com17_*.log、
+  cam_*.jpg、patch/fix 脚本等）→ 回收站；qoder-cli 任务日志保留。
+- research/shim-4k-v*.img：回收 173 个（3.03GB），保留 10 个：
+  v338 容器、v450/v462/v483 基线、v633/v637 里程碑、
+  v644/v645/v646/v647 当前用。
+- WSL：/root/.cache 打包 16MB → Windows 回收站后清空；/tmp 仅系统目录。
+- shim 构建残留：12 个 .o/旧 check 目录 → 回收站。
+- Windows ipsw-x：回收 gl/gl2/gl3 三个 12GB simg（共 34GB）；
+  保留 gl4（已刷）、gl5（待刷）、ios16-root-lilac.simg（基线）、16GB raw。
+- 回收站**未清空**（用户选择先留着，可恢复）。
+- macOS 清理推迟到用户回家重启后（dxb/build 573M、mesa 517M、
+  mesa-ios 120M、/tmp/ipsw64 89M、rootwork 大 simg 待议）。
