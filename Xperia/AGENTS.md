@@ -9614,3 +9614,47 @@ SWEET FB: swap 3..57 ... ; 1000/2000 swaps 计数正常
   MDP 硬件缩放 1125x2436→720x1280，替代 CPU 拷贝，针对 4 连 logo）。
 - 发射顺序：先 v637（验证 gl4 是否直达锁屏/主页）；若主页出现但 4 连
   平铺影响判读/使用，再发 v638 做呈现 A/B。
+
+# ============ 2026-11-06 08:10 【根因：SpringBoard 卡在 LaunchServices 重建数据库】 ============
+
+## 符号化实锤（v637 与 v636 同一卡点）
+
+用 ipsw 对动态共享缓存做 a2s（unslid = 运行时地址 - slide）：
+
+- v637 SpringBoard t1：
+  `_mach_msg2_trap` ← `_xpc_connection_send_message_with_reply_sync`
+  ← `___LAUNCH_SERVICES_IS_RESEEDING_ITS_DATABASE_AND_MAY_BLOCK__`
+  ← `__LSCopyServerStore` ← `_LSContextInitCommon`
+- v636（迁移跑完那轮）同一链：`_LSCopyServerStore` → 重播种标记 → 同步 XPC。
+- 即：**SpringBoard 启动时同步等 lsd；lsd 正在重建 LaunchServices 数据库，
+  不回复**。历史上“hello 约 30 分钟”很可能就是这段重建耗时。
+
+## 旁证
+
+- 日志里 **installd 从未 exec**（`exec installd` 0 次）；lsd 建库通常要经
+  MobileInstallation/containermanagerd 查应用容器。
+- gl4 把数据迁移整个跳过后，`/private/var/containers` 只有空目录、
+  `/var/mobile/Library` 几乎为空（只有我们种下的 5 个 plist），
+  LaunchServices/FrontBoard 数据库全不存在 → 首靴必然会重建。
+- gl3（v636）虽然跑过迁移画面约 60 分钟，但 sweetar 到点复位，
+  是否真正完成未知；那轮之后同栈仍卡。
+
+## 符号化方法（可复用）
+
+- 工具：`/tmp/ipsw64/ipsw`（v3.1.742 x86_64，Mac 是 x86_64），
+  缓存来自 root 镜像：`/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64`。
+- `ipsw dyld a2s <cache> <addr - slide>`；主程序地址用 `addr - mh + 0x100000000`。
+- atos 不能直接吃 split cache；ipsw 可以。
+
+## 下一步（v639 诊断 + gl5 迁移版）
+
+- v639 `shim-4k-v639-scaled-boot-gzdtb.img`（**已改为 sweetar=600**，
+  sha **ecc373b52bfab690**）：内核 v635 + 呈现修复
+  （direct=0 强制拷贝路径 + `sweetfb_xf=8` 整幅缩放）+ 采样
+  `SpringBoard,backboardd,lsd,frontboardd`。
+  08:41 复位后发射，10 分钟拿到 lsd/frontboardd 的栈，确认它在扫盘、
+  等 installd，还是等别的服务。
+- gl5 `ios16-root-lilac-gl5.simg`（12,195,431,400B，已从 Mac 传回）：
+  = gl4 去掉 `com.apple.migration.plist`，**让 datamigrator 正常跑一次**
+  （建容器/LS 数据），Setup 仍然跳过。若 lsd 栈显示缺容器/installd，
+  刷 gl5 并以 sweetar=5400 长跑。
