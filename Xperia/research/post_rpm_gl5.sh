@@ -27,12 +27,12 @@ if ! timeout 20 fastboot -s BH905ND69G getvar version-bootloader 2>&1 | grep -q 
 	exit 4
 fi
 
-P=$( (cd unlock && ./xperable.exe -B -U -s 0xf49880 -x -4 -6 2>&1) )
+P=$( (./guarded_xperable.sh -B -U -s 0xf49880 -x -4 -6 2>&1) )
 C=$(echo "$P" | grep -c 'patched successfully')
 log "patch $C/2"
 if [ "$C" -ne 2 ]; then echo "patch failed"; exit 5; fi
 
-(cd unlock && ./xperable.exe -I "../$IMG" -1 -c boot -1) >> "$LOG" 2>&1
+(./guarded_xperable.sh -I "../$IMG" -1 -c boot -1) >> "$LOG" 2>&1
 log "v645 booted; 2h capture running"
 powershell -ExecutionPolicy Bypass -File research/read_com_once.ps1 \
 	-Seconds 7200 -Out "$TMP/com17_v645.log" >> "$LOG" 2>&1
