@@ -9774,3 +9774,30 @@ SWEET FB: swap 3..57 ... ; 1000/2000 swaps 计数正常
   驱动栈（无 PCIe/SDIO/UART BT 主机），属于大工程，先不做。
 - 显示：v643 已证明面板写屏有效；呈现缩放的 scaler 对齐 bug 已在 v644 修，
   待 RPM 恢复后实机验证。
+
+## 13:30 事故：停止循环时残留的一发导致“卡死内核”（需断电）
+
+- 停掉 retry_rpm_loop 后，它最后 cycle 的子进程仍在 13:29-13:30 发出了
+  一发 v644；该靴 RPM 已死，**ZAP/SCM 把启动线程卡住**，sweetar 到点也没
+  复位（很可能控制台/锁被卡住的线程占据）。手机不在 fastboot，串口仍能
+  采样（`SMP --- sample` 持续），但 userland 永远不启动。
+- 教训：①停自动化时要确认没有 in-flight 的 boot 子进程；②**GPU 探测不能
+  同步阻塞 bsd_init**。
+- 处理：用户回家断电后即可恢复；顺序同前。
+
+## v646/v647（已打包，等断电后可用）
+
+- v646 `shim-4k-v646-cpu-boot-gzdtb.img` sha **b0799f761da95bfb**：
+  `sweetgpunorpm=1`（probe 入口直接返回，不进 SCM）+ 无 sweetenv
+  （CPU 版 CA）+ 触控/呈现参数。
+- v647 `shim-4k-v647-async-boot-gzdtb.img` sha **00eb6ffd66afd28c**：
+  在 v646 基础上 `sweetgpuasync=1` —— `sweet_gpu_probe_start()` 用
+  `kernel_thread_start` 把 GPU probe 放后台，bsd_init 立即继续；
+  任何 SCM/GPU 挂死都不会再拖死 userland。
+- 用途：RPM 再次异常时，仍能进 userland 测触控/CPU 呈现/LS 进度。
+
+## 外设与后续（回答用户）
+
+- 触控：RMI4 已内置，`sweetrmi4=1 sweetrmi4delay=60` 已进 v646/v647。
+- Wi-Fi/BT：SWEET 内核无 PCIe/SDIO/UART BT 驱动栈，短期不做。
+- 显示：v643 已确认写屏有效；scaler 对齐修复在 v644+，断电后实机验证。
