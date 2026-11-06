@@ -9733,3 +9733,44 @@ SWEET FB: swap 3..57 ... ; 1000/2000 swaps 计数正常
 - 手机现在安全停在 fastboot（BH905ND69G），未再发射。
 - 用户回来后：长按电源 ~15–20s 完全关机 → 按住音量上插 USB 回 fastboot
   → 先发 v644 验证 RPM；恢复后按 v644 → 刷 gl5 → v645 长跑。
+
+# ============ 2026-11-06 13:35 RPM 死锁分析 + v646 CPU 路径 ============
+
+## 为什么热重启救不了 RPM（代码层结论）
+
+- RPM 是 CX/常电域固件，热重启（XNU reset、bootloader reboot）不重载
+  RPM 固件；整夜 10+ 轮重试全部 `version handshake timeout`
+  （`txt=0`，RPM 完全不消费 AP2R），只能整机断电（冷启动）恢复。
+- 想用“直接写 GCC 时钟”绕过 RPM（像 v593 的 SMMU 三路时钟）**对 CE1 不成立**：
+  - vendor `xiaomi-clock-gcc-8998.c`：CE1 是
+    `DEFINE_CLK_RPM_SMD(ce1_clk, … RPM_CE_CLK_TYPE, CE1_CLK_ID)`，
+    由 RPM 固件控制；
+  - AP 侧 `gcc_ce1_ahb_m_clk` / `gcc_ce1_axi_m_clk` 是 **dummy**，
+    AP 没有可直接开关的 CE1 CBCR 映射。
+  - ZAP 认证需要 CE1；RPM 死 → `zap load begin` 之后 SCM 卡死，
+    整机进不了 userland。
+- 因此“RPM 死时跳过 GPU（而不是卡死）”是唯一能继续推进的代码改动。
+
+## v646（构建中）：RPM 故障时跳过 GPU，CPU 版 CA 启动
+
+- `bsd/dev/sweet_gpu.c`：probe 入口新增 `sweetgpunorpm=1`
+  （打印 `SWEET GPU: disabled for this boot` 并直接返回，不碰 SCM/GPU）。
+- 启动 cmdline：**去掉 sweetenv 注入**（backboardd 不加载 sweetgl，
+  走 CA 的 CPU 渲染，与 ios-sweet v14 拿主页的路径一致）、
+  `sweetgpunorpm=1`、`sweetar=1800`、`sweetrmi4=1 sweetrmi4delay=60`、
+  `sweetfb_noconsole=1 sweetfb_direct=2 sweetfb_xf=8`、
+  `sweetfbshot=1800 sweetfbshot_surface=1`、
+  `sweetsample=SpringBoard,backboardd,lsd,frontboardd,iconservicesagent`。
+- 目的：RPM 仍死的情况下先进 userland，验证
+  ①触控（RMI4）②CPU 版 CA 的呈现（scaler/copy）③LaunchServices 进度。
+- 之后等用户回家断电 → RPM 恢复 → v644 验证 GPU 缩放呈现 →
+  刷 gl5（migration 版）→ v645 长跑拿主页。
+
+## 外设现状（用户问 Wi-Fi/蓝牙/触屏）
+
+- 触控：RMI4 驱动已有（v483 实机验证），近期启动只是默认关；
+  v637 起已加 `sweetrmi4=1`，v646 可直接验证。
+- Wi-Fi（BCM43455，PCIe/SDIO）与蓝牙（UART）：SWEET 内核**没有**对应
+  驱动栈（无 PCIe/SDIO/UART BT 主机），属于大工程，先不做。
+- 显示：v643 已证明面板写屏有效；呈现缩放的 scaler 对齐 bug 已在 v644 修，
+  待 RPM 恢复后实机验证。
