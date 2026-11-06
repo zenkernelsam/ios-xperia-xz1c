@@ -9658,3 +9658,52 @@ SWEET FB: swap 3..57 ... ; 1000/2000 swaps 计数正常
   = gl4 去掉 `com.apple.migration.plist`，**让 datamigrator 正常跑一次**
   （建容器/LS 数据），Setup 仍然跳过。若 lsd 栈显示缺容器/installd，
   刷 gl5 并以 sweetar=5400 长跑。
+
+# ============ 2026-11-06 09:25 显示路径实验 + RPM 卡死 ============
+
+## 已确认的显示事实（v642/v643 探针）
+
+- vinfo：`720x1280 depth 24 rb 2160 base 0xfffffff0a4f00000 phys 0x9d400000`，
+  与 PE video/我们的 fPixels 同一 PA。
+- v643 在 vsync 里整屏填洋红/青（`SWEET FB: flash probe magenta/cyan`）
+  → 摄像头看到**满屏洋红**：**面板确实扫描 0x9d400000，XNU 写屏有效**。
+  之前的“4 连 Apple logo + 控制台文本”就是该缓冲区里的控制台画面/启动图，
+  不是面板不刷新。
+- 但注意：洋红只覆盖了画面的一部分（控制台重绘区之外），说明控制台仍在
+  绘制；`sweetfb_noconsole=1` 的静音要在 present 之后才生效。
+
+## directPresent 的真实 bug（v638 实锤）
+
+- `sweetfb_direct=2` 的 scaler 路径一直没跑：`pa = base + oy*bpr + ox*4`
+  里的 `ox*4` 使地址低 4 位为 8，被 `(pa & 0xf)==0` 的对齐检查拒掉。
+- v644 修复：mode 2 用 surface 基址做对齐检查（不再加中心偏移），并加
+  `SWEET FB: copy ...` 诊断（前 8 次）看拷贝路径实际参数与落点像素。
+
+## LaunchServices 深挖（v641/v639 采样）
+
+- SpringBoard：`_LSContextInitCommon` → `_LSCopyServerStore` →
+  “RESEEDING ITS DATABASE” 同步 XPC 等 lsd。
+- lsd（v639）：`+[ISIconManager sharedInstance]` → `_init` 同步 XPC 等
+  IconServices agent（iconservicesagent 已 exec，但不回）。
+- lsd（v641）：主线程在 `-[_LSInstallProgressService performJournalRecovery]`
+  的 `dispatch_sync` 里等（`__dispatch_sync_f_slow` → `_kevent_id`）。
+- 即 **首靴的 LS 数据库重建 + 安装日志恢复把启动链锁死**；
+  gl4 跳过了迁移、/var 几乎是空的，这两步必然发生。
+- gl5（= gl4 去掉 migration-skip，让 datamigrator 正常跑一次）镜像已备好
+  （12,195,431,400B，sha 未记；在 Mac rootwork 与 D 盘 ipsw-x 各一份）。
+
+## RPM 卡死（09:10–09:25）
+
+- v644 连续 3 靴 `version handshake timeout`，`txh=8 txt=0 rxh=0 rxt=0`，
+  `gpu clocks xo=-4 ce=-4 aggr2=-4` → `rpm gpu clocks -> -1`。
+- 试过：sweetrpmreset（清零 4 个游标）、bootloader reboot、多次重发，
+  均无效。RPM 固件/通道需要**整机断电**（电池拔插/长按电源）才能复位；
+  用户不在，先停在 fastboot 等。
+- RPM 恢复前 GPU/CA 链路不可用，显示实验暂停；LS 迁移实验不依赖 GPU，
+  但同样受“无人拔电”限制。
+
+## 符号化方法（已装好，可复用）
+
+- `/tmp/ipsw64/ipsw`（x86_64 v3.1.742），缓存取自 root 镜像
+  `/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64`；
+  `ipsw dyld a2s <cache> <addr - slide>`（主程序用 `addr - mh + 0x100000000`）。
