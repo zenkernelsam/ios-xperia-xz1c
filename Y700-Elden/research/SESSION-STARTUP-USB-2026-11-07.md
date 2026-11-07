@@ -92,3 +92,30 @@ ELDEN_USB: CDC started DMA=8e9cca00; awaiting PC DTR; no SMMU writes
 - 恢复件：`signing/phase5_resign/boot_signed.img`（SHA `8b8e72da…`，stock testkey）。
 - 第二发候选 `autostart/`（`f452ebd4…`）备用，未刷。
 - 监听原始日志目录：`edl_work/usb-logs/`。
+
+## 实机判卷结果（authblob 变体，session 同 manual 件）
+
+`startup-authblob-signed.img`（SHA `c264290c…`，`1738713600@0`）：
+
+- **`import_iboot_forwarded_roothash:3491: importing root hash (basesystem ? 0)...`
+  成功打印，无 `could not retrieve`/ENOENT**——`system-volume-auth-blob` 修复生效。
+- OS/SystemOS 两卷 verify+publish 全过，`AMFI: finished: 1 0`。
+- **仍 panic `Failed to mount root device @IOKitBSDInit.cpp:984`**，语义升级为：
+  `waitForService(boot-uuid-media)` 超时——**没有任何服务把 `boot-uuid-media`
+  认领到 OS 卷**。roothash 过了，manifest（`Ap,SystemVolumeCanonicalMetadata`
+  = `044-76040-038.dmg.mtree`，24MB IM4P `msys`）或其它 SSV 校验件还缺。
+- 屏照：`edl_work/authblob-20261107/device-mountroot-panic.jpg`。
+
+## 第二关诊断与新资产（2026-11-07 下午，Windows 离线）
+
+- 抓到 OS mtree：`edl_work/root-hash-20261107/044-76040-038.dmg.mtree`
+  24,102,932B，sha384 `1a9ff873…` 对 BuildManifest（zip range，`msys` IM4P）。
+- 反汇编地图：import 函数→`/chosen/system-volume-auth-blob`（唯一 DT 取件），
+  之后走 `IOAPFSPreBootDevice`；`handle_eval_roothash`/`handle_fsioc_graft`/
+  `validate_payload_and_manifest` 在隔壁；内核无 `Ap,SystemVolumeCanonicalMetadata`
+  字符串——manifest 取件通道未定型（manifest-properties 属性 / memory-map /
+  preboot 卷 / trustcache 伴随，四候选见交档 §3）。
+- `/chosen` 差距清单 + Pandora 可抄值（`BNCH`、`mix-n-match-*`、
+  `effective-security-mode-ap`）已列。注意 `boot-manifest-hash` **不要**预注入：
+  本内核 `native_owner_publish_boot_manifest` 会自算写入。
+- **完整交档：`research/HANDOVER-MOUNTROOT-MANIFEST-20261107.md`（交师傅）。**

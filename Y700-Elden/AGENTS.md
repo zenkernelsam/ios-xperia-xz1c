@@ -1,112 +1,19 @@
 # AGENTS.md — Lenovo Legion Y700 Gen4 (TB322FC / elden) 工作日志
 
-## 当前状态（2026-11-07，断线后的离线启动/USB候选已交付）
+## 当前状态（2026-11-07 下午，挂根第二关已定位——交师傅）
 
-**先读**`research/HANDOVER-STARTUP-USB-CANDIDATES-20261107.md`及
-`research/AUTONOMOUS-XNU-DEBUG-LOOP-20261107.md`。用户睡前明确断开平板、改做离线，
-之后没有再访问或写入设备。今晚最终硬件目标为真实挂根/用户态＋PC串口日志，尚未验收，不标Goal完成。
+**先读 `research/HANDOVER-MOUNTROOT-MANIFEST-20261107.md`**（全证据+反汇编地图+修法候选）。
 
-- 最后现场：`ipados-6g-entry-20261107/boot-signed.img`（87ab466b…）在boot_a；
-  用户确认6GiB下仍status0/windows2，且panic字符不重复。随后用户回fastboot并断线。
-- **推荐明天首发**：`edl_work/startup-candidates-20261107/manual/boot-signed.img`，SHA256
-  `b0e9511be64f9d9231c2950516f857c3e61218f07abc5667d2df174fb5844255`；session `02e0a963035676e7`。
-- 自动倒数件：`edl_work/startup-candidates-20261107/autostart/boot-signed.img`，SHA256
-  `f452ebd40f0c664ca9bb07a569970d51ccc48019719afebc13b209c0e935f910`；session `3d6093d65eec3b14`。
-  两件96MiB、boot1738713600@0，RSA/data/stock Prop/真实FAT组件审计通过，**都未刷、未实机**。
-  手动菜单设计为120秒默认Power off；自动件8秒入首项，不能混称已具备自动回fastboot闭环。
-- 新kernel源码d56d20cf…，签名派生9f8d3109…，老FD/128B Shim/56MiB FAT不变；6GiB内存，
-  原TrustCache两模块和已有4处受原字约束的用户态内存修补保留。
-- 新UFS根发布验证：完整OS/SystemOS SHA对版→生成并保护约70MiB逐4KiB散列→后续每块读校验；
-  活IOMedia还必须UUID、只读状态、真实已验证提供者祖先匹配。无未知UUID或无验证发布绕过。
-  SystemOS原生只读union及owner image-set路径编译启用；Data用新512MiB APFS RAM种子。
-- Data种子只取原OS初始private/var和空运行目录，39文件/1symlink，无个人账号/密钥；每次重启丢失。
-  packed1007712B/SHAeb99e737…，实际C解包完整还原512MiB/SHA81048949…及负例通过；
-  设备端权限/服务初始化未验。UFS仍READ_ONLY=1，不是持久化iPadOS Data。
-- USB CDC代码已编译：通用MIT核心原字节参考在research/qcom-usb-core-20261107；
-  独立elden继承态适配，不修改姊妹项目的private-DMA适配器。准确SM8750资源在soc头文件；
-  要求已供电/DEVICE/64B cache line/可达连续DMA/唯一SID40 identity，无GCC/GPIO/SMMU写入或冷初始化主张。
-  成功后配置DWC3和已核对的QSCRATCH。128KiB非阻塞日志环、CPU绑定轮询、有界panic TX drain。
-  **USB硬件状态/枚举未验**；必需模式失败会报ELDEN_USB qualification，不能用SID60成绩代替SID40。
-- PC工具`edl_work/elden_usb_console.py`默认离线；显式listen匹配1209:7004/ELDEN-XNU，DTR/150ms超时。
-  ping/status只读；reboot/fastboot明确未资格化。已做候选session绑定和PID1真实EL0 syscall观察，
-  必须两次相隔至少10秒的健康status＋无panic才记启动观察；仅出现launchd文字不算。
-- 主机实际两镜像哈希/块校验、DWC3协议/边界/高DMA、环队列、权限/故障拒绝、session状态门通过；
-  最终ARM64调用点和12个所需符号均核过，13区porting检查通过；无QEMU、无推送。
-  报告`edl_work/startup-candidates-20261107/audit.json`及同目录callsite-audit.json。
-- 旧Android密文/metadata/密钥材料及stock boot恢复件继续保留。旧联想账号/Wi-Fi恢复留后续；
-  KShimC成果未删，新的Android环境下其KSU watcher是否仍在尚未复验。
-
-## 当前判卷件（2026-11-07，panic去重源码版已刷；待用户回来验屏）
-
-boot_a已换`edl_work/ipados-console-entry-20261107/boot-signed.img`，SHA256
-`6532da22bd197eb378f758854033423a1bb76bebc0c09eb51a1336516a0dfeef`，96MiB，boot1738713600@0。
-fastboot指定HA2A1PT2→COM7/05c6:9008/location1-5，读取LUN4主GPT/CRC与boot_a边界后写入；
-目标基准9cb08e…摘要匹配，delta2335块，完整设备SHA匹配后reset。未改GPT或根分区。
-仅新增`elden-panic-console-alias.patch`：两条consdebug输出在PE_kputc等于console_write_unbuffered时
-跳过第二条同目标输出；普通console、panic buffer及未来独立serial/USB sink保留。
-实际修后函数17个native host分发测试通过，无QEMU；新source kernel7d50eae3…/派生95e8869c…。
-老FD/ADT464f1053…/菜单/256MiB保持。**尚未验证真机去重**；用户洗澡前已要求保持工作，回来选第一项检查字符。
-EFI可用内存照片已得到：高址0x8c0000000＋0x340000000（13GiB）；实际分配仍待验。
-已装DarwinBoot确切PE指令验证窗口上限8GiB，native4KiB bootstrap预留16页按6GiB设计，
-不能由13GiB空闲快照直接推出12/16GiB可引导。详见`research/MEMORY-WINDOW-LIVE-20261107.md`。
-
-## 当前判卷件（2026-11-07，根镜像已落盘；新LUN0内核读根头通过）
-
-**boot_a当前为**`edl_work/ipados-readcheck-entry-20261107/boot-signed.img`，96MiB，SHA256
-`9cb08e1d9ef48803b69d37bc923c40119b5489c5333f8b7fe7c777c2c713ae8d`。
-boot1738713600@0、独立RSA/data/stock Prop检查通过，ADB刷入后全像SHA匹配，已重启。
-Mac新`elden-ufs_ipados_defconfig` build=0/restore=0；source kernel4bc7186a…，蓝带/原AMFI诊断派生81fc05fc…。
-源修复`sheng-ufs-elden-mmio-load.patch`强制read32为定址LDR，仍完整SID唯一性检查、只读UFS。
-老FD不变，56MiB FAT，已验ADT464f1053…不变。本轮没有QEMU/入口仿真。
-菜单第一项`ELDEN IPADOS ROOT CHECK - LUN0`，probe10/native-ufs-lun0、编译目标ipados；
-**用户照片已确认SHNGROOT manifest status0/windows2**，partition=ipados，first=0xcd4f700/
-last=0xed4f7fa、LUN0 last=0xed4f7ff均与GPT一致。magic474e4853/544f4f52即SHNGROOT；
-SID60 slot0 CB0、no SMMU writes。是probe10预期诊断panic，不是data abort，**尚未挂根/进入用户态**。
-证据`device-rootcheck-original.jpg`/`device-result.json`随镜像保存。新的源码定址LDR实机回归通过。
-另有`Available memory - read only`，复用ae8e5938…/31744B EFI内存报告；当前仍256MiB诊断配置。
-Android实测MemTotal15517668KiB，System RAM分多段，高地址0x8c0000000..0xbffffefff约13GiB，
-不能从低地址直接宣称连续16GiB；EFI分配图待验。证据在root-install-20261107/android-iomem.txt。
-此前Android重启保留setup/root已机器与用户双重确认，旧账号/Wi-Fi恢复留待后续，原密文备份保留。
-回Android可恢复stock boot8b8e72da…；原kernel-less TWRP依赖stock Linux boot，不把此次XNU菜单当作已验救援链。
-
-## 当前状态（2026-11-07，128GiB分区已落地；Android原数据保留未通过）
-
-**本轮续：普通Android与root已确认。** zygote=running、boot_completed=1、TWRP属性空，green/locked。
-重装原配套KernelSU32525-2（APK SHA14170814…），管理器显示Working LKM，Shell授权后`su -c id`=uid0。
-已重新disable-user联想OTA。设备现有四份AVB签名元数据独立RSA通过，index/location仍严格等于
-boot1738713600@0、recovery1@0、vbmeta0@0、vbmeta_system1772668800@0；父chain位置3/1/2未变。
-证据`edl_work/root-install-20261107/avb-current/report.json`，这不是RPMB floor读数。
-用户后来明确希望恢复旧联想账号/Wi-Fi，因此旧数据恢复任务保留；不得删除旧密文/metadata/密钥材料备份。
-当前F2FS UUID与缩容前后原UUID相同，不能仅凭初始设置界面断言重新mkfs；原因仍需调查。
-**根镜像已完整写入并验证。** `edl_work/root-install-20261107/result.json`中
-device_written和complete_device_sha256_verified均true；9,381,609,472B/SHA256
-`ae3c0e19e224c01a2291d1cd58da337062fd1240a3a089af1ccead4f591884c8`。
-Windows adb shell二进制stdin实测在0x1a（镜像byte220）截断；exec-in小32MiB哈希通过，但整像
-接收端报EIO/在90MiB断流。普通整像push也失败且自动删除临时文件，未保留其错误文本，原因未定。
-最终由`install_ipados_root_chunks.py`完成，128MiB adb sync块逐个SHA校验，再拼接到root拥有的磁盘暂存文件。
-完整暂存SHA通过后调用有界写入器，写ipados载荷→flush/失效缓存→全量校验→最后提交4KiB头→再次全量校验，全部通过。
-成功后已删除本轮临时上传块/暂存文件（旧userdata备份不动）。**重启复验通过**：正常Android/boot_completed1、
-zygote运行、green/locked、初始设置标记1、KSU管理器及uid0保留；再次完整读取8947MiB根像，SHA仍匹配。
-证据`root-install-20261107/post-reboot-verification.json`。**用户人工确认：正常进入桌面，没有再次初始化。**
-源内核新目标也在Mac编译中：
-`out/ipados-rootcheck-20261107/`；设备仓新增`elden-ufs_ipados_defconfig`及固定地址LDR源码patch，尚未实机验收。
-
-最新交接：`research/PARTITION-128G-LIVE-20261107.md`。本节覆盖下方历史“未分区/当前boot_a”表述。
-- 已完成原userdata有效块密文备份、逐extent校验和NTFS稀疏恢复像验证；metadata及软件密钥材料已备份。
-  证据`edl_work/prepartition-128g-20261106/`。没有导出硬件主密钥，不要把packed密文文件直接dd整刷。
-- 内核原地缩F2FS后两份superblock一致，实际209310803块，完整只读fsck exit0；缩容前后锁屏/CE账户数据库哈希一致。
-- LUN0 userdata=5972392..215283455（857338118144B，约798.46GiB）；新增ipados=
-  215283456..248838138（137439981568B，128GiB+1004KiB），unique GUID
-  `2c04d4b8-e95c-466a-9436-308318ea82c8`。主备GPT写后独立读回、CRC/互指通过；其他原条目保留。
-  证据`edl_work/partition-128g-20261106/`。旧GPT写入器已完成，勿重复运行或回灌旧布局。
-- boot_a已恢复原厂Linux签名件`signing/phase5_resign/boot_signed.img`，SHA8b8e72da…；
-  recovery_a仍a1033902…已验TWRP。boot1738713600@0，未升级签名地板。
-- **用户回报Android能开机，但回到出厂状态；原数据保留验收失败。** 用户接受先继续，后来要求保留恢复旧账号/Wi-Fi的任务；
-  仍保留全部备份。尚未取得重启后的文件系统/Android日志，不能断言发生了格式化或判定原因。
-  `sys.boot_completed=1`单独不足以证明Android：TWRP也设置它；早期启动成功判断已纠正。
-- HA2A1PT2完成首次设置并开启USB调试后，普通shell恢复；原配套管理器安装/授权后root已证。
-- 新ipados已写root.img，未挂根/进入iPadOS；XNU USB串口日志仍待实现。
-  Goal工具本次读回为paused，目标未完成；没有标complete或自行创建重复Goal。
+- **authblob 修复实机验证**：`importing root hash` 成功、无 ENOENT；
+  OS/SystemOS verify+publish+AMFI 全过。**仍 panic `IOKitBSDInit.cpp:984`**——
+  语义升级为 `boot-uuid-media` 无人认领（waitForService 超时），不是 mount 内部报错。
+- 下一格 = **manifest 件**：`Ap,SystemVolumeCanonicalMetadata` =
+  `Firmware/044-76040-038.dmg.mtree`（24MB IM4P `msys`）已抓回验 sha384，
+  存 `edl_work/root-hash-20261107/`；取件通道未定（manifest-properties/
+  memory-map/preboot 卷/trustcache 四候选，见交档 §3）。
+- boot_a 现 = `startup-authblob-signed.img`（`c264290c…`，`1738713600@0`）。
+- 诊断增强备选：boot-args 开 kIOLogServiceTree 可 dump 匹配链。
+- stock floor `1738713600@0` 全程未动；无 GPT/userdata 写入。
 
 ## 当前状态（2026-11-06，XNU＋UFS只读块路径实机通过）
 
