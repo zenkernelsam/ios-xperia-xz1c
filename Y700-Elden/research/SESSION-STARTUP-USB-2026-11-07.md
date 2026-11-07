@@ -36,6 +36,28 @@ Still waiting for root device
 panic(cpu0): Failed to mount root device @IOKitBSDInit.cpp:984
 ```
 
+### USB-only 条目第二发：CDC 链路实机证通
+
+屏上 `ELDEN_USB` 资格全过：
+
+```
+ELDEN_USB: SM8750 power=fa22f880 master=08080801 cfg=08080801 aggre=08080801
+ELDEN_USB: core=3313130 gctl=00102805 DMAwidth=64
+ELDEN_USB: SID40 slot=3 CB=3 smr=00000040 s2cr=3 cbar=1f080 sctlr=a0
+ELDEN_USB: CDC started DMA=8e9cca00; awaiting PC DTR; no SMMU writes
+```
+
+- **PC 侧枚举到 `USB\VID_1209&PID_7004\ELDEN-XNU`（COM13）**——DWC3 device
+  模式真实上线。
+- 随后同一 `Failed to mount root device` panic 杀内核，监听器未在窗口内
+  连上 → `usb-logs/` 无字节残留。**USB 无故障，只是 panic 抢了先。**
+- 屏照：`edl_work/startup-candidates-20261107/device-usbonly-panic.jpg`（待转存）。
+
+### 结论
+
+唯一阻塞 = `system-volume-auth-blob` DT 属性。修好它即同时解锁
+挂根 + USB 日志流（两者都在 panic 点之前就绪）。
+
 ### 根因与修法方向
 
 - `system-volume-auth-blob` = 真 iBoot 在 DT 里转交的 OS 卷根哈希凭证；
