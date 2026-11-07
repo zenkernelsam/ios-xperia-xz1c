@@ -17,6 +17,56 @@ curl -m 45 -o out.mjpeg "$CAM/video?1280x720"
 - `frame.jpg` 仅作视频流失败时的单次兜底。
 - 读图前把照片 rotate(90, expand=True)。
 
+## 当前状态（2026-11-07：串口主动返回 / 闭环离线版）
+
+- 用户要求今晚依然离线，明早自己测试。本轮未打开手机、COM、相机或 UFS；
+  只读了主机冲突进程（为空），完成源码/编译/回放/构建接口验证。
+- 新接口：`sweetloop=<16hex>` 启用；`loop TOKEN` 验证当前 CDC 与镜像；
+  `fastboot TOKEN` 只排队一次，独立线程正常关机/文件同步，再沿已验证
+  PON 0x06 + PSCI reset 返回。旧启动未带 sweetloop 时不启用该路径。
+- 当前通道是 USB CDC，启动链为 Sony ABL→shim→XNU，无 boot option 菜单。
+  CDC/内核失效时不能承诺指令返回；watchdog 保留兜底，不盲目重发 boot。
+- 主机：`research/lilac-loop/controller.py` 默认只离线验证；`--live` 才接设备。
+  默认一轮，上限五轮、总预算、unique BH905ND69G、COM≥10/VID1209PID1、
+  guard patch 2/2、一次 RAM boot、token/LIVE、日志快照+MJPEG+CSV、ACK+
+  健康fastboot后才继续。错误/RPM/失联/缺证据停止。取消用 Windows Job
+  Object 回收整棵子进程树；OS mutex 在 owner 结束后自动释放。
+- Debug内核编译通过（SHA `b1424d28a17f90df`）；C协议ASan/UBSan、23项
+  主机/控制器测试通过。真实 producer缓存/下载/打包验证通过；不变源码/
+  参数不假迭代。自由式模型改代码留给受信诊断接口，未启动独立模型代理。
+- 明早首验 v652 `0afa46d711579327`，token `c61643271b7b7268`，CPU/norpm，
+  watchdog180s。v653 CPU/QSEED long `4f6e6d7da1c0650c`；v654 GPU/EOP
+  `7d8900dce08128c0`（须RPM恢复）。镜像477/478/605字节完整参数，未上机。
+- **期限纠正**：旧v649～v651只请求7200s，旧bsd_init上限3600导致回退2700s；
+  新调试核已修到60～10800s。旧镜像原字节保留；以实际deadline日志为准。
+- 方案/入口/验收：`LILAC-CLOSED-LOOP-2026-11-07.md`；契约
+  `research/lilac-loop/AGENT-CONTRACT.md`。手机仍沿用gl5已刷/USB假死交接；
+  明早先停旧循环和COM读取器，再物理拔插，受控一次验收后才扩大循环。
+
+## 当前状态（2026-11-07：GPU / 显示离线优化）
+
+- **本轮全部离线**：未操作手机、串口、摄像头或 UFS。手机状态沿用用户
+  2026-11-06 交接：BH905ND69G，gl5 已刷，fastboot USB 端点假死；
+  下次实机前物理拔插一次线。RPM 常电域死锁和 LaunchServices 建库仍待验证。
+- 继续 **Mesa 24.3.4 Freedreno GLES**。Mesa 官方明确 Turnip 没有 A5xx
+  移植计划；A540 没有可直接用于本项目的官方 Turnip 后端。
+- 已修显示：BGRA/2880 与 RGB888/2160 拷贝冲突；软件双线性整幅缩放；
+  QSEED3 内建 bilinear `0x40034401`；SRC/IMG/scaler 状态恢复；扫描源
+  引用与 ASCII 跟踪；提前静音；30/60Hz 请求与绝对时间定时。按用户选择先铺满。
+- 已修 GPU：EOP `CACHE_FLUSH_TS` fence；首笔 seq 撞启动自检 1；共享
+  ring mutex/坏 IB 原子拒绝；短轮询后睡眠；selector16 按 BO.last_seq 同步；
+  提交日志限量；RPM 时钟失败不进 ZAP/PAS。新 GLES 库尚未安装到 gl5。
+- **额外打包坑**：CommandLine 只容 607 字节。v644/v645 的 sweetenv
+  库路径被截掉；v647/v648 的 sweetswipe 被截到 `sw`。mkpayload 现拒绝超长。
+- Mac 内核和 GLES 编译通过；ASan/UBSan 图像/边界测试、2 万次 ring
+  提交/回绕测试、镜像实际参数/五 blob/shim 字节审计通过。**未声称实机画质/FPS 改善。**
+- 新候选（请求2h，旧内核期限回退见上方纠正，旧基线不删）：v649 CPU 软件缩放/请求30Hz
+  `c9f3e29b71f75fef`；v650 CPU QSEED/请求60Hz `c7e18cd1d38ecadb`；
+  v651 GPU+EOP/完整注入 `0e2885d3e1c6e108`。GPU 版须 RPM 恢复后再测。
+- 报告：`GPU-DISPLAY-OFFLINE-2026-11-07.md`；完整源/patch/测试/新库/
+  SHA：`research/lilac-display/`。内核 SHA `3f35c2941d0596bd`，GLES SHA
+  `a4484aaf6c125878`；v649/v650 参数451字节，v651参数593字节。
+
 ## >>> 2026-10-31 COMPACT 交接（先读这一段）<<<
 
 **目标**：进 iOS 主页，触控+GPU+全核。已见过 hello 界面。
@@ -9832,3 +9882,43 @@ SWEET FB: swap 3..57 ... ; 1000/2000 swaps 计数正常
 - **交接文档**：`D:\Desktop\Git\Patch\Xperia\HANDOVER-2026-11-06.md`
   （一句话现状、两个卡点证据、镜像/脚本清单、one-shot 命令、构建/坑）。
   接手的师傅可直接按第 6 节执行。
+
+## 变更日志（2026-11-07：离线 GPU / 显示优化）
+
+- 阅读 HANDOVER-2026-11-06；本轮未操作手机/COM/相机/UFS。
+- 修复 BGRA stride、双线性整幅呈现、QSEED3 filter/state、扫描引用/读回和请求刷新率；用户选择先铺满。
+- 修复 EOP fence、启动 seq 冲突、共享 ring 并发、selector16 BO 同步和忙等/日志；RPM 失败门禁保留 norpm CPU 路线。
+- 捕获 607 字节参数静默截断；Windows/Mac mkpayload 改为拒绝；新 GPU sweetenv 与触控参数完整。
+- 内核/GLES 编译、签名验证、ASan/UBSan、ring 回绕与镜像审计通过。v649 c9f3e29b71f75fef，v650 c7e18cd1d38ecadb，v651 0e2885d3e1c6e108；仍待实机。
+- 报告 GPU-DISPLAY-OFFLINE-2026-11-07.md；源快照/patch/新库/manifest 在 research/lilac-display；旧保留集 SHA 一致。
+
+## 变更日志（2026-11-07：串口主动返回与诊断闭环，离线）
+
+- 实现 token 校验的 loop/fastboot 命令、独立关机线程、opt-in PON06/PSCI 返回；修正 sweetar7200 的旧3600上限回退。
+- 实现有界控制器、单端口读写、旧进程检测、Windows Job 进程树回收、OS排他锁、完整日志/相机/CSV取证、ACK与健康fastboot确认；未知/RPM/失联停止。
+- Debug编译/C ASan/UBSan/23项主机与控制器测试通过；真实缓存producer与新产物验证通过。v652/v653/v654分别0afa46d711579327/4f6e6d7da1c0650c/7d8900dce08128c0，均未上机。
+- 未操作手机/COM/相机/UFS；明早受控单轮。方法论与源码见LILAC-CLOSED-LOOP-2026-11-07.md及research/lilac-loop。
+
+# ============ 2026-11-07 12:30 v653/gl5 实机 80 分钟：超时交师傅 ============
+
+- 按师傅闭环包实机验收：
+  - 离线 `OFFLINE VALIDATION OK`；相机恢复后单发 v653（CPU/norpm/async，
+    deadline 7200 实测正确，`SWEET LOOP READY token=1af70510845769c6`）。
+  - **RPC 主动返回成功两次**（v652/v653）：launchd quiesce → 卸载 → halt →
+    fastboot；第一次返回后约 10s 落 E1F4（需按键），第二次稳定 0DDE。
+  - **迁移 80 分钟未出 UI**：datamigrator/migrationpluginwrapper 活跃
+    （AKS 93/34 返回 0xe00002c7，与 ios-sweet 相同），SURF 始终启动 logo；
+    swap 在 ~63 分钟后停在 194000 不再增长。SpringBoard 仍卡
+    LaunchServices synch XPC（`__LSCopyServerStore`）。
+  - **QSEED3 direct=2 实机不出画**：日志有
+    `direct 2 … pa=0xb5300000 stride=4608 qseed=0x40034401`，但相机见到的
+    仍是上一靴早期红底 verbose 旧帧（行错位）。旧内核实测面板是
+    720x1280 stride 2160 RGB888（v643 洋红探针满屏可见）→ 怀疑新
+    BGRA/2880 契约与 MDP 实际扫描未对齐。
+- 已归档证据：`research/evidence-20261107/`（com17_v653.log 1.25MB、
+  rpc 返回日志、两张相机帧）。
+- 交接文档：`EXCHANGE-TO-MASTER-2026-11-07.md`（含 5 个待确认问题：
+  扫描契约/BGRA2880、CPU direct=0 A/B、迁移完成标记、LS 阻塞绕法、
+  RPC 后 E1F4 竞态）。
+- 手机现状：fastboot（BH905ND69G），USB 健康；RPM 仍死锁，GPU 待拆电池
+  或 ship-mode 后恢复。
