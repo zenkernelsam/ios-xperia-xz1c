@@ -19,6 +19,33 @@
 仅出现 Darwin/launchd 字样不算通过。`ELDEN_USB qualification` panic 按 stage 分工
 （时钟/电源/DEVICE/SID40/DWC3）。
 
+## 实机判卷结果（第一发 manual，session 02e0a963）
+
+**到挂根前一格全通**，panic 位置明确：
+
+```
+EldenRoot: verify ... accepted: SHA256 …(逐块校验全跑完)
+NativeUfs: OS volume 04769D26-2CA0-4B25-B443-E2E5FB8380F2 ready
+NativeUfs: SystemOS volume 8B46FE7B-2510-4297-AF97-D59BB6FBFC16 ready
+nx_mount: disk2 stable checkpoint indices: desc 2 data 4
+nx_mount: largest xid 418, best xid 418 @ 3
+import_iboot_forward_roothash: could not retrieve
+    system-volume-auth-blob from device tree
+apfs_extract_roothash: No such file or directory (2)
+Still waiting for root device
+panic(cpu0): Failed to mount root device @IOKitBSDInit.cpp:984
+```
+
+### 根因与修法方向
+
+- `system-volume-auth-blob` = 真 iBoot 在 DT 里转交的 OS 卷根哈希凭证；
+  我们的 ADT 缺该属性 → roothash import 失败 → mount 拒绝。
+- **修法（离线）**：把正确 blob 作为 DT 属性注入内核 device tree；
+  值应从 `root.img`（SHA `ae3c0e19…`）的 APFS 卷根哈希 / image-set
+  manifest 提取。源侧修补，无需设备。
+- USB 未枚举非故障：panic 发生在 USB CDC 初始化完成之前。
+- panic 屏照片：微信 `e4833cf7…jpg`（建议转存 `edl_work/startup-candidates-20261107/device-mountroot-panic.jpg`）。
+
 ## 边界
 
 - 本次仅 boot_a delta；无 GPT/userdata/ipados 写入，AVB 父链未动。
