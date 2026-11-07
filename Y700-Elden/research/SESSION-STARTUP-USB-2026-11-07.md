@@ -58,6 +58,24 @@ ELDEN_USB: CDC started DMA=8e9cca00; awaiting PC DTR; no SMMU writes
 唯一阻塞 = `system-volume-auth-blob` DT 属性。修好它即同时解锁
 挂根 + USB 日志流（两者都在 panic 点之前就绪）。
 
+### 修法实施（authblob 变体，师兄造）
+
+**社区方法核实（非 QEMU 补丁路，走 iBoot 原机制）**：
+`system-volume-auth-blob` = iBoot 把 IPSW 里 `Firmware/<os>.dmg.root_hash`
+（229B IM4P，`isys`=OS / `cssy`=CryptexSystemOS / `casy`?）的 **payload（208B）**
+转发进 `/chosen`。文件本体 sha384 == BuildManifest `SystemVolume/Digest`。
+
+- 从 Apple CDN IPSW **zip range 请求**（ZIP64 EOCD）抓回三件 229B：
+  `edl_work/root-hash-20261107/`；sha384 全对版（OS `dae58a3c…`、
+  SystemOS `56e91c70…`、App `4252d159…`）。
+- 208B payload 结构：`{u32 2, u32 0, u32 1, u32 32, SHA256[32], …}`。
+- 注入：ADT `/device-tree/chosen` +prop `system-volume-auth-blob`(208B)，
+  np 19→20，ADT 13768→14012B，sha `703afe09…`。
+- 打包：manual payload.img 换 adt → `startup-authblob.img` → 签名
+  **`edl_work/authblob-20261107/startup-authblob-signed.img`
+  SHA `c264290c…`，`1738713600@0`**。
+- SystemOS 的 cssy blob 暂未注入（mount 阶段先过 OS 关再说）。
+
 ### 根因与修法方向
 
 - `system-volume-auth-blob` = 真 iBoot 在 DT 里转交的 OS 卷根哈希凭证；
