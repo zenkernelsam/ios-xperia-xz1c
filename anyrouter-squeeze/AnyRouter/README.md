@@ -42,17 +42,62 @@ Windows 版 Codex 的配置文件也在 `%USERPROFILE%\.codex\config.toml`，
 
 ## 原理（研究结论）
 
-- Codex 桌面端/CLI 用 OpenAI **Responses API** 与 AnyRouter 通信：
+- Codex 桌面端/CLI 用 OpenAI **Responses API** 与中转站通信（两者接口完全一致，只是域名不同）：
 
   ```
-  POST https://anyrouter.top/v1/responses
+  POST {base_url}/responses
   Header: Authorization: Bearer <你的Key>
   Body:   {"model":"gpt-5.6-sol","input":..., ...}
   ```
 
+- 支持的中转商（`--provider`，默认 `any`）：
+
+  | `--provider` | 中转商 | 默认 base_url |
+  |---|---|---|
+  | `any`（默认） | AnyRouter | `https://anyrouter.top/v1` |
+  | `agent` | AgentRouter | `https://agentrouter.org/v1` |
+
 - 高峰期 AnyRouter 返回 `HTTP 500`，错误体含 `get_channel_failed` / "负载已经达到上限"；
   你看到的英文 "high demand" 是同一错误的另一种展示。
-- Key 无效返回 `HTTP 401`「无效的令牌」——脚本识别到会**直接停止**，避免白刷。
+- Key 无效/余额耗尽返回 `HTTP 401/402`：脚本会**自动换下一个 Key**（同 provider 内），
+  全部 Key 都不可用才停止重试并向 Codex 报错 `all_keys_exhausted`。
+
+### User-Agent 与"客户端被拒"（重要）
+
+AgentRouter 会按 **User-Agent** 拦客户端（实测是**前缀白名单**），不在白名单里的 UA 会拿到：
+
+```json
+HTTP 401 {"error":{"message":"unauthorized client detected, contact support..."}}
+```
+
+实测结果：
+
+| UA | 结果 |
+|---|---|
+| `codex_cli_rs/0.55.0`（Codex 自己发的） | 200 |
+| `claude-cli/1.0.0`、`claude-cli/2.0.1 (external, cli)` | 200 |
+| `claude-code/1.0.0`、`anthropic-sdk-python`、`OpenAI/Python`、`curl`、`Mozilla` | 401 |
+
+所以代理的默认策略是 **透传客户端（Codex）的 UA**，不写死固定值：
+上游看到的始终是真实 Codex 客户端，不会因为 UA 被改写而落到别的通道/风控桶。
+
+| provider | 默认策略 | 客户端没带 UA 时的兜底值 |
+|---|---|---|
+| any（AnyRouter） | **透传客户端 UA** | `codex_cli_rs/0.167.0` |
+| agent（AgentRouter） | **透传客户端 UA** | `codex_cli_rs/0.167.0` |
+
+兜底值模仿 Codex CLI（npm `@openai/codex` 最新版 0.167.0），因为日常主力是 Codex；
+AgentRouter 只按前缀判断，版本号不影响放行。
+
+要强制固定 UA：`.env` 的 `ANYROUTER_USER_AGENT` / `AGENTROUTER_USER_AGENT`（写 `forward`/`auto` = 恢复透传），
+或 `--user-agent`（仅默认 provider）。启动横幅会打每个 provider 实际使用的 UA 策略。
+
+并且脚本会区分两类 401/403，**不会再把"客户端被拒"误报成"Key 用尽"**：
+
+| 上游错误特征 | 处理 |
+|---|---|
+| `invalid api key` / `无效的令牌` / `quota` / `余额` / 402 | 真的 Key 问题 → 轮换下一个 Key |
+| `unauthorized client` / `contact support` / `forbidden` / `blocked` / `region` | 客户端被拒 → **Key 池保持不变**，把上游原文原样返回给 Codex，并提示改 UA |
 
 ---
 
@@ -62,6 +107,8 @@ Windows 版 Codex 的配置文件也在 `%USERPROFILE%\.codex\config.toml`，
 |------|------|
 | `anyroute_squeeze.py` | 主脚本（probe 探测 / proxy 自动重试代理 双模式） |
 | `mock_upstream.py` | 仅供开发测试的模拟上游，正常使用无需理会 |
+| `test_anyroute_400.py` | 纯逻辑单测（免网络）：Key 池、model 分流、≤5s 节奏、旧放弃逻辑回归 |
+| `smoke_test_router.py` | model 分流的端到端冒烟测试（自启两个 mock 上游） |
 
 ---
 
@@ -109,9 +156,9 @@ python3 anyroute_squeeze.py --interval 3    # 调快/调慢重试节奏
 - ✅ **永不把错误返回给 Codex**：负载上限 / 渠道异常 / 429 / 5xx / 网络错误一律无限重试。
   一旦把 400/500 返回给 Codex，**Codex 自己的 retry 计数就会 +1**，凑满 5/5 就终止对话 ——
   这正是旧版 v1.5.2「重试 8 次就原样返回 500」导致对话中断的根因（v1.5.4 已修）
-- ✅ **永不放弃，且抢位置优先**：同一错误连续出现多少次都只保持 **≤5s 一次**的快节奏
-  （`RETRY_MAX_WAIT = 5`），日志会打印「本次等 3.5s 再试（保持快节奏继续重试，不返回给 Codex）」。
-  负载上限往往是秒级窗口，退避到 15s/60s 就抢不到位置了
+- ✅ **永不放弃，且抢位置优先**：同一错误连续出现多少次都只保持 `--interval` 指定的节奏
+  （默认 `5s±2`；`--interval 0.3 --jitter 0.1` 就是 **0.3~0.4s/次**；下限可用 `--min-interval` 改，
+  默认 `0.3s`，写 `--min-interval 0.05` 可做到 0.05~0.15s/次）。日志会打印「实际 X~Ys」
 - ✅ 唯一例外：`429` 带 `Retry-After` 时尊重服务端要求（避免被封号/IP）
 - ✅ 客户端中途断开 → socket 探测到 → 自动停止重试（不产生僵尸线程）
 - ✅ 全局重试锁：同时只有 1 个请求在打上游，多请求轮流，不并发轰炸
@@ -280,10 +327,15 @@ python3 anyroute_squeeze.py --restore-config    # 从最近备份还原 config.t
 | 参数 | 默认 | 说明 |
 |------|------|------|
 | `--mode {probe,proxy}` | `probe` | 模式 |
-| `--base-url` | `https://anyrouter.top/v1` | AnyRouter 根地址 |
+| `--provider {any,agent}` | `any` | 中转商：`any`=AnyRouter / `agent`=AgentRouter（决定默认 base_url 与读哪组 Key） |
+| `--redeem-key [any\|agent]` | 不启用 | 只为指定中转商优先用 `*_REDEEM_KEYS` 一次性 Key；可重复：`--redeem-key any --redeem-key agent`；`true`=所有 provider |
+| `--router [true|false]` | `false` | `true`=按 `.env` 里「模型名 = any\|agent」给每个请求选中转商（优先于 `--provider`）；旧名 `--enable-router` 仍可用 |
+| `--base-url` | 随 `--provider` | 覆盖上游根地址（也可用 `.env` 的 `*_BASE_URL`） |
 | `--model` | `gpt-6-astra` | 模型名 |
-| `--key` | 依次读 环境变量 → `~/.codex/auth.json` → `.env` | API Key（`--key` 显式指定优先级最高） |
+| `--key` | 读 `.env` | 直接指定 Key（支持逗号分隔多个），**优先级最高**，忽略 `.env` |
+| `--user-agent` | 透传客户端 | 固定 User-Agent（仅默认 provider）；写 `forward` 恢复透传 |
 | `--interval` | `5` | 重试基础间隔（秒） |
+| `--min-interval` | `0.3` | 重试间隔**下限**（秒）；传的 interval 小于它时按它算，防止写成 0 把上游打爆 |
 | `--jitter` | `2` | 随机抖动（秒），防封号/封IP |
 | `--max-retries` | `0`（无限） | 最大尝试次数，设个值可防止无限跑 |
 | `--timeout` | `20` | 单次请求超时（秒） |
@@ -300,25 +352,145 @@ python3 anyroute_squeeze.py --restore-config    # 从最近备份还原 config.t
 | `--no-notify` | 关 | 关闭系统通知/提示音 |
 | `--monitor` | 关 | probe 成功后继续监控 |
 | `--apply-config` / `--restore-config` | - | 切换/还原 config.toml（含备份） |
+| `--check-billing [KEY]` | - | 查额度（$）后退出：不给 KEY 就逐个查当前 provider 的 Key 池（含一次性 Key） |
 
-### API Key 从哪来？（`auth.json` 找不到就靠 `.env` 兜底）
+### 查 Key 余额（`--check-billing`）
 
-新版 Codex 桌面端**已不再写 `~/.codex/auth.json`**（token 挪到了 `config.toml` 的
-`experimental_bearer_token`），所以脚本读 `auth.json` 落空、每次都要 `--key` 手动贴。
-脚本现在的取值顺序（命中即用）：
+买/换 Key 前先验货，或者随时看还剩多少（会**逐个打印当前 provider 的整个 Key 池**）：
 
-1. `--key` 命令行参数
-2. 环境变量 `ANYROUTER_API_KEY` / `OPENAI_API_KEY`
-3. `~/.codex/auth.json` 的 `OPENAI_API_KEY`（旧版 Codex 遗留）
-4. **`.env` 兜底文件**：依次找 *脚本目录* → *当前目录* → `~/.codex/.env`，
-   读其中的 `ANYROUTER_API_KEY`（或 `OPENAI_API_KEY`）
+```bash
+python3 anyroute_squeeze.py --check-billing                    # 查当前 provider 的 Key 池（不含一次性）
+python3 anyroute_squeeze.py --check-billing --redeem-key any      # 连同 AnyRouter 的一次性 Key 一起查
+python3 anyroute_squeeze.py --provider agent --check-billing   # 查 AgentRouter 的 Key
+python3 anyroute_squeeze.py --router true --check-billing # 分流模式下：两个中转的 Key 都查
+python3 anyroute_squeeze.py --check-billing sk-xxxx             # 只查指定 Key（不动任何配置）
+```
 
-本目录已自带 `AnyRouter/.env`（含 `ANYROUTER_API_KEY=sk-...`），且已被 `.gitignore`
-忽略、不会提交进 git。想换 Key 直接改该文件即可，不用再敲 `--key`。
+输出示例（`--provider any --redeem-key any`）：
 
-> 注意：脚本**不会**去读 `config.toml` 的 `experimental_bearer_token`——那份 token 可能
-> 属于另一个中转站（如 kuaipao.ai），拿来打 AnyRouter 会 401。AnyRouter 的 Key 只认上面的
-> `.env` / 环境变量 / `--key`。
+```
+================================================================
+AnyRouter 额度查询  v1.6.0
+================================================================
+中转商   : AnyRouter（--provider any）
+上游     : https://anyrouter.top/v1
+Key 数量 : 2（--redeem-key any：一次性 Key 优先）
+
+--- Key 1/2  sk-JCv5...Bd1t  [一次性] ---
+   配额($) : 100.00
+   已用($) : 4.56
+   剩余($) : 95.44
+   使用率  : 4.6%
+
+--- Key 2/2  sk-vKh1...XLE9  [常驻] ---
+   配额($) : 100000000.00
+   已用($) : 3182.53
+   剩余($) : 99996817.47
+   使用率  : 0.0%
+
+================================================================
+汇总：2 个 Key，可用 2 个，已用完 0 个
+```
+
+- Key 自动打码（`sk-JCv5...Bd1t`），截图/日志不会泄露。
+- 数据源：`GET /v1/dashboard/billing/subscription`（配额）+ `/v1/dashboard/billing/usage`（已用，单位是“分”，脚本已换算成 $）。
+- `usage` 接口拿不到时只报配额，**不会**把未知当成 0 而高估余额。
+- 返回 `401` 会直接提示“Key 无效或已失效”；`404` 说明该中转站不支持这套接口。
+- 额度用完会标 `⛔`，90% 以上标 `⚠️`。
+- 纯 GET 查询，**不消耗额度、不改任何配置**，随时可跑。
+
+### Key 怎么配？（`.env` 里的 Key 池）
+
+所有 Key 都写在 `.env`（依次找 *脚本目录* → *当前目录* → `~/.codex/.env`，先找到的优先），
+本脚本**不读** `auth.json` / `config.toml` 里的 token（那些可能属于别家中转站）。
+
+```ini
+# --- AnyRouter（--provider any，默认）---
+ANYROUTER_KEYS=sk-常驻Key1,sk-常驻Key2        # 常驻：永久/大号，按顺序使用
+ANYROUTER_REDEEM_KEYS=["sk-买的一次性Key1","sk-买的一次性Key2"]  # 一次性：数组，可放多个
+# ANYROUTER_BASE_URL=https://anyrouter.top/v1  # 可选：覆盖上游地址
+
+# --- AgentRouter（--provider agent）---
+AGENTROUTER_KEYS=sk-大号,sk-小号
+AGENTROUTER_REDEEM_KEYS=[]
+# AGENTROUTER_BASE_URL=https://agentrouter.org/v1
+
+# --- 模型分流（仅在 --router true 时生效）---
+gpt-6.1-sol = any
+gpt-6-astra  = agent
+# 也可以一行写完：MODEL_ROUTES=gpt-6.1-sol=any,gpt-6-astra=agent
+```
+
+取值优先级：
+
+> `*_REDEEM_KEYS` 是**数组**：`["k1","k2"]`（推荐，可放很多个）/ 逗号分隔 / 单引号数组都行，
+> 按顺序使用；`*_KEYS`（个人常驻 Key）保持普通字符串即可，但写多个/数组也兼容。
+1. `--key`（支持逗号分隔多个，**最高**，完全忽略 `.env`）
+2. 进程环境变量（如 `set ANYROUTER_KEYS=...`）
+3. `.env` 文件里的 `*_KEYS` / `*_REDEEM_KEYS` / `*_API_KEY`（旧版单 Key 变量也兼容）
+4. 兜底（仅 `--provider any`）：`OPENAI_API_KEY` → `~/.codex/auth.json`
+
+### Key 池与自动轮换
+
+- `--redeem-key any`：**只给 AnyRouter** 把一次性 Key 排在最前，用完自动回落常驻 Key；
+  AgentRouter 完全不受影响（仍然只用它自己的常驻 Key）。
+- 两家都想先烧一次性余额：`--redeem-key any --redeem-key agent`。
+- 不写 `--redeem-key`（默认）= 都不启用，只用常驻 Key。
+- 运行时遇到 `401/402/403`（令牌失效 / 余额耗尽 / 无权）→ 自动标记该 Key 不可用、
+  **切换到池中下一个 Key 重试**，不会把错误抛给 Codex：
+
+  ```
+  [proxy] 🔄 Key sk-JCv5...Bd1t 不可用（HTTP 402 · 余额不足）
+  [proxy]   → 已切换到 sk-vKh1...XLE9（剩余可用 1 个）
+  ```
+
+- 当前 provider 的 **所有 Key 都不可用** → 停止重试，日志刷红并给 Codex 返回明确错误：
+
+  ```json
+  {"error": {"code": "all_keys_exhausted",
+            "message": "AnyRouter 的所有 API Key 都已用尽或失效，请编辑 .env 补充 Key 后重启代理。"}}
+  ```
+
+  此时编辑 `.env` 补充 Key 并**重启代理**即可（无需重启 Codex）。
+
+本目录已自带 `AnyRouter/.env`，已被 `.gitignore` 忽略、不会提交进 git。
+
+### 模型分流（`--router true`）
+
+不同模型在不同中转站的速度不一样时，可以按请求里的 `model` 分流：
+
+```ini
+# .env 里直接一行一个，一眼就能看懂
+gpt-6.1-sol = any      # 这个模型走 AnyRouter
+gpt-6-astra  = agent    # 这个模型走 AgentRouter
+```
+
+```bash
+python3 anyroute_squeeze.py --mode proxy --router true
+```
+
+- 优先级：`model 映射` > `--provider`。没配映射的模型、以及非 `/responses` 请求（如 `/v1/models`），
+  都走 `--provider` 指定的默认中转。
+- 每个中转商有**自己独立的 Key 池**，互不干扰；某个中转的 Key 用完只影响路由到它的那些模型。
+- 启动横幅会打出一张分流表，运行时可看 `🧭 model=... → ...` 日志：
+
+  ```
+  分流     : 已开启（--router true，按请求里的 model 选 provider）
+              gpt-6-astra              → AgentRouter
+              gpt-6.1-sol              → AnyRouter
+  Key 池   :
+             AnyRouter    https://anyrouter.top/v1
+                          2/2 可用，当前 sk-JCv5...Bd1t [一次性]     ← 会标明 Key 类型
+                          UA=跟随客户端（无则 codex_cli_rs/0.167.0）
+             AgentRouter  https://agentrouter.org/v1
+                          2/2 可用，当前 sk-WjRz...L1rY [常驻]
+                          UA=跟随客户端（无则 codex_cli_rs/0.167.0）
+  [proxy] 🧭 model=gpt-6.1-sol → AnyRouter（…，Key sk-JCv5...Bd1t [一次性]，2/2 可用）
+  [proxy] 🧭 model=gpt-6-astra → AgentRouter（…，Key sk-WjRz...L1rY [常驻]，2/2 可用）
+  ```
+
+- `--router false`（默认）：映射全部忽略，一律走 `--provider`，行为与以前完全一致。
+- 冒烟测试（自造两个 mock 上游，不碰真实中转站）：`python smoke_test_router.py`。
 
 ---
 
