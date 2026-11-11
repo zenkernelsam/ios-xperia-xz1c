@@ -1,0 +1,86 @@
+{
+  "original_controller_result": "REVISE",
+  "original_result_preserved": true,
+  "component_only": true,
+  "source": "research\\evidence-20261111-v724-program-life-gpu",
+  "kernel_sha256": "da6ddc44fc074eb393f135e1395798483fe2a52eb420dfecea883e0833136c9a",
+  "library_sha256": "6c13acccd00ee248d1ce2bda47107aaec836ee62f41684749cc4f0a011985005",
+  "image_sha256": "26f0f0c66bb19c4b7fb09e5647f7ccf7af1759d49ff4b3abd5217b0fafa700b8",
+  "log_sha256": "0c6d1df172a4248f5f38e7edc3ca7fb2b9da834a7b0abeaede3a68dde04bf44b",
+  "token": "7b32456ef4380479",
+  "full_payload": {
+    "kernel_sha256": "da6ddc44fc074eb393f135e1395798483fe2a52eb420dfecea883e0833136c9a",
+    "image_sha256": "26f0f0c66bb19c4b7fb09e5647f7ccf7af1759d49ff4b3abd5217b0fafa700b8",
+    "full_payload_verified": true,
+    "blobs": {
+      "GPU-PM4": {
+        "bytes": 19572,
+        "sha256": "6419f35956ec7307af83723fedfba752520bacd8389eda0d0120e185e4cb1d3f",
+        "pa": "0xa22ac000"
+      },
+      "GPU-PFP": {
+        "bytes": 15876,
+        "sha256": "ed2c860ae56c5061d630b40cbe0aae6b0c4c4d0422b91b838973fbee66a3b00e",
+        "pa": "0xa22b4000"
+      },
+      "GPU-ZAP-MDT": {
+        "bytes": 6684,
+        "sha256": "df430c4b4bf5bb5f92c2a88da322d9510f45f82cdb9e103c8ec4be0697ec1afd",
+        "pa": "0xa22b8000"
+      },
+      "GPU-ZAP-SEG": {
+        "bytes": 4900,
+        "sha256": "db3643ae3c75511110b5d4b87cc4cfdd0229767b65190be4ce5553319efe9dc7",
+        "pa": "0xa22bc000"
+      },
+      "GPU-GPMU": {
+        "bytes": 11736,
+        "sha256": "57d7653c4dcc1130ac2c31512ec7fbb6348613d4bcd99b9b6221e3f9ee52f535",
+        "pa": "0xa22c0000"
+      },
+      "ADSP-MDT": {
+        "bytes": 7260,
+        "sha256": "cce471158185ca1b384a9f1cfb5421128fd5c1609f21c3f6caabc065a59158a7",
+        "pa": "0xa22c4000"
+      },
+      "ADSP-IMAGE-Z": {
+        "bytes": 5761449,
+        "sha256": "b3b620f879153064a33bd3de82b4acfe98f25739d17e5943b040393309d11b44",
+        "pa": "0xa22c8000"
+      },
+      "GL-RAM-Z": {
+        "bytes": 4437177,
+        "sha256": "bd3bd945360958758197a015edbf228a93459917d6fda12bf1d2eb0b0dbee27c",
+        "pa": "0xa2848000"
+      }
+    },
+    "cmdline_bytes": 606,
+    "native_kernel_and_original_gl5_retained": true,
+    "mode": "gpu",
+    "visual_ui_acceptance": false
+  },
+  "actual_160_relinks_and_320_draws_pixels_verified": true,
+  "pixels": 20480,
+  "hash": "193671f95edc4725",
+  "staged_and_deferred_extra_pixels_verified": 192,
+  "native_same_name_reuse_not_verified": true,
+  "failed_link_rendering_not_verified": true,
+  "return_complete": {
+    "complete": true,
+    "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+    "current_token": "7b32456ef4380479",
+    "checkpoint_bytes": 140105,
+    "log_bytes": 150345,
+    "log_sha256": "0c6d1df172a4248f5f38e7edc3ca7fb2b9da834a7b0abeaede3a68dde04bf44b",
+    "require_final_drain": true,
+    "marker_positions": [
+      7,
+      78,
+      161,
+      163
+    ],
+    "final_reset_marker_seen": true
+  },
+  "return_seconds_with_health": 38.85899999999674,
+  "full_ui_fps_peripheral_goal_not_complete": true
+}

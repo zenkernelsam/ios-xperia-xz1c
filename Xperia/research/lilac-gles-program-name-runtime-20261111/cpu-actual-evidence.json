@@ -1,0 +1,81 @@
+{
+  "source": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\lilac-v724-program-name-cpu-20261111-2057",
+  "kernel_sha256": "da6ddc44fc074eb393f135e1395798483fe2a52eb420dfecea883e0833136c9a",
+  "image_sha256": "bc92e15df3792068d258c0f6cb0274f2c4cd3a85f6097e33583f570aa9eb6299",
+  "token": "8d3ec9848f07081a",
+  "log_sha256": "18e1f9a8123eb0f1162953df6369e15109f5756b5722c1ae522fe88bed5567a0",
+  "library_sha256": "9a59820c7e54b1626cacd49acb70a7d460be3c01c415a17429a2464bb5b11571",
+  "mode": "cpu",
+  "image": {
+    "kernel_sha256": "da6ddc44fc074eb393f135e1395798483fe2a52eb420dfecea883e0833136c9a",
+    "image_sha256": "bc92e15df3792068d258c0f6cb0274f2c4cd3a85f6097e33583f570aa9eb6299",
+    "full_payload_verified": true,
+    "blobs": {
+      "GPU-PM4": {
+        "bytes": 19572,
+        "sha256": "6419f35956ec7307af83723fedfba752520bacd8389eda0d0120e185e4cb1d3f",
+        "pa": "0xa22ac000"
+      },
+      "GPU-PFP": {
+        "bytes": 15876,
+        "sha256": "ed2c860ae56c5061d630b40cbe0aae6b0c4c4d0422b91b838973fbee66a3b00e",
+        "pa": "0xa22b4000"
+      },
+      "GPU-ZAP-MDT": {
+        "bytes": 6684,
+        "sha256": "df430c4b4bf5bb5f92c2a88da322d9510f45f82cdb9e103c8ec4be0697ec1afd",
+        "pa": "0xa22b8000"
+      },
+      "GPU-ZAP-SEG": {
+        "bytes": 4900,
+        "sha256": "db3643ae3c75511110b5d4b87cc4cfdd0229767b65190be4ce5553319efe9dc7",
+        "pa": "0xa22bc000"
+      },
+      "GPU-GPMU": {
+        "bytes": 11736,
+        "sha256": "57d7653c4dcc1130ac2c31512ec7fbb6348613d4bcd99b9b6221e3f9ee52f535",
+        "pa": "0xa22c0000"
+      },
+      "ADSP-MDT": {
+        "bytes": 7260,
+        "sha256": "cce471158185ca1b384a9f1cfb5421128fd5c1609f21c3f6caabc065a59158a7",
+        "pa": "0xa22c4000"
+      },
+      "ADSP-IMAGE-Z": {
+        "bytes": 5761449,
+        "sha256": "b3b620f879153064a33bd3de82b4acfe98f25739d17e5943b040393309d11b44",
+        "pa": "0xa22c8000"
+      },
+      "GL-RAM-Z": {
+        "bytes": 4437244,
+        "sha256": "f0e01501d7315c179544437fa4e0d3a731fa59268e64a6b7ab87c818fe4ef530",
+        "pa": "0xa2848000"
+      }
+    },
+    "cmdline_bytes": 602,
+    "native_kernel_and_original_gl5_retained": true,
+    "mode": "cpu",
+    "visual_ui_acceptance": false
+  },
+  "return": {
+    "complete": true,
+    "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+    "current_token": "8d3ec9848f07081a",
+    "checkpoint_bytes": 346642,
+    "log_bytes": 349659,
+    "log_sha256": "18e1f9a8123eb0f1162953df6369e15109f5756b5722c1ae522fe88bed5567a0",
+    "require_final_drain": true,
+    "marker_positions": [
+      3,
+      10,
+      59,
+      61
+    ],
+    "final_reset_marker_seen": true
+  },
+  "return_seconds_with_health": 37.18800000002375,
+  "panel_ui_colour_touch_fps_not_verified": true,
+  "sound_wireless_not_verified": true,
+  "actual_new_ram_library_delivery_vm_f12_and_normal_return": true,
+  "gpu_started": false
+}

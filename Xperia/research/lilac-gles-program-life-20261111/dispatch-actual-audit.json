@@ -1,0 +1,13 @@
+{
+  "actual_generated_gli_slots_verified": true,
+  "unchanged_other_1031_slot_targets": true,
+  "slots": {
+    "594": "sgl_CreateShaderObjectARB",
+    "597": "sgl_CreateProgramObjectARB",
+    "600": "sgl_UseProgramObjectARB",
+    "606": "sgl_Uniform1i",
+    "614": "sgl_Uniform1iv"
+  },
+  "new_dispatch_sha256": "a30b3c134f84c0c5206e0d2e6142938bc03eda05ff1933c4bcde7367972fcfd4",
+  "device_operations": 0
+}

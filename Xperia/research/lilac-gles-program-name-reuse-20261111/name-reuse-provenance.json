@@ -1,0 +1,15 @@
+{
+  "actual_fresh_empty_private_namespace_init_sanitized": true,
+  "before_context_publication": true,
+  "existing_and_shared_namespace_unchanged": true,
+  "actual_id_reuse_requires_gpu_evidence": true,
+  "device_operations": 0,
+  "attempt": "D:\\Desktop\\Git\\Patch\\Xperia\\research\\lilac-gles-program-name-reuse-20261111\\name-checks\\20261111-205016",
+  "sources": {
+    "test_names.c": "ec4727f5454631ef9acd9da171895dd5af11c04c27654cca1a13f192cbaeb0a8",
+    "name-init-body.inc": "0f128bfbd8f50698694e89216e6d8f8339c208a202591775e480904e97cb55b5",
+    "mesa-enable-body.inc": "1543e624b0005f0660dc24863d5635f70688b9f75cf614f8ba478fc8c99fdd98",
+    "sources/sweetgl.c": "2a01846abdb0b40c4ea2079865d1a385058144c0657ae46931db7e16b8cff3a2",
+    "mesa-hash.c": "aa26c1843b5b63b6c2b1a328bc970b4ddd460bf353a3c60a2662177e7a75f716"
+  }
+}

@@ -1,0 +1,1 @@
+{"build_rc": 0, "reason": "Old remote RAM image candidates deliberately rejected overwrite by make_ram_image.py", "device_operations": 0, "recovery": "Move verified unmounted prior RAM directories inside same candidate folder, then pack without recompiling"}

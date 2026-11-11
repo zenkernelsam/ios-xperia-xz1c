@@ -1,0 +1,33 @@
+{
+  "source": "D:\\Desktop\\Git\\Patch\\Xperia\\research\\evidence-20261111-v724-program-name-panel",
+  "token": "7db1ddfb37aac9eb",
+  "original_controller_result": "PASS",
+  "lifecycle_data_verified": true,
+  "visual_verdict": "INCOMPLETE_TIME_DATE_WALLPAPER",
+  "observed_green_charge_icon_camera_button_white_navigation_bar": true,
+  "time_date_wallpaper_not_visible": true,
+  "camera": {
+    "camera-probe": {
+      "mjpeg_frames": 911,
+      "sampled_frames": 182,
+      "rotation": 90,
+      "fallback_once": false
+    },
+    "camera": {
+      "mjpeg_frames": 120,
+      "sampled_frames": 24,
+      "rotation": 90,
+      "fallback_once": false
+    }
+  },
+  "photo": "cycle-01/camera/frame-0120.jpg",
+  "boundary_byte": 483393,
+  "ack_byte": 483464,
+  "clock_alpha_texture_byte": 483782,
+  "post_boundary_backboardd_crash_bytes": [
+    485839
+  ],
+  "actual_running_before_close_gpu_timeout_not_inferred": true,
+  "recommendation": "Same kernel/library, minimum real panel observation about 180 seconds, unchanged 300 second watchdog and prompt error return",
+  "full_ui_colour_frame_rate_not_verified": true
+}

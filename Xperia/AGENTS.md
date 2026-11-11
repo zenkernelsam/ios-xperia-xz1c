@@ -17,6 +17,1943 @@ curl -m 45 -o out.mjpeg "$CAM/video?1280x720"
 - `frame.jpg` 仅作视频流失败时的单次兜底。
 - 读图前把照片 rotate(90, expand=True)。
 
+## 当前状态（2026-11-11：v724 + 名字复用/lifecycle库实机PASS，5轮全自动回程；实拍锁屏仍缺时间/壁纸，无in-flight）
+
+- 最新成功库9a59820c7e54b1626cacd49acb70a7d460be3c01c415a17429a2464bb5b11571/14675424B/FNVbb763317000ee0d7；Kernel仍v724/da6ddc44/78源。实际context10 fresh1/reuse1、同shader2/program3经160relink/320draw/20480px独立hash193671f95edc4725、表峰值1，staged源码未compile仍用旧编译结果、延后shader/program删除绘制、真正销毁后同名2/3复用均PASS，额外256px；原全750x1624/普通Surface/caller生命周期/动态35600px/CA6步384px继续PASS。
+  GPU267a14c78145d7af/image3978ce96a9f9cc7ccaa7467ab292523917929286454ba546afeeb994f10f257f/log958ca238e288982ffb862bc27c16ec7bb2bb439f366ab43d2f513940b00482a3；39.657s正常PON06回程含健康30s/四标记。最后scatter243/243释放/241已发布映射撤销/orphan0/active0/root0/mapper1，caller id21/status0/released1/active0/outstanding0/retained0。336文件/201303739B归档research/evidence-20261111-v724-program-name-gpu，lifecycle_evidence对原包/归档副本均PASS。
+- 同库另一次真实面板运行token7db1ddfb37aac9eb/image55be6c01c605205e39bfcb28087ad870fdf4f375ff345d35f955aa91d6ba913e/log3b96eb09a564129445c219503f4f4a069dff735fa0624de184613d8335e60158，38.437s完整PON06回程。lifecycle独立PASS，最后scatter268/268释放/264撤销/orphan0/active0/root0/mapper1与caller id21全部清零；371文件/228950768B归档research/evidence-20261111-v724-program-name-panel。
+  摄像头现在可用，严格override/AF/2s/MJPEG，早期与晚期都无still兜底；晚期120帧/24抽帧已转90，实拍绿色充电标志、相机按钮、白色导航条，时间/日期/壁纸仍缺，不能称UI或色彩/FPS完成。close marker之后才有448x239 ALPHA时钟纹理与AegirPoster继续创建，之后bo失败/一次backboardd far18崩溃；此前像素检查通过，原controller PASS保留但另记visual INCOMPLETE。不将关闭后拒绝资源的错误误认作已证明的运行中GPU超时。
+  本turn 5次单download/boot/retries0均完整自动返回，无人工；原6c13accc首GPU REVISE与其独立20480px分项证据保持，旧失败不覆盖。session85586/55950/30103/64908/26395及全部worker已结束，独立Sony0FCE:0DDE/OK，无in-flight。
+  报告GPU-PROGRAM-LIFECYCLE-2026-11-11.md，接手CONTINUE-GPU-PROGRAM-LIFE-2026-11-11.md。下一仅读已有照片，再同Kernel/同库把真实面板观察最小窗提高到约180s（watchdog300不改、失败仍及时PON06），保证对应同库CPU门槛而非重刷；看时间/日期/壁纸是否只是启动未完成，若仍缺再按A8/半浮点/呈现链实际证据修复。完整UI/FPS、failed-link GPU绘制、同时线程/sharegroups/其余planes/音频无线仍active。
+
+- program-life库6c13acccd00ee248d1ce2bda47107aaec836ee62f41684749cc4f0a011985005的GPU原结果REVISE保持：token7b32456ef4380479/image26f0f0c66bb19c4b7fb09e5647f7ccf7af1759d49ff4b3abd5217b0fafa700b8/log0c6d1df172a4248f5f38e7edc3ca7fb2b9da834a7b0abeaede3a68dde04bf44b。
+  真实context10/shader2/program3，160次relink/320draw/20480px0差异，hash193671f95edc4725；每次rect/2D、scalar/vector sampler切换与表峰值1通过。staged、延后shader/program删除后的三次64px读回也正确；failed-link只记录cache_retained1/gpu_draw_test0。最后尚无recycled标记，立即同名复用门槛未过，未宣称完整新库PASS。
+  正常主动PON06回程38.859s含健康30s/四标记，MAP_BOUNDARY serialized1/claimed1，最后scatter70/70释放/70撤销/orphan0/active0/root0/mapper1；原328文件/200114049B归档research/evidence-20261111-v724-program-life-gpu。session55950/PID145616及全部worker结束，独立Sony0FCE:0DDE/OK，无in-flight；不重发旧失败库。
+- 新research/lilac-gles-program-name-reuse-20261111由旧失败库另建目录；只改sweetgl.c初始化与诊断probe日志，不改v724 Kernel/78源/allocator/mapper/SCM/PON/RPC/VM/gl5。实际Mesa24.3.4 hash.c默认MaxKey+1，不保证立即复用；旧source/prog编号持续增长还会撞既有索引上界。
+  新私有未发布context仅当ShaderObjects.MaxKey0时调用已有_mesa_HashEnableNameReuse，API自己持mutex，不嵌套锁；非空/共享/空指针不操作。真实helper+实际Mesa启用体ASan/UBSan、原协议/复制/ctx/资源cache/320relink与旧65失败A-B通过。新增retired状态与old/new实际编号日志，同名实机门槛不降低。
+  session53717新RAM build0已结束，库9a59820c7e54b1626cacd49acb70a7d460be3c01c415a17429a2464bb5b11571/14675424B，raw3fef7b5c2178ba205a43eeb25d7406e766ffc857a804068f7af1d86ab4d2964c/blobf0e01501d7315c179544437fa4e0d3a731fa59268e64a6b7ab87c818fe4ef530；原旧fixture误指已修生命周期源的编译失败保留checks，修为明确e512a5b原源后回归，不操作手机。
+  新CPU RUN=C:/Users/Cisco He/AppData/Local/Temp/lilac-v724-program-name-cpu-20261111-2057，token8d3ec9848f07081a/imagebc92e15df3792068d258c0f6cb0274f2c4cd3a85f6097e33583f570aa9eb6299，602B/session30103已结束；新库/两次VM hash1bd31672b844f100/F12实际PASS，37.188s完整PON06回程含健康30s/四标记，log18e1f9a8123eb0f1162953df6369e15109f5756b5722c1ae522fe88bed5567a0；345文件/302147515B归档research/evidence-20261111-v724-program-name-cpu。
+  GPU RUN=C:/Users/Cisco He/AppData/Local/Temp/lilac-v724-program-name-gpu-20261111-2103，token267a14c78145d7af/image3978ce96a9f9cc7ccaa7467ab292523917929286454ba546afeeb994f10f257f，606B/ssca1/session64908/PID42284已结束，完整lifecycle/最终释放/回程实际PASS见上方，无in-flight。完整目标仍active。
+
+- 新research/lilac-gles-program-life-20261111只改RAM库6源，Kernel v724/da6ddc44/78源与allocator/mapper/SCM/PON/RPC/VM/gl5保持。shader source/compiled提示分离，重复source更新现有记录；成功relink清旧program/rect/fetch/sampler缓存，失败link保留旧记录；Create/Use/Delete遵守实际延后销毁，scalar/vector sampler写入失效mask，表原64/512/4096边界保持。
+  真实旧函数A-B在第65次同对象source耗尽64表；新真实函数320次relink、staged/compiled、failed-link、deferred delete/同编号复用/错误与边界回收ASan/UBSan通过，原copy/ctx/资源cache回归保持。实际generated GLI594/597/600/606/614正确指向新函数，另外1031槽保持；初次SDK probe命名/零句柄错误完整保留sdk-first-failure，未发手机。
+  新真实Mac build0成功，库6c13acccd00ee248d1ce2bda47107aaec836ee62f41684749cc4f0a011985005/14675424B，rawd393a89e704f20729bb36a48e794f6bf71e615aad293100018c3fb12b5875f0d/blobbd3bd945360958758197a015edbf228a93459917d6fda12bf1d2eb0b0dbee27c，只读回读/helper-m-g通过。未以主机/编译宣称真机160次relink像素通过。
+  CPU RUN=C:/Users/Cisco He/AppData/Local/Temp/lilac-v724-program-life-cpu-20261111-2035，token556ff45a7e8558da/imagefba3f56c5abc01c2e6f1720b8bc3ee1e9800b26563851bfc4c64505235246993，602B；session85586/PID34540已结束，download1/boot1/retries0。新库FNVf7b9a363744f494b/VM两次hashf5b7f9c46b5b4634/F12实际PASS；37.547s完整PON06回程含健康30s/四标记，logaa202bc4af0cd3e5eaec667ba199b5c07a07ec65861d914e6edcf99de28a11c6，345文件/298740089B归档research/evidence-20261111-v724-program-life-cpu。
+  GPU RUN=C:/Users/Cisco He/AppData/Local/Temp/lilac-v724-program-life-gpu-20261111-2042，token7b32456ef4380479/image26f0f0c66bb19c4b7fb09e5647f7ccf7af1759d49ff4b3abd5217b0fafa700b8，606B/ssca1/session55950已结束，原REVISE保留；分项像素通过但recycle未验，完整回程见上方。失败link后的GPU绘制另待验，不冒充已解决。
+
+- 新库e512a5bca253fc44848e42d39079c462fe8a658521e0db0db3a53c0232a8a9d8的真实生产GLI隔离实际PASS：context8/9均texture1/program3，7x5 rectangle+ARGB与9x3普通2D，各初始/切回不重绑/原Surface修改后刷新；6步384px0差异，独立空间hash002733f297703395/00aa247ecc35b495/7fc98facff2ed4e5/ee4fe7c9e2ec23b5逐步匹配。每context1定义+1更新，不共享unit/size/swizzle/copy/program记录；旧完整750x1624 GLES/Surface双向/caller解除原VM后持有/动态35600px/3定义9更新原测试全部继续通过。
+  GPU token8f3838f08f462b9a/image1dd716f3254a84be06e52bc4dad381ebb45b0b188e23701b005a29c5f7361c70，606B/ssca1/download1/boot1/retries0；38.797s正常PON06回程含健康30s/四标记，log87f86c8068f0ffe35b8b802ab15923331027e950dbd36cc404ca8c80acf342b0。MAP_BOUNDARY serialized1/claimed1在ACK前；最后scatter175/175释放/175撤销/orphan0/active0/root0/mapper1，caller id24/status0/released1/active0/outstanding0/retained0。
+  原335文件/199593448B归档research/evidence-20261111-v724-ca-state-gpu，state_evidence整包/原全链/独立hash/最终两个CLOSE/回程对原包与归档副本均PASS。两轮CPU/GPU全部自动完整回程无人工，session34229/37461与全部worker已结束，独立Sony0FCE:0DDE/OK，无in-flight。Mac主源/成功Kernel仍v724/da6ddc44/78源，GPU allocator/mapper/SCM/PON06/RPC/VM/gl5保持；所有旧失败/产物不改。
+  报告GPU-CA-STATE-2026-11-11.md，交接CONTINUE-GPU-CA-STATE-2026-11-11.md。真实面板UI/色彩/FPS仍待相机；GPU同时多线程渲染/EAGL sharegroups、同context shader/program名字复用与relink失效、其它planes/offset/声音无线仍未完成，完整目标active；用户出门无人值守，不催DroidCam。
+
+- CA上下文隔离候选research/lilac-gles-ca-state-20261111只改RAM库4源，不改v724 Kernel/78源；实际纹理unit/size/swizzle/copied与rect/program/fbfetch表归sgl_context.render，独立screen资源cache get/put引用加锁。4000次真实状态双线程函数与4000次真实资源cache并发回归ASan/UBSan通过，原复制/传输/VM/caller/动态selftest主体保持。
+  最终Mac build0/只读RAM回读成功：库e512a5bca253fc44848e42d39079c462fe8a658521e0db0db3a53c0232a8a9d8/14658592B，rawf46f4392ed89ad927af28207d10109fcaabe41bd29009f8daa639342fa1c73a2/blob36f196a18014e2582f09ec97a19109469de61b906d56b10ae016feec6b7e979f。首版d3b3fc5a未部署，完整镜像/二进制/日志/manifest保留first-build-uniform-pattern，改为不同尺寸/rect/ARGB空间采样hash验收；本地assert/抽函数与远端旧RAM目录拒覆盖错误均保留，无phone动作。
+  CPU RUN=C:/Users/Cisco He/AppData/Local/Temp/lilac-v724-ca-state-cpu-20261111-2003，token0029e23491cfe78d/image2916f4e9910333249c81b8e423f0ad0771f7a6561148b1f426e8c39aa93d10c9，602B；session34229/PID139424已结束，download1/boot1/retries0。新库/VM两次hash1bd31672b844f100/F12实际通过，37.203s完整PON06回程含健康30s/四标记，log15dba15df43fd1746309eb72a88dfd49e68896bf78c8d848020615cb67d9a23a，348文件/283747458B归档research/evidence-20261111-v724-ca-state-cpu。
+  GPU RUN=C:/Users/Cisco He/AppData/Local/Temp/lilac-v724-ca-state-gpu-20261111-2009，token8f3838f08f462b9a/image1dd716f3254a84be06e52bc4dad381ebb45b0b188e23701b005a29c5f7361c70，606B/ssca1；session37461/PID14744已结束。真实GLI 6步空间hash/原完整GLES/caller/复用/最终CLOSE与完整回程同时通过，当前无in-flight，完整目标仍active。
+
+- v724 GPU单发已结束，session82132及全部device/COM/camera/build worker已退出；独立Sony BH905ND69G=0FCE:0DDE/OK/productSO-02K，无in-flight，不恢复旧句柄或重复发送。
+  token30451f179cff8894/image439403f941a284865ae2d0a3b7c833af3766b27aa1032c38e92a970563c32c1f/log656f5a399adc5ff99e5750dd9bd16f9a1e9eb6b66d60681f438791eacb54a723，606B/ssca1/download1/boot1/retries0；38.641s正常PON06回程含健康30s/ACK/DRAIN/RESET/FINAL_DRAIN。
+  原完整750x1624 GLES/Surface双向/caller原VM解除后GPU持有与三种动态小纹理35600px均0差异；实际3定义/9子图更新，两个不共享context同编号texture1/切回/修改继续通过。
+  实际MAP_BOUNDARY serialized1/claimed1在ACK前；最后scatter254/254释放/254撤销/orphan0/active0/root0/mapper1，caller最后id20/status0/released1/active0/outstanding0/retained0。337文件/204410300B归档research/evidence-20261111-v724-boundary-gpu，归档副本boundary_evidence完整再次PASS；旧v723 REVISE_RETURN_RESOURCE_RETENTION保持。
+  同Kernel五阶段private/owner/ready/RAM CPU/GPU全部正常自动回程，无人工；Mac主源78文件再审计通过，实际投递使用dxb/build/xnu.sym/kernel.development.sweet SHAda6ddc44，不能拿xnu.obj的不同strip产物混用。成功库c5e1661076af541cbd38d0b2795fcf3e48f06b9c1cf28c4522e68919d6178cdf。
+  报告GPU-STORAGE-BOUNDARY-2026-11-11.md与交接CONTINUE-GPU-BOUNDARY-2026-11-11.md。下一CA texture-unit/program/尺寸/swizzle多context/thread隔离；真实面板颜色/FPS、其它布局/planes/offset、声音无线等完整目标active。用户出门无人值守，DroidCam暂不便不催问。
+
+- v724边界源78文件与完整build0/session83264已结束，kernelda6ddc44fc074eb393f135e1395798483fe2a52eb420dfecea883e0833136c9a；Mac当前主源/成功产物v724。原GPU全部前缀/allocator/mapper/SCM/PON/VM与token/LIVE/关机/final-drain主体保持，只把closing claim放到现有GPU mutex下，2s超时沿原请求/保留路径。
+  下列同Kernel private/owner/ready/库CPU/GPU五轮均已实际通过，修复证据见上方。旧v723同库的像素组件PASS与完整释放REVISE仍保留，未覆盖失败。
+- v724 private RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v724-private-20261111-135019；token81471b3f230832d3/imageb958bd29a457cae61be27a53e1237ccdc4c1247d4cbcff238afbe34d88615162/kernelda6ddc44。
+  session72222/PID125272已exit0，602B/download1/boot1/retries0；实际两次VM hash6956c96a5f216e31、SMEM/F12通过，无GPU/DSP；MAP_BOUNDARY serialized0/claimed1为CPU旁路。PON06回程37.484s含健康30s/四标记，logSHA3a7dc0bf1957f594d63412c8713159ae424379e60424a65e051ec84a00865996；349文件/308793272B归档research/evidence-20261111-v724-private。
+- v724 owner RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v724-owner-20261111-135928；token353ae85395b239cd/imagefe0767d629745c6c74fe499013079be40897a56556e3d812b4753ac40082c72a/kernelda6ddc44。
+  session38165/PID43700已exit0，605B/download1/boot1/retries0；实际两次owner/36位/context/identity/idle/512根表通过，MAP_BOUNDARY serialized0/claimed1为此观察模式旁路，正常PON06回程37.719s含健康30s/四标记。
+  logSHA67e78462c82db0949a2a23c8c25838dca80e6c508cb48cdb2e74e1d7dc5cf743；348文件/337439186B归档research/evidence-20261111-v724-owner，owned-v724-gpu-evidence独立验收。
+- v724 ready RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v724-ready-20261111-140850；tokencea5c168b6a09126/image2eb112563f920669e2e932799c56b6af03e79e09a1c8e73833855a4ac1f93af1/kernelda6ddc44。
+  session51316/PID43584已exit0，598B/download1/boot1/retries0；实际mode7 READY/36位/context/identity/idle/F12通过，MAP_BOUNDARY serialized1/claimed1，PON06回程38.625s含健康30s/四标记。
+  logSHA847b8ba2a84d7a2ac6c6c5189090d5d01692232947c338a5d24d459326057f32；346文件/374426263B归档research/evidence-20261111-v724-ready，独立同Kernel准备/关闭marker/回程核验。带真实复用负载的最后释放仍未验。
+- v724复用库RAM CPU RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v724-boundary-cpu-20261111-141818；tokena5773817a8fbb1c4/image55a9c16ea6f16e67f03a77bfcfcaa0591dbebe5c9b24a2e37a7a85e2e08c7b0b/kernelda6ddc44，602B/c5e166库。
+  session21466/PID77128已exit0，602B/download1/boot1/retries0；库/FNV/两次VM hash1bd31672b844f100/F12实际过，MAP_BOUNDARY serialized0为CPU旁路。正常PON06回程38.313s含健康30s/四标记，logSHA5ec6a896ff9bfa4233b0e2d4443cd629eb9641755ed24c850f3d23be6b87cea7；346文件/307025685B归档research/evidence-20261111-v724-boundary-cpu。
+- v724 GPU复用/关闭边界 RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v724-boundary-gpu-20261111-142959；token30451f179cff8894/image439403f941a284865ae2d0a3b7c833af3766b27aa1032c38e92a970563c32c1f/kernelda6ddc44，606B/ssca1/c5e166库。
+  session82132已结束，同Kernel真实private/owner/ready/新CPU与clock证据门槛通过；完整boundary_evidence原全部像素/复用/ctx检查、关闭marker serialized1与两个最终CLOSE/完整回程同时PASS。当前无in-flight，旧v723失败不覆盖。
+
+- 存储复用新库GPU imagee78a159ab549181d95339dc834bdff55a335f177bc9fc697be114d0827e05613/token319ef4e5b90a1748的像素组件通过：原完整GLES/caller/3种动态布局仍正确，实际每种images1/subimages3；两个不共享ctx6/7的texture1初始/返回ctx6/再次修改64px均0差异。
+  但完整释放verifier拒绝：ACK后新分配generation172首个orphan，随后mapper隔离；最后allocated172/released38/unmapped38/orphaned134/active133/root1/mapper2，caller仍active0/outstanding0/retained0。原controller PASS不改写，独立composite-acceptance=REVISE_RETURN_RESOURCE_RETENTION，component-pixel-evidence只作像素组件证据。
+  PID127244/session55192已exit0，正常PON06回程38.562s含健康30s/四标记完整；logSHA28907e7da4a38666cd18084bcbe907be032f86da0d0c203711ded7a877b4172f，335文件/210034090B原包归档research/evidence-20261111-v723-reuse-gpu。未重发此候选，独立Sony0FCE:0DDE/OK/无device worker，完整成功基线库仍0a85258c。
+- 新research/lilac-gpu-close-race-study-20261111真实mapper/lease/client A-B ASan/UBSan复现：关闭后新map干净拒绝；已发布叶/最终观察之间关闭LIVE会保留新对象并隔离旧映射。与实机首异常紧接ACK相符，未降低任何校验/保留规则。
+  research/lilac-loop-map-boundary-v724仅追加GPU LIVE关闭claim串行化，现有GPU mutex下提交loop_reboot_pending CAS；无初始化/新publication，2s超时仍沿原重启与保留路径。真实新wrapper的CPU/未ready/重复/超时及真实mapper两线程并发回归通过；原GPU完整前缀、mapper/allocator/SCM/PON/VM、token/LIVE函数/关机/final drain主体保持。
+  原77源安装前审计/新78源安装后审计通过，session83264唯一Mac构建在途；暂无v724手机命令。禁止并发改XNU/另开构建。Mac当前源v724，成功产物暂为v723/52b5d478，旧源码/内核/对象/失败全部保留；最新Source/模板状态以上方为准。
+
+- 新research/lilac-gles-copy-reuse-20261111保持Kernel52b5d478/77源，只改RAM复制缓存：实际Mesa context身份+当前GL纹理+尺寸/format/type均匹配且此前存储已成功定义时TexSubImage更新，首次/身份或格式尺寸变化TexImage定义；未知身份不复用，失败不记成功。
+  真实core/GL传输/make_current/身份生成/销毁函数体ASan/UBSan通过，覆盖owner/纹理/尺寸变化、未知owner、全部原512B末行/失败/重试/unpack；原普通Surface/caller/fullGLES主体保持。生产刷新加owner guard并查询真实GL binding，完整CA其它全局状态未宣称修复。
+  build0/session63503已结束，新库c5e1661076af541cbd38d0b2795fcf3e48f06b9c1cf28c4522e68919d6178cdf/14658752B/FNV2ad0d4621fa10511，rawe4d2c9ee88a3bb05cc8e60c7a3b54a599eb1330e7348406cb5b7d092e8859d64/blob430fb86311f60da82417eb3c42cf1ca8034d97ea628e4462fdddcea17a900a7f；HFS只读回读/helper/m-g保持。旧0a85258c及全部证据不改，首轮build脚本重复keyword仅本地语法拒绝，无phone操作。
+- 新库CPU RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v723-reuse-cpu-20261111-130317；token4e7458664e015df8/image6c3edd76d61aa8d7b2e78cc3af435a7a707cc36ca56a5b83dd7d91b6f2b4b590/kernel52b5d478，602B。
+  PID50672/session93001已exit0，download1/boot1/retries0，库/FNV/VM/F12实际通过，正常PON06回程37.610s含健康30s/四标记，logSHAc93ab3c7a6694777c182aa807039d45774243e83ec46da3b4c78eb6e12450837；342文件/282780436B归档research/evidence-20261111-v723-reuse-cpu。
+- 新库GPU RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v723-reuse-gpu-20261111-130823；token319ef4e5b90a1748/imagee78a159ab549181d95339dc834bdff55a335f177bc9fc697be114d0827e05613/kernel52b5d478，606B/ssca1。
+  session55192唯一controller单发在途，禁止第二boot/另开COM/camera；同Kernel真实private/ready和新库CPU/clock门槛通过。等原完整GLES/caller/动态纹理像素、每种images1/subimages3、两个不共享ctx同编号纹理与返回原ctx的4次64px读回/最终CLOSE/完整PON06回程；主机/编译不当实机通过。
+
+- 新稳定快照库CPU/GPU两轮实际单发均完整正常PON06自动返回，无人工。动态256x1/BPE2/pitch672/512B、60x60/BPE4/pitch240、22x27/BPE4/pitch88，各4次修改上传与4次不变seed跳过/绘制，修改/不变各17800px，共35600px0差异；每种解除原16KiB VM后的第4次独立视图改写也正确。
+  refresh_evidence.py独立RGBA/LA/hash、4次seed改变/上传次数、不变跳过、VM解除/全部原750x1624普通与caller像素/最后CLOSE/回程验收通过。当前token ACK后/RESET前scatter155/155释放/155撤销/orphan0/active0/root0/mapper1，caller最终id17/status0/released1/active0/outstanding0/retained0。
+  所有device/COM/camera/build worker已结束，独立Sony0FCE:0DDE/OK/productSO-02K，无in-flight。Kernel52b5d478/77源不改，新库0a85258c；旧0c21d5f2及所有原证据保留。GPU allocator/mapper/submit/withdraw/SCM/PON06/RPC/VM/gl5保持。
+  报告GPU-DYNAMIC-COPY-2026-11-11.md，接手读CONTINUE-GPU-REFRESH-2026-11-11.md。动态3种布局/缓存核心通过不等于完整CA多context/thread、其它布局/planes/非零offset ABI、面板UI/颜色/FPS/音频无线完成，目标active；用户出门无人值守，DroidCam暂不便不催问。
+
+- 新research/lilac-gles-copy-refresh-20261111保持Kernel v723/52b5d478/77源，新增生产/验收共用SurfaceCopyRefresh核心：readonly锁/seed稳定检查→完整有界CPU快照→解锁→GL上传。512B/pitch672只读512B，不读末行padding；单次16MiB/并发32MiB，失败保留最后成功seed与重试。
+  真实核心与从生产函数抽出的GL传输体ASan/UBSan通过：修改/未改seed、独立快照、分配/锁/读取/解锁/seed变化/GL失败、失败seed不误判成功、unpack参数恢复；原refresh选择/import/普通Surface/caller/fullGLES selftest主体保持。没有新Kernel或phone操作。
+  build0/session96548已结束，新库0a85258c03eaed921c098836c46410786d1daf13084293d85111406821cf9b9f/14658448B/FNV7ea6985e8e313842，raw840d097efbf98d98bed3d139a655f733ac6df908689df77d0203ee9f869586c4/blob0599ec423816eaaf6b2eb227c9af09c7547e7ac3998c04ff308aae9242dc37d5，HFS只读回读/helper/m-g保持，旧0c21d5f2不改。
+  新验收256x1/BPE2/pitch672/512B、60x60/BPE4/240、22x27/BPE4/88，各4次修改与每次不变draw，解除原VM后第4次经独立Surface视图修改；尚未实机通过。runtime research/lilac-gles-copy-refresh-runtime-20261111，refresh_evidence独立hash/seed/skip/VM解除/全部原完整像素与最后CLOSE，失败当前LIVE主动正常回程。
+- 当前新库RAM CPU RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v723-refresh-cpu-20261111-122730；token49d6eaefefa3aa04/image3b989ccc988c5b81c3e1513f413103dfd2c193a99657440019aef8c855596754/kernel52b5d478，602B。
+  PID66680/session21793已exit0，download1/boot1/retries0；实际14658448B/FNV7ea6985e8e313842/inflate/mount/两次VM hash1bd31672b844f100/F12通过，无GPU/DSP启动。
+  正常PON06回程36.547s含健康30s/严格四标记/FINAL_DRAIN，logSHAefa573dd15a5f9600fe97770e39bca6f95017da79d5e4c3fb0c9b1bdccefec71；341文件/301860564B逐SHA归档research/evidence-20261111-v723-refresh-cpu，surface_evidence独立核验。
+- 当前新稳定快照库GPU RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v723-refresh-gpu-20261111-123253；tokenbb45d34c2aea614d/image0a1439cbd14b839a5b5f794ac43b79945b9aec45d4445c4d9f36810c80bd4a7b/kernel52b5d478，606B/ssca1。
+  session94741/PID105780已exit0，download1/boot1/retries0；上述原完整与新动态布局实机PASS，正常PON06回程38.531s含健康30s/严格四标记/FINAL_DRAIN。
+  logSHA2148a20bacff06ff58cea00d79d614c99d28d8176fd7a93f07da25fe123775de；344文件/212813470B逐SHA归档research/evidence-20261111-v723-refresh-gpu，refresh-actual-evidence.json独立验收。无旧句柄需恢复，下一改动继续单发/完整回程纪律。
+
+- v723五轮实际单发private/owner/ready/RAM CPU/RAM GPU全部正常PON06自动返回，无人工；全部device/COM/camera/build worker已结束，独立Sony0FCE:0DDE/OK/productSO-02K，无in-flight。
+  新Kernel52b5d478/77源与共享库0c21d5f2保持；首版461386e7未部署，旧v722/cf085bf6/d75b3e59与所有失败保留。GPU allocator/mapper/submit/withdraw/SCM/PON06/RPC/VM/gl5保持。
+  本轮实际Surface4/GEM35/full750x1624/offset128：原地址109b00080、独立视图10c500080；创建前1218000像素反码，创建后只改原地址→返回视图/GPU各1218000px0差异；GPU四区写回原地址/返回视图各1218000px0差异/hash93a9cad43faf6b45。
+  vm_deallocate原4997120B范围result0后，不再访问原已解除VA，只改独立返回视图→同GPU纹理读回1218000px0差异/hash ed689397267e7cf5；caller selftest PASS phaseheld_sampler。新独立页持有非初始快照，实际需要kIOMapUnique避免同task Static原VA复用。
+  当前token ACK后/RESET前：scatter allocated143/released143/unmapped139/orphaned0/active0/root0/mapper1；caller最终id12/status0/released1/active0/outstanding0/retained0。全日志无orphan/timeout/caller不确定释放。原完整GLES/普通Surface双向像素与UI512B色表/小图形上传继续通过。
+  caller_evidence.py独立绑定整包/同Kernel准备/当前LIVE顺序/创建后修改/GPU写回原源/原VM解除后GPU读回/最终两个CLOSE与完整回程通过；343文件/209890952B逐SHA归档research/evidence-20261111-v723-caller-gpu。
+  报告GPU-CALLER-SHARING-2026-11-11.md，恢复读CONTINUE-GPU-CALLER-2026-11-11.md。完整动态小纹理/其他caller布局及planes/真实UI色彩/FPS/声音无线目标仍active；用户出门授权无人值守，DroidCam暂不便不催问。
+
+- v723 unique修订session23899/build0已结束，kernel52b5d478bf33b69b3ec16d613297e897e28b74aedb8c098c356d439626131654，Mac当前主源/成功产物v723 unique，77源审计通过；首版461386e7从未部署并完整保留。
+  新完整共享验收库research/lilac-gles-caller-mutable-20261111/build0/session93848已结束；库0c21d5f25c595b468b8635e241684773c80a5bd809bf327c70a4abdb71bf00ce/14641296B，raw925f03faf18f605812a9c5572a2f38724c79def0d5028973b44175ff074be44f/blob72960a16d262072f66ae16ceb6433d2152f0bd648f047370bfeda9ebca2325da，HFS只读回读/helper/m-g保持。
+  保留原完整GLES/Surface selftest主体，追加750x1624/offset128原源先反码、创建后再写正确模式→GPU采样、GPU四区写回原地址、解除原VM后通过独立返回视图再写→GPU采样；尚未实机证明。新runtime research/lilac-gles-caller-runtime-v723与caller_evidence.py，GPU606B/ssca1，当前LIVE失败主动正常回程；不缩小画布或把主机模型当GPU共享通过。
+  首次private的审计路径误留旧family目录，在任何phone/COM命令前拒绝，原错误private-audit-path-failure.json保留；改正确目录，不改门槛。
+- 当前v723 private RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v723-private-20261111-113711；tokend9eb58aeaba7c1eb/image22194ce27218202cea2926ca2140e27139601f5eaa490283cf157e8f5b1ad946/kernel52b5d478。
+  PID80604/session50285已exit0，602B/download1/boot1/retries0；实际两次VM hashbf6003e6ca4e07ea、private SMEM429/F12/固件stage3通过，无DSP/GPU启动。正常PON06回程37.485s含健康30s，严格四标记/FINAL_DRAIN完整。
+  logSHAfdd237af6d5b52ca3c2b6faeb41e7731ab823bf661fba12ca35c44b48fd169d0；346文件/263405898B逐SHA归档research/evidence-20261111-v723-private，整包/同LIVE两次快照/回程独立verify_private通过。尚未跑ssca共享路径。
+- v723 owner RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v723-owner-20261111-114334；token7ed905728252685f/image959f14063d2d2d94917acd97a9600dcd685fceb0b742e801c59bd446632beccc/kernel52b5d478。
+  session87636/PID108648已结束，605B/download1/boot1/retries0；实际两次owner/36位/context/identity/idle/512根表通过，正常PON06回程38.391s含健康30s/严格四标记/FINAL_DRAIN。
+  logSHA46b939970da18879043b0775ff423114c38da9b3b624eaa4e0d6bc14867d47b4；349文件/358080062B逐SHA归档research/evidence-20261111-v723-owner，owned-v723-gpu-evidence.json独立验收。
+- v723 ready RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v723-ready-20261111-114848；tokenc42164c4949e52c5/image5d96d81e64639efb01793c94e2c59a94e0aaa863113a6b650b4be5914f58cfb9/kernel52b5d478。
+  session84659/PID83904已结束，598B/download1/boot1/retries0；实际独立mode7服务/36位/context/identity/idle与F12通过，正常PON06回程38.469s含健康30s/严格四标记/FINAL_DRAIN。
+  logSHA58fc32d151550d9e7ab4bb01b23b95e7890dd6253fc2a68b6a16cdc628ffc4bc；350文件/377144750B逐SHA归档research/evidence-20261111-v723-ready，ready-actual-evidence.json独立验收。
+- v723新共享验收库RAM CPU RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v723-caller-cpu-20261111-115258；tokena490c7319b44075c/image0851f04d7ce7edcc3415289231d3a323c72195763208d1c7bbc18e14d9608b4a/kernel52b5d478，602B。
+  session48269/PID35068已结束，download1/boot1/retries0；新库14641296B/FNV2991e16b0bcc26a1/inflate/mount/两次VM hashf5b7f9c46b5b4634/F12实际通过，无GPU/DSP启动。
+  正常PON06回程37.391s含健康30s/严格四标记/FINAL_DRAIN，logSHAdd78ea35c7a209149c6d5f73b75cd858132f4452010099061e4d8e3486639cda；345文件/298545353B逐SHA归档research/evidence-20261111-v723-caller-cpu，surface_evidence独立核验。
+- v723完整共享GPU RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v723-caller-gpu-20261111-115803；token4929ce343ec2de08/image2fa4c21d94a251ad797e27bfd61d7ac72e435150641050fa83ea092f95dbd01e/kernel52b5d478，606B/ssca1。
+  session84508/PID17200已exit0，download1/boot1/retries0；同Kernel private/owner/ready、新库CPU与真实clock门槛通过。上述完整共享/释放实际验收成功。
+  正常PON06回程38.328s含健康30s/严格四标记/FINAL_DRAIN，logSHAedffacd88fb943defa273437a56349a26c8d6e0db28b0c760e15e048c11e3cff；无旧工具句柄需要恢复。
+
+- 新research/lilac-surface-caller-v723：4项改动（SweetSurface.cpp/.h、SweetGPUScatter.cpp与新CallerSurfaceBacking.h），ssca=1才启用公开虚拟描述符持有原页面、default-cache视图、完整页覆盖与逻辑偏移、配对Surface/GPU prepare/complete；不确定complete仍保留。
+  真实新IOKit create/dispose/callback/storage-map体与C/C++范围/释放核心ASan/UBSan通过，覆盖实际128B跨2页、512B/pitch672、750x1624、完整5/12MiB、创建/prepare/map失败和complete保留。
+  实际GPU用户客户端/mapper/撤销15组回归通过，新增caller偏移+原逻辑offset+Surface/GPU嵌套pin；原full5/12MiB、116提交/7424叶、timeout/TLB/complete/归属/根表/叶损坏/关闭后新map拒绝规则保持。主机模型不当实机VM/GPU共享通过。
+  prior76文件安装前逐SHA审计，新77文件安装后审计通过。首版session38399已build0/exit0，kernel461386e75ed2a0bbb570e61b86e5af9e6ab81ddcd95529c40a9909bc9648893a；从未发送手机，完整保留first-build-no-unique。
+  公开XNU doMap真实同task/Anywhere/非Unique分支会返回原VA并标Static，原VM解除后此视图失效；修订仅为caller prepared视图加kIOMapUnique，原普通Surface映射选项保持。真实新map-options函数与原create/dispose/core再ASan/UBSan通过，未复用主机模型替代实机VM持有。
+  原77文件修订前审计与修订后77文件审计通过，session23899/build0已结束，最终kernel52b5d478。当前源码/成功产物v723 unique视图修订，第一版不部署；最新手机在途以上方owner为准，不能恢复旧构建句柄。旧v722及首版kernel/.cpo/.cpd保留；GPU allocator/mapper/SCM/PON06/RPC/VM/gl5保持。
+- 新RAM库research/lilac-gles-caller-offset-20261111只改生产与诊断Surface导入的winsys offset，scatter GEM的IOVA/map已是逻辑像素起点，不能再叠加CPU页内偏移。
+  同真实函数体原代码复现128→256重复偏移，新代码128与16320只计一次，错误分支保持；原copy_refresh/upload及其余20源保持。首轮fixture未使用变量编译失败与清单Windows分隔符误判均保留，无phone命令。
+  build0/session81732已结束，库35553c7ed45ebe256aa9afdc9244c02f5542f525432b48924408aaf7ef65d22d/14641024B/FNVdc548fd982624660；raw44ce642fa88b9b116b7599fc8b946c062ed401a73ec10be36739aefc26f5cd02/blob9155fd5ac676f3a8864c53f5a1625b69a63eeecf1bac535f845727b17a201d57，32MiB HFS只读回读与m/g硬链接/helper通过。旧d75b3e59库/gl5保持。
+  下一先收v723完整构建；新的实际共享验收必须在创建后修改原地址→GPU读回、GPU写入→原/返回地址同时变化、解除原VM后Surface/GPU持有有效、最终严格释放与正常PON06回程，仍需完整750x1624/真实512B与小图形。摄像头用户暂不便不催问，完整目标active。
+
+- v722 RAM GPU RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v722-withdraw-gpu-20261111-103000；token341304a432327e78/image32d611c0735521b35f90668f2132796aa520c8685e6c1f8016a21f41db2f8cdb/kernelcf085bf6，599B。
+  PID170080/session96802已结束，download1/boot1/retries0；实际完整750x1624三角形1215626px/纹理1218000px及Surface双向各1218000px全部0差异，hash e170cd3c625c4a45/ed689397267e7cf5/93a9cad43faf6b45。
+  初始64x64图4096px/0差异/hash5ce7f7191ef364a5；真实256x1色表512B和60x60位图1291非零字节复制并同Surface上传err0。
+  当前token ACK后/RESET前实际最终CLOSE owner2/live0/allocated139/released139/unmapped137/orphaned0/active0/root0/mapper1；全日志无orphan/GPU timeout。独立withdraw_evidence.py绑定同轮完整像素与最终撤销通过，未知对象保留规则/新map和submit/原observer未改。
+  一次正常PON06回程38.157s含健康30s，严格四标记/FINAL_DRAIN完整，logSHAaaf54b7a8b2c5a232aaaae53bc27b49d5ca6d8b6fafe14c0a52d3b73b06b4054；343文件/199014018B逐SHA归档research/evidence-20261110-v722-withdraw-gpu。
+  四轮本次实际单发(owner/ready/RAM CPU/GPU)全部自动正常返回，无人工；上一private已独立收档。全部device/COM/camera worker结束，独立Sony0FCE:0DDE/OK/productSO-02K，无in-flight；Mac74源/实际kernelcf085bf6再审计通过。
+  撤销修正实机PASS不等于整个GPU/显示完成：后续caller-memory共享更新/真实面板UI/色彩/长程FPS、声音无线等仍未完成。DroidCam用户暂不便不催问，完整目标active。
+  新research/lilac-surface-caller-memory-study-20261111从确切Mac当前路径读取6源并逐SHA回读；analyze.py绑定本轮实际日志，确认Surface仍未消费caller地址、64x64页内偏移128需2页、512B色表不能读末行padding。现有GPU导入要求对齐16KiB物理段，必须贯通存储视图/偏移与页面持有，尚未改Kernel/部署共享候选。
+  报告GPU-WITHDRAW-2026-11-11.md，恢复读CONTINUE-GPU-WITHDRAW-2026-11-11.md；Mac NOTES和实际报告/完整阶段SHA/撤销证据已同步。独立撤销报告明确只宣称scatter对象全部释放，常驻GPU环/固件/Surface arena另有生命周期。
+
+- v722 RAM CPU RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v722-withdraw-cpu-20261111-102521；tokend92a604c7d3f5dc4/imagef21f73711a0e7c347f7d1d27c5afb9b7aff8c0c4c657f0fe8c3fc18ca6f66aa6/kernelcf085bf6，602B。
+  PID39480/session98857已结束，download1/boot1/retries0；实际inflate/mount/14641024B库FNVd5715e2687df8ee8/两次VM hash534fb78aeeb06cf0/F12通过，无DSP/GPU启动。
+  一次正常PON06回程36.657s含健康30s，严格四标记/FINAL_DRAIN完整，logSHA61c906cf7df3974b977726fef7df90f9db909cfb35315f29ad62c048da88f514。
+  cpu-actual-evidence.json独立核验整包/实际新库/VM/F12/回程，原证据归档research/evidence-20261110-v722-withdraw-cpu；d75b3e59/gl5保持。核对无旧worker与Sony健康fastboot后才GPU。
+
+- v722 ready RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v722-ready-20261111-102113；token842a547786a47867/image71070e067ef2ee65a8d1e9d54975963db243b01d568f69119dc6b3efb1e5c750/kernelcf085bf6。
+  PID113536/session32885已结束，598B/download1/boot1/retries0；实际独立mode7 READY context/identity/idle/36位/服务selectors10-16通过，sweetsample=-。
+  一次正常PON06回程38.703s含健康30s，严格四标记/FINAL_DRAIN完整，logSHA0f8b2b0d969d468e9284e135a9fc24fd9d03d188b072ee136cd335f555a956f8。
+  ready-actual-evidence.json独立核对整包/同Kernel private+owner/当前LIVE顺序/单次启动/无orphan；原证据归档research/evidence-20261110-v722-ready。核对无旧worker与Sony健康fastboot后才RAM CPU。
+  初次ready把owner报告文件误传为证据目录，打包前拒绝，未创建image/bundle、未开COM/camera、phone命令0；纠正为完整owner目录，无源码/门槛改动。原失败与只读复现归档research/lilac-gpu-withdraw-v722/ready-prepackage-failure-20261111-102037。
+
+- v722 owner RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v722-owner-20261111-101546；token150e6c32e8005bf0/image82dc7b38f957fa5df19bbccefbd9b37aea928cb1a0c06952b7e1f77226b44fd2/kernelcf085bf6。
+  PID135680/session33730已结束，同v722 private与真实clock/transport/APR门槛通过；native-data-only，未开相机。
+  本轮已结束，实际两次owner/512根表/36位/context/identity/idle通过，download1/boot1/retries0；一次正常PON06回程38.640s含健康30s，严格四标记/FINAL_DRAIN完整。
+  logSHAbb05e034ecabe923118d3b061587c1c893ae54dcbdb2fd41f58b8662fe1fda85；owned-v722-gpu-evidence.json独立验收，完整原证据归档research/evidence-20261110-v722-owner。PID135680/session33730已结束，核对无旧worker与Sony健康fastboot后才ready。
+
+- 恢复时独立核对Sony BH905ND69G=0FCE:0DDE/OK、fastboot -s product=SO-02K，无device/COM/camera worker；旧session87257已终止，不恢复、不重发。
+  v722 private实际PASS：token2e3f40c8be162187/imageb4a859a73ec58480dd827422b862ae55c161dbfdd24e5bd7921dcacabc77381d/kernelcf085bf6；602B/download1/boot1/retries0。
+  两次真实VM/SMEM private429/F12及固件stage3通过，无DSP/GPU启动；正常PON06回程37.094s含健康30s，ACK/DRAIN/RESET/FINAL_DRAIN完整。
+  UART SHA68fbdb38d844b02c28359e98751e5b09c3ca339cd66ffe37715966f76584f596；163文件/755014B逐SHA归档research/evidence-20261110-v722-private，private-actual-evidence.json独立绑定完整镜像与当前LIVE两次快照/回程。
+  Mac74源重新审计通过，同Kernel owner/ready/RAM CPU/GPU现均已实际完整通过，以上方最新GPU验收为准。DroidCam用户暂不方便不催问，完整GPU/显示/声音无线目标active。
+
+- 新research/lilac-gpu-withdraw-v722按真实v721 RPC后126保留对象定位：原root try-lock/observe/store均要求当前LIVE且非shutdown，使合法回程撤销也失败。
+  新mode7专用retirement callbacks只引用先前严格LIVE建立的baseline/active maps；不初始化GPU、不允许非零root发布。完整当前硬件/512根表/全部visible叶/归属/空闲/EOP/TLB前后校验保留，map/submit/原observer函数体逐字保持；不确定对象仍保留。
+  实际BSD新增体与IOUserClient/mapper full5/12MiB、116提交/7424叶、导入偏移/输出/失败映射/timeout/complete/table-complete/TLB，以及LIVE关闭后释放/新map拒绝/归属/根表/GPU忙/他BO叶损坏全14组ASan/UBSan通过。首轮fixture漏计“拒绝晚期新map后正确释放的未发布描述符”断言失败保留，修测试计数后全部通过，不修改真实保留规则。
+  准备时本地少了部分已审计源/fixtures，均从确切Mac路径或同SHA原测试目录读取，失败记录保留，无phone操作。74单源审计，4源改动+新SGWithdrawPolicy.h；原sweet_gpu.c完整前缀/提交/SCM/PON/RPC/VM/Surface/AA allocator保持，GPU撤销实现只追加独立后端。原实际.cpo/.cpd/.o/.d已移存，不真删。
+  session22044真实Mac build0结束，kernelcf085bf6414f94fac5f049d40df47d3402002de4fd0baef5cb99034c83115484，Mac主源/成功Kernel为v722，旧v721/593350ce及完整证据保持；d75b3e59成功位图库/gl5不改。
+  原v722 private在途记录：RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v722-private-20261110-142614；token2e3f40c8be162187/imageb4a859a73ec58480dd827422b862ae55c161dbfdd24e5bd7921dcacabc77381d/kernelcf085bf6，session87257现已结束。
+  以上为原在途记录，session87257现已结束并独立归档；当前状态以上方恢复核验为准。下一owner/ready/RAM CPU/GPU及实际回程CLOSE计数；主机模型不当实机资源释放通过。完整GPU/后续共享/真实UI/面板颜色/FPS/声音无线目标active，DroidCam暂不方便不再催问。
+
+- seed0 GPU实际PASS：tokenee6929ab1ca0314d/imaged94b7d8aa273316de7c65d89c3d25313aa7e95a6f43c33b343b094c38ceaa105/kernel593350ce，599B/download1/boot1/retries0。
+  实际gate id2/seed0/planes0/elements1x1/new1，初始快照四操作attempted=f/result0，4096控制像素mismatch0/hash5ce7f7191ef364a5，源1012c4080与返回1012f4000不同，明确为初始快照。
+  真实UI色表id9/256x1/BPE2/pitch672/alloc512仅复制512B，512非零/hash3fae3c27de2a0d78；同Surface GPU上传512B非零/seed2/err0。id10/60x60复制1291非零字节、id11/12的22x27各184非零字节，实际纹理上传数一致/err0；另65x51/69x69/67x67图形初始数据也成功。
+  原完整750x1624三角形/纹理与Surface CPU→GPU/GPU→CPU各1218000像素/0差异继续通过。绘制checkpoint无GPU timeout/orphan，RPC后126保留orphan，不宣称全部释放。
+  一次正常PON06回程37.609s含健康30s，严格四标记/FINAL_DRAIN完整，log22d6d1a2c733b61ecaff9be050e962ebbcd9eda6ad3b6446347772f81a2a23a9；157文件/661530B逐SHA归档evidence-20261110-v721-copy-seed0-gpu，surface_evidence对完整镜像/同Kernel准备/实际seed/初始控制像素/真实UI复制与同Surface GPU上传/双向全像素/回程独立通过。
+  session4618与全部device/COM/camera/build worker已结束，独立Sony BH905ND69G=0FCE:0DDE/OK/getvar SO-02K，无in-flight；Mac Kernel主源/成功产物仍v721/593350ce，成功RAM库d75b3e59。
+  本次6轮单发全部正常自动返回，无人工，旧seed1的STOP不改为PASS；数据输入恢复不当面板UI/颜色/主页/FPS通过，后续共享更新/原生caller-memory别名仍未完成。DroidCam用户暂不方便不再催问，GPU/声音/无线完整目标active，不mark complete。
+  报告DISPLAY-INITIAL-BITMAP-2026-11-10.md；接手读CONTINUE-GPU-INITIAL-COPY-2026-11-10.md，旧CONTINUE-GPU-2026-11-10.md在途句柄已过时，不能恢复。
+
+- seed0新库CPU实际PASS：token254b1dbfdfa0cecd/image60eea6721df864f561f1643d416abb588ff4539ad663e8e128d9ed3dd1e93825/kernel593350ce，602B/download1/boot1/retries0。
+  新库14641024B/FNVd5715e2687df8ee8/inflate/mount/两VM hash534fb78aeeb06cf0/F12通过，无GPU/DSP启动；一次正常PON06回程37.875s含健康30s/四严格标记/FINAL_DRAIN，log3a9a04f11dddc8ee85e452df5eda59fad485f582e48e88f857ca5244f1b5134b。
+  160文件/758270B逐SHA归档evidence-20261110-v721-copy-seed0-cpu，surface_evidence独立通过；session71500与全部旧worker结束、独立SonyBH905ND69G=0FCE:0DDE/OK后才下一。
+- seed0 GPU RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v721-copy-seed0-gpu-20261110-133810；tokenee6929ab1ca0314d/imaged94b7d8aa273316de7c65d89c3d25313aa7e95a6f43c33b343b094c38ceaa105/kernel593350ce，599B。
+  原同kernel private/ready、本新库CPU与实际clock门槛通过；session4618现已完整回程并结束，无in-flight，最新PASS以上方记录为准。
+  所有原Kernel/Surface/allocator/SCM/PON/RPC/VM/gl5保持，DroidCam暂不可用不催问，完整目标active。
+
+- 旧初始位图GPU实际STOP/OBSERVATION_INCOMPLETE保留：token5fd914ed9b60a2b6/image6f1b63884ba8696cf9593e675a1e390a197d1e4c0c5f617a4c49741301f89d61/kernel593350ce，599B/download1/boot1/retries0。
+  原完整三角形/纹理/750x1624 Surface双向像素仍PASS；4096控制像素仍错，未出现initial-copy操作日志。实际源代码state页bzero、只写registry id，fresh seed=0；旧用户库误以seed1作创建判据，导致没有执行补偿，原运行没有直接打印runtime seed。
+  一次正常PON06回程37.516s含健康30s，严格四标记/FINAL_DRAIN完整，logea33bfc79d6ea50077f693d95aa86345e079948ab067c178dcbf688354659baa；154文件/948648B逐SHA归档evidence-20261110-v721-initial-copy-gpu，failed_seed_evidence.py独立核对，原STOP不覆盖。session15048与全部旧worker结束/独立Sony0DDE/OK后才下一。
+- 新lilac-gles-initial-copy-seed0-20261110只修创建gate=seed0并增加实际seed/planes/elements只读日志；实际C主体/零页初始化与拒绝seed1/planes/块元素、512B/pitch672及原复制/错误/释放边界ASan/UBSan通过。首个本地源码断言空白宽度失配与无validation构建拒绝保留，无phone/Mac操作。
+  原Kernel/Surface/allocator/SCM/PON/RPC/VM/gl5全部不改，GPU/DRM/初始快照主体保持；新policy把4096控制图错误纳入当前LIVE主动正常回程，不等待观察超时，actual policy通过。
+  新库d75b3e5954794e6e52c316612fe4cc39d3b7aac23fc741c4dd3a4f69ede894c4/14641024B/FNVd5715e2687df8ee8；raw170329ef736587de7a6497d54c41ad56db39a0e94b7c683f50746700aca22adc/blob0540bf5f8339577c3109d26297b3eaa1c0ab348c8b137c659a3fa7e178ea37f7，真实Mac build0/只读回读。
+  原CPU RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v721-copy-seed0-cpu-20261110-133204，现已完整返回并结束，状态以上方新GPU在途为准。
+  用户DroidCam暂不方便不再催问，完整UI/面板色彩/FPS/共享后续更新/声音无线目标active。
+
+- 初始位图新库CPU实际PASS：tokena6d06f455fdc4812/image9e1fc867363a06ea9d33dc05f3071c8ad61676f84d47aea3207ee02b68dfebb7/kernel593350ce，602B/download1/boot1/retries0。
+  新库14640960B/FNVf2e3ea9a58131c82/inflate/mount/两VM hashfaccc43a2e1111f4/F12实际通过，未启动GPU/DSP；正常PON06回程37.203s含健康30s，四严格标记/FINAL_DRAIN完整，logfc7670fd87967f6ef619ee1119faef8b8cbee8f2f7c926d0da5b1987ca1e2e59。
+  159文件/751463B逐SHA归档evidence-20261110-v721-initial-copy-cpu，独立surface_evidence通过；session87304与全部旧device worker已结束，Sony独立BH905ND69G=0FCE:0DDE/OK。
+- 初始位图GPU RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v721-initial-copy-gpu-20261110-131523；token5fd914ed9b60a2b6/image6f1b63884ba8696cf9593e675a1e390a197d1e4c0c5f617a4c49741301f89d61/kernel593350ce，599B。
+  原真实同kernel private/ready、本新库CPU与clock门槛通过；session15048已完整返回并结束，原STOP以上方实测记录为准。
+  所有原Kernel/Surface/allocator/SCM/PON/RPC/VM/gl5保持。
+
+- 新lilac-gles-initial-copy-20261110仅RAM库在已确认的iOS16 IOSurface对象创建后保留IOSurfaceAddress的初始位图，原Kernel/Surface/allocator/SCM/PON/RPC/VM/gl5保持。
+  真实512B色表/pitch672模型只读至最后有效像素；精确复制、源/目的独立快照、截断/读取/锁/写入/解锁失败与释放/16MiB单次边界实际C主体ASan/UBSan通过；并发暂存额度32MiB，原DRM/GLES/Surface测试主体不改。
+  iOS SDK的mach_vm.h不支持首次编译失败，完整源码/log/rc/manifest保留sdk-first-build；改用公开vm_read_overwrite/vm_write，ARM64地址/size/data指针宽度静态审计与本机iOS16真实wrapper反汇编通过，第二次真实Mac build0。
+  库4cc453780ba1e268d1d9a7f6328cdd342939eb34ee4ae777ef90eec86fdd75fb/14640960B；rawefbd2dc193eb067b757f9eccdcc4cb053ac8337b05877fe799cf188048495a94/blob91f4b858a4c56886efb321dfe3f35c62ce3c6c0850c104623343ac7969918864，m/g helper与只读回读通过。
+  原CPU RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v721-initial-copy-cpu-20261110-130553，现已完整返回/结束；状态以上方新GPU在途为准。
+  该候选是创建时快照，不当完整后续共享/原生caller-memory别名完成，DroidCam暂不方便不催问，目标active。
+
+- Surface GPU实际PASS：tokendd8c18b59b4a7492/image86c45871cac0c4cff380642720dd45f6a9eb109739f724d5032412c84b5f941c/kernel593350ce，599B/download1/boot1/retries0。
+  真实IOSurface3/GEM33/alias40a84000/4988928B；完整750x1624/BGRA/pitch3072 CPU seed→GPU sampler及GPU四区写入→CPU readback各1218000px/mismatch0，hashed689397267e7cf5/93a9cad43faf6b45，FBO8cd5/sync0/lock0。
+  原三角形/纹理全画布再次通过；绘制checkpoint无timeout/orphan，正常RPC后174保留orphan，不宣称全部释放。一次正常PON06回程40.500s含健康30s，四严格标记/FINAL_DRAIN完整，log4f030e3b184333e1a65d083ee39b19788af9c0edc93a1a9bd4b932acc0a202a0。
+  159文件/841145B逐SHA归档evidence-20261110-v721-surface-gpu，surface_evidence.py绑定完整镜像/真实导入/同ID和handle/双向全像素/独立hash/实际回程通过。session70633与所有device worker已结束，独立SonyBH905ND69G=0FCE:0DDE/OK，无in-flight。
+  native key实测IOSurfaceAddress，init签名@24@0:8@16；64x64控制图真实地址105e3c080→新零缓冲1014fc000，4096/4096错误；UI id9色表256x1/BPE2/pitch672/alloc512、id10的60x60与id11/12/15的22x27也有真实源地址，上传内容却全零。
+  下一仅RAM初始位图补偿，按最后有效像素限定读取，不当完整后续共享更新/原生caller-memory别名完成。原Kernel/Surface/allocator/SCM/PON/RPC/gl5保持；DroidCam用户暂不方便，不再催问，完整面板UI/颜色/FPS/声音无线目标active。报告GPU-SURFACE-ACTUAL-2026-11-10.md。
+
+- 新Surface RAM CPU实际PASS：token8c90118bc94b4aa0/image072fcad0686ea8f3b7a5e9ea839488c71df8461d7b3a7b48470ff27833444537/kernel593350ce。
+  602B/download1/boot1/retries0，inflate/mount/14640224B新库FNV97b94283035451ed/两次VM hash534fb78aeeb06cf0/F12通过，没有启动GPU/DSP。
+  一次正常PON06回程37.187s含健康30s，严格四标记/FINAL_DRAIN完整，log74fde0baa5907647e0bc9052c3decc67d6f10337350b2813aabd6212de054eda；153文件/753731B逐SHA归档evidence-20261110-v721-surface-cpu；surface_evidence.py独立校验。
+  session53694及全部旧device worker已结束，独立Sony BH905ND69G=0FCE:0DDE/OK后才开始下轮。
+- Surface GPU RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v721-surface-gpu-20261110-124149；tokendd8c18b59b4a7492/image86c45871cac0c4cff380642720dd45f6a9eb109739f724d5032412c84b5f941c/kernel593350ce，599B。
+  同kernel真实private/ready和本新库CPU/clock门槛通过；session70633现已完成并结束，无in-flight。
+  完整750x1624 IOSurface双向数据和正常回程已过，面板UI/颜色/FPS范围仍未验收，状态以上方最新记录为准。
+
+- 新lilac-gles-surface-probe-20261110仅RAM库增加完整750x1624/BGRA/pitch3072的实际Surface采样/写入读回与有界iOS16创建参数观察；原内核73源/GPU allocator/mapper/SCM/PON06/RPC/VM/Surface/gl5保持。
+  原full GLES selftest函数体和原EAGL主体逐字保持；实际DRM新有界CPU fence/cache调用与真实layout/hash/通道/行padding/溢出检查ASan/UBSan通过。原v721日志另核对38次完整显示面EGL绑定、5次零内容CPU copy，sel6无参数NotFound有旧正确处理证据，未猜填port。
+  本机iOS16 IOSurfaceCreate/ClientCreate/ClientCreateChild真实反汇编确认selector0/字典/0xa68返回与GetBaseAddress；cacheSHA76874e8375252ee643011ff8063f0cce12355f05cf5f9897a34e5679667a65aa。native CFString key直接用真实导出，不猜数据指针掩码；初次只按主cache解CFString地址缺映射失败保留。
+  RAM库908eef755166f056f762b8310503b26ebacc6da539597b17d3490fa7649078e6/14640224B；raw967e53a1b0c51b3125a7410d4f8734c25d0bb29990b063139b8f3534fd466d42/blob b055e2a7360a97a115d8d1135c0db0f700e3153fe10c80e95a0ff50c7698f468；真实Mac build0/只读回读与原m/g helper通过，内核仍593350ce/v721。
+  原CPU RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v721-surface-cpu-20261110-123400；token8c90118bc94b4aa0/image072fcad0686ea8f3b7a5e9ea839488c71df8461d7b3a7b48470ff27833444537，602B；现已完整返回并结束，状态以上方新GPU在途为准。
+  用户已说明暂时不方便恢复DroidCam，本轮native-data-only，不以离屏数据验面板UI/颜色/FPS；目标active。
+
+- v721 RAM GPU实际PASS：token1c696bc537d0e08c/imagec74d9c061c275402f50f24d58a5bf25c1f75d1616211f34a597955506342d480/kernel593350ced06ab8dfe7f70178e7e644c455aa916d4397d1589d375feb65d020b1。
+  599B/download1/boot1/retries0；current-LIVE后一次独立GPU启动，实际用户IOServiceOpen(SweetGPUScatter,type0)=0，FD540/Mesa24.3.4/OpenGL ES3.1/GLSL3.10。
+  真正750x1624/4872000B三角形1215626px与纹理1218000px GPU draw/readback，mismatch0、fbo8cd5/linked1/err0；hashe170cd3c625c4a45/ed689397267e7cf5。真实5MiB alias BO至少两份，并未减小画布。
+  context90.4ms、triangle draw+read114.75ms、texture95.20ms、synthetic warm draw+finish5.48ms，不当UI FPS/bulk-bandwidth。完整实际用户态渲染路径首轮通过，不等于面板UI/色彩/触控/稳定性全部通过。
+  一次完整PON06回程38.969s含健康30s，log6cc5968b51b42c2edbac43cad09f6247b22f19b9207c03481a591f066a1ed82d；154文件/766072B逐SHA归档evidence-20261110-v721-ram-gpu。
+  gles_evidence.py绑定完整镜像/同kernel private-ready-RAM CPU/当前token/实际IO open/renderer/两完整画布/hash/EOP与回程独立通过。绘制checkpoint内无GPU timeout/orphan；RPC后的资源close因current-LIVE返回门控保留state5 orphan，不宣称已释放所有渲染资源。
+  session56509及全部device worker已结束，Sony独立BH905ND69G=0FCE:0DDE/OK，无in-flight；Mac源/成功kernelv721不变，GL库39bca94b/原g helper/gl5保持。全部GPU/声音/无线完整目标active，不能mark complete。
+- 本goal turn v721五轮实际单发全部完整自动正常回程，无人工：
+  private imageb388b814/tokenc5d4e5ad858a3f57，37.344s，log7c9b308d84e252d98ea09130476e1515a9a5e989bc39e2732479183b9f150abb；158文件/765268B归档evidence-20261110-v721-private。
+  owner image43226484/token0c84875b5c048772，38.328s，log4e92b2334c7141a503db7d9f1004ba5fd14c283f4a917e1adb5f3dc1b35a2923；158文件/742770B归档evidence-20261110-v721-owner；owned-v721-gpu-evidence.json当前独立验证。
+  ready image7c664c35/token5165d244179ad729，38.609s，logac1897b6dffe0358fc58edbd92c249d2bd9af05126e29b0f2d0485cb324ed89f；158文件/615342B归档evidence-20261110-v721-ready。显式sweetsample=-仍pub/36-36bits/identity-idle通过，诊断依赖已实际解除。
+  RAM CPU image19fe864a/token71a692cf5542dfec，37.407s，log6f5ebb87c81d4b4a7d8c5b38c84d63e2b478e96269e1166a77a38712913943d1；153文件/745984B归档evidence-20261110-v721-ram-cpu。inflate/mount/new库14620864B FNV98038d9a57b3b636真实通过。
+- 下一工作：真正Surface import/IOSurface ABI及完整CoreAnimation/锁屏文字/主页、面板色彩/实际FPS/稳定性。当前日志可见surface create 750x1624/BGRA/pitch3072成功，后续sel6 id0/input0返回not-found需按实际iOS16调用核对，不能猜填port。
+  DroidCam仍拒绝连接，已异步请求恢复；用户回答暂时不方便，已确认不要求现在操作。继续独立日志/源码和其它外设工作；不重发同失败候选、不重刷gl5、不改旧AA allocator或PON/RPC/SCM。全画面相机证据缺失，不用offscreen PASS替代UI/面板验收。
+
+- v720 RAM CPU实际PASS：tokend4714c65a944eea2/image2705626b，inflate0/mount0/只读14620864B库FNV98038d9a57b3b636/两次VM/F12/一次完整PON06回程37.391s含健康30s。
+  log6be2521aa17800045705e597a5b5a8a084ecaafbef02498c680e861891fd9576；153文件/761402B逐SHA归档evidence-20261110-v720-ram-cpu，原结果保留。
+- v720 RAM GPU原STOP保留：tokencca726f1a4b68163/image96abfbe9/kernel e4b2d731，599B/boot1/download1/retries0；inflate/mount/库FNV与LIVE真实通过。
+  真正BOOT SAMPLER interval90/max40/diag0，GPU参数没有sweetsample=bootdiag，原mode7发布只在boot_files诊断中，因此没有READY/原GPU启动/新服务；库90s后无Mesa context并回退。不是散页GPU读写失败，也没有完整GLES通过。
+  一次正常PON06回程37.609s含健康30s/四标记，loga6f2cfa83ad84739424ded279d7980188cdb6f66567d25a43b97f24c68efa24d；153文件/814917B归档evidence-20261110-v720-ram-gpu。
+  全部旧worker结束、Sony独立0FCE:0DDE/OK后才继续。不重发旧失败候选，不改其STOP。
+- v721 research/lilac-gpu-live-publish-v721仅改sweet_sample.c：独立mode7激活线程，current-LIVE前最多120s每秒等候，关机/到期退出；握手后调用原45s有界GPU启动/发布，不依赖diagnostic sampler或间隔，mode6路径保持。
+  actual worker的一次启动/旧模式无启动/当前LIVE/120s上界/关机/启动失败ASan/UBSan通过；初次host __unused重复宏失败原fixture/log保留first-activation-fixture。
+  73源审计，真实Mac build0/session64154结束，kernel593350ced06ab8dfe7f70178e7e644c455aa916d4397d1589d375feb65d020b1；GPU/mapper/lease/allocator/SCM/PON06/RPC/VM/Surface原文件SHA保持。Mac主源/成功产物v721，旧v720保留。
+  配置用configure_v721.py，旧configure_tools.py是未调用的旧生成器，不使用。v721 ready将显式sweetsample=-，真机验证服务不依赖诊断；RAM runtime脚本在lilac-gles-runtime-v721，库/32MiB镜像/g helper保持。
+- 当前private RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v721-private-20261110-074443；tokenc5d4e5ad858a3f57/imageb388b814fcad7e10/kernel593350ce，session48924唯一controller在途，禁止第二boot/另开COM/camera。
+  等同kernel private完整PON06回程，再owner/诊断关闭的ready，再RAM CPU/GPU实际全画布。DroidCam此前拒绝连接，native-data-only，GPU完整UI/颜色/FPS/真实声音无线等目标继续active，不能标complete。
+
+- v720 build0/session83904结束，kernel e4b2d731a334e1e8fa75e8446526e017258bd06e285b9c76c2b9939445e8748c，73源与符号审计通过；Mac主源/成功kernelv720，旧v7197f062c70保留。
+  只有新服务mode7/独立发布与已发布seq成功返回、GPU有界timeout只读诊断、sampler接线三处；shared mapper/lease及原AA allocator/SCM/PON06/RPC/VM/Surface/gl5保持。
+  第一启动因Windows CRLF止于Bash pipefail，build-start-crlf原脚本/诊断保留；仅修LF后resume-installed审计并真实编译，没有因此发送手机或重复安装。
+- 同kernel三轮均实际单发/boot1/download1/retries0/严格PON06四标记/健康30s自动返回，无人工：
+  private token d80b6989567d70de/imageb362e909/回程38.094s/log62eb040c3af315efa21d13a907bcb2608c01b54c5c97714bd83794ab613dbdaf；159文件/771818B归档evidence-20261110-v720-private。
+  owner token0e98eed09753c906/image8487e767/回程38.766s/loge4df8a5a9a787c16b9dc9a7cdb149a5ffca0542ce9893230b913300dfef18f98；158文件/749756B归档evidence-20261110-v720-owner；owned-v720-gpu-evidence.json独立通过。
+  ready token7b164753e5e6a582/imaged27b0dc6/回程38.047s/log947824d6e8eefbe04fc43cabcb517eb6bc2168409a801d3f01e10e2002c4a22e；161文件/664949B归档evidence-20261110-v720-ready。实际mode7 current-LIVE后一次原GPU/36-36位/identity-idle/服务发布，没有运行mode6诊断probe。
+- 新GLES sources在lilac-gles-scatter-study-20261110，实际DRM body的alias包/5MiB、timeout fence/成功但pending的seq、失败close metadata保留、CPU同步及无限deadline边界ASan/UBSan通过。
+  完整750x1624三角形1215626像素/纹理1218000像素、4872000B读回均0 mismatch；texture hashed689397267e7cf5，软件Mesa llvmpipe/UBSan及Clang address+undefined验证通过。
+  首次Ubuntu GCC ASan递归DEADLYSIGNAL日志已保留并停止仅本测试PID；原因未证实。成功Clang运行使用handle_segv=0:detect_leaks=0（内存/UB instrumentation保留，signal handler/leak checker关闭），不把软件结果当A540通过。
+- ARM64新库build0和只读HFS回读通过；RAM库39bca94b06a40c29213543ecab7c6951dda3770ebb809440978378122705ed72/14620864B/FNV98038d9a57b3b636。
+  ramfs-render保留原v691 georead helper e65bdc7b和m/g硬链接；raw1dfbf92b50015f7e7eab382c8f7e5f2e3d1320462cfe3d71b8e89013fd0af3c2/FNV4d2fb191a119a09d；SGLZ blob4429315B/1d1878bb769edc126970b8a5825eea4083900ea0836635a9940bcaeaa47d6b2c。
+  当前RAM CPU RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v720-ram-cpu-20261110-025431；tokend4714c65a944eea2/image2705626b78088043/kernel e4b2d731，session23626唯一controller，在途禁止第二boot/COM/camera。
+  等实际inflate/mount/库FNV/两VM快照/F12/完整PON06回程，再运行GLES完整画布与真实IOServiceOpen/Surface import。DroidCam仍离线，显式native-data-only，尚无画质/UI/FPS通过；完整GPU/声音/无线目标active。
+
+- v719 native service实际PASS：imageef5b0207bf850cd3/token13c284dd1ebe5f74/kernel7f062c70，605B/download1/boot1/retries0。
+  两个native IOUserClient同时保留5/12MiB，alias IB取指；116实际EOP提交/7424个4KiB叶首DWORD GPU写读/hashfd80db41b9b33cbb和40585cabb4e2612f通过。
+  关闭A后B的完整12MiB仍读写通过；A旧VA给B新generation7重用；跨owner IB拒绝。7 BO unmap/release、orphan0/active0、原root恢复hash64ba183dab0947d9。
+  当前rootPA实际a1803000，动态取得，未硬编码旧a17f7000。完整PON06 RPC38.531s含健康30s/四严格标记FINAL_DRAIN，logSHA14919f19167d0441013a2f116dc5ca19e27f7c60de298a009f8265d0e379eb35。
+  158文件/676496B逐SHA归档research/evidence-20261110-v719-service，service_evidence.py对真实整包/当前token/同kernel private-owner/两client BO/采样提交与全部读回/生命周期/回程独立通过。
+  session53430及全部device worker结束，独立SonyBH905ND69G=0FCE:0DDE/OK；Mac主源/成功kernelv719，旧全部保留。没有实机成功Surface导入/用户IOServiceOpen/GLES整图/FPS证据，探针imports0，不能扩大为GPU/UI已完成。
+- v719 owner实际PASS：imagef7d6909f9d936c07/token53b32a7884cd6759，两次真实root/identity/idle/36-36位通过，PON06回程37.985s含健康30s；logSHA3813ff18a48c5f4ce4597fb0fec4e64d5ea0923c34b078926dc3994a64bf5978。
+  session92858及全部worker结束；158文件/734541B归档research/evidence-20261110-v719-owner，owned_evidence独立通过。三轮均无人值守完整正常回程。
+- 新research/lilac-gles-scatter-study-20261110 RAM版adapter只改sweet_drm.c/h和sweetgl.c：匹配新服务、90s有界等候post-LIVE发布、实际A540 id540、预留4096 metadata、完整alias IB打包、timeout fence与失败close的记录保留。实际C body的typed IOConnect/time peers ASan/UBSan通过，未部署。
+  接真实renderer前新增mode7只发布服务，避免mode6诊断probe与Mesa争抢owner/VA；已通过的v719 mode6及gl5保持。MIG报错可能不返回scalar输出，生产selector13将以成功+真实已发布seq表达排队，完成状态仍用selector14；新原生候选需要实际ABI/渲染验收。
+
+- v719 build0/session59835已结束，kernel7f062c70e8c825c5f71dfdbb201ae2be0e083a48019f3efebecd2aca4563812e；73源审计及三条scatter native符号已链接。Mac主源/成功产物v719，旧v7186cc787ad保留。
+  private实际PASS：image45d35c241c1c6d4c/tokenb0a80862a1f0cfdc，602B/download1/boot1/retries0；两次VM/SMEM/RAM402与F12通过，没有GPU alias或DSP作业。
+  一次正常PON06 RPC37.297s含健康30s/四严格标记FINAL_DRAIN，logSHA3e076e89b8f19c5279903924d70d9367484d611022879790d3aca95eef1aa5ab；161文件/755825B逐SHA归档research/evidence-20261110-v719-private。
+  session42780与全部device worker已结束，下一发前Sony独立0FCE:0DDE/OK。DroidCam拒绝连接，本轮显式native-data-only，仅用真实UART/内存数据验收，不算UI/画质；原camera捕获协议未改。
+- v719 owner RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v719-owner-20261110-011331；token53b32a7884cd6759/imagef7d6909f9d936c07，session92858唯一controller在途，禁止第二boot/另开COM/camera。
+  使用同kernel实际private和真实v676三clock ACK证据；等待两次真实所有权/root/identity/idle与完整PON06返回，再发native多client service。所有完整GLES/UI/实际声音无线目标仍active。
+
+- 新research/lilac-gpu-service-study-20261109实际SweetGPUScatter IOUserClient主体、SGSharedMapper和普通/通用descriptor lease，八组ASan/UBSan通过。
+  host通过实际selectors10/11/12/13/14/15/16、同时5/12MiB/116批/7424叶/alias IB取指/关闭A后保留B/旧VA新key/带16512B偏移的通用Surface导入。
+  GPU timeout保留原handle/quota与完整descriptor/map/Surface，close迁入稳定orphan，实际EOP完成peer到达后才能回收；complete/TLB失败保留全部未确认引用并拒绝不安全复用。主机表遍历/PM4 decoder不作为实机GPU或用户态ABI证明，探针imports=0。
+  客户端锁→全局mapper锁→原GPU提交锁，freeze旧SweetGPU.cpp AA/原allocator/submit/SCM/PON06/RPC/VM/gl5，v679不部署。
+- v719 research/lilac-gpu-service-v719以真实68源v718为基线，五新文件+GPU/sample/build三处=73源；svmro6只在current-LIVE后单次异步原GPU初始化/45s有界等待/注册新服务/完整5/12MiB实际consumer探针。
+  原mode5和原GPU身体的字节projection、actual BSD alias queue提交/EOP/timeout sequence/wrap及actual sampler的旧token/关机/一次执行/不重试主机检查通过。
+  build_pipeline已启动原生Mac安装审计/编译；新内核尚未上机。旧v7186cc787ad及全部原证据保留，Sony最后独立0FCE:0DDE/OK，无device worker/in-flight。
+  用户已授权睡后无人值守继续；每轮BH905ND69G/COM>=10 Sony CDC/单download-boot/完整PON06回程和健康30s，失败镜像不自动重发。下一同kernel private→owner→service，再RAM版Mesa匹配新服务及全尺寸纹理/文字/主页/颜色/FPS；完整GPU/实际声音无线等目标active。
+
+- v718 alias实际PASS：image4e2c2d7891ddb41f/tokenef65a5709802998e/kernel6cc787ad，605字节/download1/boot1/retries0。
+  5MiB=320CPU页/1280GPU4KiB叶/4真实表descriptor/20批seq2..21，12MiB=768/3072/7/48批seq22..69；真实GPU MEM_WRITE→MEM_TO_MEM/bit30写和读每一叶首DWORD（CPU seed反码），mismatch0，hashfd80db41b9b33cbb/40585cabb4e2612f与独立expected一致。
+  每段root stores2/TLB syncs2/完整原root恢复/VA key1和2退役、data/table/物理16KiB IB/result全prepare/complete/release PASS；没有GPU在途对象释放/VA复用。首次含GPU启动15.647s，第二段364ms，不当12MiB bulk-throughput/FPS或完整UI。
+  一次正常PON06 RPC38.828s含健康30s/四严格标记FINAL_DRAIN；logSHA785f8f1fad5f055e1f008364b6c5f004f89d8455edd3b777d55f3756a8eada90；379文件/349694543B逐SHA归档research/evidence-20261109-v718-alias。
+  独立alias_evidence对整包/当前token/同kernel真实private和owner/每批index-seq/全叶实测hash/真实table及workspace PA/完整生命周期/回程通过，原PASS不覆盖。session87613/PID151640与所有device worker结束，独立SonyBH905ND69G=0FCE:0DDE/OK，无in-flight。
+  Mac主源/成功kernel v7186cc787ad（68源/build0），旧v717及所有失败保留；原AA allocator/service/原submit/SCM/PON06/RPC/VM/gl5不改，v679未部署，不扩RAM/不flash。private/owner/alias三轮均完整自动返回，无人工。
+  报告GPU-SCATTER-ACTUAL-2026-11-09.md，下一research/lilac-gpu-alias-v718/NEXT-CONSUMER.md：共享全局L2/L3/VA与多client/import/alias IB/cache/fence/orphan，独立opt-in服务+既有RAM DRM/GLES装载，再全尺寸文字/纹理/主页/颜色/触控/稳定FPS。仅本物理散页路径实测通过，完整GPU/真实声音无线等目标active。
+
+- v718 alias RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v718-alias-20261109-194625；tokenef65a5709802998e/image4e2c2d7891ddb41f/kernel6cc787ad，session87613唯一controller运行中，不另开boot/COM/camera。
+  使用本kernel真实private和owner PASS及真实clock门槛；当前svmro5首次实际发布owned root1 alias，等待完整5/12MiB每4KiB GPU write/readback、所有descriptor保留/确认撤销、一次正常PON06完整返回；未把主机decoder当GPU完成。
+
+- v718 owner实际PASS：image216f41fbfb1c3fa8/token1350923b39396784/kernel6cc787ad，605字节/download1/boot1/retries0。
+  当前HELLO后原GPU clock0/ZAP/CPconsumed1/trustoff1/fence1/service；两次root/TTBR a17f7000/input-output36/36/full512 hash64ba183dab0947d9/idle PASS，首15.571s/次6ms；无alias/root写。
+  正常PON06 RPC38.594s含健康30s/四标记FINAL_DRAIN；logSHAe00465c617a3c71619606349f92b5bb0b4dc24e65b9835512ac4a034caa2964c；382文件/350267927B逐SHA归档research/evidence-20261109-v718-owner，独立owned_evidence整包/同kernel private/ROOT/hash/回程通过。
+  session7867/PID155508与全部device worker结束；alias发送前独立Sony0FCE:0DDE/OK。Mac主源/成功v7186cc787ad，原allocator/gl5/SCM/PON/RPC保持。
+
+- v718 owner RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v718-owner-20261109-193558；token1350923b39396784/image216f41fbfb1c3fa8/kernel6cc787ad，session7867唯一controller运行中，不另开boot/COM/camera。
+  使用本kernel真实private与真实clock门槛；当前svmro4仅GPU-only所有权目标，等待完整root/TTBR/idle/正常PON06回程，alias尚未发。
+
+- v718 private实际PASS：image2db561502342d699/tokenb148e55efb0bfe81/kernel6cc787ad，602字节/download1/boot1/retries0；两次VM/SMEM/RAM402/F12通过，无alias/GPU/DSP作业。
+  正常PON06 RPC36.860s含健康30s/严格四标记/FINAL_DRAIN；logSHA232edadd6a00bdc1b9936a9e14cac175bf232cd4ee9ba4d81a1df0202560ccad，371文件/292971983B逐SHA归档research/evidence-20261109-v718-private。
+  session96893/PID26308及全部device worker结束；owner发送前独立Sony0FCE:0DDE/OK。Mac主源/成功产物v718/6cc787ad，旧v717保持。
+
+- v718 build0/session53995已结束，kernel6cc787ad7658b8c82d441ddb14e1d75dab4a5847610412cbfdb9a9e691f64b77；68源与离线contract通过，Mac主源/成功产物v718，旧v717/234a3ae9保留。
+  初次安装后Mac3.9 audit write_text不支持newline参数而止于审计，未编译/发机；已仅修主机兼容并对已装68源再次逐SHA审计，再启动真实build，无重复install/phone。
+  private RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v718-private-20261109-192548；tokenb148e55efb0bfe81/image2db561502342d699，session96893唯一controller运行中，不另开boot/COM/camera。
+  当前svmro1/GPU disabled；等待真实VM/SMEM/RAM402/F12与一次正常PON06回程/健康30s；owner/alias未发，未把主机命令decoder当实际GPU通过。
+
+- v718目录research/lilac-gpu-alias-v718；五新文件+GPU/sample/build三处，68源候选。SGRootTransaction/SGAliasPM4/SGKernelAliasProbe已接入XNU构建，新svmro5在当前HELLO后异步原GPU启动，保留原allocator/SCM/提交/PON06/RPC/VM/gl5。
+  实际IOBuffer data/table/物理16KiB IB/result消费者执行完整5/12MiB的20/48批，每4KiB叶GPU write→GPU MEM_TO_MEM读回，CPU seed为反码；真实descriptor/cache/lease/VA/root/fence/撤销/complete-release调用体在主机实际命令解码+表遍历peer ASan/UBSan通过，未知发布/timeout保留全部上下文并拒绝下一分配。
+  真实alias submit身体依原物理IB queue/cache/EOP，保留timeout sequence，mode/LIVE/owned ticket/16KiB范围与idle拒绝peer通过；真实sampler mode5/45s/two5/12MiB/关机门控通过。初次host fixture缺系统types头/ready类型前置已修复，未操作手机，旧日志保留。
+  源码projection核对原GPU身体/原submit逐字保留，8文件/68源审计安装并正在真实Mac构建。Mac主源v718，旧成功v717/234a3ae9保留；目前无device worker/in-flight，不把主机GPU decoder当实机读写通过。
+  下一同kernel private完整回程，再GPU-only owner完整准入，再单发alias实际每叶GPU读写/确认撤销/PON06完整返回；全GLES/UI/multiclient/音频等目标active。
+
+- 新研究research/lilac-gpu-alias-study-20261109：实际A540 CP_MEM_WRITE→CP_MEM_TO_MEM/bit30等待，完整5/12MiB每4KiB叶覆盖1280/3072，20/48批；CPU seed为GPU期望值反码，不能用CPU写作GPU通过。256MiB/65536叶与边界/奇偶/容量/重叠拒绝主机ASan/UBSan通过，未执行GPU。
+  SGRootTransaction使用真实v715表core和v717 owner validator，保留data lease/table tree真实引用后才能store-root1/cache/barrier/CB0-TLBI/10ms-sync/重新核对；原identity/TTBR/stream/FSR漂移或任何未知可见/撤销均同时quarantine数据与表，确认撤销及descriptor释放前不能reset/reuse。真实调用体主机故障矩阵ASan/UBSan通过。
+  kernel_root_ops.c具体BSD适配仅读已知30寄存器/512私有root并对新svmro5执行root1 atomic store、virtual phys0 cache、既有CB0 TLBIALL/TLBSYNC。主机只投影一条dsb sy为barrier计数，其他真实callback身体/白名单/10ms上界通过；保留实际dsb sy的完整ARM64源码交叉编译通过，仍非XNU链接或实机MMIO证据。
+  本goal turn未发手机/无in-flight；Mac主源/成功kernel仍v717/234a3ae9，原GPU allocator/提交/SCM/PON06/RPC/VM/gl5均未改。下一Kernel真实include/build/svmro5接线与IOBuffer IB/result/data/table probe，再同kernel private/owner/GPU逐叶读写/完整撤销回程；所有完整GLES/UI/多client/音频等目标active，不以主机模型/单alias代替完成。
+
+- v717 owner原整体STOP/OBSERVATION_INCOMPLETE保留：imagefc414c93bc5c2653/token27e57e4d98263a3a/kernel234a3ae9，605字节/download1/boot1/retries0。
+  实际DEFER→当前HELLO/LIVE→单次异步原GPU→三项clock0/ZAP/CP consumed1/trustoff1/fence1/service/probe done；两次owned END0、30已知MMIO读+512-word私有root读取、idle均真通过。
+  当前rootPA/两次TTBR0=a17f7000，TTBR1=0，TCR80201c/TCR238011/MAIR44，真实input/output36/36（不是旧模型40），root hash64ba183dab0947d9两次一致；非零identity2..7，0/1及其余为空，不把6/7当可用RAM。
+  CP3/trust0/seq1done1/RPTR25=WPTR25/TLBstatus0/FSR400（只观测未清）；首启动+读取15.549s说明旧15s过紧，第二读取22ms，均非GPU时间/FPS；没有新root/TLB/alias作业。
+  原STOP只缺五个ADSP标记：原sampler明确定义GPU/norpm0时跳过ADSP，同kernel private已通过。owned_evidence --component-only精确检查该缺项/真实整包/当前token/私有门槛/clock/root/hash/fence/完整回程，不覆盖原STOP；后续package已修正GPU-only owner goals，实际AST/log回放通过，无重复实机。
+  一次正常PON06 RPC38.000s含健康30s/严格四标记/FINAL_DRAIN；logSHA3c97e6362b8dc49cfa8e501fa209a593d300fc34110b5093f9763fdbe70b1dca；378文件/359227639B逐SHA归档research/evidence-20261109-v717-owner。
+  session58442/PID132440与全部device worker结束，独立Sony BH905ND69G=0FCE:0DDE/OK，无in-flight；Mac主源/成功产物v717。v715-v717六次单发均完整自动正常返回，无人工；不扩展为所有早期失联可自动恢复。
+  读物GPU-OWNERSHIP-AUTO-2026-11-09.md / research/lilac-gpu-owner-wait-v717/NEXT-ALIAS.md。下一真实owned alias发布/有界cache-barrier-TLB确认/保留descriptor与fence后撤销，再完整5/12MiB逐4KiB叶GPU读写和GLES/UI；原allocator AA/SCM/PON06/RPC/VM/gl5保持，v679不部署，完整声音/无线等目标active。
+
+- v717 owner RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v717-owner-20261109-164415；token27e57e4d98263a3a/imagefc414c93bc5c2653/kernel234a3ae9，session58442/PID132440唯一controller运行中，不另开boot/COM/camera。
+  使用本轮同kernel private与真实clock门槛；当前svmro4窗口45s，等待真实root/TTBR/idle与一次完整PON06回程，不放宽owner判据。
+
+- v717 private实际PASS：imagebab05660e968f0bd/tokenb50fb9ce82a6e2b3/kernel234a3ae9，602字节/download1/boot1/retries0；两次VM/SMEM/RAM402/F12通过。
+  正常PON06 RPC37.719s含健康30s/严格四标记/FINAL_DRAIN完整；logSHA132dfa7ae281ea0287edd788b9c9488bb29ed57979fa4ebc6c0e507b946c897c。
+  378文件/309271429B逐SHA归档research/evidence-20261109-v717-private；session24736及所有device worker结束，发送owner前独立Sony0FCE:0DDE/OK。Mac主源/产物v717，旧v716保留。
+
+- 带宽离线确认：stock DTB06f4c349与Sony8998源，GPU mas-oxili logical26/rpm6/ap-owned/bypass；DDR slv-ebi logical512/rpm0/remote。
+  原bus投票错误使用logical26/512。还必须遵循AP-owned bypass不向RPM发master BW、仅remote EBI向bslv0发8B bw；不是直接改6/0双投即可。来源/四源码SHA研究research/lilac-gpu-bus-study-20261109，未改/发带宽代码，不称FPS或硬件ACK通过。
+
+- v717 build0/session85684已结束，kernel234a3ae9c26ae24c0e3962cf4c101fb4d394c2321d7b4038e694524f42e8c756；63源与离线contract通过，Mac主源/成功产物v717，旧v716/1c178e94及原REVISE保留。
+  private RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v717-private-20261109-163917；tokenb50fb9ce82a6e2b3/imagebab05660e968f0bd，session24736唯一controller运行中，不另开boot/COM/camera。
+  当前svmro1/GPU disabled，等待两次VM/SMEM/RAM402/F12与完整正常PON06返回/健康30s；owner未发，带宽资源代码未改。
+
+- v717目录research/lilac-gpu-owner-wait-v717；仅sampler有界等待改45s/4500次，host阶段60s/owner观察240s，成功立即停止等待。
+  当前LIVE/return/worker/ready/try-lock、SID0/CB0/TTBR/完整root/idle所有判据和原GPU初始化/SCM/allocator/PON/RPC/VM保持；pending窗口到期单独分类，不放宽准入。
+  真caller 45s上界/关机退出/二次snapshot cap与实际host60s回放通过；单文件/63源安装审计通过，正在真实Mac构建。Mac主源v717，旧成功v716/1c178e94保留，无device worker/in-flight。
+  下一同新kernel private真实完整回程，再单发owner；旧v71615s原REVISE及稍后CP LIVE证据不改。完整GPU/UI/音频等目标active。
+
+- v716 owner原REVISE保留：imagec52850a2246b8f27/token0eb4cc1f377093b1/kernel1c178e94，605字节/download1/boot1/retries0。
+  实际先DEFER→当前LIVE→单次START，15s窗口到期时worker未结束，END result1/PENDING、MMIO及root读取均0；不算实际owned context通过。
+  随后本靴真实三项RPM clock ACK/clock0、ZAP/CP consumed1/trustoff1/fence1/CP LIVE、service on/probe done均已见。原bus资源26/512投票err1/m=-8/-8 s=-8/-8也记录，不当带宽或完整GPU通过。
+  自动一次正常PON06 RPC37.922s含健康30s/严格四标记/FINAL_DRAIN完整；logSHA8c7d94d851e05784c36cb02e044fbb2375c32a475b61e3e3a349588c208a4389。
+  375文件/362513849B逐SHA归档research/evidence-20261109-v716-owner；session98033/PID148388及所有device worker结束，独立Sony0FCE:0DDE/OK，无in-flight；Mac主源/产物v716。
+  下一v717只调整有界owner等待预算及host阶段窗口，保留所有owner/identity/idle判据和当前LIVE/单次启动/正常回程；不用GPU稍后CP LIVE覆盖原REVISE，不重发同失败镜像。private原PASS保持，完整目标active。
+
+- v716 owner RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v716-owner-20261109-155929；token0eb4cc1f377093b1/imagec52850a2246b8f27/kernel1c178e94，session98033唯一controller运行中，不另开boot/COM/camera。
+  使用本次v716同kernel private和v676真实三项clock ACK；svmro4在当前token HELLO后单次异步启动原GPU，再只读观测完整root/SID0/CB0/TTBR/TCR2/idle；未发布alias。等待真实结果与一次完整PON06回程。
+
+- v716 private实际PASS：imagedaf26c5d6f2eabf4/token692de97515cfedd3/kernel1c178e94，602字节/download1/boot1/retries0。
+  两次VM/SMEM/RAM402/F12均通过，owner/table未运行/DSP未启动；一次正常PON06 RPC36.875s含健康30s/严格四标记/FINAL_DRAIN完整。
+  logSHA41278328606f5a2c56f5a9697381ff2b78dc9c4e7ce382ad8a7a76a198746361；372文件/303469191B逐SHA归档research/evidence-20261109-v716-private。
+  session21926/PID128692及所有device worker已结束，发送owner前独立Sony0FCE:0DDE/OK；原结果保留。Mac主源/成功产物v716。
+
+- v716 session31892/build0已结束，kernel1c178e94465c2182218c84efd0724aee5a6a51442ea58c6f4ce650574e6e3365；63源及离线contract通过，Mac主源/成功产物v716，旧v715/68e55403保留。
+  private RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v716-private-20261109-154831；token692de97515cfedd3/imagedaf26c5d6f2eabf4，session21926唯一controller运行中，不另开boot/COM/camera。
+  当前svmro1/GPU disabled；等两次VM/SMEM/RAM402/F12及完整正常PON06返回和健康30s。owner尚未发，不把主机读取模型当实际GPU所有权。
+
+- v716目录research/lilac-gpu-owner-v716；svmro4延迟原GPU probe_start，只有当前token HELLO完成且无return/shutdown时才单次异步调用原GPU bring-up，worker再次核对LIVE。
+  原GPU初始化/提交/SCM与旧RPC返回算法去除opt-in门控/append observer和HELLO只读状态位后逐字一致；allocator/SG lease/VA/table/VM/PON/gl5保持，v679不部署。
+  collector只在worker结束/真实CP+trust/submit try-lock后读取已知SMR/S2CR0..3和CB0，并校验两次TTBR/完整512-word私有root与idle；不跟随外来TTBR/装新root/写MMIO/TLB/提交alias。原GPU启动仍做既有初始化和CP自检，observer字段仅描述新增读取。
+  真调用体/寄存器白名单/旧token与pending-return门控/一次worker与失败不重试/完整root/15s caller等待/30s host错误回程ASan/UBSan通过；v676真实三项clock ACK再次核对通过，主机不当硬件owner证明。
+  四文件/63源安装审计通过，session31892真实Mac构建中；Mac主源v716，旧成功v715/68e55403保留。当前无device worker/in-flight，Sony最近独立0FCE:0DDE/OK。
+  下一同新kernel private真实完整返回，再凭其与真实v676 clock门槛单发owner。先实际SMMU所有权/TCR2输出宽度/完整identity项，之后才做共享L2/有界TLB/fence及真实alias GPU读写；完整目标active。
+
+- v715 tables实际PASS：imagede8fa20384f0a1dc/tokena76604a3fd7233b5/kernel68e55403，602字节/download1/boot1/retries0。
+  5MiB=320 CPU页/1280 GPU叶/4表descriptor、12MiB=768/3072/7；表PA来自每个实际ordinary/mapper-none pinned descriptor，不假设表存储连续；全叶及未映射padding验证通过。
+  实际table PA hash a157b1ca57b8aacf/ba1892c4857d30c6、leaf hash d393f93224768115/346adb28cedd468d；内核virtual phys0 cache5/8、全部prepare/complete/release及VA reservation key1/2取消通过，CPU探针耗时34/19ms，不是GPU时间/FPS。
+  无root安装/MMIO/TLB/GPU作业，原GPU allocator/提交/SMMU/SCM/PON06/RPC/VM/gl5保持；一次正常PON06 RPC36.985s含健康30s/严格四标记/FINAL_DRAIN完整。
+  logSHA0fd5eb6098ecd03006b4de3eff42e6f1774ebb3f01c3a23166ae6c302e48af61；379文件/320793004B逐SHA归档research/evidence-20261109-v715-tables，tables_evidence独立核对实际表PA hash/镜像/同kernel private/完整生命周期及回程。
+  session44918/PID145404及所有device worker结束，独立Sony BH905ND69G=0FCE:0DDE/OK，无in-flight；Mac主源/成功产物v715。private原PASS/37.453s/374文件归档保持；报告SG-TABLES-2026-11-09.md。
+  下一LIVE后用原GPU启动路径取真实SID0/CB0/TTBR/full root所有权，现源码还初始化额外identity项，不按2..5假设裁掉；再实现共享L2/有界TLB/fence与实际逐叶GPU读写、完整GLES/UI。声音/其他外设也未完成，目标active。
+
+- v715 tables RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v715-tables-20261109-144840；tokena76604a3fd7233b5/imagede8fa20384f0a1dc/kernel68e55403。
+  本轮使用v715同kernel private真实完整返回门槛；session44918唯一controller运行中，不另开boot/COM/camera，等待实际4/7表descriptor/1280及3072叶/缓存与完整释放，以及一次正常PON06回程。
+  svmro3是CPU-only、不安装root、不写MMIO/TLB或提交GPU/DSP作业；旧GPU allocator/提交/SCM/PON06/RPC/VM/gl5保持。当前完整GPU/音频等目标active。
+
+- v715 private实际PASS：imagec9be3b6899329549/token7840a951b862d6e2/kernel68e55403，602字节/download1/boot1/retries0。
+  两次VM/SMEM/RAM402/F12均通过，未做SG table allocation或启动DSP；一次正常PON06 RPC37.453s含连续健康30s，严格四标记/FINAL_DRAIN完整。
+  logSHAe30904e394e58851362f4503e48ce935492ed338cc9101bd2a2ff9b267a1bd21；session5085/PID8372及所有device worker结束，独立Sony0FCE:0DDE/OK，无in-flight。证据归档research/evidence-20261109-v715-private。
+  下一凭本次同kernel真实private门槛单发svmro3 tables，核对实际4/7个驻留表descriptor及1280/3072叶/缓存/释放；没有root/TLB/GPU发布，完整GPU/音频等目标active。
+
+- v715 build0/session26135已结束，kernel68e55403fa6d42a7c58bcec5d0f995e8a5b94f7d1eb60eae49f2f2b661a7a2ef；62源及离线contract通过，Mac主源/成功产物v715，旧v714/832bde84保留。
+  当前private RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v715-private-20261109-143513，token7840a951b862d6e2/imagec9be3b6899329549；session5085唯一controller运行中。
+  不另开boot/COM/camera，等本轮svmro1 VM/SMEM/RAM402/F12与一次正常PON06完整返回/健康30s；svmro3 tables未发，不把CPU描述符或主机页表当GPU画面。
+
+- v715目录research/lilac-sg-tables-v715；新增全局VA reservation/key/generation核心与按实际驻留descriptor PA生成的4KiB L2/L3表，svmro3只做CPU实际5/12MiB表存储探针，不安装root/写MMIO/TLB或提交GPU/DSP作业。
+  全1GiB/256MiB VA边界、跨owner/generation与旧key/未知撤销不复用、完整5/12/256MiB叶与未改ArmSmmu4K逐叶对比、部分complete失败保留真实descriptor、actual Kernel adapter及sampler guard/30s policy主机ASan/UBSan通过；ARM64源交叉编译通过，仍不作手机GPU证明。
+  七文件/62源安装审计通过，session26135正在真实Mac构建；Mac主源v715，旧成功v714/832bde84保留。当前无device worker/in-flight，Sony BH905ND69G独立0FCE:0DDE/OK。
+  下一同新kernel svmro1 private真实完整回程，再凭其门槛发svmro3 tables。当前GPU allocator/提交/SCM/PON06/RPC/VM/gl5保持，v679不部署；下一仍需真实owned根表/共享L2/有界TLB/fence及GLES/UI/音频等，完整目标active。
+
+- v714 backing实际PASS：image90e76b72ef3f074f/tokenac1e5429ed742c93/kernel832bde84，602字节/download1/boot1/retries0。
+  原生IOBuffer普通kernel-shared/mapper-none分配/prepare成功；5MiB=320页/320物理runs、12MiB=768页/768runs，min/max均在9f800000..faf00000，实际散页hashad3f1491768dc0b4/58eb5044423d9137。
+  内核virtual/phys0缓存维护后complete/release成功；完整分配/驻留/读取/cache/释放耗时7/52ms（不是GPU时间/FPS）。GPU mapping0/work0，在发布前刻意结束，未改现有GPU allocator/提交/SCM/PON06/RPC/VM/gl5。
+  一次正常PON06 RPC37.438s含健康30s/严格四标记/FINAL_DRAIN；logSHAc319d5b67992c36f9bb1511e6e07a1938f85d0cd6cefac0fb07c9bcdb5594082；377文件/322519300B逐SHA归档research/evidence-20261109-v714-backing。
+  backing_evidence核验实际57源/整包/同kernel private门槛/原生描述符/cache/释放/回程通过；session31486/PID139568及全部device worker结束，独立Sony0FCE:0DDE/OK，无in-flight；Mac当前主源/成功产物v714。
+  下一将实际可用的驻留散页接入有所有权/VA回收/TLB确认与fence后释放保证的GPU地址空间，再验证完整GLES文字/纹理/UI；当前仅描述符路径通过，真实声音/无线等目标active。
+
+- v714 private实际PASS：image2290439875c7f1da/token855c151f44857502/kernel832bde84，602字节/download1/boot1/retries0。
+  同新kernel svmro1两次VM/私有SMEM/RAM402/F12门槛通过，没有SG backing分配或DSP启动；一次PON06 RPC37.297s含健康30s/完整四标记/FINAL_DRAIN。
+  logSHA179ad7f8f8d937cd9a5407480ab9cf8f795e5ecb1ef250c76386c33037c765c5；session82531/PID54740及全部device worker已结束，独立Sony0FCE:0DDE/OK，无in-flight；完整证据归档research/evidence-20261109-v714-private。
+  下一backing以此同kernel实际private为门槛，svmro2只做5/12MiB真实IOBuffer分配/prepare/物理元数据/virtual cache/complete/release，未发布GPU映射，不作画质通过。
+
+- v714 session91110/build0结束，kernel832bde8426fac67d8ebc97521fee90be61397e085c6f670a20f051202cd1a7c0，Mac当前主源/成功产物v714。
+  五文件/57源审计与离线contract通过，实际IOBuffer/prepare/complete/getPhysicalSegment/virtual phys0缓存适配已编入；当前GPU allocator/提交/SCM/PON06/RPC/VM保持，旧v713/33074cd6保留。
+  暂无v714手机命令/in-flight，先同kernel svmro1 private完整回程，再凭其证据发svmro2 backing，仍CPU-only/no GPU映射/作业。
+
+- v714基线计数首次检查中止且未写入；核对files.arm64原本已在54源表，去掉重复记录后为原54+新增3=57，所有原文件校验保持。
+  五文件/57源安装审计通过，session91110真实Mac构建中；旧成功v713/33074cd6保留，当前暂无v714手机命令/in-flight。
+  原GPU allocator/提交/SCM/PON06/RPC/VM保持，仅opt-in CPU descriptor probe。先同kernel private完整实机回程，再发5/12MiB实际分配/驻留/cache/释放，无GPU映射/作业。
+
+- 新SG backing核心完整5/12MiB lease、pin/physical/cache/fence/unmap/unpin/release、失败保留、borrowed descriptor与client-close ownership transfer主机ASan/UBSan通过。
+  v714目录research/lilac-sg-descriptor-v714，实际IOBuffer描述符适配以普通kernel-shared/mapper-none分配，物理列表与virtual phys0缓存；主机peer实际适配代码/失败回收检查通过，不作硬件分配证明。
+  候选仅读取和释放其新分配的CPU缓冲区，在GPU映射发布前刻意结束，无SMMU/TLB/DMA、新GPU服务或当前allocator替换。svmro1保留原private门槛，svmro2是5/12MiB backing probe，先前者完整实机回程才准后者。
+  准备58源审计编译；原54源的GPU allocator/提交/SCM/PON06/RPC/VM保持，新增lease核心/adapter/构建项与sampler opt-in。旧v713/33074cd6保留，无新手机命令/in-flight。
+  build已核对真正iokit/DEVELOPMENT/*.cpo和bsd/DEVELOPMENT/sweet_sample.o位置，候选显式重编。参数602B、BH905ND69G/COM>=10/单发/正常PON06保持，完整目标active。
+
+- v713 RAM/private实际PASS：image7afe389601d62786/token4e810c9e14a93afa/kernel33074cd6，602字节/download1/boot1/retries0。
+  global402真实allocated1/status2/offset5bc8/logical2328B，两次512B prefix/hash9d370929一致。V2魔数9da5e0a8/af9ec4e2、version2/count4；LK v2结构24B头/72B项，512B覆盖全部4个有效项（312B），未复制未用32槽尾部。
+  原始v2结构/真实prefix/计数截断与溢出ASan/UBSan核对通过；system DDR条目base80000000/size100000000/end180000000，确认固件报告4GiB RAM，available_length fe4c0000是报告值，不按连续空闲范围解释。
+  另有IRAM200000/28000、IMEM14680000/40000、BOOT_REGION85e00000/100000。当前XNU仍只管理9f800000..faf00000；未按旧highmem注释扩容，也未改GPU分配器/页表/时钟/功放。
+  两次VM/私有SMEM/F12通过，未启动DSP；一次正常PON06 RPC36.938s含健康30s/严格四标记/FINAL_DRAIN完整；logSHA4b5bd178e2e5523a251b08592b45122674ae09414e6c5209c588e46e8f0d692b。
+  379文件/323158053B逐SHA归档research/evidence-20261109-v713-private，ram_evidence.py核验真实前缀/源码布局/镜像/回程通过；session39290/PID139860及全部device worker结束，独立Sony0FCE:0DDE/OK，无in-flight；Mac主源/产物v713。
+  离线散页study使用未改ArmSmmu4K原组件，36-bit IOVA/40-bit PA、5/12MiB完整缓冲区、16KiB CPU页拆4KiB叶和保留identity根2..5项/错误事务测试通过。未分配实际BO/激活SMMU，不作GPU画质/FPS证明。
+  下一核对实际reserved-memory/动态pool与完整BO驻留、cache/fence/TLB生命周期后再考虑候选；GPU allocator冻结/v679不部署/gl5不重刷，完整GPU/声音/无线等目标active。
+  保留区静态分析记录11个固定区/5个动态pool，低窗顶部至debug_region间无固定重叠，但动态实际地址和bootloader实际initrd地址未确认，不扩容；报告RAM-LAYOUT-SG-2026-11-09.md。
+
+- v713 session21895/build0结束，kernel33074cd63f0d8180a0fd6c08877ffa4df89567045dc43dad34d826525805ec63；Mac当前主源/成功产物v713。
+  单源54文件审计与离线contract通过，既有SMEM读取上限/GPU allocator/SCM/PON06/RPC/VM保持；旧v712/da19f1c3保留。
+  暂无device worker/in-flight，接下来单发private确认global402缺项/有效前缀/边界，完整回程后才继续。
+
+- v713目录research/lilac-ram-prefix-v713；由Sony完整枚举确认SMEM_USABLE_RAM_PARTITION_TABLE=402，只在现有global只读请求增加该项，保留SBL11/已分配/aux/heap/free边界与512B单次拷贝上限。
+  真实状态调用体+原SMEM解析器验证完整256B/768B的512B前缀、缺项/非法/关闭无读取、word与attempted9；ASan/UBSan通过。实际policy正确区分当前LIVE失败与缺项/成功/旧token，沿原正常回程。
+  单源54文件安装审计通过，session21895真实Mac构建中；Mac当前主源v713，旧成功v712/da19f1c3保留，暂无v713手机命令/in-flight。
+  原ADT脚本固定低RAM窗口，--highmem旧注释未作为扩容依据；下一仅读固件RAM表前缀，不写SMEM/页表/时钟/功放，不启动DSP。
+  GPU allocator/SCM/PON06/RPC/VM原代码/gl5保持，BH905ND69G/COM>=10/单发红线保持；完整目标active。同时离线验证完整5/12MiB散页GPU映射格式，不将模型当实机GPU通过。
+
+- v712 VM/private实际PASS：image66999f30bc48f187/token5430bdc2d859fe79/kernel da19f1c3，602字节/download1/boot1/retries0。
+  两次真实90200页/cap90200/shift14/bounded1；PPN first28b68/mid33b94/last3ebbf，PA a2da0000..faefc000，全90200页低于4GB、以上0，hash813180188bc5d235一致，观测2/7ms。
+  free_hint1120/2032页（17.5/31.75MiB）与wired_hint15618/15300为并发提示，不是空闲队列或最大连续块快照。原5MiB/320页失败来自真实连续页搜索，扩大到33位mask不能增加当前受管页面，v679仍不部署。
+  私有SMEM两次/F12通过，未启动DSP；一次PON06 RPC37.734s含健康30s，严格四标记/FINAL_DRAIN完整。
+  logSHA08d0baaec5c4e10c66afb2492f23d18e42f87ba22a2876d6d69894cd64faf39b；385文件/322222084B逐SHA归档research/evidence-20261109-v712-private，vm_evidence.py独立验证真实两次metadata/hash/镜像/回程通过，原结果不改。
+  session41612/PID135968及全部device worker已结束，独立Sony0FCE:0DDE/OK，无in-flight；Mac当前主源/成功产物v712，旧v711保留。
+  下一查固件RAM分区/当前受管RAM限制与可靠散页GPU映射方案；GPU allocator冻结、SCM/PON06/RPC/gl5保持，完整GPU/声音/无线等目标active。
+  原iOS16音频另确认13同步/1异步入口（48/24B描述符）及ARM64成员指针编码，原始selector表已保存；flags4是scalar+struct输入，不是输出；前端完整ABI/声音尚未通过。
+
+- v712 VM/private RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v712-vm-private-boot-20261109-102124；
+  token5430bdc2d859fe79/image66999f30bc48f187720f6c261716a6d27c250cd9d16c47368fbe10a5cb3cdd90/kernel da19f1c3。
+  整包/7blob/shim/ADT与54源审计通过，602字节/download1/boot1/retries0/BOOT_ACKNOWLEDGED；当前token LIVE已见。
+  PID135968/session41612及原唯一controller/COM/camera运行中；当前in-flight，禁止第二boot/另开COM/camera。
+  等待两次真实VM/SMEM元数据/F12/一次完整PON06回程，未启动DSP，不把只读观测当GPU画质通过。
+
+- v712首次BSD引用VM私有头构建失败，first/保留源码/manifest/log/rc；修订读取函数移到VM模块，sampler仅使用观测数据结构。
+  三文件/54源审计通过；VM原分配/释放/队列代码前缀字节不改，GPU allocator/SCM/PON06/RPC保持。真实ARM64 getter/VM读取体/BSD调用体和边界ASan/UBSan、实际policy回放通过。
+  session22125/build0已结束，kernel da19f1c3aa21df72beba0a20479647ee8b08fac4940a69e69182636880380ba8；_sweet_vm_collect真实符号已链接。Mac当前主源/产物v712，旧v711/fd5e9b61保留。
+  暂无device worker/in-flight，先单发private两次真实VM/SMEM快照/F12和完整PON06回程。读取元数据不代表GPU已修好，完整目标继续。
+
+- v712目录research/lilac-vm-observe-v712；只改sampler并新增SweetVMObserve.h，最多两次读取VM页号元数据/4GB分布/hash，262144页上界，free/wired仅并发提示。
+  真实ARM64页号getter与实际C调用体、90414/262144规模、4GB/12与14位页移、错误边界/失败清零ASan/UBSan通过；不读页内容/页标志/空闲队列，不分配释放，不操作MMIO/页表/cache/TLB。
+  两文件/53源安装审计通过，session17759正在真实Mac构建；Mac当前主源v712，旧成功v711/fd5e9b61保留。暂无v712手机命令/in-flight。
+  原v692日志明确5MiB/320页连续分配失败；单BO256MiB/客户端768MiB额度不触发，ADT管理RAM9f800000..faf00000低于4GB，扩大mask仍无证据。先实机确认真实VM页号范围，再决定GPU内存路径。
+  GPU allocator aa2c36792a2298b0/SCM/PON06/RPC保持，v679不部署/gl5不重刷；新参数602B，先同kernel private两次VM/SMEM/F12与完整PON06回程，目标仍active。
+
+- v711 legacy实际PASS：imagea546987901cfd0b8/token3a05915a2688db24/kernel fd5e9b61，594字节/download1/boot1/retries0。
+  实际12906/type1/当前token2688db24/CORE3/ports0/header32B/packet112B/payload80B；完整20word，第四word0x40002/generation3，确认Sony定义AVS2.8。
+  LINK_CLOSED actual1、PIL6 SHUTDOWN0/0、65536B工作区与26MiB映射释放；一次正常PON06 RPC37.406s含健康30s，严格四标记/FINAL_DRAIN完整。
+  logSHAa9ee50914d8d4122c282c926a0b30f15b7cc18071dcef650f6b11776033886bf；378文件/313820221B逐SHA归档research/evidence-20261109-v711-boot，legacy_evidence.py完整准入校验通过，Mac NOTES已更新。
+  session62424/PID128048及全部device worker已结束；独立Sony BH905ND69G=0FCE:0DDE/OK，无in-flight；Mac当前主源/成功产物v711。相机111帧MJPEG，无still兜底；诊断console不作GPU画质验收。
+  下一按AVS2.8核对AFE/ADM/ASM与实际codec/功放绑定、原厂校准和iOS16前端ABI。旧v710 REVISE保持；本轮不做PCM/DMA/codec/功放操作，实际声音/GPU完整UI/无线等目标未完成，goal保持active。
+  GPU allocator aa2c36792a2298b0冻结、v679不部署、gl5不重刷；PON06/COM>=10/BH905ND69G/SD/TA/XFL/research保留红线不变。
+
+- v711 legacy RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v711-legacy-boot-20261109-093416；
+  token3a05915a2688db24/imagea546987901cfd0b8b31b01ef953bc983fffd9cc0a025773a055f78e547a916c5/kernel fd5e9b61。
+  使用本轮v711同kernel private实际PASS与真实v708 APR门槛；整包/7blob/shim/ADT审计通过，594字节/download1/boot1/retries0/BOOT_ACKNOWLEDGED。
+  PID128048/session62424及原唯一controller/COM/camera运行中；当前in-flight，禁止第二boot/另开COM/camera。
+  等待实际80B版本word/严格关闭/PIL6停止与工作区释放/一次完整PON06回程；没有PCM/DMA/codec或功放操作。
+
+- v711 private实际PASS：imagedc83cc3cf98dc61b/token0cf32ff08cf494b7/kernel fd5e9b61，594字节/download1/boot1/retries0。
+  固件精确验证、两次private429/hash88046a90/parsed1/local0remote2/valid1、锁3释放/F12初始化通过，未启动DSP。
+  一次正常PON06 RPC37.032s含健康30s、严格四标记/FINAL_DRAIN完整；logSHA510b440143a50f31f9d3572e6be992da723822fb888b3cef4543f70faa3a09fb。
+  session65623/PID137080及全部device worker已结束，独立Sony0DDE/OK，无in-flight；完整证据逐SHA归档research/evidence-20261109-v711-private，Mac NOTES已更新。
+  下一旧12905查询必须用这份同kernel private与v708真实APR门槛；GPU allocator/SCM/PON06/RPC/gl5不改。
+  离线已从原vendor-full.img提取16份Sony音频配置/校准与HAL，共1850562B，源SHA1e60f845e042e3ab408ba4480eef867c0252e00d7ef00f43b9b93d59fc670652，原镜像不变；硬件绑定/本机专属校准与实际声音仍未验。
+
+- v711 private RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v711-private-boot-20261109-092848；
+  token0cf32ff08cf494b7/imagedc83cc3cf98dc61bb70f2fd56b95a9a20a69812d3505d5985a9e7b3a52902c33/kernel fd5e9b61。
+  整包/7blob/shim/ADT审计通过，594字节/download1/boot1/retries0/BOOT_ACKNOWLEDGED；PID137080/session65623及原唯一worker运行中。
+  当前in-flight，禁止第二boot/另开COM/camera；等待两次private快照/F12/一次严格完整PON06回程与健康30s；本轮未启动DSP。
+
+- v711 build0/session24632已结束；kernel fd5e9b61bb27196b556c99001be15aafd2723d90cef969d71fe4066db00a11d1，Mac当前主源/成功产物v711。
+  三源52文件审计、离线contract通过；只有旧12906回复容量/结果数组与解析边界改变，GPU allocator/SCM/PON06/RPC保持。
+  当前无device worker/in-flight；先同新kernel private真实完整返回，再发旧AVCS版本查询，不复用v710 private替代。
+  本机iOS16离线native-contract-observations已追加194/186虚表及0x8c/0x90字段、40B分配调用参数与171→169/172→170/175→170调用证据；完整方法签名/selectors仍未验。
+
+- v711目录research/lilac-adsp-legacy-bound-v711，依据真实v710 80B回复只扩大旧12906查询载荷/结果数组至256B，并静态核对数组容量；其他回复仍64B。
+  旧v710实际桥拒绝同80B包形，新桥通过80/68/256B与回绕；260B/非word对齐/错epoch、token、端口和其他服务仍拒绝。CPP Context51080、分配65536，真实C停机后释放路径与原全部协议回归ASan/UBSan通过。
+  三源52文件安装审计通过；session24632真实Mac构建进行中。Mac当前主源v711，旧成功产物v710/7357dc78保留；本轮没有v711手机命令/in-flight。
+  下一先同新kernel private完整实际回程，再发旧AVCS版本查询，真实v708 --apr-evidence门槛保持；不把80B主机模型当手机版本/声音/GPU通过。
+  GPU allocator/SCM/PON06/RPC/gl5保持；没有PCM/DMA/codec或功放操作。手机最近独立Sony0DDE/OK，无device worker。
+
+- v710 legacy原REVISE保留：image067bc5cbf845f235/token42a0351e0f116f3a/kernel7357dc78，download1/boot1/retries0。
+  真正12906/type1/当前token0f116f3a/CORE3/ports0/header32B/packet112B/payload80B；旧64B上限拒绝，phase2/status94/protocol1，未读取第四word，不宣称AVS代号已通过。
+  实际PIL6关闭0/0、65536B工作区与26MiB映射释放；一次PON06 RPC38.343s含健康30s，严格四标记/FINAL_DRAIN完整。
+  logSHA178cf8874beb284f01a4489403f7da9525a6aaaa870a47fd4dc568e20be9fb47；375文件/316594587B逐SHA归档research/evidence-20261109-v710-boot，Mac NOTES已更新。
+  session41824/PID4904及全部device worker已结束，独立Sony0DDE/OK，无in-flight；Mac主源/产物仍v710。
+  下一v711只扩大旧12906查询的有界载荷/结果数组并保留真实80B回归；其他回复64B、身份/token/单次发布/严格关闭与PON06/RPC保持。
+
+- v710 legacy RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v710-legacy-boot-20261109-091523；
+  token42a0351e0f116f3a/image067bc5cbf845f23577e0db33189bf8998b6f37b59492ae75e9069d7ee0ad288b/kernel7357dc78。
+  使用本轮v710同kernel private实际PASS与v708真实APR门槛；整包/7blob/shim/ADT审计通过，594字节/download1/boot1/retries0/BOOT_ACKNOWLEDGED，当前token的LIVE已见。
+  PID4904/session41824及原唯一controller/COM/camera运行中；当前in-flight，禁止第二boot/另开COM/camera。
+  等待真正12906代号/严格关闭/PIL6停止与释放/一次完整PON06回程；本轮不做PCM/DMA/codec或功放操作。
+
+- v710 private实际PASS：imageb0b2c831dd5590e5/token66a05a7440318d7d/kernel7357dc78，594字节/download1/boot1/retries0。
+  精确固件验证、两次private429/hash88046a90/parsed1/local0remote2/valid1、锁3释放/F12初始化通过；未启动DSP。
+  一次正常PON06 RPC37.250s含连续健康30s，严格四标记/FINAL_DRAIN完整；logSHA6d145ffe39743d389bdfa2cb409d5b280b13bbf8457f3fcfda5949c7f0c29554。
+  PID47188及全部device worker已结束，独立Sony0DDE/OK，无in-flight；379文件/320181967B逐SHA归档research/evidence-20261109-v710-private，Mac NOTES已更新。
+  下一旧12905查询以此同kernel private及真实v708 --apr-evidence为门槛；单发24B零初始化请求，不做PCM/DMA/codec/功放操作。
+
+- v710 build0/session46125结束；kernel7357dc78222ceab1942434a18f8f767cd707761da740fc1e2a27813fe71862aa。
+  Mac当前主源/产物v710，离线contract通过；四源改变仅旧AVCS版本查询，严格状态/token/关闭释放与GPU allocator/SCM/PON06/RPC保持。
+  当前无device worker/in-flight；先同新kernel private完整实际回程，再发旧版版本查询，不使用v709 private替代。
+
+- v710目录research/lilac-adsp-legacy-v710，按Sony旧12905→12906查询一次24B零初始化结构，回复16..64B且第四word为定义的AVS2.6..2.9代号才可通过；不冒充新FWK的服务API列表。
+  CPP实际桥主机验证24B请求/零id/当前token/CORE/ports/版本代号/完整关闭，截断/未知id/负Basic/预发布与不重发保护通过；C stage6/7真实停机后释放路径ASan/UBSan通过。
+  初次host fixture选段错误已修复，原fixture与日志保留；没有因此操作手机或覆盖Mac源。最终4源52文件安装审计通过，session46125正在编译。
+  Mac当前主源v710，旧成功产物v709/382df32a保留；v710尚未发。先同kernel private实际完整返回，再发旧版查询，保留v708 --apr-evidence门槛。
+  GPU allocator/SCM/PON06/RPC/gl5保持；版本查询无PCM/DMA/codec或功放操作，音频实际输出/GPU完整UI仍未完成。
+
+- v709 stage7原REVISE保留：image34696bef28350ef4/token29e88653b2e39150/kernel382df32a，download1/boot1/retries0。
+  真正BasicResponse匹配当前tokenb2e39150/CORE3/ports0/回显1292c，dsp_status3（ADSP_EUNSUPPORTED）；无1292d列表，不算FWK版本通过。
+  实际PIL6关闭0/0，65536B工作区与26MiB映射释放；一次PON06 RPC38.812s含健康30s、严格四标记/FINAL_DRAIN完整。
+  logSHA632481bf240446b0db769827143ac8c50d9c76bd9800e4b8bcc68be29edb1615；375文件/314031010B逐SHA归档research/evidence-20261109-v709-boot。
+  session94659及所有device worker结束，Sony独立0DDE/OK，无in-flight；Mac主源/产物v709。
+  下一v710按Sony core_get_adsp_ver走旧AVCS12905→12906，只发一次24B零初始化请求（C结构有4B id，原源码未初始化，不复制未定义数据）；验证回复第四word的已定义AVS2.6/2.7/2.8/2.9标识。
+  iOS16原模块已定位实例虚表194个连续执行指针、用户客户端186；API签名与状态区仍未验，不能直接套iOS18。
+
+- v709 private实际PASS：image0a9c022f2a1b217e/token2297b66873441c36/kernel382df32a，594字节/download1/boot1/retries0。
+  固件精确验证、两次private429/hash88046a90/parsed1/local0remote2/valid1、锁3释放/F12初始化通过；未启动DSP。
+  一次PON06 RPC37.765s含连续健康30s、严格四标记/FINAL_DRAIN完整；logSHAbaf3b9e58434f92b389c5b4e7414132f22daab5340e8537301ce363ff65544a1。
+  session54784及全部device worker结束，独立Sony0DDE/OK，无in-flight；完整原证据逐SHA归档research/evidence-20261109-v709-private。
+  下一FWK以此同kernel private和真实v708 --apr-evidence为门槛；这是版本查询，不做PCM/DMA/codec操作。
+
+- v709 build0/session37868结束；kernel382df32a1f4ec3e81a2b14f874ce710f9948ee928a733a39ae5501de49241d67。
+  Mac当前主源/产物v709；四源变化仅FWK只读查询和阶段7匹配/释放，GPU allocator/SCM/PON06/RPC保持。离线contract通过。
+  当前无device worker/in-flight；先新kernel private实际完整回程，再发FWK。实际v708 --apr-evidence门槛保持。
+
+- 本轮独立确认Sony BH905ND69G=0FCE:0DDE/OK，无device worker/in-flight；v708实际APR全链apr_evidence重新验证通过，上一goal turn为真实进展。
+- v709目录research/lilac-adsp-fwk-v709，stage7仅单发AVCS1292c并匹配1292d/current token/CORE/ports0，4个build word+服务计数+每项12B，最多25项/320B。CORE/AFE/ASM/ADM齐全才准入，负Basic/重复ID/截断/旧token/预发布不通过。
+  状态查询旧入口保留，其他事务回复仍限64B；新FWK唯一允许320B，CPP context51144/alloc65536（主机），C stage6/7实际停机/释放代码主机测试通过。
+  4源52文件安装审计通过，session37868正在编译；Mac主源v709，旧成功产物v708/ab4b6084保留。v709尚未发。
+  新live必须提供真实v708 --apr-evidence，并先同新kernel private真实完整回程；PON06/RPC/SCM/GPU allocator/gl5保持。没有PCM/DMA/codec/功放操作，版本查询不能算实际声音。
+  compiled-audio-board.json已离线核对；共享DTB同时包含Tasha/Tavil候选，实际codec仍需硬件枚举/板级绑定，未假定WSA节点存在就是实物。
+
+- v708 APR实际PASS：imaged0dbb93c3a464f29/token26a5c093bf91537e/kernelab4b6084，594字节/download1/boot1/retries0。
+  真实Auth/Ready6、poll1000ms、当前tokenbf91537e/CORE3/ports0/op1290d/Event0/header32B/payload4/state1已匹配；query publication1/version1。
+  LINK_CLOSED1真实成立（两侧关闭与控制队列清空）；PIL6 SHUTDOWN0/0、65536B工作区释放、26MiB固件映射unmap，COLD END result0。
+  一次正常PON06 RPC37.594s含连续健康30s，严格四标记/FINAL_DRAIN完整；logSHA7b6ac924b98bfb8ea407e497e3824b6f85569ff32ce3117f5d7abd495b1c5027。
+  原373文件/329504834B逐SHA归档research/evidence-20261109-v708-boot，未改旧REVISE/STOP。新apr_evidence.py整包字节/当前token/事件载荷/阶段顺序/一次发布/关闭/停止/释放/回程门槛通过，core-apr-evidence.json已保存。
+  session37038及全部device worker结束，独立Sony0DDE/OK，无in-flight；Mac当前主源/成功产物v708，v709尚未创建/编译/发送。
+  本goal turn v705-v708共8次实际单发均完整自动PON06返回，无人工；不能扩展为所有早期E1F4可恢复。
+  下一步真实板级codec/功放与校准、AFE/ADM/ASM路由及当前iOS16音频前端ABI/实际播放录音；CORE通信PASS不算声音。GPU完整UI/纹理/其他无线外设仍未完成，目标active。
+  GPU allocator冻结、v679不部署、gl5不重刷、PON06/COM>=10/BH905ND69G红线不变；SD/TA/XFL/research保留。
+
+- v708 private实际PASS：image7e485578b6e90b9d/tokend2112429d20aba7b/kernelab4b6084，594字节/download1/boot1/retries0。
+  精确固件验证、两次private429/hash88046a90/parsed1/local0remote2/valid1、锁3释放/F12初始化通过；未启动DSP。
+  一次正常PON06 RPC37.093s含连续健康30s、四严格标记/FINAL_DRAIN完整；logSHAdf37152df8463b784291cd33ba07a8c3fefe3f1910da035831ecfcce73465f6d。
+  session65835及所有device worker结束，独立Sony0DDE/OK，无in-flight；完整原证据逐SHA归档research/evidence-20261109-v708-private。
+  下一APR使用此同kernel private，真正核对状态值/双方关闭/控制队列完成，不把收到opcode或主机测试当硬件全链通过。
+
+- v708 private RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v708-private-boot-20261109-073257；
+  tokend2112429d20aba7b/image7e485578b6e90b9dca0fdaa6f35c9999ef04112e5af464e83a183364368f856a/kernelab4b6084。
+  整包/7blob/shim/ADT审计通过，594字节/download1/boot1/retries0/BOOT_ACKNOWLEDGED；session65835及原唯一worker运行中。
+  当前in-flight，禁止第二boot/另开COM/camera；等待private两次快照/F12/完整PON06/健康30s。
+
+- v708 build0/session87631结束；kernelab4b6084447aaca8ea38f4c50f2eea12c608e97b896d2279cc35fa26cfe11973。
+  Mac当前主源/产物v708，离线contract通过；单Link头改变，严格close定义/状态判据/GPU allocator/SCM/PON06/RPC保持。
+  当前无device worker/in-flight；先同新kernel private真实完整回程，再发APR，不使用v707 private替代。
+
+- v708目录research/lilac-adsp-close-v708，只在既有closed()全部条件成立后让poll停止，保留下一endpoint的新OPEN未消费；关闭判据/单次查询不降低。
+  真实v707旧桥对同peer关闭后新OPEN复现phase3错误，v708同流完成严格关闭并新帧未读；local-only/remote-only/重复旧CLOSE仍拒绝。CPP/C/时间A-B/Event/512表与释放边界ASan/UBSan通过。
+  单头52源安装审计通过，session87631编译中；Mac主源v708，旧成功产物v707/71bfd4e5保留。v708未发。
+  GPU allocator/SCM/PON06/RPC/CPP查询体/gl5保持；先新kernel private完整实际回程，再发APR。
+
+- v707 APR原REVISE保留：imagea750574f2aba8977/token1ac580f3425b6f7c/kernel71bfd4e5，download1/boot1/retries0。
+  实际1000ms窗口后单次GET_STATE，当前token425b6f7c/CORE3/ports0/op1290d/Event0/header32B/payload4，RESPONSE state1真实匹配。
+  phase3/status97/protocol1：关闭旧local1/remote5后TX CLOSE_ACK11给remote5，下一帧OPEN2/newchannel7/apr_audio_svc（24B）被当重复remote拒绝。
+  状态查询部分通过，但link_closed0/完整生命周期未过；原结果不覆盖，不称声音/GPU完成。
+  实际PIL6关闭0/0、65536B工作区与26MiB映射释放；一次PON06 RPC37.718s含健康30s，四严格标记/FINAL_DRAIN完整。
+  logSHAfb49c251c66b4a8b608c4eb648c5f173ce767285c87463628005487281e114ba；371文件/329327245B逐SHA归档research/evidence-20261109-v707-boot。
+  session82591及全部device worker结束，Sony独立0DDE/OK，无in-flight；Mac当前源/产物v707。
+  下一v708修当前轮poll在严格closed（localACK+remoteCLOSE+无待发控制）后停止，保留新epoch帧不消费；若未完整关闭仍不忽略错误。
+
+- v707 APR RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v707-apr-boot-20261109-071905；
+  token1ac580f3425b6f7c/imagea750574f2aba897707337e954fe56cad28ac71a33e35d9e879d53f080eee775a/kernel71bfd4e5。
+  使用本轮v707同kernel private实际PASS；整包/7blob/shim/ADT预检通过，594字节/download1/boot1/retries0/BOOT_ACKNOWLEDGED。
+  session82591及原唯一controller/COM/camera运行中；in-flight，禁止第二boot/另开COM/camera。等待真正状态值/关闭/一次完整PON06回程。
+
+- v707 private实际PASS：image87568dcd9373451d/tokene1b3e9596ed38c29/kernel71bfd4e5，594字节/download1/boot1/retries0。
+  精确固件验证、两次private429/hash88046a90/parsed1/local0remote2/valid1、锁3释放/F12初始化通过；未启动DSP。
+  一次正常PON06 RPC37.828s含连续健康30s、四严格标记/FINAL_DRAIN完整；logSHA9f88427d59ffe4b898b0c291fc570a0df64152df97d84729827cfb3877c2b499。
+  session70013及所有device worker结束，独立Sony0DDE/OK，无in-flight；完整原证据逐SHA归档research/evidence-20261109-v707-private。
+  下一APR以此同kernel private为门槛，实际核对状态值及完整关闭；不是仅收到opcode即可通过。
+
+- v707 private RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v707-private-boot-20261109-071407；
+  tokene1b3e9596ed38c29/image87568dcd9373451dd7b918c0788a7d75d58c6bf8f345bb06b32140b342ec74b1/kernel71bfd4e5。
+  整包/7blob/shim/ADT审计通过，594字节/download1/boot1/retries0/BOOT_ACKNOWLEDGED；session70013及原唯一worker在运行。
+  当前in-flight，禁止第二boot/另开COM/camera；等待private两次快照/F12/严格完整PON06回程与健康30s。
+
+- v707 build0/session27943结束；kernel71bfd4e549083bd4c4bc349c4b75d9ecb2d73db9164337cc6e4322bb84b82de8。
+  Mac当前主源/产物v707，离线contract通过；仅本地APR头/CPP的CORE事件格式变化，GPU allocator/SCM/PON06/RPC保持。
+  当前无device worker/in-flight；先新kernel private真实完整返回，再发APR，不能复用v706 private替代。
+
+- v707目录research/lilac-adsp-state-event-v707：仅改本地事务头与CPP Sink，对待完成的CORE GET_STATE→1290d/current token/ports0接受实际Event0，payload与非零state门槛保留。
+  Event Basic/别的opcode/服务/端口/旧token/预发布事件仍Stale，零状态仍失败，单次发布不变。
+  CPP实际桥主机验证实机32B Event格式/回绕与全部错误身份边界；原生复用/512表/时间A-B/负Basic/C VM/关闭释放测试ASan/UBSan通过。
+  两源52文件安装审计通过，session27943编译中；Mac主源v707，旧成功产物v706/dc225d66保留。v707尚未发。
+  GPU allocator/SCM/PON06/RPC/gl5保持，先新kernel private真实完整回程再发APR，不能以主机state1作为声卡或GPU通过。
+
+- v706 APR原REVISE保留：image5d7861cb87ab6817/token872b95fff50ad201/kerneldc225d66，download1/boot1/retries0。
+  实际SETTLE_BEGIN/END elapsed1000，随后当前token f50ad201单次GET_STATE；收到opcode1290d/type0/CORE3/ports0/header81（version1/header32B）/packet36/payload4。
+  0x16负应答不再出现；但旧Transaction/Sink仅允许Response1，将该Event0视为Stale，故timeout95，state值未记录，不能称完整状态/声音通过。
+  Sony q6core.c按1290d opcode处理>=4B载荷，未要求Message type1；下一v707只对CORE GET_STATE/1290d/current token/port0允许真实Event0格式，其他事件不放宽。
+  实际PIL6关闭0/0、65536B工作区与26MiB固件映射释放；一次PON06 RPC37.531s含健康30s，严格四标记/FINAL_DRAIN完整。
+  logSHAe9c0ae8f2bff0f6ed7f320214088dd33b07c484ed6a7946ae332c5870e0d3380；377文件/327116236B逐SHA归档research/evidence-20261109-v706-boot。
+  session33913及全部device worker结束，Sony独立0DDE/OK，无in-flight；Mac当前源/产物v706。v707未安装/编译/发送。
+
+- v706 APR RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v706-apr-boot-20261109-070214；
+  token872b95fff50ad201/image5d7861cb87ab6817b3d7e5a2b240813a764506dc09a842a85254f4f272bbda46/kerneldc225d66。
+  使用本轮v706同kernel private实际PASS；整包/7blob/shim/ADT审计通过，594字节/download1/boot1/retries0/BOOT_ACKNOWLEDGED。
+  session33913及原唯一controller/COM/camera运行中；in-flight，禁止第二boot/另开COM/camera，等待实际SETTLE/单次查询/应答/关闭/正常PON06回程。
+
+- v706 private实际PASS：imagea45b12e7e7af8694/token82e32519642d38b7/kerneldc225d66，594字节/download1/boot1/retries0。
+  精确固件验证、两次private429/hash88046a90/parsed1/local0remote2/valid1、锁3释放/F12初始化通过；未启动DSP。
+  一次正常PON06 RPC37.890s含连续健康30s、四严格标记/FINAL_DRAIN完整；logSHA1d13f576f1f6db477f84800486df548fed5f3463304c6f0f2394d46eed2bb0fa。
+  session28488及所有device worker结束，Sony独立0DDE/OK，无in-flight；完整原证据逐SHA归档research/evidence-20261109-v706-private。
+  下一APR以此同kernel private为门槛，真正核对1000ms时机A/B后的错误，不伪造typed状态。
+
+- v706 private RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v706-private-boot-20261109-065713；
+  token82e32519642d38b7/imagea45b12e7e7af8694ce8cf7f349daa24f0ac485d049b1f54e34fecb262ae785ce/kerneldc225d66。
+  整包/7blob/shim/ADT审计通过，594字节/download1/boot1/retries0/BOOT_ACKNOWLEDGED；LIVE/固件校验/AP_SETUP/F12均已见。
+  session28488与原唯一controller/COM/camera运行中；in-flight，禁止第二boot/另开COM/camera。等待private两次快照/完整PON06/健康30s。
+
+- v706 build0/session15304结束；kerneldc225d66a7716738a5e7d8ea1f0479619e4fa627fd98dc42abe47598f4a0339e。
+  Mac当前主源/产物v706，离线contract通过；三源改变仅有界poll时间对照/阶段日志，协议判据/GPU allocator/SCM/PON/RPC保持。
+  主机额外用真实v705旧桥对同一peer初始化前的0x16失败进行A/B，旧失败与新等待后通过均验证，仍非硬件证明。
+  Sony独立0DDE/OK，无device worker/in-flight；先同新kernel private实际完整返回，再发APR。
+
+- v706目录research/lilac-adsp-settle-v706：Link ready后1000ms持续poll/处理，之后只发一次GET_STATE；总观察说明11000ms。
+  CPP实际桥主机验证延迟服务窗口后成功、等待中坏帧退出无发布、负Basic保持原失败、无查询重发；其余typed/token/复用/512有界表/C VM/关闭释放ASan/UBSan通过。
+  3源52文件安装审计通过，session15304编译中；Mac主源v706，旧成功产物v705/2f179f10保留。时间假设未获实机证明，v706尚未发。
+  GPU allocator/SCM/PON06/RPC/协议定义/gl5保持；先同新kernel private完整实际回程，再发APR。
+
+- v705 APR原REVISE保留：imagea77807dc1319dec6/token7f3dcce53714282f/kernel2f179f10，download1/boot1/retries0。
+  真实RX_PACKET token3714282f/opcode110e8/type1、CORE3/ports0，hdr181（version1/header32B）/packet40/payload8，回显1290c/dsp_status16hex。
+  0x16不在此版通用ADSP错误表（ADSP_ERR_MAX只是计数，不是错误名称）；不能猜成已确定的某个服务/参数错误。
+  Link/一次GET_STATE/原生完成/接收处理均通，负Basic依旧result96/protocol8，typed1290d/声卡未通过。
+  实际PIL6关闭0/0、65536B工作区与26MiB固件映射释放；一次正常PON06 RPC37.219s含健康30s，严格四标记/FINAL_DRAIN完整。
+  logSHA58be4eee7c02e55d3eb9690390c451884b9c5d2b50ee57baa9203f8082a5741b；376文件/325523886B逐SHA归档research/evidence-20261109-v705-boot。
+  session95604及全部device worker结束，Sony独立0DDE/OK，无in-flight；Mac当前源/产物v705。
+  下一v706只做Link ready后1000ms持续poll的初始化时间A/B，再单发GET_STATE；0x16/typed判据不改、不重发。时机假设尚未实机证明。
+
+- v705 private实际PASS：image6610ed41f99acf04/token58cf24109b9d2251/kernel2f179f10，594字节/download1/boot1/retries0。
+  精确固件验证、两次private429/hash88046a90/parsed1/local0remote2/valid1、锁3释放/F12初始化通过；未启动DSP。
+  一次正常PON06 RPC37.813s含连续健康30s、四严格标记/FINAL_DRAIN完整；logSHA96da269265d80c4b5e2e4e6a38c9e6f5c927d4befc7b9eee343448df882c55d7。
+  session39016及所有device worker结束，独立Sony0DDE/OK，无in-flight；完整原证据逐SHA归档research/evidence-20261109-v705-private。
+  下一APR必须使用这份同kernel private；继续记录真正错误而不放宽状态回复/typed/current-token判据。
+
+- v705 private RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v705-private-boot-20261109-063713；
+  token58cf24109b9d2251/image6610ed41f99acf042efe1dd142b25e716ad73f5cd954e57fc595f68d98912846/kernel2f179f10。
+  整包/7blob/shim/ADT审计通过，594字节/download1/boot1/retries0/BOOT_ACKNOWLEDGED；session39016及原唯一worker在运行。
+  当前in-flight，禁止第二boot/另开COM/camera；等待private两次快照/F12/严格完整回程与健康30s，不发APR直到本轮通过。
+
+- v705 build0/session92335结束；kernel2f179f10fd466fc97eff89228f6e388c2f8500a5be0135e8d1830c19cd9db3bd。
+  Mac当前主源/产物v705，只有3个APR诊断源改变；离线contract通过，GPU allocator/SCM/PON06/RPC/协议算法保持。
+  Sony独立0DDE/OK，无device worker/in-flight；先新kernel private真实完整回程，再发APR，不使用v704 private替代。
+
+- 本轮重新独立核对Sony BH905ND69G=0FCE:0DDE/OK，无controller/COM/camera/in-flight；上一goal turn是6次实机取证和源码修复的实际进展。
+- v705目录research/lilac-adsp-reply-v705，只增加解析成功后最多16包的token/opcode/type、service/ports、原始header字段/包长/payload长及Basic回显/DSP status记录。
+  不改APR/GLINK算法、当前token/typed response匹配和单次发布。CPP实际桥的28B扩展header/匹配负Basic/error0x17回放保持result96，并正确记录全部字段；其他保护和C VM/关闭释放检查ASan/UBSan通过。
+  3源52文件安装审计通过（APR头/CPP/sampler日志），session92335正在编译；Mac主源v705，旧成功产物v704/8c9668de保留。v705尚未发。
+  GPU allocator/SCM/PON06/RPC/GLINK头/gl5保持；先同kernel private实际完整返回，再发APR，仍不把DSP负应答当有效状态或声音。
+
+- v704 APR原REVISE保留：image41f0798b7261e541/tokena0f24069690541a1/kernel8c9668de；download1/boot1/retries0。
+  真实LINK_READY/一次GET_STATE已发，原生RX_DONE_REUSE推进；随后AP发RX_DONE6及重新公告，表明数据已经由Sink处理。
+  phase2/status96/protocol8来自Transaction.result()：已匹配当前token690541a1、CORE服务/port0、BasicResponse110e8/回显1290c，且其status非零；具体DSP status没有日志，不能猜成某个具体错误。
+  最后RX_FAULT记录的是已消费command14（last_frame_consumed1），不是拒绝帧；不能把它再次当成复用失败。没有有效1290d状态回复/link_closed。
+  真实PIL6关闭0/0，65536B工作区及26MiB固件映射释放；唯一控制器正常PON06 RPC38.563s含连续健康30s，四严格标记/FINAL_DRAIN完整。
+  logSHA1e4790333f8cdc5c8d90febfef8a9d2e650b7f3b082bda423981c710f26d3f40；377文件/320046352B逐SHA归档research/evidence-20261109-v704-boot。
+  session89860及所有device worker结束，Sony独立0DDE/OK，无in-flight；Mac当前主源/成功产物仍v704，v705尚未创建/编译/发送。
+  下一步在Sink解析成功处记录真实APR token/opcode/type/service/ports/header长度与BasicResponse回显/status，再依真实错误修协议或等待/初始化；不弱化typed response/不重发。
+  本轮v702/v703/v704共6次实际boot，全部一次正常PON06完整返回，无人工回程；这是LIVE后错误分支的证据，不保证早期E1F4均可无人值守恢复。
+  GPU完整UI/真实声音录音/无线等仍未完成；GPU allocator冻结、v679不部署、gl5不重刷、其他设备不操作。
+
+- v704 APR RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v704-apr-boot-20261109-061858；
+  tokena0f24069690541a1/image41f0798b7261e541b03855c85f7adb80292bdfdb716b1f5109d7d061aa8023bb/kernel8c9668de。
+  使用本轮v704同kernel private实际PASS；整包/7blob/shim/ADT审计通过，594字节/download1/boot1/retries0/BOOT_ACKNOWLEDGED。
+  session89860及原唯一controller/COM/camera运行中；in-flight，禁止第二boot/另开COM/camera，等待真实APR/关闭及一次完整PON06返回。
+
+- v704 private实际PASS：imagec6aaf437172e5b6e/token9ecff9483bbd0035/kernel8c9668de，594字节/download1/boot1/retries0。
+  精确固件验证、两次private429/hash88046a90/parsed1/local0remote2/valid1、锁3释放/F12初始化通过；未启动DSP。
+  一次正常PON06 RPC37.390s含连续健康30s、四严格标记/FINAL_DRAIN完整；logSHA4f14cd612afe02fb9483dfbe3ca4123e967ad811ae31567a932a0c904a94fde7。
+  session16555及所有device worker结束，独立Sony0DDE/OK，无in-flight；原完整证据逐SHA归档research/evidence-20261109-v704-private。
+  下一APR使用这份同kernel实际private，仍需要v698/v699原cold/GLINK证据；不以主机复用测试替代真正APR或声音。
+
+- v704 private RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v704-private-boot-20261109-061355；
+  token9ecff9483bbd0035/imagec6aaf437172e5b6e5c2a10ce48d29e38069527e04c5a1796ade7a2a2a562fd43/kernel8c9668de。
+  完整payload/7blob/shim/ADT预检通过，594字节/download1/boot1/retries0/BOOT_ACKNOWLEDGED；当前LIVE/固件校验/AP_SETUP/F12已见。
+  session16555及原唯一controller/COM/camera在运行；in-flight，禁止第二boot/另开COM/camera。等private两次快照/严格完整回程/健康30s。
+
+- v704 build0/session51305结束；kernel8c9668def037fb01d47fa719caef40c2effad77b955774226127384328eae11c。
+  Mac当前源/产物v704；单LilacAPRLink.h改变，GPU allocator/SCM/PON06/RPC/CPP查询体保持，离线contract通过。
+  Sony独立0DDE/OK，无device worker/in-flight；先新kernel private真实完整回程，再发APR，不用v703 private替代。
+
+- v704目录research/lilac-adsp-native-reuse-v704，只改LilacAPRLink.h对远端完成的调用：按Sony native v1 command14本身准许reuse，feature保持0。
+  当前remote channel/occupied ID/真实发布busy状态仍由RemoteIntents校验；AP本地RX意图仍普通RX_DONE+重新公告；不改GET_STATE/token/typed reply/不重发。
+  实际CPP bridge主机ASan/UBSan验证feature0+Cmd14/ID0可进入typed reply/close/wrap；未发布、错误ID、重复完成拒绝；512有界表/C VM/关闭释放及cold wrapper检查保留通过。
+  单头52源安装审计通过，session51305正在编译；Mac主源v704，旧成功产物v703/aa562cd3保留。v704尚未发。
+  GPU allocator/SCM/PON06/RPC/CPP查询体/gl5保持；先同新kernel private实机完整返回，再发APR。
+
+- v703 APR原REVISE保留：imagef7559b056c38d728/token55127998a2cb813c/kernel aa562cd3，594字节/download1/boot1/retries0。
+  context50864/allocation65536/kr0，实际LINK_READY成功、command9/channel1/intentID0发布，GET_STATE1290c当前token a2cb813c已发；version1次/command1次。
+  随后被command14/channel5/ID0误拒：parse0/wire8/copied64、tail7f0/head830，last_frame_consumed0；后面是command9/channel5/localID1/chunk36数据，但未消费/未验证APR内容。
+  Sony glink_smem_native_xprt.c仅将feature bit2用于TRACER；RX_DONE_W_REUSE在已选native v1中按command14直接传reuse=true，没有feature bit0门槛。不能为这块板套现代Linux的bit0复用假设。
+  真实PIL6关闭0/0、65536B工作区及26MiB固件映射释放；唯一控制器识错后一次正常PON06 RPC36.907s含健康30s/严格完整四标记。
+  logSHA b53f28fd741e4342577e5be4a80344ecb246d6c27488a546dbc716489407beb7；372文件/318607470B逐SHA归档research/evidence-20261109-v703-boot。
+  session98614及全部device worker结束；Sony独立0DDE/OK，无in-flight。Mac当前源/产物v703，v704尚未安装/编译/发送。
+  下一版只修本地Sony native peer完成规则：command14可复用已发布且busy的对应credit；错误channel/ID/重复完成仍拒绝，AP本地接收仍单用/重新公告，feature保持0。
+
+- v703 private实际PASS：imageba564072922890ec/token535b0bd561caac9f/kernel aa562cd3，594字节/download1/boot1/retries0。
+  精确固件验证、两次private429/hash88046a90/parsed1/local0remote2/valid1、锁3释放/F12初始化通过；没有启动DSP。
+  一次正常PON06 RPC37.312s含连续健康30s，严格四标记/FINAL_DRAIN完整；logSHA5b6859b8649391881170993709f64e19c087187795afdd37c7d9331f7b559d58。
+  session89065及所有device worker结束，Sony独立0DDE/OK，无in-flight；原证据逐SHA归档research/evidence-20261109-v703-private。
+  下一APR使用此同kernel private与v698/v699实际cold/GLINK证据；原query/typed current-token判据不变，声音/GPU完整UI仍未完成。
+
+- v703 private RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v703-private-boot-20261109-055616；
+  token535b0bd561caac9f/imageba564072922890ece729f7571552b2b553a68240413e00b9b57e104d08ce948d/kernel aa562cd3。
+  完整payload/7blob/shim/ADT审计通过，594字节；实际download1/boot1/retries0/BOOT_ACKNOWLEDGED、当前token LIVE已见。
+  session89065及原controller/COM/camera在运行；in-flight，禁止第二boot/另开COM/camera。等待private两次快照/F12/正常PON06/完整尾部及健康30s。
+  原始20H392 kernelcache已用Apple LZFSE解压，FAT唯一arm64切片SHA2ec297ba/50937856B；实际IOAudio2Family存在（load4e9d340/version1.0），但符号被裁剪，ABI尚未验证，不作声卡通过。
+
+- v703 build0/session69906结束；kernel aa562cd33f00cd4d413f5bfaac8e78cde72a3df9c10f3418a473733f5a19c13b。
+  Mac当前主源/成功产物均v703，单GLINK头改动；离线contract通过，GPU allocator/查询CPP/SCM/PON/RPC字节保持。
+  同kernel private实际完整回程之后才准发APR；目前无device worker/in-flight。
+  音频ABI离线已提取Apple清单SHA384匹配的20H392原始kernelcache（SHA2d6a13d0），原生解压的Mach-O格式核对尚未完成，不作ABI/声卡通过。
+
+- v703目录research/lilac-adsp-intent0-v703，只改LilacAPRBasebandGLINK.h：RIID独立occupied位，支持ID0/ACK0/未发布回收；意图表512条对应4KiB有界INTENT payload。
+  主机实际CPP bridge的116个合成zero-based credit、TX ID0/ACK0/typed reply/关闭/回绕通过；512批次、重复0原子拒绝、零尺寸、旧代、UINT32_MAX、容量耗尽通过ASan/UBSan。
+  主机context50864/allocation65536；实际C VM适配/关闭后释放及cold wrapper边界通过。116仅为主机复现，不能把v702的1856B积压当作已证实的真实credit总数。
+  单头源码52源安装审计通过，session69906正在编译；Mac当前主源v703，旧成功产物v702/5d60ff3d保留。v703尚未发。
+  GPU allocator/CPP查询体/SCM/PON06/RPC源码/gl5均保持；未知通道/坏帧拒绝和APR当前token/typed response不放宽。
+  先新kernel private实际完整返回，再发APR。当前Sony健康fastboot，无device worker/in-flight，所有旧REVISE/STOP/证据保留。
+
+- v702 APR原REVISE保留：image54407ab508cd7627/tokene8201a0b7451aa5e/kernel5d60ff3d，download1/boot1/retries0。
+  真正拒绝帧是command5/channel5/count1，parse0/wire16；size128/intent ID0，RX tailb0/head7f0/available1856，last_frame_consumed0。
+  RemoteIntents.announce明确把ID0拒绝且把ID0当空槽；Sony glink.c::ch_push_remote_rx_intent接受opaque uint32 RIID（不拒0），已核对，不再把多路Signals猜测当根因。
+  WORD2/3属于下一帧头（50005/count1），不是当前16B intent的数据；没有GET_STATE发布/真实回复。
+  context45104/allocation49152/kr0，签名冷链/Ready6/PIL6关闭0/0/工作区与固件映射释放均通过；原控制器识错后仅一次RPC37.547s含连续健康30s，严格四标记完整。
+  logSHA07e5e7538275f6b3084c5138048efb9e77cba1eb8f338a8d6251628190c7807b，376文件/321972295B逐SHA归档research/evidence-20261109-v702-boot。
+  session96186及全部device worker结束，Sony独立0DDE/OK，无in-flight。Mac当前源/产物v702；v703尚未安装/编译/发送。
+  下一版支持opaque ID0并以独立occupied状态管理credit、核对有界容量；不跳过未知服务坏帧、不放宽APR当前token/typed response，不改GPU allocator/PON/SCM/gl5。
+
+- v702 APR RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v702-apr-boot-20261109-054141；
+  tokene8201a0b7451aa5e/image54407ab508cd762723952bdec47807ca459dd2af2c0be07add48fe8b004cae36/kernel5d60ff3d。
+  使用本轮v702 private实际PASS；完整payload/7blob/shim/ADT审计通过，594字节/download1/boot1/retries0，当前token LIVE已见。
+  session96186与原唯一controller/COM/camera在运行，当前in-flight；禁止第二boot/另开COM/camera。等待真实RX故障/ADSP关闭/一次正常PON06返回。
+
+- v702 private实际PASS：image d41caa22b6a4b5c9/token842cfeab2b83c81b/kernel5d60ff3d，594字节/download1/boot1/retries0。
+  精确固件验证、两次private429/hash88046a90/parsed1/local0remote2/valid1、锁3释放/F12初始化通过；没有启动DSP。
+  正常PON06 RPC一次返回37.719s含连续健康30s，四个严格标记独立成行/FINAL_DRAIN完整；logSHA eb31703ac24a4e742880e4888c33e7bc5b332e24cef5ee92cf598c91bc0fcd48。
+  session53934及所有device worker终止；独立Sony0DDE/OK，无in-flight。376文件/287836403B逐SHA归档research/evidence-20261109-v702-private，原结果不改。
+  下一APR须使用此同kernel private与v698/v699实际cold/GLINK证据；仍只发一次，不把基础准备或回程当声音/GPU完整UI通过。
+
+- v702 private RUN=C:\Users\Cisco He\AppData\Local\Temp\lilac-v702-private-boot-20261109-053551；
+  token842cfeab2b83c81b/image d41caa22b6a4b5c9d52d9d148aaae3c4b7b2c9a10ba666a8ce3bceb3b7623f97/kernel5d60ff3d。
+  完整payload/7blob/shim/ADT审计通过，594字节；实际boot-wire BOOT_ACKNOWLEDGED/download1/boot1/retries0。
+  session53934/PID129324及其唯一串口/摄像头worker运行中；当前in-flight，禁止第二boot/另开COM/camera。等待真实LIVE/private两次快照/完整正常PON06返回。
+
+- v702 build0/session97794结束；kernel5d60ff3d6aeea96e4a0d47c666e3c3f5594aa466f0b11edf5d7328cbf4b1b216。
+  Mac主源和成功产物均v702；离线contract通过，严格return_evidence.py仍5142d3a9，PON06/RPC控制流/GPU allocator保持。
+  按原授权先同kernel private真实完整回程，再发APR取证。当前无device worker/in-flight；摄像头31帧MJPEG/无still兜底已查看，环境暗，不能作全屏画质证明。
+
+- 本轮独立核对Sony BH905ND69G=0FCE:0DDE/OK，无device worker/in-flight；上一goal turn是实际进展，继续原GPU与所有外设目标。
+- v702目录research/lilac-adsp-rx-v702：仅增加失败时最后RX头/帧长/4词前缀/游标/是否已消费的只读取证；GLINK/APR算法及拒绝策略保持原字节，未猜测或跳过Invalid。
+  所有LOOP标记printf加前置换行，正面修复v701 DRAIN与未终止诊断串联；严格公共return_evidence.py仍5142d3a9，原v701 STOP和admission保留。
+  真实C++适配ASan/UBSan覆盖6个合成OPEN、错误通道/坏intent/坏command、拒绝帧不消费、回绕、typed reply/token/无重发；实际C工作区/关闭释放及cold wrapper检查通过。
+  实际源码标记受未换行诊断前缀污染的回放通过，错token/错序/缺尾部/重复/RESET_RETURNED仍拒绝；阶段watcher实际v697日志回放通过。均为主机证据。
+  Mac52源安装审计通过，session97794正在编译；修改5源（APR头/CPP/sampler/USB marker/machine marker），RPC控制流/PON06/SCM/GPU allocator保持。
+  旧v701成功产物4b7005dd保存；v702未发，须先同新kernel private实际完整回程，再发APR取拒绝帧。gl5不重刷，v679不部署。
+  GPU完整UI、实际声音/录音/无线等仍未完成；不操作误发的三星S2换电池事项。
+
+- v701 stage6实际结果：image9fe59f9983341007/tokenb6d486d5383e6024，kernel4b7005dd，download1/boot1/retries0。WORK_ALLOC context45056/allocation49152/kr0/ok1，工作区修复实机成立。
+  签名INIT/MEMORY/COPY FNV/AUTH/Ready6均通过；VERSION/ACK成功，AP OPEN apr_audio_svc，FW主动OPEN channels1..6，APR remote5被匹配，AP OPEN_ACK1收到并公告8接收意图。
+  随后protocol Invalid(1)/phase1/status91，未记link_ready/未发布GET_STATE/无APR response。当前没有拒绝帧header/payload日志，不能断言是某个具体intent问题。
+  正常PIL6关闭0/0、WORK_RELEASED49152、固件unmap。一次RPC回fastboot38.422s含健康30s；reset_ack/fastboot_returned true，但原STOP_RETURN_EVIDENCE_MISSING保留。
+  raw日志SHA5aae4efe31925ce33aa082f9c5aee2d2dd0bf7488783f2d5a7951265fe5c5dd4；DRAIN完整当前token字节位于同一行诊断尾部（"no kext summarySWEET LOOP DRAIN ..."），严格等行匹配失败。
+  component-result.json独立记录四个完整标记字节有序/当前token和真实硬件回程；不改原结果、不覆盖严格admission。下一步修标记单独成行或严谨的混行识别，并捕获拒绝RX帧再修协议多路控制。
+  session22562及所有device worker退出，Sony独立0DDE/OK，无in-flight；stage6原证据372文件/319730795B、private378文件/312235484B逐SHA归档。
+  Mac当前源/产物v701；v702尚未创建/未发。GPU allocator/CPP/PON路由不变，v679不部署，gl5不重刷；实际声音/录音/无线/GPU完整UI仍未完成。
+
+- v701同kernel private实际PASS：imageda3eb2c34e251e63/token1cdeb03bdacd77c0，kernel4b7005dd2fb6b330，594字节，download1/boot1/retries0。
+  精确固件验证、两次private429/hash88046a90/parsed1/local0remote2/valid1、F12/锁3释放通过；private_free41c8/global_free6d78保持，未写通知/启动DSP。
+  一次正常PON06 RPC返回36.797s含连续30s健康，RESET/FINAL_DRAIN完整；logSHA760006f68c1f21b610e66bc4e2cbe10e61edf05fefb47ddda3fe561ebbe98c4f。
+  session86259及全部device worker退出，Sony独立0DDE/OK，无in-flight；stage6用此新kernel记录加v698/v699真实cold/GLINK证据，不复用v700 private。
+
+- v701 build0/session83768结束，kernel4b7005dd2fb6b33069935ca4ee64c7bb6a70f3665817b58e306df4f22f4ca826；52源审计只改sampler分配/释放，CPP协议体及GPIO/PON/RPC/GPU allocator保持。
+  私有准备完整payload/7 blobs/shim/ADT/phase watcher/派生APR token预检通过，594字节，未开手机；Mac NOTES更新真实v701产物。
+  当前Sony独立健康0DDE/OK，无device worker/in-flight；先新kernel private真实完整回程，再用此证据发APR，不用v700 private替代。
+
+- v701只改sampler的APR工作区分配/释放：kmem_alloc(kernel_map,KMA_KOBJECT|KMA_ZERO)，45056B context按16KiB页对齐到49152B，kmem_free；无NOFAIL、无GPU allocator/CPP/SCM/PON/RPC改动。
+  新WORK_ALLOC_BEGIN/END明确给出上下文/分配大小和返回；实际C适配/对齐/分配失败/关闭前保留/关闭后释放及cold wrapper主机ASan/UBSan通过，CPP协议体原测试保留。
+  同v700的52源基线、仅一源改变，准备Mac构建；尚未发v701。当前手机健康fastboot，无device worker/in-flight。
+
+- v700 stage6原REVISE保留：imageb1bb103616239c9c/token9a2af8dd39cf3840，kernel2656f414，download1/boot1/retries0。
+  INIT/MEMORY/COPY FNV/AUTH 0/0、真实Ready6及PIL6关闭0/0/固件unmap通过；APR BEGIN后result90，无WORKSPACE/COMMAND/RESPONSE，未实际发APR。
+  自控制器实际识别ADSP_PREREQUISITE_FAILURE并仅一次正常RPC，38.078s含连续30s健康、RESET/FINAL_DRAIN完整；logSHAc5ac42807e51309aa99373ca8dc2571aedc865d6da5413010d312dcba3ae14b4。
+  session4758及所有device worker结束，Sony独立0DDE/OK，无in-flight；没有人工/第二boot。原成功private及失败APR均保留。
+  实际ARM64 kernel反汇编sweet_adsp_apr_context_bytes返回45056(0xb000)，小于64KiB；XNU kalloc_large源码对Z_NOWAIT直接返回空，故非缺少署名固件/未知PIL错误。
+  下一v701改APR上下文为普通kernel_map/KMA_DATA|KMA_ZERO、16KiB对齐分配并用kmem_free，PIL6成功后才释放；不变GPU allocator/SCM/PON/RPC。当前Mac源/产物仍v700。
+
+- v700同kernel private实机PASS：imageae333fdf3474f6fe/token5740681c7a78862d，kernel2656f414c74903a9，594字节，download1/boot1/retries0。
+  固件精确验证、两次private429逻辑340B/hash88046a90/local0remote2/valid1、F12/锁3释放通过；private_free41c8/global_free6d78保持，未启动DSP/写GLINK通知。
+  一次正常PON06 RPC返回37.000s含连续30s健康，RESET/FINAL_DRAIN完整；logSHA6bcfaa864d67349af85e658e37bebb78a27fb6da778247de8d67064821dbfec8。
+  session93464及全部device worker退出，Sony独立0DDE/OK，无in-flight。下一stage6用此同kernel记录加v698冷启动/v699实际GLINK证据，不复用旧kernel private。
+
+- v700修订编译build0/session87117结束，kernel2656f414c74903a93098eccd341b82396ce386328b82d2cb1e9cff6185413181。
+  52源审计通过；Mac主源/产物均v700修订，首编build.rc2等保留first-build。释放指针左值修订只有sampler，CPP协议体不变。
+  同kernel private完整payload/7blob/shim/ADT/phase watcher/nonce派生APR token预检通过，594字节，device_opened false；未发送v700。
+  手机独立Sony0DDE/OK，无device worker/in-flight。须先新kernel private真实两次快照/完整健康返回，再用它与v698 cold/v699 GLINK实际证据发stage6。
+
+- v700首编译build.rc2、session90520终止：kfree_data宏对cast rvalue取地址失败，C++协议接口无编译错误；first-build/保留原源码/manifest/audit/日志和结果。
+  已将释放改为void*左值变量；补齐主机宏行为的地址/清空检查，实际C适配和cold wrapper检查再次通过，CPP协议体未改。
+  repair_install逐SHA确认旧52源，只改sampler释放调用，其余51源保持；修订session87117真实构建进行中。没有手机命令/in-flight，新内核未发送。
+  Mac当前主源v700修订，旧成功产物仍v699/3d6c63b1；勿重跑原installer覆盖或把旧产物当v700。先同kernel private真实回程，才准发APR。
+
+- 上一goal turn有实机进展：v698签名ADSP冷启动/Ready/关闭通过，v699真实VERSION/ACK双向通过，均自动PON06返回。
+  本轮重新独立确认Sony0DDE/OK，无device worker/in-flight；Mac当前v699的46源审计通过。未操作其他手机。
+- v700只在签名Auth/Ready后接现有GLINK/APR解析器，新增C++查询适配/当前boot nonce派生token；一笔GET_STATE1290c，匹配1290d/service3/domains4-5/port0/payload>=4及非零state。
+  features保持0；只允许一次VERSION和一次APR数据发布，错误/模糊发布不重发。回复在命令发布之前或token不符不计完成。
+  上下文为<=64KiB普通内核虚拟内存，Z_NOWAIT；只有PIL6成功关闭后析构/释放，关闭未证实则保留到重启。GPU allocator/SCM/PON/RPC不改，不写DSP索引/RX数据。
+  CPP真实适配的独立peer/typed reply/错token/发送前伪回复/关闭/回绕/坏包/部分发布/超时等主机ASan/UBSan通过；实际C适配的Auth/Ready/身份/上限/不重发/关闭后释放及完整cold wrapper失败边界通过。
+  准备52源Mac构建，只改sampler、iokit构建项并加6个APR源/头；尚无v700实机、APR真实回复、声音或GPU完整UI通过。
+
+- v699 stage5已实机PASS：image3c950bf4415a31ad/token2a888294cbaf616c，kernel3d6c63b137edb450，594字节，download1/boot1/retries0。
+  签名INIT/MEMORY/COPY FNV/AUTH/Ready=6再次通过；真实RX480位于1d3340/16KiB，descriptor1cf198/32，TX1cf1c8/16KiB。
+  AP VERSION1/features0；DSP实际VERSION1/features7和VERSION_ACK1/features0；GLINK_END result0/peer_version1/peer_ack1/sent2/received2/notify3。
+  只写AP TX数据及TX write/RX read索引、17911008 notify mask200；无DSP索引/RX数据写入。正常PIL6 SHUTDOWN 0/0，MAP_RELEASED result0。
+  一次正常PON06 RPC返回37.500s含连续30s健康，RESET/FINAL_DRAIN完整；logSHA3b4fea3629b170b8759a66f713e68a195565529fb92f87a5312f02f19dc02310。
+  session15228及全部device worker退出，Sony独立0DDE/OK，无in-flight；没有重试/人工回程。Mac当前源/产物仍v699，不运行旧installer。
+  APR response/audio_output/GPU完整UI均未验证；不可将基础版本握手当声音输出。下一步apr_audio_svc通道、intents、GET_STATE1290c/response1290d真实token/payload，之后codec/路由及iOS16.7本机IOAudio2 ABI。
+  新admission模块research/lilac-adsp-glink-v699/handshake_evidence.py验证此真实日志/返回；GPU allocator冻结、v679不部署、gl5不重刷。
+  stage5完整原证据376文件/321741006B、private371文件/319672742B逐SHA归档；component-result另存，不改原结果。末次DroidCam105帧无still兜底已查看，诊断console不作GPU/颜色验收。
+
+- v699 private实机PASS：image86632c0b01cdda79/token0694efb0f91eec33，kernel3d6c63b137edb450，594字节，download1/boot1/retries0。
+  固件校验/两次正确private429/hash88046a90/parsed1/local0remote2/valid1、F12初始化、锁3释放通过；private_free41c8/global_free6d78未改，未启动DSP/投票/写GLINK通知。
+  一次正常PON06 RPC返回37.657s含连续30s健康，RESET/FINAL_DRAIN完整；logSHA8a8428fb4a02b7357dfef2bf71283cf6746b0927d3412a4e930d7b84e85dee21。
+  session89875及全部device worker退出，Sony独立0DDE/OK，无in-flight。下一stage5用这份同kernel private和v698真实cold证据；不重发旧配置。
+
+- v699 Mac编译/build0，kernel 3d6c63b137edb45077ffadc8a4c81f834207b677dc9cb7d5430d0e12ec91ee35，session77535结束；46源审计仅sampler/new ADSPGLINKVersion.h变化。
+  private整包/7 blob/shim/ADT/phase watcher绑定预检通过，594字节；Mac NOTES已更新实际产物，不用旧installer覆盖。
+  尚未发送v699。先同新kernel private真实两次快照/完整健康返回，再凭它与v698实际cold证据单发stage5；不用v698 private替代。
+  当前Sony独立0DDE/OK，无device worker/in-flight；GPU/音频输出/无线目标未完成。
+
+- v699只在原冷链Auth/Ready成功后，接GLINK v1/features0；私有descriptor478/32B、TX479/RX480各16KiB。
+  stock DTB确认17911008/4通知寄存器/mask200，严格Auth/Ready且未shutdown、布局合法才映射；AP只写TX数据/desc+4/desc+8，不改DSP索引/RX数据或分配游标。
+  单次发VERSION，处理真实VERSION/ACK，3s预算；坏帧/坏索引/超时/部分发布不伪造成功，结束后仍走PIL6关闭/unmap及正常PON06返回。
+  主机ASan/UBSan：独立peer模拟/回绕/所有权/坏帧/超时/部分发布、实际adapter门槛和真实冷链关闭/释放失败边界通过；不作实机握手或音频通过。
+  新阶段watcher支持stage5/GLINK，原v697日志/13边界/真实policy回放通过；GPU allocator/SCM体/PON/RPC未改，准备46源Mac构建。
+  手机最近独立Sony健康0DDE，无device worker/in-flight；须先v699同kernel private实际完整返回，再凭它和v698真实冷启动证据发GLINK。
+
+- v698 boot已实机PASS：imagef1cc2e26d0b48dd0/token05467307f5310f3e，kernel5753abdb5a6d951e，download1/boot1/retries0。
+  metadata CACHE_BEGIN/END同毫秒，INIT 0/0、MEMORY 0/0；8b200000/26MiB COPY FNV5917c1c2c0cb472b精确匹配，firmware虚拟CACHE完成。
+  AUTH 0/0，真实private443 slave-kernel=6（ready1/fatal0/proxy_unvote1），READY observed1/result0；PIL6 SHUTDOWN 0/0，MAP_RELEASED result0。
+  冷链END result0/authenticated1/ready_observed1/stopped1，audio_output_verified0。这证明两个虚拟缓存参数修复有效；没有音频播放/APR完成证明。
+  一次正常PON06 RPC返回38.234s含连续30s健康，RESET/FINAL_DRAIN完整；logSHA72b3fdbd8bc718c19e4ef6db60c1b09a247c5bf117a8b338300671f1e1d50673。
+  session35377及全部device worker结束，Sony独立0DDE/OK，无in-flight；旧v697 STOP保留、不重发。下一步活DSP的GLINK/APR真实交互与codec路由。
+  30s host阶段watcher本轮没有触发（所有阶段完成）；其失败路径仍为主机回放证明，不冒充实机超时验收。
+
+- v698 private已实机PASS：image599aa24be8d55c7e/token3dd9400fce545262，kernel5753abdb5a6d951e，594字节，download1/boot1/retries0。
+  固件精确校验/private429两次340B/hash88046a90/parsed1/local0/remote2/valid1/F12初始化通过；private_free41c8/global_free6d78未改。
+  一次正常PON06 RPC返回37.703s含连续30s健康，RESET/FINAL_DRAIN完整；logSHAbd5b5abd4447c5f75672e07abeb9d6a2e00926c5f5557fc0c1466bbc0e962ce9。
+  session84641及全部device worker结束，独立Sony0DDE/OK，无in-flight；未投电源/启动DSP。下一boot使用这份同kernel真实private证据。
+  相机preflight72帧MJPEG无still兜底但环境暗，不作全屏画质验收；本轮只验前置/回程，不作为GPU或音频完成。
+
+- v698 Mac构建完成/build0，session92671已退出；kernel 5753abdb5a6d951ebcc16aa83d11acf3bf194b99599ccf98a4c36a4484040a5e。
+  45源审计仅sampler改变，固定GPU allocator/SCM/PON/RPC不变；Mac NOTES已更新真实新产物，旧产物/installer不覆盖它。
+  private完整payload/7 blobs/shim/ADT/阶段watcher源码绑定预检通过，594字节，offline device_opened false。尚未上机v698。
+  本轮先同kernel private两次实际快照/完整健康返回，再凭该证据发boot。当前Sony健康fastboot，无device worker/in-flight。
+
+- v697两轮均已安全收尾：private 370文件/319542205B、boot 370文件/322647371B逐SHA归档research/evidence-20261109-v697-private及-boot，原TEMP/结果保留。
+- XNU arm/caches.c确认flush_dcache第三参数为phys，v697将metadata/destination虚拟指针传phys1，走错误物理转虚拟路径；因此PIL调用是否已进入没有证据。
+  v698仅sampler改两个调用为虚拟模式0，并加CACHE/INIT/MEMORY/COPY/AUTH/READY/SHUTDOWN前后阶段信标；原SCM/PON/RPC/GPU allocator不改。
+  实际XNU cache函数/新caller主机ASan/UBSan：15边界地址/长度用例、旧phys错误拒绝以及映射失败无票/INIT失败unmap通过；非手机通过。
+  ADT kernel-managed RAM=9f800000/1534066688B，ADSP 8b200000/26MiB处于其外；签名固件和物理目标未改。
+  新host阶段watcher30s无完成即REVISE，经v697原日志/阶段边界/真实AdspPolicy回放通过；仍只有既有控制器一次正常RPC，不加boot或重试。
+  Mac v698已安装sampler并审计45源，只改sweet_sample.c；构建session92671进行中，Mac NOTES已更新源码/旧产物差别。
+  当前手机健康fastboot，无device worker/in-flight。先新kernel private实机/健康返回，才发boot；尚无v698实机结果。
+
+- v697 boot结束：imagefaf3bbda2db47e48/tokenfe511771daaddbf5，download1/boot1/retries0；新transient 26MiB MAP_END ok1，真实smpa1 active/sleep、XO/CE1/aggr2、crypto master23/slave0 BW票均成功。
+  最后一条阶段日志为BANDWIDTH master0/0 slave0/0；其后flush_dcache(metadata)及PIL1调用间缺前置标记，不能仅凭缺INIT返回断言SMC已经进入。
+  无INIT返回/MEMORY/COPY/AUTH/READY/SHUTDOWN/MAP_RELEASED；不声称固件启动或运行时unmap通过。原STOP/OBSERVATION_INCOMPLETE保留。
+  按原210s观察预算仅一次正常RPC，37.000s含健康30s，RESET/FINAL_DRAIN完整；logSHAf0f0fa65c35cf76bb525df7f43ed7cd36703649e7ef09b377092b66ba64e7c9e。
+  session91340及全部device worker已结束，独立Sony0DDE/OK，无in-flight；没有额外request/RPC、不重发原配置。下一步核对厂商DMA metadata/缓存API并加明确入/出标记。
+
+- v697 private已实机PASS：imagec41702f7109c3b4e/token496bb09ccfcc1d0f，kernel e32cff0b28a4a01d，594字节，download1/boot1/retries0。
+  两次正确private429读取逻辑340B/hash88046a90、parsed1/local0/remote2/total16/valid1；out1cf030/desc1cf198/TX1cf1c8/private_free41c8/global_free6d78未改。
+  F12初始化/锁3释放通过；没有投代理票或启动DSP。一次正常PON06 RPC返回37.172s含连续30s健康，RESET/FINAL_DRAIN完整。
+  串口SHA1dd9a586da937ed4ea6197cb6039636ea4de885e4968414bdb408124e8cb468e；session44793结束，无in-flight。下一boot必须使用这份同kernel真实private证据。
+  新preflight 74帧MJPEG/无still兜底但曝光较暗；controller后续实拍可见console，当前不作全屏色彩/清晰度通过。
+
+- 用户撤回Sony关机/换电池请求：那几条属于隔壁Samsung S2；Sony继续原已授权无人值守测试，没有关机或操作其他手机。
+- v697最终第三次修订已编译/build0，kernel e32cff0b28a4a01d7900e5c26f89ee928c0e64b28afb32f5d9d503ee6c6525af；当前Mac主源确为v697。
+  45源审计仅sweet_sample.c改变，GPU allocator/SCM transport/PON/RPC保持；26MiB固件改用transient kernel_map，用后unmap。
+  first-build缺VM_MEM定义、second-build缺ARM私有头的失败材料均保留；最终显式已核对IO属性0x7，主机ASan/UBSan失败无票/错误后释放检查通过。
+  00:18离线contract及独立Mac源审计再次通过；尚未发v697，不把主机检查作实机修复证明。此前00:13相机59帧MJPEG已查看，完整屏幕/蓝灯可见。
+  Sony独立PnP BH905ND69G=0FCE:0DDE/OK，无controller/CDC/camera/in-flight。先新kernel private真实返回，再凭本轮证据发boot；不使用v696 private替代门槛。
+
+- v696 private stage3已实机PASS：image9336392aab291b27/token451bd4bcd2db1964，private429/443查找按host0-2修正，429logical340/physical1cf030。
+  descriptor1cf198/TX1cf1c8/private_free41c8/global_free6d78未改；锁3释放，两次解析一致；37.203s含健康30s正常PON06返回，365文件/332066489B归档。
+  v696 boot stage4首次尝试停在AP_SETUP之后的大块映射，无proxy/PIL/copy/auth记录；原STOP/OBSERVATION_INCOMPLETE，按原controller观察预算自动RPC回程37.047s/FINAL_DRAIN完整。
+  失败image12e104396478bfab/tokence0decb990bb1199，logSHAa2334138f12c3a7e；362文件/329421781B逐SHA保存。诊断request脚本语法失败未发出，不计为主动回程来源。
+  PID116284/session54630已退出，独立Sony0DDE/OK，无in-flight，未重发旧配置，未投电源/时钟或实际PIL启动。
+  io_map.c源码确认默认ml_io_map→32MiB永久io_submap/KMA_NOFAIL，26MiB大窗口会等待空间。v697仅改固件窗口为ml_io_map_unmappable/kernel_map及用后ml_io_unmap，不改变永久池/GUI/GPU allocator。
+  失败无电源请求与错误后unmap的实际wrapper主机ASan/UBSan检查通过；v697已进入Mac构建/session86278，45源只改sampler，尚未发v697。
+  v697首编译因VM_WIMG_IO的依赖定义缺失失败，源码/日志保存在first-build；已改用io_map源码同款arm/pmap头，修订构建session88119进行中。
+  无v697手机命令，SourceGPU allocator/IO永久池/PON/RPC未改；目前Sony健康fastboot，无旧device worker/in-flight。
+- v696已开始Mac编译/session27601，45源审计通过；纠正v695兼容性判断：Sony SMP2P get/alloc均remote_pid/flags0，429/443应在AP–ADSP私有分区。
+  v695旧PASS仅自检/返回，不作为正确SMP固件通信准备证明；原结果保留，legacy global429不删除/不回退global heap。
+  v696编译已完成/build0，kernel ffa3444a3a6b7efe1fb51afbf436970ea72ec0fa3a60604927cf163a5164e2b2；45源审计通过。
+  private模式stage3镜像594字节/全payload/五GPU+两ADSP blob/shim/ADT审计通过，冷启动boot模式stage4必须校验同kernel真实private准备返回证据。
+  相机58帧MJPEG无still兜底、完整屏幕/蓝灯可见，Sony独立健康0DDE；当前为发送前记录，尚未发v696。
+  23:32 private stage3实机已PASS：image9336392aab291b27/token451bd4bcd2db1964，正确private429 logical340，parsed1/local0/remote2/total16/valid1。
+  out1cf030/desc1cf198/tx1cf1c8，private_free41c8，global_free6d78未改；锁3释放。两次private读取匹配，未发PIL启动/投代理票。
+  一次正常PON06 RPC/RESET/FINAL_DRAIN，37.203s含健康30s；PID113360/session50257退出，无in-flight；365文件/332066489B逐SHA归档evidence-20261108-v696-private。
+  boot stage4已用此真实同kernel记录审计整包和PIL wrapper ABI/ID/范围；接下来首次PIL启动/Ready/关闭测试，当前未有启动结果。
+  新private429逻辑340B/填充344B/padding_data4，descriptor478和TX479同一host0-2分区；私有查找、重复条目/忙队列/归属检查通过。
+  先发private准备stage3，真实完成后才发PIL启动stage4；当前尚无v696手机命令，手机最近健康0DDE，无device worker/in-flight。
+  PIL启动代码已接代理smpa1 level384、crypto clocks、DT映射master55→RPM23/slave512→RPM0，BW用sum_ab393600000B/s，不把IB3936000000写入BW。
+  保留区8b200000/26MiB：先映射，再代理/MDT初始化/内存配置/复制与校验/认证复位/私有443 Ready；每次启动测试结束用PIL6关闭DSP。
+  未读取LPASS未供电MMIO，不写RBBM/PSHOLD/ship/PON86；PON06/RPC/GPU allocator/GLES保持。阶段失败仍正常返回，不作音频输出通过。
+- 22:39 v695 stage2已PASS：imageb489e18e3bf7f81b/token5eab47a82540c207，kernel e792c352ec51c206，download1/boot1/retries0。
+  实际SFPB锁3获取/释放，AP-out429344B/descriptor47832B/TX FIFO47916KiB创建并读回；远端443/480和Ready不伪造。
+  Global free6d78→6ed0/总heapc1000，private free20→4060；master-kernel local0/remote2/total16/valid1/value0，两次hash03fcfb08一致。
+  一次PON06 RPC/完整RESET/FINAL_DRAIN，37.156s含健康30s；PID106912/session32234及全部worker退出，Sony0DDE/OK，无in-flight。
+  Stage1 SHA92c9da796bb085a2、356文件/314960580B；stage2 SHA1ca5dea030a6a51d、363文件/335224782B逐SHA归档，旧镜像和原TEMP保留。
+  Mac主源/产物v695 e792；未认证或启动DSP、未投电源时钟票。PASS仅前置步骤；GPU文字/纹理/主页及音频/WLAN/蓝牙等未通过。
+  下一步代理票/PIL/保留区装载及真实Ready/APR；cold-next只有主机callback编排，尚无内核适配或设备启动。
+  厂商property为qcom,mem-protect-id，Sony节点缺失，不猜HYP VMID；AP队列如保留则复用合法结构，不能清非空游标。
+- v695前置代码已完成并编译/build0，kernel e792c352ec51c206f810d8d1ea6ee433fb1ed13bfb9527105ac1071a1c12ec38，Mac主源为v695，44源审计通过。
+  DSP signed段重建26MiB/压缩5761449B，raw FNV5917c1c2c0cb472b/MDT FNV97d7a2020d3de26e，source SHA保持；独立ADPZ容器不安装GLES/HFS/UFS。
+  两模式：stage1仅VM解包校验及SCM6/1查询PIL1/2/5接口；stage2需真实stage1正常返回证据，才用SFPB锁3创建AP-out429/GLINK478/479，远端443/480不伪造。
+  25项AP幂等/部分发布、66项真实固件/坏流以及实际RW门槛主机测试通过；未知半提交或活跃peer拒绝，不盲清零/回退游标。
+  GPU.c只新增只读PIL可用性wrapper，SCM调用体字节未变，GPU allocator仍aa2c3679；PON/RPC/显示/触控/GLES/gl5未改。
+  镜像594字节/全payload/五GPU blob+两ADSP blob/shim/ADT审计通过；但DroidCam22:12拒绝连接，尚未发送v695/未开COM/无in-flight。
+  22:27用户恢复DroidCam后，实际64帧MJPEG无still兜底、完整屏幕/蓝灯可见；独立Sony健康0DDE，无旧worker/in-flight。接下来单发stage1验证。
+  之前22:12拒绝连接时未发送任何新内核；不用旧照片或主机模拟充当实机验证。
+  22:32 stage1实机已PASS：image83dc76d39b7d60e8/token44c7ad8f59522494，26845184B，download1/boot1/retries0。
+  手机VM解包5761449→27262976字节、FNV5917c1c2c0cb472b/MDT97d7a2020d3de26e匹配，PIL1/2/5接口可用查询均0/1；未写SMEM/电源、未认证或启动DSP。
+  一次正常PON06 RPC/RESET/FINAL_DRAIN，37.422s含连续30s健康fastboot；PID121304/session3715均退出，无旧worker/in-flight。stage2必须校验此真实完成证据。
+- v694实机已结束：image080b92a070383a8d/token5e1e4ea494d992cb，kernel e4b5bed6c4b258b4，download1/boot1/retries0，COM17/F12正常。
+  两次v11 metadata_valid1/hash ed657da5/changed0；AP–ADSP头54525024/host0-2/192KiB，free_unc20/free_cached30000，分区无已分配条目。
+  Global SMSM85/LPASS SSR423/ADSP429-443/MODEM428-435/WCN431-451全未分配；每次只读32B AP所属私有头，未读未知host数据/未写供电时钟或PAS。
+  原PASS仅代表本探针读取/传输/返回，state-result.json注明音频输出、ADSP/WLAN在线和GPU完整UI均未验证；缺少可接管的retained AP–ADSP通信状态。
+  一次正常RPC/完整RESET/FINAL_DRAIN，37.609s含连续30s健康fastboot；PID112092/session84203及全部worker已退出，独立Sony0DDE/OK，无in-flight。
+  373文件/291088666B逐SHA归档research/evidence-20261108-v694-cpu，原TEMP保留；相机119帧无still兜底，但左侧裁切，未作全屏画质通过。
+  Mac当前主源/产物v694 e4b5；gl5/GLES/allocator/PON/RPC/显示/触控保持原字节。下一步ADSP/PAS/GLINK冷初始化并取真实APR应答，不能直接接sagit retained音频前端。
+  Sony冷契约：pil-tz-generic/PAS1/adsp；vdd_cx为smpa1的level供应器16–384（与GCC vdd_dig共享），xo代理clk。384不可当微伏，撤票不能破坏CPU需求。
+  输入slave-kernel bits0fatal/1ready/2proxy-unvote/3stop-ack，输出master-kernel bit0force-stop；详见lilac-smemstate-v694/cold-init-*.json。
+- 20:46 v694编译完成/build0/session78252已退出，kernel e4b5bed6c4b258b4；41源审计/5585原检查+980新状态检查/实际IO gate主机模拟通过。
+  578字节参数sweetsmemro2/完整payload/五blob/shim/2x ADT审计通过；真实v693已读元数据及正常返回作为admission，保留其STOP，未用模拟代替实机。
+  新host policy对第二次非法layout自动REVISE/正常返回，旧token不算live，真实旧日志回放通过；源码PON/PSCI/RPC/GPU allocator未变。
+  DroidCam69帧MJPEG无still兜底，但最新取景裁掉屏幕左侧，本轮不作为全屏画质验收；目前仅为发送前记录，尚未boot。
+- v694已进入Mac编译/session78252：按v693真实12项布局核对v11全局/TOC、全区覆盖与不重叠，然后读AP–ADSP头和固定SMSM/SMP2P项。
+  单条global data最多512B，验证allocated/aux base/free pointer/范围后才读；AP私有头仅host0/2，未知host数据不读，映射失败不重试。
+  5585项原解析+980项新状态/边界ASan/UBSan检查及实际I/O gate主机模拟检查通过；不能代替实机或外设正常结论。
+  41源审计只改sampler/SMEM解析头并加SweetSMEMState.h，GPU allocator/GLES/PON/RPC/显示/触控未改；编译现已完成，具体产物见前条。
+  发送前Sony健康fastboot，无device controller/CDC/camera/in-flight；Mac当前主源v694，不用旧installer覆盖。
+- v693实机已结束：image2f11c806de5e72e9/token9b96d14e1692176d，kernel e9502885e0a3828b，download1/boot1/retries0，COM17/F12正常。
+  两次SBL000b0000/initialized1/TOC434f5424/version1/count12快照一致，hash139b65b1/changed0，仅读4304B共享元数据/private_reads0。
+  实际ffff/ffff全局heap=offset0/sizec1000，TOC=1ff000/1000；free6d78+availableba288=c1000，12项不重叠并完整覆盖2MiB。
+  AP–ADSP=861cf000–861ff000（192KiB），AP–DSPS/SMEM host3、SPSS8、MODEM1亦有已界定AP分区；其它host私有分区仍禁止盲读。
+  原metadata_valid0/STOP/OBSERVATION_INCOMPLETE保留：旧门槛把全局heap和TOC当private拒绝，另存metadata-result.json解释真实v11类型，不改写原PASS/日志。
+  唯一controller按观察预算正常RPC，RESET/FINAL_DRAIN完整，37.437s含连续30s健康fastboot；PID104996/session82338及全部worker已退出。
+  最后独立PnP BH905ND69G=0DDE/OK，无in-flight；364文件/305448496B逐SHA归档research/evidence-20261108-v693-cpu，原TEMP保留。
+  Mac当前主源/产物为v693最终e950；gl5/GLES/GPU allocator冻结/PON/RPC未改；GPU文字/纹理/主页、音频、无线运行均未通过。
+  下一轮须完善v11类型后读取AP–ADSP头和固定SMSM/SMP2P项，不能仅为了让旧布尔门槛通过重复同一观测；固件清单在lilac-smem-20261108/adsp-firmware.json。
+- 20:10 v693修订编译完成/build0/session6205已退出；kernel e9502885e0a3828b（首版75c4782c仅保留备查，未发送）。
+  40源前后审计通过；共享头/TOC的5585项ASan/UBSan检查通过，vendor偏移16按reserved0记录，不猜缓存步长。
+  CPU诊断参数578字节/完整payload/五blob/shim/2x ADT审计通过，离线入口device_opened=false；相机72帧MJPEG无still兜底、完整屏幕/蓝灯可见。
+  这条仅为发送前状态，尚未boot；下一轮CPU两次SMEM元数据/一次正常PON06返回，不读私有数据，不重刷gl5，不替代GPU文字/纹理/主页验收。
+- 19:58 Mac主源已为v693：只在sweet_sample.c现有bootdiag线程加sweetsmemro=1/norpm1的两次共享元数据快照，以及新SweetSMEMObserve.h。
+  仅读208B头和4KiB末尾TOC，不读私有分区数据、不写SMEM/门铃/锁/电源；5585项元数据边界ASan/UBSan检查通过。
+  40源审计确认GPU/allocator/触控/显示/PON/RPC字节不变；首版build session69504已成功并退出，kernel75c4782cd6457cae留存在first-layout。
+  核对Sony厂商表发现偏移16是reserved[0]，已修日志标签；5585项检查再次通过，修订编译session6205已完成，具体最终产物见前条。
+  手机仍健康fastboot，无controller/CDC/camera/in-flight；不要用旧installer覆盖Mac当前主源，GPU完整UI目标仍未完成。
+- 19:46 v692 GPU组合实机结束：image8549c945fc15109a/token088af43eb6d6472c，download1/boot1/retries0。
+  RAM inflate0/readonly mount0/旧GLES FNV精确匹配；真实四参数provider自然nil→Split1125，相机确认Radar红条消失、绿色电池恢复。
+  CP LIVE/8笔EOP result0/F12初始化通过；全屏5MiB BO仍12次NoMemory，时间/日期缺失、黑背景，GPU完整UI未通过。
+  强制resource-watch原REVISE/GPU_FULL_FRAME_TEXTURE_ALLOCATION_FAILURE保留；一次正常RPC39.75s含连续30s健康fastboot，RESET/FINAL_DRAIN完整。
+  PID61048/session42503及全部worker已结束，独立PnP BH905ND69G=0DDE/OK，无in-flight；gl5/allocator/kernel/GLES/helper字节不变。
+  377文件/220486702B逐SHA归档research/evidence-20261108-v692-gpu，原TEMP保留；component-result.json明确区分状态栏通过与GPU未通过。
+  离线解析Sony原DTB确认SMEM为86000000/2MiB，vendor实际为named reg而非upstream memory-region；仅静态契约，未读取SMEM或操作外设。
+  下一入口research/lilac-smem-20261108/sony-contract.json；不盲读其他host私有分区、不把WLAN SMMU IOVA当物理DDR、不声称ADSP/WiFi READY。
+- 19:43重新只读确认BH905ND69G健康0DDE，无旧controller/CDC/camera/in-flight；DroidCam完整屏幕/蓝灯可见，71帧MJPEG无still兜底。
+  新v692仅将已验v681 GLES与v691状态栏helper组合；32MiB RAM副本加m/g硬链接，原两库SHA/旧RAM不变，Mac只读挂载核对通过。
+  RAM-Z3820409B/6d375289234c0171，kernel仍aaa97b28b04520e4/39文件当前Mac源码精确匹配；593字节完整payload/五blob/shim/2x ADT审计通过。
+  新入口GPU-only、resource-watch强制开启，资源错误保留，允许最多60s观察provider后正常RPC；PON06/健康30s/单发/完整FINAL_DRAIN门槛保留。
+  这是19:43发送前的离线记录，之后实机结果见前条；不修改被冻结分配器，不重刷gl5，不以状态栏组合替代GPU文字/纹理/主页验收。
+- 用户已回家并确认恢复fastboot；15:44实际PnP为0FCE:0DDE/BH905ND69G、product SO-02K，无旧worker/CDC/in-flight。
+  这次外部恢复开启新的实机复跑；若再遇阻塞，从本次重算审计，不延用15:38的三轮记录。
+- v686当前主机来源指纹与kernel588e11d8203897c5匹配，Mac39文件审计通过；真实v685新sender基线仍通过。
+  DroidCam已按override→AF→2s→MJPEG/每5帧/rotate90预检，112帧无still fallback，手机完整屏幕/蓝灯可见。
+- v686 protocol单发实际PASS：image1afc4fa6c910a7f5/token73ef550d94c00387，download1/boot1/retries0，COM17当前LIVE/F12。
+  一次正常RPC、完整ACK/DRAIN/RESET/FINAL_DRAIN及连续30s健康fastboot，38.594s；串口SHA29f5f5cfa9667ec6。
+  session73908已结束，无旧worker/CDC；Sony独立PnP/bootloader P114健康核对通过。
+- 全部358文件/302979949B逐SHA归档research/evidence-20261108-v686-protocol，package.completed实际通过，原TEMP保留。
+- 同kernel RAM CPU --console已实机PASS：image340e5d13616c05c5/token12a8166445931951，download1/boot1/retries0。
+  packed3807914→raw33554432 inflate0，/dev/md1只读HFS mount0，library14620816/FNV a624d10867e8e9a5/ro1精确匹配，F12正常。
+  一次完整ACK/DRAIN/RESET/FINAL_DRAIN回程39.828s含健康30s，session24760结束，无in-flight。
+- 全部364文件/316837030B逐SHA归档research/evidence-20261108-v686-cpu，package.completed(require_ram=True)通过。
+  v676实际3项clock ACK证据再次通过。接下来同kernel/同压缩RAM装载GPU新GLES，启用resource-watch自动识错/正常RPC。
+  只用BH905ND69G/PON0x06/COM>=10；不重发、不刷新bootloader、不改UFS镜像；GPU必须有运行标记/真实CP EOP/画面才能计通过。
+- v686新GLES GPU已实机加载：bab844f54dc82f67/token4b8050a66ce50066，库运行v681标记、当前RPM clocks0、CP LIVE/EOP/F12通过。
+  仍有真实BO NoMemory与copy0x505；画面蓝背景/电池/相机/导航条，但时间日期缺失，未计可用GPU主页。
+  resource-watch实际自动REVISE，一次正常RPC38.968s含30s健康，RESET/FINAL_DRAIN完整；1034结束，Sony健康fastboot，无in-flight。
+  原记录378文件/213137107B逐SHA归档research/evidence-20261108-v686-gpu，原REVISE保留，不改写成PASS。
+- 新对照v687仅SweetFramebuffer.cpp显示几何：sf2x=1时750x1624/2x、DPI305，保持375x812 UI点与720x1280物理输出，xf8整幅铺满不变。
+  ADT仅4个uint32变化：chosen display-scale/product artwork-scale-factor→2，disp0 canvas750x1624，sRGB及所有其他数据字节不变。
+  kernel aaa97b28b04520e4、Mac39文件审计/build0、1330141项现有缩放/边界ASan/UBSan检查通过，CPU603字节/GPU607字节（去-v，保留keepsyms/-noprogress）。
+  GPU allocator/RPC/触控/clock源码不变；只是减掉3x过度渲染，效果待实际surface尺寸/文字/纹理/UI验收，不宣称资源错误已修。
+- v687 protocol真实PASS：1cc4eb8347bb0032/token1b1bf09155e640bc，实际render2x/750x1624/375x812/DPI305日志与backboardd750x1624面、F12通过。
+  一次download/boot/retries0与正常RPC38.015s（含健康30s），完整RESET/FINAL_DRAIN；65924结束，无in-flight。
+  363文件/301448270B逐SHA归档research/evidence-20261108-v687-protocol，真实package.completed通过。
+- 同kernel/2x ADT RAM CPU已PASS：26748c596a87203f/tokenc3ab48540b03187c，inflate0/mount0/库FNV a624d10867e8e9a5/F12通过。
+  一次完整RPC37.141s含30s健康；62786结束，384文件/161195387B逐SHA归档research/evidence-20261108-v687-cpu，原PASS保留。
+- CPU实际画面出现顶部rdar:45025538红条，日期/时间红字、背景黑；这是UIKit状态栏布局调试警告，2x UI兼容尚未通过。
+  仅CPU像素尺寸/协议/RAM门槛通过，不把GPU或UI当完成；需核对UIKit真实bounds/scale，不能依据kernel375x812日志推断用户态scale已匹配。
+- v687 GPU已结束：a2579ea379e92cc3/token70845884741651dd，真实750x1624 TexImage2D申请5MiB仍NoMemory。
+  原controller PASS仅表示启动/作业/F12/回程；照片黑背景/rdar红条/白导航，时间日期缺失，UI/GPU资源未通过。
+  一次RPC37.984s/完整尾部/健康30s，94686结束；375文件/216426336B逐SHA归档research/evidence-20261108-v687-gpu，原PASS不改写。
+- 修主机resource-watch漏判：2x显式尺寸与全屏RGBA TexImage之后>=3次同级BO失败，即使没有copy0x505/506也REVISE。
+  8项新回放（含真实v687启动PASS重判资源失败）+原15项通过，源码/内核不变，不将init门槛作为UI验收。
+- v688只读geometry探针已build0，69856B/c55da831...，仅SpringBoard延后读取UIScreen bounds/scale/native与MG显示键，不修改任何值。
+  独立RAM副本仅加探针，旧GLES bytes/FNV不变；新blob3818169/e630b0e6...，完整payload/五blob/shim/ADT预检通过，597字节。
+  复用v687 kernel/2x ADT，下一CPU只读测量实际UIKit尺寸；不改allocator/RPC/gl5，不以kernel375x812日志推断UI真实布局。
+- v688只读探针实际PASS：eb818758/token855f0130，UIScreen bounds375x812/scale2/native750x1624/nativeScale2，MG width750/height1624/scale2。
+  这否定基础scale数值不一致的猜测；Radar仍属于UIKit状态栏provider不支持该配置，下一步核对provider选择。
+  一次正常RPC37.453s/完整尾部/健康30s，383文件/162877362B归档research/evidence-20261108-v688-cpu，50668结束，无in-flight。
+- 新v689仅SpringBoard helper：原provider为Unsupported/NULL且实际375x812@2/native750x1624时，返回已有_UIStatusBarVisualProvider_Split58；其余原样。
+  Runtime ABI需Class返回/3参数/id屏幕，缺类/接口即拒绝；不改UIScreen/MG数据、kernel/allocator/RPC。CGRect调用兼容arm64/x86 ABI。
+  实际ObjC dispatch/不同屏幕/原有配置ASan/UBSan测试通过，build0、完整payload/旧GLES FNV不变预检通过；GEO_FIX=1显式开启，607字节。
+  下一CPU验provider日志与相机红条是否消失，不把隐藏调试横幅当GPU分配问题解决。
+- v689实际CPU未启用hook：SWEET GEOCOMPAT REFUSE missing provider or ABI。原STOP/OBSERVATION_INCOMPLETE保留，Radar未修。
+  一次正常RPC37.359s/完整尾部/健康30s，385文件/162934419B归档research/evidence-20261108-v689-cpu，55186结束无in-flight。
+  之后写入的request-return发生在原worker结束后，未发送/未促成本轮RPC；不将它当主动诊断回程来源。
+- 下一v690仅只读枚举真实UIStatusBarVisualProvider类名与screen相关classmethod签名，复用kernel/几何、不安装hook。
+  helper70416B/582c9b3c...，RAM新blob3818788/2974ac0c...，完整payload/五blob/shim/ADT预检597字节通过，旧GLES不变。
+- v690只读实际得到iOS/Phone/Split选择器visualProviderSubclassForScreen:visualProviderInfo:，args4/types#32@0:8@16@24，以及Split1125类。
+  一次正常RPC37.515s/完整尾部/健康30s，385文件/158888841B归档research/evidence-20261108-v690-cpu，72459结束无in-flight。
+- v691改按真实四参数ABI转发opaque visualProviderInfo，严格375x812@2/native750x1624且原Fallback/Unsupported/NULL时返回已有Split1125。
+  原有/其他屏幕原样，不改UIScreen/MG/kernel/allocator/RPC；实际ObjC4参数dispatch/opaque info/其他屏幕ASan/UBSan通过。
+  helper70944B/e65bdc7b...，新RAM3819937/631ed208...，CPU607字节/完整镜像预检通过，下一CPU验真实自然provider调用与红栏画面。
+- v691 CPU真实PASS：2865b14e/token69ffcfbb，四参数自然调用从nil匹配到Split1125；UIScreen/MG仍375x812/scale2/native750x1624。
+  相机确认Radar红栏消失、正常绿色电池图标恢复，日期/时间红字与黑背景仍保留，不声称整体校色完成。
+  一次RPC36.984s含健康30s，完整RESET/FINAL_DRAIN；380文件/159974649B逐SHA归档research/evidence-20261108-v691-cpu，5534结束无in-flight。
+  最后实际PnP确认BH905ND69G健康0DDE；gl5/旧GLES/allocator不变。报告RADAR-45025538-2026-11-08.md。
+  该结论只覆盖CPU状态栏兼容；GPU文字/纹理/主页/资源分配与稳定性目标仍未完成，不将原init PASS作为UI通过。
+  跟随唯一controller/CDC/camera worker，发送后禁止第二reader/第二boot。
+  gl5未重刷，GPU allocator冻结/v679不部署，所有旧基线及证据保留。
+
+## 历史状态（2026-11-08 15:38：三轮E1F4阻塞审计，v686离线就绪；GPU未发）
+
+- 15:38:08最新实际PnP仍为0FCE:E1F4/BH905ND69G，用户在外；没有当前XNU/CDC/fastboot通道。上午所有worker已结束，无in-flight。
+  本次接续仅只读PnP/已有日志、Mac编译与离线打包，没有手机命令或新boot；需下次物理恢复蓝灯fastboot。
+- 上午三轮真实进展保留：新sender CPU完整PON06返回38.875s；kernel58 CPU协议完整返回38.25s；
+  压缩RAM inflate0/mount0/库14620816B/FNV a624d10867e8e9a5与健康返回37.344s，但缺最终RESET，原PASS保留、GPU门槛仍拒绝。
+- 已定位源码竞态：最终RESET printf后立即PON/PSCI，USB异步线程没有发送完成屏障；RAM轮CDC在实际RPC发送后2.450949s断开。
+  v686显式sweetloopdrain=1：只由既有USB线程记录完整bulk IN完成游标，关机等待预算250ms，失联/失败/到时继续既有重启。
+  这项补丁尚未实机验证，不能宣称RAM尾部根因或GPU画面已解决。
+- Mac当前主源为v686，仅vermeer_usb_debug.c/machine_routines.c/新增vermeer_final_drain.h；39文件审计、完整build0。
+  kernel588e11d8203897c5；CPU预检imagec9d5df192a99eff3/21041152B/599字节，完整payload/五blob/shim/ADT通过。
+  GPU RAM参数603字节，省略缺省同样关闭定时输入的sweetswipe=0；mkpayload继续拒绝超过607字节。
+- 新v686计划要求当前token完整ACK/DRAIN/RESET/FINAL_DRAIN；健康fastboot缺尾部即STOP_RETURN_EVIDENCE_MISSING，真实ACK/返回字段保留，不发下一轮。
+  最终验证53项主机检查与14项C ASan/UBSan通过；validation-final.json与host-state-final.json已保存，v686没有上机。
+  新入口research/lilac-return-v686/run_live.py默认离线；物理恢复后先新核CPU RPC，再RAM CPU，再GPU；不运行旧installer覆盖Mac主源。
+- 发送前健康30s现已在该入口硬执行：精确Sony PnP单一0DDE/OK→既有-s端点只读查询→连续30s，最多90s；任何失联/E1F4/健康失败立即停止，不重新计时。
+  新增ready_gate.py仅主机入口变化，kernel/GLES不变；14项回放+6项入口回归通过，真实E1F4拒绝路径patch0/boot0/RPC0/端点查询0/串口打开0。
+  新证据validation-ready-gate.json；15:22旧validation-final.json保留为当时来源指纹，不用其旧run_live SHA覆盖新入口。
+- GPU旧日志逐SHA复查：v680 GPU169次BO失败/46条copy0x506，资源轮39/2；同时EOP实际成功，12MiB请求前有768页连续内存搜索失败。
+  v681错误隔离尚未实机；不能把清旧GL错误当BO问题消失/可用GPU主页。统计gpu-resource-evidence.json，分配器冻结继续保持。
+- 最后3份诊断归档已逐SHA核对：patch-refresh70文件/18606B，return-ddr14/2108829B，return-pm8/5979B。
+  固件bootloader自动刷新已退役，不恢复/绕过；PON/PSCI sweet_early.c字节不变，gl5未重刷，allocator aa2c36792a2298b0冻结/v679不部署。
+  报告FASTBOOT-RETURN-2026-11-08.md；完整GPU主页/文字/纹理/颜色/触控/稳定性目标未达，等待设备物理恢复后继续。
+- 按实际thread turn核对，本次11:32用户恢复后原轮、14:04用户接续轮及15:24自动接续轮连续遇到同一E1F4控制通道阻塞。
+  前两轮及本轮均有实际源码/构建/验证进展；当前可离线收尾均已保存，没有活worker可等待，已完成三轮blocked审计。
+  blocked-audit-20261108.json保留turn ID、实际状态与未完成验收；不把旧06:40审计用于本次计数，不再主动发送/刷新。
+
+## 历史状态（2026-11-08 12:04：固件bootloader刷新进入E1F4，停止实机发送；GPU未发）
+
+- 用户离家后RAM CPU证据补全轮在patch阶段未命中，boot0/RPC0；原运行TEMP/lilac-v685-ram-console-20261108-120018。
+  一次此前验证过的fastboot -s BH905ND69G reboot bootloader刷新后，12:04:49 PnP确认USB 0FCE:E1F4/BH905ND69G。
+  刷新记录healthy_continuous_30s=false/60.687s，补证内核没有发送，所有worker结束，无in-flight。
+- 自动bootloader刷新已在任何设备API前拒绝，方法退役；不做第二次刷新、不操作E1F4/COM3、不尝试ship mode/PSHOLD/0x86。
+  当前无执行中的XNU/shim/fastboot/CDC控制通道，需要下次物理恢复后继续；不能承诺0x06从固件充电状态自动救回。
+- 上午已取得3轮实机进展：已知CPU新sender完整0x06回程38.875s；新kernel CPU完整0x06回程38.25s；
+  压缩RAM展开/mount0/库FNV匹配与一次RPC健康返回37.344s，但该RAM串口缺末尾RESET，GPU门槛保持拒绝。
+- 只读DDR日志/PM页未补出有效末尾证据，记录保留。GPU新GLES尚未发，gl5未重刷，allocator冻结/v679不部署。
+  后续先解决末尾关机证据与已知固件恢复缺口，再进GPU；本次复跑阻塞从本轮计数，完整目标未完成。
+
+## 历史状态（2026-11-08 11:55：RAM挂载与返回通过，但缺末尾RESET日志，现状态已变化）
+
+- RAM CPU原结果PASS/37.344s含30s健康返回，download1/boot1/RPC1，展开/只读HFS/库FNV均实机匹配；
+  实际串口末尾止于root HFS unmount，缺LOOP RESET pon=0x06。因此GPU package.completed拒绝该CPU证据，未发GPU。
+- 已结束PID52152/session58656，无in-flight。完整SHA归档research/evidence-20261108-v685-cpu（322文件/96088584B），原记录不改写。
+- 当前健康fastboot下仅做已知XNU符号DDR log_ring/panic页与reserved PM页只读核对，boot0/reset0；
+  log_ring无当前token有效文本，PM全零，不能据此补证或推断无异常。证据在原TEMP/return-ddr与return-pm。
+- 下一对照只改CPU RAM console=0以补关机末尾观测，保持kernel58/sender/PON0x06不变；仍一次boot/一次RPC，健康返回后才继续。
+  本轮禁止跳过缺失门槛，GPU新库尚未加载；用户离家继续无人值守，gl5不重刷、allocator冻结/v679不部署。
+
+## 历史状态（2026-11-08 11:45：压缩RAM CPU展开/挂载/库FNV实机通过，现已结束）
+
+- 用户出门，明确继续自动化/无人值守；持续已授权测试，每轮只发一次，实际PON0x06返回与健康30s后才推进。
+- 11:44:29单发RAM CPU：PID52152/session58656，TEMP/lilac-v685-ram-cpu-20261108-114429，actualimageb6952894111e4746/token15201f42d2cf931b，kernel58fb9d7c20057d50。
+  sender实际download1/boot1/ACK/retries0、24850432B；当前LIVE pon=0x06。
+- 实机GLRAM inflate result0/packed3807914/raw33554432、/dev/md1只读HFS mount0、library read0/14620816/FNV a624d10867e8e9a5，精确匹配新库。
+  这是RAM投递/挂载证据，GPU仍未启动；需要F12和一次正常RPC/健康fastboot后才允许GPU新库单发。
+- 当前in-flight，禁止第二boot/另开COM/camera；gl5不重刷、allocator冻结/v679不部署。
+
+## 历史状态（2026-11-08 11:43：kernel58 CPU协议/正常PON06返回通过，现开始下一轮）
+
+- kernel58fb9d7c20057d50无blob CPU console实机PASS：一次download/boot/retries0、当前LIVE/F12、一次ACK/DRAIN/完整LOOP RESET pon=0x06，
+  38.25s含连续30s健康fastboot。PID107252/session76066全部结束，无in-flight/CDC/camera worker，Sony独立确认为0FCE:0DDE。
+- actualimagee656261f627e7a6f/token62ec2ca86397b0a9；串口a1e23bd319be02e4。
+  完整SHA归档research/evidence-20261108-v685-protocol（346文件/287750445B），原TEMP保留；本靴console叠字覆盖CPU锁屏是诊断配置画面，不当GPU校色通过。
+- 压缩RAM CPU离线候选已审计：24,850,432B，总参数582字节；GL-RAM-Z d66b29887ec282fc/3807914B，完整payload/五blob/shim/ADT/sender源码绑定通过。
+  下一轮恢复noconsole=1，验展开/只读挂载/库FNV a624d10867e8e9a5及正常RPC；真实CPU协议门槛已满足。
+- GPU新库尚未启动，PON只用0x06、gl5不重刷，allocator冻结/v679不部署。
+
+## 历史状态（2026-11-08 11:41：新kernel CPU console已单发，现已结束）
+
+- 11:40:28单发kernel58fb9d7c20057d50无blob CPU console，真实transport基线通过后才进入本轮。
+  PID107252/session76066，TEMP/lilac-v685-cpu-protocol-20261108-114028，actualimagee656261f627e7a6f/token62ec2ca86397b0a9。
+- 实际sender download1/boot1/ACK成功/retries0；当前nonce LIVE pon=0x06、MMIO33554432与GLRAM absent已见。
+  仍需F12/正常RPC/健康30s才计该kernel协议通过；in-flight，禁止第二boot/另开COM reader。
+- RAM/GPU未发，跟随原worker；PON只用0x06，gl5不重刷，allocator冻结/v679不部署。
+
+## 历史状态（2026-11-08 11:39：新sender已实机正常PON06返回，现开始下一轮）
+
+- v682 CPU新sender基线实机PASS：download1/boot1/retries0，当前token LIVE/F12、ACK/DRAIN/完整LOOP RESET pon=0x06，
+  一次RPC返回38.875s（含连续30s健康fastboot）。不把boot ACK单独当Kernel LIVE；两种证据本轮均已取到。
+- PID103672/session25024已结束，无controller/CDC/camera worker/in-flight；BH905ND69G独立PnP再次确认为0FCE:0DDE。
+  actualimagecadfe7f7f59732ab/kernel a84bf4013640c736/token3e843493ef8ae18c，串口0d52836c24793338。
+- 完整SHA归档research/evidence-20261108-v685-transport（325文件/100106181B），原TEMP保留，transport_evidence.py通过。
+  相机为CPU蓝底/红时钟锁屏，只证明基线路径，本轮GPU未启用；新GLES文字/颜色/FPS仍待验。
+- 下一步使用该真实transport证据单发v684 kernel58fb9d7c20057d50 CPU console，正常回程后才验压缩RAM/GPU。
+  PON只用0x06、gl5不重刷、allocator aa2c36792a2298b0冻结/v679不部署。
+
+## 历史状态（2026-11-08 11:37：已单发v682 CPU新sender基线，现已结束）
+
+- 11:36:26开始run_transport_baseline.py，PID103672/session25024，TEMP/lilac-v685-transport-baseline-20261108-113626，唯一CDC/相机worker。
+  actualimagecadfe7f7f59732ab/token3e843493ef8ae18c，kernel a84bf4013640c736/配置watchdog300。
+- 新sender实际download1/boot1，完整写出21041152B、payload ACK与boot ACK均成功，retries0，boot-wire.json/jsonl已保存。
+  UART已到本轮userland；仍需当前token LIVE/F12/一次正常PON06 RPC/健康30s后才能计新链路验收通过。
+- 本轮in-flight，禁止第二boot/额外COM reader；只跟随当前worker。CPU新kernel/RAM/GPU未发，gl5不重刷/allocator冻结。
+
+## 历史状态（2026-11-08 11:35：用户物理恢复fastboot，重新开始受控实机验收）
+
+- 用户明确确认绿灯为充电标志界面，这种状态需音量上+插线物理进入蓝灯fastboot；本次已恢复并授权继续，强调尽量PON0x06自动返回。
+  本轮新复跑从当前外部恢复状态开始，若同一阻塞再次出现按新一轮审计计数，不延用凌晨三轮。
+- 11:33实际核对USB 0FCE:0DDE/BH905ND69G/product SO-02K/P114，无旧controller/CDC/camera worker；
+  新sender/controller/entry manifest与已成功v682 CPU kernel a84bf4013640c736 SHA一致，原xperable boot路径仍禁用。
+- DroidCam按override→AF→2s→MJPEG/每5帧/rotate90预检正常，手机完整屏幕可见、蓝灯、黑屏；正在只读确认30s健康fastboot。
+  准备单发run_transport_baseline.py（v682无blob CPU＋新一次发送器），正常RPC/健康回程通过后再验v684 CPU/RAM/GPU。
+- 本段更新时尚无新boot/in-flight；PON只用0x06、WDT保留，gl5不重刷，allocator aa2c36792a2298b0冻结/v679不部署，完整GPU目标未达。
+
+## 历史状态（2026-11-08 06:40：三轮同一E1F4阻塞确认，等待Sony恢复fastboot）
+
+- 06:40:43重新核对实际USB：0FCE:E1F4/BH905ND69G，仍为充电/存储模式；没有1209:0001 CDC，也没有本轮控制器/串口/相机进程，无in-flight。
+- 原用户触发轮与后续两轮连续确认同一控制通道缺失。前两轮有GLES/RAM和boot隐藏重试修复的实际进展；
+  本轮重新核对源码/测试manifest及候选SHA均一致。现有已授权安全路径需要fastboot或当前LIVE，当前两者都没有。
+- 新代码、测试、镜像、报告均已保存；仍缺真实新发送链路、RAM库挂载/FNV、GPU新库/正确文字纹理与稳定性验收，完整目标未达成。
+  本轮按三轮阻塞规则收尾；等待用户方便时用音量上+插USB恢复BH905ND69G fastboot，再继续完整验收。
+- 不把等待意图/旧锁文件当活进程，不假设用户已恢复；没有重复发boot、未验证E1F4 USB恢复、COM3或分区刷写。
+  gl5未重刷，PON源码只用0x06，allocator aa2c36792a2298b0冻结/v679不部署。
+- 恢复后先run_transport_baseline.py验已成功v682 CPU内核＋新单次发送器，再验v684 CPU console、RAM CPU、新GLES GPU；
+  入口/证据见BOOT-ONCE-TRANSPORT-2026-11-08.md，源码manifest和候选SHA本轮重验通过。
+
+## 历史状态（2026-11-08 06:29：xperable内部boot重试已修，Sony仍E1F4，待恢复后验新链路）
+
+- 实际Sony BH905ND69G仍USB 0FCE:E1F4；本轮没有新boot/COM/相机操作，所有本轮进程结束，无in-flight。
+  恢复fastboot状态问题尚待用户回应，不假设已恢复。目标active，GPU新库/画面/FPS仍未实机验收。
+- 精确exe SHA f9fd2196f0bebd4c逆向确认test1的两个strcmd调用和jns跳转：应答负值会在同一工具调用内再次尝试boot。
+  原v684日志IN timeout后OUT 4字节失败与该路径一致；外层boot_dispatches=1是工具次数。未断言两发均成功或E1F4根因已全解。
+- 新lilac-loop/boot_once.py只允许download/boot各一次，精确Sony VID/PID/可读BH序列号，输入SHA/64MiB/SWEETXNU检查；
+  INFO只读、超时/短传输不重发、保存底层尝试/完成/ACK与源码SHA。原xperable exe留作patch；guard显式boot在设备查询前退出14。
+- 17发送回放+4集成/源码绑定通过，既有controller/resource各15与startup20+3通过；全部离线，不宣称新链路实机通过。
+  v685只改主机发送，复用v684 kernel58fb9d7c20057d50，allocator aa2c36792a2298b0冻结/v679不部署，gl5未重刷。
+- 新protocol/console预检image9e59732b408b8739/582字节/发送器SHA绑定，未启动。下一步先run_transport_baseline.py，
+  只用已验证v682/a84bf401 CPU无blob配置验新发送器与一次正常RPC；再通过transport-evidence验v684 CPU console，再RAM CPU，再GPU。
+  旧成功记录缺新wire报告不能替代新发送链路验收；GPU仍需真实RAM挂载/FNV与v676 clock证据。
+- 报告BOOT-ONCE-TRANSPORT-2026-11-08.md，实际exe/源/日志审计、测试、入口在research/lilac-boot-v685。
+  validation-final.json保存最新代码核对；两项入口门槛检查通过，新kernel入口缺真实transport-evidence会在创建运行目录前拒绝。
+
+## 历史状态（2026-11-08 05:58：离线优化与诊断包已归档，Sony处E1F4，等待恢复状态）
+
+- 本轮末尾实际Sony仍USB 0FCE:E1F4/BH905ND69G，控制器、COM、摄像头及Mac编译进程均结束，无in-flight。
+  缺少LIVE/串口/fastboot通道，当前不发实机命令；异步恢复状态问题尚待用户回应，不假设已回fastboot。
+- v681 GLES状态修复/真实Mesa ASan/UBSan、v683 3.8MB压缩RAM/32MiB展开验证、v684只读RAM挂载接口与完整build0均完成；
+  实际RAM挂载和新GLES GPU画面仍未验收。kernel58fb9d7c20057d50，38源审计，allocator aa2c36792a2298b0冻结/v679不部署。
+- 新可选startup-usb-watch只读PnP/精确Sony，LIVE前E1F4一致观察>=6s则停止并记独立故障原因；
+  不发USB/串口/恢复命令、不重试boot。20分类+3真实observe回放通过，资源/控制器原测试各15通过；默认关闭。
+- 已准备未启动的console=0无blob协议诊断预检：image16380499b9532364，582字节；
+  布局对照确认v682成功与v684失败的镜像总长、shim、入口前64词/PA和bootargs位置均相同，具体失败阶段仍未证明。
+- 报告GPU-GLES-RAM-2026-11-08.md；失败原记录完整SHA归档208文件/52636281B，gl5未重刷。
+  恢复并核对健康BH905ND69G fastboot后，先CPU console诊断正常RPC，再RAM CPU精确库FNV，再GPU新库；完整目标active。
+
+## 历史状态（2026-11-08 05:46：v684协议轮已结束，Sony处E1F4，实机发送停止）
+
+- 唯一v684无blobCPU轮boot1/RPC0，boot应答超时后未见COM/LIVE，原结果STOP_NO_LIVE_SESSION；
+  05:42:59与后续PnP确认USB VID_0FCE&PID_E1F4/BH905ND69G（充电/存储），不是fastboot。
+  PID95356/session73577及所有串口/相机worker已结束，无in-flight；不重发、不打开E1F4或COM3、不做未验证USB恢复。
+- 原运行TEMP/lilac-v684-protocol-20261108-054024；actualimage40a408d95302806a/token79bfdc93c3c7181c，
+  kernel58fb9d7c20057d50、shim e1369bff6498d6f0；已完整SHA归档research/evidence-20261108-v684-protocol-failed。
+  早期MJPEG与最终相机均黑屏，Pnp独立记录post-run-pnp.json；不能据黑屏判定XNU已启动或RAM挂载失败。
+- CPU协议门槛尚未通过，所以压缩RAM CPU/GPU新库均未发，不能宣称新库已实机修复字体/纹理。
+  v683/v684编译/ASan/UBSan/38源审计及压缩镜像精确校验已通过；v681 GLES仍仅离线验证。
+- 用户已确认满电；已异步告知E1F4需要方便时用音量上+插USB回fastboot并确认状态。
+  无可用LIVE/串口通道，不能通过既有RPC返回；继续离线分析启动应答/只读USB观测和证据，不假设已人工恢复。
+  gl5未重刷、PON代码只用0x06、GPU allocator aa2c36792a2298b0冻结/v679不部署，完整目标active。
+
+## 历史状态（2026-11-08 05:41：v684无blob CPU协议轮已发，boot应答超时，现已结束）
+
+- v684完整build0/kernel 58fb9d7c20057d504684c5b0c7f0706925678c05a68f0214f3f2a959cffcf2f4；
+  38文件冻结审计、582字节参数/完整payload/shim/五blob/sRGB ADT离线与实际候选审计通过。
+- 05:40:28开始唯一一发，05:40:35 boot响应libusb timeout/pipe error，控制器记录BOOT_RETURN_UNCERTAIN后观察同一靴。
+  这不是boot0或已确认失败，禁止重发/刷新bootloader/第二reader。PID95356/session73577，
+  TEMP/lilac-v684-protocol-20261108-054024；actualimage40a408d95302806a/token79bfdc93c3c7181c/watchdog300。
+- 目前未见LIVE，唯一CDC worker等待枚举，early-camera按override/AF/MJPEG协议取证；等原轮结果。
+  CPU RAM/GPU新库均未发。PON只用0x06、gl5未重刷、GPU allocator aa2c36792a2298b0不变/v679不部署，目标active。
+
+## 历史状态（2026-11-08 05:35：v684只读RAM挂载接口编译中，Sony健康fastboot）
+
+- v683完整build0/kernel 5d04cd1d4499d7824e0c793cb2bef3407777a88c8ba44c68ce7421a1ed0fa0c9，
+  35文件冻结审计通过；未上机。GL-RAM-Z仍3807914B/d66b29887ec282fc，原GLES/RAM两库不变。
+- 读实际Mac VFS确认：VFC_VFSLOCALARGS的普通kernel_mount被EINVAL拒绝，且普通copyin不能接内核设备指针。
+  v684增加KERNEL_MOUNT_GLRAM：只接受kernproc发起、hfs、/dev/md1..15、精确readonly/nosuid/nodev/dontbrowse，
+  内核路径用UIO_SYSSPACE，传给HFS的data为NULL/defaults；原mount调用不带新旗标时行为不变。
+- readonly RAM路径契约ASan/UBSan检查通过，UFS/错误路径/额外旗标/非HFS均拒绝；38文件冻结审计通过。
+  Mac主源v684，编译session82520进行中。新增范围仅RAM投递/VFS接口，不改GPU allocator aa2c36792a2298b0。
+- 尚未发v683/v684新核；Sony BH905ND69G/product SO-02K健康fastboot，无in-flight/CDC/相机worker。
+  编译完成先无blob CPU正常返回，再压缩RAM CPU展开/挂载/精确库FNV，再GPU新库/画面；gl5未重刷/v679不部署，目标active。
+
+## 历史状态（2026-11-08 05:26：v683压缩RAM检查通过，Mac编译中，Sony健康fastboot）
+
+- v682失败归档已完成：research/evidence-20261108-v682-ramfs-failed（213文件/51607844B）、
+  console-failed（129/51504766B）、patch-miss（90/25451B）；逐文件SHA相同，原STOP和boot/RPC计数均未改。
+- 原32MiB HFS c0bbc5c846d38ec5压成GL-RAM-Z 3807914B，SHA d66b29887ec282fc，
+  展开全镜像FNV aa2dcf957edcf934；两库仍88fd563b4569a4e5/a8f1e5a6693c82fb，GLES源未变。
+- v683仅sweet_glram.c + GLRamInflate.h：固定32MiB输出、8MiB输入上限、完整zlib/哈希/HFS校验、
+  普通虚拟RAM盘phys=0、只读devfs挂载；不要求物理连续BO，不动GPU allocator。
+  实际32MiB展开/坏流/截断/尾随/长度/内存不足ASan+UBSan通过，35文件冻结审计通过。
+- Mac新v683编译session16653进行中；无新内核已上机。早期页表按全RAM建立，未证明旧失败是32MiB映射上限；
+  压缩候选用于继续定位装载/挂载阶段。手机BH905ND69G/product SO-02K健康fastboot，无CDC/相机worker。
+- 编译后依次无blob CPU正常RPC、压缩RAM CPU库FNV、GPU新库画面；未跳门槛。v679不部署、gl5未重刷、完整目标active。
+
+## 历史状态（2026-11-08 05:23：v682两轮RAM启动失败已结束，Sony健康fastboot）
+
+- 05:19独立核对USB 0fce:0dde/BH905ND69G、fastboot product SO-02K；没有本轮控制器、串口或相机worker，无in-flight。
+  用户确认Sony满电，继续已授权的无人值守推进；不假设已断开电池。旧PID/session全部结束，不恢复。
+- v682无blob协议轮实际PASS：GLRAM absent、F12、一次正常RPC与37.719s含30s健康返回；
+  串口93d9ce3cef4befcf40c736c8ffaa8dd203b7b1f76ceba36ce6824bb1983043e0，已归档research/evidence-20261108-v682-protocol。
+- 携带32MiB GL-RAM的CPU轮0435和console轮0512均boot1/RPC0，STOP_NO_LIVE_SESSION/no_debug_cdc，
+  相机黑屏；后续独立确认健康fastboot。保留原fastboot_returned=false，不改成RPC成功；0508为patch miss/boot0。
+  原件在TEMP/lilac-v682-cpu-ramfs-20261108-0435、lilac-v682-cpu-console-20261108-0512及0508，正在完整SHA归档。
+- 新GLES尚未实机加载；失败阶段未证明。大blob使bootargs/ADT末端由a21bc000升至a41bc000；
+  正在检查实际shim装载/早期映射/可压缩RAM投递，不重发无变化失败候选。Mac主源v682/kernel a84bf4013640c736。
+- GPU allocator保持aa2c36792a2298b0，v679不重试/不部署；gl5未重刷，PON只用0x06、一次一发、COM17单worker。
+  下一候选仍先无blobCPU正常返回，再RAM CPU精确库校验，再GPU画面验收；完整GPU主页/文字/纹理/稳定性目标仍active。
+
+## 历史状态（2026-11-08 04:32：v682无blob CPU协议对照已单发，现已结束）
+
+- v681独立GLES状态修复已编译/真实Mesa提取函数ASan/UBSan通过，库22d6c910bbcdd7fc；
+  RAM路径版库88fd563b4569a4e5，FNV a624d10867e8e9a5，HFS镜像c0bbc5c846d38ec5/32MiB。
+  原sweetgl-lilac源与GPU allocator不变，未安装到UFS。
+- v682第二轮build0，kernel a84bf4013640c736dd153a42e5696fb9d8617f1eff6a0376a502ccb00b701422；
+  34文件冻结审计，新增模块仅GL-RAM范围检查、内存盘、devfs目录、只读HFS/库FNV，源BSD头兼容修复保留attempt1。
+- 无blob CPU对照04:30:17 boot_once0（guard patch2/2）；PID100724/session45591，
+  TEMP/lilac-v682-protocol-20261108-0430，单COM17 worker，当前in-flight，禁止第二boot/reader。
+  actualimage7ebbb23cdae9c6d8935ba80b26e24f2d81c246c2e3deb1652b97247c0445baeb，
+  token01e9251b72b23745/watchdog300/582字节实际参数与完整payload审计。
+- LIVE/MMIO32/GLRAM absent（no filesystem action）/F12全部已见，正在相机取证和一次正常RPC/健康30s收尾。
+  CPU RAM挂载、GPU RAM新库均未发；先等本轮正常返回。gl5未重刷/v679不部署，目标active。
+
+## 当前状态（2026-11-08 04:24：GLES状态修复验证/独立库完成，RAM挂载入口编译中）
+
+- 上一目标轮为实机进展；本轮从当前源码/日志核对后继续推进字体与纹理，没有重试v679分配器改动。
+- v681仅独立GLES源目录修错误状态/失败seed提交/纹理尺寸提交/失败重传100ms与像素格式BPE检查。
+  原Mac/Windows sweetgl-lilac源、kernel GPU allocator保持不变；真实Mesa llvmpipe提取函数ASan/UBSan测试通过，
+  复现旧函数“有效像素上传却报告0x506失败并提交seed”，新实现保留调用方错误、失败不提交seed、同seed可重试、恢复pixel-store、tiny bounds通过。
+  GLI GetError槽与原{rctx,dispatch[]}前缀保留；两个独立GL context错误不串台测试通过。
+- 新库独立build0，source eagl6a3568cd527a8244，library22d6c910bbcdd7fc（14620816B），加入运行识别标记；尚未安装手机。
+  原BO客户端sweet_drm.c21447e15d7d708a4不变。错误识别器另支持copy0x505/0x506，15项主机检查通过。
+- 为不重刷gl5，准备只读32MiB HFS RAM镜像，Mac只读挂载/两库SHA/代码段不变验证通过。
+  最新imagec0bbc5c846d38ec5，RAM路径版库88fd563b4569a4e5，fnv a624d10867e8e9a5，计划挂/dev/sglram。
+- v682新增受限GL-RAM blob读取/mdev内存盘/readonly HFS到devfs独立目录/库读回FNV，
+  在devfs就绪之后执行；无blob直接跳过。不创建UFS目录/不写UFS。34文件审计保持GPU/RPM/显示/触控/PON/RPC不变。
+  第一编译的旧版本头/旗标兼容错误保留attempt1；修正后session18866仍在完整编译，尚无新核上机。
+- 手机当前BH905ND69G健康fastboot，无in-flight/CDC/相机worker；Mac autobuild暂停。
+  接下来先v682无blob CPU重验协议，正常返回后再CPU RAM挂载+库FNV，再GPU RAM新库；不跳门槛。
+  v679不部署/gl5未重刷，完整GPU主页/纹理/FPS/真人触控仍未达，目标active。
+
+## 当前状态（2026-11-08 03:00：MMIO32/GPU+F12及自动识错返回实机通过，手机健康fastboot）
+
+- 当前Sony BH905ND69G/productSO-02K健康fastboot，所有本轮控制器/CDC/相机worker结束，无in-flight。
+  不恢复旧PID/session。Mac主源v680，kernel7009b68a40548eee，IOMap32；
+  GPU allocator仍aa2c36792a2298b0，v679草稿不部署，gl5未重刷，SD/TA/XFL备份未操作，目标active。
+- v680 CPU实际arena33554432/F12/锁屏/一次RPC37.437s通过；GPU同靴clock/ZAP/CP/fence/EOP与F12/HB6通过。
+  自动上滑已注入，但GPU仍缺字/纹理，未确认可用主页，未做本轮真人触控/FPS验收。
+  首GPU轮原STOP由CP目标匹配过窄引起；未来表达式已修，原STOP保留，独立日志验收写入acceptance.json。
+- 自动错误闭环实机通过：TRACE1/ResourceLogPolicy识别GPU_SURFACE_ALLOCATION_FAILURE，自行发一次fastboot TOKEN；
+  ACK/DRAIN/最终LOOP RESET PON06/38.344s含30s健康。整轮123.929s，错误判定到健康50.897s含相机取证。
+  无手工request-return文件，串口仅replay/loop/status/fastboot，未等待360s watchdog。
+  原REVISE表示图形错误待修，其返回通路通过；不把此判定改写为完整GPU成功。
+- 此轮actualimage00e460367da989b4/tokencf2eb56cd82cff35，PID100400/session84463已结束；
+  日志ffcec790dcb7c0d60575c25e9d7d5e8dcfc2ba7fdc3f3a4d7d6ff686ec611f5b。
+  321文件/168521315字节完整SHA归档research/evidence-20261108-v680-resource，原TEMP保留。
+- 三个v680运行完整SHA归档，verify_results.py通过；资源识别13项回放检查与返回控制2项检查通过。
+  报告GPU-MMIO-AUTOLOOP-2026-11-08.md，源/构建/patch/验收在research/lilac-mmio-v680。
+  剩余BO e00002bd / IOSurface0x506与GPU字体材质，CPU锁屏红时钟仍待查，不声明GPU画质已全部解决。
+
+## 当前状态（2026-11-08 02:50：v680资源错误自动返回验收已单发，in-flight）
+
+- 仅开GLES TRACE1与主机ResourceLogPolicy；kernel7009b68a40548eee/IOMap32/其余30源保持不变，
+  验证真实CPU MMIO32/clock证据并重打包596字节参数，trace1实际payload审计通过。
+- 02:49:17 guard patch2/2，02:49:18 boot_once0；PID100400/session84463，
+  TEMP/lilac-v680-resource-live-20261108-0247；单COM17 worker，禁止第二boot/reader。
+  actualimage00e460367da989b410a938736d6f6c62a52a1dd2eca8a62dc01b3aacfdd0ea8e，
+  tokencf2eb56cd82cff35/watchdog360；resource_watch=true，host policy SHA59077e96f52fa9b3。
+- LIVE/实际clock0/CP LIVE已见，等待明确3次BO NoMemory+IOSurface0x506级联，由控制器自行发一次返回请求。
+  当前in-flight；不手工造错误/改写日志，不把离线测试代替实机闭环。gl5未重刷/v679不部署，目标active。
+
+## 当前状态（2026-11-08 02:46：v680 GPU/F12映射共存实机通过，已返回；画面仍缺字）
+
+- 本靴实际arena33554432/clock0/ZAP0/0/CP consumed1/trust0/fence1/EOP seq2-9 result0；
+  RMI wait60000后map/SPMI/QUP/F12全部完成，HB持续至6，自动swipe up injected。
+  相机为黑背景/白色电池与相机形状/底条，缺时间日期和纹理；上滑后未确认可用主页，未做真人触控。
+- 这证明8MiB MMIO VA耗尽的映射卡点已在此对照消除，不证明完整GPU画质/FPS。
+  本次脚本CP目标只匹配短行，实际为CP consumed...CP LIVE，导致OBSERVATION_INCOMPLETE；
+  原STOP判定保留，已修未来包的匹配式为SWEET GPU:.*\bCP LIVE\b，不改写旧结果为PASS。
+- 一次boot/一次RPC，ACK/DRAIN/LOOP RESET与36.766s含30s健康返回；PID64944/session32118/worker全部退出，无in-flight。
+  actualimage e961d92d2f7a0eb0/kernel7009b68a40548eee/token79a3d7a6a9af004b；
+  日志f2e8cdb12985c42440d3109708de6fe1650584f0ffff8a18be857d632c800315。
+  完整SHA归档research/evidence-20261108-v680-gpu，原TEMP保留，CPU基线/旧候选不删。
+- 下一轮只验主机ResourceLogPolicy自动识别明确BO/IOSurface错误并主动返回，开启GLES trace1采样，kernel/allocator不变。
+  v679不部署/gl5未重刷，正常MMIO32 GPU仍有BO e00002bd与copy0x506问题，目标active。
+
+## 当前状态（2026-11-08 02:40：v680 GPU MMIO32已单发，in-flight）
+
+- 新GPU入口已核对真实v680 CPU正常返回与v676三项clock ACK；完整payload/596字节参数/五blob再审计。
+  02:40:08 guard patch2/2，02:40:10 boot_once0；PID64944/session32118，
+  TEMP/lilac-v680-gpu-mmio32-20261108-0238；单COM17 worker，禁止第二boot/reader。
+  实际image e961d92d2f7a0eb099942f0e3641a0d2694bec7741c8cc9d704b401562c38678，
+  kernel7009b68a40548eee，token79a3d7a6a9af004b/watchdog360，touch60/async1/oldGLES。
+- 实机MMIO arena33554432与LIVE已见，等待实际clock/ZAP/CP/EOP/F12；resource-watch首发关闭，用于完整验证映射修复。
+  当前in-flight，后续只按当前worker发固定手势/正常RPC，gl5未重刷/v679不部署，目标active。
+
+## 当前状态（2026-11-08 02:37：v680 CPU MMIO32/F12/正常返回通过，GPU待单发）
+
+- 同靴实机arena33554432、RMI等待/map/SPMI/QUP/F12全部完成，相机为蓝底红时间/日期锁屏。
+  一次CPUboot/一次token RPC，ACK/DRAIN/最终LOOP RESET PON06，37.437s含30s健康返回。
+  这是MMIO32 CPU/恢复通路验收；未做这靴真人手指，不替代GPU同靴验证。
+- PID100084/session98247与worker全部退出，Sony BH905ND69G/productSO-02K独立读回，无in-flight。
+  日志69deac950be657bc31ee6c5eec683b644257ec01b70c71b520c2965e27af681d，
+  实际imageb1f3e46fa29e82f0/kernel7009b68a40548eee/token5ad5d1650778da01。
+- 完整SHA归档research/evidence-20261108-v680-cpu，TEMP保留；GPU入口要核对此实际结果和v676三项clock ACK。
+  后续GPU仍touch60/async1、BGR24/2160，先核对F12/GPU共存，再看画面；resource-watch首发关闭以完整采集停点。
+  Mac源码v680，allocator/其它30文件冻结，gl5未重刷/v679不部署，目标active。
+
+## 当前状态（2026-11-08 02:34：v680 CPU MMIO32已单发，实机容量日志正确，in-flight）
+
+- 02:33:03 guard patch2/2，02:33:05 boot_once0；PID100084/session98247，
+  TEMP/lilac-v680-cpu-mmio32-20261108-0233；单COM17 worker，禁止第二boot/reader。
+  实际image b1f3e46fa29e82f0de56f778223a651e1e5971a8bce4b27878af9f356ad5c139，
+  kernel7009b68a40548eee，token5ad5d1650778da01/watchdog300，582字节/完整payload/五blob审计。
+- 实机SWEET MMIO arena33554432与LIVE/实际watchdog300已读回；RMI60000等待进行中，尚未计F12/返回通过。
+  当前in-flight，GPU新核还未单发。Mac主源为v680，io_map.c外其它30文件保持v678。
+- gl5未重刷，v679分配器不部署；CPU/GPU仍按正常RPC与健康fastboot逐轮验收，目标active。
+
+## 当前状态（2026-11-08 02:32：v680 MMIO32编译/完整镜像审计通过，CPU待单发）
+
+- 第三轮build.rc0，session53122已结束；31文件前后审计仅io_map.c变化，SHA5b86ccb3e00478ac。
+  实际kernel7009b68a40548eee368c1050fb63e8b19ee7624ef3986903f0f7e90e0f090140，20462096字节，
+  含SWEET MMIO容量日志；GPU allocator仍aa2c36792a2298b0、RPM/显示/PMIC/HID/PON/RPC冻结。
+- CPU离线候选46ecf01a132af148/token04e25ed8c2caa402仅供审计，未boot；582字节实际参数/完整payload/shim/sRGB ADT/五blob通过。
+  live入口将生成新UTC/token和新镜像，再审计；GPU需要这轮真实MMIO32 CPU结果与v676实际clock ACK。
+- Sony仍健康fastboot，无in-flight/CDC worker；gl5未重刷，v679不部署。
+  先CPU正常返回/30s健康，再GPU验证RMI与CP同靴，未声称MMIO修复已实机成立，目标active。
+
+## 当前状态（2026-11-08 02:26：v680仅MMIO预留修复第三轮编译，手机fastboot）
+
+- v680改动仍只有osfmk/arm/io_map.c的SWEET MMIO VA池8→32MiB与容量日志，其它30内核文件SHA保持v678。
+  第一轮不存在printf头、第二轮BSD/Mach类型冲突均已保留attempt1/attempt2；已核对并用Mach kern/misc_protos.h声明。
+  当前io_map.c SHA5b86ccb3e00478ac，第三轮build session53122进行中；尚未生成/上机新内核。
+- 主机LongOps增加可选policy_class hook，默认原LogPolicy不变；独立ResourceLogPolicy仍只用于显式resource-watch。
+  12项真实日志/暂时故障/CPU/错误token/单次返回离线测试通过；不声称live自动错误返回已通过。
+- 手机BH905ND69G健康fastboot、无in-flight，无CDC/相机worker；Mac autobuild仍暂停。
+  v679分配器不部署，GPU touch10失败候选不再启动，gl5未重刷，目标active。
+
+## 当前状态（2026-11-08 02:20：v680 MMIO预留修复编译中，手机健康fastboot）
+
+- 已核对Mac实际io_map.c，永久io_submap仅8MiB/KMA_NOFAIL；触控固定映射约3.38MiB、GPU信标4MiB、
+  CDC至少1.56MiB，保守合计约8.94MiB。超过池容量，能解释两个时序对照的ml_io_map停点；不把它混为BO物理分配修复。
+- v680只改osfmk/arm/io_map.c：SWEET MMIO VA预留32MiB，其它板仍8MiB，新增实际容量日志。
+  GPU BO allocator/SMMU/RPM/PMIC/触控/显示/PON/RPC全冻结，31文件前后审计通过。
+  第一编译因不存在kern/printf.h失败，attempt1源码/manifest/log/rc全保留；已改用现有libkern声明。
+- Mac现在是v680源码（io_map.c c5d73ae3e6c38c13），session13651第二次完整编译进行中，尚无新内核实机。
+  不运行旧installer覆盖。手机BH905ND69G健康fastboot、无in-flight，无串口/相机worker；gl5未重刷。
+- 另增加独立主机ResourceLogPolicy：仅真实GPU已活+同分钟至少3次BO e00002bd失败+IOSurface copy0x506级联才请求REVISE。
+  12项离线真实日志/CPU/暂时故障/错误token/单轮返回测试通过；尚未用于live，不把回放当GPU实机证明。
+  不改kernel分配器，不部署v679，目标active。
+
+## 当前状态（2026-11-08 02:04：GPU触控10秒候选停用，手机健康fastboot）
+
+- touch10 GPU一次boot：LIVE曾正确，wait10000返回，随后map begin无complete；GPU最后仅l6 gpuc/gpu映射，未见clock ACK/ZAP/CP LIVE。
+  02:00:24 CDC ClearCommError失联；控制器STOP_NO_LIVE_SESSION/0次RPC，不重开CDC、不补发退出/boot。
+  不把这轮当GPU链条通过、正常RPC返回或watchdog360返回；复位来源未证明，touch10 GPU候选停用。
+- 后续只读确认BH905ND69G/productSO-02K，并31.781s内连续30s健康fastboot；无in-flight、全部worker/控制器结束。
+  单发image de7a51ea4a239501/token03a95206a126a4a7，kernel仍64896483dc56249d，日志e2a9f3e59b2b76da2aa58178de5cc80720ff9306af5c4101d8f036739ee91bd1。
+- 不继续猜延迟值；CPU touch10主页/RPC通过与GPU touch10失败分别保存。GPU基线仍取已验证touch60，而非此失败候选。
+  原GPU缺字证据为sweetgl bo new失败e00002bd与texImageIOSurface copy error0x506，glGetString0x500单次不当致命错误。
+  继续只读映射实现分析与主机端故障识别/收尾优化，不部署v679分配器草稿；gl5未重刷，目标active。
+
+## 当前状态（2026-11-08 01:59：v678 GPU触控10秒对照单发，in-flight）
+
+- 真实CPU touch10结果与v676三项clock ACK已通过入口核对；重新生成UTC/token，596字节完整payload再审计。
+  实际image de7a51ea4a23950153a39fe8ab09020bd55eb0a1c8e3bdd770f9a8244d64e67a，
+  kernel64896483dc56249d，token03a95206a126a4a7/watchdog360；仅delay60→10，GPUasync1。
+- 01:58:59 guard patch2/2，01:59:00 boot_once0；PID68564/session30746，
+  TEMP/lilac-v678-gpu-touch10-20261108-0159；单COM17 worker，当前in-flight，禁止第二boot/reader。
+  观察180s/稳定60s、一次RPC/返回窗口120s/健康30s，等待实际LIVE/GPU/F12。
+- 仍为gl5旧GLES库，不动allocator/PMIC/显示/RPC源，不部署v679；GPU画质/主页/真实触控未通过，目标active。
+
+## 当前状态（2026-11-08 01:58：触控10秒CPU主页/正常返回通过，GPU待对照）
+
+- v678同一内核仅delay60→10：wait10000返回/map/SPMI/QUP/F12全部完成；CPU同靴最终实拍为主页。
+  唯一worker实际input/swipe，串口swipe up injected；这是自动手势，不是真人触控。
+  较早camera-probe帧曾是logo，不能据其断定TX时仍在logo；以同token注入日志和较晚最终主页为准。
+- 一次RAMboot/一次RPC，ACK/DRAIN/LOOP RESET PON06与38.563s含30s健康返回；PID83496/session94111全部结束。
+  Sony productSO-02K独立读回，无in-flight boot，gl5未重刷。CPU主页颜色不替代GPU文字/画质验收。
+- 289文件/101304812字节完整SHA归档research/evidence-20261108-v678-cpu-touch10；
+  日志1e9462f94e55a0b1cbe2f0a5f94a8be2951e7af46151ec2b68b27b672b02988a，image d178b672cff75e1b，token d2d6ab632aca58e0。
+- 后续GPU touch10入口必须验证这个真实CPU结果与v676真实三项clock ACK，刷新UTC/token后完整payload再审计。
+  只改delay，不动allocator/GPU/RPM/PMIC/显示/RPC源码；GPU尚未执行touch10，v679仍不部署，目标active。
+
+## 当前状态（2026-11-08 01:53：触控10秒CPU对照已单发，in-flight）
+
+- 仅实际参数sweetrmi4delay60→10，v678内核64896483dc56249d与30源码冻结；582字节参数/完整payload与shim审计。
+  CPU候选image d178b672cff75e1b0125c704571bd4511ac15babe9808dbc2e0efdccd5b299f6，token d2d6ab632aca58e0/watchdog300。
+- 01:53:43两处guard patch成功，01:53:44 boot_once0；PID83496/session94111，
+  TEMP/lilac-v678-cpu-touch10-20261108-0154；单CDC worker，当前in-flight，禁止第二boot/reader。
+  LIVE正确，10秒wait已开始；后续QUP/F12/自动上滑与正常RPC待验。GPU还未发触控10秒对照。
+- 已具备独立GPU触控10秒离线候选，596字节，仍未启动；先等CPU对照正常收尾。
+  不改allocator/PMIC/MMIO流程/gl5，v679不部署；目标active。
+
+## 当前状态（2026-11-08 01:52：v678 GPU对照定位映射停点，已正常返回）
+
+- 本轮GPU async1实际clock0/ZAP0/0/CP consumed1/trust0/fence1/EOP seq2-9 result0；60秒RMI wait正常返回。
+  随后只见map begin，未见map complete/SPMI/QUP/F12；连续页分配反复失败。仅定位停点，不宣称锁根因。
+- 同靴相机仍蓝背景/绿电池/白导航条/相机按钮，时间日期缺失；input/frame通过唯一worker发出，未排队swipe。
+- 主动诊断收尾一次：token ACK、DRAIN120、launchd SIGTERM；88.375s含30s健康返回fastboot。
+  串口末尾未捕获LOOP RESET/最终halt标记，不据此宣布全部关机阶段已取证。没有等到360s watchdog。
+- PID60916/session36747/worker均结束，Sony BH905ND69G productSO-02K独立读回，无in-flight boot。
+  374文件/168995090字节完整SHA归档research/evidence-20261108-v678-gpu，日志ccedb769dfe347c2a476350c47c58ec92bb2bbb784c6b595ce0f62243cbb72b4。
+  首次patch未命中/单次bootloader刷新另存research/evidence-20261108-v678-patch-miss（88文件/25335字节，boot0/RPC0）。
+- 下一步仅复用现有v678内核，触控delay60→10做CPU/GPU时序对照；不修改allocator、MMIO/PMIC/RPM/PON/RPC或gl5。
+  v679草稿仍不部署，文字/主页/这靴真实触控未通过，目标active。
+
+## 当前状态（2026-11-08 01:47：v678 GPU异步对照已一次启动，in-flight）
+
+- 已有CPU阶段日志与实际v676三项clock ACK证据通过；30源码/实际payload/596字节参数/五blob审计通过。
+  使用v678内核64896483dc56249d，仅RMI有限日志；GPU allocator/RPM/显示/RPC冻结，GPU显式async1。
+- 01:47:08 guard patch2/2成功，01:47:10 boot_once0；PID60916/session36747，
+  TEMP/lilac-v678-gpu-async-20261108-0147；单worker等待/持有COM17，禁止第二boot/另开reader。
+  实际image86801b8deebf0d75e7b685a7f663f15b25f3c81ef3efdf32ad3e5537ca35436c，
+  token428a9e53f75211e4/watchdog360；保护PON06，观察240s，目标稳定60s后一次RPC/30s健康。
+- 此靴正在运行，未确认LIVE/GPU/F12/画面结果；不把boot0当实机修复成立。gl5未重刷，v679不部署，目标active。
+
+## 当前状态（2026-11-08 01:46：GPU对照首次补丁未命中，单次刷新后健康）
+
+- GPU异步候选仅复用v678已验内核、sweetgpuasync1；596字节参数/完整payload/ADT/五blob/11项profile审计通过。
+  01:43:35入口guard patch rc1、仅Starting test4，没有两条patched；boot_dispatches0/reset_requests0，未发任何新XNU。
+  TEMP/lilac-v678-gpu-async-20261108-0153与候选image4316b6124ad61cec/token0888698bbe8c64c5原样保留。
+- Sony仍健康fastboot，无worker/CDC/in-flight；只读源码确认test4在未命中时会按正常download结束并返回失败。
+  按已有v666恢复手册，仅-s BH905ND69G reboot bootloader一次；36.578s内验证连续30s健康，未进E1F4。
+  不跳过2/2补丁要求；后续必须用新目录重新核对本次尚未执行的GPU时序试验，失败不循环。
+- Mac30文件审计仍通过，GPU allocator不改、v679草稿不部署，gl5未重刷；目标active。
+
+## 当前状态（2026-11-08 01:41：v678 CPU阶段日志实机通过，准备GPU异步对照）
+
+- 用户确认Sony电池满格并要求继续推进；沿用一次RAM boot、单CDC worker、PON06与正常RPC返回保护。
+- 已接续并核实刚结束的v678 CPU对照：wait60000返回、SPMI/rail读0、QUP init complete、F12 page0/max719x1279。
+  仅证明触控初始化，这靴没有真人触控；CPU锁屏实拍仍为蓝底、红时间/日期、绿电池、白导航条。
+- 一次CPUboot/一次token RPC，正常关机PON06，37.860s含30s连续健康fastboot；所有worker已退出，无in-flight。
+  Sony BH905ND69G/product SO-02K再次独立读回；旧session不可恢复。
+- 324文件/119316798字节完整SHA归档research/evidence-20261108-v678-cpu，TEMP原件保留；
+  日志e49b38ac10d96df6964412cef33ab80d0fe646fa1023709d6318b85a8552f457，image d74659ee1c14f829，kernel64896483dc56249d，token189e42335e28be3d。
+- Mac现有30文件只读再审计通过，仅v678触控阶段日志变化；GPU allocator/RPM/显示/PMIC/RPC均冻结。
+  下一发只复用v678内核、改sweetgpuasync=1做GPU初始化时序对照，保留原GLES库与全部旧镜像，不部署v679草稿。
+  GPU文字/主页/这靴触控尚未通过，gl5未重刷，目标active。
+
+## 当前状态（2026-11-08：v678阶段日志编译完成，手机健康fastboot）
+
+- 用户已授权睡后继续真机，要求尽量保持自动回fastboot能力；该授权没有暂停目标。
+- 当前BH905ND69G健康fastboot，productSO-02K只读确认；所有worker/控制器退出，无in-flight boot。
+- Mac主源码已为v678：仅sweet_touch_rmi4.c加入有限初始化与长等待阶段日志，不改触控硬件动作。
+  build.rc0，kernel SHA64896483dc56249dc79444caee0aa7bee74b2dc4befa406a9e14764414afd9c6，30文件审计；新日志字符串已在实际内核中核对。
+- GPU allocator原源码仍SHAaa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157，未部署后续分配修改。
+- v677日志确认连续页分配失败和kIOReturnNoMemory，随后纹理导入/FBO失败；仅作为读日志发现，未声称已修复。
+- 一项后续修改被系统内容过滤拦截；不重试该部分、不通过工具/格式/后来唤醒绕过。v679本地草稿未部署，不执行相关修改。
+  可以继续无关的只读日志分析、已有构建检查和证据归档；GPU完整显示/触控仍未达成，goalactive，gl5未重刷。
+
+## 当前状态（2026-11-08 00:28：v677 GPU已活，CDC断连后fastboot；无in-flight）
+
+- 当前Sony BH905ND69G健康fastboot，VID0FCE/PID0DDE、productSO-02K独立确认；所有worker/控制器退出，无in-flight boot。
+- v677实机clock3项0/ZAP三阶段0/0/CPconsumed1/trust0/RPTR25=WPTR25/fence1/CP LIVE/HWFAULT0。
+  真实backboardd EOPseq2-9/result0，没有观察到submit timeout；GPU bootstrap与真实作业路径恢复已证明，非完整画质/FPS通过。
+- GPU画面蓝背景/白底条/绿电池/相机按钮，但时钟/日期未绘制；RMI仅starting60s无后续F12，固定swipe未见完成/主页。
+  原CPU触控/主页/音量证据保留，不能代替GPU这靴的触控验证。AegirPoster/TTS插件SIG6/dyld类栈尚未归因。
+- 约00:10串口ClearCommError断开，控制器STOP_NO_LIVE_SESSION；**0次RPC**，随后fastboot确认，返回原因未证明。
+  input命令在白名单，未发出；不是拒绝命令导致退出。不盲恢复reader或重发镜像，不能写成正常RPC闭环通过。
+- 313文件/264578414字节完整SHA归档research/evidence-20261108-v677，日志c473413e90e8f414a9807793a2230d1c485d542546ac505b486d1d56773e4139。
+  actualimage35f07aac16d9c2ad/kernel2d29dcf1/token6e9f99a35a39bdf5，580字节/watchdog900；旧session51778结束。
+- 报告GPU-LIVE-RESULT-2026-11-08.md。下一步RMI等待/初始化阶段日志与GPU sync/async差异、GLES缺字/材质路径，需新代码/参数才再单发。
+  Mac主源v676，构建全结束；新GLES库未安装/gl5未重刷，goalactive，不宣称全部目标完成。
+
+## 当前状态（2026-11-08 00:07：v677 GPU全链已活，in-flight，GLES画面待查）
+
+- 00:02:33 guard一次GPU发送，PID83632/session51778，TEMP/lilac-v677-gpu-20261108-0002；单COM17 worker，禁止第二镜像/reader。
+  实际刷新image35f07aac16d9c2ad/token6e9f99a35a39bdf5/watchdog900，580字节完整参数已再审计。
+- 本靴实际三项clock0、ZAP init/setup/auth0/0，CP consumed1/trustoff1/RPTR25=WPTR25/fence1/CP LIVE，HW_FAULT0。
+  真实backboardd工作出现EOP seq2-9/result0，未观察到submit timeout，GPU startup恢复已证明；不等同全部画质/FPS验收。
+- 相机实拍GPU锁屏蓝背景/白底条/绿电池/相机按钮，时钟/日期目前未画出；没有宣布锁屏颜色或GLES全部效果解决。
+  原gl5旧库注入已确认，新GLES库未安装。多个AegirPoster/语音插件有dyld类SIG6，尚未归因。
+- 经当前worker排队一次固定swipe和frame，待看主页/缺字；自动300秒相机临近，手动采集要避开。
+  此GPU靴仍运行，目标active/gl5未重刷，不能在旧状态误发CPU/GPU镜像。
+
+## 当前状态（2026-11-08 00:01：RPM三项clock实际ACK，v677 GPU待单发）
+
+- v676 CPU/norpm1真实建链remoteCID2，XO/CE1/aggr2各reply-ID52503031/32/33、err0，总结果0。
+  这是实际时钟通信证据，允许继续GPU；不需要假称电池已拔。修正Hz/KHz和游标接管已实机通过此步骤。
+- v676一次CPUboot/一次RPC37.641s含30s健康返回，所有worker退出，Sony健康fastboot，无in-flight。
+  原运行TEMP/lilac-v676-clock-20261107-2354，日志SHAadcbe2aa03b041d022d6864aed05be641e9940fcb9ac473475e90ad9817b3f79。
+- v677重用v676内核2d29dcf1，未重新改GPU硬件流程；GLES现有gl5库完整注入，取消废弃的sweetrpmreset。
+  保持BGR24/2160/direct0/kick0/10Hz先验证GPU出帧；旧v673不再启动。新GLES库尚未安装。
+- imagef5daf09bbda7aada/tokenae77002b2aac84b3/580字节，实际payload/shim/ADT/5blob/11键映射已审计。
+  新GPU入口要求v676真实完成日志/三个clock ACK/对应token和hash，禁止用mock测试代替；现场仍复核时钟成功后才进ZAP。
+  将用新TEMP/lilac-v677-gpu-20261108-0002单发GPU，入口先更新UTC/token并再审计。当前记录时还未boot。
+  Mac主源仍v676，kernel源码与CPU验证相同；goalactive/gl5未重刷，不能先声明GPU或锁屏时钟已修复。
+
+## 当前状态（2026-11-07 23:54：VERSION实际回复，v676 CPU资源/clock探针已备）
+
+- v675实际VERSION_ACK0，TXhead/tail16/16，RXhead64/tail16；RAM更新9字，留下48B待处理OPEN消息。
+  这是实际RPM通信证据，旧“必须拆电池”不能作为此后唯一判据；仍未clock/GPU。用户没有拆电池。
+- v675一次CPU启动/一次RPC37.718s含30s健康完成，所有worker退出，Sony健康fastboot，无in-flight。
+  344文件/153927507字节完整SHA归档research/evidence-20261107-v675；日志f449a4f39e2e25424cc12281c30fd4d146889c9690896c1ccf4930c548bdbdc7。
+- v676移除四游标清零与盲重发；TX有未消费数据就拒绝，有界且排空时接管非零TX，保留RX待处理消息。
+  新mode2必须norpm1，完整建rpm_requests并票据XO1/CE1KHz85710/aggr2KHz300000；首个失败立即停，GPU/PAS不执行。
+- 8个提取真实link函数路径+4个提取真实clock函数ASan/UBSan检查通过，30文件前后审计冻结GPU/PON/显示/HID/RPC。
+  两个.o强制重编/完整build0，session69430已结束；Mac主源v676，旧installer不可覆盖。
+- image796057957b47965e/kernel2d29dcf1c0fbd3b9/tokena6ed5262848f0edd，591字节/watchdog900；实际payload/shim/ADT/5blob/CPU-only/离线入口通过。
+  将用新TEMP/lilac-v676-clock-20261107-2354单次CPU启动，当前记录时未boot；启动后必须更新in-flight。
+  报告RPM-VERSION-RECOVERED-2026-11-07.md；gl5未重刷，goalactive，不能提前宣布GPU恢复。
+
+## 当前状态（2026-11-07 23:35：v675 CPU单发VERSION已启动，in-flight）
+
+- v674一次CPU启动/一次RPC37.203s含30s健康已结束，全部worker退出，Sony健康fastboot，无in-flight。
+  三个0x778000快照hash2b42c055/changed0，TOC12项有界，AP2R/R2AP四游标均0；不同于旧txh8，但尚未证明RPM响应。
+  350文件/155026869B逐文件SHA归档research/evidence-20261107-v674，日志3c0988c43d732cdcdd4026ae00846f8ad92873545fb2dcecabb517b7d9e0ed9f。
+- 确认现有clock KHz键误填Hz：两个vendor驱动都DIV_ROUND_UP(rate,1000)，CE1/aggr2修为85710/300000。
+  这不解释VERSION超时，但旧v673 GPU候选暂缓使用。新v675仅CPU单次VERSION探针，不开channel、不发资源/clock、无reset/retry。
+- 8项Hz/KHz边界与7项提取真实link函数控制路径ASan/UBSan通过，30文件前后审计保持GPU/PON/显示/HID/RPC不变。
+  sweet_rpm.o/sweet_sample.o强制重编/完整build0，session79708已结束；Mac主源v675，不运行旧installer。
+- image24ebf3048ff97370/kernel4083f513397d75a2/token69fd5a1044863eac，591字节/watchdog900s；实际payload/shim/ADT/5blob/CPU-only/离线入口通过。
+  23:35:40 guard boot_once0，已一次CPU启动；PID87360/session63282，TEMP/lilac-v675-version-20261107-2335。
+  单COM17 worker，LIVEtoken69fd5a1044863eac/watchdog900已核对。手机in-flight，禁止第二镜像/reader。
+  仍norpm1，只在干净游标上发送VERSION1并等500ms；观察300s，取证后一次RPC/30s健康。
+  用户不能拆电池，未宣称RPM/GPU恢复；gl5未重刷，goalactive。
+
+## 当前状态（2026-11-07 23:15：v674被动RPM探针已一次CPU启动，in-flight）
+
+- 用户明确说明未断开电池，只按音量上+USB回fastboot；GPU恢复未证明，不能传v673的--battery-disconnected。
+  Sony身份已只读确认SO-02K，手机仍健康fastboot，无in-flight boot。
+- 厂商GLINK RPM也发送VERSION features0，并以intentless=true启用该模式；该差异已排除，不改feature位。
+  FIFO tail/head/data布局相同；公开GCC reset表无RPM复位项。PSHOLD/ship mode/PON0x86继续禁用。
+- v674仅加sweet_sample.c的被动0x778000/0x7000快照和SweetRPMObserve.h；仅sweetgpunorpm1时最多3次，不写RAM/门铃/游标/PMIC/时钟。
+  7113项ASan/UBSan边界检查通过，28文件构建前后审计保持GPU/RPM/RPC/显示/外设冻结，sweet_sample.o强制重编/完整build0。
+  build session67199已结束。image79eb4e06fb48fdfe/kernel4d7f08cda5828db4/tokenbb476b89013cdb90，595字节/watchdog900。
+  实际payload/shim/ADT/五blob/CPU-only/norpm/离线入口通过。Mac主源码v674，不能用旧installer覆盖。
+  23:15:21 guard boot_once0，已一次CPU发送；PID92208/session36742，TEMP/lilac-v674-ro-20261107-2315。
+  手机in-flight，禁止再发镜像/另开COM，单worker等/持有COM17；tokenbb476b89013cdb90/watchdog900。
+  观察300s/第三快照后稳定30s，随后一次RPC/30s健康；仍等核对实际LIVE与快照，不把boot0当GPU恢复。
+- 相机按协议已确认Sony完整取景。探针将比较共享区变化；有变化需判断来源，没变化不能宣称处理器死亡。
+  RPM master stats的APSS记录在0x778150（位于本次只读窗口）；其它日志在0x200000，不在本次读取范围。
+  v673 GPU候选仍保留待真正恢复；gl5未重刷，目标active，主页/触控/音量UI证据保留。
+
+## 当前状态（2026-11-07 22:48：v673 GPU恢复候选已备，尚未实机GPU）
+
+- 手机BH905ND69G沿用v672正常返回后的健康fastboot，**无in-flight boot**；本轮只离线编译/打包，没有GPU启动、UFS写入或相机操作。
+- GPU旧配方593字节无法加入当前迁移/RTC/电量/RPC保护；v673新增默认关闭的sweetgpuplan1，只缩写11个原GPU参数。
+  显式值含0优先；未知profile在probe硬件动作前拒绝，未增加MMIO/PMIC/SCM动作。
+- 163项ASan/UBSan实际解析器/旧镜像oracle/覆盖/缓冲检查通过；11个默认值与v651实际payload逐项相同。
+  原GPU四文件SHA与GPU离线版本相同，已补入审计；构建前后27文件审计通过。剥离新增解析器/入口校验并还原59个调用名，GPU源与原文件逐字节一致。
+- Mac主源码现在为v673，仅sweet_gpu.c和SweetGPUProfile.h变化；sweet_gpu.o强制重编、完整build.rc0，所有构建已结束。
+  image630d9ef6155d85ab/kernel7ec09b8d2587b162，596字节；实际payload/shim/ADT/五blob及离线入口通过。
+- 新入口live之前自动刷新UTC/token并重打包/审计，镜像仍留在Xperia项目内。离线刷新与未确认真实断电的live拒绝测试通过，无设备操作。
+  v673使用gl5现有GLES库、同步GPU probe、已验证BGR24/2160/direct0/kick0/10Hz；新GLES库未安装，未声称GPU/FPS改善。
+- GPU下一步必须先由用户安排真实电池断电，不能再把USB/按键/Android往返当恢复。参考GPU-RECOVERY-READY-2026-11-07.md与HANDOVER第3节。
+  未得到用户直接确认前禁止传--battery-disconnected/启动v673 GPU。
+- 时钟红色仍待查：CPU材质算法存在，参考根全局/继承/任务环境无CA_COLOR调试项；最终材质参数尚未取证。
+  v672真实音量HUD、真实触控与主页颜色正常的证据继续有效。gl5未重刷，goalactive，保留全部旧基线。
+
+以下记录为历史状态，不恢复旧PID/session或旧installer。
+
+## 当前状态（2026-11-07 22:18：v672真实音量UI/主页通过，已安全返回；时钟颜色待查）
+
+- **用户同靴确认：锁屏背景蓝、绿色电池和白色导航条正常，时间红色；不能把锁屏时钟判为已解决。**
+  DroidCam随后实拍同一靴主页，应用图标/白色Dock/白色状态栏正常。红色集中于锁屏时钟/日期，未全屏校色。
+- **真实音量按键到UI已验证**：GPIO6/GPIO5 key1/key2按下/松开，HID0xe9/0xea down/up；用户看到音量HUD增减。
+  用户真实上滑日志touch0 down393,1279 edge/up579,932 edge；对应同靴主页实拍，F12初始化与迁移20H392/dm0/wrappers0持续通过。
+- v672仅改变sweet_sample.c并加SweetColourConfigUtils.h：固定颜色/壁纸偏好、有限目录、两次只读快照。
+  68项ASan/UBSan目录/路径/校验边界与5项主机分块完整性测试通过，22文件源码审计保持显示/触控/RPC/PON未变。
+- 首次编译因XNU未声明strstr失败；改为有长度限制的strnstr后完整build.rc=0。
+  失败源码/manifest/log/rc均保留attempt1。Mac主源码现在为v672，旧v671/旧installer不能覆盖。
+- 构建后22文件再审计、实际payload/598字节参数/shim/ADT/五blob/离线入口均通过。
+  image `83cfef2472dd5797a0569f9fe9c7eaec0728dc8e185d0ffaf89aa2af92518d30`，
+  kernel `6f546a344f2363d4443ac448d07b7d080035746125bd54a1866886f737e2b922`，token `0613d0b388339a54`，watchdog900s。
+- 22:02:17一次RAM boot；一次token RPC正常返回，37.484s含30s连续健康。PID84412/session94612与所有worker/构建已退出。
+  Sony BH905ND69G健康fastboot，独立product SO-02K读回，**无in-flight boot**。不得恢复已完成session。
+- 两次只读快照共6份传输完整/FNV通过，3个plist的前后SHA相同；未发现明确红色时钟配置。
+  SBLockScreenWallpapers/SBHomeScreenWallpapers只有none与裁剪/视差等参数；PosterBoard/Wallpaper目录不存在。
+  原20H392默认TitleColor→vibrantMaterialColor，底色white1.0/alpha0.5；最终动态材质/CPU解析仍未确认，不宣布根因。
+  诊断at_ms为绝对计时器，暖复位后不等于开机经过时间；本轮在前两个60s采样周期执行，后续需要局部起点才能声明90s门限。
+- 完整证据436文件/229471895字节逐文件SHA复制到research/evidence-20261107-v672，TEMP原件保留。
+  照片lockscreen.jpg/home.jpg，日志SHA80483390c9233567863aa5276c2d2b38f4151367a1081a337cba21cef9352261。
+  报告EXCHANGE-V672-COLOUR-KEYS-2026-11-07.md；源码/原DSC反汇编/patch/build在research/lilac-colour-v672。
+  摄像头曾拒绝连接，用户重启后恢复，完整主页及最终留样成功。GPU仍norpm/RPM未恢复，gl5未重刷，goalactive。
+
+## 当前状态（2026-11-07 21:45：v670真实触控通过，v671偏色定位；锁屏色彩待验）
+
+- **用户最新确认：解锁后主页色彩正常；忘记锁屏是否偏红，不能认定锁屏偏色已经解决。**
+  v671只增加校色/缩略图诊断，未修改正常呈现颜色。禁止据此全屏交换RGB或加颜色补偿。
+- v670真实手指上滑有F12 down/move/up/edge日志，实拍主页第二页；触控到界面已验证。
+  证据 `research/evidence-20261107-v670/real-touch-home.jpg`；image `1761609ec39b2a0f`、kernel `5c9706799499fed9`。
+  v669/v670电量有效读回100%/4282mV/约-37mA/33.10°C；RTC为显式host-reference加单调时钟，raw计数不是Unix时间。
+  用户音量加减按压发生在已返回fastboot后，按键到UI仍未验证；音频/WiFi仍未可用。
+- v671已一次RAM boot/一次RPC返回（37.187s含30s健康）。20:46返回后所有本轮worker/控制器退出，**无in-flight boot**。
+  Sony BH905ND69G停fastboot；主机两条旧bash仅tail旧日志，不持有串口；Mac已有autobuild暂停机制保留。
+  原运行完整复制到 `research/evidence-20261107-v671/`：390文件/162459206字节，逐文件SHA核对，TEMP原件保留。
+- v671扫描契约720×1280/BGR24/2160、CPU direct0/boot scan/kick0/norpm。
+  同一UI的SHADOW/SCAN共有8000有效RGB采样，mean/max delta均0；红色时钟在原CA surface中已有。
+  校色图与UI对照不是同一内容；缺失日志块透明，只比较共同有效样本。这个结果仅定位颜色出现阶段，不证明锁屏正常。
+  image `34b9ea26f76cc5ce`、kernel `443d731dde52acc2`、token `073e5083ed231880`、参数597字节、watchdog900s。
+  日志SHA `a3c14e837513962d4b21760e855ae971bc95d59620145c820bc97a268468d44f`。
+- Mac主源码为v671，build.rc=0；不要运行旧installer覆盖。下一步只读固定Wallpaper/PosterBoard偏好并检查上层CPU合成。
+  GPU仍norpm，RPM常电域死锁尚未恢复；gl5未重刷、无新userdata覆写授权。目标active，保留旧基线与全部证据。
+
+以下较早的当前状态段均为历史记录，旧PID/session不应恢复。
+
+## 当前状态（2026-11-07 19:50：v668电量读回通过，v669完善自动输入）
+
+- v668单发已返回：一次RPC37.672s含30s健康，PID72828/session55505与所有worker退出；Sony健康fastboot，无in-flight boot。
+  独立读入口实际可用：RTC raw421713可读但不是校准UTC，日期仍用标明来源的host-reference。
+  PMI8998 FG3/MSOC读回100%/4276mV/external1；按键线程无read-error；默认F12/rails80/80/reset_ready1通过。
+  真实手指/按键按压仍需用户回家验证；GPU仍norpm。
+- 证据research/evidence-20261107-v668，日志SHA533487c67d7ef49d；image34810943797df53f/kernelb4ab50488d6c7eb9保留。
+- v669只改RMI固定上滑匹配已验证HID：360,1200→360,400、432ms；增加一次键初始读回与电池模式变化时的mA/温度有效标记。
+  安装先因CRLF校验中止，未改源；已保留行尾后安装成功。19文件审计通过，Mac build session74355正在进行。
+  当前Mac主源v669，源/patch/构建在research/lilac-peripherals-v669，不运行旧installer。
+- 音频/WiFi/USB网络已核对真实路径与接口，见research/lilac-peripherals-20261107/AUDIO-WIFI-NEXT.md；
+  未声称发声/联网，不能照搬Pixel4的RPMh/地址，也不能与现有CDC重复初始化DWC3。用户外出，goal active，gl5未重刷。
+
+## 当前状态（2026-11-07 19:41：v667已返回，v668有限读入口构建）
+
+- v667一次RAM/一次RPC37.719s含30s健康完成；PID83340/session12717已结束，Sony健康fastboot，**无in-flight boot**。
+  RTC服务实机ready，source=host-reference/raw0，实拍锁屏日期11月7日（仍系统默认时区）。
+  默认触控无需pmic诊断参数即read rails@1=80/80/reset_ready1，PDT/F12 max719x1279成立。
+- 按键和电量读回失败已定位：sweet_spmi_read只放行旧PM6150 SID0电池地址，Sony新RTC/键/FG3被拒，未声称硬件读回通过。
+  v668保留原接口限制；新增sweet_lilac_pmic_read，仅放行已核对的状态寄存器，转到PPID+低8位偏移观察读。
+  无新增PMIC写入/任意用户命令；52项ASan/UBSan包含读范围/时间/ADC检查通过，19文件审计通过。
+- Mac主源已是v668，build session88842进行中；源码/patch/manifest在research/lilac-peripherals-v668。
+  v667源码/内核2752ee256e252cce/image689b81ac7cc73e2b保留；证据research/evidence-20261107-v667。
+- 用户仍外出，真实手指/按键/试听等留待回家；主页v664实拍仍有效。GPU继续norpm，音频/WiFi依赖还在离线核对，goal active。
+
+## 当前状态（2026-11-07：用户外出，v667外设离线修复构建）
+
+- 用户已说明外出，真实手指/按键测试留待回家；又授权先修其它外设。目标保持active，继续原主页/GPU/触控工作。
+- v666构建与完整镜像审计通过，但19:04发起时guard patch rc1，**boot_dispatches=0**，没有新XNU靴。
+  已核对无reader，Sony健康fastboot；按手册仅-s BH905ND69G reboot bootloader一次，重新健康。
+  当前**无in-flight boot**，不把失败入口当已启动，不盲重发旧镜像。
+- 发现旧sweet_keys/SweetBattery为PM6150/Redmi配置，Sony实际PM8998/PMI8998；已用编译后的stock DT与Sony4.4驱动核对。
+  真实RTC SID0@6000，电源PON@0810，音量GPIO5/6；FG3 SID2 SOC4000/信息4100，约2700mAh。
+- v667已安装：只读PMIC RTC+缓存时间/标准IORTC与PE转发；host-boot-reference显式回退，不写PMIC时间/闹钟。
+  PM8998按键只读/20ms去抖/失联松键；PMI8998真实MSOC/镜像ADC/电流/温度/充电状态，失败标记回退。
+  新增LilacPMICUtils.h，启动钩子与编译配置。PON/halt_restart函数字节未改；18文件源码审计通过。
+- 41项ASan/UBSan RTC翻转/缓存时钟/ADC/SOC/GPIO/充电检查通过；Mac完整build session73202进行中。
+  源/patch/stock-peripherals.json/测试在research/lilac-peripherals-20261107；当前Mac主源为v667，不能跑旧installer。
+  音频(WCD9335/Tasha/ADSP)与WiFi(WCN3990)路径正离线核对，未声称已经发声/联网；GPU仍norpm，gl5未重刷。
+
+## 当前状态（2026-11-07 19:00：v665已收尾，v666默认触控修复构建）
+
+- v665600s观察结束，无新手指事件，按原协议一次RPC37.547s含30s健康；PID68384/session4340已结束。
+  手机BH905ND69G健康fastboot，**无in-flight boot**。F12初始化恢复但真实手势未验证，RPM投票实际被跳过。
+- 证据research/evidence-20261107-v665，日志SHA7942037b1402ceda；报告EXCHANGE-V665-TOUCH-2026-11-07.md。
+  主页v664的实拍不变，GPU仍norpm；gl5未重刷，目标active。
+- v666仅改sweet_touch_rmi4.c：普通启动也只读USID1 L28/L14使能，均成功/on才释放GPIO89。
+  无新增供电电压/归属写入，无固件刷新；11文件源码审计仅触控C变化，源SHA4312dd84b21e87e2。
+  Mac build session89187正在进行，已强制删sweet_touch_rmi4.o；旧kernel9af/source7f332均保留。
+- 主机serial_worker仅增加已核对的固定swipe命令：由当前RMI扫描线程排队执行单次上滑。
+  不提供任意参数/命令；只在LIVE/触控就绪后经当前worker发送，避免定时重复手势。
+  v666源码/patch/构建/入口在research/lilac-touch-v666；完成构建/镜像审计后再一次验收。
+
+## 当前状态（2026-11-07 18:54：v665 F12恢复，等真实手指验证）
+
+- v665仍在同一XNU靴：PID68384/session4340，TEMP/lilac-v665-power-20261107-184739，COM17单worker。
+  token0e9d5d3f0fa0176e/actual watchdog900s匹配，不能发第二镜像或另开COM。
+- 新证据：L28@1 en0x80/L14@1 en0x80；GPIO89 reset-release后XFER rd0/v0xcf，PDT entries5，
+  F12 q0=3/c8=0/c20=7/c23=9/c28=e，max719x1279/10 objects/8-byte reports，空闲n0与HB持续正常。
+- 因真实触控电源轨已经on，sweetrpmvote1分支被rail_on跳过；本次**未验证RPM恢复**。
+  修复关联到pmic28读回供电并释放GPIO89；当前默认CPU配置缺失该动作，需要保留正确复位入口。
+- 合成输入sweetswipe0；已异步请求用户在Sony上真实上滑并点按Settings。尚未新手指事件，
+  不能把F12初始化当真实触控操作验证。300s按相机协议自动留样已完成，仍按600s观察上限正常RPC收尾。
+  主页v664已有实拍；GPU仍norpm，goal active，gl5未重刷。
+
+## 当前状态（2026-11-07 18:49：v665供电探针一次运行）
+
+- v665已一次RAM启动，guard patch2/2、boot_once rc0；手机当前XNU，不能再发镜像或另开COM。
+  PID68384/session4340，TEMP/lilac-v665-power-20261107-184739；COM17单worker，LIVE token0e9d5d3f0fa0176e匹配。
+- 重用已验证主页的v664内核9afcabcba6ebdafe；仅加sweetpmic28=1/sweetrpmvote=1/sweetrmi4dbg=1，
+  取消合成输入(sweetswipe=0)，watchdog900s。imagec0597b06929c50be，591字节完整参数。
+  源码再审计/完整payload字节重建/shim/ADT/五blob/离线入口通过；GPU仍norpm。
+- 目的为定向恢复/诊断真实触控供电与RPM，未扫描其他I2C地址、未刷新触控固件。
+  当前尚等60s触控线程开始。观察上限600s，遇实际失败留证后token请求一次RPC，30s健康再结束。
+- request-return.json使用本靴token0e9d5d3f0fa0176e/action=return/reason；原LongOps负责正常返回。
+  主页已由v664实拍证明，硬件触控与GPU验证仍未完成；goal active，gl5未重刷。
+
+## 当前状态（2026-11-07 18:43：真实主页已实拍，v664已安全返回）
+
+- v664一次HID合成上滑后出现真实SpringBoard主页（应用图标/小组件/搜索/Dock），画面清晰。
+  核对pref parsed1/20H392与dm0/wrappers0；迁移状态已跨正常关机保存。
+- 单次RAM boot/一次RPC，含30s连续健康38.391s；主动返回reason=home_and_xf8_swipe_captured。
+  PID83368/session3299与所有worker已结束；手机BH905ND69G健康fastboot，**无in-flight boot**。
+- 证据research/evidence-20261107-v664/home.jpg、日志SHA10d23f8ecc179a50，报告EXCHANGE-V664-HOME-2026-11-07.md。
+  image93ebbb76e11b2cbd/kernel9afcabcba6ebdafe/token85317c97d70c4d74保留。
+- GPU仍norpm，未验证FPS/GPU；RMI4仍全零PDT/noF12/F11，不能把合成输入当真触控。
+  v483硬件触控基线的sweetpmic28=1、sweetrpmvote=1在当前CPU配置缺失，下一步定向供电/RPM探针。
+  Mac当前源码为v664（SweetHID xf8 + v663原生FP限时），gl5未重刷，目标active、剩硬件验证未完成。
+
+## 当前状态（2026-11-07 18:37：v664单次RAM运行，等上滑验收）
+
+- v664已一次RAM启动（18:35:26，guard patch2/2、boot_once rc0），手机现在XNU。
+  控制器PID83368/session3299；TEMP/lilac-v664-home-20261107-183522，一个COM17/VID1209PID1 worker读写。
+  不另开串口、不再发镜像。LIVE token85317c97d70c4d74已核对，actual watchdog1800s。
+- image93ebbb76e11b2cbd，kernel9afcabcba6ebdafe；550字节完整参数，HID合成上滑180s一次。
+  10文件审计、Development构建rc0、全payload字节重建/shim/ADT/五blob与离线入口均通过。
+- 本靴迁移pref已经parsed1/value20H392，wrappers0；FairPlay两种原生限时仍命中。
+  RMI4仍noF12/F11，硬件触控未验证；正等xf8修正后的HID合成上滑与真实主页实拍。
+- LongOps观察上限1400s，300s自动留样；可向运行目录request-return.json写
+  token85317c97d70c4d74/action=return/reason（<=120字符），原控制器留证后一次RPC并检查30s健康。
+  手机仍in-flight boot，源/产物research/lilac-home-v664；目标active，GPU仍norpm，gl5未重刷。
+
+## 当前状态（2026-11-07 18:30：迁移已完成、锁屏实拍；v664构建中）
+
+- v663单发完成：原生FP1200返回发送超时10000004，locationd继续，包装进程180/257/275/313正常退出。
+  迁移pref parsed1/value20H392，datamigrator98自然exit0/shutdown0，dm0/wrappers0，SpringBoard离开check-in等待。
+- 实拍清晰iOS锁屏（时钟/相机/上滑条），**尚未主页**。证据research/evidence-20261107-v663/lockscreen.jpg。
+  一次RAM boot/一次RPC，含30s稳定36.859s；日志SHAdd116edc47bb0b3f。手机BH905ND69G健康fastboot，所有reader已退出。
+  gl5未重刷；GPU仍norpm。报告EXCHANGE-V663-LIVE-2026-11-07.md。
+- 本靴RMI4 PDT全零/noF12/F11，真实硬件触控未恢复；不要引用旧里程碑当本靴结果。
+  显示xf8为整幅缩放，但SweetHID把>=4都当作转置。v664仅修SweetHID的xf8归一化与合成上滑方向，
+  原生IPC/显示/RPC/PON维持v663；10文件源码审计仅SweetHID变化，源SHA50b825fd31fe2e9a。
+- Mac手动build session61868正在构建，已强制删SweetHID.cpo；目前没有in-flight boot。
+  新版计划watchdog1800s，一次180s HID合成上滑，真实主页/相机验收后由现有LongOps token请求正常RPC返回。
+  源/patch/构建在research/lilac-home-v664；不重跑旧installer，不在构建完成前发镜像。
+
+## 当前状态（2026-11-07 18:14：v663已单次RAM启动，正在观察）
+
+- BH905ND69G已一次RAM发送v663，guard patch2/2、boot_once rc0，18:14:01进入观察。
+  控制器PID69096/session59080，TEMP/lilac-v663-probe-20261107-181356；一个worker负责CDC读写。
+  这是in-flight boot；不要另开COM或再发镜像。gl5保持，目标active、未进主页、GPU仍norpm。
+- 本机ObjC method list证明CLMescalSigner initInSilo: IMP1001e28e0；v662新返回链
+  1000c6f60→1000dc2b4→1000f3df4→1001e2928，接到FairPlay硬件信息初始化。
+  原生常量1013ebbe0读回(0,1200)，complex64/220/desc1；证据FP1200-EVIDENCE.md与JSON已保留。
+- v663只扩展两处IPC文件：默认关；开启后限定locationd原生FP1203与FP1200的精确无期限请求，
+  使用真实send/receive超时，未读取OOL加密载荷。567项ASan/UBSan边界通过；9文件源码审计仅两处变化。
+  Debug构建rc0，kernel bffd57f52fe31a50；镜像42cab1ab3ff634e2、token9b5604c83d3de704、549字节、600s。
+  实际payload逐字节重建、shim/ADT/五blob与离线入口审计通过；源码/产物在research/lilac-fpwait-v663。
+- DroidCam按override→AF→2s→MJPEG恢复验证，46帧、无单帧兜底，Sony蓝灯实拍。
+  TEMP/lilac-v663-camera-check-2kucmzk6；当前自动采集早期45s与最终视频，之后一次RPC与30s健康验收。
+
+## 当前状态（2026-11-07：v662限时命中，仍在推进主页）
+
+- 已完成v660/v661/v662单发验收并各一次RPC回fastboot，连续30s健康；全部读取器已退出。
+  当前BH905ND69G停fastboot；gl5未重刷，目标active，未进主页，GPU仍norpm。
+- 本机locationd指针表已直接接到FairPlay版本/fallback服务与MIG1203，统一解码状态w22=0x28a。
+  本地证据research/lilac-runtime-20261107/fairplay-table-link.json；请求常量1203实际读回。
+- v660标量/严格header匹配漏掉真实请求；v661消息头诊断+原生库反汇编确认voucher与2-vector封送。
+- v662支持解包后的24/60与128-byte内aux及合法voucher，22项ASan/UBSan边界检查通过。
+  实机candidate显示id1203/bits131513/vector1，bounded cap_ms2000命中；id1025没有被限制。
+- locationd已离开原MIG1203，但转到preferred1000c6e9c：complex请求send64/recv220/descriptor1，
+  回复1300，对应MIG1200；CoreLocation包装进程仍等回复，迁移pref parsed0/matches0，不能算完成。
+  原生反汇编locationd-after1203.asm保留在Mac研究目录；下一步先确认该调用也属于FairPlay再定向处理。
+- v662 SHA78ae968aad1ad29e，token5e76f450de95a4df，日志SHA08b1af92ac151597，RPC37.203s含30s稳定。
+  源/构建/manifest/实际五blob审计在research/lilac-fpwait-v662；v660/661对应目录保留。
+  原始记录research/evidence-20261107-v660/-v661/-v662。
+
+## 当前状态（2026-11-07 15:45：v659诊断已收尾，继续推进目标active）
+
+- v658约65min实机、63min晚期新栈与实拍已归档；194000次swap后停帧，进度条已满，
+  无主页，CoreLocation迁移等待不变；RPC一次39.625s含30s健康fastboot。
+- v659诊断一次启动/一次RPC完成，PASS仅代表诊断目标，不代表UI/GPU完成；
+  UUID resource_kr=0，多组timed主线程在CFRunLoop；平台UUID资源等待已被本轮证据排除。
+- locationd主线程等串行silo，t2阻塞于本机locationd的MIG函数（preferred VA1000c7474）：
+  send24/recv60、option3、timeout0；回复校验1303，指向1203请求。
+  fairplayd.H2约每10s exec并status0/signal0/shutdown0自然退出，未响应等待方。
+- 原始调用者1000d77c0含版本服务查找失败1102后的fallback；本机二进制确有
+  95/107编码的com.apple.fairplayd.versioned与com.apple.fairplayd字符串，索引/调用链正在核对。
+  下步为定向不可用服务失败/有限等待修正；不跳过全部迁移、不伪造密钥或成功结果。
+- v659 RPC36.922s含30s健康窗口；手机BH905ND69G健康fastboot，全部本轮控制器/worker已结束，
+  无in-flight boot。gl5未重刷；GPU仍norpm，目标未complete。
+- 证据research/evidence-20261107-v658与-v659；v659日志SHAbb5f6e748e62fc80。
+  源/构建/字节审计/符号化/反汇编在research/lilac-runtime-20261107。
+
+## 当前状态（2026-11-07 15:36：v658晚期已收证，v659诊断正在运行）
+
+- v658单靴约65min；194000次swap后停帧，采样继续；约63min新栈仍是CoreLocation迁移同步等待。
+  实拍单个清晰logo/已满进度条，无主页。主动RPC一次返回，ACK+连续30s健康fastboot，39.625s。
+- v658原/重接日志、录像与照片归档research/evidence-20261107-v658，日志SHA82025c9f4c2ae5c。
+  结果REVISE/post63_corelocation_captured，是正常诊断收尾；原相机退出不代表手机重启。
+- v659探针已一次RAM发送，patch2/2，SHAeb74584a175de3ea，tokenf28c0f84f67f9ba9，
+  kernel ae15dc6c98dba960，529字节完整参数，600s；CPU/RGB888/2160/kick0/norpm保持。
+  当前手机在XNU；控制器PID83396，TEMP/lilac-v659-probe-20261107-1535，单worker持有串口。
+- 只改sweet_sample.c：加入locationd/timed/configd/cfprefsd/fairplayd及退出日志；
+  原生IOBSDGetPlatformUUID查询限定10ms，记录状态，不写身份/不输出UUID值。
+  编译0，reviewed源审计、shim/ADT/五GPU blob实际字节与离线入口验证通过。
+- 等本靴服务栈确认UUID等待或FairPlay等支路后再实施修正。目标继续active，未宣称主页/GPU完成。
+  源/patch/manifest/计划在research/lilac-runtime-20261107；不另开COM、不发第二镜像。
+
+## 当前状态（2026-11-07 14:44：目标推进中，同一v658已重接）
+
+- 用户已设置继续推进目标；本轮保持目标为进iOS主页及后续GPU/触控/全核验证，未宣称完成。
+- v658 `cff4cf377b0e7699` 已一次RAM启动，patch2/2，COM17、LIVE token
+  `1c1574389792c581`匹配，实际auto-reset deadline7200s。当前手机在XNU，**不是fastboot**。
+- 原主机控制器因14:33相机服务拒绝连接而退出，**没有发送RPC，没有第二次boot**。
+  用户恢复DroidCam后159帧实拍成功。14:42只重接当前CDC，原token再次匹配，回放当前靴日志。
+- 当前控制器PID75828，运行目录`%TEMP%/lilac-v658-resume-20261107-1442`；
+  源目录`%TEMP%/lilac-v658-live-20261107-1428`。resume_current.py不含patch/boot，
+  接回剩余观察窗口（最多90min）后RPC返回；继承分段相机与sample/frame。
+  串口仅该worker持有；不要另开COM或发第二镜像。需要提前正常返回时，向运行目录
+  request-return.json写当前token/action=return/reason，先留相机/日志再走原RPC。
+- 分段抓图失败现保留串口；最终缺画面时记录STOP并在token验证后正常返回。
+  控制器26项回归通过（含有/无LIVE时相机失败），重接源记录离线验证通过。
+- 旧v655新栈符号化确认lsd在`_runServerMainRunLoop`，不能继续照搬旧JournalRecovery结论；
+  SpringBoard在BKSSystemShellService check-in同步等待，backboardd对应线程在DMPerformMigration。
+  正追DataMigration内部等待链。实际ADT已有固定ECID/chip-id；未改root/gl5。
+
+## 当前状态（2026-11-07 14:20：v655 CPU显示与单轮RPC实机通过）
+
+- 用户授权实机后，v655 `6f9a1433708afe8f` 已单次RAM启动：patch2/2，
+  boot_dispatches=1；COM17/VID1209PID1，LIVE token `9b7802e7a4415eed`匹配。
+- **CPU实际扫描成立**：RGB888/2160、src9d400000、fmt2243f、unpack20001、
+  op80000000、qop0、kick0；洋红/青探针均实拍满屏。探针结束后CA显示
+  单个清晰Apple logo与进度条，未见v653的重复logo/行错位。
+- **主页尚未出现**：三组新SMP采样；dm=1 wrappers=1 lsd=1 installd=1 mg=1，
+  migration pref parsed0/matches0。一个wrapper自然退出不代表迁移/LS完成。
+  本轮仅约4min，不能替代60–70min后的晚期栈；GPU仍norpm，未验证GPU/FPS。
+- RPC一次ACK→DRAIN→正常关机→PON06→fastboot，包含30s稳定窗口共37.06s；
+  本次未复现E1F4。手机健康停在BH905ND69G fastboot，控制器及子进程已结束。
+  gl5未重刷，v656–v658未启动。
+- 用户要求按Sony串号继续，已核对本地xperable二进制固定筛选0fce:0dde，
+  Google HA2A1PT2为18d1:d00d。新增显式`--verified-sony-only`入口：工具SHA、
+  唯一Sony USB与可读精确串号都必须匹配；默认guard仍要求全局唯一设备。
+  8项选择回归通过，Windows路径使用cygpath；审计见research/lilac-v655/SONY-SELECTION-AUDIT.md。
+- 报告：`EXCHANGE-V655-LIVE-2026-11-07.md`；原始串口、两段MJPEG、照片与
+  结果在`research/evidence-20261107-v655/`。串口SHA `4237eaab145a5676`。
+
+## 当前状态（2026-11-07：v653反馈后，CPU原始扫描A/B已备）
+
+- 已读 `EXCHANGE-TO-MASTER-2026-11-07.md` 与 `research/evidence-20261107/`。
+  v653/gl5实机80min未出UI，direct2未出可见新帧；RPC两次返回，首次约10s后
+  E1F4，第二次稳定。手机状态沿用用户反馈：BH905ND69G健康fastboot，未再碰设备。
+- 显示boot实值：0x9d400000 / RGB888 /2160 /fmt2243f /unpack20001 /
+  source-op80000000。前版BGRA初始化清过source-op/QSEED；新v655保留所有
+  boot寄存器，只CPU缩放并打包BGR24。默认RGBA surface独立shadow，不写3-byte扫描buffer。
+- v655 RGB-native `6f9a1433708afe8f`（kick0）；v656 RGB-kick
+  `293ed8869464c0b6`（仅加kick）；v657 BGRA CPU回归 `01975d4b63c5fcd7`；
+  v658 RGB长跑 `cff4cf377b0e7699`。短轮600s、10Hz请求，长跑7200s无probe。
+  新kernel SHA `d7701b31e6602bab`，参数529/530字节，未上机。
+- **证据修正**：旧samples interval10×max40，只覆盖前约400s；不能当80min
+  以后栈。早期lsd主线程JournalRecovery等queue，worker生成内置App安装身份时
+  MGCopyAnswer(UniqueDeviceID)等待。installd与MobileGestaltHelper均启动过一次。
+- 新 `sweetsample=bootdiag`：9类进程，interval60,max150，按需sample可用；
+  SMPBT续行避免400-byte打印截断。只读SystemVersion/迁移pref与候选DB，
+  输出migration_version_matches(pref_only)、进程计数与退出请求status/signal/
+  shutdown标记。退出/偏好不单独证明LS建库完成；新晚期栈才用于下一步判定。
+- RPC增加actual-reset原子仲裁、PM source记录、请求后120s软件回收期限；
+  主机等连续30s健康fastboot才继续。E1F4原因未确定，不靠盲加ACK延迟宣称修复。
+- Debug编译、CPU整幅BGRA→2160 BGR24与plist ASan/UBSan/60000变异、
+  controller首次fastboot后掉线回归通过。原证据/旧保留镜像SHA一致，gl5未重刷。
+- **先单发v655**并在前三分钟抓45s MJPEG探针，再看CPU CA；只有CPU扫描确认
+  后才跑长程。交接/判定树：`EXCHANGE-FROM-MASTER-2026-11-07-v655.md`。
+  源/patch/manifest/plan：`research/lilac-v655/`。本轮仅离线，不操作COM/相机/UFS。
+
 ## 当前状态（2026-11-07：串口主动返回 / 闭环离线版）
 
 - 用户要求今晚依然离线，明早自己测试。本轮未打开手机、COM、相机或 UFS；
@@ -5625,6 +7562,30 @@ cd unlock && ./xperable.exe -B -U -s 0xf49880 -x -4 -6   # ABL 运行时补丁�
 
 ## 变更日志
 
+### 2026-11-08 v695真实固件校验与AP端bootstrap
+- Stage1 VM解包/MDT/PIL1-2-5接口实机通过，PON06返回37.422s；stage2锁3/AP-out/descriptor/TX FIFO真实建立，返回37.156s。
+- 每轮单download/boot/RPC、retries0、完整FINAL_DRAIN/健康30s；手机健康fastboot，无残留worker/in-flight。
+- 两份原始归档逐SHA保存；未认证/启动DSP、未输出音频、GPU完整UI未达，整体目标不缩小。
+- 冷启动顺序/错误收尾/APR token主机代码已准备，内核适配与设备验证仍待完成。
+
+### 2026-11-08 v694 AP–ADSP实际空通信状态与安全回程
+- v11布局与AP–ADSP头实机正确读取，两次确认无private条目、8个固定global状态未分配；不能接retained音频后端，尚未证明ADSP电源状态。
+- 一次PON06 RPC/完整FINAL_DRAIN/健康30s返回37.609s；373个原始文件逐SHA归档，手机健康fastboot，无in-flight。
+- 原PASS限定为探针读取/回程；GPU完整UI、音频输出、WLAN/蓝牙等保持未验收。
+- 冷启动契约解析到Sony PAS1/pil-tz-generic、共享smpa1 level代理与SMP2P ready/fatal等位，固件仍未加载/认证。
+
+### 2026-11-08 v693 SMEM v11真实分区表与正常自动回程
+- 实机两次共享头/TOC稳定读取，SBL v11/12项；ffff全局heap/TOC及AP–ADSP等分区已明确，未读私有数据或操作外设电源。
+- 保留原STOP/metadata_valid0，通过独立报告解释全局/TOC类型误判；不能将其作为音频/WiFi或GPU通过。
+- 一次PON06 RPC/完整FINAL_DRAIN/健康30s返回37.437s；364个原始文件逐SHA保存，Sony健康fastboot，无in-flight。
+- Sony ADSP签名固件12头/非空段完整且长度匹配，26MiB跨度符合保留区；可重定位，未加载/认证/运行。
+
+### 2026-11-08 19:46 v692 GPU状态栏实机确认与Sony SMEM契约
+- 不改kernel/GLES/allocator，只组合v691真实ABI状态栏适配；GPU相机Radar红栏消失、电池绿色正常。
+- 5MiB纹理BO仍12次失败，原REVISE保留；一次PON06 RPC/完整FINAL_DRAIN/健康30s自动回程39.75s。
+- 原377文件逐SHA保存到research/evidence-20261108-v692-gpu，Sony独立确认健康fastboot，无旧worker/in-flight。
+- Sony编译DTB离线解析86000000/2MiB SMEM与ADSP/ICNSS参考；没有读私有分区或初始化音频/WiFi。
+
 - **2026-10-24 中午**：**Android 复活 + 异常向量首次捕获 + 向量表 bug 修复。**
   - **系统修复**：FBE 密钥体系损坏（`ro.crypto.state` 空 → zygote 死 →
     "Docomo 使用说明"其实是 chargemon 残影，不是向导）→ `fastboot format
@@ -9922,3 +11883,282 @@ SWEET FB: swap 3..57 ... ; 1000/2000 swaps 计数正常
   RPC 后 E1F4 竞态）。
 - 手机现状：fastboot（BH905ND69G），USB 健康；RPM 仍死锁，GPU 待拆电池
   或 ship-mode 后恢复。
+
+## 变更日志（2026-11-07：v653证据回执到v655 CPU扫描）
+
+- 读取6ccf47f0交接与串口/RPC/相机证据；确认旧采样仅前400s、LS JournalRecovery队列与MG UniqueDeviceID等待，installd/helper已启动。
+- 准备RGB原始扫描/shadow/BGR24 A/B、源寄存器诊断与probe；长程9进程、按需sample、SMPBT续行、pref-only标记与退出请求/shutdown区分。
+- Reset仲裁/PM source、RPC120s回收、30s稳定返回；E1F4仍待实机。Debug编译与离线验证通过。
+- v655/v656/v657/v658 SHA6f9a1433708afe8f/293ed8869464c0b6/01975d4b63c5fcd7/cff4cf377b0e7699，均未上机；gl5/旧证据/基线保留。
+- 交接EXCHANGE-FROM-MASTER-2026-11-07-v655.md，先单发v655验CPU，再用晚期新栈决定LS改动。
+
+## 变更日志（2026-11-07 14:05：v655准备与唯一设备校验停止）
+
+- 阅读AGENTS/HANDOVER/v655交接与摄像头协议，核对最终镜像SHA、健康Sony端点与相机基线。
+- 控制器唯一设备检查发现隔壁HA2A1PT2也处于fastboot，在patch之前拒绝；零内核发送、零RPC，进程已收尾。
+- 等用户断开隔壁USB后继续原定单发v655；不更改guard，不触碰隔壁设备。证据在research/evidence-20261107-v655-preflight。
+
+## 变更日志（2026-11-07 14:20：v655单轮实机与Sony目标选择）
+
+- 用户指示fastboot按BH905ND69G选择；核对实际USB与本地二进制固定VID/PID，增加显式严格Sony入口并保留默认独占模式，8项回归通过。
+- 新核验脚本首次因MSYS路径转换在xperable调用前停止，零patch/boot；修正cygpath并验证后，实际仅一发v655、patch2/2。
+- 相机遵循override→AF→2s→MJPEG，早期913帧、末尾162帧，抽帧均rotate90；满屏洋红/青与单个清晰CA启动logo/进度条成立。
+- RPC一次成功，37.06s包含连续30s健康fastboot；600s watchdog未用于本次返回，未复现E1F4。
+- 仍无主页，三组新样本及pref/counts/自然退出/关机退出已归档。GPU禁用、迁移/LS仍待长程；gl5保留，未发送v656–v658。
+- 原始证据与日志SHA校验见EXCHANGE-V655-LIVE-2026-11-07.md和research/evidence-20261107-v655；所有本轮进程已收尾。
+
+## 变更日志（2026-11-07 15:45：v658晚期与v659服务诊断）
+
+- 用户继续推进目标；v658只启动一次，相机服务关闭使原观察器退出，用户恢复后只重接同靴CDC，未重发boot。
+- 修复分段抓图失败连带终止串口；最终缺图仍记STOP并沿已验证LIVE正常返回。控制器26项回归通过。
+- 63min新栈/实拍证明CoreLocation迁移同步等待；lsd已是服务循环，不能照搬旧JournalRecovery结论。
+- 只修改sweet_sample.c，加入五类服务/退出诊断与10ms原生UUID查询；编译、源/镜像/ADT/五blob审计通过，v659 eb74584a175de3ea。
+- v659实机UUID状态0、timed运行循环，locationd无期限24/60 MIG等待与fairplayd.H2自然退出；定向修正仍待实现验证。
+- v658/v659均一次RPC返回且健康30s，39.625/36.922s；当前手机fastboot，无运行中的本轮进程，gl5保持，目标active。
+
+## 变更日志（2026-11-07 18:11：FairPlay1200定位与v663待验）
+
+- 本机ObjC/fixup/新栈与1200常量已连到CLMescalSigner硬件信息初始化；见FP1200-EVIDENCE.md。
+- 只对locationd的两个精确无期限FairPlay封包加原生超时；567项边界与9文件审计通过，内核编译中。
+- 已核对Sony健康fastboot与DroidCam录流；尚无v663设备启动，目标active，gl5与GPU norpm保持。
+
+## 变更日志（2026-11-07 18:30：v663锁屏与v664输入映射）
+
+- v663原生FP两请求限时后迁移正常完成、datamigrator自然退出，清晰锁屏实拍；一次RPC36.859s含30s健康。
+- 当前RMI4全零PDT，未验证硬件触控；HID的xf8整幅显示映射与上滑方向已定向修正，v664构建中。
+- 全证据与报告已归档，Sony健康fastboot，无in-flight boot；目标active，未主页/未GPU。
+
+## 变更日志（2026-11-07 19:00：真实主页、F12恢复和默认复位）
+
+- v664真实主页实拍成立；一次HID上滑/一次RPC38.391s含30s健康，源与完整证据归档。
+- v665实际USID1两轨已on，GPIO89复位后PDT5/F12初始化恢复；未新手指事件，600s后一次RPC37.547s安全返回。
+- v666把真实电源只读检查放入默认触控启动，使GPIO复位不依赖诊断参数；仅此C文件变化，11文件审计通过，编译中。
+- 主机只新增固定swipe白名单，现有内核RMI线程执行；不扩大任意命令能力。GPU仍norpm，goalactive，gl5未重刷。
+
+## 变更日志（2026-11-07 19:50：外设读入口与自动验收）
+
+- RTC/键/电池按Sony DT移植，41项边界/完整编译通过；v667时间服务实际启动但原读API限制阻挡硬件读回。
+- v668独立有限只读入口保留旧保护，52项边界/编译/完整payload审计通过；实机MSOC100%/4276mV、RTC原始计数可读、F12默认复位正常，一次RPC37.672s安全返回。
+- 用户外出，真实按键/触控/试听留待回家；音频/WiFi/USB网络路径与缺口已归档。v669仅输入固定手势与有效状态日志，编译中，goalactive。
+
+## 变更日志（2026-11-07 21:45：真实触控与锁屏偏色证据归档）
+
+- v670修正实际720×1280触控坐标/48px底边并用workloop gate串行交接，真实手指和主页第二页实拍验证。
+- v671只加RGB/灰阶及原surface/缩放/扫描缩略图诊断；UI共同8000点RGB一致，锁屏时钟红色源于上层输出。
+- 按用户澄清，主页正常已确认，锁屏颜色仍待验；不声称偏色已修好。完整v671运行逐文件SHA复制归档，原件保留。
+- v671一次主动RPC正常返回，全部本轮设备worker退出，GPU仍norpm/gl5未重刷/goalactive。
+
+## 变更日志（2026-11-07 22:18：v672有限配置采集与真实音量UI）
+
+- v672只读固定颜色偏好与有限目录；68项sanitizer/5项传输完整性/22文件前后源码/实际镜像598字节参数与全部字节审计通过。
+- 首编译strstr接口错误已改为有长度限制的strnstr并完整编译通过，失败资料保留attempt1。
+- 用户真实音量加减，GPIO/HID down/up与音量HUD一致；真实上滑后同靴主页实拍正常，锁屏时钟红色仍待查。
+- 6份配置传输全部完整，没有显式红色时钟字段；默认材质底色white1/alpha0.5，继续核对上层动态材质/CPU路径。
+- 一次boot/一次RPC37.484s含30s健康返回；436文件完整归档，全部worker退出，Sony健康fastboot，GPU仍norpm/gl5未重刷/goalactive。
+
+## 变更日志（2026-11-07 22:48：GPU恢复短配置与自动打包）
+
+- GPU参数固定短配置默认关、显式参数优先；163项实际解析器检查与旧v651字节oracle通过，原GPU硬件序列逐字节还原一致。
+- 扩大GPU/头文件冻结审计至27文件，Mac强制重编/完整build0，v673实际596字节与全部payload/shim/ADT/固件通过。
+- 运行前自动刷新UTC/token/重建审计，保留项目路径保护；未确认电池断电时live在I/O前拒绝，离线回归通过。
+- 手机仍健康fastboot，未发新GPU镜像；RPM真实恢复待用户安排，时钟材质仍待查，goalactive。
+
+## 变更日志（2026-11-08 00:28：RPM实际响应、GPU启动与剩余显示问题）
+
+- v674被动快照发现游标已全0；v675限定VERSION收到实际ACK，推翻将拔电池作为唯一判据的做法。
+- 修正KHz误填Hz（CE85710/aggr300000）；移除四游标清零、允许有界排空TX接管并保留RX，失败不盲重试。v676实际三个clock ACK0并一次RPC37.641s返回。
+- v677实际RPM→ZAP→CP/fence→GLES EOP作业成功；GPU锁屏缺时间/日期，RMI初始化无后续，完整主页/触控/FPS未通过。
+- CDC约00:10断开，无RPC；独立确认安全fastboot，原因未证明。所有原记录保留、313文件SHA归档，goalactive。
+
+## 变更日志（2026-11-08：MMIO映射卡点、CPU时序对照与自动错误返回）
+
+- 接续v678 CPU阶段日志，F12/正常RPC通过并完整SHA归档；delay10 CPU最终主页通过，GPU delay10失败候选停用并独立健康确认。
+- 发现永久MMIO VA池仅8MiB，固定GPU/触控/CDC映射已约8.94MiB；v680仅SWEET扩32MiB与容量日志，31文件冻结审计/强制重编/完整build0。
+- v680 CPU/GPU实际读回33554432；GPU CP/EOP与F12/HB共存、上滑注入通过，映射等待停点解除。画面仍缺字，未确认GPU主页。
+- 可选ResourceLogPolicy确认BO NoMemory与IOSurface0x506级联，13项离线检查；实机自动一次RPC38.344s含健康，整轮123.929s，无手工返回文件。
+- v680运行完整SHA归档，原STOP/REVISE不改写；修正CP目标匹配，保持PON06/Sony-only/COM>=10/gl5与全部保留产物。
+- 手机最终健康fastboot，无in-flight；报告GPU-MMIO-AUTOLOOP-2026-11-08.md，v679分配器草稿未部署，goalactive。
+
+## 变更日志（2026-11-08 05:58：GLES状态、压缩RAM投递与启动故障观测）
+
+- 继承v681真实Mesa状态错误修复，完成v682失败原件归档，保留boot1/RPC0与独立健康事实，不改写成通过。
+- v683将32MiB HFS压到3807914B，限制输入/输出长度、完整zlib流/FNV/HFS头，普通虚拟md盘与生命周期；大镜像ASan/UBSan和完整build0通过。
+- v684修内核HFS设备路径契约，限定kernproc/hfs/md1..15/只读标志；38源审计与完整build0通过，GPU/PMIC/RPM/PON/RPC保持原源码。
+- 实机无blobCPU唯一一发应答超时，未见LIVE/CDC，后续E1F4；无RPC、所有worker退出，208文件逐SHA归档。gl5未重刷，新GLES未加载。
+- 新可选PnP startup watcher提前区分E1F4/无LIVE早退，20+3回放检查与既有15+15检查通过；不发恢复/重试命令。
+- 比对成功v682和失败v684的实际payload，入口/前64词/shim/bootargs位置/总长一致；备好console诊断预检，不把旧失败仅归因RAM大小。
+- 报告GPU-GLES-RAM-2026-11-08.md；用户确认满电，恢复fastboot状态待用户方便确认。目标active，GPU字体/纹理/主页实机验收未达。
+
+## 变更日志（2026-11-08 06:29：底层一次boot与已知CPU发送基线）
+
+- 源包/正在用的exe同SHA；Capstone与PE unwind定位test1实际两个strcmd调用，负应答进入第二次尝试；补上原工具次数审计缺口。
+- 新固定Sony libusb sender仅download/boot各一次，INFO只读、严格长度/SHA、无重发；记录API尝试/完成/ACK，异常日志不归零已发生的写入。
+- controller换新sender并保存wire报告，artifact绑定发送源码SHA；guard停用旧显式boot，保留原exe与补丁步骤。
+- 17+4相关离线检查与原controller/resource/startup通过，v685未上机、不重编内核，gl5未重刷/allocator冻结。
+- 按已知可启动镜像纪律准备v682 CPU新sender基线；新内核/RAM/GPU必须依次真实验收，历史成功缺wire数据不充作新链路通过。
+- 实际手机仍E1F4、无in-flight；报告BOOT-ONCE-TRANSPORT-2026-11-08.md，目标active，等待用户方便恢复fastboot。
+
+## 变更日志（2026-11-08 06:40：同一阻塞三轮审计收尾）
+
+- 重新核对实际E1F4/BH905ND69G，无CDC或运行worker；前两轮进展保留，当前控制通道仍未恢复。
+- 复验最终发送器/controller/入口源码manifest、候选镜像SHA及实际exe重试审计，没有把离线通过当实机完成。
+- 同一硬件控制通道阻塞已连续三轮，完整GPU目标仍未达，按blocked审计规则等待外部fastboot恢复；未再操作设备/刷写。
+
+## 变更日志（2026-11-08 下午：三轮实际发送/返回、E1F4与v686有界尾部发送）
+
+- 上午新sender基线与kernel58 CPU协议均download1/boot1/retries0、当前LIVE/F12及完整PON06回程，38.875s/38.25s含健康30s。
+- 压缩RAM实机inflate0/只读mount0/库FNV精确匹配，37.344s健康回程；原controller PASS保留，但缺最终RESET，GPU未发。
+- 补证patch miss后一次固件刷新进入E1F4，自动刷新路径已在设备API前退役。3份诊断归档逐文件SHA通过，DDR/PM不能补证或证明无异常。
+- 本次接续复核仍E1F4，仅离线。真实串口显示2.450949s断开，源码确认最终printf后立即硬件reset存在异步尾部发送竞态。
+- v686 opt-in 250ms完成游标屏障，不在关机线程操作DWC3，不改PON/PSCI字节；14项ASan/UBSan完成/超时检查、39源审计、完整Mac build0。
+- kernel588e11d8203897c5，CPU预检c9d5df192a99eff3/599字节，全部payload/五blob/shim/ADT审计通过；新入口要求重新CPU RPC后再RAM/GPU。
+- 新主机门槛保留真实ACK/健康fastboot，同时缺尾部停止、不继续发下一发；13项真实日志/nonce/乱序/缺口/控制器回放通过。
+- 报告FASTBOOT-RETURN-2026-11-08.md；gl5/全部备份产物保留，allocator冻结/v679不部署，完整GPU目标仍未达。
+
+## 变更日志（2026-11-08 15:32：当前健康fastboot发送门槛与GPU旧资源证据）
+
+- 复核Sony仍E1F4/无当前控制通道；上一goal轮为v686源码/编译/预检进展，本轮继续实际主机入口修复。
+- 修复报告与代码不一致：v686 live入口在patch/boot前强制当前Sony PnP + 连续30秒端点健康，最多90秒；失败不重新计时、不发恢复或boot。
+- 14项ready回放/入口组合与6项入口回归通过；真实只读PnP E1F4拒绝路径保存，patch0/boot0/RPC0/端点查询0/串口打开0。
+- 核对旧GPU串口SHA，169/39次真实BO失败与46/2条copy0x506共存于实际EOP成功；新GLES不能单凭错误隔离声称UI资源已恢复。
+- 新validation-ready-gate.json与gpu-resource-evidence.json保存；kernel588e11d8/GLES两库均未变，旧验证/原PASS/STOP保留，完整GPU目标未完成。
+
+## 变更日志（2026-11-08 15:38：新复跑三轮阻塞审计收尾）
+
+- 读取实际最近turn边界，核对用户11:32物理恢复后的三轮均再次停在E1F4；不沿用此前凌晨blocked计数。
+- 本轮完成当前30秒健康发送门槛、14项新回放/6项入口回归与实际零发送拒绝；15:38仍E1F4、无worker/in-flight。
+- 代码、镜像、日志统计和原记录均保留；没有可安全继续的当前控制路径，完整CPU/RAM/GPU实机验收仍未完成。
+- 保存blocked-audit-20261108.json，按三轮规则等待外部物理恢复fastboot；不重发/不刷新固件/不修改冻结分配器。
+
+## 变更日志（2026-11-08 15:46：Sony物理恢复，v686单次CPU协议开始）
+
+- 用户已回家恢复蓝灯fastboot，实际Sony-only/PnP/product核对通过，旧worker结束；本次新复跑重新计算阻塞审计。
+- kernel/当前host SHA与Mac39源审计通过；DroidCam完整112帧预检并确认全屏/蓝灯，按现有协议采集。
+- 开始v686 CPU protocol/console，先当前健康30s，再单次patch/download/boot、当前token正常RPC及完整尾部验收；RAM/GPU仍待门槛。
+
+## 变更日志（2026-11-08：v686 CPU完整尾部回程实机通过）
+
+- 用户恢复后的protocol单发1afc4fa6/token73ef550d实际download1/boot1/retries0，当前LIVE/F12及完整ACK/DRAIN/RESET/FINAL_DRAIN。
+- 一次RPC38.594s含连续30s健康fastboot，73908终止；独立Sony P114/0DDE核对通过，无in-flight。
+- 全部358文件/302979949B逐SHA归档，v686 package.completed通过；下一轮同显示参数只加入压缩RAM，GPU仍未发。
+
+## 变更日志（2026-11-08：压缩RAM CPU完整尾部通过，新GLES GPU开始）
+
+- 同kernel/同console单变量加GL-RAM-Z，实际inflate0/mount0/精确库FNV/F12，一次RPC39.828s含健康30s，末尾RESET与FINAL_DRAIN齐全。
+- 24760已结束，无worker/in-flight；364文件/316837030B归档，真实RAM CPU门槛通过，旧v685缺尾部记录仍保留。
+- v676实际clock ACK再次核对通过；下一GPU装载新GLES并启用现有resource-watch，失败正常0x06返回，仍不重刷gl5或部署v679。
+
+## 变更日志（2026-11-08：v686 GPU新库实际加载/自动识错返回与v687 2x对照）
+
+- 新GLES真实加载并通过RPM/CP/EOP/F12；仍缺时间日期，大BO失败后的0x505是真实资源错误，画面未通过。
+- resource-watch自动一次RPC38.968s/完整尾部/健康30s，378文件归档，保留REVISE；手机健康fastboot，无in-flight。
+- 证据明确有1125x2436 TexImage2D→12582912B BO失败；准备2x显示契约750x1624、DPI305，保留375x812 UI点和物理全屏。
+- v687只改显示文件及4个ADT uint32，allocator/RPC原样；39源审计/build0/1330141项ASan/UBSan通过，开始受控CPU协议后再进RAM/GPU。
+
+## 变更日志（2026-11-08：v687 2x CPU真实画布/完整回程通过）
+
+- 新kernelaaa97b28单发1cc4eb83/token1b1bf091，系统真实建立750x1624/BGRA/pitch3072面；点布局375x812与DPI305日志一致，无新statusbar-provider错误证据。
+- F12、一次正常RPC38.015s/完整尾部/健康30s通过；65924结束，363文件/301448270B归档，原记录保留。
+- 同2x进入RAM CPU验库/回程后才GPU；不宣称时间日期或真实GPU资源已修复。
+
+## 变更日志（2026-11-08：v687 RAM CPU通过与Radar状态栏警告）
+
+- 2x RAM CPU真实库/mount/F12与37.141s完整回程通过，384文件归档，62786结束、Sony健康fastboot。
+- 用户询问顶部Radar，实际照片确认rdar:45025538；UIKit状态栏布局不匹配，2x契约尚需真实用户态scale/bounds核对。
+- 下一GPU用于资源对照，不将红条或kernel点布局日志当UI通过；不重刷gl5、不动冻结分配器。
+
+## 变更日志（2026-11-08：v687全屏BO失败与v688只读UIKit测量）
+
+- 2x GPU真实BO从12MiB变5MiB但仍失败，图片缺时间日期；原init PASS保留，独立UI判定未通过，正常RPC37.984s返回。
+- 全部375文件归档；新主机识别无copy错误的连续全屏BO失败，8+15回放通过，kernel/RPC未变。
+- 只读georead69KB编译与RAM副本投递预检完成，读真实UIScreen/MG而不改答案；旧库/原镜像不变，下一CPU测量用597字节参数。
+
+## 变更日志（2026-11-08：真实UIScreen已对齐与状态栏provider兼容准备）
+
+- v688只读实测bounds375x812/scale2/native750x1624/nativeScale2与MG三键一致；37.453s完整回程，383文件归档，原记录保留。
+- 准备v689在严格对应的Unsupported配置下选择已有Split58 provider，不改系统几何或内核；先CPU验真实provider与画面。
+- Mac ObjC runtime模拟测试发现x86 CGRect需stret，按架构修复并保留失败样本；arm64库代码SHA不变，实际dispatch/其他屏幕测试通过。
+- 新CPU候选607字节/完整payload/旧main库FNV不变，仍待实机；GPU BO问题与真实主页未完成。
+
+## 变更日志（2026-11-08：v689真实接口不匹配，安全拒绝/回程）
+
+- 当前iOS类或ABI不匹配参考，保护拒绝启用，原STOP保留；37.359s正常回程/完整尾部/健康，55186结束。
+- 385文件归档，晚到request-return未影响已结束worker。本轮没有假定红栏已修，不放宽ABI检查。
+- v690改为只读真实类名/方法签名，70416B helper/新RAM预检通过，kernel/GPU allocator/RPC/旧GLES不变。
+
+## 变更日志（2026-11-08：实际iOS16四参数provider ABI与v691准备）
+
+- v690读出四参数selector与Split1125类，37.515s完整回程/健康；385文件归档，kernel及系统数据未修改。
+- v691依实际ABI传递visualProviderInfo，只对应Unsupported/Fallback配置选择正常Split1125，不改基本几何；ObjC运行时/其他屏幕/opaque info测试通过。
+- 新helper/RAM/CPU607字节预检完成，下一实机CPU检验，仍不宣称Radar或GPU已修。
+
+## 变更日志（2026-11-08：v691 CPU状态栏Radar修复实机通过）
+
+- 自然四参数选择nil→Split1125，照片确认红栏消失并恢复电池图标；基本UIScreen/MG数值不变。
+- 一次正常RPC36.984s/完整尾部/健康30s；380文件/159974649B归档，5534结束，Sony健康fastboot，无in-flight。
+- 报告RADAR-45025538-2026-11-08.md。仅CPU状态栏通过，GPU BO/文字/纹理/实际主页仍未通过，所有冻结与保留产物约束保持。
+
+## 变更日志（2026-11-09：v702 RX诊断与完整回程基础实机通过）
+
+- 从实际v701失败证据增加只读RX最后帧诊断，并给LOOP标记加前置换行；GLINK/APR拒绝算法、PON06/SCM/RPC控制流/GPU allocator保持。
+- C++/C实际适配ASan/UBSan、六服务合成控制流、坏包/游标/回绕/不重发/关闭后释放检查通过；严格回程主机回放仍拒绝旧v701混行日志，原STOP保留。
+- v702 kernel5d60ff3d build0/52源审计；private实机两次快照/F12通过，一次RPC37.719s含健康30s/完整FINAL_DRAIN；376文件逐SHA归档。
+- Sony独立0DDE/OK、无device worker/in-flight；下一单发APR取真实拒绝帧。相机为诊断console叠字，不作GPU/画质验收；实际声音/GPU完整UI/无线等仍待完成。
+
+## 变更日志（2026-11-09：真实ID0与Sony原生复用卡点推进）
+
+- v702抓到有效16B INTENT/size128/ID0被本地空槽假设误拒；原REVISE和376文件保留，37.547s完整自动PON06回程。
+- v703改独立occupied状态/512有界表；主机边界与不重发检查通过，kernel aa562cd3。同kernel private实机PASS/37.312s/373文件归档。
+- v703 APR实机64KiB工作区、LINK_READY及一次GET_STATE/intentID0发布成功；随后command14/RX_DONE_REUSE误拒，未消费其后数据。原REVISE/36.907s完整返回/372文件归档，不称APR回复或声音通过。
+- Sony源码证明原native v1在command14直接表达reuse，bit2仅TRACER；v704只修当前busy credit的原生完成规则，保留错误ID/重复/未知通道及typed/current-token拒绝。主机检查通过，正在编译。
+- 原始20H392音频输入与Apple摘要匹配；已解压并读出IOAudio2Device232B/用户客户端272B构造参数。虚表/状态区ABI尚未验证，音频前端未发布。
+
+## 变更日志（2026-11-09：v704实机原生复用推进与6次完整自动回程）
+
+- v704仅改Sony native peer完成规则，kernel8c9668de/build0/52源审计。同kernel private原PASS/37.390s/377文件归档。
+- APR实际一次GET_STATE/原生复用/接收数据处理推进，但匹配当前token的BasicResponse带非零status；具体DSP错误尚未记录，typed状态/声音均未通过，原REVISE保留。
+- APR原377文件逐SHA归档；PIL6关闭0/0/工作区与固件释放，一次正常PON06 RPC38.563s含健康30s/完整FINAL_DRAIN。末次所有worker结束，Sony独立0DDE/OK。
+- 本轮6次实际boot均正常自动回程；保持严格旧STOP/REVISE，未修改公共return_evidence.py、GPU allocator、PON/SCM/RPC控制流或gl5。早期E1F4仍按既有边界处理。
+
+## 变更日志（2026-11-09：v705-v708实机完成CORE状态与完整生命周期）
+
+- v705仅加解析后APR元数据/错误记录，真实负Basic status0x16/header32B/payload8；原REVISE保留并正常回程。
+- v706单次查询前poll1000ms，实机0x16消失并收到1290d Event0/4B；旧类型规则忽略，原timeout95保留。
+- v707只对CORE GET_STATE/current token/ports0/1290d允许实际Event格式，真实state1已验证；关闭后新OPEN被旧poll误判，原REVISE保留。
+- v708在严格closed后停止poll，保留下一endpoint新帧未读；主机旧/新实际桥A-B与单边关闭错误边界通过，实机state1/link_closed1/PIL停机/释放全链PASS。
+- 同kernel private与APR各一次发布、PON06/健康30s/FINAL_DRAIN完整；当前轮8次真机均无人值守回程。本次APR373文件逐SHA归档，独立全链apr_evidence验证通过。
+- Mac当前v708/ab4b6084，Sony独立0DDE/OK，全部worker结束；CORE通信不作实际声音/GPU完整UI完成，继续完整外设目标。
+
+## 变更日志（2026-11-09：v710/v711实机AVS2.8版本与完整自动回程）
+
+- v710旧12905单次24B请求收到真实12906/current token/CORE3/ports0/80B载荷，旧64B限制拒绝；原REVISE、375文件和38.343s完整返回保持。
+- v711只改三源的旧回复容量/结果数组/解析边界；旧桥拒绝80B、新桥通过80/68/256B及超长/非对齐/身份边界、真实C释放路径ASan/UBSan通过。52源审计/build0，kernel fd5e9b61。
+- 新kernel private实机PASS/37.032s，旧版本查询实机20word/第四word0x40002，确认AVS2.8；严格关闭/PIL6停止/65536B释放/26MiB unmap全链PASS/37.406s。378文件逐SHA归档，legacy_evidence严格准入通过。
+- v710/v711四轮均单download/boot/RPC、retries0、完整FINAL_DRAIN和健康30s，全部自动返回；当前所有worker结束，Sony独立0DDE/OK。原其他STOP/REVISE与备份不改，GPU allocator冻结，gl5不重刷。
+- 从离线原厂vendor镜像提取16份Sony校准/路由/HAL并保存SHA；原iOS16图像记录194/186虚表、0x8c/0x90字段与40B分配参数/虚调用位置。实际codec、校准、前端完整ABI和声音/GPU完整UI仍待完成。
+- 报告ADSP-BOOT-2026-11-09.md与Mac NOTES已更新；Sony关机/换电池消息仍按用户撤回处理，那几条属于Samsung S2，继续原目标。
+
+## 变更日志（2026-11-09：v712实机确认GPU连续页失败的RAM范围）
+
+- 旧v692 raw日志5MiB/320页连续分配失败，单BO/客户端额度不触发；没有部署旧v679扩大mask草稿。
+- 增加只读VM元数据探针，首个BSD私有头未导出失败保留first/；修订读取函数移入VM，sampler只接收POD结构。原VM分配/释放/队列代码前缀字节与GPU allocator/SCM/PON06/RPC保持。
+- 主机真实ARM64 getter/VM读取体/BSD调用体及错误边界、实际policy检查通过；三文件54源审计/build0，kernel da19f1c3。
+- 实机两次90200页，全部低于4GB，PA a2da0000..faefc000、hash813180188bc5d235一致。free_hint17.5/31.75MiB仅并发提示；扩大mask不能增加当前受管页面，下一核对固件RAM分区/内存布局和散页GPU映射。
+- 一次正常PON06回程37.734s含健康30s/完整FINAL_DRAIN；385文件逐SHA归档，vm_evidence严格核验通过。Sony独立0DDE/OK、全部worker结束，未宣称GPU画质/真实发声通过。
+- 原iOS16 audio13同步/1异步descriptor、虚表槽映射与ARM64成员指针编码已有原图像/交叉编译器数据；Intel Mac不能执行ARM64样例，记录未算作运行测试。完整前端ABI仍待后端就绪后验证。
+
+## 变更日志（2026-11-09：v713实机固件RAM表与散页GPU格式研究）
+
+- 单sampler加入global402，保留原SBL11/allocated/aux/heap/free/512B读边界；实机两次offset5bc8/logical2328/512B prefix/hash9d370929一致，原数据与结果保存。
+- 来源LK v2定义24B头/72B分区项，4个有效项312B完整覆盖；原样解码system DDR80000000..180000000/4GiB、IRAM/IMEM/BOOT_REGION，未把available_length当连续空闲范围，未据此扩容。
+- source54审计/build0，kernel33074cd6；一次PON06回程36.938s含健康30s/完整FINAL_DRAIN，379原文件逐SHA归档，ram_evidence核验通过，所有worker结束/Sony独立0DDE/OK。
+- 新增离线SG alias格式原型，原ArmSmmu4K组件未改，完整5/12MiB真实目标尺寸、逐4KiB翻译/属性/保留identity根与错误拒绝ASan/UBSan通过；所有页面/地址仍是主机模型，未改当前GPU allocator/激活页表/运行GPU作业。
+- 继续实际GPU/显示、声音和其他外设目标；保留所有基线、v679不部署、gl5不重刷、PON06/唯一Sony/COM>=10红线保持。
+
+## 变更日志（2026-11-09：v714真实Kernel描述符驻留与安全释放）
+
+- 新lease核心处理完整5/12MiB、prepare/物理元数据/虚拟cache/fence/unmap/complete/release、未知可见性保留、borrowed offset与client-close ownership transfer。原类allocator不改。
+- 真实Kernel IOBuffer API适配使用普通kernel-shared/mapper-none分配，Kernel virtual phys0 cache；实际源经主机peer/C++核心/失败边界ASan/UBSan与原policy回放，编译57源/build0，kernel832bde84。
+- 基线计数重复记录files.arm64的安装保护失败发生于写入前，manifest-first保留；核对原54已包含构建表，正确计数54+3=57。
+- 同kernel private实际PASS/37.297s；backing实际5MiB320散页与12MiB768散页，匹配prepare/virtual cache/complete/release，耗时7/52ms，刻意不发布GPU映射、不执行GPU作业。
+- 两轮单download/boot/RPC、retries0/健康30s/完整FINAL_DRAIN；backing377原文件逐SHA归档、backing_evidence核验通过。当前Sony独立0DDE/OK，全部worker结束，完整GLES/UI/声音/无线仍未完成。

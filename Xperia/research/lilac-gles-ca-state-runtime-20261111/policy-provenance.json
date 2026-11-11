@@ -1,0 +1,12 @@
+{
+  "actual_policy_current_live_failure_requests_normal_return": true,
+  "current_token_gate_preserved": true,
+  "bridge_pass_required": true,
+  "single_cycle_and_no_failure_replay": true,
+  "device_operations": 0,
+  "sources": {
+    "package.py": "1c79bf2521b3b86e87a20df777411723b33a70827f3b82a9900c735a8df6d76e",
+    "run_live.py": "e2394906b5aa80dd0a9d7a0a804d538bb75618ef5a374199c23fadf8555335c6",
+    "state_evidence.py": "250e9bcc416302d1a307ccf2a07acb324d163382b1478c7c1207b6280f725330"
+  }
+}

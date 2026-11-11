@@ -1,0 +1,491 @@
+{
+  "source": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\lilac-v724-ca-state-gpu-20261111-2009",
+  "kernel_sha256": "da6ddc44fc074eb393f135e1395798483fe2a52eb420dfecea883e0833136c9a",
+  "image_sha256": "1dd716f3254a84be06e52bc4dad381ebb45b0b188e23701b005a29c5f7361c70",
+  "token": "8f3838f08f462b9a",
+  "log_sha256": "87f86c8068f0ffe35b8b802ab15923331027e950dbd36cc404ca8c80acf342b0",
+  "library_sha256": "e512a5bca253fc44848e42d39079c462fe8a658521e0db0db3a53c0232a8a9d8",
+  "mode": "gpu",
+  "image": {
+    "kernel_sha256": "da6ddc44fc074eb393f135e1395798483fe2a52eb420dfecea883e0833136c9a",
+    "image_sha256": "1dd716f3254a84be06e52bc4dad381ebb45b0b188e23701b005a29c5f7361c70",
+    "full_payload_verified": true,
+    "blobs": {
+      "GPU-PM4": {
+        "bytes": 19572,
+        "sha256": "6419f35956ec7307af83723fedfba752520bacd8389eda0d0120e185e4cb1d3f",
+        "pa": "0xa22ac000"
+      },
+      "GPU-PFP": {
+        "bytes": 15876,
+        "sha256": "ed2c860ae56c5061d630b40cbe0aae6b0c4c4d0422b91b838973fbee66a3b00e",
+        "pa": "0xa22b4000"
+      },
+      "GPU-ZAP-MDT": {
+        "bytes": 6684,
+        "sha256": "df430c4b4bf5bb5f92c2a88da322d9510f45f82cdb9e103c8ec4be0697ec1afd",
+        "pa": "0xa22b8000"
+      },
+      "GPU-ZAP-SEG": {
+        "bytes": 4900,
+        "sha256": "db3643ae3c75511110b5d4b87cc4cfdd0229767b65190be4ce5553319efe9dc7",
+        "pa": "0xa22bc000"
+      },
+      "GPU-GPMU": {
+        "bytes": 11736,
+        "sha256": "57d7653c4dcc1130ac2c31512ec7fbb6348613d4bcd99b9b6221e3f9ee52f535",
+        "pa": "0xa22c0000"
+      },
+      "ADSP-MDT": {
+        "bytes": 7260,
+        "sha256": "cce471158185ca1b384a9f1cfb5421128fd5c1609f21c3f6caabc065a59158a7",
+        "pa": "0xa22c4000"
+      },
+      "ADSP-IMAGE-Z": {
+        "bytes": 5761449,
+        "sha256": "b3b620f879153064a33bd3de82b4acfe98f25739d17e5943b040393309d11b44",
+        "pa": "0xa22c8000"
+      },
+      "GL-RAM-Z": {
+        "bytes": 4437565,
+        "sha256": "36f196a18014e2582f09ec97a19109469de61b906d56b10ae016feec6b7e979f",
+        "pa": "0xa2848000"
+      }
+    },
+    "cmdline_bytes": 606,
+    "native_kernel_and_original_gl5_retained": true,
+    "mode": "gpu",
+    "visual_ui_acceptance": false
+  },
+  "return": {
+    "complete": true,
+    "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+    "current_token": "8f3838f08f462b9a",
+    "checkpoint_bytes": 308343,
+    "log_bytes": 312374,
+    "log_sha256": "87f86c8068f0ffe35b8b802ab15923331027e950dbd36cc404ca8c80acf342b0",
+    "require_final_drain": true,
+    "marker_positions": [
+      3,
+      19,
+      73,
+      75
+    ],
+    "final_reset_marker_seen": true
+  },
+  "return_seconds_with_health": 38.79700000002049,
+  "panel_ui_colour_touch_fps_not_verified": true,
+  "sound_wireless_not_verified": true,
+  "actual_ui_lut_snapshot_and_gpu_texture_upload_restored": true,
+  "actual_ui_small_bitmap_snapshot_and_gpu_texture_upload_restored": true,
+  "actual_ui_colour_table_ids": [
+    16
+  ],
+  "actual_ui_small_bitmap_ids": [
+    17
+  ],
+  "actual_initial_snapshot_control_pixels_correct": true,
+  "initial_copy_events": [
+    "sweetgl: surface initial copy id=2 width=64 height=64 bpe=4 pitch=256 bytes=16384 source_nonzero=16287 read=0 write=0 lock=0 unlock=0 attempted=f result=0 hash=5ce7f7191ef364a5 snapshot=1",
+    "sweetgl: surface initial copy id=4 width=750 height=1624 bpe=4 pitch=3072 bytes=4988856 source_nonzero=4857721 read=0 write=0 lock=0 unlock=0 attempted=f result=0 hash=da0900b22f402855 snapshot=1",
+    "sweetgl: surface initial copy id=5 width=256 height=1 bpe=2 pitch=672 bytes=512 source_nonzero=0 read=0 write=0 lock=0 unlock=0 attempted=1 result=2 hash=7da144b97d054b25 snapshot=1",
+    "sweetgl: surface initial copy id=6 width=60 height=60 bpe=4 pitch=240 bytes=14400 source_nonzero=0 read=0 write=0 lock=0 unlock=0 attempted=1 result=2 hash=2642655708b56825 snapshot=1",
+    "sweetgl: surface initial copy id=7 width=22 height=27 bpe=4 pitch=88 bytes=2376 source_nonzero=0 read=0 write=0 lock=0 unlock=0 attempted=1 result=2 hash=bbe740daa1dc72c5 snapshot=1",
+    "sweetgl: surface initial copy id=16 width=256 height=1 bpe=2 pitch=672 bytes=512 source_nonzero=512 read=0 write=0 lock=0 unlock=0 attempted=f result=0 hash=3fae3c27de2a0d78 snapshot=1",
+    "sweetgl: surface initial copy id=17 width=60 height=60 bpe=4 pitch=240 bytes=14400 source_nonzero=1291 read=0 write=0 lock=0 unlock=0 attempted=f result=0 hash=222a6b9df92802e5 snapshot=1",
+    "sweetgl: surface initial copy id=18 width=22 height=27 bpe=4 pitch=88 bytes=2376 source_nonzero=184 read=0 write=0 lock=0 unlock=0 attempted=f result=0 hash=1f1c43029951ecd0 snapshot=1",
+    "sweetgl: surface initial copy id=19 width=22 height=27 bpe=4 pitch=88 bytes=2376 source_nonzero=184 read=0 write=0 lock=0 unlock=0 attempted=f result=0 hash=1f1c43029951ecd0 snapshot=1",
+    "sweetgl: surface initial copy id=22 width=22 height=27 bpe=4 pitch=88 bytes=2376 source_nonzero=184 read=0 write=0 lock=0 unlock=0 attempted=f result=0 hash=1f1c43029951ecd0 snapshot=1",
+    "sweetgl: surface initial copy id=24 width=65 height=51 bpe=4 pitch=260 bytes=13260 source_nonzero=1477 read=0 write=0 lock=0 unlock=0 attempted=f result=0 hash=f5047b68761e1ea4 snapshot=1"
+  ],
+  "actual_gles_renderer": "FD540/Mesa24.3.4/GLES3.1",
+  "full_canvas": [
+    750,
+    1624
+  ],
+  "actual_iosurface_id": 3,
+  "actual_gem_handle": 33,
+  "actual_gpu_alias": "0x40a84000",
+  "cpu_seed_to_gpu_sampler_checked": 1218000,
+  "gpu_writer_to_cpu_checked": 1218000,
+  "sampler_mismatches": 0,
+  "writer_mismatches": 0,
+  "sampler_hash": "ed689397267e7cf5",
+  "writer_bgra_hash": "93a9cad43faf6b45",
+  "actual_surface_import_bidirectional_pixel_coherence": true,
+  "creator_address_probe": {
+    "requested": "0x108d38080",
+    "returned": "0x108d68080",
+    "id": 2,
+    "checked": 4096,
+    "mismatches": 0,
+    "hash": "5ce7f7191ef364a5",
+    "caller_buffer_retained": true,
+    "cpu_only_observation": true
+  },
+  "actual_creation_metadata": [
+    "sweetgl: surface props via=init id=2 width=64 height=64 bpe=4 pitch=256 alloc=16384 address=0x108d38080 client_address=0x108d38080 offset=0 keys=8 returned=0x108d68080 forwarded=1",
+    "sweetgl: surface props via=init id=3 width=750 height=1624 bpe=4 pitch=3072 alloc=4988928 address=0 client_address=0 offset=0 keys=7 returned=0x10cad8000 forwarded=1",
+    "sweetgl: surface props via=init id=4 width=750 height=1624 bpe=4 pitch=3072 alloc=4988928 address=0x10cad8080 client_address=0x10cad8080 offset=0 keys=8 returned=0x10cf9c080 forwarded=1",
+    "sweetgl: surface props via=init id=5 width=256 height=1 bpe=2 pitch=672 alloc=512 address=0x108df8000 client_address=0x108df8000 offset=0 keys=8 returned=0x109b5c000 forwarded=1",
+    "sweetgl: surface props via=init id=6 width=60 height=60 bpe=4 pitch=240 alloc=14400 address=0x108df8000 client_address=0x108df8000 offset=0 keys=8 returned=0x109b4c000 forwarded=1",
+    "sweetgl: surface props via=init id=7 width=22 height=27 bpe=4 pitch=88 alloc=2376 address=0x108df8000 client_address=0x108df8000 offset=0 keys=8 returned=0x109b4c000 forwarded=1",
+    "sweetgl: surface props via=init id=8 width=8 height=8 bpe=4 pitch=32 alloc=256 address=0 client_address=0 offset=0 keys=7 returned=0x108d68000 forwarded=1",
+    "sweetgl: surface props via=init id=9 width=7 height=5 bpe=4 pitch=28 alloc=140 address=0 client_address=0 offset=0 keys=7 returned=0x1099e8000 forwarded=1",
+    "sweetgl: surface props via=init id=10 width=9 height=3 bpe=4 pitch=36 alloc=108 address=0 client_address=0 offset=0 keys=7 returned=0x109b4c000 forwarded=1",
+    "sweetgl: surface props via=init id=11 width=750 height=1624 bpe=4 pitch=3072 alloc=4988928 address=0 client_address=0 offset=0 keys=11 returned=0x10cea4000 forwarded=1",
+    "sweetgl: surface props via=init id=12 width=750 height=1624 bpe=4 pitch=3072 alloc=4988928 address=0 client_address=0 offset=0 keys=11 returned=0x10d800000 forwarded=1",
+    "sweetgl: surface props via=init id=16 width=256 height=1 bpe=2 pitch=672 alloc=512 address=0x10b088000 client_address=0x10b088000 offset=0 keys=8 returned=0x10eed8000 forwarded=1",
+    "sweetgl: surface props via=init id=17 width=60 height=60 bpe=4 pitch=240 alloc=14400 address=0x10b09c000 client_address=0x10b09c000 offset=0 keys=8 returned=0x1117b4000 forwarded=1",
+    "sweetgl: surface props via=init id=18 width=22 height=27 bpe=4 pitch=88 alloc=2376 address=0x10b4b0000 client_address=0x10b4b0000 offset=0 keys=8 returned=0x111b18000 forwarded=1",
+    "sweetgl: surface props via=init id=19 width=22 height=27 bpe=4 pitch=88 alloc=2376 address=0x111c4c000 client_address=0x111c4c000 offset=0 keys=8 returned=0x10b050000 forwarded=1",
+    "sweetgl: surface props via=init id=22 width=22 height=27 bpe=4 pitch=88 alloc=2376 address=0x109980000 client_address=0x109980000 offset=0 keys=8 returned=0x10b038000 forwarded=1",
+    "sweetgl: surface props via=init id=24 width=65 height=51 bpe=4 pitch=260 alloc=13260 address=0x1120fc000 client_address=0x1120fc000 offset=0 keys=8 returned=0x11277c000 forwarded=1",
+    "sweetgl: surface props via=init id=0 width=69 height=69 bpe=4 pitch=276 alloc=19044 address=0x112118000 client_address=0x112118000 offset=0 keys=8 returned=0x0 forwarded=1",
+    "sweetgl: surface props via=init id=0 width=67 height=67 bpe=4 pitch=268 alloc=17956 address=0x112130000 client_address=0x112130000 offset=0 keys=8 returned=0x0 forwarded=1"
+  ],
+  "return_phase_retained_orphans": 0,
+  "actual_current_boot_retirement_complete": true,
+  "final_close": {
+    "owner": 1,
+    "live": 0,
+    "allocated": 175,
+    "released": 175,
+    "unmapped": 175,
+    "orphaned": 0,
+    "active": 0,
+    "root_visible": 0,
+    "mapper_state": 1
+  },
+  "same_actual_frame_and_paired_close_return": true,
+  "root_and_tlb_confirmation_required_by_actual_retirement_body": true,
+  "new_map_and_submit_gate_unchanged": true,
+  "body_proof_scope_not_full_panel_ui_or_fps": true,
+  "actual_scatter_objects_all_released": true,
+  "all_system_gpu_reservations_released_not_verified": true,
+  "actual_full_frame_caller_sharing_and_original_vm_lifetime_verified": true,
+  "caller_surface_id": 4,
+  "caller_gem_handle": 35,
+  "caller_gpu_logical_iova": "0x41048080",
+  "caller_source_mutation_after_create_pixels": 1218000,
+  "caller_gpu_writeback_to_original_pixels": 1218000,
+  "caller_after_source_vm_release_gpu_pixels": 1218000,
+  "caller_all_checks_mismatches": 0,
+  "final_caller_close": {
+    "id": 24,
+    "bytes": 16384,
+    "status": 0,
+    "released": 1,
+    "active": 0,
+    "outstanding": 0,
+    "retained": 0
+  },
+  "all_caller_layouts_and_planes_not_verified": true,
+  "panel_ui_colour_fps_and_other_peripherals_not_verified": true,
+  "actual_dynamic_small_surface_refresh_verified": true,
+  "actual_unchanged_seed_skips_upload": true,
+  "actual_copy_after_original_vm_release_verified": true,
+  "refresh_cases": [
+    {
+      "id": 5,
+      "width": 256,
+      "height": 1,
+      "bpe": 2,
+      "pitch": 672,
+      "raw_bytes": 512,
+      "frames": [
+        {
+          "phase": 0,
+          "seed": 1,
+          "uploads": 1,
+          "pixels": 256,
+          "mismatches": 0,
+          "hash": "f8ad2bc4aefbfd25",
+          "unchanged_skip_verified": true
+        },
+        {
+          "phase": 1,
+          "seed": 2,
+          "uploads": 2,
+          "pixels": 256,
+          "mismatches": 0,
+          "hash": "3942456d1be8bf25",
+          "unchanged_skip_verified": true
+        },
+        {
+          "phase": 2,
+          "seed": 3,
+          "uploads": 3,
+          "pixels": 256,
+          "mismatches": 0,
+          "hash": "3811be48f0582b25",
+          "unchanged_skip_verified": true
+        },
+        {
+          "phase": 3,
+          "seed": 4,
+          "uploads": 4,
+          "pixels": 256,
+          "mismatches": 0,
+          "hash": "b23336306436d125",
+          "unchanged_skip_verified": true
+        }
+      ],
+      "source_vm_release_verified": true
+    },
+    {
+      "id": 6,
+      "width": 60,
+      "height": 60,
+      "bpe": 4,
+      "pitch": 240,
+      "raw_bytes": 14400,
+      "frames": [
+        {
+          "phase": 0,
+          "seed": 1,
+          "uploads": 1,
+          "pixels": 3600,
+          "mismatches": 0,
+          "hash": "86e736f80eeb7a55",
+          "unchanged_skip_verified": true
+        },
+        {
+          "phase": 1,
+          "seed": 2,
+          "uploads": 2,
+          "pixels": 3600,
+          "mismatches": 0,
+          "hash": "40948c66da6f12b5",
+          "unchanged_skip_verified": true
+        },
+        {
+          "phase": 2,
+          "seed": 3,
+          "uploads": 3,
+          "pixels": 3600,
+          "mismatches": 0,
+          "hash": "491772a7d5a1ccd5",
+          "unchanged_skip_verified": true
+        },
+        {
+          "phase": 3,
+          "seed": 4,
+          "uploads": 4,
+          "pixels": 3600,
+          "mismatches": 0,
+          "hash": "dc97e3fa82d44375",
+          "unchanged_skip_verified": true
+        }
+      ],
+      "source_vm_release_verified": true
+    },
+    {
+      "id": 7,
+      "width": 22,
+      "height": 27,
+      "bpe": 4,
+      "pitch": 88,
+      "raw_bytes": 2376,
+      "frames": [
+        {
+          "phase": 0,
+          "seed": 1,
+          "uploads": 1,
+          "pixels": 594,
+          "mismatches": 0,
+          "hash": "3e327c3aaeb85dd7",
+          "unchanged_skip_verified": true
+        },
+        {
+          "phase": 1,
+          "seed": 2,
+          "uploads": 2,
+          "pixels": 594,
+          "mismatches": 0,
+          "hash": "87a6f48bd98fc37b",
+          "unchanged_skip_verified": true
+        },
+        {
+          "phase": 2,
+          "seed": 3,
+          "uploads": 3,
+          "pixels": 594,
+          "mismatches": 0,
+          "hash": "212add72905681fb",
+          "unchanged_skip_verified": true
+        },
+        {
+          "phase": 3,
+          "seed": 4,
+          "uploads": 4,
+          "pixels": 594,
+          "mismatches": 0,
+          "hash": "5dfcd6891feaa65f",
+          "unchanged_skip_verified": true
+        }
+      ],
+      "source_vm_release_verified": true
+    }
+  ],
+  "shared_production_snapshot_and_gl_transfer_core": true,
+  "panel_ui_colour_fps_not_verified": true,
+  "actual_owned_texture_storage_reuse_verified": true,
+  "actual_different_context_same_texture_name_verified": true,
+  "dynamic_storage_counts": [
+    {
+      "surface_id": 5,
+      "context": 5,
+      "images": 1,
+      "subimages": 3
+    },
+    {
+      "surface_id": 6,
+      "context": 5,
+      "images": 1,
+      "subimages": 3
+    },
+    {
+      "surface_id": 7,
+      "context": 5,
+      "images": 1,
+      "subimages": 3
+    }
+  ],
+  "texture_image_definitions": 3,
+  "texture_subimage_updates": 9,
+  "context_switch_steps": [
+    {
+      "step": 0,
+      "context": 6,
+      "texture": 1,
+      "images": 1,
+      "subimages": 0,
+      "checked": 64,
+      "mismatches": 0,
+      "hash": "0b706aed25dc7045"
+    },
+    {
+      "step": 1,
+      "context": 7,
+      "texture": 1,
+      "images": 1,
+      "subimages": 0,
+      "checked": 64,
+      "mismatches": 0,
+      "hash": "0b706aed25dc7045"
+    },
+    {
+      "step": 2,
+      "context": 6,
+      "texture": 1,
+      "images": 1,
+      "subimages": 0,
+      "checked": 64,
+      "mismatches": 0,
+      "hash": "0b706aed25dc7045"
+    },
+    {
+      "step": 3,
+      "context": 6,
+      "texture": 1,
+      "images": 1,
+      "subimages": 1,
+      "checked": 64,
+      "mismatches": 0,
+      "hash": "91cda4632b8803e5"
+    }
+  ],
+  "physical_allocation_reduction_or_ui_fps_not_inferred": true,
+  "ca_all_context_and_thread_state_not_verified": true,
+  "actual_live_close_claim_serialized": true,
+  "actual_return_all_scatter_and_caller_released": true,
+  "prior_v723_failed_result_preserved": true,
+  "all_ui_and_peripheral_goal_not_complete": true,
+  "actual_production_gli_context_state_pixels_verified": true,
+  "bridge_state_steps": [
+    {
+      "step": 0,
+      "context": 8,
+      "texture": 1,
+      "program": 3,
+      "width": 7,
+      "height": 5,
+      "definitions": 1,
+      "updates": 0,
+      "pixels": 64,
+      "mismatches": 0,
+      "hash": "002733f297703395"
+    },
+    {
+      "step": 1,
+      "context": 9,
+      "texture": 1,
+      "program": 3,
+      "width": 9,
+      "height": 3,
+      "definitions": 1,
+      "updates": 0,
+      "pixels": 64,
+      "mismatches": 0,
+      "hash": "00aa247ecc35b495"
+    },
+    {
+      "step": 2,
+      "context": 8,
+      "texture": 1,
+      "program": 3,
+      "width": 7,
+      "height": 5,
+      "definitions": 1,
+      "updates": 0,
+      "pixels": 64,
+      "mismatches": 0,
+      "hash": "002733f297703395"
+    },
+    {
+      "step": 3,
+      "context": 9,
+      "texture": 1,
+      "program": 3,
+      "width": 9,
+      "height": 3,
+      "definitions": 1,
+      "updates": 0,
+      "pixels": 64,
+      "mismatches": 0,
+      "hash": "00aa247ecc35b495"
+    },
+    {
+      "step": 4,
+      "context": 8,
+      "texture": 1,
+      "program": 3,
+      "width": 7,
+      "height": 5,
+      "definitions": 1,
+      "updates": 1,
+      "pixels": 64,
+      "mismatches": 0,
+      "hash": "7fc98facff2ed4e5"
+    },
+    {
+      "step": 5,
+      "context": 9,
+      "texture": 1,
+      "program": 3,
+      "width": 9,
+      "height": 3,
+      "definitions": 1,
+      "updates": 1,
+      "pixels": 64,
+      "mismatches": 0,
+      "hash": "ee4fe7c9e2ec23b5"
+    }
+  ],
+  "actual_rectangle_program_and_argb_swizzle_isolated": true,
+  "actual_distinct_surface_copy_registry_isolated": true,
+  "bridge_pixels_checked": 384,
+  "live_simultaneous_thread_rendering_not_verified": true,
+  "shared_eagl_contexts_and_shader_name_reuse_not_verified": true
+}

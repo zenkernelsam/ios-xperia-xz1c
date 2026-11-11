@@ -1,0 +1,36 @@
+{
+  "sources": {
+    "sources/bridge_state_probe.c": "beeed86c4a6cc0ce3d3b79fa06d5498e8fd13b4b61955b144f39b7604b31d064",
+    "sources/build.sh": "a0f3cb8e97670c3dce5b10cf5fb24af15b69edb08c67d9759654f94281316152",
+    "sources/caller_probe.c": "b93ff7e6f36da719786b7c915f7699a2872b047ae52f9568ba26216f8d408e1a",
+    "sources/compat.c": "c3e4238a49e491bdc189db646b7378f0fc6ab8cb05970ff48c05f74d6db64489",
+    "sources/CopyRefreshProbeUtils.h": "e9ec3e55e59b4e92e51818802dda982c05e33e86916809d0621a285151acff70",
+    "sources/copy_context_probe.c": "259f2a39397940d1ef78463bc821b995e934536fbb0d1bae7ed84c0a6bcf7d0b",
+    "sources/copy_refresh_probe.c": "4e97bf6f69f96fe34ee3e290c5ac730392d56e647651bb075e485f2c70b3ba10",
+    "sources/eagl.c": "28d3194963104e83ac1d213d36248e0c250c9400e97f1be2b5632c71d95e67b1",
+    "sources/eagl.h": "2b80c8f94e154e50ce84532833820ada835533b82466b62b110a8fc51268bb56",
+    "sources/gen-dispatch.py": "8db6343af9523d52a1eeadf8611eede6ef21f31b4d3c6dcfebf5fff956018d39",
+    "sources/GLESStateUtils.h": "8840f720ae26b4faa00784195b11b778a417f2d7e2b2b0c00031a28ff52e9314",
+    "sources/ios-dispatch.txt": "2766fbc0f49cfdae10eee4b7c86622aab75cd24939c4584ff09a71500f4a26e9",
+    "sources/layerdump.c": "dba99676328bacdaf2083460023da7499422ac8ccbac41e63bc749c12ce84a63",
+    "sources/mesa-setup.sh": "d83c8506a4d5088ddfe6a1b0e7e59e944f2089217a3188e94635360efe1451d5",
+    "sources/mesa.patch": "21b851ae1e99fafed389d1872b8b99cb433ab318a91fc9c6482fb795eeec6415",
+    "sources/program_lifecycle_probe.c": "dc2f47fc49765c38f1c66b7a63a043db725f7af21f02a61cd555568d3c8908f9",
+    "sources/SurfaceCopyRefresh.h": "971708d6ff88d412568a6695c6fb8c480f661ad4d7e25b0291479d3ce73e9ae6",
+    "sources/SurfaceInitialCopy.h": "725b5c57c07f382aff5caf769ab7be67594b708585cb949a5346263b6acb842d",
+    "sources/SurfaceProbeUtils.h": "b45e1e67f4a907c50f10cbfdd47fcde406abec96b5322776d66675134943808a",
+    "sources/surface_initial_copy.c": "6c0b23e39b2ff7ea4d11753edd6b06f46c38ff3bd59775be83b5027a2b1ebde0",
+    "sources/surface_observe.c": "9ab0717486c410c99bf5f80ccce80d20227f5e3f31d6ddabd5d5919ce4af3f68",
+    "sources/surface_probe.c": "05c3ee37bde5102c3882d02f14117dc005e625cf719c8fafe0947f40743f6d4f",
+    "sources/sweetgl.c": "2a01846abdb0b40c4ea2079865d1a385058144c0657ae46931db7e16b8cff3a2",
+    "sources/sweetgl.h": "8c3ee0418c462f810f43ef3518010cbe464de9d7fa5e283b526283311aec6820",
+    "sources/sweet_drm.c": "4d1eca003db9d47806bfcd3d4a27078f5064dd28db5d1c60c4daecf415057a6f",
+    "sources/sweet_drm.h": "ba1302f38aa4301c6f30b519c60b3ef244c65806a561e0e482a48947513ac7ab",
+    "sources/include/xf86drm.h": "f02b5292a999ccfd05c3705d57a1a8e28a308cbf533f59aeb1b80a6d7e3c1caa"
+  },
+  "changes": [
+    "sources/program_lifecycle_probe.c",
+    "sources/sweetgl.c"
+  ],
+  "prior_library_sha256": "6c13acccd00ee248d1ce2bda47107aaec836ee62f41684749cc4f0a011985005"
+}

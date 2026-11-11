@@ -1,0 +1,11 @@
+{
+  "actual_lifecycle_errors_request_current_live_normal_return": true,
+  "current_token_required": true,
+  "one_shot_lifecycle_goal_required": true,
+  "device_operations": 0,
+  "sources": {
+    "package.py": "d97e2f75a8f8e99eb797f73248665001aff635071dfb518b253ba6bf7bf70fc7",
+    "run_live.py": "277875941250c8c54bf82b4557666bf84684384295afa5b096ffa29897fe6812",
+    "lifecycle_evidence.py": "12eaff6bbbf1bead4ca3aad9116ff87b4b5c5b52a992fd3c701b906759404447"
+  }
+}

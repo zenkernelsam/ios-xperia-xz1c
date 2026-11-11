@@ -1,0 +1,33 @@
+{
+  "actual_stable_copy_core_and_gl_transfer_sanitized": true,
+  "actual_ca_context_state_and_gl_bind_bodies_sanitized": true,
+  "actual_context_make_current_failure_preserves_prior": true,
+  "original_full_surface_and_caller_selftest_bodies_unchanged": true,
+  "actual_production_gli_pixels_pending": true,
+  "actual_shared_resource_cache_locked_bodies_sanitized": true,
+  "device_operations": 0,
+  "attempt": "D:\\Desktop\\Git\\Patch\\Xperia\\research\\lilac-gles-ca-state-20261111\\checks\\20261111-195704",
+  "sources": {
+    "test_copy_core.c": "d8b33f8cdd30c7672effb525220d8f6b561260497fda283b279af55ad9afea7a",
+    "test_transfer.c": "6f7c9e1b4fdffb79fcc3900ead8ce22d656d9c1e20ac93292de828abd2085457",
+    "test_context.c": "54a75adf854a3077f7ccfbb3a56258e50d5f6e96ca6cbbe82efd4ac0834b7b7b",
+    "test_state.c": "f5e51821b2374d2f0e141bd59603fb520e93425492f0b9ded09cb2df3d627396",
+    "test_resource_cache.c": "0b98c5de5f3ba9261dc704ac4dd55cd1c5dc897a3ab6fe1fdefee5e683a5fddf",
+    "state-bodies.inc": "73669e7c6ceba37ec85660dca6e370612dc94b5983be414dd6b5dc596e2c9a4a",
+    "context-bodies.inc": "c034768078317755ce0f3a0352cf1249373fd9ac99592b2636908f9dbc7dbb90",
+    "resource-bodies.inc": "c66c8fdc0a36cab205285802c2d6f11d3347dac543fa59220c7cd48b60ad06f7",
+    "transfer-body.inc": "430c2ae1cf0109bb8b1855197c82082e9b9507511a0674247a82074596409e14",
+    "sources/CopyRefreshProbeUtils.h": "e9ec3e55e59b4e92e51818802dda982c05e33e86916809d0621a285151acff70",
+    "sources/eagl.h": "df07cee1b707673bcdfc145fec039634176af73125a8b24c7b6bc92ff63a82bf",
+    "sources/GLESStateUtils.h": "8840f720ae26b4faa00784195b11b778a417f2d7e2b2b0c00031a28ff52e9314",
+    "sources/SurfaceCopyRefresh.h": "971708d6ff88d412568a6695c6fb8c480f661ad4d7e25b0291479d3ce73e9ae6",
+    "sources/SurfaceInitialCopy.h": "725b5c57c07f382aff5caf769ab7be67594b708585cb949a5346263b6acb842d",
+    "sources/SurfaceProbeUtils.h": "b45e1e67f4a907c50f10cbfdd47fcde406abec96b5322776d66675134943808a",
+    "sources/sweetgl.h": "8c3ee0418c462f810f43ef3518010cbe464de9d7fa5e283b526283311aec6820",
+    "sources/sweet_drm.h": "ba1302f38aa4301c6f30b519c60b3ef244c65806a561e0e482a48947513ac7ab",
+    "sources/include/xf86drm.h": "f02b5292a999ccfd05c3705d57a1a8e28a308cbf533f59aeb1b80a6d7e3c1caa",
+    "sources/eagl.c": "c55483c44e9efff582057299d3bad04ff763c830992d225bf109a7f8bdd2eaf7",
+    "sources/sweetgl.c": "5428e504a98889551fbaf486d3960c151df28d878ab7cfe975fcf47b66053b00",
+    "sources/bridge_state_probe.c": "beeed86c4a6cc0ce3d3b79fa06d5498e8fd13b4b61955b144f39b7604b31d064"
+  }
+}
