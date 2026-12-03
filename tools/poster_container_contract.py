@@ -21,7 +21,7 @@ FIELDS_R2={
     'poster_container_snapshot_host_FS_and_decoder_checked':True,
     'poster_container_snapshot_failure_changes_verdict':True,
 }
-FIELDS={
+FIELDS_R3={
     'poster_container_snapshot_revision':3,
     'poster_container_snapshot_roots':4,
     'poster_container_snapshot_max_entries':1024,
@@ -38,11 +38,29 @@ FIELDS={
     'poster_container_snapshot_host_FS_and_decoder_checked':True,
     'poster_container_snapshot_failure_changes_verdict':True,
 }
+FIELDS={
+    'poster_container_snapshot_revision':4,
+    'poster_container_snapshot_roots':5,
+    'poster_container_snapshot_max_entries':1024,
+    'poster_container_snapshot_max_files':1024,
+    'poster_container_snapshot_max_bytes':1048576,
+    'poster_container_snapshot_inner_max_roots':16,
+    'poster_container_snapshot_inner_max_entries':1024,
+    'poster_container_snapshot_inner_max_files':64,
+    'poster_container_snapshot_inner_max_bytes':262144,
+    'poster_container_snapshot_inner_max_depth':10,
+    'poster_container_snapshot_readonly':True,
+    'poster_container_snapshot_metadata_only':True,
+    'poster_container_snapshot_after_native21_PNG6':True,
+    'poster_container_snapshot_changes_UI_policy':False,
+    'poster_container_snapshot_host_FS_and_decoder_checked':True,
+    'poster_container_snapshot_failure_changes_verdict':True,
+}
 
 
 def validate(observer):
     rev=observer.get('poster_container_snapshot_revision')
-    expected=FIELDS if rev==3 else FIELDS_R2 if rev==2 else None
+    expected=FIELDS if rev==4 else FIELDS_R3 if rev==3 else FIELDS_R2 if rev==2 else None
     assert expected is not None, 'Container contract differs: poster_container_snapshot_revision'
     for key,value in expected.items():
         assert type(observer.get(key)) is type(value) and observer[key]==value, 'Container contract differs: '+key

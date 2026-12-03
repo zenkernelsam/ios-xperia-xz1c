@@ -1,4 +1,4 @@
-"""Strictly decode MCM identities and bounded PosterBoard container config/index metadata."""
+"""Strictly decode MCM identities and bounded targeted wallpaper/poster container config/index metadata."""
 import hashlib
 import json
 import plistlib
@@ -10,9 +10,16 @@ ROOTS=('/private/var/mobile/Containers/Data/Application',
        '/private/var/mobile/Containers/Shared/AppGroup',
        '/private/var/containers/Data/System',
        '/private/var/containers/Shared/SystemGroup')
+ROOTS_R4=('/private/var/mobile/Containers/Data/Application',
+          '/private/var/mobile/Containers/Shared/AppGroup',
+          '/private/var/containers/Data/System',
+          '/private/var/containers/Shared/SystemGroup',
+          '/private/var/mobile/Containers/Data/PluginKitPlugin')
+DATASTORE_PATH_R4='/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore'
 PATTERNS=(
  re.compile(r'SWEET PCON BEGIN revision=(2) roots=4 max_entries=256 max_files=128 max_bytes=262144 read_only=1'),
  re.compile(r'SWEET PCON BEGIN revision=(3) roots=4 max_entries=1024 max_files=1024 max_bytes=1048576 inner_max_entries=512 inner_max_files=64 inner_max_bytes=262144 inner_max_depth=10 read_only=1'),
+ re.compile(r'SWEET PCON BEGIN revision=(4) roots=5 max_entries=1024 max_files=1024 max_bytes=1048576 inner_max_roots=16 inner_max_entries=1024 inner_max_files=64 inner_max_bytes=262144 inner_max_depth=10 read_only=1'),
  re.compile(r'SWEET PCON ROOT index=(\d+) path_bytes=(\d+) result=(-?\d+)'),
  re.compile(r'SWEET PCON (ROOTPATH|PATH|DATA|INNERROOTPATH|INNERPATH|INNERDATA) id=(\d+) offset=(\d+) bytes=(\d+) hex=([0-9a-f]+)'),
  re.compile(r'SWEET PCON ENTRY id=(\d+) root=(\d+) kind=([DFLOE]) path_bytes=(\d+) result=(-?\d+)'),
@@ -28,9 +35,15 @@ PATTERNS=(
  re.compile(r'SWEET PCON END result=(-?\d+) roots=(\d+) opened=(\d+) examined=(\d+) files=(\d+) bytes=(\d+) skipped=(\d+) errors=(\d+) inner_roots=(\d+) inner_entries=(\d+) inner_files=(\d+) inner_bytes=(\d+) inner_skipped=(\d+) inner_errors=(\d+) inner_truncated=([01]) read_only=1'))
 
 LIMITS={
-    2:dict(max_entries=256,max_files=128,max_bytes=262144),
-    3:dict(max_entries=1024,max_files=1024,max_bytes=1048576,inner_max_entries=512,inner_max_files=64,inner_max_bytes=262144,inner_max_depth=10),
+    2:dict(roots=4,max_entries=256,max_files=128,max_bytes=262144),
+    3:dict(roots=4,max_entries=1024,max_files=1024,max_bytes=1048576,inner_max_roots=4,inner_max_entries=512,inner_max_files=64,inner_max_bytes=262144,inner_max_depth=10),
+    4:dict(roots=5,max_entries=1024,max_files=1024,max_bytes=1048576,inner_max_roots=16,inner_max_entries=1024,inner_max_files=64,inner_max_bytes=262144,inner_max_depth=10),
 }
+
+
+def _is_r4_plugin_target(identifier):
+    low=identifier.lower()
+    return any(w in low for w in ('poster','wallpaper','aegir','paperboard','lockscreen'))
 
 
 def path(raw):
@@ -66,7 +79,7 @@ def _inner_metadata(data):
     return dict(parsed=True,format=fmt,references=refs,provider_references_are_evidence_not_assumed=True)
 
 
-def inspect_scope(text,expected_roots=ROOTS,keep_data=False):
+def inspect_scope(text,expected_roots=None,keep_data=False,expected_datastore=DATASTORE_PATH_R4):
     matches=sorted((m.start(),kind,m) for kind,p in enumerate(PATTERNS) for m in p.finditer(text))
     if len(matches)!=text.count('SWEET PCON '):raise ValueError('Unknown or truncated PCON record')
     revision=None;ended=False;roots={};items={};active=None;current_root=None;files=[];walk=[]
@@ -74,18 +87,18 @@ def inspect_scope(text,expected_roots=ROOTS,keep_data=False):
     container_by_id={}
     for _,kind,m in matches:
         if ended:raise ValueError('Record after END')
-        if kind in (0,1):
+        if kind in (0,1,2):
             if revision is not None:raise ValueError('Repeated BEGIN')
             revision=int(m[1]);continue
         if revision is None:raise ValueError('Record before BEGIN')
         lim=LIMITS[revision]
-        if kind==2:
+        if kind==3:
             if in_inner:raise ValueError('ROOT after INNER phase')
             index,length,result=map(int,m.groups())
-            if active is not None or index!=len(roots) or index>=4 or not 0<length<512:raise ValueError('Invalid root order/bounds')
+            if active is not None or index!=len(roots) or index>=lim['roots'] or not 0<length<512:raise ValueError('Invalid root order/bounds')
             if current_root is not None and len(roots[current_root]['path'])!=roots[current_root]['length']:raise ValueError('Incomplete root path')
             roots[index]=dict(length=length,result=result,path=bytearray());current_root=index
-        elif kind==3:
+        elif kind==4:
             label=m[1];ident,offset,n=map(int,(m[2],m[3],m[4]));raw=bytes.fromhex(m[5])
             if not 0<n<=64 or n!=len(raw):raise ValueError('Invalid range length')
             if label=='ROOTPATH':
@@ -104,7 +117,7 @@ def inspect_scope(text,expected_roots=ROOTS,keep_data=False):
                 if label=='INNERDATA' and row['sha256'] is None:raise ValueError('INNERDATA before INNERFILE')
             if offset!=len(buffer) or offset+n>limit:raise ValueError('Missing/repeated/out-of-order range')
             buffer.extend(raw)
-        elif kind==4:
+        elif kind==5:
             if in_inner:raise ValueError('ENTRY after INNER phase')
             ident,root,length,result=int(m[1]),int(m[2]),int(m[4]),int(m[5])
             if active is not None or ident!=len(items)+1 or ident>lim['max_entries'] or root!=current_root or not 0<length<512:
@@ -112,7 +125,7 @@ def inspect_scope(text,expected_roots=ROOTS,keep_data=False):
             if roots[root]['result'] or len(roots[root]['path'])!=roots[root]['length']:raise ValueError('Item in unopened root')
             items[ident]=dict(root=root,kind=m[3],length=length,result=result,path=bytearray(),data=bytearray(),file_bytes=0,sha256=None)
             active=ident
-        elif kind==5:
+        elif kind==6:
             if in_inner:raise ValueError('FILE after INNER phase')
             ident,length=int(m[1]),int(m[2])
             if ident!=active:raise ValueError('Foreign FILE')
@@ -120,7 +133,7 @@ def inspect_scope(text,expected_roots=ROOTS,keep_data=False):
             if row['kind']!='D' or row['result'] or row['sha256'] is not None or not 0<length<=65536 or len(row['path'])!=row['length']:
                 raise ValueError('FILE identity/bounds changed')
             row.update(file_bytes=length,sha256=m[3])
-        elif kind==6:
+        elif kind==7:
             if in_inner:raise ValueError('ITEMEND after INNER phase')
             ident,result,captured,length=map(int,m.groups())
             if ident!=active:raise ValueError('Foreign ITEMEND')
@@ -138,24 +151,34 @@ def inspect_scope(text,expected_roots=ROOTS,keep_data=False):
                 if not isinstance(obj,dict) or not isinstance(obj.get('MCMMetadataIdentifier'),str):raise ValueError('MCM identity absent')
                 identifier=obj['MCMMetadataIdentifier']
                 if not identifier or len(identifier)>256:raise ValueError('MCM identity bounds')
-                entry=dict(id=ident,container_path=name,metadata_path=name+'/.com.apple.mobile_container_manager.metadata.plist',
+                entry=dict(id=ident,root=row['root'],container_path=name,metadata_path=name+'/.com.apple.mobile_container_manager.metadata.plist',
                            bytes=length,sha256=row['sha256'],identifier=identifier,identity_key='MCMMetadataIdentifier')
                 files.append(entry);container_by_id[ident]=entry
             elif length or row['data'] or row['sha256'] is not None:raise ValueError('Uncaptured item has bytes')
             active=None
-        elif kind==7:
+        elif kind==8:
             if in_inner or int(m[1]) not in roots:raise ValueError('WALK before root')
             walk.append(dict(root=int(m[1]),result=int(m[2])))
-        elif kind==8:
-            if revision<3 or active is not None or inner_active is not None or len(roots)!=4:raise ValueError('Invalid INNERROOT state')
+        elif kind==9:
+            if revision<3 or active is not None or inner_active is not None or len(roots)!=lim['roots']:raise ValueError('Invalid INNERROOT state')
             if any(len(r['path'])!=r['length'] for r in roots.values()):raise ValueError('Incomplete root path before INNERROOT')
             if current_inner_root is not None and len(inner_roots[current_inner_root]['path'])!=inner_roots[current_inner_root]['length']:
                 raise ValueError('Incomplete inner root path')
             index,cid,length,result=map(int,m.groups())
-            if index!=len(inner_roots) or index>=4 or cid not in container_by_id or not 0<length<512:raise ValueError('Invalid INNERROOT order/id')
-            if container_by_id[cid]['identifier']!='com.apple.PosterBoard':raise ValueError('INNERROOT is not com.apple.PosterBoard')
+            if index!=len(inner_roots) or index>=lim['inner_max_roots'] or not 0<length<512:raise ValueError('Invalid INNERROOT order/id')
+            if revision==3:
+                if cid not in container_by_id or container_by_id[cid]['identifier']!='com.apple.PosterBoard':
+                    raise ValueError('INNERROOT is not com.apple.PosterBoard')
+            else:
+                if cid==0:
+                    if expected_datastore is None:raise ValueError('Unexpected direct INNERROOT')
+                else:
+                    if cid not in container_by_id:raise ValueError('Invalid INNERROOT order/id')
+                    c=container_by_id[cid]
+                    if c['identifier'] not in ('com.apple.PaperBoard','com.apple.springboard') and not (c['root']==4 and _is_r4_plugin_target(c['identifier'])):
+                        raise ValueError('INNERROOT is not an admitted r4 target')
             inner_roots[index]=dict(container_id=cid,length=length,result=result,path=bytearray());current_inner_root=index;in_inner=True
-        elif kind==9:
+        elif kind==10:
             if revision<3 or not in_inner or inner_active is not None:raise ValueError('Invalid INNERENTRY state')
             ident,root,depth=int(m[1]),int(m[2]),int(m[3]);length,size,result=int(m[5]),int(m[6]),int(m[7])
             if ident!=len(inner_items)+1 or ident>lim['inner_max_entries'] or root!=current_inner_root or depth>lim['inner_max_depth'] or not 0<length<512:
@@ -163,7 +186,7 @@ def inspect_scope(text,expected_roots=ROOTS,keep_data=False):
             if inner_roots[root]['result'] or len(inner_roots[root]['path'])!=inner_roots[root]['length']:raise ValueError('Inner item in unopened root')
             inner_items[ident]=dict(root=root,depth=depth,kind=m[4],length=length,size=size,result=result,path=bytearray(),data=bytearray(),file_bytes=0,sha256=None)
             inner_active=ident
-        elif kind==10:
+        elif kind==11:
             if revision<3 or not in_inner:raise ValueError('Invalid INNERFILE state')
             ident,length=int(m[1]),int(m[2])
             if ident!=inner_active:raise ValueError('Foreign INNERFILE')
@@ -171,14 +194,14 @@ def inspect_scope(text,expected_roots=ROOTS,keep_data=False):
             if row['kind']!='F' or row['result'] or row['sha256'] is not None or length!=row['size'] or not 0<length<=65536 or len(row['path'])!=row['length']:
                 raise ValueError('INNERFILE identity/bounds mismatch')
             row.update(file_bytes=length,sha256=m[3])
-        elif kind==11:
+        elif kind==12:
             if revision<3 or not in_inner:raise ValueError('Invalid INNEREND state')
             ident,result,captured,length=map(int,m.groups())
             if ident!=inner_active:raise ValueError('Foreign INNEREND')
             row=inner_items[ident]
             if len(row['path'])!=row['length']:raise ValueError('Missing inner path')
             name=path(bytes(row['path']));root_p=path(bytes(inner_roots[row['root']]['path']))
-            if not name.startswith(root_p+'/'):raise ValueError('Inner item outside PosterBoard container')
+            if not name.startswith(root_p+'/'):raise ValueError('Inner item outside inner root')
             row['end_result']=result;row['decoded_path']=name;row['captured']=bool(captured)
             if row['result'] and result!=row['result']:raise ValueError('Inner catalog error changed')
             if captured:
@@ -190,10 +213,10 @@ def inspect_scope(text,expected_roots=ROOTS,keep_data=False):
                 inner_files.append(rec)
             elif length or row['data'] or row['sha256'] is not None:raise ValueError('Uncaptured inner item has bytes')
             inner_active=None
-        elif kind==12:
+        elif kind==13:
             if revision<3 or not in_inner or int(m[1]) not in inner_roots:raise ValueError('INNERWALK before inner root')
             inner_walk.append(dict(root=int(m[1]),result=int(m[2])))
-        elif kind==13:
+        elif kind==14:
             if revision!=2:raise ValueError('Revision 2 END for non-r2 BEGIN')
             result,nroots,opened,examined,nfiles,total,skipped,errors=map(int,m.groups())
             if active is not None or nroots!=4 or len(roots)!=4 or any(len(r['path'])!=r['length'] for r in roots.values()):
@@ -207,10 +230,10 @@ def inspect_scope(text,expected_roots=ROOTS,keep_data=False):
             summary=dict(revision=2,result=result,roots=nroots,opened=opened,examined=examined,files=nfiles,bytes=total,skipped=skipped,errors=errors)
             ended=True
         else:
-            if revision!=3:raise ValueError('Revision 3 END for non-r3 BEGIN')
+            if revision not in (3,4):raise ValueError('Revision 3/4 END for non-r3/r4 BEGIN')
             (result,nroots,opened,examined,nfiles,total,skipped,errors,
              iroots,ientries,ifiles,ibytes,iskipped,ierrors,itrunc)=map(int,m.groups())
-            if active is not None or inner_active is not None or nroots!=4 or len(roots)!=4 or any(len(r['path'])!=r['length'] for r in roots.values()):
+            if active is not None or inner_active is not None or nroots!=lim['roots'] or len(roots)!=lim['roots'] or any(len(r['path'])!=r['length'] for r in roots.values()):
                 raise ValueError('Incomplete roots/items at END')
             if any(len(r['path'])!=r['length'] for r in inner_roots.values()):raise ValueError('Incomplete inner root path at END')
             if examined!=len(items) or nfiles!=len(files) or total!=sum(f['bytes'] for f in files) or nfiles>lim['max_files'] or total>lim['max_bytes']:
@@ -222,35 +245,49 @@ def inspect_scope(text,expected_roots=ROOTS,keep_data=False):
             if iroots!=len(inner_roots) or ientries!=len(inner_items) or ifiles!=len(inner_files) or ibytes!=sum(f['bytes'] for f in inner_files):
                 raise ValueError('END inner counts mismatch')
             if ifiles>lim['inner_max_files'] or ibytes>lim['inner_max_bytes']:raise ValueError('END inner limits exceeded')
-            expected_ierrors=sum(r['result']<0 for r in inner_roots.values())+len(inner_walk)+sum(r['end_result']<0 for r in inner_items.values())
+            expected_ierrors=(sum(r['result']<0 and not (revision>=4 and r['container_id']==0 and r['result']==-2) for r in inner_roots.values())
+                              +len(inner_walk)+sum(r['end_result']<0 for r in inner_items.values()))
             if ierrors!=expected_ierrors:raise ValueError('END inner errors mismatch')
-            summary=dict(revision=3,result=result,roots=nroots,opened=opened,examined=examined,files=nfiles,bytes=total,skipped=skipped,errors=errors,
+            summary=dict(revision=revision,result=result,roots=nroots,opened=opened,examined=examined,files=nfiles,bytes=total,skipped=skipped,errors=errors,
                          inner_roots=iroots,inner_entries=ientries,inner_files=ifiles,inner_bytes=ibytes,inner_skipped=iskipped,inner_errors=ierrors,inner_truncated=bool(itrunc))
             ended=True
     if not ended:raise ValueError('Missing END')
+    if expected_roots is None:expected_roots=ROOTS_R4 if revision==4 else ROOTS
     decoded_roots=[dict(path=path(bytes(r['path'])),result=r['result']) for r in roots.values()]
     if [r['path'] for r in decoded_roots]!=list(expected_roots):raise ValueError('Root identity changed')
     exact=[f for f in files if f['identifier']=='com.apple.PosterBoard']
-    relevant=[f for f in files if any(w in f['identifier'].lower() for w in ('poster','wallpaper','aegir'))]
+    relevant=[f for f in files if any(w in f['identifier'].lower() for w in ('poster','wallpaper','aegir','paperboard','lockscreen'))]
     complete=summary['result']==0 and summary['errors']==0
     result_obj=dict(summary=summary,roots=decoded_roots,containers=files,relevant_containers=relevant,
                 exact_PosterBoard_containers=exact,exact_PosterBoard_identity_unique=complete and len(exact)==1,
                 catalog_enumeration_complete=complete,
                 readonly_complete_stream_checked=True,selected_wallpaper_not_inferred=True)
-    if revision==3:
+    if revision in (3,4):
         decoded_inner_roots=[]
         for idx,r in inner_roots.items():
             p=path(bytes(r['path']))
-            if p!=container_by_id[r['container_id']]['container_path']:raise ValueError('INNERROOT path differs from container path')
-            decoded_inner_roots.append(dict(index=idx,container_id=r['container_id'],path=p,result=r['result']))
+            if r['container_id']==0:
+                if p!=expected_datastore:raise ValueError('Direct INNERROOT path differs from expected datastore')
+                ident='PRBPosterExtensionDataStore'
+            else:
+                if p!=container_by_id[r['container_id']]['container_path']:raise ValueError('INNERROOT path differs from container path')
+                ident=container_by_id[r['container_id']]['identifier']
+            decoded_inner_roots.append(dict(index=idx,container_id=r['container_id'],identifier=ident,path=p,result=r['result']))
         decoded_inner_entries=[dict(id=i,root=r['root'],depth=r['depth'],kind=r['kind'],path=r['decoded_path'],
                                     size=r['size'],result=r['end_result'],captured=r['captured']) for i,r in inner_items.items()]
-        result_obj['posterboard_inner']=dict(roots=decoded_inner_roots,entries=decoded_inner_entries,files=inner_files,
-                                             walk_errors=inner_walk,truncated=summary['inner_truncated'])
+        if revision==3:
+            result_obj['posterboard_inner']=dict(roots=decoded_inner_roots,entries=decoded_inner_entries,files=inner_files,
+                                                 walk_errors=inner_walk,truncated=summary['inner_truncated'])
+        else:
+            result_obj['exact_PaperBoard_containers']=[f for f in files if f['identifier']=='com.apple.PaperBoard']
+            result_obj['exact_SpringBoard_containers']=[f for f in files if f['identifier']=='com.apple.springboard']
+            result_obj['relevant_pluginkit_containers']=[f for f in files if f['root']==4 and _is_r4_plugin_target(f['identifier'])]
+            result_obj['targeted_inner']=dict(roots=decoded_inner_roots,entries=decoded_inner_entries,files=inner_files,
+                                              walk_errors=inner_walk,truncated=summary['inner_truncated'])
     return result_obj
 
 
-def inspect(text,token,expected_roots=ROOTS,keep_data=False):
+def inspect(text,token,expected_roots=None,keep_data=False,expected_datastore=DATASTORE_PATH_R4):
     if not isinstance(token,str) or not re.fullmatch('[0-9a-f]{16}',token):raise ValueError('Invalid current token')
     live='SWEET LOOP LIVE proto=1 token='+token;ack='SWEET LOOP ACK FASTBOOT token='+token
     live_records=list(re.finditer(re.escape(live)+r'(?=\s|$)',text))
@@ -258,7 +295,7 @@ def inspect(text,token,expected_roots=ROOTS,keep_data=False):
     if len(live_records)!=1 or len(ack_records)!=1 or live_records[0].start()>=ack_records[0].start():
         raise ValueError('Need one exact current LIVE before ACK')
     scope=text[live_records[0].start():ack_records[0].start()]
-    result=inspect_scope(scope,expected_roots,keep_data=keep_data)
+    result=inspect_scope(scope,expected_roots,keep_data=keep_data,expected_datastore=expected_datastore)
     png_end='SWEET CIF10 REFERENCE END result=0 cases=6 original_API=1 author_generated=1 original_UI_pixels_read=0 converter_installed=0'
     suite_end='SWEET METAL PROBES END process=backboardd result=0 prerequisite=0 full_suite=1 background=1'
     if scope.count(png_end)!=1 or scope.count(suite_end)!=1:raise ValueError('Need one PNG6 and full native suite end')

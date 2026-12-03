@@ -1,13 +1,14 @@
 /* SPDX-License-Identifier: BSD-2-Clause
- * Read only MCM metadata across all 4 roots and bounded PosterBoard config/index metadata. */
+ * Read only MCM metadata across 5 roots (incl. PluginKitPlugin) and bounded targeted config/index metadata. */
 #pragma once
 #include "PosterConfigSnapshot.h"
 
 enum {
-    PCON_ROOTS=4, PCON_ENTRIES=1024, PCON_FILES=1024, PCON_TOTAL_BYTES=1048576,
-    PCON_INNER_ROOTS_MAX=4, PCON_INNER_DEPTH=10, PCON_INNER_ENTRIES=512,
+    PCON_ROOTS=5, PCON_ENTRIES=1024, PCON_FILES=1024, PCON_TOTAL_BYTES=1048576,
+    PCON_INNER_ROOTS_MAX=16, PCON_INNER_DEPTH=10, PCON_INNER_ENTRIES=1024,
     PCON_INNER_FILES=64, PCON_INNER_TOTAL_BYTES=262144
 };
+enum { PCON_TARGET_NONE=0, PCON_TARGET_PAPERBOARD=1, PCON_TARGET_SPRINGBOARD=2, PCON_TARGET_PLUGINKIT=3 };
 struct SweetPosterContainerSummary {
     unsigned roots,opened,examined,files,bytes,skipped,errors;int result;
     unsigned inner_roots,inner_entries,inner_files,inner_bytes,inner_skipped,inner_errors,inner_truncated;
@@ -18,23 +19,107 @@ static inline bool pcon_plist_signature(const unsigned char *p,size_t n)
     size_t at=0;while(at<n && (p[at]==' ' || p[at]=='\n' || p[at]=='\r' || p[at]=='\t'))++at;
     return (n-at>=5 && !memcmp(p+at,"<?xml",5)) || (n-at>=6 && !memcmp(p+at,"<plist",6));
 }
-static inline bool pcon_contains_bytes(const unsigned char *hay,size_t hay_len,const unsigned char *needle,size_t needle_len)
+static inline unsigned char pcon_lower(unsigned char c){return c>='A' && c<='Z'?(unsigned char)(c-'A'+'a'):c;}
+static inline bool pcon_contains_ci(const unsigned char *hay,size_t hay_len,const char *needle)
 {
+    size_t needle_len=strlen(needle);
     if(!needle_len || hay_len<needle_len)return false;
-    for(size_t i=0;i+needle_len<=hay_len;++i)
-        if(hay[i]==needle[0] && !memcmp(hay+i,needle,needle_len))return true;
+    for(size_t i=0;i+needle_len<=hay_len;++i){
+        size_t j=0;
+        while(j<needle_len && pcon_lower(hay[i+j])==pcon_lower((unsigned char)needle[j]))++j;
+        if(j==needle_len)return true;
+    }
     return false;
 }
-static inline bool pcon_is_posterboard_metadata(const unsigned char *p,size_t n)
+static inline uint64_t pcon_be_u(const unsigned char *p,size_t sz)
 {
-    static const unsigned char key[]="MCMMetadataIdentifier";
-    if(!pcon_contains_bytes(p,n,key,sizeof(key)-1))return false;
-    if(n>=8 && !memcmp(p,"bplist00",8)){
-        static const unsigned char bval[]="\x5f\x10\x15""com.apple.PosterBoard";
-        return pcon_contains_bytes(p,n,bval,sizeof(bval)-1);
+    uint64_t v=0;for(size_t i=0;i<sz;++i)v=(v<<8)|p[i];return v;
+}
+static inline bool pcon_bplist_int(const unsigned char *p,size_t limit,size_t pos,uint64_t *val,size_t *next_pos)
+{
+    if(pos>=limit)return false;
+    unsigned char m=p[pos];if((m&0xF0)!=0x10)return false;
+    unsigned exp=m&0x0F;if(exp>3)return false;
+    size_t sz=(size_t)1u<<exp;if(limit-pos-1<sz)return false;
+    *val=pcon_be_u(p+pos+1,sz);*next_pos=pos+1+sz;return true;
+}
+static inline bool pcon_bplist_ascii(const unsigned char *p,size_t off_tbl,size_t off_sz,
+    uint64_t num_obj,uint64_t idx,const unsigned char **s,size_t *slen)
+{
+    if(idx>=num_obj)return false;
+    uint64_t off=pcon_be_u(p+off_tbl+(size_t)idx*off_sz,off_sz);
+    if(off>=off_tbl)return false;
+    unsigned char m=p[off];if((m&0xF0)!=0x50)return false;
+    uint64_t len=m&0x0F;size_t pos=(size_t)off+1;
+    if(len==0x0F && !pcon_bplist_int(p,off_tbl,pos,&len,&pos))return false;
+    if(len>(uint64_t)(off_tbl-pos))return false;
+    *s=p+pos;*slen=(size_t)len;return true;
+}
+static inline bool pcon_extract_identifier(const unsigned char *p,size_t n,const unsigned char **out,size_t *out_len)
+{
+    static const char key[]="MCMMetadataIdentifier";
+    const size_t key_len=sizeof(key)-1;
+    if(n>=40 && !memcmp(p,"bplist00",8)){
+        size_t off_sz=p[n-26],ref_sz=p[n-25];
+        if(!(off_sz==1||off_sz==2||off_sz==4||off_sz==8))return false;
+        if(!(ref_sz==1||ref_sz==2||ref_sz==4||ref_sz==8))return false;
+        uint64_t num_obj=pcon_be_u(p+n-24,8),top_obj=pcon_be_u(p+n-16,8),off_tbl=pcon_be_u(p+n-8,8);
+        if(!num_obj || top_obj>=num_obj || off_tbl>=n-32)return false;
+        if(num_obj>(uint64_t)((n-32)-off_tbl)/off_sz)return false;
+        uint64_t top_off=pcon_be_u(p+off_tbl+(size_t)top_obj*off_sz,off_sz);
+        if(top_off>=off_tbl)return false;
+        unsigned char m=p[top_off];if((m&0xF0)!=0xD0)return false;
+        uint64_t count=m&0x0F;size_t pos=(size_t)top_off+1;
+        if(count==0x0F && !pcon_bplist_int(p,(size_t)off_tbl,pos,&count,&pos))return false;
+        if(count>(uint64_t)((size_t)off_tbl-pos)/(2*ref_sz))return false;
+        for(uint64_t i=0;i<count;++i){
+            uint64_t k_idx=pcon_be_u(p+pos+(size_t)i*ref_sz,ref_sz);
+            uint64_t v_idx=pcon_be_u(p+pos+(size_t)(count+i)*ref_sz,ref_sz);
+            const unsigned char *ks=NULL;size_t klen=0;
+            if(pcon_bplist_ascii(p,(size_t)off_tbl,off_sz,num_obj,k_idx,&ks,&klen) &&
+               klen==key_len && !memcmp(ks,key,key_len))
+                return pcon_bplist_ascii(p,(size_t)off_tbl,off_sz,num_obj,v_idx,out,out_len);
+        }
+        return false;
     }
-    static const unsigned char xval[]=">com.apple.PosterBoard<";
-    return pcon_contains_bytes(p,n,xval,sizeof(xval)-1);
+    static const char xml_key[]="<key>MCMMetadataIdentifier</key>";
+    const size_t xk_len=sizeof(xml_key)-1;
+    for(size_t i=0;i+xk_len<n;++i){
+        if(p[i]=='<' && !memcmp(p+i,xml_key,xk_len)){
+            size_t pos=i+xk_len;
+            while(pos<n && (p[pos]==' '||p[pos]=='\n'||p[pos]=='\r'||p[pos]=='\t'))++pos;
+            if(n-pos<8 || memcmp(p+pos,"<string>",8))return false;
+            pos+=8;
+            for(size_t end=pos;end+9<=n;++end){
+                if(p[end]=='<' && !memcmp(p+end,"</string>",9)){*out=p+pos;*out_len=end-pos;return true;}
+            }
+            return false;
+        }
+    }
+    return false;
+}
+static inline bool pcon_plugin_keyword(const unsigned char *s,size_t len)
+{
+    return pcon_contains_ci(s,len,"poster") || pcon_contains_ci(s,len,"wallpaper") ||
+        pcon_contains_ci(s,len,"aegir") || pcon_contains_ci(s,len,"paperboard") ||
+        pcon_contains_ci(s,len,"lockscreen");
+}
+static inline int pcon_classify_inner_target(unsigned root,const unsigned char *p,size_t n)
+{
+    const unsigned char *ident=NULL;size_t ilen=0;
+    if(!pcon_extract_identifier(p,n,&ident,&ilen) || !ilen)return PCON_TARGET_NONE;
+    if(ilen==20 && !memcmp(ident,"com.apple.PaperBoard",20))return PCON_TARGET_PAPERBOARD;
+    if(ilen==21 && !memcmp(ident,"com.apple.springboard",21))return PCON_TARGET_SPRINGBOARD;
+    if(root==4 && pcon_plugin_keyword(ident,ilen))return PCON_TARGET_PLUGINKIT;
+    return PCON_TARGET_NONE;
+}
+static inline bool pcon_springboard_relevant(const char *path)
+{
+    size_t len=strlen(path);
+    return pcon_plugin_keyword((const unsigned char *)path,len) ||
+        pcon_contains_ci((const unsigned char *)path,len,"lockbackground") ||
+        pcon_contains_ci((const unsigned char *)path,len,"homebackground") ||
+        pcon_contains_ci((const unsigned char *)path,len,"springboard");
 }
 static inline bool pcon_skip_inner_dir(const char *name)
 {
@@ -61,7 +146,7 @@ static inline void pcon_ranges(SweetPosterConfigLog log,SweetPosterConfigPause p
     }
 }
 static inline void pcon_walk_inner(struct SweetPosterContainerSummary *s,
-    struct SweetPosterConfigCapture *reader,int fd,const char *path,unsigned root,unsigned depth)
+    struct SweetPosterConfigCapture *reader,int fd,const char *path,size_t root_len,unsigned root,unsigned depth,bool filter_files)
 {
     DIR *dir=fdopendir(fd);
     if(!dir){int error=errno;close(fd);++s->inner_errors;
@@ -93,13 +178,13 @@ static inline void pcon_walk_inner(struct SweetPosterContainerSummary *s,
                     struct stat current;
                     if(fstat(child,&current) || !pcfg_same_stat(&st,&current)){
                         close(child);++s->inner_errors;reader->log("SWEET PCON INNERWALK root=%u result=%d",root,-ESTALE);}
-                    else pcon_walk_inner(s,reader,child,full,root,depth+1);
+                    else pcon_walk_inner(s,reader,child,full,root_len,root,depth+1,filter_files);
                 }
             }else{
                 ++s->inner_skipped;
                 if(depth>=PCON_INNER_DEPTH)s->inner_truncated=1;
             }
-        }else if(kind=='F' && !pcon_skip_inner_file(name) && st.st_size>0 && st.st_size<=PCFG_FILE_BYTES){
+        }else if(kind=='F' && !pcon_skip_inner_file(name) && (!filter_files || pcon_springboard_relevant(full+root_len)) && st.st_size>0 && st.st_size<=PCFG_FILE_BYTES){
             if(s->inner_files<PCON_INNER_FILES && (uint64_t)st.st_size<=PCON_INNER_TOTAL_BYTES-s->inner_bytes){
                 size_t bytes=0;result=pcfg_read_file(reader,dirfd(dir),name,&st,&bytes);
                 bool captured=!result && pcfg_metadata(reader->buffer,bytes);
@@ -121,18 +206,29 @@ static inline void pcon_walk_inner(struct SweetPosterContainerSummary *s,
     }
     closedir(dir);
 }
-static inline struct SweetPosterContainerSummary sweet_poster_container_snapshot_at(
-    const char *const *roots,size_t count,SweetPosterConfigLog log,SweetPosterConfigPause pause)
+static inline struct SweetPosterContainerSummary sweet_poster_container_snapshot_at_r4(
+    const char *const *roots,size_t count,const char *datastore_path,
+    SweetPosterConfigLog log,SweetPosterConfigPause pause)
 {
     int incoming=errno;struct SweetPosterContainerSummary s={0};
     struct SweetPosterConfigCapture reader={0};reader.log=log;reader.pause=pause;
-    char poster_paths[PCON_INNER_ROOTS_MAX][PCFG_PATH];unsigned poster_ids[PCON_INNER_ROOTS_MAX];unsigned poster_count=0;
+    char inner_paths[PCON_INNER_ROOTS_MAX][PCFG_PATH];
+    unsigned inner_ids[PCON_INNER_ROOTS_MAX];
+    int inner_kinds[PCON_INNER_ROOTS_MAX];
+    unsigned inner_count=0;
+    char plugin_paths[PCON_INNER_ROOTS_MAX][PCFG_PATH];
+    unsigned plugin_ids[PCON_INNER_ROOTS_MAX];
+    unsigned plugin_count=0;
+    char pb_paths[2][PCFG_PATH];unsigned pb_ids[2];unsigned pb_count=0;
+    char sb_paths[2][PCFG_PATH];unsigned sb_ids[2];unsigned sb_count=0;
     if(!roots || !log || count!=PCON_ROOTS){s.result=-EINVAL;errno=incoming;return s;}
     for(size_t i=0;i<count;++i)if(!roots[i] || roots[i][0]!='/' || strlen(roots[i])>=PCFG_PATH){
         s.result=-EINVAL;errno=incoming;return s;}
+    if(datastore_path && (datastore_path[0]!='/' || strlen(datastore_path)>=PCFG_PATH)){
+        s.result=-EINVAL;errno=incoming;return s;}
     s.roots=(unsigned)count;reader.buffer=malloc(PCFG_FILE_BYTES);
     if(!reader.buffer)s.result=-ENOMEM;
-    log("SWEET PCON BEGIN revision=3 roots=4 max_entries=1024 max_files=1024 max_bytes=1048576 inner_max_entries=512 inner_max_files=64 inner_max_bytes=262144 inner_max_depth=10 read_only=1");
+    log("SWEET PCON BEGIN revision=4 roots=5 max_entries=1024 max_files=1024 max_bytes=1048576 inner_max_roots=16 inner_max_entries=1024 inner_max_files=64 inner_max_bytes=262144 inner_max_depth=10 read_only=1");
     for(unsigned root=0;root<count;++root){
         int fd=s.result?-1:pcfg_open_root(roots[root]);int error=s.result?-s.result:fd<0?errno:0;
         log("SWEET PCON ROOT index=%u path_bytes=%zu result=%d",root,strlen(roots[root]),-error);
@@ -183,8 +279,15 @@ static inline struct SweetPosterContainerSummary sweet_poster_container_snapshot
                 log("SWEET PCON FILE id=%u bytes=%zu sha256=%s stable=1",id,bytes,hex);
                 pcon_ranges(log,pause,"DATA",id,reader.buffer,bytes);
                 ++s.files;s.bytes+=(unsigned)bytes;
-                if(pcon_is_posterboard_metadata(reader.buffer,bytes) && poster_count<PCON_INNER_ROOTS_MAX){
-                    poster_ids[poster_count]=id;memcpy(poster_paths[poster_count],full,(size_t)length+1);++poster_count;
+                int target=pcon_classify_inner_target(root,reader.buffer,bytes);
+                if(target==PCON_TARGET_PAPERBOARD && pb_count<2){
+                    pb_ids[pb_count]=id;memcpy(pb_paths[pb_count],full,(size_t)length+1);++pb_count;
+                }else if(target==PCON_TARGET_SPRINGBOARD && sb_count<2){
+                    sb_ids[sb_count]=id;memcpy(sb_paths[sb_count],full,(size_t)length+1);++sb_count;
+                }else if(target==PCON_TARGET_PLUGINKIT){
+                    if(plugin_count<PCON_INNER_ROOTS_MAX){
+                        plugin_ids[plugin_count]=id;memcpy(plugin_paths[plugin_count],full,(size_t)length+1);++plugin_count;
+                    }else s.inner_truncated=1;
                 }
             }else if(result<0)++s.errors;else ++s.skipped;
             log("SWEET PCON ITEMEND id=%u result=%d captured=%u bytes=%zu",id,result,captured,captured?bytes:0);
@@ -192,14 +295,32 @@ static inline struct SweetPosterContainerSummary sweet_poster_container_snapshot
         closedir(dir);
     }
     if(!s.result){
-        for(unsigned ir=0;ir<poster_count;++ir){
-            int fd=pcfg_open_root(poster_paths[ir]);int error=fd<0?errno:0;
+        if(datastore_path && inner_count<PCON_INNER_ROOTS_MAX){
+            inner_ids[inner_count]=0;inner_kinds[inner_count]=PCON_TARGET_NONE;
+            memcpy(inner_paths[inner_count],datastore_path,strlen(datastore_path)+1);++inner_count;
+        }
+        for(unsigned i=0;i<pb_count && inner_count<PCON_INNER_ROOTS_MAX;++i){
+            inner_ids[inner_count]=pb_ids[i];inner_kinds[inner_count]=PCON_TARGET_PAPERBOARD;
+            memcpy(inner_paths[inner_count],pb_paths[i],strlen(pb_paths[i])+1);++inner_count;
+        }
+        for(unsigned i=0;i<sb_count && inner_count<PCON_INNER_ROOTS_MAX;++i){
+            inner_ids[inner_count]=sb_ids[i];inner_kinds[inner_count]=PCON_TARGET_SPRINGBOARD;
+            memcpy(inner_paths[inner_count],sb_paths[i],strlen(sb_paths[i])+1);++inner_count;
+        }
+        for(unsigned i=0;i<plugin_count;++i){
+            if(inner_count<PCON_INNER_ROOTS_MAX){
+                inner_ids[inner_count]=plugin_ids[i];inner_kinds[inner_count]=PCON_TARGET_PLUGINKIT;
+                memcpy(inner_paths[inner_count],plugin_paths[i],strlen(plugin_paths[i])+1);++inner_count;
+            }else s.inner_truncated=1;
+        }
+        for(unsigned ir=0;ir<inner_count;++ir){
+            int fd=pcfg_open_root(inner_paths[ir]);int error=fd<0?errno:0;
             log("SWEET PCON INNERROOT index=%u container_id=%u path_bytes=%zu result=%d",
-                ir,poster_ids[ir],strlen(poster_paths[ir]),-error);
-            pcon_ranges(log,pause,"INNERROOTPATH",ir,(const unsigned char *)poster_paths[ir],strlen(poster_paths[ir]));
+                ir,inner_ids[ir],strlen(inner_paths[ir]),-error);
+            pcon_ranges(log,pause,"INNERROOTPATH",ir,(const unsigned char *)inner_paths[ir],strlen(inner_paths[ir]));
             ++s.inner_roots;
-            if(fd<0){++s.inner_errors;continue;}
-            pcon_walk_inner(&s,&reader,fd,poster_paths[ir],ir,0);
+            if(fd<0){if(!(inner_ids[ir]==0 && error==ENOENT))++s.inner_errors;continue;}
+            pcon_walk_inner(&s,&reader,fd,inner_paths[ir],strlen(inner_paths[ir]),ir,0,inner_kinds[ir]==PCON_TARGET_SPRINGBOARD);
         }
     }
     log("SWEET PCON END result=%d roots=%u opened=%u examined=%u files=%u bytes=%u skipped=%u errors=%u inner_roots=%u inner_entries=%u inner_files=%u inner_bytes=%u inner_skipped=%u inner_errors=%u inner_truncated=%u read_only=1",
@@ -207,11 +328,18 @@ static inline struct SweetPosterContainerSummary sweet_poster_container_snapshot
         s.inner_roots,s.inner_entries,s.inner_files,s.inner_bytes,s.inner_skipped,s.inner_errors,s.inner_truncated);
     free(reader.buffer);errno=incoming;return s;
 }
+static inline struct SweetPosterContainerSummary sweet_poster_container_snapshot_at(
+    const char *const *roots,size_t count,SweetPosterConfigLog log,SweetPosterConfigPause pause)
+{
+    return sweet_poster_container_snapshot_at_r4(roots,count,NULL,log,pause);
+}
 static inline struct SweetPosterContainerSummary sweet_poster_container_snapshot(
     SweetPosterConfigLog log,SweetPosterConfigPause pause)
 {
     static const char *const roots[]={"/private/var/mobile/Containers/Data/Application",
         "/private/var/mobile/Containers/Shared/AppGroup","/private/var/containers/Data/System",
-        "/private/var/containers/Shared/SystemGroup"};
-    return sweet_poster_container_snapshot_at(roots,PCON_ROOTS,log,pause);
+        "/private/var/containers/Shared/SystemGroup",
+        "/private/var/mobile/Containers/Data/PluginKitPlugin"};
+    return sweet_poster_container_snapshot_at_r4(roots,PCON_ROOTS,
+        "/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore",log,pause);
 }

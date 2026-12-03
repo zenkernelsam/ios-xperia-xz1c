@@ -1,4 +1,4 @@
-"""Build the real readonly MCM + PosterBoard inner reader; keep fixtures for recycling."""
+"""Build the real readonly MCM + targeted wallpaper/poster inner reader; keep fixtures for recycling."""
 import argparse
 import hashlib
 import json
@@ -43,90 +43,114 @@ def main():
         '-fsanitize=address,undefined','-fno-sanitize-recover=all',ROOT/'tools/build/test_poster_container_snapshot.c',
         '-o',out/'test-reader']+link,'compile')
     def roots(name):
-        base=fixtures/name;base.mkdir();r=[base/str(i) for i in range(4)]
+        base=fixtures/name;base.mkdir();r=[base/str(i) for i in range(5)]
         for p in r:p.mkdir()
-        return r
-    def put(root,name,identifier='com.apple.PosterBoard',size=None):
+        return r,base/'PRBPosterExtensionDataStore'
+    def put(root,name,identifier='com.apple.PosterBoard',size=None,fmt=plistlib.FMT_BINARY):
         p=root/name;p.mkdir()
-        data=plistlib.dumps({'MCMMetadataIdentifier':identifier,'MCMMetadataUUID':name},fmt=plistlib.FMT_BINARY)
+        data=plistlib.dumps({'MCMMetadataIdentifier':identifier,'MCMMetadataUUID':name},fmt=fmt)
         (p/META).write_bytes(data if size is None else data+bytes(size-len(data)))
         return p
-    def capture(name,r,fault=0):
-        snapshot={str(p):sha(p) for base in r if base.exists() for p in base.rglob('*') if not p.is_symlink() and p.is_file()}
-        text=run([out/'test-reader',fault,*r],name)
+    def capture(name,r,ds,fault=0):
+        bases=list(r)+([ds] if ds and ds.exists() else [])
+        snapshot={str(p):sha(p) for base in bases if base.exists() for p in base.rglob('*') if not p.is_symlink() and p.is_file()}
+        text=run([out/'test-reader',fault,*r,str(ds) if ds else ''],name)
         assert snapshot=={p:sha(Path(p)) for p in snapshot}
-        result=inspect_scope(text,list(map(str,r)))
+        result=inspect_scope(text,list(map(str,r)),expected_datastore=str(ds) if ds else None)
         (out/(name+'.json')).write_bytes((json.dumps(result,indent=2)+'\n').encode())
         return text,result
-    normal=roots('normal')
-    target=put(normal[0],'uuid-poster')
+    normal,normal_ds=roots('normal')
+    normal_ds.mkdir()
+    (normal_ds/'61/Extensions/com.apple.AegirPoster/configurations/UUID-1').mkdir(parents=True)
+    ds_cfg=normal_ds/'61/Extensions/com.apple.AegirPoster/configurations/UUID-1/com.apple.posterkit.provider.configuration'
+    ds_cfg.write_bytes(plistlib.dumps({'provider':'com.apple.AegirPoster','selected':True},fmt=plistlib.FMT_BINARY))
+    put(normal[0],'uuid-poster','com.apple.PosterBoard')
+    paperboard=put(normal[0],'uuid-paperboard','com.apple.PaperBoard')
+    springboard=put(normal[2],'uuid-springboard','com.apple.springboard',fmt=plistlib.FMT_XML)
     other=put(normal[0],'uuid-other','com.apple.Preferences')
     put(normal[3],'systemgroup.com.apple.posterboard','systemgroup.com.apple.posterboard')
+    aegir_ext=put(normal[4],'uuid-aegir-ext','com.apple.AegirPoster.AegirPosterExtension')
+    unrelated_ext=put(normal[4],'uuid-other-ext','com.apple.share.WidgetExtension')
     (other/'other.plist').write_bytes(plistlib.dumps({'must':'not-read'}))
-    (target/'configuration.plist').write_bytes(plistlib.dumps({'activeProvider':'com.apple.AegirPoster'},fmt=plistlib.FMT_XML))
-    store=target/'Library/Application Support/PRBPosterExtensionDataStore/61/Extensions/com.apple.AegirPoster/configurations/UUID-1'
-    store.mkdir(parents=True)
-    (store/'com.apple.posterkit.provider.configuration').write_bytes(
-        plistlib.dumps({'provider':'com.apple.AegirPoster','selected':True},fmt=plistlib.FMT_BINARY))
-    (target/'Library/Caches').mkdir(parents=True)
-    (target/'Library/Caches/cached.plist').write_bytes(plistlib.dumps({'cached':'skip-dir'}))
-    (target/'tmp').mkdir()
-    (target/'tmp/scratch.json').write_bytes(b'{"tmp":"skip-dir"}')
-    (target/'Library/Application Support/state.sqlite').write_bytes(b'bplist00fake-sqlite-skip')
-    (target/'opaque.png').write_bytes(b'not-an-image-read')
-    (target/'link.plist').symlink_to(target/'configuration.plist')
+    (unrelated_ext/'widget.plist').write_bytes(plistlib.dumps({'must':'not-read-plugin'}))
+    (paperboard/'configuration.plist').write_bytes(plistlib.dumps({'activeProvider':'com.apple.AegirPoster'},fmt=plistlib.FMT_XML))
+    (paperboard/'Library/Caches').mkdir(parents=True)
+    (paperboard/'Library/Caches/cached.plist').write_bytes(plistlib.dumps({'cached':'skip-dir'}))
+    (paperboard/'tmp').mkdir()
+    (paperboard/'tmp/scratch.json').write_bytes(b'{"tmp":"skip-dir"}')
+    (paperboard/'Library/Application Support').mkdir(parents=True)
+    (paperboard/'Library/Application Support/state.sqlite').write_bytes(b'bplist00fake-sqlite-skip')
+    (paperboard/'opaque.png').write_bytes(b'not-an-image-read')
+    (paperboard/'link.plist').symlink_to(paperboard/'configuration.plist')
+    (springboard/'Library/Preferences').mkdir(parents=True)
+    sb_wp=springboard/'Library/Preferences/com.apple.springboard.plist'
+    sb_wp.write_bytes(plistlib.dumps({'SBWallpaperMode':'poster'},fmt=plistlib.FMT_BINARY))
+    sb_unrelated=springboard/'Library/Preferences/unrelated.plist'
+    sb_unrelated.write_bytes(plistlib.dumps({'skip':'non-wallpaper'}))
+    aegir_cfg=aegir_ext/'plugin-config.json'
+    aegir_cfg.write_bytes(b'{"extension":"com.apple.AegirPoster.AegirPosterExtension","active":true}')
     (normal[1]/'missing-metadata').mkdir()
-    (normal[1]/'outside-link').symlink_to(target,target_is_directory=True)
-    text,a=capture('normal',normal)
-    assert a['summary']['result']==0 and a['summary']['files']==3 and not a['summary']['errors']
-    assert a['exact_PosterBoard_identity_unique'] and a['exact_PosterBoard_containers'][0]['container_path']==str(target)
+    (normal[1]/'outside-link').symlink_to(paperboard,target_is_directory=True)
+    text,a=capture('normal',normal,normal_ds)
+    assert a['summary']['revision']==4 and a['summary']['roots']==5
+    assert a['summary']['result']==0 and a['summary']['files']==7 and not a['summary']['errors']
+    assert a['exact_PosterBoard_identity_unique']
+    assert len(a['exact_PaperBoard_containers'])==1 and a['exact_PaperBoard_containers'][0]['container_path']==str(paperboard)
+    assert len(a['exact_SpringBoard_containers'])==1 and a['exact_SpringBoard_containers'][0]['container_path']==str(springboard)
+    assert len(a['relevant_pluginkit_containers'])==1 and a['relevant_pluginkit_containers'][0]['container_path']==str(aegir_ext)
     assert all(p['metadata_path'].endswith('/'+META) for p in a['containers'])
-    inner=a['posterboard_inner']
-    assert len(inner['roots'])==1 and inner['roots'][0]['path']==str(target)
-    assert a['summary']['inner_files']==2 and a['summary']['inner_errors']==0 and not inner['truncated']
+    inner=a['targeted_inner']
+    assert len(inner['roots'])==4
+    assert [r['identifier'] for r in inner['roots']]==['PRBPosterExtensionDataStore','com.apple.PaperBoard','com.apple.springboard','com.apple.AegirPoster.AegirPosterExtension']
+    assert a['summary']['inner_files']==4 and a['summary']['inner_errors']==0 and not inner['truncated']
     inner_paths={f['path'] for f in inner['files']}
-    assert str(target/'configuration.plist') in inner_paths and str(store/'com.apple.posterkit.provider.configuration') in inner_paths
-    assert not any('Caches/' in p or '/tmp/' in p or p.endswith('.png') or p.endswith('.sqlite') or p.endswith('other.plist') for p in inner_paths)
-    _,a=capture('EINTR',normal,1);assert a['summary']['files']==3 and a['summary']['errors']==0
-    _,a=capture('read-EIO',normal,2);assert a['summary']['files']==0 and a['summary']['errors']==3
-    _,a=capture('FIFO-open-race',normal,3);assert a['summary']['files']==0 and a['summary']['errors']==3
-    _,a=capture('inner-FIFO-race',normal,4);assert a['summary']['files']==3 and a['summary']['errors']==0 and a['summary']['inner_errors']==1
-    linked=roots('linked-metadata');linked_target=put(linked[0],'poster')
+    assert {str(ds_cfg),str(paperboard/'configuration.plist'),str(sb_wp),str(aegir_cfg)}==inner_paths
+    assert not any('Caches/' in p[len(str(fixtures)):] or '/tmp/' in p[len(str(fixtures)):] or p.endswith('.png') or p.endswith('.sqlite') or p.endswith('other.plist') or p.endswith('unrelated.plist') or p.endswith('widget.plist') for p in inner_paths)
+    enoent_r,enoent_ds=roots('datastore-enoent')
+    put(enoent_r[0],'uuid-pb','com.apple.PaperBoard')
+    _,a=capture('datastore-enoent',enoent_r,enoent_ds)
+    assert a['summary']['result']==0 and a['summary']['errors']==0 and a['summary']['inner_errors']==0
+    assert a['targeted_inner']['roots'][0]['identifier']=='PRBPosterExtensionDataStore' and a['targeted_inner']['roots'][0]['result']==-2
+    _,a=capture('EINTR',normal,normal_ds,1);assert a['summary']['files']==7 and a['summary']['errors']==0
+    _,a=capture('read-EIO',normal,normal_ds,2);assert a['summary']['files']==0 and a['summary']['errors']==7
+    _,a=capture('FIFO-open-race',normal,normal_ds,3);assert a['summary']['files']==0 and a['summary']['errors']==7
+    _,a=capture('inner-FIFO-race',normal,normal_ds,4);assert a['summary']['files']==7 and a['summary']['errors']==0 and a['summary']['inner_errors']==1
+    linked,linked_ds=roots('linked-metadata');linked_target=put(linked[0],'poster')
     (linked[1]/'linked').mkdir();(linked[1]/'linked'/META).symlink_to(linked_target/META)
-    _,a=capture('linked-metadata',linked)
+    _,a=capture('linked-metadata',linked,linked_ds)
     assert a['summary']['files']==1 and a['summary']['errors']==1 and not a['exact_PosterBoard_identity_unique']
-    signature=roots('bad-signature');(signature[0]/'unknown').mkdir()
+    signature,sig_ds=roots('bad-signature');(signature[0]/'unknown').mkdir()
     (signature[0]/'unknown'/META).write_bytes(b'unknown format')
     (signature[1]/'json').mkdir();(signature[1]/'json'/META).write_bytes(b'{"MCMMetadataIdentifier":"com.apple.PosterBoard"}')
-    _,a=capture('bad-signature',signature)
+    _,a=capture('bad-signature',signature,sig_ds)
     assert a['summary']['files']==0 and a['summary']['errors']==2 and not a['catalog_enumeration_complete']
-    oversized=roots('oversized');put(oversized[0],'too-big',size=65537)
-    _,a=capture('oversized',oversized);assert a['summary']['files']==0 and a['summary']['errors']==1
-    count=roots('file-limit')
+    oversized,over_ds=roots('oversized');put(oversized[0],'too-big',size=65537)
+    _,a=capture('oversized',oversized,over_ds);assert a['summary']['files']==0 and a['summary']['errors']==1
+    count,count_ds=roots('file-limit')
     for i in range(1025):put(count[0],'uuid-%04d'%i,'com.apple.Other' if i else 'com.apple.PosterBoard')
-    _,a=capture('file-limit',count)
+    _,a=capture('file-limit',count,count_ds)
     assert a['summary']['result']<0 and a['summary']['files']==1024 and not a['exact_PosterBoard_identity_unique']
     assert not a['catalog_enumeration_complete']
-    entries=roots('entry-limit')
+    entries,ent_ds=roots('entry-limit')
     for i in range(1025):(entries[0]/('entry-%04d'%i)).mkdir()
-    _,a=capture('entry-limit',entries);assert a['summary']['result']<0 and a['summary']['examined']==1024
-    newline=roots('newline-path');put(newline[0],'uuid-\n-safe')
-    _,a=capture('newline-path',newline);assert a['exact_PosterBoard_identity_unique']
-    duplicate=roots('duplicate-identity');put(duplicate[0],'one');put(duplicate[2],'two')
-    _,a=capture('duplicate-identity',duplicate);assert len(a['exact_PosterBoard_containers'])==2 and not a['exact_PosterBoard_identity_unique']
-    missing=roots('missing-root');put(missing[0],'poster');missing[2]=missing[2].parent/'absent'
-    _,a=capture('missing-root',missing);assert a['summary']['opened']==3 and a['summary']['errors']==0
-    budget=roots('byte-limit')
+    _,a=capture('entry-limit',entries,ent_ds);assert a['summary']['result']<0 and a['summary']['examined']==1024
+    newline,nl_ds=roots('newline-path');put(newline[0],'uuid-\n-safe')
+    _,a=capture('newline-path',newline,nl_ds);assert a['exact_PosterBoard_identity_unique']
+    duplicate,dup_ds=roots('duplicate-identity');put(duplicate[0],'one');put(duplicate[2],'two')
+    _,a=capture('duplicate-identity',duplicate,dup_ds);assert len(a['exact_PosterBoard_containers'])==2 and not a['exact_PosterBoard_identity_unique']
+    missing,miss_ds=roots('missing-root');put(missing[0],'poster');missing[2]=missing[2].parent/'absent'
+    _,a=capture('missing-root',missing,miss_ds);assert a['summary']['opened']==4 and a['summary']['errors']==0
+    budget,bud_ds=roots('byte-limit')
     for i in range(18):
         p=budget[0]/('uuid-%02d'%i);p.mkdir()
         (p/META).write_bytes(plistlib.dumps({'MCMMetadataIdentifier':'com.apple.Other','padding':bytes(60000)},fmt=plistlib.FMT_BINARY))
-    _,a=capture('byte-limit',budget)
+    _,a=capture('byte-limit',budget,bud_ds)
     assert a['summary']['result']<0 and a['summary']['files']==17 and a['summary']['bytes']<=1048576
-    inner_cap=roots('inner-file-limit');cap_target=put(inner_cap[0],'poster')
+    inner_cap,cap_ds=roots('inner-file-limit');cap_target=put(inner_cap[0],'paperboard','com.apple.PaperBoard')
     for i in range(66):
         (cap_target/('cfg-%02d.plist'%i)).write_bytes(plistlib.dumps({'idx':i},fmt=plistlib.FMT_BINARY))
-    _,a=capture('inner-file-limit',inner_cap)
-    assert a['summary']['result']==0 and a['catalog_enumeration_complete'] and a['exact_PosterBoard_identity_unique']
+    _,a=capture('inner-file-limit',inner_cap,cap_ds)
+    assert a['summary']['result']==0 and a['catalog_enumeration_complete']
     assert a['summary']['inner_files']==64 and a['summary']['inner_truncated'] and a['summary']['inner_errors']==0
     rejected={}
     data=re.search(r'SWEET PCON DATA[^\n]*',text)[0]
@@ -139,19 +163,19 @@ def main():
         changed_inner_data=text.replace(inner_data,inner_data[:-1]+('0' if inner_data[-1]!='0' else '1'),1),
         wrong_inner_root=text.replace(inner_root,re.sub(r'container_id=\d+','container_id=999',inner_root),1),
         missing_END=re.sub(r'SWEET PCON END[^\n]*','',text),
-        wrong_count=re.sub(r'(END result=0 roots=4 opened=4 examined=)\d+',r'\g<1>999',text),
+        wrong_count=re.sub(r'(END result=0 roots=5 opened=5 examined=)\d+',r'\g<1>999',text),
         wrong_inner_count=re.sub(r'(inner_files=)\d+',r'\g<1>99',text),
         wrong_root=text.replace('ROOT index=0','ROOT index=2',1),
         unknown_record=text+'SWEET PCON UNKNOWN\n',
         late_record=text+data+'\n')
     for name,value in corruptions.items():
-        try:inspect_scope(value,list(map(str,normal)))
+        try:inspect_scope(value,list(map(str,normal)),expected_datastore=str(normal_ds))
         except ValueError as error:rejected[name]=str(error)
         else:raise AssertionError('Accepted corruption '+name)
     assert before=={p:sha(ROOT/p) for p in sources}
-    report=dict(source_files=before,host_ASan_UBSan_passed=True,actual_filesystem_cases=15,
+    report=dict(source_files=before,host_ASan_UBSan_passed=True,actual_filesystem_cases=16,
         corruption_rejections=rejected,metadata_only_readonly_nofollow_FIFO_and_limits_checked=True,
-        posterboard_inner_config_bounded_readonly_checked=True,images_and_caches_not_captured=True,fixtures=str(fixtures),
+        targeted_inner_config_bounded_readonly_checked=True,images_and_caches_not_captured=True,fixtures=str(fixtures),
         device_operations=0,ARM64_compilation_not_done=True,observer_integration_not_done=True,
         current_phone_container_not_captured=True,selected_wallpaper_not_inferred=True,permanent_deletions=0)
     (out/'manifest.json').write_bytes((json.dumps(report,indent=2)+'\n').encode())

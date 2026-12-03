@@ -12,7 +12,8 @@ static int fault;
 static int fifo_fd=-1;
 static int checked_openat(int parent,const char *name,int flags)
 {
-    if((fault==3 && !strcmp(name,".com.apple.mobile_container_manager.metadata.plist")) ||
+    if((fault==3 && (!strcmp(name,".com.apple.mobile_container_manager.metadata.plist") ||
+                     !strcmp(name,"com.apple.posterkit.provider.configuration"))) ||
        (fault==4 && !strcmp(name,"configuration.plist"))){
         assert((flags&O_ACCMODE)==O_RDONLY && (flags&O_NONBLOCK) && (flags&O_NOFOLLOW));
         return dup(fifo_fd);
@@ -38,12 +39,13 @@ static void logger(const char *format,...)
 }
 int main(int argc,char **argv)
 {
-    assert(argc==6);fault=atoi(argv[1]);
+    assert(argc==8);fault=atoi(argv[1]);
     if(fault==3 || fault==4){int pair[2];assert(pipe(pair)==0);fifo_fd=pair[0];close(pair[1]);
         assert(fcntl(fifo_fd,F_SETFL,O_NONBLOCK)==0);}
     errno=ENOTTY;
-    const char *roots[]={argv[2],argv[3],argv[4],argv[5]};
-    struct SweetPosterContainerSummary s=sweet_poster_container_snapshot_at(roots,4,logger,NULL);
+    const char *roots[]={argv[2],argv[3],argv[4],argv[5],argv[6]};
+    const char *datastore=argv[7][0]?argv[7]:NULL;
+    struct SweetPosterContainerSummary s=sweet_poster_container_snapshot_at_r4(roots,5,datastore,logger,NULL);
     assert(errno==ENOTTY);
     if(fault==3){assert(reads==0);}
     if(fifo_fd>=0){close(fifo_fd);}
