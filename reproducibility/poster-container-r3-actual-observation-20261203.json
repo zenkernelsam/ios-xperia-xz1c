@@ -1,0 +1,147 @@
+{
+  "date": "2026-12-03",
+  "device": "BH905ND69G",
+  "kernel": {
+    "version": 732,
+    "sha256": "f1d485a4f0306bcef003783ea9b2338188a6c8b65a4300fb207acbb15e9b387b"
+  },
+  "source_commits": {
+    "r3_implementation": "9dc90d6d116bfed8ea35918553e7127b1a836dfa",
+    "r3_admission_and_gates": "0d6b01f7ff6a7939ca803cb04c7246417e957eaa"
+  },
+  "ram_package": {
+    "directory": "build/poster-container-r3-20261203/ram",
+    "gles_library_sha256": "e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e",
+    "metal_library_sha256": "19a08083833851d5a13016473ec3c3db98629d6ce6fc928b70947af114abee49",
+    "metal_source_map_sha256": "41bdf3e49258c8cf6d57a69beb99d15dec0e1404aec2509725c386941e0f25ee",
+    "geocompat_library_sha256": "ee7a3207f26af5e9106cbd98c74392153b11a2d345386964db131110a2a6153c",
+    "observer_library_sha256": "7abd0a1015e4c7445d665e0b44abde25a21f41e0bfb7bd6d5fdf77a892d893cf",
+    "observer_library_bytes": 275120,
+    "observer_arch": "arm64",
+    "observer_codesign_identifier": "exception_observe-55554944d937341bb5d63ff4a427c3c587300958",
+    "blob_sha256": "949336c2058a5e3d0c38db9f69f6e8a7ccd1b3df6d17d9c2ffe0636b58380ffb",
+    "blob_bytes": 4332458,
+    "manifest_sha256": "09c6f976b6743299f10bd498df997f583c92d8c424f04162b3bf22e8d4eb055b",
+    "raw_sha256": "65f8a4cd51399c9dc0a406c65c1faadd7dc67677d87c0ac70ee7d9c39a960882",
+    "program_cache_scope_identity": "e8bc5ec11770891598a0eff837ff303567977da68a81af6d1cf89b271a66a972",
+    "poster_container_snapshot_revision": 3
+  },
+  "pre_run_fastboot_health": {
+    "directory": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\lilac-fastboot-health-20261203-r3",
+    "continuous_healthy_seconds": 31.437,
+    "download_boot_reset": 0,
+    "result": "PASS"
+  },
+  "cpu_admission": {
+    "bundle": "build/poster-container-r3-20261203/cpu-r1",
+    "bundle_image_sha256": "ce7bef184d352fb289bd5f5e31aa8f9d7ca4c027a2327c20ae7b2dc949ce8361",
+    "token": "74b6a17efc8d55d3",
+    "launch_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-poster-container-r3-cpu-launch-20261203",
+    "run_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v732-poster-container-r3-cpu-live-20261203",
+    "supervisor_pid": 29196,
+    "result": "PASS",
+    "actual_stage_verified": true,
+    "raw_sha256": "3a35015fcaec85eb912f2718c586d47cc23d55389d8bc78dad8af08d10eeba0c",
+    "raw_bytes": 340739,
+    "dropped": 0,
+    "reset_to_fastboot_seconds": 36.719,
+    "return_log_complete": true,
+    "final_reset_marker_seen": true,
+    "supervisor_exited": true
+  },
+  "gpu_container_observation": {
+    "bundle": "build/poster-container-r3-20261203/gpu-r1",
+    "bundle_image_sha256": "b236a890ce25bc7f8cb35b1c591bfbd2b9661899c94652b79eb6d080d536b825",
+    "token": "0f97c226ee624522",
+    "launch_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-poster-container-r3-gpu-launch-20261203",
+    "run_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v732-poster-container-r3-gpu-live-20261203",
+    "supervisor_pid": 71120,
+    "result": "PASS",
+    "actual_stage_verified": true,
+    "raw_sha256": "40bc686514776172483d95d6e5ec910d7db30528074e603babfab177458bd2b2",
+    "raw_bytes": 3372412,
+    "dropped": 0,
+    "reset_to_fastboot_seconds": 38.469,
+    "return_log_complete": true,
+    "final_reset_marker_seen": true,
+    "supervisor_exited": true,
+    "pcon_summary": {
+      "revision": 3,
+      "result": 0,
+      "roots": 4,
+      "opened": 4,
+      "examined": 231,
+      "files": 231,
+      "bytes": 122310,
+      "skipped": 0,
+      "errors": 0,
+      "inner_roots": 1,
+      "inner_entries": 6,
+      "inner_files": 0,
+      "inner_bytes": 0,
+      "inner_skipped": 2,
+      "inner_errors": 0,
+      "inner_truncated": false
+    },
+    "root_counts": {
+      "/private/var/mobile/Containers/Data/Application": 156,
+      "/private/var/mobile/Containers/Shared/AppGroup": 44,
+      "/private/var/containers/Data/System": 14,
+      "/private/var/containers/Shared/SystemGroup": 17
+    },
+    "catalog_enumeration_complete": true,
+    "exact_PosterBoard_identity_unique": true,
+    "exact_PosterBoard_containers": [
+      {
+        "id": 57,
+        "container_path": "/private/var/mobile/Containers/Data/Application/53BBBBEC-7517-426D-9C8C-23584A843B26",
+        "metadata_path": "/private/var/mobile/Containers/Data/Application/53BBBBEC-7517-426D-9C8C-23584A843B26/.com.apple.mobile_container_manager.metadata.plist",
+        "bytes": 547,
+        "sha256": "310f63e6b2fa95a3529df5b573209dfcfed7593cd17f64962d5cf94998734fd6",
+        "identifier": "com.apple.PosterBoard",
+        "identity_key": "MCMMetadataIdentifier"
+      }
+    ],
+    "relevant_containers": [
+      {
+        "id": 57,
+        "container_path": "/private/var/mobile/Containers/Data/Application/53BBBBEC-7517-426D-9C8C-23584A843B26",
+        "identifier": "com.apple.PosterBoard",
+        "bytes": 547,
+        "sha256": "310f63e6b2fa95a3529df5b573209dfcfed7593cd17f64962d5cf94998734fd6"
+      },
+      {
+        "id": 105,
+        "container_path": "/private/var/mobile/Containers/Data/Application/AAC7870A-ED42-451D-8E16-BEBCEDCA1DAC",
+        "identifier": "com.apple.CarPlayWallpaper",
+        "bytes": 552,
+        "sha256": "731d57dd7a5394c09c7d970e34a3286bf2a6776e568c4564fd5c17066042a35c"
+      }
+    ],
+    "related_host_containers": [
+      {
+        "id": 133,
+        "identifier": "com.apple.PaperBoard",
+        "container_path": "/private/var/mobile/Containers/Data/Application/D0463134-8BBC-4E88-87E1-DB77A654A9EF"
+      },
+      {
+        "id": 206,
+        "identifier": "com.apple.springboard",
+        "container_path": "/private/var/containers/Data/System/6D0EAF51-1637-442B-8587-038424F2F91B"
+      }
+    ],
+    "posterboard_inner_directories": [
+      "Documents",
+      "Library",
+      "Library/Caches",
+      "Library/Preferences",
+      "SystemData",
+      "tmp"
+    ],
+    "posterboard_inner_files_captured": 0,
+    "posterboard_prb_datastore_present_in_app_container": false,
+    "selected_wallpaper_not_inferred": true,
+    "original_UI_FPS_optics_sleep_not_accepted": true,
+    "failed_package_not_replayed": true
+  }
+}
