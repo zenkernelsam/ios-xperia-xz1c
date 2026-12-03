@@ -1,0 +1,118 @@
+{
+  "date": "2026-12-03",
+  "device": "BH905ND69G",
+  "kernel": {
+    "version": 732,
+    "sha256": "f1d485a4f0306bcef003783ea9b2338188a6c8b65a4300fb207acbb15e9b387b"
+  },
+  "ram_package": {
+    "directory": "build/poster-container-r2-20261203/ram",
+    "gles_library_sha256": "e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e",
+    "metal_library_sha256": "19a08083833851d5a13016473ec3c3db98629d6ce6fc928b70947af114abee49",
+    "metal_source_map_sha256": "41bdf3e49258c8cf6d57a69beb99d15dec0e1404aec2509725c386941e0f25ee",
+    "geocompat_library_sha256": "ee7a3207f26af5e9106cbd98c74392153b11a2d345386964db131110a2a6153c",
+    "observer_library_sha256": "a32de11f0f111979670b457851d6c42e16366151e334e14d5e6070a7179b763c",
+    "observer_library_bytes": 274784,
+    "observer_arch": "arm64",
+    "observer_codesign_identifier": "exception_observe-55554944bb71a89b2a503d85a9bf88ffff1770bd",
+    "blob_sha256": "179cff306c0d3fe7c6e8a606a7db486a403a7404deed9d9c4fddc48fd8e11e35",
+    "blob_bytes": 4330577,
+    "manifest_sha256": "7eb22acdc1ed52203efd6e98fe852aecc4c7f78db128ce6a80e4b31713c91df6",
+    "raw_sha256": "0ebbc1b7e3282e4a319a32a9847d71243b62c99e1286ec4cf580ac2abffbb9aa",
+    "program_cache_scope_identity": "e8bc5ec11770891598a0eff837ff303567977da68a81af6d1cf89b271a66a972",
+    "poster_container_snapshot_revision": 2
+  },
+  "pre_run_fastboot_health": {
+    "directory": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\lilac-fastboot-health-20261203-r2",
+    "continuous_healthy_seconds": 31.922,
+    "download_boot_reset": 0
+  },
+  "cpu_admission": {
+    "bundle": "build/poster-container-r2-20261203/cpu",
+    "bundle_image_sha256": "094a3b40d635e54511d40a4af27da77552cc25975f3ac8010d324824bc94c21b",
+    "token": "0ac2e136d830918f",
+    "run_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v732-poster-container-r2-cpu-live-20261203",
+    "result": "PASS",
+    "reason": "GOALS_STABLE",
+    "raw_sha256": "d5310ef2010e866324d8a99194bede593866f379b4aaa1bca46fe65a87729d5f",
+    "dropped": 0,
+    "reset_to_fastboot_seconds": 37.328,
+    "return_log_complete": true,
+    "final_reset_marker_seen": true,
+    "supervisor_exited": true
+  },
+  "gpu_container_observation": {
+    "bundle": "build/poster-container-r2-20261203/gpu",
+    "bundle_image_sha256": "fb1242285ba126b6f06c8f31b78c5375c245bfbcaa0160538710c7153edd5c38",
+    "token": "900883d8eb6b8eff",
+    "run_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v732-poster-container-r2-gpu-live-20261203",
+    "result": "REVISE",
+    "reason": "BACKGROUND_METAL_SUITE_FAILED",
+    "raw_sha256": "cc789595ae892e9d2ca0238d29aa7c1c5fd0ff7781279ccbd1df851ee9f3d0dd",
+    "raw_bytes": 3039010,
+    "dropped": 0,
+    "reset_to_fastboot_seconds": 38.516,
+    "return_log_complete": true,
+    "final_reset_marker_seen": true,
+    "supervisor_exited": true,
+    "cif10_reference_end_result": 0,
+    "cif10_reference_cases": 6,
+    "pcon_summary": {
+      "result": -7,
+      "errno_meaning": "E2BIG (max_files=128 cap reached inside root 0)",
+      "roots": 4,
+      "opened": 1,
+      "examined": 129,
+      "files": 128,
+      "bytes": 70559,
+      "skipped": 0,
+      "errors": 4
+    },
+    "roots": [
+      {
+        "path": "/private/var/mobile/Containers/Data/Application",
+        "result": 0
+      },
+      {
+        "path": "/private/var/mobile/Containers/Shared/AppGroup",
+        "result": -7
+      },
+      {
+        "path": "/private/var/containers/Data/System",
+        "result": -7
+      },
+      {
+        "path": "/private/var/containers/Shared/SystemGroup",
+        "result": -7
+      }
+    ],
+    "catalog_enumeration_complete": false,
+    "exact_PosterBoard_identity_unique": false,
+    "exact_PosterBoard_containers": [
+      {
+        "container_path": "/private/var/mobile/Containers/Data/Application/53BBBBEC-7517-426D-9C8C-23584A843B26",
+        "metadata_path": "/private/var/mobile/Containers/Data/Application/53BBBBEC-7517-426D-9C8C-23584A843B26/.com.apple.mobile_container_manager.metadata.plist",
+        "bytes": 547,
+        "sha256": "310f63e6b2fa95a3529df5b573209dfcfed7593cd17f64962d5cf94998734fd6",
+        "identifier": "com.apple.PosterBoard",
+        "identity_key": "MCMMetadataIdentifier"
+      }
+    ],
+    "relevant_containers": [
+      {
+        "container_path": "/private/var/mobile/Containers/Data/Application/53BBBBEC-7517-426D-9C8C-23584A843B26",
+        "identifier": "com.apple.PosterBoard",
+        "bytes": 547,
+        "sha256": "310f63e6b2fa95a3529df5b573209dfcfed7593cd17f64962d5cf94998734fd6"
+      },
+      {
+        "container_path": "/private/var/mobile/Containers/Data/Application/AAC7870A-ED42-451D-8E16-BEBCEDCA1DAC",
+        "identifier": "com.apple.CarPlayWallpaper",
+        "bytes": 552,
+        "sha256": "731d57dd7a5394c09c7d970e34a3286bf2a6776e568c4564fd5c17066042a35c"
+      }
+    ],
+    "selected_wallpaper_not_inferred": true,
+    "failed_package_not_replayed": true
+  }
+}

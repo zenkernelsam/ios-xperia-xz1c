@@ -1,4 +1,6 @@
-# 当前状态 — 2026-11-28
+# 当前状态 — 2026-12-03
+
+2026-12-03 实机更新。`run_trial.py` 两处 Mac 编译审计已切至 `ciscohe@CiscoMac.local` 与 Git SSH 客户端（保留 `StrictHostKeyChecking=yes` 并经 stdin 传脚本），`package_trial.py` 已精确准入 revision 2 容器采集 RAM（提交 `f728092c77dd722806cd6ef5c60e7a43f79944b0` 已同步 Windows／Mac，`~/xnu-autobuild.pause` 保持）。已完成独立只读健康（31.922 秒）、新 RAM 自身 CPU 准入（token `0ac2e136d830918f` PASS）及完整 native21／PNG6 + 容器采集实机轮（token `900883d8eb6b8eff`，原判定 `REVISE`／38.516 秒四回程完整）。实机已定位到 `com.apple.PosterBoard` 应用数据容器 `/private/var/mobile/Containers/Data/Application/53BBBBEC-7517-426D-9C8C-23584A843B26`（metadata 547 B，SHA256 `310f63e6…`），但根 0 目录数超过 `max_files=128` 触发 `-7`（`-E2BIG`），其余三根未完成枚举，唯一性保持未确认。详见[本轮容器实机观察](../reproducibility/poster-container-r2-actual-observation-20261203.json)。
 
 CPU／launchd、触控／音量键、完整GLES9、Metal21／PNG6和原生720×1280几何已有真机证据。当前v732／局部SSA GLES／反射Metal组合完整准入通过且dropped0；最新原Aegir观察未见该provider执行，先定位实际壁纸配置与触发路径。历史Earth的NIR链接超时保留，原UI／FPS／睡眠／光学和其它外设保持未完成。内核GPU／allocator／SCM／PON／RPC／VM冻结。
 
@@ -14,8 +16,8 @@ CPU／launchd、触控／音量键、完整GLES9、Metal21／PNG6和原生720×1
 | 局部SSA GLES | `e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e`；14801376B |
 | 反射Metal | `19a08083833851d5a13016473ec3c3db98629d6ce6fc928b70947af114abee49` |
 | Metal source-map | `41bdf3e49258c8cf6d57a69beb99d15dec0e1404aec2509725c386941e0f25ee` |
-| 当前配置observer | `bc977b0cf67b442e30ca6e1b7ec2c4e530cdf2f62e5de106f28ea9463246f4c0`；274976B |
-| 配置RAM blob／manifest | `6da9e8801d0adfd883b35969d87a3bddaa7e982e56742940b24ee9ee0aa3a2e0`／`50ad033ed84a53df5f77b190b10019c69468820e2d6acfcd3edf196dc8576504` |
+| 容器采集r2 observer | `a32de11f0f111979670b457851d6c42e16366151e334e14d5e6070a7179b763c`；274784B（arm64 adhoc） |
+| 容器采集r2 RAM blob／manifest | `179cff306c0d3fe7c6e8a606a7db486a403a7404deed9d9c4fddc48fd8e11e35`／`7eb22acdc1ed52203efd6e98fe852aecc4c7f78db128ce6a80e4b31713c91df6` |
 
 新原Aegir自身CPU已通过，原GPU token `9a48ab546cabbc23`保持[STOP／OBSERVATION_INCOMPLETE](../reproducibility/aegir-callee-ssa-original-observation-20261128.json)：LIVE→ACK未见Aegir exec／Earth链接，有PosterBoard及其它poster启动记录；启动清单不证明当前选择。120秒一次上滑、150秒7968块原扫描及180秒status均复验，dropped0、39.25秒完整回程。主页图标／Dock颜色正常、背景黑；原包不重发，未执行的Earth不作设备耗时结论。
 
@@ -25,9 +27,9 @@ CPU／launchd、触控／音量键、完整GLES9、Metal21／PNG6和原生720×1
 
 下一步仍先按[固定开源容器身份方案](../reproducibility/poster-container-OSS-schema-reference-20261128.json)定位MCMMetadataIdentifier，再读取实际PosterBoard配置／索引。新的[源码接入及最终host证明](../reproducibility/poster-container-source-integration-r2-20261128.json)已把revision2采集接到完整native21／PNG6之后，四根／256项／128文件／每文件64KiB／总256KiB；命名元数据若是链接、未知签名或JSON均明确失败，不静默跳过后宣称唯一。13组真实文件系统ASan／UBSan、8类流损坏拒绝和4组源码接入检查通过；已验证精确16位LIVE token、PNG6→采集→完整suite end顺序，旧签名RAM不能靠增添字段得到新能力。已有47项准入／回程检查通过，2项按原规则skip。
 
-新builder flag、observer调用、RAM字段／source-set校验及原流后处理均已接入源码；当前仍无新ARM64 observer、RAM或已审核signed candidate。package_trial明确拒绝所有未审核container RAM，旧config轮与原Aegir包不重发。新库仍需Mac实际SDK／host ABI编译、真实源／archive审计、准确SHA准入、自身CPU及完整native21／PNG6，随后才观察原配置和渲染。
+2026-12-03 容器采集 revision 2 实机轮已完成：[实际观察记录](../reproducibility/poster-container-r2-actual-observation-20261203.json)。新 RAM 自身 CPU token `0ac2e136d830918f` 通过（`raw_sha256` `d5310ef2…`，37.328 秒完整回程，`dropped=0`）；GPU + 容器采集 token `900883d8eb6b8eff` 在 `SWEET CIF10 REFERENCE END result=0 cases=6` 之后执行 `SWEET PCON BEGIN revision=2`，在根 0（`/private/var/mobile/Containers/Data/Application`）采得 128 份真实 `.com.apple.mobile_container_manager.metadata.plist`（70,559 B，含 `com.apple.PosterBoard` 于 `53BBBBEC-7517-426D-9C8C-23584A843B26` 与 `com.apple.CarPlayWallpaper` 于 `AAC7870A-ED42-451D-8E16-BEBCEDCA1DAC`），第 129 项触及 `max_files=128` 返回 `-7`（`-E2BIG`），其余三根（`Shared/AppGroup`、`Data/System`、`Shared/SystemGroup`）未枚举。原判定保留 `REVISE`（`BACKGROUND_METAL_SUITE_FAILED`，`raw_sha256` `cc789595…`，38.516 秒四回程完整，`dropped=0`），原包不重发。下一步应构建新候选（如放宽或按根分预算完成四根完整枚举，并对已发现的 `53BBBBEC-7517-426D-9C8C-23584A843B26` 内 `Library/Application Support/PRBPosterExtensionDataStore` 等配置／索引做有界只读采集），确认所有 PosterBoard／AppGroup／System 容器及当前活动 provider。
 
-本轮Sony独立只读健康30.094秒通过，download／boot／reset均0，无新GPU靴。Git附带SSH客户端已验证正常，但192.168.68.54:22实际连接超时、邻居MAC不可用；Mac新源码同步／编译／本轮回收仍未完成，恢复连接后先核对正式Git与autobuild.pause。原UI／FPS／睡眠／光学及声音／无线保持未完成。
+2026-12-03 收尾时 Sony BH905ND69G 处于健康 fastboot、无在途进程。原 UI／FPS／睡眠／光学及声音／无线保持未完成。
 
 ## 当前编译器与监督进程
 
@@ -129,8 +131,8 @@ WSL／Mac同源十二组ASan／UBSan及六个ARM64对象通过，C11 caller和C+
 
 [WLED真实SPMI依赖](../reproducibility/backlight-spmi-binding-audit-20261128.json)已核对锁定源码：observer样本不能准入write ownership。现有describe只返回映射数量，真实backend尚缺当前APID owner／unpoisoned／bounded callback验证。未重分配owner或改共享SPMI／PON源码；当前新GPU和WLED候选仍待恢复合法实机会话及完整回程条件。
 
-[WLED只读APID状态接口候选](../reproducibility/spmi-wled-lane-snapshot-host-20261128.json)已按锁定SPMI源导出：14组实际状态／API和7组错误结构ASan／UBSan通过，112B结构包含匹配APID、原选择结果、owner原字、poison和读写lane是否已映射。两次观察在现有锁下相同才发布，失败不修改输出；只限定0x3d8／0x3d9，不初始化／映射／改owner或发PMIC命令。候选只加include，生产lilac-current.patch及当前kernel未改；尚未编ARM64、接入当前内核／实际采样、提供epoch／保留write lease或连接背光回调／注册。当前原UI／GPU新包仍等待Mac恢复网络，不把状态观察当写入授权。
+[WLED只读APID状态接口候选](../reproducibility/spmi-wled-lane-snapshot-host-20261128.json)已按锁定SPMI源导出：14组实际状态／API和7组错误结构ASan／UBSan通过，112B结构包含匹配APID、原选择结果、owner原字、poison和读写lane是否已映射。两次观察在现有锁下相同才发布，失败不修改输出；只限定0x3d8／0x3d9，不初始化／映射／改owner或发PMIC命令。候选只加include，生产lilac-current.patch及当前kernel未改；尚未编ARM64、接入当前内核／实际采样、提供epoch／保留write lease或连接背光回调／注册。写入仍须独立验证实际owner和总线回调。
 
 [首帧后WLED lane记录候选](../reproducibility/wled-lane-screen-host-r2-20261128.json)已完成源码及host验证：8组实际生产器、4组完整解码和12类损坏／边界拒绝；只在首帧完成后的本LIVE记录两块状态，不重复查询，getter失败／LIVE结束不补造记录。候选header patch未应用到生产源，实际ARM64／新kernel和原帧字节／真实APID均未验，记录始终声明epoch0／write_lease0。
 
-当前实际构建阻断：[Mac可用性审计](../reproducibility/mac-build-blocker-audit-20261128.json)。同一Mac编译／源码审计条件已跨连续多个goal turn失败，最新22端口拒绝连接；当前没有可跟踪的远端构建进程。上述源码与离线验证准备完成，后续必须取得真实SDK编译及当前设备数据，才能决定原UI和硬件后端；不能用更多模拟或旧失败包代替。待恢复Mac远程登录后继续，Sony无需离开fastboot。
+2026-11-28 的构建阻断见[当时的 Mac 可用性审计](../reproducibility/mac-build-blocker-audit-20261128.json)。旧地址连续连接失败，当时没有可跟踪的远端构建进程。2026-12-01 已恢复 Mac 远程登录，下一次真机前先完成当前 ARM64 构建、源与归档审计及新包准入。Sony 可保持 fastboot 等待。
