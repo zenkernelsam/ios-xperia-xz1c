@@ -15,6 +15,13 @@ from native_prerequisite import verify as verify_native_prerequisite
 from png_encoder_prerequisite import inspect as verify_png_prerequisite
 from native_png_prerequisite import verify as verify_native_png_prerequisite
 
+MAC_SSH_HOST=os.environ.get('LILAC_MAC_SSH_HOST','ciscohe@CiscoMac.local')
+def mac_ssh_command():
+    configured=os.environ.get('LILAC_SSH')
+    if configured:return [configured,'-o','BatchMode=yes','-o','ConnectTimeout=8','-o','StrictHostKeyChecking=yes',MAC_SSH_HOST]
+    git_ssh=Path('C:/Program Files/Git/usr/bin/ssh.exe')
+    return [str(git_ssh) if git_ssh.is_file() else 'ssh','-o','BatchMode=yes','-o','ConnectTimeout=8','-o','StrictHostKeyChecking=yes',MAC_SSH_HOST]
+
 def prerequisites(record, args):
     mode=record['trial_mode'];kernel=record['kernel_sha256'];version=record.get('version');proof={}
     if mode!='private':
@@ -224,7 +231,7 @@ def main():
     # Audit actual Mac compile inputs before any phone/COM/camera command.
     assert re.fullmatch('[0-9a-f]{64}',kernel)
     remote="import sys,json;sys.path.insert(0,'Desktop/ios-xperia-xz1c/tools');from diagnostic_candidate import audit;print(json.dumps(audit("+str(record['version'])+",kernel_sha='"+kernel+"')))"
-    audit=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=8','ciscohe@192.168.68.54','python3 -c '+__import__('shlex').quote(remote)],capture_output=True,text=True,timeout=25)
+    audit=subprocess.run([*mac_ssh_command(),'python3','-'],input=remote,capture_output=True,text=True,timeout=25)
     assert audit.returncode==0,audit.stdout+audit.stderr
     actual=json.loads(audit.stdout)
     assert actual['source_binding']==config['binding'] and actual['kernel_sha256']==kernel
@@ -247,7 +254,7 @@ def main():
             geo=ram['geocompat_build_binding'];sources={**geo['source_files'],**geo.get('host_ancestry_decoder_sources',{})}
             helper=Path(relative).parent.as_posix()+'/georead.dylib'
             remote="import hashlib;from pathlib import Path;r=Path('Desktop/ios-xperia-xz1c');s="+repr(sources)+";assert all(hashlib.sha256((r/p).read_bytes()).hexdigest()==h for p,h in s.items());assert hashlib.sha256((r/"+repr(helper)+").read_bytes()).hexdigest()=="+repr(geo['library_sha256'])+";"+remote
-        check=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=8','ciscohe@192.168.68.54','python3 -c '+__import__('shlex').quote(remote)],capture_output=True,text=True,timeout=25)
+        check=subprocess.run([*mac_ssh_command(),'python3','-'],input=remote,capture_output=True,text=True,timeout=25)
         assert check.returncode==0,check.stdout+check.stderr
         returned=json.loads(check.stdout)
         if wanted.get('Mesa_shader_compiler_overlay'):
