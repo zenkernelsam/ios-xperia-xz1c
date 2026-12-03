@@ -1,0 +1,66 @@
+{
+  "date": "2026-12-03",
+  "device": "BH905ND69G",
+  "kernel": {
+    "version": 732,
+    "sha256": "f1d485a4f0306bcef003783ea9b2338188a6c8b65a4300fb207acbb15e9b387b"
+  },
+  "source_commits": {
+    "r4_implementation": "c0cf122b6824be33fa695bfd82030392a03e15b5",
+    "r4_admission_and_gates": "e9df27b1bd2ddd2450f8fe85bf90d6b6c7229760"
+  },
+  "ram_package": {
+    "directory": "build/poster-container-r4-20261203/ram",
+    "gles_library_sha256": "e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e",
+    "metal_library_sha256": "19a08083833851d5a13016473ec3c3db98629d6ce6fc928b70947af114abee49",
+    "metal_source_map_sha256": "41bdf3e49258c8cf6d57a69beb99d15dec0e1404aec2509725c386941e0f25ee",
+    "geocompat_library_sha256": "ee7a3207f26af5e9106cbd98c74392153b11a2d345386964db131110a2a6153c",
+    "observer_library_sha256": "92eee3a3ba027b266f2ae94fa8b365ffcd4006c95111583c508f5022902eb28d",
+    "observer_library_bytes": 275168,
+    "observer_arch": "arm64",
+    "observer_codesign_identifier": "exception_observe-555549447f904fe83c503924a76155c8fe138797",
+    "blob_sha256": "997d1c1de9162c3b4c9a61d7b45858fee3e2c35e54776f53aaaec8f1ea536256",
+    "blob_bytes": 4335306,
+    "manifest_sha256": "8baf78729b613ea4418a97448e6e2ad368a0ff71a563030fae3fc189c72e10a6",
+    "raw_sha256": "fe60a1a37986b9522024e0cbd49002a707d9e44f3cd4a9f09e1d2208d8475198",
+    "program_cache_scope_identity": "e8bc5ec11770891598a0eff837ff303567977da68a81af6d1cf89b271a66a972",
+    "poster_container_snapshot_revision": 4
+  },
+  "pre_run_fastboot_health": {
+    "directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-fastboot-health-20261203-r4b",
+    "continuous_healthy_seconds": 30.063,
+    "download_boot_reset": 0,
+    "result": "PASS"
+  },
+  "interrupted_cpu_attempt_not_replayed": {
+    "bundle": "build/poster-container-r4-20261203/cpu-r2",
+    "bundle_image_sha256": "005724122e96ebe5e500b5d92cf09b931529df357446c96e0f100cfd8957dadf",
+    "token": "06f6e4eb470247b4",
+    "run_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v732-poster-container-r4-cpu-live-20261203",
+    "reason": "Host command job timeout terminated detached supervisor at +57s; phone returned safely to fastboot; package preserved and never replayed"
+  },
+  "cpu_admission": {
+    "bundle": "build/poster-container-r4-20261203/cpu-r3",
+    "bundle_image_sha256": "429642e1a57fae9e6371d753ca5e18df02d176513d317628e96c27f50a889aae",
+    "token": "e0b35b384c9f6802",
+    "launch_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-poster-container-r4-cpu-r3-launch-20261203",
+    "run_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v732-poster-container-r4-cpu-r3-live-20261203",
+    "supervisor_pid": 13116,
+    "serial_port": "COM17",
+    "result": "PASS",
+    "actual_stage_verified": true,
+    "raw_sha256": "c29327a09e43ab385775c4684e99f1cb8fd4c59762ec3939163eb45c73561da7",
+    "raw_bytes": 339205,
+    "dropped": 0,
+    "reset_to_fastboot_seconds": 37.297,
+    "return_log_complete": true,
+    "final_reset_marker_seen": true,
+    "supervisor_exited": true
+  },
+  "gpu_container_observation": {
+    "status": "PACKAGED_PENDING_NEXT_SESSION",
+    "bundle": "build/poster-container-r4-20261203/gpu-r1",
+    "bundle_image_sha256": "c5208dc4ce1459ceb173aa1010920e00bc67bad7eb98abd627076fd98b115964",
+    "token": "842ee7dbfd2cf394"
+  }
+}
