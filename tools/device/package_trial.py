@@ -114,10 +114,12 @@ def validate_wled_gles_ram(package, binding):
         validate_ca_current_slots_binding(frontend)
 
 REVIEWED_CONTAINER_BLOB='179cff306c0d3fe7c6e8a606a7db486a403a7404deed9d9c4fddc48fd8e11e35'
+REVIEWED_CONTAINER_R3_BLOB='949336c2058a5e3d0c38db9f69f6e8a7ccd1b3df6d17d9c2ffe0636b58380ffb'
+REVIEWED_CONTAINER_BLOBS=(REVIEWED_CONTAINER_BLOB,REVIEWED_CONTAINER_R3_BLOB)
 
 def validate_wled_gpu_ram(package, binding):
     if package.get('exception_observer',{}).get('poster_container_snapshot_revision'):
-        assert binding['blob_sha256']==REVIEWED_CONTAINER_BLOB, 'Container RAM has no reviewed signed candidate'
+        assert binding['blob_sha256'] in REVIEWED_CONTAINER_BLOBS, 'Container RAM has no reviewed signed candidate'
     if 'exception_observer' not in package and 'metal_resources' not in package:
         validate_wled_gles_ram(package,binding)
         return 'gles'
@@ -186,6 +188,8 @@ def validate_wled_gpu_ram(package, binding):
             ('50ad033ed84a53df5f77b190b10019c69468820e2d6acfcd3edf196dc8576504','e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e','bc977b0cf67b442e30ca6e1b7ec2c4e530cdf2f62e5de106f28ea9463246f4c0','e8bc5ec11770891598a0eff837ff303567977da68a81af6d1cf89b271a66a972',4),
         REVIEWED_CONTAINER_BLOB:
             ('7eb22acdc1ed52203efd6e98fe852aecc4c7f78db128ce6a80e4b31713c91df6','e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e','a32de11f0f111979670b457851d6c42e16366151e334e14d5e6070a7179b763c','e8bc5ec11770891598a0eff837ff303567977da68a81af6d1cf89b271a66a972',4),
+        REVIEWED_CONTAINER_R3_BLOB:
+            ('09c6f976b6743299f10bd498df997f583c92d8c424f04162b3bf22e8d4eb055b','e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e','7abd0a1015e4c7445d665e0b44abde25a21f41e0bfb7bd6d5fdf77a892d893cf','e8bc5ec11770891598a0eff837ff303567977da68a81af6d1cf89b271a66a972',4),
     }
     if binding['blob_sha256'] in barrier_native:
         reviewed=barrier_native[binding['blob_sha256']]
@@ -216,8 +220,9 @@ def validate_wled_gpu_ram(package, binding):
             assert observer['poster_config_snapshot_max_bytes']==131072 and observer['poster_config_snapshot_readonly']
             assert observer['poster_config_snapshot_after_native21_PNG6'] and observer['poster_config_snapshot_changes_UI_policy'] is False
             assert observer['poster_config_snapshot_host_FS_and_decoder_checked']
-        if binding['blob_sha256']==REVIEWED_CONTAINER_BLOB:
+        if binding['blob_sha256'] in REVIEWED_CONTAINER_BLOBS:
             from poster_container_contract import validate as validate_container
+            assert observer.get('poster_container_snapshot_revision')==(3 if binding['blob_sha256']==REVIEWED_CONTAINER_R3_BLOB else 2)
             validate_container(observer)
         if conditional_prime:
             inventory=observer['program_cache_inventory']
@@ -235,7 +240,7 @@ def validate_wled_gpu_ram(package, binding):
             assert package['frontend_build_binding']['ordered_XR_image_barrier_revision']==4
             assert package['frontend_build_binding']['ordered_XR_dense_driver_images_resolved_from_linked_GL_program']
             assert package['frontend_build_binding']['ordered_XR_unknown_images_SSBO_writes_or_atomics_use_original_barrier']
-        if binding['blob_sha256'] in ('eee6db388a4e3adfb04c27bd7e4a433a4649efd2d216f2d0cb139a210874d01b','10b9da760c42fe3524d3f6ff59b119b9771d0e43d2c0f5193af9cb9f9b7be74e','6bfe39ba8aa094fc9235181cd7ba633ea8ac7629a69bd5f8f3ab947b0d62f2e3','d4b7185fb1aff42b7ed09e686be0d1e454974c08bad6a999d6cbcfe420560b0b',REVIEWED_CONTAINER_BLOB):
+        if binding['blob_sha256'] in ('eee6db388a4e3adfb04c27bd7e4a433a4649efd2d216f2d0cb139a210874d01b','10b9da760c42fe3524d3f6ff59b119b9771d0e43d2c0f5193af9cb9f9b7be74e','6bfe39ba8aa094fc9235181cd7ba633ea8ac7629a69bd5f8f3ab947b0d62f2e3','d4b7185fb1aff42b7ed09e686be0d1e454974c08bad6a999d6cbcfe420560b0b',REVIEWED_CONTAINER_BLOB,REVIEWED_CONTAINER_R3_BLOB):
             assert observer['cif10_export_pacing_revision']==3 and observer['cif10_export_pacing_microseconds']==15000
             assert observer['cif10_export_ranges_emitted_once'] and observer['cif10_export_remaining_time_EINTR_and_failure_host_passed']
             assert observer['observer_log_write_failures_checked'] is True and observer['observer_log_summary_revision']==1

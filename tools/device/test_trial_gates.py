@@ -20,6 +20,23 @@ from exception_evidence import inspect_scope,verify_renderer
 
 
 class Gates(unittest.TestCase):
+    def test_poster_container_r3_reader_keeps_full_native_suite_and_readonly_policy(self):
+        path=Path(__file__).resolve().parents[2]/'build/poster-container-r3-20261203/ram/manifest.json'
+        if not path.is_file():self.skipTest('Container snapshot r3 RAM unavailable')
+        raw=path.read_bytes();package=json.loads(raw)
+        binding=dict(library_sha256=package['library_sha256'],blob_sha256=package['blob_sha256'],manifest_sha256=hashlib.sha256(raw).hexdigest())
+        self.assertEqual(validate_wled_gpu_ram(package,binding),'native')
+        for key,value in [('poster_container_snapshot_revision',2),('poster_container_snapshot_readonly',False),
+            ('poster_container_snapshot_changes_UI_policy',True),('poster_container_snapshot_roots',5),
+            ('poster_container_snapshot_max_bytes',1048577),('poster_container_snapshot_inner_max_files',65),
+            ('poster_container_snapshot_inner_max_bytes',262145),('poster_container_snapshot_inner_max_depth',11),
+            ('poster_container_snapshot_after_native21_PNG6',False),('cif10_reference_cases',5),('program_cache_prime',True)]:
+            bad=copy.deepcopy(package);bad['exception_observer'][key]=value
+            with self.subTest(field=key),self.assertRaises(AssertionError):validate_wled_gpu_ram(bad,binding)
+        for key in ('blob_sha256','manifest_sha256','library_sha256'):
+            bad=dict(binding);bad[key]='0'*64
+            with self.subTest(binding=key),self.assertRaises(AssertionError):validate_wled_gpu_ram(package,bad)
+
     def test_poster_container_reader_keeps_full_native_suite_and_readonly_policy(self):
         path=Path(__file__).resolve().parents[2]/'build/poster-container-r2-20261203/ram/manifest.json'
         if not path.is_file():self.skipTest('Container snapshot RAM unavailable')
