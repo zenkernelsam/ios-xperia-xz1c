@@ -10,7 +10,7 @@ PATCHES = {725: 'lilac-surface-diagnostics.patch', 726: 'lilac-surface-memref-di
 WLED_VERSION = 731
 LOG_VERSION = 732
 WLED_LANE_VERSION = 733
-WLED_STAGE2_VERSION = 738
+WLED_STAGE2_VERSION = 739
 LOG_BUILD = 'build/log-tickets-r1-20261127/link'
 LOG_KERNEL_SHA = 'f1d485a4f0306bcef003783ea9b2338188a6c8b65a4300fb207acbb15e9b387b'
 LOG_REPORT = 'reproducibility/log-tickets-linked-candidate-20261127.json'
@@ -18,8 +18,8 @@ WLED_LANE_BUILD = 'build/wled-lane-v733-r2-20261205'
 WLED_LANE_KERNEL_SHA = 'a6ac015d335661b29616daad85f069d6ee7ff1263543a14a69a3920c8f8704cc'
 WLED_LANE_REPORT = 'reproducibility/wled-lane-linked-candidate-20261205.json'
 WLED_LANE_MARKER = b'SWEET WLED LANES BEGIN token='
-WLED_STAGE2_BUILD = 'build/wave2-v738-r2-20261205'
-WLED_STAGE2_KERNEL_SHA = '7cc3cd96e6ca72ac3fe179e5a94991d3eb35d83acc0d387e5c48c9cced690256'
+WLED_STAGE2_BUILD = 'build/wave2-stage2-v739-r2-20261205'
+WLED_STAGE2_KERNEL_SHA = '91d10a6e11eee6c2cc49525bdb77142fa62c58afaddc426f5ec16ab8e409a30b'
 WLED_STAGE2_REPORT = 'reproducibility/wled-stage2-linked-candidate-20261205.json'
 WLED_STAGE2_MARKER = b'SWEET BACKLIGHT: AppleARMBacklight registered'
 WLED_BUILD = 'build/lilac-wled-isolated-link-r3-20261124'
@@ -163,7 +163,7 @@ def verify_record(record):
 
 def kernel_path(version):
     config = configuration(version)
-    name = ('kernel.wave2.macho' if version == WLED_STAGE2_VERSION else
+    name = ('kernel.wave2-stage2.macho' if version == WLED_STAGE2_VERSION else
             'kernel.wled-lane-observer.macho' if version == WLED_LANE_VERSION else
             'kernel.log-tickets.macho' if version == LOG_VERSION else
             'kernel.wled-observer.macho' if version == WLED_VERSION else

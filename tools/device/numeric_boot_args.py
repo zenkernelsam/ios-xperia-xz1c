@@ -10,15 +10,15 @@ WLED_STAGE2_CONSUMER='237f0f42b9987d11880737d9ab93b7d226ffd80bbe82c5382e9d524f4f
 def native_zero_binding(version=730):
     # Exact compiled v730 SweetFramebuffer: int render2x=0, then the pinned
     # PE_parse_boot_argn("sf2x",...) leaves that value unchanged when absent.
-    assert version in (730,731,732,738)
+    assert version in (730,731,732,739)
     kernel=NATIVE_DEFAULT_KERNEL
     consumer=NATIVE_DEFAULT_CONSUMER
-    if version in (731,732,738):
+    if version in (731,732,739):
         import sys
         from pathlib import Path
         sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
         from diagnostic_candidate import WLED_KERNEL_SHA,LOG_KERNEL_SHA,WLED_STAGE2_KERNEL_SHA,configuration
-        if version==738:
+        if version==739:
             consumer=WLED_STAGE2_CONSUMER
             kernel=WLED_STAGE2_KERNEL_SHA
         else:
