@@ -5,21 +5,27 @@ SAMPLER_ONES=('ufsrw','rootrw','cs_enforcement_disable','amfi_get_out_of_my_way'
 PARSER_SHA='1431f1f8aacae240b87bd29cd91905784c968f8014784201b3ed862bdb1b4ed9'
 NATIVE_DEFAULT_KERNEL='f258dee9c6d142b90a573f796eeec5e92b39dd65feed6a21b2542d90fb66a88d'
 NATIVE_DEFAULT_CONSUMER='e5b0a52ad5f6608589dbb12f890fa096845463187d78805d673caf7d97071ad2'
+WLED_STAGE2_CONSUMER='237f0f42b9987d11880737d9ab93b7d226ffd80bbe82c5382e9d524f4f382378'
 
 def native_zero_binding(version=730):
     # Exact compiled v730 SweetFramebuffer: int render2x=0, then the pinned
     # PE_parse_boot_argn("sf2x",...) leaves that value unchanged when absent.
-    assert version in (730,731,732)
+    assert version in (730,731,732,734)
     kernel=NATIVE_DEFAULT_KERNEL
-    if version in (731,732):
+    consumer=NATIVE_DEFAULT_CONSUMER
+    if version in (731,732,734):
         import sys
         from pathlib import Path
         sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-        from diagnostic_candidate import WLED_KERNEL_SHA,LOG_KERNEL_SHA,configuration
-        assert configuration(version)['source_hashes']['iokit/Kernel/arm/SweetFramebuffer.cpp']==NATIVE_DEFAULT_CONSUMER
-        kernel=LOG_KERNEL_SHA if version==732 else WLED_KERNEL_SHA
+        from diagnostic_candidate import WLED_KERNEL_SHA,LOG_KERNEL_SHA,WLED_STAGE2_KERNEL_SHA,configuration
+        if version==734:
+            consumer=WLED_STAGE2_CONSUMER
+            kernel=WLED_STAGE2_KERNEL_SHA
+        else:
+            kernel=LOG_KERNEL_SHA if version==732 else WLED_KERNEL_SHA
+        assert configuration(version)['source_hashes']['iokit/Kernel/arm/SweetFramebuffer.cpp']==consumer
     return dict(revision=1,values={'sf2x':0},kernel_sha256=kernel,
-                consumer='iokit/Kernel/arm/SweetFramebuffer.cpp',consumer_sha256=NATIVE_DEFAULT_CONSUMER,
+                consumer='iokit/Kernel/arm/SweetFramebuffer.cpp',consumer_sha256=consumer,
                 parser_sha256=PARSER_SHA)
 
 def sampler_binding(trigger='first_target_clear'):

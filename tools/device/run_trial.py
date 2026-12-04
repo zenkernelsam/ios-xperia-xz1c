@@ -8,7 +8,7 @@ from procguard import LiveLock
 from startup_watch import StartupObservation
 from trial_evidence import verify
 from clock_evidence import verify as verify_clock
-from diagnostic_candidate import WLED_VERSION, LOG_VERSION, WLED_LANE_VERSION, verify_record
+from diagnostic_candidate import WLED_VERSION, LOG_VERSION, WLED_LANE_VERSION, WLED_STAGE2_VERSION, verify_record
 from ram_library import load as load_ram,require_same_library
 from owner_metadata import verify as verify_owner_metadata
 from native_prerequisite import verify as verify_native_prerequisite
@@ -24,6 +24,18 @@ def mac_ssh_command():
 
 def prerequisites(record, args):
     mode=record['trial_mode'];kernel=record['kernel_sha256'];version=record.get('version');proof={}
+    if version==WLED_STAGE2_VERSION and mode=='gpu':
+        from package_trial import REVIEWED_WALLPAPER_SHIM_R1_BLOB
+        assert record.get('ram_library_binding',{}).get('blob_sha256')==REVIEWED_WALLPAPER_SHIM_R1_BLOB
+        lane_obs=json.loads((ROOT/'reproducibility/wled-lane-v733-actual-observation-20261205.json').read_bytes())
+        assert lane_obs['version']==WLED_LANE_VERSION and lane_obs['original_trial_result']=='PASS'
+        assert lane_obs['stage2_gate']['stage2_direct_eligible'] and lane_obs['stage2_gate']['verdict']=='PASS_STAGE2_ELIGIBLE'
+        shim_obs=json.loads((ROOT/'reproducibility/wallpaper-shim-r1-actual-observation-20261205.json').read_bytes())
+        assert shim_obs['ram_package']['blob_sha256']==REVIEWED_WALLPAPER_SHIM_R1_BLOB
+        assert shim_obs['cpu_admission']['result']=='PASS' and shim_obs['gpu_permanent_shim_verification']['result']=='PASS'
+        return {'wled_stage1_gate':lane_obs['stage2_gate'],
+                'wallpaper_shim_cpu_token':shim_obs['cpu_admission']['token'],
+                'wallpaper_shim_gpu_token':shim_obs['gpu_permanent_shim_verification']['token']}
     if mode!='private':
         assert args.private_evidence, 'Same-kernel private evidence is required'
         proof['private']=verify(args.private_evidence,'private',kernel,version)
@@ -226,7 +238,7 @@ def main():
     if record.get('poster_startup_serial_only'):
         assert record['version']==WLED_VERSION and mode=='gpu' and plan.get('camera_required') is False
     proof=prerequisites(record,a)
-    if record['version'] in (WLED_VERSION, LOG_VERSION, WLED_LANE_VERSION) and mode=='private':
+    if record['version'] in (WLED_VERSION, LOG_VERSION, WLED_LANE_VERSION, WLED_STAGE2_VERSION) and mode=='private':
         assert plan.get('screen_required') is True, 'v731/v732/v733 private requires the single scanout observation'
     # Audit actual Mac compile inputs before any phone/COM/camera command.
     assert re.fullmatch('[0-9a-f]{64}',kernel)
