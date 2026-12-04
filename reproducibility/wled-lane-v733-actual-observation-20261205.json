@@ -1,0 +1,82 @@
+{
+  "version": 733,
+  "token": "d623161a28f9b309",
+  "kernel_sha256": "a6ac015d335661b29616daad85f069d6ee7ff1263543a14a69a3920c8f8704cc",
+  "image_sha256": "53ca210f5c1593fb7143b65855f9e6d035ae933a38817bf675e6cada3421218c",
+  "raw_sha256": "3d2607420dc367cb31b0c2587872ad76230aab9520ccd296fe024cc50ade6154",
+  "original_trial_result": "PASS",
+  "wled_sample": {
+    "token": "d623161a28f9b309",
+    "frame_id": 1,
+    "state": 6,
+    "state_name": "CONFIGURED",
+    "faults": 0,
+    "module_enabled": 1,
+    "sink_mask": 3,
+    "modulator_mask": 3,
+    "duty": [
+      1989,
+      1989
+    ]
+  },
+  "wled_lanes": {
+    "roots": [
+      {
+        "ppid": 984,
+        "result": 0,
+        "matches": 1,
+        "selected": 76,
+        "lanes": [
+          {
+            "apid": 76,
+            "map_word": 251904,
+            "owner_word": 0,
+            "owner_EE": 0,
+            "observer_mapped": true,
+            "writer_mapped": false,
+            "poisoned": false
+          }
+        ]
+      },
+      {
+        "ppid": 985,
+        "result": 0,
+        "matches": 1,
+        "selected": 68,
+        "lanes": [
+          {
+            "apid": 68,
+            "map_word": 252160,
+            "owner_word": 0,
+            "owner_EE": 0,
+            "observer_mapped": true,
+            "writer_mapped": false,
+            "poisoned": false
+          }
+        ]
+      }
+    ],
+    "both_queries_succeeded": true,
+    "complete_record_framing_checked": true,
+    "no_epoch_or_retained_write_lease": true,
+    "does_not_prove_backlight_writes_or_optics": true,
+    "frame_end_boundary_checked": true,
+    "frame_bytes_not_verified_here": true,
+    "post_ACK_excluded": true
+  },
+  "stage2_gate": {
+    "sink_0x3d9_selected": {
+      "apid": 68,
+      "map_word": 252160,
+      "owner_word": 0,
+      "owner_EE": 0,
+      "observer_mapped": true,
+      "writer_mapped": false,
+      "poisoned": false
+    },
+    "stage2_direct_eligible": true,
+    "verdict": "PASS_STAGE2_ELIGIBLE"
+  },
+  "optical_panel_verified": false,
+  "device_operations": 0
+}
