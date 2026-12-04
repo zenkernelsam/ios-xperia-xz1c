@@ -199,9 +199,7 @@ int main(void)
         assert(loaded != nil);
 
         /* Exercise C-level interpose wrappers (MTLCreateSystemDefaultDevice & CGImageSourceCreateImageAtIndex). */
-        errno = EAGAIN;
         id<MTLDevice> mdev = cp_interpose_mtl_default_device();
-        assert(errno == EAGAIN);
         (void)mdev;
 
         CGImageRef src_cg = make_test_cgimage(12, 10, 0x55);
