@@ -20,6 +20,24 @@ from exception_evidence import inspect_scope,verify_renderer
 
 
 class Gates(unittest.TestCase):
+    def test_wallpaper_screenclass_r1_shim_validates_exact_contract_and_preserves_geometry(self):
+        path=Path(__file__).resolve().parents[2]/'build/wallpaper-screenclass-r1-20261204/ram/manifest.json'
+        if not path.is_file():self.skipTest('wallpaper-screenclass-r1 RAM unavailable')
+        raw=path.read_bytes();package=json.loads(raw)
+        binding=dict(library_sha256=package['library_sha256'],blob_sha256=package['blob_sha256'],manifest_sha256=hashlib.sha256(raw).hexdigest())
+        self.assertEqual(validate_wled_gpu_ram(package,binding),'poster')
+        for key,value in [('target_process','AegirPoster'),('original_Metal_registry_probe',True),
+            ('collections_poster_observer',False),('collections_poster_observer_revision',2),
+            ('collections_poster_observer_readonly',True),('collections_poster_observer_max_line_bytes',255),
+            ('collections_poster_observer_apis',18),('collections_poster_observer_interpose_pairs',1),
+            ('wallpaper_screenclass_shim',False),('wallpaper_screenclass_shim_revision',2),
+            ('wallpaper_screenclass_shim_target','393w-852h@3x~iphone'),
+            ('wallpaper_screenclass_shim_preserves_display_geometry',False),('program_cache_prime',True)]:
+            bad=copy.deepcopy(package);bad['exception_observer'][key]=value
+            with self.subTest(field=key),self.assertRaises(AssertionError):validate_wled_gpu_ram(bad,binding)
+        for key in ('blob_sha256','manifest_sha256','library_sha256'):
+            bad=dict(binding);bad[key]='0'*64
+            with self.subTest(binding=key),self.assertRaises(AssertionError):validate_wled_gpu_ram(package,bad)
     def test_collections_poster_r2_observer_drops_register_device_and_keeps_readonly_policy(self):
         path=Path(__file__).resolve().parents[2]/'build/collections-poster-r2-20261204/ram/manifest.json'
         if not path.is_file():self.skipTest('CollectionsPoster r2 RAM unavailable')
