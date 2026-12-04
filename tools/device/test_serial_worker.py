@@ -10,7 +10,7 @@ from unittest.mock import patch
 from controller import Artifact
 from ramcpu_prefix_evidence import verify as verify_prefix
 from serial_capture_evidence import verify as verify_capture
-from serial_worker import capture_binding, capture_stream, main, open_serial
+from serial_worker import capture_binding, capture_stream, is_allowed_command, main, open_serial
 
 TOKEN = '0123456789abcdef'
 LIBRARY = 'SWEET GLRAM: library read=0 bytes=14784032 fnv=40ec75a3250e80ae ro=1'
@@ -153,6 +153,32 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(capture_stream(port, root, TOKEN, lambda kind, **data: events.append((kind, data))), 5)
             self.assertTrue(port.closed)
             self.assertNotIn((command+'\n').encode(), port.writes[2:])
+
+    def test_touch_key_command_whitelist_and_guardrails(self):
+        for ok in (
+            'frame', 'input', 'sample', 'status', 'swipe', f'fastboot {TOKEN}',
+            'tap 0 0', 'tap 719 1279', 'tap 360 640 20', 'tap 360 640 2000',
+            'swipe 0 0 719 1279', 'swipe 360 1200 360 400 50', 'swipe 360 1200 360 400 3000',
+            'key 0', 'key 0 20', 'key 0 500', 'key 1 2000', 'key 2 80', 'key 3 2000',
+        ):
+            self.assertTrue(is_allowed_command(ok, TOKEN), ok)
+        for bad in (
+            '', 'replay', f'loop {TOKEN}', 'fastboot wrongtoken', 'fastboot',
+            'tap 720 640', 'tap 360 1280', 'tap 360 640 19', 'tap 360 640 2001',
+            'tap 01 640', 'tap 360 0640', 'tap -1 640', 'tap 360 640 60 extra',
+            'swipe 720 0 0 0', 'swipe 0 1280 0 0', 'swipe 0 0 720 0', 'swipe 0 0 0 1280',
+            'swipe 0 0 100 100 49', 'swipe 0 0 100 100 3001', 'swipe 00 0 100 100',
+            'key 0 19', 'key 0 501', 'key 0 2000', 'key 1 19', 'key 1 2001', 'key 4 80',
+            'key 00 80', 'tap 10 20\n', 'tap 10 20\x00', 'a' * 64, None, 123,
+        ):
+            self.assertFalse(is_allowed_command(bad, TOKEN), repr(bad))
+        root = self.root/'bad-power-key'; root.mkdir()
+        port = open_serial(CDC, 'COM17'); port.root = root
+        (root/'serial-commands.jsonl').write_text(json.dumps({'command':'key 0 501'})+'\n')
+        events = []
+        self.assertEqual(capture_stream(port, root, TOKEN, lambda kind, **data: events.append((kind, data))), 5)
+        self.assertTrue(port.closed)
+        self.assertNotIn(b'key 0 501\n', port.writes)
 
     def test_changed_source_refused_before_enumeration(self):
         with patch('serial.tools.list_ports.comports') as ports:

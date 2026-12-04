@@ -1,0 +1,131 @@
+diff --git a/bsd/dev/LilacPMICUtils.h b/bsd/dev/LilacPMICUtils.h
+--- a/bsd/dev/LilacPMICUtils.h
++++ b/bsd/dev/LilacPMICUtils.h
+@@ -84,6 +84,25 @@
+     }
+     return false;
+ }
++/* Pure read-only hi1 -> lo -> hi2 anti-tear 16-bit ADC reader.
++ * Tolerates +/-1 LSB dynamic jitter while rejecting cross-byte carry tears. */
++static inline bool lilac_adc_word_antitear(lilac_pmic_read_fn read, unsigned sid,
++    unsigned address, bool big_endian, unsigned max_attempts, uint16_t *out)
++{
++    if (!read || !out) return false;
++    if (max_attempts == 0) max_attempts = 6u;
++    unsigned hi_addr = big_endian ? address : (address + 1u);
++    unsigned lo_addr = big_endian ? (address + 1u) : address;
++    for (unsigned attempt = 0; attempt < max_attempts; ++attempt) {
++        uint8_t hi1 = 0, lo = 0, hi2 = 0;
++        if (read(sid, hi_addr, &hi1) || read(sid, lo_addr, &lo) ||
++            read(sid, hi_addr, &hi2)) return false;
++        if (hi1 != hi2) continue;
++        *out = (uint16_t)(((uint16_t)hi1 << 8) | (uint16_t)lo);
++        return true;
++    }
++    return false;
++}
+ static inline unsigned lilac_voltage_mv(uint16_t raw)
+ {
+     return (unsigned)((uint64_t)raw * 122070ull / 1000000ull);
+@@ -111,8 +130,24 @@
+ {
+     return (enable & 0x80u) && !(mode & 0x73u);
+ }
++/* SMB2 BATTERY_CHARGER_STATUS_2_REG (0x1007) hard-fault mask:
++ * BIT6 SFT_EXPIRE (0x40), BIT5 BAT_OV (0x20), BIT4 TERM_MISSING (0x10),
++ * BIT1 TOO_HOT (0x02), BIT0 TOO_COLD (0x01).
++ * Excludes JEITA soft-limit BIT3/BIT2 (0x08/0x04) and ICL BIT7 (0x80). */
++#define LILAC_SMB2_HARD_ERROR_MASK 0x73u
+ static inline bool lilac_charge_active(uint8_t state, bool external, uint8_t error)
+ {
+-    return external && (state & 7u) <= 4 && !(error & 0x3cu);
++    return external && (state & 7u) <= 4 && !(error & LILAC_SMB2_HARD_ERROR_MASK);
++}
++static inline bool lilac_charge_full(uint8_t state, bool external, uint8_t error)
++{
++    return external && (state & 7u) == 5 && !(error & LILAC_SMB2_HARD_ERROR_MASK);
++}
++static inline int lilac_battery_log_tuple(bool measured, bool current_valid,
++    bool charging, bool full, bool external)
++{
++    return (measured ? 1 : 0) | ((current_valid ? 1 : 0) << 1) |
++        ((charging ? 1 : 0) << 2) | ((full ? 1 : 0) << 3) |
++        ((external ? 1 : 0) << 4);
+ }
+ #endif
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -31,6 +31,8 @@
+ 	int fLastMode;
+ 	int fTemperature;
+ 	bool fTemperatureValid;
++	uint8_t fDiagUsb, fDiagSt1, fDiagSt2, fDiagRev;
++	uint16_t fDiagIbatRaw;
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+ 	void publish(unsigned percent, unsigned mv, int ma, bool external,
+@@ -76,6 +78,7 @@
+ 	}
+ 	fLastMode = -1;
+ 	fTemperature = 2500; fTemperatureValid = false;
++	fDiagUsb = 0; fDiagSt1 = 7; fDiagSt2 = 0; fDiagRev = 0; fDiagIbatRaw = 0;
+ 	return true;
+ }
+ 
+@@ -155,11 +158,12 @@
+ 		legacy->release();
+ 	}
+ 	updateStatus(); /* Flush PS properties and send 0xe0024100 on change. */
+-	int mode = measured ? 1 : 0;
++	int mode = lilac_battery_log_tuple(measured, currentValid, charging, full, external);
+ 	if (mode != fLastMode) {
+-		IOLog("SWEET BATTERY: %s, %u%% %umV %dmA current-valid=%d temperature=%d temp-valid=%d external=%d charging=%d full=%d\n",
++		IOLog("SWEET BATTERY: %s, %u%% %umV %dmA current-valid=%d temperature=%d temp-valid=%d external=%d charging=%d full=%d usb=0x%02x st1=0x%02x st2=0x%02x rev=%u ibat_raw=0x%04x\n",
+ 		    measured ? "PMI8998 FG3 / measured MSOC" : "static fallback",
+-		    percent, mv, ma, currentValid, fTemperature, fTemperatureValid, external, charging, full);
++		    percent, mv, ma, currentValid, fTemperature, fTemperatureValid, external, charging, full,
++		    fDiagUsb, fDiagSt1, fDiagSt2, fDiagRev, fDiagIbatRaw);
+ 		fLastMode = mode;
+ 	}
+ }
+@@ -212,7 +216,9 @@
+ {
+     uint8_t usb = 0, soc_type = 0, info_type = 0, algorithm = 0, missing = 0, revision = 0;
+     uint8_t state = 7, error = 0, cap = 0, copy = 0, ts = 0, tl = 0, th = 0;
++    fDiagUsb = 0; fDiagSt1 = 7; fDiagSt2 = 0; fDiagRev = 0; fDiagIbatRaw = 0;
+     bool external_known = fReal && sweet_lilac_pmic_read(2, 0x1310, &usb) == 0;
++    if (external_known) fDiagUsb = usb;
+     bool external = external_known && (usb & 0x10u);
+     fTemperature = 2500; fTemperatureValid = false;
+     bool valid = fReal && sweet_lilac_pmic_read(2, 0x4005, &soc_type) == 0 && soc_type == 0x10 &&
+@@ -225,9 +231,10 @@
+         if (sweet_lilac_pmic_read(2, 0x4009, &cap) || sweet_lilac_pmic_read(2, 0x400a, &copy)) break;
+         if (cap == copy) { matched = true; break; }
+     }
++    if (valid) fDiagRev = revision;
+     uint16_t voltage = 0;
+-    valid = valid && matched && lilac_shadow_word(sweet_lilac_pmic_read, 2, 0x41a0, 0x41a6,
+-        revision < 2, &voltage);
++    valid = valid && matched && lilac_adc_word_antitear(sweet_lilac_pmic_read, 2, 0x41a0,
++        revision < 2, 6, &voltage);
+     unsigned mv = valid ? lilac_voltage_mv(voltage) : 0;
+     unsigned percent = valid ? lilac_soc_percent(cap) : 100;
+     if (valid && sweet_lilac_pmic_read(2, 0x4106, &ts) == 0 && (ts & 1u) &&
+@@ -244,11 +251,13 @@
+     }
+     bool charger_known = external_known && sweet_lilac_pmic_read(2, 0x1006, &state) == 0 &&
+         sweet_lilac_pmic_read(2, 0x1007, &error) == 0;
++    if (charger_known) { fDiagSt1 = state; fDiagSt2 = error; }
+     bool charging = charger_known && lilac_charge_active(state, external, error);
+-    bool full = charger_known && external && (state & 7u) == 5 && !(error & 0x3cu);
++    bool full = charger_known && lilac_charge_full(state, external, error);
+     uint16_t current = 0;
+-    bool current_valid = lilac_shadow_word(sweet_lilac_pmic_read, 2, 0x41a2, 0x41a8,
+-        revision < 2, &current);
++    bool current_valid = lilac_adc_word_antitear(sweet_lilac_pmic_read, 2, 0x41a2,
++        revision < 2, 6, &current);
++    if (current_valid) fDiagIbatRaw = current;
+     int ma = current_valid ? lilac_current_ma(current) : 0;
+     current_valid = current_valid && ma >= -10000 && ma <= 10000;
+     if (!current_valid) ma = 0;

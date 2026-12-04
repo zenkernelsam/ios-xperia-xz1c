@@ -1,0 +1,390 @@
+diff --git a/bsd/dev/SweetTouchSerialCmd.h b/bsd/dev/SweetTouchSerialCmd.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/SweetTouchSerialCmd.h
+@@ -0,0 +1,211 @@
++/* Bounded serial RX touch/key command parser (tap, swipe, key).
++ * Pure read-only validation; zero hardware writes, zero PON register access. */
++#ifndef SWEET_TOUCH_SERIAL_CMD_H
++#define SWEET_TOUCH_SERIAL_CMD_H
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define SWEET_TOUCH_CMD_MAX_LEN 63u
++#define SWEET_TOUCH_W 720
++#define SWEET_TOUCH_H 1280
++#define SWEET_TOUCH_EDGE_PX 48
++
++#define SWEET_TAP_DEFAULT_MS 60u
++#define SWEET_TAP_MIN_MS 20u
++#define SWEET_TAP_MAX_MS 2000u
++
++#define SWEET_SWIPE_DEFAULT_MS 432u
++#define SWEET_SWIPE_MIN_MS 50u
++#define SWEET_SWIPE_MAX_MS 3000u
++
++#define SWEET_KEY_DEFAULT_MS 80u
++#define SWEET_KEY_MIN_MS 20u
++#define SWEET_KEY_MAX_MS 2000u
++#define SWEET_KEY_POWER_ID 0u
++#define SWEET_KEY_POWER_MAX_MS 500u /* Hard guardrail: never trigger power long-press shutdown/reset */
++#define SWEET_KEY_MAX_ID 3u
++
++enum sweet_touch_cmd_kind {
++    SWEET_TOUCH_CMD_NONE = 0,
++    SWEET_TOUCH_CMD_SWIPE_LEGACY = 1,
++    SWEET_TOUCH_CMD_TAP = 2,
++    SWEET_TOUCH_CMD_SWIPE = 3,
++    SWEET_TOUCH_CMD_KEY = 4
++};
++
++enum sweet_touch_parse_rc {
++    SWEET_TOUCH_PARSE_NOT_OURS = 0,
++    SWEET_TOUCH_PARSE_OK = 1,
++    SWEET_TOUCH_PARSE_ERR_LENGTH = -1,
++    SWEET_TOUCH_PARSE_ERR_CHARS = -2,
++    SWEET_TOUCH_PARSE_ERR_SYNTAX = -3,
++    SWEET_TOUCH_PARSE_ERR_RANGE = -4,
++    SWEET_TOUCH_PARSE_ERR_POWER_MS = -5
++};
++
++struct sweet_touch_serial_cmd {
++    enum sweet_touch_cmd_kind kind;
++    int x1;
++    int y1;
++    int x2;
++    int y2;
++    unsigned ms;
++    unsigned key_id;
++    bool from_edge;
++};
++
++static inline bool sweet_touch_cmd_is_edge(int x, int y)
++{
++    return x < SWEET_TOUCH_EDGE_PX || x > (SWEET_TOUCH_W - 1 - SWEET_TOUCH_EDGE_PX) ||
++        y < SWEET_TOUCH_EDGE_PX || y > (SWEET_TOUCH_H - 1 - SWEET_TOUCH_EDGE_PX);
++}
++
++static inline bool sweet_touch_parse_u32(const char **p, unsigned *out)
++{
++    const char *s = *p;
++    if (!s || *s < '0' || *s > '9') return false;
++    /* Reject leading zeros like 007 except literal "0". */
++    if (s[0] == '0' && s[1] >= '0' && s[1] <= '9') return false;
++    unsigned val = 0;
++    unsigned digits = 0;
++    while (*s >= '0' && *s <= '9') {
++        if (digits >= 5u) return false;
++        val = val * 10u + (unsigned)(*s - '0');
++        ++s;
++        ++digits;
++    }
++    if (*s != ' ' && *s != '\0') return false;
++    *out = val;
++    *p = s;
++    return true;
++}
++
++static inline bool sweet_touch_match_prefix(const char *line, const char *word, const char **rest)
++{
++    size_t i = 0;
++    while (word[i] != '\0') {
++        if (line[i] != word[i]) return false;
++        ++i;
++    }
++    if (line[i] == '\0') {
++        *rest = line + i;
++        return true;
++    }
++    if (line[i] == ' ') {
++        *rest = line + i;
++        return true;
++    }
++    return false;
++}
++
++static inline enum sweet_touch_parse_rc sweet_touch_parse_serial_cmd(
++    const char *line, struct sweet_touch_serial_cmd *out)
++{
++    if (!line || !out) return SWEET_TOUCH_PARSE_ERR_SYNTAX;
++    out->kind = SWEET_TOUCH_CMD_NONE;
++    out->x1 = out->y1 = out->x2 = out->y2 = 0;
++    out->ms = 0;
++    out->key_id = 0;
++    out->from_edge = false;
++
++    size_t len = 0;
++    while (line[len] != '\0') {
++        unsigned char c = (unsigned char)line[len];
++        if (len >= SWEET_TOUCH_CMD_MAX_LEN) return SWEET_TOUCH_PARSE_ERR_LENGTH;
++        if (c < 0x20u || c > 0x7eu) return SWEET_TOUCH_PARSE_ERR_CHARS;
++        ++len;
++    }
++    if (len == 0) return SWEET_TOUCH_PARSE_NOT_OURS;
++
++    const char *rest = NULL;
++    if (sweet_touch_match_prefix(line, "swipe", &rest)) {
++        if (*rest == '\0') {
++            out->kind = SWEET_TOUCH_CMD_SWIPE_LEGACY;
++            out->x1 = SWEET_TOUCH_W / 2;
++            out->y1 = SWEET_TOUCH_H - 24;
++            out->x2 = SWEET_TOUCH_W / 2;
++            out->y2 = (SWEET_TOUCH_H * 5) / 16;
++            out->ms = SWEET_SWIPE_DEFAULT_MS;
++            out->from_edge = sweet_touch_cmd_is_edge(out->x1, out->y1);
++            return SWEET_TOUCH_PARSE_OK;
++        }
++        unsigned x1 = 0, y1 = 0, x2 = 0, y2 = 0, ms = SWEET_SWIPE_DEFAULT_MS;
++        if (*rest != ' ') return SWEET_TOUCH_PARSE_ERR_SYNTAX;
++        ++rest;
++        if (!sweet_touch_parse_u32(&rest, &x1) || *rest != ' ') return SWEET_TOUCH_PARSE_ERR_SYNTAX;
++        ++rest;
++        if (!sweet_touch_parse_u32(&rest, &y1) || *rest != ' ') return SWEET_TOUCH_PARSE_ERR_SYNTAX;
++        ++rest;
++        if (!sweet_touch_parse_u32(&rest, &x2) || *rest != ' ') return SWEET_TOUCH_PARSE_ERR_SYNTAX;
++        ++rest;
++        if (!sweet_touch_parse_u32(&rest, &y2)) return SWEET_TOUCH_PARSE_ERR_SYNTAX;
++        if (*rest == ' ') {
++            ++rest;
++            if (!sweet_touch_parse_u32(&rest, &ms)) return SWEET_TOUCH_PARSE_ERR_SYNTAX;
++        }
++        if (*rest != '\0') return SWEET_TOUCH_PARSE_ERR_SYNTAX;
++        if (x1 >= (unsigned)SWEET_TOUCH_W || x2 >= (unsigned)SWEET_TOUCH_W ||
++            y1 >= (unsigned)SWEET_TOUCH_H || y2 >= (unsigned)SWEET_TOUCH_H ||
++            ms < SWEET_SWIPE_MIN_MS || ms > SWEET_SWIPE_MAX_MS) {
++            return SWEET_TOUCH_PARSE_ERR_RANGE;
++        }
++        out->kind = SWEET_TOUCH_CMD_SWIPE;
++        out->x1 = (int)x1; out->y1 = (int)y1;
++        out->x2 = (int)x2; out->y2 = (int)y2;
++        out->ms = ms;
++        out->from_edge = sweet_touch_cmd_is_edge(out->x1, out->y1);
++        return SWEET_TOUCH_PARSE_OK;
++    }
++
++    if (sweet_touch_match_prefix(line, "tap", &rest)) {
++        unsigned x = 0, y = 0, ms = SWEET_TAP_DEFAULT_MS;
++        if (*rest != ' ') return SWEET_TOUCH_PARSE_ERR_SYNTAX;
++        ++rest;
++        if (!sweet_touch_parse_u32(&rest, &x) || *rest != ' ') return SWEET_TOUCH_PARSE_ERR_SYNTAX;
++        ++rest;
++        if (!sweet_touch_parse_u32(&rest, &y)) return SWEET_TOUCH_PARSE_ERR_SYNTAX;
++        if (*rest == ' ') {
++            ++rest;
++            if (!sweet_touch_parse_u32(&rest, &ms)) return SWEET_TOUCH_PARSE_ERR_SYNTAX;
++        }
++        if (*rest != '\0') return SWEET_TOUCH_PARSE_ERR_SYNTAX;
++        if (x >= (unsigned)SWEET_TOUCH_W || y >= (unsigned)SWEET_TOUCH_H ||
++            ms < SWEET_TAP_MIN_MS || ms > SWEET_TAP_MAX_MS) {
++            return SWEET_TOUCH_PARSE_ERR_RANGE;
++        }
++        out->kind = SWEET_TOUCH_CMD_TAP;
++        out->x1 = (int)x; out->y1 = (int)y;
++        out->x2 = (int)x; out->y2 = (int)y;
++        out->ms = ms;
++        out->from_edge = sweet_touch_cmd_is_edge(out->x1, out->y1);
++        return SWEET_TOUCH_PARSE_OK;
++    }
++
++    if (sweet_touch_match_prefix(line, "key", &rest)) {
++        unsigned id = 0, ms = SWEET_KEY_DEFAULT_MS;
++        if (*rest != ' ') return SWEET_TOUCH_PARSE_ERR_SYNTAX;
++        ++rest;
++        if (!sweet_touch_parse_u32(&rest, &id)) return SWEET_TOUCH_PARSE_ERR_SYNTAX;
++        if (*rest == ' ') {
++            ++rest;
++            if (!sweet_touch_parse_u32(&rest, &ms)) return SWEET_TOUCH_PARSE_ERR_SYNTAX;
++        }
++        if (*rest != '\0') return SWEET_TOUCH_PARSE_ERR_SYNTAX;
++        if (id > SWEET_KEY_MAX_ID) return SWEET_TOUCH_PARSE_ERR_RANGE;
++        if (id == SWEET_KEY_POWER_ID) {
++            if (ms < SWEET_KEY_MIN_MS) return SWEET_TOUCH_PARSE_ERR_RANGE;
++            if (ms > SWEET_KEY_POWER_MAX_MS) return SWEET_TOUCH_PARSE_ERR_POWER_MS;
++        } else {
++            if (ms < SWEET_KEY_MIN_MS || ms > SWEET_KEY_MAX_MS) return SWEET_TOUCH_PARSE_ERR_RANGE;
++        }
++        out->kind = SWEET_TOUCH_CMD_KEY;
++        out->key_id = id;
++        out->ms = ms;
++        return SWEET_TOUCH_PARSE_OK;
++    }
++
++    return SWEET_TOUCH_PARSE_NOT_OURS;
++}
++
++#endif /* SWEET_TOUCH_SERIAL_CMD_H */
+diff --git a/bsd/dev/vermeer_usb_debug.c b/bsd/dev/vermeer_usb_debug.c
+--- a/bsd/dev/vermeer_usb_debug.c
++++ b/bsd/dev/vermeer_usb_debug.c
+@@ -19,6 +19,7 @@
+ #include "vermeer_usb_protocol.h"
+ #include "vermeer_loop_protocol.h"
+ #include "vermeer_final_drain.h"
++#include "SweetTouchSerialCmd.h"
+ #include <machine/atomic.h>
+ #include <sys/reboot.h>
+ 
+@@ -30,6 +31,7 @@
+ extern int vermeer_debug_sample_request(void);
+ extern int vermeer_debug_frame_request(void);
+ extern void vermeer_debug_input_status(void);
++extern int sweet_touch_queue_serial_cmd(const struct sweet_touch_serial_cmd *cmd);
+ void vermeer_usb_debug_start(void);
+ 
+ #define GCTL 0xc110
+@@ -398,11 +400,29 @@
+         if (!vermeer_debug_frame_request()) printf("VERMEER FRAME: unavailable\n");
+     } else if (!strcmp(u.command,"input")) {
+         vermeer_debug_input_status();
+-    } else if (!strcmp(u.command,"swipe")) {
+-        extern volatile int sweet_swipe_req;
+-        sweet_swipe_req = 1;
+-        printf("VERMEER DEBUG: swipe requested (touch thread)\n");
+-    } else if (u.command_n) printf("VERMEER DEBUG: commands help status ping replay sample frame input swipe; queries only\n");
++    } else {
++        struct sweet_touch_serial_cmd tcmd;
++        enum sweet_touch_parse_rc trc = sweet_touch_parse_serial_cmd(u.command, &tcmd);
++        if (trc == SWEET_TOUCH_PARSE_OK) {
++            if (sweet_touch_queue_serial_cmd(&tcmd) != 0) {
++                printf("VERMEER DEBUG: touch busy (rejected)\n");
++            } else if (tcmd.kind == SWEET_TOUCH_CMD_SWIPE_LEGACY) {
++                printf("VERMEER DEBUG: swipe requested (touch thread)\n");
++            } else if (tcmd.kind == SWEET_TOUCH_CMD_TAP) {
++                printf("VERMEER DEBUG: tap queued x=%d y=%d ms=%u edge=%d\n",
++                    tcmd.x1, tcmd.y1, tcmd.ms, tcmd.from_edge ? 1 : 0);
++            } else if (tcmd.kind == SWEET_TOUCH_CMD_SWIPE) {
++                printf("VERMEER DEBUG: swipe queued (%d,%d)->(%d,%d) ms=%u edge=%d\n",
++                    tcmd.x1, tcmd.y1, tcmd.x2, tcmd.y2, tcmd.ms, tcmd.from_edge ? 1 : 0);
++            } else if (tcmd.kind == SWEET_TOUCH_CMD_KEY) {
++                printf("VERMEER DEBUG: key queued id=%u ms=%u\n", tcmd.key_id, tcmd.ms);
++            }
++        } else if (trc != SWEET_TOUCH_PARSE_NOT_OURS) {
++            printf("VERMEER DEBUG: touch cmd rejected rc=%d\n", (int)trc);
++        } else if (u.command_n) {
++            printf("VERMEER DEBUG: commands help status ping replay sample frame input swipe tap key; queries only\n");
++        }
++    }
+     u.command_n=0;u.command_overflow=false;
+ }
+ static void receive_done(unsigned length)
+diff --git a/bsd/dev/sweet_touch_rmi4.c b/bsd/dev/sweet_touch_rmi4.c
+--- a/bsd/dev/sweet_touch_rmi4.c
++++ b/bsd/dev/sweet_touch_rmi4.c
+@@ -25,6 +25,8 @@
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include <machine/atomic.h>
++#include "SweetTouchSerialCmd.h"
+ extern int sweet_spmi_init(void);
+ extern int sweet_spmi_read_ppid(unsigned ppid, unsigned addr, uint8_t *out);
+ extern int sweet_spmi_write_ppid(unsigned ppid, unsigned addr, uint8_t value);
+@@ -37,6 +39,8 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern kern_return_t thread_terminate(thread_t);
+ extern void sweet_hid_touch(int finger, int down, int x, int y);
++extern void sweet_hid_key(int key, int down);
++int sweet_touch_queue_serial_cmd(const struct sweet_touch_serial_cmd *cmd);
+ void sweet_touch_rmi4_init(void);
+ 
+ #define QUP5_PA          0x00C179000u
+@@ -589,25 +593,76 @@
+ 
+ }
+ 
+-/* Remote request (USB debug "swipe") so the lock screen can be raised
+- * without a human. Executed by the scan thread, never from IRQ context. */
++/* Remote request (USB debug "swipe" / "tap" / "key") executed on the scan
++ * thread, never from IRQ context. Single-gesture mutex: 0=IDLE, 1=WRITING,
++ * 2=PENDING, 3=RUNNING. Zero PON register writes. */
+ volatile int sweet_swipe_req;
++static int sweet_touch_cmd_state;
++static struct sweet_touch_serial_cmd sweet_touch_cmd_slot;
++
++int
++sweet_touch_queue_serial_cmd(const struct sweet_touch_serial_cmd *cmd)
++{
++	if (!cmd || cmd->kind == SWEET_TOUCH_CMD_NONE) return -1;
++	if (!os_atomic_cmpxchg(&sweet_touch_cmd_state, 0, 1, acq_rel)) return -1;
++	sweet_touch_cmd_slot = *cmd;
++	os_atomic_store(&sweet_touch_cmd_state, 2, release);
++	return 0;
++}
++
++static void
++sweet_inject_swipe_xy(int x0, int y0, int x1, int y1, unsigned ms, bool legacy, bool from_edge)
++{
++	unsigned steps = legacy ? 24u : (ms / 18u);
++	if (steps < 2u) steps = 2u;
++	if (steps > 160u) steps = 160u;
++	unsigned step_ms = legacy ? 18u : (ms / steps);
++	if (step_ms < 5u) step_ms = 5u;
++	sweet_hid_touch(0, 1, x0, y0);
++	for (unsigned i = 1; i <= steps; i++) {
++		int x = x0 + (int)(((int64_t)(x1 - x0) * (int64_t)i) / (int64_t)steps);
++		int y = y0 + (int)(((int64_t)(y1 - y0) * (int64_t)i) / (int64_t)steps);
++		sweet_hid_touch(0, 1, x, y);
++		tp_wait(step_ms);
++	}
++	sweet_hid_touch(0, 0, x1, y1);
++	if (legacy) printf("SWEET RMI4: swipe up injected\n");
++	else printf("SWEET RMI4: swipe (%d,%d)->(%d,%d) ms=%u edge=%d injected\n",
++	    x0, y0, x1, y1, ms, from_edge ? 1 : 0);
++}
+ 
+ static void
+ sweet_inject_swipe(void)
+ {
+-	int x = PANEL_X / 2;
+-	int y0 = PANEL_Y - 24; /* inside the real bottom-edge navigation zone */
+-	int y1 = (PANEL_Y * 5) / 16;
+-
+-	sweet_hid_touch(0, 1, x, y0);
+-	for (int i = 1; i <= 24; i++) {
+-		int y = y0 + (y1 - y0) * i / 24;
+-		sweet_hid_touch(0, 1, x, y);
+-		tp_wait(18);
+-	}
+-	sweet_hid_touch(0, 0, x, y1);
+-	printf("SWEET RMI4: swipe up injected\n");
++	sweet_inject_swipe_xy(PANEL_X / 2, PANEL_Y - 24, PANEL_X / 2,
++	    (PANEL_Y * 5) / 16, SWEET_SWIPE_DEFAULT_MS, true, true);
++}
++
++static void
++sweet_service_serial_cmd(void)
++{
++	if (!os_atomic_cmpxchg(&sweet_touch_cmd_state, 2, 3, acq_rel)) return;
++	struct sweet_touch_serial_cmd cmd = sweet_touch_cmd_slot;
++	if (cmd.kind == SWEET_TOUCH_CMD_SWIPE_LEGACY) {
++		sweet_inject_swipe();
++	} else if (cmd.kind == SWEET_TOUCH_CMD_TAP) {
++		sweet_hid_touch(0, 1, cmd.x1, cmd.y1);
++		tp_wait(cmd.ms);
++		sweet_hid_touch(0, 0, cmd.x1, cmd.y1);
++		printf("SWEET RMI4: tap (%d,%d) ms=%u edge=%d injected\n",
++		    cmd.x1, cmd.y1, cmd.ms, cmd.from_edge ? 1 : 0);
++	} else if (cmd.kind == SWEET_TOUCH_CMD_SWIPE) {
++		sweet_inject_swipe_xy(cmd.x1, cmd.y1, cmd.x2, cmd.y2, cmd.ms, false, cmd.from_edge);
++	} else if (cmd.kind == SWEET_TOUCH_CMD_KEY) {
++		unsigned hold_ms = cmd.ms;
++		if (cmd.key_id == SWEET_KEY_POWER_ID && hold_ms > SWEET_KEY_POWER_MAX_MS)
++			hold_ms = SWEET_KEY_POWER_MAX_MS;
++		sweet_hid_key((int)cmd.key_id, 1);
++		tp_wait(hold_ms);
++		sweet_hid_key((int)cmd.key_id, 0);
++		printf("SWEET RMI4: key id=%u ms=%u injected\n", cmd.key_id, hold_ms);
++	}
++	os_atomic_store(&sweet_touch_cmd_state, 0, release);
+ }
+ 
+ /* Timed unlock swipes: boot-arg sweetswipe=N seconds (0 = off). */
+@@ -1308,6 +1363,7 @@
+ 			if (want > sizeof(raw))
+ 				want = sizeof(raw);
+ 			memset(f, 0, sizeof(f));
++			sweet_service_serial_cmd();
+ 			if (sweet_swipe_req) {
+ 				sweet_swipe_req = 0;
+ 				sweet_inject_swipe();

@@ -7,6 +7,38 @@ import re
 import time
 
 CAPTURE_REVISION = 1
+_TAP_CMD_RE = re.compile(r"^tap (0|[1-9][0-9]{0,2}) (0|[1-9][0-9]{0,3})(?: ([1-9][0-9]{1,3}))?$")
+_SWIPE_CMD_RE = re.compile(
+    r"^swipe (0|[1-9][0-9]{0,2}) (0|[1-9][0-9]{0,3}) (0|[1-9][0-9]{0,2}) (0|[1-9][0-9]{0,3})(?: ([1-9][0-9]{1,3}))?$"
+)
+_KEY_CMD_RE = re.compile(r"^key ([0-3])(?: ([1-9][0-9]{1,3}))?$")
+
+
+def is_allowed_command(cmd, token):
+    if not isinstance(cmd, str) or not cmd or len(cmd) > 63:
+        return False
+    if any(ord(ch) < 32 or ord(ch) > 126 for ch in cmd):
+        return False
+    if cmd in {"frame", "input", "sample", "status", "swipe", f"fastboot {token}"}:
+        return True
+    m = _TAP_CMD_RE.fullmatch(cmd)
+    if m:
+        x, y = int(m.group(1)), int(m.group(2))
+        ms = int(m.group(3)) if m.group(3) is not None else 60
+        return 0 <= x <= 719 and 0 <= y <= 1279 and 20 <= ms <= 2000
+    m = _SWIPE_CMD_RE.fullmatch(cmd)
+    if m:
+        x1, y1, x2, y2 = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+        ms = int(m.group(5)) if m.group(5) is not None else 432
+        return (0 <= x1 <= 719 and 0 <= x2 <= 719 and
+                0 <= y1 <= 1279 and 0 <= y2 <= 1279 and 50 <= ms <= 3000)
+    m = _KEY_CMD_RE.fullmatch(cmd)
+    if m:
+        key_id = int(m.group(1))
+        ms = int(m.group(2)) if m.group(2) is not None else 80
+        max_ms = 500 if key_id == 0 else 2000
+        return 20 <= ms <= max_ms
+    return False
 
 
 def capture_binding(token, worker_sha256=None):
@@ -69,9 +101,8 @@ def capture_stream(port, root, token, event):
                             line, pending = pending.split("\n", 1)
                             record = json.loads(line)
                             cmd = record["command"]
-                            # The kernel queues this fixed gesture on the RMI scan thread.
-                            allowed = {"frame", "input", "sample", "status", "swipe", f"fastboot {token}"}
-                            if cmd not in allowed: event("refuse", reason="command_not_allowed"); return 5
+                            # The kernel queues bounded touch/key gestures on the RMI scan thread.
+                            if not is_allowed_command(cmd, token): event("refuse", reason="command_not_allowed"); return 5
                             port.write((cmd + "\n").encode("ascii")); port.flush(); event("tx", command=cmd)
                 except Exception as e:
                     event("disconnected", reason=str(e)); return 0
