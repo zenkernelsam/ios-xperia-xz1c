@@ -252,7 +252,7 @@ def load(folder,expected=None):
                     sources.add('gpu/metal/MetalResources.h')
                 else:assert observer.get('AIR_constants_probe') and observer.get('AIR_render_probe')
             elif observer.get('registration_only'):
-                assert observer.get('collections_poster_observer') and observer.get('collections_poster_observer_revision')==2
+                assert observer.get('collections_poster_observer') and observer.get('collections_poster_observer_revision') in (2,3)
                 validate_native(observer['prior_native_hardware_proof'],observer['metal_resources'])
                 assert observer['target_process']=='CollectionsPoster' and observer['long_native_probes_not_in_constructor']
                 assert not any(observer.get(k) for k in ('background_full_suite','metal_resource_probe','metal_queue_probe','AIR_compute_probe','AIR_render_probe','AIR_constants_probe','AIR_XR_probe','Metal_IOSurface_probe','Metal_mipmap_probe'))

@@ -170,7 +170,7 @@
   "shared_sources": {
     "tools/diagnostic_candidate.py": "d6118dfb2fc22a2fa40985e4bb3843dfe21650258a6728e596fb2bf4f534e89a",
     "tools/mkpayload.py": "5c9a3dacbdf877ffded27971ad2e737e5ee4296fada247d14d5c6051ff1f47ff",
-    "tools/ram_library.py": "6df448fa2f768984426d576010cd34d1818b6af9304dd541620caf9ba97b3cc1",
+    "tools/ram_library.py": "4eaafd9171c3ccc3bf21ee575a73a8392c3780d42bb52374e8e45c4ad28c8c6a",
     "tools/native_proof.py": "409e67ccd2d8ebca21a3d2668c295e6e9231396f43f6e1690f380fef06321615"
   },
   "formal_v726_five_stages_actual_return": true,
