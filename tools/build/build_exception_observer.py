@@ -53,7 +53,8 @@ if a.poster_container_snapshot:assert a.target_process=='backboardd' and a.prese
 if a.program_cache_export:assert a.target_process=='backboardd' and a.static_half_fixture and not a.registration_only and not a.program_cache_prime
 if a.collections_poster_observe:assert a.registration_only and a.target_process=='CollectionsPoster'
 if a.registration_only:
-    assert a.target_process in ('AegirPoster','CollectionsPoster') and a.metal_resources and a.register_device and a.native_proof
+    assert a.target_process in ('AegirPoster','CollectionsPoster') and a.metal_resources and a.native_proof
+    assert a.register_device or (a.collections_poster_observe and a.target_process=='CollectionsPoster')
     assert not any((a.air_fixture,a.render_fixture,a.constants_fixture,a.xr_probe,a.surface_probe,a.mip_probe,a.narrow_fixture,a.half_fixture,a.mrt_fixture,a.sampler_fixture,a.static_half_fixture)),'Short registration must not rerun long probes'
 else:assert not a.native_proof,'Native proof is only for short registration'
 if a.target_process=='backboardd':
@@ -477,14 +478,15 @@ if a.poster_config_snapshot:
          '--output',out/'poster-config-host/decoder-proof.json'],'poster-config-decoder-check')
 if a.collections_poster_observe:
     run(['clang','-fobjc-exceptions','-O1','-g','-fsanitize=address,undefined','-fno-sanitize-recover=all',
-        root/'tools/build/test_collections_poster_observe.m','-framework','Foundation','-framework','CoreGraphics',
+        root/'tools/build/test_collections_poster_observe.m','-framework','Foundation','-framework','CoreGraphics','-framework','ImageIO','-framework','Metal',
         '-o',out/'test_collections_poster_observe'],'collections-poster-host-compile')
     cp_text=run([out/'test_collections_poster_observe'],'collections-poster-host-test')
     assert 'CollectionsPoster observer host PASS:' in cp_text
     sys.path.insert(0,str(root/'tools/device'))
     from collections_poster_evidence import inspect_scope as inspect_cp_scope
     cp_rep=inspect_cp_scope(cp_text,require_config=True)
-    assert cp_rep['configs'][0]['installed']==17 and cp_rep['max_cp_line_bytes']<=200
+    assert cp_rep['configs'][0]['revision']==2 and cp_rep['configs'][0]['installed']==18 and cp_rep['configs'][0]['interpose']==2
+    assert cp_rep['counts_by_kind'].get('MTL_DEV')==1 and cp_rep['counts_by_kind'].get('CGIMGSRC')==1 and cp_rep['max_cp_line_bytes']<=200
 if a.poster_container_snapshot:
     import tempfile,uuid
     fixtures=Path(tempfile.gettempdir())/('lilac-pcon-fixtures-'+uuid.uuid4().hex)
@@ -493,7 +495,7 @@ if a.poster_container_snapshot:
 if a.program_cache_inventory:extra+=['-DSWEET_PROGRAM_CACHE_INVENTORY=1','-I',out]
 if a.poster_config_snapshot:extra+=['-DSWEET_POSTER_CONFIG_SNAPSHOT=1','-I',out]
 if a.poster_container_snapshot:extra+=['-DSWEET_POSTER_CONTAINER_SNAPSHOT=1','-I',out]
-if a.collections_poster_observe:extra+=['-DSWEET_COLLECTIONS_POSTER_OBSERVE=1','-DSWEET_TARGET_PROCESS_NAME="CollectionsPoster"','-framework','CoreGraphics']
+if a.collections_poster_observe:extra+=['-DSWEET_COLLECTIONS_POSTER_OBSERVE=1','-DSWEET_TARGET_PROCESS_NAME="CollectionsPoster"','-framework','CoreGraphics','-framework','ImageIO','-framework','Metal']
 if cache_scope:extra+=['-DSWEET_PROGRAM_CACHE_SCOPE=1','-I',out]
 if a.target_process=='backboardd':
     gles=Path(a.gles_ram_package).resolve();assert gles.is_relative_to(root/'build')
@@ -555,7 +557,7 @@ if render_fixture_manifest:
             render_pipeline_switch_retains_unused_fragment_slot0=True)
 if constants_fixture_manifest:manifest.update(AIR_constants_probe=True,AIR_constants_fixture=constants_fixture_manifest)
 if a.register_device:manifest.update(original_Metal_registry_probe=True,registry_probe_process=a.target_process,registry_functions_not_replaced=True)
-if a.collections_poster_observe:manifest.update(collections_poster_observer=True,collections_poster_observer_revision=1,collections_poster_observer_readonly=True,collections_poster_observer_max_line_bytes=200,collections_poster_observer_apis=17,collections_poster_observer_host_asan_ubsan_passed=True,collections_poster_observer_decoder_passed=True,collections_poster_observer_host_source_sha256=hashlib.sha256((root/'tools/build/test_collections_poster_observe.m').read_bytes()).hexdigest(),collections_poster_observer_decoder_source_sha256=hashlib.sha256((root/'tools/device/collections_poster_evidence.py').read_bytes()).hexdigest())
+if a.collections_poster_observe:manifest.update(collections_poster_observer=True,collections_poster_observer_revision=2,collections_poster_observer_readonly=True,collections_poster_observer_max_line_bytes=200,collections_poster_observer_apis=18,collections_poster_observer_interpose_pairs=2,collections_poster_observer_host_asan_ubsan_passed=True,collections_poster_observer_decoder_passed=True,collections_poster_observer_host_source_sha256=hashlib.sha256((root/'tools/build/test_collections_poster_observe.m').read_bytes()).hexdigest(),collections_poster_observer_decoder_source_sha256=hashlib.sha256((root/'tools/device/collections_poster_evidence.py').read_bytes()).hexdigest())
 if a.xr_probe:manifest['AIR_XR_probe']=True
 if a.surface_probe:manifest['Metal_IOSurface_probe']=True
 if a.mip_probe:manifest['Metal_mipmap_probe']=True

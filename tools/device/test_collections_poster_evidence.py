@@ -32,6 +32,27 @@ class CollectionsPosterEvidenceTests(unittest.TestCase):
         self.assertEqual(len(res['surf_lines']), 1)
         self.assertLessEqual(res['max_cp_line_bytes'], 200)
 
+    def test_rev2_interpose_records_decoded(self):
+        token = 'fedcba9876543210'
+        text = '\n'.join([
+            f'SWEET LOOP LIVE proto=1 token={token}',
+            'SWEET ENV: CollectionsPoster += DYLD_INSERT_LIBRARIES=/dev/sglram/e',
+            'exec CollectionsPoster',
+            '|CollectionsPoster| SWEET EXCEPTION observer installed process=CollectionsPoster limit=16 original_chain=1',
+            '|CollectionsPoster| SWEET CP CONFIG pid=88 rev=2 installed=15 expected=18 interpose=2 max_per_api=16 ro=1',
+            '|CollectionsPoster| SWEET CP MTL_DEV pid=88 c=1 n=1 nil=1 cls=nil ok=1',
+            '|CollectionsPoster| SWEET CP CGIMGSRC pid=88 c=2 n=1 i=0 st=0 cnt=1 nil=0 w=1125 h=2436 nz=4096/4096 ok=1 t=public.heic',
+            '|CollectionsPoster| SWEET CP PRVIEW pid=88 c=3 n=1 k=fg nil=0 sub=2 ok=1',
+            f'SWEET LOOP ACK FASTBOOT token={token}',
+        ])
+        res = verify(text, token)
+        self.assertEqual(res['configs'][0]['revision'], 2)
+        self.assertEqual(res['configs'][0]['interpose'], 2)
+        self.assertEqual(res['configs'][0]['installed'], 15)
+        self.assertEqual(res['counts_by_kind'], {'MTL_DEV': 1, 'CGIMGSRC': 1, 'PRVIEW': 1})
+        self.assertEqual(res['events'][0]['nil'], '1')
+        self.assertLessEqual(res['max_cp_line_bytes'], 200)
+
     def test_rejects_overlong_cp_line(self):
         bad = '|CollectionsPoster| SWEET CP CAPKG pid=1 c=1 p=' + ('x' * 210)
         with self.assertRaises(ValueError):

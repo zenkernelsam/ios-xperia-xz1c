@@ -251,6 +251,13 @@ def load(folder,expected=None):
                     assert observer['native_proof_header_sha256']==sha(native_header(observer['prior_native_hardware_proof']))
                     sources.add('gpu/metal/MetalResources.h')
                 else:assert observer.get('AIR_constants_probe') and observer.get('AIR_render_probe')
+            elif observer.get('registration_only'):
+                assert observer.get('collections_poster_observer') and observer.get('collections_poster_observer_revision')==2
+                validate_native(observer['prior_native_hardware_proof'],observer['metal_resources'])
+                assert observer['target_process']=='CollectionsPoster' and observer['long_native_probes_not_in_constructor']
+                assert not any(observer.get(k) for k in ('background_full_suite','metal_resource_probe','metal_queue_probe','AIR_compute_probe','AIR_render_probe','AIR_constants_probe','AIR_XR_probe','Metal_IOSurface_probe','Metal_mipmap_probe'))
+                assert observer['native_proof_header_sha256']==sha(native_header(observer['prior_native_hardware_proof']))
+                sources.add('gpu/metal/MetalResources.h')
             if observer.get('AIR_XR_probe'):
                 sources|={'gpu/diagnostics/MetalXRProbe.h','gpu/sweetgl/XRColourTables.h'}
                 assert observer.get('AIR_render_probe')
@@ -364,8 +371,14 @@ def load(folder,expected=None):
             if observer.get('collections_poster_observer'):
                 sources|={'gpu/diagnostics/CollectionsPosterObserve.h','tools/build/test_collections_poster_observe.m','tools/device/collections_poster_evidence.py'}
                 assert observer['target_process']=='CollectionsPoster' and observer.get('registration_only')
-                assert observer['collections_poster_observer_revision']==1 and observer['collections_poster_observer_readonly'] is True
-                assert observer['collections_poster_observer_max_line_bytes']==200 and observer['collections_poster_observer_apis']==17
+                rev=observer['collections_poster_observer_revision']
+                assert rev in (1,2) and observer['collections_poster_observer_readonly'] is True
+                assert observer['collections_poster_observer_max_line_bytes']==200
+                if rev==1:
+                    assert observer['collections_poster_observer_apis']==17
+                else:
+                    assert observer['collections_poster_observer_apis']==18 and observer['collections_poster_observer_interpose_pairs']==2
+                    assert not observer.get('original_Metal_registry_probe')
                 assert observer['collections_poster_observer_host_asan_ubsan_passed'] is True and observer['collections_poster_observer_decoder_passed'] is True
             assert set(observer['source_files'])==sources
             assert observer['source_files'][observer['source']]==observer['source_sha256']

@@ -1,6 +1,9 @@
 /* Host ASan/UBSan test for CollectionsPosterObserve.h (including <= 180 B line limit). */
+#define LILAC_CP_HOST_TEST 1
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <Metal/Metal.h>
+#include <ImageIO/ImageIO.h>
 #include <assert.h>
 #include <errno.h>
 #include <stdarg.h>
@@ -129,10 +132,12 @@ static CGImageRef make_test_cgimage(unsigned w, unsigned h, uint8_t fill)
 
 @interface PRRenderer : NSObject
 - (id)backgroundView;
+- (id)foregroundView;
 - (id)floatingView;
 @end
 @implementation PRRenderer
 - (id)backgroundView { return @"bg"; }
+- (id)foregroundView { return @"fg"; }
 - (id)floatingView { return @"flt"; }
 @end
 
@@ -151,7 +156,7 @@ int main(void)
 {
     @autoreleasepool {
         unsigned installed = collections_poster_observe(host_emit);
-        assert(installed == CP_API_COUNT);
+        assert(installed == CP_OBJC_API_COUNT);
 
         SweetMTLDevice *dev = [SweetMTLDevice new];
         errno = ENOENT;
@@ -184,6 +189,7 @@ int main(void)
 
         PRRenderer *pr = [PRRenderer new];
         assert([[pr backgroundView] isEqual:@"bg"]);
+        assert([[pr foregroundView] isEqual:@"fg"]);
         assert([[pr floatingView] isEqual:@"flt"]);
 
         PUIImageEncoder *enc = [PUIImageEncoder new];
@@ -191,6 +197,28 @@ int main(void)
         assert([enc writeThenLoadUIImage:u2 error:NULL] == u2);
         id loaded = [enc createUIImageWithError:NULL];
         assert(loaded != nil);
+
+        /* Exercise C-level interpose wrappers (MTLCreateSystemDefaultDevice & CGImageSourceCreateImageAtIndex). */
+        errno = EAGAIN;
+        id<MTLDevice> mdev = cp_interpose_mtl_default_device();
+        assert(errno == EAGAIN);
+        (void)mdev;
+
+        CGImageRef src_cg = make_test_cgimage(12, 10, 0x55);
+        CFMutableDataRef png_data = CFDataCreateMutable(NULL, 0);
+        CGImageDestinationRef dst = CGImageDestinationCreateWithData(png_data, CFSTR("public.png"), 1, NULL);
+        assert(dst);
+        CGImageDestinationAddImage(dst, src_cg, NULL);
+        assert(CGImageDestinationFinalize(dst));
+        CFRelease(dst);
+        CGImageRelease(src_cg);
+        CGImageSourceRef isrc = CGImageSourceCreateWithData(png_data, NULL);
+        assert(isrc);
+        CGImageRef decoded = cp_interpose_cgimgsrc_create(isrc, 0, NULL);
+        assert(decoded != NULL && CGImageGetWidth(decoded) == 12 && CGImageGetHeight(decoded) == 10);
+        CGImageRelease(decoded);
+        CFRelease(isrc);
+        CFRelease(png_data);
 
         /* Verify per-API cap at 16 does not crash or emit unbounded lines. */
         unsigned before_burst = emitted_lines;

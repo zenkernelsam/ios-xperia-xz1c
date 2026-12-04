@@ -5,7 +5,7 @@ PREFIX = '|CollectionsPoster| '
 MAX_LINE_BYTES = 200
 
 _CONFIG_RE = re.compile(
-    r'^SWEET CP CONFIG pid=(\d+) rev=(\d+) installed=(\d+) expected=(\d+) max_per_api=(\d+) ro=1$'
+    r'^SWEET CP CONFIG pid=(\d+) rev=(\d+) installed=(\d+) expected=(\d+)(?: interpose=(\d+))? max_per_api=(\d+) ro=1$'
 )
 _CLASS_RE = re.compile(
     r'^SWEET CP CLASS pid=(\d+) name=([A-Za-z0-9_]+) present=([01])$'
@@ -71,7 +71,8 @@ def inspect_scope(scope, require_config=True):
                 revision=int(m.group(2)),
                 installed=int(m.group(3)),
                 expected=int(m.group(4)),
-                max_per_api=int(m.group(5)),
+                interpose=int(m.group(5)) if m.group(5) is not None else 0,
+                max_per_api=int(m.group(6)),
                 read_only=True,
             ))
             continue
