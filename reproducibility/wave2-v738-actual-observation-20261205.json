@@ -1,0 +1,205 @@
+{
+  "date": "2026-12-05",
+  "device": "BH905ND69G",
+  "product": "SO-02K",
+  "version": 738,
+  "kernel_sha256": "7cc3cd96e6ca72ac3fe179e5a94991d3eb35d83acc0d387e5c48c9cced690256",
+  "kernel_bytes": 20725280,
+  "sweetgpu_sha256": "aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157",
+  "frozen_sources_and_objects_preserved": true,
+  "source_commits": {
+    "wave2_patches_and_v738_builder": "36847ee1a2d26af19f9ed421ef64e5c921fada5a",
+    "stack_chk_allowlist_fix": "67e1f71eba24564025e582a94886fad3dceaef2c",
+    "admission_and_gate_tests": "8725197d5eb483742930d8a4d2066fbb4ccc8fbe"
+  },
+  "recompiled_non_frozen_objects": {
+    "sweet_spmi.arm64.o": "7ae6f2fa41c464c8b9c0d9a56110c42728cdb83c171fdc3c7254ed17a4b0e949",
+    "SweetFramebuffer.arm64.cpo": "49cb6df85f97acacada9207c643e35a1a5b08dac864e744bb6432d73d9ac8a61",
+    "AppleARMBacklight.arm64.cpo": "f65fbff0462abdfd3e0839becd6d25213886b363f76b3dc50340aede0e4ca283",
+    "SweetBattery.arm64.cpo": "2629a5d041c60dd48ed8c0437db5be1990d7421655060ffad203e1a31b69d876",
+    "vermeer_usb_debug.arm64.o": "6c9ba89981b3d1f6bce292fc15cd78882276458f9550b6aacc5414adf8069f79",
+    "sweet_touch_rmi4.arm64.o": "e86baaed4a82d6d07bed15929e4fc3066c8d7f1c54bf4190964f4e377e907915",
+    "sweet_keys.arm64.o": "269d47719a8433657d885441a0dd401e0279431a47c6aa8f6b2e270d9859a395",
+    "SweetPlatformExpert.arm64.cpo": "8ed9ccfac72fe9cb215428d677f596f81505d3c4bd16e946f168431e16835e7a"
+  },
+  "host_verification": {
+    "validate_current_passed": true,
+    "validate_current_python_scripts": 314,
+    "device_gate_unittests_passed": 290,
+    "device_gate_unittests_skipped": 2,
+    "offline_mac_source_audit_files": 99
+  },
+  "preflight_fastboot_health": {
+    "result": "PASS",
+    "continuous_health_seconds": 31.312,
+    "download_commands": 0,
+    "boot_commands": 0,
+    "reset_commands": 0
+  },
+  "trial": {
+    "bundle": "build/wave2-v738-r2-20261205/gpu-r1",
+    "mode": "gpu",
+    "ram_package": "build/wallpaper-shim-r1-20261205/ram",
+    "ram_blob_sha256": "44fff63278d3229bf66708de882e53b5cc870f77ede891c1d4798e69b7f5e8ea",
+    "token": "ac6e5e79ae96ed23",
+    "image_sha256": "ea667fb59198f0f13785854ce9fd6f01f59d33abda220dd67cfca2270b8b73db",
+    "cmdline_bytes": 606,
+    "supervisor_pid": 63060,
+    "launch_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v738-wave2-gpu-r1-launch-20261205",
+    "run_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v738-wave2-gpu-r1-live-20261205",
+    "controller_result": "STOP",
+    "controller_reason": "OBSERVATION_INCOMPLETE",
+    "raw_sha256": "a87e2b5e8fc8bc1fc28d59e022329eed785ca64e082e80bea7641743389e8ae1",
+    "raw_bytes": 8372611,
+    "checkpoint_bytes": 8369959,
+    "console_status": {
+      "events": 13435,
+      "tx": 8368220,
+      "rx": 42,
+      "log": 8368220,
+      "dropped": 0
+    },
+    "return_complete": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "marker_positions": [3, 5, 50, 52],
+      "final_reset_marker_seen": true
+    },
+    "return_seconds_with_health": 38.11,
+    "post_return_fastboot_healthy": true,
+    "supervisor_exited": true,
+    "scanout_150s": {
+      "blocks": 21182,
+      "png_sha256": "8150e6cf84eb029422c27cdd07611ae0f294966fdc064c66581b58dddc059cbd",
+      "raw_sha256": "48447057468e82e95cfb5c56a91c2b9e90f8ddba051870c1c4a2b3d8fc1a61a6",
+      "verified": true,
+      "elapsed_seconds": 87.25
+    }
+  },
+  "wave2_camera_shutter_observation": {
+    "polling_ready_line": 222,
+    "initial_keys_line": 256,
+    "cam_initial_line": 257,
+    "snap_gpio7_level": "0x1",
+    "focus_gpio8_level": "0x1",
+    "mode_snap_focus": "0/0",
+    "enable_snap_focus": "0x80/0x80",
+    "ok_snap_focus": "1/1",
+    "spmi_writes": 0,
+    "pon_writes": 0
+  },
+  "wave2_pmi8998_spmi_readonly_observation": {
+    "spmi_writes": 0,
+    "haptics_0x3c0": {
+      "log_line": 115,
+      "apid": 7,
+      "owner_EE": 0,
+      "poison": 0,
+      "read_mask": "0xff",
+      "type_subtype": "0x15/0x09",
+      "st": "0x00",
+      "rt": "0x00",
+      "en": "0x00",
+      "act": "0x22",
+      "vm": "0x00",
+      "il": "0x01",
+      "stage2_gate": "PASS_STAGE2_ELIGIBLE"
+    },
+    "rgb_0x3d0": {
+      "log_line": 116,
+      "apid": 42,
+      "owner_EE": 0,
+      "poison": 0,
+      "read_mask": "0x07",
+      "type_subtype": "0x19/0x02",
+      "en": "0x20",
+      "stage2_gate": "PASS_STAGE2_ELIGIBLE"
+    },
+    "lpg_0x3b3": {
+      "log_line": 117,
+      "apid": 26,
+      "owner_EE": 0,
+      "poison": 0,
+      "read_mask": "0x1f",
+      "type_subtype": "0x13/0x11",
+      "en": "0x84",
+      "pwm": "0x0018",
+      "stage2_gate": "PASS_STAGE2_ELIGIBLE"
+    },
+    "lpg_0x3b4": {
+      "log_line": 118,
+      "apid": 27,
+      "owner_EE": 0,
+      "poison": 0,
+      "read_mask": "0x1f",
+      "type_subtype": "0x13/0x11",
+      "en": "0x04",
+      "pwm": "0x0018",
+      "stage2_gate": "PASS_STAGE2_ELIGIBLE"
+    },
+    "lpg_0x3b5": {
+      "log_line": 119,
+      "apid": 28,
+      "owner_EE": 0,
+      "poison": 0,
+      "read_mask": "0x1f",
+      "type_subtype": "0x13/0x11",
+      "en": "0x00",
+      "pwm": "0x0000",
+      "stage2_gate": "PASS_STAGE2_ELIGIBLE"
+    },
+    "all_5_lanes_stage2_eligible": true
+  },
+  "wave2_hall_gpio124_observation": {
+    "log_line": 120,
+    "pa": "0x03d7c000",
+    "ok": 1,
+    "cfg": "0x00000001",
+    "io": "0x00000001",
+    "fn": 0,
+    "pull": 1,
+    "drv": 0,
+    "oe": 0,
+    "in": 1,
+    "lid": 0,
+    "tlmm_writes": 0
+  },
+  "regression_checks": {
+    "sweetbattery_line": 154,
+    "sweetbattery": {
+      "percent": 89,
+      "voltage_mv": 4097,
+      "current_ma": -20,
+      "current_valid": 1,
+      "temperature_centideg_c": 3435,
+      "external": 1,
+      "charging": 0,
+      "full": 0,
+      "usb": "0x10",
+      "st1": "0x46",
+      "st2": "0x80",
+      "rev": 2,
+      "ibat_raw": "0x0029"
+    },
+    "wled_stage3": {
+      "selftest_1989_1024_1989_pass": true,
+      "backboardd_matching_line": 1647,
+      "springboard_matching_lines": [3004, 3433],
+      "set_properties_line": 2719,
+      "set_properties_rc": "0x0",
+      "set_properties_duty": 1024,
+      "sample_150s_line": 53549,
+      "sample_150s_duty0": 1024,
+      "sample_150s_duty1": 1024,
+      "sample_150s_fault": 0,
+      "lanes_150s_0x3d8_poison": 0,
+      "lanes_150s_0x3d9_poison": 0
+    },
+    "touch_rmi4_f12_line": 4805
+  },
+  "launchd_churn_guard_script_updated": true,
+  "root_image_modified": false,
+  "optical_panel_verified": false,
+  "failed_package_not_resent": true,
+  "device_operations": 1
+}
