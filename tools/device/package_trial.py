@@ -3,7 +3,7 @@ import argparse,hashlib,json,re,secrets,struct,sys,time
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'tools'));import adt,mkpayload
-from diagnostic_candidate import WLED_VERSION, LOG_VERSION, LOG_KERNEL_SHA, configuration, kernel_path, verify_record, verify_wled_kernel
+from diagnostic_candidate import WLED_VERSION, LOG_VERSION, LOG_KERNEL_SHA, WLED_LANE_VERSION, configuration, kernel_path, verify_record, verify_wled_kernel
 from ram_library import load as load_ram
 from native_proof import validate as validate_native,digest as native_digest
 from controller import Artifact,SHIM_SHA,SCREEN_CAPTURE_TIMES,checked_screen_capture_after,swipe_once_binding,console_status_binding
@@ -631,7 +631,10 @@ def assemble_image(header,shim,payload):
 def prove_payload(record):
     """Bind the entire embedded image to the compiled kernel and exact tested input blobs."""
     mode=record['trial_mode'];version=record['version']
-    if version in (WLED_VERSION,LOG_VERSION):
+    if version == WLED_LANE_VERSION:
+        verify_record(record)
+        assert mode == 'private', 'v733 WLED lane probe is restricted to read-only private mode'
+    elif version in (WLED_VERSION,LOG_VERSION):
         verify_record(record)
         if mode=='gpu':
             assert 'ram_library_binding' in record, 'v731 GPU requires an exact RAM binding'
@@ -711,7 +714,9 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
     capture_after=(45 if screen_after is None else screen_after) if mode=='gpu' and screen_evidence else None
     config=configuration(version)
     verify_wled_kernel(version,kernel.read_bytes())
-    if version in (WLED_VERSION,LOG_VERSION):
+    if version == WLED_LANE_VERSION:
+        assert mode == 'private' and screen_evidence and not ram_package, 'v733 WLED lane probe requires private mode with --screen-evidence'
+    elif version in (WLED_VERSION,LOG_VERSION):
         if mode!='gpu':
             assert screen_evidence == (mode=='private'), 'v731 private requires a scanout'
         if mode=='gpu':
@@ -1049,7 +1054,7 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--mode',choices=['private','owner','ready','ramcpu','gpu'],required=True)
     p.add_argument('--kernel',required=True);p.add_argument('--baselines',default=str(ROOT/'assets/baselines'));p.add_argument('--output',required=True)
-    p.add_argument('--version',type=int,choices=[725,726,727,728,729,730,WLED_VERSION,LOG_VERSION],default=725)
+    p.add_argument('--version',type=int,choices=[725,726,727,728,729,730,WLED_VERSION,LOG_VERSION,WLED_LANE_VERSION],default=725)
     p.add_argument('--ram-package')
     p.add_argument('--owner-interval',type=int,choices=[90])
     p.add_argument('--screen-evidence',action='store_true')

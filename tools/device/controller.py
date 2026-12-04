@@ -25,7 +25,7 @@ HERE = Path(__file__).resolve().parent
 PATCH = HERE.parent.parent
 IOS = PATCH
 sys.path.insert(0, str(IOS / "tools"))
-from diagnostic_candidate import WLED_MARKER, WLED_VERSION, LOG_VERSION, verify_record
+from diagnostic_candidate import WLED_MARKER, WLED_VERSION, LOG_VERSION, WLED_LANE_VERSION, WLED_LANE_MARKER, verify_record
 
 SHIM_SHA = "e1369bff6498d6f03f4ae29559bb99ebc7f3f9a7eee71a0f0d6a9e68ff73d7c3"
 SCREEN_CAPTURE_TIMES = (45, 150)
@@ -72,9 +72,11 @@ class Artifact:
         if hashlib.sha256(raw[4096:4096 + ks]).hexdigest() != SHIM_SHA:
             raise Refuse("Shim differs from the verified PON06 v648 shim")
         if payload[:8] != b"SWEETXNU" or len(payload) != rs: raise Refuse("Incomplete payload")
-        if self.data.get('version') in (WLED_VERSION,LOG_VERSION) or WLED_MARKER in payload:
-            if self.data.get('version') not in (WLED_VERSION,LOG_VERSION) or WLED_MARKER not in payload:
+        if self.data.get('version') in (WLED_VERSION, LOG_VERSION, WLED_LANE_VERSION) or WLED_MARKER in payload:
+            if self.data.get('version') not in (WLED_VERSION, LOG_VERSION, WLED_LANE_VERSION) or WLED_MARKER not in payload:
                 raise Refuse('WLED payload and diagnostic version differ')
+            if (self.data.get('version') == WLED_LANE_VERSION) != (WLED_LANE_MARKER in payload):
+                raise Refuse('WLED lane payload and diagnostic version differ')
             verify_record(self.data)
         if self.data.get('version')==LOG_VERSION:
             if self.data.get('console_status_observation')!=console_status_binding():raise Refuse('Console candidate needs its own status observation')
@@ -338,11 +340,21 @@ class LiveOps:
                             lambda: file.read(256 * 1024), lambda: self.capture_process.process.poll() is None,
                             self.check_stop, artifact.token, min(start + seconds, time.monotonic() + 2),
                             time.monotonic, time.sleep)
+                if artifact.data.get('version') == WLED_LANE_VERSION:
+                    from wled_lane_evidence import wait_for_lanes
+                    with raw.open('rb') as file:
+                        file.seek(max(initial_cursor, chunk_start - 512))
+                        lane_status = wait_for_lanes(
+                            lambda: file.read(256 * 1024), lambda: self.capture_process.process.poll() is None,
+                            self.check_stop, artifact.token, min(start + seconds, time.monotonic() + 2),
+                            time.monotonic, time.sleep)
                 metadata = write_frame(directory, frames[0], artifact.data)
                 result = dict(protocol=1, verified=True, frames=[metadata], optical_panel_verified=False,
                               elapsed_seconds=time.monotonic() - start)
                 if artifact.data.get('version') == WLED_VERSION:
                     result['wled_capture_status'] = sample_status
+                if artifact.data.get('version') == WLED_LANE_VERSION:
+                    result['wled_lane_capture_status'] = lane_status
                 write_json(Path(directory) / 'capture.json', result)
                 self.journal.event('SCREEN_VERIFIED', token=artifact.token, frame_id=metadata['id'],
                                    png_sha256=metadata['png_sha256'], optical_panel_verified=False)
@@ -604,7 +616,7 @@ def main():
     if catalog.get("target_serial") != SERIAL or catalog.get("pon_route") != 6: raise Refuse("Artifact catalog policy mismatch")
     artifacts = {a["id"]: a for a in catalog["artifacts"]}
     if args.live:
-        if any(artifacts[step["artifact_id"]].get("version") in (WLED_VERSION,LOG_VERSION) for step in plan["steps"]):
+        if any(artifacts[step["artifact_id"]].get("version") in (WLED_VERSION, LOG_VERSION, WLED_LANE_VERSION) for step in plan["steps"]):
             raise Refuse("WLED trials require the source audit and prerequisites in run_trial.py")
     for step in plan["steps"]: Artifact(artifacts[step["artifact_id"]]).validate()
     if not args.live and not args.replay:

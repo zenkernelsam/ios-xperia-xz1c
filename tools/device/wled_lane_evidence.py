@@ -1,5 +1,11 @@
 """Decode current-LIVE lane observations; no epoch, IO lease or optical proof."""
+import argparse
+import hashlib
+import json
 import re
+import sys
+from pathlib import Path
+
 
 RECORDS=(
  re.compile(r'SWEET WLED LANES BEGIN token=([0-9a-f]{16}) id=1 revision=1 roots=2 read_only=1(?=\r?\n|$)'),
@@ -65,3 +71,99 @@ def inspect(text,token):
         raise ValueError('Need completed first-frame boundary before lane observations')
     result.update(frame_end_boundary_checked=True,frame_bytes_not_verified_here=True,post_ACK_excluded=True)
     return result
+
+
+def wait_for_lanes(read_tail, worker_alive, check_stop, token, deadline, clock, sleep):
+    pending = b""
+    after_end = False
+    frame_end = f"SWEET SCREEN END token={token} id=1 ".encode("ascii")
+    lanes_end = f"SWEET WLED LANES END token={token} id=1 ".encode("ascii")
+    while True:
+        check_stop()
+        chunk = read_tail()
+        if chunk:
+            pending += chunk
+            while b"\n" in pending:
+                line, pending = pending.split(b"\n", 1)
+                if frame_end in line:
+                    after_end = True
+                elif after_end and lanes_end in line:
+                    return "observed"
+        if clock() >= deadline:
+            return "timeout"
+        if not worker_alive():
+            return "worker_exited"
+        sleep(0.05)
+
+
+def inspect_run(directory, expected_artifact_sha256):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from diagnostic_candidate import WLED_LANE_KERNEL_SHA, WLED_LANE_VERSION
+    from lilac_wled_evidence import decode_sample
+    from trial_evidence import verify as verify_trial
+
+    root = Path(directory).resolve()
+    rows = json.loads((root / "results.json").read_bytes())
+    if len(rows) != 1:
+        raise ValueError("WLED lane attribution requires a single recorded trial")
+    artifact = rows[0]["artifact"]
+    if (artifact["version"], artifact["kernel_sha256"], artifact["sha256"]) != (
+        WLED_LANE_VERSION, WLED_LANE_KERNEL_SHA, expected_artifact_sha256
+    ):
+        raise ValueError("WLED lane report is not bound to the exact observation artifact")
+    private = verify_trial(root, "private", WLED_LANE_KERNEL_SHA, WLED_LANE_VERSION)
+    if private["image_sha256"] != expected_artifact_sha256:
+        raise ValueError("WLED lane report image_sha256 mismatch")
+    raw = (root / "cycle-01/serial.raw.log").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != private["log_sha256"]:
+        raise ValueError("Raw log changed after trial verification")
+    text = raw.decode("ascii", "replace")
+    lanes = inspect(text, private["token"])
+    live_idx = text.index(f"SWEET LOOP LIVE proto=1 token={private['token']}")
+    ack_idx = text.index(f"SWEET LOOP ACK FASTBOOT token={private['token']}")
+    sample_lines = [line for line in text[live_idx:ack_idx].splitlines() if "SWEET WLED SAMPLE" in line]
+    sample = decode_sample(sample_lines[0], private["token"]) if len(sample_lines) == 1 else None
+    by_ppid = {f"0x{r['ppid']:03x}": r for r in lanes["roots"]}
+    sink = by_ppid.get("0x3d9", {})
+    sink_lanes = sink.get("lanes", [])
+    selected_sink = next((l for l in sink_lanes if l["apid"] == sink.get("selected")), None)
+    stage2_ready = bool(
+        lanes["both_queries_succeeded"]
+        and selected_sink is not None
+        and selected_sink["owner_EE"] == 0
+        and not selected_sink["poisoned"]
+    )
+    return dict(
+        version=WLED_LANE_VERSION,
+        token=private["token"],
+        kernel_sha256=private["kernel_sha256"],
+        image_sha256=private["image_sha256"],
+        raw_sha256=private["log_sha256"],
+        original_trial_result=rows[0]["result"],
+        wled_sample=sample,
+        wled_lanes=lanes,
+        stage2_gate=dict(
+            sink_0x3d9_selected=selected_sink,
+            stage2_direct_eligible=stage2_ready,
+            verdict="PASS_STAGE2_ELIGIBLE" if stage2_ready else "HOLD_FOR_ARBITER_AUDIT",
+        ),
+        optical_panel_verified=False,
+        device_operations=0,
+    )
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--directory", required=True)
+    ap.add_argument("--image-sha256", required=True)
+    ap.add_argument("--output", required=True)
+    args = ap.parse_args()
+    report = inspect_run(args.directory, args.image_sha256)
+    out = Path(args.output).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    main()

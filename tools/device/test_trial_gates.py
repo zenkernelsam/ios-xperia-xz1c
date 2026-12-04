@@ -410,7 +410,12 @@ class Gates(unittest.TestCase):
         self.assertEqual(screen['manifest']['base_version'],729)
         self.assertEqual(len(screen['source_hashes']),83)
         self.assertEqual(screen['source_hashes']['iokit/Kernel/arm/SweetGPU.cpp'],configuration(729)['source_hashes']['iokit/Kernel/arm/SweetGPU.cpp'])
-        with self.assertRaises(AssertionError):configuration(733)
+        from diagnostic_candidate import WLED_LANE_VERSION, WLED_LANE_KERNEL_SHA
+        lane = configuration(WLED_LANE_VERSION)
+        self.assertEqual(lane['kernel_sha256'], WLED_LANE_KERNEL_SHA)
+        self.assertEqual(lane['source_hashes']['iokit/Kernel/arm/SweetGPU.cpp'], configuration(729)['source_hashes']['iokit/Kernel/arm/SweetGPU.cpp'])
+        verify_record(dict(version=WLED_LANE_VERSION, diagnostic_binding=lane['binding'], kernel_sha256=WLED_LANE_KERNEL_SHA, source_revision=lane['binding']['manifest_sha256']))
+        with self.assertRaises(AssertionError):configuration(734)
 
     def test_wled_has_its_own_kernel_and_scanout_source_identity(self):
         baseline = configuration(730)

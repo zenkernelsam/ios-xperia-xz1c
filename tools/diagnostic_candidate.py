@@ -9,9 +9,14 @@ MEMORY_BASE = '9963ef1a82cfe5e1bfca797c17c686c54eeea6e631ed349babfc80ac8c824379'
 PATCHES = {725: 'lilac-surface-diagnostics.patch', 726: 'lilac-surface-memref-diagnostics.patch',727:'lilac-surface-readonly.patch',728:'lilac-surface-region64.patch',729:'lilac-console-snapshot.patch',730:'lilac-scanout-snapshot.patch'}
 WLED_VERSION = 731
 LOG_VERSION = 732
+WLED_LANE_VERSION = 733
 LOG_BUILD = 'build/log-tickets-r1-20261127/link'
 LOG_KERNEL_SHA = 'f1d485a4f0306bcef003783ea9b2338188a6c8b65a4300fb207acbb15e9b387b'
 LOG_REPORT = 'reproducibility/log-tickets-linked-candidate-20261127.json'
+WLED_LANE_BUILD = 'build/wled-lane-v733-r2-20261205'
+WLED_LANE_KERNEL_SHA = 'a6ac015d335661b29616daad85f069d6ee7ff1263543a14a69a3920c8f8704cc'
+WLED_LANE_REPORT = 'reproducibility/wled-lane-linked-candidate-20261205.json'
+WLED_LANE_MARKER = b'SWEET WLED LANES BEGIN token='
 WLED_BUILD = 'build/lilac-wled-isolated-link-r3-20261124'
 WLED_KERNEL_SHA = '15fd8eee111bc880b9b54aeee284f9dc91cd2b7dbbbe302dc944b00d8d2d3e69'
 WLED_LINK_PROOF_SHA = '933c7d0bd9ece16e86f26992a8df13cc95c9e91d0c72fdf6fb8e0a8409a319ad'
@@ -28,6 +33,18 @@ def sha(data):
 
 
 def configuration(version):
+    if type(version) is int and version == WLED_LANE_VERSION:
+        base = configuration(LOG_VERSION)
+        raw = (ROOT / WLED_LANE_REPORT).read_bytes()
+        m = json.loads(raw)
+        assert m['version'] == WLED_LANE_VERSION and m['kernel_sha256'] == WLED_LANE_KERNEL_SHA and m['base_kernel_sha256'] == LOG_KERNEL_SHA
+        assert m['read_only_wled_lane_observer'] and m['frozen_sources_and_objects_preserved']
+        binding = {**base['binding'], 'version': WLED_LANE_VERSION, 'manifest_sha256': sha(raw),
+                   'base_manifest_sha256': base['binding']['manifest_sha256'],
+                   'lane_link_manifest_sha256': m['link_manifest_sha256']}
+        return {'manifest': m, 'binding': binding, 'kernel_sha256': WLED_LANE_KERNEL_SHA,
+                'source_hashes': {**base['source_hashes'], **m['source_overrides']},
+                'changed_sources': list(m['source_overrides']), 'stage': ROOT / WLED_LANE_BUILD}
     if type(version) is int and version == LOG_VERSION:
         base=configuration(WLED_VERSION);raw=(ROOT/LOG_REPORT).read_bytes();m=json.loads(raw)
         assert m['version']==LOG_VERSION and m['kernel_sha256']==LOG_KERNEL_SHA and m['base_kernel_sha256']==WLED_KERNEL_SHA
@@ -120,7 +137,7 @@ def verify_record(record):
     # evidence remain independently checked. New versions require the binding.
     if record['version'] >= 726 or 'diagnostic_binding' in record:
         assert record['diagnostic_binding'] == config['binding'], 'Diagnostic source binding differs'
-    if record['version'] in (WLED_VERSION,LOG_VERSION):
+    if record['version'] in (WLED_VERSION, LOG_VERSION, WLED_LANE_VERSION):
         assert record['kernel_sha256'] == config['kernel_sha256'], 'WLED kernel identity differs'
         assert record['source_revision'] == config['binding']['manifest_sha256'], 'WLED source revision differs'
     return config
@@ -128,21 +145,50 @@ def verify_record(record):
 
 def kernel_path(version):
     config = configuration(version)
-    name = 'kernel.log-tickets.macho' if version==LOG_VERSION else 'kernel.wled-observer.macho' if version == WLED_VERSION else f'kernel.v{version}.macho'
+    name = ('kernel.wled-lane-observer.macho' if version == WLED_LANE_VERSION else
+            'kernel.log-tickets.macho' if version == LOG_VERSION else
+            'kernel.wled-observer.macho' if version == WLED_VERSION else
+            f'kernel.v{version}.macho')
     return config['stage'] / name
 
 
 def verify_wled_kernel(version, raw):
-    if version==LOG_VERSION:
+    if version == WLED_LANE_VERSION:
+        assert sha(raw) == WLED_LANE_KERNEL_SHA and WLED_MARKER in raw and WLED_LANE_MARKER in raw, 'Expected the exact linked WLED lane candidate'
+    elif version == LOG_VERSION:
         assert sha(raw)==LOG_KERNEL_SHA and WLED_MARKER in raw,'Expected the exact linked console candidate'
+        assert WLED_LANE_MARKER not in raw, 'WLED lane marker requires v733'
     elif version == WLED_VERSION:
         assert sha(raw) == WLED_KERNEL_SHA and WLED_MARKER in raw, 'Expected the exact linked WLED candidate'
+        assert WLED_LANE_MARKER not in raw, 'WLED lane marker requires v733'
     elif WLED_MARKER in raw:
         raise ValueError('The WLED candidate requires its own diagnostic version')
+    elif WLED_LANE_MARKER in raw:
+        raise ValueError('The WLED lane candidate requires its own diagnostic version')
 
 
 def audit(version, kernel_sha=None):
     config = configuration(version)
+    if version == WLED_LANE_VERSION:
+        base = audit(LOG_VERSION, LOG_KERNEL_SHA)
+        stage = config['stage']
+        m = config['manifest']
+        link_raw = (stage / 'manifest.json').read_bytes()
+        assert sha(link_raw) == m['link_manifest_sha256']
+        link = json.loads(link_raw)
+        assert link['baseline_exact_except_UUID'] and link['frozen_sources_and_objects_preserved'] and link['read_only_wled_lane_observer']
+        assert link['candidate_kernel_sha256'] == WLED_LANE_KERNEL_SHA
+        assert link['new_spmi_object_sha256'] == m['new_spmi_object_sha256']
+        assert link['new_fb_object_sha256'] == m['new_fb_object_sha256']
+        assert sha((stage / 'sweet_spmi.arm64.o').read_bytes()) == m['new_spmi_object_sha256']
+        assert sha((stage / 'SweetFramebuffer.arm64.cpo').read_bytes()) == m['new_fb_object_sha256']
+        for p, h in m['source_overrides'].items():
+            assert sha((stage / 'overlay' / p).read_bytes()) == h, p
+        verify_wled_kernel(version, kernel_path(version).read_bytes())
+        assert kernel_sha is None or kernel_sha == WLED_LANE_KERNEL_SHA
+        return {'version': version, 'audited_sources': len(config['source_hashes']), 'source_binding': config['binding'],
+                'actual_sources_match': True, 'kernel_sha256': WLED_LANE_KERNEL_SHA, 'diagnostic_markers_linked': True,
+                'read_only_wled_lane_observer': True, 'base_frozen_source_audit': base}
     if version==LOG_VERSION:
         base=audit(WLED_VERSION,WLED_KERNEL_SHA);root=ROOT/'build/log-tickets-r1-20261127';m=config['manifest']
         link_raw=(root/'link/manifest.json').read_bytes();overlay_raw=(root/'overlay/manifest.json').read_bytes()

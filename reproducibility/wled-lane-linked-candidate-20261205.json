@@ -1,0 +1,23 @@
+{
+  "version": 733,
+  "kernel_sha256": "a6ac015d335661b29616daad85f069d6ee7ff1263543a14a69a3920c8f8704cc",
+  "kernel_bytes": 20682008,
+  "build": "build/wled-lane-v733-r2-20261205",
+  "link_manifest_sha256": "0a44b365307c072a399f5deea248dcf10a335ae9a8e6dde6e0b99c4e78d3f45f",
+  "source_overrides": {
+    "bsd/dev/sweet_spmi.c": "a09fbbeb8d8fbc6de5666309b048dc2a2998e731606b82c805a5e7ec00c1197f",
+    "bsd/dev/LilacSpmiLaneSnapshot.h": "3cc1a0b2efb401e2574e6abd0178417de1c0c567bc44dc41fd789093e58495dd",
+    "bsd/dev/LilacSpmiLaneSnapshot.inc": "6dc65f9064808fdd1e7d45e7740baa5d9cfa19dc5ded606edde252cca30ee2a8",
+    "iokit/Kernel/arm/LilacWledScreenProbe.h": "66b6dba0e3bd783e0ae6438949ee75e3f47df295c12d5424ee2524277802c668",
+    "iokit/Kernel/arm/LilacWledLaneScreenProbe.h": "1dbbec7b8b6d898e2cf6ceb14b47409da7a7162d3b09e33f2de5021d574c9f83",
+    "iokit/Kernel/arm/LilacSpmiLaneSnapshot.h": "3cc1a0b2efb401e2574e6abd0178417de1c0c567bc44dc41fd789093e58495dd"
+  },
+  "new_spmi_object_sha256": "dcb213f12c4450d78c6fdcef0aec3a8c77b9339c57fceba09486d8cf7eacf7ee",
+  "new_fb_object_sha256": "51ac04f5803348b1ef7afbd028c8cdde370663451dacb2234bf756a823c04c6b",
+  "sweetgpu_sha256": "aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157",
+  "base_kernel_sha256": "f1d485a4f0306bcef003783ea9b2338188a6c8b65a4300fb207acbb15e9b387b",
+  "base_version": 732,
+  "read_only_wled_lane_observer": true,
+  "frozen_sources_and_objects_preserved": true,
+  "device_not_booted": true
+}
