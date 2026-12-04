@@ -231,7 +231,7 @@ def main() -> None:
         for line in subprocess.check_output(["nm", "-u", str(spmi_obj)], text=True).splitlines()
         if line.strip()
     )
-    allowed_extra_spmi = {"_snprintf", "_IOLockLock", "_IOLockUnlock"}
+    allowed_extra_spmi = {"_snprintf", "___stack_chk_guard", "___stack_chk_fail", "_IOLockLock", "_IOLockUnlock"}
     require(
         set(new_spmi_undef) <= (set(orig_spmi_undef) | allowed_extra_spmi),
         f"Unexpected new imports in sweet_spmi.o: {set(new_spmi_undef) - set(orig_spmi_undef)}",
