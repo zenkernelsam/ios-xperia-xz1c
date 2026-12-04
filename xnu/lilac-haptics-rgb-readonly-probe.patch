@@ -1,0 +1,160 @@
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+index 9e845c1..9ea9a56 100644
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -81,6 +81,8 @@ sp_find_apid(unsigned ppid)
+ 	return found;
+ }
+ 
++static void sweet_spmi_wave2_readonly_probe(void);
++
+ int
+ sweet_spmi_init(void)
+ {
+@@ -112,6 +114,7 @@ sweet_spmi_init(void)
+ 	sp_ready = true;
+ 	printf("SWEET BATTERY: SPMI arb=%#x APIDs=%u, observer reads only\n",
+ 	    arb_version, sp_count);
++	sweet_spmi_wave2_readonly_probe();
+ 	return 0;
+ }
+ 
+@@ -250,6 +253,138 @@ sweet_spmi_set_owner(unsigned ppid, unsigned owner)
+ 	return back == owner ? (int)old : -1;
+ }
+ 
++enum { SP_W2_LINE_MAX = 180u };
++
++struct sp_w2_lane_meta {
++	uint16_t apid;
++	uint8_t owner;
++	uint8_t poisoned;
++	bool mapped;
++};
++
++static bool sp_w2_probed;
++
++static void
++sp_w2_read_lane_meta(unsigned ppid, struct sp_w2_lane_meta *out)
++{
++	out->apid = SP_NO_APID;
++	out->owner = 0xffu;
++	out->poisoned = 0u;
++	out->mapped = false;
++	if (!sp_ready || !sp_lock || !sp_core || !sp_cfg || !sp_count || sp_count > 512u) {
++		return;
++	}
++	IOLockLock(sp_lock);
++	uint16_t apid = sp_find_apid(ppid);
++	if (apid != SP_NO_APID && apid < sp_count) {
++		out->apid = apid;
++		out->owner = (uint8_t)(sp_rd(sp_cfg, 0x700u + 4u * apid) & 7u);
++		out->poisoned = sp_poisoned[apid] ? 1u : 0u;
++		out->mapped = true;
++	}
++	IOLockUnlock(sp_lock);
++}
++
++static uint8_t
++sp_w2_read_regs(unsigned ppid, const struct sp_w2_lane_meta *meta,
++    const uint8_t *regs, uint8_t *vals, unsigned count)
++{
++	uint8_t mask = 0u;
++	for (unsigned i = 0; i < count; ++i) {
++		vals[i] = 0u;
++	}
++	if (!meta || !meta->mapped || meta->poisoned) {
++		return 0u;
++	}
++	for (unsigned i = 0; i < count; ++i) {
++		if (sp_poisoned[meta->apid]) {
++			break;
++		}
++		if (sweet_spmi_read_ppid(ppid, regs[i], &vals[i]) == 0) {
++			mask |= (uint8_t)(1u << i);
++		}
++	}
++	return mask;
++}
++
++static void
++sp_w2_format_haptics(const struct sp_w2_lane_meta *meta, uint8_t mask,
++    const uint8_t vals[8], char out[SP_W2_LINE_MAX])
++{
++	(void)snprintf(out, SP_W2_LINE_MAX,
++	    "SWEET SPMI W2 HAP ppid=3c0 apid=%u own=%u psn=%u m=%02x "
++	    "t=%02x/%02x st=%02x rt=%02x en=%02x act=%02x vm=%02x il=%02x",
++	    (unsigned)meta->apid, (unsigned)meta->owner, (unsigned)meta->poisoned,
++	    (unsigned)mask, (unsigned)vals[0], (unsigned)vals[1], (unsigned)vals[2],
++	    (unsigned)vals[3], (unsigned)vals[4], (unsigned)vals[5], (unsigned)vals[6],
++	    (unsigned)vals[7]);
++}
++
++static void
++sp_w2_format_rgb(const struct sp_w2_lane_meta *meta, uint8_t mask,
++    const uint8_t vals[3], char out[SP_W2_LINE_MAX])
++{
++	(void)snprintf(out, SP_W2_LINE_MAX,
++	    "SWEET SPMI W2 RGB ppid=3d0 apid=%u own=%u psn=%u m=%02x "
++	    "t=%02x/%02x en=%02x",
++	    (unsigned)meta->apid, (unsigned)meta->owner, (unsigned)meta->poisoned,
++	    (unsigned)mask, (unsigned)vals[0], (unsigned)vals[1], (unsigned)vals[2]);
++}
++
++static void
++sp_w2_format_lpg(unsigned ppid, const struct sp_w2_lane_meta *meta, uint8_t mask,
++    const uint8_t vals[5], char out[SP_W2_LINE_MAX])
++{
++	unsigned pwm = (unsigned)vals[3] | ((unsigned)vals[4] << 8);
++	(void)snprintf(out, SP_W2_LINE_MAX,
++	    "SWEET SPMI W2 LPG ppid=%03x apid=%u own=%u psn=%u m=%02x "
++	    "t=%02x/%02x en=%02x pwm=%04x",
++	    ppid, (unsigned)meta->apid, (unsigned)meta->owner, (unsigned)meta->poisoned,
++	    (unsigned)mask, (unsigned)vals[0], (unsigned)vals[1], (unsigned)vals[2],
++	    pwm);
++}
++
++static void
++sweet_spmi_wave2_readonly_probe(void)
++{
++	if (!sp_ready || sp_w2_probed) {
++		return;
++	}
++	sp_w2_probed = true;
++
++	char line[SP_W2_LINE_MAX];
++	struct sp_w2_lane_meta meta;
++
++	/* 1. PMI8998 QPNP Haptics (0x3c0), read-only observer snapshot. */
++	static const uint8_t hap_regs[8] = {
++		0x04u, 0x05u, 0x0au, 0x10u, 0x46u, 0x51u, 0x52u, 0x53u
++	};
++	uint8_t hap_vals[8];
++	sp_w2_read_lane_meta(0x3c0u, &meta);
++	uint8_t hap_mask = sp_w2_read_regs(0x3c0u, &meta, hap_regs, hap_vals, 8u);
++	sp_w2_format_haptics(&meta, hap_mask, hap_vals, line);
++	printf("%s\n", line);
++
++	/* 2. PMI8998 RGB Tri-LED (0x3d0), read-only observer snapshot. */
++	static const uint8_t rgb_regs[3] = { 0x04u, 0x05u, 0x46u };
++	uint8_t rgb_vals[3];
++	sp_w2_read_lane_meta(0x3d0u, &meta);
++	uint8_t rgb_mask = sp_w2_read_regs(0x3d0u, &meta, rgb_regs, rgb_vals, 3u);
++	sp_w2_format_rgb(&meta, rgb_mask, rgb_vals, line);
++	printf("%s\n", line);
++
++	/* 3. PMI8998 LPG channels (0x3b3/0x3b4/0x3b5), read-only observer snapshot. */
++	static const unsigned lpg_ppids[3] = { 0x3b3u, 0x3b4u, 0x3b5u };
++	static const uint8_t lpg_regs[5] = { 0x04u, 0x05u, 0x46u, 0x44u, 0x45u };
++	for (unsigned i = 0; i < 3u; ++i) {
++		uint8_t lpg_vals[5];
++		sp_w2_read_lane_meta(lpg_ppids[i], &meta);
++		uint8_t lpg_mask = sp_w2_read_regs(lpg_ppids[i], &meta, lpg_regs, lpg_vals, 5u);
++		sp_w2_format_lpg(lpg_ppids[i], &meta, lpg_mask, lpg_vals, line);
++		printf("%s\n", line);
++	}
++}
++
+ int
+ sweet_spmi_describe(unsigned ppid)
+ {

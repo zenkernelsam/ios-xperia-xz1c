@@ -1,0 +1,69 @@
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+index bafce96..3dd43af 100644
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -11,6 +11,56 @@
+ #include <IOKit/IOLib.h>
+ #include <kern/clock.h>
+ extern "C" int sweet_spmi_init(void);
++extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++/* lilac P2: MSM8998 TLMM EAST tile (0x03D00000) + GPIO 124 (0x7c000) Hall sensor
++ * (rohm,bu520x1nvx, active-low). Strict 0-write one-shot boot snapshot. */
++enum {
++	LILAC_HALL_GPIO124_PA = 0x03d7c000u,
++	LILAC_HALL_PAGE_SIZE = 0x1000u,
++	LILAC_HALL_LINE_MAX = 180u
++};
++
++static bool lilac_hall_probed;
++
++static void
++lilac_hall_gpio124_format(bool ok, uint32_t cfg, uint32_t io, char out[LILAC_HALL_LINE_MAX])
++{
++	unsigned pull = cfg & 0x3u;
++	unsigned fn = (cfg >> 2) & 0xfu;
++	unsigned drv = (cfg >> 6) & 0x7u;
++	unsigned oe = (cfg >> 9) & 0x1u;
++	unsigned in_lvl = io & 0x1u;
++	unsigned lid = (ok && fn == 0u && oe == 0u) ? (in_lvl == 0u ? 1u : 0u) : 0xffu;
++	(void)snprintf(out, LILAC_HALL_LINE_MAX,
++	    "SWEET HALL W2 gpio=124 pa=%08x ok=%u cfg=%08x io=%08x "
++	    "fn=%u pull=%u drv=%u oe=%u in=%u lid=%u",
++	    (unsigned)LILAC_HALL_GPIO124_PA, ok ? 1u : 0u, cfg, io,
++	    fn, pull, drv, oe, in_lvl, lid);
++}
++
++static void
++lilac_hall_gpio124_readonly_probe(void)
++{
++	if (lilac_hall_probed) {
++		return;
++	}
++	lilac_hall_probed = true;
++	char line[LILAC_HALL_LINE_MAX];
++	vm_offset_t page = ml_io_map(LILAC_HALL_GPIO124_PA, LILAC_HALL_PAGE_SIZE);
++	if (!page) {
++		lilac_hall_gpio124_format(false, 0u, 0u, line);
++		IOLog("%s\n", line);
++		return;
++	}
++	const volatile uint32_t *regs = (const volatile uint32_t *)page;
++	uint32_t cfg = regs[0];
++	__asm__ volatile("dmb oshld" ::: "memory");
++	uint32_t io = regs[1];
++	__asm__ volatile("dmb oshld" ::: "memory");
++	lilac_hall_gpio124_format(true, cfg, io, line);
++	IOLog("%s\n", line);
++}
+ extern "C" void sweet_rtc_start(IOService *);
+ extern "C" void sweet_rtc_get_time(clock_sec_t *, clock_nsec_t *);
+ extern "C" void sweet_rtc_set_time(clock_sec_t, clock_nsec_t);
+@@ -78,6 +128,7 @@ SweetPlatformExpert::start(IOService *provider)
+ 	PE_halt_restart = sweet_psci_halt_restart;
+ 	/* Initialize the shared observer before child peripheral matching. */
+ 	(void)sweet_spmi_init();
++	lilac_hall_gpio124_readonly_probe();
+ 	if (!IODTPlatformExpert::start(provider)) {
+ 		return false;
+ 	}

@@ -67,8 +67,24 @@ def launchd(root):
     removed = [k for k, j in jobs.items() if j.get('Label') == 'com.apple.CommCenter']
     for k in removed:
         del jobs[k]
+    bt_guarded = 0
+    fp_guarded = 0
+    for job in jobs.values():
+        label = job.get('Label')
+        if label == 'com.apple.bluetoothd':
+            job['Disabled'] = True
+            job['RunAtLoad'] = False
+            job['KeepAlive'] = False
+            bt_guarded += 1
+        elif label == 'com.apple.fairplayd.H2':
+            # Keep MachServices registered for locationd + SweetFairPlayWait.h,
+            # while disabling the 10s unconditional KeepAlive respawn loop.
+            job['KeepAlive'] = False
+            job['ThrottleInterval'] = 300
+            fp_guarded += 1
     save(path, plist, st.st_uid, st.st_gid, st.st_mode & 0o7777)
-    print(f'launchd.plist: {renamed} _PanicOnCrash renamed, {len(removed)} CommCenter jobs removed')
+    print(f'launchd.plist: {renamed} _PanicOnCrash renamed, {len(removed)} CommCenter jobs removed, '
+          f'{bt_guarded} bluetoothd disabled, {fp_guarded} fairplayd.H2 throttled')
 
 
 def containers(root):
