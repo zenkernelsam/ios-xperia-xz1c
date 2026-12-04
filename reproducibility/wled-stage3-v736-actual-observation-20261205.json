@@ -1,0 +1,166 @@
+{
+  "date": "2026-12-05",
+  "device": "BH905ND69G",
+  "product": "SO-02K",
+  "version": 736,
+  "kernel_sha256": "15bfcc5dcb0b54816d656c6b15484eca6adc006fbc08df3855c5df2c7698b1df",
+  "kernel_bytes": 20708360,
+  "sweetgpu_sha256": "aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157",
+  "frozen_sources_and_objects_preserved": true,
+  "source_commits": {
+    "stage3_controlled_accept_and_v736_builder": "2bcf8e4f2bc8a2af7ecac40544ef6f480c67f5f4",
+    "admission_and_gate_tests": "55cf10b2b79118df2ad50a86b6f35963effaba72"
+  },
+  "offline_corebrightness_verification": {
+    "function": "___DisplaySetPhysicalBrightnessLegacyOnThread",
+    "va": "0x1af0ee798",
+    "evidence_source": "tools/build/inspect_backlight_brightness.py + reproducibility/backlight-brightness-20H392-offline-20261124.json",
+    "finding": "brightness, FadePeriod (fade_s * 65536), and conditional backlight-level are dispatched together in the same IORegistryEntrySetCFProperties dictionary; neither FadePeriod nor backlight-level controls an independent hardware power rail, and stock lilac DTB omits qcom,wled-stepper-en."
+  },
+  "host_verification": {
+    "wled_backlight_asan_ubsan_suites_passed": 7,
+    "validate_current_passed": true,
+    "validate_current_python_scripts": 312,
+    "device_gate_unittests_passed": 289,
+    "device_gate_unittests_skipped": 2,
+    "offline_mac_source_audit_files": 98
+  },
+  "preflight_fastboot_health": {
+    "result": "PASS",
+    "continuous_health_seconds": 31.203,
+    "download_commands": 0,
+    "boot_commands": 0,
+    "reset_commands": 0
+  },
+  "trial": {
+    "bundle": "build/wled-stage3-v736-20261205/gpu-r1",
+    "mode": "gpu",
+    "ram_package": "build/wallpaper-shim-r1-20261205/ram",
+    "ram_blob_sha256": "44fff63278d3229bf66708de882e53b5cc870f77ede891c1d4798e69b7f5e8ea",
+    "token": "41abecb515f7bd3f",
+    "image_sha256": "3e4e33e0f16fc7ea073644cb666a5928c4dfc4f542216643668f295b2d0e6fa4",
+    "cmdline_bytes": 606,
+    "supervisor_pid": 42056,
+    "launch_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v736-wled-stage3-gpu-r1-launch-20261205",
+    "run_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v736-wled-stage3-gpu-r1-live-20261205",
+    "controller_result": "STOP",
+    "controller_reason": "OBSERVATION_INCOMPLETE",
+    "raw_sha256": "f90cdf19ee3340f054ef703a2fc8a849d917b759c0ce8ef4982efc9bc989e3b5",
+    "raw_bytes": 8374912,
+    "checkpoint_bytes": 8370436,
+    "console_status": {
+      "events": 13424,
+      "tx": 8370348,
+      "rx": 42,
+      "log": 8370348,
+      "dropped": 0
+    },
+    "return_complete": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "marker_positions": [3, 27, 78, 80],
+      "final_reset_marker_seen": true
+    },
+    "return_seconds_with_health": 38.312,
+    "post_return_fastboot_healthy": true,
+    "supervisor_exited": true,
+    "scanout_150s": {
+      "blocks": 21177,
+      "png_sha256": "7e51d87b72514190cd12f79578cd1bb4d21fa412b37eae1c27d751e08905526b",
+      "raw_sha256": "49848d661cf2d79c521ea60ed1218a8c25abac2381051d4d24e55bd0be09050b",
+      "verified": true,
+      "elapsed_seconds": 87.641
+    }
+  },
+  "backlight_stage3_observation": {
+    "lanes_verified_at_boot": {
+      "0x3d8": {"apid": 76, "owner_EE": 0, "poison": 0},
+      "0x3d9": {"apid": 68, "owner_EE": 0, "poison": 0}
+    },
+    "initial_duty": 1989,
+    "sync_init_hex": "0x0f",
+    "sync_init_rc": 0,
+    "verified_ceiling": 2048,
+    "min_duty": 16,
+    "selftest_policy_checks": {
+      "reject_zero": 2,
+      "reject_over": 0,
+      "accept_fade": 7,
+      "accept_level": 7
+    },
+    "selftest_dim": {
+      "target": 1024,
+      "apply_result": 7,
+      "apply_result_name": "LILAC_BACKLIGHT_DUTY_VERIFIED",
+      "duty0": 1024,
+      "duty1": 1024,
+      "fault": 0,
+      "enabled": 1,
+      "sinks": 3,
+      "modulators": 3,
+      "poison": 0
+    },
+    "selftest_restore": {
+      "target": 1989,
+      "apply_result": 7,
+      "apply_result_name": "LILAC_BACKLIGHT_DUTY_VERIFIED",
+      "duty0": 1989,
+      "duty1": 1989,
+      "fault": 0,
+      "enabled": 1,
+      "sinks": 3,
+      "modulators": 3,
+      "poison": 0
+    },
+    "apple_arm_backlight_registered": true,
+    "apple_arm_backlight_service": "0xfffffff2b88241c0",
+    "apple_arm_backlight_range": "0..2048",
+    "apple_arm_backlight_value": 1989,
+    "apple_arm_backlight_epoch": 1,
+    "userspace_matching": {
+      "backboardd_matching1": "AppleARMBacklight",
+      "backboardd_matching_line": 1474,
+      "springboard_matching1_hits": 2,
+      "springboard_matching1_lines": [3090, 3555],
+      "springboard_matching1_target": "AppleARMBacklight"
+    },
+    "userspace_set_properties_calls": [
+      {
+        "log_line": 2931,
+        "brightness": 1024,
+        "mapped_duty": 1024,
+        "level": 1024,
+        "has_level": 1,
+        "fade": 0,
+        "ior_return": "0x0",
+        "ior_return_name": "kIOReturnSuccess",
+        "duty0": 1024,
+        "duty1": 1024,
+        "fault": 0,
+        "poison": 0,
+        "note": "Real iOS backboardd/CBDisplayContaineriOS setProperties call accepted and applied to PMI8998 WLED 0x3d9, transitioning hardware duty from 1989 to 1024."
+      }
+    ],
+    "post_userspace_wled_sample_150s": {
+      "log_line": 53627,
+      "state": 6,
+      "fault": 0,
+      "enabled": 1,
+      "sinks": 3,
+      "modulators": 3,
+      "duty0": 1024,
+      "duty1": 1024,
+      "wire_crc": "ba261372",
+      "note": "Independent 150s read-only hardware sample confirms PMI8998 WLED 0x3d9 remained latched at userspace-requested duty=1024 with zero faults."
+    },
+    "post_userspace_wled_lanes_150s": {
+      "0x3d8_wr_mapped": 0,
+      "0x3d8_poison": 0,
+      "0x3d9_wr_mapped": 1,
+      "0x3d9_poison": 0
+    }
+  },
+  "optical_panel_verified": false,
+  "failed_package_not_resent": true,
+  "device_operations": 1
+}
