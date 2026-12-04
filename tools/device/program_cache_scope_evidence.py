@@ -2,8 +2,8 @@
 import re
 
 
-def verify_aegir(scope, spec):
-    prefix = '|AegirPoster| '
+def verify_aegir(scope, spec, process='AegirPoster'):
+    prefix = f'|{process}| '
     identity = 'SWEET PROGRAM CACHE SCOPE identity=' + spec['identity']
     root = re.compile(r'SWEET PROGRAM CACHE SCOPE result=0 inherited=[01] directory='
                       + re.escape(spec['directory']) + r' mode=1777 old_files_preserved=1')
@@ -11,11 +11,11 @@ def verify_aegir(scope, spec):
     confirmed = 0
     state = 'awaiting_exec'
     for line in scope.splitlines():
-        if line == 'exec AegirPoster':
+        if line == f'exec {process}':
             assert state != 'pending', 'Cache initialization was interrupted'
             launch += 1
             state = 'awaiting_identity'
-        elif line.startswith('CRASH AegirPoster['):
+        elif line.startswith(f'CRASH {process}['):
             assert state != 'pending', 'Cache initialization was interrupted'
             state = 'awaiting_exec'
         elif line.startswith(prefix):
@@ -43,8 +43,8 @@ def verify(text, token, spec, target_process=None):
     begin, end = text.index(start), text.index(ack)
     assert begin < end
     scope = text[begin:end]
-    if target_process == 'AegirPoster':
-        return verify_aegir(scope, spec)
+    if target_process in ('AegirPoster', 'CollectionsPoster'):
+        return verify_aegir(scope, spec, target_process)
     identities = list(re.finditer(r'SWEET PROGRAM CACHE SCOPE identity=([0-9a-f]{64})', scope))
     roots = list(re.finditer(r'SWEET PROGRAM CACHE SCOPE result=(-?\d+) inherited=([01]) directory=(\S+) mode=1777 old_files_preserved=1', scope))
     assert len(identities) == len(roots) == 1

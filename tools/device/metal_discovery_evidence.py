@@ -1,8 +1,8 @@
 """Original system registration/default device with a real kernel registry ID."""
 import re
-def verify(text,token):
+def verify(text,token,target_process='AegirPoster'):
     scope=text[text.index('SWEET LOOP LIVE proto=1 token='+token):text.index('SWEET LOOP ACK FASTBOOT token='+token)]
-    starts=list(re.finditer(r'SWEET METAL DISCOVERY begin process=AegirPoster original_MTLAddDevice=1 original_default_device=1 native_GPU=1',scope));assert starts
+    starts=list(re.finditer(r'SWEET METAL DISCOVERY begin process='+re.escape(target_process)+r' original_MTLAddDevice=1 original_default_device=1 native_GPU=1',scope));assert starts
     records=[];incomplete=0
     for index,start in enumerate(starts):
         block=scope[start.end():starts[index+1].start() if index+1<len(starts) else len(scope)]
@@ -13,4 +13,4 @@ def verify(text,token):
         records.append(dict(kernel_registry_id=row[1],original_default_same_device=True,conforms_native_device_SPI=True))
     assert records,'No complete original Metal registration sample'
     return dict(original_Metal_default_device_registration_verified=True,complete_samples=len(records),incomplete_samples=incomplete,
-        process='AegirPoster',framework_API_and_registry_properties_not_replaced=True,records=records,full_UI_and_shader_coverage_pending=True)
+        process=target_process,framework_API_and_registry_properties_not_replaced=True,records=records,full_UI_and_shader_coverage_pending=True)

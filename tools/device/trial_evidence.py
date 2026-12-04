@@ -78,7 +78,7 @@ def verify(directory,mode,kernel_sha=None,version=None):
     start=text.index('SWEET LOOP LIVE proto=1 token='+a['token'])
     ack=text.index('SWEET LOOP ACK FASTBOOT token='+a['token'])
     scope=text[start:ack]
-    if a.get('native_grid_control',{}).get('revision')==2:
+    if a.get('native_grid_control',{}).get('revision')==2 and a.get('process_log_binding',{}).get('geometry_producer_required',True):
         verify_default_runtime(scope)
     # Some console records wrap mid-word; normalize them only for metadata checks.
     normalized=re.sub(r'\r?\n(?!SWEET|CRASH|Process|\||exec|IOK|MESA)', '', scope)
@@ -116,7 +116,8 @@ def verify(directory,mode,kernel_sha=None,version=None):
             if 'exception_observer' in a:
                 if a['exception_observer']['target_process']=='backboardd':exceptions={'background_probe':verify_backboard_probe(text,a['token'],gles_tests=ram['frontend_build_binding'].get('GLES_suite_tests',8),require_log_status=a['exception_observer'].get('observer_log_write_failures_checked',False))}
                 elif a['exception_observer'].get('registration_only') and 'SWEET EXCEPTION begin call=' not in scope:
-                    assert 'SWEET EXCEPTION observer installed process=AegirPoster limit=16 original_chain=1' in scope
+                    tproc=a['exception_observer']['target_process']
+                    assert f'SWEET EXCEPTION observer installed process={tproc} limit=16 original_chain=1' in scope
                     # An original application succeeding need not throw. Native
                     # discovery, exact prior GPU proof and actual factory return
                     # remain independently required below for this scoped mode.
@@ -128,8 +129,12 @@ def verify(directory,mode,kernel_sha=None,version=None):
                 if a['exception_observer'].get('AIR_compute_probe'):exceptions['AIR_compute']=verify_air_compute(text,a['token'],a['exception_observer']['AIR_fixture'])
                 if a['exception_observer'].get('AIR_render_probe'):exceptions['AIR_render']=verify_air_render(text,a['token'],a['exception_observer']['AIR_render_fixture'],a['exception_observer'].get('render_unused_buffer_binding_probe_revision'))
                 if a['exception_observer'].get('AIR_constants_probe'):exceptions['AIR_constants']=verify_air_constants(text,a['token'],a['exception_observer']['AIR_constants_fixture'])
-                if a['exception_observer'].get('original_Metal_registry_probe'):exceptions['Metal_discovery']=verify_metal_discovery(text,a['token'])
-                if a['exception_observer'].get('registration_only'):exceptions['native_prior_binding']=verify_registry_proof(text,a['token'],a['exception_observer']['prior_native_hardware_proof'])
+                tproc=a['exception_observer']['target_process']
+                if a['exception_observer'].get('original_Metal_registry_probe'):exceptions['Metal_discovery']=verify_metal_discovery(text,a['token'],target_process=tproc)
+                if a['exception_observer'].get('registration_only'):exceptions['native_prior_binding']=verify_registry_proof(text,a['token'],a['exception_observer']['prior_native_hardware_proof'],target_process=tproc)
+                if a['exception_observer'].get('collections_poster_observer'):
+                    from collections_poster_evidence import verify as verify_cp
+                    exceptions['CollectionsPoster_observation']=verify_cp(text,a['token'])
                 if a['exception_observer'].get('original_pipeline_observer'):exceptions['pipeline_factory']=verify_pipeline_observer(text,a['token'])
                 if a['exception_observer'].get('aegir_snapshot_cache_scope'):
                     from aegir_snapshot_scope_evidence import inspect as inspect_snapshot_scope

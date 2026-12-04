@@ -13,21 +13,22 @@ from display_geometry_binding import CommandTooLong,transform as display_transfo
 from native_grid_control import apply as apply_grid_control,compact_fitted,validate as validate_grid_control
 def sha(data):return hashlib.sha256(data).hexdigest()
 def observer_environment(word,target):
-    assert word.startswith('sweetenv=') and target in ('AegirPoster','backboardd')
+    assert word.startswith('sweetenv=') and target in ('AegirPoster','backboardd','CollectionsPoster')
     word=word.replace(',SWEETGL_TRACE=1','')
-    if target=='AegirPoster':return word+';AegirPoster:DYLD_INSERT_LIBRARIES=/dev/sglram/e'
+    if target in ('AegirPoster','CollectionsPoster'):return word+f';{target}:DYLD_INSERT_LIBRARIES=/dev/sglram/e'
     original='backboardd:DYLD_INSERT_LIBRARIES=/dev/sglram/m'
-    assert word.count(original)==1 and 'AegirPoster:' not in word
+    assert word.count(original)==1 and 'AegirPoster:' not in word and 'CollectionsPoster:' not in word
     return word.replace(original,original+':/dev/sglram/e')
 
 def observer_log_binding(package):
     observer=package.get('exception_observer')
     if not observer:return None
-    target=observer['target_process'];assert target in ('backboardd','AegirPoster')
+    target=observer['target_process'];assert target in ('backboardd','AegirPoster','CollectionsPoster')
     processes=['backboardd']
-    if target=='AegirPoster':processes.append('AegirPoster')
-    if package.get('geocompat_build_binding'):processes.append('SpringBoard')
-    return {'revision':1,'observer_target':target,'processes':processes,'geometry_producer_required':bool(package.get('geocompat_build_binding'))}
+    if target in ('AegirPoster','CollectionsPoster'):processes.append(target)
+    geo_req=bool(package.get('geocompat_build_binding')) and target!='CollectionsPoster'
+    if geo_req:processes.append('SpringBoard')
+    return {'revision':1,'observer_target':target,'processes':processes,'geometry_producer_required':geo_req}
 BASE_HASHES={'private':'b958bd29a457cae61be27a53e1237ccdc4c1247d4cbcff238afbe34d88615162',
              'ready':'2eb112563f920669e2e932799c56b6af03e79e09a1c8e73833855a4ac1f93af1',
              'gpu':'ee284994e2ac7e280f0a3b727ce1ebb4796e3813bbd98b524fa16e6c3d5f9082'}
@@ -118,6 +119,7 @@ REVIEWED_CONTAINER_R3_BLOB='949336c2058a5e3d0c38db9f69f6e8a7ccd1b3df6d17d9c2ffe0
 REVIEWED_CONTAINER_R4_BLOB='997d1c1de9162c3b4c9a61d7b45858fee3e2c35e54776f53aaaec8f1ea536256'
 REVIEWED_CONTAINER_R5_BLOB='e70e9f7904f43bda2b645c0a3aaa946c3d63ae3de215492d227fa9ab0c1475d8'
 REVIEWED_CONTAINER_BLOBS=(REVIEWED_CONTAINER_BLOB,REVIEWED_CONTAINER_R3_BLOB,REVIEWED_CONTAINER_R4_BLOB,REVIEWED_CONTAINER_R5_BLOB)
+REVIEWED_COLLECTIONS_POSTER_R1_BLOB='165d570376af1bb5fa3d33e98192b54aea4c6e63665f11904c968ec9f2dc2ad7'
 
 def validate_wled_gpu_ram(package, binding):
     if package.get('exception_observer',{}).get('poster_container_snapshot_revision'):
@@ -125,6 +127,28 @@ def validate_wled_gpu_ram(package, binding):
     if 'exception_observer' not in package and 'metal_resources' not in package:
         validate_wled_gles_ram(package,binding)
         return 'gles'
+    if binding['blob_sha256']==REVIEWED_COLLECTIONS_POSTER_R1_BLOB:
+        assert binding['manifest_sha256']=='653476e0e4bc1cbe88918542e92f072db7d0353f360058645f70fb295f6d7372'
+        gles='e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e'
+        resources=package['metal_resources'];o=package['exception_observer'];frontend=package['frontend_build_binding']
+        assert binding['library_sha256']==resources['gles_library_sha256']==gles
+        assert resources['library_sha256']=='19a08083833851d5a13016473ec3c3db98629d6ce6fc928b70947af114abee49'
+        assert native_digest(resources['source_files'])=='41bdf3e49258c8cf6d57a69beb99d15dec0e1404aec2509725c386941e0f25ee'
+        assert resources['native_ordered_XR_image_barrier'] and resources['ordered_XR_image_barrier_revision']==4
+        assert frontend['ordered_XR_dense_driver_images_resolved_from_linked_GL_program']
+        validate_callee_compiler_binding(frontend);validate_ca_current_slots_binding(frontend)
+        assert o['library_sha256']=='86902a84d2424312915f5da232fd90d86504ad3ced72c688366731cb7347421e'
+        assert o['target_process']=='CollectionsPoster' and o['registration_only'] and o['original_Metal_registry_probe']
+        assert o['registry_probe_process']=='CollectionsPoster' and o['collections_poster_observer'] is True
+        assert o['collections_poster_observer_revision']==1 and o['collections_poster_observer_readonly'] is True
+        assert o['collections_poster_observer_max_line_bytes']==200 and o['collections_poster_observer_apis']==17
+        assert o['collections_poster_observer_host_asan_ubsan_passed'] is True and o['collections_poster_observer_decoder_passed'] is True
+        native=validate_native(o['prior_native_hardware_proof'],resources)
+        assert native['version']==LOG_VERSION and native['kernel_sha256']==LOG_KERNEL_SHA and len(native['native_tests'])==21
+        assert native['native_run_token']=='66a0459acc20c392' and native['native_run_log_sha256']=='ddf4b1b96b4a6949e0cb3179c8d7e701cef5c719afaaf267bb088f70b3551731'
+        assert o['program_cache_scope']['identity']=='e8bc5ec11770891598a0eff837ff303567977da68a81af6d1cf89b271a66a972'
+        assert not any(o.get(k) for k in ('poster_snapshot_gate_observer','quad_route_observer','loaded_snapshot_PNG_export','program_cache_prime','png_filter_encoder','aegir_snapshot_cache_scope'))
+        return 'poster'
     if binding['blob_sha256']=='2234fdec29ad5d8b8cc86728eba858988ecc26329d6cb70e5bfac648633ac79c':
         assert binding['manifest_sha256']=='f5dc6132c3714c2385061af2da231c440fe6908838ce49cd39a6852ca9ebdc2d'
         gles='e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e'
@@ -478,7 +502,7 @@ def validate_wled_gpu_ram(package, binding):
 
 def validate_wled_gpu_record(record, package, binding):
     stage=validate_wled_gpu_ram(package,binding)
-    if binding['blob_sha256'] in ('c6aab7f471247d3e8da7bebf3ac6a1885b9c9625ab9b02ee95413478d6ce2959','10b9da760c42fe3524d3f6ff59b119b9771d0e43d2c0f5193af9cb9f9b7be74e','30a5bf63ddfa56fb9587c4308c6eb92525616c69ac4d062ada88ce6cb1ff00b7','6bfe39ba8aa094fc9235181cd7ba633ea8ac7629a69bd5f8f3ab947b0d62f2e3','49b6bd0547405cf3632104f8dcaf4c9fe3a29a4df4f09b870414c515c44e8c47','d4b7185fb1aff42b7ed09e686be0d1e454974c08bad6a999d6cbcfe420560b0b','2234fdec29ad5d8b8cc86728eba858988ecc26329d6cb70e5bfac648633ac79c','6da9e8801d0adfd883b35969d87a3bddaa7e982e56742940b24ee9ee0aa3a2e0'):
+    if binding['blob_sha256'] in ('c6aab7f471247d3e8da7bebf3ac6a1885b9c9625ab9b02ee95413478d6ce2959','10b9da760c42fe3524d3f6ff59b119b9771d0e43d2c0f5193af9cb9f9b7be74e','30a5bf63ddfa56fb9587c4308c6eb92525616c69ac4d062ada88ce6cb1ff00b7','6bfe39ba8aa094fc9235181cd7ba633ea8ac7629a69bd5f8f3ab947b0d62f2e3','49b6bd0547405cf3632104f8dcaf4c9fe3a29a4df4f09b870414c515c44e8c47','d4b7185fb1aff42b7ed09e686be0d1e454974c08bad6a999d6cbcfe420560b0b','2234fdec29ad5d8b8cc86728eba858988ecc26329d6cb70e5bfac648633ac79c','6da9e8801d0adfd883b35969d87a3bddaa7e982e56742940b24ee9ee0aa3a2e0',REVIEWED_COLLECTIONS_POSTER_R1_BLOB):
         assert record['version']==LOG_VERSION and record['kernel_sha256']==LOG_KERNEL_SHA
     assert 'thread_sample_observation' not in record, 'v731 GPU trials exclude thread sampling'
     if 'swipe_observation' in record:
@@ -497,7 +521,7 @@ def validate_wled_gpu_record(record, package, binding):
     assert record.get('native_grid_control',{}).get('mode')=='fitted'
     if stage=='poster':
         if 'screen_snapshot_binding' in record:
-            assert binding['blob_sha256'] in ('e98ed2cd62595b2b414ef2d04ce1cfa93af34041a99fd6b38691f004314eb83b','0d4076fd78bc5f9ceae6f3386fcefc16b3f7b5bc20bf93680e8cf8d207f29a04','a6e40c574453772f993cb76570f749289281d00e03d45ec57eb2d1bcdcfd7d91','0c1f8ccc8f602a939cbf80e1416abc4de709d63f0b1e29bf627b6a554b88c8cf','84a03a910b5fefb6632bf529203ac5ff2ca56646fb10d92a736e45603339d0cf','82311b6c4ed92cbdc1e3ccd00a7019759998bcbdc35512c190b1f41ce32ec672','cf2dae517c3f4c6b2b77ccb480f00069dcc5d366eecc30a8f499df76642c5d13','006333a4c8ec135e23893a7fc07d770f02fdced6b86ab41ff23aed054f27c54e','83b36fae6c095bea77e0b4ded6b2de4dea4670974c89dec0f4cff96ce39dca15','bd0ccca991d32c7db3e7ee8c393883b971262ec61970e583ed33696d41b34ddf','0ff63e76417f8b821c374fb66f2150e3514e530cdcbbeec5f86e70ef7be332ca','f2ac192e04c4ad62c24a6cc06d8b5709c2efa5c999946bbae47bb60cf076e926','1b44a30dd5a3ca167ed22cb1dad43cf256434a0120265296b95b62b90f832741','358a2121bbc6a2fb0ca41f3cb550d2430b414bab91e3d8af844e7fed817187e6','61cbcf2c67cf63fb6eaf76c4114aeadb2d55d6b8f50a23bbdd3cf4f81798d1fd','c6aab7f471247d3e8da7bebf3ac6a1885b9c9625ab9b02ee95413478d6ce2959','2234fdec29ad5d8b8cc86728eba858988ecc26329d6cb70e5bfac648633ac79c'), 'Poster scanout requires the reviewed new-library RAM'
+            assert binding['blob_sha256'] in ('e98ed2cd62595b2b414ef2d04ce1cfa93af34041a99fd6b38691f004314eb83b','0d4076fd78bc5f9ceae6f3386fcefc16b3f7b5bc20bf93680e8cf8d207f29a04','a6e40c574453772f993cb76570f749289281d00e03d45ec57eb2d1bcdcfd7d91','0c1f8ccc8f602a939cbf80e1416abc4de709d63f0b1e29bf627b6a554b88c8cf','84a03a910b5fefb6632bf529203ac5ff2ca56646fb10d92a736e45603339d0cf','82311b6c4ed92cbdc1e3ccd00a7019759998bcbdc35512c190b1f41ce32ec672','cf2dae517c3f4c6b2b77ccb480f00069dcc5d366eecc30a8f499df76642c5d13','006333a4c8ec135e23893a7fc07d770f02fdced6b86ab41ff23aed054f27c54e','83b36fae6c095bea77e0b4ded6b2de4dea4670974c89dec0f4cff96ce39dca15','bd0ccca991d32c7db3e7ee8c393883b971262ec61970e583ed33696d41b34ddf','0ff63e76417f8b821c374fb66f2150e3514e530cdcbbeec5f86e70ef7be332ca','f2ac192e04c4ad62c24a6cc06d8b5709c2efa5c999946bbae47bb60cf076e926','1b44a30dd5a3ca167ed22cb1dad43cf256434a0120265296b95b62b90f832741','358a2121bbc6a2fb0ca41f3cb550d2430b414bab91e3d8af844e7fed817187e6','61cbcf2c67cf63fb6eaf76c4114aeadb2d55d6b8f50a23bbdd3cf4f81798d1fd','c6aab7f471247d3e8da7bebf3ac6a1885b9c9625ab9b02ee95413478d6ce2959','2234fdec29ad5d8b8cc86728eba858988ecc26329d6cb70e5bfac648633ac79c',REVIEWED_COLLECTIONS_POSTER_R1_BLOB), 'Poster scanout requires the reviewed new-library RAM'
             assert 'poster_startup_serial_only' not in record
             from scanout_snapshot import binding as screen_binding
             assert record['screen_snapshot_binding']==screen_binding(record) and record.get('screen_capture_after_seconds')==150
@@ -513,7 +537,7 @@ def validate_wled_gpu_record(record, package, binding):
     grid=record['native_grid_control']
     spring=';SpringBoard:DYLD_INSERT_LIBRARIES=/dev/sglram/g,GEO_FIX=1'
     spring+=',GEO_GRID=1' if grid.get('revision')!=2 else ''
-    aegir=';AegirPoster:DYLD_INSERT_LIBRARIES=/dev/sglram/e' if stage=='poster' else ''
+    aegir=f";{package['exception_observer']['target_process']}:DYLD_INSERT_LIBRARIES=/dev/sglram/e" if stage=='poster' else ''
     assert env==['sweetenv=backboardd:'+backboard+spring+aegir], 'v731 GPU needs exact probe and geometry environment'
 
 def assemble_image(header,shim,payload):
@@ -642,7 +666,7 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
             stage=validate_wled_gpu_ram(package,library_binding)
             serial_only=stage=='poster' and not screen_evidence
             if stage=='poster' and screen_evidence:
-                assert library_binding['blob_sha256'] in ('e98ed2cd62595b2b414ef2d04ce1cfa93af34041a99fd6b38691f004314eb83b','0d4076fd78bc5f9ceae6f3386fcefc16b3f7b5bc20bf93680e8cf8d207f29a04','a6e40c574453772f993cb76570f749289281d00e03d45ec57eb2d1bcdcfd7d91','0c1f8ccc8f602a939cbf80e1416abc4de709d63f0b1e29bf627b6a554b88c8cf','84a03a910b5fefb6632bf529203ac5ff2ca56646fb10d92a736e45603339d0cf','82311b6c4ed92cbdc1e3ccd00a7019759998bcbdc35512c190b1f41ce32ec672','cf2dae517c3f4c6b2b77ccb480f00069dcc5d366eecc30a8f499df76642c5d13','006333a4c8ec135e23893a7fc07d770f02fdced6b86ab41ff23aed054f27c54e','83b36fae6c095bea77e0b4ded6b2de4dea4670974c89dec0f4cff96ce39dca15','bd0ccca991d32c7db3e7ee8c393883b971262ec61970e583ed33696d41b34ddf','0ff63e76417f8b821c374fb66f2150e3514e530cdcbbeec5f86e70ef7be332ca','f2ac192e04c4ad62c24a6cc06d8b5709c2efa5c999946bbae47bb60cf076e926','1b44a30dd5a3ca167ed22cb1dad43cf256434a0120265296b95b62b90f832741','358a2121bbc6a2fb0ca41f3cb550d2430b414bab91e3d8af844e7fed817187e6','61cbcf2c67cf63fb6eaf76c4114aeadb2d55d6b8f50a23bbdd3cf4f81798d1fd','c6aab7f471247d3e8da7bebf3ac6a1885b9c9625ab9b02ee95413478d6ce2959','2234fdec29ad5d8b8cc86728eba858988ecc26329d6cb70e5bfac648633ac79c')
+                assert library_binding['blob_sha256'] in ('e98ed2cd62595b2b414ef2d04ce1cfa93af34041a99fd6b38691f004314eb83b','0d4076fd78bc5f9ceae6f3386fcefc16b3f7b5bc20bf93680e8cf8d207f29a04','a6e40c574453772f993cb76570f749289281d00e03d45ec57eb2d1bcdcfd7d91','0c1f8ccc8f602a939cbf80e1416abc4de709d63f0b1e29bf627b6a554b88c8cf','84a03a910b5fefb6632bf529203ac5ff2ca56646fb10d92a736e45603339d0cf','82311b6c4ed92cbdc1e3ccd00a7019759998bcbdc35512c190b1f41ce32ec672','cf2dae517c3f4c6b2b77ccb480f00069dcc5d366eecc30a8f499df76642c5d13','006333a4c8ec135e23893a7fc07d770f02fdced6b86ab41ff23aed054f27c54e','83b36fae6c095bea77e0b4ded6b2de4dea4670974c89dec0f4cff96ce39dca15','bd0ccca991d32c7db3e7ee8c393883b971262ec61970e583ed33696d41b34ddf','0ff63e76417f8b821c374fb66f2150e3514e530cdcbbeec5f86e70ef7be332ca','f2ac192e04c4ad62c24a6cc06d8b5709c2efa5c999946bbae47bb60cf076e926','1b44a30dd5a3ca167ed22cb1dad43cf256434a0120265296b95b62b90f832741','358a2121bbc6a2fb0ca41f3cb550d2430b414bab91e3d8af844e7fed817187e6','61cbcf2c67cf63fb6eaf76c4114aeadb2d55d6b8f50a23bbdd3cf4f81798d1fd','c6aab7f471247d3e8da7bebf3ac6a1885b9c9625ab9b02ee95413478d6ce2959','2234fdec29ad5d8b8cc86728eba858988ecc26329d6cb70e5bfac648633ac79c',REVIEWED_COLLECTIONS_POSTER_R1_BLOB)
                 assert capture_after==150, 'Poster scanout requires one frame at 150 seconds'
             if serial_only:
                 assert not screen_evidence
@@ -771,7 +795,7 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
     else:
         common+=['SWEET SCATTER READY END result=0 context=1 identity=1 idle=1 input_bits=36 output_bits=36 native_probe=0']
         if mode=='gpu':
-            if package.get('geocompat_build_binding',{}).get('revision')==4:
+            if package.get('geocompat_build_binding',{}).get('revision')==4 and (not observer_log_binding(package) or observer_log_binding(package).get('geometry_producer_required',True)):
                 common+=['SWEET GLAYOUT END rev=4 visited=[0-9]+ recorded=[0-9]+ grids=[0-9]+ refused=0 truncated=0 write_failures=0 tree_nodes=[0-9]+ owners=[0-9]+']
             common+=['sweetgl: full selftest -> PASS','sweetgl: full surface selftest -> PASS',
                      'sweetgl: caller selftest -> PASS','sweetgl: copy refresh selftest -> PASS',
@@ -800,7 +824,10 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
                         if not m['exception_observer'].get('program_cache_inventory'):
                             common+=['SWEET PROGRAM CACHE PRIME END result=0 compiled=[0-9]+ failed=0 max_entries=8 original_requests=1']
                 else:
-                    common+=['SWEET EXCEPTION observer installed process=AegirPoster limit=16 original_chain=1']
+                    tproc=m['exception_observer']['target_process']
+                    common+=[f'SWEET EXCEPTION observer installed process={tproc} limit=16 original_chain=1']
+                    if m['exception_observer'].get('collections_poster_observer'):
+                        common+=['SWEET CP CONFIG pid=[0-9]+ rev=1 installed=[0-9]+ expected=17 max_per_api=16 ro=1']
                     if not m['exception_observer'].get('registration_only'):
                         common+=['SWEET EXCEPTION begin call=1 class=.*name=',
                                  'SWEET EXCEPTION end call=1 frames=[1-9].*original_chain=1']

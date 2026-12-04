@@ -48,7 +48,7 @@ def load(folder,expected=None):
     names={'sweetgl.dylib','libglapi.0.dylib','georead.dylib'}
     if 'exception_observer' in m:
         observer=m['exception_observer'];names.add('exception_observe.dylib')
-        assert observer['target_process'] in ('AegirPoster','backboardd') and observer['observations_max']==16
+        assert observer['target_process'] in ('AegirPoster','backboardd','CollectionsPoster') and observer['observations_max']==16
         assert observer['native_original_chain_and_bound_test_passed'] and observer['host_asan_ubsan_passed']
         assert m['observer_alias_e_verified']
         assert observer['source']=='gpu/diagnostics/exception_observe.m'
@@ -243,10 +243,10 @@ def load(folder,expected=None):
                 assert observer['AIR_constants_fixture']['fixture']=='constants' and re.fullmatch('[0-9a-f]{64}',observer['AIR_constants_fixture']['library_sha256'])
             if observer.get('original_Metal_registry_probe'):
                 sources.add('gpu/diagnostics/MetalDiscoveryProbe.h')
-                assert observer['registry_probe_process']=='AegirPoster' and observer['registry_functions_not_replaced']
+                assert observer['registry_probe_process']==observer['target_process'] and observer['registry_probe_process'] in ('AegirPoster','CollectionsPoster') and observer['registry_functions_not_replaced']
                 if observer.get('registration_only'):
                     validate_native(observer['prior_native_hardware_proof'],observer['metal_resources'])
-                    assert observer['target_process']=='AegirPoster' and observer['long_native_probes_not_in_constructor']
+                    assert observer['target_process'] in ('AegirPoster','CollectionsPoster') and observer['long_native_probes_not_in_constructor']
                     assert not any(observer.get(k) for k in ('background_full_suite','metal_resource_probe','metal_queue_probe','AIR_compute_probe','AIR_render_probe','AIR_constants_probe','AIR_XR_probe','Metal_IOSurface_probe','Metal_mipmap_probe'))
                     assert observer['native_proof_header_sha256']==sha(native_header(observer['prior_native_hardware_proof']))
                     sources.add('gpu/metal/MetalResources.h')
@@ -361,6 +361,12 @@ def load(folder,expected=None):
                 assert observer.get('multisample_probe') and observer['target_process']=='backboardd' and observer['presentation_probe_phases']==5
                 assert observer['original_CAMetalLayer_drawable_IOSurface_pixels_guard_and_GPU_retirement_required'] and observer['metal_resources'].get('native_drawable_presentation')
                 assert observer['presentation_original_20H392_QuartzCore_UUID']=='9e40b2eb260c3af1ae45a1a551a8c1b9'
+            if observer.get('collections_poster_observer'):
+                sources|={'gpu/diagnostics/CollectionsPosterObserve.h','tools/build/test_collections_poster_observe.m','tools/device/collections_poster_evidence.py'}
+                assert observer['target_process']=='CollectionsPoster' and observer.get('registration_only')
+                assert observer['collections_poster_observer_revision']==1 and observer['collections_poster_observer_readonly'] is True
+                assert observer['collections_poster_observer_max_line_bytes']==200 and observer['collections_poster_observer_apis']==17
+                assert observer['collections_poster_observer_host_asan_ubsan_passed'] is True and observer['collections_poster_observer_decoder_passed'] is True
             assert set(observer['source_files'])==sources
             assert observer['source_files'][observer['source']]==observer['source_sha256']
     if 'metal_resources' in m:

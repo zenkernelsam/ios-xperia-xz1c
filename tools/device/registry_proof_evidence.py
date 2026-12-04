@@ -1,8 +1,8 @@
 """Bind original short registration logs to the exact verified full native stage."""
 from native_proof import validate,digest
-def verify(text,token,proof):
+def verify(text,token,proof,target_process='AegirPoster'):
     validate(proof);scope=text[text.index('SWEET LOOP LIVE proto=1 token='+token):text.index('SWEET LOOP ACK FASTBOOT token='+token)]
-    assert 'SWEET ENV: AegirPoster += DYLD_INSERT_LIBRARIES=/dev/sglram/e' in scope
+    assert f'SWEET ENV: {target_process} += DYLD_INSERT_LIBRARIES=/dev/sglram/e' in scope
     markers=[
         'SWEET METAL REGISTRY proof token='+proof['native_run_token']+' log_sha='+proof['native_run_log_sha256']+' external_hardware_stage=1',
         'SWEET METAL REGISTRY kernel_sha='+proof['kernel_sha256'],
