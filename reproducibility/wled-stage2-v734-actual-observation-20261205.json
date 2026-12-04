@@ -1,0 +1,111 @@
+{
+  "date": "2026-12-05",
+  "device": "BH905ND69G",
+  "product": "SO-02K",
+  "version": 734,
+  "kernel_sha256": "11f89e0fbda7ded1c8c7fe836e6c2e44a0ae1188462bd2e281b6c700432b9e3c",
+  "kernel_bytes": 20707864,
+  "sweetgpu_sha256": "aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157",
+  "frozen_sources_and_objects_preserved": true,
+  "source_commits": {
+    "owner_glue_and_host_tests": "c35c119e20aca322ea637c48a4b9edd9dcdd38d2",
+    "stage2_patch_context_fix": "8af5396",
+    "admission_and_gate_tests": "e9c3f9b76e47af729d0f57ec75e15376ae0bec79"
+  },
+  "host_verification": {
+    "existing_wled_backlight_asan_ubsan_suites": 7,
+    "new_owner_glue_asan_ubsan_suite": "tools/build/test_lilac_backlight_owner.cpp",
+    "validate_current_passed": true,
+    "device_gate_unittests_passed": 289,
+    "device_gate_unittests_skipped": 2,
+    "offline_mac_source_audit_files": 98
+  },
+  "preflight_fastboot_health": {
+    "result": "PASS",
+    "continuous_health_seconds": 31.094,
+    "download_commands": 0,
+    "boot_commands": 0,
+    "reset_commands": 0
+  },
+  "trial": {
+    "bundle": "build/wled-stage2-v734-r2-20261205/gpu-r1",
+    "mode": "gpu",
+    "ram_package": "build/wallpaper-shim-r1-20261205/ram",
+    "ram_blob_sha256": "44fff63278d3229bf66708de882e53b5cc870f77ede891c1d4798e69b7f5e8ea",
+    "token": "4e1705ef1aaa90a8",
+    "image_sha256": "7dc8ae3c13f40ee327b0e2fe923a7b9114d711030745840d0fa31b9816e39b30",
+    "cmdline_bytes": 606,
+    "supervisor_pid": 18380,
+    "launch_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v734-wled-stage2-gpu-r1-launch-20261205",
+    "run_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v734-wled-stage2-gpu-r1-live-20261205",
+    "controller_result": "STOP",
+    "controller_reason": "OBSERVATION_INCOMPLETE",
+    "raw_sha256": "062c7c22c87b5bcfd36d4ede97e23accc31928cc88c34d393ec91b5fad846a27",
+    "raw_bytes": 8330859,
+    "checkpoint_bytes": 8327488,
+    "console_status": {
+      "events": 13136,
+      "tx": 8327243,
+      "rx": 42,
+      "log": 8327243,
+      "dropped": 0
+    },
+    "return_complete": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "marker_positions": [3, 9, 60, 62],
+      "final_reset_marker_seen": true
+    },
+    "return_seconds_with_health": 38.078,
+    "post_return_fastboot_healthy": true,
+    "supervisor_exited": true,
+    "scanout_150s": {
+      "blocks": 21181,
+      "png_sha256": "990abe2bd7e72b28cf2f7f55e810f4e5716aa1c72553e8649e184fdb4223d679",
+      "raw_sha256": "1c09ba5285b5b5413824a14f58e49183d4a0264449d52fb258ba760ef8f10b4f",
+      "verified": true,
+      "elapsed_seconds": 88.031
+    }
+  },
+  "backlight_stage2_observation": {
+    "lanes_verified_at_boot": {
+      "0x3d8": {"apid": 76, "owner_EE": 0, "poison": 0},
+      "0x3d9": {"apid": 68, "owner_EE": 0, "poison": 0}
+    },
+    "initial_duty": 1989,
+    "verified_ceiling": 2048,
+    "min_duty": 16,
+    "negative_rejections_passed": {
+      "zero": 2,
+      "fade": 3,
+      "level": 4,
+      "over_ceiling": 0
+    },
+    "selftest_dim": {
+      "target": 1024,
+      "apply_result": 1,
+      "apply_result_name": "LILAC_BACKLIGHT_NOT_READY",
+      "duty0": 1989,
+      "duty1": 1989,
+      "fault": 0,
+      "enabled": 1,
+      "sinks": 3,
+      "modulators": 3,
+      "poison": 0
+    },
+    "post_selftest_wled_lanes": {
+      "0x3d8_wr_mapped": 0,
+      "0x3d8_poison": 0,
+      "0x3d9_wr_mapped": 0,
+      "0x3d9_poison": 0
+    },
+    "fail_closed_write_path_locked": true,
+    "apple_arm_backlight_registered": false,
+    "springboard_backlight_control_matched": false,
+    "root_cause": "lilac_wled_transact_duty() returned LILAC_DUTY_TRANSACTION_REFUSED (mapped to LILAC_BACKLIGHT_NOT_READY=1) before issuing any SPMI write (0x3d9 wr=0, poison=0) because lilac_wled_sync_idle() requires read(0x3d9, 0x47) == 0, whereas ABL/boot leaves WLED_SYNC_BIT (0x3d9:0x47) non-zero after latching initial duty 1989.",
+    "next_step": "Log exact boot value of 0x3d9:0x47 (WLED_SYNC_BIT) and check stock Linux qpnp_wled_sync_reg_toggle() (which clears SYNC_MASK before/after toggling 0x0f->1000us->0x00) in v735."
+  },
+  "optical_panel_verified": false,
+  "failed_package_not_resent": true,
+  "device_operations": 1
+}
