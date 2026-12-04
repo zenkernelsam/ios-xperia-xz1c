@@ -254,6 +254,10 @@ def main():
             geo=ram['geocompat_build_binding'];sources={**geo['source_files'],**geo.get('host_ancestry_decoder_sources',{})}
             helper=Path(relative).parent.as_posix()+'/georead.dylib'
             remote="import hashlib;from pathlib import Path;r=Path('Desktop/ios-xperia-xz1c');s="+repr(sources)+";assert all(hashlib.sha256((r/p).read_bytes()).hexdigest()==h for p,h in s.items());assert hashlib.sha256((r/"+repr(helper)+").read_bytes()).hexdigest()=="+repr(geo['library_sha256'])+";"+remote
+        if ram.get('wallpaper_shim_binding'):
+            wshim=ram['wallpaper_shim_binding'];sources=wshim['source_files']
+            shim_path=Path(relative).parent.as_posix()+'/wallpaper_shim.dylib'
+            remote="import hashlib;from pathlib import Path;r=Path('Desktop/ios-xperia-xz1c');s="+repr(sources)+";assert all(hashlib.sha256((r/p).read_bytes()).hexdigest()==h for p,h in s.items());assert hashlib.sha256((r/"+repr(shim_path)+").read_bytes()).hexdigest()=="+repr(wshim['library_sha256'])+";"+remote
         check=subprocess.run([*mac_ssh_command(),'python3','-'],input=remote,capture_output=True,text=True,timeout=25)
         assert check.returncode==0,check.stdout+check.stderr
         returned=json.loads(check.stdout)

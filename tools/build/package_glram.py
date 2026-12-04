@@ -3,7 +3,7 @@ import argparse,hashlib,json,os,shutil,struct,subprocess,time,zlib
 from pathlib import Path
 root=Path(__file__).resolve().parents[2]
 p=argparse.ArgumentParser();p.add_argument('--output');p.add_argument('--frontend')
-p.add_argument('--presigned',action='store_true');p.add_argument('--observer');p.add_argument('--metal-resources');p.add_argument('--geocompat-package');a=p.parse_args()
+p.add_argument('--presigned',action='store_true');p.add_argument('--observer');p.add_argument('--metal-resources');p.add_argument('--geocompat-package');p.add_argument('--wallpaper-shim');a=p.parse_args()
 out=Path(a.output).absolute() if a.output else root/'build'/('glram-'+time.strftime('%Y%m%d-%H%M%S'))
 assert out.is_relative_to(root/'build') and not out.exists();out.mkdir(parents=True)
 frontend=Path(a.frontend).absolute() if a.frontend else root/'build/sweetgl'
@@ -13,6 +13,7 @@ inputs={'sweetgl.dylib':frontend/'sweetgl.dylib','libglapi.0.dylib':frontend/'li
 observer_manifest=None
 resource_manifest=None
 geocompat_manifest=None
+wallpaper_shim_manifest=None
 if a.geocompat_package:
     assert a.presigned,'New geocompat keeps exact tested GPU/frontend signed bytes'
     geocompat=Path(a.geocompat_package).resolve();assert geocompat.is_relative_to(root/'build')
@@ -44,6 +45,18 @@ if a.metal_resources:
     assert resource_manifest['gles_library_sha256']==hashlib.sha256(inputs['sweetgl.dylib'].read_bytes()).hexdigest()
     inputs['MetalResources.dylib']=resources/'MetalResources.dylib'
     assert hashlib.sha256(inputs['MetalResources.dylib'].read_bytes()).hexdigest()==resource_manifest['library_sha256']
+if a.wallpaper_shim:
+    assert a.presigned,'Wallpaper shim preserves the tested frontend bytes'
+    wshim=Path(a.wallpaper_shim).resolve();assert wshim.is_relative_to(root/'build')
+    wallpaper_shim_manifest=json.loads((wshim/'manifest.json').read_bytes())
+    assert wallpaper_shim_manifest['revision']==1 and wallpaper_shim_manifest['target_process']=='CollectionsPoster'
+    assert wallpaper_shim_manifest['selector']=='+[WKWallpaperBundle shouldLoadWallpaperBundleAtURL:]'
+    assert wallpaper_shim_manifest['target_logical_screen_class']=='375w-812h@3x~iphone'
+    assert wallpaper_shim_manifest['preserves_display_geometry'] is True and wallpaper_shim_manifest['zero_log'] is True
+    assert wallpaper_shim_manifest['host_asan_ubsan_passed'] is True
+    assert hashlib.sha256((wshim/'wallpaper_shim.dylib').read_bytes()).hexdigest()==wallpaper_shim_manifest['library_sha256']
+    assert all(hashlib.sha256((root/p).read_bytes()).hexdigest()==h for p,h in wallpaper_shim_manifest['source_files'].items())
+    inputs['wallpaper_shim.dylib']=wshim/'wallpaper_shim.dylib'
 def run(args):subprocess.run(list(map(str,args)),check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 for name,path in inputs.items():
@@ -61,6 +74,7 @@ try:
     for name in inputs:shutil.copy2(out/name,mount/name)
     os.link(mount/'sweetgl.dylib',mount/'m');os.link(mount/'georead.dylib',mount/'g')
     if observer_manifest:os.link(mount/'exception_observe.dylib',mount/'e')
+    if wallpaper_shim_manifest:os.link(mount/'wallpaper_shim.dylib',mount/'w')
     run(['sync'])
 finally:run(['hdiutil','detach',mount])
 raw=image.read_bytes()[:32<<20];assert len(raw)==32<<20 and raw[1024:1026]==b'H+'
@@ -72,6 +86,7 @@ try:
     assert (mount/'m').stat().st_ino==(mount/'sweetgl.dylib').stat().st_ino
     assert (mount/'g').stat().st_ino==(mount/'georead.dylib').stat().st_ino
     if observer_manifest:assert (mount/'e').stat().st_ino==(mount/'exception_observe.dylib').stat().st_ino
+    if wallpaper_shim_manifest:assert (mount/'w').stat().st_ino==(mount/'wallpaper_shim.dylib').stat().st_ino
 finally:run(['hdiutil','detach',mount])
 def fnv(data):
     n=14695981039346656037
@@ -90,11 +105,18 @@ binding=frontend/'build-binding.json'
 if binding.is_file():
     manifest['frontend_build_binding']=json.loads(binding.read_bytes())
 elif a.presigned:
-    manifest['frontend_build_binding']=json.loads((frontend/'manifest.json').read_bytes())['frontend_build_binding']
+    fm=json.loads((frontend/'manifest.json').read_bytes())
+    manifest['frontend_build_binding']=fm['frontend_build_binding']
+    if not geocompat_manifest and 'geocompat_build_binding' in fm:
+        assert sha(out/'georead.dylib')==fm['geocompat_build_binding']['library_sha256']
+        geocompat_manifest=fm['geocompat_build_binding']
 if observer_manifest:
     manifest['exception_observer']=observer_manifest
     manifest['observer_alias_e_verified']=True
 if geocompat_manifest:manifest['geocompat_build_binding']=geocompat_manifest
 if resource_manifest:manifest['metal_resources']=resource_manifest
+if wallpaper_shim_manifest:
+    manifest['wallpaper_shim_binding']=wallpaper_shim_manifest
+    manifest['wallpaper_shim_alias_w_verified']=True
 (out/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n',encoding='utf-8')
 print(json.dumps({'output':str(out),**manifest},indent=2))

@@ -425,6 +425,17 @@ def load(folder,expected=None):
             assert resources['native_presentation_required_tests']==21
         assert m['files']['exception_observe.dylib']['sha256']==observer['library_sha256']
         if resources.get('requires_source_scoped_cache'):assert observer.get('program_cache_scope'),'Source-scoped resource package lacks its matching root'
+    if 'wallpaper_shim_binding' in m:
+        wshim=m['wallpaper_shim_binding'];names.add('wallpaper_shim.dylib')
+        assert m.get('wallpaper_shim_alias_w_verified') is True
+        assert wshim['revision']==1 and wshim['target_process']=='CollectionsPoster'
+        assert wshim['selector']=='+[WKWallpaperBundle shouldLoadWallpaperBundleAtURL:]'
+        assert wshim['target_logical_screen_class']=='375w-812h@3x~iphone'
+        assert wshim['preserves_display_geometry'] is True and wshim['zero_log'] is True
+        assert wshim['host_asan_ubsan_passed'] is True
+        assert set(wshim['source_files'])=={'gpu/compat/WallpaperScreenClassShim.m','tools/build/test_wallpaper_screenclass_shim.m','tools/build/build_wallpaper_shim.py'}
+        assert re.fullmatch('[0-9a-f]{64}',wshim['library_sha256']) and all(re.fullmatch('[0-9a-f]{64}',x) for x in wshim['source_files'].values())
+        assert m['files']['wallpaper_shim.dylib']['sha256']==wshim['library_sha256']
     assert set(m['files'])==names
     for name,info in m['files'].items():
         offset=info['raw_offset'];size=info['bytes']
