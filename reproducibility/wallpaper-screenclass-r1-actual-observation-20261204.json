@@ -1,0 +1,234 @@
+{
+  "date": "2026-12-04",
+  "device": "BH905ND69G",
+  "product": "SO-02K",
+  "kernel": {
+    "version": 732,
+    "sha256": "f1d485a4f0306bcef003783ea9b2338188a6c8b65a4300fb207acbb15e9b387b"
+  },
+  "source_commits": {
+    "shim_implementation": "f44f92c76ff35d648cc294028be0f2500cbe1a28",
+    "errno_isolation_fix": "6734ed7e3b7a6bc8c1e7e99f87c11c72c48c6b92",
+    "ram_admission_and_gates": "e3e7519e32899026c6564d837fd8c4d1199b0a69",
+    "ram_library_rev3_loader": "9dcb6f3745a72d2496fec4ecc676f3543a76a404"
+  },
+  "offline_symbol_verification": {
+    "source_image": "assets/root-build/ipsw-x/ios16-root-lilac.img",
+    "wallpaperkit_text_base": "0x1b23ba000",
+    "WKLogicalScreenClassString_va": "0x1b23cbc60",
+    "WKLogicalScreenClassString_callers_in_WallpaperKit": [
+      "0x1b23bf09c (+[WKWallpaperBundle shouldLoadWallpaperBundleAtURL:])",
+      "0x1b23d7f64 (-[WKDefaultWallpaperManager _loadDefaultWallpaperInformation])",
+      "0x1b23d8e8c (-[WKDefaultWallpaperManager deviceLogicalScreenClass])"
+    ],
+    "intra_image_direct_BL_prevents_dyld_interpose": true,
+    "collection_filter_call_chain": "+[WKWallpaperRepresentingCollection _loadWallpaperRepresentingContentFromURL:collectionMetadata:isLegacyContent:] (0x1b23d47cc) -> na_filter: block (0x1b23d4cc8) -> B _objc_msgSend$shouldLoadWallpaperBundleAtURL: (0x1b23d4cd4) -> +[WKWallpaperBundle shouldLoadWallpaperBundleAtURL:] (0x1b23beca0)",
+    "selected_hook_selector": "+[WKWallpaperBundle shouldLoadWallpaperBundleAtURL:]",
+    "target_logical_screen_class": "375w-812h@3x~iphone",
+    "display_geometry_preserved": "720x1280 / 360x640pt / @2x (georead.dylib untouched)"
+  },
+  "ram_package": {
+    "directory": "build/wallpaper-screenclass-r1-20261204/ram",
+    "gles_library_sha256": "e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e",
+    "metal_library_sha256": "19a08083833851d5a13016473ec3c3db98629d6ce6fc928b70947af114abee49",
+    "metal_source_map_sha256": "41bdf3e49258c8cf6d57a69beb99d15dec0e1404aec2509725c386941e0f25ee",
+    "geocompat_library_sha256": "ee7a3207f26af5e9106cbd98c74392153b11a2d345386964db131110a2a6153c",
+    "observer_library_sha256": "488768717dc1ad461e46700ac1a5eacf9ed026138be5b104e4295a6b04adac62",
+    "observer_library_bytes": 109232,
+    "observer_arch": "arm64",
+    "blob_sha256": "365c5096496d4d1a0b6fba1953b0cdb7bd108c6be2afba04dd5ebd6d67a25a7c",
+    "blob_bytes": 4258332,
+    "manifest_sha256": "0881c7e167cd6eed5f1e612bc78acb5b2fea021aa75e62567690974c256c5f68",
+    "raw_sha256": "b07ca4212245195a3659ced1616542533dc6e6bd82aed677143105d138ff89ef",
+    "program_cache_scope_identity": "e8bc5ec11770891598a0eff837ff303567977da68a81af6d1cf89b271a66a972",
+    "prior_native_token": "66a0459acc20c392",
+    "prior_native_raw_sha256": "ddf4b1b96b4a6949e0cb3179c8d7e701cef5c719afaaf267bb088f70b3551731"
+  },
+  "cpu_admission": {
+    "bundle": "build/wallpaper-screenclass-r1-20261204/cpu-r1a",
+    "bundle_image_sha256": "da39d499b0a8dc876c3eaf31a0919f069071a2f1909dfa534088bdbcce331a3d",
+    "token": "4a30e8c97df8a169",
+    "request_sha256": "56ee569ce671607c9e014616a27a64706838dafa91120cbcb0dfcbb8e05aa593",
+    "launch_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-wallpaper-screenclass-r1-cpu-r1-launch-20261204",
+    "run_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v732-wallpaper-screenclass-r1-cpu-r1-live-20261204",
+    "supervisor_pid": 69000,
+    "decision": "PASS",
+    "reason": "GOALS_STABLE",
+    "result": "PASS",
+    "raw_sha256": "8edbf01e5743d7499f1d847f9a6b4307a0ec5bbf92b2f823dd988f08446e3da6",
+    "raw_bytes": 345440,
+    "checkpoint_bytes": 342367,
+    "console_status": {
+      "events": 4413,
+      "tx": 342293,
+      "rx": 36,
+      "log": 342293,
+      "dropped": 0
+    },
+    "return_complete": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "current_token": "4a30e8c97df8a169",
+      "checkpoint_bytes": 342367,
+      "log_bytes": 345440,
+      "log_sha256": "8edbf01e5743d7499f1d847f9a6b4307a0ec5bbf92b2f823dd988f08446e3da6",
+      "require_final_drain": true,
+      "marker_positions": [4, 10, 60, 62],
+      "final_reset_marker_seen": true
+    },
+    "reset_ack": true,
+    "fastboot_returned": true,
+    "reset_to_fastboot_seconds": 37.219,
+    "supervisor_phase": "finished",
+    "supervisor_exit_code": 0
+  },
+  "gpu_wallpaper_fix_verification": {
+    "bundle": "build/wallpaper-screenclass-r1-20261204/gpu-r1",
+    "bundle_image_sha256": "4ed91fd80d27d378befc099f3ea1b78be2f5a6d691b0c9f003e30d5d2dd6c89e",
+    "token": "f277e69b9d6fc527",
+    "request_sha256": "1b26fdc57e47c6f45ed97c8e81a25b878ddcbe57970ea1436ebbe25d59d0accd",
+    "launch_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-wallpaper-screenclass-r1-gpu-r1-launch-20261204",
+    "run_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v732-wallpaper-screenclass-r1-gpu-r1-live-20261204",
+    "supervisor_pid": 30204,
+    "controller_decision": "STOP",
+    "controller_reason": "OBSERVATION_INCOMPLETE",
+    "controller_result": "STOP",
+    "controller_note": "Controller returned STOP/OBSERVATION_INCOMPLETE solely because this CollectionsPoster run does not trigger AegirPoster; serial capture, 150s scanout, independent collections_poster_evidence decoding, and four-stage graceful fastboot return all passed with dropped=0.",
+    "independent_decoder_verified": true,
+    "raw_sha256": "c0797fcf23f381f11d77bc8f67c095d3f546a8b39f982b44d9ffeb0850be1f99",
+    "raw_bytes": 8106080,
+    "checkpoint_bytes": 8102190,
+    "console_status": {
+      "events": 12546,
+      "tx": 8101956,
+      "rx": 48,
+      "log": 8101956,
+      "dropped": 0
+    },
+    "return_complete": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "current_token": "f277e69b9d6fc527",
+      "checkpoint_bytes": 8102190,
+      "log_bytes": 8106080,
+      "log_sha256": "c0797fcf23f381f11d77bc8f67c095d3f546a8b39f982b44d9ffeb0850be1f99",
+      "require_final_drain": true,
+      "marker_positions": [3, 9, 67, 69],
+      "final_reset_marker_seen": true
+    },
+    "reset_ack": true,
+    "fastboot_returned": true,
+    "reset_to_fastboot_seconds": 38.407,
+    "post_return_fastboot_healthy": true,
+    "supervisor_phase": "finished",
+    "supervisor_exit_code": 1,
+    "old_bundle_not_resent": true,
+    "scanout_150s": {
+      "id": 1,
+      "width": 720,
+      "height": 1280,
+      "stride": 2160,
+      "format": "BGR888",
+      "codec": "PRLE1",
+      "blocks": 21184,
+      "encoded_bytes": 2711487,
+      "raw_fnv": "8b0c3a1f333f27c3",
+      "enc_crc": "262301a0",
+      "raw_sha256": "752cd1d05ad30a7ee629df2995a6de3ec0bfcd44ae30fed5372b5ca457e2704e",
+      "png_sha256": "9a344ddc0bbf21a766f41b409253f5b804dbebc51b4b8e93bded25e38e185801",
+      "verified": true,
+      "pixel_values_preserved": true,
+      "optical_panel_verified": false,
+      "total_pixels": 921600,
+      "pure_black_pixels": 0,
+      "pure_black_percent": 0.0,
+      "nonblack_pixels": 921600,
+      "nonblack_percent": 100.0,
+      "colorful_sat16_pixels": 918711,
+      "colorful_sat16_percent": 99.69,
+      "mean_rgb": [20.3, 112.7, 186.8],
+      "comparison_vs_r2_before_fix": {
+        "before_pure_black_pixels": 512376,
+        "before_pure_black_percent": 55.6,
+        "after_pure_black_pixels": 0,
+        "after_pure_black_percent": 0.0,
+        "pure_black_delta_percent": -55.6
+      }
+    },
+    "decoded_collections_poster_observation": {
+      "target_process": "CollectionsPoster",
+      "exec_count": 2,
+      "observer_installed_count": 2,
+      "configs": [
+        {
+          "pid": 233,
+          "revision": 3,
+          "installed": 16,
+          "expected": 19,
+          "interpose": 2,
+          "max_per_api": 16,
+          "read_only": false,
+          "shim": true
+        },
+        {
+          "pid": 259,
+          "revision": 3,
+          "installed": 16,
+          "expected": 19,
+          "interpose": 2,
+          "max_per_api": 16,
+          "read_only": false,
+          "shim": true
+        }
+      ],
+      "classes": {
+        "SweetMTLDevice": true,
+        "SweetMTLCommandBuffer": true,
+        "CAPackage": true,
+        "CIContext": true,
+        "UIImage": true,
+        "PRRenderer": true,
+        "PUIImageEncoder": false,
+        "WKLayeredAnimationWallpaper": true,
+        "WKWallpaperBundle": true
+      },
+      "counts_by_kind": {
+        "WK_LOAD": 32,
+        "PRVIEW": 57,
+        "CAPKG": 9
+      },
+      "capkg_hits": [
+        {"pid": 259, "nil": 0, "rnil": 0, "sub": 1, "err": 0, "path_tail": "~iphone.wallpaper/7400.WWDC_2022_Floating-375w-812h@3x~iphone.ca"},
+        {"pid": 259, "nil": 0, "rnil": 0, "sub": 1, "err": 0, "path_tail": "phone.wallpaper/7400.WWDC_2022_Foreground-375w-812h@3x~iphone.ca"},
+        {"pid": 259, "nil": 0, "rnil": 0, "sub": 1, "err": 0, "path_tail": "phone.wallpaper/7400.WWDC_2022_Background-375w-812h@3x~iphone.ca"},
+        {"pid": 233, "nil": 0, "rnil": 0, "sub": 1, "err": 0, "path_tail": "~iphone.wallpaper/7400.WWDC_2022_Floating-375w-812h@3x~iphone.ca"},
+        {"pid": 233, "nil": 0, "rnil": 0, "sub": 1, "err": 0, "path_tail": "phone.wallpaper/7400.WWDC_2022_Foreground-375w-812h@3x~iphone.ca"},
+        {"pid": 233, "nil": 0, "rnil": 0, "sub": 1, "err": 0, "path_tail": "phone.wallpaper/7400.WWDC_2022_Background-375w-812h@3x~iphone.ca"},
+        {"pid": 233, "nil": 0, "rnil": 0, "sub": 1, "err": 1, "path_tail": "~iphone.wallpaper/7420.Clownfish_Floating-375w-812h@3x~iphone.ca"},
+        {"pid": 233, "nil": 0, "rnil": 0, "sub": 1, "err": 1, "path_tail": "phone.wallpaper/7420.Clownfish_Foreground-375w-812h@3x~iphone.ca"},
+        {"pid": 233, "nil": 0, "rnil": 0, "sub": 1, "err": 1, "path_tail": "phone.wallpaper/7420.Clownfish_Background-375w-812h@3x~iphone.ca"}
+      ],
+      "uiimg_fallback_count": 0,
+      "surf_lines_sample": [
+        "SWEET SURF: CollectionsPoster create id 19 1326x1326 fmt 0x4c303038 bpe 1 bpr 1536 planes 1 size 2359296 keys 11 -> 0x0",
+        "SWEET SURF: CollectionsPoster create id 21 1326x1326 fmt 0x4c303038 bpe 1 bpr 1536 planes 1 size 2359296 keys 11 -> 0x0",
+        "SWEET SURF: CollectionsPoster create id 23 1326x1326 fmt 0x4c303038 bpe 1 bpr 1536 planes 1 size 2359296 keys 11 -> 0x0",
+        "SWEET SURF: CollectionsPoster create id 25 1271x1823 fmt 0x4c303038 bpe 1 bpr 1536 planes 1 size 3145728 keys 11 -> 0x0",
+        "SWEET SURF: CollectionsPoster create id 27 1271x1823 fmt 0x4c303038 bpe 1 bpr 1536 planes 1 size 3145728 keys 11 -> 0x0",
+        "SWEET SURF: CollectionsPoster create id 29 1271x1823 fmt 0x4c303038 bpe 1 bpr 1536 planes 1 size 3145728 keys 11 -> 0x0"
+      ],
+      "exception_lines": [],
+      "max_cp_line_bytes": 148,
+      "read_only": false
+    },
+    "fix_verdict": {
+      "black_wallpaper_resolved": true,
+      "capackage_7400_loaded": true,
+      "fallback_1x1_black_eliminated": true,
+      "pure_black_pixels_before_percent": 55.6,
+      "pure_black_pixels_after_percent": 0.0,
+      "colorful_pixels_after_percent": 99.69,
+      "frozen_kernel_and_gl5_and_georead_untouched": true
+    }
+  }
+}
