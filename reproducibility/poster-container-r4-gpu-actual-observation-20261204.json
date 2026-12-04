@@ -1,0 +1,273 @@
+{
+  "date": "2026-12-04",
+  "device": "BH905ND69G",
+  "kernel": {
+    "version": 732,
+    "sha256": "f1d485a4f0306bcef003783ea9b2338188a6c8b65a4300fb207acbb15e9b387b"
+  },
+  "source_commits": {
+    "r4_implementation": "c0cf122b6824be33fa695bfd82030392a03e15b5",
+    "r4_admission_and_gates": "e9df27b1bd2ddd2450f8fe85bf90d6b6c7229760",
+    "r4_cpu_admission_baseline": "54c05d18885cf7b48f95a529f6e4a5b2997adbc6"
+  },
+  "ram_package": {
+    "directory": "build/poster-container-r4-20261203/ram",
+    "gles_library_sha256": "e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e",
+    "metal_library_sha256": "19a08083833851d5a13016473ec3c3db98629d6ce6fc928b70947af114abee49",
+    "metal_source_map_sha256": "41bdf3e49258c8cf6d57a69beb99d15dec0e1404aec2509725c386941e0f25ee",
+    "geocompat_library_sha256": "ee7a3207f26af5e9106cbd98c74392153b11a2d345386964db131110a2a6153c",
+    "observer_library_sha256": "92eee3a3ba027b266f2ae94fa8b365ffcd4006c95111583c508f5022902eb28d",
+    "observer_library_bytes": 275168,
+    "observer_arch": "arm64",
+    "observer_codesign_identifier": "exception_observe-555549447f904fe83c503924a76155c8fe138797",
+    "blob_sha256": "997d1c1de9162c3b4c9a61d7b45858fee3e2c35e54776f53aaaec8f1ea536256",
+    "blob_bytes": 4335306,
+    "manifest_sha256": "8baf78729b613ea4418a97448e6e2ad368a0ff71a563030fae3fc189c72e10a6",
+    "raw_sha256": "fe60a1a37986b9522024e0cbd49002a707d9e44f3cd4a9f09e1d2208d8475198",
+    "program_cache_scope_identity": "e8bc5ec11770891598a0eff837ff303567977da68a81af6d1cf89b271a66a972",
+    "poster_container_snapshot_revision": 4
+  },
+  "pre_run_fastboot_health": {
+    "directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-fastboot-health-20261204-r4gpu",
+    "continuous_healthy_seconds": 30.875,
+    "download_commands": 0,
+    "boot_commands": 0,
+    "reset_commands": 0,
+    "result": "PASS"
+  },
+  "offline_audit": {
+    "directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v732-poster-container-r4-gpu-offline-audit-20261204-b",
+    "cpu_evidence": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v732-poster-container-r4-cpu-r3-live-20261203",
+    "mac_sources_verified": 86,
+    "result": "PASS"
+  },
+  "gpu_container_observation": {
+    "bundle": "build/poster-container-r4-20261203/gpu-r1",
+    "bundle_image_sha256": "c5208dc4ce1459ceb173aa1010920e00bc67bad7eb98abd627076fd98b115964",
+    "token": "842ee7dbfd2cf394",
+    "request_sha256": "4a9995e8c9de59a6145b0ef6b733e63792dc858d557dbcf87827ea4f306d7f2a",
+    "launch_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-poster-container-r4-gpu-r1-launch-20261204",
+    "run_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v732-poster-container-r4-gpu-live-20261204",
+    "supervisor_pid": 70464,
+    "serial_port": "COM17",
+    "decision": "PASS",
+    "reason": "GOALS_STABLE",
+    "result": "PASS",
+    "actual_stage_verified": true,
+    "raw_sha256": "790a6d167bacfb40f21b61160c0f5fa2e6c26572cab1685a3654b6da67fafc4d",
+    "raw_bytes": 5640408,
+    "checkpoint_bytes": 5636825,
+    "console_status": {
+      "events": 22135,
+      "tx": 5636748,
+      "rx": 42,
+      "log": 5636748,
+      "dropped": 0,
+      "one_current_LIVE_query": true
+    },
+    "return_complete": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "require_final_drain": true,
+      "marker_positions": [3, 9, 62, 64],
+      "final_reset_marker_seen": true
+    },
+    "reset_ack": true,
+    "fastboot_returned": true,
+    "reset_to_fastboot_seconds": 37.297,
+    "return_log_complete": true,
+    "supervisor_phase": "finished",
+    "supervisor_exit_code": 0,
+    "supervisor_exited": true,
+    "pcon_summary": {
+      "revision": 4,
+      "result": 0,
+      "roots": 5,
+      "opened": 5,
+      "examined": 747,
+      "files": 747,
+      "bytes": 457815,
+      "skipped": 0,
+      "errors": 0,
+      "inner_roots": 14,
+      "inner_entries": 988,
+      "inner_files": 64,
+      "inner_bytes": 39990,
+      "inner_skipped": 345,
+      "inner_errors": 0,
+      "inner_truncated": true
+    },
+    "root_counts": {
+      "/private/var/mobile/Containers/Data/Application": 156,
+      "/private/var/mobile/Containers/Shared/AppGroup": 44,
+      "/private/var/containers/Data/System": 14,
+      "/private/var/containers/Shared/SystemGroup": 17,
+      "/private/var/mobile/Containers/Data/PluginKitPlugin": 516
+    },
+    "catalog_enumeration_complete": true,
+    "exact_PosterBoard_identity_unique": true,
+    "readonly_complete_stream_checked": true,
+    "selected_wallpaper_not_inferred": true,
+    "native_PNG6_then_metadata_then_suite_boundary_order_checked": true,
+    "targeted_inner_roots": [
+      {
+        "index": 0,
+        "identifier": "PRBPosterExtensionDataStore",
+        "path": "/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore",
+        "result": 0,
+        "directories": 528,
+        "files_enumerated": 383,
+        "files_captured": 64
+      },
+      {
+        "index": 1,
+        "identifier": "com.apple.PaperBoard",
+        "path": "/private/var/mobile/Containers/Data/Application/D0463134-8BBC-4E88-87E1-DB77A654A9EF",
+        "result": 0,
+        "directories": 6,
+        "files_enumerated": 0
+      },
+      {
+        "index": 2,
+        "identifier": "com.apple.springboard",
+        "path": "/private/var/containers/Data/System/6D0EAF51-1637-442B-8587-038424F2F91B",
+        "result": 0,
+        "directories": 5,
+        "files_enumerated": 0
+      },
+      {
+        "index": 3,
+        "identifier": "com.apple.PaperBoard.LegacyPoster",
+        "path": "/private/var/mobile/Containers/Data/PluginKitPlugin/05F0205B-225E-4D10-8385-174FCBF23B34",
+        "result": 0,
+        "directories": 6,
+        "files_enumerated": 0
+      },
+      {
+        "index": 4,
+        "identifier": "com.apple.WatchFacesWallpaperSupport.ExtragalacticPoster",
+        "path": "/private/var/mobile/Containers/Data/PluginKitPlugin/5DDD490B-DC14-4D46-8746-7BB10509EBBE",
+        "result": 0,
+        "directories": 6,
+        "files_enumerated": 0
+      },
+      {
+        "index": 5,
+        "identifier": "com.apple.UnityPoster.UnityPosterExtension",
+        "path": "/private/var/mobile/Containers/Data/PluginKitPlugin/640CAA1D-0201-4385-A235-F6D96DD6FB8F",
+        "result": 0,
+        "directories": 6,
+        "files_enumerated": 0
+      },
+      {
+        "index": 6,
+        "identifier": "com.apple.PhotosUIPrivate.PhotosPosterProvider",
+        "path": "/private/var/mobile/Containers/Data/PluginKitPlugin/929D401F-CB32-41D9-BCC7-D50F5DC39858",
+        "result": 0,
+        "directories": 6,
+        "files_enumerated": 0
+      },
+      {
+        "index": 7,
+        "identifier": "com.apple.WallpaperKit.CollectionsPoster",
+        "path": "/private/var/mobile/Containers/Data/PluginKitPlugin/9E604B21-8841-41D8-903A-F8EB9DB5E7B5",
+        "result": 0,
+        "directories": 6,
+        "files_enumerated": 0
+      },
+      {
+        "index": 8,
+        "identifier": "com.apple.PeopleViewService.LockScreenPeopleWidget-iOS",
+        "path": "/private/var/mobile/Containers/Data/PluginKitPlugin/A6211CBF-E162-4C0E-BD15-D2B1F861E9A3",
+        "result": 0,
+        "directories": 6,
+        "files_enumerated": 0
+      },
+      {
+        "index": 9,
+        "identifier": "com.apple.NanoUniverse.AegirProxyApp.AegirPoster",
+        "path": "/private/var/mobile/Containers/Data/PluginKitPlugin/A9A973DE-FFDD-4F06-9DD5-E9E852CE2BB3",
+        "result": 0,
+        "directories": 6,
+        "files_enumerated": 0
+      },
+      {
+        "index": 10,
+        "identifier": "com.apple.EmojiPoster.EmojiPosterExtension",
+        "path": "/private/var/mobile/Containers/Data/PluginKitPlugin/AD6F628F-EED2-4CDB-9FAC-7E75170C4994",
+        "result": 0,
+        "directories": 6,
+        "files_enumerated": 0
+      },
+      {
+        "index": 11,
+        "identifier": "com.apple.PridePoster.PridePosterExtension",
+        "path": "/private/var/mobile/Containers/Data/PluginKitPlugin/B841C384-2B57-4D30-A492-164CC8A0B757",
+        "result": 0,
+        "directories": 6,
+        "files_enumerated": 0
+      },
+      {
+        "index": 12,
+        "identifier": "com.apple.GradientPoster.GradientPosterExtension",
+        "path": "/private/var/mobile/Containers/Data/PluginKitPlugin/BDD98E54-B30D-45A6-9C9C-6637B3EFEAB9",
+        "result": 0,
+        "directories": 6,
+        "files_enumerated": 0
+      },
+      {
+        "index": 13,
+        "identifier": "com.apple.weather.poster",
+        "path": "/private/var/mobile/Containers/Data/PluginKitPlugin/D2E29807-C427-4DB5-BE93-E760E98D1FF4",
+        "result": 0,
+        "directories": 6,
+        "files_enumerated": 0
+      }
+    ],
+    "datastore_59_findings": {
+      "root": "/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore/59",
+      "top_level_files": [
+        {
+          "path": "/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore/59/SwitcherConfigurationOrdering.plist",
+          "size": 83,
+          "captured": false
+        },
+        {
+          "path": "/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore/59/GalleryCache/1796307416.983828.plist",
+          "size": 22122,
+          "captured": false
+        }
+      ],
+      "extensions_summary": {
+        "com.apple.EmojiPoster.EmojiPosterExtension": {"configurations": 0, "descriptors": 20, "staticdescriptors": 0},
+        "com.apple.GradientPoster.GradientPosterExtension": {"configurations": 0, "descriptors": 16, "staticdescriptors": 1},
+        "com.apple.NanoUniverse.AegirProxyApp.AegirPoster": {"configurations": 0, "descriptors": 0, "staticdescriptors": 6},
+        "com.apple.PaperBoard.LegacyPoster": {"configurations": 0, "descriptors": 0, "staticdescriptors": 0},
+        "com.apple.PhotosUIPrivate.PhotosPosterProvider": {"configurations": 0, "descriptors": 0, "staticdescriptors": 2},
+        "com.apple.PridePoster.PridePosterExtension": {"configurations": 0, "descriptors": 2, "staticdescriptors": 0},
+        "com.apple.UnityPoster.UnityPosterExtension": {"configurations": 0, "descriptors": 1, "staticdescriptors": 0},
+        "com.apple.WallpaperKit.CollectionsPoster": {"configurations": 1, "descriptors": 2, "staticdescriptors": 0},
+        "com.apple.WatchFacesWallpaperSupport.ExtragalacticPoster": {"configurations": 0, "descriptors": 1, "staticdescriptors": 0},
+        "com.apple.weather.poster": {"configurations": 0, "descriptors": 2, "staticdescriptors": 0}
+      },
+      "only_populated_configuration": {
+        "provider": "com.apple.WallpaperKit.CollectionsPoster",
+        "configuration_uuid": "483A4842-7CB9-468F-8774-9D66C2D17868",
+        "path": "/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore/59/Extensions/com.apple.WallpaperKit.CollectionsPoster/configurations/483A4842-7CB9-468F-8774-9D66C2D17868",
+        "entries": [
+          {"path": "providerInfo.plist", "kind": "F", "size": 237, "captured": false},
+          {"path": "versions/0/RuntimeSnapshot-home.atx", "kind": "F", "size": 937992, "captured": false},
+          {"path": "versions/0/RuntimeSnapshot-lock.atx", "kind": "F", "size": 937992, "captured": false},
+          {"path": "versions/0/RuntimeSnapshotMetadata-home.plist", "kind": "F", "size": 384, "captured": false},
+          {"path": "versions/0/RuntimeSnapshotMetadata-lock.plist", "kind": "F", "size": 384, "captured": false},
+          {"path": "versions/0/SNAPSHOT_SWITCHER_FLOATING_LAYER_FULLQUALITY-floatingLayerOnly-PROPERTIES1963e08f75176c3ad253de968b8c1d2cd33e6bab108c24a32ad7695c9c366556.atx", "kind": "F", "size": 2764200, "captured": false},
+          {"path": "versions/0/SNAPSHOT_SWITCHER_FULLQUALITY-noFloatingLayer-noHeader-PROPERTIES1963e08f75176c3ad253de968b8c1d2cd33e6bab108c24a32ad7695c9c366556.atx", "kind": "F", "size": 2764200, "captured": false},
+          {"path": "versions/0/SNAPSHOT_SWITCHER_UNLOCKED_FULLQUALITY-noHeader-unlocked-PROPERTIES1963e08f75176c3ad253de968b8c1d2cd33e6bab108c24a32ad7695c9c366556.atx", "kind": "F", "size": 2764200, "captured": false},
+          {"path": "versions/0/com.apple.posterkit.provider.instance.titleStyleConfiguration.plist", "kind": "F", "size": 990, "captured": false},
+          {"path": "versions/0/contents/com.apple.posterkit.provider.contents.userInfo", "kind": "F", "size": 85, "captured": false}
+        ]
+      },
+      "captured_files_quota_note": "All 64 captured inner files (39990 bytes) were consumed under com.apple.EmojiPoster.EmojiPosterExtension/descriptors during lexicographical traversal, triggering inner_truncated=true and inner_skipped=345 before reaching SwitcherConfigurationOrdering.plist and CollectionsPoster/configurations/483A4842-7CB9-468F-8774-9D66C2D17868."
+    }
+  }
+}
