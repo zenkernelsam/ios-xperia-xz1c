@@ -1,17 +1,20 @@
 /* SPDX-License-Identifier: BSD-2-Clause
- * Read only MCM metadata across 5 roots (incl. PluginKitPlugin) and bounded targeted config/index metadata. */
+ * Read only MCM metadata across 5 roots (incl. PluginKitPlugin), active config metadata, and bounded .atx stats. */
 #pragma once
 #include "PosterConfigSnapshot.h"
 
 enum {
     PCON_ROOTS=5, PCON_ENTRIES=1024, PCON_FILES=1024, PCON_TOTAL_BYTES=1048576,
     PCON_INNER_ROOTS_MAX=16, PCON_INNER_DEPTH=10, PCON_INNER_ENTRIES=1024,
-    PCON_INNER_FILES=64, PCON_INNER_TOTAL_BYTES=262144
+    PCON_INNER_FILES=64, PCON_INNER_TOTAL_BYTES=262144,
+    PCON_ATX_MAX_FILES=8, PCON_ATX_MAX_BYTES=4194304, PCON_ATX_HEAD_BYTES=64
 };
 enum { PCON_TARGET_NONE=0, PCON_TARGET_PAPERBOARD=1, PCON_TARGET_SPRINGBOARD=2, PCON_TARGET_PLUGINKIT=3 };
 struct SweetPosterContainerSummary {
     unsigned roots,opened,examined,files,bytes,skipped,errors;int result;
     unsigned inner_roots,inner_entries,inner_files,inner_bytes,inner_skipped,inner_errors,inner_truncated;
+    unsigned atx_files;
+    uint64_t atx_bytes;
 };
 static inline bool pcon_plist_signature(const unsigned char *p,size_t n)
 {
@@ -123,7 +126,14 @@ static inline bool pcon_springboard_relevant(const char *path)
 }
 static inline bool pcon_skip_inner_dir(const char *name)
 {
-    return !strcmp(name,"Caches") || !strcmp(name,"tmp");
+    return !strcmp(name,"Caches") || !strcmp(name,"tmp") ||
+        !strcmp(name,"descriptors") || !strcmp(name,"staticdescriptors") ||
+        !strcmp(name,"GalleryCache");
+}
+static inline bool pcon_is_atx_name(const char *name)
+{
+    const char *suffix=strrchr(name,'.');
+    return suffix && !strcasecmp(suffix,".atx");
 }
 static inline bool pcon_skip_inner_file(const char *name)
 {
@@ -144,6 +154,52 @@ static inline void pcon_ranges(SweetPosterConfigLog log,SweetPosterConfigPause p
         log("SWEET PCON %s id=%u offset=%zu bytes=%zu hex=%s",kind,id,at,n,hex);
         if(pause)pause();
     }
+}
+struct SweetPosterAtxStat {
+    size_t bytes,head_bytes;
+    unsigned char digest[32];
+    unsigned char head[PCON_ATX_HEAD_BYTES];
+    uint64_t zero_bytes,nonzero_bytes,payload_bytes,payload_nonzero;
+    unsigned payload_min,payload_max;
+};
+static inline int pcon_stat_atx(struct SweetPosterConfigCapture *c,int parent,const char *name,
+    const struct stat *catalog,struct SweetPosterAtxStat *out)
+{
+    memset(out,0,sizeof(*out));
+    int fd=openat(parent,name,O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC);if(fd<0)return -errno;
+    struct stat before,after;int result=0;
+    if(fstat(fd,&before) || !S_ISREG(before.st_mode) || !pcfg_same_stat(catalog,&before))result=-ESTALE;
+    size_t size=result?0:(size_t)before.st_size,total=0;
+    if(!result && (!size || size>PCON_ATX_MAX_BYTES))result=-EFBIG;
+    SweetCacheHash h;if(!result)sweet_cache_hash_init(&h);
+    unsigned pmin=255,pmax=0;
+    while(!result && total<size){
+        size_t want=size-total;if(want>PCFG_FILE_BYTES)want=PCFG_FILE_BYTES;
+        ssize_t n=read(fd,c->buffer,want);
+        if(n<0 && errno==EINTR)continue;
+        if(n<=0){result=n<0?-errno:-EIO;break;}
+        sweet_cache_hash_add(&h,c->buffer,(size_t)n);
+        for(size_t i=0;i<(size_t)n;++i){
+            unsigned char b=c->buffer[i];
+            size_t pos=total+i;
+            if(pos<PCON_ATX_HEAD_BYTES)out->head[out->head_bytes++]=b;
+            else{
+                ++out->payload_bytes;
+                if(b)++out->payload_nonzero;
+                if(b<pmin)pmin=b;
+                if(b>pmax)pmax=b;
+            }
+            if(b)++out->nonzero_bytes;else ++out->zero_bytes;
+        }
+        total+=(size_t)n;
+    }
+    if(!result && (fstat(fd,&after) || !pcfg_same_stat(&before,&after)))result=-ESTALE;
+    close(fd);
+    if(!result){
+        sweet_cache_hash_end(&h,out->digest);out->bytes=size;
+        out->payload_min=out->payload_bytes?pmin:0;out->payload_max=out->payload_bytes?pmax:0;
+    }
+    return result;
 }
 static inline void pcon_walk_inner(struct SweetPosterContainerSummary *s,
     struct SweetPosterConfigCapture *reader,int fd,const char *path,size_t root_len,unsigned root,unsigned depth,bool filter_files)
@@ -184,6 +240,26 @@ static inline void pcon_walk_inner(struct SweetPosterContainerSummary *s,
                 ++s->inner_skipped;
                 if(depth>=PCON_INNER_DEPTH)s->inner_truncated=1;
             }
+        }else if(kind=='F' && pcon_is_atx_name(name) && (!filter_files || pcon_springboard_relevant(full+root_len)) && st.st_size>0 && st.st_size<=PCON_ATX_MAX_BYTES){
+            if(s->atx_files<PCON_ATX_MAX_FILES){
+                struct SweetPosterAtxStat st_atx;
+                result=pcon_stat_atx(reader,dirfd(dir),name,&st,&st_atx);
+                if(!result){
+                    char sha_hex[65],head_hex[PCON_ATX_HEAD_BYTES*2+1];
+                    pcfg_hex(st_atx.digest,32,sha_hex);
+                    pcfg_hex(st_atx.head,st_atx.head_bytes,head_hex);
+                    reader->log("SWEET PCON ATXSTAT id=%u bytes=%zu sha256=%s zero=%llu nonzero=%llu payload_bytes=%llu payload_nonzero=%llu payload_min=%u payload_max=%u head_bytes=%zu head=%s stable=1",
+                        id,st_atx.bytes,sha_hex,(unsigned long long)st_atx.zero_bytes,(unsigned long long)st_atx.nonzero_bytes,
+                        (unsigned long long)st_atx.payload_bytes,(unsigned long long)st_atx.payload_nonzero,
+                        st_atx.payload_min,st_atx.payload_max,st_atx.head_bytes,head_hex);
+                    if(reader->pause)reader->pause();
+                    ++s->atx_files;s->atx_bytes+=(uint64_t)st_atx.bytes;
+                }else ++s->inner_errors;
+                reader->log("SWEET PCON INNEREND id=%u result=%d captured=0 bytes=0",id,result);
+            }else{
+                s->inner_truncated=1;++s->inner_skipped;
+                reader->log("SWEET PCON INNEREND id=%u result=0 captured=0 bytes=0",id);
+            }
         }else if(kind=='F' && !pcon_skip_inner_file(name) && (!filter_files || pcon_springboard_relevant(full+root_len)) && st.st_size>0 && st.st_size<=PCFG_FILE_BYTES){
             if(s->inner_files<PCON_INNER_FILES && (uint64_t)st.st_size<=PCON_INNER_TOTAL_BYTES-s->inner_bytes){
                 size_t bytes=0;result=pcfg_read_file(reader,dirfd(dir),name,&st,&bytes);
@@ -206,7 +282,7 @@ static inline void pcon_walk_inner(struct SweetPosterContainerSummary *s,
     }
     closedir(dir);
 }
-static inline struct SweetPosterContainerSummary sweet_poster_container_snapshot_at_r4(
+static inline struct SweetPosterContainerSummary sweet_poster_container_snapshot_at_r5(
     const char *const *roots,size_t count,const char *datastore_path,
     SweetPosterConfigLog log,SweetPosterConfigPause pause)
 {
@@ -228,7 +304,7 @@ static inline struct SweetPosterContainerSummary sweet_poster_container_snapshot
         s.result=-EINVAL;errno=incoming;return s;}
     s.roots=(unsigned)count;reader.buffer=malloc(PCFG_FILE_BYTES);
     if(!reader.buffer)s.result=-ENOMEM;
-    log("SWEET PCON BEGIN revision=4 roots=5 max_entries=1024 max_files=1024 max_bytes=1048576 inner_max_roots=16 inner_max_entries=1024 inner_max_files=64 inner_max_bytes=262144 inner_max_depth=10 read_only=1");
+    log("SWEET PCON BEGIN revision=5 roots=5 max_entries=1024 max_files=1024 max_bytes=1048576 inner_max_roots=16 inner_max_entries=1024 inner_max_files=64 inner_max_bytes=262144 inner_max_depth=10 atx_max_files=8 atx_max_bytes=4194304 atx_head_bytes=64 read_only=1");
     for(unsigned root=0;root<count;++root){
         int fd=s.result?-1:pcfg_open_root(roots[root]);int error=s.result?-s.result:fd<0?errno:0;
         log("SWEET PCON ROOT index=%u path_bytes=%zu result=%d",root,strlen(roots[root]),-error);
@@ -323,15 +399,22 @@ static inline struct SweetPosterContainerSummary sweet_poster_container_snapshot
             pcon_walk_inner(&s,&reader,fd,inner_paths[ir],strlen(inner_paths[ir]),ir,0,inner_kinds[ir]==PCON_TARGET_SPRINGBOARD);
         }
     }
-    log("SWEET PCON END result=%d roots=%u opened=%u examined=%u files=%u bytes=%u skipped=%u errors=%u inner_roots=%u inner_entries=%u inner_files=%u inner_bytes=%u inner_skipped=%u inner_errors=%u inner_truncated=%u read_only=1",
+    log("SWEET PCON END result=%d roots=%u opened=%u examined=%u files=%u bytes=%u skipped=%u errors=%u inner_roots=%u inner_entries=%u inner_files=%u inner_bytes=%u inner_skipped=%u inner_errors=%u inner_truncated=%u atx_files=%u atx_bytes=%llu read_only=1",
         s.result,s.roots,s.opened,s.examined,s.files,s.bytes,s.skipped,s.errors,
-        s.inner_roots,s.inner_entries,s.inner_files,s.inner_bytes,s.inner_skipped,s.inner_errors,s.inner_truncated);
+        s.inner_roots,s.inner_entries,s.inner_files,s.inner_bytes,s.inner_skipped,s.inner_errors,s.inner_truncated,
+        s.atx_files,(unsigned long long)s.atx_bytes);
     free(reader.buffer);errno=incoming;return s;
+}
+static inline struct SweetPosterContainerSummary sweet_poster_container_snapshot_at_r4(
+    const char *const *roots,size_t count,const char *datastore_path,
+    SweetPosterConfigLog log,SweetPosterConfigPause pause)
+{
+    return sweet_poster_container_snapshot_at_r5(roots,count,datastore_path,log,pause);
 }
 static inline struct SweetPosterContainerSummary sweet_poster_container_snapshot_at(
     const char *const *roots,size_t count,SweetPosterConfigLog log,SweetPosterConfigPause pause)
 {
-    return sweet_poster_container_snapshot_at_r4(roots,count,NULL,log,pause);
+    return sweet_poster_container_snapshot_at_r5(roots,count,NULL,log,pause);
 }
 static inline struct SweetPosterContainerSummary sweet_poster_container_snapshot(
     SweetPosterConfigLog log,SweetPosterConfigPause pause)
@@ -340,6 +423,6 @@ static inline struct SweetPosterContainerSummary sweet_poster_container_snapshot
         "/private/var/mobile/Containers/Shared/AppGroup","/private/var/containers/Data/System",
         "/private/var/containers/Shared/SystemGroup",
         "/private/var/mobile/Containers/Data/PluginKitPlugin"};
-    return sweet_poster_container_snapshot_at_r4(roots,PCON_ROOTS,
+    return sweet_poster_container_snapshot_at_r5(roots,PCON_ROOTS,
         "/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore",log,pause);
 }

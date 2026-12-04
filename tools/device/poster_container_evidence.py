@@ -20,6 +20,7 @@ PATTERNS=(
  re.compile(r'SWEET PCON BEGIN revision=(2) roots=4 max_entries=256 max_files=128 max_bytes=262144 read_only=1'),
  re.compile(r'SWEET PCON BEGIN revision=(3) roots=4 max_entries=1024 max_files=1024 max_bytes=1048576 inner_max_entries=512 inner_max_files=64 inner_max_bytes=262144 inner_max_depth=10 read_only=1'),
  re.compile(r'SWEET PCON BEGIN revision=(4) roots=5 max_entries=1024 max_files=1024 max_bytes=1048576 inner_max_roots=16 inner_max_entries=1024 inner_max_files=64 inner_max_bytes=262144 inner_max_depth=10 read_only=1'),
+ re.compile(r'SWEET PCON BEGIN revision=(5) roots=5 max_entries=1024 max_files=1024 max_bytes=1048576 inner_max_roots=16 inner_max_entries=1024 inner_max_files=64 inner_max_bytes=262144 inner_max_depth=10 atx_max_files=8 atx_max_bytes=4194304 atx_head_bytes=64 read_only=1'),
  re.compile(r'SWEET PCON ROOT index=(\d+) path_bytes=(\d+) result=(-?\d+)'),
  re.compile(r'SWEET PCON (ROOTPATH|PATH|DATA|INNERROOTPATH|INNERPATH|INNERDATA) id=(\d+) offset=(\d+) bytes=(\d+) hex=([0-9a-f]+)'),
  re.compile(r'SWEET PCON ENTRY id=(\d+) root=(\d+) kind=([DFLOE]) path_bytes=(\d+) result=(-?\d+)'),
@@ -29,15 +30,18 @@ PATTERNS=(
  re.compile(r'SWEET PCON INNERROOT index=(\d+) container_id=(\d+) path_bytes=(\d+) result=(-?\d+)'),
  re.compile(r'SWEET PCON INNERENTRY id=(\d+) root=(\d+) depth=(\d+) kind=([DFLOE]) path_bytes=(\d+) size=(-?\d+) result=(-?\d+)'),
  re.compile(r'SWEET PCON INNERFILE id=(\d+) bytes=(\d+) sha256=([0-9a-f]{64}) stable=1'),
+ re.compile(r'SWEET PCON ATXSTAT id=(\d+) bytes=(\d+) sha256=([0-9a-f]{64}) zero=(\d+) nonzero=(\d+) payload_bytes=(\d+) payload_nonzero=(\d+) payload_min=(\d+) payload_max=(\d+) head_bytes=(\d+) head=([0-9a-f]+) stable=1'),
  re.compile(r'SWEET PCON INNEREND id=(\d+) result=(-?\d+) captured=([01]) bytes=(\d+)'),
  re.compile(r'SWEET PCON INNERWALK root=(\d+) result=(-\d+)'),
  re.compile(r'SWEET PCON END result=(-?\d+) roots=(\d+) opened=(\d+) examined=(\d+) files=(\d+) bytes=(\d+) skipped=(\d+) errors=(\d+) read_only=1'),
- re.compile(r'SWEET PCON END result=(-?\d+) roots=(\d+) opened=(\d+) examined=(\d+) files=(\d+) bytes=(\d+) skipped=(\d+) errors=(\d+) inner_roots=(\d+) inner_entries=(\d+) inner_files=(\d+) inner_bytes=(\d+) inner_skipped=(\d+) inner_errors=(\d+) inner_truncated=([01]) read_only=1'))
+ re.compile(r'SWEET PCON END result=(-?\d+) roots=(\d+) opened=(\d+) examined=(\d+) files=(\d+) bytes=(\d+) skipped=(\d+) errors=(\d+) inner_roots=(\d+) inner_entries=(\d+) inner_files=(\d+) inner_bytes=(\d+) inner_skipped=(\d+) inner_errors=(\d+) inner_truncated=([01]) read_only=1'),
+ re.compile(r'SWEET PCON END result=(-?\d+) roots=(\d+) opened=(\d+) examined=(\d+) files=(\d+) bytes=(\d+) skipped=(\d+) errors=(\d+) inner_roots=(\d+) inner_entries=(\d+) inner_files=(\d+) inner_bytes=(\d+) inner_skipped=(\d+) inner_errors=(\d+) inner_truncated=([01]) atx_files=(\d+) atx_bytes=(\d+) read_only=1'))
 
 LIMITS={
     2:dict(roots=4,max_entries=256,max_files=128,max_bytes=262144),
     3:dict(roots=4,max_entries=1024,max_files=1024,max_bytes=1048576,inner_max_roots=4,inner_max_entries=512,inner_max_files=64,inner_max_bytes=262144,inner_max_depth=10),
     4:dict(roots=5,max_entries=1024,max_files=1024,max_bytes=1048576,inner_max_roots=16,inner_max_entries=1024,inner_max_files=64,inner_max_bytes=262144,inner_max_depth=10),
+    5:dict(roots=5,max_entries=1024,max_files=1024,max_bytes=1048576,inner_max_roots=16,inner_max_entries=1024,inner_max_files=64,inner_max_bytes=262144,inner_max_depth=10,atx_max_files=8,atx_max_bytes=4194304,atx_head_bytes=64),
 }
 
 
@@ -84,21 +88,22 @@ def inspect_scope(text,expected_roots=None,keep_data=False,expected_datastore=DA
     if len(matches)!=text.count('SWEET PCON '):raise ValueError('Unknown or truncated PCON record')
     revision=None;ended=False;roots={};items={};active=None;current_root=None;files=[];walk=[]
     inner_roots={};inner_items={};inner_active=None;current_inner_root=None;inner_files=[];inner_walk=[];in_inner=False
+    atx_stats=[]
     container_by_id={}
     for _,kind,m in matches:
         if ended:raise ValueError('Record after END')
-        if kind in (0,1,2):
+        if kind in (0,1,2,3):
             if revision is not None:raise ValueError('Repeated BEGIN')
             revision=int(m[1]);continue
         if revision is None:raise ValueError('Record before BEGIN')
         lim=LIMITS[revision]
-        if kind==3:
+        if kind==4:
             if in_inner:raise ValueError('ROOT after INNER phase')
             index,length,result=map(int,m.groups())
             if active is not None or index!=len(roots) or index>=lim['roots'] or not 0<length<512:raise ValueError('Invalid root order/bounds')
             if current_root is not None and len(roots[current_root]['path'])!=roots[current_root]['length']:raise ValueError('Incomplete root path')
             roots[index]=dict(length=length,result=result,path=bytearray());current_root=index
-        elif kind==4:
+        elif kind==5:
             label=m[1];ident,offset,n=map(int,(m[2],m[3],m[4]));raw=bytes.fromhex(m[5])
             if not 0<n<=64 or n!=len(raw):raise ValueError('Invalid range length')
             if label=='ROOTPATH':
@@ -117,7 +122,7 @@ def inspect_scope(text,expected_roots=None,keep_data=False,expected_datastore=DA
                 if label=='INNERDATA' and row['sha256'] is None:raise ValueError('INNERDATA before INNERFILE')
             if offset!=len(buffer) or offset+n>limit:raise ValueError('Missing/repeated/out-of-order range')
             buffer.extend(raw)
-        elif kind==5:
+        elif kind==6:
             if in_inner:raise ValueError('ENTRY after INNER phase')
             ident,root,length,result=int(m[1]),int(m[2]),int(m[4]),int(m[5])
             if active is not None or ident!=len(items)+1 or ident>lim['max_entries'] or root!=current_root or not 0<length<512:
@@ -125,7 +130,7 @@ def inspect_scope(text,expected_roots=None,keep_data=False,expected_datastore=DA
             if roots[root]['result'] or len(roots[root]['path'])!=roots[root]['length']:raise ValueError('Item in unopened root')
             items[ident]=dict(root=root,kind=m[3],length=length,result=result,path=bytearray(),data=bytearray(),file_bytes=0,sha256=None)
             active=ident
-        elif kind==6:
+        elif kind==7:
             if in_inner:raise ValueError('FILE after INNER phase')
             ident,length=int(m[1]),int(m[2])
             if ident!=active:raise ValueError('Foreign FILE')
@@ -133,7 +138,7 @@ def inspect_scope(text,expected_roots=None,keep_data=False,expected_datastore=DA
             if row['kind']!='D' or row['result'] or row['sha256'] is not None or not 0<length<=65536 or len(row['path'])!=row['length']:
                 raise ValueError('FILE identity/bounds changed')
             row.update(file_bytes=length,sha256=m[3])
-        elif kind==7:
+        elif kind==8:
             if in_inner:raise ValueError('ITEMEND after INNER phase')
             ident,result,captured,length=map(int,m.groups())
             if ident!=active:raise ValueError('Foreign ITEMEND')
@@ -156,10 +161,10 @@ def inspect_scope(text,expected_roots=None,keep_data=False,expected_datastore=DA
                 files.append(entry);container_by_id[ident]=entry
             elif length or row['data'] or row['sha256'] is not None:raise ValueError('Uncaptured item has bytes')
             active=None
-        elif kind==8:
+        elif kind==9:
             if in_inner or int(m[1]) not in roots:raise ValueError('WALK before root')
             walk.append(dict(root=int(m[1]),result=int(m[2])))
-        elif kind==9:
+        elif kind==10:
             if revision<3 or active is not None or inner_active is not None or len(roots)!=lim['roots']:raise ValueError('Invalid INNERROOT state')
             if any(len(r['path'])!=r['length'] for r in roots.values()):raise ValueError('Incomplete root path before INNERROOT')
             if current_inner_root is not None and len(inner_roots[current_inner_root]['path'])!=inner_roots[current_inner_root]['length']:
@@ -178,23 +183,48 @@ def inspect_scope(text,expected_roots=None,keep_data=False,expected_datastore=DA
                     if c['identifier'] not in ('com.apple.PaperBoard','com.apple.springboard') and not (c['root']==4 and _is_r4_plugin_target(c['identifier'])):
                         raise ValueError('INNERROOT is not an admitted r4 target')
             inner_roots[index]=dict(container_id=cid,length=length,result=result,path=bytearray());current_inner_root=index;in_inner=True
-        elif kind==10:
+        elif kind==11:
             if revision<3 or not in_inner or inner_active is not None:raise ValueError('Invalid INNERENTRY state')
             ident,root,depth=int(m[1]),int(m[2]),int(m[3]);length,size,result=int(m[5]),int(m[6]),int(m[7])
             if ident!=len(inner_items)+1 or ident>lim['inner_max_entries'] or root!=current_inner_root or depth>lim['inner_max_depth'] or not 0<length<512:
                 raise ValueError('Invalid inner item order/bounds')
             if inner_roots[root]['result'] or len(inner_roots[root]['path'])!=inner_roots[root]['length']:raise ValueError('Inner item in unopened root')
-            inner_items[ident]=dict(root=root,depth=depth,kind=m[4],length=length,size=size,result=result,path=bytearray(),data=bytearray(),file_bytes=0,sha256=None)
+            inner_items[ident]=dict(root=root,depth=depth,kind=m[4],length=length,size=size,result=result,path=bytearray(),data=bytearray(),file_bytes=0,sha256=None,atx_stat=None)
             inner_active=ident
-        elif kind==11:
+        elif kind==12:
             if revision<3 or not in_inner:raise ValueError('Invalid INNERFILE state')
             ident,length=int(m[1]),int(m[2])
             if ident!=inner_active:raise ValueError('Foreign INNERFILE')
             row=inner_items[ident]
-            if row['kind']!='F' or row['result'] or row['sha256'] is not None or length!=row['size'] or not 0<length<=65536 or len(row['path'])!=row['length']:
+            if row['kind']!='F' or row['result'] or row['sha256'] is not None or row['atx_stat'] is not None or length!=row['size'] or not 0<length<=65536 or len(row['path'])!=row['length']:
                 raise ValueError('INNERFILE identity/bounds mismatch')
             row.update(file_bytes=length,sha256=m[3])
-        elif kind==12:
+        elif kind==13:
+            if revision<5 or not in_inner:raise ValueError('Invalid ATXSTAT state')
+            ident,length=int(m[1]),int(m[2]);sha_hex=m[3]
+            zero_b,nonzero_b,p_bytes,p_nonzero,p_min,p_max,head_b=map(int,(m[4],m[5],m[6],m[7],m[8],m[9],m[10]))
+            head_hex=m[11];head_raw=bytes.fromhex(head_hex)
+            if ident!=inner_active:raise ValueError('Foreign ATXSTAT')
+            row=inner_items[ident]
+            if row['kind']!='F' or row['result'] or row['sha256'] is not None or row['atx_stat'] is not None or length!=row['size'] or not 0<length<=lim['atx_max_bytes'] or len(row['path'])!=row['length']:
+                raise ValueError('ATXSTAT identity/bounds mismatch')
+            expected_head=min(length,lim['atx_head_bytes'])
+            if head_b!=expected_head or len(head_raw)!=head_b:raise ValueError('ATXSTAT head length mismatch')
+            if zero_b+nonzero_b!=length or p_bytes!=length-head_b or p_nonzero>p_bytes:
+                raise ValueError('ATXSTAT byte count mismatch')
+            head_nonzero=sum(1 for b in head_raw if b!=0)
+            if nonzero_b!=head_nonzero+p_nonzero:raise ValueError('ATXSTAT head/payload nonzero mismatch')
+            if p_bytes==0:
+                if p_min!=0 or p_max!=0:raise ValueError('ATXSTAT empty payload min/max mismatch')
+            else:
+                if not (0<=p_min<=p_max<=255):raise ValueError('ATXSTAT payload min/max bounds')
+                if p_nonzero==0 and (p_min!=0 or p_max!=0):raise ValueError('ATXSTAT zero payload min/max mismatch')
+                if p_nonzero==p_bytes and p_min==0:raise ValueError('ATXSTAT all-nonzero payload min mismatch')
+                if 0<p_nonzero<p_bytes and (p_min!=0 or p_max==0):raise ValueError('ATXSTAT mixed payload min/max mismatch')
+            row['atx_stat']=dict(bytes=length,sha256=sha_hex,zero_bytes=zero_b,nonzero_bytes=nonzero_b,
+                                 payload_bytes=p_bytes,payload_nonzero=p_nonzero,payload_min=p_min,payload_max=p_max,
+                                 head_bytes=head_b,head_hex=head_hex,payload_all_zero=(p_nonzero==0))
+        elif kind==14:
             if revision<3 or not in_inner:raise ValueError('Invalid INNEREND state')
             ident,result,captured,length=map(int,m.groups())
             if ident!=inner_active:raise ValueError('Foreign INNEREND')
@@ -204,7 +234,12 @@ def inspect_scope(text,expected_roots=None,keep_data=False,expected_datastore=DA
             if not name.startswith(root_p+'/'):raise ValueError('Inner item outside inner root')
             row['end_result']=result;row['decoded_path']=name;row['captured']=bool(captured)
             if row['result'] and result!=row['result']:raise ValueError('Inner catalog error changed')
-            if captured:
+            if row['atx_stat'] is not None:
+                if result or captured or length or row['data'] or row['sha256'] is not None:
+                    raise ValueError('ATXSTAT item has invalid INNEREND state')
+                stat_rec=dict(path=name,**row['atx_stat'])
+                atx_stats.append(stat_rec)
+            elif captured:
                 raw=bytes(row['data'])
                 if result or len(raw)!=length or length!=row['file_bytes'] or hashlib.sha256(raw).hexdigest()!=row['sha256']:
                     raise ValueError('Inner file SHA/length/result mismatch')
@@ -213,10 +248,10 @@ def inspect_scope(text,expected_roots=None,keep_data=False,expected_datastore=DA
                 inner_files.append(rec)
             elif length or row['data'] or row['sha256'] is not None:raise ValueError('Uncaptured inner item has bytes')
             inner_active=None
-        elif kind==13:
+        elif kind==15:
             if revision<3 or not in_inner or int(m[1]) not in inner_roots:raise ValueError('INNERWALK before inner root')
             inner_walk.append(dict(root=int(m[1]),result=int(m[2])))
-        elif kind==14:
+        elif kind==16:
             if revision!=2:raise ValueError('Revision 2 END for non-r2 BEGIN')
             result,nroots,opened,examined,nfiles,total,skipped,errors=map(int,m.groups())
             if active is not None or nroots!=4 or len(roots)!=4 or any(len(r['path'])!=r['length'] for r in roots.values()):
@@ -230,9 +265,14 @@ def inspect_scope(text,expected_roots=None,keep_data=False,expected_datastore=DA
             summary=dict(revision=2,result=result,roots=nroots,opened=opened,examined=examined,files=nfiles,bytes=total,skipped=skipped,errors=errors)
             ended=True
         else:
-            if revision not in (3,4):raise ValueError('Revision 3/4 END for non-r3/r4 BEGIN')
-            (result,nroots,opened,examined,nfiles,total,skipped,errors,
-             iroots,ientries,ifiles,ibytes,iskipped,ierrors,itrunc)=map(int,m.groups())
+            if kind==17:
+                if revision not in (3,4):raise ValueError('Revision 3/4 END for non-r3/r4 BEGIN')
+                (result,nroots,opened,examined,nfiles,total,skipped,errors,
+                 iroots,ientries,ifiles,ibytes,iskipped,ierrors,itrunc)=map(int,m.groups())
+            else:
+                if revision!=5:raise ValueError('Revision 5 END for non-r5 BEGIN')
+                (result,nroots,opened,examined,nfiles,total,skipped,errors,
+                 iroots,ientries,ifiles,ibytes,iskipped,ierrors,itrunc,atx_f,atx_b)=map(int,m.groups())
             if active is not None or inner_active is not None or nroots!=lim['roots'] or len(roots)!=lim['roots'] or any(len(r['path'])!=r['length'] for r in roots.values()):
                 raise ValueError('Incomplete roots/items at END')
             if any(len(r['path'])!=r['length'] for r in inner_roots.values()):raise ValueError('Incomplete inner root path at END')
@@ -250,9 +290,13 @@ def inspect_scope(text,expected_roots=None,keep_data=False,expected_datastore=DA
             if ierrors!=expected_ierrors:raise ValueError('END inner errors mismatch')
             summary=dict(revision=revision,result=result,roots=nroots,opened=opened,examined=examined,files=nfiles,bytes=total,skipped=skipped,errors=errors,
                          inner_roots=iroots,inner_entries=ientries,inner_files=ifiles,inner_bytes=ibytes,inner_skipped=iskipped,inner_errors=ierrors,inner_truncated=bool(itrunc))
+            if revision==5:
+                if atx_f!=len(atx_stats) or atx_b!=sum(x['bytes'] for x in atx_stats) or atx_f>lim['atx_max_files']:
+                    raise ValueError('END atx counts/limits mismatch')
+                summary['atx_files']=atx_f;summary['atx_bytes']=atx_b
             ended=True
     if not ended:raise ValueError('Missing END')
-    if expected_roots is None:expected_roots=ROOTS_R4 if revision==4 else ROOTS
+    if expected_roots is None:expected_roots=ROOTS_R4 if revision>=4 else ROOTS
     decoded_roots=[dict(path=path(bytes(r['path'])),result=r['result']) for r in roots.values()]
     if [r['path'] for r in decoded_roots]!=list(expected_roots):raise ValueError('Root identity changed')
     exact=[f for f in files if f['identifier']=='com.apple.PosterBoard']
@@ -262,7 +306,7 @@ def inspect_scope(text,expected_roots=None,keep_data=False,expected_datastore=DA
                 exact_PosterBoard_containers=exact,exact_PosterBoard_identity_unique=complete and len(exact)==1,
                 catalog_enumeration_complete=complete,
                 readonly_complete_stream_checked=True,selected_wallpaper_not_inferred=True)
-    if revision in (3,4):
+    if revision in (3,4,5):
         decoded_inner_roots=[]
         for idx,r in inner_roots.items():
             p=path(bytes(r['path']))
@@ -282,8 +326,10 @@ def inspect_scope(text,expected_roots=None,keep_data=False,expected_datastore=DA
             result_obj['exact_PaperBoard_containers']=[f for f in files if f['identifier']=='com.apple.PaperBoard']
             result_obj['exact_SpringBoard_containers']=[f for f in files if f['identifier']=='com.apple.springboard']
             result_obj['relevant_pluginkit_containers']=[f for f in files if f['root']==4 and _is_r4_plugin_target(f['identifier'])]
-            result_obj['targeted_inner']=dict(roots=decoded_inner_roots,entries=decoded_inner_entries,files=inner_files,
-                                              walk_errors=inner_walk,truncated=summary['inner_truncated'])
+            ti=dict(roots=decoded_inner_roots,entries=decoded_inner_entries,files=inner_files,
+                    walk_errors=inner_walk,truncated=summary['inner_truncated'])
+            if revision>=5:ti['atx_stats']=atx_stats
+            result_obj['targeted_inner']=ti
     return result_obj
 
 

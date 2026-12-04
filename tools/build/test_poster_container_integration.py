@@ -63,23 +63,24 @@ class ContainerIntegration(unittest.TestCase):
 
     def test_actual_C_transcript_current_scope_and_after_PNG6_order(self):
         log=Path(os.environ['LILAC_CONTAINER_HOST_LOG']).read_text()
-        roots=[str(Path(os.environ['LILAC_CONTAINER_FIXTURES'])/'normal'/str(i)).replace('\\','/') for i in range(4)]
+        roots=[str(Path(os.environ['LILAC_CONTAINER_FIXTURES'])/'normal'/str(i)).replace('\\','/') for i in range(5)]
+        ds=str(Path(os.environ['LILAC_CONTAINER_FIXTURES'])/'normal'/'PRBPosterExtensionDataStore').replace('\\','/')
         token='0123456789abcdef'
         live='SWEET LOOP LIVE proto=1 token='+token+'\n';ack='SWEET LOOP ACK FASTBOOT token='+token+'\n'
         png='SWEET CIF10 REFERENCE END result=0 cases=6 original_API=1 author_generated=1 original_UI_pixels_read=0 converter_installed=0\n'
         suite='SWEET METAL PROBES END process=backboardd result=0 prerequisite=0 full_suite=1 background=1\n'
         text=live+png+log+suite+ack
-        result=inspect(text,token,roots)
+        result=inspect(text,token,roots,expected_datastore=ds)
         self.assertTrue(result['native_PNG6_then_metadata_then_suite_boundary_order_checked'])
         self.assertTrue(result['exact_PosterBoard_identity_unique'])
-        self.assertTrue(inspect('SWEET PCON invalid outside scope\n'+text+'SWEET PCON invalid after ACK\n',token,roots)['catalog_enumeration_complete'])
+        self.assertTrue(inspect('SWEET PCON invalid outside scope\n'+text+'SWEET PCON invalid after ACK\n',token,roots,expected_datastore=ds)['catalog_enumeration_complete'])
         invalid=dict(duplicate_live=live+text,ack_first=ack+text,missing_ACK=text.replace(ack,''),
                      before_PNG=live+log+png+suite+ack,after_suite=live+png+suite+log+ack,
                      missing_PNG=text.replace(png,''),missing_suite=text.replace(suite,''),
                      wrong_token=text.replace(token,'fedcba9876543210'),
                      token_prefix=text.replace(token,token+'0'))
         for name,value in invalid.items():
-            with self.subTest(boundary=name),self.assertRaises(ValueError):inspect(value,token,roots)
+            with self.subTest(boundary=name),self.assertRaises(ValueError):inspect(value,token,roots,expected_datastore=ds)
 
 
 if __name__=='__main__':unittest.main(verbosity=2)

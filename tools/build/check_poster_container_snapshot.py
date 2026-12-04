@@ -61,9 +61,34 @@ def main():
         return text,result
     normal,normal_ds=roots('normal')
     normal_ds.mkdir()
-    (normal_ds/'61/Extensions/com.apple.AegirPoster/configurations/UUID-1').mkdir(parents=True)
-    ds_cfg=normal_ds/'61/Extensions/com.apple.AegirPoster/configurations/UUID-1/com.apple.posterkit.provider.configuration'
-    ds_cfg.write_bytes(plistlib.dumps({'provider':'com.apple.AegirPoster','selected':True},fmt=plistlib.FMT_BINARY))
+    # Mirror real PRBPosterExtensionDataStore/59 layout: skipped descriptors/staticdescriptors/GalleryCache + active CollectionsPoster config + .atx
+    (normal_ds/'59/GalleryCache').mkdir(parents=True)
+    (normal_ds/'59/GalleryCache/1796307416.plist').write_bytes(plistlib.dumps({'gallery':'skip-dir'},fmt=plistlib.FMT_BINARY))
+    ordering_plist=normal_ds/'59/SwitcherConfigurationOrdering.plist'
+    ordering_plist.write_bytes(plistlib.dumps(['483A4842-7CB9-468F-8774-9D66C2D17868'],fmt=plistlib.FMT_BINARY))
+    (normal_ds/'59/Extensions/com.apple.EmojiPoster.EmojiPosterExtension/descriptors/D1').mkdir(parents=True)
+    (normal_ds/'59/Extensions/com.apple.EmojiPoster.EmojiPosterExtension/descriptors/D1/emoji.plist').write_bytes(plistlib.dumps({'skip':'descriptors'}))
+    (normal_ds/'59/Extensions/com.apple.NanoUniverse.AegirProxyApp.AegirPoster/staticdescriptors/S1').mkdir(parents=True)
+    (normal_ds/'59/Extensions/com.apple.NanoUniverse.AegirProxyApp.AegirPoster/staticdescriptors/S1/aegir.plist').write_bytes(plistlib.dumps({'skip':'staticdescriptors'}))
+    cfg_root=normal_ds/'59/Extensions/com.apple.WallpaperKit.CollectionsPoster/configurations/483A4842-7CB9-468F-8774-9D66C2D17868'
+    (cfg_root/'versions/0/contents').mkdir(parents=True)
+    prov_plist=cfg_root/'providerInfo.plist'
+    prov_plist.write_bytes(plistlib.dumps({'provider':'com.apple.WallpaperKit.CollectionsPoster'},fmt=plistlib.FMT_BINARY))
+    meta_home=cfg_root/'versions/0/RuntimeSnapshotMetadata-home.plist'
+    meta_home.write_bytes(plistlib.dumps({'levelSet':'home','scale':2},fmt=plistlib.FMT_BINARY))
+    title_plist=cfg_root/'versions/0/com.apple.posterkit.provider.instance.titleStyleConfiguration.plist'
+    title_plist.write_bytes(plistlib.dumps({'style':'default'},fmt=plistlib.FMT_BINARY))
+    user_info=cfg_root/'versions/0/contents/com.apple.posterkit.provider.contents.userInfo'
+    user_info.write_bytes(plistlib.dumps({'collection':'TestCollection'},fmt=plistlib.FMT_BINARY))
+    atx_zero=cfg_root/'versions/0/RuntimeSnapshot-home.atx'
+    atx_zero_head=b'ATXHEAD0'+(b'\x01\x02\x03\x04'*14)
+    atx_zero_bytes=atx_zero_head+bytes(4096)
+    atx_zero.write_bytes(atx_zero_bytes)
+    atx_nonzero=cfg_root/'versions/0/RuntimeSnapshot-lock.atx'
+    atx_nonzero_head=b'ATXHEAD1'+(b'\x00\x05\x00\x06'*14)
+    atx_nonzero_payload=bytes([0,1,2,127,255,0,42,99])*512
+    atx_nonzero_bytes=atx_nonzero_head+atx_nonzero_payload
+    atx_nonzero.write_bytes(atx_nonzero_bytes)
     put(normal[0],'uuid-poster','com.apple.PosterBoard')
     paperboard=put(normal[0],'uuid-paperboard','com.apple.PaperBoard')
     springboard=put(normal[2],'uuid-springboard','com.apple.springboard',fmt=plistlib.FMT_XML)
@@ -92,7 +117,7 @@ def main():
     (normal[1]/'missing-metadata').mkdir()
     (normal[1]/'outside-link').symlink_to(paperboard,target_is_directory=True)
     text,a=capture('normal',normal,normal_ds)
-    assert a['summary']['revision']==4 and a['summary']['roots']==5
+    assert a['summary']['revision']==5 and a['summary']['roots']==5
     assert a['summary']['result']==0 and a['summary']['files']==7 and not a['summary']['errors']
     assert a['exact_PosterBoard_identity_unique']
     assert len(a['exact_PaperBoard_containers'])==1 and a['exact_PaperBoard_containers'][0]['container_path']==str(paperboard)
@@ -102,10 +127,28 @@ def main():
     inner=a['targeted_inner']
     assert len(inner['roots'])==4
     assert [r['identifier'] for r in inner['roots']]==['PRBPosterExtensionDataStore','com.apple.PaperBoard','com.apple.springboard','com.apple.AegirPoster.AegirPosterExtension']
-    assert a['summary']['inner_files']==4 and a['summary']['inner_errors']==0 and not inner['truncated']
+    assert a['summary']['inner_files']==8 and a['summary']['inner_errors']==0 and not inner['truncated']
     inner_paths={f['path'] for f in inner['files']}
-    assert {str(ds_cfg),str(paperboard/'configuration.plist'),str(sb_wp),str(aegir_cfg)}==inner_paths
-    assert not any('Caches/' in p[len(str(fixtures)):] or '/tmp/' in p[len(str(fixtures)):] or p.endswith('.png') or p.endswith('.sqlite') or p.endswith('other.plist') or p.endswith('unrelated.plist') or p.endswith('widget.plist') for p in inner_paths)
+    expected_inner={str(ordering_plist),str(prov_plist),str(meta_home),str(title_plist),str(user_info),
+                    str(paperboard/'configuration.plist'),str(sb_wp),str(aegir_cfg)}
+    assert expected_inner==inner_paths
+    assert not any(s in p[len(str(fixtures)):] for p in inner_paths for s in ('Caches/','/tmp/','/descriptors/','/staticdescriptors/','/GalleryCache/'))
+    assert not any(p.endswith(ext) for p in inner_paths for ext in ('.png','.sqlite','.atx','other.plist','unrelated.plist','widget.plist'))
+    assert a['summary']['atx_files']==2 and a['summary']['atx_bytes']==len(atx_zero_bytes)+len(atx_nonzero_bytes)
+    atx_by_path={x['path']:x for x in inner['atx_stats']}
+    assert set(atx_by_path)=={str(atx_zero),str(atx_nonzero)}
+    z_stat=atx_by_path[str(atx_zero)]
+    assert z_stat['sha256']==hashlib.sha256(atx_zero_bytes).hexdigest()
+    assert z_stat['head_bytes']==64 and z_stat['head_hex']==atx_zero_head.hex()
+    assert z_stat['payload_bytes']==4096 and z_stat['payload_nonzero']==0 and z_stat['payload_all_zero'] is True
+    assert z_stat['payload_min']==0 and z_stat['payload_max']==0
+    nz_stat=atx_by_path[str(atx_nonzero)]
+    assert nz_stat['sha256']==hashlib.sha256(atx_nonzero_bytes).hexdigest()
+    assert nz_stat['head_bytes']==64 and nz_stat['head_hex']==atx_nonzero_head.hex()
+    assert nz_stat['payload_bytes']==4096 and nz_stat['payload_nonzero']==6*512 and nz_stat['payload_all_zero'] is False
+    assert nz_stat['payload_min']==0 and nz_stat['payload_max']==255
+    assert nz_stat['nonzero_bytes']==sum(1 for b in atx_nonzero_bytes if b!=0)
+    assert nz_stat['zero_bytes']==sum(1 for b in atx_nonzero_bytes if b==0)
     enoent_r,enoent_ds=roots('datastore-enoent')
     put(enoent_r[0],'uuid-pb','com.apple.PaperBoard')
     _,a=capture('datastore-enoent',enoent_r,enoent_ds)
@@ -115,6 +158,7 @@ def main():
     _,a=capture('read-EIO',normal,normal_ds,2);assert a['summary']['files']==0 and a['summary']['errors']==7
     _,a=capture('FIFO-open-race',normal,normal_ds,3);assert a['summary']['files']==0 and a['summary']['errors']==7
     _,a=capture('inner-FIFO-race',normal,normal_ds,4);assert a['summary']['files']==7 and a['summary']['errors']==0 and a['summary']['inner_errors']==1
+    _,a=capture('atx-FIFO-race',normal,normal_ds,5);assert a['summary']['files']==7 and a['summary']['errors']==0 and a['summary']['inner_errors']==1 and a['summary']['atx_files']==1
     linked,linked_ds=roots('linked-metadata');linked_target=put(linked[0],'poster')
     (linked[1]/'linked').mkdir();(linked[1]/'linked'/META).symlink_to(linked_target/META)
     _,a=capture('linked-metadata',linked,linked_ds)
@@ -152,10 +196,21 @@ def main():
     _,a=capture('inner-file-limit',inner_cap,cap_ds)
     assert a['summary']['result']==0 and a['catalog_enumeration_complete']
     assert a['summary']['inner_files']==64 and a['summary']['inner_truncated'] and a['summary']['inner_errors']==0
+    atx_cap,atx_cap_ds=roots('atx-file-limit');atx_cap_ds.mkdir()
+    for i in range(10):
+        (atx_cap_ds/('snap-%02d.atx'%i)).write_bytes(b'ATX'+bytes(125))
+    _,a=capture('atx-file-limit',atx_cap,atx_cap_ds)
+    assert a['summary']['result']==0 and a['summary']['atx_files']==8 and a['summary']['atx_bytes']==8*128 and a['summary']['inner_truncated']
     rejected={}
     data=re.search(r'SWEET PCON DATA[^\n]*',text)[0]
     inner_data=re.search(r'SWEET PCON INNERDATA[^\n]*',text)[0]
     inner_root=re.search(r'SWEET PCON INNERROOT [^\n]*',text)[0]
+    atx_line=re.search(r'SWEET PCON ATXSTAT [^\n]*',text)[0]
+    atx_zero_line=re.search(r'SWEET PCON ATXSTAT [^\n]*payload_nonzero=0 [^\n]*',text)[0]
+    def flip_hex_byte(line):
+        m=re.search(r'(head=)([0-9a-f]{2})',line)
+        rep='00' if m[2]!='00' else 'ff'
+        return line[:m.start(2)]+rep+line[m.end(2):]
     corruptions=dict(missing_data=text.replace(data+'\n','',1),duplicate_data=text.replace(data,data+'\n'+data,1),
         changed_data=text.replace(data,data[:-1]+('0' if data[-1]!='0' else '1'),1),
         missing_inner_data=text.replace(inner_data+'\n','',1),
@@ -165,6 +220,11 @@ def main():
         missing_END=re.sub(r'SWEET PCON END[^\n]*','',text),
         wrong_count=re.sub(r'(END result=0 roots=5 opened=5 examined=)\d+',r'\g<1>999',text),
         wrong_inner_count=re.sub(r'(inner_files=)\d+',r'\g<1>99',text),
+        wrong_atx_count=re.sub(r'(atx_files=)\d+',r'\g<1>9',text),
+        wrong_atx_bytes=re.sub(r'(atx_bytes=)\d+',r'\g<1>1',text),
+        changed_atx_head=text.replace(atx_line,flip_hex_byte(atx_line),1),
+        bad_atx_zero_sum=text.replace(atx_line,re.sub(r'zero=\d+','zero=0',atx_line,1),1),
+        bad_atx_payload_max=text.replace(atx_zero_line,re.sub(r'payload_max=0','payload_max=1',atx_zero_line,1),1),
         wrong_root=text.replace('ROOT index=0','ROOT index=2',1),
         unknown_record=text+'SWEET PCON UNKNOWN\n',
         late_record=text+data+'\n')
@@ -173,9 +233,10 @@ def main():
         except ValueError as error:rejected[name]=str(error)
         else:raise AssertionError('Accepted corruption '+name)
     assert before=={p:sha(ROOT/p) for p in sources}
-    report=dict(source_files=before,host_ASan_UBSan_passed=True,actual_filesystem_cases=16,
+    report=dict(source_files=before,host_ASan_UBSan_passed=True,actual_filesystem_cases=18,
         corruption_rejections=rejected,metadata_only_readonly_nofollow_FIFO_and_limits_checked=True,
         targeted_inner_config_bounded_readonly_checked=True,images_and_caches_not_captured=True,fixtures=str(fixtures),
+        atx_bounded_readonly_stats_checked=True,
         device_operations=0,ARM64_compilation_not_done=True,observer_integration_not_done=True,
         current_phone_container_not_captured=True,selected_wallpaper_not_inferred=True,permanent_deletions=0)
     (out/'manifest.json').write_bytes((json.dumps(report,indent=2)+'\n').encode())
