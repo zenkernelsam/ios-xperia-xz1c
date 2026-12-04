@@ -27,6 +27,11 @@ struct lilac_backlight_duty_backend {
     uint16_t verified_ceiling;
     struct lilac_wled_transaction transaction;
     bool busy;
+    uint16_t last_mapped_duty;
+    uint16_t last_duty0;
+    uint16_t last_duty1;
+    uint8_t last_fault;
+    uint8_t sink_poison;
 };
 
 static inline bool lilac_backlight_backend_valid(const lilac_backlight_duty_backend &backend)
@@ -85,8 +90,6 @@ lilac_backlight_apply_nonzero(lilac_backlight_duty_backend *backend,
     if (backend->busy) return LILAC_BACKLIGHT_BUSY;
     if (backend->transaction.uncertain) return LILAC_BACKLIGHT_DUTY_UNCERTAIN;
     if (!request.brightness) return LILAC_BACKLIGHT_POWER_PATH_REQUIRED;
-    if (request.fade) return LILAC_BACKLIGHT_FADE_PATH_REQUIRED;
-    if (request.has_level) return LILAC_BACKLIGHT_LEVEL_PATH_REQUIRED;
     backend->busy=true;
     enum lilac_backlight_apply_result result=LILAC_BACKLIGHT_NOT_READY;
     uint64_t epoch=0;
@@ -110,8 +113,13 @@ lilac_backlight_apply_nonzero(lilac_backlight_duty_backend *backend,
         }
         else if (applied==LILAC_DUTY_TRANSACTION_VERIFIED || applied==LILAC_DUTY_TRANSACTION_UNCHANGED) {
             epoch=0;
-            if (backend->ready(backend->context,&epoch)==1 && epoch==backend->verified_epoch)
+            if (backend->ready(backend->context,&epoch)==1 && epoch==backend->verified_epoch) {
+                backend->last_mapped_duty=uint16_t(duty);
+                backend->last_duty0=uint16_t(duty);
+                backend->last_duty1=uint16_t(duty);
+                backend->last_fault=0;
                 result=LILAC_BACKLIGHT_DUTY_VERIFIED;
+            }
             else {
                 backend->transaction.uncertain=1;
                 result=LILAC_BACKLIGHT_DUTY_UNCERTAIN;

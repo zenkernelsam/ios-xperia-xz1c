@@ -67,9 +67,9 @@ lilac_backlight_owner_attach(IOService *provider)
 
     struct lilac_backlight_selftest_report report = {};
     const bool ok = lilac_backlight_owner_selftest(&g_lilac_backlight_owner, range, &report);
-    IOLog("SWEET BACKLIGHT: selftest reject zero=%d fade=%d level=%d over=%d\n",
-        (int)report.reject_zero, (int)report.reject_fade,
-        (int)report.reject_level, (int)report.reject_over);
+    IOLog("SWEET BACKLIGHT: selftest reject zero=%d over=%d accept fade=%d level=%d\n",
+        (int)report.reject_zero, (int)report.reject_over,
+        (int)report.accept_fade, (int)report.accept_level);
     IOLog("SWEET BACKLIGHT: selftest dim target=%u res=%d duty0=%u duty1=%u fault=%u enabled=%u sinks=%u modulators=%u poison=%u\n",
         (unsigned)report.dim_target, (int)report.dim_result,
         (unsigned)report.dim_snapshot.duty[0], (unsigned)report.dim_snapshot.duty[1],

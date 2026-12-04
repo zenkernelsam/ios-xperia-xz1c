@@ -35,16 +35,33 @@ static int ready(void *context,uint64_t *epoch)
     *epoch=b.epoch+(b.change_epoch && b.ready_calls==2?1:0);return b.ready_value;
 }
 static lilac_backlight_duty_backend backend(Bus &b,unsigned ceiling=4095)
-{return {{read,write,wait},&b,ready,123,uint16_t(ceiling),{0},false};}
+{return {{read,write,wait},&b,ready,123,uint16_t(ceiling),{0},false,0,0,0,0,0};}
 static unsigned duty(const Bus &b){return b.sink[0x57]|(unsigned(b.sink[0x58]&15)<<8);}
 int main()
 {
     Bus b;initialize(b);auto io=backend(b);b.backend=&io;
     const lilac_backlight_range range={0,65535,32768};
-    for(auto request:{lilac_backlight_request{0,0,0,false},{100,1,0,false},{100,0,1,true},{UINT64_MAX,0,0,false}}){
+    for(auto request:{lilac_backlight_request{0,0,0,false},{0,16384,0,false},{0,0,100,true},{UINT64_MAX,0,0,false},{100,UINT64_MAX,0,false},{100,0,UINT64_MAX,true}}){
         unsigned reads=b.reads,writes=b.writes,readiness=b.ready_calls;
         auto result=lilac_backlight_apply_nonzero(&io,range,request);assert(result!=LILAC_BACKLIGHT_DUTY_VERIFIED);assert(b.reads==reads && b.writes==writes && b.ready_calls==readiness);
     }
+    /* Stage 3: accompanying FadePeriod and backlight-level are accepted and apply clamped duty */
+    assert(lilac_backlight_apply_nonzero(&io,range,{32768,16384,0,false})==LILAC_BACKLIGHT_DUTY_VERIFIED);
+    assert(duty(b)==2048 && io.last_mapped_duty==2048 && io.last_duty0==2048 && io.last_duty1==2048 && io.last_fault==0);
+    assert(lilac_backlight_apply_nonzero(&io,range,{16384,0,1024,true})==LILAC_BACKLIGHT_DUTY_VERIFIED);
+    assert(duty(b)==1024 && io.last_mapped_duty==1024 && io.last_duty0==1024 && io.last_duty1==1024 && io.last_fault==0);
+    assert(lilac_backlight_apply_nonzero(&io,range,{49152,65536,3072,true})==LILAC_BACKLIGHT_DUTY_VERIFIED);
+    assert(duty(b)==3072 && io.last_mapped_duty==3072 && io.last_duty0==3072 && io.last_duty1==3072 && io.last_fault==0);
+    /* Ceiling clamping / contract check with conservative ceiling 2048 */
+    {
+        Bus cb;initialize(cb,1989);auto cio=backend(cb,2048);cb.backend=&cio;
+        const lilac_backlight_range cr={0,2048,1989};
+        assert(lilac_backlight_apply_nonzero(&cio,cr,{0,0,0,true})==LILAC_BACKLIGHT_POWER_PATH_REQUIRED && cb.writes==0);
+        assert(lilac_backlight_apply_nonzero(&cio,cr,{2049,0,2049,true})==LILAC_BACKLIGHT_BAD_REQUEST && cb.writes==0);
+        assert(lilac_backlight_apply_nonzero(&cio,cr,{1,16384,1,true})==LILAC_BACKLIGHT_DUTY_VERIFIED && duty(cb)==16);
+        assert(lilac_backlight_apply_nonzero(&cio,cr,{2048,65536,2048,true})==LILAC_BACKLIGHT_DUTY_VERIFIED && duty(cb)==2048);
+    }
+    initialize(b);io=backend(b);b.backend=&io;
     b.ready_value=-1;assert(lilac_backlight_apply_nonzero(&io,range,{32768,0,0,false})==LILAC_BACKLIGHT_NOT_READY && !b.reads);
     b.ready_value=1;b.epoch=124;assert(lilac_backlight_apply_nonzero(&io,range,{32768,0,0,false})==LILAC_BACKLIGHT_NOT_READY && !b.reads);b.epoch=123;
     b.reenter=true;assert(lilac_backlight_apply_nonzero(&io,range,{32768,0,0,false})==LILAC_BACKLIGHT_DUTY_VERIFIED);assert(duty(b)==2048 && b.waits==1);b.reenter=false;

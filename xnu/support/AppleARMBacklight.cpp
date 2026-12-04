@@ -112,10 +112,17 @@ AppleARMBacklight::setProperties(OSObject *properties)
     };
     if (!fRequestLock || !IOLockTryLock(fRequestLock)) return kIOReturnBusy;
     const auto result=applyRequest(request);
+    const unsigned mapped_duty = (result == kIOReturnSuccess && fDutyBackend) ? (unsigned)fDutyBackend->last_mapped_duty : 0u;
+    const unsigned duty0 = fDutyBackend ? (unsigned)fDutyBackend->last_duty0 : 0u;
+    const unsigned duty1 = fDutyBackend ? (unsigned)fDutyBackend->last_duty1 : 0u;
+    const unsigned fault = fDutyBackend ? (unsigned)fDutyBackend->last_fault : 0u;
+    const unsigned poison = fDutyBackend ? (unsigned)fDutyBackend->sink_poison : 0u;
     IOLockUnlock(fRequestLock);
-    IOLog("SWEET BACKLIGHT: setProperties brightness=%llu fade=%llu has_level=%u -> 0x%x\n",
-        (unsigned long long)request.brightness, (unsigned long long)request.fade,
-        request.has_level ? 1u : 0u, (unsigned)result);
+    IOLog("SWEET BACKLIGHT: setProperties brightness=%llu mapped_duty=%u level=%llu has_level=%u fade=%llu rc=0x%x duty0=%u duty1=%u fault=%u poison=%u\n",
+        (unsigned long long)request.brightness, mapped_duty,
+        (unsigned long long)request.level, request.has_level ? 1u : 0u,
+        (unsigned long long)request.fade, (unsigned)result,
+        duty0, duty1, fault, poison);
     return result;
 }
 

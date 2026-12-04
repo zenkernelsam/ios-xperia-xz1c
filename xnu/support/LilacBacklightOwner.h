@@ -37,8 +37,8 @@ struct lilac_backlight_owner_state {
 
 struct lilac_backlight_selftest_report {
     enum lilac_backlight_apply_result reject_zero;
-    enum lilac_backlight_apply_result reject_fade;
-    enum lilac_backlight_apply_result reject_level;
+    enum lilac_backlight_apply_result accept_fade;
+    enum lilac_backlight_apply_result accept_level;
     enum lilac_backlight_apply_result reject_over;
     uint16_t dim_target;
     enum lilac_backlight_apply_result dim_result;
@@ -114,10 +114,13 @@ lilac_backlight_owner_ready(void *context, uint64_t *epoch)
      * writes and clears it on readback; do not check uncertain inside ready(). */
     struct LilacSpmiLaneSnapshot ctrl = {};
     struct LilacSpmiLaneSnapshot sink = {};
-    if (owner->ops.lane_snapshot(owner->hw_context, 0x3d8u, &ctrl) != 0 ||
-        owner->ops.lane_snapshot(owner->hw_context, 0x3d9u, &sink) != 0 ||
-        !lilac_backlight_lane_ee0_clean(ctrl, 0x3d8u, nullptr, nullptr, nullptr) ||
-        !lilac_backlight_lane_ee0_clean(sink, 0x3d9u, nullptr, nullptr, nullptr)) {
+    uint32_t sink_poison = 1u;
+    const bool ctrl_ok = owner->ops.lane_snapshot(owner->hw_context, 0x3d8u, &ctrl) == 0 &&
+        lilac_backlight_lane_ee0_clean(ctrl, 0x3d8u, nullptr, nullptr, nullptr);
+    const bool sink_ok = owner->ops.lane_snapshot(owner->hw_context, 0x3d9u, &sink) == 0 &&
+        lilac_backlight_lane_ee0_clean(sink, 0x3d9u, nullptr, nullptr, &sink_poison);
+    owner->backend.sink_poison = (uint8_t)(sink_poison ? 1u : 0u);
+    if (!ctrl_ok || !sink_ok) {
         owner->active_epoch = 0;
         owner->backend.transaction.uncertain = 1;
         return 0;
@@ -151,10 +154,13 @@ lilac_backlight_owner_write_sink(void *context, uint8_t offset, uint8_t value)
         return -1;
     }
     struct LilacSpmiLaneSnapshot sink = {};
+    uint32_t sink_poison = 1u;
     if (owner->ops.lane_snapshot(owner->hw_context, 0x3d9u, &sink) != 0 ||
-        !lilac_backlight_lane_ee0_clean(sink, 0x3d9u, nullptr, nullptr, nullptr)) {
+        !lilac_backlight_lane_ee0_clean(sink, 0x3d9u, nullptr, nullptr, &sink_poison)) {
+        owner->backend.sink_poison = (uint8_t)(sink_poison ? 1u : 0u);
         return -1;
     }
+    owner->backend.sink_poison = 0u;
     return 0;
 }
 
@@ -210,6 +216,11 @@ lilac_backlight_owner_prepare(struct lilac_backlight_owner_state *owner,
     owner->backend.verified_ceiling = LILAC_BACKLIGHT_VERIFIED_CEILING;
     owner->backend.transaction.uncertain = 0u;
     owner->backend.busy = false;
+    owner->backend.last_mapped_duty = snap.duty[0];
+    owner->backend.last_duty0 = snap.duty[0];
+    owner->backend.last_duty1 = snap.duty[1];
+    owner->backend.last_fault = snap.faults;
+    owner->backend.sink_poison = 0u;
     owner->initialized = true;
     out_range->minimum = 0u;
     out_range->maximum = LILAC_BACKLIGHT_VERIFIED_CEILING;
@@ -226,16 +237,16 @@ lilac_backlight_owner_selftest(struct lilac_backlight_owner_state *owner,
     }
     *report = {};
     const struct lilac_backlight_request req_zero = {0u, 0u, 0u, false};
-    const struct lilac_backlight_request req_fade = {range.value, 1u, 0u, false};
-    const struct lilac_backlight_request req_level = {range.value, 0u, 1u, true};
+    const struct lilac_backlight_request req_fade = {range.value, 16384u, 0u, false};
+    const struct lilac_backlight_request req_level = {range.value, 0u, range.value, true};
     const struct lilac_backlight_request req_over = {LILAC_BACKLIGHT_VERIFIED_CEILING + 1u, 0u, 0u, false};
     report->reject_zero = lilac_backlight_apply_nonzero(&owner->backend, range, req_zero);
-    report->reject_fade = lilac_backlight_apply_nonzero(&owner->backend, range, req_fade);
-    report->reject_level = lilac_backlight_apply_nonzero(&owner->backend, range, req_level);
+    report->accept_fade = lilac_backlight_apply_nonzero(&owner->backend, range, req_fade);
+    report->accept_level = lilac_backlight_apply_nonzero(&owner->backend, range, req_level);
     report->reject_over = lilac_backlight_apply_nonzero(&owner->backend, range, req_over);
     if (report->reject_zero != LILAC_BACKLIGHT_POWER_PATH_REQUIRED ||
-        report->reject_fade != LILAC_BACKLIGHT_FADE_PATH_REQUIRED ||
-        report->reject_level != LILAC_BACKLIGHT_LEVEL_PATH_REQUIRED ||
+        report->accept_fade != LILAC_BACKLIGHT_DUTY_VERIFIED ||
+        report->accept_level != LILAC_BACKLIGHT_DUTY_VERIFIED ||
         report->reject_over != LILAC_BACKLIGHT_BAD_REQUEST) {
         owner->active_epoch = 0u;
         owner->backend.transaction.uncertain = 1u;
@@ -245,7 +256,7 @@ lilac_backlight_owner_selftest(struct lilac_backlight_owner_state *owner,
     report->dim_target = (range.value == LILAC_BACKLIGHT_SELFTEST_DIM_DUTY)
         ? (uint16_t)LILAC_BACKLIGHT_SELFTEST_ALT_DUTY
         : (uint16_t)LILAC_BACKLIGHT_SELFTEST_DIM_DUTY;
-    const struct lilac_backlight_request req_dim = {report->dim_target, 0u, 0u, false};
+    const struct lilac_backlight_request req_dim = {report->dim_target, 0u, report->dim_target, true};
     report->dim_result = lilac_backlight_apply_nonzero(&owner->backend, range, req_dim);
     report->dim_snapshot = lilac_wled_capture(lilac_backlight_owner_read, owner);
     struct LilacSpmiLaneSnapshot lane = {};
@@ -265,7 +276,7 @@ lilac_backlight_owner_selftest(struct lilac_backlight_owner_state *owner,
     }
 
     report->restore_target = (uint16_t)range.value;
-    const struct lilac_backlight_request req_restore = {report->restore_target, 0u, 0u, false};
+    const struct lilac_backlight_request req_restore = {report->restore_target, 16384u, report->restore_target, true};
     report->restore_result = lilac_backlight_apply_nonzero(&owner->backend, range, req_restore);
     report->restore_snapshot = lilac_wled_capture(lilac_backlight_owner_read, owner);
     lane = {};

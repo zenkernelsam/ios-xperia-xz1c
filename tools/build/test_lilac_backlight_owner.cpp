@@ -131,7 +131,7 @@ static void test_nominal_prepare_selftest_and_boundaries()
     struct lilac_backlight_selftest_report report = {};
     if (!lilac_backlight_owner_selftest(&owner, range, &report)) {
         fprintf(stderr, "selftest failed: z=%d f=%d l=%d o=%d dim=%d d0=%u d1=%u res=%d r0=%u r1=%u writes=%d\n",
-            (int)report.reject_zero, (int)report.reject_fade, (int)report.reject_level, (int)report.reject_over,
+            (int)report.reject_zero, (int)report.accept_fade, (int)report.accept_level, (int)report.reject_over,
             (int)report.dim_result, report.dim_snapshot.duty[0], report.dim_snapshot.duty[1],
             (int)report.restore_result, report.restore_snapshot.duty[0], report.restore_snapshot.duty[1], hw.writes);
         assert(false);
@@ -149,15 +149,26 @@ static void test_nominal_prepare_selftest_and_boundaries()
     assert(hw.write_log[4].first == 0xd947u && hw.write_log[4].second == 0x0fu);
     assert(hw.write_log[5].first == 0xd947u && hw.write_log[5].second == 0x00u);
 
-    /* Boundary: brightness=1 clamps to 16 (0.4% hardware floor) */
-    const struct lilac_backlight_request req_min = {1u, 0u, 0u, false};
+    /* Stage 3: has_level=1 and fade>0 drive real hardware duty transitions */
+    const struct lilac_backlight_request req_level_fade = {1024u, 32768u, 1024u, true};
+    assert(lilac_backlight_apply_nonzero(&owner.backend, range, req_level_fade) == LILAC_BACKLIGHT_DUTY_VERIFIED);
+    assert(hw.duty0 == 1024u && hw.duty1 == 1024u && owner.backend.last_mapped_duty == 1024u &&
+           owner.backend.last_duty0 == 1024u && owner.backend.last_duty1 == 1024u &&
+           owner.backend.last_fault == 0u && owner.backend.sink_poison == 0u);
+
+    /* Boundary: brightness=1 with has_level=1 clamps to 16 (0.4% hardware floor) */
+    const struct lilac_backlight_request req_min = {1u, 16384u, 1u, true};
     assert(lilac_backlight_apply_nonzero(&owner.backend, range, req_min) == LILAC_BACKLIGHT_DUTY_VERIFIED);
     assert(hw.duty0 == 16u && hw.duty1 == 16u);
 
     /* Boundary: brightness=2048 hits exact conservative ceiling */
-    const struct lilac_backlight_request req_max = {2048u, 0u, 0u, false};
+    const struct lilac_backlight_request req_max = {2048u, 65536u, 2048u, true};
     assert(lilac_backlight_apply_nonzero(&owner.backend, range, req_max) == LILAC_BACKLIGHT_DUTY_VERIFIED);
     assert(hw.duty0 == 2048u && hw.duty1 == 2048u);
+
+    /* brightness==0 remains refused even with has_level=1 / fade>0 */
+    const struct lilac_backlight_request req_zero_meta = {0u, 16384u, 0u, true};
+    assert(lilac_backlight_apply_nonzero(&owner.backend, range, req_zero_meta) == LILAC_BACKLIGHT_POWER_PATH_REQUIRED);
 
     /* Allowlist negative checks */
     assert(!lilac_backlight_write_sink_allowed(0x46u));
@@ -182,8 +193,8 @@ static void test_boot_sync_variants_and_failures()
         assert(lilac_backlight_owner_selftest(&owner, range, &report));
         assert(report.passed);
         assert(report.reject_zero == LILAC_BACKLIGHT_POWER_PATH_REQUIRED);
-        assert(report.reject_fade == LILAC_BACKLIGHT_FADE_PATH_REQUIRED);
-        assert(report.reject_level == LILAC_BACKLIGHT_LEVEL_PATH_REQUIRED);
+        assert(report.accept_fade == LILAC_BACKLIGHT_DUTY_VERIFIED);
+        assert(report.accept_level == LILAC_BACKLIGHT_DUTY_VERIFIED);
         assert(report.reject_over == LILAC_BACKLIGHT_BAD_REQUEST);
         assert(report.dim_target == 1024u && report.dim_snapshot.duty[0] == 1024u && report.dim_snapshot.duty[1] == 1024u);
         assert(report.restore_target == 1989u && report.restore_snapshot.duty[0] == 1989u && report.restore_snapshot.duty[1] == 1989u);
@@ -208,7 +219,7 @@ static void test_boot_sync_variants_and_failures()
         assert(lilac_backlight_owner_prepare(&owner, &kOps, &hw, &range, &snap));
         struct lilac_backlight_selftest_report report = {};
         assert(!lilac_backlight_owner_selftest(&owner, range, &report));
-        assert(report.dim_result == LILAC_BACKLIGHT_NOT_READY);
+        assert(report.accept_fade == LILAC_BACKLIGHT_NOT_READY);
         assert(hw.writes == 0);
         assert(owner.active_epoch == 0u && owner.backend.transaction.uncertain == 1u);
     }
