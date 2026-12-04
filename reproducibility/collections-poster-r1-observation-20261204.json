@@ -1,0 +1,207 @@
+{
+  "date": "2026-12-04",
+  "device": "BH905ND69G",
+  "kernel": {
+    "version": 732,
+    "sha256": "f1d485a4f0306bcef003783ea9b2338188a6c8b65a4300fb207acbb15e9b387b"
+  },
+  "source_commits": {
+    "r1_implementation": "e0f37b2111427996bfc98ed99dfb279e739f78b2",
+    "r1_admission_and_gates": "4dd9fd0c57b3c12a1f92b2137da57802b8fe2721"
+  },
+  "offline_gl5_verification": {
+    "image": "assets/root-build/ipsw-x/ios16-root-lilac-gl5.simg",
+    "image_bytes": 12195431400,
+    "image_modified": false,
+    "bundle_identifier": "com.apple.WallpaperKit.CollectionsPoster",
+    "executable_name": "CollectionsPoster",
+    "binary_path": "/System/Library/PrivateFrameworks/WallpaperKit.framework/PlugIns/CollectionsPoster.appex/CollectionsPoster",
+    "binary_bytes": 175552,
+    "extension_point": "com.apple.posterkit.provider",
+    "linked_frameworks": [
+      "BaseBoard",
+      "ExtensionFoundation",
+      "ExtensionKit",
+      "Foundation",
+      "PosterKit",
+      "SwiftUI",
+      "WallpaperKit"
+    ],
+    "wallpaper_7400": {
+      "name": "WWDC 2022",
+      "family": "WWDC22",
+      "type": "LayeredAnimation",
+      "directory_variants": [
+        "/Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers/7400.WWDC_2022-375w-812h@3x~iphone.wallpaper",
+        "/Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers/7400.WWDC_2022-430w-932h@3x~iphone.wallpaper"
+      ],
+      "ca_packages": [
+        "Background.ca",
+        "Foreground.ca",
+        "Floating.ca"
+      ],
+      "heic_assets": [
+        "Head.HEIC",
+        "Head Mask.HEIC",
+        "Leg.HEIC",
+        "Body.HEIC",
+        "Arm.HEIC"
+      ]
+    },
+    "r5_serial_exec_evidence": {
+      "exec_count": 2,
+      "second_exec_iosurface": "SWEET SURF: CollectionsPoster create id 26 1x1 fmt 0x42475241 bpe 4 bpr 16 planes 0 size 16384 keys 11 -> 0x0"
+    }
+  },
+  "ram_package": {
+    "directory": "build/collections-poster-r1-20261204/ram",
+    "gles_library_sha256": "e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e",
+    "metal_library_sha256": "19a08083833851d5a13016473ec3c3db98629d6ce6fc928b70947af114abee49",
+    "metal_source_map_sha256": "41bdf3e49258c8cf6d57a69beb99d15dec0e1404aec2509725c386941e0f25ee",
+    "geocompat_library_sha256": "ee7a3207f26af5e9106cbd98c74392153b11a2d345386964db131110a2a6153c",
+    "observer_library_sha256": "86902a84d2424312915f5da232fd90d86504ad3ced72c688366731cb7347421e",
+    "observer_library_bytes": 108080,
+    "observer_arch": "arm64",
+    "blob_sha256": "165d570376af1bb5fa3d33e98192b54aea4c6e63665f11904c968ec9f2dc2ad7",
+    "blob_bytes": 4255741,
+    "manifest_sha256": "653476e0e4bc1cbe88918542e92f072db7d0353f360058645f70fb295f6d7372",
+    "raw_sha256": "d5ba4442dcf2e1a17c605b62642321354c90fa3e2d6b4a1663bd5774422b2486",
+    "program_cache_scope_identity": "e8bc5ec11770891598a0eff837ff303567977da68a81af6d1cf89b271a66a972",
+    "prior_native_token": "66a0459acc20c392",
+    "prior_native_raw_sha256": "ddf4b1b96b4a6949e0cb3179c8d7e701cef5c719afaaf267bb088f70b3551731"
+  },
+  "pre_run_fastboot_health": {
+    "directory": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\lilac-fastboot-health-20261204-cp-r1",
+    "continuous_healthy_seconds": 30.64,
+    "download_commands": 0,
+    "boot_commands": 0,
+    "reset_commands": 0,
+    "result": "PASS"
+  },
+  "cpu_admission": {
+    "bundle": "build/collections-poster-r1-20261204/cpu-r1",
+    "bundle_image_sha256": "7961011cec4179e65b62e2ff09168d7f6fbefc25ff0e3b2ec0f897c45b15b90c",
+    "token": "f9de3b95b9ab5d27",
+    "request_sha256": "f6941d4eb67de54163d973daf90772c4b8b14f7d158bafea2ac373231d5a371e",
+    "launch_directory": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\lilac-collections-poster-r1-cpu-r1-launch-20261204",
+    "run_directory": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\lilac-v732-collections-poster-r1-cpu-r1-live-20261204",
+    "supervisor_pid": 45028,
+    "decision": "PASS",
+    "reason": "GOALS_STABLE",
+    "result": "PASS",
+    "raw_sha256": "9c2916af27cb2553893ecaf5a63aba32c60205e90bb275eb4323aa9ba72772f8",
+    "raw_bytes": 344584,
+    "checkpoint_bytes": 341028,
+    "console_status": {
+      "events": 158,
+      "tx": 2046,
+      "rx": 29,
+      "log": 12285,
+      "dropped": 0
+    },
+    "return_complete": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "current_token": "f9de3b95b9ab5d27",
+      "checkpoint_bytes": 341028,
+      "log_bytes": 344584,
+      "log_sha256": "9c2916af27cb2553893ecaf5a63aba32c60205e90bb275eb4323aa9ba72772f8",
+      "require_final_drain": true,
+      "marker_positions": [
+        3,
+        14,
+        69,
+        71
+      ],
+      "final_reset_marker_seen": true
+    },
+    "reset_ack": true,
+    "reset_to_fastboot_seconds": 37.61,
+    "supervisor_phase": "finished",
+    "supervisor_exit_code": 0
+  },
+  "gpu_collections_poster_observation": {
+    "bundle": "build/collections-poster-r1-20261204/gpu-r1",
+    "bundle_image_sha256": "9bed6fc3e50d821953e557184d281b82b2b19318627cbddf918ed901a9098bb8",
+    "token": "a850c76f7a87e385",
+    "request_sha256": "115356544e1cf5a90f97bfd2c452ae8c39961effdcad0585a7c519cb05ed2781",
+    "launch_directory": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\lilac-collections-poster-r1-gpu-r1-launch-20261204",
+    "run_directory": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\lilac-v732-collections-poster-r1-gpu-r1-live-20261204",
+    "supervisor_pid": 56160,
+    "decision": "REVISE",
+    "reason": "METAL_DISCOVERY_PROBE_FAILED",
+    "result": "REVISE",
+    "raw_sha256": "f1266f87616c50c2a7e0d88ed77c804d2f549771b6322ce2493f9a9b6d8c7610",
+    "raw_bytes": 305120,
+    "checkpoint_bytes": 297622,
+    "console_status": {
+      "events": 160,
+      "tx": 2046,
+      "rx": 29,
+      "log": 12293,
+      "dropped": 0
+    },
+    "return_complete": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "current_token": "a850c76f7a87e385",
+      "checkpoint_bytes": 297622,
+      "log_bytes": 305120,
+      "log_sha256": "f1266f87616c50c2a7e0d88ed77c804d2f549771b6322ce2493f9a9b6d8c7610",
+      "require_final_drain": true,
+      "marker_positions": [
+        4,
+        15,
+        129,
+        131
+      ],
+      "final_reset_marker_seen": true
+    },
+    "reset_ack": true,
+    "reset_to_fastboot_seconds": 38.203,
+    "supervisor_phase": "finished",
+    "supervisor_exit_code": 1,
+    "old_failed_bundle_not_resent": true,
+    "decoded_collections_poster_observation": {
+      "target_process": "CollectionsPoster",
+      "exec_count": 1,
+      "observer_installed_count": 1,
+      "configs": [
+        {
+          "pid": 231,
+          "revision": 1,
+          "installed": 14,
+          "expected": 17,
+          "max_per_api": 16,
+          "read_only": true
+        }
+      ],
+      "classes": {
+        "SweetMTLDevice": true,
+        "SweetMTLCommandBuffer": true,
+        "CAPackage": true,
+        "CIContext": true,
+        "UIImage": true,
+        "PRRenderer": true,
+        "PUIImageEncoder": false,
+        "WKLayeredAnimationWallpaper": true
+      },
+      "pui_methods": [],
+      "event_count": 0,
+      "counts_by_kind": {},
+      "events": [],
+      "surf_lines": [],
+      "exception_lines": [],
+      "max_cp_line_bytes": 94,
+      "read_only": true
+    },
+    "discovery_failure_line": "|CollectionsPoster| SWEET METAL DISCOVERY failure reason=Original registry probe is scoped to AegirPoster",
+    "key_findings": [
+      "CollectionsPoster (PID 231) cleanly loaded the read-only r1 observer via DYLD_INSERT_LIBRARIES=/dev/sglram/e with max_cp_line_bytes=94 (<=200B budget, zero kernel line-chunking truncation).",
+      "14/17 read-only hooks installed cleanly on real iOS 16.7.16 ABI: SweetMTLDevice (6), SweetMTLCommandBuffer (2), CAPackage (1), CIContext (1), UIImage (2), PRRenderer (2).",
+      "7/8 probed classes were present at constructor time (SweetMTLDevice, SweetMTLCommandBuffer, CAPackage, CIContext, UIImage, PRRenderer, WKLayeredAnimationWallpaper); PUIImageEncoder was absent (present=0), indicating ASTC/ATX encoding either runs in PosterBoard or lazy-loads PaperBoardUI later.",
+      "Pinned MetalResources.dylib (19a08083...) hard-scopes SweetMTLCreateRegisteredDevice() to AegirPoster, emitting \"SWEET METAL DISCOVERY failure reason=Original registry probe is scoped to AegirPoster\" and triggering an early REVISE (METAL_DISCOVERY_PROBE_FAILED) at ~30s before the 2nd CollectionsPoster exec, 120s swipe, and 150s scanout."
+    ],
+    "next_step": "Build collections-poster-r2 without calling AegirPoster-scoped SweetMTLCreateRegisteredDevice() during pure read-only observation (or omit --register-device for CollectionsPoster observer mode) so CollectionsPoster completes its full 150s boot + 2nd exec + 120s swipe + 150s scanout cycle and captures CAPackage/UIImage/CIContext/PRRenderer/Metal call traces for wallpaper 7400."
+  }
+}
