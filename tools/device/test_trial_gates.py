@@ -12,7 +12,7 @@ from clock_evidence import verify as verify_clock
 from owner_metadata import verify as verify_owner
 from gpu_pixels import verify as verify_gpu
 from run_trial import DiagnosticPolicy, prerequisites
-from package_trial import validate_wled_gpu_ram,validate_wled_gpu_record
+from package_trial import validate_wled_gpu_ram,validate_wled_gpu_record,wallpaper_shim_environment
 from diagnostic_candidate import WLED_KERNEL_SHA, WLED_MARKER, WLED_VERSION, configuration, verify_record, verify_wled_kernel
 from ram_library import require_same_library,load as load_ram
 from readonly_pixels import verify as verify_readonly,expected_hash as readonly_hash
@@ -20,6 +20,30 @@ from exception_evidence import inspect_scope,verify_renderer
 
 
 class Gates(unittest.TestCase):
+    def test_wallpaper_shim_r1_permanent_gles_ram_and_env_coexistence(self):
+        base='sweetenv=backboardd:DYLD_INSERT_LIBRARIES=/dev/sglram/m,SWEETGL_TRACE=1,SWEETGL_TEST=1;SpringBoard:DYLD_INSERT_LIBRARIES=/dev/sglram/g,GEO_FIX=1,GEO_GRID=1'
+        self.assertEqual(wallpaper_shim_environment(base),base+';CollectionsPoster:DYLD_INSERT_LIBRARIES=/dev/sglram/w')
+        coexist=base+';CollectionsPoster:DYLD_INSERT_LIBRARIES=/dev/sglram/e'
+        self.assertEqual(wallpaper_shim_environment(coexist),base+';CollectionsPoster:DYLD_INSERT_LIBRARIES=/dev/sglram/w:/dev/sglram/e')
+        self.assertEqual(wallpaper_shim_environment(wallpaper_shim_environment(coexist)),base+';CollectionsPoster:DYLD_INSERT_LIBRARIES=/dev/sglram/w:/dev/sglram/e')
+        path=Path(__file__).resolve().parents[2]/'build/wallpaper-shim-r1-20261205/ram/manifest.json'
+        if not path.is_file():self.skipTest('wallpaper-shim-r1 RAM unavailable')
+        raw=path.read_bytes();package=json.loads(raw)
+        binding=dict(library_sha256=package['library_sha256'],blob_sha256=package['blob_sha256'],manifest_sha256=hashlib.sha256(raw).hexdigest())
+        self.assertEqual(validate_wled_gpu_ram(package,binding),'gles')
+        for key,value in [('revision',2),('target_process','AegirPoster'),
+            ('selector','+[WKWallpaperBundle other:]'),('target_logical_screen_class','393w-852h@3x~iphone'),
+            ('preserves_display_geometry',False),('zero_log',False),('host_asan_ubsan_passed',False),
+            ('library_sha256','0'*64)]:
+            bad=copy.deepcopy(package);bad['wallpaper_shim_binding'][key]=value
+            with self.subTest(field=key),self.assertRaises(AssertionError):validate_wled_gpu_ram(bad,binding)
+        bad=copy.deepcopy(package);bad['wallpaper_shim_alias_w_verified']=False
+        with self.assertRaises(AssertionError):validate_wled_gpu_ram(bad,binding)
+        for key in ('blob_sha256','manifest_sha256','library_sha256'):
+            bad=dict(binding);bad[key]='0'*64
+            with self.subTest(binding=key),self.assertRaises(AssertionError):validate_wled_gpu_ram(package,bad)
+        with self.assertRaises(AssertionError):
+            validate_wled_gpu_record(dict(version=WLED_VERSION,kernel_sha256=WLED_KERNEL_SHA),package,binding)
     def test_wallpaper_screenclass_r1_shim_validates_exact_contract_and_preserves_geometry(self):
         path=Path(__file__).resolve().parents[2]/'build/wallpaper-screenclass-r1-20261204/ram/manifest.json'
         if not path.is_file():self.skipTest('wallpaper-screenclass-r1 RAM unavailable')

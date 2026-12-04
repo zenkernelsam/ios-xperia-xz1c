@@ -20,6 +20,18 @@ def observer_environment(word,target):
     assert word.count(original)==1 and 'AegirPoster:' not in word and 'CollectionsPoster:' not in word
     return word.replace(original,original+':/dev/sglram/e')
 
+def wallpaper_shim_environment(word):
+    assert word.startswith('sweetenv=')
+    prefix='CollectionsPoster:DYLD_INSERT_LIBRARIES='
+    if prefix in word:
+        idx=word.index(prefix)+len(prefix)
+        end=word.find(';',idx)
+        if end==-1:end=len(word)
+        libs=word[idx:end].split(':')
+        if '/dev/sglram/w' not in libs:libs=['/dev/sglram/w',*libs]
+        return word[:idx]+':'.join(libs)+word[end:]
+    return word+';CollectionsPoster:DYLD_INSERT_LIBRARIES=/dev/sglram/w'
+
 def observer_log_binding(package):
     observer=package.get('exception_observer')
     if not observer:return None
@@ -87,6 +99,9 @@ def validate_wled_gles_ram(package, binding):
         ('e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e',
          '49b6bd0547405cf3632104f8dcaf4c9fe3a29a4df4f09b870414c515c44e8c47',
          'e290bb172be6b0840af1c41ce650b027416dcc24a1f562d8cef743051b898265'),
+        ('e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e',
+         REVIEWED_WALLPAPER_SHIM_R1_BLOB,
+         REVIEWED_WALLPAPER_SHIM_R1_MANIFEST),
     ), 'v731 GLES9 RAM identity is not admitted'
     if binding['library_sha256']=='d1f5075c0f35eac56f3d1976775700a36da49bc1c6cb84c7493377592aa31a0b':
         assert frontend['ordered_XR_image_barrier_revision']==1
@@ -113,6 +128,17 @@ def validate_wled_gles_ram(package, binding):
         validate_callee_compiler_binding(frontend)
     if binding['library_sha256']=='e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e':
         validate_ca_current_slots_binding(frontend)
+    if binding['blob_sha256']==REVIEWED_WALLPAPER_SHIM_R1_BLOB:
+        assert package.get('wallpaper_shim_alias_w_verified') is True
+        wshim=package['wallpaper_shim_binding']
+        assert wshim['revision']==1 and wshim['target_process']=='CollectionsPoster'
+        assert wshim['selector']=='+[WKWallpaperBundle shouldLoadWallpaperBundleAtURL:]'
+        assert wshim['target_logical_screen_class']=='375w-812h@3x~iphone'
+        assert wshim['preserves_display_geometry'] is True and wshim['zero_log'] is True
+        assert wshim['host_asan_ubsan_passed'] is True
+        assert wshim['library_sha256']==REVIEWED_WALLPAPER_SHIM_R1_LIB
+    else:
+        assert 'wallpaper_shim_binding' not in package
 
 REVIEWED_CONTAINER_BLOB='179cff306c0d3fe7c6e8a606a7db486a403a7404deed9d9c4fddc48fd8e11e35'
 REVIEWED_CONTAINER_R3_BLOB='949336c2058a5e3d0c38db9f69f6e8a7ccd1b3df6d17d9c2ffe0636b58380ffb'
@@ -122,6 +148,9 @@ REVIEWED_CONTAINER_BLOBS=(REVIEWED_CONTAINER_BLOB,REVIEWED_CONTAINER_R3_BLOB,REV
 REVIEWED_COLLECTIONS_POSTER_R1_BLOB='165d570376af1bb5fa3d33e98192b54aea4c6e63665f11904c968ec9f2dc2ad7'
 REVIEWED_COLLECTIONS_POSTER_R2_BLOB='261910059321add72d7b31b449d7037bd0f0443d6efa124b37d23982c306ab8c'
 REVIEWED_WALLPAPER_SCREENCLASS_R1_BLOB='365c5096496d4d1a0b6fba1953b0cdb7bd108c6be2afba04dd5ebd6d67a25a7c'
+REVIEWED_WALLPAPER_SHIM_R1_BLOB='44fff63278d3229bf66708de882e53b5cc870f77ede891c1d4798e69b7f5e8ea'
+REVIEWED_WALLPAPER_SHIM_R1_MANIFEST='1b65c55c16a5d5d6e7facf04c7cc42e1b8aed8aff8ba3caec52b75696a1527cf'
+REVIEWED_WALLPAPER_SHIM_R1_LIB='f2052303ee01458647c5ad6b3238930d70d992a676930ffeec4c15ca8d2fb7d7'
 
 def validate_wled_gpu_ram(package, binding):
     if package.get('exception_observer',{}).get('poster_container_snapshot_revision'):
@@ -552,7 +581,7 @@ def validate_wled_gpu_ram(package, binding):
 
 def validate_wled_gpu_record(record, package, binding):
     stage=validate_wled_gpu_ram(package,binding)
-    if binding['blob_sha256'] in ('c6aab7f471247d3e8da7bebf3ac6a1885b9c9625ab9b02ee95413478d6ce2959','10b9da760c42fe3524d3f6ff59b119b9771d0e43d2c0f5193af9cb9f9b7be74e','30a5bf63ddfa56fb9587c4308c6eb92525616c69ac4d062ada88ce6cb1ff00b7','6bfe39ba8aa094fc9235181cd7ba633ea8ac7629a69bd5f8f3ab947b0d62f2e3','49b6bd0547405cf3632104f8dcaf4c9fe3a29a4df4f09b870414c515c44e8c47','d4b7185fb1aff42b7ed09e686be0d1e454974c08bad6a999d6cbcfe420560b0b','2234fdec29ad5d8b8cc86728eba858988ecc26329d6cb70e5bfac648633ac79c','6da9e8801d0adfd883b35969d87a3bddaa7e982e56742940b24ee9ee0aa3a2e0',REVIEWED_COLLECTIONS_POSTER_R1_BLOB,REVIEWED_COLLECTIONS_POSTER_R2_BLOB,REVIEWED_WALLPAPER_SCREENCLASS_R1_BLOB):
+    if binding['blob_sha256'] in ('c6aab7f471247d3e8da7bebf3ac6a1885b9c9625ab9b02ee95413478d6ce2959','10b9da760c42fe3524d3f6ff59b119b9771d0e43d2c0f5193af9cb9f9b7be74e','30a5bf63ddfa56fb9587c4308c6eb92525616c69ac4d062ada88ce6cb1ff00b7','6bfe39ba8aa094fc9235181cd7ba633ea8ac7629a69bd5f8f3ab947b0d62f2e3','49b6bd0547405cf3632104f8dcaf4c9fe3a29a4df4f09b870414c515c44e8c47','d4b7185fb1aff42b7ed09e686be0d1e454974c08bad6a999d6cbcfe420560b0b','2234fdec29ad5d8b8cc86728eba858988ecc26329d6cb70e5bfac648633ac79c','6da9e8801d0adfd883b35969d87a3bddaa7e982e56742940b24ee9ee0aa3a2e0',REVIEWED_COLLECTIONS_POSTER_R1_BLOB,REVIEWED_COLLECTIONS_POSTER_R2_BLOB,REVIEWED_WALLPAPER_SCREENCLASS_R1_BLOB,REVIEWED_WALLPAPER_SHIM_R1_BLOB):
         assert record['version']==LOG_VERSION and record['kernel_sha256']==LOG_KERNEL_SHA
     assert 'thread_sample_observation' not in record, 'v731 GPU trials exclude thread sampling'
     if 'swipe_observation' in record:
@@ -588,7 +617,11 @@ def validate_wled_gpu_record(record, package, binding):
     spring=';SpringBoard:DYLD_INSERT_LIBRARIES=/dev/sglram/g,GEO_FIX=1'
     spring+=',GEO_GRID=1' if grid.get('revision')!=2 else ''
     aegir=f";{package['exception_observer']['target_process']}:DYLD_INSERT_LIBRARIES=/dev/sglram/e" if stage=='poster' else ''
-    assert env==['sweetenv=backboardd:'+backboard+spring+aegir], 'v731 GPU needs exact probe and geometry environment'
+    expected_env='sweetenv=backboardd:'+backboard+spring+aegir
+    if package.get('wallpaper_shim_binding'):
+        expected_env=wallpaper_shim_environment(expected_env)
+    assert record.get('wallpaper_shim_binding')==package.get('wallpaper_shim_binding')
+    assert env==[expected_env], 'v731 GPU needs exact probe and geometry environment'
 
 def assemble_image(header,shim,payload):
     result=bytearray(header);struct.pack_into('<I',result,16,len(payload))
@@ -735,6 +768,9 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
             # Include the process that produces required geometry records.
             # A background native probe does not observe original Aegir calls.
             words.append('sweetnull='+','.join(observer_log_binding(package)['processes']))
+        if mode=='gpu' and package.get('wallpaper_shim_binding'):
+            words=[w for w in words if w not in ('sweetgpuasync=1','-noprogress','keepsyms=1')]
+            words=[wallpaper_shim_environment(w) if w.startswith('sweetenv=') else w for w in words]
     if screen_evidence:
         assert version>=730, 'Full screenshots require the separately audited v730 reader'
         # Replace periodic diagnostic dumps with an explicit full snapshot; keep
@@ -814,6 +850,7 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
         m.update(ram_package=str(Path(ram_package).resolve()),ram_library_binding=library_binding)
         if 'exception_observer' in package:m['exception_observer']=package['exception_observer']
         if 'metal_resources' in package:m['metal_resources']=package['metal_resources']
+        if 'wallpaper_shim_binding' in package:m['wallpaper_shim_binding']=package['wallpaper_shim_binding']
         if mode=='gpu' and package.get('exception_observer'):m['process_log_binding']=observer_log_binding(package)
     if owner_interval is not None:
         m['owner_observation_interval_seconds']=owner_interval
