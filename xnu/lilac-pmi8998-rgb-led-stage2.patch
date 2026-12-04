@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..9222dc7
 --- /dev/null
 +++ b/bsd/dev/LilacRgbLedStage2.h
-@@ -0,0 +1,229 @@
+@@ -0,0 +1,231 @@
 +/* SPDX-License-Identifier: BSD-2-Clause
 + * PMI8998 RGB Tri-LED (0x3d0) + LPG (0x3b3/0x3b4/0x3b5) Stage 2 controlled driver.
 + * Hard guardrails: PPID/reg allowlist, pre/post own==0 && psn==0, PWM 0..63,
@@ -14,7 +14,9 @@ index 0000000..9222dc7
 +
 +#include <stdbool.h>
 +#include <stdint.h>
++#ifndef KERNEL_BUILD
 +#include <stdio.h>
++#endif
 +
 +enum {
 +	LILAC_RGB_PPID_TRI  = 0x3d0u,

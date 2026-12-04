@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..04234fa
 --- /dev/null
 +++ b/bsd/dev/LilacHapticsStage2.h
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,170 @@
 +/* SPDX-License-Identifier: BSD-2-Clause
 + * PMI8998 QPNP Haptics (0x3c0) Stage 2 controlled LRA short-pulse driver.
 + * Hard guardrails: PPID 0x3c0 only, own==0 && psn==0 && LRA mode (CFG1 bit0==0),
@@ -15,7 +15,9 @@ index 0000000..04234fa
 +
 +#include <stdbool.h>
 +#include <stdint.h>
++#ifndef KERNEL_BUILD
 +#include <stdio.h>
++#endif
 +
 +enum {
 +	LILAC_HAP_PPID         = 0x3c0u,
