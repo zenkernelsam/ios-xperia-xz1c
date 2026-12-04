@@ -1,0 +1,349 @@
+diff --git a/bsd/dev/LilacRgbLedStage2.h b/bsd/dev/LilacRgbLedStage2.h
+new file mode 100644
+index 0000000..9222dc7
+--- /dev/null
++++ b/bsd/dev/LilacRgbLedStage2.h
+@@ -0,0 +1,229 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * PMI8998 RGB Tri-LED (0x3d0) + LPG (0x3b3/0x3b4/0x3b5) Stage 2 controlled driver.
++ * Hard guardrails: PPID/reg allowlist, pre/post own==0 && psn==0, PWM 0..63,
++ * boot save-write-readback-restore self-test, bounded <=180B single-line log.
++ */
++#ifndef LILAC_RGB_LED_STAGE2_H
++#define LILAC_RGB_LED_STAGE2_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++
++enum {
++	LILAC_RGB_PPID_TRI  = 0x3d0u,
++	LILAC_RGB_PPID_B    = 0x3b3u,
++	LILAC_RGB_PPID_G    = 0x3b4u,
++	LILAC_RGB_PPID_R    = 0x3b5u,
++	LILAC_RGB_MAX_PWM   = 63u,
++	LILAC_RGB_LINE_MAX  = 180u,
++
++	LILAC_LPG_REG_PWM_LSB = 0x44u,
++	LILAC_LPG_REG_PWM_MSB = 0x45u,
++	LILAC_LPG_REG_EN_CTL  = 0x46u,
++	LILAC_LPG_REG_SYNC    = 0x47u,
++	LILAC_TRI_REG_EN_CTL  = 0x46u,
++
++	LILAC_LPG_EN_OUTPUT   = 0x80u,
++	LILAC_LPG_EN_SRC_PWM  = 0x04u,
++	LILAC_TRI_BIT_RED     = 0x80u,
++	LILAC_TRI_BIT_GREEN   = 0x40u,
++	LILAC_TRI_BIT_BLUE    = 0x20u
++};
++
++struct lilac_rgb_hw_ops {
++	int (*lane_check)(void *ctx, unsigned ppid, uint8_t *owner, uint8_t *poison);
++	int (*spmi_read)(void *ctx, unsigned ppid, unsigned offset, uint8_t *out);
++	int (*spmi_write)(void *ctx, unsigned ppid, unsigned addr16, uint8_t val);
++	void (*log_line)(void *ctx, const char *line);
++};
++
++static inline bool
++lilac_rgb_ppid_allowed(unsigned ppid)
++{
++	return ppid == LILAC_RGB_PPID_TRI || ppid == LILAC_RGB_PPID_B ||
++	    ppid == LILAC_RGB_PPID_G || ppid == LILAC_RGB_PPID_R;
++}
++
++static inline bool
++lilac_rgb_reg_allowed(unsigned ppid, unsigned off)
++{
++	if (ppid == LILAC_RGB_PPID_TRI) {
++		return off == LILAC_TRI_REG_EN_CTL;
++	}
++	if (ppid == LILAC_RGB_PPID_B || ppid == LILAC_RGB_PPID_G || ppid == LILAC_RGB_PPID_R) {
++		return off == LILAC_LPG_REG_PWM_LSB || off == LILAC_LPG_REG_PWM_MSB ||
++		    off == LILAC_LPG_REG_EN_CTL || off == LILAC_LPG_REG_SYNC;
++	}
++	return false;
++}
++
++static inline int
++lilac_rgb_lane_ee0_clean(const struct lilac_rgb_hw_ops *ops, void *ctx, unsigned ppid)
++{
++	uint8_t own = 0xffu, psn = 1u;
++	if (!ops || !ops->lane_check || !lilac_rgb_ppid_allowed(ppid)) {
++		return -1;
++	}
++	if (ops->lane_check(ctx, ppid, &own, &psn) != 0) {
++		return -1;
++	}
++	return (own == 0u && psn == 0u) ? 0 : -1;
++}
++
++static inline int
++lilac_rgb_safe_write(const struct lilac_rgb_hw_ops *ops, void *ctx,
++    unsigned ppid, unsigned off, uint8_t val)
++{
++	if (!ops || !ops->spmi_write || !lilac_rgb_reg_allowed(ppid, off)) {
++		return -1;
++	}
++	if (lilac_rgb_lane_ee0_clean(ops, ctx, ppid) != 0) {
++		return -1;
++	}
++	/* 16-bit PMI8998 address selects EXT_WRITEL (opc=0), matching WLED Stage 2. */
++	unsigned addr16 = ((ppid & 0xffu) << 8) | (off & 0xffu);
++	if (ops->spmi_write(ctx, ppid, addr16, val) != 0) {
++		return -1;
++	}
++	return lilac_rgb_lane_ee0_clean(ops, ctx, ppid);
++}
++
++static inline int
++lilac_rgb_set_channel(const struct lilac_rgb_hw_ops *ops, void *ctx,
++    unsigned ppid, unsigned pwm)
++{
++	if (pwm > LILAC_RGB_MAX_PWM) {
++		return -1;
++	}
++	uint8_t en = pwm ? (uint8_t)(LILAC_LPG_EN_OUTPUT | LILAC_LPG_EN_SRC_PWM) : (uint8_t)LILAC_LPG_EN_SRC_PWM;
++	if (lilac_rgb_safe_write(ops, ctx, ppid, LILAC_LPG_REG_PWM_LSB, (uint8_t)(pwm & 0xffu)) != 0 ||
++	    lilac_rgb_safe_write(ops, ctx, ppid, LILAC_LPG_REG_PWM_MSB, 0u) != 0 ||
++	    lilac_rgb_safe_write(ops, ctx, ppid, LILAC_LPG_REG_SYNC, 1u) != 0 ||
++	    lilac_rgb_safe_write(ops, ctx, ppid, LILAC_LPG_REG_EN_CTL, en) != 0) {
++		return -1;
++	}
++	return 0;
++}
++
++static inline int
++lilac_rgb_set(const struct lilac_rgb_hw_ops *ops, void *ctx,
++    unsigned r, unsigned g, unsigned b)
++{
++	if (!ops || r > LILAC_RGB_MAX_PWM || g > LILAC_RGB_MAX_PWM || b > LILAC_RGB_MAX_PWM) {
++		return -1;
++	}
++	if (lilac_rgb_lane_ee0_clean(ops, ctx, LILAC_RGB_PPID_TRI) != 0 ||
++	    lilac_rgb_lane_ee0_clean(ops, ctx, LILAC_RGB_PPID_R) != 0 ||
++	    lilac_rgb_lane_ee0_clean(ops, ctx, LILAC_RGB_PPID_G) != 0 ||
++	    lilac_rgb_lane_ee0_clean(ops, ctx, LILAC_RGB_PPID_B) != 0) {
++		return -1;
++	}
++	if (lilac_rgb_set_channel(ops, ctx, LILAC_RGB_PPID_R, r) != 0 ||
++	    lilac_rgb_set_channel(ops, ctx, LILAC_RGB_PPID_G, g) != 0 ||
++	    lilac_rgb_set_channel(ops, ctx, LILAC_RGB_PPID_B, b) != 0) {
++		return -1;
++	}
++	uint8_t tri_en = (uint8_t)((r ? LILAC_TRI_BIT_RED : 0u) |
++	    (g ? LILAC_TRI_BIT_GREEN : 0u) | (b ? LILAC_TRI_BIT_BLUE : 0u));
++	return lilac_rgb_safe_write(ops, ctx, LILAC_RGB_PPID_TRI, LILAC_TRI_REG_EN_CTL, tri_en);
++}
++
++static inline int
++lilac_rgb_stage2_boot_selftest(const struct lilac_rgb_hw_ops *ops, void *ctx)
++{
++	char line[LILAC_RGB_LINE_MAX];
++	if (!ops || !ops->spmi_read || !ops->spmi_write || !ops->lane_check) {
++		return -1;
++	}
++	if (lilac_rgb_lane_ee0_clean(ops, ctx, LILAC_RGB_PPID_TRI) != 0 ||
++	    lilac_rgb_lane_ee0_clean(ops, ctx, LILAC_RGB_PPID_R) != 0 ||
++	    lilac_rgb_lane_ee0_clean(ops, ctx, LILAC_RGB_PPID_G) != 0 ||
++	    lilac_rgb_lane_ee0_clean(ops, ctx, LILAC_RGB_PPID_B) != 0) {
++		(void)snprintf(line, sizeof(line),
++		    "SWEET RGB S2 BOOT ok=0 reason=lane_guard fault=1 psn=1");
++		if (ops->log_line) ops->log_line(ctx, line);
++		return -1;
++	}
++
++	/* Save original registers (Tri-LED EN + Red LPG 0x3b5). */
++	uint8_t orig_tri = 0, orig_r_lsb = 0, orig_r_msb = 0, orig_r_en = 0;
++	if (ops->spmi_read(ctx, LILAC_RGB_PPID_TRI, LILAC_TRI_REG_EN_CTL, &orig_tri) != 0 ||
++	    ops->spmi_read(ctx, LILAC_RGB_PPID_R, LILAC_LPG_REG_PWM_LSB, &orig_r_lsb) != 0 ||
++	    ops->spmi_read(ctx, LILAC_RGB_PPID_R, LILAC_LPG_REG_PWM_MSB, &orig_r_msb) != 0 ||
++	    ops->spmi_read(ctx, LILAC_RGB_PPID_R, LILAC_LPG_REG_EN_CTL, &orig_r_en) != 0) {
++		(void)snprintf(line, sizeof(line),
++		    "SWEET RGB S2 BOOT ok=0 reason=save_read fault=1 psn=0");
++		if (ops->log_line) ops->log_line(ctx, line);
++		return -1;
++	}
++
++	/* Bounded low-brightness test state on Red channel (pwm=16 <= 63). */
++	uint8_t test_pwm = (orig_r_lsb == 16u) ? 24u : 16u;
++	uint8_t test_tri = (uint8_t)(orig_tri | LILAC_TRI_BIT_RED);
++	uint8_t rb_pwm = 0, rb_tri = 0;
++	int wr_ok = (lilac_rgb_set_channel(ops, ctx, LILAC_RGB_PPID_R, test_pwm) == 0 &&
++	    lilac_rgb_safe_write(ops, ctx, LILAC_RGB_PPID_TRI, LILAC_TRI_REG_EN_CTL, test_tri) == 0 &&
++	    ops->spmi_read(ctx, LILAC_RGB_PPID_R, LILAC_LPG_REG_PWM_LSB, &rb_pwm) == 0 &&
++	    ops->spmi_read(ctx, LILAC_RGB_PPID_TRI, LILAC_TRI_REG_EN_CTL, &rb_tri) == 0);
++	int changed = (wr_ok && rb_pwm == test_pwm && rb_tri == test_tri) ? 1 : 0;
++
++	/* Always restore original registers immediately and verify readback. */
++	int rst_wr = (lilac_rgb_safe_write(ops, ctx, LILAC_RGB_PPID_TRI, LILAC_TRI_REG_EN_CTL, orig_tri) == 0 &&
++	    lilac_rgb_safe_write(ops, ctx, LILAC_RGB_PPID_R, LILAC_LPG_REG_PWM_LSB, orig_r_lsb) == 0 &&
++	    lilac_rgb_safe_write(ops, ctx, LILAC_RGB_PPID_R, LILAC_LPG_REG_PWM_MSB, orig_r_msb) == 0 &&
++	    lilac_rgb_safe_write(ops, ctx, LILAC_RGB_PPID_R, LILAC_LPG_REG_SYNC, 1u) == 0 &&
++	    lilac_rgb_safe_write(ops, ctx, LILAC_RGB_PPID_R, LILAC_LPG_REG_EN_CTL, orig_r_en) == 0);
++	uint8_t post_tri = 0xffu, post_pwm = 0xffu, post_en = 0xffu;
++	int rst_rb = (rst_wr &&
++	    ops->spmi_read(ctx, LILAC_RGB_PPID_TRI, LILAC_TRI_REG_EN_CTL, &post_tri) == 0 &&
++	    ops->spmi_read(ctx, LILAC_RGB_PPID_R, LILAC_LPG_REG_PWM_LSB, &post_pwm) == 0 &&
++	    ops->spmi_read(ctx, LILAC_RGB_PPID_R, LILAC_LPG_REG_EN_CTL, &post_en) == 0 &&
++	    post_tri == orig_tri && post_pwm == orig_r_lsb && post_en == orig_r_en) ? 1 : 0;
++
++	int psn = (lilac_rgb_lane_ee0_clean(ops, ctx, LILAC_RGB_PPID_TRI) != 0 ||
++	    lilac_rgb_lane_ee0_clean(ops, ctx, LILAC_RGB_PPID_R) != 0) ? 1 : 0;
++	int ok = (changed && rst_rb && !psn) ? 1 : 0;
++	(void)snprintf(line, sizeof(line),
++	    "SWEET RGB S2 BOOT ok=%d chg=%d rest=%d orig=%02x/%02x test=%02x/%02x fault=%d psn=%d",
++	    ok, changed, rst_rb, (unsigned)orig_tri, (unsigned)orig_r_lsb,
++	    (unsigned)rb_tri, (unsigned)rb_pwm, ok ? 0 : 1, psn);
++	if (ops->log_line) ops->log_line(ctx, line);
++	return ok ? 0 : -1;
++}
++
++static inline int
++lilac_rgb_parse_u32(const char **p, unsigned *out)
++{
++	const char *s = *p;
++	if (!s || *s < '0' || *s > '9') return 0;
++	unsigned v = 0;
++	while (*s >= '0' && *s <= '9') {
++		if (v > 1000u) return 0;
++		v = v * 10u + (unsigned)(*s - '0');
++		++s;
++	}
++	*p = s;
++	*out = v;
++	return 1;
++}
++
++/* Parse "led <r> <g> <b>" (each 0..63). Returns 1=parsed ok, 0=not ours, -1=rejected. */
++static inline int
++lilac_rgb_parse_cmd(const char *line, unsigned *r, unsigned *g, unsigned *b)
++{
++	if (!line || line[0] != 'l' || line[1] != 'e' || line[2] != 'd') return 0;
++	if (line[3] != ' ') return (line[3] == '\0') ? -1 : 0;
++	const char *p = line + 4;
++	unsigned rv = 0, gv = 0, bv = 0;
++	if (!lilac_rgb_parse_u32(&p, &rv) || *p != ' ') return -1;
++	++p;
++	if (!lilac_rgb_parse_u32(&p, &gv) || *p != ' ') return -1;
++	++p;
++	if (!lilac_rgb_parse_u32(&p, &bv) || *p != '\0') return -1;
++	if (rv > LILAC_RGB_MAX_PWM || gv > LILAC_RGB_MAX_PWM || bv > LILAC_RGB_MAX_PWM) return -1;
++	*r = rv; *g = gv; *b = bv;
++	return 1;
++}
++
++#endif /* LILAC_RGB_LED_STAGE2_H */
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+index b3d176f..a9dbfc0 100644
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -82,6 +82,7 @@ sp_find_apid(unsigned ppid)
+ }
+ 
+ static void sweet_spmi_wave2_readonly_probe(void);
++static void sweet_spmi_rgb_stage2_init(void);
+ 
+ int
+ sweet_spmi_init(void)
+@@ -115,6 +116,7 @@ sweet_spmi_init(void)
+ 	printf("SWEET BATTERY: SPMI arb=%#x APIDs=%u, observer reads only\n",
+ 	    arb_version, sp_count);
+ 	sweet_spmi_wave2_readonly_probe();
++	sweet_spmi_rgb_stage2_init();
+ 	return 0;
+ }
+ 
+@@ -385,6 +387,60 @@ sweet_spmi_wave2_readonly_probe(void)
+ 	}
+ }
+ 
++#include "LilacRgbLedStage2.h"
++
++static int
++sp_rgb_lane_check(void *ctx __unused, unsigned ppid, uint8_t *owner, uint8_t *poison)
++{
++	struct sp_w2_lane_meta meta;
++	sp_w2_read_lane_meta(ppid, &meta);
++	if (!meta.mapped) return -1;
++	*owner = meta.owner;
++	*poison = meta.poisoned;
++	return 0;
++}
++
++static int
++sp_rgb_read(void *ctx __unused, unsigned ppid, unsigned offset, uint8_t *out)
++{
++	return sweet_spmi_read_ppid(ppid, offset, out);
++}
++
++static int
++sp_rgb_write(void *ctx __unused, unsigned ppid, unsigned addr16, uint8_t val)
++{
++	return sweet_spmi_write_ppid(ppid, addr16, val);
++}
++
++static void
++sp_rgb_log(void *ctx __unused, const char *line)
++{
++	printf("%s\n", line);
++}
++
++static const struct lilac_rgb_hw_ops sp_rgb_ops = {
++	.lane_check = sp_rgb_lane_check,
++	.spmi_read = sp_rgb_read,
++	.spmi_write = sp_rgb_write,
++	.log_line = sp_rgb_log,
++};
++
++int
++sweet_lilac_rgb_set_cmd(unsigned r, unsigned g, unsigned b)
++{
++	if (!sp_ready) return -1;
++	return lilac_rgb_set(&sp_rgb_ops, NULL, r, g, b);
++}
++
++static void
++sweet_spmi_rgb_stage2_init(void)
++{
++	static bool rgb_boot_tested;
++	if (!sp_ready || rgb_boot_tested) return;
++	rgb_boot_tested = true;
++	(void)lilac_rgb_stage2_boot_selftest(&sp_rgb_ops, NULL);
++}
++
+ int
+ sweet_spmi_describe(unsigned ppid)
+ {
+diff --git a/bsd/dev/vermeer_usb_debug.c b/bsd/dev/vermeer_usb_debug.c
+index 05a15a7..758e3bd 100644
+--- a/bsd/dev/vermeer_usb_debug.c
++++ b/bsd/dev/vermeer_usb_debug.c
+@@ -20,6 +20,7 @@
+ #include "vermeer_loop_protocol.h"
+ #include "vermeer_final_drain.h"
+ #include "SweetTouchSerialCmd.h"
++#include "LilacRgbLedStage2.h"
+ #include <machine/atomic.h>
+ #include <sys/reboot.h>
+ 
+@@ -32,6 +33,7 @@ extern int vermeer_debug_sample_request(void);
+ extern int vermeer_debug_frame_request(void);
+ extern void vermeer_debug_input_status(void);
+ extern int sweet_touch_queue_serial_cmd(const struct sweet_touch_serial_cmd *cmd);
++extern int sweet_lilac_rgb_set_cmd(unsigned r, unsigned g, unsigned b);
+ void vermeer_usb_debug_start(void);
+ 
+ #define GCTL 0xc110
+@@ -400,6 +402,12 @@ static void command_line(void)
+         if (!vermeer_debug_frame_request()) printf("VERMEER FRAME: unavailable\n");
+     } else if (!strcmp(u.command,"input")) {
+         vermeer_debug_input_status();
++    } else if (u.command[0]=='l' && u.command[1]=='e' && u.command[2]=='d' && (u.command[3]==' ' || u.command[3]=='\0')) {
++        unsigned lr = 0, lg = 0, lb = 0;
++        if (lilac_rgb_parse_cmd(u.command, &lr, &lg, &lb) == 1) {
++            int lrc = sweet_lilac_rgb_set_cmd(lr, lg, lb);
++            printf("VERMEER DEBUG: led r=%u g=%u b=%u rc=%d\n", lr, lg, lb, lrc);
++        } else printf("VERMEER DEBUG: led cmd rejected (range 0..63)\n");
+     } else {
+         struct sweet_touch_serial_cmd tcmd;
+         enum sweet_touch_parse_rc trc = sweet_touch_parse_serial_cmd(u.command, &tcmd);

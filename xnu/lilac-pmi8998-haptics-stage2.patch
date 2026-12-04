@@ -1,0 +1,297 @@
+diff --git a/bsd/dev/LilacHapticsStage2.h b/bsd/dev/LilacHapticsStage2.h
+new file mode 100644
+index 0000000..04234fa
+--- /dev/null
++++ b/bsd/dev/LilacHapticsStage2.h
+@@ -0,0 +1,168 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * PMI8998 QPNP Haptics (0x3c0) Stage 2 controlled LRA short-pulse driver.
++ * Hard guardrails: PPID 0x3c0 only, own==0 && psn==0 && LRA mode (CFG1 bit0==0),
++ * conservative VMAX<=0x18 (~1.39V, never exceeds DTB 3.2V), ILIM untouched (<=0x01),
++ * duration 10..120ms, single-pulse mutex, mandatory PLAY=0 + EN_CTL1=0 shutdown.
++ */
++#ifndef LILAC_HAPTICS_STAGE2_H
++#define LILAC_HAPTICS_STAGE2_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++
++enum {
++	LILAC_HAP_PPID         = 0x3c0u,
++	LILAC_HAP_REG_STATUS1  = 0x0au,
++	LILAC_HAP_REG_EN_CTL1  = 0x46u,
++	LILAC_HAP_REG_CFG1     = 0x4cu, /* bit 0: 0=LRA, 1=ERM */
++	LILAC_HAP_REG_VMAX     = 0x51u, /* bits [5:1], 116mV/step */
++	LILAC_HAP_REG_ILIM     = 0x52u, /* bit 0: 0=400mA, 1=800mA */
++	LILAC_HAP_REG_PLAY     = 0x70u, /* bit 7: play */
++
++	LILAC_HAP_MAX_VMAX     = 0x18u, /* 12 * 116mV = 1392mV (~1.4V) */
++	LILAC_HAP_BOOT_VMAX    = 0x14u, /* 10 * 116mV = 1160mV (~1.16V) */
++	LILAC_HAP_BOOT_MS      = 30u,
++	LILAC_HAP_MIN_MS       = 10u,
++	LILAC_HAP_MAX_MS       = 120u,
++	LILAC_HAP_LINE_MAX     = 180u
++};
++
++struct lilac_hap_hw_ops {
++	int (*lane_check)(void *ctx, unsigned ppid, uint8_t *owner, uint8_t *poison);
++	int (*spmi_read)(void *ctx, unsigned ppid, unsigned offset, uint8_t *out);
++	int (*spmi_write)(void *ctx, unsigned ppid, unsigned addr16, uint8_t val);
++	void (*delay_ms)(void *ctx, unsigned ms);
++	void (*log_line)(void *ctx, const char *line);
++};
++
++struct lilac_hap_state {
++	volatile int busy;
++	bool boot_done;
++};
++
++static inline bool
++lilac_hap_write_allowed(unsigned ppid, unsigned off)
++{
++	if (ppid != LILAC_HAP_PPID) return false;
++	return off == LILAC_HAP_REG_EN_CTL1 || off == LILAC_HAP_REG_VMAX || off == LILAC_HAP_REG_PLAY;
++}
++
++static inline int
++lilac_hap_lane_ee0_clean(const struct lilac_hap_hw_ops *ops, void *ctx)
++{
++	uint8_t own = 0xffu, psn = 1u;
++	if (!ops || !ops->lane_check) return -1;
++	if (ops->lane_check(ctx, LILAC_HAP_PPID, &own, &psn) != 0) return -1;
++	return (own == 0u && psn == 0u) ? 0 : -1;
++}
++
++static inline int
++lilac_hap_safe_write(const struct lilac_hap_hw_ops *ops, void *ctx, unsigned off, uint8_t val)
++{
++	if (!ops || !ops->spmi_write || !lilac_hap_write_allowed(LILAC_HAP_PPID, off)) return -1;
++	if (off == LILAC_HAP_REG_VMAX && val > LILAC_HAP_MAX_VMAX) return -1;
++	if (lilac_hap_lane_ee0_clean(ops, ctx) != 0) return -1;
++	unsigned addr16 = ((LILAC_HAP_PPID & 0xffu) << 8) | (off & 0xffu);
++	if (ops->spmi_write(ctx, LILAC_HAP_PPID, addr16, val) != 0) return -1;
++	return lilac_hap_lane_ee0_clean(ops, ctx);
++}
++
++static inline int
++lilac_hap_force_stop(const struct lilac_hap_hw_ops *ops, void *ctx)
++{
++	int rc1 = lilac_hap_safe_write(ops, ctx, LILAC_HAP_REG_PLAY, 0x00u);
++	int rc2 = lilac_hap_safe_write(ops, ctx, LILAC_HAP_REG_EN_CTL1, 0x00u);
++	uint8_t p = 0xffu, e = 0xffu;
++	int rb = (ops && ops->spmi_read &&
++	    ops->spmi_read(ctx, LILAC_HAP_PPID, LILAC_HAP_REG_PLAY, &p) == 0 &&
++	    ops->spmi_read(ctx, LILAC_HAP_PPID, LILAC_HAP_REG_EN_CTL1, &e) == 0 &&
++	    p == 0x00u && e == 0x00u) ? 0 : -1;
++	return (rc1 == 0 && rc2 == 0 && rb == 0) ? 0 : -1;
++}
++
++static inline int
++lilac_hap_buzz(struct lilac_hap_state *st, const struct lilac_hap_hw_ops *ops,
++    void *ctx, unsigned ms, uint8_t vmax, bool is_boot)
++{
++	char line[LILAC_HAP_LINE_MAX];
++	if (!st || !ops || !ops->spmi_read || !ops->spmi_write || !ops->lane_check || !ops->delay_ms) {
++		return -1;
++	}
++	if (ms < LILAC_HAP_MIN_MS || ms > LILAC_HAP_MAX_MS || vmax == 0u || vmax > LILAC_HAP_MAX_VMAX) {
++		return -1;
++	}
++	if (__sync_lock_test_and_set(&st->busy, 1) != 0) {
++		return -1;
++	}
++
++	uint8_t cfg1 = 0xffu, ilim = 0xffu, orig_vmax = 0u;
++	int lra_ok = 0, off_ok = 0, ok = 0;
++
++	if (lilac_hap_lane_ee0_clean(ops, ctx) != 0) {
++		goto fail_closed;
++	}
++	if (ops->spmi_read(ctx, LILAC_HAP_PPID, LILAC_HAP_REG_CFG1, &cfg1) != 0 ||
++	    ops->spmi_read(ctx, LILAC_HAP_PPID, LILAC_HAP_REG_ILIM, &ilim) != 0 ||
++	    ops->spmi_read(ctx, LILAC_HAP_PPID, LILAC_HAP_REG_VMAX, &orig_vmax) != 0) {
++		goto fail_closed;
++	}
++	/* Verify LRA actuator (CFG1 bit0 == 0) and safe ILIM (<= 0x01, never modified). */
++	lra_ok = ((cfg1 & 0x01u) == 0u && ilim <= 0x01u) ? 1 : 0;
++	if (!lra_ok) {
++		goto fail_closed;
++	}
++
++	if (lilac_hap_safe_write(ops, ctx, LILAC_HAP_REG_VMAX, vmax) == 0 &&
++	    lilac_hap_safe_write(ops, ctx, LILAC_HAP_REG_EN_CTL1, 0x80u) == 0 &&
++	    lilac_hap_safe_write(ops, ctx, LILAC_HAP_REG_PLAY, 0x80u) == 0) {
++		ops->delay_ms(ctx, ms);
++		ok = 1;
++	}
++
++	/* Mandatory fail-safe shutdown: PLAY=0x00 and EN_CTL1=0x00, restore VMAX if <= cap. */
++	off_ok = (lilac_hap_force_stop(ops, ctx) == 0) ? 1 : 0;
++	if (orig_vmax <= LILAC_HAP_MAX_VMAX) {
++		(void)lilac_hap_safe_write(ops, ctx, LILAC_HAP_REG_VMAX, orig_vmax);
++	}
++	ok = (ok && off_ok && lilac_hap_lane_ee0_clean(ops, ctx) == 0) ? 1 : 0;
++
++fail_closed:;
++	int psn = (lilac_hap_lane_ee0_clean(ops, ctx) != 0) ? 1 : 0;
++	(void)snprintf(line, sizeof(line),
++	    "SWEET HAP S2 %s ok=%d lra=%d cfg1=%02x il=%02x vm=%02x ms=%u off=%d fault=%d psn=%d",
++	    is_boot ? "BOOT" : "BUZZ", ok, lra_ok, (unsigned)cfg1, (unsigned)ilim,
++	    (unsigned)vmax, ms, off_ok, ok ? 0 : 1, psn);
++	if (ops->log_line) ops->log_line(ctx, line);
++	__sync_lock_release(&st->busy);
++	return ok ? 0 : -1;
++}
++
++static inline int
++lilac_hap_stage2_boot_selftest(struct lilac_hap_state *st, const struct lilac_hap_hw_ops *ops, void *ctx)
++{
++	if (!st || st->boot_done) return 0;
++	st->boot_done = true;
++	return lilac_hap_buzz(st, ops, ctx, LILAC_HAP_BOOT_MS, LILAC_HAP_BOOT_VMAX, true);
++}
++
++/* Parse "buzz <ms>" (10..120). Returns 1=parsed ok, 0=not ours, -1=rejected. */
++static inline int
++lilac_hap_parse_cmd(const char *line, unsigned *ms_out)
++{
++	if (!line || line[0] != 'b' || line[1] != 'u' || line[2] != 'z' || line[3] != 'z') return 0;
++	if (line[4] != ' ') return (line[4] == '\0') ? -1 : 0;
++	const char *p = line + 5;
++	if (*p < '0' || *p > '9') return -1;
++	unsigned v = 0;
++	while (*p >= '0' && *p <= '9') {
++		if (v > 1000u) return -1;
++		v = v * 10u + (unsigned)(*p - '0');
++		++p;
++	}
++	if (*p != '\0' || v < LILAC_HAP_MIN_MS || v > LILAC_HAP_MAX_MS) return -1;
++	*ms_out = v;
++	return 1;
++}
++
++#endif /* LILAC_HAPTICS_STAGE2_H */
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+index a9dbfc0..24f7e65 100644
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -83,6 +83,7 @@ sp_find_apid(unsigned ppid)
+ 
+ static void sweet_spmi_wave2_readonly_probe(void);
+ static void sweet_spmi_rgb_stage2_init(void);
++static void sweet_spmi_hap_stage2_init(void);
+ 
+ int
+ sweet_spmi_init(void)
+@@ -117,6 +118,7 @@ sweet_spmi_init(void)
+ 	    arb_version, sp_count);
+ 	sweet_spmi_wave2_readonly_probe();
+ 	sweet_spmi_rgb_stage2_init();
++	sweet_spmi_hap_stage2_init();
+ 	return 0;
+ }
+ 
+@@ -441,6 +443,69 @@ sweet_spmi_rgb_stage2_init(void)
+ 	(void)lilac_rgb_stage2_boot_selftest(&sp_rgb_ops, NULL);
+ }
+ 
++#include "LilacHapticsStage2.h"
++
++static struct lilac_hap_state sp_hap_state;
++
++static int
++sp_hap_lane_check(void *ctx __unused, unsigned ppid, uint8_t *owner, uint8_t *poison)
++{
++	struct sp_w2_lane_meta meta;
++	sp_w2_read_lane_meta(ppid, &meta);
++	if (!meta.mapped) return -1;
++	*owner = meta.owner;
++	*poison = meta.poisoned;
++	return 0;
++}
++
++static int
++sp_hap_read(void *ctx __unused, unsigned ppid, unsigned offset, uint8_t *out)
++{
++	return sweet_spmi_read_ppid(ppid, offset, out);
++}
++
++static int
++sp_hap_write(void *ctx __unused, unsigned ppid, unsigned addr16, uint8_t val)
++{
++	return sweet_spmi_write_ppid(ppid, addr16, val);
++}
++
++static void
++sp_hap_delay_ms(void *ctx __unused, unsigned ms)
++{
++	for (unsigned i = 0; i < ms; ++i) {
++		delay(1000u);
++	}
++}
++
++static void
++sp_hap_log(void *ctx __unused, const char *line)
++{
++	printf("%s\n", line);
++}
++
++static const struct lilac_hap_hw_ops sp_hap_ops = {
++	.lane_check = sp_hap_lane_check,
++	.spmi_read = sp_hap_read,
++	.spmi_write = sp_hap_write,
++	.delay_ms = sp_hap_delay_ms,
++	.log_line = sp_hap_log,
++};
++
++int
++sweet_lilac_hap_buzz_cmd(unsigned ms)
++{
++	if (!sp_ready) return -1;
++	return lilac_hap_buzz(&sp_hap_state, &sp_hap_ops, NULL, ms, LILAC_HAP_BOOT_VMAX, false);
++}
++
++static void
++sweet_spmi_hap_stage2_init(void)
++{
++	if (!sp_ready) return;
++	(void)lilac_hap_stage2_boot_selftest(&sp_hap_state, &sp_hap_ops, NULL);
++}
++
+ int
+ sweet_spmi_describe(unsigned ppid)
+ {
+diff --git a/bsd/dev/vermeer_usb_debug.c b/bsd/dev/vermeer_usb_debug.c
+index 758e3bd..0145423 100644
+--- a/bsd/dev/vermeer_usb_debug.c
++++ b/bsd/dev/vermeer_usb_debug.c
+@@ -21,6 +21,7 @@
+ #include "vermeer_final_drain.h"
+ #include "SweetTouchSerialCmd.h"
+ #include "LilacRgbLedStage2.h"
++#include "LilacHapticsStage2.h"
+ #include <machine/atomic.h>
+ #include <sys/reboot.h>
+ 
+@@ -34,6 +35,7 @@ extern int vermeer_debug_frame_request(void);
+ extern void vermeer_debug_input_status(void);
+ extern int sweet_touch_queue_serial_cmd(const struct sweet_touch_serial_cmd *cmd);
+ extern int sweet_lilac_rgb_set_cmd(unsigned r, unsigned g, unsigned b);
++extern int sweet_lilac_hap_buzz_cmd(unsigned ms);
+ void vermeer_usb_debug_start(void);
+ 
+ #define GCTL 0xc110
+@@ -408,6 +410,12 @@ static void command_line(void)
+             int lrc = sweet_lilac_rgb_set_cmd(lr, lg, lb);
+             printf("VERMEER DEBUG: led r=%u g=%u b=%u rc=%d\n", lr, lg, lb, lrc);
+         } else printf("VERMEER DEBUG: led cmd rejected (range 0..63)\n");
++    } else if (u.command[0]=='b' && u.command[1]=='u' && u.command[2]=='z' && u.command[3]=='z' && (u.command[4]==' ' || u.command[4]=='\0')) {
++        unsigned bms = 0;
++        if (lilac_hap_parse_cmd(u.command, &bms) == 1) {
++            int brc = sweet_lilac_hap_buzz_cmd(bms);
++            printf("VERMEER DEBUG: buzz ms=%u rc=%d\n", bms, brc);
++        } else printf("VERMEER DEBUG: buzz cmd rejected (range 10..120)\n");
+     } else {
+         struct sweet_touch_serial_cmd tcmd;
+         enum sweet_touch_parse_rc trc = sweet_touch_parse_serial_cmd(u.command, &tcmd);
