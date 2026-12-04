@@ -42,6 +42,9 @@ enum {
     CP_PUI_SAVE,
     CP_PUI_WRLD,
     CP_PUI_LOAD,
+#if defined(SWEET_WALLPAPER_SCREENCLASS_SHIM)
+    CP_WK_SHOULD_LOAD,
+#endif
     CP_OBJC_API_COUNT,
     CP_MTL_DEV = CP_OBJC_API_COUNT,
     CP_CGIMGSRC,
@@ -555,6 +558,76 @@ static id cp_hook_pui_load(id self, SEL sel, NSError **err)
     }
 }
 
+#if defined(SWEET_WALLPAPER_SCREENCLASS_SHIM)
+/* 6b. Minimal-scope WallpaperKit logicalScreenClass shim (CollectionsPoster only):
+ * Maps lilac 360x640@2x miss on 375w-812h@3x~iphone bundles (e.g. wallpaper 7400)
+ * to YES when original +[WKWallpaperBundle shouldLoadWallpaperBundleAtURL:] returns NO,
+ * no sibling 360w-640h@2x~iphone bundle exists, Wallpaper.plist declares
+ * logicalScreenClass == "375w-812h@3x~iphone", and productTypes is absent/empty.
+ * Keeps 393w-852h@3x and 430w-932h@3x rejected (no duplicate identifier collision)
+ * and leaves georead.dylib 720x1280@2x geometry untouched.
+ */
+static BOOL cp_should_map_375w_bundle(id url)
+{
+    if (!url || ![url isKindOfClass:[NSURL class]]) return NO;
+    NSString *path = [(NSURL *)url path];
+    NSString *target_suffix = @"-375w-812h@3x~iphone.wallpaper";
+    if (!path || ![path hasSuffix:target_suffix]) return NO;
+    if ([path length] <= [target_suffix length]) return NO;
+    NSString *prefix = [path substringToIndex:[path length] - [target_suffix length]];
+    NSString *at2x = [prefix stringByAppendingString:@"-360w-640h@2x~iphone.wallpaper"];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:at2x]) return NO;
+    NSURL *plist_url = [(NSURL *)url URLByAppendingPathComponent:@"Wallpaper.plist"];
+    if (!plist_url) return NO;
+    NSDictionary *plist = [NSDictionary dictionaryWithContentsOfURL:plist_url];
+    if (![plist isKindOfClass:[NSDictionary class]]) return NO;
+    id lsc = [plist objectForKey:@"logicalScreenClass"];
+    if (![lsc isKindOfClass:[NSString class]]) return NO;
+    if (![(NSString *)lsc isEqualToString:@"375w-812h@3x~iphone"]) return NO;
+    id pts = [plist objectForKey:@"productTypes"];
+    if (pts != nil && (![pts isKindOfClass:[NSArray class]] || [(NSArray *)pts count] > 0)) {
+        return NO;
+    }
+    return YES;
+}
+
+static BOOL cp_hook_wk_should_load(id self, SEL sel, id url)
+{
+    int saved = errno;
+    unsigned n = 0;
+    unsigned call = cp_take_slot(CP_WK_SHOULD_LOAD, &n);
+    BOOL orig_res = NO;
+    BOOL ret = NO;
+    BOOL mapped = NO;
+    bool ok = false;
+    @try {
+        errno = saved;
+        orig_res = ((BOOL (*)(id, SEL, id))cp_orig[CP_WK_SHOULD_LOAD])(self, sel, url);
+        ok = true;
+        ret = orig_res;
+        if (!orig_res) {
+            @try {
+                mapped = cp_should_map_375w_bundle(url);
+                if (mapped) ret = YES;
+            } @catch (id ex) {
+                (void)ex;
+                mapped = NO;
+                ret = NO;
+            }
+        }
+        return ret;
+    } @finally {
+        int out_e = errno;
+        if (call) {
+            char tail[65]; cp_ns_tail(url, tail);
+            cp_emit("SWEET CP WK_LOAD pid=%d c=%u n=%u orig=%u ret=%u map=%u ok=%u p=%s",
+                    getpid(), call, n, orig_res ? 1u : 0u, ret ? 1u : 0u, mapped ? 1u : 0u, ok, tail);
+        }
+        errno = out_e;
+    }
+}
+#endif
+
 /* 7. C-level interpose hooks: MTLCreateSystemDefaultDevice & CGImageSourceCreateImageAtIndex */
 static id<MTLDevice> cp_interpose_mtl_default_device(void)
 {
@@ -636,7 +709,11 @@ static bool cp_install_one(Class cls, bool is_class_method, const char *sel_name
     if (method_getNumberOfArguments(m) != expected_args) return false;
     char ret[16] = {0};
     method_getReturnType(m, ret, sizeof(ret));
-    if (expected_ret != '*' && ret[0] != expected_ret) return false;
+    if (expected_ret == 'B') {
+        if (ret[0] != 'B' && ret[0] != 'c') return false;
+    } else if (expected_ret != '*' && ret[0] != expected_ret) {
+        return false;
+    }
     IMP orig = method_getImplementation(m);
     if (!orig || orig == hook) return false;
     cp_orig[api] = orig;
@@ -650,6 +727,9 @@ static unsigned collections_poster_observe(SweetCPEmit emit)
     const char *probe_classes[] = {
         "SweetMTLDevice", "SweetMTLCommandBuffer", "CAPackage", "CIContext",
         "UIImage", "PRRenderer", "PUIImageEncoder", "WKLayeredAnimationWallpaper"
+#if defined(SWEET_WALLPAPER_SCREENCLASS_SHIM)
+        , "WKWallpaperBundle"
+#endif
     };
     for (unsigned i = 0; i < sizeof(probe_classes) / sizeof(probe_classes[0]); ++i) {
         Class c = objc_lookUpClass(probe_classes[i]);
@@ -685,6 +765,10 @@ static unsigned collections_poster_observe(SweetCPEmit emit)
     pui_hits += cp_install_one(pui_enc, false, "writeThenLoadUIImage:error:", CP_PUI_WRLD, (IMP)cp_hook_pui_wrld, 4, '@');
     pui_hits += cp_install_one(pui_enc, false, "createUIImageWithError:", CP_PUI_LOAD, (IMP)cp_hook_pui_load, 3, '@');
     installed += pui_hits;
+#if defined(SWEET_WALLPAPER_SCREENCLASS_SHIM)
+    Class wk_bnd = objc_lookUpClass("WKWallpaperBundle");
+    installed += cp_install_one(wk_bnd, true, "shouldLoadWallpaperBundleAtURL:", CP_WK_SHOULD_LOAD, (IMP)cp_hook_wk_should_load, 3, 'B');
+#endif
 
     if (pui_enc && pui_hits == 0) {
         unsigned mcount = 0;
@@ -697,7 +781,12 @@ static unsigned collections_poster_observe(SweetCPEmit emit)
         free(mlist);
     }
 
+#if defined(SWEET_WALLPAPER_SCREENCLASS_SHIM)
+    cp_emit("SWEET CP CONFIG pid=%d rev=3 installed=%u expected=%u interpose=2 max_per_api=%u ro=0 shim=1",
+            getpid(), installed, (unsigned)CP_OBJC_API_COUNT, (unsigned)CP_PER_API_MAX);
+#else
     cp_emit("SWEET CP CONFIG pid=%d rev=2 installed=%u expected=%u interpose=2 max_per_api=%u ro=1",
             getpid(), installed, (unsigned)CP_OBJC_API_COUNT, (unsigned)CP_PER_API_MAX);
+#endif
     return installed;
 }

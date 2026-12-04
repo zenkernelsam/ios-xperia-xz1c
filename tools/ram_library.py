@@ -372,13 +372,19 @@ def load(folder,expected=None):
                 sources|={'gpu/diagnostics/CollectionsPosterObserve.h','tools/build/test_collections_poster_observe.m','tools/device/collections_poster_evidence.py'}
                 assert observer['target_process']=='CollectionsPoster' and observer.get('registration_only')
                 rev=observer['collections_poster_observer_revision']
-                assert rev in (1,2) and observer['collections_poster_observer_readonly'] is True
+                assert rev in (1,2,3)
                 assert observer['collections_poster_observer_max_line_bytes']==200
                 if rev==1:
-                    assert observer['collections_poster_observer_apis']==17
-                else:
+                    assert observer['collections_poster_observer_readonly'] is True and observer['collections_poster_observer_apis']==17
+                elif rev==2:
+                    assert observer['collections_poster_observer_readonly'] is True
                     assert observer['collections_poster_observer_apis']==18 and observer['collections_poster_observer_interpose_pairs']==2
                     assert not observer.get('original_Metal_registry_probe')
+                else:
+                    assert observer['collections_poster_observer_readonly'] is False
+                    assert observer['collections_poster_observer_apis']==19 and observer['collections_poster_observer_interpose_pairs']==2
+                    assert not observer.get('original_Metal_registry_probe')
+                    assert observer.get('wallpaper_screenclass_shim') is True and observer.get('wallpaper_screenclass_shim_revision')==1 and observer.get('wallpaper_screenclass_shim_target')=='375w-812h@3x~iphone' and observer.get('wallpaper_screenclass_shim_preserves_display_geometry') is True
                 assert observer['collections_poster_observer_host_asan_ubsan_passed'] is True and observer['collections_poster_observer_decoder_passed'] is True
             assert set(observer['source_files'])==sources
             assert observer['source_files'][observer['source']]==observer['source_sha256']

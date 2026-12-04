@@ -5,7 +5,7 @@ PREFIX = '|CollectionsPoster| '
 MAX_LINE_BYTES = 200
 
 _CONFIG_RE = re.compile(
-    r'^SWEET CP CONFIG pid=(\d+) rev=(\d+) installed=(\d+) expected=(\d+)(?: interpose=(\d+))? max_per_api=(\d+) ro=1$'
+    r'^SWEET CP CONFIG pid=(\d+) rev=(\d+) installed=(\d+) expected=(\d+)(?: interpose=(\d+))? max_per_api=(\d+) ro=([01])(?: shim=([01]))?$'
 )
 _CLASS_RE = re.compile(
     r'^SWEET CP CLASS pid=(\d+) name=([A-Za-z0-9_]+) present=([01])$'
@@ -73,7 +73,8 @@ def inspect_scope(scope, require_config=True):
                 expected=int(m.group(4)),
                 interpose=int(m.group(5)) if m.group(5) is not None else 0,
                 max_per_api=int(m.group(6)),
-                read_only=True,
+                read_only=bool(int(m.group(7))),
+                shim=bool(int(m.group(8))) if m.group(8) is not None else False,
             ))
             continue
 
@@ -100,6 +101,7 @@ def inspect_scope(scope, require_config=True):
         k = ev['kind']
         counts_by_kind[k] = counts_by_kind.get(k, 0) + 1
 
+    all_readonly = all(c['read_only'] for c in configs) if configs else True
     return dict(
         target_process='CollectionsPoster',
         exec_count=exec_count,
@@ -113,7 +115,7 @@ def inspect_scope(scope, require_config=True):
         surf_lines=surf_lines,
         exception_lines=exceptions,
         max_cp_line_bytes=max_cp_line_len,
-        read_only=True,
+        read_only=all_readonly,
     )
 
 

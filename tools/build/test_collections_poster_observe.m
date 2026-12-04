@@ -152,6 +152,35 @@ static CGImageRef make_test_cgimage(unsigned w, unsigned h, uint8_t fill)
 - (id)createUIImageWithError:(NSError **)e { (void)e; return [UIImage imageWithContentsOfFile:@"/tmp/a.heic"]; }
 @end
 
+#if defined(SWEET_WALLPAPER_SCREENCLASS_SHIM)
+@interface WKWallpaperBundle : NSObject
++ (BOOL)shouldLoadWallpaperBundleAtURL:(NSURL *)url;
+@end
+@implementation WKWallpaperBundle
++ (BOOL)shouldLoadWallpaperBundleAtURL:(NSURL *)url {
+    if (!url) return NO;
+    NSURL *plist = [url URLByAppendingPathComponent:@"Wallpaper.plist"];
+    NSDictionary *dict = [NSDictionary dictionaryWithContentsOfURL:plist];
+    if (![dict isKindOfClass:[NSDictionary class]]) return NO;
+    NSString *lsc = dict[@"logicalScreenClass"];
+    return [lsc isEqualToString:@"360w-640h@2x~iphone"] || [lsc isEqualToString:@"any"];
+}
+@end
+
+static NSURL *make_bundle_fixture(NSString *root, NSString *name, NSDictionary *plist)
+{
+    NSString *dir = [root stringByAppendingPathComponent:name];
+    NSError *err = nil;
+    BOOL ok = [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                        withIntermediateDirectories:YES
+                                                         attributes:nil
+                                                              error:&err];
+    assert(ok && !err);
+    if (plist) assert([plist writeToFile:[dir stringByAppendingPathComponent:@"Wallpaper.plist"] atomically:YES]);
+    return [NSURL fileURLWithPath:dir];
+}
+#endif
+
 int main(void)
 {
     @autoreleasepool {
@@ -218,6 +247,35 @@ int main(void)
         CFRelease(isrc);
         CFRelease(png_data);
 
+#if defined(SWEET_WALLPAPER_SCREENCLASS_SHIM)
+        NSString *tmp_root = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                              [NSString stringWithFormat:@"lilac-wk-shim-%d", getpid()]];
+        [[NSFileManager defaultManager] removeItemAtPath:tmp_root error:NULL];
+        NSURL *u375 = make_bundle_fixture(tmp_root, @"7400.WWDC_2022-375w-812h@3x~iphone.wallpaper",
+                                          @{@"logicalScreenClass": @"375w-812h@3x~iphone", @"identifier": @7400});
+        NSURL *u393 = make_bundle_fixture(tmp_root, @"7400.WWDC_2022-393w-852h@3x~iphone.wallpaper",
+                                          @{@"logicalScreenClass": @"393w-852h@3x~iphone", @"identifier": @7400});
+        NSURL *u430 = make_bundle_fixture(tmp_root, @"7400.WWDC_2022-430w-932h@3x~iphone.wallpaper",
+                                          @{@"logicalScreenClass": @"430w-932h@3x~iphone", @"identifier": @7400});
+        NSURL *uany = make_bundle_fixture(tmp_root, @"5010.Multicolored.wallpaper",
+                                          @{@"logicalScreenClass": @"any", @"identifier": @5010});
+        NSURL *upt = make_bundle_fixture(tmp_root, @"7499.Restricted-375w-812h@3x~iphone.wallpaper",
+                                         @{@"logicalScreenClass": @"375w-812h@3x~iphone", @"productTypes": @[@"iPhone15,2"]});
+        NSURL *usib375 = make_bundle_fixture(tmp_root, @"7498.Has2x-375w-812h@3x~iphone.wallpaper",
+                                             @{@"logicalScreenClass": @"375w-812h@3x~iphone"});
+        (void)make_bundle_fixture(tmp_root, @"7498.Has2x-360w-640h@2x~iphone.wallpaper",
+                                  @{@"logicalScreenClass": @"360w-640h@2x~iphone"});
+        errno = EAGAIN;
+        assert([WKWallpaperBundle shouldLoadWallpaperBundleAtURL:u375] == YES);
+        assert(errno == EAGAIN);
+        assert([WKWallpaperBundle shouldLoadWallpaperBundleAtURL:u393] == NO);
+        assert([WKWallpaperBundle shouldLoadWallpaperBundleAtURL:u430] == NO);
+        assert([WKWallpaperBundle shouldLoadWallpaperBundleAtURL:uany] == YES);
+        assert([WKWallpaperBundle shouldLoadWallpaperBundleAtURL:upt] == NO);
+        assert([WKWallpaperBundle shouldLoadWallpaperBundleAtURL:usib375] == NO);
+        assert([WKWallpaperBundle shouldLoadWallpaperBundleAtURL:nil] == NO);
+        [[NSFileManager defaultManager] removeItemAtPath:tmp_root error:NULL];
+#endif
         /* Verify per-API cap at 16 does not crash or emit unbounded lines. */
         unsigned before_burst = emitted_lines;
         for (unsigned i = 0; i < 25; ++i) (void)[dev newCommandQueue];
