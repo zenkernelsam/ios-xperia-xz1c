@@ -1,0 +1,147 @@
+{
+  "date": "2026-12-05",
+  "device": "BH905ND69G",
+  "product": "SO-02K",
+  "version": 737,
+  "kernel_sha256": "4cacceff092aaa2af86e77617a0e26b1efd3e2f480a602028bb40e54411f8612",
+  "kernel_bytes": 20725112,
+  "sweetgpu_sha256": "aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157",
+  "frozen_sources_and_objects_preserved": true,
+  "source_commits": {
+    "battery_touch_patches_and_v737_builder": "f3a26e82f284d262cea72d755d2f98f0374a2041",
+    "crlf_shadow_apply_fix": "fbd97875ab97ab7fadc147ec5393cda71732a8ad",
+    "admission_and_gate_tests": "6c9fa5231cbb253ae7445379a5321af38d0c5452"
+  },
+  "recompiled_non_frozen_objects": {
+    "sweet_spmi.arm64.o": "dabe0807634cf27ba17de02af4090bb9dcd834acaf9fc41b0a62814c8945680c",
+    "SweetFramebuffer.arm64.cpo": "0d212a1d9d02c60ff7dfab7737bda1689c9b91fe4bbe88122e73cc903fc4b75d",
+    "AppleARMBacklight.arm64.cpo": "891f4038afd9e1ec28d5d1f2a7958799c386e985d07e882ba9cecda8b8057629",
+    "SweetBattery.arm64.cpo": "b10012b22195e9338caf7b81791198f3f1e26c3077a439a2070b8aa6c6c217e0",
+    "vermeer_usb_debug.arm64.o": "6e22436691306229f67a11d47c8c3e3bdcff8b1c539b56859d644193597e2329",
+    "sweet_touch_rmi4.arm64.o": "2ce3c85ec131cc2786a21356b2a0899f8763aecf816df8f349e58136ba5a6f82"
+  },
+  "host_verification": {
+    "validate_current_passed": true,
+    "validate_current_python_scripts": 313,
+    "device_gate_unittests_passed": 290,
+    "device_gate_unittests_skipped": 2,
+    "serial_worker_whitelist_tests_passed": 8,
+    "offline_mac_source_audit_files": 99
+  },
+  "preflight_fastboot_health": {
+    "result": "PASS",
+    "continuous_health_seconds": 31.5,
+    "download_commands": 0,
+    "boot_commands": 0,
+    "reset_commands": 0
+  },
+  "trial": {
+    "bundle": "build/battery-touch-v737-r2-20261205/gpu-r1",
+    "mode": "gpu",
+    "ram_package": "build/wallpaper-shim-r1-20261205/ram",
+    "ram_blob_sha256": "44fff63278d3229bf66708de882e53b5cc870f77ede891c1d4798e69b7f5e8ea",
+    "token": "c906bba81afe5305",
+    "image_sha256": "3efe27373892e1a1bec57f61734d58b376b638a8e5d873177221f053135effb8",
+    "cmdline_bytes": 606,
+    "supervisor_pid": 46464,
+    "launch_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v737-battery-touch-gpu-r1-launch-20261205",
+    "run_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v737-battery-touch-gpu-r1-live-20261205",
+    "controller_result": "STOP",
+    "controller_reason": "OBSERVATION_INCOMPLETE",
+    "raw_sha256": "d63eca16a2214ab38071acede889c33b5f4847a02369de2f0f174cb7de9def3e",
+    "raw_bytes": 8373445,
+    "checkpoint_bytes": 8370658,
+    "console_status": {
+      "events": 13446,
+      "tx": 8370322,
+      "rx": 42,
+      "log": 8370322,
+      "dropped": 0
+    },
+    "return_complete": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "marker_positions": [3, 5, 52, 54],
+      "final_reset_marker_seen": true
+    },
+    "return_seconds_with_health": 38.141,
+    "post_return_fastboot_healthy": true,
+    "supervisor_exited": true,
+    "scanout_150s": {
+      "blocks": 21183,
+      "png_sha256": "03ba52c1d464419c652780e0a7e0b500a9e0430472ceeae46a5afd74662a6750",
+      "raw_sha256": "3d9b8ce46dd852fa81f55bd16b4527baa1cf246027a9704ba9634278286bf2c3",
+      "verified": true,
+      "elapsed_seconds": 87.719
+    }
+  },
+  "sweetbattery_observation": {
+    "log_line": 148,
+    "spmi_observer_line": 114,
+    "percent": 89,
+    "voltage_mv": 4098,
+    "current_ma": -20,
+    "current_valid": 1,
+    "temperature_centideg_c": 3410,
+    "temp_valid": 1,
+    "external": 1,
+    "charging": 0,
+    "full": 0,
+    "usb_hex": "0x10",
+    "st1_hex": "0x46",
+    "st2_hex": "0x80",
+    "fg_rev": 2,
+    "ibat_raw_hex": "0x002a",
+    "analysis": "hi1->lo->hi2 anti-tear reader restored live IBAT current_valid=1 (-20mA, ibat_raw=0x002a) with 0 SPMI writes; st1=0x46 (charge state bits[2:0]=6 = TERMINATE/INHIBIT at 89%/4098mV) and st2=0x80 (ICL_INCR only, zero hard faults under 0x73u mask) explain charging=0 truthfully."
+  },
+  "wled_stage3_regression_check": {
+    "lanes_0x3d8_0x3d9_clean": true,
+    "sync_init_hex": "0x0f",
+    "selftest_policy_checks": {"reject_zero": 2, "reject_over": 0, "accept_fade": 7, "accept_level": 7},
+    "selftest_1989_1024_1989_pass": true,
+    "apple_arm_backlight_service": "0xfffffff45ca14280",
+    "backboardd_matching_line": 1514,
+    "springboard_matching_lines": [3070, 3557],
+    "userspace_set_properties_line": 2951,
+    "userspace_set_properties": {
+      "brightness": 1024,
+      "mapped_duty": 1024,
+      "level": 1024,
+      "has_level": 1,
+      "fade": 0,
+      "rc": "0x0",
+      "duty0": 1024,
+      "duty1": 1024,
+      "fault": 0,
+      "poison": 0
+    },
+    "post_userspace_wled_sample_150s": {
+      "log_line": 53598,
+      "state": 6,
+      "fault": 0,
+      "enabled": 1,
+      "sinks": 3,
+      "modulators": 3,
+      "duty0": 1024,
+      "duty1": 1024,
+      "wire_crc": "1710f6cc"
+    },
+    "post_userspace_wled_lanes_150s": {
+      "0x3d8_wr_mapped": 0,
+      "0x3d8_poison": 0,
+      "0x3d9_wr_mapped": 1,
+      "0x3d9_poison": 0
+    }
+  },
+  "touch_rmi4_observation": {
+    "f12_ready_line": 4788,
+    "f12_geometry": "719x1279",
+    "f12_objects": 10,
+    "serial_rx_commands_linked": ["tap", "swipe", "key"],
+    "power_key_max_ms_guardrail": 500,
+    "pon_writes": 0
+  },
+  "optical_panel_verified": false,
+  "failed_package_not_resent": true,
+  "device_operations": 1
+}
