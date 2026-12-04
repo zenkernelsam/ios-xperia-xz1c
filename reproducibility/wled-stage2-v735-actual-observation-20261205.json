@@ -1,0 +1,149 @@
+{
+  "date": "2026-12-05",
+  "device": "BH905ND69G",
+  "product": "SO-02K",
+  "version": 735,
+  "kernel_sha256": "19ca2016648d28ce1fc5589b3ef5a94d8193d5de3ae41acf8d5e4b46d9d6b104",
+  "kernel_bytes": 20708360,
+  "sweetgpu_sha256": "aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157",
+  "frozen_sources_and_objects_preserved": true,
+  "source_commits": {
+    "sync_preclear_and_v735_builder": "0055a3e52921acbd50a2c77568c937df146943b6",
+    "admission_and_gate_tests": "274db68"
+  },
+  "host_verification": {
+    "wled_backlight_asan_ubsan_suites_passed": 8,
+    "validate_current_passed": true,
+    "device_gate_unittests_passed": 289,
+    "device_gate_unittests_skipped": 2,
+    "offline_mac_source_audit_files": 98
+  },
+  "preflight_fastboot_health": {
+    "result": "PASS",
+    "continuous_health_seconds": 31.312,
+    "download_commands": 0,
+    "boot_commands": 0,
+    "reset_commands": 0
+  },
+  "trial": {
+    "bundle": "build/wled-stage2-v735-20261205/gpu-r2",
+    "mode": "gpu",
+    "ram_package": "build/wallpaper-shim-r1-20261205/ram",
+    "ram_blob_sha256": "44fff63278d3229bf66708de882e53b5cc870f77ede891c1d4798e69b7f5e8ea",
+    "token": "3c8974abaf47881c",
+    "image_sha256": "40fddd4cdaa38e24531ae5ab236b07d5014a124c833a3bac66223e593e026416",
+    "cmdline_bytes": 606,
+    "supervisor_pid": 44804,
+    "launch_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v735-wled-stage2-gpu-r2-launch-20261205",
+    "run_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v735-wled-stage2-gpu-r2-live-20261205",
+    "controller_result": "STOP",
+    "controller_reason": "OBSERVATION_INCOMPLETE",
+    "raw_sha256": "01bad0e4631ab1b741ec6fc27749d129b0f99f1549545e9f1a0ac818093c479f",
+    "raw_bytes": 8379361,
+    "checkpoint_bytes": 8376085,
+    "console_status": {
+      "events": 13412,
+      "tx": 8375749,
+      "rx": 42,
+      "log": 8375749,
+      "dropped": 0
+    },
+    "return_complete": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "marker_positions": [3, 9, 59, 61],
+      "final_reset_marker_seen": true
+    },
+    "return_seconds_with_health": 38.22,
+    "post_return_fastboot_healthy": true,
+    "supervisor_exited": true,
+    "scanout_150s": {
+      "blocks": 21179,
+      "png_sha256": "242121d45b28d4ed37719dcfeaa051c52a9a7684b327e749808e9bc557349b55",
+      "raw_sha256": "58ae58dba0c7436b5b0b142570dd545bb37451accbb020d66226ae110d7f503f",
+      "verified": true,
+      "elapsed_seconds": 87.517
+    }
+  },
+  "backlight_stage2_observation": {
+    "lanes_verified_at_boot": {
+      "0x3d8": {"apid": 76, "owner_EE": 0, "poison": 0},
+      "0x3d9": {"apid": 68, "owner_EE": 0, "poison": 0}
+    },
+    "initial_duty": 1989,
+    "sync_init_hex": "0x0f",
+    "sync_init_rc": 0,
+    "verified_ceiling": 2048,
+    "min_duty": 16,
+    "negative_rejections_passed": {
+      "zero": 2,
+      "fade": 3,
+      "level": 4,
+      "over_ceiling": 0
+    },
+    "selftest_dim": {
+      "target": 1024,
+      "apply_result": 7,
+      "apply_result_name": "LILAC_BACKLIGHT_DUTY_VERIFIED",
+      "duty0": 1024,
+      "duty1": 1024,
+      "fault": 0,
+      "enabled": 1,
+      "sinks": 3,
+      "modulators": 3,
+      "poison": 0
+    },
+    "selftest_restore": {
+      "target": 1989,
+      "apply_result": 7,
+      "apply_result_name": "LILAC_BACKLIGHT_DUTY_VERIFIED",
+      "duty0": 1989,
+      "duty1": 1989,
+      "fault": 0,
+      "enabled": 1,
+      "sinks": 3,
+      "modulators": 3,
+      "poison": 0
+    },
+    "apple_arm_backlight_registered": true,
+    "apple_arm_backlight_service": "0xfffffff601bf0100",
+    "apple_arm_backlight_range": "0..2048",
+    "apple_arm_backlight_value": 1989,
+    "apple_arm_backlight_epoch": 1,
+    "userspace_matching": {
+      "backboardd_matching1": "AppleARMBacklight",
+      "backboardd_matching_count": 1,
+      "springboard_matching1_hits": 2,
+      "springboard_matching1_target": "AppleARMBacklight"
+    },
+    "userspace_set_properties_calls": [
+      {
+        "log_line": 2639,
+        "brightness": 1024,
+        "fade": 0,
+        "has_level": 1,
+        "ior_return": "0xe00002c7",
+        "ior_return_name": "kIOReturnUnsupported",
+        "note": "Conservative Stage 2 gate intentionally refuses has_level=1 (LILAC_BACKLIGHT_LEVEL_PATH_REQUIRED) while confirming real userspace CBDisplayContaineriOS/backboardd setProperties invocation reached AppleARMBacklight."
+      }
+    ],
+    "post_selftest_wled_sample_150s": {
+      "state": 6,
+      "fault": 0,
+      "enabled": 1,
+      "sinks": 3,
+      "modulators": 3,
+      "duty0": 1989,
+      "duty1": 1989
+    },
+    "post_selftest_wled_lanes_150s": {
+      "0x3d8_wr_mapped": 0,
+      "0x3d8_poison": 0,
+      "0x3d9_wr_mapped": 1,
+      "0x3d9_poison": 0
+    }
+  },
+  "optical_panel_verified": false,
+  "failed_package_not_resent": true,
+  "device_operations": 1
+}
