@@ -1,0 +1,139 @@
+{
+  "report_id": "ui-selftest-v738-actual-observation-20261205",
+  "date": "2026-12-05",
+  "device": {
+    "model": "Sony Xperia XZ1 Compact (lilac / SO-02K)",
+    "soc": "MSM8998 / Adreno 540",
+    "serial": "BH905ND69G",
+    "com_port": "COM17",
+    "vid": "0x1209",
+    "pid": "0x0001",
+    "max_cycles": 1,
+    "expected_pon": "0x06"
+  },
+  "commits": {
+    "v738_base_head": "922464e20b52cb98930fced5ef6825067f5675fa",
+    "ui_selftest_harness_head": "203aca4b9de10a1c5eb7782438b91b4557e4e479"
+  },
+  "kernel_and_bundle": {
+    "kernel_recompiled": false,
+    "kernel_path": "build/wave2-v738-r2-20261205/kernel.wave2.macho",
+    "kernel_bytes": 20725280,
+    "kernel_sha256": "7cc3cd96e6ca72ac3fe179e5a94991d3eb35d83acc0d387e5c48c9cced690256",
+    "wallpaper_ram_blob_sha256": "44fff63278d3229bf66708de882e53b5cc870f77ede891c1d4798e69b7f5e8ea",
+    "sweet_gpu_cpp_sha256": "aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157",
+    "trial_bundle_dir": "build/wave2-v738-r2-20261205/gpu-r2",
+    "token": "9f861886ec06eb1f",
+    "image_sha256": "efb6664b67b807b950ad041083620636b4a0b2507d7de517018c678c72708b4a",
+    "cmdline_bytes": 606,
+    "sweetar_seconds": 420
+  },
+  "offline_gates": {
+    "validate_current_py": {
+      "status": "PASS",
+      "python_scripts_checked": 316,
+      "canonical_sources_match_current_lock": true
+    },
+    "tools_device_unittest": {
+      "status": "PASS",
+      "tests_run": 296,
+      "skipped": 2,
+      "test_ui_selftest_passed": 6
+    }
+  },
+  "live_run": {
+    "playbook": "v738_springboard_open_calendar_and_return_home_3frame",
+    "preflight_fastboot_health": {
+      "path": "build/ui-selftest-live-v738-20261205/preflight-fastboot-r2/health.json",
+      "duration_s": 31.391,
+      "healthy": true,
+      "download_commands": 0,
+      "boot_commands": 0,
+      "reset_commands": 0
+    },
+    "runner_pid": 72432,
+    "worker_clean_exit": true,
+    "run_dir": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v738-ui-selftest-r3-20261205",
+    "serial_raw_log": {
+      "bytes": 22344758,
+      "sha256": "1dfbca5eb9134325ca7fd88d687abc668f72efce98097cea14f135a6c4099a5c",
+      "console_status_line": "L133808: VERMEER DEBUG: K70DBG004 events=29037 tx=22322069 rx=78 log=22322213 dropped=0",
+      "dropped": 0
+    },
+    "serial_command_evidence": [
+      "L51238: SWEET SCREEN END token=9f861886ec06eb1f id=1 encoded=2710989 blocks=21180 raw_fnv=e6ad20426204d310 enc_crc=5bf870e2 complete=1 wire_crc=1414f195",
+      "L51287: VERMEER DEBUG: tap queued x=271 y=542 ms=80 edge=0",
+      "L51290: SWEET RMI4: tap (271,542) ms=80 edge=0 injected",
+      "L95455: SWEET SCREEN END token=9f861886ec06eb1f id=2 encoded=2711016 blocks=21180 raw_fnv=682638069ea576eb enc_crc=b24aeea9 complete=1 wire_crc=d05266fd",
+      "L95456: VERMEER DEBUG: key queued id=3 ms=80",
+      "L95459: SWEET RMI4: key id=3 ms=80 injected",
+      "L133728: SWEET SCREEN END token=9f861886ec06eb1f id=3 encoded=2179045 blocks=17024 raw_fnv=5b09d60f72dc54b1 enc_crc=6e77556a complete=1 wire_crc=68eff8ca"
+    ],
+    "return_4phase_markers": [
+      "L133888: SWEET LOOP ACK FASTBOOT token=9f861886ec06eb1f mode=graceful pon=0x06",
+      "L134101: SWEET LOOP DRAIN token=9f861886ec06eb1f mode=graceful pon=0x06 backstop=120",
+      "L134145: SWEET LOOP RESET pon=0x06 after graceful shutdown",
+      "L134147: SWEET LOOP FINAL_DRAIN token=9f861886ec06eb1f max_ms=250"
+    ],
+    "post_return_fastboot_health": {
+      "path": "build/ui-selftest-live-v738-20261205/post-return-fastboot-r3/health.json",
+      "duration_s": 30.719,
+      "healthy": true,
+      "fastboot_devices": "BH905ND69G\tfastboot"
+    }
+  },
+  "frames_and_visual_analysis": {
+    "artifacts_dir": "build/ui-selftest-live-v738-20261205",
+    "contact_sheet": {
+      "file": "selftest_contact_sheet.png",
+      "sha256": "d6f2665217c05e02bad23ee37be2a702d039740b142f6ada1ea93eb5c59c14b3"
+    },
+    "frames": {
+      "home_before": {
+        "file": "scanout-01-home_before.png",
+        "bytes": 103809,
+        "sha256": "e269ace8cf684cb7108f545f70c410deaf8037bd015c327f3fd931deb6dee752",
+        "dimensions": "720x1280",
+        "mode": "RGB",
+        "valid": true,
+        "visual_state": "iOS 16 Lock Screen (Saturday Dec 5, 19:50, full-color WWDC 2022 wallpaper)"
+      },
+      "app_opened": {
+        "file": "scanout-02-app_opened.png",
+        "bytes": 103819,
+        "sha256": "2453d3547443db0506c41db2740d47d833ef0c06ac45aca64e2b1388e174dc2b",
+        "dimensions": "720x1280",
+        "mode": "RGB",
+        "valid": true,
+        "visual_state": "iOS 16 Lock Screen (19:52); tap (271, 542) landed on Lock Screen before unlock"
+      },
+      "home_after": {
+        "file": "scanout-03-home_after.png",
+        "bytes": 318159,
+        "sha256": "e3439eec67348cf09031a248d64b10b9f9a1d847848fe49ca6e2ab45be05c4f4",
+        "dimensions": "720x1280",
+        "mode": "RGB",
+        "valid": true,
+        "visual_state": "Full iOS 16 Home Screen unlocked by key 3 80 (19:53, 5x4 icon grid + frosted Dock; Calendar icon observed at Row 1 Col 2 approx x=276, y=200)"
+      }
+    },
+    "visual_checks": {
+      "channel_threshold": 8,
+      "home_before_vs_app_opened_diff_pct": 1.21,
+      "min_open_diff_pct": 5.0,
+      "home_before_vs_home_after_diff_pct": 46.71,
+      "home_before_vs_home_after_similarity_pct": 53.29,
+      "min_return_similarity_pct": 85.0
+    },
+    "automated_harness_verdict": "FAIL",
+    "automated_harness_failures": [
+      "open_diff_below_threshold (1.21% < 5.0%)",
+      "return_similarity_below_threshold (53.29% < 85.0%)"
+    ],
+    "root_cause_and_next_playbook": {
+      "e2e_transport_and_injection_proven": true,
+      "summary": "All 3 full 720x1280 scanout frames, serial RX tap/key hardware injections, dropped=0 transport, and 4-phase fastboot return succeeded cleanly in a single boot. The harness verdict was FAIL solely because the initial boot landed on the iOS 16 Lock Screen (19:50) rather than the unlocked Home Screen: tap (271, 542) landed on Lock Screen (1.21% clock-tick diff 19:50->19:52), and key 3 80 performed the real Home-key unlock into SpringBoard Home Screen (46.71% visual diff).",
+      "next_playbook_adjustment": "Prepend key 3 80 + sleep 4s to unlock Lock Screen before capturing home_before, then tap Calendar at Row 1 Col 2 (276, 200) -> capture app_opened -> key 3 80 -> capture home_after."
+    }
+  }
+}
