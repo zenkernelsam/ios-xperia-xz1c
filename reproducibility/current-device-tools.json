@@ -153,7 +153,9 @@
     "background_trial.py": "e5fccd6f85fd7a7be45f3edfbdc844434c7301202285effd2a798ff7102da2d8",
     "check_start_trial.py": "f7043f5e7a255d420bb3f4658f93c56215189e615ae8bd1375b69871d4a86e86",
     "test_scanout_status_command.py": "8facf47f25ed1239540a3ed633cbf30b7983471c4ebb0ec2de70912901991233",
-    "poster_config_evidence.py": "08bf66b42f78dbdfb00c9d51460efd31ca09d78c387392124d5513314e19fe2c"
+    "poster_config_evidence.py": "08bf66b42f78dbdfb00c9d51460efd31ca09d78c387392124d5513314e19fe2c",
+    "collections_poster_evidence.py": "17a0fa868348ce210c832b9da919a242e347527db967481d789f69ce9e69fceb",
+    "test_collections_poster_evidence.py": "98542552dd7c6f2bc9c336bad9b55fdad8ec0e4bf8f686fb9b22181b63c15cac"
   },
   "supervisor_based_on_actual_tested_one_shot": true,
   "platform_tools_from_environment_or_PATH": true,
@@ -184,7 +186,7 @@
     "tools/build/build_air_frontend.py": "a21f6e3f977e13549eb3fe5371d3a9402e271d84c6df189c05bd5f569e30f00b",
     "tools/build/build_diagnostic_kernel.py": "d6f86fb55f36d1b0dd971973e7cc6d05c25f90004af712c90bb307e325ac09d7",
     "tools/build/build_diagnostics.sh": "ec361280b6f23ea3f114b762df5f22def9b94d7d1105d39bcd5684bd43214118",
-    "tools/build/build_exception_observer.py": "8eed9461554528ff6f578e715424037505d697e6b00626a80e946e8eaae8de1a",
+    "tools/build/build_exception_observer.py": "1aa70be225c700d7c8ca0f0a77aa37ef8fdd0c39fcb8bcbc6576f5877f81b9ba",
     "tools/build/build_metal_library.py": "102cb1f28ed9b3f2264101eb438b1a5346b2d38f9e3cf4ce7bb20b67daad4267",
     "tools/build/check_console_snapshot.py": "fa9bf2299cf0beec9894df9bc47ec2902262dfaab2396776f0bc422c7fe5f9b2",
     "tools/build/check_metal16_projection.py": "9ab528a51bd5bb6fc58ad243410c488304261622baccfa054d101935f8d27e82",
@@ -198,7 +200,7 @@
     "tools/build/install_console_snapshot.py": "a9cce60a1cc899e6212c3276e9aae42fe06c228278fb7409c0e93b318e14a058",
     "tools/build/make_air_fixture.py": "72a5277aabf694bb0365da17988fddefd3a6fd8e02e84752ed1f8a4d04657106",
     "tools/build/materialize_air_sources.py": "7d514f4bdc5c79df852ed323ba43659b6bf7e95c70adb58b5a96fd204e93152b",
-    "tools/build/package_glram.py": "08c451e6e52110fb944b802ea8309e7340e36b1b1d6659c2978b0a7587c095a7",
+    "tools/build/package_glram.py": "684cb8ac514a375c136090c75973e647030cbc4d4ed41b6092e4dc39ce3d8b07",
     "tools/build/prepare_console_snapshot.py": "430419e1a3faa80ebcd08b88bd0f5fa90361ecde11c401b08afbd8909d54d444",
     "tools/build/symbolicate_aegir_exception.py": "a41c50e0e70a3015a458ed8fa93e831c924a201eafd447f1bd5a1213941502b0",
     "tools/build/test_console_snapshot.c": "7e971518490ae22126d1d6c414d171774ec52f8121d12a6aa63152f47da1553b",
@@ -370,10 +372,11 @@
     "tools/build/check_lilac_backlight_duty_backend.py": "79a09987401f89b904b7863c5f0764b1979785bac8a70a9a7d6df993ea6cb0c2",
     "tools/build/test_poster_config_snapshot.c": "8f5171ea38e311e1f9f81c94a4d8896733a6d70035a13f57f0a6e727d6cba7d7",
     "tools/build/check_poster_config_snapshot.py": "235f0e9c38b88943772931c71fdbeffad0ac51da768d11f5c79c76449f22ee93",
-    "tools/build/check_poster_config_evidence.py": "3112bcc9e23973c65c679408c88ef3c548ae52cfcc32c8a9c6afda6e28441783"
+    "tools/build/check_poster_config_evidence.py": "3112bcc9e23973c65c679408c88ef3c548ae52cfcc32c8a9c6afda6e28441783",
+    "tools/build/test_collections_poster_observe.m": "96bba3eb3b68562eadd512415b3b66be433af06dbacdefc0dea0dddc232809de"
   },
   "gpu_sources": {
-    "gpu/diagnostics/exception_observe.m": "282543c5b5374fcf3d2f77a18eae277e4debcd2e5ea2eb291f0af41d9c7dc546",
+    "gpu/diagnostics/exception_observe.m": "5312805f289d0406f546c1b6508cbc0b5f94e8a52a72b3a55e981d8a7f6248a9",
     "gpu/diagnostics/MetalComputeProbe.h": "836c4cdc513c5d2827f4b5cab3d10d944d3487d1d5245e45e964f70dee5299d7",
     "gpu/diagnostics/MetalQueueProbe.h": "1866ff8605bf68f40ae0b83e58c7b95e07fdda1f18c0efc0357d194ef0068d54",
     "gpu/diagnostics/MetalResourceProbe.h": "5f57f18df728f3027cc3c5ae3b316b1b5a23be8ac161d2c390597f735d8d7b17",
@@ -408,7 +411,7 @@
     "gpu/metal/MetalFunctionConstants.inc": "c50086a36fc7eec22c06d122751b0cb765569a1fefd25b0f656227b8bf86b730",
     "gpu/metal/air/fixtures/constants.air.ll": "35cbe0bbe6108c3450ebc9529c80fecc5a46e6bcefcc7e7dc50b3f7bf9019b85",
     "gpu/diagnostics/MetalConstantsProbe.h": "9b8e38bd1ec394906bee741f5df4f0d8f8c5eafe1fe14a58b813488193a98fa6",
-    "gpu/diagnostics/MetalDiscoveryProbe.h": "d497fbe096e7261ac177e302308712968824207d60dd84a4610015b297e6020c",
+    "gpu/diagnostics/MetalDiscoveryProbe.h": "5d9e81a81b2fa8093da0bda887d4dff73c77ce169cd358a10ec6d1dcffbca416",
     "gpu/diagnostics/MetalXRProbe.h": "0f75f6d8acf30539df90eb75e32d4e6ab9664bfdeb42d23051ab4e8e21ce46bc",
     "gpu/diagnostics/MetalSurfaceProbe.h": "05e713b9fd277ae39fef64d9770c94c7b5261df7bf43827aaa9dfe2a7e4010c9",
     "gpu/diagnostics/MetalMipProbe.h": "0b67fe5e2e02f65f4d3e5b7dfa58a5c6dc7ef8ed151850880fb6a752573eb181",
@@ -504,7 +507,8 @@
     "gpu/sweetgl/OrderedImageBarrier.h": "0d9f0631c982d7034af1821c8eb14161e6942a636fce971b0f6756a0c8d70c4b",
     "gpu/diagnostics/CIF10ExportWait.h": "9237db2b491711fe438ef80a20f9455450456641e5fd92f8f1e4055b9d8cdacd",
     "gpu/nir-callee-local-ssa.patch": "7743cef60d7206a583ba18d856389a325bedb56069b4ec44fea9e51e075e7403",
-    "gpu/diagnostics/PosterConfigSnapshot.h": "026637365ee99bb5a9db9b01df637e2d7a3ca33861225bf5fc6714d2ada47d57"
+    "gpu/diagnostics/PosterConfigSnapshot.h": "026637365ee99bb5a9db9b01df637e2d7a3ca33861225bf5fc6714d2ada47d57",
+    "gpu/diagnostics/CollectionsPosterObserve.h": "49897dd62dcdd7d97ed94dc5852c383776762999f56b5f42a261047fc5e5b919"
   },
   "tests_skipped_without_optional_old_evidence": 2,
   "sony_specific_multi_device_return_fault_replay_passed": true,

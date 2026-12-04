@@ -63,6 +63,12 @@
 #if defined(SWEET_QUAD_ROUTE_OBSERVE)
 #include "QuadRouteObserve.h"
 #endif
+#if defined(SWEET_COLLECTIONS_POSTER_OBSERVE)
+#include "CollectionsPosterObserve.h"
+#endif
+#ifndef SWEET_TARGET_PROCESS_NAME
+#define SWEET_TARGET_PROCESS_NAME "AegirPoster"
+#endif
 #include "MetalRuntimeObserve.h"
 #if defined(SWEET_CIF10_PNG_REFERENCE)
 #include "CIF10PNGReferenceProbe.h"
@@ -423,7 +429,7 @@ static void install_observer(void)
 #if defined(SWEET_METAL_BACKGROUND_PROBE)
     if(strcmp(getprogname(),"backboardd")!=0) return;
 #else
-    if(strcmp(getprogname(),"AegirPoster")!=0) return;
+    if(strcmp(getprogname(),SWEET_TARGET_PROCESS_NAME)!=0) return;
 #endif
     log_fd=open("/dev/null",O_WRONLY|O_CLOEXEC);
 #endif
@@ -447,11 +453,15 @@ static void install_observer(void)
     if(status)diagnostic("SWEET METAL PROBES END process=backboardd result=1 thread_error=%d full_suite=1 background=1",status);
     else{pthread_detach(thread);diagnostic("SWEET METAL PROBES scheduled process=backboardd constructor_waited=0 background=1");atomic_store_explicit(&background_scheduled,true,memory_order_release);}
 #else
-    diagnostic("SWEET EXCEPTION observer installed process=AegirPoster limit=16 original_chain=1");
+    diagnostic("SWEET EXCEPTION observer installed process=%s limit=16 original_chain=1", SWEET_TARGET_PROCESS_NAME);
 #if defined(SWEET_POSTDRAW_OBSERVE)
     (void)postdraw_observe(diagnostic);
 #endif
+#if defined(SWEET_COLLECTIONS_POSTER_OBSERVE)
+    (void)collections_poster_observe(diagnostic);
+#else
     install_uniform_observer();
+#endif
 #if defined(SWEET_METAL_PIPELINE_OBSERVE)
     (void)metal_pipeline_observe(objc_lookUpClass("SweetMTLDevice"),diagnostic);
 #endif

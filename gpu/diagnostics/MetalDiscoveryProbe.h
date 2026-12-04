@@ -2,7 +2,10 @@
 #pragma once
 static bool metal_discovery_probe(MetalABIEmit emit)
 {
-    emit("SWEET METAL DISCOVERY begin process=AegirPoster original_MTLAddDevice=1 original_default_device=1 native_GPU=1");
+#ifndef SWEET_TARGET_PROCESS_NAME
+#define SWEET_TARGET_PROCESS_NAME "AegirPoster"
+#endif
+    emit("SWEET METAL DISCOVERY begin process=%s original_MTLAddDevice=1 original_default_device=1 native_GPU=1", SWEET_TARGET_PROCESS_NAME);
     NSError *error=nil;id<MTLDevice> device=SweetMTLCreateRegisteredDevice(&error);
     uint64_t registry=device?device.registryID:0;bool valid=device && !error && registry &&
         [(id)device isKindOfClass:objc_lookUpClass("SweetMTLDevice")] && [(id)device conformsToProtocol:objc_getProtocol("MTLDeviceSPI")];

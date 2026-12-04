@@ -9,7 +9,7 @@ from png_encoder_proof import validate as validate_png,header as png_header
 from program_cache_inventory import specification as inventory_specification,header as inventory_header
 from aegir_snapshot_scope import specification as aegir_scope_specification,header as aegir_scope_header
 from poster_container_contract import FIELDS as container_fields,SOURCES as container_sources,validate as validate_container
-p=argparse.ArgumentParser();p.add_argument('--output',required=True);p.add_argument('--metal-resources');p.add_argument('--air-fixture');p.add_argument('--render-fixture');p.add_argument('--constants-fixture');p.add_argument('--register-device',action='store_true');p.add_argument('--xr-probe',action='store_true');p.add_argument('--surface-probe',action='store_true');p.add_argument('--mip-probe',action='store_true');p.add_argument('--target-process',choices=['AegirPoster','backboardd'],default='AegirPoster');p.add_argument('--gles-ram-package');p.add_argument('--registration-only',action='store_true');p.add_argument('--native-proof');p.add_argument('--pipeline-observe',action='store_true');p.add_argument('--narrow-fixture');p.add_argument('--half-fixture');p.add_argument('--mrt-fixture');p.add_argument('--sampler-fixture');p.add_argument('--program-cache-prime',action='store_true');p.add_argument('--static-half-fixture');p.add_argument('--program-cache-export',action='store_true')
+p=argparse.ArgumentParser();p.add_argument('--output',required=True);p.add_argument('--metal-resources');p.add_argument('--air-fixture');p.add_argument('--render-fixture');p.add_argument('--constants-fixture');p.add_argument('--register-device',action='store_true');p.add_argument('--xr-probe',action='store_true');p.add_argument('--surface-probe',action='store_true');p.add_argument('--mip-probe',action='store_true');p.add_argument('--target-process',choices=['AegirPoster','backboardd','CollectionsPoster'],default='AegirPoster');p.add_argument('--collections-poster-observe',action='store_true');p.add_argument('--gles-ram-package');p.add_argument('--registration-only',action='store_true');p.add_argument('--native-proof');p.add_argument('--pipeline-observe',action='store_true');p.add_argument('--narrow-fixture');p.add_argument('--half-fixture');p.add_argument('--mrt-fixture');p.add_argument('--sampler-fixture');p.add_argument('--program-cache-prime',action='store_true');p.add_argument('--static-half-fixture');p.add_argument('--program-cache-export',action='store_true')
 p.add_argument('--program-cache-inventory',action='store_true')
 p.add_argument('--poster-config-snapshot',action='store_true')
 p.add_argument('--poster-container-snapshot',action='store_true')
@@ -51,8 +51,9 @@ if a.program_cache_inventory:assert a.target_process=='backboardd' and a.present
 if a.poster_config_snapshot:assert a.target_process=='backboardd' and a.presentation_probe and a.cif10_png_reference and not a.registration_only,'Metadata snapshot follows complete native21 and PNG6'
 if a.poster_container_snapshot:assert a.target_process=='backboardd' and a.presentation_probe and a.cif10_png_reference and not a.registration_only,'Container snapshot follows complete native21 and PNG6'
 if a.program_cache_export:assert a.target_process=='backboardd' and a.static_half_fixture and not a.registration_only and not a.program_cache_prime
+if a.collections_poster_observe:assert a.registration_only and a.target_process=='CollectionsPoster'
 if a.registration_only:
-    assert a.target_process=='AegirPoster' and a.metal_resources and a.register_device and a.native_proof
+    assert a.target_process in ('AegirPoster','CollectionsPoster') and a.metal_resources and a.register_device and a.native_proof
     assert not any((a.air_fixture,a.render_fixture,a.constants_fixture,a.xr_probe,a.surface_probe,a.mip_probe,a.narrow_fixture,a.half_fixture,a.mrt_fixture,a.sampler_fixture,a.static_half_fixture)),'Short registration must not rerun long probes'
 else:assert not a.native_proof,'Native proof is only for short registration'
 if a.target_process=='backboardd':
@@ -261,6 +262,7 @@ if a.poster_config_snapshot:
         'tools/device/poster_config_evidence.py','tools/build/test_poster_config_snapshot.c',
         'tools/build/check_poster_config_snapshot.py','tools/build/check_poster_config_evidence.py']
 if a.poster_container_snapshot:headers+=sorted(container_sources)
+if a.collections_poster_observe:headers+=['gpu/diagnostics/CollectionsPosterObserve.h','tools/build/test_collections_poster_observe.m','tools/device/collections_poster_evidence.py']
 headers=list(dict.fromkeys(headers))
 request_export=None
 if a.program_cache_export:
@@ -473,6 +475,16 @@ if a.poster_config_snapshot:
     run([sys.executable,'-B',root/'tools/build/check_poster_config_snapshot.py','--output',out/'poster-config-host'],'poster-config-host-check')
     run([sys.executable,'-B',root/'tools/build/check_poster_config_evidence.py','--transcript',out/'poster-config-host/run.log',
          '--output',out/'poster-config-host/decoder-proof.json'],'poster-config-decoder-check')
+if a.collections_poster_observe:
+    run(['clang','-fobjc-exceptions','-O1','-g','-fsanitize=address,undefined','-fno-sanitize-recover=all',
+        root/'tools/build/test_collections_poster_observe.m','-framework','Foundation','-framework','CoreGraphics',
+        '-o',out/'test_collections_poster_observe'],'collections-poster-host-compile')
+    cp_text=run([out/'test_collections_poster_observe'],'collections-poster-host-test')
+    assert 'CollectionsPoster observer host PASS:' in cp_text
+    sys.path.insert(0,str(root/'tools/device'))
+    from collections_poster_evidence import inspect_scope as inspect_cp_scope
+    cp_rep=inspect_cp_scope(cp_text,require_config=True)
+    assert cp_rep['configs'][0]['installed']==17 and cp_rep['max_cp_line_bytes']<=200
 if a.poster_container_snapshot:
     import tempfile,uuid
     fixtures=Path(tempfile.gettempdir())/('lilac-pcon-fixtures-'+uuid.uuid4().hex)
@@ -481,6 +493,7 @@ if a.poster_container_snapshot:
 if a.program_cache_inventory:extra+=['-DSWEET_PROGRAM_CACHE_INVENTORY=1','-I',out]
 if a.poster_config_snapshot:extra+=['-DSWEET_POSTER_CONFIG_SNAPSHOT=1','-I',out]
 if a.poster_container_snapshot:extra+=['-DSWEET_POSTER_CONTAINER_SNAPSHOT=1','-I',out]
+if a.collections_poster_observe:extra+=['-DSWEET_COLLECTIONS_POSTER_OBSERVE=1','-DSWEET_TARGET_PROCESS_NAME="CollectionsPoster"','-framework','CoreGraphics']
 if cache_scope:extra+=['-DSWEET_PROGRAM_CACHE_SCOPE=1','-I',out]
 if a.target_process=='backboardd':
     gles=Path(a.gles_ram_package).resolve();assert gles.is_relative_to(root/'build')
@@ -541,7 +554,8 @@ if render_fixture_manifest:
             render_unused_buffer_binding_probe_actual_target_and_guard_bytes_required=True,
             render_pipeline_switch_retains_unused_fragment_slot0=True)
 if constants_fixture_manifest:manifest.update(AIR_constants_probe=True,AIR_constants_fixture=constants_fixture_manifest)
-if a.register_device:manifest.update(original_Metal_registry_probe=True,registry_probe_process='AegirPoster',registry_functions_not_replaced=True)
+if a.register_device:manifest.update(original_Metal_registry_probe=True,registry_probe_process=a.target_process,registry_functions_not_replaced=True)
+if a.collections_poster_observe:manifest.update(collections_poster_observer=True,collections_poster_observer_revision=1,collections_poster_observer_readonly=True,collections_poster_observer_max_line_bytes=200,collections_poster_observer_apis=17,collections_poster_observer_host_asan_ubsan_passed=True,collections_poster_observer_decoder_passed=True,collections_poster_observer_host_source_sha256=hashlib.sha256((root/'tools/build/test_collections_poster_observe.m').read_bytes()).hexdigest(),collections_poster_observer_decoder_source_sha256=hashlib.sha256((root/'tools/device/collections_poster_evidence.py').read_bytes()).hexdigest())
 if a.xr_probe:manifest['AIR_XR_probe']=True
 if a.surface_probe:manifest['Metal_IOSurface_probe']=True
 if a.mip_probe:manifest['Metal_mipmap_probe']=True
