@@ -159,8 +159,9 @@ def main() -> None:
             ("apply-sweetbattery-patch", "lilac-sweetbattery-antitear-smb2-mask.patch"),
             ("apply-touch-rx-patch", "lilac-touch-serial-rx-tap-swipe-key.patch"),
         ):
+            extra = ["--ignore-whitespace"] if stage in ("apply-sweetbattery-patch", "apply-touch-rx-patch") else []
             run(
-                ["git", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "apply", str(ROOT / "xnu" / patch_name)],
+                ["git", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "apply", *extra, str(ROOT / "xnu" / patch_name)],
                 shadow,
                 stage,
             )
