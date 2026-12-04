@@ -1,0 +1,268 @@
+{
+  "date": "2026-12-04",
+  "device": "BH905ND69G",
+  "product": "SO-02K",
+  "kernel": {
+    "version": 732,
+    "sha256": "f1d485a4f0306bcef003783ea9b2338188a6c8b65a4300fb207acbb15e9b387b"
+  },
+  "source_commits": {
+    "r2_observer_implementation": "d92e8de",
+    "r2_host_test_fix": "5265eb1",
+    "r2_admission_and_gates": "b12866e32d5c54cc1229dc9c1b1bd3682033f3c1"
+  },
+  "ram_package": {
+    "directory": "build/collections-poster-r2-20261204/ram",
+    "gles_library_sha256": "e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e",
+    "metal_library_sha256": "19a08083833851d5a13016473ec3c3db98629d6ce6fc928b70947af114abee49",
+    "metal_source_map_sha256": "41bdf3e49258c8cf6d57a69beb99d15dec0e1404aec2509725c386941e0f25ee",
+    "geocompat_library_sha256": "ee7a3207f26af5e9106cbd98c74392153b11a2d345386964db131110a2a6153c",
+    "observer_library_sha256": "d478c67ec37f13770630a9f1f4b405755bf514507da6ca60af2c710b5acb437d",
+    "observer_library_bytes": 108384,
+    "observer_arch": "arm64",
+    "blob_sha256": "261910059321add72d7b31b449d7037bd0f0443d6efa124b37d23982c306ab8c",
+    "blob_bytes": 4256904,
+    "manifest_sha256": "15ad28faebd174182119c3d568c7fa375cd79a47341b856a38e7e4dd12d1a51f",
+    "raw_sha256": "4dabd505141c8feee388f6e5e0a8cb9e82c2ced8d4fd882381463046c195af76",
+    "program_cache_scope_identity": "e8bc5ec11770891598a0eff837ff303567977da68a81af6d1cf89b271a66a972",
+    "prior_native_token": "66a0459acc20c392",
+    "prior_native_raw_sha256": "ddf4b1b96b4a6949e0cb3179c8d7e701cef5c719afaaf267bb088f70b3551731"
+  },
+  "cpu_admission": {
+    "bundle": "build/collections-poster-r2-20261204/cpu-r1",
+    "bundle_image_sha256": "9c33295232a3bf75b7237456489e947d1355a7ab9b0d4ed0f44fe0ef7c1c1e52",
+    "token": "0c664e307172bfeb",
+    "request_sha256": "0ac3820757537691ca682c107e251b4db9e0c2d8d4dd76619c5950f333a8ce2f",
+    "launch_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-collections-poster-r2-cpu-r1-launch-20261204",
+    "run_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v732-collections-poster-r2-cpu-r1-live-20261204",
+    "supervisor_pid": 74028,
+    "decision": "PASS",
+    "reason": "GOALS_STABLE",
+    "result": "PASS",
+    "raw_sha256": "10d444d4ab90c31e3fcf4ee58bbf7c48d5a89b5ea6fb3327ab63be975ba1cc5c",
+    "raw_bytes": 342078,
+    "checkpoint_bytes": 336996,
+    "console_status": {
+      "events": 4163,
+      "tx": 336922,
+      "rx": 36,
+      "log": 336922,
+      "dropped": 0
+    },
+    "return_complete": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "current_token": "0c664e307172bfeb",
+      "checkpoint_bytes": 336996,
+      "log_bytes": 342078,
+      "log_sha256": "10d444d4ab90c31e3fcf4ee58bbf7c48d5a89b5ea6fb3327ab63be975ba1cc5c",
+      "require_final_drain": true,
+      "marker_positions": [3, 29, 86, 88],
+      "final_reset_marker_seen": true
+    },
+    "reset_ack": true,
+    "fastboot_returned": true,
+    "reset_to_fastboot_seconds": 38.5,
+    "supervisor_phase": "finished",
+    "supervisor_exit_code": 0
+  },
+  "gpu_collections_poster_observation": {
+    "bundle": "build/collections-poster-r2-20261204/gpu-r1",
+    "bundle_image_sha256": "bcea3f73ef24415ac3ea4df6f9bcf6ee5dd9969aeab3bfcf9bc284f63770ccf0",
+    "token": "dfec10c8cc39d86e",
+    "request_sha256": "b1bb67f08d7598673193232e458388c11951317fd0b7c71a935f9c4ab5bcc307",
+    "launch_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-collections-poster-r2-gpu-r1-launch-20261204",
+    "run_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v732-collections-poster-r2-gpu-r1-live-20261204",
+    "supervisor_pid": 74756,
+    "controller_decision": "STOP",
+    "controller_reason": "OBSERVATION_INCOMPLETE",
+    "controller_result": "STOP",
+    "controller_note": "Controller returned STOP/OBSERVATION_INCOMPLETE solely because this pure read-only CollectionsPoster observation run does not trigger AegirPoster; serial capture, 150s scanout, independent collections_poster_evidence decoding, and four-stage graceful fastboot return all passed with dropped=0.",
+    "independent_decoder_verified": true,
+    "raw_sha256": "58067ee4eb3d40cb88238fc403cdde040e0fd491c13b26978dc6c3ea7448af42",
+    "raw_bytes": 2892460,
+    "checkpoint_bytes": 2884936,
+    "console_status": {
+      "events": 7631,
+      "tx": 2858488,
+      "rx": 48,
+      "log": 2858488,
+      "dropped": 0
+    },
+    "return_complete": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "current_token": "dfec10c8cc39d86e",
+      "checkpoint_bytes": 2884936,
+      "log_bytes": 2892460,
+      "log_sha256": "58067ee4eb3d40cb88238fc403cdde040e0fd491c13b26978dc6c3ea7448af42",
+      "require_final_drain": true,
+      "marker_positions": [3, 6, 100, 102],
+      "final_reset_marker_seen": true
+    },
+    "reset_ack": true,
+    "fastboot_returned": true,
+    "reset_to_fastboot_seconds": 38.469,
+    "post_return_fastboot_healthy": true,
+    "supervisor_phase": "finished",
+    "supervisor_exit_code": 1,
+    "old_bundle_not_resent": true,
+    "scanout_150s": {
+      "id": 1,
+      "width": 720,
+      "height": 1280,
+      "stride": 2160,
+      "format": "BGR888",
+      "codec": "PRLE1",
+      "blocks": 6519,
+      "encoded_bytes": 834334,
+      "raw_fnv": "3c0b21d3f406f317",
+      "enc_crc": "2dbe74b6",
+      "raw_sha256": "0033c6b6e3dc8684595ed573fcf7a97bbbd989d42ece525db316b02096d7fe8f",
+      "png_sha256": "073d97327f97d4aad330752a92826e7e0f1e0be2779319105e4c67a8fcf61a7d",
+      "verified": true,
+      "pixel_values_preserved": true,
+      "optical_panel_verified": false,
+      "total_pixels": 921600,
+      "pure_black_pixels": 512376,
+      "pure_black_percent": 55.6
+    },
+    "decoded_collections_poster_observation": {
+      "target_process": "CollectionsPoster",
+      "exec_count": 2,
+      "observer_installed_count": 2,
+      "configs": [
+        {
+          "pid": 232,
+          "revision": 2,
+          "installed": 15,
+          "expected": 18,
+          "interpose": 2,
+          "max_per_api": 16,
+          "read_only": true
+        },
+        {
+          "pid": 262,
+          "revision": 2,
+          "installed": 15,
+          "expected": 18,
+          "interpose": 2,
+          "max_per_api": 16,
+          "read_only": true
+        }
+      ],
+      "classes": {
+        "SweetMTLDevice": true,
+        "SweetMTLCommandBuffer": true,
+        "CAPackage": true,
+        "CIContext": true,
+        "UIImage": true,
+        "PRRenderer": true,
+        "PUIImageEncoder": false,
+        "WKLayeredAnimationWallpaper": true
+      },
+      "pui_methods": [],
+      "event_count": 67,
+      "counts_by_kind": {
+        "PRVIEW": 57,
+        "UIIMG": 10
+      },
+      "prview_breakdown": [
+        {"pid": 232, "view": "bg", "nil": 0, "sub": 0, "ok": 1, "count": 11},
+        {"pid": 232, "view": "bg", "nil": 0, "sub": 1, "ok": 1, "count": 5},
+        {"pid": 232, "view": "fg", "nil": 0, "sub": 0, "ok": 1, "count": 11},
+        {"pid": 232, "view": "fg", "nil": 0, "sub": 1, "ok": 1, "count": 5},
+        {"pid": 232, "view": "flt", "nil": 0, "sub": 0, "ok": 1, "count": 11},
+        {"pid": 232, "view": "flt", "nil": 0, "sub": 1, "ok": 1, "count": 5},
+        {"pid": 262, "view": "bg", "nil": 0, "sub": 0, "ok": 1, "count": 2},
+        {"pid": 262, "view": "bg", "nil": 0, "sub": 1, "ok": 1, "count": 1},
+        {"pid": 262, "view": "fg", "nil": 0, "sub": 0, "ok": 1, "count": 2},
+        {"pid": 262, "view": "fg", "nil": 0, "sub": 1, "ok": 1, "count": 1},
+        {"pid": 262, "view": "flt", "nil": 0, "sub": 0, "ok": 1, "count": 2},
+        {"pid": 262, "view": "flt", "nil": 0, "sub": 1, "ok": 1, "count": 1}
+      ],
+      "uiimg_events": [
+        {"pid": "262", "c": "11", "n": "1", "k": "ini", "nil": "0", "w": "1", "h": "1", "nz": "1/4", "ok": "1", "p": "3C/D3689A24-06C6-48B2-B389-F8CD72451941.wallpaper/default@2x.jpg"},
+        {"pid": "262", "c": "10", "n": "1", "k": "cls", "nil": "0", "w": "1", "h": "1", "nz": "1/4", "ok": "1", "p": "3C/D3689A24-06C6-48B2-B389-F8CD72451941.wallpaper/default@2x.jpg"},
+        {"pid": "232", "c": "50", "n": "1", "k": "ini", "nil": "0", "w": "1", "h": "1", "nz": "1/4", "ok": "1", "p": "ts/5D9325BC-22C8-4234-AA0B-21EE1E51F9EB.wallpaper/default@2x.jpg"},
+        {"pid": "232", "c": "49", "n": "1", "k": "cls", "nil": "0", "w": "1", "h": "1", "nz": "1/4", "ok": "1", "p": "ts/5D9325BC-22C8-4234-AA0B-21EE1E51F9EB.wallpaper/default@2x.jpg"},
+        {"pid": "232", "c": "52", "n": "2", "k": "ini", "nil": "0", "w": "1", "h": "1", "nz": "1/4", "ok": "1", "p": "ts/5D9325BC-22C8-4234-AA0B-21EE1E51F9EB.wallpaper/default@2x.jpg"},
+        {"pid": "232", "c": "51", "n": "2", "k": "cls", "nil": "0", "w": "1", "h": "1", "nz": "1/4", "ok": "1", "p": "ts/5D9325BC-22C8-4234-AA0B-21EE1E51F9EB.wallpaper/default@2x.jpg"},
+        {"pid": "232", "c": "54", "n": "3", "k": "ini", "nil": "0", "w": "1", "h": "1", "nz": "1/4", "ok": "1", "p": "ts/5D9325BC-22C8-4234-AA0B-21EE1E51F9EB.wallpaper/default@2x.jpg"},
+        {"pid": "232", "c": "53", "n": "3", "k": "cls", "nil": "0", "w": "1", "h": "1", "nz": "1/4", "ok": "1", "p": "ts/5D9325BC-22C8-4234-AA0B-21EE1E51F9EB.wallpaper/default@2x.jpg"},
+        {"pid": "232", "c": "56", "n": "4", "k": "ini", "nil": "0", "w": "1", "h": "1", "nz": "1/4", "ok": "1", "p": "ts/DE61489C-C64B-421B-9098-478C6B6A835E.wallpaper/default@2x.jpg"},
+        {"pid": "232", "c": "55", "n": "4", "k": "cls", "nil": "0", "w": "1", "h": "1", "nz": "1/4", "ok": "1", "p": "ts/DE61489C-C64B-421B-9098-478C6B6A835E.wallpaper/default@2x.jpg"}
+      ],
+      "surf_lines": [
+        "SWEET SURF: CollectionsPoster create id 20 1x1 fmt 0x42475241 bpe 4 bpr 16 planes 0 size 16384 keys 11 -> 0x0",
+        "SWEET SURF: CollectionsPoster sel 21",
+        "SWEET SURF: CollectionsPoster sel 20",
+        "SWEET SURF: CollectionsPoster trap 1",
+        "SWEET SURF: CollectionsPoster create id 21 1x1 fmt 0x42475241 bpe 4 bpr 16 planes 0 size 16384 keys 11 -> 0x0",
+        "SWEET SURF: CollectionsPoster create id 22 1x1 fmt 0x42475241 bpe 4 bpr 16 planes 0 size 16384 keys 11 -> 0x0"
+      ],
+      "exception_lines": [],
+      "max_cp_line_bytes": 150,
+      "read_only": true
+    },
+    "hook_coverage_summary": {
+      "objc_hooks_installed_per_process": 15,
+      "objc_hooks_expected_per_process": 18,
+      "c_interpose_hooks_installed": 2,
+      "missing_objc_hooks_because_class_absent": [
+        "PUIImageEncoder saveUIImage:error:",
+        "PUIImageEncoder writeThenLoadUIImage:error:",
+        "PUIImageEncoder createUIImageWithError:"
+      ],
+      "hit_hooks": {
+        "PRRenderer backgroundView/foregroundView/floatingView": 57,
+        "UIImage imageWithContentsOfFile:/initWithContentsOfFile:": 10
+      },
+      "zero_hit_hooks": [
+        "MTLCreateSystemDefaultDevice (C __DATA,__interpose)",
+        "CGImageSourceCreateImageAtIndex (C __DATA,__interpose)",
+        "SweetMTLDevice newCommandQueue",
+        "SweetMTLDevice newRenderPipelineStateWithDescriptor:error:",
+        "SweetMTLDevice newLibraryWithURL:error:",
+        "SweetMTLDevice newDefaultLibraryWithBundle:error:",
+        "SweetMTLDevice newTextureWithDescriptor:",
+        "SweetMTLDevice newTextureWithDescriptor:iosurface:plane:",
+        "SweetMTLCommandBuffer commit",
+        "SweetMTLCommandBuffer waitUntilCompleted",
+        "CAPackage packageWithContentsOfURL:type:options:error:",
+        "CIContext createCGImage:fromRect:"
+      ]
+    },
+    "offline_root_image_corroboration": {
+      "image": "assets/root-build/ipsw-x/ios16-root-lilac.img",
+      "wallpaper_7400_variants": [
+        "7400.WWDC_2022-375w-812h@3x~iphone.wallpaper",
+        "7400.WWDC_2022-393w-852h@3x~iphone.wallpaper",
+        "7400.WWDC_2022-430w-932h@3x~iphone.wallpaper"
+      ],
+      "wallpaper_7400_logical_screen_classes": [
+        "375w-812h@3x~iphone",
+        "393w-852h@3x~iphone",
+        "430w-932h@3x~iphone"
+      ],
+      "wallpaper_7400_at2x_variants_count": 0,
+      "static_default_at2x_jpg_in_root_image": 0,
+      "device_native_geometry": {
+        "pixels": "720x1280",
+        "points": "360x640",
+        "scale": 2,
+        "logical_screen_class_mismatch": true
+      }
+    },
+    "root_cause_verdict": {
+      "confirmed": true,
+      "category": "WallpaperKit logicalScreenClass mismatch -> 1x1 opaque black fallback default@2x.jpg",
+      "not_gpu_or_metal_failure": true,
+      "mechanism": "CollectionsPoster (PID 232 and PID 262) ran a complete 150s cycle with zero Metal calls (0/9 Metal hooks), zero CAPackage calls (0), zero CIContext calls (0), and zero exceptions. Wallpaper 7400 (WWDC 2022 LayeredAnimation) in /Library/Wallpaper/Collections/iOS_16~iphone.wallpaperCollection/Wallpapers/ ships only @3x logicalScreenClass variants (375w-812h@3x~iphone, 393w-852h@3x~iphone, 430w-932h@3x~iphone) and zero @2x variants. Because lilac native display geometry is 720x1280 / 360x640pt / @2x (scale=2), WallpaperKit fails to match any 7400 variant, bypasses CAPackage entirely, and falls back to dynamically generated runtime UUID placeholder bundles containing 1x1 opaque black default@2x.jpg (w=1, h=1, nz=1/4 = RGBA(0,0,0,255)): D3689A24-06C6-48B2-B389-F8CD72451941.wallpaper/default@2x.jpg, 5D9325BC-22C8-4234-AA0B-21EE1E51F9EB.wallpaper/default@2x.jpg, and DE61489C-C64B-421B-9098-478C6B6A835E.wallpaper/default@2x.jpg, creating only 1x1 BGRA IOSurfaces. PosterBoard then rasterizes this 1x1 black view into 720x1280 solid-black ASTC RuntimeSnapshot-{home,lock}.atx (averageColor=(0,0,0,1), averageContrast=0.0).",
+      "minimal_fix_options": [
+        "Primary (zero rootfs/gl5 modification): Scope a minimal runtime shim inside CollectionsPoster to map WallpaperKit logicalScreenClass / variant lookup from lilac 360x640@2x to the closest shipped @3x variant (375w-812h@3x~iphone) while keeping lilac native 720x1280@2x display geometry unchanged, then verify CAPackage loading of 7400.WWDC_2022_{Background,Foreground,Floating}.ca and non-black 720x1280 wallpaper snapshots.",
+        "Alternative (asset-level, requires offline rootfs overlay): Provide a matching @2x logicalScreenClass variant directory for 7400 referencing the existing 7400 .ca assets; keep protected gl5 untouched and prefer the runtime shim first."
+      ]
+    }
+  }
+}
