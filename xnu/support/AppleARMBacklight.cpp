@@ -113,6 +113,9 @@ AppleARMBacklight::setProperties(OSObject *properties)
     if (!fRequestLock || !IOLockTryLock(fRequestLock)) return kIOReturnBusy;
     const auto result=applyRequest(request);
     IOLockUnlock(fRequestLock);
+    IOLog("SWEET BACKLIGHT: setProperties brightness=%llu fade=%llu has_level=%u -> 0x%x\n",
+        (unsigned long long)request.brightness, (unsigned long long)request.fade,
+        request.has_level ? 1u : 0u, (unsigned)result);
     return result;
 }
 

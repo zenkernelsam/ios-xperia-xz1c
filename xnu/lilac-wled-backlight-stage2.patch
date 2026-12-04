@@ -1,0 +1,18 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -48,6 +48,7 @@
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOKitKeys.h>
++#include "LilacBacklightOwnerXnu.h"
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+@@ -463,6 +464,7 @@
+ 		}
+ 		OSSafeReleaseNULL(es);
+ 	}
++	lilac_backlight_owner_attach(this);
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u (surface %u) at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fSurfRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
+ 
