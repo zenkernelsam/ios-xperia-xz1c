@@ -1,0 +1,163 @@
+{
+  "date": "2026-12-05",
+  "device": "BH905ND69G",
+  "product": "SO-02K",
+  "kernel": {
+    "version": 732,
+    "sha256": "f1d485a4f0306bcef003783ea9b2338188a6c8b65a4300fb207acbb15e9b387b"
+  },
+  "source_commits": {
+    "permanent_shim_and_ram_packaging": "cc5ddae1e4ed6e7dd9b6929ce774402dd8d53358",
+    "ram_admission_and_gate_tests": "5e56e084ef9b2c221984d0eb307f8d137db22825"
+  },
+  "permanent_shim": {
+    "source": "gpu/compat/WallpaperScreenClassShim.m",
+    "test_source": "tools/build/test_wallpaper_screenclass_shim.m",
+    "builder": "tools/build/build_wallpaper_shim.py",
+    "library_name": "wallpaper_shim.dylib",
+    "ram_alias": "/dev/sglram/w",
+    "library_bytes": 87216,
+    "library_arch": "arm64",
+    "codesign": "adhoc-verified",
+    "library_sha256": "f2052303ee01458647c5ad6b3238930d70d992a676930ffeec4c15ca8d2fb7d7",
+    "linked_libraries": [
+      "/System/Library/Frameworks/Foundation.framework/Foundation",
+      "/usr/lib/libobjc.A.dylib",
+      "/usr/lib/libSystem.B.dylib",
+      "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+    ],
+    "zblob_delta_bytes_vs_gles_ram_r3": 3930,
+    "target_process": "CollectionsPoster",
+    "selector": "+[WKWallpaperBundle shouldLoadWallpaperBundleAtURL:]",
+    "target_logical_screen_class": "375w-812h@3x~iphone",
+    "preserves_display_geometry": true,
+    "zero_log": true,
+    "host_asan_ubsan_passed": true,
+    "host_asan_ubsan_cases": 14
+  },
+  "ram_package": {
+    "directory": "build/wallpaper-shim-r1-20261205/ram",
+    "gles_library_sha256": "e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e",
+    "api_library_sha256": "a8f1e5a6693c82fbf34c438868723bcd61cc30f1829e57f17519277dba252bb3",
+    "geocompat_library_sha256": "ee7a3207f26af5e9106cbd98c74392153b11a2d345386964db131110a2a6153c",
+    "wallpaper_shim_sha256": "f2052303ee01458647c5ad6b3238930d70d992a676930ffeec4c15ca8d2fb7d7",
+    "diagnostic_observer_present": false,
+    "blob_sha256": "44fff63278d3229bf66708de882e53b5cc870f77ede891c1d4798e69b7f5e8ea",
+    "blob_bytes": 3926889,
+    "raw_sha256": "c3fd353bbdb50a6117ebb3b37bd8b2d0c9f2d6c4a885d7fe7d3c7c5dba16e6a7",
+    "manifest_sha256": "1b65c55c16a5d5d6e7facf04c7cc42e1b8aed8aff8ba3caec52b75696a1527cf"
+  },
+  "cpu_admission": {
+    "bundle": "build/wallpaper-shim-r1-20261205/cpu-r1",
+    "bundle_image_sha256": "aaad94aba299fc1c344e023da44a31d6ee6410eed278bfa65a0b2d5cb2773f3e",
+    "token": "d1262b6aaae8742b",
+    "request_sha256": "a1905025f9339db0deafa1accfcfcfdb03556d7bb984c352af0117e56e6de809",
+    "launch_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-wallpaper-shim-r1-cpu-r1-launch-20261205",
+    "run_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v732-wallpaper-shim-r1-cpu-r1-live-20261205",
+    "supervisor_pid": 39840,
+    "result": "PASS",
+    "actual_stage_verified": true,
+    "raw_sha256": "8f102f36e6ab1db5730d68ebf23453b1902fc56e044a077c94a2c57ec72e7ce4",
+    "raw_bytes": 345896,
+    "checkpoint_bytes": 342449,
+    "console_status": {
+      "events": 4148,
+      "tx": 342375,
+      "rx": 36,
+      "log": 342375,
+      "dropped": 0
+    },
+    "return_complete": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "current_token": "d1262b6aaae8742b",
+      "checkpoint_bytes": 342449,
+      "log_bytes": 345896,
+      "log_sha256": "8f102f36e6ab1db5730d68ebf23453b1902fc56e044a077c94a2c57ec72e7ce4",
+      "require_final_drain": true,
+      "marker_positions": [3, 9, 63, 65],
+      "final_reset_marker_seen": true
+    },
+    "return_seconds_with_health": 37.422,
+    "serial_port": "COM17",
+    "supervisor_exited": true
+  },
+  "gpu_permanent_shim_verification": {
+    "bundle": "build/wallpaper-shim-r1-20261205/gpu-r1a",
+    "bundle_image_sha256": "77b81d3216b212f1b6c386483de1ab55a9416a0881a0dee6acd4e07b869243e3",
+    "token": "c03e7bb5775fb4f9",
+    "request_sha256": "04a48df5f255353bac641f2f8b74aff7d11fa9f083971ba8fb8022f71c20664c",
+    "launch_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-wallpaper-shim-r1-gpu-r1-launch-20261205",
+    "run_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v732-wallpaper-shim-r1-gpu-r1-live-20261205",
+    "supervisor_pid": 19708,
+    "result": "PASS",
+    "actual_stage_verified": true,
+    "raw_sha256": "2e2dc1e284ee9ff6800808b0011460dd3741cde725c602fcdf4347556de99fd2",
+    "raw_bytes": 7070055,
+    "checkpoint_bytes": 7056358,
+    "console_status": {
+      "events": 13466,
+      "tx": 7046067,
+      "rx": 42,
+      "log": 7046115,
+      "dropped": 0
+    },
+    "return_complete": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "current_token": "c03e7bb5775fb4f9",
+      "checkpoint_bytes": 7056358,
+      "log_bytes": 7070055,
+      "log_sha256": "2e2dc1e284ee9ff6800808b0011460dd3741cde725c602fcdf4347556de99fd2",
+      "require_final_drain": true,
+      "marker_positions": [7, 135, 182, 184],
+      "final_reset_marker_seen": true
+    },
+    "return_seconds_with_health": 37.235,
+    "serial_port": "COM17",
+    "post_return_fastboot_healthy": true,
+    "supervisor_exited": true,
+    "zero_diagnostic_noise": {
+      "sweet_cp_lines": 0,
+      "sweet_exception_lines": 0,
+      "exception_observe_mentions": 0,
+      "collections_poster_exec_count": 2,
+      "collections_poster_surf_lines_count": 21,
+      "hd_surfaces_confirmed": true
+    },
+    "scanout_150s": {
+      "id": 1,
+      "width": 720,
+      "height": 1280,
+      "stride": 2160,
+      "format": "BGR888",
+      "codec": "PRLE1",
+      "blocks": 17024,
+      "encoded_bytes": 2179028,
+      "raw_fnv": "531fffa78c7780ff",
+      "enc_crc": "c8a44135",
+      "raw_sha256": "b1e92a609b28c63196d2333db5d0c2a482e556091bee2f09224efb1be3f73d67",
+      "png_sha256": "ab22121e58b367df547d7426c2b1de62018187139bcf854d842d375a47619f5e",
+      "png_bytes": 316444,
+      "verified": true,
+      "pixel_values_preserved": true,
+      "optical_panel_verified": false,
+      "total_pixels": 921600,
+      "pure_black_pixels": 386,
+      "pure_black_percent": 0.04,
+      "nonblack_pixels": 921214,
+      "nonblack_percent": 99.96,
+      "colorful_sat16_pixels": 742322,
+      "colorful_sat16_percent": 80.55,
+      "mean_rgb": [78.6, 144.7, 194.5],
+      "visual_inspection_verified": true,
+      "visual_inspection_summary": "Full-color iOS 16 WWDC 2022 blue-teal-green-yellow gradient wallpaper + 5x4 Home Screen icons (FaceTime..Settings/Extras) + status bar + frosted glass Dock (Phone, Safari, Messages, Music) cleanly rendered with zero black wallpaper regions."
+    },
+    "verdict": {
+      "permanent_zero_log_shim_verified": true,
+      "diagnostic_observer_removed": true,
+      "black_wallpaper_resolved": true,
+      "frozen_kernel_and_gl5_and_georead_untouched": true
+    }
+  }
+}
