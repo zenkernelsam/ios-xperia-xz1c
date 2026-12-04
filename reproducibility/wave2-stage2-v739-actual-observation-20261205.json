@@ -1,0 +1,148 @@
+{
+  "report_id": "wave2-stage2-v739-actual-observation-20261205",
+  "date": "2026-12-05",
+  "device": {
+    "model": "Sony Xperia XZ1 Compact (lilac / SO-02K)",
+    "soc": "MSM8998 / Adreno 540 / PMI8998",
+    "serial": "BH905ND69G",
+    "com_port": "COM17",
+    "vid": "0x1209",
+    "pid": "0x0001",
+    "max_cycles": 1,
+    "expected_pon": "0x06"
+  },
+  "commits": {
+    "patches_and_builder": "44cb52549bf8994307940b0e74baf79643f4261d",
+    "header_stdio_guard_fix": "0e37c35",
+    "admission_and_gate_tests": "a7e9325"
+  },
+  "kernel_and_bundle": {
+    "version": 739,
+    "base_version": 732,
+    "base_kernel_sha256": "f1d485a4f0306bcef003783ea9b2338188a6c8b65a4300fb207acbb15e9b387b",
+    "kernel_path": "build/wave2-stage2-v739-r2-20261205/kernel.wave2-stage2.macho",
+    "kernel_bytes": 20727480,
+    "kernel_sha256": "91d10a6e11eee6c2cc49525bdb77142fa62c58afaddc426f5ec16ab8e409a30b",
+    "sweet_gpu_cpp_sha256": "aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157",
+    "frozen_sources_and_objects_preserved": true,
+    "wallpaper_ram_blob_sha256": "44fff63278d3229bf66708de882e53b5cc870f77ede891c1d4798e69b7f5e8ea",
+    "trial_bundle_dir": "build/wave2-stage2-v739-r2-20261205/gpu-r1",
+    "token": "755fc6e7b6004d36",
+    "image_sha256": "151b366d6661ef547db97b03ffd31a64fe2b1302ce5fe953125f0d6cc74b9f06",
+    "cmdline_bytes": 606,
+    "sweetar_seconds": 420
+  },
+  "offline_gates": {
+    "validate_current_py": "PASS",
+    "tools_device_unittest": "PASS",
+    "run_trial_offline_audit": "PASS (OFFLINE: stage gates, artifact and 101 actual Mac sources/kernel verified)"
+  },
+  "live_run": {
+    "playbook": "v739_ui_selftest_v2_unlock_open_calendar_return_home",
+    "preflight_fastboot_health": {
+      "path": "build/ui-selftest-v2-v739-20261205/preflight-fastboot/health.json",
+      "continuous_health_seconds": 30.391,
+      "last_sample_elapsed_seconds": 30.844,
+      "healthy": true,
+      "download_commands": 0,
+      "boot_commands": 0,
+      "reset_commands": 0
+    },
+    "runner_pid": 68384,
+    "worker_clean_exit": true,
+    "run_dir": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v739-ui-selftest-v2-20261205",
+    "serial_raw_log": {
+      "bytes": 13557157,
+      "sha256": "946cf213c2a495e99e103116df4b49dd59633a105add255da1e19a235cd186a9",
+      "console_status_line": "L85447: VERMEER DEBUG: K70DBG004 events=20374 tx=13551280 rx=87 log=13551321 dropped=0",
+      "dropped": 0
+    },
+    "stage2_hardware_evidence": {
+      "rgb_led_stage2_pass": true,
+      "rgb_led_stage2_line": "L120: SWEET RGB S2 BOOT ok=1 chg=1 rest=1 orig=20/00 test=a0/10 fault=0 psn=0",
+      "haptics_stage2_pass": true,
+      "haptics_stage2_line": "L121: SWEET HAP S2 BOOT ok=1 lra=1 cfg1=00 il=00 vm=14 ms=30 off=1 fault=0 psn=0"
+    },
+    "zero_regression_evidence": {
+      "hall_gpio124_line": "L122: SWEET HALL W2 gpio=124 pa=03d7c000 ok=1 cfg=00000001 io=00000001 fn=0 pull=1 drv=0 oe=0 in=1 lid=0",
+      "sweet_battery_line": "L156: SWEET BATTERY: PMI8998 FG3 / measured MSOC, 89% 4095mV -20mA current-valid=1 temperature=3360 temp-valid=1 external=1 charging=0 full=0 usb=0x10 st1=0x46 st2=0x00 rev=2 ibat_raw=0x0029",
+      "wled_readonly_line": "L215: SWEET BACKLIGHT: prepare refused state=4 fault=0 en=1 sinks=7 mod=3 duty0=1989 duty1=1989",
+      "wled_sample_line": "L48692: SWEET WLED SAMPLE token=755fc6e7b6004d36 id=1 state=4 fault=0 enabled=1 sinks=7 modulators=3 duty0=1989 duty1=1989 read_only=1 wire_crc=9c987a71",
+      "camera_shutter_line": "L229: SWEET KEYS: cam initial snap=0x1 focus=0x1 mode=0/0 enable=0x80/0x80 ok=1/1"
+    },
+    "serial_command_evidence": [
+      "L264: SWEET LOOP LIVE proto=1 token=755fc6e7b6004d36 mode=graceful pon=0x06",
+      "L5921: VERMEER DEBUG: key queued id=3 ms=80",
+      "L5949: SWEET RMI4: key id=3 ms=80 injected",
+      "L48686: SWEET SCREEN END token=755fc6e7b6004d36 id=1 encoded=2179251 blocks=17026 raw_fnv=34dbfd97c224f423 enc_crc=4edd218b complete=1 wire_crc=c8dacc5b",
+      "L48745: VERMEER DEBUG: tap queued x=276 y=200 ms=80 edge=0",
+      "L48748: SWEET RMI4: tap (276,200) ms=80 edge=0 injected",
+      "L70857: SWEET SCREEN END token=755fc6e7b6004d36 id=2 encoded=1365039 blocks=10665 raw_fnv=772f0519f949d419 enc_crc=09bbc62e complete=1 wire_crc=561da657",
+      "L70862: VERMEER DEBUG: key queued id=3 ms=80",
+      "L70865: SWEET RMI4: key id=3 ms=80 injected",
+      "L85440: SWEET SCREEN END token=755fc6e7b6004d36 id=3 encoded=918118 blocks=7173 raw_fnv=b33f1fdc1c4c9a3e enc_crc=0514fe04 complete=1 wire_crc=71c44dfc"
+    ],
+    "return_4phase_markers": [
+      "L85454: SWEET LOOP ACK FASTBOOT token=755fc6e7b6004d36 mode=graceful pon=0x06",
+      "L85456: SWEET LOOP DRAIN token=755fc6e7b6004d36 mode=graceful pon=0x06 backstop=120",
+      "L85532: SWEET LOOP RESET pon=0x06 after graceful shutdown",
+      "L85534: SWEET LOOP FINAL_DRAIN token=755fc6e7b6004d36 max_ms=250"
+    ],
+    "post_return_fastboot_health": {
+      "path": "build/ui-selftest-v2-v739-20261205/post-return-fastboot/health.json",
+      "last_sample_elapsed_seconds": 31.235,
+      "healthy": true,
+      "fastboot_devices": "BH905ND69G\tfastboot"
+    },
+    "runner_tail_note": "run_live_selftest_v2.py completed all 3 scanouts, 4-phase return, and 31.235s post-return fastboot health before hitting AttributeError on return_evidence.verify in final summary print (no impact on device safety or captured evidence)."
+  },
+  "ui_selftest_v2": {
+    "artifacts_dir": "build/ui-selftest-v2-v739-20261205",
+    "contact_sheet": {
+      "file": "selftest_contact_sheet.png",
+      "sha256": "4953197c0f48841a4aeca9385d6d6576df2a1b6c73d33fc76b302f08062ecc2b"
+    },
+    "frames": {
+      "home_before": {
+        "file": "scanout-01-home_before.png",
+        "bytes": 316667,
+        "sha256": "7ac13d123b5272b3ebbfb21332fe5c6fe50cdab97a34e93516b701b8f72cd148",
+        "dimensions": "720x1280",
+        "mode": "RGB",
+        "valid": true,
+        "visual_state": "Unlocked iOS 16 SpringBoard 5x4 Home Screen with full-color WWDC 2022 wallpaper and frosted Dock (unlocked by key 3 80)"
+      },
+      "app_opened": {
+        "file": "scanout-02-app_opened.png",
+        "bytes": 179452,
+        "sha256": "64083cf45573f8528da764d069ffcfc74f14b31eff813374314f47a7178e28d9",
+        "dimensions": "720x1280",
+        "mode": "RGB",
+        "valid": true,
+        "visual_state": "iOS 16 MobileCal (Calendar) launched by tap (276, 200), displaying first-launch 'What's New in Calendar' splash screen"
+      },
+      "home_after": {
+        "file": "scanout-03-home_after.png",
+        "bytes": 228550,
+        "sha256": "5a81a4912ea5dcf7e44c7bc95dc0aa3a73fb91469141172a938223060206a046",
+        "dimensions": "720x1280",
+        "mode": "RGB",
+        "valid": true,
+        "visual_state": "iOS 16 MobileCal December 2026 calendar view after key 3 80; remained in Calendar rather than returning to SpringBoard Home"
+      }
+    },
+    "visual_checks": {
+      "channel_threshold": 8,
+      "home_before_vs_app_opened_diff_pct": 99.69,
+      "min_open_diff_pct": 5.0,
+      "home_before_vs_home_after_diff_pct": 99.94,
+      "home_before_vs_home_after_similarity_pct": 0.06,
+      "min_return_similarity_pct": 85.0
+    },
+    "automated_harness_verdict": "FAIL",
+    "automated_harness_failures": [
+      "return_similarity_below_threshold (0.06% < 85.0%)"
+    ],
+    "root_cause_and_next_step": "Pre-unlock (key 3 80) and Calendar app launch (tap 276 200 -> 99.69% diff, 'What's New in Calendar') both succeeded cleanly. Second key 3 80 transitioned from the first-launch modal into Calendar December 2026 view without returning to SpringBoard. Next UI selftest v3 should target a modal-free built-in app (e.g. Clock or Settings) or send a follow-up Home key/bottom-edge swipe after dismissing first-run sheets."
+  }
+}
