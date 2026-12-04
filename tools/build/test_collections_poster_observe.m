@@ -158,12 +158,15 @@ static CGImageRef make_test_cgimage(unsigned w, unsigned h, uint8_t fill)
 @end
 @implementation WKWallpaperBundle
 + (BOOL)shouldLoadWallpaperBundleAtURL:(NSURL *)url {
+    int e = errno;
     if (!url) return NO;
     NSURL *plist = [url URLByAppendingPathComponent:@"Wallpaper.plist"];
     NSDictionary *dict = [NSDictionary dictionaryWithContentsOfURL:plist];
+    errno = e;
     if (![dict isKindOfClass:[NSDictionary class]]) return NO;
     NSString *lsc = dict[@"logicalScreenClass"];
-    return [lsc isEqualToString:@"360w-640h@2x~iphone"] || [lsc isEqualToString:@"any"];
+    BOOL ok = [lsc isEqualToString:@"360w-640h@2x~iphone"] || [lsc isEqualToString:@"any"];
+    errno = e; return ok;
 }
 @end
 

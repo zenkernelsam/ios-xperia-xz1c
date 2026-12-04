@@ -596,6 +596,7 @@ static BOOL cp_hook_wk_should_load(id self, SEL sel, id url)
     int saved = errno;
     unsigned n = 0;
     unsigned call = cp_take_slot(CP_WK_SHOULD_LOAD, &n);
+    int out_e = saved;
     BOOL orig_res = NO;
     BOOL ret = NO;
     BOOL mapped = NO;
@@ -603,6 +604,7 @@ static BOOL cp_hook_wk_should_load(id self, SEL sel, id url)
     @try {
         errno = saved;
         orig_res = ((BOOL (*)(id, SEL, id))cp_orig[CP_WK_SHOULD_LOAD])(self, sel, url);
+        out_e = errno;
         ok = true;
         ret = orig_res;
         if (!orig_res) {
@@ -617,7 +619,7 @@ static BOOL cp_hook_wk_should_load(id self, SEL sel, id url)
         }
         return ret;
     } @finally {
-        int out_e = errno;
+        if (!ok) out_e = errno;
         if (call) {
             char tail[65]; cp_ns_tail(url, tail);
             cp_emit("SWEET CP WK_LOAD pid=%d c=%u n=%u orig=%u ret=%u map=%u ok=%u p=%s",
