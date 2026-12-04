@@ -1,0 +1,262 @@
+{
+  "date": "2026-12-04",
+  "device": "BH905ND69G",
+  "kernel": {
+    "version": 732,
+    "sha256": "f1d485a4f0306bcef003783ea9b2338188a6c8b65a4300fb207acbb15e9b387b"
+  },
+  "source_commits": {
+    "r5_implementation": "c680274ef5036bbf746c2048c32b065737c71d7e",
+    "r5_admission_and_gates": "393295e67c146109e2a23ace12089e14d5bc5339"
+  },
+  "ram_package": {
+    "directory": "build/poster-container-r5-20261204/ram",
+    "gles_library_sha256": "e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e",
+    "metal_library_sha256": "19a08083833851d5a13016473ec3c3db98629d6ce6fc928b70947af114abee49",
+    "metal_source_map_sha256": "41bdf3e49258c8cf6d57a69beb99d15dec0e1404aec2509725c386941e0f25ee",
+    "geocompat_library_sha256": "ee7a3207f26af5e9106cbd98c74392153b11a2d345386964db131110a2a6153c",
+    "observer_library_sha256": "0f5a016d396e5b8f3ba500191d40a6a8681c91f5297fb51c1134fb93eaf2026d",
+    "observer_library_bytes": 275280,
+    "observer_arch": "arm64",
+    "blob_sha256": "e70e9f7904f43bda2b645c0a3aaa946c3d63ae3de215492d227fa9ab0c1475d8",
+    "blob_bytes": 4336376,
+    "manifest_sha256": "3e622dbc99115abd58b2a7f8a53c7e550337295d88a68bc72d68964cc9302cf2",
+    "raw_sha256": "a930fad05794f31bf7946fb4ca4dc87056e5052c78e57f590377c9e608f27228",
+    "program_cache_scope_identity": "e8bc5ec11770891598a0eff837ff303567977da68a81af6d1cf89b271a66a972",
+    "poster_container_snapshot_revision": 5
+  },
+  "host_verification": {
+    "asan_ubsan_manifest": "build/poster-container-r5-host-20261204-b/manifest.json",
+    "actual_filesystem_cases": 18,
+    "corruption_rejections": 18,
+    "source_integration_tests_passed": 4,
+    "trial_gate_tests_passed": 49,
+    "trial_gate_tests_skipped": 2,
+    "validate_current_passed": true
+  },
+  "pre_run_fastboot_health": {
+    "directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-fastboot-health-20261204-r5",
+    "continuous_healthy_seconds": 30.813,
+    "download_commands": 0,
+    "boot_commands": 0,
+    "reset_commands": 0,
+    "result": "PASS"
+  },
+  "cpu_admission": {
+    "bundle": "build/poster-container-r5-20261204/cpu-r1",
+    "bundle_image_sha256": "7f531ad36ed95ed91edf7abdf60b0d88c82ccd84bc78d8d6b4920a2b7df7a1e0",
+    "token": "3f1dd3ccac6afed8",
+    "request_sha256": "b1caae53ef92da945e2988995768fa20a6a6a480d2d040cab66269a9f3f2306d",
+    "launch_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-poster-container-r5-cpu-r1-launch-20261204",
+    "run_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v732-poster-container-r5-cpu-r1-live-20261204",
+    "supervisor_pid": 71128,
+    "serial_port": "COM17",
+    "decision": "PASS",
+    "reason": "GOALS_STABLE",
+    "result": "PASS",
+    "actual_stage_verified": true,
+    "raw_sha256": "60b48a0dd0c4a735838168636b46f43d06058c547abe63a87b8f4fcb58e8ef7a",
+    "raw_bytes": 347749,
+    "checkpoint_bytes": 344295,
+    "console_status": {
+      "events": 4447,
+      "tx": 344221,
+      "rx": 36,
+      "log": 344221,
+      "dropped": 0,
+      "one_current_LIVE_query": true
+    },
+    "return_complete": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "require_final_drain": true,
+      "marker_positions": [3, 9, 63, 65],
+      "final_reset_marker_seen": true
+    },
+    "reset_ack": true,
+    "fastboot_returned": true,
+    "reset_to_fastboot_seconds": 37.281,
+    "return_log_complete": true,
+    "supervisor_phase": "finished",
+    "supervisor_exit_code": 0,
+    "supervisor_exited": true
+  },
+  "gpu_container_observation": {
+    "bundle": "build/poster-container-r5-20261204/gpu-r1",
+    "bundle_image_sha256": "6931caa2a3a8cfc109b81aee7b5f5bae4ffb8db0018da7dae5125f42d1ea24c5",
+    "token": "2e9626780cc72ab6",
+    "request_sha256": "edca63214ee1bb23e1b66fe8f2a17db0909c3aab48ba0cf3ca4023605cb38580",
+    "launch_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-poster-container-r5-gpu-r1-launch-20261204",
+    "run_directory": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\lilac-v732-poster-container-r5-gpu-r1-live-20261204",
+    "supervisor_pid": 60592,
+    "controller_decision": "PASS",
+    "controller_reason": "GOALS_STABLE",
+    "controller_result": "PASS",
+    "post_run_strict_decoder_exit_code": 1,
+    "post_run_strict_decoder_error": "Unknown or truncated PCON record",
+    "post_run_strict_decoder_cause": "Kernel |backboardd| serial log writer chunks single write() lines at 255 bytes; BEGIN (251B+prefix), 5x ATXSTAT (~370B), and END (245B+prefix) exceeded 255B per line, inserting '|backboardd| ' mid-line and clipping the trailing bytes past 255B on BEGIN/END. Zero UART drops occurred (dropped=0, tx=log=4786521), all 18 INNERFILE/INNERDATA payloads passed exact SHA256 verification (18/18), and all 5 ATXSTAT sha256/zero/nonzero/payload_nonzero/min/max/header-geometry fields were captured intact. Original failed bundle not resent per policy.",
+    "actual_stage_verified_by_run_trial": false,
+    "raw_sha256": "02e82c8d94f4f803569635622d9ae8a91199ab2572a0e0a13f7626af7dfdf0a5",
+    "raw_bytes": 4789926,
+    "checkpoint_bytes": 4786598,
+    "console_status": {
+      "events": 17516,
+      "tx": 4786521,
+      "rx": 42,
+      "log": 4786521,
+      "dropped": 0,
+      "one_current_LIVE_query": true
+    },
+    "return_complete": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "require_final_drain": true,
+      "marker_positions": [3, 5, 58, 60],
+      "final_reset_marker_seen": true
+    },
+    "reset_ack": true,
+    "fastboot_returned": true,
+    "reset_to_fastboot_seconds": 37.938,
+    "return_log_complete": true,
+    "supervisor_phase": "finished",
+    "supervisor_exited": true,
+    "pcon_summary_from_raw": {
+      "revision": 5,
+      "result": 0,
+      "roots": 5,
+      "opened": 5,
+      "examined": 747,
+      "files": 747,
+      "bytes": 457815,
+      "skipped": 0,
+      "errors": 0,
+      "inner_roots": 14,
+      "inner_entries": 150,
+      "inner_files": 18,
+      "inner_bytes": 10234,
+      "inner_skipped": 48,
+      "inner_errors": 0,
+      "inner_truncated": false,
+      "atx_files": 5,
+      "atx_bytes": 10168584
+    },
+    "decoded_active_configuration": {
+      "switcher_configuration_ordering": {
+        "path": "/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore/59/SwitcherConfigurationOrdering.plist",
+        "bytes": 83,
+        "sha256": "6e9b09d373bbc6629941beaf732d9dcf094d6891619499da6364d6c8d4315860",
+        "sha256_verified": true,
+        "value": ["483A4842-7CB9-468F-8774-9D66C2D17868"]
+      },
+      "provider": "com.apple.WallpaperKit.CollectionsPoster",
+      "configuration_uuid": "483A4842-7CB9-468F-8774-9D66C2D17868",
+      "userInfo": {
+        "path": ".../versions/0/contents/com.apple.posterkit.provider.contents.userInfo",
+        "bytes": 85,
+        "sha256": "4cd3d9d21066ab768c8217c6815fd590d45ca75a7cc5a21dcc819e3e82970457",
+        "sha256_verified": true,
+        "value": {"wallpaperRepresentingIdentifier": "7400"}
+      },
+      "providerInfo": {
+        "bytes": 237,
+        "sha256": "86076769817ad2f9f187c24828a800c1d23415fb47f8aaab719ecf2856e7df6c",
+        "sha256_verified": true,
+        "value": "empty NSKeyedArchiver NSDictionary"
+      },
+      "runtime_snapshot_metadata_home_and_lock": {
+        "bytes": 384,
+        "sha256": "63357a0e62ba39b747fa16e76832b64c2abbce28da30d043f2b6946680e7be8d",
+        "sha256_verified": true,
+        "class": "PBUIColorStatistics",
+        "averageColor": {"r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0},
+        "averageContrast": 0.0
+      },
+      "title_style_configuration": {
+        "bytes": 990,
+        "sha256": "192272c3a12e14126e1e3ba47cd14c18420fd33629598f69abc3a7edf1ab22b2",
+        "sha256_verified": true,
+        "timeFontIdentifier": "PRTimeFontIdentifierSoft",
+        "titleColorIdentifier": "vibrantMaterialColor",
+        "contentsLuminence": 0.5,
+        "alternateDateEnabled": true,
+        "userConfigured": false
+      }
+    },
+    "atx_snapshot_analysis": [
+      {
+        "file": "RuntimeSnapshot-home.atx",
+        "bytes": 937992,
+        "sha256": "11e3c1fdaf3f3d105c3346448efd1f7747c561506d8cce370a51849d19e0530e",
+        "astc_format_gl": "0x93b0 (GL_COMPRESSED_RGBA_ASTC_4x4_KHR)",
+        "dimensions": "720x1280",
+        "zero_bytes": 361945,
+        "nonzero_bytes": 576047,
+        "payload_bytes": 937928,
+        "payload_nonzero": 576023,
+        "payload_min": 0,
+        "payload_max": 255,
+        "interpretation": "On-device 720x1280 ASTC 4x4 (180x320 = 57,600 blocks). Each ASTC void-extent opaque-black (0,0,0,255) 16B block has exactly 10 nonzero bytes (FC FD FF FF FF FF FF FF 00 00 00 00 00 00 FF FF) -> 57,600 * 10 = 576,000 nonzero bytes (+ 23B header/trailer = 576,023). Matches RuntimeSnapshotMetadata-home.plist averageColor=(0,0,0,1), averageContrast=0.0: 100% solid opaque black."
+      },
+      {
+        "file": "RuntimeSnapshot-lock.atx",
+        "bytes": 937992,
+        "sha256": "11e3c1fdaf3f3d105c3346448efd1f7747c561506d8cce370a51849d19e0530e",
+        "astc_format_gl": "0x93b0 (GL_COMPRESSED_RGBA_ASTC_4x4_KHR)",
+        "dimensions": "720x1280",
+        "zero_bytes": 361945,
+        "nonzero_bytes": 576047,
+        "payload_bytes": 937928,
+        "payload_nonzero": 576023,
+        "payload_min": 0,
+        "payload_max": 255,
+        "interpretation": "Byte-identical to RuntimeSnapshot-home.atx; 100% solid opaque black."
+      },
+      {
+        "file": "SNAPSHOT_SWITCHER_FLOATING_LAYER_FULLQUALITY-floatingLayerOnly-PROPERTIES1963e08f75176c3ad253de968b8c1d2cd33e6bab108c24a32ad7695c9c366556.atx",
+        "bytes": 2764200,
+        "sha256": "d80be9f2eeff2b164937f254d18cb3977630700dff3b215de20e62500a2d0c45",
+        "astc_format_gl": "0x93b0 (GL_COMPRESSED_RGBA_ASTC_4x4_KHR)",
+        "dimensions": "1125x2436",
+        "zero_bytes": 1046771,
+        "nonzero_bytes": 1717429,
+        "payload_bytes": 2764136,
+        "payload_nonzero": 1717404,
+        "payload_min": 0,
+        "payload_max": 255,
+        "interpretation": "Pre-existing 1125x2436 switcher floating layer ASTC texture."
+      },
+      {
+        "file": "SNAPSHOT_SWITCHER_FULLQUALITY-noFloatingLayer-noHeader-PROPERTIES1963e08f75176c3ad253de968b8c1d2cd33e6bab108c24a32ad7695c9c366556.atx",
+        "bytes": 2764200,
+        "sha256": "65dee89d598f9d3c4078b5a3749fd863ffe76f5be933881cbe3aad7da9332a7a",
+        "astc_format_gl": "0x93b0 (GL_COMPRESSED_RGBA_ASTC_4x4_KHR)",
+        "dimensions": "1125x2436",
+        "zero_bytes": 16625,
+        "nonzero_bytes": 2747575,
+        "payload_bytes": 2764136,
+        "payload_nonzero": 2747550,
+        "payload_min": 0,
+        "payload_max": 255,
+        "interpretation": "Pre-existing 1125x2436 full-color switcher snapshot (99.40% nonzero compressed ASTC blocks)."
+      },
+      {
+        "file": "SNAPSHOT_SWITCHER_UNLOCKED_FULLQUALITY-noHeader-unlocked-PROPERTIES1963e08f75176c3ad253de968b8c1d2cd33e6bab108c24a32ad7695c9c366556.atx",
+        "bytes": 2764200,
+        "sha256": "65dee89d598f9d3c4078b5a3749fd863ffe76f5be933881cbe3aad7da9332a7a",
+        "astc_format_gl": "0x93b0 (GL_COMPRESSED_RGBA_ASTC_4x4_KHR)",
+        "dimensions": "1125x2436",
+        "zero_bytes": 16625,
+        "nonzero_bytes": 2747575,
+        "payload_bytes": 2764136,
+        "payload_nonzero": 2747550,
+        "payload_min": 0,
+        "payload_max": 255,
+        "interpretation": "Byte-identical to SNAPSHOT_SWITCHER_FULLQUALITY (99.40% nonzero compressed ASTC blocks)."
+      }
+    ],
+    "root_cause_verdict": {
+      "branch": "A",
+      "summary": "Black wallpaper is definitively caused during on-device RuntimeSnapshot generation by com.apple.WallpaperKit.CollectionsPoster (wallpaperRepresentingIdentifier=7400), NOT PaperBoard/SpringBoard compositing. Both RuntimeSnapshot-home.atx and RuntimeSnapshot-lock.atx (720x1280 ASTC 4x4, generated on-device) are 100% solid opaque black (0,0,0,1), independently proven by RuntimeSnapshotMetadata-{home,lock}.plist PBUIColorStatistics (averageColor=BSColor(0,0,0,1), averageContrast=0.0) and exact ASTC void-extent solid-black byte math (57,600 blocks * 10 nonzero bytes/block = 576,000 vs measured payload_nonzero=576,023). By contrast, the pre-packaged 1125x2436 SNAPSHOT_SWITCHER_FULLQUALITY .atx files contain 99.40% nonzero full-color ASTC blocks."
+    }
+  }
+}
