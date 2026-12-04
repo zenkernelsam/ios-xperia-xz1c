@@ -168,6 +168,71 @@ static void test_nominal_prepare_selftest_and_boundaries()
     assert(lilac_backlight_owner_wait_us(&owner, 2001u) == -1);
 }
 
+static void test_boot_sync_variants_and_failures()
+{
+    const uint8_t valid_boot_syncs[] = {0x00u, 0x03u, 0x07u, 0x0fu};
+    for (uint8_t boot_sync : valid_boot_syncs) {
+        FakeWledHw hw;
+        hw.sync = boot_sync;
+        struct lilac_backlight_owner_state owner = {};
+        struct lilac_backlight_range range = {};
+        struct lilac_wled_snapshot snap = {};
+        assert(lilac_backlight_owner_prepare(&owner, &kOps, &hw, &range, &snap));
+        struct lilac_backlight_selftest_report report = {};
+        assert(lilac_backlight_owner_selftest(&owner, range, &report));
+        assert(report.passed);
+        assert(report.reject_zero == LILAC_BACKLIGHT_POWER_PATH_REQUIRED);
+        assert(report.reject_fade == LILAC_BACKLIGHT_FADE_PATH_REQUIRED);
+        assert(report.reject_level == LILAC_BACKLIGHT_LEVEL_PATH_REQUIRED);
+        assert(report.reject_over == LILAC_BACKLIGHT_BAD_REQUEST);
+        assert(report.dim_target == 1024u && report.dim_snapshot.duty[0] == 1024u && report.dim_snapshot.duty[1] == 1024u);
+        assert(report.restore_target == 1989u && report.restore_snapshot.duty[0] == 1989u && report.restore_snapshot.duty[1] == 1989u);
+        assert(hw.sync == 0x00u && hw.waits == 2);
+        if (boot_sync != 0x00u) {
+            /* First tx has 1 pre-clear write (0xd947=0x00) + 6 writes; restore tx has 6 writes (sync already 0) */
+            assert(hw.writes == 13);
+            assert(hw.write_log[0].first == 0xd947u && hw.write_log[0].second == 0x00u);
+            assert(hw.write_log[1].first == 0xd957u && hw.write_log[1].second == 0x00u);
+        } else {
+            assert(hw.writes == 12);
+        }
+    }
+
+    /* Illegal high sync bit (0x80): fail-closed with zero writes */
+    {
+        FakeWledHw hw;
+        hw.sync = 0x80u;
+        struct lilac_backlight_owner_state owner = {};
+        struct lilac_backlight_range range = {};
+        struct lilac_wled_snapshot snap = {};
+        assert(lilac_backlight_owner_prepare(&owner, &kOps, &hw, &range, &snap));
+        struct lilac_backlight_selftest_report report = {};
+        assert(!lilac_backlight_owner_selftest(&owner, range, &report));
+        assert(report.dim_result == LILAC_BACKLIGHT_NOT_READY);
+        assert(hw.writes == 0);
+        assert(owner.active_epoch == 0u && owner.backend.transaction.uncertain == 1u);
+    }
+
+    /* Pre-clear write failure/poison on boot sync=0x0f: fail-closed and lock write path */
+    {
+        FakeWledHw hw;
+        hw.sync = 0x0fu;
+        hw.poison_on_write_idx = 0;
+        struct lilac_backlight_owner_state owner = {};
+        struct lilac_backlight_range range = {};
+        struct lilac_wled_snapshot snap = {};
+        assert(lilac_backlight_owner_prepare(&owner, &kOps, &hw, &range, &snap));
+        struct lilac_backlight_selftest_report report = {};
+        assert(!lilac_backlight_owner_selftest(&owner, range, &report));
+        assert(report.dim_result == LILAC_BACKLIGHT_DUTY_UNCERTAIN);
+        assert(hw.writes == 1);
+        assert(owner.active_epoch == 0u && owner.backend.transaction.uncertain == 1u);
+        const struct lilac_backlight_request req = {1500u, 0u, 0u, false};
+        assert(lilac_backlight_apply_nonzero(&owner.backend, range, req) == LILAC_BACKLIGHT_DUTY_UNCERTAIN);
+        assert(hw.writes == 1);
+    }
+}
+
 static void test_startup_rejections()
 {
     auto check_refused = [](auto mutate) {
@@ -226,8 +291,9 @@ static void test_mid_transaction_poison_and_fault_lock()
 int main()
 {
     test_nominal_prepare_selftest_and_boundaries();
+    test_boot_sync_variants_and_failures();
     test_startup_rejections();
     test_mid_transaction_poison_and_fault_lock();
-    printf("PASS: LilacBacklightOwner glue, selftest 1989->1024->1989, 12 startup refusals, mid-tx poison/fault locks\n");
+    printf("PASS: LilacBacklightOwner glue, boot sync 0x00/0x03/0x07/0x0f + 0x80/preclear fail-closed, 12 startup refusals, mid-tx poison/fault locks\n");
     return 0;
 }

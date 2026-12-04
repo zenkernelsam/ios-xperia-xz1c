@@ -58,8 +58,11 @@ lilac_backlight_owner_attach(IOService *provider)
     uint32_t c_apid = 0, c_ee = 0, c_p = 0, s_apid = 0, s_ee = 0, s_p = 0;
     (void)lilac_backlight_lane_ee0_clean(g_lilac_backlight_owner.ctrl_lane, 0x3d8u, &c_apid, &c_ee, &c_p);
     (void)lilac_backlight_lane_ee0_clean(g_lilac_backlight_owner.sink_lane, 0x3d9u, &s_apid, &s_ee, &s_p);
-    IOLog("SWEET BACKLIGHT: lanes 0x3d8(apid=%u ee=%u poison=%u) 0x3d9(apid=%u ee=%u poison=%u) init_duty=%u ceiling=%u min=%u\n",
+    uint8_t sync_init = 0xffu;
+    const int sync_rc = sweet_spmi_read_ppid(0x3d9u, 0x47u, &sync_init);
+    IOLog("SWEET BACKLIGHT: lanes 0x3d8(apid=%u ee=%u poison=%u) 0x3d9(apid=%u ee=%u poison=%u) init_duty=%u sync_init=0x%02x sync_rc=%d ceiling=%u min=%u\n",
         c_apid, c_ee, c_p, s_apid, s_ee, s_p, (unsigned)snap.duty[0],
+        (unsigned)sync_init, sync_rc,
         (unsigned)LILAC_BACKLIGHT_VERIFIED_CEILING, (unsigned)LILAC_BACKLIGHT_MIN_DUTY);
 
     struct lilac_backlight_selftest_report report = {};

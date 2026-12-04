@@ -22,10 +22,22 @@ struct lilac_wled_duty_io {
 };
 
 static inline int
+lilac_wled_sync_read(lilac_wled_read read, void *context, uint8_t *sync)
+{
+    return read(context, 0x3d9u, 0x47u, sync) == 0;
+}
+
+static inline int
 lilac_wled_sync_idle(lilac_wled_read read, void *context)
 {
-    uint8_t sync;
-    return read(context, 0x3d9u, 0x47u, &sync) == 0 && sync == 0;
+    uint8_t sync = 0;
+    return lilac_wled_sync_read(read, context, &sync) && sync == 0;
+}
+
+static inline int
+lilac_wled_sync_clearable(uint8_t sync)
+{
+    return (sync & ~0x0fu) == 0u;
 }
 
 static inline enum lilac_wled_transaction_result
@@ -40,13 +52,19 @@ lilac_wled_transact_duty(struct lilac_wled_transaction *transaction, const struc
     }
     const struct lilac_wled_snapshot before = lilac_wled_capture(io->read, context);
     const struct lilac_wled_duty_plan plan = lilac_wled_plan_duty(&before, requested, verified_ceiling);
-    if (plan.result == LILAC_DUTY_REFUSED || !lilac_wled_sync_idle(io->read, context)) {
+    uint8_t sync_before = 0;
+    if (plan.result == LILAC_DUTY_REFUSED ||
+        !lilac_wled_sync_read(io->read, context, &sync_before) ||
+        !lilac_wled_sync_clearable(sync_before)) {
         return LILAC_DUTY_TRANSACTION_REFUSED;
     }
     if (plan.result == LILAC_DUTY_UNCHANGED) {
         return LILAC_DUTY_TRANSACTION_UNCHANGED;
     }
     transaction->uncertain = 1;
+    if (sync_before != 0u && io->write_sink(context, 0x47u, 0x00u) != 0) {
+        return LILAC_DUTY_TRANSACTION_UNCERTAIN;
+    }
     for (unsigned index = 0; index < plan.count; ++index) {
         const struct lilac_wled_duty_step *step = &plan.steps[index];
         if (io->write_sink(context, step->sink_offset, step->value) != 0 ||

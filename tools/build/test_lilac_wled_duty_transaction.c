@@ -4,7 +4,7 @@
 
 struct fake_wled {
     uint8_t control[256], sink[256], staged[4];
-    unsigned reads, writes, waits, fail_read, fail_write, fail_wait, skip_latch, fault_on_latch, stuck_sync;
+    unsigned reads, writes, waits, fail_read, fail_write, fail_wait, skip_latch, fault_on_latch, stuck_sync, expect_preclear;
 };
 
 static const uint8_t duty_offsets[] = {0x57, 0x58, 0x67, 0x68};
@@ -35,11 +35,20 @@ static int write_sink(void *context, uint8_t offset, uint8_t value)
 {
     struct fake_wled *fake = context;
     const unsigned index = fake->writes++;
-    assert(index < 6);
-    if (index < 4) {
-        assert(offset == duty_offsets[index]);
-        fake->staged[index] = value;
-    } else if (index == 4) {
+    if (fake->expect_preclear && index == 0) {
+        assert(offset == 0x47 && value == 0);
+        if (fake->writes == fake->fail_write) {
+            return -1;
+        }
+        fake->sink[offset] = 0;
+        return 0;
+    }
+    const unsigned step = fake->expect_preclear ? index - 1 : index;
+    assert(step < 6);
+    if (step < 4) {
+        assert(offset == duty_offsets[step]);
+        fake->staged[step] = value;
+    } else if (step == 4) {
         assert(offset == 0x47 && value == 0x0f);
         fake->sink[offset] = value;
     } else {
@@ -62,7 +71,8 @@ static int write_sink(void *context, uint8_t offset, uint8_t value)
 static int wait_us(void *context, uint16_t delay)
 {
     struct fake_wled *fake = context;
-    assert(delay == 1000 && fake->writes == 5 && fake->sink[0x47] == 0x0f);
+    const unsigned expected_writes = fake->expect_preclear ? 6u : 5u;
+    assert(delay == 1000 && fake->writes == expected_writes && fake->sink[0x47] == 0x0f);
     ++fake->waits;
     return fake->fail_wait ? -1 : 0;
 }
@@ -83,9 +93,37 @@ int main(void)
     assert(lilac_wled_transact_duty(&transaction, &fake_io, &fake, 564, 2000) == LILAC_DUTY_TRANSACTION_UNCHANGED);
     assert(fake.reads == 19 && fake.writes == 0);
     fake = stock_state();
-    fake.sink[0x47] = 1;
+    fake.sink[0x47] = 0x80;
     assert(lilac_wled_transact_duty(&transaction, &fake_io, &fake, 564, 2000) == LILAC_DUTY_TRANSACTION_REFUSED);
     assert(fake.reads == 19 && fake.writes == 0 && !transaction.uncertain);
+    fake = stock_state();
+    fake.sink[0x47] = 0x80;
+    assert(lilac_wled_transact_duty(&transaction, &fake_io, &fake, 1000, 2000) == LILAC_DUTY_TRANSACTION_REFUSED);
+    assert(fake.reads == 19 && fake.writes == 0 && !transaction.uncertain);
+
+    const uint8_t boot_sync_values[] = {0x00, 0x03, 0x07, 0x0f};
+    for (unsigned i = 0; i < sizeof(boot_sync_values); ++i) {
+        transaction.uncertain = 0;
+        fake = stock_state();
+        fake.sink[0x47] = boot_sync_values[i];
+        fake.expect_preclear = boot_sync_values[i] != 0;
+        assert(lilac_wled_transact_duty(&transaction, &fake_io, &fake, 1000, 2000) == LILAC_DUTY_TRANSACTION_VERIFIED);
+        assert(fake.reads == 38 && fake.writes == (boot_sync_values[i] ? 7u : 6u) && fake.waits == 1 && !transaction.uncertain);
+        assert(fake.sink[0x47] == 0);
+        assert(fake.sink[0x57] == 0xe8 && fake.sink[0x58] == 3);
+        assert(fake.sink[0x67] == 0xe8 && fake.sink[0x68] == 3);
+    }
+
+    transaction.uncertain = 0;
+    fake = stock_state();
+    fake.sink[0x47] = 0x0f;
+    fake.expect_preclear = 1;
+    fake.fail_write = 1;
+    assert(lilac_wled_transact_duty(&transaction, &fake_io, &fake, 1000, 2000) == LILAC_DUTY_TRANSACTION_UNCERTAIN);
+    assert(fake.writes == 1 && fake.reads == 19 && transaction.uncertain);
+    expect_locked(&transaction, &fake);
+
+    transaction.uncertain = 0;
     fake = stock_state();
     assert(lilac_wled_transact_duty(&transaction, &fake_io, &fake, 1000, 2000) == LILAC_DUTY_TRANSACTION_VERIFIED);
     assert(fake.reads == 38 && fake.writes == 6 && fake.waits == 1 && !transaction.uncertain);
