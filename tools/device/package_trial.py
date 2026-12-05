@@ -41,6 +41,25 @@ def gallium_backend_environment(word):
         return word
     return word[:end]+',SWEET_METAL_BACKEND=gallium'+word[end:]
 
+def gallium_springboard_environment(word):
+    assert word.startswith('sweetenv=')
+    segments=word[len('sweetenv='):].split(';')
+    spring=[i for i,s in enumerate(segments) if s.startswith('SpringBoard:')]
+    assert len(spring)==1
+    idx=spring[0]
+    seg=segments[idx]
+    prefix='SpringBoard:DYLD_INSERT_LIBRARIES='
+    assert seg.startswith(prefix)
+    rest=seg[len(prefix):]
+    comma=rest.find(',')
+    libs_str=rest if comma==-1 else rest[:comma]
+    tail='' if comma==-1 else rest[comma:]
+    libs=libs_str.split(':')
+    if '/dev/sglram/m' not in libs:libs.append('/dev/sglram/m')
+    if 'SWEET_METAL_BACKEND=' not in tail:tail+=',SWEET_METAL_BACKEND=gallium'
+    segments[idx]=prefix+':'.join(libs)+tail
+    return 'sweetenv='+';'.join(segments)
+
 def observer_log_binding(package):
     observer=package.get('exception_observer')
     if not observer:return None
@@ -690,10 +709,13 @@ def validate_wled_gpu_record(record, package, binding):
     spring+=',GEO_GRID=1' if grid.get('revision')!=2 else ''
     aegir=f";{package['exception_observer']['target_process']}:DYLD_INSERT_LIBRARIES=/dev/sglram/e" if stage=='poster' else ''
     expected_env='sweetenv=backboardd:'+backboard+spring+aegir
-    if package.get('wallpaper_shim_binding'):
+    if package.get('wallpaper_shim_binding') and not record.get('gallium_springboard'):
         expected_env=wallpaper_shim_environment(expected_env)
     if record.get('metal_backend_mode')=='gallium':
         expected_env=gallium_backend_environment(expected_env)
+    if record.get('gallium_springboard'):
+        assert record.get('metal_backend_mode')=='gallium', 'gallium_springboard requires metal_backend_mode=gallium'
+        expected_env=gallium_springboard_environment(expected_env)
     assert record.get('wallpaper_shim_binding')==package.get('wallpaper_shim_binding')
     assert env==[expected_env], 'v731 GPU needs exact probe and geometry environment'
 
@@ -777,7 +799,9 @@ def baseline(name,folder):
     reference=adt.serialize(tree)
     assert sha(reference)=='257076987411b50f037f70bf97524fae56ac2965e773c1bb8678d05d45480ba6'
     return raw,payload,reference,blob_data,payload[72:680].split(b'\0',1)[0].decode(),raw[4096:4096+ks]
-def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interval=None,screen_evidence=False,thread_sample=False,screen_after=None,idle_sample=False,swipe_once=False,display_profile=None,native_grid_mode=None,gallium_backend=False):
+def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interval=None,screen_evidence=False,thread_sample=False,screen_after=None,idle_sample=False,swipe_once=False,display_profile=None,native_grid_mode=None,gallium_backend=False,gallium_springboard=False):
+    if gallium_springboard:
+        assert mode=='gpu' and gallium_backend, '--gallium-springboard requires --mode gpu and --gallium-backend'
     assert not (thread_sample and idle_sample), 'Only one reviewed sample trigger can be selected'
     if swipe_once:
         assert mode=='gpu' and screen_evidence and version>=730 and ram_package and screen_after==150
@@ -849,7 +873,8 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
             words.append('sweetnull='+','.join(observer_log_binding(package)['processes']))
         if mode=='gpu' and package.get('wallpaper_shim_binding'):
             words=[w for w in words if w not in ('sweetgpuasync=1','-noprogress','keepsyms=1')]
-            words=[wallpaper_shim_environment(w) if w.startswith('sweetenv=') else w for w in words]
+            if not gallium_springboard:
+                words=[wallpaper_shim_environment(w) if w.startswith('sweetenv=') else w for w in words]
         if mode=='gpu' and gallium_backend:
             assert library_binding['blob_sha256'] in (REVIEWED_GALLIUM_M5_R1_BLOB,REVIEWED_GALLIUM_M5_R2_BLOB,REVIEWED_GALLIUM_M5_R3_BLOB,REVIEWED_GALLIUM_M5_R3B_BLOB,REVIEWED_GALLIUM_M5_R3C_BLOB,REVIEWED_GALLIUM_M6_R1_BLOB,REVIEWED_GALLIUM_M6_R2_BLOB,REVIEWED_GALLIUM_M6_R3_BLOB,REVIEWED_GALLIUM_M7_R1_BLOB,REVIEWED_GALLIUM_M7_R2_BLOB), 'Gallium backend requires reviewed Gallium M5/M6/M7 RAM'
             words=[gallium_backend_environment(w) if w.startswith('sweetenv=') else w for w in words]
@@ -869,6 +894,8 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
         assert mode=='gpu' and geometry and package['geocompat_build_binding']['revision'] in (3,4) and screen_evidence
     if mode=='gpu' and geometry and package.get('geocompat_build_binding',{}).get('revision') in (3,4):
         words,grid_control=apply_grid_control(words,native_grid_mode or 'fitted')
+    if mode=='gpu' and gallium_springboard:
+        words=[gallium_springboard_environment(w) if w.startswith('sweetenv=') else w for w in words]
     compact_numeric_ones=[]
     if geometry:words=display_arguments(words)
     if screen_evidence and len(' '.join(words).encode())>607:
@@ -934,6 +961,7 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
         if 'metal_resources' in package:m['metal_resources']=package['metal_resources']
         if 'wallpaper_shim_binding' in package:m['wallpaper_shim_binding']=package['wallpaper_shim_binding']
         if mode=='gpu' and gallium_backend:m['metal_backend_mode']='gallium'
+        if mode=='gpu' and gallium_springboard:m['gallium_springboard']=True
         if mode=='gpu' and package.get('exception_observer'):m['process_log_binding']=observer_log_binding(package)
     if owner_interval is not None:
         m['owner_observation_interval_seconds']=owner_interval
@@ -1143,6 +1171,7 @@ if __name__=='__main__':
     p.add_argument('--display-profile',choices=['xz1c-native-2x'],help='Exact four-property native ADT plus existing native1/sf2x0 framebuffer flags')
     p.add_argument('--native-grid-mode',choices=['original','fitted'],help='Explicit original six-row or fitted native grid, using the exact revision3/4 helper')
     p.add_argument('--gallium-backend',action='store_true',help='Opt-in SWEET_METAL_BACKEND=gallium for Adreno 540 Gallium M5 live smoke')
+    p.add_argument('--gallium-springboard',action='store_true',help='Opt-in SpringBoard /dev/sglram/m + SWEET_METAL_BACKEND=gallium injection for M7 SYS observation (requires --gallium-backend)')
     a=p.parse_args();out=Path(a.output).resolve();assert out.is_relative_to(ROOT/'build') and not out.exists();out.mkdir(parents=True)
-    m=prepare(a.mode,Path(a.kernel),Path(a.baselines),out,a.version,a.ram_package,a.owner_interval,a.screen_evidence,a.thread_sample,a.screen_after,a.idle_sample,a.swipe_once,a.display_profile,a.native_grid_mode,a.gallium_backend)
+    m=prepare(a.mode,Path(a.kernel),Path(a.baselines),out,a.version,a.ram_package,a.owner_interval,a.screen_evidence,a.thread_sample,a.screen_after,a.idle_sample,a.swipe_once,a.display_profile,a.native_grid_mode,a.gallium_backend,a.gallium_springboard)
     print(json.dumps({k:m[k] for k in ('trial_mode','token','kernel_sha256','sha256','cmdline_bytes')}))
