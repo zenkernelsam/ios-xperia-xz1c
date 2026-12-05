@@ -114,6 +114,9 @@ def validate_wled_gles_ram(package, binding):
         (REVIEWED_GALLIUM_M5_R1_LIB,
          REVIEWED_GALLIUM_M5_R1_BLOB,
          REVIEWED_GALLIUM_M5_R1_MANIFEST),
+        (REVIEWED_GALLIUM_M5_R2_LIB,
+         REVIEWED_GALLIUM_M5_R2_BLOB,
+         REVIEWED_GALLIUM_M5_R2_MANIFEST),
     ), 'v731 GLES9 RAM identity is not admitted'
     if binding['library_sha256']=='d1f5075c0f35eac56f3d1976775700a36da49bc1c6cb84c7493377592aa31a0b':
         assert frontend['ordered_XR_image_barrier_revision']==1
@@ -130,17 +133,17 @@ def validate_wled_gles_ram(package, binding):
         assert frontend['ordered_XR_image_barrier_revision']==3 and frontend['ordered_XR_requires_synchronous_GL_frontend']
         assert frontend['ordered_XR_monotonic_timestamp_wait_and_separate_scratch_cell']
         assert frontend['ordered_XR_first_timestamp_scratch_initialized_by_GPU']
-    if binding['library_sha256'] in ('dc7113a10542c4b8de2036def8373a4574ab2092d17efd1a39e1c224f1bec308','dd3ffb371577fc1f158a59c722e5750db24c41511b2f2ac6732e35846bbc8887','e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e',REVIEWED_GALLIUM_M5_R1_LIB):
+    if binding['library_sha256'] in ('dc7113a10542c4b8de2036def8373a4574ab2092d17efd1a39e1c224f1bec308','dd3ffb371577fc1f158a59c722e5750db24c41511b2f2ac6732e35846bbc8887','e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e',REVIEWED_GALLIUM_M5_R1_LIB,REVIEWED_GALLIUM_M5_R2_LIB):
         assert frontend['ordered_XR_image_barrier_revision']==4 and frontend['ordered_XR_requires_synchronous_GL_frontend']
         assert frontend['ordered_XR_monotonic_timestamp_wait_and_separate_scratch_cell']
         assert frontend['ordered_XR_first_timestamp_scratch_initialized_by_GPU']
         assert frontend['ordered_XR_dense_driver_images_resolved_from_linked_GL_program']
         assert frontend['ordered_XR_unknown_images_SSBO_writes_or_atomics_use_original_barrier']
-    if binding['library_sha256'] in ('dd3ffb371577fc1f158a59c722e5750db24c41511b2f2ac6732e35846bbc8887','e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e',REVIEWED_GALLIUM_M5_R1_LIB):
+    if binding['library_sha256'] in ('dd3ffb371577fc1f158a59c722e5750db24c41511b2f2ac6732e35846bbc8887','e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e',REVIEWED_GALLIUM_M5_R1_LIB,REVIEWED_GALLIUM_M5_R2_LIB):
         validate_callee_compiler_binding(frontend)
-    if binding['library_sha256'] in ('e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e',REVIEWED_GALLIUM_M5_R1_LIB):
+    if binding['library_sha256'] in ('e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e',REVIEWED_GALLIUM_M5_R1_LIB,REVIEWED_GALLIUM_M5_R2_LIB):
         validate_ca_current_slots_binding(frontend)
-    if binding['blob_sha256'] in (REVIEWED_WALLPAPER_SHIM_R1_BLOB,REVIEWED_GALLIUM_M5_R1_BLOB):
+    if binding['blob_sha256'] in (REVIEWED_WALLPAPER_SHIM_R1_BLOB,REVIEWED_GALLIUM_M5_R1_BLOB,REVIEWED_GALLIUM_M5_R2_BLOB):
         assert package.get('wallpaper_shim_alias_w_verified') is True
         wshim=package['wallpaper_shim_binding']
         assert wshim['revision']==1 and wshim['target_process']=='CollectionsPoster'
@@ -166,6 +169,9 @@ REVIEWED_WALLPAPER_SHIM_R1_LIB='f2052303ee01458647c5ad6b3238930d70d992a676930ffe
 REVIEWED_GALLIUM_M5_R1_LIB='a6c60665dd7c290125a39e6fcfa547b76f3917f47b5af190118ef005521d512a'
 REVIEWED_GALLIUM_M5_R1_BLOB='647f08107589b424b113a3bc6fdb34176a0a2cd0c7a5c1b8a9719cc5506e3247'
 REVIEWED_GALLIUM_M5_R1_MANIFEST='f6d364f0fdc8cd0218d16de4e20a30cf21e0aa6aaa5c0647cecc6b635d1febe6'
+REVIEWED_GALLIUM_M5_R2_LIB='3c5f9584878d2560c6f2342638851bc7fe6c0a0eb2053760f651fd1926b8fe88'
+REVIEWED_GALLIUM_M5_R2_BLOB='aeef2ad8175b0e7398b9d2861d0ffbc808db880fd964fd46e3c8c47edb538408'
+REVIEWED_GALLIUM_M5_R2_MANIFEST='b987016f7755253b393748dbbac4007c2b80c09656a75e0358573b4699525a32'
 
 def validate_wled_gpu_ram(package, binding):
     if package.get('exception_observer',{}).get('poster_container_snapshot_revision'):
@@ -797,7 +803,7 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
             words=[w for w in words if w not in ('sweetgpuasync=1','-noprogress','keepsyms=1')]
             words=[wallpaper_shim_environment(w) if w.startswith('sweetenv=') else w for w in words]
         if mode=='gpu' and gallium_backend:
-            assert library_binding['blob_sha256']==REVIEWED_GALLIUM_M5_R1_BLOB, 'Gallium backend requires reviewed Gallium M5 RAM'
+            assert library_binding['blob_sha256'] in (REVIEWED_GALLIUM_M5_R1_BLOB,REVIEWED_GALLIUM_M5_R2_BLOB), 'Gallium backend requires reviewed Gallium M5 RAM'
             words=[gallium_backend_environment(w) if w.startswith('sweetenv=') else w for w in words]
     if screen_evidence:
         assert version>=730, 'Full screenshots require the separately audited v730 reader'
