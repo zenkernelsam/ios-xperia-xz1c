@@ -3,6 +3,7 @@
 #include "air/Compiler.h"
 #include "air/ESSLTarget.h"
 #include "../sweetgl/MetalShaderAPI.h"
+#include "MetalBackendRouting.h"
 #include "air/reference/LibraryArchive.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <vector>
@@ -25,9 +26,11 @@
 @end
 @interface SweetMTLComputePipeline : NSObject <MTLComputePipelineState> {
 @public SweetMTLFunction *_function;NSLock *_programLock;std::map<std::array<unsigned,3>,SweetMetalProgram *> _programs;
+    std::map<std::array<unsigned,3>,SweetMetalGalliumComputePipeline *> _galliumPrograms;
 }
 - (instancetype)initWithFunction:(SweetMTLFunction *)function;
 - (SweetMetalProgram *)programForLocal:(MTLSize)local error:(NSError **)error;
+- (SweetMetalGalliumComputePipeline *)galliumProgramForLocal:(MTLSize)local fallback:(bool *)fallback;
 @end
 @interface SweetMTLComputeEncoder : NSObject <MTLComputeCommandEncoder> {
     SweetMTLCommandBuffer *_commands;SweetMTLComputePipeline *_pipeline;NSMutableDictionary *_bindings;BOOL _ended;NSString *_label;
@@ -111,7 +114,9 @@ static NSError *metal_compile_error(const std::string &error)
 - (instancetype)initWithFunction:(SweetMTLFunction *)function
 {if(!(self=[super init]))return nil;if(![function isKindOfClass:[SweetMTLFunction class]] || function.functionType!=MTLFunctionTypeKernel){[self release];return nil;}
     _function=[function retain];_programLock=[NSLock new];return self;}
-- (void)dealloc{for(auto &pair:_programs)sweetgl_metal_program_destroy(pair.second);[_programLock release];[_function release];[super dealloc];}
+- (void)dealloc{for(auto &pair:_programs)sweetgl_metal_program_destroy(pair.second);
+    for(auto &pair:_galliumPrograms)sweetgl_metal_air_compute_destroy(pair.second);
+    [_programLock release];[_function release];[super dealloc];}
 - (id<MTLDevice>)device{return _function.device;}
 - (NSUInteger)maxTotalThreadsPerThreadgroup{return 1024;}
 - (NSUInteger)threadExecutionWidth{return 64;}
@@ -129,6 +134,27 @@ static NSError *metal_compile_error(const std::string &error)
     char message[2048]={0};SweetMetalProgram *program=valid?sweetgl_metal_compute_create(essl.c_str(),entries[0].reflection.bufferMask,entries[0].reflection.writeMask,message,sizeof(message)):nullptr;
     if(!program){if(diagnostic.empty())diagnostic=message;if(error)*error=metal_compile_error(diagnostic);}
     else _programs[key]=program;[_programLock unlock];return program;
+}
+- (SweetMetalGalliumComputePipeline *)galliumProgramForLocal:(MTLSize)local fallback:(bool *)fallback
+{
+    if(fallback)*fallback=false;
+    if(sweetgl_metal_select_backend_policy(nullptr)!=SWEET_MG_BACKEND_GALLIUM)return nullptr;
+    std::array<unsigned,3> key={(unsigned)local.width,(unsigned)local.height,(unsigned)local.depth};
+    if(local.width!=key[0] || local.height!=key[1] || local.depth!=key[2]){if(fallback)*fallback=true;return nullptr;}
+    [_programLock lock];auto found=_galliumPrograms.find(key);
+    if(found!=_galliumPrograms.end()){auto res=found->second;[_programLock unlock];return res;}
+    if(_galliumPrograms.size()>=16){if(fallback)*fallback=true;[_programLock unlock];return nullptr;}
+    NSData *source=_function->_library->_entries[_function->_name];
+    std::vector<SweetMetalFuncConst> fcs;bool fc_ok=source!=nil;
+    for(const auto &c:_function->_constants){if(!fc_ok)break;uint32_t nm_type=0,nbytes=0;
+        if(!sweet_metal_mtl_datatype_to_nm_fc_type(c.type,&nm_type,&nbytes) || nbytes>sizeof(SweetMetalFuncConst::data)){fc_ok=false;break;}
+        SweetMetalFuncConst fc={};fc.index=c.index;fc.type=nm_type;fc.size=nbytes;memcpy(fc.data,c.bytes.data(),nbytes);fcs.push_back(fc);}
+    uint32_t lsz[3]={key[0],key[1],key[2]};SweetMetalGalliumComputePipeline *gp=nullptr;char msg[512]={0};
+    auto ops=sweet_metal_default_routing_ops();
+    auto dec=fc_ok?sweet_metal_route_compute(&ops,nullptr,(const uint8_t *)source.bytes,source.length,
+        _function->_name.UTF8String,lsz,fcs.empty()?nullptr:fcs.data(),(uint32_t)fcs.size(),&gp,msg,sizeof(msg)):SWEET_METAL_ROUTE_FALLBACK_GLES;
+    if(dec==SWEET_METAL_ROUTE_GALLIUM && gp){_galliumPrograms[key]=gp;[_programLock unlock];return gp;}
+    if(fallback)*fallback=true;[_programLock unlock];return nullptr;
 }
 @end
 @implementation SweetMTLComputeEncoder
@@ -178,6 +204,11 @@ static NSError *execute_metal_compute(NSDictionary *operation,id<MTLDevice> devi
         auto buffer=(SweetMTLBuffer *)value[@"buffer"];uint64_t offset=[value[@"offset"] unsignedLongLongValue];
         if(![buffer isKindOfClass:[SweetMTLBuffer class]] || buffer.device!=device || offset>=buffer.length)return metal_queue_error(@"Compute buffer owner/range invalid");
         views[count++]={buffer->_backing.handle,key.unsignedIntValue,offset,buffer.length-offset};}
+    if(sweetgl_metal_select_backend_policy(nullptr)==SWEET_MG_BACKEND_GALLIUM){
+        bool fallback=false;auto *gp=[pipeline galliumProgramForLocal:MTLSizeMake(l[0],l[1],l[2]) fallback:&fallback];
+        if(gp && !fallback){int gres=sweetgl_metal_gallium_dispatch_compute(gp,views,count,g,sequence);
+            return gres?metal_queue_error([NSString stringWithFormat:@"Gallium compute dispatch failed result=%d",gres]):nil;}
+    }
     NSError *error=nil;auto program=[pipeline programForLocal:MTLSizeMake(l[0],l[1],l[2]) error:&error];if(!program)return error?:metal_queue_error(@"AIR pipeline failed");
     int result=sweetgl_metal_compute_dispatch(program,views,count,g,l,grid,sequence);
     return result?metal_queue_error([NSString stringWithFormat:@"AIR compute dispatch failed result=%d",result]):nil;

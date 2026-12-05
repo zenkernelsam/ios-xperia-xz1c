@@ -32,6 +32,7 @@
 @end
 @interface SweetMTLRenderPipeline : NSObject <MTLRenderPipelineState> {
 @public SweetMTLDevice *_owner;SweetMTLFunction *_vertex,*_fragment;SweetMetalProgram *_program;
+    SweetMetalGalliumRenderPipeline *_galliumProgram;
     MTLRenderPipelineDescriptor *_descriptor;MTLPixelFormat _depthFormat,_stencilFormat;uint32_t _samples;
     uint32_t _vertexBufferMask,_fragmentBufferMask;
 }
@@ -294,15 +295,27 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
     if(valid){uint32_t outputs=0;for(unsigned i=0;i<8;++i){std::string name=i?"_qcolor"+std::to_string(i):"_qcolor";
             if(fragment_source.find("layout(location="+std::to_string(i)+") out vec4 "+name+";")!=std::string::npos)outputs|=1u<<i;}
         if(!outputs || (outputs&~config.color_mask)){valid=false;diagnostic="Actual AIR color outputs require matching attachment formats";}}
-    char message[4096]={0};if(valid)_program=d.rasterSampleCount>1?
+    char message[4096]={0};
+    if(valid && sweetgl_metal_select_backend_policy(nullptr)==SWEET_MG_BACKEND_GALLIUM){
+        bool eligible=(d.rasterSampleCount==1 && d.depthAttachmentPixelFormat==MTLPixelFormatInvalid && d.stencilAttachmentPixelFormat==MTLPixelFormatInvalid);
+        NSData *vs_src=vertex->_library->_entries[vertex->_name],*fs_src=fragment->_library->_entries[fragment->_name];
+        std::vector<SweetMetalFuncConst> vs_fcs,fs_fcs;bool fc_ok=eligible && vs_src && fs_src;
+        for(const auto &c:vertex->_constants){if(!fc_ok)break;uint32_t nt=0,nb=0;if(!sweet_metal_mtl_datatype_to_nm_fc_type(c.type,&nt,&nb) || nb>32){fc_ok=false;break;}SweetMetalFuncConst fc={};fc.index=c.index;fc.type=nt;fc.size=nb;memcpy(fc.data,c.bytes.data(),nb);vs_fcs.push_back(fc);}
+        for(const auto &c:fragment->_constants){if(!fc_ok)break;uint32_t nt=0,nb=0;if(!sweet_metal_mtl_datatype_to_nm_fc_type(c.type,&nt,&nb) || nb>32){fc_ok=false;break;}SweetMetalFuncConst fc={};fc.index=c.index;fc.type=nt;fc.size=nb;memcpy(fc.data,c.bytes.data(),nb);fs_fcs.push_back(fc);}
+        auto ops=sweet_metal_default_routing_ops();
+        if(fc_ok)(void)sweet_metal_route_render(&ops,nullptr,true,(const uint8_t *)vs_src.bytes,vs_src.length,vertex->_name.UTF8String,
+            vs_fcs.empty()?nullptr:vs_fcs.data(),(uint32_t)vs_fcs.size(),(const uint8_t *)fs_src.bytes,fs_src.length,fragment->_name.UTF8String,
+            fs_fcs.empty()?nullptr:fs_fcs.data(),(uint32_t)fs_fcs.size(),&config,&_galliumProgram,message,sizeof(message));
+    }
+    if(valid && !_galliumProgram)_program=d.rasterSampleCount>1?
         sweetgl_metal_render_create_multisample(vertex_source.c_str(),fragment_source.c_str(),&config,(uint32_t)d.rasterSampleCount,message,sizeof(message)):
         sweetgl_metal_render_create(vertex_source.c_str(),fragment_source.c_str(),&config,message,sizeof(message));
-    if(!_program){if(diagnostic.empty())diagnostic=message;if(diagnostic.empty())diagnostic="Render descriptor or actual AIR interface is unsupported";
+    if(!_program && !_galliumProgram){if(diagnostic.empty())diagnostic=message;if(diagnostic.empty())diagnostic="Render descriptor or actual AIR interface is unsupported";
         if(error)*error=metal_compile_error(diagnostic);[self release];return nil;}
     _vertexBufferMask=config.vertex_buffers;_fragmentBufferMask=config.fragment_buffers;
     _owner=[owner retain];_vertex=[vertex retain];_fragment=[fragment retain];_descriptor=[d copy];_depthFormat=d.depthAttachmentPixelFormat;_stencilFormat=d.stencilAttachmentPixelFormat;_samples=(uint32_t)d.rasterSampleCount;return self;
 }
-- (void)dealloc{sweetgl_metal_program_destroy(_program);[_owner release];[_vertex release];[_fragment release];[_descriptor release];[super dealloc];}
+- (void)dealloc{if(_galliumProgram)sweetgl_metal_air_render_destroy(_galliumProgram);sweetgl_metal_program_destroy(_program);[_owner release];[_vertex release];[_fragment release];[_descriptor release];[super dealloc];}
 - (id<MTLDevice>)device{return _owner;}
 - (NSString *)label{return _descriptor.label;}
 - (void)doesNotRecognizeSelector:(SEL)selector
@@ -540,7 +553,8 @@ static NSError *execute_metal_render(NSDictionary *operation,id<MTLDevice> devic
         bindings=operation[stage==1?@"vertexSamplers":@"fragmentSamplers"];for(NSNumber *key in bindings){auto sampler=(SweetMTLSampler *)bindings[key];
             if(s>=16 || ![sampler isKindOfClass:[SweetMTLSampler class]] || sampler.device!=device)return metal_queue_error(@"Render sampler owner invalid");
             samplers[s]=sampler->_binding;samplers[s].index=key.unsignedIntValue;samplers[s].stage=stage;++s;}}
-    int result=samples>1?sweetgl_metal_render_draw_multisample(pipeline->_program,&pass,depth?&depthPass:nullptr,stencil?&stencilPass:nullptr,&draw,buffers,n,textures,t,samplers,s,samples,[operation[@"sampleMask"] unsignedIntValue],sequence):stencil?sweetgl_metal_render_draw_stencil(pipeline->_program,&pass,depth?&depthPass:nullptr,&stencilPass,&draw,buffers,n,textures,t,samplers,s,sequence):
+    int result=pipeline->_galliumProgram?sweetgl_metal_gallium_draw_render(pipeline->_galliumProgram,&pass,&draw,buffers,n,textures,t,samplers,s,sequence):
+        samples>1?sweetgl_metal_render_draw_multisample(pipeline->_program,&pass,depth?&depthPass:nullptr,stencil?&stencilPass:nullptr,&draw,buffers,n,textures,t,samplers,s,samples,[operation[@"sampleMask"] unsignedIntValue],sequence):stencil?sweetgl_metal_render_draw_stencil(pipeline->_program,&pass,depth?&depthPass:nullptr,&stencilPass,&draw,buffers,n,textures,t,samplers,s,sequence):
         depth?sweetgl_metal_render_draw_depth(pipeline->_program,&pass,&depthPass,&draw,buffers,n,textures,t,samplers,s,sequence):
         sweetgl_metal_render_draw(pipeline->_program,&pass,&draw,buffers,n,textures,t,samplers,s,sequence);
     return result?metal_queue_error([NSString stringWithFormat:@"AIR render failed result=%d",result]):publish_metal_render_surfaces(operation,device,*sequence);

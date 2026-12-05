@@ -25,6 +25,9 @@ INC="-I$H/include -I$M/include -I$M/src -I$M/src/mesa -I$M/src/mapi
 	-I$M/src/gallium/drivers -I$M/src/gallium/winsys -I$M/src/freedreno -I$M/src/freedreno/common -I$M/src/freedreno/drm -I$B/src -I$B/src/mesa
 	-I$B/src/mapi -I$B/src/freedreno/registers/adreno -I$M/src/gallium/drivers/freedreno -I$M/include/drm-uapi"
 INC="$INC -I$M/src/gallium/drivers/freedreno/ir3 -I$B/src/compiler -I$B/src/compiler/nir"
+GALLIUM_CORE=${SWEETGL_METAL_GALLIUM_CORE:-$R/../build/gallium-m4-20261205/out-arm64/libmetal_gallium_m4_core.a}
+GALLIUM_INC=${SWEETGL_METAL_GALLIUM_INC:-$R/../build/gallium-m4-20261205/src/bridge}
+INC="$INC -I$GALLIUM_INC"
 O=${SWEETGL_OUTPUT:-$H/out}
 mkdir -p "$O"
 cp "$B/src/mapi/shared-glapi/libglapi.0.dylib" "$O/libglapi.0.dylib"
@@ -39,7 +42,7 @@ python3 -I "$H/make-program-cache-identity.py" --source "$H" --mesa-build "$B" -
 nm -g "$B/src/mapi/glapi/libglapi_bridge.a" > "$O/bridge.nm"
 python3 -I "$H/gen-dispatch.py" "$H/ios-dispatch.txt" "$M/include" "$O/bridge.nm" "$O/dispatch.c"
 $CC -O2 -Wall -fvisibility=hidden -c "$H/compat.c" -o "$O/compat.o"
-for f in sweetgl sweet_drm metal_compute metal_render program_cache ir3_cache eagl ca_matrix_probe layerdump surface_probe surface_observe surface_region_observe surface_initial_copy caller_probe readonly_probe copy_refresh_probe copy_context_probe bridge_state_probe program_lifecycle_probe; do
+for f in sweetgl sweet_drm metal_compute metal_render metal_gallium_kms program_cache ir3_cache eagl ca_matrix_probe layerdump surface_probe surface_observe surface_region_observe surface_initial_copy caller_probe readonly_probe copy_refresh_probe copy_context_probe bridge_state_probe program_lifecycle_probe; do
 	$CC -O2 -Wall -fvisibility=hidden @"$O/mesa-defines.rsp" $INC -I"$H" -I"$O" -c "$H/$f.c" -o "$O/$f.o"
 done
 $CC -O2 -Wall -fvisibility=hidden @"$O/mesa-defines.rsp" $INC -I"$H" -c "$O/dispatch.c" -o "$O/dispatch.o"
@@ -56,11 +59,14 @@ printf '_sweetgl_metal_multisample_supported\n_sweetgl_metal_render_create_multi
 printf '_sweetgl_metal_texture_mipmaps\n' >> "$O/exports.txt"
 printf '_sweetgl_metal_program_cache_state\n_sweetgl_metal_program_cache_prime\n_sweetgl_program_binary_identity\n' >> "$O/exports.txt"
 printf '_sweetgl_ir3_cache_enabled\n_sweetgl_ir3_cache_get\n_sweetgl_ir3_cache_put\n_sweetgl_ir3_cache_digest\n_sweetgl_ir3_cache_accepted\n_sweetgl_ir3_cache_rejected\n_sweetgl_ir3_cache_stats\n' >> "$O/exports.txt"
+printf '_sweetgl_metal_select_backend_policy\n_sweetgl_metal_gallium_backend_name\n_sweetgl_metal_gallium_init_from_screen\n_sweetgl_metal_gallium_shutdown\n_sweetgl_metal_gallium_is_initialized\n_sweetgl_metal_gallium_set_resource_hooks\n_sweetgl_metal_gallium_get_stats\n_sweetgl_metal_gallium_ensure_ready\n' >> "$O/exports.txt"
+printf '_sweetgl_metal_air_compute_create\n_sweetgl_metal_air_compute_create_with_fc\n_sweetgl_metal_air_compute_destroy\n_sweetgl_metal_air_render_create\n_sweetgl_metal_air_render_create_with_fc\n_sweetgl_metal_air_render_destroy\n_sweetgl_metal_gallium_dispatch_compute\n_sweetgl_metal_gallium_draw_render\n' >> "$O/exports.txt"
 xcrun -sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=16.0 \
 	-dynamiclib -dead_strip -Wl,-undefined,dynamic_lookup -Wl,-not_for_dyld_shared_cache \
 	-install_name /usr/lib/sweetgl.dylib -exported_symbols_list "$O/exports.txt" \
-	-o "$O/sweetgl.dylib" "$O/sweetgl.o" "$O/sweet_drm.o" "$O/metal_compute.o" "$O/metal_render.o" "$O/program_cache.o" "$O/ir3_cache.o" "$O/eagl.o" "$O/layerdump.o" \
+	-o "$O/sweetgl.dylib" "$O/sweetgl.o" "$O/sweet_drm.o" "$O/metal_compute.o" "$O/metal_render.o" "$O/metal_gallium_kms.o" "$O/program_cache.o" "$O/ir3_cache.o" "$O/eagl.o" "$O/layerdump.o" \
 	"$O/dispatch.o" "$O/compat.o" "$O/surface_probe.o" "$O/surface_observe.o" "$O/surface_region_observe.o" "$O/surface_initial_copy.o" "$O/caller_probe.o" "$O/readonly_probe.o" "$O/copy_refresh_probe.o" "$O/copy_context_probe.o" "$O/bridge_state_probe.o" "$O/program_lifecycle_probe.o" "$O/ca_matrix_probe.o" \
+	"$GALLIUM_CORE" \
 	$(for l in $LIBS; do echo "$B/$l"; done) \
 	"$O/libglapi.0.dylib" \
 	-framework IOKit -framework CoreFoundation -framework IOSurface -framework OpenGLES \
