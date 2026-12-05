@@ -296,23 +296,47 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
             if(fragment_source.find("layout(location="+std::to_string(i)+") out vec4 "+name+";")!=std::string::npos)outputs|=1u<<i;}
         if(!outputs || (outputs&~config.color_mask)){valid=false;diagnostic="Actual AIR color outputs require matching attachment formats";}}
     char message[4096]={0};
+    uint32_t vdesc_buf_mask=0u;
     if(valid && sweetgl_metal_select_backend_policy(nullptr)==SWEET_MG_BACKEND_GALLIUM){
-        bool eligible=sweet_metal_rt_render_pipeline_eligible(&config,(uint32_t)d.rasterSampleCount,(uint32_t)d.depthAttachmentPixelFormat,(uint32_t)d.stencilAttachmentPixelFormat);
+        SweetMetalVertexDescriptor vdesc={};bool has_vdesc=false,vd_extract_ok=true;
+        MTLVertexDescriptor *mvd=d.vertexDescriptor;
+        if(mvd){
+            for(unsigned ai=0;ai<SWEET_MG_MAX_VERTEX_ATTRIBS;++ai){
+                MTLVertexAttributeDescriptor *ad=mvd.attributes[ai];
+                if(!ad || ad.format==MTLVertexFormatInvalid)continue;
+                has_vdesc=true;
+                if(ad.bufferIndex>=SWEET_MG_MAX_VERTEX_LAYOUTS || ad.offset>65535u){vd_extract_ok=false;break;}
+                vdesc.attributes[vdesc.attribute_count++]={ai,(uint32_t)ad.format,(uint32_t)ad.offset,(uint32_t)ad.bufferIndex};
+                vdesc_buf_mask|=(1u<<(uint32_t)ad.bufferIndex);
+            }
+            for(unsigned li=0;vd_extract_ok && li<SWEET_MG_MAX_VERTEX_LAYOUTS;++li){
+                MTLVertexBufferLayoutDescriptor *ld=mvd.layouts[li];
+                if(!ld || !ld.stride)continue;
+                has_vdesc=true;
+                vdesc.layouts[vdesc.layout_count++]={li,(uint32_t)ld.stride,(uint32_t)ld.stepFunction,(uint32_t)ld.stepRate};
+            }
+        }
+        SweetMetalFallbackReason reason=vd_extract_ok?
+            sweet_metal_rt_render_pipeline_check_reason(&config,has_vdesc?&vdesc:nullptr,(uint32_t)d.rasterSampleCount,(uint32_t)d.depthAttachmentPixelFormat,(uint32_t)d.stencilAttachmentPixelFormat):
+            SWEET_MG_FB_VDESC;
         NSData *vs_src=vertex->_library->_entries[vertex->_name],*fs_src=fragment->_library->_entries[fragment->_name];
-        std::vector<SweetMetalFuncConst> vs_fcs,fs_fcs;bool fc_ok=eligible && vs_src && fs_src;
-        for(const auto &c:vertex->_constants){if(!fc_ok)break;uint32_t nt=0,nb=0;if(!sweet_metal_mtl_datatype_to_nm_fc_type(c.type,&nt,&nb) || nb>32){fc_ok=false;break;}SweetMetalFuncConst fc={};fc.index=c.index;fc.type=nt;fc.size=nb;memcpy(fc.data,c.bytes.data(),nb);vs_fcs.push_back(fc);}
-        for(const auto &c:fragment->_constants){if(!fc_ok)break;uint32_t nt=0,nb=0;if(!sweet_metal_mtl_datatype_to_nm_fc_type(c.type,&nt,&nb) || nb>32){fc_ok=false;break;}SweetMetalFuncConst fc={};fc.index=c.index;fc.type=nt;fc.size=nb;memcpy(fc.data,c.bytes.data(),nb);fs_fcs.push_back(fc);}
-        auto ops=sweet_metal_default_routing_ops();
-        if(fc_ok)(void)sweet_metal_route_render(&ops,nullptr,true,(const uint8_t *)vs_src.bytes,vs_src.length,vertex->_name.UTF8String,
-            vs_fcs.empty()?nullptr:vs_fcs.data(),(uint32_t)vs_fcs.size(),(const uint8_t *)fs_src.bytes,fs_src.length,fragment->_name.UTF8String,
-            fs_fcs.empty()?nullptr:fs_fcs.data(),(uint32_t)fs_fcs.size(),&config,&_galliumProgram,message,sizeof(message));
+        std::vector<SweetMetalFuncConst> vs_fcs,fs_fcs;bool fc_ok=(reason==SWEET_MG_FB_NONE) && vs_src && fs_src;
+        for(const auto &c:vertex->_constants){if(!fc_ok)break;uint32_t nt=0,nb=0;if(!sweet_metal_mtl_datatype_to_nm_fc_type(c.type,&nt,&nb) || nb>32){fc_ok=false;reason=SWEET_MG_FB_AIR;break;}SweetMetalFuncConst fc={};fc.index=c.index;fc.type=nt;fc.size=nb;memcpy(fc.data,c.bytes.data(),nb);vs_fcs.push_back(fc);}
+        for(const auto &c:fragment->_constants){if(!fc_ok)break;uint32_t nt=0,nb=0;if(!sweet_metal_mtl_datatype_to_nm_fc_type(c.type,&nt,&nb) || nb>32){fc_ok=false;reason=SWEET_MG_FB_AIR;break;}SweetMetalFuncConst fc={};fc.index=c.index;fc.type=nt;fc.size=nb;memcpy(fc.data,c.bytes.data(),nb);fs_fcs.push_back(fc);}
+        if(fc_ok && sweetgl_metal_gallium_ensure_ready()==SWEET_MG_OK){
+            int gcr=sweetgl_metal_air_render_create_with_vdesc((const uint8_t *)vs_src.bytes,vs_src.length,vertex->_name.UTF8String,
+                vs_fcs.empty()?nullptr:vs_fcs.data(),(uint32_t)vs_fcs.size(),(const uint8_t *)fs_src.bytes,fs_src.length,fragment->_name.UTF8String,
+                fs_fcs.empty()?nullptr:fs_fcs.data(),(uint32_t)fs_fcs.size(),&config,has_vdesc?&vdesc:nullptr,&_galliumProgram,message,sizeof(message));
+            if(gcr!=SWEET_MG_OK || !_galliumProgram){_galliumProgram=nullptr;reason=SWEET_MG_FB_AIR;}
+        }else if(reason==SWEET_MG_FB_NONE){reason=SWEET_MG_FB_OTHER;}
+        if(!_galliumProgram){sweet_metal_sys_record_fallback(&g_sweet_metal_sys_counters,false,reason);sweet_metal_sys_maybe_log();}
     }
     if(valid && !_galliumProgram)_program=d.rasterSampleCount>1?
         sweetgl_metal_render_create_multisample(vertex_source.c_str(),fragment_source.c_str(),&config,(uint32_t)d.rasterSampleCount,message,sizeof(message)):
         sweetgl_metal_render_create(vertex_source.c_str(),fragment_source.c_str(),&config,message,sizeof(message));
     if(!_program && !_galliumProgram){if(diagnostic.empty())diagnostic=message;if(diagnostic.empty())diagnostic="Render descriptor or actual AIR interface is unsupported";
         if(error)*error=metal_compile_error(diagnostic);[self release];return nil;}
-    _vertexBufferMask=config.vertex_buffers;_fragmentBufferMask=config.fragment_buffers;
+    _vertexBufferMask=config.vertex_buffers|vdesc_buf_mask;_fragmentBufferMask=config.fragment_buffers;
     _owner=[owner retain];_vertex=[vertex retain];_fragment=[fragment retain];_descriptor=[d copy];_depthFormat=d.depthAttachmentPixelFormat;_stencilFormat=d.stencilAttachmentPixelFormat;_samples=(uint32_t)d.rasterSampleCount;return self;
 }
 - (void)dealloc{if(_galliumProgram)sweetgl_metal_air_render_destroy(_galliumProgram);sweetgl_metal_program_destroy(_program);[_owner release];[_vertex release];[_fragment release];[_descriptor release];[super dealloc];}
@@ -609,13 +633,20 @@ static NSError *execute_metal_render(NSDictionary *operation,id<MTLDevice> devic
         hasIndexed=true;
     }
     int result=-1;
-    if(pipeline->_galliumProgram && samples==1 && !stencil && sweet_metal_rt_render_draw_ex_eligible(&pass,depth?&depthPass:nullptr,&draw,hasIndexed?&indexed:nullptr,nullptr,0u,textures,t,samplers,s) && n<=16u){
-        SweetShaderBufferBinding norm_bufs[16]={};
-        sweet_metal_rt_normalize_gallium_buffers(buffers,n,norm_bufs);
-        result=sweetgl_metal_gallium_draw_render_ex(pipeline->_galliumProgram,&pass,depth?&depthPass:nullptr,&draw,hasIndexed?&indexed:nullptr,norm_bufs,n,nullptr,0u,textures,t,samplers,s,sequence);
-        if(result==0)SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.render_gallium_hits);
-        else SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.render_fallbacks);
-    }else if(pipeline->_galliumProgram){SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.render_dynamic_fallbacks);}
+    if(pipeline->_galliumProgram){
+        SweetMetalFallbackReason dyn_r=(samples!=1)?SWEET_MG_FB_MSAA:(stencil?SWEET_MG_FB_STEN:(n>16u?SWEET_MG_FB_OTHER:
+            sweet_metal_rt_render_draw_ex_check_reason(&pass,depth?&depthPass:nullptr,&draw,hasIndexed?&indexed:nullptr,nullptr,0u,textures,t,samplers,s)));
+        if(dyn_r==SWEET_MG_FB_NONE){
+            SweetShaderBufferBinding norm_bufs[16]={};
+            sweet_metal_rt_normalize_gallium_buffers(buffers,n,norm_bufs);
+            result=sweetgl_metal_gallium_draw_render_ex(pipeline->_galliumProgram,&pass,depth?&depthPass:nullptr,&draw,hasIndexed?&indexed:nullptr,norm_bufs,n,nullptr,0u,textures,t,samplers,s,sequence);
+            if(result==0){SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.render_gallium_hits);
+                sweet_metal_sys_record_hit(&g_sweet_metal_sys_counters,false);sweet_metal_sys_maybe_log();}
+            else{SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.render_fallbacks);
+                sweet_metal_sys_record_fallback(&g_sweet_metal_sys_counters,false,SWEET_MG_FB_OTHER);sweet_metal_sys_maybe_log();}
+        }else{SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.render_dynamic_fallbacks);
+            sweet_metal_sys_record_fallback(&g_sweet_metal_sys_counters,false,dyn_r);sweet_metal_sys_maybe_log();}
+    }
     if(result!=0){
         if(hasIndexed)return metal_queue_error(@"Indexed draw requires eligible Gallium render path");
         if(!pipeline->_program)return metal_queue_error(@"Gallium render fallback requires GLES program");

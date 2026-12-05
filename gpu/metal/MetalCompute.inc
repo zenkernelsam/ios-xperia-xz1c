@@ -6,6 +6,18 @@
 #include "MetalBackendRouting.h"
 #include "MetalGalliumRuntime.h"
 static SweetMetalRuntimeCounters g_sweet_metal_rt_counters;
+static SweetMetalSysTelemetryCounters g_sweet_metal_sys_counters;
+static void sweet_metal_sys_maybe_log(void)
+{
+    if(sweetgl_metal_select_backend_policy(nullptr)!=SWEET_MG_BACKEND_GALLIUM)return;
+    SweetMetalSysTelemetryStats s=sweet_metal_sys_counters_snapshot(&g_sweet_metal_sys_counters);
+    uint64_t total=s.sc_g+s.sc_fb+s.sr_g+s.sr_fb;
+    if(total==1u || total==8u || total==32u || (total>0u && (total&63u)==0u)){
+        char line[180]={0};
+        sweet_metal_sys_format_line("gallium",&s,line,sizeof(line));
+        fprintf(stderr,"%s\n",line);
+    }
+}
 #include "air/reference/LibraryArchive.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <vector>
@@ -222,8 +234,10 @@ static NSError *execute_metal_compute(NSDictionary *operation,id<MTLDevice> devi
         if(gp && !fallback){
             auto rtops=sweet_metal_rt_default_ops();
             int gres=sweet_metal_rt_compute_dispatch_groups(&rtops,&g_sweet_metal_rt_counters,gp,nullptr,nullptr,views,count,g,l,sequence);
-            if(gres==0)return nil;
-        }else if(fallback){SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.compute_fallbacks);}
+            if(gres==0){sweet_metal_sys_record_hit(&g_sweet_metal_sys_counters,true);sweet_metal_sys_maybe_log();return nil;}
+            sweet_metal_sys_record_fallback(&g_sweet_metal_sys_counters,true,SWEET_MG_FB_OTHER);sweet_metal_sys_maybe_log();
+        }else if(fallback){SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.compute_fallbacks);
+            sweet_metal_sys_record_fallback(&g_sweet_metal_sys_counters,true,SWEET_MG_FB_AIR);sweet_metal_sys_maybe_log();}
     }
     NSError *error=nil;auto program=[pipeline programForLocal:MTLSizeMake(l[0],l[1],l[2]) error:&error];if(!program)return error?:metal_queue_error(@"AIR pipeline failed");
     SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.compute_gles_hits);
