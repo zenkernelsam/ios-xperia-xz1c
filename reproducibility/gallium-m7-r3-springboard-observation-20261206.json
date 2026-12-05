@@ -1,0 +1,160 @@
+{
+  "report_id": "gallium-m7-r3-springboard-observation-20261206",
+  "date": "2026-12-06",
+  "device": {
+    "model": "Sony Xperia XZ1 Compact (lilac / SO-02K)",
+    "soc": "MSM8998 / Adreno 540 / PMI8998",
+    "serial": "BH905ND69G",
+    "vid": "0x1209",
+    "pid": "0x0001",
+    "max_cycles": 1,
+    "expected_pon": "0x06"
+  },
+  "commits": {
+    "m7_r3_gallium_springboard_flag": "d9410688caf21e4a62b79ad031c12b2367d29f1a"
+  },
+  "reused_binaries_zero_rebuild": {
+    "kernel_rebuilt": false,
+    "glram_rebuilt": false,
+    "kernel_version": 739,
+    "kernel_path": "build/wave2-stage2-v739-r2-20261205/kernel.wave2-stage2.macho",
+    "kernel_sha256": "91d10a6e11eee6c2cc49525bdb77142fa62c58afaddc426f5ec16ab8e409a30b",
+    "sweet_gpu_cpp_sha256": "aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157",
+    "ram_package_dir": "build/gallium-m7-r2-20261205/ram",
+    "glram_zblob_bytes": 4342638,
+    "glram_zblob_sha256": "13feb0335976cd34d0d3437e2399b076b44c87aeeb2351334319bdd2018d86f4",
+    "sweetgl_dylib_sha256": "bcfd6dad3c582e72ee8c10ec98b62e29720029bc3ab0ae3103dc59feb3949767",
+    "sweetgl_dylib_fnv64": "869f8bcccc6250e2"
+  },
+  "offline_gates": {
+    "validate_current_py": "PASS (317 python scripts, canonical_sources_match_current_lock=true)",
+    "device_unittests_py312": "PASS (Ran 297 tests, OK, skipped=2)",
+    "run_trial_gpu_gallium_sb_r1_offline_audit": "PASS (101 actual Mac sources/kernel verified)",
+    "preflight_processes_ps1": "[] (0 residual workers)",
+    "preflight_fastboot_health": {
+      "result": "PASS",
+      "continuous_health_seconds": 30.672,
+      "samples": 20,
+      "download_commands": 0,
+      "boot_commands": 0,
+      "reset_commands": 0
+    }
+  },
+  "live_observation": {
+    "bundle_dir": "build/gallium-m7-r3-20261206/gpu-gallium-sb-r1",
+    "run_dir": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\live-m7-r3-sb-r1b-20261206",
+    "token": "0dfb13ceb3b56dd8",
+    "image_sha256": "7f215da3b50ae0e116b4f46f0890f28b4fcecfe2ae368ed630577a2d02e39f04",
+    "cmdline_bytes": 606,
+    "cmdline_limit_bytes": 607,
+    "sweetenv_confirmed_by_kernel": [
+      "L8665: SWEET ENV: SpringBoard += DYLD_INSERT_LIBRARIES=/dev/sglram/g:/dev/sglram/m",
+      "L8666: SWEET ENV: SpringBoard += GEO_FIX=1",
+      "L8667: SWEET ENV: SpringBoard += GEO_GRID=1",
+      "L8668: SWEET ENV: SpringBoard += SWEET_METAL_BACKEND=gallium"
+    ],
+    "controller_result": "STOP",
+    "controller_reason": "OBSERVATION_INCOMPLETE",
+    "goals_total": 16,
+    "goals_matched": 15,
+    "goals_missed": [
+      "SWEET GLAYOUT END rev=4 visited=[0-9]+ recorded=[0-9]+ grids=[0-9]+ refused=0 truncated=0 write_failures=0 tree_nodes=[0-9]+ owners=[0-9]+"
+    ],
+    "raw_bytes": 698023,
+    "raw_sha256": "b5e80478dce8ccd98296d850f3617ab640b9e1f7f7587acd50decae73e399ec8",
+    "dropped": 0,
+    "console_status_line": "L8235: VERMEER DEBUG: K70DBG004 events=5015 tx=595234 rx=42 log=595234 dropped=0",
+    "metal_m6_rt_line": "L3038: |backboardd| SWEET METAL M6 RT mode=gallium cg=2 ce=1 cfb=1 rg=10 re=2 rfb=2 rdfb=0 c_ok=2/2 r_px=24/24 blit=2/2 fsn=1 fb=air:2,blend:0,depth:0,msaa:1,cull:0",
+    "metal_m7_sys_lines": [
+      "L3039: |backboardd| SWEET METAL M7 SYS mode=gallium p=backboardd sc_g=0 sc_fb=0 sr_g=0 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0"
+    ],
+    "springboard_observation_and_root_cause": {
+      "springboard_loaded_sglram_m": true,
+      "springboard_sweetgl_evidence": [
+        "vibrantColorMatrix -> fill alpha 0.50 / 0.12 (multiple frames)",
+        "L8722: |SpringBoard| sweetgl: vibrant fill workaround installed",
+        "L8723: |SpringBoard| sweetgl: surface observer iOS16 init=1 encoding=@24@0:8@16 initial_copy=1 snapshot_only=1 limit=128"
+      ],
+      "springboard_metal_m7_sys_lines": 0,
+      "springboard_crashed": true,
+      "springboard_crash_count": 2,
+      "springboard_crashes": [
+        {
+          "pid": 26,
+          "lines": [
+            "L5745: IOK SpringBoard: open SweetGPUScatter type 0 -> 0x0",
+            "L5746: |SpringBoard| sweetgl: scatter service ready chip=0x5040001 gmem=1048576",
+            "L5747: |SpringBoard| sweetgl: screen FD540 (freedreno)",
+            "L5748: CRASH SpringBoard[26] sig 11 code 0x100000001 sub 0x4 slide 0xa678000 mh 0x100504000",
+            "L5749: CRASH SpringBoard pc 0x101c28a0c lr 0x101c68508 sp 0x16fa0e080 fp 0x16fa0e0b0 far 0x4",
+            "L5750: CRASH SpringBoard bt 0x101bd0b68 0x101b59c94 0x1018d17f8 0x101971ccc 0x1018ee54c 0x1019232bc 0x1014f9884 0x1014fc374 0x1014ca404 0x1014ca53c"
+          ]
+        },
+        {
+          "pid": 303,
+          "lines": [
+            "L8656: |SpringBoard| sweetgl: scatter service ready chip=0x5040001 gmem=1048576",
+            "L8657: |SpringBoard| sweetgl: screen FD540 (freedreno)",
+            "L8658: CRASH SpringBoard[303] sig 11 code 0x100000001 sub 0x4 slide 0xa678000 mh 0x1000b0000",
+            "L8659: CRASH SpringBoard pc 0x1017d4a0c lr 0x101814508 sp 0x16fe62080 fp 0x16fe620b0 far 0x4",
+            "L8660: CRASH SpringBoard bt 0x10177cb68 0x101705c94 0x10147d7f8 0x10151dccc 0x10149a54c 0x1014cf2bc 0x1010a5884 0x1010a8374 0x101076404 0x10107653c"
+          ]
+        }
+      ],
+      "root_cause": "Two definitive hardware findings: (1) During two full ~90s steady-state lifetimes before the smoke timer fired, SpringBoard emitted 0 real Metal compute/render pipelines (0 M7 SYS lines), confirming SpringBoard uses GLES/CoreAnimation in this boot just like backboardd. (2) gpu/sweetgl/metal_gallium_kms.c gallium_m5_smoke_ctor() does not gate on SWEETGL_TEST=1; therefore in SpringBoard (where SWEETGL_TEST is unset and sweetgl_selftest_state() stays 0), gallium_m5_smoke_thread() waited 450x200ms = 90s, timed out, initialized FD540 screen inside SpringBoard, and hit an identical SIGSEGV (far=0x4, identical low-12-bit PC/LR/BT) at ~90s in both SpringBoard[26] and SpringBoard[303]. This crash interrupted geocompat GLAYOUT rev=4 and left the 150s scanout in a near-black restart transition (0.06% non-zero pixels).",
+      "next_fix_m7_r4": "Gate gallium_m5_smoke_ctor() on getenv(\"SWEETGL_TEST\")==\"1\" so only explicit test processes run the M5/M6 smoke thread while non-test processes (SpringBoard, CollectionsPoster, AegirPoster, etc.) perform passive Metal-over-Gallium routing and M7 SYS telemetry without spawning a 90s smoke thread."
+    },
+    "backboardd_zero_regression": {
+      "gallium_compute_line": "L3031: |backboardd| SWEET GALLIUM M5 COMPUTE pol=1(gallium) ready=0 drv=FD540 comp=0 alloc=0 disp=0 match=64/64 guard=16/16 out=107,108,109,170 seq=380 cus=9591 dus=4697 probe=1 fb=1",
+      "gallium_gfx_line": "L3032: |backboardd| SWEET GALLIUM M5-R3 GFX gfx_rc=0 vs_us=6542 fs_us=4349 px_match=5/5 center_rgba=129,126,127,255 drv=FD540",
+      "gles_suite_line": "L3029: |backboardd| SWEET GLES SUITE END result=0 tests=9 state=2 original_tests=1",
+      "ca_matrix_line": "L3028: |backboardd| SWEET CA MATRIX END result=0 phases=6 checked_bytes=1536 guard_bytes=192 context_disposed=1 production_GLI=1 matrix_slots=2"
+    },
+    "v739_hardware_zero_regression": {
+      "rgb": "L120: SWEET RGB S2 BOOT ok=1 chg=1 rest=1 orig=20/00 test=a0/10 fault=0 psn=0",
+      "haptics": "L121: SWEET HAP S2 BOOT ok=1 lra=1 cfg1=00 il=00 vm=14 ms=30 off=1 fault=0 psn=0",
+      "hall": "L122: SWEET HALL W2 gpio=124 pa=03d7c000 ok=1 cfg=00000001 io=00000001 fn=0 pull=1 drv=0 oe=0 in=1 lid=0",
+      "shutter": "L269: SWEET KEYS: cam initial snap=0x1 focus=0x1 mode=0/0 enable=0x80/0x80 ok=1/1",
+      "wled_set_properties": "L2925: SWEET BACKLIGHT: setProperties brightness=1024 mapped_duty=1024 level=1024 has_level=1 fade=0 rc=0x0 duty0=1024 duty1=1024 fault=0 poison=0",
+      "wled_150s_sample": "L7715: SWEET WLED SAMPLE token=0dfb13ceb3b56dd8 id=1 state=6 fault=0 enabled=1 sinks=3 modulators=3 duty0=1024 duty1=1024 read_only=1 wire_crc=66ef97c6",
+      "battery": "L3076: SWEET BATTERY: PMI8998 FG3 / measured MSOC, 100% 4291mV -42mA current-valid=1 temperature=3510 temp-valid=1 external=1 charging=0 full=0 usb=0x10 st1=0x46 st2=0x80 rev=2 ibat_raw=0x0058",
+      "touch": "L4499: SWEET RMI4: F12 raw 00 00 00 00 00 00 00 00 n=0"
+    },
+    "scanout_150s": {
+      "verified": true,
+      "elapsed_seconds": 1.703,
+      "line": "L7713: SWEET SCREEN END token=0dfb13ceb3b56dd8 id=1 encoded=30435 blocks=238 raw_fnv=f534872bf7781d4f enc_crc=c391ea09 complete=1 wire_crc=1b6a7ffc",
+      "raw_sha256": "8b7ab6ee8109bb918e4cf6a075f185f528393c5e47bc20202f7e6163b70169c3",
+      "png_sha256": "9e64f5af062dbd0063eee75e661e071f49d2ee3ba0d6fdb69439d45960fdc336",
+      "nonzero_pixels": 560,
+      "total_pixels": 921600,
+      "nonzero_percent": 0.06,
+      "mean_luma": 0.07,
+      "sampled_unique_colors": 64,
+      "desktop_non_black_check": "NEAR_BLACK_TRANSITION (SpringBoard[26] crashed at ~90s due to ungated gallium_m5_smoke_thread; wallpaper shim also omitted to fit 606B/607B cmdline)"
+    },
+    "return_4phase": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "marker_positions": [4, 213, 298, 300],
+      "final_reset_marker_seen": true,
+      "return_seconds_with_health": 38.453,
+      "markers": [
+        "L9683: SWEET LOOP ACK FASTBOOT token=0dfb13ceb3b56dd8 mode=graceful pon=0x06",
+        "L9892: SWEET LOOP DRAIN token=0dfb13ceb3b56dd8 mode=graceful pon=0x06 backstop=120",
+        "L9977: SWEET LOOP RESET pon=0x06 after graceful shutdown",
+        "L9979: SWEET LOOP FINAL_DRAIN token=0dfb13ceb3b56dd8 max_ms=250"
+      ]
+    },
+    "independent_postflight_fastboot_health": {
+      "result": "PASS",
+      "continuous_health_seconds": 30.016,
+      "samples": 19,
+      "download_commands": 0,
+      "boot_commands": 0,
+      "reset_commands": 0
+    },
+    "residual_worker_processes": 0,
+    "verdict": "OBSERVATION_COMPLETE_AND_ROOT_CAUSED (STOP/OBSERVATION_INCOMPLETE preserved; backboardd M6 RT 24/24 + blit 2/2 + M5 64/64 + M5-R3 5/5 + 9 GLES + CA MATRIX + v739 hardware + dropped=0 all zero-regression; SpringBoard 0 Metal traffic over 2x90s + ungated gallium_m5_smoke_ctor SIGSEGV far=0x4 root-caused)"
+  }
+}
