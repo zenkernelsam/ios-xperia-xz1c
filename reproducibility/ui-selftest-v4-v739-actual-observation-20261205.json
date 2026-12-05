@@ -1,0 +1,161 @@
+{
+  "report_id": "ui-selftest-v4-v739-actual-observation-20261205",
+  "date": "2026-12-05",
+  "device": {
+    "model": "Sony Xperia XZ1 Compact (lilac / SO-02K)",
+    "soc": "MSM8998 / Adreno 540 / PMI8998",
+    "serial": "BH905ND69G",
+    "com_port": "COM17",
+    "vid": "0x1209",
+    "pid": "0x0001",
+    "max_cycles": 1,
+    "expected_pon": "0x06"
+  },
+  "base_commit": "f420fd0f246c68504e14f3ea0921da2dd9b51ed4",
+  "kernel_and_bundle": {
+    "version": 739,
+    "kernel_rebuilt": false,
+    "kernel_path": "build/wave2-stage2-v739-r2-20261205/kernel.wave2-stage2.macho",
+    "kernel_bytes": 20727480,
+    "kernel_sha256": "91d10a6e11eee6c2cc49525bdb77142fa62c58afaddc426f5ec16ab8e409a30b",
+    "sweet_gpu_cpp_sha256": "aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157",
+    "frozen_sources_and_objects_preserved": true,
+    "wallpaper_ram_blob_sha256": "44fff63278d3229bf66708de882e53b5cc870f77ede891c1d4798e69b7f5e8ea",
+    "trial_bundle_dir": "build/wave2-stage2-v739-r2-20261205/gpu-r3",
+    "token": "fc120112c754616d",
+    "image_sha256": "42d35abf6f3cb29427e009e1818f2cc545d7d3b7a0038130cd5a544531854195",
+    "cmdline_bytes": 606,
+    "sweetar_seconds": 420
+  },
+  "offline_gates": {
+    "run_trial_offline_audit": "PASS (OFFLINE: stage gates, artifact and 101 actual Mac sources/kernel verified)"
+  },
+  "target_icon_selection": {
+    "source_frame": "build/ui-selftest-v2-v739-20261205/scanout-01-home_before.png",
+    "target_app": "Clock (MobileTimer)",
+    "grid_position": "Row 4, Col 3 (R3C2 below 2x2 top widgets)",
+    "icon_bbox_px": {
+      "x_min": 393,
+      "x_max": 504,
+      "y_min": 672,
+      "y_max": 783
+    },
+    "tap_center_px": [448, 727],
+    "tap_duration_ms": 80
+  },
+  "live_run": {
+    "playbook": "v739_ui_selftest_v4_settle45_double_unlock_open_clock_return_home",
+    "preflight_fastboot_health": {
+      "path": "build/ui-selftest-v4-v739-20261205/preflight-fastboot/health.json",
+      "continuous_health_seconds": 31.359,
+      "last_sample_elapsed_seconds": 31.875,
+      "healthy": true,
+      "download_commands": 0,
+      "boot_commands": 0,
+      "reset_commands": 0
+    },
+    "worker_returncode": 0,
+    "residual_worker_processes": 0,
+    "run_dir": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\lilac-v739-ui-selftest-v4-fc120112c754616d-20261205",
+    "elapsed_since_boot_seconds": 333.406,
+    "serial_raw_log": {
+      "bytes": 13836093,
+      "sha256": "bb289d1b70cefae74d918abf45f7fee1ded03b4d9a3df28ef38ea0e3ed337030",
+      "console_status_line": "L89909: VERMEER DEBUG: K70DBG004 events=21917 tx=13804055 rx=96 log=13804055 dropped=0",
+      "dropped": 0
+    },
+    "zero_regression_hardware_evidence": {
+      "rgb_led_stage2_line": "L120: SWEET RGB S2 BOOT ok=1 chg=1 rest=1 orig=20/00 test=a0/10 fault=0 psn=0",
+      "haptics_stage2_line": "L121: SWEET HAP S2 BOOT ok=1 lra=1 cfg1=00 il=00 vm=14 ms=30 off=1 fault=0 psn=0",
+      "hall_gpio124_line": "L122: SWEET HALL W2 gpio=124 pa=03d7c000 ok=1 cfg=00000001 io=00000001 fn=0 pull=1 drv=0 oe=0 in=1 lid=0",
+      "sweet_battery_line": "L3058: SWEET BATTERY: PMI8998 FG3 / measured MSOC, 88% 4085mV -85mA current-valid=1 temperature=3910 temp-valid=1 external=1 charging=0 full=0 usb=0x10 st1=0x46 st2=0x80 rev=2 ibat_raw=0x00af",
+      "wled_readonly_line": "L215: SWEET BACKLIGHT: prepare refused state=4 fault=0 en=1 sinks=7 mod=3 duty0=1989 duty1=1989",
+      "wled_sample_line": "L49194: SWEET WLED SAMPLE token=fc120112c754616d id=1 state=4 fault=0 enabled=1 sinks=7 modulators=3 duty0=1989 duty1=1989 read_only=1 wire_crc=e2d67a25",
+      "camera_shutter_line": "L229: SWEET KEYS: cam initial snap=0x1 focus=0x1 mode=0/0 enable=0x80/0x80 ok=1/1",
+      "rmi4_f12_line": "L4056: SWEET RMI4: F12 page=0 max=719x1279 obj=10 bytes=8"
+    },
+    "serial_command_evidence": [
+      "L269: SWEET LOOP LIVE proto=1 token=fc120112c754616d mode=graceful pon=0x06",
+      "L6505: VERMEER DEBUG: key queued id=3 ms=80",
+      "L6528: SWEET RMI4: key id=3 ms=80 injected",
+      "L6987: VERMEER DEBUG: key queued id=3 ms=80",
+      "L7015: SWEET RMI4: key id=3 ms=80 injected",
+      "L49192: SWEET SCREEN END token=fc120112c754616d id=1 encoded=2179563 blocks=17028 raw_fnv=f4f6106e5003ef43 enc_crc=7d0c6cef complete=1 wire_crc=b879d613",
+      "L49261: VERMEER DEBUG: tap queued x=448 y=727 ms=80 edge=0",
+      "L49264: SWEET RMI4: tap (448,727) ms=80 edge=0 injected",
+      "L51437: SWEET SCREEN END token=fc120112c754616d id=2 encoded=113649 blocks=888 raw_fnv=c6a8c5444ff2cef5 enc_crc=9bddb81a complete=1 wire_crc=6c818e84",
+      "L51442: VERMEER DEBUG: key queued id=3 ms=80",
+      "L51447: SWEET RMI4: key id=3 ms=80 injected",
+      "L89835: SWEET SCREEN END token=fc120112c754616d id=3 encoded=2179322 blocks=17026 raw_fnv=3c62a228a678d743 enc_crc=6b8fc3f7 complete=1 wire_crc=63e181d1"
+    ],
+    "return_4phase_evidence": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "checkpoint_bytes": 13806822,
+      "marker_positions": [7, 325, 397, 399],
+      "final_reset_marker_seen": true,
+      "return_seconds_with_health": 39.672,
+      "markers": [
+        "L89973: SWEET LOOP ACK FASTBOOT token=fc120112c754616d mode=graceful pon=0x06",
+        "L90291: SWEET LOOP DRAIN token=fc120112c754616d mode=graceful pon=0x06 backstop=120",
+        "L90363: SWEET LOOP RESET pon=0x06 after graceful shutdown",
+        "L90365: SWEET LOOP FINAL_DRAIN token=fc120112c754616d max_ms=250"
+      ]
+    },
+    "post_return_fastboot_health": {
+      "path": "build/ui-selftest-v4-v739-20261205/post-return-fastboot/health.json",
+      "last_sample_elapsed_seconds": 31.719,
+      "healthy": true,
+      "post_return_rc": 0
+    }
+  },
+  "ui_selftest_v4": {
+    "artifacts_dir": "build/ui-selftest-v4-v739-20261205",
+    "contact_sheet": {
+      "file": "selftest_contact_sheet.png",
+      "sha256": "d237976a033ea582df9a33f1566c8d2fd9e011cab72ab3928516523c7fcc06c6"
+    },
+    "frames": {
+      "home_before": {
+        "file": "scanout-01-home_before.png",
+        "bytes": 318090,
+        "sha256": "2908098c386fb5891e312e227e2642e0b672354d06a721cd0fb7aaf905110f78",
+        "dimensions": "720x1280",
+        "mode": "RGB",
+        "valid": true,
+        "avg_rgb": [79.6, 145.1, 194.2],
+        "visual_state": "Unlocked iOS 16 SpringBoard Page 1 5x4 Home Screen with full-color WWDC 2022 wallpaper and frosted Dock"
+      },
+      "app_opened": {
+        "file": "scanout-02-app_opened.png",
+        "bytes": 46360,
+        "sha256": "4703820fe20c24895993802f74cb7a5c25a954e851cbb78a3e518c4545d3f486",
+        "dimensions": "720x1280",
+        "mode": "RGB",
+        "valid": true,
+        "avg_rgb": [7.0, 6.8, 6.5],
+        "visual_state": "iOS 16 Clock (MobileTimer) dark-mode main screen opened cleanly by tap (448, 727) with zero first-launch modal"
+      },
+      "home_after": {
+        "file": "scanout-03-home_after.png",
+        "bytes": 317196,
+        "sha256": "2847dd2a7a40b63fca6cbcc4a00de1e24fe36eac499c9247163370f0c93e1381",
+        "dimensions": "720x1280",
+        "mode": "RGB",
+        "valid": true,
+        "avg_rgb": [79.5, 145.0, 194.2],
+        "visual_state": "Unlocked iOS 16 SpringBoard Page 1 5x4 Home Screen after single key 3 80 Home return (99.81% pixel similarity to home_before)"
+      }
+    },
+    "visual_checks": {
+      "channel_threshold": 8,
+      "home_before_vs_app_opened_diff_pct": 99.42,
+      "min_open_diff_pct": 5.0,
+      "home_before_vs_home_after_diff_pct": 0.19,
+      "home_before_vs_home_after_similarity_pct": 99.81,
+      "min_return_similarity_pct": 85.0
+    },
+    "verdict": "PASS",
+    "failures": []
+  }
+}
