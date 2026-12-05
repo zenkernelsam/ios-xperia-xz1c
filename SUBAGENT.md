@@ -109,12 +109,13 @@ python -B --version
 
 ## 5. 当前黄金基线指针（2026-12-05）
 
-- **三端同步基线 HEAD**：`8e1d3265d6daddd6330b53c5dfdb72b70d206d31`
+- **最新实机全绿基线**：Gallium `M5-r3c` 双轮实机闭环 PASS（`reproducibility/gallium-m5-r3c-actual-observation-20261205.json`）
 - **`v739` 冻结复用内核**：`build/wave2-stage2-v739-r2-20261205/kernel.wave2-stage2.macho`（`20,727,480 B`，SHA256 `91d10a6e11eee6c2cc49525bdb77142fa62c58afaddc426f5ec16ab8e409a30b`）
+- **最新共存版 `glram.zblob`（M5-r3c）**：`build/gallium-m5-r3c-20261205/ram/glram.zblob`（`4,323,479 B` = `4.123 MiB`，SHA256 `509d14d0735c5dca90b4466317959ba11eb45eabb58a97e06911c4900b239c50`，`sweetgl.dylib` `9a73c2eb…` / `fnv=f0ef39fcd4a7ec78`，保留 `/dev/sglram/w` 壁纸 `f2052303…`）
 - **Gallium M5 里程碑状态**：
   - `M5-r1`：Opt-in Gallium `pipe_context` 实机 `drv=FD540` 初始化与安全回退 PASS。
   - `M5-r2`：真机 `FD540` Metal AIR Compute 闭环全绿 PASS（`match=64/64 guard=16/16 out=107,108,109,170`）。
-  - `M5-r3b`：Round 1 `ramcpu-r1d` PASS；Round 2 Compute `64/64` PASS & 零回归；Graphics `gfx_rc=-11 (px_match=0/5, center_rgba=0,255,0,0)` 根因已定位于 `air_to_nir.cpp:1526` 要求 `arg.buffer_size > 0u`（`!9` 缺失 `air.buffer_size` 致回落 VS SSBO）。
+  - `M5-r3c`：**真机 `FD540` Graphics `px_match=5/5`（`center_rgba=129,126,127,255`, `vs_us=73441`, `fs_us=3978`）+ Compute `match=64/64` 双管线全绿闭环 PASS**，9 项 GLES + `CA MATRIX` + `v739` 全硬件 + 150s 扫描帧零回归、`dropped=0`。
 - **最新离线预验补丁路径（均 100% PASS，零主仓污染）**：
   - `build/gallium-m6-metal-api-prep-20261205/0001-gallium-m6-metal-api-vertical-slice.patch`（`25,294 B`，SHA256 `d7ea2747…`）
-  - `build/gallium-m6-a540-vs-ubo-prep-20261205/0001-gallium-m6-a540-vs-ro-ssbo-to-ubo.patch`（`18,573 B`，SHA256 `5ee29652b64be4e063d71e21886bbefd6eea0ab5361b9dd46337f47c216f1cbd`）
+  - `build/gallium-m6-a540-vs-ubo-prep-20261205/0001-gallium-m6-a540-vs-ro-ssbo-to-ubo.patch`（`18,573 B`，SHA256 `5ee29652b64be4e063d71e21886bbefd6eea0ab5361b9dd46337f47c216f1cbd`，已在 `M5-r3c` 真机实证通过）

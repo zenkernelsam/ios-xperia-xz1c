@@ -1,0 +1,148 @@
+{
+  "report_id": "gallium-m5-r3c-actual-observation-20261205",
+  "date": "2026-12-05",
+  "device": {
+    "model": "Sony Xperia XZ1 Compact (lilac / SO-02K)",
+    "soc": "MSM8998 / Adreno 540 / PMI8998",
+    "serial": "BH905ND69G",
+    "vid": "0x1209",
+    "pid": "0x0001",
+    "max_cycles": 1,
+    "expected_pon": "0x06"
+  },
+  "commits": {
+    "subagent_manual": "0b5aed845a7c10b522c740a8e1bc34692e9f6e5d",
+    "m5_r3c_ram_admission_gate": "a7b2b36"
+  },
+  "a540_vs_ubo_lowering_patch": {
+    "patch_path": "build/gallium-m6-a540-vs-ubo-prep-20261205/0001-gallium-m6-a540-vs-ro-ssbo-to-ubo.patch",
+    "patch_bytes": 18573,
+    "patch_sha256": "5ee29652b64be4e063d71e21886bbefd6eea0ab5361b9dd46337f47c216f1cbd",
+    "arm64_core_archive_path": "build/gallium-m5-r3c-20261205/out-arm64/libmetal_gallium_m4_core.a",
+    "arm64_core_archive_bytes": 1441000,
+    "arm64_core_archive_sha256": "e56eea59c5f95481ecd2da4a1f13a5287ea7acd77961bf8a8cbaa9fdfc18af04",
+    "arm64_warnings": 0,
+    "noundefs": true,
+    "llvm_undef_count": 0
+  },
+  "kernel_and_coexistent_ram": {
+    "version": 739,
+    "kernel_rebuilt": false,
+    "kernel_path": "build/wave2-stage2-v739-r2-20261205/kernel.wave2-stage2.macho",
+    "kernel_bytes": 20727480,
+    "kernel_sha256": "91d10a6e11eee6c2cc49525bdb77142fa62c58afaddc426f5ec16ab8e409a30b",
+    "sweet_gpu_cpp_sha256": "aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157",
+    "eagl_c_untouched": true,
+    "sweetgl_c_untouched": true,
+    "ram_package_dir": "build/gallium-m5-r3c-20261205/ram",
+    "sweetgl_dylib_bytes": 15789488,
+    "sweetgl_dylib_sha256": "9a73c2eb48933c688823509e90f551fe14035bfc5c25324f57e68812488cc822",
+    "sweetgl_dylib_fnv64": "f0ef39fcd4a7ec78",
+    "glram_zblob_bytes": 4323479,
+    "glram_zblob_mib": 4.123,
+    "glram_zblob_headroom_bytes": 4065129,
+    "glram_zblob_sha256": "509d14d0735c5dca90b4466317959ba11eb45eabb58a97e06911c4900b239c50",
+    "glram_raw_sha256": "216c68e6eb518f5c87600aaef5ce1d9168f078f2185d06a5a74d62b67ae978a1",
+    "ram_manifest_sha256": "10524906ac225f0d5912d713df1a11e059c5803fd0f23659f0156290ecc6d17e",
+    "wallpaper_shim_dylib_bytes": 87216,
+    "wallpaper_shim_dylib_sha256": "f2052303ee01458647c5ad6b3238930d70d992a676930ffeec4c15ca8d2fb7d7",
+    "wallpaper_shim_alias_w_preserved": true,
+    "codesign_verify_passed": true
+  },
+  "offline_gates": {
+    "validate_current_py": "PASS (317 python scripts syntax-checked, canonical_sources_match_current_lock=true)",
+    "tools_device_unittests_py312": "PASS (296 run, 0 failures, 0 errors, 2 skipped)",
+    "preflight_fastboot_health": "PASS (31.547s continuous, 19 samples, download=0/boot=0/reset=0)",
+    "run_trial_ramcpu_r1_offline_audit": "PASS (101 actual Mac sources/kernel verified)",
+    "run_trial_gpu_gallium_r2_offline_audit": "PASS (101 actual Mac sources/kernel verified)"
+  },
+  "round1_ramcpu_admission": {
+    "bundle_dir": "build/gallium-m5-r3c-20261205/ramcpu-r1",
+    "token": "dfa22c8560ba6cbc",
+    "image_sha256": "4594e260cf95ff64f1dee1b5512812cef195849415ec018b049745000c231401",
+    "cmdline_bytes": 602,
+    "actual_stage_verified": true,
+    "raw_bytes": 344473,
+    "raw_sha256": "e3c6b5e218dce1efd48989dea9b4848b157b626b5395429a564c25851db5d174",
+    "dropped": 0,
+    "glram_lines": [
+      "L228: SWEET GLRAM: inflate begin packed=4323479 raw=33554432 virtual=1",
+      "L256: SWEET GLRAM: inflate result=0 packed=4323479 raw=33554432",
+      "L259: SWEET GLRAM: mount begin dev=/dev/md1 bytes=33554432 ro=1",
+      "L261: SWEET GLRAM: mount result=0",
+      "L272: SWEET GLRAM: library read=0 bytes=15789488 fnv=f0ef39fcd4a7ec78 ro=1"
+    ],
+    "console_status_line": "L5515: VERMEER DEBUG: K70DBG004 events=4327 tx=340557 rx=36 log=340557 dropped=0",
+    "gallium_lines_in_default_mode": 0,
+    "return_4phase": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "marker_positions": [3, 19, 74, 76],
+      "final_reset_marker_seen": true,
+      "markers": [
+        "L5519: SWEET LOOP ACK FASTBOOT token=dfa22c8560ba6cbc mode=graceful pon=0x06",
+        "L5535: SWEET LOOP DRAIN token=dfa22c8560ba6cbc mode=graceful pon=0x06 backstop=120",
+        "L5590: SWEET LOOP RESET pon=0x06 after graceful shutdown",
+        "L5592: SWEET LOOP FINAL_DRAIN token=dfa22c8560ba6cbc max_ms=250"
+      ]
+    },
+    "post_return_fastboot_healthy": true,
+    "residual_worker_processes": 0,
+    "verdict": "PASS"
+  },
+  "round2_fd540_compute_and_gfx_closed_loop": {
+    "bundle_dir": "build/gallium-m5-r3c-20261205/gpu-gallium-r2",
+    "token": "5e73132208fc7d1e",
+    "image_sha256": "27fac614718a005140672432827310d6fafc81c2aa1e9988d442c9989427123c",
+    "cmdline_bytes": 605,
+    "metal_backend_mode": "gallium",
+    "raw_bytes": 8190080,
+    "raw_sha256": "a139e2825f00ecd97f685fef18c3a5b2a6013baf491612231cda32cbd13a7f13",
+    "dropped": 0,
+    "gallium_compute_line": "L2679: |backboardd| SWEET GALLIUM M5 COMPUTE pol=1(gallium) ready=0 drv=FD540 comp=0 alloc=0 disp=0 match=64/64 guard=16/16 out=107,108,109,170 seq=379 cus=25197 dus=1012 probe=1 fb=1",
+    "gallium_gfx_line": "L2697: |backboardd| SWEET GALLIUM M5-R3 GFX gfx_rc=0 vs_us=73441 fs_us=3978 px_match=5/5 center_rgba=129,126,127,255 drv=FD540",
+    "gles_and_ca_matrix": {
+      "gles_selftest_pass": true,
+      "ca_matrix_line": "L2664: |backboardd| SWEET CA MATRIX END result=0 phases=6 checked_bytes=1536 guard_bytes=192 context_disposed=1 production_GLI=1 matrix_slots=2"
+    },
+    "v739_hardware_zero_regression": {
+      "rgb": "L120: SWEET RGB S2 BOOT ok=1 chg=1 rest=1 orig=20/00 test=a0/10 fault=0 psn=0",
+      "haptics": "L121: SWEET HAP S2 BOOT ok=1 lra=1 cfg1=00 il=00 vm=14 ms=30 off=1 fault=0 psn=0",
+      "hall": "L122: SWEET HALL W2 gpio=124 pa=03d7c000 ok=1 cfg=00000001 io=00000001 fn=0 pull=1 drv=0 oe=0 in=1 lid=0",
+      "shutter": "L269: SWEET KEYS: cam initial snap=0x1 focus=0x1 mode=0/0 enable=0x80/0x80 ok=1/1",
+      "wled_set_properties": "L2694: SWEET BACKLIGHT: setProperties brightness=1024 mapped_duty=1024 level=1024 has_level=1 fade=0 rc=0x0 duty0=1024 duty1=1024 fault=0 poison=0",
+      "wled_150s_sample": "L50993: SWEET WLED SAMPLE token=5e73132208fc7d1e id=1 state=6 fault=0 enabled=1 sinks=3 modulators=3 duty0=1024 duty1=1024 read_only=1 wire_crc=55a8ba44",
+      "battery": "L3044: SWEET BATTERY: PMI8998 FG3 / measured MSOC, 99% 4199mV -41mA current-valid=1 temperature=4085 temp-valid=1 external=1 charging=1 full=0 usb=0x10 st1=0x03 st2=0x80 rev=2 ibat_raw=0x0055",
+      "touch": "L4548: SWEET RMI4: F12 raw 00 00 00 00 00 00 00 00 n=0"
+    },
+    "scanout_150s": {
+      "verified": true,
+      "elapsed_seconds": 88.0,
+      "raw_sha256": "66a5c7ae111e9adcc3e4d9741cdaeae9528afecaacd855e9ea601ba2545bf0e7",
+      "png_sha256": "cf660dd983dcb2c22a9eca995b3ba213b519f9ebdf6e0848d54007614a224fe9"
+    },
+    "console_status_line": "L51006: VERMEER DEBUG: K70DBG004 events=12582 tx=8186323 rx=42 log=8186323 dropped=0",
+    "return_4phase": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "marker_positions": [5, 10, 63, 65],
+      "final_reset_marker_seen": true,
+      "markers": [
+        "L51017: SWEET LOOP ACK FASTBOOT token=5e73132208fc7d1e mode=graceful pon=0x06",
+        "L51022: SWEET LOOP DRAIN token=5e73132208fc7d1e mode=graceful pon=0x06 backstop=120",
+        "L51075: SWEET LOOP RESET pon=0x06 after graceful shutdown",
+        "L51077: SWEET LOOP FINAL_DRAIN token=5e73132208fc7d1e max_ms=250"
+      ]
+    },
+    "independent_postflight_fastboot_health": {
+      "result": "PASS",
+      "continuous_health_seconds": 31.375,
+      "samples": 20,
+      "download_commands": 0,
+      "boot_commands": 0,
+      "reset_commands": 0
+    },
+    "residual_worker_processes": 0,
+    "verdict": "PASS_FD540_GFX_5_OF_5_AND_COMPUTE_64_OF_64_ZERO_REGRESSION"
+  }
+}
