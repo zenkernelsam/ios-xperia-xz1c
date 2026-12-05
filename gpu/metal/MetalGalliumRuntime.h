@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
-/* Gallium M6-r2: Cross-platform (iOS ObjC++ & Host C11/C++20) Metal API -> Gallium
+/* Gallium M6-r3: Cross-platform (iOS ObjC++ & Host C11/C++20) Metal API -> Gallium
  * vertical-slice runtime router with zero-GLES fast path, fixed-function states
- * (blending, write mask, culling, winding, viewport/scissor, Depth32Float), and
- * honest Contract-7 fallback (MSAA, stencil, unsupported blend/AIR). */
+ * (blending, write mask, culling, winding, viewport/scissor, Depth32Float),
+ * fragment texture/sampler binding, indexed draws (UInt16/UInt32), inline bytes
+ * (setVertexBytes/setFragmentBytes <= 4096 B), and honest Contract-7 fallback. */
 #pragma once
 
 #include <stdbool.h>
@@ -98,6 +99,20 @@ typedef struct SweetMetalRuntimeOps {
                                      const SweetShaderSamplerBinding *samplers,
                                      uint32_t sampler_count,
                                      uint32_t *sequence);
+    int (*gallium_draw_render_ex)(SweetMetalGalliumRenderPipeline *pipeline,
+                                  const SweetRenderPass *pass,
+                                  const SweetRenderDepthPass *depth,
+                                  const SweetRenderDraw *draw,
+                                  const SweetRenderIndexedDraw *indexed,
+                                  const SweetShaderBufferBinding *buffers,
+                                  uint32_t buffer_count,
+                                  const SweetMetalInlineBytes *inline_bytes,
+                                  uint32_t inline_bytes_count,
+                                  const SweetShaderTextureBinding *textures,
+                                  uint32_t texture_count,
+                                  const SweetShaderSamplerBinding *samplers,
+                                  uint32_t sampler_count,
+                                  uint32_t *sequence);
 } SweetMetalRuntimeOps;
 
 static inline SweetMetalRuntimeOps sweet_metal_rt_default_ops(void)
@@ -107,6 +122,7 @@ static inline SweetMetalRuntimeOps sweet_metal_rt_default_ops(void)
     ops.gallium_dispatch_compute = sweetgl_metal_gallium_dispatch_compute;
     ops.gallium_draw_render = sweetgl_metal_gallium_draw_render;
     ops.gallium_draw_render_depth = sweetgl_metal_gallium_draw_render_depth;
+    ops.gallium_draw_render_ex = sweetgl_metal_gallium_draw_render_ex;
     return ops;
 }
 
@@ -203,6 +219,64 @@ static inline bool sweet_metal_rt_render_draw_eligible(const SweetRenderPass *pa
                                                        const SweetRenderDraw *draw)
 {
     return sweet_metal_rt_render_draw_depth_eligible(pass, NULL, draw);
+}
+
+/* Checks whether a Metal sampled 2D texture pixel format is supported on M6-r3 Gallium direct path.
+ * Compressed (ASTC/ETC/PVRTC), Cube/3D, and unknown formats honestly fall back to GLES. */
+static inline bool sweet_metal_rt_texture_format_supported(uint32_t mtl_format)
+{
+    switch (mtl_format) {
+    case 70u:  /* MTLPixelFormatRGBA8Unorm */
+    case 71u:  /* MTLPixelFormatRGBA8Unorm_sRGB */
+    case 80u:  /* MTLPixelFormatBGRA8Unorm */
+    case 81u:  /* MTLPixelFormatBGRA8Unorm_sRGB */
+    case 115u: /* MTLPixelFormatRGBA16Float */
+    case 125u: /* MTLPixelFormatRGBA32Float */
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Checks whether an M6-r3 extended draw (indexed + inline bytes + fragment textures/samplers)
+ * is eligible for the zero-GLES Gallium direct path. */
+static inline bool sweet_metal_rt_render_draw_ex_eligible(const SweetRenderPass *pass,
+                                                          const SweetRenderDepthPass *depth,
+                                                          const SweetRenderDraw *draw,
+                                                          const SweetRenderIndexedDraw *indexed,
+                                                          const SweetMetalInlineBytes *inline_bytes,
+                                                          uint32_t inline_bytes_count,
+                                                          const SweetShaderTextureBinding *textures,
+                                                          uint32_t texture_count,
+                                                          const SweetShaderSamplerBinding *samplers,
+                                                          uint32_t sampler_count)
+{
+    if (!sweet_metal_rt_render_draw_depth_eligible(pass, depth, draw)) return false;
+    if (draw->primitive > 4u) return false;
+    if (indexed && indexed->index_buffer_handle != 0u) {
+        if (indexed->index_type > 1u || indexed->index_count == 0u) return false;
+        if (draw->instances > 1u || indexed->base_instance != 0u) return false;
+        uint64_t idx_size = (indexed->index_type == 0u) ? 2u : 4u;
+        if ((indexed->index_buffer_offset % idx_size) != 0u ||
+            indexed->index_buffer_offset > UINT32_MAX) return false;
+    }
+    if (inline_bytes_count > 16u || (inline_bytes_count > 0u && !inline_bytes)) return false;
+    for (uint32_t i = 0u; i < inline_bytes_count; ++i) {
+        if (!inline_bytes[i].data || inline_bytes[i].length == 0u ||
+            inline_bytes[i].length > SWEET_MG_INLINE_BYTES_MAX) return false;
+    }
+    for (uint32_t i = 0u; i < texture_count; ++i) {
+        if (!textures || !sweet_metal_rt_texture_format_supported(textures[i].format) ||
+            textures[i].width == 0u || textures[i].height == 0u ||
+            textures[i].stage == 1u) return false;
+    }
+    for (uint32_t i = 0u; i < sampler_count; ++i) {
+        if (!samplers || samplers[i].stage == 1u ||
+            samplers[i].min_filter > 1u || samplers[i].mag_filter > 1u ||
+            samplers[i].mip_filter > 2u ||
+            samplers[i].address_s > 3u || samplers[i].address_t > 3u) return false;
+    }
+    return true;
 }
 
 /* Converts MetalRender.inc buffer index encoding (VS: 0..7, FS: 8..15) into
@@ -324,6 +398,47 @@ static inline int sweet_metal_rt_render_draw_depth(
                       gallium_pipe, pass, draw,
                       (buffer_count > 0u && buffers) ? norm : NULL, buffer_count,
                       textures, texture_count, samplers, sampler_count, sequence);
+            if (rc == SWEET_MG_OK) {
+                if (counters) SWEET_RT_ATOMIC_INC(counters->render_gallium_hits);
+                return 0;
+            }
+            if (counters) SWEET_RT_ATOMIC_INC(counters->render_fallbacks);
+        } else {
+            if (counters) SWEET_RT_ATOMIC_INC(counters->render_dynamic_fallbacks);
+        }
+    }
+    if (!gles_fn) return SWEET_MG_ERR_GALLIUM;
+    if (counters) SWEET_RT_ATOMIC_INC(counters->render_gles_hits);
+    return gles_fn(gles_ud, pass, draw, buffers, buffer_count, textures, texture_count,
+                   samplers, sampler_count, sequence);
+}
+
+static inline int sweet_metal_rt_render_draw_ex(
+    const SweetMetalRuntimeOps *ops, SweetMetalRuntimeCounters *counters,
+    SweetMetalGalliumRenderPipeline *gallium_pipe,
+    SweetMetalRtGlesRenderFn gles_fn, void *gles_ud,
+    const SweetRenderPass *pass, const SweetRenderDepthPass *depth,
+    const SweetRenderDraw *draw, const SweetRenderIndexedDraw *indexed,
+    const SweetShaderBufferBinding *buffers, uint32_t buffer_count,
+    const SweetMetalInlineBytes *inline_bytes, uint32_t inline_bytes_count,
+    const SweetShaderTextureBinding *textures, uint32_t texture_count,
+    const SweetShaderSamplerBinding *samplers, uint32_t sampler_count,
+    uint32_t *sequence)
+{
+    if (gallium_pipe && ops && ops->gallium_draw_render_ex) {
+        if (sweet_metal_rt_render_draw_ex_eligible(
+                pass, depth, draw, indexed, inline_bytes, inline_bytes_count,
+                textures, texture_count, samplers, sampler_count) &&
+            buffer_count <= 16u) {
+            SweetShaderBufferBinding norm[16];
+            if (buffer_count > 0u && buffers) {
+                sweet_metal_rt_normalize_gallium_buffers(buffers, buffer_count, norm);
+            }
+            int rc = ops->gallium_draw_render_ex(
+                gallium_pipe, pass, depth, draw, indexed,
+                (buffer_count > 0u && buffers) ? norm : NULL, buffer_count,
+                inline_bytes, inline_bytes_count,
+                textures, texture_count, samplers, sampler_count, sequence);
             if (rc == SWEET_MG_OK) {
                 if (counters) SWEET_RT_ATOMIC_INC(counters->render_gallium_hits);
                 return 0;
