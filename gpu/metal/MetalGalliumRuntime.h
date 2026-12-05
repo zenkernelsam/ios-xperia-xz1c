@@ -1,0 +1,342 @@
+/* SPDX-License-Identifier: BSD-2-Clause */
+/* Gallium M6: Cross-platform (iOS ObjC++ & Host C11/C++20) Metal API -> Gallium
+ * vertical-slice runtime router with zero-GLES fast path and Contract-7 fallback.
+ *
+ * Guarantees:
+ *   1) Default mode (SWEET_METAL_BACKEND unset or != "gallium"): 0 Gallium calls,
+ *      100% identical behavior to legacy ESSL -> GLES3 path.
+ *   2) Opt-in SWEET_METAL_BACKEND=gallium:
+ *      - Compute (dispatchThreadgroups & dispatchThreads) and Render (drawPrimitives)
+ *        execute directly on MetalGalliumBridge (pipe->launch_grid / pipe->draw_vbo)
+ *        with 0 GLES calls when pipeline + draw state are compatible.
+ *      - Contract-7 unsupported shaders or non-trivial render state (MSAA, depth/stencil,
+ *        blending, partial write mask, culling, non-zero viewport origin) seamlessly
+ *        fall back to GLES with atomic telemetry counters.
+ *   3) Normalizes MetalRender.inc fragment buffer encoding (K + 8) into
+ *      MetalGalliumBridge ABI (K | SWEET_MG_STAGE_FRAGMENT_BIT). */
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "MetalBackendRouting.h"
+
+#ifdef __cplusplus
+#include <atomic>
+typedef std::atomic<uint64_t> SweetRtAtomicU64;
+#define SWEET_RT_ATOMIC_INC(v) ((v).fetch_add(1u, std::memory_order_relaxed))
+#define SWEET_RT_ATOMIC_LOAD(v) ((v).load(std::memory_order_relaxed))
+#define SWEET_RT_ATOMIC_STORE(v, x) ((v).store((x), std::memory_order_relaxed))
+#else
+#include <stdatomic.h>
+typedef _Atomic uint64_t SweetRtAtomicU64;
+#define SWEET_RT_ATOMIC_INC(v) (atomic_fetch_add_explicit(&(v), 1u, memory_order_relaxed))
+#define SWEET_RT_ATOMIC_LOAD(v) (atomic_load_explicit(&(v), memory_order_relaxed))
+#define SWEET_RT_ATOMIC_STORE(v, x) (atomic_store_explicit(&(v), (x), memory_order_relaxed))
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct SweetMetalRuntimeStats {
+    uint64_t compute_gallium_hits;
+    uint64_t compute_gles_hits;
+    uint64_t compute_fallbacks;
+    uint64_t render_gallium_hits;
+    uint64_t render_gles_hits;
+    uint64_t render_fallbacks;
+    uint64_t render_dynamic_fallbacks;
+} SweetMetalRuntimeStats;
+
+typedef struct SweetMetalRuntimeCounters {
+    SweetRtAtomicU64 compute_gallium_hits;
+    SweetRtAtomicU64 compute_gles_hits;
+    SweetRtAtomicU64 compute_fallbacks;
+    SweetRtAtomicU64 render_gallium_hits;
+    SweetRtAtomicU64 render_gles_hits;
+    SweetRtAtomicU64 render_fallbacks;
+    SweetRtAtomicU64 render_dynamic_fallbacks;
+} SweetMetalRuntimeCounters;
+
+typedef int (*SweetMetalRtGlesComputeFn)(void *user_data,
+                                         const SweetShaderBufferBinding *bindings,
+                                         uint32_t count,
+                                         const uint32_t groups[3],
+                                         const uint32_t local[3],
+                                         const uint32_t grid[3],
+                                         uint32_t *sequence);
+
+typedef int (*SweetMetalRtGlesRenderFn)(void *user_data,
+                                        const SweetRenderPass *pass,
+                                        const SweetRenderDraw *draw,
+                                        const SweetShaderBufferBinding *buffers,
+                                        uint32_t buffer_count,
+                                        const SweetShaderTextureBinding *textures,
+                                        uint32_t texture_count,
+                                        const SweetShaderSamplerBinding *samplers,
+                                        uint32_t sampler_count,
+                                        uint32_t *sequence);
+
+typedef struct SweetMetalRuntimeOps {
+    SweetMetalRoutingOps routing;
+    int (*gallium_dispatch_compute)(SweetMetalGalliumComputePipeline *pipeline,
+                                    const SweetShaderBufferBinding *bindings,
+                                    uint32_t count,
+                                    const uint32_t groups[3],
+                                    uint32_t *sequence);
+    int (*gallium_draw_render)(SweetMetalGalliumRenderPipeline *pipeline,
+                               const SweetRenderPass *pass,
+                               const SweetRenderDraw *draw,
+                               const SweetShaderBufferBinding *buffers,
+                               uint32_t buffer_count,
+                               const SweetShaderTextureBinding *textures,
+                               uint32_t texture_count,
+                               const SweetShaderSamplerBinding *samplers,
+                               uint32_t sampler_count,
+                               uint32_t *sequence);
+} SweetMetalRuntimeOps;
+
+static inline SweetMetalRuntimeOps sweet_metal_rt_default_ops(void)
+{
+    SweetMetalRuntimeOps ops;
+    ops.routing = sweet_metal_default_routing_ops();
+    ops.gallium_dispatch_compute = sweetgl_metal_gallium_dispatch_compute;
+    ops.gallium_draw_render = sweetgl_metal_gallium_draw_render;
+    return ops;
+}
+
+static inline void sweet_metal_rt_counters_reset(SweetMetalRuntimeCounters *c)
+{
+    if (!c) return;
+    SWEET_RT_ATOMIC_STORE(c->compute_gallium_hits, 0u);
+    SWEET_RT_ATOMIC_STORE(c->compute_gles_hits, 0u);
+    SWEET_RT_ATOMIC_STORE(c->compute_fallbacks, 0u);
+    SWEET_RT_ATOMIC_STORE(c->render_gallium_hits, 0u);
+    SWEET_RT_ATOMIC_STORE(c->render_gles_hits, 0u);
+    SWEET_RT_ATOMIC_STORE(c->render_fallbacks, 0u);
+    SWEET_RT_ATOMIC_STORE(c->render_dynamic_fallbacks, 0u);
+}
+
+static inline SweetMetalRuntimeStats sweet_metal_rt_counters_snapshot(const SweetMetalRuntimeCounters *c)
+{
+    SweetMetalRuntimeStats s;
+    memset(&s, 0, sizeof(s));
+    if (!c) return s;
+    s.compute_gallium_hits = SWEET_RT_ATOMIC_LOAD(c->compute_gallium_hits);
+    s.compute_gles_hits = SWEET_RT_ATOMIC_LOAD(c->compute_gles_hits);
+    s.compute_fallbacks = SWEET_RT_ATOMIC_LOAD(c->compute_fallbacks);
+    s.render_gallium_hits = SWEET_RT_ATOMIC_LOAD(c->render_gallium_hits);
+    s.render_gles_hits = SWEET_RT_ATOMIC_LOAD(c->render_gles_hits);
+    s.render_fallbacks = SWEET_RT_ATOMIC_LOAD(c->render_fallbacks);
+    s.render_dynamic_fallbacks = SWEET_RT_ATOMIC_LOAD(c->render_dynamic_fallbacks);
+    return s;
+}
+
+/* Computes ceil(threads / local) for MTLComputeCommandEncoder::dispatchThreads:.
+ * Returns false on zero dimensions or uint32 overflow. */
+static inline bool sweet_metal_rt_threads_to_groups(const uint32_t threads[3],
+                                                    const uint32_t local[3],
+                                                    uint32_t out_groups[3])
+{
+    if (!threads || !local || !out_groups) return false;
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        if (threads[i] == 0u || local[i] == 0u) return false;
+        uint64_t g = ((uint64_t)threads[i] + (uint64_t)local[i] - 1u) / (uint64_t)local[i];
+        if (g == 0u || g > UINT32_MAX) return false;
+        out_groups[i] = (uint32_t)g;
+    }
+    return true;
+}
+
+/* Checks whether a Metal render pipeline config is eligible for M6 Gallium direct path.
+ * Blending, partial color write masks, MSAA, depth, and stencil cleanly fall back to GLES. */
+static inline bool sweet_metal_rt_render_pipeline_eligible(const SweetRenderPipelineConfig *config,
+                                                           uint32_t raster_samples,
+                                                           uint32_t depth_pixel_format,
+                                                           uint32_t stencil_pixel_format)
+{
+    if (!config || raster_samples != 1u || depth_pixel_format != 0u || stencil_pixel_format != 0u)
+        return false;
+    uint32_t mask = sweet_render_color_mask(config);
+    if (mask == 0u) return false;
+    for (unsigned i = 0u; i < SWEET_METAL_COLOR_TARGETS; ++i) {
+        if ((mask & (1u << i)) == 0u) continue;
+        SweetRenderColorConfig cc = sweet_render_color(config, i);
+        if (cc.blend_enabled != 0u) return false;
+        if (cc.write_mask != 0u && cc.write_mask != 0xFu) return false;
+    }
+    return true;
+}
+
+/* Checks whether dynamic encoder draw state is compatible with M6 Gallium direct path. */
+static inline bool sweet_metal_rt_render_draw_eligible(const SweetRenderPass *pass,
+                                                       const SweetRenderDraw *draw)
+{
+    if (!pass || !draw) return false;
+    if (draw->cull != 0u) return false;
+    if (draw->x != 0.0 || draw->y != 0.0) return false;
+    if (draw->scissor_x != 0u || draw->scissor_y != 0u) return false;
+    if (draw->scissor_width != 0u && draw->scissor_width != pass->target.width) return false;
+    if (draw->scissor_height != 0u && draw->scissor_height != pass->target.height) return false;
+    return true;
+}
+
+/* Converts MetalRender.inc buffer index encoding (VS: 0..7, FS: 8..15) into
+ * MetalGalliumBridge encoding (VS: 0..7, FS: index | SWEET_MG_STAGE_FRAGMENT_BIT). */
+static inline void sweet_metal_rt_normalize_gallium_buffers(const SweetShaderBufferBinding *in_bufs,
+                                                            uint32_t count,
+                                                            SweetShaderBufferBinding *out_bufs)
+{
+    if (!in_bufs || !out_bufs) return;
+    for (uint32_t i = 0u; i < count; ++i) {
+        out_bufs[i] = in_bufs[i];
+        if ((out_bufs[i].index & SWEET_MG_STAGE_FRAGMENT_BIT) == 0u &&
+            out_bufs[i].index >= 8u && out_bufs[i].index < 16u) {
+            out_bufs[i].index = (out_bufs[i].index - 8u) | SWEET_MG_STAGE_FRAGMENT_BIT;
+        }
+    }
+}
+
+static inline SweetMetalRoutingDecision sweet_metal_rt_compute_prepare(
+    const SweetMetalRuntimeOps *ops, SweetMetalRuntimeCounters *counters, const char *env_override,
+    const uint8_t *air_bytes, size_t air_size, const char *entry_name,
+    const uint32_t local_size[3], const SweetMetalFuncConst *fcs, uint32_t fc_count,
+    SweetMetalGalliumComputePipeline **out_pipeline, char *error, size_t error_bytes)
+{
+    SweetMetalRoutingDecision dec = sweet_metal_route_compute(
+        ops ? &ops->routing : NULL, env_override,
+        air_bytes, air_size, entry_name, local_size, fcs, fc_count,
+        out_pipeline, error, error_bytes);
+    if (dec == SWEET_METAL_ROUTE_FALLBACK_GLES && counters) {
+        SWEET_RT_ATOMIC_INC(counters->compute_fallbacks);
+    }
+    return dec;
+}
+
+static inline int sweet_metal_rt_compute_dispatch_groups(
+    const SweetMetalRuntimeOps *ops, SweetMetalRuntimeCounters *counters,
+    SweetMetalGalliumComputePipeline *gallium_pipe,
+    SweetMetalRtGlesComputeFn gles_fn, void *gles_ud,
+    const SweetShaderBufferBinding *bindings, uint32_t count,
+    const uint32_t groups[3], const uint32_t local[3], uint32_t *sequence)
+{
+    if (gallium_pipe && ops && ops->gallium_dispatch_compute) {
+        int rc = ops->gallium_dispatch_compute(gallium_pipe, bindings, count, groups, sequence);
+        if (rc == SWEET_MG_OK) {
+            if (counters) SWEET_RT_ATOMIC_INC(counters->compute_gallium_hits);
+            return 0;
+        }
+        if (counters) SWEET_RT_ATOMIC_INC(counters->compute_fallbacks);
+    }
+    if (!gles_fn) return SWEET_MG_ERR_GALLIUM;
+    uint32_t grid[3] = {
+        groups[0] * local[0],
+        groups[1] * local[1],
+        groups[2] * local[2],
+    };
+    if (counters) SWEET_RT_ATOMIC_INC(counters->compute_gles_hits);
+    return gles_fn(gles_ud, bindings, count, groups, local, grid, sequence);
+}
+
+static inline int sweet_metal_rt_compute_dispatch_threads(
+    const SweetMetalRuntimeOps *ops, SweetMetalRuntimeCounters *counters,
+    SweetMetalGalliumComputePipeline *gallium_pipe,
+    SweetMetalRtGlesComputeFn gles_fn, void *gles_ud,
+    const SweetShaderBufferBinding *bindings, uint32_t count,
+    const uint32_t threads[3], const uint32_t local[3], uint32_t *sequence)
+{
+    uint32_t groups[3] = { 0u, 0u, 0u };
+    if (!sweet_metal_rt_threads_to_groups(threads, local, groups))
+        return SWEET_MG_ERR_INVALID_ARG;
+    return sweet_metal_rt_compute_dispatch_groups(
+        ops, counters, gallium_pipe, gles_fn, gles_ud, bindings, count, groups, local, sequence);
+}
+
+static inline SweetMetalRoutingDecision sweet_metal_rt_render_prepare(
+    const SweetMetalRuntimeOps *ops, SweetMetalRuntimeCounters *counters, const char *env_override,
+    uint32_t raster_samples, uint32_t depth_pixel_format, uint32_t stencil_pixel_format,
+    const uint8_t *vs_bytes, size_t vs_size, const char *vs_name,
+    const SweetMetalFuncConst *vs_fcs, uint32_t vs_fc_count,
+    const uint8_t *fs_bytes, size_t fs_size, const char *fs_name,
+    const SweetMetalFuncConst *fs_fcs, uint32_t fs_fc_count,
+    const SweetRenderPipelineConfig *config,
+    SweetMetalGalliumRenderPipeline **out_pipeline, char *error, size_t error_bytes)
+{
+    bool eligible = sweet_metal_rt_render_pipeline_eligible(
+        config, raster_samples, depth_pixel_format, stencil_pixel_format);
+    SweetMetalRoutingDecision dec = sweet_metal_route_render(
+        ops ? &ops->routing : NULL, env_override, eligible,
+        vs_bytes, vs_size, vs_name, vs_fcs, vs_fc_count,
+        fs_bytes, fs_size, fs_name, fs_fcs, fs_fc_count,
+        config, out_pipeline, error, error_bytes);
+    if (dec == SWEET_METAL_ROUTE_FALLBACK_GLES && counters) {
+        SWEET_RT_ATOMIC_INC(counters->render_fallbacks);
+    }
+    return dec;
+}
+
+static inline int sweet_metal_rt_render_draw(
+    const SweetMetalRuntimeOps *ops, SweetMetalRuntimeCounters *counters,
+    SweetMetalGalliumRenderPipeline *gallium_pipe,
+    SweetMetalRtGlesRenderFn gles_fn, void *gles_ud,
+    const SweetRenderPass *pass, const SweetRenderDraw *draw,
+    const SweetShaderBufferBinding *buffers, uint32_t buffer_count,
+    const SweetShaderTextureBinding *textures, uint32_t texture_count,
+    const SweetShaderSamplerBinding *samplers, uint32_t sampler_count,
+    uint32_t *sequence)
+{
+    if (gallium_pipe && ops && ops->gallium_draw_render) {
+        if (sweet_metal_rt_render_draw_eligible(pass, draw) && buffer_count <= 16u) {
+            SweetShaderBufferBinding norm[16];
+            if (buffer_count > 0u && buffers) {
+                sweet_metal_rt_normalize_gallium_buffers(buffers, buffer_count, norm);
+            }
+            int rc = ops->gallium_draw_render(
+                gallium_pipe, pass, draw,
+                (buffer_count > 0u && buffers) ? norm : NULL, buffer_count,
+                textures, texture_count, samplers, sampler_count, sequence);
+            if (rc == SWEET_MG_OK) {
+                if (counters) SWEET_RT_ATOMIC_INC(counters->render_gallium_hits);
+                return 0;
+            }
+            if (counters) SWEET_RT_ATOMIC_INC(counters->render_fallbacks);
+        } else {
+            if (counters) SWEET_RT_ATOMIC_INC(counters->render_dynamic_fallbacks);
+        }
+    }
+    if (!gles_fn) return SWEET_MG_ERR_GALLIUM;
+    if (counters) SWEET_RT_ATOMIC_INC(counters->render_gles_hits);
+    return gles_fn(gles_ud, pass, draw, buffers, buffer_count, textures, texture_count,
+                   samplers, sampler_count, sequence);
+}
+
+static inline size_t sweet_metal_rt_format_stats_line(const char *mode,
+                                                      const SweetMetalRuntimeStats *s,
+                                                      char *buf,
+                                                      size_t buf_bytes)
+{
+    if (!s || !buf || buf_bytes == 0u) return 0u;
+    int n = snprintf(buf, buf_bytes,
+                     "SWEET METAL M6 RT mode=%s cg=%llu ce=%llu cfb=%llu rg=%llu re=%llu rfb=%llu rdfb=%llu",
+                     mode ? mode : "?",
+                     (unsigned long long)s->compute_gallium_hits,
+                     (unsigned long long)s->compute_gles_hits,
+                     (unsigned long long)s->compute_fallbacks,
+                     (unsigned long long)s->render_gallium_hits,
+                     (unsigned long long)s->render_gles_hits,
+                     (unsigned long long)s->render_fallbacks,
+                     (unsigned long long)s->render_dynamic_fallbacks);
+    if (n < 0) {
+        buf[0] = '\0';
+        return 0u;
+    }
+    return ((size_t)n >= buf_bytes) ? (buf_bytes - 1u) : (size_t)n;
+}
+
+#ifdef __cplusplus
+}
+#endif

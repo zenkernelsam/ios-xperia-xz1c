@@ -4,6 +4,8 @@
 #include "air/ESSLTarget.h"
 #include "../sweetgl/MetalShaderAPI.h"
 #include "MetalBackendRouting.h"
+#include "MetalGalliumRuntime.h"
+static SweetMetalRuntimeCounters g_sweet_metal_rt_counters;
 #include "air/reference/LibraryArchive.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <vector>
@@ -189,6 +191,17 @@ static NSError *metal_compile_error(const std::string &error)
             [NSException raise:NSInvalidArgumentException format:@"Compute command buffer not writable"];
     }
 }
+- (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)local
+{
+    if(_ended || threads.width>UINT32_MAX || threads.height>UINT32_MAX || threads.depth>UINT32_MAX ||
+        local.width>UINT32_MAX || local.height>UINT32_MAX || local.depth>UINT32_MAX)
+        [NSException raise:NSInvalidArgumentException format:@"Invalid Metal compute thread dimensions"];
+    uint32_t th[3]={(uint32_t)threads.width,(uint32_t)threads.height,(uint32_t)threads.depth};
+    uint32_t lo[3]={(uint32_t)local.width,(uint32_t)local.height,(uint32_t)local.depth},gr[3]={0,0,0};
+    if(!sweet_metal_rt_threads_to_groups(th,lo,gr))
+        [NSException raise:NSInvalidArgumentException format:@"Invalid Metal dispatchThreads grid"];
+    [self dispatchThreadgroups:MTLSizeMake(gr[0],gr[1],gr[2]) threadsPerThreadgroup:local];
+}
 @end
 
 static id<MTLComputeCommandEncoder> create_compute_encoder(SweetMTLCommandBuffer *commands)
@@ -206,10 +219,14 @@ static NSError *execute_metal_compute(NSDictionary *operation,id<MTLDevice> devi
         views[count++]={buffer->_backing.handle,key.unsignedIntValue,offset,buffer.length-offset};}
     if(sweetgl_metal_select_backend_policy(nullptr)==SWEET_MG_BACKEND_GALLIUM){
         bool fallback=false;auto *gp=[pipeline galliumProgramForLocal:MTLSizeMake(l[0],l[1],l[2]) fallback:&fallback];
-        if(gp && !fallback){int gres=sweetgl_metal_gallium_dispatch_compute(gp,views,count,g,sequence);
-            return gres?metal_queue_error([NSString stringWithFormat:@"Gallium compute dispatch failed result=%d",gres]):nil;}
+        if(gp && !fallback){
+            auto rtops=sweet_metal_rt_default_ops();
+            int gres=sweet_metal_rt_compute_dispatch_groups(&rtops,&g_sweet_metal_rt_counters,gp,nullptr,nullptr,views,count,g,l,sequence);
+            if(gres==0)return nil;
+        }else if(fallback){SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.compute_fallbacks);}
     }
     NSError *error=nil;auto program=[pipeline programForLocal:MTLSizeMake(l[0],l[1],l[2]) error:&error];if(!program)return error?:metal_queue_error(@"AIR pipeline failed");
+    SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.compute_gles_hits);
     int result=sweetgl_metal_compute_dispatch(program,views,count,g,l,grid,sequence);
     return result?metal_queue_error([NSString stringWithFormat:@"AIR compute dispatch failed result=%d",result]):nil;
 }

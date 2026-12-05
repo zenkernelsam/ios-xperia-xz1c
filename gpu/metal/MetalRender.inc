@@ -297,7 +297,7 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
         if(!outputs || (outputs&~config.color_mask)){valid=false;diagnostic="Actual AIR color outputs require matching attachment formats";}}
     char message[4096]={0};
     if(valid && sweetgl_metal_select_backend_policy(nullptr)==SWEET_MG_BACKEND_GALLIUM){
-        bool eligible=(d.rasterSampleCount==1 && d.depthAttachmentPixelFormat==MTLPixelFormatInvalid && d.stencilAttachmentPixelFormat==MTLPixelFormatInvalid);
+        bool eligible=sweet_metal_rt_render_pipeline_eligible(&config,(uint32_t)d.rasterSampleCount,(uint32_t)d.depthAttachmentPixelFormat,(uint32_t)d.stencilAttachmentPixelFormat);
         NSData *vs_src=vertex->_library->_entries[vertex->_name],*fs_src=fragment->_library->_entries[fragment->_name];
         std::vector<SweetMetalFuncConst> vs_fcs,fs_fcs;bool fc_ok=eligible && vs_src && fs_src;
         for(const auto &c:vertex->_constants){if(!fc_ok)break;uint32_t nt=0,nb=0;if(!sweet_metal_mtl_datatype_to_nm_fc_type(c.type,&nt,&nb) || nb>32){fc_ok=false;break;}SweetMetalFuncConst fc={};fc.index=c.index;fc.type=nt;fc.size=nb;memcpy(fc.data,c.bytes.data(),nb);vs_fcs.push_back(fc);}
@@ -553,10 +553,21 @@ static NSError *execute_metal_render(NSDictionary *operation,id<MTLDevice> devic
         bindings=operation[stage==1?@"vertexSamplers":@"fragmentSamplers"];for(NSNumber *key in bindings){auto sampler=(SweetMTLSampler *)bindings[key];
             if(s>=16 || ![sampler isKindOfClass:[SweetMTLSampler class]] || sampler.device!=device)return metal_queue_error(@"Render sampler owner invalid");
             samplers[s]=sampler->_binding;samplers[s].index=key.unsignedIntValue;samplers[s].stage=stage;++s;}}
-    int result=pipeline->_galliumProgram?sweetgl_metal_gallium_draw_render(pipeline->_galliumProgram,&pass,&draw,buffers,n,textures,t,samplers,s,sequence):
-        samples>1?sweetgl_metal_render_draw_multisample(pipeline->_program,&pass,depth?&depthPass:nullptr,stencil?&stencilPass:nullptr,&draw,buffers,n,textures,t,samplers,s,samples,[operation[@"sampleMask"] unsignedIntValue],sequence):stencil?sweetgl_metal_render_draw_stencil(pipeline->_program,&pass,depth?&depthPass:nullptr,&stencilPass,&draw,buffers,n,textures,t,samplers,s,sequence):
-        depth?sweetgl_metal_render_draw_depth(pipeline->_program,&pass,&depthPass,&draw,buffers,n,textures,t,samplers,s,sequence):
-        sweetgl_metal_render_draw(pipeline->_program,&pass,&draw,buffers,n,textures,t,samplers,s,sequence);
+    int result=-1;
+    if(pipeline->_galliumProgram && sweet_metal_rt_render_draw_eligible(&pass,&draw) && n<=16u){
+        SweetShaderBufferBinding norm_bufs[16]={};
+        sweet_metal_rt_normalize_gallium_buffers(buffers,n,norm_bufs);
+        result=sweetgl_metal_gallium_draw_render(pipeline->_galliumProgram,&pass,&draw,norm_bufs,n,textures,t,samplers,s,sequence);
+        if(result==0)SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.render_gallium_hits);
+        else SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.render_fallbacks);
+    }else if(pipeline->_galliumProgram){SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.render_dynamic_fallbacks);}
+    if(result!=0){
+        if(!pipeline->_program)return metal_queue_error(@"Gallium render fallback requires GLES program");
+        SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.render_gles_hits);
+        result=samples>1?sweetgl_metal_render_draw_multisample(pipeline->_program,&pass,depth?&depthPass:nullptr,stencil?&stencilPass:nullptr,&draw,buffers,n,textures,t,samplers,s,samples,[operation[@"sampleMask"] unsignedIntValue],sequence):stencil?sweetgl_metal_render_draw_stencil(pipeline->_program,&pass,depth?&depthPass:nullptr,&stencilPass,&draw,buffers,n,textures,t,samplers,s,sequence):
+            depth?sweetgl_metal_render_draw_depth(pipeline->_program,&pass,&depthPass,&draw,buffers,n,textures,t,samplers,s,sequence):
+            sweetgl_metal_render_draw(pipeline->_program,&pass,&draw,buffers,n,textures,t,samplers,s,sequence);
+    }
     return result?metal_queue_error([NSString stringWithFormat:@"AIR render failed result=%d",result]):publish_metal_render_surfaces(operation,device,*sequence);
 }
 static BOOL record_metal_mipmaps(SweetMTLCommandBuffer *commands,id<MTLTexture> input)
@@ -580,5 +591,6 @@ static NSError *execute_metal_mipmaps(NSDictionary *operation,id<MTLDevice> devi
 int SweetMTLRenderPipelineCacheState(id<MTLRenderPipelineState> pipeline)
 {
     if(![pipeline isKindOfClass:[SweetMTLRenderPipeline class]])return -EINVAL;
-    return sweetgl_metal_program_cache_state(((SweetMTLRenderPipeline *)pipeline)->_program);
+    auto *rp=(SweetMTLRenderPipeline *)pipeline;
+    return rp->_program?sweetgl_metal_program_cache_state(rp->_program):0;
 }
