@@ -1137,6 +1137,9 @@ static void *gallium_m5_smoke_thread(void *arg)
 
 __attribute__((constructor)) static void gallium_m5_smoke_ctor(void)
 {
+    const char *test_env = getenv("SWEETGL_TEST");
+    if (!test_env || strcmp(test_env, "1") != 0)
+        return;
     if (sweetgl_metal_select_backend_policy(NULL) != SWEET_MG_BACKEND_GALLIUM)
         return;
     pthread_t th;
