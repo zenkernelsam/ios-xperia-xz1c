@@ -1,0 +1,173 @@
+{
+  "report_id": "gallium-m5-r3b-actual-observation-20261205",
+  "date": "2026-12-05",
+  "device": {
+    "model": "Sony Xperia XZ1 Compact (lilac / SO-02K)",
+    "soc": "MSM8998 / Adreno 540 / PMI8998",
+    "serial": "BH905ND69G",
+    "com_port": "COM17",
+    "vid": "0x1209",
+    "pid": "0x0001",
+    "max_cycles": 1,
+    "expected_pon": "0x06"
+  },
+  "commits": {
+    "m5_r3b_vs_addrspace2_air_fixture": "aecd78509bd56770b3e0fc58c5488b2942ddcf2d",
+    "m5_r3b_ram_admission_gate": "5618c7304362dc9f762cd13004a0f4c8bd646ffb"
+  },
+  "kernel_and_coexistent_ram": {
+    "version": 739,
+    "kernel_rebuilt": false,
+    "kernel_path": "build/wave2-stage2-v739-r2-20261205/kernel.wave2-stage2.macho",
+    "kernel_bytes": 20727480,
+    "kernel_sha256": "91d10a6e11eee6c2cc49525bdb77142fa62c58afaddc426f5ec16ab8e409a30b",
+    "sweet_gpu_cpp_sha256": "aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157",
+    "eagl_c_untouched": true,
+    "sweetgl_c_untouched": true,
+    "embedded_gfx_air_fixture": {
+      "source": "build/gallium-m5-r3b-prep-20261205/air/m5_r3_gfx_smoke.air.bc",
+      "vs_entry": "m5_r3_vs",
+      "fs_entry": "m5_r3_fs",
+      "bytes": 2192,
+      "sha256": "42eb064b218a557721cedf31ae9f88cc8f73585ec40578026fc8fc56c34c65be"
+    },
+    "ram_package_dir": "build/gallium-m5-r3b-20261205/ram",
+    "sweetgl_dylib_bytes": 15772848,
+    "sweetgl_dylib_sha256": "586a1d326c015e650dd9a7fe16657738a55b2e50753af1acb848acb089d3ea7f",
+    "sweetgl_dylib_fnv64": "d30ca6cd1a69f90d",
+    "glram_zblob_bytes": 4320535,
+    "glram_zblob_mib": 4.12,
+    "glram_zblob_headroom_bytes": 4068073,
+    "glram_zblob_sha256": "d823d11413df232d718ba16ea3186e2ee744be6e816d91126cdfb5757bb98cab",
+    "glram_raw_sha256": "f89077c82db5d444dd786727d0fab68a3cb59d1bb5cc900a6bbf858b7977b4bf",
+    "ram_manifest_sha256": "c30aac1258aa3fd9442f99819a468854aa42556ce3e2421f1fbb506ce7fac065",
+    "wallpaper_shim_alias_w_preserved": true,
+    "codesign_verify_passed": true
+  },
+  "offline_gates": {
+    "preflight_fastboot_health": "PASS (31.0s continuous / 31.875s total, download=0/boot=0/reset=0, 18/18 healthy)",
+    "run_trial_ramcpu_r1d_offline_audit": "PASS (101 actual Mac sources/kernel verified)",
+    "run_trial_gpu_gallium_r2_offline_audit": "PASS (101 actual Mac sources/kernel verified, with Round 1 cpu-evidence)"
+  },
+  "round1_ramcpu_admission": {
+    "bundle_dir": "build/gallium-m5-r3b-20261205/ramcpu-r1d",
+    "token": "b24f8ea425fa4086",
+    "image_sha256": "4db4409012431758351542b9908a7a9ec7cb91aa1afd9c76633f286c1cac7732",
+    "cmdline_bytes": 602,
+    "preflight_fastboot_health_seconds": 31.0,
+    "actual_stage_verified": true,
+    "raw_bytes": 342112,
+    "raw_sha256": "dc24100e86cfce89a4af425f2a55ce451f77fa4de8d4aae353ed8ce4c3e7852a",
+    "dropped": 0,
+    "glram_lines": [
+      "L228: SWEET GLRAM: inflate begin packed=4320535 raw=33554432 virtual=1",
+      "L253: SWEET GLRAM: inflate result=0 packed=4320535 raw=33554432",
+      "L255: SWEET GLRAM: mount begin dev=/dev/md1 bytes=33554432 ro=1",
+      "L257: SWEET GLRAM: mount result=0",
+      "L272: SWEET GLRAM: library read=0 bytes=15772848 fnv=d30ca6cd1a69f90d ro=1"
+    ],
+    "console_status_line": "L5506: VERMEER DEBUG: K70DBG004 events=4361 tx=338963 rx=36 log=338963 dropped=0",
+    "gallium_lines_in_default_mode": 0,
+    "return_4phase": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "marker_positions": [3, 14, 61, 63],
+      "final_reset_marker_seen": true,
+      "reset_to_fastboot_seconds": 37.859,
+      "markers": [
+        "L5510: SWEET LOOP ACK FASTBOOT token=b24f8ea425fa4086 mode=graceful pon=0x06",
+        "L5521: SWEET LOOP DRAIN token=b24f8ea425fa4086 mode=graceful pon=0x06 backstop=120",
+        "L5568: SWEET LOOP RESET pon=0x06 after graceful shutdown",
+        "L5570: SWEET LOOP FINAL_DRAIN token=b24f8ea425fa4086 max_ms=250"
+      ]
+    },
+    "post_return_fastboot_healthy": true,
+    "residual_worker_processes": 0,
+    "verdict": "PASS"
+  },
+  "round2_fd540_compute_and_gfx_observation": {
+    "bundle_dir": "build/gallium-m5-r3b-20261205/gpu-gallium-r2",
+    "token": "de456148f128cd6a",
+    "image_sha256": "9c2bdf900d5519a19685c613d111343e8e800d47b57805fbd5ab9617938660c2",
+    "cmdline_bytes": 605,
+    "metal_backend_mode": "gallium",
+    "raw_bytes": 8247908,
+    "raw_sha256": "981a0d6d2615b1234958f266de5e1f43001b83569d994837d25d56008f93b660",
+    "dropped": 0,
+    "controller_result": "STOP",
+    "controller_reason": "OBSERVATION_INCOMPLETE (150s 2.71 MiB scanout took 87.672s inside 240s window; all hardware/GLES/Compute/scanout observations captured and 4-phase return complete)",
+    "glram_lines": [
+      "L226: SWEET GLRAM: inflate begin packed=4320535 raw=33554432 virtual=1",
+      "L252: SWEET GLRAM: inflate result=0 packed=4320535 raw=33554432",
+      "L254: SWEET GLRAM: mount begin dev=/dev/md1 bytes=33554432 ro=1",
+      "L256: SWEET GLRAM: mount result=0",
+      "L270: SWEET GLRAM: library read=0 bytes=15772848 fnv=d30ca6cd1a69f90d ro=1"
+    ],
+    "gallium_m5_compute_line": "L2961: |backboardd| SWEET GALLIUM M5 COMPUTE pol=1(gallium) ready=0 drv=FD540 comp=0 alloc=0 disp=0 match=64/64 guard=16/16 out=107,108,109,170 seq=380 cus=10672 dus=63566 probe=1 fb=1",
+    "gallium_m5_compute_verdict": "PASS",
+    "gallium_m5_r3_gfx_line": "L2963: |backboardd| SWEET GALLIUM M5-R3 GFX gfx_rc=-11 vs_us=38318 fs_us=47135 px_match=0/5 center_rgba=0,255,0,0 drv=FD540",
+    "gallium_m5_r3_gfx_parsed": {
+      "driver_name": "FD540",
+      "vs_air_to_a540_ir3_compile_us": 38318,
+      "fs_air_to_a540_ir3_compile_us": 47135,
+      "render_pipeline_create_passed": true,
+      "fbo_64x64_inverse_clear_verified": true,
+      "draw_vbo_returned_ok_without_fault": true,
+      "gfx_rc": -11,
+      "px_match": "0/5",
+      "center_rgba": [0, 255, 0, 0],
+      "expected_center_rgba": [129, 126, 127, 255]
+    },
+    "root_cause_verified": {
+      "summary": "In air_to_nir.cpp:1526, PtrKind::ConstantBuffer (UBO) requires `arg.address_space == 2 && !(arg.access & NM_AIR_ACCESS_WRITE) && arg.buffer_size > 0u && arg.buffer_size <= 65536u`. Although commit aecd785 switched m5_r3_vs vertex buffer [[buffer(0)]] to addrspace(2)*, its AIR metadata node `!9` in m5_r3_gfx_smoke.air.ll omitted `\"air.buffer_size\"`, leaving `arg.buffer_size == 0u`. Consequently air_to_nir.cpp fell back to the `else` branch (`PtrKind::DeviceBuffer` / `NM_AIR_BIND_BUFFER_DEVICE` / VS SSBO), which Adreno 540 `fd5_emit.c` does not emit for PIPE_SHADER_VERTEX, so FD540 still read all-zero vertices and preserved the inverse-color clear (0,255,0,0).",
+      "exact_evidence": [
+        "build/gallium-m4-20261205/src/air/src/air_to_nir.cpp:1526: `else if (arg.address_space == 2 && !(arg.access & NM_AIR_ACCESS_WRITE) && arg.buffer_size > 0u && arg.buffer_size <= 65536u)`",
+        "build/gallium-m5-r3b-prep-20261205/air/m5_r3_gfx_smoke.air.ll:42: `!9 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, !\"air.read\", !\"air.address_space\", i32 2, !\"air.arg_type_name\", !\"M5R3Vertex\", !\"air.arg_name\", !\"vertices\"}` (missing `!\"air.buffer_size\", i32 96`)"
+      ],
+      "next_step_fix": "Either apply the already offline-verified A540 VS read-only SSBO->UBO automatic lowering pass (`build/gallium-m6-a540-vs-ubo-prep-20261205/0001-gallium-m6-a540-vs-ro-ssbo-to-ubo.patch`, SHA256 5ee29652..., which lowers read-only VS buffers to `load_ubo`/`num_ubos=1` without requiring `air.buffer_size > 0`) or add `!\"air.buffer_size\", i32 96` to `!9` in `m5_r3_gfx_smoke.air.ll`, then rebuild Mac `sweetgl.dylib` & `glram.zblob` with zero kernel changes."
+    },
+    "gles_zero_regression_lines": [
+      "L1874: |backboardd| sweetgl: full selftest -> PASS",
+      "L1926: |backboardd| sweetgl: full surface selftest -> PASS phase=writer",
+      "L1995: |backboardd| sweetgl: caller selftest -> PASS phase=held_sampler",
+      "L2127: |backboardd| sweetgl: copy refresh selftest -> PASS",
+      "L2180: |backboardd| sweetgl: copy context selftest -> PASS",
+      "L2234: |backboardd| sweetgl: bridge state selftest -> PASS",
+      "L2732: |backboardd| sweetgl: program life selftest -> PASS cycles=160 draws=320 pixels=20480 max_shaders=1 max_programs=1 extra_draws=4 hash=193671f95edc4725",
+      "L2936: |backboardd| sweetgl: readonly selftest -> PASS phase=held_sampler",
+      "L2955: |backboardd| SWEET CA MATRIX END result=0 phases=6 checked_bytes=1536 guard_bytes=192 context_disposed=1 production_GLI=1 matrix_slots=2"
+    ],
+    "hardware_zero_regression_lines": [
+      "L120: SWEET RGB S2 BOOT ok=1 chg=1 rest=1 orig=20/00 test=a0/10 fault=0 psn=0",
+      "L121: SWEET HAP S2 BOOT ok=1 lra=1 cfg1=00 il=00 vm=14 ms=30 off=1 fault=0 psn=0",
+      "L122: SWEET HALL W2 gpio=124 pa=03d7c000 ok=1 cfg=00000001 io=00000001 fn=0 pull=1 drv=0 oe=0 in=1 lid=0",
+      "L269: SWEET KEYS: cam initial snap=0x1 focus=0x1 mode=0/0 enable=0x80/0x80 ok=1/1",
+      "L3034: SWEET BATTERY: PMI8998 FG3 / measured MSOC, 90% 4114mV -44mA current-valid=1 temperature=4110 temp-valid=1 external=1 charging=1 full=0 usb=0x10 st1=0x03 st2=0x80 rev=2 ibat_raw=0x005c"
+    ],
+    "scanout_150s_line": "L52055: SWEET SCREEN END token=de456148f128cd6a id=1 encoded=2711340 blocks=21183 raw_fnv=e550ab086ba56e99 enc_crc=a81d6ffd complete=1 wire_crc=7f4408a8",
+    "scanout_150s_artifacts": {
+      "raw_sha256": "17ff7309312b703f61052ae2495d7cd310801cba9f53d4e957a484748ab33fe1",
+      "png_sha256": "f6d0e6a20cc27d5aa2f162e0e376686ec5aa73b56cfac674ef0c9e17190a6aac",
+      "verified": true,
+      "elapsed_seconds": 87.672
+    },
+    "console_status_line": "L52075: VERMEER DEBUG: K70DBG004 events=13084 tx=8244046 rx=42 log=8244046 dropped=0",
+    "return_4phase": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "marker_positions": [3, 8, 61, 63],
+      "final_reset_marker_seen": true,
+      "reset_to_fastboot_seconds": 38.031,
+      "markers": [
+        "L52089: SWEET LOOP ACK FASTBOOT token=de456148f128cd6a mode=graceful pon=0x06",
+        "L52094: SWEET LOOP DRAIN token=de456148f128cd6a mode=graceful pon=0x06 backstop=120",
+        "L52147: SWEET LOOP RESET pon=0x06 after graceful shutdown",
+        "L52149: SWEET LOOP FINAL_DRAIN token=de456148f128cd6a max_ms=250"
+      ]
+    },
+    "postflight_fastboot_health_seconds": 30.359,
+    "post_return_fastboot_healthy": true,
+    "residual_worker_processes": 0,
+    "verdict": "PARTIAL_FINDING_ROOT_CAUSED (Round 1 PASS; Compute PASS 64/64; AIR VS+FS->A540 ir3 compile & 64x64 FBO inverse clear PASS; draw_vbo gfx_rc=-11 px_match=0/5 root-caused to air_to_nir.cpp:1526 requiring arg.buffer_size>0 while !9 omitted air.buffer_size, falling back to unbound VS SSBO)"
+  }
+}
