@@ -3,13 +3,14 @@ import argparse
 import json
 import time
 from pathlib import Path
-from controller import Journal, LiveOps, HERE, PATCH, write_json
+from controller import FASTBOOT_POLL_INTERVAL_SECONDS, Journal, LiveOps, HERE, PATCH, write_json
 from policy import FastbootStability, Refuse
 from procguard import LiveLock
 
 
-def observe(output, seconds=30):
+def observe(output, seconds=30, poll_interval=FASTBOOT_POLL_INTERVAL_SECONDS):
     assert seconds >= 30
+    assert poll_interval >= 1
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
     journal = Journal(output)
@@ -38,7 +39,7 @@ def observe(output, seconds=30):
                 report.update(result='PASS', continuous_health_seconds=elapsed-stability.since,
                               samples=samples)
                 return report
-            time.sleep(1)
+            time.sleep(poll_interval)
     except BaseException as error:
         report.update(result='STOP_ERROR', error=str(error), samples=samples)
         raise

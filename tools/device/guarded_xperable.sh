@@ -25,6 +25,35 @@ for arg in "$@"; do
     fi
 done
 
+resolve_guard_python() {
+	if [ -n "${LILAC_PYTHON-}" ]; then
+		if "$LILAC_PYTHON" -B -c "import libusb_package, usb.core, usb.backend.libusb1" >/dev/null 2>&1; then
+			printf '%s\n' "$LILAC_PYTHON"
+			return 0
+		fi
+		echo "REFUSE: LILAC_PYTHON ($LILAC_PYTHON) cannot import libusb_package/pyusb" >&2
+		return 1
+	fi
+	for candidate in \
+		"python" \
+		"python3" \
+		"C:/Users/Cisco He/AppData/Local/Programs/Python/Python312/python.exe"
+	do
+		if [ "$candidate" = "python" ] || [ "$candidate" = "python3" ]; then
+			command -v "$candidate" >/dev/null 2>&1 || continue
+		else
+			[ -x "$candidate" ] || [ -f "$candidate" ] || continue
+		fi
+		if "$candidate" -B -c "import libusb_package, usb.core, usb.backend.libusb1" >/dev/null 2>&1; then
+			printf '%s\n' "$candidate"
+			return 0
+		fi
+	done
+	echo "REFUSE: Python 3.12 with libusb_package/pyusb unavailable; set LILAC_PYTHON or prepend Python 3.12 to PATH" >&2
+	return 1
+}
+GUARD_PYTHON=$(resolve_guard_python) || exit 11
+
 if [ "${1-}" = "--verified-sony-only" ]; then
 	# Explicit user-authorized mode for an unrelated Google fastboot device.
 	# The audited executable opens ONLY Sony 0fce:0dde; require readable identity.
@@ -40,7 +69,7 @@ if [ "${1-}" = "--verified-sony-only" ]; then
 		guard_py=$(cygpath -w "$guard_py")
 		guard_binary=$(cygpath -w "$guard_binary")
 	fi
-	sn=$(python "$guard_py" --binary "$guard_binary") || exit 11
+	sn=$("$GUARD_PYTHON" -B "$guard_py" --binary "$guard_binary") || exit 11
 	if [ "$sn" != "$EXPECT" ]; then
 		echo "REFUSE: audited Sony USB identity=$sn" >&2
 		exit 12
@@ -53,7 +82,7 @@ if [ "$nfb" -ne 1 ] || [ "$lines" != "$EXPECT" ]; then
 	exit 10
 fi
 
-sn=$(python - "$EXPECT" <<'PY'
+sn=$("$GUARD_PYTHON" -B - "$EXPECT" <<'PY'
 import sys
 import libusb_package, usb.core, usb.util, usb.backend.libusb1 as L
 expect = sys.argv[1]

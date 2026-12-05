@@ -31,11 +31,11 @@ python -B --version
 ## 2. 真机刷机与观测标准流程
 
 ### 2.1 核心工具（`tools/device/`）
-- **前置/后置只读 fastboot 健康观测**：
+- **只读 fastboot 健康观测（严禁在正常连续双轮之间“双夹心”调用）**：
   ```powershell
   python -B tools/device/observe_fastboot.py --output "$env:TEMP\fastboot-health-<tag>"
   ```
-  要求连续 `>= 30s` 健康，`download_commands=0 / boot_commands=0 / reset_commands=0`。
+  要求连续 `>= 30s` 健康（`5s` 轮询间隔，30s 窗口内仅发 6~7 次 `getvar`），`download_commands=0 / boot_commands=0 / reset_commands=0`。**严禁在正常连续双轮之间跑“双夹心” `observe_fastboot.py`！** `controller.py` 的 `wait_return()` 已内置 30s 连续 fastboot 健康门禁（`FASTBOOT_HEALTHY`，同样 `5s` 轮询间隔）；仅在**物理冷重进蓝灯后首次确认、发生异常 `STOP`/未确认回程、或整批任务全部结束收尾时**才允许跑 1 次 `observe_fastboot.py`；上一轮已 `FASTBOOT_HEALTHY` 退出后，直接进下一轮，严禁再补 post-flight 或 pre-flight `observe_fastboot.py`！
 - **打包试运行 Bundle**：
   ```powershell
   # Round 1: 新 RAM 自身 CPU 准入（默认 gles，0 行 Gallium）
@@ -61,10 +61,10 @@ python -B --version
   ```
 
 ### 2.2 单次双轮验证规范与遇险铁律
-1. **Round 1（默认 `gles` 路径，`ramcpu`）**：验证 `inflate/mount/library read=0`、0 行 Gallium 日志、零回归、`dropped=0`、四阶段回退 + `>= 30s` fastboot 健康。
-2. **Round 2（`--gallium-backend`，`gpu`）**：携带 Round 1 `--cpu-evidence` 离线审计通过后单发，验证目标 Gallium 指标 + 9 项 GLES + `CA MATRIX` + `v739` 全硬件 + 150s 扫描帧零回归、`dropped=0`、四阶段回退 + `>= 30s` fastboot 健康 + 0 残留 worker。
-3. **四阶段安全回退**：仅在当前 `LIVE` 匹配本轮 `token` 时发送回程指令，必须逐项观察到 `ACK → DRAIN → RESET → FINAL_DRAIN`（PON 仅 `0x06`），随后独立确认 `>= 30s` fastboot 健康且旧 worker 退出，才可开始下一轮。
-4. **`xperable test4` heap drift 遇险即停**：若 `xperable` / ABL guard 或 `test4` 报错，**立即停止并回报**，**绝不重发失败包**，也不得换 token 重试同一失败；需物理重进蓝灯 fastboot 后重新打包执行。
+1. **Round 1（默认 `gles` 路径，`ramcpu`）**：验证 `inflate/mount/library read=0`、0 行 Gallium 日志、零回归、`dropped=0`、四阶段回退 + `wait_return()` 内置 `>= 30s` 连续 fastboot 健康（`FASTBOOT_HEALTHY`）。
+2. **Round 2（`--gallium-backend`，`gpu`）**：携带 Round 1 `--cpu-evidence` 离线审计通过后直接单发（**严禁在 Round 1 `FASTBOOT_HEALTHY` 退出与 Round 2 之间再补 post-flight 或 pre-flight `observe_fastboot.py`**），验证目标 Gallium 指标 + 9 项 GLES + `CA MATRIX` + `v739` 全硬件 + 150s 扫描帧零回归、`dropped=0`、四阶段回退 + `>= 30s` fastboot 健康 + 0 残留 worker。
+3. **四阶段安全回退与严禁“双夹心” `observe_fastboot.py`**：仅在当前 `LIVE` 匹配本轮 `token` 时发送回程指令，必须逐项观察到 `ACK → DRAIN → RESET → FINAL_DRAIN`（PON 仅 `0x06`），随后由 `controller.py` 的 `wait_return()`（`5s` 轮询）确认 `>= 30s` 连续 fastboot 健康（`FASTBOOT_HEALTHY`）且旧 worker 退出，即可直接进入下一轮。**严禁在正常连续双轮之间跑“双夹心” `observe_fastboot.py`！** 仅在**物理冷重进蓝灯后首次确认、发生异常 `STOP`/未确认回程、或整批任务全部结束收尾时**才允许跑 1 次 `observe_fastboot.py`。
+4. **`xperable test4` 遇险即停与严禁 `fastboot reboot bootloader`**：若 `xperable` / ABL guard 或 `test4 code=1` 报错，**立即停机并回报**，**绝不重发失败包**，也不得换 token 重试同一失败；**严禁用 `fastboot reboot bootloader` 恢复 `test4`**——`fastboot reboot bootloader` 在长会话下有概率掉进无软件出口的 `E1F4` 充电模式（`formal-AGENTS.md` L4042），遇 `test4 code=1` 严格停机不重试，等待物理冷断电重进蓝灯。
 
 ## 3. Mac 侧 `sweetgl.dylib` / `glram.zblob` 构建与签名流水线
 

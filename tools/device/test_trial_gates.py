@@ -3,11 +3,12 @@ import hashlib
 import copy
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from clock_evidence import verify as verify_clock
 from owner_metadata import verify as verify_owner
 from gpu_pixels import verify as verify_gpu
@@ -17,6 +18,89 @@ from diagnostic_candidate import WLED_KERNEL_SHA, WLED_MARKER, WLED_VERSION, con
 from ram_library import require_same_library,load as load_ram
 from readonly_pixels import verify as verify_readonly,expected_hash as readonly_hash
 from exception_evidence import inspect_scope,verify_renderer
+
+
+class FastbootPollingAndGuardTests(unittest.TestCase):
+    def test_wait_return_uses_5s_poll_interval_and_deduplicates_devices(self):
+        from controller import FASTBOOT_POLL_INTERVAL_SECONDS, LiveOps
+        self.assertEqual(FASTBOOT_POLL_INTERVAL_SECONDS, 5)
+        now = [0.0]
+        ops = LiveOps(Mock())
+        ops.lines = lambda: []
+        ops.check_stop = lambda: None
+        calls = []
+        def command(argv, timeout=15, label='command'):
+            calls.append((now[0], label, [str(x) for x in argv[1:]]))
+            if str(argv[1]) == 'devices':
+                return 'HA2A1PT2 fastboot\n' if now[0] < 2 else 'BH905ND69G fastboot\nHA2A1PT2 fastboot\n'
+            self.assertEqual([str(x) for x in argv[1:]], ['-s', 'BH905ND69G', 'getvar', 'version-bootloader'])
+            return 'version-bootloader: test\n'
+        ops.command = command
+        def sleep(seconds):
+            now[0] += seconds
+        with patch('controller.time.monotonic', side_effect=lambda: now[0]), \
+                patch('controller.time.sleep', side_effect=sleep):
+            returned, _, elapsed = ops.wait_return(Mock(token='0' * 16), 60)
+        self.assertTrue(returned)
+        self.assertGreaterEqual(elapsed, 30)
+        device_calls = [c for c in calls if c[2] == ['devices']]
+        getvar_calls = [c for c in calls if 'getvar' in c[2]]
+        self.assertEqual([c[1] for c in device_calls], ['return_inventory'] * len(device_calls))
+        self.assertEqual(len(device_calls), len(getvar_calls))
+        self.assertLessEqual(len(getvar_calls), 8)
+        for prev, curr in zip(getvar_calls, getvar_calls[1:]):
+            self.assertGreaterEqual(curr[0] - prev[0], 5.0 - 1e-6)
+
+    def test_observe_fastboot_defaults_to_5s_poll_interval(self):
+        import observe_fastboot
+        now = [100.0]
+        sleeps = []
+        assert_calls = []
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            now[0] += seconds
+        def fake_command(self, argv, timeout=15, label='command'):
+            if label == 'process_preflight':
+                return '[]'
+            return 'BH905ND69G\n'
+        def fake_assert_fastboot(self):
+            assert_calls.append(now[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / 'health'
+            with patch('observe_fastboot.LiveLock', return_value=Mock()), \
+                    patch('observe_fastboot.LiveOps.command', fake_command), \
+                    patch('observe_fastboot.LiveOps.assert_fastboot', fake_assert_fastboot), \
+                    patch('observe_fastboot.time.monotonic', side_effect=lambda: now[0]), \
+                    patch('observe_fastboot.time.sleep', side_effect=fake_sleep):
+                report = observe_fastboot.observe(out_dir)
+            self.assertEqual(report['result'], 'PASS')
+            self.assertGreaterEqual(report['continuous_health_seconds'], 30)
+            self.assertEqual(sleeps, [5] * len(sleeps))
+            self.assertEqual(len(assert_calls), 7)
+
+    def test_guarded_xperable_checks_python_libusb_before_fastboot(self):
+        from controller import HERE, resolve_bash
+        bash = resolve_bash()
+        script = HERE / 'guarded_xperable.sh'
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            marker = tmp_path / 'fastboot_called.txt'
+            fake_fastboot = tmp_path / 'fastboot'
+            fake_fastboot.write_text(f'#!/bin/sh\necho called > "{marker.as_posix()}"\nexit 0\n', encoding='utf-8', newline='\n')
+            fake_py = tmp_path / 'bad_python.sh'
+            fake_py.write_text('#!/bin/sh\nexit 1\n', encoding='utf-8', newline='\n')
+            os.chmod(fake_fastboot, 0o755)
+            os.chmod(fake_py, 0o755)
+            env = dict(os.environ, MSYS_NO_PATHCONV='1',
+                       PATH=f"{tmp_path}{os.pathsep}{os.environ.get('PATH', '')}",
+                       LILAC_PYTHON=fake_py.as_posix())
+            for extra in (['--verified-sony-only', '-B'], ['-B']):
+                with self.subTest(args=extra):
+                    proc = subprocess.run([str(bash), str(script), *extra],
+                                          capture_output=True, text=True, env=env, timeout=20)
+                    self.assertEqual(proc.returncode, 11)
+                    self.assertIn('REFUSE:', proc.stderr)
+                    self.assertFalse(marker.exists(), 'fastboot must not be called before Python/libusb preflight')
 
 
 class Gates(unittest.TestCase):

@@ -29,6 +29,7 @@ from diagnostic_candidate import WLED_MARKER, WLED_VERSION, LOG_VERSION, WLED_LA
 
 SHIM_SHA = "e1369bff6498d6f03f4ae29559bb99ebc7f3f9a7eee71a0f0d6a9e68ff73d7c3"
 SCREEN_CAPTURE_TIMES = (45, 150)
+FASTBOOT_POLL_INTERVAL_SECONDS = 5
 def console_status_binding():
     return dict(revision=1,command='status',max_commands=1,after_seconds=180,requires_current_LIVE=True)
 
@@ -204,11 +205,13 @@ class LiveOps:
         (self.journal.root / f"command-{n:03d}.log").write_text(out + "\n" + err, encoding="utf-8")
         if code or re.search(r"\bFAILED\b|ERROR:", out + err, re.I): raise Refuse(f"{label} failed: {(out+err)[-600:]}")
         return out + err
+    def assert_fastboot_health(self):
+        text = self.command([self.fastboot, "-s", SERIAL, "getvar", "version-bootloader"], 8, "health")
+        if "version-bootloader:" not in text: raise Refuse("Fastboot endpoint unhealthy; physical replug may be required")
     def assert_fastboot(self):
         text = self.command([self.fastboot, "devices"], 8, "inventory")
         unique_fastboot(text)
-        text = self.command([self.fastboot, "-s", SERIAL, "getvar", "version-bootloader"], 8, "health")
-        if "version-bootloader:" not in text: raise Refuse("Fastboot endpoint unhealthy; physical replug may be required")
+        self.assert_fastboot_health()
     def patch(self):
         from sony_usb_guard import validate_inputs
         validate_inputs(PATCH / "assets/device-tools")
@@ -408,7 +411,7 @@ class LiveOps:
                 if f"SWEET LOOP ACK FASTBOOT token={artifact.token}" in line: ack = True
                 if "SWEET LOOP RESET_RETURNED" in line or "SWEET LOOP REJECT" in line:
                     return False, ack, time.monotonic() - start
-            if time.monotonic() - last_probe >= 1:
+            if time.monotonic() - last_probe >= FASTBOOT_POLL_INTERVAL_SECONDS:
                 last_probe = time.monotonic()
                 try:
                     text = self.command([self.fastboot, "devices"], 5, "return_inventory")
@@ -419,7 +422,7 @@ class LiveOps:
                     except RuntimeError as error:
                         raise Refuse("Fastboot inventory must contain one valid Sony row: " + str(error)) from error
                     if present:
-                        unique_fastboot(text); self.assert_fastboot()
+                        unique_fastboot(text); self.assert_fastboot_health()
                         for line in self.lines():
                             if f"SWEET LOOP ACK FASTBOOT token={artifact.token}" in line: ack = True
                         if stability.feed(time.monotonic()-start,True)=="STABLE":
