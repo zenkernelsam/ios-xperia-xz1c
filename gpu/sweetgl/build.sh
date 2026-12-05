@@ -27,7 +27,8 @@ INC="-I$H/include -I$M/include -I$M/src -I$M/src/mesa -I$M/src/mapi
 INC="$INC -I$M/src/gallium/drivers/freedreno/ir3 -I$B/src/compiler -I$B/src/compiler/nir"
 GALLIUM_CORE=${SWEETGL_METAL_GALLIUM_CORE:-$R/../build/gallium-m4-20261205/out-arm64/libmetal_gallium_m4_core.a}
 GALLIUM_INC=${SWEETGL_METAL_GALLIUM_INC:-$R/../build/gallium-m4-20261205/src/bridge}
-INC="$INC -I$GALLIUM_INC"
+GALLIUM_AIR_INC=${SWEETGL_METAL_AIR_INC:-$R/../build/gallium-m4-20261205/src/air/include}
+INC="$INC -I$GALLIUM_INC -I$GALLIUM_AIR_INC"
 O=${SWEETGL_OUTPUT:-$H/out}
 mkdir -p "$O"
 cp "$B/src/mapi/shared-glapi/libglapi.0.dylib" "$O/libglapi.0.dylib"
@@ -42,7 +43,7 @@ python3 -I "$H/make-program-cache-identity.py" --source "$H" --mesa-build "$B" -
 nm -g "$B/src/mapi/glapi/libglapi_bridge.a" > "$O/bridge.nm"
 python3 -I "$H/gen-dispatch.py" "$H/ios-dispatch.txt" "$M/include" "$O/bridge.nm" "$O/dispatch.c"
 $CC -O2 -Wall -fvisibility=hidden -c "$H/compat.c" -o "$O/compat.o"
-for f in sweetgl sweet_drm metal_compute metal_render metal_gallium_kms program_cache ir3_cache eagl ca_matrix_probe layerdump surface_probe surface_observe surface_region_observe surface_initial_copy caller_probe readonly_probe copy_refresh_probe copy_context_probe bridge_state_probe program_lifecycle_probe; do
+for f in sweetgl sweet_drm metal_compute metal_render metal_gallium_kms metal_gallium_m5_r3_gfx_smoke program_cache ir3_cache eagl ca_matrix_probe layerdump surface_probe surface_observe surface_region_observe surface_initial_copy caller_probe readonly_probe copy_refresh_probe copy_context_probe bridge_state_probe program_lifecycle_probe; do
 	$CC -O2 -Wall -fvisibility=hidden @"$O/mesa-defines.rsp" $INC -I"$H" -I"$O" -c "$H/$f.c" -o "$O/$f.o"
 done
 $CC -O2 -Wall -fvisibility=hidden @"$O/mesa-defines.rsp" $INC -I"$H" -c "$O/dispatch.c" -o "$O/dispatch.o"
@@ -64,7 +65,7 @@ printf '_sweetgl_metal_air_compute_create\n_sweetgl_metal_air_compute_create_wit
 xcrun -sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=16.0 \
 	-dynamiclib -dead_strip -Wl,-undefined,dynamic_lookup -Wl,-not_for_dyld_shared_cache \
 	-install_name /usr/lib/sweetgl.dylib -exported_symbols_list "$O/exports.txt" \
-	-o "$O/sweetgl.dylib" "$O/sweetgl.o" "$O/sweet_drm.o" "$O/metal_compute.o" "$O/metal_render.o" "$O/metal_gallium_kms.o" "$O/program_cache.o" "$O/ir3_cache.o" "$O/eagl.o" "$O/layerdump.o" \
+	-o "$O/sweetgl.dylib" "$O/sweetgl.o" "$O/sweet_drm.o" "$O/metal_compute.o" "$O/metal_render.o" "$O/metal_gallium_kms.o" "$O/metal_gallium_m5_r3_gfx_smoke.o" "$O/program_cache.o" "$O/ir3_cache.o" "$O/eagl.o" "$O/layerdump.o" \
 	"$O/dispatch.o" "$O/compat.o" "$O/surface_probe.o" "$O/surface_observe.o" "$O/surface_region_observe.o" "$O/surface_initial_copy.o" "$O/caller_probe.o" "$O/readonly_probe.o" "$O/copy_refresh_probe.o" "$O/copy_context_probe.o" "$O/bridge_state_probe.o" "$O/program_lifecycle_probe.o" "$O/ca_matrix_probe.o" \
 	"$GALLIUM_CORE" \
 	$(for l in $LIBS; do echo "$B/$l"; done) \

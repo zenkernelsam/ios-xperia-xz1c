@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /* M5 zero-copy sweet_drm KMS handle views for MetalGalliumBridge (Adreno 540). */
 #include "metal_gallium_kms.h"
+#include "metal_gallium_m5_r3_gfx_smoke.h"
 #include "MetalBackingAPI.h"
 #include "sweetgl.h"
 #include "pipe/p_screen.h"
@@ -254,6 +255,16 @@ static void *gallium_m5_smoke_thread(void *arg)
                   comp_rc, alloc_rc, disp_rc, match, guard, o0, o1, o2, o63, seq,
                   (unsigned long long)comp_us, (unsigned long long)disp_us,
                   probe_rc, (unsigned long long)stats.fallback_to_gles_count);
+    if (ready_rc == SWEET_MG_OK && sweetgl_metal_gallium_is_initialized()) {
+        SweetM5R3GfxSmokeResult gfx_res;
+        char gfx_line[192];
+        memset(&gfx_res, 0, sizeof(gfx_res));
+        memset(gfx_line, 0, sizeof(gfx_line));
+        sweetgl_metal_gallium_run_m5_r3_gfx_smoke(
+            sweetgl_screen(), sweetgl_metal_gallium_kms_hooks(), NULL, NULL, &gfx_res);
+        sweetgl_metal_gallium_format_m5_r3_line(&gfx_res, gfx_line, sizeof(gfx_line));
+        sweet_drm_log("%s", gfx_line);
+    }
     return NULL;
 }
 
