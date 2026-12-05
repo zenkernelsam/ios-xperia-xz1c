@@ -107,11 +107,11 @@ python -B --version
 - **日志长度**：单行内核 / observer 日志严格 `<= 180 B`。
 - **三端同步**：任何提交后必须同步至 Windows = `origin/main` = Mac，并核对三端 `HEAD` 一致且 Mac `~/xnu-autobuild.pause` 仍存在。
 
-## 5. 当前黄金基线指针（2026-12-05）
+## 5. 当前黄金基线指针（2026-12-06）
 
-- **最新实机全绿基线**：Gallium `M7-r1` `BGRA8Unorm` RT + `MTLVertexDescriptor` (`[[stage_in]]`) + 2-Target MRT + 真实系统 Metal 流量遥测零 GLES 直通 `FD540` 双轮实机闭环 PASS（`reproducibility/gallium-m7-r1-actual-observation-20261205.json`）
+- **最新实机全绿基线**：Gallium `M7-r2` Instanced Draw (`[[instance_id]]`) + `MTLBlitCommandEncoder` + 多进程限频 `M7 SYS` 遥测零 GLES 直通 `FD540` 双轮实机闭环 PASS（`reproducibility/gallium-m7-r2-actual-observation-20261206.json`）
 - **`v739` 冻结复用内核**：`build/wave2-stage2-v739-r2-20261205/kernel.wave2-stage2.macho`（`20,727,480 B`，SHA256 `91d10a6e11eee6c2cc49525bdb77142fa62c58afaddc426f5ec16ab8e409a30b`）
-- **最新共存版 `glram.zblob`（M7-r1）**：`build/gallium-m7-r1-20261205/ram-full/glram.zblob`（`4,338,575 B` = `4.138 MiB`，SHA256 `ccf908f4990279a72faa3da28c25e3eb2a3a7ffd3e78fd2da52e65bf07d16b1f`，`sweetgl.dylib` `1ae49e35…` / `fnv=47962d02db15fb0e`，保留 `/dev/sglram/w` 壁纸 `f2052303…`）
+- **最新共存版 `glram.zblob`（M7-r2）**：`build/gallium-m7-r2-20261205/ram/glram.zblob`（`4,342,638 B` = `4.141 MiB`，SHA256 `13feb0335976cd34d0d3437e2399b076b44c87aeeb2351334319bdd2018d86f4`，`sweetgl.dylib` `bcfd6dad…` / `fnv=869f8bcccc6250e2`，保留 `/dev/sglram/w` 壁纸 `f2052303…`）
 - **Gallium M5 / M6 / M7 里程碑状态**：
   - `M5-r1`：Opt-in Gallium `pipe_context` 实机 `drv=FD540` 初始化与安全回退 PASS。
   - `M5-r2`：真机 `FD540` Metal AIR Compute 闭环全绿 PASS（`match=64/64 guard=16/16 out=107,108,109,170`）。
@@ -120,7 +120,9 @@ python -B --version
   - `M6-r2`：**真机 `FD540` 原生固定管线状态（`blend`/`cull`/`depth`）零 GLES 直通双轮闭环全绿 PASS**（`SWEET METAL M6 RT mode=gallium cg=2 ce=1 cfb=1 rg=4 re=2 rfb=2 rdfb=0 c_ok=2/2 r_px=9/9 fsn=1 fb=air:2,blend:0,depth:0,msaa:1,cull:0`），`M5 COMPUTE 64/64` + `M5-R3 GFX 5/5` + 9 项 GLES + `CA MATRIX` + `v739` 全硬件 + 150s 扫描帧全零回归、`dropped=0`。
   - `M6-r3`：**真机 `FD540` 纹理采样 + `UInt16` 索引绘制 + `setFragmentBytes` 内联常量零 GLES 直通双轮闭环全绿 PASS**（`SWEET METAL M6 RT mode=gallium cg=2 ce=1 cfb=1 rg=6 re=2 rfb=2 rdfb=0 c_ok=2/2 r_px=16/16 fsn=1 fb=air:2,blend:0,depth:0,msaa:1,cull:0`），`M5 COMPUTE 64/64` + `M5-R3 GFX 5/5` + 9 项 GLES + `CA MATRIX` + `v739` 全硬件 + 150s 扫描帧全零回归、`dropped=0`。
   - `M7-r1`：**真机 `FD540` `BGRA8Unorm` RT + `MTLVertexDescriptor` (`[[stage_in]]`) + 2-Target MRT + 真实系统 Metal 流量遥测零 GLES 直通双轮闭环全绿 PASS**（`SWEET METAL M6 RT mode=gallium cg=2 ce=1 cfb=1 rg=9 re=2 rfb=2 rdfb=0 c_ok=2/2 r_px=22/22 fsn=1 fb=air:2,blend:0,depth:0,msaa:1,cull:0`；`SWEET METAL M7 SYS mode=gallium sc_g=0 sc_fb=0 sr_g=0 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0`），`M5 COMPUTE 64/64` + `M5-R3 GFX 5/5` + 9 项 GLES + `CA MATRIX` + `v739` 全硬件 + 150s 扫描帧全零回归、`dropped=0`。
+  - `M7-r2`：**真机 `FD540` Instanced Draw (`[[instance_id]]`) + `MTLBlitCommandEncoder` + 多进程限频 `M7 SYS` 遥测零 GLES 直通双轮闭环全绿 PASS**（`SWEET METAL M6 RT mode=gallium cg=2 ce=1 cfb=1 rg=10 re=2 rfb=2 rdfb=0 c_ok=2/2 r_px=24/24 blit=2/2 fsn=1 fb=air:2,blend:0,depth:0,msaa:1,cull:0`；`SWEET METAL M7 SYS mode=gallium p=backboardd sc_g=0 sc_fb=0 sr_g=0 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0`），`M5 COMPUTE 64/64` + `M5-R3 GFX 5/5` + 9 项 GLES + `CA MATRIX` + `v739` 全硬件 + 150s 扫描帧全零回归、`dropped=0`、controller `PASS/GOALS_STABLE`。
 - **已合入实证通过补丁**：
+  - `build/gallium-m7-r2-prep-20261205/0001-gallium-m7-r2-instanced-blit-systel.patch`（`54,854 B`，`a4e3e43c…`）与 `0002-metal-gallium-m7-r2-instanced-blit.patch`（`17,620 B`，`b17fcb7e…`，已在 `M7-r2` 真机实证通过）
   - `build/gallium-m7-r1-prep-20261205/0001-gallium-m7-r1-bgra-vdesc-mrt-systel.patch`（`73,028 B`，SHA256 `8dcf7756…`，已在 `M7-r1` 真机实证通过）
   - `build/gallium-m6-r3-prep-20261205/0001-gallium-m6-r3-tex-indexed-bytes.patch`（`59,079 B`，SHA256 `e1470377…`，已在 `M6-r3` 真机实证通过）
   - `build/gallium-m6-metal-api-prep-20261205/0001-gallium-m6-metal-api-vertical-slice.patch`（`25,294 B`，SHA256 `d7ea2747…`，已在 `M6-r1` 真机实证通过）
