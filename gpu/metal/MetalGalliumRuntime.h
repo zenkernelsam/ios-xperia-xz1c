@@ -22,12 +22,14 @@ typedef std::atomic<uint64_t> SweetRtAtomicU64;
 #define SWEET_RT_ATOMIC_INC(v) ((v).fetch_add(1u, std::memory_order_relaxed))
 #define SWEET_RT_ATOMIC_LOAD(v) ((v).load(std::memory_order_relaxed))
 #define SWEET_RT_ATOMIC_STORE(v, x) ((v).store((x), std::memory_order_relaxed))
+#define SWEET_RT_ATOMIC_FETCH_OR(v, x) ((v).fetch_or((x), std::memory_order_relaxed))
 #else
 #include <stdatomic.h>
 typedef _Atomic uint64_t SweetRtAtomicU64;
 #define SWEET_RT_ATOMIC_INC(v) (atomic_fetch_add_explicit(&(v), 1u, memory_order_relaxed))
 #define SWEET_RT_ATOMIC_LOAD(v) (atomic_load_explicit(&(v), memory_order_relaxed))
 #define SWEET_RT_ATOMIC_STORE(v, x) (atomic_store_explicit(&(v), (x), memory_order_relaxed))
+#define SWEET_RT_ATOMIC_FETCH_OR(v, x) (atomic_fetch_or_explicit(&(v), (x), memory_order_relaxed))
 #endif
 
 #ifdef __cplusplus
@@ -95,7 +97,11 @@ typedef struct SweetMetalSysTelemetryCounters {
     SweetRtAtomicU64 fb_sten;
     SweetRtAtomicU64 fb_inst;
     SweetRtAtomicU64 fb_other;
+    SweetRtAtomicU64 emitted_mask; /* M7-r2: bitmask for {1, 16, 64, 256} thresholds (<= 4 lines/proc) */
 } SweetMetalSysTelemetryCounters;
+
+/* Optional kernel/observer log sink exported by sweetgl.dylib (metal_gallium_kms.c). */
+SWEET_METAL_GALLIUM_API void sweetgl_metal_gallium_log_sys_line(const char *line);
 
 typedef int (*SweetMetalRtGlesComputeFn)(void *user_data,
                                          const SweetShaderBufferBinding *bindings,
@@ -171,6 +177,13 @@ typedef struct SweetMetalRuntimeOps {
                                   const SweetShaderSamplerBinding *samplers,
                                   uint32_t sampler_count,
                                   uint32_t *sequence);
+    int (*gallium_blit_copy_texture)(const SweetMetalBlitCopyTexture *copy,
+                                     uint32_t *sequence);
+    int (*gallium_blit_fill_buffer)(const SweetShaderBufferBinding *destination,
+                                    uint64_t offset,
+                                    uint64_t size,
+                                    uint8_t value,
+                                    uint32_t *sequence);
 } SweetMetalRuntimeOps;
 
 static inline SweetMetalRuntimeOps sweet_metal_rt_default_ops(void)
@@ -182,6 +195,8 @@ static inline SweetMetalRuntimeOps sweet_metal_rt_default_ops(void)
     ops.gallium_draw_render = sweetgl_metal_gallium_draw_render;
     ops.gallium_draw_render_depth = sweetgl_metal_gallium_draw_render_depth;
     ops.gallium_draw_render_ex = sweetgl_metal_gallium_draw_render_ex;
+    ops.gallium_blit_copy_texture = sweetgl_metal_gallium_blit_copy_texture;
+    ops.gallium_blit_fill_buffer = sweetgl_metal_gallium_blit_fill_buffer;
     return ops;
 }
 
@@ -227,6 +242,7 @@ static inline void sweet_metal_sys_counters_reset(SweetMetalSysTelemetryCounters
     SWEET_RT_ATOMIC_STORE(c->fb_sten, 0u);
     SWEET_RT_ATOMIC_STORE(c->fb_inst, 0u);
     SWEET_RT_ATOMIC_STORE(c->fb_other, 0u);
+    SWEET_RT_ATOMIC_STORE(c->emitted_mask, 0u);
 }
 
 static inline void sweet_metal_sys_record_hit(SweetMetalSysTelemetryCounters *c, bool is_compute)
@@ -286,6 +302,70 @@ static inline size_t sweet_metal_sys_format_line(const char *mode,
         buf, buf_bytes,
         "SWEET METAL M7 SYS mode=%s sc_g=%llu sc_fb=%llu sr_g=%llu sr_fb=%llu fb=air:%llu,vdesc:%llu,fmt:%llu,mrt:%llu,msaa:%llu,sten:%llu,inst:%llu,other:%llu",
         mode ? mode : "?",
+        (unsigned long long)s->sc_g, (unsigned long long)s->sc_fb,
+        (unsigned long long)s->sr_g, (unsigned long long)s->sr_fb,
+        (unsigned long long)s->fb_air, (unsigned long long)s->fb_vdesc,
+        (unsigned long long)s->fb_fmt, (unsigned long long)s->fb_mrt,
+        (unsigned long long)s->fb_msaa, (unsigned long long)s->fb_sten,
+        (unsigned long long)s->fb_inst, (unsigned long long)s->fb_other);
+    if (n < 0) {
+        buf[0] = '\0';
+        return 0u;
+    }
+    return ((size_t)n >= buf_bytes) ? (buf_bytes - 1u) : (size_t)n;
+}
+
+/* M7-r2: Sanitize process name to <= 12 safe ASCII chars (basename only). */
+static inline void sweet_metal_sys_sanitize_proc_name(const char *raw, char out[13])
+{
+    if (!out) return;
+    const char *base = (raw && raw[0] != '\0') ? raw : "proc";
+    const char *slash = strrchr(base, '/');
+    if (slash && slash[1] != '\0') base = slash + 1;
+    size_t len = 0u;
+    for (size_t i = 0u; base[i] != '\0' && len < 12u; ++i) {
+        unsigned char ch = (unsigned char)base[i];
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-') {
+            out[len++] = (char)ch;
+        }
+    }
+    if (len == 0u) {
+        memcpy(out, "proc", 5u);
+    } else {
+        out[len] = '\0';
+    }
+}
+
+/* M7-r2: Rate-limited multi-process emission gate.
+ * Fires strictly once per power-of-4 threshold {1, 16, 64, 256} (hard cap <= 4 lines/process). */
+static inline bool sweet_metal_sys_should_emit(SweetMetalSysTelemetryCounters *c, uint64_t total)
+{
+    if (!c || total == 0u) return false;
+    uint64_t bit = 0u;
+    if (total == 1u)        bit = UINT64_C(1) << 0;
+    else if (total == 16u)  bit = UINT64_C(1) << 1;
+    else if (total == 64u)  bit = UINT64_C(1) << 2;
+    else if (total == 256u) bit = UINT64_C(1) << 3;
+    else return false;
+    uint64_t prev = SWEET_RT_ATOMIC_FETCH_OR(c->emitted_mask, bit);
+    return (prev & bit) == 0u;
+}
+
+/* M7-r2: Multi-process SWEET METAL M7 SYS formatter with p=<proc12>, strictly <= 180 B. */
+static inline size_t sweet_metal_sys_format_line_proc(const char *mode,
+                                                      const char *proc_name,
+                                                      const SweetMetalSysTelemetryStats *s,
+                                                      char *buf,
+                                                      size_t buf_bytes)
+{
+    if (!s || !buf || buf_bytes == 0u) return 0u;
+    char p12[13];
+    sweet_metal_sys_sanitize_proc_name(proc_name, p12);
+    int n = snprintf(
+        buf, buf_bytes,
+        "SWEET METAL M7 SYS mode=%s p=%s sc_g=%llu sc_fb=%llu sr_g=%llu sr_fb=%llu fb=air:%llu,vdesc:%llu,fmt:%llu,mrt:%llu,msaa:%llu,sten:%llu,inst:%llu,other:%llu",
+        mode ? mode : "?", p12,
         (unsigned long long)s->sc_g, (unsigned long long)s->sc_fb,
         (unsigned long long)s->sr_g, (unsigned long long)s->sr_fb,
         (unsigned long long)s->fb_air, (unsigned long long)s->fb_vdesc,
@@ -514,8 +594,8 @@ static inline SweetMetalFallbackReason sweet_metal_rt_render_draw_ex_check_reaso
     SweetMetalFallbackReason r = sweet_metal_rt_render_draw_depth_check_reason(pass, depth, draw);
     if (r != SWEET_MG_FB_NONE) return r;
     if (draw->primitive > 4u) return SWEET_MG_FB_OTHER;
+    if (draw->instances == 0u || draw->instances > 65535u) return SWEET_MG_FB_INST;
     if (indexed && indexed->index_buffer_handle != 0u) {
-        if (draw->instances > 1u || indexed->base_instance != 0u) return SWEET_MG_FB_INST;
         if (indexed->index_type > 1u || indexed->index_count == 0u) return SWEET_MG_FB_OTHER;
         uint64_t idx_size = (indexed->index_type == 0u) ? 2u : 4u;
         if ((indexed->index_buffer_offset % idx_size) != 0u ||
@@ -791,6 +871,60 @@ static inline int sweet_metal_rt_render_draw(
         ops, counters, gallium_pipe, gles_fn, gles_ud,
         pass, NULL, draw, buffers, buffer_count,
         textures, texture_count, samplers, sampler_count, sequence);
+}
+
+/* M7-r2: Native Gallium MTLBlitCommandEncoder eligibility & dispatch helpers. */
+static inline bool sweet_metal_rt_blit_2d_format_supported(uint32_t mtl_format)
+{
+    switch (mtl_format) {
+    case 70u: /* MTLPixelFormatRGBA8Unorm */
+    case 71u: /* MTLPixelFormatRGBA8Unorm_sRGB */
+    case 80u: /* MTLPixelFormatBGRA8Unorm */
+    case 81u: /* MTLPixelFormatBGRA8Unorm_sRGB */
+        return true;
+    default:
+        return false;
+    }
+}
+
+static inline bool sweet_metal_rt_blit_copy_texture_eligible(const SweetMetalBlitCopyTexture *copy)
+{
+    if (!copy || copy->width == 0u || copy->height == 0u || copy->depth != 1u)
+        return false;
+    if (copy->source_slice != 0u || copy->destination_slice != 0u ||
+        copy->source_z != 0u || copy->destination_z != 0u)
+        return false;
+    if (copy->source.format != copy->destination.format ||
+        !sweet_metal_rt_blit_2d_format_supported(copy->source.format))
+        return false;
+    return true;
+}
+
+static inline int sweet_metal_rt_blit_copy_texture(const SweetMetalRuntimeOps *ops,
+                                                   const SweetMetalBlitCopyTexture *copy,
+                                                   uint32_t *sequence)
+{
+    if (!ops || !ops->gallium_blit_copy_texture || !copy)
+        return SWEET_MG_FALLBACK_GLES;
+    if (!sweet_metal_rt_blit_copy_texture_eligible(copy))
+        return SWEET_MG_FALLBACK_GLES;
+    return ops->gallium_blit_copy_texture(copy, sequence);
+}
+
+static inline int sweet_metal_rt_blit_fill_buffer(const SweetMetalRuntimeOps *ops,
+                                                  const SweetShaderBufferBinding *destination,
+                                                  uint64_t offset,
+                                                  uint64_t size,
+                                                  uint8_t value,
+                                                  uint32_t *sequence)
+{
+    if (!ops || !ops->gallium_blit_fill_buffer || !destination || size == 0u)
+        return SWEET_MG_FALLBACK_GLES;
+    if (offset > destination->bytes || size > destination->bytes - offset)
+        return SWEET_MG_ERR_INVALID_ARG;
+    if (offset > UINT32_MAX || size > UINT32_MAX || (offset + size) > UINT32_MAX)
+        return SWEET_MG_FALLBACK_GLES;
+    return ops->gallium_blit_fill_buffer(destination, offset, size, value, sequence);
 }
 
 static inline size_t sweet_metal_rt_format_stats_line(const char *mode,

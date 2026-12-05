@@ -488,9 +488,9 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
     _draw.scissor_x=(uint32_t)r.x;_draw.scissor_y=(uint32_t)r.y;_draw.scissor_width=(uint32_t)r.width;_draw.scissor_height=(uint32_t)r.height;}
 - (void)setCullMode:(MTLCullMode)cull{if(_ended || cull>MTLCullModeBack)[NSException raise:NSInvalidArgumentException format:@"Invalid cull state"];_draw.cull=(uint32_t)cull;}
 - (void)setFrontFacingWinding:(MTLWinding)winding{if(_ended || winding>MTLWindingCounterClockwise)[NSException raise:NSInvalidArgumentException format:@"Invalid winding state"];_draw.winding=(uint32_t)winding;}
-- (void)drawPrimitives:(MTLPrimitiveType)primitive vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances
+- (void)drawPrimitives:(MTLPrimitiveType)primitive vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance
 {
-    if(_ended || !_pipeline || primitive>MTLPrimitiveTypeTriangleStrip || !count || start>1048576 || count>1048576-start || !instances || instances>65535 || count>16777216/instances)
+    if(_ended || !_pipeline || primitive>MTLPrimitiveTypeTriangleStrip || !count || start>1048576 || count>1048576-start || !instances || instances>65535 || count>16777216/instances || baseInstance>UINT32_MAX)
         [NSException raise:NSInvalidArgumentException format:@"Invalid Metal draw range/state"];
     if(_pipeline->_depthFormat!=(_depthTarget?_depthTarget.pixelFormat:MTLPixelFormatInvalid))
         [NSException raise:NSInvalidArgumentException format:@"Metal pipeline depth format differs from attachment"];
@@ -502,7 +502,7 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
     _stencilPass.state=_depthState;
     _draw.primitive=(uint32_t)primitive;_draw.first=(uint32_t)start;_draw.count=(uint32_t)count;_draw.instances=(uint32_t)instances;
     @autoreleasepool{NSData *pass=[NSData dataWithBytes:&_pass length:sizeof(_pass)],*draw=[NSData dataWithBytes:&_draw length:sizeof(_draw)];
-        if(![_commands appendOperation:@{@"renderPipeline":_pipeline,@"target":_target,@"targets":_targets,@"pass":pass,@"draw":draw,@"memoryless":_memorylessBindings,@"samples":@(_samples),@"sampleMask":@(_sampleMask),
+        if(![_commands appendOperation:@{@"renderPipeline":_pipeline,@"target":_target,@"targets":_targets,@"pass":pass,@"draw":draw,@"baseInstance":@((uint32_t)baseInstance),@"memoryless":_memorylessBindings,@"samples":@(_samples),@"sampleMask":@(_sampleMask),
             @"depthTarget":_depthTarget?(id)_depthTarget:[NSNull null],@"depthPass":[NSData dataWithBytes:&_depthPass length:sizeof(_depthPass)],
             @"stencilTarget":_stencilTarget?(id)_stencilTarget:[NSNull null],@"stencilPass":[NSData dataWithBytes:&_stencilPass length:sizeof(_stencilPass)],
             @"vertexBuffers":[NSDictionary dictionaryWithDictionary:_vertexBuffers],@"fragmentBuffers":[NSDictionary dictionaryWithDictionary:_fragmentBuffers],
@@ -513,7 +513,8 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
     if(_depthTarget)_depthPass.load_action=MTLLoadActionLoad;
     if(_stencilTarget)_stencilPass.load_action=MTLLoadActionLoad;
 }
-- (void)drawPrimitives:(MTLPrimitiveType)p vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count{[self drawPrimitives:p vertexStart:start vertexCount:count instanceCount:1];}
+- (void)drawPrimitives:(MTLPrimitiveType)primitive vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances{[self drawPrimitives:primitive vertexStart:start vertexCount:count instanceCount:instances baseInstance:0];}
+- (void)drawPrimitives:(MTLPrimitiveType)p vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count{[self drawPrimitives:p vertexStart:start vertexCount:count instanceCount:1 baseInstance:0];}
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitive indexCount:(NSUInteger)indexCount indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)indexBufferOffset instanceCount:(NSUInteger)instances baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance
 {
     uint64_t idxSize=(indexType==MTLIndexTypeUInt16)?2u:(indexType==MTLIndexTypeUInt32?4u:0u);
@@ -624,22 +625,26 @@ static NSError *execute_metal_render(NSDictionary *operation,id<MTLDevice> devic
         bindings=operation[stage==1?@"vertexSamplers":@"fragmentSamplers"];for(NSNumber *key in bindings){auto sampler=(SweetMTLSampler *)bindings[key];
             if(s>=16 || ![sampler isKindOfClass:[SweetMTLSampler class]] || sampler.device!=device)return metal_queue_error(@"Render sampler owner invalid");
             samplers[s]=sampler->_binding;samplers[s].index=key.unsignedIntValue;samplers[s].stage=stage;++s;}}
-    SweetRenderIndexedDraw indexed={};bool hasIndexed=false;
+    SweetRenderIndexedDraw indexed={};bool hasIndexed=false,hasBaseInstance=false;
     NSData *idxData=operation[@"indexed"];SweetMTLBuffer *idxBuf=(SweetMTLBuffer *)operation[@"indexBuffer"];
     if(idxData || idxBuf){
         if(![idxBuf isKindOfClass:[SweetMTLBuffer class]] || idxBuf.device!=device || idxData.length!=sizeof(indexed))return metal_queue_error(@"Render index buffer snapshot invalid");
         memcpy(&indexed,idxData.bytes,sizeof(indexed));
         if(indexed.index_buffer_handle!=idxBuf->_backing.handle)return metal_queue_error(@"Render index buffer handle differs from retained backing");
         hasIndexed=true;
+    }else if(operation[@"baseInstance"]){
+        uint32_t bi=[operation[@"baseInstance"] unsignedIntValue];
+        if(bi!=0u){indexed.base_instance=bi;hasBaseInstance=true;}
     }
+    const SweetRenderIndexedDraw *idxArg=(hasIndexed || hasBaseInstance)?&indexed:nullptr;
     int result=-1;
     if(pipeline->_galliumProgram){
         SweetMetalFallbackReason dyn_r=(samples!=1)?SWEET_MG_FB_MSAA:(stencil?SWEET_MG_FB_STEN:(n>16u?SWEET_MG_FB_OTHER:
-            sweet_metal_rt_render_draw_ex_check_reason(&pass,depth?&depthPass:nullptr,&draw,hasIndexed?&indexed:nullptr,nullptr,0u,textures,t,samplers,s)));
+            sweet_metal_rt_render_draw_ex_check_reason(&pass,depth?&depthPass:nullptr,&draw,idxArg,nullptr,0u,textures,t,samplers,s)));
         if(dyn_r==SWEET_MG_FB_NONE){
             SweetShaderBufferBinding norm_bufs[16]={};
             sweet_metal_rt_normalize_gallium_buffers(buffers,n,norm_bufs);
-            result=sweetgl_metal_gallium_draw_render_ex(pipeline->_galliumProgram,&pass,depth?&depthPass:nullptr,&draw,hasIndexed?&indexed:nullptr,norm_bufs,n,nullptr,0u,textures,t,samplers,s,sequence);
+            result=sweetgl_metal_gallium_draw_render_ex(pipeline->_galliumProgram,&pass,depth?&depthPass:nullptr,&draw,idxArg,norm_bufs,n,nullptr,0u,textures,t,samplers,s,sequence);
             if(result==0){SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.render_gallium_hits);
                 sweet_metal_sys_record_hit(&g_sweet_metal_sys_counters,false);sweet_metal_sys_maybe_log();}
             else{SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.render_fallbacks);

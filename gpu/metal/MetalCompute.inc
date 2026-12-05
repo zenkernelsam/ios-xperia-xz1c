@@ -12,9 +12,10 @@ static void sweet_metal_sys_maybe_log(void)
     if(sweetgl_metal_select_backend_policy(nullptr)!=SWEET_MG_BACKEND_GALLIUM)return;
     SweetMetalSysTelemetryStats s=sweet_metal_sys_counters_snapshot(&g_sweet_metal_sys_counters);
     uint64_t total=s.sc_g+s.sc_fb+s.sr_g+s.sr_fb;
-    if(total==1u || total==8u || total==32u || (total>0u && (total&63u)==0u)){
+    if(sweet_metal_sys_should_emit(&g_sweet_metal_sys_counters,total)){
         char line[180]={0};
-        sweet_metal_sys_format_line("gallium",&s,line,sizeof(line));
+        sweet_metal_sys_format_line_proc("gallium",getprogname(),&s,line,sizeof(line));
+        sweetgl_metal_gallium_log_sys_line(line);
         fprintf(stderr,"%s\n",line);
     }
 }
