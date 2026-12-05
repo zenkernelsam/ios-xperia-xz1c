@@ -9,10 +9,12 @@
 #include "util/u_inlines.h"
 #include "drm-uapi/drm_fourcc.h"
 #include "sweet_drm.h"
+#include "gallium_m5_smoke_air.h"
 #include <pthread.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static pthread_mutex_t g_kms_ready_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -166,6 +168,13 @@ int sweetgl_metal_gallium_ensure_ready(void)
 
 extern uint32_t sweetgl_selftest_state(void);
 
+static uint64_t gallium_now_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)(ts.tv_nsec / 1000);
+}
+
 static void *gallium_m5_smoke_thread(void *arg)
 {
     (void)arg;
@@ -181,23 +190,69 @@ static void *gallium_m5_smoke_thread(void *arg)
     if (pol != SWEET_MG_BACKEND_GALLIUM)
         return NULL;
     int ready_rc = sweetgl_metal_gallium_ensure_ready();
-    bool is_init = sweetgl_metal_gallium_is_initialized();
-    SweetMetalGalliumStats stats;
-    memset(&stats, 0, sizeof(stats));
-    int stats_rc = sweetgl_metal_gallium_get_stats(&stats);
+
+    int comp_rc = -99, disp_rc = -99, alloc_rc = -99;
+    uint32_t match = 0u, guard = 0u, seq = 0u;
+    uint32_t o0 = 0u, o1 = 0u, o2 = 0u, o63 = 0u;
+    uint64_t comp_us = 0u, disp_us = 0u;
+    char errbuf[128] = { 0 };
+
+    if (ready_rc == SWEET_MG_OK) {
+        const uint32_t lsz[3] = { 1u, 1u, 1u };
+        SweetMetalGalliumComputePipeline *add7_pipe = NULL;
+        uint64_t t0 = gallium_now_us();
+        comp_rc = sweetgl_metal_air_compute_create(
+            k_gallium_m5_basic_air, sizeof(k_gallium_m5_basic_air),
+            "add_seven", lsz, &add7_pipe, errbuf, sizeof(errbuf));
+        comp_us = gallium_now_us() - t0;
+        if (comp_rc == SWEET_MG_OK && add7_pipe) {
+            SweetMetalBacking backing;
+            memset(&backing, 0, sizeof(backing));
+            alloc_rc = sweetgl_metal_buffer_allocate(80u * 4u, &backing);
+            if (alloc_rc == 0 && backing.contents && backing.handle) {
+                uint32_t *words = (uint32_t *)backing.contents;
+                for (uint32_t i = 0u; i < 64u; ++i) words[i] = 100u + i;
+                for (uint32_t i = 64u; i < 80u; ++i) words[i] = 0xCAFE0000u + i;
+                (void)sweetgl_metal_buffer_synchronize(backing.handle);
+                SweetShaderBufferBinding b;
+                memset(&b, 0, sizeof(b));
+                b.handle = backing.handle;
+                b.index = 0u;
+                b.offset = 0u;
+                b.bytes = 80u * 4u;
+                const uint32_t groups[3] = { 64u, 1u, 1u };
+                uint64_t t1 = gallium_now_us();
+                disp_rc = sweetgl_metal_gallium_dispatch_compute(add7_pipe, &b, 1u, groups, &seq);
+                disp_us = gallium_now_us() - t1;
+                (void)sweetgl_metal_buffer_synchronize(backing.handle);
+                for (uint32_t i = 0u; i < 64u; ++i)
+                    if (words[i] == 107u + i) ++match;
+                for (uint32_t i = 64u; i < 80u; ++i)
+                    if (words[i] == 0xCAFE0000u + i) ++guard;
+                o0 = words[0]; o1 = words[1]; o2 = words[2]; o63 = words[63];
+                (void)sweetgl_metal_buffer_release(backing.handle);
+            }
+            sweetgl_metal_air_compute_destroy(add7_pipe);
+        }
+    }
+
     /* Negative Contract-7 / invalid-AIR probe to verify safe fallback-to-GLES without crash. */
     const uint8_t bad_air[4] = { 0x42u, 0x43u, 0x00u, 0x00u };
     const uint32_t lsz[3] = { 1u, 1u, 1u };
     SweetMetalGalliumComputePipeline *pipe = NULL;
-    char errbuf[96] = { 0 };
+    char perr[64] = { 0 };
     int probe_rc = sweetgl_metal_air_compute_create_with_fc(
-        bad_air, sizeof(bad_air), "smoke_invalid", lsz, NULL, 0u, &pipe, errbuf, sizeof(errbuf));
+        bad_air, sizeof(bad_air), "smoke_invalid", lsz, NULL, 0u, &pipe, perr, sizeof(perr));
     if (pipe)
         sweetgl_metal_air_compute_destroy(pipe);
-    sweet_drm_log("SWEET GALLIUM M5 SMOKE pol=%d(%s) ready=%d init=%d st_rc=%d drv=%s ref=%u inv=%d probe=%d fb=%llu",
-                  (int)pol, pol_name ? pol_name : "?", ready_rc, is_init ? 1 : 0, stats_rc,
+    SweetMetalGalliumStats stats;
+    memset(&stats, 0, sizeof(stats));
+    (void)sweetgl_metal_gallium_get_stats(&stats);
+    sweet_drm_log("SWEET GALLIUM M5 COMPUTE pol=%d(%s) ready=%d drv=%s comp=%d alloc=%d disp=%d match=%u/64 guard=%u/16 out=%u,%u,%u,%u seq=%u cus=%llu dus=%llu probe=%d fb=%llu",
+                  (int)pol, pol_name ? pol_name : "?", ready_rc,
                   stats.driver_name[0] ? stats.driver_name : "none",
-                  stats.init_refcount, stats.driver_supports_invalidate_resource ? 1 : 0,
+                  comp_rc, alloc_rc, disp_rc, match, guard, o0, o1, o2, o63, seq,
+                  (unsigned long long)comp_us, (unsigned long long)disp_us,
                   probe_rc, (unsigned long long)stats.fallback_to_gles_count);
     return NULL;
 }
