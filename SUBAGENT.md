@@ -109,13 +109,14 @@ python -B --version
 
 ## 5. 当前黄金基线指针（2026-12-05）
 
-- **最新实机全绿基线**：Gallium `M5-r3c` 双轮实机闭环 PASS（`reproducibility/gallium-m5-r3c-actual-observation-20261205.json`）
+- **最新实机全绿基线**：Gallium `M6-r1` 真 Metal API 垂直切片双轮实机闭环 PASS（`reproducibility/gallium-m6-r1-actual-observation-20261205.json`）
 - **`v739` 冻结复用内核**：`build/wave2-stage2-v739-r2-20261205/kernel.wave2-stage2.macho`（`20,727,480 B`，SHA256 `91d10a6e11eee6c2cc49525bdb77142fa62c58afaddc426f5ec16ab8e409a30b`）
-- **最新共存版 `glram.zblob`（M5-r3c）**：`build/gallium-m5-r3c-20261205/ram/glram.zblob`（`4,323,479 B` = `4.123 MiB`，SHA256 `509d14d0735c5dca90b4466317959ba11eb45eabb58a97e06911c4900b239c50`，`sweetgl.dylib` `9a73c2eb…` / `fnv=f0ef39fcd4a7ec78`，保留 `/dev/sglram/w` 壁纸 `f2052303…`）
-- **Gallium M5 里程碑状态**：
+- **最新共存版 `glram.zblob`（M6-r1）**：`build/gallium-m6-r1-20261205/ram/glram.zblob`（`4,325,676 B` = `4.125 MiB`，SHA256 `b49750f8c15ce2ad043fdb8068fb17d1400039edf2966e5a61e26119ac222ee9`，`sweetgl.dylib` `340d7156…` / `fnv=8ee6a8e848b1b738`，保留 `/dev/sglram/w` 壁纸 `f2052303…`）
+- **Gallium M5 / M6 里程碑状态**：
   - `M5-r1`：Opt-in Gallium `pipe_context` 实机 `drv=FD540` 初始化与安全回退 PASS。
   - `M5-r2`：真机 `FD540` Metal AIR Compute 闭环全绿 PASS（`match=64/64 guard=16/16 out=107,108,109,170`）。
   - `M5-r3c`：**真机 `FD540` Graphics `px_match=5/5`（`center_rgba=129,126,127,255`, `vs_us=73441`, `fs_us=3978`）+ Compute `match=64/64` 双管线全绿闭环 PASS**，9 项 GLES + `CA MATRIX` + `v739` 全硬件 + 150s 扫描帧零回归、`dropped=0`。
-- **最新离线预验补丁路径（均 100% PASS，零主仓污染）**：
-  - `build/gallium-m6-metal-api-prep-20261205/0001-gallium-m6-metal-api-vertical-slice.patch`（`25,294 B`，SHA256 `d7ea2747…`）
-  - `build/gallium-m6-a540-vs-ubo-prep-20261205/0001-gallium-m6-a540-vs-ro-ssbo-to-ubo.patch`（`18,573 B`，SHA256 `5ee29652b64be4e063d71e21886bbefd6eea0ab5361b9dd46337f47c216f1cbd`，已在 `M5-r3c` 真机实证通过）
+  - `M6-r1`：**真机 `FD540` Metal API 垂直切片双轮闭环全绿 PASS**（`SWEET METAL M6 RT mode=gallium cg=2 ce=1 cfb=1 rg=1 re=5 rfb=4 rdfb=1 c_ok=2/2 r_px=5/5 fsn=1 fb=air:2,blend:1,depth:1,msaa:1,cull:1`），`M5 COMPUTE 64/64` + `M5-R3 GFX 5/5` + 9 项 GLES + `CA MATRIX` + `v739` 全硬件 + 150s 扫描帧全零回归、`dropped=0`。
+- **已合入实证通过补丁**：
+  - `build/gallium-m6-metal-api-prep-20261205/0001-gallium-m6-metal-api-vertical-slice.patch`（`25,294 B`，SHA256 `d7ea2747…`，已在 `M6-r1` 真机实证通过）
+  - `build/gallium-m6-a540-vs-ubo-prep-20261205/0001-gallium-m6-a540-vs-ro-ssbo-to-ubo.patch`（`18,573 B`，SHA256 `5ee29652…`，已在 `M5-r3c` / `M6-r1` 真机实证通过）
