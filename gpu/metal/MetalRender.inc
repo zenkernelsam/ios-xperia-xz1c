@@ -554,10 +554,10 @@ static NSError *execute_metal_render(NSDictionary *operation,id<MTLDevice> devic
             if(s>=16 || ![sampler isKindOfClass:[SweetMTLSampler class]] || sampler.device!=device)return metal_queue_error(@"Render sampler owner invalid");
             samplers[s]=sampler->_binding;samplers[s].index=key.unsignedIntValue;samplers[s].stage=stage;++s;}}
     int result=-1;
-    if(pipeline->_galliumProgram && sweet_metal_rt_render_draw_eligible(&pass,&draw) && n<=16u){
+    if(pipeline->_galliumProgram && samples==1 && !stencil && sweet_metal_rt_render_draw_depth_eligible(&pass,depth?&depthPass:nullptr,&draw) && n<=16u){
         SweetShaderBufferBinding norm_bufs[16]={};
         sweet_metal_rt_normalize_gallium_buffers(buffers,n,norm_bufs);
-        result=sweetgl_metal_gallium_draw_render(pipeline->_galliumProgram,&pass,&draw,norm_bufs,n,textures,t,samplers,s,sequence);
+        result=sweetgl_metal_gallium_draw_render_depth(pipeline->_galliumProgram,&pass,depth?&depthPass:nullptr,&draw,norm_bufs,n,textures,t,samplers,s,sequence);
         if(result==0)SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.render_gallium_hits);
         else SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.render_fallbacks);
     }else if(pipeline->_galliumProgram){SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.render_dynamic_fallbacks);}

@@ -61,7 +61,7 @@ printf '_sweetgl_metal_texture_mipmaps\n' >> "$O/exports.txt"
 printf '_sweetgl_metal_program_cache_state\n_sweetgl_metal_program_cache_prime\n_sweetgl_program_binary_identity\n' >> "$O/exports.txt"
 printf '_sweetgl_ir3_cache_enabled\n_sweetgl_ir3_cache_get\n_sweetgl_ir3_cache_put\n_sweetgl_ir3_cache_digest\n_sweetgl_ir3_cache_accepted\n_sweetgl_ir3_cache_rejected\n_sweetgl_ir3_cache_stats\n' >> "$O/exports.txt"
 printf '_sweetgl_metal_select_backend_policy\n_sweetgl_metal_gallium_backend_name\n_sweetgl_metal_gallium_init_from_screen\n_sweetgl_metal_gallium_shutdown\n_sweetgl_metal_gallium_is_initialized\n_sweetgl_metal_gallium_set_resource_hooks\n_sweetgl_metal_gallium_get_stats\n_sweetgl_metal_gallium_ensure_ready\n' >> "$O/exports.txt"
-printf '_sweetgl_metal_air_compute_create\n_sweetgl_metal_air_compute_create_with_fc\n_sweetgl_metal_air_compute_destroy\n_sweetgl_metal_air_render_create\n_sweetgl_metal_air_render_create_with_fc\n_sweetgl_metal_air_render_destroy\n_sweetgl_metal_gallium_dispatch_compute\n_sweetgl_metal_gallium_draw_render\n' >> "$O/exports.txt"
+printf '_sweetgl_metal_air_compute_create\n_sweetgl_metal_air_compute_create_with_fc\n_sweetgl_metal_air_compute_destroy\n_sweetgl_metal_air_render_create\n_sweetgl_metal_air_render_create_with_fc\n_sweetgl_metal_air_render_destroy\n_sweetgl_metal_gallium_dispatch_compute\n_sweetgl_metal_gallium_draw_render\n_sweetgl_metal_gallium_draw_render_depth\n' >> "$O/exports.txt"
 xcrun -sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=16.0 \
 	-dynamiclib -dead_strip -Wl,-undefined,dynamic_lookup -Wl,-not_for_dyld_shared_cache \
 	-install_name /usr/lib/sweetgl.dylib -exported_symbols_list "$O/exports.txt" \

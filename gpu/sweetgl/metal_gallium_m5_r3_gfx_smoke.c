@@ -237,6 +237,7 @@ int sweetgl_metal_gallium_run_m5_r3_gfx_smoke(struct pipe_screen *screen,
     memset(&cfg, 0, sizeof(cfg));
     cfg.format = 70u; /* MTLPixelFormatRGBA8Unorm -> PIPE_FORMAT_R8G8B8A8_UNORM */
     cfg.color_mask = 1u;
+    cfg.write_mask = 0xFu;
     SweetMetalGalliumRenderPipeline *rpipe = NULL;
     char perr[128] = { 0 };
     int prc = sweetgl_metal_air_render_create(

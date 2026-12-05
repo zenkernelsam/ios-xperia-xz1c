@@ -1,19 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
-/* Gallium M6: Cross-platform (iOS ObjC++ & Host C11/C++20) Metal API -> Gallium
- * vertical-slice runtime router with zero-GLES fast path and Contract-7 fallback.
- *
- * Guarantees:
- *   1) Default mode (SWEET_METAL_BACKEND unset or != "gallium"): 0 Gallium calls,
- *      100% identical behavior to legacy ESSL -> GLES3 path.
- *   2) Opt-in SWEET_METAL_BACKEND=gallium:
- *      - Compute (dispatchThreadgroups & dispatchThreads) and Render (drawPrimitives)
- *        execute directly on MetalGalliumBridge (pipe->launch_grid / pipe->draw_vbo)
- *        with 0 GLES calls when pipeline + draw state are compatible.
- *      - Contract-7 unsupported shaders or non-trivial render state (MSAA, depth/stencil,
- *        blending, partial write mask, culling, non-zero viewport origin) seamlessly
- *        fall back to GLES with atomic telemetry counters.
- *   3) Normalizes MetalRender.inc fragment buffer encoding (K + 8) into
- *      MetalGalliumBridge ABI (K | SWEET_MG_STAGE_FRAGMENT_BIT). */
+/* Gallium M6-r2: Cross-platform (iOS ObjC++ & Host C11/C++20) Metal API -> Gallium
+ * vertical-slice runtime router with zero-GLES fast path, fixed-function states
+ * (blending, write mask, culling, winding, viewport/scissor, Depth32Float), and
+ * honest Contract-7 fallback (MSAA, stencil, unsupported blend/AIR). */
 #pragma once
 
 #include <stdbool.h>
@@ -98,6 +87,17 @@ typedef struct SweetMetalRuntimeOps {
                                const SweetShaderSamplerBinding *samplers,
                                uint32_t sampler_count,
                                uint32_t *sequence);
+    int (*gallium_draw_render_depth)(SweetMetalGalliumRenderPipeline *pipeline,
+                                     const SweetRenderPass *pass,
+                                     const SweetRenderDepthPass *depth,
+                                     const SweetRenderDraw *draw,
+                                     const SweetShaderBufferBinding *buffers,
+                                     uint32_t buffer_count,
+                                     const SweetShaderTextureBinding *textures,
+                                     uint32_t texture_count,
+                                     const SweetShaderSamplerBinding *samplers,
+                                     uint32_t sampler_count,
+                                     uint32_t *sequence);
 } SweetMetalRuntimeOps;
 
 static inline SweetMetalRuntimeOps sweet_metal_rt_default_ops(void)
@@ -106,6 +106,7 @@ static inline SweetMetalRuntimeOps sweet_metal_rt_default_ops(void)
     ops.routing = sweet_metal_default_routing_ops();
     ops.gallium_dispatch_compute = sweetgl_metal_gallium_dispatch_compute;
     ops.gallium_draw_render = sweetgl_metal_gallium_draw_render;
+    ops.gallium_draw_render_depth = sweetgl_metal_gallium_draw_render_depth;
     return ops;
 }
 
@@ -152,37 +153,56 @@ static inline bool sweet_metal_rt_threads_to_groups(const uint32_t threads[3],
     return true;
 }
 
-/* Checks whether a Metal render pipeline config is eligible for M6 Gallium direct path.
- * Blending, partial color write masks, MSAA, depth, and stencil cleanly fall back to GLES. */
+/* Checks whether a Metal render pipeline config is eligible for M6-r2 Gallium direct path.
+ * Supports color blending (factors 0..14, ops 0..4), write masks (0..15), and Depth32Float (252).
+ * MSAA (samples != 1), stencil, and unsupported blend factors/ops cleanly fall back to GLES. */
 static inline bool sweet_metal_rt_render_pipeline_eligible(const SweetRenderPipelineConfig *config,
                                                            uint32_t raster_samples,
                                                            uint32_t depth_pixel_format,
                                                            uint32_t stencil_pixel_format)
 {
-    if (!config || raster_samples != 1u || depth_pixel_format != 0u || stencil_pixel_format != 0u)
+    if (!config || raster_samples != 1u || stencil_pixel_format != 0u)
+        return false;
+    if (depth_pixel_format != 0u && depth_pixel_format != 252u)
         return false;
     uint32_t mask = sweet_render_color_mask(config);
     if (mask == 0u) return false;
     for (unsigned i = 0u; i < SWEET_METAL_COLOR_TARGETS; ++i) {
         if ((mask & (1u << i)) == 0u) continue;
         SweetRenderColorConfig cc = sweet_render_color(config, i);
-        if (cc.blend_enabled != 0u) return false;
-        if (cc.write_mask != 0u && cc.write_mask != 0xFu) return false;
+        if (cc.write_mask > 0xFu) return false;
+        if (cc.blend_enabled != 0u) {
+            if (cc.source_rgb > 14u || cc.destination_rgb > 14u ||
+                cc.source_alpha > 14u || cc.destination_alpha > 14u ||
+                cc.operation_rgb > 4u || cc.operation_alpha > 4u)
+                return false;
+        }
     }
     return true;
 }
 
-/* Checks whether dynamic encoder draw state is compatible with M6 Gallium direct path. */
+/* Checks whether dynamic encoder draw + optional depth state is compatible with M6-r2 Gallium direct path. */
+static inline bool sweet_metal_rt_render_draw_depth_eligible(const SweetRenderPass *pass,
+                                                             const SweetRenderDepthPass *depth,
+                                                             const SweetRenderDraw *draw)
+{
+    if (!pass || !draw) return false;
+    if (draw->cull > 2u || draw->winding > 1u) return false;
+    if (draw->x < 0.0 || draw->y < 0.0 || draw->width < 0.0 || draw->height < 0.0) return false;
+    if (draw->znear < 0.0 || draw->znear > 1.0 || draw->zfar < 0.0 || draw->zfar > 1.0) return false;
+    if (depth) {
+        if (depth->target.format != 252u) return false;
+        if (depth->load_action > 2u || depth->store_action > 1u) return false;
+        if (depth->state.compare > 7u || depth->state.write > 1u) return false;
+        if (depth->state.front.enabled != 0u || depth->state.back.enabled != 0u) return false;
+    }
+    return true;
+}
+
 static inline bool sweet_metal_rt_render_draw_eligible(const SweetRenderPass *pass,
                                                        const SweetRenderDraw *draw)
 {
-    if (!pass || !draw) return false;
-    if (draw->cull != 0u) return false;
-    if (draw->x != 0.0 || draw->y != 0.0) return false;
-    if (draw->scissor_x != 0u || draw->scissor_y != 0u) return false;
-    if (draw->scissor_width != 0u && draw->scissor_width != pass->target.width) return false;
-    if (draw->scissor_height != 0u && draw->scissor_height != pass->target.height) return false;
-    return true;
+    return sweet_metal_rt_render_draw_depth_eligible(pass, NULL, draw);
 }
 
 /* Converts MetalRender.inc buffer index encoding (VS: 0..7, FS: 8..15) into
@@ -279,26 +299,31 @@ static inline SweetMetalRoutingDecision sweet_metal_rt_render_prepare(
     return dec;
 }
 
-static inline int sweet_metal_rt_render_draw(
+static inline int sweet_metal_rt_render_draw_depth(
     const SweetMetalRuntimeOps *ops, SweetMetalRuntimeCounters *counters,
     SweetMetalGalliumRenderPipeline *gallium_pipe,
     SweetMetalRtGlesRenderFn gles_fn, void *gles_ud,
-    const SweetRenderPass *pass, const SweetRenderDraw *draw,
+    const SweetRenderPass *pass, const SweetRenderDepthPass *depth, const SweetRenderDraw *draw,
     const SweetShaderBufferBinding *buffers, uint32_t buffer_count,
     const SweetShaderTextureBinding *textures, uint32_t texture_count,
     const SweetShaderSamplerBinding *samplers, uint32_t sampler_count,
     uint32_t *sequence)
 {
-    if (gallium_pipe && ops && ops->gallium_draw_render) {
-        if (sweet_metal_rt_render_draw_eligible(pass, draw) && buffer_count <= 16u) {
+    if (gallium_pipe && ops && (ops->gallium_draw_render_depth || (!depth && ops->gallium_draw_render))) {
+        if (sweet_metal_rt_render_draw_depth_eligible(pass, depth, draw) && buffer_count <= 16u) {
             SweetShaderBufferBinding norm[16];
             if (buffer_count > 0u && buffers) {
                 sweet_metal_rt_normalize_gallium_buffers(buffers, buffer_count, norm);
             }
-            int rc = ops->gallium_draw_render(
-                gallium_pipe, pass, draw,
-                (buffer_count > 0u && buffers) ? norm : NULL, buffer_count,
-                textures, texture_count, samplers, sampler_count, sequence);
+            int rc = ops->gallium_draw_render_depth
+                ? ops->gallium_draw_render_depth(
+                      gallium_pipe, pass, depth, draw,
+                      (buffer_count > 0u && buffers) ? norm : NULL, buffer_count,
+                      textures, texture_count, samplers, sampler_count, sequence)
+                : ops->gallium_draw_render(
+                      gallium_pipe, pass, draw,
+                      (buffer_count > 0u && buffers) ? norm : NULL, buffer_count,
+                      textures, texture_count, samplers, sampler_count, sequence);
             if (rc == SWEET_MG_OK) {
                 if (counters) SWEET_RT_ATOMIC_INC(counters->render_gallium_hits);
                 return 0;
@@ -312,6 +337,22 @@ static inline int sweet_metal_rt_render_draw(
     if (counters) SWEET_RT_ATOMIC_INC(counters->render_gles_hits);
     return gles_fn(gles_ud, pass, draw, buffers, buffer_count, textures, texture_count,
                    samplers, sampler_count, sequence);
+}
+
+static inline int sweet_metal_rt_render_draw(
+    const SweetMetalRuntimeOps *ops, SweetMetalRuntimeCounters *counters,
+    SweetMetalGalliumRenderPipeline *gallium_pipe,
+    SweetMetalRtGlesRenderFn gles_fn, void *gles_ud,
+    const SweetRenderPass *pass, const SweetRenderDraw *draw,
+    const SweetShaderBufferBinding *buffers, uint32_t buffer_count,
+    const SweetShaderTextureBinding *textures, uint32_t texture_count,
+    const SweetShaderSamplerBinding *samplers, uint32_t sampler_count,
+    uint32_t *sequence)
+{
+    return sweet_metal_rt_render_draw_depth(
+        ops, counters, gallium_pipe, gles_fn, gles_ud,
+        pass, NULL, draw, buffers, buffer_count,
+        textures, texture_count, samplers, sampler_count, sequence);
 }
 
 static inline size_t sweet_metal_rt_format_stats_line(const char *mode,
