@@ -1,0 +1,120 @@
+# SUBAGENT.md — Xperia XZ1 Compact (`lilac`) 子代理快速上手手册
+
+本手册面向新派发的工程子代理，读完即可直接开展构建、审计、真机验证与三端同步，无需二次摸索。详细历史与全量规范见 `AGENTS.md`、`docs/STATUS.md`、`docs/BUILD.md`、`docs/OPERATIONS.md`。
+
+## 1. 仓库与环境速查
+
+| 项目 | 精确路径 / 标识 |
+| --- | --- |
+| Windows 正式仓库 | `D:/Desktop/Git/ios-xperia-xz1c` |
+| Coding Tools MCP Workspace | `workspace_id: e8c8cb3173fe44eebf1ee8355b5d2a41` |
+| Mac 远程仓库 | `ciscohe@CiscoMac.local:/Users/ciscohe/Desktop/ios-xperia-xz1c` |
+| Windows SSH 客户端 | `C:/Program Files/Git/usr/bin/ssh.exe`（必须 `-o StrictHostKeyChecking=yes`） |
+| Mac 自动构建暂停锁 | `~/xnu-autobuild.pause`（**必须保持存在**，严禁删除或恢复旧常驻构建器） |
+| Windows Python 3.12 | `C:\Users\Cisco He\AppData\Local\Programs\Python\Python312\python.exe` |
+| WSL 发行版与仓库挂载 | `Ubuntu-22.04`（`root`），`/mnt/d/Desktop/Git/ios-xperia-xz1c` |
+| WSL ARM64 iOS 16.0 工具链 | `/usr/bin/clang-24`、`/usr/bin/clang++-24`、`/usr/bin/ld64.lld-24`，`--target=arm64-apple-ios16.0 -isysroot /root/ios-sdk/iPhoneOS.sdk`，CommandLineTools `/opt/unixnu-linux/CommandLineTools/usr/bin` |
+| WSL Mesa / Gallium 路径 | Mesa 源码 `build/air-nir-a540-m1-20261204/mesa-host/src`（上游 `deps/mesa`）；Mesa iOS 生成头 `build/gallium-m2-part2-20261204/mesa-ios`；Gallium M4 源码与库 `build/gallium-m4-20261205/src/{air,m2,bridge}`、`build/gallium-m4-20261205/out-arm64/libmetal_gallium_m4_core.a`、`build/gallium-m4-20261205/scripts/build_arm64_m4.py` |
+| Mac Mesa 静态库归档 | `build/mesa-ir3-cache-r1`（及 `build/mesa-ios`） |
+
+**Windows 设备脚本 Python 3.12 PATH 前置**：
+```powershell
+$env:PATH = "C:\Users\Cisco He\AppData\Local\Programs\Python\Python312;C:\Users\Cisco He\AppData\Local\Programs\Python\Python312\Scripts;" + $env:PATH
+python -B --version
+```
+
+**Coding Tools MCP `exec_command` 注意事项**：
+- 命令字符串禁止包含 shell 组合语法（`;` `&` `|` `>` `<` `` ` `` `$(` `${` 或换行）；多步操作写脚本文件执行。
+- 长耗时任务使用 `yield_time_ms: 0` + `read_output` 轮询、`kill_session` 收尾。
+- 禁止永久删除文件；废弃文件一律移入原生回收站（Windows/WSL 进 Windows 回收站，Mac 进 Finder Trash）。
+
+## 2. 真机刷机与观测标准流程
+
+### 2.1 核心工具（`tools/device/`）
+- **前置/后置只读 fastboot 健康观测**：
+  ```powershell
+  python -B tools/device/observe_fastboot.py --output "$env:TEMP\fastboot-health-<tag>"
+  ```
+  要求连续 `>= 30s` 健康，`download_commands=0 / boot_commands=0 / reset_commands=0`。
+- **打包试运行 Bundle**：
+  ```powershell
+  # Round 1: 新 RAM 自身 CPU 准入（默认 gles，0 行 Gallium）
+  python -B tools/device/package_trial.py ramcpu --kernel build/<kernel> --ram build/<ram-dir> --output build/<tag>/ramcpu-r1
+  # Round 2: Gallium opt-in 实机验证（--gallium-backend）
+  python -B tools/device/package_trial.py gpu --kernel build/<kernel> --ram build/<ram-dir> --output build/<tag>/gpu-gallium-r2 --gallium-backend --screen-after150
+  ```
+- **离线审计与实机投递（默认 offline，加 `--live` 才下发）**：
+  ```powershell
+  # Offline 审计（不触碰 USB/COM）
+  python -B tools/device/run_trial.py --bundle build/<tag>/ramcpu-r1 --directory "$env:TEMP\audit-r1" --private-evidence <private-dir>
+  # Live 单发（每个目录必须全新不存在，位于 Windows TEMP）
+  python -B tools/device/run_trial.py --bundle build/<tag>/ramcpu-r1 --directory "$env:TEMP\live-r1" --private-evidence <private-dir> --live
+  ```
+  GPU 轮需补充 `--owner-evidence`、`--ready-evidence`、`--rpm-evidence`、`--cpu-evidence`（有 Metal/short registry/PNG 时再加对应先验参数）。
+- **独立后台单发监督器**：
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File tools/device/start_trial.ps1 -Request <request.json> -Directory "$env:TEMP\launch-<tag>"
+  ```
+- **UI 触控与扫描帧视觉自测**：
+  ```powershell
+  python -B tools/device/ui_selftest.py --run-dir <run-dir> --out-dir <out-dir> --token <token> --playbook <playbook.json> --com-port COM17
+  ```
+
+### 2.2 单次双轮验证规范与遇险铁律
+1. **Round 1（默认 `gles` 路径，`ramcpu`）**：验证 `inflate/mount/library read=0`、0 行 Gallium 日志、零回归、`dropped=0`、四阶段回退 + `>= 30s` fastboot 健康。
+2. **Round 2（`--gallium-backend`，`gpu`）**：携带 Round 1 `--cpu-evidence` 离线审计通过后单发，验证目标 Gallium 指标 + 9 项 GLES + `CA MATRIX` + `v739` 全硬件 + 150s 扫描帧零回归、`dropped=0`、四阶段回退 + `>= 30s` fastboot 健康 + 0 残留 worker。
+3. **四阶段安全回退**：仅在当前 `LIVE` 匹配本轮 `token` 时发送回程指令，必须逐项观察到 `ACK → DRAIN → RESET → FINAL_DRAIN`（PON 仅 `0x06`），随后独立确认 `>= 30s` fastboot 健康且旧 worker 退出，才可开始下一轮。
+4. **`xperable test4` heap drift 遇险即停**：若 `xperable` / ABL guard 或 `test4` 报错，**立即停止并回报**，**绝不重发失败包**，也不得换 token 重试同一失败；需物理重进蓝灯 fastboot 后重新打包执行。
+
+## 3. Mac 侧 `sweetgl.dylib` / `glram.zblob` 构建与签名流水线
+
+1. **同步 ARM64 静态库到 Mac**（如需更新 Gallium 核心）：将 WSL 编译产物 `libmetal_gallium_m4_core.a`（`-Wall -Wextra -Werror` 0 warning）及对应头文件同步至 Mac 隔离目录。
+2. **编译与签名 `sweetgl.dylib`**：
+   - 入口：`gpu/sweetgl/build.sh`（支持 `SWEETGL_MESA_SOURCE`、`SWEETGL_MESA_BUILD`、`SWEETGL_OUTPUT`、`SWEETGL_METAL_GALLIUM_CORE`、`SWEETGL_METAL_GALLIUM_INC`、`SWEETGL_METAL_AIR_INC`）或封装脚本 `tools/build/build_frontend_trial.py --mesa-build build/mesa-ir3-cache-r1 --output build/<tag>/frontend`。
+   - 自动执行 `install_name_tool` 与 `codesign -f -s -`、`codesign --verify`。
+3. **打包只读 HFS+ `glram.zblob`**：
+   - 入口：`python3 -B tools/build/package_glram.py --frontend build/<tag>/frontend --output build/<tag>/ram --presigned --wallpaper-shim build/<wallpaper-shim-dir>`（或按需由未预签前端生成并叠加壁纸 shim）。
+   - **必须保留 `/dev/sglram/w`**：`wallpaper_shim.dylib`（**`87,216 B`**，SHA256 `f2052303ee01458647c5ad6b3238930d70d992a676930ffeec4c15ca8d2fb7d7`），同时校验 `/dev/sglram/m`（`sweetgl.dylib`）与 `/dev/sglram/g`（`georead.dylib`）硬链接及只读 HFS+。
+   - **体积硬上限**：`glram.zblob <= 8 MiB`（`8,388,608 B`）。
+4. **精确 SHA 锁与门禁**：
+   - 源码锁：`reproducibility/source-lock.json`
+   - 设备工具与共享源码锁：`reproducibility/current-device-tools.json`
+   - 必跑门禁（提交前全绿）：
+     ```powershell
+     python -B tools/validate_current.py
+     python -B -m unittest discover -s tools/device -p "test_*.py"
+     ```
+
+## 4. 不可触碰的冻结红线与受保护文件清单
+
+### 4.1 冻结内核层（0 字节改动）
+- `SweetGPU.cpp` SHA256 必须恒为 `aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157`。
+- 所有 `v732` 冻结对象（内核 GPU 底层 / allocator / SCM / PON / RPC / VM）绝对冻结。
+
+### 4.2 绝不触碰的受保护文件 / 分区
+- `gpu/metal/air/fixtures/sampler.air.ll`
+- `docs/ORGANIZATION.md`
+- `docs/ADRENO540-NATIVE-METAL-SURVEY-2026-12-03.md`
+- `docs/handover/`
+- `gl5`、`userdata`（及 SD / TA / XFL / 校准 / 救砖固件 / 备份，严禁 flash/erase）
+- `georead.dylib`
+- `xnu/lilac-current.patch`
+- `gpu/sweetgl/eagl.c`、`gpu/sweetgl/sweetgl.c`
+
+### 4.3 硬件安全、日志与同步硬约束
+- **设备与串口**：仅操作 `-s BH905ND69G`；串口仅限 `COM>=10` 且 VID `1209` / PID `0001`；单 worker 独占串口，严禁并发或碰 `COM3`/其他设备。
+- **刷机约束**：单次 `download/boot`、`max_cycles=1`、PON 仅 `0x06`、pass/failure 均 stop、失败绝不重发。
+- **日志长度**：单行内核 / observer 日志严格 `<= 180 B`。
+- **三端同步**：任何提交后必须同步至 Windows = `origin/main` = Mac，并核对三端 `HEAD` 一致且 Mac `~/xnu-autobuild.pause` 仍存在。
+
+## 5. 当前黄金基线指针（2026-12-05）
+
+- **三端同步基线 HEAD**：`8e1d3265d6daddd6330b53c5dfdb72b70d206d31`
+- **`v739` 冻结复用内核**：`build/wave2-stage2-v739-r2-20261205/kernel.wave2-stage2.macho`（`20,727,480 B`，SHA256 `91d10a6e11eee6c2cc49525bdb77142fa62c58afaddc426f5ec16ab8e409a30b`）
+- **Gallium M5 里程碑状态**：
+  - `M5-r1`：Opt-in Gallium `pipe_context` 实机 `drv=FD540` 初始化与安全回退 PASS。
+  - `M5-r2`：真机 `FD540` Metal AIR Compute 闭环全绿 PASS（`match=64/64 guard=16/16 out=107,108,109,170`）。
+  - `M5-r3b`：Round 1 `ramcpu-r1d` PASS；Round 2 Compute `64/64` PASS & 零回归；Graphics `gfx_rc=-11 (px_match=0/5, center_rgba=0,255,0,0)` 根因已定位于 `air_to_nir.cpp:1526` 要求 `arg.buffer_size > 0u`（`!9` 缺失 `air.buffer_size` 致回落 VS SSBO）。
+- **最新离线预验补丁路径（均 100% PASS，零主仓污染）**：
+  - `build/gallium-m6-metal-api-prep-20261205/0001-gallium-m6-metal-api-vertical-slice.patch`（`25,294 B`，SHA256 `d7ea2747…`）
+  - `build/gallium-m6-a540-vs-ubo-prep-20261205/0001-gallium-m6-a540-vs-ro-ssbo-to-ubo.patch`（`18,573 B`，SHA256 `5ee29652b64be4e063d71e21886bbefd6eea0ab5361b9dd46337f47c216f1cbd`）
