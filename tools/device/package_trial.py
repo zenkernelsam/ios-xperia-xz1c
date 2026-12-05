@@ -138,6 +138,9 @@ def validate_wled_gles_ram(package, binding):
         (REVIEWED_GALLIUM_M7_R1_LIB,
          REVIEWED_GALLIUM_M7_R1_BLOB,
          REVIEWED_GALLIUM_M7_R1_MANIFEST),
+        (REVIEWED_GALLIUM_M7_R2_LIB,
+         REVIEWED_GALLIUM_M7_R2_BLOB,
+         REVIEWED_GALLIUM_M7_R2_MANIFEST),
     ), 'v731 GLES9 RAM identity is not admitted'
     if binding['library_sha256']=='d1f5075c0f35eac56f3d1976775700a36da49bc1c6cb84c7493377592aa31a0b':
         assert frontend['ordered_XR_image_barrier_revision']==1
@@ -154,17 +157,17 @@ def validate_wled_gles_ram(package, binding):
         assert frontend['ordered_XR_image_barrier_revision']==3 and frontend['ordered_XR_requires_synchronous_GL_frontend']
         assert frontend['ordered_XR_monotonic_timestamp_wait_and_separate_scratch_cell']
         assert frontend['ordered_XR_first_timestamp_scratch_initialized_by_GPU']
-    if binding['library_sha256'] in ('dc7113a10542c4b8de2036def8373a4574ab2092d17efd1a39e1c224f1bec308','dd3ffb371577fc1f158a59c722e5750db24c41511b2f2ac6732e35846bbc8887','e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e',REVIEWED_GALLIUM_M5_R1_LIB,REVIEWED_GALLIUM_M5_R2_LIB,REVIEWED_GALLIUM_M5_R3_LIB,REVIEWED_GALLIUM_M5_R3B_LIB,REVIEWED_GALLIUM_M5_R3C_LIB,REVIEWED_GALLIUM_M6_R1_LIB,REVIEWED_GALLIUM_M6_R2_LIB,REVIEWED_GALLIUM_M6_R3_LIB,REVIEWED_GALLIUM_M7_R1_LIB):
+    if binding['library_sha256'] in ('dc7113a10542c4b8de2036def8373a4574ab2092d17efd1a39e1c224f1bec308','dd3ffb371577fc1f158a59c722e5750db24c41511b2f2ac6732e35846bbc8887','e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e',REVIEWED_GALLIUM_M5_R1_LIB,REVIEWED_GALLIUM_M5_R2_LIB,REVIEWED_GALLIUM_M5_R3_LIB,REVIEWED_GALLIUM_M5_R3B_LIB,REVIEWED_GALLIUM_M5_R3C_LIB,REVIEWED_GALLIUM_M6_R1_LIB,REVIEWED_GALLIUM_M6_R2_LIB,REVIEWED_GALLIUM_M6_R3_LIB,REVIEWED_GALLIUM_M7_R1_LIB,REVIEWED_GALLIUM_M7_R2_LIB):
         assert frontend['ordered_XR_image_barrier_revision']==4 and frontend['ordered_XR_requires_synchronous_GL_frontend']
         assert frontend['ordered_XR_monotonic_timestamp_wait_and_separate_scratch_cell']
         assert frontend['ordered_XR_first_timestamp_scratch_initialized_by_GPU']
         assert frontend['ordered_XR_dense_driver_images_resolved_from_linked_GL_program']
         assert frontend['ordered_XR_unknown_images_SSBO_writes_or_atomics_use_original_barrier']
-    if binding['library_sha256'] in ('dd3ffb371577fc1f158a59c722e5750db24c41511b2f2ac6732e35846bbc8887','e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e',REVIEWED_GALLIUM_M5_R1_LIB,REVIEWED_GALLIUM_M5_R2_LIB,REVIEWED_GALLIUM_M5_R3_LIB,REVIEWED_GALLIUM_M5_R3B_LIB,REVIEWED_GALLIUM_M5_R3C_LIB,REVIEWED_GALLIUM_M6_R1_LIB,REVIEWED_GALLIUM_M6_R2_LIB,REVIEWED_GALLIUM_M6_R3_LIB,REVIEWED_GALLIUM_M7_R1_LIB):
+    if binding['library_sha256'] in ('dd3ffb371577fc1f158a59c722e5750db24c41511b2f2ac6732e35846bbc8887','e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e',REVIEWED_GALLIUM_M5_R1_LIB,REVIEWED_GALLIUM_M5_R2_LIB,REVIEWED_GALLIUM_M5_R3_LIB,REVIEWED_GALLIUM_M5_R3B_LIB,REVIEWED_GALLIUM_M5_R3C_LIB,REVIEWED_GALLIUM_M6_R1_LIB,REVIEWED_GALLIUM_M6_R2_LIB,REVIEWED_GALLIUM_M6_R3_LIB,REVIEWED_GALLIUM_M7_R1_LIB,REVIEWED_GALLIUM_M7_R2_LIB):
         validate_callee_compiler_binding(frontend)
-    if binding['library_sha256'] in ('e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e',REVIEWED_GALLIUM_M5_R1_LIB,REVIEWED_GALLIUM_M5_R2_LIB,REVIEWED_GALLIUM_M5_R3_LIB,REVIEWED_GALLIUM_M5_R3B_LIB,REVIEWED_GALLIUM_M5_R3C_LIB,REVIEWED_GALLIUM_M6_R1_LIB,REVIEWED_GALLIUM_M6_R2_LIB,REVIEWED_GALLIUM_M6_R3_LIB,REVIEWED_GALLIUM_M7_R1_LIB):
+    if binding['library_sha256'] in ('e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e',REVIEWED_GALLIUM_M5_R1_LIB,REVIEWED_GALLIUM_M5_R2_LIB,REVIEWED_GALLIUM_M5_R3_LIB,REVIEWED_GALLIUM_M5_R3B_LIB,REVIEWED_GALLIUM_M5_R3C_LIB,REVIEWED_GALLIUM_M6_R1_LIB,REVIEWED_GALLIUM_M6_R2_LIB,REVIEWED_GALLIUM_M6_R3_LIB,REVIEWED_GALLIUM_M7_R1_LIB,REVIEWED_GALLIUM_M7_R2_LIB):
         validate_ca_current_slots_binding(frontend)
-    if binding['blob_sha256'] in (REVIEWED_WALLPAPER_SHIM_R1_BLOB,REVIEWED_GALLIUM_M5_R1_BLOB,REVIEWED_GALLIUM_M5_R2_BLOB,REVIEWED_GALLIUM_M5_R3_BLOB,REVIEWED_GALLIUM_M5_R3B_BLOB,REVIEWED_GALLIUM_M5_R3C_BLOB,REVIEWED_GALLIUM_M6_R1_BLOB,REVIEWED_GALLIUM_M6_R2_BLOB,REVIEWED_GALLIUM_M6_R3_BLOB,REVIEWED_GALLIUM_M7_R1_BLOB):
+    if binding['blob_sha256'] in (REVIEWED_WALLPAPER_SHIM_R1_BLOB,REVIEWED_GALLIUM_M5_R1_BLOB,REVIEWED_GALLIUM_M5_R2_BLOB,REVIEWED_GALLIUM_M5_R3_BLOB,REVIEWED_GALLIUM_M5_R3B_BLOB,REVIEWED_GALLIUM_M5_R3C_BLOB,REVIEWED_GALLIUM_M6_R1_BLOB,REVIEWED_GALLIUM_M6_R2_BLOB,REVIEWED_GALLIUM_M6_R3_BLOB,REVIEWED_GALLIUM_M7_R1_BLOB,REVIEWED_GALLIUM_M7_R2_BLOB):
         assert package.get('wallpaper_shim_alias_w_verified') is True
         wshim=package['wallpaper_shim_binding']
         assert wshim['revision']==1 and wshim['target_process']=='CollectionsPoster'
@@ -214,6 +217,9 @@ REVIEWED_GALLIUM_M6_R3_MANIFEST='4a3ae306f09374305b5f56285cf3e48912a5a3d26ad2d5c
 REVIEWED_GALLIUM_M7_R1_LIB='1ae49e3597b5fc3fce01899ab57c72ea9539fdc8fbe5d0c7d56c3a16c916cc9a'
 REVIEWED_GALLIUM_M7_R1_BLOB='ccf908f4990279a72faa3da28c25e3eb2a3a7ffd3e78fd2da52e65bf07d16b1f'
 REVIEWED_GALLIUM_M7_R1_MANIFEST='d2970237f8b192ce79b8df28d5419c79a9c5f472d5e09c7aaf4fd51d2857c496'
+REVIEWED_GALLIUM_M7_R2_LIB='bcfd6dad3c582e72ee8c10ec98b62e29720029bc3ab0ae3103dc59feb3949767'
+REVIEWED_GALLIUM_M7_R2_BLOB='13feb0335976cd34d0d3437e2399b076b44c87aeeb2351334319bdd2018d86f4'
+REVIEWED_GALLIUM_M7_R2_MANIFEST='29ce9001fb8f0e308e1fa1744d0ffe82960f35206b08b521cb673d44ec7bca27'
 
 def validate_wled_gpu_ram(package, binding):
     if package.get('exception_observer',{}).get('poster_container_snapshot_revision'):
@@ -845,7 +851,7 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
             words=[w for w in words if w not in ('sweetgpuasync=1','-noprogress','keepsyms=1')]
             words=[wallpaper_shim_environment(w) if w.startswith('sweetenv=') else w for w in words]
         if mode=='gpu' and gallium_backend:
-            assert library_binding['blob_sha256'] in (REVIEWED_GALLIUM_M5_R1_BLOB,REVIEWED_GALLIUM_M5_R2_BLOB,REVIEWED_GALLIUM_M5_R3_BLOB,REVIEWED_GALLIUM_M5_R3B_BLOB,REVIEWED_GALLIUM_M5_R3C_BLOB,REVIEWED_GALLIUM_M6_R1_BLOB,REVIEWED_GALLIUM_M6_R2_BLOB,REVIEWED_GALLIUM_M6_R3_BLOB,REVIEWED_GALLIUM_M7_R1_BLOB), 'Gallium backend requires reviewed Gallium M5/M6/M7 RAM'
+            assert library_binding['blob_sha256'] in (REVIEWED_GALLIUM_M5_R1_BLOB,REVIEWED_GALLIUM_M5_R2_BLOB,REVIEWED_GALLIUM_M5_R3_BLOB,REVIEWED_GALLIUM_M5_R3B_BLOB,REVIEWED_GALLIUM_M5_R3C_BLOB,REVIEWED_GALLIUM_M6_R1_BLOB,REVIEWED_GALLIUM_M6_R2_BLOB,REVIEWED_GALLIUM_M6_R3_BLOB,REVIEWED_GALLIUM_M7_R1_BLOB,REVIEWED_GALLIUM_M7_R2_BLOB), 'Gallium backend requires reviewed Gallium M5/M6/M7 RAM'
             words=[gallium_backend_environment(w) if w.startswith('sweetenv=') else w for w in words]
     if screen_evidence:
         assert version>=730, 'Full screenshots require the separately audited v730 reader'
