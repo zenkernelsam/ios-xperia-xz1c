@@ -24,9 +24,9 @@ def mac_ssh_command():
 
 def prerequisites(record, args):
     mode=record['trial_mode'];kernel=record['kernel_sha256'];version=record.get('version');proof={}
-    if version==WLED_STAGE2_VERSION and mode=='gpu':
-        from package_trial import REVIEWED_WALLPAPER_SHIM_R1_BLOB
-        assert record.get('ram_library_binding',{}).get('blob_sha256')==REVIEWED_WALLPAPER_SHIM_R1_BLOB
+    if version==WLED_STAGE2_VERSION and mode in ('ramcpu','gpu'):
+        from package_trial import REVIEWED_WALLPAPER_SHIM_R1_BLOB, REVIEWED_GALLIUM_M5_R1_BLOB
+        assert record.get('ram_library_binding',{}).get('blob_sha256') in (REVIEWED_WALLPAPER_SHIM_R1_BLOB, REVIEWED_GALLIUM_M5_R1_BLOB)
         lane_obs=json.loads((ROOT/'reproducibility/wled-lane-v733-actual-observation-20261205.json').read_bytes())
         assert lane_obs['version']==WLED_LANE_VERSION and lane_obs['original_trial_result']=='PASS'
         assert lane_obs['stage2_gate']['stage2_direct_eligible'] and lane_obs['stage2_gate']['verdict']=='PASS_STAGE2_ELIGIBLE'
