@@ -1,6 +1,16 @@
 #!/usr/bin/env python3
 """Scripted touch (tap/swipe/key) + multi-frame scanout + pixel-diff visual
-self-test harness for Sony Xperia XZ1 Compact (lilac / SO-02K).
+and serial-telemetry (WLED Stage 3 / Metal M7 SYS) self-test harness for
+Sony Xperia XZ1 Compact (lilac / SO-02K).
+
+v5 extends v3/v4 (100% backward compatible) with three built-in scenarios:
+- settings-brightness: unlock -> Settings (GLAYOUT rev=4 Page 2 R4C2) ->
+  Display & Brightness -> slider drag -> WLED non-zero duty0 change check -> Home return
+- springboard-swipe: unlock -> Page 1 -> swipe Page 2 (diff >= 5%) ->
+  swipe Page 1 (similarity >= 85%)
+- metal-consumer-probe: deterministic trigger of iOS Metal/UI consumers
+  (Lock Screen Wallpaper Switcher long-press or built-in app) +
+  SWEET METAL M7 SYS telemetry parsing (p=<proc>, sc_g, sr_g, fb)
 
 Aligns strictly with tools/device/serial_worker.py (v737) and tools/device/policy.py:
 - Never modifies or weakens existing run_trial.py / serial_worker.py gates.
@@ -29,6 +39,7 @@ from PIL import Image, ImageDraw
 from policy import PID, SERIAL, VID
 from serial_worker import is_allowed_command
 
+HARNESS_VERSION = 5
 PANEL_W = 720
 PANEL_H = 1280
 POWER_KEY_MAX_MS = 500
@@ -37,6 +48,37 @@ MAX_SCANOUT_FRAMES = 4
 EXPECTED_PON = "0x06"
 COM_PORT_RE = re.compile(r"^COM(\d+)$", re.IGNORECASE)
 TOKEN_RE = re.compile(r"^[0-9a-f]{16}$")
+
+# Verified 5x4 SpringBoard grid geometry from GLAYOUT rev=4 (720x1280@2x) and
+# historical scanout-01-home_before.png (v739 ui-selftest-v4 PASS baseline).
+GLAYOUT_REV4_COLS_PX: Tuple[int, int, int, int] = (94, 271, 448, 626)
+GLAYOUT_REV4_ROWS_PX: Tuple[int, int, int, int, int] = (170, 356, 542, 727, 914)
+GLAYOUT_REV4_APPS: Dict[str, Dict[str, Any]] = {
+    # Page 1 (model 178, below 2x2 top widgets)
+    "Calendar": {"bundle_id": "com.apple.mobilecal", "page": 1, "row": 3, "col": 2, "x": 271, "y": 542},
+    "Photos": {"bundle_id": "com.apple.mobileslideshow", "page": 1, "row": 3, "col": 3, "x": 448, "y": 542},
+    "Clock": {"bundle_id": "com.apple.mobiletimer", "page": 1, "row": 4, "col": 3, "x": 448, "y": 727},
+    "Maps": {"bundle_id": "com.apple.Maps", "page": 1, "row": 5, "col": 4, "x": 626, "y": 914},
+    # Page 2 (model 179, 5x4 full grid)
+    "Weather": {"bundle_id": "com.apple.weather", "page": 2, "row": 1, "col": 1, "x": 94, "y": 170},
+    "Settings": {"bundle_id": "com.apple.Preferences", "page": 2, "row": 4, "col": 2, "x": 271, "y": 727},
+}
+
+# Serial telemetry line patterns matching xnu/support/AppleARMBacklight.cpp,
+# xnu/support/LilacWledScreenProbe.h, and gpu/metal/MetalGalliumRuntime.h.
+_WLED_LINE_RE = re.compile(r"SWEET (?:WLED|BACKLIGHT)\b.*?\bduty0=(\d+)\b")
+_KV_INT_RE = re.compile(r"\b(duty0|duty1|brightness|mapped_duty|level|fault|poison|state|enabled)=(\d+)\b")
+_RC_HEX_RE = re.compile(r"\brc=(0x[0-9a-fA-F]+)\b")
+_METAL_M7_SYS_RE = re.compile(
+    r"SWEET METAL M7 SYS\s+"
+    r"mode=(?P<mode>\S+)"
+    r"(?:\s+p=(?P<proc>\S+))?"
+    r"\s+sc_g=(?P<sc_g>\d+)"
+    r"\s+sc_fb=(?P<sc_fb>\d+)"
+    r"\s+sr_g=(?P<sr_g>\d+)"
+    r"\s+sr_fb=(?P<sr_fb>\d+)"
+    r"\s+fb=(?P<fb>\S+)"
+)
 
 
 class GuardrailError(ValueError):
@@ -145,6 +187,46 @@ def validate_playbook(playbook: Dict[str, Any], token: str, binding: DeviceSafet
             f"Playbook requests {scanout_count} scanouts, exceeding limit {MAX_SCANOUT_FRAMES}"
         )
 
+    comparisons = playbook.get("visual_comparisons")
+    if comparisons is not None:
+        if not isinstance(comparisons, list):
+            raise GuardrailError("'visual_comparisons' must be a list")
+        for idx, comp in enumerate(comparisons):
+            if not isinstance(comp, dict):
+                raise GuardrailError(f"visual_comparisons[{idx}] must be an object")
+            kind = comp.get("kind")
+            if kind not in ("diff", "similarity"):
+                raise GuardrailError(f"visual_comparisons[{idx}] invalid kind: {kind!r}")
+            lbl_a, lbl_b = comp.get("a"), comp.get("b")
+            if lbl_a not in labels or lbl_b not in labels:
+                raise GuardrailError(
+                    f"visual_comparisons[{idx}] references unknown scanout label(s): ({lbl_a!r}, {lbl_b!r})"
+                )
+            min_pct = comp.get("min_pct", 0.0)
+            if not isinstance(min_pct, (int, float)) or isinstance(min_pct, bool) or not (0.0 <= min_pct <= 100.0):
+                raise GuardrailError(f"visual_comparisons[{idx}] min_pct out of range [0..100]: {min_pct!r}")
+
+    log_checks = playbook.get("log_checks")
+    if log_checks is not None and not isinstance(log_checks, dict):
+        raise GuardrailError("'log_checks' must be a JSON object")
+
+
+def _unlock_prefix_steps(settle_s: float = 45.0) -> List[Dict[str, Any]]:
+    """v4-proven Lock Screen settle + double Home key unlock sequence."""
+    steps: List[Dict[str, Any]] = [{"action": "wait_boot_ready", "timeout_s": 120}]
+    rem = float(settle_s)
+    while rem > 0.0:
+        chunk = min(25.0, rem)
+        steps.append({"action": "sleep", "seconds": round(chunk, 3)})
+        rem = round(rem - chunk, 3)
+    steps.extend([
+        {"action": "key", "key": 3, "ms": 80, "target": "UnlockLockScreen1"},
+        {"action": "sleep", "seconds": 3.0},
+        {"action": "key", "key": 3, "ms": 80, "target": "UnlockLockScreen2"},
+        {"action": "sleep", "seconds": 4.0},
+    ])
+    return steps
+
 
 def default_selftest_playbook(icon_x: int = 271, icon_y: int = 542, icon_name: str = "Calendar") -> Dict[str, Any]:
     return {
@@ -162,6 +244,368 @@ def default_selftest_playbook(icon_x: int = 271, icon_y: int = 542, icon_name: s
             {"action": "sleep", "seconds": 3.0},
             {"action": "scanout", "label": "home_after"},
         ],
+    }
+
+
+def playbook_settings_brightness(
+    settings_x: int = 271,
+    settings_y: int = 727,
+    settings_on_page2: bool = True,
+    display_row_x: int = 360,
+    display_row_y: int = 560,
+    slider_y: int = 640,
+    settle_s: float = 45.0,
+) -> Dict[str, Any]:
+    """Scene A (settings-brightness): Unlock -> home_before -> Settings (GLAYOUT rev=4
+    Page 2 R4C2) -> Display & Brightness -> brightness slider drag (WLED Stage 3
+    dynamic duty0 writeback) -> settings_brightness -> Home -> home_after (3 frames <= 4)."""
+    steps = _unlock_prefix_steps(settle_s=settle_s)
+    steps.append({"action": "scanout", "label": "home_before"})
+    if settings_on_page2:
+        steps.extend([
+            {"action": "swipe", "x1": 620, "y1": 640, "x2": 100, "y2": 640, "ms": 400, "target": "SwipeToPage2"},
+            {"action": "sleep", "seconds": 2.5},
+        ])
+    steps.extend([
+        {"action": "tap", "x": settings_x, "y": settings_y, "ms": 80, "target": "Settings"},
+        {"action": "sleep", "seconds": 4.5},
+        {"action": "swipe", "x1": 360, "y1": 900, "x2": 360, "y2": 360, "ms": 450, "target": "ScrollSettingsList"},
+        {"action": "sleep", "seconds": 2.0},
+        {"action": "tap", "x": display_row_x, "y": display_row_y, "ms": 80, "target": "DisplayAndBrightness"},
+        {"action": "sleep", "seconds": 2.5},
+        # Bidirectional slider drag guarantees a non-zero duty0 transition regardless of initial brightness.
+        {"action": "swipe", "x1": 360, "y1": slider_y, "x2": 560, "y2": slider_y, "ms": 450, "target": "BrightnessSliderUp"},
+        {"action": "sleep", "seconds": 1.5},
+        {"action": "swipe", "x1": 560, "y1": slider_y, "x2": 200, "y2": slider_y, "ms": 450, "target": "BrightnessSliderDown"},
+        {"action": "sleep", "seconds": 2.0},
+        {"action": "scanout", "label": "settings_brightness"},
+        {"action": "key", "key": 3, "ms": 80, "target": "HomeFromSettings"},
+        {"action": "sleep", "seconds": 2.5},
+    ])
+    if settings_on_page2:
+        steps.extend([
+            {"action": "key", "key": 3, "ms": 80, "target": "HomeToPage1"},
+            {"action": "sleep", "seconds": 3.5},
+        ])
+    else:
+        steps.append({"action": "sleep", "seconds": 1.5})
+    steps.append({"action": "scanout", "label": "home_after"})
+    return {
+        "name": "v5_settings_brightness_wled_stage3",
+        "scenario": "settings-brightness",
+        "channel_threshold": 8,
+        "visual_comparisons": [
+            {
+                "name": "home_before_vs_settings_brightness",
+                "kind": "diff",
+                "a": "home_before",
+                "b": "settings_brightness",
+                "min_pct": 5.0,
+            },
+            {
+                "name": "home_before_vs_home_after",
+                "kind": "similarity",
+                "a": "home_before",
+                "b": "home_after",
+                "min_pct": 85.0,
+            },
+        ],
+        "log_checks": {
+            "wled_duty0_change": True,
+            "wled_zero_fault": True,
+        },
+        "steps": steps,
+    }
+
+
+def playbook_springboard_swipe(
+    swipe_y: int = 640,
+    left_x: int = 100,
+    right_x: int = 620,
+    swipe_ms: int = 400,
+    settle_s: float = 45.0,
+) -> Dict[str, Any]:
+    """Scene B (springboard-swipe): Unlock -> page1 -> swipe left to Page 2 ->
+    page2 (diff >= 5%) -> swipe right to Page 1 -> page1_after (similarity >= 85%)."""
+    steps = _unlock_prefix_steps(settle_s=settle_s)
+    steps.extend([
+        {"action": "scanout", "label": "page1"},
+        {"action": "swipe", "x1": right_x, "y1": swipe_y, "x2": left_x, "y2": swipe_y, "ms": swipe_ms, "target": "SwipePage1ToPage2"},
+        {"action": "sleep", "seconds": 3.0},
+        {"action": "scanout", "label": "page2"},
+        {"action": "swipe", "x1": left_x, "y1": swipe_y, "x2": right_x, "y2": swipe_y, "ms": swipe_ms, "target": "SwipePage2ToPage1"},
+        {"action": "sleep", "seconds": 3.0},
+        {"action": "scanout", "label": "page1_after"},
+    ])
+    return {
+        "name": "v5_springboard_swipe_page1_page2_roundtrip",
+        "scenario": "springboard-swipe",
+        "channel_threshold": 8,
+        "visual_comparisons": [
+            {
+                "name": "page1_vs_page2",
+                "kind": "diff",
+                "a": "page1",
+                "b": "page2",
+                "min_pct": 5.0,
+            },
+            {
+                "name": "page1_vs_page1_after",
+                "kind": "similarity",
+                "a": "page1",
+                "b": "page1_after",
+                "min_pct": 85.0,
+            },
+        ],
+        "steps": steps,
+    }
+
+
+def playbook_metal_consumer_probe(
+    probe_mode: str = "lockscreen-poster",
+    app_x: int = 626,
+    app_y: int = 914,
+    app_name: str = "Maps",
+    settle_s: float = 45.0,
+    require_m7_sys_lines: bool = True,
+    require_gallium_activity: bool = False,
+    max_fallback_total: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Scene C (metal-consumer-probe): Deterministically trigger built-in iOS Metal/UI
+    consumers for /dev/sglram/gallium.cfg runs and parse SWEET METAL M7 SYS telemetry
+    (p=<proc>, sc_g, sr_g, fb). Strictly <= 3 scanout frames, 0 Power keys, max_cycles=1."""
+    if probe_mode not in ("lockscreen-poster", "builtin-app"):
+        raise GuardrailError(f"Unsupported metal-consumer-probe mode: {probe_mode!r}")
+
+    if probe_mode == "lockscreen-poster":
+        steps: List[Dict[str, Any]] = [{"action": "wait_boot_ready", "timeout_s": 120}]
+        rem = float(settle_s)
+        while rem > 0.0:
+            chunk = min(25.0, rem)
+            steps.append({"action": "sleep", "seconds": round(chunk, 3)})
+            rem = round(rem - chunk, 3)
+        steps.extend([
+            {"action": "scanout", "label": "lockscreen_before"},
+            # Long-press Lock Screen wallpaper to invoke iOS 16 PosterBoard / Wallpaper Switcher.
+            {"action": "tap", "x": 360, "y": 640, "ms": 1200, "target": "LockScreenWallpaperLongPress"},
+            {"action": "sleep", "seconds": 4.0},
+            {"action": "swipe", "x1": 560, "y1": 640, "x2": 160, "y2": 640, "ms": 420, "target": "WallpaperGallerySwipe"},
+            {"action": "sleep", "seconds": 3.0},
+            {"action": "scanout", "label": "metal_consumer_active"},
+            {"action": "key", "key": 3, "ms": 80, "target": "ExitWallpaperSwitcher"},
+            {"action": "sleep", "seconds": 3.0},
+            {"action": "key", "key": 3, "ms": 80, "target": "UnlockToHome"},
+            {"action": "sleep", "seconds": 4.0},
+            {"action": "scanout", "label": "home_after"},
+        ])
+        comparisons = [
+            {
+                "name": "lockscreen_before_vs_metal_consumer_active",
+                "kind": "diff",
+                "a": "lockscreen_before",
+                "b": "metal_consumer_active",
+                "min_pct": 5.0,
+            },
+        ]
+    else:
+        steps = _unlock_prefix_steps(settle_s=settle_s)
+        steps.extend([
+            {"action": "scanout", "label": "home_before"},
+            {"action": "tap", "x": app_x, "y": app_y, "ms": 80, "target": app_name},
+            {"action": "sleep", "seconds": 6.0},
+            {"action": "swipe", "x1": 360, "y1": 760, "x2": 360, "y2": 420, "ms": 400, "target": f"{app_name}Interact"},
+            {"action": "sleep", "seconds": 3.0},
+            {"action": "scanout", "label": "metal_consumer_active"},
+            {"action": "key", "key": 3, "ms": 80, "target": "Home"},
+            {"action": "sleep", "seconds": 4.0},
+            {"action": "scanout", "label": "home_after"},
+        ])
+        comparisons = [
+            {
+                "name": "home_before_vs_metal_consumer_active",
+                "kind": "diff",
+                "a": "home_before",
+                "b": "metal_consumer_active",
+                "min_pct": 5.0,
+            },
+            {
+                "name": "home_before_vs_home_after",
+                "kind": "similarity",
+                "a": "home_before",
+                "b": "home_after",
+                "min_pct": 85.0,
+            },
+        ]
+
+    return {
+        "name": f"v5_metal_consumer_probe_{probe_mode.replace('-', '_')}",
+        "scenario": "metal-consumer-probe",
+        "probe_mode": probe_mode,
+        "channel_threshold": 8,
+        "visual_comparisons": comparisons,
+        "log_checks": {
+            "metal_m7_sys": True,
+            "require_metal_m7_sys_lines": bool(require_m7_sys_lines),
+            "require_metal_gallium_activity": bool(require_gallium_activity),
+            "max_metal_fallback_total": max_fallback_total,
+        },
+        "steps": steps,
+    }
+
+
+def get_scenario_playbook(scenario: str, **kwargs: Any) -> Dict[str, Any]:
+    if scenario == "default":
+        return default_selftest_playbook(**kwargs)
+    if scenario == "settings-brightness":
+        return playbook_settings_brightness(**kwargs)
+    if scenario == "springboard-swipe":
+        return playbook_springboard_swipe(**kwargs)
+    if scenario == "metal-consumer-probe":
+        return playbook_metal_consumer_probe(**kwargs)
+    raise GuardrailError(f"Unknown built-in scenario: {scenario!r}")
+
+
+def parse_wled_events(raw_log_text: str) -> Dict[str, Any]:
+    """Parse SWEET WLED / SWEET BACKLIGHT lines for Stage 3 non-zero duty0 transitions."""
+    events: List[Dict[str, Any]] = []
+    nonzero_duty0_values: List[int] = []
+    duty0_transitions: List[Dict[str, Any]] = []
+    set_properties_count = 0
+    sample_count = 0
+    fault_events = 0
+    poison_events = 0
+    last_nonzero_duty0: Optional[int] = None
+
+    for line in (raw_log_text or "").splitlines():
+        if not _WLED_LINE_RE.search(line):
+            continue
+        kv = {m.group(1): int(m.group(2)) for m in _KV_INT_RE.finditer(line)}
+        if "duty0" not in kv:
+            continue
+        if "setProperties" in line:
+            kind = "setProperties"
+            set_properties_count += 1
+        elif "SWEET WLED SAMPLE" in line:
+            kind = "sample"
+            sample_count += 1
+        elif "selftest" in line:
+            kind = "selftest"
+        elif "prepare" in line:
+            kind = "prepare"
+        else:
+            kind = "other"
+
+        rc_match = _RC_HEX_RE.search(line)
+        entry: Dict[str, Any] = {
+            "kind": kind,
+            "duty0": kv["duty0"],
+            "duty1": kv.get("duty1"),
+            "brightness": kv.get("brightness"),
+            "mapped_duty": kv.get("mapped_duty"),
+            "fault": kv.get("fault", 0),
+            "poison": kv.get("poison", 0),
+            "rc": rc_match.group(1) if rc_match else None,
+        }
+        if entry["fault"]:
+            fault_events += 1
+        if entry["poison"]:
+            poison_events += 1
+        events.append(entry)
+
+        d0 = kv["duty0"]
+        if d0 > 0:
+            nonzero_duty0_values.append(d0)
+            if last_nonzero_duty0 is not None and d0 != last_nonzero_duty0:
+                duty0_transitions.append({
+                    "from": last_nonzero_duty0,
+                    "to": d0,
+                    "delta": d0 - last_nonzero_duty0,
+                    "kind": kind,
+                })
+            last_nonzero_duty0 = d0
+
+    return {
+        "event_count": len(events),
+        "set_properties_count": set_properties_count,
+        "sample_count": sample_count,
+        "nonzero_duty0_values": nonzero_duty0_values,
+        "distinct_nonzero_duty0": sorted(set(nonzero_duty0_values)),
+        "duty0_transitions": duty0_transitions,
+        "has_nonzero_duty0_change": len(duty0_transitions) >= 1,
+        "fault_events": fault_events,
+        "poison_events": poison_events,
+        "events": events,
+    }
+
+
+def parse_metal_m7_sys(raw_log_text: str) -> Dict[str, Any]:
+    """Parse SWEET METAL M7 SYS telemetry lines (both M7-r1 and M7-r2+ p=<proc>)."""
+    records: List[Dict[str, Any]] = []
+    by_process: Dict[str, Dict[str, Any]] = {}
+    modes_seen = set()
+
+    for line in (raw_log_text or "").splitlines():
+        m = _METAL_M7_SYS_RE.search(line)
+        if not m:
+            continue
+        mode = m.group("mode")
+        proc = m.group("proc") or "unknown"
+        sc_g = int(m.group("sc_g"))
+        sc_fb = int(m.group("sc_fb"))
+        sr_g = int(m.group("sr_g"))
+        sr_fb = int(m.group("sr_fb"))
+        fb_map: Dict[str, int] = {}
+        for pair in m.group("fb").split(","):
+            if ":" in pair:
+                k, v = pair.split(":", 1)
+                try:
+                    fb_map[k] = int(v)
+                except ValueError:
+                    pass
+        fb_total = sum(fb_map.values())
+        modes_seen.add(mode)
+        rec = {
+            "mode": mode,
+            "proc": proc,
+            "sc_g": sc_g,
+            "sc_fb": sc_fb,
+            "sr_g": sr_g,
+            "sr_fb": sr_fb,
+            "fb": fb_map,
+            "fb_total": fb_total,
+        }
+        records.append(rec)
+        prev_samples = by_process[proc]["samples"] if proc in by_process else 0
+        by_process[proc] = {
+            "mode": mode,
+            "sc_g": sc_g,
+            "sc_fb": sc_fb,
+            "sr_g": sr_g,
+            "sr_fb": sr_fb,
+            "fb": fb_map,
+            "fb_total": fb_total,
+            "samples": prev_samples + 1,
+        }
+
+    total_sc_g = sum(p["sc_g"] for p in by_process.values())
+    total_sc_fb = sum(p["sc_fb"] for p in by_process.values())
+    total_sr_g = sum(p["sr_g"] for p in by_process.values())
+    total_sr_fb = sum(p["sr_fb"] for p in by_process.values())
+    total_fb_sum = sum(p["fb_total"] for p in by_process.values())
+    active_procs = sorted(p for p, st in by_process.items() if st["sc_g"] > 0 or st["sr_g"] > 0)
+
+    return {
+        "line_count": len(records),
+        "modes_seen": sorted(modes_seen),
+        "processes": sorted(by_process.keys()),
+        "active_gallium_processes": active_procs,
+        "total_sc_g": total_sc_g,
+        "total_sc_fb": total_sc_fb,
+        "total_sr_g": total_sr_g,
+        "total_sr_fb": total_sr_fb,
+        "total_fb_sum": total_fb_sum,
+        "by_process": by_process,
+        "records": records,
     }
 
 
@@ -249,6 +693,10 @@ class BaseSelftestTransport:
     def capture_scanout(self, frame_index: int, label: str, out_png: Path) -> Path:
         raise NotImplementedError
 
+    def read_serial_log(self) -> str:
+        """Optional hook returning accumulated serial log text for WLED/M7 SYS telemetry checks."""
+        return ""
+
 
 class SerialWorkerQueueTransport(BaseSelftestTransport):
     """Live transport routing strictly through serial_worker.py JSONL queue & raw log."""
@@ -298,6 +746,11 @@ class SerialWorkerQueueTransport(BaseSelftestTransport):
             time.sleep(0.5)
         raise TimeoutError(f"Timed out waiting for scanout frame #{frame_index} ({label})")
 
+    def read_serial_log(self) -> str:
+        if not self.raw_log.is_file():
+            return ""
+        return self.raw_log.read_bytes().decode("utf-8", errors="replace")
+
 
 def run_selftest(
     playbook: Dict[str, Any],
@@ -345,32 +798,95 @@ def run_selftest(
 
     checks: Dict[str, Any] = {}
     failures: List[str] = []
-    if "home_before" in captured and "app_opened" in captured:
-        open_diff = compute_pixel_diff_pct(captured["home_before"], captured["app_opened"], thresh)
-        checks["home_before_vs_app_opened_diff_pct"] = open_diff
-        checks["min_open_diff_pct"] = min_open_diff
-        if open_diff < min_open_diff:
-            failures.append(f"open_diff_below_threshold ({open_diff}% < {min_open_diff}%)")
-    if "home_before" in captured and "home_after" in captured:
-        return_diff = compute_pixel_diff_pct(captured["home_before"], captured["home_after"], thresh)
-        return_sim = round(100.0 - return_diff, 2)
-        checks["home_before_vs_home_after_diff_pct"] = return_diff
-        checks["home_before_vs_home_after_similarity_pct"] = return_sim
-        checks["min_return_similarity_pct"] = min_return_sim
-        if return_sim < min_return_sim:
-            failures.append(f"return_similarity_below_threshold ({return_sim}% < {min_return_sim}%)")
+    banner_parts: List[str] = []
+
+    comparisons = playbook.get("visual_comparisons")
+    if comparisons:
+        for comp in comparisons:
+            name = comp.get("name") or f"{comp['a']}_vs_{comp['b']}"
+            kind = comp["kind"]
+            min_pct = float(comp.get("min_pct", 5.0 if kind == "diff" else 85.0))
+            diff_pct = compute_pixel_diff_pct(captured[comp["a"]], captured[comp["b"]], thresh)
+            checks[f"{name}_diff_pct"] = diff_pct
+            if kind == "diff":
+                checks[f"{name}_min_diff_pct"] = min_pct
+                banner_parts.append(f"{name}={diff_pct}%")
+                if diff_pct < min_pct:
+                    failures.append(f"{name}_diff_below_threshold ({diff_pct}% < {min_pct}%)")
+            else:
+                sim_pct = round(100.0 - diff_pct, 2)
+                checks[f"{name}_similarity_pct"] = sim_pct
+                checks[f"{name}_min_similarity_pct"] = min_pct
+                banner_parts.append(f"{name}_sim={sim_pct}%")
+                if sim_pct < min_pct:
+                    failures.append(f"{name}_similarity_below_threshold ({sim_pct}% < {min_pct}%)")
+    else:
+        # Legacy v3/v4 implicit comparisons (100% backward compatible).
+        if "home_before" in captured and "app_opened" in captured:
+            open_diff = compute_pixel_diff_pct(captured["home_before"], captured["app_opened"], thresh)
+            checks["home_before_vs_app_opened_diff_pct"] = open_diff
+            checks["min_open_diff_pct"] = min_open_diff
+            if open_diff < min_open_diff:
+                failures.append(f"open_diff_below_threshold ({open_diff}% < {min_open_diff}%)")
+        if "home_before" in captured and "home_after" in captured:
+            return_diff = compute_pixel_diff_pct(captured["home_before"], captured["home_after"], thresh)
+            return_sim = round(100.0 - return_diff, 2)
+            checks["home_before_vs_home_after_diff_pct"] = return_diff
+            checks["home_before_vs_home_after_similarity_pct"] = return_sim
+            checks["min_return_similarity_pct"] = min_return_sim
+            if return_sim < min_return_sim:
+                failures.append(f"return_similarity_below_threshold ({return_sim}% < {min_return_sim}%)")
+
+    # v5 Serial telemetry checks (WLED Stage 3 duty0 & Metal M7 SYS).
+    log_checks = playbook.get("log_checks") or {}
+    serial_text = transport.read_serial_log() if hasattr(transport, "read_serial_log") else ""
+    wled_summary: Optional[Dict[str, Any]] = None
+    metal_m7_summary: Optional[Dict[str, Any]] = None
+
+    if log_checks.get("wled_duty0_change") or log_checks.get("wled_zero_fault"):
+        wled_summary = parse_wled_events(serial_text)
+        if log_checks.get("wled_duty0_change") and not wled_summary["has_nonzero_duty0_change"]:
+            failures.append(
+                f"wled_no_nonzero_duty0_change (distinct={wled_summary['distinct_nonzero_duty0']})"
+            )
+        if log_checks.get("wled_zero_fault") and (wled_summary["fault_events"] > 0 or wled_summary["poison_events"] > 0):
+            failures.append(
+                f"wled_fault_or_poison_detected (fault={wled_summary['fault_events']}, poison={wled_summary['poison_events']})"
+            )
+        banner_parts.append(f"wled_chg={len(wled_summary['duty0_transitions'])}")
+
+    if log_checks.get("metal_m7_sys"):
+        metal_m7_summary = parse_metal_m7_sys(serial_text)
+        if log_checks.get("require_metal_m7_sys_lines") and metal_m7_summary["line_count"] == 0:
+            failures.append("metal_m7_sys_missing (0 SWEET METAL M7 SYS lines)")
+        if log_checks.get("require_metal_gallium_activity") and (
+            metal_m7_summary["total_sc_g"] + metal_m7_summary["total_sr_g"] == 0
+        ):
+            failures.append("metal_m7_sys_zero_gallium_activity (sc_g+sr_g == 0)")
+        max_fb = log_checks.get("max_metal_fallback_total")
+        if max_fb is not None and metal_m7_summary["total_fb_sum"] > int(max_fb):
+            failures.append(
+                f"metal_m7_sys_fallback_exceeded ({metal_m7_summary['total_fb_sum']} > {int(max_fb)})"
+            )
+        banner_parts.append(
+            f"m7_sys=sc:{metal_m7_summary['total_sc_g']},sr:{metal_m7_summary['total_sr_g']},fb:{metal_m7_summary['total_fb_sum']}"
+        )
 
     verdict = "PASS" if not failures else "FAIL"
-    banner = (
-        f"open_diff={checks.get('home_before_vs_app_opened_diff_pct', 'n/a')}% "
-        f"home_sim={checks.get('home_before_vs_home_after_similarity_pct', 'n/a')}% "
-        f"frames={len(captured_order)}"
-    )
+    if banner_parts:
+        banner = " ".join(banner_parts) + f" frames={len(captured_order)}"
+    else:
+        banner = (
+            f"open_diff={checks.get('home_before_vs_app_opened_diff_pct', 'n/a')}% "
+            f"home_sim={checks.get('home_before_vs_home_after_similarity_pct', 'n/a')}% "
+            f"frames={len(captured_order)}"
+        )
     sheet_path = out_dir / "selftest_contact_sheet.png"
     if captured_order:
         build_contact_sheet(captured_order, sheet_path, banner, verdict)
 
-    report = {
+    report: Dict[str, Any] = {
+        "harness_version": HARNESS_VERSION,
         "playbook": playbook.get("name", "unnamed"),
         "token": token,
         "device_binding": {
@@ -388,6 +904,11 @@ def run_selftest(
         "contact_sheet": sheet_path.name if captured_order else None,
         "verdict": verdict,
     }
+    if wled_summary is not None:
+        report["wled_checks"] = wled_summary
+    if metal_m7_summary is not None:
+        report["metal_m7_sys"] = metal_m7_summary
+
     (out_dir / "selftest_report.json").write_text(
         json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
@@ -395,14 +916,45 @@ def run_selftest(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="XZ1C scripted touch + multi-frame visual self-test")
-    ap.add_argument("--run-dir", type=Path, required=True)
-    ap.add_argument("--out-dir", type=Path, required=True)
-    ap.add_argument("--token", required=True)
+    ap = argparse.ArgumentParser(description="XZ1C scripted touch + multi-frame visual/telemetry self-test (v5)")
+    ap.add_argument("--run-dir", type=Path)
+    ap.add_argument("--out-dir", type=Path)
+    ap.add_argument("--token")
     ap.add_argument("--playbook", type=Path)
+    ap.add_argument(
+        "--scenario",
+        choices=("default", "settings-brightness", "springboard-swipe", "metal-consumer-probe"),
+        default="default",
+        help="Built-in v5 scenario playbook (ignored if --playbook is provided)",
+    )
+    ap.add_argument(
+        "--probe-mode",
+        choices=("lockscreen-poster", "builtin-app"),
+        default="lockscreen-poster",
+        help="Trigger mode for --scenario metal-consumer-probe",
+    )
     ap.add_argument("--com-port", default="COM12")
+    ap.add_argument(
+        "--dump-playbook",
+        action="store_true",
+        help="Print resolved playbook JSON to stdout and exit without touching any device",
+    )
     args = ap.parse_args(argv)
-    pb = json.loads(args.playbook.read_text(encoding="utf-8")) if args.playbook else default_selftest_playbook()
+
+    if args.playbook:
+        pb = json.loads(args.playbook.read_text(encoding="utf-8"))
+    elif args.scenario == "metal-consumer-probe":
+        pb = playbook_metal_consumer_probe(probe_mode=args.probe_mode)
+    else:
+        pb = get_scenario_playbook(args.scenario)
+
+    if args.dump_playbook:
+        print(json.dumps(pb, indent=2, ensure_ascii=False))
+        return 0
+
+    if not (args.run_dir and args.out_dir and args.token):
+        ap.error("--run-dir, --out-dir, and --token are required unless --dump-playbook is set")
+
     binding = DeviceSafetyBinding(com_port=args.com_port)
     transport = SerialWorkerQueueTransport(args.run_dir, args.token)
     report = run_selftest(pb, args.token, binding, transport, args.out_dir)

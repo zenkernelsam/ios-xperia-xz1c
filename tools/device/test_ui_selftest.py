@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -7,11 +9,22 @@ from PIL import Image, ImageDraw
 
 from ui_selftest import (
     DeviceSafetyBinding,
+    GLAYOUT_REV4_APPS,
     GuardrailError,
+    HARNESS_VERSION,
+    MAX_SCANOUT_FRAMES,
     PANEL_H,
     PANEL_W,
+    POWER_KEY_MAX_MS,
     BaseSelftestTransport,
+    SerialWorkerQueueTransport,
     default_selftest_playbook,
+    main as cli_main,
+    parse_metal_m7_sys,
+    parse_wled_events,
+    playbook_metal_consumer_probe,
+    playbook_settings_brightness,
+    playbook_springboard_swipe,
     run_selftest,
     validate_playbook,
 )
@@ -32,6 +45,42 @@ def _make_home_png(path: Path, clock_tint: int = 0) -> None:
     # Tiny status-bar clock delta on return (still >99% similar)
     if clock_tint:
         d.rectangle([320, 8, 400, 32], fill=(clock_tint, clock_tint, clock_tint))
+    im.save(path, format="PNG")
+
+
+def _make_home_page2_png(path: Path) -> None:
+    im = Image.new("RGB", (PANEL_W, PANEL_H), (34, 72, 128))
+    d = ImageDraw.Draw(im)
+    for r_y in (114, 300, 486, 672, 858):
+        for c_x in (38, 215, 393, 570):
+            color = (142, 142, 147) if (r_y == 672 and c_x == 215) else (76, 175, 80)
+            d.rectangle([c_x, r_y, c_x + 112, r_y + 112], fill=color)
+    d.rectangle([30, 1106, 690, 1265], fill=(180, 190, 210))
+    im.save(path, format="PNG")
+
+
+def _make_settings_brightness_png(path: Path) -> None:
+    im = Image.new("RGB", (PANEL_W, PANEL_H), (242, 242, 247))
+    d = ImageDraw.Draw(im)
+    d.rectangle([0, 0, PANEL_W, 130], fill=(255, 255, 255))
+    d.rectangle([32, 180, PANEL_W - 32, 470], fill=(255, 255, 255))
+    d.rectangle([32, 560, PANEL_W - 32, 700], fill=(255, 255, 255))
+    d.rectangle([100, 634, 620, 646], fill=(0, 122, 255))
+    im.save(path, format="PNG")
+
+
+def _make_lockscreen_png(path: Path) -> None:
+    im = Image.new("RGB", (PANEL_W, PANEL_H), (22, 90, 165))
+    d = ImageDraw.Draw(im)
+    d.rectangle([200, 140, 520, 300], fill=(245, 248, 255))
+    im.save(path, format="PNG")
+
+
+def _make_poster_switcher_png(path: Path) -> None:
+    im = Image.new("RGB", (PANEL_W, PANEL_H), (12, 14, 18))
+    d = ImageDraw.Draw(im)
+    d.rectangle([110, 150, 610, 1020], fill=(195, 110, 235))
+    d.rectangle([220, 1070, 500, 1140], fill=(60, 64, 72))
     im.save(path, format="PNG")
 
 
@@ -58,6 +107,15 @@ class MockTransport(BaseSelftestTransport):
     def capture_scanout(self, frame_index: int, label: str, out_png: Path) -> Path:
         self.frame_builders[label](out_png)
         return out_png
+
+
+class TelemetryMockTransport(MockTransport):
+    def __init__(self, frame_builders, serial_log_text: str = ""):
+        super().__init__(frame_builders)
+        self._serial_log_text = serial_log_text
+
+    def read_serial_log(self) -> str:
+        return self._serial_log_text
 
 
 class UiSelftestTests(unittest.TestCase):
@@ -125,6 +183,163 @@ class UiSelftestTests(unittest.TestCase):
         ):
             with self.assertRaises(GuardrailError):
                 validate_playbook(pb, TOKEN, bad)
+
+
+class UiSelftestV5Tests(unittest.TestCase):
+    MOCK_WLED_LOG_PASS = "\n".join([
+        "L2588: SWEET BACKLIGHT: setProperties brightness=1024 mapped_duty=1024 level=1024 has_level=1 fade=0 rc=0x0 duty0=1024 duty1=1024 fault=0 poison=0",
+        "L47702: SWEET WLED SAMPLE token=0123456789abcdef id=1 state=6 fault=0 enabled=1 sinks=3 modulators=3 duty0=1024 duty1=1024 read_only=1 wire_crc=f2bfde44",
+        "L52010: SWEET BACKLIGHT: setProperties brightness=2600 mapped_duty=2600 level=2600 has_level=1 fade=0 rc=0x0 duty0=2600 duty1=2600 fault=0 poison=0",
+        "L52440: SWEET BACKLIGHT: setProperties brightness=720 mapped_duty=720 level=720 has_level=1 fade=0 rc=0x0 duty0=720 duty1=720 fault=0 poison=0",
+        "L53000: SWEET WLED SAMPLE token=0123456789abcdef id=2 state=6 fault=0 enabled=1 sinks=3 modulators=3 duty0=720 duty1=720 read_only=1 wire_crc=12345678",
+    ])
+
+    MOCK_M7_SYS_LOG = "\n".join([
+        "L9100: SWEET METAL M7 SYS mode=gallium p=backboardd sc_g=0 sc_fb=0 sr_g=0 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
+        "L14200: SWEET METAL M7 SYS mode=gallium p=AegirPoster sc_g=1 sc_fb=0 sr_g=16 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
+        "L14800: SWEET METAL M7 SYS mode=gallium p=AegirPoster sc_g=4 sc_fb=0 sr_g=64 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
+        "L15100: SWEET METAL M7 SYS mode=gallium p=PosterBoard sc_g=0 sc_fb=0 sr_g=8 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
+    ])
+
+    def test_v5_version_and_glayout_rev4_coordinates(self):
+        self.assertEqual(HARNESS_VERSION, 5)
+        self.assertEqual(GLAYOUT_REV4_APPS["Settings"]["page"], 2)
+        self.assertEqual((GLAYOUT_REV4_APPS["Settings"]["x"], GLAYOUT_REV4_APPS["Settings"]["y"]), (271, 727))
+
+    def test_scene_a_settings_brightness_pass_and_wled_parse(self):
+        wled = parse_wled_events(self.MOCK_WLED_LOG_PASS)
+        self.assertTrue(wled["has_nonzero_duty0_change"])
+        self.assertEqual(wled["distinct_nonzero_duty0"], [720, 1024, 2600])
+        self.assertEqual(len(wled["duty0_transitions"]), 2)
+        with tempfile.TemporaryDirectory() as td:
+            tr = TelemetryMockTransport(
+                {
+                    "home_before": lambda p: _make_home_png(p, 0),
+                    "settings_brightness": _make_settings_brightness_png,
+                    "home_after": lambda p: _make_home_png(p, 180),
+                },
+                serial_log_text=self.MOCK_WLED_LOG_PASS,
+            )
+            pb = playbook_settings_brightness()
+            self.assertLessEqual(sum(1 for s in pb["steps"] if s["action"] == "scanout"), MAX_SCANOUT_FRAMES)
+            rep = run_selftest(pb, TOKEN, DeviceSafetyBinding(com_port="COM17"), tr, Path(td), sleep_fn=lambda _: None)
+            self.assertEqual(rep["verdict"], "PASS")
+            self.assertTrue(rep["wled_checks"]["has_nonzero_duty0_change"])
+            self.assertIn("tap 271 727 80", tr.commands)
+
+    def test_scene_a_fails_on_static_wled_or_fault(self):
+        static_log = "L1: SWEET BACKLIGHT: setProperties brightness=1024 mapped_duty=1024 duty0=1024 duty1=1024 fault=0 poison=0\n"
+        fault_log = (
+            "L1: SWEET BACKLIGHT: setProperties brightness=1024 mapped_duty=1024 duty0=1024 duty1=1024 fault=0 poison=0\n"
+            "L2: SWEET BACKLIGHT: setProperties brightness=2048 mapped_duty=2048 duty0=2048 duty1=2048 fault=1 poison=0\n"
+        )
+        for label, log_txt, expected_err in (
+            ("static", static_log, "wled_no_nonzero_duty0_change"),
+            ("fault", fault_log, "wled_fault_or_poison_detected"),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                tr = TelemetryMockTransport(
+                    {
+                        "home_before": lambda p: _make_home_png(p, 0),
+                        "settings_brightness": _make_settings_brightness_png,
+                        "home_after": lambda p: _make_home_png(p, 0),
+                    },
+                    serial_log_text=log_txt,
+                )
+                rep = run_selftest(playbook_settings_brightness(), TOKEN, DeviceSafetyBinding(), tr, Path(td), sleep_fn=lambda _: None)
+                self.assertEqual(rep["verdict"], "FAIL")
+                self.assertTrue(any(expected_err in f for f in rep["failures"]))
+
+    def test_scene_b_springboard_swipe_pass_and_failures(self):
+        with tempfile.TemporaryDirectory() as td:
+            tr = TelemetryMockTransport({
+                "page1": lambda p: _make_home_png(p, 0),
+                "page2": _make_home_page2_png,
+                "page1_after": lambda p: _make_home_png(p, 190),
+            })
+            rep = run_selftest(playbook_springboard_swipe(), TOKEN, DeviceSafetyBinding(com_port="COM17"), tr, Path(td), sleep_fn=lambda _: None)
+            self.assertEqual(rep["verdict"], "PASS")
+            self.assertGreaterEqual(rep["visual_checks"]["page1_vs_page2_diff_pct"], 5.0)
+            self.assertGreaterEqual(rep["visual_checks"]["page1_vs_page1_after_similarity_pct"], 85.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            tr_stuck = TelemetryMockTransport({
+                "page1": lambda p: _make_home_png(p, 0),
+                "page2": lambda p: _make_home_png(p, 0),
+                "page1_after": lambda p: _make_home_png(p, 0),
+            })
+            rep_stuck = run_selftest(playbook_springboard_swipe(), TOKEN, DeviceSafetyBinding(), tr_stuck, Path(td), sleep_fn=lambda _: None)
+            self.assertEqual(rep_stuck["verdict"], "FAIL")
+            self.assertTrue(any("page1_vs_page2_diff_below_threshold" in f for f in rep_stuck["failures"]))
+
+    def test_scene_c_metal_consumer_probe_and_m7_sys_parse(self):
+        parsed = parse_metal_m7_sys(self.MOCK_M7_SYS_LOG)
+        self.assertEqual(parsed["line_count"], 4)
+        self.assertEqual(parsed["active_gallium_processes"], ["AegirPoster", "PosterBoard"])
+        self.assertEqual(parsed["total_sc_g"], 4)
+        self.assertEqual(parsed["total_sr_g"], 72)
+        self.assertEqual(parsed["total_fb_sum"], 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            tr = TelemetryMockTransport(
+                {
+                    "lockscreen_before": _make_lockscreen_png,
+                    "metal_consumer_active": _make_poster_switcher_png,
+                    "home_after": lambda p: _make_home_png(p, 0),
+                },
+                serial_log_text=self.MOCK_M7_SYS_LOG,
+            )
+            pb = playbook_metal_consumer_probe(
+                probe_mode="lockscreen-poster",
+                require_m7_sys_lines=True,
+                require_gallium_activity=True,
+                max_fallback_total=0,
+            )
+            rep = run_selftest(pb, TOKEN, DeviceSafetyBinding(com_port="COM17"), tr, Path(td), sleep_fn=lambda _: None)
+            self.assertEqual(rep["verdict"], "PASS")
+            self.assertIn("tap 360 640 1200", tr.commands)
+            self.assertEqual(rep["metal_m7_sys"]["total_sr_g"], 72)
+
+        with tempfile.TemporaryDirectory() as td:
+            tr_app = TelemetryMockTransport(
+                {
+                    "home_before": lambda p: _make_home_png(p, 0),
+                    "metal_consumer_active": _make_app_png,
+                    "home_after": lambda p: _make_home_png(p, 150),
+                },
+                serial_log_text=self.MOCK_M7_SYS_LOG,
+            )
+            rep_app = run_selftest(
+                playbook_metal_consumer_probe(probe_mode="builtin-app", require_gallium_activity=True),
+                TOKEN,
+                DeviceSafetyBinding(),
+                tr_app,
+                Path(td),
+                sleep_fn=lambda _: None,
+            )
+            self.assertEqual(rep_app["verdict"], "PASS")
+
+    def test_v5_guardrails_power_500ms_and_cli_dump_and_transport_log(self):
+        validate_playbook({"steps": [{"action": "key", "key": 0, "ms": POWER_KEY_MAX_MS}]}, TOKEN, DeviceSafetyBinding())
+        validate_playbook({"steps": [{"action": "scanout", "label": f"f{i}"} for i in range(4)]}, TOKEN, DeviceSafetyBinding())
+        with self.assertRaises(GuardrailError):
+            validate_playbook(
+                {"steps": [{"action": "scanout", "label": "f1"}], "visual_comparisons": [{"kind": "diff", "a": "f1", "b": "bad", "min_pct": 5.0}]},
+                TOKEN,
+                DeviceSafetyBinding(),
+            )
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td)
+            tr = SerialWorkerQueueTransport(run_dir, TOKEN)
+            self.assertEqual(tr.read_serial_log(), "")
+            (run_dir / "serial.raw.log").write_text("SWEET WLED SAMPLE duty0=900 duty1=900 fault=0\n", encoding="utf-8")
+            self.assertEqual(parse_wled_events(tr.read_serial_log())["distinct_nonzero_duty0"], [900])
+        for sc in ("default", "settings-brightness", "springboard-swipe", "metal-consumer-probe"):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(["--scenario", sc, "--dump-playbook"])
+            self.assertEqual(rc, 0)
+            validate_playbook(json.loads(buf.getvalue()), TOKEN, DeviceSafetyBinding(com_port="COM17"))
 
 
 if __name__ == "__main__":

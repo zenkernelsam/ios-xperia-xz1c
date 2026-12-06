@@ -1980,6 +1980,116 @@ static inline size_t sweet_metal_rt_format_stats_line(const char *mode,
     return ((size_t)n >= buf_bytes) ? (buf_bytes - 1u) : (size_t)n;
 }
 
+/* M15-r1: Runtime MTLFunctionConstantValues -> SweetMetalFuncConst bridge helpers.
+ * Supports bool/i8/u8/i16/u16/i32/u32/f16/f32 scalars and 2/3/4-component vectors
+ * (Apple MTLDataType ABI enum values) with in-place index overwrite and bounds safety. */
+typedef struct SweetMetalFuncConstBag {
+    uint32_t count;
+    SweetMetalFuncConst items[SWEET_MG_FC_MAX_COUNT];
+} SweetMetalFuncConstBag;
+
+static inline void sweet_metal_rt_fc_bag_init(SweetMetalFuncConstBag *bag)
+{
+    if (!bag) return;
+    memset(bag, 0, sizeof(*bag));
+}
+
+static inline bool sweet_metal_rt_fc_bag_set_typed(SweetMetalFuncConstBag *bag,
+                                                   uint32_t index,
+                                                   uint32_t base_type,
+                                                   uint32_t comps,
+                                                   const void *value_ptr,
+                                                   uint32_t byte_size)
+{
+    if (!bag || !value_ptr || comps < 1u || comps > 4u || byte_size == 0u || byte_size > 32u) {
+        return false;
+    }
+    uint32_t slot = bag->count;
+    for (uint32_t i = 0u; i < bag->count; ++i) {
+        if (bag->items[i].index == index) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot >= SWEET_MG_FC_MAX_COUNT) {
+        return false;
+    }
+    SweetMetalFuncConst *dst = &bag->items[slot];
+    memset(dst, 0, sizeof(*dst));
+    dst->index = index;
+    dst->type = SWEET_MG_FC_MAKE_TYPE(base_type, comps);
+    dst->size = byte_size;
+    memcpy(dst->data, value_ptr, byte_size);
+    if (slot == bag->count) {
+        bag->count++;
+    }
+    return true;
+}
+
+/* Maps Apple Metal MTLDataType raw values to (SweetMetalFuncConstBaseType, comps, byte_size). */
+static inline bool sweet_metal_rt_fc_decode_mtl_type(uint32_t mtl_data_type,
+                                                     uint32_t *out_base,
+                                                     uint32_t *out_comps,
+                                                     uint32_t *out_bytes)
+{
+    uint32_t base = 0u, comps = 0u, elem_bytes = 0u;
+    switch (mtl_data_type) {
+    case 3u:  base = SWEET_MG_FC_FLOAT;  comps = 1u; elem_bytes = 4u; break; /* MTLDataTypeFloat */
+    case 4u:  base = SWEET_MG_FC_FLOAT;  comps = 2u; elem_bytes = 4u; break; /* MTLDataTypeFloat2 */
+    case 5u:  base = SWEET_MG_FC_FLOAT;  comps = 3u; elem_bytes = 4u; break; /* MTLDataTypeFloat3 */
+    case 6u:  base = SWEET_MG_FC_FLOAT;  comps = 4u; elem_bytes = 4u; break; /* MTLDataTypeFloat4 */
+    case 16u: base = SWEET_MG_FC_HALF;   comps = 1u; elem_bytes = 2u; break; /* MTLDataTypeHalf */
+    case 17u: base = SWEET_MG_FC_HALF;   comps = 2u; elem_bytes = 2u; break; /* MTLDataTypeHalf2 */
+    case 18u: base = SWEET_MG_FC_HALF;   comps = 3u; elem_bytes = 2u; break; /* MTLDataTypeHalf3 */
+    case 19u: base = SWEET_MG_FC_HALF;   comps = 4u; elem_bytes = 2u; break; /* MTLDataTypeHalf4 */
+    case 29u: base = SWEET_MG_FC_INT32;  comps = 1u; elem_bytes = 4u; break; /* MTLDataTypeInt */
+    case 30u: base = SWEET_MG_FC_INT32;  comps = 2u; elem_bytes = 4u; break; /* MTLDataTypeInt2 */
+    case 31u: base = SWEET_MG_FC_INT32;  comps = 3u; elem_bytes = 4u; break; /* MTLDataTypeInt3 */
+    case 32u: base = SWEET_MG_FC_INT32;  comps = 4u; elem_bytes = 4u; break; /* MTLDataTypeInt4 */
+    case 33u: base = SWEET_MG_FC_UINT32; comps = 1u; elem_bytes = 4u; break; /* MTLDataTypeUInt */
+    case 34u: base = SWEET_MG_FC_UINT32; comps = 2u; elem_bytes = 4u; break; /* MTLDataTypeUInt2 */
+    case 35u: base = SWEET_MG_FC_UINT32; comps = 3u; elem_bytes = 4u; break; /* MTLDataTypeUInt3 */
+    case 36u: base = SWEET_MG_FC_UINT32; comps = 4u; elem_bytes = 4u; break; /* MTLDataTypeUInt4 */
+    case 37u: base = SWEET_MG_FC_INT16;  comps = 1u; elem_bytes = 2u; break; /* MTLDataTypeShort */
+    case 38u: base = SWEET_MG_FC_INT16;  comps = 2u; elem_bytes = 2u; break; /* MTLDataTypeShort2 */
+    case 39u: base = SWEET_MG_FC_INT16;  comps = 3u; elem_bytes = 2u; break; /* MTLDataTypeShort3 */
+    case 40u: base = SWEET_MG_FC_INT16;  comps = 4u; elem_bytes = 2u; break; /* MTLDataTypeShort4 */
+    case 41u: base = SWEET_MG_FC_UINT16; comps = 1u; elem_bytes = 2u; break; /* MTLDataTypeUShort */
+    case 42u: base = SWEET_MG_FC_UINT16; comps = 2u; elem_bytes = 2u; break; /* MTLDataTypeUShort2 */
+    case 43u: base = SWEET_MG_FC_UINT16; comps = 3u; elem_bytes = 2u; break; /* MTLDataTypeUShort3 */
+    case 44u: base = SWEET_MG_FC_UINT16; comps = 4u; elem_bytes = 2u; break; /* MTLDataTypeUShort4 */
+    case 45u: base = SWEET_MG_FC_INT8;   comps = 1u; elem_bytes = 1u; break; /* MTLDataTypeChar */
+    case 46u: base = SWEET_MG_FC_INT8;   comps = 2u; elem_bytes = 1u; break; /* MTLDataTypeChar2 */
+    case 47u: base = SWEET_MG_FC_INT8;   comps = 3u; elem_bytes = 1u; break; /* MTLDataTypeChar3 */
+    case 48u: base = SWEET_MG_FC_INT8;   comps = 4u; elem_bytes = 1u; break; /* MTLDataTypeChar4 */
+    case 49u: base = SWEET_MG_FC_UINT8;  comps = 1u; elem_bytes = 1u; break; /* MTLDataTypeUChar */
+    case 50u: base = SWEET_MG_FC_UINT8;  comps = 2u; elem_bytes = 1u; break; /* MTLDataTypeUChar2 */
+    case 51u: base = SWEET_MG_FC_UINT8;  comps = 3u; elem_bytes = 1u; break; /* MTLDataTypeUChar3 */
+    case 52u: base = SWEET_MG_FC_UINT8;  comps = 4u; elem_bytes = 1u; break; /* MTLDataTypeUChar4 */
+    case 53u: base = SWEET_MG_FC_BOOL;   comps = 1u; elem_bytes = 1u; break; /* MTLDataTypeBool */
+    case 54u: base = SWEET_MG_FC_BOOL;   comps = 2u; elem_bytes = 1u; break; /* MTLDataTypeBool2 */
+    case 55u: base = SWEET_MG_FC_BOOL;   comps = 3u; elem_bytes = 1u; break; /* MTLDataTypeBool3 */
+    case 56u: base = SWEET_MG_FC_BOOL;   comps = 4u; elem_bytes = 1u; break; /* MTLDataTypeBool4 */
+    default: return false;
+    }
+    if (out_base)  *out_base = base;
+    if (out_comps) *out_comps = comps;
+    if (out_bytes) *out_bytes = comps * elem_bytes;
+    return true;
+}
+
+static inline bool sweet_metal_rt_fc_bag_set_mtl(SweetMetalFuncConstBag *bag,
+                                                 uint32_t index,
+                                                 uint32_t mtl_data_type,
+                                                 const void *value_ptr)
+{
+    uint32_t base = 0u, comps = 0u, bytes = 0u;
+    if (!sweet_metal_rt_fc_decode_mtl_type(mtl_data_type, &base, &comps, &bytes)) {
+        return false;
+    }
+    return sweet_metal_rt_fc_bag_set_typed(bag, index, base, comps, value_ptr, bytes);
+}
+
 #ifdef __cplusplus
 }
 #endif

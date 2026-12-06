@@ -2,6 +2,8 @@
 // Native device/resource conventions adapted from ios_sagit QcomMTL.mm.
 #import "MetalResources.h"
 #include "MetalDeviceLimits16.h"
+#include "MetalDeviceCapabilities.h"
+#include "MetalGalliumConfig.h"
 #include "MetalBufferRules.h"
 #include "../sweetgl/MetalBackingRules.h"
 #include "../sweetgl/MetalBlitPlan.h"
@@ -84,10 +86,8 @@ static bool native_base_available(void)
 - (void)initLimits
 {
     SweetMTLDeviceLimits16 limits={};
-    // Resource support exists first. Shader/pipeline limits remain zero until
-    // their actual backend is connected; do not claim Apple family support.
-    limits.maxBufferLength=UINT64_C(256)<<20;limits.minBufferNoCopyAlignmentBytes=16384;
-    limits.minConstantBufferAlignmentBytes=64;_sweetLimits=limits;
+    sweet_metal_device_fill_fd540_limits(&limits);
+    _sweetLimits=limits;
 }
 - (const SweetMTLDeviceLimits16 *)limits{return &_sweetLimits;}
 - (NSUInteger)featureProfile{return NSUIntegerMax;}
@@ -103,10 +103,12 @@ static bool native_base_available(void)
 - (BOOL)isLowPower{return NO;}
 - (BOOL)isHeadless{return NO;}
 - (BOOL)isRemovable{return NO;}
-- (BOOL)supportsFamily:(MTLGPUFamily)family{(void)family;return NO;}
-- (BOOL)supportsFeatureSet:(MTLFeatureSet)set{(void)set;return NO;}
+- (BOOL)supportsFamily:(MTLGPUFamily)family{return sweet_metal_device_supports_gpu_family((int64_t)family)?YES:NO;}
+- (BOOL)supportsFeatureSet:(MTLFeatureSet)set{return sweet_metal_device_supports_feature_set((uint64_t)set)?YES:NO;}
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count{return count==1;}
 - (BOOL)supportsExtendedXR10Formats{return YES;}
+- (MTLSize)maxThreadsPerThreadgroup{return MTLSizeMake(SWEET_MTL_FD540_MAX_THREADS_X,SWEET_MTL_FD540_MAX_THREADS_Y,SWEET_MTL_FD540_MAX_THREADS_Z);}
+- (NSUInteger)maxThreadgroupMemoryLength{return _sweetLimits.maxComputeThreadgroupMemory;}
 - (NSUInteger)maxBufferLength{return _sweetLimits.maxBufferLength;}
 - (NSUInteger)currentAllocatedSize{[_resourceLock lock];NSUInteger n=_allocatedBytes;[_resourceLock unlock];return n;}
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
@@ -316,7 +318,7 @@ id<MTLDevice> SweetMTLCreateRegisteredDevice(NSError **error)
 #if defined(SWEET_METAL_HOST_TEST)
     if(error)*error=metal_queue_error(@"Host resource fixture cannot register as a native Metal device");return nil;
 #else
-    if(strcmp(getprogname(),"AegirPoster")){if(error)*error=metal_queue_error(@"Original registry probe is scoped to AegirPoster");return nil;}
+    if(!sweet_gallium_cfg_process_allowed(getprogname(),nullptr)){if(error)*error=metal_queue_error(@"Process is not allowlisted in /dev/sglram/gallium.cfg");return nil;}
     using AddDevice=void (*)(id<MTLDevice>);
     void *framework=dlopen("/System/Library/Frameworks/Metal.framework/Metal",RTLD_NOW|RTLD_NOLOAD);
     auto add=framework?reinterpret_cast<AddDevice>(dlsym(framework,"MTLAddDevice")):nullptr;

@@ -5,6 +5,7 @@
 #include <cmath>
 #include "../sweetgl/XRColourShader.h"
 #include "../sweetgl/MetalMultisampleAPI.h"
+#include "../sweetgl/metal_gallium_kms.h"
 #include "../sweetgl/MultisampleLayout.h"
 #include <IOSurface/IOSurfaceRef.h>
 static constexpr uint32_t kSweetMtlPixelFormatDepth24UnormStencil8=255u;
@@ -612,7 +613,16 @@ static NSError *execute_metal_render(NSDictionary *operation,id<MTLDevice> devic
             return metal_queue_error(@"Render stencil attachment owner or format invalid");
         auto actual=[stencil bindingForIndex:0 stage:0];if(memcmp(&actual,&stencilPass.target,sizeof(actual)))return metal_queue_error(@"Render stencil snapshot differs from original retained backing");}
     else if(stencilPass.target.handle)return metal_queue_error(@"Unexpected stencil backing without retained attachment");
-    if(operation[@"renderClear"]){int error=samples>1?sweetgl_metal_render_clear_multisample(&pass,depth?&depthPass:nullptr,stencil?&stencilPass:nullptr,samples,sequence):stencil?sweetgl_metal_render_clear_stencil(&pass,depth?&depthPass:nullptr,&stencilPass,sequence):
+    if(operation[@"renderClear"]){
+        if(sweetgl_metal_select_backend_policy(nullptr)==SWEET_MG_BACKEND_GALLIUM && sweetgl_metal_gallium_ensure_ready()==SWEET_MG_OK){
+            int grc=sweetgl_metal_gallium_clear_render(&pass,depth?&depthPass:nullptr,stencil?&stencilPass:nullptr,samples,sequence);
+            if(grc==SWEET_MG_OK){
+                SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.render_gallium_hits);
+                sweet_metal_sys_record_hit(&g_sweet_metal_sys_counters,false);sweet_metal_sys_maybe_log();
+                return publish_metal_render_surfaces(operation,device,*sequence);
+            }
+        }
+        int error=samples>1?sweetgl_metal_render_clear_multisample(&pass,depth?&depthPass:nullptr,stencil?&stencilPass:nullptr,samples,sequence):stencil?sweetgl_metal_render_clear_stencil(&pass,depth?&depthPass:nullptr,&stencilPass,sequence):
             depth?sweetgl_metal_render_clear_depth(&pass,&depthPass,sequence):sweetgl_metal_render_clear(&pass,sequence);return error?metal_queue_error(@"GPU render clear failed"):publish_metal_render_surfaces(operation,device,*sequence);}
     auto pipeline=(SweetMTLRenderPipeline *)operation[@"renderPipeline"];if(![pipeline isKindOfClass:[SweetMTLRenderPipeline class]] || pipeline.device!=device || drawData.length!=sizeof(SweetRenderDraw))return metal_queue_error(@"Render pipeline/draw ABI invalid");
     if(pipeline->_depthFormat!=(depth?depth.pixelFormat:MTLPixelFormatInvalid))return metal_queue_error(@"Render depth pipeline/pass format differs");
@@ -701,6 +711,11 @@ static NSError *execute_metal_mipmaps(NSDictionary *operation,id<MTLDevice> devi
     if(![texture isKindOfClass:[SweetMTLTexture class]] || texture.device!=device || snapshot.length!=sizeof(SweetShaderTextureBinding))return metal_queue_error(@"Mipmap texture owner or ABI invalid");
     SweetShaderTextureBinding saved;memcpy(&saved,snapshot.bytes,sizeof(saved));auto actual=[texture bindingForIndex:0 stage:0];
     if(memcmp(&saved,&actual,sizeof(actual)))return metal_queue_error(@"Mipmap backing differs from retained snapshot");
+    if(sweetgl_metal_select_backend_policy(nullptr)==SWEET_MG_BACKEND_GALLIUM && sweetgl_metal_gallium_ensure_ready()==SWEET_MG_OK){
+        auto rtops=sweet_metal_rt_default_ops();
+        int grc=sweet_metal_rt_blit_generate_mipmaps(&rtops,&actual,sequence);
+        if(grc==SWEET_MG_OK){*operations=actual.mip_count>1u?actual.mip_count-1u:1u;return nil;}
+    }
     int result=sweetgl_metal_texture_mipmaps(&actual,sequence);if(result)return metal_queue_error([NSString stringWithFormat:@"GPU mipmaps failed result=%d",result]);
     *operations=actual.mip_count-1;return nil;
 }
