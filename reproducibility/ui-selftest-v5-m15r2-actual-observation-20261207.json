@@ -1,0 +1,103 @@
+{
+  "report_id": "ui-selftest-v5-m15r2-actual-observation-20261207",
+  "date": "2026-12-07",
+  "milestone": "ui_selftest.py v5 (metal-consumer-probe: lockscreen-poster) real-silicon single-shot PASS on v739 + Gallium M15-r2 glram.zblob (boot #39, 39 consecutive boots in single ABL session with 0 test4 hangs)",
+  "device": {
+    "model": "Sony Xperia XZ1 Compact (lilac / SO-02K)",
+    "soc": "MSM8998 / Adreno 540 / PMI8998",
+    "serial": "BH905ND69G",
+    "com_port": "COM17",
+    "vid": "0x1209",
+    "pid": "0x0001",
+    "max_cycles": 1,
+    "expected_pon": "0x06"
+  },
+  "base_commit": "4387ff07bc6e6c3a959ea4dc7a28453d9d56b041",
+  "kernel_and_bundle": {
+    "version": 739,
+    "kernel_rebuilt": false,
+    "kernel_path": "build/wave2-stage2-v739-r2-20261205/kernel.wave2-stage2.macho",
+    "kernel_sha256": "91d10a6e11eee6c2cc49525bdb77142fa62c58afaddc426f5ec16ab8e409a30b",
+    "ram_package_dir": "build/gallium-m15-r2-20261206/ram",
+    "glram_zblob_sha256": "4010efb39b28416e22d95e62101a028102e2c3f5fdedf1a03c4fffe1e66b3b56",
+    "trial_bundle_dir": "build/gallium-m15-r2-20261206/gpu-selftest-v5-r1c",
+    "token": "14ebbd6de692974b",
+    "image_sha256": "dd79187d4462564e54ba9b0c151c37852d97b7c0af50cc396d57acd6877c4d00",
+    "cmdline_bytes": 605,
+    "observe_seconds": 360
+  },
+  "live_run": {
+    "harness_version": 5,
+    "playbook": "v5_metal_consumer_probe_lockscreen_poster",
+    "scenario_note": "v739 WLED is read-only (duty0=1989, fault=0, poison=0); settings-brightness dynamic WLED duty0 writeback requires v740 kernel, so v5 metal-consumer-probe (lockscreen-poster) was executed on v739 + M15-r2 RAM",
+    "verdict": "PASS",
+    "failures": [],
+    "run_dir": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\lilac-m15r2-ui-selftest-v5-14ebbd6de692974b-20261207",
+    "out_dir": "build/ui-selftest-v5-m15r2-20261207",
+    "elapsed_since_boot_seconds": 375.047,
+    "worker_returncode": 0,
+    "raw_bytes": 16562549,
+    "raw_sha256": "3b4c00d4be0129129389beb64c0c13cbbeb1d003a1e92aed68b36aae8e062f70",
+    "dropped_line": "VERMEER DEBUG: K70DBG004 events=22113 tx=16560040 rx=115 log=16560040 dropped=0",
+    "commands_sent": [
+      "frame",
+      "tap 360 640 1200",
+      "swipe 560 640 160 640 420",
+      "frame",
+      "key 3 80",
+      "key 3 80",
+      "frame"
+    ],
+    "visual_checks": {
+      "lockscreen_before_vs_metal_consumer_active_diff_pct": 96.14,
+      "lockscreen_before_vs_metal_consumer_active_min_diff_pct": 5.0
+    },
+    "frames": {
+      "lockscreen_before": {
+        "file": "scanout-01-lockscreen_before.png",
+        "bytes": 100888,
+        "sha256": "df375c9f63c7f8d553bd30058dcc3e7d849517fc76e77cb07cff1a7f24d0788a"
+      },
+      "metal_consumer_active": {
+        "file": "scanout-02-metal_consumer_active.png",
+        "bytes": 78932,
+        "sha256": "bdd51db4c47029bcbbd3e0d3582c5cf335bf27e8661da42b0da2327ab3458f6a"
+      },
+      "home_after": {
+        "file": "scanout-03-home_after.png",
+        "bytes": 103486,
+        "sha256": "8e94cdbc9a5c20d3d3e17ea68a72f530bf28066ce2d2bb4859a1c38879c0eee6"
+      }
+    },
+    "contact_sheet": {
+      "file": "selftest_contact_sheet.png",
+      "bytes": 76769,
+      "sha256": "ca193934950d8715e83c4da3925efe89f07c299f9f1b537e32575b5a2cc120f2"
+    },
+    "metal_m7_sys": {
+      "line_count": 1,
+      "modes_seen": ["gallium"],
+      "processes": ["backboardd"],
+      "total_sc_g": 0,
+      "total_sr_g": 0,
+      "total_fb_sum": 0
+    },
+    "wled_readonly_observation": {
+      "distinct_nonzero_duty0": [1989],
+      "fault_events": 0,
+      "poison_events": 0
+    },
+    "return_evidence": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "marker_positions": [3, 5, 47, 49],
+      "final_reset_marker_seen": true
+    },
+    "post_return_fastboot_health": {
+      "continuous_health_seconds": 34.813,
+      "healthy": true,
+      "post_return_getvar_polls": 7,
+      "double_sandwich_observe_fastboot_calls": 0
+    }
+  }
+}
