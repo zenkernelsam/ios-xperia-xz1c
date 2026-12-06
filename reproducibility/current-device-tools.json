@@ -187,7 +187,7 @@
     "tools/build/build_diagnostic_kernel.py": "d6f86fb55f36d1b0dd971973e7cc6d05c25f90004af712c90bb307e325ac09d7",
     "tools/build/build_diagnostics.sh": "ec361280b6f23ea3f114b762df5f22def9b94d7d1105d39bcd5684bd43214118",
     "tools/build/build_exception_observer.py": "b6474159202512b9cf5e40c9f3e68e7b124ebd33cc074b3288d06c52c2ce9470",
-    "tools/build/build_metal_library.py": "84792ba8ad6b77c0b9bc6b0891b2927eac1c6f6d6e6d7557ff465dbfb444a73f",
+    "tools/build/build_metal_library.py": "ee66a83ff23aee7d2008cc2d8509e8c2300316cc9f72e1293ff5d9bad5b5b57e",
     "tools/build/check_console_snapshot.py": "fa9bf2299cf0beec9894df9bc47ec2902262dfaab2396776f0bc422c7fe5f9b2",
     "tools/build/check_metal16_projection.py": "9ab528a51bd5bb6fc58ad243410c488304261622baccfa054d101935f8d27e82",
     "tools/build/check_metal_compute.py": "10993dd88e032f0384f856bffac690ffc53ddff93f48ae3ffb35cff9666c3e3d",

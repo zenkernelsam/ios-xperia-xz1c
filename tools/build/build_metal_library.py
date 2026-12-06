@@ -33,7 +33,7 @@ if args.air_package:
         Path(subprocess.check_output(['xcrun','--sdk','iphoneos','--show-sdk-path'],text=True).strip())/'usr/lib/libLLVM.tbd']
 gallium_inc=args.gallium_inc or os.environ.get('SWEETGL_METAL_GALLIUM_INC')
 if gallium_inc:
-    extra+=['-I',Path(gallium_inc).resolve()]
+    extra+=['-I',Path(gallium_inc).resolve(),'-I',root/'gpu/sweetgl']
 def run(command,name):
     result=subprocess.run(list(map(str,command)),capture_output=True,text=True)
     (out/(name+'.log')).write_text(result.stdout+result.stderr);assert result.returncode==0,result.stdout+result.stderr
