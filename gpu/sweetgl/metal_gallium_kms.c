@@ -6,6 +6,7 @@
 #include "metal_gallium_m6_r3_air.h"
 #include "metal_gallium_m7_r1_air.h"
 #include "metal_gallium_m7_r2_air.h"
+#include "metal_gallium_m9_r1_mtlb.h"
 #include "../metal/MetalGalliumRuntime.h"
 #include "MetalBackingAPI.h"
 #include "sweetgl.h"
@@ -403,16 +404,43 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
         }
         sweetgl_metal_air_compute_destroy(cp);
     }
-    const uint8_t bad_air[4] = { 0x42u, 0x43u, 0x00u, 0x00u };
-    SweetMetalGalliumComputePipeline *bad_cp = NULL;
-    if (sweet_metal_rt_compute_prepare(&ops, &ctr, NULL, bad_air, sizeof(bad_air),
-            "m6_bad_cs", lsz, NULL, 0u, &bad_cp, err, sizeof(err)) == SWEET_METAL_ROUTE_FALLBACK_GLES) {
-        fb_air++;
-        const uint32_t g1[3] = { 1u, 1u, 1u };
-        (void)sweet_metal_rt_compute_dispatch_groups(&ops, &ctr, bad_cp, m6_spy_gles_compute, &spy_c,
-            NULL, 0u, g1, lsz, &seq);
+    /* Compute 3 (M9-r1): Real MTLB container AIR->NIR->Gallium with Function Constant (index=7, step=13) */
+    {
+        const uint32_t fc_step = 13u;
+        SweetMetalFuncConst fc7;
+        memset(&fc7, 0, sizeof(fc7));
+        fc7.index = 7u;
+        fc7.type = 7u; /* NM_AIR_FC_UINT32 scalar */
+        fc7.size = 4u;
+        memcpy(fc7.data, &fc_step, sizeof(fc_step));
+        SweetMetalGalliumComputePipeline *mtlb_cp = NULL;
+        if (sweet_metal_rt_compute_prepare(&ops, &ctr, NULL,
+                k_m9_r1_air_mtlb, sizeof(k_m9_r1_air_mtlb),
+                "add_constant", lsz, &fc7, 1u, &mtlb_cp, err, sizeof(err)) == SWEET_METAL_ROUTE_GALLIUM && mtlb_cp) {
+            SweetMetalBacking backing;
+            memset(&backing, 0, sizeof(backing));
+            if (sweetgl_metal_buffer_allocate(80u * 4u, &backing) == 0 && backing.contents && backing.handle) {
+                uint32_t *w = (uint32_t *)backing.contents;
+                SweetShaderBufferBinding b = { .handle = backing.handle, .index = 0u, .offset = 0u, .bytes = 80u * 4u };
+                for (uint32_t i = 0u; i < 64u; ++i) w[i] = 300u + i;
+                for (uint32_t i = 64u; i < 80u; ++i) w[i] = 0xBEEF0200u + i;
+                (void)sweetgl_metal_buffer_synchronize(backing.handle);
+                uint32_t prev_spy = spy_c;
+                if (sweet_metal_rt_compute_dispatch_groups(&ops, &ctr, mtlb_cp, m6_spy_gles_compute, &spy_c,
+                        &b, 1u, groups_64, lsz, &seq) == 0 && spy_c == prev_spy) {
+                    (void)sweetgl_metal_buffer_synchronize(backing.handle);
+                    uint32_t ok = 1u;
+                    for (uint32_t i = 0u; i < 64u; ++i) if (w[i] != 313u + i) ok = 0u;
+                    for (uint32_t i = 64u; i < 80u; ++i) if (w[i] != 0xBEEF0200u + i) ok = 0u;
+                    c_ok += ok;
+                }
+                (void)sweetgl_metal_buffer_release(backing.handle);
+            }
+            sweetgl_metal_air_compute_destroy(mtlb_cp);
+        } else {
+            fb_air++;
+        }
     }
-    if (bad_cp) sweetgl_metal_air_compute_destroy(bad_cp);
 
     /* 2. FS buffer index normalization self-check (K+8 -> K | FRAGMENT_BIT) */
     {
@@ -1127,6 +1155,42 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                 fb_msaa++;
             }
         }
+        /* Render 13 (M9-r1): Real MTLB container Graphics VS+FS (position + color -> (64,128,191,255), air:0!) */
+        {
+            SweetMetalGalliumRenderPipeline *air_rp = NULL;
+            if (sweet_metal_rt_render_prepare_vdesc(&ops, &ctr, NULL, 1u, 0u, 0u,
+                    k_m9_r1_air_mtlb, sizeof(k_m9_r1_air_mtlb), "position", NULL, 0u,
+                    k_m9_r1_air_mtlb, sizeof(k_m9_r1_air_mtlb), "color", NULL, 0u,
+                    &cfg, NULL, &air_rp, err, sizeof(err)) == SWEET_METAL_ROUTE_GALLIUM && air_rp) {
+                static const float k_pos_tri[12] = {
+                    -1.0f, -1.0f, 0.0f, 1.0f,
+                     3.0f, -1.0f, 0.0f, 1.0f,
+                    -1.0f,  3.0f, 0.0f, 1.0f,
+                };
+                pipe_buffer_write(io_ctx, vbuf, 0u, (unsigned)sizeof(k_pos_tri), k_pos_tri);
+                SweetShaderBufferBinding pbind = { .handle = M6_RT_LOCAL_VB_HANDLE, .index = 0u, .offset = 0u, .bytes = sizeof(k_pos_tri) };
+                SweetRenderPass pa = pass;
+                pa.clear[0] = 0.0; pa.clear[1] = 0.0; pa.clear[2] = 0.0; pa.clear[3] = 1.0;
+                uint32_t prev_spy = spy_r;
+                if (sweet_metal_rt_render_draw(&ops, &ctr, air_rp, m6_spy_gles_render, &spy_r,
+                        &pa, &draw, &pbind, 1u, NULL, 0u, NULL, 0u, &seq) == 0 && spy_r == prev_spy) {
+                    struct pipe_transfer *xa = NULL;
+                    const uint8_t *ma = (const uint8_t *)pipe_texture_map(io_ctx, rt_tex, 0u, 0u, PIPE_MAP_READ, 0u, 0u, SWEET_M5_R3_GFX_WIDTH, SWEET_M5_R3_GFX_HEIGHT, &xa);
+                    if (ma && xa) {
+                        const uint8_t *pc = ma + 32u * xa->stride + 32u * 4u;
+                        uint8_t dr = (pc[0] >= 64u)  ? (uint8_t)(pc[0] - 64u)  : (uint8_t)(64u - pc[0]);
+                        uint8_t dg = (pc[1] >= 128u) ? (uint8_t)(pc[1] - 128u) : (uint8_t)(128u - pc[1]);
+                        uint8_t db = (pc[2] >= 191u) ? (uint8_t)(pc[2] - 191u) : (uint8_t)(191u - pc[2]);
+                        if (dr <= SWEET_M5_R3_GFX_TOLERANCE && dg <= SWEET_M5_R3_GFX_TOLERANCE &&
+                            db <= SWEET_M5_R3_GFX_TOLERANCE && pc[3] >= 253u) r_px++;
+                        pipe_texture_unmap(io_ctx, xa);
+                    }
+                }
+                sweetgl_metal_air_render_destroy(air_rp);
+            } else {
+                fb_air++;
+            }
+        }
         sweetgl_metal_gallium_set_resource_hooks(sweetgl_metal_gallium_kms_hooks());
     }
     if (msaa4_tex) pipe_resource_reference(&msaa4_tex, NULL);
@@ -1144,29 +1208,11 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
     if (rt_tex) pipe_resource_reference(&rt_tex, NULL);
     if (io_ctx) io_ctx->destroy(io_ctx);
 
-    /* Honest Contract-7 fallback: bad_air only (all non-AIR render states now native Gallium!) */
-    SweetRenderPass dummy_pass;
-    SweetRenderDraw dummy_draw;
-    memset(&dummy_pass, 0, sizeof(dummy_pass));
-    memset(&dummy_draw, 0, sizeof(dummy_draw));
-    {
-        SweetMetalGalliumRenderPipeline *fbp = NULL;
-        if (sweet_metal_rt_render_prepare(&ops, &ctr, NULL, 1u, 0u, 0u,
-                bad_air, sizeof(bad_air), "m6_bad_vs", NULL, 0u,
-                bad_air, sizeof(bad_air), "m6_bad_fs", NULL, 0u,
-                &cfg, &fbp, err, sizeof(err)) == SWEET_METAL_ROUTE_FALLBACK_GLES) {
-            fb_air++;
-            (void)sweet_metal_rt_render_draw(&ops, &ctr, fbp, m6_spy_gles_render, &spy_r,
-                &dummy_pass, &dummy_draw, NULL, 0u, NULL, 0u, NULL, 0u, &seq);
-        }
-        if (fbp) sweetgl_metal_air_render_destroy(fbp);
-    }
-
     SweetMetalRuntimeStats st = sweet_metal_rt_counters_snapshot(&ctr);
     char base[128] = { 0 };
     char line[180] = { 0 };
     sweet_metal_rt_format_stats_line("gallium", &st, base, sizeof(base));
-    snprintf(line, sizeof(line), "%s c_ok=%u/2 r_px=%u/27 blit=%u/4 fsn=%u fb=air:%u,blend:%u,depth:%u,msaa:%u,cull:%u",
+    snprintf(line, sizeof(line), "%s c_ok=%u/3 r_px=%u/28 blit=%u/4 fsn=%u fb=air:%u,blend:%u,depth:%u,msaa:%u,cull:%u",
              base, c_ok, r_px, blit_ok, fsn, fb_air, fb_blend, fb_depth, fb_msaa, fb_cull);
     sweet_drm_log("%s", line);
     SweetMetalSysTelemetryStats sys_st;

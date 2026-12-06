@@ -535,6 +535,19 @@ static inline bool sweet_metal_rt_combined_ds_format(uint32_t mtl_format)
     return mtl_format == 255u || mtl_format == 260u;
 }
 
+/* M9-r1: Recognizes zero-libLLVM AIR/MTLB container magics: raw LLVM bitcode
+ * ('B','C',0xC0,0xDE), 20-byte LLVM bitcode wrapper (0xDE,0xC0,0x17,0x0B),
+ * direct MTLB ("MTLB"), and universal FAT32 Metal libraries (0xCA,0xFE,0xBA,0xBE). */
+static inline bool sweet_metal_rt_air_container_supported(const uint8_t *bytes, size_t size)
+{
+    if (!bytes || size < 4u) return false;
+    if (bytes[0] == 'B' && bytes[1] == 'C' && bytes[2] == 0xC0u && bytes[3] == 0xDEu) return true;
+    if (bytes[0] == 0xDEu && bytes[1] == 0xC0u && bytes[2] == 0x17u && bytes[3] == 0x0Bu) return size >= 20u;
+    if (bytes[0] == 'M' && bytes[1] == 'T' && bytes[2] == 'L' && bytes[3] == 'B') return size >= 88u;
+    if (bytes[0] == 0xCAu && bytes[1] == 0xFEu && bytes[2] == 0xBAu && bytes[3] == 0xBEu) return size >= 28u;
+    return false;
+}
+
 static inline bool sweet_metal_rt_sample_count_supported(uint32_t raster_samples)
 {
     return raster_samples == 1u || raster_samples == 2u || raster_samples == 4u;
