@@ -5057,10 +5057,10 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                 memset(&st0, 0, sizeof(st0)); memset(&st1, 0, sizeof(st1)); memset(&st2, 0, sizeof(st2));
                 (void)sweet_metal_rt_get_pipeline_cache_stats(&ops, &st0);
                 SweetMetalGalliumComputePipeline *cp0 = NULL, *cp1 = NULL;
-                SweetMetalRouteDecision d0 = sweet_metal_rt_compute_prepare(&ops, &ctr, "gallium",
+                SweetMetalRoutingDecision d0 = sweet_metal_rt_compute_prepare(&ops, &ctr, "gallium",
                     k_m15_r1_cs_fc_bc, sizeof(k_m15_r1_cs_fc_bc), "cs_fc_branch",
                     lsz16, bag0.items, bag0.count, &cp0, err, sizeof(err));
-                SweetMetalRouteDecision d1 = sweet_metal_rt_compute_prepare(&ops, &ctr, "gallium",
+                SweetMetalRoutingDecision d1 = sweet_metal_rt_compute_prepare(&ops, &ctr, "gallium",
                     k_m15_r1_cs_fc_bc, sizeof(k_m15_r1_cs_fc_bc), "cs_fc_branch",
                     lsz16, bag1.items, bag1.count, &cp1, err, sizeof(err));
                 (void)sweet_metal_rt_get_pipeline_cache_stats(&ops, &st1);
@@ -5091,10 +5091,10 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                         if (tx0) pipe_buffer_unmap(io_ctx, tx0);
                     }
                     SweetMetalGalliumComputePipeline *cp0h = NULL, *cp1h = NULL;
-                    SweetMetalRouteDecision d0h = sweet_metal_rt_compute_prepare(&ops, NULL, "gallium",
+                    SweetMetalRoutingDecision d0h = sweet_metal_rt_compute_prepare(&ops, NULL, "gallium",
                         k_m15_r1_cs_fc_bc, sizeof(k_m15_r1_cs_fc_bc), "cs_fc_branch",
                         lsz16, bag0.items, bag0.count, &cp0h, err, sizeof(err));
-                    SweetMetalRouteDecision d1h = sweet_metal_rt_compute_prepare(&ops, NULL, "gallium",
+                    SweetMetalRoutingDecision d1h = sweet_metal_rt_compute_prepare(&ops, NULL, "gallium",
                         k_m15_r1_cs_fc_bc, sizeof(k_m15_r1_cs_fc_bc), "cs_fc_branch",
                         lsz16, bag1.items, bag1.count, &cp1h, err, sizeof(err));
                     (void)sweet_metal_rt_get_pipeline_cache_stats(&ops, &st2);
@@ -5175,11 +5175,11 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                 memset(&rs0, 0, sizeof(rs0)); memset(&rs1, 0, sizeof(rs1)); memset(&rs2, 0, sizeof(rs2));
                 (void)sweet_metal_rt_get_pipeline_cache_stats(&ops, &rs0);
                 SweetMetalGalliumRenderPipeline *rp0 = NULL, *rp1 = NULL;
-                SweetMetalRouteDecision rd0 = sweet_metal_rt_render_prepare(&ops, &ctr, "gallium", 1u, 0u, 0u,
+                SweetMetalRoutingDecision rd0 = sweet_metal_rt_render_prepare(&ops, &ctr, "gallium", 1u, 0u, 0u,
                     k_m14_r2_bc, sizeof(k_m14_r2_bc), "vs_m14r2_pos_col", NULL, 0u,
                     k_m15_r1_fs_fc_bc, sizeof(k_m15_r1_fs_fc_bc), "fs_fc_color", fbag0.items, fbag0.count,
                     &cfg69, &rp0, err, sizeof(err));
-                SweetMetalRouteDecision rd1 = sweet_metal_rt_render_prepare(&ops, &ctr, "gallium", 1u, 0u, 0u,
+                SweetMetalRoutingDecision rd1 = sweet_metal_rt_render_prepare(&ops, &ctr, "gallium", 1u, 0u, 0u,
                     k_m14_r2_bc, sizeof(k_m14_r2_bc), "vs_m14r2_pos_col", NULL, 0u,
                     k_m15_r1_fs_fc_bc, sizeof(k_m15_r1_fs_fc_bc), "fs_fc_color", fbag1.items, fbag1.count,
                     &cfg69, &rp1, err, sizeof(err));
@@ -5216,11 +5216,11 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                         }
                     }
                     SweetMetalGalliumRenderPipeline *rp0h = NULL, *rp1h = NULL;
-                    SweetMetalRouteDecision rd0h = sweet_metal_rt_render_prepare(&ops, NULL, "gallium", 1u, 0u, 0u,
+                    SweetMetalRoutingDecision rd0h = sweet_metal_rt_render_prepare(&ops, NULL, "gallium", 1u, 0u, 0u,
                         k_m14_r2_bc, sizeof(k_m14_r2_bc), "vs_m14r2_pos_col", NULL, 0u,
                         k_m15_r1_fs_fc_bc, sizeof(k_m15_r1_fs_fc_bc), "fs_fc_color", fbag0.items, fbag0.count,
                         &cfg69, &rp0h, err, sizeof(err));
-                    SweetMetalRouteDecision rd1h = sweet_metal_rt_render_prepare(&ops, NULL, "gallium", 1u, 0u, 0u,
+                    SweetMetalRoutingDecision rd1h = sweet_metal_rt_render_prepare(&ops, NULL, "gallium", 1u, 0u, 0u,
                         k_m14_r2_bc, sizeof(k_m14_r2_bc), "vs_m14r2_pos_col", NULL, 0u,
                         k_m15_r1_fs_fc_bc, sizeof(k_m15_r1_fs_fc_bc), "fs_fc_color", fbag1.items, fbag1.count,
                         &cfg69, &rp1h, err, sizeof(err));
