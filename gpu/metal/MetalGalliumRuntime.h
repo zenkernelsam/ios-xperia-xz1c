@@ -2090,6 +2090,44 @@ static inline bool sweet_metal_rt_fc_bag_set_mtl(SweetMetalFuncConstBag *bag,
     return sweet_metal_rt_fc_bag_set_typed(bag, index, base, comps, value_ptr, bytes);
 }
 
+/* M15-r2 runtime MTLLinkedFunctions / [[visible]] static inline bag helper. */
+#define SWEET_MG_MAX_LINKED_FUNCTIONS 32u
+
+typedef struct SweetMetalLinkedFunctionBag {
+    SweetMetalLinkedFunction items[SWEET_MG_MAX_LINKED_FUNCTIONS];
+    uint32_t count;
+} SweetMetalLinkedFunctionBag;
+
+static inline void sweet_metal_rt_linked_bag_init(SweetMetalLinkedFunctionBag *bag)
+{
+    if (!bag) return;
+    memset(bag, 0, sizeof(*bag));
+}
+
+static inline bool sweet_metal_rt_linked_bag_add(SweetMetalLinkedFunctionBag *bag,
+                                                 const char *symbol_name,
+                                                 const uint8_t *air_bytes,
+                                                 size_t air_size,
+                                                 const char *entry_name,
+                                                 const SweetMetalFuncConst *func_constants,
+                                                 uint32_t func_constant_count)
+{
+    if (!bag || !symbol_name || symbol_name[0] == '\0' || !air_bytes || air_size == 0u) {
+        return false;
+    }
+    if (bag->count >= SWEET_MG_MAX_LINKED_FUNCTIONS) {
+        return false;
+    }
+    SweetMetalLinkedFunction *dst = &bag->items[bag->count++];
+    dst->symbol_name = symbol_name;
+    dst->air_bytes = air_bytes;
+    dst->air_size = air_size;
+    dst->entry_name = entry_name;
+    dst->func_constants = func_constants;
+    dst->func_constant_count = func_constant_count;
+    return true;
+}
+
 #ifdef __cplusplus
 }
 #endif
