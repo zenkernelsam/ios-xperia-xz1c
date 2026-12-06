@@ -574,7 +574,12 @@ class Gates(unittest.TestCase):
         self.assertEqual(stage2['kernel_sha256'], WLED_STAGE2_KERNEL_SHA)
         self.assertEqual(stage2['source_hashes']['iokit/Kernel/arm/SweetGPU.cpp'], configuration(729)['source_hashes']['iokit/Kernel/arm/SweetGPU.cpp'])
         verify_record(dict(version=WLED_STAGE2_VERSION, diagnostic_binding=stage2['binding'], kernel_sha256=WLED_STAGE2_KERNEL_SHA, source_revision=stage2['binding']['manifest_sha256']))
-        with self.assertRaises(AssertionError):configuration(740)
+        from diagnostic_candidate import PERIPH_V740_VERSION, PERIPH_V740_KERNEL_SHA
+        v740 = configuration(PERIPH_V740_VERSION)
+        self.assertEqual(v740['kernel_sha256'], PERIPH_V740_KERNEL_SHA)
+        self.assertEqual(v740['source_hashes']['iokit/Kernel/arm/SweetGPU.cpp'], configuration(729)['source_hashes']['iokit/Kernel/arm/SweetGPU.cpp'])
+        verify_record(dict(version=PERIPH_V740_VERSION, diagnostic_binding=v740['binding'], kernel_sha256=PERIPH_V740_KERNEL_SHA, source_revision=v740['binding']['manifest_sha256']))
+        with self.assertRaises(AssertionError):configuration(741)
 
     def test_wled_has_its_own_kernel_and_scanout_source_identity(self):
         baseline = configuration(730)
@@ -1429,6 +1434,46 @@ class ActualFaultReplay(unittest.TestCase):
         self.assertEqual(loaded_pkg['quiet_cfg']['cmdline_bytes_added'], 0)
         self.assertEqual(loaded_pkg['gallium_metal_resources']['gles_library_sha256'], loaded_pkg['library_sha256'])
         self.assertEqual(validate_wled_gpu_ram(loaded_pkg, loaded_binding), 'gles')
+
+    def test_v740_periph_kernel_opt_in_admission_and_default_v739_preserved(self):
+        from diagnostic_candidate import (
+            WLED_STAGE2_VERSION, WLED_STAGE2_KERNEL_SHA,
+            PERIPH_V740_VERSION, PERIPH_V740_KERNEL_SHA, PERIPH_V740_MARKER,
+            kernel_path,
+        )
+        from package_trial import REVIEWED_GALLIUM_M15_R2B_TURBO_R2_BLOB
+        v739 = configuration(WLED_STAGE2_VERSION)
+        v740 = configuration(PERIPH_V740_VERSION)
+        self.assertEqual(v739['kernel_sha256'], WLED_STAGE2_KERNEL_SHA)
+        self.assertEqual(v740['kernel_sha256'], PERIPH_V740_KERNEL_SHA)
+        self.assertNotEqual(v739['kernel_sha256'], v740['kernel_sha256'])
+        self.assertEqual(v740['source_hashes']['iokit/Kernel/arm/SweetGPU.cpp'], 'aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157')
+        self.assertEqual(kernel_path(PERIPH_V740_VERSION).name, 'kernel.v740.macho')
+        k740 = kernel_path(PERIPH_V740_VERSION)
+        k739 = kernel_path(WLED_STAGE2_VERSION)
+        if k740.is_file() and k739.is_file():
+            raw740 = k740.read_bytes()
+            raw739 = k739.read_bytes()
+            verify_wled_kernel(PERIPH_V740_VERSION, raw740)
+            verify_wled_kernel(WLED_STAGE2_VERSION, raw739)
+            with self.assertRaises(AssertionError):
+                verify_wled_kernel(WLED_STAGE2_VERSION, raw740)
+            with self.assertRaises(AssertionError):
+                verify_wled_kernel(PERIPH_V740_VERSION, raw739)
+            with self.assertRaisesRegex(ValueError, 'own diagnostic version'):
+                verify_wled_kernel(730, PERIPH_V740_MARKER)
+        rec = {
+            'version': PERIPH_V740_VERSION,
+            'trial_mode': 'gpu',
+            'kernel_sha256': PERIPH_V740_KERNEL_SHA,
+            'ram_library_binding': {'blob_sha256': REVIEWED_GALLIUM_M15_R2B_TURBO_R2_BLOB},
+        }
+        proof = prerequisites(rec, SimpleNamespace())
+        self.assertEqual(proof['v740_offline_audit'], '13/13')
+        with self.assertRaises(AssertionError):
+            prerequisites(dict(rec, kernel_sha256=WLED_STAGE2_KERNEL_SHA), SimpleNamespace())
+        with self.assertRaises(AssertionError):
+            prerequisites(dict(rec, ram_library_binding={'blob_sha256': '0' * 64}), SimpleNamespace())
 
 
 if __name__ == '__main__': unittest.main(verbosity=2)

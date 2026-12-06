@@ -73,7 +73,30 @@ if os.name == "nt":
             if self.handle:
                 close_handle(self.handle); self.handle = None
 
-def active_tool_processes():
+TOOL_PROCESS_NAMES = ("fastboot.exe", "xperable.exe")
+RECENT_OWNED_PID_TTL_SECONDS = 15.0
+_RECENT_OWNED_PIDS = {}
+
+
+def record_owned_pid(pid, *, now=None):
+    if not pid:
+        return
+    stamp = time.monotonic() if now is None else now
+    _RECENT_OWNED_PIDS[int(pid)] = stamp
+    cutoff = stamp - RECENT_OWNED_PID_TTL_SECONDS
+    for key in [k for k, ts in _RECENT_OWNED_PIDS.items() if ts < cutoff]:
+        _RECENT_OWNED_PIDS.pop(key, None)
+
+
+def recent_owned_pids(*, now=None):
+    stamp = time.monotonic() if now is None else now
+    cutoff = stamp - RECENT_OWNED_PID_TTL_SECONDS
+    for key in [k for k, ts in _RECENT_OWNED_PIDS.items() if ts < cutoff]:
+        _RECENT_OWNED_PIDS.pop(key, None)
+    return set(_RECENT_OWNED_PIDS)
+
+
+def snapshot_processes():
     if os.name != "nt": return []
     snap = snapshot(2, 0)
     if snap == ctypes.c_void_p(-1).value: raise ctypes.WinError(ctypes.get_last_error())
@@ -82,11 +105,59 @@ def active_tool_processes():
         item = ProcessEntry(); item.size = ctypes.sizeof(item)
         found = first_process(snap, ctypes.byref(item))
         while found:
-            if item.exe.lower() in ("fastboot.exe", "xperable.exe"):
-                result.append({"pid": item.pid, "exe": item.exe})
+            result.append({
+                "pid": int(item.pid),
+                "parent": int(item.parent),
+                "exe": item.exe,
+                "threads": int(item.threads),
+            })
             found = next_process(snap, ctypes.byref(item))
     finally: close_handle(snap)
     return result
+
+
+def filter_external_tool_processes(entries, *, self_pid=None, owned_pids=()):
+    root_pid = os.getpid() if self_pid is None else int(self_pid)
+    excluded = {root_pid} | {int(pid) for pid in owned_pids if pid}
+    parent_by_pid = {int(row["pid"]): int(row.get("parent", 0) or 0) for row in entries}
+    external = []
+    for row in entries:
+        exe = str(row.get("exe", ""))
+        if exe.lower() not in TOOL_PROCESS_NAMES:
+            continue
+        pid = int(row["pid"])
+        parent = int(row.get("parent", 0) or 0)
+        cur = pid
+        visited = set()
+        in_own_tree = False
+        while cur > 0 and cur not in visited:
+            if cur in excluded:
+                in_own_tree = True
+                break
+            visited.add(cur)
+            nxt = parent if cur == pid and parent else parent_by_pid.get(cur, 0)
+            if nxt <= 0:
+                break
+            cur = nxt
+        if not in_own_tree:
+            item = {"pid": pid, "exe": exe}
+            if "parent" in row:
+                item["parent"] = parent
+            if "threads" in row:
+                item["threads"] = int(row["threads"])
+            external.append(item)
+    return external
+
+
+def active_tool_processes(*, exclude_self_tree=True, owned_pids=None):
+    rows = snapshot_processes()
+    if not exclude_self_tree:
+        return [
+            {"pid": r["pid"], "exe": r["exe"], "parent": r["parent"], "threads": r["threads"]}
+            for r in rows if r["exe"].lower() in TOOL_PROCESS_NAMES
+        ]
+    tracked = recent_owned_pids() if owned_pids is None else set(owned_pids)
+    return filter_external_tool_processes(rows, self_pid=os.getpid(), owned_pids=tracked)
 
 class LiveLock:
     """An abandoned controller releases its OS lock automatically."""
@@ -120,6 +191,7 @@ class OwnedProcess:
         else: kwargs["start_new_session"] = True
         try:
             self.process = subprocess.Popen([str(s) for s in argv], **kwargs)
+            record_owned_pid(self.process.pid)
             if self.job: self.job.attach(self.process)
         except BaseException:
             if hasattr(self, "process"):
@@ -136,6 +208,7 @@ class OwnedProcess:
         if self.process.poll() is None:
             try: self.process.wait(timeout=5)
             except subprocess.TimeoutExpired: self.process.kill(); self.process.wait(timeout=5)
+        record_owned_pid(self.process.pid)
         for pipe in (self.process.stdin, self.process.stdout, self.process.stderr):
             if pipe is not None: pipe.close()
     def wait_output(self, timeout):

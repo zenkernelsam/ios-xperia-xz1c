@@ -8,7 +8,7 @@ from procguard import LiveLock
 from startup_watch import StartupObservation
 from trial_evidence import verify
 from clock_evidence import verify as verify_clock
-from diagnostic_candidate import WLED_VERSION, LOG_VERSION, WLED_LANE_VERSION, WLED_STAGE2_VERSION, verify_record
+from diagnostic_candidate import WLED_VERSION, LOG_VERSION, WLED_LANE_VERSION, WLED_STAGE2_VERSION, PERIPH_V740_VERSION, PERIPH_V740_KERNEL_SHA, PERIPH_V740_REPORT, verify_record
 from ram_library import load as load_ram,require_same_library
 from owner_metadata import verify as verify_owner_metadata
 from native_prerequisite import verify as verify_native_prerequisite
@@ -24,7 +24,7 @@ def mac_ssh_command():
 
 def prerequisites(record, args):
     mode=record['trial_mode'];kernel=record['kernel_sha256'];version=record.get('version');proof={}
-    if version==WLED_STAGE2_VERSION and mode in ('ramcpu','gpu'):
+    if version in (WLED_STAGE2_VERSION, PERIPH_V740_VERSION) and mode in ('ramcpu','gpu'):
         from package_trial import REVIEWED_WALLPAPER_SHIM_R1_BLOB, REVIEWED_GALLIUM_M5_R1_BLOB, REVIEWED_GALLIUM_M5_R2_BLOB, REVIEWED_GALLIUM_M5_R3_BLOB, REVIEWED_GALLIUM_M5_R3B_BLOB, REVIEWED_GALLIUM_M5_R3C_BLOB, REVIEWED_GALLIUM_M6_R1_BLOB, REVIEWED_GALLIUM_M6_R2_BLOB, REVIEWED_GALLIUM_M6_R3_BLOB, REVIEWED_GALLIUM_M7_R1_BLOB, REVIEWED_GALLIUM_M7_R2_BLOB, REVIEWED_GALLIUM_M7_R4_BLOB, REVIEWED_GALLIUM_M8_R1_BLOB, REVIEWED_GALLIUM_M8_R2_BLOB, REVIEWED_GALLIUM_M9_R1_BLOB, REVIEWED_GALLIUM_M9_R2_BLOB, REVIEWED_GALLIUM_M10_R1_BLOB, REVIEWED_GALLIUM_M10_R2_BLOB, REVIEWED_GALLIUM_M11_R1_BLOB, REVIEWED_GALLIUM_M11_R2_BLOB, REVIEWED_GALLIUM_M12_R1_BLOB, REVIEWED_GALLIUM_M12_R2_BLOB, REVIEWED_GALLIUM_M13_BLOB, REVIEWED_GALLIUM_M14_BLOB, REVIEWED_GALLIUM_M15_R1_BLOB, REVIEWED_GALLIUM_M15_R2_BLOB, REVIEWED_GALLIUM_M15_R2B_TURBO_BLOB, REVIEWED_GALLIUM_M15_R2B_TURBO_R2_BLOB
         assert record.get('ram_library_binding',{}).get('blob_sha256') in (REVIEWED_WALLPAPER_SHIM_R1_BLOB, REVIEWED_GALLIUM_M5_R1_BLOB, REVIEWED_GALLIUM_M5_R2_BLOB, REVIEWED_GALLIUM_M5_R3_BLOB, REVIEWED_GALLIUM_M5_R3B_BLOB, REVIEWED_GALLIUM_M5_R3C_BLOB, REVIEWED_GALLIUM_M6_R1_BLOB, REVIEWED_GALLIUM_M6_R2_BLOB, REVIEWED_GALLIUM_M6_R3_BLOB, REVIEWED_GALLIUM_M7_R1_BLOB, REVIEWED_GALLIUM_M7_R2_BLOB, REVIEWED_GALLIUM_M7_R4_BLOB, REVIEWED_GALLIUM_M8_R1_BLOB, REVIEWED_GALLIUM_M8_R2_BLOB, REVIEWED_GALLIUM_M9_R1_BLOB, REVIEWED_GALLIUM_M9_R2_BLOB, REVIEWED_GALLIUM_M10_R1_BLOB, REVIEWED_GALLIUM_M10_R2_BLOB, REVIEWED_GALLIUM_M11_R1_BLOB, REVIEWED_GALLIUM_M11_R2_BLOB, REVIEWED_GALLIUM_M12_R1_BLOB, REVIEWED_GALLIUM_M12_R2_BLOB, REVIEWED_GALLIUM_M13_BLOB, REVIEWED_GALLIUM_M14_BLOB, REVIEWED_GALLIUM_M15_R1_BLOB, REVIEWED_GALLIUM_M15_R2_BLOB, REVIEWED_GALLIUM_M15_R2B_TURBO_BLOB, REVIEWED_GALLIUM_M15_R2B_TURBO_R2_BLOB)
         lane_obs=json.loads((ROOT/'reproducibility/wled-lane-v733-actual-observation-20261205.json').read_bytes())
@@ -33,9 +33,15 @@ def prerequisites(record, args):
         shim_obs=json.loads((ROOT/'reproducibility/wallpaper-shim-r1-actual-observation-20261205.json').read_bytes())
         assert shim_obs['ram_package']['blob_sha256']==REVIEWED_WALLPAPER_SHIM_R1_BLOB
         assert shim_obs['cpu_admission']['result']=='PASS' and shim_obs['gpu_permanent_shim_verification']['result']=='PASS'
-        return {'wled_stage1_gate':lane_obs['stage2_gate'],
-                'wallpaper_shim_cpu_token':shim_obs['cpu_admission']['token'],
-                'wallpaper_shim_gpu_token':shim_obs['gpu_permanent_shim_verification']['token']}
+        out={'wled_stage1_gate':lane_obs['stage2_gate'],
+             'wallpaper_shim_cpu_token':shim_obs['cpu_admission']['token'],
+             'wallpaper_shim_gpu_token':shim_obs['gpu_permanent_shim_verification']['token']}
+        if version==PERIPH_V740_VERSION:
+            assert kernel==PERIPH_V740_KERNEL_SHA
+            v740_obs=json.loads((ROOT/PERIPH_V740_REPORT).read_bytes())
+            assert v740_obs['version']==PERIPH_V740_VERSION and v740_obs['audit_verdict']=='PASS' and v740_obs['audit_checks_passed']=='13/13'
+            out['v740_offline_audit']=v740_obs['audit_checks_passed']
+        return out
     if mode!='private':
         assert args.private_evidence, 'Same-kernel private evidence is required'
         proof['private']=verify(args.private_evidence,'private',kernel,version)
@@ -238,7 +244,7 @@ def main():
     if record.get('poster_startup_serial_only'):
         assert record['version']==WLED_VERSION and mode=='gpu' and plan.get('camera_required') is False
     proof=prerequisites(record,a)
-    if record['version'] in (WLED_VERSION, LOG_VERSION, WLED_LANE_VERSION, WLED_STAGE2_VERSION) and mode=='private':
+    if record['version'] in (WLED_VERSION, LOG_VERSION, WLED_LANE_VERSION, WLED_STAGE2_VERSION, PERIPH_V740_VERSION) and mode=='private':
         assert plan.get('screen_required') is True, 'v731/v732/v733 private requires the single scanout observation'
     # Audit actual Mac compile inputs before any phone/COM/camera command.
     assert re.fullmatch('[0-9a-f]{64}',kernel)

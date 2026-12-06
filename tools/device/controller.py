@@ -18,18 +18,20 @@ import time
 
 from policy import Decision, LogPolicy, Refuse, SERIAL, unique_fastboot, FastbootStability
 from numeric_boot_args import numeric_options
-from procguard import OwnedProcess, LiveLock, active_tool_processes, run as run_process
+from procguard import OwnedProcess, LiveLock, active_tool_processes, filter_external_tool_processes, recent_owned_pids, run as run_process
 from sony_usb_guard import target_fastboot_lines
 
 HERE = Path(__file__).resolve().parent
 PATCH = HERE.parent.parent
 IOS = PATCH
 sys.path.insert(0, str(IOS / "tools"))
-from diagnostic_candidate import WLED_MARKER, WLED_VERSION, LOG_VERSION, WLED_LANE_VERSION, WLED_LANE_MARKER, WLED_STAGE2_VERSION, WLED_STAGE2_MARKER, verify_record
+from diagnostic_candidate import WLED_MARKER, WLED_VERSION, LOG_VERSION, WLED_LANE_VERSION, WLED_LANE_MARKER, WLED_STAGE2_VERSION, WLED_STAGE2_MARKER, PERIPH_V740_VERSION, PERIPH_V740_MARKER, verify_record
 
 SHIM_SHA = "e1369bff6498d6f03f4ae29559bb99ebc7f3f9a7eee71a0f0d6a9e68ff73d7c3"
 SCREEN_CAPTURE_TIMES = (45, 150)
 FASTBOOT_POLL_INTERVAL_SECONDS = 5
+POST_PATCH_TOOL_GRACE_SECONDS = 2.0
+POST_PATCH_TOOL_POLL_SECONDS = 0.05
 def console_status_binding():
     return dict(revision=1,command='status',max_commands=1,after_seconds=180,requires_current_LIVE=True)
 
@@ -73,15 +75,17 @@ class Artifact:
         if hashlib.sha256(raw[4096:4096 + ks]).hexdigest() != SHIM_SHA:
             raise Refuse("Shim differs from the verified PON06 v648 shim")
         if payload[:8] != b"SWEETXNU" or len(payload) != rs: raise Refuse("Incomplete payload")
-        if self.data.get('version') in (WLED_VERSION, LOG_VERSION, WLED_LANE_VERSION, WLED_STAGE2_VERSION) or WLED_MARKER in payload:
-            if self.data.get('version') not in (WLED_VERSION, LOG_VERSION, WLED_LANE_VERSION, WLED_STAGE2_VERSION) or WLED_MARKER not in payload:
+        if self.data.get('version') in (WLED_VERSION, LOG_VERSION, WLED_LANE_VERSION, WLED_STAGE2_VERSION, PERIPH_V740_VERSION) or WLED_MARKER in payload:
+            if self.data.get('version') not in (WLED_VERSION, LOG_VERSION, WLED_LANE_VERSION, WLED_STAGE2_VERSION, PERIPH_V740_VERSION) or WLED_MARKER not in payload:
                 raise Refuse('WLED payload and diagnostic version differ')
-            if (self.data.get('version') in (WLED_LANE_VERSION, WLED_STAGE2_VERSION)) != (WLED_LANE_MARKER in payload):
+            if (self.data.get('version') in (WLED_LANE_VERSION, WLED_STAGE2_VERSION, PERIPH_V740_VERSION)) != (WLED_LANE_MARKER in payload):
                 raise Refuse('WLED lane payload and diagnostic version differ')
-            if (self.data.get('version') == WLED_STAGE2_VERSION) != (WLED_STAGE2_MARKER in payload):
+            if (self.data.get('version') in (WLED_STAGE2_VERSION, PERIPH_V740_VERSION)) != (WLED_STAGE2_MARKER in payload):
                 raise Refuse('WLED Stage 2 payload and diagnostic version differ')
+            if (self.data.get('version') == PERIPH_V740_VERSION) != (PERIPH_V740_MARKER in payload):
+                raise Refuse('v740 peripheral payload and diagnostic version differ')
             verify_record(self.data)
-        if self.data.get('version') in (LOG_VERSION, WLED_STAGE2_VERSION):
+        if self.data.get('version') in (LOG_VERSION, WLED_STAGE2_VERSION, PERIPH_V740_VERSION):
             if self.data.get('console_status_observation')!=console_status_binding():raise Refuse('Console candidate needs its own status observation')
         elif self.data.get('console_status_observation') is not None:raise Refuse('Console status observation is restricted to the reviewed log candidate')
         cmd = payload[72:680].split(b"\0", 1)[0].decode("ascii")
@@ -212,36 +216,95 @@ class LiveOps:
         text = self.command([self.fastboot, "devices"], 8, "inventory")
         unique_fastboot(text)
         self.assert_fastboot_health()
-    def patch(self):
-        from sony_usb_guard import validate_inputs
-        validate_inputs(PATCH / "assets/device-tools")
-        if getattr(self,"wait_before_guard_seconds",0):
+    def _external_tool_processes(self):
+        return filter_external_tool_processes(
+            active_tool_processes(),
+            self_pid=os.getpid(),
+            owned_pids=recent_owned_pids(),
+        )
+    def _assert_no_debug_cdc(self):
+        from serial.tools import list_ports
+        if any(p.vid == 0x1209 and p.pid == 1 for p in list_ports.comports()):
+            raise Refuse("Pre-existing debug CDC; refusing ambiguous handoff")
+    def _assert_no_external_tool_processes(self, *, message, grace_seconds=0.0,
+                                           poll_interval=POST_PATCH_TOOL_POLL_SECONDS,
+                                           event_prefix=None):
+        conflicts = self._external_tool_processes()
+        if not conflicts:
+            return
+        if grace_seconds <= 0:
+            if event_prefix and getattr(self, "journal", None) is not None:
+                self.journal.event(f"{event_prefix}_CONFLICT", conflicts=conflicts, elapsed_seconds=0.0)
+            raise Refuse(message)
+        initial = list(conflicts)
+        start = time.monotonic()
+        deadline = start + grace_seconds
+        while conflicts:
+            self.check_stop()
+            now = time.monotonic()
+            if now >= deadline:
+                if event_prefix and getattr(self, "journal", None) is not None:
+                    self.journal.event(f"{event_prefix}_CONFLICT", conflicts=conflicts,
+                                       initial_conflicts=initial, elapsed_seconds=now - start)
+                raise Refuse(message)
+            time.sleep(min(poll_interval, max(0.0, deadline - now)))
+            conflicts = self._external_tool_processes()
+        if event_prefix and getattr(self, "journal", None) is not None:
+            self.journal.event(f"{event_prefix}_TEARDOWN_CLEARED",
+                               initial_conflicts=initial, elapsed_seconds=time.monotonic() - start)
+    def _run_host_preflight(self):
+        if getattr(self, "wait_before_guard_seconds", 0):
             from host_idle_gate import wait_idle
             def legacy():
                 return json.loads(self.command(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", HERE / "preflight_processes.ps1"], 30, "host_process_preflight"))
-            wait_idle(legacy,check_stop=self.check_stop,
-                emit=lambda **event:self.journal.event(event.pop("event"),**event),
-                timeout_seconds=self.wait_before_guard_seconds)
+            wait_idle(legacy, check_stop=self.check_stop,
+                emit=lambda **event: self.journal.event(event.pop("event"), **event),
+                timeout_seconds=self.wait_before_guard_seconds,
+                query_fast=self._external_tool_processes)
         else:
-            if active_tool_processes(): raise Refuse("Another fastboot/xperable process is running")
+            self._assert_no_external_tool_processes(
+                message="Another fastboot/xperable process is running",
+                grace_seconds=0.0,
+                event_prefix="PRE_PATCH_TOOL",
+            )
             text = self.command(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", HERE / "preflight_processes.ps1"], 30, "host_process_preflight")
             if json.loads(text): raise Refuse("A legacy boot/capture loop is running; refusing to interleave")
+    def preflight_before_patch(self):
+        self.check_stop()
+        self._assert_no_debug_cdc()
+        self._run_host_preflight()
+        self._host_preflight_completed = True
+    def patch(self):
+        from sony_usb_guard import validate_inputs
+        validate_inputs(PATCH / "assets/device-tools")
+        if getattr(self, "_host_preflight_completed", False):
+            self._host_preflight_completed = False
+            self._assert_no_external_tool_processes(
+                message="Another fastboot/xperable process is running",
+                grace_seconds=0.0,
+                event_prefix="PRE_PATCH_TOOL",
+            )
+        else:
+            self._run_host_preflight()
         # The task authorizes a targeted Sony operation while other phones may
         # remain attached. This mode still requires exactly one Sony USB device,
         # its readable BH905ND69G identity, and the audited selector binary.
         text = self.command([self.bash, HERE / "guarded_xperable.sh", "--verified-sony-only", "-B", "-U", "-s", "0xf49880", "-x", "-4", "-6"], 45, "patch")
         if text.count("patched successfully") != 2: raise Refuse("ABL patch was not exactly 2/2")
     def boot(self, artifact, directory):
-        from serial.tools import list_ports
         self.directory = directory; self.offset = 0; self.pending = ""; self.transmitted = 0
         self.boot_attempted = False
         self.boot_wire = None
         self.boot_wire_error = None
         self.screen_result = None; self.screen_attempted = False; self.screen_token = None
         # A debug CDC already present cannot be associated with this pending boot.
-        if any(p.vid == 0x1209 and p.pid == 1 for p in list_ports.comports()):
-            raise Refuse("Pre-existing debug CDC; refusing ambiguous handoff")
-        if active_tool_processes(): raise Refuse("Another fastboot/xperable process is running before boot")
+        self._assert_no_debug_cdc()
+        self._assert_no_external_tool_processes(
+            message="Another fastboot/xperable process is running before boot",
+            grace_seconds=POST_PATCH_TOOL_GRACE_SECONDS,
+            poll_interval=POST_PATCH_TOOL_POLL_SECONDS,
+            event_prefix="PRE_BOOT_TOOL",
+        )
         from serial_worker import capture_binding
         capture = capture_binding(artifact.token)
         if artifact.data.get("serial_capture_binding") != capture:
@@ -396,7 +459,7 @@ class LiveOps:
         self.journal.event('SWIPE_REQUESTED',token=artifact.token,command_dispatches=1,synthetic_input=True)
     def request_console_status(self,artifact,current_live):
         self.check_stop()
-        if not current_live or artifact.data.get('version') not in (LOG_VERSION, WLED_STAGE2_VERSION) or artifact.data.get('console_status_observation')!=console_status_binding():raise Refuse('No current LIVE console-status binding')
+        if not current_live or artifact.data.get('version') not in (LOG_VERSION, WLED_STAGE2_VERSION, PERIPH_V740_VERSION) or artifact.data.get('console_status_observation')!=console_status_binding():raise Refuse('No current LIVE console-status binding')
         if getattr(self,'console_status_requested',False):raise Refuse('Console status already requested; no resend')
         if self.capture_process.process.poll() is not None:raise Refuse('Serial worker exited before console status')
         offset=(self.directory/'serial.raw.log').stat().st_size;self.console_status_requested=True
@@ -527,6 +590,8 @@ def execute(plan, artifacts, ops, journal):
             ops.boot_wire_error = None
         try:
             journal.event("VALIDATED", cycle=cycle + 1, sha256=artifact.data["sha256"])
+            if hasattr(ops, "preflight_before_patch"):
+                ops.preflight_before_patch()
             ops.assert_fastboot(); journal.event("PATCHING", cycle=cycle + 1); ops.patch()
             ops.check_stop(); ops.assert_fastboot(); journal.event("BOOTING", cycle=cycle + 1)
             ops.boot(artifact, directory); row["boot_dispatches"] = 1
@@ -621,7 +686,7 @@ def main():
     if catalog.get("target_serial") != SERIAL or catalog.get("pon_route") != 6: raise Refuse("Artifact catalog policy mismatch")
     artifacts = {a["id"]: a for a in catalog["artifacts"]}
     if args.live:
-        if any(artifacts[step["artifact_id"]].get("version") in (WLED_VERSION, LOG_VERSION, WLED_LANE_VERSION, WLED_STAGE2_VERSION) for step in plan["steps"]):
+        if any(artifacts[step["artifact_id"]].get("version") in (WLED_VERSION, LOG_VERSION, WLED_LANE_VERSION, WLED_STAGE2_VERSION, PERIPH_V740_VERSION) for step in plan["steps"]):
             raise Refuse("WLED trials require the source audit and prerequisites in run_trial.py")
     for step in plan["steps"]: Artifact(artifacts[step["artifact_id"]]).validate()
     if not args.live and not args.replay:

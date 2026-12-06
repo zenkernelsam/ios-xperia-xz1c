@@ -3,7 +3,7 @@ import argparse,hashlib,json,re,secrets,struct,sys,time
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'tools'));import adt,mkpayload
-from diagnostic_candidate import WLED_VERSION, LOG_VERSION, LOG_KERNEL_SHA, WLED_LANE_VERSION, WLED_STAGE2_VERSION, WLED_STAGE2_KERNEL_SHA, configuration, kernel_path, verify_record, verify_wled_kernel
+from diagnostic_candidate import WLED_VERSION, LOG_VERSION, LOG_KERNEL_SHA, WLED_LANE_VERSION, WLED_STAGE2_VERSION, WLED_STAGE2_KERNEL_SHA, PERIPH_V740_VERSION, PERIPH_V740_KERNEL_SHA, configuration, kernel_path, verify_record, verify_wled_kernel
 from ram_library import load as load_ram
 from native_proof import validate as validate_native,digest as native_digest
 from controller import Artifact,SHIM_SHA,SCREEN_CAPTURE_TIMES,checked_screen_capture_after,swipe_once_binding,console_status_binding
@@ -886,7 +886,7 @@ def prove_payload(record):
     if version == WLED_LANE_VERSION:
         verify_record(record)
         assert mode == 'private', 'v733 WLED lane probe is restricted to read-only private mode'
-    elif version in (WLED_VERSION,LOG_VERSION,WLED_STAGE2_VERSION):
+    elif version in (WLED_VERSION,LOG_VERSION,WLED_STAGE2_VERSION,PERIPH_V740_VERSION):
         verify_record(record)
         if mode=='gpu':
             assert 'ram_library_binding' in record, 'v731 GPU requires an exact RAM binding'
@@ -900,7 +900,7 @@ def prove_payload(record):
     if 'ram_library_binding' in record:
         assert mode in ('ramcpu','gpu')
         blob,ram_binding,ram_package=load_ram(record['ram_package'],record['ram_library_binding'])
-        if version in (WLED_VERSION,LOG_VERSION,WLED_STAGE2_VERSION) and mode=='gpu':
+        if version in (WLED_VERSION,LOG_VERSION,WLED_STAGE2_VERSION,PERIPH_V740_VERSION) and mode=='gpu':
             validate_wled_gpu_record(record,ram_package,ram_binding)
         if record.get('exception_observer',{}).get('program_cache_inventory') or ram_package.get('exception_observer',{}).get('program_cache_inventory'):
             assert record.get('exception_observer')==ram_package.get('exception_observer'), 'Inventory observer metadata differs from the exact signed RAM manifest'
@@ -989,7 +989,7 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
     verify_wled_kernel(version,kernel.read_bytes())
     if version == WLED_LANE_VERSION:
         assert mode == 'private' and screen_evidence and not ram_package, 'v733 WLED lane probe requires private mode with --screen-evidence'
-    elif version in (WLED_VERSION,LOG_VERSION,WLED_STAGE2_VERSION):
+    elif version in (WLED_VERSION,LOG_VERSION,WLED_STAGE2_VERSION,PERIPH_V740_VERSION):
         if mode!='gpu':
             assert screen_evidence == (mode=='private'), 'v731 private requires a scanout'
         if mode=='gpu':
@@ -1145,7 +1145,7 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
     if swipe_once:m['swipe_observation']=swipe_once_binding()
     if fb_30hz:m['ux_turbo_fb_30hz']=True
     if fast_touch_delay is not None:m['ux_turbo_touch_delay_seconds']=fast_touch_delay
-    if version in (LOG_VERSION,WLED_STAGE2_VERSION):m['console_status_observation']=console_status_binding()
+    if version in (LOG_VERSION,WLED_STAGE2_VERSION,PERIPH_V740_VERSION):m['console_status_observation']=console_status_binding()
     Artifact(m).validate()
     if library_binding:
         m.update(ram_package=str(Path(ram_package).resolve()),ram_library_binding=library_binding)
@@ -1168,9 +1168,9 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
         m['screen_snapshot_binding']=screen_binding(m)
         if mode=='gpu':m['screen_capture_after_seconds']=capture_after
     if serial_only:m['poster_startup_serial_only']=True
-    if version in (WLED_VERSION,LOG_VERSION,WLED_STAGE2_VERSION) and mode=='gpu':
+    if version in (WLED_VERSION,LOG_VERSION,WLED_STAGE2_VERSION,PERIPH_V740_VERSION) and mode=='gpu':
         validate_wled_gpu_record(m,package,library_binding)
-    if version in (LOG_VERSION,WLED_STAGE2_VERSION):m['console_status_observation']=console_status_binding()
+    if version in (LOG_VERSION,WLED_STAGE2_VERSION,PERIPH_V740_VERSION):m['console_status_observation']=console_status_binding()
     (output/'artifacts.json').write_text(json.dumps({'target_serial':'BH905ND69G','pon_route':6,'artifacts':[m]},indent=2)+'\n')
     common=['SWEET LOOP LIVE proto=1 token='+token,'SWEET RMI4: F12 page=']
     if grid_control:
@@ -1347,7 +1347,7 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
     if screen_evidence:plan.update(screen_required=True,screen_timeout_seconds=100)
     if mode=='gpu' and screen_evidence:plan['screen_capture_after_seconds']=capture_after
     if grid_control:plan['native_grid_control']=grid_control
-    if version in (LOG_VERSION,WLED_STAGE2_VERSION):plan['console_status_observation']=console_status_binding()
+    if version in (LOG_VERSION,WLED_STAGE2_VERSION,PERIPH_V740_VERSION):plan['console_status_observation']=console_status_binding()
     (output/'plan.json').write_text(json.dumps(plan,indent=2)+'\n')
     (output/'package-proof.json').write_text(json.dumps({'baseline':selected,'baseline_sha256':BASE_HASHES[selected],
        'baseline_payload_exact':True,'kernel_sha256':m['kernel_sha256'],'image_sha256':m['sha256'],'cmdline_bytes':len(cmd),
@@ -1356,7 +1356,7 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--mode',choices=['private','owner','ready','ramcpu','gpu'],required=True)
     p.add_argument('--kernel',required=True);p.add_argument('--baselines',default=str(ROOT/'assets/baselines'));p.add_argument('--output',required=True)
-    p.add_argument('--version',type=int,choices=[725,726,727,728,729,730,WLED_VERSION,LOG_VERSION,WLED_LANE_VERSION,WLED_STAGE2_VERSION],default=725)
+    p.add_argument('--version',type=int,choices=[725,726,727,728,729,730,WLED_VERSION,LOG_VERSION,WLED_LANE_VERSION,WLED_STAGE2_VERSION,PERIPH_V740_VERSION],default=725)
     p.add_argument('--ram-package')
     p.add_argument('--owner-interval',type=int,choices=[90])
     p.add_argument('--screen-evidence',action='store_true')
