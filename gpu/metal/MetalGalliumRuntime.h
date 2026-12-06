@@ -569,6 +569,11 @@ static inline bool sweet_metal_rt_color_target_format_supported(uint32_t mtl_for
     case 103u: /* MTLPixelFormatRG32Uint */
     case 115u: /* MTLPixelFormatRGBA16Float */
     case 125u: /* MTLPixelFormatRGBA32Float */
+    case 178u: /* MTLPixelFormatEAC_RGBA8 */
+    case 180u: /* MTLPixelFormatETC2_RGB8 */
+    case 186u: /* MTLPixelFormatASTC_4x4_sRGB */
+    case 204u: /* MTLPixelFormatASTC_4x4_LDR */
+    case 214u: /* MTLPixelFormatASTC_8x8_LDR */
         return true;
     default:
         return false;
@@ -788,7 +793,7 @@ static inline bool sweet_metal_rt_render_draw_eligible(const SweetRenderPass *pa
 }
 
 /* Checks whether a Metal sampled 2D texture pixel format is supported on M6-r3 Gallium direct path.
- * Compressed (ASTC/ETC/PVRTC), Cube/3D, and unknown formats honestly fall back to GLES. */
+ * M12-r2 adds native hardware-decoded ASTC 4x4/8x8 and ETC2/EAC compressed textures (read-only). */
 static inline bool sweet_metal_rt_texture_format_supported(uint32_t mtl_format)
 {
     switch (mtl_format) {
@@ -848,10 +853,16 @@ static inline SweetMetalFallbackReason sweet_metal_rt_render_draw_ds_check_reaso
             return SWEET_MG_FB_OTHER;
     }
     for (uint32_t i = 0u; i < sampler_count; ++i) {
+        const uint32_t addr_s = samplers ? samplers[i].address_s : 0u;
+        const uint32_t addr_t = samplers ? samplers[i].address_t : 0u;
+        const bool addr_s_ok = (addr_s <= 3u || addr_s == 5u);
+        const bool addr_t_ok = (addr_t <= 3u || addr_t == 5u);
         if (!samplers || samplers[i].stage == 1u ||
             samplers[i].min_filter > 1u || samplers[i].mag_filter > 1u ||
             samplers[i].mip_filter > 2u ||
-            samplers[i].address_s > 3u || samplers[i].address_t > 3u) return SWEET_MG_FB_OTHER;
+            !addr_s_ok || !addr_t_ok ||
+            sweet_mg_sampler_border_color(samplers[i].normalized) > SWEET_MG_BORDER_COLOR_OPAQUE_WHITE ||
+            sweet_mg_sampler_max_anisotropy(samplers[i].normalized) > SWEET_MG_SAMPLER_MAX_ANISOTROPY) return SWEET_MG_FB_OTHER;
     }
     return SWEET_MG_FB_NONE;
 }
@@ -1354,6 +1365,25 @@ static inline uint32_t sweet_metal_rt_blit_buf_tex_bpp(uint32_t mtl_format)
     }
 }
 
+static inline bool sweet_metal_rt_blit_format_block_info(uint32_t mtl_format,
+                                                         uint32_t *out_bw,
+                                                         uint32_t *out_bh,
+                                                         uint32_t *out_bbytes)
+{
+    switch (mtl_format) {
+    case 178u: *out_bw = 4u; *out_bh = 4u; *out_bbytes = 16u; return true; /* EAC_RGBA8 */
+    case 180u: *out_bw = 4u; *out_bh = 4u; *out_bbytes = 8u;  return true; /* ETC2_RGB8 */
+    case 186u: *out_bw = 4u; *out_bh = 4u; *out_bbytes = 16u; return true; /* ASTC_4x4_sRGB */
+    case 204u: *out_bw = 4u; *out_bh = 4u; *out_bbytes = 16u; return true; /* ASTC_4x4_LDR */
+    case 214u: *out_bw = 8u; *out_bh = 8u; *out_bbytes = 16u; return true; /* ASTC_8x8_LDR */
+    default: {
+        uint32_t bpp = sweet_metal_rt_blit_buf_tex_bpp(mtl_format);
+        if (bpp == 0u) return false;
+        *out_bw = 1u; *out_bh = 1u; *out_bbytes = bpp; return true;
+    }
+    }
+}
+
 static inline bool sweet_metal_rt_blit_buffer_texture_eligible(const SweetMetalBlitBufferTexture *copy)
 {
     if (!copy || copy->buffer.handle == 0u || copy->texture.handle == 0u ||
@@ -1362,18 +1392,24 @@ static inline bool sweet_metal_rt_blit_buffer_texture_eligible(const SweetMetalB
     const bool is_3d = (sweet_mg_tex_subresource_type(copy->texture.reserved) == SWEET_MG_TEX_TYPE_3D);
     if (!is_3d && (copy->depth != 1u || copy->texture_z != 0u))
         return false;
-    uint32_t bpp = sweet_metal_rt_blit_buf_tex_bpp(copy->texture.format);
-    if (bpp == 0u) return false;
-    uint64_t row_bytes = (uint64_t)copy->width * (uint64_t)bpp;
-    if ((uint64_t)copy->bytes_per_row < row_bytes) return false;
-    if (copy->height > 1u &&
-        (uint64_t)copy->bytes_per_row > (UINT64_MAX - row_bytes) / (uint64_t)(copy->height - 1u))
+    uint32_t bw = 1u, bh = 1u, bbytes = 0u;
+    if (!sweet_metal_rt_blit_format_block_info(copy->texture.format, &bw, &bh, &bbytes) || bbytes == 0u)
         return false;
-    uint64_t slice_span = (uint64_t)(copy->height - 1u) * (uint64_t)copy->bytes_per_row + row_bytes;
+    if ((bw > 1u && (copy->texture_x % bw) != 0u) ||
+        (bh > 1u && (copy->texture_y % bh) != 0u))
+        return false;
+    uint64_t nblocksx = ((uint64_t)copy->width + (uint64_t)bw - 1u) / (uint64_t)bw;
+    uint64_t nblocksy = ((uint64_t)copy->height + (uint64_t)bh - 1u) / (uint64_t)bh;
+    uint64_t row_bytes = nblocksx * (uint64_t)bbytes;
+    if ((uint64_t)copy->bytes_per_row < row_bytes) return false;
+    if (nblocksy > 1u &&
+        (uint64_t)copy->bytes_per_row > (UINT64_MAX - row_bytes) / (nblocksy - 1u))
+        return false;
+    uint64_t slice_span = (nblocksy > 1u ? (nblocksy - 1u) * (uint64_t)copy->bytes_per_row : 0u) + row_bytes;
     if (copy->bytes_per_image != 0u && (uint64_t)copy->bytes_per_image < slice_span) return false;
     uint64_t eff_bpi = copy->bytes_per_image
                            ? (uint64_t)copy->bytes_per_image
-                           : ((uint64_t)copy->height * (uint64_t)copy->bytes_per_row);
+                           : (nblocksy * (uint64_t)copy->bytes_per_row);
     if (copy->depth > 1u &&
         (eff_bpi < slice_span ||
          eff_bpi > (UINT64_MAX - slice_span) / (uint64_t)(copy->depth - 1u)))
@@ -1403,6 +1439,10 @@ static inline int sweet_metal_rt_blit_copy_texture_to_buffer(const SweetMetalRun
                                                              uint32_t *sequence)
 {
     if (!ops || !ops->gallium_blit_copy_texture_to_buffer || !copy)
+        return SWEET_MG_FALLBACK_GLES;
+    uint32_t bw = 1u, bh = 1u, bbytes = 0u;
+    if (!sweet_metal_rt_blit_format_block_info(copy->texture.format, &bw, &bh, &bbytes) ||
+        bw > 1u || bh > 1u)
         return SWEET_MG_FALLBACK_GLES;
     if (!sweet_metal_rt_blit_buffer_texture_eligible(copy))
         return SWEET_MG_FALLBACK_GLES;
