@@ -4282,7 +4282,7 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                     SweetShaderSamplerBinding sb; memset(&sb, 0, sizeof(sb));
                     sb.index = 0u; sb.stage = 1u; sb.normalized = 1u;
                     uint32_t spy = 0u;
-                    rc61 = sweet_metal_rt_render_draw(&ops, &ctr, rp61, m6_rt_gles_render_stub, &spy,
+                    rc61 = sweet_metal_rt_render_draw(&ops, &ctr, rp61, m6_spy_gles_render, &spy,
                                                       &ps, &dr, &bb, 1u, &tb, 1u, &sb, 1u, &seq);
                     if (rc61 == 0 && spy == 0u) {
                         struct pipe_transfer *tx = NULL;
@@ -4358,7 +4358,7 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                     SweetShaderBufferBinding bb; memset(&bb, 0, sizeof(bb));
                     bb.handle = kH62VB; bb.index = 0u; bb.offset = 0u; bb.bytes = sizeof(v_ts);
                     uint32_t spy = 0u;
-                    if (sweet_metal_rt_render_draw(&ops, &ctr, rp_prim, m6_rt_gles_render_stub, &spy,
+                    if (sweet_metal_rt_render_draw(&ops, &ctr, rp_prim, m6_spy_gles_render, &spy,
                                                    &ps, &dr, &bb, 1u, NULL, 0u, NULL, 0u, &seq) == 0 && spy == 0u) {
                         struct pipe_transfer *tx = NULL;
                         const uint8_t *m = (const uint8_t *)pipe_texture_map(io_ctx, rt62, 0u, 0u, PIPE_MAP_READ, 0u, 0u, 16u, 16u, &tx);
@@ -4381,7 +4381,7 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                     io_ctx->flush(io_ctx, NULL, 0);
                     dr.primitive = 1u; dr.count = 2u; bb.bytes = sizeof(v_ln);
                     spy = 0u;
-                    if (sweet_metal_rt_render_draw(&ops, &ctr, rp_prim, m6_rt_gles_render_stub, &spy,
+                    if (sweet_metal_rt_render_draw(&ops, &ctr, rp_prim, m6_spy_gles_render, &spy,
                                                    &ps, &dr, &bb, 1u, NULL, 0u, NULL, 0u, &seq) == 0 && spy == 0u) {
                         struct pipe_transfer *tx = NULL;
                         const uint8_t *m = (const uint8_t *)pipe_texture_map(io_ctx, rt62, 0u, 0u, PIPE_MAP_READ, 0u, 0u, 16u, 16u, &tx);
@@ -4407,7 +4407,7 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                     io_ctx->flush(io_ctx, NULL, 0);
                     dr.primitive = 2u; dr.count = 3u; bb.bytes = sizeof(v_ls);
                     spy = 0u;
-                    if (sweet_metal_rt_render_draw(&ops, &ctr, rp_prim, m6_rt_gles_render_stub, &spy,
+                    if (sweet_metal_rt_render_draw(&ops, &ctr, rp_prim, m6_spy_gles_render, &spy,
                                                    &ps, &dr, &bb, 1u, NULL, 0u, NULL, 0u, &seq) == 0 && spy == 0u) {
                         struct pipe_transfer *tx = NULL;
                         const uint8_t *m = (const uint8_t *)pipe_texture_map(io_ctx, rt62, 0u, 0u, PIPE_MAP_READ, 0u, 0u, 16u, 16u, &tx);
@@ -4449,7 +4449,7 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                     SweetShaderBufferBinding bb; memset(&bb, 0, sizeof(bb));
                     bb.handle = kH62VB; bb.index = 0u; bb.offset = 0u; bb.bytes = sizeof(v_pt);
                     uint32_t spy = 0u;
-                    if (sweet_metal_rt_render_draw(&ops, &ctr, rp_psiz, m6_rt_gles_render_stub, &spy,
+                    if (sweet_metal_rt_render_draw(&ops, &ctr, rp_psiz, m6_spy_gles_render, &spy,
                                                    &ps, &dr, &bb, 1u, NULL, 0u, NULL, 0u, &seq) == 0 && spy == 0u) {
                         struct pipe_transfer *tx = NULL;
                         const uint8_t *m = (const uint8_t *)pipe_texture_map(io_ctx, rt62, 0u, 0u, PIPE_MAP_READ, 0u, 0u, 16u, 16u, &tx);
@@ -4530,7 +4530,7 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                             &rpc, &rp, err, sizeof(err)) == SWEET_METAL_ROUTE_GALLIUM && rp) {
                         pass.clear[0] = 0.0; pass.clear[1] = 0.0; pass.clear[2] = 0.0; pass.clear[3] = 1.0;
                         uint32_t spy = 0u;
-                        if (sweet_metal_rt_render_draw_ex(&ops, &ctr, rp, m6_rt_gles_render_stub, &spy,
+                        if (sweet_metal_rt_render_draw_ex(&ops, &ctr, rp, m6_spy_gles_render, &spy,
                                 &pass, NULL, &dr, NULL, &vbb, 1u, NULL, 0u, NULL, 0u, NULL, 0u, &seq) == 0 && spy == 0u) {
                             struct pipe_transfer *tx = NULL;
                             const uint8_t *m = (const uint8_t *)pipe_texture_map(io_ctx, rt64, 0u, 0u, PIPE_MAP_READ, 0u, 0u, 16u, 16u, &tx);
@@ -4553,7 +4553,7 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                             &rpc, &rp, err, sizeof(err)) == SWEET_METAL_ROUTE_GALLIUM && rp) {
                         pass.clear[0] = 10.0/255.0; pass.clear[1] = 20.0/255.0; pass.clear[2] = 200.0/255.0; pass.clear[3] = 1.0;
                         uint32_t spy = 0u;
-                        if (sweet_metal_rt_render_draw_ex(&ops, NULL, rp, m6_rt_gles_render_stub, &spy,
+                        if (sweet_metal_rt_render_draw_ex(&ops, NULL, rp, m6_spy_gles_render, &spy,
                                 &pass, NULL, &dr, NULL, &vbb, 1u, NULL, 0u, NULL, 0u, NULL, 0u, &seq) == 0 && spy == 0u) {
                             struct pipe_transfer *tx = NULL;
                             const uint8_t *m = (const uint8_t *)pipe_texture_map(io_ctx, rt64, 0u, 0u, PIPE_MAP_READ, 0u, 0u, 16u, 16u, &tx);
@@ -4588,7 +4588,7 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                             &rpc, &rp, err, sizeof(err)) == SWEET_METAL_ROUTE_GALLIUM && rp) {
                         pass.clear[0] = 0.0; pass.clear[1] = 0.0; pass.clear[2] = 0.0; pass.clear[3] = 1.0;
                         uint32_t spy = 0u;
-                        if (sweet_metal_rt_render_draw_ex(&ops, NULL, rp, m6_rt_gles_render_stub, &spy,
+                        if (sweet_metal_rt_render_draw_ex(&ops, NULL, rp, m6_spy_gles_render, &spy,
                                 &pass, NULL, &dr, NULL, &vbb, 1u, NULL, 0u, NULL, 0u, NULL, 0u, &seq) == 0 && spy == 0u) {
                             struct pipe_transfer *tx = NULL;
                             const uint8_t *m = (const uint8_t *)pipe_texture_map(io_ctx, rt64, 0u, 0u, PIPE_MAP_READ, 0u, 0u, 16u, 16u, &tx);
@@ -4604,7 +4604,7 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                                 SweetRenderDraw dr_ccw = dr; dr_ccw.winding = 1u;
                                 uint32_t spy2 = 0u;
                                 int p1_ok = 0;
-                                if (sweet_metal_rt_render_draw_ex(&ops, NULL, rp, m6_rt_gles_render_stub, &spy2,
+                                if (sweet_metal_rt_render_draw_ex(&ops, NULL, rp, m6_spy_gles_render, &spy2,
                                         &pass, NULL, &dr_ccw, NULL, &vbb, 1u, NULL, 0u, NULL, 0u, NULL, 0u, &seq) == 0 && spy2 == 0u) {
                                     struct pipe_transfer *tx2 = NULL;
                                     const uint8_t *m2 = (const uint8_t *)pipe_texture_map(io_ctx, rt64, 0u, 0u, PIPE_MAP_READ, 0u, 0u, 16u, 16u, &tx2);
@@ -4695,7 +4695,7 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                         ix.index_count = 9u; ix.base_vertex = 4;
                         uint32_t spy = 0u;
                         int rc = sweet_metal_rt_render_draw_ex(&ops, (pass_i == 0) ? &ctr : NULL, rp,
-                                m6_rt_gles_render_stub, &spy, &pass, NULL, &dr, &ix,
+                                m6_spy_gles_render, &spy, &pass, NULL, &dr, &ix,
                                 &vbb, 1u, NULL, 0u, NULL, 0u, NULL, 0u, &seq);
                         if (rc == 0 && spy == 0u) {
                             struct pipe_transfer *tx = NULL;
@@ -4794,7 +4794,7 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                         tb.format = kCases[ci].fmt; tb.usage = kCases[ci].usg;
                         uint32_t spy = 0u;
                         int rc = sweet_metal_rt_render_draw_ex(&ops, (ci == 0) ? &ctr : NULL, rp,
-                                m6_rt_gles_render_stub, &spy, &pass, NULL, &dr, NULL,
+                                m6_spy_gles_render, &spy, &pass, NULL, &dr, NULL,
                                 &vbb, 1u, NULL, 0u, &tb, 1u, &smp, 1u, &seq);
                         if (rc == 0 && spy == 0u) {
                             struct pipe_transfer *tx = NULL;
