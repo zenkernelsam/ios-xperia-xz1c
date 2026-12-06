@@ -1,0 +1,193 @@
+{
+  "report_id": "gallium-m7-r4-multiprocess-fix-observation-20261206",
+  "date": "2026-12-06",
+  "device": {
+    "model": "Sony Xperia XZ1 Compact (lilac / SO-02K)",
+    "soc": "MSM8998 / Adreno 540 / PMI8998",
+    "serial": "BH905ND69G",
+    "vid": "0x1209",
+    "pid": "0x0001",
+    "max_cycles": 1,
+    "expected_pon": "0x06"
+  },
+  "commits": {
+    "m7_r4_smoke_gate_fix": "2514edbb03a18f7c0db77aa82f834f79825c2459",
+    "m7_r4_ram_admission_gate": "7dac931f42c49bf7673654bc042f83f3d35a0f08",
+    "low_getvar_5s_polling_hardening": "d62373fb61186ff2728a97358505c0e0b4d3235f"
+  },
+  "kernel_and_coexistent_ram": {
+    "version": 739,
+    "kernel_rebuilt": false,
+    "kernel_path": "build/wave2-stage2-v739-r2-20261205/kernel.wave2-stage2.macho",
+    "kernel_bytes": 20727480,
+    "kernel_sha256": "91d10a6e11eee6c2cc49525bdb77142fa62c58afaddc426f5ec16ab8e409a30b",
+    "sweet_gpu_cpp_sha256": "aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157",
+    "eagl_c_untouched": true,
+    "sweetgl_c_untouched": true,
+    "ram_package_dir": "build/gallium-m7-r4-20261206/ram",
+    "metal_gallium_kms_c_sha256": "5f267a517dffdc925dfdb70788c1e720d13d34462d0c6f5a6f8c5f93cbaa26c3",
+    "sweetgl_dylib_bytes": 15824816,
+    "sweetgl_dylib_sha256": "807ab683e849a27dc9604134b6dc2f83ad0c3e66f22c9896c1eff803d03b66d5",
+    "sweetgl_dylib_fnv64": "de8adf95941ed01b",
+    "glram_zblob_bytes": 4342727,
+    "glram_zblob_mib": 4.142,
+    "glram_zblob_headroom_bytes": 4045881,
+    "glram_zblob_sha256": "f6098ea99c30b4407c2d1eb109c8e8193207933b4ca2639509b9aee2cfdbf127",
+    "glram_raw_sha256": "13ef8b6b66fadc20373470a2d30822e7e6abf2dc86855ce17410a0444902ea53",
+    "ram_manifest_sha256": "7354ddd714f5b25c71e483cc549a412a19ef42c7cbdbf3c41f417391c90ebbd4",
+    "georead_dylib_bytes": 106544,
+    "georead_dylib_sha256": "ee7a3207f26af5e9106cbd98c74392153b11a2d345386964db131110a2a6153c",
+    "wallpaper_shim_dylib_bytes": 87216,
+    "wallpaper_shim_dylib_sha256": "f2052303ee01458647c5ad6b3238930d70d992a676930ffeec4c15ca8d2fb7d7",
+    "wallpaper_shim_alias_w_preserved": true,
+    "codesign_verify_passed": true
+  },
+  "low_getvar_abl_session_discipline": {
+    "preflight_orphan_cleaned": "PID 65532 (fastboot.exe -s HA2A1PT2 reboot) terminated with user authorization; preflight_processes.ps1=[]",
+    "double_sandwich_observe_fastboot_calls": 0,
+    "consecutive_dual_round_single_abl_session": true,
+    "r1_xperable_usb_buff": "0x97e7d000",
+    "r1_xperable_distance": "0x00f45000",
+    "r1_return_5s_getvar_polls": 7,
+    "r1_total_getvar_events": 9,
+    "r2_xperable_usb_buff": "0x97e7a000",
+    "r2_xperable_distance": "0x00f45000",
+    "r2_return_5s_getvar_polls": 7,
+    "r2_total_getvar_events": 9,
+    "xperable_test4_failures": 0
+  },
+  "round1_ramcpu_admission": {
+    "bundle_dir": "build/gallium-m7-r4-20261206/ramcpu-r2",
+    "run_dir": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\live-m7r4-ramcpu-r2-20261206-112846",
+    "token": "0c1446db8a23baef",
+    "image_sha256": "0752ae7e5f0ccbf59e07430a8504b4a374009c449f2944605efa19d986b63fed",
+    "cmdline_bytes": 602,
+    "decision": "PASS",
+    "reason": "GOALS_STABLE",
+    "actual_stage_verified": true,
+    "raw_bytes": 341192,
+    "raw_sha256": "736ba29900a13b868aeab6b98087cc3ac25adad2533f258075a61492991221da",
+    "dropped": 0,
+    "glram_lines": [
+      "L228: SWEET GLRAM: inflate begin packed=4342727 raw=33554432 virtual=1",
+      "L259: SWEET GLRAM: inflate result=0 packed=4342727 raw=33554432",
+      "L262: SWEET GLRAM: mount begin dev=/dev/md1 bytes=33554432 ro=1",
+      "L264: SWEET GLRAM: mount result=0",
+      "L275: SWEET GLRAM: library read=0 bytes=15824816 fnv=de8adf95941ed01b ro=1"
+    ],
+    "console_status_line": "L5482: VERMEER DEBUG: K70DBG004 events=4280 tx=337847 rx=36 log=337847 dropped=0",
+    "gallium_lines_in_default_mode": 0,
+    "metal_m6_rt_lines_in_default_mode": 0,
+    "metal_m7_sys_lines_in_default_mode": 0,
+    "xperable_line": "[+] LinuxLoader @ 0x98dc2000 patched successfully (usb buff @ 0x97e7d000, distance = 0x00f45000)",
+    "return_4phase": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "marker_positions": [3, 10, 63, 65],
+      "final_reset_marker_seen": true,
+      "return_seconds_with_health": 40.453,
+      "return_5s_getvar_polls": 7,
+      "fastboot_healthy_time": "2026-12-06T11:32:45.919644+08:00",
+      "markers": [
+        "L5486: SWEET LOOP ACK FASTBOOT token=0c1446db8a23baef mode=graceful pon=0x06",
+        "L5493: SWEET LOOP DRAIN token=0c1446db8a23baef mode=graceful pon=0x06 backstop=120",
+        "L5546: SWEET LOOP RESET pon=0x06 after graceful shutdown",
+        "L5548: SWEET LOOP FINAL_DRAIN token=0c1446db8a23baef max_ms=250"
+      ]
+    },
+    "residual_worker_processes": 0,
+    "verdict": "PASS"
+  },
+  "round2_m7_r4_multiprocess_springboard_fix": {
+    "bundle_dir": "build/gallium-m7-r4-20261206/gpu-gallium-sb-r3",
+    "run_dir": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\live-m7r4-gpu-sb-r3-20261206-113431",
+    "token": "76978b8561f4c6d3",
+    "image_sha256": "5162fb8622a7afb7b737229aff65c85dddc5ae806bb7373e73ad968b156f5b71",
+    "cmdline_bytes": 606,
+    "cmdline_limit_bytes": 607,
+    "metal_backend_mode": "gallium",
+    "gallium_springboard": true,
+    "controller_result": "PASS",
+    "controller_reason": "GOALS_STABLE",
+    "goals_matched": 16,
+    "goals_total": 16,
+    "actual_stage_verified": true,
+    "raw_bytes": 1747904,
+    "raw_sha256": "9bd71d82c75febc6a9864bc31b8ade5fbd6017f1d8de6df78f86c2efffe594bf",
+    "dropped": 0,
+    "sweetenv_confirmed_by_kernel": [
+      "L619: SWEET ENV: SpringBoard += DYLD_INSERT_LIBRARIES=/dev/sglram/g:/dev/sglram/m",
+      "L620: SWEET ENV: SpringBoard += GEO_FIX=1",
+      "L621: SWEET ENV: SpringBoard += GEO_GRID=1",
+      "L622: SWEET ENV: SpringBoard += SWEET_METAL_BACKEND=gallium"
+    ],
+    "springboard_multiprocess_fix_verified": {
+      "springboard_loaded_sglram_m": true,
+      "springboard_sweetgl_lines_sample": [
+        "L1033: |SpringBoard| sweetgl: vibrant fill workaround installed",
+        "L1034: |SpringBoard| sweetgl: surface observer iOS16 init=1 encoding=@24@0:8@16 initial_copy=1 snapshot_only=1 limit=128",
+        "L1035: |SpringBoard| sweetgl: surface observer native_client_key=IOSurfaceAddress"
+      ],
+      "springboard_crash_count": 0,
+      "springboard_90s_smoke_thread_launches": 0,
+      "springboard_scatter_fd540_opens": 0,
+      "springboard_metal_m7_sys_lines": 0,
+      "glayout_rev4_line": "L6726: |SpringBoard| SWEET GLAYOUT END rev=4 visited=936 recorded=156 grids=3 refused=0 truncated=0 write_failures=0 tree_nodes=936 owners=14",
+      "summary": "Gating gallium_m5_smoke_ctor() on SWEETGL_TEST=1 completely eliminated the M7-r3 90s SIGSEGV in SpringBoard (2 crashes -> 0 crashes), restored SWEET GLAYOUT END rev=4 and 16/16 controller PASS/GOALS_STABLE, and restored the intact 150s desktop scanout frame (0.06% -> 12.26% non-zero pixels)."
+    },
+    "metal_m6_rt_line": "L2858: |backboardd| SWEET METAL M6 RT mode=gallium cg=2 ce=1 cfb=1 rg=10 re=2 rfb=2 rdfb=0 c_ok=2/2 r_px=24/24 blit=2/2 fsn=1 fb=air:2,blend:0,depth:0,msaa:1,cull:0",
+    "metal_m7_sys_lines": [
+      "L2859: |backboardd| SWEET METAL M7 SYS mode=gallium p=backboardd sc_g=0 sc_fb=0 sr_g=0 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0"
+    ],
+    "gallium_compute_line": "L2710: |backboardd| SWEET GALLIUM M5 COMPUTE pol=1(gallium) ready=0 drv=FD540 comp=0 alloc=0 disp=0 match=64/64 guard=16/16 out=107,108,109,170 seq=380 cus=6685 dus=38365 probe=1 fb=1",
+    "gallium_gfx_line": "L2718: |backboardd| SWEET GALLIUM M5-R3 GFX gfx_rc=0 vs_us=67876 fs_us=53305 px_match=5/5 center_rgba=129,126,127,255 drv=FD540",
+    "gles_and_ca_matrix": {
+      "gles_selftest_pass": true,
+      "gles_suite_line": "L2696: |backboardd| SWEET GLES SUITE END result=0 tests=9 state=2 original_tests=1",
+      "ca_matrix_line": "L2695: |backboardd| SWEET CA MATRIX END result=0 phases=6 checked_bytes=1536 guard_bytes=192 context_disposed=1 production_GLI=1 matrix_slots=2"
+    },
+    "v739_hardware_zero_regression": {
+      "rgb": "L120: SWEET RGB S2 BOOT ok=1 chg=1 rest=1 orig=20/00 test=a0/10 fault=0 psn=0",
+      "haptics": "L121: SWEET HAP S2 BOOT ok=1 lra=1 cfg1=00 il=00 vm=14 ms=30 off=1 fault=0 psn=0",
+      "hall": "L122: SWEET HALL W2 gpio=124 pa=03d7c000 ok=1 cfg=00000001 io=00000001 fn=0 pull=1 drv=0 oe=0 in=1 lid=0",
+      "shutter": "L269: SWEET KEYS: cam initial snap=0x1 focus=0x1 mode=0/0 enable=0x80/0x80 ok=1/1",
+      "wled_set_properties": "L2611: SWEET BACKLIGHT: setProperties brightness=1024 mapped_duty=1024 level=1024 has_level=1 fade=0 rc=0x0 duty0=1024 duty1=1024 fault=0 poison=0",
+      "wled_150s_sample": "L14325: SWEET WLED SAMPLE token=76978b8561f4c6d3 id=1 state=6 fault=0 enabled=1 sinks=3 modulators=3 duty0=1024 duty1=1024 read_only=1 wire_crc=5f3495c6",
+      "battery": "L3030: SWEET BATTERY: PMI8998 FG3 / measured MSOC, 100% 4275mV -47mA current-valid=1 temperature=4135 temp-valid=1 external=1 charging=0 full=0 usb=0x10 st1=0x46 st2=0x80 rev=2 ibat_raw=0x0061",
+      "touch": "L4382: SWEET RMI4: F12 raw 00 00 00 00 00 00 00 00 n=0"
+    },
+    "scanout_150s": {
+      "verified": true,
+      "elapsed_seconds": 14.64,
+      "line": "L14323: SWEET SCREEN END token=76978b8561f4c6d3 id=1 encoded=435892 blocks=3406 raw_fnv=7e7db4f00569095d enc_crc=2493f5d3 complete=1 wire_crc=04c54beb",
+      "raw_sha256": "321c16edd8807af70182cdaee1f54434dfa48a208776f29ee35626f67f68ebbe",
+      "png_sha256": "bedadfb3d0e9824e9af293727317c60b11344e161e90ef752b960d27d84802dc",
+      "png_bytes": 28398,
+      "nonzero_pixels": 112949,
+      "total_pixels": 921600,
+      "nonzero_percent": 12.26,
+      "mean_luma": 4.38,
+      "sampled_unique_colors": 194,
+      "desktop_non_black_check": "INTACT_NON_BLACK_DESKTOP (12.26% non-zero pixels vs 0.06% in M7-r3 crash transition; wallpaper shim omitted in --gallium-springboard mode to stay within 606/607B cmdline)"
+    },
+    "console_status_line": "L14426: VERMEER DEBUG: K70DBG004 events=5385 tx=1742786 rx=42 log=1742786 dropped=0",
+    "xperable_line": "[+] LinuxLoader @ 0x98dbf000 patched successfully (usb buff @ 0x97e7a000, distance = 0x00f45000)",
+    "return_4phase": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "marker_positions": [4, 29, 81, 83],
+      "final_reset_marker_seen": true,
+      "return_seconds_with_health": 40.388,
+      "return_5s_getvar_polls": 7,
+      "fastboot_healthy_time": "2026-12-06T11:38:29.594620+08:00",
+      "markers": [
+        "L14432: SWEET LOOP ACK FASTBOOT token=76978b8561f4c6d3 mode=graceful pon=0x06",
+        "L14457: SWEET LOOP DRAIN token=76978b8561f4c6d3 mode=graceful pon=0x06 backstop=120",
+        "L14509: SWEET LOOP RESET pon=0x06 after graceful shutdown",
+        "L14511: SWEET LOOP FINAL_DRAIN token=76978b8561f4c6d3 max_ms=250"
+      ]
+    },
+    "residual_worker_processes": 0,
+    "verdict": "PASS_M7_R4_MULTIPROCESS_SPRINGBOARD_FIX_AND_LOW_GETVAR_DUAL_ROUND_CLOSURE"
+  }
+}
