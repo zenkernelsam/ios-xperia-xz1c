@@ -47,8 +47,11 @@ static void sweet_metal_sys_maybe_log(void)
 - (SweetMetalProgram *)programForLocal:(MTLSize)local error:(NSError **)error;
 - (SweetMetalGalliumComputePipeline *)galliumProgramForLocal:(MTLSize)local fallback:(bool *)fallback;
 @end
+@protocol SweetMTLComputeTextureBinding <MTLTexture>
+- (SweetShaderTextureBinding)bindingForIndex:(unsigned)index stage:(unsigned)stage;
+@end
 @interface SweetMTLComputeEncoder : NSObject <MTLComputeCommandEncoder> {
-    SweetMTLCommandBuffer *_commands;SweetMTLComputePipeline *_pipeline;NSMutableDictionary *_bindings;BOOL _ended;NSString *_label;
+    SweetMTLCommandBuffer *_commands;SweetMTLComputePipeline *_pipeline;NSMutableDictionary *_bindings,*_textures,*_samplers;BOOL _ended;NSString *_label;
 }
 - (instancetype)initWithCommands:(SweetMTLCommandBuffer *)commands;
 @end
@@ -174,24 +177,83 @@ static NSError *metal_compile_error(const std::string &error)
 @end
 @implementation SweetMTLComputeEncoder
 - (instancetype)initWithCommands:(SweetMTLCommandBuffer *)commands
-{if(!(self=[super init]))return nil;_commands=[commands retain];_bindings=[NSMutableDictionary new];return self;}
-- (void)dealloc{[_commands release];[_pipeline release];[_bindings release];[_label release];[super dealloc];}
+{if(!(self=[super init]))return nil;_commands=[commands retain];_bindings=[NSMutableDictionary new];_textures=[NSMutableDictionary new];_samplers=[NSMutableDictionary new];return self;}
+- (void)dealloc{[_commands release];[_pipeline release];[_bindings release];[_textures release];[_samplers release];[_label release];[super dealloc];}
 - (id<MTLDevice>)device{return _commands.device;}
 - (NSString *)label{return _label;}
 - (void)setLabel:(NSString *)label{NSString *next=[label copy];[_label release];_label=next;}
 - (void)endEncoding
 {
     if(_ended)[NSException raise:NSInternalInconsistencyException format:@"Metal compute encoder already ended"];
-    _ended=YES;[_bindings removeAllObjects];[_pipeline release];_pipeline=nil;[_commands finishEncoder];
+    _ended=YES;[_bindings removeAllObjects];[_textures removeAllObjects];[_samplers removeAllObjects];[_pipeline release];_pipeline=nil;[_commands finishEncoder];
 }
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline
 {if(_ended || ![pipeline isKindOfClass:[SweetMTLComputePipeline class]] || pipeline.device!=self.device)[NSException raise:NSInvalidArgumentException format:@"Invalid Metal compute pipeline owner"];
     [pipeline retain];[_pipeline release];_pipeline=(SweetMTLComputePipeline *)pipeline;}
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-    if(_ended || index>=8 || (buffer && (![buffer isKindOfClass:[SweetMTLBuffer class]] || buffer.device!=self.device || offset>=buffer.length || (offset&3))))
+    if(_ended)[NSException raise:NSInvalidArgumentException format:@"Metal compute encoder ended"];
+    if(!sweet_metal_compute_slot_valid(index,SWEET_MTL_COMPUTE_MAX_BUFFERS))return;
+    if(buffer && (![buffer isKindOfClass:[SweetMTLBuffer class]] || buffer.device!=self.device || offset>=buffer.length || (offset&3)))
         [NSException raise:NSInvalidArgumentException format:@"Invalid Metal compute buffer range/owner"];
     @autoreleasepool{if(buffer)_bindings[@(index)]=@{@"buffer":buffer,@"offset":@(offset)};else [_bindings removeObjectForKey:@(index)];}
+}
+- (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
+{
+    if(_ended)[NSException raise:NSInvalidArgumentException format:@"Metal compute encoder ended"];
+    uint32_t allocLen=0;
+    int action=sweet_metal_compute_inline_bytes_align(bytes,length,index,&allocLen);
+    if(action<0)return;
+    if(action==0){@autoreleasepool{[_bindings removeObjectForKey:@(index)];}return;}
+    uint8_t padded[SWEET_MG_INLINE_BYTES_MAX];
+    memset(padded,0,allocLen);
+    memcpy(padded,bytes,length);
+    id<MTLBuffer> tmp=[self.device newBufferWithBytes:padded length:allocLen options:MTLResourceStorageModeShared];
+    if(!tmp)[NSException raise:NSInternalInconsistencyException format:@"Metal compute inline bytes allocation failed"];
+    [self setBuffer:tmp offset:0 atIndex:index];
+    [tmp release];
+}
+- (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
+{
+    if(_ended)[NSException raise:NSInvalidArgumentException format:@"Metal compute encoder ended"];
+    if(!sweet_metal_compute_slot_valid(index,SWEET_MTL_COMPUTE_MAX_TEXTURES))return;
+    if(texture){
+        Class texCls=objc_lookUpClass("SweetMTLTexture");
+        if(!texCls || ![texture isKindOfClass:texCls] || texture.device!=self.device ||
+           texture.storageMode==MTLStorageModeMemoryless ||
+           (texture.usage && !(texture.usage&(MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite))))
+            [NSException raise:NSInvalidArgumentException format:@"Invalid Metal compute texture owner/usage"];
+        @autoreleasepool{_textures[@(index)]=texture;}
+    }else{
+        @autoreleasepool{[_textures removeObjectForKey:@(index)];}
+    }
+}
+- (void)setTextures:(const id<MTLTexture> *)textures withRange:(NSRange)range
+{
+    if(_ended)[NSException raise:NSInvalidArgumentException format:@"Metal compute encoder ended"];
+    uint32_t start=0,count=0;
+    if(!sweet_metal_compute_clamp_range(range.location,range.length,SWEET_MTL_COMPUTE_MAX_TEXTURES,&start,&count) || !textures)return;
+    for(uint32_t i=0;i<count;++i)[self setTexture:textures[i] atIndex:(NSUInteger)(start+i)];
+}
+- (void)setSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index
+{
+    if(_ended)[NSException raise:NSInvalidArgumentException format:@"Metal compute encoder ended"];
+    if(!sweet_metal_compute_slot_valid(index,SWEET_MTL_COMPUTE_MAX_SAMPLERS))return;
+    if(sampler){
+        Class smpCls=objc_lookUpClass("SweetMTLSampler");
+        if(!smpCls || ![sampler isKindOfClass:smpCls] || sampler.device!=self.device)
+            [NSException raise:NSInvalidArgumentException format:@"Invalid Metal compute sampler owner"];
+        @autoreleasepool{_samplers[@(index)]=sampler;}
+    }else{
+        @autoreleasepool{[_samplers removeObjectForKey:@(index)];}
+    }
+}
+- (void)setSamplerStates:(const id<MTLSamplerState> *)samplers withRange:(NSRange)range
+{
+    if(_ended)[NSException raise:NSInvalidArgumentException format:@"Metal compute encoder ended"];
+    uint32_t start=0,count=0;
+    if(!sweet_metal_compute_clamp_range(range.location,range.length,SWEET_MTL_COMPUTE_MAX_SAMPLERS,&start,&count) || !samplers)return;
+    for(uint32_t i=0;i<count;++i)[self setSamplerState:samplers[i] atIndex:(NSUInteger)(start+i)];
 }
 - (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)local
 {
@@ -202,7 +264,11 @@ static NSError *metal_compile_error(const std::string &error)
         groups.width*groups.height*groups.depth>16777216/(local.width*local.height*local.depth))
         [NSException raise:NSInvalidArgumentException format:@"Invalid Metal bounded dispatch dimensions"];
     @autoreleasepool{NSArray *g=@[@(groups.width),@(groups.height),@(groups.depth)],*l=@[@(local.width),@(local.height),@(local.depth)];
-        if(![_commands appendOperation:@{@"computePipeline":_pipeline,@"bindings":[NSDictionary dictionaryWithDictionary:_bindings],@"groups":g,@"local":l}])
+        if(![_commands appendOperation:@{@"computePipeline":_pipeline,
+            @"bindings":[NSDictionary dictionaryWithDictionary:_bindings],
+            @"textures":[NSDictionary dictionaryWithDictionary:_textures],
+            @"samplers":[NSDictionary dictionaryWithDictionary:_samplers],
+            @"groups":g,@"local":l}])
             [NSException raise:NSInvalidArgumentException format:@"Compute command buffer not writable"];
     }
 }
@@ -229,21 +295,40 @@ static NSError *execute_metal_compute(NSDictionary *operation,id<MTLDevice> devi
     auto pipeline=(SweetMTLComputePipeline *)operation[@"computePipeline"];if(![pipeline isKindOfClass:[SweetMTLComputePipeline class]] || pipeline.device!=device)return metal_queue_error(@"Compute pipeline has another owner");
     NSArray *groups=operation[@"groups"],*local=operation[@"local"];if(groups.count!=3 || local.count!=3)return metal_queue_error(@"Compute dimensions missing");
     uint32_t g[3],l[3],grid[3];for(unsigned i=0;i<3;++i){g[i]=[groups[i] unsignedIntValue];l[i]=[local[i] unsignedIntValue];grid[i]=g[i]*l[i];}
-    NSDictionary *bindings=operation[@"bindings"];SweetShaderBufferBinding views[8]={};unsigned count=0;
-    for(NSNumber *key in bindings){if(count>=8)return metal_queue_error(@"Compute binding limit");NSDictionary *value=bindings[key];
+    NSDictionary *bindings=operation[@"bindings"];SweetShaderBufferBinding views[SWEET_MTL_COMPUTE_MAX_BUFFERS]={};unsigned count=0;
+    for(NSNumber *key in bindings){if(count>=SWEET_MTL_COMPUTE_MAX_BUFFERS || key.unsignedLongLongValue>=SWEET_MTL_COMPUTE_MAX_BUFFERS)return metal_queue_error(@"Compute binding limit");NSDictionary *value=bindings[key];
         auto buffer=(SweetMTLBuffer *)value[@"buffer"];uint64_t offset=[value[@"offset"] unsignedLongLongValue];
         if(![buffer isKindOfClass:[SweetMTLBuffer class]] || buffer.device!=device || offset>=buffer.length)return metal_queue_error(@"Compute buffer owner/range invalid");
         views[count++]={buffer->_backing.handle,key.unsignedIntValue,offset,buffer.length-offset};}
+    NSDictionary *texBindings=operation[@"textures"];SweetShaderTextureBinding textures[SWEET_MTL_COMPUTE_MAX_TEXTURES]={};unsigned texCount=0;
+    if(texBindings.count){
+        Class texCls=objc_lookUpClass("SweetMTLTexture");
+        for(NSNumber *key in texBindings){if(texCount>=SWEET_MTL_COMPUTE_MAX_TEXTURES || key.unsignedLongLongValue>=SWEET_MTL_COMPUTE_MAX_TEXTURES)return metal_queue_error(@"Compute texture binding limit");
+            id<MTLTexture> texture=texBindings[key];
+            if(!texCls || ![texture isKindOfClass:texCls] || texture.device!=device || texture.storageMode==MTLStorageModeMemoryless)return metal_queue_error(@"Compute texture owner invalid");
+            textures[texCount++]=[(id<SweetMTLComputeTextureBinding>)texture bindingForIndex:key.unsignedIntValue stage:0];}
+    }
+    NSDictionary *smpBindings=operation[@"samplers"];
+    if(smpBindings.count){
+        Class smpCls=objc_lookUpClass("SweetMTLSampler");
+        for(NSNumber *key in smpBindings){if(key.unsignedLongLongValue>=SWEET_MTL_COMPUTE_MAX_SAMPLERS)return metal_queue_error(@"Compute sampler binding limit");
+            id<MTLSamplerState> sampler=smpBindings[key];
+            if(!smpCls || ![sampler isKindOfClass:smpCls] || sampler.device!=device)return metal_queue_error(@"Compute sampler owner invalid");}
+    }
     if(sweetgl_metal_select_backend_policy(nullptr)==SWEET_MG_BACKEND_GALLIUM){
         bool fallback=false;auto *gp=[pipeline galliumProgramForLocal:MTLSizeMake(l[0],l[1],l[2]) fallback:&fallback];
         if(gp && !fallback){
             auto rtops=sweet_metal_rt_default_ops();
-            int gres=sweet_metal_rt_compute_dispatch_groups(&rtops,&g_sweet_metal_rt_counters,gp,nullptr,nullptr,views,count,g,l,sequence);
+            int gres=texCount
+                ? sweet_metal_rt_compute_dispatch_groups_ex(&rtops,&g_sweet_metal_rt_counters,gp,views,count,textures,texCount,g,sequence)
+                : sweet_metal_rt_compute_dispatch_groups(&rtops,&g_sweet_metal_rt_counters,gp,nullptr,nullptr,views,count,g,l,sequence);
             if(gres==0){sweet_metal_sys_record_hit(&g_sweet_metal_sys_counters,true);sweet_metal_sys_maybe_log();return nil;}
             sweet_metal_sys_record_fallback(&g_sweet_metal_sys_counters,true,SWEET_MG_FB_OTHER);sweet_metal_sys_maybe_log();
         }else if(fallback){SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.compute_fallbacks);
             sweet_metal_sys_record_fallback(&g_sweet_metal_sys_counters,true,SWEET_MG_FB_AIR);sweet_metal_sys_maybe_log();}
     }
+    if(!sweet_metal_compute_gles_fallback_allowed(count,texCount))
+        return metal_queue_error(@"GLES compute fallback does not support texture bindings or >8 buffers");
     NSError *error=nil;auto program=[pipeline programForLocal:MTLSizeMake(l[0],l[1],l[2]) error:&error];if(!program)return error?:metal_queue_error(@"AIR pipeline failed");
     SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.compute_gles_hits);
     int result=sweetgl_metal_compute_dispatch(program,views,count,g,l,grid,sequence);

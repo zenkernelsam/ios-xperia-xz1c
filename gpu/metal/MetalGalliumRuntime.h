@@ -2128,6 +2128,67 @@ static inline bool sweet_metal_rt_linked_bag_add(SweetMetalLinkedFunctionBag *ba
     return true;
 }
 
+/* Stage 2A/3 compute encoder slot limits & pure-C binding validation helpers. */
+#define SWEET_MTL_COMPUTE_MAX_BUFFERS   16u
+#define SWEET_MTL_COMPUTE_MAX_TEXTURES  16u
+#define SWEET_MTL_COMPUTE_MAX_SAMPLERS  16u
+
+static inline bool sweet_metal_compute_slot_valid(size_t index, uint32_t max_slots)
+{
+    return index < (size_t)max_slots;
+}
+
+static inline bool sweet_metal_compute_clamp_range(size_t location,
+                                                   size_t length,
+                                                   uint32_t max_slots,
+                                                   uint32_t *out_start,
+                                                   uint32_t *out_count)
+{
+    if (out_start) *out_start = 0u;
+    if (out_count) *out_count = 0u;
+    if (length == 0u || location >= (size_t)max_slots) {
+        return false;
+    }
+    uint32_t start = (uint32_t)location;
+    uint32_t avail = max_slots - start;
+    uint32_t count = (length > (size_t)avail) ? avail : (uint32_t)length;
+    if (out_start) *out_start = start;
+    if (out_count) *out_count = count;
+    return count > 0u;
+}
+
+/* Validates compute setBytes:length:atIndex: arguments.
+ * Returns:
+ *   1  -> valid inline bytes (1..SWEET_MG_INLINE_BYTES_MAX); *out_aligned_len is 4-byte aligned.
+ *   0  -> length == 0 with valid slot (unbind slot without allocating).
+ *  -1  -> out-of-bounds slot, NULL bytes for non-zero length, or length > 4096 B (safely ignore). */
+static inline int sweet_metal_compute_inline_bytes_align(const void *bytes,
+                                                         size_t length,
+                                                         size_t index,
+                                                         uint32_t *out_aligned_len)
+{
+    if (out_aligned_len) *out_aligned_len = 0u;
+    if (!sweet_metal_compute_slot_valid(index, SWEET_MTL_COMPUTE_MAX_BUFFERS)) {
+        return -1;
+    }
+    if (length == 0u) {
+        return 0;
+    }
+    if (!bytes || length > (size_t)SWEET_MG_INLINE_BYTES_MAX) {
+        return -1;
+    }
+    if (out_aligned_len) {
+        *out_aligned_len = (uint32_t)((length + 3u) & ~(size_t)3u);
+    }
+    return 1;
+}
+
+static inline bool sweet_metal_compute_gles_fallback_allowed(uint32_t buffer_count,
+                                                             uint32_t texture_count)
+{
+    return texture_count == 0u && buffer_count <= 8u;
+}
+
 #ifdef __cplusplus
 }
 #endif
