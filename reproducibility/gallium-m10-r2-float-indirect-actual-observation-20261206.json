@@ -83,7 +83,7 @@
     "raw_bytes": 344333,
     "raw_sha256": "51d5ffa57c8479200b9e1a6618804cf50d22796a5a4940a609503cfb3cbb8133",
     "dropped": 0,
-    "dropped_line": "L267: VERMEER DEBUG: K70DBG004 events=162 tx=2046 rx=29 log=12734 dropped=0",
+    "dropped_line": "L5488: VERMEER DEBUG: K70DBG004 events=4298 tx=339235 rx=36 log=339235 dropped=0",
     "gallium_m5_m6_m7_m8_m9_m10_lines": 0,
     "glram_lines": [
       "SWEET GLRAM: inflate begin packed=4699241 raw=33554432 virtual=1",
@@ -117,7 +117,7 @@
     "raw_bytes": 8218439,
     "raw_sha256": "bf5fb96fb77330cb69e9a168a773f025142a630e4739083082a0b02c39f0a2bd",
     "dropped": 0,
-    "dropped_line": "L272: VERMEER DEBUG: K70DBG004 events=157 tx=2046 rx=29 log=13077 dropped=0",
+    "dropped_line": "L50862: VERMEER DEBUG: K70DBG004 events=12464 tx=8184135 rx=42 log=8184135 dropped=0",
     "all_fallbacks_zero": true,
     "metal_m6_rt_line": "L3117: |backboardd| SWEET METAL M6 RT mode=gallium cg=6 ce=0 cfb=0 rg=19 re=0 rfb=0 rdfb=0 c_ok=6/6 r_px=37/37 blit=8/8 fsn=1 fb=air:0,blend:0,depth:0,msaa:0,cull:0",
     "metal_m7_sys_lines": [
