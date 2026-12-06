@@ -425,6 +425,15 @@ def load(folder,expected=None):
             assert resources['native_presentation_required_tests']==21
         assert m['files']['exception_observe.dylib']['sha256']==observer['library_sha256']
         if resources.get('requires_source_scoped_cache'):assert observer.get('program_cache_scope'),'Source-scoped resource package lacks its matching root'
+    if 'gallium_metal_resources' in m:
+        assert 'metal_resources' not in m and 'exception_observer' not in m
+        names.add('MetalResources.dylib');resources=m['gallium_metal_resources']
+        assert resources['only_explicit_resource_factory'] and resources['system_Metal_plugin_not_advertised']
+        assert m['files']['MetalResources.dylib']['sha256']==resources['library_sha256']
+        assert m['library_sha256']==resources['gles_library_sha256']
+        if resources.get('AIR_compute_pipeline'):
+            air=resources['AIR_frontend'];assert air['actual_AIR_stage_translation_verified'] and air['forced_legacy_interface_host_test_passed']
+            assert not air['llvm_import_audit']['missing_target_imports']
     if 'wallpaper_shim_binding' in m:
         wshim=m['wallpaper_shim_binding'];names.add('wallpaper_shim.dylib')
         assert m.get('wallpaper_shim_alias_w_verified') is True

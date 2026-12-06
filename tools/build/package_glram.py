@@ -3,7 +3,7 @@ import argparse,hashlib,json,os,shutil,struct,subprocess,time,zlib
 from pathlib import Path
 root=Path(__file__).resolve().parents[2]
 p=argparse.ArgumentParser();p.add_argument('--output');p.add_argument('--frontend')
-p.add_argument('--presigned',action='store_true');p.add_argument('--observer');p.add_argument('--metal-resources');p.add_argument('--geocompat-package');p.add_argument('--wallpaper-shim');a=p.parse_args()
+p.add_argument('--presigned',action='store_true');p.add_argument('--observer');p.add_argument('--metal-resources');p.add_argument('--metal-resources-gallium');p.add_argument('--geocompat-package');p.add_argument('--wallpaper-shim');a=p.parse_args()
 out=Path(a.output).absolute() if a.output else root/'build'/('glram-'+time.strftime('%Y%m%d-%H%M%S'))
 assert out.is_relative_to(root/'build') and not out.exists();out.mkdir(parents=True)
 frontend=Path(a.frontend).absolute() if a.frontend else root/'build/sweetgl'
@@ -12,6 +12,7 @@ inputs={'sweetgl.dylib':frontend/'sweetgl.dylib','libglapi.0.dylib':frontend/'li
         'georead.dylib':frontend/'georead.dylib' if a.presigned else root/'build/geocompat/georead.dylib'}
 observer_manifest=None
 resource_manifest=None
+gallium_resource_manifest=None
 geocompat_manifest=None
 wallpaper_shim_manifest=None
 if a.geocompat_package:
@@ -45,6 +46,14 @@ if a.metal_resources:
     assert resource_manifest['gles_library_sha256']==hashlib.sha256(inputs['sweetgl.dylib'].read_bytes()).hexdigest()
     inputs['MetalResources.dylib']=resources/'MetalResources.dylib'
     assert hashlib.sha256(inputs['MetalResources.dylib'].read_bytes()).hexdigest()==resource_manifest['library_sha256']
+if a.metal_resources_gallium:
+    assert a.presigned and not observer_manifest and not resource_manifest, 'Gallium standalone MetalResources coexists without exception_observer'
+    resources=Path(a.metal_resources_gallium).resolve();assert resources.is_relative_to(root/'build')
+    gallium_resource_manifest=json.loads((resources/'manifest.json').read_bytes())
+    assert gallium_resource_manifest['only_explicit_resource_factory'] and gallium_resource_manifest['system_Metal_plugin_not_advertised']
+    assert gallium_resource_manifest['gles_library_sha256']==hashlib.sha256(inputs['sweetgl.dylib'].read_bytes()).hexdigest()
+    inputs['MetalResources.dylib']=resources/'MetalResources.dylib'
+    assert hashlib.sha256(inputs['MetalResources.dylib'].read_bytes()).hexdigest()==gallium_resource_manifest['library_sha256']
 if a.wallpaper_shim:
     assert a.presigned,'Wallpaper shim preserves the tested frontend bytes'
     wshim=Path(a.wallpaper_shim).resolve();assert wshim.is_relative_to(root/'build')
@@ -115,6 +124,7 @@ if observer_manifest:
     manifest['observer_alias_e_verified']=True
 if geocompat_manifest:manifest['geocompat_build_binding']=geocompat_manifest
 if resource_manifest:manifest['metal_resources']=resource_manifest
+if gallium_resource_manifest:manifest['gallium_metal_resources']=gallium_resource_manifest
 if wallpaper_shim_manifest:
     manifest['wallpaper_shim_binding']=wallpaper_shim_manifest
     manifest['wallpaper_shim_alias_w_verified']=True

@@ -18,6 +18,7 @@
 #include "drm-uapi/drm_fourcc.h"
 #include "sweet_drm.h"
 #include "gallium_m5_smoke_air.h"
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -202,6 +203,7 @@ typedef struct M6RtLocalHookState {
     struct pipe_resource *rt1_tex;
     struct pipe_resource *z_tex;
     struct pipe_resource *ds_tex;
+    struct pipe_resource *msaa4_tex;
     struct pipe_resource *vbuf;
     struct pipe_resource *tex_rgba;
     struct pipe_resource *ib16;
@@ -230,6 +232,7 @@ SWEET_METAL_GALLIUM_API void sweetgl_metal_gallium_log_sys_line(const char *line
 #define M6_RT_LOCAL_BLIT_DST_HDL   UINT32_C(0x4D36000A)
 #define M6_RT_LOCAL_BLIT_BUF_HDL   UINT32_C(0x4D36000B)
 #define M6_RT_LOCAL_DS_HANDLE      UINT32_C(0x4D36000C)
+#define M6_RT_LOCAL_MSAA4_HANDLE   UINT32_C(0x4D36000D)
 
 static struct pipe_resource *m6_rt_import_buffer(void *ud, struct pipe_screen *screen,
                                                  const SweetShaderBufferBinding *binding,
@@ -275,6 +278,12 @@ static struct pipe_resource *m6_rt_import_texture(void *ud, struct pipe_screen *
         struct pipe_resource *ref = NULL;
         pipe_resource_reference(&ref, st->ds_tex);
         if (out_pipe_format) *out_pipe_format = (uint32_t)PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+        return ref;
+    }
+    if (binding->handle == M6_RT_LOCAL_MSAA4_HANDLE && st->msaa4_tex) {
+        struct pipe_resource *ref = NULL;
+        pipe_resource_reference(&ref, st->msaa4_tex);
+        if (out_pipe_format) *out_pipe_format = (uint32_t)PIPE_FORMAT_R8G8B8A8_UNORM;
         return ref;
     }
     if (binding->handle == M6_RT_LOCAL_TEX_HANDLE && st->tex_rgba) {
@@ -493,9 +502,14 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
     struct pipe_resource ds_t = z_t;
     ds_t.format = PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
     struct pipe_resource *ds_tex = (io_ctx && blit_buf) ? screen->resource_create(screen, &ds_t) : NULL;
+    struct pipe_resource msaa4_t = rt_t;
+    msaa4_t.nr_samples = 4u;
+    msaa4_t.nr_storage_samples = 4u;
+    struct pipe_resource *msaa4_tex = (io_ctx && ds_tex) ? screen->resource_create(screen, &msaa4_t) : NULL;
     uint32_t blit_ok = 0u;
 
-    if (io_ctx && rt_tex && rt_bgra && rt1_tex && z_tex && ds_tex && vbuf && tex_rgba && ib16 && qvb && vdesc_vb && blit_dst && blit_buf) {
+    if (io_ctx && rt_tex && rt_bgra && rt1_tex && z_tex && ds_tex && msaa4_tex &&
+        vbuf && tex_rgba && ib16 && qvb && vdesc_vb && blit_dst && blit_buf) {
         static const uint8_t k_checker_rgba[16] = {
             255u,0u,0u,255u, 0u,255u,0u,255u,
             0u,0u,255u,255u, 255u,255u,255u,255u,
@@ -513,7 +527,7 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
         pipe_buffer_write(io_ctx, ib16, 0u, (unsigned)sizeof(k_idx16), k_idx16);
         M6RtLocalHookState hst = {
             .rt_tex = rt_tex, .rt_bgra = rt_bgra, .rt1_tex = rt1_tex, .z_tex = z_tex, .ds_tex = ds_tex,
-            .vbuf = vbuf, .tex_rgba = tex_rgba, .ib16 = ib16, .qvb = qvb, .vdesc_vb = vdesc_vb,
+            .msaa4_tex = msaa4_tex, .vbuf = vbuf, .tex_rgba = tex_rgba, .ib16 = ib16, .qvb = qvb, .vdesc_vb = vdesc_vb,
             .blit_dst = blit_dst, .blit_buf = blit_buf
         };
         SweetMetalGalliumResourceHooks lh;
@@ -1080,8 +1094,42 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                 sweetgl_metal_air_render_destroy(dsp);
             }
         }
+        /* Render 12 (M8-r2 Native 4x MSAA + Resolve to 1x rt_tex -> center_rgba match, msaa:0!) */
+        {
+            SweetMetalGalliumRenderPipeline *mp = NULL;
+            if (sweet_metal_rt_render_prepare_vdesc(&ops, &ctr, NULL, 4u, 0u, 0u,
+                    k_m5_r3_gfx_air_bc, sizeof(k_m5_r3_gfx_air_bc), "m5_r3_vs", NULL, 0u,
+                    k_m5_r3_gfx_air_bc, sizeof(k_m5_r3_gfx_air_bc), "m5_r3_fs", NULL, 0u,
+                    &cfg, NULL, &mp, err, sizeof(err)) == SWEET_METAL_ROUTE_GALLIUM && mp) {
+                SweetRenderPass pms = pass;
+                pms.target.handle = M6_RT_LOCAL_MSAA4_HANDLE;
+                pms.clear[0] = 0.0; pms.clear[1] = 0.0; pms.clear[2] = 0.0; pms.clear[3] = 1.0;
+                SweetMetalMsaaResolve mr;
+                memset(&mr, 0, sizeof(mr));
+                mr.sample_count = 4u;
+                mr.resolve_mask = 1u;
+                mr.resolve_targets[0] = pass.target;
+                pipe_buffer_write(io_ctx, vbuf, 0u, (unsigned)sizeof(k_verts), k_verts);
+                uint32_t prev_spy = spy_r;
+                if (sweet_metal_rt_render_draw_msaa(&ops, &ctr, mp, m6_spy_gles_render, &spy_r,
+                        &pms, NULL, NULL, &mr, &draw, NULL, &vbind, 1u,
+                        NULL, 0u, NULL, 0u, NULL, 0u, &seq) == 0 && spy_r == prev_spy) {
+                    struct pipe_transfer *xms = NULL;
+                    const uint8_t *mms = (const uint8_t *)pipe_texture_map(io_ctx, rt_tex, 0u, 0u, PIPE_MAP_READ, 0u, 0u, SWEET_M5_R3_GFX_WIDTH, SWEET_M5_R3_GFX_HEIGHT, &xms);
+                    if (mms && xms) {
+                        const uint8_t *pc = mms + 32u * xms->stride + 32u * 4u;
+                        if (pc[0] >= 120u && pc[0] <= 138u && pc[1] >= 118u && pc[1] <= 136u && pc[2] >= 118u && pc[2] <= 136u && pc[3] >= 253u) r_px++;
+                        pipe_texture_unmap(io_ctx, xms);
+                    }
+                }
+                sweetgl_metal_air_render_destroy(mp);
+            } else {
+                fb_msaa++;
+            }
+        }
         sweetgl_metal_gallium_set_resource_hooks(sweetgl_metal_gallium_kms_hooks());
     }
+    if (msaa4_tex) pipe_resource_reference(&msaa4_tex, NULL);
     if (ds_tex) pipe_resource_reference(&ds_tex, NULL);
     if (blit_buf) pipe_resource_reference(&blit_buf, NULL);
     if (blit_dst) pipe_resource_reference(&blit_dst, NULL);
@@ -1096,23 +1144,11 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
     if (rt_tex) pipe_resource_reference(&rt_tex, NULL);
     if (io_ctx) io_ctx->destroy(io_ctx);
 
-    /* Honest Contract-7 fallbacks: 4x MSAA + bad_air */
+    /* Honest Contract-7 fallback: bad_air only (all non-AIR render states now native Gallium!) */
     SweetRenderPass dummy_pass;
     SweetRenderDraw dummy_draw;
     memset(&dummy_pass, 0, sizeof(dummy_pass));
     memset(&dummy_draw, 0, sizeof(dummy_draw));
-    {
-        SweetMetalGalliumRenderPipeline *fbp = NULL;
-        if (sweet_metal_rt_render_prepare(&ops, &ctr, NULL, 4u, 0u, 0u,
-                k_m5_r3_gfx_air_bc, sizeof(k_m5_r3_gfx_air_bc), "m5_r3_vs", NULL, 0u,
-                k_m5_r3_gfx_air_bc, sizeof(k_m5_r3_gfx_air_bc), "m5_r3_fs", NULL, 0u,
-                &cfg, &fbp, err, sizeof(err)) == SWEET_METAL_ROUTE_FALLBACK_GLES) {
-            fb_msaa++;
-            (void)sweet_metal_rt_render_draw(&ops, &ctr, fbp, m6_spy_gles_render, &spy_r,
-                &dummy_pass, &dummy_draw, NULL, 0u, NULL, 0u, NULL, 0u, &seq);
-        }
-        if (fbp) sweetgl_metal_air_render_destroy(fbp);
-    }
     {
         SweetMetalGalliumRenderPipeline *fbp = NULL;
         if (sweet_metal_rt_render_prepare(&ops, &ctr, NULL, 1u, 0u, 0u,
@@ -1130,7 +1166,7 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
     char base[128] = { 0 };
     char line[180] = { 0 };
     sweet_metal_rt_format_stats_line("gallium", &st, base, sizeof(base));
-    snprintf(line, sizeof(line), "%s c_ok=%u/2 r_px=%u/26 blit=%u/4 fsn=%u fb=air:%u,blend:%u,depth:%u,msaa:%u,cull:%u",
+    snprintf(line, sizeof(line), "%s c_ok=%u/2 r_px=%u/27 blit=%u/4 fsn=%u fb=air:%u,blend:%u,depth:%u,msaa:%u,cull:%u",
              base, c_ok, r_px, blit_ok, fsn, fb_air, fb_blend, fb_depth, fb_msaa, fb_cull);
     sweet_drm_log("%s", line);
     SweetMetalSysTelemetryStats sys_st;
@@ -1235,12 +1271,34 @@ static void *gallium_m5_smoke_thread(void *arg)
 
 __attribute__((constructor)) static void gallium_m5_smoke_ctor(void)
 {
-    const char *test_env = getenv("SWEETGL_TEST");
-    if (!test_env || strcmp(test_env, "1") != 0)
-        return;
     if (sweetgl_metal_select_backend_policy(NULL) != SWEET_MG_BACKEND_GALLIUM)
         return;
-    pthread_t th;
-    if (pthread_create(&th, NULL, gallium_m5_smoke_thread, NULL) == 0)
-        pthread_detach(th);
+    const char *test_env = getenv("SWEETGL_TEST");
+    if (test_env && strcmp(test_env, "1") == 0) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, gallium_m5_smoke_thread, NULL) == 0)
+            pthread_detach(th);
+        return;
+    }
+    const char *prog = getprogname();
+    if (prog && strcmp(prog, "AegirPoster") == 0) {
+        void *mr = dlopen("/dev/sglram/MetalResources.dylib", RTLD_NOW);
+        if (!mr) {
+            const char *derr = dlerror();
+            sweet_drm_log("SWEET GALLIUM M8R2 AegirPoster dlopen_metal_resources=0 err=%.64s",
+                          derr ? derr : "unknown");
+            return;
+        }
+        typedef void *(*SweetMTLCreateRegisteredDeviceFn)(void **error);
+        SweetMTLCreateRegisteredDeviceFn reg_fn =
+            (SweetMTLCreateRegisteredDeviceFn)dlsym(mr, "SweetMTLCreateRegisteredDevice");
+        if (!reg_fn) {
+            sweet_drm_log("SWEET GALLIUM M8R2 AegirPoster dlopen_metal_resources=1 dlsym=0");
+            return;
+        }
+        void *err_obj = NULL;
+        void *dev = reg_fn(&err_obj);
+        sweet_drm_log("SWEET GALLIUM M8R2 AegirPoster dlopen_metal_resources=1 dlsym=1 reg_dev=%d",
+                      dev != NULL ? 1 : 0);
+    }
 }

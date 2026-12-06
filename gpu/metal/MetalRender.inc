@@ -573,7 +573,20 @@ static id<MTLRenderCommandEncoder> create_render_encoder(SweetMTLCommandBuffer *
 {return [[[SweetMTLRenderEncoder alloc] initWithCommands:commands descriptor:descriptor] autorelease];}
 static NSError *execute_metal_render(NSDictionary *operation,id<MTLDevice> device,uint32_t *sequence)
 {
-    if(operation[@"multisampleResolve"]){NSError *failure=execute_multisample_resolve(operation,device,sequence);return failure?:publish_metal_render_surfaces(operation,device,*sequence);}
+    if(operation[@"multisampleResolve"]){
+        if(sweetgl_metal_select_backend_policy(nullptr)==SWEET_MG_BACKEND_GALLIUM && sweetgl_metal_gallium_ensure_ready()==SWEET_MG_OK){
+            NSData *rdata=operation[@"resolveRequest"];SweetMultisampleResolve req={};
+            if([rdata isKindOfClass:[NSData class]] && rdata.length==sizeof(req)){
+                memcpy(&req,rdata.bytes,sizeof(req));
+                if(!req.aspect && sweet_metal_rt_sample_count_supported(req.samples) && req.samples>1u &&
+                   sweet_metal_rt_color_target_format_supported(req.source.format) && req.source.format==req.target.format){
+                    if(sweetgl_metal_gallium_resolve_msaa(&req.source,req.samples,&req.target,sequence)==SWEET_MG_OK)
+                        return publish_metal_render_surfaces(operation,device,*sequence);
+                }
+            }
+        }
+        NSError *failure=execute_multisample_resolve(operation,device,sequence);return failure?:publish_metal_render_surfaces(operation,device,*sequence);
+    }
     if(!memoryless_operation_valid(operation,device))return metal_queue_error(@"Transient attachment snapshot or owner differs");
     auto target=(SweetMTLTexture *)operation[@"target"];NSData *passData=operation[@"pass"],*drawData=operation[@"draw"];
     if(![target isKindOfClass:[SweetMTLTexture class]] || target.device!=device || passData.length!=sizeof(SweetRenderPass))return metal_queue_error(@"Render target/pass owner or ABI invalid");
@@ -645,12 +658,17 @@ static NSError *execute_metal_render(NSDictionary *operation,id<MTLDevice> devic
     const SweetRenderIndexedDraw *idxArg=(hasIndexed || hasBaseInstance)?&indexed:nullptr;
     int result=-1;
     if(pipeline->_galliumProgram){
-        SweetMetalFallbackReason dyn_r=(samples!=1)?SWEET_MG_FB_MSAA:(n>16u?SWEET_MG_FB_OTHER:
-            sweet_metal_rt_render_draw_ds_check_reason(&pass,depth?&depthPass:nullptr,stencil?&stencilPass:nullptr,&draw,idxArg,nullptr,0u,textures,t,samplers,s));
+        SweetMetalMsaaResolve msaaReq={};
+        msaaReq.sample_count=samples;
+        msaaReq.sample_mask=samples>1u?[operation[@"sampleMask"] unsignedIntValue]:0u;
+        SweetMetalFallbackReason dyn_r=(!sweet_metal_rt_sample_count_supported(samples))?SWEET_MG_FB_MSAA:(n>16u?SWEET_MG_FB_OTHER:
+            sweet_metal_rt_render_draw_msaa_check_reason(&pass,depth?&depthPass:nullptr,stencil?&stencilPass:nullptr,samples>1u?&msaaReq:nullptr,&draw,idxArg,nullptr,0u,textures,t,samplers,s));
         if(dyn_r==SWEET_MG_FB_NONE){
             SweetShaderBufferBinding norm_bufs[16]={};
             sweet_metal_rt_normalize_gallium_buffers(buffers,n,norm_bufs);
-            result=sweetgl_metal_gallium_draw_render_ds(pipeline->_galliumProgram,&pass,depth?&depthPass:nullptr,stencil?&stencilPass:nullptr,&draw,idxArg,norm_bufs,n,nullptr,0u,textures,t,samplers,s,sequence);
+            result=samples>1u?
+                sweetgl_metal_gallium_draw_render_msaa(pipeline->_galliumProgram,&pass,depth?&depthPass:nullptr,stencil?&stencilPass:nullptr,&msaaReq,&draw,idxArg,norm_bufs,n,nullptr,0u,textures,t,samplers,s,sequence):
+                sweetgl_metal_gallium_draw_render_ds(pipeline->_galliumProgram,&pass,depth?&depthPass:nullptr,stencil?&stencilPass:nullptr,&draw,idxArg,norm_bufs,n,nullptr,0u,textures,t,samplers,s,sequence);
             if(result==0){SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.render_gallium_hits);
                 sweet_metal_sys_record_hit(&g_sweet_metal_sys_counters,false);sweet_metal_sys_maybe_log();}
             else{SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.render_fallbacks);

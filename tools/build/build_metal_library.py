@@ -1,9 +1,10 @@
 """Build the explicit native resource factory against its actual signed GLES input."""
-import argparse,hashlib,json,subprocess
+import argparse,hashlib,json,os,subprocess
 from pathlib import Path
 root=Path(__file__).resolve().parents[2]
 parser=argparse.ArgumentParser();parser.add_argument('--ram-package',required=True);parser.add_argument('--output',required=True)
 parser.add_argument('--air-package')
+parser.add_argument('--gallium-inc')
 args=parser.parse_args();out=Path(args.output).absolute();assert out.is_relative_to(root/'build') and not out.exists();out.mkdir(parents=True)
 package=Path(args.ram_package).resolve();manifest=json.loads((package/'manifest.json').read_bytes());gles=package/'sweetgl.dylib'
 sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
@@ -30,6 +31,9 @@ if args.air_package:
     sources.update(air_manifest['source_files'])
     extra=['-I',root/'gpu/metal/air/reference',air/'AIRFrontend.ios.o',
         Path(subprocess.check_output(['xcrun','--sdk','iphoneos','--show-sdk-path'],text=True).strip())/'usr/lib/libLLVM.tbd']
+gallium_inc=args.gallium_inc or os.environ.get('SWEETGL_METAL_GALLIUM_INC')
+if gallium_inc:
+    extra+=['-I',Path(gallium_inc).resolve()]
 def run(command,name):
     result=subprocess.run(list(map(str,command)),capture_output=True,text=True)
     (out/(name+'.log')).write_text(result.stdout+result.stderr);assert result.returncode==0,result.stdout+result.stderr
