@@ -223,6 +223,13 @@ typedef struct SweetMetalRuntimeOps {
                                                uint32_t *sequence);
     int (*gallium_blit_copy_texture_to_buffer)(const SweetMetalBlitBufferTexture *copy,
                                                uint32_t *sequence);
+    int (*gallium_blit_generate_mipmaps)(const SweetShaderTextureBinding *texture,
+                                         uint32_t *sequence);
+    int (*gallium_dispatch_compute_threads)(SweetMetalGalliumComputePipeline *pipeline,
+                                            const SweetShaderBufferBinding *bindings,
+                                            uint32_t count,
+                                            const uint32_t threads[3],
+                                            uint32_t *sequence);
 } SweetMetalRuntimeOps;
 
 static inline SweetMetalRuntimeOps sweet_metal_rt_default_ops(void)
@@ -231,6 +238,7 @@ static inline SweetMetalRuntimeOps sweet_metal_rt_default_ops(void)
     ops.routing = sweet_metal_default_routing_ops();
     ops.gallium_render_create_with_vdesc = sweetgl_metal_air_render_create_with_vdesc;
     ops.gallium_dispatch_compute = sweetgl_metal_gallium_dispatch_compute;
+    ops.gallium_dispatch_compute_threads = sweetgl_metal_gallium_dispatch_compute_threads;
     ops.gallium_draw_render = sweetgl_metal_gallium_draw_render;
     ops.gallium_draw_render_depth = sweetgl_metal_gallium_draw_render_depth;
     ops.gallium_draw_render_ex = sweetgl_metal_gallium_draw_render_ex;
@@ -241,6 +249,7 @@ static inline SweetMetalRuntimeOps sweet_metal_rt_default_ops(void)
     ops.gallium_blit_fill_buffer = sweetgl_metal_gallium_blit_fill_buffer;
     ops.gallium_blit_copy_buffer_to_texture = sweetgl_metal_gallium_blit_copy_buffer_to_texture;
     ops.gallium_blit_copy_texture_to_buffer = sweetgl_metal_gallium_blit_copy_texture_to_buffer;
+    ops.gallium_blit_generate_mipmaps = sweetgl_metal_gallium_blit_generate_mipmaps;
     return ops;
 }
 
@@ -831,8 +840,27 @@ static inline int sweet_metal_rt_compute_dispatch_threads(
     uint32_t groups[3] = { 0u, 0u, 0u };
     if (!sweet_metal_rt_threads_to_groups(threads, local, groups))
         return SWEET_MG_ERR_INVALID_ARG;
-    return sweet_metal_rt_compute_dispatch_groups(
-        ops, counters, gallium_pipe, gles_fn, gles_ud, bindings, count, groups, local, sequence);
+    if (gallium_pipe && ops && ops->gallium_dispatch_compute_threads) {
+        int rc = ops->gallium_dispatch_compute_threads(gallium_pipe, bindings, count, threads, sequence);
+        if (rc == SWEET_MG_OK) {
+            if (counters) SWEET_RT_ATOMIC_INC(counters->compute_gallium_hits);
+            return 0;
+        }
+        if (counters) SWEET_RT_ATOMIC_INC(counters->compute_fallbacks);
+    } else if (gallium_pipe && ops && ops->gallium_dispatch_compute &&
+               (threads[0] % local[0] == 0u) &&
+               (threads[1] % local[1] == 0u) &&
+               (threads[2] % local[2] == 0u)) {
+        int rc = ops->gallium_dispatch_compute(gallium_pipe, bindings, count, groups, sequence);
+        if (rc == SWEET_MG_OK) {
+            if (counters) SWEET_RT_ATOMIC_INC(counters->compute_gallium_hits);
+            return 0;
+        }
+        if (counters) SWEET_RT_ATOMIC_INC(counters->compute_fallbacks);
+    }
+    if (!gles_fn) return SWEET_MG_ERR_GALLIUM;
+    if (counters) SWEET_RT_ATOMIC_INC(counters->compute_gles_hits);
+    return gles_fn(gles_ud, bindings, count, groups, local, threads, sequence);
 }
 
 static inline SweetMetalRoutingDecision sweet_metal_rt_render_prepare(
@@ -1230,6 +1258,25 @@ static inline int sweet_metal_rt_blit_copy_texture_to_buffer(const SweetMetalRun
     if (!sweet_metal_rt_blit_buffer_texture_eligible(copy))
         return SWEET_MG_FALLBACK_GLES;
     return ops->gallium_blit_copy_texture_to_buffer(copy, sequence);
+}
+
+static inline bool sweet_metal_rt_blit_generate_mipmaps_eligible(const SweetShaderTextureBinding *texture)
+{
+    if (!texture || texture->handle == 0u) return false;
+    if (texture->width == 0u || texture->height == 0u) return false;
+    if (!sweet_metal_rt_blit_2d_format_supported(texture->format)) return false;
+    return true;
+}
+
+static inline int sweet_metal_rt_blit_generate_mipmaps(const SweetMetalRuntimeOps *ops,
+                                                       const SweetShaderTextureBinding *texture,
+                                                       uint32_t *sequence)
+{
+    if (!ops || !ops->gallium_blit_generate_mipmaps || !texture)
+        return SWEET_MG_FALLBACK_GLES;
+    if (!sweet_metal_rt_blit_generate_mipmaps_eligible(texture))
+        return SWEET_MG_FALLBACK_GLES;
+    return ops->gallium_blit_generate_mipmaps(texture, sequence);
 }
 
 static inline size_t sweet_metal_rt_format_stats_line(const char *mode,
