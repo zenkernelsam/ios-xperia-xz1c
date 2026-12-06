@@ -272,6 +272,26 @@ typedef struct SweetMetalRuntimeOps {
                                           const SweetShaderSamplerBinding *samplers,
                                           uint32_t sampler_count,
                                           uint32_t *sequence);
+    int (*gallium_draw_render_visibility)(SweetMetalGalliumRenderPipeline *pipeline,
+                                          const SweetRenderPass *pass,
+                                          const SweetRenderDepthPass *depth,
+                                          const SweetRenderStencilPass *stencil,
+                                          const SweetMetalMsaaResolve *msaa,
+                                          const SweetMetalDepthBiasClip *depth_bias_clip,
+                                          const SweetMetalVisibilityResult *visibility,
+                                          const SweetRenderDraw *draw,
+                                          const SweetRenderIndexedDraw *indexed,
+                                          const SweetShaderBufferBinding *buffers,
+                                          uint32_t buffer_count,
+                                          const SweetMetalInlineBytes *inline_bytes,
+                                          uint32_t inline_bytes_count,
+                                          const SweetShaderTextureBinding *textures,
+                                          uint32_t texture_count,
+                                          const SweetShaderSamplerBinding *samplers,
+                                          uint32_t sampler_count,
+                                          uint32_t *sequence);
+    int (*gallium_get_pipeline_cache_stats)(SweetMetalGalliumPipelineCacheStats *out_stats);
+    int (*gallium_set_pipeline_cache_capacity)(uint32_t capacity);
     int (*gallium_memory_barrier)(uint32_t scope_mask,
                                   uint32_t *sequence);
     int (*gallium_texture_barrier)(uint32_t flags,
@@ -300,6 +320,9 @@ static inline SweetMetalRuntimeOps sweet_metal_rt_default_ops(void)
     ops.gallium_draw_render_msaa = sweetgl_metal_gallium_draw_render_msaa;
     ops.gallium_draw_render_indirect = sweetgl_metal_gallium_draw_render_indirect;
     ops.gallium_draw_render_depth_bias = sweetgl_metal_gallium_draw_render_depth_bias;
+    ops.gallium_draw_render_visibility = sweetgl_metal_gallium_draw_render_visibility;
+    ops.gallium_get_pipeline_cache_stats = sweetgl_metal_gallium_get_pipeline_cache_stats;
+    ops.gallium_set_pipeline_cache_capacity = sweetgl_metal_gallium_set_pipeline_cache_capacity;
     ops.gallium_resolve_msaa = sweetgl_metal_gallium_resolve_msaa;
     ops.gallium_blit_copy_texture = sweetgl_metal_gallium_blit_copy_texture;
     ops.gallium_blit_fill_buffer = sweetgl_metal_gallium_blit_fill_buffer;
@@ -1524,6 +1547,50 @@ static inline int sweet_metal_rt_render_draw_depth_bias(
         return rc;
     }
     return SWEET_MG_FALLBACK_GLES;
+}
+
+/* M11-r2: Native Occlusion Queries (setVisibilityResultMode:offset:). */
+static inline int sweet_metal_rt_render_draw_visibility(
+    const SweetMetalRuntimeOps *ops, SweetMetalRuntimeCounters *counters,
+    SweetMetalGalliumRenderPipeline *gallium_pipe,
+    const SweetRenderPass *pass, const SweetRenderDepthPass *depth,
+    const SweetRenderStencilPass *stencil, const SweetMetalMsaaResolve *msaa,
+    const SweetMetalDepthBiasClip *depth_bias_clip,
+    const SweetMetalVisibilityResult *visibility,
+    const SweetRenderDraw *draw, const SweetRenderIndexedDraw *indexed,
+    const SweetShaderBufferBinding *buffers, uint32_t buffer_count,
+    const SweetMetalInlineBytes *inline_bytes, uint32_t inline_bytes_count,
+    const SweetShaderTextureBinding *textures, uint32_t texture_count,
+    const SweetShaderSamplerBinding *samplers, uint32_t sampler_count,
+    uint32_t *sequence)
+{
+    if (!draw) return SWEET_MG_ERR_INVALID_ARG;
+    if (gallium_pipe && ops && ops->gallium_draw_render_visibility && buffer_count <= 16u) {
+        SweetShaderBufferBinding norm[16];
+        if (buffer_count > 0u && buffers) {
+            sweet_metal_rt_normalize_gallium_buffers(buffers, buffer_count, norm);
+        }
+        int rc = ops->gallium_draw_render_visibility(
+            gallium_pipe, pass, depth, stencil, msaa, depth_bias_clip, visibility, draw, indexed,
+            (buffer_count > 0u && buffers) ? norm : NULL, buffer_count,
+            inline_bytes, inline_bytes_count,
+            textures, texture_count, samplers, sampler_count, sequence);
+        if (rc == SWEET_MG_OK) {
+            if (counters) SWEET_RT_ATOMIC_INC(counters->render_gallium_hits);
+            return 0;
+        }
+        if (rc == SWEET_MG_ERR_INVALID_ARG) return rc;
+        if (counters) SWEET_RT_ATOMIC_INC(counters->render_fallbacks);
+        return rc;
+    }
+    return SWEET_MG_FALLBACK_GLES;
+}
+
+static inline int sweet_metal_rt_get_pipeline_cache_stats(
+    const SweetMetalRuntimeOps *ops, SweetMetalGalliumPipelineCacheStats *out_stats)
+{
+    if (!ops || !ops->gallium_get_pipeline_cache_stats) return SWEET_MG_ERR_NOT_INITIALIZED;
+    return ops->gallium_get_pipeline_cache_stats(out_stats);
 }
 
 /* M11-r1: Native GPU memory barriers & MTLFence pass synchronization (zero CPU stall). */
