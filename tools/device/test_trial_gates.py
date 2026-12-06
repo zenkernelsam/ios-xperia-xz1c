@@ -1248,7 +1248,7 @@ class ActualFaultReplay(unittest.TestCase):
         self.assertEqual(validate_wled_gpu_ram(loaded_pkg, loaded_binding), 'gles')
 
     def test_gallium_m12_r2_coexistent_metal_resources_ram_admitted_and_validated(self):
-        ram_dir = Path(__file__).resolve().parents[2] / 'build/gallium-m12-r2-20261206/ram'
+        ram_dir = Path(__file__).resolve().parents[2] / 'build/gallium-m12-r2b-20261206/ram'
         if not (ram_dir / 'manifest.json').is_file():
             self.skipTest('gallium-m12-r2 RAM unavailable')
         raw_manifest = (ram_dir / 'manifest.json').read_bytes()
