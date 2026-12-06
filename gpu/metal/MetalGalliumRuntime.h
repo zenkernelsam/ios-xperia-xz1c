@@ -837,6 +837,23 @@ static inline bool sweet_metal_rt_texture_format_supported(uint32_t mtl_format)
     }
 }
 
+/* M14-r2: Legal compatible texture sampler-view format reinterpretation pairs:
+ *   - Identical supported format
+ *   - RGBA8Unorm (70) <-> RGBA8Unorm_sRGB (71)
+ *   - BGRA8Unorm (80) <-> BGRA8Unorm_sRGB (81)
+ * Cross-size, compressed, or cross-layout reinterpretation is rejected per Contract-7. */
+static inline bool sweet_metal_rt_texture_view_format_compatible(uint32_t base_format, uint32_t view_format)
+{
+    if (base_format == view_format) {
+        return sweet_metal_rt_texture_format_supported(base_format);
+    }
+    if ((base_format == 70u && view_format == 71u) || (base_format == 71u && view_format == 70u) ||
+        (base_format == 80u && view_format == 81u) || (base_format == 81u && view_format == 80u)) {
+        return true;
+    }
+    return false;
+}
+
 /* Checks whether an M8-r1 extended draw (depth + stencil + indexed + inline bytes + fragment textures/samplers)
  * is eligible for the zero-GLES Gallium direct path and returns the categorized fallback reason. */
 static inline SweetMetalFallbackReason sweet_metal_rt_render_draw_ds_check_reason(
@@ -857,8 +874,9 @@ static inline SweetMetalFallbackReason sweet_metal_rt_render_draw_ds_check_reaso
     if (draw->primitive > 4u) return SWEET_MG_FB_OTHER;
     if (draw->instances == 0u || draw->instances > 65535u) return SWEET_MG_FB_INST;
     if (indexed && indexed->index_buffer_handle != 0u) {
-        if (indexed->index_type > 1u || indexed->index_count == 0u) return SWEET_MG_FB_OTHER;
-        uint64_t idx_size = (indexed->index_type == 0u) ? 2u : 4u;
+        if ((indexed->index_type & ~SWEET_MG_INDEX_FLAG_NO_PRIMITIVE_RESTART) > 1u || indexed->index_count == 0u)
+            return SWEET_MG_FB_OTHER;
+        uint64_t idx_size = ((indexed->index_type & SWEET_MG_INDEX_TYPE_MASK) == 0u) ? 2u : 4u;
         if ((indexed->index_buffer_offset % idx_size) != 0u ||
             indexed->index_buffer_offset > UINT32_MAX) return SWEET_MG_FB_OTHER;
     }
@@ -867,24 +885,36 @@ static inline SweetMetalFallbackReason sweet_metal_rt_render_draw_ds_check_reaso
         if (!inline_bytes[i].data || inline_bytes[i].length == 0u ||
             inline_bytes[i].length > SWEET_MG_INLINE_BYTES_MAX) return SWEET_MG_FB_OTHER;
     }
+    uint32_t vs_tc = 0u, fs_tc = 0u;
     for (uint32_t i = 0u; i < texture_count; ++i) {
         if (!textures || !sweet_metal_rt_texture_format_supported(textures[i].format))
             return SWEET_MG_FB_FMT;
-        if (textures[i].width == 0u || textures[i].height == 0u || textures[i].stage == 1u)
+        if (!sweet_mg_tex_swizzle_valid(textures[i].usage))
+            return SWEET_MG_FB_FMT;
+        if (textures[i].width == 0u || textures[i].height == 0u || textures[i].stage > 2u ||
+            (textures[i].index & SWEET_MG_INDEX_MASK) >= 16u)
             return SWEET_MG_FB_OTHER;
+        if (textures[i].stage == 1u) vs_tc++;
+        else fs_tc++;
     }
+    if (vs_tc > 16u || fs_tc > 16u) return SWEET_MG_FB_OTHER;
+    uint32_t vs_sc = 0u, fs_sc = 0u;
     for (uint32_t i = 0u; i < sampler_count; ++i) {
         const uint32_t addr_s = samplers ? samplers[i].address_s : 0u;
         const uint32_t addr_t = samplers ? samplers[i].address_t : 0u;
         const bool addr_s_ok = (addr_s <= 3u || addr_s == 5u);
         const bool addr_t_ok = (addr_t <= 3u || addr_t == 5u);
-        if (!samplers || samplers[i].stage == 1u ||
+        if (!samplers || samplers[i].stage > 2u ||
+            (samplers[i].index & SWEET_MG_INDEX_MASK) >= 16u ||
             samplers[i].min_filter > 1u || samplers[i].mag_filter > 1u ||
             samplers[i].mip_filter > 2u ||
             !addr_s_ok || !addr_t_ok ||
             sweet_mg_sampler_border_color(samplers[i].normalized) > SWEET_MG_BORDER_COLOR_OPAQUE_WHITE ||
             sweet_mg_sampler_max_anisotropy(samplers[i].normalized) > SWEET_MG_SAMPLER_MAX_ANISOTROPY) return SWEET_MG_FB_OTHER;
+        if (samplers[i].stage == 1u) vs_sc++;
+        else fs_sc++;
     }
+    if (vs_sc > 16u || fs_sc > 16u) return SWEET_MG_FB_OTHER;
     return SWEET_MG_FB_NONE;
 }
 
@@ -1018,7 +1048,8 @@ static inline int sweet_metal_rt_compute_dispatch_groups_ex(
         return SWEET_MG_FALLBACK_GLES;
     for (uint32_t i = 0u; i < texture_count; ++i) {
         if (!textures || textures[i].handle == 0u ||
-            !sweet_metal_rt_storage_image_format_supported(textures[i].format)) {
+            (!sweet_metal_rt_storage_image_format_supported(textures[i].format) &&
+             !sweet_metal_rt_texture_format_supported(textures[i].format))) {
             if (counters) SWEET_RT_ATOMIC_INC(counters->compute_fallbacks);
             return SWEET_MG_FALLBACK_GLES;
         }
