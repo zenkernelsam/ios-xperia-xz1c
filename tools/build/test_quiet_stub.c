@@ -2,6 +2,9 @@
  * Host ASan/UBSan unit tests for quiet_stub.c (fail-closed, bounds, logging,
  * basename extraction, errno preservation, default allowlist).
  */
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE 1
+#endif
 #define _POSIX_C_SOURCE 200809L
 #define LILAC_QUIET_STUB_HOST_TEST 1
 #include "../../gpu/compat/quiet_stub.c"
