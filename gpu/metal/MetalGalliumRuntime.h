@@ -230,6 +230,9 @@ typedef struct SweetMetalRuntimeOps {
                                             uint32_t count,
                                             const uint32_t threads[3],
                                             uint32_t *sequence);
+    int (*gallium_set_threadgroup_memory_length)(SweetMetalGalliumComputePipeline *pipeline,
+                                                 uint32_t length,
+                                                 uint32_t index);
 } SweetMetalRuntimeOps;
 
 static inline SweetMetalRuntimeOps sweet_metal_rt_default_ops(void)
@@ -239,6 +242,7 @@ static inline SweetMetalRuntimeOps sweet_metal_rt_default_ops(void)
     ops.gallium_render_create_with_vdesc = sweetgl_metal_air_render_create_with_vdesc;
     ops.gallium_dispatch_compute = sweetgl_metal_gallium_dispatch_compute;
     ops.gallium_dispatch_compute_threads = sweetgl_metal_gallium_dispatch_compute_threads;
+    ops.gallium_set_threadgroup_memory_length = sweetgl_metal_gallium_set_threadgroup_memory_length;
     ops.gallium_draw_render = sweetgl_metal_gallium_draw_render;
     ops.gallium_draw_render_depth = sweetgl_metal_gallium_draw_render_depth;
     ops.gallium_draw_render_ex = sweetgl_metal_gallium_draw_render_ex;
@@ -1164,8 +1168,7 @@ static inline bool sweet_metal_rt_blit_copy_texture_eligible(const SweetMetalBli
 {
     if (!copy || copy->width == 0u || copy->height == 0u || copy->depth != 1u)
         return false;
-    if (copy->source_slice != 0u || copy->destination_slice != 0u ||
-        copy->source_z != 0u || copy->destination_z != 0u)
+    if (copy->source_z != 0u || copy->destination_z != 0u)
         return false;
     if (copy->source.format != copy->destination.format ||
         !sweet_metal_rt_blit_2d_format_supported(copy->source.format))
@@ -1219,7 +1222,7 @@ static inline bool sweet_metal_rt_blit_buffer_texture_eligible(const SweetMetalB
 {
     if (!copy || copy->buffer.handle == 0u || copy->texture.handle == 0u ||
         copy->width == 0u || copy->height == 0u || copy->depth != 1u ||
-        copy->texture_slice != 0u || copy->texture_z != 0u)
+        copy->texture_z != 0u)
         return false;
     uint32_t bpp = sweet_metal_rt_blit_buf_tex_bpp(copy->texture.format);
     if (bpp == 0u) return false;
@@ -1277,6 +1280,18 @@ static inline int sweet_metal_rt_blit_generate_mipmaps(const SweetMetalRuntimeOp
     if (!sweet_metal_rt_blit_generate_mipmaps_eligible(texture))
         return SWEET_MG_FALLBACK_GLES;
     return ops->gallium_blit_generate_mipmaps(texture, sequence);
+}
+
+/* M10-r1: Native Compute Threadgroup Shared Memory binding (setThreadgroupMemoryLength:atIndex:). */
+static inline int sweet_metal_rt_compute_set_threadgroup_memory_length(
+    const SweetMetalRuntimeOps *ops,
+    SweetMetalGalliumComputePipeline *pipeline,
+    uint32_t length,
+    uint32_t index)
+{
+    if (!ops || !ops->gallium_set_threadgroup_memory_length || !pipeline)
+        return SWEET_MG_FALLBACK_GLES;
+    return ops->gallium_set_threadgroup_memory_length(pipeline, length, index);
 }
 
 static inline size_t sweet_metal_rt_format_stats_line(const char *mode,

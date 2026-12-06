@@ -472,7 +472,7 @@
     "gpu/sweetgl/DepthStencilGLES.h": "8d3998970300d6fc110189b3f1b3a700eb644dae4f9197710f35d5ced3853290",
     "gpu/sweetgl/Depth32ClearGLES.h": "80473148126813eaecf68454bf3ea5873b25d3c84eeeede1ce3dbe4e0f2910bb",
     "gpu/sweetgl/MetalDepthAttachment.h": "45ab58140a76bb13ccb7156f40f4a3587752295250ac22bdaf8d4bbb3b8a9841",
-    "gpu/sweetgl/build.sh": "a05d99a31d30a83436af214ac3cf3c1f00f8bc9fee1b9aceaae81b73e53ee1b8",
+    "gpu/sweetgl/build.sh": "835548fa1cea647d4388514ff8423a8b37846a2b9e1876000939f02348273e41",
     "gpu/diagnostics/MetalDepth32Probe.h": "5f848a8a748ccafa28d509e858477578f0b37ac5e539121e974ab6927de252df",
     "gpu/sweetgl/MetalStencilAttachment.h": "3a8761f3bf18014a64127480e1eec65332d00aca65e74028b5fb52ea47ed7147",
     "gpu/sweetgl/Stencil8ClearGLES.h": "8897985f49397f3e023210eeb489d8e7e4fb0f4a0a98a6525218bf30fa7b7745",
