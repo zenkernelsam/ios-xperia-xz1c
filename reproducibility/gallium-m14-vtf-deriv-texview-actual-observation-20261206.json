@@ -1,0 +1,176 @@
+{
+  "report_id": "gallium-m14-vtf-deriv-texview-actual-observation-20261206",
+  "date": "2026-12-06",
+  "milestone": "Adreno FD540 real-silicon M14 (M14-r1 + M14-r2 combined) Compute read_texture_2d + get_width/get_height + write_texture_2d RMW (RGBA8 + BGRA8 HW swizzle on SB4_CS_TEX) + Vertex Texture Fetch (VTF on SB4_VS_TEX) + Complete MTLPrimitiveType (TriangleStrip/Line/LineStrip/Point+[[point_size]] + Contract-7 reject) + Fragment Derivatives (dfdx/dfdy/fwidth) + discard_fragment() + [[front_facing]] (CW/CCW polarity flip) + Indexed Primitive Restart (0xFFFF/0xFFFFFFFF) + baseVertex + Texture Swizzle Views (BGRA/RRRR/R01A) + sRGB Reinterpretation (RGBA8Unorm<->sRGB, BGRA8Unorm<->sRGB) + Contract-7 Negative, full-stack ZERO FALLBACK dual-round PASS/GOALS_STABLE",
+  "device": {
+    "model": "Sony Xperia XZ1 Compact (lilac / SO-02K)",
+    "soc": "MSM8998 / Adreno 540 / PMI8998",
+    "serial": "BH905ND69G",
+    "vid": "0x1209",
+    "pid": "0x0001",
+    "max_cycles": 1,
+    "expected_pon": "0x06"
+  },
+  "baseline_parent_commit": "6ea89983a079df12a9d1cf0c7d787013f03786ae",
+  "integration_commits": [
+    "a507b0d0",
+    "4f158e74",
+    "dce55c67"
+  ],
+  "prep_inputs": {
+    "m14_r1_patch_path": "build/gallium-m14-r1-prep-20261206/m14-r1-imgload-vtf-primtopo.patch",
+    "m14_r1_patch_bytes": 64570,
+    "m14_r1_patch_sha256": "91b773b9fcd15bc176ca8d256ff4ca9bb6eb0bd88f5c88aabf2cb1c6933c8a86",
+    "m14_r2_patch_path": "build/gallium-m14-r2-prep-20261206/m14-r2-deriv-discard-texview.patch",
+    "m14_r2_patch_bytes": 27496,
+    "m14_r2_patch_sha256": "82640f182ddc54c0825e2757d678a81b5dfa12336ca986a2211a440792704fbd",
+    "gallium_core_arm64_path": "build/gallium-m14-r2-prep-20261206/out-arm64/libmetal_gallium_m4_core.a",
+    "gallium_core_arm64_bytes": 1559352,
+    "gallium_core_arm64_sha256": "4cdb6556c16daae685dd6b9d7266007496b0da08da63535fcf11d95512fc037d"
+  },
+  "kernel_and_coexistent_ram": {
+    "version": 739,
+    "kernel_rebuilt": false,
+    "mac_resigned": true,
+    "kernel_path": "build/wave2-stage2-v739-r2-20261205/kernel.wave2-stage2.macho",
+    "kernel_bytes": 20727480,
+    "kernel_sha256": "91d10a6e11eee6c2cc49525bdb77142fa62c58afaddc426f5ec16ab8e409a30b",
+    "sweet_gpu_cpp_sha256": "aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157",
+    "eagl_c_untouched": true,
+    "sweetgl_c_untouched": true,
+    "ram_package_dir": "build/gallium-m14-20261206/ram",
+    "glram_zblob_bytes": 4775146,
+    "glram_zblob_mib": 4.554,
+    "glram_zblob_limit_bytes": 8388608,
+    "glram_zblob_sha256": "ae7c45ef5ca79152dd90b52fb1b3ca62db5bbfa59a355d41f29ea8c3f93e5c90",
+    "ram_manifest_bytes": 82271,
+    "ram_manifest_sha256": "bb2a95b72c91393732274733bed39aeecafad500e67db3b11a75542179e88410",
+    "sweetgl_dylib_bytes": 16082064,
+    "sweetgl_dylib_sha256": "f6e818404803eef284ef3653e64bd8aa31468a0182a67881e6bd41d6d4d274e4",
+    "sweetgl_dylib_fnv64": "f981841eace84402",
+    "metal_resources_dylib_bytes": 852560,
+    "metal_resources_dylib_sha256": "27e2dd72f2f56169f8cd52a0fce0d4a47524a505bf79c97100dc0f857246d7ef",
+    "wallpaper_shim_dylib_bytes": 87216,
+    "wallpaper_shim_dylib_sha256": "f2052303ee01458647c5ad6b3238930d70d992a676930ffeec4c15ca8d2fb7d7",
+    "wallpaper_shim_alias_w_preserved": true,
+    "georead_dylib_bytes": 106544,
+    "georead_dylib_sha256": "ee7a3207f26af5e9106cbd98c74392153b11a2d345386964db131110a2a6153c",
+    "libglapi_dylib_bytes": 344544,
+    "libglapi_dylib_sha256": "a8f1e5a6693c82fbf34c438868723bcd61cc30f1829e57f17519277dba252bb3"
+  },
+  "offline_gates": {
+    "validate_current_py": "PASS (canonical_sources_match_current_lock=true)",
+    "device_unittests_py312": "PASS (313 tests, 0 failures, 0 errors, skipped=2)",
+    "run_trial_offline_audit_r1": "PASS (101 actual Mac sources/kernel verified)",
+    "run_trial_offline_audit_r2": "PASS (101 actual Mac sources/kernel verified)"
+  },
+  "low_getvar_abl_session_discipline": {
+    "double_sandwich_observe_fastboot_calls": 0,
+    "consecutive_rounds_in_single_abl_session": "32, 33, 34 (0 test4 hangs across 34 consecutive boots)",
+    "r1_initial_total_getvar_events": 9,
+    "r1_initial_return_5s_getvar_polls": 7,
+    "r2_total_getvar_events": 9,
+    "r2_return_5s_getvar_polls": 7,
+    "r1b_total_getvar_events": 9,
+    "r1b_return_5s_getvar_polls": 7,
+    "xperable_test4_failures": 0
+  },
+  "round_1_ramcpu_zero_leak": {
+    "bundle_dir": "build/gallium-m14-20261206/ramcpu-r1b",
+    "run_dir": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\gallium-m14-live-r1b-20261206",
+    "token": "79c1ac3867d0bcb7",
+    "image_sha256": "a1fea08840bad95403fba5c39710b302daaa089a04bff80fe10a898ea867a5bd",
+    "cmdline_bytes": 602,
+    "controller_result": "PASS",
+    "controller_reason": "GOALS_STABLE",
+    "raw_bytes": 347187,
+    "raw_sha256": "b09fc5adbee2c5a7a7ceddb0cad10ac840afd69fa23d46f21387625917225f48",
+    "dropped": 0,
+    "dropped_line": "L5568: VERMEER DEBUG: K70DBG004 events=4455 tx=343559 rx=36 log=343559 dropped=0",
+    "gallium_m5_m14_lines": 0,
+    "glram_lines": [
+      "L228: SWEET GLRAM: inflate begin packed=4775146 raw=33554432 virtual=1",
+      "L270: SWEET GLRAM: inflate result=0 packed=4775146 raw=33554432",
+      "L272: SWEET GLRAM: mount begin dev=/dev/md1 bytes=33554432 ro=1",
+      "L274: SWEET GLRAM: mount result=0",
+      "L275: SWEET GLRAM: library read=0 bytes=16082064 fnv=f981841eace84402 ro=1"
+    ],
+    "return_complete": true,
+    "return_reason": "COMPLETE_CURRENT_BOOT_RETURN",
+    "return_marker_positions": [
+      3,
+      16,
+      70,
+      72
+    ],
+    "total_getvar_events": 9,
+    "return_5s_getvar_polls": 7
+  },
+  "round_1_initial_serial_interleave_note": {
+    "bundle_dir": "build/gallium-m14-20261206/ramcpu-r1",
+    "token": "7aeb84261e02bcb8",
+    "decision_json": "PASS / GOALS_STABLE",
+    "gallium_m5_m14_lines": 0,
+    "dropped": 0,
+    "return_5s_getvar_polls": 7,
+    "note": "SWEET LOOP LIVE interleaved mid-line after libignition on L286 (PRE_RESET_LIVE_MISSING); fresh ramcpu-r1b (token 79c1ac3867d0bcb7) executed for clean COMPLETE_CURRENT_BOOT_RETURN."
+  },
+  "round_2_gpu_gallium_r1": {
+    "bundle_dir": "build/gallium-m14-20261206/gpu-gallium-r1b",
+    "run_dir": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\gallium-m14-live-r2-20261206",
+    "token": "57504d8724c10d79",
+    "image_sha256": "a2a76067283a051009098eb85061f8a905c71fe12b7b4a58d575745588fa4b92",
+    "cmdline_bytes": 605,
+    "cmdline_limit_bytes": 607,
+    "observe_seconds": 270,
+    "metal_backend_mode": "gallium",
+    "controller_result": "PASS",
+    "controller_reason": "GOALS_STABLE",
+    "raw_bytes": 8220288,
+    "raw_sha256": "a0699f836e611c4b4fbfbabe8c6509cecbf8a445eaafda65e0e0d4042cd72ed6",
+    "dropped": 0,
+    "dropped_line": "L51564: VERMEER DEBUG: K70DBG004 events=12836 tx=8215782 rx=42 log=8215782 dropped=0",
+    "all_fallbacks_zero": true,
+    "m14_failure_diag_lines": 0,
+    "metal_m6_rt_line": "L3150: |backboardd| SWEET METAL M6 RT mode=gallium cg=11 ce=0 cfb=0 rg=45 re=0 rfb=0 rdfb=0 c_ok=11/11 r_px=73/73 blit=21/21 fsn=1 fb=air:0,blend:0,depth:0,msaa:0,cull:0",
+    "metal_m7_sys_lines": [
+      "L3151: |backboardd| SWEET METAL M7 SYS mode=gallium p=backboardd sc_g=0 sc_fb=0 sr_g=0 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0"
+    ],
+    "gallium_compute_line": "L2944: |backboardd| SWEET GALLIUM M5 COMPUTE pol=1(gallium) ready=0 drv=FD540 comp=0 alloc=0 disp=0 match=64/64 guard=16/16 out=107,108,109,170 seq=380 cus=60774 dus=56579 probe=1 fb=1",
+    "gallium_gfx_line": "L2951: |backboardd| SWEET GALLIUM M5-R3 GFX gfx_rc=0 vs_us=62740 fs_us=66105 px_match=5/5 center_rgba=129,126,127,255 drv=FD540",
+    "gles_and_ca_matrix": {
+      "gles_suite_line": "L2940: |backboardd| SWEET GLES SUITE END result=0 tests=9 state=2 original_tests=1",
+      "ca_matrix_line": "L2939: |backboardd| SWEET CA MATRIX END result=0 phases=6 checked_bytes=1536 guard_bytes=192 context_disposed=1 production_GLI=1 matrix_slots=2",
+      "geogrid_default_line": "L986: |SpringBoard| SWEET GEOGRID MODE value=1",
+      "glayout_rev4_line": "L8093: |SpringBoard| SWEET GLAYOUT END rev=4 visited=933 recorded=155 grids=3 refused=0 truncated=0 write_failures=0 tree_nodes=933 owners=14"
+    },
+    "v739_hardware_zero_regression": {
+      "rgb": "L120: SWEET RGB S2 BOOT ok=1 chg=1 rest=1 orig=20/00 test=a0/10 fault=0 psn=0",
+      "haptics": "L121: SWEET HAP S2 BOOT ok=1 lra=1 cfg1=00 il=00 vm=14 ms=30 off=1 fault=0 psn=0",
+      "hall": "L122: SWEET HALL W2 gpio=124 pa=03d7c000 ok=1 cfg=00000001 io=00000001 fn=0 pull=1 drv=0 oe=0 in=1 lid=0",
+      "shutter": "L266: SWEET KEYS: cam initial snap=0x1 focus=0x1 mode=0/0 enable=0x80/0x80 ok=1/1",
+      "wled_set_properties": "L2723: SWEET BACKLIGHT: setProperties brightness=1024 mapped_duty=1024 level=1024 has_level=1 fade=0 rc=0x0 duty0=1024 duty1=1024 fault=0 poison=0",
+      "wled_150s_sample": "L51551: SWEET WLED SAMPLE token=57504d8724c10d79 id=1 state=6 fault=0 enabled=1 sinks=3 modulators=3 duty0=1024 duty1=1024 read_only=1 wire_crc=de5b208e",
+      "battery": "L114: SWEET BATTERY: SPMI arb=0x30000000 APIDs=512, observer reads only",
+      "battery_fg3": "L3011: SWEET BATTERY: PMI8998 FG3 / measured MSOC, 100% 4211mV -98mA current-valid=1 temperature=3885 temp-valid=1 external=1 charging=0 full=0 usb=0x10 st1=0x46 st2=0x80 rev=2 ibat_raw=0x00ca",
+      "touch": "L4532: SWEET RMI4: F12 raw 00 00 00 00 00 00 00 00 n=0"
+    },
+    "scanout_150s": {
+      "verified": true,
+      "line": "L51549: SWEET SCREEN END token=57504d8724c10d79 id=1 encoded=2711201 blocks=21182 raw_fnv=e85662d3e2402306 enc_crc=6e0a1049 complete=1 wire_crc=9211081a",
+      "raw_bgr_bytes": 2764800,
+      "raw_bgr_sha256": "35bc1606b079c579acb55074b87884eb88c6fa54b456544d4a79390575e94a46",
+      "png_bytes": 104571,
+      "png_sha256": "fa1c1fe175dd9228270b29894edc197558d67099c67d5580f92e0bab15c8c565"
+    },
+    "return_complete": true,
+    "return_reason": "COMPLETE_CURRENT_BOOT_RETURN",
+    "return_marker_positions": [
+      4,
+      13,
+      66,
+      68
+    ],
+    "return_5s_getvar_polls": 7
+  }
+}
