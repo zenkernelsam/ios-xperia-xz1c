@@ -569,11 +569,6 @@ static inline bool sweet_metal_rt_color_target_format_supported(uint32_t mtl_for
     case 103u: /* MTLPixelFormatRG32Uint */
     case 115u: /* MTLPixelFormatRGBA16Float */
     case 125u: /* MTLPixelFormatRGBA32Float */
-    case 178u: /* MTLPixelFormatEAC_RGBA8 */
-    case 180u: /* MTLPixelFormatETC2_RGB8 */
-    case 186u: /* MTLPixelFormatASTC_4x4_sRGB */
-    case 204u: /* MTLPixelFormatASTC_4x4_LDR */
-    case 214u: /* MTLPixelFormatASTC_8x8_LDR */
         return true;
     default:
         return false;
@@ -810,6 +805,11 @@ static inline bool sweet_metal_rt_texture_format_supported(uint32_t mtl_format)
     case 103u: /* MTLPixelFormatRG32Uint */
     case 115u: /* MTLPixelFormatRGBA16Float */
     case 125u: /* MTLPixelFormatRGBA32Float */
+    case 178u: /* MTLPixelFormatEAC_RGBA8 */
+    case 180u: /* MTLPixelFormatETC2_RGB8 */
+    case 186u: /* MTLPixelFormatASTC_4x4_sRGB */
+    case 204u: /* MTLPixelFormatASTC_4x4_LDR */
+    case 214u: /* MTLPixelFormatASTC_8x8_LDR */
         return true;
     default:
         return false;
