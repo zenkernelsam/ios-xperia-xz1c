@@ -1,0 +1,149 @@
+{
+  "report_id": "gallium-m7-r5-poster-observation-20261206",
+  "date": "2026-12-06",
+  "device": {
+    "model": "Sony Xperia XZ1 Compact (lilac / SO-02K)",
+    "soc": "MSM8998 / Adreno 540 / PMI8998",
+    "serial": "BH905ND69G",
+    "vid": "0x1209",
+    "pid": "0x0001",
+    "max_cycles": 1,
+    "expected_pon": "0x06"
+  },
+  "baseline_parent_commit": "bfe093cbc2c109cc807e3fa524dc9b592da2715a",
+  "kernel_and_coexistent_ram": {
+    "version": 739,
+    "kernel_rebuilt": false,
+    "mac_resigned": false,
+    "kernel_path": "build/wave2-stage2-v739-r2-20261205/kernel.wave2-stage2.macho",
+    "kernel_bytes": 20727480,
+    "kernel_sha256": "91d10a6e11eee6c2cc49525bdb77142fa62c58afaddc426f5ec16ab8e409a30b",
+    "sweet_gpu_cpp_sha256": "aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157",
+    "eagl_c_untouched": true,
+    "sweetgl_c_untouched": true,
+    "ram_package_dir": "build/gallium-m7-r4-20261206/ram",
+    "sweetgl_dylib_bytes": 15824816,
+    "sweetgl_dylib_sha256": "807ab683e849a27dc9604134b6dc2f83ad0c3e66f22c9896c1eff803d03b66d5",
+    "sweetgl_dylib_fnv64": "de8adf95941ed01b",
+    "glram_zblob_bytes": 4342727,
+    "glram_zblob_sha256": "f6098ea99c30b4407c2d1eb109c8e8193207933b4ca2639509b9aee2cfdbf127",
+    "glram_raw_sha256": "13ef8b6b66fadc20373470a2d30822e7e6abf2dc86855ce17410a0444902ea53",
+    "ram_manifest_sha256": "7354ddd714f5b25c71e483cc549a412a19ef42c7cbdbf3c41f417391c90ebbd4",
+    "wallpaper_shim_alias_w_preserved": true
+  },
+  "m7_r4_log_audit_findings": {
+    "audited_run_dir": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\live-m7r4-gpu-sb-r3-20261206-113431",
+    "audited_token": "76978b8561f4c6d3",
+    "poster_processes_launched_in_150s_window": [
+      "PosterBoard (L2921, 19x 720x1280 BGRA IOSurface creates)",
+      "CollectionsPoster (2x exec; proven 0 Metal calls / CAPackage-only in wallpaper-screenclass-r1)",
+      "AegirPoster (L5248, real iOS 16 Metal astronomy poster consumer)"
+    ],
+    "selected_default_target": "AegirPoster",
+    "supported_opt_in_targets": ["AegirPoster", "PosterBoard", "CollectionsPoster"],
+    "cmdline_compaction_strategy": "Mutually exclusive with --gallium-springboard; omits wallpaper_shim segment, uses compact_fitted rev=2 (georead.dylib rev4 helper-default GEO_GRID=1, -11B), and omits sweetrmi4delay=60 (audited kernel rmi_thread default delay_s=45, -18B), keeping cmdline_bytes <= 607B while preserving backboardd SWEET_METAL_BACKEND=gallium."
+  },
+  "offline_gates": {
+    "validate_current_py": "PASS (317 python scripts, canonical_sources_match_current_lock=true)",
+    "device_unittests_py312": "PASS (Ran 301 tests in 37.115s, OK, skipped=2)",
+    "run_trial_offline_audit": "PASS (OFFLINE: stage gates, artifact and 101 actual Mac sources/kernel verified)"
+  },
+  "low_getvar_abl_session_discipline": {
+    "preflight_processes": "[]",
+    "double_sandwich_observe_fastboot_calls": 0,
+    "consecutive_round_in_single_abl_session": 3,
+    "xperable_line": "[+] LinuxLoader @ 0x98dbc000 patched successfully (usb buff @ 0x97e77000, distance = 0x00f45000)",
+    "return_5s_getvar_polls": 7,
+    "total_getvar_events": 9,
+    "xperable_test4_failures": 0
+  },
+  "live_observation_m7_r5_aegir_poster": {
+    "bundle_dir": "build/gallium-m7-r5-20261206/gpu-gallium-poster-r1",
+    "run_dir": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\live-m7r5-gpu-poster-r1-20261206-120500",
+    "cpu_evidence_dir": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\live-m7r4-ramcpu-r2-20261206-112846",
+    "token": "d2eb9f9ad62f1006",
+    "image_sha256": "c7436f2bc6ceb7cc10f46ea0d07cd11a9014c422bdefbe326ed5141007ecfa09",
+    "cmdline_bytes": 607,
+    "cmdline_limit_bytes": 607,
+    "metal_backend_mode": "gallium",
+    "gallium_poster": "AegirPoster",
+    "controller_result": "PASS",
+    "controller_decision": "PASS",
+    "controller_reason": "GOALS_STABLE",
+    "plan_goals_total": 16,
+    "actual_stage_verified": true,
+    "raw_bytes": 1765217,
+    "raw_sha256": "66c9bcee8147ca61ac091594a0cf7da88107e34a6f9239de09530a2d1d0c08d9",
+    "dropped": 0,
+    "sweetenv_confirmed_by_kernel": [
+      "L4859: SWEET ENV: AegirPoster += DYLD_INSERT_LIBRARIES=/dev/sglram/m",
+      "L4860: SWEET ENV: AegirPoster += SWEET_METAL_BACKEND=gallium"
+    ],
+    "aegir_poster_observation": {
+      "exec_line": "L4861: exec AegirPoster",
+      "amfi_lines": [
+        "L4862: SWEET AMFI: AegirPoster dyld policy -> 0x7f",
+        "L4866: SWEET AMFI: AegirPoster dyld policy -> 0x7f"
+      ],
+      "dyld_unnest_pid": 307,
+      "aegir_poster_loaded_sglram_m": true,
+      "aegir_poster_crash_count": 0,
+      "springboard_crash_count": 0,
+      "aegir_poster_metal_m7_sys_lines": 0,
+      "root_cause_zero_aegir_m7_sys": "M7-r4 glram.zblob (zero-rebuild/zero-Mac-resign reuse) packages sweetgl.dylib (/dev/sglram/m), libglapi.0.dylib, georead.dylib (/dev/sglram/g), and wallpaper_shim.dylib (/dev/sglram/w), without MetalResources.dylib (SweetMTLDevice + MetalCompute.inc sweet_metal_sys_maybe_log() + MTLAddDevice registration). Consequently AegirPoster cleanly loaded /dev/sglram/m + SWEET_METAL_BACKEND=gallium with 0 crashes (confirming M7-r4 SWEETGL_TEST=1 smoke gate across poster processes), while MTLCreateSystemDefaultDevice() returned nil. Next step (M7-r6/M8-r1): co-package MetalResources.dylib with MTLAddDevice registration into glram.zblob so --gallium-backend --gallium-poster AegirPoster captures live non-zero p=AegirPoster M7 SYS traffic."
+    },
+    "metal_m6_rt_line": "L2733: |backboardd| SWEET METAL M6 RT mode=gallium cg=2 ce=1 cfb=1 rg=10 re=2 rfb=2 rdfb=0 c_ok=2/2 r_px=24/24 blit=2/2 fsn=1 fb=air:2,blend:0,depth:0,msaa:1,cull:0",
+    "metal_m7_sys_lines": [
+      "L2734: |backboardd| SWEET METAL M7 SYS mode=gallium p=backboardd sc_g=0 sc_fb=0 sr_g=0 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0"
+    ],
+    "gallium_compute_line": "L2594: |backboardd| SWEET GALLIUM M5 COMPUTE pol=1(gallium) ready=0 drv=FD540 comp=0 alloc=0 disp=0 match=64/64 guard=16/16 out=107,108,109,170 seq=376 cus=21274 dus=4645 probe=1 fb=1",
+    "gallium_gfx_line": "L2616: |backboardd| SWEET GALLIUM M5-R3 GFX gfx_rc=0 vs_us=8311 fs_us=4483 px_match=5/5 center_rgba=129,126,127,255 drv=FD540",
+    "gles_and_ca_matrix": {
+      "gles_suite_line": "L2583: |backboardd| SWEET GLES SUITE END result=0 tests=9 state=2 original_tests=1",
+      "ca_matrix_line": "L2582: |backboardd| SWEET CA MATRIX END result=0 phases=6 checked_bytes=1536 guard_bytes=192 context_disposed=1 production_GLI=1 matrix_slots=2",
+      "geogrid_default_line": "L947: |SpringBoard| SWEET GEOGRID MODE value=1",
+      "glayout_rev4_line": "L7405: |SpringBoard| SWEET GLAYOUT END rev=4 visited=933 recorded=155 grids=3 refused=0 truncated=0 write_failures=0 tree_nodes=933 owners=14"
+    },
+    "v739_hardware_zero_regression": {
+      "rgb": "L120: SWEET RGB S2 BOOT ok=1 chg=1 rest=1 orig=20/00 test=a0/10 fault=0 psn=0",
+      "haptics": "L121: SWEET HAP S2 BOOT ok=1 lra=1 cfg1=00 il=00 vm=14 ms=30 off=1 fault=0 psn=0",
+      "hall": "L122: SWEET HALL W2 gpio=124 pa=03d7c000 ok=1 cfg=00000001 io=00000001 fn=0 pull=1 drv=0 oe=0 in=1 lid=0",
+      "shutter": "L258: SWEET KEYS: cam initial snap=0x1 focus=0x1 mode=0/0 enable=0x80/0x80 ok=1/1",
+      "wled_set_properties": "L2770: SWEET BACKLIGHT: setProperties brightness=1024 mapped_duty=1024 level=1024 has_level=1 fade=0 rc=0x0 duty0=1024 duty1=1024 fault=0 poison=0",
+      "wled_150s_sample": "L14431: SWEET WLED SAMPLE token=d2eb9f9ad62f1006 id=1 state=6 fault=0 enabled=1 sinks=3 modulators=3 duty0=1024 duty1=1024 read_only=1 wire_crc=9d83c995",
+      "battery": "L3025: SWEET BATTERY: PMI8998 FG3 / measured MSOC, 100% 4267mV -103mA current-valid=1 temperature=4060 temp-valid=1 external=1 charging=0 full=0 usb=0x10 st1=0x46 st2=0x80 rev=2 ibat_raw=0x00d3",
+      "touch": "L3601: SWEET RMI4: F12 raw 00 00 00 00 00 00 00 00 n=0"
+    },
+    "scanout_150s": {
+      "verified": true,
+      "elapsed_seconds": 14.94,
+      "line": "L14429: SWEET SCREEN END token=d2eb9f9ad62f1006 id=1 encoded=442532 blocks=3458 raw_fnv=f562f073045d236b enc_crc=6ebdc2b6 complete=1 wire_crc=3411f4b5",
+      "raw_sha256": "678cd43c4f6e31b1ba7ff0ca94bdbd945671abc92044ae5ff03427964ac7d861",
+      "png_sha256": "522ab6ce86dd64f09b840e69c12db08de304903fe7bc48610818fb23aa5c4400",
+      "png_bytes": 34141,
+      "nonzero_pixels": 119989,
+      "total_pixels": 921600,
+      "nonzero_percent": 13.02,
+      "mean_luma": 5.68,
+      "sampled_unique_colors": 300,
+      "desktop_non_black_check": "INTACT_NON_BLACK_DESKTOP"
+    },
+    "console_status_line": "L14593: VERMEER DEBUG: K70DBG004 events=5467 tx=1761921 rx=42 log=1761921 dropped=0",
+    "return_4phase": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "marker_positions": [3, 5, 58, 60],
+      "final_reset_marker_seen": true,
+      "return_seconds_with_health": 116.437,
+      "return_5s_getvar_polls": 7,
+      "markers": [
+        "L14597: SWEET LOOP ACK FASTBOOT token=d2eb9f9ad62f1006 mode=graceful pon=0x06",
+        "L14599: SWEET LOOP DRAIN token=d2eb9f9ad62f1006 mode=graceful pon=0x06 backstop=120",
+        "L14652: SWEET LOOP RESET pon=0x06 after graceful shutdown",
+        "L14654: SWEET LOOP FINAL_DRAIN token=d2eb9f9ad62f1006 max_ms=250"
+      ]
+    },
+    "residual_worker_processes": 0,
+    "verdict": "PASS_M7_R5_AEGIR_POSTER_OPTIN_INJECTION_AND_METAL_RESOURCES_GAP_DIAGNOSIS"
+  }
+}

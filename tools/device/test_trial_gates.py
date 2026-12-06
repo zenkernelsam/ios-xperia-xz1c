@@ -13,7 +13,7 @@ from clock_evidence import verify as verify_clock
 from owner_metadata import verify as verify_owner
 from gpu_pixels import verify as verify_gpu
 from run_trial import DiagnosticPolicy, prerequisites
-from package_trial import gallium_backend_environment,gallium_springboard_environment,validate_wled_gpu_ram,validate_wled_gpu_record,wallpaper_shim_environment
+from package_trial import GALLIUM_POSTER_TARGETS,gallium_backend_environment,gallium_poster_environment,gallium_springboard_environment,validate_wled_gpu_ram,validate_wled_gpu_record,wallpaper_shim_environment
 from diagnostic_candidate import WLED_KERNEL_SHA, WLED_MARKER, WLED_VERSION, configuration, verify_record, verify_wled_kernel
 from ram_library import require_same_library,load as load_ram
 from readonly_pixels import verify as verify_readonly,expected_hash as readonly_hash
@@ -129,6 +129,42 @@ class Gates(unittest.TestCase):
         rec['screen_snapshot_binding']=screen_binding(rec)
         validate_wled_gpu_record(rec,package,binding)
         bad=dict(rec);bad.pop('metal_backend_mode')
+        with self.assertRaises(AssertionError):validate_wled_gpu_record(bad,package,binding)
+    def test_gallium_poster_opt_in_env_and_cmdline_budget(self):
+        base='sweetenv=backboardd:DYLD_INSERT_LIBRARIES=/dev/sglram/m,SWEETGL_TRACE=1,SWEETGL_TEST=1;SpringBoard:DYLD_INSERT_LIBRARIES=/dev/sglram/g,GEO_FIX=1'
+        bb_only=gallium_backend_environment(base)
+        for target in GALLIUM_POSTER_TARGETS:
+            p=gallium_poster_environment(bb_only,target)
+            expected=bb_only+f';{target}:DYLD_INSERT_LIBRARIES=/dev/sglram/m,SWEET_METAL_BACKEND=gallium'
+            self.assertEqual(p,expected)
+            self.assertEqual(gallium_poster_environment(p,target),expected)
+        merged=gallium_poster_environment(bb_only+';CollectionsPoster:DYLD_INSERT_LIBRARIES=/dev/sglram/w','CollectionsPoster')
+        self.assertEqual(merged,bb_only+';CollectionsPoster:DYLD_INSERT_LIBRARIES=/dev/sglram/w:/dev/sglram/m,SWEET_METAL_BACKEND=gallium')
+        with self.assertRaises(AssertionError):
+            gallium_poster_environment(bb_only,'UnknownPoster')
+        path=Path(__file__).resolve().parents[2]/'build/gallium-m7-r4-20261206/ram/manifest.json'
+        if not path.is_file():self.skipTest('gallium-m7-r4 RAM unavailable')
+        raw=path.read_bytes();package=json.loads(raw)
+        binding=dict(library_sha256=package['library_sha256'],blob_sha256=package['blob_sha256'],manifest_sha256=hashlib.sha256(raw).hexdigest())
+        self.assertEqual(validate_wled_gpu_ram(package,binding),'gles')
+        from scanout_snapshot import binding as screen_binding
+        from numeric_boot_args import PARSER_SHA
+        aegir_env=gallium_poster_environment(bb_only,'AegirPoster')
+        rec={'version':739,'kernel_sha256':'91d10a6e11eee6c2cc49525bdb77142fa62c58afaddc426f5ec16ab8e409a30b',
+             'diagnostic_binding':configuration(739)['binding'],
+             'source_revision':configuration(739)['binding']['manifest_sha256'],
+             'display_geometry_binding':{'profile':'xz1c-native-2x','parser_sha256':PARSER_SHA,'required_boot_arguments':{'sweetfb_native':1,'sf2x':0}},
+             'native_grid_control':{'mode':'fitted','revision':2},
+             'screen_capture_after_seconds':150,'wallpaper_shim_binding':package['wallpaper_shim_binding'],
+             'metal_backend_mode':'gallium','gallium_poster':'AegirPoster',
+             'cmdline':'serial=3 sfscreen=1 sweetfb_noconsole=1 sf2x=0 sweetfb_native=1 '+aegir_env}
+        rec['screen_snapshot_binding']=screen_binding(rec)
+        validate_wled_gpu_record(rec,package,binding)
+        bad=dict(rec);bad.pop('metal_backend_mode')
+        with self.assertRaises(AssertionError):validate_wled_gpu_record(bad,package,binding)
+        bad=dict(rec);bad['gallium_springboard']=True
+        with self.assertRaises(AssertionError):validate_wled_gpu_record(bad,package,binding)
+        bad=dict(rec);bad['gallium_poster']='BadPoster'
         with self.assertRaises(AssertionError):validate_wled_gpu_record(bad,package,binding)
     def test_wallpaper_shim_r1_permanent_gles_ram_and_env_coexistence(self):
         base='sweetenv=backboardd:DYLD_INSERT_LIBRARIES=/dev/sglram/m,SWEETGL_TRACE=1,SWEETGL_TEST=1;SpringBoard:DYLD_INSERT_LIBRARIES=/dev/sglram/g,GEO_FIX=1,GEO_GRID=1'
