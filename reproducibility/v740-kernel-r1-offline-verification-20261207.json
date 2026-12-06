@@ -1,0 +1,69 @@
+{
+  "date": "2026-12-07",
+  "record_type": "offline_kernel_build_verification",
+  "device_operations_performed": 0,
+  "version": 740,
+  "base_version": 739,
+  "built_at_utc": "2026-12-06T18:05:00Z",
+  "kernel": {
+    "path": "build/v740-kernel-r1-20261207/kernel.v740.macho",
+    "bytes": 20761872,
+    "sha256": "3acb80dfeaaefd31488b8ea9b5918f6e72b880809ea8d54bd1f64891174c3549",
+    "delta_bytes_vs_v739": 34392
+  },
+  "artifacts": {
+    "v740-build-manifest.json": {
+      "bytes": 355876,
+      "sha256": "ecfbccfcca19b37eca797fc4e27d758ec0ae0d018b26ff7bd8f23098f0aadf21"
+    },
+    "v740-macho-audit.json": {
+      "bytes": 2467,
+      "sha256": "5f27656b1c5881c7bb540cdf112bbee81d85681c2bdf8492e884f90aa01cfc05"
+    }
+  },
+  "frozen_boundary": {
+    "pause_lock_verified": {
+      "path": "/Users/ciscohe/xnu-autobuild.pause",
+      "exists": true,
+      "non_empty": true,
+      "post_build_exists": true,
+      "post_build_non_empty": true
+    },
+    "SweetGPU.cpp": {
+      "pre_sha256": "aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157",
+      "post_sha256": "aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157",
+      "bytes_changed": 0
+    },
+    "xnu/lilac-current.patch": {
+      "pre_sha256": "ef0cf0576d5fb40595ba3cf4a385d7814dc728acda887a9d001c37ee972e8c54",
+      "post_sha256": "ef0cf0576d5fb40595ba3cf4a385d7814dc728acda887a9d001c37ee972e8c54",
+      "bytes_changed": 0
+    },
+    "frozen_objects_reused_unchanged": 1108
+  },
+  "incremental_targets": [
+    "SweetPlatformExpert.arm64.cpo",
+    "LilacPeriphServices.arm64.cpo",
+    "AppleARMBacklight.arm64.cpo",
+    "SweetFramebuffer.arm64.cpo",
+    "SweetBattery.arm64.cpo",
+    "sweet_touch_rmi4.arm64.o"
+  ],
+  "undefined_symbols_count": 0,
+  "required_symbols_verified": [
+    "LilacHapticsService",
+    "LilacRgbLedService",
+    "LilacHallSensorService",
+    "sweet_touch_rmi4",
+    "AppleARMBacklight",
+    "SweetBattery",
+    "SweetPlatformExpert",
+    "SweetFramebuffer"
+  ],
+  "audit_verdict": "PASS",
+  "audit_checks_passed": "13/13",
+  "notes": [
+    "Fixed 4 XNU C++ signature mismatches in LilacPeriphServices.cpp (patch 0001) and macOS Python 3.9 Path.write_text newline compatibility during live Mac incremental build.",
+    "100% offline build and audit; zero fastboot/serial/live device actions."
+  ]
+}
