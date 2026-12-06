@@ -166,6 +166,14 @@ class Gates(unittest.TestCase):
         with self.assertRaises(AssertionError):validate_wled_gpu_record(bad,package,binding)
         bad=dict(rec);bad['gallium_poster']='BadPoster'
         with self.assertRaises(AssertionError):validate_wled_gpu_record(bad,package,binding)
+    def test_gallium_m8_r1_coexistent_ram_admitted(self):
+        path=Path(__file__).resolve().parents[2]/'build/gallium-m8-r1-20261206/ram/manifest.json'
+        if not path.is_file():self.skipTest('gallium-m8-r1 RAM unavailable')
+        raw=path.read_bytes();package=json.loads(raw)
+        binding=dict(library_sha256=package['library_sha256'],blob_sha256=package['blob_sha256'],manifest_sha256=hashlib.sha256(raw).hexdigest())
+        self.assertEqual(validate_wled_gpu_ram(package,binding),'gles')
+        self.assertTrue(package.get('wallpaper_shim_alias_w_verified'))
+        self.assertEqual(package['helper_sha256'],'ee7a3207f26af5e9106cbd98c74392153b11a2d345386964db131110a2a6153c')
     def test_wallpaper_shim_r1_permanent_gles_ram_and_env_coexistence(self):
         base='sweetenv=backboardd:DYLD_INSERT_LIBRARIES=/dev/sglram/m,SWEETGL_TRACE=1,SWEETGL_TEST=1;SpringBoard:DYLD_INSERT_LIBRARIES=/dev/sglram/g,GEO_FIX=1,GEO_GRID=1'
         self.assertEqual(wallpaper_shim_environment(base),base+';CollectionsPoster:DYLD_INSERT_LIBRARIES=/dev/sglram/w')
