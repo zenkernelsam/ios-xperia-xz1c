@@ -1945,11 +1945,12 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                  0.f,  1.f, 0.f, 1.f,  1.f, 1.f, 0.f, 1.f,
                  1.f,  1.f, 0.f, 1.f,  1.f, 1.f, 0.f, 1.f,
             };
-            static const uint16_t k_ind_ib[8] = { 0xFFFFu, 0xFFFFu, 0u, 1u, 2u, 2u, 1u, 3u };
+            /* Adreno 540 a5xx/ir3 uploads instid_base from info->start_instance (CPU), so use baseInstance=0 + IB indices 8..11 (iid*4+vid -> Blue/Yellow). */
+            static const uint16_t k_ind_ib[8] = { 0xFFFFu, 0xFFFFu, 8u, 9u, 10u, 10u, 9u, 11u };
             uint32_t ind_words[16];
             memset(ind_words, 0, sizeof(ind_words));
             ind_words[4] = 4u; ind_words[5] = 2u; ind_words[6] = 0u; ind_words[7] = 0u;
-            ind_words[8] = 6u; ind_words[9] = 2u; ind_words[10] = 0u; ind_words[11] = 0u; ind_words[12] = 2u;
+            ind_words[8] = 6u; ind_words[9] = 2u; ind_words[10] = 0u; ind_words[11] = 0u; ind_words[12] = 0u;
             pipe_buffer_write(io_ctx, ind_vb, 0u, (unsigned)sizeof(k_ind_verts), k_ind_verts);
             pipe_buffer_write(io_ctx, ind_ib, 0u, (unsigned)sizeof(k_ind_ib), k_ind_ib);
             pipe_buffer_write(io_ctx, ind_args, 0u, (unsigned)sizeof(ind_words), ind_words);
