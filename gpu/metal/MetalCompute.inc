@@ -133,7 +133,7 @@ static NSError *metal_compile_error(const std::string &error)
     for(auto &pair:_galliumPrograms)sweetgl_metal_air_compute_destroy(pair.second);
     [_programLock release];[_function release];[super dealloc];}
 - (id<MTLDevice>)device{return _function.device;}
-- (NSUInteger)maxTotalThreadsPerThreadgroup{return 1024;}
+- (NSUInteger)maxTotalThreadsPerThreadgroup{return SWEET_MTL_FD540_MAX_TOTAL_THREADS;}
 - (NSUInteger)threadExecutionWidth{return 64;}
 - (NSUInteger)staticThreadgroupMemoryLength{return 0;}
 - (SweetMetalProgram *)programForLocal:(MTLSize)local error:(NSError **)error
@@ -196,8 +196,10 @@ static NSError *metal_compile_error(const std::string &error)
 - (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)local
 {
     if(_ended || !_pipeline || !groups.width || !groups.height || !groups.depth || !local.width || !local.height || !local.depth ||
-        groups.width>65535 || groups.height>65535 || groups.depth>65535 || local.width>1024 || local.height>1024 || local.depth>1024 ||
-        local.width*local.height*local.depth>1024 || groups.width*groups.height*groups.depth>16777216/(local.width*local.height*local.depth))
+        groups.width>65535 || groups.height>65535 || groups.depth>65535 ||
+        local.width>SWEET_MTL_FD540_MAX_THREADS_X || local.height>SWEET_MTL_FD540_MAX_THREADS_Y || local.depth>SWEET_MTL_FD540_MAX_THREADS_Z ||
+        local.width*local.height*local.depth>SWEET_MTL_FD540_MAX_TOTAL_THREADS ||
+        groups.width*groups.height*groups.depth>16777216/(local.width*local.height*local.depth))
         [NSException raise:NSInvalidArgumentException format:@"Invalid Metal bounded dispatch dimensions"];
     @autoreleasepool{NSArray *g=@[@(groups.width),@(groups.height),@(groups.depth)],*l=@[@(local.width),@(local.height),@(local.depth)];
         if(![_commands appendOperation:@{@"computePipeline":_pipeline,@"bindings":[NSDictionary dictionaryWithDictionary:_bindings],@"groups":g,@"local":l}])
@@ -215,6 +217,8 @@ static NSError *metal_compile_error(const std::string &error)
         [NSException raise:NSInvalidArgumentException format:@"Invalid Metal dispatchThreads grid"];
     [self dispatchThreadgroups:MTLSizeMake(gr[0],gr[1],gr[2]) threadsPerThreadgroup:local];
 }
+- (void)doesNotRecognizeSelector:(SEL)selector
+{fprintf(stderr,"SWEET METAL missing class=compute_encoder selector=%s original_exception=1\n",sel_getName(selector));[super doesNotRecognizeSelector:selector];}
 @end
 
 static id<MTLComputeCommandEncoder> create_compute_encoder(SweetMTLCommandBuffer *commands)

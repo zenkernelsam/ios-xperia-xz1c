@@ -1,0 +1,498 @@
+#!/usr/bin/env python3
+"""Unit tests for v740_periph_verifier.py (Python 3.12 stdlib only, 100% offline)."""
+
+from __future__ import annotations
+
+import io
+import json
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parent.parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import v740_periph_verifier as verifier
+
+TOKEN = "a1b2c3d4e5f60718"
+REAL_HIST_LOG = (
+    REPO_ROOT
+    / "archive"
+    / "evidence"
+    / "metal-queue-20261113"
+    / "lilac-v729-r7-gpu-20261113"
+    / "cycle-01"
+    / "serial.raw.log"
+)
+
+
+def make_golden_v740_lines() -> list[str]:
+    return [
+        "Darwin Kernel Version 22.0.0: v740",
+        f"SWEET LOOP READY proto=1 token={TOKEN} mode=graceful pon=0x06",
+        "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1",
+        "SWEET BACKLIGHT: selftest dim target=1024 res=0 duty0=1024 duty1=1024 fault=0 enabled=1 sinks=7 modulators=3 poison=0",
+        "SWEET BACKLIGHT: selftest restore target=2048 res=0 duty0=2048 duty1=2048 fault=0 enabled=1 sinks=7 modulators=3 poison=0",
+        "SWEET BACKLIGHT: AppleARMBacklight registered service=0xffffff8001234560 range=0..2048 value=2048 ceiling=2048 min=16 epoch=1",
+        "SWEET FB: present cadence 30 Hz",
+        "SWEET RMI4: starting in 10 s",
+        "SWEET BATTERY: static fallback, 100% 4200mV 0mA current-valid=0 temperature=2500 temp-valid=0 external=1 charging=0 full=0 usb=0x00 st1=0x07 st2=0x00 rev=0 ibat_raw=0x0000",
+        f"SWEET LOOP LIVE proto=1 token={TOKEN} mode=graceful pon=0x06",
+        "VERMEER DEBUG: K70DBG004 events=142 tx=18000 rx=24 log=14000 dropped=0",
+        "SWEET RMI4: fast-boot sweep skipped (sweetrmi4dbg=0)",
+        "SWEET RMI4: PDT entries=4",
+        "SWEET RMI4: F12 page=0 max=720x1280 obj=10 bytes=8",
+        "SWEET RMI4: v740 poll_ms=8 idle_skip=1 hb_skip=12",
+        "SWEET BATTERY: PMI8998 FG3 / measured MSOC, 100% 4312mV -12mA current-valid=1 temperature=3210 temp-valid=1 external=1 charging=0 full=1 usb=0x10 st1=0x46 st2=0x00 rev=2 ibat_raw=0x0018",
+        "SWEET BATTERY SMB2: st3=0x01 st4=0x00 st7=0x08 cfg2=0x04",
+        "SWEET HAP SVC: ms=40 vm=0x14 rc=0 total=1 rl=0",
+        "SWEET RGB SVC: rgb=16,32,0 rc=0 upd=1",
+        "SWEET BACKLIGHT: setProperties brightness=0 mapped_duty=0 level=0 has_level=0 fade=16384 rc=0x0 duty0=0 duty1=0 fault=0 poison=0",
+        "SWEET BACKLIGHT: setProperties brightness=1024 mapped_duty=1024 level=0 has_level=0 fade=16384 rc=0x0 duty0=1024 duty1=1024 fault=0 poison=0",
+        f"SWEET WLED SAMPLE token={TOKEN} id=1 state=4 fault=0 enabled=1 sinks=7 modulators=3 duty0=1024 duty1=1024 read_only=1 wire_crc=deadbeef",
+        f"SWEET LOOP ACK FASTBOOT token={TOKEN} mode=graceful pon=0x06",
+    ]
+
+
+def make_golden_ux_turbo_lines() -> list[str]:
+    return [
+        "Darwin Kernel Version 22.0.0: v739",
+        "boot-args: sweetrmi4delay=10 sweetenv=SpringBoard:GEO_FIX=1,GEO_GRID=1,GEO_SAFEAREA=1",
+        f"SWEET LOOP READY proto=1 token={TOKEN} mode=graceful pon=0x06",
+        "SWEET FB: present cadence 30 Hz",
+        "SWEET RMI4: starting in 10 s",
+        f"SWEET LOOP LIVE proto=1 token={TOKEN} mode=graceful pon=0x06",
+        "VERMEER DEBUG: K70DBG004 events=120 tx=15000 rx=20 log=11000 dropped=0",
+        "SWEET QUIET STUB proc=fairplayd.H2 pid=112 action=pause",
+        "SWEET QUIET STUB proc=bluetoothd pid=118 action=pause",
+        "SWEET QUIET STUB proc=assetsd pid=144 action=pause",
+        "SWEET QUIET STUB proc=KonaSynthesizer pid=201 action=pause",
+        "exec ReportCrash",
+        "SWEET AKS: ReportCrash sel 17 arg0 0 in 1/0 out 0/4096 -> 0x0",
+        "SWEET GEOSAFEAREA MODE enabled=1 window_hook=1 corner_hook=1",
+        "SWEET GEO: window=0 safe_area=20,0,0,0 ABI=UIEdgeInsets64",
+        "SWEET GLAYOUT BEGIN rev=4 after_ctor=120 points=360,640 pixels=720,1280 scale=2 grid=1",
+        "SWEET GLAYOUT GRID n=12 rows=5 cols=4 spacing=16,17.5 list=360,520 valid=1",
+        "SWEET GLAYOUT END rev=4 visited=128 recorded=48 grids=1 refused=0 truncated=0 write_failures=0 tree_nodes=48 owners=16",
+        f"SWEET LOOP ACK FASTBOOT token={TOKEN} mode=graceful pon=0x06",
+    ]
+
+
+def make_golden_combined_lines() -> list[str]:
+    v740 = make_golden_v740_lines()[:-1]  # drop ACK
+    ux_extra = [
+        "SWEET QUIET STUB proc=fairplayd.H2 pid=112 action=pause",
+        "SWEET QUIET STUB proc=assetsd pid=144 action=pause",
+        "SWEET QUIET STUB proc=SiriTTSSynthesizerAU pid=209 action=pause",
+        "exec ReportCrash",
+        "SWEET GEOSAFEAREA MODE enabled=1 window_hook=1 corner_hook=1",
+        "SWEET GEO: window=0 safe_area=20,0,0,0 ABI=UIEdgeInsets64",
+        "SWEET GLAYOUT BEGIN rev=4 after_ctor=120 points=360,640 pixels=720,1280 scale=2 grid=1",
+        "SWEET GLAYOUT GRID n=12 rows=5 cols=4 spacing=16,17.5 list=360,520 valid=1",
+        "SWEET GLAYOUT END rev=4 visited=128 recorded=48 grids=1 refused=0 truncated=0 write_failures=0 tree_nodes=48 owners=16",
+        f"SWEET LOOP ACK FASTBOOT token={TOKEN} mode=graceful pon=0x06",
+    ]
+    return v740 + ux_extra
+
+
+def to_bytes(lines: list[str]) -> bytes:
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+class TestV740PeriphVerifier(unittest.TestCase):
+    # ---- 1..3: Golden positive paths ----
+    def test_01_golden_v740_periph_pass(self) -> None:
+        report = verifier.verify_log_bytes(
+            to_bytes(make_golden_v740_lines()),
+            modes=("v740-periph",),
+            require_backlight_off_wake=True,
+            require_backlight_fade=True,
+        )
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertEqual(report["summary"]["passed"], 5)
+        self.assertEqual(report["summary"]["failed"], 0)
+        self.assertEqual(report["window"]["mode"], "live_to_ack")
+        self.assertEqual(report["window"]["token"], TOKEN)
+        self.assertTrue(report["checks"]["backlight_v740"]["metrics"]["sinks7_accepted"])
+        self.assertTrue(report["checks"]["sweet_battery_v740"]["metrics"]["inhibit_charge_full1_verified"])
+        self.assertEqual(report["checks"]["touch_rmi4_v740"]["metrics"]["poll_ms"], 8)
+        self.assertAlmostEqual(report["checks"]["touch_rmi4_v740"]["metrics"]["estimated_active_hz"], 102.0)
+        self.assertTrue(report["checks"]["serial_integrity"]["metrics"]["dropped_zero"])
+        # Verify 1-based line numbers are recorded
+        ev = report["checks"]["periph_iokit_services"]["evidence"]
+        self.assertEqual(ev[0]["line"], 3)
+        self.assertIn("SWEET PERIPH V740:", ev[0]["text"])
+
+    def test_02_golden_ux_turbo_pass(self) -> None:
+        report = verifier.verify_log_bytes(
+            to_bytes(make_golden_ux_turbo_lines()),
+            modes=("ux-turbo",),
+        )
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertEqual(report["summary"]["passed"], 5)
+        self.assertEqual(report["summary"]["failed"], 0)
+        self.assertTrue(report["checks"]["fb_refresh_30hz"]["metrics"]["target_30hz_confirmed"])
+        self.assertEqual(report["checks"]["touch_fast_delay"]["metrics"]["observed_delay_s"], [10])
+        q = report["checks"]["quiet_stub_and_reportcrash"]["metrics"]
+        self.assertEqual(q["quiet_stub_total_hits"], 4)
+        self.assertEqual(q["reportcrash_exec_count"], 1)
+        self.assertEqual(q["reportcrash_aks_count"], 1)
+        self.assertGreater(q["reportcrash_aks_reduction_pct"], 95.0)
+        g = report["checks"]["geo_safearea_and_glayout"]["metrics"]
+        self.assertTrue(g["safearea_narrowed_20_0_0_0"])
+        self.assertTrue(g["glayout_rows5_valid"])
+
+    def test_03_golden_combined_both_modes_pass(self) -> None:
+        report = verifier.verify_log_bytes(
+            to_bytes(make_golden_combined_lines()),
+            modes=("v740-periph", "ux-turbo"),
+        )
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertEqual(report["summary"]["total"], 9)
+        self.assertEqual(report["summary"]["passed"], 9)
+        self.assertEqual(report["regressions"], [])
+
+    # ---- 4..6: Real historical silicon serial log (read-only) ----
+    def test_04_real_historical_log_v740_detects_missing_v740_features(self) -> None:
+        self.assertTrue(REAL_HIST_LOG.is_file(), f"Missing real sample: {REAL_HIST_LOG}")
+        raw = REAL_HIST_LOG.read_bytes()
+        report = verifier.verify_log_bytes(raw, log_label=str(REAL_HIST_LOG), modes=("v740-periph",))
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["window"]["mode"], "live_to_ack")
+        self.assertEqual(report["window"]["token"], "157b08fd979f8c9f")
+        # Serial integrity on real v729 log must PASS (dropped=0 and <=180B)
+        self.assertEqual(report["checks"]["serial_integrity"]["status"], "PASS")
+        self.assertTrue(report["checks"]["serial_integrity"]["metrics"]["dropped_zero"])
+        # Missing v740 features must FAIL
+        self.assertEqual(report["checks"]["periph_iokit_services"]["status"], "FAIL")
+        self.assertEqual(report["checks"]["touch_rmi4_v740"]["status"], "FAIL")
+        self.assertEqual(report["checks"]["sweet_battery_v740"]["status"], "FAIL")
+
+    def test_05_real_historical_log_ux_turbo_detects_legacy_10hz_60s_and_storm(self) -> None:
+        raw = REAL_HIST_LOG.read_bytes()
+        report = verifier.verify_log_bytes(raw, log_label=str(REAL_HIST_LOG), modes=("ux-turbo",))
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["checks"]["fb_refresh_30hz"]["status"], "FAIL")
+        self.assertEqual(report["checks"]["fb_refresh_30hz"]["metrics"]["observed_hz"], [10])
+        self.assertEqual(report["checks"]["touch_fast_delay"]["status"], "FAIL")
+        self.assertEqual(report["checks"]["touch_fast_delay"]["metrics"]["observed_delay_s"], [60])
+        self.assertEqual(report["checks"]["quiet_stub_and_reportcrash"]["status"], "FAIL")
+        self.assertGreater(
+            report["checks"]["quiet_stub_and_reportcrash"]["metrics"]["reportcrash_aks_count"], 10
+        )
+
+    def test_06_cli_with_real_historical_baseline_log(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            turbo_log = td_path / "turbo.raw.log"
+            out_json = td_path / "report.json"
+            turbo_log.write_bytes(to_bytes(make_golden_ux_turbo_lines()))
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = verifier.main([
+                    "--log", str(turbo_log),
+                    "--mode", "ux-turbo",
+                    "--baseline-log", str(REAL_HIST_LOG),
+                    "--output", str(out_json),
+                ])
+            self.assertEqual(rc, 0)
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(data["verdict"], "PASS")
+            self.assertGreater(
+                data["checks"]["quiet_stub_and_reportcrash"]["metrics"]["baseline_reportcrash_aks"], 10
+            )
+
+    # ---- 7..16: v740-periph negative & boundary cases ----
+    def test_07_periph_missing_registration_line_fails(self) -> None:
+        lines = [l for l in make_golden_v740_lines() if not l.startswith("SWEET PERIPH V740:")]
+        report = verifier.verify_log_bytes(to_bytes(lines), modes=("v740-periph",))
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["checks"]["periph_iokit_services"]["status"], "FAIL")
+
+    def test_08_periph_partial_service_registration_fails(self) -> None:
+        lines = [
+            l.replace("hall=1", "hall=0") if l.startswith("SWEET PERIPH V740:") else l
+            for l in make_golden_v740_lines()
+        ]
+        report = verifier.verify_log_bytes(to_bytes(lines), modes=("v740-periph",))
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertTrue(
+            any("hall=0" in r for r in report["checks"]["periph_iokit_services"]["regressions"])
+        )
+
+    def test_09_periph_dt_haptics_miss_regression_fails(self) -> None:
+        lines = make_golden_v740_lines()
+        lines.insert(11, "IOK backboardd: path IODeviceTree:/product/haptics -> none")
+        report = verifier.verify_log_bytes(to_bytes(lines), modes=("v740-periph",))
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["checks"]["periph_iokit_services"]["metrics"]["dt_haptics_miss_count"], 1)
+
+    def test_10_periph_rate_limit_rc_allowed_but_hw_fault_fails(self) -> None:
+        # Rate-limit rc=-3 (hap) and rc=-2 (rgb) are expected guardrails -> PASS
+        lines_rl = [
+            l.replace("rc=0 total=1 rl=0", "rc=-3 total=1 rl=1").replace("rc=0 upd=1", "rc=-2 upd=1")
+            for l in make_golden_v740_lines()
+        ]
+        rep_ok = verifier.verify_log_bytes(to_bytes(lines_rl), modes=("v740-periph",))
+        self.assertEqual(rep_ok["verdict"], "PASS")
+        # Lane fault rc=-5 -> FAIL
+        lines_fault = [
+            l.replace("rc=0 total=1 rl=0", "rc=-5 total=1 rl=0")
+            for l in make_golden_v740_lines()
+        ]
+        rep_fail = verifier.verify_log_bytes(to_bytes(lines_fault), modes=("v740-periph",))
+        self.assertEqual(rep_fail["verdict"], "FAIL")
+        self.assertEqual(rep_fail["checks"]["periph_iokit_services"]["status"], "FAIL")
+
+    def test_11_backlight_sinks_invalid_fails_and_sinks3_passes(self) -> None:
+        lines_bad = [l.replace("sinks=7", "sinks=5") for l in make_golden_v740_lines()]
+        rep_bad = verifier.verify_log_bytes(to_bytes(lines_bad), modes=("v740-periph",))
+        self.assertEqual(rep_bad["verdict"], "FAIL")
+        self.assertEqual(rep_bad["checks"]["backlight_v740"]["status"], "FAIL")
+        self.assertTrue(any("sinks=5" in r for r in rep_bad["checks"]["backlight_v740"]["regressions"]))
+
+        lines_s3 = [l.replace("sinks=7", "sinks=3") for l in make_golden_v740_lines()]
+        rep_s3 = verifier.verify_log_bytes(to_bytes(lines_s3), modes=("v740-periph",))
+        self.assertEqual(rep_s3["verdict"], "PASS")
+
+    def test_12_backlight_prepare_refused_or_setproperties_error_fails(self) -> None:
+        lines = make_golden_v740_lines()
+        lines.insert(4, "SWEET BACKLIGHT: prepare refused state=4 fault=0 en=1 sinks=7 mod=3 duty0=2048 duty1=2048")
+        rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v740-periph",))
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertEqual(rep["checks"]["backlight_v740"]["status"], "FAIL")
+
+        lines2 = [
+            l.replace("rc=0x0 duty0=0", "rc=0xe00002bc duty0=0")
+            for l in make_golden_v740_lines()
+        ]
+        rep2 = verifier.verify_log_bytes(to_bytes(lines2), modes=("v740-periph",))
+        self.assertEqual(rep2["verdict"], "FAIL")
+        self.assertEqual(rep2["checks"]["backlight_v740"]["status"], "FAIL")
+
+    def test_13_battery_inhibit_charge_full0_regression_fails(self) -> None:
+        lines = [
+            l.replace("full=1 usb=0x10 st1=0x46", "full=0 usb=0x10 st1=0x46")
+            for l in make_golden_v740_lines()
+        ]
+        rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v740-periph",))
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertEqual(rep["checks"]["sweet_battery_v740"]["status"], "FAIL")
+        self.assertTrue(
+            any("INHIBIT_CHARGE regression" in r for r in rep["checks"]["sweet_battery_v740"]["regressions"])
+        )
+
+    def test_14_battery_hard_error_suppresses_full_and_missing_smb2_fails(self) -> None:
+        # Hard error st2=0x20 (BAT_OV) with full=0 is valid per LILAC_SMB2_HARD_ERROR_MASK=0x73
+        lines_err = [
+            l.replace("full=1 usb=0x10 st1=0x46 st2=0x00", "full=0 usb=0x10 st1=0x46 st2=0x20")
+            for l in make_golden_v740_lines()
+        ]
+        rep_ok = verifier.verify_log_bytes(to_bytes(lines_err), modes=("v740-periph",))
+        self.assertEqual(rep_ok["verdict"], "PASS")
+
+        # Missing 4-reg SMB2 line -> FAIL
+        lines_no_smb2 = [l for l in make_golden_v740_lines() if not l.startswith("SWEET BATTERY SMB2:")]
+        rep_fail = verifier.verify_log_bytes(to_bytes(lines_no_smb2), modes=("v740-periph",))
+        self.assertEqual(rep_fail["verdict"], "FAIL")
+        self.assertEqual(rep_fail["checks"]["sweet_battery_v740"]["status"], "FAIL")
+
+    def test_15_touch_rmi4_debug_sweep_present_fails(self) -> None:
+        lines = make_golden_v740_lines()
+        lines.insert(12, "SWEET RMI4: P0 0x00=0x12")
+        lines.insert(13, "SWEET RMI4: PG0 0x00: 01 02 03 04 05 06 07 08")
+        rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v740-periph",))
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertEqual(rep["checks"]["touch_rmi4_v740"]["status"], "FAIL")
+        self.assertEqual(rep["checks"]["touch_rmi4_v740"]["metrics"]["debug_sweep_line_count"], 2)
+
+    def test_16_touch_rmi4_idle_skip_off_and_poll_ms_bounds(self) -> None:
+        lines_off = [l.replace("idle_skip=1", "idle_skip=0") for l in make_golden_v740_lines()]
+        rep_fail = verifier.verify_log_bytes(to_bytes(lines_off), modes=("v740-periph",))
+        self.assertEqual(rep_fail["verdict"], "FAIL")
+        rep_allow = verifier.verify_log_bytes(
+            to_bytes(lines_off), modes=("v740-periph",), allow_idle_skip_off=True
+        )
+        self.assertEqual(rep_allow["verdict"], "PASS")
+
+        lines_slow = [l.replace("poll_ms=8", "poll_ms=25") for l in make_golden_v740_lines()]
+        rep_slow = verifier.verify_log_bytes(to_bytes(lines_slow), modes=("v740-periph",))
+        self.assertEqual(rep_slow["verdict"], "FAIL")
+
+    # ---- 17..19: Serial completeness & 180B line-length gate ----
+    def test_17_serial_dropped_nonzero_fails(self) -> None:
+        lines = [l.replace("dropped=0", "dropped=3") for l in make_golden_v740_lines()]
+        rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v740-periph",))
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertEqual(rep["checks"]["serial_integrity"]["status"], "FAIL")
+        self.assertEqual(rep["checks"]["serial_integrity"]["metrics"]["max_dropped"], 3)
+
+    def test_18_serial_line_length_gate_180b_boundary(self) -> None:
+        # Exactly 180 B -> PASS
+        prefix = "SWEET RMI4: "
+        line_180 = prefix + ("x" * (180 - len(prefix)))
+        self.assertEqual(len(line_180.encode("utf-8")), 180)
+        lines_180 = make_golden_v740_lines()
+        lines_180.insert(14, line_180)
+        rep_ok = verifier.verify_log_bytes(to_bytes(lines_180), modes=("v740-periph",))
+        self.assertEqual(rep_ok["verdict"], "PASS")
+        self.assertEqual(rep_ok["checks"]["serial_integrity"]["metrics"]["scoped_max_line_bytes"], 180)
+
+        # 181 B -> FAIL
+        line_181 = prefix + ("x" * (181 - len(prefix)))
+        lines_181 = make_golden_v740_lines()
+        lines_181.insert(14, line_181)
+        rep_fail = verifier.verify_log_bytes(to_bytes(lines_181), modes=("v740-periph",))
+        self.assertEqual(rep_fail["verdict"], "FAIL")
+        self.assertEqual(rep_fail["checks"]["serial_integrity"]["metrics"]["over_limit_count"], 1)
+
+    def test_19_window_token_mismatch_and_out_of_order_fails(self) -> None:
+        rep_bad_tok = verifier.verify_log_bytes(
+            to_bytes(make_golden_v740_lines()),
+            modes=("v740-periph",),
+            token="0000000000000000",
+        )
+        self.assertEqual(rep_bad_tok["verdict"], "FAIL")
+
+        # Swap LIVE and ACK order
+        lines = make_golden_v740_lines()
+        live_i = next(i for i, l in enumerate(lines) if "SWEET LOOP LIVE" in l)
+        ack_i = next(i for i, l in enumerate(lines) if "SWEET LOOP ACK" in l)
+        lines[live_i], lines[ack_i] = lines[ack_i], lines[live_i]
+        rep_ooo = verifier.verify_log_bytes(to_bytes(lines), modes=("v740-periph",), token=TOKEN)
+        self.assertEqual(rep_ooo["verdict"], "FAIL")
+
+    # ---- 20..26: UX Turbo negative & boundary cases ----
+    def test_20_ux_turbo_fb_10hz_and_cmdline_throttle_fails(self) -> None:
+        lines_10 = [l.replace("present cadence 30 Hz", "present cadence 10 Hz") for l in make_golden_ux_turbo_lines()]
+        rep = verifier.verify_log_bytes(to_bytes(lines_10), modes=("ux-turbo",))
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertEqual(rep["checks"]["fb_refresh_30hz"]["status"], "FAIL")
+
+        lines_arg = make_golden_ux_turbo_lines()
+        lines_arg.insert(1, "boot-args: sweetfb_hz=10 sweetrmi4delay=10")
+        rep2 = verifier.verify_log_bytes(to_bytes(lines_arg), modes=("ux-turbo",))
+        self.assertEqual(rep2["verdict"], "FAIL")
+        self.assertTrue(rep2["checks"]["fb_refresh_30hz"]["metrics"]["sweetfb_hz10_present"])
+
+    def test_21_ux_turbo_touch_delay_boundaries(self) -> None:
+        for ok_delay in (5, 10, 15):
+            lines = [
+                l.replace("starting in 10 s", f"starting in {ok_delay} s").replace(
+                    "sweetrmi4delay=10", f"sweetrmi4delay={ok_delay}"
+                )
+                for l in make_golden_ux_turbo_lines()
+            ]
+            rep = verifier.verify_log_bytes(to_bytes(lines), modes=("ux-turbo",))
+            self.assertEqual(rep["verdict"], "PASS", f"delay={ok_delay} should pass")
+
+        lines_slow = [
+            l.replace("starting in 10 s", "starting in 45 s").replace("sweetrmi4delay=10", "sweetrmi4delay=45")
+            for l in make_golden_ux_turbo_lines()
+        ]
+        rep_slow = verifier.verify_log_bytes(to_bytes(lines_slow), modes=("ux-turbo",))
+        self.assertEqual(rep_slow["verdict"], "FAIL")
+        self.assertEqual(rep_slow["checks"]["touch_fast_delay"]["status"], "FAIL")
+
+    def test_22_ux_turbo_quiet_stub_missing_or_bad_action_fails(self) -> None:
+        lines_no_q = [l for l in make_golden_ux_turbo_lines() if not l.startswith("SWEET QUIET STUB ")]
+        rep = verifier.verify_log_bytes(to_bytes(lines_no_q), modes=("ux-turbo",))
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertEqual(rep["checks"]["quiet_stub_and_reportcrash"]["status"], "FAIL")
+
+        lines_bad_act = [
+            l.replace("action=pause", "action=exit", 1) if "fairplayd.H2" in l else l
+            for l in make_golden_ux_turbo_lines()
+        ]
+        rep2 = verifier.verify_log_bytes(to_bytes(lines_bad_act), modes=("ux-turbo",))
+        self.assertEqual(rep2["verdict"], "FAIL")
+
+    def test_23_ux_turbo_reportcrash_storm_exceeds_threshold_fails(self) -> None:
+        lines = make_golden_ux_turbo_lines()
+        for _ in range(60):
+            lines.insert(12, "SWEET AKS: ReportCrash sel 17 arg0 0 in 1/0 out 0/4096 -> 0x0")
+        rep = verifier.verify_log_bytes(to_bytes(lines), modes=("ux-turbo",))
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertEqual(rep["checks"]["quiet_stub_and_reportcrash"]["status"], "FAIL")
+        self.assertEqual(rep["checks"]["quiet_stub_and_reportcrash"]["metrics"]["reportcrash_aks_count"], 61)
+
+    def test_24_ux_turbo_geo_safearea_not_narrowed_fails(self) -> None:
+        lines = [
+            l.replace("safe_area=20,0,0,0", "safe_area=38,0,29,0")
+            for l in make_golden_ux_turbo_lines()
+        ]
+        rep = verifier.verify_log_bytes(to_bytes(lines), modes=("ux-turbo",))
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertEqual(rep["checks"]["geo_safearea_and_glayout"]["status"], "FAIL")
+
+    def test_25_ux_turbo_geo_safearea_custom_bottom_floor_passes(self) -> None:
+        lines = [
+            l.replace("safe_area=20,0,0,0", "safe_area=20,0,12,0")
+            for l in make_golden_ux_turbo_lines()
+        ]
+        rep = verifier.verify_log_bytes(
+            to_bytes(lines), modes=("ux-turbo",), safearea_bottom=12.0
+        )
+        self.assertEqual(rep["verdict"], "PASS")
+        self.assertTrue(rep["checks"]["geo_safearea_and_glayout"]["metrics"]["safearea_narrowed_20_0_0_0"])
+
+    def test_26_ux_turbo_glayout_rows4_or_truncated_regression_fails(self) -> None:
+        lines_r4 = [l.replace("rows=5", "rows=4") for l in make_golden_ux_turbo_lines()]
+        rep1 = verifier.verify_log_bytes(to_bytes(lines_r4), modes=("ux-turbo",))
+        self.assertEqual(rep1["verdict"], "FAIL")
+        self.assertEqual(rep1["checks"]["geo_safearea_and_glayout"]["status"], "FAIL")
+
+        lines_trunc = [l.replace("truncated=0", "truncated=1") for l in make_golden_ux_turbo_lines()]
+        rep2 = verifier.verify_log_bytes(to_bytes(lines_trunc), modes=("ux-turbo",))
+        self.assertEqual(rep2["verdict"], "FAIL")
+        self.assertEqual(rep2["checks"]["geo_safearea_and_glayout"]["status"], "FAIL")
+
+    def test_27_ux_turbo_safearea_off_skips_safearea_cleanly(self) -> None:
+        lines = [
+            l for l in make_golden_ux_turbo_lines()
+            if "GEO_SAFEAREA" not in l and "SWEET GEOSAFEAREA" not in l
+            and "SWEET GEO:" not in l and "SWEET GLAYOUT" not in l
+        ]
+        rep = verifier.verify_log_bytes(
+            to_bytes(lines), modes=("ux-turbo",), expect_safearea="off"
+        )
+        self.assertEqual(rep["verdict"], "PASS")
+        self.assertEqual(rep["checks"]["geo_safearea_and_glayout"]["status"], "SKIP")
+
+    def test_28_cli_run_dir_auto_token_and_exit_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td) / "trial-run"
+            (run_dir / "cycle-01").mkdir(parents=True)
+            (run_dir / "cycle-01" / "serial.raw.log").write_bytes(
+                to_bytes(make_golden_combined_lines())
+            )
+            (run_dir / "results.json").write_text(
+                json.dumps([{"artifact": {"token": TOKEN}}]), encoding="utf-8"
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = verifier.main(["--run-dir", str(run_dir), "--mode", "both"])
+            self.assertEqual(rc, 0)
+            parsed = json.loads(buf.getvalue())
+            self.assertEqual(parsed["verdict"], "PASS")
+            self.assertEqual(parsed["device_operations"], 0)
+            self.assertEqual(parsed["window"]["token"], TOKEN)
+
+            # Corrupt dropped=0 -> exit code 1
+            bad_log = to_bytes(
+                [l.replace("dropped=0", "dropped=2") for l in make_golden_combined_lines()]
+            )
+            (run_dir / "cycle-01" / "serial.raw.log").write_bytes(bad_log)
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = verifier.main(["--run-dir", str(run_dir), "--mode", "both"])
+            self.assertEqual(rc2, 1)
+            self.assertEqual(json.loads(buf2.getvalue())["verdict"], "FAIL")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

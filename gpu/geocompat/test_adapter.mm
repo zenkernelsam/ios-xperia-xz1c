@@ -266,5 +266,14 @@ int main(void){ @autoreleasepool {
  assert(thrown);
  puts("PASS: native root grid factory/cache real ObjC ABI; original setter, capacity, opaque location, errno/exception and other profiles preserved");
  puts("PASS: full root/folder/dock model graph; original identity, nested lists, cycles and density control");
+ {
+  SweetGeoSafeInsets ghost={38.0,0.0,29.0,0.0};bool adj=false;
+  SweetGeoSafeInsets off=sweet_geo_safearea_adjust(ghost,true,NULL,NULL,&adj);
+  assert(fabs(off.top-38.0)<1e-9 && fabs(off.bottom-29.0)<1e-9 && !adj);
+  SweetGeoSafeInsets on=sweet_geo_safearea_adjust(ghost,true,"1",NULL,&adj);
+  assert(fabs(on.top-20.0)<1e-9 && fabs(on.bottom-0.0)<1e-9 && adj);
+  assert(fabs(sweet_geo_display_corner_radius(39.0,true,"1",&adj)-0.0)<1e-9 && adj);
+ }
+ puts("PASS: opt-in GEO_SAFEAREA=1 policy; default OFF rev4 parity + 94px reclaim verified");
  puts("PASS: real 4-argument ObjC dispatch; opaque info forwarded; other screens unchanged");
 } }

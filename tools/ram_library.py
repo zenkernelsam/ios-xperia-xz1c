@@ -450,6 +450,20 @@ def load(folder,expected=None):
         assert gcfg['version']==1 and gcfg['cmdline_bytes_added']==0
         assert 1<=gcfg['bytes']<=4096 and re.fullmatch('[0-9a-f]{64}',gcfg['sha256'])
         assert m['files']['gallium.cfg']['sha256']==gcfg['sha256']
+    if 'quiet_stub_binding' in m:
+        qstub=m['quiet_stub_binding'];names.add('quiet_stub.dylib')
+        assert m.get('quiet_stub_alias_q_verified') is True
+        assert qstub['revision']==1 and qstub['host_asan_ubsan_passed'] is True
+        assert qstub['fail_closed'] is True and qstub['zero_userdata_write'] is True
+        assert qstub['max_log_bytes']==120
+        assert set(qstub['source_files'])=={'gpu/compat/quiet_stub.c','tools/build/test_quiet_stub.c','tools/build/build_quiet_stub.py'}
+        assert re.fullmatch('[0-9a-f]{64}',qstub['library_sha256']) and all(re.fullmatch('[0-9a-f]{64}',x) for x in qstub['source_files'].values())
+        assert m['files']['quiet_stub.dylib']['sha256']==qstub['library_sha256']
+    if 'quiet_cfg' in m:
+        qcfg=m['quiet_cfg'];names.add('quiet.cfg')
+        assert qcfg['version']==1 and qcfg['cmdline_bytes_added']==0
+        assert 1<=qcfg['bytes']<=4096 and re.fullmatch('[0-9a-f]{64}',qcfg['sha256'])
+        assert m['files']['quiet.cfg']['sha256']==qcfg['sha256']
     assert set(m['files'])==names
     for name,info in m['files'].items():
         offset=info['raw_offset'];size=info['bytes']

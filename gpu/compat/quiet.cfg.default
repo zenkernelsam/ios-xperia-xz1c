@@ -1,0 +1,16 @@
+# Xperia XZ1 Compact (lilac) UX Turbo Pack - Default Quiet Stub Allowlist
+# Read-only /dev/sglram/quiet.cfg (zero cmdline bytes, strict fail-closed)
+# Format: version=1, proc=<name1>,<name2>,... or one process name per line
+# Allowed chars: [A-Za-z0-9._-], max 4096 B, max 32 processes, max 63 B/name
+
+version=1
+
+# High-frequency respawn daemons (~10s launchd ThrottleInterval loops)
+proc=fairplayd.H2,bluetoothd
+
+# High-frequency SIGABRT crashers (triggering ReportCrash 126-181x AKS storm)
+proc=assetsd
+
+# TTS AudioUnit triple-crashers (59%-80% of all SIGABRT crashes per boot)
+proc=KonaSynthesizer,MacinTalkAUSP,SiriTTSSynthesizerAU
+

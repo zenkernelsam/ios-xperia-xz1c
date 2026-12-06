@@ -106,7 +106,9 @@ static bool native_base_available(void)
 - (BOOL)supportsFamily:(MTLGPUFamily)family{return sweet_metal_device_supports_gpu_family((int64_t)family)?YES:NO;}
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)set{return sweet_metal_device_supports_feature_set((uint64_t)set)?YES:NO;}
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count{return count==1;}
-- (BOOL)supportsExtendedXR10Formats{return YES;}
+- (BOOL)supportsExtendedXR10Formats{return NO;}
+- (MTLReadWriteTextureTier)readWriteTextureSupport{return MTLReadWriteTextureTierNone;}
+- (BOOL)supports32BitFloatFiltering{return NO;}
 - (MTLSize)maxThreadsPerThreadgroup{return MTLSizeMake(SWEET_MTL_FD540_MAX_THREADS_X,SWEET_MTL_FD540_MAX_THREADS_Y,SWEET_MTL_FD540_MAX_THREADS_Z);}
 - (NSUInteger)maxThreadgroupMemoryLength{return _sweetLimits.maxComputeThreadgroupMemory;}
 - (NSUInteger)maxBufferLength{return _sweetLimits.maxBufferLength;}

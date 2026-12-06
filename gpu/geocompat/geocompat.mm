@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include <errno.h>
+#include "GeoSafeAreaPolicy.h"
 
 typedef ssize_t (*SweetGeoLogWriter)(int,const void *,size_t);
 extern "C" int sweet_geo_log_write_remaining(int,const void *,size_t,SweetGeoLogWriter);
@@ -496,10 +497,52 @@ static SweetGeoLayoutResult inspect_native_layout(unsigned after_ctor_seconds)
     snprintf(line,sizeof(line),"SWEET GLAYOUT END rev=4 visited=%u recorded=%u grids=%u refused=%u truncated=%u write_failures=%u tree_nodes=%u owners=%u\n",result.visited,result.recorded,result.grids,result.refused,result.truncated,result.write_failures,result.tree_nodes,result.owners);emit(line);
     errno=saved_errno;return result;
 }
+/* Opt-in GEO_SAFEAREA=1 adapter (default OFF -> 100% georead.dylib rev 4 parity). */
+typedef SweetGeoInsets (*SweetSafeAreaGetter)(id,SEL);
+typedef double (*SweetCornerRadiusGetter)(id,SEL);
+static SweetSafeAreaGetter original_window_safe_area;
+static SweetCornerRadiusGetter original_screen_corner_radius;
+static SweetGeoInsets hook_window_safe_area(id self,SEL sel)
+{
+    int saved=errno;SweetGeoInsets orig=original_window_safe_area(self,sel);
+    SweetGeoSafeInsets cur={orig.top,orig.left,orig.bottom,orig.right};bool adj=false;
+    SweetGeoSafeInsets out=sweet_geo_safearea_adjust(cur,geo_native_screen(),getenv("GEO_SAFEAREA"),getenv("GEO_SAFEAREA_BOTTOM"),&adj);
+    errno=saved;return (SweetGeoInsets){out.top,out.left,out.bottom,out.right};
+}
+static double hook_screen_corner_radius(id self,SEL sel)
+{
+    int saved=errno;double orig=original_screen_corner_radius(self,sel);bool adj=false;
+    double out=sweet_geo_display_corner_radius(orig,geo_native_screen(),getenv("GEO_SAFEAREA"),&adj);
+    errno=saved;return out;
+}
+static void install_safearea_adapter(void)
+{
+    const char *geo_fix=getenv("GEO_FIX");
+    if(!geo_fix || strcmp(geo_fix,"1") || !sweet_geo_safearea_enabled_value(getenv("GEO_SAFEAREA")))return;
+    unsigned win_ok=0,cr_ok=0;
+    if(!original_window_safe_area){
+        Class cls=objc_lookUpClass("UIWindow");Method m=cls?class_getInstanceMethod(cls,sel_registerName("safeAreaInsets")):NULL;char ret[64]={0};
+        if(m)method_getReturnType(m,ret,sizeof(ret));
+        if(m && method_getNumberOfArguments(m)==2 && !strcmp(ret,"{UIEdgeInsets=dddd}")){
+            SweetSafeAreaGetter orig=(SweetSafeAreaGetter)method_getImplementation(m);
+            if(orig && orig!=hook_window_safe_area){original_window_safe_area=orig;method_setImplementation(m,(IMP)hook_window_safe_area);win_ok=1;}
+        }
+    }
+    if(!original_screen_corner_radius){
+        Class cls=objc_lookUpClass("UIScreen");Method m=cls?class_getInstanceMethod(cls,sel_registerName("_displayCornerRadius")):NULL;char ret[32]={0};
+        if(m)method_getReturnType(m,ret,sizeof(ret));
+        if(m && method_getNumberOfArguments(m)==2 && !strcmp(ret,"d")){
+            SweetCornerRadiusGetter orig=(SweetCornerRadiusGetter)method_getImplementation(m);
+            if(orig && orig!=hook_screen_corner_radius){original_screen_corner_radius=orig;method_setImplementation(m,(IMP)hook_screen_corner_radius);cr_ok=1;}
+        }
+    }
+    char line[120];snprintf(line,sizeof(line),"SWEET GEOSAFEAREA MODE enabled=1 window_hook=%u corner_hook=%u\n",win_ok,cr_ok);emit(line);
+}
 __attribute__((constructor)) static void start_geometry_reader(void)
 {
     install_provider_adapter();
     install_native_grid_adapter();
+    install_safearea_adapter();
     {char line[96];snprintf(line,sizeof(line),"SWEET GEOGRID MODE value=%d\n",native_grid_mode());emit(line);}
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC),dispatch_get_main_queue(),^{
         @autoreleasepool { inspect_geometry(); }

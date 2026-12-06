@@ -19,13 +19,13 @@
     "metal_resource_evidence.py": "e3737afff830f8d7466fddf67f4980d33dc9cf54fe89079828aa603fa9ddd35c",
     "observe_fastboot.py": "26324b9ac7abe13bd6542db98533cdb4c34a2a1cba0a853d9f96c5b5b1e861c4",
     "owner_metadata.py": "e0f4e4fa2d54381d63128a39fbcabfe6c3ab9468a99f44cd44c37d86af84d564",
-    "package_trial.py": "8674bc6b16ddcc186e24866e97e6715ad1530db2d7feb3a866d13b8b0341c030",
+    "package_trial.py": "0c07c31d3568a0b0751a35be1a58a1976bf70dd16f16064551b2eba314d1a9b4",
     "policy.py": "788151bcae524eb1dbb58e21743e957cf4ff2e819247dcf74db05e173cf00365",
     "preflight_processes.ps1": "695f84b442a3408c0081401380b18d0f4e80dcfa80cda7f401d88653b987a617",
     "procguard.py": "7cc150c13ca8d6fce28ec9784af8886eaaa4cdd8fad9cb3ff6befa9fd67d116d",
     "readonly_pixels.py": "bd1c86eddff0c7ca30d74b63cf2c5ac200a4691360f78f121e4cced5cd86fb5f",
     "return_evidence.py": "5142d3a90e89f64f796f2ce70227b28703afbca5be582ef25b6d638b09ae7e8d",
-    "run_trial.py": "88d6fc18ad5e4d36786364ea954330e77fc2c5bbf77b7d2c05353d0f59294da6",
+    "run_trial.py": "5b5fe198e9652fd6cee02c35d288a16c058693deb2a5c1f8b9c9481eaece292d",
     "serial_worker.py": "51788b7c9982559fd07841778436e4853a31808da089842546a071ecb99a9574",
     "sony_usb_guard.py": "e1f636a6327530f28ef407732d58f0e7310494c4660010f793f4dcbe2ebdc4c6",
     "source_region_evidence.py": "748edd1bd5e5783e12a925524876a36e7d2538ad18700ba1af55b6b940ac5b2f",
@@ -155,7 +155,9 @@
     "test_scanout_status_command.py": "8facf47f25ed1239540a3ed633cbf30b7983471c4ebb0ec2de70912901991233",
     "poster_config_evidence.py": "08bf66b42f78dbdfb00c9d51460efd31ca09d78c387392124d5513314e19fe2c",
     "collections_poster_evidence.py": "a8a8c8c00370c6461b9180d48202adf37ad017f715513fe79a03bbe3d5f81beb",
-    "test_collections_poster_evidence.py": "4a215425fc81d5080efe31b44130e8890135cbb6f540cf99d096ff9bf330516d"
+    "test_collections_poster_evidence.py": "4a215425fc81d5080efe31b44130e8890135cbb6f540cf99d096ff9bf330516d",
+    "v740_periph_verifier.py": "0601520d6a992b97f383cd0e3c7197beff87d81c0d11de7235f8a6c3e559541e",
+    "test_v740_periph_verifier.py": "666b5a45b36648cd725ffa52622f0bd0a7a2d333856058dccfdd34976acbda1a"
   },
   "supervisor_based_on_actual_tested_one_shot": true,
   "platform_tools_from_environment_or_PATH": true,
@@ -170,7 +172,7 @@
   "shared_sources": {
     "tools/diagnostic_candidate.py": "6a9d510278dc6a163ee9c5c470e2bba6b465ed6f6646436eb4ecfcdabb7eed6f",
     "tools/mkpayload.py": "5c9a3dacbdf877ffded27971ad2e737e5ee4296fada247d14d5c6051ff1f47ff",
-    "tools/ram_library.py": "1bc1864c0e3967dd35b0e479aa45a8206c03b4ba0c98c6a76ed06efe636b4f91",
+    "tools/ram_library.py": "032d3acd3be103303ec87f3529bbb67ddfb56b2c98bb82b66257ff2f464c7c43",
     "tools/native_proof.py": "409e67ccd2d8ebca21a3d2668c295e6e9231396f43f6e1690f380fef06321615"
   },
   "formal_v726_five_stages_actual_return": true,
@@ -200,7 +202,7 @@
     "tools/build/install_console_snapshot.py": "a9cce60a1cc899e6212c3276e9aae42fe06c228278fb7409c0e93b318e14a058",
     "tools/build/make_air_fixture.py": "72a5277aabf694bb0365da17988fddefd3a6fd8e02e84752ed1f8a4d04657106",
     "tools/build/materialize_air_sources.py": "7d514f4bdc5c79df852ed323ba43659b6bf7e95c70adb58b5a96fd204e93152b",
-    "tools/build/package_glram.py": "0b126dd7ceae01c759dc0441d23a6bb67fb98f0c48246bf05526351958776184",
+    "tools/build/package_glram.py": "fc4da75f5c8891ed4bf5ff94d3497e17d30c74a991cf3d70a799bbc98e8713a6",
     "tools/build/prepare_console_snapshot.py": "430419e1a3faa80ebcd08b88bd0f5fa90361ecde11c401b08afbd8909d54d444",
     "tools/build/symbolicate_aegir_exception.py": "a41c50e0e70a3015a458ed8fa93e831c924a201eafd447f1bd5a1213941502b0",
     "tools/build/test_console_snapshot.c": "7e971518490ae22126d1d6c414d171774ec52f8121d12a6aa63152f47da1553b",
@@ -375,7 +377,8 @@
     "tools/build/check_poster_config_evidence.py": "3112bcc9e23973c65c679408c88ef3c548ae52cfcc32c8a9c6afda6e28441783",
     "tools/build/test_collections_poster_observe.m": "157adb0c75299c402382c8a2f6b3579ebc954be31602244b673a22c2656f6ebd",
     "tools/build/build_wallpaper_shim.py": "47ef9911e320f0370d17a783614dda6e666a1db5d71e028ab756906482815d05",
-    "tools/build/test_wallpaper_screenclass_shim.m": "015495311439eca463614c61d695618c449c8ba966d10f26b132983f4f6bb5f1"
+    "tools/build/test_wallpaper_screenclass_shim.m": "015495311439eca463614c61d695618c449c8ba966d10f26b132983f4f6bb5f1",
+    "tools/build/build_quiet_stub.py": "01a713c916c03b938f2802b6871a2dd5934a5a7f9a46400c589e5d8c53d9f35b"
   },
   "gpu_sources": {
     "gpu/diagnostics/exception_observe.m": "5312805f289d0406f546c1b6508cbc0b5f94e8a52a72b3a55e981d8a7f6248a9",
@@ -401,12 +404,12 @@
     "gpu/metal/air/reference/Semantic.h": "abdf67a1088c61a3bb5e99d86a05974a149e49285f929727a2e448a210c0a216",
     "gpu/metal/MetalBufferRules.h": "ae78052ff954ba1376cef29e4aa75ef28592ce029e9ac7e2ca795369cf3b0b4c",
     "gpu/metal/MetalCommandQueue.inc": "d5aaf739a606188ad39470e19add8fac1ef05e1b90690bcdd66bbd210fa0fc75",
-    "gpu/metal/MetalCompute.inc": "c8b5a596912e650340136aa1ba6fdd930eae914a06c0691814d1c3cc172c87fd",
+    "gpu/metal/MetalCompute.inc": "a096a11444dfbc62c95db8371951c5a75ec184fd02a7bf25bd8156d340b76784",
     "gpu/metal/MetalDeviceLimits16.h": "bbf67110466a21bb8b9bb034c94f96e94fa7b61e3be024f06eba80fe817bf373",
     "gpu/metal/MetalQueueState.h": "3f1711b713f5e06f3657456be5262bbfaa4803663ca8a9b25aa245f6e328b66b",
     "gpu/metal/MetalResources.h": "d5d165451738ef08c8eccd6a6d774d73f32902c4d3dc08961d450b53c88a7756",
-    "gpu/metal/MetalResources.mm": "4dbed16a33c8af1747923c1185953e8dee310af02a9829f026621cccac0aa64a",
-    "gpu/metal/MetalRender.inc": "2fbb252c477507240bafea16d533168c0a79a78e4565c8043871cde12a9c7424",
+    "gpu/metal/MetalResources.mm": "d1d3e2009ebc4a1b7bbd23670a6e437b59630ed4b76f664c109c497ef0eddf4f",
+    "gpu/metal/MetalRender.inc": "00f38fa3f4d7c27b4cb5b5a7395c80be5061bb14f4aa111305a7a5f6c62e63f7",
     "gpu/metal/MetalTextureRules.h": "73008820a64b56096fc43dcc6c3c039eaa6202f31cc0a2ad2d59b7f68a26caff",
     "gpu/metal/air/fixtures/render.air.ll": "a87e43dba485a69e16df6f80c7c38deee0434968d9a0d4b281928fc0036df606",
     "gpu/diagnostics/MetalRenderProbe.h": "5e4565c03fc01faa787604dfc1a6a8670fe77a8dfec9d769322064c57c387547",
@@ -511,7 +514,10 @@
     "gpu/nir-callee-local-ssa.patch": "7743cef60d7206a583ba18d856389a325bedb56069b4ec44fea9e51e075e7403",
     "gpu/diagnostics/PosterConfigSnapshot.h": "026637365ee99bb5a9db9b01df637e2d7a3ca33861225bf5fc6714d2ada47d57",
     "gpu/diagnostics/CollectionsPosterObserve.h": "7f3d6b97c8cd8086cbefbd6664ef850b44352ea40fe94054ac068c83f3950e0f",
-    "gpu/compat/WallpaperScreenClassShim.m": "6f35f77189e446e08ca92db1f74e987aa5a85d1245809229c8d01eadacb354e4"
+    "gpu/compat/WallpaperScreenClassShim.m": "6f35f77189e446e08ca92db1f74e987aa5a85d1245809229c8d01eadacb354e4",
+    "gpu/compat/quiet_stub.c": "d17fbf9de7f1f67ae9bba3d2e7761614f302a20cf3a821858aab9bebfc504dbf",
+    "gpu/compat/quiet.cfg.default": "44947ec04bb434f584b56914c4d1d3dc11c28226189548a98120f5bd191a9164",
+    "gpu/geocompat/GeoSafeAreaPolicy.h": "436c8448eac51710c2a46317354f7d6c5bcaafca5f9fd02e3e616153aed5659b"
   },
   "tests_skipped_without_optional_old_evidence": 2,
   "sony_specific_multi_device_return_fault_replay_passed": true,

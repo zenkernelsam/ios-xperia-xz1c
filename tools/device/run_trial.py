@@ -274,6 +274,15 @@ def main():
             gmr=ram['gallium_metal_resources'];sources=gmr['source_files']
             mr_path=Path(relative).parent.as_posix()+'/MetalResources.dylib'
             remote="import hashlib;from pathlib import Path;r=Path('Desktop/ios-xperia-xz1c');s="+repr(sources)+";assert all(hashlib.sha256((r/p).read_bytes()).hexdigest()==h for p,h in s.items());assert hashlib.sha256((r/"+repr(mr_path)+").read_bytes()).hexdigest()=="+repr(gmr['library_sha256'])+";"+remote
+        if ram.get('quiet_stub_binding'):
+            qstub=ram['quiet_stub_binding'];sources=qstub['source_files']
+            qs_path=Path(relative).parent.as_posix()+'/quiet_stub.dylib'
+            remote="import hashlib;from pathlib import Path;r=Path('Desktop/ios-xperia-xz1c');s="+repr(sources)+";assert all(hashlib.sha256((r/p).read_bytes()).hexdigest()==h for p,h in s.items());assert hashlib.sha256((r/"+repr(qs_path)+").read_bytes()).hexdigest()=="+repr(qstub['library_sha256'])+";"+remote
+        if ram.get('quiet_cfg'):
+            qcfg=ram['quiet_cfg'];qc_path=Path(relative).parent.as_posix()+'/quiet.cfg'
+            remote="import hashlib;from pathlib import Path;r=Path('Desktop/ios-xperia-xz1c');assert hashlib.sha256((r/"+repr(qc_path)+").read_bytes()).hexdigest()=="+repr(qcfg['sha256'])+";"+remote
+        if record.get('quiet_cfg_binding'):
+            assert ram.get('quiet_cfg')==record['quiet_cfg_binding'] and ram.get('quiet_stub_alias_q_verified') is True, 'RAM quiet.cfg/quiet_stub binding mismatch'
         check=subprocess.run([*mac_ssh_command(),'python3','-'],input=remote,capture_output=True,text=True,timeout=25)
         assert check.returncode==0,check.stdout+check.stderr
         returned=json.loads(check.stdout)

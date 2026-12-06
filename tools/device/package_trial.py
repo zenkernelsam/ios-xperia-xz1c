@@ -83,6 +83,30 @@ def gallium_springboard_environment(word):
     segments[idx]=prefix+':'.join(libs)+tail
     return 'sweetenv='+';'.join(segments)
 
+UX_TURBO_TOUCH_DELAY_MIN = 1
+UX_TURBO_TOUCH_DELAY_MAX = 60
+
+def apply_fb_30hz(words):
+    assert words.count('sweetfb_hz=10')==1, '--fb-30hz expects exact baseline sweetfb_hz=10'
+    return [w for w in words if w!='sweetfb_hz=10']
+
+def apply_fast_touch_delay(words, delay_sec):
+    assert type(delay_sec) is int and UX_TURBO_TOUCH_DELAY_MIN<=delay_sec<=UX_TURBO_TOUCH_DELAY_MAX, 'fast_touch_delay must be int in [1, 60]'
+    target=f'sweetrmi4delay={delay_sec}';replaced=False;out=[]
+    for w in words:
+        if w.startswith('sweetrmi4delay='):out.append(target);replaced=True
+        else:out.append(w)
+    if not replaced:out.append(target)
+    return out
+
+def geo_safearea_environment(word):
+    assert word.startswith('sweetenv=')
+    segments=word[len('sweetenv='):].split(';')
+    spring=[i for i,s in enumerate(segments) if s.startswith('SpringBoard:')]
+    assert len(spring)==1;idx=spring[0]
+    if 'GEO_SAFEAREA=' not in segments[idx]:segments[idx]+=',GEO_SAFEAREA=1'
+    return 'sweetenv='+';'.join(segments)
+
 def observer_log_binding(package):
     observer=package.get('exception_observer')
     if not observer:return None
@@ -834,6 +858,8 @@ def validate_wled_gpu_record(record, package, binding):
         assert record.get('metal_backend_mode')=='gallium', 'gallium_poster requires metal_backend_mode=gallium'
         assert record['gallium_poster'] in GALLIUM_POSTER_TARGETS, 'Unknown gallium_poster target'
         expected_env=gallium_poster_environment(expected_env,record['gallium_poster'])
+    if record.get('geo_safearea_enabled'):
+        expected_env=geo_safearea_environment(expected_env)
     assert record.get('wallpaper_shim_binding')==package.get('wallpaper_shim_binding')
     assert env==[expected_env], 'v731 GPU needs exact probe and geometry environment'
 
@@ -886,6 +912,15 @@ def prove_payload(record):
         assert binding==record['display_geometry_binding'],'Native geometry ADT/binding differs from exact input'
         from numeric_boot_args import numeric_options
         options=numeric_options(record);assert options.get('sf2x')=='0' and options.get('sweetfb_native')=='1'
+    if record.get('ux_turbo_fb_30hz'):
+        assert not any(w.startswith('sweetfb_hz=') for w in record['cmdline'].split()), 'ux_turbo_fb_30hz requires sweetfb_hz=10 removed'
+    if record.get('ux_turbo_touch_delay_seconds') is not None:
+        td=record['ux_turbo_touch_delay_seconds']
+        assert type(td) is int and UX_TURBO_TOUCH_DELAY_MIN<=td<=UX_TURBO_TOUCH_DELAY_MAX
+        assert f'sweetrmi4delay={td}' in record['cmdline'].split(), 'ux_turbo_touch_delay_seconds differs from cmdline'
+    if record.get('quiet_cfg_binding') is not None:
+        assert 'ram_library_binding' in record and ram_package.get('quiet_cfg')==record['quiet_cfg_binding']
+        assert ram_package.get('quiet_stub_alias_q_verified') is True
     payload,_=mkpayload.build(raw_kernel,reference,record['cmdline'],blobs=blobs)
     image=assemble_image(raw[:4096],shim,payload)
     actual=Path(record['image']).read_bytes()
@@ -918,7 +953,13 @@ def baseline(name,folder):
     reference=adt.serialize(tree)
     assert sha(reference)=='257076987411b50f037f70bf97524fae56ac2965e773c1bb8678d05d45480ba6'
     return raw,payload,reference,blob_data,payload[72:680].split(b'\0',1)[0].decode(),raw[4096:4096+ks]
-def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interval=None,screen_evidence=False,thread_sample=False,screen_after=None,idle_sample=False,swipe_once=False,display_profile=None,native_grid_mode=None,gallium_backend=False,gallium_springboard=False,gallium_poster=None,observe_seconds=None):
+def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interval=None,screen_evidence=False,thread_sample=False,screen_after=None,idle_sample=False,swipe_once=False,display_profile=None,native_grid_mode=None,gallium_backend=False,gallium_springboard=False,gallium_poster=None,observe_seconds=None,fb_30hz=False,fast_touch_delay=None,quiet_cfg=False,geo_safearea=False):
+    if fast_touch_delay is not None:
+        assert type(fast_touch_delay) is int and UX_TURBO_TOUCH_DELAY_MIN<=fast_touch_delay<=UX_TURBO_TOUCH_DELAY_MAX, '--fast-touch-delay must be in [1, 60]'
+    if quiet_cfg:
+        assert ram_package and mode in ('ramcpu','gpu'), '--quiet-cfg requires --ram-package in ramcpu/gpu mode'
+    if geo_safearea:
+        assert mode=='gpu' and display_profile=='xz1c-native-2x' and ram_package, '--geo-safearea requires gpu mode with --display-profile xz1c-native-2x'
     if gallium_springboard:
         assert mode=='gpu' and gallium_backend, '--gallium-springboard requires --mode gpu and --gallium-backend'
     if gallium_poster is not None:
@@ -1025,6 +1066,14 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
         # rmi_thread defaults to 45s when sweetrmi4delay is omitted; reclaim 18B for poster sweetenv within 607B.
         words=[w for w in words if w!='sweetrmi4delay=60']
         words=[gallium_poster_environment(w,gallium_poster) if w.startswith('sweetenv=') else w for w in words]
+    if fb_30hz:
+        words=apply_fb_30hz(words)
+    if fast_touch_delay is not None:
+        words=apply_fast_touch_delay(words,fast_touch_delay)
+    if quiet_cfg:
+        assert package.get('quiet_cfg') and package.get('quiet_stub_binding') and package.get('quiet_stub_alias_q_verified') is True, '--quiet-cfg requires RAM package with verified quiet_stub.dylib (/dev/sglram/q) and quiet.cfg'
+    if geo_safearea:
+        words=[geo_safearea_environment(w) if w.startswith('sweetenv=') else w for w in words]
     compact_numeric_ones=[]
     if geometry:words=display_arguments(words)
     if screen_evidence and len(' '.join(words).encode())>607:
@@ -1082,6 +1131,8 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
     if grid_control:m['native_grid_control']=grid_control
     if sample_binding:m['thread_sample_observation']=sample_binding
     if swipe_once:m['swipe_observation']=swipe_once_binding()
+    if fb_30hz:m['ux_turbo_fb_30hz']=True
+    if fast_touch_delay is not None:m['ux_turbo_touch_delay_seconds']=fast_touch_delay
     if version in (LOG_VERSION,WLED_STAGE2_VERSION):m['console_status_observation']=console_status_binding()
     Artifact(m).validate()
     if library_binding:
@@ -1093,6 +1144,8 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
         if mode=='gpu' and gallium_backend:m['metal_backend_mode']='gallium'
         if mode=='gpu' and gallium_springboard:m['gallium_springboard']=True
         if mode=='gpu' and gallium_poster:m['gallium_poster']=gallium_poster
+        if quiet_cfg:m['quiet_cfg_binding']=package['quiet_cfg']
+        if geo_safearea:m['geo_safearea_enabled']=True
         if mode=='gpu' and package.get('exception_observer'):m['process_log_binding']=observer_log_binding(package)
     if owner_interval is not None:
         m['owner_observation_interval_seconds']=owner_interval
@@ -1305,6 +1358,10 @@ if __name__=='__main__':
     p.add_argument('--gallium-springboard',action='store_true',help='Opt-in SpringBoard /dev/sglram/m + SWEET_METAL_BACKEND=gallium injection for M7 SYS observation (requires --gallium-backend)')
     p.add_argument('--gallium-poster',nargs='?',const='AegirPoster',choices=GALLIUM_POSTER_TARGETS,help='Opt-in real iOS 16 poster process /dev/sglram/m + SWEET_METAL_BACKEND=gallium injection for M7-r5 observation (requires --gallium-backend; defaults to AegirPoster)')
     p.add_argument('--observe-seconds',type=int,help='Optional observation window override in seconds [240..360] (e.g. 270 for 150s full-wallpaper serial scanout + 30s stable window)')
+    p.add_argument('--fb-30hz',action='store_true',help='Opt-in UX Turbo: remove sweetfb_hz=10 to run native 30 Hz framebuffer refresh (-13 B cmdline)')
+    p.add_argument('--fast-touch-delay',type=int,help='Opt-in UX Turbo: override sweetrmi4delay=60 to <sec> in [1..60] (e.g. 10 or 5)')
+    p.add_argument('--quiet-cfg',action='store_true',help='Opt-in UX Turbo: require and bind read-only /dev/sglram/quiet.cfg + quiet_stub.dylib (0 B cmdline)')
+    p.add_argument('--geo-safearea',action='store_true',help='Opt-in UX Turbo: inject GEO_SAFEAREA=1 into SpringBoard to reclaim 94 px flat-screen safe area')
     a=p.parse_args();out=Path(a.output).resolve();assert out.is_relative_to(ROOT/'build') and not out.exists();out.mkdir(parents=True)
-    m=prepare(a.mode,Path(a.kernel),Path(a.baselines),out,a.version,a.ram_package,a.owner_interval,a.screen_evidence,a.thread_sample,a.screen_after,a.idle_sample,a.swipe_once,a.display_profile,a.native_grid_mode,a.gallium_backend,a.gallium_springboard,a.gallium_poster,a.observe_seconds)
+    m=prepare(a.mode,Path(a.kernel),Path(a.baselines),out,a.version,a.ram_package,a.owner_interval,a.screen_evidence,a.thread_sample,a.screen_after,a.idle_sample,a.swipe_once,a.display_profile,a.native_grid_mode,a.gallium_backend,a.gallium_springboard,a.gallium_poster,a.observe_seconds,a.fb_30hz,a.fast_touch_delay,a.quiet_cfg,a.geo_safearea)
     print(json.dumps({k:m[k] for k in ('trial_mode','token','kernel_sha256','sha256','cmdline_bytes')}))

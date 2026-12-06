@@ -185,7 +185,7 @@
       "copy_context_probe.c": "259f2a39397940d1ef78463bc821b995e934536fbb0d1bae7ed84c0a6bcf7d0b",
       "copy_refresh_probe.c": "4e97bf6f69f96fe34ee3e290c5ac730392d56e647651bb075e485f2c70b3ba10",
       "SurfaceProbeUtils.h": "b45e1e67f4a907c50f10cbfdd47fcde406abec96b5322776d66675134943808a",
-      "build.sh": "2629215b661c0bd87956c0ada0e831fc7bb01828467dec6e7e7ee074cd624d67",
+      "build.sh": "e3eb46f0fb1248176e543d9eb5a92c389b51226b3b4e2b211328ab47610b6e39",
       "bridge_state_probe.c": "600b5d4d8e9bce9816f6061430bf0001cee8e426c4573915dbaeae04e6f4de66",
       "program_lifecycle_probe.c": "33dd9bedbfaf8d2811dece56655a07c0389319e47f4d3d5ef53a70bb7620233e",
       "CopyRefreshProbeUtils.h": "e9ec3e55e59b4e92e51818802dda982c05e33e86916809d0621a285151acff70",
@@ -239,7 +239,8 @@
       "DepthMultisampleCopyGLES.h": "b8ea9bea99691657e982000ed3f51c778b5d13c210bd9230b7d270f2a524e5c6",
       "StencilSampleCopyGLES.h": "39d4619e6fb3500f37efa2df5338bdb71a0d57a6128fbc203ea4d4dbf1d07c3d",
       "LogWriteAll.h": "caa86a1e6763dfc8039466aa432176d2d90fc4a55db60efeb02eb33c92bc0f88",
-      "OrderedImageBarrier.h": "0d9f0631c982d7034af1821c8eb14161e6942a636fce971b0f6756a0c8d70c4b"
+      "OrderedImageBarrier.h": "0d9f0631c982d7034af1821c8eb14161e6942a636fce971b0f6756a0c8d70c4b",
+      "metal_gallium_m15_r2_air.h": "61571fd3fc211a656339aaf197be63ffcc8840f59248987a2d79c315afecc048"
     },
     "tested_library_sha256": "9a59820c7e54b1626cacd49acb70a7d460be3c01c415a17429a2464bb5b11571",
     "build_script_updated_for_canonical_output": "e3eb46f0fb1248176e543d9eb5a92c389b51226b3b4e2b211328ab47610b6e39",

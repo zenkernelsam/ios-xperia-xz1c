@@ -5473,6 +5473,13 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                     k_m6_r3_shaders_air_bc, sizeof(k_m6_r3_shaders_air_bc), "m6_r3_tex_vs", NULL, 0u,
                     k_m15_r2_fs_const_smp_bc, sizeof(k_m15_r2_fs_const_smp_bc), "fs_const_smp_select", NULL, 0u,
                     &cfg, &rp74, err, sizeof(err)) == SWEET_METAL_ROUTE_GALLIUM && rp74) {
+                static const float k_tex_quad74[32] = {
+                    -1.0f,  1.0f, 0.0f, 1.0f,  0.0f, 0.0f, 0.0f, 0.0f,
+                     1.0f,  1.0f, 0.0f, 1.0f,  1.0f, 0.0f, 0.0f, 0.0f,
+                    -1.0f, -1.0f, 0.0f, 1.0f,  0.0f, 1.0f, 0.0f, 0.0f,
+                     1.0f, -1.0f, 0.0f, 1.0f,  1.0f, 1.0f, 0.0f, 0.0f,
+                };
+                pipe_buffer_write(io_ctx, qvb, 0u, (unsigned)sizeof(k_tex_quad74), k_tex_quad74);
                 SweetShaderBufferBinding qvbind = { .handle = M6_RT_LOCAL_QVB_HANDLE, .index = 0u, .offset = 0u, .bytes = 32u * sizeof(float) };
                 SweetRenderIndexedDraw idx16 = { .index_buffer_handle = M6_RT_LOCAL_IB_HANDLE, .index_type = 0u, .index_buffer_offset = 0u, .index_count = 6u, .base_vertex = 0, .base_instance = 0u };
                 SweetShaderTextureBinding tb;

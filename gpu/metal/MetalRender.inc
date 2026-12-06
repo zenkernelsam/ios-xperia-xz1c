@@ -272,7 +272,7 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
     auto color=d.colorAttachments[0];bool valid=owner && d && [vertex isKindOfClass:[SweetMTLFunction class]] && [fragment isKindOfClass:[SweetMTLFunction class]] && vertex.device==owner && fragment.device==owner && d.rasterSampleCount<=4 && sweet_multisample_count((uint32_t)d.rasterSampleCount) &&
         (d.depthAttachmentPixelFormat==MTLPixelFormatInvalid || (sweet_is_depth_format(d.depthAttachmentPixelFormat) && sweetgl_metal_depth32_supported())) &&
         (d.stencilAttachmentPixelFormat==MTLPixelFormatInvalid || (sweet_is_stencil_format(d.stencilAttachmentPixelFormat) && sweetgl_metal_stencil8_supported())) &&
-        !d.alphaToCoverageEnabled && !d.alphaToOneEnabled && d.rasterizationEnabled && !d.vertexDescriptor.layouts[0].stride &&
+        !d.alphaToCoverageEnabled && !d.alphaToOneEnabled && d.rasterizationEnabled &&
         !sweet_is_ds_format(color.pixelFormat) && sweet_texture_pixel_bytes((uint32_t)color.pixelFormat);
     SweetRenderPipelineConfig config={};
     if(valid)for(unsigned i=0;i<8;++i){auto c=d.colorAttachments[i];if(c.pixelFormat==MTLPixelFormatInvalid)continue;
@@ -286,24 +286,13 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
     if(valid && d.rasterSampleCount>1)valid=
         (d.depthAttachmentPixelFormat==MTLPixelFormatInvalid || sweetgl_metal_multisample_supported((uint32_t)d.depthAttachmentPixelFormat,(uint32_t)d.rasterSampleCount)) &&
         (d.stencilAttachmentPixelFormat==MTLPixelFormatInvalid || sweetgl_metal_multisample_supported((uint32_t)d.stencilAttachmentPixelFormat,(uint32_t)d.rasterSampleCount));
-    GPU::Compiler::Entry vs,fs;std::string vertex_source,fragment_source;
-    if(valid)valid=render_entry(vertex,1,vs,diagnostic) && render_entry(fragment,2,fs,diagnostic);
-    if(valid)valid=!(vs.reflection.attributeMask || fs.reflection.framebufferMask || vs.reflection.writeMask) &&
-        SweetAIR::graphicsESSL(vs.glsl,1,vs.reflection,vertex_source,diagnostic) && SweetAIR::graphicsESSL(fs.glsl,2,fs.reflection,fragment_source,diagnostic);
-    if(valid)for(unsigned i=0;i<fs.reflection.varyingCount;++i){bool found=false;auto &input=fs.reflection.varyings[i];
-        for(unsigned j=0;j<vs.reflection.varyingCount;++j){auto &output=vs.reflection.varyings[j];if(!memcmp(input.semantic,output.semantic,sizeof(input.semantic)) && input.components==output.components && input.mode==output.mode){found=true;break;}}
-        if(!found){valid=false;diagnostic="AIR vertex/fragment varyings disagree";break;}}
-    config.format=(uint32_t)color.pixelFormat;config.vertex_buffers=vs.reflection.bufferMask;
-    config.fragment_buffers=fs.reflection.bufferMask;config.fragment_writes=fs.reflection.writeMask;config.vertex_texture_slots=vs.reflection.textureBindings;config.fragment_texture_slots=fs.reflection.textureBindings;
+    config.format=(uint32_t)color.pixelFormat;
     config.blend_enabled=color.blendingEnabled;config.source_rgb=(uint32_t)color.sourceRGBBlendFactor;config.destination_rgb=(uint32_t)color.destinationRGBBlendFactor;config.operation_rgb=(uint32_t)color.rgbBlendOperation;
     config.source_alpha=(uint32_t)color.sourceAlphaBlendFactor;config.destination_alpha=(uint32_t)color.destinationAlphaBlendFactor;config.operation_alpha=(uint32_t)color.alphaBlendOperation;config.write_mask=(uint32_t)color.writeMask;
     if(config.source_rgb>14 || config.destination_rgb>14 || config.source_alpha>14 || config.destination_alpha>14 || config.operation_rgb>4 || config.operation_alpha>4 || config.write_mask>15)valid=false;
-    if(valid){uint32_t outputs=0;for(unsigned i=0;i<8;++i){std::string name=i?"_qcolor"+std::to_string(i):"_qcolor";
-            if(fragment_source.find("layout(location="+std::to_string(i)+") out vec4 "+name+";")!=std::string::npos)outputs|=1u<<i;}
-        if(!outputs || (outputs&~config.color_mask)){valid=false;diagnostic="Actual AIR color outputs require matching attachment formats";}}
     char message[4096]={0};
     uint32_t vdesc_buf_mask=0u;
-    if(valid && sweetgl_metal_select_backend_policy(nullptr)==SWEET_MG_BACKEND_GALLIUM){
+    if(valid && vertex->_stage==1 && fragment->_stage==2 && sweetgl_metal_select_backend_policy(nullptr)==SWEET_MG_BACKEND_GALLIUM){
         SweetMetalVertexDescriptor vdesc={};bool has_vdesc=false,vd_extract_ok=true;
         MTLVertexDescriptor *mvd=d.vertexDescriptor;
         if(mvd){
@@ -337,9 +326,24 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
         }else if(reason==SWEET_MG_FB_NONE){reason=SWEET_MG_FB_OTHER;}
         if(!_galliumProgram){sweet_metal_sys_record_fallback(&g_sweet_metal_sys_counters,false,reason);sweet_metal_sys_maybe_log();}
     }
-    if(valid && !_galliumProgram)_program=d.rasterSampleCount>1?
-        sweetgl_metal_render_create_multisample(vertex_source.c_str(),fragment_source.c_str(),&config,(uint32_t)d.rasterSampleCount,message,sizeof(message)):
-        sweetgl_metal_render_create(vertex_source.c_str(),fragment_source.c_str(),&config,message,sizeof(message));
+    if(valid && !_galliumProgram){
+        GPU::Compiler::Entry vs,fs;std::string vertex_source,fragment_source;
+        if(d.vertexDescriptor.layouts[0].stride)valid=false;
+        if(valid)valid=render_entry(vertex,1,vs,diagnostic) && render_entry(fragment,2,fs,diagnostic);
+        if(valid)valid=!(vs.reflection.attributeMask || fs.reflection.framebufferMask || vs.reflection.writeMask) &&
+            SweetAIR::graphicsESSL(vs.glsl,1,vs.reflection,vertex_source,diagnostic) && SweetAIR::graphicsESSL(fs.glsl,2,fs.reflection,fragment_source,diagnostic);
+        if(valid)for(unsigned i=0;i<fs.reflection.varyingCount;++i){bool found=false;auto &input=fs.reflection.varyings[i];
+            for(unsigned j=0;j<vs.reflection.varyingCount;++j){auto &output=vs.reflection.varyings[j];if(!memcmp(input.semantic,output.semantic,sizeof(input.semantic)) && input.components==output.components && input.mode==output.mode){found=true;break;}}
+            if(!found){valid=false;diagnostic="AIR vertex/fragment varyings disagree";break;}}
+        config.vertex_buffers=vs.reflection.bufferMask;config.fragment_buffers=fs.reflection.bufferMask;
+        config.fragment_writes=fs.reflection.writeMask;config.vertex_texture_slots=vs.reflection.textureBindings;config.fragment_texture_slots=fs.reflection.textureBindings;
+        if(valid){uint32_t outputs=0;for(unsigned i=0;i<8;++i){std::string name=i?"_qcolor"+std::to_string(i):"_qcolor";
+                if(fragment_source.find("layout(location="+std::to_string(i)+") out vec4 "+name+";")!=std::string::npos)outputs|=1u<<i;}
+            if(!outputs || (outputs&~config.color_mask)){valid=false;diagnostic="Actual AIR color outputs require matching attachment formats";}}
+        if(valid)_program=d.rasterSampleCount>1?
+            sweetgl_metal_render_create_multisample(vertex_source.c_str(),fragment_source.c_str(),&config,(uint32_t)d.rasterSampleCount,message,sizeof(message)):
+            sweetgl_metal_render_create(vertex_source.c_str(),fragment_source.c_str(),&config,message,sizeof(message));
+    }
     if(!_program && !_galliumProgram){if(diagnostic.empty())diagnostic=message;if(diagnostic.empty())diagnostic="Render descriptor or actual AIR interface is unsupported";
         if(error)*error=metal_compile_error(diagnostic);[self release];return nil;}
     _vertexBufferMask=config.vertex_buffers|vdesc_buf_mask;_fragmentBufferMask=config.fragment_buffers;
@@ -630,20 +634,21 @@ static NSError *execute_metal_render(NSDictionary *operation,id<MTLDevice> devic
     if(pipeline->_samples!=samples)return metal_queue_error(@"Render raster sample count differs from pass");
     SweetRenderDraw draw;memcpy(&draw,drawData.bytes,sizeof(draw));SweetShaderBufferBinding buffers[16]={};SweetShaderTextureBinding textures[32]={};SweetShaderSamplerBinding samplers[16]={};unsigned n=0,t=0,s=0;
     for(unsigned stage=1;stage<=2;++stage){NSDictionary *bindings=operation[stage==1?@"vertexBuffers":@"fragmentBuffers"];
+        bool gallium_only=(pipeline->_galliumProgram!=nullptr && pipeline->_program==nullptr);
         uint32_t required=stage==1?pipeline->_vertexBufferMask:pipeline->_fragmentBufferMask,selected=0;
         for(NSNumber *key in bindings){NSDictionary *binding=bindings[key];auto buffer=(SweetMTLBuffer *)binding[@"buffer"];uint64_t offset=[binding[@"offset"] unsignedLongLongValue];
             if(key.unsignedLongLongValue>=8)return metal_queue_error(@"Render buffer index exceeds the shader namespace");
             // Metal retains encoder bindings when the pipeline changes. Only
             // inputs reflected by this immutable pipeline are consumed by its
             // draw; leave unused bindings in the retained command snapshot.
-            uint32_t bit=1u<<key.unsignedIntValue;if(!(required&bit))continue;
+            uint32_t bit=1u<<key.unsignedIntValue;if(!gallium_only && !(required&bit))continue;
             if(n>=16 || ![buffer isKindOfClass:[SweetMTLBuffer class]] || buffer.device!=device ||
                 offset>=buffer.length)return metal_queue_error(@"Render buffer owner/range invalid");
             for(id object in targets)if(object!=[NSNull null] && buffer->_backing.handle==[(SweetMTLTexture *)object sweetBacking].handle)return metal_queue_error(@"Render buffer aliases a color target");
             if(depth && buffer->_backing.handle==[depth sweetBacking].handle)return metal_queue_error(@"Render buffer aliases depth target");
             if(stencil && buffer->_backing.handle==[stencil sweetBacking].handle)return metal_queue_error(@"Render buffer aliases stencil target");
             buffers[n++]={buffer->_backing.handle,key.unsignedIntValue+(stage==2?8:0),offset,buffer.length-offset};selected|=bit;}
-        if(selected!=required)return metal_queue_error(@"Render pipeline is missing a required buffer binding");
+        if(!gallium_only && selected!=required)return metal_queue_error(@"Render pipeline is missing a required buffer binding");
         bindings=operation[stage==1?@"vertexTextures":@"fragmentTextures"];for(NSNumber *key in bindings){auto texture=(SweetMTLTexture *)bindings[key];
             if(t>=32 || ![texture isKindOfClass:[SweetMTLTexture class]] || texture.device!=device || texture.storageMode==MTLStorageModeMemoryless)return metal_queue_error(@"Render texture owner invalid");
             for(id object in targets)if(object!=[NSNull null]){auto other=(SweetMTLTexture *)object;

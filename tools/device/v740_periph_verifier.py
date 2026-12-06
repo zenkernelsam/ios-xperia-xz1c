@@ -1,0 +1,1351 @@
+#!/usr/bin/env python3
+"""Offline serial log verifier for v740 peripheral kernel & UX Turbo Pack.
+
+Zero external dependencies (Python 3.12 stdlib only).
+Supports --mode v740-periph, --mode ux-turbo, or --mode both.
+Outputs a machine-readable JSON report with PASS/FAIL verdict, measured
+sub-metrics, 1-based verbatim evidence line numbers, and regression alerts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = 1
+LILAC_SMB2_HARD_ERROR_MASK = 0x73
+DEFAULT_MAX_LINE_BYTES = 180
+QUIET_STUB_MAX_LINE_BYTES = 120
+DEFAULT_QUIET_TARGETS = (
+    "fairplayd.H2",
+    "bluetoothd",
+    "assetsd",
+    "KonaSynthesizer",
+    "MacinTalkAUSP",
+    "SiriTTSSynthesizerAU",
+)
+
+# ---------------------------------------------------------------------------
+# Compiled regex contracts (derived verbatim from v740 & UX Turbo patches)
+# ---------------------------------------------------------------------------
+
+RE_LOOP_LIVE = re.compile(r"^SWEET LOOP LIVE proto=1 token=([0-9a-f]{16})\b")
+RE_LOOP_ACK = re.compile(r"^SWEET LOOP ACK FASTBOOT token=([0-9a-f]{16})\b")
+
+# 0001: Peripheral IOKit services
+RE_PERIPH_V740 = re.compile(
+    r"^SWEET PERIPH V740: dt_hap=(\d+) hap=(\d+) rgb=(\d+) hall=(\d+)$"
+)
+RE_HAP_SVC = re.compile(
+    r"^SWEET HAP SVC: ms=(\d+) vm=0x([0-9a-fA-F]+) rc=(-?\d+) total=(\d+) rl=(\d+)$"
+)
+RE_RGB_SVC = re.compile(
+    r"^SWEET RGB SVC: rgb=(\d+),(\d+),(\d+) rc=(-?\d+) upd=(\d+)$"
+)
+RE_DT_HAPTICS_MISS = re.compile(
+    r"^IOK .*: path IODeviceTree:/product/haptics -> none$"
+)
+
+# 0002: AppleARMBacklight FadePeriod + Tier-A zero-duty off/wake + sinks=7
+RE_BL_REGISTERED = re.compile(
+    r"^SWEET BACKLIGHT: AppleARMBacklight registered service=([^\s]+) "
+    r"range=(\d+)\.\.(\d+) value=(\d+) ceiling=(\d+) min=(\d+) epoch=(\d+)$"
+)
+RE_BL_PREPARE_REFUSED = re.compile(
+    r"^SWEET BACKLIGHT: prepare refused state=(\d+) fault=(\d+) en=(\d+) "
+    r"sinks=(\d+) mod=(\d+) duty0=(\d+) duty1=(\d+)$"
+)
+RE_BL_SELFTEST_FAILED = re.compile(
+    r"^SWEET BACKLIGHT: selftest failed, write path locked$"
+)
+RE_BL_SELFTEST_STEP = re.compile(
+    r"^SWEET BACKLIGHT: selftest (dim|restore) target=(\d+) res=(-?\d+) "
+    r"duty0=(\d+) duty1=(\d+) fault=(\d+) enabled=(\d+) sinks=(\d+) "
+    r"modulators=(\d+) poison=(\d+)$"
+)
+RE_BL_SET_PROPS = re.compile(
+    r"^SWEET BACKLIGHT: setProperties brightness=(\d+) mapped_duty=(\d+) "
+    r"level=(\d+) has_level=(\d+) fade=(\d+) rc=0x([0-9a-fA-F]+) "
+    r"duty0=(\d+) duty1=(\d+) fault=(\d+) poison=(\d+)$"
+)
+RE_WLED_SAMPLE = re.compile(
+    r"^SWEET WLED SAMPLE token=([0-9a-f]{16}) id=(\d+) state=(\d+) fault=(\d+) "
+    r"enabled=(\d+) sinks=(\d+) modulators=(\d+) duty0=(\d+) duty1=(\d+) "
+    r"read_only=1(?:\s+wire_crc=([0-9a-f]{8}))?$"
+)
+
+# 0003: SweetBattery INHIBIT_CHARGE full=1 + 4x read-only SMB2 regs
+RE_BATTERY_MAIN = re.compile(
+    r"^SWEET BATTERY: ([^,]+), (\d+)% (\d+)mV (-?\d+)mA "
+    r"current-valid=(\d+) temperature=(-?\d+) temp-valid=(\d+) "
+    r"external=(\d+) charging=(\d+) full=(\d+) "
+    r"usb=0x([0-9a-fA-F]+) st1=0x([0-9a-fA-F]+) st2=0x([0-9a-fA-F]+) "
+    r"rev=(\d+) ibat_raw=0x([0-9a-fA-F]+)$"
+)
+RE_BATTERY_SMB2 = re.compile(
+    r"^SWEET BATTERY SMB2: st3=0x([0-9a-fA-F]{2}) st4=0x([0-9a-fA-F]{2}) "
+    r"st7=0x([0-9a-fA-F]{2}) cfg2=0x([0-9a-fA-F]{2})$"
+)
+
+# 0004: sweet_touch_rmi4 fast-boot sweep skip + GPIO125 idle-skip
+RE_RMI4_STARTING = re.compile(r"^SWEET RMI4: starting in (\d+) s$")
+RE_RMI4_FASTBOOT_SKIP = re.compile(
+    r"^SWEET RMI4: fast-boot sweep skipped \(sweetrmi4dbg=0\)$"
+)
+RE_RMI4_DEBUG_SWEEP = re.compile(
+    r"^SWEET RMI4: (?:P0 |LE |PG0 |CAND |PDT 0x[0-9a-fA-F]+:)"
+)
+RE_RMI4_V740_TELEM = re.compile(
+    r"^SWEET RMI4: v740 poll_ms=(\d+) idle_skip=(\d+) hb_skip=(\d+)$"
+)
+RE_RMI4_FUNC_READY = re.compile(
+    r"^SWEET RMI4: F(11|12) page=(\d+) max=(\d+)x(\d+) obj=(\d+) bytes=(\d+)$"
+)
+RE_RMI4_FATAL = re.compile(
+    r"^SWEET RMI4: (?:no F\$12/F\$11, stop|MMIO mapping failed|disabled \(sweetrmi4=0\))$"
+)
+
+# Serial completeness & line-length gate
+RE_VERMEER_STATUS = re.compile(
+    r"VERMEER DEBUG: K70DBG004 events=(\d+) tx=(\d+) rx=(\d+) log=(\d+) dropped=(\d+)"
+)
+SCOPED_LINE_PREFIXES = (
+    "SWEET PERIPH V740:",
+    "SWEET HAP SVC:",
+    "SWEET RGB SVC:",
+    "SWEET BACKLIGHT:",
+    "SWEET WLED SAMPLE ",
+    "SWEET BATTERY SMB2:",
+    "SWEET RMI4:",
+    "SWEET FB:",
+    "SWEET QUIET STUB ",
+    "SWEET GEOSAFEAREA ",
+    "SWEET GEO:",
+    "SWEET GLAYOUT ",
+    "VERMEER DEBUG: K70DBG004 ",
+)
+# Legacy v739 SweetBattery.cpp L163 emits 180-192 B with usb/st1/st2/rev/ibat_raw.
+LEGACY_BATTERY_MAX_LINE_BYTES = 200
+
+# UX Turbo Pack contracts
+RE_FB_CADENCE = re.compile(r"^SWEET FB: present cadence (\d+) Hz$")
+RE_CMDLINE_FB_HZ10 = re.compile(r"(?:^|\s)sweetfb_hz=10(?:\s|$)")
+RE_CMDLINE_RMI4_DELAY = re.compile(r"(?:^|\s)sweetrmi4delay=(\d+)(?:\s|$)")
+RE_QUIET_STUB = re.compile(
+    r"^SWEET QUIET STUB proc=([A-Za-z0-9._-]+) pid=(\d+) action=([A-Za-z0-9._-]+)$"
+)
+RE_REPORTCRASH_EXEC = re.compile(r"^exec ReportCrash\b")
+RE_REPORTCRASH_AKS = re.compile(r"^SWEET AKS: ReportCrash\b")
+RE_GEOSAFEAREA_MODE = re.compile(
+    r"^SWEET GEOSAFEAREA MODE enabled=(\d+) window_hook=(\d+) corner_hook=(\d+)$"
+)
+RE_GEO_SAFE_AREA = re.compile(
+    r"^SWEET GEO: window=(\d+) safe_area="
+    r"(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?) "
+    r"ABI=UIEdgeInsets64$"
+)
+RE_GLAYOUT_BEGIN = re.compile(r"^SWEET GLAYOUT BEGIN (.+)$")
+RE_GLAYOUT_GRID = re.compile(r"^SWEET GLAYOUT GRID (.+)$")
+RE_GLAYOUT_END = re.compile(r"^SWEET GLAYOUT END (.+)$")
+
+
+def _ev(line_no: int, text: str) -> dict[str, Any]:
+    return {"line": line_no, "text": text}
+
+
+def _parse_kv(payload: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for tok in payload.split():
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            out[k] = v
+    return out
+
+
+def _extract_lines(raw_bytes: bytes) -> list[tuple[int, str, bytes]]:
+    """Split raw serial bytes into (1-based line_no, decoded_str, raw_line_bytes)."""
+    out: list[tuple[int, str, bytes]] = []
+    for idx, raw_line in enumerate(raw_bytes.splitlines(), start=1):
+        stripped_bytes = raw_line.rstrip(b"\r")
+        text = stripped_bytes.decode("utf-8", errors="replace")
+        out.append((idx, text, stripped_bytes))
+    return out
+
+
+def _detect_window(
+    lines: list[tuple[int, str, bytes]],
+    expected_token: str | None,
+) -> dict[str, Any]:
+    live_matches: list[tuple[int, str]] = []
+    ack_matches: list[tuple[int, str]] = []
+    for line_no, text, _ in lines:
+        m_live = RE_LOOP_LIVE.match(text)
+        if m_live:
+            live_matches.append((line_no, m_live.group(1)))
+        m_ack = RE_LOOP_ACK.match(text)
+        if m_ack:
+            ack_matches.append((line_no, m_ack.group(1)))
+
+    token = expected_token
+    if token is None and len(live_matches) == 1:
+        token = live_matches[0][1]
+
+    live_line: int | None = None
+    ack_line: int | None = None
+    window_errors: list[str] = []
+
+    if token is not None:
+        tok_lives = [ln for ln, tk in live_matches if tk == token]
+        tok_acks = [ln for ln, tk in ack_matches if tk == token]
+        if len(tok_lives) == 1:
+            live_line = tok_lives[0]
+        elif expected_token is not None:
+            window_errors.append(
+                f"expected exactly 1 LIVE marker for token {token}, found {len(tok_lives)}"
+            )
+        if len(tok_acks) == 1:
+            ack_line = tok_acks[0]
+        elif len(tok_acks) > 1:
+            window_errors.append(
+                f"repeated ACK markers ({len(tok_acks)}) for token {token}"
+            )
+        if live_line is not None and ack_line is not None and live_line >= ack_line:
+            window_errors.append(
+                f"out-of-order LIVE/ACK markers (live={live_line} >= ack={ack_line})"
+            )
+
+    mode = "live_to_ack" if (live_line is not None and ack_line is not None and live_line < ack_line) else "full_log"
+    return {
+        "mode": mode,
+        "token": token,
+        "live_line": live_line,
+        "ack_line": ack_line,
+        "errors": window_errors,
+    }
+
+
+def _slice_boot_to_ack(
+    lines: list[tuple[int, str, bytes]],
+    window: dict[str, Any],
+) -> list[tuple[int, str, bytes]]:
+    """Early boot + LIVE through ACK (excludes post-ACK shutdown chatter)."""
+    ack_line = window.get("ack_line")
+    if ack_line is not None:
+        return [item for item in lines if item[0] <= ack_line]
+    return lines
+
+
+def _slice_live_to_ack(
+    lines: list[tuple[int, str, bytes]],
+    window: dict[str, Any],
+) -> list[tuple[int, str, bytes]]:
+    """Strictly LIVE..ACK when both markers are present; otherwise full log."""
+    if window.get("mode") == "live_to_ack":
+        lo = window["live_line"]
+        hi = window["ack_line"]
+        return [item for item in lines if lo <= item[0] <= hi]
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# Mode 1: v740-periph checks
+# ---------------------------------------------------------------------------
+
+def check_periph_iokit_services(
+    boot_lines: list[tuple[int, str, bytes]],
+) -> dict[str, Any]:
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+    v740_reg: dict[str, int] | None = None
+    hap_probes: list[dict[str, Any]] = []
+    rgb_probes: list[dict[str, Any]] = []
+    dt_haptics_misses: list[int] = []
+
+    for line_no, text, _ in boot_lines:
+        m = RE_PERIPH_V740.match(text)
+        if m:
+            v740_reg = {
+                "dt_hap": int(m.group(1)),
+                "hap": int(m.group(2)),
+                "rgb": int(m.group(3)),
+                "hall": int(m.group(4)),
+            }
+            evidence.append(_ev(line_no, text))
+            continue
+        m_hap = RE_HAP_SVC.match(text)
+        if m_hap:
+            rec = {
+                "line": line_no,
+                "ms": int(m_hap.group(1)),
+                "vm": int(m_hap.group(2), 16),
+                "rc": int(m_hap.group(3)),
+                "total": int(m_hap.group(4)),
+                "rl": int(m_hap.group(5)),
+            }
+            hap_probes.append(rec)
+            evidence.append(_ev(line_no, text))
+            continue
+        m_rgb = RE_RGB_SVC.match(text)
+        if m_rgb:
+            rec = {
+                "line": line_no,
+                "r": int(m_rgb.group(1)),
+                "g": int(m_rgb.group(2)),
+                "b": int(m_rgb.group(3)),
+                "rc": int(m_rgb.group(4)),
+                "upd": int(m_rgb.group(5)),
+            }
+            rgb_probes.append(rec)
+            evidence.append(_ev(line_no, text))
+            continue
+        if RE_DT_HAPTICS_MISS.match(text):
+            dt_haptics_misses.append(line_no)
+            evidence.append(_ev(line_no, text))
+
+    if v740_reg is None:
+        regressions.append("missing 'SWEET PERIPH V740:' IOKit registration line")
+    else:
+        for key in ("dt_hap", "hap", "rgb", "hall"):
+            if v740_reg[key] != 1:
+                regressions.append(f"v740 peripheral registration failed: {key}={v740_reg[key]}")
+
+    if dt_haptics_misses:
+        regressions.append(
+            f"IODeviceTree:/product/haptics lookup returned none at lines {dt_haptics_misses}"
+        )
+    for p in hap_probes:
+        if p["rc"] < 0 and p["rc"] != -3:  # -3 is expected rate-limit guardrail
+            regressions.append(f"LilacHapticsService probe fault rc={p['rc']} at line {p['line']}")
+    for p in rgb_probes:
+        if p["rc"] < 0 and p["rc"] != -2:  # -2 is expected rate-limit guardrail
+            regressions.append(f"LilacRgbLedService probe fault rc={p['rc']} at line {p['line']}")
+
+    return {
+        "name": "periph_iokit_services",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "registration": v740_reg,
+            "haptics_probe_count": len(hap_probes),
+            "rgb_probe_count": len(rgb_probes),
+            "dt_haptics_miss_count": len(dt_haptics_misses),
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
+def check_backlight_v740(
+    boot_lines: list[tuple[int, str, bytes]],
+    require_off_wake: bool = False,
+    require_fade: bool = False,
+) -> dict[str, Any]:
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+
+    registered: dict[str, Any] | None = None
+    observed_sinks: list[int] = []
+    selftest_steps: list[dict[str, Any]] = []
+    wled_samples: list[dict[str, Any]] = []
+    set_props: list[dict[str, Any]] = []
+
+    saw_zero_duty_off = False
+    off_to_wake_count = 0
+    fade_count = 0
+    in_off_state = False
+
+    for line_no, text, _ in boot_lines:
+        m_reg = RE_BL_REGISTERED.match(text)
+        if m_reg:
+            registered = {
+                "service": m_reg.group(1),
+                "range_min": int(m_reg.group(2)),
+                "range_max": int(m_reg.group(3)),
+                "value": int(m_reg.group(4)),
+                "ceiling": int(m_reg.group(5)),
+                "min_duty": int(m_reg.group(6)),
+                "epoch": int(m_reg.group(7)),
+            }
+            evidence.append(_ev(line_no, text))
+            continue
+
+        m_ref = RE_BL_PREPARE_REFUSED.match(text)
+        if m_ref:
+            regressions.append(
+                f"AppleARMBacklight prepare refused (sinks={m_ref.group(4)} mod={m_ref.group(5)} "
+                f"fault={m_ref.group(2)}) at line {line_no}"
+            )
+            evidence.append(_ev(line_no, text))
+            continue
+
+        if RE_BL_SELFTEST_FAILED.match(text):
+            regressions.append(f"AppleARMBacklight selftest failed at line {line_no}")
+            evidence.append(_ev(line_no, text))
+            continue
+
+        m_st = RE_BL_SELFTEST_STEP.match(text)
+        if m_st:
+            step = {
+                "line": line_no,
+                "kind": m_st.group(1),
+                "target": int(m_st.group(2)),
+                "res": int(m_st.group(3)),
+                "duty0": int(m_st.group(4)),
+                "duty1": int(m_st.group(5)),
+                "fault": int(m_st.group(6)),
+                "enabled": int(m_st.group(7)),
+                "sinks": int(m_st.group(8)),
+                "modulators": int(m_st.group(9)),
+                "poison": int(m_st.group(10)),
+            }
+            selftest_steps.append(step)
+            observed_sinks.append(step["sinks"])
+            evidence.append(_ev(line_no, text))
+            if step["sinks"] not in (3, 7):
+                regressions.append(
+                    f"backlight selftest {step['kind']} invalid sinks={step['sinks']} (expected 3 or 7) at line {line_no}"
+                )
+            if step["modulators"] != 3 or step["fault"] != 0 or step["enabled"] != 1 or step["poison"] != 0:
+                regressions.append(
+                    f"backlight selftest {step['kind']} unhealthy hw state at line {line_no}"
+                )
+            if step["duty0"] != step["duty1"]:
+                regressions.append(
+                    f"backlight selftest {step['kind']} duty mismatch {step['duty0']}!={step['duty1']} at line {line_no}"
+                )
+            continue
+
+        m_wled = RE_WLED_SAMPLE.match(text)
+        if m_wled:
+            sample = {
+                "line": line_no,
+                "state": int(m_wled.group(3)),
+                "fault": int(m_wled.group(4)),
+                "enabled": int(m_wled.group(5)),
+                "sinks": int(m_wled.group(6)),
+                "modulators": int(m_wled.group(7)),
+                "duty0": int(m_wled.group(8)),
+                "duty1": int(m_wled.group(9)),
+            }
+            wled_samples.append(sample)
+            observed_sinks.append(sample["sinks"])
+            evidence.append(_ev(line_no, text))
+            if sample["sinks"] not in (3, 7):
+                regressions.append(
+                    f"WLED sample invalid sinks={sample['sinks']} (expected 3 or 7) at line {line_no}"
+                )
+            if sample["fault"] != 0 or sample["enabled"] != 1 or sample["modulators"] != 3:
+                regressions.append(
+                    f"WLED sample unhealthy state fault={sample['fault']} en={sample['enabled']} "
+                    f"mod={sample['modulators']} at line {line_no}"
+                )
+            if sample["duty0"] != sample["duty1"]:
+                regressions.append(
+                    f"WLED sample duty mismatch {sample['duty0']}!={sample['duty1']} at line {line_no}"
+                )
+            continue
+
+        m_sp = RE_BL_SET_PROPS.match(text)
+        if m_sp:
+            rec = {
+                "line": line_no,
+                "brightness": int(m_sp.group(1)),
+                "mapped_duty": int(m_sp.group(2)),
+                "level": int(m_sp.group(3)),
+                "has_level": int(m_sp.group(4)),
+                "fade_q16": int(m_sp.group(5)),
+                "rc": int(m_sp.group(6), 16),
+                "duty0": int(m_sp.group(7)),
+                "duty1": int(m_sp.group(8)),
+                "fault": int(m_sp.group(9)),
+                "poison": int(m_sp.group(10)),
+            }
+            set_props.append(rec)
+            evidence.append(_ev(line_no, text))
+            if rec["rc"] != 0 or rec["fault"] != 0 or rec["poison"] != 0:
+                regressions.append(
+                    f"AppleARMBacklight setProperties error rc=0x{rec['rc']:x} "
+                    f"fault={rec['fault']} poison={rec['poison']} at line {line_no}"
+                )
+            elif rec["duty0"] != rec["duty1"]:
+                regressions.append(
+                    f"AppleARMBacklight setProperties duty mismatch {rec['duty0']}!={rec['duty1']} at line {line_no}"
+                )
+            else:
+                if rec["fade_q16"] > 0:
+                    fade_count += 1
+                if rec["brightness"] == 0 and rec["mapped_duty"] == 0 and rec["duty0"] == 0:
+                    saw_zero_duty_off = True
+                    in_off_state = True
+                elif rec["brightness"] > 0 and rec["duty0"] > 0 and in_off_state:
+                    off_to_wake_count += 1
+                    in_off_state = False
+
+    if registered is None:
+        regressions.append("missing 'SWEET BACKLIGHT: AppleARMBacklight registered' line")
+    if not observed_sinks:
+        regressions.append("missing WLED/selftest sinks telemetry to verify sinks=7/3 contract")
+    if require_off_wake and (not saw_zero_duty_off or off_to_wake_count < 1):
+        regressions.append(
+            f"Tier-A zero-duty off/wake cycle incomplete (off={saw_zero_duty_off}, wakes={off_to_wake_count})"
+        )
+    if require_fade and fade_count < 1:
+        regressions.append("missing bounded FadePeriod (fade>0) setProperties observation")
+
+    return {
+        "name": "backlight_v740",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "registered": registered is not None,
+            "range_max": registered["range_max"] if registered else None,
+            "ceiling": registered["ceiling"] if registered else None,
+            "observed_sinks": sorted(set(observed_sinks)),
+            "sinks7_accepted": 7 in observed_sinks and registered is not None,
+            "selftest_steps": len(selftest_steps),
+            "wled_samples": len(wled_samples),
+            "set_properties_count": len(set_props),
+            "fade_transitions": fade_count,
+            "zero_duty_off_observed": saw_zero_duty_off,
+            "off_to_wake_transitions": off_to_wake_count,
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
+def check_sweet_battery_v740(
+    boot_lines: list[tuple[int, str, bytes]],
+) -> dict[str, Any]:
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+
+    measured_samples: list[dict[str, Any]] = []
+    smb2_samples: list[dict[str, Any]] = []
+    inhibit_full_verified = False
+
+    for line_no, text, _ in boot_lines:
+        m_bat = RE_BATTERY_MAIN.match(text)
+        if m_bat:
+            source = m_bat.group(1)
+            rec = {
+                "line": line_no,
+                "source": source,
+                "percent": int(m_bat.group(2)),
+                "mv": int(m_bat.group(3)),
+                "ma": int(m_bat.group(4)),
+                "current_valid": int(m_bat.group(5)),
+                "temperature": int(m_bat.group(6)),
+                "temp_valid": int(m_bat.group(7)),
+                "external": int(m_bat.group(8)),
+                "charging": int(m_bat.group(9)),
+                "full": int(m_bat.group(10)),
+                "usb": int(m_bat.group(11), 16),
+                "st1": int(m_bat.group(12), 16),
+                "st2": int(m_bat.group(13), 16),
+                "rev": int(m_bat.group(14)),
+                "ibat_raw": int(m_bat.group(15), 16),
+            }
+            if "PMI8998 FG3" in source:
+                measured_samples.append(rec)
+                evidence.append(_ev(line_no, text))
+                st_bits = rec["st1"] & 0x7
+                hard_err = (rec["st2"] & LILAC_SMB2_HARD_ERROR_MASK) != 0
+                # v740 lilac_charge_full_v2 contract:
+                # external && !hard_err && (st==5 || (st==6 && percent>=99)) => full==1
+                expected_full = (
+                    rec["external"] == 1
+                    and not hard_err
+                    and (st_bits == 5 or (st_bits == 6 and rec["percent"] >= 99))
+                )
+                if st_bits == 6 and rec["external"] == 1 and not hard_err and rec["percent"] >= 99:
+                    if rec["full"] == 1:
+                        inhibit_full_verified = True
+                    else:
+                        regressions.append(
+                            f"SweetBattery INHIBIT_CHARGE regression: st1=0x{rec['st1']:02x} "
+                            f"percent={rec['percent']}% external=1 st2=0x{rec['st2']:02x} "
+                            f"reported full=0 (expected full=1) at line {line_no}"
+                        )
+                elif expected_full and rec["full"] != 1:
+                    regressions.append(
+                        f"SweetBattery full flag mismatch: st1=0x{rec['st1']:02x} "
+                        f"percent={rec['percent']}% expected full=1 got full={rec['full']} at line {line_no}"
+                    )
+                elif not expected_full and rec["full"] == 1:
+                    regressions.append(
+                        f"SweetBattery false full=1: st1=0x{rec['st1']:02x} "
+                        f"st2=0x{rec['st2']:02x} percent={rec['percent']}% at line {line_no}"
+                    )
+            continue
+
+        m_smb2 = RE_BATTERY_SMB2.match(text)
+        if m_smb2:
+            rec = {
+                "line": line_no,
+                "st3": f"0x{m_smb2.group(1).lower()}",
+                "st4": f"0x{m_smb2.group(2).lower()}",
+                "st7": f"0x{m_smb2.group(3).lower()}",
+                "cfg2": f"0x{m_smb2.group(4).lower()}",
+            }
+            smb2_samples.append(rec)
+            evidence.append(_ev(line_no, text))
+
+    if not measured_samples:
+        regressions.append("missing measured 'SWEET BATTERY: PMI8998 FG3 / measured MSOC' line")
+    if not smb2_samples:
+        regressions.append("missing 'SWEET BATTERY SMB2: st3=... st4=... st7=... cfg2=...' 4-register line")
+
+    latest_bat = measured_samples[-1] if measured_samples else None
+    latest_smb2 = smb2_samples[-1] if smb2_samples else None
+
+    return {
+        "name": "sweet_battery_v740",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "measured_count": len(measured_samples),
+            "smb2_diag_count": len(smb2_samples),
+            "inhibit_charge_full1_verified": inhibit_full_verified,
+            "latest_percent": latest_bat["percent"] if latest_bat else None,
+            "latest_st1": f"0x{latest_bat['st1']:02x}" if latest_bat else None,
+            "latest_st2": f"0x{latest_bat['st2']:02x}" if latest_bat else None,
+            "latest_full": latest_bat["full"] if latest_bat else None,
+            "latest_smb2": (
+                {k: latest_smb2[k] for k in ("st3", "st4", "st7", "cfg2")}
+                if latest_smb2
+                else None
+            ),
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
+def check_touch_rmi4_v740(
+    boot_lines: list[tuple[int, str, bytes]],
+    allow_idle_skip_off: bool = False,
+) -> dict[str, Any]:
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+
+    fastboot_skipped = False
+    debug_sweep_lines: list[int] = []
+    v740_telem: dict[str, int] | None = None
+    func_ready: dict[str, Any] | None = None
+
+    for line_no, text, _ in boot_lines:
+        if RE_RMI4_FASTBOOT_SKIP.match(text):
+            fastboot_skipped = True
+            evidence.append(_ev(line_no, text))
+            continue
+        if RE_RMI4_DEBUG_SWEEP.match(text):
+            debug_sweep_lines.append(line_no)
+            if len(debug_sweep_lines) <= 5:
+                evidence.append(_ev(line_no, text))
+            continue
+        m_tel = RE_RMI4_V740_TELEM.match(text)
+        if m_tel:
+            v740_telem = {
+                "poll_ms": int(m_tel.group(1)),
+                "idle_skip": int(m_tel.group(2)),
+                "hb_skip": int(m_tel.group(3)),
+            }
+            evidence.append(_ev(line_no, text))
+            continue
+        m_fn = RE_RMI4_FUNC_READY.match(text)
+        if m_fn:
+            func_ready = {
+                "function": f"F{m_fn.group(1)}",
+                "page": int(m_fn.group(2)),
+                "max": f"{m_fn.group(3)}x{m_fn.group(4)}",
+                "obj": int(m_fn.group(5)),
+                "bytes": int(m_fn.group(6)),
+            }
+            evidence.append(_ev(line_no, text))
+            continue
+        if RE_RMI4_FATAL.match(text):
+            regressions.append(f"RMI4 fatal error at line {line_no}: {text}")
+            evidence.append(_ev(line_no, text))
+
+    if not fastboot_skipped:
+        regressions.append("missing 'SWEET RMI4: fast-boot sweep skipped (sweetrmi4dbg=0)'")
+    if debug_sweep_lines:
+        regressions.append(
+            f"1,042x RMI4 debug sweep NOT skipped: found {len(debug_sweep_lines)} debug sweep lines "
+            f"(first at line {debug_sweep_lines[0]})"
+        )
+    if v740_telem is None:
+        regressions.append("missing 'SWEET RMI4: v740 poll_ms=... idle_skip=... hb_skip=...' telemetry")
+    else:
+        if not (5 <= v740_telem["poll_ms"] <= 20):
+            regressions.append(f"RMI4 poll_ms={v740_telem['poll_ms']} out of bounded range [5, 20]")
+        if not allow_idle_skip_off and v740_telem["idle_skip"] != 1:
+            regressions.append(f"RMI4 GPIO125 idle_skip={v740_telem['idle_skip']} (expected 1)")
+        if not (1 <= v740_telem["hb_skip"] <= 64):
+            regressions.append(f"RMI4 hb_skip={v740_telem['hb_skip']} out of bounded range [1, 64]")
+    if func_ready is None:
+        regressions.append("missing 'SWEET RMI4: F12/F11 page=...' touch controller ready line")
+
+    est_hz: float | None = None
+    if v740_telem is not None:
+        # Active touch period ~= poll_ms + 1.8 ms (I2C transfer + 3x200us delay)
+        est_hz = round(1000.0 / (v740_telem["poll_ms"] + 1.8), 1)
+
+    return {
+        "name": "touch_rmi4_v740",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "fast_boot_sweep_skipped": fastboot_skipped,
+            "debug_sweep_line_count": len(debug_sweep_lines),
+            "poll_ms": v740_telem["poll_ms"] if v740_telem else None,
+            "idle_skip": v740_telem["idle_skip"] if v740_telem else None,
+            "hb_skip": v740_telem["hb_skip"] if v740_telem else None,
+            "estimated_active_hz": est_hz,
+            "controller_ready": func_ready is not None,
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Shared check: Serial completeness (dropped=0) & line-length gate (<= 180 B)
+# ---------------------------------------------------------------------------
+
+def check_serial_integrity(
+    boot_lines: list[tuple[int, str, bytes]],
+    live_lines: list[tuple[int, str, bytes]],
+    max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
+) -> dict[str, Any]:
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+
+    status_records: list[dict[str, Any]] = []
+    for line_no, text, _ in live_lines:
+        m = RE_VERMEER_STATUS.search(text)
+        if m:
+            rec = {
+                "line": line_no,
+                "events": int(m.group(1)),
+                "tx": int(m.group(2)),
+                "rx": int(m.group(3)),
+                "log": int(m.group(4)),
+                "dropped": int(m.group(5)),
+            }
+            status_records.append(rec)
+            evidence.append(_ev(line_no, text))
+            if rec["dropped"] != 0:
+                regressions.append(
+                    f"serial ring buffer dropped={rec['dropped']} (>0) at line {line_no}"
+                )
+
+    if not status_records:
+        regressions.append("missing 'VERMEER DEBUG: K70DBG004 ... dropped=0' serial status line")
+
+    scoped_checked = 0
+    scoped_max_bytes = 0
+    legacy_battery_max_bytes = 0
+    over_limit: list[dict[str, Any]] = []
+    for line_no, text, raw_line in boot_lines:
+        if text.startswith(SCOPED_LINE_PREFIXES):
+            scoped_checked += 1
+            nbytes = len(raw_line)
+            if nbytes > scoped_max_bytes:
+                scoped_max_bytes = nbytes
+            if nbytes > max_line_bytes:
+                over_limit.append({"line": line_no, "bytes": nbytes, "text": text})
+                if len(over_limit) <= 5:
+                    evidence.append(_ev(line_no, text))
+        elif text.startswith("SWEET BATTERY:"):
+            nbytes = len(raw_line)
+            if nbytes > legacy_battery_max_bytes:
+                legacy_battery_max_bytes = nbytes
+            if nbytes > max(max_line_bytes, LEGACY_BATTERY_MAX_LINE_BYTES):
+                over_limit.append({"line": line_no, "bytes": nbytes, "text": text})
+                if len(over_limit) <= 5:
+                    evidence.append(_ev(line_no, text))
+
+    if over_limit:
+        regressions.append(
+            f"{len(over_limit)} kernel/observer log line(s) exceed {max_line_bytes} B "
+            f"(max={scoped_max_bytes} B, first at line {over_limit[0]['line']})"
+        )
+
+    max_dropped = max((r["dropped"] for r in status_records), default=None)
+    return {
+        "name": "serial_integrity",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "vermeer_status_count": len(status_records),
+            "max_dropped": max_dropped,
+            "dropped_zero": bool(status_records) and max_dropped == 0,
+            "scoped_lines_checked": scoped_checked,
+            "scoped_max_line_bytes": scoped_max_bytes,
+            "legacy_battery_max_bytes": legacy_battery_max_bytes,
+            "max_line_bytes_limit": max_line_bytes,
+            "over_limit_count": len(over_limit),
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Mode 2: ux-turbo checks
+# ---------------------------------------------------------------------------
+
+def check_fb_refresh_30hz(
+    boot_lines: list[tuple[int, str, bytes]],
+) -> dict[str, Any]:
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+    cadences: list[int] = []
+    fb_hz10_lines: list[int] = []
+
+    for line_no, text, _ in boot_lines:
+        m = RE_FB_CADENCE.match(text)
+        if m:
+            hz = int(m.group(1))
+            cadences.append(hz)
+            evidence.append(_ev(line_no, text))
+            if hz != 30:
+                regressions.append(
+                    f"SweetFramebuffer refresh cadence={hz} Hz (expected 30 Hz) at line {line_no}"
+                )
+        if RE_CMDLINE_FB_HZ10.search(text):
+            fb_hz10_lines.append(line_no)
+            evidence.append(_ev(line_no, text))
+            regressions.append(f"throttling boot-arg 'sweetfb_hz=10' detected at line {line_no}")
+
+    if not cadences:
+        regressions.append("missing 'SWEET FB: present cadence <N> Hz' line")
+
+    return {
+        "name": "fb_refresh_30hz",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "observed_hz": sorted(set(cadences)),
+            "target_30hz_confirmed": bool(cadences) and all(h == 30 for h in cadences),
+            "sweetfb_hz10_present": bool(fb_hz10_lines),
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
+def check_touch_fast_delay(
+    boot_lines: list[tuple[int, str, bytes]],
+    max_delay_s: int = 15,
+) -> dict[str, Any]:
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+    delays: list[int] = []
+    cmdline_delays: list[int] = []
+
+    for line_no, text, _ in boot_lines:
+        m = RE_RMI4_STARTING.match(text)
+        if m:
+            sec = int(m.group(1))
+            delays.append(sec)
+            evidence.append(_ev(line_no, text))
+            if sec < 1 or sec > max_delay_s:
+                regressions.append(
+                    f"touch cold-start delay={sec} s exceeds <= {max_delay_s} s target at line {line_no}"
+                )
+        m_cmd = RE_CMDLINE_RMI4_DELAY.search(text)
+        if m_cmd:
+            csec = int(m_cmd.group(1))
+            cmdline_delays.append(csec)
+            if csec < 1 or csec > max_delay_s:
+                evidence.append(_ev(line_no, text))
+                regressions.append(
+                    f"cmdline sweetrmi4delay={csec} exceeds <= {max_delay_s} s at line {line_no}"
+                )
+
+    if not delays:
+        regressions.append("missing 'SWEET RMI4: starting in <N> s' line")
+
+    return {
+        "name": "touch_fast_delay",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "observed_delay_s": sorted(set(delays)),
+            "cmdline_delay_s": sorted(set(cmdline_delays)),
+            "max_allowed_delay_s": max_delay_s,
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
+def count_reportcrash_in_lines(
+    lines: list[tuple[int, str, bytes]],
+) -> tuple[int, int, list[dict[str, Any]]]:
+    exec_count = 0
+    aks_count = 0
+    sample_ev: list[dict[str, Any]] = []
+    for line_no, text, _ in lines:
+        if RE_REPORTCRASH_EXEC.match(text):
+            exec_count += 1
+            if len(sample_ev) < 5:
+                sample_ev.append(_ev(line_no, text))
+        elif RE_REPORTCRASH_AKS.match(text):
+            aks_count += 1
+    return exec_count, aks_count, sample_ev
+
+
+def check_quiet_stub_and_reportcrash(
+    live_lines: list[tuple[int, str, bytes]],
+    quiet_targets: tuple[str, ...],
+    baseline_exec: int,
+    baseline_aks: int,
+    max_exec: int,
+    max_aks: int,
+) -> dict[str, Any]:
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+
+    target_set = set(quiet_targets)
+    hits: list[dict[str, Any]] = []
+    hit_procs: set[str] = set()
+    non_target_hits: list[str] = []
+    bad_actions: list[int] = []
+
+    for line_no, text, raw_line in live_lines:
+        if text.startswith("SWEET QUIET STUB "):
+            m = RE_QUIET_STUB.match(text)
+            evidence.append(_ev(line_no, text))
+            if not m:
+                regressions.append(f"malformed SWEET QUIET STUB line at line {line_no}")
+                continue
+            proc, pid_s, action = m.group(1), m.group(2), m.group(3)
+            pid = int(pid_s)
+            if len(raw_line) > QUIET_STUB_MAX_LINE_BYTES:
+                regressions.append(
+                    f"SWEET QUIET STUB line exceeds {QUIET_STUB_MAX_LINE_BYTES} B ({len(raw_line)} B) at line {line_no}"
+                )
+            if action != "pause":
+                bad_actions.append(line_no)
+                regressions.append(
+                    f"SWEET QUIET STUB unexpected action={action} (expected pause) at line {line_no}"
+                )
+            if pid <= 0:
+                regressions.append(f"SWEET QUIET STUB invalid pid={pid} at line {line_no}")
+            hits.append({"line": line_no, "proc": proc, "pid": pid, "action": action})
+            if proc in target_set:
+                hit_procs.add(proc)
+            else:
+                non_target_hits.append(proc)
+
+    rc_exec, rc_aks, rc_ev = count_reportcrash_in_lines(live_lines)
+    evidence.extend(rc_ev)
+
+    if not hit_procs:
+        regressions.append(
+            "no target noisy process silenced by 'SWEET QUIET STUB proc=<name> pid=<pid> action=pause'"
+        )
+    if rc_exec > max_exec:
+        regressions.append(
+            f"ReportCrash exec count={rc_exec} exceeds threshold <= {max_exec} (baseline={baseline_exec})"
+        )
+    if rc_aks > max_aks:
+        regressions.append(
+            f"ReportCrash AKS storm count={rc_aks} exceeds threshold <= {max_aks} (baseline={baseline_aks})"
+        )
+
+    exec_reduction_pct = (
+        round((baseline_exec - rc_exec) * 100.0 / baseline_exec, 1)
+        if baseline_exec > 0
+        else None
+    )
+    aks_reduction_pct = (
+        round((baseline_aks - rc_aks) * 100.0 / baseline_aks, 1)
+        if baseline_aks > 0
+        else None
+    )
+
+    return {
+        "name": "quiet_stub_and_reportcrash",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "quiet_stub_total_hits": len(hits),
+            "silenced_target_procs": sorted(hit_procs),
+            "non_target_hits": sorted(set(non_target_hits)),
+            "reportcrash_exec_count": rc_exec,
+            "reportcrash_aks_count": rc_aks,
+            "baseline_reportcrash_exec": baseline_exec,
+            "baseline_reportcrash_aks": baseline_aks,
+            "reportcrash_exec_reduction_pct": exec_reduction_pct,
+            "reportcrash_aks_reduction_pct": aks_reduction_pct,
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
+def check_geo_safearea_and_glayout(
+    boot_lines: list[tuple[int, str, bytes]],
+    live_lines: list[tuple[int, str, bytes]],
+    expect_safearea: str = "auto",
+    expected_bottom: float = 0.0,
+    require_glayout: bool = False,
+) -> dict[str, Any]:
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+
+    cmdline_safearea = any("GEO_SAFEAREA=1" in text for _, text, _ in boot_lines)
+    safearea_mode: dict[str, int] | None = None
+    geo_windows: list[dict[str, Any]] = []
+    glayout_begin: dict[str, str] | None = None
+    glayout_grids: list[dict[str, Any]] = []
+    glayout_end: dict[str, str] | None = None
+
+    for line_no, text, _ in live_lines:
+        m_mode = RE_GEOSAFEAREA_MODE.match(text)
+        if m_mode:
+            safearea_mode = {
+                "enabled": int(m_mode.group(1)),
+                "window_hook": int(m_mode.group(2)),
+                "corner_hook": int(m_mode.group(3)),
+            }
+            evidence.append(_ev(line_no, text))
+            continue
+        m_geo = RE_GEO_SAFE_AREA.match(text)
+        if m_geo:
+            win = {
+                "line": line_no,
+                "window": int(m_geo.group(1)),
+                "insets": [
+                    float(m_geo.group(2)),
+                    float(m_geo.group(3)),
+                    float(m_geo.group(4)),
+                    float(m_geo.group(5)),
+                ],
+            }
+            geo_windows.append(win)
+            evidence.append(_ev(line_no, text))
+            continue
+        m_gb = RE_GLAYOUT_BEGIN.match(text)
+        if m_gb:
+            glayout_begin = _parse_kv(m_gb.group(1))
+            evidence.append(_ev(line_no, text))
+            continue
+        m_gg = RE_GLAYOUT_GRID.match(text)
+        if m_gg:
+            kv = _parse_kv(m_gg.group(1))
+            glayout_grids.append({"line": line_no, **kv})
+            evidence.append(_ev(line_no, text))
+            continue
+        m_ge = RE_GLAYOUT_END.match(text)
+        if m_ge:
+            glayout_end = _parse_kv(m_ge.group(1))
+            evidence.append(_ev(line_no, text))
+            continue
+
+    safearea_active = (
+        expect_safearea == "on"
+        or (
+            expect_safearea == "auto"
+            and (cmdline_safearea or safearea_mode is not None)
+        )
+    )
+
+    narrowed_ok = False
+    if safearea_active:
+        if safearea_mode is None:
+            regressions.append("GEO_SAFEAREA=1 active but missing 'SWEET GEOSAFEAREA MODE enabled=1 ...'")
+        else:
+            if safearea_mode["enabled"] != 1 or safearea_mode["window_hook"] != 1:
+                regressions.append(
+                    f"GEO_SAFEAREA mode unhealthy: enabled={safearea_mode['enabled']} "
+                    f"window_hook={safearea_mode['window_hook']} corner_hook={safearea_mode['corner_hook']}"
+                )
+        if not geo_windows:
+            regressions.append("GEO_SAFEAREA=1 active but missing 'SWEET GEO: window=... safe_area=...'")
+        else:
+            for w in geo_windows:
+                top, left, bottom, right = w["insets"]
+                if (
+                    abs(top - 20.0) < 0.01
+                    and abs(left - 0.0) < 0.01
+                    and abs(bottom - expected_bottom) < 0.01
+                    and abs(right - 0.0) < 0.01
+                ):
+                    narrowed_ok = True
+                elif top > 20.01 or bottom > expected_bottom + 0.01:
+                    regressions.append(
+                        f"safe_area not narrowed at line {w['line']}: "
+                        f"{top:g},{left:g},{bottom:g},{right:g} (expected 20,0,{expected_bottom:g},0)"
+                    )
+            if not narrowed_ok and not any("safe_area not narrowed" in r for r in regressions):
+                regressions.append(
+                    f"no window matched expected narrowed safe_area 20,0,{expected_bottom:g},0"
+                )
+    elif expect_safearea == "off" and safearea_mode is not None and safearea_mode["enabled"] == 1:
+        regressions.append("GEO_SAFEAREA unexpectedly enabled when --expect-safearea=off")
+
+    # GLAYOUT rev=4 rows=5 check
+    glayout_present = glayout_begin is not None or bool(glayout_grids) or glayout_end is not None
+    must_check_glayout = require_glayout or safearea_active or glayout_present
+    rows5_ok = False
+    if must_check_glayout:
+        if glayout_begin is None or glayout_begin.get("rev") != "4":
+            regressions.append("missing or non-rev4 'SWEET GLAYOUT BEGIN rev=4'")
+        if glayout_end is None or glayout_end.get("rev") != "4":
+            regressions.append("missing or non-rev4 'SWEET GLAYOUT END rev=4'")
+        else:
+            for key in ("refused", "truncated", "write_failures"):
+                val = glayout_end.get(key)
+                if val is not None and val != "0":
+                    regressions.append(f"GLAYOUT END regression: {key}={val} (expected 0)")
+        if not glayout_grids:
+            regressions.append("missing 'SWEET GLAYOUT GRID' record to confirm rows=5")
+        else:
+            for g in glayout_grids:
+                if g.get("rows") == "5" and g.get("valid") == "1":
+                    rows5_ok = True
+            if not rows5_ok:
+                found_rows = [g.get("rows") for g in glayout_grids]
+                regressions.append(f"GLAYOUT GRID rows=5 valid=1 not found (observed rows={found_rows})")
+
+    status = "PASS" if not regressions else "FAIL"
+    if not safearea_active and not must_check_glayout and not regressions:
+        status = "SKIP"
+
+    return {
+        "name": "geo_safearea_and_glayout",
+        "status": status,
+        "metrics": {
+            "safearea_active": safearea_active,
+            "safearea_mode": safearea_mode,
+            "safearea_narrowed_20_0_0_0": narrowed_ok,
+            "observed_windows": [w["insets"] for w in geo_windows],
+            "glayout_rev": int(glayout_begin["rev"]) if glayout_begin and glayout_begin.get("rev", "").isdigit() else None,
+            "glayout_rows5_valid": rows5_ok,
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Orchestrator
+# ---------------------------------------------------------------------------
+
+def verify_log_bytes(
+    raw_bytes: bytes,
+    *,
+    log_label: str = "<memory>",
+    modes: tuple[str, ...] = ("v740-periph", "ux-turbo"),
+    token: str | None = None,
+    max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
+    max_touch_delay_s: int = 15,
+    require_backlight_off_wake: bool = False,
+    require_backlight_fade: bool = False,
+    allow_idle_skip_off: bool = False,
+    expect_safearea: str = "auto",
+    safearea_bottom: float = 0.0,
+    require_glayout: bool = False,
+    quiet_targets: tuple[str, ...] = DEFAULT_QUIET_TARGETS,
+    baseline_reportcrash_exec: int = 10,
+    baseline_reportcrash_aks: int = 126,
+    max_reportcrash_exec: int = 5,
+    max_reportcrash_aks: int = 50,
+) -> dict[str, Any]:
+    lines = _extract_lines(raw_bytes)
+    window = _detect_window(lines, token)
+    boot_lines = _slice_boot_to_ack(lines, window)
+    live_lines = _slice_live_to_ack(lines, window)
+
+    checks: dict[str, dict[str, Any]] = {}
+    if "v740-periph" in modes:
+        checks["periph_iokit_services"] = check_periph_iokit_services(boot_lines)
+        checks["backlight_v740"] = check_backlight_v740(
+            boot_lines,
+            require_off_wake=require_backlight_off_wake,
+            require_fade=require_backlight_fade,
+        )
+        checks["sweet_battery_v740"] = check_sweet_battery_v740(boot_lines)
+        checks["touch_rmi4_v740"] = check_touch_rmi4_v740(
+            boot_lines,
+            allow_idle_skip_off=allow_idle_skip_off,
+        )
+
+    if "ux-turbo" in modes:
+        checks["fb_refresh_30hz"] = check_fb_refresh_30hz(boot_lines)
+        checks["touch_fast_delay"] = check_touch_fast_delay(
+            boot_lines,
+            max_delay_s=max_touch_delay_s,
+        )
+        checks["quiet_stub_and_reportcrash"] = check_quiet_stub_and_reportcrash(
+            live_lines,
+            quiet_targets=quiet_targets,
+            baseline_exec=baseline_reportcrash_exec,
+            baseline_aks=baseline_reportcrash_aks,
+            max_exec=max_reportcrash_exec,
+            max_aks=max_reportcrash_aks,
+        )
+        checks["geo_safearea_and_glayout"] = check_geo_safearea_and_glayout(
+            boot_lines,
+            live_lines,
+            expect_safearea=expect_safearea,
+            expected_bottom=safearea_bottom,
+            require_glayout=require_glayout,
+        )
+
+    checks["serial_integrity"] = check_serial_integrity(
+        boot_lines,
+        live_lines,
+        max_line_bytes=max_line_bytes,
+    )
+
+    regressions: list[str] = list(window["errors"])
+    for chk in checks.values():
+        for msg in chk["regressions"]:
+            regressions.append(f"[{chk['name']}] {msg}")
+
+    passed = sum(1 for c in checks.values() if c["status"] == "PASS")
+    failed = sum(1 for c in checks.values() if c["status"] == "FAIL")
+    skipped = sum(1 for c in checks.values() if c["status"] == "SKIP")
+    verdict = "PASS" if (failed == 0 and not window["errors"]) else "FAIL"
+
+    return {
+        "verifier": "v740_periph_verifier.py",
+        "schema_version": SCHEMA_VERSION,
+        "verdict": verdict,
+        "modes": list(modes),
+        "log_path": log_label,
+        "log_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        "log_bytes": len(raw_bytes),
+        "total_lines": len(lines),
+        "window": {
+            "mode": window["mode"],
+            "token": window["token"],
+            "live_line": window["live_line"],
+            "ack_line": window["ack_line"],
+        },
+        "summary": {
+            "passed": passed,
+            "failed": failed,
+            "skipped": skipped,
+            "total": len(checks),
+        },
+        "checks": checks,
+        "regressions": regressions,
+        "device_operations": 0,
+    }
+
+
+def _resolve_log_and_token(
+    log_path: Path | None,
+    run_dir: Path | None,
+    explicit_token: str | None,
+) -> tuple[Path, str | None]:
+    if log_path is not None:
+        return log_path.resolve(), explicit_token
+    assert run_dir is not None
+    root = run_dir.resolve()
+    resolved_log = root / "cycle-01" / "serial.raw.log"
+    tok = explicit_token
+    results_json = root / "results.json"
+    if tok is None and results_json.is_file():
+        try:
+            rows = json.loads(results_json.read_text(encoding="utf-8"))
+            if isinstance(rows, list) and len(rows) == 1:
+                cand = rows[0].get("artifact", {}).get("token")
+                if isinstance(cand, str) and re.fullmatch(r"[0-9a-f]{16}", cand):
+                    tok = cand
+        except (OSError, ValueError):
+            pass
+    return resolved_log, tok
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Offline automated verifier for v740 peripheral kernel & UX Turbo Pack serial logs."
+    )
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--log", type=Path, help="Path to serial.raw.log")
+    src.add_argument("--run-dir", type=Path, help="Trial directory containing cycle-01/serial.raw.log")
+    p.add_argument(
+        "--mode",
+        choices=("v740-periph", "ux-turbo", "both"),
+        default="both",
+        help="Verification mode (default: both)",
+    )
+    p.add_argument("--token", help="Optional 16-hex boot token to strictly bind LIVE..ACK")
+    p.add_argument("--output", type=Path, help="Write full JSON report to this path")
+    p.add_argument("--max-line-bytes", type=int, default=DEFAULT_MAX_LINE_BYTES)
+    p.add_argument("--max-touch-delay", type=int, default=15)
+    p.add_argument("--require-backlight-off-wake", action="store_true")
+    p.add_argument("--require-backlight-fade", action="store_true")
+    p.add_argument("--allow-idle-skip-off", action="store_true")
+    p.add_argument("--expect-safearea", choices=("auto", "on", "off"), default="auto")
+    p.add_argument("--safearea-bottom", type=float, default=0.0)
+    p.add_argument("--require-glayout", action="store_true")
+    p.add_argument(
+        "--quiet-targets",
+        default=",".join(DEFAULT_QUIET_TARGETS),
+        help="Comma-separated target noisy process names for SWEET QUIET STUB",
+    )
+    p.add_argument("--baseline-log", type=Path, help="Optional historical baseline log for ReportCrash counts")
+    p.add_argument("--baseline-reportcrash-exec", type=int, default=10)
+    p.add_argument("--baseline-reportcrash-aks", type=int, default=126)
+    p.add_argument("--max-reportcrash-exec", type=int, default=5)
+    p.add_argument("--max-reportcrash-aks", type=int, default=50)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    log_path, token = _resolve_log_and_token(args.log, args.run_dir, args.token)
+    if not log_path.is_file():
+        print(json.dumps({"verdict": "FAIL", "error": f"log not found: {log_path}"}), file=sys.stderr)
+        return 2
+
+    baseline_exec = args.baseline_reportcrash_exec
+    baseline_aks = args.baseline_reportcrash_aks
+    if args.baseline_log is not None:
+        b_raw = args.baseline_log.read_bytes()
+        b_lines = _extract_lines(b_raw)
+        b_win = _detect_window(b_lines, None)
+        b_live = _slice_live_to_ack(b_lines, b_win)
+        baseline_exec, baseline_aks, _ = count_reportcrash_in_lines(b_live)
+
+    modes = ("v740-periph", "ux-turbo") if args.mode == "both" else (args.mode,)
+    quiet_targets = tuple(t.strip() for t in args.quiet_targets.split(",") if t.strip())
+    raw_bytes = log_path.read_bytes()
+
+    report = verify_log_bytes(
+        raw_bytes,
+        log_label=str(log_path),
+        modes=modes,
+        token=token,
+        max_line_bytes=args.max_line_bytes,
+        max_touch_delay_s=args.max_touch_delay,
+        require_backlight_off_wake=args.require_backlight_off_wake,
+        require_backlight_fade=args.require_backlight_fade,
+        allow_idle_skip_off=args.allow_idle_skip_off,
+        expect_safearea=args.expect_safearea,
+        safearea_bottom=args.safearea_bottom,
+        require_glayout=args.require_glayout,
+        quiet_targets=quiet_targets,
+        baseline_reportcrash_exec=baseline_exec,
+        baseline_reportcrash_aks=baseline_aks,
+        max_reportcrash_exec=args.max_reportcrash_exec,
+        max_reportcrash_aks=args.max_reportcrash_aks,
+    )
+
+    encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(encoded, encoding="utf-8", newline="\n")
+    sys.stdout.write(encoded)
+    return 0 if report["verdict"] == "PASS" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

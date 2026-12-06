@@ -74,8 +74,72 @@ def validate_gallium_cfg(cfg_path):
         'cmdline_bytes_added': 0,
     }
 
+
+QUIET_CFG_MAX_BYTES = 4096
+QUIET_CFG_MAX_PROCS = 32
+QUIET_CFG_MAX_NAME_LEN = 63
+QUIET_CFG_MAX_LINE_LEN = 255
+
+def validate_quiet_cfg(cfg_path):
+    """Validate read-only /dev/sglram/quiet.cfg with identical fail-closed bounds to quiet_stub.c."""
+    cfg_path = Path(cfg_path)
+    if not cfg_path.is_file() or cfg_path.is_symlink():
+        raise ValueError(f'quiet.cfg not found or symlink: {cfg_path}')
+    raw = cfg_path.read_bytes()
+    if len(raw) > QUIET_CFG_MAX_BYTES:
+        raise ValueError(f'quiet.cfg exceeds {QUIET_CFG_MAX_BYTES} bytes: {len(raw)}')
+    if b'\x00' in raw:
+        raise ValueError('quiet.cfg contains embedded NUL byte')
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise ValueError(f'quiet.cfg is not valid UTF-8: {exc}') from exc
+    procs = []
+    version = 1
+    def add_proc(name):
+        if not (1 <= len(name) <= QUIET_CFG_MAX_NAME_LEN) or not all(ch in _GALLIUM_NAME_CHARS for ch in name):
+            raise ValueError(f'Invalid process name in quiet.cfg: {name!r}')
+        if name not in procs:
+            if len(procs) >= QUIET_CFG_MAX_PROCS:
+                raise ValueError(f'quiet.cfg exceeds {QUIET_CFG_MAX_PROCS} process entries')
+            procs.append(name)
+    for raw_line in text.splitlines():
+        if raw_line.endswith('\r'):
+            raw_line = raw_line[:-1]
+        if len(raw_line) > QUIET_CFG_MAX_LINE_LEN:
+            raise ValueError(f'quiet.cfg line exceeds {QUIET_CFG_MAX_LINE_LEN} bytes')
+        line = raw_line.split('#', 1)[0].strip()
+        if not line:
+            continue
+        if '=' not in line:
+            add_proc(line)
+            continue
+        k, v = line.split('=', 1)
+        k, v = k.strip(), v.strip()
+        if not k or not v:
+            raise ValueError(f'Malformed key=value line in quiet.cfg: {raw_line!r}')
+        if k == 'version':
+            if v != '1':
+                raise ValueError(f'Unsupported quiet.cfg version: {v!r}')
+            version = 1
+        elif k in ('proc', 'quiet'):
+            parts = [part.strip() for part in v.split(',')]
+            if not parts or any(not part for part in parts):
+                raise ValueError(f'Malformed process list in quiet.cfg: {raw_line!r}')
+            for part in parts:
+                add_proc(part)
+        else:
+            raise ValueError(f'Unsupported key in quiet.cfg: {k!r}')
+    return {
+        'bytes': len(raw),
+        'sha256': hashlib.sha256(raw).hexdigest(),
+        'version': version,
+        'silenced_processes': procs,
+        'cmdline_bytes_added': 0,
+    }
+
 p=argparse.ArgumentParser();p.add_argument('--output');p.add_argument('--frontend')
-p.add_argument('--presigned',action='store_true');p.add_argument('--observer');p.add_argument('--metal-resources');p.add_argument('--metal-resources-gallium');p.add_argument('--geocompat-package');p.add_argument('--wallpaper-shim');p.add_argument('--gallium-cfg');a=p.parse_args()
+p.add_argument('--presigned',action='store_true');p.add_argument('--observer');p.add_argument('--metal-resources');p.add_argument('--metal-resources-gallium');p.add_argument('--geocompat-package');p.add_argument('--wallpaper-shim');p.add_argument('--gallium-cfg');p.add_argument('--quiet-stub');p.add_argument('--quiet-cfg');a=p.parse_args()
 out=Path(a.output).absolute() if a.output else root/'build'/('glram-'+time.strftime('%Y%m%d-%H%M%S'))
 assert out.is_relative_to(root/'build') and not out.exists();out.mkdir(parents=True)
 frontend=Path(a.frontend).absolute() if a.frontend else root/'build/sweetgl'
@@ -88,6 +152,8 @@ gallium_resource_manifest=None
 geocompat_manifest=None
 wallpaper_shim_manifest=None
 gallium_cfg_manifest=None
+quiet_stub_manifest=None
+quiet_cfg_manifest=None
 data_files={}
 if a.geocompat_package:
     assert a.presigned,'New geocompat keeps exact tested GPU/frontend signed bytes'
@@ -144,6 +210,20 @@ if a.gallium_cfg:
     gcfg=Path(a.gallium_cfg).resolve();assert gcfg.is_relative_to(root)
     gallium_cfg_manifest=validate_gallium_cfg(gcfg)
     data_files['gallium.cfg']=gcfg
+if a.quiet_stub:
+    assert a.presigned,'Quiet stub preserves the tested frontend bytes'
+    qstub=Path(a.quiet_stub).resolve();assert qstub.is_relative_to(root/'build')
+    quiet_stub_manifest=json.loads((qstub/'manifest.json').read_bytes())
+    assert quiet_stub_manifest['revision']==1 and quiet_stub_manifest['host_asan_ubsan_passed'] is True
+    assert quiet_stub_manifest['fail_closed'] is True and quiet_stub_manifest['zero_userdata_write'] is True
+    assert quiet_stub_manifest['max_log_bytes']==120
+    assert hashlib.sha256((qstub/'quiet_stub.dylib').read_bytes()).hexdigest()==quiet_stub_manifest['library_sha256']
+    assert all(hashlib.sha256((root/p).read_bytes()).hexdigest()==h for p,h in quiet_stub_manifest['source_files'].items())
+    inputs['quiet_stub.dylib']=qstub/'quiet_stub.dylib'
+if a.quiet_cfg:
+    qcfg=Path(a.quiet_cfg).resolve();assert qcfg.is_relative_to(root)
+    quiet_cfg_manifest=validate_quiet_cfg(qcfg)
+    data_files['quiet.cfg']=qcfg
 def run(args):subprocess.run(list(map(str,args)),check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 for name,path in inputs.items():
@@ -165,6 +245,7 @@ try:
     os.link(mount/'sweetgl.dylib',mount/'m');os.link(mount/'georead.dylib',mount/'g')
     if observer_manifest:os.link(mount/'exception_observe.dylib',mount/'e')
     if wallpaper_shim_manifest:os.link(mount/'wallpaper_shim.dylib',mount/'w')
+    if quiet_stub_manifest:os.link(mount/'quiet_stub.dylib',mount/'q')
     run(['sync'])
 finally:run(['hdiutil','detach',mount])
 raw=image.read_bytes()[:32<<20];assert len(raw)==32<<20 and raw[1024:1026]==b'H+'
@@ -178,6 +259,7 @@ try:
     assert (mount/'g').stat().st_ino==(mount/'georead.dylib').stat().st_ino
     if observer_manifest:assert (mount/'e').stat().st_ino==(mount/'exception_observe.dylib').stat().st_ino
     if wallpaper_shim_manifest:assert (mount/'w').stat().st_ino==(mount/'wallpaper_shim.dylib').stat().st_ino
+    if quiet_stub_manifest:assert (mount/'q').stat().st_ino==(mount/'quiet_stub.dylib').stat().st_ino
 finally:run(['hdiutil','detach',mount])
 def fnv(data):
     n=14695981039346656037
@@ -212,5 +294,10 @@ if wallpaper_shim_manifest:
     manifest['wallpaper_shim_alias_w_verified']=True
 if gallium_cfg_manifest:
     manifest['gallium_cfg']=gallium_cfg_manifest
+if quiet_stub_manifest:
+    manifest['quiet_stub_binding']=quiet_stub_manifest
+    manifest['quiet_stub_alias_q_verified']=True
+if quiet_cfg_manifest:
+    manifest['quiet_cfg']=quiet_cfg_manifest
 (out/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n',encoding='utf-8')
 print(json.dumps({'output':str(out),**manifest},indent=2))
