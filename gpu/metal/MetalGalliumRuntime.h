@@ -230,6 +230,13 @@ typedef struct SweetMetalRuntimeOps {
                                             uint32_t count,
                                             const uint32_t threads[3],
                                             uint32_t *sequence);
+    int (*gallium_dispatch_compute_ex)(SweetMetalGalliumComputePipeline *pipeline,
+                                       const SweetShaderBufferBinding *bindings,
+                                       uint32_t count,
+                                       const SweetShaderTextureBinding *textures,
+                                       uint32_t texture_count,
+                                       const uint32_t groups[3],
+                                       uint32_t *sequence);
     int (*gallium_set_threadgroup_memory_length)(SweetMetalGalliumComputePipeline *pipeline,
                                                  uint32_t length,
                                                  uint32_t index);
@@ -321,6 +328,8 @@ typedef struct SweetMetalRuntimeOps {
     int (*gallium_fence_wait)(uint32_t fence_id,
                               uint32_t scope_mask,
                               uint32_t *sequence);
+    int (*gallium_blit_copy_buffer)(const SweetMetalBlitCopyBuffer *copy,
+                                    uint32_t *sequence);
 } SweetMetalRuntimeOps;
 
 static inline SweetMetalRuntimeOps sweet_metal_rt_default_ops(void)
@@ -330,6 +339,7 @@ static inline SweetMetalRuntimeOps sweet_metal_rt_default_ops(void)
     ops.gallium_render_create_with_vdesc = sweetgl_metal_air_render_create_with_vdesc;
     ops.gallium_dispatch_compute = sweetgl_metal_gallium_dispatch_compute;
     ops.gallium_dispatch_compute_threads = sweetgl_metal_gallium_dispatch_compute_threads;
+    ops.gallium_dispatch_compute_ex = sweetgl_metal_gallium_dispatch_compute_ex;
     ops.gallium_dispatch_compute_indirect = sweetgl_metal_gallium_dispatch_compute_indirect;
     ops.gallium_set_threadgroup_memory_length = sweetgl_metal_gallium_set_threadgroup_memory_length;
     ops.gallium_draw_render = sweetgl_metal_gallium_draw_render;
@@ -346,6 +356,7 @@ static inline SweetMetalRuntimeOps sweet_metal_rt_default_ops(void)
     ops.gallium_resolve_msaa = sweetgl_metal_gallium_resolve_msaa;
     ops.gallium_blit_copy_texture = sweetgl_metal_gallium_blit_copy_texture;
     ops.gallium_blit_fill_buffer = sweetgl_metal_gallium_blit_fill_buffer;
+    ops.gallium_blit_copy_buffer = sweetgl_metal_gallium_blit_copy_buffer;
     ops.gallium_blit_copy_buffer_to_texture = sweetgl_metal_gallium_blit_copy_buffer_to_texture;
     ops.gallium_blit_copy_texture_to_buffer = sweetgl_metal_gallium_blit_copy_texture_to_buffer;
     ops.gallium_blit_generate_mipmaps = sweetgl_metal_gallium_blit_generate_mipmaps;
@@ -556,17 +567,22 @@ static inline bool sweet_metal_rt_threads_to_groups(const uint32_t threads[3],
 static inline bool sweet_metal_rt_color_target_format_supported(uint32_t mtl_format)
 {
     switch (mtl_format) {
+    case 12u:  /* MTLPixelFormatR8Snorm */
+    case 20u:  /* MTLPixelFormatR16Unorm */
     case 25u:  /* MTLPixelFormatR16Float */
     case 53u:  /* MTLPixelFormatR32Uint */
     case 55u:  /* MTLPixelFormatR32Float */
+    case 60u:  /* MTLPixelFormatRG16Unorm */
     case 65u:  /* MTLPixelFormatRG16Float */
     case 70u:  /* MTLPixelFormatRGBA8Unorm */
     case 71u:  /* MTLPixelFormatRGBA8Unorm_sRGB */
+    case 72u:  /* MTLPixelFormatRGBA8Snorm */
     case 73u:  /* MTLPixelFormatRGBA8Uint */
     case 80u:  /* MTLPixelFormatBGRA8Unorm */
     case 81u:  /* MTLPixelFormatBGRA8Unorm_sRGB */
     case 90u:  /* MTLPixelFormatRGB10A2Unorm */
     case 103u: /* MTLPixelFormatRG32Uint */
+    case 110u: /* MTLPixelFormatRGBA16Unorm */
     case 115u: /* MTLPixelFormatRGBA16Float */
     case 125u: /* MTLPixelFormatRGBA32Float */
         return true;
@@ -792,17 +808,22 @@ static inline bool sweet_metal_rt_render_draw_eligible(const SweetRenderPass *pa
 static inline bool sweet_metal_rt_texture_format_supported(uint32_t mtl_format)
 {
     switch (mtl_format) {
+    case 12u:  /* MTLPixelFormatR8Snorm */
+    case 20u:  /* MTLPixelFormatR16Unorm */
     case 25u:  /* MTLPixelFormatR16Float */
     case 53u:  /* MTLPixelFormatR32Uint */
     case 55u:  /* MTLPixelFormatR32Float */
+    case 60u:  /* MTLPixelFormatRG16Unorm */
     case 65u:  /* MTLPixelFormatRG16Float */
     case 70u:  /* MTLPixelFormatRGBA8Unorm */
     case 71u:  /* MTLPixelFormatRGBA8Unorm_sRGB */
+    case 72u:  /* MTLPixelFormatRGBA8Snorm */
     case 73u:  /* MTLPixelFormatRGBA8Uint */
     case 80u:  /* MTLPixelFormatBGRA8Unorm */
     case 81u:  /* MTLPixelFormatBGRA8Unorm_sRGB */
     case 90u:  /* MTLPixelFormatRGB10A2Unorm */
     case 103u: /* MTLPixelFormatRG32Uint */
+    case 110u: /* MTLPixelFormatRGBA16Unorm */
     case 115u: /* MTLPixelFormatRGBA16Float */
     case 125u: /* MTLPixelFormatRGBA32Float */
     case 178u: /* MTLPixelFormatEAC_RGBA8 */
@@ -958,6 +979,58 @@ static inline int sweet_metal_rt_compute_dispatch_groups(
     };
     if (counters) SWEET_RT_ATOMIC_INC(counters->compute_gles_hits);
     return gles_fn(gles_ud, bindings, count, groups, local, grid, sequence);
+}
+
+/* M13-r2: Native Compute Storage Texture (texture2d::write -> image_store) eligibility & dispatch. */
+static inline bool sweet_metal_rt_storage_image_format_supported(uint32_t mtl_format)
+{
+    switch (mtl_format) {
+    case 10u:  /* MTLPixelFormatR8Unorm */
+    case 12u:  /* MTLPixelFormatR8Snorm */
+    case 20u:  /* MTLPixelFormatR16Unorm */
+    case 25u:  /* MTLPixelFormatR16Float */
+    case 53u:  /* MTLPixelFormatR32Uint */
+    case 55u:  /* MTLPixelFormatR32Float */
+    case 60u:  /* MTLPixelFormatRG16Unorm */
+    case 65u:  /* MTLPixelFormatRG16Float */
+    case 70u:  /* MTLPixelFormatRGBA8Unorm */
+    case 72u:  /* MTLPixelFormatRGBA8Snorm */
+    case 73u:  /* MTLPixelFormatRGBA8Uint */
+    case 90u:  /* MTLPixelFormatRGB10A2Unorm */
+    case 103u: /* MTLPixelFormatRG32Uint */
+    case 110u: /* MTLPixelFormatRGBA16Unorm */
+    case 115u: /* MTLPixelFormatRGBA16Float */
+    case 125u: /* MTLPixelFormatRGBA32Float */
+        return true;
+    default:
+        return false;
+    }
+}
+
+static inline int sweet_metal_rt_compute_dispatch_groups_ex(
+    const SweetMetalRuntimeOps *ops, SweetMetalRuntimeCounters *counters,
+    SweetMetalGalliumComputePipeline *gallium_pipe,
+    const SweetShaderBufferBinding *bindings, uint32_t count,
+    const SweetShaderTextureBinding *textures, uint32_t texture_count,
+    const uint32_t groups[3], uint32_t *sequence)
+{
+    if (!gallium_pipe || !ops || !ops->gallium_dispatch_compute_ex || !groups)
+        return SWEET_MG_FALLBACK_GLES;
+    for (uint32_t i = 0u; i < texture_count; ++i) {
+        if (!textures || textures[i].handle == 0u ||
+            !sweet_metal_rt_storage_image_format_supported(textures[i].format)) {
+            if (counters) SWEET_RT_ATOMIC_INC(counters->compute_fallbacks);
+            return SWEET_MG_FALLBACK_GLES;
+        }
+    }
+    int rc = ops->gallium_dispatch_compute_ex(
+        gallium_pipe, bindings, count, textures, texture_count, groups, sequence);
+    if (rc == SWEET_MG_OK) {
+        if (counters) SWEET_RT_ATOMIC_INC(counters->compute_gallium_hits);
+        return 0;
+    }
+    if (counters) SWEET_RT_ATOMIC_INC(counters->compute_fallbacks);
+    return rc;
 }
 
 static inline int sweet_metal_rt_compute_dispatch_threads(
@@ -1280,17 +1353,22 @@ static inline int sweet_metal_rt_render_draw(
 static inline bool sweet_metal_rt_blit_2d_format_supported(uint32_t mtl_format)
 {
     switch (mtl_format) {
+    case 12u:  /* MTLPixelFormatR8Snorm */
+    case 20u:  /* MTLPixelFormatR16Unorm */
     case 25u:  /* MTLPixelFormatR16Float */
     case 53u:  /* MTLPixelFormatR32Uint */
     case 55u:  /* MTLPixelFormatR32Float */
+    case 60u:  /* MTLPixelFormatRG16Unorm */
     case 65u:  /* MTLPixelFormatRG16Float */
     case 70u:  /* MTLPixelFormatRGBA8Unorm */
     case 71u:  /* MTLPixelFormatRGBA8Unorm_sRGB */
+    case 72u:  /* MTLPixelFormatRGBA8Snorm */
     case 73u:  /* MTLPixelFormatRGBA8Uint */
     case 80u:  /* MTLPixelFormatBGRA8Unorm */
     case 81u:  /* MTLPixelFormatBGRA8Unorm_sRGB */
     case 90u:  /* MTLPixelFormatRGB10A2Unorm */
     case 103u: /* MTLPixelFormatRG32Uint */
+    case 110u: /* MTLPixelFormatRGBA16Unorm */
     case 115u: /* MTLPixelFormatRGBA16Float */
     case 125u: /* MTLPixelFormatRGBA32Float */
         return true;
@@ -1302,6 +1380,8 @@ static inline bool sweet_metal_rt_blit_2d_format_supported(uint32_t mtl_format)
 static inline bool sweet_metal_rt_blit_copy_texture_eligible(const SweetMetalBlitCopyTexture *copy)
 {
     if (!copy || copy->width == 0u || copy->height == 0u || copy->depth == 0u)
+        return false;
+    if (copy->source.handle == 0u || copy->destination.handle == 0u)
         return false;
     const bool is_3d =
         (sweet_mg_tex_subresource_type(copy->source.reserved) == SWEET_MG_TEX_TYPE_3D ||
@@ -1343,22 +1423,124 @@ static inline int sweet_metal_rt_blit_fill_buffer(const SweetMetalRuntimeOps *op
     return ops->gallium_blit_fill_buffer(destination, offset, size, value, sequence);
 }
 
+/* M13-r1: Native Gallium Buffer <-> Buffer blit eligibility & dispatch helpers. */
+static inline bool sweet_metal_rt_blit_copy_buffer_eligible(const SweetMetalBlitCopyBuffer *copy)
+{
+    if (!copy || copy->source.handle == 0u || copy->destination.handle == 0u || copy->size == 0u)
+        return false;
+    if (copy->source_offset > copy->source.bytes || copy->size > copy->source.bytes - copy->source_offset)
+        return false;
+    if (copy->destination_offset > copy->destination.bytes || copy->size > copy->destination.bytes - copy->destination_offset)
+        return false;
+    if (copy->source_offset > UINT32_MAX || copy->destination_offset > UINT32_MAX ||
+        copy->size > UINT32_MAX ||
+        (copy->source_offset + copy->size) > UINT32_MAX ||
+        (copy->destination_offset + copy->size) > UINT32_MAX)
+        return false;
+    return true;
+}
+
+static inline int sweet_metal_rt_blit_copy_buffer(const SweetMetalRuntimeOps *ops,
+                                                  const SweetMetalBlitCopyBuffer *copy,
+                                                  uint32_t *sequence)
+{
+    if (!ops || !ops->gallium_blit_copy_buffer || !copy)
+        return SWEET_MG_FALLBACK_GLES;
+    if (copy->source.handle == 0u || copy->destination.handle == 0u || copy->size == 0u)
+        return SWEET_MG_ERR_INVALID_ARG;
+    if (copy->source_offset > copy->source.bytes || copy->size > copy->source.bytes - copy->source_offset ||
+        copy->destination_offset > copy->destination.bytes || copy->size > copy->destination.bytes - copy->destination_offset)
+        return SWEET_MG_ERR_INVALID_ARG;
+    if (!sweet_metal_rt_blit_copy_buffer_eligible(copy))
+        return SWEET_MG_FALLBACK_GLES;
+    return ops->gallium_blit_copy_buffer(copy, sequence);
+}
+
+/* M13-r1: Render-to-MipLevel / Render-to-ArraySlice & MSAA Resolve-to-Slice/Level descriptor.
+ * Zero-initialized fields default to level=0, slice=0, resolve_level=0, resolve_slice=0
+ * for 100% backward compatibility with legacy callers. */
+typedef struct SweetMetalRenderPassColorAttachmentDesc {
+    uint32_t level;
+    uint32_t slice;
+    uint32_t resolve_level;
+    uint32_t resolve_slice;
+} SweetMetalRenderPassColorAttachmentDesc;
+
+typedef struct SweetMetalRenderPassDepthAttachmentDesc {
+    uint32_t level;
+    uint32_t slice;
+} SweetMetalRenderPassDepthAttachmentDesc;
+
+typedef struct SweetMetalRenderPassDescriptor {
+    SweetMetalRenderPassColorAttachmentDesc color_attachments[8];
+    SweetMetalRenderPassDepthAttachmentDesc depth_attachment;
+} SweetMetalRenderPassDescriptor;
+
+static inline void sweet_metal_rt_apply_render_pass_descriptor(
+    const SweetMetalRenderPassDescriptor *desc,
+    SweetRenderPass *pass,
+    SweetRenderDepthPass *depth,
+    SweetRenderStencilPass *stencil,
+    SweetMetalMsaaResolve *msaa)
+{
+    if (!desc) return;
+    if (pass) {
+        const uint32_t mask = sweet_render_pass_mask(pass);
+        if (mask & 1u) {
+            const uint32_t ty0 = sweet_mg_tex_subresource_type(pass->target.reserved);
+            pass->target.reserved = sweet_mg_pack_tex_subresource(
+                ty0, desc->color_attachments[0].slice, desc->color_attachments[0].level);
+        }
+        for (uint32_t i = 1u; i < 8u; ++i) {
+            if (mask & (1u << i)) {
+                const uint32_t tyi = sweet_mg_tex_subresource_type(pass->colors[i - 1u].target.reserved);
+                pass->colors[i - 1u].target.reserved = sweet_mg_pack_tex_subresource(
+                    tyi, desc->color_attachments[i].slice, desc->color_attachments[i].level);
+            }
+        }
+    }
+    if (msaa) {
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            if ((msaa->resolve_mask & (1u << i)) != 0u) {
+                const uint32_t rty = sweet_mg_tex_subresource_type(msaa->resolve_targets[i].reserved);
+                msaa->resolve_targets[i].reserved = sweet_mg_pack_tex_subresource(
+                    rty, desc->color_attachments[i].resolve_slice, desc->color_attachments[i].resolve_level);
+            }
+        }
+    }
+    if (depth) {
+        const uint32_t dty = sweet_mg_tex_subresource_type(depth->target.reserved);
+        depth->target.reserved = sweet_mg_pack_tex_subresource(
+            dty, desc->depth_attachment.slice, desc->depth_attachment.level);
+    }
+    if (stencil) {
+        const uint32_t sty = sweet_mg_tex_subresource_type(stencil->target.reserved);
+        stencil->target.reserved = sweet_mg_pack_tex_subresource(
+            sty, desc->depth_attachment.slice, desc->depth_attachment.level);
+    }
+}
+
 /* M8-r1: Native Gallium Buffer <-> 2D Texture blit eligibility & dispatch helpers. */
 static inline uint32_t sweet_metal_rt_blit_buf_tex_bpp(uint32_t mtl_format)
 {
     switch (mtl_format) {
     case 10u:  return 1u;  /* MTLPixelFormatR8Unorm */
+    case 12u:  return 1u;  /* MTLPixelFormatR8Snorm */
+    case 20u:  return 2u;  /* MTLPixelFormatR16Unorm */
     case 25u:  return 2u;  /* MTLPixelFormatR16Float */
     case 53u:              /* MTLPixelFormatR32Uint */
     case 55u:              /* MTLPixelFormatR32Float */
+    case 60u:              /* MTLPixelFormatRG16Unorm */
     case 65u:  return 4u;  /* MTLPixelFormatRG16Float */
     case 70u:              /* MTLPixelFormatRGBA8Unorm */
     case 71u:              /* MTLPixelFormatRGBA8Unorm_sRGB */
+    case 72u:              /* MTLPixelFormatRGBA8Snorm */
     case 73u:              /* MTLPixelFormatRGBA8Uint */
     case 80u:              /* MTLPixelFormatBGRA8Unorm */
     case 81u:              /* MTLPixelFormatBGRA8Unorm_sRGB */
     case 90u:  return 4u;  /* MTLPixelFormatRGB10A2Unorm */
     case 103u:             /* MTLPixelFormatRG32Uint */
+    case 110u:             /* MTLPixelFormatRGBA16Unorm */
     case 115u: return 8u;  /* MTLPixelFormatRGBA16Float */
     case 125u: return 16u; /* MTLPixelFormatRGBA32Float */
     default:   return 0u;

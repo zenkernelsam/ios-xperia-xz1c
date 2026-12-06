@@ -11,6 +11,8 @@
 #include "metal_gallium_m10_r2_air.h"
 #include "metal_gallium_m11_r1_air.h"
 #include "metal_gallium_m12_r1_air.h"
+#include "metal_gallium_m13_r1_air.h"
+#include "metal_gallium_m13_r2_air.h"
 #include "../metal/MetalGalliumRuntime.h"
 #include "MetalBackingAPI.h"
 #include "sweetgl.h"
@@ -37,17 +39,22 @@ static enum pipe_format kms_texture_format(uint32_t mtl_format, uint32_t *out_bp
 {
     switch (mtl_format) {
     case 10u:  *out_bpp = 1u;  return PIPE_FORMAT_R8_UNORM;
+    case 12u:  *out_bpp = 1u;  return PIPE_FORMAT_R8_SNORM;
+    case 20u:  *out_bpp = 2u;  return PIPE_FORMAT_R16_UNORM;
     case 25u:  *out_bpp = 2u;  return PIPE_FORMAT_R16_FLOAT;
     case 53u:  *out_bpp = 4u;  return PIPE_FORMAT_R32_UINT;
     case 55u:  *out_bpp = 4u;  return PIPE_FORMAT_R32_FLOAT;
+    case 60u:  *out_bpp = 4u;  return PIPE_FORMAT_R16G16_UNORM;
     case 65u:  *out_bpp = 4u;  return PIPE_FORMAT_R16G16_FLOAT;
     case 70u:  *out_bpp = 4u;  return PIPE_FORMAT_R8G8B8A8_UNORM;
     case 71u:  *out_bpp = 4u;  return PIPE_FORMAT_R8G8B8A8_SRGB;
+    case 72u:  *out_bpp = 4u;  return PIPE_FORMAT_R8G8B8A8_SNORM;
     case 73u:  *out_bpp = 4u;  return PIPE_FORMAT_R8G8B8A8_UINT;
     case 80u:  *out_bpp = 4u;  return PIPE_FORMAT_B8G8R8A8_UNORM;
     case 81u:  *out_bpp = 4u;  return PIPE_FORMAT_B8G8R8A8_SRGB;
     case 90u:  *out_bpp = 4u;  return PIPE_FORMAT_R10G10B10A2_UNORM;
     case 103u: *out_bpp = 8u;  return PIPE_FORMAT_R32G32_UINT;
+    case 110u: *out_bpp = 8u;  return PIPE_FORMAT_R16G16B16A16_UNORM;
     case 115u: *out_bpp = 8u;  return PIPE_FORMAT_R16G16B16A16_FLOAT;
     case 125u: *out_bpp = 16u; return PIPE_FORMAT_R32G32B32A32_FLOAT;
     case 252u: *out_bpp = 4u;  return PIPE_FORMAT_Z32_FLOAT;
@@ -262,7 +269,27 @@ typedef struct M6RtLocalHookState {
     struct pipe_resource *t_astc_srgb;
     struct pipe_resource *t_etc2;
     struct pipe_resource *t_eac;
+    struct {
+        uint32_t handle;
+        struct pipe_resource *res;
+        uint32_t fmt;
+    } m13_slots[24];
+    uint32_t m13_count;
 } M6RtLocalHookState;
+
+static void m13_slot_add(M6RtLocalHookState *st, uint32_t handle, struct pipe_resource *res, uint32_t fmt)
+{
+    if (!st || !res || st->m13_count >= 24u) return;
+    st->m13_slots[st->m13_count].handle = handle;
+    st->m13_slots[st->m13_count].res = res;
+    st->m13_slots[st->m13_count].fmt = fmt;
+    st->m13_count++;
+}
+
+static int m13_abs_i32(int v)
+{
+    return v < 0 ? -v : v;
+}
 
 SWEET_METAL_GALLIUM_API void sweetgl_metal_gallium_log_sys_line(const char *line)
 {
@@ -405,6 +432,14 @@ static struct pipe_resource *m6_rt_import_buffer(void *ud, struct pipe_screen *s
     else if (binding->handle == M6_RT_LOCAL_M12_VB0_HDL) src = st->m12_vb0;
     else if (binding->handle == M6_RT_LOCAL_M12_VB1_HDL) src = st->m12_vb1;
     else if (binding->handle == M6_RT_LOCAL_M12_VB2_HDL) src = st->m12_vb2;
+    else {
+        for (uint32_t i = 0u; i < st->m13_count; ++i) {
+            if (st->m13_slots[i].handle == binding->handle) {
+                src = st->m13_slots[i].res;
+                break;
+            }
+        }
+    }
     if (!src) return NULL;
     struct pipe_resource *ref = NULL;
     pipe_resource_reference(&ref, src);
@@ -617,6 +652,14 @@ static struct pipe_resource *m6_rt_import_texture(void *ud, struct pipe_screen *
         pipe_resource_reference(&ref, st->t_eac);
         if (out_pipe_format) *out_pipe_format = (uint32_t)PIPE_FORMAT_ETC2_RGBA8;
         return ref;
+    }
+    for (uint32_t i = 0u; i < st->m13_count; ++i) {
+        if (st->m13_slots[i].handle == binding->handle && st->m13_slots[i].res) {
+            struct pipe_resource *ref = NULL;
+            pipe_resource_reference(&ref, st->m13_slots[i].res);
+            if (out_pipe_format) *out_pipe_format = st->m13_slots[i].fmt;
+            return ref;
+        }
     }
     return NULL;
 }
@@ -3407,6 +3450,674 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                 sweetgl_metal_air_render_destroy(rp50);
             }
         }
+        /* M13-r1 Case 52: Compute SSBO Native Atomics (64 threads, 11 ops + float32 Contract-7 reject) */
+        {
+            const uint32_t kH52Buf = UINT32_C(0x523200D0);
+            const uint32_t kH52Out = UINT32_C(0x523200D1);
+            struct pipe_resource tmpl_a;
+            memset(&tmpl_a, 0, sizeof(tmpl_a));
+            tmpl_a.target = PIPE_BUFFER; tmpl_a.format = PIPE_FORMAT_R8_UNORM;
+            tmpl_a.width0 = 16u * 4u; tmpl_a.height0 = 1u; tmpl_a.depth0 = 1u; tmpl_a.array_size = 1u;
+            tmpl_a.usage = PIPE_USAGE_DEFAULT; tmpl_a.bind = PIPE_BIND_SHADER_BUFFER;
+            struct pipe_resource *atom_buf = screen->resource_create(screen, &tmpl_a);
+            tmpl_a.width0 = 80u * 4u;
+            struct pipe_resource *atom_out = screen->resource_create(screen, &tmpl_a);
+            hst.m13_count = 0u;
+            if (atom_buf && atom_out) {
+                m13_slot_add(&hst, kH52Buf, atom_buf, (uint32_t)PIPE_FORMAT_R8_UNORM);
+                m13_slot_add(&hst, kH52Out, atom_out, (uint32_t)PIPE_FORMAT_R8_UNORM);
+                uint32_t init_a[16];
+                memset(init_a, 0, sizeof(init_a));
+                init_a[2] = 0xFFFFFFFFu; init_a[4] = 0xFFFFFFFFu;
+                init_a[9] = 1000u; init_a[10] = (uint32_t)((int32_t)-1000);
+                pipe_buffer_write(io_ctx, atom_buf, 0u, (unsigned)sizeof(init_a), init_a);
+                uint32_t init_o[80];
+                memset(init_o, 0, sizeof(init_o));
+                for (uint32_t i = 65u; i < 80u; ++i) init_o[i] = 0xCAFE5200u + i;
+                pipe_buffer_write(io_ctx, atom_out, 0u, (unsigned)sizeof(init_o), init_o);
+                const uint32_t lsz16[3] = { 16u, 1u, 1u };
+                const uint32_t grp4[3]  = { 4u, 1u, 1u };
+                SweetMetalGalliumComputePipeline *cp52 = NULL;
+                int c52_exec_ok = 0, c52_neg_ok = 0;
+                uint32_t ra_d[11] = {0};
+                if (sweet_metal_rt_compute_prepare(&ops, &ctr, "gallium",
+                        k_m13_r1_ssbo_atomics_bc, sizeof(k_m13_r1_ssbo_atomics_bc),
+                        "ssbo_atomics_probe", lsz16, NULL, 0u, &cp52, err, sizeof(err)) == SWEET_METAL_ROUTE_GALLIUM && cp52) {
+                    SweetShaderBufferBinding b52[2] = {
+                        { .handle = kH52Buf, .index = 0u, .offset = 0u, .bytes = (uint32_t)sizeof(init_a) },
+                        { .handle = kH52Out, .index = 1u, .offset = 0u, .bytes = (uint32_t)sizeof(init_o) },
+                    };
+                    uint32_t prev_spy = spy_c;
+                    if (sweet_metal_rt_compute_dispatch_groups(&ops, &ctr, cp52, m6_spy_gles_compute, &spy_c,
+                            b52, 2u, grp4, lsz16, &seq) == 0 && spy_c == prev_spy) {
+                        struct pipe_transfer *tx_a = NULL, *tx_o = NULL;
+                        const uint32_t *ra = (const uint32_t *)pipe_buffer_map_range(io_ctx, atom_buf, 0u, (unsigned)sizeof(init_a), PIPE_MAP_READ, &tx_a);
+                        const uint32_t *ro = (const uint32_t *)pipe_buffer_map_range(io_ctx, atom_out, 0u, (unsigned)sizeof(init_o), PIPE_MAP_READ, &tx_o);
+                        if (ra && tx_a && ro && tx_o) {
+                            memcpy(ra_d, ra, sizeof(ra_d));
+                            uint32_t guard_ok = 0u;
+                            for (uint32_t i = 65u; i < 80u; ++i) if (ro[i] == 0xCAFE5200u + i) guard_ok++;
+                            int old_ok = 1;
+                            for (uint32_t i = 1u; i <= 64u; ++i) if (ro[i] >= 2080u) old_ok = 0;
+                            c52_exec_ok = (ra[0] == 2080u && ra[1] == 196u && ra[2] == 685u &&
+                                           ra[3] == 0xFFFFFFFFu && ra[4] == 0xFFFF0000u && ra[5] == 0x0000FFFFu &&
+                                           ra[6] >= 100u && ra[6] <= 163u && ra[6] == ro[0] &&
+                                           ra[7] == 0x13370001u && ra[8] == 1u &&
+                                           (int32_t)ra[9] == -32 && (int32_t)ra[10] == 13 &&
+                                           guard_ok == 15u && old_ok);
+                        }
+                        if (tx_o) pipe_buffer_unmap(io_ctx, tx_o);
+                        if (tx_a) pipe_buffer_unmap(io_ctx, tx_a);
+                    }
+                    sweetgl_metal_air_compute_destroy(cp52);
+                }
+                SweetMetalGalliumComputePipeline *cp52_neg = NULL;
+                int rc_f32 = sweetgl_metal_air_compute_create(
+                    k_m13_r1_ssbo_atomics_bc, sizeof(k_m13_r1_ssbo_atomics_bc),
+                    "ssbo_atomic_f32_neg", lsz16, &cp52_neg, err, sizeof(err));
+                if (cp52_neg) sweetgl_metal_air_compute_destroy(cp52_neg);
+                c52_neg_ok = (rc_f32 == SWEET_MG_FALLBACK_GLES && cp52_neg == NULL);
+                if (c52_exec_ok && c52_neg_ok) {
+                    c_ok++;
+                } else {
+                    sweet_drm_log("SWEET M13 C52 DIAG ex=%d neg=%d a=%u,%u,%u,%x,%x,%x,%u,%x,%u,%d,%d",
+                                  c52_exec_ok, c52_neg_ok, ra_d[0], ra_d[1], ra_d[2], ra_d[3], ra_d[4], ra_d[5],
+                                  ra_d[6], ra_d[7], ra_d[8], (int)ra_d[9], (int)ra_d[10]);
+                }
+            }
+            hst.m13_count = 0u;
+            if (atom_out) pipe_resource_reference(&atom_out, NULL);
+            if (atom_buf) pipe_resource_reference(&atom_buf, NULL);
+        }
+        /* M13-r1 Case 53: Render-to-MipLevel, Render-to-ArraySlice + Depth & MSAA Resolve-to-Slice/Level */
+        {
+            const uint32_t kH53Mip = UINT32_C(0x523200D4);
+            const uint32_t kH53ArrC = UINT32_C(0x523200D5);
+            const uint32_t kH53ArrD = UINT32_C(0x523200D6);
+            const uint32_t kH53Ms4  = UINT32_C(0x523200D7);
+            const uint32_t kH53ResA = UINT32_C(0x523200D8);
+            struct pipe_resource t_mip;
+            memset(&t_mip, 0, sizeof(t_mip));
+            t_mip.target = PIPE_TEXTURE_2D; t_mip.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+            t_mip.width0 = 8u; t_mip.height0 = 8u; t_mip.depth0 = 1u; t_mip.array_size = 1u;
+            t_mip.last_level = 2u; t_mip.usage = PIPE_USAGE_DEFAULT;
+            t_mip.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+            struct pipe_resource *c53_mip = screen->resource_create(screen, &t_mip);
+            struct pipe_resource t_arr = t_mip;
+            t_arr.target = PIPE_TEXTURE_2D_ARRAY; t_arr.array_size = 4u; t_arr.last_level = 1u;
+            struct pipe_resource *c53_arrc = screen->resource_create(screen, &t_arr);
+            struct pipe_resource t_dep = t_arr;
+            t_dep.format = PIPE_FORMAT_Z32_FLOAT; t_dep.bind = PIPE_BIND_DEPTH_STENCIL;
+            struct pipe_resource *c53_arrd = screen->resource_create(screen, &t_dep);
+            struct pipe_resource t_ms4;
+            memset(&t_ms4, 0, sizeof(t_ms4));
+            t_ms4.target = PIPE_TEXTURE_2D; t_ms4.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+            t_ms4.width0 = 4u; t_ms4.height0 = 4u; t_ms4.depth0 = 1u; t_ms4.array_size = 1u;
+            t_ms4.nr_samples = 4u; t_ms4.nr_storage_samples = 4u;
+            t_ms4.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+            struct pipe_resource *c53_ms4 = screen->resource_create(screen, &t_ms4);
+            struct pipe_resource *c53_resa = screen->resource_create(screen, &t_arr);
+            hst.m13_count = 0u;
+            if (c53_mip && c53_arrc && c53_arrd && c53_ms4 && c53_resa) {
+                m13_slot_add(&hst, kH53Mip, c53_mip, (uint32_t)PIPE_FORMAT_R8G8B8A8_UNORM);
+                m13_slot_add(&hst, kH53ArrC, c53_arrc, (uint32_t)PIPE_FORMAT_R8G8B8A8_UNORM);
+                m13_slot_add(&hst, kH53ArrD, c53_arrd, (uint32_t)PIPE_FORMAT_Z32_FLOAT);
+                m13_slot_add(&hst, kH53Ms4, c53_ms4, (uint32_t)PIPE_FORMAT_R8G8B8A8_UNORM);
+                m13_slot_add(&hst, kH53ResA, c53_resa, (uint32_t)PIPE_FORMAT_R8G8B8A8_UNORM);
+                uint8_t sent8[8u * 8u * 4u], sent4[4u * 4u * 4u];
+                for (uint32_t i = 0u; i < 64u; ++i) { sent8[i*4u]=17u; sent8[i*4u+1u]=34u; sent8[i*4u+2u]=51u; sent8[i*4u+3u]=255u; }
+                for (uint32_t i = 0u; i < 16u; ++i) { sent4[i*4u]=17u; sent4[i*4u+1u]=34u; sent4[i*4u+2u]=51u; sent4[i*4u+3u]=255u; }
+                struct pipe_box b8, b4;
+                u_box_2d(0, 0, 8, 8, &b8);
+                io_ctx->texture_subdata(io_ctx, c53_mip, 0u, PIPE_MAP_WRITE, &b8, sent8, 32u, 0u);
+                for (uint32_t s = 0u; s < 4u; ++s) {
+                    u_box_2d_zslice(0, 0, (int)s, 8, 8, &b8);
+                    u_box_2d_zslice(0, 0, (int)s, 4, 4, &b4);
+                    io_ctx->texture_subdata(io_ctx, c53_arrc, 0u, PIPE_MAP_WRITE, &b8, sent8, 32u, 0u);
+                    io_ctx->texture_subdata(io_ctx, c53_resa, 0u, PIPE_MAP_WRITE, &b8, sent8, 32u, 0u);
+                    io_ctx->texture_subdata(io_ctx, c53_resa, 1u, PIPE_MAP_WRITE, &b4, sent4, 16u, 0u);
+                }
+                io_ctx->flush(io_ctx, NULL, 0);
+                SweetRenderPipelineConfig cfg53;
+                memset(&cfg53, 0, sizeof(cfg53));
+                cfg53.color_mask = 1u; cfg53.format = 70u; cfg53.write_mask = 0xFu;
+                SweetMetalGalliumRenderPipeline *rp53_1x = NULL, *rp53_4x = NULL;
+                if (sweet_metal_rt_render_prepare(&ops, &ctr, "gallium", 1u, 0u, 0u,
+                        k_m5_r3_gfx_air_bc, sizeof(k_m5_r3_gfx_air_bc), "m5_r3_vs", NULL, 0u,
+                        k_m5_r3_gfx_air_bc, sizeof(k_m5_r3_gfx_air_bc), "m5_r3_fs", NULL, 0u,
+                        &cfg53, &rp53_1x, err, sizeof(err)) == SWEET_METAL_ROUTE_GALLIUM && rp53_1x &&
+                    sweet_metal_rt_render_prepare_vdesc(&ops, &ctr, "gallium", 4u, 0u, 0u,
+                        k_m5_r3_gfx_air_bc, sizeof(k_m5_r3_gfx_air_bc), "m5_r3_vs", NULL, 0u,
+                        k_m5_r3_gfx_air_bc, sizeof(k_m5_r3_gfx_air_bc), "m5_r3_fs", NULL, 0u,
+                        &cfg53, NULL, &rp53_4x, err, sizeof(err)) == SWEET_METAL_ROUTE_GALLIUM && rp53_4x) {
+                    static const float fs_green[24] = {
+                        -1.f,-1.f,0.4f,1.f, 0.f,1.f,0.f,1.f,  3.f,-1.f,0.4f,1.f, 0.f,1.f,0.f,1.f, -1.f,3.f,0.4f,1.f, 0.f,1.f,0.f,1.f
+                    };
+                    static const float fs_blue[24] = {
+                        -1.f,-1.f,0.3f,1.f, 0.f,0.f,1.f,1.f,  3.f,-1.f,0.3f,1.f, 0.f,0.f,1.f,1.f, -1.f,3.f,0.3f,1.f, 0.f,0.f,1.f,1.f
+                    };
+                    static const float fs_red_far[24] = {
+                        -1.f,-1.f,0.8f,1.f, 1.f,0.f,0.f,1.f,  3.f,-1.f,0.8f,1.f, 1.f,0.f,0.f,1.f, -1.f,3.f,0.8f,1.f, 1.f,0.f,0.f,1.f
+                    };
+                    SweetShaderBufferBinding vb53 = { .handle = M6_RT_LOCAL_VB_HANDLE, .index = 0u, .offset = 0u, .bytes = (uint32_t)sizeof(fs_green) };
+                    /* 53a: Render to 2D mip level 1 (4x4) */
+                    pipe_buffer_write(io_ctx, vbuf, 0u, (unsigned)sizeof(fs_green), fs_green);
+                    SweetRenderPass p53a; memset(&p53a, 0, sizeof(p53a));
+                    p53a.target.handle = kH53Mip; p53a.target.width = 8u; p53a.target.height = 8u;
+                    p53a.target.format = 70u; p53a.color_mask = 1u; p53a.load_action = 2u; p53a.store_action = 1u; p53a.clear[3] = 1.0;
+                    SweetMetalRenderPassDescriptor rpd53a; memset(&rpd53a, 0, sizeof(rpd53a));
+                    rpd53a.color_attachments[0].level = 1u;
+                    sweet_metal_rt_apply_render_pass_descriptor(&rpd53a, &p53a, NULL, NULL, NULL);
+                    SweetRenderDraw d53a; memset(&d53a, 0, sizeof(d53a));
+                    d53a.primitive = 3u; d53a.count = 3u; d53a.instances = 1u; d53a.width = 4.0; d53a.height = 4.0; d53a.zfar = 1.0;
+                    uint32_t prev_spy = spy_r;
+                    int rc53a = sweet_metal_rt_render_draw(&ops, &ctr, rp53_1x, m6_spy_gles_render, &spy_r, &p53a, &d53a, &vb53, 1u, NULL, 0u, NULL, 0u, &seq);
+                    uint8_t m1px[4]={0}, m0px[4]={0};
+                    { struct pipe_transfer *tx=NULL; const uint8_t *pm=(const uint8_t *)pipe_texture_map(io_ctx, c53_mip, 1u, 0u, PIPE_MAP_READ, 2u, 2u, 1u, 1u, &tx); if (pm&&tx){ memcpy(m1px,pm,4u); pipe_texture_unmap(io_ctx,tx);} }
+                    { struct pipe_transfer *tx=NULL; const uint8_t *pm=(const uint8_t *)pipe_texture_map(io_ctx, c53_mip, 0u, 0u, PIPE_MAP_READ, 4u, 4u, 1u, 1u, &tx); if (pm&&tx){ memcpy(m0px,pm,4u); pipe_texture_unmap(io_ctx,tx);} }
+                    if (rc53a == 0 && spy_r == prev_spy && m12r2_rgba_near(m1px,0u,255u,0u,255u,1u) && m12r2_rgba_near(m0px,17u,34u,51u,255u,0u)) r_px++;
+                    else sweet_drm_log("SWEET M13 C53A DIAG rc=%d m1=%u,%u,%u,%u m0=%u,%u,%u", rc53a, m1px[0],m1px[1],m1px[2],m1px[3], m0px[0],m0px[1],m0px[2]);
+                    /* 53b: Render to 2DArray slice 2 + depth slice 2 */
+                    SweetRenderPass p53b; memset(&p53b, 0, sizeof(p53b));
+                    p53b.target.handle = kH53ArrC; p53b.target.width = 8u; p53b.target.height = 8u; p53b.target.format = 70u;
+                    p53b.target.reserved = sweet_mg_pack_tex_subresource(SWEET_MG_TEX_TYPE_2D_ARRAY, 0u, 0u);
+                    p53b.color_mask = 1u; p53b.load_action = 2u; p53b.store_action = 1u; p53b.clear[3] = 1.0;
+                    SweetRenderDepthPass dp53b; memset(&dp53b, 0, sizeof(dp53b));
+                    dp53b.target.handle = kH53ArrD; dp53b.target.width = 8u; dp53b.target.height = 8u; dp53b.target.format = 252u;
+                    dp53b.target.reserved = sweet_mg_pack_tex_subresource(SWEET_MG_TEX_TYPE_2D_ARRAY, 0u, 0u);
+                    dp53b.load_action = 2u; dp53b.store_action = 1u; dp53b.clear_depth = 1.0; dp53b.state.compare = 1u; dp53b.state.write = 1u;
+                    SweetMetalRenderPassDescriptor rpd53b; memset(&rpd53b, 0, sizeof(rpd53b));
+                    rpd53b.color_attachments[0].slice = 2u; rpd53b.depth_attachment.slice = 2u;
+                    sweet_metal_rt_apply_render_pass_descriptor(&rpd53b, &p53b, &dp53b, NULL, NULL);
+                    SweetRenderDraw d53b = d53a; d53b.width = 8.0; d53b.height = 8.0;
+                    prev_spy = spy_r;
+                    pipe_buffer_write(io_ctx, vbuf, 0u, (unsigned)sizeof(fs_blue), fs_blue);
+                    int rc53b1 = sweet_metal_rt_render_draw_depth(&ops, &ctr, rp53_1x, m6_spy_gles_render, &spy_r, &p53b, &dp53b, &d53b, &vb53, 1u, NULL, 0u, NULL, 0u, &seq);
+                    p53b.load_action = 1u; dp53b.load_action = 1u;
+                    pipe_buffer_write(io_ctx, vbuf, 0u, (unsigned)sizeof(fs_red_far), fs_red_far);
+                    int rc53b2 = sweet_metal_rt_render_draw_depth(&ops, NULL, rp53_1x, m6_spy_gles_render, &spy_r, &p53b, &dp53b, &d53b, &vb53, 1u, NULL, 0u, NULL, 0u, &seq);
+                    uint8_t s2px[4]={0}, s1px[4]={0}, s3px[4]={0};
+                    { struct pipe_transfer *tx=NULL; const uint8_t *pm=(const uint8_t *)pipe_texture_map(io_ctx, c53_arrc, 0u, 2u, PIPE_MAP_READ, 4u, 4u, 1u, 1u, &tx); if (pm&&tx){ memcpy(s2px,pm,4u); pipe_texture_unmap(io_ctx,tx);} }
+                    { struct pipe_transfer *tx=NULL; const uint8_t *pm=(const uint8_t *)pipe_texture_map(io_ctx, c53_arrc, 0u, 1u, PIPE_MAP_READ, 4u, 4u, 1u, 1u, &tx); if (pm&&tx){ memcpy(s1px,pm,4u); pipe_texture_unmap(io_ctx,tx);} }
+                    { struct pipe_transfer *tx=NULL; const uint8_t *pm=(const uint8_t *)pipe_texture_map(io_ctx, c53_arrc, 0u, 3u, PIPE_MAP_READ, 4u, 4u, 1u, 1u, &tx); if (pm&&tx){ memcpy(s3px,pm,4u); pipe_texture_unmap(io_ctx,tx);} }
+                    if (rc53b1 == 0 && rc53b2 == 0 && spy_r == prev_spy &&
+                        m12r2_rgba_near(s2px,0u,0u,255u,255u,1u) && m12r2_rgba_near(s1px,17u,34u,51u,255u,0u) && m12r2_rgba_near(s3px,17u,34u,51u,255u,0u)) r_px++;
+                    else sweet_drm_log("SWEET M13 C53B DIAG rc=%d,%d s2=%u,%u,%u s1=%u,%u,%u", rc53b1,rc53b2, s2px[0],s2px[1],s2px[2], s1px[0],s1px[1],s1px[2]);
+                    /* 53c: 4x MSAA -> inline resolve to 2DArray slice 1 mip 1 */
+                    pipe_buffer_write(io_ctx, vbuf, 0u, (unsigned)sizeof(fs_green), fs_green);
+                    SweetRenderPass p53c; memset(&p53c, 0, sizeof(p53c));
+                    p53c.target.handle = kH53Ms4; p53c.target.width = 4u; p53c.target.height = 4u; p53c.target.format = 70u;
+                    p53c.color_mask = 1u; p53c.load_action = 2u; p53c.store_action = 0u; p53c.clear[3] = 1.0;
+                    SweetMetalMsaaResolve mr53c; memset(&mr53c, 0, sizeof(mr53c));
+                    mr53c.sample_count = 4u; mr53c.sample_mask = 0xFu; mr53c.resolve_mask = 1u;
+                    mr53c.resolve_targets[0].handle = kH53ResA; mr53c.resolve_targets[0].width = 8u; mr53c.resolve_targets[0].height = 8u;
+                    mr53c.resolve_targets[0].format = 70u;
+                    mr53c.resolve_targets[0].reserved = sweet_mg_pack_tex_subresource(SWEET_MG_TEX_TYPE_2D_ARRAY, 0u, 0u);
+                    SweetMetalRenderPassDescriptor rpd53c; memset(&rpd53c, 0, sizeof(rpd53c));
+                    rpd53c.color_attachments[0].resolve_level = 1u; rpd53c.color_attachments[0].resolve_slice = 1u;
+                    sweet_metal_rt_apply_render_pass_descriptor(&rpd53c, &p53c, NULL, NULL, &mr53c);
+                    prev_spy = spy_r;
+                    int rc53c = sweet_metal_rt_render_draw_msaa(&ops, &ctr, rp53_4x, m6_spy_gles_render, &spy_r,
+                        &p53c, NULL, NULL, &mr53c, &d53a, NULL, &vb53, 1u, NULL, 0u, NULL, 0u, NULL, 0u, &seq);
+                    uint8_t rpx[4]={0}, ospx[4]={0}, ompx[4]={0};
+                    { struct pipe_transfer *tx=NULL; const uint8_t *pm=(const uint8_t *)pipe_texture_map(io_ctx, c53_resa, 1u, 1u, PIPE_MAP_READ, 2u, 2u, 1u, 1u, &tx); if (pm&&tx){ memcpy(rpx,pm,4u); pipe_texture_unmap(io_ctx,tx);} }
+                    { struct pipe_transfer *tx=NULL; const uint8_t *pm=(const uint8_t *)pipe_texture_map(io_ctx, c53_resa, 1u, 2u, PIPE_MAP_READ, 2u, 2u, 1u, 1u, &tx); if (pm&&tx){ memcpy(ospx,pm,4u); pipe_texture_unmap(io_ctx,tx);} }
+                    { struct pipe_transfer *tx=NULL; const uint8_t *pm=(const uint8_t *)pipe_texture_map(io_ctx, c53_resa, 0u, 1u, PIPE_MAP_READ, 4u, 4u, 1u, 1u, &tx); if (pm&&tx){ memcpy(ompx,pm,4u); pipe_texture_unmap(io_ctx,tx);} }
+                    if (rc53c == 0 && spy_r == prev_spy &&
+                        m12r2_rgba_near(rpx,0u,255u,0u,255u,1u) && m12r2_rgba_near(ospx,17u,34u,51u,255u,0u) && m12r2_rgba_near(ompx,17u,34u,51u,255u,0u)) r_px++;
+                    else sweet_drm_log("SWEET M13 C53C DIAG rc=%d r=%u,%u,%u os=%u,%u,%u om=%u,%u,%u", rc53c, rpx[0],rpx[1],rpx[2], ospx[0],ospx[1],ospx[2], ompx[0],ompx[1],ompx[2]);
+                    /* 53d: Negative OOB level / slice checks */
+                    SweetRenderPass p53_bad = p53a;
+                    p53_bad.target.reserved = sweet_mg_pack_tex_subresource(SWEET_MG_TEX_TYPE_2D, 0u, 9u);
+                    int rc_ol = sweetgl_metal_gallium_draw_render(rp53_1x, &p53_bad, &d53a, &vb53, 1u, NULL, 0u, NULL, 0u, &seq);
+                    SweetRenderPass p53_bads = p53b;
+                    p53_bads.target.reserved = sweet_mg_pack_tex_subresource(SWEET_MG_TEX_TYPE_2D_ARRAY, 9u, 0u);
+                    int rc_os = sweetgl_metal_gallium_draw_render(rp53_1x, &p53_bads, &d53b, &vb53, 1u, NULL, 0u, NULL, 0u, &seq);
+                    if (rc_ol != SWEET_MG_OK && rc_os != SWEET_MG_OK) r_px++;
+                    else sweet_drm_log("SWEET M13 C53D DIAG ol=%d os=%d", rc_ol, rc_os);
+                }
+                if (rp53_4x) sweetgl_metal_air_render_destroy(rp53_4x);
+                if (rp53_1x) sweetgl_metal_air_render_destroy(rp53_1x);
+            }
+            hst.m13_count = 0u;
+            if (c53_resa) pipe_resource_reference(&c53_resa, NULL);
+            if (c53_ms4)  pipe_resource_reference(&c53_ms4, NULL);
+            if (c53_arrd) pipe_resource_reference(&c53_arrd, NULL);
+            if (c53_arrc) pipe_resource_reference(&c53_arrc, NULL);
+            if (c53_mip)  pipe_resource_reference(&c53_mip, NULL);
+        }
+        /* M13-r1 Case 54: Native MTLBlitCommandEncoder Buffer<->Buffer Copy & fillBuffer */
+        {
+            const uint32_t kH54Src = UINT32_C(0x523200DA);
+            const uint32_t kH54Dst = UINT32_C(0x523200DB);
+            struct pipe_resource tb; memset(&tb, 0, sizeof(tb));
+            tb.target = PIPE_BUFFER; tb.format = PIPE_FORMAT_R8_UNORM;
+            tb.width0 = 256u; tb.height0 = 1u; tb.depth0 = 1u; tb.array_size = 1u;
+            tb.usage = PIPE_USAGE_DEFAULT; tb.bind = PIPE_BIND_SHADER_BUFFER;
+            struct pipe_resource *sb = screen->resource_create(screen, &tb);
+            struct pipe_resource *db = screen->resource_create(screen, &tb);
+            hst.m13_count = 0u;
+            if (sb && db) {
+                m13_slot_add(&hst, kH54Src, sb, (uint32_t)PIPE_FORMAT_R8_UNORM);
+                m13_slot_add(&hst, kH54Dst, db, (uint32_t)PIPE_FORMAT_R8_UNORM);
+                uint8_t seed[256]; memset(seed, 0xA5, sizeof(seed));
+                pipe_buffer_write(io_ctx, db, 0u, 256u, seed);
+                SweetShaderBufferBinding b_dst = { .handle = kH54Dst, .index = 0u, .offset = 0u, .bytes = 256u };
+                int f_ok = 0;
+                if (sweet_metal_rt_blit_fill_buffer(&ops, &b_dst, 37u, 91u, 0x5Cu, &seq) == SWEET_MG_OK) {
+                    struct pipe_transfer *tx = NULL;
+                    const uint8_t *m = (const uint8_t *)pipe_buffer_map_range(io_ctx, db, 0u, 256u, PIPE_MAP_READ, &tx);
+                    if (m && tx) {
+                        f_ok = 1;
+                        for (uint32_t i = 0u; i < 256u; ++i) {
+                            if (m[i] != ((i >= 37u && i < 128u) ? 0x5Cu : 0xA5u)) { f_ok = 0; break; }
+                        }
+                        pipe_buffer_unmap(io_ctx, tx);
+                    }
+                }
+                if (f_ok) blit_ok++;
+                else sweet_drm_log("SWEET M13 C54A DIAG fill=0");
+                uint8_t spat[256], dseed[256];
+                for (uint32_t i = 0u; i < 256u; ++i) { spat[i] = (uint8_t)((i * 37u + 13u) & 0xFFu); dseed[i] = 0xEEu; }
+                pipe_buffer_write(io_ctx, sb, 0u, 256u, spat);
+                pipe_buffer_write(io_ctx, db, 0u, 256u, dseed);
+                SweetMetalBlitCopyBuffer cp; memset(&cp, 0, sizeof(cp));
+                cp.source.handle = kH54Src; cp.source.bytes = 256u; cp.source_offset = 19u;
+                cp.destination.handle = kH54Dst; cp.destination.bytes = 256u; cp.destination_offset = 41u;
+                cp.size = 73u;
+                int cp_ok = 0, self_ok = 0;
+                if (sweet_metal_rt_blit_copy_buffer(&ops, &cp, &seq) == SWEET_MG_OK) {
+                    struct pipe_transfer *tx = NULL;
+                    const uint8_t *m = (const uint8_t *)pipe_buffer_map_range(io_ctx, db, 0u, 256u, PIPE_MAP_READ, &tx);
+                    if (m && tx) {
+                        cp_ok = 1;
+                        for (uint32_t i = 0u; i < 256u; ++i) {
+                            uint8_t exp = (i >= 41u && i < 114u) ? spat[19u + (i - 41u)] : 0xEEu;
+                            if (m[i] != exp) { cp_ok = 0; break; }
+                        }
+                        pipe_buffer_unmap(io_ctx, tx);
+                    }
+                }
+                SweetMetalBlitCopyBuffer cps = cp;
+                cps.source = cp.destination; cps.source_offset = 41u; cps.destination_offset = 160u; cps.size = 32u;
+                if (sweet_metal_rt_blit_copy_buffer(&ops, &cps, &seq) == SWEET_MG_OK) {
+                    struct pipe_transfer *tx = NULL;
+                    const uint8_t *m = (const uint8_t *)pipe_buffer_map_range(io_ctx, db, 0u, 256u, PIPE_MAP_READ, &tx);
+                    if (m && tx) {
+                        self_ok = (memcmp(m + 160u, m + 41u, 32u) == 0 && m[159u] == 0xEEu && m[192u] == 0xEEu);
+                        pipe_buffer_unmap(io_ctx, tx);
+                    }
+                }
+                SweetMetalBlitCopyBuffer cpo = cp; cpo.destination_offset = 200u; cpo.size = 64u;
+                SweetMetalBlitCopyBuffer cpz = cp; cpz.size = 0u;
+                int neg_ok = (sweet_metal_rt_blit_copy_buffer(&ops, &cpo, &seq) == SWEET_MG_ERR_INVALID_ARG &&
+                              sweet_metal_rt_blit_copy_buffer(&ops, &cpz, &seq) == SWEET_MG_ERR_INVALID_ARG &&
+                              sweet_metal_rt_blit_fill_buffer(&ops, &b_dst, 240u, 32u, 0x11u, &seq) == SWEET_MG_ERR_INVALID_ARG);
+                if (cp_ok && self_ok && neg_ok) blit_ok++;
+                else sweet_drm_log("SWEET M13 C54B DIAG cp=%d self=%d neg=%d", cp_ok, self_ok, neg_ok);
+            }
+            hst.m13_count = 0u;
+            if (db) pipe_resource_reference(&db, NULL);
+            if (sb) pipe_resource_reference(&sb, NULL);
+        }
+        /* M13-r2 Case 56: Compute Native Storage Texture Write (image_store + set_shader_images) */
+        {
+            const uint32_t kH56Out = UINT32_C(0x56000001);
+            const uint32_t kH56Bgr = UINT32_C(0x56000002);
+            const uint32_t kH56Ms  = UINT32_C(0x56000003);
+            struct pipe_resource t56; memset(&t56, 0, sizeof(t56));
+            t56.target = PIPE_TEXTURE_2D; t56.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+            t56.width0 = 8u; t56.height0 = 8u; t56.depth0 = 1u; t56.array_size = 1u;
+            t56.usage = PIPE_USAGE_DEFAULT;
+            t56.bind = PIPE_BIND_SHADER_IMAGE | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
+            struct pipe_resource *out_t = screen->resource_create(screen, &t56);
+            struct pipe_resource t56b = t56; t56b.format = PIPE_FORMAT_B8G8R8A8_UNORM;
+            struct pipe_resource *bgr_t = screen->resource_create(screen, &t56b);
+            struct pipe_resource t56m = t56; t56m.nr_samples = 4u; t56m.nr_storage_samples = 4u;
+            t56m.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+            struct pipe_resource *ms_t = screen->resource_create(screen, &t56m);
+            hst.m13_count = 0u;
+            if (out_t && bgr_t && ms_t) {
+                m13_slot_add(&hst, kH56Out, out_t, (uint32_t)PIPE_FORMAT_R8G8B8A8_UNORM);
+                m13_slot_add(&hst, kH56Bgr, bgr_t, (uint32_t)PIPE_FORMAT_B8G8R8A8_UNORM);
+                m13_slot_add(&hst, kH56Ms,  ms_t,  (uint32_t)PIPE_FORMAT_R8G8B8A8_UNORM);
+                uint8_t zinit[8u * 8u * 4u]; memset(zinit, 0x55, sizeof(zinit));
+                struct pipe_box b8; u_box_2d(0, 0, 8, 8, &b8);
+                io_ctx->texture_subdata(io_ctx, out_t, 0u, PIPE_MAP_WRITE, &b8, zinit, 32u, 0u);
+                io_ctx->flush(io_ctx, NULL, 0);
+                const uint32_t lsz4[3] = { 4u, 4u, 1u };
+                const uint32_t grp2[3] = { 2u, 2u, 1u };
+                SweetMetalGalliumComputePipeline *cp56 = NULL;
+                uint32_t px_m = 0u;
+                int n_bgr = 0, n_ms = 0, n_air = 0;
+                uint8_t p0[4] = {0};
+                if (sweet_metal_rt_compute_prepare(&ops, &ctr, "gallium",
+                        k_m13_r2_imgstore_bc, sizeof(k_m13_r2_imgstore_bc),
+                        "cs_imgstore_2d", lsz4, NULL, 0u, &cp56, err, sizeof(err)) == SWEET_METAL_ROUTE_GALLIUM && cp56) {
+                    SweetShaderTextureBinding tb56; memset(&tb56, 0, sizeof(tb56));
+                    tb56.handle = kH56Out; tb56.width = 8u; tb56.height = 8u; tb56.pitch = 32u; tb56.format = 70u;
+                    if (sweet_metal_rt_compute_dispatch_groups_ex(&ops, &ctr, cp56, NULL, 0u, &tb56, 1u, grp2, &seq) == 0) {
+                        struct pipe_transfer *tx = NULL;
+                        const uint8_t *m = (const uint8_t *)pipe_texture_map(io_ctx, out_t, 0u, 0u, PIPE_MAP_READ, 0u, 0u, 8u, 8u, &tx);
+                        if (m && tx) {
+                            memcpy(p0, m, 4u);
+                            for (uint32_t y = 0u; y < 8u; ++y) {
+                                const uint8_t *row = m + y * tx->stride;
+                                for (uint32_t x = 0u; x < 8u; ++x) {
+                                    int er = (int)(x * 32u + 16u), eg = (int)(y * 32u + 8u), eb = (int)((x + y) * 16u + 4u);
+                                    if (m13_abs_i32((int)row[x*4u] - er) <= 1 && m13_abs_i32((int)row[x*4u+1u] - eg) <= 1 &&
+                                        m13_abs_i32((int)row[x*4u+2u] - eb) <= 1 && row[x*4u+3u] == 255u) px_m++;
+                                }
+                            }
+                            pipe_texture_unmap(io_ctx, tx);
+                        }
+                    }
+                    SweetShaderTextureBinding tbb = tb56; tbb.handle = kH56Bgr; tbb.format = 80u;
+                    n_bgr = (sweetgl_metal_gallium_dispatch_compute_ex(cp56, NULL, 0u, &tbb, 1u, grp2, &seq) == SWEET_MG_FALLBACK_GLES);
+                    SweetShaderTextureBinding tbm = tb56; tbm.handle = kH56Ms; tbm.format = 70u;
+                    n_ms = (sweetgl_metal_gallium_dispatch_compute_ex(cp56, NULL, 0u, &tbm, 1u, grp2, &seq) == SWEET_MG_FALLBACK_GLES);
+                    sweetgl_metal_air_compute_destroy(cp56);
+                }
+                SweetMetalGalliumComputePipeline *cp56n = NULL;
+                int rc_amn = sweetgl_metal_air_compute_create(k_m13_r2_imgstore_bc, sizeof(k_m13_r2_imgstore_bc), "cs_imgstore_2d_ms_neg", lsz4, &cp56n, err, sizeof(err));
+                if (cp56n) sweetgl_metal_air_compute_destroy(cp56n);
+                n_air = (rc_amn == SWEET_MG_FALLBACK_GLES && cp56n == NULL);
+                if (px_m == 64u && n_bgr && n_ms && n_air) c_ok++;
+                else sweet_drm_log("SWEET M13 C56 DIAG px=%u/64 nb=%d nm=%d na=%d p0=%u,%u,%u,%u", px_m, n_bgr, n_ms, n_air, p0[0],p0[1],p0[2],p0[3]);
+            }
+            hst.m13_count = 0u;
+            if (ms_t)  pipe_resource_reference(&ms_t, NULL);
+            if (bgr_t) pipe_resource_reference(&bgr_t, NULL);
+            if (out_t) pipe_resource_reference(&out_t, NULL);
+        }
+        /* M13-r2 Case 57: Native MTLBlitCommandEncoder Texture<->Texture Copy (2D sub-region, Mip, 2DArray) */
+        {
+            const uint32_t kH57S2D = UINT32_C(0x57000001), kH57D2D = UINT32_C(0x57000002);
+            const uint32_t kH57SM  = UINT32_C(0x57000003), kH57DM  = UINT32_C(0x57000004);
+            const uint32_t kH57SA  = UINT32_C(0x57000005), kH57DA  = UINT32_C(0x57000006);
+            struct pipe_resource t57; memset(&t57, 0, sizeof(t57));
+            t57.target = PIPE_TEXTURE_2D; t57.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+            t57.width0 = 8u; t57.height0 = 8u; t57.depth0 = 1u; t57.array_size = 1u;
+            t57.usage = PIPE_USAGE_DEFAULT; t57.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+            struct pipe_resource *s2d = screen->resource_create(screen, &t57);
+            struct pipe_resource *d2d = screen->resource_create(screen, &t57);
+            t57.width0 = 16u; t57.height0 = 16u; t57.last_level = 2u;
+            struct pipe_resource *smip = screen->resource_create(screen, &t57);
+            struct pipe_resource *dmip = screen->resource_create(screen, &t57);
+            t57.target = PIPE_TEXTURE_2D_ARRAY; t57.width0 = 8u; t57.height0 = 8u; t57.last_level = 0u; t57.array_size = 4u;
+            struct pipe_resource *sarr = screen->resource_create(screen, &t57);
+            struct pipe_resource *darr = screen->resource_create(screen, &t57);
+            hst.m13_count = 0u;
+            if (s2d && d2d && smip && dmip && sarr && darr) {
+                m13_slot_add(&hst, kH57S2D, s2d,  (uint32_t)PIPE_FORMAT_R8G8B8A8_UNORM);
+                m13_slot_add(&hst, kH57D2D, d2d,  (uint32_t)PIPE_FORMAT_R8G8B8A8_UNORM);
+                m13_slot_add(&hst, kH57SM,  smip, (uint32_t)PIPE_FORMAT_R8G8B8A8_UNORM);
+                m13_slot_add(&hst, kH57DM,  dmip, (uint32_t)PIPE_FORMAT_R8G8B8A8_UNORM);
+                m13_slot_add(&hst, kH57SA,  sarr, (uint32_t)PIPE_FORMAT_R8G8B8A8_UNORM);
+                m13_slot_add(&hst, kH57DA,  darr, (uint32_t)PIPE_FORMAT_R8G8B8A8_UNORM);
+                /* 57a: 2D sub-region */
+                uint8_t spx[256], dpx[256];
+                for (uint32_t y = 0u; y < 8u; ++y) for (uint32_t x = 0u; x < 8u; ++x) {
+                    uint32_t idx = (y * 8u + x) * 4u;
+                    spx[idx]=100u+x*10u; spx[idx+1u]=50u+y*15u; spx[idx+2u]=x+y*8u; spx[idx+3u]=255u;
+                    dpx[idx]=10u; dpx[idx+1u]=20u; dpx[idx+2u]=30u; dpx[idx+3u]=255u;
+                }
+                struct pipe_box b8; u_box_2d(0, 0, 8, 8, &b8);
+                io_ctx->texture_subdata(io_ctx, s2d, 0u, PIPE_MAP_WRITE, &b8, spx, 32u, 0u);
+                io_ctx->texture_subdata(io_ctx, d2d, 0u, PIPE_MAP_WRITE, &b8, dpx, 32u, 0u);
+                io_ctx->flush(io_ctx, NULL, 0);
+                SweetMetalBlitCopyTexture c57a; memset(&c57a, 0, sizeof(c57a));
+                c57a.source.handle=kH57S2D; c57a.source.width=8u; c57a.source.height=8u; c57a.source.pitch=32u; c57a.source.format=70u;
+                c57a.destination.handle=kH57D2D; c57a.destination.width=8u; c57a.destination.height=8u; c57a.destination.pitch=32u; c57a.destination.format=70u;
+                c57a.source_x=2u; c57a.source_y=3u; c57a.destination_x=1u; c57a.destination_y=2u; c57a.width=4u; c57a.height=3u; c57a.depth=1u;
+                int ok57a = 0;
+                if (sweet_metal_rt_blit_copy_texture(&ops, &c57a, &seq) == SWEET_MG_OK) {
+                    struct pipe_transfer *tx = NULL;
+                    const uint8_t *m = (const uint8_t *)pipe_texture_map(io_ctx, d2d, 0u, 0u, PIPE_MAP_READ, 0u, 0u, 8u, 8u, &tx);
+                    if (m && tx) {
+                        uint32_t okp = 0u;
+                        for (uint32_t y = 0u; y < 8u; ++y) {
+                            const uint8_t *row = m + y * tx->stride;
+                            for (uint32_t x = 0u; x < 8u; ++x) {
+                                if (x >= 1u && x < 5u && y >= 2u && y < 5u) {
+                                    uint32_t si = (((y - 2u) + 3u) * 8u + ((x - 1u) + 2u)) * 4u;
+                                    if (memcmp(row + x*4u, spx + si, 4u) == 0) okp++;
+                                } else if (row[x*4u]==10u && row[x*4u+1u]==20u && row[x*4u+2u]==30u && row[x*4u+3u]==255u) okp++;
+                            }
+                        }
+                        ok57a = (okp == 64u);
+                        pipe_texture_unmap(io_ctx, tx);
+                    }
+                }
+                if (ok57a) blit_ok++; else sweet_drm_log("SWEET M13 C57A DIAG sub2d=0");
+                /* 57b: 2D mip level copy */
+                uint8_t m0g[16u*16u*4u], m1s[256], m1d[256];
+                for (uint32_t i = 0u; i < 256u; ++i) { m0g[i*4u]=11u; m0g[i*4u+1u]=22u; m0g[i*4u+2u]=33u; m0g[i*4u+3u]=255u; }
+                for (uint32_t i = 0u; i < 64u; ++i) {
+                    m1s[i*4u]=200u; m1s[i*4u+1u]=100u; m1s[i*4u+2u]=50u; m1s[i*4u+3u]=255u;
+                    m1d[i*4u]=44u; m1d[i*4u+1u]=55u; m1d[i*4u+2u]=66u; m1d[i*4u+3u]=255u;
+                }
+                struct pipe_box b16; u_box_2d(0, 0, 16, 16, &b16);
+                io_ctx->texture_subdata(io_ctx, dmip, 0u, PIPE_MAP_WRITE, &b16, m0g, 64u, 0u);
+                io_ctx->texture_subdata(io_ctx, smip, 1u, PIPE_MAP_WRITE, &b8, m1s, 32u, 0u);
+                io_ctx->texture_subdata(io_ctx, dmip, 1u, PIPE_MAP_WRITE, &b8, m1d, 32u, 0u);
+                io_ctx->flush(io_ctx, NULL, 0);
+                SweetMetalBlitCopyTexture c57b; memset(&c57b, 0, sizeof(c57b));
+                c57b.source.handle=kH57SM; c57b.source.width=16u; c57b.source.height=16u; c57b.source.pitch=64u; c57b.source.format=70u;
+                c57b.destination.handle=kH57DM; c57b.destination.width=16u; c57b.destination.height=16u; c57b.destination.pitch=64u; c57b.destination.format=70u;
+                c57b.source_level=1u; c57b.source_x=2u; c57b.source_y=2u; c57b.destination_level=1u; c57b.destination_x=1u; c57b.destination_y=1u;
+                c57b.width=4u; c57b.height=4u; c57b.depth=1u;
+                int ok57b = 0;
+                if (sweet_metal_rt_blit_copy_texture(&ops, &c57b, &seq) == SWEET_MG_OK) {
+                    int m1o = 0, m0o = 0;
+                    struct pipe_transfer *tx1 = NULL, *tx0 = NULL;
+                    const uint8_t *m1 = (const uint8_t *)pipe_texture_map(io_ctx, dmip, 1u, 0u, PIPE_MAP_READ, 0u, 0u, 8u, 8u, &tx1);
+                    if (m1 && tx1) {
+                        uint32_t okp = 0u;
+                        for (uint32_t y = 0u; y < 8u; ++y) {
+                            const uint8_t *row = m1 + y * tx1->stride;
+                            for (uint32_t x = 0u; x < 8u; ++x) {
+                                if (x >= 1u && x < 5u && y >= 1u && y < 5u) { if (row[x*4u]==200u && row[x*4u+1u]==100u && row[x*4u+2u]==50u) okp++; }
+                                else { if (row[x*4u]==44u && row[x*4u+1u]==55u && row[x*4u+2u]==66u) okp++; }
+                            }
+                        }
+                        m1o = (okp == 64u);
+                        pipe_texture_unmap(io_ctx, tx1);
+                    }
+                    const uint8_t *m0 = (const uint8_t *)pipe_texture_map(io_ctx, dmip, 0u, 0u, PIPE_MAP_READ, 0u, 0u, 16u, 16u, &tx0);
+                    if (m0 && tx0) { m0o = (m0[0]==11u && m0[1]==22u && m0[2]==33u && m0[3]==255u); pipe_texture_unmap(io_ctx, tx0); }
+                    ok57b = (m1o && m0o);
+                }
+                if (ok57b) blit_ok++; else sweet_drm_log("SWEET M13 C57B DIAG mip=0");
+                /* 57c + 57d: 2DArray slice-to-slice + negative checks */
+                uint8_t s1d[256];
+                for (uint32_t i = 0u; i < 64u; ++i) { s1d[i*4u]=0u; s1d[i*4u+1u]=180u; s1d[i*4u+2u]=240u; s1d[i*4u+3u]=255u; }
+                struct pipe_box bs1; u_box_2d_zslice(0, 0, 1, 8, 8, &bs1);
+                io_ctx->texture_subdata(io_ctx, sarr, 0u, PIPE_MAP_WRITE, &bs1, s1d, 32u, 0u);
+                for (uint32_t sl = 0u; sl < 4u; ++sl) {
+                    uint8_t fsl[256];
+                    for (uint32_t i = 0u; i < 64u; ++i) { fsl[i*4u]=(uint8_t)(20u+sl*20u); fsl[i*4u+1u]=30u; fsl[i*4u+2u]=40u; fsl[i*4u+3u]=255u; }
+                    struct pipe_box bsl; u_box_2d_zslice(0, 0, (int)sl, 8, 8, &bsl);
+                    io_ctx->texture_subdata(io_ctx, darr, 0u, PIPE_MAP_WRITE, &bsl, fsl, 32u, 0u);
+                }
+                io_ctx->flush(io_ctx, NULL, 0);
+                SweetMetalBlitCopyTexture c57c; memset(&c57c, 0, sizeof(c57c));
+                c57c.source.handle=kH57SA; c57c.source.width=8u; c57c.source.height=8u; c57c.source.pitch=32u; c57c.source.format=70u;
+                c57c.source.reserved = sweet_mg_pack_tex_subresource(SWEET_MG_TEX_TYPE_2D_ARRAY, 0u, 0u);
+                c57c.destination.handle=kH57DA; c57c.destination.width=8u; c57c.destination.height=8u; c57c.destination.pitch=32u; c57c.destination.format=70u;
+                c57c.destination.reserved = sweet_mg_pack_tex_subresource(SWEET_MG_TEX_TYPE_2D_ARRAY, 0u, 0u);
+                c57c.source_slice=1u; c57c.source_x=2u; c57c.source_y=2u; c57c.destination_slice=2u; c57c.destination_x=1u; c57c.destination_y=1u;
+                c57c.width=4u; c57c.height=4u; c57c.depth=1u;
+                int ok57c = 0;
+                if (sweet_metal_rt_blit_copy_texture(&ops, &c57c, &seq) == SWEET_MG_OK) {
+                    ok57c = 1;
+                    for (uint32_t sl = 0u; sl < 4u && ok57c; ++sl) {
+                        struct pipe_transfer *txs = NULL;
+                        const uint8_t *ms = (const uint8_t *)pipe_texture_map(io_ctx, darr, 0u, sl, PIPE_MAP_READ, 0u, 0u, 8u, 8u, &txs);
+                        if (!ms || !txs) { ok57c = 0; break; }
+                        for (uint32_t y = 0u; y < 8u && ok57c; ++y) {
+                            const uint8_t *row = ms + y * txs->stride;
+                            for (uint32_t x = 0u; x < 8u; ++x) {
+                                if (sl == 2u && x >= 1u && x < 5u && y >= 1u && y < 5u) {
+                                    if (row[x*4u]!=0u || row[x*4u+1u]!=180u || row[x*4u+2u]!=240u) ok57c = 0;
+                                } else if (row[x*4u]!=(uint8_t)(20u+sl*20u) || row[x*4u+1u]!=30u || row[x*4u+2u]!=40u) ok57c = 0;
+                            }
+                        }
+                        pipe_texture_unmap(io_ctx, txs);
+                    }
+                }
+                SweetMetalBlitCopyTexture c57_bf = c57a; c57_bf.destination.format = 80u;
+                SweetMetalBlitCopyTexture c57_ob = c57a; c57_ob.destination_x = 6u; c57_ob.width = 4u;
+                int ok57d = (sweet_metal_rt_blit_copy_texture(&ops, &c57_bf, &seq) == SWEET_MG_FALLBACK_GLES &&
+                             sweet_metal_rt_blit_copy_texture(&ops, &c57_ob, &seq) == SWEET_MG_ERR_INVALID_ARG);
+                if (ok57c && ok57d) blit_ok++; else sweet_drm_log("SWEET M13 C57C DIAG arr=%d neg=%d", ok57c, ok57d);
+            }
+            hst.m13_count = 0u;
+            if (darr) pipe_resource_reference(&darr, NULL);
+            if (sarr) pipe_resource_reference(&sarr, NULL);
+            if (dmip) pipe_resource_reference(&dmip, NULL);
+            if (smip) pipe_resource_reference(&smip, NULL);
+            if (d2d)  pipe_resource_reference(&d2d, NULL);
+            if (s2d)  pipe_resource_reference(&s2d, NULL);
+        }
+        /* M13-r2 Case 58: 16-bit & Snorm Texture Formats (R16Unorm, RG16Unorm, RGBA16Unorm, R8Snorm, RGBA8Snorm) */
+        {
+            const uint32_t kH58[6] = {
+                UINT32_C(0x58000001), UINT32_C(0x58000002), UINT32_C(0x58000003),
+                UINT32_C(0x58000004), UINT32_C(0x58000005), UINT32_C(0x58000006)
+            };
+            const uint32_t kH58VB = UINT32_C(0x58000007);
+            const enum pipe_format kPf[6] = {
+                PIPE_FORMAT_R16_UNORM, PIPE_FORMAT_R16G16_UNORM, PIPE_FORMAT_R16G16B16A16_UNORM,
+                PIPE_FORMAT_R8_SNORM, PIPE_FORMAT_R8G8B8A8_SNORM, PIPE_FORMAT_R8G8B8A8_UNORM
+            };
+            const uint32_t kMf[5] = { 20u, 60u, 110u, 12u, 72u };
+            const uint32_t kBp[5] = { 2u, 4u, 8u, 1u, 4u };
+            const float kCol[5][4] = {
+                { 0.5f, 0.0f, 0.0f, 1.0f },
+                { 0.25f, 0.75f, 0.0f, 1.0f },
+                { 0.25f, 0.5f, 0.75f, 1.0f },
+                { -0.5f, 0.0f, 0.0f, 1.0f },
+                { -0.5f, 0.5f, -1.0f, 1.0f },
+            };
+            struct pipe_resource *t58[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+            struct pipe_resource tmpl58; memset(&tmpl58, 0, sizeof(tmpl58));
+            tmpl58.target = PIPE_TEXTURE_2D; tmpl58.width0 = 8u; tmpl58.height0 = 8u;
+            tmpl58.depth0 = 1u; tmpl58.array_size = 1u; tmpl58.usage = PIPE_USAGE_DEFAULT;
+            tmpl58.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+            int all_t58 = 1;
+            for (int i = 0; i < 6; ++i) {
+                tmpl58.format = kPf[i];
+                t58[i] = screen->resource_create(screen, &tmpl58);
+                if (!t58[i]) all_t58 = 0;
+            }
+            struct pipe_resource tvb; memset(&tvb, 0, sizeof(tvb));
+            tvb.target = PIPE_BUFFER; tvb.format = PIPE_FORMAT_R8_UNORM; tvb.width0 = 256u;
+            tvb.height0 = 1u; tvb.depth0 = 1u; tvb.array_size = 1u; tvb.usage = PIPE_USAGE_DEFAULT; tvb.bind = PIPE_BIND_SHADER_BUFFER;
+            struct pipe_resource *vb58 = screen->resource_create(screen, &tvb);
+            hst.m13_count = 0u;
+            if (all_t58 && vb58) {
+                for (int i = 0; i < 6; ++i) m13_slot_add(&hst, kH58[i], t58[i], (uint32_t)kPf[i]);
+                m13_slot_add(&hst, kH58VB, vb58, (uint32_t)PIPE_FORMAT_R8_UNORM);
+                int f_ok[5] = { 0, 0, 0, 0, 0 };
+                for (int i = 0; i < 5; ++i) {
+                    const float q[32] = {
+                        -1.f,-1.f,0.f,1.f, kCol[i][0],kCol[i][1],kCol[i][2],kCol[i][3],
+                         1.f,-1.f,0.f,1.f, kCol[i][0],kCol[i][1],kCol[i][2],kCol[i][3],
+                        -1.f, 1.f,0.f,1.f, kCol[i][0],kCol[i][1],kCol[i][2],kCol[i][3],
+                         1.f, 1.f,0.f,1.f, kCol[i][0],kCol[i][1],kCol[i][2],kCol[i][3],
+                    };
+                    pipe_buffer_write(io_ctx, vb58, 0u, (unsigned)sizeof(q), q);
+                    SweetRenderPipelineConfig cfg58; memset(&cfg58, 0, sizeof(cfg58));
+                    cfg58.color_mask = 1u; cfg58.format = kMf[i]; cfg58.write_mask = 0xFu;
+                    SweetMetalGalliumRenderPipeline *rp58 = NULL;
+                    if (sweet_metal_rt_render_prepare(&ops, &ctr, "gallium", 1u, 0u, 0u,
+                            k_m7_r2_shaders_air_bc, sizeof(k_m7_r2_shaders_air_bc), "m7_r2_inst_vs", NULL, 0u,
+                            k_m7_r2_shaders_air_bc, sizeof(k_m7_r2_shaders_air_bc), "m7_r2_inst_fs", NULL, 0u,
+                            &cfg58, &rp58, err, sizeof(err)) == SWEET_METAL_ROUTE_GALLIUM && rp58) {
+                        SweetRenderPass p58; memset(&p58, 0, sizeof(p58));
+                        p58.target.handle = kH58[i]; p58.target.width = 8u; p58.target.height = 8u;
+                        p58.target.pitch = 8u * kBp[i]; p58.target.format = kMf[i];
+                        p58.color_mask = 1u; p58.load_action = 2u; p58.store_action = 1u;
+                        SweetRenderDraw d58; memset(&d58, 0, sizeof(d58));
+                        d58.primitive = 4u; d58.count = 4u; d58.instances = 1u; d58.width = 8.0; d58.height = 8.0; d58.zfar = 1.0;
+                        d58.scissor_width = 8u; d58.scissor_height = 8u;
+                        SweetShaderBufferBinding bb58 = { .handle = kH58VB, .index = 0u, .offset = 0u, .bytes = (uint32_t)sizeof(q) };
+                        uint32_t prev_spy = spy_r;
+                        if (sweet_metal_rt_render_draw(&ops, &ctr, rp58, m6_spy_gles_render, &spy_r,
+                                &p58, &d58, &bb58, 1u, NULL, 0u, NULL, 0u, &seq) == 0 && spy_r == prev_spy) {
+                            struct pipe_transfer *tx = NULL;
+                            const void *pm = pipe_texture_map(io_ctx, t58[i], 0u, 0u, PIPE_MAP_READ, 4u, 4u, 1u, 1u, &tx);
+                            if (pm && tx) {
+                                if (i == 0) { const uint16_t *p=(const uint16_t *)pm; f_ok[0]=(m13_abs_i32((int)p[0]-32768)<=2); }
+                                else if (i == 1) { const uint16_t *p=(const uint16_t *)pm; f_ok[1]=(m13_abs_i32((int)p[0]-16384)<=2 && m13_abs_i32((int)p[1]-49151)<=2); }
+                                else if (i == 2) { const uint16_t *p=(const uint16_t *)pm; f_ok[2]=(m13_abs_i32((int)p[0]-16384)<=2 && m13_abs_i32((int)p[1]-32768)<=2 && m13_abs_i32((int)p[2]-49151)<=2 && p[3]==65535u); }
+                                else if (i == 3) { const int8_t *p=(const int8_t *)pm; f_ok[3]=(m13_abs_i32((int)p[0]-(-64))<=1); }
+                                else if (i == 4) { const int8_t *p=(const int8_t *)pm; f_ok[4]=(m13_abs_i32((int)p[0]-(-64))<=1 && m13_abs_i32((int)p[1]-64)<=1 && p[2]<=-126 && p[3]==127); }
+                                pipe_texture_unmap(io_ctx, tx);
+                            }
+                        }
+                        sweetgl_metal_air_render_destroy(rp58);
+                    }
+                }
+                int samp_ok = 0;
+                {
+                    static const float k_tq58[32] = {
+                        -1.f,-1.f,0.f,1.f, 0.5f,0.5f,0.f,0.f,  1.f,-1.f,0.f,1.f, 0.5f,0.5f,0.f,0.f,
+                        -1.f, 1.f,0.f,1.f, 0.5f,0.5f,0.f,0.f,  1.f, 1.f,0.f,1.f, 0.5f,0.5f,0.f,0.f,
+                    };
+                    pipe_buffer_write(io_ctx, vb58, 0u, (unsigned)sizeof(k_tq58), k_tq58);
+                    SweetRenderPipelineConfig cfgs; memset(&cfgs, 0, sizeof(cfgs));
+                    cfgs.color_mask = 1u; cfgs.format = 70u; cfgs.write_mask = 0xFu;
+                    SweetMetalGalliumRenderPipeline *rps = NULL;
+                    if (sweet_metal_rt_render_prepare(&ops, &ctr, "gallium", 1u, 0u, 0u,
+                            k_m6_r3_shaders_air_bc, sizeof(k_m6_r3_shaders_air_bc), "m6_r3_tex_vs", NULL, 0u,
+                            k_m6_r3_shaders_air_bc, sizeof(k_m6_r3_shaders_air_bc), "m6_r3_tex_fs", NULL, 0u,
+                            &cfgs, &rps, err, sizeof(err)) == SWEET_METAL_ROUTE_GALLIUM && rps) {
+                        SweetRenderPass ps; memset(&ps, 0, sizeof(ps));
+                        ps.target.handle = kH58[5]; ps.target.width = 8u; ps.target.height = 8u; ps.target.pitch = 32u; ps.target.format = 70u;
+                        ps.color_mask = 1u; ps.load_action = 2u; ps.store_action = 1u;
+                        SweetRenderDraw ds; memset(&ds, 0, sizeof(ds));
+                        ds.primitive = 4u; ds.count = 4u; ds.instances = 1u; ds.width = 8.0; ds.height = 8.0; ds.zfar = 1.0;
+                        ds.scissor_width = 8u; ds.scissor_height = 8u;
+                        SweetShaderBufferBinding bbs = { .handle = kH58VB, .index = 0u, .offset = 0u, .bytes = (uint32_t)sizeof(k_tq58) };
+                        SweetShaderTextureBinding tbs; memset(&tbs, 0, sizeof(tbs));
+                        tbs.handle = kH58[2]; tbs.index = 0u; tbs.stage = 2u; tbs.width = 8u; tbs.height = 8u; tbs.pitch = 64u; tbs.format = 110u;
+                        SweetShaderSamplerBinding sbs; memset(&sbs, 0, sizeof(sbs));
+                        sbs.index = 0u; sbs.stage = 2u; sbs.normalized = 1u;
+                        int s16 = 0, s8s = 0;
+                        uint32_t prev_spy = spy_r;
+                        if (sweet_metal_rt_render_draw(&ops, NULL, rps, m6_spy_gles_render, &spy_r,
+                                &ps, &ds, &bbs, 1u, &tbs, 1u, &sbs, 1u, &seq) == 0 && spy_r == prev_spy) {
+                            struct pipe_transfer *tx = NULL;
+                            const uint8_t *p = (const uint8_t *)pipe_texture_map(io_ctx, t58[5], 0u, 0u, PIPE_MAP_READ, 4u, 4u, 1u, 1u, &tx);
+                            if (p && tx) { s16 = (m13_abs_i32((int)p[0]-64)<=2 && m13_abs_i32((int)p[1]-128)<=2 && m13_abs_i32((int)p[2]-191)<=2 && p[3]==255u); pipe_texture_unmap(io_ctx, tx); }
+                        }
+                        tbs.handle = kH58[4]; tbs.pitch = 32u; tbs.format = 72u;
+                        prev_spy = spy_r;
+                        if (sweet_metal_rt_render_draw(&ops, NULL, rps, m6_spy_gles_render, &spy_r,
+                                &ps, &ds, &bbs, 1u, &tbs, 1u, &sbs, 1u, &seq) == 0 && spy_r == prev_spy) {
+                            struct pipe_transfer *tx = NULL;
+                            const uint8_t *p = (const uint8_t *)pipe_texture_map(io_ctx, t58[5], 0u, 0u, PIPE_MAP_READ, 4u, 4u, 1u, 1u, &tx);
+                            if (p && tx) { s8s = (p[0]==0u && m13_abs_i32((int)p[1]-128)<=2 && p[2]==0u && p[3]==255u); pipe_texture_unmap(io_ctx, tx); }
+                        }
+                        samp_ok = (s16 && s8s);
+                        sweetgl_metal_air_render_destroy(rps);
+                    }
+                }
+                if (f_ok[0]) r_px++;
+                if (f_ok[1]) r_px++;
+                if (f_ok[2]) r_px++;
+                if (f_ok[3]) r_px++;
+                if (f_ok[4] && samp_ok) r_px++;
+                if (!(f_ok[0] && f_ok[1] && f_ok[2] && f_ok[3] && f_ok[4] && samp_ok)) {
+                    sweet_drm_log("SWEET M13 C58 DIAG f=%d%d%d%d%d samp=%d", f_ok[0], f_ok[1], f_ok[2], f_ok[3], f_ok[4], samp_ok);
+                }
+            }
+            hst.m13_count = 0u;
+            if (vb58) pipe_resource_reference(&vb58, NULL);
+            for (int i = 5; i >= 0; --i) if (t58[i]) pipe_resource_reference(&t58[i], NULL);
+        }
         sweetgl_metal_gallium_set_resource_hooks(sweetgl_metal_gallium_kms_hooks());
     }
     if (t_eac) pipe_resource_reference(&t_eac, NULL);
@@ -3467,7 +4178,7 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
     char base[128] = { 0 };
     char line[180] = { 0 };
     sweet_metal_rt_format_stats_line("gallium", &st, base, sizeof(base));
-    snprintf(line, sizeof(line), "%s c_ok=%u/8 r_px=%u/51 blit=%u/16 fsn=%u fb=air:%u,blend:%u,depth:%u,msaa:%u,cull:%u",
+    snprintf(line, sizeof(line), "%s c_ok=%u/10 r_px=%u/60 blit=%u/21 fsn=%u fb=air:%u,blend:%u,depth:%u,msaa:%u,cull:%u",
              base, c_ok, r_px, blit_ok, fsn, fb_air, fb_blend, fb_depth, fb_msaa, fb_cull);
     sweet_drm_log("%s", line);
     SweetMetalSysTelemetryStats sys_st;
