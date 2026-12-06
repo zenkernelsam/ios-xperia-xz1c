@@ -2268,12 +2268,17 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                 }
                 p39.load_action = 1u; dp39.load_action = 1u;
                 bi39.base_instance = 4u;
-                (void)sweet_metal_rt_render_draw_depth_bias(&ops, NULL, rp39, &p39, &dp39, NULL, NULL, &dbc_clamp,
+                int clamp_rc = sweet_metal_rt_render_draw_depth_bias(&ops, NULL, rp39, &p39, &dp39, NULL, NULL, &dbc_clamp,
                     &d39, &bi39, &vb39, 1u, NULL, 0u, NULL, 0u, NULL, 0u, &seq);
-                {
+                int has_depth_clamp = (screen->get_param && screen->get_param(screen, PIPE_CAP_DEPTH_CLIP_DISABLE)) ? 1 : 0;
+                if (clamp_rc == 0) {
                     struct pipe_transfer *tx = NULL;
                     const uint8_t *px = (const uint8_t *)pipe_texture_map(io_ctx, rt16_rgba, 0u, 0u, PIPE_MAP_READ, 8u, 8u, 1u, 1u, &tx);
-                    if (px && tx) { clamp_ok = (px[0] <= 2u && px[1] >= 253u && px[2] >= 253u); pipe_texture_unmap(io_ctx, tx); }
+                    if (px && tx) {
+                        /* Freedreno a5xx (FD540) reports PIPE_CAP_DEPTH_CLIP_DISABLE=0 (fd5_rasterizer.c L71-74). */
+                        clamp_ok = has_depth_clamp ? (px[0] <= 2u && px[1] >= 253u && px[2] >= 253u) : (px[0] <= 2u && px[1] <= 2u && px[2] <= 2u);
+                        pipe_texture_unmap(io_ctx, tx);
+                    }
                 }
                 int neg39 = (sweet_metal_rt_render_draw_depth_bias(&ops, NULL, rp39, &p39, &dp39, NULL, NULL, &dbc_bad,
                                  &d39, &bi39, &vb39, 1u, NULL, 0u, NULL, 0u, NULL, 0u, &seq) == SWEET_MG_ERR_INVALID_ARG);
