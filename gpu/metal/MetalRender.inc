@@ -7,6 +7,11 @@
 #include "../sweetgl/MetalMultisampleAPI.h"
 #include "../sweetgl/MultisampleLayout.h"
 #include <IOSurface/IOSurfaceRef.h>
+static constexpr uint32_t kSweetMtlPixelFormatDepth24UnormStencil8=255u;
+static inline bool sweet_is_combined_ds_format(MTLPixelFormat f){return (uint32_t)f==kSweetMtlPixelFormatDepth24UnormStencil8 || f==MTLPixelFormatDepth32Float_Stencil8;}
+static inline bool sweet_is_depth_format(MTLPixelFormat f){return f==MTLPixelFormatDepth32Float || sweet_is_combined_ds_format(f);}
+static inline bool sweet_is_stencil_format(MTLPixelFormat f){return f==MTLPixelFormatStencil8 || sweet_is_combined_ds_format(f);}
+static inline bool sweet_is_ds_format(MTLPixelFormat f){return sweet_is_depth_format(f) || sweet_is_stencil_format(f);}
 @interface SweetMTLTexture : NSObject <MTLTexture> {
 @public SweetMTLBuffer *_buffer;SweetTextureLayout _layout;MTLPixelFormat _format;MTLTextureUsage _usage;NSString *_label;
     IOSurfaceRef _surface;SweetMTLDevice *_surfaceOwner;SweetMetalBacking _surfaceBacking;MTLResourceOptions _surfaceOptions;
@@ -56,7 +61,7 @@
 - (instancetype)initMemorylessWithOwner:(SweetMTLDevice *)owner descriptor:(MTLTextureDescriptor *)d
 {
     if(!(self=[super init]))return nil;
-    bool depth=d && d.pixelFormat==MTLPixelFormatDepth32Float,stencil=d && d.pixelFormat==MTLPixelFormatStencil8;
+    bool depth=d && sweet_is_depth_format(d.pixelFormat),stencil=d && sweet_is_stencil_format(d.pixelFormat);
     unsigned pixel=d?sweet_texture_pixel_bytes((uint32_t)d.pixelFormat):0;uint64_t bytes=0;
     unsigned samples=d && d.sampleCount<=4?(unsigned)d.sampleCount:0;
     SweetNativeTextureFlags flags;
@@ -91,8 +96,8 @@
 {
     if(!(self=[super init]))return nil;
     uint64_t total=0;
-    bool depth=d && d.pixelFormat==MTLPixelFormatDepth32Float;
-    bool stencil=d && d.pixelFormat==MTLPixelFormatStencil8;
+    bool depth=d && sweet_is_depth_format(d.pixelFormat);
+    bool stencil=d && sweet_is_stencil_format(d.pixelFormat);
     unsigned samples=d && d.sampleCount<=4?(unsigned)d.sampleCount:0;bool multisample=samples==2 || samples==4;
     SweetNativeTextureFlags flags;
     if(![buffer isKindOfClass:[SweetMTLBuffer class]] || !d || d.width>16384 || d.height>16384 || pitch>UINT32_MAX || d.textureType!=(multisample?MTLTextureType2DMultisample:MTLTextureType2D) || d.depth!=1 || d.arrayLength!=1 || d.mipmapLevelCount>15 ||
@@ -114,7 +119,7 @@
     if(!(self=[super init]))return nil;
     if(surface)_surface=(IOSurfaceRef)CFRetain(surface);
     SweetNativeTextureFlags flags;
-    unsigned pixel=d?sweet_texture_pixel_bytes((uint32_t)d.pixelFormat):0;bool valid=owner && d && d.pixelFormat!=MTLPixelFormatDepth32Float && d.pixelFormat!=MTLPixelFormatStencil8 && surface && !plane && !IOSurfaceGetPlaneCount(surface) &&
+    unsigned pixel=d?sweet_texture_pixel_bytes((uint32_t)d.pixelFormat):0;bool valid=owner && d && !sweet_is_ds_format(d.pixelFormat) && surface && !plane && !IOSurfaceGetPlaneCount(surface) &&
         d.textureType==MTLTextureType2D && d.depth==1 && d.arrayLength==1 && d.sampleCount==1 && d.mipmapLevelCount<=15 &&
         (d.storageMode==MTLStorageModeShared || d.storageMode==MTLStorageModePrivate) &&
         sweet_metal_shared_options(d.resourceOptions&~MTLResourceStorageModeMask) && sweet_native_texture_flags(d,true,flags) &&
@@ -264,13 +269,13 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
     if(!owner || !d){if(error)*error=metal_compile_error("Render descriptor and device required");[self release];return nil;}
     auto vertex=(SweetMTLFunction *)d.vertexFunction,fragment=(SweetMTLFunction *)d.fragmentFunction;
     auto color=d.colorAttachments[0];bool valid=owner && d && [vertex isKindOfClass:[SweetMTLFunction class]] && [fragment isKindOfClass:[SweetMTLFunction class]] && vertex.device==owner && fragment.device==owner && d.rasterSampleCount<=4 && sweet_multisample_count((uint32_t)d.rasterSampleCount) &&
-        (d.depthAttachmentPixelFormat==MTLPixelFormatInvalid || (d.depthAttachmentPixelFormat==MTLPixelFormatDepth32Float && sweetgl_metal_depth32_supported())) &&
-        (d.stencilAttachmentPixelFormat==MTLPixelFormatInvalid || (d.stencilAttachmentPixelFormat==MTLPixelFormatStencil8 && sweetgl_metal_stencil8_supported())) &&
+        (d.depthAttachmentPixelFormat==MTLPixelFormatInvalid || (sweet_is_depth_format(d.depthAttachmentPixelFormat) && sweetgl_metal_depth32_supported())) &&
+        (d.stencilAttachmentPixelFormat==MTLPixelFormatInvalid || (sweet_is_stencil_format(d.stencilAttachmentPixelFormat) && sweetgl_metal_stencil8_supported())) &&
         !d.alphaToCoverageEnabled && !d.alphaToOneEnabled && d.rasterizationEnabled && !d.vertexDescriptor.layouts[0].stride &&
-        color.pixelFormat!=MTLPixelFormatDepth32Float && color.pixelFormat!=MTLPixelFormatStencil8 && sweet_texture_pixel_bytes((uint32_t)color.pixelFormat);
+        !sweet_is_ds_format(color.pixelFormat) && sweet_texture_pixel_bytes((uint32_t)color.pixelFormat);
     SweetRenderPipelineConfig config={};
     if(valid)for(unsigned i=0;i<8;++i){auto c=d.colorAttachments[i];if(c.pixelFormat==MTLPixelFormatInvalid)continue;
-        if(c.pixelFormat==MTLPixelFormatDepth32Float || c.pixelFormat==MTLPixelFormatStencil8 || !sweet_texture_pixel_bytes((uint32_t)c.pixelFormat)){valid=false;break;}config.color_mask|=1u<<i;
+        if(sweet_is_ds_format(c.pixelFormat) || !sweet_texture_pixel_bytes((uint32_t)c.pixelFormat)){valid=false;break;}config.color_mask|=1u<<i;
         if(d.rasterSampleCount>1 && !sweetgl_metal_multisample_supported((uint32_t)c.pixelFormat,(uint32_t)d.rasterSampleCount)){valid=false;break;}
         SweetRenderColorConfig state={(uint32_t)c.pixelFormat,(uint32_t)c.blendingEnabled,(uint32_t)c.sourceRGBBlendFactor,(uint32_t)c.destinationRGBBlendFactor,(uint32_t)c.rgbBlendOperation,
             (uint32_t)c.sourceAlphaBlendFactor,(uint32_t)c.destinationAlphaBlendFactor,(uint32_t)c.alphaBlendOperation,(uint32_t)c.writeMask};
@@ -360,7 +365,7 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
     NSMutableArray *targets=[NSMutableArray new];
     if(valid)for(unsigned i=0;i<8;++i){auto a=d.colorAttachments[i];auto texture=(SweetMTLTexture *)a.texture;
         [targets addObject:texture?texture:(id)[NSNull null]];if(!texture)continue;
-        valid=[texture isKindOfClass:[SweetMTLTexture class]] && texture.pixelFormat!=MTLPixelFormatDepth32Float && texture.pixelFormat!=MTLPixelFormatStencil8 && texture.device==commands.device && (!texture.usage || (texture.usage&MTLTextureUsageRenderTarget)) &&
+        valid=[texture isKindOfClass:[SweetMTLTexture class]] && !sweet_is_ds_format(texture.pixelFormat) && texture.device==commands.device && (!texture.usage || (texture.usage&MTLTextureUsageRenderTarget)) &&
             texture.width==target.width && texture.height==target.height && texture.sampleCount==_samples && !a.resolveTexture && !a.level && !a.slice && !a.depthPlane && a.loadAction<=MTLLoadActionClear && a.storeAction<=MTLStoreActionStore;
         if(!valid)break;
         for(unsigned j=0;j<i && valid;++j){id previous=targets[j];if(previous==[NSNull null])continue;auto other=(SweetMTLTexture *)previous;
@@ -372,7 +377,7 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
     }
     auto depth=(SweetMTLTexture *)d.depthAttachment.texture;
     if(valid && depth){auto a=d.depthAttachment;
-        valid=[depth isKindOfClass:[SweetMTLTexture class]] && depth.device==commands.device && depth.pixelFormat==MTLPixelFormatDepth32Float &&
+        valid=[depth isKindOfClass:[SweetMTLTexture class]] && depth.device==commands.device && sweet_is_depth_format(depth.pixelFormat) &&
             depth.usage==MTLTextureUsageRenderTarget && depth.width==target.width && depth.height==target.height && depth.sampleCount==_samples && !depth->_surface && depth.mipmapLevelCount==1 &&
             !a.resolveTexture && !a.level && !a.slice && !a.depthPlane && a.loadAction<=MTLLoadActionClear && a.storeAction<=MTLStoreActionStore &&
             std::isfinite(a.clearDepth) && a.clearDepth>=0 && a.clearDepth<=1;
@@ -384,13 +389,14 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
     }
     auto stencil=(SweetMTLTexture *)d.stencilAttachment.texture;
     if(valid && stencil){auto a=d.stencilAttachment;
-        valid=[stencil isKindOfClass:[SweetMTLTexture class]] && stencil.device==commands.device && stencil.pixelFormat==MTLPixelFormatStencil8 &&
+        valid=[stencil isKindOfClass:[SweetMTLTexture class]] && stencil.device==commands.device && sweet_is_stencil_format(stencil.pixelFormat) &&
             stencil.usage==MTLTextureUsageRenderTarget && stencil.width==target.width && stencil.height==target.height && stencil.sampleCount==_samples && !stencil->_surface && stencil.mipmapLevelCount==1 &&
             !a.resolveTexture && !a.level && !a.slice && !a.depthPlane && a.loadAction<=MTLLoadActionClear && a.storeAction<=MTLStoreActionStore;
         for(id item in targets)if(valid && item!=[NSNull null]){auto color=(SweetMTLTexture *)item;
             if([color sweetBacking].handle==[stencil sweetBacking].handle){uint64_t begin=color->_layout.offset,end=begin+color->_layout.bytes;
                 if(begin<stencil->_layout.offset+stencil->_layout.bytes && stencil->_layout.offset<end)valid=false;}}
-        if(valid && depth && [depth sweetBacking].handle==[stencil sweetBacking].handle &&
+        bool sameCombinedDS=(depth && depth==stencil && sweet_is_combined_ds_format(depth.pixelFormat));
+        if(valid && depth && !sameCombinedDS && [depth sweetBacking].handle==[stencil sweetBacking].handle &&
             depth->_layout.offset<stencil->_layout.offset+stencil->_layout.bytes && stencil->_layout.offset<depth->_layout.offset+depth->_layout.bytes)valid=false;
         if(valid){_stencilPass.target=[stencil bindingForIndex:0 stage:0];_stencilPass.load_action=(uint32_t)a.loadAction;
             _stencilPass.store_action=(uint32_t)a.storeAction;_stencilPass.clear_stencil=a.clearStencil&255u;_stencilTarget=[stencil retain];}
@@ -581,7 +587,7 @@ static NSError *execute_metal_render(NSDictionary *operation,id<MTLDevice> devic
     NSData *depthData=operation[@"depthPass"];SweetRenderDepthPass depthPass={};
     if(!retainedDepth || depthData.length!=sizeof(depthPass))return metal_queue_error(@"Render depth snapshot missing or ABI invalid");
     memcpy(&depthPass,depthData.bytes,sizeof(depthPass));
-    if(depth){if(![depth isKindOfClass:[SweetMTLTexture class]] || depth.device!=device || depth.pixelFormat!=MTLPixelFormatDepth32Float || depth.sampleCount!=samples)
+    if(depth){if(![depth isKindOfClass:[SweetMTLTexture class]] || depth.device!=device || !sweet_is_depth_format(depth.pixelFormat) || depth.sampleCount!=samples)
             return metal_queue_error(@"Render depth attachment owner or format invalid");
         auto actual=[depth bindingForIndex:0 stage:0];if(memcmp(&actual,&depthPass.target,sizeof(actual)))return metal_queue_error(@"Render depth snapshot differs from original retained backing");}
     else if(depthPass.target.handle)return metal_queue_error(@"Unexpected depth backing without retained attachment");
@@ -589,7 +595,7 @@ static NSError *execute_metal_render(NSDictionary *operation,id<MTLDevice> devic
     NSData *stencilData=operation[@"stencilPass"];SweetRenderStencilPass stencilPass={};
     if(!retainedStencil || stencilData.length!=sizeof(stencilPass))return metal_queue_error(@"Render stencil snapshot missing or ABI invalid");
     memcpy(&stencilPass,stencilData.bytes,sizeof(stencilPass));
-    if(stencil){if(![stencil isKindOfClass:[SweetMTLTexture class]] || stencil.device!=device || stencil.pixelFormat!=MTLPixelFormatStencil8 || stencil.sampleCount!=samples)
+    if(stencil){if(![stencil isKindOfClass:[SweetMTLTexture class]] || stencil.device!=device || !sweet_is_stencil_format(stencil.pixelFormat) || stencil.sampleCount!=samples)
             return metal_queue_error(@"Render stencil attachment owner or format invalid");
         auto actual=[stencil bindingForIndex:0 stage:0];if(memcmp(&actual,&stencilPass.target,sizeof(actual)))return metal_queue_error(@"Render stencil snapshot differs from original retained backing");}
     else if(stencilPass.target.handle)return metal_queue_error(@"Unexpected stencil backing without retained attachment");
@@ -639,12 +645,12 @@ static NSError *execute_metal_render(NSDictionary *operation,id<MTLDevice> devic
     const SweetRenderIndexedDraw *idxArg=(hasIndexed || hasBaseInstance)?&indexed:nullptr;
     int result=-1;
     if(pipeline->_galliumProgram){
-        SweetMetalFallbackReason dyn_r=(samples!=1)?SWEET_MG_FB_MSAA:(stencil?SWEET_MG_FB_STEN:(n>16u?SWEET_MG_FB_OTHER:
-            sweet_metal_rt_render_draw_ex_check_reason(&pass,depth?&depthPass:nullptr,&draw,idxArg,nullptr,0u,textures,t,samplers,s)));
+        SweetMetalFallbackReason dyn_r=(samples!=1)?SWEET_MG_FB_MSAA:(n>16u?SWEET_MG_FB_OTHER:
+            sweet_metal_rt_render_draw_ds_check_reason(&pass,depth?&depthPass:nullptr,stencil?&stencilPass:nullptr,&draw,idxArg,nullptr,0u,textures,t,samplers,s));
         if(dyn_r==SWEET_MG_FB_NONE){
             SweetShaderBufferBinding norm_bufs[16]={};
             sweet_metal_rt_normalize_gallium_buffers(buffers,n,norm_bufs);
-            result=sweetgl_metal_gallium_draw_render_ex(pipeline->_galliumProgram,&pass,depth?&depthPass:nullptr,&draw,idxArg,norm_bufs,n,nullptr,0u,textures,t,samplers,s,sequence);
+            result=sweetgl_metal_gallium_draw_render_ds(pipeline->_galliumProgram,&pass,depth?&depthPass:nullptr,stencil?&stencilPass:nullptr,&draw,idxArg,norm_bufs,n,nullptr,0u,textures,t,samplers,s,sequence);
             if(result==0){SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.render_gallium_hits);
                 sweet_metal_sys_record_hit(&g_sweet_metal_sys_counters,false);sweet_metal_sys_maybe_log();}
             else{SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.render_fallbacks);
@@ -668,7 +674,7 @@ static BOOL record_metal_mipmaps(SweetMTLCommandBuffer *commands,id<MTLTexture> 
     fprintf(stderr,"SWEET METAL MIPMAP request class=%s width=%lu height=%lu levels=%lu format=%lu storage=%lu valid=%u\n",input?object_getClassName(input):"nil",
         (unsigned long)(valid?texture.width:0),(unsigned long)(valid?texture.height:0),(unsigned long)(valid?texture.mipmapLevelCount:0),
         (unsigned long)(valid?texture.pixelFormat:0),(unsigned long)(valid?texture.storageMode:0),valid);
-    if(!valid || texture.storageMode==MTLStorageModeMemoryless || texture.framebufferOnly || texture.pixelFormat==MTLPixelFormatDepth32Float || texture.pixelFormat==MTLPixelFormatStencil8)return NO;SweetShaderTextureBinding binding=[texture bindingForIndex:0 stage:0];
+    if(!valid || texture.storageMode==MTLStorageModeMemoryless || texture.framebufferOnly || sweet_is_ds_format(texture.pixelFormat))return NO;SweetShaderTextureBinding binding=[texture bindingForIndex:0 stage:0];
     @autoreleasepool{return [commands appendOperation:@{@"mipmapTexture":texture,@"binding":[NSData dataWithBytes:&binding length:sizeof(binding)]}];}
 }
 static NSError *execute_metal_mipmaps(NSDictionary *operation,id<MTLDevice> device,uint32_t *sequence,uint32_t *operations)

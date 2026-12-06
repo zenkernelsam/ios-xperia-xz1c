@@ -175,6 +175,23 @@ static NSError *metal_queue_error(NSString *message,NSInteger code=MTLCommandBuf
             if(grc!=SWEET_MG_OK){failure=metal_queue_error(@"Texture blit copy requires eligible Gallium 2D RGBA8/BGRA8 path");break;}
             if(!sequence){failure=metal_queue_error(@"Gallium texture blit completed without a hardware fence");break;}
             [_condition lock];_sequence=sequence;++_GPUOperations;[_condition unlock];continue;}
+        if(operation[@"blitCopyBufferToTexture"] || operation[@"blitCopyTextureToBuffer"]){
+            bool bufToTex=[operation[@"blitCopyBufferToTexture"] boolValue];
+            auto buf=(SweetMTLBuffer *)operation[@"blitBuffer"];auto tex=(SweetMTLTexture *)operation[@"blitTexture"];
+            NSData *descData=operation[@"copyDesc"];
+            if(![buf isKindOfClass:[SweetMTLBuffer class]] || ![tex isKindOfClass:[SweetMTLTexture class]] ||
+                buf.device!=self.device || tex.device!=self.device || descData.length!=sizeof(SweetMetalBlitBufferTexture)){
+                failure=metal_queue_error(@"Blit buffer/texture copy snapshot or owner invalid");break;}
+            SweetMetalBlitBufferTexture cpy={};memcpy(&cpy,descData.bytes,sizeof(cpy));
+            uint32_t sequence=0;int grc=SWEET_MG_FALLBACK_GLES;
+            if(sweetgl_metal_select_backend_policy(nullptr)==SWEET_MG_BACKEND_GALLIUM && sweetgl_metal_gallium_ensure_ready()==SWEET_MG_OK){
+                auto rtops=sweet_metal_rt_default_ops();
+                grc=bufToTex?sweet_metal_rt_blit_copy_buffer_to_texture(&rtops,&cpy,&sequence):
+                             sweet_metal_rt_blit_copy_texture_to_buffer(&rtops,&cpy,&sequence);
+            }
+            if(grc!=SWEET_MG_OK){failure=metal_queue_error(@"Buffer<->Texture blit requires eligible Gallium 2D path");break;}
+            if(!sequence){failure=metal_queue_error(@"Gallium buffer<->texture blit completed without a hardware fence");break;}
+            [_condition lock];_sequence=sequence;++_GPUOperations;[_condition unlock];continue;}
 #endif
         SweetMTLBuffer *dst=operation[@"destination"],*src=operation[@"source"];
         NSUInteger bytes=[operation[@"bytes"] unsignedLongLongValue],destination=[operation[@"destinationOffset"] unsignedLongLongValue];
@@ -291,6 +308,66 @@ static NSError *metal_queue_error(NSString *message,NSInteger code=MTLCommandBuf
     @autoreleasepool {
         if(!valid || ![_commands appendOperation:@{@"blitCopyTexture":@YES,@"sourceTexture":src,@"destinationTexture":dst,@"copyDesc":[NSData dataWithBytes:&cpy length:sizeof(cpy)]}])
             [NSException raise:NSInvalidArgumentException format:@"Invalid Metal texture blit copy range/owner/state"];
+    }
+}
+- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer sourceOffset:(NSUInteger)sourceOffset sourceBytesPerRow:(NSUInteger)sourceBytesPerRow sourceBytesPerImage:(NSUInteger)sourceBytesPerImage sourceSize:(MTLSize)sourceSize toTexture:(id<MTLTexture>)destinationTexture destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel destinationOrigin:(MTLOrigin)destinationOrigin
+{
+    auto buf=(SweetMTLBuffer *)sourceBuffer;auto tex=(SweetMTLTexture *)destinationTexture;
+    bool valid=!_ended && [buf isKindOfClass:[SweetMTLBuffer class]] && [tex isKindOfClass:[SweetMTLTexture class]] &&
+        buf.device==self.device && tex.device==self.device &&
+        tex.storageMode!=MTLStorageModeMemoryless &&
+        sourceSize.width>0 && sourceSize.height>0 && sourceSize.depth>0 &&
+        destinationLevel<tex.mipmapLevelCount && destinationSlice==0 && destinationOrigin.z==0 && sourceSize.depth==1;
+    SweetMetalBlitBufferTexture cpy={};
+    if(valid){
+        uint32_t tw=(uint32_t)tex.width>>(destinationLevel<31?destinationLevel:31);if(!tw)tw=1;
+        uint32_t th=(uint32_t)tex.height>>(destinationLevel<31?destinationLevel:31);if(!th)th=1;
+        valid=destinationOrigin.x<=tw && sourceSize.width<=tw-destinationOrigin.x &&
+              destinationOrigin.y<=th && sourceSize.height<=th-destinationOrigin.y &&
+              sourceOffset<=buf.length;
+        cpy.buffer={buf->_backing.handle,0u,0u,(uint64_t)buf.length};
+        cpy.texture=[tex bindingForIndex:0 stage:0];
+        cpy.buffer_offset=(uint64_t)sourceOffset;
+        cpy.bytes_per_row=(uint32_t)sourceBytesPerRow;
+        cpy.bytes_per_image=(uint32_t)sourceBytesPerImage;
+        cpy.texture_slice=(uint32_t)destinationSlice;cpy.texture_level=(uint32_t)destinationLevel;
+        cpy.texture_x=(uint32_t)destinationOrigin.x;cpy.texture_y=(uint32_t)destinationOrigin.y;cpy.texture_z=(uint32_t)destinationOrigin.z;
+        cpy.width=(uint32_t)sourceSize.width;cpy.height=(uint32_t)sourceSize.height;cpy.depth=(uint32_t)sourceSize.depth;
+        if(valid)valid=sweet_metal_rt_blit_buffer_texture_eligible(&cpy);
+    }
+    @autoreleasepool {
+        if(!valid || ![_commands appendOperation:@{@"blitCopyBufferToTexture":@YES,@"blitBuffer":buf,@"blitTexture":tex,@"copyDesc":[NSData dataWithBytes:&cpy length:sizeof(cpy)]}])
+            [NSException raise:NSInvalidArgumentException format:@"Invalid Metal buffer-to-texture blit range/owner/state"];
+    }
+}
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize toBuffer:(id<MTLBuffer>)destinationBuffer destinationOffset:(NSUInteger)destinationOffset destinationBytesPerRow:(NSUInteger)destinationBytesPerRow destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+{
+    auto tex=(SweetMTLTexture *)sourceTexture;auto buf=(SweetMTLBuffer *)destinationBuffer;
+    bool valid=!_ended && [tex isKindOfClass:[SweetMTLTexture class]] && [buf isKindOfClass:[SweetMTLBuffer class]] &&
+        tex.device==self.device && buf.device==self.device &&
+        tex.storageMode!=MTLStorageModeMemoryless &&
+        sourceSize.width>0 && sourceSize.height>0 && sourceSize.depth>0 &&
+        sourceLevel<tex.mipmapLevelCount && sourceSlice==0 && sourceOrigin.z==0 && sourceSize.depth==1;
+    SweetMetalBlitBufferTexture cpy={};
+    if(valid){
+        uint32_t tw=(uint32_t)tex.width>>(sourceLevel<31?sourceLevel:31);if(!tw)tw=1;
+        uint32_t th=(uint32_t)tex.height>>(sourceLevel<31?sourceLevel:31);if(!th)th=1;
+        valid=sourceOrigin.x<=tw && sourceSize.width<=tw-sourceOrigin.x &&
+              sourceOrigin.y<=th && sourceSize.height<=th-sourceOrigin.y &&
+              destinationOffset<=buf.length;
+        cpy.buffer={buf->_backing.handle,0u,0u,(uint64_t)buf.length};
+        cpy.texture=[tex bindingForIndex:0 stage:0];
+        cpy.buffer_offset=(uint64_t)destinationOffset;
+        cpy.bytes_per_row=(uint32_t)destinationBytesPerRow;
+        cpy.bytes_per_image=(uint32_t)destinationBytesPerImage;
+        cpy.texture_slice=(uint32_t)sourceSlice;cpy.texture_level=(uint32_t)sourceLevel;
+        cpy.texture_x=(uint32_t)sourceOrigin.x;cpy.texture_y=(uint32_t)sourceOrigin.y;cpy.texture_z=(uint32_t)sourceOrigin.z;
+        cpy.width=(uint32_t)sourceSize.width;cpy.height=(uint32_t)sourceSize.height;cpy.depth=(uint32_t)sourceSize.depth;
+        if(valid)valid=sweet_metal_rt_blit_buffer_texture_eligible(&cpy);
+    }
+    @autoreleasepool {
+        if(!valid || ![_commands appendOperation:@{@"blitCopyTextureToBuffer":@YES,@"blitBuffer":buf,@"blitTexture":tex,@"copyDesc":[NSData dataWithBytes:&cpy length:sizeof(cpy)]}])
+            [NSException raise:NSInvalidArgumentException format:@"Invalid Metal texture-to-buffer blit range/owner/state"];
     }
 }
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture

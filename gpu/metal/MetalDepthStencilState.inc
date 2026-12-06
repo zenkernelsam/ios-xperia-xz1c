@@ -38,5 +38,10 @@ static bool depth_stencil_face(MTLStencilDescriptor *descriptor,SweetStencilFace
 SWEET_COMPARE_ABI(Never,0);SWEET_COMPARE_ABI(Less,1);SWEET_COMPARE_ABI(Equal,2);SWEET_COMPARE_ABI(LessEqual,3);
 SWEET_COMPARE_ABI(Greater,4);SWEET_COMPARE_ABI(NotEqual,5);SWEET_COMPARE_ABI(GreaterEqual,6);SWEET_COMPARE_ABI(Always,7);
 #undef SWEET_COMPARE_ABI
+#define SWEET_STENCIL_OP_ABI(name,value) static_assert(uint32_t(MTLStencilOperation##name)==value,"Metal stencil op ABI differs")
+SWEET_STENCIL_OP_ABI(Keep,0);SWEET_STENCIL_OP_ABI(Zero,1);SWEET_STENCIL_OP_ABI(Replace,2);SWEET_STENCIL_OP_ABI(IncrementClamp,3);
+SWEET_STENCIL_OP_ABI(DecrementClamp,4);SWEET_STENCIL_OP_ABI(Invert,5);SWEET_STENCIL_OP_ABI(IncrementWrap,6);SWEET_STENCIL_OP_ABI(DecrementWrap,7);
+#undef SWEET_STENCIL_OP_ABI
 static_assert(uint32_t(MTLPixelFormatDepth32Float)==252,"Metal depth32 format ABI differs");
 static_assert(uint32_t(MTLPixelFormatStencil8)==253,"Metal stencil8 format ABI differs");
+static_assert(uint32_t(MTLPixelFormatDepth32Float_Stencil8)==260,"Metal depth32_stencil8 format ABI differs");
