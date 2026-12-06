@@ -1316,5 +1316,32 @@ class ActualFaultReplay(unittest.TestCase):
         self.assertEqual(loaded_pkg['gallium_metal_resources']['gles_library_sha256'], loaded_pkg['library_sha256'])
         self.assertEqual(validate_wled_gpu_ram(loaded_pkg, loaded_binding), 'gles')
 
+    def test_gallium_m15_r1_coexistent_metal_resources_and_cfg_ram_admitted_and_validated(self):
+        ram_dir = Path(__file__).resolve().parents[2] / 'build/gallium-m15-r1-20261206/ram-r2'
+        if not (ram_dir / 'manifest.json').is_file():
+            self.skipTest('gallium-m15-r1 RAM unavailable')
+        raw_manifest = (ram_dir / 'manifest.json').read_bytes()
+        package = json.loads(raw_manifest)
+        binding = dict(
+            library_sha256=package['library_sha256'],
+            blob_sha256=package['blob_sha256'],
+            manifest_sha256=hashlib.sha256(raw_manifest).hexdigest(),
+        )
+        loaded_blob, loaded_binding, loaded_pkg = load_ram(str(ram_dir))
+        self.assertEqual(loaded_binding['library_sha256'], binding['library_sha256'])
+        self.assertEqual(loaded_binding['manifest_sha256'], binding['manifest_sha256'])
+        self.assertGreater(len(loaded_blob), 0)
+        self.assertEqual(loaded_binding['blob_sha256'], binding['blob_sha256'])
+        self.assertIn('MetalResources.dylib', loaded_pkg['files'])
+        self.assertIn('wallpaper_shim.dylib', loaded_pkg['files'])
+        self.assertIn('georead.dylib', loaded_pkg['files'])
+        self.assertIn('gallium.cfg', loaded_pkg['files'])
+        self.assertIn('gallium_metal_resources', loaded_pkg)
+        self.assertIn('gallium_cfg', loaded_pkg)
+        self.assertEqual(loaded_pkg['gallium_cfg']['allowed_processes'], ['AegirPoster', 'PosterBoard'])
+        self.assertEqual(loaded_pkg['gallium_cfg']['cmdline_bytes_added'], 0)
+        self.assertEqual(loaded_pkg['gallium_metal_resources']['gles_library_sha256'], loaded_pkg['library_sha256'])
+        self.assertEqual(validate_wled_gpu_ram(loaded_pkg, loaded_binding), 'gles')
+
 
 if __name__ == '__main__': unittest.main(verbosity=2)

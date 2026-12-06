@@ -445,6 +445,11 @@ def load(folder,expected=None):
         assert set(wshim['source_files'])=={'gpu/compat/WallpaperScreenClassShim.m','tools/build/test_wallpaper_screenclass_shim.m','tools/build/build_wallpaper_shim.py'}
         assert re.fullmatch('[0-9a-f]{64}',wshim['library_sha256']) and all(re.fullmatch('[0-9a-f]{64}',x) for x in wshim['source_files'].values())
         assert m['files']['wallpaper_shim.dylib']['sha256']==wshim['library_sha256']
+    if 'gallium_cfg' in m:
+        gcfg=m['gallium_cfg'];names.add('gallium.cfg')
+        assert gcfg['version']==1 and gcfg['cmdline_bytes_added']==0
+        assert 1<=gcfg['bytes']<=4096 and re.fullmatch('[0-9a-f]{64}',gcfg['sha256'])
+        assert m['files']['gallium.cfg']['sha256']==gcfg['sha256']
     assert set(m['files'])==names
     for name,info in m['files'].items():
         offset=info['raw_offset'];size=info['bytes']
