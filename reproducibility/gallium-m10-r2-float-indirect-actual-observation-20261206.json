@@ -1,0 +1,161 @@
+{
+  "report_id": "gallium-m10-r2-float-indirect-actual-observation-20261206",
+  "date": "2026-12-06",
+  "milestone": "Adreno FD540 real-silicon M10-r2 Native HDR/Float RT (R16F/RG16F/RGBA16F/R32F/RGBA32F) + Indirect Draw & Indirect Compute Dispatch + a5xx/ir3 baseInstance=0 hardware contract, full-stack ZERO FALLBACK dual-round PASS/GOALS_STABLE",
+  "device": {
+    "model": "Sony Xperia XZ1 Compact (lilac / SO-02K)",
+    "soc": "MSM8998 / Adreno 540 / PMI8998",
+    "serial": "BH905ND69G",
+    "vid": "0x1209",
+    "pid": "0x0001",
+    "max_cycles": 1,
+    "expected_pon": "0x06"
+  },
+  "baseline_parent_commit": "07b61fc7cf785a9cbf339818c2a221818df868a2",
+  "integration_commits": [
+    "865b29b61906dca1fbd340bcf08318642b1e536f",
+    "aba9289e5c6278042243716f1995d51c2d09c419",
+    "30a48f4e4d5f34c59b4cd4fe51eeb4f0c53bc5c5",
+    "f23d4b3885d8e73c286d4607d4cf2b219ae7c572",
+    "9ce89716e37b57fa597123c35df0278824badcad"
+  ],
+  "prep_inputs": {
+    "float_indirect_patch_path": "build/gallium-m10-r2-prep-20261206/m10-r2-float-indirect.patch",
+    "float_indirect_patch_bytes": 51919,
+    "float_indirect_patch_sha256": "09f712bc359fd44e69aa287182d5183f4c7fb012916eb42f488082c5d92f28ec",
+    "gallium_core_arm64_path": "build/gallium-m10-r2-prep-20261206/out-arm64/libmetal_gallium_m4_core.a",
+    "gallium_core_arm64_bytes": 1494856,
+    "gallium_core_arm64_sha256": "c70b1a4da4e7b1fde7bafc719e20a9c27abda6b42c0b3336cbdde422dcff9318"
+  },
+  "kernel_and_coexistent_ram": {
+    "version": 739,
+    "kernel_rebuilt": false,
+    "mac_resigned": true,
+    "kernel_path": "build/wave2-stage2-v739-r2-20261205/kernel.wave2-stage2.macho",
+    "kernel_bytes": 20727480,
+    "kernel_sha256": "91d10a6e11eee6c2cc49525bdb77142fa62c58afaddc426f5ec16ab8e409a30b",
+    "sweet_gpu_cpp_sha256": "aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157",
+    "eagl_c_untouched": true,
+    "sweetgl_c_untouched": true,
+    "ram_package_dir": "build/gallium-m10-r2-r2-20261206/ram",
+    "glram_zblob_bytes": 4699241,
+    "glram_zblob_mib": 4.482,
+    "glram_zblob_limit_bytes": 8388608,
+    "glram_zblob_sha256": "595c0caf57b7d7aa9cf393f2893efa3ab4747e83f7b3a3e0c1d6a1973bc2c6b7",
+    "glram_raw_bytes": 33554432,
+    "glram_raw_sha256": "ee9b04f23a1c0b6d3b49dece5dbc25d7e27458f039bffaa24fb8294dd3077e90",
+    "ram_manifest_bytes": 80999,
+    "ram_manifest_sha256": "2f0dcc3c675873667e1bcfd72c86f04fdf39439adef88f8901dfbf36a57f4bd9",
+    "sweetgl_dylib_bytes": 15894464,
+    "sweetgl_dylib_sha256": "548365614e43d50a6896e7d2ec1985f12d7137c04569ca9c849bc2175856c976",
+    "sweetgl_dylib_fnv64": "488eb8e505ba70d9",
+    "metal_resources_dylib_bytes": 851520,
+    "metal_resources_dylib_sha256": "df12eea8e5fe9c679fef75a05ae941ba05cc5e94defb149b0444fbf73dc8b8ba",
+    "wallpaper_shim_dylib_bytes": 87216,
+    "wallpaper_shim_dylib_sha256": "f2052303ee01458647c5ad6b3238930d70d992a676930ffeec4c15ca8d2fb7d7",
+    "wallpaper_shim_alias_w_preserved": true,
+    "georead_dylib_bytes": 106544,
+    "georead_dylib_sha256": "ee7a3207f26af5e9106cbd98c74392153b11a2d345386964db131110a2a6153c",
+    "libglapi_dylib_bytes": 344544,
+    "libglapi_dylib_sha256": "a8f1e5a6693c82fbf34c438868723bcd61cc30f1829e57f17519277dba252bb3",
+    "new_exported_symbols": [
+      "_sweetgl_metal_gallium_dispatch_compute_indirect",
+      "_sweetgl_metal_gallium_draw_render_indirect"
+    ]
+  },
+  "low_getvar_abl_session_discipline": {
+    "double_sandwich_observe_fastboot_calls": 0,
+    "consecutive_rounds_in_single_abl_session": "16 and 17 (0 test4 hangs across 17 consecutive boots)",
+    "r1_total_getvar_events": 9,
+    "r1_return_5s_getvar_polls": 7,
+    "r2_total_getvar_events": 9,
+    "r2_return_5s_getvar_polls": 7,
+    "xperable_test4_failures": 0
+  },
+  "round_1_ramcpu_zero_leak": {
+    "bundle_dir": "build/gallium-m10-r2-r2-20261206/ramcpu-r1",
+    "run_dir": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\gallium-m10-r2-r2-live-r1-20261206",
+    "token": "0859194b362d2a85",
+    "image_sha256": "a16b6156ee3e6aa9724b7eb1340a259b9bbe7095f98e5b0730feb9f06f3009dc",
+    "cmdline_bytes": 602,
+    "controller_result": "PASS",
+    "controller_reason": "GOALS_STABLE",
+    "raw_bytes": 344333,
+    "raw_sha256": "51d5ffa57c8479200b9e1a6618804cf50d22796a5a4940a609503cfb3cbb8133",
+    "dropped": 0,
+    "dropped_line": "L267: VERMEER DEBUG: K70DBG004 events=162 tx=2046 rx=29 log=12734 dropped=0",
+    "gallium_m5_m6_m7_m8_m9_m10_lines": 0,
+    "glram_lines": [
+      "SWEET GLRAM: inflate begin packed=4699241 raw=33554432 virtual=1",
+      "SWEET GLRAM: inflate result=0 packed=4699241 raw=33554432",
+      "SWEET GLRAM: mount begin dev=/dev/md1 bytes=33554432 ro=1",
+      "SWEET GLRAM: mount result=0",
+      "SWEET GLRAM: library read=0 bytes=15894464 fnv=488eb8e505ba70d9 ro=1"
+    ],
+    "return_complete": true,
+    "return_reason": "COMPLETE_CURRENT_BOOT_RETURN",
+    "return_marker_positions": [
+      5,
+      40,
+      94,
+      96
+    ],
+    "return_5s_getvar_polls": 7
+  },
+  "round_2_gpu_gallium_r1": {
+    "bundle_dir": "build/gallium-m10-r2-r2-20261206/gpu-gallium-r1-pkg",
+    "run_dir": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\gallium-m10-r2-r2-live-r2-20261206",
+    "token": "cd0baf014bdbdb0b",
+    "image_sha256": "042b6599fa23c0b38f38e2be7e1b1b837f6fbc76097e13f2a336a467adabe9a2",
+    "cmdline_bytes": 605,
+    "cmdline_limit_bytes": 607,
+    "observe_seconds": 270,
+    "metal_backend_mode": "gallium",
+    "controller_result": "PASS",
+    "controller_reason": "GOALS_STABLE",
+    "matched_goals": "16/16",
+    "raw_bytes": 8218439,
+    "raw_sha256": "bf5fb96fb77330cb69e9a168a773f025142a630e4739083082a0b02c39f0a2bd",
+    "dropped": 0,
+    "dropped_line": "L272: VERMEER DEBUG: K70DBG004 events=157 tx=2046 rx=29 log=13077 dropped=0",
+    "all_fallbacks_zero": true,
+    "metal_m6_rt_line": "L3117: |backboardd| SWEET METAL M6 RT mode=gallium cg=6 ce=0 cfb=0 rg=19 re=0 rfb=0 rdfb=0 c_ok=6/6 r_px=37/37 blit=8/8 fsn=1 fb=air:0,blend:0,depth:0,msaa:0,cull:0",
+    "metal_m7_sys_lines": [
+      "L3118: |backboardd| SWEET METAL M7 SYS mode=gallium p=backboardd sc_g=0 sc_fb=0 sr_g=0 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0"
+    ],
+    "gallium_compute_line": "L2996: |backboardd| SWEET GALLIUM M5 COMPUTE pol=1(gallium) ready=0 drv=FD540 comp=0 alloc=0 disp=0 match=64/64 guard=16/16 out=107,108,109,170 seq=380 cus=22275 dus=83466 probe=1 fb=1",
+    "gallium_gfx_line": "L3011: |backboardd| SWEET GALLIUM M5-R3 GFX gfx_rc=0 vs_us=99768 fs_us=56953 px_match=5/5 center_rgba=129,126,127,255 drv=FD540",
+    "gles_and_ca_matrix": {
+      "gles_suite_line": "L2978: |backboardd| SWEET GLES SUITE END result=0 tests=9 state=2 original_tests=1",
+      "ca_matrix_line": "L2977: |backboardd| SWEET CA MATRIX END result=0 phases=6 checked_bytes=1536 guard_bytes=192 context_disposed=1 production_GLI=1 matrix_slots=2",
+      "geogrid_default_line": "L944: |SpringBoard| SWEET GEOGRID MODE value=1",
+      "glayout_rev4_line": "L6648: |SpringBoard| SWEET GLAYOUT END rev=4 visited=936 recorded=156 grids=3 refused=0 truncated=0 write_failures=0 tree_nodes=936 owners=14"
+    },
+    "v739_hardware_zero_regression": {
+      "rgb": "L120: SWEET RGB S2 BOOT ok=1 chg=1 rest=1 orig=20/00 test=a0/10 fault=0 psn=0",
+      "haptics": "L121: SWEET HAP S2 BOOT ok=1 lra=1 cfg1=00 il=00 vm=14 ms=30 off=1 fault=0 psn=0",
+      "hall": "L122: SWEET HALL W2 gpio=124 pa=03d7c000 ok=1 cfg=00000001 io=00000001 fn=0 pull=1 drv=0 oe=0 in=1 lid=0",
+      "shutter": "L233: SWEET KEYS: cam initial snap=0x1 focus=0x1 mode=0/0 enable=0x80/0x80 ok=1/1",
+      "wled_set_properties": "L2645: SWEET BACKLIGHT: setProperties brightness=1024 mapped_duty=1024 level=1024 has_level=1 fade=0 rc=0x0 duty0=1024 duty1=1024 fault=0 poison=0",
+      "wled_150s_sample": "L50774: SWEET WLED SAMPLE token=cd0baf014bdbdb0b id=1 state=6 fault=0 enabled=1 sinks=3 modulators=3 duty0=1024 duty1=1024 read_only=1 wire_crc=e7f78db4",
+      "battery": "L114: SWEET BATTERY: SPMI arb=0x30000000 APIDs=512, observer reads only",
+      "touch": "L4649: SWEET RMI4: F12 raw 00 00 00 00 00 00 00 00 n=0"
+    },
+    "scanout_150s": {
+      "verified": true,
+      "line": "L50770: SWEET SCREEN END token=cd0baf014bdbdb0b id=1 encoded=2711137 blocks=21181 raw_fnv=30bd3ca6de416992 enc_crc=1f45b5b2 complete=1 wire_crc=fc1179a4",
+      "raw_sha256": "85984486c7dc34f286ae364cb5a74929eb1efecc0b8a3caf99b7b977269e1a50",
+      "png_bytes": 102478,
+      "png_sha256": "cb97094f51139585049c3ee8556c11371e3229048c15ff4e81ca11f487bb26d8"
+    },
+    "return_complete": true,
+    "return_reason": "COMPLETE_CURRENT_BOOT_RETURN",
+    "return_marker_positions": [
+      6,
+      141,
+      198,
+      200
+    ],
+    "return_5s_getvar_polls": 7
+  }
+}

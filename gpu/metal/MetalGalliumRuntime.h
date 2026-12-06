@@ -255,6 +255,33 @@ typedef struct SweetMetalRuntimeOps {
                                         const SweetShaderSamplerBinding *samplers,
                                         uint32_t sampler_count,
                                         uint32_t *sequence);
+    int (*gallium_draw_render_depth_bias)(SweetMetalGalliumRenderPipeline *pipeline,
+                                          const SweetRenderPass *pass,
+                                          const SweetRenderDepthPass *depth,
+                                          const SweetRenderStencilPass *stencil,
+                                          const SweetMetalMsaaResolve *msaa,
+                                          const SweetMetalDepthBiasClip *depth_bias_clip,
+                                          const SweetRenderDraw *draw,
+                                          const SweetRenderIndexedDraw *indexed,
+                                          const SweetShaderBufferBinding *buffers,
+                                          uint32_t buffer_count,
+                                          const SweetMetalInlineBytes *inline_bytes,
+                                          uint32_t inline_bytes_count,
+                                          const SweetShaderTextureBinding *textures,
+                                          uint32_t texture_count,
+                                          const SweetShaderSamplerBinding *samplers,
+                                          uint32_t sampler_count,
+                                          uint32_t *sequence);
+    int (*gallium_memory_barrier)(uint32_t scope_mask,
+                                  uint32_t *sequence);
+    int (*gallium_texture_barrier)(uint32_t flags,
+                                   uint32_t *sequence);
+    int (*gallium_fence_signal)(uint32_t fence_id,
+                                uint32_t scope_mask,
+                                uint32_t *sequence);
+    int (*gallium_fence_wait)(uint32_t fence_id,
+                              uint32_t scope_mask,
+                              uint32_t *sequence);
 } SweetMetalRuntimeOps;
 
 static inline SweetMetalRuntimeOps sweet_metal_rt_default_ops(void)
@@ -272,12 +299,17 @@ static inline SweetMetalRuntimeOps sweet_metal_rt_default_ops(void)
     ops.gallium_draw_render_ds = sweetgl_metal_gallium_draw_render_ds;
     ops.gallium_draw_render_msaa = sweetgl_metal_gallium_draw_render_msaa;
     ops.gallium_draw_render_indirect = sweetgl_metal_gallium_draw_render_indirect;
+    ops.gallium_draw_render_depth_bias = sweetgl_metal_gallium_draw_render_depth_bias;
     ops.gallium_resolve_msaa = sweetgl_metal_gallium_resolve_msaa;
     ops.gallium_blit_copy_texture = sweetgl_metal_gallium_blit_copy_texture;
     ops.gallium_blit_fill_buffer = sweetgl_metal_gallium_blit_fill_buffer;
     ops.gallium_blit_copy_buffer_to_texture = sweetgl_metal_gallium_blit_copy_buffer_to_texture;
     ops.gallium_blit_copy_texture_to_buffer = sweetgl_metal_gallium_blit_copy_texture_to_buffer;
     ops.gallium_blit_generate_mipmaps = sweetgl_metal_gallium_blit_generate_mipmaps;
+    ops.gallium_memory_barrier = sweetgl_metal_gallium_memory_barrier;
+    ops.gallium_texture_barrier = sweetgl_metal_gallium_texture_barrier;
+    ops.gallium_fence_signal = sweetgl_metal_gallium_fence_signal;
+    ops.gallium_fence_wait = sweetgl_metal_gallium_fence_wait;
     return ops;
 }
 
@@ -1201,10 +1233,15 @@ static inline bool sweet_metal_rt_blit_2d_format_supported(uint32_t mtl_format)
 
 static inline bool sweet_metal_rt_blit_copy_texture_eligible(const SweetMetalBlitCopyTexture *copy)
 {
-    if (!copy || copy->width == 0u || copy->height == 0u || copy->depth != 1u)
+    if (!copy || copy->width == 0u || copy->height == 0u || copy->depth == 0u)
         return false;
-    if (copy->source_z != 0u || copy->destination_z != 0u)
-        return false;
+    const bool is_3d =
+        (sweet_mg_tex_subresource_type(copy->source.reserved) == SWEET_MG_TEX_TYPE_3D ||
+         sweet_mg_tex_subresource_type(copy->destination.reserved) == SWEET_MG_TEX_TYPE_3D);
+    if (!is_3d) {
+        if (copy->depth != 1u || copy->source_z != 0u || copy->destination_z != 0u)
+            return false;
+    }
     if (copy->source.format != copy->destination.format ||
         !sweet_metal_rt_blit_2d_format_supported(copy->source.format))
         return false;
@@ -1259,8 +1296,10 @@ static inline uint32_t sweet_metal_rt_blit_buf_tex_bpp(uint32_t mtl_format)
 static inline bool sweet_metal_rt_blit_buffer_texture_eligible(const SweetMetalBlitBufferTexture *copy)
 {
     if (!copy || copy->buffer.handle == 0u || copy->texture.handle == 0u ||
-        copy->width == 0u || copy->height == 0u || copy->depth != 1u ||
-        copy->texture_z != 0u)
+        copy->width == 0u || copy->height == 0u || copy->depth == 0u)
+        return false;
+    const bool is_3d = (sweet_mg_tex_subresource_type(copy->texture.reserved) == SWEET_MG_TEX_TYPE_3D);
+    if (!is_3d && (copy->depth != 1u || copy->texture_z != 0u))
         return false;
     uint32_t bpp = sweet_metal_rt_blit_buf_tex_bpp(copy->texture.format);
     if (bpp == 0u) return false;
@@ -1269,8 +1308,16 @@ static inline bool sweet_metal_rt_blit_buffer_texture_eligible(const SweetMetalB
     if (copy->height > 1u &&
         (uint64_t)copy->bytes_per_row > (UINT64_MAX - row_bytes) / (uint64_t)(copy->height - 1u))
         return false;
-    uint64_t span = (uint64_t)(copy->height - 1u) * (uint64_t)copy->bytes_per_row + row_bytes;
-    if (copy->bytes_per_image != 0u && (uint64_t)copy->bytes_per_image < span) return false;
+    uint64_t slice_span = (uint64_t)(copy->height - 1u) * (uint64_t)copy->bytes_per_row + row_bytes;
+    if (copy->bytes_per_image != 0u && (uint64_t)copy->bytes_per_image < slice_span) return false;
+    uint64_t eff_bpi = copy->bytes_per_image
+                           ? (uint64_t)copy->bytes_per_image
+                           : ((uint64_t)copy->height * (uint64_t)copy->bytes_per_row);
+    if (copy->depth > 1u &&
+        (eff_bpi < slice_span ||
+         eff_bpi > (UINT64_MAX - slice_span) / (uint64_t)(copy->depth - 1u)))
+        return false;
+    uint64_t span = (copy->depth > 1u) ? ((uint64_t)(copy->depth - 1u) * eff_bpi + slice_span) : slice_span;
     if (copy->buffer_offset > copy->buffer.bytes || span > copy->buffer.bytes - copy->buffer_offset)
         return false;
     if (copy->buffer_offset > UINT32_MAX || span > UINT32_MAX ||
@@ -1441,6 +1488,77 @@ static inline int sweet_metal_rt_render_draw_indirect(
         return rc;
     }
     return SWEET_MG_FALLBACK_GLES;
+}
+
+/* M11-r1: Native Shadow Depth Bias & Depth Clip Mode render draw. */
+static inline int sweet_metal_rt_render_draw_depth_bias(
+    const SweetMetalRuntimeOps *ops, SweetMetalRuntimeCounters *counters,
+    SweetMetalGalliumRenderPipeline *gallium_pipe,
+    const SweetRenderPass *pass, const SweetRenderDepthPass *depth,
+    const SweetRenderStencilPass *stencil, const SweetMetalMsaaResolve *msaa,
+    const SweetMetalDepthBiasClip *depth_bias_clip,
+    const SweetRenderDraw *draw, const SweetRenderIndexedDraw *indexed,
+    const SweetShaderBufferBinding *buffers, uint32_t buffer_count,
+    const SweetMetalInlineBytes *inline_bytes, uint32_t inline_bytes_count,
+    const SweetShaderTextureBinding *textures, uint32_t texture_count,
+    const SweetShaderSamplerBinding *samplers, uint32_t sampler_count,
+    uint32_t *sequence)
+{
+    if (!draw) return SWEET_MG_ERR_INVALID_ARG;
+    if (gallium_pipe && ops && ops->gallium_draw_render_depth_bias && buffer_count <= 16u) {
+        SweetShaderBufferBinding norm[16];
+        if (buffer_count > 0u && buffers) {
+            sweet_metal_rt_normalize_gallium_buffers(buffers, buffer_count, norm);
+        }
+        int rc = ops->gallium_draw_render_depth_bias(
+            gallium_pipe, pass, depth, stencil, msaa, depth_bias_clip, draw, indexed,
+            (buffer_count > 0u && buffers) ? norm : NULL, buffer_count,
+            inline_bytes, inline_bytes_count,
+            textures, texture_count, samplers, sampler_count, sequence);
+        if (rc == SWEET_MG_OK) {
+            if (counters) SWEET_RT_ATOMIC_INC(counters->render_gallium_hits);
+            return 0;
+        }
+        if (rc == SWEET_MG_ERR_INVALID_ARG) return rc;
+        if (counters) SWEET_RT_ATOMIC_INC(counters->render_fallbacks);
+        return rc;
+    }
+    return SWEET_MG_FALLBACK_GLES;
+}
+
+/* M11-r1: Native GPU memory barriers & MTLFence pass synchronization (zero CPU stall). */
+static inline int sweet_metal_rt_memory_barrier(const SweetMetalRuntimeOps *ops,
+                                                uint32_t scope_mask,
+                                                uint32_t *sequence)
+{
+    if (!ops || !ops->gallium_memory_barrier) return SWEET_MG_FALLBACK_GLES;
+    return ops->gallium_memory_barrier(scope_mask, sequence);
+}
+
+static inline int sweet_metal_rt_texture_barrier(const SweetMetalRuntimeOps *ops,
+                                                 uint32_t flags,
+                                                 uint32_t *sequence)
+{
+    if (!ops || !ops->gallium_texture_barrier) return SWEET_MG_FALLBACK_GLES;
+    return ops->gallium_texture_barrier(flags, sequence);
+}
+
+static inline int sweet_metal_rt_fence_signal(const SweetMetalRuntimeOps *ops,
+                                              uint32_t fence_id,
+                                              uint32_t scope_mask,
+                                              uint32_t *sequence)
+{
+    if (!ops || !ops->gallium_fence_signal) return SWEET_MG_FALLBACK_GLES;
+    return ops->gallium_fence_signal(fence_id, scope_mask, sequence);
+}
+
+static inline int sweet_metal_rt_fence_wait(const SweetMetalRuntimeOps *ops,
+                                            uint32_t fence_id,
+                                            uint32_t scope_mask,
+                                            uint32_t *sequence)
+{
+    if (!ops || !ops->gallium_fence_wait) return SWEET_MG_FALLBACK_GLES;
+    return ops->gallium_fence_wait(fence_id, scope_mask, sequence);
 }
 
 static inline size_t sweet_metal_rt_format_stats_line(const char *mode,
