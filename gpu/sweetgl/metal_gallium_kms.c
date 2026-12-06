@@ -1783,8 +1783,8 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                 cfg16f.color_mask = 1u; cfg16f.format = 115u; cfg16f.write_mask = 0xFu;
                 SweetMetalGalliumRenderPipeline *rp16f = NULL;
                 if (sweet_metal_rt_render_prepare(&ops, &ctr, NULL, 1u, 0u, 0u,
-                        k_m7_r2_inst_air_bc, sizeof(k_m7_r2_inst_air_bc), "m7_r2_inst_vs", NULL, 0u,
-                        k_m7_r2_inst_air_bc, sizeof(k_m7_r2_inst_air_bc), "m7_r2_inst_fs", NULL, 0u,
+                        k_m7_r2_shaders_air_bc, sizeof(k_m7_r2_shaders_air_bc), "m7_r2_inst_vs", NULL, 0u,
+                        k_m7_r2_shaders_air_bc, sizeof(k_m7_r2_shaders_air_bc), "m7_r2_inst_fs", NULL, 0u,
                         &cfg16f, &rp16f, err, sizeof(err)) == SWEET_METAL_ROUTE_GALLIUM && rp16f) {
                     SweetRenderPass p16f;
                     memset(&p16f, 0, sizeof(p16f));
@@ -1836,8 +1836,8 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                 cfg32f.color_mask = 1u; cfg32f.format = 55u; cfg32f.write_mask = 0xFu;
                 SweetMetalGalliumRenderPipeline *rp32f = NULL;
                 if (sweet_metal_rt_render_prepare(&ops, &ctr, NULL, 1u, 0u, 0u,
-                        k_m7_r2_inst_air_bc, sizeof(k_m7_r2_inst_air_bc), "m7_r2_inst_vs", NULL, 0u,
-                        k_m7_r2_inst_air_bc, sizeof(k_m7_r2_inst_air_bc), "m7_r2_inst_fs", NULL, 0u,
+                        k_m7_r2_shaders_air_bc, sizeof(k_m7_r2_shaders_air_bc), "m7_r2_inst_vs", NULL, 0u,
+                        k_m7_r2_shaders_air_bc, sizeof(k_m7_r2_shaders_air_bc), "m7_r2_inst_fs", NULL, 0u,
                         &cfg32f, &rp32f, err, sizeof(err)) == SWEET_METAL_ROUTE_GALLIUM && rp32f) {
                     SweetRenderPass p32f;
                     memset(&p32f, 0, sizeof(p32f));
@@ -1884,8 +1884,8 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                     cfgh.color_mask = 1u; cfgh.format = k_hdr_clears[k].fmt; cfgh.write_mask = 0xFu;
                     SweetMetalGalliumRenderPipeline *rph = NULL;
                     if (sweet_metal_rt_render_prepare(&ops, &ctr, NULL, 1u, 0u, 0u,
-                            k_m7_r2_inst_air_bc, sizeof(k_m7_r2_inst_air_bc), "m7_r2_inst_vs", NULL, 0u,
-                            k_m7_r2_inst_air_bc, sizeof(k_m7_r2_inst_air_bc), "m7_r2_inst_fs", NULL, 0u,
+                            k_m7_r2_shaders_air_bc, sizeof(k_m7_r2_shaders_air_bc), "m7_r2_inst_vs", NULL, 0u,
+                            k_m7_r2_shaders_air_bc, sizeof(k_m7_r2_shaders_air_bc), "m7_r2_inst_fs", NULL, 0u,
                             &cfgh, &rph, err, sizeof(err)) == SWEET_METAL_ROUTE_GALLIUM && rph) {
                         SweetRenderPass ph;
                         memset(&ph, 0, sizeof(ph));
@@ -1955,8 +1955,8 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
             pipe_buffer_write(io_ctx, ind_args, 0u, (unsigned)sizeof(ind_words), ind_words);
             SweetMetalGalliumRenderPipeline *rp35 = NULL;
             if (sweet_metal_rt_render_prepare(&ops, &ctr, NULL, 1u, 0u, 0u,
-                    k_m7_r2_inst_air_bc, sizeof(k_m7_r2_inst_air_bc), "m7_r2_inst_vs", NULL, 0u,
-                    k_m7_r2_inst_air_bc, sizeof(k_m7_r2_inst_air_bc), "m7_r2_inst_fs", NULL, 0u,
+                    k_m7_r2_shaders_air_bc, sizeof(k_m7_r2_shaders_air_bc), "m7_r2_inst_vs", NULL, 0u,
+                    k_m7_r2_shaders_air_bc, sizeof(k_m7_r2_shaders_air_bc), "m7_r2_inst_fs", NULL, 0u,
                     &cfg, &rp35, err, sizeof(err)) == SWEET_METAL_ROUTE_GALLIUM && rp35) {
                 SweetRenderPass p35 = pass;
                 p35.load_action = 2u; p35.store_action = 1u;
