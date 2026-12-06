@@ -2910,9 +2910,9 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
             SweetMetalVertexDescriptor vd46;
             memset(&vd46, 0, sizeof(vd46));
             vd46.attribute_count = 3u;
-            vd46.attributes[0].index = 0u; vd46.attributes[0].format = 29u; vd46.attributes[0].offset = 0u; vd46.attributes[0].buffer_index = 0u;
-            vd46.attributes[1].index = 1u; vd46.attributes[1].format = 29u; vd46.attributes[1].offset = 0u; vd46.attributes[1].buffer_index = 1u;
-            vd46.attributes[2].index = 2u; vd46.attributes[2].format = 31u; vd46.attributes[2].offset = 0u; vd46.attributes[2].buffer_index = 2u;
+            vd46.attributes[0].attrib_index = 0u; vd46.attributes[0].format = 29u; vd46.attributes[0].offset = 0u; vd46.attributes[0].buffer_index = 0u;
+            vd46.attributes[1].attrib_index = 1u; vd46.attributes[1].format = 29u; vd46.attributes[1].offset = 0u; vd46.attributes[1].buffer_index = 1u;
+            vd46.attributes[2].attrib_index = 2u; vd46.attributes[2].format = 31u; vd46.attributes[2].offset = 0u; vd46.attributes[2].buffer_index = 2u;
             vd46.layout_count = 3u;
             vd46.layouts[0].buffer_index = 0u; vd46.layouts[0].stride = 8u;  vd46.layouts[0].step_function = 1u; vd46.layouts[0].step_rate = 1u;
             vd46.layouts[1].buffer_index = 1u; vd46.layouts[1].stride = 8u;  vd46.layouts[1].step_function = 2u; vd46.layouts[1].step_rate = 1u;
