@@ -23,7 +23,9 @@ static inline bool sweet_is_ds_format(MTLPixelFormat f){return sweet_is_depth_fo
     MTLTextureType _textureType;uint32_t _depth,_arrayLength;uint64_t _sliceStride;
     SweetMTLTexture *_parentTexture;uint32_t _parentRelativeLevel,_parentRelativeSlice;
     MTLTextureSwizzleChannels _swizzle;
+    id<MTLHeap, SweetMTLHeapInternal> _heap;NSUInteger _heapOffset;uint64_t _heapToken;BOOL _aliasable;MTLPurgeableState _purgeableState;
 }
+- (void)sweetAttachHeap:(SweetMTLHeap *)heap offset:(NSUInteger)offset token:(uint64_t)token;
 - (instancetype)initWithBuffer:(SweetMTLBuffer *)buffer descriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset pitch:(NSUInteger)pitch;
 - (instancetype)initWithOwner:(SweetMTLDevice *)owner descriptor:(MTLTextureDescriptor *)descriptor surface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
 - (instancetype)initMemorylessWithOwner:(SweetMTLDevice *)owner descriptor:(MTLTextureDescriptor *)descriptor;
@@ -228,7 +230,8 @@ static inline bool sweet_is_ds_format(MTLPixelFormat f){return sweet_is_depth_fo
 - (void)dealloc{if(!_parentTexture && _surfaceBacking.handle){int status=sweetgl_metal_buffer_release(_surfaceBacking.handle);
         if(!status){[_surfaceOwner->_resourceLock lock];_surfaceOwner->_allocatedBytes-=_surfaceBacking.allocated_bytes;[_surfaceOwner->_resourceLock unlock];}
         else fprintf(stderr,"SWEET METAL IOSURFACE release failed handle=%u status=%d\n",_surfaceBacking.handle,status);}
-    if(_surface)CFRelease(_surface);[_parentTexture release];[_surfaceOwner release];[_memorylessOwner release];[_mipBuffer release];[_buffer release];[_label release];[super dealloc];}
+    if(_heap && _heapToken)[_heap sweetReleaseToken:_heapToken];
+    if(_surface)CFRelease(_surface);[_heap release];[_parentTexture release];[_surfaceOwner release];[_memorylessOwner release];[_mipBuffer release];[_buffer release];[_label release];[super dealloc];}
 - (SweetMetalBacking)sweetBacking{return _parentTexture?[_parentTexture sweetBacking]:_memorylessOwner?SweetMetalBacking{}:_surface?_surfaceBacking:_buffer->_backing;}
 - (void *)synchronizedContents{return _parentTexture?[_parentTexture synchronizedContents]:_memorylessOwner?nullptr:_surface?(sweetgl_metal_buffer_synchronize(_surfaceBacking.handle)?nullptr:_surfaceBacking.contents):_buffer.contents;}
 - (SweetTextureLayout)layoutForLevel:(NSUInteger)level
@@ -254,13 +257,35 @@ static inline bool sweet_is_ds_format(MTLPixelFormat f){return sweet_is_depth_fo
 - (MTLCPUCacheMode)cpuCacheMode{return MTLCPUCacheModeDefaultCache;}
 - (MTLHazardTrackingMode)hazardTrackingMode{return _parentTexture?_parentTexture.hazardTrackingMode:_memorylessOwner?MTLHazardTrackingModeTracked:_surface?MTLHazardTrackingModeTracked:_buffer.hazardTrackingMode;}
 - (MTLResourceOptions)resourceOptions{return _surfaceOptions;}
-- (id<MTLHeap>)heap{return nil;}
-- (NSUInteger)heapOffset{return 0;}
+- (void)sweetAttachHeap:(SweetMTLHeap *)heap offset:(NSUInteger)offset token:(uint64_t)token
+{
+    if(_heap && _heapToken)[_heap sweetReleaseToken:_heapToken];
+    id<MTLHeap, SweetMTLHeapInternal> nextHeap=(id<MTLHeap, SweetMTLHeapInternal>)[heap retain];[_heap release];_heap=nextHeap;
+    _heapOffset=heap?offset:0;_heapToken=heap?token:0;_aliasable=NO;
+    if(!_purgeableState)_purgeableState=MTLPurgeableStateNonVolatile;
+}
+- (id<MTLHeap>)heap{return _parentTexture?_parentTexture.heap:(id<MTLHeap>)_heap;}
+- (NSUInteger)heapOffset{return _parentTexture?_parentTexture.heapOffset:(_heap?_heapOffset:0);}
 - (id<MTLTexture>)parentTexture{return _parentTexture;}
 - (NSUInteger)parentRelativeLevel{return _parentRelativeLevel;}
 - (NSUInteger)parentRelativeSlice{return _parentRelativeSlice;}
 - (MTLTextureSwizzleChannels)swizzle{return _swizzle;}
-- (BOOL)isAliasable{return NO;}
+- (BOOL)isAliasable{return _parentTexture?_parentTexture.isAliasable:_aliasable;}
+- (void)makeAliasable
+{
+    if(_parentTexture || !_heap || _aliasable)return;
+    _aliasable=YES;
+    [_heap sweetMarkAliasableToken:_heapToken];
+}
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
+{
+    if(!_purgeableState)_purgeableState=MTLPurgeableStateNonVolatile;
+    if(state==MTLPurgeableStateKeepCurrent)return _purgeableState;
+    if(state!=MTLPurgeableStateNonVolatile && state!=MTLPurgeableStateVolatile && state!=MTLPurgeableStateEmpty)return _purgeableState;
+    MTLPurgeableState prev=_purgeableState;
+    _purgeableState=state;
+    return prev;
+}
 - (BOOL)allowGPUOptimizedContents{return NO;}
 - (NSUInteger)allocatedSize{return _parentTexture?0:_memorylessOwner?0:_surface?_surfaceBacking.allocated_bytes+_mipBuffer.allocatedSize:_buffer.allocatedSize;}
 - (BOOL)framebufferOnly{return _framebufferOnly;}

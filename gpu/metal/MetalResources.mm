@@ -26,7 +26,11 @@ extern "C" bool sweetgl_init(void);
 @end
 #define SWEET_MTL_BASE _MTLDevice
 #endif
-@class SweetMTLBuffer;
+@class SweetMTLBuffer,SweetMTLHeap;
+@protocol SweetMTLHeapInternal <NSObject>
+- (void)sweetMarkAliasableToken:(uint64_t)token;
+- (void)sweetReleaseToken:(uint64_t)token;
+@end
 @interface SweetMTLDevice : SWEET_MTL_BASE <MTLDevice> {
 @public NSLock *_resourceLock;NSUInteger _allocatedBytes;SweetMTLDeviceLimits16 _sweetLimits;uint64_t _registryID;
 }
@@ -34,8 +38,10 @@ extern "C" bool sweetgl_init(void);
 @end
 @interface SweetMTLBuffer : NSObject <MTLBuffer> {
 @public SweetMTLDevice *_owner;SweetMetalBacking _backing;MTLResourceOptions _options;NSString *_label;
+    id<MTLHeap, SweetMTLHeapInternal> _heap;NSUInteger _heapOffset;uint64_t _heapToken;BOOL _aliasable;MTLPurgeableState _purgeableState;
 }
 - (instancetype)initWithOwner:(SweetMTLDevice *)owner length:(NSUInteger)length options:(MTLResourceOptions)options;
+- (instancetype)initWithOwner:(SweetMTLDevice *)owner length:(NSUInteger)length options:(MTLResourceOptions)options heap:(SweetMTLHeap *)heap heapOffset:(NSUInteger)heapOffset heapToken:(uint64_t)heapToken;
 @end
 @class SweetMTLCommandQueue;
 @interface SweetMTLDevice (CommandQueues)
@@ -131,8 +137,13 @@ static bool native_base_available(void)
 @implementation SweetMTLBuffer
 - (instancetype)initWithOwner:(SweetMTLDevice *)owner length:(NSUInteger)length options:(MTLResourceOptions)options
 {
+    return [self initWithOwner:owner length:length options:options heap:nil heapOffset:0 heapToken:0];
+}
+- (instancetype)initWithOwner:(SweetMTLDevice *)owner length:(NSUInteger)length options:(MTLResourceOptions)options heap:(SweetMTLHeap *)heap heapOffset:(NSUInteger)heapOffset heapToken:(uint64_t)heapToken
+{
     if(!(self=[super init]))return nil;
-    if(!owner || !sweet_metal_shared_options(options) || !sweet_metal_backing_span(length)){[self release];return nil;}
+    MTLResourceOptions backingOpts=heap?(options&~MTLResourceStorageModeMask):options;
+    if(!owner || !sweet_metal_shared_options(backingOpts) || !sweet_metal_backing_span(length)){[self release];return nil;}
     if(sweetgl_metal_buffer_allocate(length,&_backing)){[self release];return nil;}
     if(!sweet_metal_backing_valid(&_backing) || _backing.logical_bytes!=length){
         (void)sweetgl_metal_buffer_release(_backing.handle);memset(&_backing,0,sizeof(_backing));[self release];return nil;}
@@ -140,28 +151,47 @@ static bool native_base_available(void)
     // The current mapper provides cached CPU pages. Treat WriteCombined as
     // an optimization request and report the actual DefaultCache backing.
     _options=options&~MTLResourceCPUCacheModeMask;
+    _heap=[(id<MTLHeap, SweetMTLHeapInternal>)heap retain];
+    _heapOffset=heap?heapOffset:0;
+    _heapToken=heap?heapToken:0;
+    _purgeableState=MTLPurgeableStateNonVolatile;
     [_owner->_resourceLock lock];_owner->_allocatedBytes+=_backing.allocated_bytes;[_owner->_resourceLock unlock];
     return self;
 }
 - (void)dealloc
 {
+    if(_heap && _heapToken)[_heap sweetReleaseToken:_heapToken];
     if(_backing.handle){int status=sweetgl_metal_buffer_release(_backing.handle);
         if(!status){[_owner->_resourceLock lock];_owner->_allocatedBytes-=_backing.allocated_bytes;[_owner->_resourceLock unlock];}
         else fprintf(stderr,"SWEET METAL resource release failed handle=%u status=%d\n",_backing.handle,status);}
-    [_label release];[_owner release];[super dealloc];
+    [_heap release];[_label release];[_owner release];[super dealloc];
 }
 - (id<MTLDevice>)device{return _owner;}
 - (NSUInteger)length{return _backing.logical_bytes;}
 - (NSUInteger)allocatedSize{return _backing.allocated_bytes;}
 - (uint64_t)gpuAddress{return _backing.gpu_address;}
-- (void *)contents{return sweetgl_metal_buffer_synchronize(_backing.handle)?NULL:_backing.contents;}
-- (MTLStorageMode)storageMode{return MTLStorageModeShared;}
+- (void *)contents{return self.storageMode==MTLStorageModePrivate?NULL:(sweetgl_metal_buffer_synchronize(_backing.handle)?NULL:_backing.contents);}
+- (MTLStorageMode)storageMode{return (MTLStorageMode)((_options&MTLResourceStorageModeMask)>>MTLResourceStorageModeShift);}
 - (MTLCPUCacheMode)cpuCacheMode{return (MTLCPUCacheMode)(_options&15);}
 - (MTLHazardTrackingMode)hazardTrackingMode{return (_options&MTLResourceHazardTrackingModeMask)?(MTLHazardTrackingMode)((_options&MTLResourceHazardTrackingModeMask)>>MTLResourceHazardTrackingModeShift):MTLHazardTrackingModeTracked;}
 - (MTLResourceOptions)resourceOptions{return _options;}
-- (id<MTLHeap>)heap{return nil;}
-- (NSUInteger)heapOffset{return 0;}
-- (BOOL)isAliasable{return NO;}
+- (id<MTLHeap>)heap{return (id<MTLHeap>)_heap;}
+- (NSUInteger)heapOffset{return _heap?_heapOffset:0;}
+- (BOOL)isAliasable{return _aliasable;}
+- (void)makeAliasable
+{
+    if(!_heap || _aliasable)return;
+    _aliasable=YES;
+    [_heap sweetMarkAliasableToken:_heapToken];
+}
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
+{
+    if(state==MTLPurgeableStateKeepCurrent)return _purgeableState;
+    if(state!=MTLPurgeableStateNonVolatile && state!=MTLPurgeableStateVolatile && state!=MTLPurgeableStateEmpty)return _purgeableState;
+    MTLPurgeableState prev=_purgeableState;
+    _purgeableState=state;
+    return prev;
+}
 - (NSString *)label{return _label;}
 - (void)setLabel:(NSString *)label{NSString *next=[label copy];[_label release];_label=next;}
 @end
@@ -172,6 +202,7 @@ static bool native_base_available(void)
 #include "MetalDepthStencilState.inc"
 #include "MetalRender.inc"
 #endif
+#include "MetalHeap.inc"
 
 @implementation SweetMTLDevice (CommandQueues)
 - (id<MTLCommandQueue>)newCommandQueue{return [[SweetMTLCommandQueue alloc] initWithDevice:self];}

@@ -26,12 +26,20 @@ static inline bool sweet_metal_device_supports_gpu_family(int64_t family)
     switch (family) {
     case 1001: /* MTLGPUFamilyApple1  */
     case 1002: /* MTLGPUFamilyApple2  */
+    case 1003: /* MTLGPUFamilyApple3  */
     case 3001: /* MTLGPUFamilyCommon1 */
     case 3002: /* MTLGPUFamilyCommon2 */
         return true;
     default:
         return false;
     }
+}
+
+/* Adreno 540 does not expose Metal timestamp/stage counter sampling points. */
+static inline bool sweet_metal_device_supports_counter_sampling(uint64_t sampling_point)
+{
+    (void)sampling_point;
+    return false;
 }
 
 /* Matches iOS 16 <Metal/MTLDevice.h> MTLFeatureSet numeric values. */
