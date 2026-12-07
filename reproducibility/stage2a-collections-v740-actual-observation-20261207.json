@@ -1,0 +1,78 @@
+{
+  "report_id": "stage2a-collections-v740-actual-observation-20261207",
+  "date": "2026-12-07",
+  "base_commit": "ccbcd2cc23ccce0bf990f50a49c4e4e5af3e8784",
+  "device": {
+    "model": "Sony Xperia XZ1 Compact (lilac / SO-02K)",
+    "serial": "BH905ND69G",
+    "com_port": "COM17",
+    "max_cycles": 1,
+    "expected_pon": "0x06"
+  },
+  "round_a_selftest_v740": {
+    "bundle": "build/gallium-stage2a-20261207/gpu-selftest-v740-r1b",
+    "token": "60c6d466bb3fe00d",
+    "image_sha256": "cba100393b8bf396ef957b48ba7235c3998561bd2b2d58d02a1a75131f982aa8",
+    "kernel_sha256": "3acb80dfeaaefd31488b8ea9b5918f6e72b880809ea8d54bd1f64891174c3549",
+    "decision": "STOP",
+    "reason": "SCREEN_EVIDENCE_MISSING",
+    "note": "ui_selftest.py initial run_dir pointed to parent instead of cycle-01; after correction, home_before frame overlapped run_trial.py 150s screen_capture_after_seconds (Previous screenshot incomplete; no command resend). No resend per policy.",
+    "selftest_report_generated": false,
+    "wled_serial_observations": [
+      "SWEET BACKLIGHT: lanes 0x3d8(apid=76 ee=0 poison=0) 0x3d9(apid=68 ee=0 poison=0) init_duty=1989 sync_init=0x0f sync_rc=0 ceiling=2048 min=16",
+      "SWEET BACKLIGHT: selftest dim target=1024 res=7 duty0=1024 duty1=1024 fault=0 enabled=1 sinks=3 modulators=3 poison=0",
+      "SWEET BACKLIGHT: selftest restore target=1989 res=7 duty0=1989 duty1=1989 fault=0 enabled=1 sinks=3 modulators=3 poison=0",
+      "SWEET BACKLIGHT: setProperties brightness=1024 mapped_duty=1024 level=1024 has_level=1 fade=0 rc=0x0 duty0=1024 duty1=1024 fault=0 poison=0"
+    ],
+    "dropped_line": "VERMEER DEBUG: K70DBG004 events=160 tx=2046 rx=29 log=13032 dropped=0",
+    "return_evidence": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "marker_positions": [13, 298, 391, 393],
+      "final_reset_marker_seen": true,
+      "reset_to_fastboot_seconds": 40.734,
+      "fastboot_healthy": true,
+      "return_getvar_polls": 7,
+      "log_bytes": 839664,
+      "log_sha256": "d5bd1252309d0926982f5a67590ef0bc4980b2d3a09f58f36392963627fb0682"
+    }
+  },
+  "round_b_stage2a_collections": {
+    "bundle": "build/gallium-stage2a-20261207/gpu-stage2a-collections-v740-r1",
+    "token": "3fb88590b49c8860",
+    "image_sha256": "61d811c7e3d3ab6693face57f263eb32a8e99e2f2ae82a156593c91a9b3e83cb",
+    "kernel_sha256": "3acb80dfeaaefd31488b8ea9b5918f6e72b880809ea8d54bd1f64891174c3549",
+    "decision": "PASS",
+    "reason": "GOALS_STABLE",
+    "collections_poster": {
+      "dyld_insert_libraries": "/dev/sglram/w:/dev/sglram/m",
+      "sweet_metal_backend": "gallium",
+      "exec_count": 2,
+      "sigsegv_count": 0,
+      "surfaces_created": 13
+    },
+    "m6_rt": "|backboardd| SWEET METAL M6 RT mode=gallium cg=18 ce=0 cfb=0 rg=48 re=0 rfb=0 rdfb=0 c_ok=18/18 r_px=76/77 blit=21/21 fsn=1 fb=air:0,blend:0,depth:0,msaa:0,cull:0",
+    "m7_sys": "|backboardd| SWEET METAL M7 SYS mode=gallium p=backboardd sc_g=0 sc_fb=0 sr_g=0 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
+    "fb_cadence": "SWEET FB: present cadence 30 Hz",
+    "screen_after_150s": {
+      "blocks": 21184,
+      "verified": true,
+      "png_sha256": "d323943ab19d82cc805a51c4b5b6ca2e2e35f2fecf7b52bcb221220b1bed9011"
+    },
+    "dropped_lines": [
+      "VERMEER DEBUG: K70DBG004 events=159 tx=2046 rx=29 log=13178 dropped=0",
+      "VERMEER DEBUG: K70DBG004 events=12806 tx=8253006 rx=42 log=8253006 dropped=0"
+    ],
+    "return_evidence": {
+      "complete": true,
+      "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "marker_positions": [3, 5, 61, 63],
+      "final_reset_marker_seen": true,
+      "reset_to_fastboot_seconds": 40.734,
+      "fastboot_healthy": true,
+      "return_getvar_polls": 7,
+      "log_bytes": 8257082,
+      "log_sha256": "5fb143d7846ec0c373e371343b65e8f960ac5fe5777f192604551f9b7212da7c"
+    }
+  }
+}
