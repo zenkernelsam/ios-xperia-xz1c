@@ -902,7 +902,7 @@ def prove_payload(record):
         verify_record(record)
         if mode=='gpu':
             assert 'ram_library_binding' in record, 'v731 GPU requires an exact RAM binding'
-    kernel=kernel_path(version)
+    kernel=kernel_path(version, record.get('kernel_sha256'))
     raw_kernel=kernel.read_bytes()
     verify_wled_kernel(version,raw_kernel)
     assert sha(raw_kernel)==record['kernel_sha256'], 'Compiled kernel differs from image record'
@@ -1130,7 +1130,7 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
     zero_binding=None
     if zero_omissions:
         from numeric_boot_args import native_zero_binding
-        zero_binding=native_zero_binding(version)
+        zero_binding=native_zero_binding(version, sha(kernel.read_bytes()))
         assert zero_omissions==['sf2x'] and sha(kernel.read_bytes())==zero_binding['kernel_sha256']
     sample_binding=None
     if thread_sample or idle_sample:

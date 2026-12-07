@@ -25,6 +25,8 @@ WLED_STAGE2_REPORT = 'reproducibility/wled-stage2-linked-candidate-20261205.json
 WLED_STAGE2_MARKER = b'SWEET BACKLIGHT: AppleARMBacklight registered'
 PERIPH_V740_BUILD = 'build/v740-kernel-r1-20261207'
 PERIPH_V740_KERNEL_SHA = '3acb80dfeaaefd31488b8ea9b5918f6e72b880809ea8d54bd1f64891174c3549'
+PERIPH_V740_R2_BUILD = 'build/v740-r2-kernel-r1-20261207'
+PERIPH_V740_R2_KERNEL_SHA = '4cd00fc5547e3703f0184efd21963f6da70fb898825495ed9ee1459a9997ff8c'
 PERIPH_V740_REPORT = 'reproducibility/v740-kernel-r1-offline-verification-20261207.json'
 PERIPH_V740_MARKER = b'SWEET PERIPH V740:'
 WLED_BUILD = 'build/lilac-wled-isolated-link-r3-20261124'
@@ -179,13 +181,18 @@ def verify_record(record):
     if record['version'] >= 726 or 'diagnostic_binding' in record:
         assert record['diagnostic_binding'] == config['binding'], 'Diagnostic source binding differs'
     if record['version'] in (WLED_VERSION, LOG_VERSION, WLED_LANE_VERSION, WLED_STAGE2_VERSION, PERIPH_V740_VERSION):
-        assert record['kernel_sha256'] == config['kernel_sha256'], 'WLED kernel identity differs'
+        if record['version'] == PERIPH_V740_VERSION:
+            assert record['kernel_sha256'] in (PERIPH_V740_KERNEL_SHA, PERIPH_V740_R2_KERNEL_SHA), 'WLED kernel identity differs'
+        else:
+            assert record['kernel_sha256'] == config['kernel_sha256'], 'WLED kernel identity differs'
         assert record['source_revision'] == config['binding']['manifest_sha256'], 'WLED source revision differs'
     return config
 
 
-def kernel_path(version):
+def kernel_path(version, kernel_sha=None):
     config = configuration(version)
+    if version == PERIPH_V740_VERSION and kernel_sha == PERIPH_V740_R2_KERNEL_SHA:
+        return ROOT / PERIPH_V740_R2_BUILD / 'kernel.v740-r2.macho'
     name = ('kernel.v740.macho' if version == PERIPH_V740_VERSION else
             'kernel.wave2-stage2.macho' if version == WLED_STAGE2_VERSION else
             'kernel.wled-lane-observer.macho' if version == WLED_LANE_VERSION else
@@ -197,7 +204,7 @@ def kernel_path(version):
 
 def verify_wled_kernel(version, raw):
     if version == PERIPH_V740_VERSION:
-        assert sha(raw) == PERIPH_V740_KERNEL_SHA and WLED_MARKER in raw and WLED_LANE_MARKER in raw and WLED_STAGE2_MARKER in raw and PERIPH_V740_MARKER in raw, 'Expected the exact linked v740 peripheral candidate'
+        assert sha(raw) in (PERIPH_V740_KERNEL_SHA, PERIPH_V740_R2_KERNEL_SHA) and WLED_MARKER in raw and WLED_LANE_MARKER in raw and WLED_STAGE2_MARKER in raw and PERIPH_V740_MARKER in raw, 'Expected the exact linked v740 peripheral candidate'
     elif version == WLED_STAGE2_VERSION:
         assert sha(raw) == WLED_STAGE2_KERNEL_SHA and WLED_MARKER in raw and WLED_LANE_MARKER in raw and WLED_STAGE2_MARKER in raw and PERIPH_V740_MARKER not in raw, 'Expected the exact linked WLED Stage 2 candidate'
     elif version == WLED_LANE_VERSION:

@@ -19,7 +19,7 @@
     "metal_resource_evidence.py": "e3737afff830f8d7466fddf67f4980d33dc9cf54fe89079828aa603fa9ddd35c",
     "observe_fastboot.py": "26324b9ac7abe13bd6542db98533cdb4c34a2a1cba0a853d9f96c5b5b1e861c4",
     "owner_metadata.py": "e0f4e4fa2d54381d63128a39fbcabfe6c3ab9468a99f44cd44c37d86af84d564",
-    "package_trial.py": "08e135db02aaee90875ca4fca43f61af4581fe4b124723756181b4782724418a",
+    "package_trial.py": "5962af4baa5ec1bc7190107b4d9e59c803d311a0d8c40ebafdfd5307e15f7f78",
     "policy.py": "788151bcae524eb1dbb58e21743e957cf4ff2e819247dcf74db05e173cf00365",
     "preflight_processes.ps1": "695f84b442a3408c0081401380b18d0f4e80dcfa80cda7f401d88653b987a617",
     "procguard.py": "1c530d670000b08d28d26a7f3f3aad8b0cb06a84c6be6399efe51ce096c6e2ae",
@@ -86,7 +86,7 @@
     "test_render_stage_evidence.py": "c2e0c9e2a01013bac677d3089f32df2f213441679d1bbee3ed2dc4f09e480d17",
     "clear_cache_evidence.py": "0d0746a07bf504db8a12a10f3bf2afbd458303f5a9cf41bdf89e1e9b1a5e973e",
     "test_clear_cache_evidence.py": "280460f83b4e3c39fbea91dbcb7b94dbf6d4ebc37c960e876dbc393e5e4ee82a",
-    "numeric_boot_args.py": "000b401dbb25c5e1f7646f8801c43897570304c1f9cbbece5b3abf01113f5d55",
+    "numeric_boot_args.py": "412c2a559c00f3dfe4b2dad218cedba0045f7bbbf271241968addb34b5c20450",
     "test_numeric_boot_args.py": "b37b15c8a55d2fc79f63ac03b1c88310ec1c1444bbff76c58fcbfb6b411e3baa",
     "test_thread_sample.py": "7249a1502ed214a07bd737fe0f4e47bd9a52378d0b8f3d640f23cf1181fe32bd",
     "ir3_cache_evidence.py": "df54492e59aa008699ac04542413007476a9008fc07081098037eb31e88f8711",
@@ -173,7 +173,7 @@
   "formal_v725_five_stages_actual_return": true,
   "all_transport_and_diagnostic_tests_passed": 52,
   "shared_sources": {
-    "tools/diagnostic_candidate.py": "a95effcae7bb0ac3206a14aa6eda38ca788ac1d94f417336efd60f8291cc0c6e",
+    "tools/diagnostic_candidate.py": "7faf35d4926d0b6e191e2202da29b3f582f37b4ec0bc18aecf94a2f67511a785",
     "tools/mkpayload.py": "5c9a3dacbdf877ffded27971ad2e737e5ee4296fada247d14d5c6051ff1f47ff",
     "tools/ram_library.py": "032d3acd3be103303ec87f3529bbb67ddfb56b2c98bb82b66257ff2f464c7c43",
     "tools/native_proof.py": "409e67ccd2d8ebca21a3d2668c295e6e9231396f43f6e1690f380fef06321615"
