@@ -17,10 +17,10 @@ def native_zero_binding(version=730, kernel_sha=None):
         import sys
         from pathlib import Path
         sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-        from diagnostic_candidate import WLED_KERNEL_SHA,LOG_KERNEL_SHA,WLED_STAGE2_KERNEL_SHA,PERIPH_V740_KERNEL_SHA,PERIPH_V740_R2_KERNEL_SHA,PERIPH_V740_R3_KERNEL_SHA,configuration
+        from diagnostic_candidate import WLED_KERNEL_SHA,LOG_KERNEL_SHA,WLED_STAGE2_KERNEL_SHA,PERIPH_V740_KERNEL_SHA,PERIPH_V740_R2_KERNEL_SHA,PERIPH_V740_R3_KERNEL_SHA,PERIPH_V741_KERNEL_SHA,configuration
         if version==740:
             consumer=WLED_STAGE2_CONSUMER
-            kernel=kernel_sha if kernel_sha in (PERIPH_V740_R2_KERNEL_SHA,PERIPH_V740_R3_KERNEL_SHA) else PERIPH_V740_KERNEL_SHA
+            kernel=kernel_sha if kernel_sha in (PERIPH_V740_R2_KERNEL_SHA,PERIPH_V740_R3_KERNEL_SHA,PERIPH_V741_KERNEL_SHA) else PERIPH_V740_KERNEL_SHA
         elif version==739:
             consumer=WLED_STAGE2_CONSUMER
             kernel=WLED_STAGE2_KERNEL_SHA
