@@ -41,7 +41,15 @@ def gallium_backend_environment(word):
         return word
     return word[:end]+',SWEET_METAL_BACKEND=gallium'+word[end:]
 
-GALLIUM_POSTER_TARGETS=('AegirPoster','PosterBoard','CollectionsPoster')
+CMDLINE_MAX_BYTES=607
+GALLIUM_POSTER_TARGETS=('AegirPoster','PosterBoard','CollectionsPoster','PaperBoard')
+
+def validate_gallium_cfg_target(package,target):
+    gcfg=package.get('gallium_cfg')
+    if not gcfg or gcfg.get('default_backend')=='gallium':
+        return
+    allowed=gcfg.get('allowed_processes',())
+    assert target in allowed, f'RAM gallium.cfg does not allow {target!r} (allowed={list(allowed)})'
 
 def gallium_poster_environment(word,target='AegirPoster'):
     assert word.startswith('sweetenv=') and target in GALLIUM_POSTER_TARGETS
@@ -858,17 +866,21 @@ def validate_wled_gpu_record(record, package, binding):
     spring+=',GEO_GRID=1' if grid.get('revision')!=2 else ''
     aegir=f";{package['exception_observer']['target_process']}:DYLD_INSERT_LIBRARIES=/dev/sglram/e" if stage=='poster' else ''
     expected_env='sweetenv=backboardd:'+backboard+spring+aegir
-    if package.get('wallpaper_shim_binding') and not record.get('gallium_springboard') and not record.get('gallium_poster'):
+    if len(record['cmdline'].encode())>CMDLINE_MAX_BYTES:
+        raise CommandTooLong(f"v731 GPU command uses {len(record['cmdline'].encode())} bytes; limit is {CMDLINE_MAX_BYTES}")
+    if package.get('wallpaper_shim_binding') and not record.get('gallium_springboard') and record.get('gallium_poster') in (None,'CollectionsPoster'):
         expected_env=wallpaper_shim_environment(expected_env)
     if record.get('metal_backend_mode')=='gallium':
         expected_env=gallium_backend_environment(expected_env)
     if record.get('gallium_springboard'):
         assert record.get('metal_backend_mode')=='gallium', 'gallium_springboard requires metal_backend_mode=gallium'
         assert not record.get('gallium_poster'), 'gallium_springboard and gallium_poster are mutually exclusive'
+        validate_gallium_cfg_target(package,'SpringBoard')
         expected_env=gallium_springboard_environment(expected_env)
     if record.get('gallium_poster'):
         assert record.get('metal_backend_mode')=='gallium', 'gallium_poster requires metal_backend_mode=gallium'
         assert record['gallium_poster'] in GALLIUM_POSTER_TARGETS, 'Unknown gallium_poster target'
+        validate_gallium_cfg_target(package,record['gallium_poster'])
         expected_env=gallium_poster_environment(expected_env,record['gallium_poster'])
     if record.get('geo_safearea_enabled'):
         expected_env=geo_safearea_environment(expected_env)
@@ -933,6 +945,8 @@ def prove_payload(record):
     if record.get('quiet_cfg_binding') is not None:
         assert 'ram_library_binding' in record and ram_package.get('quiet_cfg')==record['quiet_cfg_binding']
         assert ram_package.get('quiet_stub_alias_q_verified') is True
+    if record.get('gallium_cfg_binding') is not None:
+        assert 'ram_library_binding' in record and ram_package.get('gallium_cfg')==record['gallium_cfg_binding']
     payload,_=mkpayload.build(raw_kernel,reference,record['cmdline'],blobs=blobs)
     image=assemble_image(raw[:4096],shim,payload)
     actual=Path(record['image']).read_bytes()
@@ -1051,7 +1065,7 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
             words.append('sweetnull='+','.join(observer_log_binding(package)['processes']))
         if mode=='gpu' and package.get('wallpaper_shim_binding'):
             words=[w for w in words if w not in ('sweetgpuasync=1','-noprogress','keepsyms=1')]
-            if not gallium_springboard and not gallium_poster:
+            if not gallium_springboard and gallium_poster in (None,'CollectionsPoster'):
                 words=[wallpaper_shim_environment(w) if w.startswith('sweetenv=') else w for w in words]
         if mode=='gpu' and gallium_backend:
             assert library_binding['blob_sha256'] in (REVIEWED_GALLIUM_M5_R1_BLOB,REVIEWED_GALLIUM_M5_R2_BLOB,REVIEWED_GALLIUM_M5_R3_BLOB,REVIEWED_GALLIUM_M5_R3B_BLOB,REVIEWED_GALLIUM_M5_R3C_BLOB,REVIEWED_GALLIUM_M6_R1_BLOB,REVIEWED_GALLIUM_M6_R2_BLOB,REVIEWED_GALLIUM_M6_R3_BLOB,REVIEWED_GALLIUM_M7_R1_BLOB,REVIEWED_GALLIUM_M7_R2_BLOB,REVIEWED_GALLIUM_M7_R4_BLOB,REVIEWED_GALLIUM_M8_R1_BLOB,REVIEWED_GALLIUM_M8_R2_BLOB,REVIEWED_GALLIUM_M9_R1_BLOB,REVIEWED_GALLIUM_M9_R2_BLOB,REVIEWED_GALLIUM_M10_R1_BLOB,REVIEWED_GALLIUM_M10_R2_BLOB,REVIEWED_GALLIUM_M11_R1_BLOB,REVIEWED_GALLIUM_M11_R2_BLOB,REVIEWED_GALLIUM_M12_R1_BLOB,REVIEWED_GALLIUM_M12_R2_BLOB,REVIEWED_GALLIUM_M13_BLOB,REVIEWED_GALLIUM_M14_BLOB,REVIEWED_GALLIUM_M15_R1_BLOB,REVIEWED_GALLIUM_M15_R2_BLOB,REVIEWED_GALLIUM_M15_R2B_TURBO_BLOB,REVIEWED_GALLIUM_M15_R2B_TURBO_R2_BLOB), 'Gallium backend requires reviewed Gallium M5..M15-r2b RAM'
@@ -1073,8 +1087,10 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
     if mode=='gpu' and geometry and package.get('geocompat_build_binding',{}).get('revision') in (3,4):
         words,grid_control=apply_grid_control(words,native_grid_mode or 'fitted')
     if mode=='gpu' and gallium_springboard:
+        validate_gallium_cfg_target(package,'SpringBoard')
         words=[gallium_springboard_environment(w) if w.startswith('sweetenv=') else w for w in words]
     if mode=='gpu' and gallium_poster:
+        validate_gallium_cfg_target(package,gallium_poster)
         # rmi_thread defaults to 45s when sweetrmi4delay is omitted; reclaim 18B for poster sweetenv within 607B.
         words=[w for w in words if w!='sweetrmi4delay=60']
         words=[gallium_poster_environment(w,gallium_poster) if w.startswith('sweetenv=') else w for w in words]
@@ -1121,7 +1137,9 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
         assert mode=='gpu' and screen_evidence and version>=730 and ram_package
         assert package['exception_observer'].get('registration_only') and package['metal_resources'].get('native_Clear_shader_cache')
         words,sample_binding=add_sampler(words,compact_numeric_ones,'after_library_idle' if idle_sample else 'first_target_clear')
-    cmd=' '.join(words);assert len(cmd.encode())<=607
+    cmd=' '.join(words)
+    if len(cmd.encode())>CMDLINE_MAX_BYTES:
+        raise CommandTooLong(f'Command uses {len(cmd.encode())} bytes; limit is {CMDLINE_MAX_BYTES}')
     candidate,info=mkpayload.build(str(kernel),reference,cmd,blobs=files)
     assert b'SWEET SURF CALLER DIAG phase=' in candidate
     if version>=726:
@@ -1156,6 +1174,7 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
         if mode=='gpu' and gallium_backend:m['metal_backend_mode']='gallium'
         if mode=='gpu' and gallium_springboard:m['gallium_springboard']=True
         if mode=='gpu' and gallium_poster:m['gallium_poster']=gallium_poster
+        if mode=='gpu' and (gallium_springboard or gallium_poster) and package.get('gallium_cfg'):m['gallium_cfg_binding']=package['gallium_cfg']
         if quiet_cfg:m['quiet_cfg_binding']=package['quiet_cfg']
         if geo_safearea:m['geo_safearea_enabled']=True
         if mode=='gpu' and package.get('exception_observer'):m['process_log_binding']=observer_log_binding(package)

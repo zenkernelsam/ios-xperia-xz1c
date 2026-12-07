@@ -289,6 +289,11 @@ def main():
             remote="import hashlib;from pathlib import Path;r=Path('Desktop/ios-xperia-xz1c');assert hashlib.sha256((r/"+repr(qc_path)+").read_bytes()).hexdigest()=="+repr(qcfg['sha256'])+";"+remote
         if record.get('quiet_cfg_binding'):
             assert ram.get('quiet_cfg')==record['quiet_cfg_binding'] and ram.get('quiet_stub_alias_q_verified') is True, 'RAM quiet.cfg/quiet_stub binding mismatch'
+        if ram.get('gallium_cfg'):
+            gcfg=ram['gallium_cfg'];gc_path=Path(relative).parent.as_posix()+'/gallium.cfg'
+            remote="import hashlib;from pathlib import Path;r=Path('Desktop/ios-xperia-xz1c');assert hashlib.sha256((r/"+repr(gc_path)+").read_bytes()).hexdigest()=="+repr(gcfg['sha256'])+";"+remote
+        if record.get('gallium_cfg_binding'):
+            assert ram.get('gallium_cfg')==record['gallium_cfg_binding'], 'RAM gallium.cfg binding mismatch'
         check=subprocess.run([*mac_ssh_command(),'python3','-'],input=remote,capture_output=True,text=True,timeout=25)
         assert check.returncode==0,check.stdout+check.stderr
         returned=json.loads(check.stdout)
