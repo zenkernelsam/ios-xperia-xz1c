@@ -11,6 +11,10 @@ LEGACY_EXPLICIT_SOURCES = {
 HELPER_SOURCE = 'gpu/geocompat/geocompat.mm'
 FITTED_DEFAULT_SOURCE_SHA = '9a67a77d1da071f24f6856f592a365f9ec7df17a754998ddbb3f28602a8d0091'
 FITTED_DEFAULT_LIBRARY_SHA = 'ee7a3207f26af5e9106cbd98c74392153b11a2d345386964db131110a2a6153c'
+FITTED_DEFAULT_HELPERS = (
+    (FITTED_DEFAULT_SOURCE_SHA, FITTED_DEFAULT_LIBRARY_SHA),
+    ('8740320e3e936f1a47822d88134c2fb8951329b75742e69ca3d98dd0e96697fc', 'bf93b8098f26259a7b2a01635cb5b28dccbae53bd4b3548c1481f77a9982fa7a'),
+)
 
 
 def specification(mode):
@@ -22,13 +26,15 @@ def specification(mode):
 
 def fitted_default(package):
     geo = package.get('geocompat_build_binding', {})
-    if (geo.get('revision') != 4 or geo.get('native_root_grid_mode_control_revision') != 1
-            or geo.get('library_sha256') != FITTED_DEFAULT_LIBRARY_SHA
-            or geo.get('source_files', {}).get(HELPER_SOURCE) != FITTED_DEFAULT_SOURCE_SHA
-            or package.get('files', {}).get('georead.dylib', {}).get('sha256') != FITTED_DEFAULT_LIBRARY_SHA):
+    if geo.get('revision') != 4 or geo.get('native_root_grid_mode_control_revision') != 1:
+        return None
+    src_sha = geo.get('source_files', {}).get(HELPER_SOURCE)
+    lib_sha = geo.get('library_sha256')
+    file_sha = package.get('files', {}).get('georead.dylib', {}).get('sha256')
+    if lib_sha != file_sha or (src_sha, lib_sha) not in FITTED_DEFAULT_HELPERS:
         return None
     return dict(specification('fitted'), revision=2, env='helper-default',
-                helper_sha256=FITTED_DEFAULT_LIBRARY_SHA, helper_source_sha256=FITTED_DEFAULT_SOURCE_SHA)
+                helper_sha256=lib_sha, helper_source_sha256=src_sha)
 
 
 def springboard_environment(words):
