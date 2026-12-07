@@ -109,12 +109,12 @@ python -B --version
 
 ## 5. 当前黄金基线指针（2026-12-07）
 
-- **零等待晨跑就绪基线（100% 离线审计 PASS，`controller.py`/`procguard.py` 竞态根治已合入 `73e16c00`，`kernel.v740.macho` Opt-In 准入，默认 `v739` 0 变化）**：`BH905ND69G` 物理冷重进蓝灯后可按序直接 `--live` 起跑以下 5 组现成离线审计包（均绑定 `M15-r2b + UX Turbo ram-r2` `glram.zblob` `4,816,213 B` `14659eac…`，全项 `cmdline_bytes <= 607 B`）：
-  1. `build/gallium-m15-r2b-turbo-20261207/ramcpu-r2`（`v739`，`token=d79696251b8460e4`，`602 B`，`f5466a76…`）
-  2. `build/gallium-m15-r2b-turbo-20261207/gpu-gallium-r2`（`v739`，`token=96c25ee418754834`，`605 B`，`efe2be1a…`）
-  3. `build/gallium-m15-r2b-turbo-20261207/gpu-ux-turbo-r2`（`v739` + UX Turbo，`token=ccd09d8feca2f238`，`606 B`，`16aff389…`）
-  4. `build/v740-kernel-r1-20261207/ramcpu-v740-r1`（`v740` `3acb80df…` Opt-In，`token=ebe1377380438e8d`，`602 B`，`93c02bc1…`）
-  5. `build/v740-kernel-r1-20261207/gpu-v740-turbo-r1`（`v740` + Gallium + UX Turbo 满血包，`token=7568372dd8921d7b`，`606 B`，`752139af…`）
+- **首波 `v739` + `ram-r2` 三连实机完成（`BH905ND69G` 已完成本轮 3 轮，收尾 `observe_fastboot` `33.828s PASS`，等待下一波 `v740` 内核 2 轮实机：`ramcpu-v740-r1` → `gpu-v740-turbo-r1`）**：
+  1. `build/gallium-m15-r2b-turbo-20261207/ramcpu-r2`（**已完成 `PASS / GOALS_STABLE`**，`token=d79696251b8460e4`，0 Gallium 泄漏，`dropped=0`，回程 `getvar=7` → `FASTBOOT_HEALTHY`）
+  2. `build/gallium-m15-r2b-turbo-20261207/gpu-gallium-r2`（**已完成 `PASS / GOALS_STABLE`**，`token=96c25ee418754834`，`M6 RT` 恢复 100% ZERO FALLBACK `cg=18 ce=0 cfb=0 rg=48 re=0 rfb=0 rdfb=0 c_ok=18/18 r_px=76/77 blit=21/21 fsn=1 fb=air:0,blend:0,depth:0,msaa:0,cull:0`，150s 扫描帧 `verified=true`，`dropped=0`，回程 `getvar=7` → `FASTBOOT_HEALTHY`）
+  3. `build/gallium-m15-r2b-turbo-20261207/gpu-ux-turbo-r2`（**已完成实机观察 `STOP_ERROR / SCREEN_EVIDENCE_MISSING`**，`token=ccd09d8feca2f238`，`SweetFramebuffer 30 Hz` PASS + `10s` 触控 PASS + `M6 RT` ZERO FALLBACK + `dropped=0`；98.52% 全彩扫描帧处 USB 断连并安全回蓝灯，`quiet_stub` 在 `v739` 0 命中待 `v740` 内核验证；`reproducibility/gallium-m15-r2b-ux-turbo-actual-observation-20261207.json`）
+  4. `build/v740-kernel-r1-20261207/ramcpu-v740-r1`（**待执行**，`v740` `3acb80df…` Opt-In，`token=ebe1377380438e8d`，`602 B`，`93c02bc1…`）
+  5. `build/v740-kernel-r1-20261207/gpu-v740-turbo-r1`（**待执行**，`v740` + Gallium + UX Turbo 满血包，`token=7568372dd8921d7b`，`606 B`，`752139af…`）
 - **`v740` Opt-In 候选内核（离线 13/13 PASS，冻结层 0 B 改动）**：`build/v740-kernel-r1-20261207/kernel.v740.macho`（`20,761,872 B`，SHA256 `3acb80dfeaaefd31488b8ea9b5918f6e72b880809ea8d54bd1f64891174c3549`，需显式 `--version 740 --kernel build/v740-kernel-r1-20261207/kernel.v740.macho` 启用）
 - **最新 UI 自测 v5 实机闭环（boot #39）**：`ui_selftest.py` v5（`metal-consumer-probe: lockscreen-poster`）复用 `v739` + `M15-r2` `glram.zblob` 单发实机 **`verdict: PASS`**（`token=14ebbd6de692974b`，3 帧扫描帧 diff `96.14% >= 5.0%`，`M7 SYS` 命中 `mode=gallium p=backboardd fb_total=0`，`v739` WLED 只读 `duty0=1989 fault=0`，`16.56 MB` 串口 `dropped=0`，4-phase 回程 + 收尾 5s `observe_fastboot.py` 7 `getvar` / `34.813s` 健康，单次 ABL 会话累计 39 轮 0 `test4` 挂死，`reproducibility/ui-selftest-v5-m15r2-actual-observation-20261207.json`）。
 - **最新实机双轮观测（`M15-r2`，boot #37–38）**：Gallium `M15-r2`（`MTLLinkedFunctions` + SceneKit 100% + `ConstGlobalData` + Aggregate/Wide-Vector PHI/Spill SROA，提交 `ed9d8577` / `18b56ff2`）双轮 `PASS / GOALS_STABLE`：4/4 新增 Compute 探针真机 `FD540` 全绿（`SWEET METAL M6 RT mode=gallium cg=18 ce=0 cfb=0 rg=47 re=0 rfb=1 rdfb=0 c_ok=18/18 r_px=75/77 blit=21/21 fsn=1 fb=air:0,blend:0,depth:0,msaa:0,cull:0`），同步实证 `C74` Render 探针因 `m6_r3_tex_vs` 缺少 `slot_32` varying 输出触发 `rfb=1`（待 `M15-r2b` 修复）；其余 `M7 SYS` / `M5 64/64` / `M5-R3 5/5` / 9 GLES / `CA MATRIX` / `GLAYOUT rev=4` / 150s 全彩壁纸扫描帧（`21,180` blocks，PNG `8b6ae8a4…`） / `dropped=0` 全零回归，单次 ABL 会话累计 38 轮 0 `test4` 挂死（`reproducibility/gallium-m15-r2-linkedfn-sroa-ceiling-actual-observation-20261207.json`）。
