@@ -161,7 +161,9 @@
     "test_controller_preflight_order.py": "9c9883ea510daf14bb20f644ea040354f8cc3061a4fe8eaf16890e2780075e21",
     "verify_v740_live_suite.py": "efde9a07611034dbc97b6afd5e460e4fbb8367304aed0aa9845c8bd6c9222059",
     "test_verify_v740_live_suite.py": "31b2b82c82fe320034a1d2130755c19004c7c56cf15d277bdd9a37f13ce6a26a",
-    "test_stage2b_stage3_rollout.py": "892c4cecd210c27c4164ffe1a492ae06870597bf2460150870b083f0583ea51b"
+    "test_stage2b_stage3_rollout.py": "892c4cecd210c27c4164ffe1a492ae06870597bf2460150870b083f0583ea51b",
+    "ui_selftest.py": "3ff74ed3327a557013cad30e9920f2c26a721c951f8fb1496ba3f744524cda80",
+    "test_ui_selftest.py": "152e75d910323ff615ece0518471ecfcb5ffcdb8e7a0c6a87b6ee5e0c24a774f"
   },
   "supervisor_based_on_actual_tested_one_shot": true,
   "platform_tools_from_environment_or_PATH": true,
@@ -521,7 +523,8 @@
     "gpu/compat/WallpaperScreenClassShim.m": "6f35f77189e446e08ca92db1f74e987aa5a85d1245809229c8d01eadacb354e4",
     "gpu/compat/quiet_stub.c": "0547986a6a62674a853fe5dbc5945dac14478bd72ddcbb78d5061571770d5524",
     "gpu/compat/quiet.cfg.default": "813b95525bdb5a7bfd637c9a07351e126d127508cc4f75bf6fe08a0cbadf8d10",
-    "gpu/geocompat/GeoSafeAreaPolicy.h": "436c8448eac51710c2a46317354f7d6c5bcaafca5f9fd02e3e616153aed5659b"
+    "gpu/geocompat/GeoSafeAreaPolicy.h": "436c8448eac51710c2a46317354f7d6c5bcaafca5f9fd02e3e616153aed5659b",
+    "gpu/compat/gallium.cfg.stage4": "09fcfdd224ff5a79160a0365885656e41709be086f39e4f36850a20f08c07e85"
   },
   "tests_skipped_without_optional_old_evidence": 2,
   "sony_specific_multi_device_return_fault_replay_passed": true,

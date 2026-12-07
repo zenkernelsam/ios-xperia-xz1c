@@ -1,0 +1,14 @@
+# Read-only /dev/sglram/gallium.cfg — Stage 4 (Wallpaper/Poster + SpringBoard + Core Apps)
+# Safe bounds: <= 4096 B, <= 32 processes, <= 63 B/name ([A-Za-z0-9._-]), 0 cmdline bytes added
+# Compatible with sgallium=3 (0 kernel rebuild required)
+version=1
+default_backend=gles
+AegirPoster
+PosterBoard
+CollectionsPoster
+PaperBoard
+SpringBoard
+Preferences
+MobileSafari
+MobileSlideShow
+Camera

@@ -12,6 +12,11 @@ v5 extends v3/v4 (100% backward compatible) with three built-in scenarios:
   (Lock Screen Wallpaper Switcher long-press or built-in app) +
   SWEET METAL M7 SYS telemetry parsing (p=<proc>, sc_g, sr_g, fb)
 
+v6 extends v5 (100% backward compatible) with Stage 4 multi-app Metal smoke:
+- stage4-app-smoke: unlock -> home_before -> open Settings (Preferences,
+  GLAYOUT rev=4 Page 2 R4C2) -> settings_opened (non-black & diff >= 5%) ->
+  Home return -> home_after (similarity >= 85%) + optional M7 SYS telemetry
+
 Aligns strictly with tools/device/serial_worker.py (v737) and tools/device/policy.py:
 - Never modifies or weakens existing run_trial.py / serial_worker.py gates.
 - Enforces hard safety guardrails:
@@ -39,7 +44,7 @@ from PIL import Image, ImageDraw
 from policy import PID, SERIAL, VID
 from serial_worker import is_allowed_command
 
-HARNESS_VERSION = 5
+HARNESS_VERSION = 6
 PANEL_W = 720
 PANEL_H = 1280
 POWER_KEY_MAX_MS = 500
@@ -205,6 +210,22 @@ def validate_playbook(playbook: Dict[str, Any], token: str, binding: DeviceSafet
             min_pct = comp.get("min_pct", 0.0)
             if not isinstance(min_pct, (int, float)) or isinstance(min_pct, bool) or not (0.0 <= min_pct <= 100.0):
                 raise GuardrailError(f"visual_comparisons[{idx}] min_pct out of range [0..100]: {min_pct!r}")
+
+    nonblack_checks = playbook.get("nonblack_checks")
+    if nonblack_checks is not None:
+        if not isinstance(nonblack_checks, list):
+            raise GuardrailError("'nonblack_checks' must be a list")
+        for idx, nb in enumerate(nonblack_checks):
+            if not isinstance(nb, dict):
+                raise GuardrailError(f"nonblack_checks[{idx}] must be an object")
+            lbl = nb.get("label")
+            if lbl not in labels:
+                raise GuardrailError(
+                    f"nonblack_checks[{idx}] references unknown scanout label: {lbl!r}"
+                )
+            min_pct = nb.get("min_pct", 5.0)
+            if not isinstance(min_pct, (int, float)) or isinstance(min_pct, bool) or not (0.0 <= min_pct <= 100.0):
+                raise GuardrailError(f"nonblack_checks[{idx}] min_pct out of range [0..100]: {min_pct!r}")
 
     log_checks = playbook.get("log_checks")
     if log_checks is not None and not isinstance(log_checks, dict):
@@ -453,6 +474,81 @@ def playbook_metal_consumer_probe(
     }
 
 
+def playbook_stage4_app_smoke(
+    settings_x: int = 271,
+    settings_y: int = 727,
+    settings_on_page2: bool = True,
+    settle_s: float = 45.0,
+    min_open_diff_pct: float = 5.0,
+    min_return_similarity_pct: float = 85.0,
+    min_nonblack_pct: float = 5.0,
+    require_m7_sys_lines: bool = False,
+    require_gallium_activity: bool = False,
+    max_fallback_total: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Scene D (stage4-app-smoke): Unlock -> home_before -> open Settings
+    (Preferences, GLAYOUT rev=4 Page 2 R4C2) -> settings_opened -> Home return ->
+    home_after. Verifies cross-app Gallium non-black rendering (diff >= 5%) and
+    Home return stability (similarity >= 85%). Strictly 3 scanout frames <= 4."""
+    steps = _unlock_prefix_steps(settle_s=settle_s)
+    steps.append({"action": "scanout", "label": "home_before"})
+    if settings_on_page2:
+        steps.extend([
+            {"action": "swipe", "x1": 620, "y1": 640, "x2": 100, "y2": 640, "ms": 400, "target": "SwipeToPage2"},
+            {"action": "sleep", "seconds": 2.5},
+        ])
+    steps.extend([
+        {"action": "tap", "x": settings_x, "y": settings_y, "ms": 80, "target": "Preferences"},
+        {"action": "sleep", "seconds": 5.0},
+        {"action": "scanout", "label": "settings_opened"},
+        {"action": "key", "key": 3, "ms": 80, "target": "HomeFromPreferences"},
+        {"action": "sleep", "seconds": 2.5},
+    ])
+    if settings_on_page2:
+        steps.extend([
+            {"action": "key", "key": 3, "ms": 80, "target": "HomeToPage1"},
+            {"action": "sleep", "seconds": 3.5},
+        ])
+    else:
+        steps.append({"action": "sleep", "seconds": 1.5})
+    steps.append({"action": "scanout", "label": "home_after"})
+    return {
+        "name": "v6_stage4_app_smoke_preferences",
+        "scenario": "stage4-app-smoke",
+        "target_process": "Preferences",
+        "channel_threshold": 8,
+        "visual_comparisons": [
+            {
+                "name": "home_before_vs_settings_opened",
+                "kind": "diff",
+                "a": "home_before",
+                "b": "settings_opened",
+                "min_pct": float(min_open_diff_pct),
+            },
+            {
+                "name": "home_before_vs_home_after",
+                "kind": "similarity",
+                "a": "home_before",
+                "b": "home_after",
+                "min_pct": float(min_return_similarity_pct),
+            },
+        ],
+        "nonblack_checks": [
+            {
+                "label": "settings_opened",
+                "min_pct": float(min_nonblack_pct),
+            },
+        ],
+        "log_checks": {
+            "metal_m7_sys": True,
+            "require_metal_m7_sys_lines": bool(require_m7_sys_lines),
+            "require_metal_gallium_activity": bool(require_gallium_activity),
+            "max_metal_fallback_total": max_fallback_total,
+        },
+        "steps": steps,
+    }
+
+
 def get_scenario_playbook(scenario: str, **kwargs: Any) -> Dict[str, Any]:
     if scenario == "default":
         return default_selftest_playbook(**kwargs)
@@ -462,6 +558,8 @@ def get_scenario_playbook(scenario: str, **kwargs: Any) -> Dict[str, Any]:
         return playbook_springboard_swipe(**kwargs)
     if scenario == "metal-consumer-probe":
         return playbook_metal_consumer_probe(**kwargs)
+    if scenario == "stage4-app-smoke":
+        return playbook_stage4_app_smoke(**kwargs)
     raise GuardrailError(f"Unknown built-in scenario: {scenario!r}")
 
 
@@ -648,6 +746,24 @@ def compute_pixel_diff_pct(png_a: Path, png_b: Path, channel_threshold: int = 8)
         ):
             changed += 1
     return round(changed * 100.0 / total, 2)
+
+
+def compute_nonblack_pct(png_path: Path, channel_threshold: int = 8) -> float:
+    with Image.open(png_path) as im:
+        raw = im.convert("RGB").tobytes()
+    if len(raw) != PANEL_W * PANEL_H * 3:
+        raise ValueError("PNG must be 720x1280 RGB")
+    total = PANEL_W * PANEL_H
+    nonblack = 0
+    mv = memoryview(raw)
+    for idx in range(0, len(raw), 3):
+        if (
+            mv[idx] >= channel_threshold
+            or mv[idx + 1] >= channel_threshold
+            or mv[idx + 2] >= channel_threshold
+        ):
+            nonblack += 1
+    return round(nonblack * 100.0 / total, 2)
 
 
 def build_contact_sheet(
@@ -914,6 +1030,18 @@ def run_selftest(
             if return_sim < min_return_sim:
                 failures.append(f"return_similarity_below_threshold ({return_sim}% < {min_return_sim}%)")
 
+    nonblack_checks = playbook.get("nonblack_checks")
+    if nonblack_checks:
+        for nb in nonblack_checks:
+            lbl = nb["label"]
+            min_pct = float(nb.get("min_pct", 5.0))
+            nb_pct = compute_nonblack_pct(captured[lbl], thresh)
+            checks[f"{lbl}_nonblack_pct"] = nb_pct
+            checks[f"{lbl}_min_nonblack_pct"] = min_pct
+            banner_parts.append(f"{lbl}_nb={nb_pct}%")
+            if nb_pct < min_pct:
+                failures.append(f"{lbl}_nonblack_below_threshold ({nb_pct}% < {min_pct}%)")
+
     # v5 Serial telemetry checks (WLED Stage 3 duty0 & Metal M7 SYS).
     log_checks = playbook.get("log_checks") or {}
     serial_text = transport.read_serial_log() if hasattr(transport, "read_serial_log") else ""
@@ -993,16 +1121,16 @@ def run_selftest(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="XZ1C scripted touch + multi-frame visual/telemetry self-test (v5)")
+    ap = argparse.ArgumentParser(description="XZ1C scripted touch + multi-frame visual/telemetry self-test (v6)")
     ap.add_argument("--run-dir", type=Path)
     ap.add_argument("--out-dir", type=Path)
     ap.add_argument("--token")
     ap.add_argument("--playbook", type=Path)
     ap.add_argument(
         "--scenario",
-        choices=("default", "settings-brightness", "springboard-swipe", "metal-consumer-probe"),
+        choices=("default", "settings-brightness", "springboard-swipe", "metal-consumer-probe", "stage4-app-smoke"),
         default="default",
-        help="Built-in v5 scenario playbook (ignored if --playbook is provided)",
+        help="Built-in v5/v6 scenario playbook (ignored if --playbook is provided)",
     )
     ap.add_argument(
         "--probe-mode",

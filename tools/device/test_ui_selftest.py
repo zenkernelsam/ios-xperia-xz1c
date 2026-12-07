@@ -18,6 +18,7 @@ from ui_selftest import (
     POWER_KEY_MAX_MS,
     BaseSelftestTransport,
     SerialWorkerQueueTransport,
+    compute_nonblack_pct,
     default_selftest_playbook,
     main as cli_main,
     parse_metal_m7_sys,
@@ -25,6 +26,7 @@ from ui_selftest import (
     playbook_metal_consumer_probe,
     playbook_settings_brightness,
     playbook_springboard_swipe,
+    playbook_stage4_app_smoke,
     resolve_cycle_run_dir,
     run_selftest,
     validate_no_screen_collision,
@@ -204,7 +206,7 @@ class UiSelftestV5Tests(unittest.TestCase):
     ])
 
     def test_v5_version_and_glayout_rev4_coordinates(self):
-        self.assertEqual(HARNESS_VERSION, 5)
+        self.assertGreaterEqual(HARNESS_VERSION, 5)
         self.assertEqual(GLAYOUT_REV4_APPS["Settings"]["page"], 2)
         self.assertEqual((GLAYOUT_REV4_APPS["Settings"]["x"], GLAYOUT_REV4_APPS["Settings"]["y"]), (271, 727))
 
@@ -336,7 +338,7 @@ class UiSelftestV5Tests(unittest.TestCase):
             self.assertEqual(tr.read_serial_log(), "")
             (run_dir / "serial.raw.log").write_text("SWEET WLED SAMPLE duty0=900 duty1=900 fault=0\n", encoding="utf-8")
             self.assertEqual(parse_wled_events(tr.read_serial_log())["distinct_nonzero_duty0"], [900])
-        for sc in ("default", "settings-brightness", "springboard-swipe", "metal-consumer-probe"):
+        for sc in ("default", "settings-brightness", "springboard-swipe", "metal-consumer-probe", "stage4-app-smoke"):
             buf = io.StringIO()
             with redirect_stdout(buf):
                 rc = cli_main(["--scenario", sc, "--dump-playbook"])
@@ -403,6 +405,113 @@ class UiSelftestV5Tests(unittest.TestCase):
             validate_no_screen_collision(run_dir)
             validate_no_screen_collision(run_dir / "cycle-01")
 
+
+
+def _make_black_png(path: Path) -> None:
+    Image.new("RGB", (PANEL_W, PANEL_H), (0, 0, 0)).save(path, format="PNG")
+
+
+class UiSelftestV6Tests(unittest.TestCase):
+    MOCK_STAGE4_M7_SYS_LOG = "\n".join([
+        "L9100: SWEET METAL M7 SYS mode=gallium p=SpringBoard sc_g=2 sc_fb=0 sr_g=14 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
+        "L16400: SWEET METAL M7 SYS mode=gallium p=Preferences sc_g=1 sc_fb=0 sr_g=22 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
+    ])
+
+    def test_v6_version_and_stage4_app_smoke_pass(self):
+        self.assertEqual(HARNESS_VERSION, 6)
+        pb = playbook_stage4_app_smoke(require_m7_sys_lines=True, require_gallium_activity=True, max_fallback_total=0)
+        scanout_labels = [s["label"] for s in pb["steps"] if s["action"] == "scanout"]
+        self.assertEqual(scanout_labels, ["home_before", "settings_opened", "home_after"])
+        self.assertLessEqual(len(scanout_labels), MAX_SCANOUT_FRAMES)
+        self.assertEqual(sum(1 for s in pb["steps"] if s["action"] == "key" and s.get("key") == 0), 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            tr = TelemetryMockTransport(
+                {
+                    "home_before": lambda p: _make_home_png(p, 0),
+                    "settings_opened": _make_settings_brightness_png,
+                    "home_after": lambda p: _make_home_png(p, 175),
+                },
+                serial_log_text=self.MOCK_STAGE4_M7_SYS_LOG,
+            )
+            rep = run_selftest(pb, TOKEN, DeviceSafetyBinding(com_port="COM17"), tr, Path(td), sleep_fn=lambda _: None)
+            self.assertEqual(rep["verdict"], "PASS")
+            self.assertEqual(rep["harness_version"], 6)
+            self.assertGreaterEqual(rep["visual_checks"]["home_before_vs_settings_opened_diff_pct"], 5.0)
+            self.assertGreaterEqual(rep["visual_checks"]["settings_opened_nonblack_pct"], 5.0)
+            self.assertGreaterEqual(rep["visual_checks"]["home_before_vs_home_after_similarity_pct"], 85.0)
+            self.assertIn("tap 271 727 80", tr.commands)
+            self.assertEqual(rep["metal_m7_sys"]["active_gallium_processes"], ["Preferences", "SpringBoard"])
+            self.assertEqual(rep["metal_m7_sys"]["total_fb_sum"], 0)
+
+    def test_stage4_app_smoke_fails_on_black_settings_frame(self):
+        with tempfile.TemporaryDirectory() as td:
+            black_png = Path(td) / "black.png"
+            _make_black_png(black_png)
+            self.assertEqual(compute_nonblack_pct(black_png), 0.0)
+
+            tr = TelemetryMockTransport(
+                {
+                    "home_before": lambda p: _make_home_png(p, 0),
+                    "settings_opened": _make_black_png,
+                    "home_after": lambda p: _make_home_png(p, 160),
+                },
+                serial_log_text=self.MOCK_STAGE4_M7_SYS_LOG,
+            )
+            rep = run_selftest(playbook_stage4_app_smoke(), TOKEN, DeviceSafetyBinding(), tr, Path(td), sleep_fn=lambda _: None)
+            self.assertEqual(rep["verdict"], "FAIL")
+            self.assertEqual(rep["visual_checks"]["settings_opened_nonblack_pct"], 0.0)
+            self.assertTrue(any("settings_opened_nonblack_below_threshold" in f for f in rep["failures"]))
+
+    def test_stage4_app_smoke_fails_on_static_or_broken_home_return(self):
+        with tempfile.TemporaryDirectory() as td:
+            tr_static = TelemetryMockTransport({
+                "home_before": lambda p: _make_home_png(p, 0),
+                "settings_opened": lambda p: _make_home_png(p, 0),
+                "home_after": lambda p: _make_home_png(p, 0),
+            })
+            rep_static = run_selftest(playbook_stage4_app_smoke(), TOKEN, DeviceSafetyBinding(), tr_static, Path(td), sleep_fn=lambda _: None)
+            self.assertEqual(rep_static["verdict"], "FAIL")
+            self.assertTrue(any("home_before_vs_settings_opened_diff_below_threshold" in f for f in rep_static["failures"]))
+
+        with tempfile.TemporaryDirectory() as td:
+            tr_stuck = TelemetryMockTransport({
+                "home_before": lambda p: _make_home_png(p, 0),
+                "settings_opened": _make_settings_brightness_png,
+                "home_after": _make_settings_brightness_png,
+            })
+            rep_stuck = run_selftest(playbook_stage4_app_smoke(), TOKEN, DeviceSafetyBinding(), tr_stuck, Path(td), sleep_fn=lambda _: None)
+            self.assertEqual(rep_stuck["verdict"], "FAIL")
+            self.assertTrue(any("home_before_vs_home_after_similarity_below_threshold" in f for f in rep_stuck["failures"]))
+
+    def test_stage4_app_smoke_guardrails_and_collision_integration(self):
+        with self.assertRaises(GuardrailError):
+            validate_playbook(
+                {"steps": [{"action": "scanout", "label": "home_before"}], "nonblack_checks": [{"label": "missing", "min_pct": 5.0}]},
+                TOKEN,
+                DeviceSafetyBinding(),
+            )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bundle = root / "bundle"
+            bundle.mkdir()
+            (bundle / "artifacts.json").write_text(
+                json.dumps({"artifacts": [{"id": "a", "screen_capture_after_seconds": 150}]}),
+                encoding="utf-8",
+            )
+            run_dir = root / "run"
+            (run_dir / "cycle-01").mkdir(parents=True)
+            (run_dir / "stage-inputs.json").write_text(
+                json.dumps({"bundle": str(bundle), "disable_auto_screen": False}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(GuardrailError):
+                cli_main([
+                    "--run-dir", str(run_dir),
+                    "--out-dir", str(root / "out"),
+                    "--token", TOKEN,
+                    "--scenario", "stage4-app-smoke",
+                ])
 
 if __name__ == "__main__":
     unittest.main()
