@@ -278,13 +278,14 @@ int main(int argc, char **argv)
     if (argc >= 2 && argv[1][0]) {
         SweetQuietConfig def_cfg;
         assert(sweet_quiet_cfg_load_file(argv[1], &def_cfg) == SWEET_QCFG_OK);
-        assert(def_cfg.version == 1u && def_cfg.proc_count == 6u);
+        assert(def_cfg.version == 1u && def_cfg.proc_count == 7u);
         assert(sweet_quiet_cfg_matches(&def_cfg, "fairplayd.H2"));
         assert(sweet_quiet_cfg_matches(&def_cfg, "bluetoothd"));
         assert(sweet_quiet_cfg_matches(&def_cfg, "assetsd"));
         assert(sweet_quiet_cfg_matches(&def_cfg, "KonaSynthesizer"));
         assert(sweet_quiet_cfg_matches(&def_cfg, "MacinTalkAUSP"));
         assert(sweet_quiet_cfg_matches(&def_cfg, "SiriTTSSynthesizerAU"));
+        assert(sweet_quiet_cfg_matches(&def_cfg, "ReportCrash"));
         assert(!sweet_quiet_cfg_matches(&def_cfg, "SpringBoard"));
         assert(!sweet_quiet_cfg_matches(&def_cfg, "backboardd"));
     }

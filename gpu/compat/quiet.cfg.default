@@ -14,3 +14,6 @@ proc=assetsd
 # TTS AudioUnit triple-crashers (59%-80% of all SIGABRT crashes per boot)
 proc=KonaSynthesizer,MacinTalkAUSP,SiriTTSSynthesizerAU
 
+# Suppress ReportCrash AKS storm triggered by NSExtension check-in timeouts
+proc=ReportCrash
+

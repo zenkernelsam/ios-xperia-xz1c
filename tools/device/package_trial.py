@@ -43,16 +43,33 @@ def gallium_backend_environment(word):
 
 CMDLINE_MAX_BYTES=607
 GALLIUM_POSTER_TARGETS=('AegirPoster','PosterBoard','CollectionsPoster','PaperBoard')
+GALLIUM_STAGE3_PROCESSES=('backboardd','CollectionsPoster','PosterBoard','PaperBoard','SpringBoard')
+
+def parse_gallium_poster_targets(value):
+    if isinstance(value,(tuple,list)):items=[str(x).strip() for x in value]
+    else:
+        assert isinstance(value,str) and value.strip(), 'Empty gallium_poster target'
+        items=[part.strip() for part in value.split(',')]
+    assert items and all(item in GALLIUM_POSTER_TARGETS for item in items), f'Unknown gallium_poster target: {value!r}'
+    seen=[]
+    for item in items:
+        if item not in seen:seen.append(item)
+    return tuple(seen)
+
+def gallium_kernel_autoinject_binding(stage,processes):
+    assert stage in ('stage2b','stage3')
+    return {'boot_arg':'sgallium=2' if stage=='stage2b' else 'sgallium=3','stage':stage,'processes':list(processes)}
 
 def validate_gallium_cfg_target(package,target):
     gcfg=package.get('gallium_cfg')
     if not gcfg or gcfg.get('default_backend')=='gallium':
         return
     allowed=gcfg.get('allowed_processes',())
-    assert target in allowed, f'RAM gallium.cfg does not allow {target!r} (allowed={list(allowed)})'
+    targets=(target,) if target=='SpringBoard' else parse_gallium_poster_targets(target)
+    for item in targets:
+        assert item in allowed, f'RAM gallium.cfg does not allow {item!r} (allowed={list(allowed)})'
 
-def gallium_poster_environment(word,target='AegirPoster'):
-    assert word.startswith('sweetenv=') and target in GALLIUM_POSTER_TARGETS
+def _inject_gallium_segment(word,target):
     segments=word[len('sweetenv='):].split(';')
     prefix=target+':DYLD_INSERT_LIBRARIES='
     matches=[i for i,s in enumerate(segments) if s.startswith(target+':')]
@@ -71,6 +88,12 @@ def gallium_poster_environment(word,target='AegirPoster'):
     if 'SWEET_METAL_BACKEND=' not in tail:tail+=',SWEET_METAL_BACKEND=gallium'
     segments[idx]=prefix+':'.join(libs)+tail
     return 'sweetenv='+';'.join(segments)
+
+def gallium_poster_environment(word,target='AegirPoster'):
+    assert word.startswith('sweetenv=')
+    for item in parse_gallium_poster_targets(target):
+        word=_inject_gallium_segment(word,item)
+    return word
 
 def gallium_springboard_environment(word):
     assert word.startswith('sweetenv=')
@@ -266,6 +289,12 @@ def validate_wled_gles_ram(package, binding):
         (REVIEWED_GALLIUM_M15_R2B_TURBO_R2_LIB,
          REVIEWED_GALLIUM_M15_R2B_TURBO_R2_BLOB,
          REVIEWED_GALLIUM_M15_R2B_TURBO_R2_MANIFEST),
+        (REVIEWED_GALLIUM_M15_R2C_RAM_R3_LIB,
+         REVIEWED_GALLIUM_M15_R2C_RAM_R3_BLOB,
+         REVIEWED_GALLIUM_M15_R2C_RAM_R3_MANIFEST),
+        (REVIEWED_GALLIUM_M15_R3_RAM_R4_LIB,
+         REVIEWED_GALLIUM_M15_R3_RAM_R4_BLOB,
+         REVIEWED_GALLIUM_M15_R3_RAM_R4_MANIFEST),
     ), 'v731 GLES9 RAM identity is not admitted'
     if binding['library_sha256']=='d1f5075c0f35eac56f3d1976775700a36da49bc1c6cb84c7493377592aa31a0b':
         assert frontend['ordered_XR_image_barrier_revision']==1
@@ -282,17 +311,17 @@ def validate_wled_gles_ram(package, binding):
         assert frontend['ordered_XR_image_barrier_revision']==3 and frontend['ordered_XR_requires_synchronous_GL_frontend']
         assert frontend['ordered_XR_monotonic_timestamp_wait_and_separate_scratch_cell']
         assert frontend['ordered_XR_first_timestamp_scratch_initialized_by_GPU']
-    if binding['library_sha256'] in ('dc7113a10542c4b8de2036def8373a4574ab2092d17efd1a39e1c224f1bec308','dd3ffb371577fc1f158a59c722e5750db24c41511b2f2ac6732e35846bbc8887','e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e',REVIEWED_GALLIUM_M5_R1_LIB,REVIEWED_GALLIUM_M5_R2_LIB,REVIEWED_GALLIUM_M5_R3_LIB,REVIEWED_GALLIUM_M5_R3B_LIB,REVIEWED_GALLIUM_M5_R3C_LIB,REVIEWED_GALLIUM_M6_R1_LIB,REVIEWED_GALLIUM_M6_R2_LIB,REVIEWED_GALLIUM_M6_R3_LIB,REVIEWED_GALLIUM_M7_R1_LIB,REVIEWED_GALLIUM_M7_R2_LIB,REVIEWED_GALLIUM_M7_R4_LIB,REVIEWED_GALLIUM_M8_R1_LIB,REVIEWED_GALLIUM_M8_R2_LIB,REVIEWED_GALLIUM_M9_R1_LIB,REVIEWED_GALLIUM_M9_R2_LIB,REVIEWED_GALLIUM_M10_R1_LIB,REVIEWED_GALLIUM_M10_R2_LIB,REVIEWED_GALLIUM_M11_R1_LIB,REVIEWED_GALLIUM_M11_R2_LIB,REVIEWED_GALLIUM_M12_R1_LIB,REVIEWED_GALLIUM_M12_R2_LIB,REVIEWED_GALLIUM_M13_LIB,REVIEWED_GALLIUM_M14_LIB,REVIEWED_GALLIUM_M15_R1_LIB,REVIEWED_GALLIUM_M15_R2_LIB,REVIEWED_GALLIUM_M15_R2B_TURBO_LIB,REVIEWED_GALLIUM_M15_R2B_TURBO_R2_LIB):
+    if binding['library_sha256'] in ('dc7113a10542c4b8de2036def8373a4574ab2092d17efd1a39e1c224f1bec308','dd3ffb371577fc1f158a59c722e5750db24c41511b2f2ac6732e35846bbc8887','e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e',REVIEWED_GALLIUM_M5_R1_LIB,REVIEWED_GALLIUM_M5_R2_LIB,REVIEWED_GALLIUM_M5_R3_LIB,REVIEWED_GALLIUM_M5_R3B_LIB,REVIEWED_GALLIUM_M5_R3C_LIB,REVIEWED_GALLIUM_M6_R1_LIB,REVIEWED_GALLIUM_M6_R2_LIB,REVIEWED_GALLIUM_M6_R3_LIB,REVIEWED_GALLIUM_M7_R1_LIB,REVIEWED_GALLIUM_M7_R2_LIB,REVIEWED_GALLIUM_M7_R4_LIB,REVIEWED_GALLIUM_M8_R1_LIB,REVIEWED_GALLIUM_M8_R2_LIB,REVIEWED_GALLIUM_M9_R1_LIB,REVIEWED_GALLIUM_M9_R2_LIB,REVIEWED_GALLIUM_M10_R1_LIB,REVIEWED_GALLIUM_M10_R2_LIB,REVIEWED_GALLIUM_M11_R1_LIB,REVIEWED_GALLIUM_M11_R2_LIB,REVIEWED_GALLIUM_M12_R1_LIB,REVIEWED_GALLIUM_M12_R2_LIB,REVIEWED_GALLIUM_M13_LIB,REVIEWED_GALLIUM_M14_LIB,REVIEWED_GALLIUM_M15_R1_LIB,REVIEWED_GALLIUM_M15_R2_LIB,REVIEWED_GALLIUM_M15_R2B_TURBO_LIB,REVIEWED_GALLIUM_M15_R2B_TURBO_R2_LIB,REVIEWED_GALLIUM_M15_R2C_RAM_R3_LIB,REVIEWED_GALLIUM_M15_R3_RAM_R4_LIB):
         assert frontend['ordered_XR_image_barrier_revision']==4 and frontend['ordered_XR_requires_synchronous_GL_frontend']
         assert frontend['ordered_XR_monotonic_timestamp_wait_and_separate_scratch_cell']
         assert frontend['ordered_XR_first_timestamp_scratch_initialized_by_GPU']
         assert frontend['ordered_XR_dense_driver_images_resolved_from_linked_GL_program']
         assert frontend['ordered_XR_unknown_images_SSBO_writes_or_atomics_use_original_barrier']
-    if binding['library_sha256'] in ('dd3ffb371577fc1f158a59c722e5750db24c41511b2f2ac6732e35846bbc8887','e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e',REVIEWED_GALLIUM_M5_R1_LIB,REVIEWED_GALLIUM_M5_R2_LIB,REVIEWED_GALLIUM_M5_R3_LIB,REVIEWED_GALLIUM_M5_R3B_LIB,REVIEWED_GALLIUM_M5_R3C_LIB,REVIEWED_GALLIUM_M6_R1_LIB,REVIEWED_GALLIUM_M6_R2_LIB,REVIEWED_GALLIUM_M6_R3_LIB,REVIEWED_GALLIUM_M7_R1_LIB,REVIEWED_GALLIUM_M7_R2_LIB,REVIEWED_GALLIUM_M7_R4_LIB,REVIEWED_GALLIUM_M8_R1_LIB,REVIEWED_GALLIUM_M8_R2_LIB,REVIEWED_GALLIUM_M9_R1_LIB,REVIEWED_GALLIUM_M9_R2_LIB,REVIEWED_GALLIUM_M10_R1_LIB,REVIEWED_GALLIUM_M10_R2_LIB,REVIEWED_GALLIUM_M11_R1_LIB,REVIEWED_GALLIUM_M11_R2_LIB,REVIEWED_GALLIUM_M12_R1_LIB,REVIEWED_GALLIUM_M12_R2_LIB,REVIEWED_GALLIUM_M13_LIB,REVIEWED_GALLIUM_M14_LIB,REVIEWED_GALLIUM_M15_R1_LIB,REVIEWED_GALLIUM_M15_R2_LIB,REVIEWED_GALLIUM_M15_R2B_TURBO_LIB,REVIEWED_GALLIUM_M15_R2B_TURBO_R2_LIB):
+    if binding['library_sha256'] in ('dd3ffb371577fc1f158a59c722e5750db24c41511b2f2ac6732e35846bbc8887','e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e',REVIEWED_GALLIUM_M5_R1_LIB,REVIEWED_GALLIUM_M5_R2_LIB,REVIEWED_GALLIUM_M5_R3_LIB,REVIEWED_GALLIUM_M5_R3B_LIB,REVIEWED_GALLIUM_M5_R3C_LIB,REVIEWED_GALLIUM_M6_R1_LIB,REVIEWED_GALLIUM_M6_R2_LIB,REVIEWED_GALLIUM_M6_R3_LIB,REVIEWED_GALLIUM_M7_R1_LIB,REVIEWED_GALLIUM_M7_R2_LIB,REVIEWED_GALLIUM_M7_R4_LIB,REVIEWED_GALLIUM_M8_R1_LIB,REVIEWED_GALLIUM_M8_R2_LIB,REVIEWED_GALLIUM_M9_R1_LIB,REVIEWED_GALLIUM_M9_R2_LIB,REVIEWED_GALLIUM_M10_R1_LIB,REVIEWED_GALLIUM_M10_R2_LIB,REVIEWED_GALLIUM_M11_R1_LIB,REVIEWED_GALLIUM_M11_R2_LIB,REVIEWED_GALLIUM_M12_R1_LIB,REVIEWED_GALLIUM_M12_R2_LIB,REVIEWED_GALLIUM_M13_LIB,REVIEWED_GALLIUM_M14_LIB,REVIEWED_GALLIUM_M15_R1_LIB,REVIEWED_GALLIUM_M15_R2_LIB,REVIEWED_GALLIUM_M15_R2B_TURBO_LIB,REVIEWED_GALLIUM_M15_R2B_TURBO_R2_LIB,REVIEWED_GALLIUM_M15_R2C_RAM_R3_LIB,REVIEWED_GALLIUM_M15_R3_RAM_R4_LIB):
         validate_callee_compiler_binding(frontend)
-    if binding['library_sha256'] in ('e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e',REVIEWED_GALLIUM_M5_R1_LIB,REVIEWED_GALLIUM_M5_R2_LIB,REVIEWED_GALLIUM_M5_R3_LIB,REVIEWED_GALLIUM_M5_R3B_LIB,REVIEWED_GALLIUM_M5_R3C_LIB,REVIEWED_GALLIUM_M6_R1_LIB,REVIEWED_GALLIUM_M6_R2_LIB,REVIEWED_GALLIUM_M6_R3_LIB,REVIEWED_GALLIUM_M7_R1_LIB,REVIEWED_GALLIUM_M7_R2_LIB,REVIEWED_GALLIUM_M7_R4_LIB,REVIEWED_GALLIUM_M8_R1_LIB,REVIEWED_GALLIUM_M8_R2_LIB,REVIEWED_GALLIUM_M9_R1_LIB,REVIEWED_GALLIUM_M9_R2_LIB,REVIEWED_GALLIUM_M10_R1_LIB,REVIEWED_GALLIUM_M10_R2_LIB,REVIEWED_GALLIUM_M11_R1_LIB,REVIEWED_GALLIUM_M11_R2_LIB,REVIEWED_GALLIUM_M12_R1_LIB,REVIEWED_GALLIUM_M12_R2_LIB,REVIEWED_GALLIUM_M13_LIB,REVIEWED_GALLIUM_M14_LIB,REVIEWED_GALLIUM_M15_R1_LIB,REVIEWED_GALLIUM_M15_R2_LIB,REVIEWED_GALLIUM_M15_R2B_TURBO_LIB,REVIEWED_GALLIUM_M15_R2B_TURBO_R2_LIB):
+    if binding['library_sha256'] in ('e7cf76d676f9211e3f87bf8ae8c420dc590488cd51e8f711a7c0b66ec01c0c2e',REVIEWED_GALLIUM_M5_R1_LIB,REVIEWED_GALLIUM_M5_R2_LIB,REVIEWED_GALLIUM_M5_R3_LIB,REVIEWED_GALLIUM_M5_R3B_LIB,REVIEWED_GALLIUM_M5_R3C_LIB,REVIEWED_GALLIUM_M6_R1_LIB,REVIEWED_GALLIUM_M6_R2_LIB,REVIEWED_GALLIUM_M6_R3_LIB,REVIEWED_GALLIUM_M7_R1_LIB,REVIEWED_GALLIUM_M7_R2_LIB,REVIEWED_GALLIUM_M7_R4_LIB,REVIEWED_GALLIUM_M8_R1_LIB,REVIEWED_GALLIUM_M8_R2_LIB,REVIEWED_GALLIUM_M9_R1_LIB,REVIEWED_GALLIUM_M9_R2_LIB,REVIEWED_GALLIUM_M10_R1_LIB,REVIEWED_GALLIUM_M10_R2_LIB,REVIEWED_GALLIUM_M11_R1_LIB,REVIEWED_GALLIUM_M11_R2_LIB,REVIEWED_GALLIUM_M12_R1_LIB,REVIEWED_GALLIUM_M12_R2_LIB,REVIEWED_GALLIUM_M13_LIB,REVIEWED_GALLIUM_M14_LIB,REVIEWED_GALLIUM_M15_R1_LIB,REVIEWED_GALLIUM_M15_R2_LIB,REVIEWED_GALLIUM_M15_R2B_TURBO_LIB,REVIEWED_GALLIUM_M15_R2B_TURBO_R2_LIB,REVIEWED_GALLIUM_M15_R2C_RAM_R3_LIB,REVIEWED_GALLIUM_M15_R3_RAM_R4_LIB):
         validate_ca_current_slots_binding(frontend)
-    if binding['blob_sha256'] in (REVIEWED_WALLPAPER_SHIM_R1_BLOB,REVIEWED_GALLIUM_M5_R1_BLOB,REVIEWED_GALLIUM_M5_R2_BLOB,REVIEWED_GALLIUM_M5_R3_BLOB,REVIEWED_GALLIUM_M5_R3B_BLOB,REVIEWED_GALLIUM_M5_R3C_BLOB,REVIEWED_GALLIUM_M6_R1_BLOB,REVIEWED_GALLIUM_M6_R2_BLOB,REVIEWED_GALLIUM_M6_R3_BLOB,REVIEWED_GALLIUM_M7_R1_BLOB,REVIEWED_GALLIUM_M7_R2_BLOB,REVIEWED_GALLIUM_M7_R4_BLOB,REVIEWED_GALLIUM_M8_R1_BLOB,REVIEWED_GALLIUM_M8_R2_BLOB,REVIEWED_GALLIUM_M9_R1_BLOB,REVIEWED_GALLIUM_M9_R2_BLOB,REVIEWED_GALLIUM_M10_R1_BLOB,REVIEWED_GALLIUM_M10_R2_BLOB,REVIEWED_GALLIUM_M11_R1_BLOB,REVIEWED_GALLIUM_M11_R2_BLOB,REVIEWED_GALLIUM_M12_R1_BLOB,REVIEWED_GALLIUM_M12_R2_BLOB,REVIEWED_GALLIUM_M13_BLOB,REVIEWED_GALLIUM_M14_BLOB,REVIEWED_GALLIUM_M15_R1_BLOB,REVIEWED_GALLIUM_M15_R2_BLOB,REVIEWED_GALLIUM_M15_R2B_TURBO_BLOB,REVIEWED_GALLIUM_M15_R2B_TURBO_R2_BLOB):
+    if binding['blob_sha256'] in (REVIEWED_WALLPAPER_SHIM_R1_BLOB,REVIEWED_GALLIUM_M5_R1_BLOB,REVIEWED_GALLIUM_M5_R2_BLOB,REVIEWED_GALLIUM_M5_R3_BLOB,REVIEWED_GALLIUM_M5_R3B_BLOB,REVIEWED_GALLIUM_M5_R3C_BLOB,REVIEWED_GALLIUM_M6_R1_BLOB,REVIEWED_GALLIUM_M6_R2_BLOB,REVIEWED_GALLIUM_M6_R3_BLOB,REVIEWED_GALLIUM_M7_R1_BLOB,REVIEWED_GALLIUM_M7_R2_BLOB,REVIEWED_GALLIUM_M7_R4_BLOB,REVIEWED_GALLIUM_M8_R1_BLOB,REVIEWED_GALLIUM_M8_R2_BLOB,REVIEWED_GALLIUM_M9_R1_BLOB,REVIEWED_GALLIUM_M9_R2_BLOB,REVIEWED_GALLIUM_M10_R1_BLOB,REVIEWED_GALLIUM_M10_R2_BLOB,REVIEWED_GALLIUM_M11_R1_BLOB,REVIEWED_GALLIUM_M11_R2_BLOB,REVIEWED_GALLIUM_M12_R1_BLOB,REVIEWED_GALLIUM_M12_R2_BLOB,REVIEWED_GALLIUM_M13_BLOB,REVIEWED_GALLIUM_M14_BLOB,REVIEWED_GALLIUM_M15_R1_BLOB,REVIEWED_GALLIUM_M15_R2_BLOB,REVIEWED_GALLIUM_M15_R2B_TURBO_BLOB,REVIEWED_GALLIUM_M15_R2B_TURBO_R2_BLOB,REVIEWED_GALLIUM_M15_R2C_RAM_R3_BLOB,REVIEWED_GALLIUM_M15_R3_RAM_R4_BLOB):
         assert package.get('wallpaper_shim_alias_w_verified') is True
         wshim=package['wallpaper_shim_binding']
         assert wshim['revision']==1 and wshim['target_process']=='CollectionsPoster'
@@ -396,6 +425,12 @@ REVIEWED_GALLIUM_M15_R2B_TURBO_MANIFEST='830c06ba019040022b8336fbeefec7129ce2809
 REVIEWED_GALLIUM_M15_R2B_TURBO_R2_LIB='481447325401ecab26122bd3c74b1a304e0d2d40050c42a023adfc47de5cf4eb'
 REVIEWED_GALLIUM_M15_R2B_TURBO_R2_BLOB='14659eac8edae19fde75097cff6aa406cb6223c655c172474ba11be741a7b114'
 REVIEWED_GALLIUM_M15_R2B_TURBO_R2_MANIFEST='d49302052a9d00844cf8cb2442e9421c666edbcd0abae70fef90502375da20dd'
+REVIEWED_GALLIUM_M15_R2C_RAM_R3_LIB='1ffdbc941ac1060aa2783fec2ccd5c5d8f603f98d60c8fb8be450814139bcbff'
+REVIEWED_GALLIUM_M15_R2C_RAM_R3_BLOB='a39d5e94bce57933628e59d8f97586f09b1a5c5f4d60b7db1aa294d8f45ebe25'
+REVIEWED_GALLIUM_M15_R2C_RAM_R3_MANIFEST='c47054d1178b23d81c1f6f04d953f8f4c86e27870a843cd4331554f51122cbd5'
+REVIEWED_GALLIUM_M15_R3_RAM_R4_LIB='0b127fb7e978004d072a2333314aa8a989d978e0feb5ed29d3494d738e15500b'
+REVIEWED_GALLIUM_M15_R3_RAM_R4_BLOB='45e608dd9e1015f0e113cd550ef5c79f4466cd6b787ebfd2aa74c3a1281ea9cc'
+REVIEWED_GALLIUM_M15_R3_RAM_R4_MANIFEST='f1c222a80441e029427bd541e4957a06e0993e1f804a21a091f062db325c315b'
 
 def validate_wled_gpu_ram(package, binding):
     if package.get('exception_observer',{}).get('poster_container_snapshot_revision'):
@@ -868,20 +903,33 @@ def validate_wled_gpu_record(record, package, binding):
     expected_env='sweetenv=backboardd:'+backboard+spring+aegir
     if len(record['cmdline'].encode())>CMDLINE_MAX_BYTES:
         raise CommandTooLong(f"v731 GPU command uses {len(record['cmdline'].encode())} bytes; limit is {CMDLINE_MAX_BYTES}")
-    if package.get('wallpaper_shim_binding') and not record.get('gallium_springboard') and record.get('gallium_poster') in (None,'CollectionsPoster'):
+    autoinject=record.get('gallium_kernel_autoinject')
+    poster_targets=parse_gallium_poster_targets(record['gallium_poster']) if record.get('gallium_poster') else ()
+    if package.get('wallpaper_shim_binding') and ((not record.get('gallium_springboard') and (not poster_targets or 'CollectionsPoster' in poster_targets)) or autoinject or record.get('gallium_stage3')):
         expected_env=wallpaper_shim_environment(expected_env)
     if record.get('metal_backend_mode')=='gallium':
         expected_env=gallium_backend_environment(expected_env)
-    if record.get('gallium_springboard'):
-        assert record.get('metal_backend_mode')=='gallium', 'gallium_springboard requires metal_backend_mode=gallium'
-        assert not record.get('gallium_poster'), 'gallium_springboard and gallium_poster are mutually exclusive'
-        validate_gallium_cfg_target(package,'SpringBoard')
-        expected_env=gallium_springboard_environment(expected_env)
-    if record.get('gallium_poster'):
-        assert record.get('metal_backend_mode')=='gallium', 'gallium_poster requires metal_backend_mode=gallium'
-        assert record['gallium_poster'] in GALLIUM_POSTER_TARGETS, 'Unknown gallium_poster target'
-        validate_gallium_cfg_target(package,record['gallium_poster'])
-        expected_env=gallium_poster_environment(expected_env,record['gallium_poster'])
+    if autoinject:
+        assert record.get('version',0)>=PERIPH_V740_VERSION and record.get('metal_backend_mode')=='gallium'
+        boot_arg=autoinject.get('boot_arg')
+        assert boot_arg in record['cmdline'].split(), f'Missing kernel gallium autoinject boot-arg {boot_arg!r}'
+        if autoinject.get('stage')=='stage3':
+            assert record.get('gallium_springboard') and record.get('gallium_stage3') and boot_arg=='sgallium=3'
+            for proc in GALLIUM_STAGE3_PROCESSES:
+                if proc!='backboardd':validate_gallium_cfg_target(package,proc)
+        else:
+            assert autoinject.get('stage')=='stage2b' and poster_targets and boot_arg=='sgallium=2'
+            validate_gallium_cfg_target(package,poster_targets)
+    else:
+        if record.get('gallium_springboard'):
+            assert record.get('metal_backend_mode')=='gallium', 'gallium_springboard requires metal_backend_mode=gallium'
+            assert not record.get('gallium_poster'), 'gallium_springboard and gallium_poster are mutually exclusive'
+            validate_gallium_cfg_target(package,'SpringBoard')
+            expected_env=gallium_springboard_environment(expected_env)
+        if record.get('gallium_poster'):
+            assert record.get('metal_backend_mode')=='gallium', 'gallium_poster requires metal_backend_mode=gallium'
+            validate_gallium_cfg_target(package,poster_targets)
+            expected_env=gallium_poster_environment(expected_env,poster_targets)
     if record.get('geo_safearea_enabled'):
         expected_env=geo_safearea_environment(expected_env)
     assert record.get('wallpaper_shim_binding')==package.get('wallpaper_shim_binding')
@@ -979,18 +1027,23 @@ def baseline(name,folder):
     reference=adt.serialize(tree)
     assert sha(reference)=='257076987411b50f037f70bf97524fae56ac2965e773c1bb8678d05d45480ba6'
     return raw,payload,reference,blob_data,payload[72:680].split(b'\0',1)[0].decode(),raw[4096:4096+ks]
-def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interval=None,screen_evidence=False,thread_sample=False,screen_after=None,idle_sample=False,swipe_once=False,display_profile=None,native_grid_mode=None,gallium_backend=False,gallium_springboard=False,gallium_poster=None,observe_seconds=None,fb_30hz=False,fast_touch_delay=None,quiet_cfg=False,geo_safearea=False):
+def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interval=None,screen_evidence=False,thread_sample=False,screen_after=None,idle_sample=False,swipe_once=False,display_profile=None,native_grid_mode=None,gallium_backend=False,gallium_springboard=False,gallium_poster=None,observe_seconds=None,fb_30hz=False,fast_touch_delay=None,quiet_cfg=False,geo_safearea=False,gallium_stage3=False):
     if fast_touch_delay is not None:
         assert type(fast_touch_delay) is int and UX_TURBO_TOUCH_DELAY_MIN<=fast_touch_delay<=UX_TURBO_TOUCH_DELAY_MAX, '--fast-touch-delay must be in [1, 60]'
     if quiet_cfg:
         assert ram_package and mode in ('ramcpu','gpu'), '--quiet-cfg requires --ram-package in ramcpu/gpu mode'
     if geo_safearea:
         assert mode=='gpu' and display_profile=='xz1c-native-2x' and ram_package, '--geo-safearea requires gpu mode with --display-profile xz1c-native-2x'
+    if gallium_stage3:
+        assert mode=='gpu' and gallium_backend and version>=PERIPH_V740_VERSION, '--gallium-stage3 requires --mode gpu, --gallium-backend, and --version >= 740'
+        gallium_springboard=True
     if gallium_springboard:
         assert mode=='gpu' and gallium_backend, '--gallium-springboard requires --mode gpu and --gallium-backend'
+    poster_targets=()
     if gallium_poster is not None:
         assert mode=='gpu' and gallium_backend and not gallium_springboard, '--gallium-poster requires --mode gpu and --gallium-backend (mutually exclusive with --gallium-springboard)'
-        assert gallium_poster in GALLIUM_POSTER_TARGETS, 'Unsupported --gallium-poster target'
+        poster_targets=parse_gallium_poster_targets(gallium_poster)
+        gallium_poster=','.join(poster_targets)
     assert not (thread_sample and idle_sample), 'Only one reviewed sample trigger can be selected'
     if swipe_once:
         assert mode=='gpu' and screen_evidence and version>=730 and ram_package and screen_after==150
@@ -1065,10 +1118,10 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
             words.append('sweetnull='+','.join(observer_log_binding(package)['processes']))
         if mode=='gpu' and package.get('wallpaper_shim_binding'):
             words=[w for w in words if w not in ('sweetgpuasync=1','-noprogress','keepsyms=1')]
-            if not gallium_springboard and gallium_poster in (None,'CollectionsPoster'):
+            if (not gallium_springboard and (not poster_targets or 'CollectionsPoster' in poster_targets)) or len(poster_targets)>1 or gallium_stage3:
                 words=[wallpaper_shim_environment(w) if w.startswith('sweetenv=') else w for w in words]
         if mode=='gpu' and gallium_backend:
-            assert library_binding['blob_sha256'] in (REVIEWED_GALLIUM_M5_R1_BLOB,REVIEWED_GALLIUM_M5_R2_BLOB,REVIEWED_GALLIUM_M5_R3_BLOB,REVIEWED_GALLIUM_M5_R3B_BLOB,REVIEWED_GALLIUM_M5_R3C_BLOB,REVIEWED_GALLIUM_M6_R1_BLOB,REVIEWED_GALLIUM_M6_R2_BLOB,REVIEWED_GALLIUM_M6_R3_BLOB,REVIEWED_GALLIUM_M7_R1_BLOB,REVIEWED_GALLIUM_M7_R2_BLOB,REVIEWED_GALLIUM_M7_R4_BLOB,REVIEWED_GALLIUM_M8_R1_BLOB,REVIEWED_GALLIUM_M8_R2_BLOB,REVIEWED_GALLIUM_M9_R1_BLOB,REVIEWED_GALLIUM_M9_R2_BLOB,REVIEWED_GALLIUM_M10_R1_BLOB,REVIEWED_GALLIUM_M10_R2_BLOB,REVIEWED_GALLIUM_M11_R1_BLOB,REVIEWED_GALLIUM_M11_R2_BLOB,REVIEWED_GALLIUM_M12_R1_BLOB,REVIEWED_GALLIUM_M12_R2_BLOB,REVIEWED_GALLIUM_M13_BLOB,REVIEWED_GALLIUM_M14_BLOB,REVIEWED_GALLIUM_M15_R1_BLOB,REVIEWED_GALLIUM_M15_R2_BLOB,REVIEWED_GALLIUM_M15_R2B_TURBO_BLOB,REVIEWED_GALLIUM_M15_R2B_TURBO_R2_BLOB), 'Gallium backend requires reviewed Gallium M5..M15-r2b RAM'
+            assert library_binding['blob_sha256'] in (REVIEWED_GALLIUM_M5_R1_BLOB,REVIEWED_GALLIUM_M5_R2_BLOB,REVIEWED_GALLIUM_M5_R3_BLOB,REVIEWED_GALLIUM_M5_R3B_BLOB,REVIEWED_GALLIUM_M5_R3C_BLOB,REVIEWED_GALLIUM_M6_R1_BLOB,REVIEWED_GALLIUM_M6_R2_BLOB,REVIEWED_GALLIUM_M6_R3_BLOB,REVIEWED_GALLIUM_M7_R1_BLOB,REVIEWED_GALLIUM_M7_R2_BLOB,REVIEWED_GALLIUM_M7_R4_BLOB,REVIEWED_GALLIUM_M8_R1_BLOB,REVIEWED_GALLIUM_M8_R2_BLOB,REVIEWED_GALLIUM_M9_R1_BLOB,REVIEWED_GALLIUM_M9_R2_BLOB,REVIEWED_GALLIUM_M10_R1_BLOB,REVIEWED_GALLIUM_M10_R2_BLOB,REVIEWED_GALLIUM_M11_R1_BLOB,REVIEWED_GALLIUM_M11_R2_BLOB,REVIEWED_GALLIUM_M12_R1_BLOB,REVIEWED_GALLIUM_M12_R2_BLOB,REVIEWED_GALLIUM_M13_BLOB,REVIEWED_GALLIUM_M14_BLOB,REVIEWED_GALLIUM_M15_R1_BLOB,REVIEWED_GALLIUM_M15_R2_BLOB,REVIEWED_GALLIUM_M15_R2B_TURBO_BLOB,REVIEWED_GALLIUM_M15_R2B_TURBO_R2_BLOB,REVIEWED_GALLIUM_M15_R2C_RAM_R3_BLOB,REVIEWED_GALLIUM_M15_R3_RAM_R4_BLOB), 'Gallium backend requires reviewed Gallium M5..M15-r3 RAM'
             words=[gallium_backend_environment(w) if w.startswith('sweetenv=') else w for w in words]
     if screen_evidence:
         assert version>=730, 'Full screenshots require the separately audited v730 reader'
@@ -1086,14 +1139,26 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
         assert mode=='gpu' and geometry and package['geocompat_build_binding']['revision'] in (3,4) and screen_evidence
     if mode=='gpu' and geometry and package.get('geocompat_build_binding',{}).get('revision') in (3,4):
         words,grid_control=apply_grid_control(words,native_grid_mode or 'fitted')
-    if mode=='gpu' and gallium_springboard:
+    gallium_autoinject=None
+    if mode=='gpu' and gallium_stage3:
+        for proc in GALLIUM_STAGE3_PROCESSES:
+            if proc!='backboardd':validate_gallium_cfg_target(package,proc)
+        words=[w for w in words if w!='sweetrmi4delay=60']
+        words.append('sgallium=3')
+        gallium_autoinject=gallium_kernel_autoinject_binding('stage3',GALLIUM_STAGE3_PROCESSES)
+    elif mode=='gpu' and gallium_springboard:
         validate_gallium_cfg_target(package,'SpringBoard')
         words=[gallium_springboard_environment(w) if w.startswith('sweetenv=') else w for w in words]
     if mode=='gpu' and gallium_poster:
-        validate_gallium_cfg_target(package,gallium_poster)
+        validate_gallium_cfg_target(package,poster_targets)
         # rmi_thread defaults to 45s when sweetrmi4delay is omitted; reclaim 18B for poster sweetenv within 607B.
         words=[w for w in words if w!='sweetrmi4delay=60']
-        words=[gallium_poster_environment(w,gallium_poster) if w.startswith('sweetenv=') else w for w in words]
+        if len(poster_targets)>1:
+            assert version>=PERIPH_V740_VERSION, 'Multi-target --gallium-poster requires --version >= 740 kernel autoinject'
+            words.append('sgallium=2')
+            gallium_autoinject=gallium_kernel_autoinject_binding('stage2b',poster_targets)
+        else:
+            words=[gallium_poster_environment(w,poster_targets) if w.startswith('sweetenv=') else w for w in words]
     if fb_30hz:
         words=apply_fb_30hz(words)
     if fast_touch_delay is not None:
@@ -1122,7 +1187,7 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
         try:
             words=display_compact(words,compact_numeric_ones,zero_omissions=zero_omissions)
         except CommandTooLong:
-            fitted=compact_fitted(words,grid_control,package) if grid_control and (observer_log_binding(package) or gallium_poster) else None
+            fitted=compact_fitted(words,grid_control,package) if grid_control and (observer_log_binding(package) or gallium_poster or gallium_springboard) else None
             if fitted is None:raise
             words,grid_control=fitted
             compact_numeric_ones=original_ones;zero_omissions=[]
@@ -1173,7 +1238,9 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
         if 'wallpaper_shim_binding' in package:m['wallpaper_shim_binding']=package['wallpaper_shim_binding']
         if mode=='gpu' and gallium_backend:m['metal_backend_mode']='gallium'
         if mode=='gpu' and gallium_springboard:m['gallium_springboard']=True
+        if mode=='gpu' and gallium_stage3:m['gallium_stage3']=True
         if mode=='gpu' and gallium_poster:m['gallium_poster']=gallium_poster
+        if mode=='gpu' and gallium_autoinject:m['gallium_kernel_autoinject']=gallium_autoinject
         if mode=='gpu' and (gallium_springboard or gallium_poster) and package.get('gallium_cfg'):m['gallium_cfg_binding']=package['gallium_cfg']
         if quiet_cfg:m['quiet_cfg_binding']=package['quiet_cfg']
         if geo_safearea:m['geo_safearea_enabled']=True
@@ -1387,12 +1454,13 @@ if __name__=='__main__':
     p.add_argument('--native-grid-mode',choices=['original','fitted'],help='Explicit original six-row or fitted native grid, using the exact revision3/4 helper')
     p.add_argument('--gallium-backend',action='store_true',help='Opt-in SWEET_METAL_BACKEND=gallium for Adreno 540 Gallium M5 live smoke')
     p.add_argument('--gallium-springboard',action='store_true',help='Opt-in SpringBoard /dev/sglram/m + SWEET_METAL_BACKEND=gallium injection for M7 SYS observation (requires --gallium-backend)')
-    p.add_argument('--gallium-poster',nargs='?',const='AegirPoster',choices=GALLIUM_POSTER_TARGETS,help='Opt-in real iOS 16 poster process /dev/sglram/m + SWEET_METAL_BACKEND=gallium injection for M7-r5 observation (requires --gallium-backend; defaults to AegirPoster)')
+    p.add_argument('--gallium-poster',nargs='?',const='AegirPoster',help='Opt-in real iOS 16 poster process (single or comma-separated, e.g. PosterBoard,PaperBoard) /dev/sglram/m + SWEET_METAL_BACKEND=gallium injection (requires --gallium-backend)')
+    p.add_argument('--gallium-stage3',action='store_true',help='Opt-in Stage 3 full system Gallium rollout (backboardd+CollectionsPoster+PosterBoard+PaperBoard+SpringBoard via sgallium=3 on v740+)')
     p.add_argument('--observe-seconds',type=int,help='Optional observation window override in seconds [240..360] (e.g. 270 for 150s full-wallpaper serial scanout + 30s stable window)')
     p.add_argument('--fb-30hz',action='store_true',help='Opt-in UX Turbo: remove sweetfb_hz=10 to run native 30 Hz framebuffer refresh (-13 B cmdline)')
     p.add_argument('--fast-touch-delay',type=int,help='Opt-in UX Turbo: override sweetrmi4delay=60 to <sec> in [1..60] (e.g. 10 or 5)')
     p.add_argument('--quiet-cfg',action='store_true',help='Opt-in UX Turbo: require and bind read-only /dev/sglram/quiet.cfg + quiet_stub.dylib (0 B cmdline)')
     p.add_argument('--geo-safearea',action='store_true',help='Opt-in UX Turbo: inject GEO_SAFEAREA=1 into SpringBoard to reclaim 94 px flat-screen safe area')
     a=p.parse_args();out=Path(a.output).resolve();assert out.is_relative_to(ROOT/'build') and not out.exists();out.mkdir(parents=True)
-    m=prepare(a.mode,Path(a.kernel),Path(a.baselines),out,a.version,a.ram_package,a.owner_interval,a.screen_evidence,a.thread_sample,a.screen_after,a.idle_sample,a.swipe_once,a.display_profile,a.native_grid_mode,a.gallium_backend,a.gallium_springboard,a.gallium_poster,a.observe_seconds,a.fb_30hz,a.fast_touch_delay,a.quiet_cfg,a.geo_safearea)
+    m=prepare(a.mode,Path(a.kernel),Path(a.baselines),out,a.version,a.ram_package,a.owner_interval,a.screen_evidence,a.thread_sample,a.screen_after,a.idle_sample,a.swipe_once,a.display_profile,a.native_grid_mode,a.gallium_backend,a.gallium_springboard,a.gallium_poster,a.observe_seconds,a.fb_30hz,a.fast_touch_delay,a.quiet_cfg,a.geo_safearea,a.gallium_stage3)
     print(json.dumps({k:m[k] for k in ('trial_mode','token','kernel_sha256','sha256','cmdline_bytes')}))

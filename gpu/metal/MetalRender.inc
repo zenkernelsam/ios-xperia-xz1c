@@ -459,6 +459,16 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index{[self setBuffer:buffer offset:offset index:index dictionary:_vertexBuffers];}
 - (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index{[self setBuffer:buffer offset:offset index:index dictionary:_fragmentBuffers];}
+- (void)setVertexBuffers:(const id<MTLBuffer> *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range
+{
+    if(_ended || !buffers || !offsets || range.location>=8 || range.length>8-range.location)return;
+    for(NSUInteger i=0;i<range.length;++i)[self setVertexBuffer:buffers[i] offset:offsets[i] atIndex:range.location+i];
+}
+- (void)setFragmentBuffers:(const id<MTLBuffer> *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range
+{
+    if(_ended || !buffers || !offsets || range.location>=8 || range.length>8-range.location)return;
+    for(NSUInteger i=0;i<range.length;++i)[self setFragmentBuffer:buffers[i] offset:offsets[i] atIndex:range.location+i];
+}
 - (void)setBytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index dictionary:(NSMutableDictionary *)dictionary
 {
     if(_ended || index>=8 || !bytes || !length || length>SWEET_MG_INLINE_BYTES_MAX)
@@ -480,12 +490,34 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
     if(texture)dictionary[@(index)]=texture;else [dictionary removeObjectForKey:@(index)];}
 - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index{[self setTexture:texture index:index dictionary:_vertexTextures];}
 - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index{[self setTexture:texture index:index dictionary:_fragmentTextures];}
+- (void)setVertexTextures:(const id<MTLTexture> *)textures withRange:(NSRange)range
+{
+    if(_ended || !textures || range.location>=16 || range.length>16-range.location)return;
+    for(NSUInteger i=0;i<range.length;++i)[self setVertexTexture:textures[i] atIndex:range.location+i];
+}
+- (void)setFragmentTextures:(const id<MTLTexture> *)textures withRange:(NSRange)range
+{
+    if(_ended || !textures || range.location>=16 || range.length>16-range.location)return;
+    for(NSUInteger i=0;i<range.length;++i)[self setFragmentTexture:textures[i] atIndex:range.location+i];
+}
 - (void)setSampler:(id<MTLSamplerState>)sampler index:(NSUInteger)index dictionary:(NSMutableDictionary *)dictionary
 {if(_ended || index>=8 || (sampler && (![sampler isKindOfClass:[SweetMTLSampler class]] || sampler.device!=self.device)))
     [NSException raise:NSInvalidArgumentException format:@"Invalid Metal sampler owner/index"];
     if(sampler)dictionary[@(index)]=sampler;else [dictionary removeObjectForKey:@(index)];}
 - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index{[self setSampler:sampler index:index dictionary:_vertexSamplers];}
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index{[self setSampler:sampler index:index dictionary:_fragmentSamplers];}
+- (void)setVertexSamplerStates:(const id<MTLSamplerState> *)samplers withRange:(NSRange)range
+{
+    if(_ended || !samplers || range.location>=8 || range.length>8-range.location)return;
+    for(NSUInteger i=0;i<range.length;++i)[self setVertexSamplerState:samplers[i] atIndex:range.location+i];
+}
+- (void)setFragmentSamplerStates:(const id<MTLSamplerState> *)samplers withRange:(NSRange)range
+{
+    if(_ended || !samplers || range.location>=8 || range.length>8-range.location)return;
+    for(NSUInteger i=0;i<range.length;++i)[self setFragmentSamplerState:samplers[i] atIndex:range.location+i];
+}
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages{(void)resource;(void)usage;(void)stages;}
+- (void)useResources:(const id<MTLResource> *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages{(void)resources;(void)count;(void)usage;(void)stages;}
 - (void)setViewport:(MTLViewport)v
 {if(_ended || !std::isfinite(v.originX) || !std::isfinite(v.originY) || !std::isfinite(v.width) || !std::isfinite(v.height) ||
     !std::isfinite(v.znear) || !std::isfinite(v.zfar) || v.znear<0 || v.znear>1 || v.zfar<0 || v.zfar>1 ||

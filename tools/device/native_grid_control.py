@@ -97,9 +97,8 @@ def validate(record, package):
     if actual.get('revision') == 2:
         if actual != fitted_default(package) or grid_values(values):
             raise ValueError('Native grid default differs from the exact helper or actual SpringBoard env')
-        if [value for value in values if value.split('=', 1)[0] == 'DYLD_INSERT_LIBRARIES'] != [
-            'DYLD_INSERT_LIBRARIES=/dev/sglram/g'
-        ]:
+        dyld = [value for value in values if value.split('=', 1)[0] == 'DYLD_INSERT_LIBRARIES']
+        if len(dyld) != 1 or '/dev/sglram/g' not in dyld[0].split('=', 1)[1].split(':'):
             raise ValueError('Default grid mode needs the exact SpringBoard helper injection')
     else:
         expected = specification(actual.get('mode'))

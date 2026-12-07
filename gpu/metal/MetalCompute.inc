@@ -213,6 +213,22 @@ static NSError *metal_compile_error(const std::string &error)
     [self setBuffer:tmp offset:0 atIndex:index];
     [tmp release];
 }
+- (void)setBuffers:(const id<MTLBuffer> *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range
+{
+    if(_ended)[NSException raise:NSInvalidArgumentException format:@"Metal compute encoder ended"];
+    uint32_t start=0,count=0;
+    if(!sweet_metal_compute_clamp_range(range.location,range.length,SWEET_MTL_COMPUTE_MAX_BUFFERS,&start,&count) || !buffers || !offsets)return;
+    for(uint32_t i=0;i<count;++i)[self setBuffer:buffers[i] offset:offsets[i] atIndex:(NSUInteger)(start+i)];
+}
+- (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+    if(_ended)[NSException raise:NSInvalidArgumentException format:@"Metal compute encoder ended"];
+    if(!sweet_metal_compute_slot_valid(index,SWEET_MTL_COMPUTE_MAX_BUFFERS))return;
+    NSDictionary *entry=_bindings[@(index)];
+    if(entry)[self setBuffer:entry[@"buffer"] offset:offset atIndex:index];
+}
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage{(void)resource;(void)usage;}
+- (void)useResources:(const id<MTLResource> *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage{(void)resources;(void)count;(void)usage;}
 - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
 {
     if(_ended)[NSException raise:NSInvalidArgumentException format:@"Metal compute encoder ended"];

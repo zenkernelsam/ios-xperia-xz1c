@@ -1,0 +1,193 @@
+import hashlib
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+DEVICE_DIR = Path(__file__).resolve().parent
+ROOT = DEVICE_DIR.parents[1]
+for p in (str(ROOT / 'tools'), str(DEVICE_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from diagnostic_candidate import PERIPH_V740_KERNEL_SHA, PERIPH_V740_VERSION, configuration
+from native_grid_control import validate as validate_grid_control
+from numeric_boot_args import PARSER_SHA
+from package_trial import (
+    CMDLINE_MAX_BYTES,
+    GALLIUM_POSTER_TARGETS,
+    GALLIUM_STAGE3_PROCESSES,
+    gallium_backend_environment,
+    gallium_kernel_autoinject_binding,
+    gallium_poster_environment,
+    gallium_springboard_environment,
+    parse_gallium_poster_targets,
+    validate_gallium_cfg_target,
+    validate_wled_gpu_record,
+    wallpaper_shim_environment,
+)
+from scanout_snapshot import binding as screen_binding
+
+
+class Stage2BStage3RolloutTests(unittest.TestCase):
+    def test_parse_gallium_poster_targets_single_multi_and_invalid(self):
+        self.assertEqual(parse_gallium_poster_targets('AegirPoster'), ('AegirPoster',))
+        self.assertEqual(
+            parse_gallium_poster_targets('PosterBoard,PaperBoard'),
+            ('PosterBoard', 'PaperBoard'),
+        )
+        self.assertEqual(
+            parse_gallium_poster_targets(' PosterBoard , PaperBoard , PosterBoard '),
+            ('PosterBoard', 'PaperBoard'),
+        )
+        for bad in ('', ' , ', 'PosterBoard,', 'UnknownPoster', 'PosterBoard,BadPoster'):
+            with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                parse_gallium_poster_targets(bad)
+
+    def test_gallium_poster_environment_multi_target(self):
+        base = (
+            'sweetenv=backboardd:DYLD_INSERT_LIBRARIES=/dev/sglram/m,SWEETGL_TEST=1,SWEET_METAL_BACKEND=gallium;'
+            'SpringBoard:DYLD_INSERT_LIBRARIES=/dev/sglram/g,GEO_FIX=1'
+        )
+        env = gallium_poster_environment(base, 'PosterBoard,PaperBoard')
+        self.assertEqual(
+            env,
+            base
+            + ';PosterBoard:DYLD_INSERT_LIBRARIES=/dev/sglram/m,SWEET_METAL_BACKEND=gallium'
+            + ';PaperBoard:DYLD_INSERT_LIBRARIES=/dev/sglram/m,SWEET_METAL_BACKEND=gallium',
+        )
+        self.assertEqual(gallium_poster_environment(env, 'PosterBoard,PaperBoard'), env)
+
+    def test_gallium_cfg_stage3_springboard_gate(self):
+        pkg_r2 = {
+            'gallium_cfg': {
+                'default_backend': 'gles',
+                'allowed_processes': ['AegirPoster', 'PosterBoard', 'CollectionsPoster', 'PaperBoard'],
+            }
+        }
+        validate_gallium_cfg_target(pkg_r2, 'PosterBoard,PaperBoard')
+        with self.assertRaises(AssertionError):
+            validate_gallium_cfg_target(pkg_r2, 'SpringBoard')
+
+        pkg_r3 = {
+            'gallium_cfg': {
+                'default_backend': 'gles',
+                'allowed_processes': ['AegirPoster', 'PosterBoard', 'CollectionsPoster', 'PaperBoard', 'SpringBoard'],
+            }
+        }
+        validate_gallium_cfg_target(pkg_r3, 'SpringBoard')
+        validate_gallium_cfg_target(pkg_r3, 'PosterBoard,PaperBoard')
+
+    def test_native_grid_control_allows_springboard_gallium_dyld(self):
+        ram_manifest = ROOT / 'build/gallium-m15-r2b-turbo-20261207/ram-r2/manifest.json'
+        if not ram_manifest.is_file():
+            self.skipTest('gallium-m15-r2b ram-r2 unavailable')
+        pkg = json.loads(ram_manifest.read_bytes())
+        from native_grid_control import fitted_default
+
+        rec = {
+            'trial_mode': 'gpu',
+            'display_geometry_binding': {'profile': 'xz1c-native-2x'},
+            'native_grid_control': fitted_default(pkg),
+            'cmdline': (
+                'serial=3 sfscreen=1 sweetfb_noconsole=1 sf2x=0 sweetfb_native=1 '
+                'sweetenv=backboardd:DYLD_INSERT_LIBRARIES=/dev/sglram/m,SWEETGL_TEST=1,SWEET_METAL_BACKEND=gallium;'
+                'SpringBoard:DYLD_INSERT_LIBRARIES=/dev/sglram/g:/dev/sglram/m,GEO_FIX=1,SWEET_METAL_BACKEND=gallium'
+            ),
+        }
+        validated = validate_grid_control(rec, pkg)
+        self.assertEqual(validated['revision'], 2)
+
+    def test_v740_r2_cmdline_budgets_stage2b_and_stage3(self):
+        non_env_prefix = (
+            'serial=3 cpus=8 rd=ufsroot0 ufsrw rootrw cs_enforcement_disable '
+            'amfi_get_out_of_my_way launchd_unsecure_cache=1 sweetfb_noconsole '
+            'lilac_usbdbg shimponly=1 sweetrmi4 sweetfb_xf=8 sweetfb_bootscan '
+            'sweetar=420 sweetloop=0123456789abcdef sweetfptimeout=2000 '
+            'sweetutc=1796656669 sweetbattery sweetgpuplan'
+        )
+        non_env_suffix = 'sweetloopdrain svmro=7 ssca sfscreen sweetfb_native'
+        minimal_sweetenv = (
+            'sweetenv=backboardd:DYLD_INSERT_LIBRARIES=/dev/sglram/m,SWEETGL_TEST=1,SWEET_METAL_BACKEND=gallium;'
+            'SpringBoard:DYLD_INSERT_LIBRARIES=/dev/sglram/g,GEO_FIX=1;'
+            'CollectionsPoster:DYLD_INSERT_LIBRARIES=/dev/sglram/w'
+        )
+        stage2b_cmd = f'{non_env_prefix} {minimal_sweetenv} sgallium=2 {non_env_suffix}'
+        stage3_cmd = f'{non_env_prefix} {minimal_sweetenv} sgallium=3 {non_env_suffix}'
+        self.assertEqual(len(stage2b_cmd.encode()), 573)
+        self.assertEqual(len(stage3_cmd.encode()), 573)
+        self.assertLessEqual(len(stage2b_cmd.encode()), CMDLINE_MAX_BYTES)
+        self.assertLessEqual(len(stage3_cmd.encode()), CMDLINE_MAX_BYTES)
+
+        stage2b_fast_touch = f'{non_env_prefix} sweetrmi4delay=10 {minimal_sweetenv} sgallium=2 {non_env_suffix}'
+        stage3_fast_touch = f'{non_env_prefix} sweetrmi4delay=10 {minimal_sweetenv} sgallium=3 {non_env_suffix}'
+        self.assertEqual(len(stage2b_fast_touch.encode()), 591)
+        self.assertEqual(len(stage3_fast_touch.encode()), 591)
+        self.assertLessEqual(len(stage2b_fast_touch.encode()), CMDLINE_MAX_BYTES)
+        self.assertLessEqual(len(stage3_fast_touch.encode()), CMDLINE_MAX_BYTES)
+
+        self.assertEqual(
+            gallium_kernel_autoinject_binding('stage2b', ('PosterBoard', 'PaperBoard')),
+            {'boot_arg': 'sgallium=2', 'stage': 'stage2b', 'processes': ['PosterBoard', 'PaperBoard']},
+        )
+        self.assertEqual(
+            gallium_kernel_autoinject_binding('stage3', GALLIUM_STAGE3_PROCESSES),
+            {
+                'boot_arg': 'sgallium=3',
+                'stage': 'stage3',
+                'processes': ['backboardd', 'CollectionsPoster', 'PosterBoard', 'PaperBoard', 'SpringBoard'],
+            },
+        )
+
+    def test_validate_wled_gpu_record_accepts_v740_autoinject_stage2b_and_stage3(self):
+        ram_manifest = ROOT / 'build/gallium-m15-r2b-turbo-20261207/ram-r2/manifest.json'
+        if not ram_manifest.is_file():
+            self.skipTest('gallium-m15-r2b ram-r2 unavailable')
+        raw = ram_manifest.read_bytes()
+        pkg = json.loads(raw)
+        binding = {
+            'library_sha256': pkg['library_sha256'],
+            'blob_sha256': pkg['blob_sha256'],
+            'manifest_sha256': hashlib.sha256(raw).hexdigest(),
+        }
+        base_env = (
+            'sweetenv=backboardd:DYLD_INSERT_LIBRARIES=/dev/sglram/m,SWEETGL_TEST=1,SWEET_METAL_BACKEND=gallium;'
+            'SpringBoard:DYLD_INSERT_LIBRARIES=/dev/sglram/g,GEO_FIX=1,GEO_GRID=1;'
+            'CollectionsPoster:DYLD_INSERT_LIBRARIES=/dev/sglram/w'
+        )
+        rec2b = {
+            'version': PERIPH_V740_VERSION,
+            'kernel_sha256': PERIPH_V740_KERNEL_SHA,
+            'diagnostic_binding': configuration(PERIPH_V740_VERSION)['binding'],
+            'source_revision': configuration(PERIPH_V740_VERSION)['binding']['manifest_sha256'],
+            'display_geometry_binding': {
+                'profile': 'xz1c-native-2x',
+                'parser_sha256': PARSER_SHA,
+                'required_boot_arguments': {'sweetfb_native': 1, 'sf2x': 0},
+            },
+            'native_grid_control': {'mode': 'fitted', 'revision': 1},
+            'screen_capture_after_seconds': 150,
+            'wallpaper_shim_binding': pkg['wallpaper_shim_binding'],
+            'metal_backend_mode': 'gallium',
+            'gallium_poster': 'PosterBoard,PaperBoard',
+            'gallium_kernel_autoinject': gallium_kernel_autoinject_binding('stage2b', ('PosterBoard', 'PaperBoard')),
+            'cmdline': 'serial=3 sfscreen=1 sweetfb_noconsole=1 sf2x=0 sweetfb_native=1 sgallium=2 ' + base_env,
+        }
+        rec2b['screen_snapshot_binding'] = screen_binding(rec2b)
+        validate_wled_gpu_record(rec2b, pkg, binding)
+
+        pkg_s3 = json.loads(json.dumps(pkg))
+        pkg_s3['gallium_cfg']['allowed_processes'] = list(GALLIUM_STAGE3_PROCESSES)
+        rec3 = dict(rec2b)
+        rec3.pop('gallium_poster')
+        rec3['gallium_springboard'] = True
+        rec3['gallium_stage3'] = True
+        rec3['gallium_kernel_autoinject'] = gallium_kernel_autoinject_binding('stage3', GALLIUM_STAGE3_PROCESSES)
+        rec3['cmdline'] = 'serial=3 sfscreen=1 sweetfb_noconsole=1 sf2x=0 sweetfb_native=1 sgallium=3 ' + base_env
+        rec3['screen_snapshot_binding'] = screen_binding(rec3)
+        validate_wled_gpu_record(rec3, pkg_s3, binding)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

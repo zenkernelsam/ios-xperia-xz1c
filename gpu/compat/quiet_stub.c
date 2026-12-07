@@ -342,6 +342,24 @@ static bool sweet_quiet_maybe_silence(const char *cfg_path,
 }
 
 #if !defined(LILAC_QUIET_STUB_HOST_TEST)
+static ssize_t sweet_quiet_console_write(int fallback_fd, const void *buf, size_t count)
+{
+    int flags = O_WRONLY | O_NOCTTY | O_NONBLOCK;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    int cfd = open("/dev/console", flags);
+    if (cfd >= 0) {
+        ssize_t n = write(cfd, buf, count);
+        int saved = errno;
+        close(cfd);
+        if (n >= 0)
+            return n;
+        errno = saved;
+    }
+    return write(fallback_fd, buf, count);
+}
+
 static void sweet_quiet_pause_forever(const char *proc_name, int pid, void *ctx)
 {
     (void)proc_name;
@@ -376,7 +394,7 @@ static void sweet_quiet_stub_init(void)
     (void)sweet_quiet_maybe_silence(SWEET_QUIET_CFG_DEFAULT_PATH,
                                     proc,
                                     (int)getpid(),
-                                    write,
+                                    sweet_quiet_console_write,
                                     sweet_quiet_pause_forever,
                                     NULL);
 }
