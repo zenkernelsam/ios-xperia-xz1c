@@ -1,0 +1,535 @@
+#!/usr/bin/env python3
+"""Unit tests for verify_v740_live_suite.py (Python 3.12 stdlib only, 0 external deps).
+
+Covers 20 positive, negative, missing-file, and forgery-interception test cases.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import struct
+import sys
+import tempfile
+import unittest
+import zlib
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from typing import Any
+
+THIS_DIR = Path(__file__).resolve().parent
+if str(THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(THIS_DIR))
+
+import verify_v740_live_suite as suite  # noqa: E402
+
+
+def _make_minimal_png(width: int, height: int, fill_byte: int) -> bytes:
+    """Build a valid minimal PNG with IHDR (width x height) without Pillow."""
+    def _chunk(ctype: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)  # 8-bit grayscale
+    # Single compressed scanline repeated height times (very fast & tiny via zlib).
+    row = b"\x00" + bytes([fill_byte]) * width
+    raw_img = row * height
+    idat = zlib.compress(raw_img, level=1)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+
+PNG_HOME_A = _make_minimal_png(720, 1280, 0x10)
+PNG_BRIGHTNESS_B = _make_minimal_png(720, 1280, 0x80)
+PNG_HOME_C = _make_minimal_png(720, 1280, 0x11)
+
+
+def _base_v740_periph_lines(token: str, *, sinks: int = 7) -> list[str]:
+    return [
+        f"SWEET LOOP LIVE proto=1 token={token} boot=0",
+        "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1",
+        "SWEET HAP SVC: ms=15 vm=0x0 rc=0 total=1 rl=0",
+        "SWEET RGB SVC: rgb=0,12,24 rc=0 upd=1",
+        "SWEET BACKLIGHT: AppleARMBacklight registered service=0xfffffff001234560 range=0..2048 value=1989 ceiling=2048 min=16 epoch=1",
+        f"SWEET BACKLIGHT: selftest dim target=1024 res=0 duty0=1024 duty1=1024 fault=0 enabled=1 sinks={sinks} modulators=3 poison=0",
+        f"SWEET BACKLIGHT: selftest restore target=1989 res=0 duty0=1989 duty1=1989 fault=0 enabled=1 sinks={sinks} modulators=3 poison=0",
+        f"SWEET WLED SAMPLE token={token} id=1 state=2 fault=0 enabled=1 sinks={sinks} modulators=3 duty0=1989 duty1=1989 read_only=1",
+        "SWEET BATTERY: PMI8998 FG3 / measured MSOC, 100% 4240mV 0mA current-valid=1 temperature=295 temp-valid=1 external=1 charging=0 full=1 usb=0x03 st1=0x06 st2=0x00 rev=4 ibat_raw=0x0000",
+        "SWEET BATTERY SMB2: st3=0x00 st4=0x00 st7=0x00 cfg2=0x01",
+        "SWEET RMI4: starting in 10 s",
+        "SWEET RMI4: fast-boot sweep skipped (sweetrmi4dbg=0)",
+        "SWEET RMI4: v740 poll_ms=10 idle_skip=1 hb_skip=16",
+        "SWEET RMI4: F12 page=0 max=720x1280 obj=10 bytes=8",
+    ]
+
+
+def _ux_turbo_lines() -> list[str]:
+    return [
+        "SWEET FB: present cadence 30 Hz",
+        "SWEET QUIET STUB proc=fairplayd.H2 pid=142 action=pause",
+        "SWEET QUIET STUB proc=bluetoothd pid=188 action=pause",
+        "SWEET GEOSAFEAREA MODE enabled=1 window_hook=1 corner_hook=1",
+        "SWEET GEO: window=1 safe_area=20,0,0,0 ABI=UIEdgeInsets64",
+        "SWEET GLAYOUT BEGIN rev=4",
+        "SWEET GLAYOUT GRID page=1 rows=5 cols=4 valid=1",
+        "SWEET GLAYOUT END rev=4 visited=936 recorded=156 grids=3 refused=0 truncated=0 write_failures=0",
+        "|backboardd| SWEET METAL M6 RT mode=gallium cg=18 ce=0 cfb=0 rg=48 re=0 rfb=0 rdfb=0 c_ok=18/18 r_px=77/77 blit=21/21 fsn=1 fb=air:0,blend:0,depth:0,msaa:0,cull:0",
+        "|backboardd| SWEET METAL M7 SYS mode=gallium p=backboardd sc_g=0 sc_fb=0 sr_g=0 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
+    ]
+
+
+def _four_phase_return_lines(
+    token: str,
+    *,
+    dropped: int = 0,
+    include_final_drain: bool = True,
+    inject_reject: bool = False,
+    swap_order: bool = False,
+) -> list[str]:
+    lines = [
+        f"VERMEER DEBUG: K70DBG004 events=4209 tx=338096 rx=36 log=338096 dropped={dropped}",
+        f"SWEET LOOP ACK FASTBOOT token={token} mode=graceful pon=0x06",
+        f"SWEET LOOP DRAIN token={token} mode=graceful pon=0x06 backstop=120",
+        "SWEET LOOP RESET pon=0x06 after graceful shutdown",
+    ]
+    if swap_order:
+        lines[2], lines[3] = lines[3], lines[2]
+    if include_final_drain:
+        lines.append(f"SWEET LOOP FINAL_DRAIN token={token} max_ms=250")
+    if inject_reject:
+        lines.append(f"SWEET LOOP REJECT token={token} reason=test")
+    return lines
+
+
+def _write_trial_dir(
+    root: Path,
+    token: str,
+    log_lines: list[str],
+    *,
+    results_result: str = "PASS",
+    results_token: str | None = None,
+) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    c1 = root / "cycle-01"
+    c1.mkdir(parents=True, exist_ok=True)
+    raw_bytes = ("\n".join(log_lines) + "\n").encode("utf-8")
+    (c1 / "serial.raw.log").write_bytes(raw_bytes)
+    row = {
+        "artifact": {"token": results_token or token},
+        "result": results_result,
+        "reason": "GOALS_STABLE",
+        "final_state": "FASTBOOT_HEALTHY",
+        "return_evidence": {
+            "complete": True,
+            "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+            "current_token": results_token or token,
+        },
+    }
+    (root / "results.json").write_text(json.dumps([row], indent=2), encoding="utf-8")
+    return root
+
+
+def _write_selftest_pair(
+    selftest_dir: Path,
+    run_dir: Path | None,
+    token: str,
+    *,
+    sinks: int = 7,
+    set_props_lines: list[str] | None = None,
+    verdict: str = "PASS",
+    diff_pct: float = 42.5,
+    sim_pct: float = 96.8,
+    png_a: bytes = PNG_HOME_A,
+    png_b: bytes = PNG_BRIGHTNESS_B,
+    png_c: bytes = PNG_HOME_C,
+    tamper_png_b_hash: bool = False,
+    report_wled_distinct: list[int] | None = None,
+    dropped: int = 0,
+    include_final_drain: bool = True,
+) -> tuple[Path, Path | None]:
+    selftest_dir.mkdir(parents=True, exist_ok=True)
+    f1 = selftest_dir / "scanout-01-home_before.png"
+    f2 = selftest_dir / "scanout-02-settings_brightness.png"
+    f3 = selftest_dir / "scanout-03-home_after.png"
+    f1.write_bytes(png_a)
+    f2.write_bytes(png_b)
+    f3.write_bytes(png_c)
+
+    sha_b = hashlib.sha256(png_b).hexdigest()
+    if tamper_png_b_hash:
+        sha_b = "0" * 64
+
+    distinct = report_wled_distinct if report_wled_distinct is not None else [640, 1680, 1989]
+    report = {
+        "harness_version": 5,
+        "playbook": "v5_settings_brightness_wled_stage3",
+        "token": token,
+        "device_binding": {
+            "serial": "BH905ND69G",
+            "com_port": "COM17",
+            "vid": "0x1209",
+            "pid": "0x0001",
+            "max_cycles": 1,
+            "expected_pon": "0x06",
+        },
+        "commands_sent": ["frame", "swipe 360 640 560 640 450", "swipe 560 640 200 640 450", "frame", "key 3 80", "frame"],
+        "frames": {
+            "home_before": {
+                "file": f1.name,
+                "bytes": len(png_a),
+                "sha256": hashlib.sha256(png_a).hexdigest(),
+                "width": 720,
+                "height": 1280,
+                "mode": "L",
+                "valid": True,
+            },
+            "settings_brightness": {
+                "file": f2.name,
+                "bytes": len(png_b),
+                "sha256": sha_b,
+                "width": 720,
+                "height": 1280,
+                "mode": "L",
+                "valid": True,
+            },
+            "home_after": {
+                "file": f3.name,
+                "bytes": len(png_c),
+                "sha256": hashlib.sha256(png_c).hexdigest(),
+                "width": 720,
+                "height": 1280,
+                "mode": "L",
+                "valid": True,
+            },
+        },
+        "visual_checks": {
+            "home_before_vs_settings_brightness_diff_pct": diff_pct,
+            "home_before_vs_settings_brightness_min_diff_pct": 5.0,
+            "home_before_vs_home_after_diff_pct": round(100.0 - sim_pct, 2),
+            "home_before_vs_home_after_similarity_pct": sim_pct,
+            "home_before_vs_home_after_min_similarity_pct": 85.0,
+        },
+        "wled_checks": {
+            "event_count": 4,
+            "set_properties_count": 2,
+            "distinct_nonzero_duty0": distinct,
+            "duty0_transitions": [
+                {"from": 1989, "to": 1680, "delta": -309, "kind": "setProperties"},
+                {"from": 1680, "to": 640, "delta": -1040, "kind": "setProperties"},
+            ],
+            "has_nonzero_duty0_change": True,
+            "fault_events": 0,
+            "poison_events": 0,
+        },
+        "failures": [] if verdict == "PASS" else ["forced_failure"],
+        "contact_sheet": "selftest_contact_sheet.png",
+        "verdict": verdict,
+    }
+    (selftest_dir / "selftest_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    if run_dir is not None:
+        sp_lines = set_props_lines if set_props_lines is not None else [
+            "SWEET BACKLIGHT: setProperties brightness=1680 mapped_duty=1680 level=1680 has_level=1 fade=16384 rc=0x0 duty0=1680 duty1=1680 fault=0 poison=0",
+            "SWEET BACKLIGHT: setProperties brightness=640 mapped_duty=640 level=640 has_level=1 fade=32768 rc=0x0 duty0=640 duty1=640 fault=0 poison=0",
+        ]
+        log_lines = (
+            _base_v740_periph_lines(token, sinks=sinks)
+            + sp_lines
+            + _four_phase_return_lines(token, dropped=dropped, include_final_drain=include_final_drain)
+        )
+        _write_trial_dir(run_dir, token, log_lines)
+    return selftest_dir, run_dir
+
+
+class TestVerifyV740LiveSuite(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="v740_live_suite_test_")
+        self.tmp = Path(self._tmp.name)
+        self.tok_r1 = "ebe1377380438e8d"
+        self.tok_r2 = "7568372dd8921d7b"
+        self.tok_r3 = "a1b2c3d4e5f60718"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _make_good_r1(self) -> Path:
+        lines = _base_v740_periph_lines(self.tok_r1) + _four_phase_return_lines(self.tok_r1)
+        return _write_trial_dir(self.tmp / "ramcpu-v740-r1", self.tok_r1, lines)
+
+    def _make_good_r2(self) -> Path:
+        lines = (
+            _base_v740_periph_lines(self.tok_r2)
+            + _ux_turbo_lines()
+            + _four_phase_return_lines(self.tok_r2)
+        )
+        return _write_trial_dir(self.tmp / "gpu-v740-turbo-r1", self.tok_r2, lines)
+
+    def _make_good_r3(self) -> tuple[Path, Path]:
+        st, rd = _write_selftest_pair(
+            self.tmp / "selftest-out",
+            self.tmp / "selftest-run",
+            self.tok_r3,
+        )
+        assert rd is not None
+        return st, rd
+
+    def test_01_full_triple_round_pass_and_evidence_draft(self) -> None:
+        r1 = self._make_good_r1()
+        r2 = self._make_good_r2()
+        st_dir, st_run = self._make_good_r3()
+
+        rep = suite.verify_v740_live_suite(
+            ramcpu_dir=r1,
+            gpu_dir=r2,
+            selftest_dir=st_dir,
+            selftest_run_dir=st_run,
+            require_ramcpu=True,
+            require_gpu=True,
+            require_selftest=True,
+        )
+        self.assertEqual(rep["verdict"], "PASS", rep["regressions"])
+        self.assertEqual(rep["summary"]["rounds_passed"], 3)
+        self.assertEqual(rep["device_operations"], 0)
+
+        draft = suite.build_reproducibility_draft(rep, report_id="v740-test-draft", date_str="2026-12-07")
+        self.assertEqual(draft["overall_verdict"], "PASS")
+        self.assertEqual(draft["draft_status"], "AUTO_GENERATED_FROM_LOGS_ONLY")
+        self.assertEqual(draft["rounds"]["round_1_ramcpu_v740"]["gallium_lines"], 0)
+        self.assertTrue(draft["rounds"]["round_2_gpu_v740_turbo"]["dropped_zero"])
+        self.assertIsNotNone(draft["rounds"]["round_2_gpu_v740_turbo"]["gpu_telemetry"]["m6_rt_line"])
+        self.assertIsNone(draft["rounds"]["round_2_gpu_v740_turbo"]["gpu_telemetry"]["m5_compute_line"])
+        r3_wled = draft["rounds"]["round_3_ui_selftest_settings_brightness"]["wled_v740_serial"]
+        self.assertTrue(r3_wled["sinks7_confirmed"])
+        self.assertTrue(r3_wled["fade_bounded"])
+        self.assertEqual(r3_wled["max_abs_duty0_delta"], 1040)
+        self.assertEqual(r3_wled["max_fade_ms"], 500)
+
+    def test_02_dual_round_without_selftest_pass(self) -> None:
+        r1 = self._make_good_r1()
+        r2 = self._make_good_r2()
+        rep = suite.verify_v740_live_suite(ramcpu_dir=r1, gpu_dir=r2)
+        self.assertEqual(rep["verdict"], "PASS", rep["regressions"])
+        self.assertEqual(rep["summary"]["rounds_total"], 2)
+
+    def test_03_require_selftest_fails_when_omitted(self) -> None:
+        r1 = self._make_good_r1()
+        r2 = self._make_good_r2()
+        rep = suite.verify_v740_live_suite(ramcpu_dir=r1, gpu_dir=r2, require_selftest=True)
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("required --selftest-dir" in msg for msg in rep["regressions"]))
+
+    def test_04_ramcpu_gallium_leak_fails(self) -> None:
+        lines = (
+            _base_v740_periph_lines(self.tok_r1)
+            + ["|backboardd| SWEET GALLIUM M5 COMPUTE pol=1(gallium) ready=0"]
+            + _four_phase_return_lines(self.tok_r1)
+        )
+        r1 = _write_trial_dir(self.tmp / "ramcpu-leak", self.tok_r1, lines)
+        rep = suite.verify_v740_live_suite(ramcpu_dir=r1)
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("leaked 1 Gallium" in msg for msg in rep["regressions"]))
+
+    def test_05_gpu_ux_turbo_fb_10hz_fails(self) -> None:
+        ux = [line.replace("30 Hz", "10 Hz") for line in _ux_turbo_lines()]
+        lines = _base_v740_periph_lines(self.tok_r2) + ux + _four_phase_return_lines(self.tok_r2)
+        r2 = _write_trial_dir(self.tmp / "gpu-10hz", self.tok_r2, lines)
+        rep = suite.verify_v740_live_suite(gpu_dir=r2)
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("cadence=10 Hz" in msg for msg in rep["regressions"]))
+
+    def test_06_dropped_nonzero_fails(self) -> None:
+        lines = _base_v740_periph_lines(self.tok_r1) + _four_phase_return_lines(self.tok_r1, dropped=4)
+        r1 = _write_trial_dir(self.tmp / "ramcpu-drop", self.tok_r1, lines)
+        rep = suite.verify_v740_live_suite(ramcpu_dir=r1)
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("dropped=4" in msg for msg in rep["regressions"]))
+
+    def test_07_four_phase_return_missing_final_drain_fails(self) -> None:
+        lines = _base_v740_periph_lines(self.tok_r1) + _four_phase_return_lines(
+            self.tok_r1, include_final_drain=False
+        )
+        r1 = _write_trial_dir(self.tmp / "ramcpu-nodrain", self.tok_r1, lines)
+        rep = suite.verify_v740_live_suite(ramcpu_dir=r1)
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("FINAL_RESET_OR_DRAIN_MISSING" in msg for msg in rep["regressions"]))
+
+    def test_08_four_phase_return_rejected_or_out_of_order_fails(self) -> None:
+        lines_rej = _base_v740_periph_lines(self.tok_r1) + _four_phase_return_lines(
+            self.tok_r1, inject_reject=True
+        )
+        r1 = _write_trial_dir(self.tmp / "ramcpu-rej", self.tok_r1, lines_rej)
+        rep1 = suite.verify_v740_live_suite(ramcpu_dir=r1)
+        self.assertEqual(rep1["verdict"], "FAIL")
+        self.assertTrue(any("RETURN_REJECTED_OR_DUPLICATE" in msg for msg in rep1["regressions"]))
+
+        lines_ooo = _base_v740_periph_lines(self.tok_r2) + _ux_turbo_lines() + _four_phase_return_lines(
+            self.tok_r2, swap_order=True
+        )
+        r2 = _write_trial_dir(self.tmp / "gpu-ooo", self.tok_r2, lines_ooo)
+        rep2 = suite.verify_v740_live_suite(gpu_dir=r2)
+        self.assertEqual(rep2["verdict"], "FAIL")
+        self.assertTrue(any("RETURN_MARKERS_OUT_OF_ORDER" in msg for msg in rep2["regressions"]))
+
+    def test_09_selftest_report_verdict_fail_intercepted(self) -> None:
+        st, rd = _write_selftest_pair(self.tmp / "st-fail", self.tmp / "st-fail-run", self.tok_r3, verdict="FAIL")
+        rep = suite.verify_v740_live_suite(selftest_dir=st, selftest_run_dir=rd)
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("verdict='FAIL'" in msg for msg in rep["regressions"]))
+
+    def test_10_selftest_visual_diff_below_threshold_fails(self) -> None:
+        st, rd = _write_selftest_pair(self.tmp / "st-diff", self.tmp / "st-diff-run", self.tok_r3, diff_pct=1.2)
+        rep = suite.verify_v740_live_suite(selftest_dir=st, selftest_run_dir=rd)
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("1.2% < min 5.0%" in msg for msg in rep["regressions"]))
+
+    def test_11_selftest_forged_png_sha256_mismatch_intercepted(self) -> None:
+        st, rd = _write_selftest_pair(
+            self.tmp / "st-hash", self.tmp / "st-hash-run", self.tok_r3, tamper_png_b_hash=True
+        )
+        rep = suite.verify_v740_live_suite(selftest_dir=st, selftest_run_dir=rd)
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("possible forged report" in msg for msg in rep["regressions"]))
+
+    def test_12_selftest_identical_before_after_png_intercepted(self) -> None:
+        st, rd = _write_selftest_pair(
+            self.tmp / "st-samepng",
+            self.tmp / "st-samepng-run",
+            self.tok_r3,
+            png_a=PNG_HOME_A,
+            png_b=PNG_HOME_A,
+        )
+        rep = suite.verify_v740_live_suite(selftest_dir=st, selftest_run_dir=rd)
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("identical SHA256" in msg for msg in rep["regressions"]))
+
+    def test_13_selftest_wled_zero_duty0_change_fails(self) -> None:
+        static_sp = [
+            "SWEET BACKLIGHT: setProperties brightness=1989 mapped_duty=1989 level=1989 has_level=1 fade=0 rc=0x0 duty0=1989 duty1=1989 fault=0 poison=0",
+        ]
+        st, rd = _write_selftest_pair(
+            self.tmp / "st-static",
+            self.tmp / "st-static-run",
+            self.tok_r3,
+            set_props_lines=static_sp,
+            report_wled_distinct=[1989],
+        )
+        rep = suite.verify_v740_live_suite(selftest_dir=st, selftest_run_dir=rd)
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("no real non-zero WLED duty0 change" in msg for msg in rep["regressions"]))
+
+    def test_14_selftest_forged_wled_report_vs_raw_log_intercepted(self) -> None:
+        # Report claims duty0=512 occurred, but raw serial log only saw 1989 -> 1680.
+        sp = [
+            "SWEET BACKLIGHT: setProperties brightness=1680 mapped_duty=1680 level=1680 has_level=1 fade=16384 rc=0x0 duty0=1680 duty1=1680 fault=0 poison=0",
+        ]
+        st, rd = _write_selftest_pair(
+            self.tmp / "st-forge-wled",
+            self.tmp / "st-forge-wled-run",
+            self.tok_r3,
+            set_props_lines=sp,
+            report_wled_distinct=[512, 1680, 1989],
+        )
+        rep = suite.verify_v740_live_suite(selftest_dir=st, selftest_run_dir=rd)
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("forged wled_checks detected" in msg for msg in rep["regressions"]))
+
+    def test_15_selftest_missing_sinks7_fails(self) -> None:
+        st, rd = _write_selftest_pair(
+            self.tmp / "st-sinks3",
+            self.tmp / "st-sinks3-run",
+            self.tok_r3,
+            sinks=3,
+        )
+        rep = suite.verify_v740_live_suite(selftest_dir=st, selftest_run_dir=rd)
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("sinks=7 not observed" in msg for msg in rep["regressions"]))
+
+    def test_16_selftest_fade_period_exceeds_1500ms_bound_fails(self) -> None:
+        # fade=131072 => 2000 ms > 1500 ms (V740_BL_MAX_FADE_Q16 = 98304).
+        sp = [
+            "SWEET BACKLIGHT: setProperties brightness=1680 mapped_duty=1680 level=1680 has_level=1 fade=131072 rc=0x0 duty0=1680 duty1=1680 fault=0 poison=0",
+            "SWEET BACKLIGHT: setProperties brightness=640 mapped_duty=640 level=640 has_level=1 fade=16384 rc=0x0 duty0=640 duty1=640 fault=0 poison=0",
+        ]
+        st, rd = _write_selftest_pair(
+            self.tmp / "st-fade-oob",
+            self.tmp / "st-fade-oob-run",
+            self.tok_r3,
+            set_props_lines=sp,
+        )
+        rep = suite.verify_v740_live_suite(selftest_dir=st, selftest_run_dir=rd)
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("FadePeriod out of v740 bound" in msg for msg in rep["regressions"]))
+
+    def test_17_selftest_require_fade_nonzero_flag(self) -> None:
+        sp_zero = [
+            "SWEET BACKLIGHT: setProperties brightness=1680 mapped_duty=1680 level=1680 has_level=1 fade=0 rc=0x0 duty0=1680 duty1=1680 fault=0 poison=0",
+            "SWEET BACKLIGHT: setProperties brightness=640 mapped_duty=640 level=640 has_level=1 fade=0 rc=0x0 duty0=640 duty1=640 fault=0 poison=0",
+        ]
+        st, rd = _write_selftest_pair(
+            self.tmp / "st-fade0",
+            self.tmp / "st-fade0-run",
+            self.tok_r3,
+            set_props_lines=sp_zero,
+        )
+        rep_default = suite.verify_v740_live_suite(selftest_dir=st, selftest_run_dir=rd)
+        self.assertEqual(rep_default["verdict"], "PASS", rep_default["regressions"])
+
+        rep_strict = suite.verify_v740_live_suite(
+            selftest_dir=st, selftest_run_dir=rd, require_fade_nonzero=True
+        )
+        self.assertEqual(rep_strict["verdict"], "FAIL")
+        self.assertTrue(any("fade" in msg.lower() for msg in rep_strict["regressions"]))
+
+    def test_18_selftest_missing_serial_log_fails(self) -> None:
+        st, _ = _write_selftest_pair(self.tmp / "st-nolog", None, self.tok_r3)
+        rep = suite.verify_v740_live_suite(selftest_dir=st)
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("missing selftest serial.raw.log" in msg for msg in rep["regressions"]))
+
+    def test_19_duplicate_token_across_rounds_intercepted(self) -> None:
+        r1 = self._make_good_r1()
+        lines_r2_dup = _base_v740_periph_lines(self.tok_r1) + _ux_turbo_lines() + _four_phase_return_lines(self.tok_r1)
+        r2 = _write_trial_dir(self.tmp / "gpu-dup-tok", self.tok_r1, lines_r2_dup)
+        rep = suite.verify_v740_live_suite(ramcpu_dir=r1, gpu_dir=r2)
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("duplicate boot token" in msg for msg in rep["regressions"]))
+
+    def test_20_cli_entrypoint_writes_output_and_evidence_draft(self) -> None:
+        # Exit code 2 when no directories are passed.
+        err_buf = io.StringIO()
+        with redirect_stderr(err_buf):
+            rc_empty = suite.main([])
+        self.assertEqual(rc_empty, 2)
+
+        r1 = self._make_good_r1()
+        r2 = self._make_good_r2()
+        st_dir, st_run = self._make_good_r3()
+        out_json = self.tmp / "out" / "suite-verdict.json"
+        draft_json = self.tmp / "out" / "repro-draft.json"
+
+        out_buf = io.StringIO()
+        with redirect_stdout(out_buf):
+            rc_ok = suite.main([
+                "--ramcpu-dir", str(r1),
+                "--gpu-dir", str(r2),
+                "--selftest-dir", str(st_dir),
+                "--selftest-run-dir", str(st_run),
+                "--require-ramcpu",
+                "--require-gpu",
+                "--require-selftest",
+                "--output", str(out_json),
+                "--evidence-draft", str(draft_json),
+                "--date", "2026-12-07",
+            ])
+        self.assertEqual(rc_ok, 0)
+        self.assertTrue(out_json.is_file())
+        self.assertTrue(draft_json.is_file())
+        parsed_out = json.loads(out_json.read_text(encoding="utf-8"))
+        parsed_draft = json.loads(draft_json.read_text(encoding="utf-8"))
+        self.assertEqual(parsed_out["verdict"], "PASS")
+        self.assertEqual(parsed_draft["overall_verdict"], "PASS")
+        self.assertEqual(parsed_draft["report_id"], "v740-live-suite-actual-observation-20261207")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -39,75 +39,75 @@ RE_LOOP_ACK = re.compile(r"^SWEET LOOP ACK FASTBOOT token=([0-9a-f]{16})\b")
 
 # 0001: Peripheral IOKit services
 RE_PERIPH_V740 = re.compile(
-    r"^SWEET PERIPH V740: dt_hap=(\d+) hap=(\d+) rgb=(\d+) hall=(\d+)$"
+    r"SWEET PERIPH V740: dt_hap=(\d+) hap=(\d+) rgb=(\d+) hall=(\d+)\b"
 )
 RE_HAP_SVC = re.compile(
-    r"^SWEET HAP SVC: ms=(\d+) vm=0x([0-9a-fA-F]+) rc=(-?\d+) total=(\d+) rl=(\d+)$"
+    r"SWEET HAP SVC: ms=(\d+) vm=0x([0-9a-fA-F]+) rc=(-?\d+) total=(\d+) rl=(\d+)\b"
 )
 RE_RGB_SVC = re.compile(
-    r"^SWEET RGB SVC: rgb=(\d+),(\d+),(\d+) rc=(-?\d+) upd=(\d+)$"
+    r"SWEET RGB SVC: rgb=(\d+),(\d+),(\d+) rc=(-?\d+) upd=(\d+)\b"
 )
 RE_DT_HAPTICS_MISS = re.compile(
-    r"^IOK .*: path IODeviceTree:/product/haptics -> none$"
+    r"IOK .*: path IODeviceTree:/product/haptics -> none\b"
 )
 
-# 0002: AppleARMBacklight FadePeriod + Tier-A zero-duty off/wake + sinks=7
+# 0002: AppleARMBacklight FadePeriod + Tier-A zero-duty off/wake + sinks=3/7
 RE_BL_REGISTERED = re.compile(
-    r"^SWEET BACKLIGHT: AppleARMBacklight registered service=([^\s]+) "
-    r"range=(\d+)\.\.(\d+) value=(\d+) ceiling=(\d+) min=(\d+) epoch=(\d+)$"
+    r"SWEET BACKLIGHT: AppleARMBacklight registered service=([^\s]+) "
+    r"range=(\d+)\.\.(\d+) value=(\d+) ceiling=(\d+) min=(\d+) epoch=(\d+)\b"
 )
 RE_BL_PREPARE_REFUSED = re.compile(
-    r"^SWEET BACKLIGHT: prepare refused state=(\d+) fault=(\d+) en=(\d+) "
-    r"sinks=(\d+) mod=(\d+) duty0=(\d+) duty1=(\d+)$"
+    r"SWEET BACKLIGHT: prepare refused state=(\d+) fault=(\d+) en=(\d+) "
+    r"sinks=(\d+) mod=(\d+) duty0=(\d+) duty1=(\d+)\b"
 )
 RE_BL_SELFTEST_FAILED = re.compile(
-    r"^SWEET BACKLIGHT: selftest failed, write path locked$"
+    r"SWEET BACKLIGHT: selftest failed, write path locked\b"
 )
 RE_BL_SELFTEST_STEP = re.compile(
-    r"^SWEET BACKLIGHT: selftest (dim|restore) target=(\d+) res=(-?\d+) "
+    r"SWEET BACKLIGHT: selftest (dim|restore) target=(\d+) res=(-?\d+) "
     r"duty0=(\d+) duty1=(\d+) fault=(\d+) enabled=(\d+) sinks=(\d+) "
-    r"modulators=(\d+) poison=(\d+)$"
+    r"modulators=(\d+) poison=(\d+)\b"
 )
 RE_BL_SET_PROPS = re.compile(
-    r"^SWEET BACKLIGHT: setProperties brightness=(\d+) mapped_duty=(\d+) "
+    r"SWEET BACKLIGHT: setProperties brightness=(\d+) mapped_duty=(\d+) "
     r"level=(\d+) has_level=(\d+) fade=(\d+) rc=0x([0-9a-fA-F]+) "
-    r"duty0=(\d+) duty1=(\d+) fault=(\d+) poison=(\d+)$"
+    r"duty0=(\d+) duty1=(\d+) fault=(\d+) poison=(\d+)\b"
 )
 RE_WLED_SAMPLE = re.compile(
-    r"^SWEET WLED SAMPLE token=([0-9a-f]{16}) id=(\d+) state=(\d+) fault=(\d+) "
+    r"SWEET WLED SAMPLE token=([0-9a-f]{16}) id=(\d+) state=(\d+) fault=(\d+) "
     r"enabled=(\d+) sinks=(\d+) modulators=(\d+) duty0=(\d+) duty1=(\d+) "
-    r"read_only=1(?:\s+wire_crc=([0-9a-f]{8}))?$"
+    r"read_only=1(?:\s+wire_crc=([0-9a-f]{8}))?\b"
 )
 
 # 0003: SweetBattery INHIBIT_CHARGE full=1 + 4x read-only SMB2 regs
 RE_BATTERY_MAIN = re.compile(
-    r"^SWEET BATTERY: ([^,]+), (\d+)% (\d+)mV (-?\d+)mA "
+    r"SWEET BATTERY: ([^,]+), (\d+)% (\d+)mV (-?\d+)mA "
     r"current-valid=(\d+) temperature=(-?\d+) temp-valid=(\d+) "
     r"external=(\d+) charging=(\d+) full=(\d+) "
     r"usb=0x([0-9a-fA-F]+) st1=0x([0-9a-fA-F]+) st2=0x([0-9a-fA-F]+) "
-    r"rev=(\d+) ibat_raw=0x([0-9a-fA-F]+)$"
+    r"rev=(\d+) ibat_raw=0x([0-9a-fA-F]+)\b"
 )
 RE_BATTERY_SMB2 = re.compile(
-    r"^SWEET BATTERY SMB2: st3=0x([0-9a-fA-F]{2}) st4=0x([0-9a-fA-F]{2}) "
-    r"st7=0x([0-9a-fA-F]{2}) cfg2=0x([0-9a-fA-F]{2})$"
+    r"SWEET BATTERY SMB2: st3=0x([0-9a-fA-F]{2}) st4=0x([0-9a-fA-F]{2}) "
+    r"st7=0x([0-9a-fA-F]{2}) cfg2=0x([0-9a-fA-F]{2})\b"
 )
 
 # 0004: sweet_touch_rmi4 fast-boot sweep skip + GPIO125 idle-skip
-RE_RMI4_STARTING = re.compile(r"^SWEET RMI4: starting in (\d+) s$")
+RE_RMI4_STARTING = re.compile(r"SWEET RMI4: starting in (\d+) s\b")
 RE_RMI4_FASTBOOT_SKIP = re.compile(
-    r"^SWEET RMI4: fast-boot sweep skipped \(sweetrmi4dbg=0\)$"
+    r"SWEET RMI4: fast-boot sweep skipped \(sweetrmi4dbg=0\)"
 )
 RE_RMI4_DEBUG_SWEEP = re.compile(
-    r"^SWEET RMI4: (?:P0 |LE |PG0 |CAND |PDT 0x[0-9a-fA-F]+:)"
+    r"SWEET RMI4: (?:P0 |LE |PG0 |CAND |PDT 0x[0-9a-fA-F]+:)"
 )
 RE_RMI4_V740_TELEM = re.compile(
-    r"^SWEET RMI4: v740 poll_ms=(\d+) idle_skip=(\d+) hb_skip=(\d+)$"
+    r"SWEET RMI4: v740 poll_ms=(\d+) idle_skip=(\d+) hb_skip=(\d+)\b"
 )
 RE_RMI4_FUNC_READY = re.compile(
-    r"^SWEET RMI4: F(11|12) page=(\d+) max=(\d+)x(\d+) obj=(\d+) bytes=(\d+)$"
+    r"SWEET RMI4: F(11|12) page=(\d+) max=(\d+)x(\d+) obj=(\d+) bytes=(\d+)\b"
 )
 RE_RMI4_FATAL = re.compile(
-    r"^SWEET RMI4: (?:no F\$12/F\$11, stop|MMIO mapping failed|disabled \(sweetrmi4=0\))$"
+    r"SWEET RMI4: (?:no F\$12/F\$11, stop|MMIO mapping failed|disabled \(sweetrmi4=0\))"
 )
 
 # Serial completeness & line-length gate
@@ -133,25 +133,25 @@ SCOPED_LINE_PREFIXES = (
 LEGACY_BATTERY_MAX_LINE_BYTES = 200
 
 # UX Turbo Pack contracts
-RE_FB_CADENCE = re.compile(r"^SWEET FB: present cadence (\d+) Hz$")
+RE_FB_CADENCE = re.compile(r"SWEET FB: present cadence (\d+) Hz\b")
 RE_CMDLINE_FB_HZ10 = re.compile(r"(?:^|\s)sweetfb_hz=10(?:\s|$)")
 RE_CMDLINE_RMI4_DELAY = re.compile(r"(?:^|\s)sweetrmi4delay=(\d+)(?:\s|$)")
 RE_QUIET_STUB = re.compile(
-    r"^SWEET QUIET STUB proc=([A-Za-z0-9._-]+) pid=(\d+) action=([A-Za-z0-9._-]+)$"
+    r"SWEET QUIET STUB proc=([A-Za-z0-9._-]+) pid=(\d+) action=([A-Za-z0-9._-]+)\b"
 )
-RE_REPORTCRASH_EXEC = re.compile(r"^exec ReportCrash\b")
-RE_REPORTCRASH_AKS = re.compile(r"^SWEET AKS: ReportCrash\b")
+RE_REPORTCRASH_EXEC = re.compile(r"\bexec ReportCrash\b")
+RE_REPORTCRASH_AKS = re.compile(r"SWEET AKS: ReportCrash\b")
 RE_GEOSAFEAREA_MODE = re.compile(
-    r"^SWEET GEOSAFEAREA MODE enabled=(\d+) window_hook=(\d+) corner_hook=(\d+)$"
+    r"SWEET GEOSAFEAREA MODE enabled=(\d+) window_hook=(\d+) corner_hook=(\d+)\b"
 )
 RE_GEO_SAFE_AREA = re.compile(
-    r"^SWEET GEO: window=(\d+) safe_area="
+    r"SWEET GEO: window=(\d+) safe_area="
     r"(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?) "
-    r"ABI=UIEdgeInsets64$"
+    r"ABI=UIEdgeInsets64\b"
 )
-RE_GLAYOUT_BEGIN = re.compile(r"^SWEET GLAYOUT BEGIN (.+)$")
-RE_GLAYOUT_GRID = re.compile(r"^SWEET GLAYOUT GRID (.+)$")
-RE_GLAYOUT_END = re.compile(r"^SWEET GLAYOUT END (.+)$")
+RE_GLAYOUT_BEGIN = re.compile(r"SWEET GLAYOUT BEGIN (.+)$")
+RE_GLAYOUT_GRID = re.compile(r"SWEET GLAYOUT GRID (.+)$")
+RE_GLAYOUT_END = re.compile(r"SWEET GLAYOUT END (.+)$")
 
 
 def _ev(line_no: int, text: str) -> dict[str, Any]:
@@ -267,7 +267,7 @@ def check_periph_iokit_services(
     dt_haptics_misses: list[int] = []
 
     for line_no, text, _ in boot_lines:
-        m = RE_PERIPH_V740.match(text)
+        m = RE_PERIPH_V740.search(text)
         if m:
             v740_reg = {
                 "dt_hap": int(m.group(1)),
@@ -277,7 +277,7 @@ def check_periph_iokit_services(
             }
             evidence.append(_ev(line_no, text))
             continue
-        m_hap = RE_HAP_SVC.match(text)
+        m_hap = RE_HAP_SVC.search(text)
         if m_hap:
             rec = {
                 "line": line_no,
@@ -290,7 +290,7 @@ def check_periph_iokit_services(
             hap_probes.append(rec)
             evidence.append(_ev(line_no, text))
             continue
-        m_rgb = RE_RGB_SVC.match(text)
+        m_rgb = RE_RGB_SVC.search(text)
         if m_rgb:
             rec = {
                 "line": line_no,
@@ -303,7 +303,7 @@ def check_periph_iokit_services(
             rgb_probes.append(rec)
             evidence.append(_ev(line_no, text))
             continue
-        if RE_DT_HAPTICS_MISS.match(text):
+        if RE_DT_HAPTICS_MISS.search(text):
             dt_haptics_misses.append(line_no)
             evidence.append(_ev(line_no, text))
 
@@ -359,7 +359,7 @@ def check_backlight_v740(
     in_off_state = False
 
     for line_no, text, _ in boot_lines:
-        m_reg = RE_BL_REGISTERED.match(text)
+        m_reg = RE_BL_REGISTERED.search(text)
         if m_reg:
             registered = {
                 "service": m_reg.group(1),
@@ -373,7 +373,7 @@ def check_backlight_v740(
             evidence.append(_ev(line_no, text))
             continue
 
-        m_ref = RE_BL_PREPARE_REFUSED.match(text)
+        m_ref = RE_BL_PREPARE_REFUSED.search(text)
         if m_ref:
             regressions.append(
                 f"AppleARMBacklight prepare refused (sinks={m_ref.group(4)} mod={m_ref.group(5)} "
@@ -382,12 +382,12 @@ def check_backlight_v740(
             evidence.append(_ev(line_no, text))
             continue
 
-        if RE_BL_SELFTEST_FAILED.match(text):
+        if RE_BL_SELFTEST_FAILED.search(text):
             regressions.append(f"AppleARMBacklight selftest failed at line {line_no}")
             evidence.append(_ev(line_no, text))
             continue
 
-        m_st = RE_BL_SELFTEST_STEP.match(text)
+        m_st = RE_BL_SELFTEST_STEP.search(text)
         if m_st:
             step = {
                 "line": line_no,
@@ -419,7 +419,7 @@ def check_backlight_v740(
                 )
             continue
 
-        m_wled = RE_WLED_SAMPLE.match(text)
+        m_wled = RE_WLED_SAMPLE.search(text)
         if m_wled:
             sample = {
                 "line": line_no,
@@ -449,7 +449,7 @@ def check_backlight_v740(
                 )
             continue
 
-        m_sp = RE_BL_SET_PROPS.match(text)
+        m_sp = RE_BL_SET_PROPS.search(text)
         if m_sp:
             rec = {
                 "line": line_no,
@@ -505,6 +505,7 @@ def check_backlight_v740(
             "ceiling": registered["ceiling"] if registered else None,
             "observed_sinks": sorted(set(observed_sinks)),
             "sinks7_accepted": 7 in observed_sinks and registered is not None,
+            "sinks_accepted": bool(observed_sinks) and all(s in (3, 7) for s in observed_sinks) and registered is not None,
             "selftest_steps": len(selftest_steps),
             "wled_samples": len(wled_samples),
             "set_properties_count": len(set_props),
@@ -528,7 +529,7 @@ def check_sweet_battery_v740(
     inhibit_full_verified = False
 
     for line_no, text, _ in boot_lines:
-        m_bat = RE_BATTERY_MAIN.match(text)
+        m_bat = RE_BATTERY_MAIN.search(text)
         if m_bat:
             source = m_bat.group(1)
             rec = {
@@ -582,7 +583,7 @@ def check_sweet_battery_v740(
                     )
             continue
 
-        m_smb2 = RE_BATTERY_SMB2.match(text)
+        m_smb2 = RE_BATTERY_SMB2.search(text)
         if m_smb2:
             rec = {
                 "line": line_no,
@@ -637,16 +638,16 @@ def check_touch_rmi4_v740(
     func_ready: dict[str, Any] | None = None
 
     for line_no, text, _ in boot_lines:
-        if RE_RMI4_FASTBOOT_SKIP.match(text):
+        if RE_RMI4_FASTBOOT_SKIP.search(text):
             fastboot_skipped = True
             evidence.append(_ev(line_no, text))
             continue
-        if RE_RMI4_DEBUG_SWEEP.match(text):
+        if RE_RMI4_DEBUG_SWEEP.search(text):
             debug_sweep_lines.append(line_no)
             if len(debug_sweep_lines) <= 5:
                 evidence.append(_ev(line_no, text))
             continue
-        m_tel = RE_RMI4_V740_TELEM.match(text)
+        m_tel = RE_RMI4_V740_TELEM.search(text)
         if m_tel:
             v740_telem = {
                 "poll_ms": int(m_tel.group(1)),
@@ -655,7 +656,7 @@ def check_touch_rmi4_v740(
             }
             evidence.append(_ev(line_no, text))
             continue
-        m_fn = RE_RMI4_FUNC_READY.match(text)
+        m_fn = RE_RMI4_FUNC_READY.search(text)
         if m_fn:
             func_ready = {
                 "function": f"F{m_fn.group(1)}",
@@ -666,7 +667,7 @@ def check_touch_rmi4_v740(
             }
             evidence.append(_ev(line_no, text))
             continue
-        if RE_RMI4_FATAL.match(text):
+        if RE_RMI4_FATAL.search(text):
             regressions.append(f"RMI4 fatal error at line {line_no}: {text}")
             evidence.append(_ev(line_no, text))
 
@@ -806,7 +807,7 @@ def check_fb_refresh_30hz(
     fb_hz10_lines: list[int] = []
 
     for line_no, text, _ in boot_lines:
-        m = RE_FB_CADENCE.match(text)
+        m = RE_FB_CADENCE.search(text)
         if m:
             hz = int(m.group(1))
             cadences.append(hz)
@@ -846,7 +847,7 @@ def check_touch_fast_delay(
     cmdline_delays: list[int] = []
 
     for line_no, text, _ in boot_lines:
-        m = RE_RMI4_STARTING.match(text)
+        m = RE_RMI4_STARTING.search(text)
         if m:
             sec = int(m.group(1))
             delays.append(sec)
@@ -888,11 +889,11 @@ def count_reportcrash_in_lines(
     aks_count = 0
     sample_ev: list[dict[str, Any]] = []
     for line_no, text, _ in lines:
-        if RE_REPORTCRASH_EXEC.match(text):
+        if RE_REPORTCRASH_EXEC.search(text):
             exec_count += 1
             if len(sample_ev) < 5:
                 sample_ev.append(_ev(line_no, text))
-        elif RE_REPORTCRASH_AKS.match(text):
+        elif RE_REPORTCRASH_AKS.search(text):
             aks_count += 1
     return exec_count, aks_count, sample_ev
 
@@ -915,8 +916,8 @@ def check_quiet_stub_and_reportcrash(
     bad_actions: list[int] = []
 
     for line_no, text, raw_line in live_lines:
-        if text.startswith("SWEET QUIET STUB "):
-            m = RE_QUIET_STUB.match(text)
+        if "SWEET QUIET STUB " in text:
+            m = RE_QUIET_STUB.search(text)
             evidence.append(_ev(line_no, text))
             if not m:
                 regressions.append(f"malformed SWEET QUIET STUB line at line {line_no}")
@@ -1004,7 +1005,7 @@ def check_geo_safearea_and_glayout(
     glayout_end: dict[str, str] | None = None
 
     for line_no, text, _ in live_lines:
-        m_mode = RE_GEOSAFEAREA_MODE.match(text)
+        m_mode = RE_GEOSAFEAREA_MODE.search(text)
         if m_mode:
             safearea_mode = {
                 "enabled": int(m_mode.group(1)),
@@ -1013,7 +1014,7 @@ def check_geo_safearea_and_glayout(
             }
             evidence.append(_ev(line_no, text))
             continue
-        m_geo = RE_GEO_SAFE_AREA.match(text)
+        m_geo = RE_GEO_SAFE_AREA.search(text)
         if m_geo:
             win = {
                 "line": line_no,
@@ -1028,18 +1029,18 @@ def check_geo_safearea_and_glayout(
             geo_windows.append(win)
             evidence.append(_ev(line_no, text))
             continue
-        m_gb = RE_GLAYOUT_BEGIN.match(text)
+        m_gb = RE_GLAYOUT_BEGIN.search(text)
         if m_gb:
             glayout_begin = _parse_kv(m_gb.group(1))
             evidence.append(_ev(line_no, text))
             continue
-        m_gg = RE_GLAYOUT_GRID.match(text)
+        m_gg = RE_GLAYOUT_GRID.search(text)
         if m_gg:
             kv = _parse_kv(m_gg.group(1))
             glayout_grids.append({"line": line_no, **kv})
             evidence.append(_ev(line_no, text))
             continue
-        m_ge = RE_GLAYOUT_END.match(text)
+        m_ge = RE_GLAYOUT_END.search(text)
         if m_ge:
             glayout_end = _parse_kv(m_ge.group(1))
             evidence.append(_ev(line_no, text))

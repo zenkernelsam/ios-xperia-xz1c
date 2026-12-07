@@ -493,6 +493,49 @@ class TestV740PeriphVerifier(unittest.TestCase):
             self.assertEqual(rc2, 1)
             self.assertEqual(json.loads(buf2.getvalue())["verdict"], "FAIL")
 
+    # ---- 29..31: Real v740 libignition concatenated serial line & sinks=3 ----
+    def test_29_libignition_concat_backlight_registered_and_sinks3_passes(self) -> None:
+        lines = []
+        for l in make_golden_v740_lines():
+            if l.startswith("SWEET BACKLIGHT: AppleARMBacklight registered "):
+                l = "libignition: waiting for launchd/mach_init... " + l
+            elif "sinks=7" in l:
+                l = l.replace("sinks=7", "sinks=3")
+            lines.append(l)
+        rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v740-periph",))
+        self.assertEqual(rep["verdict"], "PASS")
+        bl = rep["checks"]["backlight_v740"]["metrics"]
+        self.assertTrue(bl["registered"])
+        self.assertEqual(bl["observed_sinks"], [3])
+        self.assertTrue(bl["sinks_accepted"])
+        self.assertFalse(bl["sinks7_accepted"])
+        self.assertEqual(rep["checks"]["serial_integrity"]["status"], "PASS")
+
+    def test_30_libignition_concat_selftest_and_quiet_stub_passes(self) -> None:
+        lines = []
+        for l in make_golden_combined_lines():
+            if l.startswith("SWEET BACKLIGHT: selftest dim "):
+                l = "libignition[1]: boot-stage=2 " + l
+            elif l.startswith("SWEET QUIET STUB proc=fairplayd.H2"):
+                l = "libignition: starting daemon " + l
+            elif l.startswith("SWEET PERIPH V740:"):
+                l = "|kernel| " + l
+            lines.append(l.replace("sinks=7", "sinks=3"))
+        rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v740-periph", "ux-turbo"))
+        self.assertEqual(rep["verdict"], "PASS")
+        self.assertEqual(rep["checks"]["backlight_v740"]["metrics"]["selftest_steps"], 2)
+        self.assertEqual(rep["checks"]["quiet_stub_and_reportcrash"]["metrics"]["quiet_stub_total_hits"], 3)
+
+    def test_31_libignition_concat_invalid_sinks5_still_fails(self) -> None:
+        lines = [
+            ("libignition: boot " + l if l.startswith("SWEET BACKLIGHT: AppleARMBacklight registered ") else l).replace("sinks=7", "sinks=5")
+            for l in make_golden_v740_lines()
+        ]
+        rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v740-periph",))
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertFalse(rep["checks"]["backlight_v740"]["metrics"]["sinks_accepted"])
+        self.assertTrue(any("sinks=5" in r for r in rep["checks"]["backlight_v740"]["regressions"]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

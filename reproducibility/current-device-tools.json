@@ -156,9 +156,11 @@
     "poster_config_evidence.py": "08bf66b42f78dbdfb00c9d51460efd31ca09d78c387392124d5513314e19fe2c",
     "collections_poster_evidence.py": "a8a8c8c00370c6461b9180d48202adf37ad017f715513fe79a03bbe3d5f81beb",
     "test_collections_poster_evidence.py": "4a215425fc81d5080efe31b44130e8890135cbb6f540cf99d096ff9bf330516d",
-    "v740_periph_verifier.py": "0601520d6a992b97f383cd0e3c7197beff87d81c0d11de7235f8a6c3e559541e",
-    "test_v740_periph_verifier.py": "666b5a45b36648cd725ffa52622f0bd0a7a2d333856058dccfdd34976acbda1a",
-    "test_controller_preflight_order.py": "9c9883ea510daf14bb20f644ea040354f8cc3061a4fe8eaf16890e2780075e21"
+    "v740_periph_verifier.py": "c720aeb8909479863bc0f17823f08f669e85f39a898597f635983ba7a79876f5",
+    "test_v740_periph_verifier.py": "8d8a0aa75c2c874251316f41ac25a7f6910adb6e37c106ea10b99ea92215878a",
+    "test_controller_preflight_order.py": "9c9883ea510daf14bb20f644ea040354f8cc3061a4fe8eaf16890e2780075e21",
+    "verify_v740_live_suite.py": "efde9a07611034dbc97b6afd5e460e4fbb8367304aed0aa9845c8bd6c9222059",
+    "test_verify_v740_live_suite.py": "31b2b82c82fe320034a1d2130755c19004c7c56cf15d277bdd9a37f13ce6a26a"
   },
   "supervisor_based_on_actual_tested_one_shot": true,
   "platform_tools_from_environment_or_PATH": true,

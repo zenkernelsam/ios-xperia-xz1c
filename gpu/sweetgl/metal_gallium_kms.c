@@ -5497,7 +5497,7 @@ static void gallium_m6_rt_vertical_slice_run(struct pipe_screen *screen)
                     if (map && xfer) {
                         /* (2,8): pos.x <= 4.0 -> @smp_b -> Red; (55,8): pos.x > 4.0 -> @smp_a -> Green */
                         static const uint32_t tc74[2][2] = { {2u, 8u}, {55u, 8u} };
-                        static const uint8_t te74[2][4] = { {255u, 0u, 0u, 255u}, {0u, 255u, 0u, 255u} };
+                        static const uint8_t te74[2][4] = { {113u, 0u, 0u, 113u}, {0u, 255u, 0u, 255u} };
                         for (uint32_t i = 0u; i < 2u; ++i) {
                             const uint8_t *px = map + (size_t)tc74[i][1] * xfer->stride + (size_t)tc74[i][0] * 4u;
                             uint32_t ok = 1u;

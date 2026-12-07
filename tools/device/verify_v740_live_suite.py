@@ -1,0 +1,1201 @@
+#!/usr/bin/env python3
+"""Offline closed-loop verifier for the next v740 real-silicon wave.
+
+Zero external dependencies (Python 3.12 stdlib only).
+Aggregates and cross-verifies up to three v740 real-silicon run directories in one shot:
+  1. Round 1: ramcpu-v740-r1  (v740-periph + 0 Gallium leak + dropped=0 + 4-phase return)
+  2. Round 2: gpu-v740-turbo-r1 (v740-periph + ux-turbo + dropped=0 + 4-phase return)
+  3. Round 3: ui_selftest.py v5 settings-brightness (selftest_report.json + PNG SHA256/IHDR
+              integrity + visual diff + real WLED duty0 delta!=0 + sinks=7 + bounded FadePeriod
+              + dropped=0 + 4-phase return)
+
+Also emits a reproducibility/-ready actual observation draft JSON populated strictly
+from parsed log/report measurements (never fabricating unmeasured fields).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import struct
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = 1
+EXPECTED_SERIAL = "BH905ND69G"
+EXPECTED_VID = "0x1209"
+EXPECTED_PID = "0x0001"
+EXPECTED_PON = "0x06"
+PANEL_W = 720
+PANEL_H = 1280
+MAX_SCANOUT_FRAMES = 4
+
+# Derived verbatim from build/v740-kernel-prep-20261206/patches/0002-v740-backlight-fade-off-wake.patch
+V740_BL_MIN_DUTY = 16
+V740_BL_VERIFIED_CEILING = 2048
+V740_BL_MAX_FADE_MS = 1500
+# Q16.16 representation of 1500 ms: (1500 << 16) // 1000 = 98304
+V740_BL_MAX_FADE_Q16 = (V740_BL_MAX_FADE_MS << 16) // 1000
+
+TOKEN_RE = re.compile(r"^[0-9a-f]{16}$")
+COM_PORT_RE = re.compile(r"^COM(\d+)$", re.IGNORECASE)
+PNG_SIG = b"\x89PNG\r\n\x1a\n"
+
+RE_LOOP_LIVE_ANY = re.compile(r"^SWEET LOOP LIVE proto=1 token=([0-9a-f]{16})\b")
+RE_GALLIUM_LEAK = re.compile(r"\b(?:SWEET GALLIUM |SWEET METAL M6 RT mode=gallium)\b")
+RE_M6_RT_LINE = re.compile(r"SWEET METAL M6 RT\b.*$")
+RE_M7_SYS_LINE = re.compile(r"SWEET METAL M7 SYS\b.*$")
+RE_M5_COMPUTE_LINE = re.compile(r"SWEET GALLIUM M5 COMPUTE\b.*$")
+RE_M5_R3_GFX_LINE = re.compile(r"SWEET GALLIUM M5-R3 GFX\b.*$")
+RE_CA_MATRIX_END_LINE = re.compile(r"SWEET CA MATRIX END\b.*$")
+RE_GLAYOUT_END_LINE = re.compile(r"SWEET GLAYOUT END\b.*$")
+
+
+def _find_repo_root(start: Path) -> Path:
+    for cand in (start.resolve(), *start.resolve().parents):
+        if (cand / "tools" / "device" / "v740_periph_verifier.py").is_file():
+            return cand
+    raise RuntimeError(f"Cannot locate repo root containing tools/device/v740_periph_verifier.py from {start}")
+
+
+REPO_ROOT = _find_repo_root(Path(__file__).parent)
+_TOOLS_DEVICE = str(REPO_ROOT / "tools" / "device")
+if _TOOLS_DEVICE not in sys.path:
+    sys.path.insert(0, _TOOLS_DEVICE)
+
+import return_evidence  # noqa: E402
+import v740_periph_verifier as v740v  # noqa: E402
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    return _sha256_bytes(path.read_bytes())
+
+
+def _fade_q16_to_ms(fade_q16: int) -> int:
+    """Exact Python mirror of lilac_bl_v740_fade_q16_to_ms()."""
+    if fade_q16 <= 0:
+        return 0
+    return int((fade_q16 * 1000 + 32768) >> 16)
+
+
+def _resolve_serial_log(run_dir: Path) -> Path | None:
+    candidates = (
+        run_dir / "cycle-01" / "serial.raw.log",
+        run_dir / "serial.raw.log",
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _load_results_row(run_dir: Path) -> tuple[dict[str, Any] | None, list[str]]:
+    results_path = run_dir / "results.json"
+    if not results_path.is_file():
+        return None, []
+    try:
+        data = json.loads(results_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, [f"invalid results.json ({results_path}): {exc}"]
+    if isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict):
+        return data[0], []
+    if isinstance(data, dict):
+        return data, []
+    return None, [f"unexpected results.json structure in {results_path}"]
+
+
+def _extract_token_from_results(row: dict[str, Any] | None) -> str | None:
+    if not isinstance(row, dict):
+        return None
+    for cand in (
+        row.get("artifact", {}).get("token") if isinstance(row.get("artifact"), dict) else None,
+        row.get("token"),
+    ):
+        if isinstance(cand, str) and TOKEN_RE.fullmatch(cand):
+            return cand
+    return None
+
+
+def _extract_unique_live_token(raw_bytes: bytes) -> tuple[str | None, list[str]]:
+    found: list[str] = []
+    for raw_line in raw_bytes.splitlines():
+        text = raw_line.rstrip(b"\r").decode("utf-8", errors="replace")
+        m = RE_LOOP_LIVE_ANY.match(text)
+        if m:
+            found.append(m.group(1))
+    unique = sorted(set(found))
+    if len(unique) == 1:
+        return unique[0], []
+    if not unique:
+        return None, ["missing 'SWEET LOOP LIVE proto=1 token=<16hex>' marker in serial.raw.log"]
+    return None, [f"multiple distinct LIVE tokens found in serial.raw.log: {unique}"]
+
+
+def _find_live_checkpoint_bytes(raw_bytes: bytes, token: str) -> int | None:
+    needle = f"SWEET LOOP LIVE proto=1 token={token} ".encode("ascii")
+    offset = 0
+    for line in raw_bytes.splitlines(keepends=True):
+        if line.startswith(needle):
+            return offset + len(line)
+        offset += len(line)
+    return None
+
+
+def _verify_four_phase_return(
+    raw_bytes: bytes,
+    token: str | None,
+    results_row: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    regressions: list[str] = []
+    if not token or not TOKEN_RE.fullmatch(token):
+        return {
+            "status": "FAIL",
+            "complete": False,
+            "reason": "MISSING_OR_INVALID_TOKEN",
+            "current_token": token,
+            "marker_positions": None,
+            "final_reset_marker_seen": False,
+            "regressions": ["cannot verify 4-phase return without valid 16-hex boot token"],
+        }
+
+    checkpoint = _find_live_checkpoint_bytes(raw_bytes, token)
+    if checkpoint is None:
+        return {
+            "status": "FAIL",
+            "complete": False,
+            "reason": "PRE_RESET_LIVE_MISSING",
+            "current_token": token,
+            "marker_positions": None,
+            "final_reset_marker_seen": False,
+            "regressions": [f"missing pre-reset LIVE line for token {token}"],
+        }
+
+    inspected = return_evidence.inspect_return(raw_bytes, token, checkpoint, require_drain=True)
+    if not inspected["complete"] or inspected["reason"] != "COMPLETE_CURRENT_BOOT_RETURN":
+        regressions.append(
+            f"4-phase return incomplete: reason={inspected['reason']} "
+            f"positions={inspected['marker_positions']}"
+        )
+
+    if isinstance(results_row, dict):
+        row_res = results_row.get("result")
+        if row_res is not None and row_res != "PASS":
+            regressions.append(f"results.json reported result={row_res!r} (expected 'PASS')")
+        row_ret = results_row.get("return_evidence")
+        if isinstance(row_ret, dict):
+            if row_ret.get("complete") is not True or row_ret.get("reason") != "COMPLETE_CURRENT_BOOT_RETURN":
+                regressions.append(
+                    f"results.json return_evidence mismatch: complete={row_ret.get('complete')} "
+                    f"reason={row_ret.get('reason')}"
+                )
+            row_tok = row_ret.get("current_token")
+            if row_tok is not None and row_tok != token:
+                regressions.append(
+                    f"results.json return_evidence token {row_tok!r} != log token {token!r}"
+                )
+
+    return {
+        "status": "PASS" if not regressions else "FAIL",
+        "complete": bool(inspected["complete"]),
+        "reason": inspected["reason"],
+        "current_token": inspected["current_token"],
+        "checkpoint_bytes": inspected["checkpoint_bytes"],
+        "require_final_drain": inspected["require_final_drain"],
+        "marker_positions": inspected["marker_positions"],
+        "final_reset_marker_seen": bool(inspected["final_reset_marker_seen"]),
+        "regressions": regressions,
+    }
+
+
+def _extract_last_line_matching(raw_bytes: bytes, pattern: re.Pattern[str]) -> str | None:
+    matched: str | None = None
+    for raw_line in raw_bytes.splitlines():
+        text = raw_line.rstrip(b"\r").decode("utf-8", errors="replace")
+        if pattern.search(text):
+            matched = text
+    return matched
+
+
+def _extract_dropped_line(periph_report: dict[str, Any]) -> str | None:
+    serial_chk = periph_report.get("checks", {}).get("serial_integrity", {})
+    ev = serial_chk.get("evidence") or []
+    for item in reversed(ev):
+        txt = item.get("text", "")
+        if "VERMEER DEBUG: K70DBG004 " in txt:
+            return txt
+    return None
+
+
+def _verify_png_header_and_hash(png_path: Path) -> tuple[dict[str, Any] | None, list[str]]:
+    if not png_path.is_file():
+        return None, [f"missing PNG frame file: {png_path}"]
+    raw = png_path.read_bytes()
+    if len(raw) < 24 or raw[:8] != PNG_SIG or raw[12:16] != b"IHDR":
+        return None, [f"invalid PNG header in {png_path.name}"]
+    width, height = struct.unpack(">II", raw[16:24])
+    errors: list[str] = []
+    if (width, height) != (PANEL_W, PANEL_H):
+        errors.append(f"PNG {png_path.name} dimensions {width}x{height} != {PANEL_W}x{PANEL_H}")
+    return {
+        "file": png_path.name,
+        "bytes": len(raw),
+        "sha256": _sha256_bytes(raw),
+        "width": width,
+        "height": height,
+    }, errors
+
+
+def verify_ramcpu_round(
+    run_dir: Path,
+    *,
+    explicit_token: str | None = None,
+    allow_idle_skip_off: bool = False,
+) -> dict[str, Any]:
+    run_dir = run_dir.resolve()
+    regressions: list[str] = []
+    if not run_dir.is_dir():
+        return {
+            "round": "ramcpu_v740",
+            "verdict": "FAIL",
+            "run_dir": str(run_dir),
+            "regressions": [f"ramcpu run directory not found: {run_dir}"],
+        }
+
+    results_row, res_errs = _load_results_row(run_dir)
+    regressions.extend(res_errs)
+    log_path = _resolve_serial_log(run_dir)
+    if log_path is None:
+        regressions.append(f"serial.raw.log not found under {run_dir}")
+        return {
+            "round": "ramcpu_v740",
+            "verdict": "FAIL",
+            "run_dir": str(run_dir),
+            "regressions": regressions,
+        }
+
+    raw_bytes = log_path.read_bytes()
+    log_token, tok_errs = _extract_unique_live_token(raw_bytes)
+    res_token = _extract_token_from_results(results_row)
+    token = explicit_token or res_token or log_token
+    if explicit_token and log_token and explicit_token != log_token:
+        regressions.append(f"explicit token {explicit_token} != log LIVE token {log_token}")
+    if res_token and log_token and res_token != log_token:
+        regressions.append(f"results.json token {res_token} != log LIVE token {log_token}")
+    if token is None:
+        regressions.extend(tok_errs)
+
+    periph_report = v740v.verify_log_bytes(
+        raw_bytes,
+        log_label=str(log_path),
+        modes=("v740-periph",),
+        token=token,
+        allow_idle_skip_off=allow_idle_skip_off,
+    )
+    if periph_report["verdict"] != "PASS":
+        regressions.extend(f"[v740-periph] {msg}" for msg in periph_report["regressions"])
+
+    # Round 1 ramcpu (default gles) must have 0 Gallium lines.
+    gallium_lines = 0
+    for raw_line in raw_bytes.splitlines():
+        text = raw_line.rstrip(b"\r").decode("utf-8", errors="replace")
+        if RE_GALLIUM_LEAK.search(text):
+            gallium_lines += 1
+    if gallium_lines != 0:
+        regressions.append(f"ramcpu default gles path leaked {gallium_lines} Gallium line(s) (expected 0)")
+
+    ret_check = _verify_four_phase_return(raw_bytes, token, results_row)
+    regressions.extend(f"[return] {msg}" for msg in ret_check["regressions"])
+
+    return {
+        "round": "ramcpu_v740",
+        "verdict": "PASS" if not regressions else "FAIL",
+        "run_dir": str(run_dir),
+        "log_path": str(log_path),
+        "log_bytes": len(raw_bytes),
+        "log_sha256": _sha256_bytes(raw_bytes),
+        "token": token,
+        "results_result": results_row.get("result") if isinstance(results_row, dict) else None,
+        "results_reason": results_row.get("reason") if isinstance(results_row, dict) else None,
+        "final_state": results_row.get("final_state") if isinstance(results_row, dict) else None,
+        "gallium_lines": gallium_lines,
+        "dropped_zero": periph_report["checks"]["serial_integrity"]["metrics"]["dropped_zero"],
+        "dropped_line": _extract_dropped_line(periph_report),
+        "v740_periph_report": periph_report,
+        "return_evidence": ret_check,
+        "regressions": regressions,
+    }
+
+
+def verify_gpu_turbo_round(
+    run_dir: Path,
+    *,
+    explicit_token: str | None = None,
+    allow_idle_skip_off: bool = False,
+    expect_safearea: str = "auto",
+    require_glayout: bool = False,
+    max_touch_delay_s: int = 15,
+    max_reportcrash_exec: int = 5,
+    max_reportcrash_aks: int = 50,
+) -> dict[str, Any]:
+    run_dir = run_dir.resolve()
+    regressions: list[str] = []
+    if not run_dir.is_dir():
+        return {
+            "round": "gpu_v740_turbo",
+            "verdict": "FAIL",
+            "run_dir": str(run_dir),
+            "regressions": [f"gpu run directory not found: {run_dir}"],
+        }
+
+    results_row, res_errs = _load_results_row(run_dir)
+    regressions.extend(res_errs)
+    log_path = _resolve_serial_log(run_dir)
+    if log_path is None:
+        regressions.append(f"serial.raw.log not found under {run_dir}")
+        return {
+            "round": "gpu_v740_turbo",
+            "verdict": "FAIL",
+            "run_dir": str(run_dir),
+            "regressions": regressions,
+        }
+
+    raw_bytes = log_path.read_bytes()
+    log_token, tok_errs = _extract_unique_live_token(raw_bytes)
+    res_token = _extract_token_from_results(results_row)
+    token = explicit_token or res_token or log_token
+    if explicit_token and log_token and explicit_token != log_token:
+        regressions.append(f"explicit token {explicit_token} != log LIVE token {log_token}")
+    if res_token and log_token and res_token != log_token:
+        regressions.append(f"results.json token {res_token} != log LIVE token {log_token}")
+    if token is None:
+        regressions.extend(tok_errs)
+
+    both_report = v740v.verify_log_bytes(
+        raw_bytes,
+        log_label=str(log_path),
+        modes=("v740-periph", "ux-turbo"),
+        token=token,
+        allow_idle_skip_off=allow_idle_skip_off,
+        expect_safearea=expect_safearea,
+        require_glayout=require_glayout,
+        max_touch_delay_s=max_touch_delay_s,
+        max_reportcrash_exec=max_reportcrash_exec,
+        max_reportcrash_aks=max_reportcrash_aks,
+    )
+    if both_report["verdict"] != "PASS":
+        regressions.extend(f"[v740+ux-turbo] {msg}" for msg in both_report["regressions"])
+
+    ret_check = _verify_four_phase_return(raw_bytes, token, results_row)
+    regressions.extend(f"[return] {msg}" for msg in ret_check["regressions"])
+
+    gpu_telemetry = {
+        "m6_rt_line": _extract_last_line_matching(raw_bytes, RE_M6_RT_LINE),
+        "m7_sys_line": _extract_last_line_matching(raw_bytes, RE_M7_SYS_LINE),
+        "m5_compute_line": _extract_last_line_matching(raw_bytes, RE_M5_COMPUTE_LINE),
+        "m5_r3_gfx_line": _extract_last_line_matching(raw_bytes, RE_M5_R3_GFX_LINE),
+        "ca_matrix_end_line": _extract_last_line_matching(raw_bytes, RE_CA_MATRIX_END_LINE),
+        "glayout_end_line": _extract_last_line_matching(raw_bytes, RE_GLAYOUT_END_LINE),
+    }
+
+    return {
+        "round": "gpu_v740_turbo",
+        "verdict": "PASS" if not regressions else "FAIL",
+        "run_dir": str(run_dir),
+        "log_path": str(log_path),
+        "log_bytes": len(raw_bytes),
+        "log_sha256": _sha256_bytes(raw_bytes),
+        "token": token,
+        "results_result": results_row.get("result") if isinstance(results_row, dict) else None,
+        "results_reason": results_row.get("reason") if isinstance(results_row, dict) else None,
+        "final_state": results_row.get("final_state") if isinstance(results_row, dict) else None,
+        "dropped_zero": both_report["checks"]["serial_integrity"]["metrics"]["dropped_zero"],
+        "dropped_line": _extract_dropped_line(both_report),
+        "gpu_telemetry": gpu_telemetry,
+        "v740_periph_ux_turbo_report": both_report,
+        "return_evidence": ret_check,
+        "regressions": regressions,
+    }
+
+
+def _analyze_v740_brightness_serial(
+    raw_bytes: bytes,
+    *,
+    require_fade_nonzero: bool = False,
+) -> dict[str, Any]:
+    """Parse raw serial.raw.log for v740 AppleARMBacklight settings-brightness contracts."""
+    regressions: list[str] = []
+    lines = v740v._extract_lines(raw_bytes)
+    registered: dict[str, Any] | None = None
+    observed_sinks: list[int] = []
+    set_props: list[dict[str, Any]] = []
+    nonzero_duty_seq: list[int] = []
+    duty_transitions: list[dict[str, Any]] = []
+    last_nonzero: int | None = None
+    evidence: list[dict[str, Any]] = []
+    fault_count = 0
+    poison_count = 0
+
+    for line_no, text, _ in lines:
+        m_reg = v740v.RE_BL_REGISTERED.match(text)
+        if m_reg:
+            registered = {
+                "line": line_no,
+                "range_min": int(m_reg.group(2)),
+                "range_max": int(m_reg.group(3)),
+                "value": int(m_reg.group(4)),
+                "ceiling": int(m_reg.group(5)),
+                "min_duty": int(m_reg.group(6)),
+                "epoch": int(m_reg.group(7)),
+            }
+            evidence.append({"line": line_no, "text": text})
+            continue
+
+        if v740v.RE_BL_PREPARE_REFUSED.match(text):
+            regressions.append(f"backlight prepare refused at line {line_no}")
+            evidence.append({"line": line_no, "text": text})
+            continue
+
+        if v740v.RE_BL_SELFTEST_FAILED.match(text):
+            regressions.append(f"backlight selftest failed at line {line_no}")
+            evidence.append({"line": line_no, "text": text})
+            continue
+
+        m_st = v740v.RE_BL_SELFTEST_STEP.match(text)
+        if m_st:
+            sinks = int(m_st.group(8))
+            d0, d1 = int(m_st.group(4)), int(m_st.group(5))
+            fault, poison = int(m_st.group(6)), int(m_st.group(10))
+            observed_sinks.append(sinks)
+            if fault != 0:
+                fault_count += 1
+            if poison != 0:
+                poison_count += 1
+            if d0 > 0:
+                nonzero_duty_seq.append(d0)
+                last_nonzero = d0
+            evidence.append({"line": line_no, "text": text})
+            continue
+
+        m_wled = v740v.RE_WLED_SAMPLE.match(text)
+        if m_wled:
+            sinks = int(m_wled.group(6))
+            d0, d1 = int(m_wled.group(8)), int(m_wled.group(9))
+            fault = int(m_wled.group(4))
+            observed_sinks.append(sinks)
+            if fault != 0:
+                fault_count += 1
+            if d0 != d1:
+                regressions.append(f"WLED sample duty mismatch {d0}!={d1} at line {line_no}")
+            if d0 > 0:
+                nonzero_duty_seq.append(d0)
+                if last_nonzero is not None and d0 != last_nonzero:
+                    duty_transitions.append({
+                        "line": line_no,
+                        "kind": "sample",
+                        "from": last_nonzero,
+                        "to": d0,
+                        "delta": d0 - last_nonzero,
+                    })
+                last_nonzero = d0
+            evidence.append({"line": line_no, "text": text})
+            continue
+
+        m_sp = v740v.RE_BL_SET_PROPS.match(text)
+        if m_sp:
+            brightness = int(m_sp.group(1))
+            mapped_duty = int(m_sp.group(2))
+            fade_q16 = int(m_sp.group(5))
+            fade_ms = _fade_q16_to_ms(fade_q16)
+            rc = int(m_sp.group(6), 16)
+            d0 = int(m_sp.group(7))
+            d1 = int(m_sp.group(8))
+            fault = int(m_sp.group(9))
+            poison = int(m_sp.group(10))
+            rec = {
+                "line": line_no,
+                "brightness": brightness,
+                "mapped_duty": mapped_duty,
+                "fade_q16": fade_q16,
+                "fade_ms": fade_ms,
+                "rc": f"0x{rc:x}",
+                "duty0": d0,
+                "duty1": d1,
+                "fault": fault,
+                "poison": poison,
+            }
+            set_props.append(rec)
+            evidence.append({"line": line_no, "text": text})
+
+            if rc != 0 or fault != 0 or poison != 0:
+                if fault != 0:
+                    fault_count += 1
+                if poison != 0:
+                    poison_count += 1
+                regressions.append(
+                    f"setProperties error rc=0x{rc:x} fault={fault} poison={poison} at line {line_no}"
+                )
+            if d0 != d1:
+                regressions.append(f"setProperties duty mismatch duty0={d0} != duty1={d1} at line {line_no}")
+            if d0 > 0 and not (V740_BL_MIN_DUTY <= d0 <= V740_BL_VERIFIED_CEILING):
+                regressions.append(
+                    f"setProperties duty0={d0} out of v740 verified range "
+                    f"[{V740_BL_MIN_DUTY}, {V740_BL_VERIFIED_CEILING}] at line {line_no}"
+                )
+            if fade_q16 < 0 or fade_q16 > V740_BL_MAX_FADE_Q16 or fade_ms > V740_BL_MAX_FADE_MS:
+                regressions.append(
+                    f"FadePeriod out of v740 bound: fade_q16={fade_q16} ({fade_ms} ms > {V740_BL_MAX_FADE_MS} ms) "
+                    f"at line {line_no}"
+                )
+            if d0 > 0:
+                nonzero_duty_seq.append(d0)
+                if last_nonzero is not None and d0 != last_nonzero:
+                    duty_transitions.append({
+                        "line": line_no,
+                        "kind": "setProperties",
+                        "from": last_nonzero,
+                        "to": d0,
+                        "delta": d0 - last_nonzero,
+                    })
+                last_nonzero = d0
+
+    if registered is None:
+        regressions.append("missing 'SWEET BACKLIGHT: AppleARMBacklight registered' line")
+    if 7 not in observed_sinks:
+        regressions.append(f"v740 real-silicon sinks=7 not observed (observed_sinks={sorted(set(observed_sinks))})")
+    if not set_props:
+        regressions.append("missing 'SWEET BACKLIGHT: setProperties ...' dynamic slider writeback lines")
+
+    set_props_transitions = [t for t in duty_transitions if t["kind"] == "setProperties" and t["delta"] != 0]
+    nonzero_deltas = [t["delta"] for t in duty_transitions if t["delta"] != 0]
+    if not nonzero_deltas or not set_props_transitions:
+        regressions.append(
+            f"no real non-zero WLED duty0 change from setProperties "
+            f"(distinct_nonzero_duty0={sorted(set(nonzero_duty_seq))})"
+        )
+
+    fade_values_q16 = [r["fade_q16"] for r in set_props]
+    fade_nonzero_count = sum(1 for v in fade_values_q16 if v > 0)
+    max_fade_q16 = max(fade_values_q16) if fade_values_q16 else None
+    max_fade_ms = max((r["fade_ms"] for r in set_props), default=None)
+    fade_bounded = bool(set_props) and all(
+        0 <= r["fade_q16"] <= V740_BL_MAX_FADE_Q16 and r["fade_ms"] <= V740_BL_MAX_FADE_MS
+        for r in set_props
+    )
+    if require_fade_nonzero and fade_nonzero_count < 1:
+        regressions.append("require_fade_nonzero enabled but all setProperties lines had fade=0")
+
+    return {
+        "status": "PASS" if not regressions else "FAIL",
+        "registered": registered,
+        "observed_sinks": sorted(set(observed_sinks)),
+        "sinks7_confirmed": 7 in observed_sinks,
+        "set_properties_count": len(set_props),
+        "distinct_nonzero_duty0": sorted(set(nonzero_duty_seq)),
+        "duty0_transitions": duty_transitions,
+        "set_properties_nonzero_transitions": len(set_props_transitions),
+        "max_abs_duty0_delta": max((abs(d) for d in nonzero_deltas), default=0),
+        "fade_bounded": fade_bounded,
+        "fade_nonzero_count": fade_nonzero_count,
+        "max_fade_q16": max_fade_q16,
+        "max_fade_ms": max_fade_ms,
+        "fault_count": fault_count,
+        "poison_count": poison_count,
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
+def verify_selftest_brightness_round(
+    selftest_dir: Path,
+    *,
+    selftest_run_dir: Path | None = None,
+    explicit_token: str | None = None,
+    selftest_modes: tuple[str, ...] = ("v740-periph",),
+    require_fade_nonzero: bool = False,
+    allow_idle_skip_off: bool = False,
+) -> dict[str, Any]:
+    selftest_dir = selftest_dir.resolve()
+    regressions: list[str] = []
+    if not selftest_dir.is_dir():
+        return {
+            "round": "ui_selftest_settings_brightness",
+            "verdict": "FAIL",
+            "selftest_dir": str(selftest_dir),
+            "regressions": [f"selftest directory not found: {selftest_dir}"],
+        }
+
+    report_path = selftest_dir / "selftest_report.json"
+    if not report_path.is_file():
+        return {
+            "round": "ui_selftest_settings_brightness",
+            "verdict": "FAIL",
+            "selftest_dir": str(selftest_dir),
+            "regressions": [f"missing selftest_report.json in {selftest_dir}"],
+        }
+
+    try:
+        report_raw = report_path.read_bytes()
+        st_report = json.loads(report_raw.decode("utf-8"))
+    except (OSError, ValueError) as exc:
+        return {
+            "round": "ui_selftest_settings_brightness",
+            "verdict": "FAIL",
+            "selftest_dir": str(selftest_dir),
+            "regressions": [f"invalid selftest_report.json: {exc}"],
+        }
+
+    if not isinstance(st_report, dict):
+        return {
+            "round": "ui_selftest_settings_brightness",
+            "verdict": "FAIL",
+            "selftest_dir": str(selftest_dir),
+            "regressions": ["selftest_report.json root must be a JSON object"],
+        }
+
+    # 1. Report verdict, version, scenario, and device binding checks.
+    if st_report.get("verdict") != "PASS":
+        regressions.append(f"selftest_report.json verdict={st_report.get('verdict')!r} (expected 'PASS')")
+    st_failures = st_report.get("failures")
+    if not isinstance(st_failures, list) or len(st_failures) != 0:
+        regressions.append(f"selftest_report.json has non-empty failures: {st_failures!r}")
+    hv = st_report.get("harness_version")
+    if not isinstance(hv, int) or hv < 5:
+        regressions.append(f"selftest_report.json harness_version={hv!r} (expected >= 5)")
+    playbook_name = str(st_report.get("playbook") or "")
+    if "brightness" not in playbook_name.lower():
+        regressions.append(
+            f"selftest_report.json playbook={playbook_name!r} is not settings-brightness scenario"
+        )
+
+    binding = st_report.get("device_binding")
+    if not isinstance(binding, dict):
+        regressions.append("selftest_report.json missing device_binding object")
+    else:
+        if binding.get("serial") != EXPECTED_SERIAL:
+            regressions.append(f"device_binding.serial={binding.get('serial')!r} (expected {EXPECTED_SERIAL!r})")
+        m_com = COM_PORT_RE.fullmatch(str(binding.get("com_port") or ""))
+        if not m_com or int(m_com.group(1)) < 10:
+            regressions.append(f"device_binding.com_port={binding.get('com_port')!r} (expected COM>=10)")
+        if str(binding.get("vid") or "").lower() != EXPECTED_VID:
+            regressions.append(f"device_binding.vid={binding.get('vid')!r} (expected {EXPECTED_VID!r})")
+        if str(binding.get("pid") or "").lower() != EXPECTED_PID:
+            regressions.append(f"device_binding.pid={binding.get('pid')!r} (expected {EXPECTED_PID!r})")
+        if binding.get("max_cycles") != 1:
+            regressions.append(f"device_binding.max_cycles={binding.get('max_cycles')!r} (expected 1)")
+        if str(binding.get("expected_pon") or "").lower() != EXPECTED_PON:
+            regressions.append(f"device_binding.expected_pon={binding.get('expected_pon')!r} (expected {EXPECTED_PON!r})")
+
+    # 2. Visual diff & anti-forgery PNG integrity checks.
+    visual_checks = st_report.get("visual_checks")
+    if not isinstance(visual_checks, dict) or not visual_checks:
+        regressions.append("selftest_report.json missing visual_checks")
+    else:
+        diff_keys = [k for k in visual_checks if k.endswith("_diff_pct") and not k.endswith("_min_diff_pct")]
+        if not diff_keys:
+            regressions.append("selftest_report.json missing before/after screen pixel diff metric")
+        else:
+            any_positive_diff = False
+            for dk in diff_keys:
+                val = visual_checks.get(dk)
+                base = dk[: -len("_diff_pct")]
+                min_val = visual_checks.get(f"{base}_min_diff_pct")
+                if not isinstance(val, (int, float)) or isinstance(val, bool):
+                    regressions.append(f"visual_checks.{dk} is non-numeric: {val!r}")
+                    continue
+                if min_val is not None:
+                    if val < float(min_val):
+                        regressions.append(f"visual_checks.{dk}={val}% < min {min_val}%")
+                    if val > 0.0:
+                        any_positive_diff = True
+                elif val > 0.0:
+                    any_positive_diff = True
+            if not any_positive_diff:
+                regressions.append("no positive screen pixel diff observed in visual_checks")
+
+        sim_keys = [
+            k for k in visual_checks if k.endswith("_similarity_pct") and not k.endswith("_min_similarity_pct")
+        ]
+        for sk in sim_keys:
+            val = visual_checks.get(sk)
+            base = sk[: -len("_similarity_pct")]
+            min_val = visual_checks.get(f"{base}_min_similarity_pct")
+            if not isinstance(val, (int, float)) or isinstance(val, bool):
+                regressions.append(f"visual_checks.{sk} is non-numeric: {val!r}")
+            elif min_val is not None and val < float(min_val):
+                regressions.append(f"visual_checks.{sk}={val}% < min {min_val}%")
+
+    frames = st_report.get("frames")
+    verified_frames: dict[str, dict[str, Any]] = {}
+    if not isinstance(frames, dict) or not frames:
+        regressions.append("selftest_report.json missing frames metadata")
+    else:
+        if len(frames) > MAX_SCANOUT_FRAMES:
+            regressions.append(f"selftest_report.json frames count {len(frames)} > limit {MAX_SCANOUT_FRAMES}")
+        for label, meta in frames.items():
+            if not isinstance(meta, dict) or not meta.get("file"):
+                regressions.append(f"frames.{label} malformed metadata")
+                continue
+            png_path = selftest_dir / str(meta["file"])
+            png_info, png_errs = _verify_png_header_and_hash(png_path)
+            regressions.extend(png_errs)
+            if png_info is not None:
+                verified_frames[label] = png_info
+                if meta.get("sha256") and png_info["sha256"] != meta.get("sha256"):
+                    regressions.append(
+                        f"PNG {png_info['file']} sha256 mismatch (disk={png_info['sha256']} != "
+                        f"report={meta.get('sha256')}) — possible forged report"
+                    )
+                if meta.get("bytes") is not None and png_info["bytes"] != meta.get("bytes"):
+                    regressions.append(
+                        f"PNG {png_info['file']} size mismatch (disk={png_info['bytes']} != "
+                        f"report={meta.get('bytes')})"
+                    )
+        if "home_before" in verified_frames and "settings_brightness" in verified_frames:
+            if verified_frames["home_before"]["sha256"] == verified_frames["settings_brightness"]["sha256"]:
+                regressions.append(
+                    "home_before and settings_brightness PNGs have identical SHA256 (0% real screen change)"
+                )
+        else:
+            regressions.append(
+                "settings-brightness report must include both 'home_before' and 'settings_brightness' PNG frames"
+            )
+
+    # 3. Report-level WLED check sanity.
+    rep_wled = st_report.get("wled_checks")
+    if not isinstance(rep_wled, dict):
+        regressions.append("selftest_report.json missing wled_checks block")
+    else:
+        if rep_wled.get("has_nonzero_duty0_change") is not True:
+            regressions.append("selftest_report.json wled_checks.has_nonzero_duty0_change is not true")
+        trans = rep_wled.get("duty0_transitions")
+        if not isinstance(trans, list) or not trans:
+            regressions.append("selftest_report.json wled_checks.duty0_transitions is empty")
+        else:
+            valid_nonzero = [
+                t for t in trans
+                if isinstance(t, dict)
+                and isinstance(t.get("from"), int)
+                and isinstance(t.get("to"), int)
+                and isinstance(t.get("delta"), int)
+                and t["delta"] != 0
+                and (t["to"] - t["from"] == t["delta"])
+            ]
+            if not valid_nonzero:
+                regressions.append("selftest_report.json wled_checks.duty0_transitions has no valid non-zero delta")
+        if rep_wled.get("fault_events", 0) != 0 or rep_wled.get("poison_events", 0) != 0:
+            regressions.append(
+                f"selftest_report.json wled_checks fault={rep_wled.get('fault_events')} "
+                f"poison={rep_wled.get('poison_events')} (expected 0/0)"
+            )
+
+    # 4. Raw serial.raw.log cross-verification (mandatory to block forged JSON reports).
+    search_root = selftest_run_dir.resolve() if selftest_run_dir is not None else selftest_dir
+    log_path = _resolve_serial_log(search_root)
+    if log_path is None and selftest_run_dir is None:
+        # Also check sibling run_dir if selftest_dir was nested inside a trial dir.
+        log_path = _resolve_serial_log(selftest_dir.parent)
+
+    report_token = st_report.get("token") if isinstance(st_report.get("token"), str) else None
+    token = explicit_token or report_token
+    if report_token and not TOKEN_RE.fullmatch(report_token):
+        regressions.append(f"selftest_report.json invalid token: {report_token!r}")
+    if explicit_token and report_token and explicit_token != report_token:
+        regressions.append(f"explicit selftest token {explicit_token} != report token {report_token}")
+
+    serial_wled_check: dict[str, Any] | None = None
+    periph_report: dict[str, Any] | None = None
+    ret_check: dict[str, Any] | None = None
+    log_bytes_len: int | None = None
+    log_sha256: str | None = None
+    dropped_zero = False
+    dropped_line: str | None = None
+
+    if log_path is None:
+        regressions.append(
+            "missing selftest serial.raw.log (pass --selftest-run-dir) for raw WLED duty0/sinks=7/"
+            "FadePeriod/dropped=0/4-phase return verification"
+        )
+    else:
+        raw_bytes = log_path.read_bytes()
+        log_bytes_len = len(raw_bytes)
+        log_sha256 = _sha256_bytes(raw_bytes)
+        results_row, res_errs = _load_results_row(search_root)
+        regressions.extend(res_errs)
+
+        log_token, tok_errs = _extract_unique_live_token(raw_bytes)
+        if token is None:
+            token = log_token
+        if token is None:
+            regressions.extend(tok_errs)
+        elif log_token and token != log_token:
+            regressions.append(f"selftest token {token} != serial.raw.log LIVE token {log_token}")
+
+        periph_report = v740v.verify_log_bytes(
+            raw_bytes,
+            log_label=str(log_path),
+            modes=selftest_modes,
+            token=token,
+            allow_idle_skip_off=allow_idle_skip_off,
+            require_backlight_fade=require_fade_nonzero,
+        )
+        if periph_report["verdict"] != "PASS":
+            regressions.extend(f"[selftest-periph] {msg}" for msg in periph_report["regressions"])
+        dropped_zero = bool(periph_report["checks"]["serial_integrity"]["metrics"]["dropped_zero"])
+        dropped_line = _extract_dropped_line(periph_report)
+
+        serial_wled_check = _analyze_v740_brightness_serial(
+            raw_bytes,
+            require_fade_nonzero=require_fade_nonzero,
+        )
+        regressions.extend(f"[selftest-wled] {msg}" for msg in serial_wled_check["regressions"])
+
+        # Cross-check report distinct_nonzero_duty0 against raw serial log to catch forgery.
+        if isinstance(rep_wled, dict):
+            rep_distinct = set(rep_wled.get("distinct_nonzero_duty0") or [])
+            raw_distinct = set(serial_wled_check["distinct_nonzero_duty0"])
+            if rep_distinct and not rep_distinct.issubset(raw_distinct):
+                regressions.append(
+                    f"forged wled_checks detected: report distinct_nonzero_duty0={sorted(rep_distinct)} "
+                    f"not subset of raw serial log values={sorted(raw_distinct)}"
+                )
+
+        ret_check = _verify_four_phase_return(raw_bytes, token, results_row)
+        regressions.extend(f"[selftest-return] {msg}" for msg in ret_check["regressions"])
+
+    return {
+        "round": "ui_selftest_settings_brightness",
+        "verdict": "PASS" if not regressions else "FAIL",
+        "selftest_dir": str(selftest_dir),
+        "selftest_report_path": str(report_path),
+        "selftest_report_sha256": _sha256_bytes(report_raw),
+        "selftest_run_dir": str(search_root) if log_path is not None else None,
+        "log_path": str(log_path) if log_path is not None else None,
+        "log_bytes": log_bytes_len,
+        "log_sha256": log_sha256,
+        "token": token,
+        "playbook": playbook_name,
+        "harness_version": hv,
+        "visual_checks": visual_checks if isinstance(visual_checks, dict) else None,
+        "verified_frames": verified_frames,
+        "report_wled_checks": rep_wled if isinstance(rep_wled, dict) else None,
+        "serial_wled_v740": serial_wled_check,
+        "dropped_zero": dropped_zero,
+        "dropped_line": dropped_line,
+        "v740_periph_report": periph_report,
+        "return_evidence": ret_check,
+        "regressions": regressions,
+    }
+
+
+def build_reproducibility_draft(
+    suite_report: dict[str, Any],
+    *,
+    report_id: str | None = None,
+    date_str: str | None = None,
+) -> dict[str, Any]:
+    """Build a reproducibility/-ready JSON draft strictly from parsed measurements."""
+    today = date_str or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    rid = report_id or f"v740-live-suite-actual-observation-{today.replace('-', '')}"
+    rounds = suite_report.get("rounds", {})
+
+    draft: dict[str, Any] = {
+        "report_id": rid,
+        "draft_status": "AUTO_GENERATED_FROM_LOGS_ONLY",
+        "date": today,
+        "overall_verdict": suite_report["verdict"],
+        "verifier": "verify_v740_live_suite.py",
+        "schema_version": SCHEMA_VERSION,
+        "device": {
+            "model": "Sony Xperia XZ1 Compact (lilac / SO-02K)",
+            "serial": EXPECTED_SERIAL,
+            "vid": EXPECTED_VID,
+            "pid": EXPECTED_PID,
+            "max_cycles": 1,
+            "expected_pon": EXPECTED_PON,
+        },
+        "rounds": {},
+        "regressions": list(suite_report.get("regressions", [])),
+    }
+
+    if "ramcpu_v740" in rounds:
+        r1 = rounds["ramcpu_v740"]
+        p_chk = (r1.get("v740_periph_report") or {}).get("checks", {})
+        draft["rounds"]["round_1_ramcpu_v740"] = {
+            "verdict": r1.get("verdict"),
+            "run_dir": r1.get("run_dir"),
+            "token": r1.get("token"),
+            "log_bytes": r1.get("log_bytes"),
+            "log_sha256": r1.get("log_sha256"),
+            "results_result": r1.get("results_result"),
+            "results_reason": r1.get("results_reason"),
+            "final_state": r1.get("final_state"),
+            "gallium_lines": r1.get("gallium_lines"),
+            "dropped_zero": r1.get("dropped_zero"),
+            "dropped_line": r1.get("dropped_line"),
+            "v740_periph_metrics": {k: v.get("metrics") for k, v in p_chk.items()},
+            "return_evidence": {
+                "complete": (r1.get("return_evidence") or {}).get("complete"),
+                "reason": (r1.get("return_evidence") or {}).get("reason"),
+                "marker_positions": (r1.get("return_evidence") or {}).get("marker_positions"),
+                "final_reset_marker_seen": (r1.get("return_evidence") or {}).get("final_reset_marker_seen"),
+            },
+        }
+
+    if "gpu_v740_turbo" in rounds:
+        r2 = rounds["gpu_v740_turbo"]
+        b_chk = (r2.get("v740_periph_ux_turbo_report") or {}).get("checks", {})
+        draft["rounds"]["round_2_gpu_v740_turbo"] = {
+            "verdict": r2.get("verdict"),
+            "run_dir": r2.get("run_dir"),
+            "token": r2.get("token"),
+            "log_bytes": r2.get("log_bytes"),
+            "log_sha256": r2.get("log_sha256"),
+            "results_result": r2.get("results_result"),
+            "results_reason": r2.get("results_reason"),
+            "final_state": r2.get("final_state"),
+            "dropped_zero": r2.get("dropped_zero"),
+            "dropped_line": r2.get("dropped_line"),
+            "gpu_telemetry": r2.get("gpu_telemetry"),
+            "v740_periph_ux_turbo_metrics": {k: v.get("metrics") for k, v in b_chk.items()},
+            "return_evidence": {
+                "complete": (r2.get("return_evidence") or {}).get("complete"),
+                "reason": (r2.get("return_evidence") or {}).get("reason"),
+                "marker_positions": (r2.get("return_evidence") or {}).get("marker_positions"),
+                "final_reset_marker_seen": (r2.get("return_evidence") or {}).get("final_reset_marker_seen"),
+            },
+        }
+
+    if "ui_selftest_settings_brightness" in rounds:
+        r3 = rounds["ui_selftest_settings_brightness"]
+        sw = r3.get("serial_wled_v740") or {}
+        draft["rounds"]["round_3_ui_selftest_settings_brightness"] = {
+            "verdict": r3.get("verdict"),
+            "selftest_dir": r3.get("selftest_dir"),
+            "selftest_report_sha256": r3.get("selftest_report_sha256"),
+            "selftest_run_dir": r3.get("selftest_run_dir"),
+            "token": r3.get("token"),
+            "playbook": r3.get("playbook"),
+            "harness_version": r3.get("harness_version"),
+            "log_bytes": r3.get("log_bytes"),
+            "log_sha256": r3.get("log_sha256"),
+            "dropped_zero": r3.get("dropped_zero"),
+            "dropped_line": r3.get("dropped_line"),
+            "visual_checks": r3.get("visual_checks"),
+            "verified_frames": r3.get("verified_frames"),
+            "wled_v740_serial": {
+                "observed_sinks": sw.get("observed_sinks"),
+                "sinks7_confirmed": sw.get("sinks7_confirmed"),
+                "set_properties_count": sw.get("set_properties_count"),
+                "distinct_nonzero_duty0": sw.get("distinct_nonzero_duty0"),
+                "duty0_transitions": sw.get("duty0_transitions"),
+                "max_abs_duty0_delta": sw.get("max_abs_duty0_delta"),
+                "fade_bounded": sw.get("fade_bounded"),
+                "fade_nonzero_count": sw.get("fade_nonzero_count"),
+                "max_fade_q16": sw.get("max_fade_q16"),
+                "max_fade_ms": sw.get("max_fade_ms"),
+                "fault_count": sw.get("fault_count"),
+                "poison_count": sw.get("poison_count"),
+            },
+            "return_evidence": {
+                "complete": (r3.get("return_evidence") or {}).get("complete"),
+                "reason": (r3.get("return_evidence") or {}).get("reason"),
+                "marker_positions": (r3.get("return_evidence") or {}).get("marker_positions"),
+                "final_reset_marker_seen": (r3.get("return_evidence") or {}).get("final_reset_marker_seen"),
+            },
+        }
+
+    return draft
+
+
+def verify_v740_live_suite(
+    *,
+    ramcpu_dir: Path | None = None,
+    gpu_dir: Path | None = None,
+    selftest_dir: Path | None = None,
+    selftest_run_dir: Path | None = None,
+    ramcpu_token: str | None = None,
+    gpu_token: str | None = None,
+    selftest_token: str | None = None,
+    require_ramcpu: bool = False,
+    require_gpu: bool = False,
+    require_selftest: bool = False,
+    selftest_modes: tuple[str, ...] = ("v740-periph",),
+    require_fade_nonzero: bool = False,
+    allow_idle_skip_off: bool = False,
+    expect_safearea: str = "auto",
+    require_glayout: bool = False,
+) -> dict[str, Any]:
+    rounds: dict[str, dict[str, Any]] = {}
+    regressions: list[str] = []
+
+    if ramcpu_dir is not None:
+        r1 = verify_ramcpu_round(
+            ramcpu_dir,
+            explicit_token=ramcpu_token,
+            allow_idle_skip_off=allow_idle_skip_off,
+        )
+        rounds["ramcpu_v740"] = r1
+        regressions.extend(f"[ramcpu_v740] {msg}" for msg in r1["regressions"])
+    elif require_ramcpu:
+        regressions.append("[ramcpu_v740] required --ramcpu-dir not provided")
+
+    if gpu_dir is not None:
+        r2 = verify_gpu_turbo_round(
+            gpu_dir,
+            explicit_token=gpu_token,
+            allow_idle_skip_off=allow_idle_skip_off,
+            expect_safearea=expect_safearea,
+            require_glayout=require_glayout,
+        )
+        rounds["gpu_v740_turbo"] = r2
+        regressions.extend(f"[gpu_v740_turbo] {msg}" for msg in r2["regressions"])
+    elif require_gpu:
+        regressions.append("[gpu_v740_turbo] required --gpu-dir not provided")
+
+    if selftest_dir is not None:
+        r3 = verify_selftest_brightness_round(
+            selftest_dir,
+            selftest_run_dir=selftest_run_dir,
+            explicit_token=selftest_token,
+            selftest_modes=selftest_modes,
+            require_fade_nonzero=require_fade_nonzero,
+            allow_idle_skip_off=allow_idle_skip_off,
+        )
+        rounds["ui_selftest_settings_brightness"] = r3
+        regressions.extend(f"[ui_selftest_settings_brightness] {msg}" for msg in r3["regressions"])
+    elif require_selftest:
+        regressions.append("[ui_selftest_settings_brightness] required --selftest-dir not provided")
+
+    if not rounds:
+        regressions.append("no round directories provided (specify --ramcpu-dir, --gpu-dir, and/or --selftest-dir)")
+
+    # Cross-round distinct token check (prevent accidentally passing the same boot dir twice).
+    seen_tokens: dict[str, str] = {}
+    for rname, rdata in rounds.items():
+        tok = rdata.get("token")
+        if isinstance(tok, str) and TOKEN_RE.fullmatch(tok):
+            if tok in seen_tokens:
+                regressions.append(
+                    f"duplicate boot token {tok} shared across {seen_tokens[tok]} and {rname}"
+                )
+            else:
+                seen_tokens[tok] = rname
+
+    passed = sum(1 for r in rounds.values() if r.get("verdict") == "PASS")
+    failed = sum(1 for r in rounds.values() if r.get("verdict") != "PASS")
+    verdict = "PASS" if (rounds and failed == 0 and not regressions) else "FAIL"
+
+    return {
+        "verifier": "verify_v740_live_suite.py",
+        "schema_version": SCHEMA_VERSION,
+        "verdict": verdict,
+        "summary": {
+            "rounds_passed": passed,
+            "rounds_failed": failed,
+            "rounds_total": len(rounds),
+        },
+        "rounds": rounds,
+        "regressions": regressions,
+        "device_operations": 0,
+    }
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="One-shot offline closed-loop verifier for v740 dual/triple real-silicon runs."
+    )
+    p.add_argument("--ramcpu-dir", type=Path, help="Round 1 ramcpu-v740-r1 run directory")
+    p.add_argument("--gpu-dir", type=Path, help="Round 2 gpu-v740-turbo-r1 run directory")
+    p.add_argument("--selftest-dir", type=Path, help="Round 3 ui_selftest.py settings-brightness output directory")
+    p.add_argument(
+        "--selftest-run-dir",
+        type=Path,
+        help="Round 3 run_trial directory containing cycle-01/serial.raw.log (if separate from --selftest-dir)",
+    )
+    p.add_argument("--ramcpu-token", help="Optional 16-hex token for Round 1")
+    p.add_argument("--gpu-token", help="Optional 16-hex token for Round 2")
+    p.add_argument("--selftest-token", help="Optional 16-hex token for Round 3")
+    p.add_argument("--require-ramcpu", action="store_true", help="Fail if --ramcpu-dir is omitted")
+    p.add_argument("--require-gpu", action="store_true", help="Fail if --gpu-dir is omitted")
+    p.add_argument("--require-selftest", action="store_true", help="Fail if --selftest-dir is omitted")
+    p.add_argument(
+        "--selftest-modes",
+        choices=("v740-periph", "both"),
+        default="v740-periph",
+        help="v740_periph_verifier modes to run on selftest serial.raw.log (default: v740-periph)",
+    )
+    p.add_argument(
+        "--require-fade-nonzero",
+        action="store_true",
+        help="Require at least one setProperties line with fade > 0 (still bounded <= 1500 ms)",
+    )
+    p.add_argument("--allow-idle-skip-off", action="store_true")
+    p.add_argument("--expect-safearea", choices=("auto", "on", "off"), default="auto")
+    p.add_argument("--require-glayout", action="store_true")
+    p.add_argument("--output", type=Path, help="Write full verification report JSON to this path")
+    p.add_argument(
+        "--evidence-draft",
+        type=Path,
+        help="Write reproducibility/-ready actual observation draft JSON to this path",
+    )
+    p.add_argument("--report-id", help="Optional report_id for --evidence-draft")
+    p.add_argument("--date", help="Optional YYYY-MM-DD date override for --evidence-draft")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    if args.ramcpu_dir is None and args.gpu_dir is None and args.selftest_dir is None:
+        print(
+            json.dumps({"verdict": "FAIL", "error": "Provide at least one of --ramcpu-dir, --gpu-dir, --selftest-dir"}),
+            file=sys.stderr,
+        )
+        return 2
+
+    st_modes = ("v740-periph", "ux-turbo") if args.selftest_modes == "both" else ("v740-periph",)
+    report = verify_v740_live_suite(
+        ramcpu_dir=args.ramcpu_dir,
+        gpu_dir=args.gpu_dir,
+        selftest_dir=args.selftest_dir,
+        selftest_run_dir=args.selftest_run_dir,
+        ramcpu_token=args.ramcpu_token,
+        gpu_token=args.gpu_token,
+        selftest_token=args.selftest_token,
+        require_ramcpu=args.require_ramcpu,
+        require_gpu=args.require_gpu,
+        require_selftest=args.require_selftest,
+        selftest_modes=st_modes,
+        require_fade_nonzero=args.require_fade_nonzero,
+        allow_idle_skip_off=args.allow_idle_skip_off,
+        expect_safearea=args.expect_safearea,
+        require_glayout=args.require_glayout,
+    )
+
+    encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(encoded, encoding="utf-8", newline="\n")
+
+    if args.evidence_draft is not None:
+        draft = build_reproducibility_draft(report, report_id=args.report_id, date_str=args.date)
+        args.evidence_draft.parent.mkdir(parents=True, exist_ok=True)
+        args.evidence_draft.write_text(
+            json.dumps(draft, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+    sys.stdout.write(encoded)
+    return 0 if report["verdict"] == "PASS" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
