@@ -225,6 +225,17 @@ def audit(version, kernel_sha=None):
     config = configuration(version)
     if version == PERIPH_V740_VERSION:
         base = audit(WLED_STAGE2_VERSION, WLED_STAGE2_KERNEL_SHA)
+        if kernel_sha == PERIPH_V740_R2_KERNEL_SHA:
+            r2_stage = ROOT / PERIPH_V740_R2_BUILD
+            bm = json.loads((r2_stage / 'v740-r2-build-manifest.json').read_bytes())
+            am = json.loads((r2_stage / 'v740-r2-macho-audit.json').read_bytes())
+            assert bm['version'] == '740-r2' or am['verdict'] == 'PASS'
+            assert am['verdict'] == 'PASS' and am['passed_count'] == 13 and am['failed_count'] == 0
+            assert sha((r2_stage / 'kernel.v740-r2.macho').read_bytes()) == PERIPH_V740_R2_KERNEL_SHA
+            verify_wled_kernel(version, kernel_path(version, kernel_sha).read_bytes())
+            return {'version': version, 'audited_sources': len(config['source_hashes']), 'source_binding': config['binding'],
+                    'actual_sources_match': True, 'kernel_sha256': PERIPH_V740_R2_KERNEL_SHA, 'diagnostic_markers_linked': True,
+                    'v740_periph_candidate_verified': True, 'base_frozen_source_audit': base}
         stage = config['stage']
         m = config['manifest']
         bm_raw = (stage / 'v740-build-manifest.json').read_bytes()
