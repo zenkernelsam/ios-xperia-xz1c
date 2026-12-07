@@ -165,7 +165,7 @@ class DiagnosticOps(StartupObservation,LiveOps):
                 self.journal.event('SWIPE_OBSERVATION_POINT',token=artifact.token,elapsed_seconds=now,F12_ready=True,current_LIVE=True)
                 self.request_swipe(artifact)
             capture_after=artifact.data.get('screen_capture_after_seconds')
-            if capture_after is not None and policy.live and now>=capture_after and not self.screen_attempted:
+            if not getattr(self,'disable_auto_screen',False) and capture_after is not None and policy.live and now>=capture_after and not self.screen_attempted:
                 self.journal.event('SCREEN_OBSERVATION_POINT',token=artifact.token,elapsed_seconds=now)
                 try:self.screen(self.directory/'screens',artifact,100)
                 except (Refuse,OSError,ValueError,subprocess.TimeoutExpired):
@@ -215,6 +215,7 @@ def main():
     p.add_argument('--gles-evidence')
     p.add_argument('--native-evidence')
     p.add_argument('--png-evidence')
+    p.add_argument('--disable-auto-screen',action='store_true',help='Disable periodic screen_capture_after_seconds and post-observe auto-screen when ui_selftest.py owns scanout')
     p.add_argument('--wait-before-guard',type=int,default=0)
     a=p.parse_args();bundle=Path(a.bundle)
     assert a.wait_before_guard==0 or 30<=a.wait_before_guard<=120, 'Pre-guard wait must leave the full current-boot return budget'
@@ -313,6 +314,12 @@ def main():
     (directory/'source-audit.log').write_text(audit.stdout+audit.stderr)
     journal=Journal(directory);lock=LiveLock(directory/'device.lock');ops=DiagnosticOps(journal)
     ops.wait_before_guard_seconds=a.wait_before_guard
+    if a.disable_auto_screen:
+        ops.disable_auto_screen=True
+        plan=dict(plan)
+        plan.pop('screen_capture_after_seconds',None)
+        plan['screen_required']=False
+        journal.event('AUTO_SCREEN_DISABLED',reason='ui_selftest_owns_scanout',original_capture_after=record.get('screen_capture_after_seconds'))
     write_json(directory/'owner.json',{'pid':os.getpid(),'token':record['token'],'mode':mode,'max_cycles':1})
     print('RUN_DIR='+str(directory),flush=True);print(json.dumps({k:record[k] for k in ('token','kernel_sha256','sha256','trial_mode')}),flush=True)
     try:

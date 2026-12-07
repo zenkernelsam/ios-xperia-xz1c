@@ -41,6 +41,10 @@ extern "C" bool sweetgl_init(void);
 @interface SweetMTLDevice (CommandQueues)
 - (id<MTLCommandQueue>)newCommandQueue;
 - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)count;
+- (id<MTLFence>)newFence;
+- (id<MTLEvent>)newEvent;
+- (id<MTLSharedEvent>)newSharedEvent;
+- (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)sharedEventHandle;
 @end
 
 static bool native_base_available(void)
@@ -173,6 +177,10 @@ static bool native_base_available(void)
 - (id<MTLCommandQueue>)newCommandQueue{return [[SweetMTLCommandQueue alloc] initWithDevice:self];}
 - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)count
 {return [[SweetMTLCommandQueue alloc] initWithDevice:self maximumBuffers:count];}
+- (id<MTLFence>)newFence{return [[SweetMTLFence alloc] initWithOwner:self];}
+- (id<MTLEvent>)newEvent{return [[SweetMTLEvent alloc] initWithOwner:self];}
+- (id<MTLSharedEvent>)newSharedEvent{return [[SweetMTLSharedEvent alloc] initWithOwner:self];}
+- (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)sharedEventHandle{(void)sharedEventHandle;return nil;}
 @end
 #if !defined(SWEET_METAL_NO_COMPUTE)
 @implementation SweetMTLDevice (ComputePipelines)
@@ -206,6 +214,23 @@ static bool native_base_available(void)
     if(error)*error=nil;if(function.device!=self)return nil;auto pipeline=[[SweetMTLComputePipeline alloc] initWithFunction:(SweetMTLFunction *)function];
     if(!pipeline && error)*error=metal_queue_error(@"Compute kernel required");return pipeline;
 }
+- (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)function options:(MTLPipelineOption)options reflection:(MTLAutoreleasedComputePipelineReflection *)reflection error:(NSError **)error
+{
+    (void)options;
+    if(reflection)*reflection=nil;
+    return [self newComputePipelineStateWithFunction:function error:error];
+}
+- (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor options:(MTLPipelineOption)options reflection:(MTLAutoreleasedComputePipelineReflection *)reflection error:(NSError **)error
+{
+    (void)options;
+    if(reflection)*reflection=nil;
+    if(error)*error=nil;
+    if(!descriptor || !descriptor.computeFunction){
+        if(error)*error=metal_queue_error(@"Compute pipeline descriptor and function required");
+        return nil;
+    }
+    return [self newComputePipelineStateWithFunction:descriptor.computeFunction error:error];
+}
 @end
 #endif
 
@@ -221,20 +246,28 @@ static bool native_base_available(void)
 {
     if(!descriptor || !descriptor.width || !descriptor.height)return nil;
     if(descriptor.storageMode==MTLStorageModeMemoryless)return [[SweetMTLTexture alloc] initMemorylessWithOwner:self descriptor:descriptor];
-    uint32_t pixel=sweet_texture_pixel_bytes((uint32_t)descriptor.pixelFormat);
-    if(!pixel || descriptor.width>16384 || descriptor.height>16384 || descriptor.sampleCount>4 || !sweet_multisample_count((uint32_t)descriptor.sampleCount))return nil;
-    if(descriptor.pixelFormat==MTLPixelFormatDepth32Float && (descriptor.mipmapLevelCount!=1 || !sweet_multisample_count((uint32_t)descriptor.sampleCount) ||
+    bool gallium=sweetgl_metal_select_backend_policy(nullptr)==SWEET_MG_BACKEND_GALLIUM;
+    uint32_t pixel=sweet_texture_pixel_bytes((uint32_t)descriptor.pixelFormat),slices=0;
+    if(!pixel || descriptor.sampleCount>4 || !sweet_multisample_count((uint32_t)descriptor.sampleCount) ||
+        !sweet_metal_rt_texture_descriptor_dims_valid((uint32_t)descriptor.textureType,descriptor.width,descriptor.height,descriptor.depth,descriptor.arrayLength,(uint32_t)descriptor.mipmapLevelCount,(uint32_t)descriptor.sampleCount,gallium,&slices) ||
+        !sweet_metal_rt_texture_usage_allowed((uint32_t)descriptor.usage,gallium))return nil;
+    if((descriptor.pixelFormat==MTLPixelFormatDepth32Float || descriptor.pixelFormat==MTLPixelFormatDepth16Unorm) && (descriptor.mipmapLevelCount!=1 || !sweet_multisample_count((uint32_t)descriptor.sampleCount) ||
         descriptor.usage!=MTLTextureUsageRenderTarget || !sweetgl_metal_depth32_supported()))return nil;
     if(descriptor.pixelFormat==MTLPixelFormatStencil8 && (descriptor.mipmapLevelCount!=1 || !sweet_multisample_count((uint32_t)descriptor.sampleCount) ||
         descriptor.usage!=MTLTextureUsageRenderTarget || !sweetgl_metal_stencil8_supported()))return nil;
     uint64_t pitch=(descriptor.width*pixel+63)&~UINT64_C(63);
-    SweetTextureLayout levels[15];uint64_t bytes=0;
+    SweetTextureLayout levels[15];uint64_t bytes=0,sliceStride=0,totalBytes=0;
     if(descriptor.sampleCount>1){uint32_t row=0;
         if(descriptor.storageMode!=MTLStorageModePrivate || descriptor.textureType!=MTLTextureType2DMultisample || descriptor.mipmapLevelCount!=1 ||
             descriptor.usage!=MTLTextureUsageRenderTarget || !sweetgl_metal_multisample_supported((uint32_t)descriptor.pixelFormat,(uint32_t)descriptor.sampleCount) ||
             !sweet_multisample_footprint((uint32_t)descriptor.width,(uint32_t)descriptor.height,pixel,(uint32_t)descriptor.sampleCount,64,(UINT64_C(256)<<20)-64,&row,&bytes))return nil;
         pitch=row;
-    }else if(!sweet_texture_chain(descriptor.width,descriptor.height,(uint32_t)descriptor.pixelFormat,0,pitch,descriptor.mipmapLevelCount,UINT64_C(256)<<20,levels,bytes))return nil;
+    }else{
+        if(!sweet_texture_chain(descriptor.width,descriptor.height,(uint32_t)descriptor.pixelFormat,0,pitch,(uint32_t)descriptor.mipmapLevelCount,UINT64_C(256)<<20,levels,bytes))return nil;
+        uint64_t lvlBytes[15]={};for(uint32_t i=0;i<(uint32_t)descriptor.mipmapLevelCount;++i)lvlBytes[i]=levels[i].bytes;
+        if(!sweet_metal_rt_texture_total_bytes((uint32_t)descriptor.textureType,descriptor.depth,descriptor.arrayLength,lvlBytes,(uint32_t)descriptor.mipmapLevelCount,UINT64_C(256)<<20,&sliceStride,&totalBytes))return nil;
+        bytes=totalBytes;
+    }
     uint64_t offset=descriptor.sampleCount>1?64:0;if(offset)bytes+=128;
     auto buffer=(SweetMTLBuffer *)[self newBufferWithLength:bytes options:descriptor.resourceOptions&~MTLResourceStorageModeMask];
     auto texture=buffer?[[SweetMTLTexture alloc] initWithBuffer:buffer descriptor:descriptor offset:offset pitch:pitch]:nil;
@@ -248,6 +281,12 @@ static bool native_base_available(void)
 {
     if(error)*error=nil;
     return [[SweetMTLRenderPipeline alloc] initWithOwner:self descriptor:descriptor error:error];
+}
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor options:(MTLPipelineOption)options reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error
+{
+    (void)options;
+    if(reflection)*reflection=nil;
+    return [self newRenderPipelineStateWithDescriptor:descriptor error:error];
 }
 @end
 #endif

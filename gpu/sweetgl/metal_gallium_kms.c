@@ -47,6 +47,7 @@ static enum pipe_format kms_texture_format(uint32_t mtl_format, uint32_t *out_bp
     case 12u:  *out_bpp = 1u;  return PIPE_FORMAT_R8_SNORM;
     case 20u:  *out_bpp = 2u;  return PIPE_FORMAT_R16_UNORM;
     case 25u:  *out_bpp = 2u;  return PIPE_FORMAT_R16_FLOAT;
+    case 30u:  *out_bpp = 2u;  return PIPE_FORMAT_R8G8_UNORM;
     case 53u:  *out_bpp = 4u;  return PIPE_FORMAT_R32_UINT;
     case 55u:  *out_bpp = 4u;  return PIPE_FORMAT_R32_FLOAT;
     case 60u:  *out_bpp = 4u;  return PIPE_FORMAT_R16G16_UNORM;
@@ -62,6 +63,7 @@ static enum pipe_format kms_texture_format(uint32_t mtl_format, uint32_t *out_bp
     case 110u: *out_bpp = 8u;  return PIPE_FORMAT_R16G16B16A16_UNORM;
     case 115u: *out_bpp = 8u;  return PIPE_FORMAT_R16G16B16A16_FLOAT;
     case 125u: *out_bpp = 16u; return PIPE_FORMAT_R32G32B32A32_FLOAT;
+    case 250u: *out_bpp = 2u;  return PIPE_FORMAT_Z16_UNORM;
     case 252u: *out_bpp = 4u;  return PIPE_FORMAT_Z32_FLOAT;
     case 253u: *out_bpp = 1u;  return PIPE_FORMAT_S8_UINT;
     case 255u: *out_bpp = 4u;  return PIPE_FORMAT_Z24_UNORM_S8_UINT;
@@ -72,7 +74,7 @@ static enum pipe_format kms_texture_format(uint32_t mtl_format, uint32_t *out_bp
 
 static bool kms_is_ds_pipe_format(enum pipe_format fmt)
 {
-    return fmt == PIPE_FORMAT_Z32_FLOAT || fmt == PIPE_FORMAT_S8_UINT ||
+    return fmt == PIPE_FORMAT_Z16_UNORM || fmt == PIPE_FORMAT_Z32_FLOAT || fmt == PIPE_FORMAT_S8_UINT ||
            fmt == PIPE_FORMAT_Z24_UNORM_S8_UINT || fmt == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
 }
 

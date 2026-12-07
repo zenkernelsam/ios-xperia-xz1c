@@ -299,6 +299,22 @@ static NSError *metal_compile_error(const std::string &error)
         [NSException raise:NSInvalidArgumentException format:@"Invalid Metal dispatchThreads grid"];
     [self dispatchThreadgroups:MTLSizeMake(gr[0],gr[1],gr[2]) threadsPerThreadgroup:local];
 }
+- (void)updateFence:(id<MTLFence>)fence
+{
+    @autoreleasepool{
+        if(!sweet_metal_rt_fence_validate(_ended?true:false,[fence isKindOfClass:[SweetMTLFence class]]?true:false,fence.device==self.device) ||
+            ![_commands appendOperation:@{@"fenceUpdate":@YES,@"fence":fence,@"stages":@0}])
+            [NSException raise:NSInvalidArgumentException format:@"Invalid Metal compute updateFence state/owner"];
+    }
+}
+- (void)waitForFence:(id<MTLFence>)fence
+{
+    @autoreleasepool{
+        if(!sweet_metal_rt_fence_validate(_ended?true:false,[fence isKindOfClass:[SweetMTLFence class]]?true:false,fence.device==self.device) ||
+            ![_commands appendOperation:@{@"fenceWait":@YES,@"fence":fence,@"stages":@0}])
+            [NSException raise:NSInvalidArgumentException format:@"Invalid Metal compute waitForFence state/owner"];
+    }
+}
 - (void)doesNotRecognizeSelector:(SEL)selector
 {fprintf(stderr,"SWEET METAL missing class=compute_encoder selector=%s original_exception=1\n",sel_getName(selector));[super doesNotRecognizeSelector:selector];}
 @end

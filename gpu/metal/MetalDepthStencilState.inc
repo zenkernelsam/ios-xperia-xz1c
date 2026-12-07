@@ -42,6 +42,7 @@ SWEET_COMPARE_ABI(Greater,4);SWEET_COMPARE_ABI(NotEqual,5);SWEET_COMPARE_ABI(Gre
 SWEET_STENCIL_OP_ABI(Keep,0);SWEET_STENCIL_OP_ABI(Zero,1);SWEET_STENCIL_OP_ABI(Replace,2);SWEET_STENCIL_OP_ABI(IncrementClamp,3);
 SWEET_STENCIL_OP_ABI(DecrementClamp,4);SWEET_STENCIL_OP_ABI(Invert,5);SWEET_STENCIL_OP_ABI(IncrementWrap,6);SWEET_STENCIL_OP_ABI(DecrementWrap,7);
 #undef SWEET_STENCIL_OP_ABI
+static_assert(uint32_t(MTLPixelFormatDepth16Unorm)==250,"Metal depth16 format ABI differs");
 static_assert(uint32_t(MTLPixelFormatDepth32Float)==252,"Metal depth32 format ABI differs");
 static_assert(uint32_t(MTLPixelFormatStencil8)==253,"Metal stencil8 format ABI differs");
 static_assert(uint32_t(MTLPixelFormatDepth32Float_Stencil8)==260,"Metal depth32_stencil8 format ABI differs");

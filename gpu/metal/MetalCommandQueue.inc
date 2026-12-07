@@ -17,9 +17,35 @@ static BOOL record_metal_blit_copy_texture_to_buffer(SweetMTLCommandBuffer *,id<
 static NSError *execute_metal_gallium_blit_copy_texture(NSDictionary *,id<MTLDevice>,uint32_t *);
 static NSError *execute_metal_gallium_blit_buffer_texture(NSDictionary *,id<MTLDevice>,uint32_t *);
 static int execute_metal_gallium_blit_fill_buffer(uint32_t,uint64_t,uint64_t,uint64_t,uint8_t,uint32_t *);
+static BOOL record_metal_blit_synchronize(SweetMTLCommandBuffer *,id<MTLResource>,BOOL,NSUInteger,NSUInteger);
+static NSError *execute_metal_gallium_blit_synchronize(NSDictionary *,id<MTLDevice>,uint32_t *);
+static NSError *execute_metal_gallium_sync_barrier(id<MTLDevice>,uint32_t *);
 static NSDictionary *new_metal_presentation(id,id<MTLDevice>,NSUInteger,double,NSDictionary *,NSError **);
 static NSError *execute_metal_presentation(NSDictionary *,id<MTLDevice>,uint32_t);
 #endif
+@interface SweetMTLFence : NSObject <MTLFence> {
+@public SweetMTLDevice *_owner;NSString *_label;NSLock *_lock;uint64_t _generation;uint32_t _lastStages;
+}
+- (instancetype)initWithOwner:(SweetMTLDevice *)owner;
+- (uint64_t)updateAfterStages:(MTLRenderStages)stages;
+- (uint64_t)sweetGeneration;
+@end
+@interface SweetMTLEvent : NSObject <MTLEvent> {
+@public SweetMTLDevice *_owner;NSString *_label;NSCondition *_condition;uint64_t _signaledValue;
+}
+- (instancetype)initWithOwner:(SweetMTLDevice *)owner;
+- (void)signalFromGPU:(uint64_t)value;
+- (BOOL)waitFromGPU:(uint64_t)value timeoutMS:(uint64_t)timeoutMS;
+@end
+@interface SweetMTLSharedEventWaiter : NSObject {
+@public dispatch_queue_t _queue;uint64_t _value;MTLSharedEventNotificationBlock _block;
+}
+- (instancetype)initWithQueue:(dispatch_queue_t)queue value:(uint64_t)value block:(MTLSharedEventNotificationBlock)block;
+@end
+@interface SweetMTLSharedEvent : SweetMTLEvent <MTLSharedEvent> {
+@public NSMutableArray *_waiters;
+}
+@end
 @interface SweetMTLCommandQueue : NSObject <MTLCommandQueue> {
 @public SweetMTLDevice *_device;dispatch_queue_t _execution;NSString *_label;
     NSCondition *_capacity;NSLock *_reservation;NSUInteger _maximumBuffers,_activeBuffers;
@@ -36,6 +62,7 @@ static NSError *execute_metal_presentation(NSDictionary *,id<MTLDevice>,uint32_t
 }
 - (instancetype)initWithQueue:(SweetMTLCommandQueue *)queue;
 - (BOOL)appendOperation:(NSDictionary *)operation;
+- (BOOL)appendCommandBufferOperation:(NSDictionary *)operation;
 - (void)finishEncoder;
 - (void)executeOperations;
 - (void)recordPresentation:(id<MTLDrawable>)drawable mode:(NSUInteger)mode time:(double)time options:(NSDictionary *)options;
@@ -47,6 +74,113 @@ static NSError *execute_metal_presentation(NSDictionary *,id<MTLDevice>,uint32_t
 @end
 static NSError *metal_queue_error(NSString *message,NSInteger code=MTLCommandBufferErrorInvalidResource)
 {return [NSError errorWithDomain:MTLCommandBufferErrorDomain code:code userInfo:@{NSLocalizedDescriptionKey:message}];}
+
+@implementation SweetMTLFence
+- (instancetype)initWithOwner:(SweetMTLDevice *)owner
+{if(!(self=[super init]))return nil;if(!owner){[self release];return nil;}_owner=[owner retain];_lock=[NSLock new];return self;}
+- (void)dealloc{[_lock release];[_label release];[_owner release];[super dealloc];}
+- (id<MTLDevice>)device{return _owner;}
+- (NSString *)label{[_lock lock];NSString *v=[[_label retain] autorelease];[_lock unlock];return v;}
+- (void)setLabel:(NSString *)label{NSString *next=[label copy];[_lock lock];[_label release];_label=next;[_lock unlock];}
+- (uint64_t)updateAfterStages:(MTLRenderStages)stages
+{[_lock lock];_lastStages=(uint32_t)stages;++_generation;uint64_t g=_generation;[_lock unlock];return g;}
+- (uint64_t)sweetGeneration{[_lock lock];uint64_t g=_generation;[_lock unlock];return g;}
+- (void)doesNotRecognizeSelector:(SEL)selector
+{fprintf(stderr,"SWEET METAL missing class=fence selector=%s original_exception=1\n",sel_getName(selector));[super doesNotRecognizeSelector:selector];}
+@end
+
+@implementation SweetMTLEvent
+- (instancetype)initWithOwner:(SweetMTLDevice *)owner
+{if(!(self=[super init]))return nil;if(!owner){[self release];return nil;}_owner=[owner retain];_condition=[NSCondition new];return self;}
+- (void)dealloc{[_condition release];[_label release];[_owner release];[super dealloc];}
+- (id<MTLDevice>)device{return _owner;}
+- (NSString *)label{[_condition lock];NSString *v=[[_label retain] autorelease];[_condition unlock];return v;}
+- (void)setLabel:(NSString *)label{NSString *next=[label copy];[_condition lock];[_label release];_label=next;[_condition unlock];}
+- (void)signalFromGPU:(uint64_t)value
+{[_condition lock];if(value>_signaledValue)_signaledValue=value;[_condition broadcast];[_condition unlock];}
+- (BOOL)waitFromGPU:(uint64_t)value timeoutMS:(uint64_t)timeoutMS
+{
+    [_condition lock];
+    if(_signaledValue<value && timeoutMS){
+        NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:(double)timeoutMS/1000.0];
+        while(_signaledValue<value){if(![_condition waitUntilDate:deadline])break;}
+    }
+    BOOL ok=_signaledValue>=value;
+    [_condition unlock];
+    return ok;
+}
+- (void)doesNotRecognizeSelector:(SEL)selector
+{fprintf(stderr,"SWEET METAL missing class=event selector=%s original_exception=1\n",sel_getName(selector));[super doesNotRecognizeSelector:selector];}
+@end
+
+@implementation SweetMTLSharedEventWaiter
+- (instancetype)initWithQueue:(dispatch_queue_t)queue value:(uint64_t)value block:(MTLSharedEventNotificationBlock)block
+{
+    if(!(self=[super init]))return nil;
+    if(queue)dispatch_retain(queue);
+    _queue=queue;_value=value;_block=[block copy];
+    return self;
+}
+- (void)dealloc{if(_queue)dispatch_release(_queue);[_block release];[super dealloc];}
+@end
+
+@implementation SweetMTLSharedEvent
+- (instancetype)initWithOwner:(SweetMTLDevice *)owner
+{if(!(self=[super initWithOwner:owner]))return nil;_waiters=[NSMutableArray new];return self;}
+- (void)dealloc{[_waiters release];[super dealloc];}
+- (id<MTLDevice>)device{return nil;}
+- (void)dispatchReadyWaitersLocked:(NSMutableArray *)ready value:(uint64_t)current
+{
+    NSUInteger i=0;
+    while(i<_waiters.count){
+        SweetMTLSharedEventWaiter *w=_waiters[i];
+        if(current>=w->_value){[ready addObject:w];[_waiters removeObjectAtIndex:i];}else{++i;}
+    }
+}
+- (void)fireWaiters:(NSArray *)ready value:(uint64_t)current
+{
+    for(SweetMTLSharedEventWaiter *w in ready){
+        dispatch_queue_t q=w->_queue?:dispatch_get_global_queue(QOS_CLASS_DEFAULT,0);
+        MTLSharedEventNotificationBlock cb=w->_block;
+        if(cb)dispatch_async(q,^{cb(self,current);});
+    }
+}
+- (uint64_t)signaledValue{[_condition lock];uint64_t v=_signaledValue;[_condition unlock];return v;}
+- (void)setSignaledValue:(uint64_t)value
+{
+    @autoreleasepool{
+        NSMutableArray *ready=[NSMutableArray array];
+        [_condition lock];_signaledValue=value;[self dispatchReadyWaitersLocked:ready value:value];[_condition broadcast];[_condition unlock];
+        [self fireWaiters:ready value:value];
+    }
+}
+- (void)signalFromGPU:(uint64_t)value
+{
+    @autoreleasepool{
+        NSMutableArray *ready=[NSMutableArray array];
+        [_condition lock];if(value>_signaledValue)_signaledValue=value;uint64_t cur=_signaledValue;
+        [self dispatchReadyWaitersLocked:ready value:cur];[_condition broadcast];[_condition unlock];
+        [self fireWaiters:ready value:cur];
+    }
+}
+- (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block
+{
+    if(!listener || !block)return;
+    dispatch_queue_t q=listener.dispatchQueue?:dispatch_get_global_queue(QOS_CLASS_DEFAULT,0);
+    BOOL immediate=NO;uint64_t cur=0;
+    [_condition lock];
+    if(_signaledValue>=value){immediate=YES;cur=_signaledValue;}
+    else{
+        SweetMTLSharedEventWaiter *w=[[SweetMTLSharedEventWaiter alloc] initWithQueue:q value:value block:block];
+        [_waiters addObject:w];[w release];
+    }
+    [_condition unlock];
+    if(immediate){MTLSharedEventNotificationBlock cb=[block copy];dispatch_async(q,^{cb(self,cur);[cb release];});}
+}
+- (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)milliseconds
+{return [self waitFromGPU:value timeoutMS:milliseconds];}
+- (MTLSharedEventHandle *)newSharedEventHandle{return nil;}
+@end
 
 @implementation SweetMTLCommandQueue
 - (instancetype)initWithDevice:(SweetMTLDevice *)device
@@ -133,6 +267,31 @@ static NSError *metal_queue_error(NSString *message,NSInteger code=MTLCommandBuf
     else{_state.invalid=true;allowed=false;}
     [_condition unlock];return allowed;
 }
+- (BOOL)appendCommandBufferOperation:(NSDictionary *)operation
+{
+    [_condition lock];bool allowed=_state.status==SweetMetal::QueueStatus::Created && !_state.encoderOpen && !_state.invalid;
+    if(allowed && _operations.count<4096)[_operations addObject:operation];
+    else{_state.invalid=true;allowed=false;}
+    [_condition unlock];return allowed;
+}
+- (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value
+{
+    bool isShared=[event isKindOfClass:[SweetMTLSharedEvent class]];
+    bool valid=[event isKindOfClass:[SweetMTLEvent class]] && (isShared || event.device==self.device);
+    @autoreleasepool{
+        if(!valid || ![self appendCommandBufferOperation:@{@"eventSignal":@YES,@"event":event,@"value":@(value)}])
+            [NSException raise:NSInvalidArgumentException format:@"Invalid Metal encodeSignalEvent state/owner"];
+    }
+}
+- (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value
+{
+    bool isShared=[event isKindOfClass:[SweetMTLSharedEvent class]];
+    bool valid=[event isKindOfClass:[SweetMTLEvent class]] && (isShared || event.device==self.device);
+    @autoreleasepool{
+        if(!valid || ![self appendCommandBufferOperation:@{@"eventWait":@YES,@"event":event,@"value":@(value)}])
+            [NSException raise:NSInvalidArgumentException format:@"Invalid Metal encodeWaitForEvent state/owner"];
+    }
+}
 - (void)finishEncoder{[_condition lock];if(!_state.endEncoder())_state.invalid=true;[_condition unlock];}
 - (void)enqueue
 {
@@ -174,7 +333,33 @@ static NSError *metal_queue_error(NSString *message,NSInteger code=MTLCommandBuf
             uint32_t sequence=0;failure=execute_metal_gallium_blit_buffer_texture(operation,self.device,&sequence);
             if(failure)break;
             [_condition lock];_sequence=sequence;++_GPUOperations;[_condition unlock];continue;}
+        if(operation[@"blitSynchronize"]){
+            uint32_t sequence=0;failure=execute_metal_gallium_blit_synchronize(operation,self.device,&sequence);
+            if(failure)break;
+            [_condition lock];if(sequence){_sequence=sequence;++_GPUOperations;}[_condition unlock];continue;}
 #endif
+        if(operation[@"fenceUpdate"] || operation[@"fenceWait"]){
+            SweetMTLFence *fence=operation[@"fence"];
+            if(![fence isKindOfClass:[SweetMTLFence class]] || fence.device!=self.device){failure=metal_queue_error(@"Fence has another owner");break;}
+            if(operation[@"fenceUpdate"])[fence updateAfterStages:(MTLRenderStages)[operation[@"stages"] unsignedIntValue]];
+#if !defined(SWEET_METAL_NO_COMPUTE)
+            uint32_t sequence=0;failure=execute_metal_gallium_sync_barrier(self.device,&sequence);
+            if(failure)break;
+            [_condition lock];if(sequence){_sequence=sequence;++_GPUOperations;}[_condition unlock];
+#endif
+            continue;}
+        if(operation[@"eventSignal"] || operation[@"eventWait"]){
+            SweetMTLEvent *ev=operation[@"event"];uint64_t val=[operation[@"value"] unsignedLongLongValue];
+            bool isShared=[ev isKindOfClass:[SweetMTLSharedEvent class]];
+            if(![ev isKindOfClass:[SweetMTLEvent class]] || (!isShared && ev.device!=self.device)){failure=metal_queue_error(@"Event has another owner");break;}
+            if(operation[@"eventWait"])(void)[ev waitFromGPU:val timeoutMS:2000];
+#if !defined(SWEET_METAL_NO_COMPUTE)
+            uint32_t sequence=0;failure=execute_metal_gallium_sync_barrier(self.device,&sequence);
+            if(failure)break;
+            [_condition lock];if(sequence){_sequence=sequence;++_GPUOperations;}[_condition unlock];
+#endif
+            if(operation[@"eventSignal"])[ev signalFromGPU:val];
+            continue;}
         SweetMTLBuffer *dst=operation[@"destination"],*src=operation[@"source"];
         NSUInteger bytes=[operation[@"bytes"] unsignedLongLongValue],destination=[operation[@"destinationOffset"] unsignedLongLongValue];
         NSUInteger source=[operation[@"sourceOffset"] unsignedLongLongValue],fill=[operation[@"fill"] unsignedIntValue];
@@ -282,6 +467,46 @@ static NSError *metal_queue_error(NSString *message,NSInteger code=MTLCommandBuf
 {if(_ended || !record_metal_mipmaps(_commands,texture))[NSException raise:NSInvalidArgumentException format:@"Invalid Metal mipmap texture/state/owner"];
 }
 #endif
+- (void)synchronizeResource:(id<MTLResource>)resource
+{
+    if(_ended)[NSException raise:NSInternalInconsistencyException format:@"Metal blit encoder already ended"];
+    if(!resource)return;
+#if !defined(SWEET_METAL_NO_COMPUTE)
+    if(!record_metal_blit_synchronize(_commands,resource,NO,0,0))
+        [NSException raise:NSInvalidArgumentException format:@"Invalid Metal synchronizeResource owner/state"];
+#else
+    if(resource.device!=self.device)
+        [NSException raise:NSInvalidArgumentException format:@"Invalid Metal synchronizeResource owner"];
+#endif
+}
+- (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level
+{
+    if(_ended)[NSException raise:NSInternalInconsistencyException format:@"Metal blit encoder already ended"];
+    if(!texture)return;
+#if !defined(SWEET_METAL_NO_COMPUTE)
+    if(!record_metal_blit_synchronize(_commands,texture,YES,slice,level))
+        [NSException raise:NSInvalidArgumentException format:@"Invalid Metal synchronizeTexture owner/slice/level"];
+#else
+    if(texture.device!=self.device)
+        [NSException raise:NSInvalidArgumentException format:@"Invalid Metal synchronizeTexture owner"];
+#endif
+}
+- (void)updateFence:(id<MTLFence>)fence
+{
+    @autoreleasepool{
+        if(_ended || ![fence isKindOfClass:[SweetMTLFence class]] || fence.device!=self.device ||
+            ![_commands appendOperation:@{@"fenceUpdate":@YES,@"fence":fence,@"stages":@0}])
+            [NSException raise:NSInvalidArgumentException format:@"Invalid Metal blit updateFence state/owner"];
+    }
+}
+- (void)waitForFence:(id<MTLFence>)fence
+{
+    @autoreleasepool{
+        if(_ended || ![fence isKindOfClass:[SweetMTLFence class]] || fence.device!=self.device ||
+            ![_commands appendOperation:@{@"fenceWait":@YES,@"fence":fence,@"stages":@0}])
+            [NSException raise:NSInvalidArgumentException format:@"Invalid Metal blit waitForFence state/owner"];
+    }
+}
 - (void)doesNotRecognizeSelector:(SEL)selector
 {fprintf(stderr,"SWEET METAL missing class=blit selector=%s original_exception=1\n",sel_getName(selector));[super doesNotRecognizeSelector:selector];}
 @end

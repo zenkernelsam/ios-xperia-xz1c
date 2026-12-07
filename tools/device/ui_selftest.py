@@ -698,22 +698,96 @@ class BaseSelftestTransport:
         return ""
 
 
+def resolve_cycle_run_dir(run_dir: Path) -> Path:
+    """Resolve parent run directory to its active cycle-01 directory when present."""
+    p = Path(run_dir)
+    if (
+        p.name.startswith("cycle-")
+        or (p / "serial.raw.log").is_file()
+        or (p / "serial-commands.jsonl").is_file()
+        or (p / "serial-events.jsonl").is_file()
+    ):
+        return p
+    cycle01 = p / "cycle-01"
+    if cycle01.is_dir():
+        return cycle01
+    return p
+
+
+def validate_no_screen_collision(run_dir: Path, bundle_dir: Optional[Path] = None) -> None:
+    """Reject ui_selftest runs when run_trial.py periodic auto-screen is active."""
+    p = Path(run_dir)
+    candidates = [p]
+    if p.name.startswith("cycle-"):
+        candidates.append(p.parent)
+    elif (p / "cycle-01").is_dir():
+        candidates.append(p / "cycle-01")
+
+    disable_auto = False
+    discovered_bundle: Optional[Path] = Path(bundle_dir) if bundle_dir else None
+    for cand in candidates:
+        stage_inputs_path = cand / "stage-inputs.json"
+        if stage_inputs_path.is_file():
+            stage_inputs = json.loads(stage_inputs_path.read_text(encoding="utf-8"))
+            if stage_inputs.get("disable_auto_screen") is True:
+                disable_auto = True
+            if discovered_bundle is None and stage_inputs.get("bundle"):
+                discovered_bundle = Path(stage_inputs["bundle"])
+
+    if disable_auto:
+        return
+
+    if discovered_bundle is not None and discovered_bundle.is_dir():
+        art_path = discovered_bundle / "artifacts.json"
+        if art_path.is_file():
+            arts = json.loads(art_path.read_text(encoding="utf-8")).get("artifacts", [])
+            if arts:
+                cap = arts[0].get("screen_capture_after_seconds")
+                if isinstance(cap, (int, float)) and not isinstance(cap, bool) and cap > 0:
+                    raise GuardrailError(
+                        f"Refusing ui_selftest: bundle enables periodic auto-screen "
+                        f"(screen_capture_after_seconds={cap}), which collides with ui_selftest "
+                        f"serial scanout commands. Pass --disable-auto-screen to run_trial.py "
+                        f"or package without --screen-evidence/--screen-after."
+                    )
+        plan_path = discovered_bundle / "plan.json"
+        if plan_path.is_file():
+            plan = json.loads(plan_path.read_text(encoding="utf-8"))
+            cap = plan.get("screen_capture_after_seconds")
+            if isinstance(cap, (int, float)) and not isinstance(cap, bool) and cap > 0:
+                raise GuardrailError(
+                    f"Refusing ui_selftest: plan enables periodic auto-screen "
+                    f"(screen_capture_after_seconds={cap}), which collides with ui_selftest "
+                    f"serial scanout commands. Pass --disable-auto-screen to run_trial.py."
+                )
+
+
 class SerialWorkerQueueTransport(BaseSelftestTransport):
     """Live transport routing strictly through serial_worker.py JSONL queue & raw log."""
 
     def __init__(self, run_dir: Path, token: str, scanout_timeout_s: float = 135.0, require_rmi4: bool = True):
-        self.run_dir = Path(run_dir)
+        self.base_run_dir = Path(run_dir)
+        self.run_dir = resolve_cycle_run_dir(self.base_run_dir)
         self.token = token
         self.command_file = self.run_dir / "serial-commands.jsonl"
         self.raw_log = self.run_dir / "serial.raw.log"
         self.scanout_timeout_s = float(scanout_timeout_s)
         self.require_rmi4 = bool(require_rmi4)
 
+    def _refresh_cycle_dir(self) -> None:
+        resolved = resolve_cycle_run_dir(self.base_run_dir)
+        if resolved != self.run_dir:
+            self.run_dir = resolved
+            self.command_file = self.run_dir / "serial-commands.jsonl"
+            self.raw_log = self.run_dir / "serial.raw.log"
+
     def wait_boot_ready(self, timeout_s: float) -> bool:
+        self._refresh_cycle_dir()
         deadline = time.monotonic() + timeout_s
         marker = f"SWEET LOOP LIVE proto=1 token={self.token}".encode("ascii")
         rmi4_marker = b"SWEET RMI4: F12 page="
         while time.monotonic() < deadline:
+            self._refresh_cycle_dir()
             if self.raw_log.is_file():
                 raw = self.raw_log.read_bytes()
                 if marker in raw and (not self.require_rmi4 or rmi4_marker in raw):
@@ -722,6 +796,7 @@ class SerialWorkerQueueTransport(BaseSelftestTransport):
         return False
 
     def send_command(self, cmd: str) -> None:
+        self._refresh_cycle_dir()
         if not is_allowed_command(cmd, self.token):
             raise GuardrailError(f"Disallowed command: {cmd!r}")
         with self.command_file.open("a", encoding="utf-8") as f:
@@ -731,6 +806,7 @@ class SerialWorkerQueueTransport(BaseSelftestTransport):
     def capture_scanout(self, frame_index: int, label: str, out_png: Path) -> Path:
         import scanout_snapshot as sc
 
+        self._refresh_cycle_dir()
         self.send_command("frame")
         deadline = time.monotonic() + self.scanout_timeout_s
         end_marker = f"SWEET SCREEN END token={self.token} id={frame_index} ".encode("ascii")
@@ -747,6 +823,7 @@ class SerialWorkerQueueTransport(BaseSelftestTransport):
         raise TimeoutError(f"Timed out waiting for scanout frame #{frame_index} ({label})")
 
     def read_serial_log(self) -> str:
+        self._refresh_cycle_dir()
         if not self.raw_log.is_file():
             return ""
         return self.raw_log.read_bytes().decode("utf-8", errors="replace")
@@ -933,6 +1010,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         default="lockscreen-poster",
         help="Trigger mode for --scenario metal-consumer-probe",
     )
+    ap.add_argument("--bundle", type=Path, help="Optional trial bundle directory to check for screen_capture_after_seconds collisions")
     ap.add_argument("--com-port", default="COM12")
     ap.add_argument(
         "--dump-playbook",
@@ -955,6 +1033,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not (args.run_dir and args.out_dir and args.token):
         ap.error("--run-dir, --out-dir, and --token are required unless --dump-playbook is set")
 
+    validate_no_screen_collision(args.run_dir, bundle_dir=args.bundle)
     binding = DeviceSafetyBinding(com_port=args.com_port)
     transport = SerialWorkerQueueTransport(args.run_dir, args.token)
     report = run_selftest(pb, args.token, binding, transport, args.out_dir)

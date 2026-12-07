@@ -6,7 +6,7 @@
 struct SweetTextureLayout {uint32_t width=0,height=0,pitch=0,bytes_per_pixel=0;uint64_t offset=0,bytes=0;};
 inline uint32_t sweet_texture_pixel_bytes(uint32_t format)
 {
-    switch(format){case 10:case 12:case 253:return 1;case 20:case 25:case 30:return 2;
+    switch(format){case 10:case 12:case 253:return 1;case 20:case 25:case 30:case 250:return 2;
         case 53:case 55:case 60:case 65:case 70:case 71:case 72:case 73:case 80:case 81:case 90:case 252:case 255:case 554:case 555:return 4;
         case 103:case 110:case 115:case 260:case 552:case 553:return 8;case 125:return 16;default:return 0;}
 }

@@ -25,7 +25,9 @@ from ui_selftest import (
     playbook_metal_consumer_probe,
     playbook_settings_brightness,
     playbook_springboard_swipe,
+    resolve_cycle_run_dir,
     run_selftest,
+    validate_no_screen_collision,
     validate_playbook,
 )
 
@@ -340,6 +342,66 @@ class UiSelftestV5Tests(unittest.TestCase):
                 rc = cli_main(["--scenario", sc, "--dump-playbook"])
             self.assertEqual(rc, 0)
             validate_playbook(json.loads(buf.getvalue()), TOKEN, DeviceSafetyBinding(com_port="COM17"))
+
+    def test_resolve_cycle_run_dir_parent_and_direct(self):
+        with tempfile.TemporaryDirectory() as td:
+            parent = Path(td)
+            # Before cycle-01 exists, resolves to parent, then refreshes once cycle-01 appears.
+            tr = SerialWorkerQueueTransport(parent, TOKEN, require_rmi4=False)
+            self.assertEqual(resolve_cycle_run_dir(parent), parent)
+            cycle01 = parent / "cycle-01"
+            cycle01.mkdir()
+            self.assertEqual(resolve_cycle_run_dir(parent), cycle01)
+            self.assertEqual(resolve_cycle_run_dir(cycle01), cycle01)
+
+            (cycle01 / "serial.raw.log").write_text(
+                f"SWEET LOOP LIVE proto=1 token={TOKEN}\n", encoding="utf-8"
+            )
+            self.assertTrue(tr.wait_boot_ready(1.0))
+            self.assertEqual(tr.run_dir, cycle01)
+            tr.send_command("key 3 80")
+            self.assertTrue((cycle01 / "serial-commands.jsonl").is_file())
+            self.assertFalse((parent / "serial-commands.jsonl").exists())
+
+    def test_screen_collision_guard_rejects_and_allows(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bundle = root / "bundle"
+            bundle.mkdir()
+            (bundle / "artifacts.json").write_text(
+                json.dumps({"artifacts": [{"id": "a", "screen_capture_after_seconds": 150}]}),
+                encoding="utf-8",
+            )
+            (bundle / "plan.json").write_text(
+                json.dumps({"screen_required": True, "screen_capture_after_seconds": 150}),
+                encoding="utf-8",
+            )
+
+            run_dir = root / "run"
+            (run_dir / "cycle-01").mkdir(parents=True)
+            (run_dir / "stage-inputs.json").write_text(
+                json.dumps({"bundle": str(bundle), "disable_auto_screen": False}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(GuardrailError):
+                validate_no_screen_collision(run_dir)
+            with self.assertRaises(GuardrailError):
+                validate_no_screen_collision(run_dir / "cycle-01")
+            with self.assertRaises(GuardrailError):
+                cli_main([
+                    "--run-dir", str(run_dir),
+                    "--out-dir", str(root / "out"),
+                    "--token", TOKEN,
+                    "--scenario", "springboard-swipe",
+                ])
+
+            # Explicitly disabling auto-screen via run_trial.py --disable-auto-screen unblocks ui_selftest.
+            (run_dir / "stage-inputs.json").write_text(
+                json.dumps({"bundle": str(bundle), "disable_auto_screen": True}),
+                encoding="utf-8",
+            )
+            validate_no_screen_collision(run_dir)
+            validate_no_screen_collision(run_dir / "cycle-01")
 
 
 if __name__ == "__main__":

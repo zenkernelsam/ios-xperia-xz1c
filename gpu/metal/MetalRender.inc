@@ -10,20 +10,24 @@
 #include <IOSurface/IOSurfaceRef.h>
 static constexpr uint32_t kSweetMtlPixelFormatDepth24UnormStencil8=255u;
 static inline bool sweet_is_combined_ds_format(MTLPixelFormat f){return (uint32_t)f==kSweetMtlPixelFormatDepth24UnormStencil8 || f==MTLPixelFormatDepth32Float_Stencil8;}
-static inline bool sweet_is_depth_format(MTLPixelFormat f){return f==MTLPixelFormatDepth32Float || sweet_is_combined_ds_format(f);}
+static inline bool sweet_is_depth_format(MTLPixelFormat f){return f==MTLPixelFormatDepth16Unorm || f==MTLPixelFormatDepth32Float || sweet_is_combined_ds_format(f);}
 static inline bool sweet_is_stencil_format(MTLPixelFormat f){return f==MTLPixelFormatStencil8 || sweet_is_combined_ds_format(f);}
 static inline bool sweet_is_ds_format(MTLPixelFormat f){return sweet_is_depth_format(f) || sweet_is_stencil_format(f);}
 @interface SweetMTLTexture : NSObject <MTLTexture> {
 @public SweetMTLBuffer *_buffer;SweetTextureLayout _layout;MTLPixelFormat _format;MTLTextureUsage _usage;NSString *_label;
-    IOSurfaceRef _surface;SweetMTLDevice *_surfaceOwner;SweetMetalBacking _surfaceBacking;MTLResourceOptions _surfaceOptions;
+    IOSurfaceRef _surface;NSUInteger _surfacePlane;SweetMTLDevice *_surfaceOwner;SweetMetalBacking _surfaceBacking;MTLResourceOptions _surfaceOptions;
     SweetMTLBuffer *_mipBuffer;SweetTextureLayout _levels[15];uint32_t _levelCount;
     SweetMTLDevice *_memorylessOwner;
     uint32_t _samples;
     bool _drawable,_framebufferOnly;
+    MTLTextureType _textureType;uint32_t _depth,_arrayLength;uint64_t _sliceStride;
+    SweetMTLTexture *_parentTexture;uint32_t _parentRelativeLevel,_parentRelativeSlice;
+    MTLTextureSwizzleChannels _swizzle;
 }
 - (instancetype)initWithBuffer:(SweetMTLBuffer *)buffer descriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset pitch:(NSUInteger)pitch;
 - (instancetype)initWithOwner:(SweetMTLDevice *)owner descriptor:(MTLTextureDescriptor *)descriptor surface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
 - (instancetype)initMemorylessWithOwner:(SweetMTLDevice *)owner descriptor:(MTLTextureDescriptor *)descriptor;
+- (instancetype)initViewWithParent:(SweetMTLTexture *)parent pixelFormat:(MTLPixelFormat)pixelFormat textureType:(MTLTextureType)textureType levels:(NSRange)levelRange slices:(NSRange)sliceRange swizzle:(MTLTextureSwizzleChannels)swizzle;
 - (SweetMTLTexture *)newMemorylessPassBackingForDevice:(SweetMTLDevice *)owner;
 - (SweetMetalBacking)sweetBacking;
 - (void *)synchronizedContents;
@@ -77,6 +81,8 @@ static inline bool sweet_is_ds_format(MTLPixelFormat f){return sweet_is_depth_fo
         [self release];return nil;}
     if(samples>1)_levels[0]={(uint32_t)d.width,(uint32_t)d.height,(uint32_t)pitch,pixel*samples,0,pitch*d.height};
     _samples=samples;_framebufferOnly=true;
+    _textureType=samples>1?MTLTextureType2DMultisample:MTLTextureType2D;_depth=1;_arrayLength=1;_sliceStride=_levels[0].bytes;
+    _swizzle=MTLTextureSwizzleChannelsDefault;
     _memorylessOwner=[owner retain];_layout=_levels[0];_levelCount=1;_format=d.pixelFormat;_usage=d.usage;
     _surfaceOptions=(d.resourceOptions&~(MTLResourceCPUCacheModeMask|MTLResourceHazardTrackingModeMask))|MTLResourceHazardTrackingModeTracked;return self;
 }
@@ -96,23 +102,34 @@ static inline bool sweet_is_ds_format(MTLPixelFormat f){return sweet_is_depth_fo
 - (instancetype)initWithBuffer:(SweetMTLBuffer *)buffer descriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset pitch:(NSUInteger)pitch
 {
     if(!(self=[super init]))return nil;
-    uint64_t total=0;
+    uint64_t total=0,sliceStride=0,totalBytes=0;uint32_t slices=0;
+    bool gallium=sweetgl_metal_select_backend_policy(nullptr)==SWEET_MG_BACKEND_GALLIUM;
     bool depth=d && sweet_is_depth_format(d.pixelFormat);
     bool stencil=d && sweet_is_stencil_format(d.pixelFormat);
     unsigned samples=d && d.sampleCount<=4?(unsigned)d.sampleCount:0;bool multisample=samples==2 || samples==4;
     SweetNativeTextureFlags flags;
-    if(![buffer isKindOfClass:[SweetMTLBuffer class]] || !d || d.width>16384 || d.height>16384 || pitch>UINT32_MAX || d.textureType!=(multisample?MTLTextureType2DMultisample:MTLTextureType2D) || d.depth!=1 || d.arrayLength!=1 || d.mipmapLevelCount>15 ||
+    bool dimsOk=d && sweet_metal_rt_texture_descriptor_dims_valid((uint32_t)d.textureType,d.width,d.height,d.depth,d.arrayLength,(uint32_t)d.mipmapLevelCount,samples,gallium,&slices);
+    if(![buffer isKindOfClass:[SweetMTLBuffer class]] || !d || !dimsOk || pitch>UINT32_MAX ||
         !sweet_multisample_count(samples) || !sweet_metal_shared_options(d.resourceOptions&~MTLResourceStorageModeMask) || !sweet_native_texture_flags(d,false,flags) ||
         (d.storageMode!=MTLStorageModeShared && d.storageMode!=MTLStorageModePrivate) ||
         (multisample && (d.storageMode!=MTLStorageModePrivate || d.mipmapLevelCount!=1 || d.usage!=MTLTextureUsageRenderTarget || !sweetgl_metal_multisample_supported((uint32_t)d.pixelFormat,samples))) ||
-        (d.usage&~(MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget)) ||
-        (depth && (d.mipmapLevelCount!=1 || d.usage!=MTLTextureUsageRenderTarget || !sweetgl_metal_depth32_supported())) ||
-        (stencil && (d.mipmapLevelCount!=1 || d.usage!=MTLTextureUsageRenderTarget || !sweetgl_metal_stencil8_supported())) ||
-        (!multisample && !sweet_texture_chain(d.width,d.height,(uint32_t)d.pixelFormat,offset,pitch,d.mipmapLevelCount,buffer.length,_levels,total)) ||
+        !sweet_metal_rt_texture_usage_allowed((uint32_t)d.usage,gallium) ||
+        (depth && (d.textureType!=MTLTextureType2D || d.mipmapLevelCount!=1 || d.usage!=MTLTextureUsageRenderTarget || !sweetgl_metal_depth32_supported())) ||
+        (stencil && (d.textureType!=MTLTextureType2D || d.mipmapLevelCount!=1 || d.usage!=MTLTextureUsageRenderTarget || !sweetgl_metal_stencil8_supported())) ||
+        (!multisample && !sweet_texture_chain(d.width,d.height,(uint32_t)d.pixelFormat,offset,pitch,(uint32_t)d.mipmapLevelCount,buffer.length,_levels,total)) ||
         (multisample && !sweet_multisample_layout((uint32_t)d.width,(uint32_t)d.height,sweet_texture_pixel_bytes((uint32_t)d.pixelFormat),samples,(uint32_t)pitch,offset,buffer.length))){
         [self release];return nil;}
-    if(multisample)_levels[0]={(uint32_t)d.width,(uint32_t)d.height,(uint32_t)pitch,sweet_texture_pixel_bytes((uint32_t)d.pixelFormat)*samples,offset,pitch*d.height};
+    if(!multisample){
+        uint64_t lvlBytes[15]={};for(uint32_t i=0;i<(uint32_t)d.mipmapLevelCount;++i)lvlBytes[i]=_levels[i].bytes;
+        if(offset>buffer.length || !sweet_metal_rt_texture_total_bytes((uint32_t)d.textureType,d.depth,d.arrayLength,lvlBytes,(uint32_t)d.mipmapLevelCount,buffer.length-offset,&sliceStride,&totalBytes)){
+            [self release];return nil;}
+    }else{
+        _levels[0]={(uint32_t)d.width,(uint32_t)d.height,(uint32_t)pitch,sweet_texture_pixel_bytes((uint32_t)d.pixelFormat)*samples,offset,pitch*d.height};
+        sliceStride=_levels[0].bytes;
+    }
     _samples=samples;_framebufferOnly=flags.framebufferOnly;
+    _textureType=d.textureType;_depth=(uint32_t)d.depth;_arrayLength=(uint32_t)d.arrayLength;_sliceStride=sliceStride;
+    _swizzle=MTLTextureSwizzleChannelsDefault;
     _layout=_levels[0];_levelCount=(uint32_t)d.mipmapLevelCount;_buffer=[buffer retain];_format=d.pixelFormat;_usage=d.usage;_surfaceOptions=d.resourceOptions&~MTLResourceCPUCacheModeMask;return self;
 }
 - (instancetype)initWithOwner:(SweetMTLDevice *)owner descriptor:(MTLTextureDescriptor *)d surface:(IOSurfaceRef)surface plane:(NSUInteger)plane
@@ -120,68 +137,132 @@ static inline bool sweet_is_ds_format(MTLPixelFormat f){return sweet_is_depth_fo
     if(!(self=[super init]))return nil;
     if(surface)_surface=(IOSurfaceRef)CFRetain(surface);
     SweetNativeTextureFlags flags;
-    unsigned pixel=d?sweet_texture_pixel_bytes((uint32_t)d.pixelFormat):0;bool valid=owner && d && !sweet_is_ds_format(d.pixelFormat) && surface && !plane && !IOSurfaceGetPlaneCount(surface) &&
-        d.textureType==MTLTextureType2D && d.depth==1 && d.arrayLength==1 && d.sampleCount==1 && d.mipmapLevelCount<=15 &&
+    bool gallium=sweetgl_metal_select_backend_policy(nullptr)==SWEET_MG_BACKEND_GALLIUM;
+    unsigned pixel=d?sweet_texture_pixel_bytes((uint32_t)d.pixelFormat):0;
+    size_t planeCount=surface?IOSurfaceGetPlaneCount(surface):0;
+    bool multiPlane=planeCount>0;
+    uint32_t surfaceFourCC=surface?IOSurfaceGetPixelFormat(surface):0;
+    uint64_t capacity=surface?IOSurfaceGetAllocSize(surface):0,planeOffset=0;
+    uintptr_t surfaceBase=surface?(uintptr_t)IOSurfaceGetBaseAddress(surface):0;
+    uint32_t planeW=0,planeH=0,planeBpe=0;uint64_t pitch=0;uintptr_t planeBase=0;
+    if(surface && (!multiPlane || plane<planeCount)){
+        planeW=(uint32_t)(multiPlane?IOSurfaceGetWidthOfPlane(surface,plane):IOSurfaceGetWidth(surface));
+        planeH=(uint32_t)(multiPlane?IOSurfaceGetHeightOfPlane(surface,plane):IOSurfaceGetHeight(surface));
+        planeBpe=(uint32_t)(multiPlane?IOSurfaceGetBytesPerElementOfPlane(surface,plane):IOSurfaceGetBytesPerElement(surface));
+        pitch=(uint64_t)(multiPlane?IOSurfaceGetBytesPerRowOfPlane(surface,plane):IOSurfaceGetBytesPerRow(surface));
+        planeBase=(uintptr_t)(multiPlane?IOSurfaceGetBaseAddressOfPlane(surface,plane):IOSurfaceGetBaseAddress(surface));
+    }
+    bool valid=owner && d && !sweet_is_ds_format(d.pixelFormat) && surface &&
+        d.textureType==MTLTextureType2D && d.depth==1 && d.arrayLength==1 && d.sampleCount==1 &&
+        (multiPlane?d.mipmapLevelCount==1:d.mipmapLevelCount<=15) &&
         (d.storageMode==MTLStorageModeShared || d.storageMode==MTLStorageModePrivate) &&
         sweet_metal_shared_options(d.resourceOptions&~MTLResourceStorageModeMask) && sweet_native_texture_flags(d,true,flags) &&
-        !(d.usage&~(MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget)) && pixel && d.width==IOSurfaceGetWidth(surface) && d.height==IOSurfaceGetHeight(surface) &&
-        IOSurfaceGetBytesPerElement(surface)==pixel && d.width && d.height && IOSurfaceGetBaseAddress(surface) &&
-        !((uintptr_t)IOSurfaceGetBaseAddress(surface)&63) && !(IOSurfaceGetBytesPerRow(surface)&63);
-    if(valid){uint64_t pitch=IOSurfaceGetBytesPerRow(surface),capacity=IOSurfaceGetAllocSize(surface),total=0;
-        valid=sweet_texture_chain(d.width,d.height,(uint32_t)d.pixelFormat,0,pitch,d.mipmapLevelCount,UINT64_C(256)<<20,_levels,total) && _levels[0].bytes<=capacity;
+        (!multiPlane || !flags.drawable) &&
+        sweet_metal_rt_texture_usage_allowed((uint32_t)d.usage,gallium) &&
+        sweet_metal_rt_iosurface_plane_validate(surfaceFourCC,planeCount,plane,(uint32_t)d.pixelFormat,
+            (uint32_t)d.width,(uint32_t)d.height,planeW,planeH,planeBpe,pitch,surfaceBase,planeBase,capacity,pixel,&planeOffset);
+    if(valid){uint64_t total=0;
+        valid=sweet_texture_chain(d.width,d.height,(uint32_t)d.pixelFormat,planeOffset,pitch,(uint32_t)d.mipmapLevelCount,multiPlane?capacity:(UINT64_C(256)<<20),_levels,total) &&
+            planeOffset<=capacity && _levels[0].bytes<=capacity-planeOffset;
         if(valid){_layout=_levels[0];_levelCount=(uint32_t)d.mipmapLevelCount;}
         if(valid && flags.drawable)valid=d.mipmapLevelCount==1 && (d.pixelFormat==MTLPixelFormatRGBA8Unorm || d.pixelFormat==MTLPixelFormatRGBA8Unorm_sRGB ||
             d.pixelFormat==MTLPixelFormatBGRA8Unorm || d.pixelFormat==MTLPixelFormatBGRA8Unorm_sRGB);
-        if(valid && flags.drawable)valid=IOSurfaceGetPixelFormat(surface)==
+        if(valid && flags.drawable)valid=surfaceFourCC==
             (d.pixelFormat==MTLPixelFormatBGRA8Unorm || d.pixelFormat==MTLPixelFormatBGRA8Unorm_sRGB?UINT32_C(0x42475241):UINT32_C(0x52474241));
         if(valid && ((d.usage&MTLTextureUsageRenderTarget) || flags.drawable)){auto lock=IOSurfaceLock(surface,0,nullptr);valid=lock==KERN_SUCCESS;
             if(valid)valid=IOSurfaceUnlock(surface,0,nullptr)==KERN_SUCCESS;}
-        if(valid)valid=sweetgl_metal_surface_import(IOSurfaceGetID(surface),(uintptr_t)IOSurfaceGetBaseAddress(surface),_layout.bytes,&_surfaceBacking)==0 &&
+        if(valid)valid=sweetgl_metal_surface_import(IOSurfaceGetID(surface),surfaceBase,planeOffset+_layout.bytes,&_surfaceBacking)==0 &&
             sweet_metal_surface_backing_valid(&_surfaceBacking);
         if(valid && _levelCount>1){_mipBuffer=(SweetMTLBuffer *)[owner newBufferWithLength:total-_layout.bytes options:d.resourceOptions&~MTLResourceStorageModeMask];valid=_mipBuffer!=nil;
             if(valid)for(unsigned level=1;level<_levelCount;++level)_levels[level].offset-=_layout.bytes;}}
     if(!valid){if(_surfaceBacking.handle)(void)sweetgl_metal_buffer_release(_surfaceBacking.handle);memset(&_surfaceBacking,0,sizeof(_surfaceBacking));
         fprintf(stderr,"SWEET METAL IOSURFACE rejected id=%u plane=%lu format=%lu width=%lu height=%lu\n",surface?IOSurfaceGetID(surface):0,(unsigned long)plane,(unsigned long)(d?d.pixelFormat:0),(unsigned long)(d?d.width:0),(unsigned long)(d?d.height:0));[self release];return nil;}
-    _surfaceOwner=[owner retain];_format=d.pixelFormat;_usage=d.usage;_surfaceOptions=d.resourceOptions&~MTLResourceCPUCacheModeMask;_samples=1;
+    _surfacePlane=plane;_surfaceOwner=[owner retain];_format=d.pixelFormat;_usage=d.usage;_surfaceOptions=d.resourceOptions&~MTLResourceCPUCacheModeMask;_samples=1;
+    _textureType=MTLTextureType2D;_depth=1;_arrayLength=1;_sliceStride=_layout.bytes;_swizzle=MTLTextureSwizzleChannelsDefault;
     _drawable=flags.drawable;_framebufferOnly=flags.framebufferOnly;
     [_surfaceOwner->_resourceLock lock];_surfaceOwner->_allocatedBytes+=_surfaceBacking.allocated_bytes;[_surfaceOwner->_resourceLock unlock];
     return self;
 }
-- (void)dealloc{if(_surfaceBacking.handle){int status=sweetgl_metal_buffer_release(_surfaceBacking.handle);
+- (instancetype)initViewWithParent:(SweetMTLTexture *)parent pixelFormat:(MTLPixelFormat)pixelFormat textureType:(MTLTextureType)textureType levels:(NSRange)levelRange slices:(NSRange)sliceRange swizzle:(MTLTextureSwizzleChannels)swizzle
+{
+    if(!(self=[super init]))return nil;
+    if(![parent isKindOfClass:[SweetMTLTexture class]]){[self release];return nil;}
+    uint32_t parentSlices=sweet_metal_rt_texture_total_slices((uint32_t)parent.textureType,(uint32_t)parent.arrayLength);
+    if(!sweet_metal_rt_validate_texture_view((uint32_t)parent.pixelFormat,(uint32_t)parent.textureType,(uint32_t)parent.mipmapLevelCount,parentSlices,
+        (uint32_t)parent.sampleCount,parent->_memorylessOwner!=nil,(uint32_t)pixelFormat,(uint32_t)textureType,
+        levelRange.location,levelRange.length,sliceRange.location,sliceRange.length,
+        (uint32_t)swizzle.red,(uint32_t)swizzle.green,(uint32_t)swizzle.blue,(uint32_t)swizzle.alpha)){
+        [self release];return nil;}
+    _parentTexture=[parent retain];
+    _parentRelativeLevel=parent->_parentRelativeLevel+(uint32_t)levelRange.location;
+    _parentRelativeSlice=parent->_parentRelativeSlice+(uint32_t)sliceRange.location;
+    _format=pixelFormat;_textureType=textureType;_usage=parent->_usage;_surfaceOptions=parent->_surfaceOptions;
+    _samples=parent->_samples;_framebufferOnly=parent->_framebufferOnly;_drawable=false;
+    _depth=(textureType==MTLTextureType3D)?(uint32_t)((parent.depth>>levelRange.location)?(parent.depth>>levelRange.location):1):1;
+    _arrayLength=(textureType==MTLTextureType2DArray)?(uint32_t)sliceRange.length:1;
+    _sliceStride=parent->_sliceStride;_swizzle=swizzle;_levelCount=(uint32_t)levelRange.length;
+    uint64_t sliceBias=(parent->_surface==nullptr && sliceRange.location)?(uint64_t)sliceRange.location*parent->_sliceStride:0;
+    for(uint32_t i=0;i<_levelCount;++i){
+        _levels[i]=parent->_levels[levelRange.location+i];
+        _levels[i].offset+=sliceBias;
+    }
+    _layout=_levels[0];
+    return self;
+}
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
+{
+    uint32_t totalSlices=sweet_metal_rt_texture_total_slices((uint32_t)self.textureType,(uint32_t)self.arrayLength);
+    return [[SweetMTLTexture alloc] initViewWithParent:self pixelFormat:pixelFormat textureType:self.textureType
+        levels:NSMakeRange(0,_levelCount) slices:NSMakeRange(0,totalSlices) swizzle:_swizzle];
+}
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat textureType:(MTLTextureType)textureType levels:(NSRange)levelRange slices:(NSRange)sliceRange
+{
+    return [[SweetMTLTexture alloc] initViewWithParent:self pixelFormat:pixelFormat textureType:textureType
+        levels:levelRange slices:sliceRange swizzle:_swizzle];
+}
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat textureType:(MTLTextureType)textureType levels:(NSRange)levelRange slices:(NSRange)sliceRange swizzle:(MTLTextureSwizzleChannels)swizzle
+{
+    return [[SweetMTLTexture alloc] initViewWithParent:self pixelFormat:pixelFormat textureType:textureType
+        levels:levelRange slices:sliceRange swizzle:swizzle];
+}
+- (void)dealloc{if(!_parentTexture && _surfaceBacking.handle){int status=sweetgl_metal_buffer_release(_surfaceBacking.handle);
         if(!status){[_surfaceOwner->_resourceLock lock];_surfaceOwner->_allocatedBytes-=_surfaceBacking.allocated_bytes;[_surfaceOwner->_resourceLock unlock];}
         else fprintf(stderr,"SWEET METAL IOSURFACE release failed handle=%u status=%d\n",_surfaceBacking.handle,status);}
-    if(_surface)CFRelease(_surface);[_surfaceOwner release];[_memorylessOwner release];[_mipBuffer release];[_buffer release];[_label release];[super dealloc];}
-- (SweetMetalBacking)sweetBacking{return _memorylessOwner?SweetMetalBacking{}:_surface?_surfaceBacking:_buffer->_backing;}
-- (void *)synchronizedContents{return _memorylessOwner?nullptr:_surface?(sweetgl_metal_buffer_synchronize(_surfaceBacking.handle)?nullptr:_surfaceBacking.contents):_buffer.contents;}
+    if(_surface)CFRelease(_surface);[_parentTexture release];[_surfaceOwner release];[_memorylessOwner release];[_mipBuffer release];[_buffer release];[_label release];[super dealloc];}
+- (SweetMetalBacking)sweetBacking{return _parentTexture?[_parentTexture sweetBacking]:_memorylessOwner?SweetMetalBacking{}:_surface?_surfaceBacking:_buffer->_backing;}
+- (void *)synchronizedContents{return _parentTexture?[_parentTexture synchronizedContents]:_memorylessOwner?nullptr:_surface?(sweetgl_metal_buffer_synchronize(_surfaceBacking.handle)?nullptr:_surfaceBacking.contents):_buffer.contents;}
 - (SweetTextureLayout)layoutForLevel:(NSUInteger)level
 {if(level>=_levelCount)[NSException raise:NSInvalidArgumentException format:@"Metal mipmap level outside texture"];return _levels[level];}
 - (void *)synchronizedContentsForLevel:(NSUInteger)level
-{(void)[self layoutForLevel:level];return _surface && level?_mipBuffer.contents:[self synchronizedContents];}
-- (id<MTLDevice>)device{return _memorylessOwner?_memorylessOwner:_surface?_surfaceOwner:_buffer.device;}
-- (id<MTLBuffer>)buffer{return _memorylessOwner || _framebufferOnly || self.storageMode==MTLStorageModePrivate?nil:_buffer;}
-- (IOSurfaceRef)iosurface{return _surface;}
-- (NSUInteger)iosurfacePlane{return 0;}
+{(void)[self layoutForLevel:level];return _parentTexture?[_parentTexture synchronizedContentsForLevel:_parentRelativeLevel+level]:(_surface && level?_mipBuffer.contents:[self synchronizedContents]);}
+- (id<MTLDevice>)device{return _parentTexture?_parentTexture.device:_memorylessOwner?_memorylessOwner:_surface?_surfaceOwner:_buffer.device;}
+- (id<MTLBuffer>)buffer{return _parentTexture?_parentTexture.buffer:(_memorylessOwner || _framebufferOnly || self.storageMode==MTLStorageModePrivate?nil:_buffer);}
+- (IOSurfaceRef)iosurface{return _parentTexture?_parentTexture.iosurface:_surface;}
+- (NSUInteger)iosurfacePlane{return _parentTexture?_parentTexture.iosurfacePlane:_surfacePlane;}
 - (NSUInteger)bufferOffset{return _layout.offset;}
 - (NSUInteger)bufferBytesPerRow{return _memorylessOwner?0:_layout.pitch;}
 - (NSUInteger)width{return _layout.width;}
 - (NSUInteger)height{return _layout.height;}
-- (NSUInteger)depth{return 1;}
-- (NSUInteger)arrayLength{return 1;}
+- (NSUInteger)depth{return _depth?_depth:1;}
+- (NSUInteger)arrayLength{return _arrayLength?_arrayLength:1;}
 - (NSUInteger)mipmapLevelCount{return _levelCount;}
 - (NSUInteger)sampleCount{return _samples;}
-- (MTLTextureType)textureType{return _samples>1?MTLTextureType2DMultisample:MTLTextureType2D;}
+- (MTLTextureType)textureType{return _textureType?_textureType:(_samples>1?MTLTextureType2DMultisample:MTLTextureType2D);}
 - (MTLPixelFormat)pixelFormat{return _format;}
 - (MTLTextureUsage)usage{return _usage;}
 - (MTLStorageMode)storageMode{return (MTLStorageMode)((_surfaceOptions&MTLResourceStorageModeMask)>>MTLResourceStorageModeShift);}
 - (MTLCPUCacheMode)cpuCacheMode{return MTLCPUCacheModeDefaultCache;}
-- (MTLHazardTrackingMode)hazardTrackingMode{return _memorylessOwner?MTLHazardTrackingModeTracked:_surface?MTLHazardTrackingModeTracked:_buffer.hazardTrackingMode;}
+- (MTLHazardTrackingMode)hazardTrackingMode{return _parentTexture?_parentTexture.hazardTrackingMode:_memorylessOwner?MTLHazardTrackingModeTracked:_surface?MTLHazardTrackingModeTracked:_buffer.hazardTrackingMode;}
 - (MTLResourceOptions)resourceOptions{return _surfaceOptions;}
 - (id<MTLHeap>)heap{return nil;}
 - (NSUInteger)heapOffset{return 0;}
-- (id<MTLTexture>)parentTexture{return nil;}
+- (id<MTLTexture>)parentTexture{return _parentTexture;}
+- (NSUInteger)parentRelativeLevel{return _parentRelativeLevel;}
+- (NSUInteger)parentRelativeSlice{return _parentRelativeSlice;}
+- (MTLTextureSwizzleChannels)swizzle{return _swizzle;}
 - (BOOL)isAliasable{return NO;}
 - (BOOL)allowGPUOptimizedContents{return NO;}
-- (NSUInteger)allocatedSize{return _memorylessOwner?0:_surface?_surfaceBacking.allocated_bytes+_mipBuffer.allocatedSize:_buffer.allocatedSize;}
+- (NSUInteger)allocatedSize{return _parentTexture?0:_memorylessOwner?0:_surface?_surfaceBacking.allocated_bytes+_mipBuffer.allocatedSize:_buffer.allocatedSize;}
 - (BOOL)framebufferOnly{return _framebufferOnly;}
 - (BOOL)isFramebufferOnly{return [self framebufferOnly];}
 - (BOOL)isDrawable{return _drawable;}
@@ -195,9 +276,10 @@ static inline bool sweet_is_ds_format(MTLPixelFormat f){return sweet_is_depth_fo
     if(self.storageMode!=MTLStorageModeShared || _framebufferOnly || region.origin.z || region.size.depth!=1 || !sweet_texture_region(layout,region.origin.x,region.origin.y,region.size.width,region.size.height,pitch,offset,span) ||
         (span && (!bytes || span>UINTPTR_MAX-(uintptr_t)bytes)))[NSException raise:NSInvalidArgumentException format:@"Invalid Metal texture upload region/stride"];
     if(!span)return;unsigned char *target=(unsigned char *)[self synchronizedContentsForLevel:level];if(!target)[NSException raise:NSInternalInconsistencyException format:@"Texture backing synchronization failed"];
-    if(_surface && !level && IOSurfaceLock(_surface,0,nullptr)!=KERN_SUCCESS)[NSException raise:NSInternalInconsistencyException format:@"Original IOSurface write lock failed"];
+    IOSurfaceRef surf=self.iosurface;
+    if(surf && !level && !_parentRelativeLevel && IOSurfaceLock(surf,0,nullptr)!=KERN_SUCCESS)[NSException raise:NSInternalInconsistencyException format:@"Original IOSurface write lock failed"];
     for(NSUInteger row=0;row<region.size.height;++row)memcpy(target+offset+row*layout.pitch,(const unsigned char *)bytes+row*pitch,region.size.width*layout.bytes_per_pixel);
-    if(_surface && !level && IOSurfaceUnlock(_surface,0,nullptr)!=KERN_SUCCESS)[NSException raise:NSInternalInconsistencyException format:@"Original IOSurface write unlock failed"];
+    if(surf && !level && !_parentRelativeLevel && IOSurfaceUnlock(surf,0,nullptr)!=KERN_SUCCESS)[NSException raise:NSInternalInconsistencyException format:@"Original IOSurface write unlock failed"];
 }
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)pitch fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level
 {
@@ -205,27 +287,76 @@ static inline bool sweet_is_ds_format(MTLPixelFormat f){return sweet_is_depth_fo
     if(self.storageMode!=MTLStorageModeShared || _framebufferOnly || region.origin.z || region.size.depth!=1 || !sweet_texture_region(layout,region.origin.x,region.origin.y,region.size.width,region.size.height,pitch,offset,span) ||
         (span && (!bytes || span>UINTPTR_MAX-(uintptr_t)bytes)))[NSException raise:NSInvalidArgumentException format:@"Invalid Metal texture read region/stride"];
     if(!span)return;const unsigned char *source=(const unsigned char *)[self synchronizedContentsForLevel:level];if(!source)[NSException raise:NSInternalInconsistencyException format:@"Texture backing synchronization failed"];
-    if(_surface && !level && IOSurfaceLock(_surface,kIOSurfaceLockReadOnly,nullptr)!=KERN_SUCCESS)[NSException raise:NSInternalInconsistencyException format:@"Original IOSurface read lock failed"];
+    IOSurfaceRef surf=self.iosurface;
+    if(surf && !level && !_parentRelativeLevel && IOSurfaceLock(surf,kIOSurfaceLockReadOnly,nullptr)!=KERN_SUCCESS)[NSException raise:NSInternalInconsistencyException format:@"Original IOSurface read lock failed"];
     for(NSUInteger row=0;row<region.size.height;++row)memcpy((unsigned char *)bytes+row*pitch,source+offset+row*layout.pitch,region.size.width*layout.bytes_per_pixel);
-    if(_surface && !level && IOSurfaceUnlock(_surface,kIOSurfaceLockReadOnly,nullptr)!=KERN_SUCCESS)[NSException raise:NSInternalInconsistencyException format:@"Original IOSurface read unlock failed"];
+    if(surf && !level && !_parentRelativeLevel && IOSurfaceUnlock(surf,kIOSurfaceLockReadOnly,nullptr)!=KERN_SUCCESS)[NSException raise:NSInternalInconsistencyException format:@"Original IOSurface read unlock failed"];
 }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)pitch bytesPerImage:(NSUInteger)imagePitch
 {
-    uint64_t offset=0,span=0;if(slice || !sweet_texture_region([self layoutForLevel:level],region.origin.x,region.origin.y,region.size.width,region.size.height,pitch,offset,span) ||
-        (imagePitch && imagePitch<span))[NSException raise:NSInvalidArgumentException format:@"Invalid 2D texture slice/image stride"];
-    [self replaceRegion:region mipmapLevel:level withBytes:bytes bytesPerRow:pitch];
+    uint32_t totalSlices=sweet_metal_rt_texture_total_slices((uint32_t)self.textureType,(uint32_t)self.arrayLength);
+    SweetTextureLayout layout=[self layoutForLevel:level];
+    uint64_t offset=0,span=0;
+    if(self.storageMode!=MTLStorageModeShared || _framebufferOnly || slice>=totalSlices ||
+        !sweet_texture_region(layout,region.origin.x,region.origin.y,region.size.width,region.size.height,pitch,offset,span) ||
+        (imagePitch && imagePitch<span))[NSException raise:NSInvalidArgumentException format:@"Invalid texture slice/image stride"];
+    if(slice==0 && region.origin.z==0 && region.size.depth==1){[self replaceRegion:region mipmapLevel:level withBytes:bytes bytesPerRow:pitch];return;}
+    uint64_t lvlDepth=(self.depth>>level)?(self.depth>>level):1;
+    if(region.origin.z>lvlDepth || region.size.depth>lvlDepth-region.origin.z || (region.size.depth>1 && !imagePitch))
+        [NSException raise:NSInvalidArgumentException format:@"Invalid 3D texture depth region"];
+    if(!span || !region.size.depth)return;
+    unsigned char *target=(unsigned char *)[self synchronizedContentsForLevel:level];
+    if(!target)[NSException raise:NSInternalInconsistencyException format:@"Texture backing synchronization failed"];
+    uint64_t sliceOffset=slice*_sliceStride;
+    for(NSUInteger z=0;z<region.size.depth;++z){
+        uint64_t zOff=sliceOffset+(region.origin.z+z)*layout.bytes;
+        const unsigned char *srcPlane=(const unsigned char *)bytes+z*imagePitch;
+        for(NSUInteger row=0;row<region.size.height;++row)
+            memcpy(target+offset+zOff+row*layout.pitch,srcPlane+row*pitch,region.size.width*layout.bytes_per_pixel);
+    }
 }
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)pitch bytesPerImage:(NSUInteger)imagePitch fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
 {
-    uint64_t offset=0,span=0;if(slice || !sweet_texture_region([self layoutForLevel:level],region.origin.x,region.origin.y,region.size.width,region.size.height,pitch,offset,span) ||
-        (imagePitch && imagePitch<span))[NSException raise:NSInvalidArgumentException format:@"Invalid 2D texture slice/image stride"];
-    [self getBytes:bytes bytesPerRow:pitch fromRegion:region mipmapLevel:level];
+    uint32_t totalSlices=sweet_metal_rt_texture_total_slices((uint32_t)self.textureType,(uint32_t)self.arrayLength);
+    SweetTextureLayout layout=[self layoutForLevel:level];
+    uint64_t offset=0,span=0;
+    if(self.storageMode!=MTLStorageModeShared || _framebufferOnly || slice>=totalSlices ||
+        !sweet_texture_region(layout,region.origin.x,region.origin.y,region.size.width,region.size.height,pitch,offset,span) ||
+        (imagePitch && imagePitch<span))[NSException raise:NSInvalidArgumentException format:@"Invalid texture slice/image stride"];
+    if(slice==0 && region.origin.z==0 && region.size.depth==1){[self getBytes:bytes bytesPerRow:pitch fromRegion:region mipmapLevel:level];return;}
+    uint64_t lvlDepth=(self.depth>>level)?(self.depth>>level):1;
+    if(region.origin.z>lvlDepth || region.size.depth>lvlDepth-region.origin.z || (region.size.depth>1 && !imagePitch))
+        [NSException raise:NSInvalidArgumentException format:@"Invalid 3D texture depth region"];
+    if(!span || !region.size.depth)return;
+    const unsigned char *source=(const unsigned char *)[self synchronizedContentsForLevel:level];
+    if(!source)[NSException raise:NSInternalInconsistencyException format:@"Texture backing synchronization failed"];
+    uint64_t sliceOffset=slice*_sliceStride;
+    for(NSUInteger z=0;z<region.size.depth;++z){
+        uint64_t zOff=sliceOffset+(region.origin.z+z)*layout.bytes;
+        unsigned char *dstPlane=(unsigned char *)bytes+z*imagePitch;
+        for(NSUInteger row=0;row<region.size.height;++row)
+            memcpy(dstPlane+row*pitch,source+offset+zOff+row*layout.pitch,region.size.width*layout.bytes_per_pixel);
+    }
 }
 - (void)doesNotRecognizeSelector:(SEL)selector
 {fprintf(stderr,"SWEET METAL missing class=texture selector=%s original_exception=1\n",sel_getName(selector));[super doesNotRecognizeSelector:selector];}
 - (SweetShaderTextureBinding)bindingForIndex:(unsigned)index stage:(unsigned)stage
-{if(_memorylessOwner)return {};SweetShaderTextureBinding binding={[self sweetBacking].handle,index,stage,_layout.width,_layout.height,_layout.pitch,(uint32_t)_format,(uint32_t)_usage,_layout.offset};
-    binding.mip_count=_levelCount;for(unsigned level=1;level<_levelCount;++level){auto layout=_levels[level];binding.mips[level-1]={_surface?_mipBuffer->_backing.handle:_buffer->_backing.handle,layout.width,layout.height,layout.pitch,layout.offset};}return binding;}
+{
+    if(_memorylessOwner)return {};
+    SweetShaderTextureBinding binding={[self sweetBacking].handle,index,stage,_layout.width,_layout.height,_layout.pitch,(uint32_t)_format,(uint32_t)_usage,_layout.offset};
+    binding.mip_count=_levelCount;
+    uint32_t mgType=SWEET_MG_TEX_TYPE_2D;
+    (void)sweet_metal_rt_texture_type_to_mg((uint32_t)self.textureType,&mgType);
+    if(mgType!=SWEET_MG_TEX_TYPE_2D || _parentRelativeSlice || _parentRelativeLevel)
+        binding.reserved=sweet_mg_pack_tex_subresource(mgType,_parentRelativeSlice,_parentRelativeLevel);
+    bool swizOk=false;
+    uint32_t swizBits=sweet_metal_rt_pack_mtl_swizzle((uint32_t)_swizzle.red,(uint32_t)_swizzle.green,(uint32_t)_swizzle.blue,(uint32_t)_swizzle.alpha,&swizOk);
+    if(swizOk && swizBits)binding.usage|=swizBits;
+    SweetMTLTexture *root=self;while(root->_parentTexture)root=root->_parentTexture;
+    uint32_t mipHandle=root->_surface?root->_mipBuffer->_backing.handle:root->_buffer->_backing.handle;
+    for(unsigned level=1;level<_levelCount;++level){auto layout=_levels[level];binding.mips[level-1]={mipHandle,layout.width,layout.height,layout.pitch,layout.offset};}
+    return binding;
+}
 @end
 
 #include "MetalPresentation.inc"
@@ -590,6 +721,22 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
 {[self drawIndexedPrimitives:p indexCount:c indexType:t indexBuffer:b indexBufferOffset:o instanceCount:n baseVertex:0 baseInstance:0];}
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)p indexCount:(NSUInteger)c indexType:(MTLIndexType)t indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
 {[self drawIndexedPrimitives:p indexCount:c indexType:t indexBuffer:b indexBufferOffset:o instanceCount:1 baseVertex:0 baseInstance:0];}
+- (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages
+{
+    @autoreleasepool{
+        if(!sweet_metal_rt_fence_validate(_ended?true:false,[fence isKindOfClass:[SweetMTLFence class]]?true:false,fence.device==self.device) ||
+            ![_commands appendOperation:@{@"fenceUpdate":@YES,@"fence":fence,@"stages":@((uint32_t)stages)}])
+            [NSException raise:NSInvalidArgumentException format:@"Invalid Metal render updateFence state/owner"];
+    }
+}
+- (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages
+{
+    @autoreleasepool{
+        if(!sweet_metal_rt_fence_validate(_ended?true:false,[fence isKindOfClass:[SweetMTLFence class]]?true:false,fence.device==self.device) ||
+            ![_commands appendOperation:@{@"fenceWait":@YES,@"fence":fence,@"stages":@((uint32_t)stages)}])
+            [NSException raise:NSInvalidArgumentException format:@"Invalid Metal render waitForFence state/owner"];
+    }
+}
 - (void)endEncoding
 {
     if(_ended)[NSException raise:NSInternalInconsistencyException format:@"Metal render encoder already ended"];
@@ -879,6 +1026,44 @@ static int execute_metal_gallium_blit_fill_buffer(uint32_t handle,uint64_t lengt
         if(sweet_metal_rt_blit_fill_buffer(&rtops,&dstBind,offset,bytes,fill,sequence)==SWEET_MG_OK && *sequence)return 0;
     }
     return -1;
+}
+static BOOL record_metal_blit_synchronize(SweetMTLCommandBuffer *commands,id<MTLResource> resource,BOOL isTexture,NSUInteger slice,NSUInteger level)
+{
+    if(!resource)return YES;
+    uint32_t levelCount=1,sliceCount=1;
+    if(isTexture){
+        if(![resource isKindOfClass:[SweetMTLTexture class]])return NO;
+        auto tex=(SweetMTLTexture *)resource;
+        levelCount=(uint32_t)tex.mipmapLevelCount;
+        sliceCount=sweet_metal_rt_texture_total_slices((uint32_t)tex.textureType,(uint32_t)tex.arrayLength);
+    }
+    int v=sweet_metal_rt_blit_sync_validate(false,true,resource.device==commands.device,isTexture?true:false,(uint32_t)level,levelCount,(uint32_t)slice,sliceCount);
+    if(v<0)return NO;
+    if(v==0)return YES;
+    @autoreleasepool {
+        return [commands appendOperation:@{@"blitSynchronize":@YES,@"syncResource":resource,@"syncIsTexture":@(isTexture?YES:NO)}];
+    }
+}
+static NSError *execute_metal_gallium_blit_synchronize(NSDictionary *operation,id<MTLDevice> device,uint32_t *sequence)
+{
+    *sequence=0;
+    id<MTLResource> resource=operation[@"syncResource"];
+    if(resource && resource.device!=device)return metal_queue_error(@"Blit synchronize resource owner invalid");
+    if(sweetgl_metal_select_backend_policy(nullptr)==SWEET_MG_BACKEND_GALLIUM && sweetgl_metal_gallium_ensure_ready()==SWEET_MG_OK){
+        auto rtops=sweet_metal_rt_default_ops();
+        (void)sweet_metal_rt_blit_synchronize(&rtops,[operation[@"syncIsTexture"] boolValue]?true:false,sequence);
+    }
+    return nil;
+}
+static NSError *execute_metal_gallium_sync_barrier(id<MTLDevice> device,uint32_t *sequence)
+{
+    (void)device;
+    *sequence=0;
+    if(sweetgl_metal_select_backend_policy(nullptr)==SWEET_MG_BACKEND_GALLIUM && sweetgl_metal_gallium_ensure_ready()==SWEET_MG_OK){
+        auto rtops=sweet_metal_rt_default_ops();
+        (void)sweet_metal_rt_fence_wait_barrier(&rtops,sequence);
+    }
+    return nil;
 }
 int SweetMTLRenderPipelineCacheState(id<MTLRenderPipelineState> pipeline)
 {

@@ -567,9 +567,11 @@ static inline bool sweet_metal_rt_threads_to_groups(const uint32_t threads[3],
 static inline bool sweet_metal_rt_color_target_format_supported(uint32_t mtl_format)
 {
     switch (mtl_format) {
+    case 10u:  /* MTLPixelFormatR8Unorm */
     case 12u:  /* MTLPixelFormatR8Snorm */
     case 20u:  /* MTLPixelFormatR16Unorm */
     case 25u:  /* MTLPixelFormatR16Float */
+    case 30u:  /* MTLPixelFormatRG8Unorm */
     case 53u:  /* MTLPixelFormatR32Uint */
     case 55u:  /* MTLPixelFormatR32Float */
     case 60u:  /* MTLPixelFormatRG16Unorm */
@@ -659,7 +661,7 @@ static inline bool sweet_metal_rt_vertex_desc_eligible(const SweetMetalVertexDes
 
 static inline bool sweet_metal_rt_depth_format_supported(uint32_t mtl_format)
 {
-    return mtl_format == 252u || mtl_format == 255u || mtl_format == 260u;
+    return mtl_format == 250u || mtl_format == 252u || mtl_format == 255u || mtl_format == 260u;
 }
 
 static inline bool sweet_metal_rt_stencil_format_supported(uint32_t mtl_format)
@@ -808,9 +810,11 @@ static inline bool sweet_metal_rt_render_draw_eligible(const SweetRenderPass *pa
 static inline bool sweet_metal_rt_texture_format_supported(uint32_t mtl_format)
 {
     switch (mtl_format) {
+    case 10u:  /* MTLPixelFormatR8Unorm */
     case 12u:  /* MTLPixelFormatR8Snorm */
     case 20u:  /* MTLPixelFormatR16Unorm */
     case 25u:  /* MTLPixelFormatR16Float */
+    case 30u:  /* MTLPixelFormatRG8Unorm */
     case 53u:  /* MTLPixelFormatR32Uint */
     case 55u:  /* MTLPixelFormatR32Float */
     case 60u:  /* MTLPixelFormatRG16Unorm */
@@ -1384,9 +1388,11 @@ static inline int sweet_metal_rt_render_draw(
 static inline bool sweet_metal_rt_blit_2d_format_supported(uint32_t mtl_format)
 {
     switch (mtl_format) {
+    case 10u:  /* MTLPixelFormatR8Unorm */
     case 12u:  /* MTLPixelFormatR8Snorm */
     case 20u:  /* MTLPixelFormatR16Unorm */
     case 25u:  /* MTLPixelFormatR16Float */
+    case 30u:  /* MTLPixelFormatRG8Unorm */
     case 53u:  /* MTLPixelFormatR32Uint */
     case 55u:  /* MTLPixelFormatR32Float */
     case 60u:  /* MTLPixelFormatRG16Unorm */
@@ -2187,6 +2193,468 @@ static inline bool sweet_metal_compute_gles_fallback_allowed(uint32_t buffer_cou
                                                              uint32_t texture_count)
 {
     return texture_count == 0u && buffer_count <= 8u;
+}
+
+/* Stage 4 P0 Metal runtime helpers:
+ *   1) MTLTextureUsageShaderWrite & MTLTextureType2DArray/Cube/3D validation & footprint
+ *   2) SweetMTLTexture newTextureViewWithPixelFormat:* validation & M14 swizzle packing
+ *   3) Reflection out-pointer safe clearing
+ *   4) SweetMTLBlitEncoder synchronizeResource:/synchronizeTexture:slice:level: UMA barrier */
+#define SWEET_MTL_TEX_TYPE_1D                   0u
+#define SWEET_MTL_TEX_TYPE_1D_ARRAY             1u
+#define SWEET_MTL_TEX_TYPE_2D                   2u
+#define SWEET_MTL_TEX_TYPE_2D_ARRAY             3u
+#define SWEET_MTL_TEX_TYPE_2D_MULTISAMPLE       4u
+#define SWEET_MTL_TEX_TYPE_CUBE                 5u
+#define SWEET_MTL_TEX_TYPE_CUBE_ARRAY           6u
+#define SWEET_MTL_TEX_TYPE_3D                   7u
+
+#define SWEET_MTL_TEX_USAGE_SHADER_READ         UINT32_C(0x0001)
+#define SWEET_MTL_TEX_USAGE_SHADER_WRITE        UINT32_C(0x0002)
+#define SWEET_MTL_TEX_USAGE_RENDER_TARGET       UINT32_C(0x0004)
+#define SWEET_MTL_TEX_USAGE_PIXEL_FORMAT_VIEW   UINT32_C(0x0010)
+
+#define SWEET_MTL_SWIZZLE_ZERO                  0u
+#define SWEET_MTL_SWIZZLE_ONE                   1u
+#define SWEET_MTL_SWIZZLE_RED                   2u
+#define SWEET_MTL_SWIZZLE_GREEN                 3u
+#define SWEET_MTL_SWIZZLE_BLUE                  4u
+#define SWEET_MTL_SWIZZLE_ALPHA                 5u
+
+static inline bool sweet_metal_rt_texture_type_to_mg(uint32_t mtl_type, uint32_t *out_mg_type)
+{
+    uint32_t mg = SWEET_MG_TEX_TYPE_2D;
+    switch (mtl_type) {
+    case SWEET_MTL_TEX_TYPE_2D:
+    case SWEET_MTL_TEX_TYPE_2D_MULTISAMPLE:
+        mg = SWEET_MG_TEX_TYPE_2D;
+        break;
+    case SWEET_MTL_TEX_TYPE_2D_ARRAY:
+        mg = SWEET_MG_TEX_TYPE_2D_ARRAY;
+        break;
+    case SWEET_MTL_TEX_TYPE_CUBE:
+        mg = SWEET_MG_TEX_TYPE_CUBE;
+        break;
+    case SWEET_MTL_TEX_TYPE_3D:
+        mg = SWEET_MG_TEX_TYPE_3D;
+        break;
+    default:
+        return false;
+    }
+    if (out_mg_type) *out_mg_type = mg;
+    return true;
+}
+
+static inline bool sweet_metal_rt_texture_usage_allowed(uint32_t usage, bool gallium_mode)
+{
+    const uint32_t mask = gallium_mode
+        ? (SWEET_MTL_TEX_USAGE_SHADER_READ |
+           SWEET_MTL_TEX_USAGE_SHADER_WRITE |
+           SWEET_MTL_TEX_USAGE_RENDER_TARGET |
+           SWEET_MTL_TEX_USAGE_PIXEL_FORMAT_VIEW)
+        : (SWEET_MTL_TEX_USAGE_SHADER_READ |
+           SWEET_MTL_TEX_USAGE_RENDER_TARGET);
+    return (usage & ~mask) == 0u;
+}
+
+static inline uint32_t sweet_metal_rt_texture_total_slices(uint32_t mtl_type, uint32_t array_length)
+{
+    switch (mtl_type) {
+    case SWEET_MTL_TEX_TYPE_CUBE:
+        return 6u;
+    case SWEET_MTL_TEX_TYPE_2D_ARRAY:
+        return array_length;
+    case SWEET_MTL_TEX_TYPE_2D:
+    case SWEET_MTL_TEX_TYPE_2D_MULTISAMPLE:
+    case SWEET_MTL_TEX_TYPE_3D:
+        return 1u;
+    default:
+        return 0u;
+    }
+}
+
+static inline bool sweet_metal_rt_texture_descriptor_dims_valid(uint32_t mtl_type,
+                                                                uint64_t width,
+                                                                uint64_t height,
+                                                                uint64_t depth,
+                                                                uint64_t array_length,
+                                                                uint32_t mip_levels,
+                                                                uint32_t samples,
+                                                                bool gallium_mode,
+                                                                uint32_t *out_slices)
+{
+    if (out_slices) *out_slices = 0u;
+    if (!width || !height || !mip_levels || mip_levels > 15u) return false;
+    if (samples > 1u) {
+        if (mtl_type != SWEET_MTL_TEX_TYPE_2D_MULTISAMPLE ||
+            width > 16384u || height > 16384u ||
+            depth != 1u || array_length != 1u || mip_levels != 1u) {
+            return false;
+        }
+        if (out_slices) *out_slices = 1u;
+        return true;
+    }
+    if (samples != 1u) return false;
+    switch (mtl_type) {
+    case SWEET_MTL_TEX_TYPE_2D:
+        if (width > 16384u || height > 16384u || depth != 1u || array_length != 1u) return false;
+        if (out_slices) *out_slices = 1u;
+        return true;
+    case SWEET_MTL_TEX_TYPE_2D_ARRAY:
+        if (!gallium_mode || width > 16384u || height > 16384u ||
+            depth != 1u || array_length < 1u || array_length > 2048u) {
+            return false;
+        }
+        if (out_slices) *out_slices = (uint32_t)array_length;
+        return true;
+    case SWEET_MTL_TEX_TYPE_CUBE:
+        if (!gallium_mode || width > 16384u || width != height ||
+            depth != 1u || array_length != 1u) {
+            return false;
+        }
+        if (out_slices) *out_slices = 6u;
+        return true;
+    case SWEET_MTL_TEX_TYPE_3D:
+        if (!gallium_mode || width > 2048u || height > 2048u ||
+            depth < 1u || depth > 2048u || array_length != 1u || mip_levels > 12u) {
+            return false;
+        }
+        if (out_slices) *out_slices = 1u;
+        return true;
+    default:
+        return false;
+    }
+}
+
+static inline bool sweet_metal_rt_texture_total_bytes(uint32_t mtl_type,
+                                                      uint64_t depth,
+                                                      uint64_t array_length,
+                                                      const uint64_t *level_bytes,
+                                                      uint32_t level_count,
+                                                      uint64_t max_bytes,
+                                                      uint64_t *out_slice_stride,
+                                                      uint64_t *out_total_bytes)
+{
+    if (out_slice_stride) *out_slice_stride = 0u;
+    if (out_total_bytes) *out_total_bytes = 0u;
+    if (!level_bytes || !level_count || level_count > 15u || !max_bytes) return false;
+    uint64_t chain = 0u;
+    for (uint32_t i = 0u; i < level_count; ++i) {
+        if (!level_bytes[i] || level_bytes[i] > max_bytes - chain) return false;
+        chain += level_bytes[i];
+    }
+    uint64_t stride = chain;
+    uint64_t total = 0u;
+    switch (mtl_type) {
+    case SWEET_MTL_TEX_TYPE_2D:
+        total = chain;
+        break;
+    case SWEET_MTL_TEX_TYPE_2D_ARRAY:
+        if (array_length < 1u || array_length > 2048u || chain > max_bytes / array_length) return false;
+        total = chain * array_length;
+        break;
+    case SWEET_MTL_TEX_TYPE_CUBE:
+        if (chain > max_bytes / 6u) return false;
+        total = chain * 6u;
+        break;
+    case SWEET_MTL_TEX_TYPE_3D: {
+        if (depth < 1u || depth > 2048u) return false;
+        stride = level_bytes[0];
+        for (uint32_t i = 0u; i < level_count; ++i) {
+            uint64_t d = depth >> i;
+            if (!d) d = 1u;
+            if (level_bytes[i] > (max_bytes - total) / d) return false;
+            total += level_bytes[i] * d;
+        }
+        break;
+    }
+    default:
+        return false;
+    }
+    if (!total || total > max_bytes) return false;
+    if (out_slice_stride) *out_slice_stride = stride;
+    if (out_total_bytes) *out_total_bytes = total;
+    return true;
+}
+
+static inline bool sweet_metal_rt_mtl_swizzle_to_mg(uint32_t mtl_swiz, uint32_t *out_mg_swiz)
+{
+    uint32_t mg = 0u;
+    switch (mtl_swiz) {
+    case SWEET_MTL_SWIZZLE_ZERO:  mg = SWEET_MG_SWIZZLE_ZERO; break;
+    case SWEET_MTL_SWIZZLE_ONE:   mg = SWEET_MG_SWIZZLE_ONE;  break;
+    case SWEET_MTL_SWIZZLE_RED:   mg = SWEET_MG_SWIZZLE_R;    break;
+    case SWEET_MTL_SWIZZLE_GREEN: mg = SWEET_MG_SWIZZLE_G;    break;
+    case SWEET_MTL_SWIZZLE_BLUE:  mg = SWEET_MG_SWIZZLE_B;    break;
+    case SWEET_MTL_SWIZZLE_ALPHA: mg = SWEET_MG_SWIZZLE_A;    break;
+    default: return false;
+    }
+    if (out_mg_swiz) *out_mg_swiz = mg;
+    return true;
+}
+
+/* Returns 0 for default identity swizzle (R,G,B,A) to preserve 100% bitwise compatibility. */
+static inline uint32_t sweet_metal_rt_pack_mtl_swizzle(uint32_t r,
+                                                       uint32_t g,
+                                                       uint32_t b,
+                                                       uint32_t a,
+                                                       bool *out_valid)
+{
+    uint32_t mr = 0u, mg = 0u, mb = 0u, ma = 0u;
+    if (!sweet_metal_rt_mtl_swizzle_to_mg(r, &mr) ||
+        !sweet_metal_rt_mtl_swizzle_to_mg(g, &mg) ||
+        !sweet_metal_rt_mtl_swizzle_to_mg(b, &mb) ||
+        !sweet_metal_rt_mtl_swizzle_to_mg(a, &ma)) {
+        if (out_valid) *out_valid = false;
+        return 0u;
+    }
+    if (out_valid) *out_valid = true;
+    if (mr == SWEET_MG_SWIZZLE_R && mg == SWEET_MG_SWIZZLE_G &&
+        mb == SWEET_MG_SWIZZLE_B && ma == SWEET_MG_SWIZZLE_A) {
+        return 0u;
+    }
+    return sweet_mg_pack_tex_swizzle(mr, mg, mb, ma);
+}
+
+static inline bool sweet_metal_rt_validate_texture_view(uint32_t parent_format,
+                                                        uint32_t parent_type,
+                                                        uint32_t parent_levels,
+                                                        uint32_t parent_slices,
+                                                        uint32_t parent_samples,
+                                                        bool parent_memoryless,
+                                                        uint32_t view_format,
+                                                        uint32_t view_type,
+                                                        uint64_t level_loc,
+                                                        uint64_t level_len,
+                                                        uint64_t slice_loc,
+                                                        uint64_t slice_len,
+                                                        uint32_t swiz_r,
+                                                        uint32_t swiz_g,
+                                                        uint32_t swiz_b,
+                                                        uint32_t swiz_a)
+{
+    if (parent_memoryless || parent_samples != 1u || !parent_levels || !parent_slices) return false;
+    if (!sweet_metal_rt_texture_view_format_compatible(parent_format, view_format)) return false;
+    if (!level_len || level_loc >= parent_levels || level_len > parent_levels - level_loc) return false;
+    if (!slice_len || slice_loc >= parent_slices || slice_len > parent_slices - slice_loc) return false;
+    bool swiz_ok = false;
+    (void)sweet_metal_rt_pack_mtl_swizzle(swiz_r, swiz_g, swiz_b, swiz_a, &swiz_ok);
+    if (!swiz_ok) return false;
+    switch (parent_type) {
+    case SWEET_MTL_TEX_TYPE_2D:
+        return (view_type == SWEET_MTL_TEX_TYPE_2D || view_type == SWEET_MTL_TEX_TYPE_2D_ARRAY) &&
+               slice_loc == 0u && slice_len == 1u;
+    case SWEET_MTL_TEX_TYPE_2D_ARRAY:
+        if (view_type == SWEET_MTL_TEX_TYPE_2D) return slice_len == 1u;
+        return view_type == SWEET_MTL_TEX_TYPE_2D_ARRAY;
+    case SWEET_MTL_TEX_TYPE_CUBE:
+        if (view_type == SWEET_MTL_TEX_TYPE_CUBE) return slice_loc == 0u && slice_len == 6u;
+        if (view_type == SWEET_MTL_TEX_TYPE_2D) return slice_len == 1u;
+        return view_type == SWEET_MTL_TEX_TYPE_2D_ARRAY;
+    case SWEET_MTL_TEX_TYPE_3D:
+        return view_type == SWEET_MTL_TEX_TYPE_3D && slice_loc == 0u && slice_len == 1u;
+    default:
+        return false;
+    }
+}
+
+static inline void sweet_metal_rt_clear_out_ptr(void **out_ptr)
+{
+    if (out_ptr) *out_ptr = NULL;
+}
+
+/* Validates SweetMTLBlitEncoder synchronizeResource: / synchronizeTexture:slice:level:.
+ * Returns: 1 = valid sync operation, 0 = safe nil no-op, -1 = invalid state/owner/bounds. */
+static inline int sweet_metal_rt_blit_sync_validate(bool ended,
+                                                    bool has_resource,
+                                                    bool same_device,
+                                                    bool is_texture,
+                                                    uint32_t level,
+                                                    uint32_t level_count,
+                                                    uint32_t slice,
+                                                    uint32_t slice_count)
+{
+    if (ended) return -1;
+    if (!has_resource) return 0;
+    if (!same_device) return -1;
+    if (is_texture) {
+        if (!level_count || level >= level_count) return -1;
+        if (!slice_count || slice >= slice_count) return -1;
+    }
+    return 1;
+}
+
+/* Executes a UMA-safe Gallium barrier for blit synchronizeResource / synchronizeTexture.
+ * Always returns SWEET_MG_OK on UMA (Adreno 540), setting *sequence=0 when no GPU barrier was needed. */
+static inline int sweet_metal_rt_blit_synchronize(const SweetMetalRuntimeOps *ops,
+                                                  bool is_texture,
+                                                  uint32_t *sequence)
+{
+    if (sequence) *sequence = 0u;
+    if (!ops) return SWEET_MG_OK;
+    uint32_t seq = 0u;
+    int rc = is_texture
+        ? sweet_metal_rt_texture_barrier(ops, 0u, &seq)
+        : sweet_metal_rt_memory_barrier(ops, SWEET_MG_BARRIER_SCOPE_ALL, &seq);
+    if (rc == SWEET_MG_OK && sequence) {
+        *sequence = seq;
+    }
+    return SWEET_MG_OK;
+}
+
+/* Stage 4 P1 Metal runtime helpers:
+ *   1) SweetMTLFence validation, monotonic generation, and Gallium barrier
+ *   2) SweetMTLEvent / SweetMTLSharedEvent validation, monotonic GPU signal, CPU set, and wait check
+ *   3) Multi-plane IOSurface (NV12 / 420v / 420f) plane validation & offset calculation */
+#define SWEET_MTL_FMT_R8_UNORM                  10u
+#define SWEET_MTL_FMT_RG8_UNORM                 30u
+#define SWEET_MTL_FMT_DEPTH16_UNORM             250u
+
+#define SWEET_MTL_FOURCC_420V                   UINT32_C(0x34323076)
+#define SWEET_MTL_FOURCC_420F                   UINT32_C(0x34323066)
+#define SWEET_MTL_FOURCC_NV12                   UINT32_C(0x4E563132)
+
+typedef struct SweetMetalFenceState {
+    uint64_t generation;
+    uint32_t last_stages;
+} SweetMetalFenceState;
+
+typedef struct SweetMetalEventState {
+    uint64_t signaled_value;
+    uint64_t last_wait_value;
+    bool is_shared;
+} SweetMetalEventState;
+
+/* Returns 1 if fence op is valid, 0 otherwise. */
+static inline int sweet_metal_rt_fence_validate(bool ended, bool has_fence, bool same_device)
+{
+    return (!ended && has_fence && same_device) ? 1 : 0;
+}
+
+/* Advances fence generation monotonically and records the updated render stage mask. */
+static inline uint64_t sweet_metal_rt_fence_update(SweetMetalFenceState *st, uint32_t stages)
+{
+    if (!st) return 0u;
+    st->last_stages = stages;
+    st->generation += 1u;
+    return st->generation;
+}
+
+/* Issues a Gallium GPU memory barrier for sequential Adreno 540 fence ordering.
+ * Never stalls CPU; degrades cleanly to SWEET_MG_OK with *sequence=0 when ops is absent. */
+static inline int sweet_metal_rt_fence_wait_barrier(const SweetMetalRuntimeOps *ops, uint32_t *sequence)
+{
+    if (sequence) *sequence = 0u;
+    if (!ops) return SWEET_MG_OK;
+    uint32_t seq = 0u;
+    int rc = sweet_metal_rt_memory_barrier(ops, SWEET_MG_BARRIER_SCOPE_ALL, &seq);
+    if (rc == SWEET_MG_OK && sequence) {
+        *sequence = seq;
+    }
+    return SWEET_MG_OK;
+}
+
+/* Validates MTLCommandBuffer encodeSignalEvent:value: / encodeWaitForEvent:value:.
+ * Metal requires no active encoder and a writable command buffer; non-shared events must match device. */
+static inline int sweet_metal_rt_event_validate(bool encoder_open,
+                                                bool can_encode,
+                                                bool has_event,
+                                                bool is_shared,
+                                                bool same_device)
+{
+    if (encoder_open || !can_encode || !has_event) return 0;
+    if (!is_shared && !same_device) return 0;
+    return 1;
+}
+
+/* Metal GPU signal semantics: advances signaled_value monotonically when value > signaled_value. */
+static inline uint64_t sweet_metal_rt_event_signal_gpu(SweetMetalEventState *st, uint64_t value)
+{
+    if (!st) return 0u;
+    if (value > st->signaled_value) {
+        st->signaled_value = value;
+    }
+    return st->signaled_value;
+}
+
+/* Metal CPU MTLSharedEvent.signaledValue setter semantics: directly assigns signaled_value. */
+static inline void sweet_metal_rt_event_set_cpu(SweetMetalEventState *st, uint64_t value)
+{
+    if (!st) return;
+    st->signaled_value = value;
+}
+
+static inline bool sweet_metal_rt_event_wait_satisfied(const SweetMetalEventState *st, uint64_t value)
+{
+    return st && st->signaled_value >= value;
+}
+
+static inline int sweet_metal_rt_event_barrier(const SweetMetalRuntimeOps *ops, uint32_t *sequence)
+{
+    return sweet_metal_rt_fence_wait_barrier(ops, sequence);
+}
+
+static inline bool sweet_metal_rt_iosurface_fourcc_is_biplanar_420(uint32_t fourcc)
+{
+    return fourcc == SWEET_MTL_FOURCC_420V ||
+           fourcc == SWEET_MTL_FOURCC_420F ||
+           fourcc == SWEET_MTL_FOURCC_NV12;
+}
+
+/* Validates single-plane (plane_count == 0) and bi-planar 420 YUV (NV12 / 420v / 420f) IOSurface
+ * plane bindings for -[MTLDevice newTextureWithDescriptor:iosurface:plane:].
+ * Computes 64B-aligned byte offset of plane_base relative to surface_base. */
+static inline bool sweet_metal_rt_iosurface_plane_validate(uint32_t surface_fourcc,
+                                                           size_t plane_count,
+                                                           size_t plane,
+                                                           uint32_t mtl_format,
+                                                           uint32_t desc_width,
+                                                           uint32_t desc_height,
+                                                           uint32_t plane_width,
+                                                           uint32_t plane_height,
+                                                           uint32_t plane_bpe,
+                                                           uint64_t plane_pitch,
+                                                           uintptr_t surface_base,
+                                                           uintptr_t plane_base,
+                                                           uint64_t alloc_size,
+                                                           uint32_t expected_pixel_bytes,
+                                                           uint64_t *out_plane_offset)
+{
+    if (out_plane_offset) *out_plane_offset = 0u;
+    if (!expected_pixel_bytes || !desc_width || !desc_height ||
+        desc_width > 16384u || desc_height > 16384u ||
+        desc_width != plane_width || desc_height != plane_height ||
+        plane_bpe != expected_pixel_bytes || !surface_base || !plane_base || !alloc_size) {
+        return false;
+    }
+    if (plane_count == 0u) {
+        if (plane != 0u || plane_base != surface_base) return false;
+    } else {
+        if (plane >= plane_count || plane_count < 2u ||
+            !sweet_metal_rt_iosurface_fourcc_is_biplanar_420(surface_fourcc)) {
+            return false;
+        }
+        if (plane == 0u) {
+            if (mtl_format != SWEET_MTL_FMT_R8_UNORM || plane_bpe != 1u) return false;
+        } else if (plane == 1u) {
+            if (mtl_format != SWEET_MTL_FMT_RG8_UNORM || plane_bpe != 2u) return false;
+        } else {
+            return false;
+        }
+    }
+    if (plane_base < surface_base) return false;
+    uint64_t plane_offset = (uint64_t)(plane_base - surface_base);
+    if (((uint64_t)surface_base & 63u) != 0u || ((uint64_t)plane_base & 63u) != 0u ||
+        (plane_offset & 63u) != 0u || (plane_pitch & 63u) != 0u ||
+        plane_pitch > UINT32_MAX ||
+        plane_pitch < (uint64_t)desc_width * (uint64_t)expected_pixel_bytes) {
+        return false;
+    }
+    if ((uint64_t)desc_height > (UINT64_C(256) << 20) / plane_pitch) return false;
+    uint64_t plane_bytes = plane_pitch * (uint64_t)desc_height;
+    if (plane_offset > alloc_size || plane_bytes > alloc_size - plane_offset) return false;
+    if (out_plane_offset) *out_plane_offset = plane_offset;
+    return true;
 }
 
 #ifdef __cplusplus
