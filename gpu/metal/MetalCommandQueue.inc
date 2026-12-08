@@ -48,7 +48,10 @@ static NSError *execute_metal_presentation(NSDictionary *,id<MTLDevice>,uint32_t
 @end
 @interface SweetMTLCommandQueue : NSObject <MTLCommandQueue> {
 @public SweetMTLDevice *_device;dispatch_queue_t _execution;NSString *_label;
-    NSCondition *_capacity;NSLock *_reservation;NSUInteger _maximumBuffers,_activeBuffers;
+    NSCondition *_capacity;NSLock *_reservation;NSLock *_spiLock;
+    NSUInteger _maximumBuffers,_activeBuffers;
+    dispatch_queue_t _completionQueue;dispatch_queue_t _submissionQueue;
+    SweetMetal::QueueSPIState _spi;
 }
 - (instancetype)initWithDevice:(SweetMTLDevice *)device;
 - (instancetype)initWithDevice:(SweetMTLDevice *)device maximumBuffers:(NSUInteger)maximum;
@@ -57,6 +60,7 @@ static NSError *execute_metal_presentation(NSDictionary *,id<MTLDevice>,uint32_t
 @end
 @interface SweetMTLCommandBuffer : NSObject <MTLCommandBuffer> {
 @public NSCondition *_condition;SweetMTLCommandQueue *_queue;SweetMetal::QueueState _state;
+    SweetMetal::CommandBufferSPIState _spi;NSMutableDictionary *_userDictionary;
     NSMutableArray *_operations,*_scheduledHandlers,*_completedHandlers,*_presentations;NSError *_error;NSString *_label;
     uint32_t _sequence;NSUInteger _GPUOperations;BOOL _reserved,_capacityReleased;
 }
@@ -188,15 +192,16 @@ static NSError *metal_queue_error(NSString *message,NSInteger code=MTLCommandBuf
 - (instancetype)initWithDevice:(SweetMTLDevice *)device maximumBuffers:(NSUInteger)maximum
 {
     if(!(self=[super init]))return nil;if(!maximum || maximum>4096){[self release];return nil;}
-    _maximumBuffers=maximum;_device=[device retain];_capacity=[NSCondition new];_reservation=[NSLock new];
+    _maximumBuffers=maximum;_device=[device retain];_capacity=[NSCondition new];_reservation=[NSLock new];_spiLock=[NSLock new];
+    _completionQueue=NULL;_submissionQueue=NULL;
     _execution=dispatch_queue_create("lilac.metal.commands",DISPATCH_QUEUE_SERIAL);if(!_execution){[self release];return nil;}return self;
 }
-- (void)dealloc{if(_execution)dispatch_release(_execution);[_label release];[_capacity release];[_reservation release];[_device release];[super dealloc];}
+- (void)dealloc{if(_completionQueue)dispatch_release(_completionQueue);if(_submissionQueue)dispatch_release(_submissionQueue);if(_execution)dispatch_release(_execution);[_label release];[_spiLock release];[_capacity release];[_reservation release];[_device release];[super dealloc];}
 - (void)reserveBuffer{[_capacity lock];while(_activeBuffers>=_maximumBuffers)[_capacity wait];++_activeBuffers;[_capacity unlock];}
 - (void)retireBuffer{[_capacity lock];if(_activeBuffers)--_activeBuffers;[_capacity signal];[_capacity unlock];}
 - (id<MTLDevice>)device{return _device;}
-- (NSString *)label{return _label;}
-- (void)setLabel:(NSString *)label{NSString *value=[label copy];[_label release];_label=value;}
+- (NSString *)label{[_spiLock lock];NSString *v=[[_label retain] autorelease];[_spiLock unlock];return v;}
+- (void)setLabel:(NSString *)label{NSString *value=[label copy];[_spiLock lock];[_label release];_label=value;[_spiLock unlock];}
 - (id<MTLCommandBuffer>)commandBuffer{return [[[SweetMTLCommandBuffer alloc] initWithQueue:self] autorelease];}
 - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences
 {
@@ -204,15 +209,64 @@ static NSError *metal_queue_error(NSString *message,NSInteger code=MTLCommandBuf
     // unretained optimization. Report the actual lifetime policy.
     return [self commandBuffer];
 }
+- (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)descriptor{(void)descriptor;return [self commandBuffer];}
+- (void)insertDebugCaptureBoundary{}
+- (void)finish{}
+- (BOOL)setGPUPriority:(NSUInteger)priority{return [self setGPUPriority:priority offset:0];}
+- (BOOL)setGPUPriority:(NSUInteger)priority offset:(unsigned short)offset
+{[_spiLock lock];bool ok=_spi.setGPUPriority((uint64_t)priority,(uint16_t)offset);[_spiLock unlock];return ok?YES:NO;}
+- (NSUInteger)getGPUPriority{[_spiLock lock];NSUInteger v=(NSUInteger)_spi.gpuPriority;[_spiLock unlock];return v;}
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority{return [self setBackgroundGPUPriority:priority offset:0];}
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority offset:(unsigned short)offset
+{[_spiLock lock];bool ok=_spi.setBackgroundGPUPriority((uint64_t)priority,(uint16_t)offset);[_spiLock unlock];return ok?YES:NO;}
+- (NSUInteger)getBackgroundGPUPriority{[_spiLock lock];NSUInteger v=(NSUInteger)_spi.backgroundGPUPriority;[_spiLock unlock];return v;}
+- (void)setCompletionQueue:(dispatch_queue_t)queue
+{
+    if(queue)dispatch_retain(queue);
+    [_spiLock lock];dispatch_queue_t prev=_completionQueue;_completionQueue=queue;[_spiLock unlock];
+    if(prev)dispatch_release(prev);
+}
+- (dispatch_queue_t)completionQueue{[_spiLock lock];dispatch_queue_t q=_completionQueue;[_spiLock unlock];return q;}
+- (void)setSubmissionQueue:(dispatch_queue_t)queue
+{
+    if(queue)dispatch_retain(queue);
+    [_spiLock lock];dispatch_queue_t prev=_submissionQueue;_submissionQueue=queue;[_spiLock unlock];
+    if(prev)dispatch_release(prev);
+}
+- (dispatch_queue_t)commitQueue{[_spiLock lock];dispatch_queue_t q=_submissionQueue?:_execution;[_spiLock unlock];return q;}
+- (BOOL)commitSynchronously{[_spiLock lock];bool v=_spi.commitSynchronously;[_spiLock unlock];return v?YES:NO;}
+- (BOOL)isProfilingEnabled{[_spiLock lock];bool v=_spi.profilingEnabled;[_spiLock unlock];return v?YES:NO;}
+- (void)setProfilingEnabled:(BOOL)enabled{[_spiLock lock];_spi.profilingEnabled=enabled?true:false;[_spiLock unlock];}
+- (BOOL)isStatEnabled{[_spiLock lock];bool v=_spi.statEnabled;[_spiLock unlock];return v?YES:NO;}
+- (void)setStatEnabled:(BOOL)enabled{[_spiLock lock];_spi.statEnabled=enabled?true:false;[_spiLock unlock];}
+- (NSUInteger)getStatOptions{[_spiLock lock];NSUInteger v=(NSUInteger)_spi.statOptions;[_spiLock unlock];return v;}
+- (NSUInteger)statOptions{return [self getStatOptions];}
+- (void)setStatOptions:(NSUInteger)options{[_spiLock lock];_spi.statOptions=(uint64_t)options;[_spiLock unlock];}
+- (NSUInteger)getStatLocations{[_spiLock lock];NSUInteger v=(NSUInteger)_spi.statLocations;[_spiLock unlock];return v;}
+- (NSUInteger)statLocations{return [self getStatLocations];}
+- (void)setStatLocations:(NSUInteger)locations{[_spiLock lock];_spi.statLocations=(uint64_t)locations;[_spiLock unlock];}
+- (BOOL)skipRender{[_spiLock lock];bool v=_spi.skipRender;[_spiLock unlock];return v?YES:NO;}
+- (void)setSkipRender:(BOOL)skip{[_spiLock lock];_spi.skipRender=skip?true:false;[_spiLock unlock];}
+- (BOOL)executionEnabled{[_spiLock lock];bool v=_spi.executionEnabled;[_spiLock unlock];return v?YES:NO;}
+- (void)setExecutionEnabled:(BOOL)enabled{[_spiLock lock];_spi.executionEnabled=enabled?true:false;[_spiLock unlock];}
+- (int)backgroundTrackingPID{[_spiLock lock];int v=(int)_spi.backgroundTrackingPID;[_spiLock unlock];return v;}
+- (void)setBackgroundTrackingPID:(int)pid{[_spiLock lock];_spi.setBackgroundTrackingPID((int32_t)pid);[_spiLock unlock];}
+- (NSUInteger)qosLevel{[_spiLock lock];NSUInteger v=(NSUInteger)_spi.qosLevel;[_spiLock unlock];return v;}
+- (NSUInteger)maxCommandBufferCount{return _maximumBuffers;}
+- (BOOL)isOpenGLQueue{return NO;}
+- (BOOL)disableCrossQueueHazardTracking{return NO;}
+- (void)doesNotRecognizeSelector:(SEL)selector
+{fprintf(stderr,"SWEET METAL missing class=command_queue selector=%s original_exception=1\n",sel_getName(selector));[super doesNotRecognizeSelector:selector];}
 @end
 
 @implementation SweetMTLCommandBuffer
 - (instancetype)initWithQueue:(SweetMTLCommandQueue *)queue
 {
     if(!(self=[super init]))return nil;_queue=[queue retain];[_queue reserveBuffer];_condition=[NSCondition new];
+    _spi.profilingEnabled=[queue isProfilingEnabled]?true:false;_spi.statEnabled=[queue isStatEnabled]?true:false;
     _operations=[NSMutableArray new];_scheduledHandlers=[NSMutableArray new];_completedHandlers=[NSMutableArray new];_presentations=[NSMutableArray new];return self;
 }
-- (void)dealloc{if(!_capacityReleased)[_queue retireBuffer];[_condition release];[_queue release];[_operations release];[_scheduledHandlers release];[_completedHandlers release];[_presentations release];[_error release];[_label release];[super dealloc];}
+- (void)dealloc{if(!_capacityReleased)[_queue retireBuffer];[_userDictionary release];[_condition release];[_queue release];[_operations release];[_scheduledHandlers release];[_completedHandlers release];[_presentations release];[_error release];[_label release];[super dealloc];}
 - (id<MTLDevice>)device{return _queue.device;}
 - (id<MTLCommandQueue>)commandQueue{return _queue;}
 - (BOOL)retainedReferences{return YES;}
@@ -419,6 +473,39 @@ static NSError *metal_queue_error(NSString *message,NSInteger code=MTLCommandBuf
 }
 - (uint32_t)sweetCompletedSequence{[_condition lock];uint32_t value=_sequence;[_condition unlock];return value;}
 - (NSUInteger)sweetGPUOperations{[_condition lock];NSUInteger value=_GPUOperations;[_condition unlock];return value;}
+- (void)setResourceGroups:(id)groups
+{
+    uint64_t count=[groups isKindOfClass:[NSArray class]]?(uint64_t)[(NSArray *)groups count]:(groups?1u:0u);
+    [_condition lock];_spi.setResourceGroupCount(count);[_condition unlock];
+}
+- (void)setResourceGroups:(const id *)groups count:(NSUInteger)count
+{(void)groups;[_condition lock];_spi.setResourceGroupCount((uint64_t)count);[_condition unlock];}
+- (void)dropResourceGroups:(const id *)groups count:(NSUInteger)count
+{(void)groups;[_condition lock];_spi.dropResourceGroups((uint64_t)count);[_condition unlock];}
+- (NSUInteger)getListIndex{[_condition lock];NSUInteger v=(NSUInteger)_spi.listIndex;[_condition unlock];return v;}
+- (void)setListIndex:(NSUInteger)index{[_condition lock];_spi.setListIndex((uint64_t)index);[_condition unlock];}
+- (NSUInteger)protectionOptions{[_condition lock];NSUInteger v=(NSUInteger)_spi.protectionOptions;[_condition unlock];return v;}
+- (void)setProtectionOptions:(NSUInteger)options{[_condition lock];_spi.setProtectionOptions((uint64_t)options);[_condition unlock];}
+- (BOOL)isProfilingEnabled{[_condition lock];bool v=_spi.profilingEnabled;[_condition unlock];return v?YES:NO;}
+- (void)setProfilingEnabled:(BOOL)enabled{[_condition lock];_spi.profilingEnabled=enabled?true:false;[_condition unlock];}
+- (BOOL)isStatEnabled{[_condition lock];bool v=_spi.statEnabled;[_condition unlock];return v?YES:NO;}
+- (void)setStatEnabled:(BOOL)enabled{[_condition lock];_spi.statEnabled=enabled?true:false;[_condition unlock];}
+- (NSMutableDictionary *)userDictionary
+{[_condition lock];if(!_userDictionary)_userDictionary=[NSMutableDictionary new];NSMutableDictionary *v=[[_userDictionary retain] autorelease];[_condition unlock];return v;}
+- (CFTimeInterval)kernelStartTime{return 0.0;}
+- (CFTimeInterval)kernelEndTime{return 0.0;}
+- (CFTimeInterval)GPUStartTime{return 0.0;}
+- (CFTimeInterval)GPUEndTime{return 0.0;}
+- (void)pushDebugGroup:(NSString *)string{(void)string;}
+- (void)popDebugGroup{}
+- (void)commitAndHold{[self commit];}
+- (BOOL)commitAndWaitUntilSubmitted{[self commit];return YES;}
+- (void)addPurgedResource:(id<MTLResource>)resource{(void)resource;}
+- (void)addPurgedHeap:(id<MTLHeap>)heap{(void)heap;}
+- (MTLCommandBufferErrorOption)errorOptions{return MTLCommandBufferErrorOptionNone;}
+- (id<MTLLogContainer>)logs{return nil;}
+- (void)doesNotRecognizeSelector:(SEL)selector
+{fprintf(stderr,"SWEET METAL missing class=command_buffer selector=%s original_exception=1\n",sel_getName(selector));[super doesNotRecognizeSelector:selector];}
 @end
 
 @implementation SweetMTLBlitEncoder
