@@ -100,6 +100,7 @@ static bool native_base_available(void)
     _sweetLimits=limits;
 }
 - (const SweetMTLDeviceLimits16 *)limits{return &_sweetLimits;}
+- (const SweetMTLTargetDeviceInfo *)targetDeviceInfo{return sweet_metal_device_target_info();}
 - (NSUInteger)featureProfile{return NSUIntegerMax;}
 - (NSString *)name{return @"Adreno 540 (SweetScatter)";}
 - (uint64_t)registryID{return _registryID;}

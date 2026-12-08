@@ -6,6 +6,7 @@
 
 #include "MetalDeviceLimits16.h"
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -112,6 +113,47 @@ static inline void sweet_metal_device_fill_fd540_limits(SweetMTLDeviceLimits16 *
     limits->maxVertexAmplificationCount              = 1u;
     limits->maxConstantBufferArguments               = 16u;
     limits->maxBufferLength                          = SWEET_MTL_FD540_MAX_BUFFER_BYTES;
+}
+
+/* Matches iOS 16.7.16 (20H392) Metal.framework targetDeviceInfo ABI:
+ * - MTLPipelineLibraryBuilder::newLibraryWithFile reads deviceName at +0x10
+ *   (unconditionally after -[device respondsToSelector:@selector(targetDeviceInfo)]).
+ * - -[_MTLPipelineCache initWithFilePath:readOnly:deviceInfo:] reads driverVersion at +0x08.
+ * - -[AGXA11FamilyDevice targetDeviceArchitecture] reads subType at +0x00,
+ *   driverVersion at +0x08, and version at +0x18.
+ */
+typedef struct SweetMTLTargetDeviceInfo {
+    uint32_t subType;
+    uint32_t reserved0;
+    uint32_t driverVersion;
+    uint32_t reserved1;
+    const char *deviceName;
+    uint32_t version;
+    uint32_t reserved2;
+} SweetMTLTargetDeviceInfo;
+
+#ifdef __cplusplus
+static_assert(sizeof(SweetMTLTargetDeviceInfo) == 32, "iOS16 targetDeviceInfo size ABI");
+static_assert(offsetof(SweetMTLTargetDeviceInfo, driverVersion) == 0x08, "iOS16 targetDeviceInfo driverVersion ABI");
+static_assert(offsetof(SweetMTLTargetDeviceInfo, deviceName) == 0x10, "iOS16 targetDeviceInfo deviceName ABI");
+#else
+_Static_assert(sizeof(SweetMTLTargetDeviceInfo) == 32, "iOS16 targetDeviceInfo size ABI");
+_Static_assert(offsetof(SweetMTLTargetDeviceInfo, driverVersion) == 0x08, "iOS16 targetDeviceInfo driverVersion ABI");
+_Static_assert(offsetof(SweetMTLTargetDeviceInfo, deviceName) == 0x10, "iOS16 targetDeviceInfo deviceName ABI");
+#endif
+
+static inline const SweetMTLTargetDeviceInfo *sweet_metal_device_target_info(void)
+{
+    static const SweetMTLTargetDeviceInfo info = {
+        0u,
+        0u,
+        0u,
+        0u,
+        "Adreno_540_SweetScatter",
+        0u,
+        0u,
+    };
+    return &info;
 }
 
 #ifdef __cplusplus
