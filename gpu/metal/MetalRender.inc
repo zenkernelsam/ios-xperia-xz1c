@@ -414,7 +414,7 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
     std::lock_guard<std::mutex> lock(function->_graphicsMutex);
     if(function->_graphicsEntry){entry=*function->_graphicsEntry;
         fprintf(stderr,"SWEET AIR GRAPHICS cache=hit stage=%u name=%s bytes=%lu\n",stage,function->_name.UTF8String,(unsigned long)entry.glsl.size());return true;}
-    NSData *source=function->_library->_entries[function->_name];std::vector<GPU::Compiler::Entry> entries;
+    NSData *source=function->_airData;std::vector<GPU::Compiler::Entry> entries;
     if(!source || !GPU::Compiler::lowerAIR(source.bytes,source.length,entries,error,function->_name.UTF8String,function->_constants) || entries.size()!=1)return false;
     function->_graphicsEntry=std::make_unique<GPU::Compiler::Entry>(std::move(entries[0]));entry=*function->_graphicsEntry;
     fprintf(stderr,"SWEET AIR GRAPHICS cache=miss stage=%u name=%s bytes=%lu\n",stage,function->_name.UTF8String,(unsigned long)entry.glsl.size());return true;
@@ -470,7 +470,7 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
         SweetMetalFallbackReason reason=vd_extract_ok?
             sweet_metal_rt_render_pipeline_check_reason(&config,has_vdesc?&vdesc:nullptr,(uint32_t)d.rasterSampleCount,(uint32_t)d.depthAttachmentPixelFormat,(uint32_t)d.stencilAttachmentPixelFormat):
             SWEET_MG_FB_VDESC;
-        NSData *vs_src=vertex->_library->_entries[vertex->_name],*fs_src=fragment->_library->_entries[fragment->_name];
+        NSData *vs_src=vertex->_airData,*fs_src=fragment->_airData;
         std::vector<SweetMetalFuncConst> vs_fcs,fs_fcs;bool fc_ok=(reason==SWEET_MG_FB_NONE) && vs_src && fs_src;
         for(const auto &c:vertex->_constants){if(!fc_ok)break;uint32_t nt=0,nb=0;if(!sweet_metal_mtl_datatype_to_nm_fc_type(c.type,&nt,&nb) || nb>32){fc_ok=false;reason=SWEET_MG_FB_AIR;break;}SweetMetalFuncConst fc={};fc.index=c.index;fc.type=nt;fc.size=nb;memcpy(fc.data,c.bytes.data(),nb);vs_fcs.push_back(fc);}
         for(const auto &c:fragment->_constants){if(!fc_ok)break;uint32_t nt=0,nb=0;if(!sweet_metal_mtl_datatype_to_nm_fc_type(c.type,&nt,&nb) || nb>32){fc_ok=false;reason=SWEET_MG_FB_AIR;break;}SweetMetalFuncConst fc={};fc.index=c.index;fc.type=nt;fc.size=nb;memcpy(fc.data,c.bytes.data(),nb);fs_fcs.push_back(fc);}

@@ -11,7 +11,8 @@
 #include <vector>
 
 namespace GPU { namespace Compiler { namespace LibraryArchive {
-constexpr size_t MaxBytes=16u*1024*1024;
+constexpr size_t MaxBytes=64u*1024*1024;
+constexpr uint64_t MaxFunctionCount=16384u;
 struct Function {
     std::string name;
     uint32_t type=0; // Apple's MTLB TYPE: vertex0, fragment1, kernel2.
@@ -77,7 +78,7 @@ inline bool parse(const void *data,size_t size,std::vector<Function> &out,std::s
     size_t end=list.start+list.size+4,pos=list.start+4;
     if(end>sections[1].start)return fail("MTLB function list overlaps metadata");
     uint64_t count=le(list.start,4);
-    if(!count || count>4096)return fail("Invalid MTLB function count");
+    if(!count || count>MaxFunctionCount)return fail("Invalid MTLB function count");
     std::set<std::string> names;std::set<size_t> offsets{air.size};
     for(size_t i=0;i<count;++i) {
         if(end-pos<4)return fail("Truncated MTLB function group");

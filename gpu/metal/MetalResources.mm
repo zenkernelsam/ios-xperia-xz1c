@@ -220,11 +220,17 @@ static bool native_base_available(void)
 {
     if(error)*error=nil;NSNumber *size=nil;NSError *readError=nil;
     if(!url.isFileURL || ![url getResourceValue:&size forKey:NSURLFileSizeKey error:&readError] ||
-        !size || size.unsignedLongLongValue==0 || size.unsignedLongLongValue>16u*1024*1024){
-        if(error)*error=readError?:metal_compile_error("A local AIR/MTLB library of at most16MiB is required");return nil;}
-    NSData *bytes=[NSData dataWithContentsOfURL:url options:0 error:&readError];
+        !size || size.unsignedLongLongValue==0 || size.unsignedLongLongValue>GPU::Compiler::LibraryArchive::MaxBytes){
+        if(error)*error=readError?:metal_compile_error("A local AIR/MTLB library of at most 64MiB is required");return nil;}
+    NSData *bytes=[NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:&readError];
     if(!bytes || bytes.length!=size.unsignedLongLongValue){if(error)*error=readError?:metal_compile_error("AIR file size changed while reading");return nil;}
     return [[SweetMTLLibrary alloc] initWithOwner:self bytes:bytes error:error];
+}
+- (id<MTLLibrary>)newLibraryWithFile:(NSString *)filepath error:(NSError **)error
+{
+    if(error)*error=nil;
+    if(!filepath || !filepath.length){if(error)*error=metal_compile_error("Metal library file path required");return nil;}
+    return [self newLibraryWithURL:[NSURL fileURLWithPath:filepath] error:error];
 }
 - (id<MTLLibrary>)newDefaultLibrary{return [self newDefaultLibraryWithBundle:[NSBundle mainBundle] error:nullptr];}
 - (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error
@@ -237,7 +243,10 @@ static bool native_base_available(void)
 {
     if(error)*error=nil;if(!data)return nil;const void *bytes=NULL;size_t length=0;
     dispatch_data_t mapped=dispatch_data_create_map(data,&bytes,&length);if(!mapped)return nil;
-    if(!length || length>16u*1024*1024){dispatch_release(mapped);return nil;}
+    if(!length || length>GPU::Compiler::LibraryArchive::MaxBytes){
+        if(error)*error=metal_compile_error("A local AIR/MTLB library of at most 64MiB is required");
+        dispatch_release(mapped);return nil;
+    }
     NSData *source=[NSData dataWithBytes:bytes length:length];auto library=[[SweetMTLLibrary alloc] initWithOwner:self bytes:source error:error];
     dispatch_release(mapped);return library;
 }
@@ -252,6 +261,10 @@ static bool native_base_available(void)
     if(reflection)*reflection=nil;
     return [self newComputePipelineStateWithFunction:function error:error];
 }
+- (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor error:(NSError **)error
+{
+    return [self newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil error:error];
+}
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor options:(MTLPipelineOption)options reflection:(MTLAutoreleasedComputePipelineReflection *)reflection error:(NSError **)error
 {
     (void)options;
@@ -261,7 +274,10 @@ static bool native_base_available(void)
         if(error)*error=metal_queue_error(@"Compute pipeline descriptor and function required");
         return nil;
     }
-    return [self newComputePipelineStateWithFunction:descriptor.computeFunction error:error];
+    if(descriptor.computeFunction.device!=self)return nil;
+    auto pipeline=[[SweetMTLComputePipeline alloc] initWithFunction:(SweetMTLFunction *)descriptor.computeFunction label:descriptor.label];
+    if(!pipeline && error)*error=metal_queue_error(@"Compute kernel required");
+    return pipeline;
 }
 @end
 #endif

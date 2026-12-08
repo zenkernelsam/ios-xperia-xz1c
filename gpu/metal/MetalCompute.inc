@@ -27,23 +27,26 @@ static void sweet_metal_sys_maybe_log(void)
 #include <mutex>
 #include "MetalFunctionConstants.inc"
 @class SweetMTLFunction,SweetMTLComputePipeline,SweetMTLComputeEncoder;
-@interface SweetMTLLibrary : NSObject <MTLLibrary> { @public SweetMTLDevice *_owner;NSData *_bytes;NSArray *_names;NSDictionary *_entries;NSString *_label; }
+@interface SweetMTLLibrary : NSObject <MTLLibrary> { @public SweetMTLDevice *_owner;NSData *_bytes;NSArray *_names;NSMutableDictionary *_entries;NSLock *_entriesLock;std::map<std::string,GPU::Compiler::LibraryArchive::Function> _records;NSString *_label; }
 - (instancetype)initWithOwner:(SweetMTLDevice *)owner bytes:(NSData *)bytes error:(NSError **)error;
+- (NSData *)verifiedAIRDataForName:(NSString *)name error:(NSError **)error;
 @end
 @interface SweetMTLFunction : NSObject <MTLFunction> {
-@public SweetMTLLibrary *_library;NSString *_name;NSUInteger _stage;NSDictionary *_constantInfo;
+@public SweetMTLLibrary *_library;NSString *_name;NSString *_specializedName;NSString *_label;NSData *_airData;NSUInteger _stage;NSDictionary *_constantInfo;
     std::vector<GPU::Compiler::FunctionConstantValue> _constants;
     std::mutex _graphicsMutex;
     std::unique_ptr<const GPU::Compiler::Entry> _graphicsEntry;
 }
 - (instancetype)initWithLibrary:(SweetMTLLibrary *)library name:(NSString *)name;
 - (instancetype)initWithLibrary:(SweetMTLLibrary *)library name:(NSString *)name constantValues:(MTLFunctionConstantValues *)values error:(NSError **)error;
+- (instancetype)initWithLibrary:(SweetMTLLibrary *)library name:(NSString *)name constantValues:(MTLFunctionConstantValues *)values specializedName:(NSString *)specializedName error:(NSError **)error;
 @end
 @interface SweetMTLComputePipeline : NSObject <MTLComputePipelineState> {
-@public SweetMTLFunction *_function;NSLock *_programLock;std::map<std::array<unsigned,3>,SweetMetalProgram *> _programs;
+@public SweetMTLFunction *_function;NSString *_label;NSLock *_programLock;std::map<std::array<unsigned,3>,SweetMetalProgram *> _programs;
     std::map<std::array<unsigned,3>,SweetMetalGalliumComputePipeline *> _galliumPrograms;
 }
 - (instancetype)initWithFunction:(SweetMTLFunction *)function;
+- (instancetype)initWithFunction:(SweetMTLFunction *)function label:(NSString *)label;
 - (SweetMetalProgram *)programForLocal:(MTLSize)local error:(NSError **)error;
 - (SweetMetalGalliumComputePipeline *)galliumProgramForLocal:(MTLSize)local fallback:(bool *)fallback;
 @end
@@ -63,23 +66,15 @@ static NSError *metal_compile_error(const std::string &error)
 - (instancetype)initWithOwner:(SweetMTLDevice *)owner bytes:(NSData *)bytes error:(NSError **)error
 {
     if(!(self=[super init]))return nil;
-    std::vector<std::string> names;std::string diagnostic;NSMutableDictionary *entries=[NSMutableDictionary new];bool valid=owner && bytes && bytes.length && bytes.length<=16u*1024*1024;
+    std::vector<std::string> names;std::string diagnostic;NSMutableDictionary *entries=[NSMutableDictionary new];
+    bool valid=owner && bytes && bytes.length && bytes.length<=GPU::Compiler::LibraryArchive::MaxBytes;
     if(valid){_bytes=[bytes copy];bytes=_bytes;} // Library inputs stay immutable even for raw NSMutableData AIR.
     if(valid && GPU::Compiler::LibraryArchive::container(bytes.bytes,bytes.length)){
         std::vector<GPU::Compiler::LibraryArchive::Function> records;
         valid=GPU::Compiler::LibraryArchive::parse(bytes.bytes,bytes.length,records,diagnostic);
         for(const auto &record:records){if(!valid)break;
-            if(record.type>2){valid=false;diagnostic="MTLB invalid function stage";break;}
-            const auto *source=(const unsigned char *)bytes.bytes+record.offset;unsigned char hash[32];
-            CC_SHA256(source,(CC_LONG)record.size,hash);
-            if(memcmp(hash,record.hash.data(),32)){valid=false;diagnostic="MTLB AIR slice SHA differs";break;}
-            std::vector<std::string> actual;valid=GPU::Compiler::inspectAIREntries(source,record.size,actual,diagnostic);
-            if(!valid || std::find(actual.begin(),actual.end(),record.name)==actual.end()){valid=false;diagnostic="MTLB named function is absent from its AIR slice";break;}
-            std::vector<GPU::Compiler::FunctionConstant> constants;unsigned stage=UINT32_MAX;
-            if(!GPU::Compiler::inspectAIRConstants(source,record.size,record.name,constants,stage,diagnostic) ||
-                stage!=(record.type==2?0:record.type==0?1:2)){valid=false;diagnostic="MTLB declared stage differs from actual AIR metadata";break;}
-            NSString *name=[NSString stringWithUTF8String:record.name.c_str()];if(!name){valid=false;break;}
-            entries[name]=[NSData dataWithBytes:source length:record.size];names.push_back(record.name);
+            _records[record.name]=record;
+            names.push_back(record.name);
         }
     }else if(valid){
         valid=GPU::Compiler::inspectAIREntries(bytes.bytes,bytes.length,names,diagnostic);
@@ -89,9 +84,47 @@ static NSError *metal_compile_error(const std::string &error)
         if(error)*error=metal_compile_error(diagnostic);[self release];return nil;}
     _owner=[owner retain];NSMutableArray *array=[NSMutableArray new];
     for(const auto &name:names){NSString *string=[NSString stringWithUTF8String:name.c_str()];if(!string){[entries release];[array release];[self release];return nil;}[array addObject:string];}
-    _names=[array copy];_entries=[entries copy];[entries release];[array release];return self;
+    _names=[array copy];_entries=entries;_entriesLock=[NSLock new];[array release];return self;
 }
-- (void)dealloc{[_owner release];[_bytes release];[_names release];[_entries release];[_label release];[super dealloc];}
+- (void)dealloc{[_owner release];[_bytes release];[_names release];[_entries release];[_entriesLock release];[_label release];[super dealloc];}
+- (NSData *)verifiedAIRDataForName:(NSString *)name error:(NSError **)error
+{
+    if(error)*error=nil;
+    if(!name || !name.UTF8String){if(error)*error=metal_compile_error("Named AIR function absent");return nil;}
+    [_entriesLock lock];
+    NSData *cached=[_entries[name] retain];
+    [_entriesLock unlock];
+    if(cached)return [cached autorelease];
+    auto it=_records.find(name.UTF8String);
+    if(it==_records.end()){if(error)*error=metal_compile_error("Named AIR function absent");return nil;}
+    const auto &record=it->second;
+    std::string diagnostic;
+    if(record.type>2){if(error)*error=metal_compile_error("MTLB invalid function stage");return nil;}
+    const auto *source=(const unsigned char *)_bytes.bytes+record.offset;
+    unsigned char hash[32];
+    CC_SHA256(source,(CC_LONG)record.size,hash);
+    if(memcmp(hash,record.hash.data(),32)){if(error)*error=metal_compile_error("MTLB AIR slice SHA differs");return nil;}
+    std::vector<std::string> actual;
+    if(!GPU::Compiler::inspectAIREntries(source,record.size,actual,diagnostic) ||
+        std::find(actual.begin(),actual.end(),record.name)==actual.end()){
+        if(error)*error=metal_compile_error(diagnostic.empty()?"MTLB named function is absent from its AIR slice":diagnostic);
+        return nil;
+    }
+    std::vector<GPU::Compiler::FunctionConstant> constants;unsigned stage=UINT32_MAX;
+    if(!GPU::Compiler::inspectAIRConstants(source,record.size,record.name,constants,stage,diagnostic) ||
+        stage!=(record.type==2?0:record.type==0?1:2)){
+        if(error)*error=metal_compile_error(diagnostic.empty()?"MTLB declared stage differs from actual AIR metadata":diagnostic);
+        return nil;
+    }
+    NSData *slice=[NSData dataWithBytes:source length:record.size];
+    if(!slice){if(error)*error=metal_compile_error("Out of memory copying MTLB AIR slice");return nil;}
+    [_entriesLock lock];
+    NSData *existing=_entries[name];
+    if(!existing){_entries[name]=slice;existing=slice;}
+    [existing retain];
+    [_entriesLock unlock];
+    return [existing autorelease];
+}
 - (id<MTLDevice>)device{return _owner;}
 - (NSArray *)functionNames{return _names;}
 - (NSString *)label{return _label;}
@@ -101,44 +134,88 @@ static NSError *metal_compile_error(const std::string &error)
 - (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values error:(NSError **)error
 {
     if(error)*error=nil;if(!name || ![_names containsObject:name]){if(error)*error=metal_compile_error("Named AIR function absent");return nil;}
-    return [[SweetMTLFunction alloc] initWithLibrary:self name:name constantValues:values error:error];
+    return [[SweetMTLFunction alloc] initWithLibrary:self name:name constantValues:values specializedName:nil error:error];
 }
+- (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values completionHandler:(void (^)(id<MTLFunction>, NSError *))completionHandler
+{
+    NSError *error=nil;
+    id<MTLFunction> fn=[self newFunctionWithName:name constantValues:values error:&error];
+    if(completionHandler)completionHandler(fn,error);
+    [fn release];
+}
+- (id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor error:(NSError **)error
+{
+    if(error)*error=nil;
+    NSString *name=descriptor?descriptor.name:nil;
+    if(!name || !name.length || ![_names containsObject:name]){
+        if(error)*error=metal_compile_error("Named AIR function absent");
+        return nil;
+    }
+    return [[SweetMTLFunction alloc] initWithLibrary:self name:name constantValues:descriptor.constantValues specializedName:descriptor.specializedName error:error];
+}
+- (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor completionHandler:(void (^)(id<MTLFunction>, NSError *))completionHandler
+{
+    NSError *error=nil;
+    id<MTLFunction> fn=[self newFunctionWithDescriptor:descriptor error:&error];
+    if(completionHandler)completionHandler(fn,error);
+    [fn release];
+}
+- (void)doesNotRecognizeSelector:(SEL)selector
+{fprintf(stderr,"SWEET METAL missing class=library selector=%s original_exception=1\n",sel_getName(selector));[super doesNotRecognizeSelector:selector];}
 @end
 @implementation SweetMTLFunction
 - (instancetype)initWithLibrary:(SweetMTLLibrary *)library name:(NSString *)name
-{return [self initWithLibrary:library name:name constantValues:nil error:nullptr];}
+{return [self initWithLibrary:library name:name constantValues:nil specializedName:nil error:nullptr];}
 - (instancetype)initWithLibrary:(SweetMTLLibrary *)library name:(NSString *)name constantValues:(MTLFunctionConstantValues *)values error:(NSError **)reported
+{return [self initWithLibrary:library name:name constantValues:values specializedName:nil error:reported];}
+- (instancetype)initWithLibrary:(SweetMTLLibrary *)library name:(NSString *)name constantValues:(MTLFunctionConstantValues *)values specializedName:(NSString *)specializedName error:(NSError **)reported
 {
     if(!(self=[super init]))return nil;
+    NSError *libError=nil;
+    NSData *source=[library verifiedAIRDataForName:name error:&libError];
+    if(!source){if(reported)*reported=libError?:metal_compile_error("Named AIR function absent");[self release];return nil;}
     std::vector<GPU::Compiler::FunctionConstant> constants;unsigned stage=UINT32_MAX;std::string error;
-    NSData *source=library->_entries[name];std::vector<GPU::Compiler::FunctionConstantValue> input;
-    bool valid=source && GPU::Compiler::inspectAIRConstants(source.bytes,source.length,name.UTF8String,constants,stage,error) &&
+    std::vector<GPU::Compiler::FunctionConstantValue> input;
+    bool valid=GPU::Compiler::inspectAIRConstants(source.bytes,source.length,name.UTF8String,constants,stage,error) &&
         snapshot_constants(values,input,error) && GPU::Compiler::resolveFunctionConstants(constants,input,_constants,error);
     NSDictionary *reflection=valid?constant_reflection(constants,error):nil;
     if(!valid || !reflection){if(reported)*reported=metal_compile_error(error);[self release];return nil;}
-    _library=[library retain];_name=[name copy];_stage=stage;_constantInfo=[reflection copy];return self;
+    _library=[library retain];_name=[name copy];_specializedName=(specializedName && specializedName.length)?[specializedName copy]:nil;
+    _airData=[source retain];_stage=stage;_constantInfo=[reflection copy];return self;
 }
-- (void)dealloc{[_library release];[_name release];[_constantInfo release];[super dealloc];}
+- (void)dealloc{[_library release];[_name release];[_specializedName release];[_label release];[_airData release];[_constantInfo release];[super dealloc];}
 - (id<MTLDevice>)device{return _library.device;}
-- (NSString *)name{return _name;}
+- (NSString *)name{return _specializedName?:_name;}
+- (NSString *)label{return _label;}
+- (void)setLabel:(NSString *)label{NSString *next=[label copy];[_label release];_label=next;}
+- (NSData *)bitcodeData{return _airData;}
 - (MTLFunctionType)functionType{return _stage==0?MTLFunctionTypeKernel:_stage==1?MTLFunctionTypeVertex:MTLFunctionTypeFragment;}
 - (NSDictionary *)functionConstantsDictionary{return _constantInfo;}
 - (NSArray *)vertexAttributes{return @[];}
 - (NSArray *)stageInputAttributes{return @[];}
 - (MTLPatchType)patchType{return MTLPatchTypeNone;}
 - (NSInteger)patchControlPointCount{return 0;}
+- (void)doesNotRecognizeSelector:(SEL)selector
+{fprintf(stderr,"SWEET METAL missing class=function selector=%s original_exception=1\n",sel_getName(selector));[super doesNotRecognizeSelector:selector];}
 @end
 @implementation SweetMTLComputePipeline
 - (instancetype)initWithFunction:(SweetMTLFunction *)function
+{return [self initWithFunction:function label:nil];}
+- (instancetype)initWithFunction:(SweetMTLFunction *)function label:(NSString *)label
 {if(!(self=[super init]))return nil;if(![function isKindOfClass:[SweetMTLFunction class]] || function.functionType!=MTLFunctionTypeKernel){[self release];return nil;}
-    _function=[function retain];_programLock=[NSLock new];return self;}
+    _function=[function retain];_label=[label copy];_programLock=[NSLock new];return self;}
 - (void)dealloc{for(auto &pair:_programs)sweetgl_metal_program_destroy(pair.second);
     for(auto &pair:_galliumPrograms)sweetgl_metal_air_compute_destroy(pair.second);
-    [_programLock release];[_function release];[super dealloc];}
+    [_programLock release];[_label release];[_function release];[super dealloc];}
 - (id<MTLDevice>)device{return _function.device;}
+- (NSString *)label{return _label;}
 - (NSUInteger)maxTotalThreadsPerThreadgroup{return SWEET_MTL_FD540_MAX_TOTAL_THREADS;}
 - (NSUInteger)threadExecutionWidth{return 64;}
 - (NSUInteger)staticThreadgroupMemoryLength{return 0;}
+- (BOOL)supportIndirectCommandBuffers{return NO;}
+- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)imageblockDimensions{(void)imageblockDimensions;return 0;}
+- (void)doesNotRecognizeSelector:(SEL)selector
+{fprintf(stderr,"SWEET METAL missing class=compute_pipeline selector=%s original_exception=1\n",sel_getName(selector));[super doesNotRecognizeSelector:selector];}
 - (SweetMetalProgram *)programForLocal:(MTLSize)local error:(NSError **)error
 {
     std::array<unsigned,3> key={(unsigned)local.width,(unsigned)local.height,(unsigned)local.depth};
@@ -146,7 +223,7 @@ static NSError *metal_compile_error(const std::string &error)
     [_programLock lock];auto found=_programs.find(key);if(found!=_programs.end()){auto result=found->second;[_programLock unlock];return result;}
     if(_programs.size()>=16){if(error)*error=metal_queue_error(@"Compute local-size variant limit reached");[_programLock unlock];return nullptr;}
     std::vector<GPU::Compiler::Entry> entries;std::string diagnostic,essl;
-    NSData *source=_function->_library->_entries[_function->_name];
+    NSData *source=_function->_airData;
     bool valid=source && GPU::Compiler::lowerAIR(source.bytes,source.length,entries,diagnostic,_function->_name.UTF8String,_function->_constants) && entries.size()==1;
     if(valid)valid=entries[0].reflection.stage==0 && SweetAIR::computeESSL(entries[0].glsl,key,essl,diagnostic);
     char message[2048]={0};SweetMetalProgram *program=valid?sweetgl_metal_compute_create(essl.c_str(),entries[0].reflection.bufferMask,entries[0].reflection.writeMask,message,sizeof(message)):nullptr;
@@ -162,7 +239,7 @@ static NSError *metal_compile_error(const std::string &error)
     [_programLock lock];auto found=_galliumPrograms.find(key);
     if(found!=_galliumPrograms.end()){auto res=found->second;[_programLock unlock];return res;}
     if(_galliumPrograms.size()>=16){if(fallback)*fallback=true;[_programLock unlock];return nullptr;}
-    NSData *source=_function->_library->_entries[_function->_name];
+    NSData *source=_function->_airData;
     std::vector<SweetMetalFuncConst> fcs;bool fc_ok=source!=nil;
     for(const auto &c:_function->_constants){if(!fc_ok)break;uint32_t nm_type=0,nbytes=0;
         if(!sweet_metal_mtl_datatype_to_nm_fc_type(c.type,&nm_type,&nbytes) || nbytes>sizeof(SweetMetalFuncConst::data)){fc_ok=false;break;}
