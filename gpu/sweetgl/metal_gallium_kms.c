@@ -21,6 +21,7 @@
 #include "../metal/MetalGalliumConfig.h"
 #include "MetalBackingAPI.h"
 #include "sweetgl.h"
+#include "compiler/glsl_types.h"
 #include "pipe/p_context.h"
 #include "pipe/p_defines.h"
 #include "pipe/p_screen.h"
@@ -39,6 +40,7 @@
 #include <unistd.h>
 
 static pthread_mutex_t g_kms_ready_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool g_kms_glsl_types_ready = false;
 
 static enum pipe_format kms_texture_format(uint32_t mtl_format, uint32_t *out_bpp)
 {
@@ -205,6 +207,16 @@ int sweetgl_metal_gallium_ensure_ready(void)
     if (!screen) {
         pthread_mutex_unlock(&g_kms_ready_lock);
         return SWEET_MG_ERR_NOT_INITIALIZED;
+    }
+    /* Pure-Metal processes (e.g. SpringBoard Stage 3) enter Gallium before any
+     * GLES context runs _mesa_initialize()->glsl_type_singleton_init_or_ref().
+     * Freedreno fd5_context_create()->fd_prog_init()->tgsi_to_nir()->
+     * nir_lower_uniforms_to_ubo()->glsl_array_type() requires glsl_type_cache
+     * to be initialized prior to screen->context_create(), otherwise
+     * linear_zalloc_child(NULL, 48) faults at far=0x4. */
+    if (!g_kms_glsl_types_ready) {
+        glsl_type_singleton_init_or_ref();
+        g_kms_glsl_types_ready = true;
     }
     int rc = sweetgl_metal_gallium_init_from_screen(screen);
     if (rc == SWEET_MG_OK) {
