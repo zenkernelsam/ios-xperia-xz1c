@@ -720,5 +720,164 @@ class TestV740PeriphVerifier(unittest.TestCase):
             self.assertEqual(parsed["summary"]["total"], 11)
 
 
+    # ---- 46..55: v742 F1 MSM8998 TSENS Read-Only Telemetry ----
+    def test_46_v742_tsens_nominal_20_zones_and_negative_boundary_passes(self) -> None:
+        lines = make_golden_v740_lines()[:-1] + [
+            "SWEET TSENS V742: ok=1 v=20/20 cpu=48.7 gpu=44.2 max=51.3 hw=2.3/2.3 poll=1 inv=0 oob=0",
+            "SWEET TSENS V742: ok=1 v=19/20 cpu=-5.5 gpu=12.0 max=15.3 hw=2.3/2.3 poll=2 inv=1 oob=0",
+            "SWEET TSENS V742: ok=1 v=20/20 cpu=-20.0 gpu=135.0 max=135.0 hw=2.3/2.3 poll=3 inv=1 oob=0",
+            make_golden_v740_lines()[-1],
+        ]
+        rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v742-tsens",))
+        self.assertEqual(rep["verdict"], "PASS", rep["regressions"])
+        self.assertEqual(rep["summary"]["total"], 2)
+        m = rep["checks"]["tsens_v742"]["metrics"]
+        self.assertEqual(m["sample_count"], 3)
+        self.assertEqual(m["fail_closed"], 0)
+        self.assertTrue(m["tsens0_ready"])
+        self.assertTrue(m["tsens1_ready"])
+        self.assertEqual(m["min_valid_zones_observed"], 19)
+        self.assertEqual(m["max_valid_zones_observed"], 20)
+        self.assertTrue(m["all_temps_in_window"])
+        self.assertEqual(m["min_temp_c_observed"], -20.0)
+        self.assertEqual(m["max_temp_c_observed"], 135.0)
+        self.assertEqual(m["over_limit_lines"], 0)
+
+    def test_47_v742_tsens_oob_high_and_low_temperature_fails(self) -> None:
+        for bad_line, desc in (
+            (
+                "SWEET TSENS V742: ok=1 v=20/20 cpu=45.0 gpu=135.1 max=135.1 hw=2.3/2.3 poll=1 inv=0 oob=0",
+                "high > +135.0C",
+            ),
+            (
+                "SWEET TSENS V742: ok=1 v=20/20 cpu=-20.1 gpu=35.0 max=35.0 hw=2.3/2.3 poll=1 inv=0 oob=0",
+                "low < -20.0C",
+            ),
+            (
+                "SWEET TSENS V742: ok=1 v=20/20 cpu=45.0 gpu=44.0 max=50.0 hw=2.3/2.3 poll=1 inv=0 oob=1",
+                "nonzero oob counter",
+            ),
+        ):
+            with self.subTest(desc=desc):
+                lines = make_golden_v740_lines()[:-1] + [bad_line, make_golden_v740_lines()[-1]]
+                rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v742-tsens",))
+                self.assertEqual(rep["verdict"], "FAIL")
+
+    def test_48_v742_tsens_fail_closed_stopped_and_err_fails(self) -> None:
+        for bad_line in (
+            "SWEET TSENS V742: stopped=1 streak=3 inv=5 oob=3 s0=00201ff9 s1=002007f9",
+            "SWEET TSENS V742: ok=0 err=null",
+        ):
+            with self.subTest(line=bad_line):
+                lines = make_golden_v740_lines()[:-1] + [bad_line, make_golden_v740_lines()[-1]]
+                rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v742-tsens",))
+                self.assertEqual(rep["verdict"], "FAIL")
+                self.assertEqual(rep["checks"]["tsens_v742"]["metrics"]["fail_closed"], 1)
+
+    def test_49_v742_tsens_sweettsens_zero_bypass_semantics(self) -> None:
+        # Clean bypass: fails by default, passes with allow_v742_tsens_bypass=True.
+        lines = make_golden_v740_lines()[:-1] + [
+            "boot-args: sweettsens=0",
+            "SWEET TSENS V742: bypassed=1 arg=sweettsens=0",
+            make_golden_v740_lines()[-1],
+        ]
+        rep_default = verifier.verify_log_bytes(to_bytes(lines), modes=("v742-tsens",))
+        self.assertEqual(rep_default["verdict"], "FAIL")
+        self.assertTrue(rep_default["checks"]["tsens_v742"]["metrics"]["tsens_bypassed"])
+
+        rep_allowed = verifier.verify_log_bytes(
+            to_bytes(lines),
+            modes=("v742-tsens",),
+            allow_v742_tsens_bypass=True,
+        )
+        self.assertEqual(rep_allowed["verdict"], "PASS", rep_allowed["regressions"])
+        self.assertEqual(rep_allowed["checks"]["tsens_v742"]["metrics"]["fail_closed"], 0)
+        self.assertEqual(rep_allowed["checks"]["tsens_v742"]["metrics"]["sample_count"], 0)
+
+        # Bypass violation: ok=1 emitted while sweettsens=0 active MUST fail even if allow_bypass=True.
+        bad_lines = lines[:-1] + [
+            "SWEET TSENS V742: ok=1 v=20/20 cpu=42.0 gpu=41.0 max=44.0 hw=2.3/2.3 poll=1 inv=0 oob=0",
+            lines[-1],
+        ]
+        rep_violated = verifier.verify_log_bytes(
+            to_bytes(bad_lines),
+            modes=("v742-tsens",),
+            allow_v742_tsens_bypass=True,
+        )
+        self.assertEqual(rep_violated["verdict"], "FAIL")
+        self.assertTrue(any("bypass violated" in r for r in rep_violated["regressions"]))
+
+    def test_50_v742_tsens_min_zones_and_hw_version_checks(self) -> None:
+        lines = make_golden_v740_lines()[:-1] + [
+            "SWEET TSENS V742: ok=1 v=8/20 cpu=41.0 gpu=40.0 max=42.0 hw=2.3/2.3 poll=1 inv=0 oob=0",
+            make_golden_v740_lines()[-1],
+        ]
+        rep_fail = verifier.verify_log_bytes(
+            to_bytes(lines), modes=("v742-tsens",), min_v742_tsens_zones=12
+        )
+        self.assertEqual(rep_fail["verdict"], "FAIL")
+        self.assertTrue(any("below min_valid_zones=12" in r for r in rep_fail["regressions"]))
+
+        bad_hw_lines = make_golden_v740_lines()[:-1] + [
+            "SWEET TSENS V742: ok=1 v=20/20 cpu=41.0 gpu=40.0 max=42.0 hw=1.0/15.0 poll=1 inv=0 oob=0",
+            make_golden_v740_lines()[-1],
+        ]
+        rep_hw = verifier.verify_log_bytes(to_bytes(bad_hw_lines), modes=("v742-tsens",))
+        self.assertEqual(rep_hw["verdict"], "FAIL")
+        self.assertTrue(any("invalid controller hw versions" in r for r in rep_hw["regressions"]))
+
+    def test_51_v742_tsens_line_length_180b_gate(self) -> None:
+        prefix = "SWEET TSENS V742: ok=1 v=20/20 cpu=42.0 gpu=41.0 max=44.0 hw=2.3/2.3 poll=1 inv=0 oob=0 "
+        long_line = prefix + ("x" * (181 - len(prefix)))
+        lines = make_golden_v740_lines()[:-1] + [long_line, make_golden_v740_lines()[-1]]
+        rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v742-tsens",))
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertEqual(rep["checks"]["tsens_v742"]["metrics"]["over_limit_lines"], 1)
+        self.assertEqual(rep["checks"]["serial_integrity"]["metrics"]["over_limit_count"], 1)
+
+    def test_52_v742_cli_modes_v742_tsens_and_v742_all(self) -> None:
+        base = [
+            (
+                "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1"
+                if l.startswith("SWEET PERIPH V740:")
+                else l
+            )
+            for l in make_golden_combined_lines()
+        ]
+        lines = base[:-1] + [
+            "SWEET FB: display off",
+            "SWEET FB BL SYNC: off=1 rc=0 duty=0 sleeps=1 wakes=0 faults=0",
+            "SWEET FB: display on",
+            "SWEET FB BL SYNC: off=0 rc=0 duty=1024 sleeps=1 wakes=1 faults=0",
+            "SWEET HALL V741: lid=1 trans=1 poll_ok=4 cfg=0x00000003 io=0x00000000",
+            "SWEET TSENS V742: ok=1 v=20/20 cpu=48.7 gpu=44.2 max=51.3 hw=2.3/2.3 poll=1 inv=0 oob=0",
+            base[-1],
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            log_p = Path(td) / "v742.raw.log"
+            log_p.write_bytes(to_bytes(lines))
+            buf1 = io.StringIO()
+            with redirect_stdout(buf1):
+                rc1 = verifier.main(["--log", str(log_p), "--mode", "v742-tsens", "--min-v742-tsens-zones", "20"])
+            self.assertEqual(rc1, 0)
+            p1 = json.loads(buf1.getvalue())
+            self.assertEqual(p1["verdict"], "PASS")
+            self.assertEqual(p1["summary"]["total"], 2)
+
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = verifier.main([
+                    "--log", str(log_p),
+                    "--mode", "v742-all",
+                    "--require-v741-sleep-wake",
+                    "--require-v741-hall-event",
+                    "--min-v742-tsens-zones", "20",
+                ])
+            self.assertEqual(rc2, 0)
+            p2 = json.loads(buf2.getvalue())
+            self.assertEqual(p2["verdict"], "PASS")
+            self.assertEqual(p2["summary"]["total"], 12)
+            self.assertTrue(p2["checks"]["tsens_v742"]["metrics"]["tsens_registered"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

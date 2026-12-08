@@ -17,6 +17,14 @@ v6 extends v5 (100% backward compatible) with Stage 4 multi-app Metal smoke:
   GLAYOUT rev=4 Page 2 R4C2) -> settings_opened (non-black & diff >= 5%) ->
   Home return -> home_after (similarity >= 85%) + optional M7 SYS telemetry
 
+v7 extends v6 (100% backward compatible) with two hardware acceptance scenarios:
+- display-sleep-wake: unlock -> home_before -> Power short press (<=500ms) ->
+  observe WLED off + 100ms idle VSync downclock logs -> Power short press wake ->
+  after_wake non-black & home_before vs after_wake similarity (>= 85%)
+- stage5-multi-app-smoke: unlock -> home_before -> open multiple Stage 5 built-in
+  apps (e.g. Calendar + Preferences) -> Home return -> home_after (4 frames <= 4),
+  verifying pixel changes, inter-app diff, Home similarity, and 0 crashes
+
 Aligns strictly with tools/device/serial_worker.py (v737) and tools/device/policy.py:
 - Never modifies or weakens existing run_trial.py / serial_worker.py gates.
 - Enforces hard safety guardrails:
@@ -45,7 +53,7 @@ from PIL import Image, ImageDraw
 from policy import PID, SERIAL, VID
 from serial_worker import is_allowed_command
 
-HARNESS_VERSION = 6
+HARNESS_VERSION = 7
 PANEL_W = 720
 PANEL_H = 1280
 POWER_KEY_MAX_MS = 500
@@ -85,6 +93,29 @@ _METAL_M7_SYS_RE = re.compile(
     r"\s+sr_g=(?P<sr_g>\d+)"
     r"\s+sr_fb=(?P<sr_fb>\d+)"
     r"\s+fb=(?P<fb>\S+)"
+)
+_FB_DISPLAY_POWER_RE = re.compile(r"SWEET FB: display (off|on)\b")
+_FB_BL_SYNC_RE = re.compile(
+    r"SWEET FB BL SYNC: off=(\d+) rc=(-?\d+) duty=(\d+) "
+    r"sleeps=(\d+) wakes=(\d+) faults=(\d+)\b"
+)
+_VSYNC_DOWNCLOCK_RE = re.compile(
+    r"SWEET FB:.*(?:100\s*ms|vsync.*(?:100|10\s*Hz|sleep|idle|slow)|sleep.*vsync|idle.*100\s*ms)",
+    re.IGNORECASE,
+)
+_PANIC_RE = re.compile(r"(?:panic\(cpu\s+\d+|Kernel Panic)", re.IGNORECASE)
+_FATAL_SIGNAL_RE = re.compile(
+    r"\b(?:SIGSEGV|SIGBUS|SIGABRT|SIGILL|EXC_BAD_ACCESS|EXC_CRASH)\b"
+)
+_REPORTCRASH_EXEC_RE = re.compile(r"\bexec ReportCrash\b")
+V741_BL_MIN_DUTY = 16
+V741_BL_MAX_CEILING = 2048
+STAGE5_GALLIUM_PROCS: Tuple[str, ...] = (
+    "AegirPoster", "PosterBoard", "CollectionsPoster", "PaperBoard",
+    "SpringBoard", "Preferences", "MobileSafari", "MobileSlideShow", "Camera",
+    "MobileSMS", "MobileMail", "MobileCal", "MobileNotes", "MobileTimer",
+    "Calculator", "Contacts", "Weather", "Maps", "Files", "Tips", "Reminders",
+    "Stocks", "Compass", "VoiceMemos", "Health", "Books", "Music", "AppStore",
 )
 
 
@@ -551,6 +582,198 @@ def playbook_stage4_app_smoke(
     }
 
 
+
+def playbook_display_sleep_wake(
+    power_key_ms: int = 80,
+    sleep_observe_s: float = 6.0,
+    wake_settle_s: float = 3.0,
+    unlock_after_wake: bool = True,
+    settle_s: float = 45.0,
+    min_wake_similarity_pct: float = 85.0,
+    min_nonblack_pct: float = 5.0,
+    require_display_off_on: bool = True,
+    require_wled_bl_sync: bool = True,
+    require_vsync_downclock: bool = False,
+    require_zero_crash: bool = True,
+) -> Dict[str, Any]:
+    """Scene E (display-sleep-wake): Verifies v741/v742 F1 Display Sleep/Wake WLED+FB
+    coordinated sync and 100ms idle VSync downclocking.
+
+    Flow: Unlock -> home_before -> short Power key (<=500ms) sleep -> wait to observe
+    WLED off & idle VSync downclock logs -> short Power key wake -> optional Home unlock ->
+    after_wake non-black check & home_before vs after_wake similarity (>= 85%).
+    Strictly 2 scanouts <= 4; compatible with --hold-for-selftest & selftest-done.json.
+    """
+    if not isinstance(power_key_ms, int) or isinstance(power_key_ms, bool) or not (20 <= power_key_ms <= POWER_KEY_MAX_MS):
+        raise GuardrailError(f"display-sleep-wake power_key_ms={power_key_ms!r} violates [20..{POWER_KEY_MAX_MS}]")
+    if not isinstance(sleep_observe_s, (int, float)) or isinstance(sleep_observe_s, bool) or not (1.0 <= sleep_observe_s <= 30.0):
+        raise GuardrailError(f"display-sleep-wake sleep_observe_s={sleep_observe_s!r} violates [1..30]")
+    if not isinstance(wake_settle_s, (int, float)) or isinstance(wake_settle_s, bool) or not (1.0 <= wake_settle_s <= 30.0):
+        raise GuardrailError(f"display-sleep-wake wake_settle_s={wake_settle_s!r} violates [1..30]")
+
+    steps = _unlock_prefix_steps(settle_s=settle_s)
+    steps.extend([
+        {"action": "scanout", "label": "home_before"},
+        {"action": "key", "key": 0, "ms": int(power_key_ms), "target": "PowerKeySleep"},
+        {"action": "sleep", "seconds": round(float(sleep_observe_s), 3)},
+        {"action": "key", "key": 0, "ms": int(power_key_ms), "target": "PowerKeyWake"},
+        {"action": "sleep", "seconds": round(float(wake_settle_s), 3)},
+    ])
+    if unlock_after_wake:
+        steps.extend([
+            {"action": "key", "key": 3, "ms": 80, "target": "UnlockAfterWake1"},
+            {"action": "sleep", "seconds": 2.0},
+            {"action": "key", "key": 3, "ms": 80, "target": "UnlockAfterWake2"},
+            {"action": "sleep", "seconds": 3.0},
+        ])
+    steps.append({"action": "scanout", "label": "after_wake"})
+
+    return {
+        "name": "v7_display_sleep_wake_wled_vsync",
+        "scenario": "display-sleep-wake",
+        "channel_threshold": 8,
+        "visual_comparisons": [
+            {
+                "name": "home_before_vs_after_wake",
+                "kind": "similarity",
+                "a": "home_before",
+                "b": "after_wake",
+                "min_pct": float(min_wake_similarity_pct),
+            },
+        ],
+        "nonblack_checks": [
+            {"label": "home_before", "min_pct": float(min_nonblack_pct)},
+            {"label": "after_wake", "min_pct": float(min_nonblack_pct)},
+        ],
+        "log_checks": {
+            "display_sleep_wake": True,
+            "require_display_off_on": bool(require_display_off_on),
+            "require_wled_bl_sync": bool(require_wled_bl_sync),
+            "require_vsync_downclock": bool(require_vsync_downclock),
+            "zero_crash": bool(require_zero_crash),
+            "max_reportcrash_exec": 0,
+        },
+        "steps": steps,
+    }
+
+
+def playbook_stage5_multi_app_smoke(
+    first_app: str = "Calendar",
+    second_app: str = "Settings",
+    settle_s: float = 45.0,
+    app_launch_wait_s: float = 5.0,
+    min_open_diff_pct: float = 5.0,
+    min_app_diff_pct: float = 5.0,
+    min_return_similarity_pct: float = 85.0,
+    min_nonblack_pct: float = 5.0,
+    require_zero_crash: bool = True,
+    max_reportcrash_exec: int = 0,
+    require_m7_sys_lines: bool = False,
+    require_gallium_activity: bool = False,
+    max_fallback_total: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Scene F (stage5-multi-app-smoke): Verifies Stage 5 (28-proc) multi-app switching.
+
+    Flow: Unlock -> home_before -> open first_app (default Calendar / MobileCal on Page 1)
+    -> app1_opened -> Home -> open second_app (default Settings / Preferences on Page 2)
+    -> app2_opened -> Home -> home_after.
+    Verifies non-black rendering, pixel changes vs Home, inter-app pixel diff, Home return
+    similarity (>= 85%), M7 SYS telemetry, and 0 crashes. Strictly 4 scanouts <= 4,
+    0 Power keys, compatible with --hold-for-selftest & selftest-done.json.
+    """
+    if first_app not in GLAYOUT_REV4_APPS:
+        raise GuardrailError(f"Unknown first_app {first_app!r}; valid: {sorted(GLAYOUT_REV4_APPS)}")
+    if second_app not in GLAYOUT_REV4_APPS:
+        raise GuardrailError(f"Unknown second_app {second_app!r}; valid: {sorted(GLAYOUT_REV4_APPS)}")
+    if first_app == second_app:
+        raise GuardrailError(f"stage5-multi-app-smoke requires two distinct apps, got {first_app!r}")
+    if not isinstance(app_launch_wait_s, (int, float)) or isinstance(app_launch_wait_s, bool) or not (1.0 <= app_launch_wait_s <= 30.0):
+        raise GuardrailError(f"app_launch_wait_s={app_launch_wait_s!r} violates [1..30]")
+
+    a1 = GLAYOUT_REV4_APPS[first_app]
+    a2 = GLAYOUT_REV4_APPS[second_app]
+    steps = _unlock_prefix_steps(settle_s=settle_s)
+    steps.append({"action": "scanout", "label": "home_before"})
+
+    for idx, (app_name, info, frame_label) in enumerate(
+        ((first_app, a1, "app1_opened"), (second_app, a2, "app2_opened")),
+        start=1,
+    ):
+        if info["page"] == 2:
+            steps.extend([
+                {"action": "swipe", "x1": 620, "y1": 640, "x2": 100, "y2": 640, "ms": 400, "target": f"SwipeToPage2For{app_name}"},
+                {"action": "sleep", "seconds": 2.5},
+            ])
+        steps.extend([
+            {"action": "tap", "x": info["x"], "y": info["y"], "ms": 80, "target": app_name},
+            {"action": "sleep", "seconds": round(float(app_launch_wait_s), 3)},
+            {"action": "scanout", "label": frame_label},
+            {"action": "key", "key": 3, "ms": 80, "target": f"HomeFrom{app_name}"},
+            {"action": "sleep", "seconds": 2.5},
+        ])
+        if info["page"] == 2:
+            steps.extend([
+                {"action": "key", "key": 3, "ms": 80, "target": f"HomeToPage1After{app_name}"},
+                {"action": "sleep", "seconds": 3.0},
+            ])
+        elif idx == 2:
+            steps.append({"action": "sleep", "seconds": 1.5})
+
+    steps.append({"action": "scanout", "label": "home_after"})
+
+    return {
+        "name": f"v7_stage5_multi_app_smoke_{first_app.lower()}_{second_app.lower()}",
+        "scenario": "stage5-multi-app-smoke",
+        "target_apps": [first_app, second_app],
+        "target_bundle_ids": [a1["bundle_id"], a2["bundle_id"]],
+        "channel_threshold": 8,
+        "visual_comparisons": [
+            {
+                "name": "home_before_vs_app1_opened",
+                "kind": "diff",
+                "a": "home_before",
+                "b": "app1_opened",
+                "min_pct": float(min_open_diff_pct),
+            },
+            {
+                "name": "home_before_vs_app2_opened",
+                "kind": "diff",
+                "a": "home_before",
+                "b": "app2_opened",
+                "min_pct": float(min_open_diff_pct),
+            },
+            {
+                "name": "app1_opened_vs_app2_opened",
+                "kind": "diff",
+                "a": "app1_opened",
+                "b": "app2_opened",
+                "min_pct": float(min_app_diff_pct),
+            },
+            {
+                "name": "home_before_vs_home_after",
+                "kind": "similarity",
+                "a": "home_before",
+                "b": "home_after",
+                "min_pct": float(min_return_similarity_pct),
+            },
+        ],
+        "nonblack_checks": [
+            {"label": "home_before", "min_pct": float(min_nonblack_pct)},
+            {"label": "app1_opened", "min_pct": float(min_nonblack_pct)},
+            {"label": "app2_opened", "min_pct": float(min_nonblack_pct)},
+            {"label": "home_after", "min_pct": float(min_nonblack_pct)},
+        ],
+        "log_checks": {
+            "metal_m7_sys": True,
+            "require_metal_m7_sys_lines": bool(require_m7_sys_lines),
+            "require_metal_gallium_activity": bool(require_gallium_activity),
+            "max_metal_fallback_total": max_fallback_total,
+            "zero_crash": bool(require_zero_crash),
+            "max_reportcrash_exec": int(max_reportcrash_exec),
+        },
+        "steps": steps,
+    }
+
 def get_scenario_playbook(scenario: str, **kwargs: Any) -> Dict[str, Any]:
     if scenario == "default":
         return default_selftest_playbook(**kwargs)
@@ -562,6 +785,10 @@ def get_scenario_playbook(scenario: str, **kwargs: Any) -> Dict[str, Any]:
         return playbook_metal_consumer_probe(**kwargs)
     if scenario == "stage4-app-smoke":
         return playbook_stage4_app_smoke(**kwargs)
+    if scenario == "display-sleep-wake":
+        return playbook_display_sleep_wake(**kwargs)
+    if scenario == "stage5-multi-app-smoke":
+        return playbook_stage5_multi_app_smoke(**kwargs)
     raise GuardrailError(f"Unknown built-in scenario: {scenario!r}")
 
 
@@ -708,6 +935,92 @@ def parse_metal_m7_sys(raw_log_text: str) -> Dict[str, Any]:
         "records": records,
     }
 
+
+
+def parse_display_sleep_wake_events(raw_log_text: str) -> Dict[str, Any]:
+    """Parse v741/v742 F1 display power, WLED BL SYNC, and 100ms idle VSync downclock logs."""
+    display_off_count = 0
+    display_on_count = 0
+    sync_events: List[Dict[str, Any]] = []
+    sleep_sync_ok = 0
+    wake_sync_ok = 0
+    sync_faults = 0
+    vsync_downclock_lines: List[str] = []
+
+    for line in (raw_log_text or "").splitlines():
+        m_dp = _FB_DISPLAY_POWER_RE.search(line)
+        if m_dp:
+            if m_dp.group(1) == "off":
+                display_off_count += 1
+            else:
+                display_on_count += 1
+
+        m_sync = _FB_BL_SYNC_RE.search(line)
+        if m_sync:
+            rec = {
+                "off": int(m_sync.group(1)),
+                "rc": int(m_sync.group(2)),
+                "duty": int(m_sync.group(3)),
+                "sleeps": int(m_sync.group(4)),
+                "wakes": int(m_sync.group(5)),
+                "faults": int(m_sync.group(6)),
+            }
+            sync_events.append(rec)
+            if rec["rc"] != 0 or rec["faults"] != 0:
+                sync_faults += 1
+            elif rec["off"] == 1:
+                if rec["duty"] == 0 and rec["sleeps"] >= 1:
+                    sleep_sync_ok += 1
+                else:
+                    sync_faults += 1
+            elif rec["off"] == 0:
+                if V741_BL_MIN_DUTY <= rec["duty"] <= V741_BL_MAX_CEILING and rec["wakes"] >= 1:
+                    wake_sync_ok += 1
+                else:
+                    sync_faults += 1
+            else:
+                sync_faults += 1
+
+        if _VSYNC_DOWNCLOCK_RE.search(line):
+            vsync_downclock_lines.append(line.strip())
+
+    return {
+        "display_off_count": display_off_count,
+        "display_on_count": display_on_count,
+        "sync_event_count": len(sync_events),
+        "sleep_sync_ok": sleep_sync_ok,
+        "wake_sync_ok": wake_sync_ok,
+        "sync_faults": sync_faults,
+        "wled_off_and_wake_verified": sleep_sync_ok >= 1 and wake_sync_ok >= 1 and sync_faults == 0,
+        "vsync_downclock_observed": len(vsync_downclock_lines) >= 1,
+        "vsync_downclock_lines": vsync_downclock_lines,
+        "sync_events": sync_events,
+    }
+
+
+def parse_crash_events(raw_log_text: str) -> Dict[str, Any]:
+    """Scan serial log for kernel panics, fatal user-space signals, and ReportCrash execs."""
+    panic_lines: List[str] = []
+    fatal_signal_lines: List[str] = []
+    reportcrash_exec_lines: List[str] = []
+
+    for line in (raw_log_text or "").splitlines():
+        if _PANIC_RE.search(line):
+            panic_lines.append(line.strip())
+        if _FATAL_SIGNAL_RE.search(line):
+            fatal_signal_lines.append(line.strip())
+        if _REPORTCRASH_EXEC_RE.search(line):
+            reportcrash_exec_lines.append(line.strip())
+
+    return {
+        "panic_count": len(panic_lines),
+        "fatal_signal_count": len(fatal_signal_lines),
+        "reportcrash_exec_count": len(reportcrash_exec_lines),
+        "total_crashes": len(panic_lines) + len(fatal_signal_lines) + len(reportcrash_exec_lines),
+        "panic_lines": panic_lines[:10],
+        "fatal_signal_lines": fatal_signal_lines[:10],
+        "reportcrash_exec_lines": reportcrash_exec_lines[:10],
+    }
 
 def verify_png_frame(png_path: Path) -> Dict[str, Any]:
     if not png_path.is_file():
@@ -1128,6 +1441,8 @@ def _run_selftest_body(
     serial_text = transport.read_serial_log() if hasattr(transport, "read_serial_log") else ""
     wled_summary: Optional[Dict[str, Any]] = None
     metal_m7_summary: Optional[Dict[str, Any]] = None
+    sleep_wake_summary: Optional[Dict[str, Any]] = None
+    crash_summary: Optional[Dict[str, Any]] = None
 
     if log_checks.get("wled_duty0_change") or log_checks.get("wled_zero_fault"):
         wled_summary = parse_wled_events(serial_text)
@@ -1157,6 +1472,40 @@ def _run_selftest_body(
         banner_parts.append(
             f"m7_sys=sc:{metal_m7_summary['total_sc_g']},sr:{metal_m7_summary['total_sr_g']},fb:{metal_m7_summary['total_fb_sum']}"
         )
+
+    if log_checks.get("display_sleep_wake"):
+        sleep_wake_summary = parse_display_sleep_wake_events(serial_text)
+        if log_checks.get("require_display_off_on") and (
+            sleep_wake_summary["display_off_count"] < 1 or sleep_wake_summary["display_on_count"] < 1
+        ):
+            failures.append(
+                f"display_sleep_wake_missing_power_cycle (off={sleep_wake_summary['display_off_count']}, "
+                f"on={sleep_wake_summary['display_on_count']})"
+            )
+        if log_checks.get("require_wled_bl_sync") and not sleep_wake_summary["wled_off_and_wake_verified"]:
+            failures.append(
+                f"display_sleep_wake_wled_sync_incomplete (sleep_ok={sleep_wake_summary['sleep_sync_ok']}, "
+                f"wake_ok={sleep_wake_summary['wake_sync_ok']}, faults={sleep_wake_summary['sync_faults']})"
+            )
+        if log_checks.get("require_vsync_downclock") and not sleep_wake_summary["vsync_downclock_observed"]:
+            failures.append("display_sleep_wake_vsync_downclock_missing")
+        banner_parts.append(
+            f"sw=off:{sleep_wake_summary['sleep_sync_ok']},on:{sleep_wake_summary['wake_sync_ok']},"
+            f"vsync:{int(sleep_wake_summary['vsync_downclock_observed'])}"
+        )
+
+    if log_checks.get("zero_crash"):
+        crash_summary = parse_crash_events(serial_text)
+        max_rc = int(log_checks.get("max_reportcrash_exec", 0))
+        if crash_summary["panic_count"] > 0:
+            failures.append(f"kernel_panic_detected (count={crash_summary['panic_count']})")
+        if crash_summary["fatal_signal_count"] > 0:
+            failures.append(f"fatal_signal_crash_detected (count={crash_summary['fatal_signal_count']})")
+        if crash_summary["reportcrash_exec_count"] > max_rc:
+            failures.append(
+                f"reportcrash_exec_exceeded ({crash_summary['reportcrash_exec_count']} > {max_rc})"
+            )
+        banner_parts.append(f"crash={crash_summary['total_crashes']}")
 
     verdict = "PASS" if not failures else "FAIL"
     if banner_parts:
@@ -1194,6 +1543,10 @@ def _run_selftest_body(
         report["wled_checks"] = wled_summary
     if metal_m7_summary is not None:
         report["metal_m7_sys"] = metal_m7_summary
+    if sleep_wake_summary is not None:
+        report["display_sleep_wake"] = sleep_wake_summary
+    if crash_summary is not None:
+        report["crash_checks"] = crash_summary
 
     report_path = out_dir / "selftest_report.json"
     report_path.write_text(
@@ -1218,16 +1571,24 @@ def _run_selftest_body(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="XZ1C scripted touch + multi-frame visual/telemetry self-test (v6)")
+    ap = argparse.ArgumentParser(description="XZ1C scripted touch + multi-frame visual/telemetry self-test (v7)")
     ap.add_argument("--run-dir", type=Path)
     ap.add_argument("--out-dir", type=Path)
     ap.add_argument("--token")
     ap.add_argument("--playbook", type=Path)
     ap.add_argument(
         "--scenario",
-        choices=("default", "settings-brightness", "springboard-swipe", "metal-consumer-probe", "stage4-app-smoke"),
+        choices=(
+            "default",
+            "settings-brightness",
+            "springboard-swipe",
+            "metal-consumer-probe",
+            "stage4-app-smoke",
+            "display-sleep-wake",
+            "stage5-multi-app-smoke",
+        ),
         default="default",
-        help="Built-in v5/v6 scenario playbook (ignored if --playbook is provided)",
+        help="Built-in v5/v6/v7 scenario playbook (ignored if --playbook is provided)",
     )
     ap.add_argument(
         "--probe-mode",

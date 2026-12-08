@@ -615,5 +615,86 @@ class TestVerifyV740LiveSuite(unittest.TestCase):
         self.assertEqual(parsed["summary"]["rounds_total"], 1)
 
 
+    def _make_good_r5_v742(self, extra_v742: list[str] | None = None) -> Path:
+        tok_r5 = "b4b250379a0c388f"
+        v742_lines = extra_v742 if extra_v742 is not None else [
+            "SWEET FB: display off",
+            "SWEET FB BL SYNC: off=1 rc=0 duty=0 sleeps=1 wakes=0 faults=0",
+            "SWEET FB: display on",
+            "SWEET FB BL SYNC: off=0 rc=0 duty=1024 sleeps=1 wakes=1 faults=0",
+            "SWEET HALL V741: lid=1 trans=1 poll_ok=4 cfg=0x00000003 io=0x00000000",
+            "SWEET TSENS V742: ok=1 v=20/20 cpu=48.7 gpu=44.2 max=51.3 hw=2.3/2.3 poll=1 inv=0 oob=0",
+        ]
+        base = [
+            (
+                "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1"
+                if l.startswith("SWEET PERIPH V740:")
+                else l
+            )
+            for l in _base_v740_periph_lines(tok_r5)
+        ]
+        lines = base + _ux_turbo_lines() + v742_lines + _four_phase_return_lines(tok_r5)
+        return _write_trial_dir(self.tmp / "gpu-v742-turbo-r1", tok_r5, lines)
+
+    def test_27_v742_fifth_round_pass_and_repro_draft(self) -> None:
+        r5 = self._make_good_r5_v742()
+        rep = suite.verify_v740_live_suite(
+            v742_gpu_dir=r5,
+            require_v742_gpu=True,
+            require_v741_sleep_wake=True,
+            require_v741_hall_event=True,
+            min_v742_tsens_zones=20,
+        )
+        self.assertEqual(rep["verdict"], "PASS", rep["regressions"])
+        self.assertEqual(rep["summary"]["rounds_passed"], 1)
+        draft = suite.build_reproducibility_draft(rep, date_str="2026-12-09")
+        self.assertIn("round_5_gpu_v742_turbo", draft["rounds"])
+        m = draft["rounds"]["round_5_gpu_v742_turbo"]["v742_metrics"]["tsens_v742"]
+        self.assertEqual(m["fail_closed"], 0)
+        self.assertEqual(m["max_valid_zones_observed"], 20)
+        self.assertTrue(m["all_temps_in_window"])
+
+    def test_28_v742_flag_enables_tsens_on_ramcpu_and_gpu_and_intercepts_faults(self) -> None:
+        # --v742 on a log without SWEET TSENS V742 must fail cleanly.
+        r2_no_tsens = self._make_good_r2()
+        rep_miss = suite.verify_v740_live_suite(gpu_dir=r2_no_tsens, enable_v742=True)
+        self.assertEqual(rep_miss["verdict"], "FAIL")
+        self.assertTrue(any("SWEET TSENS V742" in msg for msg in rep_miss["regressions"]))
+
+        # TSENS fail-closed stopped=1 intercepted.
+        r5_stop = self._make_good_r5_v742([
+            "SWEET TSENS V742: stopped=1 streak=3 inv=0 oob=3 s0=00201ff9 s1=002007f9",
+        ])
+        rep_stop = suite.verify_v740_live_suite(v742_gpu_dir=r5_stop)
+        self.assertEqual(rep_stop["verdict"], "FAIL")
+        self.assertTrue(any("fail-closed stopped" in msg for msg in rep_stop["regressions"]))
+
+        # Bypass with allow_v742_tsens_bypass=True passes cleanly.
+        r5_byp = self._make_good_r5_v742([
+            "boot-args: sweettsens=0",
+            "SWEET TSENS V742: bypassed=1 arg=sweettsens=0",
+        ])
+        rep_byp_ok = suite.verify_v740_live_suite(
+            v742_gpu_dir=r5_byp,
+            allow_v742_tsens_bypass=True,
+        )
+        self.assertEqual(rep_byp_ok["verdict"], "PASS", rep_byp_ok["regressions"])
+
+    def test_29_v742_cli_flag_entrypoint(self) -> None:
+        r5 = self._make_good_r5_v742()
+        out_buf = io.StringIO()
+        with redirect_stdout(out_buf):
+            rc = suite.main([
+                "--gpu-dir", str(r5),
+                "--v742",
+                "--require-v741-sleep-wake",
+                "--require-v741-hall-event",
+                "--min-v742-tsens-zones", "20",
+            ])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out_buf.getvalue())
+        self.assertEqual(parsed["verdict"], "PASS")
+        self.assertEqual(parsed["summary"]["rounds_passed"], 1)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

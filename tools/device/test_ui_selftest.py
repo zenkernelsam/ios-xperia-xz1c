@@ -36,6 +36,10 @@ from ui_selftest import (
     playbook_settings_brightness,
     playbook_springboard_swipe,
     playbook_stage4_app_smoke,
+    playbook_display_sleep_wake,
+    playbook_stage5_multi_app_smoke,
+    parse_display_sleep_wake_events,
+    parse_crash_events,
     resolve_cycle_run_dir,
     run_selftest,
     validate_no_screen_collision,
@@ -427,7 +431,7 @@ class UiSelftestV6Tests(unittest.TestCase):
     ])
 
     def test_v6_version_and_stage4_app_smoke_pass(self):
-        self.assertEqual(HARNESS_VERSION, 6)
+        self.assertGreaterEqual(HARNESS_VERSION, 6)
         pb = playbook_stage4_app_smoke(require_m7_sys_lines=True, require_gallium_activity=True, max_fallback_total=0)
         scanout_labels = [s["label"] for s in pb["steps"] if s["action"] == "scanout"]
         self.assertEqual(scanout_labels, ["home_before", "settings_opened", "home_after"])
@@ -445,7 +449,7 @@ class UiSelftestV6Tests(unittest.TestCase):
             )
             rep = run_selftest(pb, TOKEN, DeviceSafetyBinding(com_port="COM17"), tr, Path(td), sleep_fn=lambda _: None)
             self.assertEqual(rep["verdict"], "PASS")
-            self.assertEqual(rep["harness_version"], 6)
+            self.assertEqual(rep["harness_version"], HARNESS_VERSION)
             self.assertGreaterEqual(rep["visual_checks"]["home_before_vs_settings_opened_diff_pct"], 5.0)
             self.assertGreaterEqual(rep["visual_checks"]["settings_opened_nonblack_pct"], 5.0)
             self.assertGreaterEqual(rep["visual_checks"]["home_before_vs_home_after_similarity_pct"], 85.0)
@@ -857,6 +861,213 @@ class Stage4SelftestRaceAndEvidenceFixTests(unittest.TestCase):
             with mock.patch.object(trial_evidence, "verify_record", return_value={}),                  mock.patch.object(trial_evidence, "prove_payload", return_value={"ok": True}),                  mock.patch.object(trial_evidence, "inspect_return", return_value={"complete": True}),                  mock.patch.object(trial_evidence.Artifact, "validate", return_value=None):
                 with self.assertRaises(AssertionError):
                     trial_evidence.verify(root, "private")
+
+def _make_calendar_app_png(path: Path) -> None:
+    im = Image.new("RGB", (PANEL_W, PANEL_H), (250, 245, 240))
+    d = ImageDraw.Draw(im)
+    d.rectangle([0, 0, PANEL_W, 130], fill=(220, 48, 48))
+    for row in range(6):
+        y = 180 + row * 170
+        d.rectangle([32, y, PANEL_W - 32, y + 120], fill=(230, 232, 238))
+    im.save(path, format="PNG")
+
+
+class UiSelftestV7Tests(unittest.TestCase):
+    MOCK_SLEEP_WAKE_LOG = "\n".join([
+        "SWEET FB: display off",
+        "SWEET FB BL SYNC: off=1 rc=0 duty=0 sleeps=1 wakes=0 faults=0",
+        "SWEET FB: sleep idle VSync 100ms (10 Hz)",
+        "SWEET FB: display on",
+        "SWEET FB BL SYNC: off=0 rc=0 duty=1024 sleeps=1 wakes=1 faults=0",
+    ])
+
+    MOCK_STAGE5_CLEAN_LOG = "\n".join([
+        "SWEET METAL M7 SYS mode=gallium p=SpringBoard sc_g=2 sc_fb=0 sr_g=16 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
+        "SWEET METAL M7 SYS mode=gallium p=MobileCal sc_g=1 sc_fb=0 sr_g=11 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
+        "SWEET METAL M7 SYS mode=gallium p=Preferences sc_g=1 sc_fb=0 sr_g=22 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
+    ])
+
+    def test_v7_display_sleep_wake_pass_and_done_marker(self):
+        self.assertEqual(HARNESS_VERSION, 7)
+        pb = playbook_display_sleep_wake(require_vsync_downclock=True)
+        scanout_labels = [s["label"] for s in pb["steps"] if s["action"] == "scanout"]
+        self.assertEqual(scanout_labels, ["home_before", "after_wake"])
+        self.assertLessEqual(len(scanout_labels), MAX_SCANOUT_FRAMES)
+        power_keys = [s for s in pb["steps"] if s["action"] == "key" and s.get("key") == 0]
+        self.assertEqual(len(power_keys), 2)
+        self.assertTrue(all(20 <= s["ms"] <= 500 for s in power_keys))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "stage-inputs.json").write_text(json.dumps({"disable_auto_screen": True}), encoding="utf-8")
+            cycle = root / "cycle-01"
+            cycle.mkdir()
+            tr = TelemetryMockTransport(
+                {
+                    "home_before": lambda p: _make_home_png(p, 0),
+                    "after_wake": lambda p: _make_home_png(p, 175),
+                },
+                serial_log_text=self.MOCK_SLEEP_WAKE_LOG,
+            )
+            rep = run_selftest(
+                pb,
+                TOKEN,
+                DeviceSafetyBinding(com_port="COM17"),
+                tr,
+                root / "out",
+                sleep_fn=lambda _: None,
+                done_marker_dir=cycle,
+            )
+            self.assertEqual(rep["verdict"], "PASS", rep["failures"])
+            self.assertEqual(rep["harness_version"], 7)
+            self.assertGreaterEqual(rep["visual_checks"]["home_before_vs_after_wake_similarity_pct"], 85.0)
+            self.assertGreaterEqual(rep["visual_checks"]["after_wake_nonblack_pct"], 5.0)
+            self.assertTrue(rep["display_sleep_wake"]["wled_off_and_wake_verified"])
+            self.assertTrue(rep["display_sleep_wake"]["vsync_downclock_observed"])
+            self.assertEqual(rep["crash_checks"]["total_crashes"], 0)
+            self.assertEqual(tr.commands.count("key 0 80"), 2)
+            marker = json.loads((root / SELFTEST_DONE_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(marker["token"], TOKEN)
+            self.assertEqual(marker["scenario"], "display-sleep-wake")
+            self.assertEqual(marker["verdict"], "PASS")
+
+    def test_v7_display_sleep_wake_rejects_black_wake_missing_sync_and_bad_power_ms(self):
+        with self.assertRaises(GuardrailError):
+            playbook_display_sleep_wake(power_key_ms=600)
+
+        # 1) Black post-wake frame fails nonblack & similarity checks.
+        with tempfile.TemporaryDirectory() as td:
+            tr = TelemetryMockTransport(
+                {
+                    "home_before": lambda p: _make_home_png(p, 0),
+                    "after_wake": _make_black_png,
+                },
+                serial_log_text=self.MOCK_SLEEP_WAKE_LOG,
+            )
+            rep = run_selftest(
+                playbook_display_sleep_wake(),
+                TOKEN,
+                DeviceSafetyBinding(),
+                tr,
+                Path(td),
+                sleep_fn=lambda _: None,
+            )
+            self.assertEqual(rep["verdict"], "FAIL")
+            self.assertTrue(any("after_wake_nonblack_below_threshold" in f for f in rep["failures"]))
+
+        # 2) Missing WLED BL SYNC or VSync downclock fails when required.
+        with tempfile.TemporaryDirectory() as td:
+            tr = TelemetryMockTransport(
+                {
+                    "home_before": lambda p: _make_home_png(p, 0),
+                    "after_wake": lambda p: _make_home_png(p, 0),
+                },
+                serial_log_text="SWEET FB: display off\nSWEET FB: display on\n",
+            )
+            rep = run_selftest(
+                playbook_display_sleep_wake(require_vsync_downclock=True),
+                TOKEN,
+                DeviceSafetyBinding(),
+                tr,
+                Path(td),
+                sleep_fn=lambda _: None,
+            )
+            self.assertEqual(rep["verdict"], "FAIL")
+            self.assertTrue(any("wled_sync_incomplete" in f for f in rep["failures"]))
+            self.assertTrue(any("vsync_downclock_missing" in f for f in rep["failures"]))
+
+    def test_v7_stage5_multi_app_smoke_pass_and_done_marker(self):
+        pb = playbook_stage5_multi_app_smoke(
+            require_m7_sys_lines=True,
+            require_gallium_activity=True,
+            max_fallback_total=0,
+        )
+        scanout_labels = [s["label"] for s in pb["steps"] if s["action"] == "scanout"]
+        self.assertEqual(scanout_labels, ["home_before", "app1_opened", "app2_opened", "home_after"])
+        self.assertEqual(len(scanout_labels), MAX_SCANOUT_FRAMES)
+        self.assertEqual(sum(1 for s in pb["steps"] if s["action"] == "key" and s.get("key") == 0), 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "stage-inputs.json").write_text(json.dumps({"disable_auto_screen": True}), encoding="utf-8")
+            cycle = root / "cycle-01"
+            cycle.mkdir()
+            tr = TelemetryMockTransport(
+                {
+                    "home_before": lambda p: _make_home_png(p, 0),
+                    "app1_opened": _make_calendar_app_png,
+                    "app2_opened": _make_settings_brightness_png,
+                    "home_after": lambda p: _make_home_png(p, 175),
+                },
+                serial_log_text=self.MOCK_STAGE5_CLEAN_LOG,
+            )
+            rep = run_selftest(
+                pb,
+                TOKEN,
+                DeviceSafetyBinding(com_port="COM17"),
+                tr,
+                root / "out",
+                sleep_fn=lambda _: None,
+                done_marker_dir=cycle,
+            )
+            self.assertEqual(rep["verdict"], "PASS", rep["failures"])
+            self.assertGreaterEqual(rep["visual_checks"]["home_before_vs_app1_opened_diff_pct"], 5.0)
+            self.assertGreaterEqual(rep["visual_checks"]["home_before_vs_app2_opened_diff_pct"], 5.0)
+            self.assertGreaterEqual(rep["visual_checks"]["app1_opened_vs_app2_opened_diff_pct"], 5.0)
+            self.assertGreaterEqual(rep["visual_checks"]["home_before_vs_home_after_similarity_pct"], 85.0)
+            self.assertEqual(rep["crash_checks"]["total_crashes"], 0)
+            self.assertEqual(
+                rep["metal_m7_sys"]["active_gallium_processes"],
+                ["MobileCal", "Preferences", "SpringBoard"],
+            )
+            self.assertIn("tap 271 542 80", tr.commands)
+            self.assertIn("tap 271 727 80", tr.commands)
+            marker = json.loads((root / SELFTEST_DONE_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(marker["token"], TOKEN)
+            self.assertEqual(marker["scenario"], "stage5-multi-app-smoke")
+            self.assertEqual(marker["verdict"], "PASS")
+
+    def test_v7_stage5_multi_app_smoke_fails_on_crash_or_identical_apps(self):
+        with self.assertRaises(GuardrailError):
+            playbook_stage5_multi_app_smoke(first_app="Settings", second_app="Settings")
+
+        # Crash injection: SIGSEGV + exec ReportCrash must fail 0-crash gate.
+        crash_log = self.MOCK_STAGE5_CLEAN_LOG + "\nMobileCal[412]: SIGSEGV far=0x0\nexec ReportCrash\n"
+        with tempfile.TemporaryDirectory() as td:
+            tr = TelemetryMockTransport(
+                {
+                    "home_before": lambda p: _make_home_png(p, 0),
+                    "app1_opened": _make_calendar_app_png,
+                    "app2_opened": _make_settings_brightness_png,
+                    "home_after": lambda p: _make_home_png(p, 175),
+                },
+                serial_log_text=crash_log,
+            )
+            rep = run_selftest(
+                playbook_stage5_multi_app_smoke(),
+                TOKEN,
+                DeviceSafetyBinding(),
+                tr,
+                Path(td),
+                sleep_fn=lambda _: None,
+            )
+            self.assertEqual(rep["verdict"], "FAIL")
+            self.assertEqual(rep["crash_checks"]["fatal_signal_count"], 1)
+            self.assertEqual(rep["crash_checks"]["reportcrash_exec_count"], 1)
+            self.assertTrue(any("fatal_signal_crash_detected" in f for f in rep["failures"]))
+            self.assertTrue(any("reportcrash_exec_exceeded" in f for f in rep["failures"]))
+
+    def test_v7_cli_dump_playbook_for_new_scenarios(self):
+        for sc, expected_frames in (("display-sleep-wake", 2), ("stage5-multi-app-smoke", 4)):
+            with self.subTest(scenario=sc):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli_main(["--scenario", sc, "--dump-playbook"])
+                self.assertEqual(rc, 0)
+                pb = json.loads(buf.getvalue())
+                self.assertEqual(pb["scenario"], sc)
+                self.assertEqual(sum(1 for s in pb["steps"] if s["action"] == "scanout"), expected_frames)
+                validate_playbook(pb, TOKEN, DeviceSafetyBinding(com_port="COM17"))
 
 if __name__ == "__main__":
     unittest.main()

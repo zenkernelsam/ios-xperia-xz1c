@@ -2,7 +2,8 @@
 """Offline serial log verifier for v740 peripheral kernel & UX Turbo Pack.
 
 Zero external dependencies (Python 3.12 stdlib only).
-Supports --mode v740-periph, --mode ux-turbo, --mode both, --mode v741, or --mode v741-both.
+Supports --mode v740-periph, --mode ux-turbo, --mode both, --mode v741, --mode v741-both,
+--mode v742-tsens, or --mode v742-all.
 Outputs a machine-readable JSON report with PASS/FAIL verdict, measured
 sub-metrics, 1-based verbatim evidence line numbers, and regression alerts.
 """
@@ -23,6 +24,11 @@ DEFAULT_MAX_LINE_BYTES = 180
 QUIET_STUB_MAX_LINE_BYTES = 120
 V741_BL_MIN_DUTY = 16
 V741_BL_MAX_CEILING = 2048
+V742_TSENS_MIN_TEMP_C = -20.0
+V742_TSENS_MAX_TEMP_C = 135.0
+V742_TSENS0_ZONES = 12
+V742_TSENS1_ZONES = 8
+V742_TSENS_TOTAL_ZONES = 20
 DEFAULT_QUIET_TARGETS = (
     "fairplayd.H2",
     "bluetoothd",
@@ -41,7 +47,7 @@ RE_LOOP_ACK = re.compile(r"^SWEET LOOP ACK FASTBOOT token=([0-9a-f]{16})\b")
 
 # 0001: Peripheral IOKit services
 RE_PERIPH_V740 = re.compile(
-    r"SWEET PERIPH V740: dt_hap=(\d+) hap=(\d+) rgb=(\d+) hall=(\d+)\b"
+    r"SWEET PERIPH V740: dt_hap=(\d+) hap=(\d+) rgb=(\d+) hall=(\d+)(?:\s+tsens=(\d+))?\b"
 )
 RE_HAP_SVC = re.compile(
     r"SWEET HAP SVC: ms=(\d+) vm=0x([0-9a-fA-F]+) rc=(-?\d+) total=(\d+) rl=(\d+)\b"
@@ -130,6 +136,25 @@ RE_HALL_V741_STOPPED = re.compile(
     r"SWEET HALL V741: stopped bad_cfg=0x([0-9a-fA-F]{8})\b"
 )
 
+# v742 F1: LilacThermalService MSM8998 TSENS v2.3.x strictly read-only telemetry
+RE_TSENS_V742_OK = re.compile(
+    r"SWEET TSENS V742: ok=1 v=(\d+)/(\d+) "
+    r"cpu=(-?\d+\.\d+) gpu=(-?\d+\.\d+) max=(-?\d+\.\d+) "
+    r"hw=(\d+)\.(\d+)/(\d+)\.(\d+) "
+    r"poll=(\d+) inv=(\d+) oob=(\d+)\b"
+)
+RE_TSENS_V742_BYPASSED = re.compile(
+    r"SWEET TSENS V742: bypassed=1 arg=sweettsens=0\b"
+)
+RE_TSENS_V742_STOPPED = re.compile(
+    r"SWEET TSENS V742: stopped=1 streak=(\d+) inv=(\d+) oob=(\d+) "
+    r"s0=([0-9a-fA-F]{8}) s1=([0-9a-fA-F]{8})\b"
+)
+RE_TSENS_V742_ERR = re.compile(
+    r"SWEET TSENS V742: ok=0 err=([^\s]+)\b"
+)
+RE_CMDLINE_TSENS_OFF = re.compile(r"(?:^|\s)sweettsens=0(?:\s|$)")
+
 # Serial completeness & line-length gate
 RE_VERMEER_STATUS = re.compile(
     r"VERMEER DEBUG: K70DBG004 events=(\d+) tx=(\d+) rx=(\d+) log=(\d+) dropped=(\d+)"
@@ -145,6 +170,7 @@ SCOPED_LINE_PREFIXES = (
     "SWEET FB:",
     "SWEET FB BL SYNC:",
     "SWEET HALL V741:",
+    "SWEET TSENS V742:",
     "SWEET QUIET STUB ",
     "SWEET GEOSAFEAREA ",
     "SWEET GEO:",
@@ -297,6 +323,8 @@ def check_periph_iokit_services(
                 "rgb": int(m.group(3)),
                 "hall": int(m.group(4)),
             }
+            if m.group(5) is not None:
+                v740_reg["tsens"] = int(m.group(5))
             evidence.append(_ev(line_no, text))
             continue
         m_hap = RE_HAP_SVC.search(text)
@@ -986,6 +1014,234 @@ def check_hall_live_poll_v741(
         "regressions": regressions,
     }
 
+
+# ---------------------------------------------------------------------------
+# Mode 4: v742 F1 TSENS read-only on-chip thermal telemetry checks
+# ---------------------------------------------------------------------------
+
+def check_tsens_v742(
+    boot_lines: list[tuple[int, str, bytes]],
+    *,
+    allow_bypass: bool = False,
+    min_valid_zones: int = 1,
+    max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
+) -> dict[str, Any]:
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+
+    tsens_registered: bool | None = None
+    cmdline_bypass = False
+    log_bypass = False
+    ok_samples: list[dict[str, Any]] = []
+    stopped_events: list[dict[str, Any]] = []
+    err_events: list[dict[str, Any]] = []
+    tsens0_ready = False
+    tsens1_ready = False
+    all_temps_in_window = True
+    observed_temps: list[float] = []
+    max_line_seen = 0
+    over_limit_lines = 0
+    prev_poll = 0
+
+    for line_no, text, raw_line in boot_lines:
+        m_reg = RE_PERIPH_V740.search(text)
+        if m_reg and m_reg.group(5) is not None:
+            tsens_val = int(m_reg.group(5))
+            tsens_registered = tsens_val == 1
+            evidence.append(_ev(line_no, text))
+            if tsens_val != 1:
+                regressions.append(
+                    f"v742 F1 TSENS registration failed: tsens={tsens_val} at line {line_no}"
+                )
+            continue
+
+        if RE_CMDLINE_TSENS_OFF.search(text) and "SWEET TSENS V742:" not in text:
+            cmdline_bypass = True
+            evidence.append(_ev(line_no, text))
+
+        if "SWEET TSENS V742:" not in text:
+            continue
+
+        nbytes = len(raw_line)
+        if nbytes > max_line_seen:
+            max_line_seen = nbytes
+        if nbytes > max_line_bytes:
+            over_limit_lines += 1
+            regressions.append(
+                f"SWEET TSENS V742 line exceeds {max_line_bytes} B ({nbytes} B) at line {line_no}"
+            )
+
+        if RE_TSENS_V742_BYPASSED.search(text):
+            log_bypass = True
+            evidence.append(_ev(line_no, text))
+            continue
+
+        m_stop = RE_TSENS_V742_STOPPED.search(text)
+        if m_stop:
+            rec = {
+                "line": line_no,
+                "streak": int(m_stop.group(1)),
+                "inv": int(m_stop.group(2)),
+                "oob": int(m_stop.group(3)),
+                "s0": f"0x{m_stop.group(4).lower()}",
+                "s1": f"0x{m_stop.group(5).lower()}",
+            }
+            stopped_events.append(rec)
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v742 F1 TSENS fail-closed stopped streak={rec['streak']} "
+                f"inv={rec['inv']} oob={rec['oob']} s0={rec['s0']} s1={rec['s1']} at line {line_no}"
+            )
+            continue
+
+        m_err = RE_TSENS_V742_ERR.search(text)
+        if m_err:
+            err_events.append({"line": line_no, "err": m_err.group(1)})
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v742 F1 TSENS error ok=0 err={m_err.group(1)} at line {line_no}"
+            )
+            continue
+
+        m_ok = RE_TSENS_V742_OK.search(text)
+        if not m_ok:
+            evidence.append(_ev(line_no, text))
+            regressions.append(f"malformed SWEET TSENS V742 line at line {line_no}")
+            continue
+
+        valid = int(m_ok.group(1))
+        total = int(m_ok.group(2))
+        cpu_c = float(m_ok.group(3))
+        gpu_c = float(m_ok.group(4))
+        soc_max_c = float(m_ok.group(5))
+        s0_maj = int(m_ok.group(6))
+        s0_min = int(m_ok.group(7))
+        s1_maj = int(m_ok.group(8))
+        s1_min = int(m_ok.group(9))
+        poll = int(m_ok.group(10))
+        inv = int(m_ok.group(11))
+        oob = int(m_ok.group(12))
+
+        rec = {
+            "line": line_no,
+            "valid": valid,
+            "total": total,
+            "cpu_c": cpu_c,
+            "gpu_c": gpu_c,
+            "soc_max_c": soc_max_c,
+            "hw_s0": f"{s0_maj}.{s0_min}",
+            "hw_s1": f"{s1_maj}.{s1_min}",
+            "poll": poll,
+            "inv": inv,
+            "oob": oob,
+        }
+        ok_samples.append(rec)
+        evidence.append(_ev(line_no, text))
+
+        if total != V742_TSENS_TOTAL_ZONES:
+            regressions.append(
+                f"SWEET TSENS V742 unexpected total zones={total} "
+                f"(expected {V742_TSENS_TOTAL_ZONES}) at line {line_no}"
+            )
+        if valid < 1 or valid > total:
+            regressions.append(
+                f"SWEET TSENS V742 invalid valid_zones={valid}/{total} at line {line_no}"
+            )
+        elif valid < min_valid_zones:
+            regressions.append(
+                f"SWEET TSENS V742 valid_zones={valid} below min_valid_zones={min_valid_zones} "
+                f"at line {line_no}"
+            )
+
+        s0_ok = 2 <= s0_maj < 15
+        s1_ok = 2 <= s1_maj < 15
+        if s0_ok:
+            tsens0_ready = True
+        if s1_ok:
+            tsens1_ready = True
+        if not s0_ok and not s1_ok:
+            regressions.append(
+                f"SWEET TSENS V742 invalid controller hw versions "
+                f"TSENS0={s0_maj}.{s0_min} TSENS1={s1_maj}.{s1_min} at line {line_no}"
+            )
+
+        for label, temp_c in (("cpu", cpu_c), ("gpu", gpu_c), ("max", soc_max_c)):
+            observed_temps.append(temp_c)
+            if temp_c < V742_TSENS_MIN_TEMP_C or temp_c > V742_TSENS_MAX_TEMP_C:
+                all_temps_in_window = False
+                regressions.append(
+                    f"SWEET TSENS V742 {label}={temp_c:.1f}C outside safety window "
+                    f"[{V742_TSENS_MIN_TEMP_C:.1f}C, +{V742_TSENS_MAX_TEMP_C:.1f}C] at line {line_no}"
+                )
+        if soc_max_c + 0.05 < cpu_c or soc_max_c + 0.05 < gpu_c:
+            regressions.append(
+                f"SWEET TSENS V742 max={soc_max_c:.1f}C inconsistent with "
+                f"cpu={cpu_c:.1f}C gpu={gpu_c:.1f}C at line {line_no}"
+            )
+        if oob != 0:
+            regressions.append(
+                f"SWEET TSENS V742 nonzero oob={oob} at line {line_no}"
+            )
+        if poll < 1 or poll < prev_poll:
+            regressions.append(
+                f"SWEET TSENS V742 non-monotonic poll={poll} (prev={prev_poll}) at line {line_no}"
+            )
+        prev_poll = max(prev_poll, poll)
+
+    fail_closed_count = len(stopped_events) + len(err_events)
+    bypassed = cmdline_bypass or log_bypass
+    if bypassed:
+        if cmdline_bypass and not log_bypass:
+            regressions.append(
+                "sweettsens=0 set in boot-args but missing "
+                "'SWEET TSENS V742: bypassed=1 arg=sweettsens=0' confirmation"
+            )
+        if ok_samples:
+            regressions.append(
+                f"v742 F1 TSENS bypass violated: observed {len(ok_samples)} 'ok=1' "
+                f"MMIO poll line(s) while sweettsens=0 active"
+            )
+        if not allow_bypass:
+            regressions.append("v742 F1 TSENS bypassed via 'sweettsens=0'")
+    else:
+        if not ok_samples and fail_closed_count == 0:
+            regressions.append(
+                "missing 'SWEET TSENS V742: ok=1 ...' read-only thermal telemetry line"
+            )
+
+    return {
+        "name": "tsens_v742",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "tsens_registered": tsens_registered,
+            "tsens_bypassed": bypassed,
+            "cmdline_sweettsens_zero": cmdline_bypass,
+            "log_bypassed_confirmed": log_bypass,
+            "sample_count": len(ok_samples),
+            "fail_closed": fail_closed_count,
+            "tsens0_ready": tsens0_ready,
+            "tsens1_ready": tsens1_ready,
+            "tsens0_max_zones": V742_TSENS0_ZONES,
+            "tsens1_max_zones": V742_TSENS1_ZONES,
+            "total_zones": V742_TSENS_TOTAL_ZONES,
+            "min_valid_zones_observed": min((r["valid"] for r in ok_samples), default=None),
+            "max_valid_zones_observed": max((r["valid"] for r in ok_samples), default=None),
+            "cpu_max_c": max((r["cpu_c"] for r in ok_samples), default=None),
+            "gpu_max_c": max((r["gpu_c"] for r in ok_samples), default=None),
+            "soc_max_c": max((r["soc_max_c"] for r in ok_samples), default=None),
+            "min_temp_c_observed": min(observed_temps) if observed_temps else None,
+            "max_temp_c_observed": max(observed_temps) if observed_temps else None,
+            "all_temps_in_window": all_temps_in_window,
+            "max_poll": prev_poll,
+            "max_invalid_samples": max((r["inv"] for r in ok_samples), default=0),
+            "max_oob_samples": max((r["oob"] for r in ok_samples), default=0),
+            "max_line_bytes": max_line_seen,
+            "over_limit_lines": over_limit_lines,
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
 # ---------------------------------------------------------------------------
 # Shared check: Serial completeness (dropped=0) & line-length gate (<= 180 B)
 # ---------------------------------------------------------------------------
@@ -1432,6 +1688,8 @@ def verify_log_bytes(
     require_v741_sleep_wake: bool = False,
     allow_v741_blsync_bypass: bool = False,
     require_v741_hall_event: bool = False,
+    allow_v742_tsens_bypass: bool = False,
+    min_v742_tsens_zones: int = 1,
 ) -> dict[str, Any]:
     lines = _extract_lines(raw_bytes)
     window = _detect_window(lines, token)
@@ -1483,6 +1741,14 @@ def verify_log_bytes(
         checks["hall_live_poll_v741"] = check_hall_live_poll_v741(
             boot_lines,
             require_transition=require_v741_hall_event,
+        )
+
+    if "v742-tsens" in modes:
+        checks["tsens_v742"] = check_tsens_v742(
+            boot_lines,
+            allow_bypass=allow_v742_tsens_bypass,
+            min_valid_zones=min_v742_tsens_zones,
+            max_line_bytes=max_line_bytes,
         )
 
     checks["serial_integrity"] = check_serial_integrity(
@@ -1561,7 +1827,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src.add_argument("--run-dir", type=Path, help="Trial directory containing cycle-01/serial.raw.log")
     p.add_argument(
         "--mode",
-        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both"),
+        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all"),
         default="both",
         help="Verification mode (default: both)",
     )
@@ -1588,6 +1854,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--require-v741-sleep-wake", action="store_true")
     p.add_argument("--allow-v741-blsync-bypass", action="store_true")
     p.add_argument("--require-v741-hall-event", action="store_true")
+    p.add_argument("--allow-v742-tsens-bypass", action="store_true")
+    p.add_argument("--min-v742-tsens-zones", type=int, default=1)
     return p
 
 
@@ -1613,6 +1881,10 @@ def main(argv: list[str] | None = None) -> int:
         modes = ("v740-periph", "v741")
     elif args.mode == "v741-both":
         modes = ("v740-periph", "ux-turbo", "v741")
+    elif args.mode == "v742-tsens":
+        modes = ("v742-tsens",)
+    elif args.mode == "v742-all":
+        modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens")
     else:
         modes = (args.mode,)
     quiet_targets = tuple(t.strip() for t in args.quiet_targets.split(",") if t.strip())
@@ -1639,6 +1911,8 @@ def main(argv: list[str] | None = None) -> int:
         require_v741_sleep_wake=args.require_v741_sleep_wake,
         allow_v741_blsync_bypass=args.allow_v741_blsync_bypass,
         require_v741_hall_event=args.require_v741_hall_event,
+        allow_v742_tsens_bypass=args.allow_v742_tsens_bypass,
+        min_v742_tsens_zones=args.min_v742_tsens_zones,
     )
 
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
