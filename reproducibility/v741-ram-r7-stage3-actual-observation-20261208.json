@@ -1,0 +1,80 @@
+{
+  "report_id": "v741-ram-r7-stage3-actual-observation-20261208",
+  "date": "2026-12-08",
+  "device": {
+    "model": "Sony Xperia XZ1 Compact (lilac / SO-02K)",
+    "serial": "BH905ND69G",
+    "vid": "0x1209",
+    "pid": "0x0001",
+    "max_cycles": 1,
+    "expected_pon": "0x06"
+  },
+  "bundle": "build/stage3-live-v741-ram-r7-20261208/gpu-v741-ram-r7-stage3",
+  "run_dir": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\live-v741-ram-r7-stage3-20261208",
+  "kernel_sha256": "bf35e643dd2a6402a8085c378d8af540258ac187a93d5e60c218a7f6d8bd8c3b",
+  "ram_blob_sha256": "fe59e542ae3043d33e1590dc0ab05720532789b4566bcabaac150b012913f080",
+  "ram_blob_bytes": 4845336,
+  "metal_resources_sha256": "4b6741cb77483e56b586a4063233004d36a77f553744a48fed4d9e9f0cddef95",
+  "metal_resources_bytes": 949872,
+  "summary": {
+    "token": "1635f322b0130c92",
+    "result": "STOP",
+    "decision": "STOP",
+    "reason": "OBSERVATION_INCOMPLETE",
+    "log_bytes": 502501,
+    "log_sha256": "0dd7e2da56649d22cc7745b32a08201cebf4567fd9eb85fc1b55d96bbacbcfa1",
+    "reset_sec": 40.719,
+    "markers": [
+      5,
+      13,
+      75,
+      77
+    ],
+    "return_complete": true,
+    "return_reason": "COMPLETE_CURRENT_BOOT_RETURN",
+    "fastboot_healthy": true,
+    "total_getvar": 9,
+    "quiet_stub_hits": 25,
+    "reportcrash_aks": 0,
+    "vermeer_last": "VERMEER DEBUG: K70DBG004 events=3481 tx=442605 rx=42 log=442605 dropped=0",
+    "m6_rt": "|backboardd| SWEET METAL M6 RT mode=gallium cg=18 ce=0 cfb=0 rg=48 re=0 rfb=0 rdfb=0 c_ok=18/18 r_px=77/77 blit=21/21 fsn=1 fb=air:0,blend:0,depth:0,msaa:0,cull:0",
+    "m7_sys": "|backboardd| SWEET METAL M7 SYS mode=gallium p=backboardd sc_g=0 sc_fb=0 sr_g=0 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
+    "m5_compute": "|backboardd| SWEET GALLIUM M5 COMPUTE pol=1(gallium) ready=0 drv=FD540 comp=0 alloc=0 disp=0 match=64/64 guard=16/16 out=107,108,109,170 seq=379 cus=34860 dus=5767 probe=1 fb=1",
+    "m5_r3_gfx": "|backboardd| SWEET GALLIUM M5-R3 GFX gfx_rc=0 vs_us=3070 fs_us=1832 px_match=5/5 center_rgba=129,126,127,255 drv=FD540",
+    "ca_matrix_end": "|backboardd| SWEET CA MATRIX END result=0 phases=6 checked_bytes=1536 guard_bytes=192 context_disposed=1 production_GLI=1 matrix_slots=2",
+    "glayout": null,
+    "fb_30hz": "SWEET FB: present cadence 30 Hz",
+    "rmi4_start": "SWEET RMI4: starting in 10 s",
+    "hall_w2": "SWEET HALL W2 gpio=124 pa=03d7c000 ok=1 cfg=00000001 io=00000001 fn=0 pull=1 drv=0 oe=0 in=1 lid=0",
+    "scanout": {
+      "verified": true,
+      "blocks": 249,
+      "raw_sha256": "07819ab58db384522dec7840c8a92509f33f862af35369d764e7727b46b325ae",
+      "png_sha256": "504aaeaca980d63d77f5a52d8d808ee656992e2b46527942c51fa01369c71fa3",
+      "png_bytes": 6312,
+      "nz_pct": 1.42
+    }
+  },
+  "stage3_diagnostics": {
+    "sgallium_mode": 3,
+    "sgallium3_inject_counts": {
+      "SpringBoard": 44,
+      "backboardd": 1
+    },
+    "springboard_gallium_cfg_hits": 44,
+    "springboard_gallium_cfg_sample": "|SpringBoard| SWEET GALLIUM CFG proc=SpringBoard dlopen_mr=1 dlsym=1 reg_dev=1",
+    "unrecognized_selector_count": 0,
+    "unrecognized_selector_counts": {},
+    "springboard_sig11_count": 44,
+    "springboard_sig11_sample": "CRASH SpringBoard[26] sig 11 code 0x100000001 sub 0x10 slide 0x7d34000 mh 0x100098000",
+    "springboard_sig11_pcs": {
+      "0x189773660": 44
+    },
+    "springboard_sig11_fars": {
+      "0x10": 44
+    },
+    "springboard_sig11_top_bt": "CRASH SpringBoard bt 0x1aa506ff8 0x1aa506614 0x1aa506470 0x1f8a61c74 0x1f8a643a8 0x1cd93f5b0 0x1cd57a6a8 0x1cdad5984 0x1cd5b36c8 0x1cd5b5290",
+    "flight_b_skipped_reason": "Flight A stopped at SpringBoard sig 11 (far 0x10) after clearing setGPUPriority:; Flight B (selftest-v741-ram-r7-stage4-smoke, token=2df22900064e12de) already passed Mac 101-source offline audit and awaits Stage 3 sig 11 fix.",
+    "root_cause": "44-SPI springboard-stage3-queue-spi.patch completely eliminated -[SweetMTLCommandQueue setGPUPriority:] NSInvalidArgumentException (252 -> 0). SpringBoard now advances past queue setup, opens IOCoreSurfaceRoot (SWEET SURF: SpringBoard sel 40), and deterministically faults with sig 11 (far=0x10, pc=0x189773660, slide=0x7d34000, unslid=0x181a3f660) across all 44 restarts, preventing PosterBoard/PaperBoard/CollectionsPoster launch and SWEET GLAYOUT END rev=4."
+  }
+}
