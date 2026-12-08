@@ -47,6 +47,32 @@ from serial_capture_evidence import verify as verify_serial_capture
 from ram_library import load as load_ram
 from native_grid_control import verify_default_runtime
 
+def _auto_screen_disabled_info(root,token):
+    stage_inputs_path=root/'stage-inputs.json'
+    stage_inputs=json.loads(stage_inputs_path.read_text(encoding='utf-8')) if stage_inputs_path.is_file() else {}
+    disabled_event=None
+    events_path=root/'events.jsonl'
+    if events_path.is_file():
+        for line in events_path.read_text(encoding='utf-8').splitlines():
+            if not line.strip():continue
+            ev=json.loads(line)
+            if ev.get('state')=='AUTO_SCREEN_DISABLED':
+                disabled_event=ev
+    if stage_inputs.get('disable_auto_screen') is not True and disabled_event is None:
+        return None
+    selftest_done=None
+    for cand in (root/'selftest-done.json',root/'cycle-01/selftest-done.json'):
+        if cand.is_file():
+            data=json.loads(cand.read_text(encoding='utf-8'))
+            if isinstance(data,dict) and data.get('token')==token:
+                selftest_done=data
+                break
+    return {
+        'reason':(disabled_event or {}).get('reason','ui_selftest_owns_scanout'),
+        'original_capture_after':(disabled_event or {}).get('original_capture_after'),
+        'selftest_done':selftest_done,
+    }
+
 def verify(directory,mode,kernel_sha=None,version=None):
     root=Path(directory)
     row=json.loads((root/'results.json').read_text(encoding='utf-8'))[-1]
@@ -218,10 +244,23 @@ def verify(directory,mode,kernel_sha=None,version=None):
         report['console_status']={k:int(v) for k,v in zip(('events','tx','rx','log','dropped'),statuses[0])}
         report['console_status']['one_current_LIVE_query']=True
     if 'screen_snapshot_binding' in a:
-        from scanout_snapshot import verify_saved
         commands=[json.loads(line)['command'] for line in (root/'cycle-01/serial-commands.jsonl').read_text(encoding='utf-8').splitlines()]
-        assert commands.count('frame')==1, 'Exactly one screenshot command is required'
-        report['screen']=verify_saved(root/'cycle-01/screens',a,row['screen'],raw)
+        disabled_info=_auto_screen_disabled_info(root,a['token'])
+        if disabled_info is not None and 'screen' not in row:
+            report['screen']={
+                'auto_screen_disabled':True,
+                'reason':disabled_info['reason'],
+                'original_capture_after_seconds':disabled_info['original_capture_after'] if disabled_info['original_capture_after'] is not None else a.get('screen_capture_after_seconds'),
+                'frame_commands_logged':commands.count('frame'),
+                'external_screen_frames_in_log':len(re.findall(r'SWEET SCREEN END token='+re.escape(a['token'])+r' id=\d+ ',text)),
+                'external_selftest_done':disabled_info['selftest_done'],
+                'current_boot_source_and_payload_checked':False,
+            }
+        else:
+            from scanout_snapshot import verify_saved
+            assert commands.count('frame')==1, 'Exactly one screenshot command is required'
+            assert 'screen' in row, 'Screen evidence missing from results.json'
+            report['screen']=verify_saved(root/'cycle-01/screens',a,row['screen'],raw)
     if mode=='owner':report['snapshots']=snapshots
     if mode=='gpu':report['pixels_and_retirement']=pixels
     if mode=='gpu' and a['version']>=727:report['readonly_pixels']=readonly

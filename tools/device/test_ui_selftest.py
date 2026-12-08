@@ -7,8 +7,17 @@ import unittest
 
 from PIL import Image, ImageDraw
 
+import hashlib
+from unittest import mock
+
+from controller import Artifact, Journal
+from run_trial import DiagnosticOps
+import trial_evidence
 from ui_selftest import (
     DeviceSafetyBinding,
+    SELFTEST_DONE_FILENAME,
+    resolve_parent_run_dir,
+    write_selftest_done_marker,
     GLAYOUT_REV4_APPS,
     GuardrailError,
     HARNESS_VERSION,
@@ -512,6 +521,342 @@ class UiSelftestV6Tests(unittest.TestCase):
                     "--token", TOKEN,
                     "--scenario", "stage4-app-smoke",
                 ])
+
+
+
+class _FakePollProcess:
+    def __init__(self, poll_result=None):
+        self._poll_result = poll_result
+
+    def poll(self):
+        return self._poll_result
+
+
+class _FakeCaptureProcess:
+    def __init__(self, poll_result=None):
+        self.process = _FakePollProcess(poll_result)
+
+
+class Stage4SelftestRaceAndEvidenceFixTests(unittest.TestCase):
+    def _make_observe_ops(self, root: Path, token: str, scripted_lines, *, hold=False, min_obs=0, hold_timeout=0, on_tick=None):
+        journal = Journal(root)
+        cycle_dir = root / "cycle-01"
+        cycle_dir.mkdir(parents=True, exist_ok=True)
+        (cycle_dir / "serial.raw.log").write_text("", encoding="utf-8")
+
+        class _TestDiagnosticOps(DiagnosticOps):
+            def __init__(self, j):
+                super().__init__(j)
+                self.directory = cycle_dir
+                self.capture_process = _FakeCaptureProcess(None)
+                self.disable_auto_screen = True
+                self.hold_for_selftest = hold
+                self.min_observe_seconds = min_obs
+                self.selftest_hold_timeout = hold_timeout
+                self._tick = 0
+                self._scripted = list(scripted_lines)
+                self._on_tick = on_tick
+
+            def lines(self):
+                self._tick += 1
+                if self._on_tick is not None:
+                    self._on_tick(self._tick)
+                if self._scripted:
+                    return self._scripted.pop(0)
+                return []
+
+        return _TestDiagnosticOps(journal), journal, cycle_dir
+
+    def _make_artifact(self, token: str, mode: str = "gpu"):
+        return Artifact({
+            "id": "test-art",
+            "token": token,
+            "trial_mode": mode,
+            "watchdog_seconds": 420,
+            "screen_capture_after_seconds": 150,
+        })
+
+    def test_hold_for_selftest_delays_goals_stable_until_matching_done_marker(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_dir = root / "selftest-out"
+            now_box = [0.0]
+
+            def fake_monotonic():
+                return now_box[0]
+
+            def fake_sleep(_dt):
+                now_box[0] += 10.0
+
+            def on_tick(tick):
+                if tick == 4:
+                    # Wrong token must NOT release the hold.
+                    write_selftest_done_marker(root, {"token": "fedcba9876543210", "verdict": "PASS"})
+                elif tick == 6:
+                    # Real ui_selftest completion writes matching token atomically.
+                    tr = TelemetryMockTransport({
+                        "home_before": lambda path: _make_home_png(path, 0),
+                        "settings_opened": _make_settings_brightness_png,
+                        "home_after": lambda path: _make_home_png(path, 175),
+                    })
+                    run_selftest(
+                        playbook_stage4_app_smoke(),
+                        TOKEN,
+                        DeviceSafetyBinding(com_port="COM17"),
+                        tr,
+                        out_dir,
+                        sleep_fn=lambda _: None,
+                        done_marker_dir=root / "cycle-01",
+                    )
+
+            scripted = [
+                [
+                    f"SWEET LOOP LIVE proto=1 token={TOKEN}",
+                    "SWEET GLAYOUT END rev=4",
+                ]
+            ]
+            ops, _journal, _cycle = self._make_observe_ops(
+                root, TOKEN, scripted, hold=True, min_obs=0, hold_timeout=0, on_tick=on_tick
+            )
+            # Advance clock past 180s + stable_seconds quickly by stepping 50s per sleep.
+            def fast_sleep(_dt):
+                now_box[0] += 50.0
+
+            step = {
+                "observe_seconds": 360,
+                "stable_seconds": 30,
+                "goals": [f"SWEET LOOP LIVE proto=1 token={TOKEN}", "SWEET GLAYOUT END rev=4"],
+            }
+            with mock.patch("run_trial.time.monotonic", side_effect=fake_monotonic),                  mock.patch("run_trial.time.sleep", side_effect=fast_sleep):
+                decision, live = ops.observe(self._make_artifact(TOKEN), step)
+
+            self.assertEqual(decision.kind, "PASS")
+            self.assertEqual(decision.reason, "GOALS_STABLE")
+            self.assertTrue(live)
+            # Tick 1=0s, 2=50s, 3=100s, 4=150s(wrong token), 5=200s(HOLD ACTIVE), 6=250s(matching marker -> PASS).
+            self.assertGreaterEqual(now_box[0], 250.0)
+            events = [json.loads(l) for l in (root / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+            states = [e["state"] for e in events]
+            self.assertIn("SELFTEST_HOLD_ACTIVE", states)
+            self.assertIn("SELFTEST_DONE_DETECTED", states)
+            self.assertTrue((root / SELFTEST_DONE_FILENAME).is_file())
+            self.assertEqual(resolve_parent_run_dir(root / "cycle-01"), root)
+
+    def test_selftest_error_still_writes_done_marker_for_clean_return(self):
+        class _FailingTransport(BaseSelftestTransport):
+            def wait_boot_ready(self, timeout_s: float) -> bool:
+                return True
+
+            def send_command(self, cmd: str) -> None:
+                pass
+
+            def capture_scanout(self, frame_index: int, label: str, out_png: Path) -> Path:
+                raise TimeoutError("simulated scanout timeout")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "stage-inputs.json").write_text(json.dumps({"disable_auto_screen": True}), encoding="utf-8")
+            (root / "cycle-01").mkdir()
+            with self.assertRaises(TimeoutError):
+                run_selftest(
+                    playbook_stage4_app_smoke(),
+                    TOKEN,
+                    DeviceSafetyBinding(com_port="COM17"),
+                    _FailingTransport(),
+                    root / "out",
+                    sleep_fn=lambda _: None,
+                    done_marker_dir=root / "cycle-01",
+                )
+            marker = json.loads((root / SELFTEST_DONE_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(marker["token"], TOKEN)
+            self.assertEqual(marker["verdict"], "ERROR")
+            self.assertIn("TimeoutError", marker["error"])
+
+    def test_hold_timeout_and_panic_bypass_and_default_unchanged(self):
+        # 1) Explicit selftest_hold_timeout triggers STOP/SELFTEST_HOLD_TIMEOUT with live=True.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            now_box = [0.0]
+            ops, _j, _c = self._make_observe_ops(
+                root,
+                TOKEN,
+                [[f"SWEET LOOP LIVE proto=1 token={TOKEN}", "SWEET GLAYOUT END rev=4"]],
+                hold=True,
+                hold_timeout=240,
+            )
+            step = {
+                "observe_seconds": 360,
+                "stable_seconds": 30,
+                "goals": [f"SWEET LOOP LIVE proto=1 token={TOKEN}", "SWEET GLAYOUT END rev=4"],
+            }
+            with mock.patch("run_trial.time.monotonic", side_effect=lambda: now_box[0]),                  mock.patch("run_trial.time.sleep", side_effect=lambda _: now_box.__setitem__(0, now_box[0] + 60.0)):
+                decision, live = ops.observe(self._make_artifact(TOKEN), step)
+            self.assertEqual((decision.kind, decision.reason, live), ("STOP", "SELFTEST_HOLD_TIMEOUT", True))
+
+        # 2) Kernel panic during hold bypasses hold immediately.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            now_box = [0.0]
+            ops, _j, _c = self._make_observe_ops(
+                root,
+                TOKEN,
+                [
+                    [f"SWEET LOOP LIVE proto=1 token={TOKEN}", "SWEET GLAYOUT END rev=4"],
+                    [],
+                    [],
+                    [],
+                    ["panic(cpu 0 caller 0xffff): simulated"],
+                ],
+                hold=True,
+            )
+            step = {
+                "observe_seconds": 360,
+                "stable_seconds": 30,
+                "goals": [f"SWEET LOOP LIVE proto=1 token={TOKEN}", "SWEET GLAYOUT END rev=4"],
+            }
+            with mock.patch("run_trial.time.monotonic", side_effect=lambda: now_box[0]),                  mock.patch("run_trial.time.sleep", side_effect=lambda _: now_box.__setitem__(0, now_box[0] + 50.0)):
+                decision, live = ops.observe(self._make_artifact(TOKEN), step)
+            self.assertEqual((decision.kind, decision.reason, live), ("REVISE", "KERNEL_PANIC", True))
+
+        # 3) min_observe_seconds raises minimum window; default (hold=False, min_obs=0) returns at 180s unchanged.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            now_box = [0.0]
+            ops_def, _j, _c = self._make_observe_ops(
+                root,
+                TOKEN,
+                [[f"SWEET LOOP LIVE proto=1 token={TOKEN}", "SWEET GLAYOUT END rev=4"]],
+                hold=False,
+                min_obs=0,
+            )
+            step = {
+                "observe_seconds": 360,
+                "stable_seconds": 30,
+                "goals": [f"SWEET LOOP LIVE proto=1 token={TOKEN}", "SWEET GLAYOUT END rev=4"],
+            }
+            with mock.patch("run_trial.time.monotonic", side_effect=lambda: now_box[0]),                  mock.patch("run_trial.time.sleep", side_effect=lambda _: now_box.__setitem__(0, now_box[0] + 60.0)):
+                decision, live = ops_def.observe(self._make_artifact(TOKEN), step)
+            self.assertEqual((decision.kind, decision.reason, live), ("PASS", "GOALS_STABLE", True))
+            self.assertEqual(now_box[0], 180.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            now_box = [0.0]
+            ops_min, _j, _c = self._make_observe_ops(
+                root,
+                TOKEN,
+                [[f"SWEET LOOP LIVE proto=1 token={TOKEN}", "SWEET GLAYOUT END rev=4"]],
+                hold=False,
+                min_obs=260,
+            )
+            step = {
+                "observe_seconds": 360,
+                "stable_seconds": 30,
+                "goals": [f"SWEET LOOP LIVE proto=1 token={TOKEN}", "SWEET GLAYOUT END rev=4"],
+            }
+            with mock.patch("run_trial.time.monotonic", side_effect=lambda: now_box[0]),                  mock.patch("run_trial.time.sleep", side_effect=lambda _: now_box.__setitem__(0, now_box[0] + 60.0)):
+                decision, live = ops_min.observe(self._make_artifact(TOKEN), step)
+            self.assertEqual((decision.kind, decision.reason, live), ("PASS", "GOALS_STABLE", True))
+            self.assertEqual(now_box[0], 300.0)
+
+    def _build_minimal_private_trial_dir(self, root: Path, *, disable_auto_screen: bool, frame_cmds: int, external_frames: int = 0, write_done: bool = False):
+        cycle = root / "cycle-01"
+        cycle.mkdir(parents=True, exist_ok=True)
+        lines = [
+            f"SWEET LOOP LIVE proto=1 token={TOKEN}",
+            "SWEET RMI4: F12 page=0x12",
+            "SWEET VM RO END snap=1 valid=1 hash=deadbeef writes=0 complete=1",
+            "SWEET VM RO END snap=2 valid=1 hash=deadbeef writes=0 complete=1",
+            "SWEET SMEM STATE END snap=1 mode=2 attempted=9 writes=0 unowned_reads=0 complete=1",
+            "SWEET SMEM STATE END snap=2 mode=2 attempted=9 writes=0 unowned_reads=0 complete=1",
+            f"SWEET LOOP MAP_BOUNDARY token={TOKEN} serialized=0 claimed=1",
+        ]
+        for idx in range(1, external_frames + 1):
+            lines.append(f"SWEET SCREEN END token={TOKEN} id={idx} ok=1")
+        checkpoint_raw = ("\n".join(lines) + "\n").encode("ascii")
+        tail_raw = f"SWEET LOOP ACK FASTBOOT token={TOKEN}\nSWEET LOOP RESET pon=0x06\n".encode("ascii")
+        full_raw = checkpoint_raw + tail_raw
+        (cycle / "serial.raw.log").write_bytes(full_raw)
+        cmds = [{"command": "frame"} for _ in range(frame_cmds)]
+        (cycle / "serial-commands.jsonl").write_text(
+            "\n".join(json.dumps(c) for c in cmds) + ("\n" if cmds else ""),
+            encoding="utf-8",
+        )
+        (root / "stage-inputs.json").write_text(
+            json.dumps({"disable_auto_screen": disable_auto_screen}),
+            encoding="utf-8",
+        )
+        events = []
+        if disable_auto_screen:
+            events.append({"state": "AUTO_SCREEN_DISABLED", "reason": "ui_selftest_owns_scanout", "original_capture_after": 150})
+        (root / "events.jsonl").write_text(
+            "\n".join(json.dumps(e) for e in events) + ("\n" if events else ""),
+            encoding="utf-8",
+        )
+        if write_done:
+            write_selftest_done_marker(root, {"token": TOKEN, "verdict": "PASS", "frames": ["home_before", "settings_opened", "home_after"]})
+        artifact = {
+            "id": "priv-1",
+            "version": 740,
+            "trial_mode": "private",
+            "token": TOKEN,
+            "kernel_sha256": "a" * 64,
+            "sha256": "b" * 64,
+            "watchdog_seconds": 420,
+            "screen_capture_after_seconds": 150,
+            "screen_snapshot_binding": {"protocol": 1},
+        }
+        row = {
+            "cycle": 1,
+            "artifact": artifact,
+            "simulated": False,
+            "result": "PASS",
+            "live": True,
+            "boot_wire": {
+                "serial": "BH905ND69G",
+                "retries": 0,
+                "download_command_attempts": 1,
+                "boot_command_attempts": 1,
+                "image_sha256": "b" * 64,
+            },
+            "boot_dispatches": 1,
+            "reset_requests": 1,
+            "reset_ack": True,
+            "fastboot_returned": True,
+            "reset_to_fastboot_seconds": 35.0,
+            "log_sha256": hashlib.sha256(full_raw).hexdigest(),
+            "checkpoint_log_bytes": len(checkpoint_raw),
+            "checkpoint_log_sha256": hashlib.sha256(checkpoint_raw).hexdigest(),
+        }
+        (root / "results.json").write_text(json.dumps([row]), encoding="utf-8")
+
+    def test_trial_evidence_tolerates_missing_screen_when_auto_screen_disabled_and_rejects_otherwise(self):
+        # 1) --disable-auto-screen with 0, 1, or 3 external ui_selftest frames succeeds cleanly without KeyError.
+        for frame_cmds, ext_frames, write_done in ((0, 0, False), (1, 0, False), (3, 3, True)):
+            with self.subTest(frame_cmds=frame_cmds, ext_frames=ext_frames), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                self._build_minimal_private_trial_dir(
+                    root, disable_auto_screen=True, frame_cmds=frame_cmds, external_frames=ext_frames, write_done=write_done
+                )
+                with mock.patch.object(trial_evidence, "verify_record", return_value={}),                      mock.patch.object(trial_evidence, "prove_payload", return_value={"ok": True}),                      mock.patch.object(trial_evidence, "inspect_return", return_value={"complete": True}),                      mock.patch.object(trial_evidence.Artifact, "validate", return_value=None):
+                    rep = trial_evidence.verify(root, "private")
+                self.assertTrue(rep["screen"]["auto_screen_disabled"])
+                self.assertEqual(rep["screen"]["reason"], "ui_selftest_owns_scanout")
+                self.assertEqual(rep["screen"]["frame_commands_logged"], frame_cmds)
+                self.assertEqual(rep["screen"]["external_screen_frames_in_log"], ext_frames)
+                self.assertFalse(rep["screen"]["current_boot_source_and_payload_checked"])
+                if write_done:
+                    self.assertEqual(rep["screen"]["external_selftest_done"]["verdict"], "PASS")
+                else:
+                    self.assertIsNone(rep["screen"]["external_selftest_done"])
+
+        # 2) Regular run (disable_auto_screen=False) missing row['screen'] MUST still fail strictly.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._build_minimal_private_trial_dir(root, disable_auto_screen=False, frame_cmds=1)
+            with mock.patch.object(trial_evidence, "verify_record", return_value={}),                  mock.patch.object(trial_evidence, "prove_payload", return_value={"ok": True}),                  mock.patch.object(trial_evidence, "inspect_return", return_value={"complete": True}),                  mock.patch.object(trial_evidence.Artifact, "validate", return_value=None):
+                with self.assertRaises(AssertionError):
+                    trial_evidence.verify(root, "private")
 
 if __name__ == "__main__":
     unittest.main()

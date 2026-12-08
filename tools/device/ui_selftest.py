@@ -34,6 +34,7 @@ import argparse
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import time
@@ -51,6 +52,7 @@ POWER_KEY_MAX_MS = 500
 NON_POWER_KEY_MAX_MS = 2000
 MAX_SCANOUT_FRAMES = 4
 EXPECTED_PON = "0x06"
+SELFTEST_DONE_FILENAME = "selftest-done.json"
 COM_PORT_RE = re.compile(r"^COM(\d+)$", re.IGNORECASE)
 TOKEN_RE = re.compile(r"^[0-9a-f]{16}$")
 
@@ -830,6 +832,33 @@ def resolve_cycle_run_dir(run_dir: Path) -> Path:
     return p
 
 
+def resolve_parent_run_dir(run_dir: Path) -> Path:
+    """Resolve cycle-NN child directory back to parent run directory when present."""
+    p = Path(run_dir)
+    if p.name.startswith("cycle-") and (
+        (p.parent / "stage-inputs.json").is_file()
+        or (p.parent / "events.jsonl").is_file()
+        or (p.parent / "owner.json").is_file()
+    ):
+        return p.parent
+    return p
+
+
+def write_selftest_done_marker(run_dir: Path, payload: Dict[str, Any]) -> Path:
+    """Atomically write selftest-done.json into the trial run directory to release --hold-for-selftest."""
+    target_dir = resolve_parent_run_dir(Path(run_dir))
+    target_dir.mkdir(parents=True, exist_ok=True)
+    path = target_dir / SELFTEST_DONE_FILENAME
+    pending = path.with_name(path.name + ".new")
+    with pending.open("w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    pending.replace(path)
+    return path
+
+
 def validate_no_screen_collision(run_dir: Path, bundle_dir: Optional[Path] = None) -> None:
     """Reject ui_selftest runs when run_trial.py periodic auto-screen is active."""
     p = Path(run_dir)
@@ -952,6 +981,7 @@ def run_selftest(
     transport: BaseSelftestTransport,
     out_dir: Path,
     sleep_fn: Callable[[float], None] = time.sleep,
+    done_marker_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     validate_playbook(playbook, token, binding)
     out_dir = Path(out_dir)
@@ -962,6 +992,57 @@ def run_selftest(
     captured_order: List[Tuple[str, Path]] = []
     frame_meta: Dict[str, Dict[str, Any]] = {}
     frame_idx = 0
+    try:
+        return _run_selftest_body(
+            playbook=playbook,
+            token=token,
+            binding=binding,
+            transport=transport,
+            out_dir=out_dir,
+            sleep_fn=sleep_fn,
+            commands_sent=commands_sent,
+            captured=captured,
+            captured_order=captured_order,
+            frame_meta=frame_meta,
+            frame_idx=frame_idx,
+            done_marker_dir=done_marker_dir,
+        )
+    except BaseException as exc:
+        if done_marker_dir is not None:
+            try:
+                write_selftest_done_marker(
+                    done_marker_dir,
+                    {
+                        "harness_version": HARNESS_VERSION,
+                        "token": token,
+                        "scenario": playbook.get("scenario"),
+                        "playbook": playbook.get("name", "unnamed"),
+                        "verdict": "ERROR",
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "frames": list(captured.keys()),
+                        "out_dir": str(out_dir.resolve()),
+                        "finished_at": time.time(),
+                    },
+                )
+            except OSError:
+                pass
+        raise
+
+
+def _run_selftest_body(
+    playbook: Dict[str, Any],
+    token: str,
+    binding: DeviceSafetyBinding,
+    transport: BaseSelftestTransport,
+    out_dir: Path,
+    sleep_fn: Callable[[float], None],
+    commands_sent: List[str],
+    captured: Dict[str, Path],
+    captured_order: List[Tuple[str, Path]],
+    frame_meta: Dict[str, Dict[str, Any]],
+    frame_idx: int,
+    done_marker_dir: Optional[Path],
+) -> Dict[str, Any]:
 
     for step in playbook["steps"]:
         action = step["action"]
@@ -1114,9 +1195,25 @@ def run_selftest(
     if metal_m7_summary is not None:
         report["metal_m7_sys"] = metal_m7_summary
 
-    (out_dir / "selftest_report.json").write_text(
+    report_path = out_dir / "selftest_report.json"
+    report_path.write_text(
         json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
+    if done_marker_dir is not None:
+        write_selftest_done_marker(
+            done_marker_dir,
+            {
+                "harness_version": HARNESS_VERSION,
+                "token": token,
+                "scenario": playbook.get("scenario"),
+                "playbook": report.get("playbook"),
+                "verdict": report.get("verdict"),
+                "frames": list(frame_meta.keys()),
+                "out_dir": str(out_dir.resolve()),
+                "report_path": str(report_path.resolve()),
+                "finished_at": time.time(),
+            },
+        )
     return report
 
 
@@ -1164,7 +1261,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     validate_no_screen_collision(args.run_dir, bundle_dir=args.bundle)
     binding = DeviceSafetyBinding(com_port=args.com_port)
     transport = SerialWorkerQueueTransport(args.run_dir, args.token)
-    report = run_selftest(pb, args.token, binding, transport, args.out_dir)
+    report = run_selftest(pb, args.token, binding, transport, args.out_dir, done_marker_dir=args.run_dir)
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0 if report["verdict"] == "PASS" else 1
 

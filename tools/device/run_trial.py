@@ -15,6 +15,7 @@ from native_prerequisite import verify as verify_native_prerequisite
 from png_encoder_prerequisite import inspect as verify_png_prerequisite
 from native_png_prerequisite import verify as verify_native_png_prerequisite
 
+SELFTEST_DONE_FILENAME='selftest-done.json'
 MAC_SSH_HOST=os.environ.get('LILAC_MAC_SSH_HOST','ciscohe@CiscoMac.local')
 def mac_ssh_command():
     configured=os.environ.get('LILAC_SSH')
@@ -138,9 +139,28 @@ class DiagnosticPolicy(LogPolicy):
         return result
 
 class DiagnosticOps(StartupObservation,LiveOps):
+    def _read_selftest_done(self,token):
+        candidates=[self.journal.root/SELFTEST_DONE_FILENAME]
+        if self.directory is not None:
+            candidates.append(self.directory/SELFTEST_DONE_FILENAME)
+        for path in candidates:
+            if not path.is_file():
+                continue
+            try:
+                data=json.loads(path.read_text(encoding='utf-8'))
+            except (OSError,ValueError):
+                continue
+            if isinstance(data,dict) and data.get('token')==token:
+                return path,data
+        return None,None
     def observe(self,artifact,step):
         policy=DiagnosticPolicy(artifact.token,step['goals'],step['stable_seconds'])
-        policy.minimum=180 if artifact.data['trial_mode']=='gpu' else 0
+        base_minimum=180 if artifact.data['trial_mode']=='gpu' else 0
+        policy.minimum=max(base_minimum,int(getattr(self,'min_observe_seconds',0) or 0))
+        hold_for_selftest=bool(getattr(self,'hold_for_selftest',False))
+        selftest_hold_timeout=int(getattr(self,'selftest_hold_timeout',0) or 0)
+        selftest_hold_logged=False
+        selftest_done_logged=False
         start=time.monotonic();next_progress=0
         original_library_returned=False
         F12_ready=False
@@ -195,6 +215,23 @@ class DiagnosticOps(StartupObservation,LiveOps):
                 try:verify_owner_metadata(normalized)
                 except (AssertionError,ValueError,IndexError):
                     return Decision('REVISE','OWNER_EVIDENCE_INCOMPLETE'),policy.live
+            if result.kind=='PASS' and hold_for_selftest:
+                marker_path,marker=self._read_selftest_done(artifact.token)
+                if marker is not None:
+                    if not selftest_done_logged:
+                        self.journal.event('SELFTEST_DONE_DETECTED',token=artifact.token,elapsed_seconds=round(now,2),
+                            verdict=marker.get('verdict'),marker=str(marker_path))
+                        selftest_done_logged=True
+                elif selftest_hold_timeout and now>=selftest_hold_timeout:
+                    self.journal.event('SELFTEST_HOLD_TIMEOUT',token=artifact.token,elapsed_seconds=round(now,2),
+                        timeout_seconds=selftest_hold_timeout)
+                    return Decision('STOP','SELFTEST_HOLD_TIMEOUT'),policy.live
+                else:
+                    if not selftest_hold_logged:
+                        self.journal.event('SELFTEST_HOLD_ACTIVE',token=artifact.token,elapsed_seconds=round(now,2),
+                            observe_seconds=step['observe_seconds'],hold_timeout_seconds=selftest_hold_timeout or step['observe_seconds'])
+                        selftest_hold_logged=True
+                    result=Decision('WAIT','WAITING_FOR_SELFTEST')
             if result.kind!='WAIT':return result,policy.live
             if not policy.live:
                 startup=self.startup_decision(artifact,now)
@@ -202,8 +239,11 @@ class DiagnosticOps(StartupObservation,LiveOps):
             if self.capture_process.process.poll() is not None:
                 return Decision('STOP','SERIAL_WORKER_EXITED'),policy.live
             if now>=next_progress:
-                write_json(self.journal.root/'progress.json',{'token':artifact.token,'elapsed_seconds':round(now,2),
-                           'live':policy.live,'serial_bytes':(self.directory/'serial.raw.log').stat().st_size if (self.directory/'serial.raw.log').exists() else 0})
+                progress={'token':artifact.token,'elapsed_seconds':round(now,2),
+                          'live':policy.live,'serial_bytes':(self.directory/'serial.raw.log').stat().st_size if (self.directory/'serial.raw.log').exists() else 0}
+                if hold_for_selftest:
+                    progress['waiting_for_selftest']=selftest_hold_logged and not selftest_done_logged
+                write_json(self.journal.root/'progress.json',progress)
                 next_progress=now+30
             time.sleep(.1)
         return Decision('STOP','OBSERVATION_INCOMPLETE'),policy.live
@@ -216,6 +256,9 @@ def main():
     p.add_argument('--native-evidence')
     p.add_argument('--png-evidence')
     p.add_argument('--disable-auto-screen',action='store_true',help='Disable periodic screen_capture_after_seconds and post-observe auto-screen when ui_selftest.py owns scanout')
+    p.add_argument('--hold-for-selftest',action='store_true',help='Hold GOALS_STABLE fastboot return until ui_selftest.py writes selftest-done.json for this token (bounded by observe_seconds or --selftest-hold-timeout)')
+    p.add_argument('--min-observe-seconds',type=int,default=0,help='Minimum observation seconds before GOALS_STABLE can trigger fastboot return (0 keeps default)')
+    p.add_argument('--selftest-hold-timeout',type=int,default=0,help='Optional bounded timeout (seconds) for --hold-for-selftest; 0 uses plan observe_seconds')
     p.add_argument('--wait-before-guard',type=int,default=0)
     a=p.parse_args();bundle=Path(a.bundle)
     assert a.wait_before_guard==0 or 30<=a.wait_before_guard<=120, 'Pre-guard wait must leave the full current-boot return budget'
@@ -230,6 +273,12 @@ def main():
     config=verify_record(record)
     payload_proof=prove_payload(record)
     plan=json.loads((bundle/'plan.json').read_bytes())
+    step_observe=plan['steps'][0]['observe_seconds']
+    assert 0<=a.min_observe_seconds<step_observe, 'min-observe-seconds must be in [0, observe_seconds)'
+    assert a.selftest_hold_timeout==0 or (a.hold_for_selftest and 1<=a.selftest_hold_timeout<=step_observe), \
+        'selftest-hold-timeout requires --hold-for-selftest and must be in [1, observe_seconds]'
+    if a.hold_for_selftest and plan.get('screen_capture_after_seconds') is not None:
+        assert a.disable_auto_screen, '--hold-for-selftest with periodic auto-screen requires --disable-auto-screen'
     assert plan.get('screen_required',False)==('screen_snapshot_binding' in record), 'Plan screenshot requirement differs from the actual artifact'
     assert plan.get('screen_capture_after_seconds')==record.get('screen_capture_after_seconds'), 'Screenshot observation time differs'
     assert plan.get('native_grid_control')==record.get('native_grid_control'), 'Plan native grid control differs from the actual boot env'
@@ -314,12 +363,18 @@ def main():
     (directory/'source-audit.log').write_text(audit.stdout+audit.stderr)
     journal=Journal(directory);lock=LiveLock(directory/'device.lock');ops=DiagnosticOps(journal)
     ops.wait_before_guard_seconds=a.wait_before_guard
+    ops.min_observe_seconds=a.min_observe_seconds
+    ops.hold_for_selftest=a.hold_for_selftest
+    ops.selftest_hold_timeout=a.selftest_hold_timeout
     if a.disable_auto_screen:
         ops.disable_auto_screen=True
         plan=dict(plan)
         plan.pop('screen_capture_after_seconds',None)
         plan['screen_required']=False
         journal.event('AUTO_SCREEN_DISABLED',reason='ui_selftest_owns_scanout',original_capture_after=record.get('screen_capture_after_seconds'))
+    if a.hold_for_selftest:
+        journal.event('SELFTEST_HOLD_CONFIGURED',token=record['token'],min_observe_seconds=a.min_observe_seconds,
+            hold_timeout_seconds=a.selftest_hold_timeout or step_observe)
     write_json(directory/'owner.json',{'pid':os.getpid(),'token':record['token'],'mode':mode,'max_cycles':1})
     print('RUN_DIR='+str(directory),flush=True);print(json.dumps({k:record[k] for k in ('token','kernel_sha256','sha256','trial_mode')}),flush=True)
     try:

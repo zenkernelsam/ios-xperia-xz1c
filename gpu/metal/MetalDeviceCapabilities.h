@@ -36,6 +36,17 @@ static inline bool sweet_metal_device_supports_gpu_family(int64_t family)
     }
 }
 
+/* Extended XR10 formats (MTLPixelFormatBGRA10_XR[552]/_sRGB[553],
+ * BGR10_XR[554]/_sRGB[555]) are backed by MetalTextureRules.h,
+ * MetalTextureLayoutRules.h, and XRColourShader.h. QuartzCore's
+ * -[CAMetalLayer setPixelFormat:] -> layer_private_check_pixel_format()
+ * queries -[MTLDevice supportsExtendedXR10Formats] and raises
+ * CAMetalLayerInvalid ("unsupported extended range format") when NO. */
+static inline bool sweet_metal_device_supports_extended_xr10_formats(void)
+{
+    return true;
+}
+
 /* Adreno 540 does not expose Metal timestamp/stage counter sampling points. */
 static inline bool sweet_metal_device_supports_counter_sampling(uint64_t sampling_point)
 {
