@@ -1,0 +1,854 @@
+{
+  "verifier": "verify_v740_live_suite.py",
+  "schema_version": 1,
+  "verdict": "FAIL",
+  "summary": {
+    "rounds_passed": 1,
+    "rounds_failed": 1,
+    "rounds_total": 2
+  },
+  "rounds": {
+    "ramcpu_v740": {
+      "round": "ramcpu_v740",
+      "verdict": "FAIL",
+      "run_dir": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\live-v740-r3-ram-r6-f1-20261208",
+      "log_path": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\live-v740-r3-ram-r6-f1-20261208\\cycle-01\\serial.raw.log",
+      "log_bytes": 312034,
+      "log_sha256": "c3fc0e1a4273f63ef35a056c2baa47e1d976990d3d1714fe72dd7ed91f5561b3",
+      "token": "6f3dc50aa3fb0928",
+      "results_result": "STOP_RETURN_EVIDENCE_MISSING",
+      "results_reason": "PRE_RESET_LIVE_MISSING",
+      "final_state": null,
+      "gallium_lines": 0,
+      "dropped_zero": true,
+      "dropped_line": "VERMEER DEBUG: K70DBG004 events=3659 tx=308471 rx=36 log=308471 dropped=0",
+      "v740_periph_report": {
+        "verifier": "v740_periph_verifier.py",
+        "schema_version": 1,
+        "verdict": "FAIL",
+        "modes": [
+          "v740-periph"
+        ],
+        "log_path": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\live-v740-r3-ram-r6-f1-20261208\\cycle-01\\serial.raw.log",
+        "log_sha256": "c3fc0e1a4273f63ef35a056c2baa47e1d976990d3d1714fe72dd7ed91f5561b3",
+        "log_bytes": 312034,
+        "total_lines": 4971,
+        "window": {
+          "mode": "full_log",
+          "token": "6f3dc50aa3fb0928",
+          "live_line": null,
+          "ack_line": 4908
+        },
+        "summary": {
+          "passed": 5,
+          "failed": 0,
+          "skipped": 0,
+          "total": 5
+        },
+        "checks": {
+          "periph_iokit_services": {
+            "name": "periph_iokit_services",
+            "status": "PASS",
+            "metrics": {
+              "registration": {
+                "dt_hap": 1,
+                "hap": 1,
+                "rgb": 1,
+                "hall": 1
+              },
+              "haptics_probe_count": 0,
+              "rgb_probe_count": 0,
+              "dt_haptics_miss_count": 0
+            },
+            "evidence": [
+              {
+                "line": 124,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1"
+              }
+            ],
+            "regressions": []
+          },
+          "backlight_v740": {
+            "name": "backlight_v740",
+            "status": "PASS",
+            "metrics": {
+              "registered": true,
+              "range_max": 2048,
+              "ceiling": 2048,
+              "observed_sinks": [
+                3
+              ],
+              "sinks7_accepted": false,
+              "sinks_accepted": true,
+              "selftest_steps": 2,
+              "wled_samples": 0,
+              "set_properties_count": 1,
+              "fade_transitions": 0,
+              "zero_duty_off_observed": false,
+              "off_to_wake_transitions": 0
+            },
+            "evidence": [
+              {
+                "line": 330,
+                "text": "SWEET BACKLIGHT: selftest dim target=1024 res=7 duty0=1024 duty1=1024 fault=0 enabled=1 sinks=3 modulators=3 poison=0"
+              },
+              {
+                "line": 331,
+                "text": "SWEET BACKLIGHT: selftest restore target=1989 res=7 duty0=1989 duty1=1989 fault=0 enabled=1 sinks=3 modulators=3 poison=0"
+              },
+              {
+                "line": 332,
+                "text": "SWEET BACKLIGHT: AppleARMBacklight registered service=0xfffffff466534f40 range=0..2048 value=1989 ceiling=2048 min=16 epoch=1"
+              },
+              {
+                "line": 1933,
+                "text": "SWEET BACKLIGHT: setProperties brightness=1024 mapped_duty=1024 level=1024 has_level=1 fade=0 rc=0x0 duty0=1024 duty1=1024 fault=0 poison=0"
+              }
+            ],
+            "regressions": []
+          },
+          "sweet_battery_v740": {
+            "name": "sweet_battery_v740",
+            "status": "PASS",
+            "metrics": {
+              "measured_count": 1,
+              "smb2_diag_count": 1,
+              "inhibit_charge_full1_verified": false,
+              "latest_percent": 97,
+              "latest_st1": "0x46",
+              "latest_st2": "0x80",
+              "latest_full": 0,
+              "latest_smb2": {
+                "st3": "0x00",
+                "st4": "0x00",
+                "st7": "0x00",
+                "cfg2": "0x00"
+              }
+            },
+            "evidence": [
+              {
+                "line": 159,
+                "text": "SWEET BATTERY: PMI8998 FG3 / measured MSOC, 97% 4179mV -20mA current-valid=1 temperature=3585 temp-valid=1 external=1 charging=0 full=0 usb=0x10 st1=0x46 st2=0x80 rev=2 ibat_raw=0x0029"
+              },
+              {
+                "line": 161,
+                "text": "SWEET BATTERY SMB2: st3=0x00 st4=0x00 st7=0x00 cfg2=0x00"
+              }
+            ],
+            "regressions": []
+          },
+          "touch_rmi4_v740": {
+            "name": "touch_rmi4_v740",
+            "status": "PASS",
+            "metrics": {
+              "fast_boot_sweep_skipped": true,
+              "debug_sweep_line_count": 0,
+              "poll_ms": 8,
+              "idle_skip": 1,
+              "hb_skip": 12,
+              "estimated_active_hz": 102.0,
+              "controller_ready": true
+            },
+            "evidence": [
+              {
+                "line": 3697,
+                "text": "SWEET RMI4: fast-boot sweep skipped (sweetrmi4dbg=0)"
+              },
+              {
+                "line": 3707,
+                "text": "SWEET RMI4: F12 page=0 max=719x1279 obj=10 bytes=8"
+              },
+              {
+                "line": 3708,
+                "text": "SWEET RMI4: v740 poll_ms=8 idle_skip=1 hb_skip=12"
+              }
+            ],
+            "regressions": []
+          },
+          "serial_integrity": {
+            "name": "serial_integrity",
+            "status": "PASS",
+            "metrics": {
+              "vermeer_status_count": 2,
+              "max_dropped": 0,
+              "dropped_zero": true,
+              "scoped_lines_checked": 94,
+              "scoped_max_line_bytes": 152,
+              "legacy_battery_max_bytes": 184,
+              "max_line_bytes_limit": 180,
+              "over_limit_count": 0
+            },
+            "evidence": [
+              {
+                "line": 291,
+                "text": "libignition: 1: ignition blob noVERMEER DEBUG: K70DBG004 events=160 tx=2046 rx=29 log=14032 dropped=0"
+              },
+              {
+                "line": 4904,
+                "text": "VERMEER DEBUG: K70DBG004 events=3659 tx=308471 rx=36 log=308471 dropped=0"
+              }
+            ],
+            "regressions": []
+          }
+        },
+        "regressions": [
+          "expected exactly 1 LIVE marker for token 6f3dc50aa3fb0928, found 0"
+        ],
+        "device_operations": 0
+      },
+      "return_evidence": {
+        "status": "FAIL",
+        "complete": false,
+        "reason": "PRE_RESET_LIVE_MISSING",
+        "current_token": "6f3dc50aa3fb0928",
+        "marker_positions": null,
+        "final_reset_marker_seen": false,
+        "regressions": [
+          "missing pre-reset LIVE line for token 6f3dc50aa3fb0928"
+        ]
+      },
+      "regressions": [
+        "[v740-periph] expected exactly 1 LIVE marker for token 6f3dc50aa3fb0928, found 0",
+        "[return] missing pre-reset LIVE line for token 6f3dc50aa3fb0928"
+      ]
+    },
+    "gpu_v740_turbo": {
+      "round": "gpu_v740_turbo",
+      "verdict": "PASS",
+      "run_dir": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\live-v740-r3-ram-r6-f2-20261208",
+      "log_path": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\live-v740-r3-ram-r6-f2-20261208\\cycle-01\\serial.raw.log",
+      "log_bytes": 8170312,
+      "log_sha256": "de734d3e56c4b0fcd74b94641a63904609fe3dcc7436c2e7b0944a0a41b4aeff",
+      "token": "2a6050c7cc4174ab",
+      "results_result": "PASS",
+      "results_reason": "GOALS_STABLE",
+      "final_state": null,
+      "dropped_zero": true,
+      "dropped_line": "VERMEER DEBUG: K70DBG004 events=11951 tx=8166028 rx=42 log=8166028 dropped=0",
+      "gpu_telemetry": {
+        "m6_rt_line": "|backboardd| SWEET METAL M6 RT mode=gallium cg=18 ce=0 cfb=0 rg=48 re=0 rfb=0 rdfb=0 c_ok=18/18 r_px=77/77 blit=21/21 fsn=1 fb=air:0,blend:0,depth:0,msaa:0,cull:0",
+        "m7_sys_line": "|backboardd| SWEET METAL M7 SYS mode=gallium p=backboardd sc_g=0 sc_fb=0 sr_g=0 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
+        "m5_compute_line": "|backboardd| SWEET GALLIUM M5 COMPUTE pol=1(gallium) ready=0 drv=FD540 comp=0 alloc=0 disp=0 match=64/64 guard=16/16 out=107,108,109,170 seq=380 cus=35218 dus=71443 probe=1 fb=1",
+        "m5_r3_gfx_line": "|backboardd| SWEET GALLIUM M5-R3 GFX gfx_rc=0 vs_us=60702 fs_us=63225 px_match=5/5 center_rgba=129,126,127,255 drv=FD540",
+        "ca_matrix_end_line": "|backboardd| SWEET CA MATRIX END result=0 phases=6 checked_bytes=1536 guard_bytes=192 context_disposed=1 production_GLI=1 matrix_slots=2",
+        "glayout_end_line": "|SpringBoard| SWEET GLAYOUT END rev=4 visited=933 recorded=155 grids=3 refused=0 truncated=0 write_failures=0 tree_nodes=933 owners=14"
+      },
+      "v740_periph_ux_turbo_report": {
+        "verifier": "v740_periph_verifier.py",
+        "schema_version": 1,
+        "verdict": "PASS",
+        "modes": [
+          "v740-periph",
+          "ux-turbo"
+        ],
+        "log_path": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\live-v740-r3-ram-r6-f2-20261208\\cycle-01\\serial.raw.log",
+        "log_sha256": "de734d3e56c4b0fcd74b94641a63904609fe3dcc7436c2e7b0944a0a41b4aeff",
+        "log_bytes": 8170312,
+        "total_lines": 50529,
+        "window": {
+          "mode": "live_to_ack",
+          "token": "2a6050c7cc4174ab",
+          "live_line": 271,
+          "ack_line": 50460
+        },
+        "summary": {
+          "passed": 9,
+          "failed": 0,
+          "skipped": 0,
+          "total": 9
+        },
+        "checks": {
+          "periph_iokit_services": {
+            "name": "periph_iokit_services",
+            "status": "PASS",
+            "metrics": {
+              "registration": {
+                "dt_hap": 1,
+                "hap": 1,
+                "rgb": 1,
+                "hall": 1
+              },
+              "haptics_probe_count": 0,
+              "rgb_probe_count": 0,
+              "dt_haptics_miss_count": 0
+            },
+            "evidence": [
+              {
+                "line": 123,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1"
+              }
+            ],
+            "regressions": []
+          },
+          "backlight_v740": {
+            "name": "backlight_v740",
+            "status": "PASS",
+            "metrics": {
+              "registered": true,
+              "range_max": 2048,
+              "ceiling": 2048,
+              "observed_sinks": [
+                3
+              ],
+              "sinks7_accepted": false,
+              "sinks_accepted": true,
+              "selftest_steps": 2,
+              "wled_samples": 1,
+              "set_properties_count": 1,
+              "fade_transitions": 0,
+              "zero_duty_off_observed": false,
+              "off_to_wake_transitions": 0
+            },
+            "evidence": [
+              {
+                "line": 334,
+                "text": "SWEET BACKLIGHT: selftest dim target=1024 res=7 duty0=1024 duty1=1024 fault=0 enabled=1 sinks=3 modulators=3 poison=0"
+              },
+              {
+                "line": 335,
+                "text": "SWEET BACKLIGHT: selftest restore target=1989 res=7 duty0=1989 duty1=1989 fault=0 enabled=1 sinks=3 modulators=3 poison=0"
+              },
+              {
+                "line": 336,
+                "text": "SWEET BACKLIGHT: AppleARMBacklight registered service=0xfffffff782ea4340 range=0..2048 value=1989 ceiling=2048 min=16 epoch=1"
+              },
+              {
+                "line": 2674,
+                "text": "SWEET BACKLIGHT: setProperties brightness=1024 mapped_duty=1024 level=1024 has_level=1 fade=0 rc=0x0 duty0=1024 duty1=1024 fault=0 poison=0"
+              },
+              {
+                "line": 50436,
+                "text": "SWEET WLED SAMPLE token=2a6050c7cc4174ab id=1 state=6 fault=0 enabled=1 sinks=3 modulators=3 duty0=1024 duty1=1024 read_only=1 wire_crc=8b2f8b15"
+              }
+            ],
+            "regressions": []
+          },
+          "sweet_battery_v740": {
+            "name": "sweet_battery_v740",
+            "status": "PASS",
+            "metrics": {
+              "measured_count": 1,
+              "smb2_diag_count": 2,
+              "inhibit_charge_full1_verified": false,
+              "latest_percent": 97,
+              "latest_st1": "0x46",
+              "latest_st2": "0x80",
+              "latest_full": 0,
+              "latest_smb2": {
+                "st3": "0x00",
+                "st4": "0x00",
+                "st7": "0x00",
+                "cfg2": "0x00"
+              }
+            },
+            "evidence": [
+              {
+                "line": 152,
+                "text": "SWEET BATTERY SMB2: st3=0x00 st4=0x00 st7=0x00 cfg2=0x00"
+              },
+              {
+                "line": 2968,
+                "text": "SWEET BATTERY: PMI8998 FG3 / measured MSOC, 97% 4177mV -36mA current-valid=1 temperature=3785 temp-valid=1 external=1 charging=0 full=0 usb=0x10 st1=0x46 st2=0x80 rev=2 ibat_raw=0x004b"
+              },
+              {
+                "line": 2969,
+                "text": "SWEET BATTERY SMB2: st3=0x00 st4=0x00 st7=0x00 cfg2=0x00"
+              }
+            ],
+            "regressions": []
+          },
+          "touch_rmi4_v740": {
+            "name": "touch_rmi4_v740",
+            "status": "PASS",
+            "metrics": {
+              "fast_boot_sweep_skipped": true,
+              "debug_sweep_line_count": 0,
+              "poll_ms": 8,
+              "idle_skip": 1,
+              "hb_skip": 12,
+              "estimated_active_hz": 102.0,
+              "controller_ready": true
+            },
+            "evidence": [
+              {
+                "line": 1280,
+                "text": "SWEET RMI4: fast-boot sweep skipped (sweetrmi4dbg=0)"
+              },
+              {
+                "line": 1296,
+                "text": "SWEET RMI4: F12 page=0 max=719x1279 obj=10 bytes=8"
+              },
+              {
+                "line": 1297,
+                "text": "SWEET RMI4: v740 poll_ms=8 idle_skip=1 hb_skip=12"
+              }
+            ],
+            "regressions": []
+          },
+          "fb_refresh_30hz": {
+            "name": "fb_refresh_30hz",
+            "status": "PASS",
+            "metrics": {
+              "observed_hz": [
+                30
+              ],
+              "target_30hz_confirmed": true,
+              "sweetfb_hz10_present": false
+            },
+            "evidence": [
+              {
+                "line": 216,
+                "text": "SWEET FB: present cadence 30 Hz"
+              }
+            ],
+            "regressions": []
+          },
+          "touch_fast_delay": {
+            "name": "touch_fast_delay",
+            "status": "PASS",
+            "metrics": {
+              "observed_delay_s": [
+                10
+              ],
+              "cmdline_delay_s": [
+                10
+              ],
+              "max_allowed_delay_s": 15
+            },
+            "evidence": [
+              {
+                "line": 223,
+                "text": "SWEET RMI4: starting in 10 s"
+              }
+            ],
+            "regressions": []
+          },
+          "quiet_stub_and_reportcrash": {
+            "name": "quiet_stub_and_reportcrash",
+            "status": "PASS",
+            "metrics": {
+              "quiet_stub_total_hits": 35,
+              "silenced_target_procs": [
+                "KonaSynthesizer",
+                "MacinTalkAUSP",
+                "SiriTTSSynthesizerAU",
+                "assetsd",
+                "bluetoothd",
+                "fairplayd.H2"
+              ],
+              "non_target_hits": [
+                "ReportCrash"
+              ],
+              "reportcrash_exec_count": 3,
+              "reportcrash_aks_count": 0,
+              "baseline_reportcrash_exec": 10,
+              "baseline_reportcrash_aks": 126,
+              "reportcrash_exec_reduction_pct": 70.0,
+              "reportcrash_aks_reduction_pct": 100.0
+            },
+            "evidence": [
+              {
+                "line": 866,
+                "text": "SWEET QUIET STUB proc=fairplayd.H2 pid=86 action=pause"
+              },
+              {
+                "line": 983,
+                "text": "SWEET QUIET STUB proc=ReportCrash pid=96 action=pause"
+              },
+              {
+                "line": 1002,
+                "text": "SWEET QUIET STUB proc=bluetoothd pid=84 action=pause"
+              },
+              {
+                "line": 3046,
+                "text": "SWEET QUIET STUB proc=assetsd pid=213 action=pause"
+              },
+              {
+                "line": 3540,
+                "text": "SWEET QUIET STUB proc=ReportCrash pid=248 action=pause"
+              },
+              {
+                "line": 4614,
+                "text": "SWEET QUIET STUB proc=assetsd pid=274 action=pause"
+              },
+              {
+                "line": 4683,
+                "text": "SWEET QUIET STUB proc=MacinTalkAUSP pid=279 action=pause"
+              },
+              {
+                "line": 4687,
+                "text": "SWEET QUIET STUB proc=KonaSynthesizer pid=280 action=pause"
+              },
+              {
+                "line": 4691,
+                "text": "SWEET QUIET STUB proc=SiriTTSSynthesizerAU pid=281 action=pause"
+              },
+              {
+                "line": 4868,
+                "text": "SWEET QUIET STUB proc=MacinTalkAUSP pid=292 action=pause"
+              },
+              {
+                "line": 4960,
+                "text": "SWEET QUIET STUB proc=KonaSynthesizer pid=294 action=pause"
+              },
+              {
+                "line": 4971,
+                "text": "SWEET QUIET STUB proc=SiriTTSSynthesizerAU pid=296 action=pause"
+              },
+              {
+                "line": 5026,
+                "text": "SWEET QUIET STUB proc=ReportCrash pid=299 action=pause"
+              },
+              {
+                "line": 5057,
+                "text": "SWEET QUIET STUB proc=MacinTalkAUSP pid=303 action=pause"
+              },
+              {
+                "line": 5058,
+                "text": "SWEET QUIET STUB proc=SiriTTSSynthesizerAU pid=304 action=pause"
+              },
+              {
+                "line": 5062,
+                "text": "SWEET QUIET STUB proc=KonaSynthesizer pid=305 action=pause"
+              },
+              {
+                "line": 6419,
+                "text": "SWEET QUIET STUB proc=KonaSynthesizer pid=311 action=pause"
+              },
+              {
+                "line": 6423,
+                "text": "SWEET QUIET STUB proc=MacinTalkAUSP pid=312 action=pause"
+              },
+              {
+                "line": 6427,
+                "text": "SWEET QUIET STUB proc=SiriTTSSynthesizerAU pid=313 action=pause"
+              },
+              {
+                "line": 6433,
+                "text": "SWEET QUIET STUB proc=assetsd pid=314 action=pause"
+              },
+              {
+                "line": 10821,
+                "text": "SWEET QUIET STUB proc=SiriTTSSynthesizerAU pid=318 action=pause"
+              },
+              {
+                "line": 10857,
+                "text": "SWEET QUIET STUB proc=KonaSynthesizer pid=319 action=pause"
+              },
+              {
+                "line": 10893,
+                "text": "SWEET QUIET STUB proc=MacinTalkAUSP pid=320 action=pause"
+              },
+              {
+                "line": 18316,
+                "text": "SWEET QUIET STUB proc=SiriTTSSynthesizerAU pid=326 action=pause"
+              },
+              {
+                "line": 18354,
+                "text": "SWEET QUIET STUB proc=KonaSynthesizer pid=328 action=pause"
+              },
+              {
+                "line": 18455,
+                "text": "SWEET QUIET STUB proc=MacinTalkAUSP pid=329 action=pause"
+              },
+              {
+                "line": 28602,
+                "text": "SWEET QUIET STUB proc=MacinTalkAUSP pid=338 action=pause"
+              },
+              {
+                "line": 28734,
+                "text": "SWEET QUIET STUB proc=SiriTTSSynthesizerAU pid=339 action=pause"
+              },
+              {
+                "line": 28802,
+                "text": "SWEET QUIET STUB proc=KonaSynthesizer pid=340 action=pause"
+              },
+              {
+                "line": 33827,
+                "text": "SWEET QUIET STUB proc=MacinTalkAUSP pid=346 action=pause"
+              },
+              {
+                "line": 33959,
+                "text": "SWEET QUIET STUB proc=SiriTTSSynthesizerAU pid=347 action=pause"
+              },
+              {
+                "line": 33995,
+                "text": "SWEET QUIET STUB proc=KonaSynthesizer pid=348 action=pause"
+              },
+              {
+                "line": 42429,
+                "text": "SWEET QUIET STUB proc=MacinTalkAUSP pid=349 action=pause"
+              },
+              {
+                "line": 42497,
+                "text": "SWEET QUIET STUB proc=SiriTTSSynthesizerAU pid=350 action=pause"
+              },
+              {
+                "line": 42533,
+                "text": "SWEET QUIET STUB proc=KonaSynthesizer pid=351 action=pause"
+              },
+              {
+                "line": 941,
+                "text": "exec ReportCrash"
+              },
+              {
+                "line": 3538,
+                "text": "exec ReportCrash"
+              },
+              {
+                "line": 5019,
+                "text": "exec ReportCrash"
+              }
+            ],
+            "regressions": []
+          },
+          "geo_safearea_and_glayout": {
+            "name": "geo_safearea_and_glayout",
+            "status": "PASS",
+            "metrics": {
+              "safearea_active": false,
+              "safearea_mode": null,
+              "safearea_narrowed_20_0_0_0": false,
+              "observed_windows": [
+                [
+                  38.0,
+                  0.0,
+                  29.0,
+                  0.0
+                ],
+                [
+                  38.0,
+                  0.0,
+                  29.0,
+                  0.0
+                ],
+                [
+                  38.0,
+                  0.0,
+                  29.0,
+                  0.0
+                ],
+                [
+                  38.0,
+                  0.0,
+                  29.0,
+                  0.0
+                ],
+                [
+                  38.0,
+                  0.0,
+                  29.0,
+                  0.0
+                ],
+                [
+                  38.0,
+                  0.0,
+                  29.0,
+                  0.0
+                ],
+                [
+                  38.0,
+                  0.0,
+                  29.0,
+                  0.0
+                ],
+                [
+                  38.0,
+                  0.0,
+                  29.0,
+                  0.0
+                ],
+                [
+                  38.0,
+                  0.0,
+                  29.0,
+                  0.0
+                ],
+                [
+                  38.0,
+                  0.0,
+                  29.0,
+                  0.0
+                ],
+                [
+                  38.0,
+                  0.0,
+                  29.0,
+                  0.0
+                ],
+                [
+                  38.0,
+                  0.0,
+                  29.0,
+                  0.0
+                ],
+                [
+                  38.0,
+                  0.0,
+                  29.0,
+                  0.0
+                ],
+                [
+                  38.0,
+                  0.0,
+                  29.0,
+                  0.0
+                ],
+                [
+                  38.0,
+                  0.0,
+                  29.0,
+                  0.0
+                ],
+                [
+                  38.0,
+                  0.0,
+                  29.0,
+                  0.0
+                ]
+              ],
+              "glayout_rev": 4,
+              "glayout_rows5_valid": true
+            },
+            "evidence": [
+              {
+                "line": 3527,
+                "text": "|SpringBoard| SWEET GEO: window=0 safe_area=38,0,29,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3528,
+                "text": "|SpringBoard| SWEET GEO: window=1 safe_area=38,0,29,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3529,
+                "text": "|SpringBoard| SWEET GEO: window=2 safe_area=38,0,29,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3530,
+                "text": "|SpringBoard| SWEET GEO: window=3 safe_area=38,0,29,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3531,
+                "text": "|SpringBoard| SWEET GEO: window=4 safe_area=38,0,29,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3532,
+                "text": "|SpringBoard| SWEET GEO: window=5 safe_area=38,0,29,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3533,
+                "text": "|SpringBoard| SWEET GEO: window=6 safe_area=38,0,29,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3534,
+                "text": "|SpringBoard| SWEET GEO: window=7 safe_area=38,0,29,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3547,
+                "text": "|SpringBoard| SWEET GEO: window=0 safe_area=38,0,29,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3548,
+                "text": "|SpringBoard| SWEET GEO: window=1 safe_area=38,0,29,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3549,
+                "text": "|SpringBoard| SWEET GEO: window=2 safe_area=38,0,29,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3550,
+                "text": "|SpringBoard| SWEET GEO: window=3 safe_area=38,0,29,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3551,
+                "text": "|SpringBoard| SWEET GEO: window=4 safe_area=38,0,29,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3552,
+                "text": "|SpringBoard| SWEET GEO: window=5 safe_area=38,0,29,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3553,
+                "text": "|SpringBoard| SWEET GEO: window=6 safe_area=38,0,29,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3554,
+                "text": "|SpringBoard| SWEET GEO: window=7 safe_area=38,0,29,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 5102,
+                "text": "|SpringBoard| SWEET GLAYOUT BEGIN rev=4 after_ctor=120 points=360,640 pixels=720,1280 scale=2 grid=1"
+              },
+              {
+                "line": 5328,
+                "text": "|SpringBoard| SWEET GLAYOUT GRID n=169 rows=5 cols=4 spacing=-123.000,-123.000 list=320.000,693.000 valid=1"
+              },
+              {
+                "line": 5333,
+                "text": "|SpringBoard| SWEET GLAYOUT GRID n=170 rows=5 cols=4 spacing=-123.000,-123.000 list=320.000,693.000 valid=1"
+              },
+              {
+                "line": 5343,
+                "text": "|SpringBoard| SWEET GLAYOUT GRID n=174 rows=1 cols=4 spacing=19.333,19.333 list=320.000,693.000 valid=1"
+              },
+              {
+                "line": 6415,
+                "text": "|SpringBoard| SWEET GLAYOUT END rev=4 visited=933 recorded=155 grids=3 refused=0 truncated=0 write_failures=0 tree_nodes=933 owners=14"
+              }
+            ],
+            "regressions": []
+          },
+          "serial_integrity": {
+            "name": "serial_integrity",
+            "status": "PASS",
+            "metrics": {
+              "vermeer_status_count": 2,
+              "max_dropped": 0,
+              "dropped_zero": true,
+              "scoped_lines_checked": 105,
+              "scoped_max_line_bytes": 152,
+              "legacy_battery_max_bytes": 184,
+              "max_line_bytes_limit": 180,
+              "over_limit_count": 0
+            },
+            "evidence": [
+              {
+                "line": 272,
+                "text": "VERMEER DEBUG: K70DBG004 events=159 tx=2046 rx=29 log=13021 dropped=0"
+              },
+              {
+                "line": 50449,
+                "text": "VERMEER DEBUG: K70DBG004 events=11951 tx=8166028 rx=42 log=8166028 dropped=0"
+              }
+            ],
+            "regressions": []
+          }
+        },
+        "regressions": [],
+        "device_operations": 0
+      },
+      "return_evidence": {
+        "status": "PASS",
+        "complete": true,
+        "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+        "current_token": "2a6050c7cc4174ab",
+        "checkpoint_bytes": 13021,
+        "require_final_drain": true,
+        "marker_positions": [
+          50188,
+          50198,
+          50255,
+          50257
+        ],
+        "final_reset_marker_seen": true,
+        "regressions": []
+      },
+      "regressions": []
+    }
+  },
+  "regressions": [
+    "[ramcpu_v740] [v740-periph] expected exactly 1 LIVE marker for token 6f3dc50aa3fb0928, found 0",
+    "[ramcpu_v740] [return] missing pre-reset LIVE line for token 6f3dc50aa3fb0928"
+  ],
+  "device_operations": 0
+}

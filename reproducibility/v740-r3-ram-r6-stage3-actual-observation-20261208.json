@@ -1,0 +1,60 @@
+{
+  "report_id": "v740-r3-ram-r6-stage3-actual-observation-20261208",
+  "date": "2026-12-08",
+  "device": {
+    "model": "Sony Xperia XZ1 Compact (lilac / SO-02K)",
+    "serial": "BH905ND69G",
+    "vid": "0x1209",
+    "pid": "0x0001",
+    "max_cycles": 1,
+    "expected_pon": "0x06"
+  },
+  "bundle": "build/morning-flight-v740-r3-ram-r6-20261208/r3-gpu-v740-r3-ram-r6-stage3",
+  "run_dir": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\live-v740-r3-ram-r6-f3-stage3-20261208",
+  "kernel_sha256": "734f8194356751240f00a99febfa8dabbb8fddb6d876f565d1e9862167174fc1",
+  "ram_blob_sha256": "f3dc0753b96b1008c65967333376d09de95759ac98712d4014fa18e516a4a8ba",
+  "summary": {
+    "token": "d5746833a393d5bc",
+    "result": "STOP",
+    "decision": "STOP",
+    "reason": "OBSERVATION_INCOMPLETE",
+    "log_bytes": 1038128,
+    "log_sha256": "fd04c979121474eae00afd75273e62db711a450b0971167435ebb3e286396dee",
+    "reset_sec": 40.578,
+    "markers": [
+      3,
+      77,
+      198,
+      200
+    ],
+    "return_complete": true,
+    "total_getvar": 9,
+    "quiet_stub_hits": 26,
+    "reportcrash_aks": 0,
+    "vermeer_last": "VERMEER DEBUG: K70DBG004 events=4384 tx=747890 rx=42 log=747890 dropped=0",
+    "m6_rt": "|backboardd| SWEET METAL M6 RT mode=gallium cg=18 ce=0 cfb=0 rg=48 re=0 rfb=0 rdfb=0 c_ok=18/18 r_px=77/77 blit=21/21 fsn=1 fb=air:0,blend:0,depth:0,msaa:0,cull:0",
+    "glayout": null,
+    "scanout": {
+      "verified": true,
+      "blocks": 249,
+      "raw_sha256": "07819ab58db384522dec7840c8a92509f33f862af35369d764e7727b46b325ae",
+      "png_sha256": "504aaeaca980d63d77f5a52d8d808ee656992e2b46527942c51fa01369c71fa3",
+      "png_bytes": 6312,
+      "nz_pct": 1.42
+    }
+  },
+  "stage3_diagnostics": {
+    "sgallium_mode": 3,
+    "sgallium3_inject_counts": {
+      "SpringBoard": 42,
+      "backboardd": 1
+    },
+    "springboard_gallium_cfg_hits": 42,
+    "springboard_gallium_cfg_sample": "|SpringBoard| SWEET GALLIUM CFG proc=SpringBoard dlopen_mr=1 dlsym=1 reg_dev=1",
+    "sigsegv_count": 0,
+    "unrecognized_selector_count": 252,
+    "unrecognized_selector_sample": "|SpringBoard| -[SweetMTLCommandQueue setGPUPriority:]: unrecognized selector sent to instance 0x280e17e00",
+    "unmet_goals": [],
+    "root_cause": "SpringBoard loaded /dev/sglram/m + MetalResources.dylib (dlopen_mr=1 dlsym=1 reg_dev=1) with 0 SIGSEGV, then threw NSInvalidArgumentException on missing private Metal SPI -[SweetMTLCommandQueue setGPUPriority:], causing 42 restarts and blocking PosterBoard/PaperBoard/CollectionsPoster launch and SWEET GLAYOUT END rev=4."
+  }
+}
