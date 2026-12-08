@@ -1,0 +1,113 @@
+{
+  "report_id": "v741-ram-r12-stage4-selftest-actual-observation-20261208",
+  "date": "2026-12-08",
+  "device": {
+    "model": "Sony Xperia XZ1 Compact (lilac / SO-02K)",
+    "serial": "BH905ND69G",
+    "vid": "0x1209",
+    "pid": "0x0001",
+    "max_cycles": 1,
+    "expected_pon": "0x06"
+  },
+  "commits": {
+    "dual_patch_merge": "95029a4a05b52b5164c4dbca8bbc370717a80a24",
+    "ram_r12_admission": "a8d9f1cd7b30fb5c0b645c8b7fb9ed2ba7fbd4d1"
+  },
+  "artifacts": {
+    "kernel_path": "build/v741-kernel-r1-20261208/kernel.v741.macho",
+    "kernel_sha256": "bf35e643dd2a6402a8085c378d8af540258ac187a93d5e60c218a7f6d8bd8c3b",
+    "sweetgl_bytes": 16154080,
+    "sweetgl_sha256": "9e7414b84c2264bb6b3169c51f17ee6cd485016522852f8393a0c253f9d25c3b",
+    "metal_resources_bytes": 972768,
+    "metal_resources_sha256": "8937b695d04e52c60d26a293810038e54952a5b0002ff94c29314a514ce26acd",
+    "ram_r12_blob_bytes": 4850442,
+    "ram_r12_blob_sha256": "363b3baa5550014b1b4fdc2cfdc20540f4f24ea12149b6921655c4033828714c",
+    "ram_r12_manifest_sha256": "4da2c219d93e3ef64fbc54c3cc846d8c4222b982933b7296f2aa256c165a6f33",
+    "ram_r12_stage4_blob_bytes": 4850535,
+    "ram_r12_stage4_blob_sha256": "3c9de2e34b25f1b5963f88063e301c940d42b4acf971807dccf434f35019bd69",
+    "ram_r12_stage4_manifest_sha256": "1025b63abe866976fdc0d751b74e5f24f9f4d52bf835ce2e9582fbb088a5328b"
+  },
+  "flight_a_stage4_app_smoke": {
+    "bundle": "build/stage4-live-v741-ram-r12-20261208/selftest-v741-ram-r12-stage4-smoke-r1",
+    "run_dir": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\live-v741-ram-r12-stage4-smoke-20261208",
+    "selftest_out_dir": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\selftest-v741-ram-r12-stage4-smoke-20261208",
+    "token": "f3ded2c19365b62c",
+    "cmdline_bytes": 602,
+    "image_sha256": "875dee0354bc8defdca600f94717fdeef068095b50f3c3b2e795d34bb9d7301d",
+    "controller_verdict": "PASS",
+    "controller_reason": "GOALS_STABLE",
+    "trial_evidence_keyerror": false,
+    "selftest_verdict": "PASS",
+    "selftest_playbook": "v6_stage4_app_smoke_preferences",
+    "selftest_done_marker_verified": true,
+    "visual_checks": {
+      "home_before_vs_settings_opened_diff_pct": 90.66,
+      "home_before_vs_home_after_similarity_pct": 99.89,
+      "settings_opened_nonblack_pct": 98.68,
+      "failures": []
+    },
+    "frames": [
+      {
+        "label": "home_before",
+        "file": "scanout-01-home_before.png",
+        "bytes": 318549,
+        "nz_pct": 99.9517,
+        "sha256": "b752ba5acf23f5cdafb0801c282e41be56e98a1eb70fc7d19b464b7e82d25749"
+      },
+      {
+        "label": "settings_opened",
+        "file": "scanout-02-settings_opened.png",
+        "bytes": 63642,
+        "nz_pct": 98.7561,
+        "sha256": "8457a74890650e7643bdf43e45f5750a4e58ec54ce3202be4f0dbec8b2e21bc6"
+      },
+      {
+        "label": "home_after",
+        "file": "scanout-03-home_after.png",
+        "bytes": 319298,
+        "nz_pct": 99.9517,
+        "sha256": "b4a34eb11eef73e1e87adfff5d538653ea82b49a62d6cb9e9fbf09a040cc7fa6"
+      }
+    ],
+    "serial_raw_bytes": 13583243,
+    "serial_raw_sha256": "36a375f76642e826aef197fd1408ad8d1b45759223ca458f51409523cc3a2468",
+    "return_complete": true,
+    "return_reason": "COMPLETE_CURRENT_BOOT_RETURN",
+    "marker_positions": [7, 327, 425, 427],
+    "fastboot_healthy": true,
+    "getvar_total": 9,
+    "getvar_pre": 1,
+    "getvar_return": 8,
+    "m6_rt": "|backboardd| SWEET METAL M6 RT mode=gallium cg=18 ce=0 cfb=0 rg=48 re=0 rfb=0 rdfb=0 c_ok=18/18 r_px=77/77 blit=21/21 fsn=1 fb=air:0,blend:0,depth:0,msaa:0,cull:0",
+    "m7_sys_count": 3,
+    "sweet_metal_missing_count": 0,
+    "quiet_stub_hits": 34,
+    "reportcrash_total": 12,
+    "reportcrash_aks": 0,
+    "vermeer_last": "VERMEER DEBUG: K70DBG004 events=13671 tx=7976925 rx=131 log=7981646 dropped=0",
+    "stage4_processes": {
+      "SpringBoard": {"lines": 2227, "gallium_metal_hits": 7, "m7_sys_hits": 2, "pre_ack_crashes": 0},
+      "backboardd": {"lines": 1220, "gallium_metal_hits": 7, "m7_sys_hits": 1, "pre_ack_crashes": 0, "post_ack_shutdown_sig11": 1},
+      "PosterBoard": {"lines": 12, "gallium_metal_hits": 1, "pre_ack_crashes": 0},
+      "CollectionsPoster": {"lines": 30, "gallium_metal_hits": 3, "pre_ack_crashes": 0},
+      "AegirPoster": {"lines": 0, "gallium_metal_hits": 0, "pre_ack_crashes": 0, "note": "not launched in this boot window; 0 crashes"},
+      "Preferences": {"lines": 11, "gallium_metal_hits": 1, "pre_ack_crashes": 0, "interactive_open_verified": true}
+    }
+  },
+  "flight_b_stage4_brightness": {
+    "bundle": "build/stage4-live-v741-ram-r12-20261208/selftest-v741-ram-r12-brightness-r1",
+    "run_dir": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\live-v741-ram-r12-brightness-20261208",
+    "selftest_out_dir": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\selftest-v741-ram-r12-brightness-20261208",
+    "token": "af06a263878b8968",
+    "cmdline_bytes": 602,
+    "image_sha256": "bc571c3c1e6086375a4088e857ac8adccd00b84c70c0002de0826db07ce85f42",
+    "controller_verdict": "STOP_ERROR",
+    "controller_reason": "patch failed: guarded_xperable.sh test4 code=1 (ABL session boundary; stopped immediately without retry or fastboot reboot bootloader)",
+    "error_excerpt": "version-bootloader: 1306-5035_X_Boot_MSM8998_LA2.0_P_114\n[+] Starting test4 size = 0xf49880, offset = 0x30, payloadsize = 0xe7000",
+    "selftest_verdict": "NOT_RUN_DEVICE_STOPPED_AT_PATCH",
+    "getvar_total": 1,
+    "retry_attempted": false,
+    "fastboot_reboot_bootloader_attempted": false,
+    "device_action_required": "physical cold power-cycle back into blue-light fastboot before running Flight B"
+  }
+}
