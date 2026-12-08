@@ -258,6 +258,9 @@ def verify_ramcpu_round(
     *,
     explicit_token: str | None = None,
     allow_idle_skip_off: bool = False,
+    enable_v741: bool = False,
+    require_v741_sleep_wake: bool = False,
+    require_v741_hall_event: bool = False,
 ) -> dict[str, Any]:
     run_dir = run_dir.resolve()
     regressions: list[str] = []
@@ -292,12 +295,15 @@ def verify_ramcpu_round(
     if token is None:
         regressions.extend(tok_errs)
 
+    r1_modes = ("v740-periph", "v741") if enable_v741 else ("v740-periph",)
     periph_report = v740v.verify_log_bytes(
         raw_bytes,
         log_label=str(log_path),
-        modes=("v740-periph",),
+        modes=r1_modes,
         token=token,
         allow_idle_skip_off=allow_idle_skip_off,
+        require_v741_sleep_wake=require_v741_sleep_wake,
+        require_v741_hall_event=require_v741_hall_event,
     )
     if periph_report["verdict"] != "PASS":
         regressions.extend(f"[v740-periph] {msg}" for msg in periph_report["regressions"])
@@ -344,12 +350,16 @@ def verify_gpu_turbo_round(
     max_touch_delay_s: int = 15,
     max_reportcrash_exec: int = 5,
     max_reportcrash_aks: int = 50,
+    enable_v741: bool = False,
+    require_v741_sleep_wake: bool = False,
+    require_v741_hall_event: bool = False,
+    round_name: str = "gpu_v740_turbo",
 ) -> dict[str, Any]:
     run_dir = run_dir.resolve()
     regressions: list[str] = []
     if not run_dir.is_dir():
         return {
-            "round": "gpu_v740_turbo",
+            "round": round_name,
             "verdict": "FAIL",
             "run_dir": str(run_dir),
             "regressions": [f"gpu run directory not found: {run_dir}"],
@@ -361,7 +371,7 @@ def verify_gpu_turbo_round(
     if log_path is None:
         regressions.append(f"serial.raw.log not found under {run_dir}")
         return {
-            "round": "gpu_v740_turbo",
+            "round": round_name,
             "verdict": "FAIL",
             "run_dir": str(run_dir),
             "regressions": regressions,
@@ -378,10 +388,11 @@ def verify_gpu_turbo_round(
     if token is None:
         regressions.extend(tok_errs)
 
+    gpu_modes = ("v740-periph", "ux-turbo", "v741") if enable_v741 else ("v740-periph", "ux-turbo")
     both_report = v740v.verify_log_bytes(
         raw_bytes,
         log_label=str(log_path),
-        modes=("v740-periph", "ux-turbo"),
+        modes=gpu_modes,
         token=token,
         allow_idle_skip_off=allow_idle_skip_off,
         expect_safearea=expect_safearea,
@@ -389,6 +400,8 @@ def verify_gpu_turbo_round(
         max_touch_delay_s=max_touch_delay_s,
         max_reportcrash_exec=max_reportcrash_exec,
         max_reportcrash_aks=max_reportcrash_aks,
+        require_v741_sleep_wake=require_v741_sleep_wake,
+        require_v741_hall_event=require_v741_hall_event,
     )
     if both_report["verdict"] != "PASS":
         regressions.extend(f"[v740+ux-turbo] {msg}" for msg in both_report["regressions"])
@@ -406,7 +419,7 @@ def verify_gpu_turbo_round(
     }
 
     return {
-        "round": "gpu_v740_turbo",
+        "round": round_name,
         "verdict": "PASS" if not regressions else "FAIL",
         "run_dir": str(run_dir),
         "log_path": str(log_path),
@@ -1012,6 +1025,30 @@ def build_reproducibility_draft(
             },
         }
 
+    if "gpu_v741_turbo" in rounds:
+        r4 = rounds["gpu_v741_turbo"]
+        b4_chk = (r4.get("v740_periph_ux_turbo_report") or {}).get("checks", {})
+        draft["rounds"]["round_4_gpu_v741_turbo"] = {
+            "verdict": r4.get("verdict"),
+            "run_dir": r4.get("run_dir"),
+            "token": r4.get("token"),
+            "log_bytes": r4.get("log_bytes"),
+            "log_sha256": r4.get("log_sha256"),
+            "results_result": r4.get("results_result"),
+            "results_reason": r4.get("results_reason"),
+            "final_state": r4.get("final_state"),
+            "dropped_zero": r4.get("dropped_zero"),
+            "dropped_line": r4.get("dropped_line"),
+            "gpu_telemetry": r4.get("gpu_telemetry"),
+            "v741_metrics": {k: v.get("metrics") for k, v in b4_chk.items()},
+            "return_evidence": {
+                "complete": (r4.get("return_evidence") or {}).get("complete"),
+                "reason": (r4.get("return_evidence") or {}).get("reason"),
+                "marker_positions": (r4.get("return_evidence") or {}).get("marker_positions"),
+                "final_reset_marker_seen": (r4.get("return_evidence") or {}).get("final_reset_marker_seen"),
+            },
+        }
+
     return draft
 
 
@@ -1032,6 +1069,12 @@ def verify_v740_live_suite(
     allow_idle_skip_off: bool = False,
     expect_safearea: str = "auto",
     require_glayout: bool = False,
+    v741_gpu_dir: Path | None = None,
+    v741_gpu_token: str | None = None,
+    require_v741_gpu: bool = False,
+    enable_v741: bool = False,
+    require_v741_sleep_wake: bool = False,
+    require_v741_hall_event: bool = False,
 ) -> dict[str, Any]:
     rounds: dict[str, dict[str, Any]] = {}
     regressions: list[str] = []
@@ -1041,6 +1084,9 @@ def verify_v740_live_suite(
             ramcpu_dir,
             explicit_token=ramcpu_token,
             allow_idle_skip_off=allow_idle_skip_off,
+            enable_v741=enable_v741,
+            require_v741_sleep_wake=require_v741_sleep_wake,
+            require_v741_hall_event=require_v741_hall_event,
         )
         rounds["ramcpu_v740"] = r1
         regressions.extend(f"[ramcpu_v740] {msg}" for msg in r1["regressions"])
@@ -1054,6 +1100,9 @@ def verify_v740_live_suite(
             allow_idle_skip_off=allow_idle_skip_off,
             expect_safearea=expect_safearea,
             require_glayout=require_glayout,
+            enable_v741=enable_v741,
+            require_v741_sleep_wake=require_v741_sleep_wake,
+            require_v741_hall_event=require_v741_hall_event,
         )
         rounds["gpu_v740_turbo"] = r2
         regressions.extend(f"[gpu_v740_turbo] {msg}" for msg in r2["regressions"])
@@ -1073,6 +1122,23 @@ def verify_v740_live_suite(
         regressions.extend(f"[ui_selftest_settings_brightness] {msg}" for msg in r3["regressions"])
     elif require_selftest:
         regressions.append("[ui_selftest_settings_brightness] required --selftest-dir not provided")
+
+    if v741_gpu_dir is not None:
+        r4 = verify_gpu_turbo_round(
+            v741_gpu_dir,
+            explicit_token=v741_gpu_token,
+            allow_idle_skip_off=allow_idle_skip_off,
+            expect_safearea=expect_safearea,
+            require_glayout=require_glayout,
+            enable_v741=True,
+            require_v741_sleep_wake=require_v741_sleep_wake,
+            require_v741_hall_event=require_v741_hall_event,
+            round_name="gpu_v741_turbo",
+        )
+        rounds["gpu_v741_turbo"] = r4
+        regressions.extend(f"[gpu_v741_turbo] {msg}" for msg in r4["regressions"])
+    elif require_v741_gpu:
+        regressions.append("[gpu_v741_turbo] required --v741-gpu-dir not provided")
 
     if not rounds:
         regressions.append("no round directories provided (specify --ramcpu-dir, --gpu-dir, and/or --selftest-dir)")
@@ -1148,12 +1214,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--report-id", help="Optional report_id for --evidence-draft")
     p.add_argument("--date", help="Optional YYYY-MM-DD date override for --evidence-draft")
+    p.add_argument("--v741-gpu-dir", type=Path, help="Optional Round 4 gpu-v741-turbo run directory")
+    p.add_argument("--v741-gpu-token", help="Optional 16-hex token for Round 4 v741 GPU")
+    p.add_argument("--require-v741-gpu", action="store_true", help="Fail if --v741-gpu-dir is omitted")
+    p.add_argument("--v741", action="store_true", help="Enable v741 F1/F2 checks on all rounds")
+    p.add_argument("--require-v741-sleep-wake", action="store_true")
+    p.add_argument("--require-v741-hall-event", action="store_true")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
-    if args.ramcpu_dir is None and args.gpu_dir is None and args.selftest_dir is None:
+    if args.ramcpu_dir is None and args.gpu_dir is None and args.selftest_dir is None and args.v741_gpu_dir is None:
         print(
             json.dumps({"verdict": "FAIL", "error": "Provide at least one of --ramcpu-dir, --gpu-dir, --selftest-dir"}),
             file=sys.stderr,
@@ -1177,6 +1249,12 @@ def main(argv: list[str] | None = None) -> int:
         allow_idle_skip_off=args.allow_idle_skip_off,
         expect_safearea=args.expect_safearea,
         require_glayout=args.require_glayout,
+        v741_gpu_dir=args.v741_gpu_dir,
+        v741_gpu_token=args.v741_gpu_token,
+        require_v741_gpu=args.require_v741_gpu,
+        enable_v741=args.v741,
+        require_v741_sleep_wake=args.require_v741_sleep_wake,
+        require_v741_hall_event=args.require_v741_hall_event,
     )
 
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"

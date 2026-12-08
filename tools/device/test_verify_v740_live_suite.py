@@ -531,5 +531,89 @@ class TestVerifyV740LiveSuite(unittest.TestCase):
         self.assertEqual(parsed_draft["report_id"], "v740-live-suite-actual-observation-20261207")
 
 
+    def _make_good_r4_v741(self, extra_v741: list[str] | None = None) -> Path:
+        tok_r4 = "a3a1492689fb277e"
+        v741_lines = extra_v741 if extra_v741 is not None else [
+            "SWEET FB: display off",
+            "SWEET FB BL SYNC: off=1 rc=0 duty=0 sleeps=1 wakes=0 faults=0",
+            "SWEET FB: display on",
+            "SWEET FB BL SYNC: off=0 rc=0 duty=1024 sleeps=1 wakes=1 faults=0",
+            "SWEET HALL V741: lid=1 trans=1 poll_ok=4 cfg=0x00000003 io=0x00000000",
+        ]
+        lines = (
+            _base_v740_periph_lines(tok_r4)
+            + _ux_turbo_lines()
+            + v741_lines
+            + _four_phase_return_lines(tok_r4)
+        )
+        return _write_trial_dir(self.tmp / "gpu-v741-turbo-r6", tok_r4, lines)
+
+    def test_21_v741_fourth_round_pass_and_repro_draft(self) -> None:
+        r1 = self._make_good_r1()
+        r2 = self._make_good_r2()
+        st_dir, st_run = self._make_good_r3()
+        r4 = self._make_good_r4_v741()
+        rep = suite.verify_v740_live_suite(
+            ramcpu_dir=r1,
+            gpu_dir=r2,
+            selftest_dir=st_dir,
+            selftest_run_dir=st_run,
+            v741_gpu_dir=r4,
+            require_v741_gpu=True,
+            require_v741_sleep_wake=True,
+            require_v741_hall_event=True,
+        )
+        self.assertEqual(rep["verdict"], "PASS", rep["regressions"])
+        self.assertEqual(rep["summary"]["rounds_passed"], 4)
+        draft = suite.build_reproducibility_draft(rep, date_str="2026-12-08")
+        self.assertIn("round_4_gpu_v741_turbo", draft["rounds"])
+        r4_m = draft["rounds"]["round_4_gpu_v741_turbo"]["v741_metrics"]
+        self.assertTrue(r4_m["display_bl_sync_v741"]["sleep_wake_cycle_verified"])
+        self.assertEqual(r4_m["hall_live_poll_v741"]["transition_events"], 1)
+
+    def test_22_v741_f1_fault_intercepted(self) -> None:
+        r4 = self._make_good_r4_v741([
+            "SWEET FB: display off",
+            "SWEET FB BL SYNC: off=1 rc=-3 duty=0 sleeps=0 wakes=0 faults=1",
+        ])
+        rep = suite.verify_v740_live_suite(v741_gpu_dir=r4)
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("SWEET FB BL SYNC error rc=-3" in msg for msg in rep["regressions"]))
+
+    def test_23_v741_f2_hall_stopped_intercepted(self) -> None:
+        r4 = self._make_good_r4_v741([
+            "SWEET HALL V741: stopped bad_cfg=0x00000204",
+        ])
+        rep = suite.verify_v740_live_suite(v741_gpu_dir=r4)
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("fail-closed stopped" in msg for msg in rep["regressions"]))
+
+    def test_24_v741_idle_boot_passes_without_strict_flags(self) -> None:
+        r4 = self._make_good_r4_v741([])
+        rep = suite.verify_v740_live_suite(v741_gpu_dir=r4)
+        self.assertEqual(rep["verdict"], "PASS", rep["regressions"])
+
+    def test_25_v741_require_v741_gpu_fails_when_omitted(self) -> None:
+        r1 = self._make_good_r1()
+        rep = suite.verify_v740_live_suite(ramcpu_dir=r1, require_v741_gpu=True)
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("required --v741-gpu-dir" in msg for msg in rep["regressions"]))
+
+    def test_26_v741_cli_entrypoint(self) -> None:
+        r4 = self._make_good_r4_v741()
+        out_buf = io.StringIO()
+        with redirect_stdout(out_buf):
+            rc = suite.main([
+                "--v741-gpu-dir", str(r4),
+                "--require-v741-gpu",
+                "--require-v741-sleep-wake",
+                "--require-v741-hall-event",
+            ])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out_buf.getvalue())
+        self.assertEqual(parsed["verdict"], "PASS")
+        self.assertEqual(parsed["summary"]["rounds_total"], 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

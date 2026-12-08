@@ -537,5 +537,188 @@ class TestV740PeriphVerifier(unittest.TestCase):
         self.assertTrue(any("sinks=5" in r for r in rep["checks"]["backlight_v740"]["regressions"]))
 
 
+    # ---- 32..45: v741 F1 Display-WLED Sync & F2 Hall GPIO124 Live Poll ----
+    def test_32_v741_idle_boot_zero_sleep_zero_hall_passes(self) -> None:
+        rep = verifier.verify_log_bytes(
+            to_bytes(make_golden_v740_lines()),
+            modes=("v740-periph", "v741"),
+        )
+        self.assertEqual(rep["verdict"], "PASS", rep["regressions"])
+        self.assertEqual(rep["summary"]["total"], 7)
+        self.assertEqual(rep["checks"]["display_bl_sync_v741"]["status"], "PASS")
+        self.assertEqual(rep["checks"]["hall_live_poll_v741"]["status"], "PASS")
+        self.assertTrue(rep["checks"]["hall_live_poll_v741"]["metrics"]["hall_registered"])
+
+    def test_33_v741_f1_sleep_wake_full_cycle_passes(self) -> None:
+        lines = make_golden_v740_lines()[:-1] + [
+            "SWEET FB: display off",
+            "SWEET FB BL SYNC: off=1 rc=0 duty=0 sleeps=1 wakes=0 faults=0",
+            "SWEET FB: display on",
+            "SWEET FB BL SYNC: off=0 rc=0 duty=1024 sleeps=1 wakes=1 faults=0",
+            make_golden_v740_lines()[-1],
+        ]
+        rep = verifier.verify_log_bytes(
+            to_bytes(lines),
+            modes=("v740-periph", "v741"),
+            require_v741_sleep_wake=True,
+        )
+        self.assertEqual(rep["verdict"], "PASS", rep["regressions"])
+        m = rep["checks"]["display_bl_sync_v741"]["metrics"]
+        self.assertTrue(m["sleep_wake_cycle_verified"])
+        self.assertEqual(m["sleep_sync_ok"], 1)
+        self.assertEqual(m["wake_sync_ok"], 1)
+        self.assertEqual(m["max_faults"], 0)
+
+    def test_34_v741_f1_uncertain_rc_or_faults_fails(self) -> None:
+        lines = make_golden_v740_lines()[:-1] + [
+            "SWEET FB: display off",
+            "SWEET FB BL SYNC: off=1 rc=-3 duty=0 sleeps=0 wakes=0 faults=1",
+            make_golden_v740_lines()[-1],
+        ]
+        rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v740-periph", "v741"))
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertEqual(rep["checks"]["display_bl_sync_v741"]["metrics"]["uncertain_events"], 1)
+        self.assertEqual(rep["checks"]["display_bl_sync_v741"]["metrics"]["max_faults"], 1)
+
+    def test_35_v741_f1_sleep_nonzero_duty_fails(self) -> None:
+        lines = make_golden_v740_lines()[:-1] + [
+            "SWEET FB: display off",
+            "SWEET FB BL SYNC: off=1 rc=0 duty=128 sleeps=1 wakes=0 faults=0",
+            make_golden_v740_lines()[-1],
+        ]
+        rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v740-periph", "v741"))
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("Tier-A duty=0" in r for r in rep["regressions"]))
+
+    def test_36_v741_f1_wake_duty_out_of_range_fails(self) -> None:
+        lines = make_golden_v740_lines()[:-1] + [
+            "SWEET FB: display on",
+            "SWEET FB BL SYNC: off=0 rc=0 duty=4095 sleeps=1 wakes=1 faults=0",
+            make_golden_v740_lines()[-1],
+        ]
+        rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v740-periph", "v741"))
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("wake duty=4095 out of" in r for r in rep["regressions"]))
+
+    def test_37_v741_f1_blsync_bypass_flag_gated(self) -> None:
+        lines = make_golden_v740_lines()
+        lines.insert(1, "boot-args: sweetblsync=0")
+        rep_fail = verifier.verify_log_bytes(to_bytes(lines), modes=("v740-periph", "v741"))
+        self.assertEqual(rep_fail["verdict"], "FAIL")
+        self.assertTrue(rep_fail["checks"]["display_bl_sync_v741"]["metrics"]["blsync_bypassed"])
+
+        rep_ok = verifier.verify_log_bytes(
+            to_bytes(lines),
+            modes=("v740-periph", "v741"),
+            allow_v741_blsync_bypass=True,
+        )
+        self.assertEqual(rep_ok["verdict"], "PASS", rep_ok["regressions"])
+
+    def test_38_v741_f1_require_cycle_missing_fails(self) -> None:
+        rep = verifier.verify_log_bytes(
+            to_bytes(make_golden_v740_lines()),
+            modes=("v740-periph", "v741"),
+            require_v741_sleep_wake=True,
+        )
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("sleep/wake WLED sync cycle incomplete" in r for r in rep["regressions"]))
+
+    def test_39_v741_f2_hall_transitions_active_low_passes(self) -> None:
+        lines = make_golden_v740_lines()[:-1] + [
+            "SWEET HALL V741: lid=1 trans=1 poll_ok=3 cfg=0x00000003 io=0x00000000",
+            "SWEET HALL V741: lid=0 trans=2 poll_ok=6 cfg=0x00000003 io=0x00000001",
+            make_golden_v740_lines()[-1],
+        ]
+        rep = verifier.verify_log_bytes(
+            to_bytes(lines),
+            modes=("v740-periph", "v741"),
+            require_v741_hall_event=True,
+        )
+        self.assertEqual(rep["verdict"], "PASS", rep["regressions"])
+        m = rep["checks"]["hall_live_poll_v741"]["metrics"]
+        self.assertEqual(m["transition_events"], 2)
+        self.assertEqual(m["max_transitions"], 2)
+        self.assertFalse(m["latest_lid_closed"])
+
+    def test_40_v741_f2_hall_fail_closed_stopped_fails(self) -> None:
+        lines = make_golden_v740_lines()[:-1] + [
+            "SWEET HALL V741: stopped bad_cfg=0x00000204",
+            make_golden_v740_lines()[-1],
+        ]
+        rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v740-periph", "v741"))
+        self.assertEqual(rep["verdict"], "FAIL")
+        m = rep["checks"]["hall_live_poll_v741"]["metrics"]
+        self.assertEqual(m["stopped_events"], 1)
+        self.assertEqual(m["bad_cfg_values"], ["0x00000204"])
+
+    def test_41_v741_f2_hall_bad_mux_cfg_fails(self) -> None:
+        lines = make_golden_v740_lines()[:-1] + [
+            "SWEET HALL V741: lid=1 trans=1 poll_ok=3 cfg=0x00000200 io=0x00000000",
+            make_golden_v740_lines()[-1],
+        ]
+        rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v740-periph", "v741"))
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("invalid GPIO124 mux" in r for r in rep["regressions"]))
+
+    def test_42_v741_f2_hall_polarity_mismatch_fails(self) -> None:
+        lines = make_golden_v740_lines()[:-1] + [
+            "SWEET HALL V741: lid=1 trans=1 poll_ok=3 cfg=0x00000003 io=0x00000001",
+            make_golden_v740_lines()[-1],
+        ]
+        rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v740-periph", "v741"))
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("active-low polarity mismatch" in r for r in rep["regressions"]))
+
+    def test_43_v741_f2_hall_non_increasing_trans_and_require_event(self) -> None:
+        lines = make_golden_v740_lines()[:-1] + [
+            "SWEET HALL V741: lid=1 trans=1 poll_ok=3 cfg=0x00000003 io=0x00000000",
+            "SWEET HALL V741: lid=0 trans=1 poll_ok=5 cfg=0x00000003 io=0x00000001",
+            make_golden_v740_lines()[-1],
+        ]
+        rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v740-periph", "v741"))
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertTrue(any("non-increasing trans" in r for r in rep["regressions"]))
+
+        rep_req = verifier.verify_log_bytes(
+            to_bytes(make_golden_v740_lines()),
+            modes=("v740-periph", "v741"),
+            require_v741_hall_event=True,
+        )
+        self.assertEqual(rep_req["verdict"], "FAIL")
+
+    def test_44_v741_line_length_180b_gate_covers_v741_prefixes(self) -> None:
+        prefix = "SWEET HALL V741: "
+        long_line = prefix + ("z" * (181 - len(prefix)))
+        lines = make_golden_v740_lines()[:-1] + [long_line, make_golden_v740_lines()[-1]]
+        rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v740-periph", "v741"))
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertEqual(rep["checks"]["serial_integrity"]["metrics"]["over_limit_count"], 1)
+
+    def test_45_v741_cli_modes_v741_and_v741_both(self) -> None:
+        lines = make_golden_combined_lines()[:-1] + [
+            "SWEET FB: display off",
+            "SWEET FB BL SYNC: off=1 rc=0 duty=0 sleeps=1 wakes=0 faults=0",
+            "SWEET FB: display on",
+            "SWEET FB BL SYNC: off=0 rc=0 duty=1024 sleeps=1 wakes=1 faults=0",
+            "SWEET HALL V741: lid=1 trans=1 poll_ok=4 cfg=0x00000003 io=0x00000000",
+            make_golden_combined_lines()[-1],
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            log_p = Path(td) / "v741.raw.log"
+            log_p.write_bytes(to_bytes(lines))
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = verifier.main([
+                    "--log", str(log_p),
+                    "--mode", "v741-both",
+                    "--require-v741-sleep-wake",
+                    "--require-v741-hall-event",
+                ])
+            self.assertEqual(rc, 0)
+            parsed = json.loads(buf.getvalue())
+            self.assertEqual(parsed["verdict"], "PASS")
+            self.assertEqual(parsed["summary"]["total"], 11)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

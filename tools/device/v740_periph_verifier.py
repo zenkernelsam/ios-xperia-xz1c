@@ -2,7 +2,7 @@
 """Offline serial log verifier for v740 peripheral kernel & UX Turbo Pack.
 
 Zero external dependencies (Python 3.12 stdlib only).
-Supports --mode v740-periph, --mode ux-turbo, or --mode both.
+Supports --mode v740-periph, --mode ux-turbo, --mode both, --mode v741, or --mode v741-both.
 Outputs a machine-readable JSON report with PASS/FAIL verdict, measured
 sub-metrics, 1-based verbatim evidence line numbers, and regression alerts.
 """
@@ -21,6 +21,8 @@ SCHEMA_VERSION = 1
 LILAC_SMB2_HARD_ERROR_MASK = 0x73
 DEFAULT_MAX_LINE_BYTES = 180
 QUIET_STUB_MAX_LINE_BYTES = 120
+V741_BL_MIN_DUTY = 16
+V741_BL_MAX_CEILING = 2048
 DEFAULT_QUIET_TARGETS = (
     "fairplayd.H2",
     "bluetoothd",
@@ -110,6 +112,24 @@ RE_RMI4_FATAL = re.compile(
     r"SWEET RMI4: (?:no F\$12/F\$11, stop|MMIO mapping failed|disabled \(sweetrmi4=0\))"
 )
 
+
+# v741 F1: Display Sleep/Wake WLED+FB coordinated sync & 100ms sleep VSync
+RE_FB_DISPLAY_POWER = re.compile(r"SWEET FB: display (off|on)\b")
+RE_FB_BL_SYNC = re.compile(
+    r"SWEET FB BL SYNC: off=(\d+) rc=(-?\d+) duty=(\d+) "
+    r"sleeps=(\d+) wakes=(\d+) faults=(\d+)\b"
+)
+RE_CMDLINE_BLSYNC_OFF = re.compile(r"(?:^|\s)sweetblsync=0(?:\s|$)")
+
+# v741 F2: LilacHallSensorService 250ms read-only GPIO124 live polling & fail-closed
+RE_HALL_V741_EVENT = re.compile(
+    r"SWEET HALL V741: lid=(\d+) trans=(\d+) poll_ok=(\d+) "
+    r"cfg=0x([0-9a-fA-F]{8}) io=0x([0-9a-fA-F]{8})\b"
+)
+RE_HALL_V741_STOPPED = re.compile(
+    r"SWEET HALL V741: stopped bad_cfg=0x([0-9a-fA-F]{8})\b"
+)
+
 # Serial completeness & line-length gate
 RE_VERMEER_STATUS = re.compile(
     r"VERMEER DEBUG: K70DBG004 events=(\d+) tx=(\d+) rx=(\d+) log=(\d+) dropped=(\d+)"
@@ -123,6 +143,8 @@ SCOPED_LINE_PREFIXES = (
     "SWEET BATTERY SMB2:",
     "SWEET RMI4:",
     "SWEET FB:",
+    "SWEET FB BL SYNC:",
+    "SWEET HALL V741:",
     "SWEET QUIET STUB ",
     "SWEET GEOSAFEAREA ",
     "SWEET GEO:",
@@ -712,6 +734,258 @@ def check_touch_rmi4_v740(
     }
 
 
+
+# ---------------------------------------------------------------------------
+# Mode 3: v741 checks (F1 Display Sleep/Wake WLED sync + F2 Hall live poll)
+# ---------------------------------------------------------------------------
+
+def check_display_bl_sync_v741(
+    boot_lines: list[tuple[int, str, bytes]],
+    *,
+    require_cycle: bool = False,
+    allow_bypass: bool = False,
+) -> dict[str, Any]:
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+
+    blsync_bypassed = False
+    display_off_lines: list[int] = []
+    display_on_lines: list[int] = []
+    sync_events: list[dict[str, Any]] = []
+    sleep_sync_ok = 0
+    wake_sync_ok = 0
+    uncertain_events = 0
+    max_sleeps = 0
+    max_wakes = 0
+    max_faults = 0
+    prev_sleeps = 0
+    prev_wakes = 0
+
+    for line_no, text, _ in boot_lines:
+        if RE_CMDLINE_BLSYNC_OFF.search(text):
+            blsync_bypassed = True
+            evidence.append(_ev(line_no, text))
+            if not allow_bypass:
+                regressions.append(
+                    f"v741 F1 display-WLED sync bypassed via 'sweetblsync=0' at line {line_no}"
+                )
+
+        m_disp = RE_FB_DISPLAY_POWER.search(text)
+        if m_disp:
+            if m_disp.group(1) == "off":
+                display_off_lines.append(line_no)
+            else:
+                display_on_lines.append(line_no)
+            evidence.append(_ev(line_no, text))
+            continue
+
+        m_sync = RE_FB_BL_SYNC.search(text)
+        if m_sync:
+            rec = {
+                "line": line_no,
+                "off": int(m_sync.group(1)),
+                "rc": int(m_sync.group(2)),
+                "duty": int(m_sync.group(3)),
+                "sleeps": int(m_sync.group(4)),
+                "wakes": int(m_sync.group(5)),
+                "faults": int(m_sync.group(6)),
+            }
+            sync_events.append(rec)
+            evidence.append(_ev(line_no, text))
+
+            if rec["sleeps"] > max_sleeps:
+                max_sleeps = rec["sleeps"]
+            if rec["wakes"] > max_wakes:
+                max_wakes = rec["wakes"]
+            if rec["faults"] > max_faults:
+                max_faults = rec["faults"]
+
+            if rec["off"] not in (0, 1):
+                regressions.append(f"SWEET FB BL SYNC invalid off={rec['off']} at line {line_no}")
+                continue
+
+            if rec["rc"] != 0:
+                if rec["rc"] == -3:
+                    uncertain_events += 1
+                regressions.append(
+                    f"SWEET FB BL SYNC error rc={rec['rc']} faults={rec['faults']} at line {line_no}"
+                )
+                continue
+
+            if rec["faults"] != 0:
+                regressions.append(
+                    f"SWEET FB BL SYNC nonzero faults={rec['faults']} at line {line_no}"
+                )
+
+            if rec["sleeps"] < prev_sleeps or rec["wakes"] < prev_wakes:
+                regressions.append(
+                    f"SWEET FB BL SYNC non-monotonic counters sleeps={rec['sleeps']} "
+                    f"wakes={rec['wakes']} at line {line_no}"
+                )
+
+            if rec["off"] == 1:
+                if rec["duty"] != 0:
+                    regressions.append(
+                        f"SWEET FB BL SYNC sleep expected Tier-A duty=0, got duty={rec['duty']} at line {line_no}"
+                    )
+                elif rec["sleeps"] < 1:
+                    regressions.append(
+                        f"SWEET FB BL SYNC sleep commit expected sleeps>=1, got {rec['sleeps']} at line {line_no}"
+                    )
+                else:
+                    sleep_sync_ok += 1
+            else:
+                if not (V741_BL_MIN_DUTY <= rec["duty"] <= V741_BL_MAX_CEILING):
+                    regressions.append(
+                        f"SWEET FB BL SYNC wake duty={rec['duty']} out of "
+                        f"[{V741_BL_MIN_DUTY}, {V741_BL_MAX_CEILING}] at line {line_no}"
+                    )
+                elif rec["wakes"] < 1:
+                    regressions.append(
+                        f"SWEET FB BL SYNC wake commit expected wakes>=1, got {rec['wakes']} at line {line_no}"
+                    )
+                else:
+                    wake_sync_ok += 1
+
+            prev_sleeps = max(prev_sleeps, rec["sleeps"])
+            prev_wakes = max(prev_wakes, rec["wakes"])
+
+    cycle_verified = sleep_sync_ok >= 1 and wake_sync_ok >= 1
+    if require_cycle:
+        if not display_off_lines or not display_on_lines:
+            regressions.append(
+                f"v741 F1 require_cycle missing display power transitions "
+                f"(off={len(display_off_lines)}, on={len(display_on_lines)})"
+            )
+        if not cycle_verified:
+            regressions.append(
+                f"v741 F1 sleep/wake WLED sync cycle incomplete "
+                f"(sleep_ok={sleep_sync_ok}, wake_ok={wake_sync_ok})"
+            )
+
+    return {
+        "name": "display_bl_sync_v741",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "blsync_bypassed": blsync_bypassed,
+            "display_off_events": len(display_off_lines),
+            "display_on_events": len(display_on_lines),
+            "sync_events": len(sync_events),
+            "sleep_sync_ok": sleep_sync_ok,
+            "wake_sync_ok": wake_sync_ok,
+            "max_sleeps": max_sleeps,
+            "max_wakes": max_wakes,
+            "max_faults": max_faults,
+            "uncertain_events": uncertain_events,
+            "sleep_wake_cycle_verified": cycle_verified,
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
+def check_hall_live_poll_v741(
+    boot_lines: list[tuple[int, str, bytes]],
+    *,
+    require_transition: bool = False,
+) -> dict[str, Any]:
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+
+    hall_registered = False
+    transitions: list[dict[str, Any]] = []
+    stopped_cfgs: list[str] = []
+    prev_trans = 0
+    prev_poll_ok = 0
+
+    for line_no, text, _ in boot_lines:
+        m_reg = RE_PERIPH_V740.search(text)
+        if m_reg:
+            if int(m_reg.group(4)) == 1:
+                hall_registered = True
+            evidence.append(_ev(line_no, text))
+            continue
+
+        m_stop = RE_HALL_V741_STOPPED.search(text)
+        if m_stop:
+            bad_cfg = f"0x{m_stop.group(1).lower()}"
+            stopped_cfgs.append(bad_cfg)
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v741 F2 Hall GPIO124 fail-closed stopped bad_cfg={bad_cfg} at line {line_no}"
+            )
+            continue
+
+        m_ev = RE_HALL_V741_EVENT.search(text)
+        if m_ev:
+            lid = int(m_ev.group(1))
+            trans = int(m_ev.group(2))
+            poll_ok = int(m_ev.group(3))
+            cfg_val = int(m_ev.group(4), 16)
+            io_val = int(m_ev.group(5), 16)
+            rec = {
+                "line": line_no,
+                "lid": lid,
+                "trans": trans,
+                "poll_ok": poll_ok,
+                "cfg": f"0x{cfg_val:08x}",
+                "io": f"0x{io_val:08x}",
+            }
+            transitions.append(rec)
+            evidence.append(_ev(line_no, text))
+
+            if lid not in (0, 1):
+                regressions.append(f"SWEET HALL V741 invalid lid={lid} at line {line_no}")
+                continue
+
+            func_sel = (cfg_val >> 2) & 0xF
+            oe_bit = (cfg_val >> 9) & 0x1
+            if func_sel != 0 or oe_bit != 0:
+                regressions.append(
+                    f"SWEET HALL V741 invalid GPIO124 mux cfg=0x{cfg_val:08x} "
+                    f"(func={func_sel} oe={oe_bit}) at line {line_no}"
+                )
+
+            expected_lid = 1 if (io_val & 0x1) == 0 else 0  # active-low
+            if lid != expected_lid:
+                regressions.append(
+                    f"SWEET HALL V741 active-low polarity mismatch lid={lid} vs io=0x{io_val:08x} "
+                    f"at line {line_no}"
+                )
+
+            if trans <= prev_trans:
+                regressions.append(
+                    f"SWEET HALL V741 non-increasing trans={trans} (prev={prev_trans}) at line {line_no}"
+                )
+            if poll_ok < 2 or poll_ok < prev_poll_ok:
+                regressions.append(
+                    f"SWEET HALL V741 invalid poll_ok={poll_ok} (prev={prev_poll_ok}, min=2) at line {line_no}"
+                )
+            prev_trans = max(prev_trans, trans)
+            prev_poll_ok = max(prev_poll_ok, poll_ok)
+
+    if not hall_registered:
+        regressions.append("missing 'SWEET PERIPH V740: ... hall=1' registration for v741 Hall service")
+    if require_transition and not transitions:
+        regressions.append("v741 F2 require_transition enabled but no 'SWEET HALL V741: lid=...' event observed")
+
+    latest = transitions[-1] if transitions else None
+    return {
+        "name": "hall_live_poll_v741",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "hall_registered": hall_registered,
+            "transition_events": len(transitions),
+            "stopped_events": len(stopped_cfgs),
+            "bad_cfg_values": stopped_cfgs,
+            "latest_lid_closed": bool(latest["lid"]) if latest else None,
+            "max_transitions": prev_trans,
+            "max_poll_ok": prev_poll_ok,
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
 # ---------------------------------------------------------------------------
 # Shared check: Serial completeness (dropped=0) & line-length gate (<= 180 B)
 # ---------------------------------------------------------------------------
@@ -1155,6 +1429,9 @@ def verify_log_bytes(
     baseline_reportcrash_aks: int = 126,
     max_reportcrash_exec: int = 5,
     max_reportcrash_aks: int = 50,
+    require_v741_sleep_wake: bool = False,
+    allow_v741_blsync_bypass: bool = False,
+    require_v741_hall_event: bool = False,
 ) -> dict[str, Any]:
     lines = _extract_lines(raw_bytes)
     window = _detect_window(lines, token)
@@ -1195,6 +1472,17 @@ def verify_log_bytes(
             expect_safearea=expect_safearea,
             expected_bottom=safearea_bottom,
             require_glayout=require_glayout,
+        )
+
+    if "v741" in modes:
+        checks["display_bl_sync_v741"] = check_display_bl_sync_v741(
+            boot_lines,
+            require_cycle=require_v741_sleep_wake,
+            allow_bypass=allow_v741_blsync_bypass,
+        )
+        checks["hall_live_poll_v741"] = check_hall_live_poll_v741(
+            boot_lines,
+            require_transition=require_v741_hall_event,
         )
 
     checks["serial_integrity"] = check_serial_integrity(
@@ -1273,7 +1561,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src.add_argument("--run-dir", type=Path, help="Trial directory containing cycle-01/serial.raw.log")
     p.add_argument(
         "--mode",
-        choices=("v740-periph", "ux-turbo", "both"),
+        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both"),
         default="both",
         help="Verification mode (default: both)",
     )
@@ -1297,6 +1585,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--baseline-reportcrash-aks", type=int, default=126)
     p.add_argument("--max-reportcrash-exec", type=int, default=5)
     p.add_argument("--max-reportcrash-aks", type=int, default=50)
+    p.add_argument("--require-v741-sleep-wake", action="store_true")
+    p.add_argument("--allow-v741-blsync-bypass", action="store_true")
+    p.add_argument("--require-v741-hall-event", action="store_true")
     return p
 
 
@@ -1316,7 +1607,14 @@ def main(argv: list[str] | None = None) -> int:
         b_live = _slice_live_to_ack(b_lines, b_win)
         baseline_exec, baseline_aks, _ = count_reportcrash_in_lines(b_live)
 
-    modes = ("v740-periph", "ux-turbo") if args.mode == "both" else (args.mode,)
+    if args.mode == "both":
+        modes = ("v740-periph", "ux-turbo")
+    elif args.mode == "v741":
+        modes = ("v740-periph", "v741")
+    elif args.mode == "v741-both":
+        modes = ("v740-periph", "ux-turbo", "v741")
+    else:
+        modes = (args.mode,)
     quiet_targets = tuple(t.strip() for t in args.quiet_targets.split(",") if t.strip())
     raw_bytes = log_path.read_bytes()
 
@@ -1338,6 +1636,9 @@ def main(argv: list[str] | None = None) -> int:
         baseline_reportcrash_aks=baseline_aks,
         max_reportcrash_exec=args.max_reportcrash_exec,
         max_reportcrash_aks=args.max_reportcrash_aks,
+        require_v741_sleep_wake=args.require_v741_sleep_wake,
+        allow_v741_blsync_bypass=args.allow_v741_blsync_bypass,
+        require_v741_hall_event=args.require_v741_hall_event,
     )
 
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
