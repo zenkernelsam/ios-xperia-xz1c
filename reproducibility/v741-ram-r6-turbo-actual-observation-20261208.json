@@ -1,0 +1,276 @@
+{
+  "report_id": "v741-ram-r6-turbo-20261208",
+  "draft_status": "AUTO_GENERATED_FROM_LOGS_ONLY",
+  "date": "2026-12-08",
+  "overall_verdict": "PASS",
+  "verifier": "verify_v740_live_suite.py",
+  "schema_version": 1,
+  "device": {
+    "model": "Sony Xperia XZ1 Compact (lilac / SO-02K)",
+    "serial": "BH905ND69G",
+    "vid": "0x1209",
+    "pid": "0x0001",
+    "max_cycles": 1,
+    "expected_pon": "0x06"
+  },
+  "rounds": {
+    "round_4_gpu_v741_turbo": {
+      "verdict": "PASS",
+      "run_dir": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\live-v741-ram-r6-turbo-20261208",
+      "token": "a3a1492689fb277e",
+      "log_bytes": 8226201,
+      "log_sha256": "dafd5f51ab9f6ab68ae51bf01c630551b47c8017b1c7a271f2f2ec153e6113d2",
+      "results_result": "PASS",
+      "results_reason": "GOALS_STABLE",
+      "final_state": null,
+      "dropped_zero": true,
+      "dropped_line": "VERMEER DEBUG: K70DBG004 events=12236 tx=8221638 rx=42 log=8221638 dropped=0",
+      "gpu_telemetry": {
+        "m6_rt_line": "|backboardd| SWEET METAL M6 RT mode=gallium cg=18 ce=0 cfb=0 rg=48 re=0 rfb=0 rdfb=0 c_ok=18/18 r_px=77/77 blit=21/21 fsn=1 fb=air:0,blend:0,depth:0,msaa:0,cull:0",
+        "m7_sys_line": "|backboardd| SWEET METAL M7 SYS mode=gallium p=backboardd sc_g=0 sc_fb=0 sr_g=0 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
+        "m5_compute_line": "|backboardd| SWEET GALLIUM M5 COMPUTE pol=1(gallium) ready=0 drv=FD540 comp=0 alloc=0 disp=0 match=64/64 guard=16/16 out=107,108,109,170 seq=379 cus=18100 dus=5252 probe=1 fb=1",
+        "m5_r3_gfx_line": "|backboardd| SWEET GALLIUM M5-R3 GFX gfx_rc=0 vs_us=4968 fs_us=4827 px_match=5/5 center_rgba=129,126,127,255 drv=FD540",
+        "ca_matrix_end_line": "|backboardd| SWEET CA MATRIX END result=0 phases=6 checked_bytes=1536 guard_bytes=192 context_disposed=1 production_GLI=1 matrix_slots=2",
+        "glayout_end_line": "|SpringBoard| SWEET GLAYOUT END rev=4 visited=936 recorded=156 grids=3 refused=0 truncated=0 write_failures=0 tree_nodes=936 owners=14"
+      },
+      "v741_metrics": {
+        "periph_iokit_services": {
+          "registration": {
+            "dt_hap": 1,
+            "hap": 1,
+            "rgb": 1,
+            "hall": 1
+          },
+          "haptics_probe_count": 0,
+          "rgb_probe_count": 0,
+          "dt_haptics_miss_count": 0
+        },
+        "backlight_v740": {
+          "registered": true,
+          "range_max": 2048,
+          "ceiling": 2048,
+          "observed_sinks": [
+            3
+          ],
+          "sinks7_accepted": false,
+          "sinks_accepted": true,
+          "selftest_steps": 2,
+          "wled_samples": 1,
+          "set_properties_count": 1,
+          "fade_transitions": 0,
+          "zero_duty_off_observed": false,
+          "off_to_wake_transitions": 0
+        },
+        "sweet_battery_v740": {
+          "measured_count": 1,
+          "smb2_diag_count": 1,
+          "inhibit_charge_full1_verified": false,
+          "latest_percent": 97,
+          "latest_st1": "0x46",
+          "latest_st2": "0x00",
+          "latest_full": 0,
+          "latest_smb2": {
+            "st3": "0x00",
+            "st4": "0x00",
+            "st7": "0x00",
+            "cfg2": "0x00"
+          }
+        },
+        "touch_rmi4_v740": {
+          "fast_boot_sweep_skipped": true,
+          "debug_sweep_line_count": 0,
+          "poll_ms": 8,
+          "idle_skip": 1,
+          "hb_skip": 12,
+          "estimated_active_hz": 102.0,
+          "controller_ready": true
+        },
+        "fb_refresh_30hz": {
+          "observed_hz": [
+            30
+          ],
+          "target_30hz_confirmed": true,
+          "sweetfb_hz10_present": false
+        },
+        "touch_fast_delay": {
+          "observed_delay_s": [
+            10
+          ],
+          "cmdline_delay_s": [
+            10
+          ],
+          "max_allowed_delay_s": 15
+        },
+        "quiet_stub_and_reportcrash": {
+          "quiet_stub_total_hits": 34,
+          "silenced_target_procs": [
+            "KonaSynthesizer",
+            "MacinTalkAUSP",
+            "SiriTTSSynthesizerAU",
+            "assetsd",
+            "bluetoothd",
+            "fairplayd.H2"
+          ],
+          "non_target_hits": [
+            "ReportCrash"
+          ],
+          "reportcrash_exec_count": 3,
+          "reportcrash_aks_count": 0,
+          "baseline_reportcrash_exec": 10,
+          "baseline_reportcrash_aks": 126,
+          "reportcrash_exec_reduction_pct": 70.0,
+          "reportcrash_aks_reduction_pct": 100.0
+        },
+        "geo_safearea_and_glayout": {
+          "safearea_active": false,
+          "safearea_mode": null,
+          "safearea_narrowed_20_0_0_0": false,
+          "observed_windows": [
+            [
+              38.0,
+              0.0,
+              29.0,
+              0.0
+            ],
+            [
+              38.0,
+              0.0,
+              29.0,
+              0.0
+            ],
+            [
+              38.0,
+              0.0,
+              29.0,
+              0.0
+            ],
+            [
+              38.0,
+              0.0,
+              29.0,
+              0.0
+            ],
+            [
+              38.0,
+              0.0,
+              29.0,
+              0.0
+            ],
+            [
+              38.0,
+              0.0,
+              29.0,
+              0.0
+            ],
+            [
+              38.0,
+              0.0,
+              29.0,
+              0.0
+            ],
+            [
+              38.0,
+              0.0,
+              29.0,
+              0.0
+            ],
+            [
+              38.0,
+              0.0,
+              29.0,
+              0.0
+            ],
+            [
+              38.0,
+              0.0,
+              29.0,
+              0.0
+            ],
+            [
+              38.0,
+              0.0,
+              29.0,
+              0.0
+            ],
+            [
+              38.0,
+              0.0,
+              29.0,
+              0.0
+            ],
+            [
+              38.0,
+              0.0,
+              29.0,
+              0.0
+            ],
+            [
+              38.0,
+              0.0,
+              29.0,
+              0.0
+            ],
+            [
+              38.0,
+              0.0,
+              29.0,
+              0.0
+            ],
+            [
+              38.0,
+              0.0,
+              29.0,
+              0.0
+            ]
+          ],
+          "glayout_rev": 4,
+          "glayout_rows5_valid": true
+        },
+        "display_bl_sync_v741": {
+          "blsync_bypassed": false,
+          "display_off_events": 0,
+          "display_on_events": 1,
+          "sync_events": 0,
+          "sleep_sync_ok": 0,
+          "wake_sync_ok": 0,
+          "max_sleeps": 0,
+          "max_wakes": 0,
+          "max_faults": 0,
+          "uncertain_events": 0,
+          "sleep_wake_cycle_verified": false
+        },
+        "hall_live_poll_v741": {
+          "hall_registered": true,
+          "transition_events": 0,
+          "stopped_events": 0,
+          "bad_cfg_values": [],
+          "latest_lid_closed": null,
+          "max_transitions": 0,
+          "max_poll_ok": 0
+        },
+        "serial_integrity": {
+          "vermeer_status_count": 2,
+          "max_dropped": 0,
+          "dropped_zero": true,
+          "scoped_lines_checked": 103,
+          "scoped_max_line_bytes": 152,
+          "legacy_battery_max_bytes": 184,
+          "max_line_bytes_limit": 180,
+          "over_limit_count": 0
+        }
+      },
+      "return_evidence": {
+        "complete": true,
+        "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+        "marker_positions": [
+          51377,
+          51391,
+          51453,
+          51455
+        ],
+        "final_reset_marker_seen": true
+      }
+    }
+  },
+  "regressions": []
+}
