@@ -27,7 +27,11 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#if !defined(KERNEL) && !defined(XNU_KERNEL_PRIVATE)
 #include <stdio.h>
+#else
+#include <libkern/libkern.h>
+#endif
 #include <string.h>
 
 #ifdef __cplusplus

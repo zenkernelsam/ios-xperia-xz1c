@@ -226,7 +226,7 @@ diff -ruN a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPer
 diff -ruN a/iokit/Kernel/arm/LilacTsensCore.h b/iokit/Kernel/arm/LilacTsensCore.h
 --- a/iokit/Kernel/arm/LilacTsensCore.h	1970-01-01 08:00:00.000000000 +0800
 +++ b/iokit/Kernel/arm/LilacTsensCore.h	2026-12-08 23:33:53.000000000 +0800
-@@ -0,0 +1,387 @@
+@@ -0,0 +1,391 @@
 +/* SPDX-License-Identifier: BSD-2-Clause
 + * v742 F1 Non-Frozen Peripheral Prototype Core:
 + *   LilacThermalService — MSM8998 TSENS v2.3.x Strictly Read-Only MMIO Telemetry
@@ -256,7 +256,11 @@ diff -ruN a/iokit/Kernel/arm/LilacTsensCore.h b/iokit/Kernel/arm/LilacTsensCore.
 +#include <stdbool.h>
 +#include <stddef.h>
 +#include <stdint.h>
++#if !defined(KERNEL) && !defined(XNU_KERNEL_PRIVATE)
 +#include <stdio.h>
++#else
++#include <libkern/libkern.h>
++#endif
 +#include <string.h>
 +
 +#ifdef __cplusplus
