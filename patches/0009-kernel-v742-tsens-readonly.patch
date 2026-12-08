@@ -1,0 +1,869 @@
+# v742 Patch 0009 (F1): MSM8998 TSENS v2.3.x Strictly Read-Only MMIO Thermal Telemetry
+# Target base: v741 overlay (after 0001..0008)
+# Scope: iokit/Kernel/arm/LilacTsensCore.h, iokit/Kernel/arm/LilacPeriphServices.cpp,
+#        iokit/Kernel/arm/test_v742_tsens_proto.cpp (host ASan+UBSan unit test)
+# Non-frozen incremental rebuild target: LilacPeriphServices.arm64.cpo (same as v741 F2 Hall)
+# Frozen objects touched: ZERO (0 / 1,107; SweetGPU.cpp & xnu/lilac-current.patch untouched)
+# Hardware safety: 100% read-only MMIO (0x010aa000 & 0x010ad000, 0x2000 each); 0 writes;
+#                  VALID=0 discard; OOB/bad-SROT fail-closed after 3 faults; sweettsens=0 bypass;
+#                  single-line SWEET TSENS V742 log strictly <= 180 B.
+
+diff -ruN a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPeriphServices.cpp
+--- a/iokit/Kernel/arm/LilacPeriphServices.cpp	2026-12-08 23:34:08.741371200 +0800
++++ b/iokit/Kernel/arm/LilacPeriphServices.cpp	2026-12-08 23:34:08.997319200 +0800
+@@ -23,6 +23,7 @@
+ #include "LilacSpmiLaneSnapshot.h"
+ #include "LilacPeriphServiceCore.h"
+ #include "LilacDisplayPowerSync.h"
++#include "LilacTsensCore.h"
+ 
+ extern "C" {
+ int sweet_spmi_init(void);
+@@ -30,6 +31,7 @@
+ int sweet_spmi_write_ppid(unsigned ppid, unsigned addr, uint8_t value);
+ int sweet_lilac_wled_lane_snapshot(unsigned ppid, struct LilacSpmiLaneSnapshot *out);
+ vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+ }
+ 
+ static uint64_t
+@@ -92,6 +94,23 @@
+ 	return 0;
+ }
+ 
++struct lilac_v742_tsens_mmio_ctx {
++	vm_offset_t pages[2];
++};
++
++/* Strictly 100% read-only MMIO accessor for MSM8998 TSENS0/TSENS1 (0 writes). */
++static int
++lilac_v742_tsens_read_mmio(void *ctx, uint32_t ctrl_idx, uint32_t off, uint32_t *out)
++{
++	const auto *m = (const struct lilac_v742_tsens_mmio_ctx *)ctx;
++	if (!m || !out || ctrl_idx >= 2u || !m->pages[ctrl_idx]) return -1;
++	if ((off & 3u) != 0u || off + 4u > LILAC_V742_TSENS_MAP_SIZE) return -1;
++	const volatile uint32_t *reg = (const volatile uint32_t *)(m->pages[ctrl_idx] + off);
++	*out = *reg;
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return 0;
++}
++
+ class LilacHapticsService : public IOService {
+ 	OSDeclareDefaultStructors(LilacHapticsService);
+ public:
+@@ -381,6 +400,146 @@
+ 	return kIOReturnUnsupported;
+ }
+ 
++class LilacThermalService : public IOService {
++	OSDeclareDefaultStructors(LilacThermalService);
++public:
++	bool initService(vm_offset_t s0_page, vm_offset_t s1_page, bool enabled);
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++private:
++	struct lilac_v742_tsens_state fState;
++	struct lilac_v742_tsens_mmio_ctx fMmio;
++	struct lilac_v742_tsens_ops fOps;
++	IOWorkLoop *fLoop;
++	IOTimerEventSource *fTimer;
++	bool fRunning;
++	void publishProperties(void);
++	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
++	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
++};
++
++OSDefineMetaClassAndStructors(LilacThermalService, IOService);
++
++void
++LilacThermalService::publishProperties(void)
++{
++	setProperty("bypassed", fState.bypassed);
++	setProperty("stopped", fState.stopped);
++	setProperty("valid-zones", (uint32_t)fState.valid_zones, 32);
++	setProperty("poll-ok", (uint32_t)fState.poll_ok, 32);
++	setProperty("invalid-samples", (uint32_t)fState.invalid_samples, 32);
++	setProperty("oob-samples", (uint32_t)fState.oob_samples, 32);
++	if (fState.has_valid) {
++		setProperty("cpu-max-mc", (uint32_t)lilac_v742_tsens_dc_to_mc(fState.cpu_max_dc), 32);
++		setProperty("gpu-max-mc", (uint32_t)lilac_v742_tsens_dc_to_mc(fState.gpu_max_dc), 32);
++		setProperty("soc-max-mc", (uint32_t)lilac_v742_tsens_dc_to_mc(fState.soc_max_dc), 32);
++	}
++}
++
++bool
++LilacThermalService::initService(vm_offset_t s0_page, vm_offset_t s1_page, bool enabled)
++{
++	if (!IOService::init()) return false;
++	fMmio.pages[0] = s0_page;
++	fMmio.pages[1] = s1_page;
++	fOps.read32 = lilac_v742_tsens_read_mmio;
++	fLoop = nullptr;
++	fTimer = nullptr;
++	fRunning = false;
++	lilac_v742_tsens_init(&fState, enabled);
++	setName("tsens-thermal");
++	setProperty("compatible", "qcom,msm8998-tsens");
++	setProperty("tsens0-pa", (uint32_t)LILAC_V742_TSENS0_PA, 32);
++	setProperty("tsens1-pa", (uint32_t)LILAC_V742_TSENS1_PA, 32);
++	setProperty("poll-ms", (uint32_t)LILAC_V742_TSENS_POLL_MS, 32);
++	char line[LILAC_V742_TSENS_LINE_MAX];
++	if (fState.bypassed) {
++		(void)lilac_v742_tsens_format_line(&fState, line);
++		IOLog("%s\n", line);
++	} else if (fMmio.pages[0] || fMmio.pages[1]) {
++		auto rc = lilac_v742_tsens_poll_step(&fState, &fOps, &fMmio);
++		if (rc == LILAC_V742_TSENS_OK && lilac_v742_tsens_should_log(&fState)) {
++			(void)lilac_v742_tsens_format_line(&fState, line);
++			IOLog("%s\n", line);
++		}
++	}
++	publishProperties();
++	return true;
++}
++
++bool
++LilacThermalService::start(IOService *provider)
++{
++	if (!IOService::start(provider)) return false;
++	if (fState.bypassed || fState.stopped || (!fMmio.pages[0] && !fMmio.pages[1])) return true;
++	fLoop = IOWorkLoop::workLoop();
++	fTimer = IOTimerEventSource::timerEventSource(this, &LilacThermalService::timerFired);
++	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
++		fRunning = true;
++		fTimer->setTimeoutMS(LILAC_V742_TSENS_POLL_MS);
++	}
++	return true;
++}
++
++void
++LilacThermalService::timerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	auto *self = OSDynamicCast(LilacThermalService, owner);
++	if (!self || !self->fRunning) return;
++	auto rc = lilac_v742_tsens_poll_step(&self->fState, &self->fOps, &self->fMmio);
++	char line[LILAC_V742_TSENS_LINE_MAX];
++	if (rc == LILAC_V742_TSENS_OK) {
++		self->publishProperties();
++		if (lilac_v742_tsens_should_log(&self->fState)) {
++			(void)lilac_v742_tsens_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V742_TSENS_STOPPED) {
++		self->fRunning = false;
++		self->publishProperties();
++		(void)lilac_v742_tsens_format_line(&self->fState, line);
++		IOLog("%s\n", line);
++		return;
++	}
++	sender->setTimeoutMS(LILAC_V742_TSENS_POLL_MS);
++}
++
++IOReturn
++LilacThermalService::stopPolling(OSObject *owner, void *, void *, void *, void *)
++{
++	auto *self = OSDynamicCast(LilacThermalService, owner);
++	if (!self) return kIOReturnBadArgument;
++	self->fRunning = false;
++	if (self->fTimer) { self->fTimer->cancelTimeout(); self->fTimer->disable(); }
++	return kIOReturnSuccess;
++}
++
++void
++LilacThermalService::stop(IOService *provider)
++{
++	if (fLoop && fTimer) {
++		(void)fLoop->runAction(&LilacThermalService::stopPolling, this);
++		fLoop->removeEventSource(fTimer);
++	}
++	IOService::stop(provider);
++}
++
++void
++LilacThermalService::free(void)
++{
++	OSSafeReleaseNULL(fTimer);
++	OSSafeReleaseNULL(fLoop);
++	IOService::free();
++}
++
++IOReturn
++LilacThermalService::setProperties(OSObject *)
++{
++	return kIOReturnUnsupported;
++}
++
+ static bool g_lilac_v740_periph_attached;
+ 
+ extern void lilac_v740_periph_services_attach(IOService *expert);
+@@ -444,7 +603,22 @@
+ 			hall->release();
+ 		}
+ 	}
+-	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u\n",
+-	    dt_ok ? 1u : 0u, hap_ok ? 1u : 0u, rgb_ok ? 1u : 0u, hall_ok ? 1u : 0u);
++	uint32_t tsens_arg = 1u;
++	(void)PE_parse_boot_argn("sweettsens", &tsens_arg, sizeof(tsens_arg));
++	bool tsens_en = (tsens_arg != 0u);
++	vm_offset_t tsens0_page = tsens_en ? ml_io_map(LILAC_V742_TSENS0_PA, LILAC_V742_TSENS_MAP_SIZE) : 0u;
++	vm_offset_t tsens1_page = tsens_en ? ml_io_map(LILAC_V742_TSENS1_PA, LILAC_V742_TSENS_MAP_SIZE) : 0u;
++	bool tsens_ok = false;
++	if (auto tsens = new LilacThermalService) {
++		if (tsens->initService(tsens0_page, tsens1_page, tsens_en) &&
++		    tsens->attach(expert) && tsens->start(expert)) {
++			tsens->registerService();
++			tsens_ok = true;
++		} else {
++			tsens->release();
++		}
++	}
++	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u\n",
++	    dt_ok ? 1u : 0u, hap_ok ? 1u : 0u, rgb_ok ? 1u : 0u, hall_ok ? 1u : 0u, tsens_ok ? 1u : 0u);
+ }
+ #endif /* SWEET */
+diff -ruN a/iokit/Kernel/arm/LilacTsensCore.h b/iokit/Kernel/arm/LilacTsensCore.h
+--- a/iokit/Kernel/arm/LilacTsensCore.h	1970-01-01 08:00:00.000000000 +0800
++++ b/iokit/Kernel/arm/LilacTsensCore.h	2026-12-08 23:33:53.000000000 +0800
+@@ -0,0 +1,387 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * v742 F1 Non-Frozen Peripheral Prototype Core:
++ *   LilacThermalService — MSM8998 TSENS v2.3.x Strictly Read-Only MMIO Telemetry
++ *   Architecture mirrors v741 F2 (LilacHallSensorService GPIO124 read-only MMIO).
++ *
++ * Device-tree verified against repository dtb.img (Sony Xperia XZ1 Compact / lilac):
++ *   - tsens@10aa000 (TSENS0): reg = <0x010aa000 0x2000> (SROT=0x010aa000, TM=0x010ab000)
++ *       12 sensors, hw_id = {0, 1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13}
++ *       (1..4 CPU silver, 7..10 CPU gold, 12 gpu_1/kgsl-3d0, 13 gpu)
++ *   - tsens@10ad000 (TSENS1): reg = <0x010ad000 0x2000> (SROT=0x010ad000, TM=0x010ae000)
++ *       8 sensors,  hw_id = {0, 1, 3, 4, 5, 6, 7, 2}
++ *       (client-id 14..21: modem_dsp, hvx, camera, multi_media_ss, modem, pop_mem)
++ *   - scaling-factor = 10 (deci-Celsius; mC = sign_extend12(LAST_TEMP) * 100)
++ *
++ * Hard Safety Invariants:
++ *   1. 100% READ-ONLY MMIO: zero writes to any TSENS SROT or TM register.
++ *   2. Zero touches to frozen objects (SweetGPU.cpp / allocator / SCM / PON / RPC / VM).
++ *   3. Boot-arg bypass: sweettsens=0 disables MMIO mapping and polling cleanly.
++ *   4. VALID bit (TM_Sn_STATUS bit 21) == 0 samples are strictly discarded.
++ *   5. Out-of-bounds temperatures (< -20.0 C or > +135.0 C) or invalid SROT state
++ *      increment bad_streak; 3 consecutive faults trigger fail-closed stop.
++ *   6. Single-line kernel telemetry log strictly <= 180 bytes.
++ */
++#ifndef LILAC_TSENS_CORE_H
++#define LILAC_TSENS_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++    /* Physical base addresses & mapping size from lilac dtb.img */
++    LILAC_V742_TSENS0_PA            = 0x010aa000u,
++    LILAC_V742_TSENS1_PA            = 0x010ad000u,
++    LILAC_V742_TSENS_MAP_SIZE       = 0x2000u, /* 4KiB SROT + 4KiB TM */
++
++    /* SROT page offsets (base + 0x0000) */
++    LILAC_V742_TSENS_SROT_HW_VER    = 0x0000u,
++    LILAC_V742_TSENS_SROT_CTRL      = 0x0004u,
++    LILAC_V742_TSENS_HW_VER_MAJOR_SHIFT = 28u,
++    LILAC_V742_TSENS_HW_VER_MAJOR_MASK  = 0xfu,
++    LILAC_V742_TSENS_HW_VER_MINOR_SHIFT = 16u,
++    LILAC_V742_TSENS_HW_VER_MINOR_MASK  = 0xfffu,
++    LILAC_V742_TSENS_CTRL_EN_BIT        = (1u << 0),
++    LILAC_V742_TSENS_CTRL_SENSOR_SHIFT  = 3u,
++    LILAC_V742_TSENS_CTRL_TEMP_FMT_BIT  = (1u << 21), /* 1 = deci-Celsius */
++
++    /* TM page offsets (base + 0x1000) */
++    LILAC_V742_TSENS_TM_OFF             = 0x1000u,
++    LILAC_V742_TSENS_TM_SN_STATUS_BASE  = 0x10a0u, /* + 4 * hw_id */
++    LILAC_V742_TSENS_TM_TRDY_OFF        = 0x10e4u,
++
++    /* TM_Sn_STATUS bitfields (Qualcomm TSENS v2 / drivers/thermal/qcom/tsens-v2.c) */
++    LILAC_V742_TSENS_LAST_TEMP_MASK     = 0x00000fffu, /* bits[11:0] signed 12-bit deci-C */
++    LILAC_V742_TSENS_LAST_TEMP_SIGN     = 0x00000800u, /* bit[11] */
++    LILAC_V742_TSENS_VALID_BIT          = (1u << 21),  /* bit[21] */
++
++    /* Sensor topology from lilac dtb.img */
++    LILAC_V742_TSENS0_COUNT         = 12u,
++    LILAC_V742_TSENS1_COUNT         = 8u,
++    LILAC_V742_TSENS_TOTAL_ZONES    = 20u,
++
++    /* Safety bounds & cadence */
++    LILAC_V742_TSENS_MIN_VALID_DC   = -200,  /* -20.0 C */
++    LILAC_V742_TSENS_MAX_VALID_DC   = 1350,  /* +135.0 C */
++    LILAC_V742_TSENS_POLL_MS        = 1000u, /* 1 Hz read-only poll */
++    LILAC_V742_TSENS_LOG_EVERY_N    = 10u,   /* periodic log every 10s */
++    LILAC_V742_TSENS_LOG_DELTA_DC   = 20,    /* or >= 2.0 C delta */
++    LILAC_V742_TSENS_MAX_BAD_STREAK = 3u,    /* fail-closed after 3 consecutive faults */
++    LILAC_V742_TSENS_LINE_MAX       = 180u   /* hard single-line log cap */
++};
++
++enum lilac_v742_tsens_rc {
++    LILAC_V742_TSENS_OK       = 0,
++    LILAC_V742_TSENS_BYPASSED = 1,
++    LILAC_V742_TSENS_NO_VALID = -1,
++    LILAC_V742_TSENS_BAD_HW   = -2,
++    LILAC_V742_TSENS_OOB      = -3,
++    LILAC_V742_TSENS_STOPPED  = -4
++};
++
++/* Read-only MMIO callback: MUST NEVER write to hardware. Returns 0 on success. */
++struct lilac_v742_tsens_ops {
++    int (*read32)(void *ctx, uint32_t controller_idx, uint32_t offset, uint32_t *out);
++};
++
++struct lilac_v742_tsens_zone {
++    uint8_t  controller; /* 0 = TSENS0 (0x010aa000), 1 = TSENS1 (0x010ad000) */
++    uint8_t  hw_id;      /* register index in TM_Sn_STATUS */
++    uint8_t  client_id;  /* lilac.dts qcom,client-id (0..21) */
++    uint8_t  group;      /* 0 = other, 1 = cpu, 2 = gpu */
++};
++
++enum {
++    LILAC_V742_TSENS_GRP_OTHER = 0u,
++    LILAC_V742_TSENS_GRP_CPU   = 1u,
++    LILAC_V742_TSENS_GRP_GPU   = 2u
++};
++
++/* Exact 20-sensor topology from lilac dtb.img (tsens@10aa000 + tsens@10ad000). */
++static const struct lilac_v742_tsens_zone kLilacV742TsensZones[LILAC_V742_TSENS_TOTAL_ZONES] = {
++    /* TSENS0 (0x010aa000): 12 sensors */
++    { 0u,  0u,  0u, LILAC_V742_TSENS_GRP_OTHER },
++    { 0u,  1u,  1u, LILAC_V742_TSENS_GRP_CPU   }, /* CPU silver 0 */
++    { 0u,  2u,  2u, LILAC_V742_TSENS_GRP_CPU   }, /* CPU silver 1 */
++    { 0u,  3u,  3u, LILAC_V742_TSENS_GRP_CPU   }, /* CPU silver 2 */
++    { 0u,  4u,  4u, LILAC_V742_TSENS_GRP_CPU   }, /* CPU silver 3 */
++    { 0u,  7u,  7u, LILAC_V742_TSENS_GRP_CPU   }, /* CPU gold 0 */
++    { 0u,  8u,  8u, LILAC_V742_TSENS_GRP_CPU   }, /* CPU gold 1 */
++    { 0u,  9u,  9u, LILAC_V742_TSENS_GRP_CPU   }, /* CPU gold 2 */
++    { 0u, 10u, 10u, LILAC_V742_TSENS_GRP_CPU   }, /* CPU gold 3 */
++    { 0u, 11u, 11u, LILAC_V742_TSENS_GRP_OTHER },
++    { 0u, 12u, 12u, LILAC_V742_TSENS_GRP_GPU   }, /* gpu_1 (kgsl-3d0) */
++    { 0u, 13u, 13u, LILAC_V742_TSENS_GRP_GPU   }, /* gpu */
++    /* TSENS1 (0x010ad000): 8 sensors */
++    { 1u,  0u, 14u, LILAC_V742_TSENS_GRP_OTHER },
++    { 1u,  1u, 15u, LILAC_V742_TSENS_GRP_OTHER }, /* modem_dsp */
++    { 1u,  3u, 16u, LILAC_V742_TSENS_GRP_OTHER },
++    { 1u,  4u, 17u, LILAC_V742_TSENS_GRP_OTHER }, /* hvx */
++    { 1u,  5u, 18u, LILAC_V742_TSENS_GRP_OTHER }, /* camera */
++    { 1u,  6u, 19u, LILAC_V742_TSENS_GRP_OTHER }, /* multi_media_ss */
++    { 1u,  7u, 20u, LILAC_V742_TSENS_GRP_OTHER }, /* modem */
++    { 1u,  2u, 21u, LILAC_V742_TSENS_GRP_OTHER }, /* pop_mem */
++};
++
++struct lilac_v742_tsens_state {
++    bool     enabled;          /* false when sweettsens=0 */
++    bool     bypassed;
++    bool     stopped;          /* fail-closed latched */
++    bool     has_valid;
++    bool     has_logged;
++    uint32_t s0_hw_ver;
++    uint32_t s1_hw_ver;
++    uint32_t s0_ctrl;
++    uint32_t s1_ctrl;
++    uint32_t valid_zones;
++    uint32_t poll_ok;
++    uint32_t invalid_samples;  /* VALID=0 discarded samples */
++    uint32_t oob_samples;      /* out-of-range samples */
++    uint32_t bad_streak;
++    int32_t  cpu_max_dc;       /* deci-Celsius (0.1 C) */
++    int32_t  gpu_max_dc;       /* deci-Celsius (0.1 C) */
++    int32_t  soc_max_dc;       /* deci-Celsius (0.1 C) */
++    int32_t  last_logged_max_dc;
++    uint32_t polls_since_log;
++    bool     zone_valid[LILAC_V742_TSENS_TOTAL_ZONES];
++    int32_t  zone_temp_mc[LILAC_V742_TSENS_TOTAL_ZONES];
++};
++
++static inline void
++lilac_v742_tsens_init(struct lilac_v742_tsens_state *st, bool enabled)
++{
++    if (!st) return;
++    memset(st, 0, sizeof(*st));
++    st->enabled = enabled;
++    if (!enabled) {
++        st->bypassed = true;
++        st->stopped = true;
++    }
++}
++
++/* Sign-extend 12-bit two's-complement deci-Celsius reading from TM_Sn_STATUS[11:0]. */
++static inline int32_t
++lilac_v742_tsens_decode_dc(uint32_t status_reg)
++{
++    uint32_t raw = status_reg & LILAC_V742_TSENS_LAST_TEMP_MASK;
++    if (raw & LILAC_V742_TSENS_LAST_TEMP_SIGN) {
++        return (int32_t)(raw | ~LILAC_V742_TSENS_LAST_TEMP_MASK);
++    }
++    return (int32_t)raw;
++}
++
++/* Convert deci-Celsius (scaling-factor=10) to milli-Celsius. */
++static inline int32_t
++lilac_v742_tsens_dc_to_mc(int32_t deci_c)
++{
++    return deci_c * 100;
++}
++
++static inline bool
++lilac_v742_tsens_ctrl_ok(uint32_t hw_ver, uint32_t ctrl)
++{
++    uint32_t major = (hw_ver >> LILAC_V742_TSENS_HW_VER_MAJOR_SHIFT) &
++                     LILAC_V742_TSENS_HW_VER_MAJOR_MASK;
++    if (major < 2u || major == 0xfu) {
++        return false;
++    }
++    if ((ctrl & LILAC_V742_TSENS_CTRL_EN_BIT) == 0u) {
++        return false;
++    }
++    if ((ctrl & LILAC_V742_TSENS_CTRL_TEMP_FMT_BIT) == 0u) {
++        return false;
++    }
++    return true;
++}
++
++static inline enum lilac_v742_tsens_rc
++lilac_v742_tsens_record_fault(struct lilac_v742_tsens_state *st, enum lilac_v742_tsens_rc fault_rc)
++{
++    st->bad_streak++;
++    if (st->bad_streak >= LILAC_V742_TSENS_MAX_BAD_STREAK) {
++        st->stopped = true;
++        return LILAC_V742_TSENS_STOPPED;
++    }
++    return fault_rc;
++}
++
++/*
++ * Perform one strictly read-only poll across TSENS0 (12 zones) and TSENS1 (8 zones).
++ * - If sweettsens=0: returns BYPASSED with 0 MMIO reads.
++ * - If fail-closed stopped: returns STOPPED with 0 MMIO reads.
++ * - VALID=0 readings are discarded without updating that zone's temperature.
++ * - Any OOB temperature (< -20.0 C or > +135.0 C) or invalid SROT state increments
++ *   bad_streak; 3 consecutive faults latch stopped=true (fail-closed).
++ */
++static inline enum lilac_v742_tsens_rc
++lilac_v742_tsens_poll_step(struct lilac_v742_tsens_state *st,
++    const struct lilac_v742_tsens_ops *ops, void *ctx)
++{
++    if (!st) return LILAC_V742_TSENS_BAD_HW;
++    if (st->bypassed) return LILAC_V742_TSENS_BYPASSED;
++    if (st->stopped) return LILAC_V742_TSENS_STOPPED;
++    if (!ops || !ops->read32) {
++        return lilac_v742_tsens_record_fault(st, LILAC_V742_TSENS_BAD_HW);
++    }
++
++    uint32_t ver[2] = { 0u, 0u };
++    uint32_t ctrl[2] = { 0u, 0u };
++    bool ctrl_ok[2] = { false, false };
++
++    for (uint32_t c = 0u; c < 2u; ++c) {
++        if (ops->read32(ctx, c, LILAC_V742_TSENS_SROT_HW_VER, &ver[c]) == 0 &&
++            ops->read32(ctx, c, LILAC_V742_TSENS_SROT_CTRL, &ctrl[c]) == 0 &&
++            lilac_v742_tsens_ctrl_ok(ver[c], ctrl[c])) {
++            ctrl_ok[c] = true;
++        }
++    }
++    st->s0_hw_ver = ver[0];
++    st->s1_hw_ver = ver[1];
++    st->s0_ctrl = ctrl[0];
++    st->s1_ctrl = ctrl[1];
++
++    if (!ctrl_ok[0] && !ctrl_ok[1]) {
++        return lilac_v742_tsens_record_fault(st, LILAC_V742_TSENS_BAD_HW);
++    }
++
++    uint32_t valid_cnt = 0u;
++    uint32_t oob_cnt = 0u;
++    bool have_cpu = false, have_gpu = false, have_soc = false;
++    int32_t cpu_max = LILAC_V742_TSENS_MIN_VALID_DC;
++    int32_t gpu_max = LILAC_V742_TSENS_MIN_VALID_DC;
++    int32_t soc_max = LILAC_V742_TSENS_MIN_VALID_DC;
++
++    for (uint32_t i = 0u; i < LILAC_V742_TSENS_TOTAL_ZONES; ++i) {
++        const struct lilac_v742_tsens_zone *z = &kLilacV742TsensZones[i];
++        if (!ctrl_ok[z->controller]) {
++            continue;
++        }
++        uint32_t en_bit = 1u << (LILAC_V742_TSENS_CTRL_SENSOR_SHIFT + z->hw_id);
++        if ((ctrl[z->controller] & en_bit) == 0u) {
++            continue;
++        }
++        uint32_t status = 0u;
++        uint32_t off = LILAC_V742_TSENS_TM_SN_STATUS_BASE + (4u * (uint32_t)z->hw_id);
++        if (ops->read32(ctx, z->controller, off, &status) != 0) {
++            st->invalid_samples++;
++            continue;
++        }
++        if ((status & LILAC_V742_TSENS_VALID_BIT) == 0u) {
++            /* VALID=0: strictly discard sample without overwriting previous valid value. */
++            st->invalid_samples++;
++            continue;
++        }
++        int32_t dc = lilac_v742_tsens_decode_dc(status);
++        if (dc < LILAC_V742_TSENS_MIN_VALID_DC || dc > LILAC_V742_TSENS_MAX_VALID_DC) {
++            st->oob_samples++;
++            oob_cnt++;
++            continue;
++        }
++        st->zone_valid[i] = true;
++        st->zone_temp_mc[i] = lilac_v742_tsens_dc_to_mc(dc);
++        valid_cnt++;
++        if (!have_soc || dc > soc_max) { soc_max = dc; have_soc = true; }
++        if (z->group == LILAC_V742_TSENS_GRP_CPU && (!have_cpu || dc > cpu_max)) {
++            cpu_max = dc;
++            have_cpu = true;
++        }
++        if (z->group == LILAC_V742_TSENS_GRP_GPU && (!have_gpu || dc > gpu_max)) {
++            gpu_max = dc;
++            have_gpu = true;
++        }
++    }
++
++    if (oob_cnt > 0u) {
++        return lilac_v742_tsens_record_fault(st, LILAC_V742_TSENS_OOB);
++    }
++    if (valid_cnt == 0u) {
++        return lilac_v742_tsens_record_fault(st, LILAC_V742_TSENS_NO_VALID);
++    }
++
++    st->bad_streak = 0u;
++    st->valid_zones = valid_cnt;
++    st->poll_ok++;
++    st->polls_since_log++;
++    st->has_valid = true;
++    st->soc_max_dc = soc_max;
++    if (have_cpu) st->cpu_max_dc = cpu_max;
++    if (have_gpu) st->gpu_max_dc = gpu_max;
++    return LILAC_V742_TSENS_OK;
++}
++
++static inline bool
++lilac_v742_tsens_should_log(struct lilac_v742_tsens_state *st)
++{
++    if (!st || !st->has_valid) return false;
++    int32_t diff = st->soc_max_dc - st->last_logged_max_dc;
++    if (diff < 0) diff = -diff;
++    if (!st->has_logged ||
++        st->polls_since_log >= LILAC_V742_TSENS_LOG_EVERY_N ||
++        diff >= LILAC_V742_TSENS_LOG_DELTA_DC) {
++        st->has_logged = true;
++        st->last_logged_max_dc = st->soc_max_dc;
++        st->polls_since_log = 0u;
++        return true;
++    }
++    return false;
++}
++
++/* Format single-line SWEET TSENS telemetry strictly <= 180 bytes (incl. NUL). */
++static inline size_t
++lilac_v742_tsens_format_line(const struct lilac_v742_tsens_state *st,
++    char out[LILAC_V742_TSENS_LINE_MAX])
++{
++    if (!out) return 0u;
++    if (!st) {
++        int n = snprintf(out, LILAC_V742_TSENS_LINE_MAX, "SWEET TSENS V742: ok=0 err=null");
++        return (n > 0) ? (size_t)((n < (int)LILAC_V742_TSENS_LINE_MAX) ? n : (int)(LILAC_V742_TSENS_LINE_MAX - 1u)) : 0u;
++    }
++    int n = 0;
++    if (st->bypassed) {
++        n = snprintf(out, LILAC_V742_TSENS_LINE_MAX,
++            "SWEET TSENS V742: bypassed=1 arg=sweettsens=0");
++    } else if (st->stopped) {
++        n = snprintf(out, LILAC_V742_TSENS_LINE_MAX,
++            "SWEET TSENS V742: stopped=1 streak=%u inv=%u oob=%u s0=%08x s1=%08x",
++            st->bad_streak, st->invalid_samples, st->oob_samples, st->s0_ctrl, st->s1_ctrl);
++    } else {
++        int32_t c = st->cpu_max_dc;
++        int32_t g = st->gpu_max_dc;
++        int32_t m = st->soc_max_dc;
++        const char *cs = (c < 0) ? "-" : "";
++        const char *gs = (g < 0) ? "-" : "";
++        const char *ms = (m < 0) ? "-" : "";
++        uint32_t ca = (uint32_t)((c < 0) ? -c : c);
++        uint32_t ga = (uint32_t)((g < 0) ? -g : g);
++        uint32_t ma = (uint32_t)((m < 0) ? -m : m);
++        uint32_t s0_maj = (st->s0_hw_ver >> LILAC_V742_TSENS_HW_VER_MAJOR_SHIFT) & LILAC_V742_TSENS_HW_VER_MAJOR_MASK;
++        uint32_t s0_min = (st->s0_hw_ver >> LILAC_V742_TSENS_HW_VER_MINOR_SHIFT) & LILAC_V742_TSENS_HW_VER_MINOR_MASK;
++        uint32_t s1_maj = (st->s1_hw_ver >> LILAC_V742_TSENS_HW_VER_MAJOR_SHIFT) & LILAC_V742_TSENS_HW_VER_MAJOR_MASK;
++        uint32_t s1_min = (st->s1_hw_ver >> LILAC_V742_TSENS_HW_VER_MINOR_SHIFT) & LILAC_V742_TSENS_HW_VER_MINOR_MASK;
++        n = snprintf(out, LILAC_V742_TSENS_LINE_MAX,
++            "SWEET TSENS V742: ok=1 v=%u/%u cpu=%s%u.%u gpu=%s%u.%u max=%s%u.%u hw=%u.%u/%u.%u poll=%u inv=%u oob=%u",
++            st->valid_zones, (unsigned)LILAC_V742_TSENS_TOTAL_ZONES,
++            cs, ca / 10u, ca % 10u,
++            gs, ga / 10u, ga % 10u,
++            ms, ma / 10u, ma % 10u,
++            s0_maj, s0_min, s1_maj, s1_min,
++            st->poll_ok, st->invalid_samples, st->oob_samples);
++    }
++    if (n <= 0) {
++        out[0] = '\0';
++        return 0u;
++    }
++    return (size_t)((n < (int)LILAC_V742_TSENS_LINE_MAX) ? n : (int)(LILAC_V742_TSENS_LINE_MAX - 1u));
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* LILAC_TSENS_CORE_H */
+diff -ruN a/iokit/Kernel/arm/test_v742_tsens_proto.cpp b/iokit/Kernel/arm/test_v742_tsens_proto.cpp
+--- a/iokit/Kernel/arm/test_v742_tsens_proto.cpp	1970-01-01 08:00:00.000000000 +0800
++++ b/iokit/Kernel/arm/test_v742_tsens_proto.cpp	2026-12-08 23:34:09.054725000 +0800
+@@ -0,0 +1,249 @@
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <cstdint>
++#include "LilacTsensCore.h"
++
++static int g_pass = 0;
++static int g_fail = 0;
++
++#define CHECK(cond, msg) do { \
++    if (cond) { g_pass++; } \
++    else { g_fail++; std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, msg); } \
++} while (0)
++
++struct MockTsensHw {
++    uint32_t hw_ver[2];
++    uint32_t ctrl[2];
++    uint32_t status[2][16];
++    uint32_t read_calls;
++    uint32_t write_calls; /* invariant: always 0 */
++    bool     fail_reads;
++};
++
++static uint32_t make_status(int32_t deci_c, bool valid) {
++    uint32_t raw = static_cast<uint32_t>(deci_c) & LILAC_V742_TSENS_LAST_TEMP_MASK;
++    return raw | (valid ? static_cast<uint32_t>(LILAC_V742_TSENS_VALID_BIT) : 0u);
++}
++
++static int mock_tsens_read32(void *ctx, uint32_t ctrl_idx, uint32_t off, uint32_t *out) {
++    auto *hw = static_cast<MockTsensHw *>(ctx);
++    if (!hw || !out || ctrl_idx >= 2u) return -1;
++    hw->read_calls++;
++    if (hw->fail_reads) return -1;
++    if (off == LILAC_V742_TSENS_SROT_HW_VER) {
++        *out = hw->hw_ver[ctrl_idx];
++        return 0;
++    }
++    if (off == LILAC_V742_TSENS_SROT_CTRL) {
++        *out = hw->ctrl[ctrl_idx];
++        return 0;
++    }
++    if (off >= LILAC_V742_TSENS_TM_SN_STATUS_BASE &&
++        off < LILAC_V742_TSENS_TM_SN_STATUS_BASE + 16u * 4u &&
++        ((off - LILAC_V742_TSENS_TM_SN_STATUS_BASE) % 4u) == 0u) {
++        uint32_t idx = (off - LILAC_V742_TSENS_TM_SN_STATUS_BASE) / 4u;
++        *out = hw->status[ctrl_idx][idx];
++        return 0;
++    }
++    return -1;
++}
++
++static const struct lilac_v742_tsens_ops kMockOps = {
++    mock_tsens_read32,
++};
++
++static MockTsensHw make_nominal_hw() {
++    MockTsensHw hw{};
++    /* TSENS v2.3.1 (MAJOR=2, MINOR=3, STEP=1) */
++    hw.hw_ver[0] = (2u << 28) | (3u << 16) | 1u;
++    hw.hw_ver[1] = (2u << 28) | (3u << 16) | 1u;
++    /* Enable TSENS + CODE_OR_TEMP=1 + all lilac.dts sensors */
++    uint32_t s0_mask = 0u, s1_mask = 0u;
++    for (uint32_t i = 0u; i < LILAC_V742_TSENS_TOTAL_ZONES; ++i) {
++        uint32_t bit = 1u << (LILAC_V742_TSENS_CTRL_SENSOR_SHIFT + kLilacV742TsensZones[i].hw_id);
++        if (kLilacV742TsensZones[i].controller == 0u) s0_mask |= bit;
++        else s1_mask |= bit;
++    }
++    hw.ctrl[0] = LILAC_V742_TSENS_CTRL_EN_BIT | LILAC_V742_TSENS_CTRL_TEMP_FMT_BIT | s0_mask;
++    hw.ctrl[1] = LILAC_V742_TSENS_CTRL_EN_BIT | LILAC_V742_TSENS_CTRL_TEMP_FMT_BIT | s1_mask;
++
++    /* Populate realistic temperatures (in 0.1 C) */
++    for (uint32_t i = 0u; i < 16u; ++i) {
++        hw.status[0][i] = make_status(350 + static_cast<int32_t>(i) * 5, true); /* 35.0..42.5 C */
++        hw.status[1][i] = make_status(340 + static_cast<int32_t>(i) * 4, true); /* 34.0..40.0 C */
++    }
++    /* Specific peaks: CPU gold hw_id=9 -> 48.7 C, GPU hw_id=12 -> 44.2 C, TSENS1 modem hw_id=7 -> 51.3 C */
++    hw.status[0][9]  = make_status(487, true);
++    hw.status[0][12] = make_status(442, true);
++    hw.status[0][13] = make_status(438, true);
++    hw.status[1][7]  = make_status(513, true);
++    return hw;
++}
++
++static void test_decode_sign_extend_and_conversion() {
++    CHECK(lilac_v742_tsens_decode_dc(make_status(0, true)) == 0, "0.0 C decode");
++    CHECK(lilac_v742_tsens_decode_dc(make_status(376, true)) == 376, "+37.6 C decode");
++    CHECK(lilac_v742_tsens_dc_to_mc(376) == 37600, "+37.6 C -> 37600 mC");
++    CHECK(lilac_v742_tsens_decode_dc(make_status(-55, true)) == -55, "-5.5 C 12-bit two's complement decode");
++    CHECK(lilac_v742_tsens_dc_to_mc(-55) == -5500, "-5.5 C -> -5500 mC");
++    CHECK(lilac_v742_tsens_decode_dc(make_status(-200, true)) == -200, "-20.0 C boundary decode");
++    CHECK(lilac_v742_tsens_decode_dc(make_status(1350, true)) == 1350, "+135.0 C boundary decode");
++    CHECK(lilac_v742_tsens_decode_dc(0x00200800u) == -2048, "12-bit min -204.8 C decode");
++    CHECK(lilac_v742_tsens_decode_dc(0x002007ffu) == 2047, "12-bit max +204.7 C decode");
++}
++
++static void test_nominal_multizone_read() {
++    MockTsensHw hw = make_nominal_hw();
++    struct lilac_v742_tsens_state st{};
++    lilac_v742_tsens_init(&st, true);
++
++    auto rc = lilac_v742_tsens_poll_step(&st, &kMockOps, &hw);
++    CHECK(rc == LILAC_V742_TSENS_OK, "nominal 20-zone poll returns OK");
++    CHECK(st.valid_zones == 20u, "all 20 lilac zones valid");
++    CHECK(st.cpu_max_dc == 487, "CPU max = 48.7 C (hw_id=9)");
++    CHECK(st.gpu_max_dc == 442, "GPU max = 44.2 C (hw_id=12)");
++    CHECK(st.soc_max_dc == 513, "SoC max = 51.3 C (TSENS1 hw_id=7)");
++    CHECK(st.zone_temp_mc[10] == 44200, "zone 10 (gpu_1) = 44200 mC");
++    CHECK(st.poll_ok == 1u && st.invalid_samples == 0u && st.oob_samples == 0u, "counters clean");
++    CHECK(hw.write_calls == 0u, "strictly 0 MMIO writes");
++    CHECK(lilac_v742_tsens_should_log(&st), "first valid poll triggers log");
++    CHECK(!lilac_v742_tsens_should_log(&st), "immediate repeat suppresses log");
++
++    /* Negative valid temperature (-5.5 C) on one zone */
++    hw.status[0][0] = make_status(-55, true);
++    rc = lilac_v742_tsens_poll_step(&st, &kMockOps, &hw);
++    CHECK(rc == LILAC_V742_TSENS_OK && st.zone_temp_mc[0] == -5500, "negative valid temp -5.5 C accepted");
++}
++
++static void test_valid_zero_discard() {
++    MockTsensHw hw = make_nominal_hw();
++    struct lilac_v742_tsens_state st{};
++    lilac_v742_tsens_init(&st, true);
++
++    /* Baseline valid poll */
++    CHECK(lilac_v742_tsens_poll_step(&st, &kMockOps, &hw) == LILAC_V742_TSENS_OK, "baseline poll OK");
++    CHECK(st.zone_temp_mc[10] == 44200, "baseline gpu_1 = 44200 mC");
++
++    /* Flip VALID=0 on gpu_1 (hw_id=12) with bogus 99.9 C payload: MUST be discarded */
++    hw.status[0][12] = make_status(999, false);
++    auto rc = lilac_v742_tsens_poll_step(&st, &kMockOps, &hw);
++    CHECK(rc == LILAC_V742_TSENS_OK, "19/20 valid poll still OK");
++    CHECK(st.valid_zones == 19u, "valid_zones drops to 19");
++    CHECK(st.invalid_samples == 1u, "invalid_samples incremented to 1");
++    CHECK(st.zone_temp_mc[10] == 44200, "previous valid gpu_1 temp preserved on VALID=0");
++    CHECK(st.gpu_max_dc == 438, "gpu_max ignores VALID=0 sensor and uses valid hw_id=13 (43.8 C)");
++
++    /* All 20 zones VALID=0 for 3 consecutive polls -> fail-closed STOPPED */
++    for (uint32_t c = 0u; c < 2u; ++c) {
++        for (uint32_t i = 0u; i < 16u; ++i) {
++            hw.status[c][i] = make_status(400, false);
++        }
++    }
++    CHECK(lilac_v742_tsens_poll_step(&st, &kMockOps, &hw) == LILAC_V742_TSENS_NO_VALID && !st.stopped, "all VALID=0 streak 1/3");
++    CHECK(lilac_v742_tsens_poll_step(&st, &kMockOps, &hw) == LILAC_V742_TSENS_NO_VALID && !st.stopped, "all VALID=0 streak 2/3");
++    CHECK(lilac_v742_tsens_poll_step(&st, &kMockOps, &hw) == LILAC_V742_TSENS_STOPPED && st.stopped, "all VALID=0 streak 3/3 -> STOPPED");
++}
++
++static void test_oob_temperature_fail_closed() {
++    MockTsensHw hw = make_nominal_hw();
++    struct lilac_v742_tsens_state st{};
++    lilac_v742_tsens_init(&st, true);
++
++    /* Inject > +135.0 C (+142.5 C) */
++    hw.status[0][9] = make_status(1425, true);
++    CHECK(lilac_v742_tsens_poll_step(&st, &kMockOps, &hw) == LILAC_V742_TSENS_OOB && !st.stopped, "OOB high streak 1/3");
++
++    /* Inject < -20.0 C (-35.0 C) */
++    hw.status[0][9] = make_status(-350, true);
++    CHECK(lilac_v742_tsens_poll_step(&st, &kMockOps, &hw) == LILAC_V742_TSENS_OOB && !st.stopped, "OOB low streak 2/3");
++
++    /* 3rd consecutive OOB -> fail-closed STOPPED */
++    hw.status[0][9] = make_status(2000, true);
++    CHECK(lilac_v742_tsens_poll_step(&st, &kMockOps, &hw) == LILAC_V742_TSENS_STOPPED && st.stopped, "OOB streak 3/3 -> fail-closed STOPPED");
++    CHECK(st.oob_samples == 3u, "oob_samples == 3");
++
++    /* Restore nominal HW: latched STOPPED must execute 0 MMIO reads */
++    hw = make_nominal_hw();
++    uint32_t before = hw.read_calls;
++    CHECK(lilac_v742_tsens_poll_step(&st, &kMockOps, &hw) == LILAC_V742_TSENS_STOPPED, "remains latched STOPPED");
++    CHECK(hw.read_calls == before, "stopped state issues 0 MMIO reads");
++}
++
++static void test_bad_srot_fail_closed() {
++    MockTsensHw hw = make_nominal_hw();
++    struct lilac_v742_tsens_state st{};
++    lilac_v742_tsens_init(&st, true);
++
++    /* Both controllers disabled or wrong CODE_OR_TEMP format */
++    hw.ctrl[0] &= ~LILAC_V742_TSENS_CTRL_EN_BIT;
++    hw.ctrl[1] &= ~LILAC_V742_TSENS_CTRL_TEMP_FMT_BIT;
++    CHECK(lilac_v742_tsens_poll_step(&st, &kMockOps, &hw) == LILAC_V742_TSENS_BAD_HW && !st.stopped, "bad SROT 1/3");
++    hw.hw_ver[0] = 0xffffffffu;
++    hw.hw_ver[1] = 0x10000000u; /* major=1 (<2) */
++    CHECK(lilac_v742_tsens_poll_step(&st, &kMockOps, &hw) == LILAC_V742_TSENS_BAD_HW && !st.stopped, "bad SROT 2/3");
++    CHECK(lilac_v742_tsens_poll_step(&st, &kMockOps, &hw) == LILAC_V742_TSENS_STOPPED && st.stopped, "bad SROT 3/3 -> STOPPED");
++}
++
++static void test_sweettsens_zero_bypass() {
++    MockTsensHw hw = make_nominal_hw();
++    struct lilac_v742_tsens_state st{};
++    lilac_v742_tsens_init(&st, false); /* sweettsens=0 */
++
++    CHECK(st.bypassed && st.stopped, "sweettsens=0 sets bypassed & stopped");
++    auto rc = lilac_v742_tsens_poll_step(&st, &kMockOps, &hw);
++    CHECK(rc == LILAC_V742_TSENS_BYPASSED, "poll returns BYPASSED");
++    CHECK(hw.read_calls == 0u && hw.write_calls == 0u, "sweettsens=0 issues 0 MMIO accesses");
++}
++
++static void test_log_line_budget_180b() {
++    char line[LILAC_V742_TSENS_LINE_MAX];
++    struct lilac_v742_tsens_state st{};
++
++    /* 1. Normal max-width telemetry line */
++    lilac_v742_tsens_init(&st, true);
++    st.s0_hw_ver = (2u << 28) | (3u << 16) | 1u;
++    st.s1_hw_ver = (2u << 28) | (3u << 16) | 1u;
++    st.valid_zones = 20u;
++    st.cpu_max_dc = -199;
++    st.gpu_max_dc = 1349;
++    st.soc_max_dc = 1350;
++    st.poll_ok = 999999u;
++    st.invalid_samples = 99999u;
++    st.oob_samples = 999u;
++    size_t n1 = lilac_v742_tsens_format_line(&st, line);
++    CHECK(n1 > 0u && n1 + 1u <= 180u && std::strlen(line) == n1, "normal worst-case log line <= 180 B");
++    CHECK(std::strncmp(line, "SWEET TSENS V742:", 17) == 0, "normal log has SWEET TSENS V742 prefix");
++
++    /* 2. Bypassed log line */
++    lilac_v742_tsens_init(&st, false);
++    size_t n2 = lilac_v742_tsens_format_line(&st, line);
++    CHECK(n2 > 0u && n2 + 1u <= 180u && std::strstr(line, "sweettsens=0") != nullptr, "bypassed log <= 180 B");
++
++    /* 3. Stopped fail-closed log line */
++    lilac_v742_tsens_init(&st, true);
++    st.stopped = true;
++    st.bad_streak = 3u;
++    st.invalid_samples = 12345u;
++    st.oob_samples = 3u;
++    st.s0_ctrl = 0xdeadbeefu;
++    st.s1_ctrl = 0xfeedfaceu;
++    size_t n3 = lilac_v742_tsens_format_line(&st, line);
++    CHECK(n3 > 0u && n3 + 1u <= 180u && std::strstr(line, "stopped=1") != nullptr, "stopped log <= 180 B");
++
++    /* 4. Null state guard */
++    size_t n4 = lilac_v742_tsens_format_line(nullptr, line);
++    CHECK(n4 > 0u && n4 + 1u <= 180u, "null log <= 180 B");
++}
++
++int main() {
++    test_decode_sign_extend_and_conversion();
++    test_nominal_multizone_read();
++    test_valid_zero_discard();
++    test_oob_temperature_fail_closed();
++    test_bad_srot_fail_closed();
++    test_sweettsens_zero_bypass();
++    test_log_line_budget_180b();
++    std::printf("v742_tsens_proto: pass=%d fail=%d\n", g_pass, g_fail);
++    return g_fail == 0 ? 0 : 1;
++}

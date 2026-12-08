@@ -474,13 +474,17 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
         std::vector<SweetMetalFuncConst> vs_fcs,fs_fcs;bool fc_ok=(reason==SWEET_MG_FB_NONE) && vs_src && fs_src;
         for(const auto &c:vertex->_constants){if(!fc_ok)break;uint32_t nt=0,nb=0;if(!sweet_metal_mtl_datatype_to_nm_fc_type(c.type,&nt,&nb) || nb>32){fc_ok=false;reason=SWEET_MG_FB_AIR;break;}SweetMetalFuncConst fc={};fc.index=c.index;fc.type=nt;fc.size=nb;memcpy(fc.data,c.bytes.data(),nb);vs_fcs.push_back(fc);}
         for(const auto &c:fragment->_constants){if(!fc_ok)break;uint32_t nt=0,nb=0;if(!sweet_metal_mtl_datatype_to_nm_fc_type(c.type,&nt,&nb) || nb>32){fc_ok=false;reason=SWEET_MG_FB_AIR;break;}SweetMetalFuncConst fc={};fc.index=c.index;fc.type=nt;fc.size=nb;memcpy(fc.data,c.bytes.data(),nb);fs_fcs.push_back(fc);}
+        int gcr=SWEET_MG_OK;
         if(fc_ok && sweetgl_metal_gallium_ensure_ready()==SWEET_MG_OK){
-            int gcr=sweetgl_metal_air_render_create_with_vdesc((const uint8_t *)vs_src.bytes,vs_src.length,vertex->_name.UTF8String,
+            gcr=sweetgl_metal_air_render_create_with_vdesc((const uint8_t *)vs_src.bytes,vs_src.length,vertex->_name.UTF8String,
                 vs_fcs.empty()?nullptr:vs_fcs.data(),(uint32_t)vs_fcs.size(),(const uint8_t *)fs_src.bytes,fs_src.length,fragment->_name.UTF8String,
                 fs_fcs.empty()?nullptr:fs_fcs.data(),(uint32_t)fs_fcs.size(),&config,has_vdesc?&vdesc:nullptr,&_galliumProgram,message,sizeof(message));
             if(gcr!=SWEET_MG_OK || !_galliumProgram){_galliumProgram=nullptr;reason=SWEET_MG_FB_AIR;}
-        }else if(reason==SWEET_MG_FB_NONE){reason=SWEET_MG_FB_OTHER;}
-        if(!_galliumProgram){sweet_metal_sys_record_fallback(&g_sweet_metal_sys_counters,false,reason);sweet_metal_sys_maybe_log();}
+        }else if(reason==SWEET_MG_FB_NONE){reason=SWEET_MG_FB_OTHER;gcr=-1;}else{gcr=-(int)reason;}
+        if(!_galliumProgram){
+            sweet_metal_m7_fb_maybe_log('R',gcr,vertex->_name.UTF8String,fragment->_name.UTF8String,message);
+            sweet_metal_sys_record_fallback(&g_sweet_metal_sys_counters,false,reason);sweet_metal_sys_maybe_log();
+        }
     }
     if(valid && !_galliumProgram){
         GPU::Compiler::Entry vs,fs;std::string vertex_source,fragment_source;
