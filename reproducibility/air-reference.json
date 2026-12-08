@@ -28,7 +28,7 @@
     },
     "tools/gpu-compiler/LibraryArchive.h": {
       "destination": "gpu/metal/air/reference/LibraryArchive.h",
-      "sha256": "0958f5c5fb0fbc9aef17045d5e49aae405cb4db7daca144de0f97db45fb26b1c"
+      "sha256": "e790c02954109c367faa772719bd68768828490ccaf0148186f6765607568a16"
     },
     "tools/gpu-compiler/NOTICE.txt": {
       "destination": "gpu/metal/air/reference/NOTICE.txt",
