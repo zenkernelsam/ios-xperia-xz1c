@@ -39,9 +39,11 @@ extern "C" bool sweetgl_init(void);
 @interface SweetMTLBuffer : NSObject <MTLBuffer> {
 @public SweetMTLDevice *_owner;SweetMetalBacking _backing;MTLResourceOptions _options;NSString *_label;
     id<MTLHeap, SweetMTLHeapInternal> _heap;NSUInteger _heapOffset;uint64_t _heapToken;BOOL _aliasable;MTLPurgeableState _purgeableState;
+    void *_noCopyPointer;NSUInteger _noCopyLength;void (^_noCopyDeallocator)(void *, NSUInteger);
 }
 - (instancetype)initWithOwner:(SweetMTLDevice *)owner length:(NSUInteger)length options:(MTLResourceOptions)options;
 - (instancetype)initWithOwner:(SweetMTLDevice *)owner length:(NSUInteger)length options:(MTLResourceOptions)options heap:(SweetMTLHeap *)heap heapOffset:(NSUInteger)heapOffset heapToken:(uint64_t)heapToken;
+- (void)sweetSetNoCopyPointer:(void *)pointer length:(NSUInteger)length deallocator:(void (^)(void *, NSUInteger))deallocator;
 @end
 @class SweetMTLCommandQueue;
 @interface SweetMTLDevice (CommandQueues)
@@ -159,8 +161,15 @@ static bool native_base_available(void)
     [_owner->_resourceLock lock];_owner->_allocatedBytes+=_backing.allocated_bytes;[_owner->_resourceLock unlock];
     return self;
 }
+- (void)sweetSetNoCopyPointer:(void *)pointer length:(NSUInteger)length deallocator:(void (^)(void *, NSUInteger))deallocator
+{
+    if(_noCopyDeallocator){[_noCopyDeallocator release];_noCopyDeallocator=nil;}
+    _noCopyPointer=pointer;_noCopyLength=length;
+    if(deallocator)_noCopyDeallocator=[deallocator copy];
+}
 - (void)dealloc
 {
+    if(_noCopyDeallocator){_noCopyDeallocator(_noCopyPointer,_noCopyLength);[_noCopyDeallocator release];_noCopyDeallocator=nil;}
     if(_heap && _heapToken)[_heap sweetReleaseToken:_heapToken];
     if(_backing.handle){int status=sweetgl_metal_buffer_release(_backing.handle);
         if(!status){[_owner->_resourceLock lock];_owner->_allocatedBytes-=_backing.allocated_bytes;[_owner->_resourceLock unlock];}

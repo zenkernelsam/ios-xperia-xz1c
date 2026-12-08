@@ -2,6 +2,7 @@
 // Stage 4 P2: SweetMTLHeap + MTLBinaryArchive / MTLCaptureManager safe stubs
 // + defensive SweetMTLDevice entrypoints.
 #include "MetalHeapRules.h"
+#include "MetalTextureLayoutRules.h"
 static inline MTLSizeAndAlign sweet_mtl_size_and_align(NSUInteger size, NSUInteger align){MTLSizeAndAlign r={size,align};return r;}
 
 static NSError *sweet_metal_library_source_error(NSString *detail)
@@ -281,6 +282,88 @@ static NSError *sweet_metal_capture_error(NSString *detail)
 - (void)setDefaultCaptureScope:(id<MTLCaptureScope>)scope{[scope retain];[_defaultCaptureScope release];_defaultCaptureScope=scope;}
 @end
 
+@interface SweetMTLTextureLayout : NSObject {
+@public SweetTextureLayoutPlan _plan;
+    BOOL _isHeapOrBufferBacked;
+}
+- (instancetype)initWithDescriptor:(MTLTextureDescriptor *)descriptor isHeapOrBufferBacked:(BOOL)isHeapOrBufferBacked;
+- (NSUInteger)size;
+- (NSUInteger)alignment;
+- (MTLSize)copyGranularity;
+- (NSUInteger)watermark;
+- (void)initializeTextureMemory:(void *)memory;
+- (void)finalizeTextureMemory:(void *)memory;
+- (void)copyFromLinearBytes:(const void *)linearBytes linearOffset:(NSUInteger)linearOffset linearBytesPerRow:(NSUInteger)linearBytesPerRow linearBytesPerImage:(NSUInteger)linearBytesPerImage toTextureMemory:(void *)textureMemory textureSlice:(NSUInteger)textureSlice textureLevel:(NSUInteger)textureLevel textureRegion:(MTLRegion)textureRegion;
+- (void)copyFromTextureMemory:(const void *)textureMemory textureSlice:(NSUInteger)textureSlice textureLevel:(NSUInteger)textureLevel textureRegion:(MTLRegion)textureRegion toLinearBytes:(void *)linearBytes linearOffset:(NSUInteger)linearOffset linearBytesPerRow:(NSUInteger)linearBytesPerRow linearBytesPerImage:(NSUInteger)linearBytesPerImage;
+@end
+
+@implementation SweetMTLTextureLayout
+- (instancetype)initWithDescriptor:(MTLTextureDescriptor *)descriptor isHeapOrBufferBacked:(BOOL)isHeapOrBufferBacked
+{
+    if(!(self=[super init]))return nil;
+    if(!descriptor || !sweet_texture_layout_build(
+        (uint32_t)descriptor.textureType,
+        (uint32_t)descriptor.pixelFormat,
+        (uint64_t)descriptor.width,
+        (uint64_t)descriptor.height,
+        (uint64_t)(descriptor.depth?descriptor.depth:1),
+        (uint64_t)(descriptor.arrayLength?descriptor.arrayLength:1),
+        (uint32_t)(descriptor.mipmapLevelCount?descriptor.mipmapLevelCount:1),
+        (uint32_t)(descriptor.sampleCount?descriptor.sampleCount:1),
+        _plan)){
+        [self release];
+        return nil;
+    }
+    _isHeapOrBufferBacked=isHeapOrBufferBacked;
+    return self;
+}
+- (NSUInteger)size{return (NSUInteger)_plan.total_size;}
+- (NSUInteger)alignment{return (NSUInteger)_plan.alignment;}
+- (MTLSize)copyGranularity{return MTLSizeMake(_plan.block_width,_plan.block_height,1);}
+- (NSUInteger)watermark{return 0;}
+- (void)initializeTextureMemory:(void *)memory
+{
+    if(memory && _plan.total_size)memset(memory,0,(size_t)_plan.total_size);
+}
+- (void)finalizeTextureMemory:(void *)memory{(void)memory;}
+- (void)copyFromLinearBytes:(const void *)linearBytes linearOffset:(NSUInteger)linearOffset linearBytesPerRow:(NSUInteger)linearBytesPerRow linearBytesPerImage:(NSUInteger)linearBytesPerImage toTextureMemory:(void *)textureMemory textureSlice:(NSUInteger)textureSlice textureLevel:(NSUInteger)textureLevel textureRegion:(MTLRegion)textureRegion
+{
+    (void)sweet_texture_layout_copy_from_linear(
+        _plan,
+        linearBytes,
+        (uint64_t)linearOffset,
+        (uint64_t)linearBytesPerRow,
+        (uint64_t)linearBytesPerImage,
+        textureMemory,
+        (uint64_t)textureSlice,
+        (uint64_t)textureLevel,
+        (uint64_t)textureRegion.origin.x,
+        (uint64_t)textureRegion.origin.y,
+        (uint64_t)textureRegion.origin.z,
+        (uint64_t)textureRegion.size.width,
+        (uint64_t)textureRegion.size.height,
+        (uint64_t)textureRegion.size.depth);
+}
+- (void)copyFromTextureMemory:(const void *)textureMemory textureSlice:(NSUInteger)textureSlice textureLevel:(NSUInteger)textureLevel textureRegion:(MTLRegion)textureRegion toLinearBytes:(void *)linearBytes linearOffset:(NSUInteger)linearOffset linearBytesPerRow:(NSUInteger)linearBytesPerRow linearBytesPerImage:(NSUInteger)linearBytesPerImage
+{
+    (void)sweet_texture_layout_copy_to_linear(
+        _plan,
+        textureMemory,
+        (uint64_t)textureSlice,
+        (uint64_t)textureLevel,
+        (uint64_t)textureRegion.origin.x,
+        (uint64_t)textureRegion.origin.y,
+        (uint64_t)textureRegion.origin.z,
+        (uint64_t)textureRegion.size.width,
+        (uint64_t)textureRegion.size.height,
+        (uint64_t)textureRegion.size.depth,
+        linearBytes,
+        (uint64_t)linearOffset,
+        (uint64_t)linearBytesPerRow,
+        (uint64_t)linearBytesPerImage);
+}
+@end
+
 @implementation SweetMTLDevice (HeapsAndDefensive)
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options
 {
@@ -373,5 +456,45 @@ static NSError *sweet_metal_capture_error(NSString *detail)
 - (NSArray<id<MTLCounterSet>> *)counterSets
 {
     return @[];
+}
+- (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor isHeapOrBufferBacked:(BOOL)isHeapOrBufferBacked
+{
+    return [[SweetMTLTextureLayout alloc] initWithDescriptor:descriptor isHeapOrBufferBacked:isHeapOrBufferBacked];
+}
+- (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)pointer length:(NSUInteger)length options:(MTLResourceOptions)options deallocator:(void (^)(void *pointer, NSUInteger length))deallocator
+{
+    if(!pointer || !length)return nil;
+    SweetMTLBuffer *buffer=(SweetMTLBuffer *)[self newBufferWithLength:length options:options];
+    if(!buffer)return nil;
+    if(!buffer->_backing.contents){[buffer release];return nil;}
+    memcpy(buffer->_backing.contents,pointer,length);
+    [buffer sweetSetNoCopyPointer:pointer length:length deallocator:deallocator];
+    return buffer;
+}
+- (id<MTLTexture>)newTextureWithBytesNoCopy:(void *)pointer length:(NSUInteger)length descriptor:(MTLTextureDescriptor *)descriptor deallocator:(void (^)(void *pointer, NSUInteger length))deallocator
+{
+#if defined(SWEET_METAL_NO_COMPUTE)
+    (void)pointer;(void)length;(void)descriptor;(void)deallocator;
+    return nil;
+#else
+    if(!pointer || !length || !descriptor)return nil;
+    SweetMTLTexture *texture=(SweetMTLTexture *)[self newTextureWithDescriptor:descriptor];
+    if(!texture)return nil;
+    if(!texture->_buffer || !texture->_buffer->_backing.contents){[texture release];return nil;}
+    NSUInteger copyBytes=length<texture->_buffer.length?length:texture->_buffer.length;
+    if(copyBytes)memcpy(texture->_buffer->_backing.contents,pointer,copyBytes);
+    [texture->_buffer sweetSetNoCopyPointer:pointer length:length deallocator:deallocator];
+    return texture;
+#endif
+}
+- (id)newResourceGroupFromResources:(const id<MTLResource> *)resources count:(NSUInteger)count
+{
+    (void)resources;(void)count;
+    return nil;
+}
+- (id<MTLBuffer>)newBufferWithIOSurface:(IOSurfaceRef)surface
+{
+    (void)surface;
+    return nil;
 }
 @end
