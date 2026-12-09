@@ -1085,8 +1085,10 @@ class UiSelftestV8Tests(unittest.TestCase):
                 scan_idx = actions.index("scanout")
                 self.assertLess(wdr_idx, scan_idx)
                 self.assertEqual(pb["steps"][wdr_idx]["marker"], "SWEET GLAYOUT END rev=4")
-                # Must include post-GLAYOUT settle sleep before home_before scanout
+                # Must include post-GLAYOUT settle sleep and double Home unlock before home_before scanout
                 self.assertIn("sleep", actions[wdr_idx + 1 : scan_idx])
+                unlock_targets = [s.get("target") for s in pb["steps"][wdr_idx + 1 : scan_idx] if s["action"] == "key"]
+                self.assertEqual(unlock_targets, ["UnlockLockScreen1", "UnlockLockScreen2"])
 
     def test_v8_serial_transport_wait_desktop_ready_detects_glayout_marker(self):
         with tempfile.TemporaryDirectory() as td:

@@ -416,5 +416,60 @@ class TestCompareStage5Flights(unittest.TestCase):
             )
 
 
+
+
+class CompareStage5V81FixesTests(unittest.TestCase):
+    def test_v81_non_ui_quiet_stub_sig9_not_critical_and_m7_fb_fmt_parsed(self):
+        base_log = (
+            "|backboardd| SWEET METAL M6 RT mode=gallium cg=18 ce=0 cfb=0 rg=48 re=0 rfb=0 rdfb=0 c_ok=18/18 r_px=77/77 blit=21/21 fsn=1 fb=air:0,blend:0,depth:0,msaa:0,cull:0\n"
+            "|SpringBoard| SWEET METAL M7 FB p=SpringBoard st=R gcr=1 vs=compSphereVert fs=compositeSphere err=Contract-7 fallback: framebuffer fetch\n"
+            "CRASH KonaSynthesizer[101] sig 9\n"
+            "CRASH MacinTalkAUSP[102] sig 9\n"
+            "VERMEER DEBUG: K70DBG004 events=100 tx=1000 rx=10 log=1000 dropped=0\n"
+            "SWEET LOOP ACK FASTBOOT\n"
+        )
+        cand_log = (
+            "|backboardd| SWEET METAL M6 RT mode=gallium cg=18 ce=0 cfb=0 rg=48 re=0 rfb=0 rdfb=0 c_ok=18/18 r_px=77/77 blit=21/21 fsn=1 fb=air:0,blend:0,depth:0,msaa:0,cull:0\n"
+            "|SpringBoard| SWEET METAL M7 FB p=SpringBoard st=R gcr=1 fmt=80 vs=compSphereVert fs=compositeSphere err=Contract-7 fallback: framebuffer fetch\n"
+            "CRASH KonaSynthesizer[201] sig 9\n"
+            "CRASH KonaSynthesizer[202] sig 9\n"
+            "CRASH MacinTalkAUSP[203] sig 9\n"
+            "CRASH SiriTTSSynthesiz[204] sig 9\n"
+            "CRASH com.apple.mobile[205] sig 9\n"
+            "VERMEER DEBUG: K70DBG004 events=100 tx=1000 rx=10 log=1000 dropped=0\n"
+            "SWEET LOOP ACK FASTBOOT\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            r_base, o_base = _make_run_dir(root, "base", base_log)
+            r_cand, o_cand = _make_run_dir(root, "cand", cand_log)
+            cand_m = cmp_mod.load_flight(r_cand, selftest_dir=o_cand, label="cand")
+            self.assertEqual(cand_m["m7_fb"]["count"], 1)
+            self.assertEqual(cand_m["m7_fb"]["entries"][0]["fmt"], 80)
+            self.assertEqual(cand_m["processes"]["KonaSynthesizer"]["pre_ack_crashes"], 0)
+            self.assertEqual(cand_m["processes"]["KonaSynthesizer"]["non_ui_sig9"], 2)
+            base_f = cmp_mod.load_flight(r_base, selftest_dir=o_base, label="base")
+            cand_f = cmp_mod.load_flight(r_cand, selftest_dir=o_cand, label="cand")
+            rep = cmp_mod.compare_flights(base_f, cand_f)
+            self.assertEqual(rep["critical_regressions"], 0, rep["regressions"])
+
+    def test_v81_ui_core_sig9_and_fatal_sig11_still_critical(self):
+        base_log = "VERMEER DEBUG: K70DBG004 events=10 tx=100 rx=1 log=100 dropped=0\nSWEET LOOP ACK FASTBOOT\n"
+        cand_log = (
+            "CRASH SpringBoard[26] sig 9\n"
+            "CRASH driverkitd[42] sig 11\n"
+            "VERMEER DEBUG: K70DBG004 events=10 tx=100 rx=1 log=100 dropped=0\n"
+            "SWEET LOOP ACK FASTBOOT\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            r_base, o_base = _make_run_dir(root, "base", base_log)
+            r_cand, o_cand = _make_run_dir(root, "cand", cand_log)
+            base_f = cmp_mod.load_flight(r_base, selftest_dir=o_base, label="base")
+            cand_f = cmp_mod.load_flight(r_cand, selftest_dir=o_cand, label="cand")
+            rep = cmp_mod.compare_flights(base_f, cand_f)
+            self.assertEqual(rep["critical_regressions"], 2, rep["regressions"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

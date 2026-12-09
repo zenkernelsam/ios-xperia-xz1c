@@ -306,19 +306,31 @@ def _desktop_ready_unlock_steps(
     post_glayout_settle_s: float = DEFAULT_POST_GLAYOUT_SETTLE_S,
     marker: str = DESKTOP_READY_MARKER,
 ) -> List[Dict[str, Any]]:
-    """v8 desktop-ready unlock prefix: waits for SWEET GLAYOUT END rev=4 + post-layout
-    settle delay before capturing home_before, preventing premature dark first frames."""
-    steps = _unlock_prefix_steps(settle_s=settle_s)
+    """v8.1 desktop-ready unlock prefix: waits for boot settle + SWEET GLAYOUT END rev=4
+    + post-layout settle BEFORE issuing double Home-key unlock, guaranteeing home_before
+    captures the unlocked Home Screen symmetrically with after_wake."""
+    steps: List[Dict[str, Any]] = [{"action": "wait_boot_ready", "timeout_s": 120}]
+    rem = float(settle_s)
+    while rem > 0.0:
+        chunk = min(25.0, rem)
+        steps.append({"action": "sleep", "seconds": round(chunk, 3)})
+        rem = round(rem - chunk, 3)
     steps.append({
         "action": "wait_desktop_ready",
         "marker": str(marker),
         "timeout_s": round(float(glayout_timeout_s), 3),
     })
-    rem = float(post_glayout_settle_s)
-    while rem > 0.0:
-        chunk = min(25.0, rem)
+    rem_post = float(post_glayout_settle_s)
+    while rem_post > 0.0:
+        chunk = min(25.0, rem_post)
         steps.append({"action": "sleep", "seconds": round(chunk, 3)})
-        rem = round(rem - chunk, 3)
+        rem_post = round(rem_post - chunk, 3)
+    steps.extend([
+        {"action": "key", "key": 3, "ms": 80, "target": "UnlockLockScreen1"},
+        {"action": "sleep", "seconds": 3.0},
+        {"action": "key", "key": 3, "ms": 80, "target": "UnlockLockScreen2"},
+        {"action": "sleep", "seconds": 4.0},
+    ])
     return steps
 
 

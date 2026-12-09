@@ -58,8 +58,20 @@ RE_M7_SYS = re.compile(
 )
 
 RE_M7_FB = re.compile(
-    r"SWEET METAL M7 FB p=([^\s]+)\s+st=([CR])\s+gcr=(-?\d+)\s+vs=([^\s]+)\s+fs=([^\s]+)\s+err=(.*)$"
+    r"SWEET METAL M7 FB p=([^\s]+)\s+st=([CR])\s+gcr=(-?\d+)\s+"
+    r"(?:fmt=(-?\d+)\s+)?vs=([^\s]+)\s+fs=([^\s]+)\s+err=(.*)$"
 )
+FATAL_CRASH_SIGNALS = frozenset({4, 6, 10, 11})
+UI_CORE_PROCS = frozenset({
+    "backboardd", "SpringBoard", "PosterBoard", "CollectionsPoster",
+    "PaperBoard", "AegirPoster", "Preferences", "MobileSafari",
+    "MobileSlideShow", "Camera", "MobileSMS", "MobileMail",
+    "MobileCal", "MobileNotes", "Maps", "Weather", "Stocks", "Tips",
+    "Contacts", "MobilePhone", "MobileTimer", "Calculator", "Compass",
+    "VoiceMemos", "Books", "AppStore", "Files", "Health", "Reminders",
+    "Music", "TV", "Podcasts", "Passbook", "Home", "Shortcuts",
+    "Measure", "Magnifier", "Freeform", "News", "Translate",
+})
 
 RE_IR3_ACCEPTED = re.compile(
     r"(?:\|([^|]+)\|\s*)?SWEET IR3 CACHE accepted bytes=(\d+)"
@@ -392,16 +404,17 @@ def parse_serial_text(text: str, metrics: Dict[str, Any]) -> Dict[str, Any]:
         if "SWEET METAL M7 FB" in line:
             mfb = RE_M7_FB.search(line)
             if mfb:
-                m7_fb_entries.append(
-                    {
-                        "proc": mfb.group(1),
-                        "stage": mfb.group(2),
-                        "gcr": int(mfb.group(3)),
-                        "vs": mfb.group(4),
-                        "fs": mfb.group(5),
-                        "err": mfb.group(6).strip(),
-                    }
-                )
+                entry = {
+                    "proc": mfb.group(1),
+                    "stage": mfb.group(2),
+                    "gcr": int(mfb.group(3)),
+                    "vs": mfb.group(5),
+                    "fs": mfb.group(6),
+                    "err": mfb.group(7).strip(),
+                }
+                if mfb.group(4) is not None:
+                    entry["fmt"] = int(mfb.group(4))
+                m7_fb_entries.append(entry)
 
         # IR3 CACHE
         if "SWEET IR3 CACHE " in line:
@@ -481,11 +494,17 @@ def parse_serial_text(text: str, metrics: Dict[str, Any]) -> Dict[str, Any]:
         mc = RE_CRASH_LINE.search(line)
         if mc:
             cproc = mc.group(1)
+            sig_num = int(mc.group(3))
             rec = _ensure_proc(cproc)
             if ack_seen:
                 rec["post_ack_crashes"] += 1
-            else:
+            elif sig_num == 9 and cproc not in UI_CORE_PROCS:
+                # Non-UI background QUIET STUB sig 9 termination (v8.1 parity with ui_selftest.py)
+                rec["non_ui_sig9"] = rec.get("non_ui_sig9", 0) + 1
+            elif cproc in UI_CORE_PROCS or sig_num in FATAL_CRASH_SIGNALS:
                 rec["pre_ack_crashes"] += 1
+            else:
+                rec["non_ui_other_sig"] = rec.get("non_ui_other_sig", 0) + 1
 
     # Finalize serial stats
     if vermeer_drops:

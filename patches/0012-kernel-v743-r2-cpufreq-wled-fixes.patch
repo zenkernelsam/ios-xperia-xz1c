@@ -1,0 +1,365 @@
+# v743-r2 Patch 0012: Kryo 280 CPUFREQ PLL_MODE=0x7 Fix + WLED Sleep/Wake Sync NOOP Fix
+# Target base: v743-r1 overlay (after 0001..0011)
+# Scope: iokit/Kernel/arm/LilacCpuFreqCore.h, iokit/Kernel/arm/test_v743_cpufreq_proto.cpp,
+#        iokit/Kernel/arm/LilacDisplayPowerSync.h, iokit/Kernel/arm/AppleARMBacklight.cpp,
+#        iokit/Kernel/arm/test_v743_r2_wled_sync_proto.cpp
+# Non-frozen incremental rebuild targets: LilacPeriphServices.arm64.cpo,
+#        SweetFramebuffer.arm64.cpo, AppleARMBacklight.arm64.cpo
+# Frozen boundary: 0 intersection with 1,107 frozen objects (SweetGPU.cpp & xnu/lilac-current.patch untouched).
+
+diff --git a/iokit/Kernel/arm/AppleARMBacklight.cpp b/iokit/Kernel/arm/AppleARMBacklight.cpp
+index 8857591..298b81e 100755
+--- a/iokit/Kernel/arm/AppleARMBacklight.cpp
++++ b/iokit/Kernel/arm/AppleARMBacklight.cpp
+@@ -157,6 +157,9 @@ AppleARMBacklight::applyRequest(const struct lilac_backlight_request &request)
+         switch (lilac_bl_v740_apply(fV740State,fRange,request)) {
+         case LILAC_BL_V740_VERIFIED:
+         case LILAC_BL_V740_UNCHANGED:
++            if (fV740State->current_duty >= LILAC_V740_BL_MIN_DUTY) {
++                fV740State->last_nonzero_duty=fV740State->current_duty;
++            }
+             if (fDutyBackend) {
+                 fDutyBackend->last_mapped_duty=fV740State->current_duty;
+                 fDutyBackend->last_duty0=fV740State->current_duty;
+diff --git a/iokit/Kernel/arm/LilacCpuFreqCore.h b/iokit/Kernel/arm/LilacCpuFreqCore.h
+index 3ea8c50..b53d1c2 100644
+--- a/iokit/Kernel/arm/LilacCpuFreqCore.h
++++ b/iokit/Kernel/arm/LilacCpuFreqCore.h
+@@ -218,8 +218,10 @@ lilac_v743_cpufreq_poll_step(struct lilac_v743_cpufreq_state *st,
+             continue;
+         }
+ 
+-        bool locked = ((mode & LILAC_V743_PLL_MODE_LOCK_DET) != 0u) &&
+-                      ((mode & LILAC_V743_PLL_MODE_ACTIVE_MASK) == LILAC_V743_PLL_MODE_ACTIVE_MASK) &&
++        /* MSM8998 Kryo 280 real-silicon PLL_MODE reads 0x00000007 (OUTCTRL|BYPASSNL|RESET_N)
++         * without asserting bit 31 (LOCK_DET); require active bits[2:0]==0x7 and MAIN_EN=1
++         * while keeping strict L_VAL, post_div in {1,2,4}, 150..2800 MHz, and oob==0 guards. */
++        bool locked = ((mode & LILAC_V743_PLL_MODE_ACTIVE_MASK) == LILAC_V743_PLL_MODE_ACTIVE_MASK) &&
+                       ((uctl & LILAC_V743_PLL_USER_MAIN_EN) != 0u);
+         sample.locked = locked;
+         if (!locked) {
+@@ -320,10 +322,13 @@ lilac_v743_cpufreq_format_line(const struct lilac_v743_cpufreq_state *st,
+                      "SWEET CPUFREQ V743: bypassed=1 arg=sweetcpufreq=0");
+     } else if (st->stopped) {
+         n = snprintf(out, LILAC_V743_CPUFREQ_LINE_MAX,
+-                     "SWEET CPUFREQ V743: stopped=1 streak=%u inv=%u oob=%u pwr_m=0x%08x perf_m=0x%08x",
++                     "SWEET CPUFREQ V743: stopped=1 streak=%u inv=%u oob=%u "
++                     "pwr_m=0x%08x perf_m=0x%08x pwr_l=0x%02x perf_l=0x%02x",
+                      st->bad_streak, st->invalid_samples, st->oob_samples,
+                      st->clusters[LILAC_V743_CLUSTER_PWR].mode_raw,
+-                     st->clusters[LILAC_V743_CLUSTER_PERF].mode_raw);
++                     st->clusters[LILAC_V743_CLUSTER_PERF].mode_raw,
++                     st->clusters[LILAC_V743_CLUSTER_PWR].l_raw & 0xffu,
++                     st->clusters[LILAC_V743_CLUSTER_PERF].l_raw & 0xffu);
+     } else if (!st->has_valid) {
+         n = snprintf(out, LILAC_V743_CPUFREQ_LINE_MAX,
+                      "SWEET CPUFREQ V743: ok=0 err=no_valid_cluster");
+diff --git a/iokit/Kernel/arm/LilacDisplayPowerSync.h b/iokit/Kernel/arm/LilacDisplayPowerSync.h
+index d738c5c..78a762a 100644
+--- a/iokit/Kernel/arm/LilacDisplayPowerSync.h
++++ b/iokit/Kernel/arm/LilacDisplayPowerSync.h
+@@ -105,14 +105,19 @@ lilac_v741_display_power_sync(struct lilac_v741_bl_sync_state *st,
+     if (display_off) {
+         const uint16_t cur = ops->get_current_duty(ctx);
+         if (cur == 0u) {
+-            /* Already blanked by CoreBrightness; preserve existing nonzero record. */
+-            if (st->saved_before_sleep == 0u) {
+-                uint16_t last = ops->get_last_nonzero_duty(ctx);
+-                if (last >= LILAC_V741_BL_MIN_DUTY && last <= LILAC_V741_BL_MAX_CEILING) {
+-                    st->saved_before_sleep = last;
+-                }
++            /* Already blanked by CoreBrightness; preserve existing nonzero record
++             * and still commit sleep_blanked + sleep_commits so SWEET FB BL SYNC logs. */
++            uint16_t last = ops->get_last_nonzero_duty(ctx);
++            if (last >= LILAC_V741_BL_MIN_DUTY && last <= LILAC_V741_BL_MAX_CEILING) {
++                st->saved_before_sleep = last;
+             }
+-            return LILAC_V741_SYNC_NOOP;
++            if (st->sleep_blanked) {
++                return LILAC_V741_SYNC_NOOP;
++            }
++            st->sleep_blanked = true;
++            st->sleep_commits++;
++            if (out_target_duty) *out_target_duty = 0u;
++            return LILAC_V741_SYNC_OK;
+         }
+         st->saved_before_sleep = cur;
+         /* Immediate Tier-A zero-duty (fade_q16=0); FB software fade runs concurrently. */
+@@ -134,9 +139,16 @@ lilac_v741_display_power_sync(struct lilac_v741_bl_sync_state *st,
+     /* Wake path (display_off == false) */
+     const uint16_t cur = ops->get_current_duty(ctx);
+     if (cur >= LILAC_V741_BL_MIN_DUTY) {
++        if (!st->sleep_blanked) {
++            if (out_target_duty) *out_target_duty = cur;
++            return LILAC_V741_SYNC_NOOP;
++        }
++        /* CoreBrightness already restored nonzero brightness: clear sleep_blanked
++         * and account wake_commits without overwriting hardware duty. */
+         st->sleep_blanked = false;
++        st->wake_commits++;
+         if (out_target_duty) *out_target_duty = cur;
+-        return LILAC_V741_SYNC_NOOP;
++        return LILAC_V741_SYNC_OK;
+     }
+     if (!st->sleep_blanked) {
+         /* User/CoreBrightness explicitly set brightness=0; do not override blindly. */
+diff --git a/iokit/Kernel/arm/test_v743_cpufreq_proto.cpp b/iokit/Kernel/arm/test_v743_cpufreq_proto.cpp
+index 7950483..821c2a2 100644
+--- a/iokit/Kernel/arm/test_v743_cpufreq_proto.cpp
++++ b/iokit/Kernel/arm/test_v743_cpufreq_proto.cpp
+@@ -56,7 +56,9 @@ vmmio_read32(void *ctx, uint32_t cluster_idx, uint32_t offset, uint32_t *out)
+     return 0;
+ }
+ 
+-static constexpr uint32_t kModeLocked =
++/* MSM8998 Kryo 280 real-silicon running PLL_MODE=0x00000007 (bit 31 clear) */
++static constexpr uint32_t kModeLocked = LILAC_V743_PLL_MODE_ACTIVE_MASK;
++static constexpr uint32_t kModeLockedBit31 =
+     LILAC_V743_PLL_MODE_LOCK_DET | LILAC_V743_PLL_MODE_ACTIVE_MASK;
+ 
+ static void
+@@ -127,9 +129,9 @@ test_partial_cluster_and_unlocked_discard(void)
+ {
+     VirtualPllMmio mmio;
+     vmmio_reset(&mmio);
+-    /* Silver valid (L=31 -> 595.2 MHz), Gold unlocked (LOCK_DET=0) */
+-    vmmio_set_cluster(&mmio, 0u, kModeLocked, 31u, LILAC_V743_PLL_USER_MAIN_EN);
+-    vmmio_set_cluster(&mmio, 1u, LILAC_V743_PLL_MODE_ACTIVE_MASK, 100u, LILAC_V743_PLL_USER_MAIN_EN);
++    /* Silver valid (mode=0x00000007 real-silicon, L=31 -> 595.2 MHz), Gold inactive (mode=0x3, missing RESET_N) */
++    vmmio_set_cluster(&mmio, 0u, 0x00000007u, 31u, LILAC_V743_PLL_USER_MAIN_EN);
++    vmmio_set_cluster(&mmio, 1u, 0x00000003u, 100u, LILAC_V743_PLL_USER_MAIN_EN);
+ 
+     struct lilac_v743_cpufreq_state st;
+     struct lilac_v743_cpufreq_ops ops = { vmmio_read32 };
+@@ -288,6 +290,35 @@ test_log_cadence_and_delta_trigger(void)
+     CHECK(lilac_v743_cpufreq_should_log(&st), "19.2 MHz step triggers immediate log");
+ }
+ 
++
++static void
++test_real_silicon_mode_0x7_and_bit31_compat(void)
++{
++    VirtualPllMmio mmio;
++    vmmio_reset(&mmio);
++    /* Exact Phase 3 real-silicon PLL_MODE=0x00000007 on both clusters */
++    vmmio_set_cluster(&mmio, 0u, 0x00000007u, 78u, LILAC_V743_PLL_USER_MAIN_EN);
++    vmmio_set_cluster(&mmio, 1u, 0x00000007u, 114u, LILAC_V743_PLL_USER_MAIN_EN);
++
++    struct lilac_v743_cpufreq_state st;
++    struct lilac_v743_cpufreq_ops ops = { vmmio_read32 };
++    lilac_v743_cpufreq_init(&st, true);
++
++    auto rc = lilac_v743_cpufreq_poll_step(&st, &ops, &mmio);
++    CHECK(rc == LILAC_V743_CPUFREQ_OK, "real-silicon mode=0x00000007 accepted");
++    CHECK(st.valid_clusters == 2u && st.lock_mask == 3u && st.oob_samples == 0u,
++          "both clusters valid with mode=0x7");
++    CHECK(st.clusters[0].freq_khz == 1497600u && st.clusters[1].freq_khz == 2188800u,
++          "decoded Silver 1497.6 MHz and Gold 2188.8 MHz");
++
++    /* mode=0x7 with MAIN_EN=0 still rejected */
++    vmmio_set_cluster(&mmio, 0u, 0x00000007u, 78u, 0u);
++    vmmio_set_cluster(&mmio, 1u, kModeLockedBit31, 114u, LILAC_V743_PLL_USER_MAIN_EN);
++    rc = lilac_v743_cpufreq_poll_step(&st, &ops, &mmio);
++    CHECK(rc == LILAC_V743_CPUFREQ_OK && st.valid_clusters == 1u && !st.clusters[0].valid && st.clusters[1].valid,
++          "MAIN_EN=0 rejected while bit31+0x7 remains accepted");
++}
++
+ int
+ main(void)
+ {
+@@ -299,6 +330,7 @@ main(void)
+     test_bypass_zero_io();
+     test_null_and_oob_guards();
+     test_log_cadence_and_delta_trigger();
++    test_real_silicon_mode_0x7_and_bit31_compat();
+     std::printf("v743_cpufreq_proto: pass=%d fail=%d\n", g_pass, g_fail);
+     return g_fail == 0 ? 0 : 1;
+ }
+diff --git a/iokit/Kernel/arm/test_v743_r2_wled_sync_proto.cpp b/iokit/Kernel/arm/test_v743_r2_wled_sync_proto.cpp
+new file mode 100644
+index 0000000..9d7f60f
+--- /dev/null
++++ b/iokit/Kernel/arm/test_v743_r2_wled_sync_proto.cpp
+@@ -0,0 +1,182 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * Host ASan+UBSan unit tests for v743-r2 Patch B (LilacDisplayPowerSync.h)
++ * Covers Flight 3 real-silicon CoreBrightness-first zero-duty -> FB off=1 -> FB on=0
++ * sequencing, pre-woken CoreBrightness, FB-first sleep/wake, idempotent double-off,
++ * initial-boot display-on NOOP, transient BUSY, and HW fault rc=-3 fail-closed (0 writes to 0x3d8).
++ */
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++
++#include "LilacDisplayPowerSync.h"
++
++static int g_pass = 0;
++static int g_fail = 0;
++
++#define CHECK(cond, msg)                                                      \
++    do {                                                                      \
++        if (cond) {                                                           \
++            g_pass++;                                                         \
++        } else {                                                              \
++            g_fail++;                                                         \
++            std::fprintf(stderr, "FAIL [line %d]: %s\n", __LINE__, (msg));    \
++        }                                                                     \
++    } while (0)
++
++struct MockBlHw {
++    uint16_t cur_duty;
++    uint16_t last_nonzero_duty;
++    bool ready;
++    bool uncertain;
++    int next_apply_rc;
++    uint32_t apply_calls;
++    uint16_t last_apply_target;
++    uint64_t last_apply_fade;
++    uint32_t wled_ctrl_0x3d8_writes; /* invariant: strictly 0 */
++};
++
++static int
++mock_apply_duty(void *ctx, uint16_t target_duty, uint64_t fade_q16)
++{
++    auto *hw = static_cast<MockBlHw *>(ctx);
++    hw->apply_calls++;
++    hw->last_apply_target = target_duty;
++    hw->last_apply_fade = fade_q16;
++    if (hw->next_apply_rc != LILAC_V741_APPLY_OK) {
++        int rc = hw->next_apply_rc;
++        if (rc == LILAC_V741_APPLY_ERR) {
++            hw->uncertain = true;
++        }
++        return rc;
++    }
++    hw->cur_duty = target_duty;
++    if (target_duty >= LILAC_V741_BL_MIN_DUTY) {
++        hw->last_nonzero_duty = target_duty;
++    }
++    return LILAC_V741_APPLY_OK;
++}
++
++static uint16_t mock_get_cur(void *ctx) { return static_cast<MockBlHw *>(ctx)->cur_duty; }
++static uint16_t mock_get_last_nz(void *ctx) { return static_cast<MockBlHw *>(ctx)->last_nonzero_duty; }
++static bool mock_is_ready(void *ctx) { return static_cast<MockBlHw *>(ctx)->ready; }
++static bool mock_is_uncertain(void *ctx) { return static_cast<MockBlHw *>(ctx)->uncertain; }
++
++static const struct lilac_v741_bl_sync_ops kOps = {
++    mock_apply_duty,
++    mock_get_cur,
++    mock_get_last_nz,
++    mock_is_ready,
++    mock_is_uncertain,
++};
++
++static void
++test_flight3_corebrightness_first_then_fb_sleep_and_fb_wake(void)
++{
++    /* Exact Flight 3 race: CoreBrightness fades WLED to 0 before FB off=1 arrives,
++     * then FB on=0 arrives before CoreBrightness restores brightness. */
++    MockBlHw hw = { 0u, 1024u, true, false, LILAC_V741_APPLY_OK, 0u, 0u, 0u, 0u };
++    struct lilac_v741_bl_sync_state st;
++    lilac_v741_bl_sync_init(&st, true);
++
++    uint16_t target = 999u;
++    auto rc = lilac_v741_display_power_sync(&st, &kOps, &hw, true, &target);
++    CHECK(rc == LILAC_V741_SYNC_OK, "CB-first sleep returns SYNC_OK (0)");
++    CHECK(target == 0u, "CB-first sleep target=0");
++    CHECK(st.sleep_blanked, "CB-first sleep sets sleep_blanked=true");
++    CHECK(st.saved_before_sleep == 1024u, "CB-first sleep preserves last_nonzero_duty=1024");
++    CHECK(st.sleep_commits == 1u && st.wake_commits == 0u && st.fault_count == 0u,
++          "CB-first sleep increments sleep_commits=1");
++    CHECK(hw.apply_calls == 0u, "CB-first sleep performs 0 redundant SPMI writes");
++
++    /* Idempotent duplicate off=1 does not double-count */
++    rc = lilac_v741_display_power_sync(&st, &kOps, &hw, true, &target);
++    CHECK(rc == LILAC_V741_SYNC_NOOP, "duplicate off=1 is NOOP");
++    CHECK(st.sleep_commits == 1u, "duplicate off=1 keeps sleep_commits=1");
++
++    /* FB wake arrives while duty is still 0 -> restores saved_before_sleep (1024) */
++    rc = lilac_v741_display_power_sync(&st, &kOps, &hw, false, &target);
++    CHECK(rc == LILAC_V741_SYNC_OK, "FB wake restores duty and returns SYNC_OK (0)");
++    CHECK(target == 1024u && hw.cur_duty == 1024u, "restored duty == 1024");
++    CHECK(!st.sleep_blanked, "wake clears sleep_blanked");
++    CHECK(st.sleep_commits == 1u && st.wake_commits == 1u && st.fault_count == 0u,
++          "wake increments wake_commits=1 faults=0");
++    CHECK(hw.apply_calls == 1u && hw.last_apply_fade == 7864u, "120ms gentle wake fade");
++    CHECK(hw.wled_ctrl_0x3d8_writes == 0u, "0 writes to WLED CTRL 0x3d8");
++}
++
++static void
++test_corebrightness_prewoke_before_fb_wake(void)
++{
++    /* CoreBrightness fades to 0 before FB off=1, AND restores 1200 before FB on=0 */
++    MockBlHw hw = { 0u, 1200u, true, false, LILAC_V741_APPLY_OK, 0u, 0u, 0u, 0u };
++    struct lilac_v741_bl_sync_state st;
++    lilac_v741_bl_sync_init(&st, true);
++
++    uint16_t target = 0u;
++    CHECK(lilac_v741_display_power_sync(&st, &kOps, &hw, true, &target) == LILAC_V741_SYNC_OK,
++          "CB-first sleep OK");
++    CHECK(st.sleep_blanked && st.sleep_commits == 1u, "sleep_blanked=true sleeps=1");
++
++    /* CoreBrightness already restored hardware duty to 1200 */
++    hw.cur_duty = 1200u;
++    auto rc = lilac_v741_display_power_sync(&st, &kOps, &hw, false, &target);
++    CHECK(rc == LILAC_V741_SYNC_OK, "pre-woken FB wake returns SYNC_OK (0)");
++    CHECK(target == 1200u, "pre-woken wake reports current duty=1200");
++    CHECK(!st.sleep_blanked, "pre-woken wake clears sleep_blanked");
++    CHECK(st.sleep_commits == 1u && st.wake_commits == 1u && st.fault_count == 0u,
++          "pre-woken wake increments wake_commits=1 faults=0");
++    CHECK(hw.apply_calls == 0u, "pre-woken wake does not overwrite hardware duty");
++}
++
++static void
++test_initial_boot_display_on_is_noop(void)
++{
++    MockBlHw hw = { 1989u, 1989u, true, false, LILAC_V741_APPLY_OK, 0u, 0u, 0u, 0u };
++    struct lilac_v741_bl_sync_state st;
++    lilac_v741_bl_sync_init(&st, true);
++
++    uint16_t target = 0u;
++    auto rc = lilac_v741_display_power_sync(&st, &kOps, &hw, false, &target);
++    CHECK(rc == LILAC_V741_SYNC_NOOP, "initial boot display on is NOOP");
++    CHECK(st.sleep_commits == 0u && st.wake_commits == 0u && st.fault_count == 0u,
++          "no spurious sleep/wake commits on initial boot");
++}
++
++static void
++test_fb_first_sleep_and_hw_fault_fail_closed(void)
++{
++    MockBlHw hw = { 1500u, 1500u, true, false, LILAC_V741_APPLY_OK, 0u, 0u, 0u, 0u };
++    struct lilac_v741_bl_sync_state st;
++    lilac_v741_bl_sync_init(&st, true);
++
++    uint16_t target = 0u;
++    CHECK(lilac_v741_display_power_sync(&st, &kOps, &hw, true, &target) == LILAC_V741_SYNC_OK,
++          "FB-first sleep commits 0 duty");
++    CHECK(hw.cur_duty == 0u && st.saved_before_sleep == 1500u && st.sleep_commits == 1u,
++          "FB-first saved=1500 cur=0 sleeps=1");
++
++    /* Transient BUSY on wake preserves sleep_blanked and faults=0 */
++    hw.next_apply_rc = LILAC_V741_APPLY_BUSY;
++    CHECK(lilac_v741_display_power_sync(&st, &kOps, &hw, false, &target) == LILAC_V741_SYNC_BUSY,
++          "transient BUSY returns SYNC_BUSY (-4)");
++    CHECK(st.sleep_blanked && st.fault_count == 0u && st.wake_commits == 0u,
++          "BUSY does not increment fault_count");
++
++    /* Real HW error -> fail-closed rc=-3 and fault_count++ */
++    hw.next_apply_rc = LILAC_V741_APPLY_ERR;
++    CHECK(lilac_v741_display_power_sync(&st, &kOps, &hw, false, &target) == LILAC_V741_SYNC_UNCERTAIN,
++          "real HW error returns SYNC_UNCERTAIN (-3)");
++    CHECK(st.fault_count == 1u && hw.uncertain, "fault_count=1 and HW locked uncertain");
++    CHECK(hw.wled_ctrl_0x3d8_writes == 0u, "0 writes to 0x3d8 even on fault");
++}
++
++int
++main(void)
++{
++    test_flight3_corebrightness_first_then_fb_sleep_and_fb_wake();
++    test_corebrightness_prewoke_before_fb_wake();
++    test_initial_boot_display_on_is_noop();
++    test_fb_first_sleep_and_hw_fault_fail_closed();
++    std::printf("v743_r2_wled_sync_proto: pass=%d fail=%d\n", g_pass, g_fail);
++    return g_fail == 0 ? 0 : 1;
++}
