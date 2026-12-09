@@ -1,0 +1,598 @@
+# v743-r3 Patch 0013: PMI8998 WLED4 Sleep Floor (0.4% Anti-OVP) + Wake Sync & Negative FadePeriod Fix
+# Target base: v743-r2 overlay (after 0001..0012)
+# Root cause (Flight 3 r3-v743-r2-ram-r14-display-sleep-wake, token=1408336a1686225e):
+#   Holding WLED4 SINK duty=0x000 while MODULE_EN=1 (0x3d8 read-only, 0 writes) unloaded
+#   the PMI8998 boost converter during sleep and tripped WLED3_CTRL_REG_OVP_FAULT_BIT
+#   (0x3d8:0x08=0x02, fault=2), locking LILAC_BL_STATE_LOCKED_UNCERTAIN on wake (rc=-3, 0xe00002bc).
+#   CoreBrightness also sent signed Q16.16 FadePeriod=-1.0 (0xffff0000=4294901760 -> 0xe00002c2).
+# Scope: iokit/Kernel/arm/AppleARMBacklight.cpp, iokit/Kernel/arm/LilacBacklightOwner.h,
+#        iokit/Kernel/arm/LilacBacklightStateMachine.h, iokit/Kernel/arm/test_v743_r3_c11_sync.c,
+#        iokit/Kernel/arm/test_v743_r3_wled_wake_sync_proto.cpp
+# Non-frozen incremental rebuild targets: SweetFramebuffer.arm64.cpo, AppleARMBacklight.arm64.cpo
+# Frozen boundary: 0 intersection with 1,107 frozen objects (SweetGPU.cpp & xnu/lilac-current.patch untouched).
+
+diff --git a/iokit/Kernel/arm/AppleARMBacklight.cpp b/iokit/Kernel/arm/AppleARMBacklight.cpp
+--- a/iokit/Kernel/arm/AppleARMBacklight.cpp
++++ b/iokit/Kernel/arm/AppleARMBacklight.cpp
+@@ -119,8 +119,14 @@
+         dictionary->getCount() != (level ? 3u : 2u)) {
+         return kIOReturnBadArgument;
+     }
++    uint64_t fade_val = fade->unsigned64BitValue();
++    /* iOS CoreBrightness sends signed Q16.16 -1.0 (0xffff0000 = 4294901760) for immediate updates. */
++    if (fV740State && ((fade_val >= 0x80000000ull && fade_val <= 0xffffffffull) ||
++                       fade_val >= 0xffffffff80000000ull)) {
++        fade_val = 0u;
++    }
+     const struct lilac_backlight_request request = {
+-        brightness->unsigned64BitValue(), fade->unsigned64BitValue(),
++        brightness->unsigned64BitValue(), fade_val,
+         level ? level->unsigned64BitValue() : 0, level != nullptr,
+     };
+     if (!fRequestLock || !IOLockTryLock(fRequestLock)) return kIOReturnBusy;
+diff --git a/iokit/Kernel/arm/LilacBacklightOwner.h b/iokit/Kernel/arm/LilacBacklightOwner.h
+--- a/iokit/Kernel/arm/LilacBacklightOwner.h
++++ b/iokit/Kernel/arm/LilacBacklightOwner.h
+@@ -306,6 +306,9 @@
+         return false;
+     }
+ 
++    owner->v740_state.current_duty = report->restore_snapshot.duty[0];
++    owner->v740_state.hw_duty = report->restore_snapshot.duty[0];
++    owner->v740_state.last_nonzero_duty = report->restore_snapshot.duty[0];
+     report->passed = true;
+     return true;
+ }
+diff --git a/iokit/Kernel/arm/LilacBacklightStateMachine.h b/iokit/Kernel/arm/LilacBacklightStateMachine.h
+--- a/iokit/Kernel/arm/LilacBacklightStateMachine.h
++++ b/iokit/Kernel/arm/LilacBacklightStateMachine.h
+@@ -27,6 +27,9 @@
+ 
+ enum {
+     LILAC_V740_BL_MIN_DUTY          = (4095u * 4u) / 1000u, /* 16 */
++    /* PMI8998 WLED4 hardware minimum operating duty (0.4%) while MODULE_EN=1 (0 writes to 0x3d8).
++     * Holding duty=0x000 with MODULE_EN=1 unloads the boost converter and trips OVP (0x3d8:0x08=0x02). */
++    LILAC_V740_BL_SLEEP_FLOOR_DUTY  = LILAC_V740_BL_MIN_DUTY,
+     LILAC_V740_BL_MAX_FADE_MS       = 1500u,
+     LILAC_V740_BL_MIN_FADE_MS       = 20u,
+     LILAC_V740_BL_MIN_FADE_DELTA    = 16u,
+@@ -70,6 +73,7 @@
+     enum lilac_bl_power_state power_state;
+     bool busy;
+     uint16_t current_duty;
++    uint16_t hw_duty;
+     uint16_t last_nonzero_duty;
+     uint8_t last_fault;
+     uint32_t last_fade_steps;
+@@ -195,6 +199,7 @@
+     }
+ 
+     st->current_duty = target_duty;
++    st->hw_duty = target_duty;
+     st->last_fault = 0u;
+     st->total_commits++;
+     return 0;
+@@ -237,6 +242,7 @@
+         return false;
+     }
+     st->current_duty = snap.duty[0];
++    st->hw_duty = snap.duty[0];
+     st->last_nonzero_duty = snap.duty[0];
+     st->power_state = LILAC_BL_STATE_ON;
+     return true;
+@@ -264,7 +270,9 @@
+     }
+ 
+     st->busy = true;
+-    const uint16_t target = lilac_bl_v740_map_brightness(range, request.brightness, st->verified_ceiling);
++    const uint16_t target_logical = lilac_bl_v740_map_brightness(range, request.brightness, st->verified_ceiling);
++    const uint16_t target_hw = (target_logical == 0u)
++        ? (uint16_t)LILAC_V740_BL_SLEEP_FLOOR_DUTY : target_logical;
+     const enum lilac_bl_power_state prev_state = st->power_state;
+ 
+     /* Pre-check current hardware snapshot matches expected state (ON or OFF). */
+@@ -278,18 +286,26 @@
+     }
+ 
+     /* Idempotent no-op (including OFF -> OFF or ON -> same duty). */
+-    if (before.duty[0] == target) {
+-        st->current_duty = target;
++    if (before.duty[0] == target_hw) {
++        st->current_duty = target_logical;
++        st->hw_duty = target_hw;
+         st->last_fade_steps = 0u;
+-        st->power_state = (target == 0u) ? LILAC_BL_STATE_OFF : LILAC_BL_STATE_ON;
++        if (target_logical == 0u) {
++            st->power_state = LILAC_BL_STATE_OFF;
++            if (prev_state != LILAC_BL_STATE_OFF) st->off_transitions++;
++        } else {
++            st->power_state = LILAC_BL_STATE_ON;
++            st->last_nonzero_duty = target_logical;
++            if (prev_state == LILAC_BL_STATE_OFF) st->wake_transitions++;
++        }
+         st->busy = false;
+         return LILAC_BL_V740_UNCHANGED;
+     }
+ 
+     const uint16_t start_duty = before.duty[0];
+     const uint32_t fade_ms = lilac_bl_v740_fade_q16_to_ms(request.fade);
+-    const uint32_t delta = (target > start_duty) ? (uint32_t)(target - start_duty)
+-                                                 : (uint32_t)(start_duty - target);
++    const uint32_t delta = (target_hw > start_duty) ? (uint32_t)(target_hw - start_duty)
++                                                    : (uint32_t)(start_duty - target_hw);
+ 
+     uint32_t steps = 1u;
+     uint32_t step_delay_ms = 0u;
+@@ -310,9 +326,9 @@
+     for (uint32_t i = 1u; i <= steps; ++i) {
+         uint16_t step_duty;
+         if (i == steps) {
+-            step_duty = target;
++            step_duty = target_hw;
+         } else {
+-            int64_t diff = (int64_t)target - (int64_t)start_duty;
++            int64_t diff = (int64_t)target_hw - (int64_t)start_duty;
+             int64_t interp = (int64_t)start_duty + (diff * (int64_t)i) / (int64_t)steps;
+             if (interp < (int64_t)LILAC_V740_BL_MIN_DUTY) interp = (int64_t)LILAC_V740_BL_MIN_DUTY;
+             if (interp > (int64_t)st->verified_ceiling) interp = (int64_t)st->verified_ceiling;
+@@ -334,12 +350,15 @@
+         }
+     }
+ 
+-    if (target == 0u) {
++    st->hw_duty = target_hw;
++    if (target_logical == 0u) {
++        st->current_duty = 0u;
+         st->power_state = LILAC_BL_STATE_OFF;
+         if (prev_state != LILAC_BL_STATE_OFF) st->off_transitions++;
+     } else {
++        st->current_duty = target_logical;
+         st->power_state = LILAC_BL_STATE_ON;
+-        st->last_nonzero_duty = target;
++        st->last_nonzero_duty = target_logical;
+         if (prev_state == LILAC_BL_STATE_OFF) st->wake_transitions++;
+     }
+     st->busy = false;
+diff --git a/iokit/Kernel/arm/test_v743_r3_c11_sync.c b/iokit/Kernel/arm/test_v743_r3_c11_sync.c
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/test_v743_r3_c11_sync.c
+@@ -0,0 +1,79 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * Strict C11 (-std=c11 -Wall -Wextra -Werror) unit test for LilacDisplayPowerSync.h
++ */
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++
++#include "LilacDisplayPowerSync.h"
++
++static int g_pass = 0;
++static int g_fail = 0;
++
++#define CHECK(cond, msg)                                                   \
++    do {                                                                   \
++        if (cond) {                                                        \
++            g_pass++;                                                      \
++        } else {                                                           \
++            g_fail++;                                                      \
++            fprintf(stderr, "C11 FAIL [line %d]: %s\n", __LINE__, (msg));  \
++        }                                                                  \
++    } while (0)
++
++struct c11_mock_hw {
++    uint16_t cur;
++    uint16_t last_nz;
++    bool ready;
++    bool uncertain;
++    int apply_rc;
++    uint32_t apply_calls;
++};
++
++static int
++c11_apply(void *ctx, uint16_t target, uint64_t fade_q16)
++{
++    struct c11_mock_hw *hw = (struct c11_mock_hw *)ctx;
++    (void)fade_q16;
++    hw->apply_calls++;
++    if (hw->apply_rc != LILAC_V741_APPLY_OK) {
++        if (hw->apply_rc == LILAC_V741_APPLY_ERR) {
++            hw->uncertain = true;
++        }
++        return hw->apply_rc;
++    }
++    hw->cur = target;
++    if (target >= LILAC_V741_BL_MIN_DUTY) {
++        hw->last_nz = target;
++    }
++    return LILAC_V741_APPLY_OK;
++}
++
++static uint16_t c11_get_cur(void *ctx) { return ((struct c11_mock_hw *)ctx)->cur; }
++static uint16_t c11_get_last_nz(void *ctx) { return ((struct c11_mock_hw *)ctx)->last_nz; }
++static bool c11_is_ready(void *ctx) { return ((struct c11_mock_hw *)ctx)->ready; }
++static bool c11_is_uncertain(void *ctx) { return ((struct c11_mock_hw *)ctx)->uncertain; }
++
++int
++main(void)
++{
++    static const struct lilac_v741_bl_sync_ops ops = {
++        c11_apply, c11_get_cur, c11_get_last_nz, c11_is_ready, c11_is_uncertain
++    };
++    struct c11_mock_hw hw = { 0u, 1024u, true, false, LILAC_V741_APPLY_OK, 0u };
++    struct lilac_v741_bl_sync_state st;
++    lilac_v741_bl_sync_init(&st, true);
++
++    uint16_t target = 999u;
++    CHECK(lilac_v741_display_power_sync(&st, &ops, &hw, true, &target) == LILAC_V741_SYNC_OK,
++          "C11 CB-first sleep OK");
++    CHECK(target == 0u && st.sleep_commits == 1u && st.wake_commits == 0u && st.fault_count == 0u,
++          "C11 sleep counters");
++
++    CHECK(lilac_v741_display_power_sync(&st, &ops, &hw, false, &target) == LILAC_V741_SYNC_OK,
++          "C11 FB wake OK");
++    CHECK(target == 1024u && hw.cur == 1024u && st.wake_commits == 1u && st.fault_count == 0u,
++          "C11 wake restored 1024");
++
++    printf("v743_r3_c11_sync: pass=%d fail=%d\n", g_pass, g_fail);
++    return g_fail == 0 ? 0 : 1;
++}
+diff --git a/iokit/Kernel/arm/test_v743_r3_wled_wake_sync_proto.cpp b/iokit/Kernel/arm/test_v743_r3_wled_wake_sync_proto.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/test_v743_r3_wled_wake_sync_proto.cpp
+@@ -0,0 +1,354 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * Host C++17 ASan+UBSan full-stack unit tests for v743-r3 WLED Wake Sync fix.
++ * Models PMI8998 WLED4 hardware (0x3d8 CTRL + 0x3d9 SINK) including boost OVP
++ * trip (0x3d8:0x08 BIT(1)=0x02) if duty==0 is held while MODULE_EN=1.
++ */
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++
++#include "LilacBacklightOwner.h"
++#include "LilacDisplayPowerSync.h"
++
++static int g_pass = 0;
++static int g_fail = 0;
++
++#define CHECK(cond, msg)                                                      \
++    do {                                                                      \
++        if (cond) {                                                           \
++            g_pass++;                                                         \
++        } else {                                                              \
++            g_fail++;                                                         \
++            std::fprintf(stderr, "FAIL [line %d]: %s\n", __LINE__, (msg));    \
++        }                                                                     \
++    } while (0)
++
++struct VirtualPmi8998Wled {
++    uint8_t ctrl_fault;       /* 0x3d8:0x08 */
++    uint8_t ctrl_mod_en;      /* 0x3d8:0x46 (bit 7 = MODULE_EN) */
++    uint8_t sink_curr_sink;   /* 0x3d9:0x46 (bits [7:4] = sink_mask) */
++    uint8_t sink_sync;        /* 0x3d9:0x47 */
++    uint8_t sink_mod0;        /* 0x3d9:0x50 */
++    uint8_t sink_mod1;        /* 0x3d9:0x60 */
++    uint16_t staged_duty0;    /* 0x3d9:0x57..0x58 */
++    uint16_t staged_duty1;    /* 0x3d9:0x67..0x68 */
++    uint16_t active_duty0;
++    uint16_t active_duty1;
++    uint32_t ctrl_0x3d8_writes;
++    uint32_t sink_writes;
++    uint32_t sink_poison;
++    uint32_t delay_total_us;
++};
++
++static void
++wled_init(VirtualPmi8998Wled *hw, uint16_t init_duty)
++{
++    std::memset(hw, 0, sizeof(*hw));
++    hw->ctrl_fault = 0x00u;
++    hw->ctrl_mod_en = 0x80u;      /* MODULE_EN=1 */
++    hw->sink_curr_sink = 0x30u;   /* sinks=3 */
++    hw->sink_sync = 0x0fu;        /* matches real silicon boot sync_init=0x0f */
++    hw->sink_mod0 = 0x80u;
++    hw->sink_mod1 = 0x80u;
++    hw->staged_duty0 = init_duty;
++    hw->staged_duty1 = init_duty;
++    hw->active_duty0 = init_duty;
++    hw->active_duty1 = init_duty;
++}
++
++/* Simulate several seconds of display sleep dwell on PMI8998 WLED4 boost converter:
++ * if MODULE_EN=1 and both strings sit at duty=0 (0% PWM, unloaded), boost floats into OVP (0x02). */
++static void
++wled_simulate_sleep_dwell(VirtualPmi8998Wled *hw)
++{
++    if ((hw->ctrl_mod_en & 0x80u) != 0u &&
++        hw->active_duty0 == 0u && hw->active_duty1 == 0u) {
++        hw->ctrl_fault |= 0x02u; /* WLED3_CTRL_REG_OVP_FAULT_BIT */
++    }
++}
++
++static int mock_spmi_init(void *) { return 0; }
++
++static int
++mock_lane_snapshot(void *ctx, unsigned ppid, struct LilacSpmiLaneSnapshot *out)
++{
++    auto *hw = static_cast<VirtualPmi8998Wled *>(ctx);
++    std::memset(out, 0, sizeof(*out));
++    out->revision = 1u;
++    out->ppid = ppid;
++    out->matches = 1u;
++    out->selected = (ppid == 0x3d8u) ? 76u : 68u;
++    out->lanes[0].apid = out->selected;
++    out->lanes[0].map_word = (ppid << 8);
++    out->lanes[0].owner_word = 0u; /* EE0 */
++    out->lanes[0].observer_mapped = 1u;
++    out->lanes[0].writer_mapped = (ppid == 0x3d9u) ? 1u : 0u;
++    out->lanes[0].poisoned = (ppid == 0x3d9u) ? hw->sink_poison : 0u;
++    return 0;
++}
++
++static int
++mock_spmi_read(void *ctx, unsigned ppid, unsigned addr, uint8_t *out)
++{
++    auto *hw = static_cast<VirtualPmi8998Wled *>(ctx);
++    uint8_t off = (uint8_t)(addr & 0xffu);
++    if (ppid == 0x3d8u) {
++        if (off == 0x08u) { *out = hw->ctrl_fault; return 0; }
++        if (off == 0x46u) { *out = hw->ctrl_mod_en; return 0; }
++        return -1;
++    }
++    if (ppid == 0x3d9u) {
++        switch (off) {
++        case 0x46u: *out = hw->sink_curr_sink; return 0;
++        case 0x47u: *out = hw->sink_sync; return 0;
++        case 0x50u: *out = hw->sink_mod0; return 0;
++        case 0x60u: *out = hw->sink_mod1; return 0;
++        case 0x57u: *out = (uint8_t)(hw->active_duty0 & 0xffu); return 0;
++        case 0x58u: *out = (uint8_t)((hw->active_duty0 >> 8) & 0x0fu); return 0;
++        case 0x67u: *out = (uint8_t)(hw->active_duty1 & 0xffu); return 0;
++        case 0x68u: *out = (uint8_t)((hw->active_duty1 >> 8) & 0x0fu); return 0;
++        default: return -1;
++        }
++    }
++    return -1;
++}
++
++static int
++mock_spmi_write(void *ctx, unsigned ppid, unsigned addr, uint8_t val)
++{
++    auto *hw = static_cast<VirtualPmi8998Wled *>(ctx);
++    if (ppid == 0x3d8u) {
++        hw->ctrl_0x3d8_writes++;
++        return -1;
++    }
++    if (ppid != 0x3d9u) return -1;
++    hw->sink_writes++;
++    uint8_t off = (uint8_t)(addr & 0xffu);
++    switch (off) {
++    case 0x57u: hw->staged_duty0 = (uint16_t)((hw->staged_duty0 & 0x0f00u) | val); return 0;
++    case 0x58u: hw->staged_duty0 = (uint16_t)((hw->staged_duty0 & 0x00ffu) | ((uint16_t)(val & 0x0fu) << 8)); return 0;
++    case 0x67u: hw->staged_duty1 = (uint16_t)((hw->staged_duty1 & 0x0f00u) | val); return 0;
++    case 0x68u: hw->staged_duty1 = (uint16_t)((hw->staged_duty1 & 0x00ffu) | ((uint16_t)(val & 0x0fu) << 8)); return 0;
++    case 0x47u:
++        if ((hw->sink_sync & 0x0fu) == 0u && (val & 0x0fu) == 0x0fu) {
++            hw->active_duty0 = hw->staged_duty0;
++            hw->active_duty1 = hw->staged_duty1;
++        }
++        hw->sink_sync = val;
++        return 0;
++    default:
++        return -1;
++    }
++}
++
++static void
++mock_delay_us(void *ctx, uint16_t us)
++{
++    static_cast<VirtualPmi8998Wled *>(ctx)->delay_total_us += us;
++}
++
++static const struct lilac_backlight_hw_ops kHwOps = {
++    mock_spmi_init,
++    mock_lane_snapshot,
++    mock_spmi_read,
++    mock_spmi_write,
++    mock_delay_us,
++};
++
++struct SyncBridge {
++    struct lilac_backlight_owner_state *owner;
++};
++
++static int
++bridge_apply_duty(void *ctx, uint16_t target_duty, uint64_t fade_q16)
++{
++    auto *b = static_cast<SyncBridge *>(ctx);
++    struct lilac_backlight_range range = { 0u, LILAC_BACKLIGHT_VERIFIED_CEILING, target_duty };
++    struct lilac_backlight_request req = { target_duty, fade_q16, 0u, false };
++    enum lilac_bl_v740_rc rc = lilac_bl_v740_apply(&b->owner->v740_state, range, req);
++    if (rc == LILAC_BL_V740_VERIFIED || rc == LILAC_BL_V740_UNCHANGED) {
++        return LILAC_V741_APPLY_OK;
++    }
++    if (rc == LILAC_BL_V740_BUSY) return LILAC_V741_APPLY_BUSY;
++    return LILAC_V741_APPLY_ERR;
++}
++
++static uint16_t bridge_get_cur(void *ctx) { return static_cast<SyncBridge *>(ctx)->owner->v740_state.current_duty; }
++static uint16_t bridge_get_last_nz(void *ctx) { return static_cast<SyncBridge *>(ctx)->owner->v740_state.last_nonzero_duty; }
++static bool bridge_is_ready(void *ctx) {
++    auto *o = static_cast<SyncBridge *>(ctx)->owner;
++    return o->initialized && o->v740_state.power_state != LILAC_BL_STATE_UNINIT;
++}
++static bool bridge_is_uncertain(void *ctx) {
++    return static_cast<SyncBridge *>(ctx)->owner->v740_state.power_state == LILAC_BL_STATE_LOCKED_UNCERTAIN;
++}
++
++static const struct lilac_v741_bl_sync_ops kSyncOps = {
++    bridge_apply_duty,
++    bridge_get_cur,
++    bridge_get_last_nz,
++    bridge_is_ready,
++    bridge_is_uncertain,
++};
++
++static uint64_t
++normalize_fade_like_apple_arm_backlight(uint64_t fade_raw)
++{
++    if ((fade_raw >= 0x80000000ull && fade_raw <= 0xffffffffull) ||
++        fade_raw >= 0xffffffff80000000ull) {
++        return 0u;
++    }
++    return fade_raw;
++}
++
++static void
++test_flight3_full_chain_no_boot_adjust(void)
++{
++    VirtualPmi8998Wled hw;
++    wled_init(&hw, 1024u);
++
++    struct lilac_backlight_owner_state owner = {};
++    struct lilac_backlight_range range = {};
++    struct lilac_wled_snapshot snap = {};
++    CHECK(lilac_backlight_owner_prepare(&owner, &kHwOps, &hw, &range, &snap), "prepare OK");
++    CHECK(owner.v740_state.last_nonzero_duty == 1024u && owner.v740_state.current_duty == 1024u,
++          "init last_nonzero_duty=1024 from HW snapshot");
++
++    struct lilac_backlight_selftest_report rep = {};
++    CHECK(lilac_backlight_owner_selftest(&owner, range, &rep), "selftest OK");
++    CHECK(owner.v740_state.last_nonzero_duty == 1024u && owner.v740_state.hw_duty == 1024u,
++          "post-selftest last_nonzero_duty=1024 preserved");
++
++    struct lilac_v741_bl_sync_state sync = {};
++    lilac_v741_bl_sync_init(&sync, true);
++    SyncBridge bridge = { &owner };
++
++    /* Step 1: Sleep - CoreBrightness fades to brightness=0 FIRST (fade=12124) */
++    struct lilac_backlight_request cb_off = { 0u, 12124u, 0u, false };
++    auto vrc = lilac_bl_v740_apply(&owner.v740_state, range, cb_off);
++    CHECK(vrc == LILAC_BL_V740_VERIFIED, "CB sleep setProperties(0, fade=12124) VERIFIED");
++    CHECK(owner.v740_state.current_duty == 0u, "logical current_duty=0");
++    CHECK(owner.v740_state.hw_duty == LILAC_V740_BL_SLEEP_FLOOR_DUTY, "hw_duty=16 sleep floor");
++    CHECK(hw.active_duty0 == 16u && hw.active_duty1 == 16u, "PMI8998 SINK stays at 0.4% (16) load");
++    CHECK(owner.v740_state.last_nonzero_duty == 1024u, "last_nonzero_duty=1024 preserved across sleep");
++    CHECK(owner.v740_state.power_state == LILAC_BL_STATE_OFF, "power_state=OFF");
++
++    /* Step 2: Sleep - SweetFramebuffer off=1 sync */
++    uint16_t target = 999u;
++    auto src = lilac_v741_display_power_sync(&sync, &kSyncOps, &bridge, true, &target);
++    CHECK(src == LILAC_V741_SYNC_OK && target == 0u, "FB off=1 rc=0 duty=0");
++    CHECK(sync.sleep_commits == 1u && sync.wake_commits == 0u && sync.fault_count == 0u,
++          "FB off=1 sleeps=1 wakes=0 faults=0");
++
++    /* Step 3: Sleep dwell - verify boost converter does NOT trip OVP */
++    wled_simulate_sleep_dwell(&hw);
++    CHECK(hw.ctrl_fault == 0u, "zero OVP fault during sleep dwell");
++
++    /* Step 4: Wake - SweetFramebuffer off=0 sync restores 1024 */
++    src = lilac_v741_display_power_sync(&sync, &kSyncOps, &bridge, false, &target);
++    CHECK(src == LILAC_V741_SYNC_OK && target == 1024u, "FB off=0 rc=0 duty=1024");
++    CHECK(sync.sleep_commits == 1u && sync.wake_commits == 1u && sync.fault_count == 0u,
++          "FB off=0 sleeps=1 wakes=1 faults=0");
++    CHECK(hw.active_duty0 == 1024u && hw.active_duty1 == 1024u, "PMI8998 SINK restored to 1024");
++    CHECK(owner.v740_state.power_state == LILAC_BL_STATE_ON && owner.v740_state.current_duty == 1024u,
++          "power_state=ON current_duty=1024");
++
++    /* Step 5: CoreBrightness wake setProperties(1024, fade=12124) -> UNCHANGED (rc=0x0) */
++    struct lilac_backlight_request cb_on = { 1024u, 12124u, 0u, false };
++    vrc = lilac_bl_v740_apply(&owner.v740_state, range, cb_on);
++    CHECK(vrc == LILAC_BL_V740_UNCHANGED && owner.v740_state.last_fault == 0u,
++          "CB wake setProperties(1024, fade=12124) rc=0x0 fault=0");
++
++    /* Step 6: CoreBrightness negative Q16.16 fade=4294901760 (0xffff0000) -> normalized to 0 */
++    struct lilac_backlight_request cb_neg = {
++        1024u, normalize_fade_like_apple_arm_backlight(4294901760ull), 0u, false
++    };
++    CHECK(lilac_backlight_request_valid(range, cb_neg), "normalized negative fade is valid");
++    vrc = lilac_bl_v740_apply(&owner.v740_state, range, cb_neg);
++    CHECK(vrc == LILAC_BL_V740_UNCHANGED && owner.v740_state.last_fault == 0u,
++          "CB wake setProperties(1024, fade=4294901760) rc=0x0 fault=0");
++
++    CHECK(hw.ctrl_0x3d8_writes == 0u, "strictly 0 writes to WLED CTRL 0x3d8 / MODULE_EN");
++}
++
++static void
++test_fb_first_sleep_wake_and_min_duty_boundary(void)
++{
++    VirtualPmi8998Wled hw;
++    wled_init(&hw, 1989u);
++    struct lilac_backlight_owner_state owner = {};
++    struct lilac_backlight_range range = {};
++    struct lilac_wled_snapshot snap = {};
++    struct lilac_backlight_selftest_report rep = {};
++    CHECK(lilac_backlight_owner_prepare(&owner, &kHwOps, &hw, &range, &snap), "prepare 1989 OK");
++    CHECK(lilac_backlight_owner_selftest(&owner, range, &rep), "selftest 1989 OK");
++
++    struct lilac_v741_bl_sync_state sync = {};
++    lilac_v741_bl_sync_init(&sync, true);
++    SyncBridge bridge = { &owner };
++
++    /* FB off=1 arrives BEFORE CoreBrightness */
++    uint16_t target = 999u;
++    CHECK(lilac_v741_display_power_sync(&sync, &kSyncOps, &bridge, true, &target) == LILAC_V741_SYNC_OK,
++          "FB-first off=1 OK");
++    CHECK(target == 0u && hw.active_duty0 == 16u && owner.v740_state.current_duty == 0u,
++          "FB-first off=1 sets hw=16 logical=0");
++
++    /* CoreBrightness late brightness=0 is idempotent UNCHANGED */
++    struct lilac_backlight_request cb_off = { 0u, 12124u, 0u, false };
++    uint32_t writes_before = hw.sink_writes;
++    CHECK(lilac_bl_v740_apply(&owner.v740_state, range, cb_off) == LILAC_BL_V740_UNCHANGED,
++          "late CB brightness=0 is idempotent UNCHANGED");
++    CHECK(hw.sink_writes == writes_before, "0 redundant SPMI writes on late CB brightness=0");
++
++    wled_simulate_sleep_dwell(&hw);
++    CHECK(hw.ctrl_fault == 0u, "0 OVP after FB-first sleep dwell");
++
++    /* FB off=0 restores 1989 */
++    CHECK(lilac_v741_display_power_sync(&sync, &kSyncOps, &bridge, false, &target) == LILAC_V741_SYNC_OK,
++          "FB-first off=0 OK");
++    CHECK(target == 1989u && hw.active_duty0 == 1989u && sync.wake_commits == 1u && sync.fault_count == 0u,
++          "FB-first off=0 restores 1989");
++    CHECK(hw.ctrl_0x3d8_writes == 0u, "0 writes to 0x3d8");
++}
++
++static void
++test_real_hw_fault_remains_fail_closed(void)
++{
++    VirtualPmi8998Wled hw;
++    wled_init(&hw, 1024u);
++    struct lilac_backlight_owner_state owner = {};
++    struct lilac_backlight_range range = {};
++    struct lilac_wled_snapshot snap = {};
++    struct lilac_backlight_selftest_report rep = {};
++    CHECK(lilac_backlight_owner_prepare(&owner, &kHwOps, &hw, &range, &snap), "prepare OK");
++    CHECK(lilac_backlight_owner_selftest(&owner, range, &rep), "selftest OK");
++
++    struct lilac_v741_bl_sync_state sync = {};
++    lilac_v741_bl_sync_init(&sync, true);
++    SyncBridge bridge = { &owner };
++
++    uint16_t target = 0u;
++    CHECK(lilac_v741_display_power_sync(&sync, &kSyncOps, &bridge, true, &target) == LILAC_V741_SYNC_OK,
++          "sleep OK before fault injection");
++
++    /* Inject real hardware OVP fault (0x3d8:0x08 = 0x02) */
++    hw.ctrl_fault = 0x02u;
++    auto rc = lilac_v741_display_power_sync(&sync, &kSyncOps, &bridge, false, &target);
++    CHECK(rc == LILAC_V741_SYNC_UNCERTAIN, "real HW fault returns rc=-3 (SYNC_UNCERTAIN)");
++    CHECK(sync.fault_count == 1u && owner.v740_state.last_fault == 2u,
++          "fault_count=1 and last_fault=2 recorded");
++    CHECK(owner.v740_state.power_state == LILAC_BL_STATE_LOCKED_UNCERTAIN,
++          "state machine locked uncertain fail-closed");
++    CHECK(hw.ctrl_0x3d8_writes == 0u, "0 writes to 0x3d8 on fault");
++}
++
++int
++main(void)
++{
++    test_flight3_full_chain_no_boot_adjust();
++    test_fb_first_sleep_wake_and_min_duty_boundary();
++    test_real_hw_fault_remains_fail_closed();
++    std::printf("v743_r3_wled_wake_sync_proto: pass=%d fail=%d\n", g_pass, g_fail);
++    return g_fail == 0 ? 0 : 1;
++}
