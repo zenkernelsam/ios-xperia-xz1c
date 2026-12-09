@@ -75,12 +75,23 @@ GLAYOUT_REV4_COLS_PX: Tuple[int, int, int, int] = (94, 271, 448, 626)
 GLAYOUT_REV4_ROWS_PX: Tuple[int, int, int, int, int] = (170, 356, 542, 727, 914)
 GLAYOUT_REV4_APPS: Dict[str, Dict[str, Any]] = {
     # Page 1 (model 178, below 2x2 top widgets)
+    "FaceTime": {"bundle_id": "com.apple.facetime", "page": 1, "row": 3, "col": 1, "x": 94, "y": 542},
     "Calendar": {"bundle_id": "com.apple.mobilecal", "page": 1, "row": 3, "col": 2, "x": 271, "y": 542},
     "Photos": {"bundle_id": "com.apple.mobileslideshow", "page": 1, "row": 3, "col": 3, "x": 448, "y": 542},
     "Clock": {"bundle_id": "com.apple.mobiletimer", "page": 1, "row": 4, "col": 3, "x": 448, "y": 727},
+    "News": {"bundle_id": "com.apple.news", "page": 1, "row": 4, "col": 4, "x": 626, "y": 727},
+    "TV": {"bundle_id": "com.apple.tv", "page": 1, "row": 5, "col": 1, "x": 94, "y": 914},
+    "Podcasts": {"bundle_id": "com.apple.podcasts", "page": 1, "row": 5, "col": 2, "x": 271, "y": 914},
     "Maps": {"bundle_id": "com.apple.Maps", "page": 1, "row": 5, "col": 4, "x": 626, "y": 914},
     # Page 2 (model 179, 5x4 full grid, silicon-verified GLAYOUT rev=4 n=170)
     "Weather": {"bundle_id": "com.apple.weather", "page": 2, "row": 1, "col": 1, "x": 94, "y": 170},
+    "FindMy": {"bundle_id": "com.apple.findmy", "page": 2, "row": 1, "col": 3, "x": 448, "y": 170},
+    "Home": {"bundle_id": "com.apple.Home", "page": 2, "row": 1, "col": 4, "x": 626, "y": 170},
+    "MobileStore": {"bundle_id": "com.apple.MobileStore", "page": 2, "row": 2, "col": 2, "x": 271, "y": 356},
+    "Fitness": {"bundle_id": "com.apple.Fitness", "page": 2, "row": 2, "col": 3, "x": 448, "y": 356},
+    "Bridge": {"bundle_id": "com.apple.Bridge", "page": 2, "row": 2, "col": 4, "x": 626, "y": 356},
+    "Translate": {"bundle_id": "com.apple.Translate", "page": 2, "row": 3, "col": 2, "x": 271, "y": 542},
+    "Files": {"bundle_id": "com.apple.DocumentsApp", "page": 2, "row": 3, "col": 3, "x": 448, "y": 542},
     "Shortcuts": {"bundle_id": "com.apple.shortcuts", "page": 2, "row": 3, "col": 4, "x": 626, "y": 542},
     "Wallet": {"bundle_id": "com.apple.Passbook", "page": 2, "row": 4, "col": 1, "x": 94, "y": 727},
     "Settings": {"bundle_id": "com.apple.Preferences", "page": 2, "row": 4, "col": 2, "x": 271, "y": 727},
@@ -135,7 +146,13 @@ STAGE5_GALLIUM_PROCS: Tuple[str, ...] = (
 STAGE6_GALLIUM_PROCS: Tuple[str, ...] = STAGE5_GALLIUM_PROCS + (
     "MobilePhone", "Freeform", "Passbook", "Shortcuts",
 )
-UI_CORE_PROCS = frozenset(STAGE6_GALLIUM_PROCS) | frozenset({"backboardd"})
+STAGE7_GALLIUM_PROCS: Tuple[str, ...] = STAGE6_GALLIUM_PROCS + (
+    "FaceTime", "News", "TV", "Podcasts", "FindMy", "Home",
+    "MobileStore", "Fitness", "Bridge", "Translate", "Measure", "Magnifier",
+    "WeatherPoster", "GradientPosterExtension", "PhotosPosterProvider",
+    "CalendarWidgetExtension",
+)
+UI_CORE_PROCS = frozenset(STAGE7_GALLIUM_PROCS) | frozenset({"backboardd"})
 
 
 class GuardrailError(ValueError):
@@ -886,6 +903,34 @@ def playbook_stage6_multi_app_smoke(
     return pb
 
 
+def playbook_stage7_multi_app_smoke(
+    first_app: str = "Calendar",
+    second_app: str = "Translate",
+    app_launch_wait_s: float = 8.0,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """Scene H (stage7-multi-app-smoke): Verifies newly admitted Stage 7A (48-proc) apps.
+
+    Defaults to Calendar (Page 1 R3C2, MobileCal — silicon-proven rich UI) +
+    Translate (Page 2 R3C2, newly admitted Stage 7A offline-safe app) with
+    app_launch_wait_s=8.0 so both screens render genuinely distinct real UIs
+    (app1 vs app2 >= 5%, sim >= 85%, 0 crashes). Other Stage 7A apps (FaceTime,
+    News, TV, Podcasts, FindMy, Home, MobileStore, Fitness, Bridge) and Files
+    are also registered in GLAYOUT_REV4_APPS and covered by STAGE7_GALLIUM_PROCS
+    (48/48). Strictly 4 scanouts <= 4, 0 Power keys, compatible with
+    --hold-for-selftest & selftest-done.json.
+    """
+    pb = playbook_stage5_multi_app_smoke(
+        first_app=first_app,
+        second_app=second_app,
+        app_launch_wait_s=app_launch_wait_s,
+        **kwargs,
+    )
+    pb["name"] = f"v8_stage7_multi_app_smoke_{first_app.lower()}_{second_app.lower()}"
+    pb["scenario"] = "stage7-multi-app-smoke"
+    return pb
+
+
 def get_scenario_playbook(scenario: str, **kwargs: Any) -> Dict[str, Any]:
     if scenario == "default":
         return default_selftest_playbook(**kwargs)
@@ -903,6 +948,8 @@ def get_scenario_playbook(scenario: str, **kwargs: Any) -> Dict[str, Any]:
         return playbook_stage5_multi_app_smoke(**kwargs)
     if scenario == "stage6-multi-app-smoke":
         return playbook_stage6_multi_app_smoke(**kwargs)
+    if scenario == "stage7-multi-app-smoke":
+        return playbook_stage7_multi_app_smoke(**kwargs)
     raise GuardrailError(f"Unknown built-in scenario: {scenario!r}")
 
 
@@ -1804,6 +1851,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "display-sleep-wake",
             "stage5-multi-app-smoke",
             "stage6-multi-app-smoke",
+            "stage7-multi-app-smoke",
         ),
         default="default",
         help="Built-in v5/v6/v7 scenario playbook (ignored if --playbook is provided)",

@@ -18,6 +18,7 @@ from diagnostic_candidate import (
     PERIPH_V745_KERNEL_SHA,
     PERIPH_V745_R2_KERNEL_SHA,
     PERIPH_V746_KERNEL_SHA,
+    PERIPH_V747_KERNEL_SHA,
     configuration,
 )
 from native_grid_control import validate as validate_grid_control
@@ -401,6 +402,11 @@ class Stage2BStage3RolloutTests(unittest.TestCase):
         pkg_bad['gallium_cfg']['allowed_processes'] = list(GALLIUM_STAGE6_PROCESSES)
         with self.assertRaises(AssertionError):
             validate_wled_gpu_record(rec7, pkg_bad, binding)
+
+        rec7_v747 = dict(rec7)
+        rec7_v747['kernel_sha256'] = PERIPH_V747_KERNEL_SHA
+        rec7_v747['screen_snapshot_binding'] = screen_binding(rec7_v747)
+        validate_wled_gpu_record(rec7_v747, pkg, binding)
 
 
 if __name__ == '__main__':

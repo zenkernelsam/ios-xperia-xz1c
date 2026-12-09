@@ -39,7 +39,9 @@ from ui_selftest import (
     playbook_display_sleep_wake,
     playbook_stage5_multi_app_smoke,
     playbook_stage6_multi_app_smoke,
+    playbook_stage7_multi_app_smoke,
     STAGE6_GALLIUM_PROCS,
+    STAGE7_GALLIUM_PROCS,
     parse_display_sleep_wake_events,
     parse_crash_events,
     resolve_cycle_run_dir,
@@ -1232,6 +1234,69 @@ class UiSelftestV8Tests(unittest.TestCase):
         c = parse_crash_events("CRASH Freeform[312] sig 11\nSWEET LOOP ACK FASTBOOT\n")
         self.assertEqual(c["ui_fatal_crash_count"], 1)
         self.assertEqual(c["ui_fatal_crash_procs"], ["Freeform"])
+
+    def test_stage7_multi_app_smoke_playbook_and_crash_coverage(self) -> None:
+        self.assertEqual(len(STAGE7_GALLIUM_PROCS), 48)
+        for app in (
+            "FaceTime", "News", "TV", "Podcasts", "FindMy", "Home",
+            "MobileStore", "Fitness", "Bridge", "Translate", "Files",
+        ):
+            self.assertIn(app, GLAYOUT_REV4_APPS)
+        self.assertEqual(GLAYOUT_REV4_APPS["Translate"]["bundle_id"], "com.apple.Translate")
+        self.assertEqual((GLAYOUT_REV4_APPS["Translate"]["x"], GLAYOUT_REV4_APPS["Translate"]["y"]), (271, 542))
+        self.assertEqual(GLAYOUT_REV4_APPS["News"]["bundle_id"], "com.apple.news")
+        self.assertEqual((GLAYOUT_REV4_APPS["News"]["x"], GLAYOUT_REV4_APPS["News"]["y"]), (626, 727))
+
+        pb = playbook_stage7_multi_app_smoke()
+        validate_playbook(pb, TOKEN, DeviceSafetyBinding())
+        self.assertEqual(pb["scenario"], "stage7-multi-app-smoke")
+        self.assertEqual(pb["target_apps"], ["Calendar", "Translate"])
+        self.assertEqual(pb["target_bundle_ids"], ["com.apple.mobilecal", "com.apple.Translate"])
+        launch_sleeps = [
+            s["seconds"] for i, s in enumerate(pb["steps"])
+            if s.get("action") == "sleep" and i > 0 and pb["steps"][i - 1].get("action") == "tap"
+        ]
+        self.assertEqual(launch_sleeps, [8.0, 8.0])
+
+        pb_alt = playbook_stage7_multi_app_smoke(first_app="News", second_app="Bridge")
+        validate_playbook(pb_alt, TOKEN, DeviceSafetyBinding())
+        self.assertEqual(pb_alt["target_bundle_ids"], ["com.apple.news", "com.apple.Bridge"])
+
+        # E2E smoke with mock frames verifies app1 vs app2 >= 5%, sim >= 85%, 0 crashes
+        stage7_clean_log = "\n".join([
+            "SWEET METAL M7 SYS mode=gallium p=SpringBoard sc_g=0 sc_fb=0 sr_g=0 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
+            "SWEET METAL M7 SYS mode=gallium p=MobileCal sc_g=1 sc_fb=0 sr_g=12 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
+            "SWEET METAL M7 SYS mode=gallium p=Translate sc_g=2 sc_fb=0 sr_g=18 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
+        ])
+        with tempfile.TemporaryDirectory() as td:
+            tr = TelemetryMockTransport(
+                {
+                    "home_before": lambda p: _make_home_png(p, 0),
+                    "app1_opened": _make_calendar_app_png,
+                    "app2_opened": _make_settings_brightness_png,
+                    "home_after": lambda p: _make_home_png(p, 175),
+                },
+                serial_log_text=stage7_clean_log,
+            )
+            rep = run_selftest(
+                pb, TOKEN, DeviceSafetyBinding(com_port="COM17"), tr, Path(td), sleep_fn=lambda _: None,
+            )
+            self.assertEqual(rep["verdict"], "PASS", rep["failures"])
+            self.assertGreaterEqual(rep["visual_checks"]["app1_opened_vs_app2_opened_diff_pct"], 5.0)
+            self.assertGreaterEqual(rep["visual_checks"]["home_before_vs_home_after_similarity_pct"], 85.0)
+            self.assertEqual(rep["crash_checks"]["total_crashes"], 0)
+
+        # CLI --dump-playbook check
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["--scenario", "stage7-multi-app-smoke", "--dump-playbook"])
+        self.assertEqual(rc, 0)
+        validate_playbook(json.loads(buf.getvalue()), TOKEN, DeviceSafetyBinding(com_port="COM17"))
+
+        # Verify fatal crash in a newly admitted Stage 7A app is flagged as UI fatal
+        c = parse_crash_events("CRASH Translate[401] sig 11\nSWEET LOOP ACK FASTBOOT\n")
+        self.assertEqual(c["ui_fatal_crash_count"], 1)
+        self.assertEqual(c["ui_fatal_crash_procs"], ["Translate"])
 
 
 if __name__ == "__main__":
