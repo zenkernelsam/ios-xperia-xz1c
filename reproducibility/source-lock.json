@@ -219,7 +219,7 @@
       "make-program-cache-identity.py": "0620f0de7ac8a75e8a6930cc70d99588f7ce647c0b1525e1be2c0cd1ea309d0f",
       "IR3CacheAPI.h": "9d5ec15c901109be334f8b1dc6ea25a097bfae890e7649aeb5527c53bb14ebef",
       "IR3CacheRecord.h": "33e47b25fba0e87e51a50866e5e493382d3785c5ce26ed4bd61570ef75283aad",
-      "ir3_cache.c": "16ad6d2998381b1398fef46a49eb971989fba3c5c8e9111dcd691dd6c8f92243",
+      "ir3_cache.c": "a5fadc49704c8bc0eb8d41c787ed1737986afccdd43dbd5753a1a74ddf0e609a",
       "ca_matrix_probe.c": "cd6716dc61e47b24fdf3145591ffc99df599e94bf659327a7ab454c86264d89c",
       "CAMatrixProbeValues.h": "dad8432c0cf501c712b4d526485e8071dee7e45d39c95d9e8a5b597e0cca1ec5",
       "CAMatrixShaders.h": "ef0cc019007af00c68367ddc547e94be2613fabe0cd61307fa48a99688d26653",

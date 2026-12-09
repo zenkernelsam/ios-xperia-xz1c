@@ -16,6 +16,8 @@
 
 #define SWEET_IR3_CACHE_MAX_FILES 2048u
 #define SWEET_IR3_CACHE_MAX_BYTES (UINT64_C(128)<<20)
+#define SWEET_IR3_CACHE_ACCEPT_LOG_CAP 32u
+#define SWEET_IR3_CACHE_ACCEPT_LOG_CAP_VERBOSE 128u
 static _Atomic uint64_t counters[6]; /* miss, accepted, stored, rejected, read, written */
 static pthread_mutex_t cache_write_gate=PTHREAD_MUTEX_INITIALIZER;
 static _Atomic unsigned temporary_sequence,log_count;
@@ -27,6 +29,9 @@ static unsigned budget_files;
 static uint64_t budget_bytes;
 static bool fsync_enabled(void)
 {const char *v=getenv("SWEETGL_IR3_CACHE_FSYNC");return v && !strcmp(v,"1");}
+static unsigned accept_log_cap(void)
+{const char *v=getenv("SWEETGL_IR3_CACHE_VERBOSE");
+ return (v && !strcmp(v,"1"))?SWEET_IR3_CACHE_ACCEPT_LOG_CAP_VERBOSE:SWEET_IR3_CACHE_ACCEPT_LOG_CAP;}
 static void maybe_log_summary(void)
 {
     int saved_errno=errno;
@@ -34,8 +39,8 @@ static void maybe_log_summary(void)
              st=atomic_load(&counters[2]),rej=atomic_load(&counters[3]),
              rb=atomic_load(&counters[4]),wb=atomic_load(&counters[5]);
     uint64_t total=miss+acc+st+rej;
-    static const uint64_t thresh[5]={1u,16u,64u,256u,1024u};
-    for(unsigned i=0;i<5;++i){
+    static const uint64_t thresh[7]={1u,16u,64u,256u,1024u,4096u,16384u};
+    for(unsigned i=0;i<7;++i){
         if(total<thresh[i])break;
         uint32_t bit=1u<<i;
         if(!(atomic_fetch_or(&summary_mask,bit)&bit)){
@@ -130,7 +135,7 @@ done:errno=incoming;return result;
 __attribute__((visibility("default"))) void sweetgl_ir3_cache_accepted(size_t bytes)
 {
     atomic_fetch_add(&counters[1],1);maybe_log_summary();
-    if(atomic_fetch_add(&log_count,1)<128)sweet_drm_log("SWEET IR3 CACHE accepted bytes=%lu original_payload_checked=1 compiler_skipped=1",(unsigned long)bytes);
+    if(atomic_fetch_add(&log_count,1)<accept_log_cap())sweet_drm_log("SWEET IR3 CACHE accepted bytes=%lu original_payload_checked=1 compiler_skipped=1",(unsigned long)bytes);
 }
 __attribute__((visibility("default"))) void sweetgl_ir3_cache_rejected(void){atomic_fetch_add(&counters[3],1);maybe_log_summary();}
 __attribute__((visibility("default"))) void sweetgl_ir3_cache_digest(const void *data,size_t bytes,unsigned char out[32])

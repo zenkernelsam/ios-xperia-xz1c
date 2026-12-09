@@ -79,9 +79,14 @@ GLAYOUT_REV4_APPS: Dict[str, Dict[str, Any]] = {
     "Photos": {"bundle_id": "com.apple.mobileslideshow", "page": 1, "row": 3, "col": 3, "x": 448, "y": 542},
     "Clock": {"bundle_id": "com.apple.mobiletimer", "page": 1, "row": 4, "col": 3, "x": 448, "y": 727},
     "Maps": {"bundle_id": "com.apple.Maps", "page": 1, "row": 5, "col": 4, "x": 626, "y": 914},
-    # Page 2 (model 179, 5x4 full grid)
+    # Page 2 (model 179, 5x4 full grid, silicon-verified GLAYOUT rev=4 n=170)
     "Weather": {"bundle_id": "com.apple.weather", "page": 2, "row": 1, "col": 1, "x": 94, "y": 170},
+    "Shortcuts": {"bundle_id": "com.apple.shortcuts", "page": 2, "row": 3, "col": 4, "x": 626, "y": 542},
+    "Wallet": {"bundle_id": "com.apple.Passbook", "page": 2, "row": 4, "col": 1, "x": 94, "y": 727},
     "Settings": {"bundle_id": "com.apple.Preferences", "page": 2, "row": 4, "col": 2, "x": 271, "y": 727},
+    "Freeform": {"bundle_id": "com.apple.freeform", "page": 2, "row": 5, "col": 1, "x": 94, "y": 914},
+    # Dock (silicon-verified GLAYOUT rev=4 n=174 screen=0,553,360,80 @2x -> y=1186)
+    "Phone": {"bundle_id": "com.apple.mobilephone", "page": 1, "row": 6, "col": 1, "x": 94, "y": 1186},
 }
 
 # Serial telemetry line patterns matching xnu/support/AppleARMBacklight.cpp,
@@ -127,7 +132,10 @@ STAGE5_GALLIUM_PROCS: Tuple[str, ...] = (
     "Calculator", "Contacts", "Weather", "Maps", "Files", "Tips", "Reminders",
     "Stocks", "Compass", "VoiceMemos", "Health", "Books", "Music", "AppStore",
 )
-UI_CORE_PROCS = frozenset(STAGE5_GALLIUM_PROCS) | frozenset({"backboardd"})
+STAGE6_GALLIUM_PROCS: Tuple[str, ...] = STAGE5_GALLIUM_PROCS + (
+    "MobilePhone", "Freeform", "Passbook", "Shortcuts",
+)
+UI_CORE_PROCS = frozenset(STAGE6_GALLIUM_PROCS) | frozenset({"backboardd"})
 
 
 class GuardrailError(ValueError):
@@ -851,6 +859,23 @@ def playbook_stage5_multi_app_smoke(
         "steps": steps,
     }
 
+def playbook_stage6_multi_app_smoke(
+    first_app: str = "Phone",
+    second_app: str = "Freeform",
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """Scene G (stage6-multi-app-smoke): Verifies newly admitted Stage 6 (32-proc) apps.
+
+    Defaults to Phone (Dock #1, MobilePhone) + Freeform (Page 2 R5C1, CoreImage/UIKit),
+    with Wallet (Passbook) and Shortcuts also selectable. Strictly 4 scanouts <= 4,
+    0 Power keys, compatible with --hold-for-selftest & selftest-done.json.
+    """
+    pb = playbook_stage5_multi_app_smoke(first_app=first_app, second_app=second_app, **kwargs)
+    pb["name"] = f"v8_stage6_multi_app_smoke_{first_app.lower()}_{second_app.lower()}"
+    pb["scenario"] = "stage6-multi-app-smoke"
+    return pb
+
+
 def get_scenario_playbook(scenario: str, **kwargs: Any) -> Dict[str, Any]:
     if scenario == "default":
         return default_selftest_playbook(**kwargs)
@@ -866,6 +891,8 @@ def get_scenario_playbook(scenario: str, **kwargs: Any) -> Dict[str, Any]:
         return playbook_display_sleep_wake(**kwargs)
     if scenario == "stage5-multi-app-smoke":
         return playbook_stage5_multi_app_smoke(**kwargs)
+    if scenario == "stage6-multi-app-smoke":
+        return playbook_stage6_multi_app_smoke(**kwargs)
     raise GuardrailError(f"Unknown built-in scenario: {scenario!r}")
 
 
@@ -1766,6 +1793,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "stage4-app-smoke",
             "display-sleep-wake",
             "stage5-multi-app-smoke",
+            "stage6-multi-app-smoke",
         ),
         default="default",
         help="Built-in v5/v6/v7 scenario playbook (ignored if --playbook is provided)",

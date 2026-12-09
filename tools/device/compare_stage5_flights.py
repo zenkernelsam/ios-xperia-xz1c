@@ -79,6 +79,10 @@ RE_IR3_ACCEPTED = re.compile(
 RE_IR3_STORED = re.compile(
     r"(?:\|([^|]+)\|\s*)?SWEET IR3 CACHE stored key=([0-9a-fA-F]+)\s+bytes=(\d+)"
 )
+RE_IR3_SUMMARY = re.compile(
+    r"(?:\|([^|]+)\|\s*)?SWEET IR3 CACHE SUMMARY "
+    r"t=(\d+)\s+miss=(\d+)\s+acc=(\d+)\s+st=(\d+)\s+rej=(\d+)\s+rb=(\d+)\s+wb=(\d+)"
+)
 
 RE_METAL_MISSING = re.compile(
     r"(?:\|([^|]+)\|\s*)?SWEET METAL missing class=([^\s]+)\s+selector=([^\s]+)"
@@ -258,6 +262,7 @@ def _empty_metrics(label: str, source_kind: str, source_path: str) -> Dict[str, 
             "per_process": {},
             "bytes_total": 0,
             "bytes_median": None,
+            "summary_procs": [],
             "log_cap_saturated_procs": [],
         },
         "metal_missing": {
@@ -312,6 +317,7 @@ def parse_serial_text(text: str, metrics: Dict[str, Any]) -> Dict[str, Any]:
     m7_per_proc: Dict[str, Dict[str, Any]] = {}
     m7_fb_entries: List[Dict[str, Any]] = []
     ir3_per_proc: Dict[str, Dict[str, int]] = {}
+    ir3_summary_per_proc: Dict[str, Dict[str, int]] = {}
     ir3_bytes: List[int] = []
     missing_selectors: List[str] = []
     quiet_per_proc: Dict[str, int] = {}
@@ -435,6 +441,22 @@ def parse_serial_text(text: str, metrics: Dict[str, Any]) -> Dict[str, Any]:
                     rec = ir3_per_proc.setdefault(proc, {"accepted": 0, "stored": 0, "bytes": 0})
                     rec["stored"] += 1
                     rec["bytes"] += nbytes
+                else:
+                    msum = RE_IR3_SUMMARY.search(line)
+                    if msum:
+                        proc = msum.group(1) or "unknown"
+                        srec = ir3_summary_per_proc.setdefault(
+                            proc, {"t": 0, "miss": 0, "acc": 0, "st": 0, "rej": 0, "rb": 0, "wb": 0}
+                        )
+                        t_val = int(msum.group(2))
+                        if t_val >= srec["t"]:
+                            srec["t"] = t_val
+                            srec["miss"] = int(msum.group(3))
+                            srec["acc"] = int(msum.group(4))
+                            srec["st"] = int(msum.group(5))
+                            srec["rej"] = int(msum.group(6))
+                            srec["rb"] = int(msum.group(7))
+                            srec["wb"] = int(msum.group(8))
 
         # SWEET METAL missing
         if "SWEET METAL missing" in line:
@@ -525,7 +547,15 @@ def parse_serial_text(text: str, metrics: Dict[str, Any]) -> Dict[str, Any]:
     metrics["m7_fb"]["count"] = len(m7_fb_entries)
     metrics["m7_fb"]["entries"] = m7_fb_entries
 
-    # Finalize IR3 CACHE
+    # Finalize IR3 CACHE (prefer cumulative SWEET IR3 CACHE SUMMARY when present)
+    for proc, srec in ir3_summary_per_proc.items():
+        rec = ir3_per_proc.setdefault(proc, {"accepted": 0, "stored": 0, "bytes": 0})
+        rec["accepted"] = max(rec["accepted"], srec["acc"])
+        rec["stored"] = max(rec["stored"], srec["st"])
+        rec["bytes"] = max(rec["bytes"], srec["rb"] + srec["wb"])
+        rec["summary_t"] = srec["t"]
+        rec["summary_miss"] = srec["miss"]
+        rec["summary_rej"] = srec["rej"]
     acc_total = sum(v["accepted"] for v in ir3_per_proc.values())
     sto_total = sum(v["stored"] for v in ir3_per_proc.values())
     ev_total = acc_total + sto_total
@@ -536,14 +566,18 @@ def parse_serial_text(text: str, metrics: Dict[str, Any]) -> Dict[str, Any]:
         round(acc_total * 100.0 / ev_total, 2) if ev_total > 0 else None
     )
     metrics["ir3_cache"]["per_process"] = ir3_per_proc
-    metrics["ir3_cache"]["bytes_total"] = sum(ir3_bytes)
+    metrics["ir3_cache"]["bytes_total"] = max(
+        sum(ir3_bytes), sum(v["bytes"] for v in ir3_per_proc.values())
+    )
     metrics["ir3_cache"]["bytes_median"] = (
         int(statistics.median(ir3_bytes)) if ir3_bytes else None
     )
+    metrics["ir3_cache"]["summary_procs"] = sorted(ir3_summary_per_proc.keys())
     saturated = [
         p
         for p, v in ir3_per_proc.items()
-        if v["accepted"] >= 128 or (v["accepted"] + v["stored"]) >= 256
+        if p not in ir3_summary_per_proc
+        and (v["accepted"] >= 128 or (v["accepted"] + v["stored"]) >= 256)
     ]
     metrics["ir3_cache"]["log_cap_saturated_procs"] = sorted(saturated)
 

@@ -4,7 +4,8 @@
 Zero external dependencies (Python 3.12 stdlib only).
 Supports --mode v740-periph, --mode ux-turbo, --mode both, --mode v741, --mode v741-both,
 --mode v742-tsens, --mode v742-all, --mode v743-cpufreq, --mode v743-all,
---mode v744-pwrtele, or --mode v744-all (or --v744 shorthand).
+--mode v744-pwrtele, --mode v744-all (or --v744 shorthand),
+--mode v745-pmicrtc, or --mode v745-all (or --v745 shorthand).
 Outputs a machine-readable JSON report with PASS/FAIL verdict, measured
 sub-metrics, 1-based verbatim evidence line numbers, and regression alerts.
 """
@@ -39,6 +40,10 @@ V744_PWRTELE_IBAT_MIN_MA = -10000
 V744_PWRTELE_IBAT_MAX_MA = 10000
 V744_PWRTELE_MAX_MASK = 7
 V744_PWRTELE_TOTAL_DOMAINS = 3
+V745_PMICRTC_MAX_MASK = 3
+V745_PMICRTC_TOTAL_DOMAINS = 2
+V745_PMICRTC_MAX_DRIFT_S = 120
+V745_PMICRTC_DEAD_U32 = 0xFFFFFFFF
 DEFAULT_QUIET_TARGETS = (
     "fairplayd.H2",
     "bluetoothd",
@@ -58,7 +63,7 @@ RE_LOOP_ACK = re.compile(r"^SWEET LOOP ACK FASTBOOT token=([0-9a-f]{16})\b")
 # 0001: Peripheral IOKit services
 RE_PERIPH_V740 = re.compile(
     r"SWEET PERIPH V740: dt_hap=(\d+) hap=(\d+) rgb=(\d+) hall=(\d+)"
-    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?\b"
+    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?(?:\s+rtc=(\d+))?\b"
 )
 RE_HAP_SVC = re.compile(
     r"SWEET HAP SVC: ms=(\d+) vm=0x([0-9a-fA-F]+) rc=(-?\d+) total=(\d+) rl=(\d+)\b"
@@ -204,6 +209,24 @@ RE_PWRTELE_V744_ERR = re.compile(
 )
 RE_CMDLINE_PWRTELE_OFF = re.compile(r"(?:^|\s)sweetpwrtele=0(?:\s|$)")
 
+# v745 F1: LilacPmicRtcService PM8998 RTC Counter + Alarm + Uptime Drift read-only SPMI Observer
+RE_PMICRTC_V745_OK = re.compile(
+    r"SWEET PMICRTC V745: ok=1 m=(\d+) "
+    r"rtc=(na|(\d+) en=([01]) drift=([+-]?\d+) stale=([01])) "
+    r"alm=(na|([01])/([01])/(\d+)) "
+    r"p=(\d+)\b"
+)
+RE_PMICRTC_V745_BYPASSED = re.compile(
+    r"SWEET PMICRTC V745: bypassed=1 arg=sweetpmicrtc=0\b"
+)
+RE_PMICRTC_V745_STOPPED = re.compile(
+    r"SWEET PMICRTC V745: stopped=1 streak=(\d+) inv=(\d+) oob=(\d+)\b"
+)
+RE_PMICRTC_V745_ERR = re.compile(
+    r"SWEET PMICRTC V745: ok=0 err=([^\s]+)\b"
+)
+RE_CMDLINE_PMICRTC_OFF = re.compile(r"(?:^|\s)sweetpmicrtc=0(?:\s|$)")
+
 # Serial completeness & line-length gate
 RE_VERMEER_STATUS = re.compile(
     r"VERMEER DEBUG: K70DBG004 events=(\d+) tx=(\d+) rx=(\d+) log=(\d+) dropped=(\d+)"
@@ -222,6 +245,7 @@ SCOPED_LINE_PREFIXES = (
     "SWEET TSENS V742:",
     "SWEET CPUFREQ V743:",
     "SWEET PWRTELE V744:",
+    "SWEET PMICRTC V745:",
     "SWEET QUIET STUB ",
     "SWEET GEOSAFEAREA ",
     "SWEET GEO:",
@@ -1296,6 +1320,231 @@ def check_pwrtele_v744(
 
 
 # ---------------------------------------------------------------------------
+# Mode 7: v745 F1 PM8998 RTC Counter + Alarm + Uptime Drift read-only SPMI Observer
+# ---------------------------------------------------------------------------
+
+def check_pmicrtc_v745(
+    boot_lines: list[tuple[int, str, bytes]],
+    *,
+    allow_bypass: bool = False,
+    min_valid_domains: int = 1,
+    max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
+) -> dict[str, Any]:
+    """Verify v745 F1 PM8998 RTC Counter + Alarm + Uptime Drift read-only SPMI Observer telemetry."""
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+
+    rtc_registered: bool | None = None
+    cmdline_bypass = False
+    log_bypass = False
+    ok_samples: list[dict[str, Any]] = []
+    stopped_events: list[dict[str, Any]] = []
+    err_events: list[dict[str, Any]] = []
+    max_line_seen = 0
+    over_limit_lines = 0
+    prev_poll = 0
+    prev_rtc_sec: int | None = None
+    inv_total = 0
+    oob_total = 0
+    stalled_samples = 0
+
+    for line_no, text, raw_line in boot_lines:
+        m_reg = RE_PERIPH_V740.search(text)
+        if m_reg and m_reg.group(8) is not None:
+            rtc_val = int(m_reg.group(8))
+            rtc_registered = rtc_val == 1
+            evidence.append(_ev(line_no, text))
+            if rtc_val != 1:
+                regressions.append(
+                    f"v745 F1 PMICRTC registration failed: rtc={rtc_val} at line {line_no}"
+                )
+            continue
+
+        if RE_CMDLINE_PMICRTC_OFF.search(text) and "SWEET PMICRTC V745:" not in text:
+            cmdline_bypass = True
+            evidence.append(_ev(line_no, text))
+
+        if "SWEET PMICRTC V745:" not in text:
+            continue
+
+        nbytes = len(raw_line)
+        if nbytes > max_line_seen:
+            max_line_seen = nbytes
+        if nbytes > max_line_bytes:
+            over_limit_lines += 1
+            regressions.append(
+                f"SWEET PMICRTC V745 line exceeds {max_line_bytes} B ({nbytes} B) at line {line_no}"
+            )
+
+        if RE_PMICRTC_V745_BYPASSED.search(text):
+            log_bypass = True
+            evidence.append(_ev(line_no, text))
+            continue
+
+        m_stop = RE_PMICRTC_V745_STOPPED.search(text)
+        if m_stop:
+            rec = {
+                "line": line_no,
+                "streak": int(m_stop.group(1)),
+                "inv": int(m_stop.group(2)),
+                "oob": int(m_stop.group(3)),
+            }
+            inv_total = max(inv_total, rec["inv"])
+            oob_total = max(oob_total, rec["oob"])
+            stopped_events.append(rec)
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v745 F1 PMICRTC fail-closed stopped streak={rec['streak']} "
+                f"inv={rec['inv']} oob={rec['oob']} at line {line_no}"
+            )
+            continue
+
+        m_err = RE_PMICRTC_V745_ERR.search(text)
+        if m_err:
+            err_events.append({"line": line_no, "err": m_err.group(1)})
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v745 F1 PMICRTC error ok=0 err={m_err.group(1)} at line {line_no}"
+            )
+            continue
+
+        m_ok = RE_PMICRTC_V745_OK.search(text)
+        if not m_ok:
+            evidence.append(_ev(line_no, text))
+            regressions.append(f"malformed SWEET PMICRTC V745 line at line {line_no}")
+            continue
+
+        mask = int(m_ok.group(1))
+        rtc_raw = m_ok.group(2)
+        alm_raw = m_ok.group(7)
+        poll = int(m_ok.group(11))
+
+        rtc_valid = rtc_raw != "na"
+        alm_valid = alm_raw != "na"
+        expected_mask = (1 if rtc_valid else 0) | (2 if alm_valid else 0)
+        valid_domains = (1 if rtc_valid else 0) + (1 if alm_valid else 0)
+
+        rec: dict[str, Any] = {
+            "line": line_no,
+            "mask": mask,
+            "valid_domains": valid_domains,
+            "rtc_valid": rtc_valid,
+            "alm_valid": alm_valid,
+            "poll": poll,
+        }
+
+        if rtc_valid:
+            rtc_sec = int(m_ok.group(3))
+            rtc_en = int(m_ok.group(4))
+            drift_s = int(m_ok.group(5))
+            stale = int(m_ok.group(6))
+            rec.update(rtc_sec=rtc_sec, rtc_en=rtc_en, drift_s=drift_s, stale=stale)
+            if rtc_sec >= V745_PMICRTC_DEAD_U32:
+                oob_total += 1
+                regressions.append(
+                    f"SWEET PMICRTC V745 dead-bus rtc={rtc_sec} (0xffffffff) at line {line_no}"
+                )
+            if prev_rtc_sec is not None and rtc_sec < prev_rtc_sec:
+                oob_total += 1
+                regressions.append(
+                    f"SWEET PMICRTC V745 backwards rtc jump {rtc_sec} < {prev_rtc_sec} at line {line_no}"
+                )
+            prev_rtc_sec = rtc_sec
+            if abs(drift_s) > V745_PMICRTC_MAX_DRIFT_S:
+                oob_total += 1
+                regressions.append(
+                    f"SWEET PMICRTC V745 |drift|={abs(drift_s)}s > {V745_PMICRTC_MAX_DRIFT_S}s at line {line_no}"
+                )
+            if stale != 0:
+                stalled_samples += 1
+                regressions.append(f"SWEET PMICRTC V745 rtc stalled (stale=1) at line {line_no}")
+
+        if alm_valid:
+            alm_en = int(m_ok.group(8))
+            alm_fired = int(m_ok.group(9))
+            alm_sec = int(m_ok.group(10))
+            rec.update(alm_en=alm_en, alm_fired=alm_fired, alm_sec=alm_sec)
+            if alm_sec >= V745_PMICRTC_DEAD_U32:
+                oob_total += 1
+                regressions.append(
+                    f"SWEET PMICRTC V745 dead-bus alm={alm_sec} (0xffffffff) at line {line_no}"
+                )
+
+        ok_samples.append(rec)
+        evidence.append(_ev(line_no, text))
+
+        if mask < 1 or mask > V745_PMICRTC_MAX_MASK or mask != expected_mask:
+            inv_total += 1
+            regressions.append(
+                f"SWEET PMICRTC V745 invalid/mismatched mask={mask} (expected {expected_mask}) at line {line_no}"
+            )
+        elif valid_domains < min_valid_domains:
+            regressions.append(
+                f"SWEET PMICRTC V745 valid_domains={valid_domains} below min_valid_domains={min_valid_domains} at line {line_no}"
+            )
+
+        if poll < 1 or poll <= prev_poll:
+            regressions.append(
+                f"SWEET PMICRTC V745 non-monotonic poll={poll} (prev={prev_poll}) at line {line_no}"
+            )
+        prev_poll = max(prev_poll, poll)
+
+    fail_closed_count = len(stopped_events) + len(err_events)
+    bypassed = cmdline_bypass or log_bypass
+    if bypassed:
+        if cmdline_bypass and not log_bypass:
+            regressions.append(
+                "sweetpmicrtc=0 set in boot-args but missing "
+                "'SWEET PMICRTC V745: bypassed=1 arg=sweetpmicrtc=0' confirmation"
+            )
+        if ok_samples:
+            regressions.append(
+                f"v745 F1 PMICRTC bypass violated: observed {len(ok_samples)} 'ok=1' "
+                f"SPMI poll line(s) while sweetpmicrtc=0 active"
+            )
+        if not allow_bypass:
+            regressions.append("v745 F1 PMICRTC bypassed via 'sweetpmicrtc=0'")
+    else:
+        if not ok_samples and fail_closed_count == 0:
+            regressions.append(
+                "missing 'SWEET PMICRTC V745: ok=1 ...' read-only SPMI Observer telemetry line"
+            )
+
+    rtc_secs = [r["rtc_sec"] for r in ok_samples if "rtc_sec" in r]
+    drifts = [r["drift_s"] for r in ok_samples if "drift_s" in r]
+    return {
+        "name": "pmicrtc_v745",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "rtc_registered": rtc_registered,
+            "pmicrtc_bypassed": bypassed,
+            "cmdline_sweetpmicrtc_zero": cmdline_bypass,
+            "log_bypassed_confirmed": log_bypass,
+            "sample_count": len(ok_samples),
+            "fail_closed": fail_closed_count,
+            "inv": inv_total,
+            "oob": oob_total,
+            "total_domains": V745_PMICRTC_TOTAL_DOMAINS,
+            "min_valid_domains_observed": min((r["valid_domains"] for r in ok_samples), default=None),
+            "max_valid_domains_observed": max((r["valid_domains"] for r in ok_samples), default=None),
+            "rtc_samples": sum(1 for r in ok_samples if r["rtc_valid"]),
+            "alm_samples": sum(1 for r in ok_samples if r["alm_valid"]),
+            "rtc_min_sec": min(rtc_secs) if rtc_secs else None,
+            "rtc_max_sec": max(rtc_secs) if rtc_secs else None,
+            "drift_min_s": min(drifts) if drifts else None,
+            "drift_max_s": max(drifts) if drifts else None,
+            "stalled_samples": stalled_samples,
+            "max_poll": prev_poll,
+            "max_line_bytes_seen": max_line_seen,
+            "over_limit_lines": over_limit_lines,
+            "last_sample": ok_samples[-1] if ok_samples else None,
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Mode 4: v742 F1 TSENS read-only on-chip thermal telemetry checks
 # ---------------------------------------------------------------------------
 
@@ -2185,6 +2434,8 @@ def verify_log_bytes(
     min_v743_cpufreq_clusters: int = 1,
     allow_v744_pwrtele_bypass: bool = False,
     min_v744_pwrtele_domains: int = 1,
+    allow_v745_pmicrtc_bypass: bool = False,
+    min_v745_pmicrtc_domains: int = 1,
 ) -> dict[str, Any]:
     lines = _extract_lines(raw_bytes)
     window = _detect_window(lines, token)
@@ -2259,6 +2510,14 @@ def verify_log_bytes(
             boot_lines,
             allow_bypass=allow_v744_pwrtele_bypass,
             min_valid_domains=min_v744_pwrtele_domains,
+            max_line_bytes=max_line_bytes,
+        )
+
+    if "v745-pmicrtc" in modes:
+        checks["pmicrtc_v745"] = check_pmicrtc_v745(
+            boot_lines,
+            allow_bypass=allow_v745_pmicrtc_bypass,
+            min_valid_domains=min_v745_pmicrtc_domains,
             max_line_bytes=max_line_bytes,
         )
 
@@ -2338,7 +2597,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src.add_argument("--run-dir", type=Path, help="Trial directory containing cycle-01/serial.raw.log")
     p.add_argument(
         "--mode",
-        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all"),
+        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all"),
         default="both",
         help="Verification mode (default: both)",
     )
@@ -2346,6 +2605,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--v744",
         action="store_true",
         help="Shorthand to include v744 F1 PM8998 PON + PMI8998 SMB2/FG3 telemetry check (upgrades default mode to v744-all)",
+    )
+    p.add_argument(
+        "--v745",
+        action="store_true",
+        help="Shorthand to include v745 F1 PM8998 RTC + Alarm + Uptime Drift telemetry check (upgrades default mode to v745-all)",
     )
     p.add_argument("--token", help="Optional 16-hex boot token to strictly bind LIVE..ACK")
     p.add_argument("--output", type=Path, help="Write full JSON report to this path")
@@ -2376,6 +2640,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-v743-cpufreq-clusters", type=int, default=1)
     p.add_argument("--allow-v744-pwrtele-bypass", action="store_true")
     p.add_argument("--min-v744-pwrtele-domains", type=int, default=1)
+    p.add_argument("--allow-v745-pmicrtc-bypass", action="store_true")
+    p.add_argument("--min-v745-pmicrtc-domains", type=int, default=1)
     return p
 
 
@@ -2413,6 +2679,10 @@ def main(argv: list[str] | None = None) -> int:
         modes = ("v744-pwrtele",)
     elif args.mode == "v744-all":
         modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele")
+    elif args.mode == "v745-pmicrtc":
+        modes = ("v745-pmicrtc",)
+    elif args.mode == "v745-all":
+        modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc")
     else:
         modes = (args.mode,)
     if args.v744:
@@ -2420,6 +2690,11 @@ def main(argv: list[str] | None = None) -> int:
             modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele")
         elif "v744-pwrtele" not in modes:
             modes = tuple(list(modes) + ["v744-pwrtele"])
+    if args.v745:
+        if args.mode == "both":
+            modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc")
+        elif "v745-pmicrtc" not in modes:
+            modes = tuple(list(modes) + ["v745-pmicrtc"])
     quiet_targets = tuple(t.strip() for t in args.quiet_targets.split(",") if t.strip())
     raw_bytes = log_path.read_bytes()
 
@@ -2450,6 +2725,8 @@ def main(argv: list[str] | None = None) -> int:
         min_v743_cpufreq_clusters=args.min_v743_cpufreq_clusters,
         allow_v744_pwrtele_bypass=args.allow_v744_pwrtele_bypass,
         min_v744_pwrtele_domains=args.min_v744_pwrtele_domains,
+        allow_v745_pmicrtc_bypass=args.allow_v745_pmicrtc_bypass,
+        min_v745_pmicrtc_domains=args.min_v745_pmicrtc_domains,
     )
 
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"

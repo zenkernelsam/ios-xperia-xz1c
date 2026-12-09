@@ -38,6 +38,8 @@ from ui_selftest import (
     playbook_stage4_app_smoke,
     playbook_display_sleep_wake,
     playbook_stage5_multi_app_smoke,
+    playbook_stage6_multi_app_smoke,
+    STAGE6_GALLIUM_PROCS,
     parse_display_sleep_wake_events,
     parse_crash_events,
     resolve_cycle_run_dir,
@@ -1207,6 +1209,21 @@ class UiSelftestV8Tests(unittest.TestCase):
             self.assertEqual(rep["verdict"], "FAIL")
             self.assertEqual(rep["crash_checks"]["reportcrash_aks_count"], 1)
             self.assertTrue(any("reportcrash_aks_exceeded" in f for f in rep["failures"]))
+
+
+    def test_stage6_multi_app_smoke_playbook_and_crash_coverage(self) -> None:
+        self.assertEqual(len(STAGE6_GALLIUM_PROCS), 32)
+        for app in ("Phone", "Freeform", "Wallet", "Shortcuts"):
+            self.assertIn(app, GLAYOUT_REV4_APPS)
+        pb = playbook_stage6_multi_app_smoke()
+        validate_playbook(pb, TOKEN, DeviceSafetyBinding())
+        self.assertEqual(pb["scenario"], "stage6-multi-app-smoke")
+        self.assertEqual(pb["target_apps"], ["Phone", "Freeform"])
+        self.assertEqual(pb["target_bundle_ids"], ["com.apple.mobilephone", "com.apple.freeform"])
+        # Verify fatal crash in a newly admitted Stage 6 app is flagged as UI fatal
+        c = parse_crash_events("CRASH Freeform[312] sig 11\nSWEET LOOP ACK FASTBOOT\n")
+        self.assertEqual(c["ui_fatal_crash_count"], 1)
+        self.assertEqual(c["ui_fatal_crash_procs"], ["Freeform"])
 
 
 if __name__ == "__main__":

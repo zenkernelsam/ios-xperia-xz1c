@@ -1146,6 +1146,152 @@ class TestV740PeriphVerifier(unittest.TestCase):
             self.assertEqual(p2["summary"]["total"], 14)
             self.assertTrue(p2["checks"]["pwrtele_v744"]["metrics"]["pwr_registered"])
 
+    def test_59_v745_pmicrtc_nominal_and_partial_domains_pass(self) -> None:
+        lines = [
+            f"SWEET LOOP LIVE proto=1 token={TOKEN}",
+            "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1",
+            "SWEET PMICRTC V745: ok=1 m=3 rtc=2769138 en=1 drift=+0 stale=0 alm=1/0/2772738 p=1",
+            "SWEET PMICRTC V745: ok=1 m=3 rtc=2769168 en=1 drift=+0 stale=0 alm=1/0/2772738 p=7",
+            "VERMEER DEBUG: K70DBG004 events=100 tx=1000 rx=10 log=1000 dropped=0",
+            f"SWEET LOOP ACK FASTBOOT token={TOKEN}",
+        ]
+        rep = verifier.verify_log_bytes(
+            to_bytes(lines), modes=("v745-pmicrtc",), min_v745_pmicrtc_domains=2
+        )
+        self.assertEqual(rep["verdict"], "PASS", rep["regressions"])
+        m = rep["checks"]["pmicrtc_v745"]["metrics"]
+        self.assertTrue(m["rtc_registered"])
+        self.assertEqual(m["sample_count"], 2)
+        self.assertEqual(m["inv"], 0)
+        self.assertEqual(m["oob"], 0)
+        self.assertEqual(m["min_valid_domains_observed"], 2)
+        self.assertEqual(m["rtc_min_sec"], 2769138)
+        self.assertEqual(m["rtc_max_sec"], 2769168)
+        self.assertEqual(m["drift_max_s"], 0)
+        self.assertEqual(m["stalled_samples"], 0)
+
+        partial = [
+            f"SWEET LOOP LIVE proto=1 token={TOKEN}",
+            "SWEET PMICRTC V745: ok=1 m=1 rtc=2769138 en=1 drift=-1 stale=0 alm=na p=1",
+            "VERMEER DEBUG: K70DBG004 events=100 tx=1000 rx=10 log=1000 dropped=0",
+            f"SWEET LOOP ACK FASTBOOT token={TOKEN}",
+        ]
+        self.assertEqual(
+            verifier.verify_log_bytes(to_bytes(partial), modes=("v745-pmicrtc",))["verdict"], "PASS"
+        )
+        self.assertEqual(
+            verifier.verify_log_bytes(
+                to_bytes(partial), modes=("v745-pmicrtc",), min_v745_pmicrtc_domains=2
+            )["verdict"],
+            "FAIL",
+        )
+
+    def test_60_v745_pmicrtc_faults_oob_backwards_stalled_bypass_and_line_limit(self) -> None:
+        cases = [
+            ("stopped", ["SWEET PMICRTC V745: stopped=1 streak=3 inv=3 oob=0"]),
+            ("err", ["SWEET PMICRTC V745: ok=0 err=no_valid_domain"]),
+            ("bad_mask", ["SWEET PMICRTC V745: ok=1 m=1 rtc=2769138 en=1 drift=+0 stale=0 alm=1/0/2772738 p=1"]),
+            ("dead_rtc", ["SWEET PMICRTC V745: ok=1 m=3 rtc=4294967295 en=1 drift=+0 stale=0 alm=1/0/2772738 p=1"]),
+            ("dead_alm", ["SWEET PMICRTC V745: ok=1 m=3 rtc=2769138 en=1 drift=+0 stale=0 alm=1/0/4294967295 p=1"]),
+            ("oob_drift", ["SWEET PMICRTC V745: ok=1 m=3 rtc=2769138 en=1 drift=+121 stale=0 alm=1/0/2772738 p=1"]),
+            ("stalled", ["SWEET PMICRTC V745: ok=1 m=3 rtc=2769138 en=1 drift=+0 stale=1 alm=1/0/2772738 p=1"]),
+            (
+                "backwards_rtc",
+                [
+                    "SWEET PMICRTC V745: ok=1 m=3 rtc=2769150 en=1 drift=+0 stale=0 alm=1/0/2772738 p=1",
+                    "SWEET PMICRTC V745: ok=1 m=3 rtc=2769149 en=1 drift=+0 stale=0 alm=1/0/2772738 p=2",
+                ],
+            ),
+            (
+                "non_mono_poll",
+                [
+                    "SWEET PMICRTC V745: ok=1 m=3 rtc=2769138 en=1 drift=+0 stale=0 alm=1/0/2772738 p=4",
+                    "SWEET PMICRTC V745: ok=1 m=3 rtc=2769148 en=1 drift=+0 stale=0 alm=1/0/2772738 p=4",
+                ],
+            ),
+            (
+                "over_180b",
+                [
+                    "SWEET PMICRTC V745: ok=1 m=3 rtc=2769138 en=1 drift=+0 stale=0 alm=1/0/2772738 p=1 "
+                    + ("x" * 120),
+                ],
+            ),
+        ]
+        for label, payload in cases:
+            with self.subTest(case=label):
+                lines = [f"SWEET LOOP LIVE proto=1 token={TOKEN}"] + payload + [
+                    "VERMEER DEBUG: K70DBG004 events=100 tx=1000 rx=10 log=1000 dropped=0",
+                    f"SWEET LOOP ACK FASTBOOT token={TOKEN}",
+                ]
+                rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v745-pmicrtc",))
+                self.assertEqual(rep["verdict"], "FAIL", label)
+
+        byp = [
+            f"SWEET LOOP LIVE proto=1 token={TOKEN}",
+            "SWEET PMICRTC V745: bypassed=1 arg=sweetpmicrtc=0",
+            "VERMEER DEBUG: K70DBG004 events=100 tx=1000 rx=10 log=1000 dropped=0",
+            f"SWEET LOOP ACK FASTBOOT token={TOKEN}",
+        ]
+        self.assertEqual(
+            verifier.verify_log_bytes(to_bytes(byp), modes=("v745-pmicrtc",))["verdict"], "FAIL"
+        )
+        self.assertEqual(
+            verifier.verify_log_bytes(
+                to_bytes(byp), modes=("v745-pmicrtc",), allow_v745_pmicrtc_bypass=True
+            )["verdict"],
+            "PASS",
+        )
+
+    def test_61_v745_cli_modes_and_v745_shorthand(self) -> None:
+        base = [
+            (
+                "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1"
+                if l.startswith("SWEET PERIPH V740:")
+                else l
+            )
+            for l in make_golden_combined_lines()
+        ]
+        lines = base[:-1] + [
+            "SWEET FB: display off",
+            "SWEET FB BL SYNC: off=1 rc=0 duty=0 sleeps=1 wakes=0 faults=0",
+            "SWEET FB: display on",
+            "SWEET FB BL SYNC: off=0 rc=0 duty=1024 sleeps=1 wakes=1 faults=0",
+            "SWEET HALL V741: lid=1 trans=1 poll_ok=4 cfg=0x00000003 io=0x00000000",
+            "SWEET TSENS V742: ok=1 v=20/20 cpu=48.7 gpu=44.2 max=51.3 hw=2.3/2.3 poll=1 inv=0 oob=0",
+            "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2457MHz(L=128,d=1) lock=3 poll=1 inv=0 oob=0",
+            "SWEET PWRTELE V744: ok=1 m=7 pon=0x01/0x00/0x02 smb=05/00/00/01/00/20 u=08 fg=86%/4185mV/-320mA p=1",
+            "SWEET PMICRTC V745: ok=1 m=3 rtc=2769138 en=1 drift=+0 stale=0 alm=1/0/2772738 p=1",
+            base[-1],
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            log_p = Path(td) / "v745.raw.log"
+            log_p.write_bytes(to_bytes(lines))
+            buf1 = io.StringIO()
+            with redirect_stdout(buf1):
+                rc1 = verifier.main(["--log", str(log_p), "--mode", "v745-pmicrtc", "--min-v745-pmicrtc-domains", "2"])
+            self.assertEqual(rc1, 0)
+            p1 = json.loads(buf1.getvalue())
+            self.assertEqual(p1["verdict"], "PASS")
+            self.assertEqual(p1["summary"]["total"], 2)
+
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = verifier.main([
+                    "--log", str(log_p),
+                    "--v745",
+                    "--require-v741-sleep-wake",
+                    "--require-v741-hall-event",
+                    "--min-v742-tsens-zones", "20",
+                    "--min-v743-cpufreq-clusters", "2",
+                    "--min-v744-pwrtele-domains", "3",
+                    "--min-v745-pmicrtc-domains", "2",
+                ])
+            self.assertEqual(rc2, 0)
+            p2 = json.loads(buf2.getvalue())
+            self.assertEqual(p2["verdict"], "PASS")
+            self.assertEqual(p2["summary"]["total"], 15)
+            self.assertTrue(p2["checks"]["pmicrtc_v745"]["metrics"]["rtc_registered"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

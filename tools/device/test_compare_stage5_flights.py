@@ -471,5 +471,28 @@ class CompareStage5V81FixesTests(unittest.TestCase):
             self.assertEqual(rep["critical_regressions"], 2, rep["regressions"])
 
 
+    def test_v82_ir3_cache_summary_clears_log_cap_saturation_warning(self) -> None:
+        with_summary = (
+            SAMPLE_BASELINE_SERIAL
+            + "".join(
+                "|backboardd| SWEET IR3 CACHE accepted bytes=2048 original_payload_checked=1 compiler_skipped=1\n"
+                for _ in range(128)
+            )
+            + "|backboardd| SWEET IR3 CACHE SUMMARY t=256 miss=0 acc=256 st=0 rej=0 rb=981440 wb=0\n"
+        )
+        m_base = cmp_mod.parse_serial_text(
+            with_summary, cmp_mod._empty_metrics("a", "serial_log", "a")
+        )
+        m_cand = cmp_mod.parse_serial_text(
+            with_summary, cmp_mod._empty_metrics("b", "serial_log", "b")
+        )
+        self.assertEqual(m_cand["ir3_cache"]["per_process"]["backboardd"]["accepted"], 256)
+        self.assertEqual(m_cand["ir3_cache"]["summary_procs"], ["backboardd"])
+        self.assertEqual(m_cand["ir3_cache"]["log_cap_saturated_procs"], [])
+        comp = cmp_mod.compare_flights(m_base, m_cand)
+        self.assertEqual(comp["overall_status"], "CLEAN_PASS")
+        self.assertEqual(comp["warnings"], 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
