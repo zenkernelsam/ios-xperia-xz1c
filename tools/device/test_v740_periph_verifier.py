@@ -1866,6 +1866,98 @@ class TestV740PeriphVerifier(unittest.TestCase):
             self.assertEqual(p2["summary"]["total"], 19)
             self.assertTrue(p2["checks"]["tempalarm_v749"]["metrics"]["tempalarm_registered"])
 
+    def test_75_v750_coincell_nominal_and_faults(self) -> None:
+        lines = [
+            f"SWEET LOOP LIVE proto=1 token={TOKEN}",
+            "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1",
+            "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=3200 ptype=0x1c psub=0x01 p=1 d=0",
+            "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=3200 ptype=0x1c psub=0x01 p=7",
+            "VERMEER DEBUG: K70DBG004 events=100 tx=1000 rx=10 log=1000 dropped=0",
+            f"SWEET LOOP ACK FASTBOOT token={TOKEN}",
+        ]
+        rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v750-coincell",))
+        self.assertEqual(rep["verdict"], "PASS", rep["regressions"])
+        m = rep["checks"]["coincell_v750"]["metrics"]
+        self.assertTrue(m["coincell_registered"])
+        self.assertEqual(m["sample_count"], 2)
+        self.assertEqual(m["inv"], 0)
+        self.assertEqual(m["oob"], 0)
+        self.assertEqual(m["max_poll"], 7)
+
+        for desc, bad_lines in (
+            ("stopped", ["SWEET COINCELL V750: stopped=1 streak=3 inv=3 oob=0 d=5"]),
+            ("err", ["SWEET COINCELL V750: ok=0 err=bad_hw d=1"]),
+            ("bad_rset", ["SWEET COINCELL V750: ok=1 en=1 rset=999 vset=3200 ptype=0x1c psub=0x01 p=1"]),
+            ("bad_vset", ["SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=9999 ptype=0x1c psub=0x01 p=1"]),
+            ("bad_ptype", ["SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=3200 ptype=0xff psub=0x01 p=1"]),
+            (
+                "non_monotonic",
+                [
+                    "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=3200 ptype=0x1c psub=0x01 p=2",
+                    "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=3200 ptype=0x1c psub=0x01 p=2",
+                ],
+            ),
+        ):
+            with self.subTest(desc=desc):
+                bad = make_golden_v740_lines()[:-1] + bad_lines + [make_golden_v740_lines()[-1]]
+                self.assertEqual(
+                    verifier.verify_log_bytes(to_bytes(bad), modes=("v750-coincell",))["verdict"],
+                    "FAIL",
+                )
+
+        byp = make_golden_v740_lines()[:-1] + [
+            "boot-args: sweetcoincell=0",
+            "SWEET COINCELL V750: bypassed=1 arg=sweetcoincell=0",
+            make_golden_v740_lines()[-1],
+        ]
+        self.assertEqual(
+            verifier.verify_log_bytes(to_bytes(byp), modes=("v750-coincell",))["verdict"], "FAIL"
+        )
+        self.assertEqual(
+            verifier.verify_log_bytes(
+                to_bytes(byp), modes=("v750-coincell",), allow_v750_coincell_bypass=True
+            )["verdict"],
+            "PASS",
+        )
+
+    def test_76_v750_cli_modes_and_v750_shorthand(self) -> None:
+        base = [
+            (
+                "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1"
+                if l.startswith("SWEET PERIPH V740:")
+                else l
+            )
+            for l in make_golden_combined_lines()
+        ]
+        lines = base[:-1] + [
+            "SWEET FB: display off",
+            "SWEET FB BL SYNC: off=1 rc=0 duty=0 sleeps=1 wakes=0 faults=0",
+            "SWEET FB: display on",
+            "SWEET FB BL SYNC: off=0 rc=0 duty=1024 sleeps=1 wakes=1 faults=0",
+            "SWEET HALL V741: lid=1 trans=1 poll_ok=4 cfg=0x00000003 io=0x00000000",
+            "SWEET TSENS V742: ok=1 v=20/20 cpu=48.7 gpu=44.2 max=51.3 hw=2.3/2.3 poll=1 inv=0 oob=0",
+            "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2457MHz(L=128,d=1) lock=3 poll=1 inv=0 oob=0",
+            "SWEET PWRTELE V744: ok=1 m=7 pon=0x01/0x00/0x02 smb=05/00/00/01/00/20 u=08 fg=86%/4185mV/-320mA p=1",
+            "SWEET PMICRTC V745: ok=1 m=3 rtc=2769138 en=1 drift=+0 stale=0 alm=1/0/2772738 p=1",
+            "SWEET VREG V746: ok=1 m=7 ibb=1/1/5500 lab=1/1/5500 s10=1/1 s13=1/1 s1=1/1 p=1 d=0/0/0",
+            "SWEET PMICGPIO V747: ok=1 m=3 g5=1/1/0 g6=1/1/0 g20=1/0/1 g21=1/0/0 i1=1/1/0 i5=1/0/1 p=1 d=0/0",
+            "SWEET VADC V748: ok=1 m=3 v31=1/01/6000 tm34=1/01/5800 rr245=1/01/4200 p=1 d=0/0",
+            "SWEET TEMPALARM V749: ok=1 m=7 pm=1/0/0/105 pmi=1/0/0/115 pm8005=1/0/0/125 p=1 d=0/0/0",
+            "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=3200 ptype=0x1c psub=0x01 p=1 d=0",
+            base[-1],
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            log_p = Path(td) / "v750.raw.log"
+            log_p.write_bytes(to_bytes(lines))
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = verifier.main(["--log", str(log_p), "--v750"])
+            self.assertEqual(rc, 0)
+            p = json.loads(buf.getvalue())
+            self.assertEqual(p["verdict"], "PASS")
+            self.assertEqual(p["summary"]["total"], 20)
+            self.assertTrue(p["checks"]["coincell_v750"]["metrics"]["coincell_registered"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

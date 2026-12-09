@@ -59,6 +59,8 @@ V748_VADC_MAX_MASK = 3
 V748_VADC_TOTAL_DOMAINS = 2
 V749_TEMPALARM_MAX_MASK = 7
 V749_TEMPALARM_TOTAL_DOMAINS = 3
+V750_COINCELL_RSET_OHMS = (2100, 1700, 1200, 800)
+V750_COINCELL_VSET_MVS = (2500, 3200, 3100, 3000)
 DEFAULT_QUIET_TARGETS = (
     "fairplayd.H2",
     "bluetoothd",
@@ -78,7 +80,7 @@ RE_LOOP_ACK = re.compile(r"^SWEET LOOP ACK FASTBOOT token=([0-9a-f]{16})\b")
 # 0001: Peripheral IOKit services
 RE_PERIPH_V740 = re.compile(
     r"SWEET PERIPH V740: dt_hap=(\d+) hap=(\d+) rgb=(\d+) hall=(\d+)"
-    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?(?:\s+rtc=(\d+))?(?:\s+vreg=(\d+))?(?:\s+pmicgpio=(\d+))?(?:\s+vadc=(\d+))?(?:\s+tempalarm=(\d+))?\b"
+    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?(?:\s+rtc=(\d+))?(?:\s+vreg=(\d+))?(?:\s+pmicgpio=(\d+))?(?:\s+vadc=(\d+))?(?:\s+tempalarm=(\d+))?(?:\s+coincell=(\d+))?\b"
 )
 RE_HAP_SVC = re.compile(
     r"SWEET HAP SVC: ms=(\d+) vm=0x([0-9a-fA-F]+) rc=(-?\d+) total=(\d+) rl=(\d+)\b"
@@ -323,6 +325,21 @@ RE_TEMPALARM_V749_ERR = re.compile(
 )
 RE_CMDLINE_TEMPALARM_OFF = re.compile(r"(?:^|\s)sweettempalarm=0(?:\s|$)")
 
+# v750 F1: LilacPmicCoincellService PM8998 Coincell Charger read-only SPMI Observer
+RE_COINCELL_V750_OK = re.compile(
+    r"SWEET COINCELL V750: ok=1 en=([01]) rset=(\d+) vset=(\d+) ptype=0x([0-9a-fA-F]+) psub=0x([0-9a-fA-F]+) p=(\d+)(?:\s+d=(\d+))?\b"
+)
+RE_COINCELL_V750_BYPASSED = re.compile(
+    r"SWEET COINCELL V750: bypassed=1 arg=sweetcoincell=0\b"
+)
+RE_COINCELL_V750_STOPPED = re.compile(
+    r"SWEET COINCELL V750: stopped=1 streak=(\d+) inv=(\d+) oob=(\d+)(?:\s+d=(\d+))?\b"
+)
+RE_COINCELL_V750_ERR = re.compile(
+    r"SWEET COINCELL V750: ok=0 err=([^\s]+)(?:\s+d=(\d+))?\b"
+)
+RE_CMDLINE_COINCELL_OFF = re.compile(r"(?:^|\s)sweetcoincell=0(?:\s|$)")
+
 # Serial completeness & line-length gate
 RE_VERMEER_STATUS = re.compile(
     r"VERMEER DEBUG: K70DBG004 events=(\d+) tx=(\d+) rx=(\d+) log=(\d+) dropped=(\d+)"
@@ -346,6 +363,7 @@ SCOPED_LINE_PREFIXES = (
     "SWEET PMICGPIO V747:",
     "SWEET VADC V748:",
     "SWEET TEMPALARM V749:",
+    "SWEET COINCELL V750:",
     "SWEET QUIET STUB ",
     "SWEET GEOSAFEAREA ",
     "SWEET GEO:",
@@ -1380,6 +1398,171 @@ def check_tempalarm_v749(
             "pm_samples": sum(1 for r in ok_samples if r["pm_valid"]),
             "pmi_samples": sum(1 for r in ok_samples if r["pmi_valid"]),
             "pm8005_samples": sum(1 for r in ok_samples if r["pm8005_valid"]),
+            "max_poll": prev_poll,
+            "max_line_bytes_seen": max_line_seen,
+            "over_limit_lines": over_limit_lines,
+            "last_sample": ok_samples[-1] if ok_samples else None,
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
+def check_coincell_v750(
+    boot_lines: list[tuple[int, str, bytes]],
+    *,
+    allow_bypass: bool = False,
+    max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
+) -> dict[str, Any]:
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+    coincell_registered: bool | None = None
+    cmdline_bypass = False
+    log_bypass = False
+    ok_samples: list[dict[str, Any]] = []
+    stopped_events: list[dict[str, Any]] = []
+    err_events: list[dict[str, Any]] = []
+    max_line_seen = 0
+    over_limit_lines = 0
+    prev_poll = 0
+    inv_total = 0
+    oob_total = 0
+
+    for line_no, text, raw_line in boot_lines:
+        m_reg = RE_PERIPH_V740.search(text)
+        if m_reg and m_reg.group(13) is not None:
+            cc_val = int(m_reg.group(13))
+            coincell_registered = cc_val == 1
+            evidence.append(_ev(line_no, text))
+            if cc_val != 1:
+                regressions.append(
+                    f"v750 F1 COINCELL registration failed: coincell={cc_val} at line {line_no}"
+                )
+            continue
+
+        if RE_CMDLINE_COINCELL_OFF.search(text) and "SWEET COINCELL V750:" not in text:
+            cmdline_bypass = True
+            evidence.append(_ev(line_no, text))
+
+        if "SWEET COINCELL V750:" not in text:
+            continue
+
+        nbytes = _scoped_line_bytes(text, raw_line, "SWEET COINCELL V750:")
+        if nbytes > max_line_seen:
+            max_line_seen = nbytes
+        if nbytes > max_line_bytes:
+            over_limit_lines += 1
+            regressions.append(
+                f"SWEET COINCELL V750 line exceeds {max_line_bytes} B ({nbytes} B) at line {line_no}"
+            )
+
+        if RE_COINCELL_V750_BYPASSED.search(text):
+            log_bypass = True
+            evidence.append(_ev(line_no, text))
+            continue
+
+        m_stop = RE_COINCELL_V750_STOPPED.search(text)
+        if m_stop:
+            rec = {
+                "line": line_no,
+                "streak": int(m_stop.group(1)),
+                "inv": int(m_stop.group(2)),
+                "oob": int(m_stop.group(3)),
+            }
+            inv_total = max(inv_total, rec["inv"])
+            oob_total = max(oob_total, rec["oob"])
+            stopped_events.append(rec)
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v750 F1 COINCELL fail-closed stopped streak={rec['streak']} "
+                f"inv={rec['inv']} oob={rec['oob']} at line {line_no}"
+            )
+            continue
+
+        m_err = RE_COINCELL_V750_ERR.search(text)
+        if m_err:
+            err_events.append({"line": line_no, "err": m_err.group(1)})
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v750 F1 COINCELL error ok=0 err={m_err.group(1)} at line {line_no}"
+            )
+            continue
+
+        m_ok = RE_COINCELL_V750_OK.search(text)
+        if not m_ok:
+            evidence.append(_ev(line_no, text))
+            regressions.append(f"malformed SWEET COINCELL V750 line at line {line_no}")
+            continue
+
+        en = int(m_ok.group(1))
+        rset = int(m_ok.group(2))
+        vset = int(m_ok.group(3))
+        ptype = int(m_ok.group(4), 16)
+        psub = int(m_ok.group(5), 16)
+        poll = int(m_ok.group(6))
+
+        rec = {
+            "line": line_no,
+            "en": en,
+            "rset": rset,
+            "vset": vset,
+            "ptype": f"0x{ptype:02x}",
+            "psub": f"0x{psub:02x}",
+            "poll": poll,
+        }
+        ok_samples.append(rec)
+        evidence.append(_ev(line_no, text))
+
+        if rset not in V750_COINCELL_RSET_OHMS:
+            inv_total += 1
+            regressions.append(f"SWEET COINCELL V750 invalid rset={rset} at line {line_no}")
+        if vset not in V750_COINCELL_VSET_MVS:
+            inv_total += 1
+            regressions.append(f"SWEET COINCELL V750 invalid vset={vset} at line {line_no}")
+        if ptype == 0 or ptype == 0xFF or psub == 0 or psub == 0xFF:
+            inv_total += 1
+            regressions.append(
+                f"SWEET COINCELL V750 invalid ptype=0x{ptype:02x} psub=0x{psub:02x} at line {line_no}"
+            )
+        if poll < 1 or poll <= prev_poll:
+            regressions.append(
+                f"SWEET COINCELL V750 non-monotonic poll={poll} (prev={prev_poll}) at line {line_no}"
+            )
+        prev_poll = max(prev_poll, poll)
+
+    fail_closed_count = len(stopped_events) + len(err_events)
+    bypassed = cmdline_bypass or log_bypass
+    if bypassed:
+        if cmdline_bypass and not log_bypass:
+            regressions.append(
+                "sweetcoincell=0 set in boot-args but missing "
+                "'SWEET COINCELL V750: bypassed=1 arg=sweetcoincell=0' confirmation"
+            )
+        if ok_samples:
+            regressions.append(
+                f"v750 F1 COINCELL bypass violated: observed {len(ok_samples)} 'ok=1' "
+                f"SPMI poll line(s) while sweetcoincell=0 active"
+            )
+        if not allow_bypass:
+            regressions.append("v750 F1 COINCELL bypassed via 'sweetcoincell=0'")
+    else:
+        if not ok_samples and fail_closed_count == 0:
+            regressions.append(
+                "missing 'SWEET COINCELL V750: ok=1 ...' read-only SPMI Observer telemetry line"
+            )
+
+    return {
+        "name": "coincell_v750",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "coincell_registered": coincell_registered,
+            "coincell_bypassed": bypassed,
+            "cmdline_sweetcoincell_zero": cmdline_bypass,
+            "log_bypassed_confirmed": log_bypass,
+            "sample_count": len(ok_samples),
+            "fail_closed": fail_closed_count,
+            "inv": inv_total,
+            "oob": oob_total,
             "max_poll": prev_poll,
             "max_line_bytes_seen": max_line_seen,
             "over_limit_lines": over_limit_lines,
@@ -3384,6 +3567,7 @@ def verify_log_bytes(
     min_v748_vadc_domains: int = 1,
     allow_v749_tempalarm_bypass: bool = False,
     min_v749_tempalarm_domains: int = 1,
+    allow_v750_coincell_bypass: bool = False,
 ) -> dict[str, Any]:
     lines = _extract_lines(raw_bytes)
     window = _detect_window(lines, token)
@@ -3501,6 +3685,13 @@ def verify_log_bytes(
             max_line_bytes=max_line_bytes,
         )
 
+    if "v750-coincell" in modes:
+        checks["coincell_v750"] = check_coincell_v750(
+            boot_lines,
+            allow_bypass=allow_v750_coincell_bypass,
+            max_line_bytes=max_line_bytes,
+        )
+
     checks["serial_integrity"] = check_serial_integrity(
         boot_lines,
         live_lines,
@@ -3577,7 +3768,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src.add_argument("--run-dir", type=Path, help="Trial directory containing cycle-01/serial.raw.log")
     p.add_argument(
         "--mode",
-        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all", "v747-pmicgpio", "v747-all", "v748-vadc", "v748-all", "v749-tempalarm", "v749-all"),
+        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all", "v747-pmicgpio", "v747-all", "v748-vadc", "v748-all", "v749-tempalarm", "v749-all", "v750-coincell", "v750-all"),
         default="both",
         help="Verification mode (default: both)",
     )
@@ -3610,6 +3801,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--v749",
         action="store_true",
         help="Shorthand to include v749 F1 PM8998/PMI8998/PM8005 Temp-Alarm telemetry check (upgrades default mode to v749-all)",
+    )
+    p.add_argument(
+        "--v750",
+        action="store_true",
+        help="Shorthand to include v750 F1 PM8998 Coincell telemetry check (upgrades default mode to v750-all)",
     )
     p.add_argument("--token", help="Optional 16-hex boot token to strictly bind LIVE..ACK")
     p.add_argument("--output", type=Path, help="Write full JSON report to this path")
@@ -3650,6 +3846,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-v748-vadc-domains", type=int, default=1)
     p.add_argument("--allow-v749-tempalarm-bypass", action="store_true")
     p.add_argument("--min-v749-tempalarm-domains", type=int, default=1)
+    p.add_argument("--allow-v750-coincell-bypass", action="store_true")
     return p
 
 
@@ -3707,6 +3904,10 @@ def main(argv: list[str] | None = None) -> int:
         modes = ("v749-tempalarm",)
     elif args.mode == "v749-all":
         modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm")
+    elif args.mode == "v750-coincell":
+        modes = ("v750-coincell",)
+    elif args.mode == "v750-all":
+        modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell")
     else:
         modes = (args.mode,)
     if args.v744:
@@ -3739,6 +3940,11 @@ def main(argv: list[str] | None = None) -> int:
             modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm")
         elif "v749-tempalarm" not in modes:
             modes = tuple(list(modes) + ["v749-tempalarm"])
+    if args.v750:
+        if args.mode == "both":
+            modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell")
+        elif "v750-coincell" not in modes:
+            modes = tuple(list(modes) + ["v750-coincell"])
     quiet_targets = tuple(t.strip() for t in args.quiet_targets.split(",") if t.strip())
     raw_bytes = log_path.read_bytes()
 
@@ -3779,6 +3985,7 @@ def main(argv: list[str] | None = None) -> int:
         min_v748_vadc_domains=args.min_v748_vadc_domains,
         allow_v749_tempalarm_bypass=args.allow_v749_tempalarm_bypass,
         min_v749_tempalarm_domains=args.min_v749_tempalarm_domains,
+        allow_v750_coincell_bypass=args.allow_v750_coincell_bypass,
     )
 
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"

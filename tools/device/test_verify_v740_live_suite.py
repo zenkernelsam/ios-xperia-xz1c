@@ -1321,6 +1321,50 @@ class TestVerifyV740LiveSuite(unittest.TestCase):
         self.assertEqual(parsed["verdict"], "PASS")
         self.assertEqual(parsed["summary"]["rounds_passed"], 1)
 
+    def _make_good_r13_v750(self, extra_v750: list[str] | None = None) -> Path:
+        tok_r13 = "a1b2c3d4e5f60718"
+        v750_lines = extra_v750 if extra_v750 is not None else [
+            "SWEET FB: display off",
+            "SWEET FB BL SYNC: off=1 rc=0 duty=0 sleeps=1 wakes=0 faults=0",
+            "SWEET FB: display on",
+            "SWEET FB BL SYNC: off=0 rc=0 duty=1024 sleeps=1 wakes=1 faults=0",
+            "SWEET HALL V741: lid=1 trans=1 poll_ok=4 cfg=0x00000003 io=0x00000000",
+            "SWEET TSENS V742: ok=1 v=20/20 cpu=46.1 gpu=41.8 max=48.9 hw=2.3/2.3 poll=1 inv=0 oob=0",
+            "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2457MHz(L=128,d=1) lock=3 poll=1 inv=0 oob=0",
+            "SWEET PWRTELE V744: ok=1 m=7 pon=0x01/0x00/0x02 smb=05/00/00/01/00/20 u=08 fg=86%/4185mV/-320mA p=1",
+            "SWEET PMICRTC V745: ok=1 m=3 rtc=2769138 en=1 drift=+0 stale=0 alm=1/0/2772738 p=1",
+            "SWEET VREG V746: ok=1 m=7 ibb=1/1/5500 lab=1/1/5500 s10=1/1 s13=1/1 s1=1/1 p=1 d=0/0/0",
+            "SWEET PMICGPIO V747: ok=1 m=3 g5=1/1/0 g6=1/1/0 g20=1/0/1 g21=1/0/0 i1=1/1/0 i5=1/0/1 p=1 d=0/0",
+            "SWEET VADC V748: ok=1 m=3 v31=1/01/6000 tm34=1/01/5800 rr245=1/01/4200 p=1 d=0/0",
+            "SWEET TEMPALARM V749: ok=1 m=7 pm=1/0/0/105 pmi=1/0/0/115 pm8005=1/0/0/125 p=1 d=0/0/0",
+            "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=3200 ptype=0x1c psub=0x01 p=1 d=0",
+        ]
+        base = [
+            (
+                "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1"
+                if l.startswith("SWEET PERIPH V740:")
+                else l
+            )
+            for l in _base_v740_periph_lines(tok_r13)
+        ]
+        lines = base + _ux_turbo_lines() + v750_lines + _four_phase_return_lines(tok_r13)
+        return _write_trial_dir(self.tmp / "gpu-v750-turbo-r1", tok_r13, lines)
+
+    def test_45_v750_cli_flag_and_missing_coincell_fail(self) -> None:
+        r13 = self._make_good_r13_v750()
+        out_buf = io.StringIO()
+        with redirect_stdout(out_buf):
+            rc = suite.main(["--gpu-dir", str(r13), "--v750"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out_buf.getvalue())
+        self.assertEqual(parsed["verdict"], "PASS")
+        self.assertEqual(parsed["summary"]["rounds_passed"], 1)
+
+        r10_no_cc = self._make_good_r10_v747()
+        rep_miss = suite.verify_v740_live_suite(gpu_dir=r10_no_cc, enable_v750=True)
+        self.assertEqual(rep_miss["verdict"], "FAIL")
+        self.assertTrue(any("SWEET COINCELL V750" in msg for msg in rep_miss["regressions"]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
