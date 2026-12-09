@@ -1292,6 +1292,140 @@ class TestV740PeriphVerifier(unittest.TestCase):
             self.assertEqual(p2["summary"]["total"], 15)
             self.assertTrue(p2["checks"]["pmicrtc_v745"]["metrics"]["rtc_registered"])
 
+    def test_62_v746_vreg_nominal_and_partial_domains_pass(self) -> None:
+        lines = make_golden_combined_lines()[:-1] + [
+            "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1",
+            "SWEET VREG V746: ok=1 m=7 ibb=1/1/5500 lab=1/1/5500 s10=1/1 s13=1/1 s1=1/1 p=1 d=0/0/0",
+            "SWEET VREG V746: ok=1 m=7 ibb=1/1/5500 lab=1/1/5500 s10=1/1 s13=1/1 s1=1/1 p=7",
+            make_golden_combined_lines()[-1],
+        ]
+        rep = verifier.verify_log_bytes(
+            to_bytes(lines), modes=("v746-vreg",), min_v746_vreg_domains=3
+        )
+        self.assertEqual(rep["verdict"], "PASS", rep["regressions"])
+        m = rep["checks"]["vreg_v746"]["metrics"]
+        self.assertTrue(m["vreg_registered"])
+        self.assertFalse(m["vreg_bypassed"])
+        self.assertEqual(m["sample_count"], 2)
+        self.assertEqual(m["fail_closed"], 0)
+        self.assertEqual(m["inv"], 0)
+        self.assertEqual(m["oob"], 0)
+        self.assertEqual(m["min_valid_domains_observed"], 3)
+        self.assertEqual(m["max_valid_domains_observed"], 3)
+        self.assertEqual(m["ibb_min_mv"], 5500)
+        self.assertEqual(m["lab_max_mv"], 5500)
+        self.assertEqual(m["max_poll"], 7)
+
+        partial = make_golden_combined_lines()[:-1] + [
+            "SWEET VREG V746: ok=1 m=1 ibb=1/1/5500 lab=na s10=na s13=na s1=na p=1 d=0/1/1",
+            make_golden_combined_lines()[-1],
+        ]
+        self.assertEqual(
+            verifier.verify_log_bytes(to_bytes(partial), modes=("v746-vreg",))["verdict"], "PASS"
+        )
+        self.assertEqual(
+            verifier.verify_log_bytes(
+                to_bytes(partial), modes=("v746-vreg",), min_v746_vreg_domains=2
+            )["verdict"],
+            "FAIL",
+        )
+
+    def test_63_v746_vreg_faults_oob_bypass_and_line_limit(self) -> None:
+        cases = [
+            ("stopped", ["SWEET VREG V746: stopped=1 streak=3 inv=3 oob=0 d=1/0/0"]),
+            ("err", ["SWEET VREG V746: ok=0 err=no_valid_domain d=1/1/1"]),
+            ("bad_mask", ["SWEET VREG V746: ok=1 m=1 ibb=1/1/5500 lab=1/1/5500 s10=1/1 s13=1/1 s1=1/1 p=1"]),
+            ("oob_ibb", ["SWEET VREG V746: ok=1 m=7 ibb=1/1/900 lab=1/1/5500 s10=1/1 s13=1/1 s1=1/1 p=1"]),
+            ("oob_lab", ["SWEET VREG V746: ok=1 m=7 ibb=1/1/5500 lab=1/1/6200 s10=1/1 s13=1/1 s1=1/1 p=1"]),
+            (
+                "non_mono_poll",
+                [
+                    "SWEET VREG V746: ok=1 m=7 ibb=1/1/5500 lab=1/1/5500 s10=1/1 s13=1/1 s1=1/1 p=4",
+                    "SWEET VREG V746: ok=1 m=7 ibb=1/1/5500 lab=1/1/5500 s10=1/1 s13=1/1 s1=1/1 p=4",
+                ],
+            ),
+            (
+                "line_too_long",
+                [
+                    "SWEET VREG V746: ok=1 m=7 ibb=1/1/5500 lab=1/1/5500 s10=1/1 s13=1/1 s1=1/1 p=1 "
+                    + ("x" * 120)
+                ],
+            ),
+        ]
+        base = make_golden_combined_lines()
+        for label, extra in cases:
+            with self.subTest(label=label):
+                lines = base[:-1] + extra + [base[-1]]
+                rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v746-vreg",))
+                self.assertEqual(rep["verdict"], "FAIL", label)
+
+        byp = base[:-1] + [
+            "Kernel command line: serial=3 sweetvreg=0",
+            "SWEET VREG V746: bypassed=1 arg=sweetvreg=0",
+            base[-1],
+        ]
+        self.assertEqual(
+            verifier.verify_log_bytes(to_bytes(byp), modes=("v746-vreg",))["verdict"], "FAIL"
+        )
+        self.assertEqual(
+            verifier.verify_log_bytes(
+                to_bytes(byp), modes=("v746-vreg",), allow_v746_vreg_bypass=True
+            )["verdict"],
+            "PASS",
+        )
+
+    def test_64_v746_cli_modes_and_v746_shorthand(self) -> None:
+        base = [
+            (
+                "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1"
+                if l.startswith("SWEET PERIPH V740:")
+                else l
+            )
+            for l in make_golden_combined_lines()
+        ]
+        lines = base[:-1] + [
+            "SWEET FB: display off",
+            "SWEET FB BL SYNC: off=1 rc=0 duty=0 sleeps=1 wakes=0 faults=0",
+            "SWEET FB: display on",
+            "SWEET FB BL SYNC: off=0 rc=0 duty=1024 sleeps=1 wakes=1 faults=0",
+            "SWEET HALL V741: lid=1 trans=1 poll_ok=4 cfg=0x00000003 io=0x00000000",
+            "SWEET TSENS V742: ok=1 v=20/20 cpu=48.7 gpu=44.2 max=51.3 hw=2.3/2.3 poll=1 inv=0 oob=0",
+            "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2457MHz(L=128,d=1) lock=3 poll=1 inv=0 oob=0",
+            "SWEET PWRTELE V744: ok=1 m=7 pon=0x01/0x00/0x02 smb=05/00/00/01/00/20 u=08 fg=86%/4185mV/-320mA p=1",
+            "SWEET PMICRTC V745: ok=1 m=3 rtc=2769138 en=1 drift=+0 stale=0 alm=1/0/2772738 p=1",
+            "SWEET VREG V746: ok=1 m=7 ibb=1/1/5500 lab=1/1/5500 s10=1/1 s13=1/1 s1=1/1 p=1 d=0/0/0",
+            base[-1],
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            log_p = Path(td) / "v746.raw.log"
+            log_p.write_bytes(to_bytes(lines))
+            buf1 = io.StringIO()
+            with redirect_stdout(buf1):
+                rc1 = verifier.main(["--log", str(log_p), "--mode", "v746-vreg", "--min-v746-vreg-domains", "3"])
+            self.assertEqual(rc1, 0)
+            p1 = json.loads(buf1.getvalue())
+            self.assertEqual(p1["verdict"], "PASS")
+            self.assertEqual(p1["summary"]["total"], 2)
+
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = verifier.main([
+                    "--log", str(log_p),
+                    "--v746",
+                    "--require-v741-sleep-wake",
+                    "--require-v741-hall-event",
+                    "--min-v742-tsens-zones", "20",
+                    "--min-v743-cpufreq-clusters", "2",
+                    "--min-v744-pwrtele-domains", "3",
+                    "--min-v745-pmicrtc-domains", "2",
+                    "--min-v746-vreg-domains", "3",
+                ])
+            self.assertEqual(rc2, 0)
+            p2 = json.loads(buf2.getvalue())
+            self.assertEqual(p2["verdict"], "PASS")
+            self.assertEqual(p2["summary"]["total"], 16)
+            self.assertTrue(p2["checks"]["vreg_v746"]["metrics"]["vreg_registered"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,0 +1,937 @@
+# v746 Patch 0017 (Stage 7 Prep + F1): Bump SWEET_GALLIUM_ENV_MAX_PROCS 32u->64u
+#   + PM8998/PMI8998/PM8005 Regulator & Display Bias Rail Strictly Read-Only SPMI Observer
+# Target base: fe7fab34 / v745-r2 overlay (after 0001..0016)
+# Scope: bsd/kern/SweetGalliumEnv.h, iokit/Kernel/arm/LilacPmicRegulatorCore.h,
+#        iokit/Kernel/arm/LilacPeriphServices.cpp, iokit/Kernel/arm/test_v746_vreg_proto.cpp
+# Non-frozen rebuild targets: kern_exec.arm64.o, LilacPeriphServices.arm64.cpo
+# Frozen objects touched: ZERO (0 / 1,107; SweetGPU.cpp, sweet_spmi.o & xnu/lilac-current.patch untouched)
+# Hardware safety: 100% read-only SPMI observer (sweet_spmi_read_ppid EXT_READ, 0 writes);
+#                  5 PPIDs (0x3dc/0x3de/0x12f/0x138/0x514), 27-pair allowlist;
+#                  sweetvreg=0 bypass; 3-fault fail-closed; SWEET VREG V746 log < 180 B.
+
+diff --git a/bsd/kern/SweetGalliumEnv.h b/bsd/kern/SweetGalliumEnv.h
+index 307057f..765b071 100644
+--- a/bsd/kern/SweetGalliumEnv.h
++++ b/bsd/kern/SweetGalliumEnv.h
+@@ -17,7 +17,7 @@
+ #define SWEET_GALLIUM_BACKEND_VAR         "SWEET_METAL_BACKEND=gallium"
+ 
+ #define SWEET_GALLIUM_ENV_MAX_BYTES       4096u
+-#define SWEET_GALLIUM_ENV_MAX_PROCS       32u
++#define SWEET_GALLIUM_ENV_MAX_PROCS       64u
+ #define SWEET_GALLIUM_ENV_MAX_NAME_LEN    63u
+ #define SWEET_GALLIUM_ENV_MAX_LINE_LEN    255u
+ 
+diff --git a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPeriphServices.cpp
+index 3e1d076..d0f72f7 100644
+--- a/iokit/Kernel/arm/LilacPeriphServices.cpp
++++ b/iokit/Kernel/arm/LilacPeriphServices.cpp
+@@ -27,6 +27,7 @@
+ #include "LilacCpuFreqCore.h"
+ #include "LilacPowerTelemetryCore.h"
+ #include "LilacPmicRtcCore.h"
++#include "LilacPmicRegulatorCore.h"
+ 
+ extern "C" {
+ int sweet_spmi_init(void);
+@@ -147,6 +148,14 @@ lilac_v745_rtc_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
+ 	return sweet_spmi_read_ppid(ppid, off, out);
+ }
+ 
++/* Strictly 100% read-only SPMI observer accessor for PM8998/PMI8998/PM8005 regulators (0 writes). */
++static int
++lilac_v746_vreg_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
++{
++	if (!out || !lilac_v746_vreg_reg_allowed(ppid, off)) return -1;
++	return sweet_spmi_read_ppid(ppid, off, out);
++}
++
+ class LilacHapticsService : public IOService {
+ 	OSDeclareDefaultStructors(LilacHapticsService);
+ public:
+@@ -1030,6 +1039,165 @@ LilacPmicRtcService::setProperties(OSObject *)
+ 	return kIOReturnUnsupported;
+ }
+ 
++class LilacPmicRegulatorService : public IOService {
++	OSDeclareDefaultStructors(LilacPmicRegulatorService);
++public:
++	bool initService(bool spmi_ready, bool enabled);
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++private:
++	struct lilac_v746_vreg_state fState;
++	struct lilac_v746_vreg_ops fOps;
++	IOWorkLoop *fLoop;
++	IOTimerEventSource *fTimer;
++	bool fSpmiReady;
++	bool fRunning;
++	void publishProperties(void);
++	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
++	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
++};
++
++OSDefineMetaClassAndStructors(LilacPmicRegulatorService, IOService);
++
++void
++LilacPmicRegulatorService::publishProperties(void)
++{
++	setProperty("bypassed", fState.bypassed);
++	setProperty("stopped", fState.stopped);
++	setProperty("domain-mask", (uint32_t)fState.domain_mask, 32);
++	setProperty("poll-ok", (uint32_t)fState.poll_ok, 32);
++	setProperty("invalid-samples", (uint32_t)fState.invalid_samples, 32);
++	setProperty("oob-samples", (uint32_t)fState.oob_samples, 32);
++	setProperty("labibb-diag-stage", (uint32_t)fState.diag_labibb_stage, 32);
++	setProperty("pm8998-diag-stage", (uint32_t)fState.diag_pm8998_stage, 32);
++	setProperty("pm8005-diag-stage", (uint32_t)fState.diag_pm8005_stage, 32);
++	if (fState.sample.ibb.valid) {
++		setProperty("ibb-enabled", (uint32_t)fState.sample.ibb.enabled, 32);
++		setProperty("ibb-vreg-ok", (uint32_t)fState.sample.ibb.vreg_ok, 32);
++		setProperty("ibb-mv", (uint32_t)fState.sample.ibb.mv, 32);
++	}
++	if (fState.sample.lab.valid) {
++		setProperty("lab-enabled", (uint32_t)fState.sample.lab.enabled, 32);
++		setProperty("lab-vreg-ok", (uint32_t)fState.sample.lab.vreg_ok, 32);
++		setProperty("lab-mv", (uint32_t)fState.sample.lab.mv, 32);
++	}
++	if (fState.sample.s10.valid) {
++		setProperty("pm8998-s10-enabled", (uint32_t)fState.sample.s10.enabled, 32);
++		setProperty("pm8998-s10-vreg-ok", (uint32_t)fState.sample.s10.vreg_ok, 32);
++	}
++	if (fState.sample.s13.valid) {
++		setProperty("pm8998-s13-enabled", (uint32_t)fState.sample.s13.enabled, 32);
++		setProperty("pm8998-s13-vreg-ok", (uint32_t)fState.sample.s13.vreg_ok, 32);
++	}
++	if (fState.sample.s1.valid) {
++		setProperty("pm8005-s1-enabled", (uint32_t)fState.sample.s1.enabled, 32);
++		setProperty("pm8005-s1-vreg-ok", (uint32_t)fState.sample.s1.vreg_ok, 32);
++	}
++}
++
++bool
++LilacPmicRegulatorService::initService(bool spmi_ready, bool enabled)
++{
++	if (!IOService::init()) return false;
++	fSpmiReady = spmi_ready;
++	fOps.spmi_read = lilac_v746_vreg_spmi_read;
++	fLoop = nullptr;
++	fTimer = nullptr;
++	fRunning = false;
++	lilac_v746_vreg_init(&fState, enabled);
++	setName("pmic-regulator-observer");
++	setProperty("compatible", "qcom,pm8998-pmi8998-vreg-observer");
++	setProperty("poll-ms", (uint32_t)LILAC_V746_VREG_POLL_MS, 32);
++	char line[LILAC_V746_VREG_LINE_MAX];
++	if (fState.bypassed) {
++		(void)lilac_v746_vreg_format_line(&fState, line);
++		IOLog("%s\n", line);
++	} else if (fSpmiReady) {
++		auto rc = lilac_v746_vreg_poll_step(&fState, &fOps, nullptr);
++		if ((rc == LILAC_V746_VREG_OK && lilac_v746_vreg_should_log(&fState)) ||
++		    rc == LILAC_V746_VREG_NO_VALID || rc == LILAC_V746_VREG_OOB ||
++		    rc == LILAC_V746_VREG_STOPPED) {
++			(void)lilac_v746_vreg_format_line(&fState, line);
++			IOLog("%s\n", line);
++		}
++	}
++	publishProperties();
++	return true;
++}
++
++bool
++LilacPmicRegulatorService::start(IOService *provider)
++{
++	if (!IOService::start(provider)) return false;
++	if (fState.bypassed || fState.stopped || !fSpmiReady) return true;
++	fLoop = IOWorkLoop::workLoop();
++	fTimer = IOTimerEventSource::timerEventSource(this, &LilacPmicRegulatorService::timerFired);
++	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
++		fRunning = true;
++		fTimer->setTimeoutMS(LILAC_V746_VREG_POLL_MS);
++	}
++	return true;
++}
++
++void
++LilacPmicRegulatorService::timerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	auto *self = OSDynamicCast(LilacPmicRegulatorService, owner);
++	if (!self || !self->fRunning) return;
++	auto rc = lilac_v746_vreg_poll_step(&self->fState, &self->fOps, nullptr);
++	char line[LILAC_V746_VREG_LINE_MAX];
++	if (rc == LILAC_V746_VREG_OK) {
++		self->publishProperties();
++		if (lilac_v746_vreg_should_log(&self->fState)) {
++			(void)lilac_v746_vreg_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V746_VREG_STOPPED) {
++		self->fRunning = false;
++		self->publishProperties();
++		(void)lilac_v746_vreg_format_line(&self->fState, line);
++		IOLog("%s\n", line);
++		return;
++	}
++	sender->setTimeoutMS(LILAC_V746_VREG_POLL_MS);
++}
++
++IOReturn
++LilacPmicRegulatorService::stopPolling(OSObject *owner, void *, void *, void *, void *)
++{
++	auto *self = OSDynamicCast(LilacPmicRegulatorService, owner);
++	if (!self) return kIOReturnBadArgument;
++	self->fRunning = false;
++	if (self->fTimer) { self->fTimer->cancelTimeout(); self->fTimer->disable(); }
++	return kIOReturnSuccess;
++}
++
++void
++LilacPmicRegulatorService::stop(IOService *provider)
++{
++	if (fLoop && fTimer) {
++		(void)fLoop->runAction(&LilacPmicRegulatorService::stopPolling, this);
++		fLoop->removeEventSource(fTimer);
++	}
++	IOService::stop(provider);
++}
++
++void
++LilacPmicRegulatorService::free(void)
++{
++	OSSafeReleaseNULL(fTimer);
++	OSSafeReleaseNULL(fLoop);
++	IOService::free();
++}
++
++IOReturn
++LilacPmicRegulatorService::setProperties(OSObject *)
++{
++	return kIOReturnUnsupported;
++}
++
+ static bool g_lilac_v740_periph_attached;
+ 
+ extern void lilac_v740_periph_services_attach(IOService *expert);
+@@ -1151,8 +1319,22 @@ lilac_v740_periph_services_attach(IOService *expert)
+ 			rtc->release();
+ 		}
+ 	}
+-	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u\n",
++	uint32_t vreg_arg = 1u;
++	(void)PE_parse_boot_argn("sweetvreg", &vreg_arg, sizeof(vreg_arg));
++	bool vreg_en = (vreg_arg != 0u);
++	bool vreg_spmi_ok = vreg_en && (sweet_spmi_init() == 0);
++	bool vreg_ok = false;
++	if (auto vreg = new LilacPmicRegulatorService) {
++		if (vreg->initService(vreg_spmi_ok, vreg_en) &&
++		    vreg->attach(expert) && vreg->start(expert)) {
++			vreg->registerService();
++			vreg_ok = true;
++		} else {
++			vreg->release();
++		}
++	}
++	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u\n",
+ 	    dt_ok ? 1u : 0u, hap_ok ? 1u : 0u, rgb_ok ? 1u : 0u, hall_ok ? 1u : 0u,
+-	    tsens_ok ? 1u : 0u, cpufreq_ok ? 1u : 0u, pwr_ok ? 1u : 0u, rtc_ok ? 1u : 0u);
++	    tsens_ok ? 1u : 0u, cpufreq_ok ? 1u : 0u, pwr_ok ? 1u : 0u, rtc_ok ? 1u : 0u, vreg_ok ? 1u : 0u);
+ }
+ #endif /* SWEET */
+diff --git a/iokit/Kernel/arm/LilacPmicRegulatorCore.h b/iokit/Kernel/arm/LilacPmicRegulatorCore.h
+new file mode 100644
+index 0000000..7984aa4
+--- /dev/null
++++ b/iokit/Kernel/arm/LilacPmicRegulatorCore.h
+@@ -0,0 +1,445 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * v746 F1 Non-Frozen Peripheral Prototype Core:
++ *   LilacPmicRegulatorService — PM8998/PMI8998/PM8005 Regulator & Display Bias Rail
++ *   Strictly Read-Only SPMI Observer Telemetry.
++ *   Architecture mirrors v741 F2 (Hall), v742 F1 (TSENS), v743 F1 (CPUFREQ),
++ *   v744 F1 (Power Telemetry), and v745/v745-r2 F1 (PMIC RTC).
++ *
++ * Device-tree verified against repository dtb.img (Sony Xperia XZ1 Compact / lilac):
++ *   - Domain 0 (LAB/IBB Display LCD Bias, PMI8998 SID 3):
++ *       qcom,ibb@dc00 (PPID 0x3dc): 4.6V..6.0V, min=1400mV, step=100mV, init=5500mV
++ *       qcom,lab@de00 (PPID 0x3de): 4.6V..6.0V, min=4600mV, step=100mV, init=5500mV
++ *   - Domain 1 (PM8998 Always-On Core SMPS, SID 1):
++ *       regulator@2f00 (pm8998_s10, PPID 0x12f): always-on, 568..1056mV
++ *       regulator@3800 (pm8998_s13, PPID 0x138): always-on, 568..1136mV
++ *   - Domain 2 (PM8005 Core SMPS, SID 5):
++ *       regulator@1400 (pm8005_s1, PPID 0x514): status="okay", 516..1088mV
++ *
++ * Hard Safety Invariants:
++ *   1. 100% READ-ONLY SPMI OBSERVER: zero write callbacks; only sweet_spmi_read_ppid()
++ *      (EXT_READ observer channel, zero APID owner changes, zero MMIO SError risk).
++ *   2. Strict PPID/offset allowlist enforced before every SPMI read (5 PPIDs, 27 pairs).
++ *   3. Zero touches to frozen objects (0 / 1,107; SweetGPU.cpp, sweet_spmi.o &
++ *      xnu/lilac-current.patch untouched).
++ *   4. Boot-arg bypass: sweetvreg=0 disables SPMI probing and polling cleanly (0 reads).
++ *   5. Independent multi-domain degradation; 3 consecutive 0-valid-domain faults
++ *      trigger permanent fail-closed stop.
++ *   6. Single-line kernel telemetry log strictly < 180 bytes.
++ */
++#ifndef LILAC_PMIC_REGULATOR_CORE_H
++#define LILAC_PMIC_REGULATOR_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#if !defined(KERNEL) && !defined(XNU_KERNEL_PRIVATE)
++#include <stdio.h>
++#else
++#include <libkern/libkern.h>
++#endif
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++    /* Proven SPMI PPIDs from lilac dtb.img */
++    LILAC_V746_PPID_PM8998_S10      = 0x12fu, /* pm8998@1/regulator@2f00 */
++    LILAC_V746_PPID_PM8998_S13      = 0x138u, /* pm8998@1/regulator@3800 */
++    LILAC_V746_PPID_PMI8998_IBB     = 0x3dcu, /* pmi8998@3/qcom,ibb@dc00 */
++    LILAC_V746_PPID_PMI8998_LAB     = 0x3deu, /* pmi8998@3/qcom,lab@de00 */
++    LILAC_V746_PPID_PM8005_S1       = 0x514u, /* pm8005@5/regulator@1400 */
++
++    /* Common QPNP peripheral identification & status offsets */
++    LILAC_V746_PERPH_TYPE_OFF       = 0x04u,
++    LILAC_V746_PERPH_SUBTYPE_OFF    = 0x05u,
++    LILAC_V746_STATUS1_OFF          = 0x08u,
++    LILAC_V746_INT_RT_STS_OFF       = 0x10u,
++    LILAC_V746_VOLTAGE_SET_OFF      = 0x41u,
++    LILAC_V746_ENABLE_CTL_OFF       = 0x46u,
++
++    /* Bitfields */
++    LILAC_V746_STATUS_VREG_OK_BIT   = 0x80u,
++    LILAC_V746_LABIBB_SHORT_BIT     = 0x40u,
++    LILAC_V746_ENABLE_CTL_EN_BIT    = 0x80u,
++    LILAC_V746_INT_RT_STS_BIT0      = 0x01u,
++
++    /* LAB/IBB voltage decoding constants from lilac dtb.img */
++    LILAC_V746_IBB_BASE_MV          = 1400u,
++    LILAC_V746_IBB_STEP_MV          = 100u,
++    LILAC_V746_IBB_VSET_MASK        = 0x3fu,
++    LILAC_V746_LAB_BASE_MV          = 4600u,
++    LILAC_V746_LAB_STEP_MV          = 100u,
++    LILAC_V746_LAB_VSET_MASK        = 0x0fu,
++
++    /* Domain validity bitmask */
++    LILAC_V746_DOM_LABIBB           = (1u << 0),
++    LILAC_V746_DOM_PM8998_SMPS      = (1u << 1),
++    LILAC_V746_DOM_PM8005_SMPS      = (1u << 2),
++
++    /* Cadence & fail-closed limits */
++    LILAC_V746_VREG_POLL_MS         = 5000u,
++    LILAC_V746_VREG_LOG_EVERY_N     = 6u,
++    LILAC_V746_VREG_MAX_BAD_STREAK  = 3u,
++    LILAC_V746_VREG_LINE_MAX        = 180u
++};
++
++enum lilac_v746_vreg_rc {
++    LILAC_V746_VREG_OK       = 0,
++    LILAC_V746_VREG_BYPASSED = 1,
++    LILAC_V746_VREG_NO_VALID = -1,
++    LILAC_V746_VREG_BAD_HW   = -2,
++    LILAC_V746_VREG_OOB      = -3,
++    LILAC_V746_VREG_STOPPED  = -4
++};
++
++/* Strictly read-only SPMI observer callback: MUST NEVER write to PMIC. */
++struct lilac_v746_vreg_ops {
++    int (*spmi_read)(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out);
++};
++
++struct lilac_v746_rail_sample {
++    bool     valid;
++    uint8_t  ptype;
++    uint8_t  psub;
++    uint8_t  status1;
++    uint8_t  en_ctl;
++    uint8_t  vset_raw;
++    uint8_t  rt_sts;
++    uint8_t  enabled;
++    uint8_t  vreg_ok;
++    uint8_t  short_ckt;
++    uint16_t mv;
++};
++
++struct lilac_v746_vreg_sample {
++    struct lilac_v746_rail_sample ibb;
++    struct lilac_v746_rail_sample lab;
++    struct lilac_v746_rail_sample s10;
++    struct lilac_v746_rail_sample s13;
++    struct lilac_v746_rail_sample s1;
++};
++
++struct lilac_v746_vreg_state {
++    bool     bypassed;
++    bool     stopped;
++    bool     has_valid;
++    uint8_t  domain_mask;
++    uint8_t  prev_domain_mask;
++    uint8_t  prev_sig;
++    uint32_t bad_streak;
++    uint32_t poll_total;
++    uint32_t poll_ok;
++    uint32_t invalid_samples;
++    uint32_t oob_samples;
++    uint32_t last_logged_poll;
++    uint8_t  diag_labibb_stage;
++    uint8_t  diag_pm8998_stage;
++    uint8_t  diag_pm8005_stage;
++    struct lilac_v746_vreg_sample sample;
++};
++
++static inline bool
++lilac_v746_vreg_reg_allowed(uint32_t ppid, uint32_t off)
++{
++    if (ppid == LILAC_V746_PPID_PMI8998_IBB || ppid == LILAC_V746_PPID_PMI8998_LAB) {
++        return off == LILAC_V746_PERPH_TYPE_OFF ||
++               off == LILAC_V746_PERPH_SUBTYPE_OFF ||
++               off == LILAC_V746_STATUS1_OFF ||
++               off == LILAC_V746_INT_RT_STS_OFF ||
++               off == LILAC_V746_VOLTAGE_SET_OFF ||
++               off == LILAC_V746_ENABLE_CTL_OFF;
++    }
++    if (ppid == LILAC_V746_PPID_PM8998_S10 ||
++        ppid == LILAC_V746_PPID_PM8998_S13 ||
++        ppid == LILAC_V746_PPID_PM8005_S1) {
++        return off == LILAC_V746_PERPH_TYPE_OFF ||
++               off == LILAC_V746_PERPH_SUBTYPE_OFF ||
++               off == LILAC_V746_STATUS1_OFF ||
++               off == LILAC_V746_VOLTAGE_SET_OFF ||
++               off == LILAC_V746_ENABLE_CTL_OFF;
++    }
++    return false;
++}
++
++static inline int
++lilac_v746_vreg_safe_read(const struct lilac_v746_vreg_ops *ops, void *ctx,
++                          uint32_t ppid, uint32_t off, uint8_t *out)
++{
++    if (!ops || !ops->spmi_read || !out) return -1;
++    if (!lilac_v746_vreg_reg_allowed(ppid, off)) return -1;
++    return ops->spmi_read(ctx, ppid, off, out);
++}
++
++static inline uint16_t
++lilac_v746_decode_ibb_mv(uint8_t raw)
++{
++    return (uint16_t)(LILAC_V746_IBB_BASE_MV +
++                      ((uint32_t)(raw & LILAC_V746_IBB_VSET_MASK) * LILAC_V746_IBB_STEP_MV));
++}
++
++static inline uint16_t
++lilac_v746_decode_lab_mv(uint8_t raw)
++{
++    return (uint16_t)(LILAC_V746_LAB_BASE_MV +
++                      ((uint32_t)(raw & LILAC_V746_LAB_VSET_MASK) * LILAC_V746_LAB_STEP_MV));
++}
++
++static inline void
++lilac_v746_vreg_init(struct lilac_v746_vreg_state *st, bool enabled)
++{
++    if (!st) return;
++    memset(st, 0, sizeof(*st));
++    st->bypassed = !enabled;
++}
++
++static inline uint8_t
++lilac_v746_vreg_read_rail(const struct lilac_v746_vreg_ops *ops, void *ctx,
++                          uint32_t ppid, bool is_labibb, bool is_lab,
++                          struct lilac_v746_rail_sample *out)
++{
++    uint8_t ptype = 0u, psub = 0u, st1 = 0u, en = 0u, vset = 0u, rts = 0u;
++    memset(out, 0, sizeof(*out));
++    if (lilac_v746_vreg_safe_read(ops, ctx, ppid, LILAC_V746_PERPH_TYPE_OFF, &ptype) != 0) {
++        return 1u;
++    }
++    if (lilac_v746_vreg_safe_read(ops, ctx, ppid, LILAC_V746_PERPH_SUBTYPE_OFF, &psub) != 0) {
++        return 2u;
++    }
++    if (ptype == 0x00u || ptype == 0xffu || psub == 0x00u || psub == 0xffu) {
++        out->ptype = ptype;
++        out->psub = psub;
++        return 3u;
++    }
++    if (lilac_v746_vreg_safe_read(ops, ctx, ppid, LILAC_V746_STATUS1_OFF, &st1) != 0 ||
++        lilac_v746_vreg_safe_read(ops, ctx, ppid, LILAC_V746_ENABLE_CTL_OFF, &en) != 0 ||
++        lilac_v746_vreg_safe_read(ops, ctx, ppid, LILAC_V746_VOLTAGE_SET_OFF, &vset) != 0) {
++        return 4u;
++    }
++    if (st1 == 0xffu && en == 0xffu && vset == 0xffu) {
++        return 5u;
++    }
++    if (is_labibb) {
++        if (lilac_v746_vreg_safe_read(ops, ctx, ppid, LILAC_V746_INT_RT_STS_OFF, &rts) != 0) {
++            return 4u;
++        }
++        out->short_ckt = (uint8_t)((st1 & LILAC_V746_LABIBB_SHORT_BIT) ? 1u : 0u);
++        if (out->short_ckt) {
++            return 6u;
++        }
++        out->mv = is_lab ? lilac_v746_decode_lab_mv(vset) : lilac_v746_decode_ibb_mv(vset);
++    }
++    out->valid = true;
++    out->ptype = ptype;
++    out->psub = psub;
++    out->status1 = st1;
++    out->en_ctl = en;
++    out->vset_raw = vset;
++    out->rt_sts = rts;
++    out->enabled = (uint8_t)((en & LILAC_V746_ENABLE_CTL_EN_BIT) ? 1u : 0u);
++    out->vreg_ok = (uint8_t)((st1 & LILAC_V746_STATUS_VREG_OK_BIT) ? 1u : 0u);
++    return 0u;
++}
++
++static inline uint8_t
++lilac_v746_vreg_compute_sig(const struct lilac_v746_vreg_sample *s)
++{
++    uint8_t sig = 0u;
++    if (s->ibb.valid) {
++        if (s->ibb.enabled) sig |= (1u << 0);
++        if (s->ibb.vreg_ok) sig |= (1u << 1);
++    }
++    if (s->lab.valid) {
++        if (s->lab.enabled) sig |= (1u << 2);
++        if (s->lab.vreg_ok) sig |= (1u << 3);
++    }
++    if (s->s10.valid && s->s10.enabled && s->s10.vreg_ok) sig |= (1u << 4);
++    if (s->s13.valid && s->s13.enabled && s->s13.vreg_ok) sig |= (1u << 5);
++    if (s->s1.valid && s->s1.enabled && s->s1.vreg_ok)   sig |= (1u << 6);
++    return sig;
++}
++
++static inline enum lilac_v746_vreg_rc
++lilac_v746_vreg_poll_step(struct lilac_v746_vreg_state *st,
++                          const struct lilac_v746_vreg_ops *ops,
++                          void *ctx)
++{
++    if (!st) return LILAC_V746_VREG_NO_VALID;
++    if (st->bypassed) return LILAC_V746_VREG_BYPASSED;
++    if (st->stopped) return LILAC_V746_VREG_STOPPED;
++    if (!ops || !ops->spmi_read) return LILAC_V746_VREG_BAD_HW;
++
++    st->poll_total++;
++    struct lilac_v746_vreg_sample s;
++    memset(&s, 0, sizeof(s));
++    uint8_t dom = 0u;
++    bool saw_oob = false;
++
++    /* Domain 0: PMI8998 Display Bias IBB (0x3dc) + LAB (0x3de) */
++    {
++        uint8_t st_ibb = lilac_v746_vreg_read_rail(ops, ctx, LILAC_V746_PPID_PMI8998_IBB, true, false, &s.ibb);
++        uint8_t st_lab = lilac_v746_vreg_read_rail(ops, ctx, LILAC_V746_PPID_PMI8998_LAB, true, true, &s.lab);
++        if (st_ibb == 6u || st_lab == 6u) {
++            st->diag_labibb_stage = 6u;
++            saw_oob = true;
++            st->oob_samples++;
++        } else if (st_ibb == 0u && st_lab == 0u) {
++            st->diag_labibb_stage = 0u;
++            dom |= LILAC_V746_DOM_LABIBB;
++        } else {
++            st->diag_labibb_stage = (st_ibb != 0u) ? st_ibb : st_lab;
++        }
++    }
++
++    /* Domain 1: PM8998 Always-On Core SMPS S10 (0x12f) + S13 (0x138) */
++    {
++        uint8_t st_s10 = lilac_v746_vreg_read_rail(ops, ctx, LILAC_V746_PPID_PM8998_S10, false, false, &s.s10);
++        uint8_t st_s13 = lilac_v746_vreg_read_rail(ops, ctx, LILAC_V746_PPID_PM8998_S13, false, false, &s.s13);
++        if (st_s10 == 0u && st_s13 == 0u) {
++            st->diag_pm8998_stage = 0u;
++            dom |= LILAC_V746_DOM_PM8998_SMPS;
++        } else {
++            st->diag_pm8998_stage = (st_s10 != 0u) ? st_s10 : st_s13;
++        }
++    }
++
++    /* Domain 2: PM8005 Core SMPS S1 (0x514) */
++    {
++        uint8_t st_s1 = lilac_v746_vreg_read_rail(ops, ctx, LILAC_V746_PPID_PM8005_S1, false, false, &s.s1);
++        st->diag_pm8005_stage = st_s1;
++        if (st_s1 == 0u) {
++            dom |= LILAC_V746_DOM_PM8005_SMPS;
++        }
++    }
++
++    if (dom == 0u) {
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V746_VREG_MAX_BAD_STREAK) {
++            st->stopped = true;
++            return LILAC_V746_VREG_STOPPED;
++        }
++        return saw_oob ? LILAC_V746_VREG_OOB : LILAC_V746_VREG_NO_VALID;
++    }
++
++    st->prev_domain_mask = st->domain_mask;
++    st->prev_sig = lilac_v746_vreg_compute_sig(&st->sample);
++    st->domain_mask = dom;
++    st->sample = s;
++    st->bad_streak = 0u;
++    st->has_valid = true;
++    st->poll_ok++;
++    return LILAC_V746_VREG_OK;
++}
++
++static inline bool
++lilac_v746_vreg_should_log(const struct lilac_v746_vreg_state *st)
++{
++    if (!st || st->bypassed || st->stopped || !st->has_valid) return false;
++    if (st->poll_ok == 1u) return true;
++    if (st->domain_mask != st->prev_domain_mask) return true;
++    if (lilac_v746_vreg_compute_sig(&st->sample) != st->prev_sig) return true;
++    if (st->poll_ok >= st->last_logged_poll + LILAC_V746_VREG_LOG_EVERY_N) return true;
++    return false;
++}
++
++static inline size_t
++lilac_v746_vreg_format_line(struct lilac_v746_vreg_state *st,
++                            char out[LILAC_V746_VREG_LINE_MAX])
++{
++    if (!st || !out) return 0u;
++    int n = 0;
++    if (st->bypassed) {
++        n = snprintf(out, LILAC_V746_VREG_LINE_MAX,
++                     "SWEET VREG V746: bypassed=1 arg=sweetvreg=0");
++    } else if (st->stopped) {
++        n = snprintf(out, LILAC_V746_VREG_LINE_MAX,
++                     "SWEET VREG V746: stopped=1 streak=%u inv=%u oob=%u d=%u/%u/%u",
++                     (unsigned)st->bad_streak,
++                     (unsigned)st->invalid_samples,
++                     (unsigned)st->oob_samples,
++                     (unsigned)st->diag_labibb_stage,
++                     (unsigned)st->diag_pm8998_stage,
++                     (unsigned)st->diag_pm8005_stage);
++    } else if (!st->has_valid) {
++        n = snprintf(out, LILAC_V746_VREG_LINE_MAX,
++                     "SWEET VREG V746: ok=0 err=no_valid_domain d=%u/%u/%u",
++                     (unsigned)st->diag_labibb_stage,
++                     (unsigned)st->diag_pm8998_stage,
++                     (unsigned)st->diag_pm8005_stage);
++    } else {
++        char ibb_buf[20];
++        char lab_buf[20];
++        char s10_buf[12];
++        char s13_buf[12];
++        char s1_buf[12];
++        if (st->sample.ibb.valid) {
++            snprintf(ibb_buf, sizeof(ibb_buf), "%u/%u/%u",
++                     (unsigned)st->sample.ibb.enabled,
++                     (unsigned)st->sample.ibb.vreg_ok,
++                     (unsigned)st->sample.ibb.mv);
++        } else {
++            snprintf(ibb_buf, sizeof(ibb_buf), "na");
++        }
++        if (st->sample.lab.valid) {
++            snprintf(lab_buf, sizeof(lab_buf), "%u/%u/%u",
++                     (unsigned)st->sample.lab.enabled,
++                     (unsigned)st->sample.lab.vreg_ok,
++                     (unsigned)st->sample.lab.mv);
++        } else {
++            snprintf(lab_buf, sizeof(lab_buf), "na");
++        }
++        if (st->sample.s10.valid) {
++            snprintf(s10_buf, sizeof(s10_buf), "%u/%u",
++                     (unsigned)st->sample.s10.enabled,
++                     (unsigned)st->sample.s10.vreg_ok);
++        } else {
++            snprintf(s10_buf, sizeof(s10_buf), "na");
++        }
++        if (st->sample.s13.valid) {
++            snprintf(s13_buf, sizeof(s13_buf), "%u/%u",
++                     (unsigned)st->sample.s13.enabled,
++                     (unsigned)st->sample.s13.vreg_ok);
++        } else {
++            snprintf(s13_buf, sizeof(s13_buf), "na");
++        }
++        if (st->sample.s1.valid) {
++            snprintf(s1_buf, sizeof(s1_buf), "%u/%u",
++                     (unsigned)st->sample.s1.enabled,
++                     (unsigned)st->sample.s1.vreg_ok);
++        } else {
++            snprintf(s1_buf, sizeof(s1_buf), "na");
++        }
++        if (st->poll_ok == 1u || st->domain_mask != (LILAC_V746_DOM_LABIBB | LILAC_V746_DOM_PM8998_SMPS | LILAC_V746_DOM_PM8005_SMPS)) {
++            n = snprintf(out, LILAC_V746_VREG_LINE_MAX,
++                         "SWEET VREG V746: ok=1 m=%u ibb=%s lab=%s s10=%s s13=%s s1=%s p=%u d=%u/%u/%u",
++                         (unsigned)st->domain_mask, ibb_buf, lab_buf, s10_buf, s13_buf, s1_buf,
++                         (unsigned)st->poll_ok,
++                         (unsigned)st->diag_labibb_stage,
++                         (unsigned)st->diag_pm8998_stage,
++                         (unsigned)st->diag_pm8005_stage);
++        } else {
++            n = snprintf(out, LILAC_V746_VREG_LINE_MAX,
++                         "SWEET VREG V746: ok=1 m=%u ibb=%s lab=%s s10=%s s13=%s s1=%s p=%u",
++                         (unsigned)st->domain_mask, ibb_buf, lab_buf, s10_buf, s13_buf, s1_buf,
++                         (unsigned)st->poll_ok);
++        }
++        st->last_logged_poll = st->poll_ok;
++    }
++    if (n < 0) {
++        out[0] = '\0';
++        return 0u;
++    }
++    if ((size_t)n >= LILAC_V746_VREG_LINE_MAX) {
++        out[LILAC_V746_VREG_LINE_MAX - 1u] = '\0';
++        return LILAC_V746_VREG_LINE_MAX - 1u;
++    }
++    return (size_t)n;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* LILAC_PMIC_REGULATOR_CORE_H */
+diff --git a/iokit/Kernel/arm/test_v746_vreg_proto.cpp b/iokit/Kernel/arm/test_v746_vreg_proto.cpp
+new file mode 100644
+index 0000000..28caa3a
+--- /dev/null
++++ b/iokit/Kernel/arm/test_v746_vreg_proto.cpp
+@@ -0,0 +1,238 @@
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <string>
++
++#include "LilacPmicRegulatorCore.h"
++#include "SweetGalliumEnv.h"
++
++namespace {
++
++int g_pass = 0;
++int g_fail = 0;
++
++#define CHECK(cond)                                                            \
++    do {                                                                       \
++        if (cond) {                                                            \
++            ++g_pass;                                                          \
++        } else {                                                               \
++            ++g_fail;                                                          \
++            std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond);       \
++        }                                                                      \
++    } while (0)
++
++struct FakeSpmi {
++    std::map<uint32_t, uint8_t> regs;
++    uint32_t reads = 0;
++
++    static uint32_t key(uint32_t ppid, uint32_t off) {
++        return (ppid << 16) | (off & 0xffffu);
++    }
++    void set(uint32_t ppid, uint32_t off, uint8_t val) {
++        regs[key(ppid, off)] = val;
++    }
++    void erase_ppid(uint32_t ppid) {
++        for (auto it = regs.begin(); it != regs.end();) {
++            if ((it->first >> 16) == ppid) it = regs.erase(it);
++            else ++it;
++        }
++    }
++};
++
++int fake_spmi_read(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out) {
++    auto *f = static_cast<FakeSpmi *>(ctx);
++    if (!f || !out) return -1;
++    f->reads++;
++    auto it = f->regs.find(FakeSpmi::key(ppid, off));
++    if (it == f->regs.end()) return -1;
++    *out = it->second;
++    return 0;
++}
++
++void seed_nominal(FakeSpmi &f) {
++    f.regs.clear();
++    f.reads = 0;
++    // IBB 0x3dc: 5500 mV (0x29 = 41 -> 1400 + 4100 = 5500)
++    f.set(0x3dc, 0x04, 0x10); f.set(0x3dc, 0x05, 0x20);
++    f.set(0x3dc, 0x08, 0x80); f.set(0x3dc, 0x10, 0x00);
++    f.set(0x3dc, 0x41, 0x29); f.set(0x3dc, 0x46, 0x80);
++    // LAB 0x3de: 5500 mV (0x09 = 9 -> 4600 + 900 = 5500)
++    f.set(0x3de, 0x04, 0x10); f.set(0x3de, 0x05, 0x24);
++    f.set(0x3de, 0x08, 0x80); f.set(0x3de, 0x10, 0x01);
++    f.set(0x3de, 0x41, 0x09); f.set(0x3de, 0x46, 0x80);
++    // PM8998 S10 0x12f
++    f.set(0x12f, 0x04, 0x1c); f.set(0x12f, 0x05, 0x01);
++    f.set(0x12f, 0x08, 0x80); f.set(0x12f, 0x41, 0x50); f.set(0x12f, 0x46, 0x80);
++    // PM8998 S13 0x138
++    f.set(0x138, 0x04, 0x1c); f.set(0x138, 0x05, 0x01);
++    f.set(0x138, 0x08, 0x80); f.set(0x138, 0x41, 0x58); f.set(0x138, 0x46, 0x80);
++    // PM8005 S1 0x514
++    f.set(0x514, 0x04, 0x1c); f.set(0x514, 0x05, 0x01);
++    f.set(0x514, 0x08, 0x80); f.set(0x514, 0x41, 0x48); f.set(0x514, 0x46, 0x80);
++}
++
++void test_allowlist_and_decode() {
++    const uint32_t labibb[] = { 0x3dc, 0x3de };
++    const uint32_t labibb_offs[] = { 0x04, 0x05, 0x08, 0x10, 0x41, 0x46 };
++    for (uint32_t p : labibb) {
++        for (uint32_t o : labibb_offs) CHECK(lilac_v746_vreg_reg_allowed(p, o));
++    }
++    const uint32_t smps[] = { 0x12f, 0x138, 0x514 };
++    const uint32_t smps_offs[] = { 0x04, 0x05, 0x08, 0x41, 0x46 };
++    for (uint32_t p : smps) {
++        for (uint32_t o : smps_offs) CHECK(lilac_v746_vreg_reg_allowed(p, o));
++    }
++    CHECK(!lilac_v746_vreg_reg_allowed(0x3dc, 0x40));
++    CHECK(!lilac_v746_vreg_reg_allowed(0x3dc, 0x45));
++    CHECK(!lilac_v746_vreg_reg_allowed(0x3dc, 0xd0));
++    CHECK(!lilac_v746_vreg_reg_allowed(0x12f, 0x10));
++    CHECK(!lilac_v746_vreg_reg_allowed(0x060, 0x48));
++    CHECK(!lilac_v746_vreg_reg_allowed(0x008, 0x08));
++    CHECK(!lilac_v746_vreg_reg_allowed(0x999, 0x04));
++
++    CHECK(lilac_v746_decode_ibb_mv(0x00) == 1400u);
++    CHECK(lilac_v746_decode_ibb_mv(0x29) == 5500u);
++    CHECK(lilac_v746_decode_ibb_mv(0x3f) == 7700u);
++    CHECK(lilac_v746_decode_lab_mv(0x00) == 4600u);
++    CHECK(lilac_v746_decode_lab_mv(0x09) == 5500u);
++    CHECK(lilac_v746_decode_lab_mv(0x0f) == 6100u);
++}
++
++void test_nominal_and_logging() {
++    FakeSpmi f;
++    seed_nominal(f);
++    lilac_v746_vreg_ops ops{ fake_spmi_read };
++    lilac_v746_vreg_state st;
++    lilac_v746_vreg_init(&st, true);
++
++    CHECK(lilac_v746_vreg_poll_step(&st, &ops, &f) == LILAC_V746_VREG_OK);
++    CHECK(st.domain_mask == 7u);
++    CHECK(st.poll_ok == 1u);
++    CHECK(st.sample.ibb.mv == 5500u && st.sample.ibb.enabled == 1u && st.sample.ibb.vreg_ok == 1u);
++    CHECK(st.sample.lab.mv == 5500u && st.sample.lab.enabled == 1u && st.sample.lab.vreg_ok == 1u);
++    CHECK(lilac_v746_vreg_should_log(&st));
++
++    char line[LILAC_V746_VREG_LINE_MAX];
++    size_t len = lilac_v746_vreg_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V746_VREG_LINE_MAX);
++    CHECK(std::strstr(line, "SWEET VREG V746: ok=1 m=7 ibb=1/1/5500 lab=1/1/5500 s10=1/1 s13=1/1 s1=1/1 p=1") != nullptr);
++
++    // Next 5 polls with identical state should not log, 6th should log
++    for (int i = 0; i < 5; ++i) {
++        CHECK(lilac_v746_vreg_poll_step(&st, &ops, &f) == LILAC_V746_VREG_OK);
++        CHECK(!lilac_v746_vreg_should_log(&st));
++    }
++    CHECK(lilac_v746_vreg_poll_step(&st, &ops, &f) == LILAC_V746_VREG_OK);
++    CHECK(lilac_v746_vreg_should_log(&st));
++    len = lilac_v746_vreg_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V746_VREG_LINE_MAX);
++
++    // State transition (display off: IBB/LAB disabled) triggers immediate log
++    f.set(0x3dc, 0x08, 0x00); f.set(0x3dc, 0x46, 0x00);
++    f.set(0x3de, 0x08, 0x00); f.set(0x3de, 0x46, 0x00);
++    CHECK(lilac_v746_vreg_poll_step(&st, &ops, &f) == LILAC_V746_VREG_OK);
++    CHECK(lilac_v746_vreg_should_log(&st));
++    len = lilac_v746_vreg_format_line(&st, line);
++    CHECK(std::strstr(line, "ibb=0/0/5500 lab=0/0/5500") != nullptr);
++}
++
++void test_domain_degradation_and_oob() {
++    FakeSpmi f;
++    seed_nominal(f);
++    f.erase_ppid(0x514); // PM8005 unmapped
++    lilac_v746_vreg_ops ops{ fake_spmi_read };
++    lilac_v746_vreg_state st;
++    lilac_v746_vreg_init(&st, true);
++
++    CHECK(lilac_v746_vreg_poll_step(&st, &ops, &f) == LILAC_V746_VREG_OK);
++    CHECK(st.domain_mask == 3u);
++    char line[LILAC_V746_VREG_LINE_MAX];
++    size_t len = lilac_v746_vreg_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V746_VREG_LINE_MAX);
++    CHECK(std::strstr(line, "s1=na") != nullptr);
++
++    // Short-circuit bit on IBB drops LAB/IBB domain and increments oob_samples
++    f.set(0x3dc, 0x08, 0x40);
++    CHECK(lilac_v746_vreg_poll_step(&st, &ops, &f) == LILAC_V746_VREG_OK);
++    CHECK(st.domain_mask == 2u);
++    CHECK(st.oob_samples == 1u);
++}
++
++void test_fail_closed_recovery_and_bypass() {
++    FakeSpmi f;
++    seed_nominal(f);
++    lilac_v746_vreg_ops ops{ fake_spmi_read };
++    lilac_v746_vreg_state st;
++    lilac_v746_vreg_init(&st, true);
++
++    // Dead bus across all 5 PPIDs: 2 faults then recover
++    f.regs.clear();
++    CHECK(lilac_v746_vreg_poll_step(&st, &ops, &f) == LILAC_V746_VREG_NO_VALID);
++    CHECK(lilac_v746_vreg_poll_step(&st, &ops, &f) == LILAC_V746_VREG_NO_VALID);
++    CHECK(st.bad_streak == 2u && !st.stopped);
++
++    seed_nominal(f);
++    CHECK(lilac_v746_vreg_poll_step(&st, &ops, &f) == LILAC_V746_VREG_OK);
++    CHECK(st.bad_streak == 0u);
++
++    // 3 consecutive faults -> permanent fail-closed
++    f.regs.clear();
++    CHECK(lilac_v746_vreg_poll_step(&st, &ops, &f) == LILAC_V746_VREG_NO_VALID);
++    CHECK(lilac_v746_vreg_poll_step(&st, &ops, &f) == LILAC_V746_VREG_NO_VALID);
++    CHECK(lilac_v746_vreg_poll_step(&st, &ops, &f) == LILAC_V746_VREG_STOPPED);
++    CHECK(st.stopped);
++    uint32_t reads_at_stop = f.reads;
++    CHECK(lilac_v746_vreg_poll_step(&st, &ops, &f) == LILAC_V746_VREG_STOPPED);
++    CHECK(f.reads == reads_at_stop);
++    char line[LILAC_V746_VREG_LINE_MAX];
++    size_t len = lilac_v746_vreg_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V746_VREG_LINE_MAX);
++    CHECK(std::strstr(line, "SWEET VREG V746: stopped=1 streak=3") != nullptr);
++
++    // Bypassed mode: 0 SPMI reads
++    lilac_v746_vreg_state byp;
++    lilac_v746_vreg_init(&byp, false);
++    uint32_t before = f.reads;
++    CHECK(lilac_v746_vreg_poll_step(&byp, &ops, &f) == LILAC_V746_VREG_BYPASSED);
++    CHECK(f.reads == before);
++    len = lilac_v746_vreg_format_line(&byp, line);
++    CHECK(std::strcmp(line, "SWEET VREG V746: bypassed=1 arg=sweetvreg=0") == 0);
++
++    // Null pointer guards
++    CHECK(lilac_v746_vreg_poll_step(nullptr, &ops, &f) == LILAC_V746_VREG_NO_VALID);
++    CHECK(lilac_v746_vreg_poll_step(&byp, nullptr, &f) == LILAC_V746_VREG_BYPASSED);
++    CHECK(lilac_v746_vreg_format_line(nullptr, line) == 0u);
++}
++
++void test_gallium_env_stage7_64_procs() {
++    CHECK(SWEET_GALLIUM_ENV_MAX_PROCS == 64u);
++    std::string cfg = "version=1\ndefault_backend=gallium\n";
++    for (int i = 0; i < 64; ++i) {
++        cfg += "proc=AppStage7_" + std::to_string(i) + "\n";
++    }
++    SweetGalliumKernelCfg parsed{};
++    CHECK(sweet_gallium_env_parse_cfg(cfg.data(), cfg.size(), &parsed) == 0);
++    CHECK(parsed.proc_count == 64u);
++    CHECK(sweet_gallium_env_matches(&parsed, SWEET_GALLIUM_MODE_STAGE2B, "AppStage7_0"));
++    CHECK(sweet_gallium_env_matches(&parsed, SWEET_GALLIUM_MODE_STAGE2B, "AppStage7_31"));
++    CHECK(sweet_gallium_env_matches(&parsed, SWEET_GALLIUM_MODE_STAGE2B, "AppStage7_63"));
++    CHECK(!sweet_gallium_env_matches(&parsed, SWEET_GALLIUM_MODE_STAGE2B, "SpringBoard"));
++    CHECK(sweet_gallium_env_matches(&parsed, SWEET_GALLIUM_MODE_STAGE3, "SpringBoard"));
++
++    cfg += "proc=AppStage7_64\n";
++    SweetGalliumKernelCfg overflow{};
++    CHECK(sweet_gallium_env_parse_cfg(cfg.data(), cfg.size(), &overflow) == -1);
++}
++
++} // namespace
++
++int main() {
++    test_allowlist_and_decode();
++    test_nominal_and_logging();
++    test_domain_degradation_and_oob();
++    test_fail_closed_recovery_and_bypass();
++    test_gallium_env_stage7_64_procs();
++    std::printf("v746_vreg_proto: pass=%d fail=%d\n", g_pass, g_fail);
++    return g_fail == 0 ? 0 : 1;
++}

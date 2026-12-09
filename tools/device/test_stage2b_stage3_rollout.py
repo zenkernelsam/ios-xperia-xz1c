@@ -17,6 +17,7 @@ from diagnostic_candidate import (
     PERIPH_V744_KERNEL_SHA,
     PERIPH_V745_KERNEL_SHA,
     PERIPH_V745_R2_KERNEL_SHA,
+    PERIPH_V746_KERNEL_SHA,
     configuration,
 )
 from native_grid_control import validate as validate_grid_control
@@ -27,6 +28,7 @@ from package_trial import (
     GALLIUM_STAGE3_PROCESSES,
     GALLIUM_STAGE5_PROCESSES,
     GALLIUM_STAGE6_PROCESSES,
+    GALLIUM_STAGE7_PROCESSES,
     gallium_backend_environment,
     gallium_kernel_autoinject_binding,
     gallium_poster_environment,
@@ -335,6 +337,70 @@ class Stage2BStage3RolloutTests(unittest.TestCase):
         }
         rec['screen_snapshot_binding'] = screen_binding(rec)
         validate_wled_gpu_record(rec, pkg, binding)
+
+    def test_gallium_stage7_48_process_cap_and_v746_ram_r17_validation(self):
+        self.assertEqual(len(GALLIUM_STAGE7_PROCESSES), 48)
+        self.assertEqual(
+            GALLIUM_STAGE7_PROCESSES[32:],
+            (
+                'FaceTime', 'News', 'TV', 'Podcasts', 'FindMy', 'Home',
+                'MobileStore', 'Fitness', 'Bridge', 'Translate', 'Measure', 'Magnifier',
+                'WeatherPoster', 'GradientPosterExtension', 'PhotosPosterProvider',
+                'CalendarWidgetExtension',
+            ),
+        )
+        cfg_path = ROOT / 'gpu/compat/gallium.cfg.stage7'
+        cfg_procs = [
+            line.strip() for line in cfg_path.read_text(encoding='utf-8').splitlines()
+            if line.strip() and not line.strip().startswith('#')
+            and not line.strip().startswith('version=')
+            and not line.strip().startswith('default_backend=')
+        ]
+        self.assertEqual(tuple(cfg_procs), GALLIUM_STAGE7_PROCESSES)
+
+        ram_manifest = ROOT / 'build/gallium-m15-r17-stage7-20261209/ram-r17-stage7/manifest.json'
+        if not ram_manifest.is_file():
+            self.skipTest('gallium-m15-r17-stage7 ram-r17-stage7 unavailable')
+        raw = ram_manifest.read_bytes()
+        pkg = json.loads(raw)
+        binding = {
+            'library_sha256': pkg['library_sha256'],
+            'blob_sha256': pkg['blob_sha256'],
+            'manifest_sha256': hashlib.sha256(raw).hexdigest(),
+        }
+        base_env = (
+            'sweetenv=backboardd:DYLD_INSERT_LIBRARIES=/dev/sglram/m,SWEETGL_TEST=1,SWEET_METAL_BACKEND=gallium;'
+            'SpringBoard:DYLD_INSERT_LIBRARIES=/dev/sglram/g,GEO_FIX=1,GEO_GRID=1;'
+            'CollectionsPoster:DYLD_INSERT_LIBRARIES=/dev/sglram/w'
+        )
+        rec7 = {
+            'version': PERIPH_V740_VERSION,
+            'kernel_sha256': PERIPH_V746_KERNEL_SHA,
+            'diagnostic_binding': configuration(PERIPH_V740_VERSION)['binding'],
+            'source_revision': configuration(PERIPH_V740_VERSION)['binding']['manifest_sha256'],
+            'display_geometry_binding': {
+                'profile': 'xz1c-native-2x',
+                'parser_sha256': PARSER_SHA,
+                'required_boot_arguments': {'sweetfb_native': 1, 'sf2x': 0},
+            },
+            'native_grid_control': {'mode': 'fitted', 'revision': 1},
+            'screen_capture_after_seconds': 150,
+            'wallpaper_shim_binding': pkg['wallpaper_shim_binding'],
+            'metal_backend_mode': 'gallium',
+            'gallium_springboard': True,
+            'gallium_stage3': True,
+            'gallium_stage6': True,
+            'gallium_stage7': True,
+            'gallium_kernel_autoinject': gallium_kernel_autoinject_binding('stage3', GALLIUM_STAGE3_PROCESSES),
+            'cmdline': 'serial=3 sfscreen=1 sweetfb_noconsole=1 sf2x=0 sweetfb_native=1 sgallium=3 ' + base_env,
+        }
+        rec7['screen_snapshot_binding'] = screen_binding(rec7)
+        validate_wled_gpu_record(rec7, pkg, binding)
+
+        pkg_bad = json.loads(json.dumps(pkg))
+        pkg_bad['gallium_cfg']['allowed_processes'] = list(GALLIUM_STAGE6_PROCESSES)
+        with self.assertRaises(AssertionError):
+            validate_wled_gpu_record(rec7, pkg_bad, binding)
 
 
 if __name__ == '__main__':

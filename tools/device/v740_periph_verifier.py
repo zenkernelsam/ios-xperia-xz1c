@@ -5,7 +5,8 @@ Zero external dependencies (Python 3.12 stdlib only).
 Supports --mode v740-periph, --mode ux-turbo, --mode both, --mode v741, --mode v741-both,
 --mode v742-tsens, --mode v742-all, --mode v743-cpufreq, --mode v743-all,
 --mode v744-pwrtele, --mode v744-all (or --v744 shorthand),
---mode v745-pmicrtc, or --mode v745-all (or --v745 shorthand).
+--mode v745-pmicrtc, --mode v745-all (or --v745 shorthand),
+--mode v746-vreg, or --mode v746-all (or --v746 shorthand).
 Outputs a machine-readable JSON report with PASS/FAIL verdict, measured
 sub-metrics, 1-based verbatim evidence line numbers, and regression alerts.
 """
@@ -44,6 +45,12 @@ V745_PMICRTC_MAX_MASK = 3
 V745_PMICRTC_TOTAL_DOMAINS = 2
 V745_PMICRTC_MAX_DRIFT_S = 120
 V745_PMICRTC_DEAD_U32 = 0xFFFFFFFF
+V746_VREG_MAX_MASK = 7
+V746_VREG_TOTAL_DOMAINS = 3
+V746_VREG_IBB_MIN_MV = 1400
+V746_VREG_IBB_MAX_MV = 7700
+V746_VREG_LAB_MIN_MV = 4600
+V746_VREG_LAB_MAX_MV = 6100
 DEFAULT_QUIET_TARGETS = (
     "fairplayd.H2",
     "bluetoothd",
@@ -63,7 +70,7 @@ RE_LOOP_ACK = re.compile(r"^SWEET LOOP ACK FASTBOOT token=([0-9a-f]{16})\b")
 # 0001: Peripheral IOKit services
 RE_PERIPH_V740 = re.compile(
     r"SWEET PERIPH V740: dt_hap=(\d+) hap=(\d+) rgb=(\d+) hall=(\d+)"
-    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?(?:\s+rtc=(\d+))?\b"
+    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?(?:\s+rtc=(\d+))?(?:\s+vreg=(\d+))?\b"
 )
 RE_HAP_SVC = re.compile(
     r"SWEET HAP SVC: ms=(\d+) vm=0x([0-9a-fA-F]+) rc=(-?\d+) total=(\d+) rl=(\d+)\b"
@@ -227,6 +234,27 @@ RE_PMICRTC_V745_ERR = re.compile(
 )
 RE_CMDLINE_PMICRTC_OFF = re.compile(r"(?:^|\s)sweetpmicrtc=0(?:\s|$)")
 
+# v746 F1: LilacPmicRegulatorService PMI8998 IBB/LAB + PM8998 S10/S13 + PM8005 S1 read-only SPMI Observer
+RE_VREG_V746_OK = re.compile(
+    r"SWEET VREG V746: ok=1 m=(\d+) "
+    r"ibb=(na|([01])/([01])/(\d+)) "
+    r"lab=(na|([01])/([01])/(\d+)) "
+    r"s10=(na|([01])/([01])) "
+    r"s13=(na|([01])/([01])) "
+    r"s1=(na|([01])/([01])) "
+    r"p=(\d+)(?:\s+d=(\d+)/(\d+)/(\d+))?\b"
+)
+RE_VREG_V746_BYPASSED = re.compile(
+    r"SWEET VREG V746: bypassed=1 arg=sweetvreg=0\b"
+)
+RE_VREG_V746_STOPPED = re.compile(
+    r"SWEET VREG V746: stopped=1 streak=(\d+) inv=(\d+) oob=(\d+)(?:\s+d=(\d+)/(\d+)/(\d+))?\b"
+)
+RE_VREG_V746_ERR = re.compile(
+    r"SWEET VREG V746: ok=0 err=([^\s]+)(?:\s+d=(\d+)/(\d+)/(\d+))?\b"
+)
+RE_CMDLINE_VREG_OFF = re.compile(r"(?:^|\s)sweetvreg=0(?:\s|$)")
+
 # Serial completeness & line-length gate
 RE_VERMEER_STATUS = re.compile(
     r"VERMEER DEBUG: K70DBG004 events=(\d+) tx=(\d+) rx=(\d+) log=(\d+) dropped=(\d+)"
@@ -246,6 +274,7 @@ SCOPED_LINE_PREFIXES = (
     "SWEET CPUFREQ V743:",
     "SWEET PWRTELE V744:",
     "SWEET PMICRTC V745:",
+    "SWEET VREG V746:",
     "SWEET QUIET STUB ",
     "SWEET GEOSAFEAREA ",
     "SWEET GEO:",
@@ -1545,6 +1574,236 @@ def check_pmicrtc_v745(
 
 
 # ---------------------------------------------------------------------------
+# Mode 8: v746 F1 PMI8998 IBB/LAB + PM8998 S10/S13 + PM8005 S1 read-only SPMI Observer
+# ---------------------------------------------------------------------------
+
+def check_vreg_v746(
+    boot_lines: list[tuple[int, str, bytes]],
+    *,
+    allow_bypass: bool = False,
+    min_valid_domains: int = 1,
+    max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
+) -> dict[str, Any]:
+    """Verify v746 F1 PMIC Regulator Status read-only SPMI Observer telemetry."""
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+
+    vreg_registered: bool | None = None
+    cmdline_bypass = False
+    log_bypass = False
+    ok_samples: list[dict[str, Any]] = []
+    stopped_events: list[dict[str, Any]] = []
+    err_events: list[dict[str, Any]] = []
+    max_line_seen = 0
+    over_limit_lines = 0
+    prev_poll = 0
+    inv_total = 0
+    oob_total = 0
+
+    for line_no, text, raw_line in boot_lines:
+        m_reg = RE_PERIPH_V740.search(text)
+        if m_reg and m_reg.group(9) is not None:
+            vreg_val = int(m_reg.group(9))
+            vreg_registered = vreg_val == 1
+            evidence.append(_ev(line_no, text))
+            if vreg_val != 1:
+                regressions.append(
+                    f"v746 F1 VREG registration failed: vreg={vreg_val} at line {line_no}"
+                )
+            continue
+
+        if RE_CMDLINE_VREG_OFF.search(text) and "SWEET VREG V746:" not in text:
+            cmdline_bypass = True
+            evidence.append(_ev(line_no, text))
+
+        if "SWEET VREG V746:" not in text:
+            continue
+
+        nbytes = len(raw_line)
+        if nbytes > max_line_seen:
+            max_line_seen = nbytes
+        if nbytes > max_line_bytes:
+            over_limit_lines += 1
+            regressions.append(
+                f"SWEET VREG V746 line exceeds {max_line_bytes} B ({nbytes} B) at line {line_no}"
+            )
+
+        if RE_VREG_V746_BYPASSED.search(text):
+            log_bypass = True
+            evidence.append(_ev(line_no, text))
+            continue
+
+        m_stop = RE_VREG_V746_STOPPED.search(text)
+        if m_stop:
+            rec = {
+                "line": line_no,
+                "streak": int(m_stop.group(1)),
+                "inv": int(m_stop.group(2)),
+                "oob": int(m_stop.group(3)),
+            }
+            inv_total = max(inv_total, rec["inv"])
+            oob_total = max(oob_total, rec["oob"])
+            stopped_events.append(rec)
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v746 F1 VREG fail-closed stopped streak={rec['streak']} "
+                f"inv={rec['inv']} oob={rec['oob']} at line {line_no}"
+            )
+            continue
+
+        m_err = RE_VREG_V746_ERR.search(text)
+        if m_err:
+            err_events.append({"line": line_no, "err": m_err.group(1)})
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v746 F1 VREG error ok=0 err={m_err.group(1)} at line {line_no}"
+            )
+            continue
+
+        m_ok = RE_VREG_V746_OK.search(text)
+        if not m_ok:
+            evidence.append(_ev(line_no, text))
+            regressions.append(f"malformed SWEET VREG V746 line at line {line_no}")
+            continue
+
+        mask = int(m_ok.group(1))
+        ibb_raw = m_ok.group(2)
+        lab_raw = m_ok.group(6)
+        s10_raw = m_ok.group(10)
+        s13_raw = m_ok.group(13)
+        s1_raw = m_ok.group(16)
+        poll = int(m_ok.group(19))
+
+        ibb_valid = ibb_raw != "na"
+        lab_valid = lab_raw != "na"
+        s10_valid = s10_raw != "na"
+        s13_valid = s13_raw != "na"
+        s1_valid = s1_raw != "na"
+
+        dom_labibb = ibb_valid or lab_valid
+        dom_pm8998_smps = s10_valid or s13_valid
+        dom_pm8005_smps = s1_valid
+        expected_mask = (1 if dom_labibb else 0) | (2 if dom_pm8998_smps else 0) | (4 if dom_pm8005_smps else 0)
+        valid_domains = (1 if dom_labibb else 0) + (1 if dom_pm8998_smps else 0) + (1 if dom_pm8005_smps else 0)
+
+        rec = {
+            "line": line_no,
+            "mask": mask,
+            "valid_domains": valid_domains,
+            "ibb_valid": ibb_valid,
+            "lab_valid": lab_valid,
+            "s10_valid": s10_valid,
+            "s13_valid": s13_valid,
+            "s1_valid": s1_valid,
+            "poll": poll,
+        }
+
+        if ibb_valid:
+            ibb_en = int(m_ok.group(3))
+            ibb_ok = int(m_ok.group(4))
+            ibb_mv = int(m_ok.group(5))
+            rec.update(ibb_en=ibb_en, ibb_ok=ibb_ok, ibb_mv=ibb_mv)
+            if ibb_mv < V746_VREG_IBB_MIN_MV or ibb_mv > V746_VREG_IBB_MAX_MV:
+                oob_total += 1
+                regressions.append(
+                    f"SWEET VREG V746 ibb_mv={ibb_mv} out of [{V746_VREG_IBB_MIN_MV}, {V746_VREG_IBB_MAX_MV}] at line {line_no}"
+                )
+
+        if lab_valid:
+            lab_en = int(m_ok.group(7))
+            lab_ok = int(m_ok.group(8))
+            lab_mv = int(m_ok.group(9))
+            rec.update(lab_en=lab_en, lab_ok=lab_ok, lab_mv=lab_mv)
+            if lab_mv < V746_VREG_LAB_MIN_MV or lab_mv > V746_VREG_LAB_MAX_MV:
+                oob_total += 1
+                regressions.append(
+                    f"SWEET VREG V746 lab_mv={lab_mv} out of [{V746_VREG_LAB_MIN_MV}, {V746_VREG_LAB_MAX_MV}] at line {line_no}"
+                )
+
+        if s10_valid:
+            rec.update(s10_en=int(m_ok.group(11)), s10_ok=int(m_ok.group(12)))
+        if s13_valid:
+            rec.update(s13_en=int(m_ok.group(14)), s13_ok=int(m_ok.group(15)))
+        if s1_valid:
+            rec.update(s1_en=int(m_ok.group(17)), s1_ok=int(m_ok.group(18)))
+
+        ok_samples.append(rec)
+        evidence.append(_ev(line_no, text))
+
+        if mask < 1 or mask > V746_VREG_MAX_MASK or mask != expected_mask:
+            inv_total += 1
+            regressions.append(
+                f"SWEET VREG V746 invalid/mismatched mask={mask} (expected {expected_mask}) at line {line_no}"
+            )
+        elif valid_domains < min_valid_domains:
+            regressions.append(
+                f"SWEET VREG V746 valid_domains={valid_domains} below min_valid_domains={min_valid_domains} at line {line_no}"
+            )
+
+        if poll < 1 or poll <= prev_poll:
+            regressions.append(
+                f"SWEET VREG V746 non-monotonic poll={poll} (prev={prev_poll}) at line {line_no}"
+            )
+        prev_poll = max(prev_poll, poll)
+
+    fail_closed_count = len(stopped_events) + len(err_events)
+    bypassed = cmdline_bypass or log_bypass
+    if bypassed:
+        if cmdline_bypass and not log_bypass:
+            regressions.append(
+                "sweetvreg=0 set in boot-args but missing "
+                "'SWEET VREG V746: bypassed=1 arg=sweetvreg=0' confirmation"
+            )
+        if ok_samples:
+            regressions.append(
+                f"v746 F1 VREG bypass violated: observed {len(ok_samples)} 'ok=1' "
+                f"SPMI poll line(s) while sweetvreg=0 active"
+            )
+        if not allow_bypass:
+            regressions.append("v746 F1 VREG bypassed via 'sweetvreg=0'")
+    else:
+        if not ok_samples and fail_closed_count == 0:
+            regressions.append(
+                "missing 'SWEET VREG V746: ok=1 ...' read-only SPMI Observer telemetry line"
+            )
+
+    ibb_mvs = [r["ibb_mv"] for r in ok_samples if "ibb_mv" in r]
+    lab_mvs = [r["lab_mv"] for r in ok_samples if "lab_mv" in r]
+    return {
+        "name": "vreg_v746",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "vreg_registered": vreg_registered,
+            "vreg_bypassed": bypassed,
+            "cmdline_sweetvreg_zero": cmdline_bypass,
+            "log_bypassed_confirmed": log_bypass,
+            "sample_count": len(ok_samples),
+            "fail_closed": fail_closed_count,
+            "inv": inv_total,
+            "oob": oob_total,
+            "total_domains": V746_VREG_TOTAL_DOMAINS,
+            "min_valid_domains_observed": min((r["valid_domains"] for r in ok_samples), default=None),
+            "max_valid_domains_observed": max((r["valid_domains"] for r in ok_samples), default=None),
+            "ibb_samples": sum(1 for r in ok_samples if r["ibb_valid"]),
+            "lab_samples": sum(1 for r in ok_samples if r["lab_valid"]),
+            "s10_samples": sum(1 for r in ok_samples if r["s10_valid"]),
+            "s13_samples": sum(1 for r in ok_samples if r["s13_valid"]),
+            "s1_samples": sum(1 for r in ok_samples if r["s1_valid"]),
+            "ibb_min_mv": min(ibb_mvs) if ibb_mvs else None,
+            "ibb_max_mv": max(ibb_mvs) if ibb_mvs else None,
+            "lab_min_mv": min(lab_mvs) if lab_mvs else None,
+            "lab_max_mv": max(lab_mvs) if lab_mvs else None,
+            "max_poll": prev_poll,
+            "max_line_bytes_seen": max_line_seen,
+            "over_limit_lines": over_limit_lines,
+            "last_sample": ok_samples[-1] if ok_samples else None,
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Mode 4: v742 F1 TSENS read-only on-chip thermal telemetry checks
 # ---------------------------------------------------------------------------
 
@@ -2436,6 +2695,8 @@ def verify_log_bytes(
     min_v744_pwrtele_domains: int = 1,
     allow_v745_pmicrtc_bypass: bool = False,
     min_v745_pmicrtc_domains: int = 1,
+    allow_v746_vreg_bypass: bool = False,
+    min_v746_vreg_domains: int = 1,
 ) -> dict[str, Any]:
     lines = _extract_lines(raw_bytes)
     window = _detect_window(lines, token)
@@ -2521,6 +2782,14 @@ def verify_log_bytes(
             max_line_bytes=max_line_bytes,
         )
 
+    if "v746-vreg" in modes:
+        checks["vreg_v746"] = check_vreg_v746(
+            boot_lines,
+            allow_bypass=allow_v746_vreg_bypass,
+            min_valid_domains=min_v746_vreg_domains,
+            max_line_bytes=max_line_bytes,
+        )
+
     checks["serial_integrity"] = check_serial_integrity(
         boot_lines,
         live_lines,
@@ -2597,7 +2866,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src.add_argument("--run-dir", type=Path, help="Trial directory containing cycle-01/serial.raw.log")
     p.add_argument(
         "--mode",
-        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all"),
+        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all"),
         default="both",
         help="Verification mode (default: both)",
     )
@@ -2610,6 +2879,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--v745",
         action="store_true",
         help="Shorthand to include v745 F1 PM8998 RTC + Alarm + Uptime Drift telemetry check (upgrades default mode to v745-all)",
+    )
+    p.add_argument(
+        "--v746",
+        action="store_true",
+        help="Shorthand to include v746 F1 PMI8998 IBB/LAB + PM8998 S10/S13 + PM8005 S1 telemetry check (upgrades default mode to v746-all)",
     )
     p.add_argument("--token", help="Optional 16-hex boot token to strictly bind LIVE..ACK")
     p.add_argument("--output", type=Path, help="Write full JSON report to this path")
@@ -2642,6 +2916,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-v744-pwrtele-domains", type=int, default=1)
     p.add_argument("--allow-v745-pmicrtc-bypass", action="store_true")
     p.add_argument("--min-v745-pmicrtc-domains", type=int, default=1)
+    p.add_argument("--allow-v746-vreg-bypass", action="store_true")
+    p.add_argument("--min-v746-vreg-domains", type=int, default=1)
     return p
 
 
@@ -2683,6 +2959,10 @@ def main(argv: list[str] | None = None) -> int:
         modes = ("v745-pmicrtc",)
     elif args.mode == "v745-all":
         modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc")
+    elif args.mode == "v746-vreg":
+        modes = ("v746-vreg",)
+    elif args.mode == "v746-all":
+        modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg")
     else:
         modes = (args.mode,)
     if args.v744:
@@ -2695,6 +2975,11 @@ def main(argv: list[str] | None = None) -> int:
             modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc")
         elif "v745-pmicrtc" not in modes:
             modes = tuple(list(modes) + ["v745-pmicrtc"])
+    if args.v746:
+        if args.mode == "both":
+            modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg")
+        elif "v746-vreg" not in modes:
+            modes = tuple(list(modes) + ["v746-vreg"])
     quiet_targets = tuple(t.strip() for t in args.quiet_targets.split(",") if t.strip())
     raw_bytes = log_path.read_bytes()
 
@@ -2727,6 +3012,8 @@ def main(argv: list[str] | None = None) -> int:
         min_v744_pwrtele_domains=args.min_v744_pwrtele_domains,
         allow_v745_pmicrtc_bypass=args.allow_v745_pmicrtc_bypass,
         min_v745_pmicrtc_domains=args.min_v745_pmicrtc_domains,
+        allow_v746_vreg_bypass=args.allow_v746_vreg_bypass,
+        min_v746_vreg_domains=args.min_v746_vreg_domains,
     )
 
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"

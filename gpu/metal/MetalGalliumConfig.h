@@ -2,7 +2,7 @@
 /* Read-only /dev/sglram/gallium.cfg process allowlist parser (zero cmdline bytes).
  *
  * Security & compatibility invariants:
- *   1) Strictly read-only, bounded (<= 4096 B, <= 32 processes, <= 63 B/name).
+ *   1) Strictly read-only, bounded (<= 4096 B, <= 64 processes, <= 63 B/name).
  *   2) When /dev/sglram/gallium.cfg is absent (ENOENT), preserves 100% backward
  *      compatibility by allowing only "AegirPoster".
  *   3) When the file exists but is empty/comment-only or malformed/oversized,
@@ -23,7 +23,7 @@ extern "C" {
 
 #define SWEET_GALLIUM_CFG_DEFAULT_PATH "/dev/sglram/gallium.cfg"
 #define SWEET_GALLIUM_CFG_MAX_BYTES    4096u
-#define SWEET_GALLIUM_CFG_MAX_PROCS    32u
+#define SWEET_GALLIUM_CFG_MAX_PROCS    64u
 #define SWEET_GALLIUM_CFG_MAX_NAME_LEN 63u
 #define SWEET_GALLIUM_CFG_MAX_LINE_LEN 255u
 

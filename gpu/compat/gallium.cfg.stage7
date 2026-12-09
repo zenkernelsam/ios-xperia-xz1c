@@ -1,0 +1,58 @@
+# Read-only /dev/sglram/gallium.cfg — Stage 7 (Stage 6 32 procs + 12 Stock Apps + 4 UI Extensions = 48/64 slots)
+# Safe bounds: <= 4096 B, <= 64 processes, <= 63 B/name ([A-Za-z0-9._-]), 0 cmdline bytes added
+# Requires ram-r17 MetalGalliumConfig.h + kernel 64-process cap
+version=1
+default_backend=gles
+# Stage 3/4 validated wallpaper, compositor & core apps (9)
+AegirPoster
+PosterBoard
+CollectionsPoster
+PaperBoard
+SpringBoard
+Preferences
+MobileSafari
+MobileSlideShow
+Camera
+# Stage 5 built-in iOS 16 system apps (19)
+MobileSMS
+MobileMail
+MobileCal
+MobileNotes
+MobileTimer
+Calculator
+Contacts
+Weather
+Maps
+Files
+Tips
+Reminders
+Stocks
+Compass
+VoiceMemos
+Health
+Books
+Music
+AppStore
+# Stage 6 offline-safe stock apps (4: completes 4/4 Dock + Page 2 UIKit/CoreImage)
+MobilePhone
+Freeform
+Passbook
+Shortcuts
+# Stage 7A remaining verified iOS 16.7.16 stock apps (12: completes 38/38 homescreen/dock/folder apps)
+FaceTime
+News
+TV
+Podcasts
+FindMy
+Home
+MobileStore
+Fitness
+Bridge
+Translate
+Measure
+Magnifier
+# Stage 7B verified iOS 16.7.16 poster & widget UI extensions (4)
+WeatherPoster
+GradientPosterExtension
+PhotosPosterProvider
+CalendarWidgetExtension
