@@ -1,0 +1,813 @@
+{
+  "overall_status": "REGRESSION_CRITICAL",
+  "critical_regressions": 4,
+  "warnings": 1,
+  "regressions": [
+    {
+      "severity": "CRITICAL",
+      "metric": "process.KonaSynthesizer.pre_ack_crashes",
+      "baseline": 9,
+      "candidate": 12,
+      "detail": "Process KonaSynthesizer pre-ACK crashes increased (9 -> 12)"
+    },
+    {
+      "severity": "CRITICAL",
+      "metric": "process.MacinTalkAUSP.pre_ack_crashes",
+      "baseline": 9,
+      "candidate": 12,
+      "detail": "Process MacinTalkAUSP pre-ACK crashes increased (9 -> 12)"
+    },
+    {
+      "severity": "CRITICAL",
+      "metric": "process.SiriTTSSynthesiz.pre_ack_crashes",
+      "baseline": 9,
+      "candidate": 12,
+      "detail": "Process SiriTTSSynthesiz pre-ACK crashes increased (9 -> 12)"
+    },
+    {
+      "severity": "CRITICAL",
+      "metric": "process.com.apple.mobile.pre_ack_crashes",
+      "baseline": 4,
+      "candidate": 6,
+      "detail": "Process com.apple.mobile pre-ACK crashes increased (4 -> 6)"
+    },
+    {
+      "severity": "WARNING",
+      "metric": "tsens.min_valid_zones",
+      "baseline": 20,
+      "candidate": 19,
+      "detail": "TSENS valid zones dipped to 19/20"
+    }
+  ],
+  "improvements": [],
+  "baseline": {
+    "label": "v742-ram-r13-r2",
+    "source_kind": "run_dir",
+    "source_path": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\live-v742-r2-stage5-multi-app-20261209",
+    "token": "40737684cfd12dbd",
+    "verdict": {
+      "controller": null,
+      "controller_reason": null,
+      "selftest": "FAIL",
+      "fastboot_healthy": true,
+      "return_complete": true,
+      "getvar_total": 4
+    },
+    "serial": {
+      "log_bytes": 14258601,
+      "vermeer_samples": 2,
+      "max_dropped": 0,
+      "dropped_zero": true
+    },
+    "m6_rt": {
+      "mode": "gallium",
+      "cg": 18,
+      "ce": 0,
+      "cfb": 0,
+      "rg": 48,
+      "re": 0,
+      "rfb": 0,
+      "rdfb": 0,
+      "c_ok": 18,
+      "c_total": 18,
+      "r_px": 77,
+      "r_px_total": 77,
+      "blit_ok": 21,
+      "blit_total": 21,
+      "fsn": 1,
+      "fb": {
+        "air": 0,
+        "blend": 0,
+        "depth": 0,
+        "msaa": 0,
+        "cull": 0
+      },
+      "raw": "|backboardd| SWEET METAL M6 RT mode=gallium cg=18 ce=0 cfb=0 rg=48 re=0 rfb=0 rdfb=0 c_ok=18/18 r_px=77/77 blit=21/21 fsn=1 fb=air:0,blend:0,depth:0,msaa:0,cull:0"
+    },
+    "m5_timing": {
+      "compute_cus": 7020,
+      "compute_dus": 2054,
+      "gfx_vs_us": 3423,
+      "gfx_fs_us": 3904
+    },
+    "m7_sys": {
+      "total_lines": 2,
+      "per_process": {
+        "SpringBoard": {
+          "sc_g": 0,
+          "sc_fb": 0,
+          "sr_g": 0,
+          "sr_fb": 1,
+          "fb": {
+            "air": 1,
+            "vdesc": 0,
+            "fmt": 0,
+            "mrt": 0,
+            "msaa": 0,
+            "sten": 0,
+            "inst": 0,
+            "other": 0
+          },
+          "lines": 1
+        },
+        "backboardd": {
+          "sc_g": 0,
+          "sc_fb": 0,
+          "sr_g": 0,
+          "sr_fb": 0,
+          "fb": {
+            "air": 0,
+            "vdesc": 0,
+            "fmt": 0,
+            "mrt": 0,
+            "msaa": 0,
+            "sten": 0,
+            "inst": 0,
+            "other": 0
+          },
+          "lines": 1
+        }
+      },
+      "total_gallium": 0,
+      "total_fallback": 1
+    },
+    "m7_fb": {
+      "count": 2,
+      "entries": [
+        {
+          "proc": "SpringBoard",
+          "stage": "R",
+          "gcr": 1,
+          "vs": "compSphereVert",
+          "fs": "compositeSphere",
+          "err": "Contract-7 fallback: framebuffer fetch requires GLES/su"
+        },
+        {
+          "proc": "SpringBoard",
+          "stage": "R",
+          "gcr": 1,
+          "vs": "sphereVert",
+          "fs": "sphereFrag",
+          "err": "Contract-7 fallback: unsupported color attachment pixel"
+        }
+      ]
+    },
+    "ir3_cache": {
+      "total_events": 150,
+      "accepted": 150,
+      "stored": 0,
+      "hit_rate_pct": 100.0,
+      "per_process": {
+        "backboardd": {
+          "accepted": 128,
+          "stored": 0,
+          "bytes": 490944
+        },
+        "SpringBoard": {
+          "accepted": 22,
+          "stored": 0,
+          "bytes": 91216
+        }
+      },
+      "bytes_total": 582160,
+      "bytes_median": 4176,
+      "log_cap_saturated_procs": [
+        "backboardd"
+      ]
+    },
+    "metal_missing": {
+      "count": 0,
+      "selectors": []
+    },
+    "quiet_stub": {
+      "count": 39,
+      "per_process": {
+        "fairplayd.H2": 1,
+        "ReportCrash": 4,
+        "bluetoothd": 1,
+        "assetsd": 3,
+        "MacinTalkAUSP": 10,
+        "KonaSynthesizer": 10,
+        "SiriTTSSynthesizerAU": 10
+      }
+    },
+    "reportcrash": {
+      "total": 16,
+      "aks": 0
+    },
+    "tsens": {
+      "present": true,
+      "bypassed": false,
+      "sample_count": 28,
+      "min_valid_zones": 20,
+      "max_valid_zones": 20,
+      "total_zones": 20,
+      "cpu_min_c": 38.5,
+      "cpu_avg_c": 44.71,
+      "cpu_max_c": 46.6,
+      "gpu_min_c": 36.6,
+      "gpu_avg_c": 40.64,
+      "gpu_max_c": 41.7,
+      "max_temp_peak_c": 46.6,
+      "inv_max": 0,
+      "oob_max": 0,
+      "fail_closed_count": 0,
+      "err_count": 0
+    },
+    "processes": {
+      "SpringBoard": {
+        "seen_lines": 1861,
+        "gallium_cfg_hits": 1,
+        "pre_ack_crashes": 0,
+        "post_ack_crashes": 0
+      },
+      "backboardd": {
+        "seen_lines": 987,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 0,
+        "post_ack_crashes": 1
+      },
+      "driverkitd": {
+        "seen_lines": 0,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 1,
+        "post_ack_crashes": 0
+      },
+      "PosterBoard": {
+        "seen_lines": 1,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 0,
+        "post_ack_crashes": 0
+      },
+      "CollectionsPoster": {
+        "seen_lines": 2,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 0,
+        "post_ack_crashes": 0
+      },
+      "Preferences": {
+        "seen_lines": 1,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 0,
+        "post_ack_crashes": 0
+      },
+      "MobileTimer": {
+        "seen_lines": 1,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 0,
+        "post_ack_crashes": 0
+      },
+      "MobileSMS": {
+        "seen_lines": 1,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 0,
+        "post_ack_crashes": 0
+      },
+      "Files": {
+        "seen_lines": 1,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 0,
+        "post_ack_crashes": 0
+      },
+      "com.apple.mobile": {
+        "seen_lines": 0,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 4,
+        "post_ack_crashes": 0
+      },
+      "Health": {
+        "seen_lines": 1,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 0,
+        "post_ack_crashes": 0
+      },
+      "MacinTalkAUSP": {
+        "seen_lines": 0,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 9,
+        "post_ack_crashes": 0
+      },
+      "KonaSynthesizer": {
+        "seen_lines": 0,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 9,
+        "post_ack_crashes": 0
+      },
+      "SiriTTSSynthesiz": {
+        "seen_lines": 0,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 9,
+        "post_ack_crashes": 0
+      },
+      "MobileCal": {
+        "seen_lines": 1,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 0,
+        "post_ack_crashes": 0
+      },
+      "configd": {
+        "seen_lines": 0,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 0,
+        "post_ack_crashes": 1
+      }
+    },
+    "ui_selftest": {
+      "present": true,
+      "playbook": "v7_stage5_multi_app_smoke_calendar_settings",
+      "verdict": "FAIL",
+      "frames": [
+        {
+          "label": "home_before",
+          "file": "scanout-01-home_before.png",
+          "bytes": 311715,
+          "nz_pct": null,
+          "sha256": "c32a1b51c6d09d03ba0aa4ed43e26d31a355be74c8b15b176a5a1f55b6e8895d"
+        },
+        {
+          "label": "app1_opened",
+          "file": "scanout-02-app1_opened.png",
+          "bytes": 87797,
+          "nz_pct": null,
+          "sha256": "c019a80afda2a94cc02c6e28af688c9ce435166f5e9b8d1ef2d53f1a09faa681"
+        },
+        {
+          "label": "app2_opened",
+          "file": "scanout-03-app2_opened.png",
+          "bytes": 63700,
+          "nz_pct": null,
+          "sha256": "39d978c9ffa1923840e55c8347cc51a01c42b12ec850600a4680284729951095"
+        },
+        {
+          "label": "home_after",
+          "file": "scanout-04-home_after.png",
+          "bytes": 319225,
+          "nz_pct": null,
+          "sha256": "16f5aeb83e8a9cb74f0b8cbc79041dad52d77fe605b8fe856a79148fb4d0f6f4"
+        }
+      ],
+      "visual_checks": {
+        "home_before_vs_app1_opened_diff_pct": 85.17,
+        "home_before_vs_app1_opened_min_diff_pct": 5.0,
+        "home_before_vs_app2_opened_diff_pct": 90.52,
+        "home_before_vs_app2_opened_min_diff_pct": 5.0,
+        "app1_opened_vs_app2_opened_diff_pct": 57.36,
+        "app1_opened_vs_app2_opened_min_diff_pct": 5.0,
+        "home_before_vs_home_after_diff_pct": 0.56,
+        "home_before_vs_home_after_similarity_pct": 99.44,
+        "home_before_vs_home_after_min_similarity_pct": 85.0,
+        "home_before_nonblack_pct": 100.0,
+        "home_before_min_nonblack_pct": 5.0,
+        "app1_opened_nonblack_pct": 92.27,
+        "app1_opened_min_nonblack_pct": 5.0,
+        "app2_opened_nonblack_pct": 98.68,
+        "app2_opened_min_nonblack_pct": 5.0,
+        "home_after_nonblack_pct": 99.95,
+        "home_after_min_nonblack_pct": 5.0
+      },
+      "failures": [
+        "reportcrash_exec_exceeded (4 > 0)"
+      ]
+    }
+  },
+  "candidate": {
+    "label": "v743-ram-r14-r2",
+    "source_kind": "run_dir",
+    "source_path": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\live-v743-r2-ram-r14-stage5-multi-app-20261209",
+    "token": "c435d612c09fd7ae",
+    "verdict": {
+      "controller": null,
+      "controller_reason": null,
+      "selftest": "PASS",
+      "fastboot_healthy": true,
+      "return_complete": true,
+      "getvar_total": 4
+    },
+    "serial": {
+      "log_bytes": 14444209,
+      "vermeer_samples": 2,
+      "max_dropped": 0,
+      "dropped_zero": true
+    },
+    "m6_rt": {
+      "mode": "gallium",
+      "cg": 18,
+      "ce": 0,
+      "cfb": 0,
+      "rg": 48,
+      "re": 0,
+      "rfb": 0,
+      "rdfb": 0,
+      "c_ok": 18,
+      "c_total": 18,
+      "r_px": 77,
+      "r_px_total": 77,
+      "blit_ok": 21,
+      "blit_total": 21,
+      "fsn": 1,
+      "fb": {
+        "air": 0,
+        "blend": 0,
+        "depth": 0,
+        "msaa": 0,
+        "cull": 0
+      },
+      "raw": "|backboardd| SWEET METAL M6 RT mode=gallium cg=18 ce=0 cfb=0 rg=48 re=0 rfb=0 rdfb=0 c_ok=18/18 r_px=77/77 blit=21/21 fsn=1 fb=air:0,blend:0,depth:0,msaa:0,cull:0"
+    },
+    "m5_timing": {
+      "compute_cus": 63875,
+      "compute_dus": 71571,
+      "gfx_vs_us": 18915,
+      "gfx_fs_us": 14021
+    },
+    "m7_sys": {
+      "total_lines": 2,
+      "per_process": {
+        "SpringBoard": {
+          "sc_g": 0,
+          "sc_fb": 0,
+          "sr_g": 0,
+          "sr_fb": 1,
+          "fb": {
+            "air": 1,
+            "vdesc": 0,
+            "fmt": 0,
+            "mrt": 0,
+            "msaa": 0,
+            "sten": 0,
+            "inst": 0,
+            "other": 0
+          },
+          "lines": 1
+        },
+        "backboardd": {
+          "sc_g": 0,
+          "sc_fb": 0,
+          "sr_g": 0,
+          "sr_fb": 0,
+          "fb": {
+            "air": 0,
+            "vdesc": 0,
+            "fmt": 0,
+            "mrt": 0,
+            "msaa": 0,
+            "sten": 0,
+            "inst": 0,
+            "other": 0
+          },
+          "lines": 1
+        }
+      },
+      "total_gallium": 0,
+      "total_fallback": 1
+    },
+    "m7_fb": {
+      "count": 0,
+      "entries": []
+    },
+    "ir3_cache": {
+      "total_events": 151,
+      "accepted": 120,
+      "stored": 31,
+      "hit_rate_pct": 79.47,
+      "per_process": {
+        "backboardd": {
+          "accepted": 110,
+          "stored": 18,
+          "bytes": 490944
+        },
+        "SpringBoard": {
+          "accepted": 10,
+          "stored": 13,
+          "bytes": 96024
+        }
+      },
+      "bytes_total": 586968,
+      "bytes_median": 4680,
+      "log_cap_saturated_procs": []
+    },
+    "metal_missing": {
+      "count": 0,
+      "selectors": []
+    },
+    "quiet_stub": {
+      "count": 45,
+      "per_process": {
+        "fairplayd.H2": 1,
+        "ReportCrash": 4,
+        "bluetoothd": 1,
+        "assetsd": 3,
+        "KonaSynthesizer": 12,
+        "SiriTTSSynthesizerAU": 12,
+        "MacinTalkAUSP": 12
+      }
+    },
+    "reportcrash": {
+      "total": 16,
+      "aks": 0
+    },
+    "tsens": {
+      "present": true,
+      "bypassed": false,
+      "sample_count": 35,
+      "min_valid_zones": 19,
+      "max_valid_zones": 20,
+      "total_zones": 20,
+      "cpu_min_c": 38.8,
+      "cpu_avg_c": 44.93,
+      "cpu_max_c": 46.9,
+      "gpu_min_c": 36.9,
+      "gpu_avg_c": 41.07,
+      "gpu_max_c": 42.1,
+      "max_temp_peak_c": 46.9,
+      "inv_max": 3,
+      "oob_max": 0,
+      "fail_closed_count": 0,
+      "err_count": 0
+    },
+    "processes": {
+      "SpringBoard": {
+        "seen_lines": 1856,
+        "gallium_cfg_hits": 1,
+        "pre_ack_crashes": 0,
+        "post_ack_crashes": 0
+      },
+      "backboardd": {
+        "seen_lines": 930,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 0,
+        "post_ack_crashes": 1
+      },
+      "driverkitd": {
+        "seen_lines": 0,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 1,
+        "post_ack_crashes": 0
+      },
+      "PosterBoard": {
+        "seen_lines": 1,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 0,
+        "post_ack_crashes": 0
+      },
+      "CollectionsPoster": {
+        "seen_lines": 2,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 0,
+        "post_ack_crashes": 0
+      },
+      "MobileCal": {
+        "seen_lines": 1,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 0,
+        "post_ack_crashes": 0
+      },
+      "MobileTimer": {
+        "seen_lines": 1,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 0,
+        "post_ack_crashes": 0
+      },
+      "Files": {
+        "seen_lines": 1,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 0,
+        "post_ack_crashes": 0
+      },
+      "MobileSMS": {
+        "seen_lines": 1,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 0,
+        "post_ack_crashes": 0
+      },
+      "Preferences": {
+        "seen_lines": 1,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 0,
+        "post_ack_crashes": 0
+      },
+      "com.apple.mobile": {
+        "seen_lines": 0,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 6,
+        "post_ack_crashes": 0
+      },
+      "Health": {
+        "seen_lines": 1,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 0,
+        "post_ack_crashes": 0
+      },
+      "KonaSynthesizer": {
+        "seen_lines": 0,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 12,
+        "post_ack_crashes": 0
+      },
+      "SiriTTSSynthesiz": {
+        "seen_lines": 0,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 12,
+        "post_ack_crashes": 0
+      },
+      "MacinTalkAUSP": {
+        "seen_lines": 0,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 12,
+        "post_ack_crashes": 0
+      },
+      "configd": {
+        "seen_lines": 0,
+        "gallium_cfg_hits": 0,
+        "pre_ack_crashes": 0,
+        "post_ack_crashes": 1
+      }
+    },
+    "ui_selftest": {
+      "present": true,
+      "playbook": "v7_stage5_multi_app_smoke_calendar_settings",
+      "verdict": "PASS",
+      "frames": [
+        {
+          "label": "home_before",
+          "file": "scanout-01-home_before.png",
+          "bytes": 318734,
+          "nz_pct": null,
+          "sha256": "6f2ff5fe2a63f18edd68c04dd339bf7031f566696e3f0c77d36395272f9fbd7c"
+        },
+        {
+          "label": "app1_opened",
+          "file": "scanout-02-app1_opened.png",
+          "bytes": 87739,
+          "nz_pct": null,
+          "sha256": "09b047c43bd7c97188ab93d9e088746c7795037a018460f6335d17aa74989755"
+        },
+        {
+          "label": "app2_opened",
+          "file": "scanout-03-app2_opened.png",
+          "bytes": 63648,
+          "nz_pct": null,
+          "sha256": "a6149edc99c9512e9605b404337112a0ca4b7ffc875d33615ce5fd417c65a44e"
+        },
+        {
+          "label": "home_after",
+          "file": "scanout-04-home_after.png",
+          "bytes": 319399,
+          "nz_pct": null,
+          "sha256": "c3158cbed56a81e6c541dcfed24e04747ce2bace01421a838eb48657c763f9e9"
+        }
+      ],
+      "visual_checks": {
+        "home_before_vs_app1_opened_diff_pct": 85.46,
+        "home_before_vs_app1_opened_min_diff_pct": 5.0,
+        "home_before_vs_app2_opened_diff_pct": 90.65,
+        "home_before_vs_app2_opened_min_diff_pct": 5.0,
+        "app1_opened_vs_app2_opened_diff_pct": 57.36,
+        "app1_opened_vs_app2_opened_min_diff_pct": 5.0,
+        "home_before_vs_home_after_diff_pct": 0.11,
+        "home_before_vs_home_after_similarity_pct": 99.89,
+        "home_before_vs_home_after_min_similarity_pct": 85.0,
+        "home_before_nonblack_pct": 99.95,
+        "home_before_min_nonblack_pct": 5.0,
+        "app1_opened_nonblack_pct": 92.27,
+        "app1_opened_min_nonblack_pct": 5.0,
+        "app2_opened_nonblack_pct": 98.68,
+        "app2_opened_min_nonblack_pct": 5.0,
+        "home_after_nonblack_pct": 99.95,
+        "home_after_min_nonblack_pct": 5.0
+      },
+      "failures": []
+    }
+  },
+  "process_diffs": {
+    "CollectionsPoster": {
+      "base_seen": 2,
+      "cand_seen": 2,
+      "base_pre_ack_crashes": 0,
+      "cand_pre_ack_crashes": 0,
+      "delta_pre_ack_crashes": 0,
+      "cand_post_ack_crashes": 0
+    },
+    "Files": {
+      "base_seen": 1,
+      "cand_seen": 1,
+      "base_pre_ack_crashes": 0,
+      "cand_pre_ack_crashes": 0,
+      "delta_pre_ack_crashes": 0,
+      "cand_post_ack_crashes": 0
+    },
+    "Health": {
+      "base_seen": 1,
+      "cand_seen": 1,
+      "base_pre_ack_crashes": 0,
+      "cand_pre_ack_crashes": 0,
+      "delta_pre_ack_crashes": 0,
+      "cand_post_ack_crashes": 0
+    },
+    "KonaSynthesizer": {
+      "base_seen": 0,
+      "cand_seen": 0,
+      "base_pre_ack_crashes": 9,
+      "cand_pre_ack_crashes": 12,
+      "delta_pre_ack_crashes": 3,
+      "cand_post_ack_crashes": 0
+    },
+    "MacinTalkAUSP": {
+      "base_seen": 0,
+      "cand_seen": 0,
+      "base_pre_ack_crashes": 9,
+      "cand_pre_ack_crashes": 12,
+      "delta_pre_ack_crashes": 3,
+      "cand_post_ack_crashes": 0
+    },
+    "MobileCal": {
+      "base_seen": 1,
+      "cand_seen": 1,
+      "base_pre_ack_crashes": 0,
+      "cand_pre_ack_crashes": 0,
+      "delta_pre_ack_crashes": 0,
+      "cand_post_ack_crashes": 0
+    },
+    "MobileSMS": {
+      "base_seen": 1,
+      "cand_seen": 1,
+      "base_pre_ack_crashes": 0,
+      "cand_pre_ack_crashes": 0,
+      "delta_pre_ack_crashes": 0,
+      "cand_post_ack_crashes": 0
+    },
+    "MobileTimer": {
+      "base_seen": 1,
+      "cand_seen": 1,
+      "base_pre_ack_crashes": 0,
+      "cand_pre_ack_crashes": 0,
+      "delta_pre_ack_crashes": 0,
+      "cand_post_ack_crashes": 0
+    },
+    "PosterBoard": {
+      "base_seen": 1,
+      "cand_seen": 1,
+      "base_pre_ack_crashes": 0,
+      "cand_pre_ack_crashes": 0,
+      "delta_pre_ack_crashes": 0,
+      "cand_post_ack_crashes": 0
+    },
+    "Preferences": {
+      "base_seen": 1,
+      "cand_seen": 1,
+      "base_pre_ack_crashes": 0,
+      "cand_pre_ack_crashes": 0,
+      "delta_pre_ack_crashes": 0,
+      "cand_post_ack_crashes": 0
+    },
+    "SiriTTSSynthesiz": {
+      "base_seen": 0,
+      "cand_seen": 0,
+      "base_pre_ack_crashes": 9,
+      "cand_pre_ack_crashes": 12,
+      "delta_pre_ack_crashes": 3,
+      "cand_post_ack_crashes": 0
+    },
+    "SpringBoard": {
+      "base_seen": 1861,
+      "cand_seen": 1856,
+      "base_pre_ack_crashes": 0,
+      "cand_pre_ack_crashes": 0,
+      "delta_pre_ack_crashes": 0,
+      "cand_post_ack_crashes": 0
+    },
+    "backboardd": {
+      "base_seen": 987,
+      "cand_seen": 930,
+      "base_pre_ack_crashes": 0,
+      "cand_pre_ack_crashes": 0,
+      "delta_pre_ack_crashes": 0,
+      "cand_post_ack_crashes": 1
+    },
+    "com.apple.mobile": {
+      "base_seen": 0,
+      "cand_seen": 0,
+      "base_pre_ack_crashes": 4,
+      "cand_pre_ack_crashes": 6,
+      "delta_pre_ack_crashes": 2,
+      "cand_post_ack_crashes": 0
+    },
+    "configd": {
+      "base_seen": 0,
+      "cand_seen": 0,
+      "base_pre_ack_crashes": 0,
+      "cand_pre_ack_crashes": 0,
+      "delta_pre_ack_crashes": 0,
+      "cand_post_ack_crashes": 1
+    },
+    "driverkitd": {
+      "base_seen": 0,
+      "cand_seen": 0,
+      "base_pre_ack_crashes": 1,
+      "cand_pre_ack_crashes": 1,
+      "delta_pre_ack_crashes": 0,
+      "cand_post_ack_crashes": 0
+    }
+  },
+  "frame_diffs": []
+}

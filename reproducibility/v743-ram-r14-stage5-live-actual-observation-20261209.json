@@ -1,0 +1,220 @@
+{
+  "report_id": "v743-ram-r14-stage5-live-actual-observation-20261209",
+  "date": "2026-12-09",
+  "device": {
+    "model": "Sony Xperia XZ1 Compact (lilac / SO-02K)",
+    "serial": "BH905ND69G",
+    "vid": "0x1209",
+    "pid": "0x0001",
+    "max_cycles": 1,
+    "expected_pon": "0x06"
+  },
+  "commits": {
+    "baseline": "1657c5b77e9aac3c54dc235f67bd7f17caeeb5a4"
+  },
+  "artifacts": {
+    "kernel_path": "build/v743-kernel-r1-20261209/kernel.v743.macho",
+    "kernel_sha256": "ed0297fbe576862a3d3709e8e5c4236010f2e77cccb674c571867d2572593819",
+    "ram_package_path": "build/gallium-m15-r14-stage5-20261209/ram-r14-stage5",
+    "ram_blob_sha256": "fabe2f1b4a97bcb5196f17454292dbe7496105df109dac2c9feb35768656f229"
+  },
+  "verify_v740_live_suite_v743": "reproducibility/v743-ram-r14-stage5-verdict-20261209.json",
+  "compare_stage5_flights_json": "reproducibility/v743-ram-r14-vs-v742-r13-compare-20261209.json",
+  "compare_stage5_flights_md": "reproducibility/v743-ram-r14-vs-v742-r13-compare-20261209.md",
+  "summary_findings": {
+    "all_controller_pass": true,
+    "all_fastboot_healthy": true,
+    "getvar_per_flight_total": 4,
+    "getvar_per_flight_return": 2,
+    "test4_errors": 0,
+    "ram_r14_spherefrag_zeroed": true,
+    "ram_r14_ir3_cache_summary_verified": true,
+    "r2_ui_selftest_pass": true,
+    "v743_wled_rc_minus3_eliminated": true,
+    "v743_wled_bl_sync_note": "Patch 0011 IOLock eliminated rc=-3 (faults=0), but AppleARMBacklight::setProperties serialized ahead of SweetFramebuffer so lilac_v741_display_power_sync returned silent LILAC_V741_SYNC_NOOP without emitting SWEET FB BL SYNC.",
+    "v743_cpufreq_gap": "All 3 flights emitted 'SWEET CPUFREQ V743: stopped=1 streak=3 inv=6 oob=0 pwr_m=0x00000007 perf_m=0x00000007' because MSM8998 Kryo 280 PLL_MODE=0x7 does not assert bit 31 (LILAC_V743_PLL_MODE_LOCK_DET), triggering fail-closed stop."
+  },
+  "flights": {
+    "r1_v743_ramcpu_cpufreq_tsens": {
+      "bundle": "build/v743-ram-r14-live-20261209/r1-v743-ramcpu-cpufreq-tsens",
+      "run_dir": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\live-v743-r1-ramcpu-cpufreq-tsens-20261209",
+      "selftest_out_dir": null,
+      "token": "79210c930a823e8c",
+      "controller_verdict": "PASS",
+      "controller_reason": "GOALS_STABLE",
+      "selftest_verdict": null,
+      "selftest_failures": null,
+      "getvar_total": 4,
+      "getvar_return": 2,
+      "usb_buff": "0x97e7c000",
+      "return_complete": true,
+      "return_reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "marker_positions": [3, 9, 69, 71],
+      "reset_to_fastboot_seconds": 40.5,
+      "fastboot_healthy": true,
+      "serial_raw_bytes": 318908,
+      "serial_raw_sha256": "178656febd53cbe2bba085387cbab07ef4df17e369da3fd6873f7f71efb941a5",
+      "tsens_samples": 18,
+      "tsens_valid_zones_min_max": [20, 20],
+      "tsens_cpu_min_max_c": [37.6, 45.3],
+      "tsens_gpu_min_max_c": [35.6, 39.8],
+      "tsens_max_inv": 0,
+      "tsens_max_oob": 0,
+      "cpufreq_lines": [
+        "SWEET CPUFREQ V743: stopped=1 streak=3 inv=6 oob=0 pwr_m=0x00000007 perf_m=0x00000007"
+      ],
+      "gallium_leak_lines": 0,
+      "sweet_metal_missing_count": 0,
+      "quiet_stub_hits": 25,
+      "vermeer_last": "VERMEER DEBUG: K70DBG004 events=3887 tx=315100 rx=36 log=315100 dropped=0"
+    },
+    "r2_v743_ram_r14_stage5_multi_app": {
+      "bundle": "build/v743-ram-r14-live-20261209/r2-v743-ram-r14-stage5-multi-app",
+      "run_dir": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\live-v743-r2-ram-r14-stage5-multi-app-20261209",
+      "selftest_out_dir": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\selftest-v743-r2-ram-r14-stage5-multi-app-20261209",
+      "token": "c435d612c09fd7ae",
+      "controller_verdict": "PASS",
+      "controller_reason": "GOALS_STABLE",
+      "selftest_verdict": "PASS",
+      "selftest_failures": [],
+      "getvar_total": 4,
+      "getvar_return": 2,
+      "usb_buff": "0x97e7c000",
+      "return_complete": true,
+      "return_reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "marker_positions": [3, 255, 359, 361],
+      "fastboot_healthy": true,
+      "serial_raw_bytes": 14444209,
+      "serial_raw_sha256": "ec62d5f4e614e0933342ee6a345fbc69e556a4b2ac6eaa5cc132a102e9079f89",
+      "tsens_samples": 35,
+      "tsens_valid_zones_min_max": [19, 20],
+      "tsens_cpu_min_max_c": [38.8, 46.9],
+      "tsens_gpu_min_max_c": [36.9, 42.1],
+      "tsens_max_inv": 3,
+      "tsens_max_oob": 0,
+      "cpufreq_lines": [
+        "SWEET CPUFREQ V743: stopped=1 streak=3 inv=6 oob=0 pwr_m=0x00000007 perf_m=0x00000007"
+      ],
+      "m6_rt": "|backboardd| SWEET METAL M6 RT mode=gallium cg=18 ce=0 cfb=0 rg=48 re=0 rfb=0 rdfb=0 c_ok=18/18 r_px=77/77 blit=21/21 fsn=1 fb=air:0,blend:0,depth:0,msaa:0,cull:0",
+      "m7_fb_lines": [
+        "|SpringBoard| SWEET METAL M7 FB p=SpringBoard st=R gcr=1 fmt=80 vs=compSphereVert fs=compositeSphere err=Contract-7 fallback: framebuffer fetch requires"
+      ],
+      "m7_sys_lines": [
+        "|SpringBoard| SWEET METAL M7 SYS mode=gallium p=SpringBoard sc_g=0 sc_fb=0 sr_g=0 sr_fb=1 fb=air:1,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
+        "|backboardd| SWEET METAL M7 SYS mode=gallium p=backboardd sc_g=0 sc_fb=0 sr_g=0 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0"
+      ],
+      "ir3_cache_summary_lines": [
+        "|backboardd| SWEET IR3 CACHE SUMMARY t=1 miss=1 acc=0 st=0 rej=0 rb=0 wb=0",
+        "|backboardd| SWEET IR3 CACHE SUMMARY t=16 miss=8 acc=2 st=6 rej=0 rb=7664 wb=23136",
+        "|backboardd| SWEET IR3 CACHE SUMMARY t=64 miss=21 acc=25 st=18 rej=0 rb=98632 wb=65744",
+        "|backboardd| SWEET IR3 CACHE SUMMARY t=256 miss=21 acc=217 st=18 rej=0 rb=834376 wb=65744",
+        "|SpringBoard| SWEET IR3 CACHE SUMMARY t=1 miss=0 acc=1 st=0 rej=0 rb=2984 wb=0",
+        "|SpringBoard| SWEET IR3 CACHE SUMMARY t=16 miss=9 acc=2 st=5 rej=0 rb=7664 wb=24328"
+      ],
+      "sweet_metal_missing_count": 0,
+      "quiet_stub_hits": 45,
+      "vermeer_last": "VERMEER DEBUG: K70DBG004 events=8249 tx=2840988 rx=60 log=2845709 dropped=0",
+      "frames": {
+        "scanout-01-home_before": {"file": "scanout-01-home_before.png", "bytes": 318734, "sha256_prefix": "6f2ff5fe2a63f18e"},
+        "scanout-02-app1_opened": {"file": "scanout-02-app1_opened.png", "bytes": 87739, "sha256_prefix": "09b047c43bd7c971"},
+        "scanout-03-app2_opened": {"file": "scanout-03-app2_opened.png", "bytes": 63648, "sha256_prefix": "a6149edc99c9512e"},
+        "scanout-04-home_after": {"file": "scanout-04-home_after.png", "bytes": 319399, "sha256_prefix": "c3158cbed56a81e6"}
+      },
+      "visual_checks": {
+        "home_before_vs_app1_opened_diff_pct": 85.46,
+        "home_before_vs_app2_opened_diff_pct": 90.65,
+        "app1_opened_vs_app2_opened_diff_pct": 57.36,
+        "home_before_vs_home_after_diff_pct": 0.11,
+        "home_before_vs_home_after_similarity_pct": 99.89,
+        "home_before_nonblack_pct": 99.95,
+        "app1_opened_nonblack_pct": 92.27,
+        "app2_opened_nonblack_pct": 98.68,
+        "home_after_nonblack_pct": 99.95
+      },
+      "crash_checks": {
+        "panic_count": 0,
+        "fatal_signal_count": 0,
+        "ui_fatal_crash_count": 0,
+        "non_ui_fatal_crash_count": 0,
+        "non_ui_sig9_count": 43,
+        "post_ack_crash_count": 0,
+        "reportcrash_exec_count": 4,
+        "reportcrash_aks_count": 0,
+        "total_crashes": 0
+      }
+    },
+    "r3_v743_ram_r14_display_sleep_wake": {
+      "bundle": "build/v743-ram-r14-live-20261209/r3-v743-ram-r14-display-sleep-wake",
+      "run_dir": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\live-v743-r3-ram-r14-display-sleep-wake-20261209",
+      "selftest_out_dir": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\selftest-v743-r3-ram-r14-display-sleep-wake-20261209",
+      "token": "f0450b8b49878607",
+      "controller_verdict": "PASS",
+      "controller_reason": "GOALS_STABLE",
+      "selftest_verdict": "FAIL",
+      "selftest_failures": [
+        "home_before_vs_after_wake_similarity_below_threshold (53.17% < 85.0%)",
+        "display_sleep_wake_wled_sync_incomplete (sleep_ok=0, wake_ok=0, faults=0)"
+      ],
+      "getvar_total": 4,
+      "getvar_return": 2,
+      "usb_buff": "0x97e76000",
+      "return_complete": true,
+      "return_reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "marker_positions": [4, 271, 347, 349],
+      "fastboot_healthy": true,
+      "serial_raw_bytes": 14490188,
+      "serial_raw_sha256": "8d369bff3bc5349d6acce6f0cbbdcbd41c7e1d7c20aed6a9d4a92449a38ccfcd",
+      "tsens_samples": 35,
+      "tsens_valid_zones_min_max": [20, 20],
+      "tsens_cpu_min_max_c": [40.4, 48.5],
+      "tsens_gpu_min_max_c": [38.5, 43.0],
+      "tsens_max_inv": 2,
+      "tsens_max_oob": 0,
+      "cpufreq_lines": [
+        "SWEET CPUFREQ V743: stopped=1 streak=3 inv=6 oob=0 pwr_m=0x00000007 perf_m=0x00000007"
+      ],
+      "m6_rt": "|backboardd| SWEET METAL M6 RT mode=gallium cg=18 ce=0 cfb=0 rg=48 re=0 rfb=0 rdfb=0 c_ok=18/18 r_px=77/77 blit=21/21 fsn=1 fb=air:0,blend:0,depth:0,msaa:0,cull:0",
+      "m7_fb_lines": [
+        "|SpringBoard| SWEET METAL M7 FB p=SpringBoard st=R gcr=1 fmt=80 vs=compSphereVert fs=compositeSphere err=Contract-7 fallback: framebuffer fetch requires"
+      ],
+      "sweet_metal_missing_count": 0,
+      "quiet_stub_hits": 45,
+      "vermeer_last": "VERMEER DEBUG: K70DBG004 events=5749 tx=2580305 rx=60 log=2585026 dropped=0",
+      "blsync_lines": [
+        "SWEET FB: display on",
+        "SWEET FB: display off",
+        "SWEET FB: display on"
+      ],
+      "display_sleep_wake": {
+        "display_off_count": 1,
+        "display_on_count": 2,
+        "sync_event_count": 0,
+        "sleep_sync_ok": 0,
+        "wake_sync_ok": 0,
+        "sync_faults": 0,
+        "wled_off_and_wake_verified": false
+      },
+      "frames": {
+        "scanout-01-home_before": {"file": "scanout-01-home_before.png", "bytes": 105089, "sha256_prefix": "f6f01aebee3e270d"},
+        "scanout-02-after_wake": {"file": "scanout-02-after_wake.png", "bytes": 323447, "sha256_prefix": "430121bb56df6f59"}
+      },
+      "visual_checks": {
+        "home_before_vs_after_wake_diff_pct": 46.83,
+        "home_before_vs_after_wake_similarity_pct": 53.17,
+        "home_before_nonblack_pct": 100.0,
+        "after_wake_nonblack_pct": 99.95
+      },
+      "crash_checks": {
+        "panic_count": 0,
+        "fatal_signal_count": 0,
+        "ui_fatal_crash_count": 0,
+        "non_ui_fatal_crash_count": 0,
+        "non_ui_sig9_count": 40,
+        "post_ack_crash_count": 0,
+        "reportcrash_exec_count": 4,
+        "reportcrash_aks_count": 0,
+        "total_crashes": 0
+      }
+    }
+  }
+}
