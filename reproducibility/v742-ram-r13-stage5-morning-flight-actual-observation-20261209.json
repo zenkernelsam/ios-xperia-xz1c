@@ -1,0 +1,471 @@
+{
+  "report_id": "v742-ram-r13-stage5-morning-flight-actual-observation-20261209",
+  "date": "2026-12-09",
+  "device": {
+    "model": "Sony Xperia XZ1 Compact (lilac / SO-02K)",
+    "serial": "BH905ND69G",
+    "vid": "0x1209",
+    "pid": "0x0001",
+    "max_cycles": 1,
+    "expected_pon": "0x06"
+  },
+  "commits": {
+    "baseline": "c28a7b482f044ab8dc73a561738db7106040f4be",
+    "fastboot_getvar_diet_merge": "7d7e84342df31dbdb2202a5137efdf570c25f3ed"
+  },
+  "artifacts": {
+    "kernel_path": "build/v742-kernel-r1-20261209/kernel.v742.macho",
+    "kernel_sha256": "23ccc3ebcff851c58319f48c37563b9524f6d7e47947c21f622e67b4c11e3c08",
+    "ram_package_path": "build/gallium-m15-r12-stage5-20261209/ram-r13-stage5",
+    "ram_blob_sha256": "54d4eecf940ecfddddd5ea29421e75766a00a87f524231d30d658891cbbc4e22"
+  },
+  "verify_v740_live_suite_v742": "reproducibility/v742-ram-r13-stage5-tsens-verdict-20261209.json",
+  "compare_stage5_flights_json": "reproducibility/v742-ram-r13-stage5-compare-20261209.json",
+  "compare_stage5_flights_md": "reproducibility/v742-ram-r13-stage5-compare-20261209.md",
+  "flights": {
+    "r1_ramcpu_tsens_gate": {
+      "bundle": "build/morning-flight-v742-ram-r13-20261209/r1-v742-ramcpu-tsens-gate",
+      "run_dir": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\live-v742-r1-ramcpu-tsens-20261209",
+      "selftest_out_dir": null,
+      "token": "644ec31876d4b0a3",
+      "controller_verdict": "PASS",
+      "controller_reason": "GOALS_STABLE",
+      "selftest_verdict": null,
+      "selftest_failures": null,
+      "getvar_total": 4,
+      "getvar_return": 2,
+      "usb_buff": "0x97e70000",
+      "return_complete": true,
+      "return_reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "marker_positions": [
+        3,
+        6,
+        67,
+        69
+      ],
+      "fastboot_healthy": true,
+      "serial_raw_bytes": 315352,
+      "serial_raw_sha256": "85281e4960906641745159a9f3699600fabf08e52518e46263a1bde2ed4326a6",
+      "tsens_samples": 21,
+      "tsens_cpu_min_max_c": [
+        37.2,
+        44.9
+      ],
+      "tsens_gpu_min_max_c": [
+        35.6,
+        39.5
+      ],
+      "tsens_peak_c": 44.9,
+      "gallium_lines": 0,
+      "m6_rt": null,
+      "m7_fb_lines": [],
+      "m7_sys_count": 0,
+      "sweet_metal_missing_count": 0,
+      "quiet_stub_hits": 25,
+      "pre_ack_sig_count": 0,
+      "vermeer_last": "VERMEER DEBUG: K70DBG004 events=3652 tx=311598 rx=36 log=311598 dropped=0",
+      "blsync_lines": [
+        "SWEET FB: display on"
+      ]
+    },
+    "r2_stage5_multi_app": {
+      "bundle": "build/morning-flight-v742-ram-r13-20261209/r2-v742-stage5-multi-app",
+      "run_dir": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\live-v742-r2-stage5-multi-app-20261209",
+      "selftest_out_dir": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\selftest-v742-r2-stage5-multi-app-20261209",
+      "token": "40737684cfd12dbd",
+      "controller_verdict": "PASS",
+      "controller_reason": "GOALS_STABLE",
+      "selftest_verdict": "FAIL",
+      "selftest_failures": [
+        "reportcrash_exec_exceeded (4 > 0)"
+      ],
+      "getvar_total": 4,
+      "getvar_return": 2,
+      "usb_buff": "0x97e7d000",
+      "return_complete": true,
+      "return_reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "marker_positions": [
+        7,
+        326,
+        434,
+        436
+      ],
+      "fastboot_healthy": true,
+      "serial_raw_bytes": 14258601,
+      "serial_raw_sha256": "22f4884470a6d8071107d5515537903e8764871550961625e60fac2b3beaa28e",
+      "tsens_samples": 28,
+      "tsens_cpu_min_max_c": [
+        38.5,
+        46.6
+      ],
+      "tsens_gpu_min_max_c": [
+        36.6,
+        41.7
+      ],
+      "tsens_peak_c": 46.6,
+      "gallium_lines": 6,
+      "m6_rt": "|backboardd| SWEET METAL M6 RT mode=gallium cg=18 ce=0 cfb=0 rg=48 re=0 rfb=0 rdfb=0 c_ok=18/18 r_px=77/77 blit=21/21 fsn=1 fb=air:0,blend:0,depth:0,msaa:0,cull:0",
+      "m7_fb_lines": [
+        "|SpringBoard| SWEET METAL M7 FB p=SpringBoard st=R gcr=1 vs=compSphereVert fs=compositeSphere err=Contract-7 fallback: framebuffer fetch requires GLES/su",
+        "|SpringBoard| SWEET METAL M7 FB p=SpringBoard st=R gcr=1 vs=sphereVert fs=sphereFrag err=Contract-7 fallback: unsupported color attachment pixel"
+      ],
+      "m7_sys_count": 2,
+      "sweet_metal_missing_count": 0,
+      "quiet_stub_hits": 39,
+      "pre_ack_sig_count": 0,
+      "vermeer_last": "VERMEER DEBUG: K70DBG004 events=13526 tx=7846473 rx=137 log=7851194 dropped=0",
+      "blsync_lines": [
+        "SWEET FB: display on"
+      ],
+      "frames": {
+        "home_before": {
+          "file": "scanout-01-home_before.png",
+          "bytes": 311715,
+          "sha256": "c32a1b51c6d09d03ba0aa4ed43e26d31a355be74c8b15b176a5a1f55b6e8895d",
+          "width": 720,
+          "height": 1280,
+          "mode": "RGB",
+          "valid": true
+        },
+        "app1_opened": {
+          "file": "scanout-02-app1_opened.png",
+          "bytes": 87797,
+          "sha256": "c019a80afda2a94cc02c6e28af688c9ce435166f5e9b8d1ef2d53f1a09faa681",
+          "width": 720,
+          "height": 1280,
+          "mode": "RGB",
+          "valid": true
+        },
+        "app2_opened": {
+          "file": "scanout-03-app2_opened.png",
+          "bytes": 63700,
+          "sha256": "39d978c9ffa1923840e55c8347cc51a01c42b12ec850600a4680284729951095",
+          "width": 720,
+          "height": 1280,
+          "mode": "RGB",
+          "valid": true
+        },
+        "home_after": {
+          "file": "scanout-04-home_after.png",
+          "bytes": 319225,
+          "sha256": "16f5aeb83e8a9cb74f0b8cbc79041dad52d77fe605b8fe856a79148fb4d0f6f4",
+          "width": 720,
+          "height": 1280,
+          "mode": "RGB",
+          "valid": true
+        }
+      },
+      "visual_checks": {
+        "home_before_vs_app1_opened_diff_pct": 85.17,
+        "home_before_vs_app1_opened_min_diff_pct": 5.0,
+        "home_before_vs_app2_opened_diff_pct": 90.52,
+        "home_before_vs_app2_opened_min_diff_pct": 5.0,
+        "app1_opened_vs_app2_opened_diff_pct": 57.36,
+        "app1_opened_vs_app2_opened_min_diff_pct": 5.0,
+        "home_before_vs_home_after_diff_pct": 0.56,
+        "home_before_vs_home_after_similarity_pct": 99.44,
+        "home_before_vs_home_after_min_similarity_pct": 85.0,
+        "home_before_nonblack_pct": 100.0,
+        "home_before_min_nonblack_pct": 5.0,
+        "app1_opened_nonblack_pct": 92.27,
+        "app1_opened_min_nonblack_pct": 5.0,
+        "app2_opened_nonblack_pct": 98.68,
+        "app2_opened_min_nonblack_pct": 5.0,
+        "home_after_nonblack_pct": 99.95,
+        "home_after_min_nonblack_pct": 5.0
+      },
+      "crash_checks": {
+        "panic_count": 0,
+        "fatal_signal_count": 0,
+        "reportcrash_exec_count": 4,
+        "total_crashes": 4,
+        "panic_lines": [],
+        "fatal_signal_lines": [],
+        "reportcrash_exec_lines": [
+          "exec ReportCrash",
+          "exec ReportCrash",
+          "exec ReportCrash",
+          "exec ReportCrash"
+        ]
+      }
+    },
+    "r3_settings_brightness": {
+      "bundle": "build/morning-flight-v742-ram-r13-20261209/r3-v742-settings-brightness",
+      "run_dir": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\live-v742-r3-settings-brightness-20261209",
+      "selftest_out_dir": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\selftest-v742-r3-settings-brightness-20261209",
+      "token": "4d29f1d12d945009",
+      "controller_verdict": "PASS",
+      "controller_reason": "GOALS_STABLE",
+      "selftest_verdict": "PASS",
+      "selftest_failures": [],
+      "getvar_total": 4,
+      "getvar_return": 2,
+      "usb_buff": "0x97e78000",
+      "return_complete": true,
+      "return_reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "marker_positions": [
+        11,
+        330,
+        436,
+        438
+      ],
+      "fastboot_healthy": true,
+      "serial_raw_bytes": 13924560,
+      "serial_raw_sha256": "95a7c70baa5440937fb76eaf39edc7bfcd40240d7428ade97ac471ab9c88a46d",
+      "tsens_samples": 25,
+      "tsens_cpu_min_max_c": [
+        40.1,
+        47.8
+      ],
+      "tsens_gpu_min_max_c": [
+        38.2,
+        43.0
+      ],
+      "tsens_peak_c": 47.8,
+      "gallium_lines": 6,
+      "m6_rt": "|backboardd| SWEET METAL M6 RT mode=gallium cg=18 ce=0 cfb=0 rg=48 re=0 rfb=0 rdfb=0 c_ok=18/18 r_px=77/77 blit=21/21 fsn=1 fb=air:0,blend:0,depth:0,msaa:0,cull:0",
+      "m7_fb_lines": [
+        "|SpringBoard| SWEET METAL M7 FB p=SpringBoard st=R gcr=1 vs=compSphereVert fs=compositeSphere err=Contract-7 fallback: framebuffer fetch requires GLES/su",
+        "|SpringBoard| SWEET METAL M7 FB p=SpringBoard st=R gcr=1 vs=sphereVert fs=sphereFrag err=Contract-7 fallback: unsupported color attachment pixel"
+      ],
+      "m7_sys_count": 2,
+      "sweet_metal_missing_count": 0,
+      "quiet_stub_hits": 35,
+      "pre_ack_sig_count": 0,
+      "vermeer_last": "VERMEER DEBUG: K70DBG004 events=13992 tx=7519944 rx=218 log=7519944 dropped=0",
+      "blsync_lines": [
+        "SWEET FB: display on"
+      ],
+      "frames": {
+        "home_before": {
+          "file": "scanout-01-home_before.png",
+          "bytes": 318522,
+          "sha256": "875563b19afaf9ace0270907cbf0d0c1639b58129216b70ebc123bf239468fd3",
+          "width": 720,
+          "height": 1280,
+          "mode": "RGB",
+          "valid": true
+        },
+        "settings_brightness": {
+          "file": "scanout-02-settings_brightness.png",
+          "bytes": 60513,
+          "sha256": "108ac3f61cf0e01e259c45697ee321dc73bc778486778881587ea7671d0550da",
+          "width": 720,
+          "height": 1280,
+          "mode": "RGB",
+          "valid": true
+        },
+        "home_after": {
+          "file": "scanout-03-home_after.png",
+          "bytes": 319085,
+          "sha256": "60a29d3805b41e49506b38235df8334ba2b93bdcbca23f475b2fd840a734c5b2",
+          "width": 720,
+          "height": 1280,
+          "mode": "RGB",
+          "valid": true
+        }
+      },
+      "visual_checks": {
+        "home_before_vs_settings_brightness_diff_pct": 93.55,
+        "home_before_vs_settings_brightness_min_diff_pct": 5.0,
+        "home_before_vs_home_after_diff_pct": 0.2,
+        "home_before_vs_home_after_similarity_pct": 99.8,
+        "home_before_vs_home_after_min_similarity_pct": 85.0
+      },
+      "wled_checks": {
+        "event_count": 4,
+        "set_properties_count": 1,
+        "sample_count": 1,
+        "nonzero_duty0_values": [
+          1024,
+          1989,
+          1024,
+          1024
+        ],
+        "distinct_nonzero_duty0": [
+          1024,
+          1989
+        ],
+        "duty0_transitions": [
+          {
+            "from": 1024,
+            "to": 1989,
+            "delta": 965,
+            "kind": "selftest"
+          },
+          {
+            "from": 1989,
+            "to": 1024,
+            "delta": -965,
+            "kind": "setProperties"
+          }
+        ],
+        "has_nonzero_duty0_change": true,
+        "fault_events": 0,
+        "poison_events": 0,
+        "events": [
+          {
+            "kind": "selftest",
+            "duty0": 1024,
+            "duty1": 1024,
+            "brightness": null,
+            "mapped_duty": null,
+            "fault": 0,
+            "poison": 0,
+            "rc": null
+          },
+          {
+            "kind": "selftest",
+            "duty0": 1989,
+            "duty1": 1989,
+            "brightness": null,
+            "mapped_duty": null,
+            "fault": 0,
+            "poison": 0,
+            "rc": null
+          },
+          {
+            "kind": "setProperties",
+            "duty0": 1024,
+            "duty1": 1024,
+            "brightness": 1024,
+            "mapped_duty": 1024,
+            "fault": 0,
+            "poison": 0,
+            "rc": "0x0"
+          },
+          {
+            "kind": "sample",
+            "duty0": 1024,
+            "duty1": 1024,
+            "brightness": null,
+            "mapped_duty": null,
+            "fault": 0,
+            "poison": 0,
+            "rc": null
+          }
+        ]
+      }
+    },
+    "r4_display_sleep_wake": {
+      "bundle": "build/morning-flight-v742-ram-r13-20261209/r4-v742-display-sleep-wake",
+      "run_dir": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\live-v742-r4-display-sleep-wake-20261209",
+      "selftest_out_dir": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\selftest-v742-r4-display-sleep-wake-20261209",
+      "token": "98ad4517c9582896",
+      "controller_verdict": "PASS",
+      "controller_reason": "GOALS_STABLE",
+      "selftest_verdict": "FAIL",
+      "selftest_failures": [
+        "home_before_vs_after_wake_similarity_below_threshold (0.1% < 85.0%)",
+        "home_before_nonblack_below_threshold (3.11% < 5.0%)",
+        "display_sleep_wake_wled_sync_incomplete (sleep_ok=0, wake_ok=0, faults=1)",
+        "reportcrash_exec_exceeded (4 > 0)"
+      ],
+      "getvar_total": 4,
+      "getvar_return": 2,
+      "usb_buff": "0x97e75000",
+      "return_complete": true,
+      "return_reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "marker_positions": [
+        7,
+        326,
+        410,
+        412
+      ],
+      "fastboot_healthy": true,
+      "serial_raw_bytes": 8078475,
+      "serial_raw_sha256": "7a9d90bcd91ca5d8ecc9dc3c1408b867465ce818a1be27d666778fa8db7a9798",
+      "tsens_samples": 21,
+      "tsens_cpu_min_max_c": [
+        41.1,
+        48.8
+      ],
+      "tsens_gpu_min_max_c": [
+        39.2,
+        43.3
+      ],
+      "tsens_peak_c": 48.8,
+      "gallium_lines": 6,
+      "m6_rt": "|backboardd| SWEET METAL M6 RT mode=gallium cg=18 ce=0 cfb=0 rg=48 re=0 rfb=0 rdfb=0 c_ok=18/18 r_px=77/77 blit=21/21 fsn=1 fb=air:0,blend:0,depth:0,msaa:0,cull:0",
+      "m7_fb_lines": [
+        "|SpringBoard| SWEET METAL M7 FB p=SpringBoard st=R gcr=1 vs=compSphereVert fs=compositeSphere err=Contract-7 fallback: framebuffer fetch requires GLES/su",
+        "|SpringBoard| SWEET METAL M7 FB p=SpringBoard st=R gcr=1 vs=sphereVert fs=sphereFrag err=Contract-7 fallback: unsupported color attachment pixel"
+      ],
+      "m7_sys_count": 2,
+      "sweet_metal_missing_count": 0,
+      "quiet_stub_hits": 24,
+      "pre_ack_sig_count": 0,
+      "vermeer_last": "VERMEER DEBUG: K70DBG004 events=13033 tx=8019174 rx=102 log=8019270 dropped=0",
+      "blsync_lines": [
+        "SWEET FB: display on",
+        "SWEET FB: display off",
+        "SWEET FB BL SYNC: off=1 rc=-3 duty=0 sleeps=0 wakes=0 faults=1",
+        "SWEET FB: display on"
+      ],
+      "frames": {
+        "home_before": {
+          "file": "scanout-01-home_before.png",
+          "bytes": 33398,
+          "sha256": "2b1bd0e9a77e6fed6c21522bc9d1775252d64c03ed5eda2b162119e5247728e1",
+          "width": 720,
+          "height": 1280,
+          "mode": "RGB",
+          "valid": true
+        },
+        "after_wake": {
+          "file": "scanout-02-after_wake.png",
+          "bytes": 320128,
+          "sha256": "68c66917f72423296b2f3545bbdd4d0deda1ff8a11a1df48241a930973ae60c4",
+          "width": 720,
+          "height": 1280,
+          "mode": "RGB",
+          "valid": true
+        }
+      },
+      "visual_checks": {
+        "home_before_vs_after_wake_diff_pct": 99.9,
+        "home_before_vs_after_wake_similarity_pct": 0.1,
+        "home_before_vs_after_wake_min_similarity_pct": 85.0,
+        "home_before_nonblack_pct": 3.11,
+        "home_before_min_nonblack_pct": 5.0,
+        "after_wake_nonblack_pct": 99.95,
+        "after_wake_min_nonblack_pct": 5.0
+      },
+      "display_sleep_wake": {
+        "display_off_count": 1,
+        "display_on_count": 2,
+        "sync_event_count": 1,
+        "sleep_sync_ok": 0,
+        "wake_sync_ok": 0,
+        "sync_faults": 1,
+        "wled_off_and_wake_verified": false,
+        "vsync_downclock_observed": false,
+        "vsync_downclock_lines": [],
+        "sync_events": [
+          {
+            "off": 1,
+            "rc": -3,
+            "duty": 0,
+            "sleeps": 0,
+            "wakes": 0,
+            "faults": 1
+          }
+        ]
+      },
+      "crash_checks": {
+        "panic_count": 0,
+        "fatal_signal_count": 0,
+        "reportcrash_exec_count": 4,
+        "total_crashes": 4,
+        "panic_lines": [],
+        "fatal_signal_lines": [],
+        "reportcrash_exec_lines": [
+          "exec ReportCrash",
+          "exec ReportCrash",
+          "exec ReportCrash",
+          "exec ReportCrash"
+        ]
+      }
+    }
+  }
+}
