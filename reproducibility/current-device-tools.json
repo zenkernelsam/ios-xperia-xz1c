@@ -19,7 +19,7 @@
     "metal_resource_evidence.py": "e3737afff830f8d7466fddf67f4980d33dc9cf54fe89079828aa603fa9ddd35c",
     "observe_fastboot.py": "26324b9ac7abe13bd6542db98533cdb4c34a2a1cba0a853d9f96c5b5b1e861c4",
     "owner_metadata.py": "e0f4e4fa2d54381d63128a39fbcabfe6c3ab9468a99f44cd44c37d86af84d564",
-    "package_trial.py": "60d21c786ef189600f05ed470bc10c6ccf504faf6c7467bb56ae1a0e4e8bc5b1",
+    "package_trial.py": "5e40e1826d590a1722a83c053c8b02af4c8a72a07e3b09110611ed5dea235eb0",
     "policy.py": "788151bcae524eb1dbb58e21743e957cf4ff2e819247dcf74db05e173cf00365",
     "preflight_processes.ps1": "695f84b442a3408c0081401380b18d0f4e80dcfa80cda7f401d88653b987a617",
     "procguard.py": "1c530d670000b08d28d26a7f3f3aad8b0cb06a84c6be6399efe51ce096c6e2ae",

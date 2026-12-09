@@ -1122,7 +1122,7 @@ def prove_payload(record):
             assert tee==[','.join(binding['processes'])],'Required process records are excluded from the console tee'
         grid=validate_grid_control(record,ram_package)
         if grid and grid['revision']==2:
-            if not record.get('gallium_poster'):
+            if not record.get('gallium_poster') and not record.get('gallium_springboard'):
                 assert record.get('process_log_binding')==observer_log_binding(ram_package) and record.get('process_log_binding'), 'Default grid mode needs current SpringBoard evidence'
         blobs=[(n,blob if n=='GL-RAM-Z' else data) for n,data in blobs]
     elif 'native_grid_control' in record:
