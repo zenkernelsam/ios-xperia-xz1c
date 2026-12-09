@@ -1560,6 +1560,173 @@ class TestV740PeriphVerifier(unittest.TestCase):
             self.assertEqual(p2["summary"]["total"], 17)
             self.assertTrue(p2["checks"]["pmicgpio_v747"]["metrics"]["pmicgpio_registered"])
 
+    def test_68_interleaved_iok_prefix_before_sweet_v74x_passes_under_180b(self) -> None:
+        # Wave 6 F2 line 3636 (343 B): concurrent IOK kernel log concatenated before SWEET TSENS V742:
+        tsens_sub = "SWEET TSENS V742: ok=1 v=20/20 cpu=48.7 gpu=44.2 max=51.3 hw=2.3/2.3 poll=1 inv=0 oob=0"
+        self.assertLessEqual(len(tsens_sub.encode("utf-8")), 180)
+        iok_prefix = "IOK SpringBoard: " + ("lookup_service_property=0x12345678 " * 7)
+        interleaved_tsens = iok_prefix + tsens_sub
+        self.assertGreater(len(interleaved_tsens.encode("utf-8")), 300)
+
+        base = make_golden_combined_lines()
+        lines_ok = base[:-1] + [interleaved_tsens, base[-1]]
+        rep_ok = verifier.verify_log_bytes(to_bytes(lines_ok), modes=("v742-tsens",))
+        self.assertEqual(rep_ok["verdict"], "PASS", rep_ok["regressions"])
+        self.assertEqual(rep_ok["checks"]["tsens_v742"]["status"], "PASS")
+        self.assertEqual(rep_ok["checks"]["serial_integrity"]["status"], "PASS")
+        self.assertLessEqual(
+            rep_ok["checks"]["tsens_v742"]["metrics"]["max_line_bytes"], 180
+        )
+        self.assertLessEqual(
+            rep_ok["checks"]["serial_integrity"]["metrics"]["scoped_max_line_bytes"], 180
+        )
+
+        # If the SWEET TSENS V742 substring itself exceeds 180 B, it must still FAIL
+        oversized_tsens = iok_prefix + tsens_sub + " " + ("x" * 100)
+        lines_fail = base[:-1] + [oversized_tsens, base[-1]]
+        rep_fail = verifier.verify_log_bytes(to_bytes(lines_fail), modes=("v742-tsens",))
+        self.assertEqual(rep_fail["verdict"], "FAIL")
+        self.assertEqual(rep_fail["checks"]["tsens_v742"]["status"], "FAIL")
+        self.assertEqual(rep_fail["checks"]["serial_integrity"]["status"], "FAIL")
+        self.assertGreater(
+            rep_fail["checks"]["tsens_v742"]["metrics"]["over_limit_lines"], 0
+        )
+
+    def test_69_v748_vadc_nominal_and_partial_domains_pass(self) -> None:
+        lines = make_golden_combined_lines()[:-1] + [
+            "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1",
+            "SWEET VADC V748: ok=1 m=3 v31=1/01/6000 tm34=1/01/5800 rr245=1/01/4200 p=1 d=0/0",
+            "SWEET VADC V748: ok=1 m=3 v31=1/01/6000 tm34=1/01/5800 rr245=1/01/4200 p=7",
+            make_golden_combined_lines()[-1],
+        ]
+        rep = verifier.verify_log_bytes(
+            to_bytes(lines), modes=("v748-vadc",), min_v748_vadc_domains=2
+        )
+        self.assertEqual(rep["verdict"], "PASS", rep["regressions"])
+        m = rep["checks"]["vadc_v748"]["metrics"]
+        self.assertTrue(m["vadc_registered"])
+        self.assertFalse(m["vadc_bypassed"])
+        self.assertEqual(m["sample_count"], 2)
+        self.assertEqual(m["fail_closed"], 0)
+        self.assertEqual(m["inv"], 0)
+        self.assertEqual(m["oob"], 0)
+        self.assertEqual(m["min_valid_domains_observed"], 2)
+        self.assertEqual(m["max_valid_domains_observed"], 2)
+        self.assertEqual(m["max_poll"], 7)
+
+        partial = make_golden_combined_lines()[:-1] + [
+            "SWEET VADC V748: ok=1 m=1 v31=1/01/6000 tm34=1/01/5800 rr245=na p=1 d=0/1",
+            make_golden_combined_lines()[-1],
+        ]
+        self.assertEqual(
+            verifier.verify_log_bytes(to_bytes(partial), modes=("v748-vadc",))["verdict"], "PASS"
+        )
+        self.assertEqual(
+            verifier.verify_log_bytes(
+                to_bytes(partial), modes=("v748-vadc",), min_v748_vadc_domains=2
+            )["verdict"],
+            "FAIL",
+        )
+
+    def test_70_v748_vadc_faults_bypass_and_line_limit(self) -> None:
+        cases = [
+            ("stopped", ["SWEET VADC V748: stopped=1 streak=3 inv=3 oob=0 d=1/0"]),
+            ("err", ["SWEET VADC V748: ok=0 err=no_valid_domain d=1/1"]),
+            ("bad_mask", ["SWEET VADC V748: ok=1 m=1 v31=1/01/6000 tm34=1/01/5800 rr245=1/01/4200 p=1"]),
+            ("malformed_en", ["SWEET VADC V748: ok=1 m=3 v31=2/01/6000 tm34=1/01/5800 rr245=1/01/4200 p=1"]),
+            (
+                "non_mono_poll",
+                [
+                    "SWEET VADC V748: ok=1 m=3 v31=1/01/6000 tm34=1/01/5800 rr245=1/01/4200 p=4",
+                    "SWEET VADC V748: ok=1 m=3 v31=1/01/6000 tm34=1/01/5800 rr245=1/01/4200 p=4",
+                ],
+            ),
+            (
+                "line_too_long",
+                [
+                    "SWEET VADC V748: ok=1 m=3 v31=1/01/6000 tm34=1/01/5800 rr245=1/01/4200 p=1 "
+                    + ("x" * 120)
+                ],
+            ),
+        ]
+        base = make_golden_combined_lines()
+        for label, extra in cases:
+            with self.subTest(label=label):
+                lines = base[:-1] + extra + [base[-1]]
+                rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v748-vadc",))
+                self.assertEqual(rep["verdict"], "FAIL", label)
+
+        byp = base[:-1] + [
+            "Kernel command line: serial=3 sweetvadc=0",
+            "SWEET VADC V748: bypassed=1 arg=sweetvadc=0",
+            base[-1],
+        ]
+        self.assertEqual(
+            verifier.verify_log_bytes(to_bytes(byp), modes=("v748-vadc",))["verdict"], "FAIL"
+        )
+        self.assertEqual(
+            verifier.verify_log_bytes(
+                to_bytes(byp), modes=("v748-vadc",), allow_v748_vadc_bypass=True
+            )["verdict"],
+            "PASS",
+        )
+
+    def test_71_v748_cli_modes_and_v748_shorthand(self) -> None:
+        base = [
+            (
+                "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1"
+                if l.startswith("SWEET PERIPH V740:")
+                else l
+            )
+            for l in make_golden_combined_lines()
+        ]
+        lines = base[:-1] + [
+            "SWEET FB: display off",
+            "SWEET FB BL SYNC: off=1 rc=0 duty=0 sleeps=1 wakes=0 faults=0",
+            "SWEET FB: display on",
+            "SWEET FB BL SYNC: off=0 rc=0 duty=1024 sleeps=1 wakes=1 faults=0",
+            "SWEET HALL V741: lid=1 trans=1 poll_ok=4 cfg=0x00000003 io=0x00000000",
+            "SWEET TSENS V742: ok=1 v=20/20 cpu=48.7 gpu=44.2 max=51.3 hw=2.3/2.3 poll=1 inv=0 oob=0",
+            "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2457MHz(L=128,d=1) lock=3 poll=1 inv=0 oob=0",
+            "SWEET PWRTELE V744: ok=1 m=7 pon=0x01/0x00/0x02 smb=05/00/00/01/00/20 u=08 fg=86%/4185mV/-320mA p=1",
+            "SWEET PMICRTC V745: ok=1 m=3 rtc=2769138 en=1 drift=+0 stale=0 alm=1/0/2772738 p=1",
+            "SWEET VREG V746: ok=1 m=7 ibb=1/1/5500 lab=1/1/5500 s10=1/1 s13=1/1 s1=1/1 p=1 d=0/0/0",
+            "SWEET PMICGPIO V747: ok=1 m=3 g5=1/1/0 g6=1/1/0 g20=1/0/1 g21=1/0/0 i1=1/1/0 i5=1/0/1 p=1 d=0/0",
+            "SWEET VADC V748: ok=1 m=3 v31=1/01/6000 tm34=1/01/5800 rr245=1/01/4200 p=1 d=0/0",
+            base[-1],
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            log_p = Path(td) / "v748.raw.log"
+            log_p.write_bytes(to_bytes(lines))
+            buf1 = io.StringIO()
+            with redirect_stdout(buf1):
+                rc1 = verifier.main(["--log", str(log_p), "--mode", "v748-vadc", "--min-v748-vadc-domains", "2"])
+            self.assertEqual(rc1, 0)
+            p1 = json.loads(buf1.getvalue())
+            self.assertEqual(p1["verdict"], "PASS")
+            self.assertEqual(p1["summary"]["total"], 2)
+
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = verifier.main([
+                    "--log", str(log_p),
+                    "--v748",
+                    "--require-v741-sleep-wake",
+                    "--require-v741-hall-event",
+                    "--min-v742-tsens-zones", "20",
+                    "--min-v743-cpufreq-clusters", "2",
+                    "--min-v744-pwrtele-domains", "3",
+                    "--min-v745-pmicrtc-domains", "2",
+                    "--min-v746-vreg-domains", "3",
+                    "--min-v747-pmicgpio-domains", "2",
+                    "--min-v748-vadc-domains", "2",
+                ])
+            self.assertEqual(rc2, 0)
+            p2 = json.loads(buf2.getvalue())
+            self.assertEqual(p2["verdict"], "PASS")
+            self.assertEqual(p2["summary"]["total"], 18)
+            self.assertTrue(p2["checks"]["vadc_v748"]["metrics"]["vadc_registered"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

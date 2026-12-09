@@ -40,6 +40,7 @@ from ui_selftest import (
     playbook_stage5_multi_app_smoke,
     playbook_stage6_multi_app_smoke,
     playbook_stage7_multi_app_smoke,
+    playbook_stage7_apps_round2,
     STAGE6_GALLIUM_PROCS,
     STAGE7_GALLIUM_PROCS,
     parse_display_sleep_wake_events,
@@ -1297,6 +1298,65 @@ class UiSelftestV8Tests(unittest.TestCase):
         c = parse_crash_events("CRASH Translate[401] sig 11\nSWEET LOOP ACK FASTBOOT\n")
         self.assertEqual(c["ui_fatal_crash_count"], 1)
         self.assertEqual(c["ui_fatal_crash_procs"], ["Translate"])
+
+    def test_stage7_apps_round2_weather_files_and_cli_override(self) -> None:
+        self.assertEqual(GLAYOUT_REV4_APPS["Weather"]["bundle_id"], "com.apple.weather")
+        self.assertEqual((GLAYOUT_REV4_APPS["Weather"]["x"], GLAYOUT_REV4_APPS["Weather"]["y"]), (94, 170))
+        self.assertEqual(GLAYOUT_REV4_APPS["Files"]["bundle_id"], "com.apple.DocumentsApp")
+        self.assertEqual((GLAYOUT_REV4_APPS["Files"]["x"], GLAYOUT_REV4_APPS["Files"]["y"]), (448, 542))
+        self.assertEqual(GLAYOUT_REV4_APPS["Maps"]["bundle_id"], "com.apple.Maps")
+        self.assertEqual((GLAYOUT_REV4_APPS["Maps"]["x"], GLAYOUT_REV4_APPS["Maps"]["y"]), (626, 914))
+        self.assertIn("Weather", STAGE7_GALLIUM_PROCS)
+        self.assertIn("Files", STAGE7_GALLIUM_PROCS)
+        self.assertIn("Maps", STAGE7_GALLIUM_PROCS)
+        self.assertIn("News", STAGE7_GALLIUM_PROCS)
+
+        pb = playbook_stage7_apps_round2()
+        validate_playbook(pb, TOKEN, DeviceSafetyBinding())
+        self.assertEqual(pb["scenario"], "stage7-apps-round2")
+        self.assertEqual(pb["target_apps"], ["Weather", "Files"])
+        self.assertEqual(pb["target_bundle_ids"], ["com.apple.weather", "com.apple.DocumentsApp"])
+
+        def _make_weather_png(path: Path) -> None:
+            im = Image.new("RGB", (PANEL_W, PANEL_H), (26, 62, 118))
+            d = ImageDraw.Draw(im)
+            d.rectangle([60, 140, 660, 380], fill=(42, 92, 160))
+            d.rectangle([60, 420, 660, 960], fill=(32, 74, 136))
+            im.save(path, format="PNG")
+
+        round2_log = "\n".join([
+            "SWEET METAL M7 SYS mode=gallium p=Weather sc_g=2 sc_fb=0 sr_g=16 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
+            "SWEET METAL M7 SYS mode=gallium p=Files sc_g=1 sc_fb=0 sr_g=10 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
+        ])
+        with tempfile.TemporaryDirectory() as td:
+            tr = TelemetryMockTransport(
+                {
+                    "home_before": lambda p: _make_home_png(p, 0),
+                    "app1_opened": _make_weather_png,
+                    "app2_opened": _make_app_png,
+                    "home_after": lambda p: _make_home_png(p, 165),
+                },
+                serial_log_text=round2_log,
+            )
+            rep = run_selftest(
+                pb, TOKEN, DeviceSafetyBinding(com_port="COM17"), tr, Path(td), sleep_fn=lambda _: None,
+            )
+            self.assertEqual(rep["verdict"], "PASS", rep["failures"])
+            self.assertIn("tap 94 170 80", tr.commands)
+            self.assertIn("tap 448 542 80", tr.commands)
+            self.assertGreaterEqual(rep["visual_checks"]["app1_opened_vs_app2_opened_diff_pct"], 5.0)
+            self.assertGreaterEqual(rep["visual_checks"]["home_before_vs_home_after_similarity_pct"], 85.0)
+            self.assertEqual(rep["crash_checks"]["total_crashes"], 0)
+
+        for argv in (
+            ["--scenario", "stage7-apps-round2", "--dump-playbook"],
+            ["--scenario", "stage7-apps-round2", "--app1", "Maps", "--app2", "News", "--dump-playbook"],
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(argv)
+            self.assertEqual(rc, 0)
+            validate_playbook(json.loads(buf.getvalue()), TOKEN, DeviceSafetyBinding(com_port="COM17"))
 
 
 if __name__ == "__main__":

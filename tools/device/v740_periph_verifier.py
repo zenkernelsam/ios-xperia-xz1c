@@ -7,7 +7,8 @@ Supports --mode v740-periph, --mode ux-turbo, --mode both, --mode v741, --mode v
 --mode v744-pwrtele, --mode v744-all (or --v744 shorthand),
 --mode v745-pmicrtc, --mode v745-all (or --v745 shorthand),
 --mode v746-vreg, --mode v746-all (or --v746 shorthand),
---mode v747-pmicgpio, or --mode v747-all (or --v747 shorthand).
+--mode v747-pmicgpio, --mode v747-all (or --v747 shorthand),
+--mode v748-vadc, or --mode v748-all (or --v748 shorthand).
 Outputs a machine-readable JSON report with PASS/FAIL verdict, measured
 sub-metrics, 1-based verbatim evidence line numbers, and regression alerts.
 """
@@ -54,6 +55,8 @@ V746_VREG_LAB_MIN_MV = 4600
 V746_VREG_LAB_MAX_MV = 6100
 V747_PMICGPIO_MAX_MASK = 3
 V747_PMICGPIO_TOTAL_DOMAINS = 2
+V748_VADC_MAX_MASK = 3
+V748_VADC_TOTAL_DOMAINS = 2
 DEFAULT_QUIET_TARGETS = (
     "fairplayd.H2",
     "bluetoothd",
@@ -73,7 +76,7 @@ RE_LOOP_ACK = re.compile(r"^SWEET LOOP ACK FASTBOOT token=([0-9a-f]{16})\b")
 # 0001: Peripheral IOKit services
 RE_PERIPH_V740 = re.compile(
     r"SWEET PERIPH V740: dt_hap=(\d+) hap=(\d+) rgb=(\d+) hall=(\d+)"
-    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?(?:\s+rtc=(\d+))?(?:\s+vreg=(\d+))?(?:\s+pmicgpio=(\d+))?\b"
+    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?(?:\s+rtc=(\d+))?(?:\s+vreg=(\d+))?(?:\s+pmicgpio=(\d+))?(?:\s+vadc=(\d+))?\b"
 )
 RE_HAP_SVC = re.compile(
     r"SWEET HAP SVC: ms=(\d+) vm=0x([0-9a-fA-F]+) rc=(-?\d+) total=(\d+) rl=(\d+)\b"
@@ -280,6 +283,25 @@ RE_PMICGPIO_V747_ERR = re.compile(
 )
 RE_CMDLINE_PMICGPIO_OFF = re.compile(r"(?:^|\s)sweetpmicgpio=0(?:\s|$)")
 
+# v748 F1: LilacPmicAdcService PM8998 VADC-HC/ADC-TM + PMI8998 RRADC read-only SPMI Observer
+RE_VADC_V748_OK = re.compile(
+    r"SWEET VADC V748: ok=1 m=(\d+) "
+    r"v31=(na|([01])/([0-9a-fA-F]{2})/([0-9a-fA-F]{4})) "
+    r"tm34=(na|([01])/([0-9a-fA-F]{2})/([0-9a-fA-F]{4})) "
+    r"rr245=(na|([01])/([0-9a-fA-F]{2})/([0-9a-fA-F]{4})) "
+    r"p=(\d+)(?:\s+d=(\d+)/(\d+))?\b"
+)
+RE_VADC_V748_BYPASSED = re.compile(
+    r"SWEET VADC V748: bypassed=1 arg=sweetvadc=0\b"
+)
+RE_VADC_V748_STOPPED = re.compile(
+    r"SWEET VADC V748: stopped=1 streak=(\d+) inv=(\d+) oob=(\d+)(?:\s+d=(\d+)/(\d+))?\b"
+)
+RE_VADC_V748_ERR = re.compile(
+    r"SWEET VADC V748: ok=0 err=([^\s]+)(?:\s+d=(\d+)/(\d+))?\b"
+)
+RE_CMDLINE_VADC_OFF = re.compile(r"(?:^|\s)sweetvadc=0(?:\s|$)")
+
 # Serial completeness & line-length gate
 RE_VERMEER_STATUS = re.compile(
     r"VERMEER DEBUG: K70DBG004 events=(\d+) tx=(\d+) rx=(\d+) log=(\d+) dropped=(\d+)"
@@ -301,6 +323,7 @@ SCOPED_LINE_PREFIXES = (
     "SWEET PMICRTC V745:",
     "SWEET VREG V746:",
     "SWEET PMICGPIO V747:",
+    "SWEET VADC V748:",
     "SWEET QUIET STUB ",
     "SWEET GEOSAFEAREA ",
     "SWEET GEO:",
@@ -330,10 +353,20 @@ RE_GEO_SAFE_AREA = re.compile(
 RE_GLAYOUT_BEGIN = re.compile(r"SWEET GLAYOUT BEGIN (.+)$")
 RE_GLAYOUT_GRID = re.compile(r"SWEET GLAYOUT GRID (.+)$")
 RE_GLAYOUT_END = re.compile(r"SWEET GLAYOUT END (.+)$")
+RE_IOK_PREFIX = re.compile(r"^\s*IOK\b")
 
 
 def _ev(line_no: int, text: str) -> dict[str, Any]:
     return {"line": line_no, "text": text}
+
+
+def _scoped_line_bytes(text: str, raw_line: bytes, tag: str) -> int:
+    """Measure byte length of `tag` substring when a concurrent `IOK ...` log
+    concatenates onto the same serial line before `SWEET <TAG> V74x:`."""
+    idx = text.find(tag)
+    if idx > 0 and RE_IOK_PREFIX.match(text):
+        return len(text[idx:].encode("utf-8"))
+    return len(raw_line)
 
 
 def _parse_kv(payload: str) -> dict[str, str]:
@@ -1146,6 +1179,198 @@ def check_hall_live_poll_v741(
 
 
 # ---------------------------------------------------------------------------
+# Mode 10: v748 F1 PM8998 VADC-HC/ADC-TM + PMI8998 RRADC read-only SPMI Observer
+# ---------------------------------------------------------------------------
+
+def check_vadc_v748(
+    boot_lines: list[tuple[int, str, bytes]],
+    *,
+    allow_bypass: bool = False,
+    min_valid_domains: int = 1,
+    max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
+) -> dict[str, Any]:
+    """Verify v748 F1 PMIC VADC/ADC-TM/RRADC read-only SPMI Observer telemetry."""
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+
+    vadc_registered: bool | None = None
+    cmdline_bypass = False
+    log_bypass = False
+    ok_samples: list[dict[str, Any]] = []
+    stopped_events: list[dict[str, Any]] = []
+    err_events: list[dict[str, Any]] = []
+    max_line_seen = 0
+    over_limit_lines = 0
+    prev_poll = 0
+    inv_total = 0
+    oob_total = 0
+
+    for line_no, text, raw_line in boot_lines:
+        m_reg = RE_PERIPH_V740.search(text)
+        if m_reg and m_reg.group(11) is not None:
+            vadc_val = int(m_reg.group(11))
+            vadc_registered = vadc_val == 1
+            evidence.append(_ev(line_no, text))
+            if vadc_val != 1:
+                regressions.append(
+                    f"v748 F1 VADC registration failed: vadc={vadc_val} at line {line_no}"
+                )
+            continue
+
+        if RE_CMDLINE_VADC_OFF.search(text) and "SWEET VADC V748:" not in text:
+            cmdline_bypass = True
+            evidence.append(_ev(line_no, text))
+
+        if "SWEET VADC V748:" not in text:
+            continue
+
+        nbytes = _scoped_line_bytes(text, raw_line, "SWEET VADC V748:")
+        if nbytes > max_line_seen:
+            max_line_seen = nbytes
+        if nbytes > max_line_bytes:
+            over_limit_lines += 1
+            regressions.append(
+                f"SWEET VADC V748 line exceeds {max_line_bytes} B ({nbytes} B) at line {line_no}"
+            )
+
+        if RE_VADC_V748_BYPASSED.search(text):
+            log_bypass = True
+            evidence.append(_ev(line_no, text))
+            continue
+
+        m_stop = RE_VADC_V748_STOPPED.search(text)
+        if m_stop:
+            rec = {
+                "line": line_no,
+                "streak": int(m_stop.group(1)),
+                "inv": int(m_stop.group(2)),
+                "oob": int(m_stop.group(3)),
+            }
+            inv_total = max(inv_total, rec["inv"])
+            oob_total = max(oob_total, rec["oob"])
+            stopped_events.append(rec)
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v748 F1 VADC fail-closed stopped streak={rec['streak']} "
+                f"inv={rec['inv']} oob={rec['oob']} at line {line_no}"
+            )
+            continue
+
+        m_err = RE_VADC_V748_ERR.search(text)
+        if m_err:
+            err_events.append({"line": line_no, "err": m_err.group(1)})
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v748 F1 VADC error ok=0 err={m_err.group(1)} at line {line_no}"
+            )
+            continue
+
+        m_ok = RE_VADC_V748_OK.search(text)
+        if not m_ok:
+            evidence.append(_ev(line_no, text))
+            regressions.append(f"malformed SWEET VADC V748 line at line {line_no}")
+            continue
+
+        mask = int(m_ok.group(1))
+        v31_raw = m_ok.group(2)
+        tm34_raw = m_ok.group(6)
+        rr245_raw = m_ok.group(10)
+        poll = int(m_ok.group(14))
+
+        v31_valid = v31_raw != "na"
+        tm34_valid = tm34_raw != "na"
+        rr245_valid = rr245_raw != "na"
+
+        dom_pm_vadc = v31_valid and tm34_valid
+        dom_pmi_rradc = rr245_valid
+        expected_mask = (1 if dom_pm_vadc else 0) | (2 if dom_pmi_rradc else 0)
+        valid_domains = (1 if dom_pm_vadc else 0) + (1 if dom_pmi_rradc else 0)
+
+        rec = {
+            "line": line_no,
+            "mask": mask,
+            "valid_domains": valid_domains,
+            "v31_valid": v31_valid,
+            "tm34_valid": tm34_valid,
+            "rr245_valid": rr245_valid,
+            "poll": poll,
+        }
+        if v31_valid:
+            rec.update(v31_en=int(m_ok.group(3)), v31_st1=m_ok.group(4).lower(), v31_raw16=m_ok.group(5).lower())
+        if tm34_valid:
+            rec.update(tm34_en=int(m_ok.group(7)), tm34_st1=m_ok.group(8).lower(), tm34_raw16=m_ok.group(9).lower())
+        if rr245_valid:
+            rec.update(rr245_en=int(m_ok.group(11)), rr245_st1=m_ok.group(12).lower(), rr245_raw16=m_ok.group(13).lower())
+
+        ok_samples.append(rec)
+        evidence.append(_ev(line_no, text))
+
+        if mask < 1 or mask > V748_VADC_MAX_MASK or mask != expected_mask:
+            inv_total += 1
+            regressions.append(
+                f"SWEET VADC V748 invalid/mismatched mask={mask} (expected {expected_mask}) at line {line_no}"
+            )
+        elif valid_domains < min_valid_domains:
+            regressions.append(
+                f"SWEET VADC V748 valid_domains={valid_domains} below min_valid_domains={min_valid_domains} at line {line_no}"
+            )
+
+        if poll < 1 or poll <= prev_poll:
+            regressions.append(
+                f"SWEET VADC V748 non-monotonic poll={poll} (prev={prev_poll}) at line {line_no}"
+            )
+        prev_poll = max(prev_poll, poll)
+
+    fail_closed_count = len(stopped_events) + len(err_events)
+    bypassed = cmdline_bypass or log_bypass
+    if bypassed:
+        if cmdline_bypass and not log_bypass:
+            regressions.append(
+                "sweetvadc=0 set in boot-args but missing "
+                "'SWEET VADC V748: bypassed=1 arg=sweetvadc=0' confirmation"
+            )
+        if ok_samples:
+            regressions.append(
+                f"v748 F1 VADC bypass violated: observed {len(ok_samples)} 'ok=1' "
+                f"SPMI poll line(s) while sweetvadc=0 active"
+            )
+        if not allow_bypass:
+            regressions.append("v748 F1 VADC bypassed via 'sweetvadc=0'")
+    else:
+        if not ok_samples and fail_closed_count == 0:
+            regressions.append(
+                "missing 'SWEET VADC V748: ok=1 ...' read-only SPMI Observer telemetry line"
+            )
+
+    return {
+        "name": "vadc_v748",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "vadc_registered": vadc_registered,
+            "vadc_bypassed": bypassed,
+            "cmdline_sweetvadc_zero": cmdline_bypass,
+            "log_bypassed_confirmed": log_bypass,
+            "sample_count": len(ok_samples),
+            "fail_closed": fail_closed_count,
+            "inv": inv_total,
+            "oob": oob_total,
+            "total_domains": V748_VADC_TOTAL_DOMAINS,
+            "min_valid_domains_observed": min((r["valid_domains"] for r in ok_samples), default=None),
+            "max_valid_domains_observed": max((r["valid_domains"] for r in ok_samples), default=None),
+            "v31_samples": sum(1 for r in ok_samples if r["v31_valid"]),
+            "tm34_samples": sum(1 for r in ok_samples if r["tm34_valid"]),
+            "rr245_samples": sum(1 for r in ok_samples if r["rr245_valid"]),
+            "max_poll": prev_poll,
+            "max_line_bytes_seen": max_line_seen,
+            "over_limit_lines": over_limit_lines,
+            "last_sample": ok_samples[-1] if ok_samples else None,
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Mode 6: v744 F1 PM8998 PON + PMI8998 SMB2/FG3 read-only SPMI Observer telemetry
 # ---------------------------------------------------------------------------
 
@@ -1191,7 +1416,7 @@ def check_pwrtele_v744(
         if "SWEET PWRTELE V744:" not in text:
             continue
 
-        nbytes = len(raw_line)
+        nbytes = _scoped_line_bytes(text, raw_line, "SWEET PWRTELE V744:")
         if nbytes > max_line_seen:
             max_line_seen = nbytes
         if nbytes > max_line_bytes:
@@ -1422,7 +1647,7 @@ def check_pmicrtc_v745(
         if "SWEET PMICRTC V745:" not in text:
             continue
 
-        nbytes = len(raw_line)
+        nbytes = _scoped_line_bytes(text, raw_line, "SWEET PMICRTC V745:")
         if nbytes > max_line_seen:
             max_line_seen = nbytes
         if nbytes > max_line_bytes:
@@ -1645,7 +1870,7 @@ def check_vreg_v746(
         if "SWEET VREG V746:" not in text:
             continue
 
-        nbytes = len(raw_line)
+        nbytes = _scoped_line_bytes(text, raw_line, "SWEET VREG V746:")
         if nbytes > max_line_seen:
             max_line_seen = nbytes
         if nbytes > max_line_bytes:
@@ -1875,7 +2100,7 @@ def check_pmicgpio_v747(
         if "SWEET PMICGPIO V747:" not in text:
             continue
 
-        nbytes = len(raw_line)
+        nbytes = _scoped_line_bytes(text, raw_line, "SWEET PMICGPIO V747:")
         if nbytes > max_line_seen:
             max_line_seen = nbytes
         if nbytes > max_line_bytes:
@@ -2086,7 +2311,7 @@ def check_tsens_v742(
         if "SWEET TSENS V742:" not in text:
             continue
 
-        nbytes = len(raw_line)
+        nbytes = _scoped_line_bytes(text, raw_line, "SWEET TSENS V742:")
         if nbytes > max_line_seen:
             max_line_seen = nbytes
         if nbytes > max_line_bytes:
@@ -2305,9 +2530,17 @@ def check_serial_integrity(
     legacy_battery_max_bytes = 0
     over_limit: list[dict[str, Any]] = []
     for line_no, text, raw_line in boot_lines:
+        scoped_nbytes: int | None = None
         if text.startswith(SCOPED_LINE_PREFIXES):
+            scoped_nbytes = len(raw_line)
+        elif RE_IOK_PREFIX.match(text):
+            indices = [text.find(p) for p in SCOPED_LINE_PREFIXES if p in text]
+            if indices:
+                idx = min(indices)
+                scoped_nbytes = len(text[idx:].encode("utf-8"))
+        if scoped_nbytes is not None:
             scoped_checked += 1
-            nbytes = len(raw_line)
+            nbytes = scoped_nbytes
             if nbytes > scoped_max_bytes:
                 scoped_max_bytes = nbytes
             if nbytes > max_line_bytes:
@@ -2732,7 +2965,7 @@ def check_cpufreq_v743(
         if "SWEET CPUFREQ V743:" not in text:
             continue
 
-        nbytes = len(raw_line)
+        nbytes = _scoped_line_bytes(text, raw_line, "SWEET CPUFREQ V743:")
         if nbytes > max_line_seen:
             max_line_seen = nbytes
         if nbytes > max_line_bytes:
@@ -2935,6 +3168,8 @@ def verify_log_bytes(
     min_v746_vreg_domains: int = 1,
     allow_v747_pmicgpio_bypass: bool = False,
     min_v747_pmicgpio_domains: int = 1,
+    allow_v748_vadc_bypass: bool = False,
+    min_v748_vadc_domains: int = 1,
 ) -> dict[str, Any]:
     lines = _extract_lines(raw_bytes)
     window = _detect_window(lines, token)
@@ -3036,6 +3271,14 @@ def verify_log_bytes(
             max_line_bytes=max_line_bytes,
         )
 
+    if "v748-vadc" in modes:
+        checks["vadc_v748"] = check_vadc_v748(
+            boot_lines,
+            allow_bypass=allow_v748_vadc_bypass,
+            min_valid_domains=min_v748_vadc_domains,
+            max_line_bytes=max_line_bytes,
+        )
+
     checks["serial_integrity"] = check_serial_integrity(
         boot_lines,
         live_lines,
@@ -3112,7 +3355,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src.add_argument("--run-dir", type=Path, help="Trial directory containing cycle-01/serial.raw.log")
     p.add_argument(
         "--mode",
-        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all", "v747-pmicgpio", "v747-all"),
+        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all", "v747-pmicgpio", "v747-all", "v748-vadc", "v748-all"),
         default="both",
         help="Verification mode (default: both)",
     )
@@ -3135,6 +3378,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--v747",
         action="store_true",
         help="Shorthand to include v747 F1 PM8998/PMI8998 GPIO telemetry check (upgrades default mode to v747-all)",
+    )
+    p.add_argument(
+        "--v748",
+        action="store_true",
+        help="Shorthand to include v748 F1 PM8998 VADC/ADC-TM + PMI8998 RRADC telemetry check (upgrades default mode to v748-all)",
     )
     p.add_argument("--token", help="Optional 16-hex boot token to strictly bind LIVE..ACK")
     p.add_argument("--output", type=Path, help="Write full JSON report to this path")
@@ -3171,6 +3419,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-v746-vreg-domains", type=int, default=1)
     p.add_argument("--allow-v747-pmicgpio-bypass", action="store_true")
     p.add_argument("--min-v747-pmicgpio-domains", type=int, default=1)
+    p.add_argument("--allow-v748-vadc-bypass", action="store_true")
+    p.add_argument("--min-v748-vadc-domains", type=int, default=1)
     return p
 
 
@@ -3220,6 +3470,10 @@ def main(argv: list[str] | None = None) -> int:
         modes = ("v747-pmicgpio",)
     elif args.mode == "v747-all":
         modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio")
+    elif args.mode == "v748-vadc":
+        modes = ("v748-vadc",)
+    elif args.mode == "v748-all":
+        modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc")
     else:
         modes = (args.mode,)
     if args.v744:
@@ -3242,6 +3496,11 @@ def main(argv: list[str] | None = None) -> int:
             modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio")
         elif "v747-pmicgpio" not in modes:
             modes = tuple(list(modes) + ["v747-pmicgpio"])
+    if args.v748:
+        if args.mode == "both":
+            modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc")
+        elif "v748-vadc" not in modes:
+            modes = tuple(list(modes) + ["v748-vadc"])
     quiet_targets = tuple(t.strip() for t in args.quiet_targets.split(",") if t.strip())
     raw_bytes = log_path.read_bytes()
 
@@ -3278,6 +3537,8 @@ def main(argv: list[str] | None = None) -> int:
         min_v746_vreg_domains=args.min_v746_vreg_domains,
         allow_v747_pmicgpio_bypass=args.allow_v747_pmicgpio_bypass,
         min_v747_pmicgpio_domains=args.min_v747_pmicgpio_domains,
+        allow_v748_vadc_bypass=args.allow_v748_vadc_bypass,
+        min_v748_vadc_domains=args.min_v748_vadc_domains,
     )
 
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"

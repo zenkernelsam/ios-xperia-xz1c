@@ -931,6 +931,30 @@ def playbook_stage7_multi_app_smoke(
     return pb
 
 
+def playbook_stage7_apps_round2(
+    first_app: str = "Weather",
+    second_app: str = "Files",
+    app_launch_wait_s: float = 8.0,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """Scene I (stage7-apps-round2): Second verified Stage 7A (48-proc) non-white app pair.
+
+    Defaults to Weather (Page 2 R1C1, com.apple.weather, x=94 y=170) +
+    Files (Page 2 R3C3, com.apple.DocumentsApp, x=448 y=542), both verified in
+    GLAYOUT_REV4_APPS, native-full-model-r19-original-baseline-20261122.json (model 179),
+    and STAGE7_GALLIUM_PROCS (48/48), with distinct non-white UIs (diff >= 5%).
+    """
+    pb = playbook_stage5_multi_app_smoke(
+        first_app=first_app,
+        second_app=second_app,
+        app_launch_wait_s=app_launch_wait_s,
+        **kwargs,
+    )
+    pb["name"] = f"v8_stage7_apps_round2_{first_app.lower()}_{second_app.lower()}"
+    pb["scenario"] = "stage7-apps-round2"
+    return pb
+
+
 def get_scenario_playbook(scenario: str, **kwargs: Any) -> Dict[str, Any]:
     if scenario == "default":
         return default_selftest_playbook(**kwargs)
@@ -950,6 +974,8 @@ def get_scenario_playbook(scenario: str, **kwargs: Any) -> Dict[str, Any]:
         return playbook_stage6_multi_app_smoke(**kwargs)
     if scenario == "stage7-multi-app-smoke":
         return playbook_stage7_multi_app_smoke(**kwargs)
+    if scenario == "stage7-apps-round2":
+        return playbook_stage7_apps_round2(**kwargs)
     raise GuardrailError(f"Unknown built-in scenario: {scenario!r}")
 
 
@@ -1852,10 +1878,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             "stage5-multi-app-smoke",
             "stage6-multi-app-smoke",
             "stage7-multi-app-smoke",
+            "stage7-apps-round2",
         ),
         default="default",
         help="Built-in v5/v6/v7 scenario playbook (ignored if --playbook is provided)",
     )
+    ap.add_argument("--app1", help="Optional first_app override for multi-app scenarios")
+    ap.add_argument("--app2", help="Optional second_app override for multi-app scenarios")
     ap.add_argument(
         "--probe-mode",
         choices=("lockscreen-poster", "builtin-app"),
@@ -1876,7 +1905,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     elif args.scenario == "metal-consumer-probe":
         pb = playbook_metal_consumer_probe(probe_mode=args.probe_mode)
     else:
-        pb = get_scenario_playbook(args.scenario)
+        sc_kwargs: Dict[str, Any] = {}
+        if args.scenario in (
+            "stage5-multi-app-smoke",
+            "stage6-multi-app-smoke",
+            "stage7-multi-app-smoke",
+            "stage7-apps-round2",
+        ):
+            if args.app1:
+                sc_kwargs["first_app"] = args.app1
+            if args.app2:
+                sc_kwargs["second_app"] = args.app2
+        pb = get_scenario_playbook(args.scenario, **sc_kwargs)
 
     if args.dump_playbook:
         print(json.dumps(pb, indent=2, ensure_ascii=False))
