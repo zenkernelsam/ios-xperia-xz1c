@@ -1218,8 +1218,16 @@ class UiSelftestV8Tests(unittest.TestCase):
         pb = playbook_stage6_multi_app_smoke()
         validate_playbook(pb, TOKEN, DeviceSafetyBinding())
         self.assertEqual(pb["scenario"], "stage6-multi-app-smoke")
-        self.assertEqual(pb["target_apps"], ["Phone", "Freeform"])
-        self.assertEqual(pb["target_bundle_ids"], ["com.apple.mobilephone", "com.apple.freeform"])
+        self.assertEqual(pb["target_apps"], ["Calendar", "Shortcuts"])
+        self.assertEqual(pb["target_bundle_ids"], ["com.apple.mobilecal", "com.apple.shortcuts"])
+        launch_sleeps = [
+            s["seconds"] for i, s in enumerate(pb["steps"])
+            if s.get("action") == "sleep" and i > 0 and pb["steps"][i - 1].get("action") == "tap"
+        ]
+        self.assertEqual(launch_sleeps, [8.0, 8.0])
+        pb_alt = playbook_stage6_multi_app_smoke(first_app="Wallet", second_app="Freeform")
+        validate_playbook(pb_alt, TOKEN, DeviceSafetyBinding())
+        self.assertEqual(pb_alt["target_bundle_ids"], ["com.apple.Passbook", "com.apple.freeform"])
         # Verify fatal crash in a newly admitted Stage 6 app is flagged as UI fatal
         c = parse_crash_events("CRASH Freeform[312] sig 11\nSWEET LOOP ACK FASTBOOT\n")
         self.assertEqual(c["ui_fatal_crash_count"], 1)

@@ -1,0 +1,284 @@
+# v745-r2 Patch 0016: Fix PM8998 RTC/Alarm PERPH_TYPE mismatch + register diagnostics
+# Target base: v745 overlay (after 0001..0015)
+# Root cause: 0015 hardcoded PERPH_TYPE == 0x06 (PM_HW_MODULE_CLOCK on PM8998), causing
+#             both 0x060 (RTC_RW) and 0x061 (RTC_ALARM) to fail with inv=3 streak=3 stopped=1.
+# Fix: Match Qualcomm qpnp-rtc.c (reject dead-bus PERPH_TYPE 0x00/0xff, validate PERPH_SUBTYPE
+#      0x01/0x02 RTC & 0x03 Alarm) and emit compact <180 B register diag on first/degraded/stopped.
+# Non-frozen rebuild target: LilacPeriphServices.arm64.cpo (0 / 1,107 frozen .o touched).
+
+diff -ruN a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPeriphServices.cpp
+--- a/iokit/Kernel/arm/LilacPeriphServices.cpp	2026-12-09 16:59:43.490057300 +0800
++++ b/iokit/Kernel/arm/LilacPeriphServices.cpp	2026-12-09 16:59:43.494062400 +0800
+@@ -908,6 +908,8 @@
+ 	setProperty("poll-ok", (uint32_t)fState.poll_ok, 32);
+ 	setProperty("invalid-samples", (uint32_t)fState.invalid_samples, 32);
+ 	setProperty("oob-samples", (uint32_t)fState.oob_samples, 32);
++	setProperty("rtc-diag-stage", (uint32_t)fState.diag_rtc_stage, 32);
++	setProperty("alarm-diag-stage", (uint32_t)fState.diag_alm_stage, 32);
+ 	if (fState.sample.rtc_valid) {
+ 		setProperty("rtc-seconds", (uint32_t)fState.sample.rtc_sec, 32);
+ 		setProperty("rtc-ctrl", (uint32_t)fState.sample.rtc_ctrl, 32);
+diff -ruN a/iokit/Kernel/arm/LilacPmicRtcCore.h b/iokit/Kernel/arm/LilacPmicRtcCore.h
+--- a/iokit/Kernel/arm/LilacPmicRtcCore.h	2026-12-09 16:59:43.489553300 +0800
++++ b/iokit/Kernel/arm/LilacPmicRtcCore.h	2026-12-09 16:59:43.490057300 +0800
+@@ -56,10 +56,13 @@
+     LILAC_V745_PPID_PM8998_RTC_RW    = 0x060u,
+     LILAC_V745_PPID_PM8998_RTC_ALARM = 0x061u,
+ 
+-    /* Common QPNP peripheral identification offsets */
++    /* Common QPNP peripheral identification offsets
++     * v745-r2 fix: on PM8998 SPMI, 0x06 is PM_HW_MODULE_CLOCK (not RTC);
++     * Qualcomm qpnp-rtc.c validates PERPH_SUBTYPE (0x01/0x02 RTC, 0x03 Alarm)
++     * and only rejects dead-bus PERPH_TYPE (0x00 / 0xff). */
+     LILAC_V745_PERPH_TYPE_OFF        = 0x04u,
+     LILAC_V745_PERPH_SUBTYPE_OFF     = 0x05u,
+-    LILAC_V745_RTC_PERPH_TYPE        = 0x06u,
++    LILAC_V745_RTC_PERPH_TYPE        = 0x02u, /* nominal PM8998 QPNP RTC type */
+     LILAC_V745_RTC_RW_SUBTYPE        = 0x01u,
+     LILAC_V745_RTC_RO_SUBTYPE        = 0x02u,
+     LILAC_V745_RTC_ALARM_SUBTYPE     = 0x03u,
+@@ -158,6 +161,15 @@
+     uint32_t invalid_samples;
+     uint32_t oob_samples;
+     uint32_t last_logged_poll;
++    /* v745-r2 per-domain diagnostic snapshot (0=ok, 1=type_rd, 2=sub_rd, 3=bad_id, 4=ctrl, 5=data, 6=oob) */
++    uint8_t  diag_rtc_stage;
++    uint8_t  diag_rtc_type;
++    uint8_t  diag_rtc_sub;
++    uint8_t  diag_rtc_ctrl;
++    uint8_t  diag_alm_stage;
++    uint8_t  diag_alm_type;
++    uint8_t  diag_alm_sub;
++    uint8_t  diag_alm_ctrl1;
+     struct lilac_v745_rtc_sample sample;
+ };
+ 
+@@ -279,17 +291,27 @@
+     {
+         uint8_t ptype = 0u, psub = 0u, ctrl = 0u;
+         uint32_t sec = 0u;
++        uint8_t stage = 0u;
+         if (lilac_v745_rtc_safe_read(ops, ctx, LILAC_V745_PPID_PM8998_RTC_RW,
+-                                     LILAC_V745_PERPH_TYPE_OFF, &ptype) == 0 &&
+-            lilac_v745_rtc_safe_read(ops, ctx, LILAC_V745_PPID_PM8998_RTC_RW,
+-                                     LILAC_V745_PERPH_SUBTYPE_OFF, &psub) == 0 &&
+-            ptype == LILAC_V745_RTC_PERPH_TYPE &&
+-            (psub == LILAC_V745_RTC_RW_SUBTYPE || psub == LILAC_V745_RTC_RO_SUBTYPE) &&
+-            lilac_v745_rtc_safe_read(ops, ctx, LILAC_V745_PPID_PM8998_RTC_RW,
+-                                     LILAC_V745_RTC_CTRL_OFF, &ctrl) == 0 &&
+-            ctrl != 0xffu &&
+-            lilac_v745_rtc_read_seconds_antitear(ops, ctx, &sec) &&
+-            sec != 0xffffffffu) {
++                                     LILAC_V745_PERPH_TYPE_OFF, &ptype) != 0) {
++            stage = 1u;
++        } else if (lilac_v745_rtc_safe_read(ops, ctx, LILAC_V745_PPID_PM8998_RTC_RW,
++                                            LILAC_V745_PERPH_SUBTYPE_OFF, &psub) != 0) {
++            stage = 2u;
++        } else if (ptype == 0x00u || ptype == 0xffu ||
++                   (psub != LILAC_V745_RTC_RW_SUBTYPE && psub != LILAC_V745_RTC_RO_SUBTYPE)) {
++            stage = 3u;
++        } else if (lilac_v745_rtc_safe_read(ops, ctx, LILAC_V745_PPID_PM8998_RTC_RW,
++                                            LILAC_V745_RTC_CTRL_OFF, &ctrl) != 0 || ctrl == 0xffu) {
++            stage = 4u;
++        } else if (!lilac_v745_rtc_read_seconds_antitear(ops, ctx, &sec) || sec == 0xffffffffu) {
++            stage = 5u;
++        }
++        st->diag_rtc_type = ptype;
++        st->diag_rtc_sub = psub;
++        st->diag_rtc_ctrl = ctrl;
++        st->diag_rtc_stage = stage;
++        if (stage == 0u) {
+             bool oob = false;
+             int64_t drift_s = 0;
+             bool stalled = false;
+@@ -316,6 +338,7 @@
+             }
+ 
+             if (oob) {
++                st->diag_rtc_stage = 6u;
+                 saw_oob = true;
+                 st->oob_samples++;
+             } else {
+@@ -342,27 +365,40 @@
+     {
+         uint8_t ptype = 0u, psub = 0u, ctrl1 = 0u, rt_sts = 0u;
+         uint8_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
++        uint8_t stage = 0u;
+         if (lilac_v745_rtc_safe_read(ops, ctx, LILAC_V745_PPID_PM8998_RTC_ALARM,
+-                                     LILAC_V745_PERPH_TYPE_OFF, &ptype) == 0 &&
+-            lilac_v745_rtc_safe_read(ops, ctx, LILAC_V745_PPID_PM8998_RTC_ALARM,
+-                                     LILAC_V745_PERPH_SUBTYPE_OFF, &psub) == 0 &&
+-            ptype == LILAC_V745_RTC_PERPH_TYPE &&
+-            psub == LILAC_V745_RTC_ALARM_SUBTYPE &&
+-            lilac_v745_rtc_safe_read(ops, ctx, LILAC_V745_PPID_PM8998_RTC_ALARM,
+-                                     LILAC_V745_ALM_INT_RT_STS_OFF, &rt_sts) == 0 &&
+-            lilac_v745_rtc_safe_read(ops, ctx, LILAC_V745_PPID_PM8998_RTC_ALARM,
+-                                     LILAC_V745_ALM_CTRL1_OFF, &ctrl1) == 0 &&
+-            lilac_v745_rtc_safe_read(ops, ctx, LILAC_V745_PPID_PM8998_RTC_ALARM,
+-                                     LILAC_V745_ALM_DATA0_OFF, &a0) == 0 &&
+-            lilac_v745_rtc_safe_read(ops, ctx, LILAC_V745_PPID_PM8998_RTC_ALARM,
+-                                     LILAC_V745_ALM_DATA1_OFF, &a1) == 0 &&
+-            lilac_v745_rtc_safe_read(ops, ctx, LILAC_V745_PPID_PM8998_RTC_ALARM,
+-                                     LILAC_V745_ALM_DATA2_OFF, &a2) == 0 &&
+-            lilac_v745_rtc_safe_read(ops, ctx, LILAC_V745_PPID_PM8998_RTC_ALARM,
+-                                     LILAC_V745_ALM_DATA3_OFF, &a3) == 0) {
++                                     LILAC_V745_PERPH_TYPE_OFF, &ptype) != 0) {
++            stage = 1u;
++        } else if (lilac_v745_rtc_safe_read(ops, ctx, LILAC_V745_PPID_PM8998_RTC_ALARM,
++                                            LILAC_V745_PERPH_SUBTYPE_OFF, &psub) != 0) {
++            stage = 2u;
++        } else if (ptype == 0x00u || ptype == 0xffu || psub != LILAC_V745_RTC_ALARM_SUBTYPE) {
++            stage = 3u;
++        } else if (lilac_v745_rtc_safe_read(ops, ctx, LILAC_V745_PPID_PM8998_RTC_ALARM,
++                                            LILAC_V745_ALM_INT_RT_STS_OFF, &rt_sts) != 0 ||
++                   lilac_v745_rtc_safe_read(ops, ctx, LILAC_V745_PPID_PM8998_RTC_ALARM,
++                                            LILAC_V745_ALM_CTRL1_OFF, &ctrl1) != 0) {
++            stage = 4u;
++        } else if (lilac_v745_rtc_safe_read(ops, ctx, LILAC_V745_PPID_PM8998_RTC_ALARM,
++                                            LILAC_V745_ALM_DATA0_OFF, &a0) != 0 ||
++                   lilac_v745_rtc_safe_read(ops, ctx, LILAC_V745_PPID_PM8998_RTC_ALARM,
++                                            LILAC_V745_ALM_DATA1_OFF, &a1) != 0 ||
++                   lilac_v745_rtc_safe_read(ops, ctx, LILAC_V745_PPID_PM8998_RTC_ALARM,
++                                            LILAC_V745_ALM_DATA2_OFF, &a2) != 0 ||
++                   lilac_v745_rtc_safe_read(ops, ctx, LILAC_V745_PPID_PM8998_RTC_ALARM,
++                                            LILAC_V745_ALM_DATA3_OFF, &a3) != 0) {
++            stage = 5u;
++        }
++        st->diag_alm_type = ptype;
++        st->diag_alm_sub = psub;
++        st->diag_alm_ctrl1 = ctrl1;
++        st->diag_alm_stage = stage;
++        if (stage == 0u) {
+             uint32_t alm_sec = lilac_v745_decode_le32(a0, a1, a2, a3);
+             bool dead_alm = (ctrl1 == 0xffu && rt_sts == 0xffu && alm_sec == 0xffffffffu);
+-            if (!dead_alm) {
++            if (dead_alm) {
++                st->diag_alm_stage = 5u;
++            } else {
+                 s.alm_type = ptype;
+                 s.alm_subtype = psub;
+                 s.alm_ctrl1 = ctrl1;
+@@ -446,13 +482,23 @@
+                      "SWEET PMICRTC V745: bypassed=1 arg=sweetpmicrtc=0");
+     } else if (st->stopped) {
+         n = snprintf(out, LILAC_V745_RTC_LINE_MAX,
+-                     "SWEET PMICRTC V745: stopped=1 streak=%u inv=%u oob=%u",
++                     "SWEET PMICRTC V745: stopped=1 streak=%u inv=%u oob=%u "
++                     "r=%u:%02x/%02x/%02x a=%u:%02x/%02x/%02x",
+                      (unsigned)st->bad_streak,
+                      (unsigned)st->invalid_samples,
+-                     (unsigned)st->oob_samples);
++                     (unsigned)st->oob_samples,
++                     (unsigned)st->diag_rtc_stage, (unsigned)st->diag_rtc_type,
++                     (unsigned)st->diag_rtc_sub, (unsigned)st->diag_rtc_ctrl,
++                     (unsigned)st->diag_alm_stage, (unsigned)st->diag_alm_type,
++                     (unsigned)st->diag_alm_sub, (unsigned)st->diag_alm_ctrl1);
+     } else if (!st->has_valid) {
+         n = snprintf(out, LILAC_V745_RTC_LINE_MAX,
+-                     "SWEET PMICRTC V745: ok=0 err=no_valid_domain");
++                     "SWEET PMICRTC V745: ok=0 err=no_valid_domain "
++                     "r=%u:%02x/%02x/%02x a=%u:%02x/%02x/%02x",
++                     (unsigned)st->diag_rtc_stage, (unsigned)st->diag_rtc_type,
++                     (unsigned)st->diag_rtc_sub, (unsigned)st->diag_rtc_ctrl,
++                     (unsigned)st->diag_alm_stage, (unsigned)st->diag_alm_type,
++                     (unsigned)st->diag_alm_sub, (unsigned)st->diag_alm_ctrl1);
+     } else {
+         char rtc_buf[48];
+         char alm_buf[32];
+@@ -473,10 +519,22 @@
+         } else {
+             snprintf(alm_buf, sizeof(alm_buf), "na");
+         }
+-        n = snprintf(out, LILAC_V745_RTC_LINE_MAX,
+-                     "SWEET PMICRTC V745: ok=1 m=%u rtc=%s alm=%s p=%u",
+-                     (unsigned)st->domain_mask, rtc_buf, alm_buf,
+-                     (unsigned)st->poll_ok);
++        if (st->poll_ok == 1u || st->domain_mask != (LILAC_V745_DOM_RTC | LILAC_V745_DOM_ALARM)) {
++            n = snprintf(out, LILAC_V745_RTC_LINE_MAX,
++                         "SWEET PMICRTC V745: ok=1 m=%u rtc=%s alm=%s p=%u "
++                         "d=r%u:%02x/%02x/%02x,a%u:%02x/%02x/%02x",
++                         (unsigned)st->domain_mask, rtc_buf, alm_buf,
++                         (unsigned)st->poll_ok,
++                         (unsigned)st->diag_rtc_stage, (unsigned)st->diag_rtc_type,
++                         (unsigned)st->diag_rtc_sub, (unsigned)st->diag_rtc_ctrl,
++                         (unsigned)st->diag_alm_stage, (unsigned)st->diag_alm_type,
++                         (unsigned)st->diag_alm_sub, (unsigned)st->diag_alm_ctrl1);
++        } else {
++            n = snprintf(out, LILAC_V745_RTC_LINE_MAX,
++                         "SWEET PMICRTC V745: ok=1 m=%u rtc=%s alm=%s p=%u",
++                         (unsigned)st->domain_mask, rtc_buf, alm_buf,
++                         (unsigned)st->poll_ok);
++        }
+     }
+     if (n < 0 || (size_t)n >= LILAC_V745_RTC_LINE_MAX) return -1;
+     return n;
+diff -ruN a/iokit/Kernel/arm/test_v745_pmicrtc_proto.cpp b/iokit/Kernel/arm/test_v745_pmicrtc_proto.cpp
+--- a/iokit/Kernel/arm/test_v745_pmicrtc_proto.cpp	2026-12-09 16:59:43.495566200 +0800
++++ b/iokit/Kernel/arm/test_v745_pmicrtc_proto.cpp	2026-12-09 16:59:43.495566200 +0800
+@@ -274,8 +274,10 @@
+     char line[LILAC_V745_RTC_LINE_MAX];
+     int len = lilac_v745_rtc_format_line(&st, line);
+     CHECK(len > 0 && len < (int)LILAC_V745_RTC_LINE_MAX, "stopped line < 180 B");
+-    CHECK(std::strcmp(line, "SWEET PMICRTC V745: stopped=1 streak=3 inv=3 oob=0") == 0,
+-          "stopped line exact match");
++    CHECK(std::strncmp(line, "SWEET PMICRTC V745: stopped=1 streak=3 inv=3 oob=0 ", 51) == 0,
++          "stopped line prefix match");
++    CHECK(std::strstr(line, "r=3:ff/ff/00") != nullptr && std::strstr(line, "a=3:ff/ff/00") != nullptr,
++          "stopped line includes register diagnostic evidence");
+ }
+ 
+ static void
+@@ -324,6 +326,45 @@
+     CHECK(!lilac_v745_rtc_should_log(nullptr), "null should_log safe");
+ }
+ 
++static void
++test_v745_r2_perph_type_variants_and_diag(void)
++{
++    /* Verify PM8998 real-silicon PERPH_TYPE values (0x02, 0x07, 0x06) all pass
++     * when PERPH_SUBTYPE matches qpnp-rtc.c (0x01/0x02 RTC, 0x03 Alarm), while
++     * dead-bus PERPH_TYPE (0x00 / 0xff) is rejected with exact diag stage=3. */
++    const uint8_t valid_types[] = { 0x02u, 0x07u, 0x06u };
++    for (uint8_t pt : valid_types) {
++        VirtualRtcSpmi hw;
++        vrtc_reset(&hw);
++        hw.regs[LILAC_V745_PPID_PM8998_RTC_RW][LILAC_V745_PERPH_TYPE_OFF] = pt;
++        hw.regs[LILAC_V745_PPID_PM8998_RTC_ALARM][LILAC_V745_PERPH_TYPE_OFF] = pt;
++        struct lilac_v745_rtc_ops ops = { vrtc_spmi_read, vrtc_now_ms };
++        struct lilac_v745_rtc_state st;
++        lilac_v745_rtc_init(&st, true);
++        CHECK(lilac_v745_rtc_poll_step(&st, &ops, &hw) == LILAC_V745_RTC_OK, "valid PERPH_TYPE passes");
++        CHECK(st.domain_mask == 3u && st.diag_rtc_stage == 0u && st.diag_alm_stage == 0u,
++              "both domains valid with stage=0");
++        CHECK(st.sample.rtc_type == pt && st.sample.alm_type == pt, "recorded actual PERPH_TYPE");
++        char line[LILAC_V745_RTC_LINE_MAX];
++        int len = lilac_v745_rtc_format_line(&st, line);
++        CHECK(len > 0 && len < (int)LILAC_V745_RTC_LINE_MAX, "poll 1 diag line < 180 B");
++        CHECK(std::strstr(line, " d=r0:") != nullptr, "poll 1 includes compact register diag");
++    }
++
++    /* Dead-bus PERPH_TYPE=0x00 rejected even if subtype looks valid */
++    {
++        VirtualRtcSpmi hw;
++        vrtc_reset(&hw);
++        hw.regs[LILAC_V745_PPID_PM8998_RTC_RW][LILAC_V745_PERPH_TYPE_OFF] = 0x00u;
++        hw.regs[LILAC_V745_PPID_PM8998_RTC_ALARM][LILAC_V745_PERPH_TYPE_OFF] = 0x00u;
++        struct lilac_v745_rtc_ops ops = { vrtc_spmi_read, vrtc_now_ms };
++        struct lilac_v745_rtc_state st;
++        lilac_v745_rtc_init(&st, true);
++        CHECK(lilac_v745_rtc_poll_step(&st, &ops, &hw) == LILAC_V745_RTC_NO_VALID, "ptype=0x00 rejected");
++        CHECK(st.diag_rtc_stage == 3u && st.diag_alm_stage == 3u, "ptype=0x00 diag stage=3");
++    }
++}
++
+ int
+ main(void)
+ {
+@@ -333,6 +374,7 @@
+     test_monotonic_bounds_stall_and_oob();
+     test_dead_bus_fail_closed();
+     test_bypass_and_worst_case_formatting();
++    test_v745_r2_perph_type_variants_and_diag();
+ 
+     std::printf("v745_pmicrtc_proto: pass=%d fail=%d\n", g_pass, g_fail);
+     return g_fail == 0 ? 0 : 1;

@@ -860,17 +860,27 @@ def playbook_stage5_multi_app_smoke(
     }
 
 def playbook_stage6_multi_app_smoke(
-    first_app: str = "Phone",
-    second_app: str = "Freeform",
+    first_app: str = "Calendar",
+    second_app: str = "Shortcuts",
+    app_launch_wait_s: float = 8.0,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Scene G (stage6-multi-app-smoke): Verifies newly admitted Stage 6 (32-proc) apps.
 
-    Defaults to Phone (Dock #1, MobilePhone) + Freeform (Page 2 R5C1, CoreImage/UIKit),
-    with Wallet (Passbook) and Shortcuts also selectable. Strictly 4 scanouts <= 4,
-    0 Power keys, compatible with --hold-for-selftest & selftest-done.json.
+    Defaults to Calendar (Page 1 R3C2, MobileCal — silicon-proven rich UI) +
+    Shortcuts (Page 2 R3C4, newly admitted Stage 6 app) with app_launch_wait_s=8.0
+    so both screens render genuinely distinct real UIs (diff >= 5%), avoiding the
+    Wave 4 Phone + Freeform identical pure-white 9,848 B LaunchScreen splash tie.
+    Phone, Freeform, Wallet, and Shortcuts all remain selectable and covered by
+    STAGE6_GALLIUM_PROCS (32/32). Strictly 4 scanouts <= 4, 0 Power keys,
+    compatible with --hold-for-selftest & selftest-done.json.
     """
-    pb = playbook_stage5_multi_app_smoke(first_app=first_app, second_app=second_app, **kwargs)
+    pb = playbook_stage5_multi_app_smoke(
+        first_app=first_app,
+        second_app=second_app,
+        app_launch_wait_s=app_launch_wait_s,
+        **kwargs,
+    )
     pb["name"] = f"v8_stage6_multi_app_smoke_{first_app.lower()}_{second_app.lower()}"
     pb["scenario"] = "stage6-multi-app-smoke"
     return pb

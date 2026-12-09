@@ -16,6 +16,7 @@ from diagnostic_candidate import (
     PERIPH_V740_VERSION,
     PERIPH_V744_KERNEL_SHA,
     PERIPH_V745_KERNEL_SHA,
+    PERIPH_V745_R2_KERNEL_SHA,
     configuration,
 )
 from native_grid_control import validate as validate_grid_control
@@ -276,6 +277,45 @@ class Stage2BStage3RolloutTests(unittest.TestCase):
         rec = {
             'version': PERIPH_V740_VERSION,
             'kernel_sha256': PERIPH_V745_KERNEL_SHA,
+            'diagnostic_binding': configuration(PERIPH_V740_VERSION)['binding'],
+            'source_revision': configuration(PERIPH_V740_VERSION)['binding']['manifest_sha256'],
+            'display_geometry_binding': {
+                'profile': 'xz1c-native-2x',
+                'parser_sha256': PARSER_SHA,
+                'required_boot_arguments': {'sweetfb_native': 1, 'sf2x': 0},
+            },
+            'native_grid_control': {'mode': 'fitted', 'revision': 1},
+            'screen_capture_after_seconds': 150,
+            'wallpaper_shim_binding': pkg['wallpaper_shim_binding'],
+            'metal_backend_mode': 'gallium',
+            'gallium_springboard': True,
+            'gallium_stage3': True,
+            'gallium_stage6': True,
+            'gallium_kernel_autoinject': gallium_kernel_autoinject_binding('stage3', GALLIUM_STAGE3_PROCESSES),
+            'cmdline': 'serial=3 sfscreen=1 sweetfb_noconsole=1 sf2x=0 sweetfb_native=1 sgallium=3 ' + base_env,
+        }
+        rec['screen_snapshot_binding'] = screen_binding(rec)
+        validate_wled_gpu_record(rec, pkg, binding)
+
+    def test_v745_r2_ram_r16_stage6_validation(self):
+        ram_manifest = ROOT / 'build/gallium-m15-r16-stage6-20261209/ram-r16-stage6/manifest.json'
+        if not ram_manifest.is_file():
+            self.skipTest('gallium-m15-r16-stage6 ram-r16-stage6 unavailable')
+        raw = ram_manifest.read_bytes()
+        pkg = json.loads(raw)
+        binding = {
+            'library_sha256': pkg['library_sha256'],
+            'blob_sha256': pkg['blob_sha256'],
+            'manifest_sha256': hashlib.sha256(raw).hexdigest(),
+        }
+        base_env = (
+            'sweetenv=backboardd:DYLD_INSERT_LIBRARIES=/dev/sglram/m,SWEETGL_TEST=1,SWEET_METAL_BACKEND=gallium;'
+            'SpringBoard:DYLD_INSERT_LIBRARIES=/dev/sglram/g,GEO_FIX=1,GEO_GRID=1;'
+            'CollectionsPoster:DYLD_INSERT_LIBRARIES=/dev/sglram/w'
+        )
+        rec = {
+            'version': PERIPH_V740_VERSION,
+            'kernel_sha256': PERIPH_V745_R2_KERNEL_SHA,
             'diagnostic_binding': configuration(PERIPH_V740_VERSION)['binding'],
             'source_revision': configuration(PERIPH_V740_VERSION)['binding']['manifest_sha256'],
             'display_geometry_binding': {
