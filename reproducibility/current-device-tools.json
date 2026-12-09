@@ -19,7 +19,7 @@
     "metal_resource_evidence.py": "e3737afff830f8d7466fddf67f4980d33dc9cf54fe89079828aa603fa9ddd35c",
     "observe_fastboot.py": "26324b9ac7abe13bd6542db98533cdb4c34a2a1cba0a853d9f96c5b5b1e861c4",
     "owner_metadata.py": "e0f4e4fa2d54381d63128a39fbcabfe6c3ab9468a99f44cd44c37d86af84d564",
-    "package_trial.py": "5e40e1826d590a1722a83c053c8b02af4c8a72a07e3b09110611ed5dea235eb0",
+    "package_trial.py": "ae73d022c54371bec84371938df0b70d678ef333c2860fe524713c3c3e88d73f",
     "policy.py": "788151bcae524eb1dbb58e21743e957cf4ff2e819247dcf74db05e173cf00365",
     "preflight_processes.ps1": "695f84b442a3408c0081401380b18d0f4e80dcfa80cda7f401d88653b987a617",
     "procguard.py": "1c530d670000b08d28d26a7f3f3aad8b0cb06a84c6be6399efe51ce096c6e2ae",
@@ -162,7 +162,7 @@
     "verify_v740_live_suite.py": "d871853b6e0a4c820753e69bc25616219b8c8cadf4da386972b1d29e7e621d57",
     "test_verify_v740_live_suite.py": "d986505698d0e43bba7859744c8f80dbc20d1df8a79b776a31f48951af2ab21d",
     "test_stage2b_stage3_rollout.py": "0c4f032cef6a60bb3e57a598ba8ec0f8d2e7cd9cd82f9616ebba66c7dcb4aa9b",
-    "ui_selftest.py": "b4faa6ddc50e33255e95bda4dd4329654a264d9619b8ff9f6f3fbba79a6cdf49",
+    "ui_selftest.py": "95b9f69f756855e8fa4d92613cc595efcead10f903f2135841ed05758f51912a",
     "test_ui_selftest.py": "13b0ee204e478b68dc55b9d8b08b8abd83937dbde1e00d1e0a216357ef1dde1c",
     "compare_stage5_flights.py": "fc93571d1bda4019bba5139d71e34db97477d9d5a0b4ed5d5d382e567129557e",
     "test_compare_stage5_flights.py": "d6e93125d60827aa918ce7d326bfaa8522e4dca861a510e4aecf8e77fc84b34b"

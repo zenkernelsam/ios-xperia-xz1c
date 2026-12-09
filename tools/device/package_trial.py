@@ -1243,7 +1243,7 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
         words=[('sweetsample_iv=90' if w.startswith('sweetsample_iv=') else 'sweetar=420' if w.startswith('sweetar=') else w) for w in words]
         watchdog=420;observe=300
     if observe_seconds is not None:
-        assert 220 <= observe_seconds <= 360, 'observe_seconds override must be in [220, 360]'
+        assert 220 <= observe_seconds <= 600, 'observe_seconds override must be in [220, 600]'
         observe=observe_seconds
     if mode=='gpu' and (gallium_stage7 or gallium_stage6 or gallium_stage5 or screen_evidence) and observe<360:
         print(f'[package_trial] NOTE: observe_seconds={observe} (< 360); if pairing with run_trial.py --hold-for-selftest + ui_selftest.py, recommend --observe-seconds 360 to avoid SELFTEST_HOLD_ACTIVE early cutoff.', file=sys.stderr)
@@ -1294,8 +1294,9 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
         # Reclaim the fixed payload command area without changing scanout mode.
         words=[w for w in words if w not in ('sweetfb_direct=0','sweetfb_kick=0')]
         words=[('sweetfb_noconsole=1' if w.startswith('sweetfb_noconsole=') else w) for w in words]
-        words=[('sweetar=420' if w.startswith('sweetar=') else w) for w in words]
-        words.append('sfscreen=1');watchdog=420
+        watchdog=max(420,observe+20)
+        words=[(f'sweetar={watchdog}' if w.startswith('sweetar=') else w) for w in words]
+        words.append('sfscreen=1')
     grid_control=None
     if native_grid_mode is not None:
         assert mode=='gpu' and geometry and package['geocompat_build_binding']['revision'] in (3,4) and screen_evidence
@@ -1601,7 +1602,7 @@ def prepare(mode,kernel,folder,output,version=725,ram_package=None,owner_interva
         scope=m['exception_observer']['program_cache_scope']
         common+=['SWEET PROGRAM CACHE SCOPE identity='+scope['identity'],
                  'SWEET PROGRAM CACHE SCOPE result=0 inherited=[01] directory='+re.escape(scope['directory'])+' mode=1777 old_files_preserved=1']
-    plan={'target_serial':'BH905ND69G','pon_route':6,'max_cycles':1,'budget_seconds':600 if screen_evidence else 480,'camera_required':mode=='gpu' and not screen_evidence and not serial_only,
+    plan={'target_serial':'BH905ND69G','pon_route':6,'max_cycles':1,'budget_seconds':max(600 if screen_evidence else 480,observe+180),'camera_required':mode=='gpu' and not screen_evidence and not serial_only,
           'steps':[{'artifact_id':m['id'],'observe_seconds':observe,'stable_seconds':30,'return_seconds':120,'goals':common,
                     'return_evidence':'final-drain','on_pass':'stop','on_failure':'stop'}]}
     if screen_evidence:plan.update(screen_required=True,screen_timeout_seconds=100)
@@ -1633,7 +1634,7 @@ if __name__=='__main__':
     p.add_argument('--gallium-stage5',action='store_true',help='Opt-in Stage 5 28-process Gallium rollout (gallium.cfg.stage5 via sgallium=3 on v740+)')
     p.add_argument('--gallium-stage6',action='store_true',help='Opt-in Stage 6 32-process Gallium rollout (gallium.cfg.stage6 via sgallium=3 on v740+)')
     p.add_argument('--gallium-stage7',action='store_true',help='Opt-in Stage 7 48-process Gallium rollout (gallium.cfg.stage7 via sgallium=3 on v740+)')
-    p.add_argument('--observe-seconds',type=int,help='Optional observation window override in seconds [220..360] (360 recommended for GPU --hold-for-selftest + ui_selftest.py; 280 for standalone 150s scanout)')
+    p.add_argument('--observe-seconds',type=int,help='Optional observation window override in seconds [220..600] (540 recommended for heavy 4-scanout apps; 360 for standard GPU --hold-for-selftest + ui_selftest.py; 280 for standalone 150s scanout)')
     p.add_argument('--fb-30hz',action='store_true',help='Opt-in UX Turbo: remove sweetfb_hz=10 to run native 30 Hz framebuffer refresh (-13 B cmdline)')
     p.add_argument('--fast-touch-delay',type=int,help='Opt-in UX Turbo: override sweetrmi4delay=60 to <sec> in [1..60] (e.g. 10 or 5)')
     p.add_argument('--quiet-cfg',action='store_true',help='Opt-in UX Turbo: require and bind read-only /dev/sglram/quiet.cfg + quiet_stub.dylib (0 B cmdline)')

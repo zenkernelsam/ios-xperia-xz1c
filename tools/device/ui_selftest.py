@@ -1891,6 +1891,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         default="lockscreen-poster",
         help="Trigger mode for --scenario metal-consumer-probe",
     )
+    ap.add_argument(
+        "--scanout-timeout",
+        type=float,
+        default=135.0,
+        help="Per-frame serial scanout timeout in seconds [10..600] (default 135.0; e.g. 240 for heavy 4-scanout apps)",
+    )
     ap.add_argument("--bundle", type=Path, help="Optional trial bundle directory to check for screen_capture_after_seconds collisions")
     ap.add_argument("--com-port", default="COM12")
     ap.add_argument(
@@ -1925,9 +1931,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not (args.run_dir and args.out_dir and args.token):
         ap.error("--run-dir, --out-dir, and --token are required unless --dump-playbook is set")
 
+    if not (10.0 <= args.scanout_timeout <= 600.0):
+        raise GuardrailError(f"scanout_timeout out of range [10..600]: {args.scanout_timeout!r}")
     validate_no_screen_collision(args.run_dir, bundle_dir=args.bundle)
     binding = DeviceSafetyBinding(com_port=args.com_port)
-    transport = SerialWorkerQueueTransport(args.run_dir, args.token)
+    transport = SerialWorkerQueueTransport(args.run_dir, args.token, scanout_timeout_s=args.scanout_timeout)
     report = run_selftest(pb, args.token, binding, transport, args.out_dir, done_marker_dir=args.run_dir)
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0 if report["verdict"] == "PASS" else 1
