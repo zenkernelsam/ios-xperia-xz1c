@@ -392,17 +392,24 @@ static inline bool sweet_is_ds_format(MTLPixelFormat f){return sweet_is_depth_fo
 - (instancetype)initWithOwner:(SweetMTLDevice *)owner descriptor:(MTLSamplerDescriptor *)d
 {
     if(!(self=[super init]))return nil;
+    bool gallium=sweetgl_metal_select_backend_policy(nullptr)==SWEET_MG_BACKEND_GALLIUM;
+    uint32_t sMode=d?(uint32_t)d.sAddressMode:0u,tMode=d?(uint32_t)d.tAddressMode:0u;
+    uint32_t borderColor=(d && (sMode==5u || tMode==5u))?(uint32_t)d.borderColor:0u;
     if(!owner || !d || d.minFilter>MTLSamplerMinMagFilterLinear || d.magFilter>MTLSamplerMinMagFilterLinear || d.mipFilter>MTLSamplerMipFilterLinear ||
-        (d.sAddressMode!=MTLSamplerAddressModeClampToEdge && d.sAddressMode!=MTLSamplerAddressModeMirrorClampToEdge && d.sAddressMode!=MTLSamplerAddressModeRepeat && d.sAddressMode!=MTLSamplerAddressModeMirrorRepeat) ||
-        (d.tAddressMode!=MTLSamplerAddressModeClampToEdge && d.tAddressMode!=MTLSamplerAddressModeMirrorClampToEdge && d.tAddressMode!=MTLSamplerAddressModeRepeat && d.tAddressMode!=MTLSamplerAddressModeMirrorRepeat) ||
-        !d.normalizedCoordinates || d.compareFunction!=MTLCompareFunctionNever || d.maxAnisotropy!=1 || !std::isfinite(d.lodMinClamp) ||
-        !std::isfinite(d.lodMaxClamp) || d.lodMinClamp>d.lodMaxClamp){[self release];return nil;}
-    _owner=[owner retain];_binding={0,0,(uint32_t)d.minFilter,(uint32_t)d.magFilter,(uint32_t)d.mipFilter,(uint32_t)d.sAddressMode,(uint32_t)d.tAddressMode,1,d.lodMinClamp,d.lodMaxClamp};
+        !sweet_metal_sampler_address_mode_supported(sMode,gallium) || !sweet_metal_sampler_address_mode_supported(tMode,gallium) ||
+        !sweet_metal_sampler_border_color_valid(borderColor) ||
+        !d.normalizedCoordinates || d.compareFunction!=MTLCompareFunctionNever ||
+        !sweet_metal_sampler_anisotropy_valid((uint64_t)d.maxAnisotropy,gallium) ||
+        !sweet_metal_sampler_lod_clamp_valid(d.lodMinClamp,d.lodMaxClamp)){[self release];return nil;}
+    uint32_t packedNorm=gallium?sweet_metal_sampler_pack_normalized(borderColor,(uint32_t)d.maxAnisotropy):1u;
+    _owner=[owner retain];_binding={0,0,(uint32_t)d.minFilter,(uint32_t)d.magFilter,(uint32_t)d.mipFilter,sMode,tMode,packedNorm,d.lodMinClamp,d.lodMaxClamp};
     _label=[d.label copy];return self;
 }
 - (void)dealloc{[_owner release];[_label release];[super dealloc];}
 - (id<MTLDevice>)device{return _owner;}
 - (NSString *)label{return _label;}
+- (void)doesNotRecognizeSelector:(SEL)selector
+{fprintf(stderr,"SWEET METAL missing class=sampler selector=%s original_exception=1\n",sel_getName(selector));[super doesNotRecognizeSelector:selector];}
 @end
 
 static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler::Entry &entry,std::string &error)
@@ -544,7 +551,7 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
     auto depth=(SweetMTLTexture *)d.depthAttachment.texture;
     if(valid && depth){auto a=d.depthAttachment;
         valid=[depth isKindOfClass:[SweetMTLTexture class]] && depth.device==commands.device && sweet_is_depth_format(depth.pixelFormat) &&
-            depth.usage==MTLTextureUsageRenderTarget && depth.width==target.width && depth.height==target.height && depth.sampleCount==_samples && !depth->_surface && depth.mipmapLevelCount==1 &&
+            sweet_metal_depth_stencil_usage_allowed((uint32_t)depth.usage) && depth.width==target.width && depth.height==target.height && depth.sampleCount==_samples && !depth->_surface && depth.mipmapLevelCount==1 &&
             !a.resolveTexture && !a.level && !a.slice && !a.depthPlane && a.loadAction<=MTLLoadActionClear && a.storeAction<=MTLStoreActionStore &&
             std::isfinite(a.clearDepth) && a.clearDepth>=0 && a.clearDepth<=1;
         for(id item in targets)if(valid && item!=[NSNull null]){auto color=(SweetMTLTexture *)item;
@@ -556,7 +563,7 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
     auto stencil=(SweetMTLTexture *)d.stencilAttachment.texture;
     if(valid && stencil){auto a=d.stencilAttachment;
         valid=[stencil isKindOfClass:[SweetMTLTexture class]] && stencil.device==commands.device && sweet_is_stencil_format(stencil.pixelFormat) &&
-            stencil.usage==MTLTextureUsageRenderTarget && stencil.width==target.width && stencil.height==target.height && stencil.sampleCount==_samples && !stencil->_surface && stencil.mipmapLevelCount==1 &&
+            sweet_metal_depth_stencil_usage_allowed((uint32_t)stencil.usage) && stencil.width==target.width && stencil.height==target.height && stencil.sampleCount==_samples && !stencil->_surface && stencil.mipmapLevelCount==1 &&
             !a.resolveTexture && !a.level && !a.slice && !a.depthPlane && a.loadAction<=MTLLoadActionClear && a.storeAction<=MTLStoreActionStore;
         for(id item in targets)if(valid && item!=[NSNull null]){auto color=(SweetMTLTexture *)item;
             if([color sweetBacking].handle==[stencil sweetBacking].handle){uint64_t begin=color->_layout.offset,end=begin+color->_layout.bytes;
@@ -688,6 +695,28 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
 {
     if(_ended || !samplers || range.location>=8 || range.length>8-range.location)return;
     for(NSUInteger i=0;i<range.length;++i)[self setFragmentSamplerState:samplers[i] atIndex:range.location+i];
+}
+- (void)setVertexSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index
+{
+    if(!sweet_metal_sampler_lod_clamp_valid(lodMinClamp,lodMaxClamp))
+        [NSException raise:NSInvalidArgumentException format:@"Invalid Metal vertex sampler LOD clamp"];
+    [self setVertexSamplerState:sampler atIndex:index];
+}
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index
+{
+    if(!sweet_metal_sampler_lod_clamp_valid(lodMinClamp,lodMaxClamp))
+        [NSException raise:NSInvalidArgumentException format:@"Invalid Metal fragment sampler LOD clamp"];
+    [self setFragmentSamplerState:sampler atIndex:index];
+}
+- (void)setVertexSamplerStates:(const id<MTLSamplerState> *)samplers lodMinClamps:(const float *)lodMinClamps lodMaxClamps:(const float *)lodMaxClamps withRange:(NSRange)range
+{
+    if(_ended || !samplers || !lodMinClamps || !lodMaxClamps || range.location>=8 || range.length>8-range.location)return;
+    for(NSUInteger i=0;i<range.length;++i)[self setVertexSamplerState:samplers[i] lodMinClamp:lodMinClamps[i] lodMaxClamp:lodMaxClamps[i] atIndex:range.location+i];
+}
+- (void)setFragmentSamplerStates:(const id<MTLSamplerState> *)samplers lodMinClamps:(const float *)lodMinClamps lodMaxClamps:(const float *)lodMaxClamps withRange:(NSRange)range
+{
+    if(_ended || !samplers || !lodMinClamps || !lodMaxClamps || range.location>=8 || range.length>8-range.location)return;
+    for(NSUInteger i=0;i<range.length;++i)[self setFragmentSamplerState:samplers[i] lodMinClamp:lodMinClamps[i] lodMaxClamp:lodMaxClamps[i] atIndex:range.location+i];
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages{(void)resource;(void)usage;(void)stages;}
 - (void)useResources:(const id<MTLResource> *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages{(void)resources;(void)count;(void)usage;(void)stages;}

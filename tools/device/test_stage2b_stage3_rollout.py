@@ -11,13 +11,15 @@ for p in (str(ROOT / 'tools'), str(DEVICE_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from diagnostic_candidate import PERIPH_V740_KERNEL_SHA, PERIPH_V740_VERSION, configuration
+from diagnostic_candidate import PERIPH_V740_KERNEL_SHA, PERIPH_V740_VERSION, PERIPH_V744_KERNEL_SHA, configuration
 from native_grid_control import validate as validate_grid_control
 from numeric_boot_args import PARSER_SHA
 from package_trial import (
     CMDLINE_MAX_BYTES,
     GALLIUM_POSTER_TARGETS,
     GALLIUM_STAGE3_PROCESSES,
+    GALLIUM_STAGE5_PROCESSES,
+    GALLIUM_STAGE6_PROCESSES,
     gallium_backend_environment,
     gallium_kernel_autoinject_binding,
     gallium_poster_environment,
@@ -187,6 +189,67 @@ class Stage2BStage3RolloutTests(unittest.TestCase):
         rec3['cmdline'] = 'serial=3 sfscreen=1 sweetfb_noconsole=1 sf2x=0 sweetfb_native=1 sgallium=3 ' + base_env
         rec3['screen_snapshot_binding'] = screen_binding(rec3)
         validate_wled_gpu_record(rec3, pkg_s3, binding)
+
+    def test_gallium_stage6_32_process_cap_and_v744_ram_r15_validation(self):
+        self.assertEqual(len(GALLIUM_STAGE5_PROCESSES), 28)
+        self.assertEqual(len(GALLIUM_STAGE6_PROCESSES), 32)
+        self.assertEqual(
+            GALLIUM_STAGE6_PROCESSES[28:],
+            ('MobilePhone', 'Freeform', 'Passbook', 'Shortcuts'),
+        )
+        cfg_path = ROOT / 'gpu/compat/gallium.cfg.stage6'
+        self.assertTrue(cfg_path.is_file())
+        cfg_raw = cfg_path.read_bytes()
+        self.assertLessEqual(len(cfg_raw), 4096)
+        cfg_procs = [
+            line.strip()
+            for line in cfg_raw.decode('utf-8').splitlines()
+            if line.strip() and not line.strip().startswith('#') and '=' not in line
+        ]
+        self.assertEqual(tuple(cfg_procs), GALLIUM_STAGE6_PROCESSES)
+
+        ram_manifest = ROOT / 'build/gallium-m15-r15-stage6-20261209/ram-r15-stage6/manifest.json'
+        if not ram_manifest.is_file():
+            self.skipTest('gallium-m15-r15-stage6 ram-r15-stage6 unavailable')
+        raw = ram_manifest.read_bytes()
+        pkg = json.loads(raw)
+        binding = {
+            'library_sha256': pkg['library_sha256'],
+            'blob_sha256': pkg['blob_sha256'],
+            'manifest_sha256': hashlib.sha256(raw).hexdigest(),
+        }
+        base_env = (
+            'sweetenv=backboardd:DYLD_INSERT_LIBRARIES=/dev/sglram/m,SWEETGL_TEST=1,SWEET_METAL_BACKEND=gallium;'
+            'SpringBoard:DYLD_INSERT_LIBRARIES=/dev/sglram/g,GEO_FIX=1,GEO_GRID=1;'
+            'CollectionsPoster:DYLD_INSERT_LIBRARIES=/dev/sglram/w'
+        )
+        rec6 = {
+            'version': PERIPH_V740_VERSION,
+            'kernel_sha256': PERIPH_V744_KERNEL_SHA,
+            'diagnostic_binding': configuration(PERIPH_V740_VERSION)['binding'],
+            'source_revision': configuration(PERIPH_V740_VERSION)['binding']['manifest_sha256'],
+            'display_geometry_binding': {
+                'profile': 'xz1c-native-2x',
+                'parser_sha256': PARSER_SHA,
+                'required_boot_arguments': {'sweetfb_native': 1, 'sf2x': 0},
+            },
+            'native_grid_control': {'mode': 'fitted', 'revision': 1},
+            'screen_capture_after_seconds': 150,
+            'wallpaper_shim_binding': pkg['wallpaper_shim_binding'],
+            'metal_backend_mode': 'gallium',
+            'gallium_springboard': True,
+            'gallium_stage3': True,
+            'gallium_stage6': True,
+            'gallium_kernel_autoinject': gallium_kernel_autoinject_binding('stage3', GALLIUM_STAGE3_PROCESSES),
+            'cmdline': 'serial=3 sfscreen=1 sweetfb_noconsole=1 sf2x=0 sweetfb_native=1 sgallium=3 ' + base_env,
+        }
+        rec6['screen_snapshot_binding'] = screen_binding(rec6)
+        validate_wled_gpu_record(rec6, pkg, binding)
+
+        pkg_bad = json.loads(json.dumps(pkg))
+        pkg_bad['gallium_cfg']['allowed_processes'] = list(GALLIUM_STAGE5_PROCESSES)
+        with self.assertRaises(AssertionError):
+            validate_wled_gpu_record(rec6, pkg_bad, binding)
 
 
 if __name__ == '__main__':

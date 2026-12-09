@@ -377,6 +377,24 @@ static NSError *metal_compile_error(const std::string &error)
     if(!sweet_metal_compute_clamp_range(range.location,range.length,SWEET_MTL_COMPUTE_MAX_SAMPLERS,&start,&count) || !samplers)return;
     for(uint32_t i=0;i<count;++i)[self setSamplerState:samplers[i] atIndex:(NSUInteger)(start+i)];
 }
+- (void)setSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index
+{
+    if(_ended || !sweet_metal_sampler_lod_clamp_valid(lodMinClamp,lodMaxClamp))
+        [NSException raise:NSInvalidArgumentException format:@"Invalid Metal compute sampler LOD clamp"];
+    [self setSamplerState:sampler atIndex:index];
+}
+- (void)setSamplerStates:(const id<MTLSamplerState> *)samplers lodMinClamps:(const float *)lodMinClamps lodMaxClamps:(const float *)lodMaxClamps withRange:(NSRange)range
+{
+    if(_ended)[NSException raise:NSInvalidArgumentException format:@"Metal compute encoder ended"];
+    uint32_t start=0,count=0;
+    if(!sweet_metal_compute_clamp_range(range.location,range.length,SWEET_MTL_COMPUTE_MAX_SAMPLERS,&start,&count) || !samplers || !lodMinClamps || !lodMaxClamps)return;
+    for(uint32_t i=0;i<count;++i)[self setSamplerState:samplers[i] lodMinClamp:lodMinClamps[i] lodMaxClamp:lodMaxClamps[i] atIndex:(NSUInteger)(start+i)];
+}
+- (void)setStageInRegion:(MTLRegion)region
+{
+    (void)region;
+    if(_ended)[NSException raise:NSInvalidArgumentException format:@"Metal compute encoder ended"];
+}
 - (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)local
 {
     if(_ended || !_pipeline || !groups.width || !groups.height || !groups.depth || !local.width || !local.height || !local.depth ||

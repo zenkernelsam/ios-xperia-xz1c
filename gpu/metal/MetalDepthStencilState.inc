@@ -29,6 +29,8 @@ static bool depth_stencil_face(MTLStencilDescriptor *descriptor,SweetStencilFace
 - (void)dealloc{[_owner release];[_label release];[super dealloc];}
 - (id<MTLDevice>)device{return _owner;}
 - (NSString *)label{return _label;}
+- (void)doesNotRecognizeSelector:(SEL)selector
+{fprintf(stderr,"SWEET METAL missing class=depth_stencil selector=%s original_exception=1\n",sel_getName(selector));[super doesNotRecognizeSelector:selector];}
 @end
 @implementation SweetMTLDevice (DepthStencilStates)
 - (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)descriptor

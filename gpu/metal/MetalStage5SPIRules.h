@@ -77,3 +77,45 @@ static inline bool sweet_metal_depth_stencil_usage_allowed(uint32_t usage)
     const uint32_t allowed = SWEET_MTL_USAGE_RENDER_TARGET | SWEET_MTL_USAGE_SHADER_READ;
     return (usage & SWEET_MTL_USAGE_RENDER_TARGET) != 0u && (usage & ~allowed) == 0u;
 }
+
+static constexpr uint64_t SWEET_MTL_FD540_MAX_ANISOTROPY = 16u;
+static constexpr uint32_t SWEET_MTL_BORDER_COLOR_MAX = 2u;
+
+static inline bool sweet_metal_sampler_address_mode_supported(uint32_t mode, bool gallium)
+{
+    // 0=ClampToEdge, 1=MirrorClampToEdge, 2=Repeat, 3=MirrorRepeat;
+    // 5=ClampToBorderColor is natively supported on FD540 Gallium (M12-r2b).
+    if (mode <= 3u)
+        return true;
+    return gallium && mode == 5u;
+}
+
+static inline bool sweet_metal_sampler_anisotropy_valid(uint64_t max_anisotropy, bool gallium)
+{
+    if (gallium)
+        return max_anisotropy >= 1u && max_anisotropy <= SWEET_MTL_FD540_MAX_ANISOTROPY;
+    return max_anisotropy == 1u;
+}
+
+static inline bool sweet_metal_sampler_border_color_valid(uint32_t border_color)
+{
+    // 0=TransparentBlack, 1=OpaqueBlack, 2=OpaqueWhite.
+    return border_color <= SWEET_MTL_BORDER_COLOR_MAX;
+}
+
+static inline uint32_t sweet_metal_sampler_pack_normalized(uint32_t border_color, uint32_t max_anisotropy)
+{
+    // Bit-identical to sweet_mg_pack_sampler_ext(1, border_color, max_anisotropy);
+    // preserves exact legacy normalized=1u when border_color==0 && max_anisotropy<=1.
+    if (border_color == 0u && max_anisotropy <= 1u)
+        return 1u;
+    return 1u | ((border_color & 0xFu) << 4u) | ((max_anisotropy & 0xFFu) << 8u);
+}
+
+static inline bool sweet_metal_sampler_lod_clamp_valid(float lod_min, float lod_max)
+{
+    // Reject NaN/Inf and inverted clamp intervals.
+    return (lod_min == lod_min) && (lod_max == lod_max) &&
+           (lod_min - lod_min == 0.0f) && (lod_max - lod_max == 0.0f) &&
+           (lod_min <= lod_max);
+}

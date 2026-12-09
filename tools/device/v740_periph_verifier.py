@@ -3,7 +3,8 @@
 
 Zero external dependencies (Python 3.12 stdlib only).
 Supports --mode v740-periph, --mode ux-turbo, --mode both, --mode v741, --mode v741-both,
---mode v742-tsens, --mode v742-all, --mode v743-cpufreq, or --mode v743-all.
+--mode v742-tsens, --mode v742-all, --mode v743-cpufreq, --mode v743-all,
+--mode v744-pwrtele, or --mode v744-all (or --v744 shorthand).
 Outputs a machine-readable JSON report with PASS/FAIL verdict, measured
 sub-metrics, 1-based verbatim evidence line numbers, and regression alerts.
 """
@@ -32,6 +33,12 @@ V742_TSENS_TOTAL_ZONES = 20
 V743_CPUFREQ_MIN_MHZ = 150
 V743_CPUFREQ_MAX_MHZ = 2800
 V743_CPUFREQ_TOTAL_CLUSTERS = 2
+V744_PWRTELE_VBAT_MIN_MV = 2500
+V744_PWRTELE_VBAT_MAX_MV = 4600
+V744_PWRTELE_IBAT_MIN_MA = -10000
+V744_PWRTELE_IBAT_MAX_MA = 10000
+V744_PWRTELE_MAX_MASK = 7
+V744_PWRTELE_TOTAL_DOMAINS = 3
 DEFAULT_QUIET_TARGETS = (
     "fairplayd.H2",
     "bluetoothd",
@@ -51,7 +58,7 @@ RE_LOOP_ACK = re.compile(r"^SWEET LOOP ACK FASTBOOT token=([0-9a-f]{16})\b")
 # 0001: Peripheral IOKit services
 RE_PERIPH_V740 = re.compile(
     r"SWEET PERIPH V740: dt_hap=(\d+) hap=(\d+) rgb=(\d+) hall=(\d+)"
-    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?\b"
+    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?\b"
 )
 RE_HAP_SVC = re.compile(
     r"SWEET HAP SVC: ms=(\d+) vm=0x([0-9a-fA-F]+) rc=(-?\d+) total=(\d+) rl=(\d+)\b"
@@ -178,6 +185,25 @@ RE_CPUFREQ_V743_ERR = re.compile(
 )
 RE_CMDLINE_CPUFREQ_OFF = re.compile(r"(?:^|\s)sweetcpufreq=0(?:\s|$)")
 
+# v744 F1: LilacPowerTelemetryService PM8998 PON + PMI8998 SMB2/FG3 read-only SPMI Observer
+RE_PWRTELE_V744_OK = re.compile(
+    r"SWEET PWRTELE V744: ok=1 m=(\d+) "
+    r"pon=(na|0x([0-9a-fA-F]{2})/0x([0-9a-fA-F]{2})/0x([0-9a-fA-F]{2})) "
+    r"smb=(na|([0-9a-fA-F]{2})/([0-9a-fA-F]{2})/([0-9a-fA-F]{2})/([0-9a-fA-F]{2})/([0-9a-fA-F]{2})/([0-9a-fA-F]{2}) u=([0-9a-fA-F]{2})) "
+    r"fg=(na|(\d+)%/(\d+)mV/(na|(-?\d+)mA)) "
+    r"p=(\d+)\b"
+)
+RE_PWRTELE_V744_BYPASSED = re.compile(
+    r"SWEET PWRTELE V744: bypassed=1 arg=sweetpwrtele=0\b"
+)
+RE_PWRTELE_V744_STOPPED = re.compile(
+    r"SWEET PWRTELE V744: stopped=1 streak=(\d+) inv=(\d+) oob=(\d+)\b"
+)
+RE_PWRTELE_V744_ERR = re.compile(
+    r"SWEET PWRTELE V744: ok=0 err=([^\s]+)\b"
+)
+RE_CMDLINE_PWRTELE_OFF = re.compile(r"(?:^|\s)sweetpwrtele=0(?:\s|$)")
+
 # Serial completeness & line-length gate
 RE_VERMEER_STATUS = re.compile(
     r"VERMEER DEBUG: K70DBG004 events=(\d+) tx=(\d+) rx=(\d+) log=(\d+) dropped=(\d+)"
@@ -195,6 +221,7 @@ SCOPED_LINE_PREFIXES = (
     "SWEET HALL V741:",
     "SWEET TSENS V742:",
     "SWEET CPUFREQ V743:",
+    "SWEET PWRTELE V744:",
     "SWEET QUIET STUB ",
     "SWEET GEOSAFEAREA ",
     "SWEET GEO:",
@@ -1033,6 +1060,235 @@ def check_hall_live_poll_v741(
             "latest_lid_closed": bool(latest["lid"]) if latest else None,
             "max_transitions": prev_trans,
             "max_poll_ok": prev_poll_ok,
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Mode 6: v744 F1 PM8998 PON + PMI8998 SMB2/FG3 read-only SPMI Observer telemetry
+# ---------------------------------------------------------------------------
+
+def check_pwrtele_v744(
+    boot_lines: list[tuple[int, str, bytes]],
+    *,
+    allow_bypass: bool = False,
+    min_valid_domains: int = 1,
+    max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
+) -> dict[str, Any]:
+    """Verify v744 F1 PM8998 PON + PMI8998 SMB2/FG3 read-only SPMI Observer telemetry."""
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+
+    pwr_registered: bool | None = None
+    cmdline_bypass = False
+    log_bypass = False
+    ok_samples: list[dict[str, Any]] = []
+    stopped_events: list[dict[str, Any]] = []
+    err_events: list[dict[str, Any]] = []
+    max_line_seen = 0
+    over_limit_lines = 0
+    prev_poll = 0
+    inv_total = 0
+    oob_total = 0
+
+    for line_no, text, raw_line in boot_lines:
+        m_reg = RE_PERIPH_V740.search(text)
+        if m_reg and m_reg.group(7) is not None:
+            pwr_val = int(m_reg.group(7))
+            pwr_registered = pwr_val == 1
+            evidence.append(_ev(line_no, text))
+            if pwr_val != 1:
+                regressions.append(
+                    f"v744 F1 PWRTELE registration failed: pwr={pwr_val} at line {line_no}"
+                )
+            continue
+
+        if RE_CMDLINE_PWRTELE_OFF.search(text) and "SWEET PWRTELE V744:" not in text:
+            cmdline_bypass = True
+            evidence.append(_ev(line_no, text))
+
+        if "SWEET PWRTELE V744:" not in text:
+            continue
+
+        nbytes = len(raw_line)
+        if nbytes > max_line_seen:
+            max_line_seen = nbytes
+        if nbytes > max_line_bytes:
+            over_limit_lines += 1
+            regressions.append(
+                f"SWEET PWRTELE V744 line exceeds {max_line_bytes} B ({nbytes} B) at line {line_no}"
+            )
+
+        if RE_PWRTELE_V744_BYPASSED.search(text):
+            log_bypass = True
+            evidence.append(_ev(line_no, text))
+            continue
+
+        m_stop = RE_PWRTELE_V744_STOPPED.search(text)
+        if m_stop:
+            rec = {
+                "line": line_no,
+                "streak": int(m_stop.group(1)),
+                "inv": int(m_stop.group(2)),
+                "oob": int(m_stop.group(3)),
+            }
+            inv_total = max(inv_total, rec["inv"])
+            oob_total = max(oob_total, rec["oob"])
+            stopped_events.append(rec)
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v744 F1 PWRTELE fail-closed stopped streak={rec['streak']} "
+                f"inv={rec['inv']} oob={rec['oob']} at line {line_no}"
+            )
+            continue
+
+        m_err = RE_PWRTELE_V744_ERR.search(text)
+        if m_err:
+            err_events.append({"line": line_no, "err": m_err.group(1)})
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v744 F1 PWRTELE error ok=0 err={m_err.group(1)} at line {line_no}"
+            )
+            continue
+
+        m_ok = RE_PWRTELE_V744_OK.search(text)
+        if not m_ok:
+            evidence.append(_ev(line_no, text))
+            regressions.append(f"malformed SWEET PWRTELE V744 line at line {line_no}")
+            continue
+
+        mask = int(m_ok.group(1))
+        pon_raw = m_ok.group(2)
+        smb_raw = m_ok.group(6)
+        fg_raw = m_ok.group(14)
+        poll = int(m_ok.group(19))
+
+        pon_valid = pon_raw != "na"
+        smb_valid = smb_raw != "na"
+        fg_valid = fg_raw != "na"
+        expected_mask = (1 if pon_valid else 0) | (2 if smb_valid else 0) | (4 if fg_valid else 0)
+        valid_domains = (1 if pon_valid else 0) + (1 if smb_valid else 0) + (1 if fg_valid else 0)
+
+        rec: dict[str, Any] = {
+            "line": line_no,
+            "mask": mask,
+            "valid_domains": valid_domains,
+            "pon_valid": pon_valid,
+            "smb_valid": smb_valid,
+            "fg_valid": fg_valid,
+            "poll": poll,
+        }
+
+        if pon_valid:
+            pon_r1 = int(m_ok.group(3), 16)
+            warm_r1 = int(m_ok.group(4), 16)
+            pon_route = int(m_ok.group(5), 16)
+            rec.update(pon_reason1=pon_r1, warm_reset1=warm_r1, pon_route=pon_route)
+            if pon_r1 == 0xFF and warm_r1 == 0xFF and pon_route == 0xFF:
+                oob_total += 1
+                regressions.append(f"SWEET PWRTELE V744 dead-bus PON 0xff/0xff/0xff at line {line_no}")
+
+        if smb_valid:
+            st1 = int(m_ok.group(7), 16)
+            st2 = int(m_ok.group(8), 16)
+            st3 = int(m_ok.group(9), 16)
+            st4 = int(m_ok.group(10), 16)
+            st7 = int(m_ok.group(11), 16)
+            cfg2 = int(m_ok.group(12), 16)
+            usbin = int(m_ok.group(13), 16)
+            rec.update(smb2_st1=st1, smb2_st2=st2, smb2_st3=st3, smb2_st4=st4,
+                       smb2_st7=st7, smb2_cfg2=cfg2, usbin_rt=usbin)
+            if st2 & LILAC_SMB2_HARD_ERROR_MASK:
+                regressions.append(
+                    f"SWEET PWRTELE V744 SMB2 hard error st2=0x{st2:02x} at line {line_no}"
+                )
+
+        if fg_valid:
+            soc = int(m_ok.group(15))
+            vbat = int(m_ok.group(16))
+            ibat = int(m_ok.group(18)) if m_ok.group(18) is not None else None
+            rec.update(soc_pct=soc, vbat_mv=vbat, ibat_ma=ibat)
+            if soc > 100:
+                oob_total += 1
+                regressions.append(f"SWEET PWRTELE V744 FG3 soc={soc}% > 100 at line {line_no}")
+            if vbat < V744_PWRTELE_VBAT_MIN_MV or vbat > V744_PWRTELE_VBAT_MAX_MV:
+                oob_total += 1
+                regressions.append(
+                    f"SWEET PWRTELE V744 FG3 vbat={vbat}mV outside [{V744_PWRTELE_VBAT_MIN_MV}, {V744_PWRTELE_VBAT_MAX_MV}] at line {line_no}"
+                )
+            if ibat is not None and (ibat < V744_PWRTELE_IBAT_MIN_MA or ibat > V744_PWRTELE_IBAT_MAX_MA):
+                oob_total += 1
+                regressions.append(
+                    f"SWEET PWRTELE V744 FG3 ibat={ibat}mA outside [{V744_PWRTELE_IBAT_MIN_MA}, {V744_PWRTELE_IBAT_MAX_MA}] at line {line_no}"
+                )
+
+        ok_samples.append(rec)
+        evidence.append(_ev(line_no, text))
+
+        if mask < 1 or mask > V744_PWRTELE_MAX_MASK or mask != expected_mask:
+            inv_total += 1
+            regressions.append(
+                f"SWEET PWRTELE V744 invalid/mismatched mask={mask} (expected {expected_mask}) at line {line_no}"
+            )
+        elif valid_domains < min_valid_domains:
+            regressions.append(
+                f"SWEET PWRTELE V744 valid_domains={valid_domains} below min_valid_domains={min_valid_domains} at line {line_no}"
+            )
+
+        if poll < 1 or poll <= prev_poll:
+            regressions.append(
+                f"SWEET PWRTELE V744 non-monotonic poll={poll} (prev={prev_poll}) at line {line_no}"
+            )
+        prev_poll = max(prev_poll, poll)
+
+    fail_closed_count = len(stopped_events) + len(err_events)
+    bypassed = cmdline_bypass or log_bypass
+    if bypassed:
+        if cmdline_bypass and not log_bypass:
+            regressions.append(
+                "sweetpwrtele=0 set in boot-args but missing "
+                "'SWEET PWRTELE V744: bypassed=1 arg=sweetpwrtele=0' confirmation"
+            )
+        if ok_samples:
+            regressions.append(
+                f"v744 F1 PWRTELE bypass violated: observed {len(ok_samples)} 'ok=1' "
+                f"SPMI poll line(s) while sweetpwrtele=0 active"
+            )
+        if not allow_bypass:
+            regressions.append("v744 F1 PWRTELE bypassed via 'sweetpwrtele=0'")
+    else:
+        if not ok_samples and fail_closed_count == 0:
+            regressions.append(
+                "missing 'SWEET PWRTELE V744: ok=1 ...' read-only SPMI Observer telemetry line"
+            )
+
+    vbat_vals = [r["vbat_mv"] for r in ok_samples if "vbat_mv" in r]
+    return {
+        "name": "pwrtele_v744",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "pwr_registered": pwr_registered,
+            "pwrtele_bypassed": bypassed,
+            "cmdline_sweetpwrtele_zero": cmdline_bypass,
+            "log_bypassed_confirmed": log_bypass,
+            "sample_count": len(ok_samples),
+            "fail_closed": fail_closed_count,
+            "inv": inv_total,
+            "oob": oob_total,
+            "total_domains": V744_PWRTELE_TOTAL_DOMAINS,
+            "min_valid_domains_observed": min((r["valid_domains"] for r in ok_samples), default=None),
+            "max_valid_domains_observed": max((r["valid_domains"] for r in ok_samples), default=None),
+            "pon_samples": sum(1 for r in ok_samples if r["pon_valid"]),
+            "smb_samples": sum(1 for r in ok_samples if r["smb_valid"]),
+            "fg_samples": sum(1 for r in ok_samples if r["fg_valid"]),
+            "vbat_min_mv": min(vbat_vals) if vbat_vals else None,
+            "vbat_max_mv": max(vbat_vals) if vbat_vals else None,
+            "max_poll": prev_poll,
+            "max_line_bytes_seen": max_line_seen,
+            "over_limit_lines": over_limit_lines,
+            "last_sample": ok_samples[-1] if ok_samples else None,
         },
         "evidence": evidence,
         "regressions": regressions,
@@ -1927,6 +2183,8 @@ def verify_log_bytes(
     min_v742_tsens_zones: int = 1,
     allow_v743_cpufreq_bypass: bool = False,
     min_v743_cpufreq_clusters: int = 1,
+    allow_v744_pwrtele_bypass: bool = False,
+    min_v744_pwrtele_domains: int = 1,
 ) -> dict[str, Any]:
     lines = _extract_lines(raw_bytes)
     window = _detect_window(lines, token)
@@ -1993,6 +2251,14 @@ def verify_log_bytes(
             boot_lines,
             allow_bypass=allow_v743_cpufreq_bypass,
             min_valid_clusters=min_v743_cpufreq_clusters,
+            max_line_bytes=max_line_bytes,
+        )
+
+    if "v744-pwrtele" in modes:
+        checks["pwrtele_v744"] = check_pwrtele_v744(
+            boot_lines,
+            allow_bypass=allow_v744_pwrtele_bypass,
+            min_valid_domains=min_v744_pwrtele_domains,
             max_line_bytes=max_line_bytes,
         )
 
@@ -2072,9 +2338,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src.add_argument("--run-dir", type=Path, help="Trial directory containing cycle-01/serial.raw.log")
     p.add_argument(
         "--mode",
-        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all"),
+        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all"),
         default="both",
         help="Verification mode (default: both)",
+    )
+    p.add_argument(
+        "--v744",
+        action="store_true",
+        help="Shorthand to include v744 F1 PM8998 PON + PMI8998 SMB2/FG3 telemetry check (upgrades default mode to v744-all)",
     )
     p.add_argument("--token", help="Optional 16-hex boot token to strictly bind LIVE..ACK")
     p.add_argument("--output", type=Path, help="Write full JSON report to this path")
@@ -2103,6 +2374,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-v742-tsens-zones", type=int, default=1)
     p.add_argument("--allow-v743-cpufreq-bypass", action="store_true")
     p.add_argument("--min-v743-cpufreq-clusters", type=int, default=1)
+    p.add_argument("--allow-v744-pwrtele-bypass", action="store_true")
+    p.add_argument("--min-v744-pwrtele-domains", type=int, default=1)
     return p
 
 
@@ -2136,8 +2409,17 @@ def main(argv: list[str] | None = None) -> int:
         modes = ("v743-cpufreq",)
     elif args.mode == "v743-all":
         modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq")
+    elif args.mode == "v744-pwrtele":
+        modes = ("v744-pwrtele",)
+    elif args.mode == "v744-all":
+        modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele")
     else:
         modes = (args.mode,)
+    if args.v744:
+        if args.mode == "both":
+            modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele")
+        elif "v744-pwrtele" not in modes:
+            modes = tuple(list(modes) + ["v744-pwrtele"])
     quiet_targets = tuple(t.strip() for t in args.quiet_targets.split(",") if t.strip())
     raw_bytes = log_path.read_bytes()
 
@@ -2166,6 +2448,8 @@ def main(argv: list[str] | None = None) -> int:
         min_v742_tsens_zones=args.min_v742_tsens_zones,
         allow_v743_cpufreq_bypass=args.allow_v743_cpufreq_bypass,
         min_v743_cpufreq_clusters=args.min_v743_cpufreq_clusters,
+        allow_v744_pwrtele_bypass=args.allow_v744_pwrtele_bypass,
+        min_v744_pwrtele_domains=args.min_v744_pwrtele_domains,
     )
 
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"

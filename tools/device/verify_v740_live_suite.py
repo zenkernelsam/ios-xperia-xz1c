@@ -267,6 +267,9 @@ def verify_ramcpu_round(
     enable_v743: bool = False,
     allow_v743_cpufreq_bypass: bool = False,
     min_v743_cpufreq_clusters: int = 1,
+    enable_v744: bool = False,
+    allow_v744_pwrtele_bypass: bool = False,
+    min_v744_pwrtele_domains: int = 1,
 ) -> dict[str, Any]:
     run_dir = run_dir.resolve()
     regressions: list[str] = []
@@ -302,12 +305,14 @@ def verify_ramcpu_round(
         regressions.extend(tok_errs)
 
     r1_modes_list = ["v740-periph"]
-    if enable_v741 or enable_v742 or enable_v743:
+    if enable_v741 or enable_v742 or enable_v743 or enable_v744:
         r1_modes_list.append("v741")
-    if enable_v742 or enable_v743:
+    if enable_v742 or enable_v743 or enable_v744:
         r1_modes_list.append("v742-tsens")
-    if enable_v743:
+    if enable_v743 or enable_v744:
         r1_modes_list.append("v743-cpufreq")
+    if enable_v744:
+        r1_modes_list.append("v744-pwrtele")
     r1_modes = tuple(r1_modes_list)
     periph_report = v740v.verify_log_bytes(
         raw_bytes,
@@ -321,6 +326,8 @@ def verify_ramcpu_round(
         min_v742_tsens_zones=min_v742_tsens_zones,
         allow_v743_cpufreq_bypass=allow_v743_cpufreq_bypass,
         min_v743_cpufreq_clusters=min_v743_cpufreq_clusters,
+        allow_v744_pwrtele_bypass=allow_v744_pwrtele_bypass,
+        min_v744_pwrtele_domains=min_v744_pwrtele_domains,
     )
     if periph_report["verdict"] != "PASS":
         regressions.extend(f"[v740-periph] {msg}" for msg in periph_report["regressions"])
@@ -376,6 +383,9 @@ def verify_gpu_turbo_round(
     enable_v743: bool = False,
     allow_v743_cpufreq_bypass: bool = False,
     min_v743_cpufreq_clusters: int = 1,
+    enable_v744: bool = False,
+    allow_v744_pwrtele_bypass: bool = False,
+    min_v744_pwrtele_domains: int = 1,
     round_name: str = "gpu_v740_turbo",
 ) -> dict[str, Any]:
     run_dir = run_dir.resolve()
@@ -412,12 +422,14 @@ def verify_gpu_turbo_round(
         regressions.extend(tok_errs)
 
     gpu_modes_list = ["v740-periph", "ux-turbo"]
-    if enable_v741 or enable_v742 or enable_v743:
+    if enable_v741 or enable_v742 or enable_v743 or enable_v744:
         gpu_modes_list.append("v741")
-    if enable_v742 or enable_v743:
+    if enable_v742 or enable_v743 or enable_v744:
         gpu_modes_list.append("v742-tsens")
-    if enable_v743:
+    if enable_v743 or enable_v744:
         gpu_modes_list.append("v743-cpufreq")
+    if enable_v744:
+        gpu_modes_list.append("v744-pwrtele")
     gpu_modes = tuple(gpu_modes_list)
     both_report = v740v.verify_log_bytes(
         raw_bytes,
@@ -436,6 +448,8 @@ def verify_gpu_turbo_round(
         min_v742_tsens_zones=min_v742_tsens_zones,
         allow_v743_cpufreq_bypass=allow_v743_cpufreq_bypass,
         min_v743_cpufreq_clusters=min_v743_cpufreq_clusters,
+        allow_v744_pwrtele_bypass=allow_v744_pwrtele_bypass,
+        min_v744_pwrtele_domains=min_v744_pwrtele_domains,
     )
     if both_report["verdict"] != "PASS":
         regressions.extend(f"[v740+ux-turbo] {msg}" for msg in both_report["regressions"])
@@ -677,6 +691,9 @@ def verify_selftest_brightness_round(
     enable_v743: bool = False,
     allow_v743_cpufreq_bypass: bool = False,
     min_v743_cpufreq_clusters: int = 1,
+    enable_v744: bool = False,
+    allow_v744_pwrtele_bypass: bool = False,
+    min_v744_pwrtele_domains: int = 1,
 ) -> dict[str, Any]:
     selftest_dir = selftest_dir.resolve()
     regressions: list[str] = []
@@ -895,12 +912,14 @@ def verify_selftest_brightness_round(
             regressions.append(f"selftest token {token} != serial.raw.log LIVE token {log_token}")
 
         eff_selftest_modes_list = list(selftest_modes)
-        if (enable_v741 or enable_v742 or enable_v743) and "v741" not in eff_selftest_modes_list:
+        if (enable_v741 or enable_v742 or enable_v743 or enable_v744) and "v741" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v741")
-        if (enable_v742 or enable_v743) and "v742-tsens" not in eff_selftest_modes_list:
+        if (enable_v742 or enable_v743 or enable_v744) and "v742-tsens" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v742-tsens")
-        if enable_v743 and "v743-cpufreq" not in eff_selftest_modes_list:
+        if (enable_v743 or enable_v744) and "v743-cpufreq" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v743-cpufreq")
+        if enable_v744 and "v744-pwrtele" not in eff_selftest_modes_list:
+            eff_selftest_modes_list.append("v744-pwrtele")
         eff_selftest_modes = tuple(eff_selftest_modes_list)
         periph_report = v740v.verify_log_bytes(
             raw_bytes,
@@ -915,6 +934,8 @@ def verify_selftest_brightness_round(
             min_v742_tsens_zones=min_v742_tsens_zones,
             allow_v743_cpufreq_bypass=allow_v743_cpufreq_bypass,
             min_v743_cpufreq_clusters=min_v743_cpufreq_clusters,
+            allow_v744_pwrtele_bypass=allow_v744_pwrtele_bypass,
+            min_v744_pwrtele_domains=min_v744_pwrtele_domains,
         )
         if periph_report["verdict"] != "PASS":
             regressions.extend(f"[selftest-periph] {msg}" for msg in periph_report["regressions"])
@@ -1154,6 +1175,30 @@ def build_reproducibility_draft(
             },
         }
 
+    if "gpu_v744_turbo" in rounds:
+        r7 = rounds["gpu_v744_turbo"]
+        b7_chk = (r7.get("v740_periph_ux_turbo_report") or {}).get("checks", {})
+        draft["rounds"]["round_7_gpu_v744_turbo"] = {
+            "verdict": r7.get("verdict"),
+            "run_dir": r7.get("run_dir"),
+            "token": r7.get("token"),
+            "log_bytes": r7.get("log_bytes"),
+            "log_sha256": r7.get("log_sha256"),
+            "results_result": r7.get("results_result"),
+            "results_reason": r7.get("results_reason"),
+            "final_state": r7.get("final_state"),
+            "dropped_zero": r7.get("dropped_zero"),
+            "dropped_line": r7.get("dropped_line"),
+            "gpu_telemetry": r7.get("gpu_telemetry"),
+            "v744_metrics": {k: v.get("metrics") for k, v in b7_chk.items()},
+            "return_evidence": {
+                "complete": (r7.get("return_evidence") or {}).get("complete"),
+                "reason": (r7.get("return_evidence") or {}).get("reason"),
+                "marker_positions": (r7.get("return_evidence") or {}).get("marker_positions"),
+                "final_reset_marker_seen": (r7.get("return_evidence") or {}).get("final_reset_marker_seen"),
+            },
+        }
+
     return draft
 
 
@@ -1192,6 +1237,12 @@ def verify_v740_live_suite(
     enable_v743: bool = False,
     allow_v743_cpufreq_bypass: bool = False,
     min_v743_cpufreq_clusters: int = 1,
+    v744_gpu_dir: Path | None = None,
+    v744_gpu_token: str | None = None,
+    require_v744_gpu: bool = False,
+    enable_v744: bool = False,
+    allow_v744_pwrtele_bypass: bool = False,
+    min_v744_pwrtele_domains: int = 1,
 ) -> dict[str, Any]:
     rounds: dict[str, dict[str, Any]] = {}
     regressions: list[str] = []
@@ -1210,6 +1261,9 @@ def verify_v740_live_suite(
             enable_v743=enable_v743,
             allow_v743_cpufreq_bypass=allow_v743_cpufreq_bypass,
             min_v743_cpufreq_clusters=min_v743_cpufreq_clusters,
+            enable_v744=enable_v744,
+            allow_v744_pwrtele_bypass=allow_v744_pwrtele_bypass,
+            min_v744_pwrtele_domains=min_v744_pwrtele_domains,
         )
         rounds["ramcpu_v740"] = r1
         regressions.extend(f"[ramcpu_v740] {msg}" for msg in r1["regressions"])
@@ -1232,6 +1286,9 @@ def verify_v740_live_suite(
             enable_v743=enable_v743,
             allow_v743_cpufreq_bypass=allow_v743_cpufreq_bypass,
             min_v743_cpufreq_clusters=min_v743_cpufreq_clusters,
+            enable_v744=enable_v744,
+            allow_v744_pwrtele_bypass=allow_v744_pwrtele_bypass,
+            min_v744_pwrtele_domains=min_v744_pwrtele_domains,
         )
         rounds["gpu_v740_turbo"] = r2
         regressions.extend(f"[gpu_v740_turbo] {msg}" for msg in r2["regressions"])
@@ -1255,6 +1312,9 @@ def verify_v740_live_suite(
             enable_v743=enable_v743,
             allow_v743_cpufreq_bypass=allow_v743_cpufreq_bypass,
             min_v743_cpufreq_clusters=min_v743_cpufreq_clusters,
+            enable_v744=enable_v744,
+            allow_v744_pwrtele_bypass=allow_v744_pwrtele_bypass,
+            min_v744_pwrtele_domains=min_v744_pwrtele_domains,
         )
         rounds["ui_selftest_settings_brightness"] = r3
         regressions.extend(f"[ui_selftest_settings_brightness] {msg}" for msg in r3["regressions"])
@@ -1320,6 +1380,32 @@ def verify_v740_live_suite(
         regressions.extend(f"[gpu_v743_turbo] {msg}" for msg in r6["regressions"])
     elif require_v743_gpu:
         regressions.append("[gpu_v743_turbo] required --v743-gpu-dir not provided")
+
+    if v744_gpu_dir is not None:
+        r7 = verify_gpu_turbo_round(
+            v744_gpu_dir,
+            explicit_token=v744_gpu_token,
+            allow_idle_skip_off=allow_idle_skip_off,
+            expect_safearea=expect_safearea,
+            require_glayout=require_glayout,
+            enable_v741=True,
+            require_v741_sleep_wake=require_v741_sleep_wake,
+            require_v741_hall_event=require_v741_hall_event,
+            enable_v742=True,
+            allow_v742_tsens_bypass=allow_v742_tsens_bypass,
+            min_v742_tsens_zones=min_v742_tsens_zones,
+            enable_v743=True,
+            allow_v743_cpufreq_bypass=allow_v743_cpufreq_bypass,
+            min_v743_cpufreq_clusters=min_v743_cpufreq_clusters,
+            enable_v744=True,
+            allow_v744_pwrtele_bypass=allow_v744_pwrtele_bypass,
+            min_v744_pwrtele_domains=min_v744_pwrtele_domains,
+            round_name="gpu_v744_turbo",
+        )
+        rounds["gpu_v744_turbo"] = r7
+        regressions.extend(f"[gpu_v744_turbo] {msg}" for msg in r7["regressions"])
+    elif require_v744_gpu:
+        regressions.append("[gpu_v744_turbo] required --v744-gpu-dir not provided")
 
     if not rounds:
         regressions.append("no round directories provided (specify --ramcpu-dir, --gpu-dir, and/or --selftest-dir)")
@@ -1417,6 +1503,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--allow-v743-cpufreq-bypass", action="store_true")
     p.add_argument("--min-v743-cpufreq-clusters", type=int, default=1)
+    p.add_argument("--v744-gpu-dir", type=Path, help="Optional Round 7 gpu-v744-turbo run directory")
+    p.add_argument("--v744-gpu-token", help="Optional 16-hex token for Round 7 v744 GPU")
+    p.add_argument("--require-v744-gpu", action="store_true", help="Fail if --v744-gpu-dir is omitted")
+    p.add_argument(
+        "--v744",
+        action="store_true",
+        help="Enable v744 F1 PM8998 PON + PMI8998 SMB2/FG3 PWRTELE + v743..v741 checks on all rounds",
+    )
+    p.add_argument("--allow-v744-pwrtele-bypass", action="store_true")
+    p.add_argument("--min-v744-pwrtele-domains", type=int, default=1)
     return p
 
 
@@ -1429,6 +1525,7 @@ def main(argv: list[str] | None = None) -> int:
         and args.v741_gpu_dir is None
         and args.v742_gpu_dir is None
         and args.v743_gpu_dir is None
+        and args.v744_gpu_dir is None
     ):
         print(
             json.dumps({"verdict": "FAIL", "error": "Provide at least one of --ramcpu-dir, --gpu-dir, --selftest-dir"}),
@@ -1471,6 +1568,12 @@ def main(argv: list[str] | None = None) -> int:
         enable_v743=args.v743,
         allow_v743_cpufreq_bypass=args.allow_v743_cpufreq_bypass,
         min_v743_cpufreq_clusters=args.min_v743_cpufreq_clusters,
+        v744_gpu_dir=args.v744_gpu_dir,
+        v744_gpu_token=args.v744_gpu_token,
+        require_v744_gpu=args.require_v744_gpu,
+        enable_v744=args.v744,
+        allow_v744_pwrtele_bypass=args.allow_v744_pwrtele_bypass,
+        min_v744_pwrtele_domains=args.min_v744_pwrtele_domains,
     )
 
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"

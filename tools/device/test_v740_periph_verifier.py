@@ -1008,6 +1008,144 @@ class TestV740PeriphVerifier(unittest.TestCase):
             self.assertEqual(p2["summary"]["total"], 13)
             self.assertTrue(p2["checks"]["cpufreq_v743"]["metrics"]["cpufreq_registered"])
 
+    def test_56_v744_pwrtele_nominal_and_partial_domains_pass(self) -> None:
+        base = [
+            (
+                "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1"
+                if l.startswith("SWEET PERIPH V740:")
+                else l
+            )
+            for l in make_golden_v740_lines()
+        ]
+        lines = base[:-1] + [
+            "SWEET PWRTELE V744: ok=1 m=7 pon=0x01/0x00/0x02 smb=05/00/00/01/00/20 u=08 fg=86%/4185mV/-320mA p=1",
+            "SWEET PWRTELE V744: ok=1 m=7 pon=0x01/0x00/0x02 smb=05/00/00/01/00/20 u=08 fg=86%/4178mV/-290mA p=7",
+            base[-1],
+        ]
+        rep = verifier.verify_log_bytes(
+            to_bytes(lines), modes=("v744-pwrtele",), min_v744_pwrtele_domains=3
+        )
+        self.assertEqual(rep["verdict"], "PASS", rep["regressions"])
+        m = rep["checks"]["pwrtele_v744"]["metrics"]
+        self.assertTrue(m["pwr_registered"])
+        self.assertEqual(m["sample_count"], 2)
+        self.assertEqual(m["inv"], 0)
+        self.assertEqual(m["oob"], 0)
+        self.assertEqual(m["pon_samples"], 2)
+        self.assertEqual(m["smb_samples"], 2)
+        self.assertEqual(m["fg_samples"], 2)
+        self.assertEqual(m["vbat_min_mv"], 4178)
+        self.assertEqual(m["vbat_max_mv"], 4185)
+        self.assertEqual(m["max_poll"], 7)
+
+        # Partial domains (m=5 -> PON + FG3, SMB2 na) passes default min=1, fails min=3.
+        partial = make_golden_v740_lines()[:-1] + [
+            "SWEET PWRTELE V744: ok=1 m=5 pon=0x01/0x00/0x02 smb=na fg=82%/4120mV/na p=1",
+            make_golden_v740_lines()[-1],
+        ]
+        self.assertEqual(
+            verifier.verify_log_bytes(to_bytes(partial), modes=("v744-pwrtele",))["verdict"], "PASS"
+        )
+        self.assertEqual(
+            verifier.verify_log_bytes(
+                to_bytes(partial), modes=("v744-pwrtele",), min_v744_pwrtele_domains=3
+            )["verdict"],
+            "FAIL",
+        )
+
+    def test_57_v744_pwrtele_faults_oob_mask_smb2_bypass_and_line_limit(self) -> None:
+        for desc, bad_lines in (
+            ("stopped", ["SWEET PWRTELE V744: stopped=1 streak=3 inv=3 oob=0"]),
+            ("err", ["SWEET PWRTELE V744: ok=0 err=no_valid_domain"]),
+            ("bad_mask", ["SWEET PWRTELE V744: ok=1 m=3 pon=0x01/0x00/0x02 smb=05/00/00/01/00/20 u=08 fg=86%/4185mV/-320mA p=1"]),
+            ("dead_pon", ["SWEET PWRTELE V744: ok=1 m=7 pon=0xff/0xff/0xff smb=05/00/00/01/00/20 u=08 fg=86%/4185mV/-320mA p=1"]),
+            ("smb2_hard_err", ["SWEET PWRTELE V744: ok=1 m=7 pon=0x01/0x00/0x02 smb=05/01/00/01/00/20 u=08 fg=86%/4185mV/-320mA p=1"]),
+            ("oob_vbat", ["SWEET PWRTELE V744: ok=1 m=7 pon=0x01/0x00/0x02 smb=05/00/00/01/00/20 u=08 fg=86%/5500mV/-320mA p=1"]),
+            ("oob_soc", ["SWEET PWRTELE V744: ok=1 m=7 pon=0x01/0x00/0x02 smb=05/00/00/01/00/20 u=08 fg=105%/4185mV/-320mA p=1"]),
+            (
+                "non_monotonic_poll",
+                [
+                    "SWEET PWRTELE V744: ok=1 m=7 pon=0x01/0x00/0x02 smb=05/00/00/01/00/20 u=08 fg=86%/4185mV/-320mA p=4",
+                    "SWEET PWRTELE V744: ok=1 m=7 pon=0x01/0x00/0x02 smb=05/00/00/01/00/20 u=08 fg=86%/4185mV/-320mA p=4",
+                ],
+            ),
+            (
+                "over_180b",
+                [
+                    "SWEET PWRTELE V744: ok=1 m=7 pon=0x01/0x00/0x02 smb=05/00/00/01/00/20 u=08 fg=86%/4185mV/-320mA p=1 "
+                    + ("x" * 100)
+                ],
+            ),
+        ):
+            with self.subTest(desc=desc):
+                lines = make_golden_v740_lines()[:-1] + bad_lines + [make_golden_v740_lines()[-1]]
+                rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v744-pwrtele",))
+                self.assertEqual(rep["verdict"], "FAIL")
+
+        # Bypass semantics
+        byp = make_golden_v740_lines()[:-1] + [
+            "boot-args: sweetpwrtele=0",
+            "SWEET PWRTELE V744: bypassed=1 arg=sweetpwrtele=0",
+            make_golden_v740_lines()[-1],
+        ]
+        self.assertEqual(
+            verifier.verify_log_bytes(to_bytes(byp), modes=("v744-pwrtele",))["verdict"], "FAIL"
+        )
+        self.assertEqual(
+            verifier.verify_log_bytes(
+                to_bytes(byp), modes=("v744-pwrtele",), allow_v744_pwrtele_bypass=True
+            )["verdict"],
+            "PASS",
+        )
+
+    def test_58_v744_cli_modes_and_v744_shorthand(self) -> None:
+        base = [
+            (
+                "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1"
+                if l.startswith("SWEET PERIPH V740:")
+                else l
+            )
+            for l in make_golden_combined_lines()
+        ]
+        lines = base[:-1] + [
+            "SWEET FB: display off",
+            "SWEET FB BL SYNC: off=1 rc=0 duty=0 sleeps=1 wakes=0 faults=0",
+            "SWEET FB: display on",
+            "SWEET FB BL SYNC: off=0 rc=0 duty=1024 sleeps=1 wakes=1 faults=0",
+            "SWEET HALL V741: lid=1 trans=1 poll_ok=4 cfg=0x00000003 io=0x00000000",
+            "SWEET TSENS V742: ok=1 v=20/20 cpu=48.7 gpu=44.2 max=51.3 hw=2.3/2.3 poll=1 inv=0 oob=0",
+            "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2457MHz(L=128,d=1) lock=3 poll=1 inv=0 oob=0",
+            "SWEET PWRTELE V744: ok=1 m=7 pon=0x01/0x00/0x02 smb=05/00/00/01/00/20 u=08 fg=86%/4185mV/-320mA p=1",
+            base[-1],
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            log_p = Path(td) / "v744.raw.log"
+            log_p.write_bytes(to_bytes(lines))
+            buf1 = io.StringIO()
+            with redirect_stdout(buf1):
+                rc1 = verifier.main(["--log", str(log_p), "--mode", "v744-pwrtele", "--min-v744-pwrtele-domains", "3"])
+            self.assertEqual(rc1, 0)
+            p1 = json.loads(buf1.getvalue())
+            self.assertEqual(p1["verdict"], "PASS")
+            self.assertEqual(p1["summary"]["total"], 2)
+
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = verifier.main([
+                    "--log", str(log_p),
+                    "--v744",
+                    "--require-v741-sleep-wake",
+                    "--require-v741-hall-event",
+                    "--min-v742-tsens-zones", "20",
+                    "--min-v743-cpufreq-clusters", "2",
+                    "--min-v744-pwrtele-domains", "3",
+                ])
+            self.assertEqual(rc2, 0)
+            p2 = json.loads(buf2.getvalue())
+            self.assertEqual(p2["verdict"], "PASS")
+            self.assertEqual(p2["summary"]["total"], 14)
+            self.assertTrue(p2["checks"]["pwrtele_v744"]["metrics"]["pwr_registered"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -787,6 +787,94 @@ class TestVerifyV740LiveSuite(unittest.TestCase):
         self.assertEqual(parsed["verdict"], "PASS")
         self.assertEqual(parsed["summary"]["rounds_passed"], 1)
 
+    def _make_good_r7_v744(self, extra_v744: list[str] | None = None) -> Path:
+        tok_r7 = "d7e4a921bc38f012"
+        v744_lines = extra_v744 if extra_v744 is not None else [
+            "SWEET FB: display off",
+            "SWEET FB BL SYNC: off=1 rc=0 duty=0 sleeps=1 wakes=0 faults=0",
+            "SWEET FB: display on",
+            "SWEET FB BL SYNC: off=0 rc=0 duty=1024 sleeps=1 wakes=1 faults=0",
+            "SWEET HALL V741: lid=1 trans=1 poll_ok=4 cfg=0x00000003 io=0x00000000",
+            "SWEET TSENS V742: ok=1 v=20/20 cpu=46.1 gpu=41.8 max=48.9 hw=2.3/2.3 poll=1 inv=0 oob=0",
+            "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2457MHz(L=128,d=1) lock=3 poll=1 inv=0 oob=0",
+            "SWEET PWRTELE V744: ok=1 m=7 pon=0x01/0x00/0x02 smb=05/00/00/01/00/20 u=08 fg=86%/4185mV/-320mA p=1",
+            "SWEET PWRTELE V744: ok=1 m=7 pon=0x01/0x00/0x02 smb=05/00/00/01/00/20 u=08 fg=86%/4180mV/-310mA p=7",
+        ]
+        base = [
+            (
+                "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1"
+                if l.startswith("SWEET PERIPH V740:")
+                else l
+            )
+            for l in _base_v740_periph_lines(tok_r7)
+        ]
+        lines = base + _ux_turbo_lines() + v744_lines + _four_phase_return_lines(tok_r7)
+        return _write_trial_dir(self.tmp / "gpu-v744-turbo-r1", tok_r7, lines)
+
+    def test_33_v744_seventh_round_pass_and_repro_draft(self) -> None:
+        r7 = self._make_good_r7_v744()
+        rep = suite.verify_v740_live_suite(
+            v744_gpu_dir=r7,
+            require_v744_gpu=True,
+            require_v741_sleep_wake=True,
+            require_v741_hall_event=True,
+            min_v742_tsens_zones=20,
+            min_v743_cpufreq_clusters=2,
+            min_v744_pwrtele_domains=3,
+        )
+        self.assertEqual(rep["verdict"], "PASS", rep["regressions"])
+        self.assertEqual(rep["summary"]["rounds_passed"], 1)
+        draft = suite.build_reproducibility_draft(rep, date_str="2026-12-09")
+        self.assertIn("round_7_gpu_v744_turbo", draft["rounds"])
+        m = draft["rounds"]["round_7_gpu_v744_turbo"]["v744_metrics"]["pwrtele_v744"]
+        self.assertEqual(m["fail_closed"], 0)
+        self.assertEqual(m["inv"], 0)
+        self.assertEqual(m["oob"], 0)
+        self.assertEqual(m["max_valid_domains_observed"], 3)
+        self.assertEqual(m["vbat_max_mv"], 4185)
+
+    def test_34_v744_flag_intercepts_missing_pwrtele_stopped_and_oob(self) -> None:
+        r6_no_pwr = self._make_good_r6_v743()
+        rep_miss = suite.verify_v740_live_suite(gpu_dir=r6_no_pwr, enable_v744=True)
+        self.assertEqual(rep_miss["verdict"], "FAIL")
+        self.assertTrue(any("SWEET PWRTELE V744" in msg for msg in rep_miss["regressions"]))
+
+        r7_stop = self._make_good_r7_v744([
+            "SWEET TSENS V742: ok=1 v=20/20 cpu=46.1 gpu=41.8 max=48.9 hw=2.3/2.3 poll=1 inv=0 oob=0",
+            "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2457MHz(L=128,d=1) lock=3 poll=1 inv=0 oob=0",
+            "SWEET PWRTELE V744: stopped=1 streak=3 inv=3 oob=0",
+        ])
+        rep_stop = suite.verify_v740_live_suite(v744_gpu_dir=r7_stop)
+        self.assertEqual(rep_stop["verdict"], "FAIL")
+        self.assertTrue(any("fail-closed stopped" in msg for msg in rep_stop["regressions"]))
+
+        r7_oob = self._make_good_r7_v744([
+            "SWEET TSENS V742: ok=1 v=20/20 cpu=46.1 gpu=41.8 max=48.9 hw=2.3/2.3 poll=1 inv=0 oob=0",
+            "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2457MHz(L=128,d=1) lock=3 poll=1 inv=0 oob=0",
+            "SWEET PWRTELE V744: ok=1 m=7 pon=0x01/0x00/0x02 smb=05/00/00/01/00/20 u=08 fg=86%/5600mV/-320mA p=1",
+        ])
+        rep_oob = suite.verify_v740_live_suite(v744_gpu_dir=r7_oob)
+        self.assertEqual(rep_oob["verdict"], "FAIL")
+        self.assertTrue(any("vbat=5600mV" in msg for msg in rep_oob["regressions"]))
+
+    def test_35_v744_cli_flag_entrypoint(self) -> None:
+        r7 = self._make_good_r7_v744()
+        out_buf = io.StringIO()
+        with redirect_stdout(out_buf):
+            rc = suite.main([
+                "--gpu-dir", str(r7),
+                "--v744",
+                "--require-v741-sleep-wake",
+                "--require-v741-hall-event",
+                "--min-v742-tsens-zones", "20",
+                "--min-v743-cpufreq-clusters", "2",
+                "--min-v744-pwrtele-domains", "3",
+            ])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out_buf.getvalue())
+        self.assertEqual(parsed["verdict"], "PASS")
+        self.assertEqual(parsed["summary"]["rounds_passed"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

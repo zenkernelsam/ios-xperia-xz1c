@@ -1,0 +1,40 @@
+# Read-only /dev/sglram/gallium.cfg — Stage 6 (Stage 5 28 procs + 4 Stock Apps = 32/32 slots)
+# Safe bounds: <= 4096 B, <= 32 processes, <= 63 B/name ([A-Za-z0-9._-]), 0 cmdline bytes added
+# Compatible with v741..v743-r2 sgallium=3 (0 kernel rebuild required, 32/32 kernel cap filled)
+version=1
+default_backend=gles
+# Stage 3/4 validated wallpaper, compositor & core apps (9)
+AegirPoster
+PosterBoard
+CollectionsPoster
+PaperBoard
+SpringBoard
+Preferences
+MobileSafari
+MobileSlideShow
+Camera
+# Stage 5 built-in iOS 16 system apps (19)
+MobileSMS
+MobileMail
+MobileCal
+MobileNotes
+MobileTimer
+Calculator
+Contacts
+Weather
+Maps
+Files
+Tips
+Reminders
+Stocks
+Compass
+VoiceMemos
+Health
+Books
+Music
+AppStore
+# Stage 6 newly admitted offline-safe stock apps (4: completes 4/4 Dock + Page 2 UIKit/CoreImage)
+MobilePhone
+Freeform
+Passbook
+Shortcuts
