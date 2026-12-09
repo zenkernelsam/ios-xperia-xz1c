@@ -1,0 +1,410 @@
+{
+  "report_id": "v748-ram-r17-stage7-actual-observation-20261209",
+  "date": "2026-12-09",
+  "device": {
+    "model": "Sony Xperia XZ1 Compact (lilac / SO-02K)",
+    "serial": "BH905ND69G",
+    "vid": "0x1209",
+    "pid": "0x0001",
+    "max_cycles": 1,
+    "expected_pon": "0x06"
+  },
+  "commits": {
+    "baseline": "baf81835642b7fa44fbafb57944f94461c56292e",
+    "tools_observe_540": "fa4147896cbdc529a7d7722956b73f106474dabb"
+  },
+  "artifacts": {
+    "kernel_path": "build/v748-kernel-20261209/kernel.v748.macho",
+    "ram_package_path": "build/gallium-m15-r17-stage7-20261209/ram-r17-stage7"
+  },
+  "verifiers": {
+    "verify_v740_live_suite_v748_f1_f2": "reproducibility/v748-ram-r17-stage7-verdict-20261209.json",
+    "verify_v740_live_suite_v748_f1_f3": "reproducibility/v748-ram-r17-stage7-r3-verdict-20261209.json",
+    "compare_stage5_flights_json": "reproducibility/v748-ram-r17-vs-v747-r17-compare-20261209.json",
+    "compare_stage5_flights_md": "reproducibility/v748-ram-r17-vs-v747-r17-compare-20261209.md",
+    "r2_selftest_report": "reproducibility/v748-ram-r17-stage7-r2-selftest-report-20261209.json",
+    "r3_selftest_report": "reproducibility/v748-ram-r17-stage7-r3-selftest-report-20261209.json"
+  },
+  "summary_findings": {
+    "all_controller_pass": true,
+    "all_fastboot_healthy": true,
+    "test4_errors": 0,
+    "v748_vadc_live_verified_all_flights": true,
+    "r2_selftest_verdict": "FAIL",
+    "r2_selftest_playbook": "v8_stage7_apps_round2_weather_files",
+    "r3_selftest_verdict": "PASS",
+    "r3_selftest_playbook": "v7_display_sleep_wake_wled_vsync",
+    "verify_f1_f2_verdict": "PASS",
+    "verify_f1_f3_verdict": "PASS",
+    "compare_stage5_flights_status": "REGRESSION_CRITICAL_SELFTEST_ONLY",
+    "compare_stage5_flights_critical": 3,
+    "compare_stage5_flights_warnings": 0
+  },
+  "flights": {
+    "r1_ramcpu_v748_ram_r17": {
+      "run_dir": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\wave7-v748-20261209-f1",
+      "token": "d33cf8871bfefbdc",
+      "trial_img_sha256": "b728ead9cff8060f525ade9f1b7065db72add5780b9e4108075f78fc4a56a5c4",
+      "controller_verdict": "PASS",
+      "controller_reason": "GOALS_STABLE",
+      "return_complete": true,
+      "return_reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "reset_to_fastboot_seconds": 40.79700000002049,
+      "fastboot_returned": true,
+      "vadc_samples": 8,
+      "vadc_first": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/7a/04b3 p=1 d=0/0",
+      "vadc_last": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/7a/04bd p=31",
+      "vermeer_last": "VERMEER DEBUG: K70DBG004 events=3774 tx=319036 rx=36 log=319036 dropped=0",
+      "selftest": null
+    },
+    "r2_r4_v748_ram_r17_stage7_apps_r2": {
+      "run_dir": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\wave7-v748-20261209-f2-r4",
+      "token": "90f97de452776c52",
+      "trial_img_sha256": "e59105c47ea29b400d17bc72a287d6f176e1cd229df8b0dc0398f93e48937960",
+      "controller_verdict": "PASS",
+      "controller_reason": "GOALS_STABLE",
+      "return_complete": true,
+      "return_reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "reset_to_fastboot_seconds": 40.78099999995902,
+      "fastboot_returned": true,
+      "vadc_samples": 24,
+      "vadc_first": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/7a/04b6 p=1 d=0/0",
+      "vadc_last": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/fa/04be p=103",
+      "vermeer_last": "VERMEER DEBUG: K70DBG004 events=5965 tx=2112549 rx=60 log=2117270 dropped=0",
+      "selftest": {
+        "harness_version": 8,
+        "playbook": "v8_stage7_apps_round2_weather_files",
+        "token": "90f97de452776c52",
+        "device_binding": {
+          "serial": "BH905ND69G",
+          "com_port": "COM17",
+          "vid": "0x1209",
+          "pid": "0x0001",
+          "max_cycles": 1,
+          "expected_pon": "0x06"
+        },
+        "commands_sent": [
+          "key 3 80",
+          "key 3 80",
+          "frame",
+          "swipe 620 640 100 640 400",
+          "tap 94 170 80",
+          "frame",
+          "key 3 80",
+          "key 3 80",
+          "swipe 620 640 100 640 400",
+          "tap 448 542 80",
+          "frame",
+          "key 3 80",
+          "key 3 80",
+          "frame"
+        ],
+        "frames": {
+          "home_before": {
+            "file": "scanout-01-home_before.png",
+            "bytes": 318333,
+            "sha256": "5ee83885e3ed4982f39100662415e81081549bcc6aa8d764f0ed18f67f31db52",
+            "width": 720,
+            "height": 1280,
+            "mode": "RGB",
+            "valid": true
+          },
+          "app1_opened": {
+            "file": "scanout-02-app1_opened.png",
+            "bytes": 200914,
+            "sha256": "9930442ee1080ccd72427e858310640a54f45ffa9efd8be9c3c84d487297b9eb",
+            "width": 720,
+            "height": 1280,
+            "mode": "RGB",
+            "valid": true
+          },
+          "app2_opened": {
+            "file": "scanout-03-app2_opened.png",
+            "bytes": 200948,
+            "sha256": "0416ef93366a0e590ffcb4f68c914a9292d6f022b371102a510f9cd8317053ac",
+            "width": 720,
+            "height": 1280,
+            "mode": "RGB",
+            "valid": true
+          },
+          "home_after": {
+            "file": "scanout-04-home_after.png",
+            "bytes": 200884,
+            "sha256": "04f95bbea50dab2a7df0c43527dbca7dff9b395f374d7cde47e210c995b59a6f",
+            "width": 720,
+            "height": 1280,
+            "mode": "RGB",
+            "valid": true
+          }
+        },
+        "visual_checks": {
+          "home_before_vs_app1_opened_diff_pct": 99.96,
+          "home_before_vs_app1_opened_min_diff_pct": 5.0,
+          "home_before_vs_app2_opened_diff_pct": 99.96,
+          "home_before_vs_app2_opened_min_diff_pct": 5.0,
+          "app1_opened_vs_app2_opened_diff_pct": 0.07,
+          "app1_opened_vs_app2_opened_min_diff_pct": 5.0,
+          "home_before_vs_home_after_diff_pct": 99.96,
+          "home_before_vs_home_after_similarity_pct": 0.04,
+          "home_before_vs_home_after_min_similarity_pct": 85.0,
+          "home_before_nonblack_pct": 99.95,
+          "home_before_min_nonblack_pct": 5.0,
+          "app1_opened_nonblack_pct": 99.2,
+          "app1_opened_min_nonblack_pct": 5.0,
+          "app2_opened_nonblack_pct": 99.2,
+          "app2_opened_min_nonblack_pct": 5.0,
+          "home_after_nonblack_pct": 99.2,
+          "home_after_min_nonblack_pct": 5.0
+        },
+        "failures": [
+          "app1_opened_vs_app2_opened_diff_below_threshold (0.07% < 5.0%)",
+          "home_before_vs_home_after_similarity_below_threshold (0.04% < 85.0%)"
+        ],
+        "contact_sheet": "selftest_contact_sheet.png",
+        "verdict": "FAIL",
+        "metal_m7_sys": {
+          "line_count": 2,
+          "modes_seen": [
+            "gallium"
+          ],
+          "processes": [
+            "SpringBoard",
+            "backboardd"
+          ],
+          "active_gallium_processes": [],
+          "total_sc_g": 0,
+          "total_sc_fb": 0,
+          "total_sr_g": 0,
+          "total_sr_fb": 1,
+          "total_fb_sum": 1,
+          "by_process": {
+            "SpringBoard": {
+              "mode": "gallium",
+              "sc_g": 0,
+              "sc_fb": 0,
+              "sr_g": 0,
+              "sr_fb": 1,
+              "fb": {
+                "air": 1,
+                "vdesc": 0,
+                "fmt": 0,
+                "mrt": 0,
+                "msaa": 0,
+                "sten": 0,
+                "inst": 0,
+                "other": 0
+              },
+              "fb_total": 1,
+              "samples": 1
+            },
+            "backboardd": {
+              "mode": "gallium",
+              "sc_g": 0,
+              "sc_fb": 0,
+              "sr_g": 0,
+              "sr_fb": 0,
+              "fb": {
+                "air": 0,
+                "vdesc": 0,
+                "fmt": 0,
+                "mrt": 0,
+                "msaa": 0,
+                "sten": 0,
+                "inst": 0,
+                "other": 0
+              },
+              "fb_total": 0,
+              "samples": 1
+            }
+          },
+          "records": [
+            {
+              "mode": "gallium",
+              "proc": "SpringBoard",
+              "sc_g": 0,
+              "sc_fb": 0,
+              "sr_g": 0,
+              "sr_fb": 1,
+              "fb": {
+                "air": 1,
+                "vdesc": 0,
+                "fmt": 0,
+                "mrt": 0,
+                "msaa": 0,
+                "sten": 0,
+                "inst": 0,
+                "other": 0
+              },
+              "fb_total": 1
+            },
+            {
+              "mode": "gallium",
+              "proc": "backboardd",
+              "sc_g": 0,
+              "sc_fb": 0,
+              "sr_g": 0,
+              "sr_fb": 0,
+              "fb": {
+                "air": 0,
+                "vdesc": 0,
+                "fmt": 0,
+                "mrt": 0,
+                "msaa": 0,
+                "sten": 0,
+                "inst": 0,
+                "other": 0
+              },
+              "fb_total": 0
+            }
+          ]
+        },
+        "crash_checks": {
+          "panic_count": 0,
+          "fatal_signal_count": 0,
+          "ui_fatal_crash_count": 0,
+          "ui_fatal_crash_procs": [],
+          "non_ui_fatal_crash_count": 0,
+          "non_ui_sig9_count": 41,
+          "post_ack_crash_count": 0,
+          "reportcrash_exec_count": 4,
+          "reportcrash_aks_count": 0,
+          "total_crashes": 0,
+          "panic_lines": [],
+          "fatal_signal_lines": [],
+          "ui_fatal_crash_lines": [],
+          "non_ui_fatal_crash_lines": [],
+          "post_ack_crash_lines": [],
+          "reportcrash_exec_lines": [
+            "exec ReportCrash",
+            "exec ReportCrash",
+            "exec ReportCrash",
+            "exec ReportCrash"
+          ],
+          "reportcrash_aks_lines": []
+        }
+      }
+    },
+    "r3_r2_v748_ram_r17_stage7_sleep_wake": {
+      "run_dir": "C:\\Users\\CISCOH~1\\AppData\\Local\\Temp\\wave7-v748-20261209-f3-r2",
+      "token": "7fd163c7bd280167",
+      "trial_img_sha256": "463e59d73232523d9916fb6b669fbc7fa454b69683e54b62d661d02941506b8f",
+      "controller_verdict": "PASS",
+      "controller_reason": "GOALS_STABLE",
+      "return_complete": true,
+      "return_reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "reset_to_fastboot_seconds": 40.85899999993853,
+      "fastboot_returned": true,
+      "vadc_samples": 16,
+      "vadc_first": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/7a/04b7 p=1 d=0/0",
+      "vadc_last": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/7a/04bf p=61",
+      "vermeer_last": "VERMEER DEBUG: K70DBG004 events=5958 tx=2047901 rx=60 log=2052622 dropped=0",
+      "selftest": {
+        "harness_version": 8,
+        "playbook": "v7_display_sleep_wake_wled_vsync",
+        "token": "7fd163c7bd280167",
+        "device_binding": {
+          "serial": "BH905ND69G",
+          "com_port": "COM17",
+          "vid": "0x1209",
+          "pid": "0x0001",
+          "max_cycles": 1,
+          "expected_pon": "0x06"
+        },
+        "commands_sent": [
+          "key 3 80",
+          "key 3 80",
+          "frame",
+          "key 0 80",
+          "key 0 80",
+          "key 3 80",
+          "key 3 80",
+          "frame"
+        ],
+        "frames": {
+          "home_before": {
+            "file": "scanout-01-home_before.png",
+            "bytes": 316867,
+            "sha256": "3ea2e4157912634ed9166b231e1c4d3ff9e014c6aabd081dcdcf3ed4c428e130",
+            "width": 720,
+            "height": 1280,
+            "mode": "RGB",
+            "valid": true
+          },
+          "after_wake": {
+            "file": "scanout-02-after_wake.png",
+            "bytes": 320580,
+            "sha256": "f3d37f3bad3d4b77dd680a94ebd6ece0cd0f0a6dd63c968bff5f942c471b5716",
+            "width": 720,
+            "height": 1280,
+            "mode": "RGB",
+            "valid": true
+          }
+        },
+        "visual_checks": {
+          "home_before_vs_after_wake_diff_pct": 0.13,
+          "home_before_vs_after_wake_similarity_pct": 99.87,
+          "home_before_vs_after_wake_min_similarity_pct": 85.0,
+          "home_before_nonblack_pct": 99.95,
+          "home_before_min_nonblack_pct": 5.0,
+          "after_wake_nonblack_pct": 99.95,
+          "after_wake_min_nonblack_pct": 5.0
+        },
+        "failures": [],
+        "contact_sheet": "selftest_contact_sheet.png",
+        "verdict": "PASS",
+        "display_sleep_wake": {
+          "display_off_count": 1,
+          "display_on_count": 2,
+          "sync_event_count": 2,
+          "sleep_sync_ok": 1,
+          "wake_sync_ok": 1,
+          "sync_faults": 0,
+          "wled_off_and_wake_verified": true,
+          "vsync_downclock_observed": false,
+          "vsync_downclock_lines": [],
+          "sync_events": [
+            {
+              "off": 1,
+              "rc": 0,
+              "duty": 0,
+              "sleeps": 1,
+              "wakes": 0,
+              "faults": 0
+            },
+            {
+              "off": 0,
+              "rc": 0,
+              "duty": 1024,
+              "sleeps": 1,
+              "wakes": 1,
+              "faults": 0
+            }
+          ]
+        },
+        "crash_checks": {
+          "panic_count": 0,
+          "fatal_signal_count": 0,
+          "ui_fatal_crash_count": 0,
+          "ui_fatal_crash_procs": [],
+          "non_ui_fatal_crash_count": 0,
+          "non_ui_sig9_count": 41,
+          "post_ack_crash_count": 0,
+          "reportcrash_exec_count": 3,
+          "reportcrash_aks_count": 0,
+          "total_crashes": 0,
+          "panic_lines": [],
+          "fatal_signal_lines": [],
+          "ui_fatal_crash_lines": [],
+          "non_ui_fatal_crash_lines": [],
+          "post_ack_crash_lines": [],
+          "reportcrash_exec_lines": [
+            "exec ReportCrash",
+            "exec ReportCrash",
+            "exec ReportCrash"
+          ],
+          "reportcrash_aks_lines": []
+        }
+      }
+    }
+  }
+}
