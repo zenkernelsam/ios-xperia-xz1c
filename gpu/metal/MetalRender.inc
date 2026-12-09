@@ -482,7 +482,7 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
             if(gcr!=SWEET_MG_OK || !_galliumProgram){_galliumProgram=nullptr;reason=SWEET_MG_FB_AIR;}
         }else if(reason==SWEET_MG_FB_NONE){reason=SWEET_MG_FB_OTHER;gcr=-1;}else{gcr=-(int)reason;}
         if(!_galliumProgram){
-            uint32_t fb_fmt=0u;for(unsigned ci=0;ci<8u;++ci){if((config.color_mask&(1u<<ci)) && config.color_formats[ci]){fb_fmt=config.color_formats[ci];break;}}
+            uint32_t fb_fmt=0u;for(unsigned ci=0;ci<8u;++ci){if(!(config.color_mask&(1u<<ci)))continue;uint32_t cf=ci?config.colors[ci-1u].format:config.format;if(cf){fb_fmt=cf;break;}}
             sweet_metal_m7_fb_maybe_log('R',gcr,fb_fmt,vertex->_name.UTF8String,fragment->_name.UTF8String,message);
             sweet_metal_sys_record_fallback(&g_sweet_metal_sys_counters,false,reason);sweet_metal_sys_maybe_log();
         }
@@ -835,8 +835,6 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
         [NSException raise:NSInternalInconsistencyException format:@"Metal resolve command buffer not writable"];
     _ended=YES;[_vertexBuffers removeAllObjects];[_fragmentBuffers removeAllObjects];[_vertexTextures removeAllObjects];[_fragmentTextures removeAllObjects];[_vertexSamplers removeAllObjects];[_fragmentSamplers removeAllObjects];[_pipeline release];_pipeline=nil;[_target release];_target=nil;[_targets release];_targets=nil;[_depthTarget release];_depthTarget=nil;[_stencilTarget release];_stencilTarget=nil;[_memorylessBindings release];_memorylessBindings=nil;[_resolveOperations release];_resolveOperations=nil;[_commands finishEncoder];
 }
-- (void)doesNotRecognizeSelector:(SEL)selector
-{fprintf(stderr,"SWEET METAL missing class=render_encoder selector=%s original_exception=1\n",sel_getName(selector));[super doesNotRecognizeSelector:selector];}
 @end
 static id<MTLRenderCommandEncoder> create_render_encoder(SweetMTLCommandBuffer *commands,MTLRenderPassDescriptor *descriptor)
 {return [[[SweetMTLRenderEncoder alloc] initWithCommands:commands descriptor:descriptor] autorelease];}

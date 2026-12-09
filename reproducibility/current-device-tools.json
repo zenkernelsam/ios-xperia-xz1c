@@ -419,7 +419,7 @@
     "gpu/metal/MetalQueueState.h": "9c0d6d7e3f8a168610a43f607a5aabeb6d062d271330e040fc1b06b09f21afb4",
     "gpu/metal/MetalResources.h": "d5d165451738ef08c8eccd6a6d774d73f32902c4d3dc08961d450b53c88a7756",
     "gpu/metal/MetalResources.mm": "842f9a23138a40bc03da678fd76b26eea42aa40696953ebf9e0293dbc156438d",
-    "gpu/metal/MetalRender.inc": "590d428cdf121c8d008afa87a125031c26d5b38c279b8c245f06ff0baaea568c",
+    "gpu/metal/MetalRender.inc": "7c333f232855ac0f0da79dd0266e53b5b9fc48ece0d690786c58de339cf767a9",
     "gpu/metal/MetalTextureRules.h": "e92801c17ca3cd26ce1346f5d7fd340f5af1995ba4260f941e095a8dec17d880",
     "gpu/metal/air/fixtures/render.air.ll": "a87e43dba485a69e16df6f80c7c38deee0434968d9a0d4b281928fc0036df606",
     "gpu/diagnostics/MetalRenderProbe.h": "5e4565c03fc01faa787604dfc1a6a8670fe77a8dfec9d769322064c57c387547",
