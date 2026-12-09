@@ -57,6 +57,8 @@ V747_PMICGPIO_MAX_MASK = 3
 V747_PMICGPIO_TOTAL_DOMAINS = 2
 V748_VADC_MAX_MASK = 3
 V748_VADC_TOTAL_DOMAINS = 2
+V749_TEMPALARM_MAX_MASK = 7
+V749_TEMPALARM_TOTAL_DOMAINS = 3
 DEFAULT_QUIET_TARGETS = (
     "fairplayd.H2",
     "bluetoothd",
@@ -76,7 +78,7 @@ RE_LOOP_ACK = re.compile(r"^SWEET LOOP ACK FASTBOOT token=([0-9a-f]{16})\b")
 # 0001: Peripheral IOKit services
 RE_PERIPH_V740 = re.compile(
     r"SWEET PERIPH V740: dt_hap=(\d+) hap=(\d+) rgb=(\d+) hall=(\d+)"
-    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?(?:\s+rtc=(\d+))?(?:\s+vreg=(\d+))?(?:\s+pmicgpio=(\d+))?(?:\s+vadc=(\d+))?\b"
+    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?(?:\s+rtc=(\d+))?(?:\s+vreg=(\d+))?(?:\s+pmicgpio=(\d+))?(?:\s+vadc=(\d+))?(?:\s+tempalarm=(\d+))?\b"
 )
 RE_HAP_SVC = re.compile(
     r"SWEET HAP SVC: ms=(\d+) vm=0x([0-9a-fA-F]+) rc=(-?\d+) total=(\d+) rl=(\d+)\b"
@@ -302,6 +304,25 @@ RE_VADC_V748_ERR = re.compile(
 )
 RE_CMDLINE_VADC_OFF = re.compile(r"(?:^|\s)sweetvadc=0(?:\s|$)")
 
+# v749 F1: LilacPmicTempAlarmService PM8998 + PMI8998 + PM8005 Temp-Alarm read-only SPMI Observer
+RE_TEMPALARM_V749_OK = re.compile(
+    r"SWEET TEMPALARM V749: ok=1 m=(\d+) "
+    r"pm=(na|([01])/([0-3])/([01])/(\d+)) "
+    r"pmi=(na|([01])/([0-3])/([01])/(\d+)) "
+    r"pm8005=(na|([01])/([0-3])/([01])/(\d+)) "
+    r"p=(\d+)(?:\s+d=(\d+)/(\d+)/(\d+))?\b"
+)
+RE_TEMPALARM_V749_BYPASSED = re.compile(
+    r"SWEET TEMPALARM V749: bypassed=1 arg=sweettempalarm=0\b"
+)
+RE_TEMPALARM_V749_STOPPED = re.compile(
+    r"SWEET TEMPALARM V749: stopped=1 streak=(\d+) inv=(\d+) oob=(\d+)(?:\s+d=(\d+)/(\d+)/(\d+))?\b"
+)
+RE_TEMPALARM_V749_ERR = re.compile(
+    r"SWEET TEMPALARM V749: ok=0 err=([^\s]+)(?:\s+d=(\d+)/(\d+)/(\d+))?\b"
+)
+RE_CMDLINE_TEMPALARM_OFF = re.compile(r"(?:^|\s)sweettempalarm=0(?:\s|$)")
+
 # Serial completeness & line-length gate
 RE_VERMEER_STATUS = re.compile(
     r"VERMEER DEBUG: K70DBG004 events=(\d+) tx=(\d+) rx=(\d+) log=(\d+) dropped=(\d+)"
@@ -324,6 +345,7 @@ SCOPED_LINE_PREFIXES = (
     "SWEET VREG V746:",
     "SWEET PMICGPIO V747:",
     "SWEET VADC V748:",
+    "SWEET TEMPALARM V749:",
     "SWEET QUIET STUB ",
     "SWEET GEOSAFEAREA ",
     "SWEET GEO:",
@@ -1172,6 +1194,196 @@ def check_hall_live_poll_v741(
             "latest_lid_closed": bool(latest["lid"]) if latest else None,
             "max_transitions": prev_trans,
             "max_poll_ok": prev_poll_ok,
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Mode 11: v749 F1 PM8998 + PMI8998 + PM8005 Temp-Alarm read-only SPMI Observer
+# ---------------------------------------------------------------------------
+
+def check_tempalarm_v749(
+    boot_lines: list[tuple[int, str, bytes]],
+    *,
+    allow_bypass: bool = False,
+    min_valid_domains: int = 1,
+    max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
+) -> dict[str, Any]:
+    """Verify v749 F1 PM8998/PMI8998/PM8005 Temp-Alarm read-only SPMI Observer telemetry."""
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+
+    tempalarm_registered: bool | None = None
+    cmdline_bypass = False
+    log_bypass = False
+    ok_samples: list[dict[str, Any]] = []
+    stopped_events: list[dict[str, Any]] = []
+    err_events: list[dict[str, Any]] = []
+    max_line_seen = 0
+    over_limit_lines = 0
+    prev_poll = 0
+    inv_total = 0
+    oob_total = 0
+
+    for line_no, text, raw_line in boot_lines:
+        m_reg = RE_PERIPH_V740.search(text)
+        if m_reg and m_reg.group(12) is not None:
+            ta_val = int(m_reg.group(12))
+            tempalarm_registered = ta_val == 1
+            evidence.append(_ev(line_no, text))
+            if ta_val != 1:
+                regressions.append(
+                    f"v749 F1 TEMPALARM registration failed: tempalarm={ta_val} at line {line_no}"
+                )
+            continue
+
+        if RE_CMDLINE_TEMPALARM_OFF.search(text) and "SWEET TEMPALARM V749:" not in text:
+            cmdline_bypass = True
+            evidence.append(_ev(line_no, text))
+
+        if "SWEET TEMPALARM V749:" not in text:
+            continue
+
+        nbytes = _scoped_line_bytes(text, raw_line, "SWEET TEMPALARM V749:")
+        if nbytes > max_line_seen:
+            max_line_seen = nbytes
+        if nbytes > max_line_bytes:
+            over_limit_lines += 1
+            regressions.append(
+                f"SWEET TEMPALARM V749 line exceeds {max_line_bytes} B ({nbytes} B) at line {line_no}"
+            )
+
+        if RE_TEMPALARM_V749_BYPASSED.search(text):
+            log_bypass = True
+            evidence.append(_ev(line_no, text))
+            continue
+
+        m_stop = RE_TEMPALARM_V749_STOPPED.search(text)
+        if m_stop:
+            rec = {
+                "line": line_no,
+                "streak": int(m_stop.group(1)),
+                "inv": int(m_stop.group(2)),
+                "oob": int(m_stop.group(3)),
+            }
+            inv_total = max(inv_total, rec["inv"])
+            oob_total = max(oob_total, rec["oob"])
+            stopped_events.append(rec)
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v749 F1 TEMPALARM fail-closed stopped streak={rec['streak']} "
+                f"inv={rec['inv']} oob={rec['oob']} at line {line_no}"
+            )
+            continue
+
+        m_err = RE_TEMPALARM_V749_ERR.search(text)
+        if m_err:
+            err_events.append({"line": line_no, "err": m_err.group(1)})
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v749 F1 TEMPALARM error ok=0 err={m_err.group(1)} at line {line_no}"
+            )
+            continue
+
+        m_ok = RE_TEMPALARM_V749_OK.search(text)
+        if not m_ok:
+            evidence.append(_ev(line_no, text))
+            regressions.append(f"malformed SWEET TEMPALARM V749 line at line {line_no}")
+            continue
+
+        mask = int(m_ok.group(1))
+        pm_raw = m_ok.group(2)
+        pmi_raw = m_ok.group(7)
+        pm8005_raw = m_ok.group(12)
+        poll = int(m_ok.group(17))
+
+        pm_valid = pm_raw != "na"
+        pmi_valid = pmi_raw != "na"
+        pm8005_valid = pm8005_raw != "na"
+
+        expected_mask = (1 if pm_valid else 0) | (2 if pmi_valid else 0) | (4 if pm8005_valid else 0)
+        valid_domains = (1 if pm_valid else 0) + (1 if pmi_valid else 0) + (1 if pm8005_valid else 0)
+
+        rec = {
+            "line": line_no,
+            "mask": mask,
+            "valid_domains": valid_domains,
+            "pm_valid": pm_valid,
+            "pmi_valid": pmi_valid,
+            "pm8005_valid": pm8005_valid,
+            "poll": poll,
+        }
+        if pm_valid:
+            rec.update(pm_en=int(m_ok.group(3)), pm_stage=int(m_ok.group(4)), pm_alarm=int(m_ok.group(5)), pm_thresh_c=int(m_ok.group(6)))
+        if pmi_valid:
+            rec.update(pmi_en=int(m_ok.group(8)), pmi_stage=int(m_ok.group(9)), pmi_alarm=int(m_ok.group(10)), pmi_thresh_c=int(m_ok.group(11)))
+        if pm8005_valid:
+            rec.update(pm8005_en=int(m_ok.group(13)), pm8005_stage=int(m_ok.group(14)), pm8005_alarm=int(m_ok.group(15)), pm8005_thresh_c=int(m_ok.group(16)))
+
+        ok_samples.append(rec)
+        evidence.append(_ev(line_no, text))
+
+        if mask < 1 or mask > V749_TEMPALARM_MAX_MASK or mask != expected_mask:
+            inv_total += 1
+            regressions.append(
+                f"SWEET TEMPALARM V749 invalid/mismatched mask={mask} (expected {expected_mask}) at line {line_no}"
+            )
+        elif valid_domains < min_valid_domains:
+            regressions.append(
+                f"SWEET TEMPALARM V749 valid_domains={valid_domains} below min_valid_domains={min_valid_domains} at line {line_no}"
+            )
+
+        if poll < 1 or poll <= prev_poll:
+            regressions.append(
+                f"SWEET TEMPALARM V749 non-monotonic poll={poll} (prev={prev_poll}) at line {line_no}"
+            )
+        prev_poll = max(prev_poll, poll)
+
+    fail_closed_count = len(stopped_events) + len(err_events)
+    bypassed = cmdline_bypass or log_bypass
+    if bypassed:
+        if cmdline_bypass and not log_bypass:
+            regressions.append(
+                "sweettempalarm=0 set in boot-args but missing "
+                "'SWEET TEMPALARM V749: bypassed=1 arg=sweettempalarm=0' confirmation"
+            )
+        if ok_samples:
+            regressions.append(
+                f"v749 F1 TEMPALARM bypass violated: observed {len(ok_samples)} 'ok=1' "
+                f"SPMI poll line(s) while sweettempalarm=0 active"
+            )
+        if not allow_bypass:
+            regressions.append("v749 F1 TEMPALARM bypassed via 'sweettempalarm=0'")
+    else:
+        if not ok_samples and fail_closed_count == 0:
+            regressions.append(
+                "missing 'SWEET TEMPALARM V749: ok=1 ...' read-only SPMI Observer telemetry line"
+            )
+
+    return {
+        "name": "tempalarm_v749",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "tempalarm_registered": tempalarm_registered,
+            "tempalarm_bypassed": bypassed,
+            "cmdline_sweettempalarm_zero": cmdline_bypass,
+            "log_bypassed_confirmed": log_bypass,
+            "sample_count": len(ok_samples),
+            "fail_closed": fail_closed_count,
+            "inv": inv_total,
+            "oob": oob_total,
+            "total_domains": V749_TEMPALARM_TOTAL_DOMAINS,
+            "min_valid_domains_observed": min((r["valid_domains"] for r in ok_samples), default=None),
+            "max_valid_domains_observed": max((r["valid_domains"] for r in ok_samples), default=None),
+            "pm_samples": sum(1 for r in ok_samples if r["pm_valid"]),
+            "pmi_samples": sum(1 for r in ok_samples if r["pmi_valid"]),
+            "pm8005_samples": sum(1 for r in ok_samples if r["pm8005_valid"]),
+            "max_poll": prev_poll,
+            "max_line_bytes_seen": max_line_seen,
+            "over_limit_lines": over_limit_lines,
+            "last_sample": ok_samples[-1] if ok_samples else None,
         },
         "evidence": evidence,
         "regressions": regressions,
@@ -3170,6 +3382,8 @@ def verify_log_bytes(
     min_v747_pmicgpio_domains: int = 1,
     allow_v748_vadc_bypass: bool = False,
     min_v748_vadc_domains: int = 1,
+    allow_v749_tempalarm_bypass: bool = False,
+    min_v749_tempalarm_domains: int = 1,
 ) -> dict[str, Any]:
     lines = _extract_lines(raw_bytes)
     window = _detect_window(lines, token)
@@ -3279,6 +3493,14 @@ def verify_log_bytes(
             max_line_bytes=max_line_bytes,
         )
 
+    if "v749-tempalarm" in modes:
+        checks["tempalarm_v749"] = check_tempalarm_v749(
+            boot_lines,
+            allow_bypass=allow_v749_tempalarm_bypass,
+            min_valid_domains=min_v749_tempalarm_domains,
+            max_line_bytes=max_line_bytes,
+        )
+
     checks["serial_integrity"] = check_serial_integrity(
         boot_lines,
         live_lines,
@@ -3355,7 +3577,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src.add_argument("--run-dir", type=Path, help="Trial directory containing cycle-01/serial.raw.log")
     p.add_argument(
         "--mode",
-        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all", "v747-pmicgpio", "v747-all", "v748-vadc", "v748-all"),
+        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all", "v747-pmicgpio", "v747-all", "v748-vadc", "v748-all", "v749-tempalarm", "v749-all"),
         default="both",
         help="Verification mode (default: both)",
     )
@@ -3383,6 +3605,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--v748",
         action="store_true",
         help="Shorthand to include v748 F1 PM8998 VADC/ADC-TM + PMI8998 RRADC telemetry check (upgrades default mode to v748-all)",
+    )
+    p.add_argument(
+        "--v749",
+        action="store_true",
+        help="Shorthand to include v749 F1 PM8998/PMI8998/PM8005 Temp-Alarm telemetry check (upgrades default mode to v749-all)",
     )
     p.add_argument("--token", help="Optional 16-hex boot token to strictly bind LIVE..ACK")
     p.add_argument("--output", type=Path, help="Write full JSON report to this path")
@@ -3421,6 +3648,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-v747-pmicgpio-domains", type=int, default=1)
     p.add_argument("--allow-v748-vadc-bypass", action="store_true")
     p.add_argument("--min-v748-vadc-domains", type=int, default=1)
+    p.add_argument("--allow-v749-tempalarm-bypass", action="store_true")
+    p.add_argument("--min-v749-tempalarm-domains", type=int, default=1)
     return p
 
 
@@ -3474,6 +3703,10 @@ def main(argv: list[str] | None = None) -> int:
         modes = ("v748-vadc",)
     elif args.mode == "v748-all":
         modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc")
+    elif args.mode == "v749-tempalarm":
+        modes = ("v749-tempalarm",)
+    elif args.mode == "v749-all":
+        modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm")
     else:
         modes = (args.mode,)
     if args.v744:
@@ -3501,6 +3734,11 @@ def main(argv: list[str] | None = None) -> int:
             modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc")
         elif "v748-vadc" not in modes:
             modes = tuple(list(modes) + ["v748-vadc"])
+    if args.v749:
+        if args.mode == "both":
+            modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm")
+        elif "v749-tempalarm" not in modes:
+            modes = tuple(list(modes) + ["v749-tempalarm"])
     quiet_targets = tuple(t.strip() for t in args.quiet_targets.split(",") if t.strip())
     raw_bytes = log_path.read_bytes()
 
@@ -3539,6 +3777,8 @@ def main(argv: list[str] | None = None) -> int:
         min_v747_pmicgpio_domains=args.min_v747_pmicgpio_domains,
         allow_v748_vadc_bypass=args.allow_v748_vadc_bypass,
         min_v748_vadc_domains=args.min_v748_vadc_domains,
+        allow_v749_tempalarm_bypass=args.allow_v749_tempalarm_bypass,
+        min_v749_tempalarm_domains=args.min_v749_tempalarm_domains,
     )
 
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"

@@ -932,17 +932,19 @@ def playbook_stage7_multi_app_smoke(
 
 
 def playbook_stage7_apps_round2(
-    first_app: str = "Weather",
+    first_app: str = "Bridge",
     second_app: str = "Files",
     app_launch_wait_s: float = 8.0,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Scene I (stage7-apps-round2): Second verified Stage 7A (48-proc) non-white app pair.
 
-    Defaults to Weather (Page 2 R1C1, com.apple.weather, x=94 y=170) +
+    Defaults to Bridge (Page 2 R2C4, com.apple.Bridge, x=626 y=356) +
     Files (Page 2 R3C3, com.apple.DocumentsApp, x=448 y=542), both verified in
     GLAYOUT_REV4_APPS, native-full-model-r19-original-baseline-20261122.json (model 179),
-    and STAGE7_GALLIUM_PROCS (48/48), with distinct non-white UIs (diff >= 5%).
+    and STAGE7_GALLIUM_PROCS (48/48), with starkly distinct offline-safe UIs (dark Watch
+    pairing screen vs light Files browser, diff >= 5%). Replaces Wave 7 f2-r4 Weather
+    default, which showed a centered modal alert blocking Home key 3 return.
     """
     pb = playbook_stage5_multi_app_smoke(
         first_app=first_app,

@@ -1299,14 +1299,14 @@ class UiSelftestV8Tests(unittest.TestCase):
         self.assertEqual(c["ui_fatal_crash_count"], 1)
         self.assertEqual(c["ui_fatal_crash_procs"], ["Translate"])
 
-    def test_stage7_apps_round2_weather_files_and_cli_override(self) -> None:
-        self.assertEqual(GLAYOUT_REV4_APPS["Weather"]["bundle_id"], "com.apple.weather")
-        self.assertEqual((GLAYOUT_REV4_APPS["Weather"]["x"], GLAYOUT_REV4_APPS["Weather"]["y"]), (94, 170))
+    def test_stage7_apps_round2_bridge_files_and_cli_override(self) -> None:
+        self.assertEqual(GLAYOUT_REV4_APPS["Bridge"]["bundle_id"], "com.apple.Bridge")
+        self.assertEqual((GLAYOUT_REV4_APPS["Bridge"]["x"], GLAYOUT_REV4_APPS["Bridge"]["y"]), (626, 356))
         self.assertEqual(GLAYOUT_REV4_APPS["Files"]["bundle_id"], "com.apple.DocumentsApp")
         self.assertEqual((GLAYOUT_REV4_APPS["Files"]["x"], GLAYOUT_REV4_APPS["Files"]["y"]), (448, 542))
         self.assertEqual(GLAYOUT_REV4_APPS["Maps"]["bundle_id"], "com.apple.Maps")
         self.assertEqual((GLAYOUT_REV4_APPS["Maps"]["x"], GLAYOUT_REV4_APPS["Maps"]["y"]), (626, 914))
-        self.assertIn("Weather", STAGE7_GALLIUM_PROCS)
+        self.assertIn("Bridge", STAGE7_GALLIUM_PROCS)
         self.assertIn("Files", STAGE7_GALLIUM_PROCS)
         self.assertIn("Maps", STAGE7_GALLIUM_PROCS)
         self.assertIn("News", STAGE7_GALLIUM_PROCS)
@@ -1314,25 +1314,25 @@ class UiSelftestV8Tests(unittest.TestCase):
         pb = playbook_stage7_apps_round2()
         validate_playbook(pb, TOKEN, DeviceSafetyBinding())
         self.assertEqual(pb["scenario"], "stage7-apps-round2")
-        self.assertEqual(pb["target_apps"], ["Weather", "Files"])
-        self.assertEqual(pb["target_bundle_ids"], ["com.apple.weather", "com.apple.DocumentsApp"])
+        self.assertEqual(pb["target_apps"], ["Bridge", "Files"])
+        self.assertEqual(pb["target_bundle_ids"], ["com.apple.Bridge", "com.apple.DocumentsApp"])
 
-        def _make_weather_png(path: Path) -> None:
-            im = Image.new("RGB", (PANEL_W, PANEL_H), (26, 62, 118))
+        def _make_bridge_png(path: Path) -> None:
+            im = Image.new("RGB", (PANEL_W, PANEL_H), (0, 0, 0))
             d = ImageDraw.Draw(im)
-            d.rectangle([60, 140, 660, 380], fill=(42, 92, 160))
-            d.rectangle([60, 420, 660, 960], fill=(32, 74, 136))
+            d.rectangle([180, 260, 540, 760], fill=(44, 44, 46))
+            d.rectangle([140, 1020, 580, 1120], fill=(255, 149, 0))
             im.save(path, format="PNG")
 
         round2_log = "\n".join([
-            "SWEET METAL M7 SYS mode=gallium p=Weather sc_g=2 sc_fb=0 sr_g=16 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
+            "SWEET METAL M7 SYS mode=gallium p=Bridge sc_g=2 sc_fb=0 sr_g=16 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
             "SWEET METAL M7 SYS mode=gallium p=Files sc_g=1 sc_fb=0 sr_g=10 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
         ])
         with tempfile.TemporaryDirectory() as td:
             tr = TelemetryMockTransport(
                 {
                     "home_before": lambda p: _make_home_png(p, 0),
-                    "app1_opened": _make_weather_png,
+                    "app1_opened": _make_bridge_png,
                     "app2_opened": _make_app_png,
                     "home_after": lambda p: _make_home_png(p, 165),
                 },
@@ -1342,7 +1342,7 @@ class UiSelftestV8Tests(unittest.TestCase):
                 pb, TOKEN, DeviceSafetyBinding(com_port="COM17"), tr, Path(td), sleep_fn=lambda _: None,
             )
             self.assertEqual(rep["verdict"], "PASS", rep["failures"])
-            self.assertIn("tap 94 170 80", tr.commands)
+            self.assertIn("tap 626 356 80", tr.commands)
             self.assertIn("tap 448 542 80", tr.commands)
             self.assertGreaterEqual(rep["visual_checks"]["app1_opened_vs_app2_opened_diff_pct"], 5.0)
             self.assertGreaterEqual(rep["visual_checks"]["home_before_vs_home_after_similarity_pct"], 85.0)

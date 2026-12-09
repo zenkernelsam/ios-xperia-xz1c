@@ -789,6 +789,102 @@ class TestVerifyV740LiveSuite(unittest.TestCase):
         self.assertEqual(parsed["verdict"], "PASS")
         self.assertEqual(parsed["summary"]["rounds_passed"], 1)
 
+    def _make_good_r12_v749(self, extra_lines: list[str] | None = None) -> Path:
+        tok_r12 = "b749000000000012"
+        v749_lines = extra_lines if extra_lines is not None else [
+            "SWEET FB: display off",
+            "SWEET FB BL SYNC: off=1 rc=0 duty=0 sleeps=1 wakes=0 faults=0",
+            "SWEET FB: display on",
+            "SWEET FB BL SYNC: off=0 rc=0 duty=1024 sleeps=1 wakes=1 faults=0",
+            "SWEET HALL V741: lid=1 trans=1 poll_ok=3 cfg=0x00000003 io=0x00000000",
+            "SWEET TSENS V742: ok=1 v=20/20 cpu=46.1 gpu=41.8 max=48.9 hw=2.3/2.3 poll=1 inv=0 oob=0",
+            "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2457MHz(L=128,d=1) lock=3 poll=1 inv=0 oob=0",
+            "SWEET PWRTELE V744: ok=1 m=7 pon=0x01/0x00/0x02 smb=05/00/00/01/00/20 u=08 fg=86%/4185mV/-320mA p=1",
+            "SWEET PMICRTC V745: ok=1 m=3 rtc=2769138 en=1 drift=+0 stale=0 alm=1/0/2772738 p=1",
+            "SWEET VREG V746: ok=1 m=7 ibb=1/1/5500 lab=1/1/5500 s10=1/1 s13=1/1 s1=1/1 p=1 d=0/0/0",
+            "SWEET PMICGPIO V747: ok=1 m=3 g5=1/1/0 g6=1/1/0 g20=1/0/1 g21=1/0/0 i1=1/1/0 i5=1/0/1 p=1 d=0/0",
+            "SWEET VADC V748: ok=1 m=3 v31=1/01/6000 tm34=1/01/5800 rr245=1/01/4200 p=1 d=0/0",
+            "SWEET TEMPALARM V749: ok=1 m=7 pm=1/0/0/105 pmi=1/0/0/115 pm8005=1/0/0/125 p=1 d=0/0/0",
+            "SWEET TEMPALARM V749: ok=1 m=7 pm=1/0/0/105 pmi=1/0/0/115 pm8005=1/0/0/125 p=7",
+        ]
+        base = [
+            (
+                "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1"
+                if l.startswith("SWEET PERIPH V740:")
+                else l
+            )
+            for l in _base_v740_periph_lines(tok_r12)
+        ]
+        lines = base + _ux_turbo_lines() + v749_lines + _four_phase_return_lines(tok_r12)
+        return _write_trial_dir(self.tmp / "gpu-v749-turbo-r1", tok_r12, lines)
+
+    def test_48_v749_twelfth_round_pass_and_repro_draft(self) -> None:
+        r12 = self._make_good_r12_v749()
+        rep = suite.verify_v740_live_suite(
+            v749_gpu_dir=r12,
+            require_v749_gpu=True,
+            require_v741_sleep_wake=True,
+            require_v741_hall_event=True,
+            min_v742_tsens_zones=20,
+            min_v743_cpufreq_clusters=2,
+            min_v744_pwrtele_domains=3,
+            min_v745_pmicrtc_domains=2,
+            min_v746_vreg_domains=3,
+            min_v747_pmicgpio_domains=2,
+            min_v748_vadc_domains=2,
+            min_v749_tempalarm_domains=3,
+        )
+        self.assertEqual(rep["verdict"], "PASS", rep["regressions"])
+        draft = suite.build_reproducibility_draft(rep, report_id="v749-r12-test", date_str="2026-12-09")
+        self.assertIn("round_12_gpu_v749_turbo", draft["rounds"])
+        m = draft["rounds"]["round_12_gpu_v749_turbo"]["v749_metrics"]["tempalarm_v749"]
+        self.assertEqual(m["fail_closed"], 0)
+        self.assertEqual(m["inv"], 0)
+        self.assertEqual(m["oob"], 0)
+        self.assertEqual(m["max_valid_domains_observed"], 3)
+
+    def test_49_v749_flag_intercepts_missing_tempalarm_stopped(self) -> None:
+        r11_no_ta = self._make_good_r11_v748()
+        rep_miss = suite.verify_v740_live_suite(gpu_dir=r11_no_ta, enable_v749=True)
+        self.assertEqual(rep_miss["verdict"], "FAIL")
+        self.assertTrue(any("SWEET TEMPALARM V749" in msg for msg in rep_miss["regressions"]))
+
+        r12_stop = self._make_good_r12_v749([
+            "SWEET TSENS V742: ok=1 v=20/20 cpu=46.1 gpu=41.8 max=48.9 hw=2.3/2.3 poll=1 inv=0 oob=0",
+            "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2457MHz(L=128,d=1) lock=3 poll=1 inv=0 oob=0",
+            "SWEET PWRTELE V744: ok=1 m=7 pon=0x01/0x00/0x02 smb=05/00/00/01/00/20 u=08 fg=86%/4185mV/-320mA p=1",
+            "SWEET PMICRTC V745: ok=1 m=3 rtc=2769138 en=1 drift=+0 stale=0 alm=1/0/2772738 p=1",
+            "SWEET VREG V746: ok=1 m=7 ibb=1/1/5500 lab=1/1/5500 s10=1/1 s13=1/1 s1=1/1 p=1 d=0/0/0",
+            "SWEET PMICGPIO V747: ok=1 m=3 g5=1/1/0 g6=1/1/0 g20=1/0/1 g21=1/0/0 i1=1/1/0 i5=1/0/1 p=1 d=0/0",
+            "SWEET VADC V748: ok=1 m=3 v31=1/01/6000 tm34=1/01/5800 rr245=1/01/4200 p=1 d=0/0",
+            "SWEET TEMPALARM V749: stopped=1 streak=3 inv=3 oob=0 d=1/1/1",
+        ])
+        rep_stop = suite.verify_v740_live_suite(v749_gpu_dir=r12_stop)
+        self.assertEqual(rep_stop["verdict"], "FAIL")
+        self.assertTrue(any("fail-closed stopped" in msg for msg in rep_stop["regressions"]))
+
+    def test_50_v749_cli_flag_entrypoint(self) -> None:
+        r12 = self._make_good_r12_v749()
+        out_buf = io.StringIO()
+        with redirect_stdout(out_buf):
+            rc = suite.main([
+                "--gpu-dir", str(r12),
+                "--v749",
+                "--require-v741-sleep-wake",
+                "--require-v741-hall-event",
+                "--min-v742-tsens-zones", "20",
+                "--min-v743-cpufreq-clusters", "2",
+                "--min-v744-pwrtele-domains", "3",
+                "--min-v745-pmicrtc-domains", "2",
+                "--min-v746-vreg-domains", "3",
+                "--min-v747-pmicgpio-domains", "2",
+                "--min-v748-vadc-domains", "2",
+                "--min-v749-tempalarm-domains", "3",
+            ])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out_buf.getvalue())
+        self.assertEqual(parsed["verdict"], "PASS")
+        self.assertEqual(parsed["summary"]["rounds_passed"], 1)
 
     def _make_good_r6_v743(self, extra_v743: list[str] | None = None) -> Path:
         tok_r6 = "c5c36148ab1d4990"

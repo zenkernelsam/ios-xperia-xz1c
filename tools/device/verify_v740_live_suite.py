@@ -282,6 +282,9 @@ def verify_ramcpu_round(
     enable_v748: bool = False,
     allow_v748_vadc_bypass: bool = False,
     min_v748_vadc_domains: int = 1,
+    enable_v749: bool = False,
+    allow_v749_tempalarm_bypass: bool = False,
+    min_v749_tempalarm_domains: int = 1,
 ) -> dict[str, Any]:
     run_dir = run_dir.resolve()
     regressions: list[str] = []
@@ -317,22 +320,24 @@ def verify_ramcpu_round(
         regressions.extend(tok_errs)
 
     r1_modes_list = ["v740-periph"]
-    if enable_v741 or enable_v742 or enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748:
+    if enable_v741 or enable_v742 or enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749:
         r1_modes_list.append("v741")
-    if enable_v742 or enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748:
+    if enable_v742 or enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749:
         r1_modes_list.append("v742-tsens")
-    if enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748:
+    if enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749:
         r1_modes_list.append("v743-cpufreq")
-    if enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748:
+    if enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749:
         r1_modes_list.append("v744-pwrtele")
-    if enable_v745 or enable_v746 or enable_v747 or enable_v748:
+    if enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749:
         r1_modes_list.append("v745-pmicrtc")
-    if enable_v746 or enable_v747 or enable_v748:
+    if enable_v746 or enable_v747 or enable_v748 or enable_v749:
         r1_modes_list.append("v746-vreg")
-    if enable_v747 or enable_v748:
+    if enable_v747 or enable_v748 or enable_v749:
         r1_modes_list.append("v747-pmicgpio")
-    if enable_v748:
+    if enable_v748 or enable_v749:
         r1_modes_list.append("v748-vadc")
+    if enable_v749:
+        r1_modes_list.append("v749-tempalarm")
     r1_modes = tuple(r1_modes_list)
     periph_report = v740v.verify_log_bytes(
         raw_bytes,
@@ -356,6 +361,8 @@ def verify_ramcpu_round(
         min_v747_pmicgpio_domains=min_v747_pmicgpio_domains,
         allow_v748_vadc_bypass=allow_v748_vadc_bypass,
         min_v748_vadc_domains=min_v748_vadc_domains,
+        allow_v749_tempalarm_bypass=allow_v749_tempalarm_bypass,
+        min_v749_tempalarm_domains=min_v749_tempalarm_domains,
     )
     if periph_report["verdict"] != "PASS":
         regressions.extend(f"[v740-periph] {msg}" for msg in periph_report["regressions"])
@@ -426,6 +433,9 @@ def verify_gpu_turbo_round(
     enable_v748: bool = False,
     allow_v748_vadc_bypass: bool = False,
     min_v748_vadc_domains: int = 1,
+    enable_v749: bool = False,
+    allow_v749_tempalarm_bypass: bool = False,
+    min_v749_tempalarm_domains: int = 1,
     round_name: str = "gpu_v740_turbo",
 ) -> dict[str, Any]:
     run_dir = run_dir.resolve()
@@ -462,22 +472,24 @@ def verify_gpu_turbo_round(
         regressions.extend(tok_errs)
 
     gpu_modes_list = ["v740-periph", "ux-turbo"]
-    if enable_v741 or enable_v742 or enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748:
+    if enable_v741 or enable_v742 or enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749:
         gpu_modes_list.append("v741")
-    if enable_v742 or enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748:
+    if enable_v742 or enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749:
         gpu_modes_list.append("v742-tsens")
-    if enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748:
+    if enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749:
         gpu_modes_list.append("v743-cpufreq")
-    if enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748:
+    if enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749:
         gpu_modes_list.append("v744-pwrtele")
-    if enable_v745 or enable_v746 or enable_v747 or enable_v748:
+    if enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749:
         gpu_modes_list.append("v745-pmicrtc")
-    if enable_v746 or enable_v747 or enable_v748:
+    if enable_v746 or enable_v747 or enable_v748 or enable_v749:
         gpu_modes_list.append("v746-vreg")
-    if enable_v747 or enable_v748:
+    if enable_v747 or enable_v748 or enable_v749:
         gpu_modes_list.append("v747-pmicgpio")
-    if enable_v748:
+    if enable_v748 or enable_v749:
         gpu_modes_list.append("v748-vadc")
+    if enable_v749:
+        gpu_modes_list.append("v749-tempalarm")
     gpu_modes = tuple(gpu_modes_list)
     both_report = v740v.verify_log_bytes(
         raw_bytes,
@@ -506,6 +518,8 @@ def verify_gpu_turbo_round(
         min_v747_pmicgpio_domains=min_v747_pmicgpio_domains,
         allow_v748_vadc_bypass=allow_v748_vadc_bypass,
         min_v748_vadc_domains=min_v748_vadc_domains,
+        allow_v749_tempalarm_bypass=allow_v749_tempalarm_bypass,
+        min_v749_tempalarm_domains=min_v749_tempalarm_domains,
     )
     if both_report["verdict"] != "PASS":
         regressions.extend(f"[v740+ux-turbo] {msg}" for msg in both_report["regressions"])
@@ -762,6 +776,9 @@ def verify_selftest_brightness_round(
     enable_v748: bool = False,
     allow_v748_vadc_bypass: bool = False,
     min_v748_vadc_domains: int = 1,
+    enable_v749: bool = False,
+    allow_v749_tempalarm_bypass: bool = False,
+    min_v749_tempalarm_domains: int = 1,
 ) -> dict[str, Any]:
     selftest_dir = selftest_dir.resolve()
     regressions: list[str] = []
@@ -980,22 +997,24 @@ def verify_selftest_brightness_round(
             regressions.append(f"selftest token {token} != serial.raw.log LIVE token {log_token}")
 
         eff_selftest_modes_list = list(selftest_modes)
-        if (enable_v741 or enable_v742 or enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748) and "v741" not in eff_selftest_modes_list:
+        if (enable_v741 or enable_v742 or enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749) and "v741" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v741")
-        if (enable_v742 or enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748) and "v742-tsens" not in eff_selftest_modes_list:
+        if (enable_v742 or enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749) and "v742-tsens" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v742-tsens")
-        if (enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748) and "v743-cpufreq" not in eff_selftest_modes_list:
+        if (enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749) and "v743-cpufreq" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v743-cpufreq")
-        if (enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748) and "v744-pwrtele" not in eff_selftest_modes_list:
+        if (enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749) and "v744-pwrtele" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v744-pwrtele")
-        if (enable_v745 or enable_v746 or enable_v747 or enable_v748) and "v745-pmicrtc" not in eff_selftest_modes_list:
+        if (enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749) and "v745-pmicrtc" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v745-pmicrtc")
-        if (enable_v746 or enable_v747 or enable_v748) and "v746-vreg" not in eff_selftest_modes_list:
+        if (enable_v746 or enable_v747 or enable_v748 or enable_v749) and "v746-vreg" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v746-vreg")
-        if (enable_v747 or enable_v748) and "v747-pmicgpio" not in eff_selftest_modes_list:
+        if (enable_v747 or enable_v748 or enable_v749) and "v747-pmicgpio" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v747-pmicgpio")
-        if enable_v748 and "v748-vadc" not in eff_selftest_modes_list:
+        if (enable_v748 or enable_v749) and "v748-vadc" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v748-vadc")
+        if enable_v749 and "v749-tempalarm" not in eff_selftest_modes_list:
+            eff_selftest_modes_list.append("v749-tempalarm")
         eff_selftest_modes = tuple(eff_selftest_modes_list)
         periph_report = v740v.verify_log_bytes(
             raw_bytes,
@@ -1020,6 +1039,8 @@ def verify_selftest_brightness_round(
             min_v747_pmicgpio_domains=min_v747_pmicgpio_domains,
             allow_v748_vadc_bypass=allow_v748_vadc_bypass,
             min_v748_vadc_domains=min_v748_vadc_domains,
+            allow_v749_tempalarm_bypass=allow_v749_tempalarm_bypass,
+            min_v749_tempalarm_domains=min_v749_tempalarm_domains,
         )
         if periph_report["verdict"] != "PASS":
             regressions.extend(f"[selftest-periph] {msg}" for msg in periph_report["regressions"])
@@ -1379,6 +1400,30 @@ def build_reproducibility_draft(
             },
         }
 
+    if "gpu_v749_turbo" in rounds:
+        r12 = rounds["gpu_v749_turbo"]
+        b12_chk = (r12.get("v740_periph_ux_turbo_report") or {}).get("checks", {})
+        draft["rounds"]["round_12_gpu_v749_turbo"] = {
+            "verdict": r12.get("verdict"),
+            "run_dir": r12.get("run_dir"),
+            "token": r12.get("token"),
+            "log_bytes": r12.get("log_bytes"),
+            "log_sha256": r12.get("log_sha256"),
+            "results_result": r12.get("results_result"),
+            "results_reason": r12.get("results_reason"),
+            "final_state": r12.get("final_state"),
+            "dropped_zero": r12.get("dropped_zero"),
+            "dropped_line": r12.get("dropped_line"),
+            "gpu_telemetry": r12.get("gpu_telemetry"),
+            "v749_metrics": {k: v.get("metrics") for k, v in b12_chk.items()},
+            "return_evidence": {
+                "complete": (r12.get("return_evidence") or {}).get("complete"),
+                "reason": (r12.get("return_evidence") or {}).get("reason"),
+                "marker_positions": (r12.get("return_evidence") or {}).get("marker_positions"),
+                "final_reset_marker_seen": (r12.get("return_evidence") or {}).get("final_reset_marker_seen"),
+            },
+        }
+
     return draft
 
 
@@ -1447,6 +1492,12 @@ def verify_v740_live_suite(
     enable_v748: bool = False,
     allow_v748_vadc_bypass: bool = False,
     min_v748_vadc_domains: int = 1,
+    v749_gpu_dir: Path | None = None,
+    v749_gpu_token: str | None = None,
+    require_v749_gpu: bool = False,
+    enable_v749: bool = False,
+    allow_v749_tempalarm_bypass: bool = False,
+    min_v749_tempalarm_domains: int = 1,
 ) -> dict[str, Any]:
     rounds: dict[str, dict[str, Any]] = {}
     regressions: list[str] = []
@@ -1480,6 +1531,9 @@ def verify_v740_live_suite(
             enable_v748=enable_v748,
             allow_v748_vadc_bypass=allow_v748_vadc_bypass,
             min_v748_vadc_domains=min_v748_vadc_domains,
+            enable_v749=enable_v749,
+            allow_v749_tempalarm_bypass=allow_v749_tempalarm_bypass,
+            min_v749_tempalarm_domains=min_v749_tempalarm_domains,
         )
         rounds["ramcpu_v740"] = r1
         regressions.extend(f"[ramcpu_v740] {msg}" for msg in r1["regressions"])
@@ -1517,6 +1571,9 @@ def verify_v740_live_suite(
             enable_v748=enable_v748,
             allow_v748_vadc_bypass=allow_v748_vadc_bypass,
             min_v748_vadc_domains=min_v748_vadc_domains,
+            enable_v749=enable_v749,
+            allow_v749_tempalarm_bypass=allow_v749_tempalarm_bypass,
+            min_v749_tempalarm_domains=min_v749_tempalarm_domains,
         )
         rounds["gpu_v740_turbo"] = r2
         regressions.extend(f"[gpu_v740_turbo] {msg}" for msg in r2["regressions"])
@@ -1555,6 +1612,9 @@ def verify_v740_live_suite(
             enable_v748=enable_v748,
             allow_v748_vadc_bypass=allow_v748_vadc_bypass,
             min_v748_vadc_domains=min_v748_vadc_domains,
+            enable_v749=enable_v749,
+            allow_v749_tempalarm_bypass=allow_v749_tempalarm_bypass,
+            min_v749_tempalarm_domains=min_v749_tempalarm_domains,
         )
         rounds["ui_selftest_settings_brightness"] = r3
         regressions.extend(f"[ui_selftest_settings_brightness] {msg}" for msg in r3["regressions"])
@@ -1781,6 +1841,47 @@ def verify_v740_live_suite(
     elif require_v748_gpu:
         regressions.append("[gpu_v748_turbo] required --v748-gpu-dir not provided")
 
+    if v749_gpu_dir is not None:
+        r12 = verify_gpu_turbo_round(
+            v749_gpu_dir,
+            explicit_token=v749_gpu_token,
+            allow_idle_skip_off=allow_idle_skip_off,
+            expect_safearea=expect_safearea,
+            require_glayout=require_glayout,
+            enable_v741=True,
+            require_v741_sleep_wake=require_v741_sleep_wake,
+            require_v741_hall_event=require_v741_hall_event,
+            enable_v742=True,
+            allow_v742_tsens_bypass=allow_v742_tsens_bypass,
+            min_v742_tsens_zones=min_v742_tsens_zones,
+            enable_v743=True,
+            allow_v743_cpufreq_bypass=allow_v743_cpufreq_bypass,
+            min_v743_cpufreq_clusters=min_v743_cpufreq_clusters,
+            enable_v744=True,
+            allow_v744_pwrtele_bypass=allow_v744_pwrtele_bypass,
+            min_v744_pwrtele_domains=min_v744_pwrtele_domains,
+            enable_v745=True,
+            allow_v745_pmicrtc_bypass=allow_v745_pmicrtc_bypass,
+            min_v745_pmicrtc_domains=min_v745_pmicrtc_domains,
+            enable_v746=True,
+            allow_v746_vreg_bypass=allow_v746_vreg_bypass,
+            min_v746_vreg_domains=min_v746_vreg_domains,
+            enable_v747=True,
+            allow_v747_pmicgpio_bypass=allow_v747_pmicgpio_bypass,
+            min_v747_pmicgpio_domains=min_v747_pmicgpio_domains,
+            enable_v748=True,
+            allow_v748_vadc_bypass=allow_v748_vadc_bypass,
+            min_v748_vadc_domains=min_v748_vadc_domains,
+            enable_v749=True,
+            allow_v749_tempalarm_bypass=allow_v749_tempalarm_bypass,
+            min_v749_tempalarm_domains=min_v749_tempalarm_domains,
+            round_name="gpu_v749_turbo",
+        )
+        rounds["gpu_v749_turbo"] = r12
+        regressions.extend(f"[gpu_v749_turbo] {msg}" for msg in r12["regressions"])
+    elif require_v749_gpu:
+        regressions.append("[gpu_v749_turbo] required --v749-gpu-dir not provided")
+
     if not rounds:
         regressions.append("no round directories provided (specify --ramcpu-dir, --gpu-dir, and/or --selftest-dir)")
 
@@ -1927,6 +2028,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--allow-v748-vadc-bypass", action="store_true")
     p.add_argument("--min-v748-vadc-domains", type=int, default=1)
+    p.add_argument("--v749-gpu-dir", type=Path, help="Optional Round 12 gpu-v749-turbo run directory")
+    p.add_argument("--v749-gpu-token", help="Optional 16-hex token for Round 12 v749 GPU")
+    p.add_argument("--require-v749-gpu", action="store_true", help="Fail if --v749-gpu-dir is omitted")
+    p.add_argument(
+        "--v749",
+        action="store_true",
+        help="Enable v749 F1 PM8998/PMI8998/PM8005 Temp-Alarm + v748..v741 checks on all rounds",
+    )
+    p.add_argument("--allow-v749-tempalarm-bypass", action="store_true")
+    p.add_argument("--min-v749-tempalarm-domains", type=int, default=1)
     return p
 
 
@@ -1944,6 +2055,7 @@ def main(argv: list[str] | None = None) -> int:
         and args.v746_gpu_dir is None
         and args.v747_gpu_dir is None
         and args.v748_gpu_dir is None
+        and args.v749_gpu_dir is None
     ):
         print(
             json.dumps({"verdict": "FAIL", "error": "Provide at least one of --ramcpu-dir, --gpu-dir, --selftest-dir"}),
@@ -2016,6 +2128,12 @@ def main(argv: list[str] | None = None) -> int:
         enable_v748=args.v748,
         allow_v748_vadc_bypass=args.allow_v748_vadc_bypass,
         min_v748_vadc_domains=args.min_v748_vadc_domains,
+        v749_gpu_dir=args.v749_gpu_dir,
+        v749_gpu_token=args.v749_gpu_token,
+        require_v749_gpu=args.require_v749_gpu,
+        enable_v749=args.v749,
+        allow_v749_tempalarm_bypass=args.allow_v749_tempalarm_bypass,
+        min_v749_tempalarm_domains=args.min_v749_tempalarm_domains,
     )
 
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
