@@ -3,7 +3,7 @@
 
 Zero external dependencies (Python 3.12 stdlib only).
 Supports --mode v740-periph, --mode ux-turbo, --mode both, --mode v741, --mode v741-both,
---mode v742-tsens, or --mode v742-all.
+--mode v742-tsens, --mode v742-all, --mode v743-cpufreq, or --mode v743-all.
 Outputs a machine-readable JSON report with PASS/FAIL verdict, measured
 sub-metrics, 1-based verbatim evidence line numbers, and regression alerts.
 """
@@ -29,6 +29,9 @@ V742_TSENS_MAX_TEMP_C = 135.0
 V742_TSENS0_ZONES = 12
 V742_TSENS1_ZONES = 8
 V742_TSENS_TOTAL_ZONES = 20
+V743_CPUFREQ_MIN_MHZ = 150
+V743_CPUFREQ_MAX_MHZ = 2800
+V743_CPUFREQ_TOTAL_CLUSTERS = 2
 DEFAULT_QUIET_TARGETS = (
     "fairplayd.H2",
     "bluetoothd",
@@ -47,7 +50,8 @@ RE_LOOP_ACK = re.compile(r"^SWEET LOOP ACK FASTBOOT token=([0-9a-f]{16})\b")
 
 # 0001: Peripheral IOKit services
 RE_PERIPH_V740 = re.compile(
-    r"SWEET PERIPH V740: dt_hap=(\d+) hap=(\d+) rgb=(\d+) hall=(\d+)(?:\s+tsens=(\d+))?\b"
+    r"SWEET PERIPH V740: dt_hap=(\d+) hap=(\d+) rgb=(\d+) hall=(\d+)"
+    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?\b"
 )
 RE_HAP_SVC = re.compile(
     r"SWEET HAP SVC: ms=(\d+) vm=0x([0-9a-fA-F]+) rc=(-?\d+) total=(\d+) rl=(\d+)\b"
@@ -155,6 +159,25 @@ RE_TSENS_V742_ERR = re.compile(
 )
 RE_CMDLINE_TSENS_OFF = re.compile(r"(?:^|\s)sweettsens=0(?:\s|$)")
 
+# v743 F1: LilacCpuFreqService MSM8998 Kryo 280 dual-cluster PLL read-only telemetry
+RE_CPUFREQ_V743_OK = re.compile(
+    r"SWEET CPUFREQ V743: ok=1 v=(\d+)/(\d+) "
+    r"pwr=(na|(\d+)MHz\(L=(\d+),d=(\d+)\)) "
+    r"perf=(na|(\d+)MHz\(L=(\d+),d=(\d+)\)) "
+    r"lock=(\d+) poll=(\d+) inv=(\d+) oob=(\d+)\b"
+)
+RE_CPUFREQ_V743_BYPASSED = re.compile(
+    r"SWEET CPUFREQ V743: bypassed=1 arg=sweetcpufreq=0\b"
+)
+RE_CPUFREQ_V743_STOPPED = re.compile(
+    r"SWEET CPUFREQ V743: stopped=1 streak=(\d+) inv=(\d+) oob=(\d+) "
+    r"pwr_m=0x([0-9a-fA-F]{8}) perf_m=0x([0-9a-fA-F]{8})\b"
+)
+RE_CPUFREQ_V743_ERR = re.compile(
+    r"SWEET CPUFREQ V743: ok=0 err=([^\s]+)\b"
+)
+RE_CMDLINE_CPUFREQ_OFF = re.compile(r"(?:^|\s)sweetcpufreq=0(?:\s|$)")
+
 # Serial completeness & line-length gate
 RE_VERMEER_STATUS = re.compile(
     r"VERMEER DEBUG: K70DBG004 events=(\d+) tx=(\d+) rx=(\d+) log=(\d+) dropped=(\d+)"
@@ -171,6 +194,7 @@ SCOPED_LINE_PREFIXES = (
     "SWEET FB BL SYNC:",
     "SWEET HALL V741:",
     "SWEET TSENS V742:",
+    "SWEET CPUFREQ V743:",
     "SWEET QUIET STUB ",
     "SWEET GEOSAFEAREA ",
     "SWEET GEO:",
@@ -1662,6 +1686,217 @@ def check_geo_safearea_and_glayout(
     }
 
 
+
+
+# ---------------------------------------------------------------------------
+# Mode 5: v743 F1 Kryo 280 dual-cluster PLL read-only CPU frequency telemetry
+# ---------------------------------------------------------------------------
+
+def check_cpufreq_v743(
+    boot_lines: list[tuple[int, str, bytes]],
+    *,
+    allow_bypass: bool = False,
+    min_valid_clusters: int = 1,
+    max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
+) -> dict[str, Any]:
+    """Verify v743 F1 MSM8998 Kryo 280 Silver/Gold PLL read-only telemetry lines."""
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+
+    cpufreq_registered: bool | None = None
+    cmdline_bypass = False
+    log_bypass = False
+    ok_samples: list[dict[str, Any]] = []
+    stopped_events: list[dict[str, Any]] = []
+    err_events: list[dict[str, Any]] = []
+    max_line_seen = 0
+    over_limit_lines = 0
+    prev_poll = 0
+
+    for line_no, text, raw_line in boot_lines:
+        m_reg = RE_PERIPH_V740.search(text)
+        if m_reg and m_reg.group(6) is not None:
+            cf_val = int(m_reg.group(6))
+            cpufreq_registered = cf_val == 1
+            evidence.append(_ev(line_no, text))
+            if cf_val != 1:
+                regressions.append(
+                    f"v743 F1 CPUFREQ registration failed: cpufreq={cf_val} at line {line_no}"
+                )
+            continue
+
+        if RE_CMDLINE_CPUFREQ_OFF.search(text) and "SWEET CPUFREQ V743:" not in text:
+            cmdline_bypass = True
+            evidence.append(_ev(line_no, text))
+
+        if "SWEET CPUFREQ V743:" not in text:
+            continue
+
+        nbytes = len(raw_line)
+        if nbytes > max_line_seen:
+            max_line_seen = nbytes
+        if nbytes > max_line_bytes:
+            over_limit_lines += 1
+            regressions.append(
+                f"SWEET CPUFREQ V743 line exceeds {max_line_bytes} B ({nbytes} B) at line {line_no}"
+            )
+
+        if RE_CPUFREQ_V743_BYPASSED.search(text):
+            log_bypass = True
+            evidence.append(_ev(line_no, text))
+            continue
+
+        m_stop = RE_CPUFREQ_V743_STOPPED.search(text)
+        if m_stop:
+            rec = {
+                "line": line_no,
+                "streak": int(m_stop.group(1)),
+                "inv": int(m_stop.group(2)),
+                "oob": int(m_stop.group(3)),
+                "pwr_m": f"0x{m_stop.group(4).lower()}",
+                "perf_m": f"0x{m_stop.group(5).lower()}",
+            }
+            stopped_events.append(rec)
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v743 F1 CPUFREQ fail-closed stopped streak={rec['streak']} "
+                f"inv={rec['inv']} oob={rec['oob']} pwr_m={rec['pwr_m']} perf_m={rec['perf_m']} at line {line_no}"
+            )
+            continue
+
+        m_err = RE_CPUFREQ_V743_ERR.search(text)
+        if m_err:
+            err_events.append({"line": line_no, "err": m_err.group(1)})
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v743 F1 CPUFREQ error ok=0 err={m_err.group(1)} at line {line_no}"
+            )
+            continue
+
+        m_ok = RE_CPUFREQ_V743_OK.search(text)
+        if not m_ok:
+            evidence.append(_ev(line_no, text))
+            regressions.append(f"malformed SWEET CPUFREQ V743 line at line {line_no}")
+            continue
+
+        valid = int(m_ok.group(1))
+        total = int(m_ok.group(2))
+        pwr_mhz = int(m_ok.group(4)) if m_ok.group(4) is not None else None
+        pwr_l = int(m_ok.group(5)) if m_ok.group(5) is not None else None
+        pwr_d = int(m_ok.group(6)) if m_ok.group(6) is not None else None
+        perf_mhz = int(m_ok.group(8)) if m_ok.group(8) is not None else None
+        perf_l = int(m_ok.group(9)) if m_ok.group(9) is not None else None
+        perf_d = int(m_ok.group(10)) if m_ok.group(10) is not None else None
+        lock_mask = int(m_ok.group(11))
+        poll = int(m_ok.group(12))
+        inv = int(m_ok.group(13))
+        oob = int(m_ok.group(14))
+
+        rec = {
+            "line": line_no,
+            "valid": valid,
+            "total": total,
+            "pwr_mhz": pwr_mhz,
+            "pwr_l": pwr_l,
+            "pwr_d": pwr_d,
+            "perf_mhz": perf_mhz,
+            "perf_l": perf_l,
+            "perf_d": perf_d,
+            "lock_mask": lock_mask,
+            "poll": poll,
+            "inv": inv,
+            "oob": oob,
+        }
+        ok_samples.append(rec)
+        evidence.append(_ev(line_no, text))
+
+        if total != V743_CPUFREQ_TOTAL_CLUSTERS:
+            regressions.append(
+                f"SWEET CPUFREQ V743 unexpected total clusters={total} "
+                f"(expected {V743_CPUFREQ_TOTAL_CLUSTERS}) at line {line_no}"
+            )
+        if valid < 1 or valid > total:
+            regressions.append(
+                f"SWEET CPUFREQ V743 invalid valid_clusters={valid}/{total} at line {line_no}"
+            )
+        elif valid < min_valid_clusters:
+            regressions.append(
+                f"SWEET CPUFREQ V743 valid_clusters={valid} below min_valid_clusters={min_valid_clusters} "
+                f"at line {line_no}"
+            )
+
+        for label, mhz, div in (("pwr", pwr_mhz, pwr_d), ("perf", perf_mhz, perf_d)):
+            if mhz is not None:
+                if mhz < V743_CPUFREQ_MIN_MHZ or mhz > V743_CPUFREQ_MAX_MHZ:
+                    regressions.append(
+                        f"SWEET CPUFREQ V743 {label}={mhz}MHz outside safety window "
+                        f"[{V743_CPUFREQ_MIN_MHZ}, {V743_CPUFREQ_MAX_MHZ}] MHz at line {line_no}"
+                    )
+                if div not in (1, 2, 4):
+                    regressions.append(
+                        f"SWEET CPUFREQ V743 {label} invalid post_div={div} at line {line_no}"
+                    )
+        if oob != 0:
+            regressions.append(
+                f"SWEET CPUFREQ V743 nonzero oob={oob} at line {line_no}"
+            )
+        if poll < 1 or poll <= prev_poll:
+            regressions.append(
+                f"SWEET CPUFREQ V743 non-monotonic poll={poll} (prev={prev_poll}) at line {line_no}"
+            )
+        prev_poll = max(prev_poll, poll)
+
+    fail_closed_count = len(stopped_events) + len(err_events)
+    bypassed = cmdline_bypass or log_bypass
+    if bypassed:
+        if cmdline_bypass and not log_bypass:
+            regressions.append(
+                "sweetcpufreq=0 set in boot-args but missing "
+                "'SWEET CPUFREQ V743: bypassed=1 arg=sweetcpufreq=0' confirmation"
+            )
+        if ok_samples:
+            regressions.append(
+                f"v743 F1 CPUFREQ bypass violated: observed {len(ok_samples)} 'ok=1' "
+                f"MMIO poll line(s) while sweetcpufreq=0 active"
+            )
+        if not allow_bypass:
+            regressions.append("v743 F1 CPUFREQ bypassed via 'sweetcpufreq=0'")
+    else:
+        if not ok_samples and fail_closed_count == 0:
+            regressions.append(
+                "missing 'SWEET CPUFREQ V743: ok=1 ...' read-only CPU frequency telemetry line"
+            )
+
+    pwr_vals = [r["pwr_mhz"] for r in ok_samples if r["pwr_mhz"] is not None]
+    perf_vals = [r["perf_mhz"] for r in ok_samples if r["perf_mhz"] is not None]
+
+    return {
+        "name": "cpufreq_v743",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "cpufreq_registered": cpufreq_registered,
+            "cpufreq_bypassed": bypassed,
+            "cmdline_sweetcpufreq_zero": cmdline_bypass,
+            "log_bypassed_confirmed": log_bypass,
+            "sample_count": len(ok_samples),
+            "fail_closed": fail_closed_count,
+            "total_clusters": V743_CPUFREQ_TOTAL_CLUSTERS,
+            "min_valid_clusters_observed": min((r["valid"] for r in ok_samples), default=None),
+            "max_valid_clusters_observed": max((r["valid"] for r in ok_samples), default=None),
+            "pwr_min_mhz": min(pwr_vals) if pwr_vals else None,
+            "pwr_max_mhz": max(pwr_vals) if pwr_vals else None,
+            "perf_min_mhz": min(perf_vals) if perf_vals else None,
+            "perf_max_mhz": max(perf_vals) if perf_vals else None,
+            "max_poll": prev_poll,
+            "max_line_bytes_seen": max_line_seen,
+            "over_limit_lines": over_limit_lines,
+            "last_sample": ok_samples[-1] if ok_samples else None,
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Orchestrator
 # ---------------------------------------------------------------------------
@@ -1690,6 +1925,8 @@ def verify_log_bytes(
     require_v741_hall_event: bool = False,
     allow_v742_tsens_bypass: bool = False,
     min_v742_tsens_zones: int = 1,
+    allow_v743_cpufreq_bypass: bool = False,
+    min_v743_cpufreq_clusters: int = 1,
 ) -> dict[str, Any]:
     lines = _extract_lines(raw_bytes)
     window = _detect_window(lines, token)
@@ -1748,6 +1985,14 @@ def verify_log_bytes(
             boot_lines,
             allow_bypass=allow_v742_tsens_bypass,
             min_valid_zones=min_v742_tsens_zones,
+            max_line_bytes=max_line_bytes,
+        )
+
+    if "v743-cpufreq" in modes:
+        checks["cpufreq_v743"] = check_cpufreq_v743(
+            boot_lines,
+            allow_bypass=allow_v743_cpufreq_bypass,
+            min_valid_clusters=min_v743_cpufreq_clusters,
             max_line_bytes=max_line_bytes,
         )
 
@@ -1827,7 +2072,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src.add_argument("--run-dir", type=Path, help="Trial directory containing cycle-01/serial.raw.log")
     p.add_argument(
         "--mode",
-        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all"),
+        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all"),
         default="both",
         help="Verification mode (default: both)",
     )
@@ -1856,6 +2101,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--require-v741-hall-event", action="store_true")
     p.add_argument("--allow-v742-tsens-bypass", action="store_true")
     p.add_argument("--min-v742-tsens-zones", type=int, default=1)
+    p.add_argument("--allow-v743-cpufreq-bypass", action="store_true")
+    p.add_argument("--min-v743-cpufreq-clusters", type=int, default=1)
     return p
 
 
@@ -1885,6 +2132,10 @@ def main(argv: list[str] | None = None) -> int:
         modes = ("v742-tsens",)
     elif args.mode == "v742-all":
         modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens")
+    elif args.mode == "v743-cpufreq":
+        modes = ("v743-cpufreq",)
+    elif args.mode == "v743-all":
+        modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq")
     else:
         modes = (args.mode,)
     quiet_targets = tuple(t.strip() for t in args.quiet_targets.split(",") if t.strip())
@@ -1913,6 +2164,8 @@ def main(argv: list[str] | None = None) -> int:
         require_v741_hall_event=args.require_v741_hall_event,
         allow_v742_tsens_bypass=args.allow_v742_tsens_bypass,
         min_v742_tsens_zones=args.min_v742_tsens_zones,
+        allow_v743_cpufreq_bypass=args.allow_v743_cpufreq_bypass,
+        min_v743_cpufreq_clusters=args.min_v743_cpufreq_clusters,
     )
 
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"

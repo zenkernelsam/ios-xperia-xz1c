@@ -116,8 +116,8 @@ static inline bool sweet_is_ds_format(MTLPixelFormat f){return sweet_is_depth_fo
         (d.storageMode!=MTLStorageModeShared && d.storageMode!=MTLStorageModePrivate) ||
         (multisample && (d.storageMode!=MTLStorageModePrivate || d.mipmapLevelCount!=1 || d.usage!=MTLTextureUsageRenderTarget || !sweetgl_metal_multisample_supported((uint32_t)d.pixelFormat,samples))) ||
         !sweet_metal_rt_texture_usage_allowed((uint32_t)d.usage,gallium) ||
-        (depth && (d.textureType!=MTLTextureType2D || d.mipmapLevelCount!=1 || d.usage!=MTLTextureUsageRenderTarget || !sweetgl_metal_depth32_supported())) ||
-        (stencil && (d.textureType!=MTLTextureType2D || d.mipmapLevelCount!=1 || d.usage!=MTLTextureUsageRenderTarget || !sweetgl_metal_stencil8_supported())) ||
+        (depth && (d.textureType!=MTLTextureType2D || d.mipmapLevelCount!=1 || !sweet_metal_depth_stencil_usage_allowed((uint32_t)d.usage) || !sweetgl_metal_depth32_supported())) ||
+        (stencil && (d.textureType!=MTLTextureType2D || d.mipmapLevelCount!=1 || !sweet_metal_depth_stencil_usage_allowed((uint32_t)d.usage) || !sweetgl_metal_stencil8_supported())) ||
         (!multisample && !sweet_texture_chain(d.width,d.height,(uint32_t)d.pixelFormat,offset,pitch,(uint32_t)d.mipmapLevelCount,buffer.length,_levels,total)) ||
         (multisample && !sweet_multisample_layout((uint32_t)d.width,(uint32_t)d.height,sweet_texture_pixel_bytes((uint32_t)d.pixelFormat),samples,(uint32_t)pitch,offset,buffer.length))){
         [self release];return nil;}
@@ -482,7 +482,8 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
             if(gcr!=SWEET_MG_OK || !_galliumProgram){_galliumProgram=nullptr;reason=SWEET_MG_FB_AIR;}
         }else if(reason==SWEET_MG_FB_NONE){reason=SWEET_MG_FB_OTHER;gcr=-1;}else{gcr=-(int)reason;}
         if(!_galliumProgram){
-            sweet_metal_m7_fb_maybe_log('R',gcr,vertex->_name.UTF8String,fragment->_name.UTF8String,message);
+            uint32_t fb_fmt=0u;for(unsigned ci=0;ci<8u;++ci){if((config.color_mask&(1u<<ci)) && config.color_formats[ci]){fb_fmt=config.color_formats[ci];break;}}
+            sweet_metal_m7_fb_maybe_log('R',gcr,fb_fmt,vertex->_name.UTF8String,fragment->_name.UTF8String,message);
             sweet_metal_sys_record_fallback(&g_sweet_metal_sys_counters,false,reason);sweet_metal_sys_maybe_log();
         }
     }
@@ -619,6 +620,18 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index{[self setBuffer:buffer offset:offset index:index dictionary:_vertexBuffers];}
 - (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index{[self setBuffer:buffer offset:offset index:index dictionary:_fragmentBuffers];}
+- (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+    if(_ended)[NSException raise:NSInvalidArgumentException format:@"Metal render encoder ended"];
+    NSDictionary *entry=_vertexBuffers[@(index)];
+    if(entry)[self setVertexBuffer:entry[@"buffer"] offset:offset atIndex:index];
+}
+- (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+    if(_ended)[NSException raise:NSInvalidArgumentException format:@"Metal render encoder ended"];
+    NSDictionary *entry=_fragmentBuffers[@(index)];
+    if(entry)[self setFragmentBuffer:entry[@"buffer"] offset:offset atIndex:index];
+}
 - (void)setVertexBuffers:(const id<MTLBuffer> *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range
 {
     if(_ended || !buffers || !offsets || range.location>=8 || range.length>8-range.location)return;
@@ -678,6 +691,15 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages{(void)resource;(void)usage;(void)stages;}
 - (void)useResources:(const id<MTLResource> *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages{(void)resources;(void)count;(void)usage;(void)stages;}
+- (void)useHeap:(id<MTLHeap>)heap{(void)heap;}
+- (void)useHeaps:(const id<MTLHeap> *)heaps count:(NSUInteger)count{(void)heaps;(void)count;}
+- (void)useHeap:(id<MTLHeap>)heap stages:(MTLRenderStages)stages{(void)heap;(void)stages;}
+- (void)useHeaps:(const id<MTLHeap> *)heaps count:(NSUInteger)count stages:(MTLRenderStages)stages{(void)heaps;(void)count;(void)stages;}
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before{(void)scope;(void)after;(void)before;}
+- (void)memoryBarrierWithResources:(const id<MTLResource> *)resources count:(NSUInteger)count afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before{(void)resources;(void)count;(void)after;(void)before;}
+- (void)pushDebugGroup:(NSString *)string{(void)string;}
+- (void)popDebugGroup{}
+- (void)insertDebugSignpost:(NSString *)string{(void)string;}
 - (void)setViewport:(MTLViewport)v
 {if(_ended || !std::isfinite(v.originX) || !std::isfinite(v.originY) || !std::isfinite(v.width) || !std::isfinite(v.height) ||
     !std::isfinite(v.znear) || !std::isfinite(v.zfar) || v.znear<0 || v.znear>1 || v.zfar<0 || v.zfar>1 ||
@@ -691,6 +713,38 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
     _draw.scissor_x=(uint32_t)r.x;_draw.scissor_y=(uint32_t)r.y;_draw.scissor_width=(uint32_t)r.width;_draw.scissor_height=(uint32_t)r.height;}
 - (void)setCullMode:(MTLCullMode)cull{if(_ended || cull>MTLCullModeBack)[NSException raise:NSInvalidArgumentException format:@"Invalid cull state"];_draw.cull=(uint32_t)cull;}
 - (void)setFrontFacingWinding:(MTLWinding)winding{if(_ended || winding>MTLWindingCounterClockwise)[NSException raise:NSInvalidArgumentException format:@"Invalid winding state"];_draw.winding=(uint32_t)winding;}
+- (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count
+{
+    if(_ended || !viewports || !sweet_metal_render_viewport_count_valid((uint64_t)count))
+        [NSException raise:NSInvalidArgumentException format:@"Invalid Metal viewports array"];
+    [self setViewport:viewports[0]];
+}
+- (void)setScissorRects:(const MTLScissorRect *)scissorRects count:(NSUInteger)count
+{
+    if(_ended || !scissorRects || !sweet_metal_render_viewport_count_valid((uint64_t)count))
+        [NSException raise:NSInvalidArgumentException format:@"Invalid Metal scissor rects array"];
+    [self setScissorRect:scissorRects[0]];
+}
+- (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp
+{
+    if(_ended || !std::isfinite(depthBias) || !std::isfinite(slopeScale) || !std::isfinite(clamp))
+        [NSException raise:NSInvalidArgumentException format:@"Invalid Metal depth bias state"];
+}
+- (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode
+{
+    if(_ended || depthClipMode>MTLDepthClipModeClamp)
+        [NSException raise:NSInvalidArgumentException format:@"Invalid Metal depth clip mode"];
+}
+- (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode
+{
+    if(_ended || fillMode>MTLTriangleFillModeLines)
+        [NSException raise:NSInvalidArgumentException format:@"Invalid Metal triangle fill mode"];
+}
+- (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset
+{
+    (void)mode;(void)offset;
+    if(_ended)[NSException raise:NSInvalidArgumentException format:@"Metal render encoder ended"];
+}
 - (void)drawPrimitives:(MTLPrimitiveType)primitive vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance
 {
     if(_ended || !_pipeline || primitive>MTLPrimitiveTypeTriangleStrip || !count || start>1048576 || count>1048576-start || !instances || instances>65535 || count>16777216/instances || baseInstance>UINT32_MAX)
@@ -781,6 +835,8 @@ static bool render_entry(SweetMTLFunction *function,unsigned stage,GPU::Compiler
         [NSException raise:NSInternalInconsistencyException format:@"Metal resolve command buffer not writable"];
     _ended=YES;[_vertexBuffers removeAllObjects];[_fragmentBuffers removeAllObjects];[_vertexTextures removeAllObjects];[_fragmentTextures removeAllObjects];[_vertexSamplers removeAllObjects];[_fragmentSamplers removeAllObjects];[_pipeline release];_pipeline=nil;[_target release];_target=nil;[_targets release];_targets=nil;[_depthTarget release];_depthTarget=nil;[_stencilTarget release];_stencilTarget=nil;[_memorylessBindings release];_memorylessBindings=nil;[_resolveOperations release];_resolveOperations=nil;[_commands finishEncoder];
 }
+- (void)doesNotRecognizeSelector:(SEL)selector
+{fprintf(stderr,"SWEET METAL missing class=render_encoder selector=%s original_exception=1\n",sel_getName(selector));[super doesNotRecognizeSelector:selector];}
 @end
 static id<MTLRenderCommandEncoder> create_render_encoder(SweetMTLCommandBuffer *commands,MTLRenderPassDescriptor *descriptor)
 {return [[[SweetMTLRenderEncoder alloc] initWithCommands:commands descriptor:descriptor] autorelease];}

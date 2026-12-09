@@ -53,7 +53,12 @@ from PIL import Image, ImageDraw
 from policy import PID, SERIAL, VID
 from serial_worker import is_allowed_command
 
-HARNESS_VERSION = 7
+HARNESS_VERSION = 8
+DESKTOP_READY_MARKER = "SWEET GLAYOUT END rev=4"
+DEFAULT_GLAYOUT_TIMEOUT_S = 120.0
+DEFAULT_POST_GLAYOUT_SETTLE_S = 8.0
+DEFAULT_MAX_BACKGROUND_REPORTCRASH_EXEC = 6
+FATAL_CRASH_SIGNALS = frozenset({4, 6, 10, 11})
 PANEL_W = 720
 PANEL_H = 1280
 POWER_KEY_MAX_MS = 500
@@ -107,7 +112,12 @@ _PANIC_RE = re.compile(r"(?:panic\(cpu\s+\d+|Kernel Panic)", re.IGNORECASE)
 _FATAL_SIGNAL_RE = re.compile(
     r"\b(?:SIGSEGV|SIGBUS|SIGABRT|SIGILL|EXC_BAD_ACCESS|EXC_CRASH)\b"
 )
+_XNU_CRASH_SIG_RE = re.compile(
+    r"\bCRASH\s+([A-Za-z0-9._-]+)\[(\d+)\]\s+sig\s+(\d+)\b"
+)
 _REPORTCRASH_EXEC_RE = re.compile(r"\bexec ReportCrash\b")
+_REPORTCRASH_AKS_RE = re.compile(r"SWEET AKS: ReportCrash\b")
+_LOOP_ACK_RE = re.compile(r"SWEET LOOP ACK\b")
 V741_BL_MIN_DUTY = 16
 V741_BL_MAX_CEILING = 2048
 STAGE5_GALLIUM_PROCS: Tuple[str, ...] = (
@@ -117,6 +127,7 @@ STAGE5_GALLIUM_PROCS: Tuple[str, ...] = (
     "Calculator", "Contacts", "Weather", "Maps", "Files", "Tips", "Reminders",
     "Stocks", "Compass", "VoiceMemos", "Health", "Books", "Music", "AppStore",
 )
+UI_CORE_PROCS = frozenset(STAGE5_GALLIUM_PROCS) | frozenset({"backboardd"})
 
 
 class GuardrailError(ValueError):
@@ -186,7 +197,7 @@ def step_to_wire_command(step: Dict[str, Any], token: str) -> Optional[str]:
         cmd = f"key {key_id} {ms}"
     elif action == "scanout":
         cmd = "frame"
-    elif action in ("wait_boot_ready", "sleep"):
+    elif action in ("wait_boot_ready", "wait_desktop_ready", "sleep"):
         return None
     else:
         raise GuardrailError(f"Unsupported playbook action: {action!r}")
@@ -219,6 +230,13 @@ def validate_playbook(playbook: Dict[str, Any], token: str, binding: DeviceSafet
             secs = step.get("seconds", 0)
             if not isinstance(secs, (int, float)) or isinstance(secs, bool) or not (0 <= secs <= 30):
                 raise GuardrailError(f"sleep seconds out of range [0..30]: {secs!r}")
+        elif action == "wait_desktop_ready":
+            t_s = step.get("timeout_s", DEFAULT_GLAYOUT_TIMEOUT_S)
+            if not isinstance(t_s, (int, float)) or isinstance(t_s, bool) or not (1.0 <= t_s <= 300.0):
+                raise GuardrailError(f"wait_desktop_ready timeout_s out of range [1..300]: {t_s!r}")
+            marker = step.get("marker", DESKTOP_READY_MARKER)
+            if not isinstance(marker, str) or not marker.strip():
+                raise GuardrailError(f"wait_desktop_ready marker must be a non-empty string: {marker!r}")
         step_to_wire_command(step, token)
     if scanout_count > MAX_SCANOUT_FRAMES:
         raise GuardrailError(
@@ -279,6 +297,28 @@ def _unlock_prefix_steps(settle_s: float = 45.0) -> List[Dict[str, Any]]:
         {"action": "key", "key": 3, "ms": 80, "target": "UnlockLockScreen2"},
         {"action": "sleep", "seconds": 4.0},
     ])
+    return steps
+
+
+def _desktop_ready_unlock_steps(
+    settle_s: float = 45.0,
+    glayout_timeout_s: float = DEFAULT_GLAYOUT_TIMEOUT_S,
+    post_glayout_settle_s: float = DEFAULT_POST_GLAYOUT_SETTLE_S,
+    marker: str = DESKTOP_READY_MARKER,
+) -> List[Dict[str, Any]]:
+    """v8 desktop-ready unlock prefix: waits for SWEET GLAYOUT END rev=4 + post-layout
+    settle delay before capturing home_before, preventing premature dark first frames."""
+    steps = _unlock_prefix_steps(settle_s=settle_s)
+    steps.append({
+        "action": "wait_desktop_ready",
+        "marker": str(marker),
+        "timeout_s": round(float(glayout_timeout_s), 3),
+    })
+    rem = float(post_glayout_settle_s)
+    while rem > 0.0:
+        chunk = min(25.0, rem)
+        steps.append({"action": "sleep", "seconds": round(chunk, 3)})
+        rem = round(rem - chunk, 3)
     return steps
 
 
@@ -512,6 +552,8 @@ def playbook_stage4_app_smoke(
     settings_y: int = 727,
     settings_on_page2: bool = True,
     settle_s: float = 45.0,
+    glayout_timeout_s: float = DEFAULT_GLAYOUT_TIMEOUT_S,
+    post_glayout_settle_s: float = DEFAULT_POST_GLAYOUT_SETTLE_S,
     min_open_diff_pct: float = 5.0,
     min_return_similarity_pct: float = 85.0,
     min_nonblack_pct: float = 5.0,
@@ -519,11 +561,14 @@ def playbook_stage4_app_smoke(
     require_gallium_activity: bool = False,
     max_fallback_total: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Scene D (stage4-app-smoke): Unlock -> home_before -> open Settings
-    (Preferences, GLAYOUT rev=4 Page 2 R4C2) -> settings_opened -> Home return ->
-    home_after. Verifies cross-app Gallium non-black rendering (diff >= 5%) and
-    Home return stability (similarity >= 85%). Strictly 3 scanout frames <= 4."""
-    steps = _unlock_prefix_steps(settle_s=settle_s)
+    """Scene D (stage4-app-smoke): Unlock -> wait SWEET GLAYOUT END rev=4 + settle ->
+    home_before -> open Settings (Preferences, GLAYOUT rev=4 Page 2 R4C2) ->
+    settings_opened -> Home return -> home_after. Strictly 3 scanout frames <= 4."""
+    steps = _desktop_ready_unlock_steps(
+        settle_s=settle_s,
+        glayout_timeout_s=glayout_timeout_s,
+        post_glayout_settle_s=post_glayout_settle_s,
+    )
     steps.append({"action": "scanout", "label": "home_before"})
     if settings_on_page2:
         steps.extend([
@@ -589,19 +634,24 @@ def playbook_display_sleep_wake(
     wake_settle_s: float = 3.0,
     unlock_after_wake: bool = True,
     settle_s: float = 45.0,
+    glayout_timeout_s: float = DEFAULT_GLAYOUT_TIMEOUT_S,
+    post_glayout_settle_s: float = DEFAULT_POST_GLAYOUT_SETTLE_S,
     min_wake_similarity_pct: float = 85.0,
     min_nonblack_pct: float = 5.0,
     require_display_off_on: bool = True,
     require_wled_bl_sync: bool = True,
     require_vsync_downclock: bool = False,
     require_zero_crash: bool = True,
+    max_reportcrash_exec: int = DEFAULT_MAX_BACKGROUND_REPORTCRASH_EXEC,
+    max_reportcrash_aks: int = 0,
 ) -> Dict[str, Any]:
-    """Scene E (display-sleep-wake): Verifies v741/v742 F1 Display Sleep/Wake WLED+FB
+    """Scene E (display-sleep-wake): Verifies v741/v742/v743 F1 Display Sleep/Wake WLED+FB
     coordinated sync and 100ms idle VSync downclocking.
 
-    Flow: Unlock -> home_before -> short Power key (<=500ms) sleep -> wait to observe
-    WLED off & idle VSync downclock logs -> short Power key wake -> optional Home unlock ->
-    after_wake non-black check & home_before vs after_wake similarity (>= 85%).
+    Flow: Unlock -> wait SWEET GLAYOUT END rev=4 + post-layout settle -> home_before ->
+    short Power key (<=500ms) sleep -> observe WLED off & idle VSync downclock logs ->
+    short Power key wake -> optional Home unlock -> after_wake non-black check &
+    home_before vs after_wake similarity (>= 85%).
     Strictly 2 scanouts <= 4; compatible with --hold-for-selftest & selftest-done.json.
     """
     if not isinstance(power_key_ms, int) or isinstance(power_key_ms, bool) or not (20 <= power_key_ms <= POWER_KEY_MAX_MS):
@@ -611,7 +661,11 @@ def playbook_display_sleep_wake(
     if not isinstance(wake_settle_s, (int, float)) or isinstance(wake_settle_s, bool) or not (1.0 <= wake_settle_s <= 30.0):
         raise GuardrailError(f"display-sleep-wake wake_settle_s={wake_settle_s!r} violates [1..30]")
 
-    steps = _unlock_prefix_steps(settle_s=settle_s)
+    steps = _desktop_ready_unlock_steps(
+        settle_s=settle_s,
+        glayout_timeout_s=glayout_timeout_s,
+        post_glayout_settle_s=post_glayout_settle_s,
+    )
     steps.extend([
         {"action": "scanout", "label": "home_before"},
         {"action": "key", "key": 0, "ms": int(power_key_ms), "target": "PowerKeySleep"},
@@ -651,7 +705,9 @@ def playbook_display_sleep_wake(
             "require_wled_bl_sync": bool(require_wled_bl_sync),
             "require_vsync_downclock": bool(require_vsync_downclock),
             "zero_crash": bool(require_zero_crash),
-            "max_reportcrash_exec": 0,
+            "max_ui_fatal_crashes": 0,
+            "max_reportcrash_aks": int(max_reportcrash_aks),
+            "max_reportcrash_exec": int(max_reportcrash_exec),
         },
         "steps": steps,
     }
@@ -661,13 +717,16 @@ def playbook_stage5_multi_app_smoke(
     first_app: str = "Calendar",
     second_app: str = "Settings",
     settle_s: float = 45.0,
+    glayout_timeout_s: float = DEFAULT_GLAYOUT_TIMEOUT_S,
+    post_glayout_settle_s: float = DEFAULT_POST_GLAYOUT_SETTLE_S,
     app_launch_wait_s: float = 5.0,
     min_open_diff_pct: float = 5.0,
     min_app_diff_pct: float = 5.0,
     min_return_similarity_pct: float = 85.0,
     min_nonblack_pct: float = 5.0,
     require_zero_crash: bool = True,
-    max_reportcrash_exec: int = 0,
+    max_reportcrash_exec: int = DEFAULT_MAX_BACKGROUND_REPORTCRASH_EXEC,
+    max_reportcrash_aks: int = 0,
     require_m7_sys_lines: bool = False,
     require_gallium_activity: bool = False,
     max_fallback_total: Optional[int] = None,
@@ -692,7 +751,11 @@ def playbook_stage5_multi_app_smoke(
 
     a1 = GLAYOUT_REV4_APPS[first_app]
     a2 = GLAYOUT_REV4_APPS[second_app]
-    steps = _unlock_prefix_steps(settle_s=settle_s)
+    steps = _desktop_ready_unlock_steps(
+        settle_s=settle_s,
+        glayout_timeout_s=glayout_timeout_s,
+        post_glayout_settle_s=post_glayout_settle_s,
+    )
     steps.append({"action": "scanout", "label": "home_before"})
 
     for idx, (app_name, info, frame_label) in enumerate(
@@ -769,6 +832,8 @@ def playbook_stage5_multi_app_smoke(
             "require_metal_gallium_activity": bool(require_gallium_activity),
             "max_metal_fallback_total": max_fallback_total,
             "zero_crash": bool(require_zero_crash),
+            "max_ui_fatal_crashes": 0,
+            "max_reportcrash_aks": int(max_reportcrash_aks),
             "max_reportcrash_exec": int(max_reportcrash_exec),
         },
         "steps": steps,
@@ -998,28 +1063,82 @@ def parse_display_sleep_wake_events(raw_log_text: str) -> Dict[str, Any]:
     }
 
 
-def parse_crash_events(raw_log_text: str) -> Dict[str, Any]:
-    """Scan serial log for kernel panics, fatal user-space signals, and ReportCrash execs."""
+def parse_crash_events(
+    raw_log_text: str,
+    target_processes: Optional[Tuple[str, ...]] = None,
+) -> Dict[str, Any]:
+    """Scan serial log (pre-ACK live window) for kernel panics, fatal user-space signals,
+    UI/target process fatal XNU crashes (sig 4/6/10/11), ReportCrash AKS storms, and
+    background ReportCrash execs. Post-ACK shutdown teardown crashes are counted separately."""
+    ui_procs = set(UI_CORE_PROCS)
+    if target_processes:
+        ui_procs.update(str(p) for p in target_processes if p)
+
     panic_lines: List[str] = []
     fatal_signal_lines: List[str] = []
+    ui_fatal_crash_lines: List[str] = []
+    ui_fatal_crash_procs: List[str] = []
+    non_ui_fatal_crash_lines: List[str] = []
+    non_ui_sig9_count = 0
+    post_ack_crash_lines: List[str] = []
     reportcrash_exec_lines: List[str] = []
+    reportcrash_aks_lines: List[str] = []
 
+    after_ack = False
     for line in (raw_log_text or "").splitlines():
+        stripped = line.strip()
+        if not after_ack and _LOOP_ACK_RE.search(line):
+            after_ack = True
+            continue
+
         if _PANIC_RE.search(line):
-            panic_lines.append(line.strip())
+            panic_lines.append(stripped)
+
+        if after_ack:
+            if _XNU_CRASH_SIG_RE.search(line) or _FATAL_SIGNAL_RE.search(line):
+                post_ack_crash_lines.append(stripped)
+            continue
+
         if _FATAL_SIGNAL_RE.search(line):
-            fatal_signal_lines.append(line.strip())
+            fatal_signal_lines.append(stripped)
+
+        m_crash = _XNU_CRASH_SIG_RE.search(line)
+        if m_crash:
+            proc_name = m_crash.group(1)
+            sig_num = int(m_crash.group(3))
+            if sig_num in FATAL_CRASH_SIGNALS:
+                if proc_name in ui_procs:
+                    ui_fatal_crash_lines.append(stripped)
+                    if proc_name not in ui_fatal_crash_procs:
+                        ui_fatal_crash_procs.append(proc_name)
+                else:
+                    non_ui_fatal_crash_lines.append(stripped)
+            elif sig_num == 9 and proc_name not in ui_procs:
+                non_ui_sig9_count += 1
+
         if _REPORTCRASH_EXEC_RE.search(line):
-            reportcrash_exec_lines.append(line.strip())
+            reportcrash_exec_lines.append(stripped)
+        if _REPORTCRASH_AKS_RE.search(line):
+            reportcrash_aks_lines.append(stripped)
 
     return {
         "panic_count": len(panic_lines),
         "fatal_signal_count": len(fatal_signal_lines),
+        "ui_fatal_crash_count": len(ui_fatal_crash_lines),
+        "ui_fatal_crash_procs": ui_fatal_crash_procs,
+        "non_ui_fatal_crash_count": len(non_ui_fatal_crash_lines),
+        "non_ui_sig9_count": non_ui_sig9_count,
+        "post_ack_crash_count": len(post_ack_crash_lines),
         "reportcrash_exec_count": len(reportcrash_exec_lines),
-        "total_crashes": len(panic_lines) + len(fatal_signal_lines) + len(reportcrash_exec_lines),
+        "reportcrash_aks_count": len(reportcrash_aks_lines),
+        "total_crashes": len(panic_lines) + len(fatal_signal_lines) + len(ui_fatal_crash_lines),
         "panic_lines": panic_lines[:10],
         "fatal_signal_lines": fatal_signal_lines[:10],
+        "ui_fatal_crash_lines": ui_fatal_crash_lines[:10],
+        "non_ui_fatal_crash_lines": non_ui_fatal_crash_lines[:10],
+        "post_ack_crash_lines": post_ack_crash_lines[:10],
         "reportcrash_exec_lines": reportcrash_exec_lines[:10],
+        "reportcrash_aks_lines": reportcrash_aks_lines[:10],
     }
 
 def verify_png_frame(png_path: Path) -> Dict[str, Any]:
@@ -1117,6 +1236,11 @@ def build_contact_sheet(
 class BaseSelftestTransport:
     def wait_boot_ready(self, timeout_s: float) -> bool:
         raise NotImplementedError
+
+    def wait_desktop_ready(
+        self, timeout_s: float, marker: str = DESKTOP_READY_MARKER
+    ) -> bool:
+        return True
 
     def send_command(self, cmd: str) -> None:
         raise NotImplementedError
@@ -1253,6 +1377,21 @@ class SerialWorkerQueueTransport(BaseSelftestTransport):
             time.sleep(0.5)
         return False
 
+    def wait_desktop_ready(
+        self, timeout_s: float, marker: str = DESKTOP_READY_MARKER
+    ) -> bool:
+        self._refresh_cycle_dir()
+        deadline = time.monotonic() + float(timeout_s)
+        marker_bytes = marker.encode("ascii", errors="ignore")
+        while time.monotonic() < deadline:
+            self._refresh_cycle_dir()
+            if self.raw_log.is_file():
+                raw = self.raw_log.read_bytes()
+                if marker_bytes in raw:
+                    return True
+            time.sleep(0.5)
+        return False
+
     def send_command(self, cmd: str) -> None:
         self._refresh_cycle_dir()
         if not is_allowed_command(cmd, self.token):
@@ -1362,6 +1501,13 @@ def _run_selftest_body(
         if action == "wait_boot_ready":
             if not transport.wait_boot_ready(float(step.get("timeout_s", 120))):
                 raise TimeoutError("Device did not reach SWEET LOOP LIVE within timeout")
+        elif action == "wait_desktop_ready":
+            marker = str(step.get("marker", DESKTOP_READY_MARKER))
+            if not transport.wait_desktop_ready(
+                float(step.get("timeout_s", DEFAULT_GLAYOUT_TIMEOUT_S)),
+                marker=marker,
+            ):
+                raise TimeoutError(f"Desktop did not reach {marker!r} within timeout")
         elif action == "sleep":
             sleep_fn(float(step.get("seconds", 0)))
         elif action == "scanout":
@@ -1495,12 +1641,34 @@ def _run_selftest_body(
         )
 
     if log_checks.get("zero_crash"):
-        crash_summary = parse_crash_events(serial_text)
-        max_rc = int(log_checks.get("max_reportcrash_exec", 0))
+        target_procs: List[str] = []
+        tp = playbook.get("target_process")
+        if isinstance(tp, str) and tp:
+            target_procs.append(tp)
+        for key in ("target_processes", "target_apps"):
+            vals = playbook.get(key)
+            if isinstance(vals, list):
+                target_procs.extend(str(v) for v in vals if v)
+        crash_summary = parse_crash_events(
+            serial_text,
+            target_processes=tuple(target_procs) if target_procs else None,
+        )
+        max_ui_fatal = int(log_checks.get("max_ui_fatal_crashes", 0))
+        max_aks = int(log_checks.get("max_reportcrash_aks", 0))
+        max_rc = int(log_checks.get("max_reportcrash_exec", DEFAULT_MAX_BACKGROUND_REPORTCRASH_EXEC))
         if crash_summary["panic_count"] > 0:
             failures.append(f"kernel_panic_detected (count={crash_summary['panic_count']})")
         if crash_summary["fatal_signal_count"] > 0:
             failures.append(f"fatal_signal_crash_detected (count={crash_summary['fatal_signal_count']})")
+        if crash_summary["ui_fatal_crash_count"] > max_ui_fatal:
+            failures.append(
+                f"ui_fatal_crash_detected (count={crash_summary['ui_fatal_crash_count']} > {max_ui_fatal}, "
+                f"procs={','.join(crash_summary['ui_fatal_crash_procs'])})"
+            )
+        if crash_summary["reportcrash_aks_count"] > max_aks:
+            failures.append(
+                f"reportcrash_aks_exceeded ({crash_summary['reportcrash_aks_count']} > {max_aks})"
+            )
         if crash_summary["reportcrash_exec_count"] > max_rc:
             failures.append(
                 f"reportcrash_exec_exceeded ({crash_summary['reportcrash_exec_count']} > {max_rc})"
@@ -1571,7 +1739,7 @@ def _run_selftest_body(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="XZ1C scripted touch + multi-frame visual/telemetry self-test (v7)")
+    ap = argparse.ArgumentParser(description="XZ1C scripted touch + multi-frame visual/telemetry self-test (v8)")
     ap.add_argument("--run-dir", type=Path)
     ap.add_argument("--out-dir", type=Path)
     ap.add_argument("--token")

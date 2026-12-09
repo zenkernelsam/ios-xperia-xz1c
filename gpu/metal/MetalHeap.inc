@@ -389,11 +389,11 @@ static NSError *sweet_metal_capture_error(NSString *detail)
         return sweet_mtl_size_and_align(0,0);
     if((desc.pixelFormat==MTLPixelFormatDepth32Float || desc.pixelFormat==MTLPixelFormatDepth16Unorm) &&
         (desc.mipmapLevelCount!=1 || !sweet_multisample_count((uint32_t)desc.sampleCount) ||
-         desc.usage!=MTLTextureUsageRenderTarget || !sweetgl_metal_depth32_supported()))
+         !sweet_metal_depth_stencil_usage_allowed((uint32_t)desc.usage) || !sweetgl_metal_depth32_supported()))
         return sweet_mtl_size_and_align(0,0);
     if(desc.pixelFormat==MTLPixelFormatStencil8 &&
         (desc.mipmapLevelCount!=1 || !sweet_multisample_count((uint32_t)desc.sampleCount) ||
-         desc.usage!=MTLTextureUsageRenderTarget || !sweetgl_metal_stencil8_supported()))
+         !sweet_metal_depth_stencil_usage_allowed((uint32_t)desc.usage) || !sweetgl_metal_stencil8_supported()))
         return sweet_mtl_size_and_align(0,0);
     uint64_t pitch=((uint64_t)desc.width*pixel+63)&~UINT64_C(63);
     SweetTextureLayout levels[15];uint64_t bytes=0,sliceStride=0,totalBytes=0;

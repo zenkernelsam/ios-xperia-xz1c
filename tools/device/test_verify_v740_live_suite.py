@@ -696,5 +696,97 @@ class TestVerifyV740LiveSuite(unittest.TestCase):
         self.assertEqual(parsed["verdict"], "PASS")
         self.assertEqual(parsed["summary"]["rounds_passed"], 1)
 
+
+    def _make_good_r6_v743(self, extra_v743: list[str] | None = None) -> Path:
+        tok_r6 = "c5c36148ab1d4990"
+        v743_lines = extra_v743 if extra_v743 is not None else [
+            "SWEET FB: display off",
+            "SWEET FB BL SYNC: off=1 rc=0 duty=0 sleeps=1 wakes=0 faults=0",
+            "SWEET FB: display on",
+            "SWEET FB BL SYNC: off=0 rc=0 duty=1024 sleeps=1 wakes=1 faults=0",
+            "SWEET HALL V741: lid=1 trans=1 poll_ok=4 cfg=0x00000003 io=0x00000000",
+            "SWEET TSENS V742: ok=1 v=20/20 cpu=46.1 gpu=41.8 max=48.9 hw=2.3/2.3 poll=1 inv=0 oob=0",
+            "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2457MHz(L=128,d=1) lock=3 poll=1 inv=0 oob=0",
+            "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2361MHz(L=123,d=1) lock=3 poll=7 inv=0 oob=0",
+        ]
+        base = [
+            (
+                "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1"
+                if l.startswith("SWEET PERIPH V740:")
+                else l
+            )
+            for l in _base_v740_periph_lines(tok_r6)
+        ]
+        lines = base + _ux_turbo_lines() + v743_lines + _four_phase_return_lines(tok_r6)
+        return _write_trial_dir(self.tmp / "gpu-v743-turbo-r1", tok_r6, lines)
+
+    def test_30_v743_sixth_round_pass_and_repro_draft(self) -> None:
+        r6 = self._make_good_r6_v743()
+        rep = suite.verify_v740_live_suite(
+            v743_gpu_dir=r6,
+            require_v743_gpu=True,
+            require_v741_sleep_wake=True,
+            require_v741_hall_event=True,
+            min_v742_tsens_zones=20,
+            min_v743_cpufreq_clusters=2,
+        )
+        self.assertEqual(rep["verdict"], "PASS", rep["regressions"])
+        self.assertEqual(rep["summary"]["rounds_passed"], 1)
+        draft = suite.build_reproducibility_draft(rep, date_str="2026-12-09")
+        self.assertIn("round_6_gpu_v743_turbo", draft["rounds"])
+        m = draft["rounds"]["round_6_gpu_v743_turbo"]["v743_metrics"]["cpufreq_v743"]
+        self.assertEqual(m["fail_closed"], 0)
+        self.assertEqual(m["max_valid_clusters_observed"], 2)
+        self.assertEqual(m["perf_max_mhz"], 2457)
+        bl = draft["rounds"]["round_6_gpu_v743_turbo"]["v743_metrics"]["display_bl_sync_v741"]
+        self.assertTrue(bl["sleep_wake_cycle_verified"])
+        self.assertEqual(bl["max_faults"], 0)
+
+    def test_31_v743_flag_intercepts_missing_cpufreq_stopped_and_blsync_faults(self) -> None:
+        r5_no_cf = self._make_good_r5_v742()
+        rep_miss = suite.verify_v740_live_suite(gpu_dir=r5_no_cf, enable_v743=True)
+        self.assertEqual(rep_miss["verdict"], "FAIL")
+        self.assertTrue(any("SWEET CPUFREQ V743" in msg for msg in rep_miss["regressions"]))
+
+        r6_stop = self._make_good_r6_v743([
+            "SWEET TSENS V742: ok=1 v=20/20 cpu=46.1 gpu=41.8 max=48.9 hw=2.3/2.3 poll=1 inv=0 oob=0",
+            "SWEET CPUFREQ V743: stopped=1 streak=3 inv=0 oob=0 pwr_m=0xffffffff perf_m=0x80000007",
+        ])
+        rep_stop = suite.verify_v740_live_suite(v743_gpu_dir=r6_stop)
+        self.assertEqual(rep_stop["verdict"], "FAIL")
+        self.assertTrue(any("fail-closed stopped" in msg for msg in rep_stop["regressions"]))
+
+        r6_bl_fault = self._make_good_r6_v743([
+            "SWEET FB: display off",
+            "SWEET FB BL SYNC: off=1 rc=-3 duty=0 sleeps=0 wakes=0 faults=1",
+            "SWEET FB: display on",
+            "SWEET TSENS V742: ok=1 v=20/20 cpu=46.1 gpu=41.8 max=48.9 hw=2.3/2.3 poll=1 inv=0 oob=0",
+            "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2457MHz(L=128,d=1) lock=3 poll=1 inv=0 oob=0",
+        ])
+        rep_bl = suite.verify_v740_live_suite(
+            v743_gpu_dir=r6_bl_fault,
+            require_v741_sleep_wake=True,
+        )
+        self.assertEqual(rep_bl["verdict"], "FAIL")
+        self.assertTrue(any("SWEET FB BL SYNC error rc=-3" in msg for msg in rep_bl["regressions"]))
+
+    def test_32_v743_cli_flag_entrypoint(self) -> None:
+        r6 = self._make_good_r6_v743()
+        out_buf = io.StringIO()
+        with redirect_stdout(out_buf):
+            rc = suite.main([
+                "--gpu-dir", str(r6),
+                "--v743",
+                "--require-v741-sleep-wake",
+                "--require-v741-hall-event",
+                "--min-v742-tsens-zones", "20",
+                "--min-v743-cpufreq-clusters", "2",
+            ])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out_buf.getvalue())
+        self.assertEqual(parsed["verdict"], "PASS")
+        self.assertEqual(parsed["summary"]["rounds_passed"], 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

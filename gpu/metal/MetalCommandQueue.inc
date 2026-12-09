@@ -279,6 +279,7 @@ static NSError *metal_queue_error(NSString *message,NSInteger code=MTLCommandBuf
     [_condition lock];bool allowed=_state.beginEncoder();[_condition unlock];
     return allowed?[[[SweetMTLBlitEncoder alloc] initWithCommands:self] autorelease]:nil;
 }
+- (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)descriptor{(void)descriptor;return [self blitCommandEncoder];}
 #if !defined(SWEET_METAL_NO_COMPUTE)
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder
 {
@@ -286,6 +287,8 @@ static NSError *metal_queue_error(NSString *message,NSInteger code=MTLCommandBuf
     if(!allowed)return nil;auto encoder=create_compute_encoder(self);
     if(!encoder)[self finishEncoder];return encoder;
 }
+- (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType{(void)dispatchType;return [self computeCommandEncoder];}
+- (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)descriptor{(void)descriptor;return [self computeCommandEncoder];}
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor
 {
     [_condition lock];bool allowed=_state.beginEncoder();[_condition unlock];
@@ -498,8 +501,10 @@ static NSError *metal_queue_error(NSString *message,NSInteger code=MTLCommandBuf
 - (CFTimeInterval)GPUEndTime{return 0.0;}
 - (void)pushDebugGroup:(NSString *)string{(void)string;}
 - (void)popDebugGroup{}
+- (void)insertDebugSignpost:(NSString *)string{(void)string;}
 - (void)commitAndHold{[self commit];}
 - (BOOL)commitAndWaitUntilSubmitted{[self commit];return YES;}
+- (void)commitAndWaitUntilCompleted{[self commit];[self waitUntilCompleted];}
 - (void)addPurgedResource:(id<MTLResource>)resource{(void)resource;}
 - (void)addPurgedHeap:(id<MTLHeap>)heap{(void)heap;}
 - (MTLCommandBufferErrorOption)errorOptions{return MTLCommandBufferErrorOptionNone;}
@@ -550,10 +555,52 @@ static NSError *metal_queue_error(NSString *message,NSInteger code=MTLCommandBuf
     if(_ended || !record_metal_blit_copy_texture_to_buffer(_commands,sourceTexture,sourceSlice,sourceLevel,sourceOrigin,sourceSize,destinationBuffer,destinationOffset,destinationBytesPerRow,destinationBytesPerImage))
         [NSException raise:NSInvalidArgumentException format:@"Invalid Metal texture-to-buffer blit range/owner/state"];
 }
+- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer sourceOffset:(NSUInteger)sourceOffset sourceBytesPerRow:(NSUInteger)sourceBytesPerRow sourceBytesPerImage:(NSUInteger)sourceBytesPerImage sourceSize:(MTLSize)sourceSize toTexture:(id<MTLTexture>)destinationTexture destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel destinationOrigin:(MTLOrigin)destinationOrigin options:(MTLBlitOption)options
+{
+    if(!sweet_metal_blit_options_supported((uint64_t)options))
+        [NSException raise:NSInvalidArgumentException format:@"Unsupported Metal buffer-to-texture blit options"];
+    [self copyFromBuffer:sourceBuffer sourceOffset:sourceOffset sourceBytesPerRow:sourceBytesPerRow sourceBytesPerImage:sourceBytesPerImage sourceSize:sourceSize toTexture:destinationTexture destinationSlice:destinationSlice destinationLevel:destinationLevel destinationOrigin:destinationOrigin];
+}
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize toBuffer:(id<MTLBuffer>)destinationBuffer destinationOffset:(NSUInteger)destinationOffset destinationBytesPerRow:(NSUInteger)destinationBytesPerRow destinationBytesPerImage:(NSUInteger)destinationBytesPerImage options:(MTLBlitOption)options
+{
+    if(!sweet_metal_blit_options_supported((uint64_t)options))
+        [NSException raise:NSInvalidArgumentException format:@"Unsupported Metal texture-to-buffer blit options"];
+    [self copyFromTexture:sourceTexture sourceSlice:sourceSlice sourceLevel:sourceLevel sourceOrigin:sourceOrigin sourceSize:sourceSize toBuffer:destinationBuffer destinationOffset:destinationOffset destinationBytesPerRow:destinationBytesPerRow destinationBytesPerImage:destinationBytesPerImage];
+}
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel toTexture:(id<MTLTexture>)destinationTexture destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel sliceCount:(NSUInteger)sliceCount levelCount:(NSUInteger)levelCount
+{
+    if(_ended || !sourceTexture || !destinationTexture || !sliceCount || !levelCount)
+        [NSException raise:NSInvalidArgumentException format:@"Invalid Metal full texture blit slice/level count"];
+    for(NSUInteger s=0;s<sliceCount;++s){
+        for(NSUInteger l=0;l<levelCount;++l){
+            uint32_t w=0,h=0,d=0;
+            if(!sweet_metal_blit_full_texture_dims(sourceTexture.width,sourceTexture.height,sourceTexture.depth,destinationTexture.width,destinationTexture.height,destinationTexture.depth,(uint32_t)(sourceLevel+l),(uint32_t)(destinationLevel+l),&w,&h,&d))
+                [NSException raise:NSInvalidArgumentException format:@"Invalid Metal full texture blit mip dimensions"];
+            [self copyFromTexture:sourceTexture sourceSlice:sourceSlice+s sourceLevel:sourceLevel+l sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(w,h,d) toTexture:destinationTexture destinationSlice:destinationSlice+s destinationLevel:destinationLevel+l destinationOrigin:MTLOriginMake(0,0,0)];
+        }
+    }
+}
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture toTexture:(id<MTLTexture>)destinationTexture
+{
+    if(_ended || !sourceTexture || !destinationTexture)
+        [NSException raise:NSInvalidArgumentException format:@"Invalid Metal copyFromTexture:toTexture: operands"];
+    NSUInteger slices=sourceTexture.arrayLength<destinationTexture.arrayLength?sourceTexture.arrayLength:destinationTexture.arrayLength;
+    if(!slices)slices=1;
+    NSUInteger levels=sourceTexture.mipmapLevelCount<destinationTexture.mipmapLevelCount?sourceTexture.mipmapLevelCount:destinationTexture.mipmapLevelCount;
+    if(!levels)levels=1;
+    [self copyFromTexture:sourceTexture sourceSlice:0 sourceLevel:0 toTexture:destinationTexture destinationSlice:0 destinationLevel:0 sliceCount:slices levelCount:levels];
+}
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture
 {if(_ended || !record_metal_mipmaps(_commands,texture))[NSException raise:NSInvalidArgumentException format:@"Invalid Metal mipmap texture/state/owner"];
 }
 #endif
+- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture{(void)texture;}
+- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level{(void)texture;(void)slice;(void)level;}
+- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture{(void)texture;}
+- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level{(void)texture;(void)slice;(void)level;}
+- (void)pushDebugGroup:(NSString *)string{(void)string;}
+- (void)popDebugGroup{}
+- (void)insertDebugSignpost:(NSString *)string{(void)string;}
 - (void)synchronizeResource:(id<MTLResource>)resource
 {
     if(_ended)[NSException raise:NSInternalInconsistencyException format:@"Metal blit encoder already ended"];

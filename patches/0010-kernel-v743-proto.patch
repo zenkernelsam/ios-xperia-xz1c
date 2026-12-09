@@ -1,0 +1,896 @@
+# v743 Patch 0010 (F1): MSM8998 Kryo 280 Dual-Cluster PLL Strictly Read-Only Frequency Telemetry
+# Target base: c28a7b48 / v742 overlay (after 0001..0009)
+# Scope: iokit/Kernel/arm/LilacCpuFreqCore.h, iokit/Kernel/arm/LilacPeriphServices.cpp,
+#        iokit/Kernel/arm/test_v743_cpufreq_proto.cpp (host ASan+UBSan unit test)
+# Non-frozen incremental rebuild target: LilacPeriphServices.arm64.cpo (same as v741 F2 & v742 F1)
+# Frozen objects touched: ZERO (0 / 1,107; SweetGPU.cpp & xnu/lilac-current.patch untouched)
+# Hardware safety: 100% read-only MMIO (0x17916000 pwrcl_pll & 0x17816000 perfcl_pll, 0x1000 each);
+#                  0 writes; unlocked PLL discard; OOB/dead-bus fail-closed after 3 faults;
+#                  sweetcpufreq=0 bypass; single-line SWEET CPUFREQ V743 log strictly <= 180 B.
+
+diff -ruN a/iokit/Kernel/arm/LilacCpuFreqCore.h b/iokit/Kernel/arm/LilacCpuFreqCore.h
+--- a/iokit/Kernel/arm/LilacCpuFreqCore.h	1970-01-01 08:00:00.000000000 +0800
++++ b/iokit/Kernel/arm/LilacCpuFreqCore.h	2026-12-09 08:36:29.159350600 +0800
+@@ -0,0 +1,361 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * v743 F1 Non-Frozen Peripheral Prototype Core:
++ *   LilacCpuFreqService — MSM8998 Kryo 280 Dual-Cluster PLL Read-Only Frequency Telemetry
++ *   Architecture mirrors v741 F2 (Hall GPIO124) & v742 F1 (TSENS 20-zone read-only MMIO).
++ *
++ * Device-tree verified against repository dtb.img (Sony Xperia XZ1 Compact / lilac):
++ *   Node: /soc/qcom,cpu-clock-8998@179c0000 (compatible = "qcom,cpu-clock-osm-msm8998-v2")
++ *   - pwrcl_pll  (Silver, CPU0..3): reg = <0x17916000 0x1000>
++ *   - perfcl_pll (Gold,   CPU4..7): reg = <0x17816000 0x1000>
++ *   - qcom,xo-clk-rate        = <0x124f800> (19,200,000 Hz = 19.2 MHz)
++ *   - qcom,l-val-base         = <0x17916004 0x17816004> (offset +0x04)
++ *   - qcom,apcs-pll-user-ctl  = <0x1791600c 0x1781600c> (offset +0x0c)
++ *   - speedbin0..3 L-val ranges:
++ *       Silver (pwrcl):  L = 15..99  (288.0 MHz .. 1900.8 MHz)
++ *       Gold   (perfcl): L = 18..135 (345.6 MHz .. 2592.0 MHz)
++ *
++ * Hard Safety Invariants:
++ *   1. 100% READ-ONLY MMIO: zero writes to any APCS/OSM/PLL register.
++ *   2. Zero touches to frozen objects (SweetGPU.cpp / allocator / SCM / PON / RPC / VM / sweet_spmi.o).
++ *   3. Boot-arg bypass: sweetcpufreq=0 disables MMIO mapping and polling cleanly.
++ *   4. Unlocked PLL (LOCK_DET=0 or OUTCTRL/BYPASSNL/RESET_N != 0x7 or MAIN_EN=0) discarded.
++ *   5. Dead-bus (0xffffffff), invalid post-div, or out-of-bounds L/freq increments bad_streak;
++ *      3 consecutive faults trigger permanent fail-closed stop.
++ *   6. Single-line kernel telemetry log strictly <= 180 bytes.
++ */
++#ifndef LILAC_CPUFREQ_CORE_H
++#define LILAC_CPUFREQ_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#if !defined(KERNEL) && !defined(XNU_KERNEL_PRIVATE)
++#include <stdio.h>
++#else
++#include <libkern/libkern.h>
++#endif
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++    /* Physical base addresses & mapping size from lilac dtb.img */
++    LILAC_V743_PWRCL_PLL_PA          = 0x17916000u, /* Silver cluster (CPU0..3) */
++    LILAC_V743_PERFCL_PLL_PA         = 0x17816000u, /* Gold cluster   (CPU4..7) */
++    LILAC_V743_PLL_MAP_SIZE          = 0x1000u,     /* 4 KiB per cluster PLL */
++    LILAC_V743_CLUSTER_COUNT         = 2u,
++
++    /* Cluster indices */
++    LILAC_V743_CLUSTER_PWR           = 0u,
++    LILAC_V743_CLUSTER_PERF          = 1u,
++
++    /* Kryo 280 / Huayra APCS PLL read-only register offsets */
++    LILAC_V743_PLL_MODE_OFF          = 0x0000u,
++    LILAC_V743_PLL_L_VAL_OFF         = 0x0004u,
++    LILAC_V743_PLL_USER_CTL_OFF      = 0x000cu,
++
++    /* PLL_MODE bitfields */
++    LILAC_V743_PLL_MODE_OUTCTRL      = (1u << 0),
++    LILAC_V743_PLL_MODE_BYPASSNL     = (1u << 1),
++    LILAC_V743_PLL_MODE_RESET_N      = (1u << 2),
++    LILAC_V743_PLL_MODE_ACTIVE_MASK  = 0x00000007u,
++
++    /* PLL_L_VAL bitfields */
++    LILAC_V743_PLL_L_VAL_MASK        = 0x000000ffu,
++
++    /* PLL_USER_CTL bitfields */
++    LILAC_V743_PLL_USER_MAIN_EN      = (1u << 0),
++    LILAC_V743_PLL_POST_DIV_SHIFT    = 8u,
++    LILAC_V743_PLL_POST_DIV_MASK     = 0x0000000fu,
++
++    /* Reference clock & safety bounds from lilac dtb.img speedbin0..3 */
++    LILAC_V743_XO_KHZ                = 19200u,      /* 19.2 MHz */
++    LILAC_V743_PWRCL_MIN_L           = 15u,         /* 288.0 MHz */
++    LILAC_V743_PWRCL_MAX_L           = 105u,        /* 2016.0 MHz (bin0 max 99) */
++    LILAC_V743_PERFCL_MIN_L          = 15u,         /* 288.0 MHz (bin0 min 18) */
++    LILAC_V743_PERFCL_MAX_L          = 145u,        /* 2784.0 MHz (bin0 max 135) */
++    LILAC_V743_MIN_VALID_KHZ         = 150000u,     /* 150 MHz */
++    LILAC_V743_MAX_VALID_KHZ         = 2800000u,    /* 2800 MHz */
++
++    /* Cadence & fail-closed limits */
++    LILAC_V743_CPUFREQ_POLL_MS       = 5000u,       /* 0.2 Hz read-only poll */
++    LILAC_V743_CPUFREQ_LOG_EVERY_N   = 6u,          /* periodic log every 30s */
++    LILAC_V743_CPUFREQ_LOG_DELTA_KHZ = 19200u,      /* >= 19.2 MHz (1 L-step) */
++    LILAC_V743_CPUFREQ_MAX_BAD_STREAK = 3u,         /* fail-closed after 3 faults */
++    LILAC_V743_CPUFREQ_LINE_MAX      = 180u         /* hard single-line log cap */
++};
++
++/* Bit 31 exceeds ISO C11 enum signed int range; define as unsigned constant. */
++#define LILAC_V743_PLL_MODE_LOCK_DET (1u << 31)
++
++enum lilac_v743_cpufreq_rc {
++    LILAC_V743_CPUFREQ_OK       = 0,
++    LILAC_V743_CPUFREQ_BYPASSED = 1,
++    LILAC_V743_CPUFREQ_NO_VALID = -1,
++    LILAC_V743_CPUFREQ_BAD_HW   = -2,
++    LILAC_V743_CPUFREQ_OOB      = -3,
++    LILAC_V743_CPUFREQ_STOPPED  = -4
++};
++
++/* Read-only MMIO callback: MUST NEVER write to hardware. Returns 0 on success. */
++struct lilac_v743_cpufreq_ops {
++    int (*read32)(void *ctx, uint32_t cluster_idx, uint32_t offset, uint32_t *out);
++};
++
++struct lilac_v743_cluster_sample {
++    uint32_t mode_raw;
++    uint32_t l_raw;
++    uint32_t user_ctl_raw;
++    uint32_t freq_khz;
++    uint16_t l_val;
++    uint8_t  post_div;
++    bool     locked;
++    bool     valid;
++};
++
++struct lilac_v743_cpufreq_state {
++    bool     enabled;
++    bool     bypassed;
++    bool     stopped;
++    bool     has_valid;
++    uint8_t  valid_clusters;
++    uint8_t  lock_mask;        /* bit0=pwrcl locked, bit1=perfcl locked */
++    uint8_t  last_logged_valid;
++    uint32_t poll_ok;
++    uint32_t bad_streak;
++    uint32_t invalid_samples;
++    uint32_t oob_samples;
++    uint32_t last_logged_poll;
++    uint32_t last_logged_pwr_khz;
++    uint32_t last_logged_perf_khz;
++    struct lilac_v743_cluster_sample clusters[LILAC_V743_CLUSTER_COUNT];
++};
++
++static inline uint32_t
++lilac_v743_decode_post_div(uint32_t user_ctl)
++{
++    uint32_t raw = (user_ctl >> LILAC_V743_PLL_POST_DIV_SHIFT) & LILAC_V743_PLL_POST_DIV_MASK;
++    if (raw == 0u) return 1u;
++    if (raw == 1u) return 2u;
++    if (raw == 3u) return 4u;
++    return 0u; /* invalid / unsupported post-divider */
++}
++
++static inline bool
++lilac_v743_l_val_in_bounds(uint32_t cluster_idx, uint32_t l_val)
++{
++    if (cluster_idx == LILAC_V743_CLUSTER_PWR) {
++        return l_val >= LILAC_V743_PWRCL_MIN_L && l_val <= LILAC_V743_PWRCL_MAX_L;
++    }
++    if (cluster_idx == LILAC_V743_CLUSTER_PERF) {
++        return l_val >= LILAC_V743_PERFCL_MIN_L && l_val <= LILAC_V743_PERFCL_MAX_L;
++    }
++    return false;
++}
++
++static inline void
++lilac_v743_cpufreq_init(struct lilac_v743_cpufreq_state *st, bool enabled)
++{
++    if (!st) return;
++    memset(st, 0, sizeof(*st));
++    st->enabled = enabled;
++    st->bypassed = !enabled;
++}
++
++static inline enum lilac_v743_cpufreq_rc
++lilac_v743_cpufreq_record_fault(struct lilac_v743_cpufreq_state *st,
++                                enum lilac_v743_cpufreq_rc rc)
++{
++    st->bad_streak++;
++    if (st->bad_streak >= LILAC_V743_CPUFREQ_MAX_BAD_STREAK) {
++        st->stopped = true;
++        return LILAC_V743_CPUFREQ_STOPPED;
++    }
++    return rc;
++}
++
++static inline enum lilac_v743_cpufreq_rc
++lilac_v743_cpufreq_poll_step(struct lilac_v743_cpufreq_state *st,
++                             const struct lilac_v743_cpufreq_ops *ops,
++                             void *ctx)
++{
++    if (!st) return LILAC_V743_CPUFREQ_BAD_HW;
++    if (st->bypassed) return LILAC_V743_CPUFREQ_BYPASSED;
++    if (st->stopped) return LILAC_V743_CPUFREQ_STOPPED;
++    if (!ops || !ops->read32) {
++        return lilac_v743_cpufreq_record_fault(st, LILAC_V743_CPUFREQ_BAD_HW);
++    }
++
++    uint8_t valid_cnt = 0u;
++    uint8_t lock_mask = 0u;
++    bool saw_dead_bus = false;
++    bool saw_oob = false;
++    uint32_t io_ok_clusters = 0u;
++
++    for (uint32_t c = 0u; c < LILAC_V743_CLUSTER_COUNT; c++) {
++        struct lilac_v743_cluster_sample sample;
++        memset(&sample, 0, sizeof(sample));
++
++        uint32_t mode = 0u, l_reg = 0u, uctl = 0u;
++        int r0 = ops->read32(ctx, c, LILAC_V743_PLL_MODE_OFF, &mode);
++        int r1 = ops->read32(ctx, c, LILAC_V743_PLL_L_VAL_OFF, &l_reg);
++        int r2 = ops->read32(ctx, c, LILAC_V743_PLL_USER_CTL_OFF, &uctl);
++        if (r0 != 0 || r1 != 0 || r2 != 0) {
++            st->clusters[c] = sample;
++            continue;
++        }
++        io_ok_clusters++;
++        sample.mode_raw = mode;
++        sample.l_raw = l_reg;
++        sample.user_ctl_raw = uctl;
++
++        /* Dead bus / unmapped decode guard */
++        if (mode == 0xffffffffu || l_reg == 0xffffffffu || uctl == 0xffffffffu) {
++            saw_dead_bus = true;
++            st->clusters[c] = sample;
++            continue;
++        }
++
++        bool locked = ((mode & LILAC_V743_PLL_MODE_LOCK_DET) != 0u) &&
++                      ((mode & LILAC_V743_PLL_MODE_ACTIVE_MASK) == LILAC_V743_PLL_MODE_ACTIVE_MASK) &&
++                      ((uctl & LILAC_V743_PLL_USER_MAIN_EN) != 0u);
++        sample.locked = locked;
++        if (!locked) {
++            st->invalid_samples++;
++            st->clusters[c] = sample;
++            continue;
++        }
++        lock_mask |= (uint8_t)(1u << c);
++
++        uint32_t l_val = l_reg & LILAC_V743_PLL_L_VAL_MASK;
++        uint32_t post_div = lilac_v743_decode_post_div(uctl);
++        if (post_div == 0u || !lilac_v743_l_val_in_bounds(c, l_val)) {
++            st->oob_samples++;
++            saw_oob = true;
++            st->clusters[c] = sample;
++            continue;
++        }
++
++        uint32_t freq_khz = (l_val * LILAC_V743_XO_KHZ) / post_div;
++        if (freq_khz < LILAC_V743_MIN_VALID_KHZ || freq_khz > LILAC_V743_MAX_VALID_KHZ) {
++            st->oob_samples++;
++            saw_oob = true;
++            st->clusters[c] = sample;
++            continue;
++        }
++
++        sample.l_val = (uint16_t)l_val;
++        sample.post_div = (uint8_t)post_div;
++        sample.freq_khz = freq_khz;
++        sample.valid = true;
++        st->clusters[c] = sample;
++        valid_cnt++;
++    }
++
++    st->valid_clusters = valid_cnt;
++    st->lock_mask = lock_mask;
++
++    if (io_ok_clusters == 0u || saw_dead_bus) {
++        return lilac_v743_cpufreq_record_fault(st, LILAC_V743_CPUFREQ_BAD_HW);
++    }
++    if (valid_cnt == 0u) {
++        return lilac_v743_cpufreq_record_fault(
++            st, saw_oob ? LILAC_V743_CPUFREQ_OOB : LILAC_V743_CPUFREQ_NO_VALID);
++    }
++
++    st->bad_streak = 0u;
++    st->poll_ok++;
++    st->has_valid = true;
++    return LILAC_V743_CPUFREQ_OK;
++}
++
++static inline bool
++lilac_v743_cpufreq_should_log(struct lilac_v743_cpufreq_state *st)
++{
++    if (!st || !st->has_valid) return false;
++    uint32_t pwr_khz  = st->clusters[LILAC_V743_CLUSTER_PWR].valid
++                        ? st->clusters[LILAC_V743_CLUSTER_PWR].freq_khz : 0u;
++    uint32_t perf_khz = st->clusters[LILAC_V743_CLUSTER_PERF].valid
++                        ? st->clusters[LILAC_V743_CLUSTER_PERF].freq_khz : 0u;
++
++    bool emit = false;
++    if (st->last_logged_poll == 0u) {
++        emit = true;
++    } else if (st->valid_clusters != st->last_logged_valid) {
++        emit = true;
++    } else if ((st->poll_ok - st->last_logged_poll) >= LILAC_V743_CPUFREQ_LOG_EVERY_N) {
++        emit = true;
++    } else {
++        uint32_t dp = (pwr_khz >= st->last_logged_pwr_khz)
++                      ? (pwr_khz - st->last_logged_pwr_khz)
++                      : (st->last_logged_pwr_khz - pwr_khz);
++        uint32_t df = (perf_khz >= st->last_logged_perf_khz)
++                      ? (perf_khz - st->last_logged_perf_khz)
++                      : (st->last_logged_perf_khz - perf_khz);
++        if (dp >= LILAC_V743_CPUFREQ_LOG_DELTA_KHZ ||
++            df >= LILAC_V743_CPUFREQ_LOG_DELTA_KHZ) {
++            emit = true;
++        }
++    }
++
++    if (emit) {
++        st->last_logged_poll = st->poll_ok;
++        st->last_logged_valid = st->valid_clusters;
++        st->last_logged_pwr_khz = pwr_khz;
++        st->last_logged_perf_khz = perf_khz;
++    }
++    return emit;
++}
++
++static inline int
++lilac_v743_cpufreq_format_line(const struct lilac_v743_cpufreq_state *st,
++                               char out[LILAC_V743_CPUFREQ_LINE_MAX])
++{
++    if (!st || !out) return -1;
++    int n = 0;
++    if (st->bypassed) {
++        n = snprintf(out, LILAC_V743_CPUFREQ_LINE_MAX,
++                     "SWEET CPUFREQ V743: bypassed=1 arg=sweetcpufreq=0");
++    } else if (st->stopped) {
++        n = snprintf(out, LILAC_V743_CPUFREQ_LINE_MAX,
++                     "SWEET CPUFREQ V743: stopped=1 streak=%u inv=%u oob=%u pwr_m=0x%08x perf_m=0x%08x",
++                     st->bad_streak, st->invalid_samples, st->oob_samples,
++                     st->clusters[LILAC_V743_CLUSTER_PWR].mode_raw,
++                     st->clusters[LILAC_V743_CLUSTER_PERF].mode_raw);
++    } else if (!st->has_valid) {
++        n = snprintf(out, LILAC_V743_CPUFREQ_LINE_MAX,
++                     "SWEET CPUFREQ V743: ok=0 err=no_valid_cluster");
++    } else {
++        const struct lilac_v743_cluster_sample *pwr = &st->clusters[LILAC_V743_CLUSTER_PWR];
++        const struct lilac_v743_cluster_sample *perf = &st->clusters[LILAC_V743_CLUSTER_PERF];
++        char pwr_buf[32];
++        char perf_buf[32];
++        if (pwr->valid) {
++            snprintf(pwr_buf, sizeof(pwr_buf), "%uMHz(L=%u,d=%u)",
++                     pwr->freq_khz / 1000u, (unsigned)pwr->l_val, (unsigned)pwr->post_div);
++        } else {
++            snprintf(pwr_buf, sizeof(pwr_buf), "na");
++        }
++        if (perf->valid) {
++            snprintf(perf_buf, sizeof(perf_buf), "%uMHz(L=%u,d=%u)",
++                     perf->freq_khz / 1000u, (unsigned)perf->l_val, (unsigned)perf->post_div);
++        } else {
++            snprintf(perf_buf, sizeof(perf_buf), "na");
++        }
++        n = snprintf(out, LILAC_V743_CPUFREQ_LINE_MAX,
++                     "SWEET CPUFREQ V743: ok=1 v=%u/%u pwr=%s perf=%s lock=%u poll=%u inv=%u oob=%u",
++                     (unsigned)st->valid_clusters, (unsigned)LILAC_V743_CLUSTER_COUNT,
++                     pwr_buf, perf_buf, (unsigned)st->lock_mask,
++                     st->poll_ok, st->invalid_samples, st->oob_samples);
++    }
++    if (n < 0 || (size_t)n >= LILAC_V743_CPUFREQ_LINE_MAX) return -1;
++    return n;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* LILAC_CPUFREQ_CORE_H */
+diff -ruN a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPeriphServices.cpp
+--- a/iokit/Kernel/arm/LilacPeriphServices.cpp	2026-12-09 08:36:29.128147800 +0800
++++ b/iokit/Kernel/arm/LilacPeriphServices.cpp	2026-12-09 08:36:29.158350600 +0800
+@@ -24,6 +24,7 @@
+ #include "LilacPeriphServiceCore.h"
+ #include "LilacDisplayPowerSync.h"
+ #include "LilacTsensCore.h"
++#include "LilacCpuFreqCore.h"
+ 
+ extern "C" {
+ int sweet_spmi_init(void);
+@@ -111,6 +112,23 @@
+ 	return 0;
+ }
+ 
++struct lilac_v743_cpufreq_mmio_ctx {
++	vm_offset_t pages[LILAC_V743_CLUSTER_COUNT];
++};
++
++/* Strictly 100% read-only MMIO accessor for MSM8998 Kryo 280 cluster PLLs (0 writes). */
++static int
++lilac_v743_cpufreq_read_mmio(void *ctx, uint32_t cluster_idx, uint32_t off, uint32_t *out)
++{
++	const auto *m = (const struct lilac_v743_cpufreq_mmio_ctx *)ctx;
++	if (!m || !out || cluster_idx >= LILAC_V743_CLUSTER_COUNT || !m->pages[cluster_idx]) return -1;
++	if ((off & 3u) != 0u || off + 4u > LILAC_V743_PLL_MAP_SIZE) return -1;
++	const volatile uint32_t *reg = (const volatile uint32_t *)(m->pages[cluster_idx] + off);
++	*out = *reg;
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return 0;
++}
++
+ class LilacHapticsService : public IOService {
+ 	OSDeclareDefaultStructors(LilacHapticsService);
+ public:
+@@ -540,6 +558,151 @@
+ 	return kIOReturnUnsupported;
+ }
+ 
++class LilacCpuFreqService : public IOService {
++	OSDeclareDefaultStructors(LilacCpuFreqService);
++public:
++	bool initService(vm_offset_t pwr_page, vm_offset_t perf_page, bool enabled);
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++private:
++	struct lilac_v743_cpufreq_state fState;
++	struct lilac_v743_cpufreq_mmio_ctx fMmio;
++	struct lilac_v743_cpufreq_ops fOps;
++	IOWorkLoop *fLoop;
++	IOTimerEventSource *fTimer;
++	bool fRunning;
++	void publishProperties(void);
++	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
++	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
++};
++
++OSDefineMetaClassAndStructors(LilacCpuFreqService, IOService);
++
++void
++LilacCpuFreqService::publishProperties(void)
++{
++	setProperty("bypassed", fState.bypassed);
++	setProperty("stopped", fState.stopped);
++	setProperty("valid-clusters", (uint32_t)fState.valid_clusters, 32);
++	setProperty("lock-mask", (uint32_t)fState.lock_mask, 32);
++	setProperty("poll-ok", (uint32_t)fState.poll_ok, 32);
++	setProperty("invalid-samples", (uint32_t)fState.invalid_samples, 32);
++	setProperty("oob-samples", (uint32_t)fState.oob_samples, 32);
++	if (fState.clusters[LILAC_V743_CLUSTER_PWR].valid) {
++		setProperty("pwrcl-khz", fState.clusters[LILAC_V743_CLUSTER_PWR].freq_khz, 32);
++		setProperty("pwrcl-l-val", (uint32_t)fState.clusters[LILAC_V743_CLUSTER_PWR].l_val, 32);
++	}
++	if (fState.clusters[LILAC_V743_CLUSTER_PERF].valid) {
++		setProperty("perfcl-khz", fState.clusters[LILAC_V743_CLUSTER_PERF].freq_khz, 32);
++		setProperty("perfcl-l-val", (uint32_t)fState.clusters[LILAC_V743_CLUSTER_PERF].l_val, 32);
++	}
++}
++
++bool
++LilacCpuFreqService::initService(vm_offset_t pwr_page, vm_offset_t perf_page, bool enabled)
++{
++	if (!IOService::init()) return false;
++	fMmio.pages[LILAC_V743_CLUSTER_PWR] = pwr_page;
++	fMmio.pages[LILAC_V743_CLUSTER_PERF] = perf_page;
++	fOps.read32 = lilac_v743_cpufreq_read_mmio;
++	fLoop = nullptr;
++	fTimer = nullptr;
++	fRunning = false;
++	lilac_v743_cpufreq_init(&fState, enabled);
++	setName("cpu-clock-osm");
++	setProperty("compatible", "qcom,cpu-clock-osm-msm8998-v2");
++	setProperty("pwrcl-pll-pa", (uint32_t)LILAC_V743_PWRCL_PLL_PA, 32);
++	setProperty("perfcl-pll-pa", (uint32_t)LILAC_V743_PERFCL_PLL_PA, 32);
++	setProperty("xo-khz", (uint32_t)LILAC_V743_XO_KHZ, 32);
++	setProperty("poll-ms", (uint32_t)LILAC_V743_CPUFREQ_POLL_MS, 32);
++	char line[LILAC_V743_CPUFREQ_LINE_MAX];
++	if (fState.bypassed) {
++		(void)lilac_v743_cpufreq_format_line(&fState, line);
++		IOLog("%s\n", line);
++	} else if (fMmio.pages[0] || fMmio.pages[1]) {
++		auto rc = lilac_v743_cpufreq_poll_step(&fState, &fOps, &fMmio);
++		if (rc == LILAC_V743_CPUFREQ_OK && lilac_v743_cpufreq_should_log(&fState)) {
++			(void)lilac_v743_cpufreq_format_line(&fState, line);
++			IOLog("%s\n", line);
++		}
++	}
++	publishProperties();
++	return true;
++}
++
++bool
++LilacCpuFreqService::start(IOService *provider)
++{
++	if (!IOService::start(provider)) return false;
++	if (fState.bypassed || fState.stopped || (!fMmio.pages[0] && !fMmio.pages[1])) return true;
++	fLoop = IOWorkLoop::workLoop();
++	fTimer = IOTimerEventSource::timerEventSource(this, &LilacCpuFreqService::timerFired);
++	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
++		fRunning = true;
++		fTimer->setTimeoutMS(LILAC_V743_CPUFREQ_POLL_MS);
++	}
++	return true;
++}
++
++void
++LilacCpuFreqService::timerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	auto *self = OSDynamicCast(LilacCpuFreqService, owner);
++	if (!self || !self->fRunning) return;
++	auto rc = lilac_v743_cpufreq_poll_step(&self->fState, &self->fOps, &self->fMmio);
++	char line[LILAC_V743_CPUFREQ_LINE_MAX];
++	if (rc == LILAC_V743_CPUFREQ_OK) {
++		self->publishProperties();
++		if (lilac_v743_cpufreq_should_log(&self->fState)) {
++			(void)lilac_v743_cpufreq_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V743_CPUFREQ_STOPPED) {
++		self->fRunning = false;
++		self->publishProperties();
++		(void)lilac_v743_cpufreq_format_line(&self->fState, line);
++		IOLog("%s\n", line);
++		return;
++	}
++	sender->setTimeoutMS(LILAC_V743_CPUFREQ_POLL_MS);
++}
++
++IOReturn
++LilacCpuFreqService::stopPolling(OSObject *owner, void *, void *, void *, void *)
++{
++	auto *self = OSDynamicCast(LilacCpuFreqService, owner);
++	if (!self) return kIOReturnBadArgument;
++	self->fRunning = false;
++	if (self->fTimer) { self->fTimer->cancelTimeout(); self->fTimer->disable(); }
++	return kIOReturnSuccess;
++}
++
++void
++LilacCpuFreqService::stop(IOService *provider)
++{
++	if (fLoop && fTimer) {
++		(void)fLoop->runAction(&LilacCpuFreqService::stopPolling, this);
++		fLoop->removeEventSource(fTimer);
++	}
++	IOService::stop(provider);
++}
++
++void
++LilacCpuFreqService::free(void)
++{
++	OSSafeReleaseNULL(fTimer);
++	OSSafeReleaseNULL(fLoop);
++	IOService::free();
++}
++
++IOReturn
++LilacCpuFreqService::setProperties(OSObject *)
++{
++	return kIOReturnUnsupported;
++}
++
+ static bool g_lilac_v740_periph_attached;
+ 
+ extern void lilac_v740_periph_services_attach(IOService *expert);
+@@ -618,7 +781,23 @@
+ 			tsens->release();
+ 		}
+ 	}
+-	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u\n",
+-	    dt_ok ? 1u : 0u, hap_ok ? 1u : 0u, rgb_ok ? 1u : 0u, hall_ok ? 1u : 0u, tsens_ok ? 1u : 0u);
++	uint32_t cpufreq_arg = 1u;
++	(void)PE_parse_boot_argn("sweetcpufreq", &cpufreq_arg, sizeof(cpufreq_arg));
++	bool cpufreq_en = (cpufreq_arg != 0u);
++	vm_offset_t pwr_pll_page = cpufreq_en ? ml_io_map(LILAC_V743_PWRCL_PLL_PA, LILAC_V743_PLL_MAP_SIZE) : 0u;
++	vm_offset_t perf_pll_page = cpufreq_en ? ml_io_map(LILAC_V743_PERFCL_PLL_PA, LILAC_V743_PLL_MAP_SIZE) : 0u;
++	bool cpufreq_ok = false;
++	if (auto cpufreq = new LilacCpuFreqService) {
++		if (cpufreq->initService(pwr_pll_page, perf_pll_page, cpufreq_en) &&
++		    cpufreq->attach(expert) && cpufreq->start(expert)) {
++			cpufreq->registerService();
++			cpufreq_ok = true;
++		} else {
++			cpufreq->release();
++		}
++	}
++	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u\n",
++	    dt_ok ? 1u : 0u, hap_ok ? 1u : 0u, rgb_ok ? 1u : 0u, hall_ok ? 1u : 0u,
++	    tsens_ok ? 1u : 0u, cpufreq_ok ? 1u : 0u);
+ }
+ #endif /* SWEET */
+diff -ruN a/iokit/Kernel/arm/test_v743_cpufreq_proto.cpp b/iokit/Kernel/arm/test_v743_cpufreq_proto.cpp
+--- a/iokit/Kernel/arm/test_v743_cpufreq_proto.cpp	1970-01-01 08:00:00.000000000 +0800
++++ b/iokit/Kernel/arm/test_v743_cpufreq_proto.cpp	2026-12-09 08:36:29.160350600 +0800
+@@ -0,0 +1,304 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * Host ASan+UBSan unit tests for v743 F1 LilacCpuFreqCore.h
++ * (MSM8998 Kryo 280 Dual-Cluster PLL Read-Only Frequency Telemetry)
++ */
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <string>
++
++#include "LilacCpuFreqCore.h"
++
++static int g_pass = 0;
++static int g_fail = 0;
++
++#define CHECK(cond, msg)                                                      \
++    do {                                                                      \
++        if (cond) {                                                           \
++            g_pass++;                                                         \
++        } else {                                                              \
++            g_fail++;                                                         \
++            std::fprintf(stderr, "FAIL [line %d]: %s\n", __LINE__, (msg));    \
++        }                                                                     \
++    } while (0)
++
++struct VirtualPllMmio {
++    uint32_t regs[LILAC_V743_CLUSTER_COUNT][LILAC_V743_PLL_MAP_SIZE / 4u];
++    bool     fail_cluster[LILAC_V743_CLUSTER_COUNT];
++    uint32_t read_count;
++    uint32_t write_count; /* invariant: must remain strictly 0 */
++};
++
++static void
++vmmio_reset(VirtualPllMmio *m)
++{
++    std::memset(m, 0, sizeof(*m));
++}
++
++static void
++vmmio_set_cluster(VirtualPllMmio *m, uint32_t c, uint32_t mode, uint32_t l_val, uint32_t uctl)
++{
++    m->regs[c][LILAC_V743_PLL_MODE_OFF / 4u] = mode;
++    m->regs[c][LILAC_V743_PLL_L_VAL_OFF / 4u] = l_val;
++    m->regs[c][LILAC_V743_PLL_USER_CTL_OFF / 4u] = uctl;
++}
++
++static int
++vmmio_read32(void *ctx, uint32_t cluster_idx, uint32_t offset, uint32_t *out)
++{
++    auto *m = static_cast<VirtualPllMmio *>(ctx);
++    if (!m || !out) return -1;
++    if (cluster_idx >= LILAC_V743_CLUSTER_COUNT) return -1;
++    if ((offset & 3u) != 0u || offset + 4u > LILAC_V743_PLL_MAP_SIZE) return -1;
++    if (m->fail_cluster[cluster_idx]) return -1;
++    m->read_count++;
++    *out = m->regs[cluster_idx][offset / 4u];
++    return 0;
++}
++
++static constexpr uint32_t kModeLocked =
++    LILAC_V743_PLL_MODE_LOCK_DET | LILAC_V743_PLL_MODE_ACTIVE_MASK;
++
++static void
++test_nominal_dual_cluster(void)
++{
++    VirtualPllMmio mmio;
++    vmmio_reset(&mmio);
++    /* Silver L=99 (1900.8 MHz), Gold L=128 (2457.6 MHz), post_div=1 */
++    vmmio_set_cluster(&mmio, 0u, kModeLocked, 99u, LILAC_V743_PLL_USER_MAIN_EN);
++    vmmio_set_cluster(&mmio, 1u, kModeLocked, 128u, LILAC_V743_PLL_USER_MAIN_EN);
++
++    struct lilac_v743_cpufreq_state st;
++    struct lilac_v743_cpufreq_ops ops = { vmmio_read32 };
++    lilac_v743_cpufreq_init(&st, true);
++
++    auto rc = lilac_v743_cpufreq_poll_step(&st, &ops, &mmio);
++    CHECK(rc == LILAC_V743_CPUFREQ_OK, "nominal dual cluster returns OK");
++    CHECK(st.valid_clusters == 2u, "both clusters valid");
++    CHECK(st.lock_mask == 3u, "lock_mask == 3");
++    CHECK(st.clusters[0].freq_khz == 1900800u, "Silver 1900800 kHz");
++    CHECK(st.clusters[1].freq_khz == 2457600u, "Gold 2457600 kHz");
++    CHECK(st.poll_ok == 1u && st.bad_streak == 0u, "poll_ok=1 bad_streak=0");
++    CHECK(mmio.read_count == 6u, "6 read32 calls (3 per cluster)");
++    CHECK(mmio.write_count == 0u, "zero writes invariant");
++    CHECK(lilac_v743_cpufreq_should_log(&st), "first valid poll logs");
++
++    char line[LILAC_V743_CPUFREQ_LINE_MAX];
++    int n = lilac_v743_cpufreq_format_line(&st, line);
++    CHECK(n > 0 && n < (int)LILAC_V743_CPUFREQ_LINE_MAX, "formatted line <= 180 B");
++    CHECK(std::strstr(line, "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2457MHz(L=128,d=1)") != nullptr,
++          "nominal log content matches contract");
++}
++
++static void
++test_post_div_modes_and_invalid(void)
++{
++    CHECK(lilac_v743_decode_post_div(0x00000001u) == 1u, "post_div 0 -> /1");
++    CHECK(lilac_v743_decode_post_div(0x00000101u) == 2u, "post_div 1 -> /2");
++    CHECK(lilac_v743_decode_post_div(0x00000301u) == 4u, "post_div 3 -> /4");
++    CHECK(lilac_v743_decode_post_div(0x00000201u) == 0u, "post_div 2 -> invalid");
++    CHECK(lilac_v743_decode_post_div(0x00000f01u) == 0u, "post_div 15 -> invalid");
++
++    VirtualPllMmio mmio;
++    vmmio_reset(&mmio);
++    /* Silver L=64 /2 = 614.4 MHz; Gold L=100 /4 = 480.0 MHz */
++    vmmio_set_cluster(&mmio, 0u, kModeLocked, 64u, LILAC_V743_PLL_USER_MAIN_EN | (1u << 8));
++    vmmio_set_cluster(&mmio, 1u, kModeLocked, 100u, LILAC_V743_PLL_USER_MAIN_EN | (3u << 8));
++
++    struct lilac_v743_cpufreq_state st;
++    struct lilac_v743_cpufreq_ops ops = { vmmio_read32 };
++    lilac_v743_cpufreq_init(&st, true);
++
++    auto rc = lilac_v743_cpufreq_poll_step(&st, &ops, &mmio);
++    CHECK(rc == LILAC_V743_CPUFREQ_OK, "post_div /2 and /4 valid");
++    CHECK(st.clusters[0].freq_khz == 614400u && st.clusters[0].post_div == 2u, "Silver 614400 kHz /2");
++    CHECK(st.clusters[1].freq_khz == 480000u && st.clusters[1].post_div == 4u, "Gold 480000 kHz /4");
++
++    /* Invalid post_div=2 on both -> OOB */
++    vmmio_set_cluster(&mmio, 0u, kModeLocked, 64u, LILAC_V743_PLL_USER_MAIN_EN | (2u << 8));
++    vmmio_set_cluster(&mmio, 1u, kModeLocked, 100u, LILAC_V743_PLL_USER_MAIN_EN | (7u << 8));
++    rc = lilac_v743_cpufreq_poll_step(&st, &ops, &mmio);
++    CHECK(rc == LILAC_V743_CPUFREQ_OOB, "invalid post_div returns OOB");
++    CHECK(st.oob_samples == 2u && st.bad_streak == 1u, "oob_samples=2 bad_streak=1");
++}
++
++static void
++test_partial_cluster_and_unlocked_discard(void)
++{
++    VirtualPllMmio mmio;
++    vmmio_reset(&mmio);
++    /* Silver valid (L=31 -> 595.2 MHz), Gold unlocked (LOCK_DET=0) */
++    vmmio_set_cluster(&mmio, 0u, kModeLocked, 31u, LILAC_V743_PLL_USER_MAIN_EN);
++    vmmio_set_cluster(&mmio, 1u, LILAC_V743_PLL_MODE_ACTIVE_MASK, 100u, LILAC_V743_PLL_USER_MAIN_EN);
++
++    struct lilac_v743_cpufreq_state st;
++    struct lilac_v743_cpufreq_ops ops = { vmmio_read32 };
++    lilac_v743_cpufreq_init(&st, true);
++
++    auto rc = lilac_v743_cpufreq_poll_step(&st, &ops, &mmio);
++    CHECK(rc == LILAC_V743_CPUFREQ_OK, "1/2 cluster valid still succeeds");
++    CHECK(st.valid_clusters == 1u && st.lock_mask == 1u, "valid=1 lock_mask=1");
++    CHECK(st.invalid_samples == 1u, "unlocked Gold counted as invalid_sample");
++    CHECK(st.clusters[0].valid && !st.clusters[1].valid, "Silver valid, Gold discarded");
++
++    char line[LILAC_V743_CPUFREQ_LINE_MAX];
++    int n = lilac_v743_cpufreq_format_line(&st, line);
++    CHECK(n > 0 && std::strstr(line, "v=1/2 pwr=595MHz(L=31,d=1) perf=na lock=1") != nullptr,
++          "partial cluster formats perf=na");
++}
++
++static void
++test_oob_lval_and_low_freq_bounds(void)
++{
++    VirtualPllMmio mmio;
++    vmmio_reset(&mmio);
++    /* Silver L=14 (<15 min) and Gold L=146 (>145 max) -> OOB */
++    vmmio_set_cluster(&mmio, 0u, kModeLocked, 14u, LILAC_V743_PLL_USER_MAIN_EN);
++    vmmio_set_cluster(&mmio, 1u, kModeLocked, 146u, LILAC_V743_PLL_USER_MAIN_EN);
++
++    struct lilac_v743_cpufreq_state st;
++    struct lilac_v743_cpufreq_ops ops = { vmmio_read32 };
++    lilac_v743_cpufreq_init(&st, true);
++
++    auto rc = lilac_v743_cpufreq_poll_step(&st, &ops, &mmio);
++    CHECK(rc == LILAC_V743_CPUFREQ_OOB, "OOB L-val rejected");
++    CHECK(st.oob_samples == 2u, "both OOB counted");
++
++    /* Low freq after /4 divider: L=15 / 4 = 72 MHz < 150 MHz min -> OOB */
++    vmmio_set_cluster(&mmio, 0u, kModeLocked, 15u, LILAC_V743_PLL_USER_MAIN_EN | (3u << 8));
++    vmmio_set_cluster(&mmio, 1u, kModeLocked, 15u, LILAC_V743_PLL_USER_MAIN_EN | (3u << 8));
++    rc = lilac_v743_cpufreq_poll_step(&st, &ops, &mmio);
++    CHECK(rc == LILAC_V743_CPUFREQ_OOB, "sub-150MHz divided freq rejected");
++    CHECK(st.bad_streak == 2u && !st.stopped, "2 faults not yet stopped");
++
++    /* Recovery on 3rd poll resets bad_streak */
++    vmmio_set_cluster(&mmio, 0u, kModeLocked, 15u, LILAC_V743_PLL_USER_MAIN_EN);
++    vmmio_set_cluster(&mmio, 1u, kModeLocked, 135u, LILAC_V743_PLL_USER_MAIN_EN);
++    rc = lilac_v743_cpufreq_poll_step(&st, &ops, &mmio);
++    CHECK(rc == LILAC_V743_CPUFREQ_OK, "recovery poll succeeds");
++    CHECK(st.bad_streak == 0u && !st.stopped, "bad_streak reset to 0 on recovery");
++    CHECK(st.clusters[0].freq_khz == 288000u && st.clusters[1].freq_khz == 2592000u,
++          "boundary min Silver 288MHz and max Gold 2592MHz accepted");
++}
++
++static void
++test_dead_bus_fail_closed_after_3_faults(void)
++{
++    VirtualPllMmio mmio;
++    vmmio_reset(&mmio);
++    vmmio_set_cluster(&mmio, 0u, 0xffffffffu, 0xffffffffu, 0xffffffffu);
++    vmmio_set_cluster(&mmio, 1u, kModeLocked, 100u, LILAC_V743_PLL_USER_MAIN_EN);
++
++    struct lilac_v743_cpufreq_state st;
++    struct lilac_v743_cpufreq_ops ops = { vmmio_read32 };
++    lilac_v743_cpufreq_init(&st, true);
++
++    CHECK(lilac_v743_cpufreq_poll_step(&st, &ops, &mmio) == LILAC_V743_CPUFREQ_BAD_HW, "dead bus fault 1");
++    CHECK(lilac_v743_cpufreq_poll_step(&st, &ops, &mmio) == LILAC_V743_CPUFREQ_BAD_HW, "dead bus fault 2");
++    CHECK(lilac_v743_cpufreq_poll_step(&st, &ops, &mmio) == LILAC_V743_CPUFREQ_STOPPED, "dead bus fault 3 -> STOPPED");
++    CHECK(st.stopped, "state permanently stopped");
++
++    /* Even if hardware recovers, fail-closed stays locked with 0 further reads */
++    uint32_t reads_before = mmio.read_count;
++    vmmio_set_cluster(&mmio, 0u, kModeLocked, 99u, LILAC_V743_PLL_USER_MAIN_EN);
++    CHECK(lilac_v743_cpufreq_poll_step(&st, &ops, &mmio) == LILAC_V743_CPUFREQ_STOPPED, "remains STOPPED");
++    CHECK(mmio.read_count == reads_before, "0 MMIO reads after fail-closed stop");
++
++    char line[LILAC_V743_CPUFREQ_LINE_MAX];
++    int n = lilac_v743_cpufreq_format_line(&st, line);
++    CHECK(n > 0 && n < (int)LILAC_V743_CPUFREQ_LINE_MAX, "stopped line <= 180 B");
++    CHECK(std::strstr(line, "SWEET CPUFREQ V743: stopped=1 streak=3") != nullptr, "stopped log format");
++}
++
++static void
++test_bypass_zero_io(void)
++{
++    VirtualPllMmio mmio;
++    vmmio_reset(&mmio);
++    struct lilac_v743_cpufreq_state st;
++    struct lilac_v743_cpufreq_ops ops = { vmmio_read32 };
++    lilac_v743_cpufreq_init(&st, false); /* sweetcpufreq=0 */
++
++    CHECK(st.bypassed && !st.enabled, "bypassed=true when enabled=false");
++    CHECK(lilac_v743_cpufreq_poll_step(&st, &ops, &mmio) == LILAC_V743_CPUFREQ_BYPASSED, "poll returns BYPASSED");
++    CHECK(mmio.read_count == 0u && mmio.write_count == 0u, "bypass performs 0 MMIO reads/writes");
++    CHECK(!lilac_v743_cpufreq_should_log(&st), "should_log false when bypassed");
++
++    char line[LILAC_V743_CPUFREQ_LINE_MAX];
++    int n = lilac_v743_cpufreq_format_line(&st, line);
++    CHECK(n > 0 && std::strcmp(line, "SWEET CPUFREQ V743: bypassed=1 arg=sweetcpufreq=0") == 0,
++          "bypass line exact match");
++}
++
++static void
++test_null_and_oob_guards(void)
++{
++    VirtualPllMmio mmio;
++    vmmio_reset(&mmio);
++    uint32_t tmp = 0u;
++    CHECK(vmmio_read32(nullptr, 0u, 0u, &tmp) == -1, "null ctx rejected");
++    CHECK(vmmio_read32(&mmio, 0u, 0u, nullptr) == -1, "null out rejected");
++    CHECK(vmmio_read32(&mmio, 2u, 0u, &tmp) == -1, "cluster_idx=2 OOB rejected");
++    CHECK(vmmio_read32(&mmio, 0u, 2u, &tmp) == -1, "unaligned offset rejected");
++    CHECK(vmmio_read32(&mmio, 0u, LILAC_V743_PLL_MAP_SIZE, &tmp) == -1, "offset == MAP_SIZE rejected");
++
++    lilac_v743_cpufreq_init(nullptr, true); /* must not crash */
++    CHECK(lilac_v743_cpufreq_poll_step(nullptr, nullptr, nullptr) == LILAC_V743_CPUFREQ_BAD_HW,
++          "null state returns BAD_HW");
++    CHECK(!lilac_v743_cpufreq_should_log(nullptr), "should_log(null) false");
++    CHECK(lilac_v743_cpufreq_format_line(nullptr, nullptr) == -1, "format_line(null) returns -1");
++
++    struct lilac_v743_cpufreq_state st;
++    lilac_v743_cpufreq_init(&st, true);
++    CHECK(lilac_v743_cpufreq_poll_step(&st, nullptr, &mmio) == LILAC_V743_CPUFREQ_BAD_HW,
++          "null ops returns BAD_HW");
++    struct lilac_v743_cpufreq_ops empty_ops = { nullptr };
++    CHECK(lilac_v743_cpufreq_poll_step(&st, &empty_ops, &mmio) == LILAC_V743_CPUFREQ_BAD_HW,
++          "null read32 returns BAD_HW");
++    CHECK(lilac_v743_cpufreq_poll_step(&st, &empty_ops, &mmio) == LILAC_V743_CPUFREQ_STOPPED,
++          "3rd null ops triggers STOPPED");
++}
++
++static void
++test_log_cadence_and_delta_trigger(void)
++{
++    VirtualPllMmio mmio;
++    vmmio_reset(&mmio);
++    vmmio_set_cluster(&mmio, 0u, kModeLocked, 50u, LILAC_V743_PLL_USER_MAIN_EN);
++    vmmio_set_cluster(&mmio, 1u, kModeLocked, 90u, LILAC_V743_PLL_USER_MAIN_EN);
++
++    struct lilac_v743_cpufreq_state st;
++    struct lilac_v743_cpufreq_ops ops = { vmmio_read32 };
++    lilac_v743_cpufreq_init(&st, true);
++
++    CHECK(lilac_v743_cpufreq_poll_step(&st, &ops, &mmio) == LILAC_V743_CPUFREQ_OK, "poll 1");
++    CHECK(lilac_v743_cpufreq_should_log(&st), "poll 1 logs");
++
++    /* Polls 2..6 at same freq: silent until poll 7 (delta poll == 6) */
++    for (int i = 2; i <= 6; i++) {
++        CHECK(lilac_v743_cpufreq_poll_step(&st, &ops, &mmio) == LILAC_V743_CPUFREQ_OK, "steady poll");
++        CHECK(!lilac_v743_cpufreq_should_log(&st), "steady poll suppressed");
++    }
++    CHECK(lilac_v743_cpufreq_poll_step(&st, &ops, &mmio) == LILAC_V743_CPUFREQ_OK, "poll 7");
++    CHECK(lilac_v743_cpufreq_should_log(&st), "periodic log every 6 polls");
++
++    /* Immediate delta >= 19.2 MHz triggers log on next poll */
++    vmmio_set_cluster(&mmio, 1u, kModeLocked, 91u, LILAC_V743_PLL_USER_MAIN_EN);
++    CHECK(lilac_v743_cpufreq_poll_step(&st, &ops, &mmio) == LILAC_V743_CPUFREQ_OK, "poll 8 freq step");
++    CHECK(lilac_v743_cpufreq_should_log(&st), "19.2 MHz step triggers immediate log");
++}
++
++int
++main(void)
++{
++    test_nominal_dual_cluster();
++    test_post_div_modes_and_invalid();
++    test_partial_cluster_and_unlocked_discard();
++    test_oob_lval_and_low_freq_bounds();
++    test_dead_bus_fail_closed_after_3_faults();
++    test_bypass_zero_io();
++    test_null_and_oob_guards();
++    test_log_cadence_and_delta_trigger();
++    std::printf("v743_cpufreq_proto: pass=%d fail=%d\n", g_pass, g_fail);
++    return g_fail == 0 ? 0 : 1;
++}

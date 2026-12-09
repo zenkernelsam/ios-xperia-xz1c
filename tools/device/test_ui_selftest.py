@@ -888,7 +888,7 @@ class UiSelftestV7Tests(unittest.TestCase):
     ])
 
     def test_v7_display_sleep_wake_pass_and_done_marker(self):
-        self.assertEqual(HARNESS_VERSION, 7)
+        self.assertEqual(HARNESS_VERSION, 8)
         pb = playbook_display_sleep_wake(require_vsync_downclock=True)
         scanout_labels = [s["label"] for s in pb["steps"] if s["action"] == "scanout"]
         self.assertEqual(scanout_labels, ["home_before", "after_wake"])
@@ -919,7 +919,7 @@ class UiSelftestV7Tests(unittest.TestCase):
                 done_marker_dir=cycle,
             )
             self.assertEqual(rep["verdict"], "PASS", rep["failures"])
-            self.assertEqual(rep["harness_version"], 7)
+            self.assertEqual(rep["harness_version"], 8)
             self.assertGreaterEqual(rep["visual_checks"]["home_before_vs_after_wake_similarity_pct"], 85.0)
             self.assertGreaterEqual(rep["visual_checks"]["after_wake_nonblack_pct"], 5.0)
             self.assertTrue(rep["display_sleep_wake"]["wled_off_and_wake_verified"])
@@ -1031,7 +1031,7 @@ class UiSelftestV7Tests(unittest.TestCase):
         with self.assertRaises(GuardrailError):
             playbook_stage5_multi_app_smoke(first_app="Settings", second_app="Settings")
 
-        # Crash injection: SIGSEGV + exec ReportCrash must fail 0-crash gate.
+        # Crash injection: SIGSEGV + strict max_reportcrash_exec=0 must fail 0-crash gate.
         crash_log = self.MOCK_STAGE5_CLEAN_LOG + "\nMobileCal[412]: SIGSEGV far=0x0\nexec ReportCrash\n"
         with tempfile.TemporaryDirectory() as td:
             tr = TelemetryMockTransport(
@@ -1044,7 +1044,7 @@ class UiSelftestV7Tests(unittest.TestCase):
                 serial_log_text=crash_log,
             )
             rep = run_selftest(
-                playbook_stage5_multi_app_smoke(),
+                playbook_stage5_multi_app_smoke(max_reportcrash_exec=0),
                 TOKEN,
                 DeviceSafetyBinding(),
                 tr,
@@ -1068,6 +1068,144 @@ class UiSelftestV7Tests(unittest.TestCase):
                 self.assertEqual(pb["scenario"], sc)
                 self.assertEqual(sum(1 for s in pb["steps"] if s["action"] == "scanout"), expected_frames)
                 validate_playbook(pb, TOKEN, DeviceSafetyBinding(com_port="COM17"))
+
+
+
+class UiSelftestV8Tests(unittest.TestCase):
+    def test_v8_desktop_ready_wait_aligned_across_sleep_wake_stage4_stage5(self):
+        for name, pb in (
+            ("display-sleep-wake", playbook_display_sleep_wake()),
+            ("stage4-app-smoke", playbook_stage4_app_smoke()),
+            ("stage5-multi-app-smoke", playbook_stage5_multi_app_smoke()),
+        ):
+            with self.subTest(scenario=name):
+                actions = [s["action"] for s in pb["steps"]]
+                self.assertIn("wait_desktop_ready", actions)
+                wdr_idx = actions.index("wait_desktop_ready")
+                scan_idx = actions.index("scanout")
+                self.assertLess(wdr_idx, scan_idx)
+                self.assertEqual(pb["steps"][wdr_idx]["marker"], "SWEET GLAYOUT END rev=4")
+                # Must include post-GLAYOUT settle sleep before home_before scanout
+                self.assertIn("sleep", actions[wdr_idx + 1 : scan_idx])
+
+    def test_v8_serial_transport_wait_desktop_ready_detects_glayout_marker(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c1 = root / "cycle-01"
+            c1.mkdir()
+            (c1 / "serial.raw.log").write_text(
+                f"SWEET LOOP LIVE proto=1 token={TOKEN}\n"
+                "SWEET RMI4: F12 page=0 max=719x1279 obj=10 bytes=8\n"
+                "|SpringBoard| SWEET GLAYOUT END rev=4 visited=927 recorded=158\n",
+                encoding="utf-8",
+            )
+            tr = SerialWorkerQueueTransport(root, TOKEN)
+            self.assertTrue(tr.wait_desktop_ready(2.0))
+            self.assertFalse(tr.wait_desktop_ready(0.1, marker="NEVER_SEEN_MARKER"))
+
+    def test_v8_r2_r4_background_reportcrash_and_post_ack_do_not_false_fail(self):
+        # Mirrors actual 2026-12-09 morning flight r2/r4 serial patterns:
+        # 4 quiet-stubbed background ReportCrash execs + non-UI sig 9 extension timeouts
+        # + post-ACK shutdown backboardd sig 11 -> 0 live UI fatal crashes, PASS!
+        r2_style_log = "\n".join([
+            "SWEET METAL M7 SYS mode=gallium p=SpringBoard sc_g=0 sc_fb=0 sr_g=0 sr_fb=1 fb=air:1,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
+            "CRASH driverkitd[66] sig 9 code 0x0 sub 0x0",
+            "exec ReportCrash",
+            "SWEET QUIET STUB proc=ReportCrash pid=95 action=pause",
+            "exec ReportCrash",
+            "CRASH MacinTalkAUSP[297] sig 9 code 0x0 sub 0x0",
+            "CRASH KonaSynthesizer[298] sig 9 code 0x0 sub 0x0",
+            "CRASH SiriTTSSynthesiz[299] sig 9 code 0x0 sub 0x0",
+            "exec ReportCrash",
+            "exec ReportCrash",
+            f"SWEET LOOP ACK FASTBOOT token={TOKEN} mode=graceful pon=0x06",
+            "CRASH backboardd[56] sig 11 code 0x100000001 sub 0x1c",
+        ])
+        with tempfile.TemporaryDirectory() as td:
+            tr = TelemetryMockTransport(
+                {
+                    "home_before": lambda p: _make_home_png(p, 0),
+                    "app1_opened": _make_calendar_app_png,
+                    "app2_opened": _make_settings_brightness_png,
+                    "home_after": lambda p: _make_home_png(p, 175),
+                },
+                serial_log_text=r2_style_log,
+            )
+            rep = run_selftest(
+                playbook_stage5_multi_app_smoke(),
+                TOKEN,
+                DeviceSafetyBinding(com_port="COM17"),
+                tr,
+                Path(td),
+                sleep_fn=lambda _: None,
+            )
+            self.assertEqual(rep["verdict"], "PASS", rep["failures"])
+            cc = rep["crash_checks"]
+            self.assertEqual(cc["ui_fatal_crash_count"], 0)
+            self.assertEqual(cc["reportcrash_exec_count"], 4)
+            self.assertEqual(cc["reportcrash_aks_count"], 0)
+            self.assertEqual(cc["non_ui_sig9_count"], 4)
+            self.assertEqual(cc["post_ack_crash_count"], 1)
+            self.assertEqual(cc["total_crashes"], 0)
+
+    def test_v8_ui_fatal_crash_and_reportcrash_aks_still_strictly_fail(self):
+        # 1) Pre-ACK SpringBoard sig 11 MUST fail strictly.
+        sb_crash_log = "\n".join([
+            "SWEET FB: display off",
+            "SWEET FB BL SYNC: off=1 rc=0 duty=0 sleeps=1 wakes=0 faults=0",
+            "SWEET FB: display on",
+            "SWEET FB BL SYNC: off=0 rc=0 duty=1024 sleeps=1 wakes=1 faults=0",
+            "CRASH SpringBoard[88] sig 11 code 0x1 sub 0x0",
+        ])
+        with tempfile.TemporaryDirectory() as td:
+            tr = TelemetryMockTransport(
+                {
+                    "home_before": lambda p: _make_home_png(p, 0),
+                    "after_wake": lambda p: _make_home_png(p, 175),
+                },
+                serial_log_text=sb_crash_log,
+            )
+            rep = run_selftest(
+                playbook_display_sleep_wake(),
+                TOKEN,
+                DeviceSafetyBinding(),
+                tr,
+                Path(td),
+                sleep_fn=lambda _: None,
+            )
+            self.assertEqual(rep["verdict"], "FAIL")
+            self.assertEqual(rep["crash_checks"]["ui_fatal_crash_count"], 1)
+            self.assertEqual(rep["crash_checks"]["ui_fatal_crash_procs"], ["SpringBoard"])
+            self.assertTrue(any("ui_fatal_crash_detected" in f for f in rep["failures"]))
+
+        # 2) Pre-ACK ReportCrash AKS storm MUST fail strictly (max_reportcrash_aks=0).
+        aks_log = "\n".join([
+            "SWEET FB: display off",
+            "SWEET FB BL SYNC: off=1 rc=0 duty=0 sleeps=1 wakes=0 faults=0",
+            "SWEET FB: display on",
+            "SWEET FB BL SYNC: off=0 rc=0 duty=1024 sleeps=1 wakes=1 faults=0",
+            "SWEET AKS: ReportCrash pid=211",
+        ])
+        with tempfile.TemporaryDirectory() as td:
+            tr = TelemetryMockTransport(
+                {
+                    "home_before": lambda p: _make_home_png(p, 0),
+                    "after_wake": lambda p: _make_home_png(p, 175),
+                },
+                serial_log_text=aks_log,
+            )
+            rep = run_selftest(
+                playbook_display_sleep_wake(),
+                TOKEN,
+                DeviceSafetyBinding(),
+                tr,
+                Path(td),
+                sleep_fn=lambda _: None,
+            )
+            self.assertEqual(rep["verdict"], "FAIL")
+            self.assertEqual(rep["crash_checks"]["reportcrash_aks_count"], 1)
+            self.assertTrue(any("reportcrash_aks_exceeded" in f for f in rep["failures"]))
+
 
 if __name__ == "__main__":
     unittest.main()

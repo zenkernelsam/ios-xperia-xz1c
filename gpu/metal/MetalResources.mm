@@ -5,6 +5,7 @@
 #include "MetalDeviceCapabilities.h"
 #include "MetalGalliumConfig.h"
 #include "MetalBufferRules.h"
+#include "MetalStage5SPIRules.h"
 #include "../sweetgl/MetalBackingRules.h"
 #include "../sweetgl/MetalBlitPlan.h"
 #include <objc/runtime.h>
@@ -204,6 +205,11 @@ static bool native_base_available(void)
 }
 - (NSString *)label{return _label;}
 - (void)setLabel:(NSString *)label{NSString *next=[label copy];[_label release];_label=next;}
+- (void)didModifyRange:(NSRange)range{(void)range;}
+- (void)addDebugMarker:(NSString *)marker range:(NSRange)range{(void)marker;(void)range;}
+- (void)removeAllDebugMarkers{}
+- (void)doesNotRecognizeSelector:(SEL)selector
+{fprintf(stderr,"SWEET METAL missing class=buffer selector=%s original_exception=1\n",sel_getName(selector));[super doesNotRecognizeSelector:selector];}
 @end
 
 #include "MetalCommandQueue.inc"
@@ -288,6 +294,26 @@ static bool native_base_available(void)
     if(!pipeline && error)*error=metal_queue_error(@"Compute kernel required");
     return pipeline;
 }
+- (void)newComputePipelineStateWithFunction:(id<MTLFunction>)function completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler
+{
+    NSError *err=nil;id<MTLComputePipelineState> p=[self newComputePipelineStateWithFunction:function error:&err];
+    if(completionHandler)completionHandler(p,err);
+    [p release];
+}
+- (void)newComputePipelineStateWithFunction:(id<MTLFunction>)function options:(MTLPipelineOption)options completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler
+{
+    NSError *err=nil;MTLAutoreleasedComputePipelineReflection refl=nil;
+    id<MTLComputePipelineState> p=[self newComputePipelineStateWithFunction:function options:options reflection:&refl error:&err];
+    if(completionHandler)completionHandler(p,refl,err);
+    [p release];
+}
+- (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor options:(MTLPipelineOption)options completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler
+{
+    NSError *err=nil;MTLAutoreleasedComputePipelineReflection refl=nil;
+    id<MTLComputePipelineState> p=[self newComputePipelineStateWithDescriptor:descriptor options:options reflection:&refl error:&err];
+    if(completionHandler)completionHandler(p,refl,err);
+    [p release];
+}
 @end
 #endif
 
@@ -309,9 +335,9 @@ static bool native_base_available(void)
         !sweet_metal_rt_texture_descriptor_dims_valid((uint32_t)descriptor.textureType,descriptor.width,descriptor.height,descriptor.depth,descriptor.arrayLength,(uint32_t)descriptor.mipmapLevelCount,(uint32_t)descriptor.sampleCount,gallium,&slices) ||
         !sweet_metal_rt_texture_usage_allowed((uint32_t)descriptor.usage,gallium))return nil;
     if((descriptor.pixelFormat==MTLPixelFormatDepth32Float || descriptor.pixelFormat==MTLPixelFormatDepth16Unorm) && (descriptor.mipmapLevelCount!=1 || !sweet_multisample_count((uint32_t)descriptor.sampleCount) ||
-        descriptor.usage!=MTLTextureUsageRenderTarget || !sweetgl_metal_depth32_supported()))return nil;
+        !sweet_metal_depth_stencil_usage_allowed((uint32_t)descriptor.usage) || !sweetgl_metal_depth32_supported()))return nil;
     if(descriptor.pixelFormat==MTLPixelFormatStencil8 && (descriptor.mipmapLevelCount!=1 || !sweet_multisample_count((uint32_t)descriptor.sampleCount) ||
-        descriptor.usage!=MTLTextureUsageRenderTarget || !sweetgl_metal_stencil8_supported()))return nil;
+        !sweet_metal_depth_stencil_usage_allowed((uint32_t)descriptor.usage) || !sweetgl_metal_stencil8_supported()))return nil;
     uint64_t pitch=(descriptor.width*pixel+63)&~UINT64_C(63);
     SweetTextureLayout levels[15];uint64_t bytes=0,sliceStride=0,totalBytes=0;
     if(descriptor.sampleCount>1){uint32_t row=0;
@@ -344,6 +370,19 @@ static bool native_base_available(void)
     (void)options;
     if(reflection)*reflection=nil;
     return [self newRenderPipelineStateWithDescriptor:descriptor error:error];
+}
+- (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler
+{
+    NSError *err=nil;id<MTLRenderPipelineState> p=[self newRenderPipelineStateWithDescriptor:descriptor error:&err];
+    if(completionHandler)completionHandler(p,err);
+    [p release];
+}
+- (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor options:(MTLPipelineOption)options completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler
+{
+    NSError *err=nil;MTLAutoreleasedRenderPipelineReflection refl=nil;
+    id<MTLRenderPipelineState> p=[self newRenderPipelineStateWithDescriptor:descriptor options:options reflection:&refl error:&err];
+    if(completionHandler)completionHandler(p,refl,err);
+    [p release];
 }
 @end
 #endif

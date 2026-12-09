@@ -879,5 +879,135 @@ class TestV740PeriphVerifier(unittest.TestCase):
             self.assertEqual(p2["summary"]["total"], 12)
             self.assertTrue(p2["checks"]["tsens_v742"]["metrics"]["tsens_registered"])
 
+
+    def test_53_v743_cpufreq_nominal_and_partial_cluster_pass(self) -> None:
+        base = [
+            (
+                "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1"
+                if l.startswith("SWEET PERIPH V740:")
+                else l
+            )
+            for l in make_golden_v740_lines()
+        ]
+        lines = base[:-1] + [
+            "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2457MHz(L=128,d=1) lock=3 poll=1 inv=0 oob=0",
+            "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2361MHz(L=123,d=1) lock=3 poll=7 inv=0 oob=0",
+            base[-1],
+        ]
+        rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v743-cpufreq",), min_v743_cpufreq_clusters=2)
+        self.assertEqual(rep["verdict"], "PASS", rep["regressions"])
+        m = rep["checks"]["cpufreq_v743"]["metrics"]
+        self.assertTrue(m["cpufreq_registered"])
+        self.assertEqual(m["sample_count"], 2)
+        self.assertEqual(m["pwr_max_mhz"], 1900)
+        self.assertEqual(m["perf_min_mhz"], 2361)
+        self.assertEqual(m["perf_max_mhz"], 2457)
+        self.assertEqual(m["max_poll"], 7)
+
+        # Partial cluster (1/2) passes with default min_valid_clusters=1, fails with min=2.
+        partial = make_golden_v740_lines()[:-1] + [
+            "SWEET CPUFREQ V743: ok=1 v=1/2 pwr=595MHz(L=31,d=1) perf=na lock=1 poll=1 inv=1 oob=0",
+            make_golden_v740_lines()[-1],
+        ]
+        self.assertEqual(
+            verifier.verify_log_bytes(to_bytes(partial), modes=("v743-cpufreq",))["verdict"], "PASS"
+        )
+        self.assertEqual(
+            verifier.verify_log_bytes(
+                to_bytes(partial), modes=("v743-cpufreq",), min_v743_cpufreq_clusters=2
+            )["verdict"],
+            "FAIL",
+        )
+
+    def test_54_v743_cpufreq_faults_oob_nonmonotonic_bypass_and_line_limit(self) -> None:
+        for desc, bad_lines in (
+            ("stopped", ["SWEET CPUFREQ V743: stopped=1 streak=3 inv=0 oob=0 pwr_m=0xffffffff perf_m=0x80000007"]),
+            ("err", ["SWEET CPUFREQ V743: ok=0 err=null"]),
+            ("oob_mhz", ["SWEET CPUFREQ V743: ok=1 v=2/2 pwr=3500MHz(L=182,d=1) perf=2457MHz(L=128,d=1) lock=3 poll=1 inv=0 oob=0"]),
+            ("bad_div", ["SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=3) perf=2457MHz(L=128,d=1) lock=3 poll=1 inv=0 oob=0"]),
+            ("nonzero_oob", ["SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2457MHz(L=128,d=1) lock=3 poll=1 inv=0 oob=1"]),
+            (
+                "non_monotonic_poll",
+                [
+                    "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2457MHz(L=128,d=1) lock=3 poll=5 inv=0 oob=0",
+                    "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2457MHz(L=128,d=1) lock=3 poll=5 inv=0 oob=0",
+                ],
+            ),
+            (
+                "over_180b",
+                [
+                    "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2457MHz(L=128,d=1) lock=3 poll=1 inv=0 oob=0 "
+                    + ("x" * 100)
+                ],
+            ),
+        ):
+            with self.subTest(desc=desc):
+                lines = make_golden_v740_lines()[:-1] + bad_lines + [make_golden_v740_lines()[-1]]
+                rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v743-cpufreq",))
+                self.assertEqual(rep["verdict"], "FAIL")
+
+        # Bypass semantics
+        byp = make_golden_v740_lines()[:-1] + [
+            "boot-args: sweetcpufreq=0",
+            "SWEET CPUFREQ V743: bypassed=1 arg=sweetcpufreq=0",
+            make_golden_v740_lines()[-1],
+        ]
+        self.assertEqual(
+            verifier.verify_log_bytes(to_bytes(byp), modes=("v743-cpufreq",))["verdict"], "FAIL"
+        )
+        self.assertEqual(
+            verifier.verify_log_bytes(
+                to_bytes(byp), modes=("v743-cpufreq",), allow_v743_cpufreq_bypass=True
+            )["verdict"],
+            "PASS",
+        )
+
+    def test_55_v743_cli_modes_v743_cpufreq_and_v743_all(self) -> None:
+        base = [
+            (
+                "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1"
+                if l.startswith("SWEET PERIPH V740:")
+                else l
+            )
+            for l in make_golden_combined_lines()
+        ]
+        lines = base[:-1] + [
+            "SWEET FB: display off",
+            "SWEET FB BL SYNC: off=1 rc=0 duty=0 sleeps=1 wakes=0 faults=0",
+            "SWEET FB: display on",
+            "SWEET FB BL SYNC: off=0 rc=0 duty=1024 sleeps=1 wakes=1 faults=0",
+            "SWEET HALL V741: lid=1 trans=1 poll_ok=4 cfg=0x00000003 io=0x00000000",
+            "SWEET TSENS V742: ok=1 v=20/20 cpu=48.7 gpu=44.2 max=51.3 hw=2.3/2.3 poll=1 inv=0 oob=0",
+            "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2457MHz(L=128,d=1) lock=3 poll=1 inv=0 oob=0",
+            base[-1],
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            log_p = Path(td) / "v743.raw.log"
+            log_p.write_bytes(to_bytes(lines))
+            buf1 = io.StringIO()
+            with redirect_stdout(buf1):
+                rc1 = verifier.main(["--log", str(log_p), "--mode", "v743-cpufreq", "--min-v743-cpufreq-clusters", "2"])
+            self.assertEqual(rc1, 0)
+            p1 = json.loads(buf1.getvalue())
+            self.assertEqual(p1["verdict"], "PASS")
+            self.assertEqual(p1["summary"]["total"], 2)
+
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = verifier.main([
+                    "--log", str(log_p),
+                    "--mode", "v743-all",
+                    "--require-v741-sleep-wake",
+                    "--require-v741-hall-event",
+                    "--min-v742-tsens-zones", "20",
+                    "--min-v743-cpufreq-clusters", "2",
+                ])
+            self.assertEqual(rc2, 0)
+            p2 = json.loads(buf2.getvalue())
+            self.assertEqual(p2["verdict"], "PASS")
+            self.assertEqual(p2["summary"]["total"], 13)
+            self.assertTrue(p2["checks"]["cpufreq_v743"]["metrics"]["cpufreq_registered"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

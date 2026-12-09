@@ -19,11 +19,11 @@ static void sweet_metal_sys_maybe_log(void)
     }
 }
 static uint32_t g_sweet_metal_m7_fb_logged=0;
-static void sweet_metal_m7_fb_maybe_log(char st,int gcr,const char *vs,const char *fs,const char *err)
+static void sweet_metal_m7_fb_maybe_log(char st,int gcr,uint32_t fmt,const char *vs,const char *fs,const char *err)
 {
     if(sweetgl_metal_select_backend_policy(nullptr)!=SWEET_MG_BACKEND_GALLIUM)return;
     if(__atomic_fetch_add(&g_sweet_metal_m7_fb_logged,1u,__ATOMIC_RELAXED)>=4u)return;
-    char ebuf[56]={0};
+    char ebuf[48]={0};
     if(err && err[0]){
         size_t i=0;
         for(;i+1<sizeof(ebuf) && err[i];++i)ebuf[i]=(err[i]=='\n'||err[i]=='\r')?' ':err[i];
@@ -31,8 +31,8 @@ static void sweet_metal_m7_fb_maybe_log(char st,int gcr,const char *vs,const cha
     }else{ebuf[0]='-';ebuf[1]='\0';}
     char line[180]={0};
     const char *p=getprogname();
-    snprintf(line,sizeof(line),"SWEET METAL M7 FB p=%.24s st=%c gcr=%d vs=%.32s fs=%.32s err=%s",
-             (p && p[0])?p:"?",st,gcr,(vs && vs[0])?vs:"-",(fs && fs[0])?fs:"-",ebuf);
+    snprintf(line,sizeof(line),"SWEET METAL M7 FB p=%.24s st=%c gcr=%d fmt=%u vs=%.32s fs=%.32s err=%s",
+             (p && p[0])?p:"?",st,gcr,fmt,(vs && vs[0])?vs:"-",(fs && fs[0])?fs:"-",ebuf);
     sweetgl_metal_gallium_log_sys_line(line);
 }
 #include "air/reference/LibraryArchive.h"
@@ -265,7 +265,7 @@ static NSError *metal_compile_error(const std::string &error)
     auto dec=fc_ok?sweet_metal_route_compute(&ops,nullptr,(const uint8_t *)source.bytes,source.length,
         _function->_name.UTF8String,lsz,fcs.empty()?nullptr:fcs.data(),(uint32_t)fcs.size(),&gp,msg,sizeof(msg)):SWEET_METAL_ROUTE_FALLBACK_GLES;
     if(dec==SWEET_METAL_ROUTE_GALLIUM && gp){_galliumPrograms[key]=gp;[_programLock unlock];return gp;}
-    sweet_metal_m7_fb_maybe_log('C',(int)dec,_function->_name.UTF8String,"-",msg[0]?msg:(fc_ok?"route_fb":"fc_invalid"));
+    sweet_metal_m7_fb_maybe_log('C',(int)dec,0u,_function->_name.UTF8String,"-",msg[0]?msg:(fc_ok?"route_fb":"fc_invalid"));
     if(fallback)*fallback=true;[_programLock unlock];return nullptr;
 }
 @end
@@ -321,8 +321,20 @@ static NSError *metal_compile_error(const std::string &error)
     NSDictionary *entry=_bindings[@(index)];
     if(entry)[self setBuffer:entry[@"buffer"] offset:offset atIndex:index];
 }
+- (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index
+{
+    if(_ended || !sweet_metal_threadgroup_memory_valid((uint64_t)length,(uint64_t)index,SWEET_MTL_FD540_MAX_THREADGROUP_MEM_BYTES))
+        [NSException raise:NSInvalidArgumentException format:@"Invalid Metal compute threadgroup memory length/index"];
+}
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage{(void)resource;(void)usage;}
 - (void)useResources:(const id<MTLResource> *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage{(void)resources;(void)count;(void)usage;}
+- (void)useHeap:(id<MTLHeap>)heap{(void)heap;}
+- (void)useHeaps:(const id<MTLHeap> *)heaps count:(NSUInteger)count{(void)heaps;(void)count;}
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope{(void)scope;}
+- (void)memoryBarrierWithResources:(const id<MTLResource> *)resources count:(NSUInteger)count{(void)resources;(void)count;}
+- (void)pushDebugGroup:(NSString *)string{(void)string;}
+- (void)popDebugGroup{}
+- (void)insertDebugSignpost:(NSString *)string{(void)string;}
 - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
 {
     if(_ended)[NSException raise:NSInvalidArgumentException format:@"Metal compute encoder ended"];
@@ -449,7 +461,7 @@ static NSError *execute_metal_compute(NSDictionary *operation,id<MTLDevice> devi
                 ? sweet_metal_rt_compute_dispatch_groups_ex(&rtops,&g_sweet_metal_rt_counters,gp,views,count,textures,texCount,g,sequence)
                 : sweet_metal_rt_compute_dispatch_groups(&rtops,&g_sweet_metal_rt_counters,gp,nullptr,nullptr,views,count,g,l,sequence);
             if(gres==0){sweet_metal_sys_record_hit(&g_sweet_metal_sys_counters,true);sweet_metal_sys_maybe_log();return nil;}
-            sweet_metal_m7_fb_maybe_log('C',gres,pipeline->_function->_name.UTF8String,"-","dispatch_fail");
+            sweet_metal_m7_fb_maybe_log('C',gres,0u,pipeline->_function->_name.UTF8String,"-","dispatch_fail");
             sweet_metal_sys_record_fallback(&g_sweet_metal_sys_counters,true,SWEET_MG_FB_OTHER);sweet_metal_sys_maybe_log();
         }else if(fallback){SWEET_RT_ATOMIC_INC(g_sweet_metal_rt_counters.compute_fallbacks);
             sweet_metal_sys_record_fallback(&g_sweet_metal_sys_counters,true,SWEET_MG_FB_AIR);sweet_metal_sys_maybe_log();}

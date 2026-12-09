@@ -1,0 +1,243 @@
+# v743 Patch 0011: Fix WLED Display Sleep/Wake Sync rc=-3 Race & BUSY Conflation
+# Target base: v742 (0001..0009) + 0010-kernel-v743-proto.patch
+# Root cause (Flight 4 r4-v742-display-sleep-wake, token=98ad4517c9582896):
+#   AppleARMBacklight::setProperties(brightness=0, fade=12124) and
+#   SweetFramebuffer kSweetFBRequestPowerChange(0) ran concurrently on
+#   g_lilac_backlight_owner.v740_state without a shared IOLock; v740_state.busy=true
+#   returned LILAC_BL_V740_BUSY (-2), which lilac_v741_xnu_apply_duty() collapsed to -1
+#   and lilac_v741_display_power_sync() misreported as LILAC_V741_SYNC_UNCERTAIN (rc=-3).
+# Non-frozen incremental rebuild targets: SweetFramebuffer.arm64.cpo, AppleARMBacklight.arm64.cpo
+# Frozen boundary: 0 intersection with 1,107 frozen objects (0 touch sweet_spmi.arm64.o / SweetGPU.cpp / xnu/lilac-current.patch).
+
+diff --git a/iokit/Kernel/arm/AppleARMBacklight.cpp b/iokit/Kernel/arm/AppleARMBacklight.cpp
+index 8cf5586..8857591 100644
+--- a/iokit/Kernel/arm/AppleARMBacklight.cpp
++++ b/iokit/Kernel/arm/AppleARMBacklight.cpp
+@@ -13,7 +13,8 @@ class AppleARMBacklight : public IOService {
+ public:
+     bool initWithBrightnessRange(const struct lilac_backlight_range &range,
+         struct lilac_backlight_duty_backend *backend,
+-        struct lilac_bl_v740_state *v740_state = nullptr);
++        struct lilac_bl_v740_state *v740_state = nullptr,
++        IOLock *shared_lock = nullptr);
+     IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
+     void free() APPLE_KEXT_OVERRIDE;
+ 
+@@ -22,6 +23,7 @@ private:
+     struct lilac_backlight_duty_backend *fDutyBackend = nullptr;
+     struct lilac_bl_v740_state *fV740State = nullptr;
+     IOLock *fRequestLock = nullptr;
++    bool fOwnsRequestLock = false;
+     IOReturn applyRequest(const struct lilac_backlight_request &request);
+ };
+ 
+@@ -48,7 +50,8 @@ lilac_is_display_number(const OSNumber *number)
+ bool
+ AppleARMBacklight::initWithBrightnessRange(const struct lilac_backlight_range &range,
+     struct lilac_backlight_duty_backend *backend,
+-    struct lilac_bl_v740_state *v740_state)
++    struct lilac_bl_v740_state *v740_state,
++    IOLock *shared_lock)
+ {
+     if (!lilac_backlight_range_valid(range) ||
+         (backend && !lilac_backlight_backend_valid(*backend)) || !IOService::init()) {
+@@ -57,7 +60,13 @@ AppleARMBacklight::initWithBrightnessRange(const struct lilac_backlight_range &r
+     fRange = range;
+     fDutyBackend = backend;
+     fV740State = v740_state;
+-    fRequestLock = IOLockAlloc();
++    if (shared_lock) {
++        fRequestLock = shared_lock;
++        fOwnsRequestLock = false;
++    } else {
++        fRequestLock = IOLockAlloc();
++        fOwnsRequestLock = true;
++    }
+     if (!fRequestLock) return false;
+     auto parameters = OSDictionary::withCapacity(1);
+     auto brightness = OSDictionary::withCapacity(3);
+@@ -163,7 +172,9 @@ AppleARMBacklight::applyRequest(const struct lilac_backlight_request &request)
+         case LILAC_BL_V740_BAD_REQUEST:result=kIOReturnBadArgument;break;
+         case LILAC_BL_V740_BUSY:result=kIOReturnBusy;break;
+         case LILAC_BL_V740_NOT_READY:result=kIOReturnNotReady;break;
+-        case LILAC_BL_V740_UNCERTAIN:result=kIOReturnError;break;
++        case LILAC_BL_V740_UNCERTAIN:
++            if (fDutyBackend) fDutyBackend->last_fault=fV740State->last_fault;
++            result=kIOReturnError;break;
+         default:result=kIOReturnUnsupported;break;
+         }
+     } else if (ready) {
+@@ -190,7 +201,8 @@ AppleARMBacklight::applyRequest(const struct lilac_backlight_request &request)
+ void
+ AppleARMBacklight::free()
+ {
+-    if (fRequestLock) { IOLockFree(fRequestLock);fRequestLock=nullptr; }
++    if (fRequestLock && fOwnsRequestLock) { IOLockFree(fRequestLock); }
++    fRequestLock=nullptr;fOwnsRequestLock=false;
+     fDutyBackend=nullptr;
+     fV740State=nullptr;
+     IOService::free();
+@@ -212,7 +224,7 @@ lilac_backlight_create_service_with_duty_backend(IOService *provider,
+ IOService *
+ lilac_backlight_create_service_with_v740_state(IOService *provider,
+     const struct lilac_backlight_range &range,struct lilac_backlight_duty_backend *backend,
+-    struct lilac_bl_v740_state *v740_state)
++    struct lilac_bl_v740_state *v740_state, IOLock *shared_lock)
+ {
+     if (!provider || provider->isInactive() || !lilac_backlight_range_valid(range)) {
+         return nullptr;
+@@ -221,7 +233,7 @@ lilac_backlight_create_service_with_v740_state(IOService *provider,
+     if (!service) {
+         return nullptr;
+     }
+-    if (!service->initWithBrightnessRange(range,backend,v740_state) || !service->attach(provider)) {
++    if (!service->initWithBrightnessRange(range,backend,v740_state,shared_lock) || !service->attach(provider)) {
+         service->release();
+         return nullptr;
+     }
+diff --git a/iokit/Kernel/arm/LilacBacklightOwnerXnu.h b/iokit/Kernel/arm/LilacBacklightOwnerXnu.h
+index adab473..9312827 100644
+--- a/iokit/Kernel/arm/LilacBacklightOwnerXnu.h
++++ b/iokit/Kernel/arm/LilacBacklightOwnerXnu.h
+@@ -19,6 +19,7 @@ int sweet_spmi_write_ppid(unsigned ppid, unsigned addr, uint8_t value);
+ static struct lilac_backlight_owner_state g_lilac_backlight_owner;
+ static struct lilac_v741_bl_sync_state g_lilac_bl_sync;
+ static IOService *g_lilac_backlight_service;
++static IOLock *g_lilac_backlight_lock;
+ 
+ static int lilac_xnu_spmi_init(void *) { return sweet_spmi_init(); }
+ static int lilac_xnu_lane_snapshot(void *, unsigned ppid, struct LilacSpmiLaneSnapshot *out)
+@@ -44,7 +45,18 @@ static int lilac_v741_xnu_apply_duty(void *, uint16_t target_duty, uint64_t fade
+     req.level = 0u;
+     req.has_level = false;
+     enum lilac_bl_v740_rc rc = lilac_bl_v740_apply(&g_lilac_backlight_owner.v740_state, range, req);
+-    return (rc == LILAC_BL_V740_VERIFIED || rc == LILAC_BL_V740_UNCHANGED) ? 0 : -1;
++    if (rc == LILAC_BL_V740_VERIFIED || rc == LILAC_BL_V740_UNCHANGED) {
++        g_lilac_backlight_owner.backend.last_mapped_duty = g_lilac_backlight_owner.v740_state.current_duty;
++        g_lilac_backlight_owner.backend.last_duty0 = g_lilac_backlight_owner.v740_state.current_duty;
++        g_lilac_backlight_owner.backend.last_duty1 = g_lilac_backlight_owner.v740_state.current_duty;
++        g_lilac_backlight_owner.backend.last_fault = g_lilac_backlight_owner.v740_state.last_fault;
++        return LILAC_V741_APPLY_OK;
++    }
++    if (rc == LILAC_BL_V740_BUSY) {
++        return LILAC_V741_APPLY_BUSY;
++    }
++    g_lilac_backlight_owner.backend.last_fault = g_lilac_backlight_owner.v740_state.last_fault;
++    return LILAC_V741_APPLY_ERR;
+ }
+ static uint16_t lilac_v741_xnu_get_cur(void *) { return g_lilac_backlight_owner.v740_state.current_duty; }
+ static uint16_t lilac_v741_xnu_get_last_nz(void *) { return g_lilac_backlight_owner.v740_state.last_nonzero_duty; }
+@@ -67,13 +79,25 @@ lilac_backlight_owner_display_power(bool display_off)
+         lilac_v741_xnu_is_uncertain,
+     };
+     uint16_t target = 0u;
++    uint32_t sleeps = 0u, wakes = 0u, faults = 0u;
++    /* Serialize against concurrent AppleARMBacklight::setProperties() fade ramps.
++     * Caller (SweetFramebuffer) has already released AppleCLCD::fLock. */
++    if (g_lilac_backlight_lock) {
++        IOLockLock(g_lilac_backlight_lock);
++    }
+     enum lilac_v741_bl_sync_rc rc = lilac_v741_display_power_sync(
+         &g_lilac_bl_sync, &sync_ops, nullptr, display_off, &target);
+-    if (rc == LILAC_V741_SYNC_OK || rc == LILAC_V741_SYNC_UNCERTAIN) {
++    sleeps = g_lilac_bl_sync.sleep_commits;
++    wakes = g_lilac_bl_sync.wake_commits;
++    faults = g_lilac_bl_sync.fault_count;
++    if (g_lilac_backlight_lock) {
++        IOLockUnlock(g_lilac_backlight_lock);
++    }
++    if (rc == LILAC_V741_SYNC_OK || rc == LILAC_V741_SYNC_UNCERTAIN ||
++        rc == LILAC_V741_SYNC_BUSY) {
+         IOLog("SWEET FB BL SYNC: off=%u rc=%d duty=%u sleeps=%u wakes=%u faults=%u\n",
+             display_off ? 1u : 0u, (int)rc, (unsigned)target,
+-            g_lilac_bl_sync.sleep_commits, g_lilac_bl_sync.wake_commits,
+-            g_lilac_bl_sync.fault_count);
++            sleeps, wakes, faults);
+     }
+ }
+ 
+@@ -130,8 +154,12 @@ lilac_backlight_owner_attach(IOService *provider)
+         IOLog("SWEET BACKLIGHT: selftest failed, write path locked\n");
+         return;
+     }
++    if (!g_lilac_backlight_lock) {
++        g_lilac_backlight_lock = IOLockAlloc();
++    }
+     g_lilac_backlight_service = lilac_backlight_create_service_with_v740_state(
+-        provider, range, &g_lilac_backlight_owner.backend, &g_lilac_backlight_owner.v740_state);
++        provider, range, &g_lilac_backlight_owner.backend,
++        &g_lilac_backlight_owner.v740_state, g_lilac_backlight_lock);
+     int bl_sync = 1;
+     PE_parse_boot_argn("sweetblsync", &bl_sync, sizeof(bl_sync));
+     lilac_v741_bl_sync_init(&g_lilac_bl_sync, bl_sync != 0);
+diff --git a/iokit/Kernel/arm/LilacBacklightService.h b/iokit/Kernel/arm/LilacBacklightService.h
+index 8796088..f9a710b 100644
+--- a/iokit/Kernel/arm/LilacBacklightService.h
++++ b/iokit/Kernel/arm/LilacBacklightService.h
+@@ -16,9 +16,11 @@ LIBKERN_RETURNS_RETAINED IOService *
+ lilac_backlight_create_service_with_duty_backend(IOService *provider,
+     const struct lilac_backlight_range &range,struct lilac_backlight_duty_backend *backend);
+ 
++#include <IOKit/IOLocks.h>
++
+ LIBKERN_RETURNS_RETAINED IOService *
+ lilac_backlight_create_service_with_v740_state(IOService *provider,
+     const struct lilac_backlight_range &range,struct lilac_backlight_duty_backend *backend,
+-    struct lilac_bl_v740_state *v740_state);
++    struct lilac_bl_v740_state *v740_state, IOLock *shared_lock = nullptr);
+ 
+ #endif
+diff --git a/iokit/Kernel/arm/LilacDisplayPowerSync.h b/iokit/Kernel/arm/LilacDisplayPowerSync.h
+index 60af55a..d738c5c 100644
+--- a/iokit/Kernel/arm/LilacDisplayPowerSync.h
++++ b/iokit/Kernel/arm/LilacDisplayPowerSync.h
+@@ -29,13 +29,20 @@ enum {
+     LILAC_V741_FB_SLEEP_VSYNC_NS        = 100000000u /* 100 ms (10 Hz keepalive) */
+ };
+ 
++enum lilac_v741_apply_rc {
++    LILAC_V741_APPLY_OK = 0,
++    LILAC_V741_APPLY_BUSY = 1,
++    LILAC_V741_APPLY_ERR = -1
++};
++
+ enum lilac_v741_bl_sync_rc {
+     LILAC_V741_SYNC_OK = 0,
+     LILAC_V741_SYNC_NOOP = 1,
+     LILAC_V741_SYNC_BYPASSED = 2,
+     LILAC_V741_SYNC_BAD_ARG = -1,
+     LILAC_V741_SYNC_NOT_READY = -2,
+-    LILAC_V741_SYNC_UNCERTAIN = -3
++    LILAC_V741_SYNC_UNCERTAIN = -3,
++    LILAC_V741_SYNC_BUSY = -4
+ };
+ 
+ struct lilac_v741_bl_sync_ops {
+@@ -109,7 +116,12 @@ lilac_v741_display_power_sync(struct lilac_v741_bl_sync_state *st,
+         }
+         st->saved_before_sleep = cur;
+         /* Immediate Tier-A zero-duty (fade_q16=0); FB software fade runs concurrently. */
+-        if (ops->apply_duty(ctx, 0u, 0u) != 0) {
++        const int apply_rc = ops->apply_duty(ctx, 0u, 0u);
++        if (apply_rc == LILAC_V741_APPLY_BUSY) {
++            /* Concurrent AppleARMBacklight ramp in progress; transient, not a HW fault. */
++            return LILAC_V741_SYNC_BUSY;
++        }
++        if (apply_rc != LILAC_V741_APPLY_OK) {
+             st->fault_count++;
+             return LILAC_V741_SYNC_UNCERTAIN;
+         }
+@@ -138,7 +150,12 @@ lilac_v741_display_power_sync(struct lilac_v741_bl_sync_state *st,
+         restore = LILAC_V741_BL_MIN_DUTY;
+     }
+     /* Gentle 120ms fade (0.12 * 65536 = 7864) on wake from min_duty -> restore. */
+-    if (ops->apply_duty(ctx, restore, 7864u) != 0) {
++    const int apply_rc = ops->apply_duty(ctx, restore, 7864u);
++    if (apply_rc == LILAC_V741_APPLY_BUSY) {
++        /* Preserve sleep_blanked so a subsequent wake retry can still restore duty. */
++        return LILAC_V741_SYNC_BUSY;
++    }
++    if (apply_rc != LILAC_V741_APPLY_OK) {
+         st->fault_count++;
+         return LILAC_V741_SYNC_UNCERTAIN;
+     }
