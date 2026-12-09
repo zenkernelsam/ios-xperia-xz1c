@@ -58,11 +58,18 @@ if [ "${1-}" = "--verified-sony-only" ]; then
 	# Explicit user-authorized mode for an unrelated Google fastboot device.
 	# The audited executable opens ONLY Sony 0fce:0dde; require readable identity.
 	shift
-	health=$(fastboot -s "$EXPECT" getvar version-bootloader 2>&1) || exit 10
-	case "$health" in
-	*version-bootloader:*) ;;
-	*) echo "REFUSE: target Sony fastboot endpoint is unhealthy" >&2; exit 10 ;;
-	esac
+	skip_health_getvar=0
+	if [ "${1-}" = "--skip-health-getvar" ]; then
+		skip_health_getvar=1
+		shift
+	fi
+	if [ "$skip_health_getvar" -eq 0 ]; then
+		health=$(fastboot -s "$EXPECT" getvar version-bootloader 2>&1) || exit 10
+		case "$health" in
+		*version-bootloader:*) ;;
+		*) echo "REFUSE: target Sony fastboot endpoint is unhealthy" >&2; exit 10 ;;
+		esac
+	fi
 	guard_py="$HERE/sony_usb_guard.py"
 	guard_binary="$PATCH/assets/device-tools/xperable.exe"
 	if command -v cygpath >/dev/null 2>&1; then

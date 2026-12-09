@@ -46,10 +46,12 @@ class FastbootPollingAndGuardTests(unittest.TestCase):
         device_calls = [c for c in calls if c[2] == ['devices']]
         getvar_calls = [c for c in calls if 'getvar' in c[2]]
         self.assertEqual([c[1] for c in device_calls], ['return_inventory'] * len(device_calls))
-        self.assertEqual(len(device_calls), len(getvar_calls))
-        self.assertLessEqual(len(getvar_calls), 8)
-        for prev, curr in zip(getvar_calls, getvar_calls[1:]):
+        self.assertGreaterEqual(len(device_calls), 7)
+        self.assertEqual(len(getvar_calls), 2)
+        self.assertLessEqual(len(getvar_calls), 2)
+        for prev, curr in zip(device_calls, device_calls[1:]):
             self.assertGreaterEqual(curr[0] - prev[0], 5.0 - 1e-6)
+        self.assertGreaterEqual(getvar_calls[1][0] - getvar_calls[0][0], 30.0 - 1e-6)
 
     def test_observe_fastboot_defaults_to_5s_poll_interval(self):
         import observe_fastboot
@@ -79,9 +81,9 @@ class FastbootPollingAndGuardTests(unittest.TestCase):
             self.assertEqual(len(assert_calls), 7)
 
     def test_guarded_xperable_checks_python_libusb_before_fastboot(self):
-        from controller import HERE, resolve_bash
+        from controller import resolve_bash
         bash = resolve_bash()
-        script = HERE / 'guarded_xperable.sh'
+        script = Path(__file__).resolve().parent / 'guarded_xperable.sh'
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             marker = tmp_path / 'fastboot_called.txt'
@@ -101,6 +103,149 @@ class FastbootPollingAndGuardTests(unittest.TestCase):
                     self.assertEqual(proc.returncode, 11)
                     self.assertIn('REFUSE:', proc.stderr)
                     self.assertFalse(marker.exists(), 'fastboot must not be called before Python/libusb preflight')
+
+    def test_wait_return_getvar_diet_detects_midwindow_loss_and_exit_health_failure(self):
+        from controller import LiveOps
+        from policy import Refuse
+        # Mid-window disappearance must trigger LOST after 1 entry getvar.
+        now = [0.0]
+        journal = Mock()
+        ops = LiveOps(journal)
+        ops.lines = lambda: []
+        ops.check_stop = lambda: None
+        getvars = []
+        def cmd_lost(argv, timeout=15, label='command'):
+            if str(argv[1]) == 'devices':
+                return 'BH905ND69G fastboot\nHA2A1PT2 fastboot\n' if 5 <= now[0] < 15 else 'HA2A1PT2 fastboot\n'
+            getvars.append(now[0])
+            return 'version-bootloader: test\n'
+        ops.command = cmd_lost
+        with patch('controller.time.monotonic', side_effect=lambda: now[0]), \
+                patch('controller.time.sleep', side_effect=lambda s: now.__setitem__(0, now[0] + s)):
+            returned, _, _ = ops.wait_return(Mock(token='0' * 16), 60)
+        self.assertFalse(returned)
+        self.assertEqual(len(getvars), 1)
+        self.assertTrue(any(c.args and c.args[0] == 'FASTBOOT_UNSTABLE' for c in journal.event.call_args_list))
+
+        # Exit health check failure after 30s must NOT report STABLE.
+        now = [0.0]
+        ops2 = LiveOps(Mock())
+        ops2.lines = lambda: []
+        ops2.check_stop = lambda: None
+        getvars2 = []
+        def cmd_exit_fail(argv, timeout=15, label='command'):
+            if str(argv[1]) == 'devices':
+                return 'BH905ND69G fastboot\nHA2A1PT2 fastboot\n'
+            getvars2.append(now[0])
+            if len(getvars2) == 2:
+                raise Refuse('health failed on exit probe')
+            return 'version-bootloader: test\n'
+        ops2.command = cmd_exit_fail
+        with patch('controller.time.monotonic', side_effect=lambda: now[0]), \
+                patch('controller.time.sleep', side_effect=lambda s: now.__setitem__(0, now[0] + s)):
+            returned2, _, _ = ops2.wait_return(Mock(token='0' * 16), 60)
+        self.assertFalse(returned2)
+        self.assertEqual(len(getvars2), 2)
+
+    def test_guarded_xperable_skip_health_getvar_keeps_usb_guard_and_default_probes(self):
+        from controller import resolve_bash
+        bash = resolve_bash()
+        script = Path(__file__).resolve().parent / 'guarded_xperable.sh'
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fb_log = tmp_path / 'fastboot.log'
+            fake_fb = tmp_path / 'fastboot'
+            fake_fb.write_text(
+                f'#!/bin/sh\necho "$*" >> "{fb_log.as_posix()}"\necho "version-bootloader: test"\nexit 0\n',
+                encoding='utf-8', newline='\n')
+            fake_py = tmp_path / 'fake_python.sh'
+            fake_py.write_text(
+                '#!/bin/sh\nif [ "$1" = "-B" ] && [ "$2" = "-c" ]; then exit 0; fi\necho "WRONG_SERIAL"\nexit 0\n',
+                encoding='utf-8', newline='\n')
+            os.chmod(fake_fb, 0o755)
+            os.chmod(fake_py, 0o755)
+            env = dict(os.environ, MSYS_NO_PATHCONV='1',
+                       PATH=f"{tmp_path}{os.pathsep}{os.environ.get('PATH', '')}",
+                       LILAC_PYTHON=fake_py.as_posix())
+            # With --skip-health-getvar: no fastboot getvar, still enforces sony_usb_guard serial == BH905ND69G.
+            proc_skip = subprocess.run(
+                [str(bash), str(script), '--verified-sony-only', '--skip-health-getvar', '-B'],
+                capture_output=True, text=True, env=env, timeout=20)
+            self.assertEqual(proc_skip.returncode, 12, f'stderr={proc_skip.stderr!r} stdout={proc_skip.stdout!r}')
+            self.assertIn('REFUSE: audited Sony USB identity=WRONG_SERIAL', proc_skip.stderr)
+            self.assertFalse(fb_log.exists(), 'fastboot getvar should be skipped when --skip-health-getvar is set')
+            # Standalone --verified-sony-only (without --skip-health-getvar) still runs fastboot getvar.
+            proc_default = subprocess.run(
+                [str(bash), str(script), '--verified-sony-only', '-B'],
+                capture_output=True, text=True, env=env, timeout=20)
+            self.assertEqual(proc_default.returncode, 12)
+            self.assertTrue(fb_log.exists())
+            self.assertIn('-s BH905ND69G getvar version-bootloader', fb_log.read_text(encoding='utf-8'))
+
+    def test_single_fastboot_session_total_getvar_budget_le_4(self):
+        from controller import LiveOps
+        # Phase 1: previous cycle wait_return() in the same fastboot session.
+        session_getvars = []
+        now = [0.0]
+        ops_ret = LiveOps(Mock())
+        ops_ret.lines = lambda: []
+        ops_ret.check_stop = lambda: None
+        def ret_cmd(argv, timeout=15, label='command'):
+            args = [str(x) for x in argv[1:]]
+            if args == ['devices']:
+                return 'BH905ND69G fastboot\nHA2A1PT2 fastboot\n'
+            if 'getvar' in args:
+                session_getvars.append(('wait_return', args))
+                return 'version-bootloader: test\n'
+            raise AssertionError(f'unexpected argv {args}')
+        ops_ret.command = ret_cmd
+        with patch('controller.time.monotonic', side_effect=lambda: now[0]), \
+                patch('controller.time.sleep', side_effect=lambda s: now.__setitem__(0, now[0] + s)):
+            returned, _, _ = ops_ret.wait_return(Mock(token='0' * 16), 60)
+        self.assertTrue(returned)
+        self.assertLessEqual(len(session_getvars), 2)
+
+        # Phase 2: next cycle pre-patch assert_fastboot -> patch -> post-patch assert_fastboot.
+        ops_next = LiveOps(Mock())
+        ops_next.check_stop = lambda: None
+        patch_argvs = []
+        def next_cmd(argv, timeout=15, label='command'):
+            args = [str(x) for x in argv[1:]]
+            if label == 'host_process_preflight':
+                return '[]'
+            if label == 'inventory':
+                return 'BH905ND69G fastboot\nHA2A1PT2 fastboot\n'
+            if label == 'health':
+                session_getvars.append(('next_cycle_health', args))
+                return 'version-bootloader: test\n'
+            if label == 'patch':
+                patch_argvs.append([str(x) for x in argv])
+                if '--skip-health-getvar' not in args:
+                    session_getvars.append(('guarded_xperable', ['-s', 'BH905ND69G', 'getvar', 'version-bootloader']))
+                return 'LinuxLoader patched successfully\nVerifiedBootDxe patched successfully\n'
+            raise AssertionError(f'unexpected label {label}')
+        ops_next.command = next_cmd
+        with patch('sony_usb_guard.validate_inputs'), patch('controller.active_tool_processes', return_value=[]):
+            ops_next.assert_fastboot()
+            ops_next.patch()
+            pre_xperable_getvars = len(session_getvars)
+            ops_next.assert_fastboot()
+            # Standalone ops.patch() without prior assert_fastboot() must NOT pass --skip-health-getvar.
+            ops_standalone = LiveOps(Mock())
+            ops_standalone.check_stop = lambda: None
+            standalone_argvs = []
+            def standalone_cmd(argv, timeout=15, label='command'):
+                if label == 'host_process_preflight':
+                    return '[]'
+                standalone_argvs.append([str(x) for x in argv])
+                return 'LinuxLoader patched successfully\nVerifiedBootDxe patched successfully\n'
+            ops_standalone.command = standalone_cmd
+            ops_standalone.patch()
+        self.assertIn('--skip-health-getvar', patch_argvs[0])
+        self.assertNotIn('--skip-health-getvar', standalone_argvs[0])
+        self.assertEqual(pre_xperable_getvars, 3)
+        self.assertLessEqual(len(session_getvars), 4)
+        self.assertEqual(len(session_getvars), 4)
 
 
 class Gates(unittest.TestCase):

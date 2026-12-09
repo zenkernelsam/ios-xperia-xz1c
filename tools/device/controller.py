@@ -197,6 +197,7 @@ class LiveOps:
         self.boot_wire = None
         self.boot_wire_error = None
         self.screen_result = None; self.screen_attempted = False; self.screen_token = None
+        self._prepatch_health_verified = False
     def check_stop(self):
         if (self.journal.root / "STOP").exists(): raise Refuse("Operator stop requested")
         if self.deadline is not None and time.monotonic() >= self.deadline: raise Refuse("Whole-run time budget reached")
@@ -216,6 +217,7 @@ class LiveOps:
         text = self.command([self.fastboot, "devices"], 8, "inventory")
         unique_fastboot(text)
         self.assert_fastboot_health()
+        self._prepatch_health_verified = True
     def _external_tool_processes(self):
         return filter_external_tool_processes(
             active_tool_processes(),
@@ -289,7 +291,12 @@ class LiveOps:
         # The task authorizes a targeted Sony operation while other phones may
         # remain attached. This mode still requires exactly one Sony USB device,
         # its readable BH905ND69G identity, and the audited selector binary.
-        text = self.command([self.bash, HERE / "guarded_xperable.sh", "--verified-sony-only", "-B", "-U", "-s", "0xf49880", "-x", "-4", "-6"], 45, "patch")
+        skip_health = bool(getattr(self, "_prepatch_health_verified", False))
+        self._prepatch_health_verified = False
+        guard_args = ["--verified-sony-only"]
+        if skip_health:
+            guard_args.append("--skip-health-getvar")
+        text = self.command([self.bash, HERE / "guarded_xperable.sh", *guard_args, "-B", "-U", "-s", "0xf49880", "-x", "-4", "-6"], 45, "patch")
         if text.count("patched successfully") != 2: raise Refuse("ABL patch was not exactly 2/2")
     def boot(self, artifact, directory):
         self.directory = directory; self.offset = 0; self.pending = ""; self.transmitted = 0
@@ -484,13 +491,23 @@ class LiveOps:
                         present = bool(target_fastboot_lines(text))
                     except RuntimeError as error:
                         raise Refuse("Fastboot inventory must contain one valid Sony row: " + str(error)) from error
+                    probe_elapsed = time.monotonic() - start
                     if present:
-                        unique_fastboot(text); self.assert_fastboot_health()
+                        unique_fastboot(text)
+                        # Fastboot getvar diet: probe ABL health only on window entry
+                        # and once the 30s continuous enumeration window completes
+                        # (2 getvars total instead of 7-9), keeping 5s presence checks.
+                        need_health = (
+                            stability.since is None
+                            or probe_elapsed - stability.since >= stability.seconds
+                        )
+                        if need_health:
+                            self.assert_fastboot_health()
                         for line in self.lines():
                             if f"SWEET LOOP ACK FASTBOOT token={artifact.token}" in line: ack = True
-                        if stability.feed(time.monotonic()-start,True)=="STABLE":
-                            return True, ack, time.monotonic()-start
-                    elif stability.feed(time.monotonic()-start,False)=="LOST":
+                        if stability.feed(probe_elapsed, True) == "STABLE":
+                            return True, ack, time.monotonic() - start
+                    elif stability.feed(probe_elapsed, False) == "LOST":
                         self.journal.event("FASTBOOT_UNSTABLE", first_seen=stability.since)
                         return False,ack,time.monotonic()-start
                 except Refuse as e:
