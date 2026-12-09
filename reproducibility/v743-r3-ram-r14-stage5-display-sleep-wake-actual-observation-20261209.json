@@ -1,0 +1,139 @@
+{
+  "report_id": "v743-r3-ram-r14-stage5-display-sleep-wake-actual-observation-20261209",
+  "date": "2026-12-09",
+  "device": {
+    "model": "Sony Xperia XZ1 Compact (lilac / SO-02K)",
+    "serial": "BH905ND69G",
+    "com_port": "COM17",
+    "vid": "0x1209",
+    "pid": "0x0001",
+    "max_cycles": 1,
+    "expected_pon": "0x06"
+  },
+  "commits": {
+    "baseline": "1d88132023b478f5d905050e818774b635be6ae0"
+  },
+  "artifacts": {
+    "kernel_path": "build/v743-kernel-r3-20261209/kernel.v743-r3.macho",
+    "kernel_sha256": "65e3495a8074967993cdffafbb5d8938b06b825ff010057ea12d117cf706fd96",
+    "ram_package_path": "build/gallium-m15-r14-stage5-20261209/ram-r14-stage5",
+    "ram_blob_sha256": "fabe2f1b4a97bcb5196f17454292dbe7496105df109dac2c9feb35768656f229",
+    "bundle_path": "build/v743-r3-live-20261209/r3-v743-r3-ram-r14-display-sleep-wake",
+    "trial_img_sha256": "814a2d1361f609d1e26435b6947fc513f39517c0c85f352a97063219c626c5a8",
+    "cmdline_bytes": 602
+  },
+  "selftest_report": "reproducibility/v743-r3-ram-r14-stage5-display-sleep-wake-selftest-report-20261209.json",
+  "summary_findings": {
+    "controller_pass": true,
+    "selftest_pass": true,
+    "fastboot_healthy": true,
+    "getvar_total": 4,
+    "getvar_return": 2,
+    "test4_errors": 0,
+    "consecutive_session_boots_zero_test4": 11,
+    "v743_r3_wled_sleep_and_wake_sync_verified": true,
+    "v743_r3_wled_sync_faults": 0,
+    "v743_r3_cpufreq_dual_cluster_verified": true,
+    "v743_r3_cpufreq_observed_mhz": {
+      "silver_pwr_mhz": 1555,
+      "gold_perf_mhz": 614,
+      "lock_mask": 3
+    },
+    "symmetric_unlock_visual_pass": true,
+    "home_before_vs_after_wake_similarity_pct": 99.86
+  },
+  "flight": {
+    "r3_v743_r3_ram_r14_display_sleep_wake": {
+      "bundle": "build/v743-r3-live-20261209/r3-v743-r3-ram-r14-display-sleep-wake",
+      "run_dir": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\live-v743r3-f1-ram-r14-display-sleep-wake-20261209",
+      "selftest_out_dir": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\selftest-v743r3-f1-ram-r14-display-sleep-wake-20261209",
+      "token": "bc98822506700fdc",
+      "controller_verdict": "PASS",
+      "controller_reason": "GOALS_STABLE",
+      "selftest_verdict": "PASS",
+      "selftest_failures": [],
+      "getvar_total": 4,
+      "getvar_return": 2,
+      "usb_buff": "0x97e72000",
+      "return_complete": true,
+      "return_reason": "COMPLETE_CURRENT_BOOT_RETURN",
+      "marker_positions": [11, 369, 457, 459],
+      "reset_to_fastboot_seconds": 40.641,
+      "fastboot_healthy": true,
+      "serial_raw_bytes": 13351164,
+      "serial_raw_sha256": "58817818611a4ebc03c1156d9a3b1a703c3d203c071a53feebdb7a735a322fba",
+      "tsens_samples": 37,
+      "tsens_valid_zones_min_max": [20, 20],
+      "tsens_cpu_min_max_c": [36.9, 45.3],
+      "tsens_gpu_min_max_c": [35.3, 40.4],
+      "tsens_max_inv": 0,
+      "tsens_max_oob": 0,
+      "cpufreq_samples": 11,
+      "cpufreq_lines_sample": [
+        "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1555MHz(L=81,d=1) perf=614MHz(L=32,d=1) lock=3 poll=1 inv=0 oob=0",
+        "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1555MHz(L=81,d=1) perf=614MHz(L=32,d=1) lock=3 poll=61 inv=0 oob=0"
+      ],
+      "m6_rt": "|backboardd| SWEET METAL M6 RT mode=gallium cg=18 ce=0 cfb=0 rg=48 re=0 rfb=0 rdfb=0 c_ok=18/18 r_px=77/77 blit=21/21 fsn=1 fb=air:0,blend:0,depth:0,msaa:0,cull:0",
+      "m7_fb_lines": [
+        "|SpringBoard| SWEET METAL M7 FB p=SpringBoard st=R gcr=1 fmt=80 vs=compSphereVert fs=compositeSphere err=Contract-7 fallback: framebuffer fetch requires"
+      ],
+      "ir3_cache_summary_lines": [
+        "|backboardd| SWEET IR3 CACHE SUMMARY t=1 miss=0 acc=1 st=0 rej=0 rb=2984 wb=0",
+        "|backboardd| SWEET IR3 CACHE SUMMARY t=16 miss=0 acc=16 st=0 rej=0 rb=61600 wb=0",
+        "|backboardd| SWEET IR3 CACHE SUMMARY t=64 miss=0 acc=64 st=0 rej=0 rb=245696 wb=0",
+        "|backboardd| SWEET IR3 CACHE SUMMARY t=256 miss=0 acc=256 st=0 rej=0 rb=981440 wb=0",
+        "|SpringBoard| SWEET IR3 CACHE SUMMARY t=1 miss=0 acc=1 st=0 rej=0 rb=2984 wb=0",
+        "|SpringBoard| SWEET IR3 CACHE SUMMARY t=16 miss=0 acc=16 st=0 rej=0 rb=68080 wb=0"
+      ],
+      "sweet_metal_missing_count": 0,
+      "quiet_stub_hits": 44,
+      "vermeer_last": "VERMEER DEBUG: K70DBG004 events=6010 tx=2054930 rx=60 log=2054978 dropped=0",
+      "blsync_lines": [
+        "SWEET FB: display off",
+        "SWEET BACKLIGHT: setProperties brightness=0 mapped_duty=0 level=0 has_level=0 fade=12124 rc=0x0 duty0=0 duty1=0 fault=0 poison=0",
+        "SWEET FB BL SYNC: off=1 rc=0 duty=0 sleeps=1 wakes=0 faults=0",
+        "SWEET FB: display on",
+        "SWEET FB BL SYNC: off=0 rc=0 duty=1024 sleeps=1 wakes=1 faults=0",
+        "SWEET BACKLIGHT: setProperties brightness=1024 mapped_duty=1024 level=0 has_level=0 fade=0 rc=0x0 duty0=1024 duty1=1024 fault=0 poison=0"
+      ],
+      "display_sleep_wake": {
+        "display_off_count": 1,
+        "display_on_count": 2,
+        "sync_event_count": 2,
+        "sleep_sync_ok": 1,
+        "wake_sync_ok": 1,
+        "sync_faults": 0,
+        "wled_off_and_wake_verified": true
+      },
+      "frames": {
+        "scanout-01-home_before": {
+          "file": "scanout-01-home_before.png",
+          "bytes": 320280,
+          "sha256_prefix": "78fc46b794737e47"
+        },
+        "scanout-02-after_wake": {
+          "file": "scanout-02-after_wake.png",
+          "bytes": 319400,
+          "sha256_prefix": "d78317dcdb5fc5ec"
+        }
+      },
+      "visual_checks": {
+        "home_before_vs_after_wake_diff_pct": 0.14,
+        "home_before_vs_after_wake_similarity_pct": 99.86,
+        "home_before_nonblack_pct": 99.95,
+        "after_wake_nonblack_pct": 99.95
+      },
+      "crash_checks": {
+        "panic_count": 0,
+        "fatal_signal_count": 0,
+        "ui_fatal_crash_count": 0,
+        "non_ui_fatal_crash_count": 0,
+        "non_ui_sig9_count": 39,
+        "post_ack_crash_count": 0,
+        "reportcrash_exec_count": 3,
+        "reportcrash_aks_count": 0,
+        "total_crashes": 0
+      }
+    }
+  }
+}
