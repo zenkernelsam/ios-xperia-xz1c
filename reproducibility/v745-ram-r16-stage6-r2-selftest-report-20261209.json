@@ -1,0 +1,208 @@
+{
+  "harness_version": 8,
+  "playbook": "v8_stage6_multi_app_smoke_phone_freeform",
+  "token": "cc04ca2c8634a366",
+  "device_binding": {
+    "serial": "BH905ND69G",
+    "com_port": "COM12",
+    "vid": "0x1209",
+    "pid": "0x0001",
+    "max_cycles": 1,
+    "expected_pon": "0x06"
+  },
+  "commands_sent": [
+    "key 3 80",
+    "key 3 80",
+    "frame",
+    "tap 94 1186 80",
+    "frame",
+    "key 3 80",
+    "swipe 620 640 100 640 400",
+    "tap 94 914 80",
+    "frame",
+    "key 3 80",
+    "key 3 80",
+    "frame"
+  ],
+  "frames": {
+    "home_before": {
+      "file": "scanout-01-home_before.png",
+      "bytes": 320805,
+      "sha256": "47335bde6d333e265be6296ff0a2ac4bf471351691326399f40e31a63c834d04",
+      "width": 720,
+      "height": 1280,
+      "mode": "RGB",
+      "valid": true
+    },
+    "app1_opened": {
+      "file": "scanout-02-app1_opened.png",
+      "bytes": 9848,
+      "sha256": "d957d66f04147af1cfda485c4a5d74b751a943a037b6056524c9149920b02bf3",
+      "width": 720,
+      "height": 1280,
+      "mode": "RGB",
+      "valid": true
+    },
+    "app2_opened": {
+      "file": "scanout-03-app2_opened.png",
+      "bytes": 9848,
+      "sha256": "d957d66f04147af1cfda485c4a5d74b751a943a037b6056524c9149920b02bf3",
+      "width": 720,
+      "height": 1280,
+      "mode": "RGB",
+      "valid": true
+    },
+    "home_after": {
+      "file": "scanout-04-home_after.png",
+      "bytes": 320751,
+      "sha256": "ca4a0d40474af91a197b93e26c7095b2838dcfce439e5ebd359a7ec0d5c67a83",
+      "width": 720,
+      "height": 1280,
+      "mode": "RGB",
+      "valid": true
+    }
+  },
+  "visual_checks": {
+    "home_before_vs_app1_opened_diff_pct": 84.18,
+    "home_before_vs_app1_opened_min_diff_pct": 5.0,
+    "home_before_vs_app2_opened_diff_pct": 84.18,
+    "home_before_vs_app2_opened_min_diff_pct": 5.0,
+    "app1_opened_vs_app2_opened_diff_pct": 0.0,
+    "app1_opened_vs_app2_opened_min_diff_pct": 5.0,
+    "home_before_vs_home_after_diff_pct": 0.2,
+    "home_before_vs_home_after_similarity_pct": 99.8,
+    "home_before_vs_home_after_min_similarity_pct": 85.0,
+    "home_before_nonblack_pct": 99.95,
+    "home_before_min_nonblack_pct": 5.0,
+    "app1_opened_nonblack_pct": 99.92,
+    "app1_opened_min_nonblack_pct": 5.0,
+    "app2_opened_nonblack_pct": 99.92,
+    "app2_opened_min_nonblack_pct": 5.0,
+    "home_after_nonblack_pct": 99.95,
+    "home_after_min_nonblack_pct": 5.0
+  },
+  "failures": [
+    "app1_opened_vs_app2_opened_diff_below_threshold (0.0% < 5.0%)"
+  ],
+  "contact_sheet": "selftest_contact_sheet.png",
+  "verdict": "FAIL",
+  "metal_m7_sys": {
+    "line_count": 2,
+    "modes_seen": [
+      "gallium"
+    ],
+    "processes": [
+      "SpringBoard",
+      "backboardd"
+    ],
+    "active_gallium_processes": [],
+    "total_sc_g": 0,
+    "total_sc_fb": 0,
+    "total_sr_g": 0,
+    "total_sr_fb": 1,
+    "total_fb_sum": 1,
+    "by_process": {
+      "SpringBoard": {
+        "mode": "gallium",
+        "sc_g": 0,
+        "sc_fb": 0,
+        "sr_g": 0,
+        "sr_fb": 1,
+        "fb": {
+          "air": 1,
+          "vdesc": 0,
+          "fmt": 0,
+          "mrt": 0,
+          "msaa": 0,
+          "sten": 0,
+          "inst": 0,
+          "other": 0
+        },
+        "fb_total": 1,
+        "samples": 1
+      },
+      "backboardd": {
+        "mode": "gallium",
+        "sc_g": 0,
+        "sc_fb": 0,
+        "sr_g": 0,
+        "sr_fb": 0,
+        "fb": {
+          "air": 0,
+          "vdesc": 0,
+          "fmt": 0,
+          "mrt": 0,
+          "msaa": 0,
+          "sten": 0,
+          "inst": 0,
+          "other": 0
+        },
+        "fb_total": 0,
+        "samples": 1
+      }
+    },
+    "records": [
+      {
+        "mode": "gallium",
+        "proc": "SpringBoard",
+        "sc_g": 0,
+        "sc_fb": 0,
+        "sr_g": 0,
+        "sr_fb": 1,
+        "fb": {
+          "air": 1,
+          "vdesc": 0,
+          "fmt": 0,
+          "mrt": 0,
+          "msaa": 0,
+          "sten": 0,
+          "inst": 0,
+          "other": 0
+        },
+        "fb_total": 1
+      },
+      {
+        "mode": "gallium",
+        "proc": "backboardd",
+        "sc_g": 0,
+        "sc_fb": 0,
+        "sr_g": 0,
+        "sr_fb": 0,
+        "fb": {
+          "air": 0,
+          "vdesc": 0,
+          "fmt": 0,
+          "mrt": 0,
+          "msaa": 0,
+          "sten": 0,
+          "inst": 0,
+          "other": 0
+        },
+        "fb_total": 0
+      }
+    ]
+  },
+  "crash_checks": {
+    "panic_count": 0,
+    "fatal_signal_count": 0,
+    "ui_fatal_crash_count": 0,
+    "ui_fatal_crash_procs": [],
+    "non_ui_fatal_crash_count": 0,
+    "non_ui_sig9_count": 45,
+    "post_ack_crash_count": 0,
+    "reportcrash_exec_count": 3,
+    "reportcrash_aks_count": 0,
+    "total_crashes": 0,
+    "panic_lines": [],
+    "fatal_signal_lines": [],
+    "ui_fatal_crash_lines": [],
+    "non_ui_fatal_crash_lines": [],
+    "post_ack_crash_lines": [],
+    "reportcrash_exec_lines": [
+      "exec ReportCrash",
+      "exec ReportCrash",
+      "exec ReportCrash"
+    ],
+    "reportcrash_aks_lines": []
+  }
+}
