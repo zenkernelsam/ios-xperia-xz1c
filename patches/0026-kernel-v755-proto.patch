@@ -1,0 +1,1060 @@
+# v755 Patch 0026 (Offline Track B): PMI8998 SMB2 Battery-IF (qcom,bat-if@1200) Strictly Read-Only SPMI Observer
+# Target base: v754 overlay (after 0001..0025)
+# Scope: iokit/Kernel/arm/LilacPmicBatifCore.h,
+#        iokit/Kernel/arm/LilacPeriphServices.cpp, iokit/Kernel/arm/test_v755_batif_proto.cpp
+# Non-frozen rebuild targets: LilacPeriphServices.arm64.cpo
+# Frozen objects touched: ZERO (0 / 1,107; SweetGPU.cpp, sweet_spmi.o & xnu/lilac-current.patch untouched)
+# Hardware safety: 100% read-only SPMI observer (sweet_spmi_read_ppid EXT_READ, 0 writes);
+#                  1 PPID (0x212: /soc/qcom,spmi@800f000/qcom,pmi8998@2/qcom,qpnp-smb2/qcom,bat-if@1200,
+#                  reg=<0x1200 0x100>), 13-pair allowlist
+#                  (0x04,0x05,0x10,0x40,0x50,0x51,0x52,0x60,0x61,0x62,0x70,0x71,0x72);
+#                  never accesses latched/clear IRQs (0x14/0x15/0x18/0x19) or SEC_ACCESS (0xD0);
+#                  never writes SHIP_MODE/BAT_FET/OCP; sweetbatif=0 bypass; 3-fault fail-closed;
+#                  SWEET BATIF V755 log < 180 B.
+
+diff --git a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPeriphServices.cpp
+index 2949790..f3cb0ce 100644
+--- a/iokit/Kernel/arm/LilacPeriphServices.cpp
++++ b/iokit/Kernel/arm/LilacPeriphServices.cpp
+@@ -36,6 +36,7 @@
+ #include "LilacPmicBclCore.h"
+ #include "LilacPmicTypecCore.h"
+ #include "LilacPmicFlashCore.h"
++#include "LilacPmicBatifCore.h"
+ 
+ extern "C" {
+ int sweet_spmi_init(void);
+@@ -228,6 +229,14 @@ lilac_v754_flash_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
+ 	return sweet_spmi_read_ppid(ppid, off, out);
+ }
+ 
++/* Strictly 100% read-only SPMI observer accessor for PMI8998 SMB2 Battery-IF (0 writes). */
++static int
++lilac_v755_batif_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
++{
++	if (!out || !lilac_v755_batif_reg_allowed(ppid, off)) return -1;
++	return sweet_spmi_read_ppid(ppid, off, out);
++}
++
+ class LilacHapticsService : public IOService {
+ 	OSDeclareDefaultStructors(LilacHapticsService);
+ public:
+@@ -2497,6 +2506,160 @@ LilacPmicFlashService::setProperties(OSObject *)
+ 	return kIOReturnUnsupported;
+ }
+ 
++class LilacPmicBatifService : public IOService {
++	OSDeclareDefaultStructors(LilacPmicBatifService);
++public:
++	bool initService(bool spmi_ready, bool enabled);
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++private:
++	struct lilac_v755_batif_state fState;
++	struct lilac_v755_batif_ops fOps;
++	IOWorkLoop *fLoop;
++	IOTimerEventSource *fTimer;
++	bool fSpmiReady;
++	bool fRunning;
++	void publishProperties(void);
++	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
++	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
++};
++
++OSDefineMetaClassAndStructors(LilacPmicBatifService, IOService);
++
++void
++LilacPmicBatifService::publishProperties(void)
++{
++	setProperty("bypassed", fState.bypassed);
++	setProperty("stopped", fState.stopped);
++	setProperty("diag-stage", (uint32_t)fState.diag_stage, 32);
++	setProperty("poll-ok", (uint32_t)fState.poll_ok, 32);
++	setProperty("invalid-samples", (uint32_t)fState.invalid_samples, 32);
++	setProperty("oob-samples", (uint32_t)fState.oob_samples, 32);
++	if (fState.sample.valid) {
++		setProperty("batif-ptype", (uint32_t)fState.sample.ptype, 32);
++		setProperty("batif-psub", (uint32_t)fState.sample.psub, 32);
++		setProperty("batif-int-rt-sts", (uint32_t)fState.sample.int_rt_sts, 32);
++		setProperty("batif-ship-mode", (uint32_t)fState.sample.ship_mode, 32);
++		setProperty("batif-ocp-thr", (uint32_t)fState.sample.ocp_thr_cfg, 32);
++		setProperty("batif-ocp-delay", (uint32_t)fState.sample.ocp_delay_tmr, 32);
++		setProperty("batif-ocp-reset", (uint32_t)fState.sample.ocp_reset_tmr, 32);
++		setProperty("batif-low-batt-en", (uint32_t)fState.sample.low_batt_en_cfg, 32);
++		setProperty("batif-low-batt-thr", (uint32_t)fState.sample.low_batt_thr_cfg, 32);
++		setProperty("batif-fet-cfg", (uint32_t)fState.sample.bat_fet_cfg, 32);
++		setProperty("batif-miss-src", (uint32_t)fState.sample.miss_src_cfg, 32);
++		setProperty("batif-miss-alg", (uint32_t)fState.sample.miss_alg_opt, 32);
++		setProperty("batif-miss-gf", (uint32_t)fState.sample.miss_pin_gf, 32);
++		setProperty("batif-present", fState.sample.batt_present);
++		setProperty("batif-pres-str", lilac_v755_batif_decode_present(fState.sample.int_rt_sts));
++		setProperty("batif-alert", lilac_v755_batif_decode_alert(fState.sample.int_rt_sts));
++		setProperty("batif-state", lilac_v755_batif_decode_state(
++		    fState.sample.int_rt_sts, fState.sample.ship_mode));
++		setProperty("batif-msrc-str", lilac_v755_batif_decode_miss_src(fState.sample.miss_src_cfg));
++	}
++}
++
++bool
++LilacPmicBatifService::initService(bool spmi_ready, bool enabled)
++{
++	if (!IOService::init()) return false;
++	fSpmiReady = spmi_ready;
++	fOps.spmi_read = lilac_v755_batif_spmi_read;
++	fLoop = nullptr;
++	fTimer = nullptr;
++	fRunning = false;
++	lilac_v755_batif_init(&fState, enabled);
++	setName("pmic-batif-observer");
++	setProperty("compatible", "qcom,pmi8998-smb2-batif-observer");
++	setProperty("poll-ms", (uint32_t)LILAC_V755_BATIF_POLL_MS, 32);
++	char line[LILAC_V755_BATIF_LINE_MAX];
++	if (fState.bypassed) {
++		(void)lilac_v755_batif_format_line(&fState, line);
++		IOLog("%s\n", line);
++	} else if (fSpmiReady) {
++		auto rc = lilac_v755_batif_poll_step(&fState, &fOps, nullptr);
++		if ((rc == LILAC_V755_BATIF_OK && lilac_v755_batif_should_log(&fState)) ||
++		    rc == LILAC_V755_BATIF_NO_VALID || rc == LILAC_V755_BATIF_STOPPED) {
++			(void)lilac_v755_batif_format_line(&fState, line);
++			IOLog("%s\n", line);
++		}
++	}
++	publishProperties();
++	return true;
++}
++
++bool
++LilacPmicBatifService::start(IOService *provider)
++{
++	if (!IOService::start(provider)) return false;
++	if (fState.bypassed || fState.stopped || !fSpmiReady) return true;
++	fLoop = IOWorkLoop::workLoop();
++	fTimer = IOTimerEventSource::timerEventSource(this, &LilacPmicBatifService::timerFired);
++	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
++		fRunning = true;
++		fTimer->setTimeoutMS(LILAC_V755_BATIF_POLL_MS);
++	}
++	return true;
++}
++
++void
++LilacPmicBatifService::timerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	auto *self = OSDynamicCast(LilacPmicBatifService, owner);
++	if (!self || !self->fRunning) return;
++	auto rc = lilac_v755_batif_poll_step(&self->fState, &self->fOps, nullptr);
++	char line[LILAC_V755_BATIF_LINE_MAX];
++	if (rc == LILAC_V755_BATIF_OK) {
++		self->publishProperties();
++		if (lilac_v755_batif_should_log(&self->fState)) {
++			(void)lilac_v755_batif_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V755_BATIF_STOPPED) {
++		self->fRunning = false;
++		self->publishProperties();
++		(void)lilac_v755_batif_format_line(&self->fState, line);
++		IOLog("%s\n", line);
++		return;
++	}
++	sender->setTimeoutMS(LILAC_V755_BATIF_POLL_MS);
++}
++
++IOReturn
++LilacPmicBatifService::stopPolling(OSObject *owner, void *, void *, void *, void *)
++{
++	auto *self = OSDynamicCast(LilacPmicBatifService, owner);
++	if (!self) return kIOReturnBadArgument;
++	self->fRunning = false;
++	if (self->fTimer) { self->fTimer->cancelTimeout(); self->fTimer->disable(); }
++	return kIOReturnSuccess;
++}
++
++void
++LilacPmicBatifService::stop(IOService *provider)
++{
++	if (fLoop && fTimer) {
++		(void)fLoop->runAction(&LilacPmicBatifService::stopPolling, this);
++		fLoop->removeEventSource(fTimer);
++	}
++	IOService::stop(provider);
++}
++
++void
++LilacPmicBatifService::free(void)
++{
++	OSSafeReleaseNULL(fTimer);
++	OSSafeReleaseNULL(fLoop);
++	IOService::free();
++}
++
++IOReturn
++LilacPmicBatifService::setProperties(OSObject *)
++{
++	return kIOReturnUnsupported;
++}
++
+ static bool g_lilac_v740_periph_attached;
+ 
+ extern void lilac_v740_periph_services_attach(IOService *expert);
+@@ -2744,10 +2907,24 @@ lilac_v740_periph_services_attach(IOService *expert)
+ 			fl->release();
+ 		}
+ 	}
+-	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u\n",
++	uint32_t batif_arg = 1u;
++	(void)PE_parse_boot_argn("sweetbatif", &batif_arg, sizeof(batif_arg));
++	bool batif_en = (batif_arg != 0u);
++	bool batif_spmi_ok = batif_en && (sweet_spmi_init() == 0);
++	bool batif_ok = false;
++	if (auto bi = new LilacPmicBatifService) {
++		if (bi->initService(batif_spmi_ok, batif_en) &&
++		    bi->attach(expert) && bi->start(expert)) {
++			bi->registerService();
++			batif_ok = true;
++		} else {
++			bi->release();
++		}
++	}
++	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u batif=%u\n",
+ 	    dt_ok ? 1u : 0u, hap_ok ? 1u : 0u, rgb_ok ? 1u : 0u, hall_ok ? 1u : 0u,
+ 	    tsens_ok ? 1u : 0u, cpufreq_ok ? 1u : 0u, pwr_ok ? 1u : 0u, rtc_ok ? 1u : 0u, vreg_ok ? 1u : 0u,
+-	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u);
++	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u);
+ }
+ #endif /* SWEET */
+ 
+diff --git a/iokit/Kernel/arm/LilacPmicBatifCore.h b/iokit/Kernel/arm/LilacPmicBatifCore.h
+new file mode 100644
+index 0000000..5ef72f5
+--- /dev/null
++++ b/iokit/Kernel/arm/LilacPmicBatifCore.h
+@@ -0,0 +1,488 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * v755 Non-Frozen Peripheral Prototype Core:
++ *   LilacPmicBatifService -- PMI8998 SMB2 Battery-IF (qcom,bat-if@1200)
++ *   Strictly Read-Only SPMI Observer.
++ *   Architecture mirrors v741 F2 (Hall), v742 F1 (TSENS), v743 F1 (CPUFREQ),
++ *   v744 F1 (Power Telemetry), v745/v745-r2 F1 (PMIC RTC), v746 F1 (VREG),
++ *   v747 F1 (PMICGPIO), v748 F1 (VADC/ADC-TM/RRADC), v749 F1 (TEMPALARM),
++ *   v750 F1 (COINCELL), v751 F1 (REVID), v752 F1 (BCL+LMH), v753 F1 (TYPEC),
++ *   and v754 F1 (FLASH).
++ *
++ * Device-tree verified against repository assets/device-tree/dtb.img (lilac):
++ *   - Parent: /soc/qcom,spmi@800f000/qcom,pmi8998@2/qcom,qpnp-smb2
++ *     compatible = "qcom,qpnp-smb2"
++ *   - Node: /soc/qcom,spmi@800f000/qcom,pmi8998@2/qcom,qpnp-smb2/qcom,bat-if@1200
++ *     reg = <0x1200 0x100> -> SID 2 (pmi8998@2), base 0x1200 -> PPID 0x212
++ *     interrupts = <2 0x12 0 1>, <2 0x12 1 3>, <2 0x12 2 3>,
++ *                  <2 0x12 3 3>, <2 0x12 4 3>, <2 0x12 5 3>
++ *     interrupt-names = "bat-temp", "bat-ocp", "bat-ov", "bat-low",
++ *                       "bat-therm-or-id-missing", "bat-terminal-missing"
++ *   - Non-duplication: v744 reads 0x210 (CHGR) / 0x213[0x06] / 0x240-0x241 (FG3);
++ *     v753 reads 0x213 (USBIN) + 0x216 (MISC); neither touches PPID 0x212.
++ *
++ * Register map verified against Linux MSM8998 drivers/power/supply/qcom/smb-reg.h
++ * (PMI8998 SMB2 BATIF_BASE = 0x1200, PPID 0x212):
++ *   - 0x04 PERPH_TYPE                     (QPNP peripheral type)
++ *   - 0x05 PERPH_SUBTYPE                  (QPNP peripheral subtype)
++ *   - 0x10 INT_RT_STS                     (non-clearing real-time IRQ status:
++ *                                          bit0=BAT_TEMP, bit1=BAT_OCP,
++ *                                          bit2=BAT_OV, bit3=BAT_LOW,
++ *                                          bit4=BAT_THERM_OR_ID_MISSING,
++ *                                          bit5=BAT_TERMINAL_MISSING)
++ *   - 0x40 SHIP_MODE_REG                  (bit0=SHIP_MODE_EN_BIT)
++ *   - 0x50 BATOCP_THRESHOLD_CFG_REG       (bit3=BATOCP_ENABLE_CFG_BIT,
++ *                                          bits[2:0]=BATOCP_THRESHOLD_MASK)
++ *   - 0x51 BATOCP_INTRPT_DELAY_TMR_CFG    (bits[5:3]=INTRPT_TIMEOUT,
++ *                                          bits[2:0]=DELAY_TIMEOUT)
++ *   - 0x52 BATOCP_RESET_TMR_CFG_REG       (bit3=EN_BATOCP_RESET_TMR_BIT,
++ *                                          bits[2:0]=BATOCP_RESET_TIMEOUT_MASK)
++ *   - 0x60 LOW_BATT_DETECT_EN_CFG_REG     (bit0=LOW_BATT_DETECT_EN_BIT)
++ *   - 0x61 LOW_BATT_THRESHOLD_CFG_REG     (bits[3:0]=LOW_BATT_THRESHOLD_MASK)
++ *   - 0x62 BAT_FET_CFG_REG                (bit0=BAT_FET_CFG_BIT)
++ *   - 0x70 BAT_MISS_SRC_CFG_REG           (bit2=ALG_EN, bit1=THERM_SRC_EN,
++ *                                          bit0=BATID_SRC_EN)
++ *   - 0x71 BAT_MISS_ALG_OPTIONS_CFG_REG   (bit2=INPUT_PLUGIN,
++ *                                          bit1=TMR_START_OPTION, bit0=POLL_EN)
++ *   - 0x72 BAT_MISS_PIN_GF_CFG_REG        (bits[1:0]=BAT_MISS_PIN_GF_MASK)
++ *
++ * Safety invariants:
++ *   1. 100% READ-ONLY SPMI OBSERVER: zero write callbacks; only sweet_spmi_read_ppid().
++ *   2. Strict PPID/offset allowlist (1 PPID 0x212, 13 read-only pairs);
++ *      latched/clear interrupt regs (0x14/0x15/0x18/0x19) and SEC_ACCESS (0xD0)
++ *      are NEVER accessed or read-cleared; SHIP_MODE/BAT_FET/OCP are NEVER written.
++ *   3. Zero touches to frozen objects (0 / 1,107; SweetGPU.cpp, sweet_spmi.o &
++ *      xnu/lilac-current.patch untouched).
++ *   4. Boot-arg bypass: sweetbatif=0 disables SPMI probing and polling (0 reads).
++ *   5. 3 consecutive faults -> fail-closed (stopped=1, 0 further SPMI reads).
++ *   6. Single-line kernel telemetry log strictly < 180 bytes.
++ */
++#ifndef LILAC_PMIC_BATIF_CORE_H
++#define LILAC_PMIC_BATIF_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#if !defined(KERNEL) && !defined(XNU_KERNEL_PRIVATE)
++#include <stdio.h>
++#else
++#include <libkern/libkern.h>
++#endif
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++    LILAC_V755_PPID_PMI8998_BATIF       = 0x212u, /* pmi8998@2/qcom,bat-if@1200 */
++
++    /* Common PMIC peripheral ID offsets */
++    LILAC_V755_PERPH_TYPE_OFF           = 0x04u,
++    LILAC_V755_PERPH_SUBTYPE_OFF        = 0x05u,
++
++    /* PMI8998 SMB2 BATIF strictly read-only register offsets (smb-reg.h) */
++    LILAC_V755_INT_RT_STS_OFF           = 0x10u,
++    LILAC_V755_SHIP_MODE_OFF            = 0x40u,
++    LILAC_V755_BATOCP_THR_CFG_OFF       = 0x50u,
++    LILAC_V755_BATOCP_DELAY_TMR_OFF     = 0x51u,
++    LILAC_V755_BATOCP_RESET_TMR_OFF     = 0x52u,
++    LILAC_V755_LOW_BATT_EN_CFG_OFF      = 0x60u,
++    LILAC_V755_LOW_BATT_THR_CFG_OFF     = 0x61u,
++    LILAC_V755_BAT_FET_CFG_OFF          = 0x62u,
++    LILAC_V755_BAT_MISS_SRC_CFG_OFF     = 0x70u,
++    LILAC_V755_BAT_MISS_ALG_OPT_OFF     = 0x71u,
++    LILAC_V755_BAT_MISS_PIN_GF_OFF      = 0x72u,
++
++    /* INT_RT_STS (0x10) bits */
++    LILAC_V755_RT_BAT_TEMP_BIT          = (1u << 0),
++    LILAC_V755_RT_BAT_OCP_BIT           = (1u << 1),
++    LILAC_V755_RT_BAT_OV_BIT            = (1u << 2),
++    LILAC_V755_RT_BAT_LOW_BIT           = (1u << 3),
++    LILAC_V755_RT_THERM_OR_ID_MISS_BIT  = (1u << 4),
++    LILAC_V755_RT_TERMINAL_MISS_BIT     = (1u << 5),
++
++    /* Config bitfields */
++    LILAC_V755_SHIP_MODE_EN_BIT         = (1u << 0),
++    LILAC_V755_BATOCP_EN_BIT            = (1u << 3),
++    LILAC_V755_BATOCP_THR_MASK          = 0x07u,
++    LILAC_V755_LOW_BATT_EN_BIT          = (1u << 0),
++    LILAC_V755_LOW_BATT_THR_MASK        = 0x0Fu,
++    LILAC_V755_BAT_FET_CFG_BIT          = (1u << 0),
++    LILAC_V755_MISS_SRC_MASK            = 0x07u,
++    LILAC_V755_MISS_ALG_MASK            = 0x07u,
++    LILAC_V755_MISS_GF_MASK             = 0x03u,
++
++    /* Cadence & bounds */
++    LILAC_V755_BATIF_POLL_MS            = 5000u,
++    LILAC_V755_BATIF_LOG_EVERY_N        = 6u,
++    LILAC_V755_BATIF_MAX_STREAK         = 3u,
++    LILAC_V755_BATIF_LINE_MAX           = 180u
++};
++
++enum lilac_v755_batif_rc {
++    LILAC_V755_BATIF_OK       = 0,
++    LILAC_V755_BATIF_BYPASSED = 1,
++    LILAC_V755_BATIF_NO_VALID = -1,
++    LILAC_V755_BATIF_STOPPED  = -4
++};
++
++struct lilac_v755_batif_ops {
++    int (*spmi_read)(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out);
++};
++
++struct lilac_v755_batif_sample {
++    uint8_t ptype;
++    uint8_t psub;
++    uint8_t int_rt_sts;
++    uint8_t ship_mode;
++    uint8_t ocp_thr_cfg;
++    uint8_t ocp_delay_tmr;
++    uint8_t ocp_reset_tmr;
++    uint8_t low_batt_en_cfg;
++    uint8_t low_batt_thr_cfg;
++    uint8_t bat_fet_cfg;
++    uint8_t miss_src_cfg;
++    uint8_t miss_alg_opt;
++    uint8_t miss_pin_gf;
++    bool    batt_present;
++    bool    temp_alert;
++    bool    ship_enabled;
++    bool    ocp_enabled;
++    bool    low_batt_enabled;
++    bool    bat_fet_enabled;
++    uint8_t ocp_thr_code;
++    uint8_t low_batt_thr_code;
++    bool    valid;
++};
++
++struct lilac_v755_batif_state {
++    bool     bypassed;
++    bool     stopped;
++    bool     has_valid;
++    uint8_t  diag_stage;
++    uint32_t bad_streak;
++    uint32_t poll_ok;
++    uint32_t invalid_samples;
++    uint32_t oob_samples;
++    uint32_t last_logged_poll;
++    uint32_t prev_ctrl_sig;
++    struct lilac_v755_batif_sample sample;
++};
++
++static inline bool
++lilac_v755_batif_reg_allowed(uint32_t ppid, uint32_t off)
++{
++    if (ppid != LILAC_V755_PPID_PMI8998_BATIF) return false;
++    return off == LILAC_V755_PERPH_TYPE_OFF ||
++           off == LILAC_V755_PERPH_SUBTYPE_OFF ||
++           off == LILAC_V755_INT_RT_STS_OFF ||
++           off == LILAC_V755_SHIP_MODE_OFF ||
++           off == LILAC_V755_BATOCP_THR_CFG_OFF ||
++           off == LILAC_V755_BATOCP_DELAY_TMR_OFF ||
++           off == LILAC_V755_BATOCP_RESET_TMR_OFF ||
++           off == LILAC_V755_LOW_BATT_EN_CFG_OFF ||
++           off == LILAC_V755_LOW_BATT_THR_CFG_OFF ||
++           off == LILAC_V755_BAT_FET_CFG_OFF ||
++           off == LILAC_V755_BAT_MISS_SRC_CFG_OFF ||
++           off == LILAC_V755_BAT_MISS_ALG_OPT_OFF ||
++           off == LILAC_V755_BAT_MISS_PIN_GF_OFF;
++}
++
++static inline int
++lilac_v755_batif_safe_read(const struct lilac_v755_batif_ops *ops, void *ctx,
++                           uint32_t ppid, uint32_t off, uint8_t *out)
++{
++    if (!ops || !ops->spmi_read || !out) return -1;
++    if (!lilac_v755_batif_reg_allowed(ppid, off)) return -1;
++    return ops->spmi_read(ctx, ppid, off, out);
++}
++
++static inline const char *
++lilac_v755_batif_decode_present(uint8_t int_rt_sts)
++{
++    bool therm_miss = (int_rt_sts & LILAC_V755_RT_THERM_OR_ID_MISS_BIT) != 0u;
++    bool term_miss  = (int_rt_sts & LILAC_V755_RT_TERMINAL_MISS_BIT) != 0u;
++    if (therm_miss && term_miss) return "both_miss";
++    if (therm_miss) return "therm_miss";
++    if (term_miss) return "term_miss";
++    return "present";
++}
++
++static inline const char *
++lilac_v755_batif_decode_alert(uint8_t int_rt_sts)
++{
++    if ((int_rt_sts & LILAC_V755_RT_BAT_OV_BIT) != 0u) return "ov";
++    if ((int_rt_sts & LILAC_V755_RT_BAT_OCP_BIT) != 0u) return "ocp";
++    if ((int_rt_sts & LILAC_V755_RT_BAT_TEMP_BIT) != 0u) return "temp";
++    if ((int_rt_sts & LILAC_V755_RT_BAT_LOW_BIT) != 0u) return "low";
++    if ((int_rt_sts & (LILAC_V755_RT_THERM_OR_ID_MISS_BIT |
++                       LILAC_V755_RT_TERMINAL_MISS_BIT)) != 0u) {
++        return "missing";
++    }
++    return "ok";
++}
++
++static inline const char *
++lilac_v755_batif_decode_miss_src(uint8_t miss_src_cfg)
++{
++    switch (miss_src_cfg & LILAC_V755_MISS_SRC_MASK) {
++    case 0u: return "none";
++    case 1u: return "id";
++    case 2u: return "thm";
++    case 3u: return "id+thm";
++    case 4u: return "alg";
++    case 5u: return "alg+id";
++    case 6u: return "alg+thm";
++    default: return "all";
++    }
++}
++
++static inline const char *
++lilac_v755_batif_decode_state(uint8_t int_rt_sts, uint8_t ship_mode)
++{
++    if ((ship_mode & LILAC_V755_SHIP_MODE_EN_BIT) != 0u) return "ship";
++    if ((int_rt_sts & (LILAC_V755_RT_THERM_OR_ID_MISS_BIT |
++                       LILAC_V755_RT_TERMINAL_MISS_BIT)) != 0u) {
++        return "absent";
++    }
++    if ((int_rt_sts & (LILAC_V755_RT_BAT_OV_BIT |
++                       LILAC_V755_RT_BAT_OCP_BIT |
++                       LILAC_V755_RT_BAT_TEMP_BIT)) != 0u) {
++        return "fault";
++    }
++    if ((int_rt_sts & LILAC_V755_RT_BAT_LOW_BIT) != 0u) return "low";
++    return "ok";
++}
++
++static inline void
++lilac_v755_batif_init(struct lilac_v755_batif_state *st, bool enabled)
++{
++    if (!st) return;
++    memset(st, 0, sizeof(*st));
++    st->bypassed = !enabled;
++}
++
++static inline uint8_t
++lilac_v755_batif_read_sample(const struct lilac_v755_batif_ops *ops, void *ctx,
++                             struct lilac_v755_batif_sample *out)
++{
++    uint8_t ptype = 0u, psub = 0u;
++    uint8_t rt_sts = 0u, ship = 0u;
++    uint8_t ocp_thr = 0u, ocp_dly = 0u, ocp_rst = 0u;
++    uint8_t lb_en = 0u, lb_thr = 0u, fet_cfg = 0u;
++    uint8_t msrc = 0u, malg = 0u, mgf = 0u;
++    if (!out) return 1u;
++    memset(out, 0, sizeof(*out));
++
++    if (lilac_v755_batif_safe_read(ops, ctx, LILAC_V755_PPID_PMI8998_BATIF,
++                                   LILAC_V755_PERPH_TYPE_OFF, &ptype) != 0) {
++        return 1u;
++    }
++    if (lilac_v755_batif_safe_read(ops, ctx, LILAC_V755_PPID_PMI8998_BATIF,
++                                   LILAC_V755_PERPH_SUBTYPE_OFF, &psub) != 0) {
++        return 2u;
++    }
++    if (ptype == 0x00u || ptype == 0xffu || psub == 0x00u || psub == 0xffu) {
++        out->ptype = ptype;
++        out->psub = psub;
++        return 3u;
++    }
++    if (lilac_v755_batif_safe_read(ops, ctx, LILAC_V755_PPID_PMI8998_BATIF,
++                                   LILAC_V755_INT_RT_STS_OFF, &rt_sts) != 0 ||
++        lilac_v755_batif_safe_read(ops, ctx, LILAC_V755_PPID_PMI8998_BATIF,
++                                   LILAC_V755_SHIP_MODE_OFF, &ship) != 0 ||
++        lilac_v755_batif_safe_read(ops, ctx, LILAC_V755_PPID_PMI8998_BATIF,
++                                   LILAC_V755_BATOCP_THR_CFG_OFF, &ocp_thr) != 0 ||
++        lilac_v755_batif_safe_read(ops, ctx, LILAC_V755_PPID_PMI8998_BATIF,
++                                   LILAC_V755_BATOCP_DELAY_TMR_OFF, &ocp_dly) != 0 ||
++        lilac_v755_batif_safe_read(ops, ctx, LILAC_V755_PPID_PMI8998_BATIF,
++                                   LILAC_V755_BATOCP_RESET_TMR_OFF, &ocp_rst) != 0) {
++        return 4u;
++    }
++    if (lilac_v755_batif_safe_read(ops, ctx, LILAC_V755_PPID_PMI8998_BATIF,
++                                   LILAC_V755_LOW_BATT_EN_CFG_OFF, &lb_en) != 0 ||
++        lilac_v755_batif_safe_read(ops, ctx, LILAC_V755_PPID_PMI8998_BATIF,
++                                   LILAC_V755_LOW_BATT_THR_CFG_OFF, &lb_thr) != 0 ||
++        lilac_v755_batif_safe_read(ops, ctx, LILAC_V755_PPID_PMI8998_BATIF,
++                                   LILAC_V755_BAT_FET_CFG_OFF, &fet_cfg) != 0 ||
++        lilac_v755_batif_safe_read(ops, ctx, LILAC_V755_PPID_PMI8998_BATIF,
++                                   LILAC_V755_BAT_MISS_SRC_CFG_OFF, &msrc) != 0 ||
++        lilac_v755_batif_safe_read(ops, ctx, LILAC_V755_PPID_PMI8998_BATIF,
++                                   LILAC_V755_BAT_MISS_ALG_OPT_OFF, &malg) != 0 ||
++        lilac_v755_batif_safe_read(ops, ctx, LILAC_V755_PPID_PMI8998_BATIF,
++                                   LILAC_V755_BAT_MISS_PIN_GF_OFF, &mgf) != 0) {
++        return 5u;
++    }
++    if (rt_sts == 0xffu && ship == 0xffu && ocp_thr == 0xffu &&
++        lb_en == 0xffu && lb_thr == 0xffu && msrc == 0xffu) {
++        return 6u;
++    }
++
++    out->valid = true;
++    out->ptype = ptype;
++    out->psub = psub;
++    out->int_rt_sts = rt_sts;
++    out->ship_mode = ship;
++    out->ocp_thr_cfg = ocp_thr;
++    out->ocp_delay_tmr = ocp_dly;
++    out->ocp_reset_tmr = ocp_rst;
++    out->low_batt_en_cfg = lb_en;
++    out->low_batt_thr_cfg = lb_thr;
++    out->bat_fet_cfg = fet_cfg;
++    out->miss_src_cfg = msrc;
++    out->miss_alg_opt = malg;
++    out->miss_pin_gf = mgf;
++    out->batt_present = (rt_sts & (LILAC_V755_RT_THERM_OR_ID_MISS_BIT |
++                                   LILAC_V755_RT_TERMINAL_MISS_BIT)) == 0u;
++    out->temp_alert = (rt_sts & LILAC_V755_RT_BAT_TEMP_BIT) != 0u;
++    out->ship_enabled = (ship & LILAC_V755_SHIP_MODE_EN_BIT) != 0u;
++    out->ocp_enabled = (ocp_thr & LILAC_V755_BATOCP_EN_BIT) != 0u;
++    out->ocp_thr_code = (uint8_t)(ocp_thr & LILAC_V755_BATOCP_THR_MASK);
++    out->low_batt_enabled = (lb_en & LILAC_V755_LOW_BATT_EN_BIT) != 0u;
++    out->low_batt_thr_code = (uint8_t)(lb_thr & LILAC_V755_LOW_BATT_THR_MASK);
++    out->bat_fet_enabled = (fet_cfg & LILAC_V755_BAT_FET_CFG_BIT) != 0u;
++    return 0u;
++}
++
++static inline uint32_t
++lilac_v755_batif_fnv1a_byte(uint32_t h, uint8_t b)
++{
++    h ^= (uint32_t)b;
++    h *= 16777619u;
++    return h;
++}
++
++static inline uint32_t
++lilac_v755_batif_compute_ctrl_sig(const struct lilac_v755_batif_sample *s)
++{
++    uint32_t h = 2166136261u;
++    if (!s || !s->valid) return 0u;
++    h = lilac_v755_batif_fnv1a_byte(h, s->ptype);
++    h = lilac_v755_batif_fnv1a_byte(h, s->psub);
++    h = lilac_v755_batif_fnv1a_byte(h, s->int_rt_sts);
++    h = lilac_v755_batif_fnv1a_byte(h, s->ship_mode);
++    h = lilac_v755_batif_fnv1a_byte(h, s->ocp_thr_cfg);
++    h = lilac_v755_batif_fnv1a_byte(h, s->ocp_delay_tmr);
++    h = lilac_v755_batif_fnv1a_byte(h, s->ocp_reset_tmr);
++    h = lilac_v755_batif_fnv1a_byte(h, s->low_batt_en_cfg);
++    h = lilac_v755_batif_fnv1a_byte(h, s->low_batt_thr_cfg);
++    h = lilac_v755_batif_fnv1a_byte(h, s->bat_fet_cfg);
++    h = lilac_v755_batif_fnv1a_byte(h, s->miss_src_cfg);
++    h = lilac_v755_batif_fnv1a_byte(h, s->miss_alg_opt);
++    h = lilac_v755_batif_fnv1a_byte(h, s->miss_pin_gf);
++    return h;
++}
++
++static inline enum lilac_v755_batif_rc
++lilac_v755_batif_poll_step(struct lilac_v755_batif_state *st,
++                           const struct lilac_v755_batif_ops *ops,
++                           void *ctx)
++{
++    struct lilac_v755_batif_sample s;
++    uint8_t stage = 0u;
++    if (!st) return LILAC_V755_BATIF_NO_VALID;
++    if (st->bypassed) return LILAC_V755_BATIF_BYPASSED;
++    if (st->stopped) return LILAC_V755_BATIF_STOPPED;
++    if (!ops || !ops->spmi_read) {
++        st->diag_stage = 1u;
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V755_BATIF_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V755_BATIF_STOPPED;
++        }
++        return LILAC_V755_BATIF_NO_VALID;
++    }
++
++    stage = lilac_v755_batif_read_sample(ops, ctx, &s);
++    st->diag_stage = stage;
++    if (stage != 0u) {
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V755_BATIF_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V755_BATIF_STOPPED;
++        }
++        return LILAC_V755_BATIF_NO_VALID;
++    }
++
++    st->prev_ctrl_sig = lilac_v755_batif_compute_ctrl_sig(&st->sample);
++    st->sample = s;
++    st->bad_streak = 0u;
++    st->has_valid = true;
++    st->poll_ok++;
++    return LILAC_V755_BATIF_OK;
++}
++
++static inline bool
++lilac_v755_batif_should_log(const struct lilac_v755_batif_state *st)
++{
++    if (!st || st->bypassed || st->stopped || !st->has_valid) return false;
++    if (st->poll_ok == 1u) return true;
++    if (lilac_v755_batif_compute_ctrl_sig(&st->sample) != st->prev_ctrl_sig) return true;
++    if (st->poll_ok >= st->last_logged_poll + LILAC_V755_BATIF_LOG_EVERY_N) return true;
++    return false;
++}
++
++static inline size_t
++lilac_v755_batif_format_line(struct lilac_v755_batif_state *st,
++                             char out[LILAC_V755_BATIF_LINE_MAX])
++{
++    int n = 0;
++    if (!st || !out) return 0u;
++    if (st->bypassed) {
++        n = snprintf(out, LILAC_V755_BATIF_LINE_MAX,
++                     "SWEET BATIF V755: bypassed=1 arg=sweetbatif=0");
++    } else if (st->stopped) {
++        n = snprintf(out, LILAC_V755_BATIF_LINE_MAX,
++                     "SWEET BATIF V755: stopped=1 streak=%u inv=%u oob=%u d=%u",
++                     (unsigned)st->bad_streak,
++                     (unsigned)st->invalid_samples,
++                     (unsigned)st->oob_samples,
++                     (unsigned)st->diag_stage);
++    } else if (!st->has_valid) {
++        n = snprintf(out, LILAC_V755_BATIF_LINE_MAX,
++                     "SWEET BATIF V755: ok=0 err=no_valid_batif d=%u",
++                     (unsigned)st->diag_stage);
++    } else {
++        const char *pres_str = lilac_v755_batif_decode_present(st->sample.int_rt_sts);
++        const char *alrt_str = lilac_v755_batif_decode_alert(st->sample.int_rt_sts);
++        const char *st_str = lilac_v755_batif_decode_state(
++            st->sample.int_rt_sts, st->sample.ship_mode);
++        const char *msrc_str = lilac_v755_batif_decode_miss_src(st->sample.miss_src_cfg);
++        n = snprintf(out, LILAC_V755_BATIF_LINE_MAX,
++                     "SWEET BATIF V755: ok=1 ptype=%02x psub=%02x rt=%02x pres=%s alrt=%s state=%s ship=%u ocp=%u/%x lb=%u/%x fet=%u msrc=%s malg=%x p=%u d=%u",
++                     (unsigned)st->sample.ptype,
++                     (unsigned)st->sample.psub,
++                     (unsigned)st->sample.int_rt_sts,
++                     pres_str,
++                     alrt_str,
++                     st_str,
++                     st->sample.ship_enabled ? 1u : 0u,
++                     st->sample.ocp_enabled ? 1u : 0u,
++                     (unsigned)st->sample.ocp_thr_code,
++                     st->sample.low_batt_enabled ? 1u : 0u,
++                     (unsigned)st->sample.low_batt_thr_code,
++                     st->sample.bat_fet_enabled ? 1u : 0u,
++                     msrc_str,
++                     (unsigned)(st->sample.miss_alg_opt & LILAC_V755_MISS_ALG_MASK),
++                     (unsigned)st->poll_ok,
++                     (unsigned)st->diag_stage);
++        st->last_logged_poll = st->poll_ok;
++    }
++    if (n < 0) {
++        out[0] = '\0';
++        return 0u;
++    }
++    if ((size_t)n >= LILAC_V755_BATIF_LINE_MAX) {
++        out[LILAC_V755_BATIF_LINE_MAX - 1u] = '\0';
++        return LILAC_V755_BATIF_LINE_MAX - 1u;
++    }
++    return (size_t)n;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* LILAC_PMIC_BATIF_CORE_H */
+diff --git a/iokit/Kernel/arm/test_v755_batif_proto.cpp b/iokit/Kernel/arm/test_v755_batif_proto.cpp
+new file mode 100644
+index 0000000..9b5ec5b
+--- /dev/null
++++ b/iokit/Kernel/arm/test_v755_batif_proto.cpp
+@@ -0,0 +1,331 @@
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <map>
++
++#include "LilacPmicBatifCore.h"
++
++namespace {
++
++int g_pass = 0;
++int g_fail = 0;
++
++#define CHECK(cond)                                                            \
++    do {                                                                       \
++        if (cond) {                                                            \
++            ++g_pass;                                                          \
++        } else {                                                               \
++            ++g_fail;                                                          \
++            std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond);       \
++        }                                                                      \
++    } while (0)
++
++struct FakeSpmi {
++    std::map<uint32_t, uint8_t> regs;
++    uint32_t reads = 0;
++
++    static uint32_t key(uint32_t ppid, uint32_t off) {
++        return (ppid << 16) | (off & 0xffffu);
++    }
++    void set(uint32_t ppid, uint32_t off, uint8_t val) {
++        regs[key(ppid, off)] = val;
++    }
++};
++
++int fake_spmi_read(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out) {
++    auto *f = static_cast<FakeSpmi *>(ctx);
++    if (!f || !out) return -1;
++    f->reads++;
++    auto it = f->regs.find(FakeSpmi::key(ppid, off));
++    if (it == f->regs.end()) return -1;
++    *out = it->second;
++    return 0;
++}
++
++void seed_batif(FakeSpmi &f, uint8_t ptype, uint8_t psub,
++                uint8_t rt_sts, uint8_t ship,
++                uint8_t ocp_thr, uint8_t ocp_dly, uint8_t ocp_rst,
++                uint8_t lb_en, uint8_t lb_thr, uint8_t fet_cfg,
++                uint8_t msrc, uint8_t malg, uint8_t mgf) {
++    f.set(0x212u, 0x04u, ptype);
++    f.set(0x212u, 0x05u, psub);
++    f.set(0x212u, 0x10u, rt_sts);
++    f.set(0x212u, 0x40u, ship);
++    f.set(0x212u, 0x50u, ocp_thr);
++    f.set(0x212u, 0x51u, ocp_dly);
++    f.set(0x212u, 0x52u, ocp_rst);
++    f.set(0x212u, 0x60u, lb_en);
++    f.set(0x212u, 0x61u, lb_thr);
++    f.set(0x212u, 0x62u, fet_cfg);
++    f.set(0x212u, 0x70u, msrc);
++    f.set(0x212u, 0x71u, malg);
++    f.set(0x212u, 0x72u, mgf);
++}
++
++void seed_nominal(FakeSpmi &f) {
++    f.regs.clear();
++    f.reads = 0;
++    /* Nominal PMI8998 SMB2 BATIF: ptype=0x26, psub=0x03, rt=0x00 (present, no alerts),
++       ship=0, ocp enabled thr=3, low_batt enabled thr=6, fet=0, miss_src=id+thm (0x03),
++       miss_alg=0x05, miss_gf=0x01 */
++    seed_batif(f, 0x26u, 0x03u, 0x00u, 0x00u,
++               0x0Bu, 0x12u, 0x09u,
++               0x01u, 0x06u, 0x00u,
++               0x03u, 0x05u, 0x01u);
++}
++
++void test_allowlist_and_safe_read() {
++    const uint32_t allowed[] = {
++        0x04u, 0x05u, 0x10u, 0x40u,
++        0x50u, 0x51u, 0x52u,
++        0x60u, 0x61u, 0x62u,
++        0x70u, 0x71u, 0x72u
++    };
++    const uint32_t denied[] = {
++        0x00u, 0x01u, 0x06u, 0x08u, 0x0Cu,
++        0x11u, 0x12u, 0x14u, 0x15u, 0x18u, 0x19u,
++        0x41u, 0x42u, 0x43u, 0x46u, 0x53u, 0x63u,
++        0x73u, 0x80u, 0x84u, 0xA0u, 0xD0u, 0xE4u, 0xFFu
++    };
++    for (uint32_t o : allowed) {
++        CHECK(lilac_v755_batif_reg_allowed(0x212u, o));
++    }
++    for (uint32_t o : denied) {
++        CHECK(!lilac_v755_batif_reg_allowed(0x212u, o));
++    }
++
++    const uint32_t bad_ppids[] = {
++        0x000u, 0x028u, 0x210u, 0x211u, 0x213u, 0x214u, 0x216u, 0x3D3u, 0x999u
++    };
++    for (uint32_t bp : bad_ppids) {
++        CHECK(!lilac_v755_batif_reg_allowed(bp, 0x04u));
++        CHECK(!lilac_v755_batif_reg_allowed(bp, 0x10u));
++        CHECK(!lilac_v755_batif_reg_allowed(bp, 0x40u));
++        CHECK(!lilac_v755_batif_reg_allowed(bp, 0x60u));
++    }
++
++    FakeSpmi f;
++    seed_nominal(f);
++    lilac_v755_batif_ops ops{ fake_spmi_read };
++    uint8_t dummy = 0u;
++    /* Disallowed registers (latched/clear IRQs, SEC_ACCESS, unverified regs, wrong PPIDs) -> 0 SPMI reads */
++    CHECK(lilac_v755_batif_safe_read(&ops, &f, 0x212u, 0x14u, &dummy) == -1);
++    CHECK(lilac_v755_batif_safe_read(&ops, &f, 0x212u, 0x15u, &dummy) == -1);
++    CHECK(lilac_v755_batif_safe_read(&ops, &f, 0x212u, 0x18u, &dummy) == -1);
++    CHECK(lilac_v755_batif_safe_read(&ops, &f, 0x212u, 0x19u, &dummy) == -1);
++    CHECK(lilac_v755_batif_safe_read(&ops, &f, 0x212u, 0xD0u, &dummy) == -1);
++    CHECK(lilac_v755_batif_safe_read(&ops, &f, 0x212u, 0x42u, &dummy) == -1);
++    CHECK(lilac_v755_batif_safe_read(&ops, &f, 0x210u, 0x10u, &dummy) == -1);
++    CHECK(lilac_v755_batif_safe_read(&ops, &f, 0x213u, 0x10u, &dummy) == -1);
++    CHECK(f.reads == 0u);
++    CHECK(lilac_v755_batif_safe_read(&ops, &f, 0x212u, 0x04u, nullptr) == -1);
++    CHECK(lilac_v755_batif_safe_read(nullptr, &f, 0x212u, 0x04u, &dummy) == -1);
++}
++
++void test_decoding() {
++    /* Presence */
++    CHECK(std::strcmp(lilac_v755_batif_decode_present(0x00u), "present") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_present(0x0Fu), "present") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_present(0x10u), "therm_miss") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_present(0x20u), "term_miss") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_present(0x30u), "both_miss") == 0);
++
++    /* Alert priority: ov > ocp > temp > low > missing > ok */
++    CHECK(std::strcmp(lilac_v755_batif_decode_alert(0x00u), "ok") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_alert(0x10u), "missing") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_alert(0x20u), "missing") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_alert(0x08u), "low") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_alert(0x09u), "temp") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_alert(0x0Bu), "ocp") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_alert(0x0Fu), "ov") == 0);
++
++    /* Missing battery source cfg */
++    CHECK(std::strcmp(lilac_v755_batif_decode_miss_src(0x00u), "none") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_miss_src(0x01u), "id") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_miss_src(0x02u), "thm") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_miss_src(0x03u), "id+thm") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_miss_src(0x04u), "alg") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_miss_src(0x05u), "alg+id") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_miss_src(0x06u), "alg+thm") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_miss_src(0x07u), "all") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_miss_src(0xF8u), "none") == 0);
++
++    /* Overall state: ship > absent > fault > low > ok */
++    CHECK(std::strcmp(lilac_v755_batif_decode_state(0x00u, 0x00u), "ok") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_state(0x08u, 0x00u), "low") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_state(0x01u, 0x00u), "fault") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_state(0x02u, 0x00u), "fault") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_state(0x04u, 0x00u), "fault") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_state(0x10u, 0x00u), "absent") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_state(0x20u, 0x00u), "absent") == 0);
++    CHECK(std::strcmp(lilac_v755_batif_decode_state(0x14u, 0x01u), "ship") == 0);
++}
++
++void test_nominal_change_and_periodic_logging() {
++    FakeSpmi f;
++    seed_nominal(f);
++    lilac_v755_batif_ops ops{ fake_spmi_read };
++    lilac_v755_batif_state st;
++    lilac_v755_batif_init(&st, true);
++
++    CHECK(lilac_v755_batif_poll_step(&st, &ops, &f) == LILAC_V755_BATIF_OK);
++    CHECK(st.has_valid && st.poll_ok == 1u && st.diag_stage == 0u);
++    CHECK(st.sample.valid && st.sample.batt_present && !st.sample.temp_alert);
++    CHECK(!st.sample.ship_enabled && st.sample.ocp_enabled && st.sample.ocp_thr_code == 3u);
++    CHECK(st.sample.low_batt_enabled && st.sample.low_batt_thr_code == 6u && !st.sample.bat_fet_enabled);
++    CHECK(lilac_v755_batif_should_log(&st));
++
++    char line[LILAC_V755_BATIF_LINE_MAX];
++    size_t len = lilac_v755_batif_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V755_BATIF_LINE_MAX);
++    CHECK(std::strcmp(line,
++        "SWEET BATIF V755: ok=1 ptype=26 psub=03 rt=00 pres=present alrt=ok state=ok ship=0 ocp=1/3 lb=1/6 fet=0 msrc=id+thm malg=5 p=1 d=0") == 0);
++
++    /* Unchanged state suppresses logging until 6th periodic poll */
++    for (int i = 0; i < 5; ++i) {
++        CHECK(lilac_v755_batif_poll_step(&st, &ops, &f) == LILAC_V755_BATIF_OK);
++        CHECK(!lilac_v755_batif_should_log(&st));
++    }
++    CHECK(lilac_v755_batif_poll_step(&st, &ops, &f) == LILAC_V755_BATIF_OK);
++    CHECK(lilac_v755_batif_should_log(&st));
++    len = lilac_v755_batif_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V755_BATIF_LINE_MAX);
++    CHECK(std::strstr(line, "p=7 d=0") != nullptr);
++
++    /* Temp/JEITA alert change triggers immediate log */
++    f.set(0x212u, 0x10u, 0x01u);
++    CHECK(lilac_v755_batif_poll_step(&st, &ops, &f) == LILAC_V755_BATIF_OK);
++    CHECK(st.sample.temp_alert && st.sample.batt_present);
++    CHECK(lilac_v755_batif_should_log(&st));
++    len = lilac_v755_batif_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V755_BATIF_LINE_MAX);
++    CHECK(std::strstr(line, "rt=01 pres=present alrt=temp state=fault") != nullptr);
++
++    /* Ship mode + missing battery triggers immediate log */
++    f.set(0x212u, 0x10u, 0x10u);
++    f.set(0x212u, 0x40u, 0x01u);
++    CHECK(lilac_v755_batif_poll_step(&st, &ops, &f) == LILAC_V755_BATIF_OK);
++    CHECK(!st.sample.batt_present && st.sample.ship_enabled);
++    CHECK(lilac_v755_batif_should_log(&st));
++    len = lilac_v755_batif_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V755_BATIF_LINE_MAX);
++    CHECK(std::strstr(line, "pres=therm_miss alrt=missing state=ship ship=1") != nullptr);
++
++    /* Worst-case formatting length strictly < 180 B */
++    seed_batif(f, 0xFEu, 0xFEu, 0x10u, 0x00u,
++               0x0Fu, 0x3Fu, 0x0Fu,
++               0x01u, 0x0Fu, 0x01u,
++               0x06u, 0x07u, 0x03u);
++    st.poll_ok = 999999u;
++    CHECK(lilac_v755_batif_poll_step(&st, &ops, &f) == LILAC_V755_BATIF_OK);
++    len = lilac_v755_batif_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V755_BATIF_LINE_MAX);
++    CHECK(std::strstr(line, "pres=therm_miss alrt=missing state=absent ship=0 ocp=1/7 lb=1/f fet=1 msrc=alg+thm malg=7") != nullptr);
++}
++
++void test_diag_stages_and_fail_closed() {
++    FakeSpmi f;
++    lilac_v755_batif_ops ops{ fake_spmi_read };
++    lilac_v755_batif_state st;
++    lilac_v755_batif_init(&st, true);
++
++    /* Stage 1: ptype missing */
++    CHECK(lilac_v755_batif_poll_step(&st, &ops, &f) == LILAC_V755_BATIF_NO_VALID);
++    CHECK(st.diag_stage == 1u && st.bad_streak == 1u && !st.stopped);
++
++    char line[LILAC_V755_BATIF_LINE_MAX];
++    size_t len = lilac_v755_batif_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V755_BATIF_LINE_MAX);
++    CHECK(std::strstr(line, "ok=0 err=no_valid_batif d=1") != nullptr);
++
++    /* Stage 2: psub missing */
++    f.set(0x212u, 0x04u, 0x26u);
++    CHECK(lilac_v755_batif_poll_step(&st, &ops, &f) == LILAC_V755_BATIF_NO_VALID);
++    CHECK(st.diag_stage == 2u && st.bad_streak == 2u && !st.stopped);
++
++    /* Stage 3: invalid ptype=0xff -> 3rd consecutive fault -> STOPPED */
++    f.set(0x212u, 0x04u, 0xFFu);
++    f.set(0x212u, 0x05u, 0x03u);
++    CHECK(lilac_v755_batif_poll_step(&st, &ops, &f) == LILAC_V755_BATIF_STOPPED);
++    CHECK(st.diag_stage == 3u && st.stopped && st.bad_streak == 3u && st.invalid_samples == 3u);
++    CHECK(!lilac_v755_batif_should_log(&st));
++
++    len = lilac_v755_batif_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V755_BATIF_LINE_MAX);
++    CHECK(std::strstr(line, "stopped=1 streak=3 inv=3") != nullptr);
++
++    /* Once stopped, 0 further SPMI reads */
++    seed_nominal(f);
++    uint32_t reads_before = f.reads;
++    CHECK(lilac_v755_batif_poll_step(&st, &ops, &f) == LILAC_V755_BATIF_STOPPED);
++    CHECK(f.reads == reads_before);
++
++    /* Stages 4, 5, 6 on fresh state */
++    lilac_v755_batif_init(&st, true);
++    f.regs.clear();
++    f.set(0x212u, 0x04u, 0x26u);
++    f.set(0x212u, 0x05u, 0x03u);
++    CHECK(lilac_v755_batif_poll_step(&st, &ops, &f) == LILAC_V755_BATIF_NO_VALID);
++    CHECK(st.diag_stage == 4u);
++
++    f.set(0x212u, 0x10u, 0x00u);
++    f.set(0x212u, 0x40u, 0x00u);
++    f.set(0x212u, 0x50u, 0x0Bu);
++    f.set(0x212u, 0x51u, 0x12u);
++    f.set(0x212u, 0x52u, 0x09u);
++    CHECK(lilac_v755_batif_poll_step(&st, &ops, &f) == LILAC_V755_BATIF_NO_VALID);
++    CHECK(st.diag_stage == 5u);
++
++    /* Stage 6: dead-bus all-0xff */
++    seed_batif(f, 0x26u, 0x03u, 0xFFu, 0xFFu,
++               0xFFu, 0xFFu, 0xFFu,
++               0xFFu, 0xFFu, 0xFFu,
++               0xFFu, 0xFFu, 0xFFu);
++    CHECK(lilac_v755_batif_poll_step(&st, &ops, &f) == LILAC_V755_BATIF_STOPPED);
++    CHECK(st.diag_stage == 6u && st.stopped);
++}
++
++void test_bypass_and_null_safety() {
++    FakeSpmi f;
++    seed_nominal(f);
++    lilac_v755_batif_ops ops{ fake_spmi_read };
++    lilac_v755_batif_state st;
++    lilac_v755_batif_init(&st, false);
++
++    CHECK(st.bypassed);
++    CHECK(lilac_v755_batif_poll_step(&st, &ops, &f) == LILAC_V755_BATIF_BYPASSED);
++    CHECK(f.reads == 0u);
++    CHECK(!lilac_v755_batif_should_log(&st));
++
++    char line[LILAC_V755_BATIF_LINE_MAX];
++    size_t len = lilac_v755_batif_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V755_BATIF_LINE_MAX);
++    CHECK(std::strcmp(line, "SWEET BATIF V755: bypassed=1 arg=sweetbatif=0") == 0);
++
++    /* Null pointer safety */
++    lilac_v755_batif_init(nullptr, true);
++    CHECK(lilac_v755_batif_poll_step(nullptr, &ops, &f) == LILAC_V755_BATIF_NO_VALID);
++    CHECK(!lilac_v755_batif_should_log(nullptr));
++    CHECK(lilac_v755_batif_format_line(nullptr, line) == 0u);
++    CHECK(lilac_v755_batif_format_line(&st, nullptr) == 0u);
++    CHECK(lilac_v755_batif_compute_ctrl_sig(nullptr) == 0u);
++
++    /* Null ops fail-closed after 3 faults */
++    lilac_v755_batif_init(&st, true);
++    CHECK(lilac_v755_batif_poll_step(&st, nullptr, nullptr) == LILAC_V755_BATIF_NO_VALID);
++    CHECK(lilac_v755_batif_poll_step(&st, nullptr, nullptr) == LILAC_V755_BATIF_NO_VALID);
++    CHECK(lilac_v755_batif_poll_step(&st, nullptr, nullptr) == LILAC_V755_BATIF_STOPPED);
++    CHECK(st.stopped);
++}
++
++} // namespace
++
++int main() {
++    test_allowlist_and_safe_read();
++    test_decoding();
++    test_nominal_change_and_periodic_logging();
++    test_diag_stages_and_fail_closed();
++    test_bypass_and_null_safety();
++    std::printf("v755_batif_proto: pass=%d fail=%d\n", g_pass, g_fail);
++    return g_fail == 0 ? 0 : 1;
++}
