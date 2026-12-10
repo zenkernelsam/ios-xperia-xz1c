@@ -1299,27 +1299,27 @@ class UiSelftestV8Tests(unittest.TestCase):
         self.assertEqual(c["ui_fatal_crash_count"], 1)
         self.assertEqual(c["ui_fatal_crash_procs"], ["Translate"])
 
-    def test_stage7_apps_round2_maps_news_and_cli_override(self) -> None:
+    def test_stage7_apps_round2_news_translate_and_cli_override(self) -> None:
         self.assertEqual(GLAYOUT_REV4_APPS["Bridge"]["bundle_id"], "com.apple.Bridge")
         self.assertEqual((GLAYOUT_REV4_APPS["Bridge"]["x"], GLAYOUT_REV4_APPS["Bridge"]["y"]), (626, 356))
         self.assertEqual(GLAYOUT_REV4_APPS["Files"]["bundle_id"], "com.apple.DocumentsApp")
         self.assertEqual((GLAYOUT_REV4_APPS["Files"]["x"], GLAYOUT_REV4_APPS["Files"]["y"]), (448, 542))
-        self.assertEqual(GLAYOUT_REV4_APPS["Maps"]["bundle_id"], "com.apple.Maps")
-        self.assertEqual((GLAYOUT_REV4_APPS["Maps"]["x"], GLAYOUT_REV4_APPS["Maps"]["y"]), (626, 914))
         self.assertEqual(GLAYOUT_REV4_APPS["News"]["bundle_id"], "com.apple.news")
         self.assertEqual((GLAYOUT_REV4_APPS["News"]["x"], GLAYOUT_REV4_APPS["News"]["y"]), (626, 727))
+        self.assertEqual(GLAYOUT_REV4_APPS["Translate"]["bundle_id"], "com.apple.Translate")
+        self.assertEqual((GLAYOUT_REV4_APPS["Translate"]["x"], GLAYOUT_REV4_APPS["Translate"]["y"]), (271, 542))
         self.assertIn("Bridge", STAGE7_GALLIUM_PROCS)
         self.assertIn("Files", STAGE7_GALLIUM_PROCS)
-        self.assertIn("Maps", STAGE7_GALLIUM_PROCS)
         self.assertIn("News", STAGE7_GALLIUM_PROCS)
+        self.assertIn("Translate", STAGE7_GALLIUM_PROCS)
 
         pb = playbook_stage7_apps_round2()
         validate_playbook(pb, TOKEN, DeviceSafetyBinding())
         self.assertEqual(pb["scenario"], "stage7-apps-round2")
-        self.assertEqual(pb["target_apps"], ["Maps", "News"])
-        self.assertEqual(pb["target_bundle_ids"], ["com.apple.Maps", "com.apple.news"])
+        self.assertEqual(pb["target_apps"], ["News", "Translate"])
+        self.assertEqual(pb["target_bundle_ids"], ["com.apple.news", "com.apple.Translate"])
 
-        def _make_maps_png(path: Path) -> None:
+        def _make_news_png(path: Path) -> None:
             im = Image.new("RGB", (PANEL_W, PANEL_H), (0, 0, 0))
             d = ImageDraw.Draw(im)
             d.rectangle([180, 260, 540, 760], fill=(44, 44, 46))
@@ -1327,14 +1327,14 @@ class UiSelftestV8Tests(unittest.TestCase):
             im.save(path, format="PNG")
 
         round2_log = "\n".join([
-            "SWEET METAL M7 SYS mode=gallium p=Maps sc_g=2 sc_fb=0 sr_g=16 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
             "SWEET METAL M7 SYS mode=gallium p=News sc_g=1 sc_fb=0 sr_g=10 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
+            "SWEET METAL M7 SYS mode=gallium p=Translate sc_g=2 sc_fb=0 sr_g=16 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
         ])
         with tempfile.TemporaryDirectory() as td:
             tr = TelemetryMockTransport(
                 {
                     "home_before": lambda p: _make_home_png(p, 0),
-                    "app1_opened": _make_maps_png,
+                    "app1_opened": _make_news_png,
                     "app2_opened": _make_app_png,
                     "home_after": lambda p: _make_home_png(p, 165),
                 },
@@ -1344,8 +1344,8 @@ class UiSelftestV8Tests(unittest.TestCase):
                 pb, TOKEN, DeviceSafetyBinding(com_port="COM17"), tr, Path(td), sleep_fn=lambda _: None,
             )
             self.assertEqual(rep["verdict"], "PASS", rep["failures"])
-            self.assertIn("tap 626 914 80", tr.commands)
             self.assertIn("tap 626 727 80", tr.commands)
+            self.assertIn("tap 271 542 80", tr.commands)
             self.assertGreaterEqual(rep["visual_checks"]["app1_opened_vs_app2_opened_diff_pct"], 5.0)
             self.assertGreaterEqual(rep["visual_checks"]["home_before_vs_home_after_similarity_pct"], 85.0)
             self.assertEqual(rep["crash_checks"]["total_crashes"], 0)

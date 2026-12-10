@@ -932,18 +932,17 @@ def playbook_stage7_multi_app_smoke(
 
 
 def playbook_stage7_apps_round2(
-    first_app: str = "Maps",
-    second_app: str = "News",
+    first_app: str = "News",
+    second_app: str = "Translate",
     app_launch_wait_s: float = 8.0,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Scene I (stage7-apps-round2): Second verified Stage 7A (48-proc) non-white app pair.
 
-    Defaults to Maps (Page 1 R5C4, com.apple.Maps, x=626 y=914) +
-    News (Page 1 R4C4, com.apple.news, x=626 y=727), both verified in
+    Defaults to News (Page 1 R4C4, com.apple.news, x=626 y=727) +
+    Translate (Page 2 R3C2, com.apple.Translate, x=271 y=542), both verified in
     GLAYOUT_REV4_APPS, native-full-model-r19-original-baseline-20261122.json (model 179),
-    and STAGE7_GALLIUM_PROCS (48/48), with distinct non-white UIs (diff >= 5%),
-    avoiding Bridge Watch-snapshot daemon churn.
+    and STAGE7_GALLIUM_PROCS (48/48), avoiding Maps offline sig 6 abort and Bridge Watch-snapshot churn.
     """
     pb = playbook_stage5_multi_app_smoke(
         first_app=first_app,

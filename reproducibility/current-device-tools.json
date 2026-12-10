@@ -162,8 +162,8 @@
     "verify_v740_live_suite.py": "a11bdf0936402b12506ff0f01ae39f999816a1f7323ca499e3665b63618e1619",
     "test_verify_v740_live_suite.py": "19d78dadd8252c0c94aaa8824c7862fbc132d9565703035116a42554754d1acc",
     "test_stage2b_stage3_rollout.py": "52f1146e08e5bf95bae72438eb9dd38e688e9b1ff1be73a1cd98161b08451891",
-    "ui_selftest.py": "0e87928efa412d56cae2a8b92ac15ccf00653eb2ef892c5995ef9953127a6a7d",
-    "test_ui_selftest.py": "80633db1c9ab68e039bdf5a3fa23fc21d47fde7ae3b1fe5afe930387167eb087",
+    "ui_selftest.py": "3ac00d132e2a685517febdd98192c5af34250dd30964d02537d38f4d7b402396",
+    "test_ui_selftest.py": "0e826b1f909960bb0729d1ab6b459d873fcc6bbd89c6009007a180d9e8231ef5",
     "compare_stage5_flights.py": "fc93571d1bda4019bba5139d71e34db97477d9d5a0b4ed5d5d382e567129557e",
     "test_compare_stage5_flights.py": "d6e93125d60827aa918ce7d326bfaa8522e4dca861a510e4aecf8e77fc84b34b"
   },
