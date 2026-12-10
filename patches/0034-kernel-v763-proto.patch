@@ -1,0 +1,950 @@
+# v763 Patch 0034 (Offline Track B): PMI8998 Qnovo Adaptive Pulse Charging Engine (qcom,qpnp-qnovo@1500, PPID 0x215) Strictly Read-Only SPMI Observer
+# Target base: v762 overlay (after 0001..0033)
+# Scope: iokit/Kernel/arm/LilacPmicQnovoCore.h,
+#        iokit/Kernel/arm/LilacPeriphServices.cpp, iokit/Kernel/arm/test_v763_qnovo_proto.cpp
+# Non-frozen rebuild targets: LilacPeriphServices.arm64.cpo
+# Frozen objects touched: ZERO (0 / 1,107; SweetGPU.cpp, sweet_spmi.o & xnu/lilac-current.patch untouched)
+# Hardware safety: 100% read-only SPMI observer (sweet_spmi_read_ppid EXT_READ, 0 writes);
+#                  1 PPID (0x215: /soc/qcom,spmi@800f000/qcom,pmi8998@2/qcom,qpnp-qnovo@1500, status implicitly okay),
+#                  12-address read-only allowlist (0x00,0x01,0x04,0x05,0x07,0x08,0x09,0x0A,0x10,0x40,0x49,0x4A);
+#                  strictly blocks ALL IRQ-set/polarity/latch/clear/enable (0x11..0x1F),
+#                  pulse-train timing/voltage/current controls (0x41..0x48, 0x50..0x57),
+#                  ADC/calibration/override/DISABLE_CHARGING (0xA0..0xAB), SEC_ACCESS/trim (0xD0..0xFF);
+#                  sweetqnovo=0 bypass; 3-fault fail-closed; SWEET QNOVO V763 log < 180 B; 26/26 periph flags.
+
+diff --git a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPeriphServices.cpp
+index e0d4ee2..019e60c 100644
+--- a/iokit/Kernel/arm/LilacPeriphServices.cpp
++++ b/iokit/Kernel/arm/LilacPeriphServices.cpp
+@@ -44,6 +44,7 @@
+ #include "LilacPmicPdphyCore.h"
+ #include "LilacPmicWledCore.h"
+ #include "LilacPmicLpgCore.h"
++#include "LilacPmicQnovoCore.h"
+ 
+ extern "C" {
+ int sweet_spmi_init(void);
+@@ -300,6 +301,14 @@ lilac_v762_lpg_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
+ 	return sweet_spmi_read_ppid(ppid, off, out);
+ }
+ 
++/* Strictly 100% read-only SPMI observer accessor for PMI8998 Qnovo (0 writes). */
++static int
++lilac_v763_qnovo_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
++{
++	if (!out || !lilac_v763_qnovo_reg_allowed(ppid, off)) return -1;
++	return sweet_spmi_read_ppid(ppid, off, out);
++}
++
+ class LilacHapticsService : public IOService {
+ 	OSDeclareDefaultStructors(LilacHapticsService);
+ public:
+@@ -3800,6 +3809,153 @@ LilacPmicLpgService::setProperties(OSObject *)
+ 	return kIOReturnUnsupported;
+ }
+ 
++class LilacPmicQnovoService : public IOService {
++	OSDeclareDefaultStructors(LilacPmicQnovoService);
++public:
++	bool initService(bool spmi_ready, bool enabled);
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++private:
++	struct lilac_v763_qnovo_state fState;
++	struct lilac_v763_qnovo_ops fOps;
++	IOWorkLoop *fLoop;
++	IOTimerEventSource *fTimer;
++	bool fSpmiReady;
++	bool fRunning;
++	void publishProperties(void);
++	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
++	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
++};
++
++OSDefineMetaClassAndStructors(LilacPmicQnovoService, IOService);
++
++void
++LilacPmicQnovoService::publishProperties(void)
++{
++	setProperty("bypassed", fState.bypassed);
++	setProperty("stopped", fState.stopped);
++	setProperty("diag-stage", (uint32_t)fState.diag_stage, 32);
++	setProperty("poll-ok", (uint32_t)fState.poll_ok, 32);
++	setProperty("invalid-samples", (uint32_t)fState.invalid_samples, 32);
++	setProperty("oob-samples", (uint32_t)fState.oob_samples, 32);
++	if (fState.sample.valid) {
++		setProperty("qnovo-ptype", (uint32_t)fState.sample.ptype, 32);
++		setProperty("qnovo-psub", (uint32_t)fState.sample.psub, 32);
++		setProperty("qnovo-rev-major", (uint32_t)fState.sample.rev_major, 32);
++		setProperty("qnovo-rev-minor", (uint32_t)fState.sample.rev_minor, 32);
++		setProperty("qnovo-ptrain-en", fState.sample.ptrain_en);
++		setProperty("qnovo-ptrain-sts", (uint32_t)fState.sample.ptrain_sts, 32);
++		setProperty("qnovo-pttime-sts", (uint32_t)fState.sample.pttime_sts, 32);
++		setProperty("qnovo-error-sts", (uint32_t)fState.sample.error_sts, 32);
++		setProperty("qnovo-error-sts2", (uint32_t)fState.sample.error_sts2, 32);
++		setProperty("qnovo-int-rt-sts", (uint32_t)fState.sample.int_rt_sts, 32);
++		setProperty("qnovo-pe-ctrl", (uint32_t)fState.sample.pe_ctrl, 32);
++		setProperty("qnovo-pe-ctrl2", (uint32_t)fState.sample.pe_ctrl2, 32);
++	}
++}
++
++bool
++LilacPmicQnovoService::initService(bool spmi_ready, bool enabled)
++{
++	if (!IOService::init()) return false;
++	fSpmiReady = spmi_ready;
++	fOps.spmi_read = lilac_v763_qnovo_spmi_read;
++	fLoop = nullptr;
++	fTimer = nullptr;
++	fRunning = false;
++	lilac_v763_qnovo_init(&fState, enabled);
++	setName("pmic-qnovo-observer");
++	setProperty("compatible", "qcom,pmi8998-qnovo-observer");
++	setProperty("poll-ms", (uint32_t)LILAC_V763_QNOVO_POLL_MS, 32);
++	char line[LILAC_V763_QNOVO_LINE_MAX];
++	if (fState.bypassed) {
++		(void)lilac_v763_qnovo_format_line(&fState, line);
++		IOLog("%s\n", line);
++	} else if (fSpmiReady) {
++		auto rc = lilac_v763_qnovo_poll_step(&fState, &fOps, nullptr);
++		if ((rc == LILAC_V763_QNOVO_OK && lilac_v763_qnovo_should_log(&fState)) ||
++		    rc == LILAC_V763_QNOVO_NO_VALID || rc == LILAC_V763_QNOVO_STOPPED) {
++			(void)lilac_v763_qnovo_format_line(&fState, line);
++			IOLog("%s\n", line);
++		}
++	}
++	publishProperties();
++	return true;
++}
++
++bool
++LilacPmicQnovoService::start(IOService *provider)
++{
++	if (!IOService::start(provider)) return false;
++	if (fState.bypassed || fState.stopped || !fSpmiReady) return true;
++	fLoop = IOWorkLoop::workLoop();
++	fTimer = IOTimerEventSource::timerEventSource(this, &LilacPmicQnovoService::timerFired);
++	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
++		fRunning = true;
++		fTimer->setTimeoutMS(LILAC_V763_QNOVO_POLL_MS);
++	}
++	return true;
++}
++
++void
++LilacPmicQnovoService::timerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	auto *self = OSDynamicCast(LilacPmicQnovoService, owner);
++	if (!self || !self->fRunning) return;
++	auto rc = lilac_v763_qnovo_poll_step(&self->fState, &self->fOps, nullptr);
++	char line[LILAC_V763_QNOVO_LINE_MAX];
++	if (rc == LILAC_V763_QNOVO_OK) {
++		self->publishProperties();
++		if (lilac_v763_qnovo_should_log(&self->fState)) {
++			(void)lilac_v763_qnovo_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V763_QNOVO_STOPPED) {
++		self->fRunning = false;
++		self->publishProperties();
++		(void)lilac_v763_qnovo_format_line(&self->fState, line);
++		IOLog("%s\n", line);
++		return;
++	}
++	sender->setTimeoutMS(LILAC_V763_QNOVO_POLL_MS);
++}
++
++IOReturn
++LilacPmicQnovoService::stopPolling(OSObject *owner, void *, void *, void *, void *)
++{
++	auto *self = OSDynamicCast(LilacPmicQnovoService, owner);
++	if (!self) return kIOReturnBadArgument;
++	self->fRunning = false;
++	if (self->fTimer) { self->fTimer->cancelTimeout(); self->fTimer->disable(); }
++	return kIOReturnSuccess;
++}
++
++void
++LilacPmicQnovoService::stop(IOService *provider)
++{
++	if (fLoop && fTimer) {
++		(void)fLoop->runAction(&LilacPmicQnovoService::stopPolling, this);
++		fLoop->removeEventSource(fTimer);
++	}
++	IOService::stop(provider);
++}
++
++void
++LilacPmicQnovoService::free(void)
++{
++	OSSafeReleaseNULL(fTimer);
++	OSSafeReleaseNULL(fLoop);
++	IOService::free();
++}
++
++IOReturn
++LilacPmicQnovoService::setProperties(OSObject *)
++{
++	return kIOReturnUnsupported;
++}
++
+ static bool g_lilac_v740_periph_attached;
+ 
+ extern void lilac_v740_periph_services_attach(IOService *expert);
+@@ -4159,9 +4315,23 @@ lilac_v740_periph_services_attach(IOService *expert)
+ 			lp->release();
+ 		}
+ 	}
+-	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u batif=%u dcin=%u chgr=%u rradc=%u pon=%u pdphy=%u wled=%u lpg=%u\n",
++	uint32_t qnovo_arg = 1u;
++	(void)PE_parse_boot_argn("sweetqnovo", &qnovo_arg, sizeof(qnovo_arg));
++	bool qnovo_en = (qnovo_arg != 0u);
++	bool qnovo_spmi_ok = qnovo_en && (sweet_spmi_init() == 0);
++	bool qnovo_ok = false;
++	if (auto qn = new LilacPmicQnovoService) {
++		if (qn->initService(qnovo_spmi_ok, qnovo_en) &&
++		    qn->attach(expert) && qn->start(expert)) {
++			qn->registerService();
++			qnovo_ok = true;
++		} else {
++			qn->release();
++		}
++	}
++	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u batif=%u dcin=%u chgr=%u rradc=%u pon=%u pdphy=%u wled=%u lpg=%u qnovo=%u\n",
+ 	    dt_ok ? 1u : 0u, hap_ok ? 1u : 0u, rgb_ok ? 1u : 0u, hall_ok ? 1u : 0u,
+ 	    tsens_ok ? 1u : 0u, cpufreq_ok ? 1u : 0u, pwr_ok ? 1u : 0u, rtc_ok ? 1u : 0u, vreg_ok ? 1u : 0u,
+-	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u, dcin_ok ? 1u : 0u, chgr_ok ? 1u : 0u, rradc_ok ? 1u : 0u, pon_ok ? 1u : 0u, pdphy_ok ? 1u : 0u, wled_ok ? 1u : 0u, lpg_ok ? 1u : 0u);
++	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u, dcin_ok ? 1u : 0u, chgr_ok ? 1u : 0u, rradc_ok ? 1u : 0u, pon_ok ? 1u : 0u, pdphy_ok ? 1u : 0u, wled_ok ? 1u : 0u, lpg_ok ? 1u : 0u, qnovo_ok ? 1u : 0u);
+ }
+ #endif /* SWEET */
+diff --git a/iokit/Kernel/arm/LilacPmicQnovoCore.h b/iokit/Kernel/arm/LilacPmicQnovoCore.h
+new file mode 100644
+index 0000000..39138df
+--- /dev/null
++++ b/iokit/Kernel/arm/LilacPmicQnovoCore.h
+@@ -0,0 +1,384 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * v763 Non-Frozen Peripheral Prototype Core:
++ *   LilacPmicQnovoService -- PMI8998 Qnovo Adaptive Pulse Charging Engine
++ *   (qcom,qpnp-qnovo@1500; PPID 0x215)
++ *   Strictly Read-Only Revision, Identity, Pulse-Train Status, Error Flags,
++ *   Real-Time IRQ & Pulse Engine Control Readback SPMI Observer.
++ *   Architecture mirrors v741 F2 (Hall), v742 F1 (TSENS), v743 F1 (CPUFREQ),
++ *   v744 F1 (Power Telemetry), v745/v745-r2 F1 (PMIC RTC), v746 F1 (VREG),
++ *   v747 F1 (PMICGPIO), v748 F1 (VADC/ADC-TM/RRADC), v749 F1 (TEMPALARM),
++ *   v750 F1 (COINCELL), v751 F1 (REVID), v752 F1 (BCL+LMH), v753 F1 (TYPEC),
++ *   v754 F1 (FLASH), v755 F1 (BATIF), v756 F1 (DCIN+OTG), v757 F1 (CHGR),
++ *   v758 F1 (RR-ADC), v759 F1 (PON), v760 F1 (USB-PD PHY), v761 F1 (WLED4),
++ *   and v762 F1 (LPG/PWM).
++ *
++ * Device-tree verified against repository assets/device-tree/dtb.img (lilac):
++ *   - Node: /soc/qcom,spmi@800f000/qcom,pmi8998@2/qcom,qpnp-qnovo@1500
++ *     compatible = "qcom,qpnp-qnovo", reg = <0x1500 0x100>,
++ *     interrupts = <0x2 0x15 0x0 0x0>, interrupt-names = "ptrain-done"
++ *     -> SID 2 (pmi8998@2), base 0x1500 -> PPID 0x215 (status implicitly "okay")
++ *
++ * Register map & bitfields verified against upstream CAF MSM8998 driver
++ * drivers/power/supply/qcom/qpnp-qnovo.c
++ * (https://android.googlesource.com/kernel/msm/+/1fb11298840bd9d4225abc93b512f7971a9c620f/drivers/power/supply/qcom/qpnp-qnovo.c)
++ * and DT binding Documentation/devicetree/bindings/power/supply/qcom/qpnp-qnovo.txt:
++ *   PPID 0x215 (12 strictly read-only offsets):
++ *   - 0x00 QNOVO_REVISION1        (DIG_MINOR revision)
++ *   - 0x01 QNOVO_REVISION2        (DIG_MAJOR revision)
++ *   - 0x04 QNOVO_PERPH_TYPE       (QPNP peripheral type; non-0x00/0xFF)
++ *   - 0x05 QNOVO_PERPH_SUBTYPE    (QPNP peripheral subtype; non-0x00/0xFF)
++ *   - 0x07 QNOVO_PTTIME_STS       (Pulse-train elapsed time status counter)
++ *   - 0x08 QNOVO_PTRAIN_STS       (Pulse-train engine status)
++ *   - 0x09 QNOVO_ERROR_STS        (BIT(0) = QNOVO_ERROR_BIT)
++ *   - 0x0A QNOVO_ERROR_STS2       (BIT(1) = QNOVO_ERROR_CHARGING_DISABLED,
++ *                                  BITS[7:0] = error condition flags)
++ *   - 0x10 QNOVO_INT_RT_STS       (Real-time interrupt status; strictly read-only)
++ *   - 0x40 QNOVO_PE_CTRL          (Pulse engine control readback)
++ *   - 0x49 QNOVO_PTRAIN_EN        (BIT(0) = QNOVO_PTRAIN_EN_BIT)
++ *   - 0x4A QNOVO_PE_CTRL2         (Pulse engine control 2 readback)
++ *
++ * Safety invariants:
++ *   1. 100% READ-ONLY SPMI OBSERVER: zero write callbacks; only sweet_spmi_read_ppid().
++ *   2. Strict 1-PPID / 12-address allowlist (0x215 x 12 offsets);
++ *      ALL IRQ-set/polarity/latch/clear/enable regs (0x11..0x1F),
++ *      pulse-train timing/voltage/current control regs (0x41..0x48, 0x50..0x57),
++ *      ADC/calibration/override/disable-charging regs (0xA0..0xAB),
++ *      SEC_ACCESS / trim / test regs (0xD0..0xFF), and all other PPIDs
++ *      are STRICTLY BLOCKED.
++ *   3. Zero floating-point arithmetic.
++ *   4. Zero touches to frozen objects (0 / 1,107; SweetGPU.cpp, sweet_spmi.o &
++ *      xnu/lilac-current.patch untouched).
++ *   5. Boot-arg bypass: sweetqnovo=0 disables SPMI probing and polling (0 reads).
++ *   6. 3 consecutive faults -> fail-closed (stopped=1, 0 further SPMI reads).
++ *   7. Single-line kernel telemetry log strictly < 180 bytes.
++ */
++#ifndef LILAC_PMIC_QNOVO_CORE_H
++#define LILAC_PMIC_QNOVO_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#if !defined(KERNEL) && !defined(XNU_KERNEL_PRIVATE)
++#include <stdio.h>
++#else
++#include <libkern/libkern.h>
++#endif
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++    LILAC_V763_PPID_PMI8998_QNOVO          = 0x215u, /* pmi8998@2/qcom,qpnp-qnovo@1500 */
++
++    /* Strictly read-only offsets on PPID 0x215 (upstream qpnp-qnovo.c) */
++    LILAC_V763_QNOVO_REVISION1_OFF         = 0x00u,
++    LILAC_V763_QNOVO_REVISION2_OFF         = 0x01u,
++    LILAC_V763_QNOVO_PERPH_TYPE_OFF        = 0x04u,
++    LILAC_V763_QNOVO_PERPH_SUBTYPE_OFF     = 0x05u,
++    LILAC_V763_QNOVO_PTTIME_STS_OFF        = 0x07u,
++    LILAC_V763_QNOVO_PTRAIN_STS_OFF        = 0x08u,
++    LILAC_V763_QNOVO_ERROR_STS_OFF         = 0x09u,
++    LILAC_V763_QNOVO_ERROR_STS2_OFF        = 0x0Au,
++    LILAC_V763_QNOVO_INT_RT_STS_OFF        = 0x10u,
++    LILAC_V763_QNOVO_PE_CTRL_OFF           = 0x40u,
++    LILAC_V763_QNOVO_PTRAIN_EN_OFF         = 0x49u,
++    LILAC_V763_QNOVO_PE_CTRL2_OFF          = 0x4Au,
++
++    /* Bitmasks (upstream qpnp-qnovo.c) */
++    LILAC_V763_QNOVO_ERROR_BIT             = 0x01u, /* QNOVO_ERROR_STS BIT(0) */
++    LILAC_V763_QNOVO_ERR_CHG_DISABLED_BIT  = 0x02u, /* QNOVO_ERROR_STS2 BIT(1) */
++    LILAC_V763_QNOVO_INT_PTRAIN_DONE_BIT   = 0x01u, /* QNOVO_INT_RT_STS BIT(0) */
++    LILAC_V763_QNOVO_PTRAIN_EN_BIT         = 0x01u, /* QNOVO_PTRAIN_EN BIT(0) */
++
++    /* Cadence & bounds */
++    LILAC_V763_QNOVO_POLL_MS               = 5000u,
++    LILAC_V763_QNOVO_LOG_EVERY_N           = 6u,
++    LILAC_V763_QNOVO_MAX_STREAK            = 3u,
++    LILAC_V763_QNOVO_LINE_MAX              = 180u
++};
++
++enum lilac_v763_qnovo_rc {
++    LILAC_V763_QNOVO_OK       = 0,
++    LILAC_V763_QNOVO_BYPASSED = 1,
++    LILAC_V763_QNOVO_NO_VALID = -1,
++    LILAC_V763_QNOVO_STOPPED  = -4
++};
++
++struct lilac_v763_qnovo_ops {
++    int (*spmi_read)(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out);
++};
++
++struct lilac_v763_qnovo_sample {
++    uint8_t rev_minor;
++    uint8_t rev_major;
++    uint8_t ptype;
++    uint8_t psub;
++    uint8_t pttime_sts;
++    uint8_t ptrain_sts;
++    uint8_t error_sts;
++    uint8_t error_sts2;
++    uint8_t int_rt_sts;
++    uint8_t pe_ctrl;
++    uint8_t ptrain_en_raw;
++    uint8_t pe_ctrl2;
++    bool    ptrain_en;
++    bool    error_active;
++    bool    chg_disabled_err;
++    bool    ptrain_done_rt;
++    bool    valid;
++};
++
++struct lilac_v763_qnovo_state {
++    bool     bypassed;
++    bool     stopped;
++    bool     has_valid;
++    uint8_t  diag_stage;
++    uint32_t bad_streak;
++    uint32_t poll_ok;
++    uint32_t invalid_samples;
++    uint32_t oob_samples;
++    uint32_t last_logged_poll;
++    uint32_t prev_ctrl_sig;
++    struct lilac_v763_qnovo_sample sample;
++};
++
++static inline bool
++lilac_v763_qnovo_ppid_allowed(uint32_t ppid)
++{
++    return ppid == LILAC_V763_PPID_PMI8998_QNOVO;
++}
++
++static inline bool
++lilac_v763_qnovo_reg_allowed(uint32_t ppid, uint32_t off)
++{
++    if (!lilac_v763_qnovo_ppid_allowed(ppid)) return false;
++    return off == LILAC_V763_QNOVO_REVISION1_OFF ||
++           off == LILAC_V763_QNOVO_REVISION2_OFF ||
++           off == LILAC_V763_QNOVO_PERPH_TYPE_OFF ||
++           off == LILAC_V763_QNOVO_PERPH_SUBTYPE_OFF ||
++           off == LILAC_V763_QNOVO_PTTIME_STS_OFF ||
++           off == LILAC_V763_QNOVO_PTRAIN_STS_OFF ||
++           off == LILAC_V763_QNOVO_ERROR_STS_OFF ||
++           off == LILAC_V763_QNOVO_ERROR_STS2_OFF ||
++           off == LILAC_V763_QNOVO_INT_RT_STS_OFF ||
++           off == LILAC_V763_QNOVO_PE_CTRL_OFF ||
++           off == LILAC_V763_QNOVO_PTRAIN_EN_OFF ||
++           off == LILAC_V763_QNOVO_PE_CTRL2_OFF;
++}
++
++static inline int
++lilac_v763_qnovo_safe_read(const struct lilac_v763_qnovo_ops *ops, void *ctx,
++                           uint32_t ppid, uint32_t off, uint8_t *out)
++{
++    if (!ops || !ops->spmi_read || !out) return -1;
++    if (!lilac_v763_qnovo_reg_allowed(ppid, off)) return -1;
++    return ops->spmi_read(ctx, ppid, off, out);
++}
++
++static inline void
++lilac_v763_qnovo_init(struct lilac_v763_qnovo_state *st, bool enabled)
++{
++    if (!st) return;
++    memset(st, 0, sizeof(*st));
++    st->bypassed = !enabled;
++}
++
++static inline uint8_t
++lilac_v763_qnovo_read_sample(const struct lilac_v763_qnovo_ops *ops, void *ctx,
++                             struct lilac_v763_qnovo_sample *out)
++{
++    const uint32_t ppid = LILAC_V763_PPID_PMI8998_QNOVO;
++    uint8_t ptype = 0u, psub = 0u;
++    uint8_t rev1 = 0u, rev2 = 0u;
++    uint8_t pttime = 0u, ptsts = 0u, err1 = 0u, err2 = 0u, rt = 0u;
++    uint8_t pe1 = 0u, pten = 0u, pe2 = 0u;
++
++    if (!out) return 1u;
++    memset(out, 0, sizeof(*out));
++
++    if (lilac_v763_qnovo_safe_read(ops, ctx, ppid, LILAC_V763_QNOVO_PERPH_TYPE_OFF, &ptype) != 0 ||
++        lilac_v763_qnovo_safe_read(ops, ctx, ppid, LILAC_V763_QNOVO_PERPH_SUBTYPE_OFF, &psub) != 0) {
++        return 1u;
++    }
++    if (ptype == 0x00u || ptype == 0xFFu || psub == 0x00u || psub == 0xFFu) {
++        out->ptype = ptype;
++        out->psub = psub;
++        return 2u;
++    }
++    if (lilac_v763_qnovo_safe_read(ops, ctx, ppid, LILAC_V763_QNOVO_REVISION1_OFF, &rev1) != 0 ||
++        lilac_v763_qnovo_safe_read(ops, ctx, ppid, LILAC_V763_QNOVO_REVISION2_OFF, &rev2) != 0) {
++        return 3u;
++    }
++    if (lilac_v763_qnovo_safe_read(ops, ctx, ppid, LILAC_V763_QNOVO_PTTIME_STS_OFF, &pttime) != 0 ||
++        lilac_v763_qnovo_safe_read(ops, ctx, ppid, LILAC_V763_QNOVO_PTRAIN_STS_OFF, &ptsts) != 0 ||
++        lilac_v763_qnovo_safe_read(ops, ctx, ppid, LILAC_V763_QNOVO_ERROR_STS_OFF, &err1) != 0 ||
++        lilac_v763_qnovo_safe_read(ops, ctx, ppid, LILAC_V763_QNOVO_ERROR_STS2_OFF, &err2) != 0 ||
++        lilac_v763_qnovo_safe_read(ops, ctx, ppid, LILAC_V763_QNOVO_INT_RT_STS_OFF, &rt) != 0) {
++        return 4u;
++    }
++    if (lilac_v763_qnovo_safe_read(ops, ctx, ppid, LILAC_V763_QNOVO_PE_CTRL_OFF, &pe1) != 0 ||
++        lilac_v763_qnovo_safe_read(ops, ctx, ppid, LILAC_V763_QNOVO_PTRAIN_EN_OFF, &pten) != 0 ||
++        lilac_v763_qnovo_safe_read(ops, ctx, ppid, LILAC_V763_QNOVO_PE_CTRL2_OFF, &pe2) != 0) {
++        return 5u;
++    }
++    if (pttime == 0xFFu && ptsts == 0xFFu && err1 == 0xFFu && err2 == 0xFFu &&
++        rt == 0xFFu && pe1 == 0xFFu && pten == 0xFFu && pe2 == 0xFFu) {
++        return 6u;
++    }
++
++    out->rev_minor        = rev1;
++    out->rev_major        = rev2;
++    out->ptype            = ptype;
++    out->psub             = psub;
++    out->pttime_sts       = pttime;
++    out->ptrain_sts       = ptsts;
++    out->error_sts        = err1;
++    out->error_sts2       = err2;
++    out->int_rt_sts       = rt;
++    out->pe_ctrl          = pe1;
++    out->ptrain_en_raw    = pten;
++    out->pe_ctrl2         = pe2;
++    out->ptrain_en        = (pten & LILAC_V763_QNOVO_PTRAIN_EN_BIT) != 0u;
++    out->error_active     = (err1 & LILAC_V763_QNOVO_ERROR_BIT) != 0u;
++    out->chg_disabled_err = (err2 & LILAC_V763_QNOVO_ERR_CHG_DISABLED_BIT) != 0u;
++    out->ptrain_done_rt   = (rt & LILAC_V763_QNOVO_INT_PTRAIN_DONE_BIT) != 0u;
++    out->valid            = true;
++    return 0u;
++}
++
++static inline uint32_t
++lilac_v763_qnovo_fnv1a_byte(uint32_t h, uint8_t b)
++{
++    h ^= (uint32_t)b;
++    h *= 16777619u;
++    return h;
++}
++
++static inline uint32_t
++lilac_v763_qnovo_compute_ctrl_sig(const struct lilac_v763_qnovo_sample *s)
++{
++    uint32_t h = 2166136261u;
++    if (!s || !s->valid) return 0u;
++    h = lilac_v763_qnovo_fnv1a_byte(h, s->rev_minor);
++    h = lilac_v763_qnovo_fnv1a_byte(h, s->rev_major);
++    h = lilac_v763_qnovo_fnv1a_byte(h, s->ptype);
++    h = lilac_v763_qnovo_fnv1a_byte(h, s->psub);
++    h = lilac_v763_qnovo_fnv1a_byte(h, s->pttime_sts);
++    h = lilac_v763_qnovo_fnv1a_byte(h, s->ptrain_sts);
++    h = lilac_v763_qnovo_fnv1a_byte(h, s->error_sts);
++    h = lilac_v763_qnovo_fnv1a_byte(h, s->error_sts2);
++    h = lilac_v763_qnovo_fnv1a_byte(h, s->int_rt_sts);
++    h = lilac_v763_qnovo_fnv1a_byte(h, s->pe_ctrl);
++    h = lilac_v763_qnovo_fnv1a_byte(h, s->ptrain_en_raw);
++    h = lilac_v763_qnovo_fnv1a_byte(h, s->pe_ctrl2);
++    return h;
++}
++
++static inline enum lilac_v763_qnovo_rc
++lilac_v763_qnovo_poll_step(struct lilac_v763_qnovo_state *st,
++                           const struct lilac_v763_qnovo_ops *ops,
++                           void *ctx)
++{
++    struct lilac_v763_qnovo_sample s;
++    uint8_t stage = 0u;
++    if (!st) return LILAC_V763_QNOVO_NO_VALID;
++    if (st->bypassed) return LILAC_V763_QNOVO_BYPASSED;
++    if (st->stopped) return LILAC_V763_QNOVO_STOPPED;
++    if (!ops || !ops->spmi_read) {
++        st->diag_stage = 1u;
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V763_QNOVO_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V763_QNOVO_STOPPED;
++        }
++        return LILAC_V763_QNOVO_NO_VALID;
++    }
++
++    stage = lilac_v763_qnovo_read_sample(ops, ctx, &s);
++    st->diag_stage = stage;
++    if (stage != 0u) {
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V763_QNOVO_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V763_QNOVO_STOPPED;
++        }
++        return LILAC_V763_QNOVO_NO_VALID;
++    }
++
++    st->prev_ctrl_sig = lilac_v763_qnovo_compute_ctrl_sig(&st->sample);
++    st->sample = s;
++    st->bad_streak = 0u;
++    st->has_valid = true;
++    st->poll_ok++;
++    return LILAC_V763_QNOVO_OK;
++}
++
++static inline bool
++lilac_v763_qnovo_should_log(const struct lilac_v763_qnovo_state *st)
++{
++    if (!st || st->bypassed || st->stopped || !st->has_valid) return false;
++    if (st->poll_ok == 1u) return true;
++    if (lilac_v763_qnovo_compute_ctrl_sig(&st->sample) != st->prev_ctrl_sig) return true;
++    if (st->poll_ok >= st->last_logged_poll + LILAC_V763_QNOVO_LOG_EVERY_N) return true;
++    return false;
++}
++
++static inline size_t
++lilac_v763_qnovo_format_line(struct lilac_v763_qnovo_state *st,
++                             char out[LILAC_V763_QNOVO_LINE_MAX])
++{
++    int n = 0;
++    if (!st || !out) return 0u;
++    if (st->bypassed) {
++        n = snprintf(out, LILAC_V763_QNOVO_LINE_MAX,
++                     "SWEET QNOVO V763: bypassed=1 arg=sweetqnovo=0");
++    } else if (st->stopped) {
++        n = snprintf(out, LILAC_V763_QNOVO_LINE_MAX,
++                     "SWEET QNOVO V763: stopped=1 streak=%u inv=%u oob=%u d=%u",
++                     (unsigned)st->bad_streak,
++                     (unsigned)st->invalid_samples,
++                     (unsigned)st->oob_samples,
++                     (unsigned)st->diag_stage);
++    } else if (!st->has_valid) {
++        n = snprintf(out, LILAC_V763_QNOVO_LINE_MAX,
++                     "SWEET QNOVO V763: ok=0 err=no_valid_qnovo d=%u",
++                     (unsigned)st->diag_stage);
++    } else {
++        n = snprintf(out, LILAC_V763_QNOVO_LINE_MAX,
++                     "SWEET QNOVO V763: ok=1 id=%02x/%02x rev=%u.%u en=%u pt=%02x ptt=%u err=%02x/%02x rt=%02x pe=%02x/%02x p=%u d=%u",
++                     (unsigned)st->sample.ptype,
++                     (unsigned)st->sample.psub,
++                     (unsigned)st->sample.rev_major,
++                     (unsigned)st->sample.rev_minor,
++                     st->sample.ptrain_en ? 1u : 0u,
++                     (unsigned)st->sample.ptrain_sts,
++                     (unsigned)st->sample.pttime_sts,
++                     (unsigned)st->sample.error_sts,
++                     (unsigned)st->sample.error_sts2,
++                     (unsigned)st->sample.int_rt_sts,
++                     (unsigned)st->sample.pe_ctrl,
++                     (unsigned)st->sample.pe_ctrl2,
++                     (unsigned)st->poll_ok,
++                     (unsigned)st->diag_stage);
++        st->last_logged_poll = st->poll_ok;
++    }
++    if (n < 0) {
++        out[0] = '\0';
++        return 0u;
++    }
++    if ((size_t)n >= LILAC_V763_QNOVO_LINE_MAX) {
++        out[LILAC_V763_QNOVO_LINE_MAX - 1u] = '\0';
++        return LILAC_V763_QNOVO_LINE_MAX - 1u;
++    }
++    return (size_t)n;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* LILAC_PMIC_QNOVO_CORE_H */
+diff --git a/iokit/Kernel/arm/test_v763_qnovo_proto.cpp b/iokit/Kernel/arm/test_v763_qnovo_proto.cpp
+new file mode 100644
+index 0000000..60c8755
+--- /dev/null
++++ b/iokit/Kernel/arm/test_v763_qnovo_proto.cpp
+@@ -0,0 +1,333 @@
++// SPDX-License-Identifier: BSD-2-Clause
++// Host unit tests for v763 PMI8998 Qnovo Adaptive Pulse Charging Engine (PPID 0x215)
++// Strictly Read-Only SPMI Observer (LilacPmicQnovoCore.h).
++#include "LilacPmicQnovoCore.h"
++
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <utility>
++
++static int g_pass = 0;
++static int g_fail = 0;
++
++#define CHECK(cond)                                                          \
++    do {                                                                     \
++        if (cond) {                                                          \
++            g_pass++;                                                        \
++        } else {                                                             \
++            g_fail++;                                                        \
++            std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond);     \
++        }                                                                    \
++    } while (0)
++
++struct MockQnovoSpmi {
++    std::map<std::pair<uint32_t, uint32_t>, uint8_t> regs;
++    std::map<std::pair<uint32_t, uint32_t>, int> fail_rc;
++    uint32_t reads = 0;
++    uint32_t writes = 0; // Hardware safety invariant: MUST remain 0
++    uint32_t disallowed_reads = 0;
++
++    void set_nominal() {
++        regs.clear();
++        fail_rc.clear();
++        const uint32_t ppid = 0x215u;
++        regs[{ppid, 0x00u}] = 0x00u; // QNOVO_REVISION1 (DIG_MINOR)
++        regs[{ppid, 0x01u}] = 0x01u; // QNOVO_REVISION2 (DIG_MAJOR)
++        regs[{ppid, 0x04u}] = 0x26u; // QNOVO_PERPH_TYPE (SMB2/Qnovo class)
++        regs[{ppid, 0x05u}] = 0x01u; // QNOVO_PERPH_SUBTYPE
++        regs[{ppid, 0x07u}] = 0x00u; // QNOVO_PTTIME_STS
++        regs[{ppid, 0x08u}] = 0x00u; // QNOVO_PTRAIN_STS
++        regs[{ppid, 0x09u}] = 0x00u; // QNOVO_ERROR_STS
++        regs[{ppid, 0x0Au}] = 0x00u; // QNOVO_ERROR_STS2
++        regs[{ppid, 0x10u}] = 0x00u; // QNOVO_INT_RT_STS
++        regs[{ppid, 0x40u}] = 0x00u; // QNOVO_PE_CTRL
++        regs[{ppid, 0x49u}] = 0x00u; // QNOVO_PTRAIN_EN (disabled at boot)
++        regs[{ppid, 0x4Au}] = 0x00u; // QNOVO_PE_CTRL2
++    }
++};
++
++static int
++mock_spmi_read(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out)
++{
++    auto *m = static_cast<MockQnovoSpmi *>(ctx);
++    if (!m || !out) return -1;
++    if (!lilac_v763_qnovo_reg_allowed(ppid, off)) {
++        m->disallowed_reads++;
++        return -2;
++    }
++    m->reads++;
++    auto key = std::make_pair(ppid, off);
++    auto fit = m->fail_rc.find(key);
++    if (fit != m->fail_rc.end() && fit->second != 0) return fit->second;
++    auto it = m->regs.find(key);
++    if (it == m->regs.end()) return -3;
++    *out = it->second;
++    return 0;
++}
++
++static void
++test_allowlist_exhaustive()
++{
++    // Exhaustive 256-offset check on PPID 0x215 (exactly 12 offsets allowed)
++    int cnt = 0;
++    for (uint32_t off = 0u; off < 0x100u; ++off) {
++        bool exp = (off == 0x00u || off == 0x01u || off == 0x04u || off == 0x05u ||
++                    off == 0x07u || off == 0x08u || off == 0x09u || off == 0x0Au ||
++                    off == 0x10u || off == 0x40u || off == 0x49u || off == 0x4Au);
++        bool got = lilac_v763_qnovo_reg_allowed(0x215u, off);
++        CHECK(got == exp);
++        if (got) cnt++;
++    }
++    CHECK(cnt == 12);
++
++    // Explicitly verify IRQ-set/polarity/latch/clear/enable, pulse-train timing/voltage/current,
++    // calibration/override, DISABLE_CHARGING, SEC_ACCESS & trim regs are strictly blocked
++    const uint32_t blocked_offs[] = {
++        0x02u, 0x03u, 0x06u, 0x0Bu, 0x0Fu,
++        0x11u, 0x12u, 0x13u, 0x14u, 0x15u, 0x16u, 0x18u, 0x19u, 0x1Fu,
++        0x41u, 0x42u, 0x43u, 0x44u, 0x45u, 0x46u, 0x47u, 0x48u,
++        0x50u, 0x51u, 0x52u, 0x53u, 0x54u, 0x55u, 0x56u, 0x57u,
++        0x60u, 0x70u, 0x80u, 0x90u, 0xA0u, 0xA8u, 0xA9u, 0xAAu, 0xABu,
++        0xD0u, 0xE2u, 0xF1u, 0xF2u, 0xFFu
++    };
++    for (uint32_t off : blocked_offs) {
++        CHECK(!lilac_v763_qnovo_reg_allowed(0x215u, off));
++    }
++
++    // Unauthorized PPIDs (including adjacent SMB2/PDPHY/MISC/PON/LPG PPIDs)
++    const uint32_t bad_ppids[] = {
++        0x000u, 0x008u, 0x208u, 0x209u, 0x210u, 0x211u, 0x212u, 0x213u,
++        0x214u, 0x216u, 0x217u, 0x244u, 0x245u, 0x3B3u, 0x3D8u, 0xFFFu
++    };
++    for (uint32_t ppid : bad_ppids) {
++        CHECK(!lilac_v763_qnovo_ppid_allowed(ppid));
++        CHECK(!lilac_v763_qnovo_reg_allowed(ppid, 0x04u));
++        CHECK(!lilac_v763_qnovo_reg_allowed(ppid, 0x49u));
++    }
++}
++
++static void
++test_nominal_and_decoding()
++{
++    MockQnovoSpmi m;
++    m.set_nominal();
++    struct lilac_v763_qnovo_ops ops = {mock_spmi_read};
++    struct lilac_v763_qnovo_state st;
++    lilac_v763_qnovo_init(&st, true);
++
++    auto rc = lilac_v763_qnovo_poll_step(&st, &ops, &m);
++    CHECK(rc == LILAC_V763_QNOVO_OK);
++    CHECK(st.has_valid);
++    CHECK(!st.bypassed);
++    CHECK(!st.stopped);
++    CHECK(st.diag_stage == 0u);
++    CHECK(st.poll_ok == 1u);
++    CHECK(m.reads == 12u);
++    CHECK(m.writes == 0u);
++    CHECK(m.disallowed_reads == 0u);
++
++    CHECK(st.sample.valid);
++    CHECK(st.sample.ptype == 0x26u);
++    CHECK(st.sample.psub == 0x01u);
++    CHECK(st.sample.rev_major == 1u);
++    CHECK(st.sample.rev_minor == 0u);
++    CHECK(!st.sample.ptrain_en);
++    CHECK(!st.sample.error_active);
++    CHECK(!st.sample.chg_disabled_err);
++    CHECK(!st.sample.ptrain_done_rt);
++    CHECK(lilac_v763_qnovo_should_log(&st));
++
++    char line[LILAC_V763_QNOVO_LINE_MAX];
++    size_t n = lilac_v763_qnovo_format_line(&st, line);
++    CHECK(n > 0u && n < LILAC_V763_QNOVO_LINE_MAX);
++    CHECK(std::strcmp(line,
++        "SWEET QNOVO V763: ok=1 id=26/01 rev=1.0 en=0 pt=00 ptt=0 err=00/00 rt=00 pe=00/00 p=1 d=0") == 0);
++
++    // Unchanged poll should not log until cadence (poll 7)
++    rc = lilac_v763_qnovo_poll_step(&st, &ops, &m);
++    CHECK(rc == LILAC_V763_QNOVO_OK);
++    CHECK(st.poll_ok == 2u);
++    CHECK(!lilac_v763_qnovo_should_log(&st));
++
++    // Active pulse-train with error/RT/PE state transitions
++    m.regs[{0x215u, 0x00u}] = 0x02u; // rev_minor=2
++    m.regs[{0x215u, 0x01u}] = 0x01u; // rev_major=1
++    m.regs[{0x215u, 0x07u}] = 0x2Au; // pttime=42
++    m.regs[{0x215u, 0x08u}] = 0x05u; // ptrain_sts=0x05
++    m.regs[{0x215u, 0x09u}] = 0x01u; // QNOVO_ERROR_BIT
++    m.regs[{0x215u, 0x0Au}] = 0x12u; // ERR_CV_MODE | QNOVO_ERROR_CHARGING_DISABLED
++    m.regs[{0x215u, 0x10u}] = 0x01u; // ptrain-done RT
++    m.regs[{0x215u, 0x40u}] = 0x3Au; // pe_ctrl
++    m.regs[{0x215u, 0x49u}] = 0x01u; // QNOVO_PTRAIN_EN_BIT
++    m.regs[{0x215u, 0x4Au}] = 0x07u; // pe_ctrl2
++
++    rc = lilac_v763_qnovo_poll_step(&st, &ops, &m);
++    CHECK(rc == LILAC_V763_QNOVO_OK);
++    CHECK(lilac_v763_qnovo_should_log(&st));
++    CHECK(st.sample.rev_major == 1u);
++    CHECK(st.sample.rev_minor == 2u);
++    CHECK(st.sample.pttime_sts == 42u);
++    CHECK(st.sample.ptrain_sts == 0x05u);
++    CHECK(st.sample.ptrain_en);
++    CHECK(st.sample.error_active);
++    CHECK(st.sample.chg_disabled_err);
++    CHECK(st.sample.ptrain_done_rt);
++    CHECK(st.sample.pe_ctrl == 0x3Au);
++    CHECK(st.sample.pe_ctrl2 == 0x07u);
++
++    n = lilac_v763_qnovo_format_line(&st, line);
++    CHECK(n > 0u && n < LILAC_V763_QNOVO_LINE_MAX);
++    CHECK(std::strcmp(line,
++        "SWEET QNOVO V763: ok=1 id=26/01 rev=1.2 en=1 pt=05 ptt=42 err=01/12 rt=01 pe=3a/07 p=3 d=0") == 0);
++
++    // Cadence logging every 6 polls when unchanged
++    for (int i = 0; i < 5; ++i) {
++        CHECK(lilac_v763_qnovo_poll_step(&st, &ops, &m) == LILAC_V763_QNOVO_OK);
++        CHECK(!lilac_v763_qnovo_should_log(&st));
++    }
++    CHECK(lilac_v763_qnovo_poll_step(&st, &ops, &m) == LILAC_V763_QNOVO_OK);
++    CHECK(lilac_v763_qnovo_should_log(&st));
++    CHECK(m.writes == 0u);
++    CHECK(m.disallowed_reads == 0u);
++}
++
++static void
++test_diag_stages_and_fail_closed()
++{
++    struct lilac_v763_qnovo_ops ops = {mock_spmi_read};
++    struct lilac_v763_qnovo_sample s;
++
++    // Stage 1: ptype/psub SPMI read error
++    { MockQnovoSpmi m; m.set_nominal(); m.fail_rc[{0x215u, 0x04u}] = -1; CHECK(lilac_v763_qnovo_read_sample(&ops, &m, &s) == 1u); CHECK(m.writes == 0u); }
++    { MockQnovoSpmi m; m.set_nominal(); m.fail_rc[{0x215u, 0x05u}] = -1; CHECK(lilac_v763_qnovo_read_sample(&ops, &m, &s) == 1u); }
++
++    // Stage 2: invalid ptype or psub (0x00 / 0xFF)
++    { MockQnovoSpmi m; m.set_nominal(); m.regs[{0x215u, 0x04u}] = 0x00u; CHECK(lilac_v763_qnovo_read_sample(&ops, &m, &s) == 2u); }
++    { MockQnovoSpmi m; m.set_nominal(); m.regs[{0x215u, 0x04u}] = 0xFFu; CHECK(lilac_v763_qnovo_read_sample(&ops, &m, &s) == 2u); }
++    { MockQnovoSpmi m; m.set_nominal(); m.regs[{0x215u, 0x05u}] = 0x00u; CHECK(lilac_v763_qnovo_read_sample(&ops, &m, &s) == 2u); }
++    { MockQnovoSpmi m; m.set_nominal(); m.regs[{0x215u, 0x05u}] = 0xFFu; CHECK(lilac_v763_qnovo_read_sample(&ops, &m, &s) == 2u); }
++
++    // Stage 3: revision read error
++    { MockQnovoSpmi m; m.set_nominal(); m.fail_rc[{0x215u, 0x00u}] = -1; CHECK(lilac_v763_qnovo_read_sample(&ops, &m, &s) == 3u); }
++    { MockQnovoSpmi m; m.set_nominal(); m.fail_rc[{0x215u, 0x01u}] = -1; CHECK(lilac_v763_qnovo_read_sample(&ops, &m, &s) == 3u); }
++
++    // Stage 4: status/IRQ read error
++    { MockQnovoSpmi m; m.set_nominal(); m.fail_rc[{0x215u, 0x07u}] = -1; CHECK(lilac_v763_qnovo_read_sample(&ops, &m, &s) == 4u); }
++    { MockQnovoSpmi m; m.set_nominal(); m.fail_rc[{0x215u, 0x08u}] = -1; CHECK(lilac_v763_qnovo_read_sample(&ops, &m, &s) == 4u); }
++    { MockQnovoSpmi m; m.set_nominal(); m.fail_rc[{0x215u, 0x09u}] = -1; CHECK(lilac_v763_qnovo_read_sample(&ops, &m, &s) == 4u); }
++    { MockQnovoSpmi m; m.set_nominal(); m.fail_rc[{0x215u, 0x0Au}] = -1; CHECK(lilac_v763_qnovo_read_sample(&ops, &m, &s) == 4u); }
++    { MockQnovoSpmi m; m.set_nominal(); m.fail_rc[{0x215u, 0x10u}] = -1; CHECK(lilac_v763_qnovo_read_sample(&ops, &m, &s) == 4u); }
++
++    // Stage 5: control readback read error
++    { MockQnovoSpmi m; m.set_nominal(); m.fail_rc[{0x215u, 0x40u}] = -1; CHECK(lilac_v763_qnovo_read_sample(&ops, &m, &s) == 5u); }
++    { MockQnovoSpmi m; m.set_nominal(); m.fail_rc[{0x215u, 0x49u}] = -1; CHECK(lilac_v763_qnovo_read_sample(&ops, &m, &s) == 5u); }
++    { MockQnovoSpmi m; m.set_nominal(); m.fail_rc[{0x215u, 0x4Au}] = -1; CHECK(lilac_v763_qnovo_read_sample(&ops, &m, &s) == 5u); }
++
++    // Stage 6: all-0xFF dead-bus pattern across status & control registers
++    {
++        MockQnovoSpmi m; m.set_nominal();
++        for (uint32_t off : {0x07u, 0x08u, 0x09u, 0x0Au, 0x10u, 0x40u, 0x49u, 0x4Au}) {
++            m.regs[{0x215u, off}] = 0xFFu;
++        }
++        CHECK(lilac_v763_qnovo_read_sample(&ops, &m, &s) == 6u);
++    }
++
++    // 3-fault fail-closed
++    MockQnovoSpmi m;
++    m.set_nominal();
++    m.regs[{0x215u, 0x04u}] = 0xFFu;
++    struct lilac_v763_qnovo_state st;
++    lilac_v763_qnovo_init(&st, true);
++    char line[LILAC_V763_QNOVO_LINE_MAX];
++
++    CHECK(lilac_v763_qnovo_poll_step(&st, &ops, &m) == LILAC_V763_QNOVO_NO_VALID);
++    CHECK(st.bad_streak == 1u && !st.stopped);
++    (void)lilac_v763_qnovo_format_line(&st, line);
++    CHECK(std::strcmp(line, "SWEET QNOVO V763: ok=0 err=no_valid_qnovo d=2") == 0);
++
++    CHECK(lilac_v763_qnovo_poll_step(&st, &ops, &m) == LILAC_V763_QNOVO_NO_VALID);
++    CHECK(st.bad_streak == 2u && !st.stopped);
++
++    CHECK(lilac_v763_qnovo_poll_step(&st, &ops, &m) == LILAC_V763_QNOVO_STOPPED);
++    CHECK(st.bad_streak == 3u && st.stopped);
++    (void)lilac_v763_qnovo_format_line(&st, line);
++    CHECK(std::strcmp(line, "SWEET QNOVO V763: stopped=1 streak=3 inv=3 oob=0 d=2") == 0);
++
++    // Zero further SPMI reads after stopped=1
++    uint32_t reads_before = m.reads;
++    CHECK(lilac_v763_qnovo_poll_step(&st, &ops, &m) == LILAC_V763_QNOVO_STOPPED);
++    CHECK(m.reads == reads_before);
++    CHECK(m.writes == 0u);
++}
++
++static void
++test_bypass_and_null_safety()
++{
++    MockQnovoSpmi m;
++    m.set_nominal();
++    struct lilac_v763_qnovo_ops ops = {mock_spmi_read};
++    struct lilac_v763_qnovo_state st;
++    lilac_v763_qnovo_init(&st, false);
++
++    CHECK(st.bypassed);
++    CHECK(lilac_v763_qnovo_poll_step(&st, &ops, &m) == LILAC_V763_QNOVO_BYPASSED);
++    CHECK(m.reads == 0u);
++    CHECK(m.writes == 0u);
++    CHECK(!lilac_v763_qnovo_should_log(&st));
++
++    char line[LILAC_V763_QNOVO_LINE_MAX];
++    size_t n = lilac_v763_qnovo_format_line(&st, line);
++    CHECK(n > 0u && n < LILAC_V763_QNOVO_LINE_MAX);
++    CHECK(std::strcmp(line, "SWEET QNOVO V763: bypassed=1 arg=sweetqnovo=0") == 0);
++
++    // Null resilience
++    lilac_v763_qnovo_init(nullptr, true);
++    CHECK(lilac_v763_qnovo_poll_step(nullptr, &ops, &m) == LILAC_V763_QNOVO_NO_VALID);
++    CHECK(!lilac_v763_qnovo_should_log(nullptr));
++    CHECK(lilac_v763_qnovo_format_line(nullptr, line) == 0u);
++    CHECK(lilac_v763_qnovo_format_line(&st, nullptr) == 0u);
++    CHECK(lilac_v763_qnovo_safe_read(nullptr, &m, 0x215u, 0x04u, nullptr) == -1);
++    CHECK(lilac_v763_qnovo_compute_ctrl_sig(nullptr) == 0u);
++    CHECK(lilac_v763_qnovo_read_sample(&ops, &m, nullptr) == 1u);
++
++    // Null ops fails closed after 3 polls
++    lilac_v763_qnovo_init(&st, true);
++    CHECK(lilac_v763_qnovo_poll_step(&st, nullptr, &m) == LILAC_V763_QNOVO_NO_VALID);
++    CHECK(lilac_v763_qnovo_poll_step(&st, nullptr, &m) == LILAC_V763_QNOVO_NO_VALID);
++    CHECK(lilac_v763_qnovo_poll_step(&st, nullptr, &m) == LILAC_V763_QNOVO_STOPPED);
++    CHECK(st.stopped);
++
++    // Worst-case max-width formatted line strictly < 180 B
++    lilac_v763_qnovo_init(&st, true);
++    st.has_valid = true;
++    st.sample.valid = true;
++    st.sample.ptype = 0xFEu;
++    st.sample.psub = 0xFEu;
++    st.sample.rev_major = 255u;
++    st.sample.rev_minor = 255u;
++    st.sample.ptrain_en = true;
++    st.sample.ptrain_sts = 0xFFu;
++    st.sample.pttime_sts = 255u;
++    st.sample.error_sts = 0xFFu;
++    st.sample.error_sts2 = 0xFFu;
++    st.sample.int_rt_sts = 0xFFu;
++    st.sample.pe_ctrl = 0xFFu;
++    st.sample.pe_ctrl2 = 0xFFu;
++    st.poll_ok = 4294967295u;
++    st.diag_stage = 6u;
++    n = lilac_v763_qnovo_format_line(&st, line);
++    CHECK(n > 0u && n < LILAC_V763_QNOVO_LINE_MAX);
++    CHECK(m.writes == 0u);
++}
++
++int
++main()
++{
++    test_allowlist_exhaustive();
++    test_nominal_and_decoding();
++    test_diag_stages_and_fail_closed();
++    test_bypass_and_null_safety();
++    std::printf("test_v763_qnovo_proto: pass=%d fail=%d\n", g_pass, g_fail);
++    return g_fail == 0 ? 0 : 1;
++}
