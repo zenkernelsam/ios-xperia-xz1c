@@ -70,6 +70,9 @@ PERIPH_V750_F1_MARKER = b'SWEET COINCELL V750:'
 PERIPH_V751_BUILD = 'build/v751-kernel-20261210'
 PERIPH_V751_KERNEL_SHA = '1cb8cbf4147b16c2bad9c77e78bd409404d2431e52f20654f8204dfb187fce5e'
 PERIPH_V751_F1_MARKER = b'SWEET REVID V751:'
+PERIPH_V752_BUILD = 'build/v752-kernel-20261210'
+PERIPH_V752_KERNEL_SHA = '6e57d31efd3a51c60b6c54df4a2e573c4dd282ab219117baf522dd06f21bd436'
+PERIPH_V752_F1_MARKER = b'SWEET BCL V752:'
 PERIPH_V740_REPORT = 'reproducibility/v740-kernel-r1-offline-verification-20261207.json'
 PERIPH_V740_MARKER = b'SWEET PERIPH V740:'
 WLED_BUILD = 'build/lilac-wled-isolated-link-r3-20261124'
@@ -225,7 +228,7 @@ def verify_record(record):
         assert record['diagnostic_binding'] == config['binding'], 'Diagnostic source binding differs'
     if record['version'] in (WLED_VERSION, LOG_VERSION, WLED_LANE_VERSION, WLED_STAGE2_VERSION, PERIPH_V740_VERSION):
         if record['version'] == PERIPH_V740_VERSION:
-            assert record['kernel_sha256'] in (PERIPH_V740_KERNEL_SHA, PERIPH_V740_R2_KERNEL_SHA, PERIPH_V740_R3_KERNEL_SHA, PERIPH_V741_KERNEL_SHA, PERIPH_V742_KERNEL_SHA, PERIPH_V743_KERNEL_SHA, PERIPH_V743_R2_KERNEL_SHA, PERIPH_V743_R3_KERNEL_SHA, PERIPH_V744_KERNEL_SHA, PERIPH_V745_KERNEL_SHA, PERIPH_V745_R2_KERNEL_SHA, PERIPH_V746_KERNEL_SHA, PERIPH_V747_KERNEL_SHA, PERIPH_V748_KERNEL_SHA, PERIPH_V749_KERNEL_SHA, PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA), 'WLED kernel identity differs'
+            assert record['kernel_sha256'] in (PERIPH_V740_KERNEL_SHA, PERIPH_V740_R2_KERNEL_SHA, PERIPH_V740_R3_KERNEL_SHA, PERIPH_V741_KERNEL_SHA, PERIPH_V742_KERNEL_SHA, PERIPH_V743_KERNEL_SHA, PERIPH_V743_R2_KERNEL_SHA, PERIPH_V743_R3_KERNEL_SHA, PERIPH_V744_KERNEL_SHA, PERIPH_V745_KERNEL_SHA, PERIPH_V745_R2_KERNEL_SHA, PERIPH_V746_KERNEL_SHA, PERIPH_V747_KERNEL_SHA, PERIPH_V748_KERNEL_SHA, PERIPH_V749_KERNEL_SHA, PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA, PERIPH_V752_KERNEL_SHA), 'WLED kernel identity differs'
         else:
             assert record['kernel_sha256'] == config['kernel_sha256'], 'WLED kernel identity differs'
         assert record['source_revision'] == config['binding']['manifest_sha256'], 'WLED source revision differs'
@@ -266,6 +269,8 @@ def kernel_path(version, kernel_sha=None):
         return ROOT / PERIPH_V750_BUILD / 'kernel.v750.macho'
     if version == PERIPH_V740_VERSION and kernel_sha == PERIPH_V751_KERNEL_SHA:
         return ROOT / PERIPH_V751_BUILD / 'kernel.v751.macho'
+    if version == PERIPH_V740_VERSION and kernel_sha == PERIPH_V752_KERNEL_SHA:
+        return ROOT / PERIPH_V752_BUILD / 'kernel.v752.macho'
     name = ('kernel.v740.macho' if version == PERIPH_V740_VERSION else
             'kernel.wave2-stage2.macho' if version == WLED_STAGE2_VERSION else
             'kernel.wled-lane-observer.macho' if version == WLED_LANE_VERSION else
@@ -278,31 +283,33 @@ def kernel_path(version, kernel_sha=None):
 def verify_wled_kernel(version, raw):
     if version == PERIPH_V740_VERSION:
         digest = sha(raw)
-        assert digest in (PERIPH_V740_KERNEL_SHA, PERIPH_V740_R2_KERNEL_SHA, PERIPH_V740_R3_KERNEL_SHA, PERIPH_V741_KERNEL_SHA, PERIPH_V742_KERNEL_SHA, PERIPH_V743_KERNEL_SHA, PERIPH_V743_R2_KERNEL_SHA, PERIPH_V743_R3_KERNEL_SHA, PERIPH_V744_KERNEL_SHA, PERIPH_V745_KERNEL_SHA, PERIPH_V745_R2_KERNEL_SHA, PERIPH_V746_KERNEL_SHA, PERIPH_V747_KERNEL_SHA, PERIPH_V748_KERNEL_SHA, PERIPH_V749_KERNEL_SHA, PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA) and WLED_MARKER in raw and WLED_LANE_MARKER in raw and WLED_STAGE2_MARKER in raw and PERIPH_V740_MARKER in raw, 'Expected the exact linked v740/v741/v742/v743/v743-r2/v743-r3/v744/v745/v745-r2/v746/v747/v748/v749/v750/v751 peripheral candidate'
-        if digest in (PERIPH_V741_KERNEL_SHA, PERIPH_V742_KERNEL_SHA, PERIPH_V743_KERNEL_SHA, PERIPH_V743_R2_KERNEL_SHA, PERIPH_V743_R3_KERNEL_SHA, PERIPH_V744_KERNEL_SHA, PERIPH_V745_KERNEL_SHA, PERIPH_V745_R2_KERNEL_SHA, PERIPH_V746_KERNEL_SHA, PERIPH_V747_KERNEL_SHA, PERIPH_V748_KERNEL_SHA, PERIPH_V749_KERNEL_SHA, PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA):
+        assert digest in (PERIPH_V740_KERNEL_SHA, PERIPH_V740_R2_KERNEL_SHA, PERIPH_V740_R3_KERNEL_SHA, PERIPH_V741_KERNEL_SHA, PERIPH_V742_KERNEL_SHA, PERIPH_V743_KERNEL_SHA, PERIPH_V743_R2_KERNEL_SHA, PERIPH_V743_R3_KERNEL_SHA, PERIPH_V744_KERNEL_SHA, PERIPH_V745_KERNEL_SHA, PERIPH_V745_R2_KERNEL_SHA, PERIPH_V746_KERNEL_SHA, PERIPH_V747_KERNEL_SHA, PERIPH_V748_KERNEL_SHA, PERIPH_V749_KERNEL_SHA, PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA, PERIPH_V752_KERNEL_SHA) and WLED_MARKER in raw and WLED_LANE_MARKER in raw and WLED_STAGE2_MARKER in raw and PERIPH_V740_MARKER in raw, 'Expected the exact linked v740/v741/v742/v743/v743-r2/v743-r3/v744/v745/v745-r2/v746/v747/v748/v749/v750/v751/v752 peripheral candidate'
+        if digest in (PERIPH_V741_KERNEL_SHA, PERIPH_V742_KERNEL_SHA, PERIPH_V743_KERNEL_SHA, PERIPH_V743_R2_KERNEL_SHA, PERIPH_V743_R3_KERNEL_SHA, PERIPH_V744_KERNEL_SHA, PERIPH_V745_KERNEL_SHA, PERIPH_V745_R2_KERNEL_SHA, PERIPH_V746_KERNEL_SHA, PERIPH_V747_KERNEL_SHA, PERIPH_V748_KERNEL_SHA, PERIPH_V749_KERNEL_SHA, PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA, PERIPH_V752_KERNEL_SHA):
             assert PERIPH_V741_F1_MARKER in raw and PERIPH_V741_F2_MARKER in raw, 'Expected v741 F1/F2 markers in kernel.v741/v742/v743.macho'
-        if digest in (PERIPH_V742_KERNEL_SHA, PERIPH_V743_KERNEL_SHA, PERIPH_V743_R2_KERNEL_SHA, PERIPH_V743_R3_KERNEL_SHA, PERIPH_V744_KERNEL_SHA, PERIPH_V745_KERNEL_SHA, PERIPH_V745_R2_KERNEL_SHA, PERIPH_V746_KERNEL_SHA, PERIPH_V747_KERNEL_SHA, PERIPH_V748_KERNEL_SHA, PERIPH_V749_KERNEL_SHA, PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA):
+        if digest in (PERIPH_V742_KERNEL_SHA, PERIPH_V743_KERNEL_SHA, PERIPH_V743_R2_KERNEL_SHA, PERIPH_V743_R3_KERNEL_SHA, PERIPH_V744_KERNEL_SHA, PERIPH_V745_KERNEL_SHA, PERIPH_V745_R2_KERNEL_SHA, PERIPH_V746_KERNEL_SHA, PERIPH_V747_KERNEL_SHA, PERIPH_V748_KERNEL_SHA, PERIPH_V749_KERNEL_SHA, PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA, PERIPH_V752_KERNEL_SHA):
             assert PERIPH_V742_F1_MARKER in raw, 'Expected v742 F1 TSENS marker in kernel.v742/v743.macho'
-        if digest in (PERIPH_V743_KERNEL_SHA, PERIPH_V743_R2_KERNEL_SHA, PERIPH_V743_R3_KERNEL_SHA, PERIPH_V744_KERNEL_SHA, PERIPH_V745_KERNEL_SHA, PERIPH_V745_R2_KERNEL_SHA, PERIPH_V746_KERNEL_SHA, PERIPH_V747_KERNEL_SHA, PERIPH_V748_KERNEL_SHA, PERIPH_V749_KERNEL_SHA, PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA):
+        if digest in (PERIPH_V743_KERNEL_SHA, PERIPH_V743_R2_KERNEL_SHA, PERIPH_V743_R3_KERNEL_SHA, PERIPH_V744_KERNEL_SHA, PERIPH_V745_KERNEL_SHA, PERIPH_V745_R2_KERNEL_SHA, PERIPH_V746_KERNEL_SHA, PERIPH_V747_KERNEL_SHA, PERIPH_V748_KERNEL_SHA, PERIPH_V749_KERNEL_SHA, PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA, PERIPH_V752_KERNEL_SHA):
             assert PERIPH_V743_F1_MARKER in raw, 'Expected v743 F1 CPUFREQ marker in kernel.v743/v743-r2/v743-r3.macho'
-        if digest in (PERIPH_V744_KERNEL_SHA, PERIPH_V745_KERNEL_SHA, PERIPH_V745_R2_KERNEL_SHA, PERIPH_V746_KERNEL_SHA, PERIPH_V747_KERNEL_SHA, PERIPH_V748_KERNEL_SHA, PERIPH_V749_KERNEL_SHA, PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA):
+        if digest in (PERIPH_V744_KERNEL_SHA, PERIPH_V745_KERNEL_SHA, PERIPH_V745_R2_KERNEL_SHA, PERIPH_V746_KERNEL_SHA, PERIPH_V747_KERNEL_SHA, PERIPH_V748_KERNEL_SHA, PERIPH_V749_KERNEL_SHA, PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA, PERIPH_V752_KERNEL_SHA):
             assert PERIPH_V744_F1_MARKER in raw, 'Expected v744 F1 PWRTELE marker in kernel.v744/v745.macho'
-        if digest in (PERIPH_V745_KERNEL_SHA, PERIPH_V745_R2_KERNEL_SHA, PERIPH_V746_KERNEL_SHA, PERIPH_V747_KERNEL_SHA, PERIPH_V748_KERNEL_SHA, PERIPH_V749_KERNEL_SHA, PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA):
+        if digest in (PERIPH_V745_KERNEL_SHA, PERIPH_V745_R2_KERNEL_SHA, PERIPH_V746_KERNEL_SHA, PERIPH_V747_KERNEL_SHA, PERIPH_V748_KERNEL_SHA, PERIPH_V749_KERNEL_SHA, PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA, PERIPH_V752_KERNEL_SHA):
             assert PERIPH_V745_F1_MARKER in raw, 'Expected v745 F1 PMICRTC marker in kernel.v745/v745-r2.macho'
-        if digest in (PERIPH_V745_R2_KERNEL_SHA, PERIPH_V746_KERNEL_SHA, PERIPH_V747_KERNEL_SHA, PERIPH_V748_KERNEL_SHA, PERIPH_V749_KERNEL_SHA, PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA):
+        if digest in (PERIPH_V745_R2_KERNEL_SHA, PERIPH_V746_KERNEL_SHA, PERIPH_V747_KERNEL_SHA, PERIPH_V748_KERNEL_SHA, PERIPH_V749_KERNEL_SHA, PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA, PERIPH_V752_KERNEL_SHA):
             assert PERIPH_V745_R2_DIAG_MARKER in raw, 'Expected v745-r2 PMICRTC diagnostic marker in kernel.v745-r2/v746.macho'
-        if digest in (PERIPH_V746_KERNEL_SHA, PERIPH_V747_KERNEL_SHA, PERIPH_V748_KERNEL_SHA, PERIPH_V749_KERNEL_SHA, PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA):
+        if digest in (PERIPH_V746_KERNEL_SHA, PERIPH_V747_KERNEL_SHA, PERIPH_V748_KERNEL_SHA, PERIPH_V749_KERNEL_SHA, PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA, PERIPH_V752_KERNEL_SHA):
             assert PERIPH_V746_F1_MARKER in raw, 'Expected v746 F1 VREG marker in kernel.v746.macho'
-        if digest in (PERIPH_V747_KERNEL_SHA, PERIPH_V748_KERNEL_SHA, PERIPH_V749_KERNEL_SHA, PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA):
+        if digest in (PERIPH_V747_KERNEL_SHA, PERIPH_V748_KERNEL_SHA, PERIPH_V749_KERNEL_SHA, PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA, PERIPH_V752_KERNEL_SHA):
             assert PERIPH_V747_F1_MARKER in raw, 'Expected v747 F1 PMICGPIO marker in kernel.v747.macho'
-        if digest in (PERIPH_V748_KERNEL_SHA, PERIPH_V749_KERNEL_SHA, PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA):
+        if digest in (PERIPH_V748_KERNEL_SHA, PERIPH_V749_KERNEL_SHA, PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA, PERIPH_V752_KERNEL_SHA):
             assert PERIPH_V748_F1_MARKER in raw, 'Expected v748 F1 VADC marker in kernel.v748.macho'
-        if digest in (PERIPH_V749_KERNEL_SHA, PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA):
+        if digest in (PERIPH_V749_KERNEL_SHA, PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA, PERIPH_V752_KERNEL_SHA):
             assert PERIPH_V749_F1_MARKER in raw, 'Expected v749 F1 TEMPALARM marker in kernel.v749.macho'
-        if digest in (PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA):
+        if digest in (PERIPH_V750_KERNEL_SHA, PERIPH_V751_KERNEL_SHA, PERIPH_V752_KERNEL_SHA):
             assert PERIPH_V750_F1_MARKER in raw, 'Expected v750 F1 COINCELL marker in kernel.v750.macho'
-        if digest == PERIPH_V751_KERNEL_SHA:
+        if digest in (PERIPH_V751_KERNEL_SHA, PERIPH_V752_KERNEL_SHA):
             assert PERIPH_V751_F1_MARKER in raw, 'Expected v751 F1 REVID marker in kernel.v751.macho'
+        if digest == PERIPH_V752_KERNEL_SHA:
+            assert PERIPH_V752_F1_MARKER in raw, 'Expected v752 F1 BCL marker in kernel.v752.macho'
     elif version == WLED_STAGE2_VERSION:
         assert sha(raw) == WLED_STAGE2_KERNEL_SHA and WLED_MARKER in raw and WLED_LANE_MARKER in raw and WLED_STAGE2_MARKER in raw and PERIPH_V740_MARKER not in raw, 'Expected the exact linked WLED Stage 2 candidate'
     elif version == WLED_LANE_VERSION:
@@ -553,6 +560,22 @@ def audit(version, kernel_sha=None):
                     'v743_r3_periph_candidate_verified': True, 'v744_periph_candidate_verified': True,
                     'v745_periph_candidate_verified': True, 'v745_r2_periph_candidate_verified': True,
                     'v746_periph_candidate_verified': True, 'v747_periph_candidate_verified': True, 'v748_periph_candidate_verified': True, 'v749_periph_candidate_verified': True, 'v750_periph_candidate_verified': True, 'v751_periph_candidate_verified': True, 'base_frozen_source_audit': base}
+        if kernel_sha == PERIPH_V752_KERNEL_SHA:
+            v752_stage = ROOT / PERIPH_V752_BUILD
+            bm = json.loads((v752_stage / 'v752-build-manifest.json').read_bytes())
+            assert bm['version'] == '752'
+            assert bm['frozen_sources']['SweetGPU.cpp']['post_sha256'] == 'aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157'
+            assert all(v['bytes_changed'] == 0 for v in bm['frozen_sources'].values())
+            assert len(bm['frozen_objects']) == 1107 and all(v['pre_sha256'] == v['post_sha256'] for v in bm['frozen_objects'].values())
+            assert sha((v752_stage / 'kernel.v752.macho').read_bytes()) == PERIPH_V752_KERNEL_SHA
+            verify_wled_kernel(version, kernel_path(version, kernel_sha).read_bytes())
+            return {'version': version, 'audited_sources': len(config['source_hashes']), 'source_binding': config['binding'],
+                    'actual_sources_match': True, 'kernel_sha256': PERIPH_V752_KERNEL_SHA, 'diagnostic_markers_linked': True,
+                    'v740_periph_candidate_verified': True, 'v741_periph_candidate_verified': True,
+                    'v742_periph_candidate_verified': True, 'v743_periph_candidate_verified': True,
+                    'v743_r3_periph_candidate_verified': True, 'v744_periph_candidate_verified': True,
+                    'v745_periph_candidate_verified': True, 'v745_r2_periph_candidate_verified': True,
+                    'v746_periph_candidate_verified': True, 'v747_periph_candidate_verified': True, 'v748_periph_candidate_verified': True, 'v749_periph_candidate_verified': True, 'v750_periph_candidate_verified': True, 'v751_periph_candidate_verified': True, 'v752_periph_candidate_verified': True, 'base_frozen_source_audit': base}
         stage = config['stage']
         m = config['manifest']
         bm_raw = (stage / 'v740-build-manifest.json').read_bytes()
