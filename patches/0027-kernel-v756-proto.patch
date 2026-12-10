@@ -1,0 +1,1236 @@
+# v756 Patch 0027 (Offline Track B): PMI8998 SMB2 DCIN (qcom,dc-chgpth@1400) + OTG (qcom,otg@1100) Strictly Read-Only SPMI Observer
+# Target base: v755 overlay (after 0001..0026)
+# Scope: iokit/Kernel/arm/LilacPmicDcinOtgCore.h,
+#        iokit/Kernel/arm/LilacPeriphServices.cpp, iokit/Kernel/arm/test_v756_dcin_otg_proto.cpp
+# Non-frozen rebuild targets: LilacPeriphServices.arm64.cpo
+# Frozen objects touched: ZERO (0 / 1,107; SweetGPU.cpp, sweet_spmi.o & xnu/lilac-current.patch untouched)
+# Hardware safety: 100% read-only SPMI observer (sweet_spmi_read_ppid EXT_READ, 0 writes);
+#                  2 PPIDs (0x214 qcom,dc-chgpth@1400 reg=<0x1400 0x100> + 0x211 qcom,otg@1100 reg=<0x1100 0x100>),
+#                  15-pair allowlist (0x214: 0x04,0x05,0x06,0x07,0x10,0x60,0x70,0x80;
+#                  0x211: 0x04,0x05,0x09,0x10,0x40,0x52,0x53);
+#                  never accesses latched/clear IRQs (0x14/0x15/0x18/0x19) or SEC_ACCESS (0xD0);
+#                  never writes CMD_OTG/OTG_CFG/DCIN_ICL; sweetdcin=0 bypass; 3-fault fail-closed;
+#                  SWEET DCIN V756 log < 180 B.
+
+diff --git a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPeriphServices.cpp
+index f3cb0ce..0eaef06 100644
+--- a/iokit/Kernel/arm/LilacPeriphServices.cpp
++++ b/iokit/Kernel/arm/LilacPeriphServices.cpp
+@@ -37,6 +37,7 @@
+ #include "LilacPmicTypecCore.h"
+ #include "LilacPmicFlashCore.h"
+ #include "LilacPmicBatifCore.h"
++#include "LilacPmicDcinOtgCore.h"
+ 
+ extern "C" {
+ int sweet_spmi_init(void);
+@@ -237,6 +238,14 @@ lilac_v755_batif_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
+ 	return sweet_spmi_read_ppid(ppid, off, out);
+ }
+ 
++/* Strictly 100% read-only SPMI observer accessor for PMI8998 SMB2 DCIN+OTG (0 writes). */
++static int
++lilac_v756_dcin_otg_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
++{
++	if (!out || !lilac_v756_dcin_otg_reg_allowed(ppid, off)) return -1;
++	return sweet_spmi_read_ppid(ppid, off, out);
++}
++
+ class LilacHapticsService : public IOService {
+ 	OSDeclareDefaultStructors(LilacHapticsService);
+ public:
+@@ -2660,6 +2669,171 @@ LilacPmicBatifService::setProperties(OSObject *)
+ 	return kIOReturnUnsupported;
+ }
+ 
++class LilacPmicDcinOtgService : public IOService {
++	OSDeclareDefaultStructors(LilacPmicDcinOtgService);
++public:
++	bool initService(bool spmi_ready, bool enabled);
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++private:
++	struct lilac_v756_dcin_otg_state fState;
++	struct lilac_v756_dcin_otg_ops fOps;
++	IOWorkLoop *fLoop;
++	IOTimerEventSource *fTimer;
++	bool fSpmiReady;
++	bool fRunning;
++	void publishProperties(void);
++	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
++	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
++};
++
++OSDefineMetaClassAndStructors(LilacPmicDcinOtgService, IOService);
++
++void
++LilacPmicDcinOtgService::publishProperties(void)
++{
++	setProperty("bypassed", fState.bypassed);
++	setProperty("stopped", fState.stopped);
++	setProperty("diag-dcin-stage", (uint32_t)fState.diag_dcin_stage, 32);
++	setProperty("diag-otg-stage", (uint32_t)fState.diag_otg_stage, 32);
++	setProperty("poll-ok", (uint32_t)fState.poll_ok, 32);
++	setProperty("invalid-samples", (uint32_t)fState.invalid_samples, 32);
++	setProperty("oob-samples", (uint32_t)fState.oob_samples, 32);
++	if (fState.sample.valid) {
++		setProperty("dcin-ptype", (uint32_t)fState.sample.dcin_ptype, 32);
++		setProperty("dcin-psub", (uint32_t)fState.sample.dcin_psub, 32);
++		setProperty("dcin-input-sts", (uint32_t)fState.sample.dcin_input_sts, 32);
++		setProperty("dcin-wipwr-sts", (uint32_t)fState.sample.dcin_wipwr_sts, 32);
++		setProperty("dcin-int-rt-sts", (uint32_t)fState.sample.dcin_int_rt_sts, 32);
++		setProperty("dcin-adapter-allow", (uint32_t)fState.sample.dcin_adapter_allow, 32);
++		setProperty("dcin-icl-cfg", (uint32_t)fState.sample.dcin_icl_cfg, 32);
++		setProperty("dcin-aicl-opt", (uint32_t)fState.sample.dcin_aicl_opt, 32);
++		setProperty("dcin-icl-ma", (uint32_t)fState.sample.dcin_icl_ma, 32);
++		setProperty("dcin-present", fState.sample.dcin_present);
++		setProperty("dcin-aicl-en", fState.sample.dcin_aicl_en);
++		setProperty("dcin-state", lilac_v756_dcin_decode_state(
++		    fState.sample.dcin_int_rt_sts, fState.sample.dcin_input_sts));
++		setProperty("otg-valid", fState.sample.otg_valid);
++		if (fState.sample.otg_valid) {
++			setProperty("otg-ptype", (uint32_t)fState.sample.otg_ptype, 32);
++			setProperty("otg-psub", (uint32_t)fState.sample.otg_psub, 32);
++			setProperty("otg-status", (uint32_t)fState.sample.otg_status, 32);
++			setProperty("otg-int-rt-sts", (uint32_t)fState.sample.otg_int_rt_sts, 32);
++			setProperty("otg-cmd", (uint32_t)fState.sample.otg_cmd, 32);
++			setProperty("otg-ilim-cfg", (uint32_t)fState.sample.otg_ilim_cfg, 32);
++			setProperty("otg-cfg", (uint32_t)fState.sample.otg_cfg, 32);
++			setProperty("otg-ilim-ma", (uint32_t)fState.sample.otg_ilim_ma, 32);
++			setProperty("otg-enabled", fState.sample.otg_enabled);
++			setProperty("otg-boost-done", fState.sample.otg_boost_done);
++			setProperty("otg-fault", fState.sample.otg_fault);
++			setProperty("otg-state", lilac_v756_otg_decode_state(
++			    fState.sample.otg_int_rt_sts, fState.sample.otg_status, fState.sample.otg_cmd));
++		}
++	}
++}
++
++bool
++LilacPmicDcinOtgService::initService(bool spmi_ready, bool enabled)
++{
++	if (!IOService::init()) return false;
++	fSpmiReady = spmi_ready;
++	fOps.spmi_read = lilac_v756_dcin_otg_spmi_read;
++	fLoop = nullptr;
++	fTimer = nullptr;
++	fRunning = false;
++	lilac_v756_dcin_otg_init(&fState, enabled);
++	setName("pmic-dcin-otg-observer");
++	setProperty("compatible", "qcom,pmi8998-smb2-dcin-otg-observer");
++	setProperty("poll-ms", (uint32_t)LILAC_V756_DCIN_POLL_MS, 32);
++	char line[LILAC_V756_DCIN_LINE_MAX];
++	if (fState.bypassed) {
++		(void)lilac_v756_dcin_otg_format_line(&fState, line);
++		IOLog("%s\n", line);
++	} else if (fSpmiReady) {
++		auto rc = lilac_v756_dcin_otg_poll_step(&fState, &fOps, nullptr);
++		if ((rc == LILAC_V756_DCIN_OK && lilac_v756_dcin_otg_should_log(&fState)) ||
++		    rc == LILAC_V756_DCIN_NO_VALID || rc == LILAC_V756_DCIN_STOPPED) {
++			(void)lilac_v756_dcin_otg_format_line(&fState, line);
++			IOLog("%s\n", line);
++		}
++	}
++	publishProperties();
++	return true;
++}
++
++bool
++LilacPmicDcinOtgService::start(IOService *provider)
++{
++	if (!IOService::start(provider)) return false;
++	if (fState.bypassed || fState.stopped || !fSpmiReady) return true;
++	fLoop = IOWorkLoop::workLoop();
++	fTimer = IOTimerEventSource::timerEventSource(this, &LilacPmicDcinOtgService::timerFired);
++	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
++		fRunning = true;
++		fTimer->setTimeoutMS(LILAC_V756_DCIN_POLL_MS);
++	}
++	return true;
++}
++
++void
++LilacPmicDcinOtgService::timerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	auto *self = OSDynamicCast(LilacPmicDcinOtgService, owner);
++	if (!self || !self->fRunning) return;
++	auto rc = lilac_v756_dcin_otg_poll_step(&self->fState, &self->fOps, nullptr);
++	char line[LILAC_V756_DCIN_LINE_MAX];
++	if (rc == LILAC_V756_DCIN_OK) {
++		self->publishProperties();
++		if (lilac_v756_dcin_otg_should_log(&self->fState)) {
++			(void)lilac_v756_dcin_otg_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V756_DCIN_STOPPED) {
++		self->fRunning = false;
++		self->publishProperties();
++		(void)lilac_v756_dcin_otg_format_line(&self->fState, line);
++		IOLog("%s\n", line);
++		return;
++	}
++	sender->setTimeoutMS(LILAC_V756_DCIN_POLL_MS);
++}
++
++IOReturn
++LilacPmicDcinOtgService::stopPolling(OSObject *owner, void *, void *, void *, void *)
++{
++	auto *self = OSDynamicCast(LilacPmicDcinOtgService, owner);
++	if (!self) return kIOReturnBadArgument;
++	self->fRunning = false;
++	if (self->fTimer) { self->fTimer->cancelTimeout(); self->fTimer->disable(); }
++	return kIOReturnSuccess;
++}
++
++void
++LilacPmicDcinOtgService::stop(IOService *provider)
++{
++	if (fLoop && fTimer) {
++		(void)fLoop->runAction(&LilacPmicDcinOtgService::stopPolling, this);
++		fLoop->removeEventSource(fTimer);
++	}
++	IOService::stop(provider);
++}
++
++void
++LilacPmicDcinOtgService::free(void)
++{
++	OSSafeReleaseNULL(fTimer);
++	OSSafeReleaseNULL(fLoop);
++	IOService::free();
++}
++
++IOReturn
++LilacPmicDcinOtgService::setProperties(OSObject *)
++{
++	return kIOReturnUnsupported;
++}
++
+ static bool g_lilac_v740_periph_attached;
+ 
+ extern void lilac_v740_periph_services_attach(IOService *expert);
+@@ -2921,10 +3095,24 @@ lilac_v740_periph_services_attach(IOService *expert)
+ 			bi->release();
+ 		}
+ 	}
+-	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u batif=%u\n",
++	uint32_t dcin_arg = 1u;
++	(void)PE_parse_boot_argn("sweetdcin", &dcin_arg, sizeof(dcin_arg));
++	bool dcin_en = (dcin_arg != 0u);
++	bool dcin_spmi_ok = dcin_en && (sweet_spmi_init() == 0);
++	bool dcin_ok = false;
++	if (auto dc = new LilacPmicDcinOtgService) {
++		if (dc->initService(dcin_spmi_ok, dcin_en) &&
++		    dc->attach(expert) && dc->start(expert)) {
++			dc->registerService();
++			dcin_ok = true;
++		} else {
++			dc->release();
++		}
++	}
++	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u batif=%u dcin=%u\n",
+ 	    dt_ok ? 1u : 0u, hap_ok ? 1u : 0u, rgb_ok ? 1u : 0u, hall_ok ? 1u : 0u,
+ 	    tsens_ok ? 1u : 0u, cpufreq_ok ? 1u : 0u, pwr_ok ? 1u : 0u, rtc_ok ? 1u : 0u, vreg_ok ? 1u : 0u,
+-	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u);
++	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u, dcin_ok ? 1u : 0u);
+ }
+ #endif /* SWEET */
+ 
+diff --git a/iokit/Kernel/arm/LilacPmicDcinOtgCore.h b/iokit/Kernel/arm/LilacPmicDcinOtgCore.h
+new file mode 100644
+index 0000000..4c8f863
+--- /dev/null
++++ b/iokit/Kernel/arm/LilacPmicDcinOtgCore.h
+@@ -0,0 +1,599 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * v756 Non-Frozen Peripheral Prototype Core:
++ *   LilacPmicDcinOtgService -- PMI8998 SMB2 DCIN (qcom,dc-chgpth@1400) +
++ *   OTG (qcom,otg@1100) Strictly Read-Only SPMI Observer.
++ *   Architecture mirrors v741 F2 (Hall), v742 F1 (TSENS), v743 F1 (CPUFREQ),
++ *   v744 F1 (Power Telemetry), v745/v745-r2 F1 (PMIC RTC), v746 F1 (VREG),
++ *   v747 F1 (PMICGPIO), v748 F1 (VADC/ADC-TM/RRADC), v749 F1 (TEMPALARM),
++ *   v750 F1 (COINCELL), v751 F1 (REVID), v752 F1 (BCL+LMH), v753 F1 (TYPEC),
++ *   v754 F1 (FLASH), and v755 F1 (BATIF).
++ *
++ * Device-tree verified against repository assets/device-tree/dtb.img (lilac):
++ *   - Parent: /soc/qcom,spmi@800f000/qcom,pmi8998@2/qcom,qpnp-smb2
++ *     compatible = "qcom,qpnp-smb2"
++ *   - Primary DCIN: /soc/qcom,spmi@800f000/qcom,pmi8998@2/qcom,qpnp-smb2/qcom,dc-chgpth@1400
++ *     reg = <0x1400 0x100> -> SID 2 (pmi8998@2), base 0x1400 -> PPID 0x214
++ *     interrupts = <2 0x14 0 3>, <2 0x14 1 3>, <2 0x14 2 3>, <2 0x14 3 3>,
++ *                  <2 0x14 4 3>, <2 0x14 5 3>, <2 0x14 6 1>
++ *     interrupt-names = "dcin-collapse", "dcin-lt-3p6v", "dcin-uv", "dcin-ov",
++ *                       "dcin-plugin", "div2-en-dg", "dcin-icl-change"
++ *   - Companion OTG: /soc/qcom,spmi@800f000/qcom,pmi8998@2/qcom,qpnp-smb2/qcom,otg@1100
++ *     reg = <0x1100 0x100> -> SID 2 (pmi8998@2), base 0x1100 -> PPID 0x211
++ *     interrupts = <2 0x11 0 3>, <2 0x11 1 3>, <2 0x11 2 3>, <2 0x11 3 3>
++ *     interrupt-names = "otg-fail", "otg-overcurrent", "otg-oc-dis-sw-sts",
++ *                       "testmode-change-detect"
++ *   - Non-duplication: v744 reads 0x210 (CHGR) / 0x213[0x10] / 0x240-0x241 (FG3);
++ *     v753 reads 0x213 (USBIN) + 0x216 (MISC); v755 reads 0x212 (BATIF);
++ *     none of them touch PPID 0x214 or 0x211.
++ *
++ * Register map verified against upstream Linux MSM8998
++ * drivers/power/supply/qcom/smb-reg.h and qpnp-smb2.c (PMI8998 SMB2):
++ *   - PPID 0x214 (DCIN_BASE = 0x1400, 8 read-only offsets):
++ *       0x04 PERPH_TYPE_OFFSET          (QPNP peripheral type)
++ *       0x05 PERPH_SUBTYPE_OFFSET       (QPNP peripheral subtype)
++ *       0x06 DCIN_INPUT_STATUS_REG      (bit5=12V, bit4=9V_TO_12V, bit3=9V,
++ *                                        bit2=5V_TO_12V, bit1=5V_TO_9V, bit0=5V)
++ *       0x07 WIPWR_STATUS_REG           (bit4=DCIN_WIPWR_OV_DG, bit3=DIV2_EN_DG,
++ *                                        bit2=SHUTDOWN_N_LATCH, bit1=CHG_OK_PIN,
++ *                                        bit0=WIPWR_CHARGING_ENABLED)
++ *       0x10 INT_RT_STS_OFFSET          (non-clearing real-time IRQ status:
++ *                                        bit6=DCIN_ICL_CHANGE, bit5=DIV2_EN_DG,
++ *                                        bit4=DCIN_PLUGIN, bit3=DCIN_OV,
++ *                                        bit2=DCIN_UV, bit1=DCIN_LT_3P6V,
++ *                                        bit0=DCIN_COLLAPSE)
++ *       0x60 DCIN_ADAPTER_ALLOW_CFG_REG (bits[3:0]=DCIN_ADAPTER_ALLOW_MASK)
++ *       0x70 DCIN_CURRENT_LIMIT_CFG_REG (bits[7:0]=DCIN_CURRENT_LIMIT_MASK,
++ *                                        0..6000 mA, 25 mA / LSB)
++ *       0x80 DCIN_AICL_OPTIONS_CFG_REG  (bit7=SUSPEND_ON_COLLAPSE_DCIN,
++ *                                        bit6=DCIN_AICL_HDC_EN,
++ *                                        bit5=DCIN_AICL_START_AT_MAX,
++ *                                        bit4=DCIN_AICL_RERUN_EN,
++ *                                        bit3=DCIN_AICL_ADC_EN,
++ *                                        bit2=DCIN_AICL_EN)
++ *   - PPID 0x211 (OTG_BASE = 0x1100, 7 read-only offsets):
++ *       0x04 PERPH_TYPE_OFFSET          (QPNP peripheral type)
++ *       0x05 PERPH_SUBTYPE_OFFSET       (QPNP peripheral subtype)
++ *       0x09 OTG_STATUS_REG             (bit3=BOOST_SOFTSTART_DONE_BIT,
++ *                                        bits[2:0]=OTG_STATE_MASK)
++ *       0x10 INT_RT_STS_OFFSET          (non-clearing real-time IRQ status:
++ *                                        bit3=TESTMODE_CHANGE_DETECT,
++ *                                        bit2=OTG_OC_DIS_SW_STS,
++ *                                        bit1=OTG_OVERCURRENT, bit0=OTG_FAIL)
++ *       0x40 CMD_OTG_REG (read-only)    (bit0=OTG_EN_BIT)
++ *       0x52 OTG_CURRENT_LIMIT_CFG_REG  (bits[2:0]=OTG_CURRENT_LIMIT_MASK,
++ *                                        250..2000 mA, 250 mA step: (val+1)*250)
++ *       0x53 OTG_CFG_REG                (bit3=INCREASE_DFP_TIME,
++ *                                        bit2=ENABLE_OTG_IN_DEBUG_MODE,
++ *                                        bit1=OTG_EN_SRC_CFG,
++ *                                        bit0=CONCURRENT_MODE_CFG)
++ *
++ * Safety invariants:
++ *   1. 100% READ-ONLY SPMI OBSERVER: zero write callbacks; only sweet_spmi_read_ppid().
++ *   2. Strict PPID/offset allowlist (2 PPIDs 0x214/0x211, 15 read-only pairs);
++ *      latched/clear interrupt regs (0x14/0x15/0x18/0x19) and SEC_ACCESS (0xD0)
++ *      are NEVER accessed or read-cleared; CMD_OTG/OTG_CFG/DCIN_ICL are NEVER written.
++ *   3. Zero touches to frozen objects (0 / 1,107; SweetGPU.cpp, sweet_spmi.o &
++ *      xnu/lilac-current.patch untouched).
++ *   4. Boot-arg bypass: sweetdcin=0 disables SPMI probing and polling (0 reads).
++ *   5. Companion 0x211 degrades gracefully without failing primary 0x214;
++ *      3 consecutive primary faults -> fail-closed (stopped=1, 0 further SPMI reads).
++ *   6. Single-line kernel telemetry log strictly < 180 bytes.
++ */
++#ifndef LILAC_PMIC_DCIN_OTG_CORE_H
++#define LILAC_PMIC_DCIN_OTG_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#if !defined(KERNEL) && !defined(XNU_KERNEL_PRIVATE)
++#include <stdio.h>
++#else
++#include <libkern/libkern.h>
++#endif
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++    LILAC_V756_PPID_PMI8998_DCIN        = 0x214u, /* pmi8998@2/qcom,dc-chgpth@1400 */
++    LILAC_V756_PPID_PMI8998_OTG         = 0x211u, /* pmi8998@2/qcom,otg@1100 */
++
++    /* Common PMIC peripheral ID offsets */
++    LILAC_V756_PERPH_TYPE_OFF           = 0x04u,
++    LILAC_V756_PERPH_SUBTYPE_OFF        = 0x05u,
++    LILAC_V756_INT_RT_STS_OFF           = 0x10u,
++
++    /* PPID 0x214 (DCIN) strictly read-only register offsets (smb-reg.h) */
++    LILAC_V756_DCIN_INPUT_STATUS_OFF    = 0x06u,
++    LILAC_V756_DCIN_WIPWR_STATUS_OFF    = 0x07u,
++    LILAC_V756_DCIN_ADAPTER_ALLOW_OFF   = 0x60u,
++    LILAC_V756_DCIN_ICL_CFG_OFF         = 0x70u,
++    LILAC_V756_DCIN_AICL_OPT_CFG_OFF    = 0x80u,
++
++    /* PPID 0x211 (OTG) strictly read-only register offsets (smb-reg.h) */
++    LILAC_V756_OTG_STATUS_OFF           = 0x09u,
++    LILAC_V756_CMD_OTG_OFF              = 0x40u,
++    LILAC_V756_OTG_ILIM_CFG_OFF         = 0x52u,
++    LILAC_V756_OTG_CFG_OFF              = 0x53u,
++
++    /* DCIN_INPUT_STATUS_REG (0x06) bits */
++    LILAC_V756_DCIN_5V_BIT              = (1u << 0),
++    LILAC_V756_DCIN_5V_TO_9V_BIT        = (1u << 1),
++    LILAC_V756_DCIN_5V_TO_12V_BIT       = (1u << 2),
++    LILAC_V756_DCIN_9V_BIT              = (1u << 3),
++    LILAC_V756_DCIN_9V_TO_12V_BIT       = (1u << 4),
++    LILAC_V756_DCIN_12V_BIT             = (1u << 5),
++
++    /* DCIN INT_RT_STS (0x10) bits */
++    LILAC_V756_DCIN_RT_COLLAPSE_BIT     = (1u << 0),
++    LILAC_V756_DCIN_RT_LT_3P6V_BIT      = (1u << 1),
++    LILAC_V756_DCIN_RT_UV_BIT           = (1u << 2),
++    LILAC_V756_DCIN_RT_OV_BIT           = (1u << 3),
++    LILAC_V756_DCIN_RT_PLUGIN_BIT       = (1u << 4),
++    LILAC_V756_DCIN_RT_DIV2_EN_DG_BIT   = (1u << 5),
++    LILAC_V756_DCIN_RT_ICL_CHG_BIT      = (1u << 6),
++
++    /* DCIN config masks/bits */
++    LILAC_V756_DCIN_ADAPTER_ALLOW_MASK  = 0x0Fu,
++    LILAC_V756_DCIN_AICL_EN_BIT         = (1u << 2),
++    LILAC_V756_DCIN_ICL_STEP_MA         = 25u,
++    LILAC_V756_DCIN_ICL_MAX_MA          = 6000u,
++
++    /* OTG_STATUS_REG (0x09) bits */
++    LILAC_V756_OTG_STATE_MASK           = 0x07u,
++    LILAC_V756_OTG_BOOST_SS_DONE_BIT    = (1u << 3),
++
++    /* OTG INT_RT_STS (0x10) bits */
++    LILAC_V756_OTG_RT_FAIL_BIT          = (1u << 0),
++    LILAC_V756_OTG_RT_OC_BIT            = (1u << 1),
++    LILAC_V756_OTG_RT_OC_DIS_SW_BIT     = (1u << 2),
++    LILAC_V756_OTG_RT_TESTMODE_BIT      = (1u << 3),
++
++    /* CMD_OTG_REG (0x40), OTG_CURRENT_LIMIT_CFG_REG (0x52), OTG_CFG_REG (0x53) */
++    LILAC_V756_CMD_OTG_EN_BIT           = (1u << 0),
++    LILAC_V756_OTG_ILIM_MASK            = 0x07u,
++    LILAC_V756_OTG_ILIM_STEP_MA         = 250u,
++    LILAC_V756_OTG_CFG_CONCURRENT_BIT   = (1u << 0),
++    LILAC_V756_OTG_CFG_EN_SRC_BIT       = (1u << 1),
++    LILAC_V756_OTG_CFG_DEBUG_EN_BIT     = (1u << 2),
++    LILAC_V756_OTG_CFG_INC_DFP_BIT      = (1u << 3),
++
++    /* Cadence & bounds */
++    LILAC_V756_DCIN_POLL_MS             = 5000u,
++    LILAC_V756_DCIN_LOG_EVERY_N         = 6u,
++    LILAC_V756_DCIN_MAX_STREAK          = 3u,
++    LILAC_V756_DCIN_LINE_MAX            = 180u
++};
++
++enum lilac_v756_dcin_otg_rc {
++    LILAC_V756_DCIN_OK       = 0,
++    LILAC_V756_DCIN_BYPASSED = 1,
++    LILAC_V756_DCIN_NO_VALID = -1,
++    LILAC_V756_DCIN_STOPPED  = -4
++};
++
++struct lilac_v756_dcin_otg_ops {
++    int (*spmi_read)(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out);
++};
++
++struct lilac_v756_dcin_otg_sample {
++    /* Primary DCIN (PPID 0x214) */
++    uint8_t  dcin_ptype;
++    uint8_t  dcin_psub;
++    uint8_t  dcin_input_sts;
++    uint8_t  dcin_wipwr_sts;
++    uint8_t  dcin_int_rt_sts;
++    uint8_t  dcin_adapter_allow;
++    uint8_t  dcin_icl_cfg;
++    uint8_t  dcin_aicl_opt;
++    uint32_t dcin_icl_ma;
++    bool     dcin_present;
++    bool     dcin_aicl_en;
++    bool     valid;
++
++    /* Companion OTG (PPID 0x211) */
++    uint8_t  otg_ptype;
++    uint8_t  otg_psub;
++    uint8_t  otg_status;
++    uint8_t  otg_int_rt_sts;
++    uint8_t  otg_cmd;
++    uint8_t  otg_ilim_cfg;
++    uint8_t  otg_cfg;
++    uint32_t otg_ilim_ma;
++    bool     otg_enabled;
++    bool     otg_boost_done;
++    bool     otg_fault;
++    bool     otg_valid;
++};
++
++struct lilac_v756_dcin_otg_state {
++    bool     bypassed;
++    bool     stopped;
++    bool     has_valid;
++    uint8_t  diag_dcin_stage;
++    uint8_t  diag_otg_stage;
++    uint32_t bad_streak;
++    uint32_t poll_ok;
++    uint32_t invalid_samples;
++    uint32_t oob_samples;
++    uint32_t last_logged_poll;
++    uint32_t prev_ctrl_sig;
++    struct lilac_v756_dcin_otg_sample sample;
++};
++
++static inline bool
++lilac_v756_dcin_otg_reg_allowed(uint32_t ppid, uint32_t off)
++{
++    if (ppid == LILAC_V756_PPID_PMI8998_DCIN) {
++        return off == LILAC_V756_PERPH_TYPE_OFF ||
++               off == LILAC_V756_PERPH_SUBTYPE_OFF ||
++               off == LILAC_V756_DCIN_INPUT_STATUS_OFF ||
++               off == LILAC_V756_DCIN_WIPWR_STATUS_OFF ||
++               off == LILAC_V756_INT_RT_STS_OFF ||
++               off == LILAC_V756_DCIN_ADAPTER_ALLOW_OFF ||
++               off == LILAC_V756_DCIN_ICL_CFG_OFF ||
++               off == LILAC_V756_DCIN_AICL_OPT_CFG_OFF;
++    }
++    if (ppid == LILAC_V756_PPID_PMI8998_OTG) {
++        return off == LILAC_V756_PERPH_TYPE_OFF ||
++               off == LILAC_V756_PERPH_SUBTYPE_OFF ||
++               off == LILAC_V756_OTG_STATUS_OFF ||
++               off == LILAC_V756_INT_RT_STS_OFF ||
++               off == LILAC_V756_CMD_OTG_OFF ||
++               off == LILAC_V756_OTG_ILIM_CFG_OFF ||
++               off == LILAC_V756_OTG_CFG_OFF;
++    }
++    return false;
++}
++
++static inline int
++lilac_v756_dcin_otg_safe_read(const struct lilac_v756_dcin_otg_ops *ops, void *ctx,
++                              uint32_t ppid, uint32_t off, uint8_t *out)
++{
++    if (!ops || !ops->spmi_read || !out) return -1;
++    if (!lilac_v756_dcin_otg_reg_allowed(ppid, off)) return -1;
++    return ops->spmi_read(ctx, ppid, off, out);
++}
++
++static inline uint32_t
++lilac_v756_dcin_icl_ma(uint8_t raw)
++{
++    uint32_t ma = (uint32_t)raw * LILAC_V756_DCIN_ICL_STEP_MA;
++    return ma > (uint32_t)LILAC_V756_DCIN_ICL_MAX_MA ? (uint32_t)LILAC_V756_DCIN_ICL_MAX_MA : ma;
++}
++
++static inline uint32_t
++lilac_v756_otg_ilim_ma(uint8_t raw)
++{
++    return ((uint32_t)(raw & LILAC_V756_OTG_ILIM_MASK) + 1u) * LILAC_V756_OTG_ILIM_STEP_MA;
++}
++
++static inline const char *
++lilac_v756_dcin_decode_state(uint8_t rt_sts, uint8_t in_sts)
++{
++    if ((rt_sts & LILAC_V756_DCIN_RT_OV_BIT) != 0u) return "ov";
++    if ((rt_sts & LILAC_V756_DCIN_RT_COLLAPSE_BIT) != 0u) return "col";
++    if ((rt_sts & LILAC_V756_DCIN_RT_UV_BIT) != 0u) return "uv";
++    if ((rt_sts & LILAC_V756_DCIN_RT_LT_3P6V_BIT) != 0u) return "low";
++    if ((rt_sts & LILAC_V756_DCIN_RT_PLUGIN_BIT) != 0u) {
++        if ((in_sts & LILAC_V756_DCIN_12V_BIT) != 0u) return "12v";
++        if ((in_sts & LILAC_V756_DCIN_9V_TO_12V_BIT) != 0u) return "9-12v";
++        if ((in_sts & LILAC_V756_DCIN_9V_BIT) != 0u) return "9v";
++        if ((in_sts & LILAC_V756_DCIN_5V_TO_12V_BIT) != 0u) return "5-12v";
++        if ((in_sts & LILAC_V756_DCIN_5V_TO_9V_BIT) != 0u) return "5-9v";
++        if ((in_sts & LILAC_V756_DCIN_5V_BIT) != 0u) return "5v";
++        return "in";
++    }
++    return "none";
++}
++
++static inline const char *
++lilac_v756_otg_decode_state(uint8_t rt_sts, uint8_t otg_sts, uint8_t cmd_otg)
++{
++    if ((rt_sts & (LILAC_V756_OTG_RT_FAIL_BIT | LILAC_V756_OTG_RT_OC_BIT)) != 0u) {
++        return "fault";
++    }
++    if ((rt_sts & LILAC_V756_OTG_RT_OC_DIS_SW_BIT) != 0u) return "oc_dis";
++    if ((otg_sts & LILAC_V756_OTG_BOOST_SS_DONE_BIT) != 0u) return "on";
++    if ((cmd_otg & LILAC_V756_CMD_OTG_EN_BIT) != 0u ||
++        (otg_sts & LILAC_V756_OTG_STATE_MASK) != 0u) {
++        return "en";
++    }
++    return "off";
++}
++
++static inline void
++lilac_v756_dcin_otg_init(struct lilac_v756_dcin_otg_state *st, bool enabled)
++{
++    if (!st) return;
++    memset(st, 0, sizeof(*st));
++    st->bypassed = !enabled;
++}
++
++static inline uint8_t
++lilac_v756_dcin_read_primary(const struct lilac_v756_dcin_otg_ops *ops, void *ctx,
++                             struct lilac_v756_dcin_otg_sample *out)
++{
++    uint8_t ptype = 0u, psub = 0u;
++    uint8_t in_sts = 0u, wipwr = 0u, rt_sts = 0u;
++    uint8_t allow = 0u, icl = 0u, aicl = 0u;
++    if (!out) return 1u;
++
++    if (lilac_v756_dcin_otg_safe_read(ops, ctx, LILAC_V756_PPID_PMI8998_DCIN,
++                                      LILAC_V756_PERPH_TYPE_OFF, &ptype) != 0) {
++        return 1u;
++    }
++    if (lilac_v756_dcin_otg_safe_read(ops, ctx, LILAC_V756_PPID_PMI8998_DCIN,
++                                      LILAC_V756_PERPH_SUBTYPE_OFF, &psub) != 0) {
++        return 2u;
++    }
++    if (ptype == 0x00u || ptype == 0xffu || psub == 0x00u || psub == 0xffu) {
++        out->dcin_ptype = ptype;
++        out->dcin_psub = psub;
++        return 3u;
++    }
++    if (lilac_v756_dcin_otg_safe_read(ops, ctx, LILAC_V756_PPID_PMI8998_DCIN,
++                                      LILAC_V756_DCIN_INPUT_STATUS_OFF, &in_sts) != 0 ||
++        lilac_v756_dcin_otg_safe_read(ops, ctx, LILAC_V756_PPID_PMI8998_DCIN,
++                                      LILAC_V756_DCIN_WIPWR_STATUS_OFF, &wipwr) != 0 ||
++        lilac_v756_dcin_otg_safe_read(ops, ctx, LILAC_V756_PPID_PMI8998_DCIN,
++                                      LILAC_V756_INT_RT_STS_OFF, &rt_sts) != 0) {
++        return 4u;
++    }
++    if (lilac_v756_dcin_otg_safe_read(ops, ctx, LILAC_V756_PPID_PMI8998_DCIN,
++                                      LILAC_V756_DCIN_ADAPTER_ALLOW_OFF, &allow) != 0 ||
++        lilac_v756_dcin_otg_safe_read(ops, ctx, LILAC_V756_PPID_PMI8998_DCIN,
++                                      LILAC_V756_DCIN_ICL_CFG_OFF, &icl) != 0 ||
++        lilac_v756_dcin_otg_safe_read(ops, ctx, LILAC_V756_PPID_PMI8998_DCIN,
++                                      LILAC_V756_DCIN_AICL_OPT_CFG_OFF, &aicl) != 0) {
++        return 5u;
++    }
++    if (in_sts == 0xffu && wipwr == 0xffu && rt_sts == 0xffu &&
++        allow == 0xffu && icl == 0xffu && aicl == 0xffu) {
++        return 6u;
++    }
++
++    out->valid = true;
++    out->dcin_ptype = ptype;
++    out->dcin_psub = psub;
++    out->dcin_input_sts = in_sts;
++    out->dcin_wipwr_sts = wipwr;
++    out->dcin_int_rt_sts = rt_sts;
++    out->dcin_adapter_allow = allow;
++    out->dcin_icl_cfg = icl;
++    out->dcin_aicl_opt = aicl;
++    out->dcin_icl_ma = lilac_v756_dcin_icl_ma(icl);
++    out->dcin_present = (rt_sts & LILAC_V756_DCIN_RT_PLUGIN_BIT) != 0u;
++    out->dcin_aicl_en = (aicl & LILAC_V756_DCIN_AICL_EN_BIT) != 0u;
++    return 0u;
++}
++
++static inline uint8_t
++lilac_v756_otg_read_companion(const struct lilac_v756_dcin_otg_ops *ops, void *ctx,
++                              struct lilac_v756_dcin_otg_sample *out)
++{
++    uint8_t ptype = 0u, psub = 0u;
++    uint8_t st = 0u, rt_sts = 0u;
++    uint8_t cmd = 0u, ilim = 0u, cfg = 0u;
++    if (!out) return 1u;
++
++    if (lilac_v756_dcin_otg_safe_read(ops, ctx, LILAC_V756_PPID_PMI8998_OTG,
++                                      LILAC_V756_PERPH_TYPE_OFF, &ptype) != 0) {
++        return 1u;
++    }
++    if (lilac_v756_dcin_otg_safe_read(ops, ctx, LILAC_V756_PPID_PMI8998_OTG,
++                                      LILAC_V756_PERPH_SUBTYPE_OFF, &psub) != 0) {
++        return 2u;
++    }
++    if (ptype == 0x00u || ptype == 0xffu || psub == 0x00u || psub == 0xffu) {
++        out->otg_ptype = ptype;
++        out->otg_psub = psub;
++        return 3u;
++    }
++    if (lilac_v756_dcin_otg_safe_read(ops, ctx, LILAC_V756_PPID_PMI8998_OTG,
++                                      LILAC_V756_OTG_STATUS_OFF, &st) != 0 ||
++        lilac_v756_dcin_otg_safe_read(ops, ctx, LILAC_V756_PPID_PMI8998_OTG,
++                                      LILAC_V756_INT_RT_STS_OFF, &rt_sts) != 0) {
++        return 4u;
++    }
++    if (lilac_v756_dcin_otg_safe_read(ops, ctx, LILAC_V756_PPID_PMI8998_OTG,
++                                      LILAC_V756_CMD_OTG_OFF, &cmd) != 0 ||
++        lilac_v756_dcin_otg_safe_read(ops, ctx, LILAC_V756_PPID_PMI8998_OTG,
++                                      LILAC_V756_OTG_ILIM_CFG_OFF, &ilim) != 0 ||
++        lilac_v756_dcin_otg_safe_read(ops, ctx, LILAC_V756_PPID_PMI8998_OTG,
++                                      LILAC_V756_OTG_CFG_OFF, &cfg) != 0) {
++        return 5u;
++    }
++    if (st == 0xffu && rt_sts == 0xffu && cmd == 0xffu &&
++        ilim == 0xffu && cfg == 0xffu) {
++        return 6u;
++    }
++
++    out->otg_valid = true;
++    out->otg_ptype = ptype;
++    out->otg_psub = psub;
++    out->otg_status = st;
++    out->otg_int_rt_sts = rt_sts;
++    out->otg_cmd = cmd;
++    out->otg_ilim_cfg = ilim;
++    out->otg_cfg = cfg;
++    out->otg_ilim_ma = lilac_v756_otg_ilim_ma(ilim);
++    out->otg_enabled = (cmd & LILAC_V756_CMD_OTG_EN_BIT) != 0u;
++    out->otg_boost_done = (st & LILAC_V756_OTG_BOOST_SS_DONE_BIT) != 0u;
++    out->otg_fault = (rt_sts & (LILAC_V756_OTG_RT_FAIL_BIT |
++                                LILAC_V756_OTG_RT_OC_BIT)) != 0u;
++    return 0u;
++}
++
++static inline uint32_t
++lilac_v756_dcin_otg_fnv1a_byte(uint32_t h, uint8_t b)
++{
++    h ^= (uint32_t)b;
++    h *= 16777619u;
++    return h;
++}
++
++static inline uint32_t
++lilac_v756_dcin_otg_compute_ctrl_sig(const struct lilac_v756_dcin_otg_sample *s)
++{
++    uint32_t h = 2166136261u;
++    if (!s || !s->valid) return 0u;
++    h = lilac_v756_dcin_otg_fnv1a_byte(h, s->dcin_ptype);
++    h = lilac_v756_dcin_otg_fnv1a_byte(h, s->dcin_psub);
++    h = lilac_v756_dcin_otg_fnv1a_byte(h, s->dcin_input_sts);
++    h = lilac_v756_dcin_otg_fnv1a_byte(h, s->dcin_wipwr_sts);
++    h = lilac_v756_dcin_otg_fnv1a_byte(h, s->dcin_int_rt_sts);
++    h = lilac_v756_dcin_otg_fnv1a_byte(h, s->dcin_adapter_allow);
++    h = lilac_v756_dcin_otg_fnv1a_byte(h, s->dcin_icl_cfg);
++    h = lilac_v756_dcin_otg_fnv1a_byte(h, s->dcin_aicl_opt);
++    h = lilac_v756_dcin_otg_fnv1a_byte(h, s->otg_valid ? 1u : 0u);
++    if (s->otg_valid) {
++        h = lilac_v756_dcin_otg_fnv1a_byte(h, s->otg_ptype);
++        h = lilac_v756_dcin_otg_fnv1a_byte(h, s->otg_psub);
++        h = lilac_v756_dcin_otg_fnv1a_byte(h, s->otg_status);
++        h = lilac_v756_dcin_otg_fnv1a_byte(h, s->otg_int_rt_sts);
++        h = lilac_v756_dcin_otg_fnv1a_byte(h, s->otg_cmd);
++        h = lilac_v756_dcin_otg_fnv1a_byte(h, s->otg_ilim_cfg);
++        h = lilac_v756_dcin_otg_fnv1a_byte(h, s->otg_cfg);
++    }
++    return h;
++}
++
++static inline enum lilac_v756_dcin_otg_rc
++lilac_v756_dcin_otg_poll_step(struct lilac_v756_dcin_otg_state *st,
++                              const struct lilac_v756_dcin_otg_ops *ops,
++                              void *ctx)
++{
++    struct lilac_v756_dcin_otg_sample s;
++    uint8_t d_stage = 0u, o_stage = 0u;
++    if (!st) return LILAC_V756_DCIN_NO_VALID;
++    if (st->bypassed) return LILAC_V756_DCIN_BYPASSED;
++    if (st->stopped) return LILAC_V756_DCIN_STOPPED;
++    if (!ops || !ops->spmi_read) {
++        st->diag_dcin_stage = 1u;
++        st->diag_otg_stage = 1u;
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V756_DCIN_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V756_DCIN_STOPPED;
++        }
++        return LILAC_V756_DCIN_NO_VALID;
++    }
++
++    memset(&s, 0, sizeof(s));
++    d_stage = lilac_v756_dcin_read_primary(ops, ctx, &s);
++    st->diag_dcin_stage = d_stage;
++    if (d_stage != 0u) {
++        st->diag_otg_stage = 0u;
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V756_DCIN_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V756_DCIN_STOPPED;
++        }
++        return LILAC_V756_DCIN_NO_VALID;
++    }
++
++    o_stage = lilac_v756_otg_read_companion(ops, ctx, &s);
++    st->diag_otg_stage = o_stage;
++
++    st->prev_ctrl_sig = lilac_v756_dcin_otg_compute_ctrl_sig(&st->sample);
++    st->sample = s;
++    st->bad_streak = 0u;
++    st->has_valid = true;
++    st->poll_ok++;
++    return LILAC_V756_DCIN_OK;
++}
++
++static inline bool
++lilac_v756_dcin_otg_should_log(const struct lilac_v756_dcin_otg_state *st)
++{
++    if (!st || st->bypassed || st->stopped || !st->has_valid) return false;
++    if (st->poll_ok == 1u) return true;
++    if (lilac_v756_dcin_otg_compute_ctrl_sig(&st->sample) != st->prev_ctrl_sig) return true;
++    if (st->poll_ok >= st->last_logged_poll + LILAC_V756_DCIN_LOG_EVERY_N) return true;
++    return false;
++}
++
++static inline size_t
++lilac_v756_dcin_otg_format_line(struct lilac_v756_dcin_otg_state *st,
++                                char out[LILAC_V756_DCIN_LINE_MAX])
++{
++    int n = 0;
++    if (!st || !out) return 0u;
++    if (st->bypassed) {
++        n = snprintf(out, LILAC_V756_DCIN_LINE_MAX,
++                     "SWEET DCIN V756: bypassed=1 arg=sweetdcin=0");
++    } else if (st->stopped) {
++        n = snprintf(out, LILAC_V756_DCIN_LINE_MAX,
++                     "SWEET DCIN V756: stopped=1 streak=%u inv=%u oob=%u d=%u/%u",
++                     (unsigned)st->bad_streak,
++                     (unsigned)st->invalid_samples,
++                     (unsigned)st->oob_samples,
++                     (unsigned)st->diag_dcin_stage,
++                     (unsigned)st->diag_otg_stage);
++    } else if (!st->has_valid) {
++        n = snprintf(out, LILAC_V756_DCIN_LINE_MAX,
++                     "SWEET DCIN V756: ok=0 err=no_valid_dcin d=%u/%u",
++                     (unsigned)st->diag_dcin_stage,
++                     (unsigned)st->diag_otg_stage);
++    } else {
++        const char *d_str = lilac_v756_dcin_decode_state(
++            st->sample.dcin_int_rt_sts, st->sample.dcin_input_sts);
++        if (st->sample.otg_valid) {
++            const char *o_str = lilac_v756_otg_decode_state(
++                st->sample.otg_int_rt_sts, st->sample.otg_status, st->sample.otg_cmd);
++            n = snprintf(out, LILAC_V756_DCIN_LINE_MAX,
++                         "SWEET DCIN V756: ok=1 dcin=%02x/%02x rt=%02x in=%02x/%s icl=%umA aicl=%u otg=%02x/%02x rt=%02x st=%02x/%s cmd=%u ilim=%umA p=%u d=%u/%u",
++                         (unsigned)st->sample.dcin_ptype,
++                         (unsigned)st->sample.dcin_psub,
++                         (unsigned)st->sample.dcin_int_rt_sts,
++                         (unsigned)st->sample.dcin_input_sts,
++                         d_str,
++                         (unsigned)st->sample.dcin_icl_ma,
++                         st->sample.dcin_aicl_en ? 1u : 0u,
++                         (unsigned)st->sample.otg_ptype,
++                         (unsigned)st->sample.otg_psub,
++                         (unsigned)st->sample.otg_int_rt_sts,
++                         (unsigned)st->sample.otg_status,
++                         o_str,
++                         st->sample.otg_enabled ? 1u : 0u,
++                         (unsigned)st->sample.otg_ilim_ma,
++                         (unsigned)st->poll_ok,
++                         (unsigned)st->diag_dcin_stage,
++                         (unsigned)st->diag_otg_stage);
++        } else {
++            n = snprintf(out, LILAC_V756_DCIN_LINE_MAX,
++                         "SWEET DCIN V756: ok=1 dcin=%02x/%02x rt=%02x in=%02x/%s icl=%umA aicl=%u otg=na p=%u d=%u/%u",
++                         (unsigned)st->sample.dcin_ptype,
++                         (unsigned)st->sample.dcin_psub,
++                         (unsigned)st->sample.dcin_int_rt_sts,
++                         (unsigned)st->sample.dcin_input_sts,
++                         d_str,
++                         (unsigned)st->sample.dcin_icl_ma,
++                         st->sample.dcin_aicl_en ? 1u : 0u,
++                         (unsigned)st->poll_ok,
++                         (unsigned)st->diag_dcin_stage,
++                         (unsigned)st->diag_otg_stage);
++        }
++        st->last_logged_poll = st->poll_ok;
++    }
++    if (n < 0) {
++        out[0] = '\0';
++        return 0u;
++    }
++    if ((size_t)n >= LILAC_V756_DCIN_LINE_MAX) {
++        out[LILAC_V756_DCIN_LINE_MAX - 1u] = '\0';
++        return LILAC_V756_DCIN_LINE_MAX - 1u;
++    }
++    return (size_t)n;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* LILAC_PMIC_DCIN_OTG_CORE_H */
+diff --git a/iokit/Kernel/arm/test_v756_dcin_otg_proto.cpp b/iokit/Kernel/arm/test_v756_dcin_otg_proto.cpp
+new file mode 100644
+index 0000000..5f00663
+--- /dev/null
++++ b/iokit/Kernel/arm/test_v756_dcin_otg_proto.cpp
+@@ -0,0 +1,385 @@
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <map>
++
++#include "LilacPmicDcinOtgCore.h"
++
++namespace {
++
++int g_pass = 0;
++int g_fail = 0;
++
++#define CHECK(cond)                                                            \
++    do {                                                                       \
++        if (cond) {                                                            \
++            ++g_pass;                                                          \
++        } else {                                                               \
++            ++g_fail;                                                          \
++            std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond);       \
++        }                                                                      \
++    } while (0)
++
++struct FakeSpmi {
++    std::map<uint32_t, uint8_t> regs;
++    uint32_t reads = 0;
++
++    static uint32_t key(uint32_t ppid, uint32_t off) {
++        return (ppid << 16) | (off & 0xffffu);
++    }
++    void set(uint32_t ppid, uint32_t off, uint8_t val) {
++        regs[key(ppid, off)] = val;
++    }
++};
++
++int fake_spmi_read(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out) {
++    auto *f = static_cast<FakeSpmi *>(ctx);
++    if (!f || !out) return -1;
++    f->reads++;
++    auto it = f->regs.find(FakeSpmi::key(ppid, off));
++    if (it == f->regs.end()) return -1;
++    *out = it->second;
++    return 0;
++}
++
++void seed_dcin(FakeSpmi &f, uint8_t ptype, uint8_t psub,
++               uint8_t in_sts, uint8_t wipwr, uint8_t rt_sts,
++               uint8_t allow, uint8_t icl, uint8_t aicl) {
++    f.set(0x214u, 0x04u, ptype);
++    f.set(0x214u, 0x05u, psub);
++    f.set(0x214u, 0x06u, in_sts);
++    f.set(0x214u, 0x07u, wipwr);
++    f.set(0x214u, 0x10u, rt_sts);
++    f.set(0x214u, 0x60u, allow);
++    f.set(0x214u, 0x70u, icl);
++    f.set(0x214u, 0x80u, aicl);
++}
++
++void seed_otg(FakeSpmi &f, uint8_t ptype, uint8_t psub,
++              uint8_t st, uint8_t rt_sts,
++              uint8_t cmd, uint8_t ilim, uint8_t cfg) {
++    f.set(0x211u, 0x04u, ptype);
++    f.set(0x211u, 0x05u, psub);
++    f.set(0x211u, 0x09u, st);
++    f.set(0x211u, 0x10u, rt_sts);
++    f.set(0x211u, 0x40u, cmd);
++    f.set(0x211u, 0x52u, ilim);
++    f.set(0x211u, 0x53u, cfg);
++}
++
++void seed_nominal(FakeSpmi &f) {
++    f.regs.clear();
++    f.reads = 0;
++    /* Nominal PMI8998 SMB2 DCIN (absent, ICL=1500mA=0x3C, AICL en=1) +
++       OTG (disabled, ilim=500mA -> code 1) */
++    seed_dcin(f, 0x26u, 0x05u, 0x00u, 0x00u, 0x00u, 0x08u, 0x3Cu, 0x14u);
++    seed_otg(f, 0x26u, 0x02u, 0x00u, 0x00u, 0x00u, 0x01u, 0x02u);
++}
++
++void test_allowlist_and_safe_read() {
++    const uint32_t dcin_allowed[] = {
++        0x04u, 0x05u, 0x06u, 0x07u, 0x10u, 0x60u, 0x70u, 0x80u
++    };
++    const uint32_t dcin_denied[] = {
++        0x00u, 0x01u, 0x08u, 0x09u, 0x11u, 0x14u, 0x15u, 0x18u, 0x19u,
++        0x40u, 0x41u, 0x50u, 0x52u, 0x53u, 0x65u, 0x71u, 0x81u, 0xD0u, 0xFFu
++    };
++    for (uint32_t o : dcin_allowed) {
++        CHECK(lilac_v756_dcin_otg_reg_allowed(0x214u, o));
++    }
++    for (uint32_t o : dcin_denied) {
++        CHECK(!lilac_v756_dcin_otg_reg_allowed(0x214u, o));
++    }
++
++    const uint32_t otg_allowed[] = {
++        0x04u, 0x05u, 0x09u, 0x10u, 0x40u, 0x52u, 0x53u
++    };
++    const uint32_t otg_denied[] = {
++        0x00u, 0x01u, 0x06u, 0x07u, 0x08u, 0x11u, 0x14u, 0x15u, 0x18u, 0x19u,
++        0x41u, 0x50u, 0x51u, 0x54u, 0x60u, 0x70u, 0x80u, 0xD0u, 0xFFu
++    };
++    for (uint32_t o : otg_allowed) {
++        CHECK(lilac_v756_dcin_otg_reg_allowed(0x211u, o));
++    }
++    for (uint32_t o : otg_denied) {
++        CHECK(!lilac_v756_dcin_otg_reg_allowed(0x211u, o));
++    }
++
++    const uint32_t bad_ppids[] = {
++        0x000u, 0x028u, 0x210u, 0x212u, 0x213u, 0x215u, 0x216u, 0x3D3u, 0x999u
++    };
++    for (uint32_t bp : bad_ppids) {
++        CHECK(!lilac_v756_dcin_otg_reg_allowed(bp, 0x04u));
++        CHECK(!lilac_v756_dcin_otg_reg_allowed(bp, 0x10u));
++        CHECK(!lilac_v756_dcin_otg_reg_allowed(bp, 0x40u));
++        CHECK(!lilac_v756_dcin_otg_reg_allowed(bp, 0x70u));
++    }
++
++    FakeSpmi f;
++    seed_nominal(f);
++    lilac_v756_dcin_otg_ops ops{ fake_spmi_read };
++    uint8_t dummy = 0u;
++    /* Disallowed registers (latched/clear IRQs, SEC_ACCESS, unverified regs, wrong PPIDs) -> 0 SPMI reads */
++    CHECK(lilac_v756_dcin_otg_safe_read(&ops, &f, 0x214u, 0x14u, &dummy) == -1);
++    CHECK(lilac_v756_dcin_otg_safe_read(&ops, &f, 0x214u, 0x15u, &dummy) == -1);
++    CHECK(lilac_v756_dcin_otg_safe_read(&ops, &f, 0x214u, 0x18u, &dummy) == -1);
++    CHECK(lilac_v756_dcin_otg_safe_read(&ops, &f, 0x214u, 0x19u, &dummy) == -1);
++    CHECK(lilac_v756_dcin_otg_safe_read(&ops, &f, 0x214u, 0xD0u, &dummy) == -1);
++    CHECK(lilac_v756_dcin_otg_safe_read(&ops, &f, 0x214u, 0x40u, &dummy) == -1);
++    CHECK(lilac_v756_dcin_otg_safe_read(&ops, &f, 0x211u, 0x14u, &dummy) == -1);
++    CHECK(lilac_v756_dcin_otg_safe_read(&ops, &f, 0x211u, 0xD0u, &dummy) == -1);
++    CHECK(lilac_v756_dcin_otg_safe_read(&ops, &f, 0x212u, 0x10u, &dummy) == -1);
++    CHECK(lilac_v756_dcin_otg_safe_read(&ops, &f, 0x213u, 0x10u, &dummy) == -1);
++    CHECK(f.reads == 0u);
++    CHECK(lilac_v756_dcin_otg_safe_read(&ops, &f, 0x214u, 0x04u, nullptr) == -1);
++    CHECK(lilac_v756_dcin_otg_safe_read(nullptr, &f, 0x214u, 0x04u, &dummy) == -1);
++}
++
++void test_decoding() {
++    /* DCIN state decoding: ov > col > uv > low > plugin(12v..5v/in) > none */
++    CHECK(std::strcmp(lilac_v756_dcin_decode_state(0x00u, 0x00u), "none") == 0);
++    CHECK(std::strcmp(lilac_v756_dcin_decode_state(0x00u, 0x01u), "none") == 0);
++    CHECK(std::strcmp(lilac_v756_dcin_decode_state(0x10u, 0x00u), "in") == 0);
++    CHECK(std::strcmp(lilac_v756_dcin_decode_state(0x10u, 0x01u), "5v") == 0);
++    CHECK(std::strcmp(lilac_v756_dcin_decode_state(0x10u, 0x02u), "5-9v") == 0);
++    CHECK(std::strcmp(lilac_v756_dcin_decode_state(0x10u, 0x04u), "5-12v") == 0);
++    CHECK(std::strcmp(lilac_v756_dcin_decode_state(0x10u, 0x08u), "9v") == 0);
++    CHECK(std::strcmp(lilac_v756_dcin_decode_state(0x10u, 0x10u), "9-12v") == 0);
++    CHECK(std::strcmp(lilac_v756_dcin_decode_state(0x10u, 0x20u), "12v") == 0);
++    CHECK(std::strcmp(lilac_v756_dcin_decode_state(0x12u, 0x01u), "low") == 0);
++    CHECK(std::strcmp(lilac_v756_dcin_decode_state(0x14u, 0x01u), "uv") == 0);
++    CHECK(std::strcmp(lilac_v756_dcin_decode_state(0x11u, 0x01u), "col") == 0);
++    CHECK(std::strcmp(lilac_v756_dcin_decode_state(0x1Fu, 0x20u), "ov") == 0);
++
++    /* DCIN ICL scaling (25 mA / LSB, clamped at 6000 mA) */
++    CHECK(lilac_v756_dcin_icl_ma(0u) == 0u);
++    CHECK(lilac_v756_dcin_icl_ma(0x3Cu) == 1500u);
++    CHECK(lilac_v756_dcin_icl_ma(240u) == 6000u);
++    CHECK(lilac_v756_dcin_icl_ma(255u) == 6000u);
++
++    /* OTG current limit scaling ((code + 1) * 250 mA, 250..2000 mA) */
++    CHECK(lilac_v756_otg_ilim_ma(0x00u) == 250u);
++    CHECK(lilac_v756_otg_ilim_ma(0x01u) == 500u);
++    CHECK(lilac_v756_otg_ilim_ma(0x03u) == 1000u);
++    CHECK(lilac_v756_otg_ilim_ma(0x07u) == 2000u);
++    CHECK(lilac_v756_otg_ilim_ma(0xF8u) == 250u);
++
++    /* OTG state decoding: fault > oc_dis > on > en > off */
++    CHECK(std::strcmp(lilac_v756_otg_decode_state(0x00u, 0x00u, 0x00u), "off") == 0);
++    CHECK(std::strcmp(lilac_v756_otg_decode_state(0x00u, 0x00u, 0x01u), "en") == 0);
++    CHECK(std::strcmp(lilac_v756_otg_decode_state(0x00u, 0x02u, 0x00u), "en") == 0);
++    CHECK(std::strcmp(lilac_v756_otg_decode_state(0x00u, 0x0Au, 0x01u), "on") == 0);
++    CHECK(std::strcmp(lilac_v756_otg_decode_state(0x04u, 0x0Au, 0x01u), "oc_dis") == 0);
++    CHECK(std::strcmp(lilac_v756_otg_decode_state(0x02u, 0x0Au, 0x01u), "fault") == 0);
++    CHECK(std::strcmp(lilac_v756_otg_decode_state(0x01u, 0x00u, 0x00u), "fault") == 0);
++}
++
++void test_nominal_change_and_periodic_logging() {
++    FakeSpmi f;
++    seed_nominal(f);
++    lilac_v756_dcin_otg_ops ops{ fake_spmi_read };
++    lilac_v756_dcin_otg_state st;
++    lilac_v756_dcin_otg_init(&st, true);
++
++    CHECK(lilac_v756_dcin_otg_poll_step(&st, &ops, &f) == LILAC_V756_DCIN_OK);
++    CHECK(st.has_valid && st.poll_ok == 1u && st.diag_dcin_stage == 0u && st.diag_otg_stage == 0u);
++    CHECK(st.sample.valid && !st.sample.dcin_present && st.sample.dcin_aicl_en);
++    CHECK(st.sample.dcin_icl_ma == 1500u);
++    CHECK(st.sample.otg_valid && !st.sample.otg_enabled && !st.sample.otg_boost_done && !st.sample.otg_fault);
++    CHECK(st.sample.otg_ilim_ma == 500u);
++    CHECK(lilac_v756_dcin_otg_should_log(&st));
++
++    char line[LILAC_V756_DCIN_LINE_MAX];
++    size_t len = lilac_v756_dcin_otg_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V756_DCIN_LINE_MAX);
++    CHECK(std::strcmp(line,
++        "SWEET DCIN V756: ok=1 dcin=26/05 rt=00 in=00/none icl=1500mA aicl=1 otg=26/02 rt=00 st=00/off cmd=0 ilim=500mA p=1 d=0/0") == 0);
++
++    /* Unchanged state suppresses logging until 6th periodic poll */
++    for (int i = 0; i < 5; ++i) {
++        CHECK(lilac_v756_dcin_otg_poll_step(&st, &ops, &f) == LILAC_V756_DCIN_OK);
++        CHECK(!lilac_v756_dcin_otg_should_log(&st));
++    }
++    CHECK(lilac_v756_dcin_otg_poll_step(&st, &ops, &f) == LILAC_V756_DCIN_OK);
++    CHECK(lilac_v756_dcin_otg_should_log(&st));
++    len = lilac_v756_dcin_otg_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V756_DCIN_LINE_MAX);
++    CHECK(std::strstr(line, "p=7 d=0/0") != nullptr);
++
++    /* DCIN 9V plugin + ICL change triggers immediate log */
++    f.set(0x214u, 0x10u, 0x10u);
++    f.set(0x214u, 0x06u, 0x08u);
++    f.set(0x214u, 0x70u, 0x50u); /* 2000 mA */
++    CHECK(lilac_v756_dcin_otg_poll_step(&st, &ops, &f) == LILAC_V756_DCIN_OK);
++    CHECK(st.sample.dcin_present && st.sample.dcin_icl_ma == 2000u);
++    CHECK(lilac_v756_dcin_otg_should_log(&st));
++    len = lilac_v756_dcin_otg_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V756_DCIN_LINE_MAX);
++    CHECK(std::strstr(line, "rt=10 in=08/9v icl=2000mA") != nullptr);
++
++    /* OTG enabled + boost softstart done triggers immediate log */
++    f.set(0x211u, 0x40u, 0x01u);
++    f.set(0x211u, 0x09u, 0x0Bu);
++    f.set(0x211u, 0x52u, 0x03u); /* 1000 mA */
++    CHECK(lilac_v756_dcin_otg_poll_step(&st, &ops, &f) == LILAC_V756_DCIN_OK);
++    CHECK(st.sample.otg_enabled && st.sample.otg_boost_done && st.sample.otg_ilim_ma == 1000u);
++    CHECK(lilac_v756_dcin_otg_should_log(&st));
++    len = lilac_v756_dcin_otg_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V756_DCIN_LINE_MAX);
++    CHECK(std::strstr(line, "st=0b/on cmd=1 ilim=1000mA") != nullptr);
++
++    /* OTG fault triggers immediate log */
++    f.set(0x211u, 0x10u, 0x02u);
++    CHECK(lilac_v756_dcin_otg_poll_step(&st, &ops, &f) == LILAC_V756_DCIN_OK);
++    CHECK(st.sample.otg_fault);
++    CHECK(lilac_v756_dcin_otg_should_log(&st));
++    len = lilac_v756_dcin_otg_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V756_DCIN_LINE_MAX);
++    CHECK(std::strstr(line, "rt=02 st=0b/fault") != nullptr);
++
++    /* Companion OTG failure degrades gracefully to otg=na without failing primary DCIN */
++    f.regs.erase(FakeSpmi::key(0x211u, 0x04u));
++    CHECK(lilac_v756_dcin_otg_poll_step(&st, &ops, &f) == LILAC_V756_DCIN_OK);
++    CHECK(st.sample.valid && !st.sample.otg_valid && st.diag_dcin_stage == 0u && st.diag_otg_stage == 1u);
++    CHECK(lilac_v756_dcin_otg_should_log(&st));
++    len = lilac_v756_dcin_otg_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V756_DCIN_LINE_MAX);
++    CHECK(std::strstr(line, "otg=na") != nullptr && std::strstr(line, "d=0/1") != nullptr);
++
++    /* Worst-case formatting length strictly < 180 B */
++    seed_dcin(f, 0xFEu, 0xFEu, 0x04u, 0x1Fu, 0x10u, 0x0Fu, 0xFFu, 0xFFu);
++    seed_otg(f, 0xFEu, 0xFEu, 0x0Fu, 0x04u, 0x01u, 0x07u, 0x0Fu);
++    st.poll_ok = 999999u;
++    CHECK(lilac_v756_dcin_otg_poll_step(&st, &ops, &f) == LILAC_V756_DCIN_OK);
++    len = lilac_v756_dcin_otg_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V756_DCIN_LINE_MAX);
++    CHECK(std::strstr(line, "in=04/5-12v icl=6000mA aicl=1") != nullptr);
++    CHECK(std::strstr(line, "st=0f/oc_dis cmd=1 ilim=2000mA") != nullptr);
++}
++
++void test_diag_stages_and_fail_closed() {
++    FakeSpmi f;
++    lilac_v756_dcin_otg_ops ops{ fake_spmi_read };
++    lilac_v756_dcin_otg_state st;
++    lilac_v756_dcin_otg_init(&st, true);
++
++    /* DCIN Stage 1: ptype missing */
++    CHECK(lilac_v756_dcin_otg_poll_step(&st, &ops, &f) == LILAC_V756_DCIN_NO_VALID);
++    CHECK(st.diag_dcin_stage == 1u && st.bad_streak == 1u && !st.stopped);
++
++    char line[LILAC_V756_DCIN_LINE_MAX];
++    size_t len = lilac_v756_dcin_otg_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V756_DCIN_LINE_MAX);
++    CHECK(std::strstr(line, "ok=0 err=no_valid_dcin d=1/0") != nullptr);
++
++    /* DCIN Stage 2: psub missing */
++    f.set(0x214u, 0x04u, 0x26u);
++    CHECK(lilac_v756_dcin_otg_poll_step(&st, &ops, &f) == LILAC_V756_DCIN_NO_VALID);
++    CHECK(st.diag_dcin_stage == 2u && st.bad_streak == 2u && !st.stopped);
++
++    /* DCIN Stage 3: invalid ptype=0xff -> 3rd consecutive fault -> STOPPED */
++    f.set(0x214u, 0x04u, 0xFFu);
++    f.set(0x214u, 0x05u, 0x05u);
++    CHECK(lilac_v756_dcin_otg_poll_step(&st, &ops, &f) == LILAC_V756_DCIN_STOPPED);
++    CHECK(st.diag_dcin_stage == 3u && st.stopped && st.bad_streak == 3u && st.invalid_samples == 3u);
++    CHECK(!lilac_v756_dcin_otg_should_log(&st));
++
++    len = lilac_v756_dcin_otg_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V756_DCIN_LINE_MAX);
++    CHECK(std::strstr(line, "stopped=1 streak=3 inv=3") != nullptr);
++
++    /* Once stopped, 0 further SPMI reads */
++    seed_nominal(f);
++    uint32_t reads_before = f.reads;
++    CHECK(lilac_v756_dcin_otg_poll_step(&st, &ops, &f) == LILAC_V756_DCIN_STOPPED);
++    CHECK(f.reads == reads_before);
++
++    /* DCIN Stages 4, 5, 6 on fresh state */
++    lilac_v756_dcin_otg_init(&st, true);
++    f.regs.clear();
++    f.set(0x214u, 0x04u, 0x26u);
++    f.set(0x214u, 0x05u, 0x05u);
++    CHECK(lilac_v756_dcin_otg_poll_step(&st, &ops, &f) == LILAC_V756_DCIN_NO_VALID);
++    CHECK(st.diag_dcin_stage == 4u);
++
++    f.set(0x214u, 0x06u, 0x00u);
++    f.set(0x214u, 0x07u, 0x00u);
++    f.set(0x214u, 0x10u, 0x00u);
++    CHECK(lilac_v756_dcin_otg_poll_step(&st, &ops, &f) == LILAC_V756_DCIN_NO_VALID);
++    CHECK(st.diag_dcin_stage == 5u);
++
++    /* Stage 6: dead-bus all-0xff */
++    seed_dcin(f, 0x26u, 0x05u, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu);
++    CHECK(lilac_v756_dcin_otg_poll_step(&st, &ops, &f) == LILAC_V756_DCIN_STOPPED);
++    CHECK(st.diag_dcin_stage == 6u && st.stopped);
++
++    /* OTG companion stages 2..6 while primary DCIN is valid */
++    lilac_v756_dcin_otg_init(&st, true);
++    seed_nominal(f);
++    f.regs.erase(FakeSpmi::key(0x211u, 0x05u));
++    CHECK(lilac_v756_dcin_otg_poll_step(&st, &ops, &f) == LILAC_V756_DCIN_OK);
++    CHECK(st.diag_otg_stage == 2u && !st.sample.otg_valid);
++
++    f.set(0x211u, 0x05u, 0x00u);
++    CHECK(lilac_v756_dcin_otg_poll_step(&st, &ops, &f) == LILAC_V756_DCIN_OK);
++    CHECK(st.diag_otg_stage == 3u && !st.sample.otg_valid);
++
++    f.set(0x211u, 0x05u, 0x02u);
++    f.regs.erase(FakeSpmi::key(0x211u, 0x09u));
++    CHECK(lilac_v756_dcin_otg_poll_step(&st, &ops, &f) == LILAC_V756_DCIN_OK);
++    CHECK(st.diag_otg_stage == 4u && !st.sample.otg_valid);
++
++    f.set(0x211u, 0x09u, 0x00u);
++    f.regs.erase(FakeSpmi::key(0x211u, 0x40u));
++    CHECK(lilac_v756_dcin_otg_poll_step(&st, &ops, &f) == LILAC_V756_DCIN_OK);
++    CHECK(st.diag_otg_stage == 5u && !st.sample.otg_valid);
++
++    seed_otg(f, 0x26u, 0x02u, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu);
++    CHECK(lilac_v756_dcin_otg_poll_step(&st, &ops, &f) == LILAC_V756_DCIN_OK);
++    CHECK(st.diag_otg_stage == 6u && !st.sample.otg_valid);
++}
++
++void test_bypass_and_null_safety() {
++    FakeSpmi f;
++    seed_nominal(f);
++    lilac_v756_dcin_otg_ops ops{ fake_spmi_read };
++    lilac_v756_dcin_otg_state st;
++    lilac_v756_dcin_otg_init(&st, false);
++
++    CHECK(st.bypassed);
++    CHECK(lilac_v756_dcin_otg_poll_step(&st, &ops, &f) == LILAC_V756_DCIN_BYPASSED);
++    CHECK(f.reads == 0u);
++    CHECK(!lilac_v756_dcin_otg_should_log(&st));
++
++    char line[LILAC_V756_DCIN_LINE_MAX];
++    size_t len = lilac_v756_dcin_otg_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V756_DCIN_LINE_MAX);
++    CHECK(std::strcmp(line, "SWEET DCIN V756: bypassed=1 arg=sweetdcin=0") == 0);
++
++    /* Null pointer safety */
++    lilac_v756_dcin_otg_init(nullptr, true);
++    CHECK(lilac_v756_dcin_otg_poll_step(nullptr, &ops, &f) == LILAC_V756_DCIN_NO_VALID);
++    CHECK(!lilac_v756_dcin_otg_should_log(nullptr));
++    CHECK(lilac_v756_dcin_otg_format_line(nullptr, line) == 0u);
++    CHECK(lilac_v756_dcin_otg_format_line(&st, nullptr) == 0u);
++    CHECK(lilac_v756_dcin_otg_compute_ctrl_sig(nullptr) == 0u);
++
++    /* Null ops fail-closed after 3 faults */
++    lilac_v756_dcin_otg_init(&st, true);
++    CHECK(lilac_v756_dcin_otg_poll_step(&st, nullptr, nullptr) == LILAC_V756_DCIN_NO_VALID);
++    CHECK(lilac_v756_dcin_otg_poll_step(&st, nullptr, nullptr) == LILAC_V756_DCIN_NO_VALID);
++    CHECK(lilac_v756_dcin_otg_poll_step(&st, nullptr, nullptr) == LILAC_V756_DCIN_STOPPED);
++    CHECK(st.stopped);
++}
++
++} // namespace
++
++int main() {
++    test_allowlist_and_safe_read();
++    test_decoding();
++    test_nominal_change_and_periodic_logging();
++    test_diag_stages_and_fail_closed();
++    test_bypass_and_null_safety();
++    std::printf("v756_dcin_otg_proto: pass=%d fail=%d\n", g_pass, g_fail);
++    return g_fail == 0 ? 0 : 1;
++}
