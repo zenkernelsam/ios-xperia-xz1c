@@ -80,7 +80,7 @@ RE_LOOP_ACK = re.compile(r"^SWEET LOOP ACK FASTBOOT token=([0-9a-f]{16})\b")
 # 0001: Peripheral IOKit services
 RE_PERIPH_V740 = re.compile(
     r"SWEET PERIPH V740: dt_hap=(\d+) hap=(\d+) rgb=(\d+) hall=(\d+)"
-    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?(?:\s+rtc=(\d+))?(?:\s+vreg=(\d+))?(?:\s+pmicgpio=(\d+))?(?:\s+vadc=(\d+))?(?:\s+tempalarm=(\d+))?(?:\s+coincell=(\d+))?(?:\s+revid=(\d+))?(?:\s+bcl=(\d+))?(?:\s+typec=(\d+))?\b"
+    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?(?:\s+rtc=(\d+))?(?:\s+vreg=(\d+))?(?:\s+pmicgpio=(\d+))?(?:\s+vadc=(\d+))?(?:\s+tempalarm=(\d+))?(?:\s+coincell=(\d+))?(?:\s+revid=(\d+))?(?:\s+bcl=(\d+))?(?:\s+typec=(\d+))?(?:\s+flash=(\d+))?\b"
 )
 RE_HAP_SVC = re.compile(
     r"SWEET HAP SVC: ms=(\d+) vm=0x([0-9a-fA-F]+) rc=(-?\d+) total=(\d+) rl=(\d+)\b"
@@ -402,6 +402,28 @@ RE_TYPEC_V753_ERR = re.compile(
 )
 RE_CMDLINE_TYPEC_OFF = re.compile(r"(?:^|\s)sweettypec=0(?:\s|$)")
 
+# v754 F1: LilacPmicFlashService PMI8998 Camera Flash LED read-only SPMI Observer
+RE_FLASH_V754_OK = re.compile(
+    r"SWEET FLASH V754: ok=1 ptype=([0-9a-fA-F]{2}) psub=([0-9a-fA-F]{2}) "
+    r"st=([0-9a-fA-F]{2})/([0-9a-fA-F]{2})/([0-9a-fA-F]{2}) "
+    r"rt=([0-9a-fA-F]{2}) mod=(\d+) ch=([^\s]+) flt=([^\s]+) state=([^\s]+) "
+    r"ires=([0-9a-fA-F]{2}) strb=([0-9a-fA-F]+)/([0-9a-fA-F]+)/([0-9a-fA-F]+) "
+    r"p=(\d+)(?:\s+d=(\d+))?\b"
+)
+FLASH_V754_CH_VALID = frozenset({"off", "ch0", "ch1", "ch01", "ch2", "ch02", "ch12", "ch012"})
+FLASH_V754_FLT_VALID = frozenset({"ok", "rt_flt", "st2_flt", "st3_derate"})
+FLASH_V754_STATE_VALID = frozenset({"idle", "armed", "active", "ch_only", "fault"})
+RE_FLASH_V754_BYPASSED = re.compile(
+    r"SWEET FLASH V754: bypassed=1 arg=sweetflash=0\b"
+)
+RE_FLASH_V754_STOPPED = re.compile(
+    r"SWEET FLASH V754: stopped=1 streak=(\d+) inv=(\d+) oob=(\d+)(?:\s+d=(\d+))?\b"
+)
+RE_FLASH_V754_ERR = re.compile(
+    r"SWEET FLASH V754: ok=0 err=([^\s]+)(?:\s+d=(\d+))?\b"
+)
+RE_CMDLINE_FLASH_OFF = re.compile(r"(?:^|\s)sweetflash=0(?:\s|$)")
+
 # Serial completeness & line-length gate
 RE_VERMEER_STATUS = re.compile(
     r"VERMEER DEBUG: K70DBG004 events=(\d+) tx=(\d+) rx=(\d+) log=(\d+) dropped=(\d+)"
@@ -429,6 +451,7 @@ SCOPED_LINE_PREFIXES = (
     "SWEET REVID V751:",
     "SWEET BCL V752:",
     "SWEET TYPEC V753:",
+    "SWEET FLASH V754:",
     "SWEET QUIET STUB ",
     "SWEET GEOSAFEAREA ",
     "SWEET GEO:",
@@ -1773,6 +1796,197 @@ def check_typec_v753(
             "log_bypassed_confirmed": log_bypass,
             "sample_count": len(ok_samples),
             "misc_seen_count": misc_seen_count,
+            "fail_closed": fail_closed_count,
+            "inv": inv_total,
+            "oob": oob_total,
+            "max_poll": prev_poll,
+            "max_line_bytes_seen": max_line_seen,
+            "over_limit_lines": over_limit_lines,
+            "last_sample": ok_samples[-1] if ok_samples else None,
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
+def check_flash_v754(
+    boot_lines: list[tuple[int, str, bytes]],
+    *,
+    allow_bypass: bool = False,
+    max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
+) -> dict[str, Any]:
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+    flash_registered: bool | None = None
+    cmdline_bypass = False
+    log_bypass = False
+    ok_samples: list[dict[str, Any]] = []
+    stopped_events: list[dict[str, Any]] = []
+    err_events: list[dict[str, Any]] = []
+    max_line_seen = 0
+    over_limit_lines = 0
+    prev_poll = 0
+    inv_total = 0
+    oob_total = 0
+
+    for line_no, text, raw_line in boot_lines:
+        m_reg = RE_PERIPH_V740.search(text)
+        if m_reg and m_reg.group(17) is not None:
+            flash_val = int(m_reg.group(17))
+            flash_registered = flash_val == 1
+            evidence.append(_ev(line_no, text))
+            if flash_val != 1:
+                regressions.append(
+                    f"v754 F1 FLASH registration failed: flash={flash_val} at line {line_no}"
+                )
+            continue
+
+        if RE_CMDLINE_FLASH_OFF.search(text) and "SWEET FLASH V754:" not in text:
+            cmdline_bypass = True
+            evidence.append(_ev(line_no, text))
+
+        if "SWEET FLASH V754:" not in text:
+            continue
+
+        nbytes = _scoped_line_bytes(text, raw_line, "SWEET FLASH V754:")
+        if nbytes > max_line_seen:
+            max_line_seen = nbytes
+        if nbytes > max_line_bytes:
+            over_limit_lines += 1
+            regressions.append(
+                f"SWEET FLASH V754 line exceeds {max_line_bytes} B ({nbytes} B) at line {line_no}"
+            )
+
+        if RE_FLASH_V754_BYPASSED.search(text):
+            log_bypass = True
+            evidence.append(_ev(line_no, text))
+            continue
+
+        m_stop = RE_FLASH_V754_STOPPED.search(text)
+        if m_stop:
+            rec = {
+                "line": line_no,
+                "streak": int(m_stop.group(1)),
+                "inv": int(m_stop.group(2)),
+                "oob": int(m_stop.group(3)),
+            }
+            inv_total = max(inv_total, rec["inv"])
+            oob_total = max(oob_total, rec["oob"])
+            stopped_events.append(rec)
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v754 F1 FLASH fail-closed stopped streak={rec['streak']} "
+                f"inv={rec['inv']} oob={rec['oob']} at line {line_no}"
+            )
+            continue
+
+        m_err = RE_FLASH_V754_ERR.search(text)
+        if m_err:
+            err_events.append({"line": line_no, "err": m_err.group(1)})
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v754 F1 FLASH error ok=0 err={m_err.group(1)} at line {line_no}"
+            )
+            continue
+
+        m_ok = RE_FLASH_V754_OK.search(text)
+        if not m_ok:
+            evidence.append(_ev(line_no, text))
+            regressions.append(f"malformed SWEET FLASH V754 line at line {line_no}")
+            continue
+
+        ptype = int(m_ok.group(1), 16)
+        psub = int(m_ok.group(2), 16)
+        st1_hex = m_ok.group(3)
+        st2_hex = m_ok.group(4)
+        st3_hex = m_ok.group(5)
+        rt_hex = m_ok.group(6)
+        mod_val = int(m_ok.group(7))
+        ch_str = m_ok.group(8)
+        flt_str = m_ok.group(9)
+        state_str = m_ok.group(10)
+        ires_hex = m_ok.group(11)
+        strb0 = int(m_ok.group(12), 16)
+        strb1 = int(m_ok.group(13), 16)
+        strb2 = int(m_ok.group(14), 16)
+        poll = int(m_ok.group(15))
+
+        if ptype in (0x00, 0xFF) or psub in (0x00, 0xFF):
+            inv_total += 1
+            regressions.append(
+                f"SWEET FLASH V754 invalid ptype=0x{ptype:02x} psub=0x{psub:02x} at line {line_no}"
+            )
+        if mod_val not in (0, 1):
+            inv_total += 1
+            regressions.append(f"SWEET FLASH V754 invalid mod={mod_val} at line {line_no}")
+        if ch_str not in FLASH_V754_CH_VALID:
+            inv_total += 1
+            regressions.append(f"SWEET FLASH V754 invalid ch={ch_str} at line {line_no}")
+        if flt_str not in FLASH_V754_FLT_VALID:
+            inv_total += 1
+            regressions.append(f"SWEET FLASH V754 invalid flt={flt_str} at line {line_no}")
+        if state_str not in FLASH_V754_STATE_VALID:
+            inv_total += 1
+            regressions.append(f"SWEET FLASH V754 invalid state={state_str} at line {line_no}")
+        if strb0 > 0xF or strb1 > 0xF or strb2 > 0xF:
+            oob_total += 1
+            regressions.append(
+                f"SWEET FLASH V754 oob strb={strb0:x}/{strb1:x}/{strb2:x} at line {line_no}"
+            )
+
+        if poll < 1 or poll <= prev_poll:
+            regressions.append(
+                f"SWEET FLASH V754 non-monotonic poll={poll} (prev={prev_poll}) at line {line_no}"
+            )
+        prev_poll = max(prev_poll, poll)
+
+        rec = {
+            "line": line_no,
+            "ptype": f"{ptype:02x}",
+            "psub": f"{psub:02x}",
+            "st": f"{st1_hex}/{st2_hex}/{st3_hex}",
+            "rt": rt_hex,
+            "mod": mod_val,
+            "ch": ch_str,
+            "flt": flt_str,
+            "state": state_str,
+            "ires": ires_hex,
+            "strb": f"{strb0:x}/{strb1:x}/{strb2:x}",
+            "poll": poll,
+        }
+        ok_samples.append(rec)
+        evidence.append(_ev(line_no, text))
+
+    fail_closed_count = len(stopped_events) + len(err_events)
+    bypassed = cmdline_bypass or log_bypass
+    if bypassed:
+        if cmdline_bypass and not log_bypass:
+            regressions.append(
+                "sweetflash=0 set in boot-args but missing "
+                "'SWEET FLASH V754: bypassed=1 arg=sweetflash=0' confirmation"
+            )
+        if ok_samples:
+            regressions.append(
+                f"v754 F1 FLASH bypass violated: observed {len(ok_samples)} 'ok=1' "
+                f"SPMI poll line(s) while sweetflash=0 active"
+            )
+        if not allow_bypass:
+            regressions.append("v754 F1 FLASH bypassed via 'sweetflash=0'")
+    else:
+        if not ok_samples and fail_closed_count == 0:
+            regressions.append(
+                "missing 'SWEET FLASH V754: ok=1 ...' read-only SPMI Observer telemetry line"
+            )
+
+    return {
+        "name": "flash_v754",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "flash_registered": flash_registered,
+            "flash_bypassed": bypassed,
+            "cmdline_sweetflash_zero": cmdline_bypass,
+            "log_bypassed_confirmed": log_bypass,
+            "sample_count": len(ok_samples),
             "fail_closed": fail_closed_count,
             "inv": inv_total,
             "oob": oob_total,
@@ -4243,6 +4457,7 @@ def verify_log_bytes(
     min_v751_revid_domains: int = 1,
     allow_v752_bcl_bypass: bool = False,
     allow_v753_typec_bypass: bool = False,
+    allow_v754_flash_bypass: bool = False,
 ) -> dict[str, Any]:
     lines = _extract_lines(raw_bytes)
     window = _detect_window(lines, token)
@@ -4389,6 +4604,13 @@ def verify_log_bytes(
             max_line_bytes=max_line_bytes,
         )
 
+    if "v754-flash" in modes:
+        checks["flash_v754"] = check_flash_v754(
+            boot_lines,
+            allow_bypass=allow_v754_flash_bypass,
+            max_line_bytes=max_line_bytes,
+        )
+
     checks["serial_integrity"] = check_serial_integrity(
         boot_lines,
         live_lines,
@@ -4465,7 +4687,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src.add_argument("--run-dir", type=Path, help="Trial directory containing cycle-01/serial.raw.log")
     p.add_argument(
         "--mode",
-        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all", "v747-pmicgpio", "v747-all", "v748-vadc", "v748-all", "v749-tempalarm", "v749-all", "v750-coincell", "v750-all", "v751-revid", "v751-all", "v752-bcl", "v752-all", "v753-typec", "v753-all"),
+        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all", "v747-pmicgpio", "v747-all", "v748-vadc", "v748-all", "v749-tempalarm", "v749-all", "v750-coincell", "v750-all", "v751-revid", "v751-all", "v752-bcl", "v752-all", "v753-typec", "v753-all", "v754-flash", "v754-all"),
         default="both",
         help="Verification mode (default: both)",
     )
@@ -4519,6 +4741,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Shorthand to include v753 F1 PMI8998 SMB2 USBIN / Type-C telemetry check (upgrades default mode to v753-all)",
     )
+    p.add_argument(
+        "--v754",
+        action="store_true",
+        help="Shorthand to include v754 F1 PMI8998 Camera Flash LED telemetry check (upgrades default mode to v754-all)",
+    )
     p.add_argument("--token", help="Optional 16-hex boot token to strictly bind LIVE..ACK")
     p.add_argument("--output", type=Path, help="Write full JSON report to this path")
     p.add_argument("--max-line-bytes", type=int, default=DEFAULT_MAX_LINE_BYTES)
@@ -4563,6 +4790,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-v751-revid-domains", type=int, default=1)
     p.add_argument("--allow-v752-bcl-bypass", action="store_true")
     p.add_argument("--allow-v753-typec-bypass", action="store_true")
+    p.add_argument("--allow-v754-flash-bypass", action="store_true")
     return p
 
 
@@ -4636,6 +4864,10 @@ def main(argv: list[str] | None = None) -> int:
         modes = ("v753-typec",)
     elif args.mode == "v753-all":
         modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec")
+    elif args.mode == "v754-flash":
+        modes = ("v754-flash",)
+    elif args.mode == "v754-all":
+        modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash")
     else:
         modes = (args.mode,)
     if args.v744:
@@ -4688,6 +4920,11 @@ def main(argv: list[str] | None = None) -> int:
             modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec")
         elif "v753-typec" not in modes:
             modes = tuple(list(modes) + ["v753-typec"])
+    if args.v754:
+        if args.mode == "both":
+            modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash")
+        elif "v754-flash" not in modes:
+            modes = tuple(list(modes) + ["v754-flash"])
     quiet_targets = tuple(t.strip() for t in args.quiet_targets.split(",") if t.strip())
     raw_bytes = log_path.read_bytes()
 
@@ -4733,6 +4970,7 @@ def main(argv: list[str] | None = None) -> int:
         min_v751_revid_domains=args.min_v751_revid_domains,
         allow_v752_bcl_bypass=args.allow_v752_bcl_bypass,
         allow_v753_typec_bypass=args.allow_v753_typec_bypass,
+        allow_v754_flash_bypass=args.allow_v754_flash_bypass,
     )
 
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
