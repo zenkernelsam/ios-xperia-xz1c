@@ -1,0 +1,3681 @@
+{
+  "verifier": "verify_v740_live_suite.py",
+  "schema_version": 1,
+  "verdict": "PASS",
+  "summary": {
+    "rounds_passed": 2,
+    "rounds_failed": 0,
+    "rounds_total": 2
+  },
+  "rounds": {
+    "ramcpu_v740": {
+      "round": "ramcpu_v740",
+      "verdict": "PASS",
+      "run_dir": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\wave15-v756-f1-20261210-164513",
+      "log_path": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\wave15-v756-f1-20261210-164513\\cycle-01\\serial.raw.log",
+      "log_bytes": 329008,
+      "log_sha256": "a57fb216d975374dcdbf6335de047bd8426c49165e0be0a96d7af5b980a21b18",
+      "token": "8f5f0517b7f48f3b",
+      "results_result": "PASS",
+      "results_reason": "GOALS_STABLE",
+      "final_state": null,
+      "gallium_lines": 0,
+      "dropped_zero": true,
+      "dropped_line": "VERMEER DEBUG: K70DBG004 events=3891 tx=324713 rx=36 log=324713 dropped=0",
+      "v740_periph_report": {
+        "verifier": "v740_periph_verifier.py",
+        "schema_version": 1,
+        "verdict": "PASS",
+        "modes": [
+          "v740-periph",
+          "v741",
+          "v742-tsens",
+          "v743-cpufreq",
+          "v744-pwrtele",
+          "v745-pmicrtc",
+          "v746-vreg",
+          "v747-pmicgpio",
+          "v748-vadc",
+          "v749-tempalarm",
+          "v750-coincell",
+          "v751-revid",
+          "v752-bcl",
+          "v753-typec",
+          "v754-flash",
+          "v755-batif",
+          "v756-dcin"
+        ],
+        "log_path": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\wave15-v756-f1-20261210-164513\\cycle-01\\serial.raw.log",
+        "log_sha256": "a57fb216d975374dcdbf6335de047bd8426c49165e0be0a96d7af5b980a21b18",
+        "log_bytes": 329008,
+        "total_lines": 5165,
+        "window": {
+          "mode": "live_to_ack",
+          "token": "8f5f0517b7f48f3b",
+          "live_line": 342,
+          "ack_line": 5095
+        },
+        "summary": {
+          "passed": 22,
+          "failed": 0,
+          "skipped": 0,
+          "total": 22
+        },
+        "checks": {
+          "periph_iokit_services": {
+            "name": "periph_iokit_services",
+            "status": "PASS",
+            "metrics": {
+              "registration": {
+                "dt_hap": 1,
+                "hap": 1,
+                "rgb": 1,
+                "hall": 1,
+                "tsens": 1
+              },
+              "haptics_probe_count": 0,
+              "rgb_probe_count": 0,
+              "dt_haptics_miss_count": 0
+            },
+            "evidence": [
+              {
+                "line": 183,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              }
+            ],
+            "regressions": []
+          },
+          "backlight_v740": {
+            "name": "backlight_v740",
+            "status": "PASS",
+            "metrics": {
+              "registered": true,
+              "range_max": 2048,
+              "ceiling": 2048,
+              "observed_sinks": [
+                3
+              ],
+              "sinks7_accepted": false,
+              "sinks_accepted": true,
+              "selftest_steps": 2,
+              "wled_samples": 0,
+              "set_properties_count": 1,
+              "fade_transitions": 0,
+              "zero_duty_off_observed": false,
+              "off_to_wake_transitions": 0
+            },
+            "evidence": [
+              {
+                "line": 346,
+                "text": "SWEET BACKLIGHT: selftest dim target=1024 res=7 duty0=1024 duty1=1024 fault=0 enabled=1 sinks=3 modulators=3 poison=0"
+              },
+              {
+                "line": 347,
+                "text": "SWEET BACKLIGHT: selftest restore target=1989 res=7 duty0=1989 duty1=1989 fault=0 enabled=1 sinks=3 modulators=3 poison=0"
+              },
+              {
+                "line": 348,
+                "text": "SWEET BACKLIGHT: AppleARMBacklight registered service=0xfffffff6123c0100 range=0..2048 value=1989 ceiling=2048 min=16 epoch=1"
+              },
+              {
+                "line": 1906,
+                "text": "SWEET BACKLIGHT: setProperties brightness=1024 mapped_duty=1024 level=1024 has_level=1 fade=0 rc=0x0 duty0=1024 duty1=1024 fault=0 poison=0"
+              }
+            ],
+            "regressions": []
+          },
+          "sweet_battery_v740": {
+            "name": "sweet_battery_v740",
+            "status": "PASS",
+            "metrics": {
+              "measured_count": 1,
+              "smb2_diag_count": 1,
+              "inhibit_charge_full1_verified": true,
+              "latest_percent": 100,
+              "latest_st1": "0x46",
+              "latest_st2": "0x80",
+              "latest_full": 1,
+              "latest_smb2": {
+                "st3": "0x00",
+                "st4": "0x00",
+                "st7": "0x00",
+                "cfg2": "0x00"
+              }
+            },
+            "evidence": [
+              {
+                "line": 168,
+                "text": "SWEET BATTERY: PMI8998 FG3 / measured MSOC, 100% 4212mV -38mA current-valid=1 temperature=3210 temp-valid=1 external=1 charging=0 full=1 usb=0x10 st1=0x46 st2=0x80 rev=2 ibat_raw=0x004e"
+              },
+              {
+                "line": 169,
+                "text": "SWEET BATTERY SMB2: st3=0x00 st4=0x00 st7=0x00 cfg2=0x00"
+              }
+            ],
+            "regressions": []
+          },
+          "touch_rmi4_v740": {
+            "name": "touch_rmi4_v740",
+            "status": "PASS",
+            "metrics": {
+              "fast_boot_sweep_skipped": true,
+              "debug_sweep_line_count": 0,
+              "poll_ms": 8,
+              "idle_skip": 1,
+              "hb_skip": 12,
+              "estimated_active_hz": 102.0,
+              "controller_ready": true
+            },
+            "evidence": [
+              {
+                "line": 3726,
+                "text": "SWEET RMI4: fast-boot sweep skipped (sweetrmi4dbg=0)"
+              },
+              {
+                "line": 3739,
+                "text": "SWEET RMI4: F12 page=0 max=719x1279 obj=10 bytes=8"
+              },
+              {
+                "line": 3740,
+                "text": "SWEET RMI4: v740 poll_ms=8 idle_skip=1 hb_skip=12"
+              }
+            ],
+            "regressions": []
+          },
+          "display_bl_sync_v741": {
+            "name": "display_bl_sync_v741",
+            "status": "PASS",
+            "metrics": {
+              "blsync_bypassed": false,
+              "display_off_events": 0,
+              "display_on_events": 1,
+              "sync_events": 0,
+              "sleep_sync_ok": 0,
+              "wake_sync_ok": 0,
+              "max_sleeps": 0,
+              "max_wakes": 0,
+              "max_faults": 0,
+              "uncertain_events": 0,
+              "sleep_wake_cycle_verified": false
+            },
+            "evidence": [
+              {
+                "line": 1763,
+                "text": "SWEET FB: display on"
+              }
+            ],
+            "regressions": []
+          },
+          "hall_live_poll_v741": {
+            "name": "hall_live_poll_v741",
+            "status": "PASS",
+            "metrics": {
+              "hall_registered": true,
+              "transition_events": 0,
+              "stopped_events": 0,
+              "bad_cfg_values": [],
+              "latest_lid_closed": null,
+              "max_transitions": 0,
+              "max_poll_ok": 0
+            },
+            "evidence": [
+              {
+                "line": 183,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              }
+            ],
+            "regressions": []
+          },
+          "tsens_v742": {
+            "name": "tsens_v742",
+            "status": "PASS",
+            "metrics": {
+              "tsens_registered": true,
+              "tsens_bypassed": false,
+              "cmdline_sweettsens_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 25,
+              "fail_closed": 0,
+              "tsens0_ready": true,
+              "tsens1_ready": true,
+              "tsens0_max_zones": 12,
+              "tsens1_max_zones": 8,
+              "total_zones": 20,
+              "min_valid_zones_observed": 20,
+              "max_valid_zones_observed": 20,
+              "cpu_max_c": 42.7,
+              "gpu_max_c": 36.9,
+              "soc_max_c": 42.7,
+              "min_temp_c_observed": 33.1,
+              "max_temp_c_observed": 42.7,
+              "all_temps_in_window": true,
+              "max_poll": 155,
+              "max_invalid_samples": 0,
+              "max_oob_samples": 0,
+              "max_line_bytes": 89,
+              "over_limit_lines": 0
+            },
+            "evidence": [
+              {
+                "line": 124,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=35.3 gpu=33.1 max=35.3 hw=2.2/2.2 poll=1 inv=0 oob=0"
+              },
+              {
+                "line": 183,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 795,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=38.8 gpu=33.7 max=38.8 hw=2.2/2.2 poll=6 inv=0 oob=0"
+              },
+              {
+                "line": 1164,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=40.8 gpu=35.0 max=40.8 hw=2.2/2.2 poll=11 inv=0 oob=0"
+              },
+              {
+                "line": 1957,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=41.4 gpu=35.9 max=41.4 hw=2.2/2.2 poll=21 inv=0 oob=0"
+              },
+              {
+                "line": 2488,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=42.1 gpu=36.6 max=42.1 hw=2.2/2.2 poll=31 inv=0 oob=0"
+              },
+              {
+                "line": 2743,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=42.7 gpu=36.9 max=42.7 hw=2.2/2.2 poll=41 inv=0 oob=0"
+              },
+              {
+                "line": 2856,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=39.8 gpu=36.6 max=39.8 hw=2.2/2.2 poll=45 inv=0 oob=0"
+              },
+              {
+                "line": 3122,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=42.1 gpu=36.6 max=42.1 hw=2.2/2.2 poll=52 inv=0 oob=0"
+              },
+              {
+                "line": 3951,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=42.7 gpu=36.9 max=42.7 hw=2.2/2.2 poll=62 inv=0 oob=0"
+              },
+              {
+                "line": 4120,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=40.4 gpu=36.9 max=40.4 hw=2.2/2.2 poll=66 inv=0 oob=0"
+              },
+              {
+                "line": 4176,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=42.7 gpu=36.6 max=42.7 hw=2.2/2.2 poll=69 inv=0 oob=0"
+              },
+              {
+                "line": 4202,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=40.4 gpu=36.9 max=40.4 hw=2.2/2.2 poll=72 inv=0 oob=0"
+              },
+              {
+                "line": 4307,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=40.8 gpu=36.9 max=40.8 hw=2.2/2.2 poll=82 inv=0 oob=0"
+              },
+              {
+                "line": 4378,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=38.8 gpu=36.6 max=38.8 hw=2.2/2.2 poll=88 inv=0 oob=0"
+              },
+              {
+                "line": 4464,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=42.4 gpu=36.6 max=42.4 hw=2.2/2.2 poll=91 inv=0 oob=0"
+              },
+              {
+                "line": 4498,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=40.1 gpu=36.6 max=40.1 hw=2.2/2.2 poll=93 inv=0 oob=0"
+              },
+              {
+                "line": 4507,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=42.1 gpu=36.9 max=42.1 hw=2.2/2.2 poll=94 inv=0 oob=0"
+              },
+              {
+                "line": 4515,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=40.1 gpu=36.9 max=40.1 hw=2.2/2.2 poll=95 inv=0 oob=0"
+              },
+              {
+                "line": 4603,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=40.8 gpu=36.9 max=40.8 hw=2.2/2.2 poll=105 inv=0 oob=0"
+              },
+              {
+                "line": 4641,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=38.8 gpu=36.6 max=38.8 hw=2.2/2.2 poll=113 inv=0 oob=0"
+              },
+              {
+                "line": 4676,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=40.8 gpu=36.6 max=40.8 hw=2.2/2.2 poll=122 inv=0 oob=0"
+              },
+              {
+                "line": 4992,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=40.8 gpu=36.6 max=40.8 hw=2.2/2.2 poll=132 inv=0 oob=0"
+              },
+              {
+                "line": 5008,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=38.5 gpu=36.6 max=38.5 hw=2.2/2.2 poll=138 inv=0 oob=0"
+              },
+              {
+                "line": 5049,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=37.6 gpu=35.9 max=37.6 hw=2.2/2.2 poll=148 inv=0 oob=0"
+              },
+              {
+                "line": 5082,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=39.8 gpu=36.3 max=39.8 hw=2.2/2.2 poll=155 inv=0 oob=0"
+              }
+            ],
+            "regressions": []
+          },
+          "cpufreq_v743": {
+            "name": "cpufreq_v743",
+            "status": "PASS",
+            "metrics": {
+              "cpufreq_registered": true,
+              "cpufreq_bypassed": false,
+              "cmdline_sweetcpufreq_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 6,
+              "fail_closed": 0,
+              "total_clusters": 2,
+              "min_valid_clusters_observed": 2,
+              "max_valid_clusters_observed": 2,
+              "pwr_min_mhz": 1555,
+              "pwr_max_mhz": 1555,
+              "perf_min_mhz": 614,
+              "perf_max_mhz": 614,
+              "max_poll": 31,
+              "max_line_bytes_seen": 101,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 5059,
+                "valid": 2,
+                "total": 2,
+                "pwr_mhz": 1555,
+                "pwr_l": 81,
+                "pwr_d": 1,
+                "perf_mhz": 614,
+                "perf_l": 32,
+                "perf_d": 1,
+                "lock_mask": 3,
+                "poll": 31,
+                "inv": 0,
+                "oob": 0
+              }
+            },
+            "evidence": [
+              {
+                "line": 125,
+                "text": "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1555MHz(L=81,d=1) perf=614MHz(L=32,d=1) lock=3 poll=1 inv=0 oob=0"
+              },
+              {
+                "line": 183,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 2487,
+                "text": "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1555MHz(L=81,d=1) perf=614MHz(L=32,d=1) lock=3 poll=7 inv=0 oob=0"
+              },
+              {
+                "line": 3682,
+                "text": "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1555MHz(L=81,d=1) perf=614MHz(L=32,d=1) lock=3 poll=13 inv=0 oob=0"
+              },
+              {
+                "line": 4463,
+                "text": "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1555MHz(L=81,d=1) perf=614MHz(L=32,d=1) lock=3 poll=19 inv=0 oob=0"
+              },
+              {
+                "line": 4660,
+                "text": "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1555MHz(L=81,d=1) perf=614MHz(L=32,d=1) lock=3 poll=25 inv=0 oob=0"
+              },
+              {
+                "line": 5059,
+                "text": "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1555MHz(L=81,d=1) perf=614MHz(L=32,d=1) lock=3 poll=31 inv=0 oob=0"
+              }
+            ],
+            "regressions": []
+          },
+          "pwrtele_v744": {
+            "name": "pwrtele_v744",
+            "status": "PASS",
+            "metrics": {
+              "pwr_registered": true,
+              "pwrtele_bypassed": false,
+              "cmdline_sweetpwrtele_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 15,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "total_domains": 3,
+              "min_valid_domains_observed": 2,
+              "max_valid_domains_observed": 3,
+              "pon_samples": 15,
+              "smb_samples": 15,
+              "fg_samples": 4,
+              "vbat_min_mv": 3516,
+              "vbat_max_mv": 4578,
+              "max_poll": 32,
+              "max_line_bytes_seen": 101,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 5084,
+                "mask": 7,
+                "valid_domains": 3,
+                "pon_valid": true,
+                "smb_valid": true,
+                "fg_valid": true,
+                "poll": 32,
+                "pon_reason1": 3,
+                "warm_reset1": 0,
+                "pon_route": 6,
+                "smb2_st1": 70,
+                "smb2_st2": 0,
+                "smb2_st3": 0,
+                "smb2_st4": 0,
+                "smb2_st7": 0,
+                "smb2_cfg2": 195,
+                "usbin_rt": 16,
+                "soc_pct": 100,
+                "vbat_mv": 4578,
+                "ibat_ma": 1874
+              }
+            },
+            "evidence": [
+              {
+                "line": 153,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=na p=1"
+              },
+              {
+                "line": 183,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 1172,
+                "text": "SWEET PWRTELE V744: ok=1 m=7 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=100%/3766mV/-6125mA p=3"
+              },
+              {
+                "line": 1567,
+                "text": "SWEET PWRTELE V744: ok=1 m=7 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=100%/3516mV/-5000mA p=4"
+              },
+              {
+                "line": 1961,
+                "text": "SWEET PWRTELE V744: ok=1 m=7 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=100%/4016mV/749mA p=5"
+              },
+              {
+                "line": 2264,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=na p=6"
+              },
+              {
+                "line": 3539,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=na p=12"
+              },
+              {
+                "line": 4346,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=na p=18"
+              },
+              {
+                "line": 4465,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/00/00/00/00/c3 u=10 fg=na p=19"
+              },
+              {
+                "line": 4598,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=na p=21"
+              },
+              {
+                "line": 4634,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/00/00/00/00/c3 u=10 fg=na p=23"
+              },
+              {
+                "line": 4664,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=na p=25"
+              },
+              {
+                "line": 4991,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/00/00/00/00/c3 u=10 fg=na p=27"
+              },
+              {
+                "line": 5022,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=na p=29"
+              },
+              {
+                "line": 5047,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/00/00/00/00/c3 u=10 fg=na p=30"
+              },
+              {
+                "line": 5084,
+                "text": "SWEET PWRTELE V744: ok=1 m=7 pon=0x03/0x00/0x06 smb=46/00/00/00/00/c3 u=10 fg=100%/4578mV/1874mA p=32"
+              }
+            ],
+            "regressions": []
+          },
+          "pmicrtc_v745": {
+            "name": "pmicrtc_v745",
+            "status": "PASS",
+            "metrics": {
+              "rtc_registered": true,
+              "pmicrtc_bypassed": false,
+              "cmdline_sweetpmicrtc_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 6,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "total_domains": 2,
+              "min_valid_domains_observed": 2,
+              "max_valid_domains_observed": 2,
+              "rtc_samples": 6,
+              "alm_samples": 6,
+              "rtc_min_sec": 3262201,
+              "rtc_max_sec": 3262351,
+              "drift_min_s": 0,
+              "drift_max_s": 0,
+              "stalled_samples": 0,
+              "max_poll": 31,
+              "max_line_bytes_seen": 102,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 5061,
+                "mask": 3,
+                "valid_domains": 2,
+                "rtc_valid": true,
+                "alm_valid": true,
+                "poll": 31,
+                "rtc_sec": 3262351,
+                "rtc_en": 1,
+                "drift_s": 0,
+                "stale": 0,
+                "alm_en": 0,
+                "alm_fired": 0,
+                "alm_sec": 0
+              }
+            },
+            "evidence": [
+              {
+                "line": 171,
+                "text": "SWEET PMICRTC V745: ok=1 m=3 rtc=3262201 en=1 drift=+0 stale=0 alm=0/0/0 p=1 d=r0:07/01/80,a0:07/03/01"
+              },
+              {
+                "line": 183,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 2491,
+                "text": "SWEET PMICRTC V745: ok=1 m=3 rtc=3262231 en=1 drift=+0 stale=0 alm=0/0/0 p=7"
+              },
+              {
+                "line": 3683,
+                "text": "SWEET PMICRTC V745: ok=1 m=3 rtc=3262261 en=1 drift=+0 stale=0 alm=0/0/0 p=13"
+              },
+              {
+                "line": 4466,
+                "text": "SWEET PMICRTC V745: ok=1 m=3 rtc=3262291 en=1 drift=+0 stale=0 alm=0/0/0 p=19"
+              },
+              {
+                "line": 4665,
+                "text": "SWEET PMICRTC V745: ok=1 m=3 rtc=3262321 en=1 drift=+0 stale=0 alm=0/0/0 p=25"
+              },
+              {
+                "line": 5061,
+                "text": "SWEET PMICRTC V745: ok=1 m=3 rtc=3262351 en=1 drift=+0 stale=0 alm=0/0/0 p=31"
+              }
+            ],
+            "regressions": []
+          },
+          "vreg_v746": {
+            "name": "vreg_v746",
+            "status": "PASS",
+            "metrics": {
+              "vreg_registered": true,
+              "vreg_bypassed": false,
+              "cmdline_sweetvreg_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 6,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "total_domains": 3,
+              "min_valid_domains_observed": 3,
+              "max_valid_domains_observed": 3,
+              "ibb_samples": 6,
+              "lab_samples": 6,
+              "s10_samples": 6,
+              "s13_samples": 6,
+              "s1_samples": 6,
+              "ibb_min_mv": 5600,
+              "ibb_max_mv": 5600,
+              "lab_min_mv": 5600,
+              "lab_max_mv": 5600,
+              "max_poll": 31,
+              "max_line_bytes_seen": 86,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 5065,
+                "mask": 7,
+                "valid_domains": 3,
+                "ibb_valid": true,
+                "lab_valid": true,
+                "s10_valid": true,
+                "s13_valid": true,
+                "s1_valid": true,
+                "poll": 31,
+                "ibb_en": 1,
+                "ibb_ok": 1,
+                "ibb_mv": 5600,
+                "lab_en": 0,
+                "lab_ok": 1,
+                "lab_mv": 5600,
+                "s10_en": 1,
+                "s10_ok": 1,
+                "s13_en": 1,
+                "s13_ok": 1,
+                "s1_en": 1,
+                "s1_ok": 1
+              }
+            },
+            "evidence": [
+              {
+                "line": 172,
+                "text": "SWEET VREG V746: ok=1 m=7 ibb=1/1/5600 lab=0/1/5600 s10=1/1 s13=1/1 s1=1/1 p=1 d=0/0/0"
+              },
+              {
+                "line": 183,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 2494,
+                "text": "SWEET VREG V746: ok=1 m=7 ibb=1/1/5600 lab=0/1/5600 s10=1/1 s13=1/1 s1=1/1 p=7"
+              },
+              {
+                "line": 3685,
+                "text": "SWEET VREG V746: ok=1 m=7 ibb=1/1/5600 lab=0/1/5600 s10=1/1 s13=1/1 s1=1/1 p=13"
+              },
+              {
+                "line": 4468,
+                "text": "SWEET VREG V746: ok=1 m=7 ibb=1/1/5600 lab=0/1/5600 s10=1/1 s13=1/1 s1=1/1 p=19"
+              },
+              {
+                "line": 4670,
+                "text": "SWEET VREG V746: ok=1 m=7 ibb=1/1/5600 lab=0/1/5600 s10=1/1 s13=1/1 s1=1/1 p=25"
+              },
+              {
+                "line": 5065,
+                "text": "SWEET VREG V746: ok=1 m=7 ibb=1/1/5600 lab=0/1/5600 s10=1/1 s13=1/1 s1=1/1 p=31"
+              }
+            ],
+            "regressions": []
+          },
+          "pmicgpio_v747": {
+            "name": "pmicgpio_v747",
+            "status": "PASS",
+            "metrics": {
+              "pmicgpio_registered": true,
+              "pmicgpio_bypassed": false,
+              "cmdline_sweetpmicgpio_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 6,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "total_domains": 2,
+              "min_valid_domains_observed": 2,
+              "max_valid_domains_observed": 2,
+              "g5_samples": 6,
+              "g6_samples": 6,
+              "g20_samples": 6,
+              "g21_samples": 6,
+              "i1_samples": 6,
+              "i5_samples": 6,
+              "max_poll": 31,
+              "max_line_bytes_seen": 95,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 5070,
+                "mask": 3,
+                "valid_domains": 2,
+                "g5_valid": true,
+                "g6_valid": true,
+                "g20_valid": true,
+                "g21_valid": true,
+                "i1_valid": true,
+                "i5_valid": true,
+                "poll": 31,
+                "g5_en": 1,
+                "g5_mode": 0,
+                "g5_lvl": 1,
+                "g6_en": 1,
+                "g6_mode": 0,
+                "g6_lvl": 1,
+                "g20_en": 1,
+                "g20_mode": 0,
+                "g20_lvl": 0,
+                "g21_en": 1,
+                "g21_mode": 0,
+                "g21_lvl": 0,
+                "i1_en": 1,
+                "i1_mode": 0,
+                "i1_lvl": 0,
+                "i5_en": 0,
+                "i5_mode": 0,
+                "i5_lvl": 0
+              }
+            },
+            "evidence": [
+              {
+                "line": 173,
+                "text": "SWEET PMICGPIO V747: ok=1 m=3 g5=1/0/1 g6=1/0/1 g20=1/0/0 g21=1/0/0 i1=1/0/0 i5=0/0/0 p=1 d=0/0"
+              },
+              {
+                "line": 183,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 2503,
+                "text": "SWEET PMICGPIO V747: ok=1 m=3 g5=1/0/1 g6=1/0/1 g20=1/0/0 g21=1/0/0 i1=1/0/0 i5=0/0/0 p=7"
+              },
+              {
+                "line": 3712,
+                "text": "SWEET PMICGPIO V747: ok=1 m=3 g5=1/0/1 g6=1/0/1 g20=1/0/0 g21=1/0/0 i1=1/0/0 i5=0/0/0 p=13"
+              },
+              {
+                "line": 4476,
+                "text": "SWEET PMICGPIO V747: ok=1 m=3 g5=1/0/1 g6=1/0/1 g20=1/0/0 g21=1/0/0 i1=1/0/0 i5=0/0/0 p=19"
+              },
+              {
+                "line": 4675,
+                "text": "SWEET PMICGPIO V747: ok=1 m=3 g5=1/0/1 g6=1/0/1 g20=1/0/0 g21=1/0/0 i1=1/0/0 i5=0/0/0 p=25"
+              },
+              {
+                "line": 5070,
+                "text": "SWEET PMICGPIO V747: ok=1 m=3 g5=1/0/1 g6=1/0/1 g20=1/0/0 g21=1/0/0 i1=1/0/0 i5=0/0/0 p=31"
+              }
+            ],
+            "regressions": []
+          },
+          "vadc_v748": {
+            "name": "vadc_v748",
+            "status": "PASS",
+            "metrics": {
+              "vadc_registered": true,
+              "vadc_bypassed": false,
+              "cmdline_sweetvadc_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 9,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "total_domains": 2,
+              "min_valid_domains_observed": 2,
+              "max_valid_domains_observed": 2,
+              "v31_samples": 9,
+              "tm34_samples": 9,
+              "rr245_samples": 9,
+              "max_poll": 30,
+              "max_line_bytes_seen": 80,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 5048,
+                "mask": 3,
+                "valid_domains": 2,
+                "v31_valid": true,
+                "tm34_valid": true,
+                "rr245_valid": true,
+                "poll": 30,
+                "v31_en": 0,
+                "v31_st1": "01",
+                "v31_raw16": "8000",
+                "tm34_en": 0,
+                "tm34_st1": "01",
+                "tm34_raw16": "0000",
+                "rr245_en": 1,
+                "rr245_st1": "7a",
+                "rr245_raw16": "04b8"
+              }
+            },
+            "evidence": [
+              {
+                "line": 174,
+                "text": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/7a/04b0 p=1 d=0/0"
+              },
+              {
+                "line": 183,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 1180,
+                "text": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/fa/04b3 p=3"
+              },
+              {
+                "line": 1574,
+                "text": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/7a/04b5 p=4"
+              },
+              {
+                "line": 2863,
+                "text": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/fa/04b7 p=10"
+              },
+              {
+                "line": 3006,
+                "text": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/7a/04b7 p=11"
+              },
+              {
+                "line": 4292,
+                "text": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/7a/04b8 p=17"
+              },
+              {
+                "line": 4635,
+                "text": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/7a/04b8 p=23"
+              },
+              {
+                "line": 5023,
+                "text": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/fa/04b8 p=29"
+              },
+              {
+                "line": 5048,
+                "text": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/7a/04b8 p=30"
+              }
+            ],
+            "regressions": []
+          },
+          "tempalarm_v749": {
+            "name": "tempalarm_v749",
+            "status": "PASS",
+            "metrics": {
+              "tempalarm_registered": true,
+              "tempalarm_bypassed": false,
+              "cmdline_sweettempalarm_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 6,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "total_domains": 3,
+              "min_valid_domains_observed": 3,
+              "max_valid_domains_observed": 3,
+              "pm_samples": 6,
+              "pmi_samples": 6,
+              "pm8005_samples": 6,
+              "max_poll": 31,
+              "max_line_bytes_seen": 86,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 5064,
+                "mask": 7,
+                "valid_domains": 3,
+                "pm_valid": true,
+                "pmi_valid": true,
+                "pm8005_valid": true,
+                "poll": 31,
+                "pm_en": 1,
+                "pm_stage": 0,
+                "pm_alarm": 0,
+                "pm_thresh_c": 115,
+                "pmi_en": 1,
+                "pmi_stage": 0,
+                "pmi_alarm": 0,
+                "pmi_thresh_c": 115,
+                "pm8005_en": 1,
+                "pm8005_stage": 0,
+                "pm8005_alarm": 0,
+                "pm8005_thresh_c": 115
+              }
+            },
+            "evidence": [
+              {
+                "line": 175,
+                "text": "SWEET TEMPALARM V749: ok=1 m=7 pm=1/0/0/115 pmi=1/0/0/115 pm8005=1/0/0/115 p=1 d=0/0/0"
+              },
+              {
+                "line": 183,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 2495,
+                "text": "SWEET TEMPALARM V749: ok=1 m=7 pm=1/0/0/115 pmi=1/0/0/115 pm8005=1/0/0/115 p=7"
+              },
+              {
+                "line": 3694,
+                "text": "SWEET TEMPALARM V749: ok=1 m=7 pm=1/0/0/115 pmi=1/0/0/115 pm8005=1/0/0/115 p=13"
+              },
+              {
+                "line": 4471,
+                "text": "SWEET TEMPALARM V749: ok=1 m=7 pm=1/0/0/115 pmi=1/0/0/115 pm8005=1/0/0/115 p=19"
+              },
+              {
+                "line": 4669,
+                "text": "SWEET TEMPALARM V749: ok=1 m=7 pm=1/0/0/115 pmi=1/0/0/115 pm8005=1/0/0/115 p=25"
+              },
+              {
+                "line": 5064,
+                "text": "SWEET TEMPALARM V749: ok=1 m=7 pm=1/0/0/115 pmi=1/0/0/115 pm8005=1/0/0/115 p=31"
+              }
+            ],
+            "regressions": []
+          },
+          "coincell_v750": {
+            "name": "coincell_v750",
+            "status": "PASS",
+            "metrics": {
+              "coincell_registered": true,
+              "coincell_bypassed": false,
+              "cmdline_sweetcoincell_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 6,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "max_poll": 31,
+              "max_line_bytes_seen": 79,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 5060,
+                "en": 1,
+                "rset": 2100,
+                "vset": 2500,
+                "ptype": "0x02",
+                "psub": "0x20",
+                "poll": 31
+              }
+            },
+            "evidence": [
+              {
+                "line": 176,
+                "text": "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=2500 ptype=0x02 psub=0x20 p=1 d=0"
+              },
+              {
+                "line": 183,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 2496,
+                "text": "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=2500 ptype=0x02 psub=0x20 p=7"
+              },
+              {
+                "line": 3684,
+                "text": "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=2500 ptype=0x02 psub=0x20 p=13"
+              },
+              {
+                "line": 4467,
+                "text": "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=2500 ptype=0x02 psub=0x20 p=19"
+              },
+              {
+                "line": 4663,
+                "text": "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=2500 ptype=0x02 psub=0x20 p=25"
+              },
+              {
+                "line": 5060,
+                "text": "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=2500 ptype=0x02 psub=0x20 p=31"
+              }
+            ],
+            "regressions": []
+          },
+          "revid_v751": {
+            "name": "revid_v751",
+            "status": "PASS",
+            "metrics": {
+              "revid_registered": true,
+              "revid_bypassed": false,
+              "cmdline_sweetrevid_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 6,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "max_domains_seen": 3,
+              "domains_seen_mask": 7,
+              "max_poll": 31,
+              "max_line_bytes_seen": 94,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 5069,
+                "mask": 7,
+                "pm": "0.0/2.0/51:14",
+                "pmi": "0.0/2.1/51:15",
+                "pm8005": "0.0/2.0/51:18",
+                "poll": 31
+              }
+            },
+            "evidence": [
+              {
+                "line": 177,
+                "text": "SWEET REVID V751: ok=1 m=7 pm=0.0/2.0/51:14 pmi=0.0/2.1/51:15 pm8005=0.0/2.0/51:18 p=1 d=0/0/0"
+              },
+              {
+                "line": 183,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 2500,
+                "text": "SWEET REVID V751: ok=1 m=7 pm=0.0/2.0/51:14 pmi=0.0/2.1/51:15 pm8005=0.0/2.0/51:18 p=7"
+              },
+              {
+                "line": 3706,
+                "text": "SWEET REVID V751: ok=1 m=7 pm=0.0/2.0/51:14 pmi=0.0/2.1/51:15 pm8005=0.0/2.0/51:18 p=13"
+              },
+              {
+                "line": 4473,
+                "text": "SWEET REVID V751: ok=1 m=7 pm=0.0/2.0/51:14 pmi=0.0/2.1/51:15 pm8005=0.0/2.0/51:18 p=19"
+              },
+              {
+                "line": 4673,
+                "text": "SWEET REVID V751: ok=1 m=7 pm=0.0/2.0/51:14 pmi=0.0/2.1/51:15 pm8005=0.0/2.0/51:18 p=25"
+              },
+              {
+                "line": 5069,
+                "text": "SWEET REVID V751: ok=1 m=7 pm=0.0/2.0/51:14 pmi=0.0/2.1/51:15 pm8005=0.0/2.0/51:18 p=31"
+              }
+            ],
+            "regressions": []
+          },
+          "bcl_v752": {
+            "name": "bcl_v752",
+            "status": "PASS",
+            "metrics": {
+              "bcl_registered": true,
+              "bcl_bypassed": false,
+              "cmdline_sweetbcl_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 6,
+              "lmh_seen_count": 6,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "max_poll": 31,
+              "max_line_bytes_seen": 129,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 5062,
+                "en": 1,
+                "ptype": "0d",
+                "psub": "12",
+                "sts": "02/00",
+                "cfg": "8d",
+                "vbat": "4134mv",
+                "vbat_mv": 4134,
+                "ibat_ma": 160,
+                "vmin": "4095mv",
+                "vmin_mv": 4095,
+                "imax_ma": 480,
+                "lmh": "0d:0b/00",
+                "poll": 31
+              }
+            },
+            "evidence": [
+              {
+                "line": 178,
+                "text": "SWEET BCL V752: ok=1 en=1 ptype=0d psub=12 sts=02/00 cfg=8d vbat=4134mv ibat=160ma vmin=4095mv imax=240ma lmh=0d:0b/00 p=1 d=0/0"
+              },
+              {
+                "line": 183,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 2497,
+                "text": "SWEET BCL V752: ok=1 en=1 ptype=0d psub=12 sts=02/00 cfg=8d vbat=4134mv ibat=160ma vmin=4095mv imax=480ma lmh=0d:0b/00 p=7 d=0/0"
+              },
+              {
+                "line": 3695,
+                "text": "SWEET BCL V752: ok=1 en=1 ptype=0d psub=12 sts=02/00 cfg=8d vbat=4134mv ibat=160ma vmin=4095mv imax=480ma lmh=0d:0b/00 p=13 d=0/0"
+              },
+              {
+                "line": 4469,
+                "text": "SWEET BCL V752: ok=1 en=1 ptype=0d psub=12 sts=02/00 cfg=8d vbat=4134mv ibat=160ma vmin=4095mv imax=480ma lmh=0d:0b/00 p=19 d=0/0"
+              },
+              {
+                "line": 4667,
+                "text": "SWEET BCL V752: ok=1 en=1 ptype=0d psub=12 sts=02/00 cfg=8d vbat=4134mv ibat=160ma vmin=4095mv imax=480ma lmh=0d:0b/00 p=25 d=0/0"
+              },
+              {
+                "line": 5062,
+                "text": "SWEET BCL V752: ok=1 en=1 ptype=0d psub=12 sts=02/00 cfg=8d vbat=4134mv ibat=160ma vmin=4095mv imax=480ma lmh=0d:0b/00 p=31 d=0/0"
+              }
+            ],
+            "regressions": []
+          },
+          "typec_v753": {
+            "name": "typec_v753",
+            "status": "PASS",
+            "metrics": {
+              "typec_registered": true,
+              "typec_bypassed": false,
+              "cmdline_sweettypec_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 6,
+              "misc_seen_count": 6,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "max_poll": 31,
+              "max_line_bytes_seen": 115,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 5063,
+                "ptype": "02",
+                "psub": "63",
+                "rt": "10",
+                "cc": "cc2",
+                "mode": "ufp_std",
+                "apsd": "sdp",
+                "usbin": "in/450ma",
+                "usbin_state": "in",
+                "icl_ma": 450,
+                "st4": "53",
+                "iclo": "03",
+                "poll": 31
+              }
+            },
+            "evidence": [
+              {
+                "line": 179,
+                "text": "SWEET TYPEC V753: ok=1 ptype=02 psub=63 rt=10 cc=cc2 mode=ufp_std apsd=sdp usbin=in/450ma st4=53 iclo=03 p=1 d=0/0"
+              },
+              {
+                "line": 183,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 2498,
+                "text": "SWEET TYPEC V753: ok=1 ptype=02 psub=63 rt=10 cc=cc2 mode=ufp_std apsd=sdp usbin=in/450ma st4=53 iclo=03 p=7 d=0/0"
+              },
+              {
+                "line": 3696,
+                "text": "SWEET TYPEC V753: ok=1 ptype=02 psub=63 rt=10 cc=cc2 mode=ufp_std apsd=sdp usbin=in/450ma st4=53 iclo=03 p=13 d=0/0"
+              },
+              {
+                "line": 4470,
+                "text": "SWEET TYPEC V753: ok=1 ptype=02 psub=63 rt=10 cc=cc2 mode=ufp_std apsd=sdp usbin=in/450ma st4=53 iclo=03 p=19 d=0/0"
+              },
+              {
+                "line": 4668,
+                "text": "SWEET TYPEC V753: ok=1 ptype=02 psub=63 rt=10 cc=cc2 mode=ufp_std apsd=sdp usbin=in/450ma st4=53 iclo=03 p=25 d=0/0"
+              },
+              {
+                "line": 5063,
+                "text": "SWEET TYPEC V753: ok=1 ptype=02 psub=63 rt=10 cc=cc2 mode=ufp_std apsd=sdp usbin=in/450ma st4=53 iclo=03 p=31 d=0/0"
+              }
+            ],
+            "regressions": []
+          },
+          "flash_v754": {
+            "name": "flash_v754",
+            "status": "PASS",
+            "metrics": {
+              "flash_registered": true,
+              "flash_bypassed": false,
+              "cmdline_sweetflash_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 6,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "max_poll": 31,
+              "max_line_bytes_seen": 124,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 5068,
+                "ptype": "18",
+                "psub": "03",
+                "st": "00/00/c0",
+                "rt": "00",
+                "mod": 0,
+                "ch": "off",
+                "flt": "st3_derate",
+                "state": "idle",
+                "ires": "00",
+                "strb": "1/1/1",
+                "poll": 31
+              }
+            },
+            "evidence": [
+              {
+                "line": 180,
+                "text": "SWEET FLASH V754: ok=1 ptype=18 psub=03 st=00/00/c0 rt=00 mod=0 ch=off flt=st3_derate state=idle ires=00 strb=1/1/1 p=1 d=0"
+              },
+              {
+                "line": 183,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 2502,
+                "text": "SWEET FLASH V754: ok=1 ptype=18 psub=03 st=00/00/c0 rt=00 mod=0 ch=off flt=st3_derate state=idle ires=00 strb=1/1/1 p=7 d=0"
+              },
+              {
+                "line": 3707,
+                "text": "SWEET FLASH V754: ok=1 ptype=18 psub=03 st=00/00/c0 rt=00 mod=0 ch=off flt=st3_derate state=idle ires=00 strb=1/1/1 p=13 d=0"
+              },
+              {
+                "line": 4475,
+                "text": "SWEET FLASH V754: ok=1 ptype=18 psub=03 st=00/00/c0 rt=00 mod=0 ch=off flt=st3_derate state=idle ires=00 strb=1/1/1 p=19 d=0"
+              },
+              {
+                "line": 4674,
+                "text": "SWEET FLASH V754: ok=1 ptype=18 psub=03 st=00/00/c0 rt=00 mod=0 ch=off flt=st3_derate state=idle ires=00 strb=1/1/1 p=25 d=0"
+              },
+              {
+                "line": 5068,
+                "text": "SWEET FLASH V754: ok=1 ptype=18 psub=03 st=00/00/c0 rt=00 mod=0 ch=off flt=st3_derate state=idle ires=00 strb=1/1/1 p=31 d=0"
+              }
+            ],
+            "regressions": []
+          },
+          "batif_v755": {
+            "name": "batif_v755",
+            "status": "PASS",
+            "metrics": {
+              "batif_registered": true,
+              "batif_bypassed": false,
+              "cmdline_sweetbatif_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 6,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "max_poll": 31,
+              "max_line_bytes_seen": 129,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 5066,
+                "ptype": "02",
+                "psub": "62",
+                "rt": "00",
+                "pres": "present",
+                "alrt": "ok",
+                "state": "ok",
+                "ship": 0,
+                "ocp": "0/0",
+                "lb": "1/3",
+                "fet": 0,
+                "msrc": "none",
+                "malg": "0",
+                "poll": 31
+              }
+            },
+            "evidence": [
+              {
+                "line": 181,
+                "text": "SWEET BATIF V755: ok=1 ptype=02 psub=62 rt=00 pres=present alrt=ok state=ok ship=0 ocp=0/0 lb=1/3 fet=0 msrc=none malg=0 p=1 d=0"
+              },
+              {
+                "line": 183,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 2501,
+                "text": "SWEET BATIF V755: ok=1 ptype=02 psub=62 rt=00 pres=present alrt=ok state=ok ship=0 ocp=0/0 lb=1/3 fet=0 msrc=none malg=0 p=7 d=0"
+              },
+              {
+                "line": 3708,
+                "text": "SWEET BATIF V755: ok=1 ptype=02 psub=62 rt=00 pres=present alrt=ok state=ok ship=0 ocp=0/0 lb=1/3 fet=0 msrc=none malg=0 p=13 d=0"
+              },
+              {
+                "line": 4474,
+                "text": "SWEET BATIF V755: ok=1 ptype=02 psub=62 rt=00 pres=present alrt=ok state=ok ship=0 ocp=0/0 lb=1/3 fet=0 msrc=none malg=0 p=19 d=0"
+              },
+              {
+                "line": 4671,
+                "text": "SWEET BATIF V755: ok=1 ptype=02 psub=62 rt=00 pres=present alrt=ok state=ok ship=0 ocp=0/0 lb=1/3 fet=0 msrc=none malg=0 p=25 d=0"
+              },
+              {
+                "line": 5066,
+                "text": "SWEET BATIF V755: ok=1 ptype=02 psub=62 rt=00 pres=present alrt=ok state=ok ship=0 ocp=0/0 lb=1/3 fet=0 msrc=none malg=0 p=31 d=0"
+              }
+            ],
+            "regressions": []
+          },
+          "dcin_v756": {
+            "name": "dcin_v756",
+            "status": "PASS",
+            "metrics": {
+              "dcin_registered": true,
+              "dcin_bypassed": false,
+              "cmdline_sweetdcin_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 6,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "max_poll": 31,
+              "max_line_bytes_seen": 118,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 5067,
+                "dcin": "02/64",
+                "dcin_rt": "06",
+                "in": "00/uv",
+                "icl_ma": 500,
+                "aicl": 1,
+                "otg_valid": true,
+                "otg": "02/66",
+                "otg_rt": "00",
+                "otg_st": "00/off",
+                "cmd": 0,
+                "ilim_ma": 250,
+                "poll": 31
+              }
+            },
+            "evidence": [
+              {
+                "line": 182,
+                "text": "SWEET DCIN V756: ok=1 dcin=02/64 rt=06 in=00/uv icl=500mA aicl=1 otg=02/66 rt=00 st=00/off cmd=0 ilim=250mA p=1 d=0/0"
+              },
+              {
+                "line": 183,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 2499,
+                "text": "SWEET DCIN V756: ok=1 dcin=02/64 rt=06 in=00/uv icl=500mA aicl=1 otg=02/66 rt=00 st=00/off cmd=0 ilim=250mA p=7 d=0/0"
+              },
+              {
+                "line": 3697,
+                "text": "SWEET DCIN V756: ok=1 dcin=02/64 rt=06 in=00/uv icl=500mA aicl=1 otg=02/66 rt=00 st=00/off cmd=0 ilim=250mA p=13 d=0/0"
+              },
+              {
+                "line": 4472,
+                "text": "SWEET DCIN V756: ok=1 dcin=02/64 rt=06 in=00/uv icl=500mA aicl=1 otg=02/66 rt=00 st=00/off cmd=0 ilim=250mA p=19 d=0/0"
+              },
+              {
+                "line": 4672,
+                "text": "SWEET DCIN V756: ok=1 dcin=02/64 rt=06 in=00/uv icl=500mA aicl=1 otg=02/66 rt=00 st=00/off cmd=0 ilim=250mA p=25 d=0/0"
+              },
+              {
+                "line": 5067,
+                "text": "SWEET DCIN V756: ok=1 dcin=02/64 rt=06 in=00/uv icl=500mA aicl=1 otg=02/66 rt=00 st=00/off cmd=0 ilim=250mA p=31 d=0/0"
+              }
+            ],
+            "regressions": []
+          },
+          "serial_integrity": {
+            "name": "serial_integrity",
+            "status": "PASS",
+            "metrics": {
+              "vermeer_status_count": 2,
+              "max_dropped": 0,
+              "dropped_zero": true,
+              "scoped_lines_checked": 216,
+              "scoped_max_line_bytes": 169,
+              "legacy_battery_max_bytes": 185,
+              "max_line_bytes_limit": 180,
+              "over_limit_count": 0
+            },
+            "evidence": [
+              {
+                "line": 344,
+                "text": "VERMEER DEBUG: K70DBG004 events=160 tx=2046 rx=29 log=17467 dropped=0"
+              },
+              {
+                "line": 5091,
+                "text": "VERMEER DEBUG: K70DBG004 events=3891 tx=324713 rx=36 log=324713 dropped=0"
+              }
+            ],
+            "regressions": []
+          }
+        },
+        "regressions": [],
+        "device_operations": 0
+      },
+      "return_evidence": {
+        "status": "PASS",
+        "complete": true,
+        "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+        "current_token": "8f5f0517b7f48f3b",
+        "checkpoint_bytes": 17358,
+        "require_final_drain": true,
+        "marker_positions": [
+          4752,
+          4764,
+          4820,
+          4822
+        ],
+        "final_reset_marker_seen": true,
+        "regressions": []
+      },
+      "regressions": []
+    },
+    "gpu_v756_turbo": {
+      "round": "gpu_v756_turbo",
+      "verdict": "PASS",
+      "run_dir": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\wave15-v756-f3-20261210-165639",
+      "log_path": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\wave15-v756-f3-20261210-165639\\cycle-01\\serial.raw.log",
+      "log_bytes": 13231042,
+      "log_sha256": "612589854f4957cf3863fd6ec8fe39348442815b41da829b619e99821b58b2cb",
+      "token": "0caef985bd2db0bd",
+      "results_result": "PASS",
+      "results_reason": "GOALS_STABLE",
+      "final_state": null,
+      "dropped_zero": true,
+      "dropped_line": "VERMEER DEBUG: K70DBG004 events=5964 tx=2078458 rx=60 log=2078458 dropped=0",
+      "gpu_telemetry": {
+        "m6_rt_line": "|backboardd| SWEET METAL M6 RT mode=gallium cg=18 ce=0 cfb=0 rg=48 re=0 rfb=0 rdfb=0 c_ok=18/18 r_px=77/77 blit=21/21 fsn=1 fb=air:0,blend:0,depth:0,msaa:0,cull:0",
+        "m7_sys_line": "|backboardd| SWEET METAL M7 SYS mode=gallium p=backboardd sc_g=0 sc_fb=0 sr_g=0 sr_fb=0 fb=air:0,vdesc:0,fmt:0,mrt:0,msaa:0,sten:0,inst:0,other:0",
+        "m5_compute_line": "|backboardd| SWEET GALLIUM M5 COMPUTE pol=1(gallium) ready=0 drv=FD540 comp=0 alloc=0 disp=0 match=64/64 guard=16/16 out=107,108,109,170 seq=379 cus=35795 dus=81013 probe=1 fb=1",
+        "m5_r3_gfx_line": "|backboardd| SWEET GALLIUM M5-R3 GFX gfx_rc=0 vs_us=6212 fs_us=1925 px_match=5/5 center_rgba=129,126,127,255 drv=FD540",
+        "ca_matrix_end_line": "|backboardd| SWEET CA MATRIX END result=0 phases=6 checked_bytes=1536 guard_bytes=192 context_disposed=1 production_GLI=1 matrix_slots=2",
+        "glayout_end_line": "|SpringBoard| SWEET GLAYOUT END rev=4 visited=933 recorded=155 grids=3 refused=0 truncated=0 write_failures=0 tree_nodes=933 owners=14"
+      },
+      "v740_periph_ux_turbo_report": {
+        "verifier": "v740_periph_verifier.py",
+        "schema_version": 1,
+        "verdict": "PASS",
+        "modes": [
+          "v740-periph",
+          "ux-turbo",
+          "v741",
+          "v742-tsens",
+          "v743-cpufreq",
+          "v744-pwrtele",
+          "v745-pmicrtc",
+          "v746-vreg",
+          "v747-pmicgpio",
+          "v748-vadc",
+          "v749-tempalarm",
+          "v750-coincell",
+          "v751-revid",
+          "v752-bcl",
+          "v753-typec",
+          "v754-flash",
+          "v755-batif",
+          "v756-dcin"
+        ],
+        "log_path": "C:\\Users\\Cisco He\\AppData\\Local\\Temp\\wave15-v756-f3-20261210-165639\\cycle-01\\serial.raw.log",
+        "log_sha256": "612589854f4957cf3863fd6ec8fe39348442815b41da829b619e99821b58b2cb",
+        "log_bytes": 13231042,
+        "total_lines": 84705,
+        "window": {
+          "mode": "live_to_ack",
+          "token": "0caef985bd2db0bd",
+          "live_line": 289,
+          "ack_line": 84335
+        },
+        "summary": {
+          "passed": 26,
+          "failed": 0,
+          "skipped": 0,
+          "total": 26
+        },
+        "checks": {
+          "periph_iokit_services": {
+            "name": "periph_iokit_services",
+            "status": "PASS",
+            "metrics": {
+              "registration": {
+                "dt_hap": 1,
+                "hap": 1,
+                "rgb": 1,
+                "hall": 1,
+                "tsens": 1
+              },
+              "haptics_probe_count": 0,
+              "rgb_probe_count": 0,
+              "dt_haptics_miss_count": 0
+            },
+            "evidence": [
+              {
+                "line": 181,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              }
+            ],
+            "regressions": []
+          },
+          "backlight_v740": {
+            "name": "backlight_v740",
+            "status": "PASS",
+            "metrics": {
+              "registered": true,
+              "range_max": 2048,
+              "ceiling": 2048,
+              "observed_sinks": [
+                3
+              ],
+              "sinks7_accepted": false,
+              "sinks_accepted": true,
+              "selftest_steps": 2,
+              "wled_samples": 1,
+              "set_properties_count": 3,
+              "fade_transitions": 1,
+              "zero_duty_off_observed": true,
+              "off_to_wake_transitions": 1
+            },
+            "evidence": [
+              {
+                "line": 348,
+                "text": "SWEET BACKLIGHT: selftest dim target=1024 res=7 duty0=1024 duty1=1024 fault=0 enabled=1 sinks=3 modulators=3 poison=0"
+              },
+              {
+                "line": 349,
+                "text": "SWEET BACKLIGHT: selftest restore target=1989 res=7 duty0=1989 duty1=1989 fault=0 enabled=1 sinks=3 modulators=3 poison=0"
+              },
+              {
+                "line": 350,
+                "text": "SWEET BACKLIGHT: AppleARMBacklight registered service=0xfffffff1f049b040 range=0..2048 value=1989 ceiling=2048 min=16 epoch=1"
+              },
+              {
+                "line": 2611,
+                "text": "SWEET BACKLIGHT: setProperties brightness=1024 mapped_duty=1024 level=1024 has_level=1 fade=0 rc=0x0 duty0=1024 duty1=1024 fault=0 poison=0"
+              },
+              {
+                "line": 45397,
+                "text": "SWEET WLED SAMPLE token=0caef985bd2db0bd id=1 state=6 fault=0 enabled=1 sinks=3 modulators=3 duty0=1024 duty1=1024 read_only=1 wire_crc=1e99e486"
+              },
+              {
+                "line": 45491,
+                "text": "SWEET BACKLIGHT: setProperties brightness=0 mapped_duty=0 level=0 has_level=0 fade=12124 rc=0x0 duty0=0 duty1=0 fault=0 poison=0"
+              },
+              {
+                "line": 45973,
+                "text": "SWEET BACKLIGHT: setProperties brightness=1024 mapped_duty=1024 level=0 has_level=0 fade=0 rc=0x0 duty0=1024 duty1=1024 fault=0 poison=0"
+              }
+            ],
+            "regressions": []
+          },
+          "sweet_battery_v740": {
+            "name": "sweet_battery_v740",
+            "status": "PASS",
+            "metrics": {
+              "measured_count": 1,
+              "smb2_diag_count": 1,
+              "inhibit_charge_full1_verified": true,
+              "latest_percent": 100,
+              "latest_st1": "0x46",
+              "latest_st2": "0x80",
+              "latest_full": 1,
+              "latest_smb2": {
+                "st3": "0x00",
+                "st4": "0x00",
+                "st7": "0x00",
+                "cfg2": "0x00"
+              }
+            },
+            "evidence": [
+              {
+                "line": 166,
+                "text": "SWEET BATTERY: PMI8998 FG3 / measured MSOC, 100% 4211mV -20mA current-valid=1 temperature=3610 temp-valid=1 external=1 charging=0 full=1 usb=0x10 st1=0x46 st2=0x80 rev=2 ibat_raw=0x0029"
+              },
+              {
+                "line": 167,
+                "text": "SWEET BATTERY SMB2: st3=0x00 st4=0x00 st7=0x00 cfg2=0x00"
+              }
+            ],
+            "regressions": []
+          },
+          "touch_rmi4_v740": {
+            "name": "touch_rmi4_v740",
+            "status": "PASS",
+            "metrics": {
+              "fast_boot_sweep_skipped": true,
+              "debug_sweep_line_count": 0,
+              "poll_ms": 8,
+              "idle_skip": 1,
+              "hb_skip": 12,
+              "estimated_active_hz": 102.0,
+              "controller_ready": true
+            },
+            "evidence": [
+              {
+                "line": 1257,
+                "text": "SWEET RMI4: fast-boot sweep skipped (sweetrmi4dbg=0)"
+              },
+              {
+                "line": 1269,
+                "text": "SWEET RMI4: F12 page=0 max=719x1279 obj=10 bytes=8"
+              },
+              {
+                "line": 1270,
+                "text": "SWEET RMI4: v740 poll_ms=8 idle_skip=1 hb_skip=12"
+              }
+            ],
+            "regressions": []
+          },
+          "fb_refresh_30hz": {
+            "name": "fb_refresh_30hz",
+            "status": "PASS",
+            "metrics": {
+              "observed_hz": [
+                30
+              ],
+              "target_30hz_confirmed": true,
+              "sweetfb_hz10_present": false
+            },
+            "evidence": [
+              {
+                "line": 216,
+                "text": "SWEET FB: present cadence 30 Hz"
+              }
+            ],
+            "regressions": []
+          },
+          "touch_fast_delay": {
+            "name": "touch_fast_delay",
+            "status": "PASS",
+            "metrics": {
+              "observed_delay_s": [
+                10
+              ],
+              "cmdline_delay_s": [
+                10
+              ],
+              "max_allowed_delay_s": 15
+            },
+            "evidence": [
+              {
+                "line": 239,
+                "text": "SWEET RMI4: starting in 10 s"
+              }
+            ],
+            "regressions": []
+          },
+          "quiet_stub_and_reportcrash": {
+            "name": "quiet_stub_and_reportcrash",
+            "status": "PASS",
+            "metrics": {
+              "quiet_stub_total_hits": 44,
+              "silenced_target_procs": [
+                "KonaSynthesizer",
+                "MacinTalkAUSP",
+                "SiriTTSSynthesizerAU",
+                "assetsd",
+                "bluetoothd",
+                "fairplayd.H2"
+              ],
+              "non_target_hits": [
+                "ReportCrash"
+              ],
+              "reportcrash_exec_count": 3,
+              "reportcrash_aks_count": 0,
+              "baseline_reportcrash_exec": 10,
+              "baseline_reportcrash_aks": 126,
+              "reportcrash_exec_reduction_pct": 70.0,
+              "reportcrash_aks_reduction_pct": 100.0
+            },
+            "evidence": [
+              {
+                "line": 885,
+                "text": "SWEET QUIET STUB proc=fairplayd.H2 pid=86 action=pause"
+              },
+              {
+                "line": 990,
+                "text": "SWEET QUIET STUB proc=bluetoothd pid=84 action=pause"
+              },
+              {
+                "line": 991,
+                "text": "SWEET QUIET STUB proc=ReportCrash pid=96 action=pause"
+              },
+              {
+                "line": 3158,
+                "text": "SWEET QUIET STUB proc=assetsd pid=221 action=pause"
+              },
+              {
+                "line": 3504,
+                "text": "SWEET QUIET STUB proc=ReportCrash pid=244 action=pause"
+              },
+              {
+                "line": 4739,
+                "text": "SWEET QUIET STUB proc=assetsd pid=269 action=pause"
+              },
+              {
+                "line": 4876,
+                "text": "SWEET QUIET STUB proc=KonaSynthesizer pid=278 action=pause"
+              },
+              {
+                "line": 4880,
+                "text": "SWEET QUIET STUB proc=MacinTalkAUSP pid=279 action=pause"
+              },
+              {
+                "line": 4884,
+                "text": "SWEET QUIET STUB proc=SiriTTSSynthesizerAU pid=280 action=pause"
+              },
+              {
+                "line": 4894,
+                "text": "SWEET QUIET STUB proc=ReportCrash pid=282 action=pause"
+              },
+              {
+                "line": 5207,
+                "text": "SWEET QUIET STUB proc=SiriTTSSynthesizerAU pid=301 action=pause"
+              },
+              {
+                "line": 5211,
+                "text": "SWEET QUIET STUB proc=MacinTalkAUSP pid=302 action=pause"
+              },
+              {
+                "line": 5215,
+                "text": "SWEET QUIET STUB proc=KonaSynthesizer pid=303 action=pause"
+              },
+              {
+                "line": 5301,
+                "text": "SWEET QUIET STUB proc=SiriTTSSynthesizerAU pid=306 action=pause"
+              },
+              {
+                "line": 5305,
+                "text": "SWEET QUIET STUB proc=MacinTalkAUSP pid=307 action=pause"
+              },
+              {
+                "line": 5309,
+                "text": "SWEET QUIET STUB proc=KonaSynthesizer pid=308 action=pause"
+              },
+              {
+                "line": 5350,
+                "text": "SWEET QUIET STUB proc=assetsd pid=310 action=pause"
+              },
+              {
+                "line": 6668,
+                "text": "SWEET QUIET STUB proc=SiriTTSSynthesizerAU pid=311 action=pause"
+              },
+              {
+                "line": 6672,
+                "text": "SWEET QUIET STUB proc=MacinTalkAUSP pid=312 action=pause"
+              },
+              {
+                "line": 6676,
+                "text": "SWEET QUIET STUB proc=KonaSynthesizer pid=313 action=pause"
+              },
+              {
+                "line": 7457,
+                "text": "SWEET QUIET STUB proc=SiriTTSSynthesizerAU pid=321 action=pause"
+              },
+              {
+                "line": 7472,
+                "text": "SWEET QUIET STUB proc=KonaSynthesizer pid=322 action=pause"
+              },
+              {
+                "line": 7489,
+                "text": "SWEET QUIET STUB proc=MacinTalkAUSP pid=323 action=pause"
+              },
+              {
+                "line": 14374,
+                "text": "SWEET QUIET STUB proc=SiriTTSSynthesizerAU pid=326 action=pause"
+              },
+              {
+                "line": 14410,
+                "text": "SWEET QUIET STUB proc=KonaSynthesizer pid=327 action=pause"
+              },
+              {
+                "line": 14523,
+                "text": "SWEET QUIET STUB proc=MacinTalkAUSP pid=328 action=pause"
+              },
+              {
+                "line": 25280,
+                "text": "SWEET QUIET STUB proc=MacinTalkAUSP pid=331 action=pause"
+              },
+              {
+                "line": 25320,
+                "text": "SWEET QUIET STUB proc=SiriTTSSynthesizerAU pid=332 action=pause"
+              },
+              {
+                "line": 25392,
+                "text": "SWEET QUIET STUB proc=KonaSynthesizer pid=333 action=pause"
+              },
+              {
+                "line": 30665,
+                "text": "SWEET QUIET STUB proc=MacinTalkAUSP pid=339 action=pause"
+              },
+              {
+                "line": 30701,
+                "text": "SWEET QUIET STUB proc=SiriTTSSynthesizerAU pid=340 action=pause"
+              },
+              {
+                "line": 30774,
+                "text": "SWEET QUIET STUB proc=KonaSynthesizer pid=341 action=pause"
+              },
+              {
+                "line": 38879,
+                "text": "SWEET QUIET STUB proc=MacinTalkAUSP pid=342 action=pause"
+              },
+              {
+                "line": 38923,
+                "text": "SWEET QUIET STUB proc=SiriTTSSynthesizerAU pid=343 action=pause"
+              },
+              {
+                "line": 38925,
+                "text": "SWEET QUIET STUB proc=KonaSynthesizer pid=344 action=pause"
+              },
+              {
+                "line": 45675,
+                "text": "SWEET QUIET STUB proc=MacinTalkAUSP pid=346 action=pause"
+              },
+              {
+                "line": 45708,
+                "text": "SWEET QUIET STUB proc=KonaSynthesizer pid=347 action=pause"
+              },
+              {
+                "line": 45735,
+                "text": "SWEET QUIET STUB proc=SiriTTSSynthesizerAU pid=348 action=pause"
+              },
+              {
+                "line": 48777,
+                "text": "SWEET QUIET STUB proc=MacinTalkAUSP pid=349 action=pause"
+              },
+              {
+                "line": 48849,
+                "text": "SWEET QUIET STUB proc=KonaSynthesizer pid=350 action=pause"
+              },
+              {
+                "line": 48957,
+                "text": "SWEET QUIET STUB proc=SiriTTSSynthesizerAU pid=351 action=pause"
+              },
+              {
+                "line": 56800,
+                "text": "SWEET QUIET STUB proc=MacinTalkAUSP pid=352 action=pause"
+              },
+              {
+                "line": 56873,
+                "text": "SWEET QUIET STUB proc=KonaSynthesizer pid=353 action=pause"
+              },
+              {
+                "line": 56988,
+                "text": "SWEET QUIET STUB proc=SiriTTSSynthesizerAU pid=354 action=pause"
+              },
+              {
+                "line": 968,
+                "text": "exec ReportCrash"
+              },
+              {
+                "line": 3501,
+                "text": "exec ReportCrash"
+              },
+              {
+                "line": 4892,
+                "text": "exec ReportCrash"
+              }
+            ],
+            "regressions": []
+          },
+          "geo_safearea_and_glayout": {
+            "name": "geo_safearea_and_glayout",
+            "status": "PASS",
+            "metrics": {
+              "safearea_active": true,
+              "safearea_mode": {
+                "enabled": 1,
+                "window_hook": 1,
+                "corner_hook": 1
+              },
+              "safearea_narrowed_20_0_0_0": true,
+              "observed_windows": [
+                [
+                  20.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  20.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  20.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  20.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  20.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  20.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  20.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  20.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  20.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  20.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  20.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  20.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  20.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  20.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  20.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  20.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              ],
+              "glayout_rev": 4,
+              "glayout_rows5_valid": true
+            },
+            "evidence": [
+              {
+                "line": 987,
+                "text": "|SpringBoard| SWEET GEOSAFEAREA MODE enabled=1 window_hook=1 corner_hook=1"
+              },
+              {
+                "line": 3638,
+                "text": "|SpringBoard| SWEET GEO: window=0 safe_area=20,0,0,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3639,
+                "text": "|SpringBoard| SWEET GEO: window=1 safe_area=20,0,0,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3640,
+                "text": "|SpringBoard| SWEET GEO: window=2 safe_area=20,0,0,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3641,
+                "text": "|SpringBoard| SWEET GEO: window=3 safe_area=20,0,0,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3642,
+                "text": "|SpringBoard| SWEET GEO: window=4 safe_area=20,0,0,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3643,
+                "text": "|SpringBoard| SWEET GEO: window=5 safe_area=20,0,0,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3644,
+                "text": "|SpringBoard| SWEET GEO: window=6 safe_area=20,0,0,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3645,
+                "text": "|SpringBoard| SWEET GEO: window=7 safe_area=20,0,0,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3652,
+                "text": "|SpringBoard| SWEET GEO: window=0 safe_area=20,0,0,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3653,
+                "text": "|SpringBoard| SWEET GEO: window=1 safe_area=20,0,0,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3654,
+                "text": "|SpringBoard| SWEET GEO: window=2 safe_area=20,0,0,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3655,
+                "text": "|SpringBoard| SWEET GEO: window=3 safe_area=20,0,0,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3656,
+                "text": "|SpringBoard| SWEET GEO: window=4 safe_area=20,0,0,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3657,
+                "text": "|SpringBoard| SWEET GEO: window=5 safe_area=20,0,0,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3658,
+                "text": "|SpringBoard| SWEET GEO: window=6 safe_area=20,0,0,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 3659,
+                "text": "|SpringBoard| SWEET GEO: window=7 safe_area=20,0,0,0 ABI=UIEdgeInsets64"
+              },
+              {
+                "line": 5351,
+                "text": "|SpringBoard| SWEET GLAYOUT BEGIN rev=4 after_ctor=120 points=360,640 pixels=720,1280 scale=2 grid=1"
+              },
+              {
+                "line": 5575,
+                "text": "|SpringBoard| SWEET GLAYOUT GRID n=169 rows=5 cols=4 spacing=-123.000,-123.000 list=320.000,693.000 valid=1"
+              },
+              {
+                "line": 5580,
+                "text": "|SpringBoard| SWEET GLAYOUT GRID n=170 rows=5 cols=4 spacing=-123.000,-123.000 list=320.000,693.000 valid=1"
+              },
+              {
+                "line": 5590,
+                "text": "|SpringBoard| SWEET GLAYOUT GRID n=174 rows=1 cols=4 spacing=19.333,19.333 list=320.000,693.000 valid=1"
+              },
+              {
+                "line": 6662,
+                "text": "|SpringBoard| SWEET GLAYOUT END rev=4 visited=933 recorded=155 grids=3 refused=0 truncated=0 write_failures=0 tree_nodes=933 owners=14"
+              }
+            ],
+            "regressions": []
+          },
+          "display_bl_sync_v741": {
+            "name": "display_bl_sync_v741",
+            "status": "PASS",
+            "metrics": {
+              "blsync_bypassed": false,
+              "display_off_events": 1,
+              "display_on_events": 2,
+              "sync_events": 2,
+              "sleep_sync_ok": 1,
+              "wake_sync_ok": 1,
+              "max_sleeps": 1,
+              "max_wakes": 1,
+              "max_faults": 0,
+              "uncertain_events": 0,
+              "sleep_wake_cycle_verified": true
+            },
+            "evidence": [
+              {
+                "line": 2443,
+                "text": "SWEET FB: display on"
+              },
+              {
+                "line": 45473,
+                "text": "SWEET FB: display off"
+              },
+              {
+                "line": 45492,
+                "text": "SWEET FB BL SYNC: off=1 rc=0 duty=0 sleeps=1 wakes=0 faults=0"
+              },
+              {
+                "line": 45531,
+                "text": "SWEET FB: display on"
+              },
+              {
+                "line": 45549,
+                "text": "SWEET FB BL SYNC: off=0 rc=0 duty=1024 sleeps=1 wakes=1 faults=0"
+              }
+            ],
+            "regressions": []
+          },
+          "hall_live_poll_v741": {
+            "name": "hall_live_poll_v741",
+            "status": "PASS",
+            "metrics": {
+              "hall_registered": true,
+              "transition_events": 0,
+              "stopped_events": 0,
+              "bad_cfg_values": [],
+              "latest_lid_closed": null,
+              "max_transitions": 0,
+              "max_poll_ok": 0
+            },
+            "evidence": [
+              {
+                "line": 181,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              }
+            ],
+            "regressions": []
+          },
+          "tsens_v742": {
+            "name": "tsens_v742",
+            "status": "PASS",
+            "metrics": {
+              "tsens_registered": true,
+              "tsens_bypassed": false,
+              "cmdline_sweettsens_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 33,
+              "fail_closed": 0,
+              "tsens0_ready": true,
+              "tsens1_ready": true,
+              "tsens0_max_zones": 12,
+              "tsens1_max_zones": 8,
+              "total_zones": 20,
+              "min_valid_zones_observed": 20,
+              "max_valid_zones_observed": 20,
+              "cpu_max_c": 45.6,
+              "gpu_max_c": 40.1,
+              "soc_max_c": 45.6,
+              "min_temp_c_observed": 35.9,
+              "max_temp_c_observed": 45.6,
+              "all_temps_in_window": true,
+              "max_poll": 292,
+              "max_invalid_samples": 1,
+              "max_oob_samples": 0,
+              "max_line_bytes": 89,
+              "over_limit_lines": 0
+            },
+            "evidence": [
+              {
+                "line": 123,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=37.9 gpu=35.9 max=37.9 hw=2.2/2.2 poll=1 inv=0 oob=0"
+              },
+              {
+                "line": 181,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 818,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=41.7 gpu=36.9 max=41.7 hw=2.2/2.2 poll=6 inv=0 oob=0"
+              },
+              {
+                "line": 1311,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=44.0 gpu=38.2 max=44.0 hw=2.2/2.2 poll=12 inv=0 oob=0"
+              },
+              {
+                "line": 2349,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=44.9 gpu=39.5 max=44.9 hw=2.2/2.2 poll=22 inv=0 oob=0"
+              },
+              {
+                "line": 3076,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=44.9 gpu=39.8 max=44.9 hw=2.2/2.2 poll=32 inv=0 oob=0"
+              },
+              {
+                "line": 3338,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=45.6 gpu=40.1 max=45.6 hw=2.2/2.2 poll=42 inv=0 oob=0"
+              },
+              {
+                "line": 3564,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=43.3 gpu=39.8 max=43.3 hw=2.2/2.2 poll=50 inv=0 oob=0"
+              },
+              {
+                "line": 3689,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=45.6 gpu=39.8 max=45.6 hw=2.2/2.2 poll=56 inv=0 oob=0"
+              },
+              {
+                "line": 4606,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=44.9 gpu=40.1 max=44.9 hw=2.2/2.2 poll=66 inv=0 oob=0"
+              },
+              {
+                "line": 4780,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=44.0 gpu=39.8 max=44.0 hw=2.2/2.2 poll=76 inv=0 oob=0"
+              },
+              {
+                "line": 4899,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=44.3 gpu=40.1 max=44.3 hw=2.2/2.2 poll=86 inv=0 oob=0"
+              },
+              {
+                "line": 5191,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=44.3 gpu=40.1 max=44.3 hw=2.2/2.2 poll=96 inv=1 oob=0"
+              },
+              {
+                "line": 5277,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=44.6 gpu=40.1 max=44.6 hw=2.2/2.2 poll=106 inv=1 oob=0"
+              },
+              {
+                "line": 5278,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=42.4 gpu=39.8 max=42.4 hw=2.2/2.2 poll=111 inv=1 oob=0"
+              },
+              {
+                "line": 5329,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=43.7 gpu=39.8 max=43.7 hw=2.2/2.2 poll=121 inv=1 oob=0"
+              },
+              {
+                "line": 5340,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=41.7 gpu=39.8 max=41.7 hw=2.2/2.2 poll=122 inv=1 oob=0"
+              },
+              {
+                "line": 6664,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=43.3 gpu=39.8 max=43.3 hw=2.2/2.2 poll=132 inv=1 oob=0"
+              },
+              {
+                "line": 7281,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=43.0 gpu=39.8 max=43.0 hw=2.2/2.2 poll=142 inv=1 oob=0"
+              },
+              {
+                "line": 11539,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=43.7 gpu=39.8 max=43.7 hw=2.2/2.2 poll=152 inv=1 oob=0"
+              },
+              {
+                "line": 16879,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=43.0 gpu=39.8 max=43.0 hw=2.2/2.2 poll=162 inv=1 oob=0"
+              },
+              {
+                "line": 22218,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=42.7 gpu=39.8 max=42.7 hw=2.2/2.2 poll=172 inv=1 oob=0"
+              },
+              {
+                "line": 27602,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=43.7 gpu=39.8 max=43.7 hw=2.2/2.2 poll=182 inv=1 oob=0"
+              },
+              {
+                "line": 33002,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=41.7 gpu=39.5 max=41.7 hw=2.2/2.2 poll=192 inv=1 oob=0"
+              },
+              {
+                "line": 38442,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=42.1 gpu=39.8 max=42.1 hw=2.2/2.2 poll=202 inv=1 oob=0"
+              },
+              {
+                "line": 43937,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=42.1 gpu=39.5 max=42.1 hw=2.2/2.2 poll=212 inv=1 oob=0"
+              },
+              {
+                "line": 45546,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=43.0 gpu=39.5 max=43.0 hw=2.2/2.2 poll=222 inv=1 oob=0"
+              },
+              {
+                "line": 47870,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=41.7 gpu=39.8 max=41.7 hw=2.2/2.2 poll=232 inv=1 oob=0"
+              },
+              {
+                "line": 53211,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=41.4 gpu=39.5 max=41.4 hw=2.2/2.2 poll=242 inv=1 oob=0"
+              },
+              {
+                "line": 58574,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=41.4 gpu=39.5 max=41.4 hw=2.2/2.2 poll=252 inv=1 oob=0"
+              },
+              {
+                "line": 64054,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=41.4 gpu=39.5 max=41.4 hw=2.2/2.2 poll=262 inv=1 oob=0"
+              },
+              {
+                "line": 69561,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=41.4 gpu=39.2 max=41.4 hw=2.2/2.2 poll=272 inv=1 oob=0"
+              },
+              {
+                "line": 74900,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=41.7 gpu=39.2 max=41.7 hw=2.2/2.2 poll=282 inv=1 oob=0"
+              },
+              {
+                "line": 80204,
+                "text": "SWEET TSENS V742: ok=1 v=20/20 cpu=41.1 gpu=39.2 max=41.1 hw=2.2/2.2 poll=292 inv=1 oob=0"
+              }
+            ],
+            "regressions": []
+          },
+          "cpufreq_v743": {
+            "name": "cpufreq_v743",
+            "status": "PASS",
+            "metrics": {
+              "cpufreq_registered": true,
+              "cpufreq_bypassed": false,
+              "cmdline_sweetcpufreq_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 11,
+              "fail_closed": 0,
+              "total_clusters": 2,
+              "min_valid_clusters_observed": 2,
+              "max_valid_clusters_observed": 2,
+              "pwr_min_mhz": 1555,
+              "pwr_max_mhz": 1555,
+              "perf_min_mhz": 614,
+              "perf_max_mhz": 614,
+              "max_poll": 61,
+              "max_line_bytes_seen": 101,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 84252,
+                "valid": 2,
+                "total": 2,
+                "pwr_mhz": 1555,
+                "pwr_l": 81,
+                "pwr_d": 1,
+                "perf_mhz": 614,
+                "perf_l": 32,
+                "perf_d": 1,
+                "lock_mask": 3,
+                "poll": 61,
+                "inv": 0,
+                "oob": 0
+              }
+            },
+            "evidence": [
+              {
+                "line": 124,
+                "text": "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1555MHz(L=81,d=1) perf=614MHz(L=32,d=1) lock=3 poll=1 inv=0 oob=0"
+              },
+              {
+                "line": 181,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 2979,
+                "text": "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1555MHz(L=81,d=1) perf=614MHz(L=32,d=1) lock=3 poll=7 inv=0 oob=0"
+              },
+              {
+                "line": 4473,
+                "text": "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1555MHz(L=81,d=1) perf=614MHz(L=32,d=1) lock=3 poll=13 inv=0 oob=0"
+              },
+              {
+                "line": 4999,
+                "text": "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1555MHz(L=81,d=1) perf=614MHz(L=32,d=1) lock=3 poll=19 inv=0 oob=0"
+              },
+              {
+                "line": 5328,
+                "text": "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1555MHz(L=81,d=1) perf=614MHz(L=32,d=1) lock=3 poll=25 inv=0 oob=0"
+              },
+              {
+                "line": 10684,
+                "text": "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1555MHz(L=81,d=1) perf=614MHz(L=32,d=1) lock=3 poll=31 inv=0 oob=0"
+              },
+              {
+                "line": 26634,
+                "text": "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1555MHz(L=81,d=1) perf=614MHz(L=32,d=1) lock=3 poll=37 inv=0 oob=0"
+              },
+              {
+                "line": 42938,
+                "text": "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1555MHz(L=81,d=1) perf=614MHz(L=32,d=1) lock=3 poll=43 inv=0 oob=0"
+              },
+              {
+                "line": 52227,
+                "text": "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1555MHz(L=81,d=1) perf=614MHz(L=32,d=1) lock=3 poll=49 inv=0 oob=0"
+              },
+              {
+                "line": 68482,
+                "text": "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1555MHz(L=81,d=1) perf=614MHz(L=32,d=1) lock=3 poll=55 inv=0 oob=0"
+              },
+              {
+                "line": 84252,
+                "text": "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1555MHz(L=81,d=1) perf=614MHz(L=32,d=1) lock=3 poll=61 inv=0 oob=0"
+              }
+            ],
+            "regressions": []
+          },
+          "pwrtele_v744": {
+            "name": "pwrtele_v744",
+            "status": "PASS",
+            "metrics": {
+              "pwr_registered": true,
+              "pwrtele_bypassed": false,
+              "cmdline_sweetpwrtele_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 26,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "total_domains": 3,
+              "min_valid_domains_observed": 2,
+              "max_valid_domains_observed": 3,
+              "pon_samples": 26,
+              "smb_samples": 26,
+              "fg_samples": 11,
+              "vbat_min_mv": 3141,
+              "vbat_max_mv": 4328,
+              "max_poll": 61,
+              "max_line_bytes_seen": 102,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 84292,
+                "mask": 7,
+                "valid_domains": 3,
+                "pon_valid": true,
+                "smb_valid": true,
+                "fg_valid": true,
+                "poll": 61,
+                "pon_reason1": 3,
+                "warm_reset1": 0,
+                "pon_route": 6,
+                "smb2_st1": 70,
+                "smb2_st2": 0,
+                "smb2_st3": 0,
+                "smb2_st4": 0,
+                "smb2_st7": 0,
+                "smb2_cfg2": 195,
+                "usbin_rt": 16,
+                "soc_pct": 100,
+                "vbat_mv": 4266,
+                "ibat_ma": 4249
+              }
+            },
+            "evidence": [
+              {
+                "line": 151,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=na p=1"
+              },
+              {
+                "line": 181,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 1681,
+                "text": "SWEET PWRTELE V744: ok=1 m=7 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=100%/3453mV/-5250mA p=4"
+              },
+              {
+                "line": 2751,
+                "text": "SWEET PWRTELE V744: ok=1 m=7 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=100%/4141mV/9249mA p=6"
+              },
+              {
+                "line": 2991,
+                "text": "SWEET PWRTELE V744: ok=1 m=7 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=100%/4328mV/9499mA p=7"
+              },
+              {
+                "line": 3186,
+                "text": "SWEET PWRTELE V744: ok=1 m=7 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=100%/4266mV/8874mA p=8"
+              },
+              {
+                "line": 3303,
+                "text": "SWEET PWRTELE V744: ok=1 m=7 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=100%/4141mV/5999mA p=9"
+              },
+              {
+                "line": 3475,
+                "text": "SWEET PWRTELE V744: ok=1 m=7 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=100%/4078mV/6124mA p=10"
+              },
+              {
+                "line": 3595,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=na p=11"
+              },
+              {
+                "line": 4479,
+                "text": "SWEET PWRTELE V744: ok=1 m=7 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=100%/4266mV/9999mA p=13"
+              },
+              {
+                "line": 4614,
+                "text": "SWEET PWRTELE V744: ok=1 m=7 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=100%/4141mV/8124mA p=14"
+              },
+              {
+                "line": 4719,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=na p=15"
+              },
+              {
+                "line": 4852,
+                "text": "SWEET PWRTELE V744: ok=1 m=7 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=100%/3953mV/5374mA p=17"
+              },
+              {
+                "line": 4905,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=na p=18"
+              },
+              {
+                "line": 5279,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/00/00/00/00/c3 u=10 fg=na p=23"
+              },
+              {
+                "line": 6663,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=na p=27"
+              },
+              {
+                "line": 6677,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/00/00/00/00/c3 u=10 fg=na p=28"
+              },
+              {
+                "line": 7120,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=na p=29"
+              },
+              {
+                "line": 8138,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/00/00/00/00/c3 u=10 fg=na p=30"
+              },
+              {
+                "line": 13575,
+                "text": "SWEET PWRTELE V744: ok=1 m=7 pon=0x03/0x00/0x06 smb=46/00/00/00/00/c3 u=10 fg=100%/3141mV/-9875mA p=32"
+              },
+              {
+                "line": 16222,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/00/00/00/00/c3 u=10 fg=na p=33"
+              },
+              {
+                "line": 18903,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/80/00/00/00/c3 u=10 fg=na p=34"
+              },
+              {
+                "line": 26927,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/00/00/00/00/c3 u=10 fg=na p=37"
+              },
+              {
+                "line": 43258,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/00/00/00/00/c3 u=10 fg=na p=43"
+              },
+              {
+                "line": 52611,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/00/00/00/00/c3 u=10 fg=na p=49"
+              },
+              {
+                "line": 68954,
+                "text": "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=46/00/00/00/00/c3 u=10 fg=na p=55"
+              },
+              {
+                "line": 84292,
+                "text": "SWEET PWRTELE V744: ok=1 m=7 pon=0x03/0x00/0x06 smb=46/00/00/00/00/c3 u=10 fg=100%/4266mV/4249mA p=61"
+              }
+            ],
+            "regressions": []
+          },
+          "pmicrtc_v745": {
+            "name": "pmicrtc_v745",
+            "status": "PASS",
+            "metrics": {
+              "rtc_registered": true,
+              "pmicrtc_bypassed": false,
+              "cmdline_sweetpmicrtc_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 11,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "total_domains": 2,
+              "min_valid_domains_observed": 2,
+              "max_valid_domains_observed": 2,
+              "rtc_samples": 11,
+              "alm_samples": 11,
+              "rtc_min_sec": 3262883,
+              "rtc_max_sec": 3263184,
+              "drift_min_s": 0,
+              "drift_max_s": 1,
+              "stalled_samples": 0,
+              "max_poll": 61,
+              "max_line_bytes_seen": 102,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 84285,
+                "mask": 3,
+                "valid_domains": 2,
+                "rtc_valid": true,
+                "alm_valid": true,
+                "poll": 61,
+                "rtc_sec": 3263184,
+                "rtc_en": 1,
+                "drift_s": 1,
+                "stale": 0,
+                "alm_en": 0,
+                "alm_fired": 0,
+                "alm_sec": 0
+              }
+            },
+            "evidence": [
+              {
+                "line": 169,
+                "text": "SWEET PMICRTC V745: ok=1 m=3 rtc=3262883 en=1 drift=+0 stale=0 alm=0/0/0 p=1 d=r0:07/01/80,a0:07/03/01"
+              },
+              {
+                "line": 181,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 2992,
+                "text": "SWEET PMICRTC V745: ok=1 m=3 rtc=3262913 en=1 drift=+0 stale=0 alm=0/0/0 p=7"
+              },
+              {
+                "line": 4478,
+                "text": "SWEET PMICRTC V745: ok=1 m=3 rtc=3262943 en=1 drift=+0 stale=0 alm=0/0/0 p=13"
+              },
+              {
+                "line": 5066,
+                "text": "SWEET PMICRTC V745: ok=1 m=3 rtc=3262973 en=1 drift=+0 stale=0 alm=0/0/0 p=19"
+              },
+              {
+                "line": 5330,
+                "text": "SWEET PMICRTC V745: ok=1 m=3 rtc=3263003 en=1 drift=+0 stale=0 alm=0/0/0 p=25"
+              },
+              {
+                "line": 10892,
+                "text": "SWEET PMICRTC V745: ok=1 m=3 rtc=3263034 en=1 drift=+1 stale=0 alm=0/0/0 p=31"
+              },
+              {
+                "line": 26926,
+                "text": "SWEET PMICRTC V745: ok=1 m=3 rtc=3263064 en=1 drift=+1 stale=0 alm=0/0/0 p=37"
+              },
+              {
+                "line": 43222,
+                "text": "SWEET PMICRTC V745: ok=1 m=3 rtc=3263094 en=1 drift=+1 stale=0 alm=0/0/0 p=43"
+              },
+              {
+                "line": 52543,
+                "text": "SWEET PMICRTC V745: ok=1 m=3 rtc=3263124 en=1 drift=+1 stale=0 alm=0/0/0 p=49"
+              },
+              {
+                "line": 68882,
+                "text": "SWEET PMICRTC V745: ok=1 m=3 rtc=3263154 en=1 drift=+1 stale=0 alm=0/0/0 p=55"
+              },
+              {
+                "line": 84285,
+                "text": "SWEET PMICRTC V745: ok=1 m=3 rtc=3263184 en=1 drift=+1 stale=0 alm=0/0/0 p=61"
+              }
+            ],
+            "regressions": []
+          },
+          "vreg_v746": {
+            "name": "vreg_v746",
+            "status": "PASS",
+            "metrics": {
+              "vreg_registered": true,
+              "vreg_bypassed": false,
+              "cmdline_sweetvreg_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 11,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "total_domains": 3,
+              "min_valid_domains_observed": 3,
+              "max_valid_domains_observed": 3,
+              "ibb_samples": 11,
+              "lab_samples": 11,
+              "s10_samples": 11,
+              "s13_samples": 11,
+              "s1_samples": 11,
+              "ibb_min_mv": 5600,
+              "ibb_max_mv": 5600,
+              "lab_min_mv": 5600,
+              "lab_max_mv": 5600,
+              "max_poll": 59,
+              "max_line_bytes_seen": 86,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 79819,
+                "mask": 7,
+                "valid_domains": 3,
+                "ibb_valid": true,
+                "lab_valid": true,
+                "s10_valid": true,
+                "s13_valid": true,
+                "s1_valid": true,
+                "poll": 59,
+                "ibb_en": 1,
+                "ibb_ok": 1,
+                "ibb_mv": 5600,
+                "lab_en": 0,
+                "lab_ok": 1,
+                "lab_mv": 5600,
+                "s10_en": 1,
+                "s10_ok": 1,
+                "s13_en": 1,
+                "s13_ok": 1,
+                "s1_en": 1,
+                "s1_ok": 1
+              }
+            },
+            "evidence": [
+              {
+                "line": 170,
+                "text": "SWEET VREG V746: ok=1 m=7 ibb=1/1/5600 lab=0/1/5600 s10=1/1 s13=1/1 s1=0/0 p=1 d=0/0/0"
+              },
+              {
+                "line": 181,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 2302,
+                "text": "SWEET VREG V746: ok=1 m=7 ibb=1/1/5600 lab=0/1/5600 s10=1/1 s13=1/1 s1=1/1 p=5"
+              },
+              {
+                "line": 3597,
+                "text": "SWEET VREG V746: ok=1 m=7 ibb=1/1/5600 lab=0/1/5600 s10=1/1 s13=1/1 s1=1/1 p=11"
+              },
+              {
+                "line": 4853,
+                "text": "SWEET VREG V746: ok=1 m=7 ibb=1/1/5600 lab=0/1/5600 s10=1/1 s13=1/1 s1=1/1 p=17"
+              },
+              {
+                "line": 5280,
+                "text": "SWEET VREG V746: ok=1 m=7 ibb=1/1/5600 lab=0/1/5600 s10=1/1 s13=1/1 s1=1/1 p=23"
+              },
+              {
+                "line": 7159,
+                "text": "SWEET VREG V746: ok=1 m=7 ibb=1/1/5600 lab=0/1/5600 s10=1/1 s13=1/1 s1=1/1 p=29"
+              },
+              {
+                "line": 21711,
+                "text": "SWEET VREG V746: ok=1 m=7 ibb=1/1/5600 lab=0/1/5600 s10=1/1 s13=1/1 s1=1/1 p=35"
+              },
+              {
+                "line": 37902,
+                "text": "SWEET VREG V746: ok=1 m=7 ibb=1/1/5600 lab=0/1/5600 s10=1/1 s13=1/1 s1=1/1 p=41"
+              },
+              {
+                "line": 47355,
+                "text": "SWEET VREG V746: ok=1 m=7 ibb=1/1/5600 lab=0/1/5600 s10=1/1 s13=1/1 s1=1/1 p=47"
+              },
+              {
+                "line": 63589,
+                "text": "SWEET VREG V746: ok=1 m=7 ibb=1/1/5600 lab=0/1/5600 s10=1/1 s13=1/1 s1=1/1 p=53"
+              },
+              {
+                "line": 79819,
+                "text": "SWEET VREG V746: ok=1 m=7 ibb=1/1/5600 lab=0/1/5600 s10=1/1 s13=1/1 s1=1/1 p=59"
+              }
+            ],
+            "regressions": []
+          },
+          "pmicgpio_v747": {
+            "name": "pmicgpio_v747",
+            "status": "PASS",
+            "metrics": {
+              "pmicgpio_registered": true,
+              "pmicgpio_bypassed": false,
+              "cmdline_sweetpmicgpio_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 11,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "total_domains": 2,
+              "min_valid_domains_observed": 2,
+              "max_valid_domains_observed": 2,
+              "g5_samples": 11,
+              "g6_samples": 11,
+              "g20_samples": 11,
+              "g21_samples": 11,
+              "i1_samples": 11,
+              "i5_samples": 11,
+              "max_poll": 61,
+              "max_line_bytes_seen": 95,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 84331,
+                "mask": 3,
+                "valid_domains": 2,
+                "g5_valid": true,
+                "g6_valid": true,
+                "g20_valid": true,
+                "g21_valid": true,
+                "i1_valid": true,
+                "i5_valid": true,
+                "poll": 61,
+                "g5_en": 1,
+                "g5_mode": 0,
+                "g5_lvl": 1,
+                "g6_en": 1,
+                "g6_mode": 0,
+                "g6_lvl": 1,
+                "g20_en": 1,
+                "g20_mode": 0,
+                "g20_lvl": 0,
+                "g21_en": 1,
+                "g21_mode": 0,
+                "g21_lvl": 0,
+                "i1_en": 1,
+                "i1_mode": 0,
+                "i1_lvl": 0,
+                "i5_en": 0,
+                "i5_mode": 0,
+                "i5_lvl": 0
+              }
+            },
+            "evidence": [
+              {
+                "line": 171,
+                "text": "SWEET PMICGPIO V747: ok=1 m=3 g5=1/0/1 g6=1/0/1 g20=1/0/0 g21=1/0/0 i1=1/0/0 i5=0/0/0 p=1 d=0/0"
+              },
+              {
+                "line": 181,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 3015,
+                "text": "SWEET PMICGPIO V747: ok=1 m=3 g5=1/0/1 g6=1/0/1 g20=1/0/0 g21=1/0/0 i1=1/0/0 i5=0/0/0 p=7"
+              },
+              {
+                "line": 4487,
+                "text": "SWEET PMICGPIO V747: ok=1 m=3 g5=1/0/1 g6=1/0/1 g20=1/0/0 g21=1/0/0 i1=1/0/0 i5=0/0/0 p=13"
+              },
+              {
+                "line": 5134,
+                "text": "SWEET PMICGPIO V747: ok=1 m=3 g5=1/0/1 g6=1/0/1 g20=1/0/0 g21=1/0/0 i1=1/0/0 i5=0/0/0 p=19"
+              },
+              {
+                "line": 5339,
+                "text": "SWEET PMICGPIO V747: ok=1 m=3 g5=1/0/1 g6=1/0/1 g20=1/0/0 g21=1/0/0 i1=1/0/0 i5=0/0/0 p=25"
+              },
+              {
+                "line": 11188,
+                "text": "SWEET PMICGPIO V747: ok=1 m=3 g5=1/0/1 g6=1/0/1 g20=1/0/0 g21=1/0/0 i1=1/0/0 i5=0/0/0 p=31"
+              },
+              {
+                "line": 27214,
+                "text": "SWEET PMICGPIO V747: ok=1 m=3 g5=1/0/1 g6=1/0/1 g20=1/0/0 g21=1/0/0 i1=1/0/0 i5=0/0/0 p=37"
+              },
+              {
+                "line": 43586,
+                "text": "SWEET PMICGPIO V747: ok=1 m=3 g5=1/0/1 g6=1/0/1 g20=1/0/0 g21=1/0/0 i1=1/0/0 i5=0/0/0 p=43"
+              },
+              {
+                "line": 52934,
+                "text": "SWEET PMICGPIO V747: ok=1 m=3 g5=1/0/1 g6=1/0/1 g20=1/0/0 g21=1/0/0 i1=1/0/0 i5=0/0/0 p=49"
+              },
+              {
+                "line": 69316,
+                "text": "SWEET PMICGPIO V747: ok=1 m=3 g5=1/0/1 g6=1/0/1 g20=1/0/0 g21=1/0/0 i1=1/0/0 i5=0/0/0 p=55"
+              },
+              {
+                "line": 84331,
+                "text": "SWEET PMICGPIO V747: ok=1 m=3 g5=1/0/1 g6=1/0/1 g20=1/0/0 g21=1/0/0 i1=1/0/0 i5=0/0/0 p=61"
+              }
+            ],
+            "regressions": []
+          },
+          "vadc_v748": {
+            "name": "vadc_v748",
+            "status": "PASS",
+            "metrics": {
+              "vadc_registered": true,
+              "vadc_bypassed": false,
+              "cmdline_sweetvadc_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 14,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "total_domains": 2,
+              "min_valid_domains_observed": 2,
+              "max_valid_domains_observed": 2,
+              "v31_samples": 14,
+              "tm34_samples": 14,
+              "rr245_samples": 14,
+              "max_poll": 56,
+              "max_line_bytes_seen": 80,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 71713,
+                "mask": 3,
+                "valid_domains": 2,
+                "v31_valid": true,
+                "tm34_valid": true,
+                "rr245_valid": true,
+                "poll": 56,
+                "v31_en": 0,
+                "v31_st1": "01",
+                "v31_raw16": "8000",
+                "tm34_en": 0,
+                "tm34_st1": "01",
+                "tm34_raw16": "0000",
+                "rr245_en": 1,
+                "rr245_st1": "7a",
+                "rr245_raw16": "04c3"
+              }
+            },
+            "evidence": [
+              {
+                "line": 172,
+                "text": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/7a/04bd p=1 d=0/0"
+              },
+              {
+                "line": 181,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 3006,
+                "text": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/fa/04c2 p=7"
+              },
+              {
+                "line": 3189,
+                "text": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/7a/04c2 p=8"
+              },
+              {
+                "line": 4615,
+                "text": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/7a/04c4 p=14"
+              },
+              {
+                "line": 5125,
+                "text": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/fa/04c4 p=19"
+              },
+              {
+                "line": 5195,
+                "text": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/7a/04c4 p=20"
+              },
+              {
+                "line": 5344,
+                "text": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/7a/04c4 p=26"
+              },
+              {
+                "line": 10969,
+                "text": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/fa/04c4 p=31"
+              },
+              {
+                "line": 13676,
+                "text": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/7a/04c4 p=32"
+              },
+              {
+                "line": 29683,
+                "text": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/7a/04c4 p=38"
+              },
+              {
+                "line": 43330,
+                "text": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/fa/04c4 p=43"
+              },
+              {
+                "line": 45474,
+                "text": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/7a/04c3 p=44"
+              },
+              {
+                "line": 55324,
+                "text": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/7a/04c3 p=50"
+              },
+              {
+                "line": 71713,
+                "text": "SWEET VADC V748: ok=1 m=3 v31=0/01/8000 tm34=0/01/0000 rr245=1/7a/04c3 p=56"
+              }
+            ],
+            "regressions": []
+          },
+          "tempalarm_v749": {
+            "name": "tempalarm_v749",
+            "status": "PASS",
+            "metrics": {
+              "tempalarm_registered": true,
+              "tempalarm_bypassed": false,
+              "cmdline_sweettempalarm_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 11,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "total_domains": 3,
+              "min_valid_domains_observed": 3,
+              "max_valid_domains_observed": 3,
+              "pm_samples": 11,
+              "pmi_samples": 11,
+              "pm8005_samples": 11,
+              "max_poll": 61,
+              "max_line_bytes_seen": 86,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 84303,
+                "mask": 7,
+                "valid_domains": 3,
+                "pm_valid": true,
+                "pmi_valid": true,
+                "pm8005_valid": true,
+                "poll": 61,
+                "pm_en": 1,
+                "pm_stage": 0,
+                "pm_alarm": 0,
+                "pm_thresh_c": 115,
+                "pmi_en": 1,
+                "pmi_stage": 0,
+                "pmi_alarm": 0,
+                "pmi_thresh_c": 115,
+                "pm8005_en": 1,
+                "pm8005_stage": 0,
+                "pm8005_alarm": 0,
+                "pm8005_thresh_c": 115
+              }
+            },
+            "evidence": [
+              {
+                "line": 173,
+                "text": "SWEET TEMPALARM V749: ok=1 m=7 pm=1/0/0/115 pmi=1/0/0/115 pm8005=1/0/0/115 p=1 d=0/0/0"
+              },
+              {
+                "line": 181,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 3009,
+                "text": "SWEET TEMPALARM V749: ok=1 m=7 pm=1/0/0/115 pmi=1/0/0/115 pm8005=1/0/0/115 p=7"
+              },
+              {
+                "line": 4481,
+                "text": "SWEET TEMPALARM V749: ok=1 m=7 pm=1/0/0/115 pmi=1/0/0/115 pm8005=1/0/0/115 p=13"
+              },
+              {
+                "line": 5128,
+                "text": "SWEET TEMPALARM V749: ok=1 m=7 pm=1/0/0/115 pmi=1/0/0/115 pm8005=1/0/0/115 p=19"
+              },
+              {
+                "line": 5333,
+                "text": "SWEET TEMPALARM V749: ok=1 m=7 pm=1/0/0/115 pmi=1/0/0/115 pm8005=1/0/0/115 p=25"
+              },
+              {
+                "line": 11007,
+                "text": "SWEET TEMPALARM V749: ok=1 m=7 pm=1/0/0/115 pmi=1/0/0/115 pm8005=1/0/0/115 p=31"
+              },
+              {
+                "line": 27070,
+                "text": "SWEET TEMPALARM V749: ok=1 m=7 pm=1/0/0/115 pmi=1/0/0/115 pm8005=1/0/0/115 p=37"
+              },
+              {
+                "line": 43370,
+                "text": "SWEET TEMPALARM V749: ok=1 m=7 pm=1/0/0/115 pmi=1/0/0/115 pm8005=1/0/0/115 p=43"
+              },
+              {
+                "line": 52686,
+                "text": "SWEET TEMPALARM V749: ok=1 m=7 pm=1/0/0/115 pmi=1/0/0/115 pm8005=1/0/0/115 p=49"
+              },
+              {
+                "line": 69031,
+                "text": "SWEET TEMPALARM V749: ok=1 m=7 pm=1/0/0/115 pmi=1/0/0/115 pm8005=1/0/0/115 p=55"
+              },
+              {
+                "line": 84303,
+                "text": "SWEET TEMPALARM V749: ok=1 m=7 pm=1/0/0/115 pmi=1/0/0/115 pm8005=1/0/0/115 p=61"
+              }
+            ],
+            "regressions": []
+          },
+          "coincell_v750": {
+            "name": "coincell_v750",
+            "status": "PASS",
+            "metrics": {
+              "coincell_registered": true,
+              "coincell_bypassed": false,
+              "cmdline_sweetcoincell_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 11,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "max_poll": 61,
+              "max_line_bytes_seen": 79,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 84286,
+                "en": 1,
+                "rset": 2100,
+                "vset": 2500,
+                "ptype": "0x02",
+                "psub": "0x20",
+                "poll": 61
+              }
+            },
+            "evidence": [
+              {
+                "line": 174,
+                "text": "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=2500 ptype=0x02 psub=0x20 p=1 d=0"
+              },
+              {
+                "line": 181,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 3010,
+                "text": "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=2500 ptype=0x02 psub=0x20 p=7"
+              },
+              {
+                "line": 4482,
+                "text": "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=2500 ptype=0x02 psub=0x20 p=13"
+              },
+              {
+                "line": 5127,
+                "text": "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=2500 ptype=0x02 psub=0x20 p=19"
+              },
+              {
+                "line": 5332,
+                "text": "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=2500 ptype=0x02 psub=0x20 p=25"
+              },
+              {
+                "line": 10968,
+                "text": "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=2500 ptype=0x02 psub=0x20 p=31"
+              },
+              {
+                "line": 26998,
+                "text": "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=2500 ptype=0x02 psub=0x20 p=37"
+              },
+              {
+                "line": 43291,
+                "text": "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=2500 ptype=0x02 psub=0x20 p=43"
+              },
+              {
+                "line": 52578,
+                "text": "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=2500 ptype=0x02 psub=0x20 p=49"
+              },
+              {
+                "line": 68920,
+                "text": "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=2500 ptype=0x02 psub=0x20 p=55"
+              },
+              {
+                "line": 84286,
+                "text": "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=2500 ptype=0x02 psub=0x20 p=61"
+              }
+            ],
+            "regressions": []
+          },
+          "revid_v751": {
+            "name": "revid_v751",
+            "status": "PASS",
+            "metrics": {
+              "revid_registered": true,
+              "revid_bypassed": false,
+              "cmdline_sweetrevid_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 11,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "max_domains_seen": 3,
+              "domains_seen_mask": 7,
+              "max_poll": 61,
+              "max_line_bytes_seen": 94,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 84310,
+                "mask": 7,
+                "pm": "0.0/2.0/51:14",
+                "pmi": "0.0/2.1/51:15",
+                "pm8005": "0.0/2.0/51:18",
+                "poll": 61
+              }
+            },
+            "evidence": [
+              {
+                "line": 175,
+                "text": "SWEET REVID V751: ok=1 m=7 pm=0.0/2.0/51:14 pmi=0.0/2.1/51:15 pm8005=0.0/2.0/51:18 p=1 d=0/0/0"
+              },
+              {
+                "line": 181,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 3012,
+                "text": "SWEET REVID V751: ok=1 m=7 pm=0.0/2.0/51:14 pmi=0.0/2.1/51:15 pm8005=0.0/2.0/51:18 p=7"
+              },
+              {
+                "line": 4484,
+                "text": "SWEET REVID V751: ok=1 m=7 pm=0.0/2.0/51:14 pmi=0.0/2.1/51:15 pm8005=0.0/2.0/51:18 p=13"
+              },
+              {
+                "line": 5130,
+                "text": "SWEET REVID V751: ok=1 m=7 pm=0.0/2.0/51:14 pmi=0.0/2.1/51:15 pm8005=0.0/2.0/51:18 p=19"
+              },
+              {
+                "line": 5336,
+                "text": "SWEET REVID V751: ok=1 m=7 pm=0.0/2.0/51:14 pmi=0.0/2.1/51:15 pm8005=0.0/2.0/51:18 p=25"
+              },
+              {
+                "line": 11008,
+                "text": "SWEET REVID V751: ok=1 m=7 pm=0.0/2.0/51:14 pmi=0.0/2.1/51:15 pm8005=0.0/2.0/51:18 p=31"
+              },
+              {
+                "line": 27071,
+                "text": "SWEET REVID V751: ok=1 m=7 pm=0.0/2.0/51:14 pmi=0.0/2.1/51:15 pm8005=0.0/2.0/51:18 p=37"
+              },
+              {
+                "line": 43441,
+                "text": "SWEET REVID V751: ok=1 m=7 pm=0.0/2.0/51:14 pmi=0.0/2.1/51:15 pm8005=0.0/2.0/51:18 p=43"
+              },
+              {
+                "line": 52756,
+                "text": "SWEET REVID V751: ok=1 m=7 pm=0.0/2.0/51:14 pmi=0.0/2.1/51:15 pm8005=0.0/2.0/51:18 p=49"
+              },
+              {
+                "line": 69103,
+                "text": "SWEET REVID V751: ok=1 m=7 pm=0.0/2.0/51:14 pmi=0.0/2.1/51:15 pm8005=0.0/2.0/51:18 p=55"
+              },
+              {
+                "line": 84310,
+                "text": "SWEET REVID V751: ok=1 m=7 pm=0.0/2.0/51:14 pmi=0.0/2.1/51:15 pm8005=0.0/2.0/51:18 p=61"
+              }
+            ],
+            "regressions": []
+          },
+          "bcl_v752": {
+            "name": "bcl_v752",
+            "status": "PASS",
+            "metrics": {
+              "bcl_registered": true,
+              "bcl_bypassed": false,
+              "cmdline_sweetbcl_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 11,
+              "lmh_seen_count": 11,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "max_poll": 61,
+              "max_line_bytes_seen": 129,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 84298,
+                "en": 1,
+                "ptype": "0d",
+                "psub": "12",
+                "sts": "02/00",
+                "cfg": "8d",
+                "vbat": "4134mv",
+                "vbat_mv": 4134,
+                "ibat_ma": 160,
+                "vmin": "4095mv",
+                "vmin_mv": 4095,
+                "imax_ma": 640,
+                "lmh": "0d:0b/00",
+                "poll": 61
+              }
+            },
+            "evidence": [
+              {
+                "line": 176,
+                "text": "SWEET BCL V752: ok=1 en=1 ptype=0d psub=12 sts=02/00 cfg=8d vbat=4134mv ibat=160ma vmin=4095mv imax=160ma lmh=0d:0b/00 p=1 d=0/0"
+              },
+              {
+                "line": 181,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 3013,
+                "text": "SWEET BCL V752: ok=1 en=1 ptype=0d psub=12 sts=02/00 cfg=8d vbat=4134mv ibat=160ma vmin=4095mv imax=480ma lmh=0d:0b/00 p=7 d=0/0"
+              },
+              {
+                "line": 4483,
+                "text": "SWEET BCL V752: ok=1 en=1 ptype=0d psub=12 sts=02/00 cfg=8d vbat=4134mv ibat=160ma vmin=4095mv imax=640ma lmh=0d:0b/00 p=13 d=0/0"
+              },
+              {
+                "line": 5129,
+                "text": "SWEET BCL V752: ok=1 en=1 ptype=0d psub=12 sts=02/00 cfg=8d vbat=4134mv ibat=80ma vmin=4095mv imax=640ma lmh=0d:0b/00 p=19 d=0/0"
+              },
+              {
+                "line": 5335,
+                "text": "SWEET BCL V752: ok=1 en=1 ptype=0d psub=12 sts=02/00 cfg=8d vbat=4134mv ibat=160ma vmin=4095mv imax=640ma lmh=0d:0b/00 p=25 d=0/0"
+              },
+              {
+                "line": 11042,
+                "text": "SWEET BCL V752: ok=1 en=1 ptype=0d psub=12 sts=02/00 cfg=8d vbat=4134mv ibat=160ma vmin=4095mv imax=640ma lmh=0d:0b/00 p=31 d=0/0"
+              },
+              {
+                "line": 27068,
+                "text": "SWEET BCL V752: ok=1 en=1 ptype=0d psub=12 sts=02/00 cfg=8d vbat=4134mv ibat=160ma vmin=4095mv imax=640ma lmh=0d:0b/00 p=37 d=0/0"
+              },
+              {
+                "line": 43368,
+                "text": "SWEET BCL V752: ok=1 en=1 ptype=0d psub=12 sts=02/00 cfg=8d vbat=4134mv ibat=0ma vmin=4095mv imax=640ma lmh=0d:0b/00 p=43 d=0/0"
+              },
+              {
+                "line": 52648,
+                "text": "SWEET BCL V752: ok=1 en=1 ptype=0d psub=12 sts=02/00 cfg=8d vbat=4134mv ibat=160ma vmin=4095mv imax=640ma lmh=0d:0b/00 p=49 d=0/0"
+              },
+              {
+                "line": 68993,
+                "text": "SWEET BCL V752: ok=1 en=1 ptype=0d psub=12 sts=02/00 cfg=8d vbat=4134mv ibat=80ma vmin=4095mv imax=640ma lmh=0d:0b/00 p=55 d=0/0"
+              },
+              {
+                "line": 84298,
+                "text": "SWEET BCL V752: ok=1 en=1 ptype=0d psub=12 sts=02/00 cfg=8d vbat=4134mv ibat=160ma vmin=4095mv imax=640ma lmh=0d:0b/00 p=61 d=0/0"
+              }
+            ],
+            "regressions": []
+          },
+          "typec_v753": {
+            "name": "typec_v753",
+            "status": "PASS",
+            "metrics": {
+              "typec_registered": true,
+              "typec_bypassed": false,
+              "cmdline_sweettypec_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 11,
+              "misc_seen_count": 11,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "max_poll": 61,
+              "max_line_bytes_seen": 115,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 84304,
+                "ptype": "02",
+                "psub": "63",
+                "rt": "10",
+                "cc": "cc2",
+                "mode": "ufp_std",
+                "apsd": "sdp",
+                "usbin": "in/450ma",
+                "usbin_state": "in",
+                "icl_ma": 450,
+                "st4": "53",
+                "iclo": "03",
+                "poll": 61
+              }
+            },
+            "evidence": [
+              {
+                "line": 177,
+                "text": "SWEET TYPEC V753: ok=1 ptype=02 psub=63 rt=10 cc=cc2 mode=ufp_std apsd=sdp usbin=in/450ma st4=53 iclo=03 p=1 d=0/0"
+              },
+              {
+                "line": 181,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 3014,
+                "text": "SWEET TYPEC V753: ok=1 ptype=02 psub=63 rt=10 cc=cc2 mode=ufp_std apsd=sdp usbin=in/450ma st4=53 iclo=03 p=7 d=0/0"
+              },
+              {
+                "line": 4488,
+                "text": "SWEET TYPEC V753: ok=1 ptype=02 psub=63 rt=10 cc=cc2 mode=ufp_std apsd=sdp usbin=in/450ma st4=53 iclo=03 p=13 d=0/0"
+              },
+              {
+                "line": 5133,
+                "text": "SWEET TYPEC V753: ok=1 ptype=02 psub=63 rt=10 cc=cc2 mode=ufp_std apsd=sdp usbin=in/450ma st4=53 iclo=03 p=19 d=0/0"
+              },
+              {
+                "line": 5338,
+                "text": "SWEET TYPEC V753: ok=1 ptype=02 psub=63 rt=10 cc=cc2 mode=ufp_std apsd=sdp usbin=in/450ma st4=53 iclo=03 p=25 d=0/0"
+              },
+              {
+                "line": 11044,
+                "text": "SWEET TYPEC V753: ok=1 ptype=02 psub=63 rt=10 cc=cc2 mode=ufp_std apsd=sdp usbin=in/450ma st4=53 iclo=03 p=31 d=0/0"
+              },
+              {
+                "line": 27073,
+                "text": "SWEET TYPEC V753: ok=1 ptype=02 psub=63 rt=10 cc=cc2 mode=ufp_std apsd=sdp usbin=in/450ma st4=53 iclo=03 p=37 d=0/0"
+              },
+              {
+                "line": 43408,
+                "text": "SWEET TYPEC V753: ok=1 ptype=02 psub=63 rt=10 cc=cc2 mode=ufp_std apsd=sdp usbin=in/450ma st4=53 iclo=03 p=43 d=0/0"
+              },
+              {
+                "line": 52723,
+                "text": "SWEET TYPEC V753: ok=1 ptype=02 psub=63 rt=10 cc=cc2 mode=ufp_std apsd=sdp usbin=in/450ma st4=53 iclo=03 p=49 d=0/0"
+              },
+              {
+                "line": 69064,
+                "text": "SWEET TYPEC V753: ok=1 ptype=02 psub=63 rt=10 cc=cc2 mode=ufp_std apsd=sdp usbin=in/450ma st4=53 iclo=03 p=55 d=0/0"
+              },
+              {
+                "line": 84304,
+                "text": "SWEET TYPEC V753: ok=1 ptype=02 psub=63 rt=10 cc=cc2 mode=ufp_std apsd=sdp usbin=in/450ma st4=53 iclo=03 p=61 d=0/0"
+              }
+            ],
+            "regressions": []
+          },
+          "flash_v754": {
+            "name": "flash_v754",
+            "status": "PASS",
+            "metrics": {
+              "flash_registered": true,
+              "flash_bypassed": false,
+              "cmdline_sweetflash_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 11,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "max_poll": 61,
+              "max_line_bytes_seen": 124,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 84309,
+                "ptype": "18",
+                "psub": "03",
+                "st": "00/00/c0",
+                "rt": "00",
+                "mod": 0,
+                "ch": "off",
+                "flt": "st3_derate",
+                "state": "idle",
+                "ires": "00",
+                "strb": "1/1/1",
+                "poll": 61
+              }
+            },
+            "evidence": [
+              {
+                "line": 178,
+                "text": "SWEET FLASH V754: ok=1 ptype=18 psub=03 st=00/00/c0 rt=00 mod=0 ch=off flt=st3_derate state=idle ires=00 strb=1/1/1 p=1 d=0"
+              },
+              {
+                "line": 181,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 3017,
+                "text": "SWEET FLASH V754: ok=1 ptype=18 psub=03 st=00/00/c0 rt=00 mod=0 ch=off flt=st3_derate state=idle ires=00 strb=1/1/1 p=7 d=0"
+              },
+              {
+                "line": 4486,
+                "text": "SWEET FLASH V754: ok=1 ptype=18 psub=03 st=00/00/c0 rt=00 mod=0 ch=off flt=st3_derate state=idle ires=00 strb=1/1/1 p=13 d=0"
+              },
+              {
+                "line": 5132,
+                "text": "SWEET FLASH V754: ok=1 ptype=18 psub=03 st=00/00/c0 rt=00 mod=0 ch=off flt=st3_derate state=idle ires=00 strb=1/1/1 p=19 d=0"
+              },
+              {
+                "line": 5337,
+                "text": "SWEET FLASH V754: ok=1 ptype=18 psub=03 st=00/00/c0 rt=00 mod=0 ch=off flt=st3_derate state=idle ires=00 strb=1/1/1 p=25 d=0"
+              },
+              {
+                "line": 11043,
+                "text": "SWEET FLASH V754: ok=1 ptype=18 psub=03 st=00/00/c0 rt=00 mod=0 ch=off flt=st3_derate state=idle ires=00 strb=1/1/1 p=31 d=0"
+              },
+              {
+                "line": 27072,
+                "text": "SWEET FLASH V754: ok=1 ptype=18 psub=03 st=00/00/c0 rt=00 mod=0 ch=off flt=st3_derate state=idle ires=00 strb=1/1/1 p=37 d=0"
+              },
+              {
+                "line": 43442,
+                "text": "SWEET FLASH V754: ok=1 ptype=18 psub=03 st=00/00/c0 rt=00 mod=0 ch=off flt=st3_derate state=idle ires=00 strb=1/1/1 p=43 d=0"
+              },
+              {
+                "line": 52757,
+                "text": "SWEET FLASH V754: ok=1 ptype=18 psub=03 st=00/00/c0 rt=00 mod=0 ch=off flt=st3_derate state=idle ires=00 strb=1/1/1 p=49 d=0"
+              },
+              {
+                "line": 69102,
+                "text": "SWEET FLASH V754: ok=1 ptype=18 psub=03 st=00/00/c0 rt=00 mod=0 ch=off flt=st3_derate state=idle ires=00 strb=1/1/1 p=55 d=0"
+              },
+              {
+                "line": 84309,
+                "text": "SWEET FLASH V754: ok=1 ptype=18 psub=03 st=00/00/c0 rt=00 mod=0 ch=off flt=st3_derate state=idle ires=00 strb=1/1/1 p=61 d=0"
+              }
+            ],
+            "regressions": []
+          },
+          "batif_v755": {
+            "name": "batif_v755",
+            "status": "PASS",
+            "metrics": {
+              "batif_registered": true,
+              "batif_bypassed": false,
+              "cmdline_sweetbatif_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 11,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "max_poll": 61,
+              "max_line_bytes_seen": 129,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 84291,
+                "ptype": "02",
+                "psub": "62",
+                "rt": "00",
+                "pres": "present",
+                "alrt": "ok",
+                "state": "ok",
+                "ship": 0,
+                "ocp": "0/0",
+                "lb": "1/3",
+                "fet": 0,
+                "msrc": "none",
+                "malg": "0",
+                "poll": 61
+              }
+            },
+            "evidence": [
+              {
+                "line": 179,
+                "text": "SWEET BATIF V755: ok=1 ptype=02 psub=62 rt=00 pres=present alrt=ok state=ok ship=0 ocp=0/0 lb=1/3 fet=0 msrc=none malg=0 p=1 d=0"
+              },
+              {
+                "line": 181,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 3008,
+                "text": "SWEET BATIF V755: ok=1 ptype=02 psub=62 rt=00 pres=present alrt=ok state=ok ship=0 ocp=0/0 lb=1/3 fet=0 msrc=none malg=0 p=7 d=0"
+              },
+              {
+                "line": 4480,
+                "text": "SWEET BATIF V755: ok=1 ptype=02 psub=62 rt=00 pres=present alrt=ok state=ok ship=0 ocp=0/0 lb=1/3 fet=0 msrc=none malg=0 p=13 d=0"
+              },
+              {
+                "line": 5126,
+                "text": "SWEET BATIF V755: ok=1 ptype=02 psub=62 rt=00 pres=present alrt=ok state=ok ship=0 ocp=0/0 lb=1/3 fet=0 msrc=none malg=0 p=19 d=0"
+              },
+              {
+                "line": 5331,
+                "text": "SWEET BATIF V755: ok=1 ptype=02 psub=62 rt=00 pres=present alrt=ok state=ok ship=0 ocp=0/0 lb=1/3 fet=0 msrc=none malg=0 p=25 d=0"
+              },
+              {
+                "line": 10967,
+                "text": "SWEET BATIF V755: ok=1 ptype=02 psub=62 rt=00 pres=present alrt=ok state=ok ship=0 ocp=0/0 lb=1/3 fet=0 msrc=none malg=0 p=31 d=0"
+              },
+              {
+                "line": 26997,
+                "text": "SWEET BATIF V755: ok=1 ptype=02 psub=62 rt=00 pres=present alrt=ok state=ok ship=0 ocp=0/0 lb=1/3 fet=0 msrc=none malg=0 p=37 d=0"
+              },
+              {
+                "line": 43297,
+                "text": "SWEET BATIF V755: ok=1 ptype=02 psub=62 rt=00 pres=present alrt=ok state=ok ship=0 ocp=0/0 lb=1/3 fet=0 msrc=none malg=0 p=43 d=0"
+              },
+              {
+                "line": 52577,
+                "text": "SWEET BATIF V755: ok=1 ptype=02 psub=62 rt=00 pres=present alrt=ok state=ok ship=0 ocp=0/0 lb=1/3 fet=0 msrc=none malg=0 p=49 d=0"
+              },
+              {
+                "line": 68921,
+                "text": "SWEET BATIF V755: ok=1 ptype=02 psub=62 rt=00 pres=present alrt=ok state=ok ship=0 ocp=0/0 lb=1/3 fet=0 msrc=none malg=0 p=55 d=0"
+              },
+              {
+                "line": 84291,
+                "text": "SWEET BATIF V755: ok=1 ptype=02 psub=62 rt=00 pres=present alrt=ok state=ok ship=0 ocp=0/0 lb=1/3 fet=0 msrc=none malg=0 p=61 d=0"
+              }
+            ],
+            "regressions": []
+          },
+          "dcin_v756": {
+            "name": "dcin_v756",
+            "status": "PASS",
+            "metrics": {
+              "dcin_registered": true,
+              "dcin_bypassed": false,
+              "cmdline_sweetdcin_zero": false,
+              "log_bypassed_confirmed": false,
+              "sample_count": 11,
+              "fail_closed": 0,
+              "inv": 0,
+              "oob": 0,
+              "max_poll": 61,
+              "max_line_bytes_seen": 118,
+              "over_limit_lines": 0,
+              "last_sample": {
+                "line": 84297,
+                "dcin": "02/64",
+                "dcin_rt": "06",
+                "in": "00/uv",
+                "icl_ma": 500,
+                "aicl": 1,
+                "otg_valid": true,
+                "otg": "02/66",
+                "otg_rt": "00",
+                "otg_st": "00/off",
+                "cmd": 0,
+                "ilim_ma": 250,
+                "poll": 61
+              }
+            },
+            "evidence": [
+              {
+                "line": 180,
+                "text": "SWEET DCIN V756: ok=1 dcin=02/64 rt=06 in=00/uv icl=500mA aicl=1 otg=02/66 rt=00 st=00/off cmd=0 ilim=250mA p=1 d=0/0"
+              },
+              {
+                "line": 181,
+                "text": "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1"
+              },
+              {
+                "line": 3016,
+                "text": "SWEET DCIN V756: ok=1 dcin=02/64 rt=06 in=00/uv icl=500mA aicl=1 otg=02/66 rt=00 st=00/off cmd=0 ilim=250mA p=7 d=0/0"
+              },
+              {
+                "line": 4485,
+                "text": "SWEET DCIN V756: ok=1 dcin=02/64 rt=06 in=00/uv icl=500mA aicl=1 otg=02/66 rt=00 st=00/off cmd=0 ilim=250mA p=13 d=0/0"
+              },
+              {
+                "line": 5131,
+                "text": "SWEET DCIN V756: ok=1 dcin=02/64 rt=06 in=00/uv icl=500mA aicl=1 otg=02/66 rt=00 st=00/off cmd=0 ilim=250mA p=19 d=0/0"
+              },
+              {
+                "line": 5334,
+                "text": "SWEET DCIN V756: ok=1 dcin=02/64 rt=06 in=00/uv icl=500mA aicl=1 otg=02/66 rt=00 st=00/off cmd=0 ilim=250mA p=25 d=0/0"
+              },
+              {
+                "line": 11009,
+                "text": "SWEET DCIN V756: ok=1 dcin=02/64 rt=06 in=00/uv icl=500mA aicl=1 otg=02/66 rt=00 st=00/off cmd=0 ilim=250mA p=31 d=0/0"
+              },
+              {
+                "line": 27069,
+                "text": "SWEET DCIN V756: ok=1 dcin=02/64 rt=06 in=00/uv icl=500mA aicl=1 otg=02/66 rt=00 st=00/off cmd=0 ilim=250mA p=37 d=0/0"
+              },
+              {
+                "line": 43369,
+                "text": "SWEET DCIN V756: ok=1 dcin=02/64 rt=06 in=00/uv icl=500mA aicl=1 otg=02/66 rt=00 st=00/off cmd=0 ilim=250mA p=43 d=0/0"
+              },
+              {
+                "line": 52650,
+                "text": "SWEET DCIN V756: ok=1 dcin=02/64 rt=06 in=00/uv icl=500mA aicl=1 otg=02/66 rt=00 st=00/off cmd=0 ilim=250mA p=49 d=0/0"
+              },
+              {
+                "line": 68992,
+                "text": "SWEET DCIN V756: ok=1 dcin=02/64 rt=06 in=00/uv icl=500mA aicl=1 otg=02/66 rt=00 st=00/off cmd=0 ilim=250mA p=55 d=0/0"
+              },
+              {
+                "line": 84297,
+                "text": "SWEET DCIN V756: ok=1 dcin=02/64 rt=06 in=00/uv icl=500mA aicl=1 otg=02/66 rt=00 st=00/off cmd=0 ilim=250mA p=61 d=0/0"
+              }
+            ],
+            "regressions": []
+          },
+          "serial_integrity": {
+            "name": "serial_integrity",
+            "status": "PASS",
+            "metrics": {
+              "vermeer_status_count": 2,
+              "max_dropped": 0,
+              "dropped_zero": true,
+              "scoped_lines_checked": 334,
+              "scoped_max_line_bytes": 169,
+              "legacy_battery_max_bytes": 185,
+              "max_line_bytes_limit": 180,
+              "over_limit_count": 0
+            },
+            "evidence": [
+              {
+                "line": 290,
+                "text": "VERMEER DEBUG: K70DBG004 events=156 tx=2046 rx=29 log=14890 dropped=0"
+              },
+              {
+                "line": 17025,
+                "text": "VERMEER DEBUG: K70DBG004 events=5964 tx=2078458 rx=60 log=2078458 dropped=0"
+              }
+            ],
+            "regressions": []
+          }
+        },
+        "regressions": [],
+        "device_operations": 0
+      },
+      "return_evidence": {
+        "status": "PASS",
+        "complete": true,
+        "reason": "COMPLETE_CURRENT_BOOT_RETURN",
+        "current_token": "0caef985bd2db0bd",
+        "checkpoint_bytes": 14890,
+        "require_final_drain": true,
+        "marker_positions": [
+          84045,
+          84324,
+          84413,
+          84415
+        ],
+        "final_reset_marker_seen": true,
+        "regressions": []
+      },
+      "regressions": []
+    }
+  },
+  "regressions": [],
+  "device_operations": 0
+}
