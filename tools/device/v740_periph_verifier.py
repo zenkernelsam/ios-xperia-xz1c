@@ -80,7 +80,7 @@ RE_LOOP_ACK = re.compile(r"^SWEET LOOP ACK FASTBOOT token=([0-9a-f]{16})\b")
 # 0001: Peripheral IOKit services
 RE_PERIPH_V740 = re.compile(
     r"SWEET PERIPH V740: dt_hap=(\d+) hap=(\d+) rgb=(\d+) hall=(\d+)"
-    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?(?:\s+rtc=(\d+))?(?:\s+vreg=(\d+))?(?:\s+pmicgpio=(\d+))?(?:\s+vadc=(\d+))?(?:\s+tempalarm=(\d+))?(?:\s+coincell=(\d+))?(?:\s+revid=(\d+))?(?:\s+bcl=(\d+))?\b"
+    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?(?:\s+rtc=(\d+))?(?:\s+vreg=(\d+))?(?:\s+pmicgpio=(\d+))?(?:\s+vadc=(\d+))?(?:\s+tempalarm=(\d+))?(?:\s+coincell=(\d+))?(?:\s+revid=(\d+))?(?:\s+bcl=(\d+))?(?:\s+typec=(\d+))?\b"
 )
 RE_HAP_SVC = re.compile(
     r"SWEET HAP SVC: ms=(\d+) vm=0x([0-9a-fA-F]+) rc=(-?\d+) total=(\d+) rl=(\d+)\b"
@@ -379,6 +379,29 @@ RE_BCL_V752_ERR = re.compile(
 )
 RE_CMDLINE_BCL_OFF = re.compile(r"(?:^|\s)sweetbcl=0(?:\s|$)")
 
+# v753 F1: LilacPmicTypecService PMI8998 SMB2 USBIN / Type-C read-only SPMI Observer
+RE_TYPEC_V753_OK = re.compile(
+    r"SWEET TYPEC V753: ok=1 ptype=([0-9a-fA-F]{2}) psub=([0-9a-fA-F]{2}) "
+    r"rt=([0-9a-fA-F]{2}) cc=([^\s]+) mode=([^\s]+) apsd=([^\s]+) "
+    r"usbin=([^\s/]+)/([^\s]+) st4=([0-9a-fA-F]{2}) iclo=([0-9a-fA-F]{2}) "
+    r"p=(\d+)(?:\s+d=(\d+)/(\d+))?\b"
+)
+RE_TYPEC_V753_MA = re.compile(r"^(\d+)ma$")
+TYPEC_V753_CC_VALID = frozenset({"open", "cc1", "cc2"})
+TYPEC_V753_MODE_VALID = frozenset({"none", "audio", "attach", "dfp_src", "dfp_dbg", "dfp_aud", "ufp_3a", "ufp_1p5a", "ufp_std", "ufp_snk"})
+TYPEC_V753_APSD_VALID = frozenset({"none", "hvdcp3", "hvdcp2", "dcp", "cdp", "sdp", "ocp", "float", "unk"})
+TYPEC_V753_USBIN_VALID = frozenset({"ov", "col", "uv", "in_sus", "in", "off"})
+RE_TYPEC_V753_BYPASSED = re.compile(
+    r"SWEET TYPEC V753: bypassed=1 arg=sweettypec=0\b"
+)
+RE_TYPEC_V753_STOPPED = re.compile(
+    r"SWEET TYPEC V753: stopped=1 streak=(\d+) inv=(\d+) oob=(\d+)(?:\s+d=(\d+)/(\d+))?\b"
+)
+RE_TYPEC_V753_ERR = re.compile(
+    r"SWEET TYPEC V753: ok=0 err=([^\s]+)(?:\s+d=(\d+)/(\d+))?\b"
+)
+RE_CMDLINE_TYPEC_OFF = re.compile(r"(?:^|\s)sweettypec=0(?:\s|$)")
+
 # Serial completeness & line-length gate
 RE_VERMEER_STATUS = re.compile(
     r"VERMEER DEBUG: K70DBG004 events=(\d+) tx=(\d+) rx=(\d+) log=(\d+) dropped=(\d+)"
@@ -405,6 +428,7 @@ SCOPED_LINE_PREFIXES = (
     "SWEET COINCELL V750:",
     "SWEET REVID V751:",
     "SWEET BCL V752:",
+    "SWEET TYPEC V753:",
     "SWEET QUIET STUB ",
     "SWEET GEOSAFEAREA ",
     "SWEET GEO:",
@@ -1550,6 +1574,205 @@ def check_bcl_v752(
             "log_bypassed_confirmed": log_bypass,
             "sample_count": len(ok_samples),
             "lmh_seen_count": lmh_seen_count,
+            "fail_closed": fail_closed_count,
+            "inv": inv_total,
+            "oob": oob_total,
+            "max_poll": prev_poll,
+            "max_line_bytes_seen": max_line_seen,
+            "over_limit_lines": over_limit_lines,
+            "last_sample": ok_samples[-1] if ok_samples else None,
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
+def check_typec_v753(
+    boot_lines: list[tuple[int, str, bytes]],
+    *,
+    allow_bypass: bool = False,
+    max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
+) -> dict[str, Any]:
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+    typec_registered: bool | None = None
+    cmdline_bypass = False
+    log_bypass = False
+    ok_samples: list[dict[str, Any]] = []
+    stopped_events: list[dict[str, Any]] = []
+    err_events: list[dict[str, Any]] = []
+    max_line_seen = 0
+    over_limit_lines = 0
+    prev_poll = 0
+    inv_total = 0
+    oob_total = 0
+    misc_seen_count = 0
+
+    for line_no, text, raw_line in boot_lines:
+        m_reg = RE_PERIPH_V740.search(text)
+        if m_reg and m_reg.group(16) is not None:
+            typec_val = int(m_reg.group(16))
+            typec_registered = typec_val == 1
+            evidence.append(_ev(line_no, text))
+            if typec_val != 1:
+                regressions.append(
+                    f"v753 F1 TYPEC registration failed: typec={typec_val} at line {line_no}"
+                )
+            continue
+
+        if RE_CMDLINE_TYPEC_OFF.search(text) and "SWEET TYPEC V753:" not in text:
+            cmdline_bypass = True
+            evidence.append(_ev(line_no, text))
+
+        if "SWEET TYPEC V753:" not in text:
+            continue
+
+        nbytes = _scoped_line_bytes(text, raw_line, "SWEET TYPEC V753:")
+        if nbytes > max_line_seen:
+            max_line_seen = nbytes
+        if nbytes > max_line_bytes:
+            over_limit_lines += 1
+            regressions.append(
+                f"SWEET TYPEC V753 line exceeds {max_line_bytes} B ({nbytes} B) at line {line_no}"
+            )
+
+        if RE_TYPEC_V753_BYPASSED.search(text):
+            log_bypass = True
+            evidence.append(_ev(line_no, text))
+            continue
+
+        m_stop = RE_TYPEC_V753_STOPPED.search(text)
+        if m_stop:
+            rec = {
+                "line": line_no,
+                "streak": int(m_stop.group(1)),
+                "inv": int(m_stop.group(2)),
+                "oob": int(m_stop.group(3)),
+            }
+            inv_total = max(inv_total, rec["inv"])
+            oob_total = max(oob_total, rec["oob"])
+            stopped_events.append(rec)
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v753 F1 TYPEC fail-closed stopped streak={rec['streak']} "
+                f"inv={rec['inv']} oob={rec['oob']} at line {line_no}"
+            )
+            continue
+
+        m_err = RE_TYPEC_V753_ERR.search(text)
+        if m_err:
+            err_events.append({"line": line_no, "err": m_err.group(1)})
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v753 F1 TYPEC error ok=0 err={m_err.group(1)} at line {line_no}"
+            )
+            continue
+
+        m_ok = RE_TYPEC_V753_OK.search(text)
+        if not m_ok:
+            evidence.append(_ev(line_no, text))
+            regressions.append(f"malformed SWEET TYPEC V753 line at line {line_no}")
+            continue
+
+        ptype = int(m_ok.group(1), 16)
+        psub = int(m_ok.group(2), 16)
+        rt_hex = m_ok.group(3)
+        cc_str = m_ok.group(4)
+        mode_str = m_ok.group(5)
+        apsd_str = m_ok.group(6)
+        usbin_state = m_ok.group(7)
+        icl_str = m_ok.group(8)
+        st4_hex = m_ok.group(9)
+        iclo_hex = m_ok.group(10)
+        poll = int(m_ok.group(11))
+
+        if ptype in (0x00, 0xFF) or psub in (0x00, 0xFF):
+            inv_total += 1
+            regressions.append(
+                f"SWEET TYPEC V753 invalid ptype=0x{ptype:02x} psub=0x{psub:02x} at line {line_no}"
+            )
+        if cc_str not in TYPEC_V753_CC_VALID:
+            inv_total += 1
+            regressions.append(f"SWEET TYPEC V753 invalid cc={cc_str} at line {line_no}")
+        if mode_str not in TYPEC_V753_MODE_VALID:
+            inv_total += 1
+            regressions.append(f"SWEET TYPEC V753 invalid mode={mode_str} at line {line_no}")
+        if apsd_str not in TYPEC_V753_APSD_VALID:
+            inv_total += 1
+            regressions.append(f"SWEET TYPEC V753 invalid apsd={apsd_str} at line {line_no}")
+        if usbin_state not in TYPEC_V753_USBIN_VALID:
+            inv_total += 1
+            regressions.append(f"SWEET TYPEC V753 invalid usbin_state={usbin_state} at line {line_no}")
+
+        icl_ma: int | None = None
+        if icl_str != "na":
+            mm = RE_TYPEC_V753_MA.match(icl_str)
+            if not mm:
+                inv_total += 1
+                regressions.append(f"SWEET TYPEC V753 malformed icl={icl_str} at line {line_no}")
+            else:
+                icl_ma = int(mm.group(1))
+                if icl_ma > 6500:
+                    oob_total += 1
+                    regressions.append(f"SWEET TYPEC V753 oob icl={icl_ma}ma at line {line_no}")
+                else:
+                    misc_seen_count += 1
+
+        if poll < 1 or poll <= prev_poll:
+            regressions.append(
+                f"SWEET TYPEC V753 non-monotonic poll={poll} (prev={prev_poll}) at line {line_no}"
+            )
+        prev_poll = max(prev_poll, poll)
+
+        rec = {
+            "line": line_no,
+            "ptype": f"{ptype:02x}",
+            "psub": f"{psub:02x}",
+            "rt": rt_hex,
+            "cc": cc_str,
+            "mode": mode_str,
+            "apsd": apsd_str,
+            "usbin": f"{usbin_state}/{icl_str}",
+            "usbin_state": usbin_state,
+            "icl_ma": icl_ma,
+            "st4": st4_hex,
+            "iclo": iclo_hex,
+            "poll": poll,
+        }
+        ok_samples.append(rec)
+        evidence.append(_ev(line_no, text))
+
+    fail_closed_count = len(stopped_events) + len(err_events)
+    bypassed = cmdline_bypass or log_bypass
+    if bypassed:
+        if cmdline_bypass and not log_bypass:
+            regressions.append(
+                "sweettypec=0 set in boot-args but missing "
+                "'SWEET TYPEC V753: bypassed=1 arg=sweettypec=0' confirmation"
+            )
+        if ok_samples:
+            regressions.append(
+                f"v753 F1 TYPEC bypass violated: observed {len(ok_samples)} 'ok=1' "
+                f"SPMI poll line(s) while sweettypec=0 active"
+            )
+        if not allow_bypass:
+            regressions.append("v753 F1 TYPEC bypassed via 'sweettypec=0'")
+    else:
+        if not ok_samples and fail_closed_count == 0:
+            regressions.append(
+                "missing 'SWEET TYPEC V753: ok=1 ...' read-only SPMI Observer telemetry line"
+            )
+
+    return {
+        "name": "typec_v753",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "typec_registered": typec_registered,
+            "typec_bypassed": bypassed,
+            "cmdline_sweettypec_zero": cmdline_bypass,
+            "log_bypassed_confirmed": log_bypass,
+            "sample_count": len(ok_samples),
+            "misc_seen_count": misc_seen_count,
             "fail_closed": fail_closed_count,
             "inv": inv_total,
             "oob": oob_total,
@@ -4019,6 +4242,7 @@ def verify_log_bytes(
     allow_v751_revid_bypass: bool = False,
     min_v751_revid_domains: int = 1,
     allow_v752_bcl_bypass: bool = False,
+    allow_v753_typec_bypass: bool = False,
 ) -> dict[str, Any]:
     lines = _extract_lines(raw_bytes)
     window = _detect_window(lines, token)
@@ -4158,6 +4382,13 @@ def verify_log_bytes(
             max_line_bytes=max_line_bytes,
         )
 
+    if "v753-typec" in modes:
+        checks["typec_v753"] = check_typec_v753(
+            boot_lines,
+            allow_bypass=allow_v753_typec_bypass,
+            max_line_bytes=max_line_bytes,
+        )
+
     checks["serial_integrity"] = check_serial_integrity(
         boot_lines,
         live_lines,
@@ -4234,7 +4465,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src.add_argument("--run-dir", type=Path, help="Trial directory containing cycle-01/serial.raw.log")
     p.add_argument(
         "--mode",
-        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all", "v747-pmicgpio", "v747-all", "v748-vadc", "v748-all", "v749-tempalarm", "v749-all", "v750-coincell", "v750-all", "v751-revid", "v751-all", "v752-bcl", "v752-all"),
+        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all", "v747-pmicgpio", "v747-all", "v748-vadc", "v748-all", "v749-tempalarm", "v749-all", "v750-coincell", "v750-all", "v751-revid", "v751-all", "v752-bcl", "v752-all", "v753-typec", "v753-all"),
         default="both",
         help="Verification mode (default: both)",
     )
@@ -4283,6 +4514,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Shorthand to include v752 F1 PMI8998 BCL + LMH telemetry check (upgrades default mode to v752-all)",
     )
+    p.add_argument(
+        "--v753",
+        action="store_true",
+        help="Shorthand to include v753 F1 PMI8998 SMB2 USBIN / Type-C telemetry check (upgrades default mode to v753-all)",
+    )
     p.add_argument("--token", help="Optional 16-hex boot token to strictly bind LIVE..ACK")
     p.add_argument("--output", type=Path, help="Write full JSON report to this path")
     p.add_argument("--max-line-bytes", type=int, default=DEFAULT_MAX_LINE_BYTES)
@@ -4326,6 +4562,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-v751-revid-bypass", action="store_true")
     p.add_argument("--min-v751-revid-domains", type=int, default=1)
     p.add_argument("--allow-v752-bcl-bypass", action="store_true")
+    p.add_argument("--allow-v753-typec-bypass", action="store_true")
     return p
 
 
@@ -4395,6 +4632,10 @@ def main(argv: list[str] | None = None) -> int:
         modes = ("v752-bcl",)
     elif args.mode == "v752-all":
         modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl")
+    elif args.mode == "v753-typec":
+        modes = ("v753-typec",)
+    elif args.mode == "v753-all":
+        modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec")
     else:
         modes = (args.mode,)
     if args.v744:
@@ -4442,6 +4683,11 @@ def main(argv: list[str] | None = None) -> int:
             modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl")
         elif "v752-bcl" not in modes:
             modes = tuple(list(modes) + ["v752-bcl"])
+    if args.v753:
+        if args.mode == "both":
+            modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec")
+        elif "v753-typec" not in modes:
+            modes = tuple(list(modes) + ["v753-typec"])
     quiet_targets = tuple(t.strip() for t in args.quiet_targets.split(",") if t.strip())
     raw_bytes = log_path.read_bytes()
 
@@ -4486,6 +4732,7 @@ def main(argv: list[str] | None = None) -> int:
         allow_v751_revid_bypass=args.allow_v751_revid_bypass,
         min_v751_revid_domains=args.min_v751_revid_domains,
         allow_v752_bcl_bypass=args.allow_v752_bcl_bypass,
+        allow_v753_typec_bypass=args.allow_v753_typec_bypass,
     )
 
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"

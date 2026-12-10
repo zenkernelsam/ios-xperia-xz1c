@@ -1,0 +1,1206 @@
+# v753 Patch 0024 (Offline Track B): PMI8998 SMB2 USBIN / Type-C Strictly Read-Only SPMI Observer
+# Target base: v752 overlay (after 0001..0023)
+# Scope: iokit/Kernel/arm/LilacPmicTypecCore.h,
+#        iokit/Kernel/arm/LilacPeriphServices.cpp, iokit/Kernel/arm/test_v753_typec_proto.cpp
+# Non-frozen rebuild targets: LilacPeriphServices.arm64.cpo
+# Frozen objects touched: ZERO (0 / 1,107; SweetGPU.cpp, sweet_spmi.o & xnu/lilac-current.patch untouched)
+# Hardware safety: 100% read-only SPMI observer (sweet_spmi_read_ppid EXT_READ, 0 writes);
+#                  2 PPIDs (0x213 qcom,usb-chgpth@1300 + 0x216 qcom,chgr-misc@1600), 14-pair allowlist
+#                  (0x213: 0x04,0x05,0x07,0x08,0x0B,0x0C,0x0E,0x0F,0x10,0x66; 0x216: 0x04,0x05,0x07,0x0B);
+#                  never accesses latched/clear IRQs (0x14/0x15/0x18/0x19) or command/write regs;
+#                  sweettypec=0 bypass; 3-fault fail-closed; SWEET TYPEC V753 log < 180 B.
+
+diff --git a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPeriphServices.cpp
+index 958c55b..4d6499d 100644
+--- a/iokit/Kernel/arm/LilacPeriphServices.cpp
++++ b/iokit/Kernel/arm/LilacPeriphServices.cpp
+@@ -34,6 +34,7 @@
+ #include "LilacPmicCoincellCore.h"
+ #include "LilacPmicRevidCore.h"
+ #include "LilacPmicBclCore.h"
++#include "LilacPmicTypecCore.h"
+ 
+ extern "C" {
+ int sweet_spmi_init(void);
+@@ -210,6 +211,14 @@ lilac_v752_bcl_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
+ 	return sweet_spmi_read_ppid(ppid, off, out);
+ }
+ 
++/* Strictly 100% read-only SPMI observer accessor for PMI8998 SMB2 USBIN/Type-C (0 writes). */
++static int
++lilac_v753_typec_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
++{
++	if (!out || !lilac_v753_typec_reg_allowed(ppid, off)) return -1;
++	return sweet_spmi_read_ppid(ppid, off, out);
++}
++
+ class LilacHapticsService : public IOService {
+ 	OSDeclareDefaultStructors(LilacHapticsService);
+ public:
+@@ -2166,6 +2175,165 @@ LilacPmicBclService::setProperties(OSObject *)
+ 	return kIOReturnUnsupported;
+ }
+ 
++class LilacPmicTypecService : public IOService {
++	OSDeclareDefaultStructors(LilacPmicTypecService);
++public:
++	bool initService(bool spmi_ready, bool enabled);
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++private:
++	struct lilac_v753_typec_state fState;
++	struct lilac_v753_typec_ops fOps;
++	IOWorkLoop *fLoop;
++	IOTimerEventSource *fTimer;
++	bool fSpmiReady;
++	bool fRunning;
++	void publishProperties(void);
++	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
++	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
++};
++
++OSDefineMetaClassAndStructors(LilacPmicTypecService, IOService);
++
++void
++LilacPmicTypecService::publishProperties(void)
++{
++	setProperty("bypassed", fState.bypassed);
++	setProperty("stopped", fState.stopped);
++	setProperty("diag-usbin-stage", (uint32_t)fState.diag_usbin_stage, 32);
++	setProperty("diag-misc-stage", (uint32_t)fState.diag_misc_stage, 32);
++	setProperty("poll-ok", (uint32_t)fState.poll_ok, 32);
++	setProperty("invalid-samples", (uint32_t)fState.invalid_samples, 32);
++	setProperty("oob-samples", (uint32_t)fState.oob_samples, 32);
++	if (fState.sample.valid) {
++		setProperty("typec-ptype", (uint32_t)fState.sample.ptype, 32);
++		setProperty("typec-psub", (uint32_t)fState.sample.psub, 32);
++		setProperty("typec-int-rt-sts", (uint32_t)fState.sample.int_rt_sts, 32);
++		setProperty("typec-apsd-sts", (uint32_t)fState.sample.apsd_sts, 32);
++		setProperty("typec-apsd-res", (uint32_t)fState.sample.apsd_res, 32);
++		setProperty("typec-st1", (uint32_t)fState.sample.typec_st1, 32);
++		setProperty("typec-st2", (uint32_t)fState.sample.typec_st2, 32);
++		setProperty("typec-st4", (uint32_t)fState.sample.typec_st4, 32);
++		setProperty("typec-st5", (uint32_t)fState.sample.typec_st5, 32);
++		setProperty("typec-icl-options", (uint32_t)fState.sample.icl_options, 32);
++		setProperty("typec-cc", lilac_v753_typec_decode_cc(fState.sample.typec_st4));
++		setProperty("typec-mode", lilac_v753_typec_decode_mode(
++		    fState.sample.typec_st1, fState.sample.typec_st2, fState.sample.typec_st4));
++		setProperty("typec-apsd", lilac_v753_typec_decode_apsd(
++		    fState.sample.apsd_sts, fState.sample.apsd_res));
++		setProperty("typec-usbin", lilac_v753_typec_decode_usbin(
++		    fState.sample.int_rt_sts, fState.sample.misc_valid, fState.sample.power_path_sts));
++		if (fState.sample.misc_valid) {
++			setProperty("typec-misc-ptype", (uint32_t)fState.sample.misc_ptype, 32);
++			setProperty("typec-misc-psub", (uint32_t)fState.sample.misc_psub, 32);
++			setProperty("typec-icl-ma", (uint32_t)fState.sample.icl_ma, 32);
++			setProperty("typec-power-path-sts", (uint32_t)fState.sample.power_path_sts, 32);
++		}
++	}
++}
++
++bool
++LilacPmicTypecService::initService(bool spmi_ready, bool enabled)
++{
++	if (!IOService::init()) return false;
++	fSpmiReady = spmi_ready;
++	fOps.spmi_read = lilac_v753_typec_spmi_read;
++	fLoop = nullptr;
++	fTimer = nullptr;
++	fRunning = false;
++	lilac_v753_typec_init(&fState, enabled);
++	setName("pmic-typec-observer");
++	setProperty("compatible", "qcom,pmi8998-smb2-typec-observer");
++	setProperty("poll-ms", (uint32_t)LILAC_V753_TYPEC_POLL_MS, 32);
++	char line[LILAC_V753_TYPEC_LINE_MAX];
++	if (fState.bypassed) {
++		(void)lilac_v753_typec_format_line(&fState, line);
++		IOLog("%s\n", line);
++	} else if (fSpmiReady) {
++		auto rc = lilac_v753_typec_poll_step(&fState, &fOps, nullptr);
++		if ((rc == LILAC_V753_TYPEC_OK && lilac_v753_typec_should_log(&fState)) ||
++		    rc == LILAC_V753_TYPEC_NO_VALID || rc == LILAC_V753_TYPEC_STOPPED) {
++			(void)lilac_v753_typec_format_line(&fState, line);
++			IOLog("%s\n", line);
++		}
++	}
++	publishProperties();
++	return true;
++}
++
++bool
++LilacPmicTypecService::start(IOService *provider)
++{
++	if (!IOService::start(provider)) return false;
++	if (fState.bypassed || fState.stopped || !fSpmiReady) return true;
++	fLoop = IOWorkLoop::workLoop();
++	fTimer = IOTimerEventSource::timerEventSource(this, &LilacPmicTypecService::timerFired);
++	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
++		fRunning = true;
++		fTimer->setTimeoutMS(LILAC_V753_TYPEC_POLL_MS);
++	}
++	return true;
++}
++
++void
++LilacPmicTypecService::timerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	auto *self = OSDynamicCast(LilacPmicTypecService, owner);
++	if (!self || !self->fRunning) return;
++	auto rc = lilac_v753_typec_poll_step(&self->fState, &self->fOps, nullptr);
++	char line[LILAC_V753_TYPEC_LINE_MAX];
++	if (rc == LILAC_V753_TYPEC_OK) {
++		self->publishProperties();
++		if (lilac_v753_typec_should_log(&self->fState)) {
++			(void)lilac_v753_typec_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V753_TYPEC_STOPPED) {
++		self->fRunning = false;
++		self->publishProperties();
++		(void)lilac_v753_typec_format_line(&self->fState, line);
++		IOLog("%s\n", line);
++		return;
++	}
++	sender->setTimeoutMS(LILAC_V753_TYPEC_POLL_MS);
++}
++
++IOReturn
++LilacPmicTypecService::stopPolling(OSObject *owner, void *, void *, void *, void *)
++{
++	auto *self = OSDynamicCast(LilacPmicTypecService, owner);
++	if (!self) return kIOReturnBadArgument;
++	self->fRunning = false;
++	if (self->fTimer) { self->fTimer->cancelTimeout(); self->fTimer->disable(); }
++	return kIOReturnSuccess;
++}
++
++void
++LilacPmicTypecService::stop(IOService *provider)
++{
++	if (fLoop && fTimer) {
++		(void)fLoop->runAction(&LilacPmicTypecService::stopPolling, this);
++		fLoop->removeEventSource(fTimer);
++	}
++	IOService::stop(provider);
++}
++
++void
++LilacPmicTypecService::free(void)
++{
++	OSSafeReleaseNULL(fTimer);
++	OSSafeReleaseNULL(fLoop);
++	IOService::free();
++}
++
++IOReturn
++LilacPmicTypecService::setProperties(OSObject *)
++{
++	return kIOReturnUnsupported;
++}
++
+ static bool g_lilac_v740_periph_attached;
+ 
+ extern void lilac_v740_periph_services_attach(IOService *expert);
+@@ -2385,10 +2553,24 @@ lilac_v740_periph_services_attach(IOService *expert)
+ 			bcl->release();
+ 		}
+ 	}
+-	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u\n",
++	uint32_t typec_arg = 1u;
++	(void)PE_parse_boot_argn("sweettypec", &typec_arg, sizeof(typec_arg));
++	bool typec_en = (typec_arg != 0u);
++	bool typec_spmi_ok = typec_en && (sweet_spmi_init() == 0);
++	bool typec_ok = false;
++	if (auto tc = new LilacPmicTypecService) {
++		if (tc->initService(typec_spmi_ok, typec_en) &&
++		    tc->attach(expert) && tc->start(expert)) {
++			tc->registerService();
++			typec_ok = true;
++		} else {
++			tc->release();
++		}
++	}
++	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u\n",
+ 	    dt_ok ? 1u : 0u, hap_ok ? 1u : 0u, rgb_ok ? 1u : 0u, hall_ok ? 1u : 0u,
+ 	    tsens_ok ? 1u : 0u, cpufreq_ok ? 1u : 0u, pwr_ok ? 1u : 0u, rtc_ok ? 1u : 0u, vreg_ok ? 1u : 0u,
+-	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u);
++	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u);
+ }
+ #endif /* SWEET */
+ 
+diff --git a/iokit/Kernel/arm/LilacPmicTypecCore.h b/iokit/Kernel/arm/LilacPmicTypecCore.h
+new file mode 100644
+index 0000000..07c9e6b
+--- /dev/null
++++ b/iokit/Kernel/arm/LilacPmicTypecCore.h
+@@ -0,0 +1,583 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * v753 Non-Frozen Peripheral Prototype Core:
++ *   LilacPmicTypecService -- PMI8998 SMB2 USBIN / Type-C / APSD
++ *   Strictly Read-Only SPMI Observer.
++ *   Architecture mirrors v741 F2 (Hall), v742 F1 (TSENS), v743 F1 (CPUFREQ),
++ *   v744 F1 (Power Telemetry), v745/v745-r2 F1 (PMIC RTC), v746 F1 (VREG),
++ *   v747 F1 (PMICGPIO), v748 F1 (VADC/ADC-TM/RRADC), v749 F1 (TEMPALARM),
++ *   v750 F1 (COINCELL), v751 F1 (REVID), and v752 F1 (BCL+LMH).
++ *
++ * Device-tree verified against repository assets/device-tree/dtb.img (lilac):
++ *   - Parent: /soc/qcom,spmi@800f000/qcom,pmi8998@2/qcom,qpnp-smb2
++ *     compatible = "qcom,qpnp-smb2"
++ *   - Primary USBIN/Type-C: .../qcom,qpnp-smb2/qcom,usb-chgpth@1300
++ *     reg = <0x1300 0x100> -> SID 2, base 0x1300 -> PPID 0x213
++ *   - Companion MISC:       .../qcom,qpnp-smb2/qcom,chgr-misc@1600
++ *     reg = <0x1600 0x100> -> SID 2, base 0x1600 -> PPID 0x216
++ *
++ * Register map verified against Linux MSM8998 smb-reg.h and mainline
++ * drivers/power/supply/qcom_pmi8998_charger.c (PMI8998 SMB2):
++ *   - PPID 0x213 (qcom,usb-chgpth@1300, USBIN_BASE = 0x1300):
++ *       0x04 PERPH_TYPE
++ *       0x05 PERPH_SUBTYPE
++ *       0x07 APSD_STATUS        (bit0=APSD_DTC_STATUS_DONE, bit1=QC_CHARGER, bit4=ENUM_DONE)
++ *       0x08 APSD_RESULT_STATUS (mask 0x7f: bit0=SDP, bit1=OCP, bit2=CDP, bit3=DCP,
++ *                                bit4=FLOAT, bit5=QC_2P0, bit6=QC_3P0)
++ *       0x0B TYPE_C_STATUS_1    (UFP Rp: bit7=RDSTD, bit6=RD1P5, bit5=RD3P0, bit0=OPEN_OPEN)
++ *       0x0C TYPE_C_STATUS_2    (DFP Rd/Ra: bit3=RD_OPEN, bit2=RD_RA_VCONN, bit1=RD_RD, bit0=RA_RA)
++ *       0x0E TYPE_C_STATUS_4    (bit7=UFP_DFP_MODE, bit6=VBUS_STS, bit5=VBUS_ERR,
++ *                                bit4=DEBOUNCE_DONE, bit3=AUDIO_ADAPT, bit2=VCONN_OC,
++ *                                bit1=CC_ORIENTATION, bit0=CC_ATTACHED)
++ *       0x0F TYPE_C_STATUS_5    (bit3=LEGACY_CABLE, bit2=NONCOMP_LEGACY, bit1=TRYSRC, bit0=TRYSNK)
++ *       0x10 INT_RT_STS         (non-clearing real-time status: bit7=TYPE_C_CHANGE,
++ *                                bit6=ICL_CHANGE, bit5=SRC_CHANGE, bit4=USBIN_PLUGIN,
++ *                                bit3=OV, bit2=UV, bit1=LT_3P6V, bit0=COLLAPSE)
++ *       0x66 USBIN_ICL_OPTIONS  (bit2=CFG_USB3P0_SEL, bit1=USB51_MODE, bit0=USBIN_MODE_CHG)
++ *   - PPID 0x216 (qcom,chgr-misc@1600, MISC_BASE = 0x1600, optional companion):
++ *       0x04 PERPH_TYPE
++ *       0x05 PERPH_SUBTYPE
++ *       0x07 ICL_STATUS         (settled input current limit, 25 mA / LSB)
++ *       0x0B POWER_PATH_STATUS  (bit7=SS_DONE, bit6=USBIN_SUSPEND, bit4=USE_USBIN,
++ *                                bit3=USE_DCIN, bit0=VALID_INPUT_POWER_SOURCE)
++ *
++ * Non-duplicate verification vs v744 (pwr) & SweetBattery:
++ *   - v744 reads only 0x210 (chgr@1000) + 0x213:0x10 (INT_RT_STS); v753 adds
++ *     distinct USBIN/Type-C/APSD/MISC identity, orientation, mode, charger type,
++ *     ICL options, and settled ICL status registers.
++ *
++ * Safety invariants:
++ *   1. 100% READ-ONLY SPMI OBSERVER: zero write callbacks; only sweet_spmi_read_ppid().
++ *   2. Strict PPID/offset allowlist (2 PPIDs 0x213/0x216, 14 read-only pairs);
++ *      latched/clear interrupt regs (0x14/0x15/0x18/0x19) and command/config write
++ *      regs (0x40/0x41/0x43/0x68/0x70) are NEVER accessed.
++ *   3. Zero touches to frozen objects (0 / 1,107; SweetGPU.cpp, sweet_spmi.o &
++ *      xnu/lilac-current.patch untouched).
++ *   4. Boot-arg bypass: sweettypec=0 disables SPMI probing and polling (0 reads).
++ *   5. Companion 0x216 degrades gracefully without failing primary 0x213;
++ *      3 consecutive primary faults -> fail-closed (stopped=1, 0 further SPMI reads).
++ *   6. Single-line kernel telemetry log strictly < 180 bytes.
++ */
++#ifndef LILAC_PMIC_TYPEC_CORE_H
++#define LILAC_PMIC_TYPEC_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#if !defined(KERNEL) && !defined(XNU_KERNEL_PRIVATE)
++#include <stdio.h>
++#else
++#include <libkern/libkern.h>
++#endif
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++    LILAC_V753_PPID_SMB2_USBIN          = 0x213u, /* pmi8998@2/qcom,qpnp-smb2/qcom,usb-chgpth@1300 */
++    LILAC_V753_PPID_SMB2_MISC           = 0x216u, /* pmi8998@2/qcom,qpnp-smb2/qcom,chgr-misc@1600 */
++
++    /* Common PMIC peripheral ID offsets */
++    LILAC_V753_PERPH_TYPE_OFF           = 0x04u,
++    LILAC_V753_PERPH_SUBTYPE_OFF        = 0x05u,
++
++    /* PPID 0x213 (USBIN / Type-C) strictly read-only register offsets */
++    LILAC_V753_APSD_STATUS_OFF          = 0x07u,
++    LILAC_V753_APSD_RESULT_STATUS_OFF   = 0x08u,
++    LILAC_V753_TYPE_C_STATUS_1_OFF      = 0x0Bu,
++    LILAC_V753_TYPE_C_STATUS_2_OFF      = 0x0Cu,
++    LILAC_V753_TYPE_C_STATUS_4_OFF      = 0x0Eu,
++    LILAC_V753_TYPE_C_STATUS_5_OFF      = 0x0Fu,
++    LILAC_V753_INT_RT_STS_OFF           = 0x10u,
++    LILAC_V753_USBIN_ICL_OPTIONS_OFF    = 0x66u,
++
++    /* PPID 0x216 (MISC) strictly read-only register offsets */
++    LILAC_V753_MISC_ICL_STATUS_OFF      = 0x07u,
++    LILAC_V753_MISC_POWER_PATH_STS_OFF  = 0x0Bu,
++
++    /* APSD_STATUS (0x07) bits */
++    LILAC_V753_APSD_DTC_DONE_BIT        = (1u << 0),
++
++    /* APSD_RESULT_STATUS (0x08) bits */
++    LILAC_V753_APSD_RESULT_MASK         = 0x7Fu,
++    LILAC_V753_APSD_SDP_BIT             = (1u << 0),
++    LILAC_V753_APSD_OCP_BIT             = (1u << 1),
++    LILAC_V753_APSD_CDP_BIT             = (1u << 2),
++    LILAC_V753_APSD_DCP_BIT             = (1u << 3),
++    LILAC_V753_APSD_FLOAT_BIT           = (1u << 4),
++    LILAC_V753_APSD_QC_2P0_BIT          = (1u << 5),
++    LILAC_V753_APSD_QC_3P0_BIT          = (1u << 6),
++
++    /* TYPE_C_STATUS_1 (0x0B) bits (UFP Rp advertisement) */
++    LILAC_V753_UFP_RDSTD_BIT            = (1u << 7),
++    LILAC_V753_UFP_RD1P5_BIT            = (1u << 6),
++    LILAC_V753_UFP_RD3P0_BIT            = (1u << 5),
++
++    /* TYPE_C_STATUS_2 (0x0C) bits (DFP attached Rd/Ra) */
++    LILAC_V753_DFP_RD_OPEN_BIT          = (1u << 3),
++    LILAC_V753_DFP_RD_RA_VCONN_BIT      = (1u << 2),
++    LILAC_V753_DFP_RD_RD_BIT            = (1u << 1),
++    LILAC_V753_DFP_RA_RA_BIT            = (1u << 0),
++
++    /* TYPE_C_STATUS_4 (0x0E) bits */
++    LILAC_V753_ST4_UFP_DFP_MODE_BIT     = (1u << 7),
++    LILAC_V753_ST4_VBUS_STATUS_BIT      = (1u << 6),
++    LILAC_V753_ST4_VBUS_ERROR_BIT       = (1u << 5),
++    LILAC_V753_ST4_DEBOUNCE_DONE_BIT    = (1u << 4),
++    LILAC_V753_ST4_AUDIO_ADAPT_BIT      = (1u << 3),
++    LILAC_V753_ST4_VCONN_OC_BIT         = (1u << 2),
++    LILAC_V753_ST4_CC_ORIENTATION_BIT   = (1u << 1),
++    LILAC_V753_ST4_CC_ATTACHED_BIT      = (1u << 0),
++
++    /* USBIN INT_RT_STS (0x10) bits */
++    LILAC_V753_RT_TYPE_C_CHANGE_BIT     = (1u << 7),
++    LILAC_V753_RT_ICL_CHANGE_BIT        = (1u << 6),
++    LILAC_V753_RT_SRC_CHANGE_BIT        = (1u << 5),
++    LILAC_V753_RT_USBIN_PLUGIN_BIT      = (1u << 4),
++    LILAC_V753_RT_USBIN_OV_BIT          = (1u << 3),
++    LILAC_V753_RT_USBIN_UV_BIT          = (1u << 2),
++    LILAC_V753_RT_USBIN_LT_3P6V_BIT     = (1u << 1),
++    LILAC_V753_RT_USBIN_COLLAPSE_BIT    = (1u << 0),
++
++    /* MISC POWER_PATH_STATUS (0x216:0x0B) bits */
++    LILAC_V753_PPATH_USBIN_SUSPEND_BIT  = (1u << 6),
++    LILAC_V753_PPATH_USE_USBIN_BIT      = (1u << 4),
++    LILAC_V753_PPATH_VALID_SRC_BIT      = (1u << 0),
++
++    /* Scaling & cadence */
++    LILAC_V753_ICL_MA_PER_LSB           = 25u,   /* PMI8998 25 mA / LSB */
++    LILAC_V753_ICL_LOG_DELTA_MA         = 100u,  /* 4 LSBs */
++
++    LILAC_V753_TYPEC_POLL_MS            = 5000u,
++    LILAC_V753_TYPEC_LOG_EVERY_N        = 6u,
++    LILAC_V753_TYPEC_MAX_STREAK         = 3u,
++    LILAC_V753_TYPEC_LINE_MAX           = 180u
++};
++
++enum lilac_v753_typec_rc {
++    LILAC_V753_TYPEC_OK       = 0,
++    LILAC_V753_TYPEC_BYPASSED = 1,
++    LILAC_V753_TYPEC_NO_VALID = -1,
++    LILAC_V753_TYPEC_STOPPED  = -4
++};
++
++struct lilac_v753_typec_ops {
++    int (*spmi_read)(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out);
++};
++
++struct lilac_v753_typec_sample {
++    uint8_t  ptype;
++    uint8_t  psub;
++    uint8_t  apsd_sts;
++    uint8_t  apsd_res;
++    uint8_t  typec_st1;
++    uint8_t  typec_st2;
++    uint8_t  typec_st4;
++    uint8_t  typec_st5;
++    uint8_t  int_rt_sts;
++    uint8_t  icl_options;
++    bool     misc_valid;
++    uint8_t  misc_ptype;
++    uint8_t  misc_psub;
++    uint8_t  icl_status_raw;
++    uint8_t  power_path_sts;
++    uint32_t icl_ma;
++    bool     valid;
++};
++
++struct lilac_v753_typec_state {
++    bool     bypassed;
++    bool     stopped;
++    bool     has_valid;
++    uint8_t  diag_usbin_stage;
++    uint8_t  diag_misc_stage;
++    uint32_t bad_streak;
++    uint32_t poll_ok;
++    uint32_t invalid_samples;
++    uint32_t oob_samples;
++    uint32_t last_logged_poll;
++    uint32_t prev_ctrl_sig;
++    bool     prev_misc_valid;
++    uint32_t prev_icl_ma;
++    struct lilac_v753_typec_sample sample;
++};
++
++static inline bool
++lilac_v753_typec_reg_allowed(uint32_t ppid, uint32_t off)
++{
++    if (ppid == LILAC_V753_PPID_SMB2_USBIN) {
++        return off == LILAC_V753_PERPH_TYPE_OFF ||
++               off == LILAC_V753_PERPH_SUBTYPE_OFF ||
++               off == LILAC_V753_APSD_STATUS_OFF ||
++               off == LILAC_V753_APSD_RESULT_STATUS_OFF ||
++               off == LILAC_V753_TYPE_C_STATUS_1_OFF ||
++               off == LILAC_V753_TYPE_C_STATUS_2_OFF ||
++               off == LILAC_V753_TYPE_C_STATUS_4_OFF ||
++               off == LILAC_V753_TYPE_C_STATUS_5_OFF ||
++               off == LILAC_V753_INT_RT_STS_OFF ||
++               off == LILAC_V753_USBIN_ICL_OPTIONS_OFF;
++    }
++    if (ppid == LILAC_V753_PPID_SMB2_MISC) {
++        return off == LILAC_V753_PERPH_TYPE_OFF ||
++               off == LILAC_V753_PERPH_SUBTYPE_OFF ||
++               off == LILAC_V753_MISC_ICL_STATUS_OFF ||
++               off == LILAC_V753_MISC_POWER_PATH_STS_OFF;
++    }
++    return false;
++}
++
++static inline int
++lilac_v753_typec_safe_read(const struct lilac_v753_typec_ops *ops, void *ctx,
++                           uint32_t ppid, uint32_t off, uint8_t *out)
++{
++    if (!ops || !ops->spmi_read || !out) return -1;
++    if (!lilac_v753_typec_reg_allowed(ppid, off)) return -1;
++    return ops->spmi_read(ctx, ppid, off, out);
++}
++
++static inline const char *
++lilac_v753_typec_decode_cc(uint8_t st4)
++{
++    if ((st4 & LILAC_V753_ST4_CC_ATTACHED_BIT) == 0u) return "open";
++    return (st4 & LILAC_V753_ST4_CC_ORIENTATION_BIT) ? "cc2" : "cc1";
++}
++
++static inline const char *
++lilac_v753_typec_decode_mode(uint8_t st1, uint8_t st2, uint8_t st4)
++{
++    if ((st4 & LILAC_V753_ST4_CC_ATTACHED_BIT) == 0u) return "none";
++    if ((st4 & LILAC_V753_ST4_AUDIO_ADAPT_BIT) != 0u) return "audio";
++    if ((st4 & LILAC_V753_ST4_DEBOUNCE_DONE_BIT) == 0u) return "attach";
++    if ((st4 & LILAC_V753_ST4_UFP_DFP_MODE_BIT) != 0u) {
++        /* DFP (source / OTG): inspect TYPE_C_STATUS_2 Rd/Ra bits */
++        if ((st2 & (LILAC_V753_DFP_RD_OPEN_BIT | LILAC_V753_DFP_RD_RA_VCONN_BIT)) != 0u) {
++            return "dfp_src";
++        }
++        if ((st2 & LILAC_V753_DFP_RD_RD_BIT) != 0u) return "dfp_dbg";
++        if ((st2 & LILAC_V753_DFP_RA_RA_BIT) != 0u) return "dfp_aud";
++        return "dfp_src";
++    }
++    /* UFP (sink): inspect TYPE_C_STATUS_1 Rp current advertisement */
++    if ((st1 & LILAC_V753_UFP_RD3P0_BIT) != 0u) return "ufp_3a";
++    if ((st1 & LILAC_V753_UFP_RD1P5_BIT) != 0u) return "ufp_1p5a";
++    if ((st1 & LILAC_V753_UFP_RDSTD_BIT) != 0u) return "ufp_std";
++    return "ufp_snk";
++}
++
++static inline const char *
++lilac_v753_typec_decode_apsd(uint8_t apsd_sts, uint8_t apsd_res)
++{
++    uint8_t res;
++    if ((apsd_sts & LILAC_V753_APSD_DTC_DONE_BIT) == 0u) return "none";
++    res = (uint8_t)(apsd_res & LILAC_V753_APSD_RESULT_MASK);
++    if ((res & LILAC_V753_APSD_DCP_BIT) != 0u) {
++        if ((res & LILAC_V753_APSD_QC_3P0_BIT) != 0u) return "hvdcp3";
++        if ((res & LILAC_V753_APSD_QC_2P0_BIT) != 0u) return "hvdcp2";
++        return "dcp";
++    }
++    if ((res & LILAC_V753_APSD_CDP_BIT) != 0u) return "cdp";
++    if ((res & LILAC_V753_APSD_SDP_BIT) != 0u) return "sdp";
++    if ((res & LILAC_V753_APSD_OCP_BIT) != 0u) return "ocp";
++    if ((res & LILAC_V753_APSD_FLOAT_BIT) != 0u) return "float";
++    return "unk";
++}
++
++static inline const char *
++lilac_v753_typec_decode_usbin(uint8_t rt_sts, bool misc_valid, uint8_t ppath_sts)
++{
++    if ((rt_sts & LILAC_V753_RT_USBIN_OV_BIT) != 0u) return "ov";
++    if ((rt_sts & LILAC_V753_RT_USBIN_COLLAPSE_BIT) != 0u) return "col";
++    if ((rt_sts & LILAC_V753_RT_USBIN_UV_BIT) != 0u) return "uv";
++    if ((rt_sts & LILAC_V753_RT_USBIN_PLUGIN_BIT) != 0u) {
++        if (misc_valid && ((ppath_sts & LILAC_V753_PPATH_USBIN_SUSPEND_BIT) != 0u)) {
++            return "in_sus";
++        }
++        return "in";
++    }
++    return "off";
++}
++
++static inline uint32_t
++lilac_v753_typec_decode_icl_ma(uint8_t icl_raw)
++{
++    return (uint32_t)icl_raw * LILAC_V753_ICL_MA_PER_LSB;
++}
++
++static inline void
++lilac_v753_typec_init(struct lilac_v753_typec_state *st, bool enabled)
++{
++    if (!st) return;
++    memset(st, 0, sizeof(*st));
++    st->bypassed = !enabled;
++}
++
++static inline uint8_t
++lilac_v753_typec_read_primary(const struct lilac_v753_typec_ops *ops, void *ctx,
++                              struct lilac_v753_typec_sample *out)
++{
++    uint8_t ptype = 0u, psub = 0u;
++    uint8_t apsd_sts = 0u, apsd_res = 0u, rt_sts = 0u, icl_opt = 0u;
++    uint8_t st1 = 0u, st2 = 0u, st4 = 0u, st5 = 0u;
++    if (!out) return 1u;
++    memset(out, 0, sizeof(*out));
++
++    if (lilac_v753_typec_safe_read(ops, ctx, LILAC_V753_PPID_SMB2_USBIN,
++                                   LILAC_V753_PERPH_TYPE_OFF, &ptype) != 0) {
++        return 1u;
++    }
++    if (lilac_v753_typec_safe_read(ops, ctx, LILAC_V753_PPID_SMB2_USBIN,
++                                   LILAC_V753_PERPH_SUBTYPE_OFF, &psub) != 0) {
++        return 2u;
++    }
++    if (ptype == 0x00u || ptype == 0xffu || psub == 0x00u || psub == 0xffu) {
++        out->ptype = ptype;
++        out->psub = psub;
++        return 3u;
++    }
++    if (lilac_v753_typec_safe_read(ops, ctx, LILAC_V753_PPID_SMB2_USBIN,
++                                   LILAC_V753_APSD_STATUS_OFF, &apsd_sts) != 0 ||
++        lilac_v753_typec_safe_read(ops, ctx, LILAC_V753_PPID_SMB2_USBIN,
++                                   LILAC_V753_APSD_RESULT_STATUS_OFF, &apsd_res) != 0 ||
++        lilac_v753_typec_safe_read(ops, ctx, LILAC_V753_PPID_SMB2_USBIN,
++                                   LILAC_V753_INT_RT_STS_OFF, &rt_sts) != 0 ||
++        lilac_v753_typec_safe_read(ops, ctx, LILAC_V753_PPID_SMB2_USBIN,
++                                   LILAC_V753_USBIN_ICL_OPTIONS_OFF, &icl_opt) != 0) {
++        return 4u;
++    }
++    if (lilac_v753_typec_safe_read(ops, ctx, LILAC_V753_PPID_SMB2_USBIN,
++                                   LILAC_V753_TYPE_C_STATUS_1_OFF, &st1) != 0 ||
++        lilac_v753_typec_safe_read(ops, ctx, LILAC_V753_PPID_SMB2_USBIN,
++                                   LILAC_V753_TYPE_C_STATUS_2_OFF, &st2) != 0 ||
++        lilac_v753_typec_safe_read(ops, ctx, LILAC_V753_PPID_SMB2_USBIN,
++                                   LILAC_V753_TYPE_C_STATUS_4_OFF, &st4) != 0 ||
++        lilac_v753_typec_safe_read(ops, ctx, LILAC_V753_PPID_SMB2_USBIN,
++                                   LILAC_V753_TYPE_C_STATUS_5_OFF, &st5) != 0) {
++        return 5u;
++    }
++    if (apsd_sts == 0xffu && rt_sts == 0xffu && st1 == 0xffu &&
++        st4 == 0xffu && icl_opt == 0xffu) {
++        return 6u;
++    }
++
++    out->valid = true;
++    out->ptype = ptype;
++    out->psub = psub;
++    out->apsd_sts = apsd_sts;
++    out->apsd_res = apsd_res;
++    out->typec_st1 = st1;
++    out->typec_st2 = st2;
++    out->typec_st4 = st4;
++    out->typec_st5 = st5;
++    out->int_rt_sts = rt_sts;
++    out->icl_options = icl_opt;
++    return 0u;
++}
++
++static inline uint8_t
++lilac_v753_typec_read_misc(const struct lilac_v753_typec_ops *ops, void *ctx,
++                           struct lilac_v753_typec_sample *out)
++{
++    uint8_t ptype = 0u, psub = 0u, icl_raw = 0u, ppath = 0u;
++    if (!out) return 1u;
++    out->misc_valid = false;
++    out->misc_ptype = 0u;
++    out->misc_psub = 0u;
++    out->icl_status_raw = 0u;
++    out->power_path_sts = 0u;
++    out->icl_ma = 0u;
++
++    if (lilac_v753_typec_safe_read(ops, ctx, LILAC_V753_PPID_SMB2_MISC,
++                                   LILAC_V753_PERPH_TYPE_OFF, &ptype) != 0) {
++        return 1u;
++    }
++    if (lilac_v753_typec_safe_read(ops, ctx, LILAC_V753_PPID_SMB2_MISC,
++                                   LILAC_V753_PERPH_SUBTYPE_OFF, &psub) != 0) {
++        return 2u;
++    }
++    if (ptype == 0x00u || ptype == 0xffu || psub == 0x00u || psub == 0xffu) {
++        return 3u;
++    }
++    if (lilac_v753_typec_safe_read(ops, ctx, LILAC_V753_PPID_SMB2_MISC,
++                                   LILAC_V753_MISC_ICL_STATUS_OFF, &icl_raw) != 0 ||
++        lilac_v753_typec_safe_read(ops, ctx, LILAC_V753_PPID_SMB2_MISC,
++                                   LILAC_V753_MISC_POWER_PATH_STS_OFF, &ppath) != 0) {
++        return 4u;
++    }
++    out->misc_valid = true;
++    out->misc_ptype = ptype;
++    out->misc_psub = psub;
++    out->icl_status_raw = icl_raw;
++    out->power_path_sts = ppath;
++    out->icl_ma = lilac_v753_typec_decode_icl_ma(icl_raw);
++    return 0u;
++}
++
++static inline uint32_t
++lilac_v753_typec_fnv1a_byte(uint32_t h, uint8_t b)
++{
++    h ^= (uint32_t)b;
++    h *= 16777619u;
++    return h;
++}
++
++static inline uint32_t
++lilac_v753_typec_compute_ctrl_sig(const struct lilac_v753_typec_sample *s)
++{
++    uint32_t h = 2166136261u;
++    if (!s || !s->valid) return 0u;
++    h = lilac_v753_typec_fnv1a_byte(h, s->ptype);
++    h = lilac_v753_typec_fnv1a_byte(h, s->psub);
++    h = lilac_v753_typec_fnv1a_byte(h, s->apsd_sts);
++    h = lilac_v753_typec_fnv1a_byte(h, s->apsd_res);
++    h = lilac_v753_typec_fnv1a_byte(h, s->typec_st1);
++    h = lilac_v753_typec_fnv1a_byte(h, s->typec_st2);
++    h = lilac_v753_typec_fnv1a_byte(h, s->typec_st4);
++    h = lilac_v753_typec_fnv1a_byte(h, s->typec_st5);
++    h = lilac_v753_typec_fnv1a_byte(h, s->int_rt_sts);
++    h = lilac_v753_typec_fnv1a_byte(h, s->icl_options);
++    h = lilac_v753_typec_fnv1a_byte(h, s->misc_valid ? 1u : 0u);
++    h = lilac_v753_typec_fnv1a_byte(h, s->power_path_sts);
++    return h;
++}
++
++static inline uint32_t
++lilac_v753_typec_abs_diff_u32(uint32_t a, uint32_t b)
++{
++    return (a >= b) ? (a - b) : (b - a);
++}
++
++static inline enum lilac_v753_typec_rc
++lilac_v753_typec_poll_step(struct lilac_v753_typec_state *st,
++                           const struct lilac_v753_typec_ops *ops,
++                           void *ctx)
++{
++    struct lilac_v753_typec_sample s;
++    uint8_t r_usbin = 0u;
++    uint8_t r_misc = 0u;
++    if (!st) return LILAC_V753_TYPEC_NO_VALID;
++    if (st->bypassed) return LILAC_V753_TYPEC_BYPASSED;
++    if (st->stopped) return LILAC_V753_TYPEC_STOPPED;
++    if (!ops || !ops->spmi_read) {
++        st->diag_usbin_stage = 1u;
++        st->diag_misc_stage = 1u;
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V753_TYPEC_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V753_TYPEC_STOPPED;
++        }
++        return LILAC_V753_TYPEC_NO_VALID;
++    }
++
++    r_usbin = lilac_v753_typec_read_primary(ops, ctx, &s);
++    st->diag_usbin_stage = r_usbin;
++    if (r_usbin != 0u) {
++        st->diag_misc_stage = 0u;
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V753_TYPEC_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V753_TYPEC_STOPPED;
++        }
++        return LILAC_V753_TYPEC_NO_VALID;
++    }
++
++    r_misc = lilac_v753_typec_read_misc(ops, ctx, &s);
++    st->diag_misc_stage = r_misc;
++
++    st->prev_ctrl_sig = lilac_v753_typec_compute_ctrl_sig(&st->sample);
++    st->prev_misc_valid = st->sample.misc_valid;
++    st->prev_icl_ma = st->sample.icl_ma;
++
++    st->sample = s;
++    st->bad_streak = 0u;
++    st->has_valid = true;
++    st->poll_ok++;
++    return LILAC_V753_TYPEC_OK;
++}
++
++static inline bool
++lilac_v753_typec_should_log(const struct lilac_v753_typec_state *st)
++{
++    if (!st || st->bypassed || st->stopped || !st->has_valid) return false;
++    if (st->poll_ok == 1u) return true;
++    if (lilac_v753_typec_compute_ctrl_sig(&st->sample) != st->prev_ctrl_sig) return true;
++    if (st->sample.misc_valid != st->prev_misc_valid) return true;
++    if (st->sample.misc_valid &&
++        lilac_v753_typec_abs_diff_u32(st->sample.icl_ma, st->prev_icl_ma) >= LILAC_V753_ICL_LOG_DELTA_MA) {
++        return true;
++    }
++    if (st->poll_ok >= st->last_logged_poll + LILAC_V753_TYPEC_LOG_EVERY_N) return true;
++    return false;
++}
++
++static inline size_t
++lilac_v753_typec_format_line(struct lilac_v753_typec_state *st,
++                             char out[LILAC_V753_TYPEC_LINE_MAX])
++{
++    int n = 0;
++    if (!st || !out) return 0u;
++    if (st->bypassed) {
++        n = snprintf(out, LILAC_V753_TYPEC_LINE_MAX,
++                     "SWEET TYPEC V753: bypassed=1 arg=sweettypec=0");
++    } else if (st->stopped) {
++        n = snprintf(out, LILAC_V753_TYPEC_LINE_MAX,
++                     "SWEET TYPEC V753: stopped=1 streak=%u inv=%u oob=%u d=%u/%u",
++                     (unsigned)st->bad_streak,
++                     (unsigned)st->invalid_samples,
++                     (unsigned)st->oob_samples,
++                     (unsigned)st->diag_usbin_stage,
++                     (unsigned)st->diag_misc_stage);
++    } else if (!st->has_valid) {
++        n = snprintf(out, LILAC_V753_TYPEC_LINE_MAX,
++                     "SWEET TYPEC V753: ok=0 err=no_valid_typec d=%u/%u",
++                     (unsigned)st->diag_usbin_stage,
++                     (unsigned)st->diag_misc_stage);
++    } else {
++        char icl_buf[16];
++        const char *cc_str = lilac_v753_typec_decode_cc(st->sample.typec_st4);
++        const char *mode_str = lilac_v753_typec_decode_mode(
++            st->sample.typec_st1, st->sample.typec_st2, st->sample.typec_st4);
++        const char *apsd_str = lilac_v753_typec_decode_apsd(
++            st->sample.apsd_sts, st->sample.apsd_res);
++        const char *usbin_str = lilac_v753_typec_decode_usbin(
++            st->sample.int_rt_sts, st->sample.misc_valid, st->sample.power_path_sts);
++        if (st->sample.misc_valid) {
++            snprintf(icl_buf, sizeof(icl_buf), "%uma", (unsigned)st->sample.icl_ma);
++        } else {
++            snprintf(icl_buf, sizeof(icl_buf), "na");
++        }
++        n = snprintf(out, LILAC_V753_TYPEC_LINE_MAX,
++                     "SWEET TYPEC V753: ok=1 ptype=%02x psub=%02x rt=%02x cc=%s mode=%s apsd=%s usbin=%s/%s st4=%02x iclo=%02x p=%u d=%u/%u",
++                     (unsigned)st->sample.ptype,
++                     (unsigned)st->sample.psub,
++                     (unsigned)st->sample.int_rt_sts,
++                     cc_str,
++                     mode_str,
++                     apsd_str,
++                     usbin_str,
++                     icl_buf,
++                     (unsigned)st->sample.typec_st4,
++                     (unsigned)st->sample.icl_options,
++                     (unsigned)st->poll_ok,
++                     (unsigned)st->diag_usbin_stage,
++                     (unsigned)st->diag_misc_stage);
++        st->last_logged_poll = st->poll_ok;
++    }
++    if (n < 0) {
++        out[0] = '\0';
++        return 0u;
++    }
++    if ((size_t)n >= LILAC_V753_TYPEC_LINE_MAX) {
++        out[LILAC_V753_TYPEC_LINE_MAX - 1u] = '\0';
++        return LILAC_V753_TYPEC_LINE_MAX - 1u;
++    }
++    return (size_t)n;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* LILAC_PMIC_TYPEC_CORE_H */
+diff --git a/iokit/Kernel/arm/test_v753_typec_proto.cpp b/iokit/Kernel/arm/test_v753_typec_proto.cpp
+new file mode 100644
+index 0000000..40f52e2
+--- /dev/null
++++ b/iokit/Kernel/arm/test_v753_typec_proto.cpp
+@@ -0,0 +1,379 @@
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <map>
++
++#include "LilacPmicTypecCore.h"
++
++namespace {
++
++int g_pass = 0;
++int g_fail = 0;
++
++#define CHECK(cond)                                                            \
++    do {                                                                       \
++        if (cond) {                                                            \
++            ++g_pass;                                                          \
++        } else {                                                               \
++            ++g_fail;                                                          \
++            std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond);       \
++        }                                                                      \
++    } while (0)
++
++struct FakeSpmi {
++    std::map<uint32_t, uint8_t> regs;
++    uint32_t reads = 0;
++
++    static uint32_t key(uint32_t ppid, uint32_t off) {
++        return (ppid << 16) | (off & 0xffffu);
++    }
++    void set(uint32_t ppid, uint32_t off, uint8_t val) {
++        regs[key(ppid, off)] = val;
++    }
++    void erase_ppid(uint32_t ppid) {
++        for (auto it = regs.begin(); it != regs.end();) {
++            if ((it->first >> 16) == ppid) it = regs.erase(it);
++            else ++it;
++        }
++    }
++};
++
++int fake_spmi_read(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out) {
++    auto *f = static_cast<FakeSpmi *>(ctx);
++    if (!f || !out) return -1;
++    f->reads++;
++    auto it = f->regs.find(FakeSpmi::key(ppid, off));
++    if (it == f->regs.end()) return -1;
++    *out = it->second;
++    return 0;
++}
++
++void seed_usbin(FakeSpmi &f, uint8_t ptype, uint8_t psub,
++                uint8_t apsd_sts, uint8_t apsd_res,
++                uint8_t st1, uint8_t st2, uint8_t st4, uint8_t st5,
++                uint8_t rt_sts, uint8_t icl_opt) {
++    f.set(0x213u, 0x04u, ptype);
++    f.set(0x213u, 0x05u, psub);
++    f.set(0x213u, 0x07u, apsd_sts);
++    f.set(0x213u, 0x08u, apsd_res);
++    f.set(0x213u, 0x0Bu, st1);
++    f.set(0x213u, 0x0Cu, st2);
++    f.set(0x213u, 0x0Eu, st4);
++    f.set(0x213u, 0x0Fu, st5);
++    f.set(0x213u, 0x10u, rt_sts);
++    f.set(0x213u, 0x66u, icl_opt);
++}
++
++void seed_misc(FakeSpmi &f, uint8_t ptype, uint8_t psub,
++               uint8_t icl_raw, uint8_t ppath) {
++    f.set(0x216u, 0x04u, ptype);
++    f.set(0x216u, 0x05u, psub);
++    f.set(0x216u, 0x07u, icl_raw);
++    f.set(0x216u, 0x0Bu, ppath);
++}
++
++void seed_nominal(FakeSpmi &f) {
++    f.regs.clear();
++    f.reads = 0;
++    /* USBIN: ptype=0x13, psub=0x02, APSD done + DCP (0x08),
++       UFP 1.5A (st1=0x40), st2=0x00, st4=0x51 (VBUS+DEBOUNCE+CC1 attached),
++       st5=0x00, rt=0x10 (PLUGIN), iclo=0x02 */
++    seed_usbin(f, 0x13u, 0x02u, 0x01u, 0x08u, 0x40u, 0x00u, 0x51u, 0x00u, 0x10u, 0x02u);
++    /* MISC: ptype=0x16, psub=0x01, ICL=60 (1500mA), ppath=0x91 (SS_DONE+USE_USBIN+VALID) */
++    seed_misc(f, 0x16u, 0x01u, 60u, 0x91u);
++}
++
++void test_allowlist_and_safe_read() {
++    const uint32_t usbin_allowed[] = {
++        0x04u, 0x05u, 0x07u, 0x08u, 0x0Bu, 0x0Cu, 0x0Eu, 0x0Fu, 0x10u, 0x66u
++    };
++    const uint32_t usbin_denied[] = {
++        0x00u, 0x01u, 0x06u, 0x09u, 0x0Au, 0x0Du,
++        0x11u, 0x12u, 0x14u, 0x15u, 0x18u, 0x19u,
++        0x40u, 0x41u, 0x42u, 0x58u, 0x60u, 0x68u, 0x70u, 0x80u, 0xFFu
++    };
++    for (uint32_t o : usbin_allowed) {
++        CHECK(lilac_v753_typec_reg_allowed(0x213u, o));
++    }
++    for (uint32_t o : usbin_denied) {
++        CHECK(!lilac_v753_typec_reg_allowed(0x213u, o));
++    }
++
++    const uint32_t misc_allowed[] = { 0x04u, 0x05u, 0x07u, 0x0Bu };
++    const uint32_t misc_denied[] = {
++        0x00u, 0x06u, 0x08u, 0x10u, 0x14u, 0x15u, 0x18u, 0x43u, 0x51u, 0x90u, 0xFFu
++    };
++    for (uint32_t o : misc_allowed) {
++        CHECK(lilac_v753_typec_reg_allowed(0x216u, o));
++    }
++    for (uint32_t o : misc_denied) {
++        CHECK(!lilac_v753_typec_reg_allowed(0x216u, o));
++    }
++
++    const uint32_t bad_ppids[] = { 0x000u, 0x008u, 0x210u, 0x211u, 0x212u, 0x214u, 0x242u, 0x999u };
++    for (uint32_t bp : bad_ppids) {
++        CHECK(!lilac_v753_typec_reg_allowed(bp, 0x04u));
++        CHECK(!lilac_v753_typec_reg_allowed(bp, 0x0Eu));
++        CHECK(!lilac_v753_typec_reg_allowed(bp, 0x10u));
++    }
++
++    FakeSpmi f;
++    seed_nominal(f);
++    lilac_v753_typec_ops ops{ fake_spmi_read };
++    uint8_t dummy = 0u;
++    /* Disallowed registers (latched IRQs, command regs, wrong PPIDs) -> 0 SPMI reads */
++    CHECK(lilac_v753_typec_safe_read(&ops, &f, 0x213u, 0x14u, &dummy) == -1);
++    CHECK(lilac_v753_typec_safe_read(&ops, &f, 0x213u, 0x18u, &dummy) == -1);
++    CHECK(lilac_v753_typec_safe_read(&ops, &f, 0x213u, 0x40u, &dummy) == -1);
++    CHECK(lilac_v753_typec_safe_read(&ops, &f, 0x213u, 0x41u, &dummy) == -1);
++    CHECK(lilac_v753_typec_safe_read(&ops, &f, 0x213u, 0x68u, &dummy) == -1);
++    CHECK(lilac_v753_typec_safe_read(&ops, &f, 0x216u, 0x43u, &dummy) == -1);
++    CHECK(lilac_v753_typec_safe_read(&ops, &f, 0x210u, 0x04u, &dummy) == -1);
++    CHECK(f.reads == 0u);
++    CHECK(lilac_v753_typec_safe_read(&ops, &f, 0x213u, 0x04u, nullptr) == -1);
++    CHECK(lilac_v753_typec_safe_read(nullptr, &f, 0x213u, 0x04u, &dummy) == -1);
++}
++
++void test_cc_mode_apsd_and_usbin_decoding() {
++    /* CC orientation */
++    CHECK(std::strcmp(lilac_v753_typec_decode_cc(0x00u), "open") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_cc(0x02u), "open") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_cc(0x01u), "cc1") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_cc(0x03u), "cc2") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_cc(0x53u), "cc2") == 0);
++
++    /* Type-C mode */
++    CHECK(std::strcmp(lilac_v753_typec_decode_mode(0x00u, 0x00u, 0x00u), "none") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_mode(0x00u, 0x00u, 0x01u), "attach") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_mode(0x00u, 0x00u, 0x19u), "audio") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_mode(0x80u, 0x00u, 0x51u), "ufp_std") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_mode(0x40u, 0x00u, 0x51u), "ufp_1p5a") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_mode(0x20u, 0x00u, 0x51u), "ufp_3a") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_mode(0x00u, 0x00u, 0x51u), "ufp_snk") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_mode(0x00u, 0x08u, 0x91u), "dfp_src") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_mode(0x00u, 0x04u, 0x93u), "dfp_src") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_mode(0x00u, 0x02u, 0x91u), "dfp_dbg") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_mode(0x00u, 0x01u, 0x91u), "dfp_aud") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_mode(0x00u, 0x00u, 0x91u), "dfp_src") == 0);
++
++    /* APSD charger type */
++    CHECK(std::strcmp(lilac_v753_typec_decode_apsd(0x00u, 0x08u), "none") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_apsd(0x01u, 0x01u), "sdp") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_apsd(0x01u, 0x02u), "ocp") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_apsd(0x01u, 0x04u), "cdp") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_apsd(0x01u, 0x08u), "dcp") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_apsd(0x01u, 0x10u), "float") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_apsd(0x01u, 0x28u), "hvdcp2") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_apsd(0x01u, 0x48u), "hvdcp3") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_apsd(0x01u, 0x80u), "unk") == 0);
++
++    /* USBIN status & ICL mA */
++    CHECK(std::strcmp(lilac_v753_typec_decode_usbin(0x00u, true, 0x00u), "off") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_usbin(0x10u, true, 0x91u), "in") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_usbin(0x10u, true, 0x40u), "in_sus") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_usbin(0x10u, false, 0x40u), "in") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_usbin(0x18u, true, 0x91u), "ov") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_usbin(0x14u, true, 0x91u), "uv") == 0);
++    CHECK(std::strcmp(lilac_v753_typec_decode_usbin(0x11u, true, 0x91u), "col") == 0);
++    CHECK(lilac_v753_typec_decode_icl_ma(0u) == 0u);
++    CHECK(lilac_v753_typec_decode_icl_ma(20u) == 500u);
++    CHECK(lilac_v753_typec_decode_icl_ma(60u) == 1500u);
++    CHECK(lilac_v753_typec_decode_icl_ma(120u) == 3000u);
++}
++
++void test_nominal_change_and_periodic_logging() {
++    FakeSpmi f;
++    seed_nominal(f);
++    lilac_v753_typec_ops ops{ fake_spmi_read };
++    lilac_v753_typec_state st;
++    lilac_v753_typec_init(&st, true);
++
++    CHECK(lilac_v753_typec_poll_step(&st, &ops, &f) == LILAC_V753_TYPEC_OK);
++    CHECK(st.has_valid && st.poll_ok == 1u);
++    CHECK(st.diag_usbin_stage == 0u && st.diag_misc_stage == 0u);
++    CHECK(st.sample.valid && st.sample.misc_valid && st.sample.icl_ma == 1500u);
++    CHECK(lilac_v753_typec_should_log(&st));
++
++    char line[LILAC_V753_TYPEC_LINE_MAX];
++    size_t len = lilac_v753_typec_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V753_TYPEC_LINE_MAX);
++    CHECK(std::strcmp(line,
++        "SWEET TYPEC V753: ok=1 ptype=13 psub=02 rt=10 cc=cc1 mode=ufp_1p5a apsd=dcp usbin=in/1500ma st4=51 iclo=02 p=1 d=0/0") == 0);
++
++    /* Unchanged / tiny 1-LSB ICL jitter should NOT log until 6th periodic poll */
++    for (int i = 0; i < 5; ++i) {
++        f.set(0x216u, 0x07u, (i % 2 == 0) ? 61u : 60u);
++        CHECK(lilac_v753_typec_poll_step(&st, &ops, &f) == LILAC_V753_TYPEC_OK);
++        CHECK(!lilac_v753_typec_should_log(&st));
++    }
++    CHECK(lilac_v753_typec_poll_step(&st, &ops, &f) == LILAC_V753_TYPEC_OK);
++    CHECK(lilac_v753_typec_should_log(&st));
++    len = lilac_v753_typec_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V753_TYPEC_LINE_MAX);
++    CHECK(std::strstr(line, "p=7 d=0/0") != nullptr);
++
++    /* Significant ICL change (>= 100 mA = 4 LSBs) triggers immediate log */
++    f.set(0x216u, 0x07u, 80u); /* 2000 mA */
++    CHECK(lilac_v753_typec_poll_step(&st, &ops, &f) == LILAC_V753_TYPEC_OK);
++    CHECK(lilac_v753_typec_should_log(&st));
++    len = lilac_v753_typec_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V753_TYPEC_LINE_MAX);
++    CHECK(std::strstr(line, "usbin=in/2000ma") != nullptr);
++
++    /* Flip CC orientation to CC2 + SDP triggers immediate log */
++    f.set(0x213u, 0x0Eu, 0x53u);
++    f.set(0x213u, 0x08u, 0x01u);
++    CHECK(lilac_v753_typec_poll_step(&st, &ops, &f) == LILAC_V753_TYPEC_OK);
++    CHECK(lilac_v753_typec_should_log(&st));
++    len = lilac_v753_typec_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V753_TYPEC_LINE_MAX);
++    CHECK(std::strstr(line, "cc=cc2 mode=ufp_1p5a apsd=sdp") != nullptr);
++
++    /* Worst-case formatting length strictly < 180 B */
++    seed_usbin(f, 0xFEu, 0xFEu, 0x01u, 0x48u, 0x40u, 0x00u, 0x53u, 0x0Fu, 0x10u, 0xFFu);
++    seed_misc(f, 0xFEu, 0xFEu, 255u, 0x40u);
++    st.poll_ok = 999999u;
++    CHECK(lilac_v753_typec_poll_step(&st, &ops, &f) == LILAC_V753_TYPEC_OK);
++    len = lilac_v753_typec_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V753_TYPEC_LINE_MAX);
++    CHECK(std::strstr(line, "apsd=hvdcp3 usbin=in_sus/6375ma") != nullptr);
++}
++
++void test_companion_degradation() {
++    FakeSpmi f;
++    seed_nominal(f);
++    f.erase_ppid(0x216u);
++    lilac_v753_typec_ops ops{ fake_spmi_read };
++    lilac_v753_typec_state st;
++    lilac_v753_typec_init(&st, true);
++
++    CHECK(lilac_v753_typec_poll_step(&st, &ops, &f) == LILAC_V753_TYPEC_OK);
++    CHECK(st.sample.valid && !st.sample.misc_valid);
++    CHECK(st.diag_usbin_stage == 0u && st.diag_misc_stage == 1u);
++    char line[LILAC_V753_TYPEC_LINE_MAX];
++    size_t len = lilac_v753_typec_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V753_TYPEC_LINE_MAX);
++    CHECK(std::strstr(line, "usbin=in/na") != nullptr);
++    CHECK(std::strstr(line, "d=0/1") != nullptr);
++
++    /* Stage 2: psub missing */
++    f.set(0x216u, 0x04u, 0x16u);
++    CHECK(lilac_v753_typec_poll_step(&st, &ops, &f) == LILAC_V753_TYPEC_OK);
++    CHECK(st.diag_misc_stage == 2u);
++
++    /* Stage 3: invalid ptype=0xff */
++    seed_misc(f, 0xFFu, 0x01u, 60u, 0x91u);
++    CHECK(lilac_v753_typec_poll_step(&st, &ops, &f) == LILAC_V753_TYPEC_OK);
++    CHECK(st.diag_misc_stage == 3u);
++
++    /* Stage 4: icl/ppath missing */
++    f.erase_ppid(0x216u);
++    f.set(0x216u, 0x04u, 0x16u);
++    f.set(0x216u, 0x05u, 0x01u);
++    CHECK(lilac_v753_typec_poll_step(&st, &ops, &f) == LILAC_V753_TYPEC_OK);
++    CHECK(st.diag_misc_stage == 4u);
++}
++
++void test_diag_stages_and_fail_closed() {
++    FakeSpmi f;
++    lilac_v753_typec_ops ops{ fake_spmi_read };
++    lilac_v753_typec_state st;
++    lilac_v753_typec_init(&st, true);
++
++    /* Stage 1: ptype missing */
++    CHECK(lilac_v753_typec_poll_step(&st, &ops, &f) == LILAC_V753_TYPEC_NO_VALID);
++    CHECK(st.diag_usbin_stage == 1u && st.bad_streak == 1u && !st.stopped);
++
++    char line[LILAC_V753_TYPEC_LINE_MAX];
++    size_t len = lilac_v753_typec_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V753_TYPEC_LINE_MAX);
++    CHECK(std::strstr(line, "ok=0 err=no_valid_typec d=1/0") != nullptr);
++
++    /* Stage 2: psub missing */
++    f.set(0x213u, 0x04u, 0x13u);
++    CHECK(lilac_v753_typec_poll_step(&st, &ops, &f) == LILAC_V753_TYPEC_NO_VALID);
++    CHECK(st.diag_usbin_stage == 2u && st.bad_streak == 2u && !st.stopped);
++
++    /* Stage 3: invalid ptype=0xff -> 3rd consecutive fault -> STOPPED */
++    f.set(0x213u, 0x04u, 0xFFu);
++    f.set(0x213u, 0x05u, 0x02u);
++    CHECK(lilac_v753_typec_poll_step(&st, &ops, &f) == LILAC_V753_TYPEC_STOPPED);
++    CHECK(st.diag_usbin_stage == 3u && st.stopped && st.bad_streak == 3u && st.invalid_samples == 3u);
++    CHECK(!lilac_v753_typec_should_log(&st));
++
++    len = lilac_v753_typec_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V753_TYPEC_LINE_MAX);
++    CHECK(std::strstr(line, "stopped=1 streak=3 inv=3") != nullptr);
++
++    /* Once stopped, 0 further SPMI reads */
++    seed_nominal(f);
++    uint32_t reads_before = f.reads;
++    CHECK(lilac_v753_typec_poll_step(&st, &ops, &f) == LILAC_V753_TYPEC_STOPPED);
++    CHECK(f.reads == reads_before);
++
++    /* Stages 4, 5, 6 on fresh state */
++    lilac_v753_typec_init(&st, true);
++    f.regs.clear();
++    f.set(0x213u, 0x04u, 0x13u);
++    f.set(0x213u, 0x05u, 0x02u);
++    CHECK(lilac_v753_typec_poll_step(&st, &ops, &f) == LILAC_V753_TYPEC_NO_VALID);
++    CHECK(st.diag_usbin_stage == 4u);
++
++    f.set(0x213u, 0x07u, 0x01u);
++    f.set(0x213u, 0x08u, 0x08u);
++    f.set(0x213u, 0x10u, 0x10u);
++    f.set(0x213u, 0x66u, 0x02u);
++    CHECK(lilac_v753_typec_poll_step(&st, &ops, &f) == LILAC_V753_TYPEC_NO_VALID);
++    CHECK(st.diag_usbin_stage == 5u);
++
++    /* Stage 6: dead-bus all-0xff */
++    seed_usbin(f, 0x13u, 0x02u, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu);
++    CHECK(lilac_v753_typec_poll_step(&st, &ops, &f) == LILAC_V753_TYPEC_STOPPED);
++    CHECK(st.diag_usbin_stage == 6u && st.stopped);
++}
++
++void test_bypass_and_null_safety() {
++    FakeSpmi f;
++    seed_nominal(f);
++    lilac_v753_typec_ops ops{ fake_spmi_read };
++    lilac_v753_typec_state st;
++    lilac_v753_typec_init(&st, false);
++
++    CHECK(st.bypassed);
++    CHECK(lilac_v753_typec_poll_step(&st, &ops, &f) == LILAC_V753_TYPEC_BYPASSED);
++    CHECK(f.reads == 0u);
++    CHECK(!lilac_v753_typec_should_log(&st));
++
++    char line[LILAC_V753_TYPEC_LINE_MAX];
++    size_t len = lilac_v753_typec_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V753_TYPEC_LINE_MAX);
++    CHECK(std::strcmp(line, "SWEET TYPEC V753: bypassed=1 arg=sweettypec=0") == 0);
++
++    /* Null pointer safety */
++    lilac_v753_typec_init(nullptr, true);
++    CHECK(lilac_v753_typec_poll_step(nullptr, &ops, &f) == LILAC_V753_TYPEC_NO_VALID);
++    CHECK(!lilac_v753_typec_should_log(nullptr));
++    CHECK(lilac_v753_typec_format_line(nullptr, line) == 0u);
++    CHECK(lilac_v753_typec_format_line(&st, nullptr) == 0u);
++    CHECK(lilac_v753_typec_compute_ctrl_sig(nullptr) == 0u);
++
++    /* Null ops fail-closed after 3 faults */
++    lilac_v753_typec_init(&st, true);
++    CHECK(lilac_v753_typec_poll_step(&st, nullptr, nullptr) == LILAC_V753_TYPEC_NO_VALID);
++    CHECK(lilac_v753_typec_poll_step(&st, nullptr, nullptr) == LILAC_V753_TYPEC_NO_VALID);
++    CHECK(lilac_v753_typec_poll_step(&st, nullptr, nullptr) == LILAC_V753_TYPEC_STOPPED);
++    CHECK(st.stopped);
++}
++
++} // namespace
++
++int main() {
++    test_allowlist_and_safe_read();
++    test_cc_mode_apsd_and_usbin_decoding();
++    test_nominal_change_and_periodic_logging();
++    test_companion_degradation();
++    test_diag_stages_and_fail_closed();
++    test_bypass_and_null_safety();
++    std::printf("v753_typec_proto: pass=%d fail=%d\n", g_pass, g_fail);
++    return g_fail == 0 ? 0 : 1;
++}
