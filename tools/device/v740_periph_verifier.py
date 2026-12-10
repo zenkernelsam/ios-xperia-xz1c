@@ -80,7 +80,7 @@ RE_LOOP_ACK = re.compile(r"^SWEET LOOP ACK FASTBOOT token=([0-9a-f]{16})\b")
 # 0001: Peripheral IOKit services
 RE_PERIPH_V740 = re.compile(
     r"SWEET PERIPH V740: dt_hap=(\d+) hap=(\d+) rgb=(\d+) hall=(\d+)"
-    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?(?:\s+rtc=(\d+))?(?:\s+vreg=(\d+))?(?:\s+pmicgpio=(\d+))?(?:\s+vadc=(\d+))?(?:\s+tempalarm=(\d+))?(?:\s+coincell=(\d+))?(?:\s+revid=(\d+))?(?:\s+bcl=(\d+))?(?:\s+typec=(\d+))?(?:\s+flash=(\d+))?(?:\s+batif=(\d+))?(?:\s+dcin=(\d+))?\b"
+    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?(?:\s+rtc=(\d+))?(?:\s+vreg=(\d+))?(?:\s+pmicgpio=(\d+))?(?:\s+vadc=(\d+))?(?:\s+tempalarm=(\d+))?(?:\s+coincell=(\d+))?(?:\s+revid=(\d+))?(?:\s+bcl=(\d+))?(?:\s+typec=(\d+))?(?:\s+flash=(\d+))?(?:\s+batif=(\d+))?(?:\s+dcin=(\d+))?(?:\s+chgr=(\d+))?\b"
 )
 RE_HAP_SVC = re.compile(
     r"SWEET HAP SVC: ms=(\d+) vm=0x([0-9a-fA-F]+) rc=(-?\d+) total=(\d+) rl=(\d+)\b"
@@ -477,6 +477,29 @@ RE_DCIN_V756_ERR = re.compile(
 )
 RE_CMDLINE_DCIN_OFF = re.compile(r"(?:^|\s)sweetdcin=0(?:\s|$)")
 
+# v757 F1: LilacPmicChgrService PMI8998 SMB2 CHGR (PPID 0x210) read-only SPMI Observer
+RE_CHGR_V757_OK = re.compile(
+    r"SWEET CHGR V757: ok=1 ptype=([0-9a-fA-F]{2}) psub=([0-9a-fA-F]{2}) "
+    r"rt=([0-9a-fA-F]{2}) st=([0-9a-fA-F]{2})/([^\s]+) "
+    r"temp=([^\s]+) err=([^\s]+) en=(\d+) fcc=(\d+)mA fv=(\d+)mV "
+    r"p=(\d+)(?:\s+d=(\d+))?\b"
+)
+CHGR_V757_STATE_VALID = frozenset({
+    "trickle", "pre", "fast", "fullon", "taper", "term", "inhibit", "disable",
+})
+CHGR_V757_TEMP_VALID = frozenset({"ok", "hot", "cold", "hot_soft", "cold_soft"})
+CHGR_V757_ERR_VALID = frozenset({"none", "bat_ov", "term_miss", "sft_exp", "icl_lim"})
+RE_CHGR_V757_BYPASSED = re.compile(
+    r"SWEET CHGR V757: bypassed=1 arg=sweetchgr=0\b"
+)
+RE_CHGR_V757_STOPPED = re.compile(
+    r"SWEET CHGR V757: stopped=1 streak=(\d+) inv=(\d+) oob=(\d+)(?:\s+d=(\d+))?\b"
+)
+RE_CHGR_V757_ERR = re.compile(
+    r"SWEET CHGR V757: ok=0 err=([^\s]+)(?:\s+d=(\d+))?\b"
+)
+RE_CMDLINE_CHGR_OFF = re.compile(r"(?:^|\s)sweetchgr=0(?:\s|$)")
+
 # Serial completeness & line-length gate
 RE_VERMEER_STATUS = re.compile(
     r"VERMEER DEBUG: K70DBG004 events=(\d+) tx=(\d+) rx=(\d+) log=(\d+) dropped=(\d+)"
@@ -507,6 +530,7 @@ SCOPED_LINE_PREFIXES = (
     "SWEET FLASH V754:",
     "SWEET BATIF V755:",
     "SWEET DCIN V756:",
+    "SWEET CHGR V757:",
     "SWEET QUIET STUB ",
     "SWEET GEOSAFEAREA ",
     "SWEET GEO:",
@@ -2459,6 +2483,190 @@ def check_dcin_v756(
             "dcin_registered": dcin_registered,
             "dcin_bypassed": bypassed,
             "cmdline_sweetdcin_zero": cmdline_bypass,
+            "log_bypassed_confirmed": log_bypass,
+            "sample_count": len(ok_samples),
+            "fail_closed": fail_closed_count,
+            "inv": inv_total,
+            "oob": oob_total,
+            "max_poll": prev_poll,
+            "max_line_bytes_seen": max_line_seen,
+            "over_limit_lines": over_limit_lines,
+            "last_sample": ok_samples[-1] if ok_samples else None,
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
+def check_chgr_v757(
+    boot_lines: list[tuple[int, str, bytes]],
+    *,
+    allow_bypass: bool = False,
+    max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
+) -> dict[str, Any]:
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+    chgr_registered: bool | None = None
+    cmdline_bypass = False
+    log_bypass = False
+    ok_samples: list[dict[str, Any]] = []
+    stopped_events: list[dict[str, Any]] = []
+    err_events: list[dict[str, Any]] = []
+    max_line_seen = 0
+    over_limit_lines = 0
+    prev_poll = 0
+    inv_total = 0
+    oob_total = 0
+
+    for line_no, text, raw_line in boot_lines:
+        m_reg = RE_PERIPH_V740.search(text)
+        if m_reg and m_reg.group(20) is not None:
+            chgr_val = int(m_reg.group(20))
+            chgr_registered = chgr_val == 1
+            evidence.append(_ev(line_no, text))
+            if chgr_val != 1:
+                regressions.append(
+                    f"v757 F1 CHGR registration failed: chgr={chgr_val} at line {line_no}"
+                )
+            continue
+
+        if RE_CMDLINE_CHGR_OFF.search(text) and "SWEET CHGR V757:" not in text:
+            cmdline_bypass = True
+            evidence.append(_ev(line_no, text))
+
+        if "SWEET CHGR V757:" not in text:
+            continue
+
+        nbytes = _scoped_line_bytes(text, raw_line, "SWEET CHGR V757:")
+        if nbytes > max_line_seen:
+            max_line_seen = nbytes
+        if nbytes > max_line_bytes:
+            over_limit_lines += 1
+            regressions.append(
+                f"SWEET CHGR V757 line exceeds {max_line_bytes} B ({nbytes} B) at line {line_no}"
+            )
+
+        if RE_CHGR_V757_BYPASSED.search(text):
+            log_bypass = True
+            evidence.append(_ev(line_no, text))
+            continue
+
+        m_stop = RE_CHGR_V757_STOPPED.search(text)
+        if m_stop:
+            rec = {
+                "line": line_no,
+                "streak": int(m_stop.group(1)),
+                "inv": int(m_stop.group(2)),
+                "oob": int(m_stop.group(3)),
+            }
+            inv_total = max(inv_total, rec["inv"])
+            oob_total = max(oob_total, rec["oob"])
+            stopped_events.append(rec)
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v757 F1 CHGR fail-closed stopped streak={rec['streak']} "
+                f"inv={rec['inv']} oob={rec['oob']} at line {line_no}"
+            )
+            continue
+
+        m_err = RE_CHGR_V757_ERR.search(text)
+        if m_err:
+            err_events.append({"line": line_no, "err": m_err.group(1)})
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v757 F1 CHGR error ok=0 err={m_err.group(1)} at line {line_no}"
+            )
+            continue
+
+        m_ok = RE_CHGR_V757_OK.search(text)
+        if not m_ok:
+            evidence.append(_ev(line_no, text))
+            regressions.append(f"malformed SWEET CHGR V757 line at line {line_no}")
+            continue
+
+        ptype = int(m_ok.group(1), 16)
+        psub = int(m_ok.group(2), 16)
+        rt = m_ok.group(3)
+        st_hex = m_ok.group(4)
+        st_str = m_ok.group(5)
+        temp_str = m_ok.group(6)
+        err_str = m_ok.group(7)
+        en_val = int(m_ok.group(8))
+        fcc_ma = int(m_ok.group(9))
+        fv_mv = int(m_ok.group(10))
+        poll = int(m_ok.group(11))
+
+        if ptype in (0x00, 0xFF) or psub in (0x00, 0xFF):
+            inv_total += 1
+            regressions.append(
+                f"SWEET CHGR V757 invalid ptype/psub={ptype:02x}/{psub:02x} at line {line_no}"
+            )
+        if st_str not in CHGR_V757_STATE_VALID:
+            inv_total += 1
+            regressions.append(f"SWEET CHGR V757 invalid st={st_str} at line {line_no}")
+        if temp_str not in CHGR_V757_TEMP_VALID:
+            inv_total += 1
+            regressions.append(f"SWEET CHGR V757 invalid temp={temp_str} at line {line_no}")
+        if err_str not in CHGR_V757_ERR_VALID:
+            inv_total += 1
+            regressions.append(f"SWEET CHGR V757 invalid err={err_str} at line {line_no}")
+        if en_val not in (0, 1):
+            inv_total += 1
+            regressions.append(f"SWEET CHGR V757 invalid en={en_val} at line {line_no}")
+        if fcc_ma > 4500:
+            oob_total += 1
+            regressions.append(f"SWEET CHGR V757 oob fcc={fcc_ma}mA at line {line_no}")
+        if fv_mv < 3487 or fv_mv > 4920:
+            oob_total += 1
+            regressions.append(f"SWEET CHGR V757 oob fv={fv_mv}mV at line {line_no}")
+        if poll < 1 or poll <= prev_poll:
+            regressions.append(
+                f"SWEET CHGR V757 non-monotonic poll={poll} (prev={prev_poll}) at line {line_no}"
+            )
+        prev_poll = max(prev_poll, poll)
+        ok_samples.append({
+            "line": line_no,
+            "ptype": f"{ptype:02x}",
+            "psub": f"{psub:02x}",
+            "rt": rt,
+            "st": f"{st_hex}/{st_str}",
+            "temp": temp_str,
+            "err": err_str,
+            "en": en_val,
+            "fcc_ma": fcc_ma,
+            "fv_mv": fv_mv,
+            "poll": poll,
+        })
+        evidence.append(_ev(line_no, text))
+
+    fail_closed_count = len(stopped_events) + len(err_events)
+    bypassed = cmdline_bypass or log_bypass
+    if bypassed:
+        if cmdline_bypass and not log_bypass:
+            regressions.append(
+                "sweetchgr=0 set in boot-args but missing "
+                "'SWEET CHGR V757: bypassed=1 arg=sweetchgr=0' confirmation"
+            )
+        if ok_samples:
+            regressions.append(
+                f"v757 F1 CHGR bypass violated: observed {len(ok_samples)} 'ok=1' "
+                f"SPMI poll line(s) while sweetchgr=0 active"
+            )
+        if not allow_bypass:
+            regressions.append("v757 F1 CHGR bypassed via 'sweetchgr=0'")
+    else:
+        if not ok_samples and fail_closed_count == 0:
+            regressions.append(
+                "missing 'SWEET CHGR V757: ok=1 ...' read-only SPMI Observer telemetry line"
+            )
+
+    return {
+        "name": "chgr_v757",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "chgr_registered": chgr_registered,
+            "chgr_bypassed": bypassed,
+            "cmdline_sweetchgr_zero": cmdline_bypass,
             "log_bypassed_confirmed": log_bypass,
             "sample_count": len(ok_samples),
             "fail_closed": fail_closed_count,
@@ -4934,6 +5142,7 @@ def verify_log_bytes(
     allow_v754_flash_bypass: bool = False,
     allow_v755_batif_bypass: bool = False,
     allow_v756_dcin_bypass: bool = False,
+    allow_v757_chgr_bypass: bool = False,
 ) -> dict[str, Any]:
     lines = _extract_lines(raw_bytes)
     window = _detect_window(lines, token)
@@ -5101,6 +5310,13 @@ def verify_log_bytes(
             max_line_bytes=max_line_bytes,
         )
 
+    if "v757-chgr" in modes:
+        checks["chgr_v757"] = check_chgr_v757(
+            boot_lines,
+            allow_bypass=allow_v757_chgr_bypass,
+            max_line_bytes=max_line_bytes,
+        )
+
     checks["serial_integrity"] = check_serial_integrity(
         boot_lines,
         live_lines,
@@ -5177,7 +5393,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src.add_argument("--run-dir", type=Path, help="Trial directory containing cycle-01/serial.raw.log")
     p.add_argument(
         "--mode",
-        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all", "v747-pmicgpio", "v747-all", "v748-vadc", "v748-all", "v749-tempalarm", "v749-all", "v750-coincell", "v750-all", "v751-revid", "v751-all", "v752-bcl", "v752-all", "v753-typec", "v753-all", "v754-flash", "v754-all", "v755-batif", "v755-all", "v756-dcin", "v756-all"),
+        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all", "v747-pmicgpio", "v747-all", "v748-vadc", "v748-all", "v749-tempalarm", "v749-all", "v750-coincell", "v750-all", "v751-revid", "v751-all", "v752-bcl", "v752-all", "v753-typec", "v753-all", "v754-flash", "v754-all", "v755-batif", "v755-all", "v756-dcin", "v756-all", "v757-chgr", "v757-all"),
         default="both",
         help="Verification mode (default: both)",
     )
@@ -5246,6 +5462,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Shorthand to include v756 F1 PMI8998 SMB2 DCIN+OTG telemetry check (upgrades default mode to v756-all)",
     )
+    p.add_argument(
+        "--v757",
+        action="store_true",
+        help="Shorthand to include v757 F1 PMI8998 SMB2 CHGR telemetry check (upgrades default mode to v757-all)",
+    )
     p.add_argument("--token", help="Optional 16-hex boot token to strictly bind LIVE..ACK")
     p.add_argument("--output", type=Path, help="Write full JSON report to this path")
     p.add_argument("--max-line-bytes", type=int, default=DEFAULT_MAX_LINE_BYTES)
@@ -5293,6 +5514,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-v754-flash-bypass", action="store_true")
     p.add_argument("--allow-v755-batif-bypass", action="store_true")
     p.add_argument("--allow-v756-dcin-bypass", action="store_true")
+    p.add_argument("--allow-v757-chgr-bypass", action="store_true")
     return p
 
 
@@ -5378,6 +5600,10 @@ def main(argv: list[str] | None = None) -> int:
         modes = ("v756-dcin",)
     elif args.mode == "v756-all":
         modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash", "v755-batif", "v756-dcin")
+    elif args.mode == "v757-chgr":
+        modes = ("v757-chgr",)
+    elif args.mode == "v757-all":
+        modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash", "v755-batif", "v756-dcin", "v757-chgr")
     else:
         modes = (args.mode,)
     if args.v744:
@@ -5445,6 +5671,11 @@ def main(argv: list[str] | None = None) -> int:
             modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash", "v755-batif", "v756-dcin")
         elif "v756-dcin" not in modes:
             modes = tuple(list(modes) + ["v756-dcin"])
+    if args.v757:
+        if args.mode == "both":
+            modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash", "v755-batif", "v756-dcin", "v757-chgr")
+        elif "v757-chgr" not in modes:
+            modes = tuple(list(modes) + ["v757-chgr"])
     quiet_targets = tuple(t.strip() for t in args.quiet_targets.split(",") if t.strip())
     raw_bytes = log_path.read_bytes()
 
@@ -5493,6 +5724,7 @@ def main(argv: list[str] | None = None) -> int:
         allow_v754_flash_bypass=args.allow_v754_flash_bypass,
         allow_v755_batif_bypass=args.allow_v755_batif_bypass,
         allow_v756_dcin_bypass=args.allow_v756_dcin_bypass,
+        allow_v757_chgr_bypass=args.allow_v757_chgr_bypass,
     )
 
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"

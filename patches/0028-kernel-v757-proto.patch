@@ -1,0 +1,1104 @@
+# v757 Patch 0028 (Offline Track B): PMI8998 SMB2 CHGR (qcom,chgr@1000) Strictly Read-Only SPMI Observer
+# Target base: v756 overlay (after 0001..0027)
+# Scope: iokit/Kernel/arm/LilacPmicChgrCore.h,
+#        iokit/Kernel/arm/LilacPeriphServices.cpp, iokit/Kernel/arm/test_v757_chgr_proto.cpp
+# Non-frozen rebuild targets: LilacPeriphServices.arm64.cpo
+# Frozen objects touched: ZERO (0 / 1,107; SweetGPU.cpp, sweet_spmi.o & xnu/lilac-current.patch untouched)
+# Hardware safety: 100% read-only SPMI observer (sweet_spmi_read_ppid EXT_READ, 0 writes);
+#                  1 PPID (0x210: /soc/qcom,spmi@800f000/qcom,pmi8998@2/qcom,qpnp-smb2/qcom,chgr@1000,
+#                  reg=<0x1000 0x100>), 11-pair allowlist
+#                  (0x04,0x05,0x06,0x07,0x0A,0x0B,0x0C,0x10,0x42,0x61,0x70);
+#                  never accesses latched/clear IRQs (0x14/0x15/0x18/0x19) or SEC_ACCESS (0xD0);
+#                  never writes CHARGING_ENABLE_CMD/FCC/FV; sweetchgr=0 bypass; 3-fault fail-closed;
+#                  SWEET CHGR V757 log < 180 B.
+
+diff --git a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPeriphServices.cpp
+index 0eaef06..6d78c02 100644
+--- a/iokit/Kernel/arm/LilacPeriphServices.cpp
++++ b/iokit/Kernel/arm/LilacPeriphServices.cpp
+@@ -38,6 +38,7 @@
+ #include "LilacPmicFlashCore.h"
+ #include "LilacPmicBatifCore.h"
+ #include "LilacPmicDcinOtgCore.h"
++#include "LilacPmicChgrCore.h"
+ 
+ extern "C" {
+ int sweet_spmi_init(void);
+@@ -246,6 +247,14 @@ lilac_v756_dcin_otg_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
+ 	return sweet_spmi_read_ppid(ppid, off, out);
+ }
+ 
++/* Strictly 100% read-only SPMI observer accessor for PMI8998 SMB2 CHGR (0 writes). */
++static int
++lilac_v757_chgr_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
++{
++	if (!out || !lilac_v757_chgr_reg_allowed(ppid, off)) return -1;
++	return sweet_spmi_read_ppid(ppid, off, out);
++}
++
+ class LilacHapticsService : public IOService {
+ 	OSDeclareDefaultStructors(LilacHapticsService);
+ public:
+@@ -2834,6 +2843,163 @@ LilacPmicDcinOtgService::setProperties(OSObject *)
+ 	return kIOReturnUnsupported;
+ }
+ 
++class LilacPmicChgrService : public IOService {
++	OSDeclareDefaultStructors(LilacPmicChgrService);
++public:
++	bool initService(bool spmi_ready, bool enabled);
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++private:
++	struct lilac_v757_chgr_state fState;
++	struct lilac_v757_chgr_ops fOps;
++	IOWorkLoop *fLoop;
++	IOTimerEventSource *fTimer;
++	bool fSpmiReady;
++	bool fRunning;
++	void publishProperties(void);
++	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
++	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
++};
++
++OSDefineMetaClassAndStructors(LilacPmicChgrService, IOService);
++
++void
++LilacPmicChgrService::publishProperties(void)
++{
++	setProperty("bypassed", fState.bypassed);
++	setProperty("stopped", fState.stopped);
++	setProperty("diag-stage", (uint32_t)fState.diag_stage, 32);
++	setProperty("poll-ok", (uint32_t)fState.poll_ok, 32);
++	setProperty("invalid-samples", (uint32_t)fState.invalid_samples, 32);
++	setProperty("oob-samples", (uint32_t)fState.oob_samples, 32);
++	if (fState.sample.valid) {
++		setProperty("chgr-ptype", (uint32_t)fState.sample.ptype, 32);
++		setProperty("chgr-psub", (uint32_t)fState.sample.psub, 32);
++		setProperty("chgr-status1", (uint32_t)fState.sample.status1, 32);
++		setProperty("chgr-status2", (uint32_t)fState.sample.status2, 32);
++		setProperty("chgr-status4", (uint32_t)fState.sample.status4, 32);
++		setProperty("chgr-status5", (uint32_t)fState.sample.status5, 32);
++		setProperty("chgr-status6", (uint32_t)fState.sample.status6, 32);
++		setProperty("chgr-int-rt-sts", (uint32_t)fState.sample.int_rt_sts, 32);
++		setProperty("chgr-en-cmd", (uint32_t)fState.sample.chg_en_cmd, 32);
++		setProperty("chgr-fcc-cfg", (uint32_t)fState.sample.fcc_cfg, 32);
++		setProperty("chgr-fv-cfg", (uint32_t)fState.sample.fv_cfg, 32);
++		setProperty("chgr-state-code", (uint32_t)fState.sample.chg_state, 32);
++		setProperty("chgr-step-state", (uint32_t)fState.sample.step_chg_state, 32);
++		setProperty("chgr-fcc-ma", (uint32_t)fState.sample.fcc_ma, 32);
++		setProperty("chgr-fv-uv", (uint32_t)fState.sample.fv_uv, 32);
++		setProperty("chgr-fv-mv", (uint32_t)fState.sample.fv_mv, 32);
++		setProperty("chgr-enabled", fState.sample.chg_enabled);
++		setProperty("chgr-icl-limited", fState.sample.icl_limited);
++		setProperty("chgr-has-error", fState.sample.has_error);
++		setProperty("chgr-state", lilac_v757_chgr_decode_state(fState.sample.status1));
++		setProperty("chgr-temp", lilac_v757_chgr_decode_temp(fState.sample.status2));
++		setProperty("chgr-err", lilac_v757_chgr_decode_err(fState.sample.status2));
++	}
++}
++
++bool
++LilacPmicChgrService::initService(bool spmi_ready, bool enabled)
++{
++	if (!IOService::init()) return false;
++	fSpmiReady = spmi_ready;
++	fOps.spmi_read = lilac_v757_chgr_spmi_read;
++	fLoop = nullptr;
++	fTimer = nullptr;
++	fRunning = false;
++	lilac_v757_chgr_init(&fState, enabled);
++	setName("pmic-chgr-observer");
++	setProperty("compatible", "qcom,pmi8998-smb2-chgr-observer");
++	setProperty("poll-ms", (uint32_t)LILAC_V757_CHGR_POLL_MS, 32);
++	char line[LILAC_V757_CHGR_LINE_MAX];
++	if (fState.bypassed) {
++		(void)lilac_v757_chgr_format_line(&fState, line);
++		IOLog("%s\n", line);
++	} else if (fSpmiReady) {
++		auto rc = lilac_v757_chgr_poll_step(&fState, &fOps, nullptr);
++		if ((rc == LILAC_V757_CHGR_OK && lilac_v757_chgr_should_log(&fState)) ||
++		    rc == LILAC_V757_CHGR_NO_VALID || rc == LILAC_V757_CHGR_STOPPED) {
++			(void)lilac_v757_chgr_format_line(&fState, line);
++			IOLog("%s\n", line);
++		}
++	}
++	publishProperties();
++	return true;
++}
++
++bool
++LilacPmicChgrService::start(IOService *provider)
++{
++	if (!IOService::start(provider)) return false;
++	if (fState.bypassed || fState.stopped || !fSpmiReady) return true;
++	fLoop = IOWorkLoop::workLoop();
++	fTimer = IOTimerEventSource::timerEventSource(this, &LilacPmicChgrService::timerFired);
++	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
++		fRunning = true;
++		fTimer->setTimeoutMS(LILAC_V757_CHGR_POLL_MS);
++	}
++	return true;
++}
++
++void
++LilacPmicChgrService::timerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	auto *self = OSDynamicCast(LilacPmicChgrService, owner);
++	if (!self || !self->fRunning) return;
++	auto rc = lilac_v757_chgr_poll_step(&self->fState, &self->fOps, nullptr);
++	char line[LILAC_V757_CHGR_LINE_MAX];
++	if (rc == LILAC_V757_CHGR_OK) {
++		self->publishProperties();
++		if (lilac_v757_chgr_should_log(&self->fState)) {
++			(void)lilac_v757_chgr_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V757_CHGR_STOPPED) {
++		self->fRunning = false;
++		self->publishProperties();
++		(void)lilac_v757_chgr_format_line(&self->fState, line);
++		IOLog("%s\n", line);
++		return;
++	}
++	sender->setTimeoutMS(LILAC_V757_CHGR_POLL_MS);
++}
++
++IOReturn
++LilacPmicChgrService::stopPolling(OSObject *owner, void *, void *, void *, void *)
++{
++	auto *self = OSDynamicCast(LilacPmicChgrService, owner);
++	if (!self) return kIOReturnBadArgument;
++	self->fRunning = false;
++	if (self->fTimer) { self->fTimer->cancelTimeout(); self->fTimer->disable(); }
++	return kIOReturnSuccess;
++}
++
++void
++LilacPmicChgrService::stop(IOService *provider)
++{
++	if (fLoop && fTimer) {
++		(void)fLoop->runAction(&LilacPmicChgrService::stopPolling, this);
++		fLoop->removeEventSource(fTimer);
++	}
++	IOService::stop(provider);
++}
++
++void
++LilacPmicChgrService::free(void)
++{
++	OSSafeReleaseNULL(fTimer);
++	OSSafeReleaseNULL(fLoop);
++	IOService::free();
++}
++
++IOReturn
++LilacPmicChgrService::setProperties(OSObject *)
++{
++	return kIOReturnUnsupported;
++}
++
+ static bool g_lilac_v740_periph_attached;
+ 
+ extern void lilac_v740_periph_services_attach(IOService *expert);
+@@ -3109,10 +3275,24 @@ lilac_v740_periph_services_attach(IOService *expert)
+ 			dc->release();
+ 		}
+ 	}
+-	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u batif=%u dcin=%u\n",
++	uint32_t chgr_arg = 1u;
++	(void)PE_parse_boot_argn("sweetchgr", &chgr_arg, sizeof(chgr_arg));
++	bool chgr_en = (chgr_arg != 0u);
++	bool chgr_spmi_ok = chgr_en && (sweet_spmi_init() == 0);
++	bool chgr_ok = false;
++	if (auto ch = new LilacPmicChgrService) {
++		if (ch->initService(chgr_spmi_ok, chgr_en) &&
++		    ch->attach(expert) && ch->start(expert)) {
++			ch->registerService();
++			chgr_ok = true;
++		} else {
++			ch->release();
++		}
++	}
++	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u batif=%u dcin=%u chgr=%u\n",
+ 	    dt_ok ? 1u : 0u, hap_ok ? 1u : 0u, rgb_ok ? 1u : 0u, hall_ok ? 1u : 0u,
+ 	    tsens_ok ? 1u : 0u, cpufreq_ok ? 1u : 0u, pwr_ok ? 1u : 0u, rtc_ok ? 1u : 0u, vreg_ok ? 1u : 0u,
+-	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u, dcin_ok ? 1u : 0u);
++	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u, dcin_ok ? 1u : 0u, chgr_ok ? 1u : 0u);
+ }
+ #endif /* SWEET */
+ 
+diff --git a/iokit/Kernel/arm/LilacPmicChgrCore.h b/iokit/Kernel/arm/LilacPmicChgrCore.h
+new file mode 100644
+index 0000000..e5757b9
+--- /dev/null
++++ b/iokit/Kernel/arm/LilacPmicChgrCore.h
+@@ -0,0 +1,520 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * v757 Non-Frozen Peripheral Prototype Core:
++ *   LilacPmicChgrService -- PMI8998 SMB2 CHGR (qcom,chgr@1000)
++ *   Strictly Read-Only SPMI Observer.
++ *   Architecture mirrors v741 F2 (Hall), v742 F1 (TSENS), v743 F1 (CPUFREQ),
++ *   v744 F1 (Power Telemetry), v745/v745-r2 F1 (PMIC RTC), v746 F1 (VREG),
++ *   v747 F1 (PMICGPIO), v748 F1 (VADC/ADC-TM/RRADC), v749 F1 (TEMPALARM),
++ *   v750 F1 (COINCELL), v751 F1 (REVID), v752 F1 (BCL+LMH), v753 F1 (TYPEC),
++ *   v754 F1 (FLASH), v755 F1 (BATIF), and v756 F1 (DCIN+OTG).
++ *
++ * Device-tree verified against repository assets/device-tree/dtb.img (lilac):
++ *   - Parent: /soc/qcom,spmi@800f000/qcom,pmi8998@2/qcom,qpnp-smb2
++ *     compatible = "qcom,qpnp-smb2"
++ *     qcom,fv-max-uv = <0x42d560> (4380000 uV = 4380 mV)
++ *   - Node: /soc/qcom,spmi@800f000/qcom,pmi8998@2/qcom,qpnp-smb2/qcom,chgr@1000
++ *     reg = <0x1000 0x100> -> SID 2 (pmi8998@2), base 0x1000 -> PPID 0x210
++ *     interrupts = <2 0x10 0 1>, <2 0x10 1 1>, <2 0x10 2 1>,
++ *                  <2 0x10 3 1>, <2 0x10 4 1>
++ *     interrupt-names = "chg-error", "chg-state-change",
++ *                       "step-chg-state-change",
++ *                       "step-chg-soc-update-fail",
++ *                       "step-chg-soc-update-request"
++ *
++ * Register map verified against upstream Linux MSM8998
++ * drivers/power/supply/qcom/smb-reg.h, qpnp-smb2.c (v1_params), and mainline
++ * drivers/power/supply/qcom_pmi8998_charger.c (CHGR_BASE = 0x1000, PPID 0x210):
++ *   - 0x04 PERPH_TYPE_OFFSET            (QPNP peripheral type)
++ *   - 0x05 PERPH_SUBTYPE_OFFSET         (QPNP peripheral subtype)
++ *   - 0x06 BATTERY_CHARGER_STATUS_1_REG (bit7=BVR_INITIAL_RAMP,
++ *                                        bit6=CC_SOFT_TERMINATE,
++ *                                        bits[5:3]=STEP_CHARGING_STATUS (shift 3),
++ *                                        bits[2:0]=BATTERY_CHARGER_STATUS_MASK:
++ *                                          0=TRICKLE, 1=PRE, 2=FAST, 3=FULLON,
++ *                                          4=TAPER, 5=TERMINATE, 6=INHIBIT,
++ *                                          7=DISABLE)
++ *   - 0x07 BATTERY_CHARGER_STATUS_2_REG (bit7=INPUT_CURRENT_LIMITED,
++ *                                        bit6=CHARGER_ERROR_STATUS_SFT_EXPIRE,
++ *                                        bit5=CHARGER_ERROR_STATUS_BAT_OV,
++ *                                        bit4=CHARGER_ERROR_STATUS_BAT_TERM_MISSING,
++ *                                        bit3=BAT_TEMP_STATUS_HOT_SOFT_LIMIT,
++ *                                        bit2=BAT_TEMP_STATUS_COLD_SOFT_LIMIT,
++ *                                        bit1=BAT_TEMP_STATUS_TOO_HOT,
++ *                                        bit0=BAT_TEMP_STATUS_TOO_COLD)
++ *   - 0x0A BATTERY_CHARGER_STATUS_4_REG (bits[7:0]=CHARGE_CURRENT_POST_JEITA;
++ *                                        note: 0x09 is STATUS_3 FV_POST_JEITA)
++ *   - 0x0B BATTERY_CHARGER_STATUS_5_REG (bit7=VALID_INPUT_POWER_SOURCE,
++ *                                        bit6=DISABLE_CHARGING,
++ *                                        bit5=FORCE_ZERO_CHARGE_CURRENT,
++ *                                        bit4=CHARGING_ENABLE, bit3=TAPER,
++ *                                        bit2=ENABLE_CHG_SENSORS,
++ *                                        bit1=ENABLE_TAPER_SENSOR,
++ *                                        bit0=TAPER_REGION)
++ *   - 0x0C BATTERY_CHARGER_STATUS_6_REG (bit7=GF_BATT_OV,
++ *                                        bit6=DROP_IN_BATTERY_VOLTAGE_REFERENCE,
++ *                                        bit5=VBATT_LTET_RECHARGE,
++ *                                        bit4=VBATT_GTET_INHIBIT,
++ *                                        bit3=VBATT_GTET_FLOAT_VOLTAGE,
++ *                                        bit2=BATT_GT_PRE_TO_FAST,
++ *                                        bit1=BATT_GT_FULL_ON,
++ *                                        bit0=VBATT_LT_2V)
++ *   - 0x10 INT_RT_STS_OFFSET            (non-clearing real-time IRQ status:
++ *                                        bit0=CHG_ERROR, bit1=CHG_STATE_CHANGE,
++ *                                        bit2=STEP_CHG_STATE_CHANGE,
++ *                                        bit3=STEP_CHG_SOC_UPDATE_FAIL,
++ *                                        bit4=STEP_CHG_SOC_UPDATE_REQUEST)
++ *   - 0x42 CHARGING_ENABLE_CMD_REG      (read-only: bit0=CHARGING_ENABLE_CMD_BIT)
++ *   - 0x61 FAST_CHARGE_CURRENT_CFG_REG  (bits[7:0]=FAST_CHARGE_CURRENT_SETTING,
++ *                                        0..4500 mA, 25 mA / LSB)
++ *   - 0x70 FLOAT_VOLTAGE_CFG_REG        (bits[7:0]=FLOAT_VOLTAGE_SETTING,
++ *                                        3487500..4920000 uV, 7500 uV / LSB:
++ *                                        3487.5 mV + val * 7.5 mV)
++ *
++ * Safety invariants:
++ *   1. 100% READ-ONLY SPMI OBSERVER: zero write callbacks; only sweet_spmi_read_ppid().
++ *   2. Strict PPID/offset allowlist (1 PPID 0x210, 11 read-only pairs);
++ *      latched/clear interrupt regs (0x14/0x15/0x18/0x19) and SEC_ACCESS (0xD0)
++ *      are NEVER accessed or read-cleared; CHARGING_ENABLE_CMD/FCC/FV are NEVER written.
++ *   3. Zero touches to frozen objects (0 / 1,107; SweetGPU.cpp, sweet_spmi.o &
++ *      xnu/lilac-current.patch untouched).
++ *   4. Boot-arg bypass: sweetchgr=0 disables SPMI probing and polling (0 reads).
++ *   5. 3 consecutive faults -> fail-closed (stopped=1, 0 further SPMI reads).
++ *   6. Single-line kernel telemetry log strictly < 180 bytes.
++ */
++#ifndef LILAC_PMIC_CHGR_CORE_H
++#define LILAC_PMIC_CHGR_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#if !defined(KERNEL) && !defined(XNU_KERNEL_PRIVATE)
++#include <stdio.h>
++#else
++#include <libkern/libkern.h>
++#endif
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++    LILAC_V757_PPID_PMI8998_CHGR        = 0x210u, /* pmi8998@2/qcom,chgr@1000 */
++
++    /* Common PMIC peripheral ID offsets */
++    LILAC_V757_PERPH_TYPE_OFF           = 0x04u,
++    LILAC_V757_PERPH_SUBTYPE_OFF        = 0x05u,
++
++    /* PMI8998 SMB2 CHGR strictly read-only register offsets (smb-reg.h) */
++    LILAC_V757_CHGR_STATUS_1_OFF        = 0x06u,
++    LILAC_V757_CHGR_STATUS_2_OFF        = 0x07u,
++    LILAC_V757_CHGR_STATUS_4_OFF        = 0x0Au,
++    LILAC_V757_CHGR_STATUS_5_OFF        = 0x0Bu,
++    LILAC_V757_CHGR_STATUS_6_OFF        = 0x0Cu,
++    LILAC_V757_INT_RT_STS_OFF           = 0x10u,
++    LILAC_V757_CHGR_ENABLE_CMD_OFF      = 0x42u,
++    LILAC_V757_CHGR_FCC_CFG_OFF         = 0x61u,
++    LILAC_V757_CHGR_FV_CFG_OFF          = 0x70u,
++
++    /* BATTERY_CHARGER_STATUS_1_REG (0x06) bitfields */
++    LILAC_V757_CHGR_STATUS_MASK         = 0x07u,
++    LILAC_V757_CHGR_STEP_STATUS_SHIFT   = 3u,
++    LILAC_V757_CHGR_STEP_STATUS_MASK    = 0x38u,
++    LILAC_V757_CHGR_CC_SOFT_TERM_BIT    = (1u << 6),
++    LILAC_V757_CHGR_BVR_INIT_RAMP_BIT   = (1u << 7),
++
++    /* BATTERY_CHARGER_STATUS_1_REG (0x06) bits[2:0] charger states */
++    LILAC_V757_CHGR_ST_TRICKLE          = 0u,
++    LILAC_V757_CHGR_ST_PRE              = 1u,
++    LILAC_V757_CHGR_ST_FAST             = 2u,
++    LILAC_V757_CHGR_ST_FULLON           = 3u,
++    LILAC_V757_CHGR_ST_TAPER            = 4u,
++    LILAC_V757_CHGR_ST_TERMINATE        = 5u,
++    LILAC_V757_CHGR_ST_INHIBIT          = 6u,
++    LILAC_V757_CHGR_ST_DISABLE          = 7u,
++
++    /* BATTERY_CHARGER_STATUS_2_REG (0x07) bitfields */
++    LILAC_V757_CHGR_TEMP_TOO_COLD_BIT   = (1u << 0),
++    LILAC_V757_CHGR_TEMP_TOO_HOT_BIT    = (1u << 1),
++    LILAC_V757_CHGR_TEMP_COLD_SOFT_BIT  = (1u << 2),
++    LILAC_V757_CHGR_TEMP_HOT_SOFT_BIT   = (1u << 3),
++    LILAC_V757_CHGR_TEMP_STATUS_MASK    = 0x0Fu,
++    LILAC_V757_CHGR_ERR_TERM_MISS_BIT   = (1u << 4),
++    LILAC_V757_CHGR_ERR_BAT_OV_BIT      = (1u << 5),
++    LILAC_V757_CHGR_ERR_SFT_EXPIRE_BIT  = (1u << 6),
++    LILAC_V757_CHGR_ICL_LIMITED_BIT     = (1u << 7),
++
++    /* INT_RT_STS (0x10) bits */
++    LILAC_V757_RT_CHG_ERROR_BIT         = (1u << 0),
++    LILAC_V757_RT_CHG_STATE_CHG_BIT     = (1u << 1),
++    LILAC_V757_RT_STEP_STATE_CHG_BIT    = (1u << 2),
++    LILAC_V757_RT_STEP_SOC_FAIL_BIT     = (1u << 3),
++    LILAC_V757_RT_STEP_SOC_REQ_BIT      = (1u << 4),
++
++    /* CHARGING_ENABLE_CMD_REG (0x42) bit0 */
++    LILAC_V757_CHGR_ENABLE_CMD_BIT      = (1u << 0),
++
++    /* Scaling parameters verified against qpnp-smb2.c v1_params */
++    LILAC_V757_CHGR_FCC_STEP_MA         = 25u,
++    LILAC_V757_CHGR_FCC_MAX_MA          = 4500u,
++    LILAC_V757_CHGR_FV_MIN_UV           = 3487500u,
++    LILAC_V757_CHGR_FV_MAX_UV           = 4920000u,
++    LILAC_V757_CHGR_FV_STEP_UV          = 7500u,
++
++    /* Cadence & bounds */
++    LILAC_V757_CHGR_POLL_MS             = 5000u,
++    LILAC_V757_CHGR_LOG_EVERY_N         = 6u,
++    LILAC_V757_CHGR_MAX_STREAK          = 3u,
++    LILAC_V757_CHGR_LINE_MAX            = 180u
++};
++
++enum lilac_v757_chgr_rc {
++    LILAC_V757_CHGR_OK       = 0,
++    LILAC_V757_CHGR_BYPASSED = 1,
++    LILAC_V757_CHGR_NO_VALID = -1,
++    LILAC_V757_CHGR_STOPPED  = -4
++};
++
++struct lilac_v757_chgr_ops {
++    int (*spmi_read)(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out);
++};
++
++struct lilac_v757_chgr_sample {
++    uint8_t  ptype;
++    uint8_t  psub;
++    uint8_t  status1;
++    uint8_t  status2;
++    uint8_t  status4;
++    uint8_t  status5;
++    uint8_t  status6;
++    uint8_t  int_rt_sts;
++    uint8_t  chg_en_cmd;
++    uint8_t  fcc_cfg;
++    uint8_t  fv_cfg;
++    uint8_t  chg_state;
++    uint8_t  step_chg_state;
++    uint32_t fcc_ma;
++    uint32_t fv_uv;
++    uint32_t fv_mv;
++    bool     chg_enabled;
++    bool     icl_limited;
++    bool     has_error;
++    bool     valid;
++};
++
++struct lilac_v757_chgr_state {
++    bool     bypassed;
++    bool     stopped;
++    bool     has_valid;
++    uint8_t  diag_stage;
++    uint32_t bad_streak;
++    uint32_t poll_ok;
++    uint32_t invalid_samples;
++    uint32_t oob_samples;
++    uint32_t last_logged_poll;
++    uint32_t prev_ctrl_sig;
++    struct lilac_v757_chgr_sample sample;
++};
++
++static inline bool
++lilac_v757_chgr_reg_allowed(uint32_t ppid, uint32_t off)
++{
++    if (ppid != LILAC_V757_PPID_PMI8998_CHGR) return false;
++    return off == LILAC_V757_PERPH_TYPE_OFF ||
++           off == LILAC_V757_PERPH_SUBTYPE_OFF ||
++           off == LILAC_V757_CHGR_STATUS_1_OFF ||
++           off == LILAC_V757_CHGR_STATUS_2_OFF ||
++           off == LILAC_V757_CHGR_STATUS_4_OFF ||
++           off == LILAC_V757_CHGR_STATUS_5_OFF ||
++           off == LILAC_V757_CHGR_STATUS_6_OFF ||
++           off == LILAC_V757_INT_RT_STS_OFF ||
++           off == LILAC_V757_CHGR_ENABLE_CMD_OFF ||
++           off == LILAC_V757_CHGR_FCC_CFG_OFF ||
++           off == LILAC_V757_CHGR_FV_CFG_OFF;
++}
++
++static inline int
++lilac_v757_chgr_safe_read(const struct lilac_v757_chgr_ops *ops, void *ctx,
++                          uint32_t ppid, uint32_t off, uint8_t *out)
++{
++    if (!ops || !ops->spmi_read || !out) return -1;
++    if (!lilac_v757_chgr_reg_allowed(ppid, off)) return -1;
++    return ops->spmi_read(ctx, ppid, off, out);
++}
++
++static inline uint32_t
++lilac_v757_chgr_fcc_ma(uint8_t raw)
++{
++    uint32_t ma = (uint32_t)raw * (uint32_t)LILAC_V757_CHGR_FCC_STEP_MA;
++    return ma > (uint32_t)LILAC_V757_CHGR_FCC_MAX_MA
++        ? (uint32_t)LILAC_V757_CHGR_FCC_MAX_MA : ma;
++}
++
++static inline uint32_t
++lilac_v757_chgr_fv_uv(uint8_t raw)
++{
++    uint32_t uv = (uint32_t)LILAC_V757_CHGR_FV_MIN_UV +
++                  (uint32_t)raw * (uint32_t)LILAC_V757_CHGR_FV_STEP_UV;
++    return uv > (uint32_t)LILAC_V757_CHGR_FV_MAX_UV
++        ? (uint32_t)LILAC_V757_CHGR_FV_MAX_UV : uv;
++}
++
++static inline uint32_t
++lilac_v757_chgr_fv_mv(uint8_t raw)
++{
++    return lilac_v757_chgr_fv_uv(raw) / 1000u;
++}
++
++static inline const char *
++lilac_v757_chgr_decode_state(uint8_t status1)
++{
++    switch (status1 & LILAC_V757_CHGR_STATUS_MASK) {
++    case LILAC_V757_CHGR_ST_TRICKLE:   return "trickle";
++    case LILAC_V757_CHGR_ST_PRE:       return "pre";
++    case LILAC_V757_CHGR_ST_FAST:      return "fast";
++    case LILAC_V757_CHGR_ST_FULLON:    return "fullon";
++    case LILAC_V757_CHGR_ST_TAPER:     return "taper";
++    case LILAC_V757_CHGR_ST_TERMINATE: return "term";
++    case LILAC_V757_CHGR_ST_INHIBIT:   return "inhibit";
++    default:                           return "disable";
++    }
++}
++
++static inline const char *
++lilac_v757_chgr_decode_temp(uint8_t status2)
++{
++    if ((status2 & LILAC_V757_CHGR_TEMP_TOO_HOT_BIT) != 0u) return "hot";
++    if ((status2 & LILAC_V757_CHGR_TEMP_TOO_COLD_BIT) != 0u) return "cold";
++    if ((status2 & LILAC_V757_CHGR_TEMP_HOT_SOFT_BIT) != 0u) return "hot_soft";
++    if ((status2 & LILAC_V757_CHGR_TEMP_COLD_SOFT_BIT) != 0u) return "cold_soft";
++    return "ok";
++}
++
++static inline const char *
++lilac_v757_chgr_decode_err(uint8_t status2)
++{
++    if ((status2 & LILAC_V757_CHGR_ERR_BAT_OV_BIT) != 0u) return "bat_ov";
++    if ((status2 & LILAC_V757_CHGR_ERR_TERM_MISS_BIT) != 0u) return "term_miss";
++    if ((status2 & LILAC_V757_CHGR_ERR_SFT_EXPIRE_BIT) != 0u) return "sft_exp";
++    if ((status2 & LILAC_V757_CHGR_ICL_LIMITED_BIT) != 0u) return "icl_lim";
++    return "none";
++}
++
++static inline void
++lilac_v757_chgr_init(struct lilac_v757_chgr_state *st, bool enabled)
++{
++    if (!st) return;
++    memset(st, 0, sizeof(*st));
++    st->bypassed = !enabled;
++}
++
++static inline uint8_t
++lilac_v757_chgr_read_sample(const struct lilac_v757_chgr_ops *ops, void *ctx,
++                            struct lilac_v757_chgr_sample *out)
++{
++    uint8_t ptype = 0u, psub = 0u;
++    uint8_t st1 = 0u, st2 = 0u, st4 = 0u, st5 = 0u, st6 = 0u, rt_sts = 0u;
++    uint8_t en_cmd = 0u, fcc_cfg = 0u, fv_cfg = 0u;
++    if (!out) return 1u;
++    memset(out, 0, sizeof(*out));
++
++    if (lilac_v757_chgr_safe_read(ops, ctx, LILAC_V757_PPID_PMI8998_CHGR,
++                                  LILAC_V757_PERPH_TYPE_OFF, &ptype) != 0) {
++        return 1u;
++    }
++    if (lilac_v757_chgr_safe_read(ops, ctx, LILAC_V757_PPID_PMI8998_CHGR,
++                                  LILAC_V757_PERPH_SUBTYPE_OFF, &psub) != 0) {
++        return 2u;
++    }
++    if (ptype == 0x00u || ptype == 0xffu || psub == 0x00u || psub == 0xffu) {
++        out->ptype = ptype;
++        out->psub = psub;
++        return 3u;
++    }
++    if (lilac_v757_chgr_safe_read(ops, ctx, LILAC_V757_PPID_PMI8998_CHGR,
++                                  LILAC_V757_CHGR_STATUS_1_OFF, &st1) != 0 ||
++        lilac_v757_chgr_safe_read(ops, ctx, LILAC_V757_PPID_PMI8998_CHGR,
++                                  LILAC_V757_CHGR_STATUS_2_OFF, &st2) != 0 ||
++        lilac_v757_chgr_safe_read(ops, ctx, LILAC_V757_PPID_PMI8998_CHGR,
++                                  LILAC_V757_CHGR_STATUS_4_OFF, &st4) != 0 ||
++        lilac_v757_chgr_safe_read(ops, ctx, LILAC_V757_PPID_PMI8998_CHGR,
++                                  LILAC_V757_CHGR_STATUS_5_OFF, &st5) != 0 ||
++        lilac_v757_chgr_safe_read(ops, ctx, LILAC_V757_PPID_PMI8998_CHGR,
++                                  LILAC_V757_CHGR_STATUS_6_OFF, &st6) != 0 ||
++        lilac_v757_chgr_safe_read(ops, ctx, LILAC_V757_PPID_PMI8998_CHGR,
++                                  LILAC_V757_INT_RT_STS_OFF, &rt_sts) != 0) {
++        return 4u;
++    }
++    if (lilac_v757_chgr_safe_read(ops, ctx, LILAC_V757_PPID_PMI8998_CHGR,
++                                  LILAC_V757_CHGR_ENABLE_CMD_OFF, &en_cmd) != 0 ||
++        lilac_v757_chgr_safe_read(ops, ctx, LILAC_V757_PPID_PMI8998_CHGR,
++                                  LILAC_V757_CHGR_FCC_CFG_OFF, &fcc_cfg) != 0 ||
++        lilac_v757_chgr_safe_read(ops, ctx, LILAC_V757_PPID_PMI8998_CHGR,
++                                  LILAC_V757_CHGR_FV_CFG_OFF, &fv_cfg) != 0) {
++        return 5u;
++    }
++    if (st1 == 0xffu && st2 == 0xffu && rt_sts == 0xffu &&
++        en_cmd == 0xffu && fcc_cfg == 0xffu && fv_cfg == 0xffu) {
++        return 6u;
++    }
++
++    out->valid = true;
++    out->ptype = ptype;
++    out->psub = psub;
++    out->status1 = st1;
++    out->status2 = st2;
++    out->status4 = st4;
++    out->status5 = st5;
++    out->status6 = st6;
++    out->int_rt_sts = rt_sts;
++    out->chg_en_cmd = en_cmd;
++    out->fcc_cfg = fcc_cfg;
++    out->fv_cfg = fv_cfg;
++    out->chg_state = (uint8_t)(st1 & LILAC_V757_CHGR_STATUS_MASK);
++    out->step_chg_state = (uint8_t)((st1 & LILAC_V757_CHGR_STEP_STATUS_MASK) >>
++                                    LILAC_V757_CHGR_STEP_STATUS_SHIFT);
++    out->fcc_ma = lilac_v757_chgr_fcc_ma(fcc_cfg);
++    out->fv_uv = lilac_v757_chgr_fv_uv(fv_cfg);
++    out->fv_mv = lilac_v757_chgr_fv_mv(fv_cfg);
++    out->chg_enabled = (en_cmd & LILAC_V757_CHGR_ENABLE_CMD_BIT) != 0u;
++    out->icl_limited = (st2 & LILAC_V757_CHGR_ICL_LIMITED_BIT) != 0u;
++    out->has_error = (st2 & (LILAC_V757_CHGR_ERR_SFT_EXPIRE_BIT |
++                             LILAC_V757_CHGR_ERR_BAT_OV_BIT |
++                             LILAC_V757_CHGR_ERR_TERM_MISS_BIT)) != 0u;
++    return 0u;
++}
++
++static inline uint32_t
++lilac_v757_chgr_fnv1a_byte(uint32_t h, uint8_t b)
++{
++    h ^= (uint32_t)b;
++    h *= 16777619u;
++    return h;
++}
++
++static inline uint32_t
++lilac_v757_chgr_compute_ctrl_sig(const struct lilac_v757_chgr_sample *s)
++{
++    uint32_t h = 2166136261u;
++    if (!s || !s->valid) return 0u;
++    h = lilac_v757_chgr_fnv1a_byte(h, s->ptype);
++    h = lilac_v757_chgr_fnv1a_byte(h, s->psub);
++    h = lilac_v757_chgr_fnv1a_byte(h, s->status1);
++    h = lilac_v757_chgr_fnv1a_byte(h, s->status2);
++    h = lilac_v757_chgr_fnv1a_byte(h, s->status4);
++    h = lilac_v757_chgr_fnv1a_byte(h, s->status5);
++    h = lilac_v757_chgr_fnv1a_byte(h, s->status6);
++    h = lilac_v757_chgr_fnv1a_byte(h, s->int_rt_sts);
++    h = lilac_v757_chgr_fnv1a_byte(h, s->chg_en_cmd);
++    h = lilac_v757_chgr_fnv1a_byte(h, s->fcc_cfg);
++    h = lilac_v757_chgr_fnv1a_byte(h, s->fv_cfg);
++    return h;
++}
++
++static inline enum lilac_v757_chgr_rc
++lilac_v757_chgr_poll_step(struct lilac_v757_chgr_state *st,
++                          const struct lilac_v757_chgr_ops *ops,
++                          void *ctx)
++{
++    struct lilac_v757_chgr_sample s;
++    uint8_t stage = 0u;
++    if (!st) return LILAC_V757_CHGR_NO_VALID;
++    if (st->bypassed) return LILAC_V757_CHGR_BYPASSED;
++    if (st->stopped) return LILAC_V757_CHGR_STOPPED;
++    if (!ops || !ops->spmi_read) {
++        st->diag_stage = 1u;
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V757_CHGR_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V757_CHGR_STOPPED;
++        }
++        return LILAC_V757_CHGR_NO_VALID;
++    }
++
++    stage = lilac_v757_chgr_read_sample(ops, ctx, &s);
++    st->diag_stage = stage;
++    if (stage != 0u) {
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V757_CHGR_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V757_CHGR_STOPPED;
++        }
++        return LILAC_V757_CHGR_NO_VALID;
++    }
++
++    st->prev_ctrl_sig = lilac_v757_chgr_compute_ctrl_sig(&st->sample);
++    st->sample = s;
++    st->bad_streak = 0u;
++    st->has_valid = true;
++    st->poll_ok++;
++    return LILAC_V757_CHGR_OK;
++}
++
++static inline bool
++lilac_v757_chgr_should_log(const struct lilac_v757_chgr_state *st)
++{
++    if (!st || st->bypassed || st->stopped || !st->has_valid) return false;
++    if (st->poll_ok == 1u) return true;
++    if (lilac_v757_chgr_compute_ctrl_sig(&st->sample) != st->prev_ctrl_sig) return true;
++    if (st->poll_ok >= st->last_logged_poll + LILAC_V757_CHGR_LOG_EVERY_N) return true;
++    return false;
++}
++
++static inline size_t
++lilac_v757_chgr_format_line(struct lilac_v757_chgr_state *st,
++                            char out[LILAC_V757_CHGR_LINE_MAX])
++{
++    int n = 0;
++    if (!st || !out) return 0u;
++    if (st->bypassed) {
++        n = snprintf(out, LILAC_V757_CHGR_LINE_MAX,
++                     "SWEET CHGR V757: bypassed=1 arg=sweetchgr=0");
++    } else if (st->stopped) {
++        n = snprintf(out, LILAC_V757_CHGR_LINE_MAX,
++                     "SWEET CHGR V757: stopped=1 streak=%u inv=%u oob=%u d=%u",
++                     (unsigned)st->bad_streak,
++                     (unsigned)st->invalid_samples,
++                     (unsigned)st->oob_samples,
++                     (unsigned)st->diag_stage);
++    } else if (!st->has_valid) {
++        n = snprintf(out, LILAC_V757_CHGR_LINE_MAX,
++                     "SWEET CHGR V757: ok=0 err=no_valid_chgr d=%u",
++                     (unsigned)st->diag_stage);
++    } else {
++        const char *st_str = lilac_v757_chgr_decode_state(st->sample.status1);
++        const char *t_str  = lilac_v757_chgr_decode_temp(st->sample.status2);
++        const char *e_str  = lilac_v757_chgr_decode_err(st->sample.status2);
++        n = snprintf(out, LILAC_V757_CHGR_LINE_MAX,
++                     "SWEET CHGR V757: ok=1 ptype=%02x psub=%02x rt=%02x st=%02x/%s temp=%s err=%s en=%u fcc=%umA fv=%umV p=%u d=%u",
++                     (unsigned)st->sample.ptype,
++                     (unsigned)st->sample.psub,
++                     (unsigned)st->sample.int_rt_sts,
++                     (unsigned)st->sample.status1,
++                     st_str,
++                     t_str,
++                     e_str,
++                     st->sample.chg_enabled ? 1u : 0u,
++                     (unsigned)st->sample.fcc_ma,
++                     (unsigned)st->sample.fv_mv,
++                     (unsigned)st->poll_ok,
++                     (unsigned)st->diag_stage);
++        st->last_logged_poll = st->poll_ok;
++    }
++    if (n < 0) {
++        out[0] = '\0';
++        return 0u;
++    }
++    if ((size_t)n >= LILAC_V757_CHGR_LINE_MAX) {
++        out[LILAC_V757_CHGR_LINE_MAX - 1u] = '\0';
++        return LILAC_V757_CHGR_LINE_MAX - 1u;
++    }
++    return (size_t)n;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* LILAC_PMIC_CHGR_CORE_H */
+diff --git a/iokit/Kernel/arm/test_v757_chgr_proto.cpp b/iokit/Kernel/arm/test_v757_chgr_proto.cpp
+new file mode 100644
+index 0000000..3ddb01a
+--- /dev/null
++++ b/iokit/Kernel/arm/test_v757_chgr_proto.cpp
+@@ -0,0 +1,340 @@
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <map>
++
++#include "LilacPmicChgrCore.h"
++
++namespace {
++
++int g_pass = 0;
++int g_fail = 0;
++
++#define CHECK(cond)                                                            \
++    do {                                                                       \
++        if (cond) {                                                            \
++            ++g_pass;                                                          \
++        } else {                                                               \
++            ++g_fail;                                                          \
++            std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond);       \
++        }                                                                      \
++    } while (0)
++
++struct FakeSpmi {
++    std::map<uint32_t, uint8_t> regs;
++    uint32_t reads = 0;
++
++    static uint32_t key(uint32_t ppid, uint32_t off) {
++        return (ppid << 16) | (off & 0xffffu);
++    }
++    void set(uint32_t ppid, uint32_t off, uint8_t val) {
++        regs[key(ppid, off)] = val;
++    }
++};
++
++int fake_spmi_read(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out) {
++    auto *f = static_cast<FakeSpmi *>(ctx);
++    if (!f || !out) return -1;
++    f->reads++;
++    auto it = f->regs.find(FakeSpmi::key(ppid, off));
++    if (it == f->regs.end()) return -1;
++    *out = it->second;
++    return 0;
++}
++
++void seed_chgr(FakeSpmi &f, uint8_t ptype, uint8_t psub,
++               uint8_t st1, uint8_t st2, uint8_t st4, uint8_t st5, uint8_t st6,
++               uint8_t rt_sts, uint8_t en_cmd, uint8_t fcc_cfg, uint8_t fv_cfg) {
++    f.set(0x210u, 0x04u, ptype);
++    f.set(0x210u, 0x05u, psub);
++    f.set(0x210u, 0x06u, st1);
++    f.set(0x210u, 0x07u, st2);
++    f.set(0x210u, 0x0Au, st4);
++    f.set(0x210u, 0x0Bu, st5);
++    f.set(0x210u, 0x0Cu, st6);
++    f.set(0x210u, 0x10u, rt_sts);
++    f.set(0x210u, 0x42u, en_cmd);
++    f.set(0x210u, 0x61u, fcc_cfg);
++    f.set(0x210u, 0x70u, fv_cfg);
++}
++
++void seed_nominal(FakeSpmi &f) {
++    f.regs.clear();
++    f.reads = 0;
++    /* Nominal PMI8998 SMB2 CHGR: fast charge (st1=0x02), ok temp/err (st2=0x00),
++       rt=0x02, en=1, FCC=2000mA (0x50=80*25), FV=4380mV (0x77=119: 3487.5+119*7.5) */
++    seed_chgr(f, 0x26u, 0x01u, 0x02u, 0x00u, 0x50u, 0x94u, 0x06u,
++              0x02u, 0x01u, 0x50u, 0x77u);
++}
++
++void test_allowlist_and_safe_read() {
++    const uint32_t allowed[] = {
++        0x04u, 0x05u, 0x06u, 0x07u, 0x0Au, 0x0Bu, 0x0Cu,
++        0x10u, 0x42u, 0x61u, 0x70u
++    };
++    const uint32_t denied[] = {
++        0x00u, 0x01u, 0x08u, 0x09u, 0x0Du, 0x11u, 0x14u, 0x15u, 0x18u, 0x19u,
++        0x40u, 0x41u, 0x43u, 0x50u, 0x51u, 0x60u, 0x62u, 0x71u, 0xD0u, 0xFFu
++    };
++    for (uint32_t o : allowed) {
++        CHECK(lilac_v757_chgr_reg_allowed(0x210u, o));
++    }
++    for (uint32_t o : denied) {
++        CHECK(!lilac_v757_chgr_reg_allowed(0x210u, o));
++    }
++
++    const uint32_t bad_ppids[] = {
++        0x000u, 0x028u, 0x211u, 0x212u, 0x213u, 0x214u, 0x216u, 0x3D3u, 0x999u
++    };
++    for (uint32_t bp : bad_ppids) {
++        CHECK(!lilac_v757_chgr_reg_allowed(bp, 0x04u));
++        CHECK(!lilac_v757_chgr_reg_allowed(bp, 0x06u));
++        CHECK(!lilac_v757_chgr_reg_allowed(bp, 0x10u));
++        CHECK(!lilac_v757_chgr_reg_allowed(bp, 0x42u));
++        CHECK(!lilac_v757_chgr_reg_allowed(bp, 0x61u));
++        CHECK(!lilac_v757_chgr_reg_allowed(bp, 0x70u));
++    }
++
++    FakeSpmi f;
++    seed_nominal(f);
++    lilac_v757_chgr_ops ops{ fake_spmi_read };
++    uint8_t dummy = 0u;
++    /* Disallowed registers (latched/clear IRQs, SEC_ACCESS, unverified regs, wrong PPIDs) -> 0 SPMI reads */
++    CHECK(lilac_v757_chgr_safe_read(&ops, &f, 0x210u, 0x14u, &dummy) == -1);
++    CHECK(lilac_v757_chgr_safe_read(&ops, &f, 0x210u, 0x15u, &dummy) == -1);
++    CHECK(lilac_v757_chgr_safe_read(&ops, &f, 0x210u, 0x18u, &dummy) == -1);
++    CHECK(lilac_v757_chgr_safe_read(&ops, &f, 0x210u, 0x19u, &dummy) == -1);
++    CHECK(lilac_v757_chgr_safe_read(&ops, &f, 0x210u, 0xD0u, &dummy) == -1);
++    CHECK(lilac_v757_chgr_safe_read(&ops, &f, 0x210u, 0x09u, &dummy) == -1);
++    CHECK(lilac_v757_chgr_safe_read(&ops, &f, 0x211u, 0x04u, &dummy) == -1);
++    CHECK(lilac_v757_chgr_safe_read(&ops, &f, 0x212u, 0x10u, &dummy) == -1);
++    CHECK(lilac_v757_chgr_safe_read(&ops, &f, 0x213u, 0x06u, &dummy) == -1);
++    CHECK(lilac_v757_chgr_safe_read(&ops, &f, 0x214u, 0x70u, &dummy) == -1);
++    CHECK(f.reads == 0u);
++    CHECK(lilac_v757_chgr_safe_read(&ops, &f, 0x210u, 0x04u, nullptr) == -1);
++    CHECK(lilac_v757_chgr_safe_read(nullptr, &f, 0x210u, 0x04u, &dummy) == -1);
++}
++
++void test_decoding() {
++    /* All 8 BATTERY_CHARGER_STATUS_1_REG bits[2:0] states */
++    CHECK(std::strcmp(lilac_v757_chgr_decode_state(0x00u), "trickle") == 0);
++    CHECK(std::strcmp(lilac_v757_chgr_decode_state(0x01u), "pre") == 0);
++    CHECK(std::strcmp(lilac_v757_chgr_decode_state(0x02u), "fast") == 0);
++    CHECK(std::strcmp(lilac_v757_chgr_decode_state(0x03u), "fullon") == 0);
++    CHECK(std::strcmp(lilac_v757_chgr_decode_state(0x04u), "taper") == 0);
++    CHECK(std::strcmp(lilac_v757_chgr_decode_state(0x05u), "term") == 0);
++    CHECK(std::strcmp(lilac_v757_chgr_decode_state(0x06u), "inhibit") == 0);
++    CHECK(std::strcmp(lilac_v757_chgr_decode_state(0x07u), "disable") == 0);
++    /* Upper bits (STEP_CHARGING_STATUS / CC_SOFT_TERMINATE / BVR) masked cleanly */
++    CHECK(std::strcmp(lilac_v757_chgr_decode_state(0xFAu), "fast") == 0);
++
++    /* BAT_TEMP_STATUS priority: hot > cold > hot_soft > cold_soft > ok */
++    CHECK(std::strcmp(lilac_v757_chgr_decode_temp(0x00u), "ok") == 0);
++    CHECK(std::strcmp(lilac_v757_chgr_decode_temp(0xF0u), "ok") == 0);
++    CHECK(std::strcmp(lilac_v757_chgr_decode_temp(0x04u), "cold_soft") == 0);
++    CHECK(std::strcmp(lilac_v757_chgr_decode_temp(0x08u), "hot_soft") == 0);
++    CHECK(std::strcmp(lilac_v757_chgr_decode_temp(0x0Cu), "hot_soft") == 0);
++    CHECK(std::strcmp(lilac_v757_chgr_decode_temp(0x01u), "cold") == 0);
++    CHECK(std::strcmp(lilac_v757_chgr_decode_temp(0x0Du), "cold") == 0);
++    CHECK(std::strcmp(lilac_v757_chgr_decode_temp(0x02u), "hot") == 0);
++    CHECK(std::strcmp(lilac_v757_chgr_decode_temp(0x0Fu), "hot") == 0);
++
++    /* CHARGER_ERROR_STATUS priority: bat_ov > term_miss > sft_exp > icl_lim > none */
++    CHECK(std::strcmp(lilac_v757_chgr_decode_err(0x00u), "none") == 0);
++    CHECK(std::strcmp(lilac_v757_chgr_decode_err(0x0Fu), "none") == 0);
++    CHECK(std::strcmp(lilac_v757_chgr_decode_err(0x80u), "icl_lim") == 0);
++    CHECK(std::strcmp(lilac_v757_chgr_decode_err(0x40u), "sft_exp") == 0);
++    CHECK(std::strcmp(lilac_v757_chgr_decode_err(0xC0u), "sft_exp") == 0);
++    CHECK(std::strcmp(lilac_v757_chgr_decode_err(0x10u), "term_miss") == 0);
++    CHECK(std::strcmp(lilac_v757_chgr_decode_err(0xD0u), "term_miss") == 0);
++    CHECK(std::strcmp(lilac_v757_chgr_decode_err(0x20u), "bat_ov") == 0);
++    CHECK(std::strcmp(lilac_v757_chgr_decode_err(0xF0u), "bat_ov") == 0);
++
++    /* FCC scaling: 25 mA / LSB, clamped at 4500 mA */
++    CHECK(lilac_v757_chgr_fcc_ma(0u) == 0u);
++    CHECK(lilac_v757_chgr_fcc_ma(0x3Cu) == 1500u);
++    CHECK(lilac_v757_chgr_fcc_ma(0x50u) == 2000u);
++    CHECK(lilac_v757_chgr_fcc_ma(180u) == 4500u);
++    CHECK(lilac_v757_chgr_fcc_ma(255u) == 4500u);
++
++    /* FV scaling: 3487500 + val * 7500 uV, clamped at 4920000 uV */
++    CHECK(lilac_v757_chgr_fv_uv(0u) == 3487500u);
++    CHECK(lilac_v757_chgr_fv_mv(0u) == 3487u);
++    CHECK(lilac_v757_chgr_fv_uv(1u) == 3495000u);
++    CHECK(lilac_v757_chgr_fv_mv(1u) == 3495u);
++    CHECK(lilac_v757_chgr_fv_uv(0x77u) == 4380000u);
++    CHECK(lilac_v757_chgr_fv_mv(0x77u) == 4380u);
++    CHECK(lilac_v757_chgr_fv_uv(0xBFu) == 4920000u);
++    CHECK(lilac_v757_chgr_fv_mv(0xBFu) == 4920u);
++    CHECK(lilac_v757_chgr_fv_uv(0xFFu) == 4920000u);
++    CHECK(lilac_v757_chgr_fv_mv(0xFFu) == 4920u);
++}
++
++void test_nominal_change_and_periodic_logging() {
++    FakeSpmi f;
++    seed_nominal(f);
++    lilac_v757_chgr_ops ops{ fake_spmi_read };
++    lilac_v757_chgr_state st;
++    lilac_v757_chgr_init(&st, true);
++
++    CHECK(lilac_v757_chgr_poll_step(&st, &ops, &f) == LILAC_V757_CHGR_OK);
++    CHECK(st.has_valid && st.poll_ok == 1u && st.diag_stage == 0u);
++    CHECK(st.sample.valid && st.sample.chg_enabled && !st.sample.icl_limited && !st.sample.has_error);
++    CHECK(st.sample.chg_state == LILAC_V757_CHGR_ST_FAST && st.sample.step_chg_state == 0u);
++    CHECK(st.sample.fcc_ma == 2000u && st.sample.fv_uv == 4380000u && st.sample.fv_mv == 4380u);
++    CHECK(lilac_v757_chgr_should_log(&st));
++
++    char line[LILAC_V757_CHGR_LINE_MAX];
++    size_t len = lilac_v757_chgr_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V757_CHGR_LINE_MAX);
++    CHECK(std::strcmp(line,
++        "SWEET CHGR V757: ok=1 ptype=26 psub=01 rt=02 st=02/fast temp=ok err=none en=1 fcc=2000mA fv=4380mV p=1 d=0") == 0);
++
++    /* Unchanged state suppresses logging until 6th periodic poll */
++    for (int i = 0; i < 5; ++i) {
++        CHECK(lilac_v757_chgr_poll_step(&st, &ops, &f) == LILAC_V757_CHGR_OK);
++        CHECK(!lilac_v757_chgr_should_log(&st));
++    }
++    CHECK(lilac_v757_chgr_poll_step(&st, &ops, &f) == LILAC_V757_CHGR_OK);
++    CHECK(lilac_v757_chgr_should_log(&st));
++    len = lilac_v757_chgr_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V757_CHGR_LINE_MAX);
++    CHECK(std::strstr(line, "p=7 d=0") != nullptr);
++
++    /* State change (taper + step_chg_state=3 -> 0x1C) + hot_soft + icl_lim triggers immediate log */
++    f.set(0x210u, 0x06u, 0x1Cu);
++    f.set(0x210u, 0x07u, 0x88u);
++    CHECK(lilac_v757_chgr_poll_step(&st, &ops, &f) == LILAC_V757_CHGR_OK);
++    CHECK(st.sample.chg_state == LILAC_V757_CHGR_ST_TAPER && st.sample.step_chg_state == 3u);
++    CHECK(st.sample.icl_limited && !st.sample.has_error);
++    CHECK(lilac_v757_chgr_should_log(&st));
++    len = lilac_v757_chgr_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V757_CHGR_LINE_MAX);
++    CHECK(std::strstr(line, "st=1c/taper temp=hot_soft err=icl_lim") != nullptr);
++
++    /* Charger disabled + bat_ov error triggers immediate log */
++    f.set(0x210u, 0x06u, 0x07u);
++    f.set(0x210u, 0x07u, 0x20u);
++    f.set(0x210u, 0x42u, 0x00u);
++    CHECK(lilac_v757_chgr_poll_step(&st, &ops, &f) == LILAC_V757_CHGR_OK);
++    CHECK(!st.sample.chg_enabled && st.sample.has_error);
++    CHECK(lilac_v757_chgr_should_log(&st));
++    len = lilac_v757_chgr_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V757_CHGR_LINE_MAX);
++    CHECK(std::strstr(line, "st=07/disable temp=ok err=bat_ov en=0") != nullptr);
++
++    /* Worst-case formatting length strictly < 180 B */
++    seed_chgr(f, 0xFEu, 0xFEu, 0xFEu, 0x14u, 0xFFu, 0xFFu, 0xFFu,
++              0xFFu, 0x01u, 0xFFu, 0xFFu);
++    st.poll_ok = 999999u;
++    CHECK(lilac_v757_chgr_poll_step(&st, &ops, &f) == LILAC_V757_CHGR_OK);
++    len = lilac_v757_chgr_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V757_CHGR_LINE_MAX);
++    CHECK(std::strstr(line, "st=fe/inhibit temp=cold_soft err=term_miss en=1 fcc=4500mA fv=4920mV") != nullptr);
++}
++
++void test_diag_stages_and_fail_closed() {
++    FakeSpmi f;
++    lilac_v757_chgr_ops ops{ fake_spmi_read };
++    lilac_v757_chgr_state st;
++    lilac_v757_chgr_init(&st, true);
++
++    /* Stage 1: ptype missing */
++    CHECK(lilac_v757_chgr_poll_step(&st, &ops, &f) == LILAC_V757_CHGR_NO_VALID);
++    CHECK(st.diag_stage == 1u && st.bad_streak == 1u && !st.stopped);
++
++    char line[LILAC_V757_CHGR_LINE_MAX];
++    size_t len = lilac_v757_chgr_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V757_CHGR_LINE_MAX);
++    CHECK(std::strstr(line, "ok=0 err=no_valid_chgr d=1") != nullptr);
++
++    /* Stage 2: psub missing */
++    f.set(0x210u, 0x04u, 0x26u);
++    CHECK(lilac_v757_chgr_poll_step(&st, &ops, &f) == LILAC_V757_CHGR_NO_VALID);
++    CHECK(st.diag_stage == 2u && st.bad_streak == 2u && !st.stopped);
++
++    /* Stage 3: invalid ptype=0xff -> 3rd consecutive fault -> STOPPED */
++    f.set(0x210u, 0x04u, 0xFFu);
++    f.set(0x210u, 0x05u, 0x01u);
++    CHECK(lilac_v757_chgr_poll_step(&st, &ops, &f) == LILAC_V757_CHGR_STOPPED);
++    CHECK(st.diag_stage == 3u && st.stopped && st.bad_streak == 3u && st.invalid_samples == 3u);
++    CHECK(!lilac_v757_chgr_should_log(&st));
++
++    len = lilac_v757_chgr_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V757_CHGR_LINE_MAX);
++    CHECK(std::strstr(line, "stopped=1 streak=3 inv=3 oob=0 d=3") != nullptr);
++
++    /* Once stopped, 0 further SPMI reads */
++    seed_nominal(f);
++    uint32_t reads_before = f.reads;
++    CHECK(lilac_v757_chgr_poll_step(&st, &ops, &f) == LILAC_V757_CHGR_STOPPED);
++    CHECK(f.reads == reads_before);
++
++    /* Stages 4, 5, 6 on fresh state */
++    lilac_v757_chgr_init(&st, true);
++    f.regs.clear();
++    f.set(0x210u, 0x04u, 0x26u);
++    f.set(0x210u, 0x05u, 0x01u);
++    CHECK(lilac_v757_chgr_poll_step(&st, &ops, &f) == LILAC_V757_CHGR_NO_VALID);
++    CHECK(st.diag_stage == 4u);
++
++    f.set(0x210u, 0x06u, 0x02u);
++    f.set(0x210u, 0x07u, 0x00u);
++    f.set(0x210u, 0x0Au, 0x50u);
++    f.set(0x210u, 0x0Bu, 0x94u);
++    f.set(0x210u, 0x0Cu, 0x06u);
++    f.set(0x210u, 0x10u, 0x02u);
++    CHECK(lilac_v757_chgr_poll_step(&st, &ops, &f) == LILAC_V757_CHGR_NO_VALID);
++    CHECK(st.diag_stage == 5u);
++
++    /* Stage 6: dead-bus all-0xff */
++    seed_chgr(f, 0x26u, 0x01u, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu,
++              0xFFu, 0xFFu, 0xFFu, 0xFFu);
++    CHECK(lilac_v757_chgr_poll_step(&st, &ops, &f) == LILAC_V757_CHGR_STOPPED);
++    CHECK(st.diag_stage == 6u && st.stopped);
++}
++
++void test_bypass_and_null_safety() {
++    FakeSpmi f;
++    seed_nominal(f);
++    lilac_v757_chgr_ops ops{ fake_spmi_read };
++    lilac_v757_chgr_state st;
++    lilac_v757_chgr_init(&st, false);
++
++    CHECK(st.bypassed);
++    CHECK(lilac_v757_chgr_poll_step(&st, &ops, &f) == LILAC_V757_CHGR_BYPASSED);
++    CHECK(f.reads == 0u);
++    CHECK(!lilac_v757_chgr_should_log(&st));
++
++    char line[LILAC_V757_CHGR_LINE_MAX];
++    size_t len = lilac_v757_chgr_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V757_CHGR_LINE_MAX);
++    CHECK(std::strcmp(line, "SWEET CHGR V757: bypassed=1 arg=sweetchgr=0") == 0);
++
++    /* Null pointer safety */
++    lilac_v757_chgr_init(nullptr, true);
++    CHECK(lilac_v757_chgr_poll_step(nullptr, &ops, &f) == LILAC_V757_CHGR_NO_VALID);
++    CHECK(!lilac_v757_chgr_should_log(nullptr));
++    CHECK(lilac_v757_chgr_format_line(nullptr, line) == 0u);
++    CHECK(lilac_v757_chgr_format_line(&st, nullptr) == 0u);
++    CHECK(lilac_v757_chgr_compute_ctrl_sig(nullptr) == 0u);
++
++    /* Null ops fail-closed after 3 faults */
++    lilac_v757_chgr_init(&st, true);
++    CHECK(lilac_v757_chgr_poll_step(&st, nullptr, nullptr) == LILAC_V757_CHGR_NO_VALID);
++    CHECK(lilac_v757_chgr_poll_step(&st, nullptr, nullptr) == LILAC_V757_CHGR_NO_VALID);
++    CHECK(lilac_v757_chgr_poll_step(&st, nullptr, nullptr) == LILAC_V757_CHGR_STOPPED);
++    CHECK(st.stopped);
++}
++
++} // namespace
++
++int main() {
++    test_allowlist_and_safe_read();
++    test_decoding();
++    test_nominal_change_and_periodic_logging();
++    test_diag_stages_and_fail_closed();
++    test_bypass_and_null_safety();
++    std::printf("v757_chgr_proto: pass=%d fail=%d\n", g_pass, g_fail);
++    return g_fail == 0 ? 0 : 1;
++}

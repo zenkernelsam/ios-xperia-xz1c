@@ -2559,6 +2559,111 @@ class TestV740PeriphVerifier(unittest.TestCase):
             self.assertEqual(p["summary"]["total"], 26)
             self.assertTrue(p["checks"]["dcin_v756"]["metrics"]["dcin_registered"])
 
+    def test_89_v757_chgr_nominal_and_faults(self) -> None:
+        lines = [
+            f"SWEET LOOP LIVE proto=1 token={TOKEN}",
+            "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1 chgr=1",
+            "SWEET CHGR V757: ok=1 ptype=26 psub=01 rt=02 st=02/fast temp=ok err=none en=1 fcc=1500mA fv=4380mV p=1 d=0",
+            "SWEET CHGR V757: ok=1 ptype=26 psub=01 rt=00 st=04/taper temp=ok err=icl_lim en=1 fcc=1500mA fv=4380mV p=7 d=0",
+            "VERMEER DEBUG: K70DBG004 events=100 tx=1000 rx=1000 log=1000 dropped=0",
+            f"SWEET LOOP ACK FASTBOOT token={TOKEN}",
+        ]
+        rep = verifier.verify_log_bytes(to_bytes(lines), modes=("v757-chgr",))
+        self.assertEqual(rep["verdict"], "PASS", rep["regressions"])
+        m = rep["checks"]["chgr_v757"]["metrics"]
+        self.assertTrue(m["chgr_registered"])
+        self.assertEqual(m["sample_count"], 2)
+        self.assertEqual(m["inv"], 0)
+        self.assertEqual(m["oob"], 0)
+        self.assertEqual(m["max_poll"], 7)
+
+        for desc, bad_lines in (
+            ("stopped", ["SWEET CHGR V757: stopped=1 streak=3 inv=3 oob=0 d=3"]),
+            ("err", ["SWEET CHGR V757: ok=0 err=no_valid_chgr d=1"]),
+            ("bad_ptype", ["SWEET CHGR V757: ok=1 ptype=ff psub=01 rt=02 st=02/fast temp=ok err=none en=1 fcc=1500mA fv=4380mV p=1 d=0"]),
+            ("bad_st", ["SWEET CHGR V757: ok=1 ptype=26 psub=01 rt=02 st=02/weird temp=ok err=none en=1 fcc=1500mA fv=4380mV p=1 d=0"]),
+            ("bad_temp", ["SWEET CHGR V757: ok=1 ptype=26 psub=01 rt=02 st=02/fast temp=weird err=none en=1 fcc=1500mA fv=4380mV p=1 d=0"]),
+            ("bad_err", ["SWEET CHGR V757: ok=1 ptype=26 psub=01 rt=02 st=02/fast temp=ok err=weird en=1 fcc=1500mA fv=4380mV p=1 d=0"]),
+            ("bad_en", ["SWEET CHGR V757: ok=1 ptype=26 psub=01 rt=02 st=02/fast temp=ok err=none en=2 fcc=1500mA fv=4380mV p=1 d=0"]),
+            ("bad_fcc", ["SWEET CHGR V757: ok=1 ptype=26 psub=01 rt=02 st=02/fast temp=ok err=none en=1 fcc=4525mA fv=4380mV p=1 d=0"]),
+            ("bad_fv_low", ["SWEET CHGR V757: ok=1 ptype=26 psub=01 rt=02 st=02/fast temp=ok err=none en=1 fcc=1500mA fv=3400mV p=1 d=0"]),
+            ("bad_fv_high", ["SWEET CHGR V757: ok=1 ptype=26 psub=01 rt=02 st=02/fast temp=ok err=none en=1 fcc=1500mA fv=4950mV p=1 d=0"]),
+            ("malformed", ["SWEET CHGR V757: garbage"]),
+            (
+                "non_monotonic",
+                [
+                    "SWEET CHGR V757: ok=1 ptype=26 psub=01 rt=02 st=02/fast temp=ok err=none en=1 fcc=1500mA fv=4380mV p=2 d=0",
+                    "SWEET CHGR V757: ok=1 ptype=26 psub=01 rt=02 st=02/fast temp=ok err=none en=1 fcc=1500mA fv=4380mV p=2 d=0",
+                ],
+            ),
+        ):
+            with self.subTest(desc=desc):
+                bad = make_golden_v740_lines()[:-1] + bad_lines + [make_golden_v740_lines()[-1]]
+                self.assertEqual(
+                    verifier.verify_log_bytes(to_bytes(bad), modes=("v757-chgr",))["verdict"],
+                    "FAIL",
+                )
+
+        byp = make_golden_v740_lines()[:-1] + [
+            "boot-args: sweetchgr=0",
+            "SWEET CHGR V757: bypassed=1 arg=sweetchgr=0",
+            make_golden_v740_lines()[-1],
+        ]
+        self.assertEqual(
+            verifier.verify_log_bytes(to_bytes(byp), modes=("v757-chgr",))["verdict"], "FAIL"
+        )
+        self.assertEqual(
+            verifier.verify_log_bytes(
+                to_bytes(byp), modes=("v757-chgr",), allow_v757_chgr_bypass=True
+            )["verdict"],
+            "PASS",
+        )
+
+    def test_90_v757_cli_modes_and_v757_shorthand(self) -> None:
+        base = [
+            (
+                "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1 chgr=1"
+                if l.startswith("SWEET PERIPH V740:")
+                else l
+            )
+            for l in make_golden_combined_lines()
+        ]
+        lines = base[:-1] + [
+            "SWEET FB: display off",
+            "SWEET FB BL SYNC: off=1 rc=0 duty=0 sleeps=1 wakes=0 faults=0",
+            "SWEET FB: display on",
+            "SWEET FB BL SYNC: off=0 rc=0 duty=1024 sleeps=1 wakes=1 faults=0",
+            "SWEET HALL V741: lid=1 trans=1 poll_ok=4 cfg=0x00000003 io=0x00000000",
+            "SWEET TSENS V742: ok=1 v=20/20 cpu=48.7 gpu=44.2 max=51.3 hw=2.3/2.3 poll=1 inv=0 oob=0",
+            "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2457MHz(L=128,d=1) lock=3 poll=1 inv=0 oob=0",
+            "SWEET PWRTELE V744: ok=1 m=7 pon=0x01/0x00/0x02 smb=05/00/00/01/00/20 u=08 fg=86%/4185mV/-320mA p=1",
+            "SWEET PMICRTC V745: ok=1 m=3 rtc=2769138 en=1 drift=+0 stale=0 alm=1/0/2772738 p=1",
+            "SWEET VREG V746: ok=1 m=7 ibb=1/1/5500 lab=1/1/5500 s10=1/1 s13=1/1 s1=1/1 p=1 d=0/0/0",
+            "SWEET PMICGPIO V747: ok=1 m=3 g5=1/1/0 g6=1/1/0 g20=1/0/1 g21=1/0/0 i1=1/1/0 i5=1/0/1 p=1 d=0/0",
+            "SWEET VADC V748: ok=1 m=3 v31=1/01/6000 tm34=1/01/5800 rr245=1/01/4200 p=1 d=0/0",
+            "SWEET TEMPALARM V749: ok=1 m=7 pm=1/0/0/105 pmi=1/0/0/115 pm8005=1/0/0/125 p=1 d=0/0/0",
+            "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=3200 ptype=0x1c psub=0x01 p=1 d=0",
+            "SWEET REVID V751: ok=1 m=7 pm=2.0/2.0/51:01 pmi=2.0/2.0/51:01 pm8005=1.0/1.0/51:01 p=1 d=0/0/0",
+            "SWEET BCL V752: ok=1 en=1 ptype=16 psub=03 sts=01/00 cfg=81 vbat=3900mv ibat=800ma vmin=3705mv imax=1600ma lmh=16:04/00 p=1 d=0/0",
+            "SWEET TYPEC V753: ok=1 ptype=13 psub=02 rt=10 cc=cc1 mode=ufp_1p5a apsd=dcp usbin=in/1500ma st4=51 iclo=02 p=1 d=0/0",
+            "SWEET FLASH V754: ok=1 ptype=24 psub=01 st=00/00/00 rt=00 mod=0 ch=off flt=ok state=idle ires=00 strb=0/0/0 p=1 d=0",
+            "SWEET BATIF V755: ok=1 ptype=09 psub=02 rt=00 pres=present alrt=ok state=ok ship=0 ocp=1/4 lb=1/a fet=1 msrc=alg+thm malg=5 p=1 d=0",
+            "SWEET DCIN V756: ok=1 dcin=26/05 rt=00 in=00/none icl=1500mA aicl=1 otg=26/02 rt=00 st=00/off cmd=0 ilim=500mA p=1 d=0/0",
+            "SWEET CHGR V757: ok=1 ptype=26 psub=01 rt=02 st=02/fast temp=ok err=none en=1 fcc=1500mA fv=4380mV p=1 d=0",
+            base[-1],
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            log_p = Path(td) / "v757.raw.log"
+            log_p.write_bytes(to_bytes(lines))
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = verifier.main(["--log", str(log_p), "--v757"])
+            self.assertEqual(rc, 0)
+            p = json.loads(buf.getvalue())
+            self.assertEqual(p["verdict"], "PASS")
+            self.assertEqual(p["summary"]["total"], 27)
+            self.assertTrue(p["checks"]["chgr_v757"]["metrics"]["chgr_registered"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
