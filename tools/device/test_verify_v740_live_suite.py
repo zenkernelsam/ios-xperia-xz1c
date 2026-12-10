@@ -1862,5 +1862,61 @@ class TestVerifyV740LiveSuite(unittest.TestCase):
         self.assertTrue(any("SWEET PDPHY V760" in msg for msg in rep_miss["regressions"]))
 
 
+    def _make_good_r24_v761(self, extra_v761: list[str] | None = None) -> Path:
+        tok_r24 = "5a6b7c8d9eaf0112"
+        v761_lines = extra_v761 if extra_v761 is not None else [
+            "SWEET FB: display off",
+            "SWEET FB BL SYNC: off=1 rc=0 duty=0 sleeps=1 wakes=0 faults=0",
+            "SWEET FB: display on",
+            "SWEET FB BL SYNC: off=0 rc=0 duty=1024 sleeps=1 wakes=1 faults=0",
+            "SWEET HALL V741: lid=1 trans=1 poll_ok=4 cfg=0x00000003 io=0x00000000",
+            "SWEET TSENS V742: ok=1 v=20/20 cpu=46.1 gpu=41.8 max=48.9 hw=2.3/2.3 poll=1 inv=0 oob=0",
+            "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2457MHz(L=128,d=1) lock=3 poll=1 inv=0 oob=0",
+            "SWEET PWRTELE V744: ok=1 m=7 pon=0x01/0x00/0x02 smb=05/00/00/01/00/20 u=08 fg=86%/4185mV/-320mA p=1",
+            "SWEET PMICRTC V745: ok=1 m=3 rtc=2769138 en=1 drift=+0 stale=0 alm=1/0/2772738 p=1",
+            "SWEET VREG V746: ok=1 m=7 ibb=1/1/5500 lab=1/1/5500 s10=1/1 s13=1/1 s1=1/1 p=1 d=0/0/0",
+            "SWEET PMICGPIO V747: ok=1 m=3 g5=1/1/0 g6=1/1/0 g20=1/0/1 g21=1/0/0 i1=1/1/0 i5=1/0/1 p=1 d=0/0",
+            "SWEET VADC V748: ok=1 m=3 v31=1/01/6000 tm34=1/01/5800 rr245=1/01/4200 p=1 d=0/0",
+            "SWEET TEMPALARM V749: ok=1 m=7 pm=1/0/0/105 pmi=1/0/0/115 pm8005=1/0/0/125 p=1 d=0/0/0",
+            "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=3200 ptype=0x1c psub=0x01 p=1 d=0",
+            "SWEET REVID V751: ok=1 m=7 pm=2.0/2.0/51:01 pmi=2.0/2.0/51:01 pm8005=1.0/1.0/51:01 p=1 d=0/0/0",
+            "SWEET BCL V752: ok=1 en=1 ptype=16 psub=03 sts=01/00 cfg=81 vbat=3900mv ibat=800ma vmin=3705mv imax=1600ma lmh=16:04/00 p=1 d=0/0",
+            "SWEET TYPEC V753: ok=1 ptype=13 psub=02 rt=10 cc=cc1 mode=ufp_1p5a apsd=dcp usbin=in/1500ma st4=51 iclo=02 p=1 d=0/0",
+            "SWEET FLASH V754: ok=1 ptype=24 psub=01 st=00/00/00 rt=00 mod=0 ch=off flt=ok state=idle ires=00 strb=0/0/0 p=1 d=0",
+            "SWEET BATIF V755: ok=1 ptype=09 psub=02 rt=00 pres=present alrt=ok state=ok ship=0 ocp=1/4 lb=1/a fet=1 msrc=alg+thm malg=5 p=1 d=0",
+            "SWEET DCIN V756: ok=1 dcin=26/05 rt=00 in=00/none icl=1500mA aicl=1 otg=26/02 rt=00 st=00/off cmd=0 ilim=500mA p=1 d=0/0",
+            "SWEET CHGR V757: ok=1 ptype=26 psub=01 rt=02 st=02/fast temp=ok err=none en=1 fcc=1500mA fv=4380mV p=1 d=0",
+            "SWEET RRADC V758: ok=1 ptype=1b psub=01 en=80 st=01 rt=00 uv=5000mV ui=1178mA die=254dC chg=381dC skin=251dC p=1 d=0",
+            "SWEET PON V759: ok=1 ptype=01 psub=04 rt=00 pon=10 warm=00 poff=02 flt=0000 off=80 keys=none p=1 d=0",
+            "SWEET PDPHY V760: ok=1 ptype=28 psub=01 rt=00 en=0 cfg=02 role=snk/ufp rev=3.0 ff=21 rx=00/0 bist=00 p=1 d=0",
+            "SWEET WLED V761: ok=1 ctrl=1a/01 sink=1b/01 en=1 flt=00 rt=00 ovp=1 ilim=4 fsw=11 cs=30 b0=2048 b1=2048 p=1 d=0",
+        ]
+        base = [
+            (
+                "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1 chgr=1 rradc=1 pon=1 pdphy=1 wled=1"
+                if l.startswith("SWEET PERIPH V740:")
+                else l
+            )
+            for l in _base_v740_periph_lines(tok_r24)
+        ]
+        lines = base + _ux_turbo_lines() + v761_lines + _four_phase_return_lines(tok_r24)
+        return _write_trial_dir(self.tmp / "gpu-v761-turbo-r1", tok_r24, lines)
+
+    def test_56_v761_cli_flag_and_missing_wled_fail(self) -> None:
+        r24 = self._make_good_r24_v761()
+        out_buf = io.StringIO()
+        with redirect_stdout(out_buf):
+            rc = suite.main(["--v761-gpu-dir", str(r24), "--require-v761-gpu", "--v761"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out_buf.getvalue())
+        self.assertEqual(parsed["verdict"], "PASS")
+        self.assertEqual(parsed["summary"]["rounds_passed"], 1)
+
+        r23_no_wled = self._make_good_r23_v760()
+        rep_miss = suite.verify_v740_live_suite(gpu_dir=r23_no_wled, enable_v761=True)
+        self.assertEqual(rep_miss["verdict"], "FAIL")
+        self.assertTrue(any("SWEET WLED V761" in msg for msg in rep_miss["regressions"]))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
