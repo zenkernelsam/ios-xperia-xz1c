@@ -1,0 +1,1076 @@
+# v759 Patch 0030 (Offline Track B): PM8998 PON (qcom,power-on@800, PPID 0x008) Strictly Read-Only SPMI Observer
+# Target base: v758 overlay (after 0001..0029)
+# Scope: iokit/Kernel/arm/LilacPmicPonCore.h,
+#        iokit/Kernel/arm/LilacPeriphServices.cpp, iokit/Kernel/arm/test_v759_pon_proto.cpp
+# Non-frozen rebuild targets: LilacPeriphServices.arm64.cpo
+# Frozen objects touched: ZERO (0 / 1,107; SweetGPU.cpp, sweet_spmi.o & xnu/lilac-current.patch untouched)
+# Hardware safety: 100% read-only SPMI observer (sweet_spmi_read_ppid EXT_READ, 0 writes);
+#                  1 PPID (0x008: /soc/qcom,spmi@800f000/qcom,pm8998@0/qcom,power-on@800,
+#                  reg=<0x800 0x100>), 13-offset read-only allowlist
+#                  (common 0x04,0x05,0x10; Gen2 0xC0,0xC2,0xC5,0xC7,0xC8,0xC9,0xCA; Gen1 fallback 0x08,0x0A,0x0C);
+#                  strictly blocks ALL control/reset/watchdog/IRQ-clear/SEC_ACCESS registers
+#                  (0x11..0xBF, 0xC1,0xC3,0xC4,0xC6, 0xCB..0xFF including 0x14/0x15/0x18/0x19, 0x40..0x8F, 0xD0);
+#                  sweetpon=0 bypass; 3-fault fail-closed; SWEET PON V759 log < 180 B; 22/22 periph flags.
+
+diff --git a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPeriphServices.cpp
+index c81c20a..28522c2 100644
+--- a/iokit/Kernel/arm/LilacPeriphServices.cpp
++++ b/iokit/Kernel/arm/LilacPeriphServices.cpp
+@@ -40,6 +40,7 @@
+ #include "LilacPmicDcinOtgCore.h"
+ #include "LilacPmicChgrCore.h"
+ #include "LilacPmicRradcCore.h"
++#include "LilacPmicPonCore.h"
+ 
+ extern "C" {
+ int sweet_spmi_init(void);
+@@ -264,6 +265,14 @@ lilac_v758_rradc_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
+ 	return sweet_spmi_read_ppid(ppid, off, out);
+ }
+ 
++/* Strictly 100% read-only SPMI observer accessor for PM8998 PON (0 writes). */
++static int
++lilac_v759_pon_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
++{
++	if (!out || !lilac_v759_pon_reg_allowed(ppid, off)) return -1;
++	return sweet_spmi_read_ppid(ppid, off, out);
++}
++
+ class LilacHapticsService : public IOService {
+ 	OSDeclareDefaultStructors(LilacHapticsService);
+ public:
+@@ -3165,6 +3174,158 @@ LilacPmicRradcService::setProperties(OSObject *)
+ 	return kIOReturnUnsupported;
+ }
+ 
++class LilacPmicPonService : public IOService {
++	OSDeclareDefaultStructors(LilacPmicPonService);
++public:
++	bool initService(bool spmi_ready, bool enabled);
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++private:
++	struct lilac_v759_pon_state fState;
++	struct lilac_v759_pon_ops fOps;
++	IOWorkLoop *fLoop;
++	IOTimerEventSource *fTimer;
++	bool fSpmiReady;
++	bool fRunning;
++	void publishProperties(void);
++	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
++	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
++};
++
++OSDefineMetaClassAndStructors(LilacPmicPonService, IOService);
++
++void
++LilacPmicPonService::publishProperties(void)
++{
++	setProperty("bypassed", fState.bypassed);
++	setProperty("stopped", fState.stopped);
++	setProperty("diag-stage", (uint32_t)fState.diag_stage, 32);
++	setProperty("poll-ok", (uint32_t)fState.poll_ok, 32);
++	setProperty("invalid-samples", (uint32_t)fState.invalid_samples, 32);
++	setProperty("oob-samples", (uint32_t)fState.oob_samples, 32);
++	if (fState.sample.valid) {
++		setProperty("pon-ptype", (uint32_t)fState.sample.ptype, 32);
++		setProperty("pon-psub", (uint32_t)fState.sample.psub, 32);
++		setProperty("pon-gen2", fState.sample.is_gen2);
++		setProperty("pon-int-rt-sts", (uint32_t)fState.sample.int_rt_sts, 32);
++		setProperty("pon-reason1", (uint32_t)fState.sample.pon_reason1, 32);
++		setProperty("pon-warm-reset-reason1", (uint32_t)fState.sample.warm_reset_reason1, 32);
++		setProperty("pon-poff-reason1", (uint32_t)fState.sample.poff_reason1, 32);
++		setProperty("pon-off-reason", (uint32_t)fState.sample.off_reason, 32);
++		setProperty("pon-fault-reason1", (uint32_t)fState.sample.fault_reason1, 32);
++		setProperty("pon-fault-reason2", (uint32_t)fState.sample.fault_reason2, 32);
++		setProperty("pon-s3-reset-reason", (uint32_t)fState.sample.s3_reset_reason, 32);
++		setProperty("pon-key-kpdpwr", fState.sample.key_kpdpwr);
++		setProperty("pon-key-resin", fState.sample.key_resin);
++		setProperty("pon-key-cblpwr", fState.sample.key_cblpwr);
++		setProperty("pon-off-poff-seq", fState.sample.off_poff_seq);
++		setProperty("pon-off-fault-seq", fState.sample.off_fault_seq);
++		setProperty("pon-off-s3-seq", fState.sample.off_s3_seq);
++	}
++}
++
++bool
++LilacPmicPonService::initService(bool spmi_ready, bool enabled)
++{
++	if (!IOService::init()) return false;
++	fSpmiReady = spmi_ready;
++	fOps.spmi_read = lilac_v759_pon_spmi_read;
++	fLoop = nullptr;
++	fTimer = nullptr;
++	fRunning = false;
++	lilac_v759_pon_init(&fState, enabled);
++	setName("pmic-pon-observer");
++	setProperty("compatible", "qcom,pm8998-pon-observer");
++	setProperty("poll-ms", (uint32_t)LILAC_V759_PON_POLL_MS, 32);
++	char line[LILAC_V759_PON_LINE_MAX];
++	if (fState.bypassed) {
++		(void)lilac_v759_pon_format_line(&fState, line);
++		IOLog("%s\n", line);
++	} else if (fSpmiReady) {
++		auto rc = lilac_v759_pon_poll_step(&fState, &fOps, nullptr);
++		if ((rc == LILAC_V759_PON_OK && lilac_v759_pon_should_log(&fState)) ||
++		    rc == LILAC_V759_PON_NO_VALID || rc == LILAC_V759_PON_STOPPED) {
++			(void)lilac_v759_pon_format_line(&fState, line);
++			IOLog("%s\n", line);
++		}
++	}
++	publishProperties();
++	return true;
++}
++
++bool
++LilacPmicPonService::start(IOService *provider)
++{
++	if (!IOService::start(provider)) return false;
++	if (fState.bypassed || fState.stopped || !fSpmiReady) return true;
++	fLoop = IOWorkLoop::workLoop();
++	fTimer = IOTimerEventSource::timerEventSource(this, &LilacPmicPonService::timerFired);
++	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
++		fRunning = true;
++		fTimer->setTimeoutMS(LILAC_V759_PON_POLL_MS);
++	}
++	return true;
++}
++
++void
++LilacPmicPonService::timerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	auto *self = OSDynamicCast(LilacPmicPonService, owner);
++	if (!self || !self->fRunning) return;
++	auto rc = lilac_v759_pon_poll_step(&self->fState, &self->fOps, nullptr);
++	char line[LILAC_V759_PON_LINE_MAX];
++	if (rc == LILAC_V759_PON_OK) {
++		self->publishProperties();
++		if (lilac_v759_pon_should_log(&self->fState)) {
++			(void)lilac_v759_pon_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V759_PON_STOPPED) {
++		self->fRunning = false;
++		self->publishProperties();
++		(void)lilac_v759_pon_format_line(&self->fState, line);
++		IOLog("%s\n", line);
++		return;
++	}
++	sender->setTimeoutMS(LILAC_V759_PON_POLL_MS);
++}
++
++IOReturn
++LilacPmicPonService::stopPolling(OSObject *owner, void *, void *, void *, void *)
++{
++	auto *self = OSDynamicCast(LilacPmicPonService, owner);
++	if (!self) return kIOReturnBadArgument;
++	self->fRunning = false;
++	if (self->fTimer) { self->fTimer->cancelTimeout(); self->fTimer->disable(); }
++	return kIOReturnSuccess;
++}
++
++void
++LilacPmicPonService::stop(IOService *provider)
++{
++	if (fLoop && fTimer) {
++		(void)fLoop->runAction(&LilacPmicPonService::stopPolling, this);
++		fLoop->removeEventSource(fTimer);
++	}
++	IOService::stop(provider);
++}
++
++void
++LilacPmicPonService::free(void)
++{
++	OSSafeReleaseNULL(fTimer);
++	OSSafeReleaseNULL(fLoop);
++	IOService::free();
++}
++
++IOReturn
++LilacPmicPonService::setProperties(OSObject *)
++{
++	return kIOReturnUnsupported;
++}
++
+ static bool g_lilac_v740_periph_attached;
+ 
+ extern void lilac_v740_periph_services_attach(IOService *expert);
+@@ -3468,9 +3629,23 @@ lilac_v740_periph_services_attach(IOService *expert)
+ 			rr->release();
+ 		}
+ 	}
+-	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u batif=%u dcin=%u chgr=%u rradc=%u\n",
++	uint32_t pon_arg = 1u;
++	(void)PE_parse_boot_argn("sweetpon", &pon_arg, sizeof(pon_arg));
++	bool pon_en = (pon_arg != 0u);
++	bool pon_spmi_ok = pon_en && (sweet_spmi_init() == 0);
++	bool pon_ok = false;
++	if (auto pn = new LilacPmicPonService) {
++		if (pn->initService(pon_spmi_ok, pon_en) &&
++		    pn->attach(expert) && pn->start(expert)) {
++			pn->registerService();
++			pon_ok = true;
++		} else {
++			pn->release();
++		}
++	}
++	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u batif=%u dcin=%u chgr=%u rradc=%u pon=%u\n",
+ 	    dt_ok ? 1u : 0u, hap_ok ? 1u : 0u, rgb_ok ? 1u : 0u, hall_ok ? 1u : 0u,
+ 	    tsens_ok ? 1u : 0u, cpufreq_ok ? 1u : 0u, pwr_ok ? 1u : 0u, rtc_ok ? 1u : 0u, vreg_ok ? 1u : 0u,
+-	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u, dcin_ok ? 1u : 0u, chgr_ok ? 1u : 0u, rradc_ok ? 1u : 0u);
++	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u, dcin_ok ? 1u : 0u, chgr_ok ? 1u : 0u, rradc_ok ? 1u : 0u, pon_ok ? 1u : 0u);
+ }
+ #endif /* SWEET */
+diff --git a/iokit/Kernel/arm/LilacPmicPonCore.h b/iokit/Kernel/arm/LilacPmicPonCore.h
+new file mode 100644
+index 0000000..2861262
+--- /dev/null
++++ b/iokit/Kernel/arm/LilacPmicPonCore.h
+@@ -0,0 +1,513 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * v759 Non-Frozen Peripheral Prototype Core:
++ *   LilacPmicPonService -- PM8998 Power-On (qcom,power-on@800, PPID 0x008)
++ *   Strictly Read-Only Boot/Reset-Reason & Real-Time Key Status SPMI Observer.
++ *   Architecture mirrors v741 F2 (Hall), v742 F1 (TSENS), v743 F1 (CPUFREQ),
++ *   v744 F1 (Power Telemetry), v745/v745-r2 F1 (PMIC RTC), v746 F1 (VREG),
++ *   v747 F1 (PMICGPIO), v748 F1 (VADC/ADC-TM/RRADC), v749 F1 (TEMPALARM),
++ *   v750 F1 (COINCELL), v751 F1 (REVID), v752 F1 (BCL+LMH), v753 F1 (TYPEC),
++ *   v754 F1 (FLASH), v755 F1 (BATIF), v756 F1 (DCIN+OTG), v757 F1 (CHGR),
++ *   and v758 F1 (RR-ADC).
++ *
++ * Device-tree verified against repository assets/device-tree/dtb.img (lilac):
++ *   - Node: /soc/qcom,spmi@800f000/qcom,pm8998@0/qcom,power-on@800
++ *     compatible = "qcom,qpnp-power-on"
++ *     reg = <0x800 0x100> -> SID 0 (pm8998@0), base 0x800 -> PPID 0x008
++ *     interrupt-names = "kpdpwr", "resin", "resin-bark", "kpdpwr-resin-bark"
++ *     qcom,system-reset; qcom,store-hard-reset-reason; qcom,s3-src = "resin"
++ *     qcom,pon_1 { qcom,pon-type = <0x00>; qcom,pull-up = <0x01>; linux,code = <0x74>; }
++ *
++ * Register map & bitfields verified against upstream Linux MSM8998
++ * drivers/input/misc/qpnp-power-on.c (base 0x800, PPID 0x008):
++ *   - 0x04 PERPH_TYPE                 (QPNP peripheral type; 0x01 for PON)
++ *   - 0x05 PERPH_SUBTYPE              (0x01..0x03 Gen1; 0x04 PON_GEN2_PRIMARY, 0x05 GEN2_SECONDARY)
++ *   - 0x10 QPNP_PON_RT_STS            (non-clearing real-time IRQ/key status:
++ *                                      BIT0=KPDPWR_N, BIT1=RESIN_N, BIT2=CBLPWR_N,
++ *                                      BIT4=RESIN_BARK_N, BIT5=KPDPWR_RESIN_BARK_N)
++ *   PM8998 PON Gen2 (PERPH_SUBTYPE >= 0x04) strictly read-only reason registers:
++ *   - 0xC0 QPNP_PON_REASON1           (BIT0=HARD_RESET, BIT1=SMPL, BIT2=RTC, BIT3=DC_CHG,
++ *                                      BIT4=USB_CHG, BIT5=PON1, BIT6=CBLPWR, BIT7=KPDPWR)
++ *   - 0xC2 QPNP_PON_WARM_RESET_REASON1(BIT0=SOFT, BIT1=PS_HOLD, BIT2=PMIC_WD, BIT3=GP1,
++ *                                      BIT4=GP2, BIT5=KPDPWR_AND_RESIN, BIT6=RESIN, BIT7=KPDPWR)
++ *   - 0xC5 QPNP_POFF_REASON1          (power-off reason bitmask)
++ *   - 0xC7 QPNP_PON_OFF_REASON        (BIT7=POFF_SEQ, BIT6=FAULT_SEQ, BIT5=S3_RESET_SEQ)
++ *   - 0xC8 QPNP_FAULT_REASON1         (Gen2 fault reason 1)
++ *   - 0xC9 PON_FAULT_REASON2          (Gen2 fault reason 2)
++ *   - 0xCA QPNP_S3_RESET_REASON       (Gen2 S3 reset reason)
++ *   Gen1 fallback (PERPH_SUBTYPE <= 0x03) strictly read-only reason registers:
++ *   - 0x08 PON_REASON1, 0x0A WARM_RESET_REASON1, 0x0C POFF_REASON1
++ *
++ * Safety invariants:
++ *   1. 100% READ-ONLY SPMI OBSERVER: zero write callbacks; only sweet_spmi_read_ppid().
++ *   2. Strict PPID/offset allowlist (1 PPID 0x008, 13 read-only status/reason regs);
++ *      ALL control/reset/watchdog/IRQ-clear/SEC_ACCESS registers (0x11..0xBF including
++ *      IRQ latch/clear 0x14/0x15/0x18/0x19, S1/S2/WD/PS_HOLD 0x40..0x5F,
++ *      PULL/DBC/S3/SMPL/TRIGGER/SPARE 0x70..0x8F, and SEC_ACCESS 0xD0..0xFF)
++ *      are STRICTLY BLOCKED and NEVER accessed.
++ *   3. Zero floating-point arithmetic.
++ *   4. Zero touches to frozen objects (0 / 1,107; SweetGPU.cpp, sweet_spmi.o &
++ *      xnu/lilac-current.patch untouched).
++ *   5. Boot-arg bypass: sweetpon=0 disables SPMI probing and polling (0 reads).
++ *   6. 3 consecutive faults -> fail-closed (stopped=1, 0 further SPMI reads).
++ *   7. Single-line kernel telemetry log strictly < 180 bytes.
++ */
++#ifndef LILAC_PMIC_PON_CORE_H
++#define LILAC_PMIC_PON_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#if !defined(KERNEL) && !defined(XNU_KERNEL_PRIVATE)
++#include <stdio.h>
++#else
++#include <libkern/libkern.h>
++#endif
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++    LILAC_V759_PPID_PM8998_PON              = 0x008u, /* pm8998@0/qcom,power-on@800 */
++
++    /* Common QPNP peripheral ID & real-time status offsets */
++    LILAC_V759_PERPH_TYPE_OFF               = 0x04u,
++    LILAC_V759_PERPH_SUBTYPE_OFF            = 0x05u,
++    LILAC_V759_INT_RT_STS_OFF               = 0x10u,
++
++    /* Gen1 read-only reason offsets (PERPH_SUBTYPE <= 0x03) */
++    LILAC_V759_GEN1_PON_REASON1_OFF         = 0x08u,
++    LILAC_V759_GEN1_WARM_RESET_REASON1_OFF  = 0x0Au,
++    LILAC_V759_GEN1_POFF_REASON1_OFF        = 0x0Cu,
++
++    /* PM8998 Gen2 read-only reason offsets (PERPH_SUBTYPE >= 0x04, qpnp-power-on.c) */
++    LILAC_V759_GEN2_PON_REASON1_OFF         = 0xC0u,
++    LILAC_V759_GEN2_WARM_RESET_REASON1_OFF  = 0xC2u,
++    LILAC_V759_GEN2_POFF_REASON1_OFF        = 0xC5u,
++    LILAC_V759_GEN2_OFF_REASON_OFF          = 0xC7u,
++    LILAC_V759_GEN2_FAULT_REASON1_OFF       = 0xC8u,
++    LILAC_V759_GEN2_FAULT_REASON2_OFF       = 0xC9u,
++    LILAC_V759_GEN2_S3_RESET_REASON_OFF     = 0xCAu,
++
++    /* QPNP PON peripheral subtypes (qpnp-power-on.c) */
++    LILAC_V759_PON_SUBTYPE_PRIMARY          = 0x01u,
++    LILAC_V759_PON_SUBTYPE_SECONDARY        = 0x02u,
++    LILAC_V759_PON_SUBTYPE_1REG             = 0x03u,
++    LILAC_V759_PON_SUBTYPE_GEN2_PRIMARY     = 0x04u,
++    LILAC_V759_PON_SUBTYPE_GEN2_SECONDARY   = 0x05u,
++
++    /* QPNP_PON_RT_STS (0x10) real-time key & bark status bits */
++    LILAC_V759_RT_KPDPWR_N_BIT              = 0x01u, /* BIT(0) */
++    LILAC_V759_RT_RESIN_N_BIT               = 0x02u, /* BIT(1) */
++    LILAC_V759_RT_CBLPWR_N_BIT              = 0x04u, /* BIT(2) */
++    LILAC_V759_RT_RESIN_BARK_BIT            = 0x10u, /* BIT(4) */
++    LILAC_V759_RT_KPDPWR_RESIN_BARK_BIT     = 0x20u, /* BIT(5) */
++
++    /* PON_REASON1 (0xC0 / 0x08) bitmasks */
++    LILAC_V759_PON_HARD_RESET_BIT           = 0x01u,
++    LILAC_V759_PON_SMPL_BIT                 = 0x02u,
++    LILAC_V759_PON_RTC_BIT                  = 0x04u,
++    LILAC_V759_PON_DC_CHG_BIT               = 0x08u,
++    LILAC_V759_PON_USB_CHG_BIT              = 0x10u,
++    LILAC_V759_PON_PON1_BIT                 = 0x20u,
++    LILAC_V759_PON_CBLPWR_BIT               = 0x40u,
++    LILAC_V759_PON_KPDPWR_BIT               = 0x80u,
++
++    /* WARM_RESET_REASON1 (0xC2 / 0x0A) bitmasks */
++    LILAC_V759_WARM_SOFT_BIT                = 0x01u,
++    LILAC_V759_WARM_PS_HOLD_BIT             = 0x02u,
++    LILAC_V759_WARM_PMIC_WD_BIT             = 0x04u,
++    LILAC_V759_WARM_GP1_BIT                 = 0x08u,
++    LILAC_V759_WARM_GP2_BIT                 = 0x10u,
++    LILAC_V759_WARM_KPDPWR_RESIN_BIT        = 0x20u,
++    LILAC_V759_WARM_RESIN_BIT               = 0x40u,
++    LILAC_V759_WARM_KPDPWR_BIT              = 0x80u,
++
++    /* QPNP_PON_OFF_REASON (0xC7) Gen2 sequence bitmasks */
++    LILAC_V759_OFF_S3_RESET_SEQ_BIT         = 0x20u, /* BIT(5) */
++    LILAC_V759_OFF_FAULT_SEQ_BIT            = 0x40u, /* BIT(6) */
++    LILAC_V759_OFF_POFF_SEQ_BIT             = 0x80u, /* BIT(7) */
++
++    /* Cadence & bounds */
++    LILAC_V759_PON_POLL_MS                  = 5000u,
++    LILAC_V759_PON_LOG_EVERY_N              = 6u,
++    LILAC_V759_PON_MAX_STREAK               = 3u,
++    LILAC_V759_PON_LINE_MAX                 = 180u
++};
++
++enum lilac_v759_pon_rc {
++    LILAC_V759_PON_OK       = 0,
++    LILAC_V759_PON_BYPASSED = 1,
++    LILAC_V759_PON_NO_VALID = -1,
++    LILAC_V759_PON_STOPPED  = -4
++};
++
++struct lilac_v759_pon_ops {
++    int (*spmi_read)(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out);
++};
++
++struct lilac_v759_pon_sample {
++    uint8_t  ptype;
++    uint8_t  psub;
++    uint8_t  int_rt_sts;
++    uint8_t  pon_reason1;
++    uint8_t  warm_reset_reason1;
++    uint8_t  poff_reason1;
++    uint8_t  off_reason;
++    uint8_t  fault_reason1;
++    uint8_t  fault_reason2;
++    uint8_t  s3_reset_reason;
++    uint16_t fault_combined;
++
++    bool     is_gen2;
++    bool     key_kpdpwr;
++    bool     key_resin;
++    bool     key_cblpwr;
++    bool     bark_resin;
++    bool     bark_combo;
++    bool     off_poff_seq;
++    bool     off_fault_seq;
++    bool     off_s3_seq;
++    bool     valid;
++};
++
++struct lilac_v759_pon_state {
++    bool     bypassed;
++    bool     stopped;
++    bool     has_valid;
++    uint8_t  diag_stage;
++    uint32_t bad_streak;
++    uint32_t poll_ok;
++    uint32_t invalid_samples;
++    uint32_t oob_samples;
++    uint32_t last_logged_poll;
++    uint32_t prev_ctrl_sig;
++    struct lilac_v759_pon_sample sample;
++};
++
++static inline bool
++lilac_v759_pon_reg_allowed(uint32_t ppid, uint32_t off)
++{
++    if (ppid != LILAC_V759_PPID_PM8998_PON) return false;
++    return off == LILAC_V759_PERPH_TYPE_OFF ||
++           off == LILAC_V759_PERPH_SUBTYPE_OFF ||
++           off == LILAC_V759_GEN1_PON_REASON1_OFF ||
++           off == LILAC_V759_GEN1_WARM_RESET_REASON1_OFF ||
++           off == LILAC_V759_GEN1_POFF_REASON1_OFF ||
++           off == LILAC_V759_INT_RT_STS_OFF ||
++           off == LILAC_V759_GEN2_PON_REASON1_OFF ||
++           off == LILAC_V759_GEN2_WARM_RESET_REASON1_OFF ||
++           off == LILAC_V759_GEN2_POFF_REASON1_OFF ||
++           off == LILAC_V759_GEN2_OFF_REASON_OFF ||
++           off == LILAC_V759_GEN2_FAULT_REASON1_OFF ||
++           off == LILAC_V759_GEN2_FAULT_REASON2_OFF ||
++           off == LILAC_V759_GEN2_S3_RESET_REASON_OFF;
++}
++
++static inline int
++lilac_v759_pon_safe_read(const struct lilac_v759_pon_ops *ops, void *ctx,
++                         uint32_t ppid, uint32_t off, uint8_t *out)
++{
++    if (!ops || !ops->spmi_read || !out) return -1;
++    if (!lilac_v759_pon_reg_allowed(ppid, off)) return -1;
++    return ops->spmi_read(ctx, ppid, off, out);
++}
++
++static inline bool
++lilac_v759_pon_is_gen2(uint8_t psub)
++{
++    return psub >= (uint8_t)LILAC_V759_PON_SUBTYPE_GEN2_PRIMARY;
++}
++
++static inline const char *
++lilac_v759_pon_primary_reason_name(uint8_t pon_reason1)
++{
++    if ((pon_reason1 & LILAC_V759_PON_KPDPWR_BIT) != 0u) return "kpdpwr";
++    if ((pon_reason1 & LILAC_V759_PON_CBLPWR_BIT) != 0u) return "cblpwr";
++    if ((pon_reason1 & LILAC_V759_PON_PON1_BIT) != 0u) return "pon1";
++    if ((pon_reason1 & LILAC_V759_PON_USB_CHG_BIT) != 0u) return "usb";
++    if ((pon_reason1 & LILAC_V759_PON_DC_CHG_BIT) != 0u) return "dc";
++    if ((pon_reason1 & LILAC_V759_PON_RTC_BIT) != 0u) return "rtc";
++    if ((pon_reason1 & LILAC_V759_PON_SMPL_BIT) != 0u) return "smpl";
++    if ((pon_reason1 & LILAC_V759_PON_HARD_RESET_BIT) != 0u) return "hard_rst";
++    return "none";
++}
++
++static inline size_t
++lilac_v759_pon_format_keys(uint8_t rt_sts, char *buf, size_t cap)
++{
++    static const struct {
++        uint8_t mask;
++        const char *tag;
++    } k_bits[5] = {
++        { (uint8_t)LILAC_V759_RT_KPDPWR_N_BIT,          "pwr" },
++        { (uint8_t)LILAC_V759_RT_RESIN_N_BIT,           "vol" },
++        { (uint8_t)LILAC_V759_RT_CBLPWR_N_BIT,          "cbl" },
++        { (uint8_t)LILAC_V759_RT_RESIN_BARK_BIT,        "rbk" },
++        { (uint8_t)LILAC_V759_RT_KPDPWR_RESIN_BARK_BIT, "cbk" }
++    };
++    size_t pos = 0u;
++    size_t i = 0u;
++
++    if (!buf || cap == 0u) return 0u;
++    buf[0] = '\0';
++
++    for (i = 0u; i < 5u; ++i) {
++        if ((rt_sts & k_bits[i].mask) != 0u) {
++            int n = snprintf(buf + pos, cap - pos, "%s%s",
++                             pos > 0u ? "+" : "", k_bits[i].tag);
++            if (n < 0) {
++                buf[0] = '\0';
++                return 0u;
++            }
++            if ((size_t)n >= cap - pos) {
++                buf[cap - 1u] = '\0';
++                return cap - 1u;
++            }
++            pos += (size_t)n;
++        }
++    }
++    if (pos == 0u) {
++        int n = snprintf(buf, cap, "none");
++        if (n < 0) {
++            buf[0] = '\0';
++            return 0u;
++        }
++        return (size_t)n >= cap ? (cap - 1u) : (size_t)n;
++    }
++    return pos;
++}
++
++static inline void
++lilac_v759_pon_init(struct lilac_v759_pon_state *st, bool enabled)
++{
++    if (!st) return;
++    memset(st, 0, sizeof(*st));
++    st->bypassed = !enabled;
++}
++
++static inline uint8_t
++lilac_v759_pon_read_sample(const struct lilac_v759_pon_ops *ops, void *ctx,
++                           struct lilac_v759_pon_sample *out)
++{
++    uint8_t ptype = 0u, psub = 0u, rt_sts = 0u;
++    uint8_t pon1 = 0u, warm1 = 0u, poff1 = 0u;
++    uint8_t off_r = 0u, flt1 = 0u, flt2 = 0u, s3_r = 0u;
++    bool gen2 = false;
++
++    if (!out) return 1u;
++    memset(out, 0, sizeof(*out));
++
++    if (lilac_v759_pon_safe_read(ops, ctx, LILAC_V759_PPID_PM8998_PON,
++                                 LILAC_V759_PERPH_TYPE_OFF, &ptype) != 0) {
++        return 1u;
++    }
++    if (lilac_v759_pon_safe_read(ops, ctx, LILAC_V759_PPID_PM8998_PON,
++                                 LILAC_V759_PERPH_SUBTYPE_OFF, &psub) != 0) {
++        return 2u;
++    }
++    if (ptype == 0x00u || ptype == 0xffu || psub == 0x00u || psub == 0xffu) {
++        out->ptype = ptype;
++        out->psub = psub;
++        return 3u;
++    }
++    if (lilac_v759_pon_safe_read(ops, ctx, LILAC_V759_PPID_PM8998_PON,
++                                 LILAC_V759_INT_RT_STS_OFF, &rt_sts) != 0) {
++        return 4u;
++    }
++
++    gen2 = lilac_v759_pon_is_gen2(psub);
++    if (gen2) {
++        if (lilac_v759_pon_safe_read(ops, ctx, LILAC_V759_PPID_PM8998_PON,
++                                     LILAC_V759_GEN2_PON_REASON1_OFF, &pon1) != 0 ||
++            lilac_v759_pon_safe_read(ops, ctx, LILAC_V759_PPID_PM8998_PON,
++                                     LILAC_V759_GEN2_WARM_RESET_REASON1_OFF, &warm1) != 0 ||
++            lilac_v759_pon_safe_read(ops, ctx, LILAC_V759_PPID_PM8998_PON,
++                                     LILAC_V759_GEN2_POFF_REASON1_OFF, &poff1) != 0 ||
++            lilac_v759_pon_safe_read(ops, ctx, LILAC_V759_PPID_PM8998_PON,
++                                     LILAC_V759_GEN2_OFF_REASON_OFF, &off_r) != 0 ||
++            lilac_v759_pon_safe_read(ops, ctx, LILAC_V759_PPID_PM8998_PON,
++                                     LILAC_V759_GEN2_FAULT_REASON1_OFF, &flt1) != 0 ||
++            lilac_v759_pon_safe_read(ops, ctx, LILAC_V759_PPID_PM8998_PON,
++                                     LILAC_V759_GEN2_FAULT_REASON2_OFF, &flt2) != 0 ||
++            lilac_v759_pon_safe_read(ops, ctx, LILAC_V759_PPID_PM8998_PON,
++                                     LILAC_V759_GEN2_S3_RESET_REASON_OFF, &s3_r) != 0) {
++            return 5u;
++        }
++        if (rt_sts == 0xffu && pon1 == 0xffu && warm1 == 0xffu &&
++            poff1 == 0xffu && off_r == 0xffu && flt1 == 0xffu &&
++            flt2 == 0xffu && s3_r == 0xffu) {
++            return 6u;
++        }
++    } else {
++        if (lilac_v759_pon_safe_read(ops, ctx, LILAC_V759_PPID_PM8998_PON,
++                                     LILAC_V759_GEN1_PON_REASON1_OFF, &pon1) != 0 ||
++            lilac_v759_pon_safe_read(ops, ctx, LILAC_V759_PPID_PM8998_PON,
++                                     LILAC_V759_GEN1_WARM_RESET_REASON1_OFF, &warm1) != 0 ||
++            lilac_v759_pon_safe_read(ops, ctx, LILAC_V759_PPID_PM8998_PON,
++                                     LILAC_V759_GEN1_POFF_REASON1_OFF, &poff1) != 0) {
++            return 5u;
++        }
++        if (rt_sts == 0xffu && pon1 == 0xffu && warm1 == 0xffu && poff1 == 0xffu) {
++            return 6u;
++        }
++    }
++
++    out->valid = true;
++    out->ptype = ptype;
++    out->psub = psub;
++    out->is_gen2 = gen2;
++    out->int_rt_sts = rt_sts;
++    out->pon_reason1 = pon1;
++    out->warm_reset_reason1 = warm1;
++    out->poff_reason1 = poff1;
++    out->off_reason = off_r;
++    out->fault_reason1 = flt1;
++    out->fault_reason2 = flt2;
++    out->s3_reset_reason = s3_r;
++    out->fault_combined = (uint16_t)(((uint16_t)flt2 << 8) | (uint16_t)flt1);
++
++    out->key_kpdpwr = (rt_sts & LILAC_V759_RT_KPDPWR_N_BIT) != 0u;
++    out->key_resin = (rt_sts & LILAC_V759_RT_RESIN_N_BIT) != 0u;
++    out->key_cblpwr = (rt_sts & LILAC_V759_RT_CBLPWR_N_BIT) != 0u;
++    out->bark_resin = (rt_sts & LILAC_V759_RT_RESIN_BARK_BIT) != 0u;
++    out->bark_combo = (rt_sts & LILAC_V759_RT_KPDPWR_RESIN_BARK_BIT) != 0u;
++
++    out->off_poff_seq = (off_r & LILAC_V759_OFF_POFF_SEQ_BIT) != 0u;
++    out->off_fault_seq = (off_r & LILAC_V759_OFF_FAULT_SEQ_BIT) != 0u;
++    out->off_s3_seq = (off_r & LILAC_V759_OFF_S3_RESET_SEQ_BIT) != 0u;
++    return 0u;
++}
++
++static inline uint32_t
++lilac_v759_pon_fnv1a_byte(uint32_t h, uint8_t b)
++{
++    h ^= (uint32_t)b;
++    h *= 16777619u;
++    return h;
++}
++
++static inline uint32_t
++lilac_v759_pon_compute_ctrl_sig(const struct lilac_v759_pon_sample *s)
++{
++    uint32_t h = 2166136261u;
++    if (!s || !s->valid) return 0u;
++    h = lilac_v759_pon_fnv1a_byte(h, s->ptype);
++    h = lilac_v759_pon_fnv1a_byte(h, s->psub);
++    h = lilac_v759_pon_fnv1a_byte(h, s->int_rt_sts);
++    h = lilac_v759_pon_fnv1a_byte(h, s->pon_reason1);
++    h = lilac_v759_pon_fnv1a_byte(h, s->warm_reset_reason1);
++    h = lilac_v759_pon_fnv1a_byte(h, s->poff_reason1);
++    h = lilac_v759_pon_fnv1a_byte(h, s->off_reason);
++    h = lilac_v759_pon_fnv1a_byte(h, s->fault_reason1);
++    h = lilac_v759_pon_fnv1a_byte(h, s->fault_reason2);
++    h = lilac_v759_pon_fnv1a_byte(h, s->s3_reset_reason);
++    return h;
++}
++
++static inline enum lilac_v759_pon_rc
++lilac_v759_pon_poll_step(struct lilac_v759_pon_state *st,
++                         const struct lilac_v759_pon_ops *ops,
++                         void *ctx)
++{
++    struct lilac_v759_pon_sample s;
++    uint8_t stage = 0u;
++    if (!st) return LILAC_V759_PON_NO_VALID;
++    if (st->bypassed) return LILAC_V759_PON_BYPASSED;
++    if (st->stopped) return LILAC_V759_PON_STOPPED;
++    if (!ops || !ops->spmi_read) {
++        st->diag_stage = 1u;
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V759_PON_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V759_PON_STOPPED;
++        }
++        return LILAC_V759_PON_NO_VALID;
++    }
++
++    stage = lilac_v759_pon_read_sample(ops, ctx, &s);
++    st->diag_stage = stage;
++    if (stage != 0u) {
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V759_PON_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V759_PON_STOPPED;
++        }
++        return LILAC_V759_PON_NO_VALID;
++    }
++
++    st->prev_ctrl_sig = lilac_v759_pon_compute_ctrl_sig(&st->sample);
++    st->sample = s;
++    st->bad_streak = 0u;
++    st->has_valid = true;
++    st->poll_ok++;
++    return LILAC_V759_PON_OK;
++}
++
++static inline bool
++lilac_v759_pon_should_log(const struct lilac_v759_pon_state *st)
++{
++    if (!st || st->bypassed || st->stopped || !st->has_valid) return false;
++    if (st->poll_ok == 1u) return true;
++    if (lilac_v759_pon_compute_ctrl_sig(&st->sample) != st->prev_ctrl_sig) return true;
++    if (st->poll_ok >= st->last_logged_poll + LILAC_V759_PON_LOG_EVERY_N) return true;
++    return false;
++}
++
++static inline size_t
++lilac_v759_pon_format_line(struct lilac_v759_pon_state *st,
++                           char out[LILAC_V759_PON_LINE_MAX])
++{
++    int n = 0;
++    if (!st || !out) return 0u;
++    if (st->bypassed) {
++        n = snprintf(out, LILAC_V759_PON_LINE_MAX,
++                     "SWEET PON V759: bypassed=1 arg=sweetpon=0");
++    } else if (st->stopped) {
++        n = snprintf(out, LILAC_V759_PON_LINE_MAX,
++                     "SWEET PON V759: stopped=1 streak=%u inv=%u oob=%u d=%u",
++                     (unsigned)st->bad_streak,
++                     (unsigned)st->invalid_samples,
++                     (unsigned)st->oob_samples,
++                     (unsigned)st->diag_stage);
++    } else if (!st->has_valid) {
++        n = snprintf(out, LILAC_V759_PON_LINE_MAX,
++                     "SWEET PON V759: ok=0 err=no_valid_pon d=%u",
++                     (unsigned)st->diag_stage);
++    } else {
++        char keys_buf[24];
++        (void)lilac_v759_pon_format_keys(st->sample.int_rt_sts, keys_buf, sizeof(keys_buf));
++        n = snprintf(out, LILAC_V759_PON_LINE_MAX,
++                     "SWEET PON V759: ok=1 ptype=%02x psub=%02x rt=%02x pon=%02x warm=%02x poff=%02x flt=%04x off=%02x keys=%s p=%u d=%u",
++                     (unsigned)st->sample.ptype,
++                     (unsigned)st->sample.psub,
++                     (unsigned)st->sample.int_rt_sts,
++                     (unsigned)st->sample.pon_reason1,
++                     (unsigned)st->sample.warm_reset_reason1,
++                     (unsigned)st->sample.poff_reason1,
++                     (unsigned)st->sample.fault_combined,
++                     (unsigned)st->sample.off_reason,
++                     keys_buf,
++                     (unsigned)st->poll_ok,
++                     (unsigned)st->diag_stage);
++        st->last_logged_poll = st->poll_ok;
++    }
++    if (n < 0) {
++        out[0] = '\0';
++        return 0u;
++    }
++    if ((size_t)n >= LILAC_V759_PON_LINE_MAX) {
++        out[LILAC_V759_PON_LINE_MAX - 1u] = '\0';
++        return LILAC_V759_PON_LINE_MAX - 1u;
++    }
++    return (size_t)n;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* LILAC_PMIC_PON_CORE_H */
+diff --git a/iokit/Kernel/arm/test_v759_pon_proto.cpp b/iokit/Kernel/arm/test_v759_pon_proto.cpp
+new file mode 100644
+index 0000000..1229bdc
+--- /dev/null
++++ b/iokit/Kernel/arm/test_v759_pon_proto.cpp
+@@ -0,0 +1,325 @@
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <map>
++
++#include "LilacPmicPonCore.h"
++
++namespace {
++
++int g_pass = 0;
++int g_fail = 0;
++
++#define CHECK(cond)                                                            \
++    do {                                                                       \
++        if (cond) {                                                            \
++            ++g_pass;                                                          \
++        } else {                                                               \
++            ++g_fail;                                                          \
++            std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond);       \
++        }                                                                      \
++    } while (0)
++
++struct FakeSpmi {
++    std::map<uint32_t, uint8_t> regs;
++    uint32_t reads = 0;
++
++    static uint32_t key(uint32_t ppid, uint32_t off) {
++        return (ppid << 16) | (off & 0xffffu);
++    }
++    void set(uint32_t ppid, uint32_t off, uint8_t val) {
++        regs[key(ppid, off)] = val;
++    }
++};
++
++int fake_spmi_read(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out) {
++    auto *f = static_cast<FakeSpmi *>(ctx);
++    if (!f || !out) return -1;
++    f->reads++;
++    auto it = f->regs.find(FakeSpmi::key(ppid, off));
++    if (it == f->regs.end()) return -1;
++    *out = it->second;
++    return 0;
++}
++
++void seed_pon_gen2(FakeSpmi &f, uint8_t ptype, uint8_t psub, uint8_t rt_sts,
++                   uint8_t pon1, uint8_t warm1, uint8_t poff1,
++                   uint8_t off_r, uint8_t flt1, uint8_t flt2, uint8_t s3_r) {
++    f.set(0x008u, 0x04u, ptype);
++    f.set(0x008u, 0x05u, psub);
++    f.set(0x008u, 0x10u, rt_sts);
++    f.set(0x008u, 0xC0u, pon1);
++    f.set(0x008u, 0xC2u, warm1);
++    f.set(0x008u, 0xC5u, poff1);
++    f.set(0x008u, 0xC7u, off_r);
++    f.set(0x008u, 0xC8u, flt1);
++    f.set(0x008u, 0xC9u, flt2);
++    f.set(0x008u, 0xCAu, s3_r);
++}
++
++void seed_nominal(FakeSpmi &f) {
++    f.regs.clear();
++    f.reads = 0;
++    /* Nominal PM8998 PON Gen2:
++       ptype=0x01, psub=0x04 (PON_GEN2_PRIMARY), rt=0x00 (no keys pressed),
++       pon=0x10 (USB_CHG), warm=0x00, poff=0x02 (PS_HOLD), off=0x80 (POFF_SEQ),
++       flt1=0x00, flt2=0x00, s3=0x00 */
++    seed_pon_gen2(f, 0x01u, 0x04u, 0x00u, 0x10u, 0x00u, 0x02u, 0x80u, 0x00u, 0x00u, 0x00u);
++}
++
++void test_allowlist_and_safe_read() {
++    const uint32_t allowed[] = {
++        0x04u, 0x05u, 0x08u, 0x0Au, 0x0Cu, 0x10u,
++        0xC0u, 0xC2u, 0xC5u, 0xC7u, 0xC8u, 0xC9u, 0xCAu
++    };
++    /* Exhaustively verify every offset 0x00..0xFF: ONLY the 13 read-only regs allowed.
++       Specifically blocks ALL IRQ latch/clear/en (0x11..0x1F), S1/S2/WD/PS_HOLD
++       reset/control regs (0x40..0x5F), PULL/DBC/S3/SMPL/TRIGGER/SPARE (0x70..0x8F),
++       and SEC_ACCESS (0xD0..0xFF). */
++    for (uint32_t off = 0u; off <= 0xFFu; ++off) {
++        bool expect = false;
++        for (uint32_t a : allowed) {
++            if (off == a) {
++                expect = true;
++                break;
++            }
++        }
++        CHECK(lilac_v759_pon_reg_allowed(0x008u, off) == expect);
++    }
++
++    /* Non-0x008 PPIDs strictly rejected (including PMI8998 PON 0x208, RRADC 0x245) */
++    const uint32_t bad_ppids[] = {
++        0x000u, 0x001u, 0x007u, 0x009u, 0x031u, 0x208u, 0x210u, 0x245u, 0x999u
++    };
++    for (uint32_t bp : bad_ppids) {
++        CHECK(!lilac_v759_pon_reg_allowed(bp, 0x04u));
++        CHECK(!lilac_v759_pon_reg_allowed(bp, 0x10u));
++        CHECK(!lilac_v759_pon_reg_allowed(bp, 0xC0u));
++        CHECK(!lilac_v759_pon_reg_allowed(bp, 0xC8u));
++    }
++
++    FakeSpmi f;
++    seed_nominal(f);
++    lilac_v759_pon_ops ops{ fake_spmi_read };
++    uint8_t dummy = 0u;
++
++    /* Explicitly verify dangerous PON control/reset/watchdog/IRQ-clear/SEC_ACCESS regs
++       return -1 with ZERO SPMI reads */
++    const uint32_t dangerous[] = {
++        0x11u, 0x14u, 0x15u, 0x18u, 0x19u,
++        0x40u, 0x41u, 0x42u, 0x43u, 0x44u, 0x45u, 0x46u, 0x47u,
++        0x48u, 0x49u, 0x4Au, 0x4Bu,
++        0x54u, 0x55u, 0x56u, 0x57u, 0x5Au, 0x5Bu,
++        0x70u, 0x71u, 0x74u, 0x75u, 0x7Fu, 0x80u, 0x8Eu, 0x8Fu,
++        0xD0u, 0xD1u, 0xFFu
++    };
++    for (uint32_t d : dangerous) {
++        CHECK(lilac_v759_pon_safe_read(&ops, &f, 0x008u, d, &dummy) == -1);
++    }
++    CHECK(lilac_v759_pon_safe_read(&ops, &f, 0x208u, 0x04u, &dummy) == -1);
++    CHECK(lilac_v759_pon_safe_read(&ops, &f, 0x245u, 0x10u, &dummy) == -1);
++    CHECK(f.reads == 0u);
++    CHECK(lilac_v759_pon_safe_read(&ops, &f, 0x008u, 0x04u, nullptr) == -1);
++    CHECK(lilac_v759_pon_safe_read(nullptr, &f, 0x008u, 0x04u, &dummy) == -1);
++}
++
++void test_gen2_reason_and_key_decoding() {
++    CHECK(!lilac_v759_pon_is_gen2(0x01u));
++    CHECK(!lilac_v759_pon_is_gen2(0x02u));
++    CHECK(!lilac_v759_pon_is_gen2(0x03u));
++    CHECK(lilac_v759_pon_is_gen2(0x04u));
++    CHECK(lilac_v759_pon_is_gen2(0x05u));
++
++    CHECK(std::strcmp(lilac_v759_pon_primary_reason_name(0x80u), "kpdpwr") == 0);
++    CHECK(std::strcmp(lilac_v759_pon_primary_reason_name(0x40u), "cblpwr") == 0);
++    CHECK(std::strcmp(lilac_v759_pon_primary_reason_name(0x20u), "pon1") == 0);
++    CHECK(std::strcmp(lilac_v759_pon_primary_reason_name(0x10u), "usb") == 0);
++    CHECK(std::strcmp(lilac_v759_pon_primary_reason_name(0x08u), "dc") == 0);
++    CHECK(std::strcmp(lilac_v759_pon_primary_reason_name(0x04u), "rtc") == 0);
++    CHECK(std::strcmp(lilac_v759_pon_primary_reason_name(0x02u), "smpl") == 0);
++    CHECK(std::strcmp(lilac_v759_pon_primary_reason_name(0x01u), "hard_rst") == 0);
++    CHECK(std::strcmp(lilac_v759_pon_primary_reason_name(0x00u), "none") == 0);
++
++    char kbuf[24];
++    CHECK(lilac_v759_pon_format_keys(0x00u, kbuf, sizeof(kbuf)) == 4u);
++    CHECK(std::strcmp(kbuf, "none") == 0);
++    CHECK(lilac_v759_pon_format_keys(0x01u, kbuf, sizeof(kbuf)) == 3u);
++    CHECK(std::strcmp(kbuf, "pwr") == 0);
++    CHECK(lilac_v759_pon_format_keys(0x03u, kbuf, sizeof(kbuf)) == 7u);
++    CHECK(std::strcmp(kbuf, "pwr+vol") == 0);
++    CHECK(lilac_v759_pon_format_keys(0x37u, kbuf, sizeof(kbuf)) == 19u);
++    CHECK(std::strcmp(kbuf, "pwr+vol+cbl+rbk+cbk") == 0);
++    CHECK(lilac_v759_pon_format_keys(0x01u, nullptr, 8u) == 0u);
++    CHECK(lilac_v759_pon_format_keys(0x01u, kbuf, 0u) == 0u);
++
++    /* Gen1 fallback path (psub=0x01) reads 0x08/0x0A/0x0C without touching Gen2 regs */
++    FakeSpmi f;
++    f.set(0x008u, 0x04u, 0x01u);
++    f.set(0x008u, 0x05u, 0x01u);
++    f.set(0x008u, 0x10u, 0x02u);
++    f.set(0x008u, 0x08u, 0x80u);
++    f.set(0x008u, 0x0Au, 0x01u);
++    f.set(0x008u, 0x0Cu, 0x02u);
++    lilac_v759_pon_ops ops{ fake_spmi_read };
++    lilac_v759_pon_state st;
++    lilac_v759_pon_init(&st, true);
++    CHECK(lilac_v759_pon_poll_step(&st, &ops, &f) == LILAC_V759_PON_OK);
++    CHECK(!st.sample.is_gen2);
++    CHECK(st.sample.pon_reason1 == 0x80u && st.sample.warm_reset_reason1 == 0x01u && st.sample.poff_reason1 == 0x02u);
++    CHECK(st.sample.fault_combined == 0u && st.sample.off_reason == 0u);
++    CHECK(st.sample.key_resin && !st.sample.key_kpdpwr);
++    CHECK(f.reads == 6u);
++}
++
++void test_nominal_change_periodic_and_bounds() {
++    FakeSpmi f;
++    seed_nominal(f);
++    lilac_v759_pon_ops ops{ fake_spmi_read };
++    lilac_v759_pon_state st;
++    lilac_v759_pon_init(&st, true);
++
++    CHECK(lilac_v759_pon_poll_step(&st, &ops, &f) == LILAC_V759_PON_OK);
++    CHECK(st.has_valid && st.poll_ok == 1u && st.diag_stage == 0u);
++    CHECK(st.sample.valid && st.sample.is_gen2);
++    CHECK(st.sample.off_poff_seq && !st.sample.off_fault_seq && !st.sample.off_s3_seq);
++    CHECK(!st.sample.key_kpdpwr && !st.sample.key_resin && !st.sample.key_cblpwr);
++    CHECK(f.reads == 10u);
++    CHECK(lilac_v759_pon_should_log(&st));
++
++    char line[LILAC_V759_PON_LINE_MAX];
++    size_t len = lilac_v759_pon_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V759_PON_LINE_MAX);
++    CHECK(std::strcmp(line,
++        "SWEET PON V759: ok=1 ptype=01 psub=04 rt=00 pon=10 warm=00 poff=02 flt=0000 off=80 keys=none p=1 d=0") == 0);
++
++    /* Unchanged state suppresses logging until 6th periodic poll */
++    for (int i = 0; i < 5; ++i) {
++        CHECK(lilac_v759_pon_poll_step(&st, &ops, &f) == LILAC_V759_PON_OK);
++        CHECK(!lilac_v759_pon_should_log(&st));
++    }
++    CHECK(lilac_v759_pon_poll_step(&st, &ops, &f) == LILAC_V759_PON_OK);
++    CHECK(lilac_v759_pon_should_log(&st));
++    len = lilac_v759_pon_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V759_PON_LINE_MAX);
++    CHECK(std::strstr(line, "p=7 d=0") != nullptr);
++
++    /* Key press + fault bits change triggers immediate log */
++    seed_pon_gen2(f, 0x01u, 0x04u, 0x03u, 0x80u, 0x02u, 0x02u, 0xC0u, 0x12u, 0x34u, 0x01u);
++    CHECK(lilac_v759_pon_poll_step(&st, &ops, &f) == LILAC_V759_PON_OK);
++    CHECK(st.sample.key_kpdpwr && st.sample.key_resin);
++    CHECK(st.sample.fault_combined == 0x3412u);
++    CHECK(st.sample.off_poff_seq && st.sample.off_fault_seq);
++    CHECK(lilac_v759_pon_should_log(&st));
++    len = lilac_v759_pon_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V759_PON_LINE_MAX);
++    CHECK(std::strcmp(line,
++        "SWEET PON V759: ok=1 ptype=01 psub=04 rt=03 pon=80 warm=02 poff=02 flt=3412 off=c0 keys=pwr+vol p=8 d=0") == 0);
++
++    /* Worst-case line length strictly < 180 B */
++    seed_pon_gen2(f, 0xFEu, 0xFEu, 0x37u, 0xFFu, 0xFFu, 0xFFu, 0xE0u, 0xFFu, 0xFFu, 0xFFu);
++    st.poll_ok = 999999999u;
++    CHECK(lilac_v759_pon_poll_step(&st, &ops, &f) == LILAC_V759_PON_OK);
++    len = lilac_v759_pon_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V759_PON_LINE_MAX);
++    CHECK(std::strstr(line, "keys=pwr+vol+cbl+rbk+cbk p=1000000000 d=0") != nullptr);
++}
++
++void test_diag_stages_and_fail_closed() {
++    FakeSpmi f;
++    lilac_v759_pon_ops ops{ fake_spmi_read };
++    lilac_v759_pon_state st;
++    lilac_v759_pon_init(&st, true);
++
++    /* Stage 1: ptype missing */
++    CHECK(lilac_v759_pon_poll_step(&st, &ops, &f) == LILAC_V759_PON_NO_VALID);
++    CHECK(st.diag_stage == 1u && st.bad_streak == 1u && !st.stopped);
++
++    char line[LILAC_V759_PON_LINE_MAX];
++    size_t len = lilac_v759_pon_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V759_PON_LINE_MAX);
++    CHECK(std::strstr(line, "ok=0 err=no_valid_pon d=1") != nullptr);
++
++    /* Stage 2: psub missing */
++    f.set(0x008u, 0x04u, 0x01u);
++    CHECK(lilac_v759_pon_poll_step(&st, &ops, &f) == LILAC_V759_PON_NO_VALID);
++    CHECK(st.diag_stage == 2u && st.bad_streak == 2u && !st.stopped);
++
++    /* Stage 3: invalid ptype=0xff -> 3rd consecutive fault -> STOPPED */
++    f.set(0x008u, 0x04u, 0xFFu);
++    f.set(0x008u, 0x05u, 0x04u);
++    CHECK(lilac_v759_pon_poll_step(&st, &ops, &f) == LILAC_V759_PON_STOPPED);
++    CHECK(st.diag_stage == 3u && st.stopped && st.bad_streak == 3u && st.invalid_samples == 3u);
++    CHECK(!lilac_v759_pon_should_log(&st));
++
++    len = lilac_v759_pon_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V759_PON_LINE_MAX);
++    CHECK(std::strstr(line, "stopped=1 streak=3 inv=3 oob=0 d=3") != nullptr);
++
++    /* Once stopped, 0 further SPMI reads */
++    seed_nominal(f);
++    uint32_t reads_before = f.reads;
++    CHECK(lilac_v759_pon_poll_step(&st, &ops, &f) == LILAC_V759_PON_STOPPED);
++    CHECK(f.reads == reads_before);
++
++    /* Stages 4, 5, 6 on fresh state */
++    lilac_v759_pon_init(&st, true);
++    f.regs.clear();
++    f.set(0x008u, 0x04u, 0x01u);
++    f.set(0x008u, 0x05u, 0x04u);
++    CHECK(lilac_v759_pon_poll_step(&st, &ops, &f) == LILAC_V759_PON_NO_VALID);
++    CHECK(st.diag_stage == 4u);
++
++    f.set(0x008u, 0x10u, 0x00u);
++    CHECK(lilac_v759_pon_poll_step(&st, &ops, &f) == LILAC_V759_PON_NO_VALID);
++    CHECK(st.diag_stage == 5u);
++
++    /* Stage 6: dead-bus all-0xff */
++    seed_pon_gen2(f, 0x01u, 0x04u, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu);
++    CHECK(lilac_v759_pon_poll_step(&st, &ops, &f) == LILAC_V759_PON_STOPPED);
++    CHECK(st.diag_stage == 6u && st.stopped);
++}
++
++void test_bypass_and_null_safety() {
++    FakeSpmi f;
++    seed_nominal(f);
++    lilac_v759_pon_ops ops{ fake_spmi_read };
++    lilac_v759_pon_state st;
++    lilac_v759_pon_init(&st, false);
++
++    CHECK(st.bypassed);
++    CHECK(lilac_v759_pon_poll_step(&st, &ops, &f) == LILAC_V759_PON_BYPASSED);
++    CHECK(f.reads == 0u);
++    CHECK(!lilac_v759_pon_should_log(&st));
++
++    char line[LILAC_V759_PON_LINE_MAX];
++    size_t len = lilac_v759_pon_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V759_PON_LINE_MAX);
++    CHECK(std::strcmp(line, "SWEET PON V759: bypassed=1 arg=sweetpon=0") == 0);
++
++    /* Null pointer safety */
++    lilac_v759_pon_init(nullptr, true);
++    CHECK(lilac_v759_pon_poll_step(nullptr, &ops, &f) == LILAC_V759_PON_NO_VALID);
++    CHECK(!lilac_v759_pon_should_log(nullptr));
++    CHECK(lilac_v759_pon_format_line(nullptr, line) == 0u);
++    CHECK(lilac_v759_pon_format_line(&st, nullptr) == 0u);
++    CHECK(lilac_v759_pon_compute_ctrl_sig(nullptr) == 0u);
++
++    /* Null ops fail-closed after 3 faults */
++    lilac_v759_pon_init(&st, true);
++    CHECK(lilac_v759_pon_poll_step(&st, nullptr, nullptr) == LILAC_V759_PON_NO_VALID);
++    CHECK(lilac_v759_pon_poll_step(&st, nullptr, nullptr) == LILAC_V759_PON_NO_VALID);
++    CHECK(lilac_v759_pon_poll_step(&st, nullptr, nullptr) == LILAC_V759_PON_STOPPED);
++    CHECK(st.stopped);
++}
++
++} // namespace
++
++int main() {
++    test_allowlist_and_safe_read();
++    test_gen2_reason_and_key_decoding();
++    test_nominal_change_periodic_and_bounds();
++    test_diag_stages_and_fail_closed();
++    test_bypass_and_null_safety();
++    std::printf("v759_pon_proto: pass=%d fail=%d\n", g_pass, g_fail);
++    return g_fail == 0 ? 0 : 1;
++}
