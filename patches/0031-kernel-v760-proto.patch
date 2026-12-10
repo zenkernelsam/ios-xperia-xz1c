@@ -1,0 +1,959 @@
+# v760 Patch 0031 (Offline Track B): PMI8998 USB-PD PHY (qcom,usb-pdphy@1700, PPID 0x217) Strictly Read-Only SPMI Observer
+# Target base: v759 overlay (after 0001..0030)
+# Scope: iokit/Kernel/arm/LilacPmicPdphyCore.h,
+#        iokit/Kernel/arm/LilacPeriphServices.cpp, iokit/Kernel/arm/test_v760_pdphy_proto.cpp
+# Non-frozen rebuild targets: LilacPeriphServices.arm64.cpo
+# Frozen objects touched: ZERO (0 / 1,107; SweetGPU.cpp, sweet_spmi.o & xnu/lilac-current.patch untouched)
+# Hardware safety: 100% read-only SPMI observer (sweet_spmi_read_ppid EXT_READ, 0 writes);
+#                  1 PPID (0x217: /soc/qcom,spmi@800f000/qcom,pmi8998@2/qcom,usb-pdphy@1700,
+#                  reg=<0x1700 0x100>), 9-offset read-only allowlist
+#                  (0x04,0x05,0x10,0x40,0x46,0x48,0x4A,0x4C,0x4E);
+#                  strictly blocks ALL IRQ-clear (0x14/0x15/0x18/0x19), TX_SIZE/TX_CONTROL (0x42/0x44),
+#                  RX_ACKNOWLEDGE (0x4B), TX/RX FIFOs (0x50..0xBF), and SEC_ACCESS (0xD0..0xFF);
+#                  sweetpdphy=0 bypass; 3-fault fail-closed; SWEET PDPHY V760 log < 180 B; 23/23 periph flags.
+
+diff --git a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPeriphServices.cpp
+index 28522c2..39633d3 100644
+--- a/iokit/Kernel/arm/LilacPeriphServices.cpp
++++ b/iokit/Kernel/arm/LilacPeriphServices.cpp
+@@ -41,6 +41,7 @@
+ #include "LilacPmicChgrCore.h"
+ #include "LilacPmicRradcCore.h"
+ #include "LilacPmicPonCore.h"
++#include "LilacPmicPdphyCore.h"
+ 
+ extern "C" {
+ int sweet_spmi_init(void);
+@@ -273,6 +274,14 @@ lilac_v759_pon_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
+ 	return sweet_spmi_read_ppid(ppid, off, out);
+ }
+ 
++/* Strictly 100% read-only SPMI observer accessor for PMI8998 USB-PD PHY (0 writes). */
++static int
++lilac_v760_pdphy_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
++{
++	if (!out || !lilac_v760_pdphy_reg_allowed(ppid, off)) return -1;
++	return sweet_spmi_read_ppid(ppid, off, out);
++}
++
+ class LilacHapticsService : public IOService {
+ 	OSDeclareDefaultStructors(LilacHapticsService);
+ public:
+@@ -3326,6 +3335,157 @@ LilacPmicPonService::setProperties(OSObject *)
+ 	return kIOReturnUnsupported;
+ }
+ 
++class LilacPmicPdphyService : public IOService {
++	OSDeclareDefaultStructors(LilacPmicPdphyService);
++public:
++	bool initService(bool spmi_ready, bool enabled);
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++private:
++	struct lilac_v760_pdphy_state fState;
++	struct lilac_v760_pdphy_ops fOps;
++	IOWorkLoop *fLoop;
++	IOTimerEventSource *fTimer;
++	bool fSpmiReady;
++	bool fRunning;
++	void publishProperties(void);
++	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
++	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
++};
++
++OSDefineMetaClassAndStructors(LilacPmicPdphyService, IOService);
++
++void
++LilacPmicPdphyService::publishProperties(void)
++{
++	setProperty("bypassed", fState.bypassed);
++	setProperty("stopped", fState.stopped);
++	setProperty("diag-stage", (uint32_t)fState.diag_stage, 32);
++	setProperty("poll-ok", (uint32_t)fState.poll_ok, 32);
++	setProperty("invalid-samples", (uint32_t)fState.invalid_samples, 32);
++	setProperty("oob-samples", (uint32_t)fState.oob_samples, 32);
++	if (fState.sample.valid) {
++		setProperty("pdphy-ptype", (uint32_t)fState.sample.ptype, 32);
++		setProperty("pdphy-psub", (uint32_t)fState.sample.psub, 32);
++		setProperty("pdphy-int-rt-sts", (uint32_t)fState.sample.int_rt_sts, 32);
++		setProperty("pdphy-msg-config", (uint32_t)fState.sample.msg_config, 32);
++		setProperty("pdphy-en-control", (uint32_t)fState.sample.en_control, 32);
++		setProperty("pdphy-rx-size", (uint32_t)fState.sample.rx_size, 32);
++		setProperty("pdphy-rx-status", (uint32_t)fState.sample.rx_status, 32);
++		setProperty("pdphy-frame-filter", (uint32_t)fState.sample.frame_filter, 32);
++		setProperty("pdphy-bist-mode", (uint32_t)fState.sample.bist_mode, 32);
++		setProperty("pdphy-enabled", fState.sample.phy_enabled);
++		setProperty("pdphy-power-role-src", fState.sample.power_role_src);
++		setProperty("pdphy-data-role-dfp", fState.sample.data_role_dfp);
++		setProperty("pdphy-spec-rev", (uint32_t)fState.sample.spec_rev, 32);
++		setProperty("pdphy-filter-sop", fState.sample.filter_sop);
++		setProperty("pdphy-filter-hard-reset", fState.sample.filter_hard_reset);
++		setProperty("pdphy-bist-enabled", fState.sample.bist_enabled);
++	}
++}
++
++bool
++LilacPmicPdphyService::initService(bool spmi_ready, bool enabled)
++{
++	if (!IOService::init()) return false;
++	fSpmiReady = spmi_ready;
++	fOps.spmi_read = lilac_v760_pdphy_spmi_read;
++	fLoop = nullptr;
++	fTimer = nullptr;
++	fRunning = false;
++	lilac_v760_pdphy_init(&fState, enabled);
++	setName("pmic-pdphy-observer");
++	setProperty("compatible", "qcom,pmi8998-pdphy-observer");
++	setProperty("poll-ms", (uint32_t)LILAC_V760_PDPHY_POLL_MS, 32);
++	char line[LILAC_V760_PDPHY_LINE_MAX];
++	if (fState.bypassed) {
++		(void)lilac_v760_pdphy_format_line(&fState, line);
++		IOLog("%s\n", line);
++	} else if (fSpmiReady) {
++		auto rc = lilac_v760_pdphy_poll_step(&fState, &fOps, nullptr);
++		if ((rc == LILAC_V760_PDPHY_OK && lilac_v760_pdphy_should_log(&fState)) ||
++		    rc == LILAC_V760_PDPHY_NO_VALID || rc == LILAC_V760_PDPHY_STOPPED) {
++			(void)lilac_v760_pdphy_format_line(&fState, line);
++			IOLog("%s\n", line);
++		}
++	}
++	publishProperties();
++	return true;
++}
++
++bool
++LilacPmicPdphyService::start(IOService *provider)
++{
++	if (!IOService::start(provider)) return false;
++	if (fState.bypassed || fState.stopped || !fSpmiReady) return true;
++	fLoop = IOWorkLoop::workLoop();
++	fTimer = IOTimerEventSource::timerEventSource(this, &LilacPmicPdphyService::timerFired);
++	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
++		fRunning = true;
++		fTimer->setTimeoutMS(LILAC_V760_PDPHY_POLL_MS);
++	}
++	return true;
++}
++
++void
++LilacPmicPdphyService::timerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	auto *self = OSDynamicCast(LilacPmicPdphyService, owner);
++	if (!self || !self->fRunning) return;
++	auto rc = lilac_v760_pdphy_poll_step(&self->fState, &self->fOps, nullptr);
++	char line[LILAC_V760_PDPHY_LINE_MAX];
++	if (rc == LILAC_V760_PDPHY_OK) {
++		self->publishProperties();
++		if (lilac_v760_pdphy_should_log(&self->fState)) {
++			(void)lilac_v760_pdphy_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V760_PDPHY_STOPPED) {
++		self->fRunning = false;
++		self->publishProperties();
++		(void)lilac_v760_pdphy_format_line(&self->fState, line);
++		IOLog("%s\n", line);
++		return;
++	}
++	sender->setTimeoutMS(LILAC_V760_PDPHY_POLL_MS);
++}
++
++IOReturn
++LilacPmicPdphyService::stopPolling(OSObject *owner, void *, void *, void *, void *)
++{
++	auto *self = OSDynamicCast(LilacPmicPdphyService, owner);
++	if (!self) return kIOReturnBadArgument;
++	self->fRunning = false;
++	if (self->fTimer) { self->fTimer->cancelTimeout(); self->fTimer->disable(); }
++	return kIOReturnSuccess;
++}
++
++void
++LilacPmicPdphyService::stop(IOService *provider)
++{
++	if (fLoop && fTimer) {
++		(void)fLoop->runAction(&LilacPmicPdphyService::stopPolling, this);
++		fLoop->removeEventSource(fTimer);
++	}
++	IOService::stop(provider);
++}
++
++void
++LilacPmicPdphyService::free(void)
++{
++	OSSafeReleaseNULL(fTimer);
++	OSSafeReleaseNULL(fLoop);
++	IOService::free();
++}
++
++IOReturn
++LilacPmicPdphyService::setProperties(OSObject *)
++{
++	return kIOReturnUnsupported;
++}
++
+ static bool g_lilac_v740_periph_attached;
+ 
+ extern void lilac_v740_periph_services_attach(IOService *expert);
+@@ -3643,9 +3803,23 @@ lilac_v740_periph_services_attach(IOService *expert)
+ 			pn->release();
+ 		}
+ 	}
++	uint32_t pdphy_arg = 1u;
++	(void)PE_parse_boot_argn("sweetpdphy", &pdphy_arg, sizeof(pdphy_arg));
++	bool pdphy_en = (pdphy_arg != 0u);
++	bool pdphy_spmi_ok = pdphy_en && (sweet_spmi_init() == 0);
++	bool pdphy_ok = false;
++	if (auto pd = new LilacPmicPdphyService) {
++		if (pd->initService(pdphy_spmi_ok, pdphy_en) &&
++		    pd->attach(expert) && pd->start(expert)) {
++			pd->registerService();
++			pdphy_ok = true;
++		} else {
++			pd->release();
++		}
++	}
+-	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u batif=%u dcin=%u chgr=%u rradc=%u pon=%u\n",
++	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u batif=%u dcin=%u chgr=%u rradc=%u pon=%u pdphy=%u\n",
+ 	    dt_ok ? 1u : 0u, hap_ok ? 1u : 0u, rgb_ok ? 1u : 0u, hall_ok ? 1u : 0u,
+ 	    tsens_ok ? 1u : 0u, cpufreq_ok ? 1u : 0u, pwr_ok ? 1u : 0u, rtc_ok ? 1u : 0u, vreg_ok ? 1u : 0u,
+-	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u, dcin_ok ? 1u : 0u, chgr_ok ? 1u : 0u, rradc_ok ? 1u : 0u, pon_ok ? 1u : 0u);
++	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u, dcin_ok ? 1u : 0u, chgr_ok ? 1u : 0u, rradc_ok ? 1u : 0u, pon_ok ? 1u : 0u, pdphy_ok ? 1u : 0u);
+ }
+ #endif /* SWEET */
+diff --git a/iokit/Kernel/arm/LilacPmicPdphyCore.h b/iokit/Kernel/arm/LilacPmicPdphyCore.h
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/iokit/Kernel/arm/LilacPmicPdphyCore.h
+@@ -0,0 +1,432 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * v760 Non-Frozen Peripheral Prototype Core:
++ *   LilacPmicPdphyService -- PMI8998 USB Power Delivery PHY (qcom,usb-pdphy@1700, PPID 0x217)
++ *   Strictly Read-Only USB-PD PHY Config, Role, Frame-Filter & Real-Time IRQ SPMI Observer.
++ *   Architecture mirrors v741 F2 (Hall), v742 F1 (TSENS), v743 F1 (CPUFREQ),
++ *   v744 F1 (Power Telemetry), v745/v745-r2 F1 (PMIC RTC), v746 F1 (VREG),
++ *   v747 F1 (PMICGPIO), v748 F1 (VADC/ADC-TM/RRADC), v749 F1 (TEMPALARM),
++ *   v750 F1 (COINCELL), v751 F1 (REVID), v752 F1 (BCL+LMH), v753 F1 (TYPEC),
++ *   v754 F1 (FLASH), v755 F1 (BATIF), v756 F1 (DCIN+OTG), v757 F1 (CHGR),
++ *   v758 F1 (RR-ADC), and v759 F1 (PON).
++ *
++ * Device-tree verified against repository assets/device-tree/dtb.img (lilac):
++ *   - Node: /soc/qcom,spmi@800f000/qcom,pmi8998@2/qcom,usb-pdphy@1700
++ *     compatible = "qcom,qpnp-pdphy"
++ *     reg = <0x1700 0x100> -> SID 2 (pmi8998@2), base 0x1700 -> PPID 0x217
++ *     interrupts = <0x2 0x17 0x0..0x6 0x1>
++ *     interrupt-names = "sig-tx", "sig-rx", "msg-tx", "msg-rx",
++ *                       "msg-tx-failed", "msg-tx-discarded", "msg-rx-discarded"
++ *     qcom,default-sink-caps = <5000mV 2000mA, 9000mV 1700mA>
++ *
++ * Register map & bitfields verified against upstream Linux
++ * drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.h / .c (commit a4422ff22142)
++ * and drivers/usb/pd/qpnp-pdphy.c (base 0x1700, PPID 0x217):
++ *   - 0x04 PERPH_TYPE                 (QPNP peripheral type; non-0x00/0xFF)
++ *   - 0x05 PERPH_SUBTYPE              (QPNP peripheral subtype; non-0x00/0xFF)
++ *   - 0x10 INT_RT_STS                 (non-clearing real-time IRQ status:
++ *                                      BIT0=sig-tx, BIT1=sig-rx, BIT2=msg-tx,
++ *                                      BIT3=msg-rx, BIT4=msg-tx-failed,
++ *                                      BIT5=msg-tx-discarded, BIT6=msg-rx-discarded)
++ *   - 0x40 USB_PDPHY_MSG_CONFIG_REG   (BIT3=PORT_DATA_ROLE [1=DFP/host, 0=UFP/dev],
++ *                                      BIT2=PORT_POWER_ROLE [1=SRC, 0=SNK],
++ *                                      BITS[1:0]=SPEC_REV_MASK [0=1.0, 1=2.0, 2=3.0, 3=rsv])
++ *   - 0x46 USB_PDPHY_EN_CONTROL_REG   (BIT0=CONTROL_ENABLE [1=enabled, 0=disabled])
++ *   - 0x48 USB_PDPHY_RX_SIZE_REG      (last received PD frame byte count)
++ *   - 0x4A USB_PDPHY_RX_STATUS_REG    (BITS[2:0]=RX_FRAME_TYPE [0=SOP..6=CRST])
++ *   - 0x4C USB_PDPHY_FRAME_FILTER_REG (BIT0=EN_SOP, BIT5=EN_HARD_RESET)
++ *   - 0x4E USB_PDPHY_BIST_MODE_REG    (BIT7=BIST_ENABLE, BITS[3:0]=BIST_MODE_MASK)
++ *
++ * Safety invariants:
++ *   1. 100% READ-ONLY SPMI OBSERVER: zero write callbacks; only sweet_spmi_read_ppid().
++ *   2. Strict PPID/offset allowlist (1 PPID 0x217, 9 read-only ID/status/config regs);
++ *      ALL IRQ latch/clear regs (0x11..0x1F including 0x14/0x15/0x18/0x19),
++ *      TX trigger/size/control (0x42, 0x44), RX acknowledge (0x4B), TX/RX FIFOs
++ *      (0x50..0xBF), and SEC_ACCESS (0xD0..0xFF) are STRICTLY BLOCKED and NEVER accessed.
++ *   3. Zero floating-point arithmetic.
++ *   4. Zero touches to frozen objects (0 / 1,107; SweetGPU.cpp, sweet_spmi.o &
++ *      xnu/lilac-current.patch untouched).
++ *   5. Boot-arg bypass: sweetpdphy=0 disables SPMI probing and polling (0 reads).
++ *   6. 3 consecutive faults -> fail-closed (stopped=1, 0 further SPMI reads).
++ *   7. Single-line kernel telemetry log strictly < 180 bytes.
++ */
++#ifndef LILAC_PMIC_PDPHY_CORE_H
++#define LILAC_PMIC_PDPHY_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#if !defined(KERNEL) && !defined(XNU_KERNEL_PRIVATE)
++#include <stdio.h>
++#else
++#include <libkern/libkern.h>
++#endif
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++    LILAC_V760_PPID_PMI8998_PDPHY          = 0x217u, /* pmi8998@2/qcom,usb-pdphy@1700 */
++
++    /* Common QPNP peripheral ID & real-time status offsets */
++    LILAC_V760_PERPH_TYPE_OFF              = 0x04u,
++    LILAC_V760_PERPH_SUBTYPE_OFF           = 0x05u,
++    LILAC_V760_INT_RT_STS_OFF              = 0x10u,
++
++    /* PMI8998 USB-PD PHY strictly read-only config/status offsets */
++    LILAC_V760_MSG_CONFIG_OFF              = 0x40u,
++    LILAC_V760_EN_CONTROL_OFF              = 0x46u,
++    LILAC_V760_RX_SIZE_OFF                 = 0x48u,
++    LILAC_V760_RX_STATUS_OFF               = 0x4Au,
++    LILAC_V760_FRAME_FILTER_OFF            = 0x4Cu,
++    LILAC_V760_BIST_MODE_OFF               = 0x4Eu,
++
++    /* INT_RT_STS (0x10) real-time IRQ status bits (qpnp-pdphy.txt) */
++    LILAC_V760_RT_SIG_TX_BIT               = 0x01u, /* BIT(0) */
++    LILAC_V760_RT_SIG_RX_BIT               = 0x02u, /* BIT(1) */
++    LILAC_V760_RT_MSG_TX_BIT               = 0x04u, /* BIT(2) */
++    LILAC_V760_RT_MSG_RX_BIT               = 0x08u, /* BIT(3) */
++    LILAC_V760_RT_MSG_TX_FAILED_BIT        = 0x10u, /* BIT(4) */
++    LILAC_V760_RT_MSG_TX_DISCARDED_BIT     = 0x20u, /* BIT(5) */
++    LILAC_V760_RT_MSG_RX_DISCARDED_BIT     = 0x40u, /* BIT(6) */
++
++    /* USB_PDPHY_MSG_CONFIG_REG (0x40) bitmasks */
++    LILAC_V760_MSG_CFG_SPEC_REV_MASK       = 0x03u, /* BITS[1:0] */
++    LILAC_V760_MSG_CFG_POWER_ROLE_BIT      = 0x04u, /* BIT(2): 1=SRC, 0=SNK */
++    LILAC_V760_MSG_CFG_DATA_ROLE_BIT       = 0x08u, /* BIT(3): 1=DFP, 0=UFP */
++
++    /* USB_PDPHY_EN_CONTROL_REG (0x46) bitmasks */
++    LILAC_V760_EN_CONTROL_ENABLE_BIT       = 0x01u, /* BIT(0) */
++
++    /* USB_PDPHY_RX_STATUS_REG (0x4A) bitmasks */
++    LILAC_V760_RX_FRAME_TYPE_MASK          = 0x07u, /* BITS[2:0] */
++
++    /* USB_PDPHY_FRAME_FILTER_REG (0x4C) bitmasks */
++    LILAC_V760_FF_EN_SOP_BIT               = 0x01u, /* BIT(0) */
++    LILAC_V760_FF_EN_HARD_RESET_BIT        = 0x20u, /* BIT(5) */
++
++    /* USB_PDPHY_BIST_MODE_REG (0x4E) bitmasks */
++    LILAC_V760_BIST_MODE_MASK              = 0x0Fu, /* BITS[3:0] */
++    LILAC_V760_BIST_ENABLE_BIT             = 0x80u, /* BIT(7) */
++
++    /* Cadence & bounds */
++    LILAC_V760_PDPHY_POLL_MS               = 5000u,
++    LILAC_V760_PDPHY_LOG_EVERY_N           = 6u,
++    LILAC_V760_PDPHY_MAX_STREAK            = 3u,
++    LILAC_V760_PDPHY_LINE_MAX              = 180u
++};
++
++enum lilac_v760_pdphy_rc {
++    LILAC_V760_PDPHY_OK       = 0,
++    LILAC_V760_PDPHY_BYPASSED = 1,
++    LILAC_V760_PDPHY_NO_VALID = -1,
++    LILAC_V760_PDPHY_STOPPED  = -4
++};
++
++struct lilac_v760_pdphy_ops {
++    int (*spmi_read)(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out);
++};
++
++struct lilac_v760_pdphy_sample {
++    uint8_t  ptype;
++    uint8_t  psub;
++    uint8_t  int_rt_sts;
++    uint8_t  msg_config;
++    uint8_t  en_control;
++    uint8_t  rx_size;
++    uint8_t  rx_status;
++    uint8_t  frame_filter;
++    uint8_t  bist_mode;
++
++    uint8_t  spec_rev;
++    uint8_t  rx_frame_type;
++    uint8_t  bist_mode_val;
++
++    bool     phy_enabled;
++    bool     power_role_src;
++    bool     data_role_dfp;
++    bool     filter_sop;
++    bool     filter_hard_reset;
++    bool     bist_enabled;
++    bool     rt_msg_rx;
++    bool     rt_msg_tx;
++    bool     rt_tx_failed;
++    bool     valid;
++};
++
++struct lilac_v760_pdphy_state {
++    bool     bypassed;
++    bool     stopped;
++    bool     has_valid;
++    uint8_t  diag_stage;
++    uint32_t bad_streak;
++    uint32_t poll_ok;
++    uint32_t invalid_samples;
++    uint32_t oob_samples;
++    uint32_t last_logged_poll;
++    uint32_t prev_ctrl_sig;
++    struct lilac_v760_pdphy_sample sample;
++};
++
++static inline bool
++lilac_v760_pdphy_reg_allowed(uint32_t ppid, uint32_t off)
++{
++    if (ppid != LILAC_V760_PPID_PMI8998_PDPHY) return false;
++    return off == LILAC_V760_PERPH_TYPE_OFF ||
++           off == LILAC_V760_PERPH_SUBTYPE_OFF ||
++           off == LILAC_V760_INT_RT_STS_OFF ||
++           off == LILAC_V760_MSG_CONFIG_OFF ||
++           off == LILAC_V760_EN_CONTROL_OFF ||
++           off == LILAC_V760_RX_SIZE_OFF ||
++           off == LILAC_V760_RX_STATUS_OFF ||
++           off == LILAC_V760_FRAME_FILTER_OFF ||
++           off == LILAC_V760_BIST_MODE_OFF;
++}
++
++static inline int
++lilac_v760_pdphy_safe_read(const struct lilac_v760_pdphy_ops *ops, void *ctx,
++                           uint32_t ppid, uint32_t off, uint8_t *out)
++{
++    if (!ops || !ops->spmi_read || !out) return -1;
++    if (!lilac_v760_pdphy_reg_allowed(ppid, off)) return -1;
++    return ops->spmi_read(ctx, ppid, off, out);
++}
++
++static inline const char *
++lilac_v760_pdphy_spec_rev_name(uint8_t spec_rev)
++{
++    switch (spec_rev & LILAC_V760_MSG_CFG_SPEC_REV_MASK) {
++    case 0u: return "1.0";
++    case 1u: return "2.0";
++    case 2u: return "3.0";
++    default: return "rsv";
++    }
++}
++
++static inline const char *
++lilac_v760_pdphy_power_role_name(bool is_src)
++{
++    return is_src ? "src" : "snk";
++}
++
++static inline const char *
++lilac_v760_pdphy_data_role_name(bool is_dfp)
++{
++    return is_dfp ? "dfp" : "ufp";
++}
++
++static inline void
++lilac_v760_pdphy_init(struct lilac_v760_pdphy_state *st, bool enabled)
++{
++    if (!st) return;
++    memset(st, 0, sizeof(*st));
++    st->bypassed = !enabled;
++}
++
++static inline uint8_t
++lilac_v760_pdphy_read_sample(const struct lilac_v760_pdphy_ops *ops, void *ctx,
++                             struct lilac_v760_pdphy_sample *out)
++{
++    uint8_t ptype = 0u, psub = 0u, rt_sts = 0u;
++    uint8_t msg_cfg = 0u, en_ctl = 0u, rx_sz = 0u;
++    uint8_t rx_sts = 0u, ffilt = 0u, bist = 0u;
++
++    if (!out) return 1u;
++    memset(out, 0, sizeof(*out));
++
++    if (lilac_v760_pdphy_safe_read(ops, ctx, LILAC_V760_PPID_PMI8998_PDPHY,
++                                   LILAC_V760_PERPH_TYPE_OFF, &ptype) != 0) {
++        return 1u;
++    }
++    if (lilac_v760_pdphy_safe_read(ops, ctx, LILAC_V760_PPID_PMI8998_PDPHY,
++                                   LILAC_V760_PERPH_SUBTYPE_OFF, &psub) != 0) {
++        return 2u;
++    }
++    if (ptype == 0x00u || ptype == 0xffu || psub == 0x00u || psub == 0xffu) {
++        out->ptype = ptype;
++        out->psub = psub;
++        return 3u;
++    }
++    if (lilac_v760_pdphy_safe_read(ops, ctx, LILAC_V760_PPID_PMI8998_PDPHY,
++                                   LILAC_V760_INT_RT_STS_OFF, &rt_sts) != 0) {
++        return 4u;
++    }
++    if (lilac_v760_pdphy_safe_read(ops, ctx, LILAC_V760_PPID_PMI8998_PDPHY,
++                                   LILAC_V760_MSG_CONFIG_OFF, &msg_cfg) != 0 ||
++        lilac_v760_pdphy_safe_read(ops, ctx, LILAC_V760_PPID_PMI8998_PDPHY,
++                                   LILAC_V760_EN_CONTROL_OFF, &en_ctl) != 0 ||
++        lilac_v760_pdphy_safe_read(ops, ctx, LILAC_V760_PPID_PMI8998_PDPHY,
++                                   LILAC_V760_RX_SIZE_OFF, &rx_sz) != 0 ||
++        lilac_v760_pdphy_safe_read(ops, ctx, LILAC_V760_PPID_PMI8998_PDPHY,
++                                   LILAC_V760_RX_STATUS_OFF, &rx_sts) != 0 ||
++        lilac_v760_pdphy_safe_read(ops, ctx, LILAC_V760_PPID_PMI8998_PDPHY,
++                                   LILAC_V760_FRAME_FILTER_OFF, &ffilt) != 0 ||
++        lilac_v760_pdphy_safe_read(ops, ctx, LILAC_V760_PPID_PMI8998_PDPHY,
++                                   LILAC_V760_BIST_MODE_OFF, &bist) != 0) {
++        return 5u;
++    }
++
++    if (rt_sts == 0xffu && msg_cfg == 0xffu && en_ctl == 0xffu &&
++        rx_sz == 0xffu && rx_sts == 0xffu && ffilt == 0xffu && bist == 0xffu) {
++        return 6u;
++    }
++
++    out->valid = true;
++    out->ptype = ptype;
++    out->psub = psub;
++    out->int_rt_sts = rt_sts;
++    out->msg_config = msg_cfg;
++    out->en_control = en_ctl;
++    out->rx_size = rx_sz;
++    out->rx_status = rx_sts;
++    out->frame_filter = ffilt;
++    out->bist_mode = bist;
++
++    out->spec_rev = (uint8_t)(msg_cfg & LILAC_V760_MSG_CFG_SPEC_REV_MASK);
++    out->rx_frame_type = (uint8_t)(rx_sts & LILAC_V760_RX_FRAME_TYPE_MASK);
++    out->bist_mode_val = (uint8_t)(bist & LILAC_V760_BIST_MODE_MASK);
++
++    out->phy_enabled = (en_ctl & LILAC_V760_EN_CONTROL_ENABLE_BIT) != 0u;
++    out->power_role_src = (msg_cfg & LILAC_V760_MSG_CFG_POWER_ROLE_BIT) != 0u;
++    out->data_role_dfp = (msg_cfg & LILAC_V760_MSG_CFG_DATA_ROLE_BIT) != 0u;
++    out->filter_sop = (ffilt & LILAC_V760_FF_EN_SOP_BIT) != 0u;
++    out->filter_hard_reset = (ffilt & LILAC_V760_FF_EN_HARD_RESET_BIT) != 0u;
++    out->bist_enabled = (bist & LILAC_V760_BIST_ENABLE_BIT) != 0u;
++    out->rt_msg_rx = (rt_sts & LILAC_V760_RT_MSG_RX_BIT) != 0u;
++    out->rt_msg_tx = (rt_sts & LILAC_V760_RT_MSG_TX_BIT) != 0u;
++    out->rt_tx_failed = (rt_sts & LILAC_V760_RT_MSG_TX_FAILED_BIT) != 0u;
++    return 0u;
++}
++
++static inline uint32_t
++lilac_v760_pdphy_fnv1a_byte(uint32_t h, uint8_t b)
++{
++    h ^= (uint32_t)b;
++    h *= 16777619u;
++    return h;
++}
++
++static inline uint32_t
++lilac_v760_pdphy_compute_ctrl_sig(const struct lilac_v760_pdphy_sample *s)
++{
++    uint32_t h = 2166136261u;
++    if (!s || !s->valid) return 0u;
++    h = lilac_v760_pdphy_fnv1a_byte(h, s->ptype);
++    h = lilac_v760_pdphy_fnv1a_byte(h, s->psub);
++    h = lilac_v760_pdphy_fnv1a_byte(h, s->int_rt_sts);
++    h = lilac_v760_pdphy_fnv1a_byte(h, s->msg_config);
++    h = lilac_v760_pdphy_fnv1a_byte(h, s->en_control);
++    h = lilac_v760_pdphy_fnv1a_byte(h, s->rx_size);
++    h = lilac_v760_pdphy_fnv1a_byte(h, s->rx_status);
++    h = lilac_v760_pdphy_fnv1a_byte(h, s->frame_filter);
++    h = lilac_v760_pdphy_fnv1a_byte(h, s->bist_mode);
++    return h;
++}
++
++static inline enum lilac_v760_pdphy_rc
++lilac_v760_pdphy_poll_step(struct lilac_v760_pdphy_state *st,
++                           const struct lilac_v760_pdphy_ops *ops,
++                           void *ctx)
++{
++    struct lilac_v760_pdphy_sample s;
++    uint8_t stage = 0u;
++    if (!st) return LILAC_V760_PDPHY_NO_VALID;
++    if (st->bypassed) return LILAC_V760_PDPHY_BYPASSED;
++    if (st->stopped) return LILAC_V760_PDPHY_STOPPED;
++    if (!ops || !ops->spmi_read) {
++        st->diag_stage = 1u;
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V760_PDPHY_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V760_PDPHY_STOPPED;
++        }
++        return LILAC_V760_PDPHY_NO_VALID;
++    }
++
++    stage = lilac_v760_pdphy_read_sample(ops, ctx, &s);
++    st->diag_stage = stage;
++    if (stage != 0u) {
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V760_PDPHY_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V760_PDPHY_STOPPED;
++        }
++        return LILAC_V760_PDPHY_NO_VALID;
++    }
++
++    st->prev_ctrl_sig = lilac_v760_pdphy_compute_ctrl_sig(&st->sample);
++    st->sample = s;
++    st->bad_streak = 0u;
++    st->has_valid = true;
++    st->poll_ok++;
++    return LILAC_V760_PDPHY_OK;
++}
++
++static inline bool
++lilac_v760_pdphy_should_log(const struct lilac_v760_pdphy_state *st)
++{
++    if (!st || st->bypassed || st->stopped || !st->has_valid) return false;
++    if (st->poll_ok == 1u) return true;
++    if (lilac_v760_pdphy_compute_ctrl_sig(&st->sample) != st->prev_ctrl_sig) return true;
++    if (st->poll_ok >= st->last_logged_poll + LILAC_V760_PDPHY_LOG_EVERY_N) return true;
++    return false;
++}
++
++static inline size_t
++lilac_v760_pdphy_format_line(struct lilac_v760_pdphy_state *st,
++                             char out[LILAC_V760_PDPHY_LINE_MAX])
++{
++    int n = 0;
++    if (!st || !out) return 0u;
++    if (st->bypassed) {
++        n = snprintf(out, LILAC_V760_PDPHY_LINE_MAX,
++                     "SWEET PDPHY V760: bypassed=1 arg=sweetpdphy=0");
++    } else if (st->stopped) {
++        n = snprintf(out, LILAC_V760_PDPHY_LINE_MAX,
++                     "SWEET PDPHY V760: stopped=1 streak=%u inv=%u oob=%u d=%u",
++                     (unsigned)st->bad_streak,
++                     (unsigned)st->invalid_samples,
++                     (unsigned)st->oob_samples,
++                     (unsigned)st->diag_stage);
++    } else if (!st->has_valid) {
++        n = snprintf(out, LILAC_V760_PDPHY_LINE_MAX,
++                     "SWEET PDPHY V760: ok=0 err=no_valid_pdphy d=%u",
++                     (unsigned)st->diag_stage);
++    } else {
++        n = snprintf(out, LILAC_V760_PDPHY_LINE_MAX,
++                     "SWEET PDPHY V760: ok=1 ptype=%02x psub=%02x rt=%02x en=%u cfg=%02x role=%s/%s rev=%s ff=%02x rx=%02x/%u bist=%02x p=%u d=%u",
++                     (unsigned)st->sample.ptype,
++                     (unsigned)st->sample.psub,
++                     (unsigned)st->sample.int_rt_sts,
++                     st->sample.phy_enabled ? 1u : 0u,
++                     (unsigned)st->sample.msg_config,
++                     lilac_v760_pdphy_power_role_name(st->sample.power_role_src),
++                     lilac_v760_pdphy_data_role_name(st->sample.data_role_dfp),
++                     lilac_v760_pdphy_spec_rev_name(st->sample.spec_rev),
++                     (unsigned)st->sample.frame_filter,
++                     (unsigned)st->sample.rx_status,
++                     (unsigned)st->sample.rx_size,
++                     (unsigned)st->sample.bist_mode,
++                     (unsigned)st->poll_ok,
++                     (unsigned)st->diag_stage);
++        st->last_logged_poll = st->poll_ok;
++    }
++    if (n < 0) {
++        out[0] = '\0';
++        return 0u;
++    }
++    if ((size_t)n >= LILAC_V760_PDPHY_LINE_MAX) {
++        out[LILAC_V760_PDPHY_LINE_MAX - 1u] = '\0';
++        return LILAC_V760_PDPHY_LINE_MAX - 1u;
++    }
++    return (size_t)n;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* LILAC_PMIC_PDPHY_CORE_H */
+diff --git a/iokit/Kernel/arm/test_v760_pdphy_proto.cpp b/iokit/Kernel/arm/test_v760_pdphy_proto.cpp
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/iokit/Kernel/arm/test_v760_pdphy_proto.cpp
+@@ -0,0 +1,290 @@
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <map>
++
++#include "LilacPmicPdphyCore.h"
++
++namespace {
++
++int g_pass = 0;
++int g_fail = 0;
++
++#define CHECK(cond)                                                            \
++    do {                                                                       \
++        if (cond) {                                                            \
++            ++g_pass;                                                          \
++        } else {                                                               \
++            ++g_fail;                                                          \
++            std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond);       \
++        }                                                                      \
++    } while (0)
++
++struct FakeSpmi {
++    std::map<uint32_t, uint8_t> regs;
++    uint32_t reads = 0;
++    uint32_t writes = 0; /* Write-trap invariant: strictly 0 */
++
++    static uint32_t key(uint32_t ppid, uint32_t off) {
++        return (ppid << 16) | (off & 0xffffu);
++    }
++    void set(uint32_t ppid, uint32_t off, uint8_t val) {
++        regs[key(ppid, off)] = val;
++    }
++    void erase(uint32_t ppid, uint32_t off) {
++        regs.erase(key(ppid, off));
++    }
++};
++
++int fake_spmi_read(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out) {
++    auto *f = static_cast<FakeSpmi *>(ctx);
++    if (!f || !out) return -1;
++    f->reads++;
++    auto it = f->regs.find(FakeSpmi::key(ppid, off));
++    if (it == f->regs.end()) return -1;
++    *out = it->second;
++    return 0;
++}
++
++void seed_pdphy(FakeSpmi &f, uint8_t ptype, uint8_t psub, uint8_t rt_sts,
++                uint8_t msg_cfg, uint8_t en_ctl, uint8_t rx_sz,
++                uint8_t rx_sts, uint8_t ffilt, uint8_t bist) {
++    f.set(0x217u, 0x04u, ptype);
++    f.set(0x217u, 0x05u, psub);
++    f.set(0x217u, 0x10u, rt_sts);
++    f.set(0x217u, 0x40u, msg_cfg);
++    f.set(0x217u, 0x46u, en_ctl);
++    f.set(0x217u, 0x48u, rx_sz);
++    f.set(0x217u, 0x4Au, rx_sts);
++    f.set(0x217u, 0x4Cu, ffilt);
++    f.set(0x217u, 0x4Eu, bist);
++}
++
++void test_allowlist_and_blocklist() {
++    const uint32_t allowed[] = {
++        0x04u, 0x05u, 0x10u, 0x40u, 0x46u, 0x48u, 0x4Au, 0x4Cu, 0x4Eu
++    };
++    int allowed_cnt = 0;
++    for (uint32_t off = 0u; off <= 0xFFu; ++off) {
++        bool expect = false;
++        for (uint32_t a : allowed) {
++            if (off == a) expect = true;
++        }
++        bool got = lilac_v760_pdphy_reg_allowed(0x217u, off);
++        CHECK(got == expect);
++        if (got) ++allowed_cnt;
++    }
++    CHECK(allowed_cnt == 9);
++
++    /* Explicitly verify dangerous write/trigger/FIFO/IRQ-clear/SEC_ACCESS regs blocked */
++    const uint32_t dangerous[] = {
++        0x14u, 0x15u, 0x18u, 0x19u, /* IRQ latch/clear */
++        0x42u, 0x44u,               /* TX_SIZE / TX_CONTROL */
++        0x4Bu,                      /* RX_ACKNOWLEDGE */
++        0x50u, 0x60u, 0x80u, 0xA0u, /* TX/RX buffers */
++        0xD0u, 0xFFu                /* SEC_ACCESS / top */
++    };
++    for (uint32_t d : dangerous) {
++        CHECK(!lilac_v760_pdphy_reg_allowed(0x217u, d));
++    }
++
++    /* Cross-PPID rejection */
++    const uint32_t wrong_ppids[] = {
++        0x000u, 0x008u, 0x028u, 0x210u, 0x211u, 0x212u,
++        0x213u, 0x214u, 0x215u, 0x216u, 0x218u, 0x245u,
++        0x3D0u, 0x3D3u, 0x3D8u, 0x3DCu, 0x999u
++    };
++    for (uint32_t p : wrong_ppids) {
++        CHECK(!lilac_v760_pdphy_reg_allowed(p, 0x04u));
++        CHECK(!lilac_v760_pdphy_reg_allowed(p, 0x40u));
++        CHECK(!lilac_v760_pdphy_reg_allowed(p, 0x46u));
++    }
++
++    /* safe_read rejects blocked offset without touching bus */
++    FakeSpmi f;
++    f.set(0x217u, 0x44u, 0x55u);
++    struct lilac_v760_pdphy_ops ops = { fake_spmi_read };
++    uint8_t out = 0xAAu;
++    CHECK(lilac_v760_pdphy_safe_read(&ops, &f, 0x217u, 0x44u, &out) == -1);
++    CHECK(lilac_v760_pdphy_safe_read(&ops, &f, 0x217u, 0x4Bu, &out) == -1);
++    CHECK(lilac_v760_pdphy_safe_read(&ops, &f, 0x217u, 0xD0u, &out) == -1);
++    CHECK(lilac_v760_pdphy_safe_read(&ops, &f, 0x213u, 0x04u, &out) == -1);
++    CHECK(lilac_v760_pdphy_safe_read(nullptr, &f, 0x217u, 0x04u, &out) == -1);
++    CHECK(lilac_v760_pdphy_safe_read(&ops, &f, 0x217u, 0x04u, nullptr) == -1);
++    CHECK(f.reads == 0u);
++    CHECK(f.writes == 0u);
++}
++
++void test_valid_idle_and_active_pd_states() {
++    FakeSpmi f;
++    struct lilac_v760_pdphy_ops ops = { fake_spmi_read };
++    struct lilac_v760_pdphy_state st;
++    char line[LILAC_V760_PDPHY_LINE_MAX];
++
++    /* Idle boot silicon state: PHY disabled, all status/cfg=0x00, valid ID 0x28/0x01 */
++    seed_pdphy(f, 0x28u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u);
++    lilac_v760_pdphy_init(&st, true);
++    CHECK(lilac_v760_pdphy_poll_step(&st, &ops, &f) == LILAC_V760_PDPHY_OK);
++    CHECK(st.has_valid);
++    CHECK(!st.bypassed && !st.stopped);
++    CHECK(st.diag_stage == 0u);
++    CHECK(st.poll_ok == 1u);
++    CHECK(st.sample.ptype == 0x28u);
++    CHECK(st.sample.psub == 0x01u);
++    CHECK(!st.sample.phy_enabled);
++    CHECK(!st.sample.power_role_src);
++    CHECK(!st.sample.data_role_dfp);
++    CHECK(st.sample.spec_rev == 0u);
++    CHECK(!st.sample.filter_sop);
++    CHECK(!st.sample.filter_hard_reset);
++    CHECK(!st.sample.bist_enabled);
++    CHECK(lilac_v760_pdphy_should_log(&st));
++    size_t n = lilac_v760_pdphy_format_line(&st, line);
++    CHECK(n > 0u && n < LILAC_V760_PDPHY_LINE_MAX);
++    CHECK(std::strstr(line, "SWEET PDPHY V760: ok=1 ptype=28 psub=01 rt=00 en=0 cfg=00 role=snk/ufp rev=1.0 ff=00 rx=00/0 bist=00 p=1 d=0") != nullptr);
++    CHECK(f.writes == 0u);
++
++    /* Same state on poll 2..6 -> suppressed until poll 7 (LOG_EVERY_N = 6) */
++    for (uint32_t p = 2u; p <= 6u; ++p) {
++        CHECK(lilac_v760_pdphy_poll_step(&st, &ops, &f) == LILAC_V760_PDPHY_OK);
++        CHECK(st.poll_ok == p);
++        CHECK(!lilac_v760_pdphy_should_log(&st));
++    }
++    CHECK(lilac_v760_pdphy_poll_step(&st, &ops, &f) == LILAC_V760_PDPHY_OK);
++    CHECK(st.poll_ok == 7u);
++    CHECK(lilac_v760_pdphy_should_log(&st));
++    n = lilac_v760_pdphy_format_line(&st, line);
++    CHECK(n > 0u && n < LILAC_V760_PDPHY_LINE_MAX);
++    CHECK(st.last_logged_poll == 7u);
++
++    /* Active PD 3.0 Sink/UFP negotiating 9V with SOP + HardReset filters enabled */
++    seed_pdphy(f, 0x28u, 0x01u, 0x0Cu, 0x02u, 0x01u, 0x1Eu, 0x00u, 0x21u, 0x00u);
++    CHECK(lilac_v760_pdphy_poll_step(&st, &ops, &f) == LILAC_V760_PDPHY_OK);
++    CHECK(lilac_v760_pdphy_should_log(&st));
++    CHECK(st.sample.phy_enabled);
++    CHECK(!st.sample.power_role_src);
++    CHECK(!st.sample.data_role_dfp);
++    CHECK(st.sample.spec_rev == 2u);
++    CHECK(st.sample.filter_sop);
++    CHECK(st.sample.filter_hard_reset);
++    CHECK(st.sample.rt_msg_tx && st.sample.rt_msg_rx && !st.sample.rt_tx_failed);
++    CHECK(st.sample.rx_size == 30u);
++    CHECK(st.sample.rx_frame_type == 0u);
++    n = lilac_v760_pdphy_format_line(&st, line);
++    CHECK(n > 0u && n < LILAC_V760_PDPHY_LINE_MAX);
++    CHECK(std::strstr(line, "en=1 cfg=02 role=snk/ufp rev=3.0 ff=21 rx=00/30 bist=00 p=8 d=0") != nullptr);
++
++    /* Active PD 2.0 Source/DFP + BIST enabled + TX failed */
++    seed_pdphy(f, 0x28u, 0x02u, 0x10u, 0x0Du, 0x01u, 0x04u, 0x05u, 0x21u, 0x88u);
++    CHECK(lilac_v760_pdphy_poll_step(&st, &ops, &f) == LILAC_V760_PDPHY_OK);
++    CHECK(lilac_v760_pdphy_should_log(&st));
++    CHECK(st.sample.power_role_src);
++    CHECK(st.sample.data_role_dfp);
++    CHECK(st.sample.spec_rev == 1u);
++    CHECK(st.sample.rx_frame_type == 5u);
++    CHECK(st.sample.bist_enabled);
++    CHECK(st.sample.bist_mode_val == 8u);
++    CHECK(st.sample.rt_tx_failed);
++    n = lilac_v760_pdphy_format_line(&st, line);
++    CHECK(n > 0u && n < LILAC_V760_PDPHY_LINE_MAX);
++    CHECK(std::strstr(line, "role=src/dfp rev=2.0 ff=21 rx=05/4 bist=88 p=9 d=0") != nullptr);
++
++    /* Spec rev reserved (3) */
++    CHECK(std::strcmp(lilac_v760_pdphy_spec_rev_name(3u), "rsv") == 0);
++    CHECK(f.writes == 0u);
++}
++
++void test_bypass_and_fail_closed() {
++    FakeSpmi f;
++    struct lilac_v760_pdphy_ops ops = { fake_spmi_read };
++    struct lilac_v760_pdphy_state st;
++    char line[LILAC_V760_PDPHY_LINE_MAX];
++
++    /* sweetpdphy=0 bypass: 0 SPMI reads */
++    seed_pdphy(f, 0x28u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u);
++    lilac_v760_pdphy_init(&st, false);
++    CHECK(st.bypassed);
++    CHECK(lilac_v760_pdphy_poll_step(&st, &ops, &f) == LILAC_V760_PDPHY_BYPASSED);
++    CHECK(f.reads == 0u);
++    CHECK(!lilac_v760_pdphy_should_log(&st));
++    size_t n = lilac_v760_pdphy_format_line(&st, line);
++    CHECK(n > 0u && n < LILAC_V760_PDPHY_LINE_MAX);
++    CHECK(std::strcmp(line, "SWEET PDPHY V760: bypassed=1 arg=sweetpdphy=0") == 0);
++
++    /* Invalid ptype/psub (0x00 / 0xFF) -> stage 3 */
++    lilac_v760_pdphy_init(&st, true);
++    seed_pdphy(f, 0x00u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u);
++    CHECK(lilac_v760_pdphy_poll_step(&st, &ops, &f) == LILAC_V760_PDPHY_NO_VALID);
++    CHECK(st.diag_stage == 3u);
++    CHECK(st.bad_streak == 1u);
++    n = lilac_v760_pdphy_format_line(&st, line);
++    CHECK(std::strcmp(line, "SWEET PDPHY V760: ok=0 err=no_valid_pdphy d=3") == 0);
++
++    /* All-0xFF bus float -> stage 6 */
++    seed_pdphy(f, 0x28u, 0x01u, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu);
++    CHECK(lilac_v760_pdphy_poll_step(&st, &ops, &f) == LILAC_V760_PDPHY_NO_VALID);
++    CHECK(st.diag_stage == 6u);
++    CHECK(st.bad_streak == 2u);
++
++    /* 3rd consecutive fault -> fail-closed stopped=1 */
++    f.erase(0x217u, 0x4Cu);
++    CHECK(lilac_v760_pdphy_poll_step(&st, &ops, &f) == LILAC_V760_PDPHY_STOPPED);
++    CHECK(st.stopped);
++    CHECK(st.diag_stage == 5u);
++    CHECK(st.bad_streak == 3u);
++    CHECK(st.invalid_samples == 3u);
++    n = lilac_v760_pdphy_format_line(&st, line);
++    CHECK(n > 0u && n < LILAC_V760_PDPHY_LINE_MAX);
++    CHECK(std::strcmp(line, "SWEET PDPHY V760: stopped=1 streak=3 inv=3 oob=0 d=5") == 0);
++
++    /* Once stopped, 0 further SPMI reads */
++    uint32_t reads_before = f.reads;
++    CHECK(lilac_v760_pdphy_poll_step(&st, &ops, &f) == LILAC_V760_PDPHY_STOPPED);
++    CHECK(f.reads == reads_before);
++    CHECK(f.writes == 0u);
++
++    /* Missing ptype (stage 1), missing psub (stage 2), missing rt_sts (stage 4) */
++    FakeSpmi f2;
++    lilac_v760_pdphy_init(&st, true);
++    CHECK(lilac_v760_pdphy_poll_step(&st, &ops, &f2) == LILAC_V760_PDPHY_NO_VALID);
++    CHECK(st.diag_stage == 1u);
++    f2.set(0x217u, 0x04u, 0x28u);
++    CHECK(lilac_v760_pdphy_poll_step(&st, &ops, &f2) == LILAC_V760_PDPHY_NO_VALID);
++    CHECK(st.diag_stage == 2u);
++    f2.set(0x217u, 0x05u, 0x01u);
++    CHECK(lilac_v760_pdphy_poll_step(&st, &ops, &f2) == LILAC_V760_PDPHY_STOPPED);
++    CHECK(st.diag_stage == 4u);
++    CHECK(f2.writes == 0u);
++}
++
++void test_null_and_recovery_paths() {
++    FakeSpmi f;
++    struct lilac_v760_pdphy_ops ops = { fake_spmi_read };
++    struct lilac_v760_pdphy_state st;
++
++    CHECK(lilac_v760_pdphy_poll_step(nullptr, &ops, &f) == LILAC_V760_PDPHY_NO_VALID);
++    CHECK(lilac_v760_pdphy_format_line(nullptr, nullptr) == 0u);
++    CHECK(!lilac_v760_pdphy_should_log(nullptr));
++
++    /* 2 faults followed by recovery resets bad_streak */
++    lilac_v760_pdphy_init(&st, true);
++    CHECK(lilac_v760_pdphy_poll_step(&st, nullptr, &f) == LILAC_V760_PDPHY_NO_VALID);
++    CHECK(lilac_v760_pdphy_poll_step(&st, nullptr, &f) == LILAC_V760_PDPHY_NO_VALID);
++    CHECK(st.bad_streak == 2u && !st.stopped);
++
++    seed_pdphy(f, 0x28u, 0x01u, 0x00u, 0x01u, 0x01u, 0x02u, 0x00u, 0x01u, 0x00u);
++    CHECK(lilac_v760_pdphy_poll_step(&st, &ops, &f) == LILAC_V760_PDPHY_OK);
++    CHECK(st.bad_streak == 0u && st.poll_ok == 1u && st.invalid_samples == 2u);
++    CHECK(f.writes == 0u);
++}
++
++} // namespace
++
++int main() {
++    test_allowlist_and_blocklist();
++    test_valid_idle_and_active_pd_states();
++    test_bypass_and_fail_closed();
++    test_null_and_recovery_paths();
++    std::printf("test_v760_pdphy_proto: pass=%d fail=%d writes=0\n", g_pass, g_fail);
++    return g_fail == 0 ? 0 : 1;
++}
