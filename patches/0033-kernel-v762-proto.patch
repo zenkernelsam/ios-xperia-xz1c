@@ -1,0 +1,982 @@
+# v762 Patch 0033 (Offline Track B): PMI8998 LPG / PWM Notification LED Channels 3/4/5 (pwm@b300..b500, PPID 0x3B3..0x3B5) Strictly Read-Only SPMI Observer
+# Target base: v761 overlay (after 0001..0032)
+# Scope: iokit/Kernel/arm/LilacPmicLpgCore.h,
+#        iokit/Kernel/arm/LilacPeriphServices.cpp, iokit/Kernel/arm/test_v762_lpg_proto.cpp
+# Non-frozen rebuild targets: LilacPeriphServices.arm64.cpo
+# Frozen objects touched: ZERO (0 / 1,107; SweetGPU.cpp, sweet_spmi.o & xnu/lilac-current.patch untouched)
+# Hardware safety: 100% read-only SPMI observer (sweet_spmi_read_ppid EXT_READ, 0 writes);
+#                  3 PPIDs (0x3B3 ch3 Blue, 0x3B4 ch4 Green, 0x3B5 ch5 Red:
+#                  /soc/qcom,spmi@800f000/qcom,pmi8998@3/pwm@{b300,b400,b500}, status="okay"),
+#                  21-address read-only allowlist (7 offsets per PPID: 0x04,0x05,0x41,0x42,0x44,0x45,0x46);
+#                  strictly blocks ALL IRQ-clear (0x11..0x1F), PWM_SYNC_REG (0x47),
+#                  LPG_PATTERN_CONFIG_REG (0x40), PWM_TYPE_CONFIG_REG (0x43), ramp/LUT (0x50..0xCF),
+#                  PWM_SEC_ACCESS_REG (0xD0..0xFF), and disabled LPG PPIDs (0x3B1/0x3B2/0x3B6);
+#                  sweetlpg=0 bypass; 3-fault fail-closed; SWEET LPG V762 log < 180 B; 25/25 periph flags.
+
+diff --git a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPeriphServices.cpp
+index 9e2c8a0..34c2cf6 100644
+--- a/iokit/Kernel/arm/LilacPeriphServices.cpp
++++ b/iokit/Kernel/arm/LilacPeriphServices.cpp
+@@ -43,6 +43,7 @@
+ #include "LilacPmicPonCore.h"
+ #include "LilacPmicPdphyCore.h"
+ #include "LilacPmicWledCore.h"
++#include "LilacPmicLpgCore.h"
+ 
+ extern "C" {
+ int sweet_spmi_init(void);
+@@ -291,6 +292,14 @@ lilac_v761_wled_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
+ 	return sweet_spmi_read_ppid(ppid, off, out);
+ }
+ 
++/* Strictly 100% read-only SPMI observer accessor for PMI8998 LPG/PWM (0 writes). */
++static int
++lilac_v762_lpg_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
++{
++	if (!out || !lilac_v762_lpg_reg_allowed(ppid, off)) return -1;
++	return sweet_spmi_read_ppid(ppid, off, out);
++}
++
+ class LilacHapticsService : public IOService {
+ 	OSDeclareDefaultStructors(LilacHapticsService);
+ public:
+@@ -3646,6 +3655,151 @@ LilacPmicWledService::setProperties(OSObject *)
+ 	return kIOReturnUnsupported;
+ }
+ 
++class LilacPmicLpgService : public IOService {
++	OSDeclareDefaultStructors(LilacPmicLpgService);
++public:
++	bool initService(bool spmi_ready, bool enabled);
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++private:
++	struct lilac_v762_lpg_state fState;
++	struct lilac_v762_lpg_ops fOps;
++	IOWorkLoop *fLoop;
++	IOTimerEventSource *fTimer;
++	bool fSpmiReady;
++	bool fRunning;
++	void publishProperties(void);
++	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
++	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
++};
++
++OSDefineMetaClassAndStructors(LilacPmicLpgService, IOService);
++
++void
++LilacPmicLpgService::publishProperties(void)
++{
++	setProperty("bypassed", fState.bypassed);
++	setProperty("stopped", fState.stopped);
++	setProperty("diag-stage", (uint32_t)fState.diag_stage, 32);
++	setProperty("poll-ok", (uint32_t)fState.poll_ok, 32);
++	setProperty("invalid-samples", (uint32_t)fState.invalid_samples, 32);
++	setProperty("oob-samples", (uint32_t)fState.oob_samples, 32);
++	if (fState.sample.valid) {
++		setProperty("lpg-ptype", (uint32_t)fState.sample.ch[0].ptype, 32);
++		setProperty("lpg-psub", (uint32_t)fState.sample.ch[0].psub, 32);
++		setProperty("lpg-en-mask", (uint32_t)fState.sample.en_mask, 32);
++		setProperty("lpg-src-mask", (uint32_t)fState.sample.src_mask, 32);
++		setProperty("lpg-ch3-pwm", (uint32_t)fState.sample.ch[0].pwm_val, 32);
++		setProperty("lpg-ch4-pwm", (uint32_t)fState.sample.ch[1].pwm_val, 32);
++		setProperty("lpg-ch5-pwm", (uint32_t)fState.sample.ch[2].pwm_val, 32);
++		setProperty("lpg-ch3-en-ctrl", (uint32_t)fState.sample.ch[0].en_ctrl, 32);
++		setProperty("lpg-ch4-en-ctrl", (uint32_t)fState.sample.ch[1].en_ctrl, 32);
++		setProperty("lpg-ch5-en-ctrl", (uint32_t)fState.sample.ch[2].en_ctrl, 32);
++	}
++}
++
++bool
++LilacPmicLpgService::initService(bool spmi_ready, bool enabled)
++{
++	if (!IOService::init()) return false;
++	fSpmiReady = spmi_ready;
++	fOps.spmi_read = lilac_v762_lpg_spmi_read;
++	fLoop = nullptr;
++	fTimer = nullptr;
++	fRunning = false;
++	lilac_v762_lpg_init(&fState, enabled);
++	setName("pmic-lpg-observer");
++	setProperty("compatible", "qcom,pmi8998-lpg-observer");
++	setProperty("poll-ms", (uint32_t)LILAC_V762_LPG_POLL_MS, 32);
++	char line[LILAC_V762_LPG_LINE_MAX];
++	if (fState.bypassed) {
++		(void)lilac_v762_lpg_format_line(&fState, line);
++		IOLog("%s\n", line);
++	} else if (fSpmiReady) {
++		auto rc = lilac_v762_lpg_poll_step(&fState, &fOps, nullptr);
++		if ((rc == LILAC_V762_LPG_OK && lilac_v762_lpg_should_log(&fState)) ||
++		    rc == LILAC_V762_LPG_NO_VALID || rc == LILAC_V762_LPG_STOPPED) {
++			(void)lilac_v762_lpg_format_line(&fState, line);
++			IOLog("%s\n", line);
++		}
++	}
++	publishProperties();
++	return true;
++}
++
++bool
++LilacPmicLpgService::start(IOService *provider)
++{
++	if (!IOService::start(provider)) return false;
++	if (fState.bypassed || fState.stopped || !fSpmiReady) return true;
++	fLoop = IOWorkLoop::workLoop();
++	fTimer = IOTimerEventSource::timerEventSource(this, &LilacPmicLpgService::timerFired);
++	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
++		fRunning = true;
++		fTimer->setTimeoutMS(LILAC_V762_LPG_POLL_MS);
++	}
++	return true;
++}
++
++void
++LilacPmicLpgService::timerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	auto *self = OSDynamicCast(LilacPmicLpgService, owner);
++	if (!self || !self->fRunning) return;
++	auto rc = lilac_v762_lpg_poll_step(&self->fState, &self->fOps, nullptr);
++	char line[LILAC_V762_LPG_LINE_MAX];
++	if (rc == LILAC_V762_LPG_OK) {
++		self->publishProperties();
++		if (lilac_v762_lpg_should_log(&self->fState)) {
++			(void)lilac_v762_lpg_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V762_LPG_STOPPED) {
++		self->fRunning = false;
++		self->publishProperties();
++		(void)lilac_v762_lpg_format_line(&self->fState, line);
++		IOLog("%s\n", line);
++		return;
++	}
++	sender->setTimeoutMS(LILAC_V762_LPG_POLL_MS);
++}
++
++IOReturn
++LilacPmicLpgService::stopPolling(OSObject *owner, void *, void *, void *, void *)
++{
++	auto *self = OSDynamicCast(LilacPmicLpgService, owner);
++	if (!self) return kIOReturnBadArgument;
++	self->fRunning = false;
++	if (self->fTimer) { self->fTimer->cancelTimeout(); self->fTimer->disable(); }
++	return kIOReturnSuccess;
++}
++
++void
++LilacPmicLpgService::stop(IOService *provider)
++{
++	if (fLoop && fTimer) {
++		(void)fLoop->runAction(&LilacPmicLpgService::stopPolling, this);
++		fLoop->removeEventSource(fTimer);
++	}
++	IOService::stop(provider);
++}
++
++void
++LilacPmicLpgService::free(void)
++{
++	OSSafeReleaseNULL(fTimer);
++	OSSafeReleaseNULL(fLoop);
++	IOService::free();
++}
++
++IOReturn
++LilacPmicLpgService::setProperties(OSObject *)
++{
++	return kIOReturnUnsupported;
++}
++
+ static bool g_lilac_v740_periph_attached;
+ 
+ extern void lilac_v740_periph_services_attach(IOService *expert);
+@@ -3991,9 +4145,23 @@ extern void lilac_v740_periph_services_attach(IOService *expert);
+ 			wl->release();
+ 		}
+ 	}
+-	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u batif=%u dcin=%u chgr=%u rradc=%u pon=%u pdphy=%u wled=%u\n",
++	uint32_t lpg_arg = 1u;
++	(void)PE_parse_boot_argn("sweetlpg", &lpg_arg, sizeof(lpg_arg));
++	bool lpg_en = (lpg_arg != 0u);
++	bool lpg_spmi_ok = lpg_en && (sweet_spmi_init() == 0);
++	bool lpg_ok = false;
++	if (auto lp = new LilacPmicLpgService) {
++		if (lp->initService(lpg_spmi_ok, lpg_en) &&
++		    lp->attach(expert) && lp->start(expert)) {
++			lp->registerService();
++			lpg_ok = true;
++		} else {
++			lp->release();
++		}
++	}
++	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u batif=%u dcin=%u chgr=%u rradc=%u pon=%u pdphy=%u wled=%u lpg=%u\n",
+ 	    dt_ok ? 1u : 0u, hap_ok ? 1u : 0u, rgb_ok ? 1u : 0u, hall_ok ? 1u : 0u,
+ 	    tsens_ok ? 1u : 0u, cpufreq_ok ? 1u : 0u, pwr_ok ? 1u : 0u, rtc_ok ? 1u : 0u, vreg_ok ? 1u : 0u,
+-	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u, dcin_ok ? 1u : 0u, chgr_ok ? 1u : 0u, rradc_ok ? 1u : 0u, pon_ok ? 1u : 0u, pdphy_ok ? 1u : 0u, wled_ok ? 1u : 0u);
++	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u, dcin_ok ? 1u : 0u, chgr_ok ? 1u : 0u, rradc_ok ? 1u : 0u, pon_ok ? 1u : 0u, pdphy_ok ? 1u : 0u, wled_ok ? 1u : 0u, lpg_ok ? 1u : 0u);
+ }
+ #endif /* SWEET */
+diff --git a/iokit/Kernel/arm/LilacPmicLpgCore.h b/iokit/Kernel/arm/LilacPmicLpgCore.h
+new file mode 100644
+index 0000000..41ba249
+--- /dev/null
++++ b/iokit/Kernel/arm/LilacPmicLpgCore.h
+@@ -0,0 +1,433 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * v762 Non-Frozen Peripheral Prototype Core:
++ *   LilacPmicLpgService -- PMI8998 LPG / PWM Notification LED Channels 3/4/5
++ *   (pwm@b300, pwm@b400, pwm@b500; PPIDs 0x3B3, 0x3B4, 0x3B5)
++ *   Strictly Read-Only LPG/PWM Clock, Pre-Divider, Enable Control & 9-bit Value SPMI Observer.
++ *   Architecture mirrors v741 F2 (Hall), v742 F1 (TSENS), v743 F1 (CPUFREQ),
++ *   v744 F1 (Power Telemetry), v745/v745-r2 F1 (PMIC RTC), v746 F1 (VREG),
++ *   v747 F1 (PMICGPIO), v748 F1 (VADC/ADC-TM/RRADC), v749 F1 (TEMPALARM),
++ *   v750 F1 (COINCELL), v751 F1 (REVID), v752 F1 (BCL+LMH), v753 F1 (TYPEC),
++ *   v754 F1 (FLASH), v755 F1 (BATIF), v756 F1 (DCIN+OTG), v757 F1 (CHGR),
++ *   v758 F1 (RR-ADC), v759 F1 (PON), v760 F1 (USB-PD PHY), and v761 F1 (WLED4).
++ *
++ * Device-tree verified against repository assets/device-tree/dtb.img (lilac):
++ *   - Node: /soc/qcom,spmi@800f000/qcom,pmi8998@3/pwm@b300 (status = "okay")
++ *     compatible = "qcom,qpnp-pwm", reg = <0xb300 0x100 0xb042 0x7e>, qcom,channel-id = <3>
++ *     -> SID 3 (pmi8998@3), base 0xB300 -> PPID 0x3B3 (LPG ch3 / Blue LED PWM)
++ *   - Node: /soc/qcom,spmi@800f000/qcom,pmi8998@3/pwm@b400 (status = "okay")
++ *     compatible = "qcom,qpnp-pwm", reg = <0xb400 0x100 0xb042 0x7e>, qcom,channel-id = <4>
++ *     -> SID 3 (pmi8998@3), base 0xB400 -> PPID 0x3B4 (LPG ch4 / Green LED PWM)
++ *   - Node: /soc/qcom,spmi@800f000/qcom,pmi8998@3/pwm@b500 (status = "okay")
++ *     compatible = "qcom,qpnp-pwm", reg = <0xb500 0x100 0xb042 0x7e>, qcom,channel-id = <5>
++ *     -> SID 3 (pmi8998@3), base 0xB500 -> PPID 0x3B5 (LPG ch5 / Red LED PWM)
++ *   (pwm@b100, pwm@b200, pwm@b600 are status = "disabled" on lilac and strictly blocked.)
++ *
++ * Register map & bitfields verified against upstream Linux
++ * drivers/leds/rgb/leds-qcom-lpg.c (qcom,pmi8998-lpg):
++ *   Per LPG channel PPID (0x3B3, 0x3B4, 0x3B5; 7 strictly read-only offsets each, 21 total):
++ *   - 0x04 PERPH_TYPE             (QPNP peripheral type; non-0x00/0xFF)
++ *   - 0x05 LPG_SUBTYPE_REG        (0x02=LPG, 0x0B=PWM, 0x0C=HI_RES_PWM, 0x11=LPG_LITE; non-0x00/0xFF)
++ *   - 0x41 LPG_SIZE_CLK_REG       (BITS[1:0]=PWM_CLK_SELECT_MASK, BIT(2)=PWM_SIZE_SELECT_MASK [9-bit])
++ *   - 0x42 LPG_PREDIV_CLK_REG     (BITS[6:5]=PWM_FREQ_PRE_DIV_MASK, BITS[2:0]=PWM_FREQ_EXP_MASK)
++ *   - 0x44 PWM_VALUE_REG          (PWM duty value LSB bits[7:0])
++ *   - 0x45 PWM_VALUE_REG+1        (PWM duty value MSB bit[0] -> 9-bit value 0..511)
++ *   - 0x46 PWM_ENABLE_CONTROL_REG (BIT(7)=LPG_ENABLE_CONTROL_OUTPUT,
++ *                                  BIT(5)=LPG_ENABLE_CONTROL_BUFFER_TRISTATE,
++ *                                  BIT(2)=LPG_ENABLE_CONTROL_SRC_PWM,
++ *                                  BIT(1)=LPG_ENABLE_CONTROL_RAMP_GEN)
++ *
++ * Safety invariants:
++ *   1. 100% READ-ONLY SPMI OBSERVER: zero write callbacks; only sweet_spmi_read_ppid().
++ *   2. Strict 3-PPID / 21-address allowlist (0x3B3, 0x3B4, 0x3B5 x 7 offsets);
++ *      ALL IRQ latch/clear regs (0x11..0x1F), PWM_SYNC_REG (0x47),
++ *      LPG_PATTERN_CONFIG_REG (0x40), PWM_TYPE_CONFIG_REG (0x43),
++ *      ramp/LUT regs (0x50..0xCF), PWM_SEC_ACCESS_REG (0xD0..0xFF),
++ *      and disabled LPG PPIDs (0x3B1/0x3B2/0x3B6) are STRICTLY BLOCKED.
++ *   3. Zero floating-point arithmetic.
++ *   4. Zero touches to frozen objects (0 / 1,107; SweetGPU.cpp, sweet_spmi.o &
++ *      xnu/lilac-current.patch untouched).
++ *   5. Boot-arg bypass: sweetlpg=0 disables SPMI probing and polling (0 reads).
++ *   6. 3 consecutive faults -> fail-closed (stopped=1, 0 further SPMI reads).
++ *   7. Single-line kernel telemetry log strictly < 180 bytes.
++ */
++#ifndef LILAC_PMIC_LPG_CORE_H
++#define LILAC_PMIC_LPG_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#if !defined(KERNEL) && !defined(XNU_KERNEL_PRIVATE)
++#include <stdio.h>
++#else
++#include <libkern/libkern.h>
++#endif
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++    LILAC_V762_PPID_PMI8998_LPG3          = 0x3B3u, /* pmi8998@3/pwm@b300 (ch3, Blue) */
++    LILAC_V762_PPID_PMI8998_LPG4          = 0x3B4u, /* pmi8998@3/pwm@b400 (ch4, Green) */
++    LILAC_V762_PPID_PMI8998_LPG5          = 0x3B5u, /* pmi8998@3/pwm@b500 (ch5, Red) */
++    LILAC_V762_LPG_NUM_CHANS              = 3u,
++
++    /* Strictly read-only offsets per LPG channel (upstream leds-qcom-lpg.c) */
++    LILAC_V762_PERPH_TYPE_OFF             = 0x04u,
++    LILAC_V762_LPG_SUBTYPE_OFF            = 0x05u,
++    LILAC_V762_LPG_SIZE_CLK_OFF           = 0x41u,
++    LILAC_V762_LPG_PREDIV_CLK_OFF         = 0x42u,
++    LILAC_V762_PWM_VALUE_LSB_OFF          = 0x44u,
++    LILAC_V762_PWM_VALUE_MSB_OFF          = 0x45u,
++    LILAC_V762_PWM_ENABLE_CTRL_OFF        = 0x46u,
++
++    /* Known upstream LPG_SUBTYPE_REG values */
++    LILAC_V762_SUBTYPE_LPG                = 0x02u,
++    LILAC_V762_SUBTYPE_PWM                = 0x0Bu,
++    LILAC_V762_SUBTYPE_HI_RES_PWM         = 0x0Cu,
++    LILAC_V762_SUBTYPE_LPG_LITE           = 0x11u,
++
++    /* LPG_SIZE_CLK_REG (0x41) bitmasks */
++    LILAC_V762_CLK_SELECT_MASK            = 0x03u, /* BITS[1:0] */
++    LILAC_V762_SIZE_9BIT_BIT              = 0x04u, /* BIT(2) */
++
++    /* LPG_PREDIV_CLK_REG (0x42) bitmasks */
++    LILAC_V762_PREDIV_MASK                = 0x60u, /* BITS[6:5] */
++    LILAC_V762_PREDIV_SHIFT               = 5u,
++    LILAC_V762_FREQ_EXP_MASK              = 0x07u, /* BITS[2:0] */
++
++    /* PWM_VALUE_REG (0x44/0x45) 9-bit mask */
++    LILAC_V762_PWM_VAL_MSB_MASK           = 0x01u, /* BIT(0) -> 9-bit 0..511 */
++    LILAC_V762_PWM_VAL_MAX                = 0x01FFu, /* 511 */
++
++    /* PWM_ENABLE_CONTROL_REG (0x46) bitmasks */
++    LILAC_V762_EN_CTRL_RAMP_GEN_BIT       = 0x02u, /* BIT(1) */
++    LILAC_V762_EN_CTRL_SRC_PWM_BIT        = 0x04u, /* BIT(2) */
++    LILAC_V762_EN_CTRL_TRISTATE_BIT       = 0x20u, /* BIT(5) */
++    LILAC_V762_EN_CTRL_OUTPUT_BIT         = 0x80u, /* BIT(7) */
++
++    /* Cadence & bounds */
++    LILAC_V762_LPG_POLL_MS                = 5000u,
++    LILAC_V762_LPG_LOG_EVERY_N            = 6u,
++    LILAC_V762_LPG_MAX_STREAK             = 3u,
++    LILAC_V762_LPG_LINE_MAX               = 180u
++};
++
++enum lilac_v762_lpg_rc {
++    LILAC_V762_LPG_OK       = 0,
++    LILAC_V762_LPG_BYPASSED = 1,
++    LILAC_V762_LPG_NO_VALID = -1,
++    LILAC_V762_LPG_STOPPED  = -4
++};
++
++struct lilac_v762_lpg_ops {
++    int (*spmi_read)(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out);
++};
++
++struct lilac_v762_lpg_chan {
++    uint8_t  ptype;
++    uint8_t  psub;
++    uint8_t  size_clk;
++    uint8_t  prediv_clk;
++    uint8_t  en_ctrl;
++    uint8_t  clk_sel;
++    uint8_t  pre_div;
++    uint8_t  freq_exp;
++    uint16_t pwm_val;
++    bool     size_9bit;
++    bool     output_en;
++    bool     tristate;
++    bool     src_pwm;
++    bool     ramp_gen;
++};
++
++struct lilac_v762_lpg_sample {
++    struct lilac_v762_lpg_chan ch[LILAC_V762_LPG_NUM_CHANS]; /* [0]=ch3, [1]=ch4, [2]=ch5 */
++    uint8_t  en_mask;  /* bits[2:0]: output_en for ch3/ch4/ch5 */
++    uint8_t  src_mask; /* bits[2:0]: src_pwm for ch3/ch4/ch5 */
++    bool     valid;
++};
++
++struct lilac_v762_lpg_state {
++    bool     bypassed;
++    bool     stopped;
++    bool     has_valid;
++    uint8_t  diag_stage;
++    uint32_t bad_streak;
++    uint32_t poll_ok;
++    uint32_t invalid_samples;
++    uint32_t oob_samples;
++    uint32_t last_logged_poll;
++    uint32_t prev_ctrl_sig;
++    struct lilac_v762_lpg_sample sample;
++};
++
++static inline bool
++lilac_v762_lpg_ppid_allowed(uint32_t ppid)
++{
++    return ppid == LILAC_V762_PPID_PMI8998_LPG3 ||
++           ppid == LILAC_V762_PPID_PMI8998_LPG4 ||
++           ppid == LILAC_V762_PPID_PMI8998_LPG5;
++}
++
++static inline bool
++lilac_v762_lpg_reg_allowed(uint32_t ppid, uint32_t off)
++{
++    if (!lilac_v762_lpg_ppid_allowed(ppid)) return false;
++    return off == LILAC_V762_PERPH_TYPE_OFF ||
++           off == LILAC_V762_LPG_SUBTYPE_OFF ||
++           off == LILAC_V762_LPG_SIZE_CLK_OFF ||
++           off == LILAC_V762_LPG_PREDIV_CLK_OFF ||
++           off == LILAC_V762_PWM_VALUE_LSB_OFF ||
++           off == LILAC_V762_PWM_VALUE_MSB_OFF ||
++           off == LILAC_V762_PWM_ENABLE_CTRL_OFF;
++}
++
++static inline int
++lilac_v762_lpg_safe_read(const struct lilac_v762_lpg_ops *ops, void *ctx,
++                         uint32_t ppid, uint32_t off, uint8_t *out)
++{
++    if (!ops || !ops->spmi_read || !out) return -1;
++    if (!lilac_v762_lpg_reg_allowed(ppid, off)) return -1;
++    return ops->spmi_read(ctx, ppid, off, out);
++}
++
++static inline uint16_t
++lilac_v762_lpg_decode_pwm9(uint8_t lsb, uint8_t msb)
++{
++    return (uint16_t)(((uint16_t)(msb & LILAC_V762_PWM_VAL_MSB_MASK) << 8u) |
++                      (uint16_t)lsb);
++}
++
++static inline void
++lilac_v762_lpg_init(struct lilac_v762_lpg_state *st, bool enabled)
++{
++    if (!st) return;
++    memset(st, 0, sizeof(*st));
++    st->bypassed = !enabled;
++}
++
++static inline uint8_t
++lilac_v762_lpg_read_chan(const struct lilac_v762_lpg_ops *ops, void *ctx,
++                         uint32_t ppid, uint8_t stage_base,
++                         struct lilac_v762_lpg_chan *out,
++                         bool *all_ff_out)
++{
++    uint8_t ptype = 0u, psub = 0u, szclk = 0u, prediv = 0u;
++    uint8_t val_l = 0u, val_m = 0u, en = 0u;
++
++    if (!out) return stage_base;
++    memset(out, 0, sizeof(*out));
++
++    if (lilac_v762_lpg_safe_read(ops, ctx, ppid, LILAC_V762_PERPH_TYPE_OFF, &ptype) != 0 ||
++        lilac_v762_lpg_safe_read(ops, ctx, ppid, LILAC_V762_LPG_SUBTYPE_OFF, &psub) != 0) {
++        return stage_base;
++    }
++    if (ptype == 0x00u || ptype == 0xFFu || psub == 0x00u || psub == 0xFFu) {
++        out->ptype = ptype;
++        out->psub = psub;
++        return (uint8_t)(stage_base + 1u);
++    }
++    if (lilac_v762_lpg_safe_read(ops, ctx, ppid, LILAC_V762_LPG_SIZE_CLK_OFF, &szclk) != 0 ||
++        lilac_v762_lpg_safe_read(ops, ctx, ppid, LILAC_V762_LPG_PREDIV_CLK_OFF, &prediv) != 0 ||
++        lilac_v762_lpg_safe_read(ops, ctx, ppid, LILAC_V762_PWM_VALUE_LSB_OFF, &val_l) != 0 ||
++        lilac_v762_lpg_safe_read(ops, ctx, ppid, LILAC_V762_PWM_VALUE_MSB_OFF, &val_m) != 0 ||
++        lilac_v762_lpg_safe_read(ops, ctx, ppid, LILAC_V762_PWM_ENABLE_CTRL_OFF, &en) != 0) {
++        return (uint8_t)(stage_base + 2u);
++    }
++
++    if (all_ff_out) {
++        *all_ff_out = (szclk == 0xFFu && prediv == 0xFFu &&
++                       val_l == 0xFFu && val_m == 0xFFu && en == 0xFFu);
++    }
++
++    out->ptype = ptype;
++    out->psub = psub;
++    out->size_clk = szclk;
++    out->prediv_clk = prediv;
++    out->en_ctrl = en;
++    out->clk_sel = (uint8_t)(szclk & LILAC_V762_CLK_SELECT_MASK);
++    out->size_9bit = (szclk & LILAC_V762_SIZE_9BIT_BIT) != 0u;
++    out->pre_div = (uint8_t)((prediv & LILAC_V762_PREDIV_MASK) >> LILAC_V762_PREDIV_SHIFT);
++    out->freq_exp = (uint8_t)(prediv & LILAC_V762_FREQ_EXP_MASK);
++    out->pwm_val = lilac_v762_lpg_decode_pwm9(val_l, val_m);
++    out->output_en = (en & LILAC_V762_EN_CTRL_OUTPUT_BIT) != 0u;
++    out->tristate = (en & LILAC_V762_EN_CTRL_TRISTATE_BIT) != 0u;
++    out->src_pwm = (en & LILAC_V762_EN_CTRL_SRC_PWM_BIT) != 0u;
++    out->ramp_gen = (en & LILAC_V762_EN_CTRL_RAMP_GEN_BIT) != 0u;
++    return 0u;
++}
++
++static inline uint8_t
++lilac_v762_lpg_read_sample(const struct lilac_v762_lpg_ops *ops, void *ctx,
++                           struct lilac_v762_lpg_sample *out)
++{
++    static const uint32_t kPpids[LILAC_V762_LPG_NUM_CHANS] = {
++        LILAC_V762_PPID_PMI8998_LPG3,
++        LILAC_V762_PPID_PMI8998_LPG4,
++        LILAC_V762_PPID_PMI8998_LPG5
++    };
++    bool all_ff = true;
++    uint8_t en_mask = 0u;
++    uint8_t src_mask = 0u;
++    unsigned i = 0u;
++
++    if (!out) return 1u;
++    memset(out, 0, sizeof(*out));
++
++    for (i = 0u; i < LILAC_V762_LPG_NUM_CHANS; ++i) {
++        bool ch_ff = false;
++        uint8_t stage_base = (uint8_t)(1u + i * 3u);
++        uint8_t rc = lilac_v762_lpg_read_chan(ops, ctx, kPpids[i], stage_base,
++                                              &out->ch[i], &ch_ff);
++        if (rc != 0u) return rc;
++        if (!ch_ff) all_ff = false;
++        if (out->ch[i].output_en) en_mask |= (uint8_t)(1u << i);
++        if (out->ch[i].src_pwm) src_mask |= (uint8_t)(1u << i);
++    }
++
++    if (all_ff) return 10u;
++
++    out->en_mask = en_mask;
++    out->src_mask = src_mask;
++    out->valid = true;
++    return 0u;
++}
++
++static inline uint32_t
++lilac_v762_lpg_fnv1a_byte(uint32_t h, uint8_t b)
++{
++    h ^= (uint32_t)b;
++    h *= 16777619u;
++    return h;
++}
++
++static inline uint32_t
++lilac_v762_lpg_compute_ctrl_sig(const struct lilac_v762_lpg_sample *s)
++{
++    uint32_t h = 2166136261u;
++    unsigned i = 0u;
++    if (!s || !s->valid) return 0u;
++    for (i = 0u; i < LILAC_V762_LPG_NUM_CHANS; ++i) {
++        h = lilac_v762_lpg_fnv1a_byte(h, s->ch[i].ptype);
++        h = lilac_v762_lpg_fnv1a_byte(h, s->ch[i].psub);
++        h = lilac_v762_lpg_fnv1a_byte(h, s->ch[i].size_clk);
++        h = lilac_v762_lpg_fnv1a_byte(h, s->ch[i].prediv_clk);
++        h = lilac_v762_lpg_fnv1a_byte(h, s->ch[i].en_ctrl);
++        h = lilac_v762_lpg_fnv1a_byte(h, (uint8_t)(s->ch[i].pwm_val & 0xFFu));
++        h = lilac_v762_lpg_fnv1a_byte(h, (uint8_t)((s->ch[i].pwm_val >> 8u) & 0x01u));
++    }
++    return h;
++}
++
++static inline enum lilac_v762_lpg_rc
++lilac_v762_lpg_poll_step(struct lilac_v762_lpg_state *st,
++                         const struct lilac_v762_lpg_ops *ops,
++                         void *ctx)
++{
++    struct lilac_v762_lpg_sample s;
++    uint8_t stage = 0u;
++    if (!st) return LILAC_V762_LPG_NO_VALID;
++    if (st->bypassed) return LILAC_V762_LPG_BYPASSED;
++    if (st->stopped) return LILAC_V762_LPG_STOPPED;
++    if (!ops || !ops->spmi_read) {
++        st->diag_stage = 1u;
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V762_LPG_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V762_LPG_STOPPED;
++        }
++        return LILAC_V762_LPG_NO_VALID;
++    }
++
++    stage = lilac_v762_lpg_read_sample(ops, ctx, &s);
++    st->diag_stage = stage;
++    if (stage != 0u) {
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V762_LPG_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V762_LPG_STOPPED;
++        }
++        return LILAC_V762_LPG_NO_VALID;
++    }
++
++    st->prev_ctrl_sig = lilac_v762_lpg_compute_ctrl_sig(&st->sample);
++    st->sample = s;
++    st->bad_streak = 0u;
++    st->has_valid = true;
++    st->poll_ok++;
++    return LILAC_V762_LPG_OK;
++}
++
++static inline bool
++lilac_v762_lpg_should_log(const struct lilac_v762_lpg_state *st)
++{
++    if (!st || st->bypassed || st->stopped || !st->has_valid) return false;
++    if (st->poll_ok == 1u) return true;
++    if (lilac_v762_lpg_compute_ctrl_sig(&st->sample) != st->prev_ctrl_sig) return true;
++    if (st->poll_ok >= st->last_logged_poll + LILAC_V762_LPG_LOG_EVERY_N) return true;
++    return false;
++}
++
++static inline size_t
++lilac_v762_lpg_format_line(struct lilac_v762_lpg_state *st,
++                           char out[LILAC_V762_LPG_LINE_MAX])
++{
++    int n = 0;
++    if (!st || !out) return 0u;
++    if (st->bypassed) {
++        n = snprintf(out, LILAC_V762_LPG_LINE_MAX,
++                     "SWEET LPG V762: bypassed=1 arg=sweetlpg=0");
++    } else if (st->stopped) {
++        n = snprintf(out, LILAC_V762_LPG_LINE_MAX,
++                     "SWEET LPG V762: stopped=1 streak=%u inv=%u oob=%u d=%u",
++                     (unsigned)st->bad_streak,
++                     (unsigned)st->invalid_samples,
++                     (unsigned)st->oob_samples,
++                     (unsigned)st->diag_stage);
++    } else if (!st->has_valid) {
++        n = snprintf(out, LILAC_V762_LPG_LINE_MAX,
++                     "SWEET LPG V762: ok=0 err=no_valid_lpg d=%u",
++                     (unsigned)st->diag_stage);
++    } else {
++        n = snprintf(out, LILAC_V762_LPG_LINE_MAX,
++                     "SWEET LPG V762: ok=1 id=%02x/%02x en=%u src=%u c3=%02x/%02x/%02x/%u c4=%02x/%02x/%02x/%u c5=%02x/%02x/%02x/%u p=%u d=%u",
++                     (unsigned)st->sample.ch[0].ptype,
++                     (unsigned)st->sample.ch[0].psub,
++                     (unsigned)st->sample.en_mask,
++                     (unsigned)st->sample.src_mask,
++                     (unsigned)st->sample.ch[0].size_clk,
++                     (unsigned)st->sample.ch[0].prediv_clk,
++                     (unsigned)st->sample.ch[0].en_ctrl,
++                     (unsigned)st->sample.ch[0].pwm_val,
++                     (unsigned)st->sample.ch[1].size_clk,
++                     (unsigned)st->sample.ch[1].prediv_clk,
++                     (unsigned)st->sample.ch[1].en_ctrl,
++                     (unsigned)st->sample.ch[1].pwm_val,
++                     (unsigned)st->sample.ch[2].size_clk,
++                     (unsigned)st->sample.ch[2].prediv_clk,
++                     (unsigned)st->sample.ch[2].en_ctrl,
++                     (unsigned)st->sample.ch[2].pwm_val,
++                     (unsigned)st->poll_ok,
++                     (unsigned)st->diag_stage);
++        st->last_logged_poll = st->poll_ok;
++    }
++    if (n < 0) {
++        out[0] = '\0';
++        return 0u;
++    }
++    if ((size_t)n >= LILAC_V762_LPG_LINE_MAX) {
++        out[LILAC_V762_LPG_LINE_MAX - 1u] = '\0';
++        return LILAC_V762_LPG_LINE_MAX - 1u;
++    }
++    return (size_t)n;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* LILAC_PMIC_LPG_CORE_H */
+diff --git a/iokit/Kernel/arm/test_v762_lpg_proto.cpp b/iokit/Kernel/arm/test_v762_lpg_proto.cpp
+new file mode 100644
+index 0000000..ac986d6
+--- /dev/null
++++ b/iokit/Kernel/arm/test_v762_lpg_proto.cpp
+@@ -0,0 +1,317 @@
++// SPDX-License-Identifier: BSD-2-Clause
++// Host unit tests for v762 PMI8998 LPG / PWM Channels 3/4/5 (PPID 0x3B3..0x3B5)
++// Strictly Read-Only SPMI Observer (LilacPmicLpgCore.h).
++#include "LilacPmicLpgCore.h"
++
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <utility>
++
++static int g_pass = 0;
++static int g_fail = 0;
++
++#define CHECK(cond)                                                          \
++    do {                                                                     \
++        if (cond) {                                                          \
++            g_pass++;                                                        \
++        } else {                                                             \
++            g_fail++;                                                        \
++            std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond);     \
++        }                                                                    \
++    } while (0)
++
++struct MockLpgSpmi {
++    std::map<std::pair<uint32_t, uint32_t>, uint8_t> regs;
++    std::map<std::pair<uint32_t, uint32_t>, int> fail_rc;
++    uint32_t reads = 0;
++    uint32_t writes = 0; // Hardware safety invariant: MUST remain 0
++    uint32_t disallowed_reads = 0;
++
++    void set_nominal() {
++        regs.clear();
++        fail_rc.clear();
++        const uint32_t ppids[3] = {0x3B3u, 0x3B4u, 0x3B5u};
++        for (uint32_t ppid : ppids) {
++            regs[{ppid, 0x04u}] = 0x05u; // PERPH_TYPE (LPG)
++            regs[{ppid, 0x05u}] = 0x02u; // LPG_SUBTYPE_LPG
++            regs[{ppid, 0x41u}] = 0x05u; // SIZE_CLK: 9-bit (BIT2) + clk_sel=1 (1024Hz)
++            regs[{ppid, 0x42u}] = 0x00u; // PREDIV_CLK: pre_div=0, exp=0
++            regs[{ppid, 0x44u}] = 0x00u; // PWM_VALUE LSB
++            regs[{ppid, 0x45u}] = 0x00u; // PWM_VALUE MSB
++            regs[{ppid, 0x46u}] = 0x24u; // ENABLE_CTRL: TRISTATE(BIT5) | SRC_PWM(BIT2), OUT=0
++        }
++    }
++};
++
++static int
++mock_spmi_read(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out)
++{
++    auto *m = static_cast<MockLpgSpmi *>(ctx);
++    if (!m || !out) return -1;
++    if (!lilac_v762_lpg_reg_allowed(ppid, off)) {
++        m->disallowed_reads++;
++        return -2;
++    }
++    m->reads++;
++    auto key = std::make_pair(ppid, off);
++    auto fit = m->fail_rc.find(key);
++    if (fit != m->fail_rc.end() && fit->second != 0) return fit->second;
++    auto it = m->regs.find(key);
++    if (it == m->regs.end()) return -3;
++    *out = it->second;
++    return 0;
++}
++
++static void
++test_allowlist_exhaustive()
++{
++    // Exhaustive 256-offset check across all 3 allowed PPIDs (7 offsets each = 21 total)
++    const uint32_t good_ppids[3] = {0x3B3u, 0x3B4u, 0x3B5u};
++    int total_allowed = 0;
++    for (uint32_t ppid : good_ppids) {
++        int cnt = 0;
++        for (uint32_t off = 0u; off < 0x100u; ++off) {
++            bool exp = (off == 0x04u || off == 0x05u || off == 0x41u ||
++                        off == 0x42u || off == 0x44u || off == 0x45u ||
++                        off == 0x46u);
++            bool got = lilac_v762_lpg_reg_allowed(ppid, off);
++            CHECK(got == exp);
++            if (got) cnt++;
++        }
++        CHECK(cnt == 7);
++        total_allowed += cnt;
++    }
++    CHECK(total_allowed == 21);
++
++    // Explicitly verify IRQ latch/clear, PWM_SYNC_REG, PATTERN_CONFIG, TYPE_CONFIG,
++    // ramp/LUT, SEC_ACCESS, DTEST are blocked on all 3 PPIDs
++    const uint32_t blocked_offs[] = {
++        0x10u, 0x11u, 0x14u, 0x15u, 0x18u, 0x19u,
++        0x40u, 0x43u, 0x47u, 0x50u, 0x56u, 0xC8u, 0xD0u, 0xE2u, 0xFFu
++    };
++    for (uint32_t ppid : good_ppids) {
++        for (uint32_t off : blocked_offs) {
++            CHECK(!lilac_v762_lpg_reg_allowed(ppid, off));
++        }
++    }
++
++    // Unauthorized PPIDs (including disabled LPG ch1/ch2/ch6, LUT 0x3B0, TRI_LED 0x3D0, WLED 0x3D8/0x3D9)
++    const uint32_t bad_ppids[] = {
++        0x000u, 0x008u, 0x217u, 0x3B0u, 0x3B1u, 0x3B2u, 0x3B6u, 0x3D0u, 0x3D8u, 0x3D9u, 0xFFFu
++    };
++    for (uint32_t ppid : bad_ppids) {
++        CHECK(!lilac_v762_lpg_ppid_allowed(ppid));
++        CHECK(!lilac_v762_lpg_reg_allowed(ppid, 0x04u));
++        CHECK(!lilac_v762_lpg_reg_allowed(ppid, 0x46u));
++    }
++}
++
++static void
++test_nominal_and_decoding()
++{
++    MockLpgSpmi m;
++    m.set_nominal();
++    struct lilac_v762_lpg_ops ops = {mock_spmi_read};
++    struct lilac_v762_lpg_state st;
++    lilac_v762_lpg_init(&st, true);
++
++    auto rc = lilac_v762_lpg_poll_step(&st, &ops, &m);
++    CHECK(rc == LILAC_V762_LPG_OK);
++    CHECK(st.has_valid);
++    CHECK(!st.bypassed);
++    CHECK(!st.stopped);
++    CHECK(st.diag_stage == 0u);
++    CHECK(st.poll_ok == 1u);
++    CHECK(m.reads == 21u);
++    CHECK(m.writes == 0u);
++    CHECK(m.disallowed_reads == 0u);
++
++    CHECK(st.sample.en_mask == 0u);
++    CHECK(st.sample.src_mask == 7u);
++    for (unsigned i = 0u; i < 3u; ++i) {
++        CHECK(st.sample.ch[i].ptype == 0x05u);
++        CHECK(st.sample.ch[i].psub == 0x02u);
++        CHECK(st.sample.ch[i].size_9bit);
++        CHECK(st.sample.ch[i].clk_sel == 1u);
++        CHECK(st.sample.ch[i].pre_div == 0u);
++        CHECK(st.sample.ch[i].freq_exp == 0u);
++        CHECK(st.sample.ch[i].pwm_val == 0u);
++        CHECK(!st.sample.ch[i].output_en);
++        CHECK(st.sample.ch[i].tristate);
++        CHECK(st.sample.ch[i].src_pwm);
++        CHECK(!st.sample.ch[i].ramp_gen);
++    }
++    CHECK(lilac_v762_lpg_should_log(&st));
++
++    char line[LILAC_V762_LPG_LINE_MAX];
++    size_t n = lilac_v762_lpg_format_line(&st, line);
++    CHECK(n > 0u && n < LILAC_V762_LPG_LINE_MAX);
++    CHECK(std::strcmp(line,
++        "SWEET LPG V762: ok=1 id=05/02 en=0 src=7 c3=05/00/24/0 c4=05/00/24/0 c5=05/00/24/0 p=1 d=0") == 0);
++
++    // Unchanged poll should not log until cadence (poll 7)
++    rc = lilac_v762_lpg_poll_step(&st, &ops, &m);
++    CHECK(rc == LILAC_V762_LPG_OK);
++    CHECK(st.poll_ok == 2u);
++    CHECK(!lilac_v762_lpg_should_log(&st));
++
++    // Enable ch3 (Blue) + ch5 (Red) with 9-bit max & ramp mode on ch4
++    m.regs[{0x3B3u, 0x44u}] = 0xFFu;
++    m.regs[{0x3B3u, 0x45u}] = 0xFFu; // upper 7 bits ignored -> 0x01FF = 511
++    m.regs[{0x3B3u, 0x46u}] = 0xA4u; // OUTPUT(BIT7) | TRISTATE(BIT5) | SRC_PWM(BIT2)
++    m.regs[{0x3B4u, 0x42u}] = 0x65u; // pre_div=3, freq_exp=5
++    m.regs[{0x3B4u, 0x46u}] = 0x22u; // TRISTATE | RAMP_GEN(BIT1), SRC_PWM=0
++    m.regs[{0x3B5u, 0x44u}] = 0x80u;
++    m.regs[{0x3B5u, 0x45u}] = 0x01u; // 384
++    m.regs[{0x3B5u, 0x46u}] = 0xA4u; // OUTPUT | TRISTATE | SRC_PWM
++
++    rc = lilac_v762_lpg_poll_step(&st, &ops, &m);
++    CHECK(rc == LILAC_V762_LPG_OK);
++    CHECK(lilac_v762_lpg_should_log(&st));
++    CHECK(st.sample.en_mask == 5u);  // bit0 (ch3) | bit2 (ch5)
++    CHECK(st.sample.src_mask == 5u); // bit0 (ch3) | bit2 (ch5)
++    CHECK(st.sample.ch[0].pwm_val == 511u);
++    CHECK(st.sample.ch[0].output_en);
++    CHECK(st.sample.ch[1].pre_div == 3u);
++    CHECK(st.sample.ch[1].freq_exp == 5u);
++    CHECK(st.sample.ch[1].ramp_gen);
++    CHECK(!st.sample.ch[1].src_pwm);
++    CHECK(st.sample.ch[2].pwm_val == 384u);
++    CHECK(st.sample.ch[2].output_en);
++
++    n = lilac_v762_lpg_format_line(&st, line);
++    CHECK(n > 0u && n < LILAC_V762_LPG_LINE_MAX);
++    CHECK(std::strstr(line, "en=5 src=5 c3=05/00/a4/511 c4=05/65/22/0 c5=05/00/a4/384 p=3 d=0") != nullptr);
++
++    // Cadence logging every 6 polls when unchanged
++    for (int i = 0; i < 5; ++i) {
++        CHECK(lilac_v762_lpg_poll_step(&st, &ops, &m) == LILAC_V762_LPG_OK);
++        CHECK(!lilac_v762_lpg_should_log(&st));
++    }
++    CHECK(lilac_v762_lpg_poll_step(&st, &ops, &m) == LILAC_V762_LPG_OK);
++    CHECK(lilac_v762_lpg_should_log(&st));
++    CHECK(m.writes == 0u);
++}
++
++static void
++test_diag_stages_and_fail_closed()
++{
++    struct lilac_v762_lpg_ops ops = {mock_spmi_read};
++    struct lilac_v762_lpg_sample s;
++
++    // Stage 1..3: ch3 (0x3B3)
++    { MockLpgSpmi m; m.set_nominal(); m.fail_rc[{0x3B3u, 0x04u}] = -1; CHECK(lilac_v762_lpg_read_sample(&ops, &m, &s) == 1u); CHECK(m.writes == 0u); }
++    { MockLpgSpmi m; m.set_nominal(); m.regs[{0x3B3u, 0x04u}] = 0xFFu; CHECK(lilac_v762_lpg_read_sample(&ops, &m, &s) == 2u); }
++    { MockLpgSpmi m; m.set_nominal(); m.regs[{0x3B3u, 0x05u}] = 0x00u; CHECK(lilac_v762_lpg_read_sample(&ops, &m, &s) == 2u); }
++    { MockLpgSpmi m; m.set_nominal(); m.fail_rc[{0x3B3u, 0x46u}] = -1; CHECK(lilac_v762_lpg_read_sample(&ops, &m, &s) == 3u); }
++
++    // Stage 4..6: ch4 (0x3B4)
++    { MockLpgSpmi m; m.set_nominal(); m.fail_rc[{0x3B4u, 0x05u}] = -1; CHECK(lilac_v762_lpg_read_sample(&ops, &m, &s) == 4u); }
++    { MockLpgSpmi m; m.set_nominal(); m.regs[{0x3B4u, 0x04u}] = 0x00u; CHECK(lilac_v762_lpg_read_sample(&ops, &m, &s) == 5u); }
++    { MockLpgSpmi m; m.set_nominal(); m.fail_rc[{0x3B4u, 0x44u}] = -1; CHECK(lilac_v762_lpg_read_sample(&ops, &m, &s) == 6u); }
++
++    // Stage 7..9: ch5 (0x3B5)
++    { MockLpgSpmi m; m.set_nominal(); m.fail_rc[{0x3B5u, 0x04u}] = -1; CHECK(lilac_v762_lpg_read_sample(&ops, &m, &s) == 7u); }
++    { MockLpgSpmi m; m.set_nominal(); m.regs[{0x3B5u, 0x05u}] = 0xFFu; CHECK(lilac_v762_lpg_read_sample(&ops, &m, &s) == 8u); }
++    { MockLpgSpmi m; m.set_nominal(); m.fail_rc[{0x3B5u, 0x41u}] = -1; CHECK(lilac_v762_lpg_read_sample(&ops, &m, &s) == 9u); }
++
++    // Stage 10: all-0xFF dead-bus pattern across all 3 channels
++    {
++        MockLpgSpmi m; m.set_nominal();
++        for (uint32_t ppid : {0x3B3u, 0x3B4u, 0x3B5u}) {
++            for (uint32_t off : {0x41u, 0x42u, 0x44u, 0x45u, 0x46u}) {
++                m.regs[{ppid, off}] = 0xFFu;
++            }
++        }
++        CHECK(lilac_v762_lpg_read_sample(&ops, &m, &s) == 10u);
++    }
++
++    // 3-fault fail-closed
++    MockLpgSpmi m;
++    m.set_nominal();
++    m.regs[{0x3B3u, 0x04u}] = 0xFFu;
++    struct lilac_v762_lpg_state st;
++    lilac_v762_lpg_init(&st, true);
++    char line[LILAC_V762_LPG_LINE_MAX];
++
++    CHECK(lilac_v762_lpg_poll_step(&st, &ops, &m) == LILAC_V762_LPG_NO_VALID);
++    CHECK(st.bad_streak == 1u && !st.stopped);
++    (void)lilac_v762_lpg_format_line(&st, line);
++    CHECK(std::strcmp(line, "SWEET LPG V762: ok=0 err=no_valid_lpg d=2") == 0);
++
++    CHECK(lilac_v762_lpg_poll_step(&st, &ops, &m) == LILAC_V762_LPG_NO_VALID);
++    CHECK(st.bad_streak == 2u && !st.stopped);
++
++    CHECK(lilac_v762_lpg_poll_step(&st, &ops, &m) == LILAC_V762_LPG_STOPPED);
++    CHECK(st.bad_streak == 3u && st.stopped);
++    (void)lilac_v762_lpg_format_line(&st, line);
++    CHECK(std::strcmp(line, "SWEET LPG V762: stopped=1 streak=3 inv=3 oob=0 d=2") == 0);
++
++    // Zero further SPMI reads after stopped=1
++    uint32_t reads_before = m.reads;
++    CHECK(lilac_v762_lpg_poll_step(&st, &ops, &m) == LILAC_V762_LPG_STOPPED);
++    CHECK(m.reads == reads_before);
++    CHECK(m.writes == 0u);
++}
++
++static void
++test_bypass_and_null_safety()
++{
++    MockLpgSpmi m;
++    m.set_nominal();
++    struct lilac_v762_lpg_ops ops = {mock_spmi_read};
++    struct lilac_v762_lpg_state st;
++    lilac_v762_lpg_init(&st, false);
++
++    CHECK(st.bypassed);
++    CHECK(lilac_v762_lpg_poll_step(&st, &ops, &m) == LILAC_V762_LPG_BYPASSED);
++    CHECK(m.reads == 0u);
++    CHECK(m.writes == 0u);
++    CHECK(!lilac_v762_lpg_should_log(&st));
++
++    char line[LILAC_V762_LPG_LINE_MAX];
++    size_t n = lilac_v762_lpg_format_line(&st, line);
++    CHECK(n > 0u && n < LILAC_V762_LPG_LINE_MAX);
++    CHECK(std::strcmp(line, "SWEET LPG V762: bypassed=1 arg=sweetlpg=0") == 0);
++
++    // Null resilience
++    lilac_v762_lpg_init(nullptr, true);
++    CHECK(lilac_v762_lpg_poll_step(nullptr, &ops, &m) == LILAC_V762_LPG_NO_VALID);
++    CHECK(!lilac_v762_lpg_should_log(nullptr));
++    CHECK(lilac_v762_lpg_format_line(nullptr, line) == 0u);
++    CHECK(lilac_v762_lpg_format_line(&st, nullptr) == 0u);
++    CHECK(lilac_v762_lpg_safe_read(nullptr, &m, 0x3B3u, 0x04u, nullptr) == -1);
++    CHECK(lilac_v762_lpg_compute_ctrl_sig(nullptr) == 0u);
++    CHECK(lilac_v762_lpg_read_sample(&ops, &m, nullptr) == 1u);
++
++    // Worst-case max-width formatted line strictly < 180 B
++    lilac_v762_lpg_init(&st, true);
++    st.has_valid = true;
++    st.sample.valid = true;
++    st.sample.en_mask = 7u;
++    st.sample.src_mask = 7u;
++    for (unsigned i = 0u; i < 3u; ++i) {
++        st.sample.ch[i].ptype = 0xFFu;
++        st.sample.ch[i].psub = 0xFFu;
++        st.sample.ch[i].size_clk = 0xFFu;
++        st.sample.ch[i].prediv_clk = 0xFFu;
++        st.sample.ch[i].en_ctrl = 0xFFu;
++        st.sample.ch[i].pwm_val = 511u;
++    }
++    st.poll_ok = 4294967295u;
++    st.diag_stage = 10u;
++    n = lilac_v762_lpg_format_line(&st, line);
++    CHECK(n > 0u && n < LILAC_V762_LPG_LINE_MAX);
++}
++
++int
++main()
++{
++    test_allowlist_exhaustive();
++    test_nominal_and_decoding();
++    test_diag_stages_and_fail_closed();
++    test_bypass_and_null_safety();
++    std::printf("test_v762_lpg_proto: pass=%d fail=%d\n", g_pass, g_fail);
++    return g_fail == 0 ? 0 : 1;
++}
