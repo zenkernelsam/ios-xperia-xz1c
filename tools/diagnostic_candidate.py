@@ -790,6 +790,22 @@ def audit(version, kernel_sha=None):
                     'v743_r3_periph_candidate_verified': True, 'v744_periph_candidate_verified': True,
                     'v745_periph_candidate_verified': True, 'v745_r2_periph_candidate_verified': True,
                     'v746_periph_candidate_verified': True, 'v747_periph_candidate_verified': True, 'v748_periph_candidate_verified': True, 'v749_periph_candidate_verified': True, 'v750_periph_candidate_verified': True, 'v751_periph_candidate_verified': True, 'v752_periph_candidate_verified': True, 'v753_periph_candidate_verified': True, 'v754_periph_candidate_verified': True, 'v755_periph_candidate_verified': True, 'v756_periph_candidate_verified': True, 'v757_periph_candidate_verified': True, 'v758_periph_candidate_verified': True, 'v759_periph_candidate_verified': True, 'v760_periph_candidate_verified': True, 'v761_periph_candidate_verified': True, 'base_frozen_source_audit': base}
+        if kernel_sha == PERIPH_V762_KERNEL_SHA:
+            v762_stage = ROOT / PERIPH_V762_BUILD
+            bm = json.loads((v762_stage / 'v762-build-manifest.json').read_bytes())
+            assert bm['version'] == '762'
+            assert bm['frozen_sources']['SweetGPU.cpp']['post_sha256'] == 'aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157'
+            assert all(v['bytes_changed'] == 0 for v in bm['frozen_sources'].values())
+            assert len(bm['frozen_objects']) == 1107 and all(v['pre_sha256'] == v['post_sha256'] for v in bm['frozen_objects'].values())
+            assert sha((v762_stage / 'kernel.v762.macho').read_bytes()) == PERIPH_V762_KERNEL_SHA
+            verify_wled_kernel(version, kernel_path(version, kernel_sha).read_bytes())
+            return {'version': version, 'audited_sources': len(config['source_hashes']), 'source_binding': config['binding'],
+                    'actual_sources_match': True, 'kernel_sha256': PERIPH_V762_KERNEL_SHA, 'diagnostic_markers_linked': True,
+                    'v740_periph_candidate_verified': True, 'v741_periph_candidate_verified': True,
+                    'v742_periph_candidate_verified': True, 'v743_periph_candidate_verified': True,
+                    'v743_r3_periph_candidate_verified': True, 'v744_periph_candidate_verified': True,
+                    'v745_periph_candidate_verified': True, 'v745_r2_periph_candidate_verified': True,
+                    'v746_periph_candidate_verified': True, 'v747_periph_candidate_verified': True, 'v748_periph_candidate_verified': True, 'v749_periph_candidate_verified': True, 'v750_periph_candidate_verified': True, 'v751_periph_candidate_verified': True, 'v752_periph_candidate_verified': True, 'v753_periph_candidate_verified': True, 'v754_periph_candidate_verified': True, 'v755_periph_candidate_verified': True, 'v756_periph_candidate_verified': True, 'v757_periph_candidate_verified': True, 'v758_periph_candidate_verified': True, 'v759_periph_candidate_verified': True, 'v760_periph_candidate_verified': True, 'v761_periph_candidate_verified': True, 'v762_periph_candidate_verified': True, 'base_frozen_source_audit': base}
         stage = config['stage']
         m = config['manifest']
         bm_raw = (stage / 'v740-build-manifest.json').read_bytes()
