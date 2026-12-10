@@ -38,7 +38,7 @@ index 019e60c..7d8e901 100644
  class LilacHapticsService : public IOService {
  	OSDeclareDefaultStructors(LilacHapticsService);
  public:
-@@ -3954,6 +3963,147 @@ LilacPmicQnovoService::setProperties(OSObject *)
+@@ -3954,6 +3963,148 @@ LilacPmicQnovoService::setProperties(OSObject *)
  	return kIOReturnUnsupported;
  }
  
@@ -187,7 +187,7 @@ index 019e60c..7d8e901 100644
  static bool g_lilac_v740_periph_attached;
  
  extern void lilac_v740_periph_services_attach(IOService *expert);
-@@ -4326,9 +4476,23 @@ lilac_v740_periph_services_attach(IOService *expert)
+@@ -4326,9 +4477,23 @@ lilac_v740_periph_services_attach(IOService *expert)
  			qn->release();
  		}
  	}
