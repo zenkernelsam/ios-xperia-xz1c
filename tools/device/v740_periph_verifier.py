@@ -80,7 +80,7 @@ RE_LOOP_ACK = re.compile(r"^SWEET LOOP ACK FASTBOOT token=([0-9a-f]{16})\b")
 # 0001: Peripheral IOKit services
 RE_PERIPH_V740 = re.compile(
     r"SWEET PERIPH V740: dt_hap=(\d+) hap=(\d+) rgb=(\d+) hall=(\d+)"
-    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?(?:\s+rtc=(\d+))?(?:\s+vreg=(\d+))?(?:\s+pmicgpio=(\d+))?(?:\s+vadc=(\d+))?(?:\s+tempalarm=(\d+))?(?:\s+coincell=(\d+))?\b"
+    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?(?:\s+rtc=(\d+))?(?:\s+vreg=(\d+))?(?:\s+pmicgpio=(\d+))?(?:\s+vadc=(\d+))?(?:\s+tempalarm=(\d+))?(?:\s+coincell=(\d+))?(?:\s+revid=(\d+))?\b"
 )
 RE_HAP_SVC = re.compile(
     r"SWEET HAP SVC: ms=(\d+) vm=0x([0-9a-fA-F]+) rc=(-?\d+) total=(\d+) rl=(\d+)\b"
@@ -340,6 +340,25 @@ RE_COINCELL_V750_ERR = re.compile(
 )
 RE_CMDLINE_COINCELL_OFF = re.compile(r"(?:^|\s)sweetcoincell=0(?:\s|$)")
 
+# v751 F1: LilacPmicRevidService PM8998 + PMI8998 + PM8005 REVID read-only SPMI Observer
+RE_REVID_V751_OK = re.compile(
+    r"SWEET REVID V751: ok=1 m=(\d+) pm=([^\s]+) pmi=([^\s]+) pm8005=([^\s]+) "
+    r"p=(\d+)(?:\s+d=(\d+)/(\d+)/(\d+))?\b"
+)
+RE_REVID_V751_FIELD = re.compile(
+    r"^(\d+)\.(\d+)/(\d+)\.(\d+)/([0-9a-fA-F]{2}):([0-9a-fA-F]{2})$"
+)
+RE_REVID_V751_BYPASSED = re.compile(
+    r"SWEET REVID V751: bypassed=1 arg=sweetrevid=0\b"
+)
+RE_REVID_V751_STOPPED = re.compile(
+    r"SWEET REVID V751: stopped=1 streak=(\d+) inv=(\d+) oob=(\d+)(?:\s+d=(\d+)/(\d+)/(\d+))?\b"
+)
+RE_REVID_V751_ERR = re.compile(
+    r"SWEET REVID V751: ok=0 err=([^\s]+)(?:\s+d=(\d+)/(\d+)/(\d+))?\b"
+)
+RE_CMDLINE_REVID_OFF = re.compile(r"(?:^|\s)sweetrevid=0(?:\s|$)")
+
 # Serial completeness & line-length gate
 RE_VERMEER_STATUS = re.compile(
     r"VERMEER DEBUG: K70DBG004 events=(\d+) tx=(\d+) rx=(\d+) log=(\d+) dropped=(\d+)"
@@ -364,6 +383,7 @@ SCOPED_LINE_PREFIXES = (
     "SWEET VADC V748:",
     "SWEET TEMPALARM V749:",
     "SWEET COINCELL V750:",
+    "SWEET REVID V751:",
     "SWEET QUIET STUB ",
     "SWEET GEOSAFEAREA ",
     "SWEET GEO:",
@@ -1109,6 +1129,196 @@ def check_display_bl_sync_v741(
             "max_faults": max_faults,
             "uncertain_events": uncertain_events,
             "sleep_wake_cycle_verified": cycle_verified,
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
+def check_revid_v751(
+    boot_lines: list[tuple[int, str, bytes]],
+    *,
+    allow_bypass: bool = False,
+    min_valid_domains: int = 1,
+    max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
+) -> dict[str, Any]:
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+    revid_registered: bool | None = None
+    cmdline_bypass = False
+    log_bypass = False
+    ok_samples: list[dict[str, Any]] = []
+    stopped_events: list[dict[str, Any]] = []
+    err_events: list[dict[str, Any]] = []
+    max_line_seen = 0
+    over_limit_lines = 0
+    prev_poll = 0
+    inv_total = 0
+    oob_total = 0
+    max_domains_seen = 0
+    domains_seen_union = 0
+
+    for line_no, text, raw_line in boot_lines:
+        m_reg = RE_PERIPH_V740.search(text)
+        if m_reg and m_reg.group(14) is not None:
+            rv_val = int(m_reg.group(14))
+            revid_registered = rv_val == 1
+            evidence.append(_ev(line_no, text))
+            if rv_val != 1:
+                regressions.append(
+                    f"v751 F1 REVID registration failed: revid={rv_val} at line {line_no}"
+                )
+            continue
+
+        if RE_CMDLINE_REVID_OFF.search(text) and "SWEET REVID V751:" not in text:
+            cmdline_bypass = True
+            evidence.append(_ev(line_no, text))
+
+        if "SWEET REVID V751:" not in text:
+            continue
+
+        nbytes = _scoped_line_bytes(text, raw_line, "SWEET REVID V751:")
+        if nbytes > max_line_seen:
+            max_line_seen = nbytes
+        if nbytes > max_line_bytes:
+            over_limit_lines += 1
+            regressions.append(
+                f"SWEET REVID V751 line exceeds {max_line_bytes} B ({nbytes} B) at line {line_no}"
+            )
+
+        if RE_REVID_V751_BYPASSED.search(text):
+            log_bypass = True
+            evidence.append(_ev(line_no, text))
+            continue
+
+        m_stop = RE_REVID_V751_STOPPED.search(text)
+        if m_stop:
+            rec = {
+                "line": line_no,
+                "streak": int(m_stop.group(1)),
+                "inv": int(m_stop.group(2)),
+                "oob": int(m_stop.group(3)),
+            }
+            inv_total = max(inv_total, rec["inv"])
+            oob_total = max(oob_total, rec["oob"])
+            stopped_events.append(rec)
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v751 F1 REVID fail-closed stopped streak={rec['streak']} "
+                f"inv={rec['inv']} oob={rec['oob']} at line {line_no}"
+            )
+            continue
+
+        m_err = RE_REVID_V751_ERR.search(text)
+        if m_err:
+            err_events.append({"line": line_no, "err": m_err.group(1)})
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v751 F1 REVID error ok=0 err={m_err.group(1)} at line {line_no}"
+            )
+            continue
+
+        m_ok = RE_REVID_V751_OK.search(text)
+        if not m_ok:
+            evidence.append(_ev(line_no, text))
+            regressions.append(f"malformed SWEET REVID V751 line at line {line_no}")
+            continue
+
+        mask = int(m_ok.group(1))
+        pm_str = m_ok.group(2)
+        pmi_str = m_ok.group(3)
+        pm8005_str = m_ok.group(4)
+        poll = int(m_ok.group(5))
+
+        rec = {
+            "line": line_no,
+            "mask": mask,
+            "pm": pm_str,
+            "pmi": pmi_str,
+            "pm8005": pm8005_str,
+            "poll": poll,
+        }
+        ok_samples.append(rec)
+        evidence.append(_ev(line_no, text))
+
+        if mask < 1 or mask > 7:
+            inv_total += 1
+            regressions.append(f"SWEET REVID V751 invalid mask={mask} at line {line_no}")
+        else:
+            domains_seen_union |= mask
+            dom_cnt = bin(mask).count("1")
+            max_domains_seen = max(max_domains_seen, dom_cnt)
+            if dom_cnt < min_valid_domains:
+                regressions.append(
+                    f"SWEET REVID V751 domain count {dom_cnt} < min {min_valid_domains} at line {line_no}"
+                )
+            for bit, name, val_s in ((1, "pm", pm_str), (2, "pmi", pmi_str), (4, "pm8005", pm8005_str)):
+                if mask & bit:
+                    mf = RE_REVID_V751_FIELD.match(val_s)
+                    if not mf:
+                        inv_total += 1
+                        regressions.append(
+                            f"SWEET REVID V751 malformed {name}={val_s} at line {line_no}"
+                        )
+                    else:
+                        ptype = int(mf.group(5), 16)
+                        psub = int(mf.group(6), 16)
+                        if ptype in (0x00, 0xFF) or psub in (0x00, 0xFF):
+                            inv_total += 1
+                            regressions.append(
+                                f"SWEET REVID V751 invalid {name} ptype=0x{ptype:02x} psub=0x{psub:02x} at line {line_no}"
+                            )
+                elif val_s != "na":
+                    inv_total += 1
+                    regressions.append(
+                        f"SWEET REVID V751 unexpected {name}={val_s} when mask={mask} at line {line_no}"
+                    )
+
+        if poll < 1 or poll <= prev_poll:
+            regressions.append(
+                f"SWEET REVID V751 non-monotonic poll={poll} (prev={prev_poll}) at line {line_no}"
+            )
+        prev_poll = max(prev_poll, poll)
+
+    fail_closed_count = len(stopped_events) + len(err_events)
+    bypassed = cmdline_bypass or log_bypass
+    if bypassed:
+        if cmdline_bypass and not log_bypass:
+            regressions.append(
+                "sweetrevid=0 set in boot-args but missing "
+                "'SWEET REVID V751: bypassed=1 arg=sweetrevid=0' confirmation"
+            )
+        if ok_samples:
+            regressions.append(
+                f"v751 F1 REVID bypass violated: observed {len(ok_samples)} 'ok=1' "
+                f"SPMI poll line(s) while sweetrevid=0 active"
+            )
+        if not allow_bypass:
+            regressions.append("v751 F1 REVID bypassed via 'sweetrevid=0'")
+    else:
+        if not ok_samples and fail_closed_count == 0:
+            regressions.append(
+                "missing 'SWEET REVID V751: ok=1 ...' read-only SPMI Observer telemetry line"
+            )
+
+    return {
+        "name": "revid_v751",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "revid_registered": revid_registered,
+            "revid_bypassed": bypassed,
+            "cmdline_sweetrevid_zero": cmdline_bypass,
+            "log_bypassed_confirmed": log_bypass,
+            "sample_count": len(ok_samples),
+            "fail_closed": fail_closed_count,
+            "inv": inv_total,
+            "oob": oob_total,
+            "max_domains_seen": max_domains_seen,
+            "domains_seen_mask": domains_seen_union,
+            "max_poll": prev_poll,
+            "max_line_bytes_seen": max_line_seen,
+            "over_limit_lines": over_limit_lines,
+            "last_sample": ok_samples[-1] if ok_samples else None,
         },
         "evidence": evidence,
         "regressions": regressions,
@@ -3568,6 +3778,8 @@ def verify_log_bytes(
     allow_v749_tempalarm_bypass: bool = False,
     min_v749_tempalarm_domains: int = 1,
     allow_v750_coincell_bypass: bool = False,
+    allow_v751_revid_bypass: bool = False,
+    min_v751_revid_domains: int = 1,
 ) -> dict[str, Any]:
     lines = _extract_lines(raw_bytes)
     window = _detect_window(lines, token)
@@ -3692,6 +3904,14 @@ def verify_log_bytes(
             max_line_bytes=max_line_bytes,
         )
 
+    if "v751-revid" in modes:
+        checks["revid_v751"] = check_revid_v751(
+            boot_lines,
+            allow_bypass=allow_v751_revid_bypass,
+            min_valid_domains=min_v751_revid_domains,
+            max_line_bytes=max_line_bytes,
+        )
+
     checks["serial_integrity"] = check_serial_integrity(
         boot_lines,
         live_lines,
@@ -3768,7 +3988,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src.add_argument("--run-dir", type=Path, help="Trial directory containing cycle-01/serial.raw.log")
     p.add_argument(
         "--mode",
-        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all", "v747-pmicgpio", "v747-all", "v748-vadc", "v748-all", "v749-tempalarm", "v749-all", "v750-coincell", "v750-all"),
+        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all", "v747-pmicgpio", "v747-all", "v748-vadc", "v748-all", "v749-tempalarm", "v749-all", "v750-coincell", "v750-all", "v751-revid", "v751-all"),
         default="both",
         help="Verification mode (default: both)",
     )
@@ -3806,6 +4026,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--v750",
         action="store_true",
         help="Shorthand to include v750 F1 PM8998 Coincell telemetry check (upgrades default mode to v750-all)",
+    )
+    p.add_argument(
+        "--v751",
+        action="store_true",
+        help="Shorthand to include v751 F1 PM8998/PMI8998/PM8005 REVID telemetry check (upgrades default mode to v751-all)",
     )
     p.add_argument("--token", help="Optional 16-hex boot token to strictly bind LIVE..ACK")
     p.add_argument("--output", type=Path, help="Write full JSON report to this path")
@@ -3847,6 +4072,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-v749-tempalarm-bypass", action="store_true")
     p.add_argument("--min-v749-tempalarm-domains", type=int, default=1)
     p.add_argument("--allow-v750-coincell-bypass", action="store_true")
+    p.add_argument("--allow-v751-revid-bypass", action="store_true")
+    p.add_argument("--min-v751-revid-domains", type=int, default=1)
     return p
 
 
@@ -3908,6 +4135,10 @@ def main(argv: list[str] | None = None) -> int:
         modes = ("v750-coincell",)
     elif args.mode == "v750-all":
         modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell")
+    elif args.mode == "v751-revid":
+        modes = ("v751-revid",)
+    elif args.mode == "v751-all":
+        modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid")
     else:
         modes = (args.mode,)
     if args.v744:
@@ -3945,6 +4176,11 @@ def main(argv: list[str] | None = None) -> int:
             modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell")
         elif "v750-coincell" not in modes:
             modes = tuple(list(modes) + ["v750-coincell"])
+    if args.v751:
+        if args.mode == "both":
+            modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid")
+        elif "v751-revid" not in modes:
+            modes = tuple(list(modes) + ["v751-revid"])
     quiet_targets = tuple(t.strip() for t in args.quiet_targets.split(",") if t.strip())
     raw_bytes = log_path.read_bytes()
 
@@ -3986,6 +4222,8 @@ def main(argv: list[str] | None = None) -> int:
         allow_v749_tempalarm_bypass=args.allow_v749_tempalarm_bypass,
         min_v749_tempalarm_domains=args.min_v749_tempalarm_domains,
         allow_v750_coincell_bypass=args.allow_v750_coincell_bypass,
+        allow_v751_revid_bypass=args.allow_v751_revid_bypass,
+        min_v751_revid_domains=args.min_v751_revid_domains,
     )
 
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"

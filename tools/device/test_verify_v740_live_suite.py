@@ -1365,6 +1365,51 @@ class TestVerifyV740LiveSuite(unittest.TestCase):
         self.assertEqual(rep_miss["verdict"], "FAIL")
         self.assertTrue(any("SWEET COINCELL V750" in msg for msg in rep_miss["regressions"]))
 
+    def _make_good_r14_v751(self, extra_v751: list[str] | None = None) -> Path:
+        tok_r14 = "b1c2d3e4f5061728"
+        v751_lines = extra_v751 if extra_v751 is not None else [
+            "SWEET FB: display off",
+            "SWEET FB BL SYNC: off=1 rc=0 duty=0 sleeps=1 wakes=0 faults=0",
+            "SWEET FB: display on",
+            "SWEET FB BL SYNC: off=0 rc=0 duty=1024 sleeps=1 wakes=1 faults=0",
+            "SWEET HALL V741: lid=1 trans=1 poll_ok=4 cfg=0x00000003 io=0x00000000",
+            "SWEET TSENS V742: ok=1 v=20/20 cpu=46.1 gpu=41.8 max=48.9 hw=2.3/2.3 poll=1 inv=0 oob=0",
+            "SWEET CPUFREQ V743: ok=1 v=2/2 pwr=1900MHz(L=99,d=1) perf=2457MHz(L=128,d=1) lock=3 poll=1 inv=0 oob=0",
+            "SWEET PWRTELE V744: ok=1 m=7 pon=0x01/0x00/0x02 smb=05/00/00/01/00/20 u=08 fg=86%/4185mV/-320mA p=1",
+            "SWEET PMICRTC V745: ok=1 m=3 rtc=2769138 en=1 drift=+0 stale=0 alm=1/0/2772738 p=1",
+            "SWEET VREG V746: ok=1 m=7 ibb=1/1/5500 lab=1/1/5500 s10=1/1 s13=1/1 s1=1/1 p=1 d=0/0/0",
+            "SWEET PMICGPIO V747: ok=1 m=3 g5=1/1/0 g6=1/1/0 g20=1/0/1 g21=1/0/0 i1=1/1/0 i5=1/0/1 p=1 d=0/0",
+            "SWEET VADC V748: ok=1 m=3 v31=1/01/6000 tm34=1/01/5800 rr245=1/01/4200 p=1 d=0/0",
+            "SWEET TEMPALARM V749: ok=1 m=7 pm=1/0/0/105 pmi=1/0/0/115 pm8005=1/0/0/125 p=1 d=0/0/0",
+            "SWEET COINCELL V750: ok=1 en=1 rset=2100 vset=3200 ptype=0x1c psub=0x01 p=1 d=0",
+            "SWEET REVID V751: ok=1 m=7 pm=2.0/2.0/51:01 pmi=2.0/2.0/51:01 pm8005=1.0/1.0/51:01 p=1 d=0/0/0",
+        ]
+        base = [
+            (
+                "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1"
+                if l.startswith("SWEET PERIPH V740:")
+                else l
+            )
+            for l in _base_v740_periph_lines(tok_r14)
+        ]
+        lines = base + _ux_turbo_lines() + v751_lines + _four_phase_return_lines(tok_r14)
+        return _write_trial_dir(self.tmp / "gpu-v751-turbo-r1", tok_r14, lines)
+
+    def test_46_v751_cli_flag_and_missing_revid_fail(self) -> None:
+        r14 = self._make_good_r14_v751()
+        out_buf = io.StringIO()
+        with redirect_stdout(out_buf):
+            rc = suite.main(["--v751-gpu-dir", str(r14), "--require-v751-gpu", "--v751"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out_buf.getvalue())
+        self.assertEqual(parsed["verdict"], "PASS")
+        self.assertEqual(parsed["summary"]["rounds_passed"], 1)
+
+        r13_no_rv = self._make_good_r13_v750()
+        rep_miss = suite.verify_v740_live_suite(gpu_dir=r13_no_rv, enable_v751=True)
+        self.assertEqual(rep_miss["verdict"], "FAIL")
+        self.assertTrue(any("SWEET REVID V751" in msg for msg in rep_miss["regressions"]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
