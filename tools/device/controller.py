@@ -16,6 +16,7 @@ sys.dont_write_bytecode = True
 import tempfile
 import time
 
+from cdc_circuit_breaker import CdcCircuitBreaker
 from policy import Decision, LogPolicy, Refuse, SERIAL, unique_fastboot, FastbootStability
 from numeric_boot_args import numeric_options
 from procguard import OwnedProcess, LiveLock, active_tool_processes, filter_external_tool_processes, recent_owned_pids, run as run_process
@@ -198,6 +199,8 @@ class LiveOps:
         self.boot_wire_error = None
         self.screen_result = None; self.screen_attempted = False; self.screen_token = None
         self._prepatch_health_verified = False
+        self.cdc_breaker = CdcCircuitBreaker(serial=SERIAL)
+        self.no_cooldown_wait = False
     def check_stop(self):
         if (self.journal.root / "STOP").exists(): raise Refuse("Operator stop requested")
         if self.deadline is not None and time.monotonic() >= self.deadline: raise Refuse("Whole-run time budget reached")
@@ -224,6 +227,20 @@ class LiveOps:
             self_pid=os.getpid(),
             owned_pids=recent_owned_pids(),
         )
+    def _check_cdc_circuit_breaker(self):
+        if self.cdc_breaker is not None:
+            self.cdc_breaker.check_before_live(
+                no_cooldown_wait=self.no_cooldown_wait,
+                check_stop=self.check_stop,
+                emit=lambda state, **data: self.journal.event(state, **data),
+            )
+    def record_cdc_outcome(self, row, cycle_dir=None):
+        if self.cdc_breaker is not None:
+            self.cdc_breaker.record_outcome(
+                row,
+                cycle_dir=cycle_dir,
+                emit=lambda state, **data: self.journal.event(state, **data),
+            )
     def _assert_no_debug_cdc(self):
         from serial.tools import list_ports
         if any(p.vid == 0x1209 and p.pid == 1 for p in list_ports.comports()):
@@ -273,6 +290,7 @@ class LiveOps:
             if json.loads(text): raise Refuse("A legacy boot/capture loop is running; refusing to interleave")
     def preflight_before_patch(self):
         self.check_stop()
+        self._check_cdc_circuit_breaker()
         self._assert_no_debug_cdc()
         self._run_host_preflight()
         self._host_preflight_completed = True
@@ -646,7 +664,10 @@ def execute(plan, artifacts, ops, journal):
                 row["checkpoint_log_sha256"] = hashlib.sha256(prefix).hexdigest()
             write_json(directory / "checkpoint.json", row)
             if not live:
-                row["result"] = "STOP_NO_LIVE_SESSION"; journal.result(row); break
+                row["result"] = "STOP_NO_LIVE_SESSION"; journal.result(row)
+                if not ops.simulated and hasattr(ops, "record_cdc_outcome"):
+                    ops.record_cdc_outcome(row, directory)
+                break
             journal.event("RESET_REQUESTED", cycle=cycle + 1, token=artifact.token)
             ops.request_reset(artifact); row["reset_requests"] = 1
             returned, ack, elapsed = ops.wait_return(artifact, step.get("return_seconds", 60))
@@ -655,7 +676,10 @@ def execute(plan, artifacts, ops, journal):
             raw = directory / "serial.raw.log"
             if raw.exists(): row["log_sha256"] = hashlib.sha256(raw.read_bytes()).hexdigest()
             if not returned or not ack:
-                row["result"] = "STOP_RESET_UNCONFIRMED"; journal.result(row); break
+                row["result"] = "STOP_RESET_UNCONFIRMED"; journal.result(row)
+                if not ops.simulated and hasattr(ops, "record_cdc_outcome"):
+                    ops.record_cdc_outcome(row, directory)
+                break
             journal.event("FASTBOOT_HEALTHY", cycle=cycle + 1)
             if step.get("return_evidence", "legacy") != "legacy":
                 from return_evidence import inspect_return
@@ -667,8 +691,13 @@ def execute(plan, artifacts, ops, journal):
                 journal.event("RETURN_LOG_EVIDENCE", cycle=cycle + 1, **evidence)
                 if not evidence["complete"]:
                     row.update(result="STOP_RETURN_EVIDENCE_MISSING", reason=evidence["reason"])
-                    journal.result(row); break
+                    journal.result(row)
+                    if not ops.simulated and hasattr(ops, "record_cdc_outcome"):
+                        ops.record_cdc_outcome(row, directory)
+                    break
             row["result"] = row["decision"]; journal.result(row)
+            if not ops.simulated and hasattr(ops, "record_cdc_outcome"):
+                ops.record_cdc_outcome(row, directory)
             if row["decision"] == "STOP": break  # RPM/nonrecoverable states never retry.
             action = step.get("on_pass" if row["decision"] == "PASS" else "on_failure", "stop")
             if action == "stop": break

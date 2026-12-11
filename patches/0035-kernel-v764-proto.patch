@@ -38,7 +38,7 @@ index 019e60c..7d8e901 100644
  class LilacHapticsService : public IOService {
  	OSDeclareDefaultStructors(LilacHapticsService);
  public:
-@@ -3954,6 +3963,148 @@ LilacPmicQnovoService::setProperties(OSObject *)
+@@ -3954,6 +3963,151 @@ LilacPmicQnovoService::setProperties(OSObject *)
  	return kIOReturnUnsupported;
  }
  
@@ -57,6 +57,7 @@ index 019e60c..7d8e901 100644
 +	IOTimerEventSource *fTimer;
 +	bool fSpmiReady;
 +	bool fRunning;
++	bool fFirstErrorLogged;
 +	void publishProperties(void);
 +	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
 +	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
@@ -93,21 +94,16 @@ index 019e60c..7d8e901 100644
 +	fLoop = nullptr;
 +	fTimer = nullptr;
 +	fRunning = false;
++	fFirstErrorLogged = false;
 +	lilac_v764_misc_init(&fState, enabled);
 +	setName("pmic-misc-observer");
 +	setProperty("compatible", "qcom,pmi8998-misc-observer");
++	setProperty("first-poll-ms", (uint32_t)LILAC_V764_MISC_FIRST_POLL_MS, 32);
 +	setProperty("poll-ms", (uint32_t)LILAC_V764_MISC_POLL_MS, 32);
-+	char line[LILAC_V764_MISC_LINE_MAX];
 +	if (fState.bypassed) {
++		char line[LILAC_V764_MISC_LINE_MAX];
 +		(void)lilac_v764_misc_format_line(&fState, line);
 +		IOLog("%s\n", line);
-+	} else if (fSpmiReady) {
-+		auto rc = lilac_v764_misc_poll_step(&fState, &fOps, nullptr);
-+		if ((rc == LILAC_V764_MISC_OK && lilac_v764_misc_should_log(&fState)) ||
-+		    rc == LILAC_V764_MISC_NO_VALID || rc == LILAC_V764_MISC_STOPPED) {
-+			(void)lilac_v764_misc_format_line(&fState, line);
-+			IOLog("%s\n", line);
-+		}
 +	}
 +	publishProperties();
 +	return true;
@@ -122,7 +118,7 @@ index 019e60c..7d8e901 100644
 +	fTimer = IOTimerEventSource::timerEventSource(this, &LilacPmicMiscService::timerFired);
 +	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
 +		fRunning = true;
-+		fTimer->setTimeoutMS(LILAC_V764_MISC_POLL_MS);
++		fTimer->setTimeoutMS(LILAC_V764_MISC_FIRST_POLL_MS);
 +	}
 +	return true;
 +}
@@ -137,6 +133,13 @@ index 019e60c..7d8e901 100644
 +	if (rc == LILAC_V764_MISC_OK) {
 +		self->publishProperties();
 +		if (lilac_v764_misc_should_log(&self->fState)) {
++			(void)lilac_v764_misc_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V764_MISC_NO_VALID) {
++		self->publishProperties();
++		if (!self->fFirstErrorLogged) {
++			self->fFirstErrorLogged = true;
 +			(void)lilac_v764_misc_format_line(&self->fState, line);
 +			IOLog("%s\n", line);
 +		}
@@ -187,7 +190,7 @@ index 019e60c..7d8e901 100644
  static bool g_lilac_v740_periph_attached;
  
  extern void lilac_v740_periph_services_attach(IOService *expert);
-@@ -4326,9 +4477,23 @@ lilac_v740_periph_services_attach(IOService *expert)
+@@ -4326,9 +4480,23 @@ lilac_v740_periph_services_attach(IOService *expert)
  			qn->release();
  		}
  	}
@@ -218,7 +221,7 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/iokit/Kernel/arm/LilacPmicMiscCore.h
-@@ -0,0 +1,314 @@
+@@ -0,0 +1,315 @@
 +/* SPDX-License-Identifier: BSD-2-Clause
 + * v764 Non-Frozen Peripheral Prototype Core:
 + *   LilacPmicMiscService -- PMI8998 MISC Peripheral
@@ -287,6 +290,7 @@ index 0000000..1111111
 +    LILAC_V764_MISC_INT_RT_STS_OFF     = 0x10u,
 +
 +    /* Cadence & bounds */
++    LILAC_V764_MISC_FIRST_POLL_MS      = 1000u,
 +    LILAC_V764_MISC_POLL_MS            = 5000u,
 +    LILAC_V764_MISC_LOG_EVERY_N        = 6u,
 +    LILAC_V764_MISC_MAX_STREAK         = 3u,
@@ -538,7 +542,7 @@ new file mode 100644
 index 0000000..1111111
 --- /dev/null
 +++ b/iokit/Kernel/arm/test_v764_misc_proto.cpp
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,241 @@
 +// SPDX-License-Identifier: BSD-2-Clause
 +// Host unit tests for v764 PMI8998 MISC Peripheral (PPID 0x209)
 +// Strictly Read-Only SPMI Observer (LilacPmicMiscCore.h).
@@ -634,6 +638,9 @@ index 0000000..1111111
 +    lilac_v764_misc_init(&st, true);
 +    char line[LILAC_V764_MISC_LINE_MAX];
 +
++    CHECK(LILAC_V764_MISC_FIRST_POLL_MS == 1000u);
++    CHECK(LILAC_V764_MISC_POLL_MS == 5000u);
++    CHECK(LILAC_V764_MISC_FIRST_POLL_MS < LILAC_V764_MISC_POLL_MS);
 +    CHECK(lilac_v764_misc_poll_step(&st, &ops, &mock) == LILAC_V764_MISC_OK);
 +    CHECK(st.has_valid);
 +    CHECK(st.poll_ok == 1u);
@@ -692,6 +699,9 @@ index 0000000..1111111
 +    CHECK(st.diag_stage == 2u);
 +    CHECK(st.bad_streak == 1u);
 +    CHECK(!st.stopped);
++    size_t err_len = lilac_v764_misc_format_line(&st, line);
++    CHECK(err_len > 0u && err_len < LILAC_V764_MISC_LINE_MAX);
++    CHECK(std::strcmp(line, "SWEET MISC V764: ok=0 err=no_valid_misc d=2") == 0);
 +
 +    /* Invalid psub=0x00 -> stage=2 */
 +    mock.regs[{0x209u, 0x04u}] = 0x0Au;

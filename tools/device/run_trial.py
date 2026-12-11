@@ -2,6 +2,7 @@
 import argparse,hashlib,json,os,re,subprocess,time
 from pathlib import Path
 from controller import Artifact,Journal,LiveOps,write_json,execute,checked_screen_capture_after,swipe_once_binding
+from cdc_circuit_breaker import CdcCircuitBreaker
 from package_trial import ROOT,prove_payload
 from policy import LogPolicy,Decision,Refuse
 from procguard import LiveLock
@@ -249,7 +250,7 @@ class DiagnosticOps(StartupObservation,LiveOps):
         return Decision('STOP','OBSERVATION_INCOMPLETE'),policy.live
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--bundle',required=True);p.add_argument('--directory',required=True)
+    p=argparse.ArgumentParser();p.add_argument('--bundle');p.add_argument('--directory')
     p.add_argument('--private-evidence');p.add_argument('--owner-evidence');p.add_argument('--ready-evidence')
     p.add_argument('--cpu-evidence');p.add_argument('--rpm-evidence');p.add_argument('--live',action='store_true')
     p.add_argument('--gles-evidence')
@@ -260,7 +261,24 @@ def main():
     p.add_argument('--min-observe-seconds',type=int,default=0,help='Minimum observation seconds before GOALS_STABLE can trigger fastboot return (0 keeps default)')
     p.add_argument('--selftest-hold-timeout',type=int,default=0,help='Optional bounded timeout (seconds) for --hold-for-selftest; 0 uses plan observe_seconds')
     p.add_argument('--wait-before-guard',type=int,default=0)
-    a=p.parse_args();bundle=Path(a.bundle)
+    p.add_argument('--reset-no-debug-cdc-streak',action='store_true',help='Reset consecutive no_debug_cdc circuit-breaker streak after physical recovery')
+    p.add_argument('--no-cooldown-wait',action='store_true',help='Refuse instead of waiting when post-no_debug_cdc cooldown is active')
+    p.add_argument('--cdc-guard-state',default=None,help='Optional override path for the no_debug_cdc circuit-breaker JSON state file')
+    p.add_argument('--cdc-cooldown-seconds',type=float,default=None,help='Optional override for post-no_debug_cdc cooldown duration in seconds')
+    p.add_argument('--cdc-max-streak',type=int,default=None,help='Optional override for consecutive no_debug_cdc halt threshold')
+    a=p.parse_args()
+    if a.reset_no_debug_cdc_streak:
+        breaker=CdcCircuitBreaker(
+            state_path=a.cdc_guard_state,
+            max_streak=a.cdc_max_streak,
+            cooldown_seconds=a.cdc_cooldown_seconds,
+        )
+        reset_state=breaker.reset(reason='cli_reset')
+        if not a.bundle and not a.directory:
+            print(json.dumps({'cdc_circuit_breaker_reset':True,'state':reset_state}),flush=True);return 0
+    if not a.bundle or not a.directory:
+        p.error('--bundle and --directory are required unless --reset-no-debug-cdc-streak is used standalone')
+    bundle=Path(a.bundle)
     assert a.wait_before_guard==0 or 30<=a.wait_before_guard<=120, 'Pre-guard wait must leave the full current-boot return budget'
     record=json.loads((bundle/'artifacts.json').read_text())['artifacts'][0]
     Artifact(record).validate();mode=record['trial_mode'];kernel=record['kernel_sha256']
@@ -363,6 +381,12 @@ def main():
     (directory/'source-audit.log').write_text(audit.stdout+audit.stderr)
     journal=Journal(directory);lock=LiveLock(directory/'device.lock');ops=DiagnosticOps(journal)
     ops.wait_before_guard_seconds=a.wait_before_guard
+    ops.cdc_breaker=CdcCircuitBreaker(
+        state_path=a.cdc_guard_state,
+        max_streak=a.cdc_max_streak,
+        cooldown_seconds=a.cdc_cooldown_seconds,
+    )
+    ops.no_cooldown_wait=a.no_cooldown_wait
     ops.min_observe_seconds=a.min_observe_seconds
     ops.hold_for_selftest=a.hold_for_selftest
     ops.selftest_hold_timeout=a.selftest_hold_timeout

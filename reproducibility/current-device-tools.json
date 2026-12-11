@@ -6,7 +6,8 @@
     "boot_once.py": "e862e430514f7aaceb5ac5b2037a19770ba91889cb0088438e925b920dcde83c",
     "capture.py": "6bf670ec0fd55b50ee5f83997931dee98549461435f89474dfd3b757e3b39c70",
     "clock_evidence.py": "0e7d7fcf93daf09af915b974c6b06a7165408bf1891ba553427330fcd089c42f",
-    "controller.py": "ed8551481c0b335c9da3394c953fdcf5ddca39e1001e298b1af2e8fbbcbf6bd8",
+    "cdc_circuit_breaker.py": "aebb6a9b394cd936eb2fbc049f8dd4cedfd4929531ecf44f5e0c32af62ddfdfe",
+    "controller.py": "e318c3021b711cc6bd10cf0473aa4e0d73a15293d1f0e28b409c51cf62f80898",
     "exception_evidence.py": "c4b1cfd24ec2cc2a942b351797b6cab1445873350ca7b96be4540b03ce596921",
     "failed_queue_evidence.py": "a5b29da0bec03a5fc48270421712e8a392a2c8fba9f351a3d15cd98c0bf14bce",
     "failed_trial_evidence.py": "29dd2d109d7867d9f0e15c71914b5cee8c228ab57b4706cde27b5576375180f1",
@@ -25,7 +26,7 @@
     "procguard.py": "1c530d670000b08d28d26a7f3f3aad8b0cb06a84c6be6399efe51ce096c6e2ae",
     "readonly_pixels.py": "bd1c86eddff0c7ca30d74b63cf2c5ac200a4691360f78f121e4cced5cd86fb5f",
     "return_evidence.py": "5142d3a90e89f64f796f2ce70227b28703afbca5be582ef25b6d638b09ae7e8d",
-    "run_trial.py": "44ffa1cfe2de0d4b49d3c0177183f6755d9e20aa8d47362c5717efe874173281",
+    "run_trial.py": "a555172328aa573906e1cb9480c942a40c9d2403d3a3da8bd10b5ce4c6419b01",
     "serial_worker.py": "51788b7c9982559fd07841778436e4853a31808da089842546a071ecb99a9574",
     "sony_usb_guard.py": "e1f636a6327530f28ef407732d58f0e7310494c4660010f793f4dcbe2ebdc4c6",
     "source_region_evidence.py": "748edd1bd5e5783e12a925524876a36e7d2538ad18700ba1af55b6b940ac5b2f",
@@ -165,7 +166,8 @@
     "ui_selftest.py": "3ac00d132e2a685517febdd98192c5af34250dd30964d02537d38f4d7b402396",
     "test_ui_selftest.py": "0e826b1f909960bb0729d1ab6b459d873fcc6bbd89c6009007a180d9e8231ef5",
     "compare_stage5_flights.py": "fc93571d1bda4019bba5139d71e34db97477d9d5a0b4ed5d5d382e567129557e",
-    "test_compare_stage5_flights.py": "d6e93125d60827aa918ce7d326bfaa8522e4dca861a510e4aecf8e77fc84b34b"
+    "test_compare_stage5_flights.py": "d6e93125d60827aa918ce7d326bfaa8522e4dca861a510e4aecf8e77fc84b34b",
+    "test_cdc_circuit_breaker.py": "69512c7b9a996ebf1c041c5f2f3ef23322afdafd6bda373f2940f4589a5329ec"
   },
   "supervisor_based_on_actual_tested_one_shot": true,
   "platform_tools_from_environment_or_PATH": true,
