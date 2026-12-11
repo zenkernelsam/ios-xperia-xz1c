@@ -80,7 +80,7 @@ RE_LOOP_ACK = re.compile(r"^SWEET LOOP ACK FASTBOOT token=([0-9a-f]{16})\b")
 # 0001: Peripheral IOKit services
 RE_PERIPH_V740 = re.compile(
     r"SWEET PERIPH V740: dt_hap=(\d+) hap=(\d+) rgb=(\d+) hall=(\d+)"
-    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?(?:\s+rtc=(\d+))?(?:\s+vreg=(\d+))?(?:\s+pmicgpio=(\d+))?(?:\s+vadc=(\d+))?(?:\s+tempalarm=(\d+))?(?:\s+coincell=(\d+))?(?:\s+revid=(\d+))?(?:\s+bcl=(\d+))?(?:\s+typec=(\d+))?(?:\s+flash=(\d+))?(?:\s+batif=(\d+))?(?:\s+dcin=(\d+))?(?:\s+chgr=(\d+))?(?:\s+rradc=(\d+))?(?:\s+pon=(\d+))?(?:\s+pdphy=(\d+))?(?:\s+wled=(\d+))?(?:\s+lpg=(\d+))?(?:\s+qnovo=(\d+))?(?:\s+misc=(\d+))?\b"
+    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?(?:\s+rtc=(\d+))?(?:\s+vreg=(\d+))?(?:\s+pmicgpio=(\d+))?(?:\s+vadc=(\d+))?(?:\s+tempalarm=(\d+))?(?:\s+coincell=(\d+))?(?:\s+revid=(\d+))?(?:\s+bcl=(\d+))?(?:\s+typec=(\d+))?(?:\s+flash=(\d+))?(?:\s+batif=(\d+))?(?:\s+dcin=(\d+))?(?:\s+chgr=(\d+))?(?:\s+rradc=(\d+))?(?:\s+pon=(\d+))?(?:\s+pdphy=(\d+))?(?:\s+wled=(\d+))?(?:\s+lpg=(\d+))?(?:\s+qnovo=(\d+))?(?:\s+misc=(\d+))?(?:\s+pmipon=(\d+))?\b"
 )
 RE_HAP_SVC = re.compile(
     r"SWEET HAP SVC: ms=(\d+) vm=0x([0-9a-fA-F]+) rc=(-?\d+) total=(\d+) rl=(\d+)\b"
@@ -630,6 +630,25 @@ RE_MISC_V764_ERR = re.compile(
 )
 RE_CMDLINE_MISC_OFF = re.compile(r"(?:^|\s)sweetmisc=0(?:\s|$)")
 
+# v765 F1: LilacPmicPmiPonService PMI8998 Secondary PON Peripheral (PPID 0x208) read-only SPMI Observer
+RE_PMIPON_V765_OK = re.compile(
+    r"SWEET PMIPON V765: ok=1 id=([0-9a-fA-F]{2})/([0-9a-fA-F]{2}) "
+    r"g=(\d+) pon=([0-9a-fA-F]{2}) warm=([0-9a-fA-F]{2}) poff=([0-9a-fA-F]{2}) "
+    r"off=([0-9a-fA-F]{2}) flt=([0-9a-fA-F]{2})/([0-9a-fA-F]{2}) "
+    r"s3=([0-9a-fA-F]{2}) rt=([0-9a-fA-F]{2}) "
+    r"p=(\d+)(?:\s+d=(\d+))?\b"
+)
+RE_PMIPON_V765_BYPASSED = re.compile(
+    r"SWEET PMIPON V765: bypassed=1 arg=sweetpmipon=0\b"
+)
+RE_PMIPON_V765_STOPPED = re.compile(
+    r"SWEET PMIPON V765: stopped=1 streak=(\d+) inv=(\d+) oob=(\d+)(?:\s+d=(\d+))?\b"
+)
+RE_PMIPON_V765_ERR = re.compile(
+    r"SWEET PMIPON V765: ok=0 err=([^\s]+)(?:\s+d=(\d+))?\b"
+)
+RE_CMDLINE_PMIPON_OFF = re.compile(r"(?:^|\s)sweetpmipon=0(?:\s|$)")
+
 # Serial completeness & line-length gate
 RE_VERMEER_STATUS = re.compile(
     r"VERMEER DEBUG: K70DBG004 events=(\d+) tx=(\d+) rx=(\d+) log=(\d+) dropped=(\d+)"
@@ -668,6 +687,7 @@ SCOPED_LINE_PREFIXES = (
     "SWEET LPG V762:",
     "SWEET QNOVO V763:",
     "SWEET MISC V764:",
+    "SWEET PMIPON V765:",
     "SWEET QUIET STUB ",
     "SWEET GEOSAFEAREA ",
     "SWEET GEO:",
@@ -3733,6 +3753,181 @@ def check_lpg_v762(
     }
 
 
+def check_pmipon_v765(
+    boot_lines: list[tuple[int, str, bytes]],
+    *,
+    allow_bypass: bool = False,
+    max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
+) -> dict[str, Any]:
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+    pmipon_registered: bool | None = None
+    cmdline_bypass = False
+    log_bypass = False
+    ok_samples: list[dict[str, Any]] = []
+    stopped_events: list[dict[str, Any]] = []
+    err_events: list[dict[str, Any]] = []
+    max_line_seen = 0
+    over_limit_lines = 0
+    prev_poll = 0
+    inv_total = 0
+    oob_total = 0
+
+    for line_no, text, raw_line in boot_lines:
+        m_reg = RE_PERIPH_V740.search(text)
+        if m_reg and m_reg.group(28) is not None:
+            pmipon_val = int(m_reg.group(28))
+            pmipon_registered = pmipon_val == 1
+            evidence.append(_ev(line_no, text))
+            if pmipon_val != 1:
+                regressions.append(
+                    f"v765 F1 PMIPON registration failed: pmipon={pmipon_val} at line {line_no}"
+                )
+            continue
+
+        if RE_CMDLINE_PMIPON_OFF.search(text) and "SWEET PMIPON V765:" not in text:
+            cmdline_bypass = True
+            evidence.append(_ev(line_no, text))
+
+        if "SWEET PMIPON V765:" not in text:
+            continue
+
+        nbytes = _scoped_line_bytes(text, raw_line, "SWEET PMIPON V765:")
+        if nbytes > max_line_seen:
+            max_line_seen = nbytes
+        if nbytes > max_line_bytes:
+            over_limit_lines += 1
+            regressions.append(
+                f"SWEET PMIPON V765 line exceeds {max_line_bytes} B ({nbytes} B) at line {line_no}"
+            )
+
+        if RE_PMIPON_V765_BYPASSED.search(text):
+            log_bypass = True
+            evidence.append(_ev(line_no, text))
+            continue
+
+        m_stop = RE_PMIPON_V765_STOPPED.search(text)
+        if m_stop:
+            rec = {
+                "line": line_no,
+                "streak": int(m_stop.group(1)),
+                "inv": int(m_stop.group(2)),
+                "oob": int(m_stop.group(3)),
+            }
+            inv_total = max(inv_total, rec["inv"])
+            oob_total = max(oob_total, rec["oob"])
+            stopped_events.append(rec)
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v765 F1 PMIPON fail-closed stopped streak={rec['streak']} "
+                f"inv={rec['inv']} oob={rec['oob']} at line {line_no}"
+            )
+            continue
+
+        m_err = RE_PMIPON_V765_ERR.search(text)
+        if m_err:
+            err_events.append({"line": line_no, "err": m_err.group(1)})
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v765 F1 PMIPON error ok=0 err={m_err.group(1)} at line {line_no}"
+            )
+            continue
+
+        m_ok = RE_PMIPON_V765_OK.search(text)
+        if not m_ok:
+            evidence.append(_ev(line_no, text))
+            regressions.append(f"malformed SWEET PMIPON V765 line at line {line_no}")
+            continue
+
+        ptype = int(m_ok.group(1), 16)
+        psub = int(m_ok.group(2), 16)
+        gen = int(m_ok.group(3))
+        pon_r = int(m_ok.group(4), 16)
+        warm_r = int(m_ok.group(5), 16)
+        poff_r = int(m_ok.group(6), 16)
+        off_r = int(m_ok.group(7), 16)
+        flt1 = int(m_ok.group(8), 16)
+        flt2 = int(m_ok.group(9), 16)
+        s3_r = int(m_ok.group(10), 16)
+        rt_sts = int(m_ok.group(11), 16)
+        poll = int(m_ok.group(12))
+
+        if ptype != 0x01 or psub in (0x00, 0xFF):
+            inv_total += 1
+            regressions.append(
+                f"SWEET PMIPON V765 invalid ptype/psub id={ptype:02x}/{psub:02x} at line {line_no}"
+            )
+
+        if gen not in (1, 2):
+            oob_total += 1
+            regressions.append(
+                f"SWEET PMIPON V765 out-of-bounds gen={gen} at line {line_no}"
+            )
+
+        if poll < 1 or poll <= prev_poll:
+            regressions.append(
+                f"SWEET PMIPON V765 non-monotonic poll={poll} (prev={prev_poll}) at line {line_no}"
+            )
+        prev_poll = max(prev_poll, poll)
+        ok_samples.append({
+            "line": line_no,
+            "ptype": f"{ptype:02x}",
+            "psub": f"{psub:02x}",
+            "gen": gen,
+            "pon": f"{pon_r:02x}",
+            "warm": f"{warm_r:02x}",
+            "poff": f"{poff_r:02x}",
+            "off": f"{off_r:02x}",
+            "flt": f"{flt1:02x}/{flt2:02x}",
+            "s3": f"{s3_r:02x}",
+            "rt": f"{rt_sts:02x}",
+            "poll": poll,
+        })
+        evidence.append(_ev(line_no, text))
+
+    fail_closed_count = len(stopped_events) + len(err_events)
+    bypassed = cmdline_bypass or log_bypass
+    if bypassed:
+        if cmdline_bypass and not log_bypass:
+            regressions.append(
+                "sweetpmipon=0 set in boot-args but missing "
+                "'SWEET PMIPON V765: bypassed=1 arg=sweetpmipon=0' confirmation"
+            )
+        if ok_samples:
+            regressions.append(
+                f"v765 F1 PMIPON bypass violated: observed {len(ok_samples)} 'ok=1' "
+                f"SPMI poll line(s) while sweetpmipon=0 active"
+            )
+        if not allow_bypass:
+            regressions.append("v765 F1 PMIPON bypassed via 'sweetpmipon=0'")
+    else:
+        if not ok_samples and fail_closed_count == 0:
+            regressions.append(
+                "missing 'SWEET PMIPON V765: ok=1 ...' read-only SPMI Observer telemetry line"
+            )
+
+    return {
+        "name": "pmipon_v765",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "pmipon_registered": pmipon_registered,
+            "pmipon_bypassed": bypassed,
+            "cmdline_sweetpmipon_zero": cmdline_bypass,
+            "log_bypassed_confirmed": log_bypass,
+            "sample_count": len(ok_samples),
+            "inv": inv_total,
+            "oob": oob_total,
+            "max_poll": prev_poll,
+            "fail_closed_count": fail_closed_count,
+            "max_line_bytes": max_line_seen,
+            "over_limit_lines": over_limit_lines,
+            "last_sample": ok_samples[-1] if ok_samples else None,
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
 def check_misc_v764(
     boot_lines: list[tuple[int, str, bytes]],
     *,
@@ -6551,6 +6746,7 @@ def verify_log_bytes(
     allow_v762_lpg_bypass: bool = False,
     allow_v763_qnovo_bypass: bool = False,
     allow_v764_misc_bypass: bool = False,
+    allow_v765_pmipon_bypass: bool = False,
 ) -> dict[str, Any]:
     lines = _extract_lines(raw_bytes)
     window = _detect_window(lines, token)
@@ -6769,6 +6965,12 @@ def verify_log_bytes(
             allow_bypass=allow_v764_misc_bypass,
             max_line_bytes=max_line_bytes,
         )
+    if "v765-pmipon" in modes:
+        checks["pmipon_v765"] = check_pmipon_v765(
+            boot_lines,
+            allow_bypass=allow_v765_pmipon_bypass,
+            max_line_bytes=max_line_bytes,
+        )
 
     checks["serial_integrity"] = check_serial_integrity(
         boot_lines,
@@ -6846,7 +7048,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src.add_argument("--run-dir", type=Path, help="Trial directory containing cycle-01/serial.raw.log")
     p.add_argument(
         "--mode",
-        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all", "v747-pmicgpio", "v747-all", "v748-vadc", "v748-all", "v749-tempalarm", "v749-all", "v750-coincell", "v750-all", "v751-revid", "v751-all", "v752-bcl", "v752-all", "v753-typec", "v753-all", "v754-flash", "v754-all", "v755-batif", "v755-all", "v756-dcin", "v756-all", "v757-chgr", "v757-all", "v758-rradc", "v758-all", "v759-pon", "v759-all", "v760-pdphy", "v760-all", "v761-wled", "v761-all", "v762-lpg", "v762-all", "v763-qnovo", "v763-all", "v764-misc", "v764-all"),
+        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all", "v747-pmicgpio", "v747-all", "v748-vadc", "v748-all", "v749-tempalarm", "v749-all", "v750-coincell", "v750-all", "v751-revid", "v751-all", "v752-bcl", "v752-all", "v753-typec", "v753-all", "v754-flash", "v754-all", "v755-batif", "v755-all", "v756-dcin", "v756-all", "v757-chgr", "v757-all", "v758-rradc", "v758-all", "v759-pon", "v759-all", "v760-pdphy", "v760-all", "v761-wled", "v761-all", "v762-lpg", "v762-all", "v763-qnovo", "v763-all", "v764-misc", "v764-all", "v765-pmipon", "v765-all"),
         default="both",
         help="Verification mode (default: both)",
     )
@@ -6955,6 +7157,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Shorthand to include v764 F1 PMI8998 MISC peripheral telemetry check (upgrades default mode to v764-all)",
     )
+    p.add_argument(
+        "--v765",
+        action="store_true",
+        help="Shorthand to include v765 F1 PMI8998 Secondary PON peripheral telemetry check (upgrades default mode to v765-all)",
+    )
     p.add_argument("--token", help="Optional 16-hex boot token to strictly bind LIVE..ACK")
     p.add_argument("--output", type=Path, help="Write full JSON report to this path")
     p.add_argument("--max-line-bytes", type=int, default=DEFAULT_MAX_LINE_BYTES)
@@ -7010,6 +7217,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-v762-lpg-bypass", action="store_true")
     p.add_argument("--allow-v763-qnovo-bypass", action="store_true")
     p.add_argument("--allow-v764-misc-bypass", action="store_true")
+    p.add_argument("--allow-v765-pmipon-bypass", action="store_true")
     return p
 
 
@@ -7127,6 +7335,10 @@ def main(argv: list[str] | None = None) -> int:
         modes = ("v764-misc",)
     elif args.mode == "v764-all":
         modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash", "v755-batif", "v756-dcin", "v757-chgr", "v758-rradc", "v759-pon", "v760-pdphy", "v761-wled", "v762-lpg", "v763-qnovo", "v764-misc")
+    elif args.mode == "v765-pmipon":
+        modes = ("v765-pmipon",)
+    elif args.mode == "v765-all":
+        modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash", "v755-batif", "v756-dcin", "v757-chgr", "v758-rradc", "v759-pon", "v760-pdphy", "v761-wled", "v762-lpg", "v763-qnovo", "v764-misc", "v765-pmipon")
     else:
         modes = (args.mode,)
     if args.v744:
@@ -7234,6 +7446,11 @@ def main(argv: list[str] | None = None) -> int:
             modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash", "v755-batif", "v756-dcin", "v757-chgr", "v758-rradc", "v759-pon", "v760-pdphy", "v761-wled", "v762-lpg", "v763-qnovo", "v764-misc")
         elif "v764-misc" not in modes:
             modes = tuple(list(modes) + ["v764-misc"])
+    if args.v765:
+        if args.mode == "both":
+            modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash", "v755-batif", "v756-dcin", "v757-chgr", "v758-rradc", "v759-pon", "v760-pdphy", "v761-wled", "v762-lpg", "v763-qnovo", "v764-misc", "v765-pmipon")
+        elif "v765-pmipon" not in modes:
+            modes = tuple(list(modes) + ["v765-pmipon"])
     quiet_targets = tuple(t.strip() for t in args.quiet_targets.split(",") if t.strip())
     raw_bytes = log_path.read_bytes()
 
@@ -7290,6 +7507,7 @@ def main(argv: list[str] | None = None) -> int:
         allow_v762_lpg_bypass=args.allow_v762_lpg_bypass,
         allow_v763_qnovo_bypass=args.allow_v763_qnovo_bypass,
         allow_v764_misc_bypass=args.allow_v764_misc_bypass,
+        allow_v765_pmipon_bypass=args.allow_v765_pmipon_bypass,
     )
 
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"

@@ -1,0 +1,883 @@
+# v765 Patch 0036 (Offline Track B): PMI8998 Secondary PON Peripheral (qcom,power-on@800, PPID 0x208) Strictly Read-Only SPMI Observer
+# Target base: v764 overlay (after 0001..0035)
+# Scope: iokit/Kernel/arm/LilacPmicPmiPonCore.h,
+#        iokit/Kernel/arm/LilacPeriphServices.cpp, iokit/Kernel/arm/test_v765_pmipon_proto.cpp
+# Non-frozen rebuild targets: LilacPeriphServices.arm64.cpo
+# Frozen objects touched: ZERO (0 / 1,107; SweetGPU.cpp, sweet_spmi.o & xnu/lilac-current.patch untouched)
+# Hardware safety: 100% read-only SPMI observer (sweet_spmi_read_ppid EXT_READ, 0 writes);
+#                  1 PPID (0x208: /soc/qcom,spmi@800f000/qcom,pmi8998@2/qcom,power-on@800, status implicitly okay),
+#                  13-address read-only allowlist (0x04,0x05,0x08,0x0A,0x0C,0x10,0xC0,0xC2,0xC5,0xC7,0xC8,0xC9,0xCA);
+#                  strictly blocks ALL IRQ latch/clear/enable (0x11..0x1F), S1/S2/WD/PS_HOLD (0x40..0x5F),
+#                  PULL/DBC/S3/SMPL/TRIGGER/SPARE (0x70..0x8F), SEC_ACCESS (0xD0..0xFF);
+#                  mandatory async timer-only first SPMI read (1000ms first, 5000ms steady);
+#                  sweetpmipon=0 bypass; 3-fault fail-closed; SWEET PMIPON V765 log < 180 B; 28/28 periph flags.
+
+diff --git a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPeriphServices.cpp
+index 71fc147..0131ca1 100644
+--- a/iokit/Kernel/arm/LilacPeriphServices.cpp
++++ b/iokit/Kernel/arm/LilacPeriphServices.cpp
+@@ -46,6 +46,7 @@
+ #include "LilacPmicLpgCore.h"
+ #include "LilacPmicQnovoCore.h"
+ #include "LilacPmicMiscCore.h"
++#include "LilacPmicPmiPonCore.h"
+ 
+ extern "C" {
+ int sweet_spmi_init(void);
+@@ -318,6 +319,14 @@ lilac_v764_misc_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
+ 	return sweet_spmi_read_ppid(ppid, off, out);
+ }
+ 
++/* Strictly 100% read-only SPMI observer accessor for PMI8998 Secondary PON (0 writes). */
++static int
++lilac_v765_pmipon_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
++{
++	if (!out || !lilac_v765_pmipon_reg_allowed(ppid, off)) return -1;
++	return sweet_spmi_read_ppid(ppid, off, out);
++}
++
+ class LilacHapticsService : public IOService {
+ 	OSDeclareDefaultStructors(LilacHapticsService);
+ public:
+@@ -4110,6 +4119,155 @@ LilacPmicMiscService::setProperties(OSObject *)
+ 	return kIOReturnUnsupported;
+ }
+ 
++class LilacPmicPmiPonService : public IOService {
++	OSDeclareDefaultStructors(LilacPmicPmiPonService);
++public:
++	bool initService(bool spmi_ready, bool enabled);
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++private:
++	struct lilac_v765_pmipon_state fState;
++	struct lilac_v765_pmipon_ops fOps;
++	IOWorkLoop *fLoop;
++	IOTimerEventSource *fTimer;
++	bool fSpmiReady;
++	bool fRunning;
++	bool fFirstErrorLogged;
++	void publishProperties(void);
++	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
++	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
++};
++
++OSDefineMetaClassAndStructors(LilacPmicPmiPonService, IOService);
++
++void
++LilacPmicPmiPonService::publishProperties(void)
++{
++	setProperty("bypassed", fState.bypassed);
++	setProperty("stopped", fState.stopped);
++	setProperty("diag-stage", (uint32_t)fState.diag_stage, 32);
++	setProperty("poll-ok", (uint32_t)fState.poll_ok, 32);
++	setProperty("invalid-samples", (uint32_t)fState.invalid_samples, 32);
++	setProperty("oob-samples", (uint32_t)fState.oob_samples, 32);
++	if (fState.sample.valid) {
++		setProperty("pmipon-ptype", (uint32_t)fState.sample.ptype, 32);
++		setProperty("pmipon-psub", (uint32_t)fState.sample.psub, 32);
++		setProperty("pmipon-gen", (uint32_t)fState.sample.gen, 32);
++		setProperty("pmipon-pon-reason", (uint32_t)fState.sample.pon_reason, 32);
++		setProperty("pmipon-warm-reason", (uint32_t)fState.sample.warm_reason, 32);
++		setProperty("pmipon-poff-reason", (uint32_t)fState.sample.poff_reason, 32);
++		setProperty("pmipon-off-reason", (uint32_t)fState.sample.off_reason, 32);
++		setProperty("pmipon-fault1", (uint32_t)fState.sample.fault1, 32);
++		setProperty("pmipon-fault2", (uint32_t)fState.sample.fault2, 32);
++		setProperty("pmipon-s3-reason", (uint32_t)fState.sample.s3_reason, 32);
++		setProperty("pmipon-rt-sts", (uint32_t)fState.sample.rt_sts, 32);
++	}
++}
++
++bool
++LilacPmicPmiPonService::initService(bool spmi_ready, bool enabled)
++{
++	if (!IOService::init()) return false;
++	fSpmiReady = spmi_ready;
++	fOps.spmi_read = lilac_v765_pmipon_spmi_read;
++	fLoop = nullptr;
++	fTimer = nullptr;
++	fRunning = false;
++	fFirstErrorLogged = false;
++	lilac_v765_pmipon_init(&fState, enabled);
++	setName("pmic-pmipon-observer");
++	setProperty("compatible", "qcom,pmi8998-pon-observer");
++	setProperty("first-poll-ms", (uint32_t)LILAC_V765_PMIPON_FIRST_POLL_MS, 32);
++	setProperty("poll-ms", (uint32_t)LILAC_V765_PMIPON_POLL_MS, 32);
++	if (fState.bypassed) {
++		char line[LILAC_V765_PMIPON_LINE_MAX];
++		(void)lilac_v765_pmipon_format_line(&fState, line);
++		IOLog("%s\n", line);
++	}
++	publishProperties();
++	return true;
++}
++
++bool
++LilacPmicPmiPonService::start(IOService *provider)
++{
++	if (!IOService::start(provider)) return false;
++	if (fState.bypassed || fState.stopped || !fSpmiReady) return true;
++	fLoop = IOWorkLoop::workLoop();
++	fTimer = IOTimerEventSource::timerEventSource(this, &LilacPmicPmiPonService::timerFired);
++	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
++		fRunning = true;
++		fTimer->setTimeoutMS(LILAC_V765_PMIPON_FIRST_POLL_MS);
++	}
++	return true;
++}
++
++void
++LilacPmicPmiPonService::timerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	auto *self = OSDynamicCast(LilacPmicPmiPonService, owner);
++	if (!self || !self->fRunning) return;
++	auto rc = lilac_v765_pmipon_poll_step(&self->fState, &self->fOps, nullptr);
++	char line[LILAC_V765_PMIPON_LINE_MAX];
++	if (rc == LILAC_V765_PMIPON_OK) {
++		self->publishProperties();
++		if (lilac_v765_pmipon_should_log(&self->fState)) {
++			(void)lilac_v765_pmipon_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V765_PMIPON_NO_VALID) {
++		self->publishProperties();
++		if (!self->fFirstErrorLogged) {
++			self->fFirstErrorLogged = true;
++			(void)lilac_v765_pmipon_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V765_PMIPON_STOPPED) {
++		self->fRunning = false;
++		self->publishProperties();
++		(void)lilac_v765_pmipon_format_line(&self->fState, line);
++		IOLog("%s\n", line);
++		return;
++	}
++	sender->setTimeoutMS(LILAC_V765_PMIPON_POLL_MS);
++}
++
++IOReturn
++LilacPmicPmiPonService::stopPolling(OSObject *owner, void *, void *, void *, void *)
++{
++	auto *self = OSDynamicCast(LilacPmicPmiPonService, owner);
++	if (!self) return kIOReturnBadArgument;
++	self->fRunning = false;
++	if (self->fTimer) { self->fTimer->cancelTimeout(); self->fTimer->disable(); }
++	return kIOReturnSuccess;
++}
++
++void
++LilacPmicPmiPonService::stop(IOService *provider)
++{
++	if (fLoop && fTimer) {
++		(void)fLoop->runAction(&LilacPmicPmiPonService::stopPolling, this);
++		fLoop->removeEventSource(fTimer);
++	}
++	IOService::stop(provider);
++}
++
++void
++LilacPmicPmiPonService::free(void)
++{
++	OSSafeReleaseNULL(fTimer);
++	OSSafeReleaseNULL(fLoop);
++	IOService::free();
++}
++
++IOReturn
++LilacPmicPmiPonService::setProperties(OSObject *)
++{
++	return kIOReturnUnsupported;
++}
++
+ static bool g_lilac_v740_periph_attached;
+ 
+ extern void lilac_v740_periph_services_attach(IOService *expert);
+@@ -4497,9 +4655,23 @@ lilac_v740_periph_services_attach(IOService *expert)
+ 			ms->release();
+ 		}
+ 	}
+-	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u batif=%u dcin=%u chgr=%u rradc=%u pon=%u pdphy=%u wled=%u lpg=%u qnovo=%u misc=%u\n",
++	uint32_t pmipon_arg = 1u;
++	(void)PE_parse_boot_argn("sweetpmipon", &pmipon_arg, sizeof(pmipon_arg));
++	bool pmipon_en = (pmipon_arg != 0u);
++	bool pmipon_spmi_ok = pmipon_en && (sweet_spmi_init() == 0);
++	bool pmipon_ok = false;
++	if (auto pp = new LilacPmicPmiPonService) {
++		if (pp->initService(pmipon_spmi_ok, pmipon_en) &&
++		    pp->attach(expert) && pp->start(expert)) {
++			pp->registerService();
++			pmipon_ok = true;
++		} else {
++			pp->release();
++		}
++	}
++	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u batif=%u dcin=%u chgr=%u rradc=%u pon=%u pdphy=%u wled=%u lpg=%u qnovo=%u misc=%u pmipon=%u\n",
+ 	    dt_ok ? 1u : 0u, hap_ok ? 1u : 0u, rgb_ok ? 1u : 0u, hall_ok ? 1u : 0u,
+ 	    tsens_ok ? 1u : 0u, cpufreq_ok ? 1u : 0u, pwr_ok ? 1u : 0u, rtc_ok ? 1u : 0u, vreg_ok ? 1u : 0u,
+-	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u, dcin_ok ? 1u : 0u, chgr_ok ? 1u : 0u, rradc_ok ? 1u : 0u, pon_ok ? 1u : 0u, pdphy_ok ? 1u : 0u, wled_ok ? 1u : 0u, lpg_ok ? 1u : 0u, qnovo_ok ? 1u : 0u, misc_ok ? 1u : 0u);
++	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u, dcin_ok ? 1u : 0u, chgr_ok ? 1u : 0u, rradc_ok ? 1u : 0u, pon_ok ? 1u : 0u, pdphy_ok ? 1u : 0u, wled_ok ? 1u : 0u, lpg_ok ? 1u : 0u, qnovo_ok ? 1u : 0u, misc_ok ? 1u : 0u, pmipon_ok ? 1u : 0u);
+ }
+ #endif /* SWEET */
+diff --git a/iokit/Kernel/arm/LilacPmicPmiPonCore.h b/iokit/Kernel/arm/LilacPmicPmiPonCore.h
+new file mode 100644
+index 0000000..fd83bae
+--- /dev/null
++++ b/iokit/Kernel/arm/LilacPmicPmiPonCore.h
+@@ -0,0 +1,373 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * v765 Non-Frozen Peripheral Prototype Core:
++ *   LilacPmicPmiPonService -- PMI8998 Secondary Power-On (PON) Peripheral
++ *   (qcom,power-on@800; PPID 0x208)
++ *   Strictly Read-Only PON Reason, Reset/Fault History & Real-Time Status SPMI Observer.
++ *   Architecture mirrors v764 hardened async timer-only SPMI observer (a3befc4c).
++ *
++ * Device-tree verified against repository assets/device-tree/dtb.img (lilac):
++ *   - Node: /soc/qcom,spmi@800f000/qcom,pmi8998@2/qcom,power-on@800
++ *     compatible = "qcom,qpnp-power-on", reg = <0x800 0x100>
++ *     -> SID 2 (pmi8998@2), base 0x0800 -> PPID 0x208 (status implicitly "okay")
++ *
++ * Register map & bitfields verified against upstream Android/CAF qpnp-power-on.c:
++ *   - https://android.googlesource.com/kernel/msm/+/refs/heads/android-msm-orca-4.9-pie-wear-mr2/drivers/input/misc/qpnp-power-on.c
++ *   - https://android.googlesource.com/kernel/msm/+/android-7.1.0_r0.2/drivers/platform/msm/qpnp-power-on.c
++ *   PPID 0x208 (13 strictly read-only offsets):
++ *   - 0x04 PERPH_TYPE             (0x01 = QPNP PON)
++ *   - 0x05 PERPH_SUBTYPE          (0x01..0x03 Gen1; 0x04 Gen2 Primary; 0x05 Gen2 Secondary)
++ *   - 0x08 GEN1_PON_REASON1       (Gen1 power-on reason)
++ *   - 0x0A GEN1_WARM_RESET_REASON1(Gen1 warm reset reason)
++ *   - 0x0C GEN1_POFF_REASON1      (Gen1 power-off reason)
++ *   - 0x10 QPNP_PON_RT_STS        (Real-time interrupt status; strictly read-only)
++ *   - 0xC0 GEN2_PON_REASON1       (Gen2 power-on reason)
++ *   - 0xC2 GEN2_WARM_RESET_REASON1(Gen2 warm reset reason)
++ *   - 0xC5 GEN2_POFF_REASON1      (Gen2 power-off reason)
++ *   - 0xC7 GEN2_OFF_REASON        (Gen2 off reason)
++ *   - 0xC8 GEN2_FAULT_REASON1     (Gen2 fault reason 1)
++ *   - 0xC9 GEN2_FAULT_REASON2     (Gen2 fault reason 2)
++ *   - 0xCA GEN2_S3_RESET_REASON   (Gen2 S3 reset reason)
++ *
++ * Safety invariants:
++ *   1. 100% READ-ONLY SPMI OBSERVER: zero write callbacks; only sweet_spmi_read_ppid().
++ *   2. Strict 1-PPID / 13-address allowlist (0x208 x 13 offsets);
++ *      ALL IRQ latch/clear/enable regs (0x11..0x1F), S1/S2/WD/PS_HOLD control (0x40..0x5F),
++ *      PULL/DBC/S3/SMPL/TRIGGER/SPARE (0x70..0x8F), SEC_ACCESS (0xD0..0xFF),
++ *      and all other PPIDs (including PM8998 PON 0x008 & PMI8998 MISC 0x209) are STRICTLY BLOCKED.
++ *   3. Zero floating-point arithmetic.
++ *   4. Zero touches to frozen objects (0 / 1,107; SweetGPU.cpp, sweet_spmi.o &
++ *      xnu/lilac-current.patch untouched).
++ *   5. Boot-arg bypass: sweetpmipon=0 disables SPMI probing and polling (0 reads).
++ *   6. 3 consecutive faults -> fail-closed (stopped=1, 0 further SPMI reads).
++ *   7. Mandatory async timer-only first SPMI read (1000ms first, 5000ms steady).
++ *   8. Single-line kernel telemetry log strictly < 180 bytes.
++ */
++#ifndef LILAC_PMIC_PMIPON_CORE_H
++#define LILAC_PMIC_PMIPON_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#if !defined(KERNEL) && !defined(XNU_KERNEL_PRIVATE)
++#include <stdio.h>
++#else
++#include <libkern/libkern.h>
++#endif
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++    LILAC_V765_PPID_PMI8998_PON         = 0x208u, /* pmi8998@2/qcom,power-on@800 */
++
++    /* Strictly read-only offsets on PPID 0x208 (upstream qpnp-power-on.c) */
++    LILAC_V765_PMIPON_PERPH_TYPE_OFF    = 0x04u,
++    LILAC_V765_PMIPON_SUBTYPE_OFF       = 0x05u,
++    LILAC_V765_PMIPON_GEN1_PON_OFF      = 0x08u,
++    LILAC_V765_PMIPON_GEN1_WARM_OFF     = 0x0Au,
++    LILAC_V765_PMIPON_GEN1_POFF_OFF     = 0x0Cu,
++    LILAC_V765_PMIPON_RT_STS_OFF        = 0x10u,
++    LILAC_V765_PMIPON_GEN2_PON_OFF      = 0xC0u,
++    LILAC_V765_PMIPON_GEN2_WARM_OFF     = 0xC2u,
++    LILAC_V765_PMIPON_GEN2_POFF_OFF     = 0xC5u,
++    LILAC_V765_PMIPON_GEN2_OFF_OFF      = 0xC7u,
++    LILAC_V765_PMIPON_GEN2_FAULT1_OFF   = 0xC8u,
++    LILAC_V765_PMIPON_GEN2_FAULT2_OFF   = 0xC9u,
++    LILAC_V765_PMIPON_GEN2_S3_OFF       = 0xCAu,
++
++    LILAC_V765_PMIPON_TYPE_PON          = 0x01u,
++    LILAC_V765_PMIPON_SUBTYPE_GEN2_MIN  = 0x04u,
++
++    /* Cadence & bounds */
++    LILAC_V765_PMIPON_FIRST_POLL_MS     = 1000u,
++    LILAC_V765_PMIPON_POLL_MS           = 5000u,
++    LILAC_V765_PMIPON_LOG_EVERY_N       = 6u,
++    LILAC_V765_PMIPON_MAX_STREAK        = 3u,
++    LILAC_V765_PMIPON_LINE_MAX          = 180u
++};
++
++enum lilac_v765_pmipon_rc {
++    LILAC_V765_PMIPON_OK       = 0,
++    LILAC_V765_PMIPON_BYPASSED = 1,
++    LILAC_V765_PMIPON_NO_VALID = -1,
++    LILAC_V765_PMIPON_STOPPED  = -4
++};
++
++struct lilac_v765_pmipon_ops {
++    int (*spmi_read)(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out);
++};
++
++struct lilac_v765_pmipon_sample {
++    uint8_t ptype;
++    uint8_t psub;
++    uint8_t gen;
++    uint8_t pon_reason;
++    uint8_t warm_reason;
++    uint8_t poff_reason;
++    uint8_t off_reason;
++    uint8_t fault1;
++    uint8_t fault2;
++    uint8_t s3_reason;
++    uint8_t rt_sts;
++    bool    valid;
++};
++
++struct lilac_v765_pmipon_state {
++    bool     bypassed;
++    bool     stopped;
++    bool     has_valid;
++    uint8_t  diag_stage;
++    uint32_t bad_streak;
++    uint32_t poll_ok;
++    uint32_t invalid_samples;
++    uint32_t oob_samples;
++    uint32_t last_logged_poll;
++    uint32_t prev_ctrl_sig;
++    struct lilac_v765_pmipon_sample sample;
++};
++
++static inline bool
++lilac_v765_pmipon_ppid_allowed(uint32_t ppid)
++{
++    return ppid == LILAC_V765_PPID_PMI8998_PON;
++}
++
++static inline bool
++lilac_v765_pmipon_reg_allowed(uint32_t ppid, uint32_t off)
++{
++    if (!lilac_v765_pmipon_ppid_allowed(ppid)) return false;
++    return off == LILAC_V765_PMIPON_PERPH_TYPE_OFF ||
++           off == LILAC_V765_PMIPON_SUBTYPE_OFF ||
++           off == LILAC_V765_PMIPON_GEN1_PON_OFF ||
++           off == LILAC_V765_PMIPON_GEN1_WARM_OFF ||
++           off == LILAC_V765_PMIPON_GEN1_POFF_OFF ||
++           off == LILAC_V765_PMIPON_RT_STS_OFF ||
++           off == LILAC_V765_PMIPON_GEN2_PON_OFF ||
++           off == LILAC_V765_PMIPON_GEN2_WARM_OFF ||
++           off == LILAC_V765_PMIPON_GEN2_POFF_OFF ||
++           off == LILAC_V765_PMIPON_GEN2_OFF_OFF ||
++           off == LILAC_V765_PMIPON_GEN2_FAULT1_OFF ||
++           off == LILAC_V765_PMIPON_GEN2_FAULT2_OFF ||
++           off == LILAC_V765_PMIPON_GEN2_S3_OFF;
++}
++
++static inline int
++lilac_v765_pmipon_safe_read(const struct lilac_v765_pmipon_ops *ops, void *ctx,
++                            uint32_t ppid, uint32_t off, uint8_t *out)
++{
++    if (!ops || !ops->spmi_read || !out) return -1;
++    if (!lilac_v765_pmipon_reg_allowed(ppid, off)) return -1;
++    return ops->spmi_read(ctx, ppid, off, out);
++}
++
++static inline void
++lilac_v765_pmipon_init(struct lilac_v765_pmipon_state *st, bool enabled)
++{
++    if (!st) return;
++    memset(st, 0, sizeof(*st));
++    st->bypassed = !enabled;
++}
++
++static inline uint8_t
++lilac_v765_pmipon_read_sample(const struct lilac_v765_pmipon_ops *ops, void *ctx,
++                              struct lilac_v765_pmipon_sample *out)
++{
++    const uint32_t ppid = LILAC_V765_PPID_PMI8998_PON;
++    uint8_t ptype = 0u, psub = 0u, gen = 0u;
++    uint8_t pon = 0u, warm = 0u, poff = 0u, off_r = 0u;
++    uint8_t flt1 = 0u, flt2 = 0u, s3 = 0u, rt = 0u;
++
++    if (!out) return 1u;
++    memset(out, 0, sizeof(*out));
++
++    if (lilac_v765_pmipon_safe_read(ops, ctx, ppid, LILAC_V765_PMIPON_PERPH_TYPE_OFF, &ptype) != 0 ||
++        lilac_v765_pmipon_safe_read(ops, ctx, ppid, LILAC_V765_PMIPON_SUBTYPE_OFF, &psub) != 0) {
++        return 1u;
++    }
++    if (ptype != LILAC_V765_PMIPON_TYPE_PON || psub == 0x00u || psub == 0xFFu) {
++        out->ptype = ptype;
++        out->psub = psub;
++        return 2u;
++    }
++    gen = (psub >= LILAC_V765_PMIPON_SUBTYPE_GEN2_MIN) ? 2u : 1u;
++
++    if (gen == 2u) {
++        if (lilac_v765_pmipon_safe_read(ops, ctx, ppid, LILAC_V765_PMIPON_GEN2_PON_OFF, &pon) != 0 ||
++            lilac_v765_pmipon_safe_read(ops, ctx, ppid, LILAC_V765_PMIPON_GEN2_WARM_OFF, &warm) != 0 ||
++            lilac_v765_pmipon_safe_read(ops, ctx, ppid, LILAC_V765_PMIPON_GEN2_POFF_OFF, &poff) != 0 ||
++            lilac_v765_pmipon_safe_read(ops, ctx, ppid, LILAC_V765_PMIPON_GEN2_OFF_OFF, &off_r) != 0 ||
++            lilac_v765_pmipon_safe_read(ops, ctx, ppid, LILAC_V765_PMIPON_GEN2_FAULT1_OFF, &flt1) != 0 ||
++            lilac_v765_pmipon_safe_read(ops, ctx, ppid, LILAC_V765_PMIPON_GEN2_FAULT2_OFF, &flt2) != 0 ||
++            lilac_v765_pmipon_safe_read(ops, ctx, ppid, LILAC_V765_PMIPON_GEN2_S3_OFF, &s3) != 0) {
++            return 3u;
++        }
++    } else {
++        if (lilac_v765_pmipon_safe_read(ops, ctx, ppid, LILAC_V765_PMIPON_GEN1_PON_OFF, &pon) != 0 ||
++            lilac_v765_pmipon_safe_read(ops, ctx, ppid, LILAC_V765_PMIPON_GEN1_WARM_OFF, &warm) != 0 ||
++            lilac_v765_pmipon_safe_read(ops, ctx, ppid, LILAC_V765_PMIPON_GEN1_POFF_OFF, &poff) != 0) {
++            return 3u;
++        }
++    }
++    if (lilac_v765_pmipon_safe_read(ops, ctx, ppid, LILAC_V765_PMIPON_RT_STS_OFF, &rt) != 0) {
++        return 4u;
++    }
++    if (gen == 2u) {
++        if (pon == 0xFFu && warm == 0xFFu && poff == 0xFFu && off_r == 0xFFu &&
++            flt1 == 0xFFu && flt2 == 0xFFu && s3 == 0xFFu && rt == 0xFFu) {
++            return 5u;
++        }
++    } else {
++        if (pon == 0xFFu && warm == 0xFFu && poff == 0xFFu && rt == 0xFFu) {
++            return 5u;
++        }
++    }
++
++    out->ptype       = ptype;
++    out->psub        = psub;
++    out->gen         = gen;
++    out->pon_reason  = pon;
++    out->warm_reason = warm;
++    out->poff_reason = poff;
++    out->off_reason  = off_r;
++    out->fault1      = flt1;
++    out->fault2      = flt2;
++    out->s3_reason   = s3;
++    out->rt_sts      = rt;
++    out->valid       = true;
++    return 0u;
++}
++
++static inline uint32_t
++lilac_v765_pmipon_fnv1a_byte(uint32_t h, uint8_t b)
++{
++    h ^= (uint32_t)b;
++    h *= 16777619u;
++    return h;
++}
++
++static inline uint32_t
++lilac_v765_pmipon_compute_ctrl_sig(const struct lilac_v765_pmipon_sample *s)
++{
++    uint32_t h = 2166136261u;
++    if (!s || !s->valid) return 0u;
++    h = lilac_v765_pmipon_fnv1a_byte(h, s->ptype);
++    h = lilac_v765_pmipon_fnv1a_byte(h, s->psub);
++    h = lilac_v765_pmipon_fnv1a_byte(h, s->gen);
++    h = lilac_v765_pmipon_fnv1a_byte(h, s->pon_reason);
++    h = lilac_v765_pmipon_fnv1a_byte(h, s->warm_reason);
++    h = lilac_v765_pmipon_fnv1a_byte(h, s->poff_reason);
++    h = lilac_v765_pmipon_fnv1a_byte(h, s->off_reason);
++    h = lilac_v765_pmipon_fnv1a_byte(h, s->fault1);
++    h = lilac_v765_pmipon_fnv1a_byte(h, s->fault2);
++    h = lilac_v765_pmipon_fnv1a_byte(h, s->s3_reason);
++    h = lilac_v765_pmipon_fnv1a_byte(h, s->rt_sts);
++    return h;
++}
++
++static inline enum lilac_v765_pmipon_rc
++lilac_v765_pmipon_poll_step(struct lilac_v765_pmipon_state *st,
++                            const struct lilac_v765_pmipon_ops *ops,
++                            void *ctx)
++{
++    struct lilac_v765_pmipon_sample s;
++    uint8_t stage = 0u;
++    if (!st) return LILAC_V765_PMIPON_NO_VALID;
++    if (st->bypassed) return LILAC_V765_PMIPON_BYPASSED;
++    if (st->stopped) return LILAC_V765_PMIPON_STOPPED;
++    if (!ops || !ops->spmi_read) {
++        st->diag_stage = 1u;
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V765_PMIPON_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V765_PMIPON_STOPPED;
++        }
++        return LILAC_V765_PMIPON_NO_VALID;
++    }
++
++    stage = lilac_v765_pmipon_read_sample(ops, ctx, &s);
++    st->diag_stage = stage;
++    if (stage != 0u) {
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V765_PMIPON_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V765_PMIPON_STOPPED;
++        }
++        return LILAC_V765_PMIPON_NO_VALID;
++    }
++
++    st->prev_ctrl_sig = lilac_v765_pmipon_compute_ctrl_sig(&st->sample);
++    st->sample = s;
++    st->bad_streak = 0u;
++    st->has_valid = true;
++    st->poll_ok++;
++    return LILAC_V765_PMIPON_OK;
++}
++
++static inline bool
++lilac_v765_pmipon_should_log(const struct lilac_v765_pmipon_state *st)
++{
++    if (!st || st->bypassed || st->stopped || !st->has_valid) return false;
++    if (st->poll_ok == 1u) return true;
++    if (lilac_v765_pmipon_compute_ctrl_sig(&st->sample) != st->prev_ctrl_sig) return true;
++    if (st->poll_ok >= st->last_logged_poll + LILAC_V765_PMIPON_LOG_EVERY_N) return true;
++    return false;
++}
++
++static inline size_t
++lilac_v765_pmipon_format_line(struct lilac_v765_pmipon_state *st,
++                              char out[LILAC_V765_PMIPON_LINE_MAX])
++{
++    int n = 0;
++    if (!st || !out) return 0u;
++    if (st->bypassed) {
++        n = snprintf(out, LILAC_V765_PMIPON_LINE_MAX,
++                     "SWEET PMIPON V765: bypassed=1 arg=sweetpmipon=0");
++    } else if (st->stopped) {
++        n = snprintf(out, LILAC_V765_PMIPON_LINE_MAX,
++                     "SWEET PMIPON V765: stopped=1 streak=%u inv=%u oob=%u d=%u",
++                     (unsigned)st->bad_streak,
++                     (unsigned)st->invalid_samples,
++                     (unsigned)st->oob_samples,
++                     (unsigned)st->diag_stage);
++    } else if (!st->has_valid) {
++        n = snprintf(out, LILAC_V765_PMIPON_LINE_MAX,
++                     "SWEET PMIPON V765: ok=0 err=no_valid_pmipon d=%u",
++                     (unsigned)st->diag_stage);
++    } else {
++        n = snprintf(out, LILAC_V765_PMIPON_LINE_MAX,
++                     "SWEET PMIPON V765: ok=1 id=%02x/%02x g=%u pon=%02x warm=%02x poff=%02x off=%02x flt=%02x/%02x s3=%02x rt=%02x p=%u d=%u",
++                     (unsigned)st->sample.ptype,
++                     (unsigned)st->sample.psub,
++                     (unsigned)st->sample.gen,
++                     (unsigned)st->sample.pon_reason,
++                     (unsigned)st->sample.warm_reason,
++                     (unsigned)st->sample.poff_reason,
++                     (unsigned)st->sample.off_reason,
++                     (unsigned)st->sample.fault1,
++                     (unsigned)st->sample.fault2,
++                     (unsigned)st->sample.s3_reason,
++                     (unsigned)st->sample.rt_sts,
++                     (unsigned)st->poll_ok,
++                     (unsigned)st->diag_stage);
++        st->last_logged_poll = st->poll_ok;
++    }
++    if (n < 0) {
++        out[0] = '\0';
++        return 0u;
++    }
++    if ((size_t)n >= LILAC_V765_PMIPON_LINE_MAX) {
++        out[LILAC_V765_PMIPON_LINE_MAX - 1u] = '\0';
++        return LILAC_V765_PMIPON_LINE_MAX - 1u;
++    }
++    return (size_t)n;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* LILAC_PMIC_PMIPON_CORE_H */
+diff --git a/iokit/Kernel/arm/test_v765_pmipon_proto.cpp b/iokit/Kernel/arm/test_v765_pmipon_proto.cpp
+new file mode 100644
+index 0000000..a46ef80
+--- /dev/null
++++ b/iokit/Kernel/arm/test_v765_pmipon_proto.cpp
+@@ -0,0 +1,275 @@
++// SPDX-License-Identifier: BSD-2-Clause
++// Host unit tests for v765 PMI8998 Secondary PON Peripheral (PPID 0x208)
++// Strictly Read-Only SPMI Observer (LilacPmicPmiPonCore.h).
++#include "LilacPmicPmiPonCore.h"
++
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <utility>
++
++static int g_pass = 0;
++static int g_fail = 0;
++
++#define CHECK(cond)                                                          \
++    do {                                                                     \
++        if (cond) {                                                          \
++            g_pass++;                                                        \
++        } else {                                                             \
++            g_fail++;                                                        \
++            std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond);    \
++        }                                                                    \
++    } while (0)
++
++struct MockPmiPonSpmi {
++    std::map<std::pair<uint32_t, uint32_t>, uint8_t> regs;
++    std::map<std::pair<uint32_t, uint32_t>, int> fail_rc;
++    uint32_t reads = 0;
++    uint32_t writes = 0; /* Hardware safety invariant: MUST remain 0 */
++    uint32_t disallowed_reads = 0;
++
++    void set_nominal_gen2() {
++        regs.clear();
++        fail_rc.clear();
++        regs[{0x208u, 0x04u}] = 0x01u; /* PERPH_TYPE = PON */
++        regs[{0x208u, 0x05u}] = 0x05u; /* SUBTYPE = PON_GEN2_SECONDARY */
++        regs[{0x208u, 0x10u}] = 0x02u; /* RT_STS */
++        regs[{0x208u, 0xC0u}] = 0x01u; /* GEN2_PON_REASON1 */
++        regs[{0x208u, 0xC2u}] = 0x00u; /* GEN2_WARM_RESET_REASON1 */
++        regs[{0x208u, 0xC5u}] = 0x08u; /* GEN2_POFF_REASON1 */
++        regs[{0x208u, 0xC7u}] = 0x04u; /* GEN2_OFF_REASON */
++        regs[{0x208u, 0xC8u}] = 0x00u; /* GEN2_FAULT_REASON1 */
++        regs[{0x208u, 0xC9u}] = 0x00u; /* GEN2_FAULT_REASON2 */
++        regs[{0x208u, 0xCAu}] = 0x01u; /* GEN2_S3_RESET_REASON */
++    }
++
++    void set_nominal_gen1() {
++        regs.clear();
++        fail_rc.clear();
++        regs[{0x208u, 0x04u}] = 0x01u; /* PERPH_TYPE = PON */
++        regs[{0x208u, 0x05u}] = 0x03u; /* SUBTYPE = GEN1 */
++        regs[{0x208u, 0x08u}] = 0x80u; /* GEN1_PON_REASON1 */
++        regs[{0x208u, 0x0Au}] = 0x02u; /* GEN1_WARM_RESET_REASON1 */
++        regs[{0x208u, 0x0Cu}] = 0x10u; /* GEN1_POFF_REASON1 */
++        regs[{0x208u, 0x10u}] = 0x01u; /* RT_STS */
++    }
++};
++
++static int mock_spmi_read(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out) {
++    auto *m = static_cast<MockPmiPonSpmi *>(ctx);
++    if (!m || !out) return -1;
++    if (!lilac_v765_pmipon_reg_allowed(ppid, off)) {
++        m->disallowed_reads++;
++        return -99;
++    }
++    m->reads++;
++    auto key = std::make_pair(ppid, off);
++    auto fit = m->fail_rc.find(key);
++    if (fit != m->fail_rc.end()) return fit->second;
++    auto rit = m->regs.find(key);
++    if (rit == m->regs.end()) return -2;
++    *out = rit->second;
++    return 0;
++}
++
++static void test_allowlist_boundaries() {
++    CHECK(lilac_v765_pmipon_ppid_allowed(0x208u));
++    CHECK(!lilac_v765_pmipon_ppid_allowed(0x008u));
++    CHECK(!lilac_v765_pmipon_ppid_allowed(0x209u));
++    CHECK(!lilac_v765_pmipon_ppid_allowed(0x215u));
++    CHECK(!lilac_v765_pmipon_ppid_allowed(0x408u));
++
++    int allowed_cnt = 0;
++    for (uint32_t off = 0x00u; off <= 0xFFu; ++off) {
++        bool exp = (off == 0x04u || off == 0x05u || off == 0x08u ||
++                    off == 0x0Au || off == 0x0Cu || off == 0x10u ||
++                    off == 0xC0u || off == 0xC2u || off == 0xC5u ||
++                    off == 0xC7u || off == 0xC8u || off == 0xC9u ||
++                    off == 0xCAu);
++        bool got = lilac_v765_pmipon_reg_allowed(0x208u, off);
++        CHECK(got == exp);
++        if (got) allowed_cnt++;
++    }
++    CHECK(allowed_cnt == 13);
++
++    for (uint32_t off = 0x11u; off <= 0x1Fu; ++off) {
++        CHECK(!lilac_v765_pmipon_reg_allowed(0x208u, off));
++    }
++    for (uint32_t off = 0x40u; off <= 0x8Fu; ++off) {
++        CHECK(!lilac_v765_pmipon_reg_allowed(0x208u, off));
++    }
++    for (uint32_t off = 0xD0u; off <= 0xFFu; ++off) {
++        CHECK(!lilac_v765_pmipon_reg_allowed(0x208u, off));
++    }
++}
++
++static void test_nominal_gen2_and_cadence() {
++    MockPmiPonSpmi mock;
++    mock.set_nominal_gen2();
++    lilac_v765_pmipon_ops ops{mock_spmi_read};
++    lilac_v765_pmipon_state st;
++    lilac_v765_pmipon_init(&st, true);
++    char line[LILAC_V765_PMIPON_LINE_MAX];
++
++    CHECK(LILAC_V765_PMIPON_FIRST_POLL_MS == 1000u);
++    CHECK(LILAC_V765_PMIPON_POLL_MS == 5000u);
++    CHECK(LILAC_V765_PMIPON_FIRST_POLL_MS < LILAC_V765_PMIPON_POLL_MS);
++    CHECK(lilac_v765_pmipon_poll_step(&st, &ops, &mock) == LILAC_V765_PMIPON_OK);
++    CHECK(st.has_valid);
++    CHECK(st.poll_ok == 1u);
++    CHECK(st.diag_stage == 0u);
++    CHECK(st.sample.ptype == 0x01u);
++    CHECK(st.sample.psub == 0x05u);
++    CHECK(st.sample.gen == 2u);
++    CHECK(st.sample.pon_reason == 0x01u);
++    CHECK(st.sample.warm_reason == 0x00u);
++    CHECK(st.sample.poff_reason == 0x08u);
++    CHECK(st.sample.off_reason == 0x04u);
++    CHECK(st.sample.fault1 == 0x00u);
++    CHECK(st.sample.fault2 == 0x00u);
++    CHECK(st.sample.s3_reason == 0x01u);
++    CHECK(st.sample.rt_sts == 0x02u);
++    CHECK(lilac_v765_pmipon_should_log(&st));
++
++    size_t len = lilac_v765_pmipon_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V765_PMIPON_LINE_MAX);
++    CHECK(std::strcmp(line,
++          "SWEET PMIPON V765: ok=1 id=01/05 g=2 pon=01 warm=00 poff=08 off=04 flt=00/00 s3=01 rt=02 p=1 d=0") == 0);
++
++    for (uint32_t p = 2u; p <= 6u; ++p) {
++        CHECK(lilac_v765_pmipon_poll_step(&st, &ops, &mock) == LILAC_V765_PMIPON_OK);
++        CHECK(st.poll_ok == p);
++        CHECK(!lilac_v765_pmipon_should_log(&st));
++    }
++    CHECK(lilac_v765_pmipon_poll_step(&st, &ops, &mock) == LILAC_V765_PMIPON_OK);
++    CHECK(st.poll_ok == 7u);
++    CHECK(lilac_v765_pmipon_should_log(&st));
++    len = lilac_v765_pmipon_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V765_PMIPON_LINE_MAX);
++
++    mock.regs[{0x208u, 0x10u}] = 0x06u;
++    CHECK(lilac_v765_pmipon_poll_step(&st, &ops, &mock) == LILAC_V765_PMIPON_OK);
++    CHECK(st.poll_ok == 8u);
++    CHECK(st.sample.rt_sts == 0x06u);
++    CHECK(lilac_v765_pmipon_should_log(&st));
++    len = lilac_v765_pmipon_format_line(&st, line);
++    CHECK(std::strcmp(line,
++          "SWEET PMIPON V765: ok=1 id=01/05 g=2 pon=01 warm=00 poff=08 off=04 flt=00/00 s3=01 rt=06 p=8 d=0") == 0);
++
++    CHECK(mock.writes == 0u);
++    CHECK(mock.disallowed_reads == 0u);
++}
++
++static void test_nominal_gen1() {
++    MockPmiPonSpmi mock;
++    mock.set_nominal_gen1();
++    lilac_v765_pmipon_ops ops{mock_spmi_read};
++    lilac_v765_pmipon_state st;
++    lilac_v765_pmipon_init(&st, true);
++    char line[LILAC_V765_PMIPON_LINE_MAX];
++
++    CHECK(lilac_v765_pmipon_poll_step(&st, &ops, &mock) == LILAC_V765_PMIPON_OK);
++    CHECK(st.sample.gen == 1u);
++    CHECK(st.sample.pon_reason == 0x80u);
++    CHECK(st.sample.warm_reason == 0x02u);
++    CHECK(st.sample.poff_reason == 0x10u);
++    CHECK(st.sample.rt_sts == 0x01u);
++    size_t len = lilac_v765_pmipon_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V765_PMIPON_LINE_MAX);
++    CHECK(std::strcmp(line,
++          "SWEET PMIPON V765: ok=1 id=01/03 g=1 pon=80 warm=02 poff=10 off=00 flt=00/00 s3=00 rt=01 p=1 d=0") == 0);
++    CHECK(mock.writes == 0u);
++    CHECK(mock.disallowed_reads == 0u);
++}
++
++static void test_faults_and_fail_closed() {
++    MockPmiPonSpmi mock;
++    mock.set_nominal_gen2();
++    lilac_v765_pmipon_ops ops{mock_spmi_read};
++    lilac_v765_pmipon_state st;
++    lilac_v765_pmipon_init(&st, true);
++    char line[LILAC_V765_PMIPON_LINE_MAX];
++
++    mock.regs[{0x208u, 0x04u}] = 0xFFu;
++    CHECK(lilac_v765_pmipon_poll_step(&st, &ops, &mock) == LILAC_V765_PMIPON_NO_VALID);
++    CHECK(st.diag_stage == 2u);
++    CHECK(st.bad_streak == 1u);
++    CHECK(!st.stopped);
++    size_t err_len = lilac_v765_pmipon_format_line(&st, line);
++    CHECK(err_len > 0u && err_len < LILAC_V765_PMIPON_LINE_MAX);
++    CHECK(std::strcmp(line, "SWEET PMIPON V765: ok=0 err=no_valid_pmipon d=2") == 0);
++
++    mock.regs[{0x208u, 0x04u}] = 0x01u;
++    mock.regs[{0x208u, 0x05u}] = 0x00u;
++    CHECK(lilac_v765_pmipon_poll_step(&st, &ops, &mock) == LILAC_V765_PMIPON_NO_VALID);
++    CHECK(st.diag_stage == 2u);
++    CHECK(st.bad_streak == 2u);
++
++    mock.regs[{0x208u, 0x05u}] = 0x05u;
++    CHECK(lilac_v765_pmipon_poll_step(&st, &ops, &mock) == LILAC_V765_PMIPON_OK);
++    CHECK(st.bad_streak == 0u);
++    CHECK(st.poll_ok == 1u);
++
++    for (uint32_t off : {0xC0u, 0xC2u, 0xC5u, 0xC7u, 0xC8u, 0xC9u, 0xCAu, 0x10u}) {
++        mock.regs[{0x208u, off}] = 0xFFu;
++    }
++    CHECK(lilac_v765_pmipon_poll_step(&st, &ops, &mock) == LILAC_V765_PMIPON_NO_VALID);
++    CHECK(st.diag_stage == 5u);
++    CHECK(st.bad_streak == 1u);
++
++    mock.fail_rc[{0x208u, 0xC0u}] = -5;
++    CHECK(lilac_v765_pmipon_poll_step(&st, &ops, &mock) == LILAC_V765_PMIPON_NO_VALID);
++    CHECK(st.diag_stage == 3u);
++    CHECK(st.bad_streak == 2u);
++
++    mock.fail_rc.clear();
++    mock.fail_rc[{0x208u, 0x10u}] = -5;
++    CHECK(lilac_v765_pmipon_poll_step(&st, &ops, &mock) == LILAC_V765_PMIPON_STOPPED);
++    CHECK(st.stopped);
++    CHECK(st.diag_stage == 4u);
++    CHECK(st.bad_streak == 3u);
++    size_t len = lilac_v765_pmipon_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V765_PMIPON_LINE_MAX);
++    CHECK(std::strcmp(line,
++          "SWEET PMIPON V765: stopped=1 streak=3 inv=5 oob=0 d=4") == 0);
++
++    uint32_t reads_before = mock.reads;
++    CHECK(lilac_v765_pmipon_poll_step(&st, &ops, &mock) == LILAC_V765_PMIPON_STOPPED);
++    CHECK(mock.reads == reads_before);
++    CHECK(mock.writes == 0u);
++}
++
++static void test_bypass_and_null_safety() {
++    MockPmiPonSpmi mock;
++    mock.set_nominal_gen2();
++    lilac_v765_pmipon_ops ops{mock_spmi_read};
++    lilac_v765_pmipon_state st;
++    lilac_v765_pmipon_init(&st, false);
++    char line[LILAC_V765_PMIPON_LINE_MAX];
++
++    CHECK(st.bypassed);
++    CHECK(lilac_v765_pmipon_poll_step(&st, &ops, &mock) == LILAC_V765_PMIPON_BYPASSED);
++    CHECK(mock.reads == 0u);
++    CHECK(mock.writes == 0u);
++    CHECK(!lilac_v765_pmipon_should_log(&st));
++    size_t len = lilac_v765_pmipon_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V765_PMIPON_LINE_MAX);
++    CHECK(std::strcmp(line, "SWEET PMIPON V765: bypassed=1 arg=sweetpmipon=0") == 0);
++
++    uint8_t dummy = 0u;
++    CHECK(lilac_v765_pmipon_safe_read(nullptr, nullptr, 0x208u, 0x04u, &dummy) == -1);
++    CHECK(lilac_v765_pmipon_safe_read(&ops, &mock, 0x208u, 0x40u, &dummy) == -1);
++    CHECK(lilac_v765_pmipon_safe_read(&ops, &mock, 0x008u, 0x04u, &dummy) == -1);
++    CHECK(lilac_v765_pmipon_safe_read(&ops, &mock, 0x208u, 0x04u, nullptr) == -1);
++    CHECK(mock.disallowed_reads == 0u);
++}
++
++int main() {
++    test_allowlist_boundaries();
++    test_nominal_gen2_and_cadence();
++    test_nominal_gen1();
++    test_faults_and_fail_closed();
++    test_bypass_and_null_safety();
++    std::printf("v765_pmipon_proto: pass=%d fail=%d\n", g_pass, g_fail);
++    return g_fail == 0 ? 0 : 1;
++}
