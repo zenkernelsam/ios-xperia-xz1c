@@ -180,7 +180,7 @@
   "formal_v725_five_stages_actual_return": true,
   "all_transport_and_diagnostic_tests_passed": 52,
   "shared_sources": {
-    "tools/diagnostic_candidate.py": "ccbfadd6387889f5e9ec163fb2be8eef32e07ef58b81b0dbf46756515ce510f2",
+    "tools/diagnostic_candidate.py": "c3dc4174b02b31de9521e094b66619802970fc53c0fc0dfe1ff36f555d7a8fcd",
     "tools/mkpayload.py": "5c9a3dacbdf877ffded27971ad2e737e5ee4296fada247d14d5c6051ff1f47ff",
     "tools/ram_library.py": "032d3acd3be103303ec87f3529bbb67ddfb56b2c98bb82b66257ff2f464c7c43",
     "tools/native_proof.py": "409e67ccd2d8ebca21a3d2668c295e6e9231396f43f6e1690f380fef06321615"
