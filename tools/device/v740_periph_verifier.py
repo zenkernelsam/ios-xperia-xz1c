@@ -80,7 +80,7 @@ RE_LOOP_ACK = re.compile(r"^SWEET LOOP ACK FASTBOOT token=([0-9a-f]{16})\b")
 # 0001: Peripheral IOKit services
 RE_PERIPH_V740 = re.compile(
     r"SWEET PERIPH V740: dt_hap=(\d+) hap=(\d+) rgb=(\d+) hall=(\d+)"
-    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?(?:\s+rtc=(\d+))?(?:\s+vreg=(\d+))?(?:\s+pmicgpio=(\d+))?(?:\s+vadc=(\d+))?(?:\s+tempalarm=(\d+))?(?:\s+coincell=(\d+))?(?:\s+revid=(\d+))?(?:\s+bcl=(\d+))?(?:\s+typec=(\d+))?(?:\s+flash=(\d+))?(?:\s+batif=(\d+))?(?:\s+dcin=(\d+))?(?:\s+chgr=(\d+))?(?:\s+rradc=(\d+))?(?:\s+pon=(\d+))?(?:\s+pdphy=(\d+))?(?:\s+wled=(\d+))?(?:\s+lpg=(\d+))?(?:\s+qnovo=(\d+))?(?:\s+misc=(\d+))?(?:\s+pmipon=(\d+))?\b"
+    r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?(?:\s+rtc=(\d+))?(?:\s+vreg=(\d+))?(?:\s+pmicgpio=(\d+))?(?:\s+vadc=(\d+))?(?:\s+tempalarm=(\d+))?(?:\s+coincell=(\d+))?(?:\s+revid=(\d+))?(?:\s+bcl=(\d+))?(?:\s+typec=(\d+))?(?:\s+flash=(\d+))?(?:\s+batif=(\d+))?(?:\s+dcin=(\d+))?(?:\s+chgr=(\d+))?(?:\s+rradc=(\d+))?(?:\s+pon=(\d+))?(?:\s+pdphy=(\d+))?(?:\s+wled=(\d+))?(?:\s+lpg=(\d+))?(?:\s+qnovo=(\d+))?(?:\s+misc=(\d+))?(?:\s+pmipon=(\d+))?(?:\s+smbmisc=(\d+))?\b"
 )
 RE_HAP_SVC = re.compile(
     r"SWEET HAP SVC: ms=(\d+) vm=0x([0-9a-fA-F]+) rc=(-?\d+) total=(\d+) rl=(\d+)\b"
@@ -649,6 +649,24 @@ RE_PMIPON_V765_ERR = re.compile(
 )
 RE_CMDLINE_PMIPON_OFF = re.compile(r"(?:^|\s)sweetpmipon=0(?:\s|$)")
 
+# v766 F1: LilacPmicSmbMiscService PMI8998 SMB2 Charger MISC (PPID 0x216) read-only SPMI Observer
+RE_SMBMISC_V766_OK = re.compile(
+    r"SWEET SMBMISC V766: ok=1 id=([0-9a-fA-F]{2})/([0-9a-fA-F]{2}) "
+    r"tr=([0-9a-fA-F]{2}) icl=([0-9a-fA-F]{2})/([0-9a-fA-F]{2})/([0-9a-fA-F]{2}) "
+    r"aicl=([0-9a-fA-F]{2}) pp=([0-9a-fA-F]{2}) wd=([0-9a-fA-F]{2}) rt=([0-9a-fA-F]{2}) "
+    r"p=(\d+)(?:\s+d=(\d+))?\b"
+)
+RE_SMBMISC_V766_BYPASSED = re.compile(
+    r"SWEET SMBMISC V766: bypassed=1 arg=sweetsmbmisc=0\b"
+)
+RE_SMBMISC_V766_STOPPED = re.compile(
+    r"SWEET SMBMISC V766: stopped=1 streak=(\d+) inv=(\d+) oob=(\d+)(?:\s+d=(\d+))?\b"
+)
+RE_SMBMISC_V766_ERR = re.compile(
+    r"SWEET SMBMISC V766: ok=0 err=([^\s]+)(?:\s+d=(\d+))?\b"
+)
+RE_CMDLINE_SMBMISC_OFF = re.compile(r"(?:^|\s)sweetsmbmisc=0(?:\s|$)")
+
 # Serial completeness & line-length gate
 RE_VERMEER_STATUS = re.compile(
     r"VERMEER DEBUG: K70DBG004 events=(\d+) tx=(\d+) rx=(\d+) log=(\d+) dropped=(\d+)"
@@ -688,6 +706,7 @@ SCOPED_LINE_PREFIXES = (
     "SWEET QNOVO V763:",
     "SWEET MISC V764:",
     "SWEET PMIPON V765:",
+    "SWEET SMBMISC V766:",
     "SWEET QUIET STUB ",
     "SWEET GEOSAFEAREA ",
     "SWEET GEO:",
@@ -697,7 +716,7 @@ SCOPED_LINE_PREFIXES = (
 # Legacy v739 SweetBattery.cpp L163 emits 180-192 B with usb/st1/st2/rev/ibat_raw.
 LEGACY_BATTERY_MAX_LINE_BYTES = 200
 # Cumulative SWEET PERIPH V740 registration summary grows with each observer (22 flags = 190 B in v759).
-PERIPH_SUMMARY_MAX_LINE_BYTES = 240
+PERIPH_SUMMARY_MAX_LINE_BYTES = 260
 
 # UX Turbo Pack contracts
 RE_FB_CADENCE = re.compile(r"SWEET FB: present cadence (\d+) Hz\b")
@@ -3753,6 +3772,172 @@ def check_lpg_v762(
     }
 
 
+def check_smbmisc_v766(
+    boot_lines: list[tuple[int, str, bytes]],
+    *,
+    allow_bypass: bool = False,
+    max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
+) -> dict[str, Any]:
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+    smbmisc_registered: bool | None = None
+    cmdline_bypass = False
+    log_bypass = False
+    ok_samples: list[dict[str, Any]] = []
+    stopped_events: list[dict[str, Any]] = []
+    err_events: list[dict[str, Any]] = []
+    max_line_seen = 0
+    over_limit_lines = 0
+    prev_poll = 0
+    inv_total = 0
+    oob_total = 0
+
+    for line_no, text, raw_line in boot_lines:
+        m_reg = RE_PERIPH_V740.search(text)
+        if m_reg and m_reg.group(29) is not None:
+            smbmisc_val = int(m_reg.group(29))
+            smbmisc_registered = smbmisc_val == 1
+            evidence.append(_ev(line_no, text))
+            if smbmisc_val != 1:
+                regressions.append(
+                    f"v766 F1 SMBMISC registration failed: smbmisc={smbmisc_val} at line {line_no}"
+                )
+            continue
+
+        if RE_CMDLINE_SMBMISC_OFF.search(text) and "SWEET SMBMISC V766:" not in text:
+            cmdline_bypass = True
+            evidence.append(_ev(line_no, text))
+
+        if "SWEET SMBMISC V766:" not in text:
+            continue
+
+        nbytes = _scoped_line_bytes(text, raw_line, "SWEET SMBMISC V766:")
+        if nbytes > max_line_seen:
+            max_line_seen = nbytes
+        if nbytes > max_line_bytes:
+            over_limit_lines += 1
+            regressions.append(
+                f"SWEET SMBMISC V766 line exceeds {max_line_bytes} B ({nbytes} B) at line {line_no}"
+            )
+
+        if RE_SMBMISC_V766_BYPASSED.search(text):
+            log_bypass = True
+            evidence.append(_ev(line_no, text))
+            continue
+
+        m_stop = RE_SMBMISC_V766_STOPPED.search(text)
+        if m_stop:
+            rec = {
+                "line": line_no,
+                "streak": int(m_stop.group(1)),
+                "inv": int(m_stop.group(2)),
+                "oob": int(m_stop.group(3)),
+            }
+            inv_total = max(inv_total, rec["inv"])
+            oob_total = max(oob_total, rec["oob"])
+            stopped_events.append(rec)
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v766 F1 SMBMISC fail-closed stopped streak={rec['streak']} "
+                f"inv={rec['inv']} oob={rec['oob']} at line {line_no}"
+            )
+            continue
+
+        m_err = RE_SMBMISC_V766_ERR.search(text)
+        if m_err:
+            err_events.append({"line": line_no, "err": m_err.group(1)})
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v766 F1 SMBMISC error ok=0 err={m_err.group(1)} at line {line_no}"
+            )
+            continue
+
+        m_ok = RE_SMBMISC_V766_OK.search(text)
+        if not m_ok:
+            evidence.append(_ev(line_no, text))
+            regressions.append(f"malformed SWEET SMBMISC V766 line at line {line_no}")
+            continue
+
+        ptype = int(m_ok.group(1), 16)
+        psub = int(m_ok.group(2), 16)
+        tr_sts = int(m_ok.group(3), 16)
+        icl_sts = int(m_ok.group(4), 16)
+        icl_5v = int(m_ok.group(5), 16)
+        icl_9v = int(m_ok.group(6), 16)
+        aicl_sts = int(m_ok.group(7), 16)
+        pp_sts = int(m_ok.group(8), 16)
+        wd_sts = int(m_ok.group(9), 16)
+        rt_sts = int(m_ok.group(10), 16)
+        poll = int(m_ok.group(11))
+
+        if ptype != 0x26 or psub in (0x00, 0xFF):
+            inv_total += 1
+            regressions.append(
+                f"SWEET SMBMISC V766 invalid ptype/psub id={ptype:02x}/{psub:02x} at line {line_no}"
+            )
+
+        if poll < 1 or poll <= prev_poll:
+            regressions.append(
+                f"SWEET SMBMISC V766 non-monotonic poll={poll} (prev={prev_poll}) at line {line_no}"
+            )
+        prev_poll = max(prev_poll, poll)
+        ok_samples.append({
+            "line": line_no,
+            "ptype": f"{ptype:02x}",
+            "psub": f"{psub:02x}",
+            "tr": f"{tr_sts:02x}",
+            "icl": f"{icl_sts:02x}/{icl_5v:02x}/{icl_9v:02x}",
+            "aicl": f"{aicl_sts:02x}",
+            "pp": f"{pp_sts:02x}",
+            "wd": f"{wd_sts:02x}",
+            "rt": f"{rt_sts:02x}",
+            "poll": poll,
+        })
+        evidence.append(_ev(line_no, text))
+
+    fail_closed_count = len(stopped_events) + len(err_events)
+    bypassed = cmdline_bypass or log_bypass
+    if bypassed:
+        if cmdline_bypass and not log_bypass:
+            regressions.append(
+                "sweetsmbmisc=0 set in boot-args but missing "
+                "'SWEET SMBMISC V766: bypassed=1 arg=sweetsmbmisc=0' confirmation"
+            )
+        if ok_samples:
+            regressions.append(
+                f"v766 F1 SMBMISC bypass violated: observed {len(ok_samples)} 'ok=1' "
+                f"SPMI poll line(s) while sweetsmbmisc=0 active"
+            )
+        if not allow_bypass:
+            regressions.append("v766 F1 SMBMISC bypassed via 'sweetsmbmisc=0'")
+    else:
+        if not ok_samples and fail_closed_count == 0:
+            regressions.append(
+                "missing 'SWEET SMBMISC V766: ok=1 ...' read-only SPMI Observer telemetry line"
+            )
+
+    return {
+        "name": "smbmisc_v766",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "smbmisc_registered": smbmisc_registered,
+            "smbmisc_bypassed": bypassed,
+            "cmdline_sweetsmbmisc_zero": cmdline_bypass,
+            "log_bypassed_confirmed": log_bypass,
+            "sample_count": len(ok_samples),
+            "inv": inv_total,
+            "oob": oob_total,
+            "max_poll": prev_poll,
+            "fail_closed_count": fail_closed_count,
+            "max_line_bytes": max_line_seen,
+            "over_limit_lines": over_limit_lines,
+            "last_sample": ok_samples[-1] if ok_samples else None,
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
 def check_pmipon_v765(
     boot_lines: list[tuple[int, str, bytes]],
     *,
@@ -6747,6 +6932,7 @@ def verify_log_bytes(
     allow_v763_qnovo_bypass: bool = False,
     allow_v764_misc_bypass: bool = False,
     allow_v765_pmipon_bypass: bool = False,
+    allow_v766_smbmisc_bypass: bool = False,
 ) -> dict[str, Any]:
     lines = _extract_lines(raw_bytes)
     window = _detect_window(lines, token)
@@ -6971,6 +7157,12 @@ def verify_log_bytes(
             allow_bypass=allow_v765_pmipon_bypass,
             max_line_bytes=max_line_bytes,
         )
+    if "v766-smbmisc" in modes:
+        checks["smbmisc_v766"] = check_smbmisc_v766(
+            boot_lines,
+            allow_bypass=allow_v766_smbmisc_bypass,
+            max_line_bytes=max_line_bytes,
+        )
 
     checks["serial_integrity"] = check_serial_integrity(
         boot_lines,
@@ -7048,7 +7240,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src.add_argument("--run-dir", type=Path, help="Trial directory containing cycle-01/serial.raw.log")
     p.add_argument(
         "--mode",
-        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all", "v747-pmicgpio", "v747-all", "v748-vadc", "v748-all", "v749-tempalarm", "v749-all", "v750-coincell", "v750-all", "v751-revid", "v751-all", "v752-bcl", "v752-all", "v753-typec", "v753-all", "v754-flash", "v754-all", "v755-batif", "v755-all", "v756-dcin", "v756-all", "v757-chgr", "v757-all", "v758-rradc", "v758-all", "v759-pon", "v759-all", "v760-pdphy", "v760-all", "v761-wled", "v761-all", "v762-lpg", "v762-all", "v763-qnovo", "v763-all", "v764-misc", "v764-all", "v765-pmipon", "v765-all"),
+        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all", "v747-pmicgpio", "v747-all", "v748-vadc", "v748-all", "v749-tempalarm", "v749-all", "v750-coincell", "v750-all", "v751-revid", "v751-all", "v752-bcl", "v752-all", "v753-typec", "v753-all", "v754-flash", "v754-all", "v755-batif", "v755-all", "v756-dcin", "v756-all", "v757-chgr", "v757-all", "v758-rradc", "v758-all", "v759-pon", "v759-all", "v760-pdphy", "v760-all", "v761-wled", "v761-all", "v762-lpg", "v762-all", "v763-qnovo", "v763-all", "v764-misc", "v764-all", "v765-pmipon", "v765-all", "v766-smbmisc", "v766-all"),
         default="both",
         help="Verification mode (default: both)",
     )
@@ -7162,6 +7354,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Shorthand to include v765 F1 PMI8998 Secondary PON peripheral telemetry check (upgrades default mode to v765-all)",
     )
+    p.add_argument(
+        "--v766",
+        action="store_true",
+        help="Shorthand to include v766 F1 PMI8998 SMB2 Charger MISC peripheral telemetry check (upgrades default mode to v766-all)",
+    )
     p.add_argument("--token", help="Optional 16-hex boot token to strictly bind LIVE..ACK")
     p.add_argument("--output", type=Path, help="Write full JSON report to this path")
     p.add_argument("--max-line-bytes", type=int, default=DEFAULT_MAX_LINE_BYTES)
@@ -7218,6 +7415,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-v763-qnovo-bypass", action="store_true")
     p.add_argument("--allow-v764-misc-bypass", action="store_true")
     p.add_argument("--allow-v765-pmipon-bypass", action="store_true")
+    p.add_argument("--allow-v766-smbmisc-bypass", action="store_true")
     return p
 
 
@@ -7339,6 +7537,10 @@ def main(argv: list[str] | None = None) -> int:
         modes = ("v765-pmipon",)
     elif args.mode == "v765-all":
         modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash", "v755-batif", "v756-dcin", "v757-chgr", "v758-rradc", "v759-pon", "v760-pdphy", "v761-wled", "v762-lpg", "v763-qnovo", "v764-misc", "v765-pmipon")
+    elif args.mode == "v766-smbmisc":
+        modes = ("v766-smbmisc",)
+    elif args.mode == "v766-all":
+        modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash", "v755-batif", "v756-dcin", "v757-chgr", "v758-rradc", "v759-pon", "v760-pdphy", "v761-wled", "v762-lpg", "v763-qnovo", "v764-misc", "v765-pmipon", "v766-smbmisc")
     else:
         modes = (args.mode,)
     if args.v744:
@@ -7451,6 +7653,11 @@ def main(argv: list[str] | None = None) -> int:
             modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash", "v755-batif", "v756-dcin", "v757-chgr", "v758-rradc", "v759-pon", "v760-pdphy", "v761-wled", "v762-lpg", "v763-qnovo", "v764-misc", "v765-pmipon")
         elif "v765-pmipon" not in modes:
             modes = tuple(list(modes) + ["v765-pmipon"])
+    if args.v766:
+        if args.mode == "both":
+            modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash", "v755-batif", "v756-dcin", "v757-chgr", "v758-rradc", "v759-pon", "v760-pdphy", "v761-wled", "v762-lpg", "v763-qnovo", "v764-misc", "v765-pmipon", "v766-smbmisc")
+        elif "v766-smbmisc" not in modes:
+            modes = tuple(list(modes) + ["v766-smbmisc"])
     quiet_targets = tuple(t.strip() for t in args.quiet_targets.split(",") if t.strip())
     raw_bytes = log_path.read_bytes()
 
@@ -7508,6 +7715,7 @@ def main(argv: list[str] | None = None) -> int:
         allow_v763_qnovo_bypass=args.allow_v763_qnovo_bypass,
         allow_v764_misc_bypass=args.allow_v764_misc_bypass,
         allow_v765_pmipon_bypass=args.allow_v765_pmipon_bypass,
+        allow_v766_smbmisc_bypass=args.allow_v766_smbmisc_bypass,
     )
 
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
