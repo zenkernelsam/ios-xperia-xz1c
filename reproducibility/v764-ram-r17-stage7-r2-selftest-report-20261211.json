@@ -1,0 +1,207 @@
+{
+  "harness_version": 8,
+  "playbook": "v8_stage7_apps_round2_news_translate",
+  "token": "5bd847fbbd145e12",
+  "device_binding": {
+    "serial": "BH905ND69G",
+    "com_port": "COM17",
+    "vid": "0x1209",
+    "pid": "0x0001",
+    "max_cycles": 1,
+    "expected_pon": "0x06"
+  },
+  "commands_sent": [
+    "key 3 80",
+    "key 3 80",
+    "frame",
+    "tap 626 727 80",
+    "frame",
+    "key 3 80",
+    "swipe 620 640 100 640 400",
+    "tap 271 542 80",
+    "frame",
+    "key 3 80",
+    "key 3 80",
+    "frame"
+  ],
+  "frames": {
+    "home_before": {
+      "file": "scanout-01-home_before.png",
+      "bytes": 308252,
+      "sha256": "a76fca8f35da7230f305d324b9f059be11c8e57f6722293a4ead77f24e611eb1",
+      "width": 720,
+      "height": 1280,
+      "mode": "RGB",
+      "valid": true
+    },
+    "app1_opened": {
+      "file": "scanout-02-app1_opened.png",
+      "bytes": 10025,
+      "sha256": "6288327c23828446612f22883c61471d4b85b56d554d73dd2a57ca35d414aaa0",
+      "width": 720,
+      "height": 1280,
+      "mode": "RGB",
+      "valid": true
+    },
+    "app2_opened": {
+      "file": "scanout-03-app2_opened.png",
+      "bytes": 70684,
+      "sha256": "ae6cdb76561b419b53d71a82fb4c9295438c5ca594fc4ee4c35e7af4583f4f87",
+      "width": 720,
+      "height": 1280,
+      "mode": "RGB",
+      "valid": true
+    },
+    "home_after": {
+      "file": "scanout-04-home_after.png",
+      "bytes": 311426,
+      "sha256": "6ec7ec913268ab7f6a6ee5dc3e4a20e04865ff4154f0b9e2ed27e925612c962f",
+      "width": 720,
+      "height": 1280,
+      "mode": "RGB",
+      "valid": true
+    }
+  },
+  "visual_checks": {
+    "home_before_vs_app1_opened_diff_pct": 83.79,
+    "home_before_vs_app1_opened_min_diff_pct": 5.0,
+    "home_before_vs_app2_opened_diff_pct": 85.24,
+    "home_before_vs_app2_opened_min_diff_pct": 5.0,
+    "app1_opened_vs_app2_opened_diff_pct": 20.24,
+    "app1_opened_vs_app2_opened_min_diff_pct": 5.0,
+    "home_before_vs_home_after_diff_pct": 0.25,
+    "home_before_vs_home_after_similarity_pct": 99.75,
+    "home_before_vs_home_after_min_similarity_pct": 85.0,
+    "home_before_nonblack_pct": 100.0,
+    "home_before_min_nonblack_pct": 5.0,
+    "app1_opened_nonblack_pct": 99.92,
+    "app1_opened_min_nonblack_pct": 5.0,
+    "app2_opened_nonblack_pct": 92.34,
+    "app2_opened_min_nonblack_pct": 5.0,
+    "home_after_nonblack_pct": 100.0,
+    "home_after_min_nonblack_pct": 5.0
+  },
+  "failures": [],
+  "contact_sheet": "selftest_contact_sheet.png",
+  "verdict": "PASS",
+  "metal_m7_sys": {
+    "line_count": 2,
+    "modes_seen": [
+      "gallium"
+    ],
+    "processes": [
+      "SpringBoard",
+      "backboardd"
+    ],
+    "active_gallium_processes": [],
+    "total_sc_g": 0,
+    "total_sc_fb": 0,
+    "total_sr_g": 0,
+    "total_sr_fb": 1,
+    "total_fb_sum": 1,
+    "by_process": {
+      "backboardd": {
+        "mode": "gallium",
+        "sc_g": 0,
+        "sc_fb": 0,
+        "sr_g": 0,
+        "sr_fb": 0,
+        "fb": {
+          "air": 0,
+          "vdesc": 0,
+          "fmt": 0,
+          "mrt": 0,
+          "msaa": 0,
+          "sten": 0,
+          "inst": 0,
+          "other": 0
+        },
+        "fb_total": 0,
+        "samples": 1
+      },
+      "SpringBoard": {
+        "mode": "gallium",
+        "sc_g": 0,
+        "sc_fb": 0,
+        "sr_g": 0,
+        "sr_fb": 1,
+        "fb": {
+          "air": 1,
+          "vdesc": 0,
+          "fmt": 0,
+          "mrt": 0,
+          "msaa": 0,
+          "sten": 0,
+          "inst": 0,
+          "other": 0
+        },
+        "fb_total": 1,
+        "samples": 1
+      }
+    },
+    "records": [
+      {
+        "mode": "gallium",
+        "proc": "backboardd",
+        "sc_g": 0,
+        "sc_fb": 0,
+        "sr_g": 0,
+        "sr_fb": 0,
+        "fb": {
+          "air": 0,
+          "vdesc": 0,
+          "fmt": 0,
+          "mrt": 0,
+          "msaa": 0,
+          "sten": 0,
+          "inst": 0,
+          "other": 0
+        },
+        "fb_total": 0
+      },
+      {
+        "mode": "gallium",
+        "proc": "SpringBoard",
+        "sc_g": 0,
+        "sc_fb": 0,
+        "sr_g": 0,
+        "sr_fb": 1,
+        "fb": {
+          "air": 1,
+          "vdesc": 0,
+          "fmt": 0,
+          "mrt": 0,
+          "msaa": 0,
+          "sten": 0,
+          "inst": 0,
+          "other": 0
+        },
+        "fb_total": 1
+      }
+    ]
+  },
+  "crash_checks": {
+    "panic_count": 0,
+    "fatal_signal_count": 0,
+    "ui_fatal_crash_count": 0,
+    "ui_fatal_crash_procs": [],
+    "non_ui_fatal_crash_count": 0,
+    "non_ui_sig9_count": 43,
+    "post_ack_crash_count": 0,
+    "reportcrash_exec_count": 4,
+    "reportcrash_aks_count": 0,
+    "total_crashes": 0,
+    "panic_lines": [],
+    "fatal_signal_lines": [],
+    "ui_fatal_crash_lines": [],
+    "non_ui_fatal_crash_lines": [],
+    "post_ack_crash_lines": [],
+    "reportcrash_exec_lines": [
+      "exec ReportCrash",
+      "exec ReportCrash",
+      "exec ReportCrash",
+      "exec ReportCrash"
+    ],
+    "reportcrash_aks_lines": []
+  }
+}
