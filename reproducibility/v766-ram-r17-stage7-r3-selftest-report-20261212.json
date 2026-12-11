@@ -1,0 +1,108 @@
+{
+  "harness_version": 8,
+  "playbook": "v7_display_sleep_wake_wled_vsync",
+  "token": "9768dcd304ab48eb",
+  "device_binding": {
+    "serial": "BH905ND69G",
+    "com_port": "COM17",
+    "vid": "0x1209",
+    "pid": "0x0001",
+    "max_cycles": 1,
+    "expected_pon": "0x06"
+  },
+  "commands_sent": [
+    "key 3 80",
+    "key 3 80",
+    "frame",
+    "key 0 80",
+    "key 0 80",
+    "key 3 80",
+    "key 3 80",
+    "frame"
+  ],
+  "frames": {
+    "home_before": {
+      "file": "scanout-01-home_before.png",
+      "bytes": 314344,
+      "sha256": "7590efb5347b08b41b58f69446df095b5c9883bf4b762dda0501ce8f34fc893d",
+      "width": 720,
+      "height": 1280,
+      "mode": "RGB",
+      "valid": true
+    },
+    "after_wake": {
+      "file": "scanout-02-after_wake.png",
+      "bytes": 314031,
+      "sha256": "33813569c4ce637100d9af7c53de0cd964753b889aa93e9b55fc42fb633ebcbc",
+      "width": 720,
+      "height": 1280,
+      "mode": "RGB",
+      "valid": true
+    }
+  },
+  "visual_checks": {
+    "home_before_vs_after_wake_diff_pct": 0.14,
+    "home_before_vs_after_wake_similarity_pct": 99.86,
+    "home_before_vs_after_wake_min_similarity_pct": 85.0,
+    "home_before_nonblack_pct": 99.96,
+    "home_before_min_nonblack_pct": 5.0,
+    "after_wake_nonblack_pct": 99.96,
+    "after_wake_min_nonblack_pct": 5.0
+  },
+  "failures": [],
+  "contact_sheet": "selftest_contact_sheet.png",
+  "verdict": "PASS",
+  "display_sleep_wake": {
+    "display_off_count": 1,
+    "display_on_count": 2,
+    "sync_event_count": 2,
+    "sleep_sync_ok": 1,
+    "wake_sync_ok": 1,
+    "sync_faults": 0,
+    "wled_off_and_wake_verified": true,
+    "vsync_downclock_observed": false,
+    "vsync_downclock_lines": [],
+    "sync_events": [
+      {
+        "off": 1,
+        "rc": 0,
+        "duty": 0,
+        "sleeps": 1,
+        "wakes": 0,
+        "faults": 0
+      },
+      {
+        "off": 0,
+        "rc": 0,
+        "duty": 1024,
+        "sleeps": 1,
+        "wakes": 1,
+        "faults": 0
+      }
+    ]
+  },
+  "crash_checks": {
+    "panic_count": 0,
+    "fatal_signal_count": 0,
+    "ui_fatal_crash_count": 0,
+    "ui_fatal_crash_procs": [],
+    "non_ui_fatal_crash_count": 0,
+    "non_ui_sig9_count": 41,
+    "post_ack_crash_count": 0,
+    "reportcrash_exec_count": 4,
+    "reportcrash_aks_count": 0,
+    "total_crashes": 0,
+    "panic_lines": [],
+    "fatal_signal_lines": [],
+    "ui_fatal_crash_lines": [],
+    "non_ui_fatal_crash_lines": [],
+    "post_ack_crash_lines": [],
+    "reportcrash_exec_lines": [
+      "exec ReportCrash",
+      "exec ReportCrash",
+      "exec ReportCrash",
+      "exec ReportCrash"
+    ],
+    "reportcrash_aks_lines": []
+  }
+}

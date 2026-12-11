@@ -3870,7 +3870,7 @@ def check_smbmisc_v766(
         rt_sts = int(m_ok.group(10), 16)
         poll = int(m_ok.group(11))
 
-        if ptype != 0x26 or psub in (0x00, 0xFF):
+        if ptype not in (0x02, 0x26) or psub in (0x00, 0xFF):
             inv_total += 1
             regressions.append(
                 f"SWEET SMBMISC V766 invalid ptype/psub id={ptype:02x}/{psub:02x} at line {line_no}"

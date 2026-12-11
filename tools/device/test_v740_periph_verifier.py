@@ -3538,6 +3538,7 @@ class TestV740PeriphVerifier(unittest.TestCase):
             "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1 chgr=1 rradc=1 pon=1 pdphy=1 wled=1 lpg=1 qnovo=1 misc=1 pmipon=1 smbmisc=1",
             "SWEET SMBMISC V766: ok=1 id=26/07 tr=04 icl=3c/3c/00 aicl=01 pp=91 wd=00 rt=00 p=1 d=0",
             "SWEET SMBMISC V766: ok=1 id=26/07 tr=04 icl=3c/3c/00 aicl=01 pp=91 wd=00 rt=02 p=4 d=0",
+            "SWEET SMBMISC V766: ok=1 id=02/65 tr=02 icl=0f/00/00 aicl=41 pp=95 wd=01 rt=a8 p=7 d=0",
             "VERMEER DEBUG: K70DBG004 events=100 tx=1000 rx=1000 log=1000 dropped=0",
             f"SWEET LOOP ACK FASTBOOT token={TOKEN}",
         ]
@@ -3545,12 +3546,14 @@ class TestV740PeriphVerifier(unittest.TestCase):
         self.assertEqual(rep["verdict"], "PASS", rep["regressions"])
         m = rep["checks"]["smbmisc_v766"]["metrics"]
         self.assertTrue(m["smbmisc_registered"])
-        self.assertEqual(m["sample_count"], 2)
+        self.assertEqual(m["sample_count"], 3)
         self.assertEqual(m["inv"], 0)
         self.assertEqual(m["oob"], 0)
-        self.assertEqual(m["max_poll"], 4)
-        self.assertEqual(m["last_sample"]["pp"], "91")
-        self.assertEqual(m["last_sample"]["rt"], "02")
+        self.assertEqual(m["max_poll"], 7)
+        self.assertEqual(m["last_sample"]["ptype"], "02")
+        self.assertEqual(m["last_sample"]["psub"], "65")
+        self.assertEqual(m["last_sample"]["pp"], "95")
+        self.assertEqual(m["last_sample"]["rt"], "a8")
 
         for desc, bad_lines in (
             ("stopped", ["SWEET SMBMISC V766: stopped=1 streak=3 inv=3 oob=0 d=2"]),
