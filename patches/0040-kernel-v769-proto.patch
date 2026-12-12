@@ -40,7 +40,7 @@ index 1e91975..df704c6 100644
  class LilacHapticsService : public IOService {
  	OSDeclareDefaultStructors(LilacHapticsService);
  public:
-@@ -4734,6 +4743,156 @@ LilacPmicPm8005GpioService::setProperties(OSObject *)
+@@ -4734,6 +4743,152 @@ LilacPmicPm8005GpioService::setProperties(OSObject *)
  	return kIOReturnUnsupported;
  }
  
@@ -106,8 +106,7 @@ index 1e91975..df704c6 100644
 +	if (fState.bypassed) {
 +		char line[LILAC_V769_ADCTM_LINE_MAX];
 +		(void)lilac_v769_adctm_format_line(&fState, line);
-+		IOLog("%s
-+", line);
++		IOLog("%s\n", line);
 +	}
 +	publishProperties();
 +	return true;
@@ -138,23 +137,20 @@ index 1e91975..df704c6 100644
 +		self->publishProperties();
 +		if (lilac_v769_adctm_should_log(&self->fState)) {
 +			(void)lilac_v769_adctm_format_line(&self->fState, line);
-+			IOLog("%s
-+", line);
++			IOLog("%s\n", line);
 +		}
 +	} else if (rc == LILAC_V769_ADCTM_NO_VALID) {
 +		self->publishProperties();
 +		if (!self->fFirstErrorLogged) {
 +			self->fFirstErrorLogged = true;
 +			(void)lilac_v769_adctm_format_line(&self->fState, line);
-+			IOLog("%s
-+", line);
++			IOLog("%s\n", line);
 +		}
 +	} else if (rc == LILAC_V769_ADCTM_STOPPED) {
 +		self->fRunning = false;
 +		self->publishProperties();
 +		(void)lilac_v769_adctm_format_line(&self->fState, line);
-+		IOLog("%s
-+", line);
++		IOLog("%s\n", line);
 +		return;
 +	}
 +	sender->setTimeoutMS(LILAC_V769_ADCTM_POLL_MS);
@@ -197,7 +193,7 @@ index 1e91975..df704c6 100644
  static bool g_lilac_v740_periph_attached;
  
  extern void lilac_v740_periph_services_attach(IOService *expert);
-@@ -5177,9 +5336,26 @@ lilac_v740_periph_services_attach(IOService *expert)
+@@ -5177,9 +5332,26 @@ lilac_v740_periph_services_attach(IOService *expert)
  			pg5->release();
  		}
  	}
