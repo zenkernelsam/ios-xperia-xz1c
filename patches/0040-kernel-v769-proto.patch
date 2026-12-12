@@ -1,0 +1,841 @@
+# v769 Patch 0040 (Offline Track B): PM8998 ADC_TM HC Peripheral (qcom,pm8998@0/vadc@3400, PPID 0x034) Strictly Read-Only SPMI Observer + SWEET PERIPH V740 255 B IOLog Split Fix
+# Target base: v768 overlay (after 0001..0039)
+# Scope: iokit/Kernel/arm/LilacPmicAdcTmCore.h,
+#        iokit/Kernel/arm/LilacPeriphServices.cpp, iokit/Kernel/arm/test_v769_adctm_proto.cpp
+# Non-frozen rebuild targets: LilacPeriphServices.arm64.cpo
+# Frozen objects touched: ZERO (0 / 1,107; SweetGPU.cpp, sweet_spmi.o & xnu/lilac-current.patch untouched)
+# Hardware safety: 100% read-only SPMI observer (sweet_spmi_read_ppid EXT_READ, 0 writes);
+#                  1 PPID (0x034 vadc@3400; status implicitly "okay"),
+#                  12-address read-only allowlist (0x04,0x05,0x08,0x0A,0x0B,0x0F,0x10,0x42,0x43,0x44,0x45,0x46 = 12 pairs);
+#                  strictly blocks ALL IRQ latch/clear/enable (0x11..0x1F), CONV_REQ (0x47),
+#                  ALL per-channel threshold/control regs (0x48..0xCF), and ALL SEC_ACCESS/TM (0xD0..0xFF);
+#                  mandatory async timer-only first SPMI read (1000ms first, 5000ms steady);
+#                  sweetadctm=0 bypass; 3-fault fail-closed; SWEET ADCTM V769 log < 180 B;
+#                  32/32 periph flags cleanly split into SWEET PERIPH V740 (30 flags, 248 B) + SWEET PERIPH V740B (2 flags, 42 B).
+
+diff --git a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPeriphServices.cpp
+index 1e91975..df704c6 100644
+--- a/iokit/Kernel/arm/LilacPeriphServices.cpp
++++ b/iokit/Kernel/arm/LilacPeriphServices.cpp
+@@ -50,6 +50,7 @@
+ #include "LilacPmicSmbMiscCore.h"
+ #include "LilacPmicOtgCore.h"
+ #include "LilacPmicPm8005GpioCore.h"
++#include "LilacPmicAdcTmCore.h"
+ 
+ extern "C" {
+ int sweet_spmi_init(void);
+@@ -354,6 +355,14 @@ lilac_v768_pm8005gpio_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *ou
+ 	return sweet_spmi_read_ppid(ppid, off, out);
+ }
+ 
++/* Strictly 100% read-only SPMI observer accessor for PM8998 ADC_TM HC (0 writes). */
++static int
++lilac_v769_adctm_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
++{
++	if (!out || !lilac_v769_adctm_reg_allowed(ppid, off)) return -1;
++	return sweet_spmi_read_ppid(ppid, off, out);
++}
++
+ class LilacHapticsService : public IOService {
+ 	OSDeclareDefaultStructors(LilacHapticsService);
+ public:
+@@ -4734,6 +4743,156 @@ LilacPmicPm8005GpioService::setProperties(OSObject *)
+ 	return kIOReturnUnsupported;
+ }
+ 
++class LilacPmicAdcTmService : public IOService {
++	OSDeclareDefaultStructors(LilacPmicAdcTmService);
++public:
++	bool initService(bool spmi_ready, bool enabled);
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++private:
++	struct lilac_v769_adctm_state fState;
++	struct lilac_v769_adctm_ops fOps;
++	IOWorkLoop *fLoop;
++	IOTimerEventSource *fTimer;
++	bool fSpmiReady;
++	bool fRunning;
++	bool fFirstErrorLogged;
++	void publishProperties(void);
++	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
++	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
++};
++
++OSDefineMetaClassAndStructors(LilacPmicAdcTmService, IOService);
++
++void
++LilacPmicAdcTmService::publishProperties(void)
++{
++	setProperty("bypassed", fState.bypassed);
++	setProperty("stopped", fState.stopped);
++	setProperty("diag-stage", (uint32_t)fState.diag_stage, 32);
++	setProperty("poll-ok", (uint32_t)fState.poll_ok, 32);
++	setProperty("invalid-samples", (uint32_t)fState.invalid_samples, 32);
++	setProperty("oob-samples", (uint32_t)fState.oob_samples, 32);
++	if (fState.sample.valid) {
++		setProperty("adctm-ptype", (uint32_t)fState.sample.ptype, 32);
++		setProperty("adctm-psub", (uint32_t)fState.sample.psub, 32);
++		setProperty("adctm-status1", (uint32_t)fState.sample.status1, 32);
++		setProperty("adctm-status-low", (uint32_t)fState.sample.status_low, 32);
++		setProperty("adctm-status-high", (uint32_t)fState.sample.status_high, 32);
++		setProperty("adctm-num-btm", (uint32_t)fState.sample.num_btm, 32);
++		setProperty("adctm-en-ctl1", (uint32_t)fState.sample.en_ctl1, 32);
++		setProperty("adctm-rt-sts", (uint32_t)fState.sample.rt_sts, 32);
++	}
++}
++
++bool
++LilacPmicAdcTmService::initService(bool spmi_ready, bool enabled)
++{
++	if (!IOService::init()) return false;
++	fSpmiReady = spmi_ready;
++	fOps.spmi_read = lilac_v769_adctm_spmi_read;
++	fLoop = nullptr;
++	fTimer = nullptr;
++	fRunning = false;
++	fFirstErrorLogged = false;
++	lilac_v769_adctm_init(&fState, enabled);
++	setName("pmic-adctm-observer");
++	setProperty("compatible", "qcom,pm8998-adctm-observer");
++	setProperty("first-poll-ms", (uint32_t)LILAC_V769_ADCTM_FIRST_POLL_MS, 32);
++	setProperty("poll-ms", (uint32_t)LILAC_V769_ADCTM_POLL_MS, 32);
++	if (fState.bypassed) {
++		char line[LILAC_V769_ADCTM_LINE_MAX];
++		(void)lilac_v769_adctm_format_line(&fState, line);
++		IOLog("%s
++", line);
++	}
++	publishProperties();
++	return true;
++}
++
++bool
++LilacPmicAdcTmService::start(IOService *provider)
++{
++	if (!IOService::start(provider)) return false;
++	if (fState.bypassed || fState.stopped || !fSpmiReady) return true;
++	fLoop = IOWorkLoop::workLoop();
++	fTimer = IOTimerEventSource::timerEventSource(this, &LilacPmicAdcTmService::timerFired);
++	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
++		fRunning = true;
++		fTimer->setTimeoutMS(LILAC_V769_ADCTM_FIRST_POLL_MS);
++	}
++	return true;
++}
++
++void
++LilacPmicAdcTmService::timerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	auto *self = OSDynamicCast(LilacPmicAdcTmService, owner);
++	if (!self || !self->fRunning) return;
++	auto rc = lilac_v769_adctm_poll_step(&self->fState, &self->fOps, nullptr);
++	char line[LILAC_V769_ADCTM_LINE_MAX];
++	if (rc == LILAC_V769_ADCTM_OK) {
++		self->publishProperties();
++		if (lilac_v769_adctm_should_log(&self->fState)) {
++			(void)lilac_v769_adctm_format_line(&self->fState, line);
++			IOLog("%s
++", line);
++		}
++	} else if (rc == LILAC_V769_ADCTM_NO_VALID) {
++		self->publishProperties();
++		if (!self->fFirstErrorLogged) {
++			self->fFirstErrorLogged = true;
++			(void)lilac_v769_adctm_format_line(&self->fState, line);
++			IOLog("%s
++", line);
++		}
++	} else if (rc == LILAC_V769_ADCTM_STOPPED) {
++		self->fRunning = false;
++		self->publishProperties();
++		(void)lilac_v769_adctm_format_line(&self->fState, line);
++		IOLog("%s
++", line);
++		return;
++	}
++	sender->setTimeoutMS(LILAC_V769_ADCTM_POLL_MS);
++}
++
++IOReturn
++LilacPmicAdcTmService::stopPolling(OSObject *owner, void *, void *, void *, void *)
++{
++	auto *self = OSDynamicCast(LilacPmicAdcTmService, owner);
++	if (!self) return kIOReturnBadArgument;
++	self->fRunning = false;
++	if (self->fTimer) { self->fTimer->cancelTimeout(); self->fTimer->disable(); }
++	return kIOReturnSuccess;
++}
++
++void
++LilacPmicAdcTmService::stop(IOService *provider)
++{
++	if (fLoop && fTimer) {
++		(void)fLoop->runAction(&LilacPmicAdcTmService::stopPolling, this);
++		fLoop->removeEventSource(fTimer);
++	}
++	IOService::stop(provider);
++}
++
++void
++LilacPmicAdcTmService::free(void)
++{
++	OSSafeReleaseNULL(fTimer);
++	OSSafeReleaseNULL(fLoop);
++	IOService::free();
++}
++
++IOReturn
++LilacPmicAdcTmService::setProperties(OSObject *)
++{
++	return kIOReturnUnsupported;
++}
++
+ static bool g_lilac_v740_periph_attached;
+ 
+ extern void lilac_v740_periph_services_attach(IOService *expert);
+@@ -5177,9 +5336,26 @@ lilac_v740_periph_services_attach(IOService *expert)
+ 			pg5->release();
+ 		}
+ 	}
+-	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u batif=%u dcin=%u chgr=%u rradc=%u pon=%u pdphy=%u wled=%u lpg=%u qnovo=%u misc=%u pmipon=%u smbmisc=%u otg=%u pm8005gpio=%u\n",
++	uint32_t adctm_arg = 1u;
++	(void)PE_parse_boot_argn("sweetadctm", &adctm_arg, sizeof(adctm_arg));
++	bool adctm_en = (adctm_arg != 0u);
++	bool adctm_spmi_ok = adctm_en && (sweet_spmi_init() == 0);
++	bool adctm_ok = false;
++	if (auto at = new LilacPmicAdcTmService) {
++		if (at->initService(adctm_spmi_ok, adctm_en) &&
++		    at->attach(expert) && at->start(expert)) {
++			at->registerService();
++			adctm_ok = true;
++		} else {
++			at->release();
++		}
++	}
++	/* Split registration summary into two < 255 B IOLog calls to stay under XNU's 255 B cap. */
++	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u batif=%u dcin=%u chgr=%u rradc=%u pon=%u pdphy=%u wled=%u lpg=%u qnovo=%u misc=%u pmipon=%u smbmisc=%u otg=%u\n",
+ 	    dt_ok ? 1u : 0u, hap_ok ? 1u : 0u, rgb_ok ? 1u : 0u, hall_ok ? 1u : 0u,
+ 	    tsens_ok ? 1u : 0u, cpufreq_ok ? 1u : 0u, pwr_ok ? 1u : 0u, rtc_ok ? 1u : 0u, vreg_ok ? 1u : 0u,
+-	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u, dcin_ok ? 1u : 0u, chgr_ok ? 1u : 0u, rradc_ok ? 1u : 0u, pon_ok ? 1u : 0u, pdphy_ok ? 1u : 0u, wled_ok ? 1u : 0u, lpg_ok ? 1u : 0u, qnovo_ok ? 1u : 0u, misc_ok ? 1u : 0u, pmipon_ok ? 1u : 0u, smbmisc_ok ? 1u : 0u, otg_ok ? 1u : 0u, pm8005gpio_ok ? 1u : 0u);
++	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u, dcin_ok ? 1u : 0u, chgr_ok ? 1u : 0u, rradc_ok ? 1u : 0u, pon_ok ? 1u : 0u, pdphy_ok ? 1u : 0u, wled_ok ? 1u : 0u, lpg_ok ? 1u : 0u, qnovo_ok ? 1u : 0u, misc_ok ? 1u : 0u, pmipon_ok ? 1u : 0u, smbmisc_ok ? 1u : 0u, otg_ok ? 1u : 0u);
++	IOLog("SWEET PERIPH V740B: pm8005gpio=%u adctm=%u\n",
++	    pm8005gpio_ok ? 1u : 0u, adctm_ok ? 1u : 0u);
+ }
+ #endif /* SWEET */
+diff --git a/iokit/Kernel/arm/LilacPmicAdcTmCore.h b/iokit/Kernel/arm/LilacPmicAdcTmCore.h
+new file mode 100644
+index 0000000..940c8c7
+--- /dev/null
++++ b/iokit/Kernel/arm/LilacPmicAdcTmCore.h
+@@ -0,0 +1,372 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * v769 Non-Frozen Peripheral Prototype Core:
++ *   LilacPmicAdcTmService -- PM8998 ADC_TM HC Peripheral
++ *   (qcom,pm8998@0/vadc@3400; PPID 0x034)
++ *   Strictly Read-Only Status, Threshold-Status, BTM-Count, Config & Real-Time Interrupt SPMI Observer.
++ *   Architecture mirrors v768 hardened async timer-only SPMI observer (3f2274e3).
++ *
++ * Device-tree verified against repository assets/device-tree/dtb.img (lilac):
++ *   - Parent: /soc/qcom,spmi@800f000/qcom,pm8998@0
++ *   - Node: .../qcom,pm8998@0/vadc@3400 (compatible = "qcom,qpnp-adc-tm-hc",
++ *           reg = <0x3400 0x100>, interrupts = <0x00 0x34 0x00 0x01>,
++ *           qcom,adc-bit-resolution = <0x0f>, qcom,adc-vdd-reference = <0x753>,
++ *           status implicitly "okay") -> SID 0, PPID 0x034
++ *
++ * Register map & bitfields verified against upstream Linux QPNP/SPMI ADC_TM HC drivers:
++ *   - https://cgit.freedesktop.org/drm-misc/tree/drivers/thermal/qcom/qcom-spmi-adc-tm5.c?id=c0f234ff90a211272138be1611ba53f3155ebd78
++ *   - https://cgit.freedesktop.org/drm-misc/commit/drivers/thermal?id=f73cd9c951a9dc23f0ee1260fef5cc61d2825fb3
++ *   - https://dev.seemoo.tu-darmstadt.de/bcm/bcm-public/-/blob/dcd3c085d3b9e95b20d6b4904039ec651586ef7c/kernel/drivers/thermal/qpnp-adc-tm.c
++ *   PPID 0x034 (12 strictly read-only offsets = 12 allowed pairs):
++ *   - 0x04 PERPH_TYPE        (standard QPNP peripheral type; accept any non-0x00/0xFF)
++ *   - 0x05 PERPH_SUBTYPE     (standard QPNP peripheral subtype; accept any non-0x00/0xFF)
++ *   - 0x08 STATUS1           (ADC_TM STATUS1: EOC/REQ status; strictly read-only)
++ *   - 0x0A STATUS_LOW        (ADC_TM5_STATUS_LOW: 8-channel low-threshold status bitmask)
++ *   - 0x0B STATUS_HIGH       (ADC_TM5_STATUS_HIGH: 8-channel high-threshold status bitmask)
++ *   - 0x0F NUM_BTM           (ADC_TM5_NUM_BTM: hardware BTM channel count)
++ *   - 0x10 INT_RT_STS        (standard QPNP real-time interrupt status; strictly read-only)
++ *   - 0x42 ADC_DIG_PARAM     (ADC_TM5_ADC_DIG_PARAM: decimation / clock config)
++ *   - 0x43 FAST_AVG_CTL      (ADC_TM5_FAST_AVG_CTL: fast averaging control)
++ *   - 0x44 MEAS_INTERVAL_CTL (ADC_TM5_MEAS_INTERVAL_CTL: measurement interval timer 1)
++ *   - 0x45 MEAS_INTERVAL_CTL2(ADC_TM5_MEAS_INTERVAL_CTL2: measurement interval timers 2 & 3)
++ *   - 0x46 EN_CTL1           (ADC_TM_EN_CTL1: bit 7 ADC_TM_EN master enable)
++ *
++ * Safety invariants:
++ *   1. 100% READ-ONLY SPMI OBSERVER: zero write callbacks; only sweet_spmi_read_ppid().
++ *   2. Strict 1-PPID / 12-address allowlist (0x034 x 12 offsets = 12 pairs);
++ *      ALL IRQ latch/clear/enable regs (0x11..0x1F), CONV_REQ (0x47), ALL per-channel
++ *      threshold/control regs (0x48..0xCF), ALL SEC_ACCESS/TM regs (0xD0..0xFF),
++ *      and all other PPIDs are STRICTLY BLOCKED.
++ *   3. Zero floating-point arithmetic.
++ *   4. Zero touches to frozen objects (0 / 1,107; SweetGPU.cpp, sweet_spmi.o &
++ *      xnu/lilac-current.patch untouched).
++ *   5. Boot-arg bypass: sweetadctm=0 disables SPMI probing and polling (0 reads).
++ *   6. 3 consecutive faults -> fail-closed (stopped=1, 0 further SPMI reads).
++ *   7. Mandatory async timer-only first SPMI read (1000ms first, 5000ms steady).
++ *   8. Single-line kernel telemetry log strictly < 180 bytes.
++ */
++#ifndef LILAC_PMIC_ADCTM_CORE_H
++#define LILAC_PMIC_ADCTM_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#if !defined(KERNEL) && !defined(XNU_KERNEL_PRIVATE)
++#include <stdio.h>
++#else
++#include <libkern/libkern.h>
++#endif
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++    LILAC_V769_PPID_PM8998_ADCTM         = 0x034u, /* pm8998@0/vadc@3400 (qcom,qpnp-adc-tm-hc) */
++
++    /* Strictly read-only offsets on PPID 0x034 (upstream qcom-spmi-adc-tm5.c / qpnp-adc-tm.c) */
++    LILAC_V769_ADCTM_PERPH_TYPE_OFF      = 0x04u,
++    LILAC_V769_ADCTM_SUBTYPE_OFF         = 0x05u,
++    LILAC_V769_ADCTM_STATUS1_OFF         = 0x08u,
++    LILAC_V769_ADCTM_STATUS_LOW_OFF      = 0x0Au,
++    LILAC_V769_ADCTM_STATUS_HIGH_OFF     = 0x0Bu,
++    LILAC_V769_ADCTM_NUM_BTM_OFF         = 0x0Fu,
++    LILAC_V769_ADCTM_RT_STS_OFF          = 0x10u,
++    LILAC_V769_ADCTM_DIG_PARAM_OFF       = 0x42u,
++    LILAC_V769_ADCTM_FAST_AVG_CTL_OFF    = 0x43u,
++    LILAC_V769_ADCTM_MEAS_INT1_OFF       = 0x44u,
++    LILAC_V769_ADCTM_MEAS_INT2_OFF       = 0x45u,
++    LILAC_V769_ADCTM_EN_CTL1_OFF         = 0x46u,
++
++    /* Cadence & bounds */
++    LILAC_V769_ADCTM_FIRST_POLL_MS       = 1000u,
++    LILAC_V769_ADCTM_POLL_MS             = 5000u,
++    LILAC_V769_ADCTM_LOG_EVERY_N         = 6u,
++    LILAC_V769_ADCTM_MAX_STREAK          = 3u,
++    LILAC_V769_ADCTM_LINE_MAX            = 180u
++};
++
++enum lilac_v769_adctm_rc {
++    LILAC_V769_ADCTM_OK       = 0,
++    LILAC_V769_ADCTM_BYPASSED = 1,
++    LILAC_V769_ADCTM_NO_VALID = -1,
++    LILAC_V769_ADCTM_STOPPED  = -4
++};
++
++struct lilac_v769_adctm_ops {
++    int (*spmi_read)(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out);
++};
++
++struct lilac_v769_adctm_sample {
++    uint8_t ptype;
++    uint8_t psub;
++    uint8_t status1;
++    uint8_t status_low;
++    uint8_t status_high;
++    uint8_t num_btm;
++    uint8_t rt_sts;
++    uint8_t dig_param;
++    uint8_t fast_avg_ctl;
++    uint8_t meas_int1;
++    uint8_t meas_int2;
++    uint8_t en_ctl1;
++    bool    valid;
++};
++
++struct lilac_v769_adctm_state {
++    bool     bypassed;
++    bool     stopped;
++    bool     has_valid;
++    uint8_t  diag_stage;
++    uint32_t bad_streak;
++    uint32_t poll_ok;
++    uint32_t invalid_samples;
++    uint32_t oob_samples;
++    uint32_t last_logged_poll;
++    uint32_t prev_ctrl_sig;
++    struct lilac_v769_adctm_sample sample;
++};
++
++static inline bool
++lilac_v769_adctm_ppid_allowed(uint32_t ppid)
++{
++    return ppid == LILAC_V769_PPID_PM8998_ADCTM;
++}
++
++static inline bool
++lilac_v769_adctm_reg_allowed(uint32_t ppid, uint32_t off)
++{
++    if (!lilac_v769_adctm_ppid_allowed(ppid)) return false;
++    return off == LILAC_V769_ADCTM_PERPH_TYPE_OFF ||
++           off == LILAC_V769_ADCTM_SUBTYPE_OFF ||
++           off == LILAC_V769_ADCTM_STATUS1_OFF ||
++           off == LILAC_V769_ADCTM_STATUS_LOW_OFF ||
++           off == LILAC_V769_ADCTM_STATUS_HIGH_OFF ||
++           off == LILAC_V769_ADCTM_NUM_BTM_OFF ||
++           off == LILAC_V769_ADCTM_RT_STS_OFF ||
++           off == LILAC_V769_ADCTM_DIG_PARAM_OFF ||
++           off == LILAC_V769_ADCTM_FAST_AVG_CTL_OFF ||
++           off == LILAC_V769_ADCTM_MEAS_INT1_OFF ||
++           off == LILAC_V769_ADCTM_MEAS_INT2_OFF ||
++           off == LILAC_V769_ADCTM_EN_CTL1_OFF;
++}
++
++static inline int
++lilac_v769_adctm_safe_read(const struct lilac_v769_adctm_ops *ops, void *ctx,
++                           uint32_t ppid, uint32_t off, uint8_t *out)
++{
++    if (!ops || !ops->spmi_read || !out) return -1;
++    if (!lilac_v769_adctm_reg_allowed(ppid, off)) return -1;
++    return ops->spmi_read(ctx, ppid, off, out);
++}
++
++static inline void
++lilac_v769_adctm_init(struct lilac_v769_adctm_state *st, bool enabled)
++{
++    if (!st) return;
++    memset(st, 0, sizeof(*st));
++    st->bypassed = !enabled;
++}
++
++static inline uint8_t
++lilac_v769_adctm_read_sample(const struct lilac_v769_adctm_ops *ops, void *ctx,
++                             struct lilac_v769_adctm_sample *out)
++{
++    uint8_t ptype = 0u, psub = 0u;
++    uint8_t st1 = 0u, st_lo = 0u, st_hi = 0u, nbtm = 0u, rt = 0u;
++    uint8_t dig = 0u, favg = 0u, mi1 = 0u, mi2 = 0u, en1 = 0u;
++
++    if (!out) return 1u;
++    memset(out, 0, sizeof(*out));
++
++    if (lilac_v769_adctm_safe_read(ops, ctx, LILAC_V769_PPID_PM8998_ADCTM,
++                                   LILAC_V769_ADCTM_PERPH_TYPE_OFF, &ptype) != 0 ||
++        lilac_v769_adctm_safe_read(ops, ctx, LILAC_V769_PPID_PM8998_ADCTM,
++                                   LILAC_V769_ADCTM_SUBTYPE_OFF, &psub) != 0) {
++        return 1u;
++    }
++    if (ptype == 0x00u || ptype == 0xFFu || psub == 0x00u || psub == 0xFFu) {
++        out->ptype = ptype;
++        out->psub = psub;
++        return 2u;
++    }
++    if (lilac_v769_adctm_safe_read(ops, ctx, LILAC_V769_PPID_PM8998_ADCTM,
++                                   LILAC_V769_ADCTM_STATUS1_OFF, &st1) != 0 ||
++        lilac_v769_adctm_safe_read(ops, ctx, LILAC_V769_PPID_PM8998_ADCTM,
++                                   LILAC_V769_ADCTM_STATUS_LOW_OFF, &st_lo) != 0 ||
++        lilac_v769_adctm_safe_read(ops, ctx, LILAC_V769_PPID_PM8998_ADCTM,
++                                   LILAC_V769_ADCTM_STATUS_HIGH_OFF, &st_hi) != 0 ||
++        lilac_v769_adctm_safe_read(ops, ctx, LILAC_V769_PPID_PM8998_ADCTM,
++                                   LILAC_V769_ADCTM_NUM_BTM_OFF, &nbtm) != 0) {
++        return 3u;
++    }
++    if (lilac_v769_adctm_safe_read(ops, ctx, LILAC_V769_PPID_PM8998_ADCTM,
++                                   LILAC_V769_ADCTM_DIG_PARAM_OFF, &dig) != 0 ||
++        lilac_v769_adctm_safe_read(ops, ctx, LILAC_V769_PPID_PM8998_ADCTM,
++                                   LILAC_V769_ADCTM_FAST_AVG_CTL_OFF, &favg) != 0 ||
++        lilac_v769_adctm_safe_read(ops, ctx, LILAC_V769_PPID_PM8998_ADCTM,
++                                   LILAC_V769_ADCTM_MEAS_INT1_OFF, &mi1) != 0 ||
++        lilac_v769_adctm_safe_read(ops, ctx, LILAC_V769_PPID_PM8998_ADCTM,
++                                   LILAC_V769_ADCTM_MEAS_INT2_OFF, &mi2) != 0 ||
++        lilac_v769_adctm_safe_read(ops, ctx, LILAC_V769_PPID_PM8998_ADCTM,
++                                   LILAC_V769_ADCTM_EN_CTL1_OFF, &en1) != 0 ||
++        lilac_v769_adctm_safe_read(ops, ctx, LILAC_V769_PPID_PM8998_ADCTM,
++                                   LILAC_V769_ADCTM_RT_STS_OFF, &rt) != 0) {
++        return 4u;
++    }
++    if (st1 == 0xFFu && st_lo == 0xFFu && st_hi == 0xFFu && nbtm == 0xFFu &&
++        rt == 0xFFu && dig == 0xFFu && favg == 0xFFu && mi1 == 0xFFu &&
++        mi2 == 0xFFu && en1 == 0xFFu) {
++        return 5u;
++    }
++
++    out->ptype        = ptype;
++    out->psub         = psub;
++    out->status1      = st1;
++    out->status_low   = st_lo;
++    out->status_high  = st_hi;
++    out->num_btm      = nbtm;
++    out->rt_sts       = rt;
++    out->dig_param    = dig;
++    out->fast_avg_ctl = favg;
++    out->meas_int1    = mi1;
++    out->meas_int2    = mi2;
++    out->en_ctl1      = en1;
++    out->valid        = true;
++    return 0u;
++}
++
++static inline uint32_t
++lilac_v769_adctm_fnv1a_byte(uint32_t h, uint8_t b)
++{
++    h ^= (uint32_t)b;
++    h *= 16777619u;
++    return h;
++}
++
++static inline uint32_t
++lilac_v769_adctm_compute_ctrl_sig(const struct lilac_v769_adctm_sample *s)
++{
++    uint32_t h = 2166136261u;
++    if (!s || !s->valid) return 0u;
++    h = lilac_v769_adctm_fnv1a_byte(h, s->ptype);
++    h = lilac_v769_adctm_fnv1a_byte(h, s->psub);
++    h = lilac_v769_adctm_fnv1a_byte(h, s->status1);
++    h = lilac_v769_adctm_fnv1a_byte(h, s->status_low);
++    h = lilac_v769_adctm_fnv1a_byte(h, s->status_high);
++    h = lilac_v769_adctm_fnv1a_byte(h, s->num_btm);
++    h = lilac_v769_adctm_fnv1a_byte(h, s->rt_sts);
++    h = lilac_v769_adctm_fnv1a_byte(h, s->dig_param);
++    h = lilac_v769_adctm_fnv1a_byte(h, s->fast_avg_ctl);
++    h = lilac_v769_adctm_fnv1a_byte(h, s->meas_int1);
++    h = lilac_v769_adctm_fnv1a_byte(h, s->meas_int2);
++    h = lilac_v769_adctm_fnv1a_byte(h, s->en_ctl1);
++    return h;
++}
++
++static inline enum lilac_v769_adctm_rc
++lilac_v769_adctm_poll_step(struct lilac_v769_adctm_state *st,
++                           const struct lilac_v769_adctm_ops *ops,
++                           void *ctx)
++{
++    struct lilac_v769_adctm_sample s;
++    uint8_t stage = 0u;
++    if (!st) return LILAC_V769_ADCTM_NO_VALID;
++    if (st->bypassed) return LILAC_V769_ADCTM_BYPASSED;
++    if (st->stopped) return LILAC_V769_ADCTM_STOPPED;
++    if (!ops || !ops->spmi_read) {
++        st->diag_stage = 1u;
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V769_ADCTM_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V769_ADCTM_STOPPED;
++        }
++        return LILAC_V769_ADCTM_NO_VALID;
++    }
++
++    stage = lilac_v769_adctm_read_sample(ops, ctx, &s);
++    st->diag_stage = stage;
++    if (stage != 0u) {
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V769_ADCTM_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V769_ADCTM_STOPPED;
++        }
++        return LILAC_V769_ADCTM_NO_VALID;
++    }
++
++    st->prev_ctrl_sig = lilac_v769_adctm_compute_ctrl_sig(&st->sample);
++    st->sample = s;
++    st->bad_streak = 0u;
++    st->has_valid = true;
++    st->poll_ok++;
++    return LILAC_V769_ADCTM_OK;
++}
++
++static inline bool
++lilac_v769_adctm_should_log(const struct lilac_v769_adctm_state *st)
++{
++    if (!st || st->bypassed || st->stopped || !st->has_valid) return false;
++    if (st->poll_ok == 1u) return true;
++    if (lilac_v769_adctm_compute_ctrl_sig(&st->sample) != st->prev_ctrl_sig) return true;
++    if (st->poll_ok >= st->last_logged_poll + LILAC_V769_ADCTM_LOG_EVERY_N) return true;
++    return false;
++}
++
++static inline size_t
++lilac_v769_adctm_format_line(struct lilac_v769_adctm_state *st,
++                             char out[LILAC_V769_ADCTM_LINE_MAX])
++{
++    int n = 0;
++    if (!st || !out) return 0u;
++    if (st->bypassed) {
++        n = snprintf(out, LILAC_V769_ADCTM_LINE_MAX,
++                     "SWEET ADCTM V769: bypassed=1 arg=sweetadctm=0");
++    } else if (st->stopped) {
++        n = snprintf(out, LILAC_V769_ADCTM_LINE_MAX,
++                     "SWEET ADCTM V769: stopped=1 streak=%u inv=%u oob=%u d=%u",
++                     (unsigned)st->bad_streak,
++                     (unsigned)st->invalid_samples,
++                     (unsigned)st->oob_samples,
++                     (unsigned)st->diag_stage);
++    } else if (!st->has_valid) {
++        n = snprintf(out, LILAC_V769_ADCTM_LINE_MAX,
++                     "SWEET ADCTM V769: ok=0 err=no_valid_adctm d=%u",
++                     (unsigned)st->diag_stage);
++    } else {
++        n = snprintf(out, LILAC_V769_ADCTM_LINE_MAX,
++                     "SWEET ADCTM V769: ok=1 id=%02x/%02x st=%02x/%02x/%02x btm=%u cfg=%02x/%02x/%02x/%02x en=%02x rt=%02x p=%u d=%u",
++                     (unsigned)st->sample.ptype,
++                     (unsigned)st->sample.psub,
++                     (unsigned)st->sample.status1,
++                     (unsigned)st->sample.status_low,
++                     (unsigned)st->sample.status_high,
++                     (unsigned)st->sample.num_btm,
++                     (unsigned)st->sample.dig_param,
++                     (unsigned)st->sample.fast_avg_ctl,
++                     (unsigned)st->sample.meas_int1,
++                     (unsigned)st->sample.meas_int2,
++                     (unsigned)st->sample.en_ctl1,
++                     (unsigned)st->sample.rt_sts,
++                     (unsigned)st->poll_ok,
++                     (unsigned)st->diag_stage);
++        st->last_logged_poll = st->poll_ok;
++    }
++    if (n < 0) {
++        out[0] = '\0';
++        return 0u;
++    }
++    if ((size_t)n >= LILAC_V769_ADCTM_LINE_MAX) {
++        out[LILAC_V769_ADCTM_LINE_MAX - 1u] = '\0';
++        return LILAC_V769_ADCTM_LINE_MAX - 1u;
++    }
++    return (size_t)n;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* LILAC_PMIC_ADCTM_CORE_H */
+diff --git a/iokit/Kernel/arm/test_v769_adctm_proto.cpp b/iokit/Kernel/arm/test_v769_adctm_proto.cpp
+new file mode 100644
+index 0000000..f51c1d9
+--- /dev/null
++++ b/iokit/Kernel/arm/test_v769_adctm_proto.cpp
+@@ -0,0 +1,229 @@
++// SPDX-License-Identifier: BSD-2-Clause
++// Host unit tests for v769 PM8998 ADC_TM HC Peripheral (PPID 0x034)
++// Strictly Read-Only SPMI Observer (LilacPmicAdcTmCore.h).
++#include "LilacPmicAdcTmCore.h"
++
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <utility>
++
++static int g_pass = 0;
++static int g_fail = 0;
++
++#define CHECK(cond)                                                          \
++    do {                                                                     \
++        if (cond) {                                                          \
++            g_pass++;                                                        \
++        } else {                                                             \
++            g_fail++;                                                        \
++            std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond);    \
++        }                                                                    \
++    } while (0)
++
++struct MockAdcTmSpmi {
++    std::map<std::pair<uint32_t, uint32_t>, uint8_t> regs;
++    std::map<std::pair<uint32_t, uint32_t>, int> fail_rc;
++    uint32_t reads = 0;
++    uint32_t writes = 0; /* Hardware safety invariant: MUST remain 0 */
++    uint32_t disallowed_reads = 0;
++
++    void set_nominal() {
++        regs.clear();
++        fail_rc.clear();
++        regs[{0x034u, 0x04u}] = 0x08u; /* PERPH_TYPE */
++        regs[{0x034u, 0x05u}] = 0x10u; /* PERPH_SUBTYPE */
++        regs[{0x034u, 0x08u}] = 0x01u; /* STATUS1 */
++        regs[{0x034u, 0x0Au}] = 0x00u; /* STATUS_LOW */
++        regs[{0x034u, 0x0Bu}] = 0x00u; /* STATUS_HIGH */
++        regs[{0x034u, 0x0Fu}] = 0x08u; /* NUM_BTM */
++        regs[{0x034u, 0x10u}] = 0x00u; /* INT_RT_STS */
++        regs[{0x034u, 0x42u}] = 0x01u; /* ADC_DIG_PARAM */
++        regs[{0x034u, 0x43u}] = 0x00u; /* FAST_AVG_CTL */
++        regs[{0x034u, 0x44u}] = 0x03u; /* MEAS_INTERVAL_CTL */
++        regs[{0x034u, 0x45u}] = 0xA4u; /* MEAS_INTERVAL_CTL2 */
++        regs[{0x034u, 0x46u}] = 0x80u; /* EN_CTL1 */
++    }
++};
++
++static int mock_spmi_read(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out) {
++    auto *m = static_cast<MockAdcTmSpmi *>(ctx);
++    if (!m || !out) return -1;
++    if (!lilac_v769_adctm_reg_allowed(ppid, off)) {
++        m->disallowed_reads++;
++        return -99;
++    }
++    m->reads++;
++    auto key = std::make_pair(ppid, off);
++    auto fit = m->fail_rc.find(key);
++    if (fit != m->fail_rc.end()) return fit->second;
++    auto rit = m->regs.find(key);
++    if (rit == m->regs.end()) return -2;
++    *out = rit->second;
++    return 0;
++}
++
++static void test_allowlist_boundaries() {
++    CHECK(lilac_v769_adctm_ppid_allowed(0x034u));
++    CHECK(!lilac_v769_adctm_ppid_allowed(0x031u)); /* PM8998 VADC */
++    CHECK(!lilac_v769_adctm_ppid_allowed(0x033u));
++    CHECK(!lilac_v769_adctm_ppid_allowed(0x035u));
++    CHECK(!lilac_v769_adctm_ppid_allowed(0x245u)); /* PMI8998 RRADC */
++    CHECK(!lilac_v769_adctm_ppid_allowed(0x4C0u)); /* PM8005 GPIO1 */
++
++    int allowed_cnt = 0;
++    for (uint32_t off = 0x00u; off <= 0xFFu; ++off) {
++        bool exp = (off == 0x04u || off == 0x05u || off == 0x08u ||
++                    off == 0x0Au || off == 0x0Bu || off == 0x0Fu ||
++                    off == 0x10u || off == 0x42u || off == 0x43u ||
++                    off == 0x44u || off == 0x45u || off == 0x46u);
++        bool got = lilac_v769_adctm_reg_allowed(0x034u, off);
++        CHECK(got == exp);
++        if (got) allowed_cnt++;
++    }
++    CHECK(allowed_cnt == 12);
++    for (uint32_t off = 0x11u; off <= 0x1Fu; ++off) {
++        CHECK(!lilac_v769_adctm_reg_allowed(0x034u, off));
++    }
++    CHECK(!lilac_v769_adctm_reg_allowed(0x034u, 0x47u)); /* CONV_REQ strictly blocked */
++    for (uint32_t off = 0x47u; off <= 0xFFu; ++off) {
++        CHECK(!lilac_v769_adctm_reg_allowed(0x034u, off));
++    }
++}
++
++static void test_nominal_and_cadence() {
++    MockAdcTmSpmi mock;
++    mock.set_nominal();
++    lilac_v769_adctm_ops ops{mock_spmi_read};
++    lilac_v769_adctm_state st;
++    lilac_v769_adctm_init(&st, true);
++    char line[LILAC_V769_ADCTM_LINE_MAX];
++
++    CHECK(LILAC_V769_ADCTM_FIRST_POLL_MS == 1000u);
++    CHECK(LILAC_V769_ADCTM_POLL_MS == 5000u);
++    CHECK(LILAC_V769_ADCTM_FIRST_POLL_MS < LILAC_V769_ADCTM_POLL_MS);
++
++    CHECK(lilac_v769_adctm_poll_step(&st, &ops, &mock) == LILAC_V769_ADCTM_OK);
++    CHECK(st.has_valid);
++    CHECK(st.poll_ok == 1u);
++    CHECK(st.diag_stage == 0u);
++    CHECK(st.sample.ptype == 0x08u);
++    CHECK(st.sample.psub == 0x10u);
++    CHECK(st.sample.num_btm == 8u);
++    CHECK(st.sample.en_ctl1 == 0x80u);
++    CHECK(lilac_v769_adctm_should_log(&st));
++
++    size_t len = lilac_v769_adctm_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V769_ADCTM_LINE_MAX);
++    CHECK(std::strcmp(line,
++          "SWEET ADCTM V769: ok=1 id=08/10 st=01/00/00 btm=8 cfg=01/00/03/a4 en=80 rt=00 p=1 d=0") == 0);
++
++    for (uint32_t p = 2u; p <= 6u; ++p) {
++        CHECK(lilac_v769_adctm_poll_step(&st, &ops, &mock) == LILAC_V769_ADCTM_OK);
++        CHECK(st.poll_ok == p);
++        CHECK(!lilac_v769_adctm_should_log(&st));
++    }
++    CHECK(lilac_v769_adctm_poll_step(&st, &ops, &mock) == LILAC_V769_ADCTM_OK);
++    CHECK(st.poll_ok == 7u);
++    CHECK(lilac_v769_adctm_should_log(&st));
++    len = lilac_v769_adctm_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V769_ADCTM_LINE_MAX);
++
++    /* Non-hardcoded real-silicon subtype & status change triggers immediate log */
++    mock.regs[{0x034u, 0x05u}] = 0x22u;
++    mock.regs[{0x034u, 0x0Bu}] = 0x04u;
++    CHECK(lilac_v769_adctm_poll_step(&st, &ops, &mock) == LILAC_V769_ADCTM_OK);
++    CHECK(st.poll_ok == 8u);
++    CHECK(st.sample.psub == 0x22u);
++    CHECK(st.sample.status_high == 0x04u);
++    CHECK(lilac_v769_adctm_should_log(&st));
++    len = lilac_v769_adctm_format_line(&st, line);
++    CHECK(std::strcmp(line,
++          "SWEET ADCTM V769: ok=1 id=08/22 st=01/00/04 btm=8 cfg=01/00/03/a4 en=80 rt=00 p=8 d=0") == 0);
++
++    CHECK(mock.writes == 0u);
++    CHECK(mock.disallowed_reads == 0u);
++}
++
++static void test_faults_and_fail_closed() {
++    MockAdcTmSpmi mock;
++    mock.set_nominal();
++    lilac_v769_adctm_ops ops{mock_spmi_read};
++    lilac_v769_adctm_state st;
++    lilac_v769_adctm_init(&st, true);
++    char line[LILAC_V769_ADCTM_LINE_MAX];
++
++    /* Bad ptype=0xFF -> stage 2 */
++    mock.regs[{0x034u, 0x04u}] = 0xFFu;
++    CHECK(lilac_v769_adctm_poll_step(&st, &ops, &mock) == LILAC_V769_ADCTM_NO_VALID);
++    CHECK(st.diag_stage == 2u);
++    CHECK(st.bad_streak == 1u);
++    CHECK(lilac_v769_adctm_format_line(&st, line) > 0u);
++    CHECK(std::strcmp(line, "SWEET ADCTM V769: ok=0 err=no_valid_adctm d=2") == 0);
++
++    /* All-0xFF status/config -> stage 5 */
++    mock.set_nominal();
++    for (uint32_t off : {0x08u, 0x0Au, 0x0Bu, 0x0Fu, 0x10u, 0x42u, 0x43u, 0x44u, 0x45u, 0x46u}) {
++        mock.regs[{0x034u, off}] = 0xFFu;
++    }
++    CHECK(lilac_v769_adctm_poll_step(&st, &ops, &mock) == LILAC_V769_ADCTM_NO_VALID);
++    CHECK(st.diag_stage == 5u);
++    CHECK(st.bad_streak == 2u);
++
++    /* 3rd consecutive fault on RT_STS -> fail-closed stage 4 */
++    mock.set_nominal();
++    mock.fail_rc[{0x034u, 0x10u}] = -5;
++    CHECK(lilac_v769_adctm_poll_step(&st, &ops, &mock) == LILAC_V769_ADCTM_STOPPED);
++    CHECK(st.stopped);
++    CHECK(st.diag_stage == 4u);
++    CHECK(st.bad_streak == 3u);
++    size_t len = lilac_v769_adctm_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V769_ADCTM_LINE_MAX);
++    CHECK(std::strcmp(line, "SWEET ADCTM V769: stopped=1 streak=3 inv=3 oob=0 d=4") == 0);
++
++    /* Once stopped: 0 further SPMI reads */
++    uint32_t reads_before = mock.reads;
++    mock.set_nominal();
++    CHECK(lilac_v769_adctm_poll_step(&st, &ops, &mock) == LILAC_V769_ADCTM_STOPPED);
++    CHECK(mock.reads == reads_before);
++    CHECK(mock.writes == 0u);
++}
++
++static void test_bypass_and_null_guards() {
++    MockAdcTmSpmi mock;
++    mock.set_nominal();
++    lilac_v769_adctm_ops ops{mock_spmi_read};
++    lilac_v769_adctm_state st;
++    lilac_v769_adctm_init(&st, false);
++    char line[LILAC_V769_ADCTM_LINE_MAX];
++
++    CHECK(st.bypassed);
++    CHECK(lilac_v769_adctm_poll_step(&st, &ops, &mock) == LILAC_V769_ADCTM_BYPASSED);
++    CHECK(mock.reads == 0u);
++    CHECK(mock.writes == 0u);
++    CHECK(!lilac_v769_adctm_should_log(&st));
++    size_t len = lilac_v769_adctm_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V769_ADCTM_LINE_MAX);
++    CHECK(std::strcmp(line, "SWEET ADCTM V769: bypassed=1 arg=sweetadctm=0") == 0);
++
++    uint8_t dummy = 0u;
++    CHECK(lilac_v769_adctm_safe_read(&ops, &mock, 0x031u, 0x04u, &dummy) != 0);
++    CHECK(lilac_v769_adctm_safe_read(&ops, &mock, 0x034u, 0x47u, &dummy) != 0);
++    CHECK(lilac_v769_adctm_safe_read(&ops, &mock, 0x034u, 0xD0u, &dummy) != 0);
++    CHECK(lilac_v769_adctm_safe_read(nullptr, &mock, 0x034u, 0x04u, &dummy) != 0);
++    CHECK(lilac_v769_adctm_safe_read(&ops, &mock, 0x034u, 0x04u, nullptr) != 0);
++    CHECK(lilac_v769_adctm_poll_step(nullptr, &ops, &mock) == LILAC_V769_ADCTM_NO_VALID);
++    CHECK(lilac_v769_adctm_format_line(nullptr, line) == 0u);
++    CHECK(lilac_v769_adctm_format_line(&st, nullptr) == 0u);
++    CHECK(mock.reads == 0u);
++    CHECK(mock.disallowed_reads == 0u);
++}
++
++int main() {
++    test_allowlist_boundaries();
++    test_nominal_and_cadence();
++    test_faults_and_fail_closed();
++    test_bypass_and_null_guards();
++    std::printf("test_v769_adctm_proto: pass=%d fail=%d writes=0\n", g_pass, g_fail);
++    return g_fail == 0 ? 0 : 1;
++}

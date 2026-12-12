@@ -324,6 +324,8 @@ def verify_ramcpu_round(
     allow_v767_otg_bypass: bool = False,
     enable_v768: bool = False,
     allow_v768_pm8005gpio_bypass: bool = False,
+    enable_v769: bool = False,
+    allow_v769_adctm_bypass: bool = False,
 ) -> dict[str, Any]:
     run_dir = run_dir.resolve()
     regressions: list[str] = []
@@ -359,62 +361,64 @@ def verify_ramcpu_round(
         regressions.extend(tok_errs)
 
     r1_modes_list = ["v740-periph"]
-    if enable_v741 or enable_v742 or enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v741 or enable_v742 or enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v741")
-    if enable_v742 or enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v742 or enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v742-tsens")
-    if enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v743-cpufreq")
-    if enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v744-pwrtele")
-    if enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v745-pmicrtc")
-    if enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v746-vreg")
-    if enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v747-pmicgpio")
-    if enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v748-vadc")
-    if enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v749-tempalarm")
-    if enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v750-coincell")
-    if enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v751-revid")
-    if enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v752-bcl")
-    if enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v753-typec")
-    if enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v754-flash")
-    if enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v755-batif")
-    if enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v756-dcin")
-    if enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v757-chgr")
-    if enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v758-rradc")
-    if enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v759-pon")
-    if enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v760-pdphy")
-    if enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v761-wled")
-    if enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v762-lpg")
-    if enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v763-qnovo")
-    if enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v764-misc")
-    if enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v765-pmipon")
-    if enable_v766 or enable_v767 or enable_v768:
+    if enable_v766 or enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v766-smbmisc")
-    if enable_v767 or enable_v768:
+    if enable_v767 or enable_v768 or enable_v769:
         r1_modes_list.append("v767-otg")
-    if enable_v768:
+    if enable_v768 or enable_v769:
         r1_modes_list.append("v768-pm8005gpio")
+    if enable_v769:
+        r1_modes_list.append("v769-adctm")
     r1_modes = tuple(r1_modes_list)
     periph_report = v740v.verify_log_bytes(
         raw_bytes,
@@ -460,6 +464,7 @@ def verify_ramcpu_round(
         allow_v766_smbmisc_bypass=allow_v766_smbmisc_bypass,
         allow_v767_otg_bypass=allow_v767_otg_bypass,
             allow_v768_pm8005gpio_bypass=allow_v768_pm8005gpio_bypass,
+            allow_v769_adctm_bypass=allow_v769_adctm_bypass,
     )
     if periph_report["verdict"] != "PASS":
         regressions.extend(f"[v740-periph] {msg}" for msg in periph_report["regressions"])
@@ -572,6 +577,8 @@ def verify_gpu_turbo_round(
     allow_v767_otg_bypass: bool = False,
     enable_v768: bool = False,
     allow_v768_pm8005gpio_bypass: bool = False,
+    enable_v769: bool = False,
+    allow_v769_adctm_bypass: bool = False,
     round_name: str = "gpu_v740_turbo",
 ) -> dict[str, Any]:
     run_dir = run_dir.resolve()
@@ -608,62 +615,64 @@ def verify_gpu_turbo_round(
         regressions.extend(tok_errs)
 
     gpu_modes_list = ["v740-periph", "ux-turbo"]
-    if enable_v741 or enable_v742 or enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v741 or enable_v742 or enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v741")
-    if enable_v742 or enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v742 or enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v742-tsens")
-    if enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v743-cpufreq")
-    if enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v744-pwrtele")
-    if enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v745-pmicrtc")
-    if enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v746-vreg")
-    if enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v747-pmicgpio")
-    if enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v748-vadc")
-    if enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v749-tempalarm")
-    if enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v750-coincell")
-    if enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v751-revid")
-    if enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v752-bcl")
-    if enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v753-typec")
-    if enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v754-flash")
-    if enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v755-batif")
-    if enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v756-dcin")
-    if enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v757-chgr")
-    if enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v758-rradc")
-    if enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v759-pon")
-    if enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v760-pdphy")
-    if enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v761-wled")
-    if enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v762-lpg")
-    if enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v763-qnovo")
-    if enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v764-misc")
-    if enable_v765 or enable_v766 or enable_v767 or enable_v768:
+    if enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v765-pmipon")
-    if enable_v766 or enable_v767 or enable_v768:
+    if enable_v766 or enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v766-smbmisc")
-    if enable_v767 or enable_v768:
+    if enable_v767 or enable_v768 or enable_v769:
         gpu_modes_list.append("v767-otg")
-    if enable_v768:
+    if enable_v768 or enable_v769:
         gpu_modes_list.append("v768-pm8005gpio")
+    if enable_v769:
+        gpu_modes_list.append("v769-adctm")
     gpu_modes = tuple(gpu_modes_list)
     both_report = v740v.verify_log_bytes(
         raw_bytes,
@@ -714,6 +723,7 @@ def verify_gpu_turbo_round(
         allow_v766_smbmisc_bypass=allow_v766_smbmisc_bypass,
         allow_v767_otg_bypass=allow_v767_otg_bypass,
             allow_v768_pm8005gpio_bypass=allow_v768_pm8005gpio_bypass,
+            allow_v769_adctm_bypass=allow_v769_adctm_bypass,
     )
     if both_report["verdict"] != "PASS":
         regressions.extend(f"[v740+ux-turbo] {msg}" for msg in both_report["regressions"])
@@ -1012,6 +1022,8 @@ def verify_selftest_brightness_round(
     allow_v767_otg_bypass: bool = False,
     enable_v768: bool = False,
     allow_v768_pm8005gpio_bypass: bool = False,
+    enable_v769: bool = False,
+    allow_v769_adctm_bypass: bool = False,
 ) -> dict[str, Any]:
     selftest_dir = selftest_dir.resolve()
     regressions: list[str] = []
@@ -1230,62 +1242,64 @@ def verify_selftest_brightness_round(
             regressions.append(f"selftest token {token} != serial.raw.log LIVE token {log_token}")
 
         eff_selftest_modes_list = list(selftest_modes)
-        if (enable_v741 or enable_v742 or enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v741" not in eff_selftest_modes_list:
+        if (enable_v741 or enable_v742 or enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v741" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v741")
-        if (enable_v742 or enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v742-tsens" not in eff_selftest_modes_list:
+        if (enable_v742 or enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v742-tsens" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v742-tsens")
-        if (enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v743-cpufreq" not in eff_selftest_modes_list:
+        if (enable_v743 or enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v743-cpufreq" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v743-cpufreq")
-        if (enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v744-pwrtele" not in eff_selftest_modes_list:
+        if (enable_v744 or enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v744-pwrtele" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v744-pwrtele")
-        if (enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v745-pmicrtc" not in eff_selftest_modes_list:
+        if (enable_v745 or enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v745-pmicrtc" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v745-pmicrtc")
-        if (enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v746-vreg" not in eff_selftest_modes_list:
+        if (enable_v746 or enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v746-vreg" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v746-vreg")
-        if (enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v747-pmicgpio" not in eff_selftest_modes_list:
+        if (enable_v747 or enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v747-pmicgpio" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v747-pmicgpio")
-        if (enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v748-vadc" not in eff_selftest_modes_list:
+        if (enable_v748 or enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v748-vadc" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v748-vadc")
-        if (enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v749-tempalarm" not in eff_selftest_modes_list:
+        if (enable_v749 or enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v749-tempalarm" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v749-tempalarm")
-        if (enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v750-coincell" not in eff_selftest_modes_list:
+        if (enable_v750 or enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v750-coincell" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v750-coincell")
-        if (enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v751-revid" not in eff_selftest_modes_list:
+        if (enable_v751 or enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v751-revid" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v751-revid")
-        if (enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v752-bcl" not in eff_selftest_modes_list:
+        if (enable_v752 or enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v752-bcl" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v752-bcl")
-        if (enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v753-typec" not in eff_selftest_modes_list:
+        if (enable_v753 or enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v753-typec" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v753-typec")
-        if (enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v754-flash" not in eff_selftest_modes_list:
+        if (enable_v754 or enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v754-flash" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v754-flash")
-        if (enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v755-batif" not in eff_selftest_modes_list:
+        if (enable_v755 or enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v755-batif" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v755-batif")
-        if (enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v756-dcin" not in eff_selftest_modes_list:
+        if (enable_v756 or enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v756-dcin" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v756-dcin")
-        if (enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v757-chgr" not in eff_selftest_modes_list:
+        if (enable_v757 or enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v757-chgr" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v757-chgr")
-        if (enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v758-rradc" not in eff_selftest_modes_list:
+        if (enable_v758 or enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v758-rradc" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v758-rradc")
-        if (enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v759-pon" not in eff_selftest_modes_list:
+        if (enable_v759 or enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v759-pon" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v759-pon")
-        if (enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v760-pdphy" not in eff_selftest_modes_list:
+        if (enable_v760 or enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v760-pdphy" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v760-pdphy")
-        if (enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v761-wled" not in eff_selftest_modes_list:
+        if (enable_v761 or enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v761-wled" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v761-wled")
-        if (enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v762-lpg" not in eff_selftest_modes_list:
+        if (enable_v762 or enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v762-lpg" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v762-lpg")
-        if (enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v763-qnovo" not in eff_selftest_modes_list:
+        if (enable_v763 or enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v763-qnovo" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v763-qnovo")
-        if (enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v764-misc" not in eff_selftest_modes_list:
+        if (enable_v764 or enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v764-misc" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v764-misc")
-        if (enable_v765 or enable_v766 or enable_v767 or enable_v768) and "v765-pmipon" not in eff_selftest_modes_list:
+        if (enable_v765 or enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v765-pmipon" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v765-pmipon")
-        if (enable_v766 or enable_v767 or enable_v768) and "v766-smbmisc" not in eff_selftest_modes_list:
+        if (enable_v766 or enable_v767 or enable_v768 or enable_v769) and "v766-smbmisc" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v766-smbmisc")
-        if (enable_v767 or enable_v768) and "v767-otg" not in eff_selftest_modes_list:
+        if (enable_v767 or enable_v768 or enable_v769) and "v767-otg" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v767-otg")
-        if enable_v768 and "v768-pm8005gpio" not in eff_selftest_modes_list:
+        if (enable_v768 or enable_v769) and "v768-pm8005gpio" not in eff_selftest_modes_list:
             eff_selftest_modes_list.append("v768-pm8005gpio")
+        if enable_v769 and "v769-adctm" not in eff_selftest_modes_list:
+            eff_selftest_modes_list.append("v769-adctm")
         eff_selftest_modes = tuple(eff_selftest_modes_list)
         periph_report = v740v.verify_log_bytes(
             raw_bytes,
@@ -1332,6 +1346,7 @@ def verify_selftest_brightness_round(
         allow_v766_smbmisc_bypass=allow_v766_smbmisc_bypass,
         allow_v767_otg_bypass=allow_v767_otg_bypass,
             allow_v768_pm8005gpio_bypass=allow_v768_pm8005gpio_bypass,
+            allow_v769_adctm_bypass=allow_v769_adctm_bypass,
         )
         if periph_report["verdict"] != "PASS":
             regressions.extend(f"[selftest-periph] {msg}" for msg in periph_report["regressions"])
@@ -1873,6 +1888,9 @@ def verify_v740_live_suite(
     v768_gpu_dir: Path | None = None,
     v768_gpu_token: str | None = None,
     require_v768_gpu: bool = False,
+    v769_gpu_dir: Path | None = None,
+    v769_gpu_token: str | None = None,
+    require_v769_gpu: bool = False,
     enable_v763: bool = False,
     allow_v763_qnovo_bypass: bool = False,
     enable_v764: bool = False,
@@ -1885,6 +1903,8 @@ def verify_v740_live_suite(
     allow_v767_otg_bypass: bool = False,
     enable_v768: bool = False,
     allow_v768_pm8005gpio_bypass: bool = False,
+    enable_v769: bool = False,
+    allow_v769_adctm_bypass: bool = False,
 ) -> dict[str, Any]:
     rounds: dict[str, dict[str, Any]] = {}
     regressions: list[str] = []
@@ -1954,12 +1974,14 @@ def verify_v740_live_suite(
             enable_v766=enable_v766,
             enable_v767=enable_v767,
             enable_v768=enable_v768,
+            enable_v769=enable_v769,
             allow_v763_qnovo_bypass=allow_v763_qnovo_bypass,
             allow_v764_misc_bypass=allow_v764_misc_bypass,
         allow_v765_pmipon_bypass=allow_v765_pmipon_bypass,
         allow_v766_smbmisc_bypass=allow_v766_smbmisc_bypass,
         allow_v767_otg_bypass=allow_v767_otg_bypass,
             allow_v768_pm8005gpio_bypass=allow_v768_pm8005gpio_bypass,
+            allow_v769_adctm_bypass=allow_v769_adctm_bypass,
         )
         rounds["ramcpu_v740"] = r1
         regressions.extend(f"[ramcpu_v740] {msg}" for msg in r1["regressions"])
@@ -2033,12 +2055,14 @@ def verify_v740_live_suite(
             enable_v766=enable_v766,
             enable_v767=enable_v767,
             enable_v768=enable_v768,
+            enable_v769=enable_v769,
             allow_v763_qnovo_bypass=allow_v763_qnovo_bypass,
             allow_v764_misc_bypass=allow_v764_misc_bypass,
         allow_v765_pmipon_bypass=allow_v765_pmipon_bypass,
         allow_v766_smbmisc_bypass=allow_v766_smbmisc_bypass,
         allow_v767_otg_bypass=allow_v767_otg_bypass,
             allow_v768_pm8005gpio_bypass=allow_v768_pm8005gpio_bypass,
+            allow_v769_adctm_bypass=allow_v769_adctm_bypass,
         )
         rounds["gpu_v740_turbo"] = r2
         regressions.extend(f"[gpu_v740_turbo] {msg}" for msg in r2["regressions"])
@@ -2113,12 +2137,14 @@ def verify_v740_live_suite(
             enable_v766=enable_v766,
             enable_v767=enable_v767,
             enable_v768=enable_v768,
+            enable_v769=enable_v769,
             allow_v763_qnovo_bypass=allow_v763_qnovo_bypass,
             allow_v764_misc_bypass=allow_v764_misc_bypass,
         allow_v765_pmipon_bypass=allow_v765_pmipon_bypass,
         allow_v766_smbmisc_bypass=allow_v766_smbmisc_bypass,
         allow_v767_otg_bypass=allow_v767_otg_bypass,
             allow_v768_pm8005gpio_bypass=allow_v768_pm8005gpio_bypass,
+            allow_v769_adctm_bypass=allow_v769_adctm_bypass,
         )
         rounds["ui_selftest_settings_brightness"] = r3
         regressions.extend(f"[ui_selftest_settings_brightness] {msg}" for msg in r3["regressions"])
@@ -3181,6 +3207,7 @@ def verify_v740_live_suite(
         allow_v766_smbmisc_bypass=allow_v766_smbmisc_bypass,
         allow_v767_otg_bypass=allow_v767_otg_bypass,
             allow_v768_pm8005gpio_bypass=allow_v768_pm8005gpio_bypass,
+            allow_v769_adctm_bypass=allow_v769_adctm_bypass,
             round_name="gpu_v763_turbo",
         )
         rounds["gpu_v763_turbo"] = r26
@@ -3257,6 +3284,7 @@ def verify_v740_live_suite(
         allow_v766_smbmisc_bypass=allow_v766_smbmisc_bypass,
         allow_v767_otg_bypass=allow_v767_otg_bypass,
             allow_v768_pm8005gpio_bypass=allow_v768_pm8005gpio_bypass,
+            allow_v769_adctm_bypass=allow_v769_adctm_bypass,
             round_name="gpu_v764_turbo",
         )
         rounds["gpu_v764_turbo"] = r27
@@ -3334,6 +3362,7 @@ def verify_v740_live_suite(
             allow_v766_smbmisc_bypass=allow_v766_smbmisc_bypass,
             allow_v767_otg_bypass=allow_v767_otg_bypass,
             allow_v768_pm8005gpio_bypass=allow_v768_pm8005gpio_bypass,
+            allow_v769_adctm_bypass=allow_v769_adctm_bypass,
             round_name="gpu_v765_turbo",
         )
         rounds["gpu_v765_turbo"] = r28
@@ -3412,6 +3441,7 @@ def verify_v740_live_suite(
             allow_v766_smbmisc_bypass=allow_v766_smbmisc_bypass,
             allow_v767_otg_bypass=allow_v767_otg_bypass,
             allow_v768_pm8005gpio_bypass=allow_v768_pm8005gpio_bypass,
+            allow_v769_adctm_bypass=allow_v769_adctm_bypass,
             round_name="gpu_v766_turbo",
         )
         rounds["gpu_v766_turbo"] = r29
@@ -3491,6 +3521,7 @@ def verify_v740_live_suite(
             enable_v767=True,
             allow_v767_otg_bypass=allow_v767_otg_bypass,
             allow_v768_pm8005gpio_bypass=allow_v768_pm8005gpio_bypass,
+            allow_v769_adctm_bypass=allow_v769_adctm_bypass,
             round_name="gpu_v767_turbo",
         )
         rounds["gpu_v767_turbo"] = r30
@@ -3571,12 +3602,95 @@ def verify_v740_live_suite(
             allow_v767_otg_bypass=allow_v767_otg_bypass,
             enable_v768=True,
             allow_v768_pm8005gpio_bypass=allow_v768_pm8005gpio_bypass,
+            allow_v769_adctm_bypass=allow_v769_adctm_bypass,
             round_name="gpu_v768_turbo",
         )
         rounds["gpu_v768_turbo"] = r31
         regressions.extend(f"[gpu_v768_turbo] {msg}" for msg in r31["regressions"])
     elif require_v768_gpu:
         regressions.append("[gpu_v768_turbo] required --v768-gpu-dir not provided")
+
+    if v769_gpu_dir is not None:
+        r32 = verify_gpu_turbo_round(
+            v769_gpu_dir,
+            explicit_token=v769_gpu_token,
+            allow_idle_skip_off=allow_idle_skip_off,
+            expect_safearea=expect_safearea,
+            require_glayout=require_glayout,
+            enable_v741=True,
+            require_v741_sleep_wake=require_v741_sleep_wake,
+            require_v741_hall_event=require_v741_hall_event,
+            enable_v742=True,
+            allow_v742_tsens_bypass=allow_v742_tsens_bypass,
+            min_v742_tsens_zones=min_v742_tsens_zones,
+            enable_v743=True,
+            allow_v743_cpufreq_bypass=allow_v743_cpufreq_bypass,
+            min_v743_cpufreq_clusters=min_v743_cpufreq_clusters,
+            enable_v744=True,
+            allow_v744_pwrtele_bypass=allow_v744_pwrtele_bypass,
+            min_v744_pwrtele_domains=min_v744_pwrtele_domains,
+            enable_v745=True,
+            allow_v745_pmicrtc_bypass=allow_v745_pmicrtc_bypass,
+            min_v745_pmicrtc_domains=min_v745_pmicrtc_domains,
+            enable_v746=True,
+            allow_v746_vreg_bypass=allow_v746_vreg_bypass,
+            min_v746_vreg_domains=min_v746_vreg_domains,
+            enable_v747=True,
+            allow_v747_pmicgpio_bypass=allow_v747_pmicgpio_bypass,
+            min_v747_pmicgpio_domains=min_v747_pmicgpio_domains,
+            enable_v748=True,
+            allow_v748_vadc_bypass=allow_v748_vadc_bypass,
+            min_v748_vadc_domains=min_v748_vadc_domains,
+            enable_v749=True,
+            allow_v749_tempalarm_bypass=allow_v749_tempalarm_bypass,
+            min_v749_tempalarm_domains=min_v749_tempalarm_domains,
+            enable_v750=True,
+            allow_v750_coincell_bypass=allow_v750_coincell_bypass,
+            enable_v751=True,
+            allow_v751_revid_bypass=allow_v751_revid_bypass,
+            min_v751_revid_domains=min_v751_revid_domains,
+            enable_v752=True,
+            allow_v752_bcl_bypass=allow_v752_bcl_bypass,
+            enable_v753=True,
+            allow_v753_typec_bypass=allow_v753_typec_bypass,
+            enable_v754=True,
+            allow_v754_flash_bypass=allow_v754_flash_bypass,
+            enable_v755=True,
+            allow_v755_batif_bypass=allow_v755_batif_bypass,
+            enable_v756=True,
+            allow_v756_dcin_bypass=allow_v756_dcin_bypass,
+            enable_v757=True,
+            allow_v757_chgr_bypass=allow_v757_chgr_bypass,
+            enable_v758=True,
+            allow_v758_rradc_bypass=allow_v758_rradc_bypass,
+            enable_v759=True,
+            allow_v759_pon_bypass=allow_v759_pon_bypass,
+            enable_v760=True,
+            allow_v760_pdphy_bypass=allow_v760_pdphy_bypass,
+            enable_v761=True,
+            allow_v761_wled_bypass=allow_v761_wled_bypass,
+            enable_v762=True,
+            allow_v762_lpg_bypass=allow_v762_lpg_bypass,
+            enable_v763=True,
+            allow_v763_qnovo_bypass=allow_v763_qnovo_bypass,
+            enable_v764=True,
+            allow_v764_misc_bypass=allow_v764_misc_bypass,
+            enable_v765=True,
+            allow_v765_pmipon_bypass=allow_v765_pmipon_bypass,
+            enable_v766=True,
+            allow_v766_smbmisc_bypass=allow_v766_smbmisc_bypass,
+            enable_v767=True,
+            allow_v767_otg_bypass=allow_v767_otg_bypass,
+            enable_v768=True,
+            allow_v768_pm8005gpio_bypass=allow_v768_pm8005gpio_bypass,
+            enable_v769=True,
+            allow_v769_adctm_bypass=allow_v769_adctm_bypass,
+            round_name="gpu_v769_turbo",
+        )
+        rounds["gpu_v769_turbo"] = r32
+        regressions.extend(f"[gpu_v769_turbo] {msg}" for msg in r32["regressions"])
+    elif require_v769_gpu:
+        regressions.append("[gpu_v769_turbo] required --v769-gpu-dir not provided")
 
     if not rounds:
         regressions.append("no round directories provided (specify --ramcpu-dir, --gpu-dir, and/or --selftest-dir)")
@@ -3906,6 +4020,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Enable v768 F1 PM8005 GPIO peripheral + v767..v741 checks on all rounds",
     )
     p.add_argument("--allow-v768-pm8005gpio-bypass", action="store_true")
+    p.add_argument("--v769-gpu-dir", type=Path, help="Optional Round 32 gpu-v769-turbo run directory")
+    p.add_argument("--v769-gpu-token", help="Optional 16-hex token for Round 32 v769 GPU")
+    p.add_argument("--require-v769-gpu", action="store_true", help="Fail if --v769-gpu-dir is omitted")
+    p.add_argument(
+        "--v769",
+        action="store_true",
+        help="Enable v769 F1 PM8998 ADC_TM HC peripheral + v768..v741 checks on all rounds",
+    )
+    p.add_argument("--allow-v769-adctm-bypass", action="store_true")
     return p
 
 
@@ -3943,6 +4066,7 @@ def main(argv: list[str] | None = None) -> int:
         and args.v766_gpu_dir is None
         and args.v767_gpu_dir is None
         and args.v768_gpu_dir is None
+        and args.v769_gpu_dir is None
     ):
         print(
             json.dumps({"verdict": "FAIL", "error": "Provide at least one of --ramcpu-dir, --gpu-dir, --selftest-dir"}),
@@ -4117,6 +4241,11 @@ def main(argv: list[str] | None = None) -> int:
         require_v768_gpu=args.require_v768_gpu,
         enable_v768=args.v768,
         allow_v768_pm8005gpio_bypass=args.allow_v768_pm8005gpio_bypass,
+        v769_gpu_dir=args.v769_gpu_dir,
+        v769_gpu_token=args.v769_gpu_token,
+        require_v769_gpu=args.require_v769_gpu,
+        enable_v769=args.v769,
+        allow_v769_adctm_bypass=args.allow_v769_adctm_bypass,
     )
 
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
