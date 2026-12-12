@@ -319,9 +319,16 @@ patched:
 	   later mark means xnu lived that long. */
 	RR_MARK(0x77665502);
 
+	/* P1-3 (Y700 Superweapon #1): unconditionally clear TCSR_BOOT_MISC_DETECT
+	   (dload-mode) and pre-arm PMIC PON SOFT_RB_SPARE = 0x06 (fastboot) so any
+	   pre-XNU / early-XNU fault returns to fastboot instead of 9008/EDL. */
+	*(volatile uint32_t *)0x0193d100UL = 0u;
+	spmi_write_apid(4, 0x8f, 0x06);
+
 	/* Everything was written with the MMU and caches off; drop any stale I-cache lines too. */
 	__asm__ volatile("dsb sy; ic iallu; dsb sy; isb" ::: "memory");
-	wdt_arm(60, 65);	/* long leash: XNU gets 65s; if it hangs, dog still returns us to Android */
+	wdt_arm(60, 65);	/* long leash: XNU gets 65s; if it hangs, dog returns us to fastboot */
+	wdt_pet();		/* reset APSS WDT counter so XNU receives the full 65s window */
 	((xnu_entry_t)entry_pa)(ba_pa);
 	return "xnu returned";
 }

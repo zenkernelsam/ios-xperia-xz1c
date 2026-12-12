@@ -1,0 +1,124 @@
+diff --git a/bsd/dev/vermeer_loop_protocol.h b/bsd/dev/vermeer_loop_protocol.h
+index 59f591eca..9c4f2b101 100644
+--- a/bsd/dev/vermeer_loop_protocol.h
++++ b/bsd/dev/vermeer_loop_protocol.h
+@@ -2,10 +2,11 @@
+ #ifndef VERMEER_LOOP_PROTOCOL_H
+ #define VERMEER_LOOP_PROTOCOL_H
+ #include <stddef.h>
++#include <stdint.h>
+ #include <string.h>
+ 
+ enum vl_command { VL_NOT_COMMAND = 0, VL_HELLO = 1, VL_FASTBOOT = 2,
+-    VL_DISABLED = -1, VL_BAD_TOKEN = -2 };
++    VL_DISABLED = -1, VL_BAD_TOKEN = -2, VL_NO_SESSION = -3 };
+ 
+ static inline int vl_token_valid(const char *s)
+ {
+@@ -15,6 +16,54 @@ static inline int vl_token_valid(const char *s)
+     return 1;
+ }
+ 
++static inline int vl_session_valid(const char *s)
++{
++    return vl_token_valid(s);
++}
++
++static inline void vl_derive_session(char out[17], const char *token, uint64_t entropy)
++{
++    static const char hex[16] = "0123456789abcdef";
++    uint64_t h = 0xcbf29ce484222325ULL ^ entropy;
++    if (token) {
++        for (unsigned i = 0; token[i] && i < 16; ++i) {
++            h ^= (uint64_t)(unsigned char)token[i];
++            h *= 0x100000001b3ULL;
++        }
++    }
++    h ^= h >> 30;
++    h *= 0xbf58476d1ce4e5b9ULL;
++    h ^= h >> 27;
++    h *= 0x94d049bb133111ebULL;
++    h ^= h >> 31;
++    for (unsigned i = 0; i < 16; ++i)
++        out[i] = hex[(h >> ((15u - i) * 4u)) & 0xfu];
++    out[16] = '\0';
++    if (token && !strcmp(out, token)) {
++        h ^= 1ULL;
++        out[15] = hex[h & 0xfu];
++    }
++}
++
++static inline int vl_decode_session(const char *line, const char *token, const char *session)
++{
++    if (!line) return VL_NOT_COMMAND;
++    if (!strncmp(line, "loop ", 5)) {
++        const char *value = line + 5;
++        if (!vl_token_valid(token)) return VL_DISABLED;
++        if (!vl_token_valid(value) || strcmp(value, token)) return VL_BAD_TOKEN;
++        return VL_HELLO;
++    }
++    if (!strncmp(line, "fastboot ", 9)) {
++        const char *value = line + 9;
++        if (!vl_token_valid(token)) return VL_DISABLED;
++        if (!vl_session_valid(session)) return VL_NO_SESSION;
++        if (!vl_session_valid(value) || strcmp(value, session)) return VL_NO_SESSION;
++        return VL_FASTBOOT;
++    }
++    return VL_NOT_COMMAND;
++}
++
+ static inline int vl_decode(const char *line, const char *token)
+ {
+     const char *value;
+diff --git a/bsd/dev/vermeer_usb_debug.c b/bsd/dev/vermeer_usb_debug.c
+index 92d5bb400..4e7a8c219 100644
+--- a/bsd/dev/vermeer_usb_debug.c
++++ b/bsd/dev/vermeer_usb_debug.c
+@@ -286,6 +286,7 @@ static void handle_setup(void)
+ }
+ /* Token associates this CDC instance with the artifact actually booted. */
+ static char loop_token[17];
++static char loop_session[17];
+ static int loop_checked;
+ static unsigned _Atomic loop_reboot_pending;
+ static unsigned _Atomic loop_hello_completed;
+@@ -355,15 +356,24 @@ static int loop_claim_pending(void *unused)
+ }
+ static int loop_command(const char *line)
+ {
+-    int op = vl_decode(line, loop_token);
++    const char *active_session =
++        (os_atomic_load(&loop_hello_completed, acquire) == 1) ? loop_session : NULL;
++    int op = vl_decode_session(line, loop_token, active_session);
+     if (op == VL_NOT_COMMAND) return 0;
+-    if (op == VL_DISABLED || op == VL_BAD_TOKEN) {
+-        printf("\nSWEET LOOP REJECT reason=%s\n", op == VL_DISABLED ? "disabled" : "token");
++    if (op == VL_DISABLED || op == VL_BAD_TOKEN || op == VL_NO_SESSION) {
++        const char *reason = (op == VL_DISABLED) ? "disabled" :
++                             (op == VL_BAD_TOKEN) ? "token" : "session";
++        printf("\nSWEET LOOP REJECT reason=%s\n", reason);
+         return 1;
+     }
+     if (op == VL_HELLO) {
+-        printf("\nSWEET LOOP LIVE proto=1 token=%s mode=graceful pon=0x06\n", loop_token);
+-        os_atomic_store(&loop_hello_completed,1,release);
++        if (os_atomic_load(&loop_hello_completed, acquire) == 0) {
++            uint64_t ent = mach_absolute_time() ^ ((uint64_t)(uintptr_t)&u << 13) ^ 0x5357454554534553ULL;
++            vl_derive_session(loop_session, loop_token, ent);
++            os_atomic_store(&loop_hello_completed, 1, release);
++        }
++        printf("\nSWEET LOOP LIVE proto=1 token=%s session=%s mode=graceful pon=0x06\n",
++               loop_token, loop_session);
+         return 1;
+     }
+     int serialized=0;
+@@ -379,7 +389,8 @@ static int loop_command(const char *line)
+         return 1;
+     }
+     thread_deallocate(th);
+-    printf("\nSWEET LOOP ACK FASTBOOT token=%s mode=graceful pon=0x06\n", loop_token);
++    printf("\nSWEET LOOP ACK FASTBOOT token=%s session=%s mode=graceful pon=0x06\n",
++           loop_token, loop_session);
+     return 1;
+ }
+ 

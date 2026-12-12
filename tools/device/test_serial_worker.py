@@ -195,5 +195,71 @@ class WorkerTests(unittest.TestCase):
         old = {key:value for key,value in first.items() if key!='serial_capture_binding'}
         self.assertNotEqual(Artifact(old).experiment(), Artifact(first).experiment())
 
+    def test_session_bound_event_and_fastboot_session_allowed(self):
+        session = 'fedcba9876543210'
+        wrong_session = 'aaaaaaaaaaaaaaaa'
+        # Whitelist unit checks
+        self.assertTrue(is_allowed_command(f'fastboot {session}', TOKEN, session=session))
+        self.assertTrue(is_allowed_command(f'fastboot {TOKEN}', TOKEN, session=session))
+        self.assertFalse(is_allowed_command(f'fastboot {wrong_session}', TOKEN, session=session))
+        self.assertFalse(is_allowed_command(f'fastboot {session}', TOKEN, session=None))
+        self.assertFalse(is_allowed_command(f'fastboot {session}', TOKEN, session='short'))
+        self.assertFalse(is_allowed_command('fastboot FEDCBA9876543210', TOKEN, session='FEDCBA9876543210'))
+
+        # End-to-end capture_stream with chunked SWEET LOOP LIVE ... session=<16hex>
+        raw_with_session = (
+            f'SWEET LOOP READY proto=1 token={TOKEN} mode=graceful pon=0x06\n'
+            f'Darwin Kernel Version 22.6.0\n'
+            f'SWEET LOOP LIVE proto=1 token={TOKEN} session={session} mode=graceful pon=0x06\n'
+            f'tail line\n'
+        ).encode()
+        port = open_serial(CDC, 'COM17')
+        port.root = self.root
+        port.buffer = raw_with_session
+        orig_read = port.read
+        cmd_written = {'done': False}
+        def read_and_queue(length):
+            chunk = orig_read(length)
+            if not cmd_written['done'] and len(port.buffer) <= 12:
+                cmd_written['done'] = True
+                (self.root / 'serial-commands.jsonl').write_text(
+                    json.dumps({'command': f'fastboot {session}'}) + '\n', encoding='utf-8'
+                )
+            return chunk
+        port.read = read_and_queue
+        events, event = self.journal()
+        self.assertEqual(capture_stream(port, self.root, TOKEN, event), 0)
+        bound_events = [e for e in events if e['event'] == 'session_bound']
+        self.assertEqual(len(bound_events), 1)
+        self.assertEqual(bound_events[0]['token'], TOKEN)
+        self.assertEqual(bound_events[0]['session'], session)
+        self.assertIn((f'fastboot {session}\n').encode(), port.writes)
+
+    def test_session_live_wrong_token_not_bound_and_wrong_session_refused(self):
+        session = 'fedcba9876543210'
+        other_token = '1111111111111111'
+        raw_wrong_tok = (
+            f'SWEET LOOP LIVE proto=1 token={other_token} session={session} mode=graceful pon=0x06\n'
+            f'padding-line-to-allow-second-read-cycle\n'
+        ).encode()
+        port = open_serial(CDC, 'COM17')
+        port.root = self.root
+        port.buffer = raw_wrong_tok
+        orig_read = port.read
+        queued = {'done': False}
+        def read_then_queue(length):
+            chunk = orig_read(length)
+            if not queued['done']:
+                queued['done'] = True
+                (self.root / 'serial-commands.jsonl').write_text(
+                    json.dumps({'command': f'fastboot {session}'}) + '\n', encoding='utf-8'
+                )
+            return chunk
+        port.read = read_then_queue
+        events, event = self.journal()
+        self.assertEqual(capture_stream(port, self.root, TOKEN, event), 5)
+        self.assertFalse(any(e['event'] == 'session_bound' for e in events))
+        self.assertNotIn((f'fastboot {session}\n').encode(), port.writes)
+
 
 if __name__ == '__main__': unittest.main(verbosity=2)

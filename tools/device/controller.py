@@ -32,6 +32,9 @@ from diagnostic_candidate import WLED_MARKER, WLED_VERSION, LOG_VERSION, WLED_LA
 SHIM_SHA = "e1369bff6498d6f03f4ae29559bb99ebc7f3f9a7eee71a0f0d6a9e68ff73d7c3"
 SCREEN_CAPTURE_TIMES = (45, 150)
 FASTBOOT_POLL_INTERVAL_SECONDS = 5
+_HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
+_SESSION_LIVE_RE = re.compile(r"SWEET LOOP LIVE proto=1 token=([0-9a-f]{16}) session=([0-9a-f]{16})\b")
+_SESSION_ACK_RE = re.compile(r"SWEET LOOP ACK FASTBOOT token=([0-9a-f]{16})(?: session=([0-9a-f]{16}))?\b")
 POST_PATCH_TOOL_GRACE_SECONDS = 2.0
 POST_PATCH_TOOL_POLL_SECONDS = 0.05
 def console_status_binding():
@@ -203,6 +206,7 @@ class LiveOps:
         self._usb_reset_attempted_this_cycle = False
         self.cdc_breaker = CdcCircuitBreaker(serial=SERIAL)
         self.no_cooldown_wait = False
+        self.bound_session = None
     def check_stop(self):
         if (self.journal.root / "STOP").exists(): raise Refuse("Operator stop requested")
         if self.deadline is not None and time.monotonic() >= self.deadline: raise Refuse("Whole-run time budget reached")
@@ -378,8 +382,8 @@ class LiveOps:
                     "patch",
                 )
                 break
-            except Refuse:
-                if attempt == 0 and self._try_usb_port_reset("xperable_wedge"):
+            except Refuse as exc:
+                if attempt == 0 and "Unsafe ABL patch offset" not in str(exc) and self._try_usb_port_reset("xperable_wedge"):
                     guard_args = ["--verified-sony-only", "--skip-health-getvar"]
                     continue
                 raise
@@ -402,6 +406,7 @@ class LiveOps:
         self.boot_wire = None
         self.boot_wire_error = None
         self.screen_result = None; self.screen_attempted = False; self.screen_token = None
+        self.bound_session = None
         # A debug CDC already present cannot be associated with this pending boot.
         self._assert_no_debug_cdc()
         self._assert_no_external_tool_processes(
@@ -458,12 +463,39 @@ class LiveOps:
         if len(self.pending) > 1024 * 1024: raise Refuse("Unbounded serial line")
         parts = self.pending.split("\n"); self.pending = parts.pop()
         return [p.rstrip("\r") for p in parts]
+    def _observe_session_line(self, token, line):
+        if self.bound_session is not None:
+            return
+        m = _SESSION_LIVE_RE.search(line)
+        if m and m.group(1) == token:
+            self.bound_session = m.group(2)
+            if getattr(self, "journal", None) is not None:
+                self.journal.event("SESSION_BOUND", token=token, session=self.bound_session)
+    def _load_bound_session(self, token):
+        if self.bound_session is not None:
+            return self.bound_session
+        if self.directory is not None:
+            events_path = self.directory / "serial-events.jsonl"
+            if events_path.exists():
+                for raw_line in events_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    try:
+                        rec = json.loads(raw_line)
+                    except ValueError:
+                        continue
+                    if rec.get("event") == "session_bound" and rec.get("token") == token:
+                        sess = rec.get("session")
+                        if isinstance(sess, str) and _HEX16_RE.fullmatch(sess):
+                            self.bound_session = sess
+                            return sess
+        return None
     def observe(self, artifact, step):
         policy = LogPolicy(artifact.token, step.get("goals", []), step.get("stable_seconds", 10))
         start = time.monotonic()
         while time.monotonic() - start < step["observe_seconds"]:
             self.check_stop(); now = time.monotonic() - start
-            for line in self.lines(): policy.feed(line, now)
+            for line in self.lines():
+                self._observe_session_line(artifact.token, line)
+                policy.feed(line, now)
             if policy.actual_watchdog is not None and policy.actual_watchdog != artifact.watchdog:
                 return Decision("STOP", "WATCHDOG_CONFIG_MISMATCH"), policy.live
             decision = policy.decision(now)
@@ -541,8 +573,10 @@ class LiveOps:
         self.check_stop()
         if self.transmitted: raise Refuse("Reset already requested in this cycle")
         if self.capture_process.process.poll() is not None: raise Refuse("Serial worker exited before reset")
+        session = self._load_bound_session(artifact.token)
+        cmd = f"fastboot {session}" if session else f"fastboot {artifact.token}"
         with (self.directory / "serial-commands.jsonl").open("a", encoding="utf-8") as f:
-            f.write(json.dumps({"command": f"fastboot {artifact.token}"}) + "\n"); f.flush(); os.fsync(f.fileno())
+            f.write(json.dumps({"command": cmd}) + "\n"); f.flush(); os.fsync(f.fileno())
         self.transmitted = 1
     def request_sample(self,artifact):
         self.check_stop()
@@ -573,10 +607,25 @@ class LiveOps:
         self.journal.event('CONSOLE_STATUS_REQUESTED',token=artifact.token,raw_offset=offset,command_dispatches=1,current_LIVE=True,read_only=True)
     def wait_return(self, artifact, seconds):
         ack = False; start = time.monotonic(); last_probe = 0; stability=FastbootStability(30)
+        expected_session = self._load_bound_session(artifact.token)
+        def _check_ack(line):
+            nonlocal ack
+            m = _SESSION_ACK_RE.search(line)
+            if not m or m.group(1) != artifact.token:
+                return True
+            ack_session = m.group(2)
+            if expected_session is not None:
+                if ack_session == expected_session:
+                    ack = True
+                    return True
+                return False
+            ack = True
+            return True
         while time.monotonic() - start < seconds:
             self.check_stop()
             for line in self.lines():
-                if f"SWEET LOOP ACK FASTBOOT token={artifact.token}" in line: ack = True
+                if not _check_ack(line):
+                    return False, False, time.monotonic() - start
                 if "SWEET LOOP RESET_RETURNED" in line or "SWEET LOOP REJECT" in line:
                     return False, ack, time.monotonic() - start
             if time.monotonic() - last_probe >= FASTBOOT_POLL_INTERVAL_SECONDS:
@@ -602,7 +651,10 @@ class LiveOps:
                         if need_health:
                             self.assert_fastboot_health()
                         for line in self.lines():
-                            if f"SWEET LOOP ACK FASTBOOT token={artifact.token}" in line: ack = True
+                            if not _check_ack(line):
+                                return False, False, time.monotonic() - start
+                            if "SWEET LOOP RESET_RETURNED" in line or "SWEET LOOP REJECT" in line:
+                                return False, ack, time.monotonic() - start
                         if stability.feed(probe_elapsed, True) == "STABLE":
                             return True, ack, time.monotonic() - start
                     elif stability.feed(probe_elapsed, False) == "LOST":

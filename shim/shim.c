@@ -1553,12 +1553,15 @@ void shim_main(uint64_t dtb)
 	con_str("SHIM", "sweet milestone 4: xnu loader");
 	con_skip();
 	cp_mark('C','2');
+	/* P1-3: clear TCSR_BOOT_MISC_DETECT (dload-mode) before loader_boot. */
+	*(volatile uint32_t *)0x0193d100UL = 0u;
+	__asm__ volatile("dsb sy" ::: "memory");
 #ifdef SHIM_RET_FASTBOOT
 	/* Unattended bring-up: pre-arm PMIC PON SOFT_RB_SPARE(0x88f) = BOOTLOADER
 	   so ANY subsequent reset (XNU panic PSCI, WDT, hang-feeds) routes back
 	   to fastboot instead of Android/charge. Verified: beacon73 wrote 0x06
 	   here and XBL landed in fastboot. XNU can overwrite it later. */
-	spmi_write_apid(4, 0x88f, 0x06);
+	spmi_write_apid(4, 0x8f, 0x06);
 	con_str("PON", "reason=BOOTLOADER armed (auto fastboot on reset)");
 #endif
 	/* Read back LAST run doorbells before this run overwrites them:
@@ -1604,6 +1607,7 @@ void shim_main(uint64_t dtb)
 	/* SHIM_ERR_FASTBOOT: never fall back to Android when the payload is
 	 * missing or rejected; park the next boot in fastboot instead of
 	 * running the long UFS probe and rr_route(normal boot). */
+	*(volatile uint32_t *)0x0193d100UL = 0u;
 	spmi_write_apid(4, 0x8f, 0x06);
 	__asm__ volatile("dsb sy" ::: "memory");
 	delay_ms(200);

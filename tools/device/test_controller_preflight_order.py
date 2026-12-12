@@ -392,6 +392,139 @@ class ControllerPreflightOrderTests(unittest.TestCase):
         finally:
             sys.path[:] = orig_path
 
+    def test_14_request_reset_prefers_bound_session_and_falls_back_to_token(self):
+        tok = "0123456789abcdef"
+        sess = "fedcba9876543210"
+        # Case A: session observed from LIVE line -> sends fastboot <session>
+        with tempfile.TemporaryDirectory() as d:
+            ops, journal = self._make_ops(d)
+            ops.directory = Path(d)
+            ops.capture_process = SimpleNamespace(process=SimpleNamespace(poll=lambda: None))
+            art = SimpleNamespace(token=tok)
+            ops._observe_session_line(
+                tok, f"SWEET LOOP LIVE proto=1 token={tok} session={sess} mode=graceful pon=0x06"
+            )
+            self.assertEqual(ops.bound_session, sess)
+            self.assertTrue(any(e["state"] == "SESSION_BOUND" and e["session"] == sess for e in journal.events))
+            ops.request_reset(art)
+            cmds = [json.loads(line)["command"] for line in (Path(d) / "serial-commands.jsonl").read_text().splitlines()]
+            self.assertEqual(cmds, [f"fastboot {sess}"])
+
+        # Case B: session loaded from serial-events.jsonl -> sends fastboot <session>
+        with tempfile.TemporaryDirectory() as d:
+            ops, _ = self._make_ops(d)
+            ops.directory = Path(d)
+            ops.capture_process = SimpleNamespace(process=SimpleNamespace(poll=lambda: None))
+            (Path(d) / "serial-events.jsonl").write_text(
+                json.dumps({"event": "session_bound", "token": tok, "session": sess}) + "\n",
+                encoding="utf-8",
+            )
+            ops.request_reset(SimpleNamespace(token=tok))
+            cmds = [json.loads(line)["command"] for line in (Path(d) / "serial-commands.jsonl").read_text().splitlines()]
+            self.assertEqual(cmds, [f"fastboot {sess}"])
+
+        # Case C: legacy kernel without session= -> falls back to fastboot <token>
+        with tempfile.TemporaryDirectory() as d:
+            ops, _ = self._make_ops(d)
+            ops.directory = Path(d)
+            ops.capture_process = SimpleNamespace(process=SimpleNamespace(poll=lambda: None))
+            ops.request_reset(SimpleNamespace(token=tok))
+            cmds = [json.loads(line)["command"] for line in (Path(d) / "serial-commands.jsonl").read_text().splitlines()]
+            self.assertEqual(cmds, [f"fastboot {tok}"])
+
+    def test_15_wait_return_validates_ack_session_and_rejects_session_mismatch(self):
+        tok = "0123456789abcdef"
+        sess = "fedcba9876543210"
+        wrong_sess = "aaaaaaaaaaaaaaaa"
+        art = SimpleNamespace(token=tok)
+
+        # Case A: valid session ACK + stable fastboot -> (True, True)
+        with tempfile.TemporaryDirectory() as d:
+            ops, _ = self._make_ops(d)
+            ops.directory = Path(d)
+            ops.bound_session = sess
+            (Path(d) / "serial.raw.log").write_text(
+                f"SWEET LOOP ACK FASTBOOT token={tok} session={sess} mode=graceful pon=0x06\n",
+                encoding="utf-8",
+            )
+            now = [0.0]
+            def fake_sleep(s): now[0] += 5.0
+            def fake_cmd(argv, timeout=15, label="command"):
+                if label == "return_inventory":
+                    return "BH905ND69G\tfastboot\n"
+                return "version-bootloader: 1306-5035\n"
+            ops.command = fake_cmd
+            with patch.object(self.controller.time, "monotonic", side_effect=lambda: now[0]),                  patch.object(self.controller.time, "sleep", side_effect=fake_sleep):
+                returned, ack, _ = ops.wait_return(art, 60)
+            self.assertTrue(returned)
+            self.assertTrue(ack)
+
+        # Case B: ACK with mismatched session -> immediately rejected (False, False)
+        with tempfile.TemporaryDirectory() as d:
+            ops, _ = self._make_ops(d)
+            ops.directory = Path(d)
+            ops.bound_session = sess
+            (Path(d) / "serial.raw.log").write_text(
+                f"SWEET LOOP ACK FASTBOOT token={tok} session={wrong_sess} mode=graceful pon=0x06\n",
+                encoding="utf-8",
+            )
+            ops.command = Mock()
+            returned, ack, _ = ops.wait_return(art, 10)
+            self.assertFalse(returned)
+            self.assertFalse(ack)
+            self.assertEqual(ops.command.call_count, 0)
+
+        # Case C: ACK missing session when session was bound -> immediately rejected (False, False)
+        with tempfile.TemporaryDirectory() as d:
+            ops, _ = self._make_ops(d)
+            ops.directory = Path(d)
+            ops.bound_session = sess
+            (Path(d) / "serial.raw.log").write_text(
+                f"SWEET LOOP ACK FASTBOOT token={tok} mode=graceful pon=0x06\n",
+                encoding="utf-8",
+            )
+            ops.command = Mock()
+            returned, ack, _ = ops.wait_return(art, 10)
+            self.assertFalse(returned)
+            self.assertFalse(ack)
+            self.assertEqual(ops.command.call_count, 0)
+
+        # Case D: SWEET LOOP REJECT reason=session -> immediately rejected (False, False)
+        with tempfile.TemporaryDirectory() as d:
+            ops, _ = self._make_ops(d)
+            ops.directory = Path(d)
+            ops.bound_session = sess
+            (Path(d) / "serial.raw.log").write_text(
+                "SWEET LOOP REJECT reason=session\n",
+                encoding="utf-8",
+            )
+            ops.command = Mock()
+            returned, ack, _ = ops.wait_return(art, 10)
+            self.assertFalse(returned)
+            self.assertFalse(ack)
+            self.assertEqual(ops.command.call_count, 0)
+
+        # Case E: legacy kernel (no bound_session) + legacy ACK -> (True, True)
+        with tempfile.TemporaryDirectory() as d:
+            ops, _ = self._make_ops(d)
+            ops.directory = Path(d)
+            ops.bound_session = None
+            (Path(d) / "serial.raw.log").write_text(
+                f"SWEET LOOP ACK FASTBOOT token={tok} mode=graceful pon=0x06\n",
+                encoding="utf-8",
+            )
+            now = [0.0]
+            def fake_sleep(s): now[0] += 5.0
+            def fake_cmd(argv, timeout=15, label="command"):
+                if label == "return_inventory":
+                    return "BH905ND69G\tfastboot\n"
+                return "version-bootloader: 1306-5035\n"
+            ops.command = fake_cmd
+            with patch.object(self.controller.time, "monotonic", side_effect=lambda: now[0]),                  patch.object(self.controller.time, "sleep", side_effect=fake_sleep):
+                returned, ack, _ = ops.wait_return(art, 60)
+            self.assertTrue(returned)
+            self.assertTrue(ack)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

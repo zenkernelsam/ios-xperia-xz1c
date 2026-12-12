@@ -12,14 +12,19 @@ _SWIPE_CMD_RE = re.compile(
     r"^swipe (0|[1-9][0-9]{0,2}) (0|[1-9][0-9]{0,3}) (0|[1-9][0-9]{0,2}) (0|[1-9][0-9]{0,3})(?: ([1-9][0-9]{1,3}))?$"
 )
 _KEY_CMD_RE = re.compile(r"^key ([0-3])(?: ([1-9][0-9]{1,3}))?$")
+_HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
+_SESSION_LIVE_RE = re.compile(r"SWEET LOOP LIVE proto=1 token=([0-9a-f]{16}) session=([0-9a-f]{16})\b")
 
 
-def is_allowed_command(cmd, token):
+def is_allowed_command(cmd, token, session=None):
     if not isinstance(cmd, str) or not cmd or len(cmd) > 63:
         return False
     if any(ord(ch) < 32 or ord(ch) > 126 for ch in cmd):
         return False
-    if cmd in {"frame", "input", "sample", "status", "swipe", f"fastboot {token}"}:
+    allowed = {"frame", "input", "sample", "status", "swipe", f"fastboot {token}"}
+    if isinstance(session, str) and _HEX16_RE.fullmatch(session):
+        allowed.add(f"fastboot {session}")
+    if cmd in allowed:
         return True
     m = _TAP_CMD_RE.fullmatch(cmd)
     if m:
@@ -76,6 +81,8 @@ def open_serial(serial_class, device):
 def capture_stream(port, root, token, event):
     cursor = 0
     pending = ""
+    rx_pending = ""
+    bound_session = None
     command_file = root / "serial-commands.jsonl"
     try:
         with port, (root / "serial.raw.log").open("xb") as log:
@@ -93,6 +100,17 @@ def capture_stream(port, root, token, event):
                         log.write(data); log.flush()
                         if log.tell() > 128 * 1024 * 1024:
                             event("limit", reason="raw_log_exceeded_128MiB"); return 4
+                        if bound_session is None:
+                            rx_pending += data.decode("ascii", "replace")
+                            lines = rx_pending.split("\n")
+                            rx_pending = lines.pop()[-4096:]
+                            for rx_line in lines:
+                                m = _SESSION_LIVE_RE.search(rx_line)
+                                if m and m.group(1) == token:
+                                    bound_session = m.group(2)
+                                    event("session_bound", token=token, session=bound_session)
+                                    rx_pending = ""
+                                    break
                     if command_file.exists():
                         with command_file.open("rb") as f:
                             f.seek(cursor); added = f.read(); cursor = f.tell()
@@ -102,7 +120,8 @@ def capture_stream(port, root, token, event):
                             record = json.loads(line)
                             cmd = record["command"]
                             # The kernel queues bounded touch/key gestures on the RMI scan thread.
-                            if not is_allowed_command(cmd, token): event("refuse", reason="command_not_allowed"); return 5
+                            if not is_allowed_command(cmd, token, session=bound_session):
+                                event("refuse", reason="command_not_allowed"); return 5
                             port.write((cmd + "\n").encode("ascii")); port.flush(); event("tx", command=cmd)
                 except Exception as e:
                     event("disconnected", reason=str(e)); return 0
