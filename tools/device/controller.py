@@ -200,6 +200,7 @@ class LiveOps:
         self.boot_wire_error = None
         self.screen_result = None; self.screen_attempted = False; self.screen_token = None
         self._prepatch_health_verified = False
+        self._usb_reset_attempted_this_cycle = False
         self.cdc_breaker = CdcCircuitBreaker(serial=SERIAL)
         self.no_cooldown_wait = False
     def check_stop(self):
@@ -214,13 +215,55 @@ class LiveOps:
         (self.journal.root / f"command-{n:03d}.log").write_text(out + "\n" + err, encoding="utf-8")
         if code or re.search(r"\bFAILED\b|ERROR:", out + err, re.I): raise Refuse(f"{label} failed: {(out+err)[-600:]}")
         return out + err
+    def _try_usb_port_reset(self, reason):
+        if self.env.get("LILAC_USB_AUTO_RESET", "1") != "1" or os.name != "nt":
+            return False
+        if getattr(self, "_usb_reset_attempted_this_cycle", False):
+            return False
+        self._usb_reset_attempted_this_cycle = True
+        code, out, err = run_process(
+            ["schtasks", "/run", "/tn", "ResetSonyUsbPort"],
+            cwd=PATCH,
+            timeout=15,
+            env=self.env,
+        )
+        output = (out + "\n" + err).strip()
+        if getattr(self, "journal", None) is not None:
+            self.journal.event("USB_PORT_RESET_ATTEMPT", reason=reason, code=code, output=output[:400])
+        if code != 0:
+            return False
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            self.check_stop()
+            time.sleep(0.5)
+            fb_code, fb_out, fb_err = run_process(
+                [self.fastboot, "-s", SERIAL, "getvar", "version-bootloader"],
+                cwd=PATCH,
+                timeout=5,
+                env=self.env,
+            )
+            if fb_code == 0 and "version-bootloader:" in (fb_out + fb_err):
+                if getattr(self, "journal", None) is not None:
+                    self.journal.event("USB_PORT_RESET_RECOVERED", reason=reason)
+                return True
+        if getattr(self, "journal", None) is not None:
+            self.journal.event("USB_PORT_RESET_TIMEOUT", reason=reason)
+        return False
     def assert_fastboot_health(self):
         text = self.command([self.fastboot, "-s", SERIAL, "getvar", "version-bootloader"], 8, "health")
         if "version-bootloader:" not in text: raise Refuse("Fastboot endpoint unhealthy; physical replug may be required")
     def assert_fastboot(self):
-        text = self.command([self.fastboot, "devices"], 8, "inventory")
-        unique_fastboot(text)
-        self.assert_fastboot_health()
+        self._usb_reset_attempted_this_cycle = False
+        try:
+            text = self.command([self.fastboot, "devices"], 8, "inventory")
+            unique_fastboot(text)
+            self.assert_fastboot_health()
+        except Refuse as exc:
+            if "one valid Sony row" in str(exc) or not self._try_usb_port_reset("fastboot_wedge"):
+                raise
+            text = self.command([self.fastboot, "devices"], 8, "inventory")
+            unique_fastboot(text)
+            self.assert_fastboot_health()
         self._prepatch_health_verified = True
     def _external_tool_processes(self):
         return filter_external_tool_processes(
@@ -315,23 +358,31 @@ class LiveOps:
         guard_args = ["--verified-sony-only"]
         if skip_health:
             guard_args.append("--skip-health-getvar")
-        probe_text = None
-        if self.env.get("LILAC_XPERABLE_AUTO_PROBE") == "1" and not self.env.get("LILAC_XPERABLE_OFFSET"):
-            probe_text = self.command(
-                [self.bash, HERE / "guarded_xperable.sh", *guard_args, "-B", "-U", "-2"],
-                45,
-                "patch_probe",
-            )
-            guard_args = ["--verified-sony-only", "--skip-health-getvar"]
-        try:
-            patch_offset, offset_meta = resolve_patch_offset(probe_text=probe_text, env=self.env)
-        except ValueError as error:
-            raise Refuse(f"Unsafe ABL patch offset: {error}") from error
-        text = self.command(
-            [self.bash, HERE / "guarded_xperable.sh", *guard_args, "-B", "-U", "-s", patch_offset, "-x", "-4", "-6"],
-            45,
-            "patch",
-        )
+        for attempt in range(2):
+            probe_text = None
+            try:
+                if self.env.get("LILAC_XPERABLE_AUTO_PROBE") == "1" and not self.env.get("LILAC_XPERABLE_OFFSET"):
+                    probe_text = self.command(
+                        [self.bash, HERE / "guarded_xperable.sh", *guard_args, "-B", "-U", "-2"],
+                        45,
+                        "patch_probe",
+                    )
+                    guard_args = ["--verified-sony-only", "--skip-health-getvar"]
+                try:
+                    patch_offset, offset_meta = resolve_patch_offset(probe_text=probe_text, env=self.env)
+                except ValueError as error:
+                    raise Refuse(f"Unsafe ABL patch offset: {error}") from error
+                text = self.command(
+                    [self.bash, HERE / "guarded_xperable.sh", *guard_args, "-B", "-U", "-s", patch_offset, "-x", "-4", "-6"],
+                    45,
+                    "patch",
+                )
+                break
+            except Refuse:
+                if attempt == 0 and self._try_usb_port_reset("xperable_wedge"):
+                    guard_args = ["--verified-sony-only", "--skip-health-getvar"]
+                    continue
+                raise
         telemetry = parse_xperable_output(text)
         if getattr(self, "journal", None) is not None:
             self.journal.event(
