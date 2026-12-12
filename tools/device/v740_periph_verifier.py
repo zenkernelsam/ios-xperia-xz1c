@@ -753,8 +753,8 @@ SCOPED_LINE_PREFIXES = (
 )
 # Legacy v739 SweetBattery.cpp L163 emits 180-192 B with usb/st1/st2/rev/ibat_raw.
 LEGACY_BATTERY_MAX_LINE_BYTES = 200
-# Cumulative SWEET PERIPH V740 registration summary grows with each observer (22 flags = 190 B in v759).
-PERIPH_SUMMARY_MAX_LINE_BYTES = 352
+# Cumulative SWEET PERIPH V740 registration summary grows with each observer (31 flags in v768 hits XNU IOLog 255 B cap and glues with 140 B SWEET BACKLIGHT = 395 B on GPU boots).
+PERIPH_SUMMARY_MAX_LINE_BYTES = 416
 
 # UX Turbo Pack contracts
 RE_FB_CADENCE = re.compile(r"SWEET FB: present cadence (\d+) Hz\b")
