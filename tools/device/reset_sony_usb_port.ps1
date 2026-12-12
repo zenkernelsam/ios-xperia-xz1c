@@ -190,7 +190,31 @@ if ($InstallScheduledTask) {
     $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
     Register-ScheduledTask -TaskName $TaskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
-    Write-ResultJson @{ status = 'installed'; task_name = $TaskName; script = $scriptPath; instance_id = $InstanceId; hub_port = $HubPort; invoke = "schtasks /run /tn $TaskName" }
+
+    # Grant non-elevated Authenticated Users (AU) and BUILTIN\Users (BU) Read+Execute
+    # so `schtasks /query /tn $TaskName` and `schtasks /run /tn $TaskName` succeed without UAC.
+    $sched = New-Object -ComObject 'Schedule.Service'
+    $sched.Connect()
+    $regTask = $sched.GetFolder('\').GetTask($TaskName)
+    $sddl = $regTask.GetSecurityDescriptor(4)
+    if ($sddl -notmatch '\(A;;GRGX;;;AU\)') {
+        $sddl = "$sddl(A;;GRGX;;;AU)"
+    }
+    if ($sddl -notmatch '\(A;;GRGX;;;BU\)') {
+        $sddl = "$sddl(A;;GRGX;;;BU)"
+    }
+    $regTask.SetSecurityDescriptor($sddl, 0)
+
+    $taskFile = Join-Path $env:SystemRoot ("System32\Tasks\$TaskName")
+    $icaclsRc = 0
+    if (Test-Path $taskFile) {
+        $null = & icacls $taskFile /grant '*S-1-5-11:(RX)' /grant '*S-1-5-32-545:(RX)' 2>&1
+        $icaclsRc = $LASTEXITCODE
+        if ($icaclsRc -ne 0) {
+            throw "icacls failed for $taskFile (rc=$icaclsRc)"
+        }
+    }
+    Write-ResultJson @{ status = 'installed'; task_name = $TaskName; script = $scriptPath; instance_id = $InstanceId; hub_port = $HubPort; sddl = $sddl; icacls_rc = $icaclsRc; invoke = "schtasks /run /tn $TaskName" }
     exit 0
 }
 

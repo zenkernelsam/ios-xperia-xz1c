@@ -170,7 +170,7 @@
     "test_cdc_circuit_breaker.py": "69512c7b9a996ebf1c041c5f2f3ef23322afdafd6bda373f2940f4589a5329ec",
     "xperable_offset.py": "96729dea7145edf84f48c30c9ee00f723a6fcfb12c9dc0cea94b7acff05c677f",
     "test_xperable_offset.py": "81bb466a8bc9d16936c00ae6f3f066a3a5752eb70a1036289517dcdfc484c1f3",
-    "reset_sony_usb_port.ps1": "320d89810ab559a864e456048f499202c5cd59a88a03decabdc373a9ef9f583b"
+    "reset_sony_usb_port.ps1": "893fa07376ba58ab42a7350ec351290bdfccc0e3c3558b72f9bb70c02954fbbe"
   },
   "supervisor_based_on_actual_tested_one_shot": true,
   "platform_tools_from_environment_or_PATH": true,
