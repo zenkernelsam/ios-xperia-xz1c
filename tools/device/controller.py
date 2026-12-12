@@ -21,6 +21,7 @@ from policy import Decision, LogPolicy, Refuse, SERIAL, unique_fastboot, Fastboo
 from numeric_boot_args import numeric_options
 from procguard import OwnedProcess, LiveLock, active_tool_processes, filter_external_tool_processes, recent_owned_pids, run as run_process
 from sony_usb_guard import target_fastboot_lines
+from xperable_offset import parse_xperable_output, resolve_patch_offset
 
 HERE = Path(__file__).resolve().parent
 PATCH = HERE.parent.parent
@@ -314,7 +315,35 @@ class LiveOps:
         guard_args = ["--verified-sony-only"]
         if skip_health:
             guard_args.append("--skip-health-getvar")
-        text = self.command([self.bash, HERE / "guarded_xperable.sh", *guard_args, "-B", "-U", "-s", "0xf49880", "-x", "-4", "-6"], 45, "patch")
+        probe_text = None
+        if self.env.get("LILAC_XPERABLE_AUTO_PROBE") == "1" and not self.env.get("LILAC_XPERABLE_OFFSET"):
+            probe_text = self.command(
+                [self.bash, HERE / "guarded_xperable.sh", *guard_args, "-B", "-U", "-2"],
+                45,
+                "patch_probe",
+            )
+            guard_args = ["--verified-sony-only", "--skip-health-getvar"]
+        try:
+            patch_offset, offset_meta = resolve_patch_offset(probe_text=probe_text, env=self.env)
+        except ValueError as error:
+            raise Refuse(f"Unsafe ABL patch offset: {error}") from error
+        text = self.command(
+            [self.bash, HERE / "guarded_xperable.sh", *guard_args, "-B", "-U", "-s", patch_offset, "-x", "-4", "-6"],
+            45,
+            "patch",
+        )
+        telemetry = parse_xperable_output(text)
+        if getattr(self, "journal", None) is not None:
+            self.journal.event(
+                "ABL_PATCH_TELEMETRY",
+                offset_used=patch_offset,
+                resolution_mode=offset_meta.get("mode"),
+                linux_loader=telemetry.get("linux_loader"),
+                usb_buff=telemetry.get("usb_buff"),
+                distance=telemetry.get("distance"),
+                drifted=bool(telemetry.get("drifted")),
+                drift_bytes=telemetry.get("drift_bytes", 0),
+            )
         if text.count("patched successfully") != 2: raise Refuse("ABL patch was not exactly 2/2")
     def boot(self, artifact, directory):
         self.directory = directory; self.offset = 0; self.pending = ""; self.transmitted = 0
