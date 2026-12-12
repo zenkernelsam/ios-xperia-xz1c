@@ -1,0 +1,852 @@
+# v771 Patch 0044 (Stage B-2 / Wave 30): PMI8998 FG Gen3 MEMIF (qcom,pmi8998@2/qcom,qpnp-fg-gen3/qcom,fg-memif@4400, PPID 0x244) Strictly Read-Only SPMI Observer
+# Target base: v770 overlay (after 0001..0041)
+# Scope: iokit/Kernel/arm/LilacPmicFgMemifCore.h,
+#        iokit/Kernel/arm/LilacPeriphServices.cpp, iokit/Kernel/arm/test_v771_fgmemif_proto.cpp
+# Non-frozen rebuild targets: LilacPeriphServices.arm64.cpo
+# Frozen objects touched: ZERO (0 / 1,107; SweetGPU.cpp, sweet_spmi.o & xnu/lilac-current.patch untouched)
+# Hardware safety: 100% read-only SPMI observer (sweet_spmi_read_ppid EXT_READ, 0 writes);
+#                  1 PPID (0x244: SID 2, base 0x4400, size 0x100, status "okay");
+#                  12-address strictly read-only, non-arbitrated allowlist
+#                  (0x00,0x01,0x04,0x05,0x10,0x40,0x50,0x52,0x54,0x55,0x56,0x5F = 12 pairs);
+#                  strictly blocks ALL IRQ latch/clear/enable (0x11..0x1F), INTF_CTL (0x51),
+#                  IMA_CTL (0x53), reserved/unprobed (0x57..0x5E), ALL SRAM ADDR/WR_DATA/RD_DATA (0x60..0x6F),
+#                  and ALL DMA/SEC_ACCESS/TM (0x70..0xFF); ZERO writes, ZERO arbitrated SRAM access;
+#                  mandatory async timer-only first SPMI read (1000ms first, 5000ms steady);
+#                  sweetfgmemif=0 bypass; 3-fault fail-closed; SWEET FGMEMIF V771 log < 180 B;
+#                  34/34 periph flags (SWEET PERIPH V740 untouched + SWEET PERIPH V740B with fgmemif=%u).
+
+diff --git a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPeriphServices.cpp
+--- a/iokit/Kernel/arm/LilacPeriphServices.cpp
++++ b/iokit/Kernel/arm/LilacPeriphServices.cpp
+@@ -52,6 +52,7 @@
+ #include "LilacPmicPm8005GpioCore.h"
+ #include "LilacPmicAdcTmCore.h"
+ #include "LilacPmicLpgLutCore.h"
++#include "LilacPmicFgMemifCore.h"
+ 
+ extern "C" {
+ int sweet_spmi_init(void);
+@@ -369,6 +370,14 @@
+ lilac_v770_lpglut_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
+ {
+ 	if (!out || !lilac_v770_lpglut_reg_allowed(ppid, off)) return -1;
++	return sweet_spmi_read_ppid(ppid, off, out);
++}
++
++/* Strictly 100% read-only SPMI observer accessor for PMI8998 FG Gen3 MEMIF (0 writes). */
++static int
++lilac_v771_fgmemif_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
++{
++	if (!out || !lilac_v771_fgmemif_reg_allowed(ppid, off)) return -1;
+ 	return sweet_spmi_read_ppid(ppid, off, out);
+ }
+ 
+@@ -5045,6 +5054,156 @@
+ 	return kIOReturnUnsupported;
+ }
+ 
++class LilacPmicFgMemifService : public IOService {
++	OSDeclareDefaultStructors(LilacPmicFgMemifService);
++public:
++	bool initService(bool spmi_ready, bool enabled);
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++private:
++	struct lilac_v771_fgmemif_state fState;
++	struct lilac_v771_fgmemif_ops fOps;
++	IOWorkLoop *fLoop;
++	IOTimerEventSource *fTimer;
++	bool fSpmiReady;
++	bool fRunning;
++	bool fFirstErrorLogged;
++	void publishProperties(void);
++	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
++	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
++};
++
++OSDefineMetaClassAndStructors(LilacPmicFgMemifService, IOService);
++
++void
++LilacPmicFgMemifService::publishProperties(void)
++{
++	setProperty("bypassed", fState.bypassed);
++	setProperty("stopped", fState.stopped);
++	setProperty("diag-stage", (uint32_t)fState.diag_stage, 32);
++	setProperty("poll-ok", (uint32_t)fState.poll_ok, 32);
++	setProperty("invalid-samples", (uint32_t)fState.invalid_samples, 32);
++	setProperty("oob-samples", (uint32_t)fState.oob_samples, 32);
++	if (fState.sample.valid) {
++		setProperty("fgmemif-ptype", (uint32_t)fState.sample.ptype, 32);
++		setProperty("fgmemif-psub", (uint32_t)fState.sample.psub, 32);
++		setProperty("fgmemif-dig-maj", (uint32_t)fState.sample.dig_maj, 32);
++		setProperty("fgmemif-dig-min", (uint32_t)fState.sample.dig_min, 32);
++		setProperty("fgmemif-rt-sts", (uint32_t)fState.sample.rt_sts, 32);
++		setProperty("fgmemif-arb-cfg", (uint32_t)fState.sample.arb_cfg, 32);
++		setProperty("fgmemif-intf-cfg", (uint32_t)fState.sample.intf_cfg, 32);
++		setProperty("fgmemif-ima-cfg", (uint32_t)fState.sample.ima_cfg, 32);
++		setProperty("fgmemif-ima-opr", (uint32_t)fState.sample.ima_opr, 32);
++		setProperty("fgmemif-ima-exp", (uint32_t)fState.sample.ima_exp, 32);
++		setProperty("fgmemif-ima-hw", (uint32_t)fState.sample.ima_hw, 32);
++		setProperty("fgmemif-ima-err", (uint32_t)fState.sample.ima_err, 32);
++	}
++}
++
++bool
++LilacPmicFgMemifService::initService(bool spmi_ready, bool enabled)
++{
++	if (!IOService::init()) return false;
++	fSpmiReady = spmi_ready;
++	fOps.spmi_read = lilac_v771_fgmemif_spmi_read;
++	fLoop = nullptr;
++	fTimer = nullptr;
++	fRunning = false;
++	fFirstErrorLogged = false;
++	lilac_v771_fgmemif_init(&fState, enabled);
++	setName("pmic-fgmemif-observer");
++	setProperty("compatible", "qcom,pmi8998-fgmemif-observer");
++	setProperty("first-poll-ms", (uint32_t)LILAC_V771_FGMEMIF_FIRST_POLL_MS, 32);
++	setProperty("poll-ms", (uint32_t)LILAC_V771_FGMEMIF_POLL_MS, 32);
++	if (fState.bypassed) {
++		char line[LILAC_V771_FGMEMIF_LINE_MAX];
++		(void)lilac_v771_fgmemif_format_line(&fState, line);
++		IOLog("%s\n", line);
++	}
++	publishProperties();
++	return true;
++}
++
++bool
++LilacPmicFgMemifService::start(IOService *provider)
++{
++	if (!IOService::start(provider)) return false;
++	if (fState.bypassed || fState.stopped || !fSpmiReady) return true;
++	fLoop = IOWorkLoop::workLoop();
++	fTimer = IOTimerEventSource::timerEventSource(this, &LilacPmicFgMemifService::timerFired);
++	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
++		fRunning = true;
++		fTimer->setTimeoutMS(LILAC_V771_FGMEMIF_FIRST_POLL_MS);
++	}
++	return true;
++}
++
++void
++LilacPmicFgMemifService::timerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	auto *self = OSDynamicCast(LilacPmicFgMemifService, owner);
++	if (!self || !self->fRunning) return;
++	auto rc = lilac_v771_fgmemif_poll_step(&self->fState, &self->fOps, nullptr);
++	char line[LILAC_V771_FGMEMIF_LINE_MAX];
++	if (rc == LILAC_V771_FGMEMIF_OK) {
++		self->publishProperties();
++		if (lilac_v771_fgmemif_should_log(&self->fState)) {
++			(void)lilac_v771_fgmemif_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V771_FGMEMIF_NO_VALID) {
++		self->publishProperties();
++		if (!self->fFirstErrorLogged) {
++			self->fFirstErrorLogged = true;
++			(void)lilac_v771_fgmemif_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V771_FGMEMIF_STOPPED) {
++		self->fRunning = false;
++		self->publishProperties();
++		(void)lilac_v771_fgmemif_format_line(&self->fState, line);
++		IOLog("%s\n", line);
++		return;
++	}
++	sender->setTimeoutMS(LILAC_V771_FGMEMIF_POLL_MS);
++}
++
++IOReturn
++LilacPmicFgMemifService::stopPolling(OSObject *owner, void *, void *, void *, void *)
++{
++	auto *self = OSDynamicCast(LilacPmicFgMemifService, owner);
++	if (!self) return kIOReturnBadArgument;
++	self->fRunning = false;
++	if (self->fTimer) { self->fTimer->cancelTimeout(); self->fTimer->disable(); }
++	return kIOReturnSuccess;
++}
++
++void
++LilacPmicFgMemifService::stop(IOService *provider)
++{
++	if (fLoop && fTimer) {
++		(void)fLoop->runAction(&LilacPmicFgMemifService::stopPolling, this);
++		fLoop->removeEventSource(fTimer);
++	}
++	IOService::stop(provider);
++}
++
++void
++LilacPmicFgMemifService::free(void)
++{
++	OSSafeReleaseNULL(fTimer);
++	OSSafeReleaseNULL(fLoop);
++	IOService::free();
++}
++
++IOReturn
++LilacPmicFgMemifService::setProperties(OSObject *)
++{
++	return kIOReturnUnsupported;
++}
++
+ static bool g_lilac_v740_periph_attached;
+ 
+ extern void lilac_v740_periph_services_attach(IOService *expert);
+@@ -5516,12 +5675,26 @@
+ 			ll->release();
+ 		}
+ 	}
++	uint32_t fgmemif_arg = 1u;
++	(void)PE_parse_boot_argn("sweetfgmemif", &fgmemif_arg, sizeof(fgmemif_arg));
++	bool fgmemif_en = (fgmemif_arg != 0u);
++	bool fgmemif_spmi_ok = fgmemif_en && (sweet_spmi_init() == 0);
++	bool fgmemif_ok = false;
++	if (auto fm = new LilacPmicFgMemifService) {
++		if (fm->initService(fgmemif_spmi_ok, fgmemif_en) &&
++		    fm->attach(expert) && fm->start(expert)) {
++			fm->registerService();
++			fgmemif_ok = true;
++		} else {
++			fm->release();
++		}
++	}
+ 	/* Split registration summary into two < 255 B IOLog calls to stay under XNU's 255 B cap. */
+ 	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u batif=%u dcin=%u chgr=%u rradc=%u pon=%u pdphy=%u wled=%u lpg=%u qnovo=%u misc=%u pmipon=%u smbmisc=%u otg=%u\n",
+ 	    dt_ok ? 1u : 0u, hap_ok ? 1u : 0u, rgb_ok ? 1u : 0u, hall_ok ? 1u : 0u,
+ 	    tsens_ok ? 1u : 0u, cpufreq_ok ? 1u : 0u, pwr_ok ? 1u : 0u, rtc_ok ? 1u : 0u, vreg_ok ? 1u : 0u,
+ 	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u, dcin_ok ? 1u : 0u, chgr_ok ? 1u : 0u, rradc_ok ? 1u : 0u, pon_ok ? 1u : 0u, pdphy_ok ? 1u : 0u, wled_ok ? 1u : 0u, lpg_ok ? 1u : 0u, qnovo_ok ? 1u : 0u, misc_ok ? 1u : 0u, pmipon_ok ? 1u : 0u, smbmisc_ok ? 1u : 0u, otg_ok ? 1u : 0u);
+-	IOLog("SWEET PERIPH V740B: pm8005gpio=%u adctm=%u lpglut=%u\n",
+-	    pm8005gpio_ok ? 1u : 0u, adctm_ok ? 1u : 0u, lpglut_ok ? 1u : 0u);
++	IOLog("SWEET PERIPH V740B: pm8005gpio=%u adctm=%u lpglut=%u fgmemif=%u\n",
++	    pm8005gpio_ok ? 1u : 0u, adctm_ok ? 1u : 0u, lpglut_ok ? 1u : 0u, fgmemif_ok ? 1u : 0u);
+ }
+ #endif /* SWEET */
+diff --git a/iokit/Kernel/arm/LilacPmicFgMemifCore.h b/iokit/Kernel/arm/LilacPmicFgMemifCore.h
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/LilacPmicFgMemifCore.h
+@@ -0,0 +1,370 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * v771 Non-Frozen Peripheral Prototype Core:
++ *   LilacPmicFgMemifService -- PMI8998 FG Gen3 MEMIF Peripheral
++ *   (qcom,pmi8998@2/qcom,qpnp-fg-gen3/qcom,fg-memif@4400; SID 2, base 0x4400, PPID 0x244)
++ *   Strictly Read-Only, Non-Arbitrated Revision, Peripheral ID, Real-Time Interrupt,
++ *   Arbitration/Interface/IMA Config & IMA Status SPMI Observer.
++ *   Architecture mirrors v770 hardened async timer-only SPMI observer (e2202f5f).
++ *
++ * Device-tree verified against repository assets/device-tree/dtb.img (lilac):
++ *   - Parent: /soc/qcom,spmi@800f000/qcom,pmi8998@2/qcom,qpnp-fg-gen3
++ *   - Node:   qcom,fg-memif@4400 (status = "okay", reg = <0x4400 0x100>,
++ *             interrupts = <0x02 0x44 0x00..0x02>,
++ *             interrupt-names = "ima-rdy", "mem-xcp", "dma-grant")
++ *   - Peripheral: SID 2, base 0x4400, size 0x100 -> PPID 0x244
++ *
++ * Register map & offsets verified against Qualcomm FG Gen3 (PMI8998) fg-reg.h / qpnp-fg-gen3.c:
++ *   PPID 0x244 (12 strictly read-only, non-arbitrated offsets = 12 allowed pairs):
++ *   - 0x00 REVISION1          (DIG_MINOR; standard QPNP read-only revision)
++ *   - 0x01 REVISION2          (DIG_MAJOR; standard QPNP read-only revision)
++ *   - 0x04 PERPH_TYPE         (standard QPNP peripheral type; accept any non-0x00/0xFF)
++ *   - 0x05 PERPH_SUBTYPE      (standard QPNP peripheral subtype; FG_MEM_INFO_PMI8998=0x0D; accept any non-0x00/0xFF)
++ *   - 0x10 MEM_IF_INT_RT_STS  (real-time interrupt status: ima-rdy/mem-xcp/dma-grant; strictly read-only)
++ *   - 0x40 MEM_IF_MEM_ARB_CFG (memory arbitration config; strictly read-only inspection)
++ *   - 0x50 MEM_IF_INTF_CFG    (memory interface config; strictly read-only inspection)
++ *   - 0x52 MEM_IF_IMA_CFG     (IMA config; strictly read-only inspection)
++ *   - 0x54 MEM_IF_IMA_OPR_STS (IMA operational status; strictly read-only)
++ *   - 0x55 MEM_IF_IMA_EXP_STS (IMA exception status; strictly read-only)
++ *   - 0x56 MEM_IF_IMA_HW_STS  (IMA hardware status; strictly read-only)
++ *   - 0x5F MEM_IF_IMA_ERR_STS (IMA error status; strictly read-only)
++ *
++ * Safety invariants:
++ *   1. 100% READ-ONLY SPMI OBSERVER: zero write callbacks; only sweet_spmi_read_ppid().
++ *   2. Strict 1-PPID / 12-address allowlist (0x244 x 12 offsets = 12 pairs);
++ *      ALL IRQ latch/clear/enable regs (0x11..0x1F), INTF_CTL (0x51), IMA_CTL (0x53),
++ *      reserved (0x57..0x5E), ALL SRAM ADDR/WR_DATA/RD_DATA (0x60..0x6F),
++ *      ALL DMA/SEC_ACCESS/TM regs (0x70..0xFF), and all other PPIDs are STRICTLY BLOCKED.
++ *      ZERO writes, ZERO arbitrated SRAM access.
++ *   3. Zero floating-point arithmetic.
++ *   4. Zero touches to frozen objects (0 / 1,107; SweetGPU.cpp, sweet_spmi.o &
++ *      xnu/lilac-current.patch untouched).
++ *   5. Boot-arg bypass: sweetfgmemif=0 disables SPMI probing and polling (0 reads).
++ *   6. 3 consecutive faults -> fail-closed (stopped=1, 0 further SPMI reads).
++ *   7. Mandatory async timer-only first SPMI read (1000ms first, 5000ms steady).
++ *   8. Single-line kernel telemetry log strictly < 180 bytes.
++ */
++#ifndef LILAC_PMIC_FGMEMIF_CORE_H
++#define LILAC_PMIC_FGMEMIF_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#if !defined(KERNEL) && !defined(XNU_KERNEL_PRIVATE)
++#include <stdio.h>
++#else
++#include <libkern/libkern.h>
++#endif
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++    LILAC_V771_PPID_PMI8998_FGMEMIF      = 0x244u, /* pmi8998@2 FG Gen3 MEMIF (base 0x4400) */
++
++    /* Strictly read-only, non-arbitrated offsets on PPID 0x244 */
++    LILAC_V771_FGMEMIF_REV1_OFF          = 0x00u, /* DIG_MINOR */
++    LILAC_V771_FGMEMIF_REV2_OFF          = 0x01u, /* DIG_MAJOR */
++    LILAC_V771_FGMEMIF_PERPH_TYPE_OFF    = 0x04u,
++    LILAC_V771_FGMEMIF_SUBTYPE_OFF       = 0x05u,
++    LILAC_V771_FGMEMIF_RT_STS_OFF        = 0x10u, /* MEM_IF_INT_RT_STS */
++    LILAC_V771_FGMEMIF_ARB_CFG_OFF       = 0x40u, /* MEM_IF_MEM_ARB_CFG */
++    LILAC_V771_FGMEMIF_INTF_CFG_OFF      = 0x50u, /* MEM_IF_INTF_CFG */
++    LILAC_V771_FGMEMIF_IMA_CFG_OFF       = 0x52u, /* MEM_IF_IMA_CFG */
++    LILAC_V771_FGMEMIF_IMA_OPR_STS_OFF   = 0x54u, /* MEM_IF_IMA_OPR_STS */
++    LILAC_V771_FGMEMIF_IMA_EXP_STS_OFF   = 0x55u, /* MEM_IF_IMA_EXP_STS */
++    LILAC_V771_FGMEMIF_IMA_HW_STS_OFF    = 0x56u, /* MEM_IF_IMA_HW_STS */
++    LILAC_V771_FGMEMIF_IMA_ERR_STS_OFF   = 0x5Fu, /* MEM_IF_IMA_ERR_STS */
++
++    /* Cadence & bounds */
++    LILAC_V771_FGMEMIF_FIRST_POLL_MS     = 1000u,
++    LILAC_V771_FGMEMIF_POLL_MS           = 5000u,
++    LILAC_V771_FGMEMIF_LOG_EVERY_N       = 6u,
++    LILAC_V771_FGMEMIF_MAX_STREAK        = 3u,
++    LILAC_V771_FGMEMIF_LINE_MAX          = 180u
++};
++
++enum lilac_v771_fgmemif_rc {
++    LILAC_V771_FGMEMIF_OK       = 0,
++    LILAC_V771_FGMEMIF_BYPASSED = 1,
++    LILAC_V771_FGMEMIF_NO_VALID = -1,
++    LILAC_V771_FGMEMIF_STOPPED  = -4
++};
++
++struct lilac_v771_fgmemif_ops {
++    int (*spmi_read)(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out);
++};
++
++struct lilac_v771_fgmemif_sample {
++    uint8_t dig_min;
++    uint8_t dig_maj;
++    uint8_t ptype;
++    uint8_t psub;
++    uint8_t rt_sts;
++    uint8_t arb_cfg;
++    uint8_t intf_cfg;
++    uint8_t ima_cfg;
++    uint8_t ima_opr;
++    uint8_t ima_exp;
++    uint8_t ima_hw;
++    uint8_t ima_err;
++    bool    valid;
++};
++
++struct lilac_v771_fgmemif_state {
++    bool     bypassed;
++    bool     stopped;
++    bool     has_valid;
++    uint8_t  diag_stage;
++    uint32_t bad_streak;
++    uint32_t poll_ok;
++    uint32_t invalid_samples;
++    uint32_t oob_samples;
++    uint32_t last_logged_poll;
++    uint32_t prev_ctrl_sig;
++    struct lilac_v771_fgmemif_sample sample;
++};
++
++static inline bool
++lilac_v771_fgmemif_ppid_allowed(uint32_t ppid)
++{
++    return ppid == LILAC_V771_PPID_PMI8998_FGMEMIF;
++}
++
++static inline bool
++lilac_v771_fgmemif_reg_allowed(uint32_t ppid, uint32_t off)
++{
++    if (!lilac_v771_fgmemif_ppid_allowed(ppid)) return false;
++    return off == LILAC_V771_FGMEMIF_REV1_OFF ||
++           off == LILAC_V771_FGMEMIF_REV2_OFF ||
++           off == LILAC_V771_FGMEMIF_PERPH_TYPE_OFF ||
++           off == LILAC_V771_FGMEMIF_SUBTYPE_OFF ||
++           off == LILAC_V771_FGMEMIF_RT_STS_OFF ||
++           off == LILAC_V771_FGMEMIF_ARB_CFG_OFF ||
++           off == LILAC_V771_FGMEMIF_INTF_CFG_OFF ||
++           off == LILAC_V771_FGMEMIF_IMA_CFG_OFF ||
++           off == LILAC_V771_FGMEMIF_IMA_OPR_STS_OFF ||
++           off == LILAC_V771_FGMEMIF_IMA_EXP_STS_OFF ||
++           off == LILAC_V771_FGMEMIF_IMA_HW_STS_OFF ||
++           off == LILAC_V771_FGMEMIF_IMA_ERR_STS_OFF;
++}
++
++static inline int
++lilac_v771_fgmemif_safe_read(const struct lilac_v771_fgmemif_ops *ops, void *ctx,
++                             uint32_t ppid, uint32_t off, uint8_t *out)
++{
++    if (!ops || !ops->spmi_read || !out) return -1;
++    if (!lilac_v771_fgmemif_reg_allowed(ppid, off)) return -1;
++    return ops->spmi_read(ctx, ppid, off, out);
++}
++
++static inline void
++lilac_v771_fgmemif_init(struct lilac_v771_fgmemif_state *st, bool enabled)
++{
++    if (!st) return;
++    memset(st, 0, sizeof(*st));
++    st->bypassed = !enabled;
++}
++
++static inline uint8_t
++lilac_v771_fgmemif_read_sample(const struct lilac_v771_fgmemif_ops *ops, void *ctx,
++                               struct lilac_v771_fgmemif_sample *out)
++{
++    uint8_t ptype = 0u, psub = 0u, dmin = 0u, dmaj = 0u;
++    uint8_t rt = 0u, arb = 0u, intf = 0u, imac = 0u;
++    uint8_t opr = 0u, exp = 0u, hw = 0u, err = 0u;
++
++    if (!out) return 1u;
++    memset(out, 0, sizeof(*out));
++
++    if (lilac_v771_fgmemif_safe_read(ops, ctx, LILAC_V771_PPID_PMI8998_FGMEMIF,
++                                     LILAC_V771_FGMEMIF_PERPH_TYPE_OFF, &ptype) != 0 ||
++        lilac_v771_fgmemif_safe_read(ops, ctx, LILAC_V771_PPID_PMI8998_FGMEMIF,
++                                     LILAC_V771_FGMEMIF_SUBTYPE_OFF, &psub) != 0 ||
++        lilac_v771_fgmemif_safe_read(ops, ctx, LILAC_V771_PPID_PMI8998_FGMEMIF,
++                                     LILAC_V771_FGMEMIF_REV1_OFF, &dmin) != 0 ||
++        lilac_v771_fgmemif_safe_read(ops, ctx, LILAC_V771_PPID_PMI8998_FGMEMIF,
++                                     LILAC_V771_FGMEMIF_REV2_OFF, &dmaj) != 0) {
++        return 1u;
++    }
++    if (ptype == 0x00u || ptype == 0xFFu || psub == 0x00u || psub == 0xFFu) {
++        out->ptype = ptype;
++        out->psub = psub;
++        return 2u;
++    }
++    if (lilac_v771_fgmemif_safe_read(ops, ctx, LILAC_V771_PPID_PMI8998_FGMEMIF,
++                                     LILAC_V771_FGMEMIF_RT_STS_OFF, &rt) != 0 ||
++        lilac_v771_fgmemif_safe_read(ops, ctx, LILAC_V771_PPID_PMI8998_FGMEMIF,
++                                     LILAC_V771_FGMEMIF_ARB_CFG_OFF, &arb) != 0) {
++        return 3u;
++    }
++    if (lilac_v771_fgmemif_safe_read(ops, ctx, LILAC_V771_PPID_PMI8998_FGMEMIF,
++                                     LILAC_V771_FGMEMIF_INTF_CFG_OFF, &intf) != 0 ||
++        lilac_v771_fgmemif_safe_read(ops, ctx, LILAC_V771_PPID_PMI8998_FGMEMIF,
++                                     LILAC_V771_FGMEMIF_IMA_CFG_OFF, &imac) != 0 ||
++        lilac_v771_fgmemif_safe_read(ops, ctx, LILAC_V771_PPID_PMI8998_FGMEMIF,
++                                     LILAC_V771_FGMEMIF_IMA_OPR_STS_OFF, &opr) != 0 ||
++        lilac_v771_fgmemif_safe_read(ops, ctx, LILAC_V771_PPID_PMI8998_FGMEMIF,
++                                     LILAC_V771_FGMEMIF_IMA_EXP_STS_OFF, &exp) != 0 ||
++        lilac_v771_fgmemif_safe_read(ops, ctx, LILAC_V771_PPID_PMI8998_FGMEMIF,
++                                     LILAC_V771_FGMEMIF_IMA_HW_STS_OFF, &hw) != 0 ||
++        lilac_v771_fgmemif_safe_read(ops, ctx, LILAC_V771_PPID_PMI8998_FGMEMIF,
++                                     LILAC_V771_FGMEMIF_IMA_ERR_STS_OFF, &err) != 0) {
++        return 4u;
++    }
++    if (rt == 0xFFu && arb == 0xFFu && intf == 0xFFu && imac == 0xFFu &&
++        opr == 0xFFu && exp == 0xFFu && hw == 0xFFu && err == 0xFFu) {
++        return 5u;
++    }
++
++    out->dig_min  = dmin;
++    out->dig_maj  = dmaj;
++    out->ptype    = ptype;
++    out->psub     = psub;
++    out->rt_sts   = rt;
++    out->arb_cfg  = arb;
++    out->intf_cfg = intf;
++    out->ima_cfg  = imac;
++    out->ima_opr  = opr;
++    out->ima_exp  = exp;
++    out->ima_hw   = hw;
++    out->ima_err  = err;
++    out->valid    = true;
++    return 0u;
++}
++
++static inline uint32_t
++lilac_v771_fgmemif_fnv1a_byte(uint32_t h, uint8_t b)
++{
++    h ^= (uint32_t)b;
++    h *= 16777619u;
++    return h;
++}
++
++static inline uint32_t
++lilac_v771_fgmemif_compute_ctrl_sig(const struct lilac_v771_fgmemif_sample *s)
++{
++    uint32_t h = 2166136261u;
++    if (!s || !s->valid) return 0u;
++    h = lilac_v771_fgmemif_fnv1a_byte(h, s->dig_min);
++    h = lilac_v771_fgmemif_fnv1a_byte(h, s->dig_maj);
++    h = lilac_v771_fgmemif_fnv1a_byte(h, s->ptype);
++    h = lilac_v771_fgmemif_fnv1a_byte(h, s->psub);
++    h = lilac_v771_fgmemif_fnv1a_byte(h, s->rt_sts);
++    h = lilac_v771_fgmemif_fnv1a_byte(h, s->arb_cfg);
++    h = lilac_v771_fgmemif_fnv1a_byte(h, s->intf_cfg);
++    h = lilac_v771_fgmemif_fnv1a_byte(h, s->ima_cfg);
++    h = lilac_v771_fgmemif_fnv1a_byte(h, s->ima_opr);
++    h = lilac_v771_fgmemif_fnv1a_byte(h, s->ima_exp);
++    h = lilac_v771_fgmemif_fnv1a_byte(h, s->ima_hw);
++    h = lilac_v771_fgmemif_fnv1a_byte(h, s->ima_err);
++    return h;
++}
++
++static inline enum lilac_v771_fgmemif_rc
++lilac_v771_fgmemif_poll_step(struct lilac_v771_fgmemif_state *st,
++                             const struct lilac_v771_fgmemif_ops *ops,
++                             void *ctx)
++{
++    struct lilac_v771_fgmemif_sample s;
++    uint8_t stage = 0u;
++    if (!st) return LILAC_V771_FGMEMIF_NO_VALID;
++    if (st->bypassed) return LILAC_V771_FGMEMIF_BYPASSED;
++    if (st->stopped) return LILAC_V771_FGMEMIF_STOPPED;
++    if (!ops || !ops->spmi_read) {
++        st->diag_stage = 1u;
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V771_FGMEMIF_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V771_FGMEMIF_STOPPED;
++        }
++        return LILAC_V771_FGMEMIF_NO_VALID;
++    }
++
++    stage = lilac_v771_fgmemif_read_sample(ops, ctx, &s);
++    st->diag_stage = stage;
++    if (stage != 0u) {
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V771_FGMEMIF_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V771_FGMEMIF_STOPPED;
++        }
++        return LILAC_V771_FGMEMIF_NO_VALID;
++    }
++
++    st->prev_ctrl_sig = lilac_v771_fgmemif_compute_ctrl_sig(&st->sample);
++    st->sample = s;
++    st->bad_streak = 0u;
++    st->has_valid = true;
++    st->poll_ok++;
++    return LILAC_V771_FGMEMIF_OK;
++}
++
++static inline bool
++lilac_v771_fgmemif_should_log(const struct lilac_v771_fgmemif_state *st)
++{
++    if (!st || st->bypassed || st->stopped || !st->has_valid) return false;
++    if (st->poll_ok == 1u) return true;
++    if (lilac_v771_fgmemif_compute_ctrl_sig(&st->sample) != st->prev_ctrl_sig) return true;
++    if (st->poll_ok >= st->last_logged_poll + LILAC_V771_FGMEMIF_LOG_EVERY_N) return true;
++    return false;
++}
++
++static inline size_t
++lilac_v771_fgmemif_format_line(struct lilac_v771_fgmemif_state *st,
++                               char out[LILAC_V771_FGMEMIF_LINE_MAX])
++{
++    int n = 0;
++    if (!st || !out) return 0u;
++    if (st->bypassed) {
++        n = snprintf(out, LILAC_V771_FGMEMIF_LINE_MAX,
++                     "SWEET FGMEMIF V771: bypassed=1 arg=sweetfgmemif=0");
++    } else if (st->stopped) {
++        n = snprintf(out, LILAC_V771_FGMEMIF_LINE_MAX,
++                     "SWEET FGMEMIF V771: stopped=1 streak=%u inv=%u oob=%u d=%u",
++                     (unsigned)st->bad_streak,
++                     (unsigned)st->invalid_samples,
++                     (unsigned)st->oob_samples,
++                     (unsigned)st->diag_stage);
++    } else if (!st->has_valid) {
++        n = snprintf(out, LILAC_V771_FGMEMIF_LINE_MAX,
++                     "SWEET FGMEMIF V771: ok=0 err=no_valid_fgmemif d=%u",
++                     (unsigned)st->diag_stage);
++    } else {
++        n = snprintf(out, LILAC_V771_FGMEMIF_LINE_MAX,
++                     "SWEET FGMEMIF V771: ok=1 id=%02x/%02x rev=%u.%u rt=%02x arb=%02x cfg=%02x/%02x ima=%02x/%02x/%02x/%02x p=%u d=%u",
++                     (unsigned)st->sample.ptype,
++                     (unsigned)st->sample.psub,
++                     (unsigned)st->sample.dig_maj,
++                     (unsigned)st->sample.dig_min,
++                     (unsigned)st->sample.rt_sts,
++                     (unsigned)st->sample.arb_cfg,
++                     (unsigned)st->sample.intf_cfg,
++                     (unsigned)st->sample.ima_cfg,
++                     (unsigned)st->sample.ima_opr,
++                     (unsigned)st->sample.ima_exp,
++                     (unsigned)st->sample.ima_hw,
++                     (unsigned)st->sample.ima_err,
++                     (unsigned)st->poll_ok,
++                     (unsigned)st->diag_stage);
++        st->last_logged_poll = st->poll_ok;
++    }
++    if (n < 0) {
++        out[0] = '\0';
++        return 0u;
++    }
++    if ((size_t)n >= LILAC_V771_FGMEMIF_LINE_MAX) {
++        out[LILAC_V771_FGMEMIF_LINE_MAX - 1u] = '\0';
++        return LILAC_V771_FGMEMIF_LINE_MAX - 1u;
++    }
++    return (size_t)n;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* LILAC_PMIC_FGMEMIF_CORE_H */
+diff --git a/iokit/Kernel/arm/test_v771_fgmemif_proto.cpp b/iokit/Kernel/arm/test_v771_fgmemif_proto.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/test_v771_fgmemif_proto.cpp
+@@ -0,0 +1,243 @@
++// SPDX-License-Identifier: BSD-2-Clause
++// Host unit tests for v771 PMI8998 FG Gen3 MEMIF Peripheral (PPID 0x244)
++// Strictly Read-Only, Non-Arbitrated SPMI Observer (LilacPmicFgMemifCore.h).
++#include "LilacPmicFgMemifCore.h"
++
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <utility>
++
++static int g_pass = 0;
++static int g_fail = 0;
++
++#define CHECK(cond)                                                          \
++    do {                                                                     \
++        if (cond) {                                                          \
++            g_pass++;                                                        \
++        } else {                                                             \
++            g_fail++;                                                        \
++            std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond);    \
++        }                                                                    \
++    } while (0)
++
++struct MockFgMemifSpmi {
++    std::map<std::pair<uint32_t, uint32_t>, uint8_t> regs;
++    std::map<std::pair<uint32_t, uint32_t>, int> fail_rc;
++    uint32_t reads = 0;
++    uint32_t writes = 0; /* Hardware safety invariant: MUST remain 0 */
++    uint32_t disallowed_reads = 0;
++
++    void set_nominal() {
++        regs.clear();
++        fail_rc.clear();
++        regs[{0x244u, 0x00u}] = 0x01u; /* DIG_MINOR */
++        regs[{0x244u, 0x01u}] = 0x02u; /* DIG_MAJOR */
++        regs[{0x244u, 0x04u}] = 0x20u; /* PERPH_TYPE */
++        regs[{0x244u, 0x05u}] = 0x0Du; /* PERPH_SUBTYPE (FG_MEM_INFO_PMI8998) */
++        regs[{0x244u, 0x10u}] = 0x01u; /* MEM_IF_INT_RT_STS */
++        regs[{0x244u, 0x40u}] = 0x00u; /* MEM_IF_MEM_ARB_CFG */
++        regs[{0x244u, 0x50u}] = 0x00u; /* MEM_IF_INTF_CFG */
++        regs[{0x244u, 0x52u}] = 0x00u; /* MEM_IF_IMA_CFG */
++        regs[{0x244u, 0x54u}] = 0x00u; /* MEM_IF_IMA_OPR_STS */
++        regs[{0x244u, 0x55u}] = 0x00u; /* MEM_IF_IMA_EXP_STS */
++        regs[{0x244u, 0x56u}] = 0x00u; /* MEM_IF_IMA_HW_STS */
++        regs[{0x244u, 0x5Fu}] = 0x00u; /* MEM_IF_IMA_ERR_STS */
++    }
++};
++
++static int mock_spmi_read(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out) {
++    auto *m = static_cast<MockFgMemifSpmi *>(ctx);
++    if (!m || !out) return -1;
++    if (!lilac_v771_fgmemif_reg_allowed(ppid, off)) {
++        m->disallowed_reads++;
++        return -99;
++    }
++    m->reads++;
++    auto key = std::make_pair(ppid, off);
++    auto fit = m->fail_rc.find(key);
++    if (fit != m->fail_rc.end()) return fit->second;
++    auto rit = m->regs.find(key);
++    if (rit == m->regs.end()) return -2;
++    *out = rit->second;
++    return 0;
++}
++
++static void test_allowlist_boundaries() {
++    CHECK(lilac_v771_fgmemif_ppid_allowed(0x244u));
++    CHECK(!lilac_v771_fgmemif_ppid_allowed(0x243u));
++    CHECK(!lilac_v771_fgmemif_ppid_allowed(0x245u));
++    CHECK(!lilac_v771_fgmemif_ppid_allowed(0x240u)); /* FG BATT_SOC */
++    CHECK(!lilac_v771_fgmemif_ppid_allowed(0x241u)); /* FG BATT_INFO */
++    CHECK(!lilac_v771_fgmemif_ppid_allowed(0x3B0u)); /* v770 LPGLUT */
++    CHECK(!lilac_v771_fgmemif_ppid_allowed(0x034u)); /* v769 ADCTM */
++
++    int allowed_cnt = 0;
++    for (uint32_t off = 0x00u; off <= 0xFFu; ++off) {
++        bool exp = (off == 0x00u || off == 0x01u || off == 0x04u ||
++                    off == 0x05u || off == 0x10u || off == 0x40u ||
++                    off == 0x50u || off == 0x52u || off == 0x54u ||
++                    off == 0x55u || off == 0x56u || off == 0x5Fu);
++        bool got = lilac_v771_fgmemif_reg_allowed(0x244u, off);
++        CHECK(got == exp);
++        if (got) allowed_cnt++;
++    }
++    CHECK(allowed_cnt == 12);
++    for (uint32_t off = 0x11u; off <= 0x1Fu; ++off) {
++        CHECK(!lilac_v771_fgmemif_reg_allowed(0x244u, off));
++    }
++    CHECK(!lilac_v771_fgmemif_reg_allowed(0x244u, 0x51u)); /* INTF_CTL blocked */
++    CHECK(!lilac_v771_fgmemif_reg_allowed(0x244u, 0x53u)); /* IMA_CTL blocked */
++    for (uint32_t off = 0x57u; off <= 0x5Eu; ++off) {
++        CHECK(!lilac_v771_fgmemif_reg_allowed(0x244u, off));
++    }
++    for (uint32_t off = 0x60u; off <= 0x6Fu; ++off) {
++        CHECK(!lilac_v771_fgmemif_reg_allowed(0x244u, off)); /* SRAM ADDR/WR/RD blocked */
++    }
++    for (uint32_t off = 0x70u; off <= 0xFFu; ++off) {
++        CHECK(!lilac_v771_fgmemif_reg_allowed(0x244u, off)); /* DMA/SEC/TM blocked */
++    }
++}
++
++static void test_nominal_and_cadence() {
++    MockFgMemifSpmi mock;
++    mock.set_nominal();
++    lilac_v771_fgmemif_ops ops{mock_spmi_read};
++    lilac_v771_fgmemif_state st;
++    lilac_v771_fgmemif_init(&st, true);
++    char line[LILAC_V771_FGMEMIF_LINE_MAX];
++
++    CHECK(LILAC_V771_FGMEMIF_FIRST_POLL_MS == 1000u);
++    CHECK(LILAC_V771_FGMEMIF_POLL_MS == 5000u);
++    CHECK(LILAC_V771_FGMEMIF_FIRST_POLL_MS < LILAC_V771_FGMEMIF_POLL_MS);
++
++    CHECK(lilac_v771_fgmemif_poll_step(&st, &ops, &mock) == LILAC_V771_FGMEMIF_OK);
++    CHECK(st.has_valid);
++    CHECK(st.poll_ok == 1u);
++    CHECK(st.diag_stage == 0u);
++    CHECK(st.sample.ptype == 0x20u);
++    CHECK(st.sample.psub == 0x0Du);
++    CHECK(st.sample.dig_maj == 2u);
++    CHECK(st.sample.dig_min == 1u);
++    CHECK(lilac_v771_fgmemif_should_log(&st));
++
++    size_t len = lilac_v771_fgmemif_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V771_FGMEMIF_LINE_MAX);
++    CHECK(std::strcmp(line,
++          "SWEET FGMEMIF V771: ok=1 id=20/0d rev=2.1 rt=01 arb=00 cfg=00/00 ima=00/00/00/00 p=1 d=0") == 0);
++
++    for (uint32_t p = 2u; p <= 6u; ++p) {
++        CHECK(lilac_v771_fgmemif_poll_step(&st, &ops, &mock) == LILAC_V771_FGMEMIF_OK);
++        CHECK(st.poll_ok == p);
++        CHECK(!lilac_v771_fgmemif_should_log(&st));
++    }
++    CHECK(lilac_v771_fgmemif_poll_step(&st, &ops, &mock) == LILAC_V771_FGMEMIF_OK);
++    CHECK(st.poll_ok == 7u);
++    CHECK(lilac_v771_fgmemif_should_log(&st));
++    len = lilac_v771_fgmemif_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V771_FGMEMIF_LINE_MAX);
++
++    /* Config/status change triggers immediate log & monotonic poll count */
++    mock.regs[{0x244u, 0x40u}] = 0x02u;
++    mock.regs[{0x244u, 0x50u}] = 0x10u;
++    mock.regs[{0x244u, 0x52u}] = 0x08u;
++    mock.regs[{0x244u, 0x54u}] = 0x04u;
++    mock.regs[{0x244u, 0x55u}] = 0x01u;
++    mock.regs[{0x244u, 0x56u}] = 0x03u;
++    mock.regs[{0x244u, 0x5Fu}] = 0x02u;
++    CHECK(lilac_v771_fgmemif_poll_step(&st, &ops, &mock) == LILAC_V771_FGMEMIF_OK);
++    CHECK(st.poll_ok == 8u);
++    CHECK(lilac_v771_fgmemif_should_log(&st));
++    len = lilac_v771_fgmemif_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V771_FGMEMIF_LINE_MAX);
++    CHECK(std::strcmp(line,
++          "SWEET FGMEMIF V771: ok=1 id=20/0d rev=2.1 rt=01 arb=02 cfg=10/08 ima=04/01/03/02 p=8 d=0") == 0);
++
++    CHECK(mock.writes == 0u);
++    CHECK(mock.disallowed_reads == 0u);
++}
++
++static void test_faults_and_fail_closed() {
++    MockFgMemifSpmi mock;
++    mock.set_nominal();
++    lilac_v771_fgmemif_ops ops{mock_spmi_read};
++    lilac_v771_fgmemif_state st;
++    lilac_v771_fgmemif_init(&st, true);
++    char line[LILAC_V771_FGMEMIF_LINE_MAX];
++
++    /* Bad ptype=0xFF -> stage 2 */
++    mock.regs[{0x244u, 0x04u}] = 0xFFu;
++    CHECK(lilac_v771_fgmemif_poll_step(&st, &ops, &mock) == LILAC_V771_FGMEMIF_NO_VALID);
++    CHECK(st.diag_stage == 2u);
++    CHECK(st.bad_streak == 1u);
++    CHECK(lilac_v771_fgmemif_format_line(&st, line) > 0u);
++    CHECK(std::strcmp(line, "SWEET FGMEMIF V771: ok=0 err=no_valid_fgmemif d=2") == 0);
++
++    /* All-0xFF bus stuck high -> stage 5 */
++    mock.set_nominal();
++    for (uint32_t off : {0x10u, 0x40u, 0x50u, 0x52u, 0x54u, 0x55u, 0x56u, 0x5Fu}) {
++        mock.regs[{0x244u, off}] = 0xFFu;
++    }
++    CHECK(lilac_v771_fgmemif_poll_step(&st, &ops, &mock) == LILAC_V771_FGMEMIF_NO_VALID);
++    CHECK(st.diag_stage == 5u);
++    CHECK(st.bad_streak == 2u);
++
++    /* 3rd consecutive fault on IMA status -> fail-closed stage 4 */
++    mock.set_nominal();
++    mock.fail_rc[{0x244u, 0x5Fu}] = -5;
++    CHECK(lilac_v771_fgmemif_poll_step(&st, &ops, &mock) == LILAC_V771_FGMEMIF_STOPPED);
++    CHECK(st.stopped);
++    CHECK(st.diag_stage == 4u);
++    CHECK(st.bad_streak == 3u);
++    size_t len = lilac_v771_fgmemif_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V771_FGMEMIF_LINE_MAX);
++    CHECK(std::strcmp(line, "SWEET FGMEMIF V771: stopped=1 streak=3 inv=3 oob=0 d=4") == 0);
++
++    /* Once stopped: 0 further SPMI reads */
++    uint32_t reads_before = mock.reads;
++    mock.set_nominal();
++    CHECK(lilac_v771_fgmemif_poll_step(&st, &ops, &mock) == LILAC_V771_FGMEMIF_STOPPED);
++    CHECK(mock.reads == reads_before);
++    CHECK(mock.writes == 0u);
++}
++
++static void test_bypass_and_null_guards() {
++    MockFgMemifSpmi mock;
++    mock.set_nominal();
++    lilac_v771_fgmemif_ops ops{mock_spmi_read};
++    lilac_v771_fgmemif_state st;
++    lilac_v771_fgmemif_init(&st, false);
++    char line[LILAC_V771_FGMEMIF_LINE_MAX];
++
++    CHECK(st.bypassed);
++    CHECK(lilac_v771_fgmemif_poll_step(&st, &ops, &mock) == LILAC_V771_FGMEMIF_BYPASSED);
++    CHECK(mock.reads == 0u);
++    CHECK(mock.writes == 0u);
++    CHECK(!lilac_v771_fgmemif_should_log(&st));
++    size_t len = lilac_v771_fgmemif_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V771_FGMEMIF_LINE_MAX);
++    CHECK(std::strcmp(line, "SWEET FGMEMIF V771: bypassed=1 arg=sweetfgmemif=0") == 0);
++
++    uint8_t dummy = 0u;
++    CHECK(lilac_v771_fgmemif_safe_read(&ops, &mock, 0x241u, 0x04u, &dummy) != 0);
++    CHECK(lilac_v771_fgmemif_safe_read(&ops, &mock, 0x244u, 0x51u, &dummy) != 0);
++    CHECK(lilac_v771_fgmemif_safe_read(&ops, &mock, 0x244u, 0x53u, &dummy) != 0);
++    CHECK(lilac_v771_fgmemif_safe_read(&ops, &mock, 0x244u, 0x60u, &dummy) != 0);
++    CHECK(lilac_v771_fgmemif_safe_read(&ops, &mock, 0x244u, 0x70u, &dummy) != 0);
++    CHECK(lilac_v771_fgmemif_safe_read(nullptr, &mock, 0x244u, 0x04u, &dummy) != 0);
++    CHECK(lilac_v771_fgmemif_safe_read(&ops, &mock, 0x244u, 0x04u, nullptr) != 0);
++    CHECK(lilac_v771_fgmemif_poll_step(nullptr, &ops, &mock) == LILAC_V771_FGMEMIF_NO_VALID);
++    CHECK(lilac_v771_fgmemif_format_line(nullptr, line) == 0u);
++    CHECK(lilac_v771_fgmemif_format_line(&st, nullptr) == 0u);
++    CHECK(mock.reads == 0u);
++    CHECK(mock.disallowed_reads == 0u);
++}
++
++int main() {
++    test_allowlist_boundaries();
++    test_nominal_and_cadence();
++    test_faults_and_fail_closed();
++    test_bypass_and_null_guards();
++    std::printf("test_v771_fgmemif_proto: pass=%d fail=%d writes=0\n", g_pass, g_fail);
++    return g_fail == 0 ? 0 : 1;
++}
