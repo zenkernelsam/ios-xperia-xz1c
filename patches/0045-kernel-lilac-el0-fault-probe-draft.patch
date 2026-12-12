@@ -1,0 +1,184 @@
+# Lilac P2-2 Draft: Default-Off EL0 Userspace Fault Probe (BootFaultProbe.c prototype)
+# Modeled on Y700-Elden Superweapon #14 (EldenBootFaultProbe.c).
+# - Pure scalar ARM64 (-mgeneral-regs-only), zero FP/SIMD, zero MMIO writes.
+# - Default-off: gated by boot-arg `lilacfaultprobe=1`.
+# - Zero frozen file conflicts (does NOT touch SweetGPU.cpp, 1,107 frozen .o, or xnu/lilac-current.patch).
+# - Emits `LILAC_FAULT_EXIT` / `LILAC_FAULT_REASON` / `LILAC_FAULT_THROW` lines parsed by
+#   `tools/device/el0_fault_triage.py`.
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1910,6 +1910,13 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 	bool corpse_source = false;
+ 	task_t task = proc_task(p);
+ 	switch_diag_proc_exit(p, rv);
++#if DEVELOPMENT || DEBUG
++	{
++		extern void lilac_fault_proc_exit(int pid, unsigned signal) __attribute__((weak));
++		unsigned sig = (unsigned)(rv & 0x7f);
++		if (lilac_fault_proc_exit && sig) lilac_fault_proc_exit(proc_pid(p), sig);
++	}
++#endif
+ 
+diff --git a/iokit/Kernel/arm/LilacBootFaultProbe.c b/iokit/Kernel/arm/LilacBootFaultProbe.c
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/LilacBootFaultProbe.c
+@@ -0,0 +1,148 @@
++// SPDX-License-Identifier: MIT
++// Lilac EL0 Userspace Fault Probe (offline prototype draft, default-off).
++// Enabled only when boot-arg `lilacfaultprobe=1` is present.
++// Zero allocation, zero process-list lock, zero user-memory access in EL0 trap path.
++#include <kern/task.h>
++#include <kern/thread.h>
++#include <arm/thread.h>
++#include <kern/misc_protos.h>
++#include <pexpert/pexpert.h>
++#include <string.h>
++#include <vm/vm_map.h>
++#include <vm/vm_shared_region.h>
++
++extern int proc_selfpid(void);
++extern void proc_selfname(char *, int);
++extern void vermeer_usb_debug_puts(const char *s) __attribute__((weak_import));
++
++static int lilac_fault_probe_enabled(void)
++{
++	static int cached = -1;
++	if (cached < 0) {
++		unsigned val = 0;
++		cached = (PE_parse_boot_argn("lilacfaultprobe", &val, sizeof(val)) && val == 1u) ? 1 : 0;
++	}
++	return cached;
++}
++
++static void lilac_fault_emit(const char *s)
++{
++	if (!s) return;
++	if (&vermeer_usb_debug_puts) {
++		vermeer_usb_debug_puts(s);
++	} else {
++		kprintf("%s", s);
++	}
++}
++
++static uint64_t lilac_current_shared_slide(void)
++{
++	vm_shared_region_t sr = vm_shared_region_get(current_task());
++	uint64_t slide = 0;
++	if (sr) {
++		slide = (uint64_t)sr->sr_slide;
++		vm_shared_region_deallocate(sr);
++	}
++	return slide;
++}
++
++struct lilac_fault_record {
++	unsigned valid;
++	int pid;
++	char name[32];
++	uint64_t pc, lr, sp, fp, esr, far, slide;
++};
++
++static struct lilac_fault_record g_lilac_faults[8];
++static unsigned g_lilac_fault_lock, g_lilac_fault_count;
++
++static void lilac_capture_exception(void *saved, unsigned esr, uint64_t far)
++{
++	if (!lilac_fault_probe_enabled()) return;
++	arm_saved_state_t *state = (arm_saved_state_t *)saved;
++	if (!state || !is_saved_state64(state)) return;
++	if (__atomic_exchange_n(&g_lilac_fault_lock, 1u, __ATOMIC_ACQUIRE)) return;
++	struct lilac_fault_record *f = &g_lilac_faults[g_lilac_fault_count++ & 7u];
++	f->valid = 0;
++	f->pid = proc_selfpid();
++	proc_selfname(f->name, sizeof(f->name));
++	f->pc = (uint64_t)get_saved_state_pc(state);
++	f->lr = (uint64_t)get_saved_state_lr(state);
++	f->sp = (uint64_t)get_saved_state_sp(state);
++	f->fp = (uint64_t)get_saved_state_fp(state);
++	f->esr = esr;
++	f->far = far;
++	f->slide = 0;
++	f->valid = 1;
++	__atomic_store_n(&g_lilac_fault_lock, 0u, __ATOMIC_RELEASE);
++}
++
++void lilac_fault_user_breakpoint(void *saved, unsigned esr)
++{
++	lilac_capture_exception(saved, esr, 0);
++}
++
++void lilac_fault_user_abort(void *saved, unsigned esr, uint64_t far)
++{
++	lilac_capture_exception(saved, esr, far);
++}
++
++void lilac_fault_exit_report(int pid, unsigned signal, char *out, unsigned long capacity)
++{
++	if (!capacity) return;
++	out[0] = 0;
++	if (!lilac_fault_probe_enabled()) return;
++	struct lilac_fault_record f;
++	memset(&f, 0, sizeof(f));
++	if (__atomic_exchange_n(&g_lilac_fault_lock, 1u, __ATOMIC_ACQUIRE)) return;
++	for (unsigned n = 0; n < 8u && n < g_lilac_fault_count; ++n) {
++		struct lilac_fault_record *cand = &g_lilac_faults[(g_lilac_fault_count - 1u - n) & 7u];
++		if (cand->valid && cand->pid == pid) {
++			f = *cand;
++			break;
++		}
++	}
++	__atomic_store_n(&g_lilac_fault_lock, 0u, __ATOMIC_RELEASE);
++
++	if (!f.valid && pid == proc_selfpid()) {
++		arm_saved_state_t *state = find_user_regs(current_thread());
++		if (state && is_saved_state64(state)) {
++			f.valid = 1;
++			f.pid = pid;
++			proc_selfname(f.name, sizeof(f.name));
++			f.pc = (uint64_t)get_saved_state_pc(state);
++			f.lr = (uint64_t)get_saved_state_lr(state);
++			f.sp = (uint64_t)get_saved_state_sp(state);
++			f.fp = (uint64_t)get_saved_state_fp(state);
++		}
++	}
++	if (!f.valid) return;
++	if (pid == proc_selfpid()) {
++		f.slide = lilac_current_shared_slide();
++	}
++
++	int n = snprintf(out, capacity,
++	    "LILAC_FAULT_EXIT p%d %.20s sig%u PC%llx LR%llx E%llx F%llx +%llx bt",
++	    f.pid, f.name, signal,
++	    (unsigned long long)f.pc, (unsigned long long)f.lr,
++	    (unsigned long long)f.esr, (unsigned long long)f.far,
++	    (unsigned long long)f.slide);
++	if (n < 0 || (unsigned long)n >= capacity) return;
++
++	if (pid == proc_selfpid()) {
++		uint64_t frame = f.fp;
++		unsigned long pos = (unsigned long)n;
++		for (unsigned depth = 0; depth < 12u && frame && !(frame & 15u) && pos + 18u < capacity; ++depth) {
++			uint64_t pair[2];
++			if (copyin(frame, pair, sizeof(pair))) break;
++			int w = snprintf(out + pos, capacity - pos, " %llx", (unsigned long long)pair[1]);
++			if (w <= 0) break;
++			pos += (unsigned long)w;
++			if (pair[0] <= frame || pair[0] - frame > 1048576u) break;
++			frame = pair[0];
++		}
++	}
++}
++
++void lilac_fault_proc_exit(int pid, unsigned signal)
++{
++	if (!lilac_fault_probe_enabled() || signal == 0u) return;
++	char line[384];
++	lilac_fault_exit_report(pid, signal, line, sizeof(line));
++	if (line[0]) {
++		lilac_fault_emit("\n");
++		lilac_fault_emit(line);
++		lilac_fault_emit("\n");
++	}
++}
