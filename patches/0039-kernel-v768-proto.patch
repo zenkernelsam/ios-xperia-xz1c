@@ -1,0 +1,824 @@
+# v768 Patch 0039 (Offline Track B): PM8005 GPIO Peripherals (qcom,pm8005@4/gpios/gpio@c000 & gpio@c100, PPIDs 0x4C0 & 0x4C1) Strictly Read-Only SPMI Observer
+# Target base: v767 overlay (after 0001..0038)
+# Scope: iokit/Kernel/arm/LilacPmicPm8005GpioCore.h,
+#        iokit/Kernel/arm/LilacPeriphServices.cpp, iokit/Kernel/arm/test_v768_pm8005gpio_proto.cpp
+# Non-frozen rebuild targets: LilacPeriphServices.arm64.cpo
+# Frozen objects touched: ZERO (0 / 1,107; SweetGPU.cpp, sweet_spmi.o & xnu/lilac-current.patch untouched)
+# Hardware safety: 100% read-only SPMI observer (sweet_spmi_read_ppid EXT_READ, 0 writes);
+#                  2 PPIDs (0x4C0 gpio@c000, 0x4C1 gpio@c100; explicit status="okay"; disabled 0x4C2/0x4C3 blocked),
+#                  8-address read-only allowlist per PPID (0x04,0x05,0x08,0x10,0x40,0x41,0x42,0x46 = 16 pairs);
+#                  strictly blocks ALL IRQ latch/clear/enable (0x11..0x1F), ALL other config/output (0x43..0x45, 0x47..0xCF),
+#                  and ALL SEC_ACCESS/TM (0xD0..0xFF);
+#                  mandatory async timer-only first SPMI read (1000ms first, 5000ms steady);
+#                  sweetpm8005gpio=0 bypass; 3-fault fail-closed; SWEET PM8005GPIO V768 log < 180 B; 31/31 periph flags.
+
+diff --git a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPeriphServices.cpp
+index 121e7b5..1e91975 100644
+--- a/iokit/Kernel/arm/LilacPeriphServices.cpp
++++ b/iokit/Kernel/arm/LilacPeriphServices.cpp
+@@ -49,6 +49,7 @@
+ #include "LilacPmicPmiPonCore.h"
+ #include "LilacPmicSmbMiscCore.h"
+ #include "LilacPmicOtgCore.h"
++#include "LilacPmicPm8005GpioCore.h"
+ 
+ extern "C" {
+ int sweet_spmi_init(void);
+@@ -345,6 +346,14 @@ lilac_v767_otg_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
+ 	return sweet_spmi_read_ppid(ppid, off, out);
+ }
+ 
++/* Strictly 100% read-only SPMI observer accessor for PM8005 GPIOs (0 writes). */
++static int
++lilac_v768_pm8005gpio_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
++{
++	if (!out || !lilac_v768_pm8005gpio_reg_allowed(ppid, off)) return -1;
++	return sweet_spmi_read_ppid(ppid, off, out);
++}
++
+ class LilacHapticsService : public IOService {
+ 	OSDeclareDefaultStructors(LilacHapticsService);
+ public:
+@@ -4579,6 +4588,152 @@ LilacPmicOtgService::setProperties(OSObject *)
+ 	return kIOReturnUnsupported;
+ }
+ 
++class LilacPmicPm8005GpioService : public IOService {
++	OSDeclareDefaultStructors(LilacPmicPm8005GpioService);
++public:
++	bool initService(bool spmi_ready, bool enabled);
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++private:
++	struct lilac_v768_pm8005gpio_state fState;
++	struct lilac_v768_pm8005gpio_ops fOps;
++	IOWorkLoop *fLoop;
++	IOTimerEventSource *fTimer;
++	bool fSpmiReady;
++	bool fRunning;
++	bool fFirstErrorLogged;
++	void publishProperties(void);
++	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
++	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
++};
++
++OSDefineMetaClassAndStructors(LilacPmicPm8005GpioService, IOService);
++
++void
++LilacPmicPm8005GpioService::publishProperties(void)
++{
++	setProperty("bypassed", fState.bypassed);
++	setProperty("stopped", fState.stopped);
++	setProperty("diag-stage", (uint32_t)fState.diag_stage, 32);
++	setProperty("poll-ok", (uint32_t)fState.poll_ok, 32);
++	setProperty("invalid-samples", (uint32_t)fState.invalid_samples, 32);
++	setProperty("oob-samples", (uint32_t)fState.oob_samples, 32);
++	if (fState.sample.valid) {
++		setProperty("pm8005gpio-ptype", (uint32_t)fState.sample.g1.ptype, 32);
++		setProperty("pm8005gpio-psub", (uint32_t)fState.sample.g1.psub, 32);
++		setProperty("pm8005gpio-g1-status1", (uint32_t)fState.sample.g1.status1, 32);
++		setProperty("pm8005gpio-g1-mode", (uint32_t)fState.sample.g1.mode_ctl, 32);
++		setProperty("pm8005gpio-g1-en", (uint32_t)fState.sample.g1.en_ctl, 32);
++		setProperty("pm8005gpio-g2-status1", (uint32_t)fState.sample.g2.status1, 32);
++		setProperty("pm8005gpio-g2-mode", (uint32_t)fState.sample.g2.mode_ctl, 32);
++		setProperty("pm8005gpio-g2-en", (uint32_t)fState.sample.g2.en_ctl, 32);
++	}
++}
++
++bool
++LilacPmicPm8005GpioService::initService(bool spmi_ready, bool enabled)
++{
++	if (!IOService::init()) return false;
++	fSpmiReady = spmi_ready;
++	fOps.spmi_read = lilac_v768_pm8005gpio_spmi_read;
++	fLoop = nullptr;
++	fTimer = nullptr;
++	fRunning = false;
++	fFirstErrorLogged = false;
++	lilac_v768_pm8005gpio_init(&fState, enabled);
++	setName("pmic-pm8005gpio-observer");
++	setProperty("compatible", "qcom,pm8005-gpio-observer");
++	setProperty("first-poll-ms", (uint32_t)LILAC_V768_PM8005GPIO_FIRST_POLL_MS, 32);
++	setProperty("poll-ms", (uint32_t)LILAC_V768_PM8005GPIO_POLL_MS, 32);
++	if (fState.bypassed) {
++		char line[LILAC_V768_PM8005GPIO_LINE_MAX];
++		(void)lilac_v768_pm8005gpio_format_line(&fState, line);
++		IOLog("%s\n", line);
++	}
++	publishProperties();
++	return true;
++}
++
++bool
++LilacPmicPm8005GpioService::start(IOService *provider)
++{
++	if (!IOService::start(provider)) return false;
++	if (fState.bypassed || fState.stopped || !fSpmiReady) return true;
++	fLoop = IOWorkLoop::workLoop();
++	fTimer = IOTimerEventSource::timerEventSource(this, &LilacPmicPm8005GpioService::timerFired);
++	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
++		fRunning = true;
++		fTimer->setTimeoutMS(LILAC_V768_PM8005GPIO_FIRST_POLL_MS);
++	}
++	return true;
++}
++
++void
++LilacPmicPm8005GpioService::timerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	auto *self = OSDynamicCast(LilacPmicPm8005GpioService, owner);
++	if (!self || !self->fRunning) return;
++	auto rc = lilac_v768_pm8005gpio_poll_step(&self->fState, &self->fOps, nullptr);
++	char line[LILAC_V768_PM8005GPIO_LINE_MAX];
++	if (rc == LILAC_V768_PM8005GPIO_OK) {
++		self->publishProperties();
++		if (lilac_v768_pm8005gpio_should_log(&self->fState)) {
++			(void)lilac_v768_pm8005gpio_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V768_PM8005GPIO_NO_VALID) {
++		self->publishProperties();
++		if (!self->fFirstErrorLogged) {
++			self->fFirstErrorLogged = true;
++			(void)lilac_v768_pm8005gpio_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V768_PM8005GPIO_STOPPED) {
++		self->fRunning = false;
++		self->publishProperties();
++		(void)lilac_v768_pm8005gpio_format_line(&self->fState, line);
++		IOLog("%s\n", line);
++		return;
++	}
++	sender->setTimeoutMS(LILAC_V768_PM8005GPIO_POLL_MS);
++}
++
++IOReturn
++LilacPmicPm8005GpioService::stopPolling(OSObject *owner, void *, void *, void *, void *)
++{
++	auto *self = OSDynamicCast(LilacPmicPm8005GpioService, owner);
++	if (!self) return kIOReturnBadArgument;
++	self->fRunning = false;
++	if (self->fTimer) { self->fTimer->cancelTimeout(); self->fTimer->disable(); }
++	return kIOReturnSuccess;
++}
++
++void
++LilacPmicPm8005GpioService::stop(IOService *provider)
++{
++	if (fLoop && fTimer) {
++		(void)fLoop->runAction(&LilacPmicPm8005GpioService::stopPolling, this);
++		fLoop->removeEventSource(fTimer);
++	}
++	IOService::stop(provider);
++}
++
++void
++LilacPmicPm8005GpioService::free(void)
++{
++	OSSafeReleaseNULL(fTimer);
++	OSSafeReleaseNULL(fLoop);
++	IOService::free();
++}
++
++IOReturn
++LilacPmicPm8005GpioService::setProperties(OSObject *)
++{
++	return kIOReturnUnsupported;
++}
++
+ static bool g_lilac_v740_periph_attached;
+ 
+ extern void lilac_v740_periph_services_attach(IOService *expert);
+@@ -5008,9 +5163,23 @@ lilac_v740_periph_services_attach(IOService *expert)
+ 			ot->release();
+ 		}
+ 	}
+-	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u batif=%u dcin=%u chgr=%u rradc=%u pon=%u pdphy=%u wled=%u lpg=%u qnovo=%u misc=%u pmipon=%u smbmisc=%u otg=%u\n",
++	uint32_t pm8005gpio_arg = 1u;
++	(void)PE_parse_boot_argn("sweetpm8005gpio", &pm8005gpio_arg, sizeof(pm8005gpio_arg));
++	bool pm8005gpio_en = (pm8005gpio_arg != 0u);
++	bool pm8005gpio_spmi_ok = pm8005gpio_en && (sweet_spmi_init() == 0);
++	bool pm8005gpio_ok = false;
++	if (auto pg5 = new LilacPmicPm8005GpioService) {
++		if (pg5->initService(pm8005gpio_spmi_ok, pm8005gpio_en) &&
++		    pg5->attach(expert) && pg5->start(expert)) {
++			pg5->registerService();
++			pm8005gpio_ok = true;
++		} else {
++			pg5->release();
++		}
++	}
++	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u batif=%u dcin=%u chgr=%u rradc=%u pon=%u pdphy=%u wled=%u lpg=%u qnovo=%u misc=%u pmipon=%u smbmisc=%u otg=%u pm8005gpio=%u\n",
+ 	    dt_ok ? 1u : 0u, hap_ok ? 1u : 0u, rgb_ok ? 1u : 0u, hall_ok ? 1u : 0u,
+ 	    tsens_ok ? 1u : 0u, cpufreq_ok ? 1u : 0u, pwr_ok ? 1u : 0u, rtc_ok ? 1u : 0u, vreg_ok ? 1u : 0u,
+-	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u, dcin_ok ? 1u : 0u, chgr_ok ? 1u : 0u, rradc_ok ? 1u : 0u, pon_ok ? 1u : 0u, pdphy_ok ? 1u : 0u, wled_ok ? 1u : 0u, lpg_ok ? 1u : 0u, qnovo_ok ? 1u : 0u, misc_ok ? 1u : 0u, pmipon_ok ? 1u : 0u, smbmisc_ok ? 1u : 0u, otg_ok ? 1u : 0u);
++	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u, dcin_ok ? 1u : 0u, chgr_ok ? 1u : 0u, rradc_ok ? 1u : 0u, pon_ok ? 1u : 0u, pdphy_ok ? 1u : 0u, wled_ok ? 1u : 0u, lpg_ok ? 1u : 0u, qnovo_ok ? 1u : 0u, misc_ok ? 1u : 0u, pmipon_ok ? 1u : 0u, smbmisc_ok ? 1u : 0u, otg_ok ? 1u : 0u, pm8005gpio_ok ? 1u : 0u);
+ }
+ #endif /* SWEET */
+diff --git a/iokit/Kernel/arm/LilacPmicPm8005GpioCore.h b/iokit/Kernel/arm/LilacPmicPm8005GpioCore.h
+new file mode 100644
+index 0000000..b8f947e
+--- /dev/null
++++ b/iokit/Kernel/arm/LilacPmicPm8005GpioCore.h
+@@ -0,0 +1,362 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * v768 Non-Frozen Peripheral Prototype Core:
++ *   LilacPmicPm8005GpioService -- PM8005 GPIO Peripherals
++ *   (qcom,pm8005@4/gpios/gpio@c000 & gpio@c100; PPIDs 0x4C0 & 0x4C1)
++ *   Strictly Read-Only Status, Mode/VIN/Pull/Enable & Real-Time Interrupt SPMI Observer.
++ *   Architecture mirrors v767 hardened async timer-only SPMI observer (20d5528a).
++ *
++ * Device-tree verified against repository assets/device-tree/dtb.img (lilac):
++ *   - Parent: /soc/qcom,spmi@800f000/qcom,pm8005@4/gpios (compatible = "qcom,qpnp-pin", label = "pm8005-gpio")
++ *   - Node 1: .../gpios/gpio@c000 (reg = <0xc000 0x100>, qcom,pin-num = <1>, status = "okay") -> PPID 0x4C0
++ *   - Node 2: .../gpios/gpio@c100 (reg = <0xc100 0x100>, qcom,pin-num = <2>, status = "okay") -> PPID 0x4C1
++ *   - Disabled nodes STRICTLY BLOCKED: gpio@c200 (0x4C2, status = "disabled"), gpio@c300 (0x4C3, status = "disabled")
++ *
++ * Register map & bitfields verified against upstream Linux SPMI GPIO driver:
++ *   - https://github.com/torvalds/linux/blob/master/drivers/pinctrl/qcom/pinctrl-spmi-gpio.c
++ *   - https://android.googlesource.com/kernel/common/+/16b34e53eaadd/drivers/pinctrl/qcom/pinctrl-spmi-gpio.c
++ *   PPIDs 0x4C0 & 0x4C1 (8 strictly read-only offsets per PPID = 16 allowed pairs):
++ *   - 0x04 PERPH_TYPE      (PMIC_GPIO_TYPE = 0x10; validate non-0x00/0xFF)
++ *   - 0x05 PERPH_SUBTYPE   (PMIC_GPIO_SUBTYPE_*; validate non-0x00/0xFF)
++ *   - 0x08 STATUS1         (bit0 live pin input/output level; strictly read-only)
++ *   - 0x10 INT_RT_STS      (PMIC_MPP_REG_RT_STS, bit0 live RT status; strictly read-only)
++ *   - 0x40 MODE_CTL        (PMIC_GPIO_REG_MODE_CTL: bits 6:4 dir/mode, bits 3:1 func/out)
++ *   - 0x41 DIG_VIN_CTL     (PMIC_GPIO_REG_DIG_VIN_CTL: bits 2:0 VIN_SEL)
++ *   - 0x42 DIG_PULL_CTL    (PMIC_GPIO_REG_DIG_PULL_CTL: bits 2:0 pull config)
++ *   - 0x46 EN_CTL          (PMIC_GPIO_REG_EN_CTL: bit 7 MASTER_EN)
++ *
++ * Safety invariants:
++ *   1. 100% READ-ONLY SPMI OBSERVER: zero write callbacks; only sweet_spmi_read_ppid().
++ *   2. Strict 2-PPID / 8-address allowlist (0x4C0 & 0x4C1 x 8 offsets = 16 pairs);
++ *      ALL IRQ latch/clear/enable regs (0x11..0x1F), ALL other config/output/pass-thru regs
++ *      (0x43..0x45, 0x47..0xCF), ALL SEC_ACCESS/TM regs (0xD0..0xFF), disabled PPIDs 0x4C2/0x4C3,
++ *      and all other PPIDs are STRICTLY BLOCKED.
++ *   3. Zero floating-point arithmetic.
++ *   4. Zero touches to frozen objects (0 / 1,107; SweetGPU.cpp, sweet_spmi.o &
++ *      xnu/lilac-current.patch untouched).
++ *   5. Boot-arg bypass: sweetpm8005gpio=0 disables SPMI probing and polling (0 reads).
++ *   6. 3 consecutive faults -> fail-closed (stopped=1, 0 further SPMI reads).
++ *   7. Mandatory async timer-only first SPMI read (1000ms first, 5000ms steady).
++ *   8. Single-line kernel telemetry log strictly < 180 bytes.
++ */
++#ifndef LILAC_PMIC_PM8005GPIO_CORE_H
++#define LILAC_PMIC_PM8005GPIO_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#if !defined(KERNEL) && !defined(XNU_KERNEL_PRIVATE)
++#include <stdio.h>
++#else
++#include <libkern/libkern.h>
++#endif
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++    LILAC_V768_PPID_PM8005_GPIO1         = 0x4C0u, /* pm8005@4/gpios/gpio@c000 (status="okay") */
++    LILAC_V768_PPID_PM8005_GPIO2         = 0x4C1u, /* pm8005@4/gpios/gpio@c100 (status="okay") */
++
++    /* Strictly read-only offsets on PPIDs 0x4C0 & 0x4C1 (upstream pinctrl-spmi-gpio.c) */
++    LILAC_V768_GPIO_PERPH_TYPE_OFF       = 0x04u,
++    LILAC_V768_GPIO_SUBTYPE_OFF          = 0x05u,
++    LILAC_V768_GPIO_STATUS1_OFF          = 0x08u,
++    LILAC_V768_GPIO_RT_STS_OFF           = 0x10u,
++    LILAC_V768_GPIO_MODE_CTL_OFF         = 0x40u,
++    LILAC_V768_GPIO_DIG_VIN_CTL_OFF      = 0x41u,
++    LILAC_V768_GPIO_DIG_PULL_CTL_OFF     = 0x42u,
++    LILAC_V768_GPIO_EN_CTL_OFF           = 0x46u,
++
++    /* Cadence & bounds */
++    LILAC_V768_PM8005GPIO_FIRST_POLL_MS  = 1000u,
++    LILAC_V768_PM8005GPIO_POLL_MS        = 5000u,
++    LILAC_V768_PM8005GPIO_LOG_EVERY_N    = 6u,
++    LILAC_V768_PM8005GPIO_MAX_STREAK     = 3u,
++    LILAC_V768_PM8005GPIO_LINE_MAX       = 180u
++};
++
++enum lilac_v768_pm8005gpio_rc {
++    LILAC_V768_PM8005GPIO_OK       = 0,
++    LILAC_V768_PM8005GPIO_BYPASSED = 1,
++    LILAC_V768_PM8005GPIO_NO_VALID = -1,
++    LILAC_V768_PM8005GPIO_STOPPED  = -4
++};
++
++struct lilac_v768_pm8005gpio_ops {
++    int (*spmi_read)(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out);
++};
++
++struct lilac_v768_pm8005gpio_pin {
++    uint8_t ptype;
++    uint8_t psub;
++    uint8_t status1;
++    uint8_t rt_sts;
++    uint8_t mode_ctl;
++    uint8_t vin_ctl;
++    uint8_t pull_ctl;
++    uint8_t en_ctl;
++};
++
++struct lilac_v768_pm8005gpio_sample {
++    struct lilac_v768_pm8005gpio_pin g1;
++    struct lilac_v768_pm8005gpio_pin g2;
++    bool valid;
++};
++
++struct lilac_v768_pm8005gpio_state {
++    bool     bypassed;
++    bool     stopped;
++    bool     has_valid;
++    uint8_t  diag_stage;
++    uint32_t bad_streak;
++    uint32_t poll_ok;
++    uint32_t invalid_samples;
++    uint32_t oob_samples;
++    uint32_t last_logged_poll;
++    uint32_t prev_ctrl_sig;
++    struct lilac_v768_pm8005gpio_sample sample;
++};
++
++static inline bool
++lilac_v768_pm8005gpio_ppid_allowed(uint32_t ppid)
++{
++    return ppid == LILAC_V768_PPID_PM8005_GPIO1 ||
++           ppid == LILAC_V768_PPID_PM8005_GPIO2;
++}
++
++static inline bool
++lilac_v768_pm8005gpio_reg_allowed(uint32_t ppid, uint32_t off)
++{
++    if (!lilac_v768_pm8005gpio_ppid_allowed(ppid)) return false;
++    return off == LILAC_V768_GPIO_PERPH_TYPE_OFF ||
++           off == LILAC_V768_GPIO_SUBTYPE_OFF ||
++           off == LILAC_V768_GPIO_STATUS1_OFF ||
++           off == LILAC_V768_GPIO_RT_STS_OFF ||
++           off == LILAC_V768_GPIO_MODE_CTL_OFF ||
++           off == LILAC_V768_GPIO_DIG_VIN_CTL_OFF ||
++           off == LILAC_V768_GPIO_DIG_PULL_CTL_OFF ||
++           off == LILAC_V768_GPIO_EN_CTL_OFF;
++}
++
++static inline int
++lilac_v768_pm8005gpio_safe_read(const struct lilac_v768_pm8005gpio_ops *ops, void *ctx,
++                                uint32_t ppid, uint32_t off, uint8_t *out)
++{
++    if (!ops || !ops->spmi_read || !out) return -1;
++    if (!lilac_v768_pm8005gpio_reg_allowed(ppid, off)) return -1;
++    return ops->spmi_read(ctx, ppid, off, out);
++}
++
++static inline void
++lilac_v768_pm8005gpio_init(struct lilac_v768_pm8005gpio_state *st, bool enabled)
++{
++    if (!st) return;
++    memset(st, 0, sizeof(*st));
++    st->bypassed = !enabled;
++}
++
++static inline uint8_t
++lilac_v768_pm8005gpio_read_pin(const struct lilac_v768_pm8005gpio_ops *ops, void *ctx,
++                               uint32_t ppid, struct lilac_v768_pm8005gpio_pin *pin)
++{
++    uint8_t ptype = 0u, psub = 0u;
++    uint8_t st1 = 0u, rt = 0u, mode = 0u, vin = 0u, pull = 0u, en = 0u;
++
++    if (!pin) return 1u;
++    memset(pin, 0, sizeof(*pin));
++
++    if (lilac_v768_pm8005gpio_safe_read(ops, ctx, ppid, LILAC_V768_GPIO_PERPH_TYPE_OFF, &ptype) != 0 ||
++        lilac_v768_pm8005gpio_safe_read(ops, ctx, ppid, LILAC_V768_GPIO_SUBTYPE_OFF, &psub) != 0) {
++        return 1u;
++    }
++    if (ptype == 0x00u || ptype == 0xFFu || psub == 0x00u || psub == 0xFFu) {
++        pin->ptype = ptype;
++        pin->psub = psub;
++        return 2u;
++    }
++    if (lilac_v768_pm8005gpio_safe_read(ops, ctx, ppid, LILAC_V768_GPIO_STATUS1_OFF, &st1) != 0 ||
++        lilac_v768_pm8005gpio_safe_read(ops, ctx, ppid, LILAC_V768_GPIO_MODE_CTL_OFF, &mode) != 0 ||
++        lilac_v768_pm8005gpio_safe_read(ops, ctx, ppid, LILAC_V768_GPIO_DIG_VIN_CTL_OFF, &vin) != 0 ||
++        lilac_v768_pm8005gpio_safe_read(ops, ctx, ppid, LILAC_V768_GPIO_DIG_PULL_CTL_OFF, &pull) != 0 ||
++        lilac_v768_pm8005gpio_safe_read(ops, ctx, ppid, LILAC_V768_GPIO_EN_CTL_OFF, &en) != 0) {
++        return 3u;
++    }
++    if (lilac_v768_pm8005gpio_safe_read(ops, ctx, ppid, LILAC_V768_GPIO_RT_STS_OFF, &rt) != 0) {
++        return 4u;
++    }
++    if (st1 == 0xFFu && mode == 0xFFu && vin == 0xFFu &&
++        pull == 0xFFu && en == 0xFFu && rt == 0xFFu) {
++        return 5u;
++    }
++
++    pin->ptype    = ptype;
++    pin->psub     = psub;
++    pin->status1  = st1;
++    pin->rt_sts   = rt;
++    pin->mode_ctl = mode;
++    pin->vin_ctl  = vin;
++    pin->pull_ctl = pull;
++    pin->en_ctl   = en;
++    return 0u;
++}
++
++static inline uint8_t
++lilac_v768_pm8005gpio_read_sample(const struct lilac_v768_pm8005gpio_ops *ops, void *ctx,
++                                  struct lilac_v768_pm8005gpio_sample *out)
++{
++    uint8_t rc = 0u;
++    if (!out) return 1u;
++    memset(out, 0, sizeof(*out));
++
++    rc = lilac_v768_pm8005gpio_read_pin(ops, ctx, LILAC_V768_PPID_PM8005_GPIO1, &out->g1);
++    if (rc != 0u) return rc;
++
++    rc = lilac_v768_pm8005gpio_read_pin(ops, ctx, LILAC_V768_PPID_PM8005_GPIO2, &out->g2);
++    if (rc != 0u) return (uint8_t)(rc + 5u);
++
++    out->valid = true;
++    return 0u;
++}
++
++static inline uint32_t
++lilac_v768_pm8005gpio_fnv1a_byte(uint32_t h, uint8_t b)
++{
++    h ^= (uint32_t)b;
++    h *= 16777619u;
++    return h;
++}
++
++static inline uint32_t
++lilac_v768_pm8005gpio_hash_pin(uint32_t h, const struct lilac_v768_pm8005gpio_pin *p)
++{
++    h = lilac_v768_pm8005gpio_fnv1a_byte(h, p->ptype);
++    h = lilac_v768_pm8005gpio_fnv1a_byte(h, p->psub);
++    h = lilac_v768_pm8005gpio_fnv1a_byte(h, p->status1);
++    h = lilac_v768_pm8005gpio_fnv1a_byte(h, p->rt_sts);
++    h = lilac_v768_pm8005gpio_fnv1a_byte(h, p->mode_ctl);
++    h = lilac_v768_pm8005gpio_fnv1a_byte(h, p->vin_ctl);
++    h = lilac_v768_pm8005gpio_fnv1a_byte(h, p->pull_ctl);
++    h = lilac_v768_pm8005gpio_fnv1a_byte(h, p->en_ctl);
++    return h;
++}
++
++static inline uint32_t
++lilac_v768_pm8005gpio_compute_ctrl_sig(const struct lilac_v768_pm8005gpio_sample *s)
++{
++    uint32_t h = 2166136261u;
++    if (!s || !s->valid) return 0u;
++    h = lilac_v768_pm8005gpio_hash_pin(h, &s->g1);
++    h = lilac_v768_pm8005gpio_hash_pin(h, &s->g2);
++    return h;
++}
++
++static inline enum lilac_v768_pm8005gpio_rc
++lilac_v768_pm8005gpio_poll_step(struct lilac_v768_pm8005gpio_state *st,
++                                const struct lilac_v768_pm8005gpio_ops *ops,
++                                void *ctx)
++{
++    struct lilac_v768_pm8005gpio_sample s;
++    uint8_t stage = 0u;
++    if (!st) return LILAC_V768_PM8005GPIO_NO_VALID;
++    if (st->bypassed) return LILAC_V768_PM8005GPIO_BYPASSED;
++    if (st->stopped) return LILAC_V768_PM8005GPIO_STOPPED;
++    if (!ops || !ops->spmi_read) {
++        st->diag_stage = 1u;
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V768_PM8005GPIO_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V768_PM8005GPIO_STOPPED;
++        }
++        return LILAC_V768_PM8005GPIO_NO_VALID;
++    }
++
++    stage = lilac_v768_pm8005gpio_read_sample(ops, ctx, &s);
++    st->diag_stage = stage;
++    if (stage != 0u) {
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V768_PM8005GPIO_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V768_PM8005GPIO_STOPPED;
++        }
++        return LILAC_V768_PM8005GPIO_NO_VALID;
++    }
++
++    st->prev_ctrl_sig = lilac_v768_pm8005gpio_compute_ctrl_sig(&st->sample);
++    st->sample = s;
++    st->bad_streak = 0u;
++    st->has_valid = true;
++    st->poll_ok++;
++    return LILAC_V768_PM8005GPIO_OK;
++}
++
++static inline bool
++lilac_v768_pm8005gpio_should_log(const struct lilac_v768_pm8005gpio_state *st)
++{
++    if (!st || st->bypassed || st->stopped || !st->has_valid) return false;
++    if (st->poll_ok == 1u) return true;
++    if (lilac_v768_pm8005gpio_compute_ctrl_sig(&st->sample) != st->prev_ctrl_sig) return true;
++    if (st->poll_ok >= st->last_logged_poll + LILAC_V768_PM8005GPIO_LOG_EVERY_N) return true;
++    return false;
++}
++
++static inline size_t
++lilac_v768_pm8005gpio_format_line(struct lilac_v768_pm8005gpio_state *st,
++                                  char out[LILAC_V768_PM8005GPIO_LINE_MAX])
++{
++    int n = 0;
++    if (!st || !out) return 0u;
++    if (st->bypassed) {
++        n = snprintf(out, LILAC_V768_PM8005GPIO_LINE_MAX,
++                     "SWEET PM8005GPIO V768: bypassed=1 arg=sweetpm8005gpio=0");
++    } else if (st->stopped) {
++        n = snprintf(out, LILAC_V768_PM8005GPIO_LINE_MAX,
++                     "SWEET PM8005GPIO V768: stopped=1 streak=%u inv=%u oob=%u d=%u",
++                     (unsigned)st->bad_streak,
++                     (unsigned)st->invalid_samples,
++                     (unsigned)st->oob_samples,
++                     (unsigned)st->diag_stage);
++    } else if (!st->has_valid) {
++        n = snprintf(out, LILAC_V768_PM8005GPIO_LINE_MAX,
++                     "SWEET PM8005GPIO V768: ok=0 err=no_valid_pm8005gpio d=%u",
++                     (unsigned)st->diag_stage);
++    } else {
++        n = snprintf(out, LILAC_V768_PM8005GPIO_LINE_MAX,
++                     "SWEET PM8005GPIO V768: ok=1 id=%02x/%02x g1=%02x/%02x/%02x/%02x/%02x/%02x g2=%02x/%02x/%02x/%02x/%02x/%02x p=%u d=%u",
++                     (unsigned)st->sample.g1.ptype,
++                     (unsigned)st->sample.g1.psub,
++                     (unsigned)st->sample.g1.status1,
++                     (unsigned)st->sample.g1.mode_ctl,
++                     (unsigned)st->sample.g1.vin_ctl,
++                     (unsigned)st->sample.g1.pull_ctl,
++                     (unsigned)st->sample.g1.en_ctl,
++                     (unsigned)st->sample.g1.rt_sts,
++                     (unsigned)st->sample.g2.status1,
++                     (unsigned)st->sample.g2.mode_ctl,
++                     (unsigned)st->sample.g2.vin_ctl,
++                     (unsigned)st->sample.g2.pull_ctl,
++                     (unsigned)st->sample.g2.en_ctl,
++                     (unsigned)st->sample.g2.rt_sts,
++                     (unsigned)st->poll_ok,
++                     (unsigned)st->diag_stage);
++        st->last_logged_poll = st->poll_ok;
++    }
++    if (n < 0) {
++        out[0] = '\0';
++        return 0u;
++    }
++    if ((size_t)n >= LILAC_V768_PM8005GPIO_LINE_MAX) {
++        out[LILAC_V768_PM8005GPIO_LINE_MAX - 1u] = '\0';
++        return LILAC_V768_PM8005GPIO_LINE_MAX - 1u;
++    }
++    return (size_t)n;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* LILAC_PMIC_PM8005GPIO_CORE_H */
+diff --git a/iokit/Kernel/arm/test_v768_pm8005gpio_proto.cpp b/iokit/Kernel/arm/test_v768_pm8005gpio_proto.cpp
+new file mode 100644
+index 0000000..0937891
+--- /dev/null
++++ b/iokit/Kernel/arm/test_v768_pm8005gpio_proto.cpp
+@@ -0,0 +1,230 @@
++// SPDX-License-Identifier: BSD-2-Clause
++// Host unit tests for v768 PM8005 GPIO Peripherals (PPIDs 0x4C0 & 0x4C1)
++// Strictly Read-Only SPMI Observer (LilacPmicPm8005GpioCore.h).
++#include "LilacPmicPm8005GpioCore.h"
++
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <utility>
++
++static int g_pass = 0;
++static int g_fail = 0;
++
++#define CHECK(cond)                                                          \
++    do {                                                                     \
++        if (cond) {                                                          \
++            g_pass++;                                                        \
++        } else {                                                             \
++            g_fail++;                                                        \
++            std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond);    \
++        }                                                                    \
++    } while (0)
++
++struct MockPm8005GpioSpmi {
++    std::map<std::pair<uint32_t, uint32_t>, uint8_t> regs;
++    std::map<std::pair<uint32_t, uint32_t>, int> fail_rc;
++    uint32_t reads = 0;
++    uint32_t writes = 0; /* Hardware safety invariant: MUST remain 0 */
++    uint32_t disallowed_reads = 0;
++
++    void set_nominal() {
++        regs.clear();
++        fail_rc.clear();
++        /* GPIO1 (PPID 0x4C0) */
++        regs[{0x4C0u, 0x04u}] = 0x10u; /* PERPH_TYPE */
++        regs[{0x4C0u, 0x05u}] = 0x10u; /* PERPH_SUBTYPE (LV) */
++        regs[{0x4C0u, 0x08u}] = 0x01u; /* STATUS1 */
++        regs[{0x4C0u, 0x10u}] = 0x01u; /* INT_RT_STS */
++        regs[{0x4C0u, 0x40u}] = 0x10u; /* MODE_CTL */
++        regs[{0x4C0u, 0x41u}] = 0x01u; /* DIG_VIN_CTL */
++        regs[{0x4C0u, 0x42u}] = 0x05u; /* DIG_PULL_CTL */
++        regs[{0x4C0u, 0x46u}] = 0x00u; /* EN_CTL */
++        /* GPIO2 (PPID 0x4C1) */
++        regs[{0x4C1u, 0x04u}] = 0x10u; /* PERPH_TYPE */
++        regs[{0x4C1u, 0x05u}] = 0x10u; /* PERPH_SUBTYPE */
++        regs[{0x4C1u, 0x08u}] = 0x00u; /* STATUS1 */
++        regs[{0x4C1u, 0x10u}] = 0x00u; /* INT_RT_STS */
++        regs[{0x4C1u, 0x40u}] = 0x00u; /* MODE_CTL */
++        regs[{0x4C1u, 0x41u}] = 0x00u; /* DIG_VIN_CTL */
++        regs[{0x4C1u, 0x42u}] = 0x05u; /* DIG_PULL_CTL */
++        regs[{0x4C1u, 0x46u}] = 0x00u; /* EN_CTL */
++    }
++};
++
++static int mock_spmi_read(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out) {
++    auto *m = static_cast<MockPm8005GpioSpmi *>(ctx);
++    if (!m || !out) return -1;
++    if (!lilac_v768_pm8005gpio_reg_allowed(ppid, off)) {
++        m->disallowed_reads++;
++        return -99;
++    }
++    m->reads++;
++    auto key = std::make_pair(ppid, off);
++    auto fit = m->fail_rc.find(key);
++    if (fit != m->fail_rc.end()) return fit->second;
++    auto rit = m->regs.find(key);
++    if (rit == m->regs.end()) return -2;
++    *out = rit->second;
++    return 0;
++}
++
++static void test_allowlist_boundaries() {
++    CHECK(lilac_v768_pm8005gpio_ppid_allowed(0x4C0u));
++    CHECK(lilac_v768_pm8005gpio_ppid_allowed(0x4C1u));
++    CHECK(!lilac_v768_pm8005gpio_ppid_allowed(0x4C2u)); /* disabled in DTS */
++    CHECK(!lilac_v768_pm8005gpio_ppid_allowed(0x4C3u)); /* disabled in DTS */
++    CHECK(!lilac_v768_pm8005gpio_ppid_allowed(0x401u));
++    CHECK(!lilac_v768_pm8005gpio_ppid_allowed(0x424u));
++    CHECK(!lilac_v768_pm8005gpio_ppid_allowed(0x0C4u));
++    CHECK(!lilac_v768_pm8005gpio_ppid_allowed(0x2C0u));
++
++    int allowed_cnt = 0;
++    for (uint32_t ppid : {0x4C0u, 0x4C1u}) {
++        for (uint32_t off = 0x00u; off <= 0xFFu; ++off) {
++            bool exp = (off == 0x04u || off == 0x05u || off == 0x08u ||
++                        off == 0x10u || off == 0x40u || off == 0x41u ||
++                        off == 0x42u || off == 0x46u);
++            bool got = lilac_v768_pm8005gpio_reg_allowed(ppid, off);
++            CHECK(got == exp);
++            if (got) allowed_cnt++;
++        }
++        for (uint32_t off = 0x11u; off <= 0x1Fu; ++off) {
++            CHECK(!lilac_v768_pm8005gpio_reg_allowed(ppid, off));
++        }
++        for (uint32_t off = 0x47u; off <= 0xFFu; ++off) {
++            CHECK(!lilac_v768_pm8005gpio_reg_allowed(ppid, off));
++        }
++    }
++    CHECK(allowed_cnt == 16);
++}
++
++static void test_nominal_and_cadence() {
++    MockPm8005GpioSpmi mock;
++    mock.set_nominal();
++    lilac_v768_pm8005gpio_ops ops{mock_spmi_read};
++    lilac_v768_pm8005gpio_state st;
++    lilac_v768_pm8005gpio_init(&st, true);
++    char line[LILAC_V768_PM8005GPIO_LINE_MAX];
++
++    CHECK(LILAC_V768_PM8005GPIO_FIRST_POLL_MS == 1000u);
++    CHECK(LILAC_V768_PM8005GPIO_POLL_MS == 5000u);
++    CHECK(LILAC_V768_PM8005GPIO_FIRST_POLL_MS < LILAC_V768_PM8005GPIO_POLL_MS);
++    CHECK(lilac_v768_pm8005gpio_poll_step(&st, &ops, &mock) == LILAC_V768_PM8005GPIO_OK);
++    CHECK(st.has_valid);
++    CHECK(st.poll_ok == 1u);
++    CHECK(st.diag_stage == 0u);
++    CHECK(st.sample.g1.ptype == 0x10u);
++    CHECK(st.sample.g1.psub == 0x10u);
++    CHECK(st.sample.g1.status1 == 0x01u);
++    CHECK(st.sample.g1.mode_ctl == 0x10u);
++    CHECK(st.sample.g2.pull_ctl == 0x05u);
++    CHECK(lilac_v768_pm8005gpio_should_log(&st));
++
++    size_t len = lilac_v768_pm8005gpio_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V768_PM8005GPIO_LINE_MAX);
++    CHECK(std::strcmp(line,
++          "SWEET PM8005GPIO V768: ok=1 id=10/10 g1=01/10/01/05/00/01 g2=00/00/00/05/00/00 p=1 d=0") == 0);
++
++    for (uint32_t p = 2u; p <= 6u; ++p) {
++        CHECK(lilac_v768_pm8005gpio_poll_step(&st, &ops, &mock) == LILAC_V768_PM8005GPIO_OK);
++        CHECK(st.poll_ok == p);
++        CHECK(!lilac_v768_pm8005gpio_should_log(&st));
++    }
++    CHECK(lilac_v768_pm8005gpio_poll_step(&st, &ops, &mock) == LILAC_V768_PM8005GPIO_OK);
++    CHECK(st.poll_ok == 7u);
++    CHECK(lilac_v768_pm8005gpio_should_log(&st));
++    len = lilac_v768_pm8005gpio_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V768_PM8005GPIO_LINE_MAX);
++
++    mock.regs[{0x4C1u, 0x46u}] = 0x80u;
++    CHECK(lilac_v768_pm8005gpio_poll_step(&st, &ops, &mock) == LILAC_V768_PM8005GPIO_OK);
++    CHECK(st.poll_ok == 8u);
++    CHECK(st.sample.g2.en_ctl == 0x80u);
++    CHECK(lilac_v768_pm8005gpio_should_log(&st));
++    len = lilac_v768_pm8005gpio_format_line(&st, line);
++    CHECK(std::strcmp(line,
++          "SWEET PM8005GPIO V768: ok=1 id=10/10 g1=01/10/01/05/00/01 g2=00/00/00/05/80/00 p=8 d=0") == 0);
++
++    CHECK(mock.writes == 0u);
++    CHECK(mock.disallowed_reads == 0u);
++}
++
++static void test_faults_and_fail_closed() {
++    MockPm8005GpioSpmi mock;
++    mock.set_nominal();
++    lilac_v768_pm8005gpio_ops ops{mock_spmi_read};
++    lilac_v768_pm8005gpio_state st;
++    lilac_v768_pm8005gpio_init(&st, true);
++    char line[LILAC_V768_PM8005GPIO_LINE_MAX];
++
++    /* Bad ptype=0xFF on g1 -> stage 2 */
++    mock.regs[{0x4C0u, 0x04u}] = 0xFFu;
++    CHECK(lilac_v768_pm8005gpio_poll_step(&st, &ops, &mock) == LILAC_V768_PM8005GPIO_NO_VALID);
++    CHECK(st.diag_stage == 2u);
++    CHECK(st.bad_streak == 1u);
++    CHECK(lilac_v768_pm8005gpio_format_line(&st, line) > 0u);
++    CHECK(std::strcmp(line, "SWEET PM8005GPIO V768: ok=0 err=no_valid_pm8005gpio d=2") == 0);
++
++    /* All-0xFF status/config registers on g2 -> stage 10 */
++    mock.set_nominal();
++    for (uint32_t off : {0x08u, 0x10u, 0x40u, 0x41u, 0x42u, 0x46u}) {
++        mock.regs[{0x4C1u, off}] = 0xFFu;
++    }
++    CHECK(lilac_v768_pm8005gpio_poll_step(&st, &ops, &mock) == LILAC_V768_PM8005GPIO_NO_VALID);
++    CHECK(st.diag_stage == 10u);
++    CHECK(st.bad_streak == 2u);
++
++    /* 3rd consecutive fault on g2 RT_STS -> fail-closed stage 9 */
++    mock.set_nominal();
++    mock.fail_rc[{0x4C1u, 0x10u}] = -5;
++    CHECK(lilac_v768_pm8005gpio_poll_step(&st, &ops, &mock) == LILAC_V768_PM8005GPIO_STOPPED);
++    CHECK(st.stopped);
++    CHECK(st.diag_stage == 9u);
++    CHECK(st.bad_streak == 3u);
++    size_t len = lilac_v768_pm8005gpio_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V768_PM8005GPIO_LINE_MAX);
++    CHECK(std::strcmp(line, "SWEET PM8005GPIO V768: stopped=1 streak=3 inv=3 oob=0 d=9") == 0);
++
++    /* Once stopped: 0 further SPMI reads */
++    uint32_t reads_before = mock.reads;
++    mock.set_nominal();
++    CHECK(lilac_v768_pm8005gpio_poll_step(&st, &ops, &mock) == LILAC_V768_PM8005GPIO_STOPPED);
++    CHECK(mock.reads == reads_before);
++    CHECK(mock.writes == 0u);
++}
++
++static void test_bypass_and_null_guards() {
++    MockPm8005GpioSpmi mock;
++    mock.set_nominal();
++    lilac_v768_pm8005gpio_ops ops{mock_spmi_read};
++    lilac_v768_pm8005gpio_state st;
++    lilac_v768_pm8005gpio_init(&st, false);
++    char line[LILAC_V768_PM8005GPIO_LINE_MAX];
++
++    CHECK(st.bypassed);
++    CHECK(lilac_v768_pm8005gpio_poll_step(&st, &ops, &mock) == LILAC_V768_PM8005GPIO_BYPASSED);
++    CHECK(mock.reads == 0u);
++    CHECK(mock.writes == 0u);
++    CHECK(!lilac_v768_pm8005gpio_should_log(&st));
++    size_t len = lilac_v768_pm8005gpio_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V768_PM8005GPIO_LINE_MAX);
++    CHECK(std::strcmp(line, "SWEET PM8005GPIO V768: bypassed=1 arg=sweetpm8005gpio=0") == 0);
++
++    uint8_t dummy = 0u;
++    CHECK(lilac_v768_pm8005gpio_safe_read(&ops, &mock, 0x4C2u, 0x04u, &dummy) != 0);
++    CHECK(lilac_v768_pm8005gpio_safe_read(&ops, &mock, 0x4C0u, 0x45u, &dummy) != 0);
++    CHECK(lilac_v768_pm8005gpio_safe_read(&ops, &mock, 0x4C0u, 0xD0u, &dummy) != 0);
++    CHECK(lilac_v768_pm8005gpio_safe_read(nullptr, &mock, 0x4C0u, 0x04u, &dummy) != 0);
++    CHECK(mock.reads == 0u);
++    CHECK(mock.disallowed_reads == 0u);
++}
++
++int main() {
++    test_allowlist_boundaries();
++    test_nominal_and_cadence();
++    test_faults_and_fail_closed();
++    test_bypass_and_null_guards();
++    std::printf("test_v768_pm8005gpio_proto: pass=%d fail=%d writes=0\n", g_pass, g_fail);
++    return g_fail == 0 ? 0 : 1;
++}
