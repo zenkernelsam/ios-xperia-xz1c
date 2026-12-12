@@ -1,0 +1,491 @@
+diff --git a/bsd/dev/vermeer_usb_debug.c b/bsd/dev/vermeer_usb_debug.c
+index 92d5bb4..87d5fd5 100644
+--- a/bsd/dev/vermeer_usb_debug.c
++++ b/bsd/dev/vermeer_usb_debug.c
+@@ -17,6 +17,7 @@
+ #include <vm/vm_kern.h>
+ #include <pexpert/pexpert.h>
+ #include "vermeer_usb_protocol.h"
++#include <kern/LilacPanicCdcCore.h>
+ #include "vermeer_loop_protocol.h"
+ #include "vermeer_final_drain.h"
+ #include <machine/atomic.h>
+@@ -76,6 +77,8 @@ void vermeer_usb_debug_start(void);
+ static const unsigned trb_off[6]={0x1000,0x1040,0x1080,0x10c0,0x1100,0x1140};
+ static const char *const usb_strings[]={NULL,"Vermeer Lab","Vermeer XNU Debug","K70DBG004"};
+ static uint64_t _Atomic loop_usb_completed;
++static volatile uint32_t usb_poll_busy;
++static unsigned _Atomic usb_panic_mode;
+ static unsigned _Atomic loop_usb_failed, loop_usb_available;
+ static struct {
+     vm_offset_t regs, dma, smmu;
+@@ -382,6 +385,7 @@ static int loop_command(const char *line)
+ 
+ static void command_line(void)
+ {
++    if (os_atomic_load(&usb_panic_mode, acquire)) { u.command_n=0; u.command_overflow=false; return; }
+     u.command[u.command_n]=0;
+     if (u.command_overflow) printf("VERMEER DEBUG: command too long\n");
+     else if (loop_command(u.command)) {}
+@@ -482,21 +486,44 @@ static void event(uint32_t e)
+         u.phase=STATUS_PHASE;transfer(ep,DATA,0,kind);
+     }
+ }
++static int usb_poll_once(void *ctx __unused)
++{
++    if (!u.regs || !u.dma || u.failed) { return 0; }
++    int did_work = 0;
++    unsigned count=rd(GEVNTCOUNT)&0xffff;
++    if (count>EVENT_SIZE || (count&3)) { fail("event ring size/alignment"); return 0; }
++    if (count) {
++        did_work = 1;
++        sync_dma(EVENTS,EVENT_SIZE);
++        for (unsigned i=0;i<count && !u.failed;i+=4) {
++            uint32_t e=*(volatile uint32_t *)(u.dma+u.pos);
++            u.pos=(u.pos+4)%EVENT_SIZE;u.events++;
++            event(e);
++        }
++        wr(GEVNTCOUNT,count);
++    }
++    uint64_t prev_tx = u.tx_bytes;
++    transmit();
++    if (u.tx_bytes != prev_tx) { did_work = 1; }
++    return did_work;
++}
++
++void sweet_usb_panic_drain(void);
++void sweet_usb_panic_drain(void)
++{
++    os_atomic_store(&usb_panic_mode, 1u, release);
++    if (!u.regs || !u.dma || u.failed) { return; }
++    (void)lilac_panic_run_bounded_drain(&usb_poll_busy,
++        LILAC_PANIC_DRAIN_MAX_ITERS, usb_poll_once, NULL);
++}
++
+ static void usb_thread(void *arg __unused,wait_result_t result __unused)
+ {
+     while (!u.failed) {
+-        unsigned count=rd(GEVNTCOUNT)&0xffff;
+-        if (count>EVENT_SIZE || (count&3)) { fail("event ring size/alignment");break; }
+-        if (count) {
+-            sync_dma(EVENTS,EVENT_SIZE);
+-            for (unsigned i=0;i<count && !u.failed;i+=4) {
+-                uint32_t e=*(volatile uint32_t *)(u.dma+u.pos);
+-                u.pos=(u.pos+4)%EVENT_SIZE;u.events++;
+-                event(e);
+-            }
+-            wr(GEVNTCOUNT,count);
++        if (lilac_panic_drain_try_enter(&usb_poll_busy)) {
++            (void)usb_poll_once(NULL);
++            lilac_panic_drain_leave(&usb_poll_busy);
+         }
+-        transmit();
+         uint64_t deadline;clock_interval_to_deadline(1,NSEC_PER_MSEC,&deadline);
+         (void)assert_wait_deadline(&u.sleep_channel,THREAD_UNINT,deadline);
+         thread_block(THREAD_CONTINUE_NULL);
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index eb195e7..e85e57f 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -940,6 +940,16 @@ extern void sweet_early_step_late(unsigned int id);
+ 		netboot = (mountroot == netboot_mountroot);
+ #endif
+ 
++#if defined(SWEET)
++		{
++			int sweet_early_cdc = 0;
++			PE_parse_boot_argn("sweetearlycdc", &sweet_early_cdc, (int)sizeof(sweet_early_cdc));
++			if (sweet_early_cdc) {
++				extern void vermeer_usb_debug_start(void);
++				vermeer_usb_debug_start();
++			}
++		}
++#endif
+ 		bsd_init_kprintf("vfs_mountroot\n");
+ 		if (0 == (err = vfs_mountroot())) {
+ #if defined(SWEET)
+diff --git a/osfmk/kern/LilacPanicCdcCore.h b/osfmk/kern/LilacPanicCdcCore.h
+new file mode 100644
+index 0000000..384012f
+--- /dev/null
++++ b/osfmk/kern/LilacPanicCdcCore.h
+@@ -0,0 +1,249 @@
++#ifndef LILAC_PANIC_CDC_CORE_H
++#define LILAC_PANIC_CDC_CORE_H
++
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* MSM8998 QTimer / ARM64 generic timer frequency: 19.2 MHz. */
++#define LILAC_CNTPCT_HZ                  19200000ULL
++#define LILAC_PANIC_DELAY_DEFAULT_SEC    180u
++#define LILAC_PANIC_DELAY_MIN_SEC        3u
++#define LILAC_PANIC_DELAY_MAX_SEC        300u
++#define LILAC_PANIC_POLL_INTERVAL_TICKS  19200ULL      /* 1 ms */
++#define LILAC_PANIC_HEARTBEAT_TICKS      192000000ULL  /* 10 s */
++#define LILAC_PANIC_FINAL_FLUSH_TICKS    3840000ULL    /* 200 ms */
++#define LILAC_PANIC_DRAIN_MAX_ITERS      64u
++
++static inline uint32_t
++lilac_panic_clamp_delay_sec(int raw_sec, int has_arg)
++{
++	if (!has_arg) {
++		return LILAC_PANIC_DELAY_DEFAULT_SEC;
++	}
++	if (raw_sec < (int)LILAC_PANIC_DELAY_MIN_SEC) {
++		return LILAC_PANIC_DELAY_MIN_SEC;
++	}
++	if (raw_sec > (int)LILAC_PANIC_DELAY_MAX_SEC) {
++		return LILAC_PANIC_DELAY_MAX_SEC;
++	}
++	return (uint32_t)raw_sec;
++}
++
++static inline uint64_t
++lilac_panic_deadline_ticks(uint64_t now_ticks, uint32_t delay_sec)
++{
++	return now_ticks + ((uint64_t)delay_sec * LILAC_CNTPCT_HZ);
++}
++
++static inline int
++lilac_panic_deadline_expired(uint64_t now_ticks, uint64_t deadline_ticks)
++{
++	return (int64_t)(now_ticks - deadline_ticks) >= 0;
++}
++
++static inline uint32_t
++lilac_panic_remaining_sec(uint64_t now_ticks, uint64_t deadline_ticks)
++{
++	if (lilac_panic_deadline_expired(now_ticks, deadline_ticks)) {
++		return 0u;
++	}
++	uint64_t rem = deadline_ticks - now_ticks;
++	return (uint32_t)((rem + LILAC_CNTPCT_HZ - 1ULL) / LILAC_CNTPCT_HZ);
++}
++
++/* Lock-free CAS non-blocking panic drain guard (never spins/deadlocks). */
++static inline int
++lilac_panic_drain_try_enter(volatile uint32_t *busy)
++{
++	uint32_t expected = 0u;
++	return __atomic_compare_exchange_n(busy, &expected, 1u, 0,
++	    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED) ? 1 : 0;
++}
++
++static inline void
++lilac_panic_drain_leave(volatile uint32_t *busy)
++{
++	__atomic_store_n(busy, 0u, __ATOMIC_RELEASE);
++}
++
++typedef int (*lilac_panic_drain_step_fn)(void *ctx);
++
++static inline uint32_t
++lilac_panic_run_bounded_drain(volatile uint32_t *busy, uint32_t max_iters,
++    lilac_panic_drain_step_fn step_fn, void *ctx)
++{
++	if (busy == NULL || step_fn == NULL || max_iters == 0u) {
++		return 0u;
++	}
++	if (!lilac_panic_drain_try_enter(busy)) {
++		return 0u;
++	}
++	uint32_t iters = 0u;
++	while (iters < max_iters) {
++		iters++;
++		if (step_fn(ctx) <= 0) {
++			break;
++		}
++	}
++	lilac_panic_drain_leave(busy);
++	return iters;
++}
++
++static inline int
++lilac_panic_format_wait(char *buf, size_t cap, uint32_t delay_sec,
++    uint64_t caller_lr, const char *msg)
++{
++	if (buf == NULL || cap == 0u) {
++		return 0;
++	}
++	char clean[160];
++	size_t ci = 0u;
++	const char *src = (msg != NULL && msg[0] != '\0') ? msg : "(none)";
++	while (src[ci] != '\0' && ci + 1u < sizeof(clean)) {
++		char ch = src[ci];
++		if (ch == '\r' || ch == '\n' || ch == '\t') {
++			ch = ' ';
++		}
++		clean[ci++] = ch;
++	}
++	clean[ci] = '\0';
++	int n = snprintf(buf, cap,
++	    "SWEET_PANIC_WAIT seconds=%u caller=0x%llx msg=%s\n",
++	    (unsigned)delay_sec, (unsigned long long)caller_lr, clean);
++	if (n < 0) {
++		buf[0] = '\0';
++		return 0;
++	}
++	return ((size_t)n >= cap) ? (int)(cap - 1u) : n;
++}
++
++static inline int
++lilac_panic_format_tick(char *buf, size_t cap, uint32_t remaining_sec)
++{
++	if (buf == NULL || cap == 0u) {
++		return 0;
++	}
++	int n = snprintf(buf, cap, "SWEET_PANIC_TICK remaining=%u\n",
++	    (unsigned)remaining_sec);
++	if (n < 0) {
++		buf[0] = '\0';
++		return 0;
++	}
++	return ((size_t)n >= cap) ? (int)(cap - 1u) : n;
++}
++
++static inline int
++lilac_panic_format_reset(char *buf, size_t cap, uint32_t elapsed_sec,
++    const char *reason)
++{
++	if (buf == NULL || cap == 0u) {
++		return 0;
++	}
++	const char *r = (reason != NULL && reason[0] != '\0') ? reason : "timeout";
++	int n = snprintf(buf, cap,
++	    "SWEET_PANIC_RESET reason=%s seconds=%u\n",
++	    r, (unsigned)elapsed_sec);
++	if (n < 0) {
++		buf[0] = '\0';
++		return 0;
++	}
++	return ((size_t)n >= cap) ? (int)(cap - 1u) : n;
++}
++
++typedef uint64_t (*lilac_panic_clock_fn)(void *ctx);
++typedef void (*lilac_panic_drain_fn)(void *ctx);
++typedef void (*lilac_panic_log_fn)(const char *data, int len, void *ctx);
++
++typedef struct {
++	uint32_t drain_calls;
++	uint32_t heartbeat_count;
++	uint32_t final_flush_calls;
++	uint64_t elapsed_ticks;
++} LilacPanicHoldStats;
++
++static inline LilacPanicHoldStats
++lilac_panic_hold_loop(uint32_t delay_sec, uint64_t caller_lr, const char *msg,
++    lilac_panic_clock_fn clock_fn, lilac_panic_drain_fn drain_fn,
++    lilac_panic_log_fn log_fn, void *ctx)
++{
++	LilacPanicHoldStats st = { 0u, 0u, 0u, 0u };
++	if (clock_fn == NULL) {
++		return st;
++	}
++	char line[256];
++	int n = lilac_panic_format_wait(line, sizeof(line), delay_sec, caller_lr, msg);
++	if (log_fn != NULL && n > 0) {
++		log_fn(line, n, ctx);
++	}
++	if (drain_fn != NULL) {
++		drain_fn(ctx);
++		st.drain_calls++;
++	}
++
++	uint64_t start = clock_fn(ctx);
++	uint64_t deadline = lilac_panic_deadline_ticks(start, delay_sec);
++	uint64_t next_poll = start + LILAC_PANIC_POLL_INTERVAL_TICKS;
++	uint64_t next_hb = start + LILAC_PANIC_HEARTBEAT_TICKS;
++
++	for (;;) {
++		uint64_t now = clock_fn(ctx);
++		if (lilac_panic_deadline_expired(now, deadline)) {
++			st.elapsed_ticks = now - start;
++			break;
++		}
++		if (lilac_panic_deadline_expired(now, next_poll)) {
++			if (drain_fn != NULL) {
++				drain_fn(ctx);
++				st.drain_calls++;
++			}
++			next_poll = now + LILAC_PANIC_POLL_INTERVAL_TICKS;
++		}
++		if (lilac_panic_deadline_expired(now, next_hb)) {
++			uint32_t rem = lilac_panic_remaining_sec(now, deadline);
++			int hn = lilac_panic_format_tick(line, sizeof(line), rem);
++			if (log_fn != NULL && hn > 0) {
++				log_fn(line, hn, ctx);
++			}
++			if (drain_fn != NULL) {
++				drain_fn(ctx);
++				st.drain_calls++;
++			}
++			st.heartbeat_count++;
++			next_hb = now + LILAC_PANIC_HEARTBEAT_TICKS;
++		}
++	}
++
++	int rn = lilac_panic_format_reset(line, sizeof(line), delay_sec, "timeout");
++	if (log_fn != NULL && rn > 0) {
++		log_fn(line, rn, ctx);
++	}
++
++	uint64_t flush_start = clock_fn(ctx);
++	uint64_t flush_end = flush_start + LILAC_PANIC_FINAL_FLUSH_TICKS;
++	uint64_t next_fp = flush_start;
++	for (;;) {
++		uint64_t now = clock_fn(ctx);
++		if (lilac_panic_deadline_expired(now, flush_end)) {
++			break;
++		}
++		if (lilac_panic_deadline_expired(now, next_fp)) {
++			if (drain_fn != NULL) {
++				drain_fn(ctx);
++				st.final_flush_calls++;
++			}
++			next_fp = now + LILAC_PANIC_POLL_INTERVAL_TICKS;
++		}
++	}
++	return st;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* LILAC_PANIC_CDC_CORE_H */
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index ace734d..d5428bc 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1037,15 +1037,50 @@ sweet_ddr_panic(const char *s, unsigned long caller)
+ #if defined(SWEET)
+ /* If this is the generic assertion panic, identify the assertion by hashing
+  * its file name and line from the va_list (as the final PON write). */
+-/* Hold the panel with the panic banner for ~60s so it can be read.
+- * Must run after every PON beacon; the watchdog ends the show. */
++#include <kern/LilacPanicCdcCore.h>
++
++extern void vermeer_debug_append(const char *data, int size);
++extern void sweet_usb_panic_drain(void);
++extern void sweet_reset_to_fastboot(void);
++
++int sweet_panic_in_progress(void);
++int
++sweet_panic_in_progress(void)
++{
++	return sweet_panic_state != 0;
++}
++
++static uint64_t
++sweet_panic_cntpct_read(void *ctx __unused)
++{
++	uint64_t v = 0;
++	__asm__ volatile("mrs %0, cntpct_el0" : "=r"(v));
++	return v;
++}
++
++static void
++sweet_panic_usb_drain_cb(void *ctx __unused)
++{
++	sweet_usb_panic_drain();
++}
++
++static void
++sweet_panic_usb_log_cb(const char *data, int len, void *ctx __unused)
++{
++	vermeer_debug_append(data, len);
++}
++
++/* Hold in panic for sweetpanicdelay (default 180s, clamped [3..300]s) using
++ * 19.2 MHz cntpct_el0 while actively polling USB CDC (COM17) every 1 ms so
++ * host captures the full panic log before PON 0x88f=0x06 + PSCI reset. */
+ __attribute__((noinline)) static void
+-sweet_panic_hold(void)
++sweet_panic_hold(const char *fmt_msg, unsigned long caller)
+ {
+-	for (volatile uint64_t _i = 0; _i < 60000000000ULL; _i++) { }
+-	/* Interrupts are off in panic, so the 90 s timer tick cannot fire:
+-	 * leave for fastboot ourselves (PON 0x88f=0x06 + PSCI SYSTEM_RESET). */
+-	extern void sweet_reset_to_fastboot(void);
++	int raw_delay = 0;
++	boolean_t has_arg = PE_parse_boot_argn("sweetpanicdelay", &raw_delay, (int)sizeof(raw_delay));
++	uint32_t delay_sec = lilac_panic_clamp_delay_sec(raw_delay, has_arg ? 1 : 0);
++	(void)lilac_panic_hold_loop(delay_sec, (uint64_t)caller, fmt_msg,
++	    sweet_panic_cntpct_read, sweet_panic_usb_drain_cb, sweet_panic_usb_log_cb, NULL);
+ 	sweet_reset_to_fastboot();
+ }
+ 
+@@ -1096,7 +1131,7 @@ panic(const char *str, ...)
+ 		sweet_panic_state = 1;
+ 		sweet_ddr_panic(sweet_fmt, (unsigned long)(char *)__builtin_return_address(0));
+ 		sweet_panic_assert_hash(str, panic_str_args, (unsigned long)(char *)__builtin_return_address(0));
+-		sweet_panic_hold();
++		sweet_panic_hold(sweet_fmt, (unsigned long)(char *)__builtin_return_address(0));
+ 		sweet_panic_state = 2;
+ 	}
+ #endif
+@@ -1123,7 +1158,7 @@ panic_with_options(unsigned int reason, void *ctx, uint64_t debugger_options_mas
+ 		va_end(sweet_ap);
+ 		sweet_panic_state = 1;
+ 		sweet_ddr_panic(sweet_fmt, (unsigned long)(char *)__builtin_return_address(0));
+-		sweet_panic_hold();
++		sweet_panic_hold(sweet_fmt, (unsigned long)(char *)__builtin_return_address(0));
+ 		sweet_panic_state = 2;
+ 	}
+ #endif
+diff --git a/osfmk/kern/printf.c b/osfmk/kern/printf.c
+index 5296f5e..bcb867d 100644
+--- a/osfmk/kern/printf.c
++++ b/osfmk/kern/printf.c
+@@ -914,6 +914,25 @@ vprintf(const char *fmt, va_list ap)
+ 	return vprintf_internal(fmt, ap, __builtin_return_address(0));
+ }
+ 
++#if defined(SWEET)
++static inline void
++sweet_consdebug_cdc_hook(char c)
++{
++	extern int sweet_panic_in_progress(void);
++	extern void vermeer_debug_append(const char *data, int size);
++	extern void sweet_usb_panic_drain(void);
++	if (!sweet_panic_in_progress()) {
++		return;
++	}
++	if (console_is_serial() || disable_serial_output) {
++		vermeer_debug_append(&c, 1);
++	}
++	if (c == '\n') {
++		sweet_usb_panic_drain();
++	}
++}
++#endif
++
+ void
+ consdebug_putc(char c)
+ {
+@@ -926,6 +945,9 @@ consdebug_putc(char c)
+ 	if (!console_is_serial() && !disable_serial_output) {
+ 		PE_kputc(c);
+ 	}
++#if defined(SWEET)
++	sweet_consdebug_cdc_hook(c);
++#endif
+ }
+ 
+ void
+@@ -940,6 +962,9 @@ consdebug_putc_unbuffered(char c)
+ 	if (!console_is_serial() && !disable_serial_output) {
+ 		PE_kputc(c);
+ 	}
++#if defined(SWEET)
++	sweet_consdebug_cdc_hook(c);
++#endif
+ }
+ 
+ void
