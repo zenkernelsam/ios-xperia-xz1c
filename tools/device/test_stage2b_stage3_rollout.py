@@ -39,6 +39,7 @@ from diagnostic_candidate import (
     PERIPH_V765_KERNEL_SHA,
     PERIPH_V766_KERNEL_SHA,
     PERIPH_V767_KERNEL_SHA,
+    PERIPH_V768_KERNEL_SHA,
     configuration,
 )
 from native_grid_control import validate as validate_grid_control
@@ -527,6 +528,11 @@ class Stage2BStage3RolloutTests(unittest.TestCase):
         rec7_v767['kernel_sha256'] = PERIPH_V767_KERNEL_SHA
         rec7_v767['screen_snapshot_binding'] = screen_binding(rec7_v767)
         validate_wled_gpu_record(rec7_v767, pkg, binding)
+
+        rec7_v768 = dict(rec7)
+        rec7_v768['kernel_sha256'] = PERIPH_V768_KERNEL_SHA
+        rec7_v768['screen_snapshot_binding'] = screen_binding(rec7_v768)
+        validate_wled_gpu_record(rec7_v768, pkg, binding)
 
 
 if __name__ == '__main__':
