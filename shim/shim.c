@@ -180,7 +180,6 @@ vec2_report_and_reset(uint64_t slot, const uint64_t *imem_dump)
 	}
 	wdt_pet();
 
-	*(volatile uint32_t *)0x0193d100UL = 0u;
 	spmi_write_apid(4, 0x8f, 0x06);
 	__asm__ volatile("dsb sy; isb" ::: "memory");
 	delay_ms(50);
@@ -1585,9 +1584,6 @@ void shim_main(uint64_t dtb)
 	con_str("SHIM", "sweet milestone 4: xnu loader");
 	con_skip();
 	cp_mark('C','2');
-	/* P1-3: clear TCSR_BOOT_MISC_DETECT (dload-mode) before loader_boot. */
-	*(volatile uint32_t *)0x0193d100UL = 0u;
-	__asm__ volatile("dsb sy" ::: "memory");
 #ifdef SHIM_RET_FASTBOOT
 	/* Unattended bring-up: pre-arm PMIC PON SOFT_RB_SPARE(0x88f) = BOOTLOADER
 	   so ANY subsequent reset (XNU panic PSCI, WDT, hang-feeds) routes back
@@ -1642,7 +1638,6 @@ void shim_main(uint64_t dtb)
 	/* SHIM_ERR_FASTBOOT: never fall back to Android when the payload is
 	 * missing or rejected; park the next boot in fastboot instead of
 	 * running the long UFS probe and rr_route(normal boot). */
-	*(volatile uint32_t *)0x0193d100UL = 0u;
 	spmi_write_apid(4, 0x8f, 0x06);
 	__asm__ volatile("dsb sy" ::: "memory");
 	delay_ms(200);

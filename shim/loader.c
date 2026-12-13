@@ -319,10 +319,9 @@ patched:
 	   later mark means xnu lived that long. */
 	RR_MARK(0x77665502);
 
-	/* P1-3 (Y700 Superweapon #1): unconditionally clear TCSR_BOOT_MISC_DETECT
-	   (dload-mode) and pre-arm PMIC PON SOFT_RB_SPARE = 0x06 (fastboot) so any
-	   pre-XNU / early-XNU fault returns to fastboot instead of 9008/EDL. */
-	*(volatile uint32_t *)0x0193d100UL = 0u;
+	/* Pre-arm PMIC PON SOFT_RB_SPARE = 0x06 (fastboot) so any pre-XNU /
+	   early-XNU fault returns to fastboot instead of 9008/EDL (no EL1
+	   TCSR_BOOT_MISC_DETECT 0x0193d100 MMIO write on lilac). */
 	spmi_write_apid(4, 0x8f, 0x06);
 
 #ifdef SHIM_VEC2_SCREEN
