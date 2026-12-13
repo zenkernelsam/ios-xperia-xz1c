@@ -83,7 +83,7 @@ RE_PERIPH_V740 = re.compile(
     r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?(?:\s+rtc=(\d+))?(?:\s+vreg=(\d+))?(?:\s+pmicgpio=(\d+))?(?:\s+vadc=(\d+))?(?:\s+tempalarm=(\d+))?(?:\s+coincell=(\d+))?(?:\s+revid=(\d+))?(?:\s+bcl=(\d+))?(?:\s+typec=(\d+))?(?:\s+flash=(\d+))?(?:\s+batif=(\d+))?(?:\s+dcin=(\d+))?(?:\s+chgr=(\d+))?(?:\s+rradc=(\d+))?(?:\s+pon=(\d+))?(?:\s+pdphy=(\d+))?(?:\s+wled=(\d+))?(?:\s+lpg=(\d+))?(?:\s+qnovo=(\d+))?(?:\s+misc=(\d+))?(?:\s+pmipon=(\d+))?(?:\s+smbmisc=(\d+))?(?:\s+otg=(\d+))?(?:\s+pm8005gpio=(\d+))?\b"
 )
 RE_PERIPH_V740B = re.compile(
-    r"SWEET PERIPH V740B:(?:\s+pm8005gpio=(\d+))?(?:\s+adctm=(\d+))?(?:\s+lpglut=(\d+))?(?:\s+fgmemif=(\d+))?(?:\s+fgbattsoc=(\d+))?\b"
+    r"SWEET PERIPH V740B:(?:\s+pm8005gpio=(\d+))?(?:\s+adctm=(\d+))?(?:\s+lpglut=(\d+))?(?:\s+fgmemif=(\d+))?(?:\s+fgbattsoc=(\d+))?(?:\s+fgbattinfo=(\d+))?\b"
 )
 RE_HAP_SVC = re.compile(
     r"SWEET HAP SVC: ms=(\d+) vm=0x([0-9a-fA-F]+) rc=(-?\d+) total=(\d+) rl=(\d+)\b"
@@ -782,6 +782,25 @@ RE_FGBATTSOC_V772_ERR = re.compile(
 )
 RE_CMDLINE_FGBATTSOC_OFF = re.compile(r"(?:^|\s)sweetfgbattsoc=0(?:\s|$)")
 
+# v773 F1: LilacPmicFgBattInfoService PMI8998 FG Gen3 Batt Info Peripheral (PPID 0x241) read-only SPMI Observer
+RE_FGBATTINFO_V773_OK = re.compile(
+    r"SWEET FGBATTINFO V773: ok=1 id=([0-9a-fA-F]{2})/([0-9a-fA-F]{2}) "
+    r"rev=(\d+)\.(\d+) sts=([0-9a-fA-F]{2}) rt=([0-9a-fA-F]{2}) "
+    r"temp=([0-9a-fA-F]{4}) esr=([0-9a-fA-F]{4}) "
+    r"vbat=(\d+)mV ibat=(-?\d+)mA "
+    r"p=(\d+)(?:\s+d=(\d+))?\b"
+)
+RE_FGBATTINFO_V773_BYPASSED = re.compile(
+    r"SWEET FGBATTINFO V773: bypassed=1 arg=sweetfgbattinfo=0\b"
+)
+RE_FGBATTINFO_V773_STOPPED = re.compile(
+    r"SWEET FGBATTINFO V773: stopped=1 streak=(\d+) inv=(\d+) oob=(\d+)(?:\s+d=(\d+))?\b"
+)
+RE_FGBATTINFO_V773_ERR = re.compile(
+    r"SWEET FGBATTINFO V773: ok=0 err=([^\s]+)(?:\s+d=(\d+))?\b"
+)
+RE_CMDLINE_FGBATTINFO_OFF = re.compile(r"(?:^|\s)sweetfgbattinfo=0(?:\s|$)")
+
 # Serial completeness & line-length gate
 RE_VERMEER_STATUS = re.compile(
     r"VERMEER DEBUG: K70DBG004 events=(\d+) tx=(\d+) rx=(\d+) log=(\d+) dropped=(\d+)"
@@ -829,6 +848,7 @@ SCOPED_LINE_PREFIXES = (
     "SWEET LPGLUT V770:",
     "SWEET FGMEMIF V771:",
     "SWEET FGBATTSOC V772:",
+    "SWEET FGBATTINFO V773:",
     "SWEET QUIET STUB ",
     "SWEET GEOSAFEAREA ",
     "SWEET GEO:",
@@ -1010,6 +1030,8 @@ def check_periph_iokit_services(
                 v740b_reg["fgmemif"] = int(m_b.group(4))
             if m_b.group(5) is not None:
                 v740b_reg["fgbattsoc"] = int(m_b.group(5))
+            if m_b.group(6) is not None:
+                v740b_reg["fgbattinfo"] = int(m_b.group(6))
             evidence.append(_ev(line_no, text))
             continue
         m_hap = RE_HAP_SVC.search(text)
@@ -3903,6 +3925,192 @@ def check_lpg_v762(
             "oob": oob_total,
             "max_poll": prev_poll,
             "max_line_bytes_seen": max_line_seen,
+            "over_limit_lines": over_limit_lines,
+            "last_sample": ok_samples[-1] if ok_samples else None,
+        },
+        "evidence": evidence,
+        "regressions": regressions,
+    }
+
+
+def check_fgbattinfo_v773(
+    boot_lines: list[tuple[int, str, bytes]],
+    *,
+    allow_bypass: bool = False,
+    max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
+) -> dict[str, Any]:
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+    fgbattinfo_registered: bool | None = None
+    cmdline_bypass = False
+    log_bypass = False
+    ok_samples: list[dict[str, Any]] = []
+    stopped_events: list[dict[str, Any]] = []
+    err_events: list[dict[str, Any]] = []
+    max_line_seen = 0
+    over_limit_lines = 0
+    prev_poll = 0
+    inv_total = 0
+    oob_total = 0
+
+    for line_no, text, raw_line in boot_lines:
+        m_reg_b = RE_PERIPH_V740B.search(text)
+        if m_reg_b and m_reg_b.group(6) is not None:
+            fgbattinfo_val = int(m_reg_b.group(6))
+            fgbattinfo_registered = fgbattinfo_val == 1
+            evidence.append(_ev(line_no, text))
+            if fgbattinfo_val != 1:
+                regressions.append(
+                    f"v773 F1 FGBATTINFO registration failed: fgbattinfo={fgbattinfo_val} at line {line_no}"
+                )
+            continue
+
+        if RE_CMDLINE_FGBATTINFO_OFF.search(text) and "SWEET FGBATTINFO V773:" not in text:
+            cmdline_bypass = True
+            evidence.append(_ev(line_no, text))
+
+        if "SWEET FGBATTINFO V773:" not in text:
+            continue
+
+        nbytes = _scoped_line_bytes(text, raw_line, "SWEET FGBATTINFO V773:")
+        if nbytes > max_line_seen:
+            max_line_seen = nbytes
+        if nbytes > max_line_bytes:
+            over_limit_lines += 1
+            regressions.append(
+                f"SWEET FGBATTINFO V773 line exceeds {max_line_bytes} B ({nbytes} B) at line {line_no}"
+            )
+
+        if RE_FGBATTINFO_V773_BYPASSED.search(text):
+            log_bypass = True
+            evidence.append(_ev(line_no, text))
+            continue
+
+        m_stop = RE_FGBATTINFO_V773_STOPPED.search(text)
+        if m_stop:
+            rec = {
+                "line": line_no,
+                "streak": int(m_stop.group(1)),
+                "inv": int(m_stop.group(2)),
+                "oob": int(m_stop.group(3)),
+            }
+            inv_total = max(inv_total, rec["inv"])
+            oob_total = max(oob_total, rec["oob"])
+            stopped_events.append(rec)
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v773 F1 FGBATTINFO fail-closed stopped streak={rec['streak']} "
+                f"inv={rec['inv']} oob={rec['oob']} at line {line_no}"
+            )
+            continue
+
+        m_err = RE_FGBATTINFO_V773_ERR.search(text)
+        if m_err:
+            err_events.append({"line": line_no, "err": m_err.group(1)})
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v773 F1 FGBATTINFO error ok=0 err={m_err.group(1)} at line {line_no}"
+            )
+            continue
+
+        m_ok = RE_FGBATTINFO_V773_OK.search(text)
+        if not m_ok:
+            evidence.append(_ev(line_no, text))
+            regressions.append(f"malformed SWEET FGBATTINFO V773 line at line {line_no}")
+            continue
+
+        ptype = int(m_ok.group(1), 16)
+        psub = int(m_ok.group(2), 16)
+        rev_maj = int(m_ok.group(3))
+        rev_min = int(m_ok.group(4))
+        sts = m_ok.group(5).lower()
+        rt = m_ok.group(6).lower()
+        temp_hex = m_ok.group(7).lower()
+        esr_hex = m_ok.group(8).lower()
+        vbat_mv = int(m_ok.group(9))
+        ibat_ma = int(m_ok.group(10))
+        poll = int(m_ok.group(11))
+
+        if ptype in (0x00, 0xFF) or psub in (0x00, 0xFF):
+            inv_total += 1
+            regressions.append(
+                f"SWEET FGBATTINFO V773 invalid ptype/psub id={ptype:02x}/{psub:02x} at line {line_no}"
+            )
+        if sts == "ff" and rt == "ff" and temp_hex == "ffff" and esr_hex == "ffff":
+            inv_total += 1
+            regressions.append(
+                f"SWEET FGBATTINFO V773 bus-stuck-high sts/rt/temp/esr=ff at line {line_no}"
+            )
+        if rev_maj > 255 or rev_min > 255:
+            oob_total += 1
+            regressions.append(
+                f"SWEET FGBATTINFO V773 out-of-range rev={rev_maj}.{rev_min} at line {line_no}"
+            )
+        if vbat_mv < 2500 or vbat_mv > 4600:
+            oob_total += 1
+            regressions.append(
+                f"SWEET FGBATTINFO V773 out-of-range vbat={vbat_mv}mV at line {line_no}"
+            )
+        if ibat_ma < -10000 or ibat_ma > 10000:
+            oob_total += 1
+            regressions.append(
+                f"SWEET FGBATTINFO V773 out-of-range ibat={ibat_ma}mA at line {line_no}"
+            )
+        if poll < 1 or poll <= prev_poll:
+            regressions.append(
+                f"SWEET FGBATTINFO V773 non-monotonic poll={poll} (prev={prev_poll}) at line {line_no}"
+            )
+        prev_poll = max(prev_poll, poll)
+        ok_samples.append({
+            "line": line_no,
+            "ptype": f"{ptype:02x}",
+            "psub": f"{psub:02x}",
+            "rev": f"{rev_maj}.{rev_min}",
+            "sts": sts,
+            "rt": rt,
+            "temp_raw": temp_hex,
+            "esr_raw": esr_hex,
+            "vbat_mv": vbat_mv,
+            "ibat_ma": ibat_ma,
+            "poll": poll,
+        })
+        evidence.append(_ev(line_no, text))
+
+    fail_closed_count = len(stopped_events) + len(err_events)
+    bypassed = cmdline_bypass or log_bypass
+    if bypassed:
+        if cmdline_bypass and not log_bypass:
+            regressions.append(
+                "sweetfgbattinfo=0 set in boot-args but missing "
+                "'SWEET FGBATTINFO V773: bypassed=1 arg=sweetfgbattinfo=0' confirmation"
+            )
+        if ok_samples:
+            regressions.append(
+                f"v773 F1 FGBATTINFO bypass violated: observed {len(ok_samples)} 'ok=1' "
+                f"SPMI poll line(s) while sweetfgbattinfo=0 active"
+            )
+        if not allow_bypass:
+            regressions.append("v773 F1 FGBATTINFO bypassed via 'sweetfgbattinfo=0'")
+    else:
+        if not ok_samples and fail_closed_count == 0:
+            regressions.append(
+                "missing 'SWEET FGBATTINFO V773: ok=1 ...' read-only SPMI Observer telemetry line"
+            )
+
+    return {
+        "name": "fgbattinfo_v773",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "fgbattinfo_registered": fgbattinfo_registered,
+            "fgbattinfo_bypassed": bypassed,
+            "cmdline_sweetfgbattinfo_zero": cmdline_bypass,
+            "log_bypassed_confirmed": log_bypass,
+            "sample_count": len(ok_samples),
+            "inv": inv_total,
+            "oob": oob_total,
+            "max_poll": prev_poll,
+            "fail_closed_count": fail_closed_count,
+            "max_line_bytes": max_line_seen,
             "over_limit_lines": over_limit_lines,
             "last_sample": ok_samples[-1] if ok_samples else None,
         },
@@ -8126,6 +8334,7 @@ def verify_log_bytes(
     allow_v770_lpglut_bypass: bool = False,
     allow_v771_fgmemif_bypass: bool = False,
     allow_v772_fgbattsoc_bypass: bool = False,
+    allow_v773_fgbattinfo_bypass: bool = False,
 ) -> dict[str, Any]:
     lines = _extract_lines(raw_bytes)
     window = _detect_window(lines, token)
@@ -8392,6 +8601,12 @@ def verify_log_bytes(
             allow_bypass=allow_v772_fgbattsoc_bypass,
             max_line_bytes=max_line_bytes,
         )
+    if "v773-fgbattinfo" in modes:
+        checks["fgbattinfo_v773"] = check_fgbattinfo_v773(
+            boot_lines,
+            allow_bypass=allow_v773_fgbattinfo_bypass,
+            max_line_bytes=max_line_bytes,
+        )
 
     checks["serial_integrity"] = check_serial_integrity(
         boot_lines,
@@ -8469,7 +8684,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src.add_argument("--run-dir", type=Path, help="Trial directory containing cycle-01/serial.raw.log")
     p.add_argument(
         "--mode",
-        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all", "v747-pmicgpio", "v747-all", "v748-vadc", "v748-all", "v749-tempalarm", "v749-all", "v750-coincell", "v750-all", "v751-revid", "v751-all", "v752-bcl", "v752-all", "v753-typec", "v753-all", "v754-flash", "v754-all", "v755-batif", "v755-all", "v756-dcin", "v756-all", "v757-chgr", "v757-all", "v758-rradc", "v758-all", "v759-pon", "v759-all", "v760-pdphy", "v760-all", "v761-wled", "v761-all", "v762-lpg", "v762-all", "v763-qnovo", "v763-all", "v764-misc", "v764-all", "v765-pmipon", "v765-all", "v766-smbmisc", "v766-all", "v767-otg", "v767-all", "v768-pm8005gpio", "v768-all", "v769-adctm", "v769-all", "v770-lpglut", "v770-all", "v771-fgmemif", "v771-all", "v772-fgbattsoc", "v772-all"),
+        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all", "v747-pmicgpio", "v747-all", "v748-vadc", "v748-all", "v749-tempalarm", "v749-all", "v750-coincell", "v750-all", "v751-revid", "v751-all", "v752-bcl", "v752-all", "v753-typec", "v753-all", "v754-flash", "v754-all", "v755-batif", "v755-all", "v756-dcin", "v756-all", "v757-chgr", "v757-all", "v758-rradc", "v758-all", "v759-pon", "v759-all", "v760-pdphy", "v760-all", "v761-wled", "v761-all", "v762-lpg", "v762-all", "v763-qnovo", "v763-all", "v764-misc", "v764-all", "v765-pmipon", "v765-all", "v766-smbmisc", "v766-all", "v767-otg", "v767-all", "v768-pm8005gpio", "v768-all", "v769-adctm", "v769-all", "v770-lpglut", "v770-all", "v771-fgmemif", "v771-all", "v772-fgbattsoc", "v772-all", "v773-fgbattinfo", "v773-all"),
         default="both",
         help="Verification mode (default: both)",
     )
@@ -8618,6 +8833,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Shorthand to include v772 F1 PMI8998 FG Gen3 Batt SoC peripheral telemetry check (upgrades default mode to v772-all)",
     )
+    p.add_argument(
+        "--v773",
+        action="store_true",
+        help="Shorthand to include v773 F1 PMI8998 FG Gen3 Batt Info peripheral telemetry check (upgrades default mode to v773-all)",
+    )
     p.add_argument("--token", help="Optional 16-hex boot token to strictly bind LIVE..ACK")
     p.add_argument("--output", type=Path, help="Write full JSON report to this path")
     p.add_argument("--max-line-bytes", type=int, default=DEFAULT_MAX_LINE_BYTES)
@@ -8681,6 +8901,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-v770-lpglut-bypass", action="store_true")
     p.add_argument("--allow-v771-fgmemif-bypass", action="store_true")
     p.add_argument("--allow-v772-fgbattsoc-bypass", action="store_true")
+    p.add_argument("--allow-v773-fgbattinfo-bypass", action="store_true")
     return p
 
 
@@ -8830,6 +9051,10 @@ def main(argv: list[str] | None = None) -> int:
         modes = ("v772-fgbattsoc",)
     elif args.mode == "v772-all":
         modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash", "v755-batif", "v756-dcin", "v757-chgr", "v758-rradc", "v759-pon", "v760-pdphy", "v761-wled", "v762-lpg", "v763-qnovo", "v764-misc", "v765-pmipon", "v766-smbmisc", "v767-otg", "v768-pm8005gpio", "v769-adctm", "v770-lpglut", "v771-fgmemif", "v772-fgbattsoc")
+    elif args.mode == "v773-fgbattinfo":
+        modes = ("v773-fgbattinfo",)
+    elif args.mode == "v773-all":
+        modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash", "v755-batif", "v756-dcin", "v757-chgr", "v758-rradc", "v759-pon", "v760-pdphy", "v761-wled", "v762-lpg", "v763-qnovo", "v764-misc", "v765-pmipon", "v766-smbmisc", "v767-otg", "v768-pm8005gpio", "v769-adctm", "v770-lpglut", "v771-fgmemif", "v772-fgbattsoc", "v773-fgbattinfo")
     else:
         modes = (args.mode,)
     if args.v744:
@@ -8977,6 +9202,11 @@ def main(argv: list[str] | None = None) -> int:
             modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash", "v755-batif", "v756-dcin", "v757-chgr", "v758-rradc", "v759-pon", "v760-pdphy", "v761-wled", "v762-lpg", "v763-qnovo", "v764-misc", "v765-pmipon", "v766-smbmisc", "v767-otg", "v768-pm8005gpio", "v769-adctm", "v770-lpglut", "v771-fgmemif", "v772-fgbattsoc")
         elif "v772-fgbattsoc" not in modes:
             modes = tuple(list(modes) + ["v772-fgbattsoc"])
+    if args.v773:
+        if args.mode == "both":
+            modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash", "v755-batif", "v756-dcin", "v757-chgr", "v758-rradc", "v759-pon", "v760-pdphy", "v761-wled", "v762-lpg", "v763-qnovo", "v764-misc", "v765-pmipon", "v766-smbmisc", "v767-otg", "v768-pm8005gpio", "v769-adctm", "v770-lpglut", "v771-fgmemif", "v772-fgbattsoc", "v773-fgbattinfo")
+        elif "v773-fgbattinfo" not in modes:
+            modes = tuple(list(modes) + ["v773-fgbattinfo"])
     quiet_targets = tuple(t.strip() for t in args.quiet_targets.split(",") if t.strip())
     raw_bytes = log_path.read_bytes()
 
@@ -9041,6 +9271,7 @@ def main(argv: list[str] | None = None) -> int:
         allow_v770_lpglut_bypass=args.allow_v770_lpglut_bypass,
         allow_v771_fgmemif_bypass=args.allow_v771_fgmemif_bypass,
         allow_v772_fgbattsoc_bypass=args.allow_v772_fgbattsoc_bypass,
+        allow_v773_fgbattinfo_bypass=args.allow_v773_fgbattinfo_bypass,
     )
 
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
