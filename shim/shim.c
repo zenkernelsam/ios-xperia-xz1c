@@ -1611,8 +1611,10 @@ void shim_main(uint64_t dtb)
 		 * last A540 step is in PON 0x88e (0xb1..0xb8). Delay the jump by
 		 * (step-0xb0)*4s so the host can decode it from the time between
 		 * the boot command and the next fastboot enumeration. */
+#ifdef SHIM_STEP_DELAY
 		if (pe >= 0xb0 && pe <= 0xbf)
 			delay_ms((uint32_t)(pe - 0xb0) * 4000);
+#endif
 
 		/* Post-MMU probes left by the previous XNU run: 'PST1' sits
 		   somewhere in the boot-args area (scan, the PA drifts per
