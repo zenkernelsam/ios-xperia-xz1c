@@ -160,6 +160,38 @@ static void __attribute__((noreturn)) reset(unsigned after_s)
 		__asm__ volatile("wfe");
 }
 
+#ifdef SHIM_VEC2_SCREEN
+uint8_t shim_prev_pon88e;
+
+void __attribute__((noreturn))
+vec2_report_and_reset(uint64_t slot, const uint64_t *imem_dump)
+{
+	extern int spmi_read_apid(int, uint16_t);
+	con_fb = (volatile uint8_t *)FB_BASE;
+	int p88e = spmi_read_apid(4, 0x88e);
+	uint8_t pon88e = (p88e >= 0) ? (uint8_t)(p88e & 0xff) : 0xffu;
+
+	con_render_vec2_screen(slot, imem_dump, pon88e);
+
+	/* Hold 18 seconds for camera capture, petting APSS WDT every second. */
+	for (int sec = 0; sec < 18; sec++) {
+		wdt_pet();
+		delay_ms(1000);
+	}
+	wdt_pet();
+
+	*(volatile uint32_t *)0x0193d100UL = 0u;
+	spmi_write_apid(4, 0x8f, 0x06);
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	delay_ms(50);
+	smc(PSCI_SYSTEM_RESET, 0, 0, 0);
+
+	wdt_arm(2, 3);
+	for (;;)
+		__asm__ volatile("wfe");
+}
+#endif
+
 /* ---- exceptions ---- */
 
 static void irq_handler(void)
@@ -1569,6 +1601,9 @@ void shim_main(uint64_t dtb)
 	{
 		extern int spmi_read_apid(int, uint16_t);
 		int pe = spmi_read_apid(4, 0x88e), pf = spmi_read_apid(4, 0x88f);
+#ifdef SHIM_VEC2_SCREEN
+		shim_prev_pon88e = (pe >= 0) ? (uint8_t)(pe & 0xff) : 0xffu;
+#endif
 		int p9 = spmi_read_apid(4, 0x889), pa = spmi_read_apid(4, 0x88a);
 		int pb = spmi_read_apid(4, 0x88b), pc = spmi_read_apid(4, 0x88c);
 		int pd = spmi_read_apid(4, 0x88d);

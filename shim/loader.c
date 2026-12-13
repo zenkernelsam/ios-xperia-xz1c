@@ -325,6 +325,23 @@ patched:
 	*(volatile uint32_t *)0x0193d100UL = 0u;
 	spmi_write_apid(4, 0x8f, 0x06);
 
+#ifdef SHIM_VEC2_SCREEN
+	{
+		extern uint8_t shim_prev_pon88e;
+		static const char hex[] = "0123456789ABCDEF";
+		char prev_line[12];
+		prev_line[0] = 'P'; prev_line[1] = 'R'; prev_line[2] = 'E'; prev_line[3] = 'V';
+		prev_line[4] = '8'; prev_line[5] = '8'; prev_line[6] = 'E'; prev_line[7] = '=';
+		prev_line[8] = hex[(shim_prev_pon88e >> 4) & 0xf];
+		prev_line[9] = hex[shim_prev_pon88e & 0xf];
+		prev_line[10] = 0;
+		con_clear(BLUE);
+		con_big_str(16, 24, prev_line, WHITE, BLUE);
+		con_big_str(16, 104, "JUMP", WHITE, BLUE);
+		con_fb_flush();
+	}
+#endif
+
 	/* Everything was written with the MMU and caches off; drop any stale I-cache lines too. */
 	__asm__ volatile("dsb sy; ic iallu; dsb sy; isb" ::: "memory");
 	wdt_arm(60, 65);	/* long leash: XNU gets 65s; if it hangs, dog returns us to fastboot */

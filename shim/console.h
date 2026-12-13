@@ -15,6 +15,7 @@
 #define WHITE	0xffffffffU
 #define YELLOW	0xffffff00U
 #define GREEN	0xff00ff00U
+#define BLACK	0xff000000U
 
 extern volatile uint8_t *con_fb;
 
@@ -24,5 +25,12 @@ void con_str(const char *label, const char *s);
 void con_hex(const char *label, uint64_t v);
 /* label, then "a=xxxxxxxx b=xxxxxxxx" style pairs of 32-bit values */
 void con_hex2(const char *label, const char *a, uint32_t va, const char *b, uint32_t vb);
+void con_fill_rect(int x, int y, int w, int h, uint32_t c);
+void con_big_str(int x, int y, const char *s, uint32_t fg, uint32_t bg);
+void con_fb_flush(void);
+void con_format_vec2_lines(uint64_t slot, const uint64_t *imem_dump,
+			   uint8_t pon88e, char lines[8][24]);
+void con_render_vec2_screen(uint64_t slot, const uint64_t *imem_dump,
+			    uint8_t pon88e);
 
 char *con_log(uint32_t *len);

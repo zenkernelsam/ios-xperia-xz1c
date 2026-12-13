@@ -9,6 +9,7 @@ CFLAGS="-O2 -ffreestanding -nostdlib -fno-pic -mgeneral-regs-only -mstrict-align
 [ "${PURE:-0}" != 0 ] && CFLAGS="$CFLAGS -DSHIM_PURE=$PURE"
 [ -n "${BEACON:-}" ] && CFLAGS="$CFLAGS -DSHIM_BEACON=$BEACON"
 [ "${RET:-0}" = 1 ] && CFLAGS="$CFLAGS -DSHIM_RET_FASTBOOT"
+[ "${VEC2_SCREEN:-0}" = 1 ] && CFLAGS="$CFLAGS -DSHIM_VEC2_SCREEN=1"
 [ -n "${POFF:-}" ] && CFLAGS="$CFLAGS -DPAYLOAD_OFF=$POFF"
 [ -n "${KOFF:-}" ] && CFLAGS="$CFLAGS -DKENTRY_OFF=$KOFF"
 mkdir -p out

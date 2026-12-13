@@ -190,6 +190,17 @@ vectors2:
 	vent2 15
 
 exc2_common:
+#ifdef SHIM_VEC2_SCREEN
+	msr	daifset, #0xf
+	mrs	x11, CurrentEL
+	cmp	x11, #8
+	b.eq	0f
+	mrs	x11, sctlr_el1
+	bic	x11, x11, #1			/* MMU off for physical IMEM/FB/SPMI */
+	msr	sctlr_el1, x11
+	isb
+0:
+#endif
 	mov	w10, #(IMEM_DUMP & 0xffff)
 	movk	w10, #(IMEM_DUMP >> 16), lsl #16
 	str	w9, [x10]			/* +0x00 slot */
@@ -236,6 +247,14 @@ exc2_common:
 	str	w11, [x12]
 	dsb	sy
 	isb
+#ifdef SHIM_VEC2_SCREEN
+	msr	spsel, #1
+	adr	x1, _stack_top
+	mov	sp, x1
+	mov	x0, x9				/* slot */
+	mov	x1, x10				/* imem_dump (0x146bf780) */
+	bl	vec2_report_and_reset
+#endif
 3:	wfe
 	b	3b
 
