@@ -1,10 +1,11 @@
 # 文档入口
 
-当前设备、准确SHA、候选、独立判定和下一步统一看[STATUS](STATUS.md)。历史专题中的“当前／下一步／in-flight”只指原实验日期，不覆盖现行操作规则。
+当前已认证里程碑汇总看[STATUS](STATUS.md)，实时硬件锁、近期诊断与零记忆接力统一看本地 `_relay/` 3+1 入口（`_relay/SUBAGENT.md`、`_relay/ACTIVE-RELAY.md`、`_relay/PLAN.md`、`_relay/LOCK.json` 及 `_relay/sync_3way.py`）。历史专题中的“当前／下一步／in-flight”只指原实验日期，不覆盖现行操作规则。
 
 | 现行手册 | 唯一职责 |
 | --- | --- |
-| [STATUS](STATUS.md) | 实际设备、已验输入、候选、卡点 |
+| [STATUS](STATUS.md) | 已认证 Wave 里程碑汇总、实时 `_relay/` 指针与归档索引 |
+| [SUBAGENT](../SUBAGENT.md) | 根目录精简入口指针（指向 `_relay/SUBAGENT.md` 静态协议） |
 | [BUILD](BUILD.md) | 固定OSS源、Mac／WSL、新RAM与产物复现 |
 | [OPERATIONS](OPERATIONS.md) | 单发、0x06回程、串口扫描、相机 |
 | [LAYOUT](LAYOUT.md) | 正式目录、受保护输入、归档和恢复 |
@@ -84,8 +85,18 @@ runtime的[EOF收尾前报告](../reproducibility/lilac-pcm-runtime-cache-offlin
 | SMEM FIFO实现及STATUS整合前5份入口 | [pcm-smem 20261126](archive/20261126/pcm-smem-fifo/original-document-manifest.json) |
 | PCM运行时／缓存交接整合前5份入口 | [pcm-runtime 20261126](archive/20261126/pcm-runtime-cache/original-document-manifest.json) |
 | Mac旧38份文档与源文件 | [macos-patch-entry](archive/20261123/macos-patch-entry/original-document-manifest.json) |
+| 2026-12-13 SSOT 瘦身归档（Wave 1–28 全量日志 / 旧 SUBAGENT / 外设路线图） | [STATUS Wave 1–28 原文](archive/20261213/STATUS-waves-1-to-28-archive.md)、[SUBAGENT 2026-12-07 原文](archive/20261213/SUBAGENT-20261207-archive.md)、[PERIPHERALS-ROADMAP 2026-12-05](archive/20261213/PERIPHERALS-ROADMAP-2026-12-05.md) |
 
-旧handover／handout与编号手册在docs/archive；原字节与SHA保持。旧整理报告入口：[2026-11-12](ORGANIZATION-2026-11-12.md)、[2026-11-13](ORGANIZATION-2026-11-13.md)、[2026-11-15](ORGANIZATION-2026-11-15.md)。回收与复原统一由ORGANIZATION／LAYOUT说明，不从旧in-flight恢复执行。
+## 2026-12-13 归档路径映射表
+
+| 原路径 | 归档路径 | 说明 |
+| --- | --- | --- |
+| `docs/STATUS.md`（`378,636 B` 原文） | [docs/archive/20261213/STATUS-waves-1-to-28-archive.md](archive/20261213/STATUS-waves-1-to-28-archive.md) | 原字节归档，本体瘦身为里程碑摘要与 `_relay/` 指针 |
+| `SUBAGENT.md`（`36,641 B` 原文） | [docs/archive/20261213/SUBAGENT-20261207-archive.md](archive/20261213/SUBAGENT-20261207-archive.md) | 原字节归档，根目录精简为入口指针 |
+| `docs/PERIPHERALS-ROADMAP-2026-12-05.md` | [docs/archive/20261213/PERIPHERALS-ROADMAP-2026-12-05.md](archive/20261213/PERIPHERALS-ROADMAP-2026-12-05.md) | 历史外设路线图移入归档 |
+| `docs/ORGANIZATION-2026-11-{12,13,15}.md` | [2026-11-12](archive/20261115/ORGANIZATION-2026-11-12.md)、[2026-11-13](archive/20261115/ORGANIZATION-2026-11-13.md)、[2026-11-15](archive/20261115/ORGANIZATION-2026-11-15.md) | 历史整理报告移入 `docs/archive/20261115/` |
+
+旧handover／handout与编号手册在docs/archive；原字节与SHA保持。旧整理报告入口：[2026-11-12](archive/20261115/ORGANIZATION-2026-11-12.md)、[2026-11-13](archive/20261115/ORGANIZATION-2026-11-13.md)、[2026-11-15](archive/20261115/ORGANIZATION-2026-11-15.md)。回收与复原统一由ORGANIZATION／LAYOUT说明，不从旧in-flight恢复执行。
 
 原Earth当前输入重放与未采用NIR原型见[离线报告](../reproducibility/earth-link-host-offline-20261127.json)；本轮入口原文／SHA见[归档manifest](archive/20261127/earth-host-link-close-out/original-document-manifest.json)。
 

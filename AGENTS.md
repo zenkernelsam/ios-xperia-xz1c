@@ -2,6 +2,10 @@
 
 唯一正式源码与操作仓库D:/Desktop/Git/ios-xperia-xz1c；Mac为~/Desktop/ios-xperia-xz1c。Patch/Xperia只作参考／历史入口。先读README.md、docs/STATUS.md、docs/BUILD.md、docs/OPERATIONS.md；当前原结果与进程优先于历史工作日志，专题入口docs/INDEX.md。
 
+## `_relay/` 3+1 跨端协同入口（Untracked 本地协调层）
+
+多 Agent 协同、实时硬件锁与零记忆接力统一走 `_relay/` 3+1 互斥 SSOT：静态协议与启动模板见 `_relay/SUBAGENT.md`（根目录 `SUBAGENT.md` 为精简指针），实时状态与近轮结论见 `_relay/ACTIVE-RELAY.md`，待办路线见 `_relay/PLAN.md`，硬件锁见 `_relay/LOCK.json`，受保护路径拦截与三端同步统一通过 `py -3.12 _relay/sync_3way.py`（`check` / `commit` / `push-sync` / `verify-artifact`）执行。`_relay/` 保持 untracked，严禁 `git add` 或提交。
+
 ## 当前授权与范围
 
 用户授权BH905ND69G无人值守迭代，要求当前轮结束后先整理Mac和本周文档。本轮原生回收与整合按ORGANIZATION及原receipt记录；手机当前状态、controller／worker及in-flight统一以STATUS与实际进程为准。不派子代理。精确基线、候选、原失败与下一步只在STATUS维护，不在各入口复制多轮工作日志。
