@@ -367,7 +367,7 @@ diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
 index ace734d..d5428bc 100644
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
-@@ -1037,15 +1037,50 @@ sweet_ddr_panic(const char *s, unsigned long caller)
+@@ -1037,15 +1037,55 @@ sweet_ddr_panic(const char *s, unsigned long caller)
  #if defined(SWEET)
  /* If this is the generic assertion panic, identify the assertion by hashing
   * its file name and line from the va_list (as the final PON write). */
@@ -378,6 +378,7 @@ index ace734d..d5428bc 100644
 +extern void vermeer_debug_append(const char *data, int size);
 +extern void sweet_usb_panic_drain(void);
 +extern void sweet_reset_to_fastboot(void);
++extern volatile uint32_t *sweet_wdt_rst;
 +
 +int sweet_panic_in_progress(void);
 +int
@@ -397,6 +398,10 @@ index ace734d..d5428bc 100644
 +static void
 +sweet_panic_usb_drain_cb(void *ctx __unused)
 +{
++	if (sweet_wdt_rst != NULL) {
++		*sweet_wdt_rst = 1;
++		__asm__ volatile("dsb sy" ::: "memory");
++	}
 +	sweet_usb_panic_drain();
 +}
 +
@@ -425,7 +430,7 @@ index ace734d..d5428bc 100644
  	sweet_reset_to_fastboot();
  }
  
-@@ -1096,7 +1131,7 @@ panic(const char *str, ...)
+@@ -1096,7 +1136,7 @@ panic(const char *str, ...)
  		sweet_panic_state = 1;
  		sweet_ddr_panic(sweet_fmt, (unsigned long)(char *)__builtin_return_address(0));
  		sweet_panic_assert_hash(str, panic_str_args, (unsigned long)(char *)__builtin_return_address(0));
@@ -434,7 +439,7 @@ index ace734d..d5428bc 100644
  		sweet_panic_state = 2;
  	}
  #endif
-@@ -1123,7 +1158,7 @@ panic_with_options(unsigned int reason, void *ctx, uint64_t debugger_options_mas
+@@ -1123,7 +1163,7 @@ panic_with_options(unsigned int reason, void *ctx, uint64_t debugger_options_mas
  		va_end(sweet_ap);
  		sweet_panic_state = 1;
  		sweet_ddr_panic(sweet_fmt, (unsigned long)(char *)__builtin_return_address(0));
