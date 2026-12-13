@@ -1,0 +1,845 @@
+# v772 Patch 0046 (Wave 31): PMI8998 FG Gen3 Batt SoC (qcom,pmi8998@2/qcom,qpnp-fg-gen3/qcom,fg-batt-soc@4000, PPID 0x240) Strictly Read-Only SPMI Observer
+# Target base: v771 overlay (after 0001..0041 + 0044)
+# Scope: iokit/Kernel/arm/LilacPmicFgBattSocCore.h,
+#        iokit/Kernel/arm/LilacPeriphServices.cpp, iokit/Kernel/arm/test_v772_fgbattsoc_proto.cpp
+# Non-frozen rebuild targets: LilacPeriphServices.arm64.cpo
+# Frozen objects touched: ZERO (0 / 1,107; SweetGPU.cpp, sweet_spmi.o & xnu/lilac-current.patch untouched)
+# Hardware safety: 100% read-only SPMI observer (sweet_spmi_read_ppid EXT_READ, 0 writes);
+#                  1 PPID (0x240: SID 2, base 0x4000, size 0x100, status "okay");
+#                  10-address strictly read-only, non-arbitrated allowlist
+#                  (0x00,0x01,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x10 = 10 pairs);
+#                  strictly blocks ALL IRQ latch/clear/enable (0x11..0x1F),
+#                  reserved (0x02..0x03, 0x0B..0x0F, 0x20..0x3F),
+#                  and ALL control/config/SEC_ACCESS/TM regs (0x40..0xFF);
+#                  ZERO writes, ZERO arbitrated SRAM access;
+#                  mandatory async timer-only first SPMI read (1000ms first, 5000ms steady);
+#                  sweetfgbattsoc=0 bypass; 3-fault fail-closed; SWEET FGBATTSOC V772 log < 180 B;
+#                  35/35 periph flags (SWEET PERIPH V740 untouched + SWEET PERIPH V740B with fgbattsoc=%u).
+
+diff --git a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPeriphServices.cpp
+--- a/iokit/Kernel/arm/LilacPeriphServices.cpp
++++ b/iokit/Kernel/arm/LilacPeriphServices.cpp
+@@ -53,6 +53,7 @@
+ #include "LilacPmicAdcTmCore.h"
+ #include "LilacPmicLpgLutCore.h"
+ #include "LilacPmicFgMemifCore.h"
++#include "LilacPmicFgBattSocCore.h"
+ 
+ extern "C" {
+ int sweet_spmi_init(void);
+@@ -377,8 +378,16 @@
+ static int
+ lilac_v771_fgmemif_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
+ {
+ 	if (!out || !lilac_v771_fgmemif_reg_allowed(ppid, off)) return -1;
+ 	return sweet_spmi_read_ppid(ppid, off, out);
+ }
++
++/* Strictly 100% read-only SPMI observer accessor for PMI8998 FG Gen3 Batt SoC (0 writes). */
++static int
++lilac_v772_fgbattsoc_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
++{
++	if (!out || !lilac_v772_fgbattsoc_reg_allowed(ppid, off)) return -1;
++	return sweet_spmi_read_ppid(ppid, off, out);
++}
+ 
+ class LilacHapticsService : public IOService {
+@@ -5201,7 +5210,156 @@
+ IOReturn
+ LilacPmicFgMemifService::setProperties(OSObject *)
+ {
+ 	return kIOReturnUnsupported;
+ }
+ 
++class LilacPmicFgBattSocService : public IOService {
++	OSDeclareDefaultStructors(LilacPmicFgBattSocService);
++public:
++	bool initService(bool spmi_ready, bool enabled);
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++private:
++	struct lilac_v772_fgbattsoc_state fState;
++	struct lilac_v772_fgbattsoc_ops fOps;
++	IOWorkLoop *fLoop;
++	IOTimerEventSource *fTimer;
++	bool fSpmiReady;
++	bool fRunning;
++	bool fFirstErrorLogged;
++	void publishProperties(void);
++	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
++	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
++};
++
++OSDefineMetaClassAndStructors(LilacPmicFgBattSocService, IOService);
++
++void
++LilacPmicFgBattSocService::publishProperties(void)
++{
++	setProperty("bypassed", fState.bypassed);
++	setProperty("stopped", fState.stopped);
++	setProperty("diag-stage", (uint32_t)fState.diag_stage, 32);
++	setProperty("poll-ok", (uint32_t)fState.poll_ok, 32);
++	setProperty("invalid-samples", (uint32_t)fState.invalid_samples, 32);
++	setProperty("oob-samples", (uint32_t)fState.oob_samples, 32);
++	if (fState.sample.valid) {
++		setProperty("fgbattsoc-ptype", (uint32_t)fState.sample.ptype, 32);
++		setProperty("fgbattsoc-psub", (uint32_t)fState.sample.psub, 32);
++		setProperty("fgbattsoc-dig-maj", (uint32_t)fState.sample.dig_maj, 32);
++		setProperty("fgbattsoc-dig-min", (uint32_t)fState.sample.dig_min, 32);
++		setProperty("fgbattsoc-rt-sts", (uint32_t)fState.sample.rt_sts, 32);
++		setProperty("fgbattsoc-alg-sts", (uint32_t)fState.sample.alg_sts, 32);
++		setProperty("fgbattsoc-aux-sts", (uint32_t)fState.sample.aux_sts, 32);
++		setProperty("fgbattsoc-slp-sts", (uint32_t)fState.sample.slp_sts, 32);
++		setProperty("fgbattsoc-msoc", (uint32_t)fState.sample.msoc, 32);
++		setProperty("fgbattsoc-msoc-cp", (uint32_t)fState.sample.msoc_cp, 32);
++		setProperty("fgbattsoc-soc-pct", (uint32_t)fState.sample.soc_pct, 32);
++	}
++}
++
++bool
++LilacPmicFgBattSocService::initService(bool spmi_ready, bool enabled)
++{
++	if (!IOService::init()) return false;
++	fSpmiReady = spmi_ready;
++	fOps.spmi_read = lilac_v772_fgbattsoc_spmi_read;
++	fLoop = nullptr;
++	fTimer = nullptr;
++	fRunning = false;
++	fFirstErrorLogged = false;
++	lilac_v772_fgbattsoc_init(&fState, enabled);
++	setName("pmic-fgbattsoc-observer");
++	setProperty("compatible", "qcom,pmi8998-fgbattsoc-observer");
++	setProperty("first-poll-ms", (uint32_t)LILAC_V772_FGBATTSOC_FIRST_POLL_MS, 32);
++	setProperty("poll-ms", (uint32_t)LILAC_V772_FGBATTSOC_POLL_MS, 32);
++	if (fState.bypassed) {
++		char line[LILAC_V772_FGBATTSOC_LINE_MAX];
++		(void)lilac_v772_fgbattsoc_format_line(&fState, line);
++		IOLog("%s\n", line);
++	}
++	publishProperties();
++	return true;
++}
++
++bool
++LilacPmicFgBattSocService::start(IOService *provider)
++{
++	if (!IOService::start(provider)) return false;
++	if (fState.bypassed || fState.stopped || !fSpmiReady) return true;
++	fLoop = IOWorkLoop::workLoop();
++	fTimer = IOTimerEventSource::timerEventSource(this, &LilacPmicFgBattSocService::timerFired);
++	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
++		fRunning = true;
++		fTimer->setTimeoutMS(LILAC_V772_FGBATTSOC_FIRST_POLL_MS);
++	}
++	return true;
++}
++
++void
++LilacPmicFgBattSocService::timerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	auto *self = OSDynamicCast(LilacPmicFgBattSocService, owner);
++	if (!self || !self->fRunning) return;
++	auto rc = lilac_v772_fgbattsoc_poll_step(&self->fState, &self->fOps, nullptr);
++	char line[LILAC_V772_FGBATTSOC_LINE_MAX];
++	if (rc == LILAC_V772_FGBATTSOC_OK) {
++		self->publishProperties();
++		if (lilac_v772_fgbattsoc_should_log(&self->fState)) {
++			(void)lilac_v772_fgbattsoc_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V772_FGBATTSOC_NO_VALID) {
++		self->publishProperties();
++		if (!self->fFirstErrorLogged) {
++			self->fFirstErrorLogged = true;
++			(void)lilac_v772_fgbattsoc_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V772_FGBATTSOC_STOPPED) {
++		self->fRunning = false;
++		self->publishProperties();
++		(void)lilac_v772_fgbattsoc_format_line(&self->fState, line);
++		IOLog("%s\n", line);
++		return;
++	}
++	sender->setTimeoutMS(LILAC_V772_FGBATTSOC_POLL_MS);
++}
++
++IOReturn
++LilacPmicFgBattSocService::stopPolling(OSObject *owner, void *, void *, void *, void *)
++{
++	auto *self = OSDynamicCast(LilacPmicFgBattSocService, owner);
++	if (!self) return kIOReturnBadArgument;
++	self->fRunning = false;
++	if (self->fTimer) { self->fTimer->cancelTimeout(); self->fTimer->disable(); }
++	return kIOReturnSuccess;
++}
++
++void
++LilacPmicFgBattSocService::stop(IOService *provider)
++{
++	if (fLoop && fTimer) {
++		(void)fLoop->runAction(&LilacPmicFgBattSocService::stopPolling, this);
++		fLoop->removeEventSource(fTimer);
++	}
++	IOService::stop(provider);
++}
++
++void
++LilacPmicFgBattSocService::free(void)
++{
++	OSSafeReleaseNULL(fTimer);
++	OSSafeReleaseNULL(fLoop);
++	IOService::free();
++}
++
++IOReturn
++LilacPmicFgBattSocService::setProperties(OSObject *)
++{
++	return kIOReturnUnsupported;
++}
++
+ static bool g_lilac_v740_periph_attached;
+@@ -5688,13 +5846,27 @@
+ 		} else {
+ 			fm->release();
+ 		}
+ 	}
++	uint32_t fgbattsoc_arg = 1u;
++	(void)PE_parse_boot_argn("sweetfgbattsoc", &fgbattsoc_arg, sizeof(fgbattsoc_arg));
++	bool fgbattsoc_en = (fgbattsoc_arg != 0u);
++	bool fgbattsoc_spmi_ok = fgbattsoc_en && (sweet_spmi_init() == 0);
++	bool fgbattsoc_ok = false;
++	if (auto fb = new LilacPmicFgBattSocService) {
++		if (fb->initService(fgbattsoc_spmi_ok, fgbattsoc_en) &&
++		    fb->attach(expert) && fb->start(expert)) {
++			fb->registerService();
++			fgbattsoc_ok = true;
++		} else {
++			fb->release();
++		}
++	}
+ 	/* Split registration summary into two < 255 B IOLog calls to stay under XNU's 255 B cap. */
+ 	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u batif=%u dcin=%u chgr=%u rradc=%u pon=%u pdphy=%u wled=%u lpg=%u qnovo=%u misc=%u pmipon=%u smbmisc=%u otg=%u\n",
+ 	    dt_ok ? 1u : 0u, hap_ok ? 1u : 0u, rgb_ok ? 1u : 0u, hall_ok ? 1u : 0u,
+ 	    tsens_ok ? 1u : 0u, cpufreq_ok ? 1u : 0u, pwr_ok ? 1u : 0u, rtc_ok ? 1u : 0u, vreg_ok ? 1u : 0u,
+ 	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u, dcin_ok ? 1u : 0u, chgr_ok ? 1u : 0u, rradc_ok ? 1u : 0u, pon_ok ? 1u : 0u, pdphy_ok ? 1u : 0u, wled_ok ? 1u : 0u, lpg_ok ? 1u : 0u, qnovo_ok ? 1u : 0u, misc_ok ? 1u : 0u, pmipon_ok ? 1u : 0u, smbmisc_ok ? 1u : 0u, otg_ok ? 1u : 0u);
+-	IOLog("SWEET PERIPH V740B: pm8005gpio=%u adctm=%u lpglut=%u fgmemif=%u\n",
+-	    pm8005gpio_ok ? 1u : 0u, adctm_ok ? 1u : 0u, lpglut_ok ? 1u : 0u, fgmemif_ok ? 1u : 0u);
++	IOLog("SWEET PERIPH V740B: pm8005gpio=%u adctm=%u lpglut=%u fgmemif=%u fgbattsoc=%u\n",
++	    pm8005gpio_ok ? 1u : 0u, adctm_ok ? 1u : 0u, lpglut_ok ? 1u : 0u, fgmemif_ok ? 1u : 0u, fgbattsoc_ok ? 1u : 0u);
+ }
+ #endif /* SWEET */
+diff --git a/iokit/Kernel/arm/LilacPmicFgBattSocCore.h b/iokit/Kernel/arm/LilacPmicFgBattSocCore.h
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/LilacPmicFgBattSocCore.h
+@@ -0,0 +1,360 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * v772 Non-Frozen Peripheral Prototype Core:
++ *   LilacPmicFgBattSocService -- PMI8998 FG Gen3 Batt SoC Peripheral
++ *   (qcom,pmi8998@2/qcom,qpnp-fg-gen3/qcom,fg-batt-soc@4000; SID 2, base 0x4000, PPID 0x240)
++ *   Strictly Read-Only, Non-Arbitrated Revision, Peripheral ID, Algorithm Status,
++ *   Monotonic SoC & Real-Time Interrupt SPMI Observer.
++ *   Architecture mirrors v771 hardened async timer-only SPMI observer (99e44658).
++ *
++ * Device-tree verified against repository build/v742-tsens-and-stage5-prep-20261208/lilac.dts:
++ *   - Parent: /soc/qcom,spmi@800f000/qcom,pmi8998@2/qcom,qpnp-fg-gen3
++ *   - Node:   qcom,fg-batt-soc@4000 (status = "okay", reg = <0x4000 0x100>,
++ *             interrupts = <0x02 0x40 0x00..0x07>,
++ *             interrupt-names = "soc-update", "soc-ready", "bsoc-delta", "msoc-delta",
++ *                               "msoc-low", "msoc-empty", "msoc-high", "msoc-full")
++ *   - Peripheral: SID 2, base 0x4000, size 0x100 -> PPID 0x240
++ *
++ * Register map & offsets verified against Qualcomm FG Gen3 (PMI8998) fg-reg.h / qpnp-fg-gen3.c:
++ *   PPID 0x240 (10 strictly read-only, non-arbitrated offsets = 10 allowed pairs):
++ *   - 0x00 REVISION1          (DIG_MINOR; standard QPNP read-only revision)
++ *   - 0x01 REVISION2          (DIG_MAJOR; standard QPNP read-only revision)
++ *   - 0x04 PERPH_TYPE         (standard QPNP peripheral type; FG_BATT_SOC=0x20; accept any non-0x00/0xFF)
++ *   - 0x05 PERPH_SUBTYPE      (standard QPNP peripheral subtype; FG_BATT_SOC_PMI8998=0x09; accept any non-0x00/0xFF)
++ *   - 0x06 FG_ALG_STS         (FG algorithm status; strictly read-only)
++ *   - 0x07 FG_ALG_AUX_STS0    (FG algorithm auxiliary status 0; strictly read-only)
++ *   - 0x08 SLEEP_SHUTDOWN_STS (sleep/shutdown status; strictly read-only)
++ *   - 0x09 MONOTONIC_SOC      (monotonic SoC 0..255; strictly read-only)
++ *   - 0x0A MONOTONIC_SOC_CP   (monotonic SoC copy 0..255; strictly read-only)
++ *   - 0x10 INT_RT_STS         (real-time interrupt status; strictly read-only)
++ *
++ * Safety invariants:
++ *   1. 100% READ-ONLY SPMI OBSERVER: zero write callbacks; only sweet_spmi_read_ppid().
++ *   2. Strict 1-PPID / 10-address allowlist (0x240 x 10 offsets = 10 pairs);
++ *      ALL IRQ latch/clear/enable regs (0x11..0x1F), reserved (0x02..0x03, 0x0B..0x0F,
++ *      0x20..0x3F), ALL control/config/SEC_ACCESS/TM regs (0x40..0xFF), and all other
++ *      PPIDs are STRICTLY BLOCKED. ZERO writes, ZERO arbitrated SRAM access.
++ *   3. Zero floating-point arithmetic.
++ *   4. Zero touches to frozen objects (0 / 1,107; SweetGPU.cpp, sweet_spmi.o &
++ *      xnu/lilac-current.patch untouched).
++ *   5. Boot-arg bypass: sweetfgbattsoc=0 disables SPMI probing and polling (0 reads).
++ *   6. 3 consecutive faults -> fail-closed (stopped=1, 0 further SPMI reads).
++ *   7. Mandatory async timer-only first SPMI read (1000ms first, 5000ms steady).
++ *   8. Single-line kernel telemetry log strictly < 180 bytes.
++ */
++#ifndef LILAC_PMIC_FGBATTSOC_CORE_H
++#define LILAC_PMIC_FGBATTSOC_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#if !defined(KERNEL) && !defined(XNU_KERNEL_PRIVATE)
++#include <stdio.h>
++#else
++#include <libkern/libkern.h>
++#endif
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++    LILAC_V772_PPID_PMI8998_FGBATTSOC      = 0x240u, /* pmi8998@2 FG Gen3 Batt SoC (base 0x4000) */
++
++    /* Strictly read-only, non-arbitrated offsets on PPID 0x240 */
++    LILAC_V772_FGBATTSOC_REV1_OFF          = 0x00u, /* DIG_MINOR */
++    LILAC_V772_FGBATTSOC_REV2_OFF          = 0x01u, /* DIG_MAJOR */
++    LILAC_V772_FGBATTSOC_PERPH_TYPE_OFF    = 0x04u,
++    LILAC_V772_FGBATTSOC_SUBTYPE_OFF       = 0x05u,
++    LILAC_V772_FGBATTSOC_ALG_STS_OFF       = 0x06u, /* FG_ALG_STS */
++    LILAC_V772_FGBATTSOC_AUX_STS0_OFF      = 0x07u, /* FG_ALG_AUX_STS0 */
++    LILAC_V772_FGBATTSOC_SLP_STS_OFF       = 0x08u, /* SLEEP_SHUTDOWN_STS */
++    LILAC_V772_FGBATTSOC_MSOC_OFF          = 0x09u, /* MONOTONIC_SOC */
++    LILAC_V772_FGBATTSOC_MSOC_CP_OFF       = 0x0Au, /* MONOTONIC_SOC_CP */
++    LILAC_V772_FGBATTSOC_RT_STS_OFF        = 0x10u, /* INT_RT_STS */
++
++    /* Cadence & bounds */
++    LILAC_V772_FGBATTSOC_FIRST_POLL_MS     = 1000u,
++    LILAC_V772_FGBATTSOC_POLL_MS           = 5000u,
++    LILAC_V772_FGBATTSOC_LOG_EVERY_N       = 6u,
++    LILAC_V772_FGBATTSOC_MAX_STREAK        = 3u,
++    LILAC_V772_FGBATTSOC_LINE_MAX          = 180u
++};
++
++enum lilac_v772_fgbattsoc_rc {
++    LILAC_V772_FGBATTSOC_OK       = 0,
++    LILAC_V772_FGBATTSOC_BYPASSED = 1,
++    LILAC_V772_FGBATTSOC_NO_VALID = -1,
++    LILAC_V772_FGBATTSOC_STOPPED  = -4
++};
++
++struct lilac_v772_fgbattsoc_ops {
++    int (*spmi_read)(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out);
++};
++
++struct lilac_v772_fgbattsoc_sample {
++    uint8_t dig_min;
++    uint8_t dig_maj;
++    uint8_t ptype;
++    uint8_t psub;
++    uint8_t rt_sts;
++    uint8_t alg_sts;
++    uint8_t aux_sts;
++    uint8_t slp_sts;
++    uint8_t msoc;
++    uint8_t msoc_cp;
++    uint8_t soc_pct;
++    bool    valid;
++};
++
++struct lilac_v772_fgbattsoc_state {
++    bool     bypassed;
++    bool     stopped;
++    bool     has_valid;
++    uint8_t  diag_stage;
++    uint32_t bad_streak;
++    uint32_t poll_ok;
++    uint32_t invalid_samples;
++    uint32_t oob_samples;
++    uint32_t last_logged_poll;
++    uint32_t prev_ctrl_sig;
++    struct lilac_v772_fgbattsoc_sample sample;
++};
++
++static inline bool
++lilac_v772_fgbattsoc_ppid_allowed(uint32_t ppid)
++{
++    return ppid == LILAC_V772_PPID_PMI8998_FGBATTSOC;
++}
++
++static inline bool
++lilac_v772_fgbattsoc_reg_allowed(uint32_t ppid, uint32_t off)
++{
++    if (!lilac_v772_fgbattsoc_ppid_allowed(ppid)) return false;
++    return off == LILAC_V772_FGBATTSOC_REV1_OFF ||
++           off == LILAC_V772_FGBATTSOC_REV2_OFF ||
++           off == LILAC_V772_FGBATTSOC_PERPH_TYPE_OFF ||
++           off == LILAC_V772_FGBATTSOC_SUBTYPE_OFF ||
++           off == LILAC_V772_FGBATTSOC_ALG_STS_OFF ||
++           off == LILAC_V772_FGBATTSOC_AUX_STS0_OFF ||
++           off == LILAC_V772_FGBATTSOC_SLP_STS_OFF ||
++           off == LILAC_V772_FGBATTSOC_MSOC_OFF ||
++           off == LILAC_V772_FGBATTSOC_MSOC_CP_OFF ||
++           off == LILAC_V772_FGBATTSOC_RT_STS_OFF;
++}
++
++static inline int
++lilac_v772_fgbattsoc_safe_read(const struct lilac_v772_fgbattsoc_ops *ops, void *ctx,
++                               uint32_t ppid, uint32_t off, uint8_t *out)
++{
++    if (!ops || !ops->spmi_read || !out) return -1;
++    if (!lilac_v772_fgbattsoc_reg_allowed(ppid, off)) return -1;
++    return ops->spmi_read(ctx, ppid, off, out);
++}
++
++static inline void
++lilac_v772_fgbattsoc_init(struct lilac_v772_fgbattsoc_state *st, bool enabled)
++{
++    if (!st) return;
++    memset(st, 0, sizeof(*st));
++    st->bypassed = !enabled;
++}
++
++static inline uint8_t
++lilac_v772_fgbattsoc_msoc_to_pct(uint8_t msoc)
++{
++    return (uint8_t)(((uint32_t)msoc * 100u + 127u) / 255u);
++}
++
++static inline uint8_t
++lilac_v772_fgbattsoc_read_sample(const struct lilac_v772_fgbattsoc_ops *ops, void *ctx,
++                                 struct lilac_v772_fgbattsoc_sample *out)
++{
++    uint8_t ptype = 0u, psub = 0u, dmin = 0u, dmaj = 0u;
++    uint8_t alg = 0u, aux = 0u, slp = 0u, msoc = 0u, msoc_cp = 0u, rt = 0u;
++
++    if (!out) return 1u;
++    memset(out, 0, sizeof(*out));
++
++    if (lilac_v772_fgbattsoc_safe_read(ops, ctx, LILAC_V772_PPID_PMI8998_FGBATTSOC,
++                                       LILAC_V772_FGBATTSOC_PERPH_TYPE_OFF, &ptype) != 0 ||
++        lilac_v772_fgbattsoc_safe_read(ops, ctx, LILAC_V772_PPID_PMI8998_FGBATTSOC,
++                                       LILAC_V772_FGBATTSOC_SUBTYPE_OFF, &psub) != 0 ||
++        lilac_v772_fgbattsoc_safe_read(ops, ctx, LILAC_V772_PPID_PMI8998_FGBATTSOC,
++                                       LILAC_V772_FGBATTSOC_REV1_OFF, &dmin) != 0 ||
++        lilac_v772_fgbattsoc_safe_read(ops, ctx, LILAC_V772_PPID_PMI8998_FGBATTSOC,
++                                       LILAC_V772_FGBATTSOC_REV2_OFF, &dmaj) != 0) {
++        return 1u;
++    }
++    if (ptype == 0x00u || ptype == 0xFFu || psub == 0x00u || psub == 0xFFu) {
++        out->ptype = ptype;
++        out->psub = psub;
++        return 2u;
++    }
++    if (lilac_v772_fgbattsoc_safe_read(ops, ctx, LILAC_V772_PPID_PMI8998_FGBATTSOC,
++                                       LILAC_V772_FGBATTSOC_RT_STS_OFF, &rt) != 0 ||
++        lilac_v772_fgbattsoc_safe_read(ops, ctx, LILAC_V772_PPID_PMI8998_FGBATTSOC,
++                                       LILAC_V772_FGBATTSOC_ALG_STS_OFF, &alg) != 0 ||
++        lilac_v772_fgbattsoc_safe_read(ops, ctx, LILAC_V772_PPID_PMI8998_FGBATTSOC,
++                                       LILAC_V772_FGBATTSOC_AUX_STS0_OFF, &aux) != 0 ||
++        lilac_v772_fgbattsoc_safe_read(ops, ctx, LILAC_V772_PPID_PMI8998_FGBATTSOC,
++                                       LILAC_V772_FGBATTSOC_SLP_STS_OFF, &slp) != 0) {
++        return 3u;
++    }
++    if (lilac_v772_fgbattsoc_safe_read(ops, ctx, LILAC_V772_PPID_PMI8998_FGBATTSOC,
++                                       LILAC_V772_FGBATTSOC_MSOC_OFF, &msoc) != 0 ||
++        lilac_v772_fgbattsoc_safe_read(ops, ctx, LILAC_V772_PPID_PMI8998_FGBATTSOC,
++                                       LILAC_V772_FGBATTSOC_MSOC_CP_OFF, &msoc_cp) != 0) {
++        return 4u;
++    }
++    if (rt == 0xFFu && alg == 0xFFu && aux == 0xFFu &&
++        slp == 0xFFu && msoc == 0xFFu && msoc_cp == 0xFFu) {
++        return 5u;
++    }
++
++    out->dig_min = dmin;
++    out->dig_maj = dmaj;
++    out->ptype   = ptype;
++    out->psub    = psub;
++    out->rt_sts  = rt;
++    out->alg_sts = alg;
++    out->aux_sts = aux;
++    out->slp_sts = slp;
++    out->msoc    = msoc;
++    out->msoc_cp = msoc_cp;
++    out->soc_pct = lilac_v772_fgbattsoc_msoc_to_pct(msoc);
++    out->valid   = true;
++    return 0u;
++}
++
++static inline uint32_t
++lilac_v772_fgbattsoc_fnv1a_byte(uint32_t h, uint8_t b)
++{
++    h ^= (uint32_t)b;
++    h *= 16777619u;
++    return h;
++}
++
++static inline uint32_t
++lilac_v772_fgbattsoc_compute_ctrl_sig(const struct lilac_v772_fgbattsoc_sample *s)
++{
++    uint32_t h = 2166136261u;
++    if (!s || !s->valid) return 0u;
++    h = lilac_v772_fgbattsoc_fnv1a_byte(h, s->dig_min);
++    h = lilac_v772_fgbattsoc_fnv1a_byte(h, s->dig_maj);
++    h = lilac_v772_fgbattsoc_fnv1a_byte(h, s->ptype);
++    h = lilac_v772_fgbattsoc_fnv1a_byte(h, s->psub);
++    h = lilac_v772_fgbattsoc_fnv1a_byte(h, s->rt_sts);
++    h = lilac_v772_fgbattsoc_fnv1a_byte(h, s->alg_sts);
++    h = lilac_v772_fgbattsoc_fnv1a_byte(h, s->aux_sts);
++    h = lilac_v772_fgbattsoc_fnv1a_byte(h, s->slp_sts);
++    h = lilac_v772_fgbattsoc_fnv1a_byte(h, s->msoc);
++    h = lilac_v772_fgbattsoc_fnv1a_byte(h, s->msoc_cp);
++    return h;
++}
++
++static inline enum lilac_v772_fgbattsoc_rc
++lilac_v772_fgbattsoc_poll_step(struct lilac_v772_fgbattsoc_state *st,
++                               const struct lilac_v772_fgbattsoc_ops *ops,
++                               void *ctx)
++{
++    struct lilac_v772_fgbattsoc_sample s;
++    uint8_t stage = 0u;
++    if (!st) return LILAC_V772_FGBATTSOC_NO_VALID;
++    if (st->bypassed) return LILAC_V772_FGBATTSOC_BYPASSED;
++    if (st->stopped) return LILAC_V772_FGBATTSOC_STOPPED;
++    if (!ops || !ops->spmi_read) {
++        st->diag_stage = 1u;
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V772_FGBATTSOC_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V772_FGBATTSOC_STOPPED;
++        }
++        return LILAC_V772_FGBATTSOC_NO_VALID;
++    }
++
++    stage = lilac_v772_fgbattsoc_read_sample(ops, ctx, &s);
++    st->diag_stage = stage;
++    if (stage != 0u) {
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V772_FGBATTSOC_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V772_FGBATTSOC_STOPPED;
++        }
++        return LILAC_V772_FGBATTSOC_NO_VALID;
++    }
++
++    st->prev_ctrl_sig = lilac_v772_fgbattsoc_compute_ctrl_sig(&st->sample);
++    st->sample = s;
++    st->bad_streak = 0u;
++    st->has_valid = true;
++    st->poll_ok++;
++    return LILAC_V772_FGBATTSOC_OK;
++}
++
++static inline bool
++lilac_v772_fgbattsoc_should_log(const struct lilac_v772_fgbattsoc_state *st)
++{
++    if (!st || st->bypassed || st->stopped || !st->has_valid) return false;
++    if (st->poll_ok == 1u) return true;
++    if (lilac_v772_fgbattsoc_compute_ctrl_sig(&st->sample) != st->prev_ctrl_sig) return true;
++    if (st->poll_ok >= st->last_logged_poll + LILAC_V772_FGBATTSOC_LOG_EVERY_N) return true;
++    return false;
++}
++
++static inline size_t
++lilac_v772_fgbattsoc_format_line(struct lilac_v772_fgbattsoc_state *st,
++                                 char out[LILAC_V772_FGBATTSOC_LINE_MAX])
++{
++    int n = 0;
++    if (!st || !out) return 0u;
++    if (st->bypassed) {
++        n = snprintf(out, LILAC_V772_FGBATTSOC_LINE_MAX,
++                     "SWEET FGBATTSOC V772: bypassed=1 arg=sweetfgbattsoc=0");
++    } else if (st->stopped) {
++        n = snprintf(out, LILAC_V772_FGBATTSOC_LINE_MAX,
++                     "SWEET FGBATTSOC V772: stopped=1 streak=%u inv=%u oob=%u d=%u",
++                     (unsigned)st->bad_streak,
++                     (unsigned)st->invalid_samples,
++                     (unsigned)st->oob_samples,
++                     (unsigned)st->diag_stage);
++    } else if (!st->has_valid) {
++        n = snprintf(out, LILAC_V772_FGBATTSOC_LINE_MAX,
++                     "SWEET FGBATTSOC V772: ok=0 err=no_valid_fgbattsoc d=%u",
++                     (unsigned)st->diag_stage);
++    } else {
++        n = snprintf(out, LILAC_V772_FGBATTSOC_LINE_MAX,
++                     "SWEET FGBATTSOC V772: ok=1 id=%02x/%02x rev=%u.%u rt=%02x alg=%02x/%02x/%02x msoc=%02x/%02x pct=%u p=%u d=%u",
++                     (unsigned)st->sample.ptype,
++                     (unsigned)st->sample.psub,
++                     (unsigned)st->sample.dig_maj,
++                     (unsigned)st->sample.dig_min,
++                     (unsigned)st->sample.rt_sts,
++                     (unsigned)st->sample.alg_sts,
++                     (unsigned)st->sample.aux_sts,
++                     (unsigned)st->sample.slp_sts,
++                     (unsigned)st->sample.msoc,
++                     (unsigned)st->sample.msoc_cp,
++                     (unsigned)st->sample.soc_pct,
++                     (unsigned)st->poll_ok,
++                     (unsigned)st->diag_stage);
++        st->last_logged_poll = st->poll_ok;
++    }
++    if (n < 0) {
++        out[0] = '\0';
++        return 0u;
++    }
++    if ((size_t)n >= LILAC_V772_FGBATTSOC_LINE_MAX) {
++        out[LILAC_V772_FGBATTSOC_LINE_MAX - 1u] = '\0';
++        return LILAC_V772_FGBATTSOC_LINE_MAX - 1u;
++    }
++    return (size_t)n;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* LILAC_PMIC_FGBATTSOC_CORE_H */
+diff --git a/iokit/Kernel/arm/test_v772_fgbattsoc_proto.cpp b/iokit/Kernel/arm/test_v772_fgbattsoc_proto.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/test_v772_fgbattsoc_proto.cpp
+@@ -0,0 +1,242 @@
++// SPDX-License-Identifier: BSD-2-Clause
++// Host unit tests for v772 PMI8998 FG Gen3 Batt SoC Peripheral (PPID 0x240)
++// Strictly Read-Only, Non-Arbitrated SPMI Observer (LilacPmicFgBattSocCore.h).
++#include "LilacPmicFgBattSocCore.h"
++
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <utility>
++
++static int g_pass = 0;
++static int g_fail = 0;
++
++#define CHECK(cond)                                                          \
++    do {                                                                     \
++        if (cond) {                                                          \
++            g_pass++;                                                        \
++        } else {                                                             \
++            g_fail++;                                                        \
++            std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond);    \
++        }                                                                    \
++    } while (0)
++
++struct MockFgBattSocSpmi {
++    std::map<std::pair<uint32_t, uint32_t>, uint8_t> regs;
++    std::map<std::pair<uint32_t, uint32_t>, int> fail_rc;
++    uint32_t reads = 0;
++    uint32_t writes = 0; /* Hardware safety invariant: MUST remain 0 */
++    uint32_t disallowed_reads = 0;
++
++    void set_nominal() {
++        regs.clear();
++        fail_rc.clear();
++        regs[{0x240u, 0x00u}] = 0x01u; /* DIG_MINOR */
++        regs[{0x240u, 0x01u}] = 0x02u; /* DIG_MAJOR */
++        regs[{0x240u, 0x04u}] = 0x20u; /* PERPH_TYPE (FG_BATT_SOC) */
++        regs[{0x240u, 0x05u}] = 0x09u; /* PERPH_SUBTYPE (PMI8998) */
++        regs[{0x240u, 0x06u}] = 0x01u; /* FG_ALG_STS */
++        regs[{0x240u, 0x07u}] = 0x00u; /* FG_ALG_AUX_STS0 */
++        regs[{0x240u, 0x08u}] = 0x00u; /* SLEEP_SHUTDOWN_STS */
++        regs[{0x240u, 0x09u}] = 0xCCu; /* MONOTONIC_SOC (~80%) */
++        regs[{0x240u, 0x0Au}] = 0xCCu; /* MONOTONIC_SOC_CP */
++        regs[{0x240u, 0x10u}] = 0x03u; /* INT_RT_STS (soc-update | soc-ready) */
++    }
++};
++
++static int mock_spmi_read(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out) {
++    auto *m = static_cast<MockFgBattSocSpmi *>(ctx);
++    if (!m || !out) return -1;
++    if (!lilac_v772_fgbattsoc_reg_allowed(ppid, off)) {
++        m->disallowed_reads++;
++        return -99;
++    }
++    m->reads++;
++    auto key = std::make_pair(ppid, off);
++    auto fit = m->fail_rc.find(key);
++    if (fit != m->fail_rc.end()) return fit->second;
++    auto rit = m->regs.find(key);
++    if (rit == m->regs.end()) return -2;
++    *out = rit->second;
++    return 0;
++}
++
++static void test_allowlist_boundaries() {
++    CHECK(lilac_v772_fgbattsoc_ppid_allowed(0x240u));
++    CHECK(!lilac_v772_fgbattsoc_ppid_allowed(0x23Fu));
++    CHECK(!lilac_v772_fgbattsoc_ppid_allowed(0x241u)); /* FG BATT_INFO */
++    CHECK(!lilac_v772_fgbattsoc_ppid_allowed(0x244u)); /* v771 FGMEMIF */
++    CHECK(!lilac_v772_fgbattsoc_ppid_allowed(0x3B0u)); /* v770 LPGLUT */
++    CHECK(!lilac_v772_fgbattsoc_ppid_allowed(0x034u)); /* v769 ADCTM */
++
++    int allowed_cnt = 0;
++    for (uint32_t off = 0x00u; off <= 0xFFu; ++off) {
++        bool exp = (off == 0x00u || off == 0x01u || off == 0x04u ||
++                    off == 0x05u || off == 0x06u || off == 0x07u ||
++                    off == 0x08u || off == 0x09u || off == 0x0Au ||
++                    off == 0x10u);
++        bool got = lilac_v772_fgbattsoc_reg_allowed(0x240u, off);
++        CHECK(got == exp);
++        if (got) allowed_cnt++;
++    }
++    CHECK(allowed_cnt == 10);
++    CHECK(!lilac_v772_fgbattsoc_reg_allowed(0x240u, 0x02u));
++    CHECK(!lilac_v772_fgbattsoc_reg_allowed(0x240u, 0x03u));
++    for (uint32_t off = 0x0Bu; off <= 0x0Fu; ++off) {
++        CHECK(!lilac_v772_fgbattsoc_reg_allowed(0x240u, off));
++    }
++    for (uint32_t off = 0x11u; off <= 0x1Fu; ++off) {
++        CHECK(!lilac_v772_fgbattsoc_reg_allowed(0x240u, off)); /* IRQ latch/clear/en blocked */
++    }
++    for (uint32_t off = 0x40u; off <= 0xFFu; ++off) {
++        CHECK(!lilac_v772_fgbattsoc_reg_allowed(0x240u, off)); /* CTL/CFG/SEC/TM blocked */
++    }
++}
++
++static void test_nominal_and_cadence() {
++    MockFgBattSocSpmi mock;
++    mock.set_nominal();
++    lilac_v772_fgbattsoc_ops ops{mock_spmi_read};
++    lilac_v772_fgbattsoc_state st;
++    lilac_v772_fgbattsoc_init(&st, true);
++    char line[LILAC_V772_FGBATTSOC_LINE_MAX];
++
++    CHECK(LILAC_V772_FGBATTSOC_FIRST_POLL_MS == 1000u);
++    CHECK(LILAC_V772_FGBATTSOC_POLL_MS == 5000u);
++    CHECK(LILAC_V772_FGBATTSOC_FIRST_POLL_MS < LILAC_V772_FGBATTSOC_POLL_MS);
++    CHECK(lilac_v772_fgbattsoc_msoc_to_pct(0x00u) == 0u);
++    CHECK(lilac_v772_fgbattsoc_msoc_to_pct(0xCCu) == 80u);
++    CHECK(lilac_v772_fgbattsoc_msoc_to_pct(0xFFu) == 100u);
++
++    CHECK(lilac_v772_fgbattsoc_poll_step(&st, &ops, &mock) == LILAC_V772_FGBATTSOC_OK);
++    CHECK(st.has_valid);
++    CHECK(st.poll_ok == 1u);
++    CHECK(st.diag_stage == 0u);
++    CHECK(st.sample.ptype == 0x20u);
++    CHECK(st.sample.psub == 0x09u);
++    CHECK(st.sample.dig_maj == 2u);
++    CHECK(st.sample.dig_min == 1u);
++    CHECK(st.sample.msoc == 0xCCu);
++    CHECK(st.sample.msoc_cp == 0xCCu);
++    CHECK(st.sample.soc_pct == 80u);
++    CHECK(lilac_v772_fgbattsoc_should_log(&st));
++
++    size_t len = lilac_v772_fgbattsoc_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V772_FGBATTSOC_LINE_MAX);
++    CHECK(std::strcmp(line,
++          "SWEET FGBATTSOC V772: ok=1 id=20/09 rev=2.1 rt=03 alg=01/00/00 msoc=cc/cc pct=80 p=1 d=0") == 0);
++
++    for (uint32_t p = 2u; p <= 6u; ++p) {
++        CHECK(lilac_v772_fgbattsoc_poll_step(&st, &ops, &mock) == LILAC_V772_FGBATTSOC_OK);
++        CHECK(st.poll_ok == p);
++        CHECK(!lilac_v772_fgbattsoc_should_log(&st));
++    }
++    CHECK(lilac_v772_fgbattsoc_poll_step(&st, &ops, &mock) == LILAC_V772_FGBATTSOC_OK);
++    CHECK(st.poll_ok == 7u);
++    CHECK(lilac_v772_fgbattsoc_should_log(&st));
++    len = lilac_v772_fgbattsoc_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V772_FGBATTSOC_LINE_MAX);
++
++    /* SoC/status change triggers immediate log & monotonic poll count */
++    mock.regs[{0x240u, 0x06u}] = 0x05u;
++    mock.regs[{0x240u, 0x07u}] = 0x02u;
++    mock.regs[{0x240u, 0x08u}] = 0x01u;
++    mock.regs[{0x240u, 0x09u}] = 0xFFu;
++    mock.regs[{0x240u, 0x0Au}] = 0xFFu;
++    CHECK(lilac_v772_fgbattsoc_poll_step(&st, &ops, &mock) == LILAC_V772_FGBATTSOC_OK);
++    CHECK(st.poll_ok == 8u);
++    CHECK(st.sample.soc_pct == 100u);
++    CHECK(lilac_v772_fgbattsoc_should_log(&st));
++    len = lilac_v772_fgbattsoc_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V772_FGBATTSOC_LINE_MAX);
++    CHECK(std::strcmp(line,
++          "SWEET FGBATTSOC V772: ok=1 id=20/09 rev=2.1 rt=03 alg=05/02/01 msoc=ff/ff pct=100 p=8 d=0") == 0);
++
++    CHECK(mock.writes == 0u);
++    CHECK(mock.disallowed_reads == 0u);
++}
++
++static void test_faults_and_fail_closed() {
++    MockFgBattSocSpmi mock;
++    mock.set_nominal();
++    lilac_v772_fgbattsoc_ops ops{mock_spmi_read};
++    lilac_v772_fgbattsoc_state st;
++    lilac_v772_fgbattsoc_init(&st, true);
++    char line[LILAC_V772_FGBATTSOC_LINE_MAX];
++
++    /* Bad ptype=0xFF -> stage 2 */
++    mock.regs[{0x240u, 0x04u}] = 0xFFu;
++    CHECK(lilac_v772_fgbattsoc_poll_step(&st, &ops, &mock) == LILAC_V772_FGBATTSOC_NO_VALID);
++    CHECK(st.diag_stage == 2u);
++    CHECK(st.bad_streak == 1u);
++    CHECK(lilac_v772_fgbattsoc_format_line(&st, line) > 0u);
++    CHECK(std::strcmp(line, "SWEET FGBATTSOC V772: ok=0 err=no_valid_fgbattsoc d=2") == 0);
++
++    /* All-0xFF bus stuck high -> stage 5 */
++    mock.set_nominal();
++    for (uint32_t off : {0x06u, 0x07u, 0x08u, 0x09u, 0x0Au, 0x10u}) {
++        mock.regs[{0x240u, off}] = 0xFFu;
++    }
++    CHECK(lilac_v772_fgbattsoc_poll_step(&st, &ops, &mock) == LILAC_V772_FGBATTSOC_NO_VALID);
++    CHECK(st.diag_stage == 5u);
++    CHECK(st.bad_streak == 2u);
++
++    /* 3rd consecutive fault on MONOTONIC_SOC -> fail-closed stage 4 */
++    mock.set_nominal();
++    mock.fail_rc[{0x240u, 0x09u}] = -5;
++    CHECK(lilac_v772_fgbattsoc_poll_step(&st, &ops, &mock) == LILAC_V772_FGBATTSOC_STOPPED);
++    CHECK(st.stopped);
++    CHECK(st.diag_stage == 4u);
++    CHECK(st.bad_streak == 3u);
++    size_t len = lilac_v772_fgbattsoc_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V772_FGBATTSOC_LINE_MAX);
++    CHECK(std::strcmp(line, "SWEET FGBATTSOC V772: stopped=1 streak=3 inv=3 oob=0 d=4") == 0);
++
++    /* Once stopped: 0 further SPMI reads */
++    uint32_t reads_before = mock.reads;
++    mock.set_nominal();
++    CHECK(lilac_v772_fgbattsoc_poll_step(&st, &ops, &mock) == LILAC_V772_FGBATTSOC_STOPPED);
++    CHECK(mock.reads == reads_before);
++    CHECK(mock.writes == 0u);
++}
++
++static void test_bypass_and_null_guards() {
++    MockFgBattSocSpmi mock;
++    mock.set_nominal();
++    lilac_v772_fgbattsoc_ops ops{mock_spmi_read};
++    lilac_v772_fgbattsoc_state st;
++    lilac_v772_fgbattsoc_init(&st, false);
++    char line[LILAC_V772_FGBATTSOC_LINE_MAX];
++
++    CHECK(st.bypassed);
++    CHECK(lilac_v772_fgbattsoc_poll_step(&st, &ops, &mock) == LILAC_V772_FGBATTSOC_BYPASSED);
++    CHECK(mock.reads == 0u);
++    CHECK(mock.writes == 0u);
++    CHECK(!lilac_v772_fgbattsoc_should_log(&st));
++    size_t len = lilac_v772_fgbattsoc_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V772_FGBATTSOC_LINE_MAX);
++    CHECK(std::strcmp(line, "SWEET FGBATTSOC V772: bypassed=1 arg=sweetfgbattsoc=0") == 0);
++
++    uint8_t dummy = 0u;
++    CHECK(lilac_v772_fgbattsoc_safe_read(&ops, &mock, 0x244u, 0x04u, &dummy) != 0);
++    CHECK(lilac_v772_fgbattsoc_safe_read(&ops, &mock, 0x240u, 0x11u, &dummy) != 0);
++    CHECK(lilac_v772_fgbattsoc_safe_read(&ops, &mock, 0x240u, 0x40u, &dummy) != 0);
++    CHECK(lilac_v772_fgbattsoc_safe_read(&ops, &mock, 0x240u, 0x50u, &dummy) != 0);
++    CHECK(lilac_v772_fgbattsoc_safe_read(&ops, &mock, 0x240u, 0xD0u, &dummy) != 0);
++    CHECK(lilac_v772_fgbattsoc_safe_read(nullptr, &mock, 0x240u, 0x04u, &dummy) != 0);
++    CHECK(lilac_v772_fgbattsoc_safe_read(&ops, &mock, 0x240u, 0x04u, nullptr) != 0);
++    CHECK(lilac_v772_fgbattsoc_poll_step(nullptr, &ops, &mock) == LILAC_V772_FGBATTSOC_NO_VALID);
++    CHECK(lilac_v772_fgbattsoc_format_line(nullptr, line) == 0u);
++    CHECK(lilac_v772_fgbattsoc_format_line(&st, nullptr) == 0u);
++    CHECK(mock.reads == 0u);
++    CHECK(mock.disallowed_reads == 0u);
++}
++
++int main() {
++    test_allowlist_boundaries();
++    test_nominal_and_cadence();
++    test_faults_and_fail_closed();
++    test_bypass_and_null_guards();
++    std::printf("test_v772_fgbattsoc_proto: pass=%d fail=%d writes=0\n", g_pass, g_fail);
++    return g_fail == 0 ? 0 : 1;
++}
