@@ -13,12 +13,12 @@
 | --- | --- |
 | **目标硬件** | Sony Xperia XZ1 Compact (`lilac`, `-s BH905ND69G`, `COM17`) |
 | **三端同步基线** | Windows `D:\Desktop\Git\ios-xperia-xz1c` == `origin/main` == Mac `ciscohe@CiscoMac.local:/Users/ciscohe/Desktop/ios-xperia-xz1c`（Mac `~/xnu-autobuild.pause` `107 B` 保持存在） |
-| **实机连续认证连胜** | **100/100** 轮零 `test4` 挂死、4-phase PON `0x06` `FASTBOOT_HEALTHY`、`dropped=0`（背靠背零拔插全闭环） |
-| **已点亮外设数** | **33/33** 实机认证（`SWEET PERIPH V740:` 30 标志 + `SWEET PERIPH V740B: pm8005gpio=1 adctm=1 lpglut=1`）；Wave 30 `v771`（34/34）与 Wave 31 `v772`（35/35）已离线全绿认证待飞 |
+| **实机连续认证连胜** | **103/103** 轮零 `test4` 挂死、4-phase PON `0x06` `FASTBOOT_HEALTHY`、`dropped=0`（背靠背零拔插全闭环） |
+| **已点亮外设数** | **34/34** 实机认证（`SWEET PERIPH V740:` 30 标志 + `SWEET PERIPH V740B: pm8005gpio=1 adctm=1 lpglut=1 fgmemif=1`）；Wave 31 `v772`（35/35）已离线全绿认证待飞 |
 | **已认证用户态 Ramdisk** | `build/gallium-m15-r17-stage7-20261209/ram-r17-stage7/glram.zblob`（`4,855,410 B`，SHA-256 `0e5bc1c31e8103f3a4da131fea2318cf4fb6d63383eea5de74ebd8e565674e79`，Gallium/Freedreno FD540 `M6 RT 77/77` ZERO FALLBACK + `IR3 CACHE` 100% 热命中） |
 | **无停顿生产 Shim** | `build/shim-prod-no-stall-20261213/Image.gz-dtb`（`499,105 B`，SHA-256 `8605fe164bd368d6978323ce3994498d9ea0f9eda5a67792d24748e90cb590ae`，`ABS64=0`，移除 52s/12s stall，恢复零拔插背靠背无人值守飞行） |
 | **冻结底层约束** | `SweetGPU.cpp` SHA-256 `aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157`、`1,107` 冻结 `.o`、`xnu/lilac-current.patch`、`gpu/sweetgl/{eagl,sweetgl}.c` 零改动；`tools/validate_current.py` `rc=0` |
-| **当前状态** | **无阻断** — Wave 29 (`v770`) F1+F2+F3 `3/3 PASS`（`verify_v740_live_suite.py --v770 rc=0`），达成 **100/100** 里程碑；进入 Wave 30 (`v771`) 无停顿重打包与实机三连飞队列 |
+| **当前状态** | **无阻断** — Wave 30 (`v771`) F1+F2+F3 背靠背零拔插三连飞 `3/3 PASS`（`verify_v740_live_suite.py --v771 rc=0`），达成 **103/103** 连胜与 **34/34** 外设点亮；下一波 Wave 31 (`v772`, 35/35) |
 
 ## 2. 已认证 Wave 里程碑汇总（Wave 1 – Wave 31）
 
@@ -46,7 +46,7 @@
 | **Wave 27** | 2026-12-12 | `v768` | 94/94 | PM8005 GPIO (`PPID 0x4C0`/`0x4C1`, **31/31**) | 实机认证 PASS |
 | **Wave 28** | 2026-12-12 | `v769` | 97/97 | PM8998 ADC_TM HC (`PPID 0x034`, **32/32**) + 255 B `IOLog` 双行拆分修复 | 实机认证 PASS |
 | **Wave 29** | 2026-12-13 | `v770` | **100/100** | PMI8998 LPG LUT (`lpglut=1`, **33/33**) + 无停顿生产 Shim (`8605fe16...`) 背靠背零拔插闭环 (`r2e` + `r3d`, `verify_v740_live_suite --v770 3/3 PASS`) | **实机认证 PASS** |
-| **Wave 30** | 2026-12-13 | `v771` | *(待实机)* | PMI8998 FG Gen3 MEMIF (`PPID 0x244`, **34/34** `fgmemif=1`, `writes=0`)，3 包离线审计 PASS | 离线认证 PASS |
+| **Wave 30** | 2026-12-14 | `v771` | **103/103** | PMI8998 FG Gen3 MEMIF (`PPID 0x244`, **34/34** `fgmemif=1`, `writes=0`) + 无停顿生产 Shim (`8605fe16...`) 背靠背零拔插三连飞 (`r1b`+`r2b`+`r3b`, `verify_v740_live_suite --v771 3/3 PASS`) | **实机认证 PASS** |
 | **Wave 31** | 2026-12-13 | `v772` | *(待实机)* | PMI8998 FG Gen3 Batt SoC (`PPID 0x240`, **35/35** `fgbattsoc=1`, `writes=0`)，3 包离线审计 PASS | 离线认证 PASS |
 
 ## 3. 核心规范与证据指针
