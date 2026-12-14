@@ -236,7 +236,7 @@ diff --git a/iokit/Kernel/arm/LilacPmicFgBattInfoCore.h b/iokit/Kernel/arm/Lilac
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/LilacPmicFgBattInfoCore.h
-@@ -0,0 +1,443 @@
+@@ -0,0 +1,447 @@
 +/* SPDX-License-Identifier: BSD-2-Clause
 + * v773 Non-Frozen Peripheral Prototype Core:
 + *   LilacPmicFgBattInfoService -- PMI8998 FG Gen3 Batt Info Peripheral
@@ -257,7 +257,7 @@ new file mode 100644
 + * Register map & offsets verified against Qualcomm FG Gen3 (PMI8998) fg-reg.h & v744 PWRTELE:
 + *   PPID 0x241 (14 strictly read-only, non-arbitrated offsets = 14 allowed pairs):
 + *   - 0x00 REVISION1       (DIG_MINOR; standard QPNP read-only revision)
-+ *   - 0x01 REVISION2       (DIG_MAJOR; standard QPNP read-only revision; < 2 => big-endian ADC16)
++ *   - 0x01 REVISION2       (DIG_MAJOR; standard QPNP read-only revision; PMI8998 FG Gen3 uses LE ADC16)
 + *   - 0x04 PERPH_TYPE      (standard QPNP peripheral type; accept any non-0x00/0xFF)
 + *   - 0x05 PERPH_SUBTYPE   (standard QPNP peripheral subtype; accept any non-0x00/0xFF)
 + *   - 0x06 BATT_INFO_STS   (battery info status; strictly read-only)
@@ -502,7 +502,10 @@ new file mode 100644
 +        return 3u;
 +    }
 +
-+    big_endian = (dmaj < 2u);
++    /* Real PMI8998 FG Gen3 (PPID 0x241, id=0d/11 rev=0.0) stores VBATT (0xA0/0xA1)
++     * and IBATT (0xA2/0xA3) in little-endian (LSB at base_off, MSB at base_off+1),
++     * matching TEMP (0x07/0x08) and ESR (0x50/0x51). */
++    big_endian = false;
 +    if (!lilac_v773_fgbattinfo_read_adc16(ops, ctx, LILAC_V773_PPID_PMI8998_FGBATTINFO,
 +                                          LILAC_V773_FGBATTINFO_VBATT_0_OFF, big_endian,
 +                                          &vbat_raw) ||
@@ -616,7 +619,8 @@ new file mode 100644
 +static inline bool
 +lilac_v773_fgbattinfo_should_log(const struct lilac_v773_fgbattinfo_state *st)
 +{
-+    if (!st || st->bypassed || st->stopped || !st->has_valid) return false;
++    if (!st || st->bypassed || st->stopped || !st->has_valid ||
++        st->bad_streak > 0u || st->diag_stage != 0u) return false;
 +    if (st->poll_ok == 1u) return true;
 +    if (lilac_v773_fgbattinfo_compute_ctrl_sig(&st->sample) != st->prev_ctrl_sig) return true;
 +    uint16_t cur = st->sample.vbat_mv;
@@ -643,7 +647,7 @@ new file mode 100644
 +                     (unsigned)st->invalid_samples,
 +                     (unsigned)st->oob_samples,
 +                     (unsigned)st->diag_stage);
-+    } else if (!st->has_valid) {
++    } else if (!st->has_valid || st->bad_streak > 0u || st->diag_stage != 0u) {
 +        n = snprintf(out, LILAC_V773_FGBATTINFO_LINE_MAX,
 +                     "SWEET FGBATTINFO V773: ok=0 err=no_valid_fgbattinfo d=%u",
 +                     (unsigned)st->diag_stage);
@@ -684,7 +688,7 @@ diff --git a/iokit/Kernel/arm/test_v773_fgbattinfo_proto.cpp b/iokit/Kernel/arm/
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/test_v773_fgbattinfo_proto.cpp
-@@ -0,0 +1,276 @@
+@@ -0,0 +1,320 @@
 +// SPDX-License-Identifier: BSD-2-Clause
 +// Host unit tests for v773 PMI8998 FG Gen3 Batt Info Peripheral (PPID 0x241)
 +// Strictly Read-Only, Non-Arbitrated SPMI Observer (LilacPmicFgBattInfoCore.h).
@@ -736,18 +740,22 @@ new file mode 100644
 +        regs[{0x241u, 0xA3u}] = 0x02u;
 +    }
 +
-+    void set_nominal_be() {
++    void set_real_hw_pmi8998_rev0_le() {
 +        set_nominal_le();
 +        regs[{0x241u, 0x00u}] = 0x00u; /* DIG_MINOR */
-+        regs[{0x241u, 0x01u}] = 0x00u; /* DIG_MAJOR < 2 -> big-endian ADC16 (PMI8998 rev 0.0) */
++        regs[{0x241u, 0x01u}] = 0x00u; /* DIG_MAJOR == 0 -> still little-endian on real PMI8998 */
 +        regs[{0x241u, 0x04u}] = 0x0Du; /* Real PMI8998 FG3 PERPH_TYPE */
 +        regs[{0x241u, 0x05u}] = 0x11u; /* Real PMI8998 FG3 BATT_INFO SUBTYPE */
-+        /* BE: hi=85, lo=EA -> 0x85EA = 4184 mV */
-+        regs[{0x241u, 0xA0u}] = 0x85u;
-+        regs[{0x241u, 0xA1u}] = 0xEAu;
-+        /* BE: hi=02, lo=8F -> 0x028F = -319 mA */
-+        regs[{0x241u, 0xA2u}] = 0x02u;
-+        regs[{0x241u, 0xA3u}] = 0x8Fu;
++        regs[{0x241u, 0x07u}] = 0x00u; /* Observed F1 temp_lo */
++        regs[{0x241u, 0x08u}] = 0x00u; /* Observed F1 temp_hi -> temp=0000 */
++        regs[{0x241u, 0x50u}] = 0xC1u; /* Observed F1 esr_lo */
++        regs[{0x241u, 0x51u}] = 0x04u; /* Observed F1 esr_hi -> esr=04c1 */
++        /* Real HW LE: lo=0x72, hi=0x87 -> 0x8772 (34674) -> 4232 mV */
++        regs[{0x241u, 0xA0u}] = 0x72u;
++        regs[{0x241u, 0xA1u}] = 0x87u;
++        /* Real HW LE: lo=0x48, hi=0xFE -> 0xFE48 (-440) -> +214 mA (214.84 mA truncated) */
++        regs[{0x241u, 0xA2u}] = 0x48u;
++        regs[{0x241u, 0xA3u}] = 0xFEu;
 +    }
 +};
 +
@@ -856,22 +864,61 @@ new file mode 100644
 +    len = lilac_v773_fgbattinfo_format_line(&st, line);
 +    CHECK(len > 0u && len < LILAC_V773_FGBATTINFO_LINE_MAX);
 +
-+    /* PMI8998 rev 0.0 big-endian ADC16 path */
-+    mock.set_nominal_be();
-+    lilac_v773_fgbattinfo_state st_be;
-+    lilac_v773_fgbattinfo_init(&st_be, true);
-+    CHECK(lilac_v773_fgbattinfo_poll_step(&st_be, &ops, &mock) == LILAC_V773_FGBATTINFO_OK);
-+    CHECK(st_be.sample.ptype == 0x0Du);
-+    CHECK(st_be.sample.psub == 0x11u);
-+    CHECK(st_be.sample.vbat_mv == 4184u);
-+    CHECK(st_be.sample.ibat_ma == -319);
-+    len = lilac_v773_fgbattinfo_format_line(&st_be, line);
++    /* Real-HW PMI8998 PPID 0x241 (id=0d/11 rev=0.0) little-endian ADC16 regression */
++    mock.set_real_hw_pmi8998_rev0_le();
++    lilac_v773_fgbattinfo_state st_hw;
++    lilac_v773_fgbattinfo_init(&st_hw, true);
++    CHECK(lilac_v773_fgbattinfo_poll_step(&st_hw, &ops, &mock) == LILAC_V773_FGBATTINFO_OK);
++    CHECK(st_hw.sample.ptype == 0x0Du);
++    CHECK(st_hw.sample.psub == 0x11u);
++    CHECK(st_hw.sample.dig_maj == 0u);
++    CHECK(st_hw.sample.dig_min == 0u);
++    CHECK(st_hw.sample.temp_raw == 0x0000u);
++    CHECK(st_hw.sample.esr_raw == 0x04C1u);
++    CHECK(st_hw.sample.vbat_raw == 0x8772u);
++    CHECK(st_hw.sample.ibat_raw == 0xFE48u);
++    CHECK(st_hw.sample.vbat_mv == 4232u);
++    CHECK(st_hw.sample.ibat_ma == 214);
++    len = lilac_v773_fgbattinfo_format_line(&st_hw, line);
 +    CHECK(len > 0u && len < LILAC_V773_FGBATTINFO_LINE_MAX);
 +    CHECK(std::strcmp(line,
-+          "SWEET FGBATTINFO V773: ok=1 id=0d/11 rev=0.0 sts=01 rt=00 temp=012c esr=0080 vbat=4184mV ibat=-319mA p=1 d=0") == 0);
++          "SWEET FGBATTINFO V773: ok=1 id=0d/11 rev=0.0 sts=01 rt=00 temp=0000 esr=04c1 vbat=4232mV ibat=214mA p=1 d=0") == 0);
 +
 +    CHECK(mock.writes == 0u);
 +    CHECK(mock.disallowed_reads == 0u);
++}
++
++static void test_has_valid_then_no_valid_formatting() {
++    MockFgBattInfoSpmi mock;
++    mock.set_real_hw_pmi8998_rev0_le();
++    lilac_v773_fgbattinfo_ops ops{mock_spmi_read};
++    lilac_v773_fgbattinfo_state st;
++    lilac_v773_fgbattinfo_init(&st, true);
++    char line[LILAC_V773_FGBATTINFO_LINE_MAX];
++
++    CHECK(lilac_v773_fgbattinfo_poll_step(&st, &ops, &mock) == LILAC_V773_FGBATTINFO_OK);
++    CHECK(st.has_valid && st.poll_ok == 1u && st.diag_stage == 0u);
++    CHECK(lilac_v773_fgbattinfo_format_line(&st, line) > 0u);
++    CHECK(st.last_logged_poll == 1u);
++
++    /* Subsequent poll hits OOB IBATT (LE 0x6000 = 24576 -> -12000 mA -> stage 7) */
++    mock.regs[{0x241u, 0xA2u}] = 0x00u;
++    mock.regs[{0x241u, 0xA3u}] = 0x60u;
++    CHECK(lilac_v773_fgbattinfo_poll_step(&st, &ops, &mock) == LILAC_V773_FGBATTINFO_NO_VALID);
++    CHECK(st.has_valid && st.bad_streak == 1u && st.diag_stage == 7u && st.poll_ok == 1u);
++    CHECK(!lilac_v773_fgbattinfo_should_log(&st));
++    CHECK(lilac_v773_fgbattinfo_format_line(&st, line) > 0u);
++    CHECK(std::strcmp(line, "SWEET FGBATTINFO V773: ok=0 err=no_valid_fgbattinfo d=7") == 0);
++    CHECK(st.last_logged_poll == 1u);
++
++    /* Next poll recovers -> monotonic poll_ok=2 and ok=1 line */
++    mock.set_real_hw_pmi8998_rev0_le();
++    CHECK(lilac_v773_fgbattinfo_poll_step(&st, &ops, &mock) == LILAC_V773_FGBATTINFO_OK);
++    CHECK(st.bad_streak == 0u && st.diag_stage == 0u && st.poll_ok == 2u);
++    CHECK(lilac_v773_fgbattinfo_format_line(&st, line) > 0u);
++    CHECK(std::strcmp(line,
++          "SWEET FGBATTINFO V773: ok=1 id=0d/11 rev=0.0 sts=01 rt=00 temp=0000 esr=04c1 vbat=4232mV ibat=214mA p=2 d=0") == 0);
++    CHECK(mock.writes == 0u);
 +}
 +
 +static void test_faults_oob_and_fail_closed() {
@@ -956,6 +1003,7 @@ new file mode 100644
 +int main() {
 +    test_allowlist_boundaries();
 +    test_nominal_le_be_and_cadence();
++    test_has_valid_then_no_valid_formatting();
 +    test_faults_oob_and_fail_closed();
 +    test_bypass_and_null_guards();
 +    std::printf("test_v773_fgbattinfo_proto: pass=%d fail=%d writes=0\n", g_pass, g_fail);
