@@ -2777,7 +2777,7 @@ class TestVerifyV740LiveSuite(unittest.TestCase):
             "SWEET FGBATTSOC V772: ok=1 id=20/09 rev=2.1 rt=01 alg=02/00/00 msoc=dc/dc pct=86 p=1 d=0",
             "SWEET FGBATTINFO V773: ok=1 id=0d/11 rev=0.0 sts=01 rt=00 temp=012c esr=0080 vbat=4184mV ibat=-319mA p=1 d=0",
             "SWEET PM8005S1 V774: ok=1 id=1c/02 rev=0.0 sts=80 en=1 vok=1 mode=06 vset=752mV p=1 d=0",
-            "SWEET PM8005TA V775: ok=1 id=01/08 rev=1.0 sts=00 rt=00 stg=0 alm=0 en=1 sd=81/00 thr=115C asd=1 p=1 d=0",
+            "SWEET PM8005TA V775: ok=1 id=09/08 rev=1.0 sts=00 rt=00 stg=0 alm=0 en=1 sd=81/00 thr=115C asd=1 p=1 d=0",
         ]
         base: list[str] = []
         for l in _base_v740_periph_lines(tok_r38):

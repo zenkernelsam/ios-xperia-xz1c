@@ -4255,7 +4255,7 @@ def check_pm8005ta_v775(
         asd = int(m_ok.group(13))
         poll = int(m_ok.group(14))
 
-        if ptype != 0x01 or psub in (0x00, 0xFF):
+        if ptype != 0x09 or psub in (0x00, 0xFF):
             inv_total += 1
             regressions.append(
                 f"SWEET PM8005TA V775 invalid ptype/psub id={ptype:02x}/{psub:02x} at line {line_no}"

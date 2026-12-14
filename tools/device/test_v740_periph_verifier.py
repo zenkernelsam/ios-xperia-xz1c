@@ -4674,8 +4674,8 @@ class TestV740PeriphVerifier(unittest.TestCase):
             f"SWEET LOOP LIVE proto=1 token={TOKEN}",
             "SWEET PERIPH V740: dt_hap=1 hap=1 rgb=1 hall=1 tsens=1 cpufreq=1 pwr=1 rtc=1 vreg=1 pmicgpio=1 vadc=1 tempalarm=1 coincell=1 revid=1 bcl=1 typec=1 flash=1 batif=1 dcin=1 chgr=1 rradc=1 pon=1 pdphy=1 wled=1 lpg=1 qnovo=1 misc=1 pmipon=1 smbmisc=1 otg=1",
             "SWEET PERIPH V740B: pm8005gpio=1 adctm=1 lpglut=1 fgmemif=1 fgbattsoc=1 fgbattinfo=1 pm8005s1=1 pm8005ta=1",
-            "SWEET PM8005TA V775: ok=1 id=01/08 rev=1.0 sts=00 rt=00 stg=0 alm=0 en=1 sd=81/00 thr=115C asd=1 p=1 d=0",
-            "SWEET PM8005TA V775: ok=1 id=01/09 rev=1.0 sts=01 rt=01 stg=1 alm=1 en=1 sd=02/00 thr=125C asd=0 p=4 d=0",
+            "SWEET PM8005TA V775: ok=1 id=09/08 rev=1.0 sts=00 rt=00 stg=0 alm=0 en=1 sd=81/00 thr=115C asd=1 p=1 d=0",
+            "SWEET PM8005TA V775: ok=1 id=09/09 rev=1.0 sts=01 rt=01 stg=1 alm=1 en=1 sd=02/00 thr=125C asd=0 p=4 d=0",
             "VERMEER DEBUG: K70DBG004 events=10 tx=500 rx=0 log=500 dropped=0",
             f"SWEET LOOP RETURN END token={TOKEN}",
         ]
@@ -4694,16 +4694,17 @@ class TestV740PeriphVerifier(unittest.TestCase):
             ("missing", [f"SWEET LOOP LIVE proto=1 token={TOKEN}", f"SWEET LOOP RETURN END token={TOKEN}"]),
             ("stopped", ["SWEET PM8005TA V775: stopped=1 streak=3 inv=3 oob=0 d=4"]),
             ("err", ["SWEET PM8005TA V775: ok=0 err=no_valid_pm8005ta d=2"]),
+            ("bad_ptype_01", ["SWEET PM8005TA V775: ok=1 id=01/08 rev=1.0 sts=00 rt=00 stg=0 alm=0 en=1 sd=81/00 thr=115C asd=1 p=1 d=0"]),
             ("bad_ptype", ["SWEET PM8005TA V775: ok=1 id=1c/08 rev=1.0 sts=00 rt=00 stg=0 alm=0 en=1 sd=81/00 thr=115C asd=1 p=1 d=0"]),
-            ("bad_psub_00", ["SWEET PM8005TA V775: ok=1 id=01/00 rev=1.0 sts=00 rt=00 stg=0 alm=0 en=1 sd=81/00 thr=115C asd=1 p=1 d=0"]),
-            ("bus_stuck_high", ["SWEET PM8005TA V775: ok=1 id=01/08 rev=1.0 sts=ff rt=ff stg=3 alm=1 en=1 sd=ff/ff thr=135C asd=1 p=1 d=0"]),
-            ("stg_oob", ["SWEET PM8005TA V775: ok=1 id=01/08 rev=1.0 sts=00 rt=00 stg=4 alm=0 en=1 sd=81/00 thr=115C asd=1 p=1 d=0"]),
-            ("thr_oob", ["SWEET PM8005TA V775: ok=1 id=01/08 rev=1.0 sts=00 rt=00 stg=0 alm=0 en=1 sd=81/00 thr=95C asd=1 p=1 d=0"]),
+            ("bad_psub_00", ["SWEET PM8005TA V775: ok=1 id=09/00 rev=1.0 sts=00 rt=00 stg=0 alm=0 en=1 sd=81/00 thr=115C asd=1 p=1 d=0"]),
+            ("bus_stuck_high", ["SWEET PM8005TA V775: ok=1 id=09/08 rev=1.0 sts=ff rt=ff stg=3 alm=1 en=1 sd=ff/ff thr=135C asd=1 p=1 d=0"]),
+            ("stg_oob", ["SWEET PM8005TA V775: ok=1 id=09/08 rev=1.0 sts=00 rt=00 stg=4 alm=0 en=1 sd=81/00 thr=115C asd=1 p=1 d=0"]),
+            ("thr_oob", ["SWEET PM8005TA V775: ok=1 id=09/08 rev=1.0 sts=00 rt=00 stg=0 alm=0 en=1 sd=81/00 thr=95C asd=1 p=1 d=0"]),
             ("malformed", ["SWEET PM8005TA V775: garbage"]),
-            ("reg_zero", ["SWEET PERIPH V740B: pm8005gpio=1 adctm=1 lpglut=1 fgmemif=1 fgbattsoc=1 fgbattinfo=1 pm8005s1=1 pm8005ta=0", "SWEET PM8005TA V775: ok=1 id=01/08 rev=1.0 sts=00 rt=00 stg=0 alm=0 en=1 sd=81/00 thr=115C asd=1 p=1 d=0"]),
+            ("reg_zero", ["SWEET PERIPH V740B: pm8005gpio=1 adctm=1 lpglut=1 fgmemif=1 fgbattsoc=1 fgbattinfo=1 pm8005s1=1 pm8005ta=0", "SWEET PM8005TA V775: ok=1 id=09/08 rev=1.0 sts=00 rt=00 stg=0 alm=0 en=1 sd=81/00 thr=115C asd=1 p=1 d=0"]),
             ("non_monotonic", [
-                "SWEET PM8005TA V775: ok=1 id=01/08 rev=1.0 sts=00 rt=00 stg=0 alm=0 en=1 sd=81/00 thr=115C asd=1 p=2 d=0",
-                "SWEET PM8005TA V775: ok=1 id=01/08 rev=1.0 sts=00 rt=00 stg=0 alm=0 en=1 sd=81/00 thr=115C asd=1 p=2 d=0",
+                "SWEET PM8005TA V775: ok=1 id=09/08 rev=1.0 sts=00 rt=00 stg=0 alm=0 en=1 sd=81/00 thr=115C asd=1 p=2 d=0",
+                "SWEET PM8005TA V775: ok=1 id=09/08 rev=1.0 sts=00 rt=00 stg=0 alm=0 en=1 sd=81/00 thr=115C asd=1 p=2 d=0",
             ]),
         ]
         for label, bad in fault_cases:
@@ -4779,7 +4780,7 @@ class TestV740PeriphVerifier(unittest.TestCase):
             "SWEET FGBATTSOC V772: ok=1 id=20/09 rev=2.1 rt=01 alg=02/00/00 msoc=dc/dc pct=86 p=1 d=0",
             "SWEET FGBATTINFO V773: ok=1 id=0d/11 rev=0.0 sts=01 rt=00 temp=012c esr=0080 vbat=4184mV ibat=-319mA p=1 d=0",
             "SWEET PM8005S1 V774: ok=1 id=1c/02 rev=0.0 sts=80 en=1 vok=1 mode=06 vset=752mV p=1 d=0",
-            "SWEET PM8005TA V775: ok=1 id=01/08 rev=1.0 sts=00 rt=00 stg=0 alm=0 en=1 sd=81/00 thr=115C asd=1 p=1 d=0",
+            "SWEET PM8005TA V775: ok=1 id=09/08 rev=1.0 sts=00 rt=00 stg=0 alm=0 en=1 sd=81/00 thr=115C asd=1 p=1 d=0",
             base[-1],
         ]
         with tempfile.TemporaryDirectory() as td:

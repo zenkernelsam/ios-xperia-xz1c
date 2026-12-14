@@ -253,7 +253,7 @@ new file mode 100644
 + *   PPID 0x424 (9 strictly read-only offsets = 9 allowed pairs):
 + *   - 0x00 REVISION1       (DIG_MINOR; standard QPNP read-only revision)
 + *   - 0x01 REVISION2       (DIG_MAJOR; standard QPNP read-only revision)
-+ *   - 0x04 PERPH_TYPE      (0x01 = QPNP TEMP_ALARM)
++ *   - 0x04 PERPH_TYPE      (0x09 = QPNP TEMP_ALARM)
 + *   - 0x05 PERPH_SUBTYPE   (0x08 = Gen1, 0x09 = Gen2; accept any non-0x00/0xFF)
 + *   - 0x08 STATUS1         (bits [1:0] = overtemp STAGE 0..3)
 + *   - 0x10 INT_RT_STS      (strictly read-only real-time IRQ status; bit 0 = RT_ALARM)
@@ -299,7 +299,7 @@ new file mode 100644
 +    /* Strictly read-only offsets on PPID 0x424 */
 +    LILAC_V775_PM8005TA_REV1_OFF            = 0x00u, /* DIG_MINOR */
 +    LILAC_V775_PM8005TA_REV2_OFF            = 0x01u, /* DIG_MAJOR */
-+    LILAC_V775_PM8005TA_PERPH_TYPE_OFF      = 0x04u, /* PERPH_TYPE (0x01) */
++    LILAC_V775_PM8005TA_PERPH_TYPE_OFF      = 0x04u, /* PERPH_TYPE (0x09) */
 +    LILAC_V775_PM8005TA_SUBTYPE_OFF         = 0x05u, /* PERPH_SUBTYPE (0x08 Gen1 / 0x09 Gen2) */
 +    LILAC_V775_PM8005TA_STATUS1_OFF         = 0x08u, /* STATUS1 (bits [1:0] = STAGE) */
 +    LILAC_V775_PM8005TA_INT_RT_STS_OFF      = 0x10u, /* INT_RT_STS (bit 0 = RT_ALARM) */
@@ -308,7 +308,7 @@ new file mode 100644
 +    LILAC_V775_PM8005TA_EN_CTL1_OFF         = 0x46u, /* EN_CTL1 (bit 7 = MASTER_EN) */
 +
 +    /* Hardware identity & bitfields */
-+    LILAC_V775_PM8005TA_EXPECTED_TYPE       = 0x01u, /* QPNP TEMP_ALARM */
++    LILAC_V775_PM8005TA_EXPECTED_TYPE       = 0x09u, /* QPNP TEMP_ALARM */
 +    LILAC_V775_PM8005TA_SUBTYPE_GEN1        = 0x08u,
 +    LILAC_V775_PM8005TA_SUBTYPE_GEN2        = 0x09u,
 +    LILAC_V775_PM8005TA_STATUS1_STAGE_MASK  = 0x03u,
@@ -643,7 +643,7 @@ diff --git a/iokit/Kernel/arm/test_v775_pm8005ta_proto.cpp b/iokit/Kernel/arm/te
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/test_v775_pm8005ta_proto.cpp
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,325 @@
 +// SPDX-License-Identifier: BSD-2-Clause
 +// Host unit tests for v775 PM8005 Temp Alarm Peripheral (PPID 0x424)
 +// Strictly Read-Only SPMI Observer (LilacPmicPm8005TaCore.h).
@@ -679,7 +679,7 @@ new file mode 100644
 +        fail_rc.clear();
 +        regs[{0x424u, 0x00u}] = 0x00u; /* DIG_MINOR */
 +        regs[{0x424u, 0x01u}] = 0x01u; /* DIG_MAJOR */
-+        regs[{0x424u, 0x04u}] = 0x01u; /* PERPH_TYPE (QPNP TEMP_ALARM) */
++        regs[{0x424u, 0x04u}] = 0x09u; /* PERPH_TYPE (QPNP TEMP_ALARM) */
 +        regs[{0x424u, 0x05u}] = 0x08u; /* PERPH_SUBTYPE (Gen1 0x08; Gen2 0x09 also valid) */
 +        regs[{0x424u, 0x08u}] = 0x00u; /* STATUS1 (stage=0) */
 +        regs[{0x424u, 0x10u}] = 0x00u; /* INT_RT_STS (rt_alarm=0) */
@@ -765,7 +765,7 @@ new file mode 100644
 +    CHECK(st.has_valid);
 +    CHECK(st.poll_ok == 1u);
 +    CHECK(st.diag_stage == 0u);
-+    CHECK(st.sample.ptype == 0x01u);
++    CHECK(st.sample.ptype == 0x09u);
 +    CHECK(st.sample.psub == 0x08u);
 +    CHECK(st.sample.dig_maj == 1u);
 +    CHECK(st.sample.dig_min == 0u);
@@ -784,7 +784,7 @@ new file mode 100644
 +    size_t len = lilac_v775_pm8005ta_format_line(&st, line);
 +    CHECK(len > 0u && len < LILAC_V775_PM8005TA_LINE_MAX);
 +    CHECK(std::strcmp(line,
-+          "SWEET PM8005TA V775: ok=1 id=01/08 rev=1.0 sts=00 rt=00 stg=0 alm=0 en=1 sd=81/00 thr=115C asd=1 p=1 d=0") == 0);
++          "SWEET PM8005TA V775: ok=1 id=09/08 rev=1.0 sts=00 rt=00 stg=0 alm=0 en=1 sd=81/00 thr=115C asd=1 p=1 d=0") == 0);
 +
 +    /* Steady-state cadence: polls 2..6 suppressed, poll 7 logs */
 +    for (uint32_t p = 2u; p <= 6u; ++p) {
@@ -812,7 +812,7 @@ new file mode 100644
 +    len = lilac_v775_pm8005ta_format_line(&st, line);
 +    CHECK(len > 0u && len < LILAC_V775_PM8005TA_LINE_MAX);
 +    CHECK(std::strcmp(line,
-+          "SWEET PM8005TA V775: ok=1 id=01/09 rev=1.0 sts=01 rt=01 stg=1 alm=1 en=1 sd=02/00 thr=125C asd=0 p=8 d=0") == 0);
++          "SWEET PM8005TA V775: ok=1 id=09/09 rev=1.0 sts=01 rt=01 stg=1 alm=1 en=1 sd=02/00 thr=125C asd=0 p=8 d=0") == 0);
 +    CHECK(mock.writes == 0u);
 +    CHECK(mock.disallowed_reads == 0u);
 +}
@@ -845,7 +845,7 @@ new file mode 100644
 +    CHECK(st.bad_streak == 0u && st.diag_stage == 0u && st.poll_ok == 2u);
 +    CHECK(lilac_v775_pm8005ta_format_line(&st, line) > 0u);
 +    CHECK(std::strcmp(line,
-+          "SWEET PM8005TA V775: ok=1 id=01/08 rev=1.0 sts=00 rt=00 stg=0 alm=0 en=1 sd=81/00 thr=115C asd=1 p=2 d=0") == 0);
++          "SWEET PM8005TA V775: ok=1 id=09/08 rev=1.0 sts=00 rt=00 stg=0 alm=0 en=1 sd=81/00 thr=115C asd=1 p=2 d=0") == 0);
 +    CHECK(mock.writes == 0u);
 +}
 +
@@ -857,8 +857,8 @@ new file mode 100644
 +    lilac_v775_pm8005ta_init(&st, true);
 +    char line[LILAC_V775_PM8005TA_LINE_MAX];
 +
-+    /* 1st fault: bad ptype != 0x01 -> stage 2 */
-+    mock.regs[{0x424u, 0x04u}] = 0x1Cu;
++    /* 1st fault: stale ptype 0x01 (PON) != 0x09 (QPNP TEMP_ALARM) -> stage 2 */
++    mock.regs[{0x424u, 0x04u}] = 0x01u;
 +    CHECK(lilac_v775_pm8005ta_poll_step(&st, &ops, &mock) == LILAC_V775_PM8005TA_NO_VALID);
 +    CHECK(st.diag_stage == 2u);
 +    CHECK(st.bad_streak == 1u);
@@ -929,12 +929,43 @@ new file mode 100644
 +    CHECK(mock.disallowed_reads == 0u);
 +}
 +
++static void test_real_pm8005_type_and_subtype_regression() {
++    MockPm8005TaSpmi mock;
++    lilac_v775_pm8005ta_ops ops{mock_spmi_read};
++    lilac_v775_pm8005ta_state st;
++    char line[LILAC_V775_PM8005TA_LINE_MAX];
++
++    CHECK(LILAC_V775_PM8005TA_EXPECTED_TYPE == 0x09u);
++    for (uint8_t sub : {static_cast<uint8_t>(0x08u), static_cast<uint8_t>(0x09u)}) {
++        mock.set_real_hw_nominal_115c();
++        mock.regs[{0x424u, 0x05u}] = sub;
++        lilac_v775_pm8005ta_init(&st, true);
++        CHECK(lilac_v775_pm8005ta_poll_step(&st, &ops, &mock) == LILAC_V775_PM8005TA_OK);
++        CHECK(st.sample.ptype == 0x09u && st.sample.psub == sub);
++        CHECK(lilac_v775_pm8005ta_format_line(&st, line) > 0u);
++        CHECK(std::strstr(line, sub == 0x08u ? "id=09/08" : "id=09/09") != nullptr);
++    }
++    for (uint8_t bad_type : {static_cast<uint8_t>(0x01u), static_cast<uint8_t>(0x1Cu)}) {
++        mock.set_real_hw_nominal_115c();
++        mock.regs[{0x424u, 0x04u}] = bad_type;
++        lilac_v775_pm8005ta_init(&st, true);
++        CHECK(lilac_v775_pm8005ta_poll_step(&st, &ops, &mock) == LILAC_V775_PM8005TA_NO_VALID);
++        CHECK(st.diag_stage == 2u);
++    }
++    mock.set_real_hw_nominal_115c();
++    mock.regs[{0x424u, 0x05u}] = 0x00u;
++    lilac_v775_pm8005ta_init(&st, true);
++    CHECK(lilac_v775_pm8005ta_poll_step(&st, &ops, &mock) == LILAC_V775_PM8005TA_NO_VALID);
++    CHECK(st.diag_stage == 2u && mock.writes == 0u);
++}
++
 +int main() {
 +    test_allowlist_boundaries();
 +    test_stage_thresh_decode_and_cadence();
 +    test_has_valid_then_no_valid_formatting();
 +    test_faults_and_fail_closed();
 +    test_bypass_and_null_guards();
++    test_real_pm8005_type_and_subtype_regression();
 +    std::printf("test_v775_pm8005ta_proto: pass=%d fail=%d writes=0\n", g_pass, g_fail);
 +    return g_fail == 0 ? 0 : 1;
 +}
