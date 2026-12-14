@@ -7849,9 +7849,10 @@ def check_quiet_stub_and_reportcrash(
                 continue
             proc, pid_s, action = m.group(1), m.group(2), m.group(3)
             pid = int(pid_s)
-            if len(raw_line) > QUIET_STUB_MAX_LINE_BYTES:
+            stub_bytes = len(text[m.start():].encode("utf-8"))
+            if stub_bytes > QUIET_STUB_MAX_LINE_BYTES:
                 regressions.append(
-                    f"SWEET QUIET STUB line exceeds {QUIET_STUB_MAX_LINE_BYTES} B ({len(raw_line)} B) at line {line_no}"
+                    f"SWEET QUIET STUB line exceeds {QUIET_STUB_MAX_LINE_BYTES} B ({stub_bytes} B) at line {line_no}"
                 )
             if action != "pause":
                 bad_actions.append(line_no)

@@ -157,7 +157,7 @@
     "poster_config_evidence.py": "08bf66b42f78dbdfb00c9d51460efd31ca09d78c387392124d5513314e19fe2c",
     "collections_poster_evidence.py": "a8a8c8c00370c6461b9180d48202adf37ad017f715513fe79a03bbe3d5f81beb",
     "test_collections_poster_evidence.py": "4a215425fc81d5080efe31b44130e8890135cbb6f540cf99d096ff9bf330516d",
-    "v740_periph_verifier.py": "ff9319a1463e0808525630cb67e86440383ebf06d386ad9aae47bdcbc3b4a90f",
+    "v740_periph_verifier.py": "9ff27920b47c2d2a5d5f427204ffa3501d520a05fd4a242fd9ae9b1cb333ac09",
     "test_v740_periph_verifier.py": "97a6c95cb23938f98589b806e6f02a060d38a10265b778450a8a52ada04ba251",
     "test_controller_preflight_order.py": "108f35af7057dd28154b0e1ab03191f7f86e9fc2ebe47510fd5af11a2c44b7e1",
     "verify_v740_live_suite.py": "82ef0a17b25b8d9633cd3d901d58d655cad897e6b9a44f33a149b1978742f963",
