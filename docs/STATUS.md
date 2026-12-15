@@ -7,20 +7,20 @@
 > - 静态红线与零记忆模板：`_relay/SUBAGENT.md`（根目录入口：`SUBAGENT.md`）
 > - **Wave 1–28 全量原始历史日志归档（原字节保留）**: [docs/archive/20261213/STATUS-waves-1-to-28-archive.md](archive/20261213/STATUS-waves-1-to-28-archive.md)（`378,636 B`，SHA-256 `53d81dcaedb70f71a47d72aad6704162ba4be1416b745e19cbf7e81d94ed4489`）
 
-## 1. 当前已认证基线（2026-12-14）
+## 1. 当前已认证基线（2026-12-15）
 
 | 项目 | 已认证状态 / 精确标识 |
 | --- | --- |
 | **目标硬件** | Sony Xperia XZ1 Compact (`lilac`, `-s BH905ND69G`, `COM17`) |
 | **三端同步基线** | Windows `D:\Desktop\Git\ios-xperia-xz1c` == `origin/main` == Mac `ciscohe@CiscoMac.local:/Users/ciscohe/Desktop/ios-xperia-xz1c`（Mac `~/xnu-autobuild.pause` `107 B` 保持存在） |
-| **实机连续认证连胜** | **112/112** 轮零 `test4` 挂死、4-phase PON `0x06` `FASTBOOT_HEALTHY`、`dropped=0`（背靠背零拔插全闭环） |
-| **已点亮外设数** | **37/37** 实机认证（`SWEET PERIPH V740:` 30 标志 + `SWEET PERIPH V740B: pm8005gpio=1 adctm=1 lpglut=1 fgmemif=1 fgbattsoc=1 fgbattinfo=1 pm8005s1=1`） |
+| **实机连续认证连胜** | **115/115** 轮零 `test4` 挂死、4-phase PON `0x06` `FASTBOOT_HEALTHY`、`dropped=0`（USB 稳健加固飞行路径全闭环） |
+| **已点亮外设数** | **38/38** 实机认证（`SWEET PERIPH V740:` 30 标志 + `SWEET PERIPH V740B: pm8005gpio=1 adctm=1 lpglut=1 fgmemif=1 fgbattsoc=1 fgbattinfo=1 pm8005s1=1 pm8005ta=1`） |
 | **已认证用户态 Ramdisk** | `build/gallium-m15-r17-stage7-20261209/ram-r17-stage7/glram.zblob`（`4,855,410 B`，SHA-256 `0e5bc1c31e8103f3a4da131fea2318cf4fb6d63383eea5de74ebd8e565674e79`，Gallium/Freedreno FD540 `M6 RT 77/77` ZERO FALLBACK + `IR3 CACHE` 100% 热命中） |
 | **无停顿生产 Shim** | `build/shim-prod-no-stall-20261213/Image.gz-dtb`（`499,105 B`，SHA-256 `8605fe164bd368d6978323ce3994498d9ea0f9eda5a67792d24748e90cb590ae`，`ABS64=0`，移除 52s/12s stall，恢复零拔插背靠背无人值守飞行） |
 | **冻结底层约束** | `SweetGPU.cpp` SHA-256 `aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157`、`1,107` 冻结 `.o`、`xnu/lilac-current.patch`、`gpu/sweetgl/{eagl,sweetgl}.c` 零改动；`tools/validate_current.py` `rc=0` |
-| **当前状态** | **无阻断** — Wave 33 (`v774`) F1 (`r1`) + F2 (`r2`) + F3 (`r3`) 背靠背零拔插实机全绿认证 `3/3 PASS`（`verify_v740_live_suite.py --v774 rc=0`），达成 **112/112** 连胜与 **37/37** 外设点亮（`pm8005s1=1`, `id=1c/0a rev=0.1`, `vset=752mV->900mV`）；下一波 Wave 34 (`v775`, PM8005 `temp-alarm@2400` `PPID 0x424`, 38/38) |
+| **当前状态** | **无阻断** — Wave 34b (`v775b`) F1 (`r1b`) + F2 (`r2c`) + F3 (`r3d`) 实机全绿认证 `3/3 PASS`（`verify_v740_live_suite.py --v775 rc=0`），达成 **115/115** 连胜与 **38/38** 外设点亮（`pm8005ta=1`, `id=09/09 rev=0.1`, `thr=115C`, `writes=0`）；下一波 Wave 35 (`v776`, PMI8998 `temp-alarm@2400` `PPID 0x224`, 39/39) & Wave 36 (`v777`, PM8998 `temp-alarm@2400` `PPID 0x024`, 40/40) 已离线预打包就绪 |
 
-## 2. 已认证 Wave 里程碑汇总（Wave 1 – Wave 33）
+## 2. 已认证 Wave 里程碑汇总（Wave 1 – Wave 34b）
 
 | Wave | 日期 | 内核 | 累计连胜 | 外设 / 能力里程碑 | 认证状态 |
 | --- | --- | --- | --- | --- | --- |
@@ -50,6 +50,7 @@
 | **Wave 31** | 2026-12-14 | `v772` | **106/106** | PMI8998 FG Gen3 Batt SoC (`PPID 0x240`, **35/35** `fgbattsoc=1`, `writes=0`) + 无停顿生产 Shim (`8605fe16...`) 实机三飞全绿 (`r1b`+`r2c`+`r3b`, `verify_v740_live_suite --v772 3/3 PASS`) | **实机认证 PASS** |
 | **Wave 32b** | 2026-12-14 | `v773b` | **109/109** | PMI8998 FG Gen3 Batt Info (`PPID 0x241`, **36/36** `fgbattinfo=1`, `writes=0`, LE `VBATT`/`IBATT` + `NO_VALID` 修复) + 无停顿生产 Shim (`8605fe16...`) 背靠背零拔插三连飞 (`r1b`+`r2b`+`r3b`, `verify_v740_live_suite --v773 3/3 PASS`) | **实机认证 PASS** |
 | **Wave 33** | 2026-12-14 | `v774` | **112/112** | PM8005 S1 FTS426 Regulator (`regulator@1400`, `PPID 0x514`, **37/37** `pm8005s1=1`, `writes=0`, `id=1c/0a rev=0.1`, `vset=752mV->900mV`) + 无停顿生产 Shim (`8605fe16...`) 背靠背零拔插三连飞 (`r1`+`r2`+`r3`, `verify_v740_live_suite --v774 3/3 PASS`) | **实机认证 PASS** |
+| **Wave 34b** | 2026-12-15 | `v775b` | **115/115** | PM8005 Temp Alarm (`qcom,temp-alarm@2400`, `SID 4`, `PPID 0x424`, **38/38** `pm8005ta=1`, `writes=0`, `id=09/09 rev=0.1`, `thr=115C`) + USB 稳健加固飞行路径实机三飞全绿 (`r1b`+`r2c`+`r3d`, `verify_v740_live_suite --v775 3/3 PASS`) | **实机认证 PASS** |
 
 ## 3. 核心规范与证据指针
 
