@@ -15,7 +15,7 @@ from pathlib import Path
 SERIAL = "BH905ND69G"
 VID, PID = 0x0FCE, 0x0DDE
 MAX_IMAGE = 64 << 20
-CHUNK = 16 << 20  # same chunk bound as the audited xperable fbusb sender
+CHUNK = 1 << 20  # 1 MiB bulk-OUT chunk bound to avoid WinUSB / MSM8998 ABL DWC3 URB pipe stalls
 
 
 class BootTransportError(Exception):
