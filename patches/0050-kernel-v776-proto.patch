@@ -1,0 +1,973 @@
+# v776 Patch 0050 (Wave 35): PMI8998 Temp Alarm Peripheral (qcom,pmi8998@2/qcom,temp-alarm@2400, pmi8998_tz, SID 2, PPID 0x224) Strictly Read-Only SPMI Observer
+# Target base: v775b overlay (after 0001..0041 + 0044 + 0046 + 0047 + 0048 + 0049)
+# Scope: iokit/Kernel/arm/LilacPmicPmi8998TaCore.h,
+#        iokit/Kernel/arm/LilacPeriphServices.cpp, iokit/Kernel/arm/test_v776_pmi8998ta_proto.cpp
+# Non-frozen rebuild targets: LilacPeriphServices.arm64.cpo
+# Frozen objects touched: ZERO (0 / 1,107; SweetGPU.cpp, sweet_spmi.o & xnu/lilac-current.patch untouched)
+# Hardware safety: 100% read-only SPMI observer (sweet_spmi_read_ppid EXT_READ, 0 writes);
+#                  1 PPID (0x224: SID 2, base 0x2400, size 0x100, label "pmi8998_tz");
+#                  9-address strictly read-only allowlist
+#                  (0x00,0x01,0x04,0x05,0x08,0x10,0x40,0x41,0x46 = 9 pairs);
+#                  strictly blocks ALL writable/clearable IRQ regs (0x11..0x1F), reserved,
+#                  control/SEC_ACCESS/trim regs (0x42..0x45, 0x47..0xFF), and ALL other PPIDs
+#                  (0x024, 0x424, 0x201, 0x240, 0x241, 0x244, 0x514); ZERO writes;
+#                  mandatory async timer-only first SPMI read (1000ms first, 5000ms steady);
+#                  sweetpmi8998ta=0 bypass; 3-fault fail-closed; SWEET PMI8998TA V776 log < 180 B;
+#                  39/39 periph flags (SWEET PERIPH V740 untouched + SWEET PERIPH V740B with pmi8998ta=%u).
+
+diff --git a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPeriphServices.cpp
+--- a/iokit/Kernel/arm/LilacPeriphServices.cpp
++++ b/iokit/Kernel/arm/LilacPeriphServices.cpp
+@@ -57,6 +57,7 @@
+ #include "LilacPmicFgBattInfoCore.h"
+ #include "LilacPmicPm8005S1Core.h"
+ #include "LilacPmicPm8005TaCore.h"
++#include "LilacPmicPmi8998TaCore.h"
+ 
+ extern "C" {
+ int sweet_spmi_init(void);
+@@ -412,6 +413,14 @@
+ lilac_v775_pm8005ta_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
+ {
+ 	if (!out || !lilac_v775_pm8005ta_reg_allowed(ppid, off)) return -1;
++	return sweet_spmi_read_ppid(ppid, off, out);
++}
++
++/* Strictly 100% read-only SPMI observer accessor for PMI8998 temp-alarm@2400 (0 writes). */
++static int
++lilac_v776_pmi8998ta_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
++{
++	if (!out || !lilac_v776_pmi8998ta_reg_allowed(ppid, off)) return -1;
+ 	return sweet_spmi_read_ppid(ppid, off, out);
+ }
+ 
+@@ -5838,6 +5847,158 @@
+ 	return kIOReturnUnsupported;
+ }
+ 
++class LilacPmicPmi8998TaService : public IOService {
++	OSDeclareDefaultStructors(LilacPmicPmi8998TaService);
++public:
++	bool initService(bool spmi_ready, bool enabled);
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++private:
++	struct lilac_v776_pmi8998ta_state fState;
++	struct lilac_v776_pmi8998ta_ops fOps;
++	IOWorkLoop *fLoop;
++	IOTimerEventSource *fTimer;
++	bool fSpmiReady;
++	bool fRunning;
++	bool fFirstErrorLogged;
++	void publishProperties(void);
++	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
++	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
++};
++
++OSDefineMetaClassAndStructors(LilacPmicPmi8998TaService, IOService);
++
++void
++LilacPmicPmi8998TaService::publishProperties(void)
++{
++	setProperty("bypassed", fState.bypassed);
++	setProperty("stopped", fState.stopped);
++	setProperty("diag-stage", (uint32_t)fState.diag_stage, 32);
++	setProperty("poll-ok", (uint32_t)fState.poll_ok, 32);
++	setProperty("invalid-samples", (uint32_t)fState.invalid_samples, 32);
++	setProperty("oob-samples", (uint32_t)fState.oob_samples, 32);
++	if (fState.sample.valid) {
++		setProperty("pmi8998ta-ptype", (uint32_t)fState.sample.ptype, 32);
++		setProperty("pmi8998ta-psub", (uint32_t)fState.sample.psub, 32);
++		setProperty("pmi8998ta-dig-maj", (uint32_t)fState.sample.dig_maj, 32);
++		setProperty("pmi8998ta-dig-min", (uint32_t)fState.sample.dig_min, 32);
++		setProperty("pmi8998ta-status1", (uint32_t)fState.sample.status1, 32);
++		setProperty("pmi8998ta-rt-sts", (uint32_t)fState.sample.rt_sts, 32);
++		setProperty("pmi8998ta-stage", (uint32_t)fState.sample.stage, 32);
++		setProperty("pmi8998ta-rt-alarm", (uint32_t)fState.sample.rt_alarm, 32);
++		setProperty("pmi8998ta-sd-ctl1", (uint32_t)fState.sample.sd_ctl1, 32);
++		setProperty("pmi8998ta-sd-ctl2", (uint32_t)fState.sample.sd_ctl2, 32);
++		setProperty("pmi8998ta-en-ctl", (uint32_t)fState.sample.en_ctl, 32);
++		setProperty("pmi8998ta-enabled", (uint32_t)fState.sample.enabled, 32);
++		setProperty("pmi8998ta-thresh-c", (uint32_t)fState.sample.thresh_c, 32);
++		setProperty("pmi8998ta-auto-sd", (uint32_t)fState.sample.auto_sd, 32);
++	}
++}
++
++bool
++LilacPmicPmi8998TaService::initService(bool spmi_ready, bool enabled)
++{
++	if (!IOService::init()) return false;
++	fSpmiReady = spmi_ready;
++	fOps.spmi_read = lilac_v776_pmi8998ta_spmi_read;
++	fLoop = nullptr;
++	fTimer = nullptr;
++	fRunning = false;
++	fFirstErrorLogged = false;
++	lilac_v776_pmi8998ta_init(&fState, enabled);
++	setName("pmic-pmi8998ta-observer");
++	setProperty("compatible", "qcom,pmi8998-temp-alarm-observer");
++	setProperty("first-poll-ms", (uint32_t)LILAC_V776_PMI8998TA_FIRST_POLL_MS, 32);
++	setProperty("poll-ms", (uint32_t)LILAC_V776_PMI8998TA_POLL_MS, 32);
++	if (fState.bypassed) {
++		char line[LILAC_V776_PMI8998TA_LINE_MAX];
++		(void)lilac_v776_pmi8998ta_format_line(&fState, line);
++		IOLog("%s\n", line);
++	}
++	publishProperties();
++	return true;
++}
++
++bool
++LilacPmicPmi8998TaService::start(IOService *provider)
++{
++	if (!IOService::start(provider)) return false;
++	if (fState.bypassed || fState.stopped || !fSpmiReady) return true;
++	fLoop = IOWorkLoop::workLoop();
++	fTimer = IOTimerEventSource::timerEventSource(this, &LilacPmicPmi8998TaService::timerFired);
++	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
++		fRunning = true;
++		fTimer->setTimeoutMS(LILAC_V776_PMI8998TA_FIRST_POLL_MS);
++	}
++	return true;
++}
++
++void
++LilacPmicPmi8998TaService::timerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	auto *self = OSDynamicCast(LilacPmicPmi8998TaService, owner);
++	if (!self || !self->fRunning) return;
++	auto rc = lilac_v776_pmi8998ta_poll_step(&self->fState, &self->fOps, nullptr);
++	char line[LILAC_V776_PMI8998TA_LINE_MAX];
++	if (rc == LILAC_V776_PMI8998TA_OK) {
++		self->publishProperties();
++		if (lilac_v776_pmi8998ta_should_log(&self->fState)) {
++			(void)lilac_v776_pmi8998ta_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V776_PMI8998TA_NO_VALID) {
++		self->publishProperties();
++		if (!self->fFirstErrorLogged) {
++			self->fFirstErrorLogged = true;
++			(void)lilac_v776_pmi8998ta_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V776_PMI8998TA_STOPPED) {
++		self->fRunning = false;
++		self->publishProperties();
++		(void)lilac_v776_pmi8998ta_format_line(&self->fState, line);
++		IOLog("%s\n", line);
++		return;
++	}
++	sender->setTimeoutMS(LILAC_V776_PMI8998TA_POLL_MS);
++}
++
++IOReturn
++LilacPmicPmi8998TaService::stopPolling(OSObject *owner, void *, void *, void *, void *)
++{
++	auto *self = OSDynamicCast(LilacPmicPmi8998TaService, owner);
++	if (!self) return kIOReturnBadArgument;
++	self->fRunning = false;
++	if (self->fTimer) { self->fTimer->cancelTimeout(); self->fTimer->disable(); }
++	return kIOReturnSuccess;
++}
++
++void
++LilacPmicPmi8998TaService::stop(IOService *provider)
++{
++	if (fLoop && fTimer) {
++		(void)fLoop->runAction(&LilacPmicPmi8998TaService::stopPolling, this);
++		fLoop->removeEventSource(fTimer);
++	}
++	IOService::stop(provider);
++}
++
++void
++LilacPmicPmi8998TaService::free(void)
++{
++	OSSafeReleaseNULL(fTimer);
++	OSSafeReleaseNULL(fLoop);
++	IOService::free();
++}
++
++IOReturn
++LilacPmicPmi8998TaService::setProperties(OSObject *)
++{
++	return kIOReturnUnsupported;
++}
++
+ static bool g_lilac_v740_periph_attached;
+ 
+ extern void lilac_v740_periph_services_attach(IOService *expert);
+@@ -6380,12 +6541,26 @@
+ 			pt->release();
+ 		}
+ 	}
++	uint32_t pmi8998ta_arg = 1u;
++	(void)PE_parse_boot_argn("sweetpmi8998ta", &pmi8998ta_arg, sizeof(pmi8998ta_arg));
++	bool pmi8998ta_en = (pmi8998ta_arg != 0u);
++	bool pmi8998ta_spmi_ok = pmi8998ta_en && (sweet_spmi_init() == 0);
++	bool pmi8998ta_ok = false;
++	if (auto pi = new LilacPmicPmi8998TaService) {
++		if (pi->initService(pmi8998ta_spmi_ok, pmi8998ta_en) &&
++		    pi->attach(expert) && pi->start(expert)) {
++			pi->registerService();
++			pmi8998ta_ok = true;
++		} else {
++			pi->release();
++		}
++	}
+ 	/* Split registration summary into two < 255 B IOLog calls to stay under XNU's 255 B cap. */
+ 	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u batif=%u dcin=%u chgr=%u rradc=%u pon=%u pdphy=%u wled=%u lpg=%u qnovo=%u misc=%u pmipon=%u smbmisc=%u otg=%u\n",
+ 	    dt_ok ? 1u : 0u, hap_ok ? 1u : 0u, rgb_ok ? 1u : 0u, hall_ok ? 1u : 0u,
+ 	    tsens_ok ? 1u : 0u, cpufreq_ok ? 1u : 0u, pwr_ok ? 1u : 0u, rtc_ok ? 1u : 0u, vreg_ok ? 1u : 0u,
+ 	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u, dcin_ok ? 1u : 0u, chgr_ok ? 1u : 0u, rradc_ok ? 1u : 0u, pon_ok ? 1u : 0u, pdphy_ok ? 1u : 0u, wled_ok ? 1u : 0u, lpg_ok ? 1u : 0u, qnovo_ok ? 1u : 0u, misc_ok ? 1u : 0u, pmipon_ok ? 1u : 0u, smbmisc_ok ? 1u : 0u, otg_ok ? 1u : 0u);
+-	IOLog("SWEET PERIPH V740B: pm8005gpio=%u adctm=%u lpglut=%u fgmemif=%u fgbattsoc=%u fgbattinfo=%u pm8005s1=%u pm8005ta=%u\n",
+-	    pm8005gpio_ok ? 1u : 0u, adctm_ok ? 1u : 0u, lpglut_ok ? 1u : 0u, fgmemif_ok ? 1u : 0u, fgbattsoc_ok ? 1u : 0u, fgbattinfo_ok ? 1u : 0u, pm8005s1_ok ? 1u : 0u, pm8005ta_ok ? 1u : 0u);
++	IOLog("SWEET PERIPH V740B: pm8005gpio=%u adctm=%u lpglut=%u fgmemif=%u fgbattsoc=%u fgbattinfo=%u pm8005s1=%u pm8005ta=%u pmi8998ta=%u\n",
++	    pm8005gpio_ok ? 1u : 0u, adctm_ok ? 1u : 0u, lpglut_ok ? 1u : 0u, fgmemif_ok ? 1u : 0u, fgbattsoc_ok ? 1u : 0u, fgbattinfo_ok ? 1u : 0u, pm8005s1_ok ? 1u : 0u, pm8005ta_ok ? 1u : 0u, pmi8998ta_ok ? 1u : 0u);
+ }
+ #endif /* SWEET */
+diff --git a/iokit/Kernel/arm/LilacPmicPmi8998TaCore.h b/iokit/Kernel/arm/LilacPmicPmi8998TaCore.h
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/LilacPmicPmi8998TaCore.h
+@@ -0,0 +1,405 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * v776 Non-Frozen Peripheral Prototype Core:
++ *   LilacPmicPmi8998TaService -- PMI8998 Temp Alarm Peripheral
++ *   (qcom,pmi8998@2/qcom,temp-alarm@2400, label = "pmi8998_tz"; SID 2, base 0x2400, PPID 0x224)
++ *   Strictly Read-Only Revision, Peripheral ID, Status1 (Stage), Real-Time Alarm Status,
++ *   Shutdown Control (Threshold/Auto-SD), and Master Enable SPMI Observer.
++ *   Architecture mirrors v775b hardened async timer-only SPMI observer (7793b4cb).
++ *
++ * Device-tree verified against repository build/v742-tsens-and-stage5-prep-20261208/lilac.dts:
++ *   - Parent: /soc/qcom,spmi@800f000/qcom,pmi8998@2 (compatible = "qcom,spmi-pmic", reg = <0x02 0x00>)
++ *   - Node:   qcom,temp-alarm@2400 (compatible = "qcom,qpnp-temp-alarm", reg = <0x2400 0x100>,
++ *             interrupts = <0x02 0x24 0x00 0x01>, label = "pmi8998_tz")
++ *   - Peripheral: SID 2, base 0x2400, size 0x100 -> PPID 0x224
++ *
++ * Register map & offsets verified against QPNP TEMP_ALARM (Gen1 0x08 / Gen2 0x09) &
++ * real BH905ND69G HW (v749 SWEET TEMPALARM: pmi=1/0/0/115 d=0/0/0):
++ *   PPID 0x224 (9 strictly read-only offsets = 9 allowed pairs):
++ *   - 0x00 REVISION1       (DIG_MINOR; standard QPNP read-only revision)
++ *   - 0x01 REVISION2       (DIG_MAJOR; standard QPNP read-only revision)
++ *   - 0x04 PERPH_TYPE      (0x09 = QPNP TEMP_ALARM)
++ *   - 0x05 PERPH_SUBTYPE   (0x08 = Gen1, 0x09 = Gen2; accept any non-0x00/0xFF)
++ *   - 0x08 STATUS1         (bits [1:0] = overtemp STAGE 0..3)
++ *   - 0x10 INT_RT_STS      (strictly read-only real-time IRQ status; bit 0 = RT_ALARM)
++ *   - 0x40 SHUTDOWN_CTL1   (bits [1:0] = THRESH_CODE -> 105/115/125/135C; bit 7 = AUTO_SD)
++ *   - 0x41 SHUTDOWN_CTL2   (read-only snapshot of secondary shutdown control)
++ *   - 0x46 EN_CTL1         (bit 7 = MASTER_EN)
++ *
++ * Safety invariants:
++ *   1. 100% READ-ONLY SPMI OBSERVER: zero write callbacks; only sweet_spmi_read_ppid().
++ *   2. Strict 1-PPID / 9-address allowlist (0x224 x 9 offsets = 9 pairs);
++ *      ALL writable/clearable IRQ regs (0x11..0x1F), reserved (0x02..0x03, 0x06..0x07,
++ *      0x09..0x0F, 0x20..0x3F, 0x42..0x45), ALL other control/config/SEC_ACCESS/trim
++ *      regs (0x47..0xFF), and ALL other PPIDs (0x024, 0x424, 0x201, 0x240, 0x241, 0x244, 0x514)
++ *      are STRICTLY BLOCKED.
++ *   3. Zero floating-point arithmetic.
++ *   4. Zero touches to frozen objects (0 / 1,107; SweetGPU.cpp, sweet_spmi.o &
++ *      xnu/lilac-current.patch untouched).
++ *   5. Boot-arg bypass: sweetpmi8998ta=0 disables SPMI probing and polling (0 reads).
++ *   6. 3 consecutive faults -> fail-closed (stopped=1, 0 further SPMI reads).
++ *   7. Mandatory async timer-only first SPMI read (1000ms first, 5000ms steady).
++ *   8. Single-line kernel telemetry log strictly < 180 bytes.
++ */
++#ifndef LILAC_PMIC_PMI8998TA_CORE_H
++#define LILAC_PMIC_PMI8998TA_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#if !defined(KERNEL) && !defined(XNU_KERNEL_PRIVATE)
++#include <stdio.h>
++#else
++#include <libkern/libkern.h>
++#endif
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++    LILAC_V776_PPID_PMI8998_TA               = 0x224u, /* pmi8998@2/qcom,temp-alarm@2400 */
++
++    /* Strictly read-only offsets on PPID 0x224 */
++    LILAC_V776_PMI8998TA_REV1_OFF            = 0x00u, /* DIG_MINOR */
++    LILAC_V776_PMI8998TA_REV2_OFF            = 0x01u, /* DIG_MAJOR */
++    LILAC_V776_PMI8998TA_PERPH_TYPE_OFF      = 0x04u, /* PERPH_TYPE (0x09) */
++    LILAC_V776_PMI8998TA_SUBTYPE_OFF         = 0x05u, /* PERPH_SUBTYPE (0x08 Gen1 / 0x09 Gen2) */
++    LILAC_V776_PMI8998TA_STATUS1_OFF         = 0x08u, /* STATUS1 (bits [1:0] = STAGE) */
++    LILAC_V776_PMI8998TA_INT_RT_STS_OFF      = 0x10u, /* INT_RT_STS (bit 0 = RT_ALARM) */
++    LILAC_V776_PMI8998TA_SD_CTL1_OFF         = 0x40u, /* SHUTDOWN_CTL1 (thresh + auto_sd) */
++    LILAC_V776_PMI8998TA_SD_CTL2_OFF         = 0x41u, /* SHUTDOWN_CTL2 */
++    LILAC_V776_PMI8998TA_EN_CTL1_OFF         = 0x46u, /* EN_CTL1 (bit 7 = MASTER_EN) */
++
++    /* Hardware identity & bitfields */
++    LILAC_V776_PMI8998TA_EXPECTED_TYPE       = 0x09u, /* QPNP TEMP_ALARM */
++    LILAC_V776_PMI8998TA_SUBTYPE_GEN1        = 0x08u,
++    LILAC_V776_PMI8998TA_SUBTYPE_GEN2        = 0x09u,
++    LILAC_V776_PMI8998TA_STATUS1_STAGE_MASK  = 0x03u,
++    LILAC_V776_PMI8998TA_INT_RT_ALARM_BIT    = 0x01u,
++    LILAC_V776_PMI8998TA_SD_CTL1_THRESH_MASK = 0x03u,
++    LILAC_V776_PMI8998TA_SD_CTL1_AUTO_SD_BIT = 0x80u,
++    LILAC_V776_PMI8998TA_EN_CTL_MASTER_BIT   = 0x80u,
++
++    /* Threshold physical bounds (105..135 C in 10 C steps) */
++    LILAC_V776_PMI8998TA_THRESH_MIN_C        = 105u,
++    LILAC_V776_PMI8998TA_THRESH_MAX_C        = 135u,
++
++    /* Cadence & bounds */
++    LILAC_V776_PMI8998TA_FIRST_POLL_MS       = 1000u,
++    LILAC_V776_PMI8998TA_POLL_MS             = 5000u,
++    LILAC_V776_PMI8998TA_LOG_EVERY_N         = 6u,
++    LILAC_V776_PMI8998TA_MAX_STREAK          = 3u,
++    LILAC_V776_PMI8998TA_LINE_MAX            = 180u
++};
++
++enum lilac_v776_pmi8998ta_rc {
++    LILAC_V776_PMI8998TA_OK       = 0,
++    LILAC_V776_PMI8998TA_BYPASSED = 1,
++    LILAC_V776_PMI8998TA_NO_VALID = -1,
++    LILAC_V776_PMI8998TA_STOPPED  = -4
++};
++
++struct lilac_v776_pmi8998ta_ops {
++    int (*spmi_read)(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out);
++};
++
++struct lilac_v776_pmi8998ta_sample {
++    uint8_t  dig_min;
++    uint8_t  dig_maj;
++    uint8_t  ptype;
++    uint8_t  psub;
++    uint8_t  status1;
++    uint8_t  rt_sts;
++    uint8_t  sd_ctl1;
++    uint8_t  sd_ctl2;
++    uint8_t  en_ctl;
++    uint8_t  stage;
++    uint8_t  rt_alarm;
++    uint8_t  enabled;
++    uint8_t  thresh_code;
++    uint8_t  auto_sd;
++    uint16_t thresh_c;
++    bool     valid;
++};
++
++struct lilac_v776_pmi8998ta_state {
++    bool     bypassed;
++    bool     stopped;
++    bool     has_valid;
++    uint8_t  diag_stage;
++    uint32_t bad_streak;
++    uint32_t poll_ok;
++    uint32_t invalid_samples;
++    uint32_t oob_samples;
++    uint32_t last_logged_poll;
++    uint32_t prev_ctrl_sig;
++    struct lilac_v776_pmi8998ta_sample sample;
++};
++
++static inline bool
++lilac_v776_pmi8998ta_ppid_allowed(uint32_t ppid)
++{
++    return ppid == LILAC_V776_PPID_PMI8998_TA;
++}
++
++static inline bool
++lilac_v776_pmi8998ta_reg_allowed(uint32_t ppid, uint32_t off)
++{
++    if (!lilac_v776_pmi8998ta_ppid_allowed(ppid)) return false;
++    return off == LILAC_V776_PMI8998TA_REV1_OFF ||
++           off == LILAC_V776_PMI8998TA_REV2_OFF ||
++           off == LILAC_V776_PMI8998TA_PERPH_TYPE_OFF ||
++           off == LILAC_V776_PMI8998TA_SUBTYPE_OFF ||
++           off == LILAC_V776_PMI8998TA_STATUS1_OFF ||
++           off == LILAC_V776_PMI8998TA_INT_RT_STS_OFF ||
++           off == LILAC_V776_PMI8998TA_SD_CTL1_OFF ||
++           off == LILAC_V776_PMI8998TA_SD_CTL2_OFF ||
++           off == LILAC_V776_PMI8998TA_EN_CTL1_OFF;
++}
++
++static inline int
++lilac_v776_pmi8998ta_safe_read(const struct lilac_v776_pmi8998ta_ops *ops, void *ctx,
++                               uint32_t ppid, uint32_t off, uint8_t *out)
++{
++    if (!ops || !ops->spmi_read || !out) return -1;
++    if (!lilac_v776_pmi8998ta_reg_allowed(ppid, off)) return -1;
++    return ops->spmi_read(ctx, ppid, off, out);
++}
++
++static inline uint8_t
++lilac_v776_pmi8998ta_decode_stage(uint8_t status1)
++{
++    return (uint8_t)(status1 & LILAC_V776_PMI8998TA_STATUS1_STAGE_MASK);
++}
++
++static inline uint16_t
++lilac_v776_pmi8998ta_decode_thresh_c(uint8_t sd_ctl1)
++{
++    uint8_t code = (uint8_t)(sd_ctl1 & LILAC_V776_PMI8998TA_SD_CTL1_THRESH_MASK);
++    return (uint16_t)(LILAC_V776_PMI8998TA_THRESH_MIN_C + (uint16_t)code * 10u);
++}
++
++static inline bool
++lilac_v776_pmi8998ta_thresh_in_bounds(uint16_t thresh_c)
++{
++    return thresh_c >= LILAC_V776_PMI8998TA_THRESH_MIN_C &&
++           thresh_c <= LILAC_V776_PMI8998TA_THRESH_MAX_C;
++}
++
++static inline void
++lilac_v776_pmi8998ta_init(struct lilac_v776_pmi8998ta_state *st, bool enabled)
++{
++    if (!st) return;
++    memset(st, 0, sizeof(*st));
++    st->bypassed = !enabled;
++}
++
++static inline uint8_t
++lilac_v776_pmi8998ta_read_sample(const struct lilac_v776_pmi8998ta_ops *ops, void *ctx,
++                                 struct lilac_v776_pmi8998ta_sample *out,
++                                 bool *out_is_oob)
++{
++    uint8_t ptype = 0u, psub = 0u, dmin = 0u, dmaj = 0u;
++    uint8_t st1 = 0u, rts = 0u, sd1 = 0u, sd2 = 0u, en = 0u;
++    uint8_t stage = 0u;
++    uint16_t thresh_c = 0u;
++
++    if (out_is_oob) *out_is_oob = false;
++    if (!out) return 1u;
++    memset(out, 0, sizeof(*out));
++
++    if (lilac_v776_pmi8998ta_safe_read(ops, ctx, LILAC_V776_PPID_PMI8998_TA,
++                                       LILAC_V776_PMI8998TA_PERPH_TYPE_OFF, &ptype) != 0 ||
++        lilac_v776_pmi8998ta_safe_read(ops, ctx, LILAC_V776_PPID_PMI8998_TA,
++                                       LILAC_V776_PMI8998TA_SUBTYPE_OFF, &psub) != 0 ||
++        lilac_v776_pmi8998ta_safe_read(ops, ctx, LILAC_V776_PPID_PMI8998_TA,
++                                       LILAC_V776_PMI8998TA_REV1_OFF, &dmin) != 0 ||
++        lilac_v776_pmi8998ta_safe_read(ops, ctx, LILAC_V776_PPID_PMI8998_TA,
++                                       LILAC_V776_PMI8998TA_REV2_OFF, &dmaj) != 0) {
++        return 1u;
++    }
++    if (ptype != LILAC_V776_PMI8998TA_EXPECTED_TYPE || psub == 0x00u || psub == 0xFFu) {
++        out->ptype = ptype;
++        out->psub = psub;
++        return 2u;
++    }
++    if (lilac_v776_pmi8998ta_safe_read(ops, ctx, LILAC_V776_PPID_PMI8998_TA,
++                                       LILAC_V776_PMI8998TA_STATUS1_OFF, &st1) != 0 ||
++        lilac_v776_pmi8998ta_safe_read(ops, ctx, LILAC_V776_PPID_PMI8998_TA,
++                                       LILAC_V776_PMI8998TA_INT_RT_STS_OFF, &rts) != 0 ||
++        lilac_v776_pmi8998ta_safe_read(ops, ctx, LILAC_V776_PPID_PMI8998_TA,
++                                       LILAC_V776_PMI8998TA_SD_CTL1_OFF, &sd1) != 0 ||
++        lilac_v776_pmi8998ta_safe_read(ops, ctx, LILAC_V776_PPID_PMI8998_TA,
++                                       LILAC_V776_PMI8998TA_SD_CTL2_OFF, &sd2) != 0 ||
++        lilac_v776_pmi8998ta_safe_read(ops, ctx, LILAC_V776_PPID_PMI8998_TA,
++                                       LILAC_V776_PMI8998TA_EN_CTL1_OFF, &en) != 0) {
++        return 3u;
++    }
++    if (st1 == 0xFFu && rts == 0xFFu && sd1 == 0xFFu && en == 0xFFu) {
++        return 4u;
++    }
++    stage = lilac_v776_pmi8998ta_decode_stage(st1);
++    thresh_c = lilac_v776_pmi8998ta_decode_thresh_c(sd1);
++    if (!lilac_v776_pmi8998ta_thresh_in_bounds(thresh_c)) {
++        if (out_is_oob) *out_is_oob = true;
++        return 5u;
++    }
++
++    out->dig_min     = dmin;
++    out->dig_maj     = dmaj;
++    out->ptype       = ptype;
++    out->psub        = psub;
++    out->status1     = st1;
++    out->rt_sts      = rts;
++    out->sd_ctl1     = sd1;
++    out->sd_ctl2     = sd2;
++    out->en_ctl      = en;
++    out->stage       = stage;
++    out->rt_alarm    = (uint8_t)((rts & LILAC_V776_PMI8998TA_INT_RT_ALARM_BIT) ? 1u : 0u);
++    out->enabled     = (uint8_t)((en & LILAC_V776_PMI8998TA_EN_CTL_MASTER_BIT) ? 1u : 0u);
++    out->thresh_code = (uint8_t)(sd1 & LILAC_V776_PMI8998TA_SD_CTL1_THRESH_MASK);
++    out->auto_sd     = (uint8_t)((sd1 & LILAC_V776_PMI8998TA_SD_CTL1_AUTO_SD_BIT) ? 1u : 0u);
++    out->thresh_c    = thresh_c;
++    out->valid       = true;
++    return 0u;
++}
++
++static inline uint32_t
++lilac_v776_pmi8998ta_fnv1a_byte(uint32_t h, uint8_t b)
++{
++    h ^= (uint32_t)b;
++    h *= 16777619u;
++    return h;
++}
++
++static inline uint32_t
++lilac_v776_pmi8998ta_compute_ctrl_sig(const struct lilac_v776_pmi8998ta_sample *s)
++{
++    uint32_t h = 2166136261u;
++    if (!s || !s->valid) return 0u;
++    h = lilac_v776_pmi8998ta_fnv1a_byte(h, s->dig_min);
++    h = lilac_v776_pmi8998ta_fnv1a_byte(h, s->dig_maj);
++    h = lilac_v776_pmi8998ta_fnv1a_byte(h, s->ptype);
++    h = lilac_v776_pmi8998ta_fnv1a_byte(h, s->psub);
++    h = lilac_v776_pmi8998ta_fnv1a_byte(h, s->status1);
++    h = lilac_v776_pmi8998ta_fnv1a_byte(h, s->rt_sts);
++    h = lilac_v776_pmi8998ta_fnv1a_byte(h, s->sd_ctl1);
++    h = lilac_v776_pmi8998ta_fnv1a_byte(h, s->sd_ctl2);
++    h = lilac_v776_pmi8998ta_fnv1a_byte(h, s->en_ctl);
++    return h;
++}
++
++static inline enum lilac_v776_pmi8998ta_rc
++lilac_v776_pmi8998ta_poll_step(struct lilac_v776_pmi8998ta_state *st,
++                               const struct lilac_v776_pmi8998ta_ops *ops,
++                               void *ctx)
++{
++    struct lilac_v776_pmi8998ta_sample s;
++    uint8_t stage = 0u;
++    bool is_oob = false;
++    if (!st) return LILAC_V776_PMI8998TA_NO_VALID;
++    if (st->bypassed) return LILAC_V776_PMI8998TA_BYPASSED;
++    if (st->stopped) return LILAC_V776_PMI8998TA_STOPPED;
++    if (!ops || !ops->spmi_read) {
++        st->diag_stage = 1u;
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V776_PMI8998TA_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V776_PMI8998TA_STOPPED;
++        }
++        return LILAC_V776_PMI8998TA_NO_VALID;
++    }
++
++    stage = lilac_v776_pmi8998ta_read_sample(ops, ctx, &s, &is_oob);
++    st->diag_stage = stage;
++    if (stage != 0u) {
++        if (is_oob) {
++            st->oob_samples++;
++        } else {
++            st->invalid_samples++;
++        }
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V776_PMI8998TA_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V776_PMI8998TA_STOPPED;
++        }
++        return LILAC_V776_PMI8998TA_NO_VALID;
++    }
++
++    st->prev_ctrl_sig = lilac_v776_pmi8998ta_compute_ctrl_sig(&st->sample);
++    st->sample = s;
++    st->bad_streak = 0u;
++    st->has_valid = true;
++    st->poll_ok++;
++    return LILAC_V776_PMI8998TA_OK;
++}
++
++static inline bool
++lilac_v776_pmi8998ta_should_log(const struct lilac_v776_pmi8998ta_state *st)
++{
++    if (!st || st->bypassed || st->stopped || !st->has_valid ||
++        st->bad_streak > 0u || st->diag_stage != 0u) return false;
++    if (st->poll_ok == 1u) return true;
++    if (lilac_v776_pmi8998ta_compute_ctrl_sig(&st->sample) != st->prev_ctrl_sig) return true;
++    if (st->poll_ok >= st->last_logged_poll + LILAC_V776_PMI8998TA_LOG_EVERY_N) return true;
++    return false;
++}
++
++static inline size_t
++lilac_v776_pmi8998ta_format_line(struct lilac_v776_pmi8998ta_state *st,
++                                 char out[LILAC_V776_PMI8998TA_LINE_MAX])
++{
++    int n = 0;
++    if (!st || !out) return 0u;
++    if (st->bypassed) {
++        n = snprintf(out, LILAC_V776_PMI8998TA_LINE_MAX,
++                     "SWEET PMI8998TA V776: bypassed=1 arg=sweetpmi8998ta=0");
++    } else if (st->stopped) {
++        n = snprintf(out, LILAC_V776_PMI8998TA_LINE_MAX,
++                     "SWEET PMI8998TA V776: stopped=1 streak=%u inv=%u oob=%u d=%u",
++                     (unsigned)st->bad_streak,
++                     (unsigned)st->invalid_samples,
++                     (unsigned)st->oob_samples,
++                     (unsigned)st->diag_stage);
++    } else if (!st->has_valid || st->bad_streak > 0u || st->diag_stage != 0u) {
++        n = snprintf(out, LILAC_V776_PMI8998TA_LINE_MAX,
++                     "SWEET PMI8998TA V776: ok=0 err=no_valid_pmi8998ta d=%u",
++                     (unsigned)st->diag_stage);
++    } else {
++        n = snprintf(out, LILAC_V776_PMI8998TA_LINE_MAX,
++                     "SWEET PMI8998TA V776: ok=1 id=%02x/%02x rev=%u.%u sts=%02x rt=%02x stg=%u alm=%u en=%u sd=%02x/%02x thr=%uC asd=%u p=%u d=%u",
++                     (unsigned)st->sample.ptype,
++                     (unsigned)st->sample.psub,
++                     (unsigned)st->sample.dig_maj,
++                     (unsigned)st->sample.dig_min,
++                     (unsigned)st->sample.status1,
++                     (unsigned)st->sample.rt_sts,
++                     (unsigned)st->sample.stage,
++                     (unsigned)st->sample.rt_alarm,
++                     (unsigned)st->sample.enabled,
++                     (unsigned)st->sample.sd_ctl1,
++                     (unsigned)st->sample.sd_ctl2,
++                     (unsigned)st->sample.thresh_c,
++                     (unsigned)st->sample.auto_sd,
++                     (unsigned)st->poll_ok,
++                     (unsigned)st->diag_stage);
++        st->last_logged_poll = st->poll_ok;
++    }
++    if (n < 0) {
++        out[0] = '\0';
++        return 0u;
++    }
++    if ((size_t)n >= LILAC_V776_PMI8998TA_LINE_MAX) {
++        out[LILAC_V776_PMI8998TA_LINE_MAX - 1u] = '\0';
++        return LILAC_V776_PMI8998TA_LINE_MAX - 1u;
++    }
++    return (size_t)n;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* LILAC_PMIC_PMI8998TA_CORE_H */
+diff --git a/iokit/Kernel/arm/test_v776_pmi8998ta_proto.cpp b/iokit/Kernel/arm/test_v776_pmi8998ta_proto.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/test_v776_pmi8998ta_proto.cpp
+@@ -0,0 +1,327 @@
++// SPDX-License-Identifier: BSD-2-Clause
++// Host unit tests for v776 PMI8998 Temp Alarm Peripheral (PPID 0x224)
++// Strictly Read-Only SPMI Observer (LilacPmicPmi8998TaCore.h).
++#include "LilacPmicPmi8998TaCore.h"
++
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <utility>
++
++static int g_pass = 0;
++static int g_fail = 0;
++
++#define CHECK(cond)                                                          \
++    do {                                                                     \
++        if (cond) {                                                          \
++            g_pass++;                                                        \
++        } else {                                                             \
++            g_fail++;                                                        \
++            std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond);    \
++        }                                                                    \
++    } while (0)
++
++struct MockPmi8998TaSpmi {
++    std::map<std::pair<uint32_t, uint32_t>, uint8_t> regs;
++    std::map<std::pair<uint32_t, uint32_t>, int> fail_rc;
++    uint32_t reads = 0;
++    uint32_t writes = 0; /* Hardware safety invariant: MUST remain 0 */
++    uint32_t disallowed_reads = 0;
++
++    void set_real_hw_nominal_115c() {
++        regs.clear();
++        fail_rc.clear();
++        regs[{0x224u, 0x00u}] = 0x00u; /* DIG_MINOR */
++        regs[{0x224u, 0x01u}] = 0x01u; /* DIG_MAJOR */
++        regs[{0x224u, 0x04u}] = 0x09u; /* PERPH_TYPE (QPNP TEMP_ALARM) */
++        regs[{0x224u, 0x05u}] = 0x08u; /* PERPH_SUBTYPE (Gen1 0x08; Gen2 0x09 also valid) */
++        regs[{0x224u, 0x08u}] = 0x00u; /* STATUS1 (stage=0) */
++        regs[{0x224u, 0x10u}] = 0x00u; /* INT_RT_STS (rt_alarm=0) */
++        regs[{0x224u, 0x40u}] = 0x81u; /* SHUTDOWN_CTL1 (auto_sd=1, thresh_code=1 -> 115C) */
++        regs[{0x224u, 0x41u}] = 0x00u; /* SHUTDOWN_CTL2 */
++        regs[{0x224u, 0x46u}] = 0x80u; /* EN_CTL1 (MASTER_EN=1) */
++    }
++};
++
++static int mock_spmi_read(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out) {
++    auto *m = static_cast<MockPmi8998TaSpmi *>(ctx);
++    if (!m || !out) return -1;
++    if (!lilac_v776_pmi8998ta_reg_allowed(ppid, off)) {
++        m->disallowed_reads++;
++        return -99;
++    }
++    m->reads++;
++    auto key = std::make_pair(ppid, off);
++    auto fit = m->fail_rc.find(key);
++    if (fit != m->fail_rc.end()) return fit->second;
++    auto rit = m->regs.find(key);
++    if (rit == m->regs.end()) return -2;
++    *out = rit->second;
++    return 0;
++}
++
++static void test_allowlist_boundaries() {
++    CHECK(lilac_v776_pmi8998ta_ppid_allowed(0x224u));
++    CHECK(!lilac_v776_pmi8998ta_ppid_allowed(0x024u)); /* PM8998 temp-alarm */
++    CHECK(!lilac_v776_pmi8998ta_ppid_allowed(0x424u)); /* PM8005 temp-alarm */
++    CHECK(!lilac_v776_pmi8998ta_ppid_allowed(0x201u)); /* PMI8998 revid */
++    CHECK(!lilac_v776_pmi8998ta_ppid_allowed(0x240u)); /* PMI8998 FG batt soc */
++    CHECK(!lilac_v776_pmi8998ta_ppid_allowed(0x241u)); /* PMI8998 FG batt info */
++    CHECK(!lilac_v776_pmi8998ta_ppid_allowed(0x244u)); /* PMI8998 FG memif */
++    CHECK(!lilac_v776_pmi8998ta_ppid_allowed(0x514u)); /* PM8005 S1 */
++
++    int allowed_cnt = 0;
++    for (uint32_t off = 0x00u; off <= 0xFFu; ++off) {
++        bool exp = (off == 0x00u || off == 0x01u || off == 0x04u ||
++                    off == 0x05u || off == 0x08u || off == 0x10u ||
++                    off == 0x40u || off == 0x41u || off == 0x46u);
++        bool got = lilac_v776_pmi8998ta_reg_allowed(0x224u, off);
++        CHECK(got == exp);
++        if (got) allowed_cnt++;
++    }
++    CHECK(allowed_cnt == 9);
++    CHECK(!lilac_v776_pmi8998ta_reg_allowed(0x224u, 0x02u));
++    CHECK(!lilac_v776_pmi8998ta_reg_allowed(0x224u, 0x03u));
++    for (uint32_t off = 0x11u; off <= 0x1Fu; ++off) {
++        CHECK(!lilac_v776_pmi8998ta_reg_allowed(0x224u, off)); /* writable/clearable IRQ regs blocked */
++    }
++    for (uint32_t off = 0x42u; off <= 0x45u; ++off) {
++        CHECK(!lilac_v776_pmi8998ta_reg_allowed(0x224u, off));
++    }
++    for (uint32_t off = 0x47u; off <= 0xFFu; ++off) {
++        CHECK(!lilac_v776_pmi8998ta_reg_allowed(0x224u, off)); /* CTL/CFG/SEC/TRIM blocked */
++    }
++}
++
++static void test_stage_thresh_decode_and_cadence() {
++    MockPmi8998TaSpmi mock;
++    mock.set_real_hw_nominal_115c();
++    lilac_v776_pmi8998ta_ops ops{mock_spmi_read};
++    lilac_v776_pmi8998ta_state st;
++    lilac_v776_pmi8998ta_init(&st, true);
++    char line[LILAC_V776_PMI8998TA_LINE_MAX];
++
++    CHECK(LILAC_V776_PMI8998TA_FIRST_POLL_MS == 1000u);
++    CHECK(LILAC_V776_PMI8998TA_POLL_MS == 5000u);
++    CHECK(LILAC_V776_PMI8998TA_FIRST_POLL_MS < LILAC_V776_PMI8998TA_POLL_MS);
++    CHECK(lilac_v776_pmi8998ta_decode_stage(0x00u) == 0u);
++    CHECK(lilac_v776_pmi8998ta_decode_stage(0x01u) == 1u);
++    CHECK(lilac_v776_pmi8998ta_decode_stage(0x82u) == 2u);
++    CHECK(lilac_v776_pmi8998ta_decode_stage(0x03u) == 3u);
++    CHECK(lilac_v776_pmi8998ta_decode_thresh_c(0x00u) == 105u);
++    CHECK(lilac_v776_pmi8998ta_decode_thresh_c(0x81u) == 115u);
++    CHECK(lilac_v776_pmi8998ta_decode_thresh_c(0x02u) == 125u);
++    CHECK(lilac_v776_pmi8998ta_decode_thresh_c(0x83u) == 135u);
++    CHECK(lilac_v776_pmi8998ta_thresh_in_bounds(105u));
++    CHECK(lilac_v776_pmi8998ta_thresh_in_bounds(135u));
++    CHECK(!lilac_v776_pmi8998ta_thresh_in_bounds(95u));
++    CHECK(!lilac_v776_pmi8998ta_thresh_in_bounds(145u));
++
++    CHECK(lilac_v776_pmi8998ta_poll_step(&st, &ops, &mock) == LILAC_V776_PMI8998TA_OK);
++    CHECK(st.has_valid);
++    CHECK(st.poll_ok == 1u);
++    CHECK(st.diag_stage == 0u);
++    CHECK(st.sample.ptype == 0x09u);
++    CHECK(st.sample.psub == 0x08u);
++    CHECK(st.sample.dig_maj == 1u);
++    CHECK(st.sample.dig_min == 0u);
++    CHECK(st.sample.status1 == 0x00u);
++    CHECK(st.sample.rt_sts == 0x00u);
++    CHECK(st.sample.stage == 0u);
++    CHECK(st.sample.rt_alarm == 0u);
++    CHECK(st.sample.enabled == 1u);
++    CHECK(st.sample.sd_ctl1 == 0x81u);
++    CHECK(st.sample.sd_ctl2 == 0x00u);
++    CHECK(st.sample.thresh_code == 1u);
++    CHECK(st.sample.thresh_c == 115u);
++    CHECK(st.sample.auto_sd == 1u);
++    CHECK(lilac_v776_pmi8998ta_should_log(&st));
++
++    size_t len = lilac_v776_pmi8998ta_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V776_PMI8998TA_LINE_MAX);
++    CHECK(std::strcmp(line,
++          "SWEET PMI8998TA V776: ok=1 id=09/08 rev=1.0 sts=00 rt=00 stg=0 alm=0 en=1 sd=81/00 thr=115C asd=1 p=1 d=0") == 0);
++
++    /* Steady-state cadence: polls 2..6 suppressed, poll 7 logs */
++    for (uint32_t p = 2u; p <= 6u; ++p) {
++        CHECK(lilac_v776_pmi8998ta_poll_step(&st, &ops, &mock) == LILAC_V776_PMI8998TA_OK);
++        CHECK(st.poll_ok == p);
++        CHECK(!lilac_v776_pmi8998ta_should_log(&st));
++    }
++    CHECK(lilac_v776_pmi8998ta_poll_step(&st, &ops, &mock) == LILAC_V776_PMI8998TA_OK);
++    CHECK(st.poll_ok == 7u);
++    CHECK(lilac_v776_pmi8998ta_should_log(&st));
++    len = lilac_v776_pmi8998ta_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V776_PMI8998TA_LINE_MAX);
++
++    /* Gen2 subtype (0x09) + stage=1 + alarm=1 + thresh=125C triggers immediate log */
++    mock.regs[{0x224u, 0x05u}] = 0x09u;
++    mock.regs[{0x224u, 0x08u}] = 0x01u;
++    mock.regs[{0x224u, 0x10u}] = 0x01u;
++    mock.regs[{0x224u, 0x40u}] = 0x02u; /* auto_sd=0, thresh_code=2 -> 125C */
++    CHECK(lilac_v776_pmi8998ta_poll_step(&st, &ops, &mock) == LILAC_V776_PMI8998TA_OK);
++    CHECK(st.poll_ok == 8u);
++    CHECK(st.sample.psub == 0x09u);
++    CHECK(st.sample.stage == 1u && st.sample.rt_alarm == 1u);
++    CHECK(st.sample.thresh_c == 125u && st.sample.auto_sd == 0u);
++    CHECK(lilac_v776_pmi8998ta_should_log(&st));
++    len = lilac_v776_pmi8998ta_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V776_PMI8998TA_LINE_MAX);
++    CHECK(std::strcmp(line,
++          "SWEET PMI8998TA V776: ok=1 id=09/09 rev=1.0 sts=01 rt=01 stg=1 alm=1 en=1 sd=02/00 thr=125C asd=0 p=8 d=0") == 0);
++    CHECK(mock.writes == 0u);
++    CHECK(mock.disallowed_reads == 0u);
++}
++
++static void test_has_valid_then_no_valid_formatting() {
++    MockPmi8998TaSpmi mock;
++    mock.set_real_hw_nominal_115c();
++    lilac_v776_pmi8998ta_ops ops{mock_spmi_read};
++    lilac_v776_pmi8998ta_state st;
++    lilac_v776_pmi8998ta_init(&st, true);
++    char line[LILAC_V776_PMI8998TA_LINE_MAX];
++
++    CHECK(lilac_v776_pmi8998ta_poll_step(&st, &ops, &mock) == LILAC_V776_PMI8998TA_OK);
++    CHECK(st.has_valid && st.poll_ok == 1u && st.diag_stage == 0u);
++    CHECK(lilac_v776_pmi8998ta_format_line(&st, line) > 0u);
++    CHECK(st.last_logged_poll == 1u);
++
++    /* Subsequent poll hits read error on STATUS1 -> stage 3, NO_VALID must format ok=0! */
++    mock.fail_rc[{0x224u, 0x08u}] = -5;
++    CHECK(lilac_v776_pmi8998ta_poll_step(&st, &ops, &mock) == LILAC_V776_PMI8998TA_NO_VALID);
++    CHECK(st.has_valid && st.bad_streak == 1u && st.diag_stage == 3u && st.poll_ok == 1u);
++    CHECK(!lilac_v776_pmi8998ta_should_log(&st));
++    CHECK(lilac_v776_pmi8998ta_format_line(&st, line) > 0u);
++    CHECK(std::strcmp(line, "SWEET PMI8998TA V776: ok=0 err=no_valid_pmi8998ta d=3") == 0);
++    CHECK(st.last_logged_poll == 1u);
++
++    /* Next poll recovers -> monotonic poll_ok=2 and ok=1 line */
++    mock.set_real_hw_nominal_115c();
++    CHECK(lilac_v776_pmi8998ta_poll_step(&st, &ops, &mock) == LILAC_V776_PMI8998TA_OK);
++    CHECK(st.bad_streak == 0u && st.diag_stage == 0u && st.poll_ok == 2u);
++    CHECK(lilac_v776_pmi8998ta_format_line(&st, line) > 0u);
++    CHECK(std::strcmp(line,
++          "SWEET PMI8998TA V776: ok=1 id=09/08 rev=1.0 sts=00 rt=00 stg=0 alm=0 en=1 sd=81/00 thr=115C asd=1 p=2 d=0") == 0);
++    CHECK(mock.writes == 0u);
++}
++
++static void test_faults_and_fail_closed() {
++    MockPmi8998TaSpmi mock;
++    mock.set_real_hw_nominal_115c();
++    lilac_v776_pmi8998ta_ops ops{mock_spmi_read};
++    lilac_v776_pmi8998ta_state st;
++    lilac_v776_pmi8998ta_init(&st, true);
++    char line[LILAC_V776_PMI8998TA_LINE_MAX];
++
++    /* 1st fault: stale ptype 0x01 (PON) != 0x09 (QPNP TEMP_ALARM) -> stage 2 */
++    mock.regs[{0x224u, 0x04u}] = 0x01u;
++    CHECK(lilac_v776_pmi8998ta_poll_step(&st, &ops, &mock) == LILAC_V776_PMI8998TA_NO_VALID);
++    CHECK(st.diag_stage == 2u);
++    CHECK(st.bad_streak == 1u);
++    CHECK(st.invalid_samples == 1u);
++    CHECK(lilac_v776_pmi8998ta_format_line(&st, line) > 0u);
++    CHECK(std::strcmp(line, "SWEET PMI8998TA V776: ok=0 err=no_valid_pmi8998ta d=2") == 0);
++
++    /* 2nd fault: bad psub == 0xFF -> stage 2 */
++    mock.set_real_hw_nominal_115c();
++    mock.regs[{0x224u, 0x05u}] = 0xFFu;
++    CHECK(lilac_v776_pmi8998ta_poll_step(&st, &ops, &mock) == LILAC_V776_PMI8998TA_NO_VALID);
++    CHECK(st.diag_stage == 2u);
++    CHECK(st.bad_streak == 2u);
++    CHECK(st.invalid_samples == 2u);
++
++    /* 3rd consecutive fault: all-0xFF bus stuck high -> fail-closed stage 4 */
++    mock.set_real_hw_nominal_115c();
++    for (uint32_t off : {0x08u, 0x10u, 0x40u, 0x41u, 0x46u}) {
++        mock.regs[{0x224u, off}] = 0xFFu;
++    }
++    CHECK(lilac_v776_pmi8998ta_poll_step(&st, &ops, &mock) == LILAC_V776_PMI8998TA_STOPPED);
++    CHECK(st.stopped);
++    CHECK(st.diag_stage == 4u);
++    CHECK(st.bad_streak == 3u);
++    size_t len = lilac_v776_pmi8998ta_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V776_PMI8998TA_LINE_MAX);
++    CHECK(std::strcmp(line, "SWEET PMI8998TA V776: stopped=1 streak=3 inv=3 oob=0 d=4") == 0);
++
++    /* Once stopped: 0 further SPMI reads */
++    uint32_t reads_before = mock.reads;
++    mock.set_real_hw_nominal_115c();
++    CHECK(lilac_v776_pmi8998ta_poll_step(&st, &ops, &mock) == LILAC_V776_PMI8998TA_STOPPED);
++    CHECK(mock.reads == reads_before);
++    CHECK(mock.writes == 0u);
++}
++
++static void test_bypass_and_null_guards() {
++    MockPmi8998TaSpmi mock;
++    mock.set_real_hw_nominal_115c();
++    lilac_v776_pmi8998ta_ops ops{mock_spmi_read};
++    lilac_v776_pmi8998ta_state st;
++    lilac_v776_pmi8998ta_init(&st, false);
++    char line[LILAC_V776_PMI8998TA_LINE_MAX];
++
++    CHECK(st.bypassed);
++    CHECK(lilac_v776_pmi8998ta_poll_step(&st, &ops, &mock) == LILAC_V776_PMI8998TA_BYPASSED);
++    CHECK(mock.reads == 0u);
++    CHECK(mock.writes == 0u);
++    CHECK(!lilac_v776_pmi8998ta_should_log(&st));
++    size_t len = lilac_v776_pmi8998ta_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V776_PMI8998TA_LINE_MAX);
++    CHECK(std::strcmp(line, "SWEET PMI8998TA V776: bypassed=1 arg=sweetpmi8998ta=0") == 0);
++
++    uint8_t dummy = 0u;
++    CHECK(lilac_v776_pmi8998ta_safe_read(&ops, &mock, 0x024u, 0x04u, &dummy) != 0);
++    CHECK(lilac_v776_pmi8998ta_safe_read(&ops, &mock, 0x424u, 0x04u, &dummy) != 0);
++    CHECK(lilac_v776_pmi8998ta_safe_read(&ops, &mock, 0x224u, 0x11u, &dummy) != 0);
++    CHECK(lilac_v776_pmi8998ta_safe_read(&ops, &mock, 0x224u, 0x14u, &dummy) != 0);
++    CHECK(lilac_v776_pmi8998ta_safe_read(&ops, &mock, 0x224u, 0x42u, &dummy) != 0);
++    CHECK(lilac_v776_pmi8998ta_safe_read(&ops, &mock, 0x224u, 0x47u, &dummy) != 0);
++    CHECK(lilac_v776_pmi8998ta_safe_read(&ops, &mock, 0x224u, 0xD0u, &dummy) != 0);
++    CHECK(lilac_v776_pmi8998ta_safe_read(nullptr, &mock, 0x224u, 0x04u, &dummy) != 0);
++    CHECK(lilac_v776_pmi8998ta_safe_read(&ops, &mock, 0x224u, 0x04u, nullptr) != 0);
++    CHECK(lilac_v776_pmi8998ta_poll_step(nullptr, &ops, &mock) == LILAC_V776_PMI8998TA_NO_VALID);
++    CHECK(lilac_v776_pmi8998ta_format_line(nullptr, line) == 0u);
++    CHECK(lilac_v776_pmi8998ta_format_line(&st, nullptr) == 0u);
++    CHECK(mock.reads == 0u);
++    CHECK(mock.disallowed_reads == 0u);
++}
++
++static void test_real_pmi8998_type_and_subtype_regression() {
++    MockPmi8998TaSpmi mock;
++    lilac_v776_pmi8998ta_ops ops{mock_spmi_read};
++    lilac_v776_pmi8998ta_state st;
++    char line[LILAC_V776_PMI8998TA_LINE_MAX];
++
++    CHECK(LILAC_V776_PMI8998TA_EXPECTED_TYPE == 0x09u);
++    for (uint8_t sub : {static_cast<uint8_t>(0x08u), static_cast<uint8_t>(0x09u)}) {
++        mock.set_real_hw_nominal_115c();
++        mock.regs[{0x224u, 0x05u}] = sub;
++        lilac_v776_pmi8998ta_init(&st, true);
++        CHECK(lilac_v776_pmi8998ta_poll_step(&st, &ops, &mock) == LILAC_V776_PMI8998TA_OK);
++        CHECK(st.sample.ptype == 0x09u && st.sample.psub == sub);
++        CHECK(lilac_v776_pmi8998ta_format_line(&st, line) > 0u);
++        CHECK(std::strstr(line, sub == 0x08u ? "id=09/08" : "id=09/09") != nullptr);
++    }
++    for (uint8_t bad_type : {static_cast<uint8_t>(0x01u), static_cast<uint8_t>(0x1Cu)}) {
++        mock.set_real_hw_nominal_115c();
++        mock.regs[{0x224u, 0x04u}] = bad_type;
++        lilac_v776_pmi8998ta_init(&st, true);
++        CHECK(lilac_v776_pmi8998ta_poll_step(&st, &ops, &mock) == LILAC_V776_PMI8998TA_NO_VALID);
++        CHECK(st.diag_stage == 2u);
++    }
++    mock.set_real_hw_nominal_115c();
++    mock.regs[{0x224u, 0x05u}] = 0x00u;
++    lilac_v776_pmi8998ta_init(&st, true);
++    CHECK(lilac_v776_pmi8998ta_poll_step(&st, &ops, &mock) == LILAC_V776_PMI8998TA_NO_VALID);
++    CHECK(st.diag_stage == 2u && mock.writes == 0u);
++}
++
++int main() {
++    test_allowlist_boundaries();
++    test_stage_thresh_decode_and_cadence();
++    test_has_valid_then_no_valid_formatting();
++    test_faults_and_fail_closed();
++    test_bypass_and_null_guards();
++    test_real_pmi8998_type_and_subtype_regression();
++    std::printf("test_v776_pmi8998ta_proto: pass=%d fail=%d writes=0\n", g_pass, g_fail);
++    return g_fail == 0 ? 0 : 1;
++}
