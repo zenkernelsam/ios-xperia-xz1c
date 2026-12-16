@@ -18,7 +18,7 @@
 | **已认证用户态 Ramdisk** | `build/gallium-m16-r18-stage7-20261216/ram-r18-stage7/glram.zblob`（`4,860,113 B`，SHA-256 `4ef4a5d6c691a5648e5adbfbf5c698c4f6737d982d1c352178121bde2dfcab70`，Win==Mac 验证，Lock Screen 布局修复 Phase A+B 实机认证 + Gallium/Freedreno FD540 `M6 RT 77/77` ZERO FALLBACK + `IR3 CACHE` 100% 热命中） |
 | **无停顿生产 Shim** | `build/shim-prod-no-stall-20261213/Image.gz-dtb`（`499,105 B`，SHA-256 `8605fe164bd368d6978323ce3994498d9ea0f9eda5a67792d24748e90cb590ae`，`ABS64=0`，移除 52s/12s stall，恢复零拔插背靠背无人值守飞行） |
 | **冻结底层约束** | `SweetGPU.cpp` SHA-256 `aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157`、`1,107` 冻结 `.o`、`xnu/lilac-current.patch`、`gpu/sweetgl/{eagl,sweetgl}.c` 零改动；`tools/validate_current.py` `rc=0` |
-| **当前状态** | **无阻断** — **Wave 45 (`v786`, PM8998 GPIO 8 `gpio@c700`, `SID 0`, `PPID 0x0C7`, `49/49` `pm8998gpio8=1`, `writes=0`)** Phase B 零拔插一次三连飞全绿认证 `3/3 PASS`（F1 `5924bd2a4cd7ccca` + F2 `e9c4783f1c3660bd` + F3 `02f8565a108f833a`, `verify-v786-suite.json` `3/3 PASS`, `id=10/10 rev=2.1 sts=81 rt=01 mode=00 vin=00 pull=00 en=80`, `home_sim=99.81%`, `wake_sim=99.81%`），达成 **150/150** 连胜 |
+| **当前状态** | **无阻断** — **Wave 46 (`v787`, PM8998 GPIO 9 `gpio@c800`, `SID 0`, `PPID 0x0C8`, `50/50` `pm8998gpio9=1`, `writes=0`)** Phase A 就绪（`kernel.v787.macho` `6077acd7...`, WSL+Mac ASan/UBSan `515/515 PASS`, Python `487/487 PASS`, 3 套 Phase B 包已预打包且 `BH905ND69G` 处于 `IDLE_FASTBOOT`）；**Wave 45 (`v786`, `49/49`)** 实机认证 `3/3 PASS`（**150/150** 连胜） |
 
 ## 2. 已认证 Wave 里程碑汇总（Wave 1 – Wave 45）
 
