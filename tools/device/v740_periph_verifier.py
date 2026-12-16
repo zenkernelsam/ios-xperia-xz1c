@@ -90,7 +90,7 @@ RE_PERIPH_V740 = re.compile(
     r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?(?:\s+rtc=(\d+))?(?:\s+vreg=(\d+))?(?:\s+pmicgpio=(\d+))?(?:\s+vadc=(\d+))?(?:\s+tempalarm=(\d+))?(?:\s+coincell=(\d+))?(?:\s+revid=(\d+))?(?:\s+bcl=(\d+))?(?:\s+typec=(\d+))?(?:\s+flash=(\d+))?(?:\s+batif=(\d+))?(?:\s+dcin=(\d+))?(?:\s+chgr=(\d+))?(?:\s+rradc=(\d+))?(?:\s+pon=(\d+))?(?:\s+pdphy=(\d+))?(?:\s+wled=(\d+))?(?:\s+lpg=(\d+))?(?:\s+qnovo=(\d+))?(?:\s+misc=(\d+))?(?:\s+pmipon=(\d+))?(?:\s+smbmisc=(\d+))?(?:\s+otg=(\d+))?(?:\s+pm8005gpio=(\d+))?\b"
 )
 RE_PERIPH_V740B = re.compile(
-    r"SWEET PERIPH V740B:(?:\s+pm8005gpio=(\d+))?(?:\s+adctm=(\d+))?(?:\s+lpglut=(\d+))?(?:\s+fgmemif=(\d+))?(?:\s+fgbattsoc=(\d+))?(?:\s+fgbattinfo=(\d+))?(?:\s+pm8005s1=(\d+))?(?:\s+pm8005ta=(\d+))?(?:\s+pmi8998ta=(\d+))?(?:\s+pm8998ta=(\d+))?(?:\s+pm8998s10=(\d+))?(?:\s+pm8998s13=(\d+))?(?:\s+pmi8998ibb=(\d+))?(?:\s+pmi8998lab=(\d+))?(?:\s+pmi8998triled=(\d+))?(?:\s+pmi8998hap=(\d+))?(?:\s+pm8998gpio2=(\d+))?\b"
+    r"SWEET PERIPH V740B:(?:\s+pm8005gpio=(\d+))?(?:\s+adctm=(\d+))?(?:\s+lpglut=(\d+))?(?:\s+fgmemif=(\d+))?(?:\s+fgbattsoc=(\d+))?(?:\s+fgbattinfo=(\d+))?(?:\s+pm8005s1=(\d+))?(?:\s+pm8005ta=(\d+))?(?:\s+pmi8998ta=(\d+))?(?:\s+pm8998ta=(\d+))?(?:\s+pm8998s10=(\d+))?(?:\s+pm8998s13=(\d+))?(?:\s+pmi8998ibb=(\d+))?(?:\s+pmi8998lab=(\d+))?(?:\s+pmi8998triled=(\d+))?(?:\s+pmi8998hap=(\d+))?(?:\s+pm8998gpio2=(\d+))?(?:\s+pm8998gpio7=(\d+))?\b"
 )
 RE_HAP_SVC = re.compile(
     r"SWEET HAP SVC: ms=(\d+) vm=0x([0-9a-fA-F]+) rc=(-?\d+) total=(\d+) rl=(\d+)\b"
@@ -999,6 +999,23 @@ RE_PM8998GPIO2_V784_ERR = re.compile(
 )
 RE_CMDLINE_PM8998GPIO2_OFF = re.compile(r"(?:^|\s)sweetpm8998gpio2=0(?:\s|$)")
 
+# v785 F1: LilacPmicPm8998Gpio7Service PM8998 GPIO 7 (qcom,pm8998@0/gpios/gpio@c600, PPID 0x0C6) read-only SPMI Observer
+RE_PM8998GPIO7_V785_OK = re.compile(
+    r"SWEET PM8998GPIO7 V785: ok=1 id=([0-9a-fA-F]{2})/([0-9a-fA-F]{2}) "
+    r"rev=(\d+)\.(\d+) sts=([0-9a-fA-F]{2}) rt=([0-9a-fA-F]{2}) "
+    r"mode=([0-9a-fA-F]{2}) vin=([0-9a-fA-F]{2}) pull=([0-9a-fA-F]{2}) en=([0-9a-fA-F]{2}) p=(\d+)(?:\s+d=(\d+))?\b"
+)
+RE_PM8998GPIO7_V785_BYPASSED = re.compile(
+    r"SWEET PM8998GPIO7 V785: bypassed=1 arg=sweetpm8998gpio7=0\b"
+)
+RE_PM8998GPIO7_V785_STOPPED = re.compile(
+    r"SWEET PM8998GPIO7 V785: stopped=1 streak=(\d+) inv=(\d+) oob=(\d+)(?:\s+d=(\d+))?\b"
+)
+RE_PM8998GPIO7_V785_ERR = re.compile(
+    r"SWEET PM8998GPIO7 V785: ok=0 err=([^\s]+)(?:\s+d=(\d+))?\b"
+)
+RE_CMDLINE_PM8998GPIO7_OFF = re.compile(r"(?:^|\s)sweetpm8998gpio7=0(?:\s|$)")
+
 # Serial completeness & line-length gate
 RE_VERMEER_STATUS = re.compile(
     r"VERMEER DEBUG: K70DBG004 events=(\d+) tx=(\d+) rx=(\d+) log=(\d+) dropped=(\d+)"
@@ -1058,6 +1075,7 @@ SCOPED_LINE_PREFIXES = (
     "SWEET PMI8998TRILED V782:",
     "SWEET PMI8998HAP V783:",
     "SWEET PM8998GPIO2 V784:",
+    "SWEET PM8998GPIO7 V785:",
     "SWEET QUIET STUB ",
     "SWEET GEOSAFEAREA ",
     "SWEET GEO:",
@@ -1263,6 +1281,8 @@ def check_periph_iokit_services(
                 v740b_reg["pmi8998hap"] = int(m_b.group(16))
             if m_b.group(17) is not None:
                 v740b_reg["pm8998gpio2"] = int(m_b.group(17))
+            if m_b.group(18) is not None:
+                v740b_reg["pm8998gpio7"] = int(m_b.group(18))
             evidence.append(_ev(line_no, text))
             continue
         m_hap = RE_HAP_SVC.search(text)
@@ -5648,6 +5668,182 @@ def check_pmi8998lab_v781(
         "evidence": evidence,
     }
 
+
+
+def check_pm8998gpio7_v785(
+    boot_lines: list[tuple[int, str, bytes]],
+    *,
+    allow_bypass: bool = False,
+    max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
+) -> dict[str, Any]:
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+    pm8998gpio7_registered: bool | None = None
+    cmdline_bypass = False
+    log_bypass = False
+    ok_samples: list[dict[str, Any]] = []
+    stopped_events: list[dict[str, Any]] = []
+    err_events: list[dict[str, Any]] = []
+    max_line_seen = 0
+    over_limit_lines = 0
+    prev_poll = 0
+    inv_total = 0
+    oob_total = 0
+
+    for line_no, text, raw_line in boot_lines:
+        m_reg_b = RE_PERIPH_V740B.search(text)
+        if m_reg_b and m_reg_b.group(18) is not None:
+            val = int(m_reg_b.group(18))
+            pm8998gpio7_registered = val == 1
+            evidence.append(_ev(line_no, text))
+            if val != 1:
+                regressions.append(
+                    f"v785 F1 PM8998GPIO7 registration failed: pm8998gpio7={val} at line {line_no}"
+                )
+            continue
+
+        if RE_CMDLINE_PM8998GPIO7_OFF.search(text) and "SWEET PM8998GPIO7 V785:" not in text:
+            cmdline_bypass = True
+            evidence.append(_ev(line_no, text))
+
+        if "SWEET PM8998GPIO7 V785:" not in text:
+            continue
+
+        nbytes = _scoped_line_bytes(text, raw_line, "SWEET PM8998GPIO7 V785:")
+        if nbytes > max_line_seen:
+            max_line_seen = nbytes
+        if nbytes > max_line_bytes:
+            over_limit_lines += 1
+            regressions.append(
+                f"SWEET PM8998GPIO7 V785 line exceeds {max_line_bytes} B ({nbytes} B) at line {line_no}"
+            )
+
+        if RE_PM8998GPIO7_V785_BYPASSED.search(text):
+            log_bypass = True
+            evidence.append(_ev(line_no, text))
+            continue
+
+        m_stop = RE_PM8998GPIO7_V785_STOPPED.search(text)
+        if m_stop:
+            rec = {
+                "line": line_no,
+                "streak": int(m_stop.group(1)),
+                "inv": int(m_stop.group(2)),
+                "oob": int(m_stop.group(3)),
+            }
+            inv_total = max(inv_total, rec["inv"])
+            oob_total = max(oob_total, rec["oob"])
+            stopped_events.append(rec)
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v785 F1 PM8998GPIO7 fail-closed stopped streak={rec['streak']} "
+                f"inv={rec['inv']} oob={rec['oob']} at line {line_no}"
+            )
+            continue
+
+        m_err = RE_PM8998GPIO7_V785_ERR.search(text)
+        if m_err:
+            err_events.append({"line": line_no, "err": m_err.group(1)})
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v785 F1 PM8998GPIO7 error ok=0 err={m_err.group(1)} at line {line_no}"
+            )
+            continue
+
+        m_ok = RE_PM8998GPIO7_V785_OK.search(text)
+        if not m_ok:
+            evidence.append(_ev(line_no, text))
+            regressions.append(f"malformed SWEET PM8998GPIO7 V785 line at line {line_no}")
+            continue
+
+        ptype = int(m_ok.group(1), 16)
+        psub = int(m_ok.group(2), 16)
+        rev_maj = int(m_ok.group(3))
+        rev_min = int(m_ok.group(4))
+        sts = m_ok.group(5).lower()
+        rt = m_ok.group(6).lower()
+        mode = m_ok.group(7).lower()
+        vin = m_ok.group(8).lower()
+        pull = m_ok.group(9).lower()
+        en = m_ok.group(10).lower()
+        poll = int(m_ok.group(11))
+
+        if ptype in (0x00, 0xFF) or psub == 0xFF:
+            inv_total += 1
+            regressions.append(
+                f"SWEET PM8998GPIO7 V785 invalid ptype/psub id={ptype:02x}/{psub:02x} at line {line_no}"
+            )
+        if sts == "ff" and rt == "ff" and mode == "ff" and vin == "ff" and pull == "ff" and en == "ff":
+            inv_total += 1
+            regressions.append(
+                f"SWEET PM8998GPIO7 V785 bus-stuck-high sts=ff rt=ff mode=ff vin=ff pull=ff en=ff at line {line_no}"
+            )
+        if rev_maj > 15 or rev_min > 15:
+            oob_total += 1
+            regressions.append(
+                f"SWEET PM8998GPIO7 V785 out-of-range rev={rev_maj}.{rev_min} at line {line_no}"
+            )
+        if poll < 1 or poll <= prev_poll:
+            regressions.append(
+                f"SWEET PM8998GPIO7 V785 non-monotonic poll={poll} (prev={prev_poll}) at line {line_no}"
+            )
+        prev_poll = max(prev_poll, poll)
+        ok_samples.append({
+            "line": line_no,
+            "ptype": f"{ptype:02x}",
+            "psub": f"{psub:02x}",
+            "rev": f"{rev_maj}.{rev_min}",
+            "sts": sts,
+            "rt": rt,
+            "mode": mode,
+            "vin": vin,
+            "pull": pull,
+            "en": en,
+            "poll": poll,
+        })
+        evidence.append(_ev(line_no, text))
+
+    fail_closed_count = len(stopped_events) + len(err_events)
+    bypassed = cmdline_bypass or log_bypass
+    if bypassed:
+        if cmdline_bypass and not log_bypass:
+            regressions.append(
+                "sweetpm8998gpio7=0 set in boot-args but missing "
+                "'SWEET PM8998GPIO7 V785: bypassed=1 arg=sweetpm8998gpio7=0' confirmation"
+            )
+        if ok_samples:
+            regressions.append(
+                f"v785 F1 PM8998GPIO7 bypass violated: observed {len(ok_samples)} 'ok=1' "
+                f"SPMI poll line(s) while sweetpm8998gpio7=0 active"
+            )
+        if not allow_bypass:
+            regressions.append("v785 F1 PM8998GPIO7 bypassed via 'sweetpm8998gpio7=0'")
+    else:
+        if not ok_samples and fail_closed_count == 0:
+            regressions.append(
+                "missing 'SWEET PM8998GPIO7 V785: ok=1 ...' read-only SPMI Observer telemetry line"
+            )
+
+    return {
+        "name": "pm8998gpio7_v785",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "pm8998gpio7_registered": pm8998gpio7_registered,
+            "pm8998gpio7_bypassed": bypassed,
+            "cmdline_sweetpm8998gpio7_zero": cmdline_bypass,
+            "log_bypassed_confirmed": log_bypass,
+            "sample_count": len(ok_samples),
+            "inv": inv_total,
+            "oob": oob_total,
+            "max_poll": prev_poll,
+            "fail_closed_count": fail_closed_count,
+            "max_line_bytes": max_line_seen,
+            "over_limit_lines": over_limit_lines,
+            "last_sample": ok_samples[-1] if ok_samples else None,
+        },
+        "regressions": regressions,
+        "evidence": evidence,
+    }
 
 
 def check_pm8998gpio2_v784(
@@ -10635,6 +10831,7 @@ def verify_log_bytes(
     allow_v782_pmi8998triled_bypass: bool = False,
     allow_v783_pmi8998hap_bypass: bool = False,
     allow_v784_pm8998gpio2_bypass: bool = False,
+    allow_v785_pm8998gpio7_bypass: bool = False,
 ) -> dict[str, Any]:
     lines = _extract_lines(raw_bytes)
     window = _detect_window(lines, token)
@@ -10973,6 +11170,12 @@ def verify_log_bytes(
             allow_bypass=allow_v784_pm8998gpio2_bypass,
             max_line_bytes=max_line_bytes,
         )
+    if "v785-pm8998gpio7" in modes:
+        checks["pm8998gpio7_v785"] = check_pm8998gpio7_v785(
+            boot_lines,
+            allow_bypass=allow_v785_pm8998gpio7_bypass,
+            max_line_bytes=max_line_bytes,
+        )
 
     checks["serial_integrity"] = check_serial_integrity(
         boot_lines,
@@ -11050,7 +11253,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src.add_argument("--run-dir", type=Path, help="Trial directory containing cycle-01/serial.raw.log")
     p.add_argument(
         "--mode",
-        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all", "v747-pmicgpio", "v747-all", "v748-vadc", "v748-all", "v749-tempalarm", "v749-all", "v750-coincell", "v750-all", "v751-revid", "v751-all", "v752-bcl", "v752-all", "v753-typec", "v753-all", "v754-flash", "v754-all", "v755-batif", "v755-all", "v756-dcin", "v756-all", "v757-chgr", "v757-all", "v758-rradc", "v758-all", "v759-pon", "v759-all", "v760-pdphy", "v760-all", "v761-wled", "v761-all", "v762-lpg", "v762-all", "v763-qnovo", "v763-all", "v764-misc", "v764-all", "v765-pmipon", "v765-all", "v766-smbmisc", "v766-all", "v767-otg", "v767-all", "v768-pm8005gpio", "v768-all", "v769-adctm", "v769-all", "v770-lpglut", "v770-all", "v771-fgmemif", "v771-all", "v772-fgbattsoc", "v772-all", "v773-fgbattinfo", "v773-all", "v774-pm8005s1", "v774-all", "v775-pm8005ta", "v775-all", "v776-pmi8998ta", "v776-all", "v777-pm8998ta", "v777-all", "v778-pm8998s10", "v778-all", "v779-pm8998s13", "v779-all", "v780-pmi8998ibb", "v780-all", "v781-pmi8998lab", "v781-all", "v782-pmi8998triled", "v782-all", "v783-pmi8998hap", "v783-all", "v784-pm8998gpio2", "v784-all"),
+        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all", "v747-pmicgpio", "v747-all", "v748-vadc", "v748-all", "v749-tempalarm", "v749-all", "v750-coincell", "v750-all", "v751-revid", "v751-all", "v752-bcl", "v752-all", "v753-typec", "v753-all", "v754-flash", "v754-all", "v755-batif", "v755-all", "v756-dcin", "v756-all", "v757-chgr", "v757-all", "v758-rradc", "v758-all", "v759-pon", "v759-all", "v760-pdphy", "v760-all", "v761-wled", "v761-all", "v762-lpg", "v762-all", "v763-qnovo", "v763-all", "v764-misc", "v764-all", "v765-pmipon", "v765-all", "v766-smbmisc", "v766-all", "v767-otg", "v767-all", "v768-pm8005gpio", "v768-all", "v769-adctm", "v769-all", "v770-lpglut", "v770-all", "v771-fgmemif", "v771-all", "v772-fgbattsoc", "v772-all", "v773-fgbattinfo", "v773-all", "v774-pm8005s1", "v774-all", "v775-pm8005ta", "v775-all", "v776-pmi8998ta", "v776-all", "v777-pm8998ta", "v777-all", "v778-pm8998s10", "v778-all", "v779-pm8998s13", "v779-all", "v780-pmi8998ibb", "v780-all", "v781-pmi8998lab", "v781-all", "v782-pmi8998triled", "v782-all", "v783-pmi8998hap", "v783-all", "v784-pm8998gpio2", "v784-all", "v785-pm8998gpio7", "v785-all"),
         default="both",
         help="Verification mode (default: both)",
     )
@@ -11290,6 +11493,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-v783-pmi8998hap-bypass", action="store_true")
     p.add_argument("--v784", action="store_true", help="Enable v784 PM8998 GPIO 2 gpio@c100 (PPID 0x0C1) check + v783..v740")
     p.add_argument("--allow-v784-pm8998gpio2-bypass", action="store_true")
+    p.add_argument("--v785", action="store_true", help="Enable v785 PM8998 GPIO 7 gpio@c600 (PPID 0x0C6) check + v784..v740")
+    p.add_argument("--allow-v785-pm8998gpio7-bypass", action="store_true")
     return p
 
 
@@ -11487,6 +11692,10 @@ def main(argv: list[str] | None = None) -> int:
         modes = ("v784-pm8998gpio2",)
     elif args.mode == "v784-all":
         modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash", "v755-batif", "v756-dcin", "v757-chgr", "v758-rradc", "v759-pon", "v760-pdphy", "v761-wled", "v762-lpg", "v763-qnovo", "v764-misc", "v765-pmipon", "v766-smbmisc", "v767-otg", "v768-pm8005gpio", "v769-adctm", "v770-lpglut", "v771-fgmemif", "v772-fgbattsoc", "v773-fgbattinfo", "v774-pm8005s1", "v775-pm8005ta", "v776-pmi8998ta", "v777-pm8998ta", "v778-pm8998s10", "v779-pm8998s13", "v780-pmi8998ibb", "v781-pmi8998lab", "v782-pmi8998triled", "v783-pmi8998hap", "v784-pm8998gpio2")
+    elif args.mode == "v785-pm8998gpio7":
+        modes = ("v785-pm8998gpio7",)
+    elif args.mode == "v785-all":
+        modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash", "v755-batif", "v756-dcin", "v757-chgr", "v758-rradc", "v759-pon", "v760-pdphy", "v761-wled", "v762-lpg", "v763-qnovo", "v764-misc", "v765-pmipon", "v766-smbmisc", "v767-otg", "v768-pm8005gpio", "v769-adctm", "v770-lpglut", "v771-fgmemif", "v772-fgbattsoc", "v773-fgbattinfo", "v774-pm8005s1", "v775-pm8005ta", "v776-pmi8998ta", "v777-pm8998ta", "v778-pm8998s10", "v779-pm8998s13", "v780-pmi8998ibb", "v781-pmi8998lab", "v782-pmi8998triled", "v783-pmi8998hap", "v784-pm8998gpio2", "v785-pm8998gpio7")
     else:
         modes = (args.mode,)
     if args.v744:
@@ -11696,6 +11905,11 @@ def main(argv: list[str] | None = None) -> int:
             modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash", "v755-batif", "v756-dcin", "v757-chgr", "v758-rradc", "v759-pon", "v760-pdphy", "v761-wled", "v762-lpg", "v763-qnovo", "v764-misc", "v765-pmipon", "v766-smbmisc", "v767-otg", "v768-pm8005gpio", "v769-adctm", "v770-lpglut", "v771-fgmemif", "v772-fgbattsoc", "v773-fgbattinfo", "v774-pm8005s1", "v775-pm8005ta", "v776-pmi8998ta", "v777-pm8998ta", "v778-pm8998s10", "v779-pm8998s13", "v780-pmi8998ibb", "v781-pmi8998lab", "v782-pmi8998triled", "v783-pmi8998hap", "v784-pm8998gpio2")
         elif "v784-pm8998gpio2" not in modes:
             modes = tuple(list(modes) + ["v784-pm8998gpio2"])
+    if args.v785:
+        if args.mode == "both":
+            modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash", "v755-batif", "v756-dcin", "v757-chgr", "v758-rradc", "v759-pon", "v760-pdphy", "v761-wled", "v762-lpg", "v763-qnovo", "v764-misc", "v765-pmipon", "v766-smbmisc", "v767-otg", "v768-pm8005gpio", "v769-adctm", "v770-lpglut", "v771-fgmemif", "v772-fgbattsoc", "v773-fgbattinfo", "v774-pm8005s1", "v775-pm8005ta", "v776-pmi8998ta", "v777-pm8998ta", "v778-pm8998s10", "v779-pm8998s13", "v780-pmi8998ibb", "v781-pmi8998lab", "v782-pmi8998triled", "v783-pmi8998hap", "v784-pm8998gpio2", "v785-pm8998gpio7")
+        elif "v785-pm8998gpio7" not in modes:
+            modes = tuple(list(modes) + ["v785-pm8998gpio7"])
     quiet_targets = tuple(t.strip() for t in args.quiet_targets.split(",") if t.strip())
     raw_bytes = log_path.read_bytes()
 
@@ -11772,6 +11986,7 @@ def main(argv: list[str] | None = None) -> int:
         allow_v782_pmi8998triled_bypass=args.allow_v782_pmi8998triled_bypass,
         allow_v783_pmi8998hap_bypass=args.allow_v783_pmi8998hap_bypass,
         allow_v784_pm8998gpio2_bypass=args.allow_v784_pm8998gpio2_bypass,
+        allow_v785_pm8998gpio7_bypass=args.allow_v785_pm8998gpio7_bypass,
     )
 
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
