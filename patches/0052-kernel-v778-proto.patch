@@ -229,7 +229,7 @@ diff --git a/iokit/Kernel/arm/LilacPmicPm8998S10Core.h b/iokit/Kernel/arm/LilacP
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/LilacPmicPm8998S10Core.h
-@@ -0,0 +1,412 @@
+@@ -0,0 +1,409 @@
 +/* SPDX-License-Identifier: BSD-2-Clause
 + * v778 Non-Frozen Peripheral Prototype Core:
 + *   LilacPmicPm8998S10Service -- PM8998 S10 Always-On Core SMPS Regulator Peripheral
@@ -643,7 +643,7 @@ diff --git a/iokit/Kernel/arm/test_v778_pm8998s10_proto.cpp b/iokit/Kernel/arm/t
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/test_v778_pm8998s10_proto.cpp
-@@ -0,0 +1,323 @@
+@@ -0,0 +1,313 @@
 +// SPDX-License-Identifier: BSD-2-Clause
 +// Host unit tests for v778 PM8998 S10 Always-On Core SMPS Regulator (SID 1, PPID 0x12F)
 +// Strictly Read-Only SPMI Observer (LilacPmicPm8998S10Core.h).
