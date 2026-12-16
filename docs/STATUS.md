@@ -14,13 +14,13 @@
 | **目标硬件** | Sony Xperia XZ1 Compact (`lilac`, `-s BH905ND69G`, `COM17`) |
 | **三端同步基线** | Windows `D:\Desktop\Git\ios-xperia-xz1c` == `origin/main` == Mac `ciscohe@CiscoMac.local:/Users/ciscohe/Desktop/ios-xperia-xz1c`（Mac `~/xnu-autobuild.pause` `107 B` 保持存在） |
 | **实机连续认证连胜** | **144/144** 轮零 `test4` 挂死、4-phase PON `0x06` `FASTBOOT_HEALTHY`、`dropped=0`（USB 稳健加固飞行路径 + `ResetSonyUsbPort` 零拔插自愈全闭环） |
-| **已点亮外设数** | **47/47** 实机认证（`SWEET PERIPH V740:` 30 标志 + `SWEET PERIPH V740B: pm8005gpio=1 adctm=1 lpglut=1 fgmemif=1 fgbattsoc=1 fgbattinfo=1 pm8005s1=1 pm8005ta=1 pmi8998ta=1 pm8998ta=1 pm8998s10=1 pm8998s13=1 pmi8998ibb=1 pmi8998lab=1 pmi8998triled=1 pmi8998hap=1 pm8998gpio2=1`） |
+| **已点亮外设数** | **48/48** 实机认证（`SWEET PERIPH V740:` 30 标志 + `SWEET PERIPH V740B: pm8005gpio=1 adctm=1 lpglut=1 fgmemif=1 fgbattsoc=1 fgbattinfo=1 pm8005s1=1 pm8005ta=1 pmi8998ta=1 pm8998ta=1 pm8998s10=1 pm8998s13=1 pmi8998ibb=1 pmi8998lab=1 pmi8998triled=1 pmi8998hap=1 pm8998gpio2=1 pm8998gpio7=1`） |
 | **已认证用户态 Ramdisk** | `build/gallium-m16-r18-stage7-20261216/ram-r18-stage7/glram.zblob`（`4,860,113 B`，SHA-256 `4ef4a5d6c691a5648e5adbfbf5c698c4f6737d982d1c352178121bde2dfcab70`，Win==Mac 验证，Lock Screen 布局修复 Phase A+B 实机认证 + Gallium/Freedreno FD540 `M6 RT 77/77` ZERO FALLBACK + `IR3 CACHE` 100% 热命中） |
 | **无停顿生产 Shim** | `build/shim-prod-no-stall-20261213/Image.gz-dtb`（`499,105 B`，SHA-256 `8605fe164bd368d6978323ce3994498d9ea0f9eda5a67792d24748e90cb590ae`，`ABS64=0`，移除 52s/12s stall，恢复零拔插背靠背无人值守飞行） |
 | **冻结底层约束** | `SweetGPU.cpp` SHA-256 `aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157`、`1,107` 冻结 `.o`、`xnu/lilac-current.patch`、`gpu/sweetgl/{eagl,sweetgl}.c` 零改动；`tools/validate_current.py` `rc=0` |
-| **当前状态** | **无阻断** — **Wave 43 (`v784`, PM8998 GPIO 2 `gpio@c100`, `SID 0`, `PPID 0x0C1`, `47/47` `pm8998gpio2=1`, `writes=0`)** Phase B 零拔插一次三连飞全绿认证 `3/3 PASS`（F1 `64a0826983cb9ad9` + F2 `a832a6d5c0966f30` + F3 `64d3c68a295878a1`, `verify-v784-suite.json` `c6dde875...`, `id=10/10 rev=2.1 sts=80 rt=00 mode=00 vin=00 pull=04 en=80`, `home_sim=99.89%`, `wake_sim=99.89%`），达成 **144/144** 连胜 |
+| **当前状态** | **无阻断** — **Wave 44 (`v785`, PM8998 GPIO 7 `gpio@c600`, `SID 0`, `PPID 0x0C6`, `48/48` `pm8998gpio7=1`, `writes=0`)** Phase B 零拔插一次三连飞全绿认证 `3/3 PASS`（F1 `4d533a199ea39fed` + F2 `ad7eda6a543f8cf8` + F3 `c55e94080bffd9d8`, `verify-v785-suite.json` `3/3 PASS`, `id=10/10 rev=2.1 sts=81 rt=01 mode=00 vin=00 pull=00 en=80`, `home_sim=99.9%`, `wake_sim=99.91%`），达成 **147/147** 连胜 |
 
-## 2. 已认证 Wave 里程碑汇总（Wave 1 – Wave 43）
+## 2. 已认证 Wave 里程碑汇总（Wave 1 – Wave 44）
 
 | Wave | 日期 | 内核 | 累计连胜 | 外设 / 能力里程碑 | 认证状态 |
 | --- | --- | --- | --- | --- | --- |
@@ -61,6 +61,7 @@
 | **Lock Screen Fix** | 2026-12-17 | `v782` + `ram-r18-stage7` | **138/138** | Lock Screen 布局修复 (`GeoLockScreenPolicy.h` + `geocompat.mm` 7 ObjC hooks, `ram-r18-stage7` `4ef4a5d6...`) Phase B 零拔插双飞全绿 (`r2` `f26732647dbdb368` + `r3` `a1e20cfc3efa8dde`, `45/45`, `ui_selftest PASS`, `home_sim=99.85%`, `wake_sim=99.85%`) | **实机认证 PASS** |
 | **Wave 42** | 2026-12-17 | `v783` | **141/141** | PMI8998 Haptics LRA/ERM (`qcom,haptic@c000`, `SID 3`, `PPID 0x3C0`, **46/46** `pmi8998hap=1`, `writes=0`, `id=15/09 rev=0.2 sts=00 en=00 act=14 vm=00 il=01 h_en=0 lra=1`) + 零拔插一次三连飞全绿 (`r1` `b26a74ce626d8f78` + `r2` `dcc06c973c521032` + `r3` `ec64f27adedb1375`, `verify_v740_live_suite --v783 3/3 PASS`, `dab8b54c...`) | **实机认证 PASS** |
 | **Wave 43** | 2026-12-17 | `v784` | **144/144** | PM8998 GPIO 2 (`gpio@c100`, `SID 0`, `PPID 0x0C1`, **47/47** `pm8998gpio2=1`, `writes=0`, `id=10/10 rev=2.1 sts=80 rt=00 mode=00 vin=00 pull=04 en=80`) + 零拔插一次三连飞全绿 (`r1` `64a0826983cb9ad9` + `r2` `a832a6d5c0966f30` + `r3` `64d3c68a295878a1`, `verify_v740_live_suite --v784 3/3 PASS`, `c6dde875...`) | **实机认证 PASS** |
+| **Wave 44** | 2026-12-17 | `v785` | **147/147** | PM8998 GPIO 7 (`gpio@c600`, `SID 0`, `PPID 0x0C6`, **48/48** `pm8998gpio7=1`, `writes=0`, `id=10/10 rev=2.1 sts=81 rt=01 mode=00 vin=00 pull=00 en=80`) + 零拔插一次三连飞全绿 (`r1` `4d533a199ea39fed` + `r2` `ad7eda6a543f8cf8` + `r3` `c55e94080bffd9d8`, `verify_v740_live_suite --v785 3/3 PASS`) | **实机认证 PASS** |
 
 ## 3. 核心规范与证据指针
 
