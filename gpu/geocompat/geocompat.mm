@@ -12,6 +12,7 @@
 #include <math.h>
 #include <errno.h>
 #include "GeoSafeAreaPolicy.h"
+#include "GeoLockScreenPolicy.h"
 
 typedef ssize_t (*SweetGeoLogWriter)(int,const void *,size_t);
 extern "C" int sweet_geo_log_write_remaining(int,const void *,size_t,SweetGeoLogWriter);
@@ -538,14 +539,158 @@ static void install_safearea_adapter(void)
     }
     char line[120];snprintf(line,sizeof(line),"SWEET GEOSAFEAREA MODE enabled=1 window_hook=%u corner_hook=%u\n",win_ok,cr_ok);emit(line);
 }
+/* Lock Screen (CoverSheet / CoverSheetKit) layout adapter for native 360x640@2x.
+ * Active when GEO_FIX=1 and GEO_LOCKSCREEN is absent or "1" (opt-out: GEO_LOCKSCREEN=0).
+ * Leaves SpringBoard Home Screen grid, dock, and widgets completely untouched. */
+typedef double (*SweetDoubleGetter)(id,SEL);
+typedef void (*SweetVoidMethod)(id,SEL);
+static SweetDoubleGetter orig_ls_subtitle_top_y,orig_ls_time_top_y,orig_ls_comp_top_y;
+static SweetVoidMethod orig_ls_prominent_layout_subviews;
+static SweetDoubleGetter orig_ls_qa_inset_x,orig_ls_qa_inset_y;
+static SweetVoidMethod orig_ls_qa_layout_buttons;
+static unsigned ls_header_traces,ls_qa_traces;
+static __thread bool ls_layout_guard;
+
+static bool geo_set_frame(id view,CGRect rect)
+{
+    if(!geo_method_type(view,"setFrame:","v",3,geo_rect_type))return false;
+    if(!isfinite(rect.origin.x) || !isfinite(rect.origin.y) || !isfinite(rect.size.width) || !isfinite(rect.size.height))return false;
+    ((void (*)(id,SEL,CGRect))objc_msgSend)(view,sel_registerName("setFrame:"),rect);
+    return true;
+}
+static double hook_ls_subtitle_top_y(id self,SEL sel)
+{
+    int saved=errno;double orig=orig_ls_subtitle_top_y(self,sel);bool adj=false;
+    double out=sweet_geo_ls_subtitle_top_y(orig,geo_native_screen(),getenv("GEO_LOCKSCREEN"),&adj);
+    errno=saved;return out;
+}
+static double hook_ls_time_top_y(id self,SEL sel)
+{
+    int saved=errno;double orig=orig_ls_time_top_y(self,sel);bool adj=false;
+    double sub_y=SWEET_LS_SUBTITLE_TOP_Y_PT,sub_h=SWEET_LS_SUBTITLE_DEFAULT_H_PT;
+    if(geo_method_type(self,"subtitleElementBoundingHeight","d"))
+        sub_h=((double (*)(id,SEL))objc_msgSend)(self,sel_registerName("subtitleElementBoundingHeight"));
+    double out=sweet_geo_ls_time_top_y(orig,sub_y,sub_h,geo_native_screen(),getenv("GEO_LOCKSCREEN"),&adj);
+    errno=saved;return out;
+}
+static double hook_ls_comp_top_y(id self,SEL sel)
+{
+    int saved=errno;double orig=orig_ls_comp_top_y(self,sel);bool adj=false;
+    double time_y=SWEET_LS_TIME_TOP_Y_PT,time_h=SWEET_LS_TIME_DEFAULT_H_PT;
+    if(geo_method_type(self,"timeElementBoundingTopY","d"))
+        time_y=((double (*)(id,SEL))objc_msgSend)(self,sel_registerName("timeElementBoundingTopY"));
+    if(geo_method_type(self,"timeElementBoundingHeight","d"))
+        time_h=((double (*)(id,SEL))objc_msgSend)(self,sel_registerName("timeElementBoundingHeight"));
+    double out=sweet_geo_ls_complication_top_y(orig,time_y,time_h,geo_native_screen(),getenv("GEO_LOCKSCREEN"),&adj);
+    errno=saved;return out;
+}
+static void hook_ls_prominent_layout_subviews(id self,SEL sel)
+{
+    orig_ls_prominent_layout_subviews(self,sel);
+    int saved=errno;
+    if(!ls_layout_guard && geo_native_screen() && sweet_geo_lockscreen_mode(getenv("GEO_LOCKSCREEN"))==1){
+        ls_layout_guard=true;
+        @try {
+            CGRect cb=CGRectZero,sf=CGRectZero,tf=CGRectZero;
+            id sub=geo_object(self,"subtitleView"),tm=geo_object(self,"timeView");
+            if(sub && tm && geo_rectangle(self,"bounds",&cb) && geo_rectangle(sub,"frame",&sf) && geo_rectangle(tm,"frame",&tf)){
+                SweetGeoRect c_in={cb.origin.x,cb.origin.y,cb.size.width,cb.size.height};
+                SweetGeoRect s_in={sf.origin.x,sf.origin.y,sf.size.width,sf.size.height};
+                SweetGeoRect t_in={tf.origin.x,tf.origin.y,tf.size.width,tf.size.height};
+                SweetGeoRect s_out=s_in,t_out=t_in;bool s_chg=false,t_chg=false;
+                sweet_geo_ls_layout_header_frames(c_in,s_in,t_in,true,getenv("GEO_LOCKSCREEN"),&s_out,&t_out,&s_chg,&t_chg);
+                if(s_chg)(void)geo_set_frame(sub,CGRectMake(s_out.x,s_out.y,s_out.w,s_out.h));
+                if(t_chg)(void)geo_set_frame(tm,CGRectMake(t_out.x,t_out.y,t_out.w,t_out.h));
+                if((s_chg || t_chg) && __atomic_fetch_add(&ls_header_traces,1,__ATOMIC_RELAXED)<8){
+                    char line[220];double gap=t_out.y-(s_out.y+s_out.h+SWEET_LS_SUBTITLE_INNER_OFF_PT);
+                    snprintf(line,sizeof(line),"SWEET GEOLOCKSCREEN HEADER sub=%.1f,%.1f,%.1f,%.1f time=%.1f,%.1f,%.1f,%.1f gap=%.1f\n",
+                             s_out.x,s_out.y,s_out.w,s_out.h,t_out.x,t_out.y,t_out.w,t_out.h,gap);emit(line);
+                }
+            }
+        }@catch(id exception){(void)exception;}
+        ls_layout_guard=false;
+    }
+    errno=saved;
+}
+static double hook_ls_qa_inset_x(id self,SEL sel)
+{
+    int saved=errno;double orig=orig_ls_qa_inset_x(self,sel);bool adj=false;
+    double out=sweet_geo_ls_quick_inset_x(orig,geo_native_screen(),getenv("GEO_LOCKSCREEN"),&adj);
+    errno=saved;return out;
+}
+static double hook_ls_qa_inset_y(id self,SEL sel)
+{
+    int saved=errno;double orig=orig_ls_qa_inset_y(self,sel);bool adj=false;
+    double out=sweet_geo_ls_quick_inset_y(orig,geo_native_screen(),getenv("GEO_LOCKSCREEN"),&adj);
+    errno=saved;return out;
+}
+static void hook_ls_qa_layout_buttons(id self,SEL sel)
+{
+    orig_ls_qa_layout_buttons(self,sel);
+    int saved=errno;
+    if(!ls_layout_guard && geo_native_screen() && sweet_geo_lockscreen_mode(getenv("GEO_LOCKSCREEN"))==1){
+        ls_layout_guard=true;
+        @try {
+            CGRect cb=CGRectZero,ff=CGRectZero,cf=CGRectZero;
+            id fb=geo_object(self,"flashlightButton"),cam=geo_object(self,"cameraButton");
+            if(geo_rectangle(self,"bounds",&cb) && (fb || cam)){
+                if(fb)(void)geo_rectangle(fb,"frame",&ff);
+                if(cam)(void)geo_rectangle(cam,"frame",&cf);
+                SweetGeoRect c_in={cb.origin.x,cb.origin.y,cb.size.width,cb.size.height};
+                SweetGeoRect f_in={ff.origin.x,ff.origin.y,ff.size.width,ff.size.height};
+                SweetGeoRect k_in={cf.origin.x,cf.origin.y,cf.size.width,cf.size.height};
+                SweetGeoRect f_out=f_in,k_out=k_in;bool f_chg=false,k_chg=false;
+                sweet_geo_ls_quick_action_frames(c_in,f_in,k_in,true,getenv("GEO_LOCKSCREEN"),&f_out,&k_out,&f_chg,&k_chg);
+                if(fb && f_chg)(void)geo_set_frame(fb,CGRectMake(f_out.x,f_out.y,f_out.w,f_out.h));
+                if(cam && k_chg)(void)geo_set_frame(cam,CGRectMake(k_out.x,k_out.y,k_out.w,k_out.h));
+                if(((fb && f_chg) || (cam && k_chg)) && __atomic_fetch_add(&ls_qa_traces,1,__ATOMIC_RELAXED)<8){
+                    char line[220];
+                    snprintf(line,sizeof(line),"SWEET GEOLOCKSCREEN QUICKACTIONS bounds=%.1f,%.1f flash=%.1f,%.1f,%.1f,%.1f cam=%.1f,%.1f,%.1f,%.1f\n",
+                             c_in.w,c_in.h,f_out.x,f_out.y,f_out.w,f_out.h,k_out.x,k_out.y,k_out.w,k_out.h);emit(line);
+                }
+            }
+        }@catch(id exception){(void)exception;}
+        ls_layout_guard=false;
+    }
+    errno=saved;
+}
+static unsigned hook_ls_method(const char *cls_name,const char *sel_name,const char *ret_type,void **orig_slot,IMP hook_fn)
+{
+    if(*orig_slot)return 1;
+    Class cls=objc_lookUpClass(cls_name);
+    Method m=cls?class_getInstanceMethod(cls,sel_registerName(sel_name)):NULL;
+    char ret[32]={0};
+    if(m)method_getReturnType(m,ret,sizeof(ret));
+    if(!m || method_getNumberOfArguments(m)!=2 || strcmp(ret,ret_type))return 0;
+    IMP orig=method_getImplementation(m);
+    if(!orig || orig==hook_fn)return 0;
+    *orig_slot=(void *)orig;
+    method_setImplementation(m,hook_fn);
+    return 1;
+}
+static void install_lockscreen_adapter(void)
+{
+    const char *geo_fix=getenv("GEO_FIX");
+    if(!geo_fix || strcmp(geo_fix,"1") || sweet_geo_lockscreen_mode(getenv("GEO_LOCKSCREEN"))!=1)return;
+    unsigned sy=hook_ls_method("CSProminentLayoutController","subtitleElementBoundingTopY","d",(void **)&orig_ls_subtitle_top_y,(IMP)hook_ls_subtitle_top_y);
+    unsigned ty=hook_ls_method("CSProminentLayoutController","timeElementBoundingTopY","d",(void **)&orig_ls_time_top_y,(IMP)hook_ls_time_top_y);
+    unsigned cy=hook_ls_method("CSProminentLayoutController","complicationElementBoundingTopY","d",(void **)&orig_ls_comp_top_y,(IMP)hook_ls_comp_top_y);
+    unsigned dl=hook_ls_method("CSProminentDisplayView","layoutSubviews","v",(void **)&orig_ls_prominent_layout_subviews,(IMP)hook_ls_prominent_layout_subviews);
+    unsigned qx=hook_ls_method("CSQuickActionsView","_insetX","d",(void **)&orig_ls_qa_inset_x,(IMP)hook_ls_qa_inset_x);
+    unsigned qy=hook_ls_method("CSQuickActionsView","_insetY","d",(void **)&orig_ls_qa_inset_y,(IMP)hook_ls_qa_inset_y);
+    unsigned ql=hook_ls_method("CSQuickActionsView","_layoutQuickActionButtons","v",(void **)&orig_ls_qa_layout_buttons,(IMP)hook_ls_qa_layout_buttons);
+    char line[160];
+    snprintf(line,sizeof(line),"SWEET GEOLOCKSCREEN INSTALL sub_y=%u time_y=%u comp_y=%u disp=%u qa_x=%u qa_y=%u qa_lay=%u\n",sy,ty,cy,dl,qx,qy,ql);emit(line);
+}
 __attribute__((constructor)) static void start_geometry_reader(void)
 {
     install_provider_adapter();
     install_native_grid_adapter();
     install_safearea_adapter();
+    install_lockscreen_adapter();
     {char line[96];snprintf(line,sizeof(line),"SWEET GEOGRID MODE value=%d\n",native_grid_mode());emit(line);}
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC),dispatch_get_main_queue(),^{
-        @autoreleasepool { inspect_geometry(); }
+        @autoreleasepool { install_lockscreen_adapter(); inspect_geometry(); }
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,20*NSEC_PER_SEC),dispatch_get_main_queue(),^{
         @autoreleasepool { inspect_geometry(); }

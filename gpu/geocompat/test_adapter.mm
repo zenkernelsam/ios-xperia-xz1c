@@ -142,6 +142,38 @@ static unsigned wrong_rectangle_calls,wrong_count_calls;
 @implementation SweetGeoWrongCount
 -(double)numberOfPortraitRows {++wrong_count_calls;return 6;}
 @end
+@interface CSProminentLayoutController:NSObject
+-(double)subtitleElementBoundingTopY;
+-(double)subtitleElementBoundingHeight;
+-(double)timeElementBoundingTopY;
+-(double)timeElementBoundingHeight;
+-(double)complicationElementBoundingTopY;
+@end
+@implementation CSProminentLayoutController
+-(double)subtitleElementBoundingTopY { errno=EDOM; return 79.0; }
+-(double)subtitleElementBoundingHeight { return 26.5; }
+-(double)timeElementBoundingTopY { errno=EDOM; return 84.0; }
+-(double)timeElementBoundingHeight { return 100.242; }
+-(double)complicationElementBoundingTopY { errno=EDOM; return 170.0; }
+@end
+@interface CSProminentDisplayView:UIView
+@property(retain) UIView *subtitleView;
+@property(retain) UIView *timeView;
+-(void)layoutSubviews;
+@end
+@implementation CSProminentDisplayView
+-(void)layoutSubviews { errno=EDOM; self.subtitleView.frame=CGRectMake(52.5,79.0,255.0,26.5); self.timeView.frame=CGRectMake(100.0,84.0,160.417,100.242); }
+@end
+@interface CSQuickActionsView:UIView
+@property(retain) UIView *flashlightButton;
+@property(retain) UIView *cameraButton;
+-(double)_insetX; -(double)_insetY; -(void)_layoutQuickActionButtons;
+@end
+@implementation CSQuickActionsView
+-(double)_insetX { errno=EDOM; return 46.0; }
+-(double)_insetY { errno=EDOM; return -80.0; }
+-(void)_layoutQuickActionButtons { errno=EDOM; self.flashlightButton.frame=CGRectMake(46.0,712.0,50.0,50.0); self.cameraButton.frame=CGRectMake(264.0,712.0,50.0,50.0); }
+@end
 #include "geocompat.mm"
 static unsigned char log_capture[64];static size_t log_used;static unsigned log_calls,log_mode;
 static ssize_t log_fault_writer(int fd,const void *bytes,size_t count)
@@ -275,5 +307,49 @@ int main(void){ @autoreleasepool {
   assert(fabs(sweet_geo_display_corner_radius(39.0,true,"1",&adj)-0.0)<1e-9 && adj);
  }
  puts("PASS: opt-in GEO_SAFEAREA=1 policy; default OFF rev4 parity + 94px reclaim verified");
+ {
+  s.bounds=CGRectMake(0,0,360,640);s.nativeBounds=CGRectMake(0,0,720,1280);s.scale=s.nativeScale=2;
+  CSProminentLayoutController *lc=[CSProminentLayoutController new];
+  CSProminentDisplayView *dv=[CSProminentDisplayView new];
+  dv.frame=dv.bounds=CGRectMake(0,0,360,640);
+  dv.subtitleView=[UIView new];dv.timeView=[UIView new];
+  CSQuickActionsView *qa=[CSQuickActionsView new];
+  qa.frame=qa.bounds=CGRectMake(0,0,360,640);
+  qa.flashlightButton=[UIView new];qa.cameraButton=[UIView new];
+  assert(fabs([lc subtitleElementBoundingTopY]-79.0)<1e-9 && fabs([lc timeElementBoundingTopY]-84.0)<1e-9);
+  assert(fabs([qa _insetY]-(-80.0))<1e-9);
+  install_lockscreen_adapter();
+  /* Active by default when GEO_FIX=1 on native 360x640@2x */
+  errno=EAGAIN;
+  assert(fabs([lc subtitleElementBoundingTopY]-44.0)<1e-9 && errno==EAGAIN);
+  assert(fabs([lc timeElementBoundingTopY]-86.0)<1e-9 && errno==EAGAIN);
+  assert([lc complicationElementBoundingTopY]>=194.242 && errno==EAGAIN);
+  [dv layoutSubviews];assert(errno==EAGAIN);
+  CGRect sf=dv.subtitleView.frame,tf=dv.timeView.frame;
+  /* Verify 720x1280 pixel bounding boxes and zero Date/Time overlap */
+  double sub_x=sf.origin.x*2.0,sub_y=(sf.origin.y+5.0)*2.0,sub_w=sf.size.width*2.0,sub_h=sf.size.height*2.0;
+  double tm_x=tf.origin.x*2.0,tm_y=tf.origin.y*2.0,tm_w=tf.size.width*2.0,tm_h=tf.size.height*2.0;
+  assert(sub_x>=24.0 && sub_x+sub_w<=696.0 && sub_y>=40.0 && sub_y+sub_h<=1280.0);
+  assert(tm_x>=24.0 && tm_x+tm_w<=696.0 && tm_y>=40.0 && tm_y+tm_h<=1280.0);
+  assert(tm_y-(sub_y+sub_h)>=20.0);
+  assert(fabs([qa _insetX]-36.0)<1e-9 && fabs([qa _insetY]-36.0)<1e-9 && errno==EAGAIN);
+  [qa _layoutQuickActionButtons];assert(errno==EAGAIN);
+  CGRect ff=qa.flashlightButton.frame,cf=qa.cameraButton.frame;
+  double fx=ff.origin.x*2.0,fy=ff.origin.y*2.0,fw=ff.size.width*2.0,fh=ff.size.height*2.0;
+  double cx=cf.origin.x*2.0,cy=cf.origin.y*2.0,cw=cf.size.width*2.0,ch=cf.size.height*2.0;
+  assert(fx==72.0 && fy==1108.0 && fw==100.0 && fh==100.0 && fx+fw<=720.0 && fy+fh<=1250.0);
+  assert(cx==548.0 && cy==1108.0 && cw==100.0 && ch==100.0 && cx+cw<=720.0 && cy+ch<=1250.0);
+  assert(fx+fw<cx);
+  /* Opt-out via GEO_LOCKSCREEN=0 restores original values */
+  setenv("GEO_LOCKSCREEN","0",1);
+  assert(fabs([lc subtitleElementBoundingTopY]-79.0)<1e-9 && fabs([lc timeElementBoundingTopY]-84.0)<1e-9);
+  assert(fabs([qa _insetY]-(-80.0))<1e-9);
+  unsetenv("GEO_LOCKSCREEN");
+  /* Non-native screen (375x812) passes through unchanged */
+  s.bounds=CGRectMake(0,0,375,812);s.nativeBounds=CGRectMake(0,0,750,1624);
+  assert(fabs([lc subtitleElementBoundingTopY]-79.0)<1e-9 && fabs([qa _insetY]-(-80.0))<1e-9);
+  s.bounds=CGRectMake(0,0,360,640);s.nativeBounds=CGRectMake(0,0,720,1280);
+ }
+ puts("PASS: Lock Screen layout adapter; 720x1280 Date/Time zero-overlap + Flashlight/Camera in-bounds + opt-out + non-native passthrough verified");
  puts("PASS: real 4-argument ObjC dispatch; opaque info forwarded; other screens unchanged");
 } }
