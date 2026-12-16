@@ -320,11 +320,10 @@ int main(void){ @autoreleasepool {
   assert(fabs([qa _insetY]-(-80.0))<1e-9);
   install_lockscreen_adapter();
   /* Active by default when GEO_FIX=1 on native 360x640@2x */
-  errno=EAGAIN;
-  assert(fabs([lc subtitleElementBoundingTopY]-44.0)<1e-9 && errno==EAGAIN);
-  assert(fabs([lc timeElementBoundingTopY]-86.0)<1e-9 && errno==EAGAIN);
-  assert([lc complicationElementBoundingTopY]>=194.242 && errno==EAGAIN);
-  [dv layoutSubviews];assert(errno==EAGAIN);
+  assert(fabs([lc subtitleElementBoundingTopY]-44.0)<1e-9 && errno==EDOM);
+  assert(fabs([lc timeElementBoundingTopY]-86.0)<1e-9 && errno==EDOM);
+  assert([lc complicationElementBoundingTopY]>=194.242 && errno==EDOM);
+  [dv layoutSubviews];assert(errno==EDOM);
   CGRect sf=dv.subtitleView.frame,tf=dv.timeView.frame;
   /* Verify 720x1280 pixel bounding boxes and zero Date/Time overlap */
   double sub_x=sf.origin.x*2.0,sub_y=(sf.origin.y+5.0)*2.0,sub_w=sf.size.width*2.0,sub_h=sf.size.height*2.0;
@@ -332,8 +331,8 @@ int main(void){ @autoreleasepool {
   assert(sub_x>=24.0 && sub_x+sub_w<=696.0 && sub_y>=40.0 && sub_y+sub_h<=1280.0);
   assert(tm_x>=24.0 && tm_x+tm_w<=696.0 && tm_y>=40.0 && tm_y+tm_h<=1280.0);
   assert(tm_y-(sub_y+sub_h)>=20.0);
-  assert(fabs([qa _insetX]-36.0)<1e-9 && fabs([qa _insetY]-36.0)<1e-9 && errno==EAGAIN);
-  [qa _layoutQuickActionButtons];assert(errno==EAGAIN);
+  assert(fabs([qa _insetX]-36.0)<1e-9 && fabs([qa _insetY]-36.0)<1e-9 && errno==EDOM);
+  [qa _layoutQuickActionButtons];assert(errno==EDOM);
   CGRect ff=qa.flashlightButton.frame,cf=qa.cameraButton.frame;
   double fx=ff.origin.x*2.0,fy=ff.origin.y*2.0,fw=ff.size.width*2.0,fh=ff.size.height*2.0;
   double cx=cf.origin.x*2.0,cy=cf.origin.y*2.0,cw=cf.size.width*2.0,ch=cf.size.height*2.0;

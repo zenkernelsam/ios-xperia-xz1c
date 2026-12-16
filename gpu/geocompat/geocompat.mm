@@ -560,13 +560,13 @@ static bool geo_set_frame(id view,CGRect rect)
 }
 static double hook_ls_subtitle_top_y(id self,SEL sel)
 {
-    int saved=errno;double orig=orig_ls_subtitle_top_y(self,sel);bool adj=false;
+    double orig=orig_ls_subtitle_top_y(self,sel);int saved=errno;bool adj=false;
     double out=sweet_geo_ls_subtitle_top_y(orig,geo_native_screen(),getenv("GEO_LOCKSCREEN"),&adj);
     errno=saved;return out;
 }
 static double hook_ls_time_top_y(id self,SEL sel)
 {
-    int saved=errno;double orig=orig_ls_time_top_y(self,sel);bool adj=false;
+    double orig=orig_ls_time_top_y(self,sel);int saved=errno;bool adj=false;
     double sub_y=SWEET_LS_SUBTITLE_TOP_Y_PT,sub_h=SWEET_LS_SUBTITLE_DEFAULT_H_PT;
     if(geo_method_type(self,"subtitleElementBoundingHeight","d"))
         sub_h=((double (*)(id,SEL))objc_msgSend)(self,sel_registerName("subtitleElementBoundingHeight"));
@@ -575,7 +575,7 @@ static double hook_ls_time_top_y(id self,SEL sel)
 }
 static double hook_ls_comp_top_y(id self,SEL sel)
 {
-    int saved=errno;double orig=orig_ls_comp_top_y(self,sel);bool adj=false;
+    double orig=orig_ls_comp_top_y(self,sel);int saved=errno;bool adj=false;
     double time_y=SWEET_LS_TIME_TOP_Y_PT,time_h=SWEET_LS_TIME_DEFAULT_H_PT;
     if(geo_method_type(self,"timeElementBoundingTopY","d"))
         time_y=((double (*)(id,SEL))objc_msgSend)(self,sel_registerName("timeElementBoundingTopY"));
@@ -614,13 +614,13 @@ static void hook_ls_prominent_layout_subviews(id self,SEL sel)
 }
 static double hook_ls_qa_inset_x(id self,SEL sel)
 {
-    int saved=errno;double orig=orig_ls_qa_inset_x(self,sel);bool adj=false;
+    double orig=orig_ls_qa_inset_x(self,sel);int saved=errno;bool adj=false;
     double out=sweet_geo_ls_quick_inset_x(orig,geo_native_screen(),getenv("GEO_LOCKSCREEN"),&adj);
     errno=saved;return out;
 }
 static double hook_ls_qa_inset_y(id self,SEL sel)
 {
-    int saved=errno;double orig=orig_ls_qa_inset_y(self,sel);bool adj=false;
+    double orig=orig_ls_qa_inset_y(self,sel);int saved=errno;bool adj=false;
     double out=sweet_geo_ls_quick_inset_y(orig,geo_native_screen(),getenv("GEO_LOCKSCREEN"),&adj);
     errno=saved;return out;
 }
