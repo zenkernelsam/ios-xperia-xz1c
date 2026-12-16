@@ -13,14 +13,14 @@
 | --- | --- |
 | **目标硬件** | Sony Xperia XZ1 Compact (`lilac`, `-s BH905ND69G`, `COM17`) |
 | **三端同步基线** | Windows `D:\Desktop\Git\ios-xperia-xz1c` == `origin/main` == Mac `ciscohe@CiscoMac.local:/Users/ciscohe/Desktop/ios-xperia-xz1c`（Mac `~/xnu-autobuild.pause` `107 B` 保持存在） |
-| **实机连续认证连胜** | **133/133** 轮零 `test4` 挂死、4-phase PON `0x06` `FASTBOOT_HEALTHY`、`dropped=0`（USB 稳健加固飞行路径 + `ResetSonyUsbPort` 零拔插自愈全闭环） |
-| **已点亮外设数** | **44/44** 实机认证（`SWEET PERIPH V740:` 30 标志 + `SWEET PERIPH V740B: pm8005gpio=1 adctm=1 lpglut=1 fgmemif=1 fgbattsoc=1 fgbattinfo=1 pm8005s1=1 pm8005ta=1 pmi8998ta=1 pm8998ta=1 pm8998s10=1 pm8998s13=1 pmi8998ibb=1 pmi8998lab=1`） |
+| **实机连续认证连胜** | **136/136** 轮零 `test4` 挂死、4-phase PON `0x06` `FASTBOOT_HEALTHY`、`dropped=0`（USB 稳健加固飞行路径 + `ResetSonyUsbPort` 零拔插自愈全闭环） |
+| **已点亮外设数** | **45/45** 实机认证（`SWEET PERIPH V740:` 30 标志 + `SWEET PERIPH V740B: pm8005gpio=1 adctm=1 lpglut=1 fgmemif=1 fgbattsoc=1 fgbattinfo=1 pm8005s1=1 pm8005ta=1 pmi8998ta=1 pm8998ta=1 pm8998s10=1 pm8998s13=1 pmi8998ibb=1 pmi8998lab=1 pmi8998triled=1`） |
 | **已认证用户态 Ramdisk** | `build/gallium-m15-r17-stage7-20261209/ram-r17-stage7/glram.zblob`（`4,855,410 B`，SHA-256 `0e5bc1c31e8103f3a4da131fea2318cf4fb6d63383eea5de74ebd8e565674e79`，Gallium/Freedreno FD540 `M6 RT 77/77` ZERO FALLBACK + `IR3 CACHE` 100% 热命中） |
 | **无停顿生产 Shim** | `build/shim-prod-no-stall-20261213/Image.gz-dtb`（`499,105 B`，SHA-256 `8605fe164bd368d6978323ce3994498d9ea0f9eda5a67792d24748e90cb590ae`，`ABS64=0`，移除 52s/12s stall，恢复零拔插背靠背无人值守飞行） |
 | **冻结底层约束** | `SweetGPU.cpp` SHA-256 `aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157`、`1,107` 冻结 `.o`、`xnu/lilac-current.patch`、`gpu/sweetgl/{eagl,sweetgl}.c` 零改动；`tools/validate_current.py` `rc=0` |
-| **当前状态** | **无阻断** — Wave 40 (`v781`, F1 `r1` + F2 `r2` + F3 `r3` 零拔插一次三连飞) 实机全绿认证 `3/3 PASS`（`verify_v740_live_suite.py --v781 rc=0`），达成 **133/133** 连胜与 **44/44** 外设点亮（`pmi8998lab=1`, PMI8998 LAB `qcom,lab@de00`, `SID 3`, `PPID 0x3DE`, `id=24/01 rev=2.1`, `sts=a0`, `en=0`, `vok=1`, `sc=0`, `rdy=1`, `vset=5600mV`, `writes=0`） |
+| **当前状态** | **无阻断** — Wave 41 (`v782`, F1 `r1` + F2 `r2` + F3 `r3` 零拔插一次三连飞) 实机全绿认证 `3/3 PASS`（`verify_v740_live_suite.py --v782 rc=0`），达成 **136/136** 连胜与 **45/45** 外设点亮（`pmi8998triled=1`, PMI8998 TRI-LED `qcom,leds@d000`, `SID 3`, `PPID 0x3D0`, `id=19/02 rev=0.0`, `sts=00`, `src=03`, `en=20`, `r=0 g=0 b=1`, `writes=0`） |
 
-## 2. 已认证 Wave 里程碑汇总（Wave 1 – Wave 40）
+## 2. 已认证 Wave 里程碑汇总（Wave 1 – Wave 41）
 
 | Wave | 日期 | 内核 | 累计连胜 | 外设 / 能力里程碑 | 认证状态 |
 | --- | --- | --- | --- | --- | --- |
@@ -57,6 +57,7 @@
 | **Wave 38** | 2026-12-16 | `v779` | **127/127** | PM8998 S13 Regulator (`regulator@3800`, `SID 1`, `PPID 0x138`, **42/42** `pm8998s13=1`, `writes=0`, `id=1c/0a rev=0.1`, `sts=84`, `en=1`, `vok=1`, `mode=06`, `vset=896mV`) + 零拔插三连飞全绿 (`r1`+`r2b`+`r3`, `verify_v740_live_suite --v779 3/3 PASS`) | **实机认证 PASS** |
 | **Wave 39** | 2026-12-16 | `v780` | **130/130** | PMI8998 IBB (`qcom,ibb@dc00`, `SID 3`, `PPID 0x3DC`, **43/43** `pmi8998ibb=1`, `writes=0`, `id=20/01 rev=2.1`, `sts=80`, `en=1`, `vok=1`, `sc=0`, `rdy=1`, `vset=5600mV`) + 零拔插一次三连飞全绿 (`r1`+`r2`+`r3`, `verify_v740_live_suite --v780 3/3 PASS`) | **实机认证 PASS** |
 | **Wave 40** | 2026-12-16 | `v781` | **133/133** | PMI8998 LAB (`qcom,lab@de00`, `SID 3`, `PPID 0x3DE`, **44/44** `pmi8998lab=1`, `writes=0`, `id=24/01 rev=2.1`, `sts=a0`, `en=0`, `vok=1`, `sc=0`, `rdy=1`, `vset=5600mV`) + 零拔插一次三连飞全绿 (`r1`+`r2`+`r3`, `verify_v740_live_suite --v781 3/3 PASS`) | **实机认证 PASS** |
+| **Wave 41** | 2026-12-16 | `v782` | **136/136** | PMI8998 TRI-LED (`qcom,leds@d000`, `SID 3`, `PPID 0x3D0`, **45/45** `pmi8998triled=1`, `writes=0`, `id=19/02 rev=0.0`, `sts=00`, `src=03`, `en=20`, `r=0 g=0 b=1`) + 零拔插一次三连飞全绿 (`r1`+`r2`+`r3`, `verify_v740_live_suite --v782 3/3 PASS`) | **实机认证 PASS** |
 
 ## 3. 核心规范与证据指针
 
