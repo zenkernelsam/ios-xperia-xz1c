@@ -294,7 +294,7 @@ new file mode 100644
 +#endif
 +
 +enum {
-+    LILAC_V777_PPID_PM8998_TA               = 0x224u, /* pm8998@0/qcom,temp-alarm@2400 */
++    LILAC_V777_PPID_PM8998_TA               = 0x024u, /* pm8998@0/qcom,temp-alarm@2400 */
 +
 +    /* Strictly read-only offsets on PPID 0x024 */
 +    LILAC_V777_PM8998TA_REV1_OFF            = 0x00u, /* DIG_MINOR */
@@ -677,15 +677,15 @@ new file mode 100644
 +    void set_real_hw_nominal_115c() {
 +        regs.clear();
 +        fail_rc.clear();
-+        regs[{0x224u, 0x00u}] = 0x00u; /* DIG_MINOR */
-+        regs[{0x224u, 0x01u}] = 0x01u; /* DIG_MAJOR */
-+        regs[{0x224u, 0x04u}] = 0x09u; /* PERPH_TYPE (QPNP TEMP_ALARM) */
-+        regs[{0x224u, 0x05u}] = 0x08u; /* PERPH_SUBTYPE (Gen1 0x08; Gen2 0x09 also valid) */
-+        regs[{0x224u, 0x08u}] = 0x00u; /* STATUS1 (stage=0) */
-+        regs[{0x224u, 0x10u}] = 0x00u; /* INT_RT_STS (rt_alarm=0) */
-+        regs[{0x224u, 0x40u}] = 0x81u; /* SHUTDOWN_CTL1 (auto_sd=1, thresh_code=1 -> 115C) */
-+        regs[{0x224u, 0x41u}] = 0x00u; /* SHUTDOWN_CTL2 */
-+        regs[{0x224u, 0x46u}] = 0x80u; /* EN_CTL1 (MASTER_EN=1) */
++        regs[{0x024u, 0x00u}] = 0x00u; /* DIG_MINOR */
++        regs[{0x024u, 0x01u}] = 0x01u; /* DIG_MAJOR */
++        regs[{0x024u, 0x04u}] = 0x09u; /* PERPH_TYPE (QPNP TEMP_ALARM) */
++        regs[{0x024u, 0x05u}] = 0x08u; /* PERPH_SUBTYPE (Gen1 0x08; Gen2 0x09 also valid) */
++        regs[{0x024u, 0x08u}] = 0x00u; /* STATUS1 (stage=0) */
++        regs[{0x024u, 0x10u}] = 0x00u; /* INT_RT_STS (rt_alarm=0) */
++        regs[{0x024u, 0x40u}] = 0x81u; /* SHUTDOWN_CTL1 (auto_sd=1, thresh_code=1 -> 115C) */
++        regs[{0x024u, 0x41u}] = 0x00u; /* SHUTDOWN_CTL2 */
++        regs[{0x024u, 0x46u}] = 0x80u; /* EN_CTL1 (MASTER_EN=1) */
 +    }
 +};
 +
@@ -707,8 +707,8 @@ new file mode 100644
 +}
 +
 +static void test_allowlist_boundaries() {
-+    CHECK(lilac_v777_pm8998ta_ppid_allowed(0x224u));
-+    CHECK(!lilac_v777_pm8998ta_ppid_allowed(0x024u)); /* PM8998 temp-alarm */
++    CHECK(lilac_v777_pm8998ta_ppid_allowed(0x024u));
++    CHECK(!lilac_v777_pm8998ta_ppid_allowed(0x224u)); /* PMI8998 temp-alarm */
 +    CHECK(!lilac_v777_pm8998ta_ppid_allowed(0x424u)); /* PM8005 temp-alarm */
 +    CHECK(!lilac_v777_pm8998ta_ppid_allowed(0x201u)); /* PMI8998 revid */
 +    CHECK(!lilac_v777_pm8998ta_ppid_allowed(0x240u)); /* PMI8998 FG batt soc */
@@ -721,21 +721,21 @@ new file mode 100644
 +        bool exp = (off == 0x00u || off == 0x01u || off == 0x04u ||
 +                    off == 0x05u || off == 0x08u || off == 0x10u ||
 +                    off == 0x40u || off == 0x41u || off == 0x46u);
-+        bool got = lilac_v777_pm8998ta_reg_allowed(0x224u, off);
++        bool got = lilac_v777_pm8998ta_reg_allowed(0x024u, off);
 +        CHECK(got == exp);
 +        if (got) allowed_cnt++;
 +    }
 +    CHECK(allowed_cnt == 9);
-+    CHECK(!lilac_v777_pm8998ta_reg_allowed(0x224u, 0x02u));
-+    CHECK(!lilac_v777_pm8998ta_reg_allowed(0x224u, 0x03u));
++    CHECK(!lilac_v777_pm8998ta_reg_allowed(0x024u, 0x02u));
++    CHECK(!lilac_v777_pm8998ta_reg_allowed(0x024u, 0x03u));
 +    for (uint32_t off = 0x11u; off <= 0x1Fu; ++off) {
-+        CHECK(!lilac_v777_pm8998ta_reg_allowed(0x224u, off)); /* writable/clearable IRQ regs blocked */
++        CHECK(!lilac_v777_pm8998ta_reg_allowed(0x024u, off)); /* writable/clearable IRQ regs blocked */
 +    }
 +    for (uint32_t off = 0x42u; off <= 0x45u; ++off) {
-+        CHECK(!lilac_v777_pm8998ta_reg_allowed(0x224u, off));
++        CHECK(!lilac_v777_pm8998ta_reg_allowed(0x024u, off));
 +    }
 +    for (uint32_t off = 0x47u; off <= 0xFFu; ++off) {
-+        CHECK(!lilac_v777_pm8998ta_reg_allowed(0x224u, off)); /* CTL/CFG/SEC/TRIM blocked */
++        CHECK(!lilac_v777_pm8998ta_reg_allowed(0x024u, off)); /* CTL/CFG/SEC/TRIM blocked */
 +    }
 +}
 +
@@ -801,10 +801,10 @@ new file mode 100644
 +    CHECK(len > 0u && len < LILAC_V777_PM8998TA_LINE_MAX);
 +
 +    /* Gen2 subtype (0x09) + stage=1 + alarm=1 + thresh=125C triggers immediate log */
-+    mock.regs[{0x224u, 0x05u}] = 0x09u;
-+    mock.regs[{0x224u, 0x08u}] = 0x01u;
-+    mock.regs[{0x224u, 0x10u}] = 0x01u;
-+    mock.regs[{0x224u, 0x40u}] = 0x02u; /* auto_sd=0, thresh_code=2 -> 125C */
++    mock.regs[{0x024u, 0x05u}] = 0x09u;
++    mock.regs[{0x024u, 0x08u}] = 0x01u;
++    mock.regs[{0x024u, 0x10u}] = 0x01u;
++    mock.regs[{0x024u, 0x40u}] = 0x02u; /* auto_sd=0, thresh_code=2 -> 125C */
 +    CHECK(lilac_v777_pm8998ta_poll_step(&st, &ops, &mock) == LILAC_V777_PM8998TA_OK);
 +    CHECK(st.poll_ok == 8u);
 +    CHECK(st.sample.psub == 0x09u);
@@ -833,7 +833,7 @@ new file mode 100644
 +    CHECK(st.last_logged_poll == 1u);
 +
 +    /* Subsequent poll hits read error on STATUS1 -> stage 3, NO_VALID must format ok=0! */
-+    mock.fail_rc[{0x224u, 0x08u}] = -5;
++    mock.fail_rc[{0x024u, 0x08u}] = -5;
 +    CHECK(lilac_v777_pm8998ta_poll_step(&st, &ops, &mock) == LILAC_V777_PM8998TA_NO_VALID);
 +    CHECK(st.has_valid && st.bad_streak == 1u && st.diag_stage == 3u && st.poll_ok == 1u);
 +    CHECK(!lilac_v777_pm8998ta_should_log(&st));
@@ -860,7 +860,7 @@ new file mode 100644
 +    char line[LILAC_V777_PM8998TA_LINE_MAX];
 +
 +    /* 1st fault: stale ptype 0x01 (PON) != 0x09 (QPNP TEMP_ALARM) -> stage 2 */
-+    mock.regs[{0x224u, 0x04u}] = 0x01u;
++    mock.regs[{0x024u, 0x04u}] = 0x01u;
 +    CHECK(lilac_v777_pm8998ta_poll_step(&st, &ops, &mock) == LILAC_V777_PM8998TA_NO_VALID);
 +    CHECK(st.diag_stage == 2u);
 +    CHECK(st.bad_streak == 1u);
@@ -870,7 +870,7 @@ new file mode 100644
 +
 +    /* 2nd fault: bad psub == 0xFF -> stage 2 */
 +    mock.set_real_hw_nominal_115c();
-+    mock.regs[{0x224u, 0x05u}] = 0xFFu;
++    mock.regs[{0x024u, 0x05u}] = 0xFFu;
 +    CHECK(lilac_v777_pm8998ta_poll_step(&st, &ops, &mock) == LILAC_V777_PM8998TA_NO_VALID);
 +    CHECK(st.diag_stage == 2u);
 +    CHECK(st.bad_streak == 2u);
@@ -879,7 +879,7 @@ new file mode 100644
 +    /* 3rd consecutive fault: all-0xFF bus stuck high -> fail-closed stage 4 */
 +    mock.set_real_hw_nominal_115c();
 +    for (uint32_t off : {0x08u, 0x10u, 0x40u, 0x41u, 0x46u}) {
-+        mock.regs[{0x224u, off}] = 0xFFu;
++        mock.regs[{0x024u, off}] = 0xFFu;
 +    }
 +    CHECK(lilac_v777_pm8998ta_poll_step(&st, &ops, &mock) == LILAC_V777_PM8998TA_STOPPED);
 +    CHECK(st.stopped);
@@ -915,15 +915,15 @@ new file mode 100644
 +    CHECK(std::strcmp(line, "SWEET PM8998TA V777: bypassed=1 arg=sweetpm8998ta=0") == 0);
 +
 +    uint8_t dummy = 0u;
-+    CHECK(lilac_v777_pm8998ta_safe_read(&ops, &mock, 0x024u, 0x04u, &dummy) != 0);
++    CHECK(lilac_v777_pm8998ta_safe_read(&ops, &mock, 0x224u, 0x04u, &dummy) != 0);
 +    CHECK(lilac_v777_pm8998ta_safe_read(&ops, &mock, 0x424u, 0x04u, &dummy) != 0);
-+    CHECK(lilac_v777_pm8998ta_safe_read(&ops, &mock, 0x224u, 0x11u, &dummy) != 0);
-+    CHECK(lilac_v777_pm8998ta_safe_read(&ops, &mock, 0x224u, 0x14u, &dummy) != 0);
-+    CHECK(lilac_v777_pm8998ta_safe_read(&ops, &mock, 0x224u, 0x42u, &dummy) != 0);
-+    CHECK(lilac_v777_pm8998ta_safe_read(&ops, &mock, 0x224u, 0x47u, &dummy) != 0);
-+    CHECK(lilac_v777_pm8998ta_safe_read(&ops, &mock, 0x224u, 0xD0u, &dummy) != 0);
-+    CHECK(lilac_v777_pm8998ta_safe_read(nullptr, &mock, 0x224u, 0x04u, &dummy) != 0);
-+    CHECK(lilac_v777_pm8998ta_safe_read(&ops, &mock, 0x224u, 0x04u, nullptr) != 0);
++    CHECK(lilac_v777_pm8998ta_safe_read(&ops, &mock, 0x024u, 0x11u, &dummy) != 0);
++    CHECK(lilac_v777_pm8998ta_safe_read(&ops, &mock, 0x024u, 0x14u, &dummy) != 0);
++    CHECK(lilac_v777_pm8998ta_safe_read(&ops, &mock, 0x024u, 0x42u, &dummy) != 0);
++    CHECK(lilac_v777_pm8998ta_safe_read(&ops, &mock, 0x024u, 0x47u, &dummy) != 0);
++    CHECK(lilac_v777_pm8998ta_safe_read(&ops, &mock, 0x024u, 0xD0u, &dummy) != 0);
++    CHECK(lilac_v777_pm8998ta_safe_read(nullptr, &mock, 0x024u, 0x04u, &dummy) != 0);
++    CHECK(lilac_v777_pm8998ta_safe_read(&ops, &mock, 0x024u, 0x04u, nullptr) != 0);
 +    CHECK(lilac_v777_pm8998ta_poll_step(nullptr, &ops, &mock) == LILAC_V777_PM8998TA_NO_VALID);
 +    CHECK(lilac_v777_pm8998ta_format_line(nullptr, line) == 0u);
 +    CHECK(lilac_v777_pm8998ta_format_line(&st, nullptr) == 0u);
@@ -940,7 +940,7 @@ new file mode 100644
 +    CHECK(LILAC_V777_PM8998TA_EXPECTED_TYPE == 0x09u);
 +    for (uint8_t sub : {static_cast<uint8_t>(0x08u), static_cast<uint8_t>(0x09u)}) {
 +        mock.set_real_hw_nominal_115c();
-+        mock.regs[{0x224u, 0x05u}] = sub;
++        mock.regs[{0x024u, 0x05u}] = sub;
 +        lilac_v777_pm8998ta_init(&st, true);
 +        CHECK(lilac_v777_pm8998ta_poll_step(&st, &ops, &mock) == LILAC_V777_PM8998TA_OK);
 +        CHECK(st.sample.ptype == 0x09u && st.sample.psub == sub);
@@ -949,13 +949,13 @@ new file mode 100644
 +    }
 +    for (uint8_t bad_type : {static_cast<uint8_t>(0x01u), static_cast<uint8_t>(0x1Cu)}) {
 +        mock.set_real_hw_nominal_115c();
-+        mock.regs[{0x224u, 0x04u}] = bad_type;
++        mock.regs[{0x024u, 0x04u}] = bad_type;
 +        lilac_v777_pm8998ta_init(&st, true);
 +        CHECK(lilac_v777_pm8998ta_poll_step(&st, &ops, &mock) == LILAC_V777_PM8998TA_NO_VALID);
 +        CHECK(st.diag_stage == 2u);
 +    }
 +    mock.set_real_hw_nominal_115c();
-+    mock.regs[{0x224u, 0x05u}] = 0x00u;
++    mock.regs[{0x024u, 0x05u}] = 0x00u;
 +    lilac_v777_pm8998ta_init(&st, true);
 +    CHECK(lilac_v777_pm8998ta_poll_step(&st, &ops, &mock) == LILAC_V777_PM8998TA_NO_VALID);
 +    CHECK(st.diag_stage == 2u && mock.writes == 0u);
