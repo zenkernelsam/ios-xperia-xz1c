@@ -1,0 +1,911 @@
+# v782 Patch 0056 (Wave 41): PMI8998 TRI-LED RGB Controller (qcom,pmi8998@3/qcom,leds@d000, label="rgb", SID 3, PPID 0x3D0) Strictly Read-Only SPMI Observer
+# Target base: v781 overlay (after 0001..0041 + 0044 + 0046..0055)
+# Scope: iokit/Kernel/arm/LilacPmicPmi8998TriledCore.h,
+#        iokit/Kernel/arm/LilacPeriphServices.cpp, iokit/Kernel/arm/test_v782_pmi8998triled_proto.cpp
+# Non-frozen rebuild targets: LilacPeriphServices.arm64.cpo
+# Frozen objects touched: ZERO (0 / 1,107; SweetGPU.cpp, sweet_spmi.o & xnu/lilac-current.patch untouched)
+# Hardware safety: 100% read-only SPMI observer (sweet_spmi_read_ppid EXT_READ, 0 writes);
+#                  1 PPID (0x3D0: SID 3, base 0xd000, size 0x100, status="okay", compatible="qcom,leds-qpnp", label="rgb");
+#                  7-address strictly read-only allowlist
+#                  (0x00,0x01,0x04,0x05,0x08,0x45,0x46 = 7 pairs);
+#                  SRC_SEL bits[1:0] + EN_CTL bits[7:5] (R/G/B enable) decode;
+#                  strictly blocks ALL IRQ regs (0x10..0x1F), reserved, control/SEC_ACCESS/trim (0x47..0xFF),
+#                  and ALL neighboring PMIC PPIDs (0x3B0, 0x3B3..0x3B5, 0x3C0, 0x3D3, 0x3D8, 0x3D9, 0x3DC, 0x3DE); ZERO writes;
+#                  mandatory async timer-only first SPMI read (1000ms first, 5000ms steady);
+#                  sweetpmi8998triled=0 bypass; 3-fault fail-closed; SWEET PMI8998TRILED V782 log < 180 B;
+#                  45/45 periph flags (SWEET PERIPH V740 untouched + SWEET PERIPH V740B with pmi8998triled=%u).
+
+diff --git a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPeriphServices.cpp
+--- a/iokit/Kernel/arm/LilacPeriphServices.cpp
++++ b/iokit/Kernel/arm/LilacPeriphServices.cpp
+@@ -63,6 +63,7 @@
+ #include "LilacPmicPm8998S13Core.h"
+ #include "LilacPmicPmi8998IbbCore.h"
+ #include "LilacPmicPmi8998LabCore.h"
++#include "LilacPmicPmi8998TriledCore.h"
+ 
+ extern "C" {
+ int sweet_spmi_init(void);
+@@ -466,8 +467,16 @@
+ /* Strictly 100% read-only SPMI observer accessor for PMI8998 LAB qcom,lab@de00 (0 writes). */
+ static int
+ lilac_v781_pmi8998lab_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
+ {
+ 	if (!out || !lilac_v781_pmi8998lab_reg_allowed(ppid, off)) return -1;
+ 	return sweet_spmi_read_ppid(ppid, off, out);
+ }
++
++/* Strictly 100% read-only SPMI observer accessor for PMI8998 TRI-LED qcom,leds@d000 (0 writes). */
++static int
++lilac_v782_pmi8998triled_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
++{
++	if (!out || !lilac_v782_pmi8998triled_reg_allowed(ppid, off)) return -1;
++	return sweet_spmi_read_ppid(ppid, off, out);
++}
+ 
+@@ -6789,9 +6798,157 @@
+ IOReturn
+ LilacPmicPmi8998LabService::setProperties(OSObject *)
+ {
+ 	return kIOReturnUnsupported;
+ }
+ 
++class LilacPmicPmi8998TriledService : public IOService {
++	OSDeclareDefaultStructors(LilacPmicPmi8998TriledService);
++public:
++	bool initService(bool spmi_ready, bool enabled);
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++private:
++	struct lilac_v782_pmi8998triled_state fState;
++	struct lilac_v782_pmi8998triled_ops fOps;
++	IOWorkLoop *fLoop;
++	IOTimerEventSource *fTimer;
++	bool fSpmiReady;
++	bool fRunning;
++	bool fFirstErrorLogged;
++	void publishProperties(void);
++	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
++	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
++};
++
++OSDefineMetaClassAndStructors(LilacPmicPmi8998TriledService, IOService);
++
++void
++LilacPmicPmi8998TriledService::publishProperties(void)
++{
++	setProperty("bypassed", fState.bypassed);
++	setProperty("stopped", fState.stopped);
++	setProperty("diag-stage", (uint32_t)fState.diag_stage, 32);
++	setProperty("poll-ok", (uint32_t)fState.poll_ok, 32);
++	setProperty("invalid-samples", (uint32_t)fState.invalid_samples, 32);
++	setProperty("oob-samples", (uint32_t)fState.oob_samples, 32);
++	if (fState.sample.valid) {
++		setProperty("pmi8998triled-ptype", (uint32_t)fState.sample.ptype, 32);
++		setProperty("pmi8998triled-psub", (uint32_t)fState.sample.psub, 32);
++		setProperty("pmi8998triled-dig-maj", (uint32_t)fState.sample.dig_maj, 32);
++		setProperty("pmi8998triled-dig-min", (uint32_t)fState.sample.dig_min, 32);
++		setProperty("pmi8998triled-status1", (uint32_t)fState.sample.status1, 32);
++		setProperty("pmi8998triled-src-sel", (uint32_t)fState.sample.src_sel, 32);
++		setProperty("pmi8998triled-en-ctl", (uint32_t)fState.sample.en_ctl, 32);
++		setProperty("pmi8998triled-red-en", (uint32_t)fState.sample.red_en, 32);
++		setProperty("pmi8998triled-grn-en", (uint32_t)fState.sample.grn_en, 32);
++		setProperty("pmi8998triled-blu-en", (uint32_t)fState.sample.blu_en, 32);
++	}
++}
++
++bool
++LilacPmicPmi8998TriledService::initService(bool spmi_ready, bool enabled)
++{
++	if (!IOService::init()) return false;
++	fSpmiReady = spmi_ready;
++	fOps.spmi_read = lilac_v782_pmi8998triled_spmi_read;
++	fLoop = nullptr;
++	fTimer = nullptr;
++	fRunning = false;
++	fFirstErrorLogged = false;
++	lilac_v782_pmi8998triled_init(&fState, enabled);
++	setName("pmic-pmi8998triled-observer");
++	setProperty("compatible", "qcom,pmi8998-triled-observer");
++	setProperty("first-poll-ms", (uint32_t)LILAC_V782_PMI8998TRILED_FIRST_POLL_MS, 32);
++	setProperty("poll-ms", (uint32_t)LILAC_V782_PMI8998TRILED_POLL_MS, 32);
++	if (fState.bypassed) {
++		char line[LILAC_V782_PMI8998TRILED_LINE_MAX];
++		(void)lilac_v782_pmi8998triled_format_line(&fState, line);
++		IOLog("%s\n", line);
++	}
++	publishProperties();
++	return true;
++}
++
++bool
++LilacPmicPmi8998TriledService::start(IOService *provider)
++{
++	if (!IOService::start(provider)) return false;
++	if (fState.bypassed || fState.stopped || !fSpmiReady) return true;
++	fLoop = IOWorkLoop::workLoop();
++	fTimer = IOTimerEventSource::timerEventSource(this, &LilacPmicPmi8998TriledService::timerFired);
++	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
++		fRunning = true;
++		fTimer->setTimeoutMS(LILAC_V782_PMI8998TRILED_FIRST_POLL_MS);
++	}
++	return true;
++}
++
++void
++LilacPmicPmi8998TriledService::timerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	auto *self = OSDynamicCast(LilacPmicPmi8998TriledService, owner);
++	if (!self || !self->fRunning) return;
++	auto rc = lilac_v782_pmi8998triled_poll_step(&self->fState, &self->fOps, nullptr);
++	char line[LILAC_V782_PMI8998TRILED_LINE_MAX];
++	if (rc == LILAC_V782_PMI8998TRILED_OK) {
++		self->publishProperties();
++		if (lilac_v782_pmi8998triled_should_log(&self->fState)) {
++			(void)lilac_v782_pmi8998triled_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V782_PMI8998TRILED_NO_VALID) {
++		self->publishProperties();
++		if (!self->fFirstErrorLogged) {
++			self->fFirstErrorLogged = true;
++			(void)lilac_v782_pmi8998triled_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V782_PMI8998TRILED_STOPPED) {
++		self->fRunning = false;
++		self->publishProperties();
++		(void)lilac_v782_pmi8998triled_format_line(&self->fState, line);
++		IOLog("%s\n", line);
++		return;
++	}
++	sender->setTimeoutMS(LILAC_V782_PMI8998TRILED_POLL_MS);
++}
++
++IOReturn
++LilacPmicPmi8998TriledService::stopPolling(OSObject *owner, void *, void *, void *, void *)
++{
++	auto *self = OSDynamicCast(LilacPmicPmi8998TriledService, owner);
++	if (!self) return kIOReturnBadArgument;
++	self->fRunning = false;
++	if (self->fTimer) { self->fTimer->cancelTimeout(); self->fTimer->disable(); }
++	return kIOReturnSuccess;
++}
++
++void
++LilacPmicPmi8998TriledService::stop(IOService *provider)
++{
++	if (fLoop && fTimer) {
++		(void)fLoop->runAction(&LilacPmicPmi8998TriledService::stopPolling, this);
++		fLoop->removeEventSource(fTimer);
++	}
++	IOService::stop(provider);
++}
++
++void
++LilacPmicPmi8998TriledService::free(void)
++{
++	OSSafeReleaseNULL(fTimer);
++	OSSafeReleaseNULL(fLoop);
++	IOService::free();
++}
++
++IOReturn
++LilacPmicPmi8998TriledService::setProperties(OSObject *)
++{
++	return kIOReturnUnsupported;
++}
++
+ static bool g_lilac_v740_periph_attached;
+ 
+ extern void lilac_v740_periph_services_attach(IOService *expert);
+@@ -7416,12 +7425,26 @@
+ 			pmlab->release();
+ 		}
+ 	}
++	uint32_t pmi8998triled_arg = 1u;
++	(void)PE_parse_boot_argn("sweetpmi8998triled", &pmi8998triled_arg, sizeof(pmi8998triled_arg));
++	bool pmi8998triled_en = (pmi8998triled_arg != 0u);
++	bool pmi8998triled_spmi_ok = pmi8998triled_en && (sweet_spmi_init() == 0);
++	bool pmi8998triled_ok = false;
++	if (auto pmtri = new LilacPmicPmi8998TriledService) {
++		if (pmtri->initService(pmi8998triled_spmi_ok, pmi8998triled_en) &&
++		    pmtri->attach(expert) && pmtri->start(expert)) {
++			pmtri->registerService();
++			pmi8998triled_ok = true;
++		} else {
++			pmtri->release();
++		}
++	}
+ 	/* Split registration summary into two < 255 B IOLog calls to stay under XNU's 255 B cap. */
+ 	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u batif=%u dcin=%u chgr=%u rradc=%u pon=%u pdphy=%u wled=%u lpg=%u qnovo=%u misc=%u pmipon=%u smbmisc=%u otg=%u\n",
+ 	    dt_ok ? 1u : 0u, hap_ok ? 1u : 0u, rgb_ok ? 1u : 0u, hall_ok ? 1u : 0u,
+ 	    tsens_ok ? 1u : 0u, cpufreq_ok ? 1u : 0u, pwr_ok ? 1u : 0u, rtc_ok ? 1u : 0u, vreg_ok ? 1u : 0u,
+ 	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u, dcin_ok ? 1u : 0u, chgr_ok ? 1u : 0u, rradc_ok ? 1u : 0u, pon_ok ? 1u : 0u, pdphy_ok ? 1u : 0u, wled_ok ? 1u : 0u, lpg_ok ? 1u : 0u, qnovo_ok ? 1u : 0u, misc_ok ? 1u : 0u, pmipon_ok ? 1u : 0u, smbmisc_ok ? 1u : 0u, otg_ok ? 1u : 0u);
+-	IOLog("SWEET PERIPH V740B: pm8005gpio=%u adctm=%u lpglut=%u fgmemif=%u fgbattsoc=%u fgbattinfo=%u pm8005s1=%u pm8005ta=%u pmi8998ta=%u pm8998ta=%u pm8998s10=%u pm8998s13=%u pmi8998ibb=%u pmi8998lab=%u\n",
+-	    pm8005gpio_ok ? 1u : 0u, adctm_ok ? 1u : 0u, lpglut_ok ? 1u : 0u, fgmemif_ok ? 1u : 0u, fgbattsoc_ok ? 1u : 0u, fgbattinfo_ok ? 1u : 0u, pm8005s1_ok ? 1u : 0u, pm8005ta_ok ? 1u : 0u, pmi8998ta_ok ? 1u : 0u, pm8998ta_ok ? 1u : 0u, pm8998s10_ok ? 1u : 0u, pm8998s13_ok ? 1u : 0u, pmi8998ibb_ok ? 1u : 0u, pmi8998lab_ok ? 1u : 0u);
++	IOLog("SWEET PERIPH V740B: pm8005gpio=%u adctm=%u lpglut=%u fgmemif=%u fgbattsoc=%u fgbattinfo=%u pm8005s1=%u pm8005ta=%u pmi8998ta=%u pm8998ta=%u pm8998s10=%u pm8998s13=%u pmi8998ibb=%u pmi8998lab=%u pmi8998triled=%u\n",
++	    pm8005gpio_ok ? 1u : 0u, adctm_ok ? 1u : 0u, lpglut_ok ? 1u : 0u, fgmemif_ok ? 1u : 0u, fgbattsoc_ok ? 1u : 0u, fgbattinfo_ok ? 1u : 0u, pm8005s1_ok ? 1u : 0u, pm8005ta_ok ? 1u : 0u, pmi8998ta_ok ? 1u : 0u, pm8998ta_ok ? 1u : 0u, pm8998s10_ok ? 1u : 0u, pm8998s13_ok ? 1u : 0u, pmi8998ibb_ok ? 1u : 0u, pmi8998lab_ok ? 1u : 0u, pmi8998triled_ok ? 1u : 0u);
+ }
+ #endif /* SWEET */
+diff --git a/iokit/Kernel/arm/LilacPmicPmi8998TriledCore.h b/iokit/Kernel/arm/LilacPmicPmi8998TriledCore.h
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/LilacPmicPmi8998TriledCore.h
+@@ -0,0 +1,369 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * v782 Non-Frozen Peripheral Prototype Core:
++ *   LilacPmicPmi8998TriledService -- PMI8998 TRI-LED RGB Controller
++ *   (qcom,pmi8998@3/qcom,leds@d000, compatible = "qcom,leds-qpnp", label = "rgb";
++ *    SID 3, base 0xd000, PPID 0x3D0)
++ *   Strictly Read-Only Revision, Peripheral ID, Status1, Source-Select &
++ *   RGB Channel Enable Control SPMI Observer.
++ *   Architecture mirrors v780/v781 hardened async timer-only SPMI observer.
++ *
++ * Device-tree verified against repository build/v742-tsens-and-stage5-prep-20261208/lilac.dts:
++ *   - Parent: /soc/qcom,spmi@800f000/qcom,pmi8998@3 (compatible = "qcom,spmi-pmic", reg = <0x03 0x00>)
++ *   - Node:   qcom,leds@d000 (compatible = "qcom,leds-qpnp", reg = <0xd000 0x100>,
++ *             label = "rgb", status = "okay", qcom,rgb_sync = <0x01>;
++ *             children: qcom,rgb_0 [led:rgb_red], qcom,rgb_1 [led:rgb_green], qcom,rgb_2 [led:rgb_blue])
++ *   - Neighboring PMI8998 SID 3 peripherals (strictly excluded from allowlist):
++ *             LPG LUT (0x3B0), LPG PWM ch3..5 (0x3B3..0x3B5), Haptics (0x3C0),
++ *             Flash (0x3D3), WLED (0x3D8/0x3D9), IBB (0x3DC), LAB (0x3DE)
++ *   - Peripheral: SID 3, base 0xd000, size 0x100 -> PPID 0x3D0
++ *
++ * Register map & offsets verified against QPNP TRI-LED (PMI8998) & LilacPeriphServiceCore.h:
++ *   PPID 0x3D0 (7 strictly read-only offsets = 7 allowed pairs):
++ *   - 0x00 REVISION1       (DIG_MINOR; standard QPNP read-only revision)
++ *   - 0x01 REVISION2       (DIG_MAJOR; standard QPNP read-only revision)
++ *   - 0x04 PERPH_TYPE      (QPNP LED = 0x19; accept any non-0x00/0xFF)
++ *   - 0x05 PERPH_SUBTYPE   (QPNP TRI-LED = 0x00/0x01/0x04; accept any non-0xFF)
++ *   - 0x08 STATUS1         (read-only status register)
++ *   - 0x45 SRC_SEL         (TRILED_REG_SRC_SEL; bits[1:0]: 0=GND, 1=VPH_PWR, 2=VCOIN, 3=5V)
++ *   - 0x46 EN_CTL          (TRILED_REG_EN_CTL; bit7=RED_EN, bit6=GRN_EN, bit5=BLU_EN)
++ *
++ * Safety invariants:
++ *   1. 100% READ-ONLY SPMI OBSERVER: zero write callbacks; only sweet_spmi_read_ppid().
++ *   2. Strict 1-PPID / 7-address allowlist (0x3D0 x 7 offsets = 7 pairs);
++ *      ALL IRQ regs (0x10..0x1F), reserved (0x02..0x03, 0x06..0x07, 0x09..0x0F,
++ *      0x20..0x44), ALL other control/config/SEC_ACCESS/trim regs (0x47..0xFF),
++ *      and ALL other PPIDs (0x3B0, 0x3B3, 0x3B4, 0x3B5, 0x3C0, 0x3D3, 0x3D8, 0x3D9,
++ *      0x3DC, 0x3DE, 0x0D0, 0x1D0, 0x2D0, 0x4D0, 0x5D0, 0x3CF, 0x3D1) are STRICTLY BLOCKED.
++ *   3. Zero floating-point arithmetic.
++ *   4. Zero touches to frozen objects (0 / 1,107; SweetGPU.cpp, sweet_spmi.o &
++ *      xnu/lilac-current.patch untouched).
++ *   5. Boot-arg bypass: sweetpmi8998triled=0 disables SPMI probing and polling (0 reads).
++ *   6. 3 consecutive faults -> fail-closed (stopped=1, 0 further SPMI reads).
++ *   7. Mandatory async timer-only first SPMI read (1000ms first, 5000ms steady).
++ *   8. Single-line kernel telemetry log strictly < 180 bytes.
++ */
++#ifndef LILAC_PMIC_PMI8998TRILED_CORE_H
++#define LILAC_PMIC_PMI8998TRILED_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#if !defined(KERNEL) && !defined(XNU_KERNEL_PRIVATE)
++#include <stdio.h>
++#else
++#include <libkern/libkern.h>
++#endif
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++    LILAC_V782_PPID_PMI8998_TRILED              = 0x3D0u, /* pmi8998@3/qcom,leds@d000 (rgb) */
++
++    /* Strictly read-only offsets on PPID 0x3D0 */
++    LILAC_V782_PMI8998TRILED_REV1_OFF           = 0x00u, /* DIG_MINOR */
++    LILAC_V782_PMI8998TRILED_REV2_OFF           = 0x01u, /* DIG_MAJOR */
++    LILAC_V782_PMI8998TRILED_PERPH_TYPE_OFF     = 0x04u, /* PERPH_TYPE */
++    LILAC_V782_PMI8998TRILED_SUBTYPE_OFF        = 0x05u, /* PERPH_SUBTYPE */
++    LILAC_V782_PMI8998TRILED_STATUS1_OFF        = 0x08u, /* STATUS1 */
++    LILAC_V782_PMI8998TRILED_SRC_SEL_OFF        = 0x45u, /* SRC_SEL (bits[1:0]) */
++    LILAC_V782_PMI8998TRILED_EN_CTL_OFF         = 0x46u, /* EN_CTL (bit7=R, bit6=G, bit5=B) */
++
++    /* Hardware bitfields & decoding constants */
++    LILAC_V782_PMI8998TRILED_SRC_SEL_MASK       = 0x03u,
++    LILAC_V782_PMI8998TRILED_EN_RED_BIT         = 0x80u,
++    LILAC_V782_PMI8998TRILED_EN_GRN_BIT         = 0x40u,
++    LILAC_V782_PMI8998TRILED_EN_BLU_BIT         = 0x20u,
++    LILAC_V782_PMI8998TRILED_REV_MAX            = 15u,
++
++    /* Cadence & bounds */
++    LILAC_V782_PMI8998TRILED_FIRST_POLL_MS      = 1000u,
++    LILAC_V782_PMI8998TRILED_POLL_MS            = 5000u,
++    LILAC_V782_PMI8998TRILED_LOG_EVERY_N        = 6u,
++    LILAC_V782_PMI8998TRILED_MAX_STREAK         = 3u,
++    LILAC_V782_PMI8998TRILED_LINE_MAX           = 180u
++};
++
++enum lilac_v782_pmi8998triled_rc {
++    LILAC_V782_PMI8998TRILED_OK       = 0,
++    LILAC_V782_PMI8998TRILED_BYPASSED = 1,
++    LILAC_V782_PMI8998TRILED_NO_VALID = -1,
++    LILAC_V782_PMI8998TRILED_STOPPED  = -4
++};
++
++struct lilac_v782_pmi8998triled_ops {
++    int (*spmi_read)(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out);
++};
++
++struct lilac_v782_pmi8998triled_sample {
++    uint8_t dig_min;
++    uint8_t dig_maj;
++    uint8_t ptype;
++    uint8_t psub;
++    uint8_t status1;
++    uint8_t src_sel_raw;
++    uint8_t src_sel;
++    uint8_t en_ctl;
++    uint8_t red_en;
++    uint8_t grn_en;
++    uint8_t blu_en;
++    bool    valid;
++};
++
++struct lilac_v782_pmi8998triled_state {
++    bool     bypassed;
++    bool     stopped;
++    bool     has_valid;
++    uint8_t  diag_stage;
++    uint32_t bad_streak;
++    uint32_t poll_ok;
++    uint32_t invalid_samples;
++    uint32_t oob_samples;
++    uint32_t last_logged_poll;
++    uint32_t prev_ctrl_sig;
++    struct lilac_v782_pmi8998triled_sample sample;
++};
++
++static inline bool
++lilac_v782_pmi8998triled_ppid_allowed(uint32_t ppid)
++{
++    return ppid == LILAC_V782_PPID_PMI8998_TRILED;
++}
++
++static inline bool
++lilac_v782_pmi8998triled_id_valid(uint8_t ptype, uint8_t psub)
++{
++    /* QPNP TRI-LED subtype can be 0x00 on PMI8998; reject bus-stuck-low ptype or 0xFF */
++    return ptype != 0x00u && ptype != 0xFFu && psub != 0xFFu;
++}
++
++static inline bool
++lilac_v782_pmi8998triled_reg_allowed(uint32_t ppid, uint32_t off)
++{
++    if (!lilac_v782_pmi8998triled_ppid_allowed(ppid)) return false;
++    return off == LILAC_V782_PMI8998TRILED_REV1_OFF ||
++           off == LILAC_V782_PMI8998TRILED_REV2_OFF ||
++           off == LILAC_V782_PMI8998TRILED_PERPH_TYPE_OFF ||
++           off == LILAC_V782_PMI8998TRILED_SUBTYPE_OFF ||
++           off == LILAC_V782_PMI8998TRILED_STATUS1_OFF ||
++           off == LILAC_V782_PMI8998TRILED_SRC_SEL_OFF ||
++           off == LILAC_V782_PMI8998TRILED_EN_CTL_OFF;
++}
++
++static inline int
++lilac_v782_pmi8998triled_safe_read(const struct lilac_v782_pmi8998triled_ops *ops, void *ctx,
++                                   uint32_t ppid, uint32_t off, uint8_t *out)
++{
++    if (!ops || !ops->spmi_read || !out) return -1;
++    if (!lilac_v782_pmi8998triled_reg_allowed(ppid, off)) return -1;
++    return ops->spmi_read(ctx, ppid, off, out);
++}
++
++static inline uint8_t
++lilac_v782_pmi8998triled_decode_src_sel(uint8_t raw)
++{
++    return (uint8_t)(raw & LILAC_V782_PMI8998TRILED_SRC_SEL_MASK);
++}
++
++static inline void
++lilac_v782_pmi8998triled_init(struct lilac_v782_pmi8998triled_state *st, bool enabled)
++{
++    if (!st) return;
++    memset(st, 0, sizeof(*st));
++    st->bypassed = !enabled;
++}
++
++static inline uint8_t
++lilac_v782_pmi8998triled_read_sample(const struct lilac_v782_pmi8998triled_ops *ops, void *ctx,
++                                     struct lilac_v782_pmi8998triled_sample *out,
++                                     bool *out_is_oob)
++{
++    uint8_t ptype = 0u, psub = 0u, dmin = 0u, dmaj = 0u;
++    uint8_t st1 = 0u, src_raw = 0u, en = 0u;
++
++    if (out_is_oob) *out_is_oob = false;
++    if (!out) return 1u;
++    memset(out, 0, sizeof(*out));
++
++    if (lilac_v782_pmi8998triled_safe_read(ops, ctx, LILAC_V782_PPID_PMI8998_TRILED,
++                                           LILAC_V782_PMI8998TRILED_PERPH_TYPE_OFF, &ptype) != 0 ||
++        lilac_v782_pmi8998triled_safe_read(ops, ctx, LILAC_V782_PPID_PMI8998_TRILED,
++                                           LILAC_V782_PMI8998TRILED_SUBTYPE_OFF, &psub) != 0 ||
++        lilac_v782_pmi8998triled_safe_read(ops, ctx, LILAC_V782_PPID_PMI8998_TRILED,
++                                           LILAC_V782_PMI8998TRILED_REV1_OFF, &dmin) != 0 ||
++        lilac_v782_pmi8998triled_safe_read(ops, ctx, LILAC_V782_PPID_PMI8998_TRILED,
++                                           LILAC_V782_PMI8998TRILED_REV2_OFF, &dmaj) != 0) {
++        return 1u;
++    }
++    if (!lilac_v782_pmi8998triled_id_valid(ptype, psub)) {
++        out->ptype = ptype;
++        out->psub = psub;
++        return 2u;
++    }
++    if (lilac_v782_pmi8998triled_safe_read(ops, ctx, LILAC_V782_PPID_PMI8998_TRILED,
++                                           LILAC_V782_PMI8998TRILED_STATUS1_OFF, &st1) != 0 ||
++        lilac_v782_pmi8998triled_safe_read(ops, ctx, LILAC_V782_PPID_PMI8998_TRILED,
++                                           LILAC_V782_PMI8998TRILED_SRC_SEL_OFF, &src_raw) != 0 ||
++        lilac_v782_pmi8998triled_safe_read(ops, ctx, LILAC_V782_PPID_PMI8998_TRILED,
++                                           LILAC_V782_PMI8998TRILED_EN_CTL_OFF, &en) != 0) {
++        return 3u;
++    }
++    if (st1 == 0xFFu && src_raw == 0xFFu && en == 0xFFu) {
++        return 4u;
++    }
++    if (dmaj > LILAC_V782_PMI8998TRILED_REV_MAX ||
++        dmin > LILAC_V782_PMI8998TRILED_REV_MAX) {
++        if (out_is_oob) *out_is_oob = true;
++        return 5u;
++    }
++
++    out->dig_min     = dmin;
++    out->dig_maj     = dmaj;
++    out->ptype       = ptype;
++    out->psub        = psub;
++    out->status1     = st1;
++    out->src_sel_raw = src_raw;
++    out->src_sel     = lilac_v782_pmi8998triled_decode_src_sel(src_raw);
++    out->en_ctl      = en;
++    out->red_en      = (uint8_t)((en & LILAC_V782_PMI8998TRILED_EN_RED_BIT) ? 1u : 0u);
++    out->grn_en      = (uint8_t)((en & LILAC_V782_PMI8998TRILED_EN_GRN_BIT) ? 1u : 0u);
++    out->blu_en      = (uint8_t)((en & LILAC_V782_PMI8998TRILED_EN_BLU_BIT) ? 1u : 0u);
++    out->valid       = true;
++    return 0u;
++}
++
++static inline uint32_t
++lilac_v782_pmi8998triled_fnv1a_byte(uint32_t h, uint8_t b)
++{
++    h ^= (uint32_t)b;
++    h *= 16777619u;
++    return h;
++}
++
++static inline uint32_t
++lilac_v782_pmi8998triled_compute_ctrl_sig(const struct lilac_v782_pmi8998triled_sample *s)
++{
++    uint32_t h = 2166136261u;
++    if (!s || !s->valid) return 0u;
++    h = lilac_v782_pmi8998triled_fnv1a_byte(h, s->dig_min);
++    h = lilac_v782_pmi8998triled_fnv1a_byte(h, s->dig_maj);
++    h = lilac_v782_pmi8998triled_fnv1a_byte(h, s->ptype);
++    h = lilac_v782_pmi8998triled_fnv1a_byte(h, s->psub);
++    h = lilac_v782_pmi8998triled_fnv1a_byte(h, s->status1);
++    h = lilac_v782_pmi8998triled_fnv1a_byte(h, s->src_sel_raw);
++    h = lilac_v782_pmi8998triled_fnv1a_byte(h, s->en_ctl);
++    return h;
++}
++
++static inline enum lilac_v782_pmi8998triled_rc
++lilac_v782_pmi8998triled_poll_step(struct lilac_v782_pmi8998triled_state *st,
++                                   const struct lilac_v782_pmi8998triled_ops *ops,
++                                   void *ctx)
++{
++    struct lilac_v782_pmi8998triled_sample s;
++    uint8_t stage = 0u;
++    bool is_oob = false;
++    if (!st) return LILAC_V782_PMI8998TRILED_NO_VALID;
++    if (st->bypassed) return LILAC_V782_PMI8998TRILED_BYPASSED;
++    if (st->stopped) return LILAC_V782_PMI8998TRILED_STOPPED;
++    if (!ops || !ops->spmi_read) {
++        st->diag_stage = 1u;
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V782_PMI8998TRILED_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V782_PMI8998TRILED_STOPPED;
++        }
++        return LILAC_V782_PMI8998TRILED_NO_VALID;
++    }
++
++    stage = lilac_v782_pmi8998triled_read_sample(ops, ctx, &s, &is_oob);
++    st->diag_stage = stage;
++    if (stage != 0u) {
++        if (is_oob) {
++            st->oob_samples++;
++        } else {
++            st->invalid_samples++;
++        }
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V782_PMI8998TRILED_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V782_PMI8998TRILED_STOPPED;
++        }
++        return LILAC_V782_PMI8998TRILED_NO_VALID;
++    }
++
++    st->prev_ctrl_sig = lilac_v782_pmi8998triled_compute_ctrl_sig(&st->sample);
++    st->sample = s;
++    st->bad_streak = 0u;
++    st->has_valid = true;
++    st->poll_ok++;
++    return LILAC_V782_PMI8998TRILED_OK;
++}
++
++static inline bool
++lilac_v782_pmi8998triled_should_log(const struct lilac_v782_pmi8998triled_state *st)
++{
++    if (!st || st->bypassed || st->stopped || !st->has_valid ||
++        st->bad_streak > 0u || st->diag_stage != 0u) return false;
++    if (st->poll_ok == 1u) return true;
++    if (lilac_v782_pmi8998triled_compute_ctrl_sig(&st->sample) != st->prev_ctrl_sig) return true;
++    if (st->poll_ok >= st->last_logged_poll + LILAC_V782_PMI8998TRILED_LOG_EVERY_N) return true;
++    return false;
++}
++
++static inline size_t
++lilac_v782_pmi8998triled_format_line(struct lilac_v782_pmi8998triled_state *st,
++                                     char out[LILAC_V782_PMI8998TRILED_LINE_MAX])
++{
++    int n = 0;
++    if (!st || !out) return 0u;
++    if (st->bypassed) {
++        n = snprintf(out, LILAC_V782_PMI8998TRILED_LINE_MAX,
++                     "SWEET PMI8998TRILED V782: bypassed=1 arg=sweetpmi8998triled=0");
++    } else if (st->stopped) {
++        n = snprintf(out, LILAC_V782_PMI8998TRILED_LINE_MAX,
++                     "SWEET PMI8998TRILED V782: stopped=1 streak=%u inv=%u oob=%u d=%u",
++                     (unsigned)st->bad_streak,
++                     (unsigned)st->invalid_samples,
++                     (unsigned)st->oob_samples,
++                     (unsigned)st->diag_stage);
++    } else if (!st->has_valid || st->bad_streak > 0u || st->diag_stage != 0u) {
++        n = snprintf(out, LILAC_V782_PMI8998TRILED_LINE_MAX,
++                     "SWEET PMI8998TRILED V782: ok=0 err=no_valid_pmi8998triled d=%u",
++                     (unsigned)st->diag_stage);
++    } else {
++        n = snprintf(out, LILAC_V782_PMI8998TRILED_LINE_MAX,
++                     "SWEET PMI8998TRILED V782: ok=1 id=%02x/%02x rev=%u.%u sts=%02x src=%02x en=%02x r=%u g=%u b=%u p=%u d=%u",
++                     (unsigned)st->sample.ptype,
++                     (unsigned)st->sample.psub,
++                     (unsigned)st->sample.dig_maj,
++                     (unsigned)st->sample.dig_min,
++                     (unsigned)st->sample.status1,
++                     (unsigned)st->sample.src_sel_raw,
++                     (unsigned)st->sample.en_ctl,
++                     (unsigned)st->sample.red_en,
++                     (unsigned)st->sample.grn_en,
++                     (unsigned)st->sample.blu_en,
++                     (unsigned)st->poll_ok,
++                     (unsigned)st->diag_stage);
++        st->last_logged_poll = st->poll_ok;
++    }
++    if (n < 0) {
++        out[0] = '\0';
++        return 0u;
++    }
++    if ((size_t)n >= LILAC_V782_PMI8998TRILED_LINE_MAX) {
++        out[LILAC_V782_PMI8998TRILED_LINE_MAX - 1u] = '\0';
++        return LILAC_V782_PMI8998TRILED_LINE_MAX - 1u;
++    }
++    return (size_t)n;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* LILAC_PMIC_PMI8998TRILED_CORE_H */
+diff --git a/iokit/Kernel/arm/test_v782_pmi8998triled_proto.cpp b/iokit/Kernel/arm/test_v782_pmi8998triled_proto.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/test_v782_pmi8998triled_proto.cpp
+@@ -0,0 +1,300 @@
++// SPDX-License-Identifier: BSD-2-Clause
++// Host unit tests for v782 PMI8998 TRI-LED RGB Controller (SID 3, PPID 0x3D0)
++// Strictly Read-Only SPMI Observer (LilacPmicPmi8998TriledCore.h).
++#include "LilacPmicPmi8998TriledCore.h"
++
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <utility>
++
++static int g_pass = 0;
++static int g_fail = 0;
++
++#define CHECK(cond)                                                          \
++    do {                                                                     \
++        if (cond) {                                                          \
++            g_pass++;                                                        \
++        } else {                                                             \
++            g_fail++;                                                        \
++            std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond);    \
++        }                                                                    \
++    } while (0)
++
++struct MockPmi8998TriledSpmi {
++    std::map<std::pair<uint32_t, uint32_t>, uint8_t> regs;
++    std::map<std::pair<uint32_t, uint32_t>, int> fail_rc;
++    uint32_t reads = 0;
++    uint32_t writes = 0; /* Hardware safety invariant: MUST remain 0 */
++    uint32_t disallowed_reads = 0;
++
++    void set_real_hw_nominal_off() {
++        regs.clear();
++        fail_rc.clear();
++        regs[{0x3D0u, 0x00u}] = 0x01u; /* DIG_MINOR */
++        regs[{0x3D0u, 0x01u}] = 0x02u; /* DIG_MAJOR */
++        regs[{0x3D0u, 0x04u}] = 0x19u; /* PERPH_TYPE (QPNP LED) */
++        regs[{0x3D0u, 0x05u}] = 0x00u; /* PERPH_SUBTYPE (QPNP TRI-LED = 0x00) */
++        regs[{0x3D0u, 0x08u}] = 0x00u; /* STATUS1 */
++        regs[{0x3D0u, 0x45u}] = 0x01u; /* SRC_SEL (VPH_PWR) */
++        regs[{0x3D0u, 0x46u}] = 0x00u; /* EN_CTL (all channels off) */
++    }
++};
++
++static int mock_spmi_read(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out) {
++    auto *m = static_cast<MockPmi8998TriledSpmi *>(ctx);
++    if (!m || !out) return -1;
++    if (!lilac_v782_pmi8998triled_reg_allowed(ppid, off)) {
++        m->disallowed_reads++;
++        return -99;
++    }
++    m->reads++;
++    auto key = std::make_pair(ppid, off);
++    auto fit = m->fail_rc.find(key);
++    if (fit != m->fail_rc.end()) return fit->second;
++    auto rit = m->regs.find(key);
++    if (rit == m->regs.end()) return -2;
++    *out = rit->second;
++    return 0;
++}
++
++static void test_allowlist_boundaries() {
++    /* Exact target PPID 0x3D0 (SID 3, base 0xd000) allowed */
++    CHECK(lilac_v782_pmi8998triled_ppid_allowed(0x3D0u));
++    /* Neighboring PMIC PPIDs strictly blocked */
++    CHECK(!lilac_v782_pmi8998triled_ppid_allowed(0x3B0u)); /* pmi8998_lpg_lut */
++    CHECK(!lilac_v782_pmi8998triled_ppid_allowed(0x3B3u)); /* pmi8998_lpg_b */
++    CHECK(!lilac_v782_pmi8998triled_ppid_allowed(0x3B4u)); /* pmi8998_lpg_g */
++    CHECK(!lilac_v782_pmi8998triled_ppid_allowed(0x3B5u)); /* pmi8998_lpg_r */
++    CHECK(!lilac_v782_pmi8998triled_ppid_allowed(0x3C0u)); /* pmi8998_haptics */
++    CHECK(!lilac_v782_pmi8998triled_ppid_allowed(0x3D3u)); /* pmi8998_flash */
++    CHECK(!lilac_v782_pmi8998triled_ppid_allowed(0x3D8u)); /* pmi8998_wled_ctrl */
++    CHECK(!lilac_v782_pmi8998triled_ppid_allowed(0x3D9u)); /* pmi8998_wled_sink */
++    CHECK(!lilac_v782_pmi8998triled_ppid_allowed(0x3DCu)); /* pmi8998_ibb */
++    CHECK(!lilac_v782_pmi8998triled_ppid_allowed(0x3DEu)); /* pmi8998_lab */
++    CHECK(!lilac_v782_pmi8998triled_ppid_allowed(0x0D0u)); /* wrong SID 0 */
++    CHECK(!lilac_v782_pmi8998triled_ppid_allowed(0x1D0u)); /* wrong SID 1 */
++    CHECK(!lilac_v782_pmi8998triled_ppid_allowed(0x2D0u)); /* wrong SID 2 */
++    CHECK(!lilac_v782_pmi8998triled_ppid_allowed(0x4D0u)); /* wrong SID 4 */
++    CHECK(!lilac_v782_pmi8998triled_ppid_allowed(0x5D0u)); /* wrong SID 5 */
++    CHECK(!lilac_v782_pmi8998triled_ppid_allowed(0x3CFu)); /* adjacent base */
++    CHECK(!lilac_v782_pmi8998triled_ppid_allowed(0x3D1u)); /* adjacent base */
++
++    int allowed_cnt = 0;
++    for (uint32_t off = 0x00u; off <= 0xFFu; ++off) {
++        bool exp = (off == 0x00u || off == 0x01u || off == 0x04u ||
++                    off == 0x05u || off == 0x08u || off == 0x45u ||
++                    off == 0x46u);
++        bool got = lilac_v782_pmi8998triled_reg_allowed(0x3D0u, off);
++        CHECK(got == exp);
++        if (got) allowed_cnt++;
++    }
++    CHECK(allowed_cnt == 7);
++    CHECK(!lilac_v782_pmi8998triled_reg_allowed(0x3D0u, 0x02u));
++    CHECK(!lilac_v782_pmi8998triled_reg_allowed(0x3D0u, 0x03u));
++    CHECK(!lilac_v782_pmi8998triled_reg_allowed(0x3D0u, 0x41u));
++    for (uint32_t off = 0x10u; off <= 0x1Fu; ++off) {
++        CHECK(!lilac_v782_pmi8998triled_reg_allowed(0x3D0u, off)); /* IRQ regs blocked */
++    }
++    for (uint32_t off = 0x47u; off <= 0xFFu; ++off) {
++        CHECK(!lilac_v782_pmi8998triled_reg_allowed(0x3D0u, off)); /* CTL/CFG/SEC/TRIM blocked */
++    }
++}
++
++static void test_nominal_decode_channel_transitions_and_cadence() {
++    MockPmi8998TriledSpmi mock;
++    mock.set_real_hw_nominal_off();
++    lilac_v782_pmi8998triled_ops ops{mock_spmi_read};
++    lilac_v782_pmi8998triled_state st;
++    lilac_v782_pmi8998triled_init(&st, true);
++    char line[LILAC_V782_PMI8998TRILED_LINE_MAX];
++
++    CHECK(LILAC_V782_PMI8998TRILED_FIRST_POLL_MS == 1000u);
++    CHECK(LILAC_V782_PMI8998TRILED_POLL_MS == 5000u);
++    CHECK(LILAC_V782_PMI8998TRILED_FIRST_POLL_MS < LILAC_V782_PMI8998TRILED_POLL_MS);
++    CHECK(lilac_v782_pmi8998triled_decode_src_sel(0x00u) == 0u);
++    CHECK(lilac_v782_pmi8998triled_decode_src_sel(0x01u) == 1u);
++    CHECK(lilac_v782_pmi8998triled_decode_src_sel(0x02u) == 2u);
++    CHECK(lilac_v782_pmi8998triled_decode_src_sel(0x03u) == 3u);
++    CHECK(lilac_v782_pmi8998triled_decode_src_sel(0xFDu) == 1u);
++    CHECK(lilac_v782_pmi8998triled_id_valid(0x19u, 0x00u));
++    CHECK(lilac_v782_pmi8998triled_id_valid(0x19u, 0x04u));
++    CHECK(!lilac_v782_pmi8998triled_id_valid(0x00u, 0x00u));
++    CHECK(!lilac_v782_pmi8998triled_id_valid(0xFFu, 0x00u));
++    CHECK(!lilac_v782_pmi8998triled_id_valid(0x19u, 0xFFu));
++
++    CHECK(lilac_v782_pmi8998triled_poll_step(&st, &ops, &mock) == LILAC_V782_PMI8998TRILED_OK);
++    CHECK(st.has_valid);
++    CHECK(st.poll_ok == 1u);
++    CHECK(st.diag_stage == 0u);
++    CHECK(st.sample.ptype == 0x19u);
++    CHECK(st.sample.psub == 0x00u);
++    CHECK(st.sample.dig_maj == 2u);
++    CHECK(st.sample.dig_min == 1u);
++    CHECK(st.sample.status1 == 0x00u);
++    CHECK(st.sample.src_sel_raw == 0x01u);
++    CHECK(st.sample.src_sel == 1u);
++    CHECK(st.sample.en_ctl == 0x00u);
++    CHECK(st.sample.red_en == 0u && st.sample.grn_en == 0u && st.sample.blu_en == 0u);
++    CHECK(lilac_v782_pmi8998triled_should_log(&st));
++
++    size_t len = lilac_v782_pmi8998triled_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V782_PMI8998TRILED_LINE_MAX);
++    CHECK(std::strcmp(line,
++          "SWEET PMI8998TRILED V782: ok=1 id=19/00 rev=2.1 sts=00 src=01 en=00 r=0 g=0 b=0 p=1 d=0") == 0);
++
++    /* Steady-state cadence: polls 2..6 suppressed, poll 7 logs */
++    for (uint32_t p = 2u; p <= 6u; ++p) {
++        CHECK(lilac_v782_pmi8998triled_poll_step(&st, &ops, &mock) == LILAC_V782_PMI8998TRILED_OK);
++        CHECK(st.poll_ok == p);
++        CHECK(!lilac_v782_pmi8998triled_should_log(&st));
++    }
++    CHECK(lilac_v782_pmi8998triled_poll_step(&st, &ops, &mock) == LILAC_V782_PMI8998TRILED_OK);
++    CHECK(st.poll_ok == 7u);
++    CHECK(lilac_v782_pmi8998triled_should_log(&st));
++    len = lilac_v782_pmi8998triled_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V782_PMI8998TRILED_LINE_MAX);
++
++    /* RGB channel enable change (R+B enabled = 0xA0) triggers immediate log */
++    mock.regs[{0x3D0u, 0x46u}] = 0xA0u;
++    CHECK(lilac_v782_pmi8998triled_poll_step(&st, &ops, &mock) == LILAC_V782_PMI8998TRILED_OK);
++    CHECK(st.poll_ok == 8u);
++    CHECK(st.sample.red_en == 1u && st.sample.grn_en == 0u && st.sample.blu_en == 1u);
++    CHECK(lilac_v782_pmi8998triled_should_log(&st));
++    len = lilac_v782_pmi8998triled_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V782_PMI8998TRILED_LINE_MAX);
++    CHECK(std::strcmp(line,
++          "SWEET PMI8998TRILED V782: ok=1 id=19/00 rev=2.1 sts=00 src=01 en=a0 r=1 g=0 b=1 p=8 d=0") == 0);
++
++    /* All channels on (0xE0) + SRC_SEL change -> immediate log */
++    mock.regs[{0x3D0u, 0x45u}] = 0x03u;
++    mock.regs[{0x3D0u, 0x46u}] = 0xE0u;
++    CHECK(lilac_v782_pmi8998triled_poll_step(&st, &ops, &mock) == LILAC_V782_PMI8998TRILED_OK);
++    CHECK(st.poll_ok == 9u);
++    CHECK(st.sample.src_sel == 3u);
++    CHECK(st.sample.red_en == 1u && st.sample.grn_en == 1u && st.sample.blu_en == 1u);
++    CHECK(lilac_v782_pmi8998triled_should_log(&st));
++    CHECK(mock.writes == 0u);
++    CHECK(mock.disallowed_reads == 0u);
++}
++
++static void test_has_valid_then_no_valid_formatting() {
++    MockPmi8998TriledSpmi mock;
++    mock.set_real_hw_nominal_off();
++    lilac_v782_pmi8998triled_ops ops{mock_spmi_read};
++    lilac_v782_pmi8998triled_state st;
++    lilac_v782_pmi8998triled_init(&st, true);
++    char line[LILAC_V782_PMI8998TRILED_LINE_MAX];
++
++    CHECK(lilac_v782_pmi8998triled_poll_step(&st, &ops, &mock) == LILAC_V782_PMI8998TRILED_OK);
++    CHECK(st.has_valid && st.poll_ok == 1u && st.diag_stage == 0u);
++    CHECK(lilac_v782_pmi8998triled_format_line(&st, line) > 0u);
++    CHECK(st.last_logged_poll == 1u);
++
++    /* Subsequent poll hits OOB revision (> 15) -> stage 5 */
++    mock.regs[{0x3D0u, 0x01u}] = 0x10u;
++    CHECK(lilac_v782_pmi8998triled_poll_step(&st, &ops, &mock) == LILAC_V782_PMI8998TRILED_NO_VALID);
++    CHECK(st.has_valid && st.bad_streak == 1u && st.diag_stage == 5u && st.poll_ok == 1u);
++    CHECK(!lilac_v782_pmi8998triled_should_log(&st));
++    CHECK(lilac_v782_pmi8998triled_format_line(&st, line) > 0u);
++    CHECK(std::strcmp(line, "SWEET PMI8998TRILED V782: ok=0 err=no_valid_pmi8998triled d=5") == 0);
++    CHECK(st.last_logged_poll == 1u);
++
++    /* Next poll recovers -> monotonic poll_ok=2 and ok=1 line */
++    mock.set_real_hw_nominal_off();
++    CHECK(lilac_v782_pmi8998triled_poll_step(&st, &ops, &mock) == LILAC_V782_PMI8998TRILED_OK);
++    CHECK(st.bad_streak == 0u && st.diag_stage == 0u && st.poll_ok == 2u);
++    CHECK(lilac_v782_pmi8998triled_format_line(&st, line) > 0u);
++    CHECK(std::strcmp(line,
++          "SWEET PMI8998TRILED V782: ok=1 id=19/00 rev=2.1 sts=00 src=01 en=00 r=0 g=0 b=0 p=2 d=0") == 0);
++    CHECK(mock.writes == 0u);
++}
++
++static void test_faults_oob_and_fail_closed() {
++    MockPmi8998TriledSpmi mock;
++    mock.set_real_hw_nominal_off();
++    lilac_v782_pmi8998triled_ops ops{mock_spmi_read};
++    lilac_v782_pmi8998triled_state st;
++    lilac_v782_pmi8998triled_init(&st, true);
++    char line[LILAC_V782_PMI8998TRILED_LINE_MAX];
++
++    /* Bad ptype (0x00) -> stage 2 */
++    mock.regs[{0x3D0u, 0x04u}] = 0x00u;
++    CHECK(lilac_v782_pmi8998triled_poll_step(&st, &ops, &mock) == LILAC_V782_PMI8998TRILED_NO_VALID);
++    CHECK(st.diag_stage == 2u);
++    CHECK(st.bad_streak == 1u);
++    CHECK(st.invalid_samples == 1u);
++    CHECK(lilac_v782_pmi8998triled_format_line(&st, line) > 0u);
++    CHECK(std::strcmp(line, "SWEET PMI8998TRILED V782: ok=0 err=no_valid_pmi8998triled d=2") == 0);
++
++    /* OOB revision (0x20 > 15) -> stage 5, oob_samples++ */
++    mock.set_real_hw_nominal_off();
++    mock.regs[{0x3D0u, 0x00u}] = 0x20u;
++    CHECK(lilac_v782_pmi8998triled_poll_step(&st, &ops, &mock) == LILAC_V782_PMI8998TRILED_NO_VALID);
++    CHECK(st.diag_stage == 5u);
++    CHECK(st.bad_streak == 2u);
++    CHECK(st.oob_samples == 1u);
++
++    /* 3rd consecutive fault (all-0xFF bus stuck high) -> fail-closed stage 4 */
++    mock.set_real_hw_nominal_off();
++    for (uint32_t off : {0x08u, 0x45u, 0x46u}) {
++        mock.regs[{0x3D0u, off}] = 0xFFu;
++    }
++    CHECK(lilac_v782_pmi8998triled_poll_step(&st, &ops, &mock) == LILAC_V782_PMI8998TRILED_STOPPED);
++    CHECK(st.stopped);
++    CHECK(st.diag_stage == 4u);
++    CHECK(st.bad_streak == 3u);
++    size_t len = lilac_v782_pmi8998triled_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V782_PMI8998TRILED_LINE_MAX);
++    CHECK(std::strcmp(line, "SWEET PMI8998TRILED V782: stopped=1 streak=3 inv=2 oob=1 d=4") == 0);
++
++    /* Once stopped: 0 further SPMI reads */
++    uint32_t reads_before = mock.reads;
++    mock.set_real_hw_nominal_off();
++    CHECK(lilac_v782_pmi8998triled_poll_step(&st, &ops, &mock) == LILAC_V782_PMI8998TRILED_STOPPED);
++    CHECK(mock.reads == reads_before);
++    CHECK(mock.writes == 0u);
++}
++
++static void test_bypass_and_null_guards() {
++    MockPmi8998TriledSpmi mock;
++    mock.set_real_hw_nominal_off();
++    lilac_v782_pmi8998triled_ops ops{mock_spmi_read};
++    lilac_v782_pmi8998triled_state st;
++    lilac_v782_pmi8998triled_init(&st, false);
++    char line[LILAC_V782_PMI8998TRILED_LINE_MAX];
++
++    CHECK(st.bypassed);
++    CHECK(lilac_v782_pmi8998triled_poll_step(&st, &ops, &mock) == LILAC_V782_PMI8998TRILED_BYPASSED);
++    CHECK(mock.reads == 0u);
++    CHECK(mock.writes == 0u);
++    CHECK(!lilac_v782_pmi8998triled_should_log(&st));
++    size_t len = lilac_v782_pmi8998triled_format_line(&st, line);
++    CHECK(len > 0u && len < LILAC_V782_PMI8998TRILED_LINE_MAX);
++    CHECK(std::strcmp(line, "SWEET PMI8998TRILED V782: bypassed=1 arg=sweetpmi8998triled=0") == 0);
++
++    uint8_t dummy = 0u;
++    CHECK(lilac_v782_pmi8998triled_safe_read(&ops, &mock, 0x3DEu, 0x04u, &dummy) != 0);
++    CHECK(lilac_v782_pmi8998triled_safe_read(&ops, &mock, 0x3DCu, 0x04u, &dummy) != 0);
++    CHECK(lilac_v782_pmi8998triled_safe_read(&ops, &mock, 0x3D0u, 0x10u, &dummy) != 0);
++    CHECK(lilac_v782_pmi8998triled_safe_read(&ops, &mock, 0x3D0u, 0x41u, &dummy) != 0);
++    CHECK(lilac_v782_pmi8998triled_safe_read(&ops, &mock, 0x3D0u, 0x47u, &dummy) != 0);
++    CHECK(lilac_v782_pmi8998triled_safe_read(&ops, &mock, 0x3D0u, 0xD0u, &dummy) != 0);
++    CHECK(lilac_v782_pmi8998triled_safe_read(nullptr, &mock, 0x3D0u, 0x04u, &dummy) != 0);
++    CHECK(lilac_v782_pmi8998triled_safe_read(&ops, &mock, 0x3D0u, 0x04u, nullptr) != 0);
++    CHECK(lilac_v782_pmi8998triled_poll_step(nullptr, &ops, &mock) == LILAC_V782_PMI8998TRILED_NO_VALID);
++    CHECK(lilac_v782_pmi8998triled_format_line(nullptr, line) == 0u);
++    CHECK(lilac_v782_pmi8998triled_format_line(&st, nullptr) == 0u);
++    CHECK(mock.reads == 0u);
++    CHECK(mock.disallowed_reads == 0u);
++}
++
++int main() {
++    test_allowlist_boundaries();
++    test_nominal_decode_channel_transitions_and_cadence();
++    test_has_valid_then_no_valid_formatting();
++    test_faults_oob_and_fail_closed();
++    test_bypass_and_null_guards();
++    std::printf("test_v782_pmi8998triled_proto: pass=%d fail=%d writes=0\n", g_pass, g_fail);
++    return g_fail == 0 ? 0 : 1;
++}
