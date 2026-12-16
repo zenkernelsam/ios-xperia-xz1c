@@ -90,7 +90,7 @@ RE_PERIPH_V740 = re.compile(
     r"(?:\s+tsens=(\d+))?(?:\s+cpufreq=(\d+))?(?:\s+pwr=(\d+))?(?:\s+rtc=(\d+))?(?:\s+vreg=(\d+))?(?:\s+pmicgpio=(\d+))?(?:\s+vadc=(\d+))?(?:\s+tempalarm=(\d+))?(?:\s+coincell=(\d+))?(?:\s+revid=(\d+))?(?:\s+bcl=(\d+))?(?:\s+typec=(\d+))?(?:\s+flash=(\d+))?(?:\s+batif=(\d+))?(?:\s+dcin=(\d+))?(?:\s+chgr=(\d+))?(?:\s+rradc=(\d+))?(?:\s+pon=(\d+))?(?:\s+pdphy=(\d+))?(?:\s+wled=(\d+))?(?:\s+lpg=(\d+))?(?:\s+qnovo=(\d+))?(?:\s+misc=(\d+))?(?:\s+pmipon=(\d+))?(?:\s+smbmisc=(\d+))?(?:\s+otg=(\d+))?(?:\s+pm8005gpio=(\d+))?\b"
 )
 RE_PERIPH_V740B = re.compile(
-    r"SWEET PERIPH V740B:(?:\s+pm8005gpio=(\d+))?(?:\s+adctm=(\d+))?(?:\s+lpglut=(\d+))?(?:\s+fgmemif=(\d+))?(?:\s+fgbattsoc=(\d+))?(?:\s+fgbattinfo=(\d+))?(?:\s+pm8005s1=(\d+))?(?:\s+pm8005ta=(\d+))?(?:\s+pmi8998ta=(\d+))?(?:\s+pm8998ta=(\d+))?(?:\s+pm8998s10=(\d+))?(?:\s+pm8998s13=(\d+))?(?:\s+pmi8998ibb=(\d+))?(?:\s+pmi8998lab=(\d+))?(?:\s+pmi8998triled=(\d+))?\b"
+    r"SWEET PERIPH V740B:(?:\s+pm8005gpio=(\d+))?(?:\s+adctm=(\d+))?(?:\s+lpglut=(\d+))?(?:\s+fgmemif=(\d+))?(?:\s+fgbattsoc=(\d+))?(?:\s+fgbattinfo=(\d+))?(?:\s+pm8005s1=(\d+))?(?:\s+pm8005ta=(\d+))?(?:\s+pmi8998ta=(\d+))?(?:\s+pm8998ta=(\d+))?(?:\s+pm8998s10=(\d+))?(?:\s+pm8998s13=(\d+))?(?:\s+pmi8998ibb=(\d+))?(?:\s+pmi8998lab=(\d+))?(?:\s+pmi8998triled=(\d+))?(?:\s+pmi8998hap=(\d+))?\b"
 )
 RE_HAP_SVC = re.compile(
     r"SWEET HAP SVC: ms=(\d+) vm=0x([0-9a-fA-F]+) rc=(-?\d+) total=(\d+) rl=(\d+)\b"
@@ -965,6 +965,23 @@ RE_PMI8998TRILED_V782_ERR = re.compile(
 )
 RE_CMDLINE_PMI8998TRILED_OFF = re.compile(r"(?:^|\s)sweetpmi8998triled=0(?:\s|$)")
 
+# v783 F1: LilacPmicPmi8998HapService PMI8998 Haptics LRA/ERM Controller (qcom,haptic@c000, PPID 0x3C0) read-only SPMI Observer
+RE_PMI8998HAP_V783_OK = re.compile(
+    r"SWEET PMI8998HAP V783: ok=1 id=([0-9a-fA-F]{2})/([0-9a-fA-F]{2}) "
+    r"rev=(\d+)\.(\d+) sts=([0-9a-fA-F]{2}) en=([0-9a-fA-F]{2}) act=([0-9a-fA-F]{2}) "
+    r"vm=([0-9a-fA-F]{2}) il=([0-9a-fA-F]{2}) h_en=([01]) lra=([01]) p=(\d+)(?:\s+d=(\d+))?\b"
+)
+RE_PMI8998HAP_V783_BYPASSED = re.compile(
+    r"SWEET PMI8998HAP V783: bypassed=1 arg=sweetpmi8998hap=0\b"
+)
+RE_PMI8998HAP_V783_STOPPED = re.compile(
+    r"SWEET PMI8998HAP V783: stopped=1 streak=(\d+) inv=(\d+) oob=(\d+)(?:\s+d=(\d+))?\b"
+)
+RE_PMI8998HAP_V783_ERR = re.compile(
+    r"SWEET PMI8998HAP V783: ok=0 err=([^\s]+)(?:\s+d=(\d+))?\b"
+)
+RE_CMDLINE_PMI8998HAP_OFF = re.compile(r"(?:^|\s)sweetpmi8998hap=0(?:\s|$)")
+
 # Serial completeness & line-length gate
 RE_VERMEER_STATUS = re.compile(
     r"VERMEER DEBUG: K70DBG004 events=(\d+) tx=(\d+) rx=(\d+) log=(\d+) dropped=(\d+)"
@@ -1022,6 +1039,7 @@ SCOPED_LINE_PREFIXES = (
     "SWEET PMI8998IBB V780:",
     "SWEET PMI8998LAB V781:",
     "SWEET PMI8998TRILED V782:",
+    "SWEET PMI8998HAP V783:",
     "SWEET QUIET STUB ",
     "SWEET GEOSAFEAREA ",
     "SWEET GEO:",
@@ -1223,6 +1241,8 @@ def check_periph_iokit_services(
                 v740b_reg["pmi8998lab"] = int(m_b.group(14))
             if m_b.group(15) is not None:
                 v740b_reg["pmi8998triled"] = int(m_b.group(15))
+            if m_b.group(16) is not None:
+                v740b_reg["pmi8998hap"] = int(m_b.group(16))
             evidence.append(_ev(line_no, text))
             continue
         m_hap = RE_HAP_SVC.search(text)
@@ -5608,6 +5628,184 @@ def check_pmi8998lab_v781(
         "evidence": evidence,
     }
 
+
+
+def check_pmi8998hap_v783(
+    boot_lines: list[tuple[int, str, bytes]],
+    *,
+    allow_bypass: bool = False,
+    max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
+) -> dict[str, Any]:
+    evidence: list[dict[str, Any]] = []
+    regressions: list[str] = []
+    pmi8998hap_registered: bool | None = None
+    cmdline_bypass = False
+    log_bypass = False
+    ok_samples: list[dict[str, Any]] = []
+    stopped_events: list[dict[str, Any]] = []
+    err_events: list[dict[str, Any]] = []
+    max_line_seen = 0
+    over_limit_lines = 0
+    prev_poll = 0
+    inv_total = 0
+    oob_total = 0
+
+    for line_no, text, raw_line in boot_lines:
+        m_reg_b = RE_PERIPH_V740B.search(text)
+        if m_reg_b and m_reg_b.group(16) is not None:
+            pmi8998hap_val = int(m_reg_b.group(16))
+            pmi8998hap_registered = pmi8998hap_val == 1
+            evidence.append(_ev(line_no, text))
+            if pmi8998hap_val != 1:
+                regressions.append(
+                    f"v783 F1 PMI8998HAP registration failed: pmi8998hap={pmi8998hap_val} at line {line_no}"
+                )
+            continue
+
+        if RE_CMDLINE_PMI8998HAP_OFF.search(text) and "SWEET PMI8998HAP V783:" not in text:
+            cmdline_bypass = True
+            evidence.append(_ev(line_no, text))
+
+        if "SWEET PMI8998HAP V783:" not in text:
+            continue
+
+        nbytes = _scoped_line_bytes(text, raw_line, "SWEET PMI8998HAP V783:")
+        if nbytes > max_line_seen:
+            max_line_seen = nbytes
+        if nbytes > max_line_bytes:
+            over_limit_lines += 1
+            regressions.append(
+                f"SWEET PMI8998HAP V783 line exceeds {max_line_bytes} B ({nbytes} B) at line {line_no}"
+            )
+
+        if RE_PMI8998HAP_V783_BYPASSED.search(text):
+            log_bypass = True
+            evidence.append(_ev(line_no, text))
+            continue
+
+        m_stop = RE_PMI8998HAP_V783_STOPPED.search(text)
+        if m_stop:
+            rec = {
+                "line": line_no,
+                "streak": int(m_stop.group(1)),
+                "inv": int(m_stop.group(2)),
+                "oob": int(m_stop.group(3)),
+            }
+            inv_total = max(inv_total, rec["inv"])
+            oob_total = max(oob_total, rec["oob"])
+            stopped_events.append(rec)
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v783 F1 PMI8998HAP fail-closed stopped streak={rec['streak']} "
+                f"inv={rec['inv']} oob={rec['oob']} at line {line_no}"
+            )
+            continue
+
+        m_err = RE_PMI8998HAP_V783_ERR.search(text)
+        if m_err:
+            err_events.append({"line": line_no, "err": m_err.group(1)})
+            evidence.append(_ev(line_no, text))
+            regressions.append(
+                f"v783 F1 PMI8998HAP error ok=0 err={m_err.group(1)} at line {line_no}"
+            )
+            continue
+
+        m_ok = RE_PMI8998HAP_V783_OK.search(text)
+        if not m_ok:
+            evidence.append(_ev(line_no, text))
+            regressions.append(f"malformed SWEET PMI8998HAP V783 line at line {line_no}")
+            continue
+
+        ptype = int(m_ok.group(1), 16)
+        psub = int(m_ok.group(2), 16)
+        rev_maj = int(m_ok.group(3))
+        rev_min = int(m_ok.group(4))
+        sts = m_ok.group(5).lower()
+        en = m_ok.group(6).lower()
+        act = m_ok.group(7).lower()
+        vm = m_ok.group(8).lower()
+        il = m_ok.group(9).lower()
+        h_en = int(m_ok.group(10))
+        lra = int(m_ok.group(11))
+        poll = int(m_ok.group(12))
+
+        if ptype in (0x00, 0xFF) or psub == 0xFF:
+            inv_total += 1
+            regressions.append(
+                f"SWEET PMI8998HAP V783 invalid ptype/psub id={ptype:02x}/{psub:02x} at line {line_no}"
+            )
+        if sts == "ff" and en == "ff" and act == "ff" and vm == "ff" and il == "ff":
+            inv_total += 1
+            regressions.append(
+                f"SWEET PMI8998HAP V783 bus-stuck-high sts=ff en=ff act=ff vm=ff il=ff at line {line_no}"
+            )
+        if rev_maj > 15 or rev_min > 15:
+            oob_total += 1
+            regressions.append(
+                f"SWEET PMI8998HAP V783 out-of-range rev={rev_maj}.{rev_min} at line {line_no}"
+            )
+        if poll < 1 or poll <= prev_poll:
+            regressions.append(
+                f"SWEET PMI8998HAP V783 non-monotonic poll={poll} (prev={prev_poll}) at line {line_no}"
+            )
+        prev_poll = max(prev_poll, poll)
+        ok_samples.append({
+            "line": line_no,
+            "ptype": f"{ptype:02x}",
+            "psub": f"{psub:02x}",
+            "rev": f"{rev_maj}.{rev_min}",
+            "sts": sts,
+            "en": en,
+            "act": act,
+            "vm": vm,
+            "il": il,
+            "h_en": h_en,
+            "lra": lra,
+            "poll": poll,
+        })
+        evidence.append(_ev(line_no, text))
+
+    fail_closed_count = len(stopped_events) + len(err_events)
+    bypassed = cmdline_bypass or log_bypass
+    if bypassed:
+        if cmdline_bypass and not log_bypass:
+            regressions.append(
+                "sweetpmi8998hap=0 set in boot-args but missing "
+                "'SWEET PMI8998HAP V783: bypassed=1 arg=sweetpmi8998hap=0' confirmation"
+            )
+        if ok_samples:
+            regressions.append(
+                f"v783 F1 PMI8998HAP bypass violated: observed {len(ok_samples)} 'ok=1' "
+                f"SPMI poll line(s) while sweetpmi8998hap=0 active"
+            )
+        if not allow_bypass:
+            regressions.append("v783 F1 PMI8998HAP bypassed via 'sweetpmi8998hap=0'")
+    else:
+        if not ok_samples and fail_closed_count == 0:
+            regressions.append(
+                "missing 'SWEET PMI8998HAP V783: ok=1 ...' read-only SPMI Observer telemetry line"
+            )
+
+    return {
+        "name": "pmi8998hap_v783",
+        "status": "PASS" if not regressions else "FAIL",
+        "metrics": {
+            "pmi8998hap_registered": pmi8998hap_registered,
+            "pmi8998hap_bypassed": bypassed,
+            "cmdline_sweetpmi8998hap_zero": cmdline_bypass,
+            "log_bypassed_confirmed": log_bypass,
+            "sample_count": len(ok_samples),
+            "inv": inv_total,
+            "oob": oob_total,
+            "max_poll": prev_poll,
+            "fail_closed_count": fail_closed_count,
+            "max_line_bytes": max_line_seen,
+            "over_limit_lines": over_limit_lines,
+            "last_sample": ok_samples[-1] if ok_samples else None,
+        },
+        "regressions": regressions,
+        "evidence": evidence,
+    }
 
 def check_pmi8998triled_v782(
     boot_lines: list[tuple[int, str, bytes]],
@@ -10239,6 +10437,7 @@ def verify_log_bytes(
     allow_v780_pmi8998ibb_bypass: bool = False,
     allow_v781_pmi8998lab_bypass: bool = False,
     allow_v782_pmi8998triled_bypass: bool = False,
+    allow_v783_pmi8998hap_bypass: bool = False,
 ) -> dict[str, Any]:
     lines = _extract_lines(raw_bytes)
     window = _detect_window(lines, token)
@@ -10565,6 +10764,12 @@ def verify_log_bytes(
             allow_bypass=allow_v782_pmi8998triled_bypass,
             max_line_bytes=max_line_bytes,
         )
+    if "v783-pmi8998hap" in modes:
+        checks["pmi8998hap_v783"] = check_pmi8998hap_v783(
+            boot_lines,
+            allow_bypass=allow_v783_pmi8998hap_bypass,
+            max_line_bytes=max_line_bytes,
+        )
 
     checks["serial_integrity"] = check_serial_integrity(
         boot_lines,
@@ -10642,7 +10847,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src.add_argument("--run-dir", type=Path, help="Trial directory containing cycle-01/serial.raw.log")
     p.add_argument(
         "--mode",
-        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all", "v747-pmicgpio", "v747-all", "v748-vadc", "v748-all", "v749-tempalarm", "v749-all", "v750-coincell", "v750-all", "v751-revid", "v751-all", "v752-bcl", "v752-all", "v753-typec", "v753-all", "v754-flash", "v754-all", "v755-batif", "v755-all", "v756-dcin", "v756-all", "v757-chgr", "v757-all", "v758-rradc", "v758-all", "v759-pon", "v759-all", "v760-pdphy", "v760-all", "v761-wled", "v761-all", "v762-lpg", "v762-all", "v763-qnovo", "v763-all", "v764-misc", "v764-all", "v765-pmipon", "v765-all", "v766-smbmisc", "v766-all", "v767-otg", "v767-all", "v768-pm8005gpio", "v768-all", "v769-adctm", "v769-all", "v770-lpglut", "v770-all", "v771-fgmemif", "v771-all", "v772-fgbattsoc", "v772-all", "v773-fgbattinfo", "v773-all", "v774-pm8005s1", "v774-all", "v775-pm8005ta", "v775-all", "v776-pmi8998ta", "v776-all", "v777-pm8998ta", "v777-all", "v778-pm8998s10", "v778-all", "v779-pm8998s13", "v779-all", "v780-pmi8998ibb", "v780-all", "v781-pmi8998lab", "v781-all", "v782-pmi8998triled", "v782-all"),
+        choices=("v740-periph", "ux-turbo", "both", "v741", "v741-both", "v742-tsens", "v742-all", "v743-cpufreq", "v743-all", "v744-pwrtele", "v744-all", "v745-pmicrtc", "v745-all", "v746-vreg", "v746-all", "v747-pmicgpio", "v747-all", "v748-vadc", "v748-all", "v749-tempalarm", "v749-all", "v750-coincell", "v750-all", "v751-revid", "v751-all", "v752-bcl", "v752-all", "v753-typec", "v753-all", "v754-flash", "v754-all", "v755-batif", "v755-all", "v756-dcin", "v756-all", "v757-chgr", "v757-all", "v758-rradc", "v758-all", "v759-pon", "v759-all", "v760-pdphy", "v760-all", "v761-wled", "v761-all", "v762-lpg", "v762-all", "v763-qnovo", "v763-all", "v764-misc", "v764-all", "v765-pmipon", "v765-all", "v766-smbmisc", "v766-all", "v767-otg", "v767-all", "v768-pm8005gpio", "v768-all", "v769-adctm", "v769-all", "v770-lpglut", "v770-all", "v771-fgmemif", "v771-all", "v772-fgbattsoc", "v772-all", "v773-fgbattinfo", "v773-all", "v774-pm8005s1", "v774-all", "v775-pm8005ta", "v775-all", "v776-pmi8998ta", "v776-all", "v777-pm8998ta", "v777-all", "v778-pm8998s10", "v778-all", "v779-pm8998s13", "v779-all", "v780-pmi8998ibb", "v780-all", "v781-pmi8998lab", "v781-all", "v782-pmi8998triled", "v782-all", "v783-pmi8998hap", "v783-all"),
         default="both",
         help="Verification mode (default: both)",
     )
@@ -10878,6 +11083,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-v781-pmi8998lab-bypass", action="store_true")
     p.add_argument("--v782", action="store_true", help="Enable v782 PMI8998 TRI-LED qcom,leds@d000 (PPID 0x3D0) check + v781..v740")
     p.add_argument("--allow-v782-pmi8998triled-bypass", action="store_true")
+    p.add_argument("--v783", action="store_true", help="Enable v783 PMI8998 Haptics qcom,haptic@c000 (PPID 0x3C0) check + v782..v740")
+    p.add_argument("--allow-v783-pmi8998hap-bypass", action="store_true")
     return p
 
 
@@ -11067,6 +11274,10 @@ def main(argv: list[str] | None = None) -> int:
         modes = ("v782-pmi8998triled",)
     elif args.mode == "v782-all":
         modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash", "v755-batif", "v756-dcin", "v757-chgr", "v758-rradc", "v759-pon", "v760-pdphy", "v761-wled", "v762-lpg", "v763-qnovo", "v764-misc", "v765-pmipon", "v766-smbmisc", "v767-otg", "v768-pm8005gpio", "v769-adctm", "v770-lpglut", "v771-fgmemif", "v772-fgbattsoc", "v773-fgbattinfo", "v774-pm8005s1", "v775-pm8005ta", "v776-pmi8998ta", "v777-pm8998ta", "v778-pm8998s10", "v779-pm8998s13", "v780-pmi8998ibb", "v781-pmi8998lab", "v782-pmi8998triled")
+    elif args.mode == "v783-pmi8998hap":
+        modes = ("v783-pmi8998hap",)
+    elif args.mode == "v783-all":
+        modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash", "v755-batif", "v756-dcin", "v757-chgr", "v758-rradc", "v759-pon", "v760-pdphy", "v761-wled", "v762-lpg", "v763-qnovo", "v764-misc", "v765-pmipon", "v766-smbmisc", "v767-otg", "v768-pm8005gpio", "v769-adctm", "v770-lpglut", "v771-fgmemif", "v772-fgbattsoc", "v773-fgbattinfo", "v774-pm8005s1", "v775-pm8005ta", "v776-pmi8998ta", "v777-pm8998ta", "v778-pm8998s10", "v779-pm8998s13", "v780-pmi8998ibb", "v781-pmi8998lab", "v782-pmi8998triled", "v783-pmi8998hap")
     else:
         modes = (args.mode,)
     if args.v744:
@@ -11266,6 +11477,11 @@ def main(argv: list[str] | None = None) -> int:
             modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash", "v755-batif", "v756-dcin", "v757-chgr", "v758-rradc", "v759-pon", "v760-pdphy", "v761-wled", "v762-lpg", "v763-qnovo", "v764-misc", "v765-pmipon", "v766-smbmisc", "v767-otg", "v768-pm8005gpio", "v769-adctm", "v770-lpglut", "v771-fgmemif", "v772-fgbattsoc", "v773-fgbattinfo", "v774-pm8005s1", "v775-pm8005ta", "v776-pmi8998ta", "v777-pm8998ta", "v778-pm8998s10", "v779-pm8998s13", "v780-pmi8998ibb", "v781-pmi8998lab", "v782-pmi8998triled")
         elif "v782-pmi8998triled" not in modes:
             modes = tuple(list(modes) + ["v782-pmi8998triled"])
+    if args.v783:
+        if args.mode == "both":
+            modes = ("v740-periph", "ux-turbo", "v741", "v742-tsens", "v743-cpufreq", "v744-pwrtele", "v745-pmicrtc", "v746-vreg", "v747-pmicgpio", "v748-vadc", "v749-tempalarm", "v750-coincell", "v751-revid", "v752-bcl", "v753-typec", "v754-flash", "v755-batif", "v756-dcin", "v757-chgr", "v758-rradc", "v759-pon", "v760-pdphy", "v761-wled", "v762-lpg", "v763-qnovo", "v764-misc", "v765-pmipon", "v766-smbmisc", "v767-otg", "v768-pm8005gpio", "v769-adctm", "v770-lpglut", "v771-fgmemif", "v772-fgbattsoc", "v773-fgbattinfo", "v774-pm8005s1", "v775-pm8005ta", "v776-pmi8998ta", "v777-pm8998ta", "v778-pm8998s10", "v779-pm8998s13", "v780-pmi8998ibb", "v781-pmi8998lab", "v782-pmi8998triled", "v783-pmi8998hap")
+        elif "v783-pmi8998hap" not in modes:
+            modes = tuple(list(modes) + ["v783-pmi8998hap"])
     quiet_targets = tuple(t.strip() for t in args.quiet_targets.split(",") if t.strip())
     raw_bytes = log_path.read_bytes()
 
@@ -11340,6 +11556,7 @@ def main(argv: list[str] | None = None) -> int:
         allow_v780_pmi8998ibb_bypass=args.allow_v780_pmi8998ibb_bypass,
         allow_v781_pmi8998lab_bypass=args.allow_v781_pmi8998lab_bypass,
         allow_v782_pmi8998triled_bypass=args.allow_v782_pmi8998triled_bypass,
+        allow_v783_pmi8998hap_bypass=args.allow_v783_pmi8998hap_bypass,
     )
 
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
