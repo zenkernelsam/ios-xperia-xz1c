@@ -43,7 +43,7 @@ diff --git a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPe
 +	return sweet_spmi_read_ppid(ppid, off, out);
 +}
  
-@@ -6317,7 +6326,53 @@
+@@ -6317,7 +6326,155 @@
  {
  	return kIOReturnUnsupported;
  }
@@ -94,10 +94,112 @@ diff --git a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPe
 +	}
 +}
 +
++bool
++LilacPmicPm8998S13Service::initService(bool spmi_ready, bool enabled)
++{
++	if (!IOService::init()) return false;
++	fSpmiReady = spmi_ready;
++	fOps.spmi_read = lilac_v779_pm8998s13_spmi_read;
++	fLoop = nullptr;
++	fTimer = nullptr;
++	fRunning = false;
++	fFirstErrorLogged = false;
++	lilac_v779_pm8998s13_init(&fState, enabled);
++	setName("pmic-pm8998s13-observer");
++	setProperty("compatible", "qcom,pm8998-s13-observer");
++	setProperty("first-poll-ms", (uint32_t)LILAC_V779_PM8998S13_FIRST_POLL_MS, 32);
++	setProperty("poll-ms", (uint32_t)LILAC_V779_PM8998S13_POLL_MS, 32);
++	if (fState.bypassed) {
++		char line[LILAC_V779_PM8998S13_LINE_MAX];
++		(void)lilac_v779_pm8998s13_format_line(&fState, line);
++		IOLog("%s\n", line);
++	}
++	publishProperties();
++	return true;
++}
++
++bool
++LilacPmicPm8998S13Service::start(IOService *provider)
++{
++	if (!IOService::start(provider)) return false;
++	if (fState.bypassed || fState.stopped || !fSpmiReady) return true;
++	fLoop = IOWorkLoop::workLoop();
++	fTimer = IOTimerEventSource::timerEventSource(this, &LilacPmicPm8998S13Service::timerFired);
++	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
++		fRunning = true;
++		fTimer->setTimeoutMS(LILAC_V779_PM8998S13_FIRST_POLL_MS);
++	}
++	return true;
++}
++
++void
++LilacPmicPm8998S13Service::timerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	auto *self = OSDynamicCast(LilacPmicPm8998S13Service, owner);
++	if (!self || !self->fRunning) return;
++	auto rc = lilac_v779_pm8998s13_poll_step(&self->fState, &self->fOps, nullptr);
++	char line[LILAC_V779_PM8998S13_LINE_MAX];
++	if (rc == LILAC_V779_PM8998S13_OK) {
++		self->publishProperties();
++		if (lilac_v779_pm8998s13_should_log(&self->fState)) {
++			(void)lilac_v779_pm8998s13_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V779_PM8998S13_NO_VALID) {
++		self->publishProperties();
++		if (!self->fFirstErrorLogged) {
++			self->fFirstErrorLogged = true;
++			(void)lilac_v779_pm8998s13_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	} else if (rc == LILAC_V779_PM8998S13_STOPPED) {
++		self->fRunning = false;
++		self->publishProperties();
++		(void)lilac_v779_pm8998s13_format_line(&self->fState, line);
++		IOLog("%s\n", line);
++		return;
++	}
++	sender->setTimeoutMS(LILAC_V779_PM8998S13_POLL_MS);
++}
++
++IOReturn
++LilacPmicPm8998S13Service::stopPolling(OSObject *owner, void *, void *, void *, void *)
++{
++	auto *self = OSDynamicCast(LilacPmicPm8998S13Service, owner);
++	if (!self) return kIOReturnBadArgument;
++	self->fRunning = false;
++	if (self->fTimer) { self->fTimer->cancelTimeout(); self->fTimer->disable(); }
++	return kIOReturnSuccess;
++}
++
++void
++LilacPmicPm8998S13Service::stop(IOService *provider)
++{
++	if (fLoop && fTimer) {
++		(void)fLoop->runAction(&LilacPmicPm8998S13Service::stopPolling, this);
++		fLoop->removeEventSource(fTimer);
++	}
++	IOService::stop(provider);
++}
++
++void
++LilacPmicPm8998S13Service::free(void)
++{
++	OSSafeReleaseNULL(fTimer);
++	OSSafeReleaseNULL(fLoop);
++	IOService::free();
++}
++
++IOReturn
++LilacPmicPm8998S13Service::setProperties(OSObject *)
++{
++	return kIOReturnUnsupported;
++}
++
  static bool g_lilac_v740_periph_attached;
  
  extern void lilac_v740_periph_services_attach(IOService *expert);
-@@ -6901,12 +6910,26 @@
+@@ -6901,12 +7012,26 @@
  			pms10->release();
  		}
  	}
