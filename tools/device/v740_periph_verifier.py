@@ -25,6 +25,13 @@ from typing import Any
 
 SCHEMA_VERSION = 1
 LILAC_SMB2_HARD_ERROR_MASK = 0x73
+# PMI8998 SMB2 BATTERY_CHARGER_STATUS_2_REG (0x1007):
+#   BIT7 (0x80) = ICL_LIM (benign USB input-current limit),
+#   BIT6 (0x40) = SFT_EXPIRE (hardware charge safety timer expiry after idle USB Fastboot),
+#   BIT5 (0x20) = BAT_OV, BIT4 (0x10) = TERM_MISSING, BIT1 (0x02) = TOO_HOT, BIT0 (0x01) = TOO_COLD.
+LILAC_SMB2_SFT_EXPIRE_BIT = 0x40
+LILAC_SMB2_USB_SFT_EXPIRE_ST2 = 0xC0  # ICL_LIM (0x80) | SFT_EXPIRE (0x40)
+LILAC_SMB2_FATAL_ERROR_MASK = LILAC_SMB2_HARD_ERROR_MASK & ~LILAC_SMB2_SFT_EXPIRE_BIT  # 0x33
 DEFAULT_MAX_LINE_BYTES = 180
 QUIET_STUB_MAX_LINE_BYTES = 120
 V741_BL_MIN_DUTY = 16
@@ -7352,6 +7359,7 @@ def check_pwrtele_v744(
     """Verify v744 F1 PM8998 PON + PMI8998 SMB2/FG3 read-only SPMI Observer telemetry."""
     evidence: list[dict[str, Any]] = []
     regressions: list[str] = []
+    warnings: list[str] = []
 
     pwr_registered: bool | None = None
     cmdline_bypass = False
@@ -7364,6 +7372,22 @@ def check_pwrtele_v744(
     prev_poll = 0
     inv_total = 0
     oob_total = 0
+    smb2_sft_exp_warnings = 0
+
+    chgr_sft_exp_corroborated = False
+    chgr_thermal_or_fatal = False
+    for _, text, _ in boot_lines:
+        if "SWEET CHGR V757:" not in text:
+            continue
+        m_chgr = RE_CHGR_V757_OK.search(text)
+        if not m_chgr:
+            continue
+        c_temp = m_chgr.group(6)
+        c_err = m_chgr.group(7)
+        if c_temp in ("hot", "cold") or c_err in ("bat_ov", "term_miss"):
+            chgr_thermal_or_fatal = True
+        elif c_err == "sft_exp" and c_temp == "ok":
+            chgr_sft_exp_corroborated = True
 
     for line_no, text, raw_line in boot_lines:
         m_reg = RE_PERIPH_V740.search(text)
@@ -7473,9 +7497,32 @@ def check_pwrtele_v744(
             rec.update(smb2_st1=st1, smb2_st2=st2, smb2_st3=st3, smb2_st4=st4,
                        smb2_st7=st7, smb2_cfg2=cfg2, usbin_rt=usbin)
             if st2 & LILAC_SMB2_HARD_ERROR_MASK:
-                regressions.append(
-                    f"SWEET PWRTELE V744 SMB2 hard error st2=0x{st2:02x} at line {line_no}"
+                fatal_bits = st2 & LILAC_SMB2_FATAL_ERROR_MASK
+                is_benign_sft_exp = (
+                    fatal_bits == 0
+                    and not chgr_thermal_or_fatal
+                    and (
+                        st2 == LILAC_SMB2_USB_SFT_EXPIRE_ST2
+                        or (
+                            (st2 & LILAC_SMB2_HARD_ERROR_MASK) == LILAC_SMB2_SFT_EXPIRE_BIT
+                            and chgr_sft_exp_corroborated
+                        )
+                    )
                 )
+                if is_benign_sft_exp:
+                    smb2_sft_exp_warnings += 1
+                    corr = (
+                        "corroborated by CHGR V757 err=sft_exp temp=ok"
+                        if chgr_sft_exp_corroborated
+                        else "standard overnight USB charge-safety-timer expiry mask"
+                    )
+                    warnings.append(
+                        f"SWEET PWRTELE V744 SMB2 non-fatal SFT_EXPIRE st2=0x{st2:02x} ({corr}) at line {line_no}"
+                    )
+                else:
+                    regressions.append(
+                        f"SWEET PWRTELE V744 SMB2 hard error st2=0x{st2:02x} at line {line_no}"
+                    )
 
         if fg_valid:
             soc = int(m_ok.group(15))
@@ -7560,9 +7607,12 @@ def check_pwrtele_v744(
             "max_poll": prev_poll,
             "max_line_bytes_seen": max_line_seen,
             "over_limit_lines": over_limit_lines,
+            "smb2_sft_exp_warnings": smb2_sft_exp_warnings,
+            "smb2_sft_exp_corroborated": chgr_sft_exp_corroborated,
             "last_sample": ok_samples[-1] if ok_samples else None,
         },
         "evidence": evidence,
+        "warnings": warnings,
         "regressions": regressions,
     }
 

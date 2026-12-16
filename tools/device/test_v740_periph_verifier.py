@@ -1098,6 +1098,71 @@ class TestV740PeriphVerifier(unittest.TestCase):
             "PASS",
         )
 
+    def test_57b_v744_pwrtele_smb2_sft_exp_nonfatal_and_fatal_masks(self) -> None:
+        # 1) st2=0xc0 (ICL_LIM | SFT_EXPIRE) corroborated by CHGR V757 err=sft_exp temp=ok -> PASS with non-fatal warning
+        lines_corr = make_golden_v740_lines()[:-1] + [
+            "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=47/c0/00/00/00/c3 u=10 fg=na p=1",
+            "SWEET CHGR V757: ok=1 ptype=02 psub=61 rt=01 st=47/disable temp=ok err=sft_exp en=0 fcc=800mA fv=4350mV p=1 d=0",
+            make_golden_v740_lines()[-1],
+        ]
+        rep_corr = verifier.verify_log_bytes(to_bytes(lines_corr), modes=("v744-pwrtele",))
+        self.assertEqual(rep_corr["verdict"], "PASS", rep_corr["regressions"])
+        chk_corr = rep_corr["checks"]["pwrtele_v744"]
+        self.assertEqual(chk_corr["metrics"]["smb2_sft_exp_warnings"], 1)
+        self.assertTrue(chk_corr["metrics"]["smb2_sft_exp_corroborated"])
+        self.assertEqual(len(chk_corr["warnings"]), 1)
+        self.assertIn("non-fatal SFT_EXPIRE st2=0xc0", chk_corr["warnings"][0])
+
+        # 2) st2=0xc0 alone (standard overnight USB charge-safety-timer expiry mask, no CHGR V757 lines) -> PASS with warning
+        lines_c0 = make_golden_v740_lines()[:-1] + [
+            "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=47/c0/00/00/00/c3 u=10 fg=na p=1",
+            make_golden_v740_lines()[-1],
+        ]
+        rep_c0 = verifier.verify_log_bytes(to_bytes(lines_c0), modes=("v744-pwrtele",))
+        self.assertEqual(rep_c0["verdict"], "PASS", rep_c0["regressions"])
+        chk_c0 = rep_c0["checks"]["pwrtele_v744"]
+        self.assertEqual(chk_c0["metrics"]["smb2_sft_exp_warnings"], 1)
+        self.assertFalse(chk_c0["metrics"]["smb2_sft_exp_corroborated"])
+
+        # 3) st2=0x40 (SFT_EXPIRE only) corroborated by CHGR V757 err=sft_exp temp=ok -> PASS with warning
+        lines_40_corr = make_golden_v740_lines()[:-1] + [
+            "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=47/40/00/00/00/c3 u=10 fg=na p=1",
+            "SWEET CHGR V757: ok=1 ptype=02 psub=61 rt=01 st=47/disable temp=ok err=sft_exp en=0 fcc=800mA fv=4350mV p=1 d=0",
+            make_golden_v740_lines()[-1],
+        ]
+        rep_40_corr = verifier.verify_log_bytes(to_bytes(lines_40_corr), modes=("v744-pwrtele",))
+        self.assertEqual(rep_40_corr["verdict"], "PASS", rep_40_corr["regressions"])
+        self.assertEqual(rep_40_corr["checks"]["pwrtele_v744"]["metrics"]["smb2_sft_exp_warnings"], 1)
+
+        # 4) st2=0xc0 when CHGR V757 reports thermal fault (temp=hot) or fatal err (bat_ov) -> MUST FAIL
+        for desc, chgr_line in (
+            ("temp_hot", "SWEET CHGR V757: ok=1 ptype=02 psub=61 rt=01 st=47/disable temp=hot err=sft_exp en=0 fcc=800mA fv=4350mV p=1 d=0"),
+            ("err_bat_ov", "SWEET CHGR V757: ok=1 ptype=02 psub=61 rt=01 st=47/disable temp=ok err=bat_ov en=0 fcc=800mA fv=4350mV p=1 d=0"),
+        ):
+            with self.subTest(desc=desc):
+                lines_bad_chgr = make_golden_v740_lines()[:-1] + [
+                    "SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=47/c0/00/00/00/c3 u=10 fg=na p=1",
+                    chgr_line,
+                    make_golden_v740_lines()[-1],
+                ]
+                rep_bad = verifier.verify_log_bytes(to_bytes(lines_bad_chgr), modes=("v744-pwrtele",))
+                self.assertEqual(rep_bad["verdict"], "FAIL")
+
+        # 5) Fatal SMB2 error masks (TOO_COLD 0x01, TOO_HOT 0x02, TERM_MISSING 0x10, BAT_OV 0x20, or combined with 0xc0) -> MUST FAIL
+        for st2_hex in ("01", "02", "10", "20", "c1", "c2", "d0", "e0", "73"):
+            with self.subTest(st2=st2_hex):
+                lines_fatal = make_golden_v740_lines()[:-1] + [
+                    f"SWEET PWRTELE V744: ok=1 m=3 pon=0x03/0x00/0x06 smb=47/{st2_hex}/00/00/00/c3 u=10 fg=na p=1",
+                    "SWEET CHGR V757: ok=1 ptype=02 psub=61 rt=01 st=47/disable temp=ok err=sft_exp en=0 fcc=800mA fv=4350mV p=1 d=0",
+                    make_golden_v740_lines()[-1],
+                ]
+                rep_fatal = verifier.verify_log_bytes(to_bytes(lines_fatal), modes=("v744-pwrtele",))
+                self.assertEqual(rep_fatal["verdict"], "FAIL")
+                self.assertTrue(
+                    any(f"SMB2 hard error st2=0x{st2_hex}" in r for r in rep_fatal["regressions"]),
+                    rep_fatal["regressions"],
+                )
+
     def test_58_v744_cli_modes_and_v744_shorthand(self) -> None:
         base = [
             (
