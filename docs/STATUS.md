@@ -12,13 +12,13 @@
 | 项目 | 已认证状态 / 精确标识 |
 | --- | --- |
 | **目标硬件** | Sony Xperia XZ1 Compact (`lilac`, `-s BH905ND69G`, `COM17`) |
-| **三端同步基线** | Windows `D:\Desktop\Git\ios-xperia-xz1c` == `origin/main` == Mac `ciscohe@CiscoMac.local:/Users/ciscohe/Desktop/ios-xperia-xz1c`（Mac `~/xnu-autobuild.pause` `107 B` 保持存在） |
+| **三端同步基线** | Windows `D:\Desktop\Git\ios-xperia-xz1c` == `origin/main` == Mac `ciscohe@CiscoMac.local:/Users/ciscohe/Desktop/ios-xperia-xz1c`（Wave 45 认证基线 `5e337f22762031b1197a6321085dd9f7d1c4f3bc`，Wave 46 Phase A `6963a54ad9d3257b70f578e6dabb6bb0e364db24`；Mac `~/xnu-autobuild.pause` `107 B` 保持存在） |
 | **实机连续认证连胜** | **150/150** 轮零 `test4` 挂死、4-phase PON `0x06` `FASTBOOT_HEALTHY`、`dropped=0`（USB 稳健加固飞行路径 + `ResetSonyUsbPort` 零拔插自愈全闭环） |
 | **已点亮外设数** | **49/49** 实机认证（`SWEET PERIPH V740:` 30 标志 + `SWEET PERIPH V740B: pm8005gpio=1 adctm=1 lpglut=1 fgmemif=1 fgbattsoc=1 fgbattinfo=1 pm8005s1=1 pm8005ta=1 pmi8998ta=1 pm8998ta=1 pm8998s10=1 pm8998s13=1 pmi8998ibb=1 pmi8998lab=1 pmi8998triled=1 pmi8998hap=1 pm8998gpio2=1 pm8998gpio7=1 pm8998gpio8=1`） |
 | **已认证用户态 Ramdisk** | `build/gallium-m16-r18-stage7-20261216/ram-r18-stage7/glram.zblob`（`4,860,113 B`，SHA-256 `4ef4a5d6c691a5648e5adbfbf5c698c4f6737d982d1c352178121bde2dfcab70`，Win==Mac 验证，Lock Screen 布局修复 Phase A+B 实机认证 + Gallium/Freedreno FD540 `M6 RT 77/77` ZERO FALLBACK + `IR3 CACHE` 100% 热命中） |
 | **无停顿生产 Shim** | `build/shim-prod-no-stall-20261213/Image.gz-dtb`（`499,105 B`，SHA-256 `8605fe164bd368d6978323ce3994498d9ea0f9eda5a67792d24748e90cb590ae`，`ABS64=0`，移除 52s/12s stall，恢复零拔插背靠背无人值守飞行） |
 | **冻结底层约束** | `SweetGPU.cpp` SHA-256 `aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157`、`1,107` 冻结 `.o`、`xnu/lilac-current.patch`、`gpu/sweetgl/{eagl,sweetgl}.c` 零改动；`tools/validate_current.py` `rc=0` |
-| **当前状态** | **无阻断** — **Wave 46 (`v787`, PM8998 GPIO 9 `gpio@c800`, `SID 0`, `PPID 0x0C8`, `50/50` `pm8998gpio9=1`, `writes=0`)** Phase A 就绪（`kernel.v787.macho` `6077acd7...`, WSL+Mac ASan/UBSan `515/515 PASS`, Python `487/487 PASS`, 3 套 Phase B 包已预打包且 `BH905ND69G` 处于 `IDLE_FASTBOOT`）；**Wave 45 (`v786`, `49/49`)** 实机认证 `3/3 PASS`（**150/150** 连胜） |
+| **当前状态（2026-12-18 迁移整理快照）** | **Wave 45 (`v786`, `49/49`)** 已实机认证 `3/3 PASS`（**150/150** 连胜，`5e337f22...`）。**Wave 46 (`v787`, PM8998 GPIO 9 `gpio@c800`, `SID 0`, `PPID 0x0C8`, `50/50` `pm8998gpio9=1`, `writes=0`)** Phase A 就绪（`6963a54a...`, `kernel.v787.macho` `21,445,000 B` `6077acd7...`, WSL+Mac ASan/UBSan `515/515 PASS`, Python `487/487 PASS`），但 Phase B 触发 **2 次 `no_debug_cdc` 熔断**（`_relay/LOCK.json = NEEDS_CLEAN_FASTBOOT_REBOOT`, `holder="circuit-breaker"`）：`r1` (`bd99c3fcfae06c69`) 与 `ResetSonyUsbPort` (`2026-12-17 04:05:52`, `rc=0`) 复位后的 `r1b` (`a3b98b62c095913d`) 均 `xperable_rc=0`/`boot_once_rc=0` 但 `90s` 零串口字节超时；离线法医审计已排除 DTS/补丁/Mach-O 结构缺陷，待物理重启或 `v786` A/B 对照定位；F2 (`01c5df07c9e81d7e`) 与 F3 (`2f7c2d621ee061c2`) 未使用 |
 
 ## 2. 已认证 Wave 里程碑汇总（Wave 1 – Wave 45）
 
