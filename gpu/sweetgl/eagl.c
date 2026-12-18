@@ -73,6 +73,7 @@ struct sgl_render_state {
     int n_fbfetch_shaders_;
     GLint fbfetch_sampler_[PROG_MAX], fbfetch_scale_[PROG_MAX];
     bool fbfetch_pending_;
+    GLsync pending_sync_;
 };
 static struct sgl_render_state *sgl_state_create(void)
 {
@@ -1529,7 +1530,29 @@ sgl_Flush(void *rctx)
 {
 	SGL_CUR(rctx);
 	uint64_t t0 = mach_absolute_time();
-	glFinish();
+	struct sgl_render_state *st = SGL_STATE;
+	GLsync prev = st ? st->pending_sync_ : NULL;
+	if (st) {
+		st->pending_sync_ = NULL;
+	}
+	GLsync cur = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+	if (cur != NULL) {
+		glFlush();
+		if (prev != NULL) {
+			(void)glClientWaitSync(prev, 0, 2000000000ull);
+			glDeleteSync(prev);
+		}
+		if (st) {
+			st->pending_sync_ = cur;
+		} else {
+			glDeleteSync(cur);
+		}
+	} else {
+		if (prev != NULL) {
+			glDeleteSync(prev);
+		}
+		glFinish();
+	}
 	flush_stats(t0, mach_absolute_time());
 }
 
@@ -1539,6 +1562,12 @@ sgl_FinishObjectAPPLE(void *rctx, GLenum object, GLint name)
 	(void)object;
 	(void)name;
 	SGL_CUR(rctx);
+	struct sgl_render_state *st = SGL_STATE;
+	if (st && st->pending_sync_ != NULL) {
+		GLsync s = st->pending_sync_;
+		st->pending_sync_ = NULL;
+		glDeleteSync(s);
+	}
 	glFinish();
 }
 
@@ -1548,7 +1577,15 @@ sgl_TestObjectAPPLE(void *rctx, GLenum object, GLuint name)
 	(void)object;
 	(void)name;
 	SGL_CUR(rctx);
-	glFinish();
+	struct sgl_render_state *st = SGL_STATE;
+	if (st && st->pending_sync_ != NULL) {
+		GLenum r = glClientWaitSync(st->pending_sync_, 0, 0);
+		if (r == GL_TIMEOUT_EXPIRED) {
+			return GL_FALSE;
+		}
+		glDeleteSync(st->pending_sync_);
+		st->pending_sync_ = NULL;
+	}
 	return GL_TRUE;
 }
 

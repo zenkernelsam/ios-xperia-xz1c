@@ -1,0 +1,113 @@
+{
+  "f2": {
+    "token": "c91cdb1e41487e59",
+    "scenario": "stage7-apps-round2",
+    "dropped": 0,
+    "panic_count": 0,
+    "reset_to_fastboot_s": 7.59,
+    "graceful_pon06_return": true,
+    "fastboot_returned": true,
+    "ui_selftest_rc": 0,
+    "ui_selftest_stdout": null,
+    "ui_selftest_tail": null,
+    "ui_selftest_json": null,
+    "pm8998gpio9_found": true,
+    "gpu_fault_lines": [
+      "SWEET GPU: CP ME_CNTL=0 RBBM=0x1 HW_FAULT=0",
+      "SWEET GPU: SMMU fault SID=0 GFSR=0 CBFRSYNRA0=0"
+    ],
+    "flush_windows_total": 20,
+    "flush_windows_active": 17,
+    "active_flushes_s_range": [
+      2.0,
+      10.1
+    ],
+    "active_finish_avg_us_range": [
+      21,
+      32215
+    ],
+    "active_finish_avg_us_median": 7199,
+    "active_finish_max_us_overall": 139520,
+    "active_between_us_range": [
+      67776,
+      506866
+    ],
+    "verbatim_flushes": [
+      "|backboardd| sweetgl: 0.1 flushes/s, finish avg 4415 us max 12539 us, between 6857708 us",
+      "|backboardd| sweetgl: 0.3 flushes/s, finish avg 35 us max 216 us, between 3058485 us",
+      "|backboardd| sweetgl: 0.1 flushes/s, finish avg 27 us max 34 us, between 14528253 us",
+      "|backboardd| sweetgl: 7.6 flushes/s, finish avg 153 us max 9922 us, between 131613 us",
+      "|backboardd| sweetgl: 9.9 flushes/s, finish avg 14463 us max 112677 us, between 86736 us",
+      "|backboardd| sweetgl: 10.0 flushes/s, finish avg 32215 us max 112471 us, between 67776 us",
+      "|backboardd| sweetgl: 10.1 flushes/s, finish avg 30680 us max 139520 us, between 68718 us",
+      "|backboardd| sweetgl: 9.5 flushes/s, finish avg 21886 us max 137398 us, between 83722 us",
+      "|backboardd| sweetgl: 10.0 flushes/s, finish avg 28 us max 72 us, between 100447 us",
+      "|backboardd| sweetgl: 9.7 flushes/s, finish avg 24 us max 77 us, between 102580 us",
+      "|backboardd| sweetgl: 6.1 flushes/s, finish avg 4786 us max 63370 us, between 159487 us",
+      "|backboardd| sweetgl: 4.9 flushes/s, finish avg 7199 us max 32431 us, between 195479 us",
+      "|backboardd| sweetgl: 2.0 flushes/s, finish avg 21 us max 57 us, between 506866 us",
+      "|backboardd| sweetgl: 7.7 flushes/s, finish avg 23 us max 63 us, between 130227 us",
+      "|backboardd| sweetgl: 10.0 flushes/s, finish avg 22 us max 77 us, between 99985 us",
+      "|backboardd| sweetgl: 9.9 flushes/s, finish avg 9832 us max 68898 us, between 90773 us",
+      "|backboardd| sweetgl: 10.1 flushes/s, finish avg 16455 us max 80921 us, between 82918 us",
+      "|backboardd| sweetgl: 10.1 flushes/s, finish avg 15234 us max 79621 us, between 83796 us",
+      "|backboardd| sweetgl: 10.0 flushes/s, finish avg 11518 us max 80063 us, between 88663 us",
+      "|backboardd| sweetgl: 10.0 flushes/s, finish avg 24 us max 82 us, between 99813 us"
+    ]
+  },
+  "f3": {
+    "token": "79229559f16f971a",
+    "scenario": "display-sleep-wake",
+    "dropped": 0,
+    "panic_count": 0,
+    "reset_to_fastboot_s": 7.17,
+    "graceful_pon06_return": true,
+    "fastboot_returned": true,
+    "ui_selftest_rc": 0,
+    "ui_selftest_stdout": null,
+    "ui_selftest_tail": null,
+    "ui_selftest_json": null,
+    "pm8998gpio9_found": true,
+    "gpu_fault_lines": [
+      "SWEET GPU: CP ME_CNTL=0 RBBM=0x1 HW_FAULT=0",
+      "SWEET GPU: SMMU fault SID=0 GFSR=0 CBFRSYNRA0=0"
+    ],
+    "flush_windows_total": 19,
+    "flush_windows_active": 15,
+    "active_flushes_s_range": [
+      5.2,
+      10.1
+    ],
+    "active_finish_avg_us_range": [
+      21,
+      18262
+    ],
+    "active_finish_avg_us_median": 6457,
+    "active_finish_max_us_overall": 108367,
+    "active_between_us_range": [
+      82161,
+      187242
+    ],
+    "verbatim_flushes": [
+      "|backboardd| sweetgl: 0.1 flushes/s, finish avg 8174 us max 16227 us, between 7141103 us",
+      "|backboardd| sweetgl: 0.4 flushes/s, finish avg 761 us max 9970 us, between 2737836 us",
+      "|backboardd| sweetgl: 0.1 flushes/s, finish avg 13 us max 13 us, between 12462275 us",
+      "|backboardd| sweetgl: 0.0 flushes/s, finish avg 44 us max 44 us, between 29328292 us",
+      "|backboardd| sweetgl: 7.6 flushes/s, finish avg 162 us max 10582 us, between 130757 us",
+      "|backboardd| sweetgl: 9.8 flushes/s, finish avg 7728 us max 108007 us, between 94263 us",
+      "|backboardd| sweetgl: 10.1 flushes/s, finish avg 16862 us max 108367 us, between 82161 us",
+      "|backboardd| sweetgl: 9.8 flushes/s, finish avg 15124 us max 71160 us, between 86489 us",
+      "|backboardd| sweetgl: 10.1 flushes/s, finish avg 9869 us max 74522 us, between 89568 us",
+      "|backboardd| sweetgl: 10.0 flushes/s, finish avg 57 us max 3463 us, between 99949 us",
+      "|backboardd| sweetgl: 10.0 flushes/s, finish avg 22 us max 55 us, between 99969 us",
+      "|backboardd| sweetgl: 5.2 flushes/s, finish avg 5678 us max 63489 us, between 187242 us",
+      "|backboardd| sweetgl: 9.0 flushes/s, finish avg 6457 us max 67149 us, between 104866 us",
+      "|backboardd| sweetgl: 9.9 flushes/s, finish avg 18262 us max 81473 us, between 82329 us",
+      "|backboardd| sweetgl: 10.1 flushes/s, finish avg 2680 us max 63494 us, between 96707 us",
+      "|backboardd| sweetgl: 10.0 flushes/s, finish avg 22 us max 49 us, between 99983 us",
+      "|backboardd| sweetgl: 9.9 flushes/s, finish avg 21 us max 42 us, between 100762 us",
+      "|backboardd| sweetgl: 10.1 flushes/s, finish avg 15199 us max 68776 us, between 83992 us",
+      "|backboardd| sweetgl: 10.1 flushes/s, finish avg 13622 us max 71648 us, between 85431 us"
+    ]
+  }
+}
