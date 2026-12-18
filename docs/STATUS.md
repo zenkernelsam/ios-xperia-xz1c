@@ -7,18 +7,18 @@
 > - 静态红线与零记忆模板：`_relay/SUBAGENT.md`（根目录入口：`SUBAGENT.md`）
 > - **Wave 1–28 全量原始历史日志归档（原字节保留）**: [docs/archive/20261213/STATUS-waves-1-to-28-archive.md](archive/20261213/STATUS-waves-1-to-28-archive.md)（`378,636 B`，SHA-256 `53d81dcaedb70f71a47d72aad6704162ba4be1416b745e19cbf7e81d94ed4489`）
 
-## 1. 当前已认证基线（2026-12-17）
+## 1. 当前已认证基线（2026-12-18）
 
 | 项目 | 已认证状态 / 精确标识 |
 | --- | --- |
 | **目标硬件** | Sony Xperia XZ1 Compact (`lilac`, `-s BH905ND69G`, `COM17`) |
 | **三端同步基线** | Windows `D:\Desktop\Git\ios-xperia-xz1c` == `origin/main` == Mac `ciscohe@CiscoMac.local:/Users/ciscohe/Desktop/ios-xperia-xz1c`（Wave 45 认证基线 `5e337f22762031b1197a6321085dd9f7d1c4f3bc`，Wave 46 Phase A `6963a54ad9d3257b70f578e6dabb6bb0e364db24`；Mac `~/xnu-autobuild.pause` `107 B` 保持存在） |
-| **实机连续认证连胜** | **150/150** 轮零 `test4` 挂死、4-phase PON `0x06` `FASTBOOT_HEALTHY`、`dropped=0`（USB 稳健加固飞行路径 + `ResetSonyUsbPort` 零拔插自愈全闭环） |
-| **已点亮外设数** | **49/49** 实机认证（`SWEET PERIPH V740:` 30 标志 + `SWEET PERIPH V740B: pm8005gpio=1 adctm=1 lpglut=1 fgmemif=1 fgbattsoc=1 fgbattinfo=1 pm8005s1=1 pm8005ta=1 pmi8998ta=1 pm8998ta=1 pm8998s10=1 pm8998s13=1 pmi8998ibb=1 pmi8998lab=1 pmi8998triled=1 pmi8998hap=1 pm8998gpio2=1 pm8998gpio7=1 pm8998gpio8=1`） |
+| **实机连续认证连胜** | **153/153** 轮零 `test4` 挂死、4-phase PON `0x06` `FASTBOOT_HEALTHY`、`dropped=0`（USB 稳健加固飞行路径 + `ResetSonyUsbPort` 零拔插自愈全闭环） |
+| **已点亮外设数** | **50/50** 里程碑实机认证（`SWEET PERIPH V740:` 30 标志 + `SWEET PERIPH V740B:` 19 标志 + `SWEET PERIPH V740C: pm8998gpio9=1`） |
 | **已认证用户态 Ramdisk** | `build/gallium-m16-r18-stage7-20261216/ram-r18-stage7/glram.zblob`（`4,860,113 B`，SHA-256 `4ef4a5d6c691a5648e5adbfbf5c698c4f6737d982d1c352178121bde2dfcab70`，Win==Mac 验证，Lock Screen 布局修复 Phase A+B 实机认证 + Gallium/Freedreno FD540 `M6 RT 77/77` ZERO FALLBACK + `IR3 CACHE` 100% 热命中） |
 | **无停顿生产 Shim** | `build/shim-prod-no-stall-20261213/Image.gz-dtb`（`499,105 B`，SHA-256 `8605fe164bd368d6978323ce3994498d9ea0f9eda5a67792d24748e90cb590ae`，`ABS64=0`，移除 52s/12s stall，恢复零拔插背靠背无人值守飞行） |
 | **冻结底层约束** | `SweetGPU.cpp` SHA-256 `aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157`、`1,107` 冻结 `.o`、`xnu/lilac-current.patch`、`gpu/sweetgl/{eagl,sweetgl}.c` 零改动；`tools/validate_current.py` `rc=0` |
-| **当前状态（2026-12-18 迁移整理快照）** | **Wave 45 (`v786`, `49/49`)** 已实机认证 `3/3 PASS`（**150/150** 连胜，`5e337f22...`）。**Wave 46 (`v787`, PM8998 GPIO 9 `gpio@c800`, `SID 0`, `PPID 0x0C8`, `50/50` `pm8998gpio9=1`, `writes=0`)** Phase A 就绪（`6963a54a...`, `kernel.v787.macho` `21,445,000 B` `6077acd7...`, WSL+Mac ASan/UBSan `515/515 PASS`, Python `487/487 PASS`），但 Phase B 触发 **2 次 `no_debug_cdc` 熔断**（`_relay/LOCK.json = NEEDS_CLEAN_FASTBOOT_REBOOT`, `holder="circuit-breaker"`）：`r1` (`bd99c3fcfae06c69`) 与 `ResetSonyUsbPort` (`2026-12-17 04:05:52`, `rc=0`) 复位后的 `r1b` (`a3b98b62c095913d`) 均 `xperable_rc=0`/`boot_once_rc=0` 但 `90s` 零串口字节超时；离线法医审计已排除 DTS/补丁/Mach-O 结构缺陷，待物理重启或 `v786` A/B 对照定位；F2 (`01c5df07c9e81d7e`) 与 F3 (`2f7c2d621ee061c2`) 未使用 |
+| **当前状态（2026-12-18）** | **Wave 46 `v787b` (`50/50` 里程碑，PM8998 GPIO 9 `gpio@c800`, `SID 0`, `PPID 0x0C8`, `pm8998gpio9=1`, `writes=0`)** **实机认证 `3/3 PASS`（153/153 连胜）**！零 `__DATA_CONST` 溢页重构（共享 `LilacPmicPm8998Gpio8Service` 实例/定时器，无独立 `IOService` 子类/vtable/`OSMetaClass`/`kalloc_type` 槽）：`kernel.v787b.macho` `21,422,864 B` (`b53c2de6...`, `__DATA_CONST=0x124000`, `__TEXT_EXEC=0xfffffff00729c000`, `UNDEF=0`, `0/1,107` 冻结 `.o`)。F1 `50bcac5769742601` (`ramcpu`, `PON 0x06 6.89s`), F2 `827c4e62f27e89d8` (`stage7-apps-round2`, `home_sim=99.86%`, `PON 0x06 8.8s`), F3c `b8e8fe0a9176a62b` (`display-sleep-wake`, `wake_sim=99.82%`, WLED `off=1->0 duty=0->1024`, `PON 0x06 8.05s`) 全绿；`verify_v740_live_suite.py --v787` PASS + `v740_periph_verifier.py --v787` PASS |
 
 ## 2. 已认证 Wave 里程碑汇总（Wave 1 – Wave 45）
 
@@ -63,6 +63,7 @@
 | **Wave 43** | 2026-12-17 | `v784` | **144/144** | PM8998 GPIO 2 (`gpio@c100`, `SID 0`, `PPID 0x0C1`, **47/47** `pm8998gpio2=1`, `writes=0`, `id=10/10 rev=2.1 sts=80 rt=00 mode=00 vin=00 pull=04 en=80`) + 零拔插一次三连飞全绿 (`r1` `64a0826983cb9ad9` + `r2` `a832a6d5c0966f30` + `r3` `64d3c68a295878a1`, `verify_v740_live_suite --v784 3/3 PASS`, `c6dde875...`) | **实机认证 PASS** |
 | **Wave 44** | 2026-12-17 | `v785` | **147/147** | PM8998 GPIO 7 (`gpio@c600`, `SID 0`, `PPID 0x0C6`, **48/48** `pm8998gpio7=1`, `writes=0`, `id=10/10 rev=2.1 sts=81 rt=01 mode=00 vin=00 pull=00 en=80`) + 零拔插一次三连飞全绿 (`r1` `4d533a199ea39fed` + `r2` `ad7eda6a543f8cf8` + `r3` `c55e94080bffd9d8`, `verify_v740_live_suite --v785 3/3 PASS`) | **实机认证 PASS** |
 | **Wave 45** | 2026-12-17 | `v786` | **150/150** | PM8998 GPIO 8 (`gpio@c700`, `SID 0`, `PPID 0x0C7`, **49/49** `pm8998gpio8=1`, `writes=0`, `id=10/10 rev=2.1 sts=81 rt=01 mode=00 vin=00 pull=00 en=80`) + 零拔插一次三连飞全绿 (`r1` `5924bd2a4cd7ccca` + `r2` `e9c4783f1c3660bd` + `r3` `02f8565a108f833a`, `verify_v740_live_suite --v786 3/3 PASS`, `c0844ff9...`) | **实机认证 PASS** |
+| **Wave 46** | 2026-12-18 | `v787b` | **153/153** | PM8998 GPIO 9 (`gpio@c800`, `SID 0`, `PPID 0x0C8`, **50/50** 里程碑 `pm8998gpio9=1`, `writes=0`, `id=10/10 rev=2.1 sts=80 rt=00 mode=00 vin=00 pull=04 en=80`) 零 `__DATA_CONST` 溢页重构 (`__DATA_CONST=0x124000`, `__TEXT_EXEC=0xfffffff00729c000`, `21,422,864 B`, `b53c2de6...`) + 三飞全绿 (`r1` `50bcac5769742601` + `r2` `827c4e62f27e89d8` + `r3c` `b8e8fe0a9176a62b`, `verify_v740_live_suite --v787 PASS`, `v740_periph_verifier --v787 PASS`) | **实机认证 PASS** |
 
 ## 3. 核心规范与证据指针
 

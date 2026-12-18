@@ -1,15 +1,18 @@
-# v787 Patch 0061 (Wave 46): PM8998 GPIO 9 Peripheral (qcom,pm8998@0/gpios/gpio@c800, SID 0, PPID 0x0C8) Strictly Read-Only SPMI Observer
+# v787b Patch 0061 (Wave 46): PM8998 GPIO 9 Peripheral (qcom,pm8998@0/gpios/gpio@c800, SID 0, PPID 0x0C8) Strictly Read-Only SPMI Observer (Zero-__DATA_CONST-Spill)
 # Target base: v786 overlay (after 0001..0041 + 0044 + 0046..0060)
 # Scope: iokit/Kernel/arm/LilacPmicPm8998Gpio9Core.h,
 #        iokit/Kernel/arm/LilacPeriphServices.cpp, iokit/Kernel/arm/test_v787_pm8998gpio9_proto.cpp
 # Non-frozen rebuild targets: LilacPeriphServices.arm64.cpo
 # Frozen objects touched: ZERO (0 / 1,107; SweetGPU.cpp, sweet_spmi.o & xnu/lilac-current.patch untouched)
+# Layout invariant: Zero new IOService subclass, zero new OSMetaClass, zero new vtable, zero new kalloc_type slot;
+#                   gpio9 observer shares LilacPmicPm8998Gpio8Service instance, IOWorkLoop, and IOTimerEventSource
+#                   so __DATA_CONST stays at 0x124000 (0 page spill) and __TEXT_EXEC stays at 0xfffffff00729c000.
 # Hardware safety: 100% read-only SPMI observer (sweet_spmi_read_ppid EXT_READ, 0 writes);
-#                  1 PPID (0x0C8: SID 0, base 0xc700, size 0x100, qcom,pin-num=8, status="ok", compatible="qcom,qpnp-pin");
+#                  1 PPID (0x0C8: SID 0, base 0xc800, size 0x100, qcom,pin-num=9, status="ok", compatible="qcom,qpnp-pin");
 #                  10-address strictly read-only allowlist
 #                  (0x00,0x01,0x04,0x05,0x08,0x10,0x40,0x41,0x42,0x46 = 10 pairs);
 #                  strictly blocks ALL IRQ latch/clear/enable (0x11..0x1F), reserved, other config/SEC_ACCESS/TM (0x43..0x45, 0x47..0xFF),
-#                  and ALL other PMIC PPIDs (0x0C0..0x0C6, 0x0C8..0x0D5, 0x1C6..0x5C6); ZERO writes;
+#                  and ALL other PMIC PPIDs (0x0C0..0x0C7, 0x0C9..0x0D5, 0x1C6..0x5C6); ZERO writes;
 #                  mandatory async timer-only first SPMI read (1000ms first, 5000ms steady);
 #                  sweetpm8998gpio9=0 bypass; 3-fault fail-closed; SWEET PM8998GPIO9 V787 log < 180 B;
 #                  50/50 periph flags (SWEET PERIPH V740/V740B untouched + SWEET PERIPH V740C with pm8998gpio9=%u).
@@ -25,13 +28,11 @@ diff --git a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPe
  
  extern "C" {
  int sweet_spmi_init(void);
-@@ -511,9 +512,17 @@
- static int
- lilac_v786_pm8998gpio8_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
+@@ -511,6 +512,14 @@
  {
  	if (!out || !lilac_v786_pm8998gpio8_reg_allowed(ppid, off)) return -1;
  	return sweet_spmi_read_ppid(ppid, off, out);
- }
++}
 +
 +/* Strictly 100% read-only SPMI observer accessor for PM8998 GPIO 9 gpio@c800 (0 writes). */
 +static int
@@ -39,194 +40,226 @@ diff --git a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPe
 +{
 +	if (!out || !lilac_v787_pm8998gpio9_reg_allowed(ppid, off)) return -1;
 +	return sweet_spmi_read_ppid(ppid, off, out);
-+}
- 
- class LilacHapticsService : public IOService {
- 	OSDeclareDefaultStructors(LilacHapticsService);
-@@ -7577,7 +7586,155 @@
- {
- 	return kIOReturnUnsupported;
  }
  
-+class LilacPmicPm8998Gpio9Service : public IOService {
-+	OSDeclareDefaultStructors(LilacPmicPm8998Gpio9Service);
-+public:
-+	bool initService(bool spmi_ready, bool enabled);
-+	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
-+	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
-+	void free(void) APPLE_KEXT_OVERRIDE;
-+	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
-+private:
-+	struct lilac_v787_pm8998gpio9_state fState;
-+	struct lilac_v787_pm8998gpio9_ops fOps;
-+	IOWorkLoop *fLoop;
-+	IOTimerEventSource *fTimer;
-+	bool fSpmiReady;
-+	bool fRunning;
-+	bool fFirstErrorLogged;
-+	void publishProperties(void);
-+	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
-+	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
-+};
-+
-+OSDefineMetaClassAndStructors(LilacPmicPm8998Gpio9Service, IOService);
-+
-+void
-+LilacPmicPm8998Gpio9Service::publishProperties(void)
-+{
-+	setProperty("bypassed", fState.bypassed);
-+	setProperty("stopped", fState.stopped);
-+	setProperty("diag-stage", (uint32_t)fState.diag_stage, 32);
-+	setProperty("poll-ok", (uint32_t)fState.poll_ok, 32);
-+	setProperty("invalid-samples", (uint32_t)fState.invalid_samples, 32);
-+	setProperty("oob-samples", (uint32_t)fState.oob_samples, 32);
-+	if (fState.sample.valid) {
-+		setProperty("pm8998gpio9-ptype", (uint32_t)fState.sample.ptype, 32);
-+		setProperty("pm8998gpio9-psub", (uint32_t)fState.sample.psub, 32);
-+		setProperty("pm8998gpio9-dig-maj", (uint32_t)fState.sample.dig_maj, 32);
-+		setProperty("pm8998gpio9-dig-min", (uint32_t)fState.sample.dig_min, 32);
-+		setProperty("pm8998gpio9-status1", (uint32_t)fState.sample.status1, 32);
-+		setProperty("pm8998gpio9-rt-sts", (uint32_t)fState.sample.rt_sts, 32);
-+		setProperty("pm8998gpio9-mode-ctl", (uint32_t)fState.sample.mode_ctl, 32);
-+		setProperty("pm8998gpio9-vin-ctl", (uint32_t)fState.sample.vin_ctl, 32);
-+		setProperty("pm8998gpio9-pull-ctl", (uint32_t)fState.sample.pull_ctl, 32);
-+		setProperty("pm8998gpio9-en-ctl", (uint32_t)fState.sample.en_ctl, 32);
-+	}
-+}
-+
-+bool
-+LilacPmicPm8998Gpio9Service::initService(bool spmi_ready, bool enabled)
-+{
-+	if (!IOService::init()) return false;
-+	fSpmiReady = spmi_ready;
-+	fOps.spmi_read = lilac_v787_pm8998gpio9_spmi_read;
-+	fLoop = nullptr;
-+	fTimer = nullptr;
-+	fRunning = false;
-+	fFirstErrorLogged = false;
-+	lilac_v787_pm8998gpio9_init(&fState, enabled);
-+	setName("pmic-pm8998gpio9-observer");
-+	setProperty("compatible", "qcom,pm8998-gpio8-observer");
-+	setProperty("first-poll-ms", (uint32_t)LILAC_V787_PM8998GPIO9_FIRST_POLL_MS, 32);
-+	setProperty("poll-ms", (uint32_t)LILAC_V787_PM8998GPIO9_POLL_MS, 32);
-+	if (fState.bypassed) {
-+		char line[LILAC_V787_PM8998GPIO9_LINE_MAX];
-+		(void)lilac_v787_pm8998gpio9_format_line(&fState, line);
-+		IOLog("%s\n", line);
-+	}
-+	publishProperties();
-+	return true;
-+}
-+
-+bool
-+LilacPmicPm8998Gpio9Service::start(IOService *provider)
-+{
-+	if (!IOService::start(provider)) return false;
-+	if (fState.bypassed || fState.stopped || !fSpmiReady) return true;
-+	fLoop = IOWorkLoop::workLoop();
-+	fTimer = IOTimerEventSource::timerEventSource(this, &LilacPmicPm8998Gpio9Service::timerFired);
-+	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
-+		fRunning = true;
-+		fTimer->setTimeoutMS(LILAC_V787_PM8998GPIO9_FIRST_POLL_MS);
-+	}
-+	return true;
-+}
-+
-+void
-+LilacPmicPm8998Gpio9Service::timerFired(OSObject *owner, IOTimerEventSource *sender)
-+{
-+	auto *self = OSDynamicCast(LilacPmicPm8998Gpio9Service, owner);
-+	if (!self || !self->fRunning) return;
-+	auto rc = lilac_v787_pm8998gpio9_poll_step(&self->fState, &self->fOps, nullptr);
-+	char line[LILAC_V787_PM8998GPIO9_LINE_MAX];
-+	if (rc == LILAC_V787_PM8998GPIO9_OK) {
-+		self->publishProperties();
-+		if (lilac_v787_pm8998gpio9_should_log(&self->fState)) {
-+			(void)lilac_v787_pm8998gpio9_format_line(&self->fState, line);
-+			IOLog("%s\n", line);
-+		}
-+	} else if (rc == LILAC_V787_PM8998GPIO9_NO_VALID) {
-+		self->publishProperties();
-+		if (!self->fFirstErrorLogged) {
-+			self->fFirstErrorLogged = true;
-+			(void)lilac_v787_pm8998gpio9_format_line(&self->fState, line);
-+			IOLog("%s\n", line);
-+		}
-+	} else if (rc == LILAC_V787_PM8998GPIO9_STOPPED) {
-+		self->fRunning = false;
-+		self->publishProperties();
-+		(void)lilac_v787_pm8998gpio9_format_line(&self->fState, line);
-+		IOLog("%s\n", line);
-+		return;
-+	}
-+	sender->setTimeoutMS(LILAC_V787_PM8998GPIO9_POLL_MS);
-+}
-+
-+IOReturn
-+LilacPmicPm8998Gpio9Service::stopPolling(OSObject *owner, void *, void *, void *, void *)
-+{
-+	auto *self = OSDynamicCast(LilacPmicPm8998Gpio9Service, owner);
-+	if (!self) return kIOReturnBadArgument;
-+	self->fRunning = false;
-+	if (self->fTimer) { self->fTimer->cancelTimeout(); self->fTimer->disable(); }
-+	return kIOReturnSuccess;
-+}
-+
-+void
-+LilacPmicPm8998Gpio9Service::stop(IOService *provider)
-+{
-+	if (fLoop && fTimer) {
-+		(void)fLoop->runAction(&LilacPmicPm8998Gpio9Service::stopPolling, this);
-+		fLoop->removeEventSource(fTimer);
-+	}
-+	IOService::stop(provider);
-+}
-+
-+void
-+LilacPmicPm8998Gpio9Service::free(void)
-+{
-+	OSSafeReleaseNULL(fTimer);
-+	OSSafeReleaseNULL(fLoop);
-+	IOService::free();
-+}
-+
-+IOReturn
-+LilacPmicPm8998Gpio9Service::setProperties(OSObject *)
-+{
-+	return kIOReturnUnsupported;
-+}
-+
- static bool g_lilac_v740_periph_attached;
- 
- extern void lilac_v740_periph_services_attach(IOService *expert);
-@@ -8272,12 +8429,27 @@
- 			pg8->release();
- 		}
+ class LilacHapticsService : public IOService {
+@@ -7432,7 +7441,7 @@
+ class LilacPmicPm8998Gpio8Service : public IOService {
+ 	OSDeclareDefaultStructors(LilacPmicPm8998Gpio8Service);
+ public:
+-	bool initService(bool spmi_ready, bool enabled);
++	bool initService(bool spmi_ready, bool enabled, bool g9_spmi_ready, bool g9_enabled);
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void free(void) APPLE_KEXT_OVERRIDE;
+@@ -7440,12 +7449,18 @@
+ private:
+ 	struct lilac_v786_pm8998gpio8_state fState;
+ 	struct lilac_v786_pm8998gpio8_ops fOps;
++	struct lilac_v787_pm8998gpio9_state fG9State;
++	struct lilac_v787_pm8998gpio9_ops fG9Ops;
+ 	IOWorkLoop *fLoop;
+ 	IOTimerEventSource *fTimer;
+ 	bool fSpmiReady;
+ 	bool fRunning;
+ 	bool fFirstErrorLogged;
++	bool fG9SpmiReady;
++	bool fG9Running;
++	bool fG9FirstErrorLogged;
+ 	void publishProperties(void);
++	void publishGpio9Properties(void);
+ 	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
+ 	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
+ };
+@@ -7475,17 +7490,45 @@
  	}
+ }
+ 
++void
++LilacPmicPm8998Gpio8Service::publishGpio9Properties(void)
++{
++	setProperty("pm8998gpio9-bypassed", fG9State.bypassed);
++	setProperty("pm8998gpio9-stopped", fG9State.stopped);
++	setProperty("pm8998gpio9-diag-stage", (uint32_t)fG9State.diag_stage, 32);
++	setProperty("pm8998gpio9-poll-ok", (uint32_t)fG9State.poll_ok, 32);
++	setProperty("pm8998gpio9-invalid-samples", (uint32_t)fG9State.invalid_samples, 32);
++	setProperty("pm8998gpio9-oob-samples", (uint32_t)fG9State.oob_samples, 32);
++	if (fG9State.sample.valid) {
++		setProperty("pm8998gpio9-ptype", (uint32_t)fG9State.sample.ptype, 32);
++		setProperty("pm8998gpio9-psub", (uint32_t)fG9State.sample.psub, 32);
++		setProperty("pm8998gpio9-dig-maj", (uint32_t)fG9State.sample.dig_maj, 32);
++		setProperty("pm8998gpio9-dig-min", (uint32_t)fG9State.sample.dig_min, 32);
++		setProperty("pm8998gpio9-status1", (uint32_t)fG9State.sample.status1, 32);
++		setProperty("pm8998gpio9-rt-sts", (uint32_t)fG9State.sample.rt_sts, 32);
++		setProperty("pm8998gpio9-mode-ctl", (uint32_t)fG9State.sample.mode_ctl, 32);
++		setProperty("pm8998gpio9-vin-ctl", (uint32_t)fG9State.sample.vin_ctl, 32);
++		setProperty("pm8998gpio9-pull-ctl", (uint32_t)fG9State.sample.pull_ctl, 32);
++		setProperty("pm8998gpio9-en-ctl", (uint32_t)fG9State.sample.en_ctl, 32);
++	}
++}
++
+ bool
+-LilacPmicPm8998Gpio8Service::initService(bool spmi_ready, bool enabled)
++LilacPmicPm8998Gpio8Service::initService(bool spmi_ready, bool enabled, bool g9_spmi_ready, bool g9_enabled)
+ {
+ 	if (!IOService::init()) return false;
+ 	fSpmiReady = spmi_ready;
+ 	fOps.spmi_read = lilac_v786_pm8998gpio8_spmi_read;
++	fG9SpmiReady = g9_spmi_ready;
++	fG9Ops.spmi_read = lilac_v787_pm8998gpio9_spmi_read;
+ 	fLoop = nullptr;
+ 	fTimer = nullptr;
+ 	fRunning = false;
+ 	fFirstErrorLogged = false;
++	fG9Running = false;
++	fG9FirstErrorLogged = false;
+ 	lilac_v786_pm8998gpio8_init(&fState, enabled);
++	lilac_v787_pm8998gpio9_init(&fG9State, g9_enabled);
+ 	setName("pmic-pm8998gpio8-observer");
+ 	setProperty("compatible", "qcom,pm8998-gpio8-observer");
+ 	setProperty("first-poll-ms", (uint32_t)LILAC_V786_PM8998GPIO8_FIRST_POLL_MS, 32);
+@@ -7494,19 +7537,28 @@
+ 		(void)lilac_v786_pm8998gpio8_format_line(&fState, line);
+ 		IOLog("%s\n", line);
+ 	}
++	if (fG9State.bypassed) {
++		char line9[LILAC_V787_PM8998GPIO9_LINE_MAX];
++		(void)lilac_v787_pm8998gpio9_format_line(&fG9State, line9);
++		IOLog("%s\n", line9);
++	}
+ 	publishProperties();
++	publishGpio9Properties();
+ 	return true;
+ }
+ 
+ bool
+ LilacPmicPm8998Gpio8Service::start(IOService *provider)
+ {
+ 	if (!IOService::start(provider)) return false;
+-	if (fState.bypassed || fState.stopped || !fSpmiReady) return true;
++	bool run_g8 = (!fState.bypassed && !fState.stopped && fSpmiReady);
++	bool run_g9 = (!fG9State.bypassed && !fG9State.stopped && fG9SpmiReady);
++	if (!run_g8 && !run_g9) return true;
+ 	fLoop = IOWorkLoop::workLoop();
+ 	fTimer = IOTimerEventSource::timerEventSource(this, &LilacPmicPm8998Gpio8Service::timerFired);
+ 	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
+-		fRunning = true;
++		fRunning = run_g8;
++		fG9Running = run_g9;
+ 		fTimer->setTimeoutMS(LILAC_V786_PM8998GPIO8_FIRST_POLL_MS);
+ 	}
+ 	return true;
+@@ -7515,29 +7567,54 @@
+ LilacPmicPm8998Gpio8Service::timerFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	auto *self = OSDynamicCast(LilacPmicPm8998Gpio8Service, owner);
+-	if (!self || !self->fRunning) return;
+-	auto rc = lilac_v786_pm8998gpio8_poll_step(&self->fState, &self->fOps, nullptr);
+-	char line[LILAC_V786_PM8998GPIO8_LINE_MAX];
+-	if (rc == LILAC_V786_PM8998GPIO8_OK) {
+-		self->publishProperties();
+-		if (lilac_v786_pm8998gpio8_should_log(&self->fState)) {
+-			(void)lilac_v786_pm8998gpio8_format_line(&self->fState, line);
+-			IOLog("%s\n", line);
+-		}
+-	} else if (rc == LILAC_V786_PM8998GPIO8_NO_VALID) {
+-		self->publishProperties();
+-		if (!self->fFirstErrorLogged) {
+-			self->fFirstErrorLogged = true;
+-			(void)lilac_v786_pm8998gpio8_format_line(&self->fState, line);
+-			IOLog("%s\n", line);
+-		}
+-	} else if (rc == LILAC_V786_PM8998GPIO8_STOPPED) {
+-		self->fRunning = false;
+-		self->publishProperties();
+-		(void)lilac_v786_pm8998gpio8_format_line(&self->fState, line);
+-		IOLog("%s\n", line);
+-		return;
++	if (!self || (!self->fRunning && !self->fG9Running)) return;
++	if (self->fRunning) {
++		auto rc = lilac_v786_pm8998gpio8_poll_step(&self->fState, &self->fOps, nullptr);
++		char line[LILAC_V786_PM8998GPIO8_LINE_MAX];
++		if (rc == LILAC_V786_PM8998GPIO8_OK) {
++			self->publishProperties();
++			if (lilac_v786_pm8998gpio8_should_log(&self->fState)) {
++				(void)lilac_v786_pm8998gpio8_format_line(&self->fState, line);
++				IOLog("%s\n", line);
++			}
++		} else if (rc == LILAC_V786_PM8998GPIO8_NO_VALID) {
++			self->publishProperties();
++			if (!self->fFirstErrorLogged) {
++				self->fFirstErrorLogged = true;
++				(void)lilac_v786_pm8998gpio8_format_line(&self->fState, line);
++				IOLog("%s\n", line);
++			}
++		} else if (rc == LILAC_V786_PM8998GPIO8_STOPPED) {
++			self->fRunning = false;
++			self->publishProperties();
++			(void)lilac_v786_pm8998gpio8_format_line(&self->fState, line);
++			IOLog("%s\n", line);
++		}
++	}
++	if (self->fG9Running) {
++		auto rc9 = lilac_v787_pm8998gpio9_poll_step(&self->fG9State, &self->fG9Ops, nullptr);
++		char line9[LILAC_V787_PM8998GPIO9_LINE_MAX];
++		if (rc9 == LILAC_V787_PM8998GPIO9_OK) {
++			self->publishGpio9Properties();
++			if (lilac_v787_pm8998gpio9_should_log(&self->fG9State)) {
++				(void)lilac_v787_pm8998gpio9_format_line(&self->fG9State, line9);
++				IOLog("%s\n", line9);
++			}
++		} else if (rc9 == LILAC_V787_PM8998GPIO9_NO_VALID) {
++			self->publishGpio9Properties();
++			if (!self->fG9FirstErrorLogged) {
++				self->fG9FirstErrorLogged = true;
++				(void)lilac_v787_pm8998gpio9_format_line(&self->fG9State, line9);
++				IOLog("%s\n", line9);
++			}
++		} else if (rc9 == LILAC_V787_PM8998GPIO9_STOPPED) {
++			self->fG9Running = false;
++			self->publishGpio9Properties();
++			(void)lilac_v787_pm8998gpio9_format_line(&self->fG9State, line9);
++			IOLog("%s\n", line9);
++		}
+ 	}
++	if (!self->fRunning && !self->fG9Running) return;
+ 	sender->setTimeoutMS(LILAC_V786_PM8998GPIO8_POLL_MS);
+ }
+ 
+@@ -7547,6 +7624,7 @@
+ 	auto *self = OSDynamicCast(LilacPmicPm8998Gpio8Service, owner);
+ 	if (!self) return kIOReturnBadArgument;
+ 	self->fRunning = false;
++	self->fG9Running = false;
+ 	if (self->fTimer) { self->fTimer->cancelTimeout(); self->fTimer->disable(); }
+ 	return kIOReturnSuccess;
+ }
+@@ -8263,11 +8341,17 @@
+ 	bool pm8998gpio8_en = (pm8998gpio8_arg != 0u);
+ 	bool pm8998gpio8_spmi_ok = pm8998gpio8_en && (sweet_spmi_init() == 0);
+ 	bool pm8998gpio8_ok = false;
 +	uint32_t pm8998gpio9_arg = 1u;
 +	(void)PE_parse_boot_argn("sweetpm8998gpio9", &pm8998gpio9_arg, sizeof(pm8998gpio9_arg));
 +	bool pm8998gpio9_en = (pm8998gpio9_arg != 0u);
 +	bool pm8998gpio9_spmi_ok = pm8998gpio9_en && (sweet_spmi_init() == 0);
 +	bool pm8998gpio9_ok = false;
-+	if (auto pg9 = new LilacPmicPm8998Gpio9Service) {
-+		if (pg9->initService(pm8998gpio9_spmi_ok, pm8998gpio9_en) &&
-+		    pg9->attach(expert) && pg9->start(expert)) {
-+			pg9->registerService();
+ 	if (auto pg8 = new LilacPmicPm8998Gpio8Service) {
+-		if (pg8->initService(pm8998gpio8_spmi_ok, pm8998gpio8_en) &&
++		if (pg8->initService(pm8998gpio8_spmi_ok, pm8998gpio8_en, pm8998gpio9_spmi_ok, pm8998gpio9_en) &&
+ 		    pg8->attach(expert) && pg8->start(expert)) {
+ 			pg8->registerService();
+ 			pm8998gpio8_ok = true;
 +			pm8998gpio9_ok = true;
-+		} else {
-+			pg9->release();
-+		}
-+	}
- 	/* Split registration summary into two < 255 B IOLog calls to stay under XNU's 255 B cap. */
- 	IOLog("SWEET PERIPH V740: dt_hap=%u hap=%u rgb=%u hall=%u tsens=%u cpufreq=%u pwr=%u rtc=%u vreg=%u pmicgpio=%u vadc=%u tempalarm=%u coincell=%u revid=%u bcl=%u typec=%u flash=%u batif=%u dcin=%u chgr=%u rradc=%u pon=%u pdphy=%u wled=%u lpg=%u qnovo=%u misc=%u pmipon=%u smbmisc=%u otg=%u\n",
- 	    dt_ok ? 1u : 0u, hap_ok ? 1u : 0u, rgb_ok ? 1u : 0u, hall_ok ? 1u : 0u,
+ 		} else {
+ 			pg8->release();
+ 		}
+@@ -8279,5 +8363,6 @@
  	    tsens_ok ? 1u : 0u, cpufreq_ok ? 1u : 0u, pwr_ok ? 1u : 0u, rtc_ok ? 1u : 0u, vreg_ok ? 1u : 0u,
  	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u, dcin_ok ? 1u : 0u, chgr_ok ? 1u : 0u, rradc_ok ? 1u : 0u, pon_ok ? 1u : 0u, pdphy_ok ? 1u : 0u, wled_ok ? 1u : 0u, lpg_ok ? 1u : 0u, qnovo_ok ? 1u : 0u, misc_ok ? 1u : 0u, pmipon_ok ? 1u : 0u, smbmisc_ok ? 1u : 0u, otg_ok ? 1u : 0u);
  	IOLog("SWEET PERIPH V740B: pm8005gpio=%u adctm=%u lpglut=%u fgmemif=%u fgbattsoc=%u fgbattinfo=%u pm8005s1=%u pm8005ta=%u pmi8998ta=%u pm8998ta=%u pm8998s10=%u pm8998s13=%u pmi8998ibb=%u pmi8998lab=%u pmi8998triled=%u pmi8998hap=%u pm8998gpio2=%u pm8998gpio7=%u pm8998gpio8=%u\n",
  	    pm8005gpio_ok ? 1u : 0u, adctm_ok ? 1u : 0u, lpglut_ok ? 1u : 0u, fgmemif_ok ? 1u : 0u, fgbattsoc_ok ? 1u : 0u, fgbattinfo_ok ? 1u : 0u, pm8005s1_ok ? 1u : 0u, pm8005ta_ok ? 1u : 0u, pmi8998ta_ok ? 1u : 0u, pm8998ta_ok ? 1u : 0u, pm8998s10_ok ? 1u : 0u, pm8998s13_ok ? 1u : 0u, pmi8998ibb_ok ? 1u : 0u, pmi8998lab_ok ? 1u : 0u, pmi8998triled_ok ? 1u : 0u, pmi8998hap_ok ? 1u : 0u, pm8998gpio2_ok ? 1u : 0u, pm8998gpio7_ok ? 1u : 0u, pm8998gpio8_ok ? 1u : 0u);
 +	IOLog("SWEET PERIPH V740C: pm8998gpio9=%u\n", pm8998gpio9_ok ? 1u : 0u);
  }
- #endif /* SWEET */
 diff --git a/iokit/Kernel/arm/LilacPmicPm8998Gpio9Core.h b/iokit/Kernel/arm/LilacPmicPm8998Gpio9Core.h
 new file mode 100644
 --- /dev/null
