@@ -1,0 +1,111 @@
+{
+  "milestone": "phase-c2-safe-per-fbo-gmem-ram-r20-stage7",
+  "date": "2026-12-19",
+  "device_serial": "BH905ND69G",
+  "certified_streak": "157/157",
+  "peripherals_lit": "50/50",
+  "kernel": {
+    "path": "build/v787b-kernel-20261218/kernel.v787b.macho",
+    "bytes": 21422864,
+    "sha256": "b53c2de669691530138bcc7a7c8916aabc754981780aae07993c6c07a088a34b"
+  },
+  "shim": {
+    "path": "build/shim-prod-no-stall-20261213/Image.gz-dtb",
+    "bytes": 499105,
+    "sha256": "8605fe164bd368d6978323ce3994498d9ea0f9eda5a67792d24748e90cb590ae"
+  },
+  "ramdisk": {
+    "path": "build/gallium-m18-r20-stage7-20261219/ram-r20-stage7/glram.zblob",
+    "bytes": 4862300,
+    "sha256": "13a4a2585fd2d555723ded4febbc1be729e27b0075297755585f7e4fa8652124",
+    "sweetgl_bytes": 16154544,
+    "sweetgl_sha256": "1ed04173b9f3f11c866d20d42f1c3b2fa5cee0218806350220704439375c1c50",
+    "georead_bytes": 108176,
+    "georead_sha256": "1a8b6c3e9e335a7dd54df383bd4c834f52b451de690bef7894a587ad740871a8",
+    "wallpaper_shim_bytes": 87216,
+    "wallpaper_shim_sha256": "f2052303ee01458647c5ad6b3238930d70d992a676930ffeec4c15ca8d2fb7d7",
+    "mesa_overlay": "build/mesa-safe-gmem-r20b-20261219/mesa-overlay",
+    "orig_freedreno_gmem_sha256": "65316cc532f356425482268824fcf251db6e9d2f29edf6bec915e037d3b8249d",
+    "patched_freedreno_gmem_sha256": "1e236d4959793a6b3c3ecd67d27552db685c531cd293f3c7f955286fe6e9628b",
+    "freedreno_gmem_obj_bytes": 14264,
+    "freedreno_gmem_obj_sha256": "d097c45558e0ba0bbbcc53502b4c1268a028211eeac6925b1b1fdadc393e5ffd",
+    "orig_libfreedreno_sha256": "df5c34319653ad99c4c5da1404097b58d3c6013c435f3d8e597d3d1c88390818",
+    "new_libfreedreno_sha256": "22b02f148ae52859e0fd00e5455affce76b2d31ecc469be29d2aa0f358ebbd10"
+  },
+  "guard_policy": {
+    "FD_MESA_DEBUG_kept": "sysmem,nofp16",
+    "IR3_SHADER_DEBUG_kept": "nofp16",
+    "env_override": "SWEETGL_SAFE_GMEM=0 disables back to pure sysmem",
+    "requires": [
+      "gen == 5",
+      "nondraw == 0 && tessellation == 0 && barrier == 0 && num_draws > 0",
+      "pfb->samples <= 1 && !pfb->zsbuf && pfb->nr_cbufs > 0",
+      "shaderimg[s].enabled_mask == 0 && shaderbuf[s].enabled_mask == 0",
+      "tile_mode == 0 && !rsc->stencil && nr_samples <= 1 && 2D/RECT",
+      "ALIGN(MAX2(surf_h, pfb->height), 32) * pitch <= bo_size - offset"
+    ]
+  },
+  "flights": {
+    "f2b": {
+      "token": "d9f0f23ddfbf148f",
+      "scenario": "stage7-apps-round2",
+      "note": "First token ada415aab92c5a87 hit pre-CDC no_debug_cdc; recovered via ResetSonyUsbPort + 6s wait + fresh token f2b",
+      "ui_selftest": "PASS",
+      "home_sim_pct": 99.69,
+      "app1_nonblack_pct": 99.92,
+      "app2_nonblack_pct": 92.33,
+      "dropped": 0,
+      "panic_count": 0,
+      "total_crashes": 0,
+      "hw_fault": 0,
+      "smmu_gfsr": 0,
+      "pm8998gpio9": 1,
+      "reset_to_fastboot_s": 7.53,
+      "peak_flush_avg_us": 21560,
+      "peak_flush_max_us": 122263,
+      "steady_flush_avg_us_range": [23, 28],
+      "gmem_stats_final": {
+        "gmem": 680,
+        "sysmem": 4696,
+        "bo": 3567,
+        "tile": 0,
+        "msaa": 2,
+        "img": 96,
+        "zs": 15,
+        "bar": 0,
+        "oth": 149,
+        "ab": 900
+      }
+    },
+    "f3": {
+      "token": "813ecc8a24b193ef",
+      "scenario": "display-sleep-wake",
+      "ui_selftest": "PASS",
+      "wake_sim_pct": 99.87,
+      "wled_off_to_wake": "off=1->0 duty=0->1024 faults=0",
+      "dropped": 0,
+      "panic_count": 0,
+      "total_crashes": 0,
+      "hw_fault": 0,
+      "smmu_gfsr": 0,
+      "pm8998gpio9": 1,
+      "reset_to_fastboot_s": 7.20,
+      "peak_flush_avg_us": 19763,
+      "peak_flush_max_us": 109464,
+      "steady_flush_avg_us_range": [21, 24],
+      "gmem_stats_final": {
+        "gmem": 206,
+        "sysmem": 3378,
+        "bo": 2670,
+        "tile": 0,
+        "msaa": 2,
+        "img": 96,
+        "zs": 15,
+        "bar": 0,
+        "oth": 59,
+        "ab": 569
+      }
+    }
+  },
+  "phase_c3_finding": "fd_bo_size(rsc->bo) returned 0 for imported IOSurface/Metal BOs (w=750 h=1624, w=720 h=1280, w=396 h=396), causing safe sysmem fallback (bo=3567 in F2, bo=2670 in F3). Populating bo->size for imported BOs in sweet_drm will unlock GMEM on aligned imported surfaces such as 720x1280 (ah=1280)."
+}
