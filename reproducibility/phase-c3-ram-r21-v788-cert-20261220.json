@@ -1,7 +1,7 @@
 {
   "milestone": "Phase C-3 (ram-r21-stage7: sweet_drm_bo_size imported BO GMEM fix)",
   "date": "2026-12-20",
-  "streak_after": "162/162",
+  "streak_after": "163/163",
   "peripherals_lit": "51/51",
   "device": {
     "model": "Sony Xperia XZ1 Compact (lilac)",
@@ -74,5 +74,40 @@
     "gmem_hit_rate_pct": "12.6% -> 75.8% (+63.2 pp)",
     "peak_flush_avg_us": "21560 -> 20651 (-4.2%)",
     "home_similarity_pct": "99.69 -> 99.66"
+  },
+  "flight_f3": {
+    "label": "phase-c3-f3-sleep-wake",
+    "scenario": "display-sleep-wake",
+    "token": "960998bba226e9cc",
+    "trial_img_sha256": "3638816b7d23a2f4edb138ef7c60cb870b2cd09d757ed4260f04a58bd6203b6d",
+    "serial_bytes": 13431028,
+    "serial_sha256": "d881d86f5bb55e389ca1d07bf25bcc13a435c3c982f3343eeca592c2e69b35e9",
+    "verdict": "PASS",
+    "pon_0x06_return": true,
+    "pon_0x06_elapsed_s": 7.14,
+    "panic_hits": 0,
+    "hw_fault_nonzero": 0,
+    "gfsr_nonzero": 0,
+    "dropped_nonzero": 0,
+    "gmem_stats_final": "gmem=3243 sysmem=853 bo=2 tile=0 msaa=2 img=96 zs=15 bar=0 oth=69 ab=702",
+    "gmem_hits": 3243,
+    "sysmem_fallbacks": 853,
+    "bo_fallbacks": 2,
+    "gmem_hit_rate_pct": 79.17,
+    "peak_flush_avg_us": 34037,
+    "peak_flush_max_us": 137868,
+    "wled_cycle": "b0=1024 -> 16 -> 1024",
+    "visual_checks": {
+      "home_before_vs_after_wake_diff_pct": 0.16,
+      "home_before_vs_after_wake_similarity_pct": 99.84,
+      "home_before_nonblack_pct": 99.92,
+      "after_wake_nonblack_pct": 99.92
+    },
+    "comparison_vs_phase_c2_f3": {
+      "baseline_token": "813ecc8a24b193ef",
+      "gmem_hits": "206 -> 3243 (+1474.3%, 15.74x)",
+      "bo_fallbacks": "2670 -> 2 (-99.93%)",
+      "wake_similarity_pct": "99.87 -> 99.84"
+    }
   }
 }
