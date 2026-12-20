@@ -13,12 +13,12 @@
 | --- | --- |
 | **目标硬件** | Sony Xperia XZ1 Compact (`lilac`, `-s BH905ND69G`, `COM17`) |
 | **三端同步基线** | Windows `D:\Desktop\Git\ios-xperia-xz1c` == `origin/main` == Mac `ciscohe@CiscoMac.local:/Users/ciscohe/Desktop/ios-xperia-xz1c`（Wave 47 基线 `91ec338ee684409cb55847a52c6025bf316b3b2b`；Mac `~/xnu-autobuild.pause` `107 B` 保持存在） |
-| **实机连续认证连胜** | **161/161** 轮零 `test4` 挂死、4-phase PON `0x06` `FASTBOOT_HEALTHY`、`dropped=0`（USB 稳健加固飞行路径 + `ResetSonyUsbPort` 零拔插自愈全闭环） |
+| **实机连续认证连胜** | **162/162** 轮零 `test4` 挂死、4-phase PON `0x06` `FASTBOOT_HEALTHY`、`dropped=0`（USB 稳健加固飞行路径 + `ResetSonyUsbPort` 零拔插自愈全闭环） |
 | **已点亮外设数** | **51/51** 里程碑实机认证（`SWEET PERIPH V740:` 30 标志 + `SWEET PERIPH V740B:` 19 标志 + `SWEET PERIPH V740C: pm8998gpio9=1 pm8998gpio13=1`） |
-| **已认证用户态 Ramdisk** | `build/gallium-m18-r20-stage7-20261219/ram-r20-stage7/glram.zblob`（`4,862,300 B`，SHA-256 `13a4a2585fd2d555723ded4febbc1be729e27b0075297755585f7e4fa8652124`，Win==Mac 验证，Phase C-2 隔离 `libfreedreno.a` 安全每 FBO 32 行对齐 GMEM 缓存实机认证；保留 `FD_MESA_DEBUG=sysmem,nofp16` + `IR3_SHADER_DEBUG=nofp16` + Phase C-1 `eagl.c` + `wallpaper_shim.dylib` `f2052303...` + `georead.dylib` `1a8b6c3e...`） |
+| **已认证用户态 Ramdisk** | `ram-r21-stage7/glram.zblob`（`4,847,916 B`，SHA-256 `3cc66cba2563baecef47f2398d1bcc2c24cd9a4ea8107672d6c4c28e71fed57d`，Phase C-3 `sweet_drm_bo_size` 导入 BO GMEM 边界修复：`gmem=3689`/`sysmem=1175`/`bo=2`，GMEM 命中率 `12.6% -> 75.8%`；保留 `FD_MESA_DEBUG=sysmem,nofp16` + `IR3_SHADER_DEBUG=nofp16` + Phase C-1 `eagl.c`） |
 | **无停顿生产 Shim** | `build/shim-prod-no-stall-20261213/Image.gz-dtb`（`499,105 B`，SHA-256 `8605fe164bd368d6978323ce3994498d9ea0f9eda5a67792d24748e90cb590ae`，`ABS64=0`，移除 52s/12s stall，恢复零拔插背靠背无人值守飞行） |
 | **冻结底层约束** | `SweetGPU.cpp` SHA-256 `aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157`、`1,107` 冻结 `.o`、`xnu/lilac-current.patch`、`gpu/sweetgl/sweetgl.c` (`sysmem,nofp16` + `IR3_SHADER_DEBUG=nofp16`) 零改动；Phase C-1 授权更新 `gpu/sweetgl/eagl.c` (`08f904a0...`)；`tools/validate_current.py` `rc=0` |
-| **当前状态（2026-12-20）** | **P1-4 (`v787b-p14`, Session-Bound USB CDC `fastboot <session>` RPC) 实机认证 PASS（161/161 连胜，51/51 外设）**！`p14c` (`token=11650190d538d40e`, `session=1b09ef3c5e23d7d1`) 负向 2/2 拒绝（raw token & wrong session -> `SWEET LOOP REJECT reason=session`），正向 `ACK -> DRAIN -> RESET -> FINAL_DRAIN -> PON 0x06 -> Fastboot healthy`（`panic=0`, `dropped=0`）；证据归档 `reproducibility/p1-4-session-rpc-cert-20261220.json` |
+| **当前状态（2026-12-20）** | **Phase C-3 (`v788` + `ram-r21-stage7`, `sweet_drm_bo_size`) 实机认证 PASS（162/162 连胜，51/51 外设）**！`f2b` (`token=0e87f62e256f520b`, `stage7-apps-round2`) 实现 `gmem=3689` (`5.43x` vs C-2 `680`), `sysmem=1175` (`-75.0%`), `bo=2` (`-99.94%` vs `3567`), `peak_flush_avg_us=20651`, `home_sim=99.66%`, `HW_FAULT=0`, `GFSR=0`, `dropped=0`, `panic=0`, `PON 0x06 7.31s`；证据归档 `reproducibility/phase-c3-ram-r21-v788-cert-20261220.json` |
 
 ## 2. 已认证 Wave 里程碑汇总（Wave 1 – Wave 45）
 
@@ -68,6 +68,7 @@
 | **Phase C-2** | 2026-12-19 | `v787b` + `ram-r20-stage7` | **157/157** | 隔离 `libfreedreno.a` 安全每 FBO 32 行对齐 GMEM 缓存 (`ram-r20-stage7`, `4,862,300 B`, `13a4a258...`) 双飞全绿 (`F2b` `d9f0f23ddfbf148f` `gmem=680` peak avg `-33.1%` / max `-12.4%` `home_sim=99.69%` + `F3` `813ecc8a24b193ef` `gmem=206` `wake_sim=99.87%`, `HW_FAULT=0`, `GFSR=0`) | **实机认证 PASS** |
 | **Wave 47** | 2026-12-20 | `v788` + `ram-r20-stage7` | **160/160** | PM8998 GPIO 13 (`gpio@cc00`, `SID 0`, `PPID 0x0CC`, **51/51** `pm8998gpio13=1`, `writes=0`, `id=10/10 rev=2.1 sts=80 rt=00 mode=01 vin=00 pull=04 en=80`, `__DATA_CONST=0x124000`, `21,423,456 B`, `e8e96b86...`) 三飞全绿 (`r1` `1d30df1c39e22fb4` + `r2` `962bc7054ffb5976` + `r3b` `330e3272e4ce5321`) | **实机认证 PASS** |
 | **P1-4** | 2026-12-20 | `v787b-p14` + `ram-r20-stage7` | **161/161** | Session-Bound USB CDC `fastboot <session>` RPC (`patches/0043-kernel-session-fastboot-rpc.patch`, `token=11650190d538d40e`, `session=1b09ef3c5e23d7d1`) 负向 2/2 拒绝 + 正向 `ACK -> DRAIN -> RESET -> FINAL_DRAIN` -> `PON 0x06` (`panic=0`, `dropped=0`) | **实机认证 PASS** |
+| **Phase C-3** | 2026-12-20 | `v788` + `ram-r21-stage7` | **162/162** | `sweet_drm_bo_size` 导入 BO GMEM 修复 (`ram-r21-stage7`, `4,847,916 B`, `3cc66cba...`): `f2b` (`0e87f62e256f520b`, `stage7-apps-round2`) `gmem=3689` (`+442.5%`), `sysmem=1175` (`-75.0%`), `bo=2` (`-99.94%`), GMEM 命中率 `75.8%`, `home_sim=99.66%`, `HW_FAULT=0`, `GFSR=0`, `PON 0x06 7.31s` | **实机认证 PASS** |
 
 ## 3. 核心规范与证据指针
 

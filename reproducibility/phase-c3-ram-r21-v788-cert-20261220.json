@@ -1,0 +1,78 @@
+{
+  "milestone": "Phase C-3 (ram-r21-stage7: sweet_drm_bo_size imported BO GMEM fix)",
+  "date": "2026-12-20",
+  "streak_after": "162/162",
+  "peripherals_lit": "51/51",
+  "device": {
+    "model": "Sony Xperia XZ1 Compact (lilac)",
+    "serial": "BH905ND69G",
+    "com_port": "COM17"
+  },
+  "artifacts": {
+    "kernel": "build/v788-kernel-20261219/kernel.v788.macho",
+    "kernel_bytes": 21423456,
+    "kernel_sha256": "e8e96b86510e7ce853af6bde1dca8dd977c46d63fcdb7ace409e21abce952f79",
+    "shim": "build/shim-prod-no-stall-20261213/Image.gz-dtb",
+    "shim_bytes": 499105,
+    "shim_sha256": "8605fe164bd368d6978323ce3994498d9ea0f9eda5a67792d24748e90cb590ae",
+    "freedreno_gmem_o_bytes": 14360,
+    "freedreno_gmem_o_sha256": "4f6ccceaead41efcbc3e2e394a74b40a924b4892fcab91ae718ebacdb981cc48",
+    "libfreedreno_a_sha256": "9737c7887ba060b0514c4ebf2675df83c2f5b48c5f3c22e48071a7391349af3a",
+    "sweetgl_dylib_bytes": 16154576,
+    "sweetgl_dylib_sha256": "34f46fb6e44bcdf80bbf262ce8f0c676f5ec134a9a51b1b8f33af816b95b9599",
+    "glram_zblob_bytes": 4847916,
+    "glram_zblob_sha256": "3cc66cba2563baecef47f2398d1bcc2c24cd9a4ea8107672d6c4c28e71fed57d",
+    "glram_raw_fnv64": "68f1773f05933080",
+    "glram_library_marker": "SWEET GLRAM: library read=0 bytes=16154576 fnv=e58a381f213c9794 ro=1"
+  },
+  "source_changes": [
+    "gpu/sweetgl/sweet_drm.h (declared uint64_t sweet_drm_bo_size(uint32_t handle))",
+    "gpu/sweetgl/sweet_drm.c (implemented sweet_drm_bo_size lookup for imported IOSurface/Metal BOs)",
+    "freedreno_gmem.c overlay (weak_import sweet_drm_bo_size fallback when fd_bo_size(rsc->bo) == 0)"
+  ],
+  "flight_f2b": {
+    "label": "phase-c3-f2b-apps",
+    "scenario": "stage7-apps-round2",
+    "playbook": "v8_stage7_apps_round2_news_translate",
+    "token": "0e87f62e256f520b",
+    "trial_img_sha256": "f04dbcaa3fa5f7f03a915cb1a9d0b01a093ebdfe15066686def75ff8dd0e72cb",
+    "serial_bytes": 14392988,
+    "serial_sha256": "2b7a14f8556928cd8d62556b071525aac577cdeb501ee4897238958bd09dcb13",
+    "verdict": "PASS",
+    "pon_0x06_return": true,
+    "pon_0x06_elapsed_s": 7.31,
+    "panic_hits": 0,
+    "hw_fault_nonzero": 0,
+    "gfsr_nonzero": 0,
+    "dropped_nonzero": 0,
+    "pm8998gpio13": "SWEET PM8998GPIO13 V788: ok=1 id=10/10 rev=2.1 sts=80 rt=00 mode=01 vin=00 pull=04 en=80",
+    "gmem_stats_final": "gmem=3689 sysmem=1175 bo=2 tile=0 msaa=2 img=96 zs=15 bar=0 oth=128 ab=965",
+    "gmem_hits": 3689,
+    "sysmem_fallbacks": 1175,
+    "bo_fallbacks": 2,
+    "gmem_hit_rate_pct": 75.84,
+    "flush_count": 21,
+    "peak_flush_avg_us": 20651,
+    "peak_flush_max_us": 130670,
+    "last_flush": "10.0 flushes/s, finish avg 23 us max 45 us, between 99976 us",
+    "visual_checks": {
+      "home_before_vs_app1_opened_diff_pct": 85.26,
+      "home_before_vs_app2_opened_diff_pct": 85.62,
+      "app1_opened_vs_app2_opened_diff_pct": 26.33,
+      "home_before_vs_home_after_similarity_pct": 99.66,
+      "home_before_nonblack_pct": 99.92,
+      "app1_opened_nonblack_pct": 97.89,
+      "app2_opened_nonblack_pct": 92.33,
+      "home_after_nonblack_pct": 99.92
+    }
+  },
+  "comparison_vs_phase_c2_f2b": {
+    "baseline_token": "d9f0f23ddfbf148f",
+    "gmem_hits": "680 -> 3689 (+442.5%, 5.43x)",
+    "sysmem_fallbacks": "4696 -> 1175 (-75.0%)",
+    "bo_fallbacks": "3567 -> 2 (-99.94%)",
+    "gmem_hit_rate_pct": "12.6% -> 75.8% (+63.2 pp)",
+    "peak_flush_avg_us": "21560 -> 20651 (-4.2%)",
+    "home_similarity_pct": "99.69 -> 99.66"
+  }
+}

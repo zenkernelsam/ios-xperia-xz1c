@@ -685,6 +685,16 @@ sweet_drm_import_iosurface(uint32_t surface_id, uint64_t map, uint32_t *handle, 
     return ret;
 }
 
+uint64_t
+sweet_drm_bo_size(uint32_t handle)
+{
+    pthread_mutex_lock(&lock);
+    struct sbo *b = sbo(handle);
+    uint64_t sz = b ? b->size : 0;
+    pthread_mutex_unlock(&lock);
+    return sz;
+}
+
 static drmVersion version = {
 	.version_major = 1, .version_minor = 7, .version_patchlevel = 0,
 	.name_len = 3, .name = "msm", .date_len = 0, .date = "", .desc_len = 0, .desc = "",

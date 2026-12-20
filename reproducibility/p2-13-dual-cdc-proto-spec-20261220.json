@@ -1,0 +1,30 @@
+{
+  "schema": "lilac-p2-13-dual-cdc-spec-v1",
+  "date": "2026-12-20",
+  "status": "PROTOTYPE_PATCH_READY_OFFLINE_VERIFIED",
+  "boot_arg_gate": "sweetdualcdc=1",
+  "patch": {
+    "path": "patches/0063-kernel-p2-13-dual-cdc-proto.patch",
+    "sha256": "916a350e52fdfa8cf712803074b8a594d2e8f1578b2bb3f540b9ab7063f62366",
+    "frozen_objects_touched": 0,
+    "data_const_impact_bytes": 0
+  },
+  "usb_descriptor": {
+    "device_class": "0xEF/0x02/0x01 (Composite IAD)",
+    "vid": "0x1209",
+    "pid_dual": "0x0002",
+    "config_total_bytes": 141,
+    "num_interfaces": 4,
+    "cdc0_serial": {
+      "interfaces": [0, 1],
+      "endpoints": ["0x82 (int IN)", "0x01 (bulk OUT)", "0x81 (bulk IN)"],
+      "role": "Primary COM17 serial telemetry"
+    },
+    "cdc1_kdp": {
+      "interfaces": [2, 3],
+      "endpoints": ["0x84 (int IN)", "0x03 (bulk OUT)", "0x83 (bulk IN)"],
+      "role": "Secondary KDP / lldb kernel debug channel"
+    }
+  },
+  "descriptor_verify": "LEN: 141 DECL: 141 IF: 4 PASS"
+}
