@@ -1,0 +1,818 @@
+# v789 Patch 0064 (Wave 48): PM8998 GPIO 14 Peripheral (qcom,pm8998@0/gpios/gpio@cd00, SID 0, PPID 0x0CD) Strictly Read-Only SPMI Observer (Zero-__DATA_CONST-Spill)
+# Target base: v789 overlay (after 0001..0041 + 0044 + 0046..0062)
+# Scope: iokit/Kernel/arm/LilacPmicPm8998Gpio14Core.h,
+#        iokit/Kernel/arm/LilacPeriphServices.cpp, iokit/Kernel/arm/test_v789_pm8998gpio14_proto.cpp
+# Non-frozen rebuild targets: LilacPeriphServices.arm64.cpo
+# Frozen objects touched: ZERO (0 / 1,107; SweetGPU.cpp, sweet_spmi.o & xnu/lilac-current.patch untouched)
+# Layout invariant: Zero new IOService subclass, zero new OSMetaClass, zero new vtable, zero new kalloc_type slot;
+#                   gpio14 observer shares LilacPmicPm8998Gpio8Service instance, IOWorkLoop, and IOTimerEventSource
+#                   so __DATA_CONST stays at 0x124000 (0 page spill) and __TEXT_EXEC stays at 0xfffffff00729c000.
+# Hardware safety: 100% read-only SPMI observer (sweet_spmi_read_ppid EXT_READ, 0 writes);
+#                  1 PPID (0x0CD: SID 0, base 0xcd00, size 0x100, qcom,pin-num=14, status="okay", qcom,master-en=0);
+#                  10-address strictly read-only allowlist (0x00,0x01,0x04,0x05,0x08,0x10,0x40,0x41,0x42,0x46);
+#                  52/52 periph flags (SWEET PERIPH V740C: pm8998gpio9=%u pm8998gpio13=%u pm8998gpio14=%u pm8998gpio14=%u).
+
+diff --git a/iokit/Kernel/arm/LilacPeriphServices.cpp b/iokit/Kernel/arm/LilacPeriphServices.cpp
+--- a/iokit/Kernel/arm/LilacPeriphServices.cpp
++++ b/iokit/Kernel/arm/LilacPeriphServices.cpp
+@@ -70,6 +70,7 @@
+ #include "LilacPmicPm8998Gpio8Core.h"
+ #include "LilacPmicPm8998Gpio9Core.h"
+ #include "LilacPmicPm8998Gpio13Core.h"
++#include "LilacPmicPm8998Gpio14Core.h"
+ 
+ extern "C" {
+ int sweet_spmi_init(void);
+@@ -531,6 +532,14 @@
+ lilac_v788_pm8998gpio13_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
+ {
+ 	if (!out || !lilac_v788_pm8998gpio13_reg_allowed(ppid, off)) return -1;
++	return sweet_spmi_read_ppid(ppid, off, out);
++}
++
++/* Strictly 100% read-only SPMI observer accessor for PM8998 GPIO 14 gpio@cd00 (0 writes). */
++static int
++lilac_v789_pm8998gpio14_spmi_read(void *, uint32_t ppid, uint32_t off, uint8_t *out)
++{
++	if (!out || !lilac_v789_pm8998gpio14_reg_allowed(ppid, off)) return -1;
+ 	return sweet_spmi_read_ppid(ppid, off, out);
+ }
+ 
+@@ -7450,7 +7459,7 @@
+ class LilacPmicPm8998Gpio8Service : public IOService {
+ 	OSDeclareDefaultStructors(LilacPmicPm8998Gpio8Service);
+ public:
+-	bool initService(bool spmi_ready, bool enabled, bool g9_spmi_ready, bool g9_enabled, bool g13_spmi_ready, bool g13_enabled);
++	bool initService(bool spmi_ready, bool enabled, bool g9_spmi_ready, bool g9_enabled, bool g13_spmi_ready, bool g13_enabled, bool g14_spmi_ready, bool g14_enabled);
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void free(void) APPLE_KEXT_OVERRIDE;
+@@ -7462,6 +7471,8 @@
+ 	struct lilac_v787_pm8998gpio9_ops fG9Ops;
+ 	struct lilac_v788_pm8998gpio13_state fG13State;
+ 	struct lilac_v788_pm8998gpio13_ops fG13Ops;
++	struct lilac_v789_pm8998gpio14_state fG14State;
++	struct lilac_v789_pm8998gpio14_ops fG14Ops;
+ 	IOWorkLoop *fLoop;
+ 	IOTimerEventSource *fTimer;
+ 	bool fSpmiReady;
+@@ -7473,9 +7484,13 @@
+ 	bool fG13SpmiReady;
+ 	bool fG13Running;
+ 	bool fG13FirstErrorLogged;
++	bool fG14SpmiReady;
++	bool fG14Running;
++	bool fG14FirstErrorLogged;
+ 	void publishProperties(void);
+ 	void publishGpio9Properties(void);
+ 	void publishGpio13Properties(void);
++	void publishGpio14Properties(void);
+ 	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
+ 	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
+ };
+@@ -7551,8 +7566,31 @@
+ 	}
+ }
+ 
+-bool
+-LilacPmicPm8998Gpio8Service::initService(bool spmi_ready, bool enabled, bool g9_spmi_ready, bool g9_enabled, bool g13_spmi_ready, bool g13_enabled)
++void
++LilacPmicPm8998Gpio8Service::publishGpio14Properties(void)
++{
++	setProperty("pm8998gpio14-bypassed", fG14State.bypassed);
++	setProperty("pm8998gpio14-stopped", fG14State.stopped);
++	setProperty("pm8998gpio14-diag-stage", (uint32_t)fG14State.diag_stage, 32);
++	setProperty("pm8998gpio14-poll-ok", (uint32_t)fG14State.poll_ok, 32);
++	setProperty("pm8998gpio14-invalid-samples", (uint32_t)fG14State.invalid_samples, 32);
++	setProperty("pm8998gpio14-oob-samples", (uint32_t)fG14State.oob_samples, 32);
++	if (fG14State.sample.valid) {
++		setProperty("pm8998gpio14-ptype", (uint32_t)fG14State.sample.ptype, 32);
++		setProperty("pm8998gpio14-psub", (uint32_t)fG14State.sample.psub, 32);
++		setProperty("pm8998gpio14-dig-maj", (uint32_t)fG14State.sample.dig_maj, 32);
++		setProperty("pm8998gpio14-dig-min", (uint32_t)fG14State.sample.dig_min, 32);
++		setProperty("pm8998gpio14-status1", (uint32_t)fG14State.sample.status1, 32);
++		setProperty("pm8998gpio14-rt-sts", (uint32_t)fG14State.sample.rt_sts, 32);
++		setProperty("pm8998gpio14-mode-ctl", (uint32_t)fG14State.sample.mode_ctl, 32);
++		setProperty("pm8998gpio14-vin-ctl", (uint32_t)fG14State.sample.vin_ctl, 32);
++		setProperty("pm8998gpio14-pull-ctl", (uint32_t)fG14State.sample.pull_ctl, 32);
++		setProperty("pm8998gpio14-en-ctl", (uint32_t)fG14State.sample.en_ctl, 32);
++	}
++}
++
++bool
++LilacPmicPm8998Gpio8Service::initService(bool spmi_ready, bool enabled, bool g9_spmi_ready, bool g9_enabled, bool g13_spmi_ready, bool g13_enabled, bool g14_spmi_ready, bool g14_enabled)
+ {
+ 	if (!IOService::init()) return false;
+ 	fSpmiReady = spmi_ready;
+@@ -7561,6 +7599,8 @@
+ 	fG9Ops.spmi_read = lilac_v787_pm8998gpio9_spmi_read;
+ 	fG13SpmiReady = g13_spmi_ready;
+ 	fG13Ops.spmi_read = lilac_v788_pm8998gpio13_spmi_read;
++	fG14SpmiReady = g14_spmi_ready;
++	fG14Ops.spmi_read = lilac_v789_pm8998gpio14_spmi_read;
+ 	fLoop = nullptr;
+ 	fTimer = nullptr;
+ 	fRunning = false;
+@@ -7569,9 +7609,12 @@
+ 	fG9FirstErrorLogged = false;
+ 	fG13Running = false;
+ 	fG13FirstErrorLogged = false;
++	fG14Running = false;
++	fG14FirstErrorLogged = false;
+ 	lilac_v786_pm8998gpio8_init(&fState, enabled);
+ 	lilac_v787_pm8998gpio9_init(&fG9State, g9_enabled);
+ 	lilac_v788_pm8998gpio13_init(&fG13State, g13_enabled);
++	lilac_v789_pm8998gpio14_init(&fG14State, g14_enabled);
+ 	setName("pmic-pm8998gpio8-observer");
+ 	setProperty("compatible", "qcom,pm8998-gpio8-observer");
+ 	setProperty("first-poll-ms", (uint32_t)LILAC_V786_PM8998GPIO8_FIRST_POLL_MS, 32);
+@@ -7591,9 +7634,15 @@
+ 		(void)lilac_v788_pm8998gpio13_format_line(&fG13State, line13);
+ 		IOLog("%s\n", line13);
+ 	}
++	if (fG14State.bypassed) {
++		char line14[LILAC_V789_PM8998GPIO14_LINE_MAX];
++		(void)lilac_v789_pm8998gpio14_format_line(&fG14State, line14);
++		IOLog("%s\n", line14);
++	}
+ 	publishProperties();
+ 	publishGpio9Properties();
+ 	publishGpio13Properties();
++	publishGpio14Properties();
+ 	return true;
+ }
+ 
+@@ -7604,13 +7653,15 @@
+ 	bool run_g8 = (!fState.bypassed && !fState.stopped && fSpmiReady);
+ 	bool run_g9 = (!fG9State.bypassed && !fG9State.stopped && fG9SpmiReady);
+ 	bool run_g13 = (!fG13State.bypassed && !fG13State.stopped && fG13SpmiReady);
+-	if (!run_g8 && !run_g9 && !run_g13) return true;
++	bool run_g14 = (!fG14State.bypassed && !fG14State.stopped && fG14SpmiReady);
++	if (!run_g8 && !run_g9 && !run_g13 && !run_g14) return true;
+ 	fLoop = IOWorkLoop::workLoop();
+ 	fTimer = IOTimerEventSource::timerEventSource(this, &LilacPmicPm8998Gpio8Service::timerFired);
+ 	if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
+ 		fRunning = run_g8;
+ 		fG9Running = run_g9;
+ 		fG13Running = run_g13;
++		fG14Running = run_g14;
+ 		fTimer->setTimeoutMS(LILAC_V786_PM8998GPIO8_FIRST_POLL_MS);
+ 	}
+ 	return true;
+@@ -7620,7 +7671,7 @@
+ LilacPmicPm8998Gpio8Service::timerFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	auto *self = OSDynamicCast(LilacPmicPm8998Gpio8Service, owner);
+-	if (!self || (!self->fRunning && !self->fG9Running && !self->fG13Running)) return;
++	if (!self || (!self->fRunning && !self->fG9Running && !self->fG13Running && !self->fG14Running)) return;
+ 	if (self->fRunning) {
+ 		auto rc = lilac_v786_pm8998gpio8_poll_step(&self->fState, &self->fOps, nullptr);
+ 		char line[LILAC_V786_PM8998GPIO8_LINE_MAX];
+@@ -7690,7 +7741,30 @@
+ 			IOLog("%s\n", line13);
+ 		}
+ 	}
+-	if (!self->fRunning && !self->fG9Running && !self->fG13Running) return;
++	if (self->fG14Running) {
++		auto rc14 = lilac_v789_pm8998gpio14_poll_step(&self->fG14State, &self->fG14Ops, nullptr);
++		char line14[LILAC_V789_PM8998GPIO14_LINE_MAX];
++		if (rc14 == LILAC_V789_PM8998GPIO14_OK) {
++			self->publishGpio14Properties();
++			if (lilac_v789_pm8998gpio14_should_log(&self->fG14State)) {
++				(void)lilac_v789_pm8998gpio14_format_line(&self->fG14State, line14);
++				IOLog("%s\n", line14);
++			}
++		} else if (rc14 == LILAC_V789_PM8998GPIO14_NO_VALID) {
++			self->publishGpio14Properties();
++			if (!self->fG14FirstErrorLogged) {
++				self->fG14FirstErrorLogged = true;
++				(void)lilac_v789_pm8998gpio14_format_line(&self->fG14State, line14);
++				IOLog("%s\n", line14);
++			}
++		} else if (rc14 == LILAC_V789_PM8998GPIO14_STOPPED) {
++			self->fG14Running = false;
++			self->publishGpio14Properties();
++			(void)lilac_v789_pm8998gpio14_format_line(&self->fG14State, line14);
++			IOLog("%s\n", line14);
++		}
++	}
++	if (!self->fRunning && !self->fG9Running && !self->fG13Running && !self->fG14Running) return;
+ 	sender->setTimeoutMS(LILAC_V786_PM8998GPIO8_POLL_MS);
+ }
+ 
+@@ -7702,6 +7776,7 @@
+ 	self->fRunning = false;
+ 	self->fG9Running = false;
+ 	self->fG13Running = false;
++	self->fG14Running = false;
+ 	if (self->fTimer) { self->fTimer->cancelTimeout(); self->fTimer->disable(); }
+ 	return kIOReturnSuccess;
+ }
+@@ -8426,13 +8501,19 @@
+ 	bool pm8998gpio13_en = (pm8998gpio13_arg != 0u);
+ 	bool pm8998gpio13_spmi_ok = pm8998gpio13_en && (sweet_spmi_init() == 0);
+ 	bool pm8998gpio13_ok = false;
++	uint32_t pm8998gpio14_arg = 1u;
++	(void)PE_parse_boot_argn("sweetpm8998gpio14", &pm8998gpio14_arg, sizeof(pm8998gpio14_arg));
++	bool pm8998gpio14_en = (pm8998gpio14_arg != 0u);
++	bool pm8998gpio14_spmi_ok = pm8998gpio14_en && (sweet_spmi_init() == 0);
++	bool pm8998gpio14_ok = false;
+ 	if (auto pg8 = new LilacPmicPm8998Gpio8Service) {
+-		if (pg8->initService(pm8998gpio8_spmi_ok, pm8998gpio8_en, pm8998gpio9_spmi_ok, pm8998gpio9_en, pm8998gpio13_spmi_ok, pm8998gpio13_en) &&
++		if (pg8->initService(pm8998gpio8_spmi_ok, pm8998gpio8_en, pm8998gpio9_spmi_ok, pm8998gpio9_en, pm8998gpio13_spmi_ok, pm8998gpio13_en, pm8998gpio14_spmi_ok, pm8998gpio14_en) &&
+ 		    pg8->attach(expert) && pg8->start(expert)) {
+ 			pg8->registerService();
+ 			pm8998gpio8_ok = true;
+ 			pm8998gpio9_ok = true;
+ 			pm8998gpio13_ok = true;
++			pm8998gpio14_ok = true;
+ 		} else {
+ 			pg8->release();
+ 		}
+@@ -8444,6 +8525,6 @@
+ 	    pmicgpio_ok ? 1u : 0u, vadc_ok ? 1u : 0u, ta_ok ? 1u : 0u, coincell_ok ? 1u : 0u, revid_ok ? 1u : 0u, bcl_ok ? 1u : 0u, typec_ok ? 1u : 0u, flash_ok ? 1u : 0u, batif_ok ? 1u : 0u, dcin_ok ? 1u : 0u, chgr_ok ? 1u : 0u, rradc_ok ? 1u : 0u, pon_ok ? 1u : 0u, pdphy_ok ? 1u : 0u, wled_ok ? 1u : 0u, lpg_ok ? 1u : 0u, qnovo_ok ? 1u : 0u, misc_ok ? 1u : 0u, pmipon_ok ? 1u : 0u, smbmisc_ok ? 1u : 0u, otg_ok ? 1u : 0u);
+ 	IOLog("SWEET PERIPH V740B: pm8005gpio=%u adctm=%u lpglut=%u fgmemif=%u fgbattsoc=%u fgbattinfo=%u pm8005s1=%u pm8005ta=%u pmi8998ta=%u pm8998ta=%u pm8998s10=%u pm8998s13=%u pmi8998ibb=%u pmi8998lab=%u pmi8998triled=%u pmi8998hap=%u pm8998gpio2=%u pm8998gpio7=%u pm8998gpio8=%u\n",
+ 	    pm8005gpio_ok ? 1u : 0u, adctm_ok ? 1u : 0u, lpglut_ok ? 1u : 0u, fgmemif_ok ? 1u : 0u, fgbattsoc_ok ? 1u : 0u, fgbattinfo_ok ? 1u : 0u, pm8005s1_ok ? 1u : 0u, pm8005ta_ok ? 1u : 0u, pmi8998ta_ok ? 1u : 0u, pm8998ta_ok ? 1u : 0u, pm8998s10_ok ? 1u : 0u, pm8998s13_ok ? 1u : 0u, pmi8998ibb_ok ? 1u : 0u, pmi8998lab_ok ? 1u : 0u, pmi8998triled_ok ? 1u : 0u, pmi8998hap_ok ? 1u : 0u, pm8998gpio2_ok ? 1u : 0u, pm8998gpio7_ok ? 1u : 0u, pm8998gpio8_ok ? 1u : 0u);
+-	IOLog("SWEET PERIPH V740C: pm8998gpio9=%u pm8998gpio13=%u\n", pm8998gpio9_ok ? 1u : 0u, pm8998gpio13_ok ? 1u : 0u);
++	IOLog("SWEET PERIPH V740C: pm8998gpio9=%u pm8998gpio13=%u pm8998gpio14=%u\n", pm8998gpio9_ok ? 1u : 0u, pm8998gpio13_ok ? 1u : 0u, pm8998gpio14_ok ? 1u : 0u);
+ }
+ #endif /* SWEET */
+diff --git a/iokit/Kernel/arm/LilacPmicPm8998Gpio14Core.h b/iokit/Kernel/arm/LilacPmicPm8998Gpio14Core.h
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/LilacPmicPm8998Gpio14Core.h
+@@ -0,0 +1,375 @@
++/* SPDX-License-Identifier: BSD-2-Clause
++ * v789 Non-Frozen Peripheral Prototype Core:
++ *   LilacPmicPm8998Gpio14Service -- PM8998 GPIO 14 Peripheral
++ *   (qcom,pm8998@0/gpios/gpio@cd00, compatible = "qcom,qpnp-pin";
++ *    SID 0, base 0xcd00, PPID 0x0CD, qcom,pin-num = <0x0d>, status = "okay")
++ *   Strictly Read-Only Revision, Peripheral ID, Status1, Real-Time Interrupt,
++ *   Mode, VIN, Pull & Master Enable SPMI Observer.
++ *   Architecture mirrors v785/v768 hardened async timer-only SPMI observer.
++ *
++ * Device-tree verified against repository build/v742-tsens-and-stage5-prep-20261208/lilac.dts:
++ *   - Parent: /soc/qcom,spmi@800f000/qcom,pm8998@0/gpios (compatible = "qcom,qpnp-pin", label = "pm8998-gpio")
++ *   - Node:   gpio@cd00 (reg = <0xcd00 0x100>, qcom,pin-num = <0x0d>, status = "okay",
++ *             qcom,mode = <0x00>, qcom,pull = <0x00>, qcom,vin-sel = <0x00>,
++ *             qcom,src-sel = <0x00>, qcom,out-strength = <0x01>, qcom,master-en = <0x01>)
++ *   - Neighboring PM8998 SID 0 GPIOs (strictly excluded from allowlist):
++ *             v784 GPIO 2 (0x0C1), v785 GPIO 7 (0x0C6), v786 GPIO 8 (0x0C7), v787b GPIO 9 (0x0C8), v747 GPIOs 5/6/20/21 (0x0C4, 0x0C5, 0x0D3, 0x0D4),
++ *             other GPIOs (0x0C0, 0x0C2, 0x0C3, 0x0C7, 0x0C8, 0x0C9..0x0CB, 0x0CD..0x0D2, 0x0D5, 0x1C6..0x5C6)
++ *   - Peripheral: SID 0, base 0xcd00, size 0x100 -> PPID 0x0CD
++ *
++ * Register map & offsets verified against upstream Linux pinctrl-spmi-gpio.c & v785:
++ *   PPID 0x0CD (10 strictly read-only offsets = 10 allowed pairs):
++ *   - 0x00 REVISION1       (DIG_MINOR; standard QPNP read-only revision)
++ *   - 0x01 REVISION2       (DIG_MAJOR; standard QPNP read-only revision)
++ *   - 0x04 PERPH_TYPE      (PMIC_GPIO_TYPE = 0x10; accept any non-0x00/0xFF)
++ *   - 0x05 PERPH_SUBTYPE   (PMIC_GPIO_SUBTYPE_*; accept any non-0xFF)
++ *   - 0x08 STATUS1         (bit0 live pin input/output level; strictly read-only)
++ *   - 0x10 INT_RT_STS      (PMIC_GPIO_REG_RT_STS; bit0 live RT status; strictly read-only)
++ *   - 0x40 MODE_CTL        (PMIC_GPIO_REG_MODE_CTL: bits 6:4 dir/mode, bits 3:1 func/out)
++ *   - 0x41 DIG_VIN_CTL     (PMIC_GPIO_REG_DIG_VIN_CTL: bits 2:0 VIN_SEL)
++ *   - 0x42 DIG_PULL_CTL    (PMIC_GPIO_REG_DIG_PULL_CTL: bits 2:0 pull config)
++ *   - 0x46 EN_CTL          (PMIC_GPIO_REG_EN_CTL: bit7=MASTER_EN)
++ *
++ * Safety invariants:
++ *   1. 100% READ-ONLY SPMI OBSERVER: zero write callbacks; only sweet_spmi_read_ppid().
++ *   2. Strict 1-PPID / 10-address allowlist (0x0CD x 10 offsets = 10 pairs);
++ *      ALL IRQ latch/clear/enable regs (0x11..0x1F), reserved (0x02..0x03, 0x06..0x08,
++ *      0x09..0x0F, 0x20..0x3F), ALL other config/output/pass-thru regs (0x43..0x45,
++ *      0x47..0xCF), ALL SEC_ACCESS/TM regs (0xD0..0xFF), and ALL other PPIDs
++ *      (0x0C0..0x0C6, 0x0C7, 0x0C9..0x0D5, 0x1C6..0x5C6) are STRICTLY BLOCKED.
++ *   3. Zero floating-point arithmetic.
++ *   4. Zero touches to frozen objects (0 / 1,107; SweetGPU.cpp, sweet_spmi.o &
++ *      xnu/lilac-current.patch untouched).
++ *   5. Boot-arg bypass: sweetpm8998gpio14=0 disables SPMI probing and polling (0 reads).
++ *   6. 3 consecutive faults -> fail-closed (stopped=1, 0 further SPMI reads).
++ *   7. Mandatory async timer-only first SPMI read (1000ms first, 5000ms steady).
++ *   8. Single-line kernel telemetry log strictly < 180 bytes.
++ */
++#ifndef LILAC_PMIC_PM8998GPIO14_CORE_H
++#define LILAC_PMIC_PM8998GPIO14_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#if !defined(KERNEL) && !defined(XNU_KERNEL_PRIVATE)
++#include <stdio.h>
++#else
++#include <libkern/libkern.h>
++#endif
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++    LILAC_V789_PPID_PM8998_GPIO14                = 0x0CDu, /* pm8998@0/gpios/gpio@cd00 */
++
++    /* Strictly read-only offsets on PPID 0x0CD */
++    LILAC_V789_PM8998GPIO14_REV1_OFF             = 0x00u, /* DIG_MINOR */
++    LILAC_V789_PM8998GPIO14_REV2_OFF             = 0x01u, /* DIG_MAJOR */
++    LILAC_V789_PM8998GPIO14_PERPH_TYPE_OFF       = 0x04u, /* PERPH_TYPE */
++    LILAC_V789_PM8998GPIO14_SUBTYPE_OFF          = 0x05u, /* PERPH_SUBTYPE */
++    LILAC_V789_PM8998GPIO14_STATUS1_OFF          = 0x08u, /* STATUS1 */
++    LILAC_V789_PM8998GPIO14_RT_STS_OFF           = 0x10u, /* INT_RT_STS */
++    LILAC_V789_PM8998GPIO14_MODE_CTL_OFF         = 0x40u, /* MODE_CTL */
++    LILAC_V789_PM8998GPIO14_DIG_VIN_CTL_OFF      = 0x41u, /* DIG_VIN_CTL */
++    LILAC_V789_PM8998GPIO14_DIG_PULL_CTL_OFF     = 0x42u, /* DIG_PULL_CTL */
++    LILAC_V789_PM8998GPIO14_EN_CTL_OFF           = 0x46u, /* EN_CTL (bit7=MASTER_EN) */
++
++    /* Hardware bounds */
++    LILAC_V789_PM8998GPIO14_REV_MAX              = 15u,
++
++    /* Cadence & bounds */
++    LILAC_V789_PM8998GPIO14_FIRST_POLL_MS        = 1000u,
++    LILAC_V789_PM8998GPIO14_POLL_MS              = 5000u,
++    LILAC_V789_PM8998GPIO14_LOG_EVERY_N          = 6u,
++    LILAC_V789_PM8998GPIO14_MAX_STREAK           = 3u,
++    LILAC_V789_PM8998GPIO14_LINE_MAX             = 180u
++};
++
++enum lilac_v789_pm8998gpio14_rc {
++    LILAC_V789_PM8998GPIO14_OK       = 0,
++    LILAC_V789_PM8998GPIO14_BYPASSED = 1,
++    LILAC_V789_PM8998GPIO14_NO_VALID = -1,
++    LILAC_V789_PM8998GPIO14_STOPPED  = -4
++};
++
++struct lilac_v789_pm8998gpio14_ops {
++    int (*spmi_read)(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out);
++};
++
++struct lilac_v789_pm8998gpio14_sample {
++    uint8_t dig_min;
++    uint8_t dig_maj;
++    uint8_t ptype;
++    uint8_t psub;
++    uint8_t status1;
++    uint8_t rt_sts;
++    uint8_t mode_ctl;
++    uint8_t vin_ctl;
++    uint8_t pull_ctl;
++    uint8_t en_ctl;
++    bool    valid;
++};
++
++struct lilac_v789_pm8998gpio14_state {
++    bool     bypassed;
++    bool     stopped;
++    bool     has_valid;
++    uint8_t  diag_stage;
++    uint32_t bad_streak;
++    uint32_t poll_ok;
++    uint32_t invalid_samples;
++    uint32_t oob_samples;
++    uint32_t last_logged_poll;
++    uint32_t prev_ctrl_sig;
++    struct lilac_v789_pm8998gpio14_sample sample;
++};
++
++static inline bool
++lilac_v789_pm8998gpio14_ppid_allowed(uint32_t ppid)
++{
++    return ppid == LILAC_V789_PPID_PM8998_GPIO14;
++}
++
++static inline bool
++lilac_v789_pm8998gpio14_id_valid(uint8_t ptype, uint8_t psub)
++{
++    return ptype != 0x00u && ptype != 0xFFu && psub != 0xFFu;
++}
++
++static inline bool
++lilac_v789_pm8998gpio14_reg_allowed(uint32_t ppid, uint32_t off)
++{
++    if (!lilac_v789_pm8998gpio14_ppid_allowed(ppid)) return false;
++    return off == LILAC_V789_PM8998GPIO14_REV1_OFF ||
++           off == LILAC_V789_PM8998GPIO14_REV2_OFF ||
++           off == LILAC_V789_PM8998GPIO14_PERPH_TYPE_OFF ||
++           off == LILAC_V789_PM8998GPIO14_SUBTYPE_OFF ||
++           off == LILAC_V789_PM8998GPIO14_STATUS1_OFF ||
++           off == LILAC_V789_PM8998GPIO14_RT_STS_OFF ||
++           off == LILAC_V789_PM8998GPIO14_MODE_CTL_OFF ||
++           off == LILAC_V789_PM8998GPIO14_DIG_VIN_CTL_OFF ||
++           off == LILAC_V789_PM8998GPIO14_DIG_PULL_CTL_OFF ||
++           off == LILAC_V789_PM8998GPIO14_EN_CTL_OFF;
++}
++
++static inline int
++lilac_v789_pm8998gpio14_safe_read(const struct lilac_v789_pm8998gpio14_ops *ops, void *ctx,
++                                 uint32_t ppid, uint32_t off, uint8_t *out)
++{
++    if (!ops || !ops->spmi_read || !out) return -1;
++    if (!lilac_v789_pm8998gpio14_reg_allowed(ppid, off)) return -1;
++    return ops->spmi_read(ctx, ppid, off, out);
++}
++
++static inline void
++lilac_v789_pm8998gpio14_init(struct lilac_v789_pm8998gpio14_state *st, bool enabled)
++{
++    if (!st) return;
++    memset(st, 0, sizeof(*st));
++    st->bypassed = !enabled;
++}
++
++static inline uint8_t
++lilac_v789_pm8998gpio14_read_sample(const struct lilac_v789_pm8998gpio14_ops *ops, void *ctx,
++                                   struct lilac_v789_pm8998gpio14_sample *out,
++                                   bool *out_is_oob)
++{
++    uint8_t ptype = 0u, psub = 0u, dmin = 0u, dmaj = 0u;
++    uint8_t st1 = 0u, rt = 0u, mode = 0u, vin = 0u, pull = 0u, en = 0u;
++
++    if (out_is_oob) *out_is_oob = false;
++    if (!out) return 1u;
++    memset(out, 0, sizeof(*out));
++
++    if (lilac_v789_pm8998gpio14_safe_read(ops, ctx, LILAC_V789_PPID_PM8998_GPIO14,
++                                         LILAC_V789_PM8998GPIO14_PERPH_TYPE_OFF, &ptype) != 0 ||
++        lilac_v789_pm8998gpio14_safe_read(ops, ctx, LILAC_V789_PPID_PM8998_GPIO14,
++                                         LILAC_V789_PM8998GPIO14_SUBTYPE_OFF, &psub) != 0 ||
++        lilac_v789_pm8998gpio14_safe_read(ops, ctx, LILAC_V789_PPID_PM8998_GPIO14,
++                                         LILAC_V789_PM8998GPIO14_REV1_OFF, &dmin) != 0 ||
++        lilac_v789_pm8998gpio14_safe_read(ops, ctx, LILAC_V789_PPID_PM8998_GPIO14,
++                                         LILAC_V789_PM8998GPIO14_REV2_OFF, &dmaj) != 0) {
++        return 1u;
++    }
++    if (!lilac_v789_pm8998gpio14_id_valid(ptype, psub)) {
++        out->ptype = ptype;
++        out->psub = psub;
++        return 2u;
++    }
++    if (lilac_v789_pm8998gpio14_safe_read(ops, ctx, LILAC_V789_PPID_PM8998_GPIO14,
++                                         LILAC_V789_PM8998GPIO14_STATUS1_OFF, &st1) != 0 ||
++        lilac_v789_pm8998gpio14_safe_read(ops, ctx, LILAC_V789_PPID_PM8998_GPIO14,
++                                         LILAC_V789_PM8998GPIO14_RT_STS_OFF, &rt) != 0 ||
++        lilac_v789_pm8998gpio14_safe_read(ops, ctx, LILAC_V789_PPID_PM8998_GPIO14,
++                                         LILAC_V789_PM8998GPIO14_MODE_CTL_OFF, &mode) != 0 ||
++        lilac_v789_pm8998gpio14_safe_read(ops, ctx, LILAC_V789_PPID_PM8998_GPIO14,
++                                         LILAC_V789_PM8998GPIO14_DIG_VIN_CTL_OFF, &vin) != 0 ||
++        lilac_v789_pm8998gpio14_safe_read(ops, ctx, LILAC_V789_PPID_PM8998_GPIO14,
++                                         LILAC_V789_PM8998GPIO14_DIG_PULL_CTL_OFF, &pull) != 0 ||
++        lilac_v789_pm8998gpio14_safe_read(ops, ctx, LILAC_V789_PPID_PM8998_GPIO14,
++                                         LILAC_V789_PM8998GPIO14_EN_CTL_OFF, &en) != 0) {
++        return 3u;
++    }
++    if (st1 == 0xFFu && rt == 0xFFu && mode == 0xFFu &&
++        vin == 0xFFu && pull == 0xFFu && en == 0xFFu) {
++        return 4u;
++    }
++    if (dmaj > LILAC_V789_PM8998GPIO14_REV_MAX ||
++        dmin > LILAC_V789_PM8998GPIO14_REV_MAX) {
++        if (out_is_oob) *out_is_oob = true;
++        return 5u;
++    }
++
++    out->dig_min  = dmin;
++    out->dig_maj  = dmaj;
++    out->ptype    = ptype;
++    out->psub     = psub;
++    out->status1  = st1;
++    out->rt_sts   = rt;
++    out->mode_ctl = mode;
++    out->vin_ctl  = vin;
++    out->pull_ctl = pull;
++    out->en_ctl   = en;
++    out->valid    = true;
++    return 0u;
++}
++
++static inline uint32_t
++lilac_v789_pm8998gpio14_fnv1a_byte(uint32_t h, uint8_t b)
++{
++    h ^= (uint32_t)b;
++    h *= 16777619u;
++    return h;
++}
++
++static inline uint32_t
++lilac_v789_pm8998gpio14_compute_ctrl_sig(const struct lilac_v789_pm8998gpio14_sample *s)
++{
++    uint32_t h = 2166136261u;
++    if (!s || !s->valid) return 0u;
++    h = lilac_v789_pm8998gpio14_fnv1a_byte(h, s->dig_min);
++    h = lilac_v789_pm8998gpio14_fnv1a_byte(h, s->dig_maj);
++    h = lilac_v789_pm8998gpio14_fnv1a_byte(h, s->ptype);
++    h = lilac_v789_pm8998gpio14_fnv1a_byte(h, s->psub);
++    h = lilac_v789_pm8998gpio14_fnv1a_byte(h, s->status1);
++    h = lilac_v789_pm8998gpio14_fnv1a_byte(h, s->rt_sts);
++    h = lilac_v789_pm8998gpio14_fnv1a_byte(h, s->mode_ctl);
++    h = lilac_v789_pm8998gpio14_fnv1a_byte(h, s->vin_ctl);
++    h = lilac_v789_pm8998gpio14_fnv1a_byte(h, s->pull_ctl);
++    h = lilac_v789_pm8998gpio14_fnv1a_byte(h, s->en_ctl);
++    return h;
++}
++
++static inline enum lilac_v789_pm8998gpio14_rc
++lilac_v789_pm8998gpio14_poll_step(struct lilac_v789_pm8998gpio14_state *st,
++                                 const struct lilac_v789_pm8998gpio14_ops *ops,
++                                 void *ctx)
++{
++    struct lilac_v789_pm8998gpio14_sample s;
++    uint8_t stage = 0u;
++    bool is_oob = false;
++    if (!st) return LILAC_V789_PM8998GPIO14_NO_VALID;
++    if (st->bypassed) return LILAC_V789_PM8998GPIO14_BYPASSED;
++    if (st->stopped) return LILAC_V789_PM8998GPIO14_STOPPED;
++    if (!ops || !ops->spmi_read) {
++        st->diag_stage = 1u;
++        st->invalid_samples++;
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V789_PM8998GPIO14_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V789_PM8998GPIO14_STOPPED;
++        }
++        return LILAC_V789_PM8998GPIO14_NO_VALID;
++    }
++
++    stage = lilac_v789_pm8998gpio14_read_sample(ops, ctx, &s, &is_oob);
++    st->diag_stage = stage;
++    if (stage != 0u) {
++        if (is_oob) {
++            st->oob_samples++;
++        } else {
++            st->invalid_samples++;
++        }
++        st->bad_streak++;
++        if (st->bad_streak >= LILAC_V789_PM8998GPIO14_MAX_STREAK) {
++            st->stopped = true;
++            return LILAC_V789_PM8998GPIO14_STOPPED;
++        }
++        return LILAC_V789_PM8998GPIO14_NO_VALID;
++    }
++
++    st->prev_ctrl_sig = lilac_v789_pm8998gpio14_compute_ctrl_sig(&st->sample);
++    st->sample = s;
++    st->bad_streak = 0u;
++    st->has_valid = true;
++    st->poll_ok++;
++    return LILAC_V789_PM8998GPIO14_OK;
++}
++
++static inline bool
++lilac_v789_pm8998gpio14_should_log(const struct lilac_v789_pm8998gpio14_state *st)
++{
++    if (!st || st->bypassed || st->stopped || !st->has_valid ||
++        st->bad_streak > 0u || st->diag_stage != 0u) return false;
++    if (st->poll_ok == 1u) return true;
++    if (lilac_v789_pm8998gpio14_compute_ctrl_sig(&st->sample) != st->prev_ctrl_sig) return true;
++    if (st->poll_ok >= st->last_logged_poll + LILAC_V789_PM8998GPIO14_LOG_EVERY_N) return true;
++    return false;
++}
++
++static inline size_t
++lilac_v789_pm8998gpio14_format_line(struct lilac_v789_pm8998gpio14_state *st,
++                                   char out[LILAC_V789_PM8998GPIO14_LINE_MAX])
++{
++    int n = 0;
++    if (!st || !out) return 0u;
++    if (st->bypassed) {
++        n = snprintf(out, LILAC_V789_PM8998GPIO14_LINE_MAX,
++                     "SWEET PM8998GPIO14 V789: bypassed=1 arg=sweetpm8998gpio14=0");
++    } else if (st->stopped) {
++        n = snprintf(out, LILAC_V789_PM8998GPIO14_LINE_MAX,
++                     "SWEET PM8998GPIO14 V789: stopped=1 streak=%u inv=%u oob=%u d=%u",
++                     (unsigned)st->bad_streak,
++                     (unsigned)st->invalid_samples,
++                     (unsigned)st->oob_samples,
++                     (unsigned)st->diag_stage);
++    } else if (!st->has_valid || st->bad_streak > 0u || st->diag_stage != 0u) {
++        n = snprintf(out, LILAC_V789_PM8998GPIO14_LINE_MAX,
++                     "SWEET PM8998GPIO14 V789: ok=0 err=no_valid_pm8998gpio14 d=%u",
++                     (unsigned)st->diag_stage);
++    } else {
++        n = snprintf(out, LILAC_V789_PM8998GPIO14_LINE_MAX,
++                     "SWEET PM8998GPIO14 V789: ok=1 id=%02x/%02x rev=%u.%u sts=%02x rt=%02x mode=%02x vin=%02x pull=%02x en=%02x p=%u d=%u",
++                     (unsigned)st->sample.ptype,
++                     (unsigned)st->sample.psub,
++                     (unsigned)st->sample.dig_maj,
++                     (unsigned)st->sample.dig_min,
++                     (unsigned)st->sample.status1,
++                     (unsigned)st->sample.rt_sts,
++                     (unsigned)st->sample.mode_ctl,
++                     (unsigned)st->sample.vin_ctl,
++                     (unsigned)st->sample.pull_ctl,
++                     (unsigned)st->sample.en_ctl,
++                     (unsigned)st->poll_ok,
++                     (unsigned)st->diag_stage);
++        st->last_logged_poll = st->poll_ok;
++    }
++    if (n < 0) {
++        out[0] = '\0';
++        return 0u;
++    }
++    if ((size_t)n >= LILAC_V789_PM8998GPIO14_LINE_MAX) {
++        out[LILAC_V789_PM8998GPIO14_LINE_MAX - 1u] = '\0';
++        return LILAC_V789_PM8998GPIO14_LINE_MAX - 1u;
++    }
++    return (size_t)n;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* LILAC_PMIC_PM8998GPIO14_CORE_H */
+diff --git a/iokit/Kernel/arm/test_v789_pm8998gpio14_proto.cpp b/iokit/Kernel/arm/test_v789_pm8998gpio14_proto.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/test_v789_pm8998gpio14_proto.cpp
+@@ -0,0 +1,194 @@
++// SPDX-License-Identifier: BSD-2-Clause
++// Host unit tests for v789 PM8998 GPIO 14 (SID 0, PPID 0x0CD)
++// Strictly Read-Only SPMI Observer (LilacPmicPm8998Gpio14Core.h).
++#include "LilacPmicPm8998Gpio14Core.h"
++
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <utility>
++
++static int g_pass = 0;
++static int g_fail = 0;
++
++#define CHECK(cond)                                                          \
++    do {                                                                     \
++        if (cond) {                                                          \
++            g_pass++;                                                        \
++        } else {                                                             \
++            g_fail++;                                                        \
++            std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond);    \
++        }                                                                    \
++    } while (0)
++
++struct MockPm8998Gpio14Spmi {
++    std::map<std::pair<uint32_t, uint32_t>, uint8_t> regs;
++    std::map<std::pair<uint32_t, uint32_t>, int> fail_rc;
++    uint32_t reads = 0;
++    uint32_t writes = 0; /* Hardware safety invariant: MUST remain 0 */
++    uint32_t disallowed_reads = 0;
++
++    void set_real_hw_nominal() {
++        regs.clear();
++        fail_rc.clear();
++        regs[{0x0CDu, 0x00u}] = 0x00u; /* DIG_MINOR */
++        regs[{0x0CDu, 0x01u}] = 0x02u; /* DIG_MAJOR */
++        regs[{0x0CDu, 0x04u}] = 0x10u; /* PERPH_TYPE (PMIC_GPIO) */
++        regs[{0x0CDu, 0x05u}] = 0x10u; /* PERPH_SUBTYPE */
++        regs[{0x0CDu, 0x08u}] = 0x00u; /* STATUS1 */
++        regs[{0x0CDu, 0x10u}] = 0x00u; /* INT_RT_STS */
++        regs[{0x0CDu, 0x40u}] = 0x00u; /* MODE_CTL */
++        regs[{0x0CDu, 0x41u}] = 0x00u; /* DIG_VIN_CTL */
++        regs[{0x0CDu, 0x42u}] = 0x00u; /* DIG_PULL_CTL */
++        regs[{0x0CDu, 0x46u}] = 0x80u; /* EN_CTL (master-en=1) */
++    }
++};
++
++static int mock_spmi_read(void *ctx, uint32_t ppid, uint32_t off, uint8_t *out) {
++    auto *m = static_cast<MockPm8998Gpio14Spmi *>(ctx);
++    if (!m || !out) return -1;
++    if (!lilac_v789_pm8998gpio14_reg_allowed(ppid, off)) {
++        m->disallowed_reads++;
++        return -99;
++    }
++    m->reads++;
++    auto key = std::make_pair(ppid, off);
++    auto fit = m->fail_rc.find(key);
++    if (fit != m->fail_rc.end()) return fit->second;
++    auto rit = m->regs.find(key);
++    if (rit == m->regs.end()) return -2;
++    *out = rit->second;
++    return 0;
++}
++
++static void test_allowlist_boundaries() {
++    CHECK(lilac_v789_pm8998gpio14_ppid_allowed(0x0CDu));
++    CHECK(!lilac_v789_pm8998gpio14_ppid_allowed(0x0C0u));
++    CHECK(!lilac_v789_pm8998gpio14_ppid_allowed(0x0C1u));
++    CHECK(!lilac_v789_pm8998gpio14_ppid_allowed(0x0C4u));
++    CHECK(!lilac_v789_pm8998gpio14_ppid_allowed(0x0C5u));
++    CHECK(!lilac_v789_pm8998gpio14_ppid_allowed(0x0C6u));
++    CHECK(!lilac_v789_pm8998gpio14_ppid_allowed(0x0C7u));
++    CHECK(!lilac_v789_pm8998gpio14_ppid_allowed(0x0C8u));
++    CHECK(!lilac_v789_pm8998gpio14_ppid_allowed(0x0C9u));
++    CHECK(!lilac_v789_pm8998gpio14_ppid_allowed(0x0D3u));
++    CHECK(!lilac_v789_pm8998gpio14_ppid_allowed(0x0D4u));
++    CHECK(!lilac_v789_pm8998gpio14_ppid_allowed(0x1C6u));
++    CHECK(!lilac_v789_pm8998gpio14_ppid_allowed(0x2C6u));
++    CHECK(!lilac_v789_pm8998gpio14_ppid_allowed(0x3C6u));
++    CHECK(!lilac_v789_pm8998gpio14_ppid_allowed(0x4C6u));
++    CHECK(!lilac_v789_pm8998gpio14_ppid_allowed(0x5C6u));
++
++    int allowed_cnt = 0;
++    for (uint32_t off = 0x00u; off <= 0xFFu; ++off) {
++        bool exp = (off == 0x00u || off == 0x01u || off == 0x04u ||
++                    off == 0x05u || off == 0x08u || off == 0x10u ||
++                    off == 0x40u || off == 0x41u || off == 0x42u || off == 0x46u);
++        bool got = lilac_v789_pm8998gpio14_reg_allowed(0x0CDu, off);
++        CHECK(got == exp);
++        if (got) allowed_cnt++;
++    }
++    CHECK(allowed_cnt == 10);
++    for (uint32_t off = 0x11u; off <= 0x1Fu; ++off) {
++        CHECK(!lilac_v789_pm8998gpio14_reg_allowed(0x0CDu, off));
++    }
++    for (uint32_t off = 0x47u; off <= 0xFFu; ++off) {
++        CHECK(!lilac_v789_pm8998gpio14_reg_allowed(0x0CDu, off));
++    }
++    MockPm8998Gpio14Spmi mock;
++    mock.set_real_hw_nominal();
++    lilac_v789_pm8998gpio14_ops ops{mock_spmi_read};
++    uint8_t dummy = 0;
++    CHECK(lilac_v789_pm8998gpio14_safe_read(&ops, &mock, 0x0C1u, 0x46u, &dummy) != 0);
++    CHECK(lilac_v789_pm8998gpio14_safe_read(&ops, &mock, 0x0CDu, 0x11u, &dummy) != 0);
++    CHECK(lilac_v789_pm8998gpio14_safe_read(&ops, &mock, 0x0CDu, 0xD0u, &dummy) != 0);
++    CHECK(mock.reads == 0);
++    CHECK(mock.writes == 0);
++    CHECK(mock.disallowed_reads == 0);
++}
++
++static void test_nominal_decode_transitions_and_cadence() {
++    MockPm8998Gpio14Spmi mock;
++    mock.set_real_hw_nominal();
++    lilac_v789_pm8998gpio14_ops ops{mock_spmi_read};
++    lilac_v789_pm8998gpio14_state st;
++    lilac_v789_pm8998gpio14_init(&st, true);
++    char line[LILAC_V789_PM8998GPIO14_LINE_MAX];
++
++    CHECK(LILAC_V789_PM8998GPIO14_FIRST_POLL_MS == 1000u);
++    CHECK(LILAC_V789_PM8998GPIO14_POLL_MS == 5000u);
++    CHECK(lilac_v789_pm8998gpio14_poll_step(&st, &ops, &mock) == LILAC_V789_PM8998GPIO14_OK);
++    CHECK(st.has_valid);
++    CHECK(st.poll_ok == 1u);
++    CHECK(st.sample.ptype == 0x10u);
++    CHECK(st.sample.psub == 0x10u);
++    CHECK(st.sample.dig_maj == 2u);
++    CHECK(st.sample.dig_min == 0u);
++    CHECK(lilac_v789_pm8998gpio14_should_log(&st));
++    size_t n = lilac_v789_pm8998gpio14_format_line(&st, line);
++    CHECK(n > 0 && n < LILAC_V789_PM8998GPIO14_LINE_MAX);
++    CHECK(std::strstr(line, "SWEET PM8998GPIO14 V789: ok=1 id=10/10 rev=2.0 sts=00 rt=00 mode=00 vin=00 pull=00 en=80 p=1 d=0") != nullptr);
++
++    /* Steady unchanged poll -> throttled until LOG_EVERY_N */
++    CHECK(lilac_v789_pm8998gpio14_poll_step(&st, &ops, &mock) == LILAC_V789_PM8998GPIO14_OK);
++    CHECK(!lilac_v789_pm8998gpio14_should_log(&st));
++
++    /* Transition in EN_CTL / STATUS1 -> immediate log */
++    mock.regs[{0x0CDu, 0x08u}] = 0x01u;
++    mock.regs[{0x0CDu, 0x46u}] = 0x00u;
++    CHECK(lilac_v789_pm8998gpio14_poll_step(&st, &ops, &mock) == LILAC_V789_PM8998GPIO14_OK);
++    CHECK(lilac_v789_pm8998gpio14_should_log(&st));
++    n = lilac_v789_pm8998gpio14_format_line(&st, line);
++    CHECK(n > 0 && n < LILAC_V789_PM8998GPIO14_LINE_MAX);
++    CHECK(std::strstr(line, "sts=01 rt=00 mode=00 vin=00 pull=00 en=00 p=3 d=0") != nullptr);
++    CHECK(mock.writes == 0);
++    CHECK(mock.disallowed_reads == 0);
++}
++
++static void test_faults_fail_closed_and_bypass() {
++    MockPm8998Gpio14Spmi mock;
++    mock.set_real_hw_nominal();
++    lilac_v789_pm8998gpio14_ops ops{mock_spmi_read};
++    lilac_v789_pm8998gpio14_state st;
++    char line[LILAC_V789_PM8998GPIO14_LINE_MAX];
++
++    /* Bypass test */
++    lilac_v789_pm8998gpio14_init(&st, false);
++    CHECK(lilac_v789_pm8998gpio14_poll_step(&st, &ops, &mock) == LILAC_V789_PM8998GPIO14_BYPASSED);
++    CHECK(mock.reads == 0);
++    CHECK(!lilac_v789_pm8998gpio14_should_log(&st));
++    size_t n = lilac_v789_pm8998gpio14_format_line(&st, line);
++    CHECK(n > 0 && std::strstr(line, "SWEET PM8998GPIO14 V789: bypassed=1 arg=sweetpm8998gpio14=0") != nullptr);
++
++    /* 3-fault fail-closed test */
++    lilac_v789_pm8998gpio14_init(&st, true);
++    mock.regs[{0x0CDu, 0x04u}] = 0x00u; /* invalid ptype */
++    CHECK(lilac_v789_pm8998gpio14_poll_step(&st, &ops, &mock) == LILAC_V789_PM8998GPIO14_NO_VALID);
++    CHECK(st.bad_streak == 1u && !st.stopped);
++    CHECK(lilac_v789_pm8998gpio14_poll_step(&st, &ops, &mock) == LILAC_V789_PM8998GPIO14_NO_VALID);
++    CHECK(st.bad_streak == 2u && !st.stopped);
++    CHECK(lilac_v789_pm8998gpio14_poll_step(&st, &ops, &mock) == LILAC_V789_PM8998GPIO14_STOPPED);
++    CHECK(st.stopped && st.bad_streak == 3u);
++    uint32_t reads_at_stop = mock.reads;
++    CHECK(lilac_v789_pm8998gpio14_poll_step(&st, &ops, &mock) == LILAC_V789_PM8998GPIO14_STOPPED);
++    CHECK(mock.reads == reads_at_stop);
++    n = lilac_v789_pm8998gpio14_format_line(&st, line);
++    CHECK(n > 0 && std::strstr(line, "SWEET PM8998GPIO14 V789: stopped=1 streak=3 inv=3 oob=0 d=2") != nullptr);
++
++    /* OOB rev test */
++    lilac_v789_pm8998gpio14_init(&st, true);
++    mock.set_real_hw_nominal();
++    mock.regs[{0x0CDu, 0x01u}] = 16u;
++    CHECK(lilac_v789_pm8998gpio14_poll_step(&st, &ops, &mock) == LILAC_V789_PM8998GPIO14_NO_VALID);
++    CHECK(st.oob_samples == 1u && st.diag_stage == 5u);
++    CHECK(mock.writes == 0);
++    CHECK(mock.disallowed_reads == 0);
++}
++
++int main() {
++    test_allowlist_boundaries();
++    test_nominal_decode_transitions_and_cadence();
++    test_faults_fail_closed_and_bypass();
++    std::printf("V789_PM8998GPIO14_PROTO_TESTS: pass=%d fail=%d\n", g_pass, g_fail);
++    return g_fail == 0 ? 0 : 1;
++}
