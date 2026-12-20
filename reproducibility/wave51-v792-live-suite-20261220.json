@@ -1,0 +1,98 @@
+{
+  "wave": "Wave 51",
+  "version": "v792",
+  "date": "2026-12-20",
+  "streak_after": "175/175",
+  "peripherals_lit": "55/55",
+  "device": {
+    "model": "Sony Xperia XZ1 Compact (lilac)",
+    "serial": "BH905ND69G",
+    "com_port": "COM17"
+  },
+  "dts_node": {
+    "parent": "/soc/qcom,spmi@800f000/qcom,pm8998@0/gpios",
+    "node": "gpio@d100",
+    "sid": 0,
+    "ppid": "0x0D1",
+    "reg": "0xd100 0x100",
+    "pin_num": 18,
+    "status": "okay",
+    "master_en": 0,
+    "writes": 0
+  },
+  "artifacts": {
+    "patch": "patches/0067-kernel-v792-proto.patch",
+    "patch_bytes": 39315,
+    "patch_sha256": "a7a633992c847dd05720ee34803047e07665c7be63735bd3aca8df61e3c32801",
+    "kernel": "build/v792-kernel-20261220/kernel.v792.macho",
+    "kernel_bytes": 21442216,
+    "kernel_sha256": "583d26a45c18ceda885428a49132b6890e564f2b14aadddf46389647ff9c09cb",
+    "macho_layout": {
+      "__DATA_CONST_vmsize": "0x124000",
+      "__TEXT_EXEC_vmaddr": "0xfffffff00729c000",
+      "undef_count": 0,
+      "frozen_objects_changed": 0
+    },
+    "mac_asan_ubsan": "V792_PM8998GPIO18_PROTO_TESTS: pass=516 fail=0",
+    "shim": "build/shim-prod-no-stall-20261213/Image.gz-dtb",
+    "shim_sha256": "8605fe164bd368d6978323ce3994498d9ea0f9eda5a67792d24748e90cb590ae",
+    "glram": "build/gallium-m19-r21-stage7-20261220/ram-r21-stage7/glram.zblob",
+    "glram_sha256": "3cc66cba2563baecef47f2398d1bcc2c24cd9a4ea8107672d6c4c28e71fed57d"
+  },
+  "verified_markers": {
+    "v740c": "SWEET PERIPH V740C: pm8998gpio9=1 pm8998gpio13=1 pm8998gpio14=1 pm8998gpio15=1 pm8998gpio17=1 pm8998gpio18=1",
+    "gpio18": "SWEET PM8998GPIO18 V792: ok=1 id=10/10 rev=2.1 sts=81 rt=01 mode=00 vin=00 pull=00 en=80",
+    "glram": "SWEET GLRAM: library read=0 bytes=16154576 fnv=e58a381f213c9794 ro=1"
+  },
+  "flights": {
+    "r1": {
+      "scenario": "ramcpu",
+      "token": "bd2788dcf55db9ad",
+      "trial_img_sha256": "20b172a138ddf71542c63a0bc2490c56345210029bddeb94610d90904af6f4aa",
+      "serial_bytes": 346205,
+      "serial_sha256": "349b74e3054b9360e17ac3dd9b05b4a7c670861b79fa191d23c9d0780bf9ca00",
+      "g18_samples": 6,
+      "panic": 0,
+      "hw_fault": 0,
+      "gfsr": 0,
+      "dropped": 0,
+      "pon_0x06_return": true,
+      "verdict": "PASS"
+    },
+    "r2": {
+      "scenario": "stage7-apps-round2",
+      "token": "283c654d21afb7b8",
+      "trial_img_sha256": "2bf3b1f2483cd302c44a1e90a7369a19ea85f58c11c6682657b1af096c49b52c",
+      "serial_bytes": 14048201,
+      "serial_sha256": "ceaba1d4b5eadab214196a5a92b16eec06be0c3b839e227be8a1eb641f278f9c",
+      "g18_samples": 11,
+      "gmem_stats_final": "gmem=3692 sysmem=1172 bo=2",
+      "home_similarity_pct": 99.9,
+      "app1_diff_pct": 84.25,
+      "app2_diff_pct": 85.61,
+      "panic": 0,
+      "hw_fault": 0,
+      "gfsr": 0,
+      "dropped": 0,
+      "pon_0x06_return": true,
+      "verdict": "PASS"
+    },
+    "r3": {
+      "scenario": "display-sleep-wake",
+      "token": "caee0c1f6fb3a0d6",
+      "trial_img_sha256": "1ad1621039a161631acf9e603ec18fdd3728fdf12b062048a6b4fff1c53b3724",
+      "serial_bytes": 13305561,
+      "serial_sha256": "0603d9e99b21c4a22eaf14b8ef6e0be255f7746630791d39b793376a6bfd76ad",
+      "g18_samples": 11,
+      "gmem_stats_final": "gmem=2801 sysmem=783 bo=2",
+      "wake_similarity_pct": 99.4,
+      "wled_cycle": "wled_off_and_wake_verified=true (sync_faults=0)",
+      "panic": 0,
+      "hw_fault": 0,
+      "gfsr": 0,
+      "dropped": 0,
+      "pon_0x06_return": true,
+      "verdict": "PASS"
+    }
+  }
+}
