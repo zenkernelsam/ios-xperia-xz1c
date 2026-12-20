@@ -1,0 +1,57 @@
+{
+  "schema": "lilac-p1-4-session-rpc-cert-v1",
+  "date": "2026-12-20",
+  "kernel": {
+    "name": "v787b-p14",
+    "path": "build/v787b-p14-20261219/kernel.v787b-p14.macho",
+    "bytes": 21422976,
+    "sha256": "6367cef48356df6f0405439292ca57d37a8bde6222cc13875a32fe2def444fd6",
+    "patch": "patches/0043-kernel-session-fastboot-rpc.patch"
+  },
+  "shim": {
+    "path": "build/shim-prod-no-stall-20261213/Image.gz-dtb",
+    "bytes": 499105,
+    "sha256": "8605fe164bd368d6978323ce3994498d9ea0f9eda5a67792d24748e90cb590ae"
+  },
+  "ramdisk": {
+    "name": "ram-r20-stage7",
+    "path": "build/gallium-m18-r20-stage7-20261219/ram-r20-stage7/glram.zblob",
+    "bytes": 4862300,
+    "sha256": "13a4a2585fd2d555723ded4febbc1be729e27b0075297755585f7e4fa8652124"
+  },
+  "flight": {
+    "id": "p14c-ramcpu-v787b-ram-r20",
+    "token": "11650190d538d40e",
+    "session": "1b09ef3c5e23d7d1",
+    "trial_img_sha256": "0bb016dd32ef9f62ae0cc8c6716db0a50da209d69c90efb3d42ec0136a2d37ac",
+    "cmdline_bytes": 602,
+    "log_bytes": 291644,
+    "log_sha256": "bc8058abe28b615848a2657582777a128c5dacb3e2768ce382678660611cdc64",
+    "live_line": "SWEET LOOP LIVE proto=1 token=11650190d538d40e session=1b09ef3c5e23d7d1 mode=graceful pon=0x06",
+    "negative_tests": [
+      {
+        "name": "raw_token_rejected",
+        "cmd": "fastboot 11650190d538d40e",
+        "result": "SWEET LOOP REJECT reason=session"
+      },
+      {
+        "name": "wrong_session_rejected",
+        "cmd": "fastboot 1b09ef3c5e23d7d0",
+        "result": "SWEET LOOP REJECT reason=session"
+      }
+    ],
+    "positive_test": {
+      "cmd": "fastboot 1b09ef3c5e23d7d1",
+      "map_boundary": "SWEET LOOP MAP_BOUNDARY token=11650190d538d40e serialized=0 claimed=1",
+      "ack_line": "SWEET LOOP ACK FASTBOOT token=11650190d538d40e session=1b09ef3c5e23d7d1 mode=graceful pon=0x06",
+      "drain_line": "SWEET LOOP DRAIN token=11650190d538d40e mode=graceful pon=0x06 backstop=120",
+      "reset_line": "SWEET LOOP RESET pon=0x06 after graceful shutdown",
+      "final_drain_line": "SWEET LOOP FINAL_DRAIN token=11650190d538d40e max_ms=250"
+    },
+    "panic_found": false,
+    "dropped_nonzero": 0,
+    "fastboot_return_bl": "version-bootloader: 1306-5035_X_Boot_MSM8998_LA2.0_P_114"
+  },
+  "certified_streak": "161/161",
+  "verdict": "PASS"
+}
