@@ -13,12 +13,12 @@
 | --- | --- |
 | **目标硬件** | Sony Xperia XZ1 Compact (`lilac`, `-s BH905ND69G`, `COM17`) |
 | **三端同步基线** | Windows `D:\Desktop\Git\ios-xperia-xz1c` == `origin/main` == Mac `ciscohe@CiscoMac.local:/Users/ciscohe/Desktop/ios-xperia-xz1c`（Wave 47 基线 `91ec338ee684409cb55847a52c6025bf316b3b2b`；Mac `~/xnu-autobuild.pause` `107 B` 保持存在） |
-| **实机连续认证连胜** | **169/169** 轮零 `test4` 挂死、4-phase PON `0x06` `FASTBOOT_HEALTHY`、`dropped=0`（USB 稳健加固飞行路径 + `ResetSonyUsbPort` 零拔插自愈全闭环） |
-| **已点亮外设数** | **53/53** 里程碑实机认证（`SWEET PERIPH V740:` 30 标志 + `SWEET PERIPH V740B:` 19 标志 + `SWEET PERIPH V740C: pm8998gpio9=1 pm8998gpio13=1 pm8998gpio14=1 pm8998gpio15=1`） |
+| **实机连续认证连胜** | **172/172** 轮零 `test4` 挂死、4-phase PON `0x06` `FASTBOOT_HEALTHY`、`dropped=0`（USB 稳健加固飞行路径 + `ResetSonyUsbPort` 零拔插自愈全闭环） |
+| **已点亮外设数** | **54/54** 里程碑实机认证（`SWEET PERIPH V740:` 30 标志 + `SWEET PERIPH V740B:` 19 标志 + `SWEET PERIPH V740C: pm8998gpio9=1 pm8998gpio13=1 pm8998gpio14=1 pm8998gpio15=1 pm8998gpio17=1`） |
 | **已认证用户态 Ramdisk** | `ram-r21-stage7/glram.zblob`（`4,847,916 B`，SHA-256 `3cc66cba2563baecef47f2398d1bcc2c24cd9a4ea8107672d6c4c28e71fed57d`，Phase C-3 `sweet_drm_bo_size` 导入 BO GMEM 边界修复：`gmem=3689`/`sysmem=1175`/`bo=2`，GMEM 命中率 `12.6% -> 75.8%`；保留 `FD_MESA_DEBUG=sysmem,nofp16` + `IR3_SHADER_DEBUG=nofp16` + Phase C-1 `eagl.c`） |
 | **无停顿生产 Shim** | `build/shim-prod-no-stall-20261213/Image.gz-dtb`（`499,105 B`，SHA-256 `8605fe164bd368d6978323ce3994498d9ea0f9eda5a67792d24748e90cb590ae`，`ABS64=0`，移除 52s/12s stall，恢复零拔插背靠背无人值守飞行） |
 | **冻结底层约束** | `SweetGPU.cpp` SHA-256 `aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157`、`1,107` 冻结 `.o`、`xnu/lilac-current.patch`、`gpu/sweetgl/sweetgl.c` (`sysmem,nofp16` + `IR3_SHADER_DEBUG=nofp16`) 零改动；Phase C-1 授权更新 `gpu/sweetgl/eagl.c` (`08f904a0...`)；`tools/validate_current.py` `rc=0` |
-| **当前状态（2026-12-20）** | **Wave 49 `v790` (`53/53` `pm8998gpio15=1` + `ram-r21-stage7`) 零拔插背靠背三连飞 3/3 PASS（169/169 连胜，53/53 外设）**！`r1` (`1e12671c96a3a7df`, `ramcpu`, `PON 0x06 6.75s`) + `r2` (`c2809784027e6567`, `gmem=3763`/`bo=2`, `home_sim=99.64%`, `PON 0x06 7.36s`) + `r3` (`bfc98e8b4f127d4c`, `gmem=2767`/`bo=2`, `wake_sim=99.40%`, `PON 0x06 7.06s`) 全零故障；证据归档 `reproducibility/wave49-v790-live-suite-20261220.json` |
+| **当前状态（2026-12-20）** | **Wave 50 `v791` (`54/54` `pm8998gpio17=1` + `ram-r21-stage7`) 零拔插三连飞 3/3 PASS（172/172 连胜，54/54 外设）**！`r1b` (`48951b15e6792ed1`, `ramcpu` `5/5`, `PON 0x06 6.86s`) + `r2` (`5d434a23ad77033d`, `gmem=3774`/`bo=2`, `home_sim=99.34%`, `PON 0x06 7.06s`) + `r3` (`d5f6f4f3eea6d92a`, `gmem=2753`/`bo=2`, `wake_sim=90.49%`, `PON 0x06 7.25s`) 全零故障；证据归档 `reproducibility/wave50-v791-live-suite-20261220.json` |
 
 ## 2. 已认证 Wave 里程碑汇总（Wave 1 – Wave 45）
 
@@ -71,6 +71,7 @@
 | **Phase C-3** | 2026-12-20 | `v788` + `ram-r21-stage7` | **163/163** | `sweet_drm_bo_size` 导入 BO GMEM 修复 (`ram-r21-stage7`, `4,847,916 B`, `3cc66cba...`) 双飞全绿：`f2b` (`0e87f62e256f520b`, `gmem=3689`, `bo=2`, `75.8%`, `home_sim=99.66%`) + `f3` (`960998bba226e9cc`, `gmem=3243`, `bo=2`, `79.2%`, `wake_sim=99.84%`, `PON 0x06 7.14s`), `HW_FAULT=0`, `GFSR=0` | **实机认证 PASS** |
 | **Wave 48** | 2026-12-20 | `v789` + `ram-r21-stage7` | **166/166** | PM8998 GPIO 14 (`gpio@cd00`, `SID 0`, `PPID 0x0CD`, **52/52** `pm8998gpio14=1`, `writes=0`, `id=10/10 rev=2.1 sts=80 rt=00 mode=01 vin=00 pull=04 en=80`, `__DATA_CONST=0x124000`, `21,424,048 B`, `e24846df...`, Mac ASan/UBSan `516/516`) 零拔插三连飞全绿 (`r1` `52e32738...` + `r2` `8b103848...` `home_sim=99.4%` + `r3` `1007f7db...` `wake_sim=99.90%`) | **实机认证 PASS** |
 | **Wave 49** | 2026-12-20 | `v790` + `ram-r21-stage7` | **169/169** | PM8998 GPIO 15 (`gpio@ce00`, `SID 0`, `PPID 0x0CE`, **53/53** `pm8998gpio15=1`, `writes=0`, `id=10/10 rev=2.1 sts=80 rt=00 mode=00 vin=00 pull=04 en=80`, `__DATA_CONST=0x124000`, `21,441,032 B`, `f30eb679...`, Mac ASan/UBSan `516/516`) 零拔插三连飞全绿 (`r1` `1e12671c...` + `r2` `c2809784...` `gmem=3763`/`bo=2` `home_sim=99.64%` + `r3` `bfc98e8b...` `gmem=2767`/`bo=2` `wake_sim=99.40%`) | **实机认证 PASS** |
+| **Wave 50** | 2026-12-20 | `v791` + `ram-r21-stage7` | **172/172** | PM8998 GPIO 17 (`gpio@d000`, `SID 0`, `PPID 0x0D0`, **54/54** `pm8998gpio17=1`, `writes=0`, `id=10/10 rev=2.1 sts=80 rt=00 mode=00 vin=00 pull=04 en=80`, `__DATA_CONST=0x124000`, `21,441,624 B`, `e3ed0e12...`, Mac ASan/UBSan `516/516`) 零拔插三连飞全绿 (`r1b` `48951b15...` `5/5` + `r2` `5d434a23...` `gmem=3774`/`bo=2` `home_sim=99.34%` + `r3` `d5f6f4f3...` `gmem=2753`/`bo=2` `wake_sim=90.49%`) | **实机认证 PASS** |
 
 ## 3. 核心规范与证据指针
 
