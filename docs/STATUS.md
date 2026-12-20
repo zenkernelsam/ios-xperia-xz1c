@@ -12,13 +12,13 @@
 | 项目 | 已认证状态 / 精确标识 |
 | --- | --- |
 | **目标硬件** | Sony Xperia XZ1 Compact (`lilac`, `-s BH905ND69G`, `COM17`) |
-| **三端同步基线** | Windows `D:\Desktop\Git\ios-xperia-xz1c` == `origin/main` == Mac `ciscohe@CiscoMac.local:/Users/ciscohe/Desktop/ios-xperia-xz1c`（Wave 45 认证基线 `5e337f22762031b1197a6321085dd9f7d1c4f3bc`，Wave 46 Phase A `6963a54ad9d3257b70f578e6dabb6bb0e364db24`；Mac `~/xnu-autobuild.pause` `107 B` 保持存在） |
-| **实机连续认证连胜** | **157/157** 轮零 `test4` 挂死、4-phase PON `0x06` `FASTBOOT_HEALTHY`、`dropped=0`（USB 稳健加固飞行路径 + `ResetSonyUsbPort` 零拔插自愈全闭环） |
-| **已点亮外设数** | **50/50** 里程碑实机认证（`SWEET PERIPH V740:` 30 标志 + `SWEET PERIPH V740B:` 19 标志 + `SWEET PERIPH V740C: pm8998gpio9=1`） |
+| **三端同步基线** | Windows `D:\Desktop\Git\ios-xperia-xz1c` == `origin/main` == Mac `ciscohe@CiscoMac.local:/Users/ciscohe/Desktop/ios-xperia-xz1c`（Phase C-2 基线 `dc96aee0c04e2957920b641cc8dea9fa7eecb430`；Mac `~/xnu-autobuild.pause` `107 B` 保持存在） |
+| **实机连续认证连胜** | **160/160** 轮零 `test4` 挂死、4-phase PON `0x06` `FASTBOOT_HEALTHY`、`dropped=0`（USB 稳健加固飞行路径 + `ResetSonyUsbPort` 零拔插自愈全闭环） |
+| **已点亮外设数** | **51/51** 里程碑实机认证（`SWEET PERIPH V740:` 30 标志 + `SWEET PERIPH V740B:` 19 标志 + `SWEET PERIPH V740C: pm8998gpio9=1 pm8998gpio13=1`） |
 | **已认证用户态 Ramdisk** | `build/gallium-m18-r20-stage7-20261219/ram-r20-stage7/glram.zblob`（`4,862,300 B`，SHA-256 `13a4a2585fd2d555723ded4febbc1be729e27b0075297755585f7e4fa8652124`，Win==Mac 验证，Phase C-2 隔离 `libfreedreno.a` 安全每 FBO 32 行对齐 GMEM 缓存实机认证；保留 `FD_MESA_DEBUG=sysmem,nofp16` + `IR3_SHADER_DEBUG=nofp16` + Phase C-1 `eagl.c` + `wallpaper_shim.dylib` `f2052303...` + `georead.dylib` `1a8b6c3e...`） |
 | **无停顿生产 Shim** | `build/shim-prod-no-stall-20261213/Image.gz-dtb`（`499,105 B`，SHA-256 `8605fe164bd368d6978323ce3994498d9ea0f9eda5a67792d24748e90cb590ae`，`ABS64=0`，移除 52s/12s stall，恢复零拔插背靠背无人值守飞行） |
 | **冻结底层约束** | `SweetGPU.cpp` SHA-256 `aa2c36792a2298b060aa858eabdc039522fcdde3cfdbafd453c5fc6c0683c157`、`1,107` 冻结 `.o`、`xnu/lilac-current.patch`、`gpu/sweetgl/sweetgl.c` (`sysmem,nofp16` + `IR3_SHADER_DEBUG=nofp16`) 零改动；Phase C-1 授权更新 `gpu/sweetgl/eagl.c` (`08f904a0...`)；`tools/validate_current.py` `rc=0` |
-| **当前状态（2026-12-19）** | **Phase C-2 (`ram-r20-stage7` + `v787b`, 安全每 FBO 32 行对齐 GMEM) 实机双飞全绿（157/157 连胜，50/50 外设）**！F2 `d9f0f23ddfbf148f` (`stage7-apps-round2`, `ui_selftest PASS`, `home_sim=99.69%`, peak avg `32.22 -> 21.56 ms` `-33.1%`, max `139.52 -> 122.26 ms` `-12.4%`, `gmem=680 sysmem=4696`, `HW_FAULT=0`, `GFSR=0`, `PON 0x06 7.53s`) + F3 `813ecc8a24b193ef` (`display-sleep-wake`, `ui_selftest PASS`, `wake_sim=99.87%`, WLED `off=1->0 duty=0->1024`, peak avg `19.76 ms` / max `109.46 ms`, `gmem=206 sysmem=3378`, `HW_FAULT=0`, `GFSR=0`, `PON 0x06 7.20s`)；证据归档 `reproducibility/phase-c2-ram-r20-v787b-cert-20261219.json` |
+| **当前状态（2026-12-20）** | **Wave 47 (`v788` + `ram-r20-stage7`, 51/51 `pm8998gpio13=1`) 实机三飞全绿（160/160 连胜，51/51 外设）**！`r1` `1d30df1c39e22fb4` (`ramcpu`, `PON 0x06 7.17s`, `dropped=0`) + `r2` `962bc7054ffb5976` (`stage7-apps-round2`, `ui_selftest PASS`, `16/16`, `home_sim=99.77%`, `PON 0x06 7.88s`) + `r3b` `330e3272e4ce5321` (`display-sleep-wake`, `ui_selftest PASS`, `16/16`, `wake_sim=99.16%`, `WLED off=1->0`, `PON 0x06 7.11s`)；证据归档 `reproducibility/wave47-v788-live-suite-20261220.json` |
 
 ## 2. 已认证 Wave 里程碑汇总（Wave 1 – Wave 45）
 
@@ -65,6 +65,8 @@
 | **Wave 45** | 2026-12-17 | `v786` | **150/150** | PM8998 GPIO 8 (`gpio@c700`, `SID 0`, `PPID 0x0C7`, **49/49** `pm8998gpio8=1`, `writes=0`, `id=10/10 rev=2.1 sts=81 rt=01 mode=00 vin=00 pull=00 en=80`) + 零拔插一次三连飞全绿 (`r1` `5924bd2a4cd7ccca` + `r2` `e9c4783f1c3660bd` + `r3` `02f8565a108f833a`, `verify_v740_live_suite --v786 3/3 PASS`, `c0844ff9...`) | **实机认证 PASS** |
 | **Wave 46** | 2026-12-18 | `v787b` | **153/153** | PM8998 GPIO 9 (`gpio@c800`, `SID 0`, `PPID 0x0C8`, **50/50** 里程碑 `pm8998gpio9=1`, `writes=0`, `id=10/10 rev=2.1 sts=80 rt=00 mode=00 vin=00 pull=04 en=80`) 零 `__DATA_CONST` 溢页重构 (`__DATA_CONST=0x124000`, `__TEXT_EXEC=0xfffffff00729c000`, `21,422,864 B`, `b53c2de6...`) + 三飞全绿 (`r1` `50bcac5769742601` + `r2` `827c4e62f27e89d8` + `r3c` `b8e8fe0a9176a62b`, `verify_v740_live_suite --v787 PASS`, `v740_periph_verifier --v787 PASS`) | **实机认证 PASS** |
 | **Phase C** | 2026-12-19 | `v787b` + `ram-r19-stage7` | **155/155** | Adreno 540 用户态延迟优化 (`gpu/sweetgl/eagl.c` 延迟 `GLsync` 流水线 `sgl_Flush` + 非阻塞 `sgl_TestObjectAPPLE`, `ram-r19-stage7` `4,860,426 B`, `f027cda8...`) 实机双飞全绿 (`F2` `c91cdb1e41487e59` + `F3` `79229559f16f971a`, `50/50`, `HW_FAULT=0`, `dropped=0`, `panic=0`, F2 稳态 `21–28 us` / 峰值 avg `-27.1%`, F3 峰值 avg `-38.2%` / max `-12.6%`) | **实机认证 PASS** |
+| **Phase C-2** | 2026-12-19 | `v787b` + `ram-r20-stage7` | **157/157** | 隔离 `libfreedreno.a` 安全每 FBO 32 行对齐 GMEM 缓存 (`ram-r20-stage7`, `4,862,300 B`, `13a4a258...`) 双飞全绿 (`F2b` `d9f0f23ddfbf148f` `gmem=680` peak avg `-33.1%` / max `-12.4%` `home_sim=99.69%` + `F3` `813ecc8a24b193ef` `gmem=206` `wake_sim=99.87%`, `HW_FAULT=0`, `GFSR=0`) | **实机认证 PASS** |
+| **Wave 47** | 2026-12-20 | `v788` + `ram-r20-stage7` | **160/160** | PM8998 GPIO 13 (`gpio@cc00`, `SID 0`, `PPID 0x0CC`, **51/51** `pm8998gpio13=1`, `writes=0`, `id=10/10 rev=2.1 sts=80 rt=00 mode=01 vin=00 pull=04 en=80`, `__DATA_CONST=0x124000`, `21,423,456 B`, `e8e96b86...`) 三飞全绿 (`r1` `1d30df1c39e22fb4` + `r2` `962bc7054ffb5976` + `r3b` `330e3272e4ce5321`) | **实机认证 PASS** |
 
 ## 3. 核心规范与证据指针
 

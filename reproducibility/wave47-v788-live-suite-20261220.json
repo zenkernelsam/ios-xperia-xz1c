@@ -1,0 +1,92 @@
+{
+  "schema": "lilac-wave-live-suite-v1",
+  "wave": "Wave 47",
+  "date": "2026-12-20",
+  "kernel": {
+    "name": "v788",
+    "path": "build/v788-kernel-20261219/kernel.v788.macho",
+    "bytes": 21423456,
+    "sha256": "e8e96b86510e7ce853af6bde1dca8dd977c46d63fcdb7ace409e21abce952f79",
+    "patch": "patches/0062-kernel-v788-proto.patch",
+    "patch_bytes": 36809,
+    "patch_sha256": "b932f5bc151c204eb7e156c03f7629949b380f343972c369337d1e93b09529dc",
+    "data_const_size": "0x124000",
+    "text_exec_vmaddr": "0xfffffff00729c000",
+    "undef": 0
+  },
+  "shim": {
+    "path": "build/shim-prod-no-stall-20261213/Image.gz-dtb",
+    "bytes": 499105,
+    "sha256": "8605fe164bd368d6978323ce3994498d9ea0f9eda5a67792d24748e90cb590ae"
+  },
+  "ramdisk": {
+    "name": "ram-r20-stage7",
+    "path": "build/gallium-m18-r20-stage7-20261219/ram-r20-stage7/glram.zblob",
+    "bytes": 4862300,
+    "sha256": "13a4a2585fd2d555723ded4febbc1be729e27b0075297755585f7e4fa8652124",
+    "live_marker": "SWEET GLRAM: library read=0 bytes=16154544 fnv=cefe569b01b9f6ff ro=1"
+  },
+  "peripheral": {
+    "index": "51/51",
+    "flag": "pm8998gpio13=1",
+    "ppid": "0x0CC",
+    "dt_node": "gpio@cc00",
+    "sample_line": "SWEET PM8998GPIO13 V788: ok=1 id=10/10 rev=2.1 sts=80 rt=00 mode=01 vin=00 pull=04 en=80 p=1 d=0",
+    "v740c_line": "SWEET PERIPH V740C: pm8998gpio9=1 pm8998gpio13=1",
+    "writes": 0
+  },
+  "certified_streak": "160/160",
+  "verdict": "PASS",
+  "flights": [
+    {
+      "label": "wave47-v788-r1-ramcpu",
+      "scenario": "ramcpu",
+      "token": "1d30df1c39e22fb4",
+      "trial_img_sha256": "97920ea745cd5d196a561622a87922479a8bc66dd2a1f7bfb1d972909ad50ba3",
+      "log_sha256": "879b04080ea2b52009bac3645185eac42bb14538ae818a7037214f77b33c63bd",
+      "live_elapsed_s": 12.53,
+      "drift_bytes": 0,
+      "dropped": 0,
+      "panic_count": 0,
+      "reset_to_fastboot_s": 7.17,
+      "graceful_pon06_return": true,
+      "note": "Stale r18 GLRAM goal string in r1 plan.json caused false-alarm breaker; actual ram-r20 marker matched verbatim across all 3 flights."
+    },
+    {
+      "label": "wave47-v788-r2-apps",
+      "scenario": "stage7-apps-round2",
+      "token": "962bc7054ffb5976",
+      "trial_img_sha256": "88eba72911f71898857f1d5a79302b3730928e23e1d1ede18a2c1f1a29bc2107",
+      "log_sha256": "6ee2bb9c6d606398162d960d5fa91c0086c2f95b157a2433651a7791aa08120c",
+      "live_elapsed_s": 8.55,
+      "ui_selftest_verdict": "PASS",
+      "goals_matched_count": "16/16",
+      "home_similarity_pct": 99.77,
+      "app1_nonblack_pct": 99.92,
+      "app2_nonblack_pct": 92.33,
+      "drift_bytes": 0,
+      "dropped": 0,
+      "total_crashes": 0,
+      "reset_to_fastboot_s": 7.88,
+      "graceful_pon06_return": true
+    },
+    {
+      "label": "wave47-v788-r3b-sleep-wake",
+      "scenario": "display-sleep-wake",
+      "token": "330e3272e4ce5321",
+      "trial_img_sha256": "737ee28bea02b2101c43b53d1aa5e95baa779bfc26a228e303d200eaf2abc3c7",
+      "log_sha256": "54a1c96a7a1ca52b5fb741030a5842c8ecebeb426472d0c725a337615f6c0a4f",
+      "live_elapsed_s": 8.91,
+      "ui_selftest_verdict": "PASS",
+      "goals_matched_count": "16/16",
+      "home_before_vs_after_wake_similarity_pct": 99.16,
+      "wled_off_and_wake_verified": true,
+      "drift_bytes": 0,
+      "dropped": 0,
+      "total_crashes": 0,
+      "reset_to_fastboot_s": 7.11,
+      "graceful_pon06_return": true,
+      "prior_attempt_note": "r3 (a543126d50d72e12) hit single-strike no_debug_cdc, recovered cleanly via ResetSonyUsbPort."
+    }
+  ]
+}
