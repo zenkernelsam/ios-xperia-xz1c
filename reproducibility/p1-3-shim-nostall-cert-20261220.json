@@ -1,0 +1,32 @@
+{
+  "schema": "lilac-p1-3-shim-promotion-v1",
+  "date": "2026-12-20",
+  "status": "PROMOTED_LIVE_CERTIFIED",
+  "shim": {
+    "prod_path": "build/shim-prod-no-stall-20261213/Image.gz-dtb",
+    "rebuild_path": "build/shim-prod-p13-nostall-20261215/Image.gz-dtb",
+    "bytes": 499105,
+    "sha256": "8605fe164bd368d6978323ce3994498d9ea0f9eda5a67792d24748e90cb590ae",
+    "image_bytes": 475136,
+    "image_sha256": "820780358173c56bdf133d1465586d367042084e1db0023f10cd0fa19a30c8fb",
+    "image_gz_bytes": 20675,
+    "image_gz_sha256": "b89b26939bf7075ad01b2f54ccfc12d3aa704986c9d0c9f1eacfe7138e3dd885",
+    "dtb_bytes": 478430,
+    "dtb_sha256": "06f4c3493aad91d2240508b0c5788d4799c9c2a58357462507b3bc5e28bf6669",
+    "bit_for_bit_match": true
+  },
+  "flags": "GZ=1 RET=1 (safe lilac subset: spmi_write_apid(4, 0x8f, 0x06) + wdt_pet(), ABS64=0, STALL_0xFA0=0, EL1_0193D100=0)",
+  "live_certification_basis": {
+    "waves": "Wave 29 (v770, 100/100) through Wave 47 (v788, 160/160) + P1-4 (161/161)",
+    "latest_evidence": [
+      "reproducibility/wave47-v788-live-suite-20261220.json",
+      "reproducibility/p1-4-session-rpc-cert-20261220.json"
+    ],
+    "certified_streak": "161/161"
+  },
+  "offline_validation": {
+    "validate_current_rc": 0,
+    "device_unit_tests_total": 264,
+    "device_unit_tests_verdict": "OK"
+  }
+}
